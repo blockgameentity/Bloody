@@ -1,0 +1,549 @@
+/// The lanes of `bdev bench-cli-suite` (one per Blood tool, with the script's rivals, workloads and
+/// argument lists) and the workload runner: a direct-exec stdout SHA-256 parity pre-gate, then
+/// `bbench` ABBA timing (under `taskset -c` when pinned), then optional `libcnt.so` counters.
+namespace bdev;
+
+/// One candidate: its name and its argv, run as is with no shell.
+@derive(std.Eq, std.Show)
+pub struct CliCand {
+    name: str,
+    argv: Vec<str>,
+}
+
+/// One workload: the baseline Blood candidate first, then its rivals. `expect_rc` is the exit
+/// status the baseline must return (every rival matches the baseline's); under `ignore` it is
+/// also the exit every bbench sample and row parity record must carry, else they must exit `0`.
+@derive(std.Eq, std.Show)
+pub struct CliWorkload {
+    tool: str,
+    id: str,
+    sort: bool,
+    ignore: bool,
+    corpus: str,
+    expect_rc: u64,
+    cands: Vec<CliCand>,
+}
+
+/// How a workload's outputs are compared: byte for byte, as sorted lines (`--verify-sort`), or
+/// byte for byte while letting a candidate exit non-zero (`--ignore-failure`).
+@derive(Copy, std.Eq, std.Show)
+pub enum CliVerify {
+    Exact,
+    Sorted,
+    IgnoreFailure,
+}
+
+/// An empty workload `tool/id` compared as `verify` over corpus artifacts `corpus` (comma-separated).
+pub fn cli_wl(tool: str, id: str, verify: CliVerify, corpus: str) -> CliWorkload {
+    cli_wl_rc(tool, id, verify, corpus, 0u64)
+}
+
+/// `cli_wl` whose baseline must exit `expect_rc` (`wl_begin`'s sixth argument).
+priv fn cli_wl_rc(tool: str, id: str, verify: CliVerify, corpus: str, expect_rc: u64) -> CliWorkload {
+    CliWorkload { tool: tool.clone(), id: id.clone(), sort: verify == CliVerify.Sorted, ignore: verify == CliVerify.IgnoreFailure, corpus: corpus.clone(), expect_rc, cands: [] }
+}
+
+/// Why baseline exit `rc` fails workload `wl`'s stdout parity gate, or `""` when it passes.
+priv fn cli_baseline_fault(wl: CliWorkload, rc: u64) -> str {
+    if rc == 126u64 || rc == 127u64 { return "${wl.tool}/${wl.id} baseline could not start (exit ${rc})" }
+    if rc != wl.expect_rc { return "${wl.tool}/${wl.id} baseline exited ${rc}, expected ${wl.expect_rc}" }
+    ""
+}
+
+/// Whether `s` holds a newline or carriage return.
+priv fn cli_has_newline(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+/// Adds candidate `name` running `argv`, refusing a name or word with a line break.
+pub fn cli_wl_add(mut wl: CliWorkload, name: str, move argv: Vec<str>) fails { CliStop } {
+    if argv.len() == 0u64 { fail cli_die("wl_add ${wl.tool}/${wl.id} (${name}) needs an argv") }
+    if cli_has_newline(name) { fail cli_die("candidate name must not contain newline or carriage return") }
+    for a in argv.view_of() {
+        if cli_has_newline(a) { fail cli_die("candidate argument must not contain newline or carriage return") }
+    }
+    wl.cands.push(CliCand { name: name.clone(), argv })
+}
+
+/// `argv` as one quoted command line.
+pub fn cli_cmd_line(argv: [str]) -> str {
+    let out: str = ""
+    for a in argv {
+        if out.len() > 0u64 { out.push(" ") }
+        out.push(std.os.shell_quote(a))
+    }
+    out
+}
+
+/// The byte lines of `data`, sorted as `LC_ALL=C sort` prints them (each ending in `\n`).
+pub fn cli_sort_lines(data: [u8]) -> std.bytes.Bytes {
+    let spans: Vec<(u64, u64)> = []
+    let start: u64 = 0u64
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            spans.push((start, i))
+            start = i + 1u64
+        }
+    }
+    if start < data.len() { spans.push((start, data.len())) }
+    spans.sort_by(|a, b| std.bytes.cmp(data[a.0..a.1], data[b.0..b.1]))
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 1u64)
+    for sp in spans.view_of() {
+        out.push_bytes(data[sp.0..sp.1])
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// `argv` behind `taskset -c pin` when `pin` is set.
+priv fn cli_pinned(pin: str, move argv: Vec<str>) -> Vec<str> {
+    if pin.len() == 0u64 { return argv }
+    let out: Vec<str> = ["taskset", "-c", pin.clone()]
+    out.append_move(move argv)
+    out
+}
+
+/// The parity check of one candidate: its stdout hash (`error` when unreadable) and `$?`.
+priv fn cli_parity_one(wl: CliWorkload, dir: str, i: u64, env: [str]) -> (str, u64, bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let raw: str = bench_join(dir, "run.${i}.raw")
+    let out: str = bench_join(dir, "run.${i}.out")
+    let r: CliRan = cli_spawn(wl.cands[i].argv.view_of(), env, "", std.sys.Stream.File { path: raw.clone() }, std.sys.Stream.File { path: bench_join(dir, "run.${i}.err") })
+    let ok: bool = true
+    let data: Vec<u8> = try { std.sys.Fs.read(raw)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => [],
+        std.sys.IoError { kind, .. } => {
+            cli_note("${wl.tool}/${wl.id} cannot read output of ${wl.cands[i].name}: ${kind}")
+            ok = false
+            []
+        },
+    }
+    let body: std.bytes.Bytes = if wl.sort { cli_sort_lines(data.view_of()) } else { std.bytes.Bytes.from_vec(data) }
+    let wrote: bool = try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(move body))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        cli_note(if wl.sort { "${wl.tool}/${wl.id} sort failed for ${wl.cands[i].name}" } else { "${wl.tool}/${wl.id} mv failed for ${wl.cands[i].name}" })
+        ok = false
+    }
+    let sha: str = match cli_sha256_file(out) {
+        .Ok(h) => h,
+        .Err(_) => {
+            cli_note("${wl.tool}/${wl.id} sha256 failed for ${wl.cands[i].name}")
+            ok = false
+            "error"
+        },
+    }
+    (sha, r.rc, ok)
+}
+
+/// `{"results":[],"parity_ok":false,"parity_checked":false}`: the stand-in for absent timing.
+pub fn cli_empty_bench() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("results", std.json.Value.List { items: std.buf.new<std.json.Value>() })
+    o.push("parity_ok", std.json.Value.Bool { value: false })
+    o.push("parity_checked", std.json.Value.Bool { value: false })
+    o.finish()
+}
+
+/// The bbench report in file `p` (numbers as jq prints them) when it holds exactly one JSON
+/// object, `Null` for any other well-formed content, or the read or parse error that fails the
+/// script's `--slurpfile` and so its workload record.
+priv fn cli_read_bench(p: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { kind, .. } => return .Err("${p}: ${kind}") }
+    match bench_json_docs(bytes.view_of()) {
+        .Ok(docs) => if docs.len() == 1u64 && jtype(docs[0]) == "object" { .Ok(cli_canon(docs[0])) } else { .Ok(std.json.Value.Null) },
+        .Err(m) => .Err("${p}: ${m}"),
+    }
+}
+
+/// Whether each timed child is pinned individually via `taskset` (Unix with `--pin-core` set).
+priv fn cli_pins_children(s: CliSuite) -> bool {
+    !std.os.windows() && s.opts.pin_core.len() > 0
+}
+
+/// Probes `taskset -c <pin> true` before timing when `cli_pins_children` holds, returning `0`
+/// when allowed (or unpinned) and `taskset`'s exit status otherwise.
+priv fn cli_probe_pin(s: CliSuite, dir: str, env: [str]) -> u64 needs { std.sys.Process } {
+    if !cli_pins_children(s) { return 0 }
+    let probe: Vec<str> = cli_pinned(s.opts.pin_core, ["true"])
+    let probed: CliRan = cli_spawn(probe.view_of(), env, "", .Null, .File { path: bench_join(dir, "bench.err") })
+    probed.rc
+}
+
+/// The `bbench` argv for `wl` writing `dir/bench.json`. On Unix it enables `--output pipe` and,
+/// when `--pin-core` is set, pins each timed child with `taskset` (passing `--bin` for the real
+/// candidate binary) so the pipe drainer is free to run on other cores.
+priv fn cli_bbench_argv(s: CliSuite, wl: CliWorkload, dir: str) -> Vec<str> {
+    let argv: Vec<str> = [s.bbench.clone(), "--runs", "${s.opts.runs}", "--warmup", "${s.opts.warmup}", "--order", "abba"]
+    let pipe_out: bool = !std.os.windows()
+    let pin_child: bool = cli_pins_children(s)
+    if pipe_out {
+        argv.push("--output")
+        argv.push("pipe")
+    }
+    if wl.sort { argv.push("--verify-sort") }
+    if wl.ignore { argv.push("--ignore-failure") }
+    argv.push("--json")
+    argv.push(bench_join(dir, "bench.json"))
+    argv.push("--quiet")
+    for c in wl.cands.view_of() {
+        if pin_child {
+            argv.push("--bin")
+            argv.push(c.argv[0].clone())
+            argv.push("-n")
+            argv.push(c.name.clone())
+            let pinned: Vec<str> = cli_pinned(s.opts.pin_core, c.argv.clone())
+            argv.push(cli_cmd_line(pinned.view_of()))
+        } else {
+            argv.push("-n")
+            argv.push(c.name.clone())
+            argv.push(cli_cmd_line(c.argv.view_of()))
+        }
+    }
+    if pipe_out { argv } else { cli_pinned(s.opts.pin_core, move argv) }
+}
+
+/// Runs `bbench` over `wl` into `dir/bench.json`, answering its `$?`.
+priv fn cli_bbench(s: CliSuite, wl: CliWorkload, dir: str, env: [str]) -> u64 needs { std.sys.Process } {
+    let full: Vec<str> = cli_bbench_argv(s, wl, dir)
+    let r: CliRan = cli_spawn(full.view_of(), env, "", .File { path: bench_join(dir, "bench.out") }, .File { path: bench_join(dir, "bench.err") })
+    r.rc
+}
+
+/// One-shot `libcnt.so` counters for every candidate whose exit matches the baseline's.
+priv fn cli_counters(opts: CliSuiteOpts, wl: CliWorkload, dir: str, env: [str], base_rc: u64)
+    -> Vec<(str, std.json.Value)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { CliStop } {
+    cli_note("collecting counters (libcnt.so, 1-shot untimed): ${wl.tool}/${wl.id}")
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..wl.cands.len() {
+        let cf: str = bench_join(dir, "cnt.${i}.json")
+        let _ = try { cli_remove_any(cf, false)? } catch {
+            std.sys.IoError { kind, .. } => fail cli_die("cannot remove ${cf}: ${kind}"),
+        }
+        let argv: Vec<str> = ["env", "--", "CNT_FORMAT=json", "CNT_OUT=${cf}",
+            "LD_PRELOAD=${opts.libcnt}"]
+        for a in wl.cands[i].argv { argv.push(a.clone()) }
+        let full: Vec<str> = cli_pinned(opts.pin_core, move argv)
+        let r: CliRan = cli_spawn(full.view_of(), env, "", std.sys.Stream.Null, std.sys.Stream.File { path: bench_join(dir, "cnt.${i}.err") })
+        let got: Option<std.json.Value> = if r.rc == base_rc && bench_stat(cf) is .Some(st) && st.len > 0u64 {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(cf)? } catch { std.sys.IoError { .. } => [] }
+            match bench_json_docs(bytes.view_of()) {
+                .Ok(docs) if docs.len() == 1u64 && jtype(docs[0]) == "object" => .Some(cli_canon(docs[0])),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        match got {
+            .Some(v) => out.push((wl.cands[i].name.clone(), v)),
+            .None => cli_note("counter collection produced no JSON for ${wl.tool}/${wl.id} (${wl.cands[i].name}, exit ${r.rc})"),
+        }
+    }
+    out
+}
+
+/// Runs workload `wl` (parity gate, timing, counters) and records it.
+priv fn cli_wl_run(mut s: CliSuite, wl: CliWorkload) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    if wl.cands.len() < 2u64 { fail cli_die("wl_run ${wl.tool}/${wl.id} needs a baseline and a rival") }
+    let dir: str = bench_join(s.work, "wl/${wl.tool}.${wl.id}")
+    try {
+        let _ = cli_remove_any(dir, true)?
+        std.sys.Fs.make_dir_all(dir)?
+    } catch { std.sys.IoError { .. } => fail cli_die("cannot create workload directory") }
+    let env: Vec<str> = cli_env_drop(s.env.view_of(), "LD_PRELOAD")
+    cli_note("checking stdout parity: ${wl.tool}/${wl.id}")
+    let ok: bool = true
+    let base_sha: str = ""
+    let base_rc: u64 = 0u64
+    let parity: Vec<std.json.Value> = []
+    for i in 0..wl.cands.len() {
+        let (sha, rc, one_ok) = cli_parity_one(wl, dir, i, env.view_of())
+        if !one_ok { ok = false }
+        let name: str = wl.cands[i].name
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("name", jv_str(name))
+        o.push("sha256", jv_str(sha))
+        o.push("exit", jv_u64(rc))
+        parity.push(o.finish())
+        if i == 0u64 {
+            base_sha = sha
+            base_rc = rc
+            let fault: str = cli_baseline_fault(wl, rc)
+            if fault.len() > 0u64 {
+                cli_note(fault)
+                ok = false
+            }
+        } else if sha != base_sha || rc != base_rc {
+            cli_note("${wl.tool}/${wl.id} parity mismatch: ${name} (exit ${rc} vs ${base_rc})")
+            ok = false
+        }
+    }
+    let bench_rc: u64 = 1u64
+    let skip_reason: Option<str> = .None
+    let bench: Result<std.json.Value, str> = .Ok(cli_empty_bench())
+    if ok {
+        let probe_rc: u64 = cli_probe_pin(s, dir, env.view_of())
+        if probe_rc != 0 {
+            bench_rc = probe_rc
+            let msg: str = "taskset -c ${s.opts.pin_core} rejected (exit ${probe_rc})"
+            cli_note("${wl.tool}/${wl.id}: ${msg}; skipping bbench timing")
+            cli_add_error(mut s, wl.tool, wl.id, msg)
+            skip_reason = .Some(msg)
+        } else {
+            cli_note("timing ${wl.tool}/${wl.id} (${s.opts.runs} runs, ABBA)")
+            bench_rc = cli_bbench(s, wl, dir, env.view_of())
+            let bj: str = bench_join(dir, "bench.json")
+            let present: bool = bench_stat(bj) is .Some(st) && st.len > 0u64
+            if !present {
+                cli_note("bbench produced no JSON for ${wl.tool}/${wl.id} (exit ${bench_rc})")
+                cli_add_error(mut s, wl.tool, wl.id, "bbench exit ${bench_rc}")
+            } else {
+                bench = cli_read_bench(bj)
+                if bench_rc != 0u64 {
+                    cli_note("bbench exit ${bench_rc} for ${wl.tool}/${wl.id} (report kept)")
+                    cli_add_error(mut s, wl.tool, wl.id, "bbench exit ${bench_rc}")
+                }
+            }
+        }
+    } else {
+        cli_note("${wl.tool}/${wl.id} stdout parity failed; skipping bbench timing (no winner)")
+        cli_add_error(mut s, wl.tool, wl.id, "stdout parity mismatch; timing skipped")
+    }
+    let counters: Vec<(str, std.json.Value)> = if ok && bench_rc == 0u64 && s.opts.libcnt.len() > 0u64 {
+        cli_counters(s.opts, wl, dir, env.view_of(), base_rc)?
+    } else {
+        []
+    }
+    let b: std.json.Value = match bench {
+        .Ok(v) => v,
+        .Err(m) => {
+            cli_note(m)
+            cli_note("${wl.tool}/${wl.id}: could not assemble the workload record")
+            cli_add_error(mut s, wl.tool, wl.id, "workload record failed")
+            return
+        },
+    }
+    let doc: std.json.Value = cli_rec(wl, ok, bench_rc, b, parity.view_of(), counters.view_of(), skip_reason)
+    let reason: str = jstr(jget(jget(doc, "parity"), "reason")) ?? ""
+    s.recs.push(CliRec { key: "${wl.tool}.${wl.id}.json", tool: wl.tool.clone(), doc })
+    if ok && bench_rc == 0u64 && reason.len() > 0u64 {
+        cli_note("${wl.tool}/${wl.id}: ${reason}; no winner")
+        cli_add_error(mut s, wl.tool, wl.id, reason)
+    }
+}
+
+/// `corpus/<file>`.
+priv fn cli_c(s: CliSuite, file: str) -> str {
+    bench_join(s.corpus, file)
+}
+
+/// Builds the Blood tool and finds the first rival, or records the skip: `(blood, rival)`.
+priv fn cli_lane_bins(mut s: CliSuite, tool: str, rivals: [str], missing: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let bin: str = match cli_build_tool(s, tool) {
+        .Some(p) => p,
+        .None => {
+            cli_skip_tool(mut s, tool, "blood build failed")
+            return .None
+        },
+    }
+    match cli_find_bin(rivals) {
+        .Some(r) => .Some((bin, r)),
+        .None => {
+            cli_skip_tool(mut s, tool, missing)
+            .None
+        },
+    }
+}
+
+/// One two-candidate workload: Blood tool `bin` running `args` and rival `rname` at `rival`
+/// running `rargs`.
+priv fn cli_pair(mut s: CliSuite, tool: str, id: str, verify: CliVerify, corpus: str, bin: str, rname: str, rival: str, move args: Vec<str>, move rargs: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    let wl: CliWorkload = cli_wl(tool, id, verify, corpus)
+    let a: Vec<str> = [bin.clone()]
+    a.append_move(move args)
+    cli_wl_add(mut wl, tool, move a)?
+    let b: Vec<str> = [rival.clone()]
+    b.append_move(move rargs)
+    cli_wl_add(mut wl, rname, move b)?
+    cli_wl_run(mut s, wl)?
+}
+
+/// One two-candidate workload where Blood tool `bin` and rival `rname` at `rival` share `args`.
+priv fn cli_pair_same(mut s: CliSuite, tool: str, id: str, verify: CliVerify, corpus: str, bin: str, rname: str, rival: str, move args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    let wl: CliWorkload = cli_wl(tool, id, verify, corpus)
+    let b: Vec<str> = [rival.clone()]
+    for x in args.view_of() { b.push(x.clone()) }
+    let a: Vec<str> = [bin.clone()]
+    a.append_move(move args)
+    cli_wl_add(mut wl, tool, move a)?
+    cli_wl_add(mut wl, rname, move b)?
+    cli_wl_run(mut s, wl)?
+}
+
+/// Runs lane `tool`; `false` when it was skipped.
+pub fn cli_run_lane(mut s: CliSuite, tool: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    if tool == "bawk" { return cli_lane_bawk(mut s)? }
+    let (rivals, rname, missing): (Vec<str>, str, str) = if tool == "bgrep" { (["rg"], "rg", "rg not found") }
+        else if tool == "bfd" { (["fd", "fdfind"], "fd", "fd not found") }
+        else if tool == "bjq" { (["jq"], "jq", "jq not found") }
+        else if tool == "bdiff" { (["diff"], "diff", "diff not found") }
+        else if tool == "bwc" { (["wc"], "wc", "wc not found") }
+        else if tool == "bsed" { (["sed"], "sed", "sed not found") }
+        else if tool == "bsort" { (["sort"], "sort", "sort not found") }
+        else if tool == "bdu" { (["du"], "du", "du not found") }
+        else { (["sha256sum"], "sha256sum", "sha256sum not found") }
+    let (bin, rival) = match cli_lane_bins(mut s, tool, rivals.view_of(), missing) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    cli_add_binary(mut s, tool, "blood", bin)
+    cli_add_binary(mut s, rname, "rival", rival)
+    let log: str = cli_c(s, "log50m.txt")
+    let tree: str = cli_c(s, "tree")
+    let nd: str = cli_c(s, "events.ndjson")
+    let nums: str = cli_c(s, "nums500k.txt")
+    if tool == "bgrep" {
+        let saved_env: Vec<str> = s.env.clone()
+        s.env = cli_env_set(s.env.view_of(), "BGREP_NO_CACHE", "1")
+        let ran: Result<(), CliStop> = try {
+            for (id, verify, corpus, args) in cli_bgrep_specs(log, tree) {
+                cli_pair_same(mut s, tool, id, verify, corpus, bin, rname, rival, args.clone())?
+            }
+            .Ok(())
+        } catch {
+            stop => .Err(stop),
+        }
+        s.env = saved_env
+        if ran is .Err(stop) { fail stop }
+    } else if tool == "bfd" {
+        cli_pair_same(mut s, tool, "tree_ext", CliVerify.Sorted, "tree10k", bin, rname, rival, ["-t", "f", "-e", "log", ".", tree.clone()])?
+        cli_pair_same(mut s, tool, "tree_match", CliVerify.Sorted, "tree10k", bin, rname, rival, ["-t", "f", "file_07", tree.clone()])?
+    } else if tool == "bjq" {
+        cli_pair_same(mut s, tool, "ndjson_levels", CliVerify.Exact, "ndjson100k", bin, rname, rival, ["-r", ".level", nd.clone()])?
+        let sel: str = "select(.status >= 400) | {id, level, ms}"
+        cli_pair_same(mut s, tool, "ndjson_select", CliVerify.Exact, "ndjson100k", bin, rname, rival, ["-c", sel, nd.clone()])?
+        match cli_find_bin(["jaq"]) {
+            .Some(jaq) => {
+                cli_add_binary(mut s, "jaq", "rival", jaq)
+                cli_pair_same(mut s, tool, "ndjson_levels_jaq", CliVerify.Exact, "ndjson100k", bin, "jaq", jaq, ["-r", ".level", nd.clone()])?
+            },
+            .None => cli_note("jaq not found; jq comparison kept"),
+        }
+        let arr: str = cli_c(s, "array15m.json")
+        let q: str = ".[] | select(.status >= 500) | .id"
+        cli_pair_same(mut s, tool, "json_array_select", CliVerify.Exact, "json15m", bin, rname, rival, ["-r", q, arr.clone()])?
+    } else if tool == "bdiff" {
+        let wl: CliWorkload = cli_bdiff_wl(bin, rival, cli_c(s, "old50k.txt"), cli_c(s, "new50k.txt"))?
+        cli_wl_run(mut s, wl)?
+    } else if tool == "bwc" {
+        cli_pair_same(mut s, tool, "log_lines", CliVerify.Exact, "log50m", bin, rname, rival, ["-l", log.clone()])?
+        cli_pair_same(mut s, tool, "log_chars", CliVerify.Exact, "log50m", bin, rname, rival, ["-m", log.clone()])?
+        let tsv: str = cli_c(s, "rows500k.tsv")
+        cli_pair_same(mut s, tool, "tsv_words", CliVerify.Exact, "tsv500k", bin, rname, rival, ["-w", tsv.clone()])?
+    } else if tool == "bsed" {
+        cli_pair_same(mut s, tool, "log_sub", CliVerify.Exact, "log50m", bin, rname, rival, ["s/ERROR/FATAL/g", log.clone()])?
+        cli_pair_same(mut s, tool, "log_delete", CliVerify.Exact, "log50m", bin, rname, rival, ["/DEBUG/d", log.clone()])?
+        cli_pair_same(mut s, tool, "log_filter", CliVerify.Exact, "log50m", bin, rname, rival, ["-n", "/ERROR/p", log.clone()])?
+        let e: Vec<str> = ["-E", "-e", "s/svc-([0-9]+)/S\\1/", "-e", "1,250000s/INFO/OK/", "-e", "/DEBUG/d", log.clone()]
+        cli_pair_same(mut s, tool, "log_ere_multi", CliVerify.Exact, "log50m", bin, rname, rival, move e)?
+    } else if tool == "bsort" {
+        cli_pair_same(mut s, tool, "lex_1t", CliVerify.Exact, "log50m", bin, rname, rival, ["--parallel=1", log.clone()])?
+        cli_pair_same(mut s, tool, "numeric_1t", CliVerify.Exact, "nums500k", bin, rname, rival, ["--parallel=1", "-n", nums.clone()])?
+        cli_pair_same(mut s, tool, "unique_1t", CliVerify.Exact, "nums500k", bin, rname, rival, ["--parallel=1", "-u", nums.clone()])?
+        cli_pair_same(mut s, tool, "reverse_1t", CliVerify.Exact, "nums500k", bin, rname, rival, ["--parallel=1", "-r", nums.clone()])?
+    } else if tool == "bdu" {
+        cli_pair(mut s, tool, "tree_sb_1t", CliVerify.Exact, "tree10k", bin, rname, rival, ["-j", "1", "-sb", tree.clone()], ["-sb", tree.clone()])?
+        cli_pair(mut s, tool, "tree_sk_1t", CliVerify.Exact, "tree10k", bin, rname, rival, ["-j", "1", "-sk", tree.clone()], ["-sk", tree.clone()])?
+        cli_pair(mut s, tool, "tree_b_1t", CliVerify.Sorted, "tree10k", bin, rname, rival, ["-j", "1", "-b", tree.clone()], ["-b", tree.clone()])?
+    } else {
+        cli_lane_bhash(mut s, bin, rival)?
+    }
+    true
+}
+
+/// The matched-concurrency `bgrep` workload specs: `--no-config` on both tools, `-j1` on
+/// single-file and 1T tree runs, and no `--sort path` on tree runs (which disables ripgrep's
+/// parallel walk).
+priv fn cli_bgrep_specs(log: str, tree: str) -> Vec<(str, CliVerify, str, Vec<str>)> {
+    [
+        ("log_count_1t", .Exact, "log50m", ["--no-config", "-j1", "-c", "ERROR", log.clone()]),
+        ("log_regex_1t", .Exact, "log50m", ["--no-config", "-j1", "svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}", log.clone()]),
+        ("tree_count_1t", .Sorted, "tree10k", ["--no-config", "-j1", "-c", "NEEDLE_A", tree.clone()]),
+        ("tree_count_mt", .Sorted, "tree10k", ["--no-config", "-c", "NEEDLE_A", tree.clone()]),
+    ]
+}
+
+/// The `bdiff` workload: `diff` exits `1` when its inputs differ, as they do here, so every
+/// candidate must exit `1`; any other exit is a failure.
+priv fn cli_bdiff_wl(bin: str, rival: str, old: str, new: str) -> CliWorkload fails { CliStop } {
+    let wl: CliWorkload = cli_wl_rc("bdiff", "unified50k", CliVerify.IgnoreFailure, "diff_old50k,diff_new50k", 1u64)
+    let a: Vec<str> = ["-u", "--label", "old", "--label", "new", old.clone(), new.clone()]
+    cli_wl_add(mut wl, "bdiff", cli_argv(bin, a.view_of()))?
+    cli_wl_add(mut wl, "diff", cli_argv(rival, a.view_of()))?
+    wl
+}
+
+/// The `bhash` workloads after its binaries are recorded.
+priv fn cli_lane_bhash(mut s: CliSuite, bin: str, rival: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    let log: str = cli_c(s, "log50m.txt")
+    cli_pair(mut s, "bhash", "sha256_log50m", CliVerify.Exact, "log50m", bin, "sha256sum", rival, ["--sha256", log.clone()], [log.clone()])?
+    let files: Vec<str> = []
+    for f in ["log50m.txt", "events.ndjson", "array15m.json", "rows500k.tsv", "rows500k.csv", "old50k.txt", "new50k.txt"] { files.push(cli_c(s, f)) }
+    let a: Vec<str> = ["--sha256"]
+    for f in files.view_of() { a.push(f.clone()) }
+    cli_pair(mut s, "bhash", "sha256_batch", CliVerify.Exact, "log50m,ndjson100k,json15m,tsv500k,csv500k,diff_old50k,diff_new50k", bin, "sha256sum", rival, move a, move files)?
+    match cli_find_bin(["b3sum"]) {
+        .Some(b3) => {
+            cli_add_binary(mut s, "b3sum", "rival", b3)
+            cli_pair(mut s, "bhash", "blake3_log50m", CliVerify.Exact, "log50m", bin, "b3sum", b3, ["--blake3", log.clone()], ["--num-threads", "1", log.clone()])?
+        },
+        .None => cli_note("b3sum not found; sha256sum comparison kept"),
+    }
+}
+
+/// The `bawk` lane: `mawk` and `gawk` are both rivals when present.
+priv fn cli_lane_bawk(mut s: CliSuite) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    let bin: str = match cli_build_app(s, "bawk", "bawk2") {
+        .Some(p) => p,
+        .None => {
+            cli_skip_tool(mut s, "bawk", "blood build failed")
+            return false
+        },
+    }
+    let mawk: Option<str> = cli_find_bin(["mawk"])
+    let gawk: Option<str> = cli_find_bin(["gawk"])
+    if mawk is .None && gawk is .None {
+        cli_skip_tool(mut s, "bawk", "mawk/gawk not found")
+        return false
+    }
+    cli_add_binary(mut s, "bawk", "blood", bin)
+    if mawk is .Some(m) { cli_add_binary(mut s, "mawk", "rival", m) }
+    if gawk is .Some(g) { cli_add_binary(mut s, "gawk", "rival", g) }
+    let tsv: str = cli_c(s, "rows500k.tsv")
+    cli_awk_wl(mut s, bin, mawk, gawk, "tsv_sum", "tsv500k", ["-F", "\\t", "{s+=$3} END{printf \"%.0f\\n\", s}", tsv])?
+    let csv: str = cli_c(s, "rows500k.csv")
+    cli_awk_wl(mut s, bin, mawk, gawk, "csv_errors", "csv500k", ["-F,", "NR>1 && $5==500 {n++} END{print n}", csv])?
+    true
+}
+
+/// One `bawk` workload: `bin`, then `mawk` and `gawk` where present, each running `args`.
+priv fn cli_awk_wl(mut s: CliSuite, bin: str, mawk: Option<str>, gawk: Option<str>, id: str, corpus: str, args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliStop } {
+    let wl: CliWorkload = cli_wl("bawk", id, CliVerify.Exact, corpus)
+    cli_wl_add(mut wl, "bawk", cli_argv(bin, args))?
+    if mawk is .Some(m) { cli_wl_add(mut wl, "mawk", cli_argv(m, args))? }
+    if gawk is .Some(g) { cli_wl_add(mut wl, "gawk", cli_argv(g, args))? }
+    cli_wl_run(mut s, wl)?
+}
+
+/// `prog` followed by `args`.
+priv fn cli_argv(prog: str, args: [str]) -> Vec<str> {
+    let out: Vec<str> = [prog.clone()]
+    for a in args { out.push(a.clone()) }
+    out
+}

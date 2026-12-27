@@ -1,0 +1,221 @@
+namespace blood.store_v2
+
+/// One allocation authority across all local forks. A cursor move never
+/// rewinds issued or generation. `writer` is an exclusive host namespace.
+pub struct Store {
+    priv pages: Forest
+    priv versions: Map<blood_core.SnapshotId, blood_core.Snapshot>
+    priv tip: blood_core.Snapshot
+    priv tip_id: blood_core.SnapshotId
+    priv exact: blood_core.ContentDigest
+    priv writer: u64
+    priv issued: u64
+    priv scope: blood_core.ContentDigest
+    priv serial: u64
+    priv demand: Option<Demand>
+    priv retry: Vec<Vec<blood_core.EditOp>>
+}
+
+pub fn branch_scope(writer: u64, branch: str) -> blood_core.ContentDigest {
+    blood_core.digest("k2.owner.v1", blood_core.packed((writer, branch.clone())))
+}
+
+pub fn Store.new(writer: u64, branch: str) -> Store {
+    let versions: Map<blood_core.SnapshotId, blood_core.Snapshot> = []
+    let tip = genesis()
+    let tip_id = tip.id()
+    versions.insert(tip_id, tip)
+    let scope = branch_scope(writer, branch)
+    let exact = store_exact(tip.image, 0)
+    Store { pages: Forest.new(), versions, tip, tip_id, exact, writer, issued: 0, scope, serial: 0, demand: .None, retry: [] }
+}
+
+/// `store`'s tip cursor over an empty page table: while the image is lent, its owner faults a
+/// missing page in here, so no running packet has to stop first. Pages are immutable and named by
+/// content. Package-internal: callers enter and exit via `Session.lend_sidecar` /
+/// `Session.restore_sidecar` so per-session backing bookkeeping stays scoped.
+priv fn store_sidecar(store: Store) -> Store {
+    let versions: Map<blood_core.SnapshotId, blood_core.Snapshot> = []
+    versions.insert(store.tip_id, store.tip)
+    Store {
+        pages: Forest.new(), versions, tip: store.tip, tip_id: store.tip_id, exact: store.exact, writer: store.writer
+        issued: store.issued, scope: store.scope, serial: store.serial, demand: .None, retry: []
+    }
+}
+
+/// Fewest resident objects `release_pages` frees on the pool.
+priv const RELEASE_PAGES_PAR_MIN: u64 = 1024
+
+/// Free every resident object's bytes in place across at most the pool's width in chunks, so the
+/// serial drop of `s` that follows frees only the object table's own buffers. A no-op below
+/// `RELEASE_PAGES_PAR_MIN` objects or on a one-wide pool; the keys stay, so it is idempotent.
+priv fn release_pages(mut s: Store) {
+    let n = s.pages.objects.len()
+    if n < RELEASE_PAGES_PAR_MIN { return }
+    let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    if width <= 1u64 { return }
+    let chunk = (n + width - 1u64) / width
+    let all: [Vec<u8>] = s.pages.objects.values_view_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<Vec<u8>>(mut all, chunk, |_c: u64, mut part: [Vec<u8>]| -> () {
+            for slot in mut part { slot = [] }
+        })
+    }
+}
+
+/// Exact-cursor digest cached in `Store.exact` and returned by [[Store.fence]].
+priv fn store_exact(image: blood_core.WorkspaceImage, issued: u64) -> blood_core.ContentDigest {
+    blood_core.digest("k2.exact.v1", blood_core.packed((image, issued)))
+}
+
+/// Update `store.tip`, `store.tip_id`, and cached `store.exact` together inside
+/// `namespace blood.store_v2`. Always recomputes `exact` because callers such as `transaction`
+/// and base-header replay assign `store.issued` immediately before calling this helper.
+priv fn store_set_tip(mut store: Store, tip: blood_core.Snapshot, id: blood_core.SnapshotId) {
+    store.tip = tip
+    store.tip_id = id
+    store.exact = store_exact(tip.image, store.issued)
+}
+
+/// Update `store.issued` and cached `store.exact` together inside `namespace blood.store_v2`.
+priv fn store_set_issued(mut store: Store, issued: u64) {
+    if store.issued == issued { return }
+    store.issued = issued
+    store.exact = store_exact(store.tip.image, issued)
+}
+
+pub fn Store.prepare_routing(mut store: Store) {
+    store.pages.prepare_snapshot(store.tip)
+}
+
+/// Prepare routing and resident leaf prefix/span indexes before lending `store`
+/// to a multi-worker read-only wave.
+priv fn store_prepare_routing_for_wave(mut store: Store) {
+    forest_prepare_snapshot_with(mut store.pages, store.tip, .ResidentLeaves)
+}
+
+pub fn Store.head(store: Store) -> blood_core.Snapshot { store.tip }
+
+pub fn Store.version(store: Store, at: blood_core.SnapshotId) -> Option<blood_core.Snapshot> { store.versions.lookup(at) }
+
+pub fn Store.knows(store: Store, s: blood_core.Snapshot) -> bool { store.version(s.id()) == Option.Some(s) }
+
+pub fn Store.fence(store: Store) -> blood_core.PublishFence {
+    blood_core.PublishFence {
+        scope: store.scope, head: store.tip_id, generation: blood_core.CheckoutGen { value: store.serial }, exact: store.exact
+    }
+}
+
+/// A cursor move never rewinds `issued`. An unknown or exhausted cursor refuses in place.
+pub fn Store.select(mut store: Store, at: blood_core.Snapshot) fails { blood_core.SourceFault } {
+    let at_id = at.id()
+    if store.version(at_id) != Option.Some(at) { fail blood_core.SourceFault.Unavailable }
+    if store.serial == std.u64.MAX { fail blood_core.SourceFault.Exhausted }
+    store_set_tip(mut store, at, at_id)
+    store.serial += 1
+}
+
+/// A base behind the tip is rebased onto it.
+/// The cursor, generation and `issued` move together, or not at all.
+priv fn transaction(
+    mut store: Store, base: blood_core.Snapshot, edits: Vec<blood_core.EditOp>,
+) -> blood_core.Snapshot fails { Demand, blood_core.Conflict } {
+    if !store.knows(base) { fail blood_core.Conflict.UnknownBase(base.id()) }
+    if store.serial == std.u64.MAX { fail blood_core.Conflict.InvalidBatch }
+    let next = base
+    let issued = store.issued
+    if base != store.tip && !ancestors(store, store.tip)?.contains(base.id()) { fail blood_core.Conflict.UnknownBase(base.id()) }
+    let intent = normalize(mut store.pages, base, edits, store.writer, issued, .None)?
+    issued = intent.issued
+    if base == store.tip {
+        next = materialize(mut store.pages, base, intent, .One(base.id()))?
+    } else {
+        check_capture(store.pages, base, edits)?
+        let p = rebase(mut store.pages, base, store.tip, intent)?
+        next = materialize(mut store.pages, store.tip, p, .One(store.tip.id()))?
+    }
+    let next_id = next.id()
+    store.versions.insert(next_id, next)
+    store.issued = issued
+    store.serial += 1
+    store_set_tip(mut store, next, next_id)
+    next
+}
+
+impl blood_core.BloodStore for Store {
+    fn commit_batch(mut store: Self, base_snapshot: blood_core.Snapshot, move edits: Vec<blood_core.EditOp>) -> Result<blood_core.Snapshot, blood_core.Conflict> {
+        let mark = store.pages.mark()
+        store.demand = .None
+        store.retry.clear()
+        let next = try { transaction(mut store, base_snapshot, edits)? } catch {
+            Demand { address, damaged } => {
+                store.pages.rewind(mark)
+                store.demand = .Some(Demand { address, damaged })
+                store.retry.push(move edits)
+                return .Err(.InvalidBatch)
+            }
+            e => {
+                store.pages.rewind(mark)
+                return .Err(e)
+            }
+        }
+        .Ok(next)
+    }
+}
+
+impl blood_core.Catalog for Store {
+    fn definitions(store: Self, at: blood_core.Snapshot) -> Vec<blood_core.DefEntry> fails { blood_core.SourceFault } {
+        if !store.knows(at) { fail blood_core.SourceFault.Unavailable }
+        try { store.pages.entries(at)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+        }
+    }
+    fn assets(store: Self, at: blood_core.Snapshot) -> Vec<blood_core.AssetEntry> fails { blood_core.SourceFault } {
+        if !store.knows(at) { fail blood_core.SourceFault.Unavailable }
+        try { store.pages.files(at)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+        }
+    }
+    fn blob(store: Self, id: blood_core.ContentDigest) -> [u8] fails { blood_core.SourceFault } {
+        try { store.pages.bytes(id)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+        }
+    }
+}
+
+impl blood_core.SnapshotSource for Store {
+    fn pin(source: Self, base: Option<blood_core.SnapshotId>) -> blood_core.SnapshotView fails { blood_core.SourceFault } {
+        pin_view(source, base)?
+    }
+    fn keys(source: Self, at: blood_core.SnapshotId) -> Vec<blood_core.InputKey> fails { blood_core.SourceFault } {
+        if source.tip_id != at { fail blood_core.SourceFault.Superseded }
+        let c = try { source.pages.changes(genesis(), source.tip)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+        }
+        c.touched
+    }
+    fn fetch(source: Self, at: blood_core.SnapshotId, key: blood_core.InputKey) -> blood_core.Input fails { blood_core.SourceFault } {
+        if source.tip_id != at { fail blood_core.SourceFault.Superseded }
+        try { source.pages.read(source.tip, key)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+            _ => ?
+        }
+    }
+}
+
+/// Only a known base yields an exact endpoint delta; every other pin reconciles.
+priv fn pin_view(
+    source: Store, base: Option<blood_core.SnapshotId>,
+) -> blood_core.SnapshotView fails { blood_core.SourceFault } {
+    let fence = source.fence()
+    if base is .Some(id) {
+        let .Some(s) = source.version(id) else { fail blood_core.SourceFault.Unavailable }
+        let c = try { source.pages.changes(s, source.tip)? } catch {
+            Demand { address, damaged } => fail source_fault(Demand { address, damaged })
+        }
+        return blood_core.SnapshotView { fence, delta: .Changes { base: id, touched: c.touched, events: c.events } }
+    }
+    blood_core.SnapshotView { fence, delta: .Reconcile }
+}
+
+pub fn Store.history(store: Store) -> [blood_core.Snapshot] from { store } { store.versions.values_view() }

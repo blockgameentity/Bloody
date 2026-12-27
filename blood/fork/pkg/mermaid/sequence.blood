@@ -1,0 +1,1362 @@
+/// Deterministic parser and vertical-lifeline layout engine for Mermaid `sequenceDiagram`.
+namespace mermaid
+
+priv const SEQ_DASH_PERIOD: f32 = 6.0
+priv const SEQ_SELF_W: f32 = 36.0
+priv const SEQ_SELF_H: f32 = 24.0
+priv const SEQ_ACT_W: f32 = 10.0
+priv const SEQ_ACT_STEP: f32 = 4.0
+priv const SEQ_MAX_ACT_DEPTH: u64 = 8
+priv const SEQ_CONTROL_EVENTS_PER_EDGE: u64 = 4
+priv const SEQ_MAX_LIFELINE_CUTS: u64 = 65_536
+priv const SEQ_NOTE_PAD_X: f32 = 10.0
+priv const SEQ_NOTE_PAD_Y: f32 = 6.0
+priv const SEQ_BLOCK_PAD_X: f32 = 12.0
+priv const SEQ_BLOCK_STEP_X: f32 = 8.0
+priv const SEQ_ROW_GAP: f32 = 14.0
+priv const SEQ_ARROW_LEN: f32 = 8.0
+priv const SEQ_ARROW_HALF: f32 = 4.0
+priv const SEQ_ACTOR_FIG_H: f32 = 30.0
+
+/// One declared or implicit participant in a `Sequence` diagram.
+@derive(Eq)
+pub struct SeqParticipant {
+    pub key: str
+    pub label: str
+    pub is_actor: bool = false
+}
+
+/// Arrowhead style on a sequence message endpoint.
+@derive(Copy, Eq, Show)
+pub enum SeqArrow {
+    None
+    Filled
+    Open
+    Cross
+}
+
+/// Placement of a `Note` relative to its target participant(s).
+@derive(Copy, Eq, Show)
+pub enum SeqNotePos {
+    LeftOf
+    RightOf
+    Over
+}
+
+/// Grouping frame kind in a `Sequence` diagram.
+@derive(Copy, Eq, Show)
+pub enum SeqBlockKind {
+    Loop
+    Alt
+    Opt
+    Par
+    Critical
+    Break
+    Rect
+}
+
+/// One parsed statement inside a `Sequence` diagram body.
+@derive(Eq)
+pub enum SeqEvent {
+    Message {
+        from: u32
+        to: u32
+        dotted: bool
+        head_from: SeqArrow
+        head_to: SeqArrow
+        label: str
+        activate_to: bool
+        deactivate_from: bool
+    }
+    Note {
+        pos: SeqNotePos
+        from: u32
+        to: u32
+        text: str
+    }
+    Activate { who: u32 }
+    Deactivate { who: u32 }
+    BlockStart { kind: SeqBlockKind, label: str, fill: Option<color.Rgba> }
+    BlockDivider { label: str }
+    BlockEnd
+}
+
+/// Parsed Mermaid `sequenceDiagram` AST.
+@derive(Eq)
+pub struct Sequence {
+    pub title: Option<str> = .None
+    pub autonumber: bool = false
+    pub participants: Vec<SeqParticipant>
+    pub events: Vec<SeqEvent>
+}
+
+priv struct SeqParser {
+    priv participants: Vec<SeqParticipant>
+    priv part_map: std.BTreeMap<str, u64>
+    priv events: Vec<SeqEvent>
+    priv block_stack: Vec<SeqBlockKind>
+    priv block_lines: Vec<u32>
+    priv block_cols: Vec<u32>
+    priv block_count: u32
+    priv msg_count: u32
+    priv control_count: u64
+    priv title: Option<str>
+    priv autonumber: bool
+    priv limits: Limits
+    priv budget: ParseBudget
+}
+
+@derive(Copy)
+priv struct SeqArrowMatch {
+    priv at: u64
+    priv len: u64
+    priv dotted: bool
+    priv head_from: SeqArrow
+    priv head_to: SeqArrow
+}
+
+priv struct SeqDivider {
+    priv event_index: u64
+    priv y: f32
+    priv text: MeasuredLines
+}
+
+@derive(Copy)
+priv struct Sequence.BlockFill {
+    priv open_index: u64
+    priv fill: Fill
+}
+
+@derive(Copy)
+priv struct Sequence.ActivationStep {
+    priv open: Option<u64> = .None
+    priv close: Option<u64> = .None
+    priv self_offset: f32 = 0.0
+}
+
+priv struct SeqOpenBlock {
+    priv open_index: u64
+    priv kind: SeqBlockKind
+    priv label: MeasuredLines
+    priv fill: Option<color.Rgba>
+    priv top_y: f32
+    priv min_x: f32
+    priv max_x: f32
+    priv child_right: Option<f32> = .None
+    priv has_span: bool
+    priv depth: u64
+    priv dividers: Vec<SeqDivider>
+}
+
+priv fn seq_block_tag(kind: SeqBlockKind) -> str {
+    match kind {
+        .Loop => "loop",
+        .Alt => "alt",
+        .Opt => "opt",
+        .Par => "par",
+        .Critical => "critical",
+        .Break => "break",
+        .Rect => "",
+    }
+}
+
+priv fn seq_intern(mut p: SeqParser, raw_key: str, is_actor: bool, label_opt: Option<str>, line: u32, col: u32) -> u32 fails { Error } {
+    let trimmed = raw_key.trim_view()
+    if trimmed.len() == 0 {
+        fail .Syntax { line, col, message: "expected participant identifier" }
+    }
+    if trimmed.len() > MAX_LABEL_BYTES {
+        fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+    }
+    if p.part_map.get_cloned(trimmed) is .Some(idx) {
+        if is_actor { p.participants[idx].is_actor = true }
+        if label_opt is .Some(lbl) {
+            charge_label(mut p.budget, lbl, line, col)?
+            p.participants[idx].label = lbl.clone()
+        }
+        return idx.to_u32()
+    }
+    if p.participants.len() >= p.limits.max_nodes.to_u64() {
+        fail .LimitExceeded { kind: .Nodes, limit: p.limits.max_nodes.to_u64(), line, col }
+    }
+    let key = trimmed.to_owned()
+    let lbl = match label_opt {
+        .Some(v) => v.clone(),
+        .None => flw_decode_checked(key, line, col)?,
+    }
+    charge_label(mut p.budget, lbl, line, col)?
+    let idx = p.participants.len()
+    p.part_map.insert(key.clone(), idx)
+    p.participants.push(SeqParticipant { key: move key, label: move lbl, is_actor })
+    idx.to_u32()
+}
+
+priv fn seq_bump_item(mut p: SeqParser, line: u32, col: u32) fails { Error } {
+    if p.msg_count >= p.limits.max_edges {
+        fail .LimitExceeded { kind: .Edges, limit: p.limits.max_edges.to_u64(), line, col }
+    }
+    p.msg_count += 1
+}
+
+/// Bounds `activate`, `deactivate`, and block dividers to a fixed multiple of `max_edges`
+/// so normal framing fits beside a message while repeated control lines cannot bypass limits.
+priv fn SeqParser.bump_control(mut p: SeqParser, line: u32, col: u32) fails { Error } {
+    let limit = p.limits.max_edges.to_u64() * SEQ_CONTROL_EVENTS_PER_EDGE
+    if p.control_count >= limit {
+        fail .LimitExceeded { kind: .Edges, limit, line, col }
+    }
+    p.control_count += 1
+}
+
+/// True when `s` starts a `:::` class-shorthand marker at byte offset `i`.
+priv fn seq_is_class_marker(s: str, i: u64) -> bool {
+    i + 2 < s.len() && s.byte(i) == ':' && s.byte(i + 1) == ':' && s.byte(i + 2) == ':'
+}
+
+/// Byte offset after a leading ASCII keyword and single `:` (not `:::`, with optional space before `:`).
+priv fn colon_kw_tail_start(s: str, kw: str) -> Option<u64> {
+    let n = s.len()
+    if !ent_eq_ascii_at(s, 0, kw) { return .None }
+    let i = kw.len()
+    while i < n && ent_is_hspace(s.byte(i)) { i += 1 }
+    if i >= n || s.byte(i) != ':' || seq_is_class_marker(s, i) { return .None }
+    .Some(i + 1)
+}
+
+priv fn SeqParser.is_ignored_directive_at(src: str, at: u64) -> bool {
+    ent_starts_keyword(src, at, "link")
+        || ent_starts_keyword(src, at, "links")
+        || ent_starts_keyword(src, at, "properties")
+}
+
+priv fn seq_find_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Splits `ID as Label` on the first whitespace-delimited ASCII `as` (case-insensitive)
+/// and interns the participant/actor, checking key and raw-label limits before cloning.
+priv fn SeqParser.intern_decl(mut p: SeqParser, s: str, is_actor: bool, line: u32, col: u32) fails { Error } {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if ent_is_hspace(s.byte(i))
+            && ent_lower_ascii(s.byte(i + 1)) == 'a'
+            && ent_lower_ascii(s.byte(i + 2)) == 's'
+            && ent_is_hspace(s.byte(i + 3))
+        {
+            let id: view str = std.text.trim_view(s[0..i])
+            let raw_lbl: view str = std.text.trim_view(s[i + 4..n])
+            if id.len() > MAX_LABEL_BYTES {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+            }
+            let lbl = flw_decode_checked(raw_lbl, line, col)?
+            let _ = seq_intern(mut p, id, is_actor, .Some(move lbl), line, col)?
+            return
+        }
+        i += 1
+    }
+    let _ = seq_intern(mut p, s, is_actor, .None, line, col)?
+}
+
+/// Finds the earliest Mermaid sequence arrow in `lhs` (before `:`), matching longest first.
+/// Cross arrows (`-x` and `--x`, case-insensitive to match Mermaid) are deferred behind unambiguous
+/// arrows and space-preceded cross arrows, with unspaced `--x` preferred over unspaced `-x`, so
+/// hyphenated participant IDs like `svc-x` are not split early.
+priv fn seq_find_arrow(lhs: str) -> Option<SeqArrowMatch> {
+    let n = lhs.len()
+    let i: u64 = 0
+    let first_spaced_cross: Option<SeqArrowMatch> = .None
+    let first_dotted_cross: Option<SeqArrowMatch> = .None
+    let first_cross: Option<SeqArrowMatch> = .None
+    while i < n {
+        let b = lhs.byte(i)
+        if b == '<' {
+            if ent_eq_ascii_at(lhs, i, "<<-->>") {
+                return .Some(SeqArrowMatch { at: i, len: 6, dotted: true, head_from: .Filled, head_to: .Filled })
+            }
+            if ent_eq_ascii_at(lhs, i, "<<->>") {
+                return .Some(SeqArrowMatch { at: i, len: 5, dotted: false, head_from: .Filled, head_to: .Filled })
+            }
+        } else if b == '-' {
+            if ent_eq_ascii_at(lhs, i, "-->>") {
+                return .Some(SeqArrowMatch { at: i, len: 4, dotted: true, head_from: .None, head_to: .Filled })
+            }
+            if ent_eq_ascii_at(lhs, i, "->>") {
+                return .Some(SeqArrowMatch { at: i, len: 3, dotted: false, head_from: .None, head_to: .Filled })
+            }
+            if ent_eq_ascii_at(lhs, i, "-->") {
+                return .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .None })
+            }
+            if ent_eq_ascii_at(lhs, i, "--)") {
+                return .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .Open })
+            }
+            if ent_eq_ascii_at(lhs, i, "->") {
+                return .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .None })
+            }
+            if ent_eq_ascii_at(lhs, i, "-)") {
+                return .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .Open })
+            }
+            let cross: Option<SeqArrowMatch> = if ent_eq_ascii_at(lhs, i, "--x") {
+                .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .Cross })
+            } else if ent_eq_ascii_at(lhs, i, "-x") {
+                .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .Cross })
+            } else {
+                .None
+            }
+            if cross is .Some(found) {
+                if i > 0 && ent_is_hspace(lhs.byte(i - 1)) {
+                    if first_spaced_cross is .None {
+                        first_spaced_cross = .Some(found)
+                    }
+                } else if found.dotted {
+                    if first_dotted_cross is .None {
+                        first_dotted_cross = .Some(found)
+                    }
+                } else if first_cross is .None {
+                    first_cross = .Some(found)
+                }
+            }
+        }
+        i += 1
+    }
+    if first_spaced_cross is .Some {
+        first_spaced_cross
+    } else if first_dotted_cross is .Some {
+        first_dotted_cross
+    } else {
+        first_cross
+    }
+}
+
+priv fn seq_open_block(mut p: SeqParser, kind: SeqBlockKind, rest: str, line: u32, col: u32) fails { Error } {
+    if p.block_stack.len() >= p.limits.max_depth.to_u64() {
+        fail .LimitExceeded { kind: .Depth, limit: p.limits.max_depth.to_u64(), line, col }
+    }
+    if p.block_count >= p.limits.max_subgraphs {
+        fail .LimitExceeded { kind: .Subgraphs, limit: p.limits.max_subgraphs.to_u64(), line, col }
+    }
+    p.block_count += 1
+    let fill: Option<color.Rgba> = .None
+    let lbl = ""
+    if kind == .Rect {
+        fill = ent_parse_color(rest)
+    } else {
+        lbl = flw_decode_checked(rest, line, col)?
+        charge_label(mut p.budget, lbl, line, col)?
+    }
+    p.block_stack.push(kind)
+    p.block_lines.push(line)
+    p.block_cols.push(col)
+    p.events.push(SeqEvent.BlockStart { kind, label: move lbl, fill })
+}
+
+priv fn SeqParser.push_divider(
+    mut p: SeqParser,
+    expected: SeqBlockKind,
+    message: str,
+    rest: str,
+    line: u32,
+    col: u32,
+) fails { Error } {
+    if p.block_stack.len() == 0 || p.block_stack[p.block_stack.len() - 1] != expected {
+        fail .Syntax { line, col, message: message.clone() }
+    }
+    p.bump_control(line, col)?
+    let lbl = flw_decode_checked(rest, line, col)?
+    charge_label(mut p.budget, lbl, line, col)?
+    p.events.push(SeqEvent.BlockDivider { label: move lbl })
+}
+
+priv fn seq_parse_note(mut p: SeqParser, rest: str, line: u32, col: u32) fails { Error } {
+    let .Some(colon) = seq_find_byte(rest, ':') else {
+        fail .Syntax { line, col, message: "expected ':' in note statement" }
+    }
+    let head: view str = std.text.trim_view(rest[0..colon])
+    let raw_body: view str = std.text.trim_view(rest[colon + 1..rest.len()])
+    let (pos, targets): (SeqNotePos, view str) = if kw_tail(head, "left") is .Some(after_left) {
+        let .Some(who) = kw_tail(after_left, "of") else {
+            fail .Syntax { line, col, message: "expected 'of' after 'note left'" }
+        }
+        (.LeftOf, who)
+    } else if kw_tail(head, "right") is .Some(after_right) {
+        let .Some(who) = kw_tail(after_right, "of") else {
+            fail .Syntax { line, col, message: "expected 'of' after 'note right'" }
+        }
+        (.RightOf, who)
+    } else if kw_tail(head, "over") is .Some(who) {
+        (.Over, who)
+    } else {
+        fail .Syntax { line, col, message: "expected 'left of', 'right of', or 'over' in note" }
+    }
+    seq_bump_item(mut p, line, col)?
+    let body = flw_decode_checked(raw_body, line, col)?
+    charge_label(mut p.budget, body, line, col)?
+    if pos == .Over && seq_find_byte(targets, ',') is .Some(comma) {
+        let a = seq_intern(mut p, targets[0..comma], false, .None, line, col)?
+        let b = seq_intern(mut p, targets[comma + 1..targets.len()], false, .None, line, col)?
+        p.events.push(SeqEvent.Note { pos, from: a, to: b, text: move body })
+    } else {
+        let a = seq_intern(mut p, targets, false, .None, line, col)?
+        p.events.push(SeqEvent.Note { pos, from: a, to: a, text: move body })
+    }
+}
+
+priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { Error } {
+    let stmt = raw.trim_view()
+    if stmt.len() == 0 { return }
+
+    // Ignored metadata statements.
+    if colon_kw_tail_start(stmt, "accTitle") is .Some { return }
+    if colon_kw_tail_start(stmt, "accDescr") is .Some { return }
+    if SeqParser.is_ignored_directive_at(stmt, 0) { return }
+
+    let title_tail_start: Option<u64> = match colon_kw_tail_start(stmt, "title") {
+        .Some(offset) => .Some(offset),
+        .None => if ent_starts_keyword(stmt, 0, "title") { .Some("title".len()) } else { .None },
+    }
+    if title_tail_start is .Some(offset) {
+        let raw_title: view str = std.text.trim_view(stmt[offset..stmt.len()])
+        let dec = flw_decode_checked(raw_title, line, col)?
+        charge_label(mut p.budget, dec, line, col)?
+        p.title = .Some(move dec)
+        return
+    }
+    if kw_tail(stmt, "autonumber") is .Some(rest) {
+        p.autonumber = !std.text.eq_ignore_ascii_case(rest, "off")
+        return
+    }
+
+    // Participant / actor declarations (with optional `create` prefix).
+    let decl: view str = match kw_tail(stmt, "create") {
+        .Some(rest) => rest,
+        .None => stmt,
+    }
+    if kw_tail(decl, "participant") is .Some(rest) {
+        p.intern_decl(rest, false, line, col)?
+        return
+    }
+    if kw_tail(decl, "actor") is .Some(rest) {
+        p.intern_decl(rest, true, line, col)?
+        return
+    }
+    if kw_tail(stmt, "destroy") is .Some(rest) {
+        let _ = seq_intern(mut p, rest, false, .None, line, col)?
+        return
+    }
+
+    if kw_tail(stmt, "activate") is .Some(rest) {
+        p.bump_control(line, col)?
+        let who = seq_intern(mut p, rest, false, .None, line, col)?
+        p.events.push(SeqEvent.Activate { who })
+        return
+    }
+    if kw_tail(stmt, "deactivate") is .Some(rest) {
+        p.bump_control(line, col)?
+        let who = seq_intern(mut p, rest, false, .None, line, col)?
+        p.events.push(SeqEvent.Deactivate { who })
+        return
+    }
+    if kw_tail(stmt, "note") is .Some(rest) {
+        seq_parse_note(mut p, rest, line, col)?
+        return
+    }
+
+    // Grouping blocks.
+    if kw_tail(stmt, "loop") is .Some(rest) { seq_open_block(mut p, .Loop, rest, line, col)?; return }
+    if kw_tail(stmt, "alt") is .Some(rest) { seq_open_block(mut p, .Alt, rest, line, col)?; return }
+    if kw_tail(stmt, "opt") is .Some(rest) { seq_open_block(mut p, .Opt, rest, line, col)?; return }
+    if kw_tail(stmt, "par") is .Some(rest) { seq_open_block(mut p, .Par, rest, line, col)?; return }
+    if kw_tail(stmt, "critical") is .Some(rest) { seq_open_block(mut p, .Critical, rest, line, col)?; return }
+    if kw_tail(stmt, "break") is .Some(rest) { seq_open_block(mut p, .Break, rest, line, col)?; return }
+    if kw_tail(stmt, "rect") is .Some(rest) { seq_open_block(mut p, .Rect, rest, line, col)?; return }
+
+    if kw_tail(stmt, "else") is .Some(rest) {
+        p.push_divider(.Alt, "'else' outside an 'alt' block", rest, line, col)?
+        return
+    }
+    if kw_tail(stmt, "and") is .Some(rest) {
+        p.push_divider(.Par, "'and' outside a 'par' block", rest, line, col)?
+        return
+    }
+    if kw_tail(stmt, "option") is .Some(rest) {
+        p.push_divider(.Critical, "'option' outside a 'critical' block", rest, line, col)?
+        return
+    }
+    if std.text.eq_ignore_ascii_case(stmt, "end") {
+        if p.block_stack.len() == 0 {
+            fail .Syntax { line, col, message: "unexpected 'end' without matching block" }
+        }
+        let new_len = p.block_stack.len() - 1
+        p.block_stack.truncate(new_len)
+        p.block_lines.truncate(new_len)
+        p.block_cols.truncate(new_len)
+        p.events.push(SeqEvent.BlockEnd)
+        return
+    }
+
+    // Message: `A ->> [+|-] B [: label]`
+    let colon_opt = seq_find_byte(stmt, ':')
+    let lhs_end = match colon_opt { .Some(c) => c, .None => stmt.len() }
+    let lhs: view str = stmt[0..lhs_end]
+    let .Some(ar) = seq_find_arrow(lhs) else {
+        fail .Syntax { line, col, message: "unrecognized sequence diagram statement" }
+    }
+    let from_raw: view str = std.text.trim_view(lhs[0..ar.at])
+    let to_part: view str = std.text.trim_view(lhs[ar.at + ar.len..lhs.len()])
+    let activate_to = false
+    let deactivate_from = false
+    let to_raw: view str = if to_part.len() > 0 && to_part.byte(0) == '+' {
+        activate_to = true
+        std.text.trim_view(to_part[1..to_part.len()])
+    } else if to_part.len() > 0 && to_part.byte(0) == '-' {
+        deactivate_from = true
+        std.text.trim_view(to_part[1..to_part.len()])
+    } else {
+        to_part
+    }
+    let from = seq_intern(mut p, from_raw, false, .None, line, col)?
+    let to = seq_intern(mut p, to_raw, false, .None, line, col)?
+    seq_bump_item(mut p, line, col)?
+    let label = match colon_opt {
+        .Some(c) => {
+            let raw_label: view str = std.text.trim_view(stmt[c + 1..stmt.len()])
+            flw_decode_checked(raw_label, line, col)?
+        },
+        .None => "",
+    }
+    charge_label(mut p.budget, label, line, col)?
+    p.events.push(SeqEvent.Message {
+        from,
+        to,
+        dotted: ar.dotted,
+        head_from: ar.head_from,
+        head_to: ar.head_to,
+        label: move label,
+        activate_to,
+        deactivate_from,
+    })
+}
+
+priv fn seq_parse_sequence(src: str, limits: Limits, header: HeaderInfo) -> Sequence fails { Error } {
+    let p = SeqParser {
+        participants: [],
+        part_map: std.BTreeMap.new(),
+        events: [],
+        block_stack: [],
+        block_lines: [],
+        block_cols: [],
+        block_count: 0,
+        msg_count: 0,
+        control_count: 0,
+        title: .None,
+        autonumber: false,
+        limits,
+        budget: ParseBudget {},
+    }
+    if header.title is .Some(header_title) {
+        charge_label(mut p.budget, header_title, 1, 1)?
+        p.title = .Some(header_title.clone())
+    }
+
+    let n = src.len()
+    let i = header.body_start
+    let line = header.body_line
+    let line_start = header.body_line_start
+    while i < n {
+        let (next_i, next_line, next_line_start) = skip_stmt_trivia(src, i, line, line_start)?
+        i = next_i
+        line = next_line
+        line_start = next_line_start
+        if i >= n { break }
+        let stmt_start = i
+        let stmt_col = source_col(i, line_start)
+        if SeqParser.is_ignored_directive_at(src, stmt_start) {
+            i = scan_stmt_end(src, stmt_start, .Stop, .Ignore)
+            continue
+        }
+        let allow_entity_semi = !ent_starts_keyword(src, stmt_start, "rect")
+        while i < n {
+            let cb = src.byte(i)
+            if ent_is_nl(cb) { break }
+            if cb == ';' && !(allow_entity_semi && ent_is_entity_semi(src, i, stmt_start)) { break }
+            if cb == '%' && i + 1 < n && src.byte(i + 1) == '%' { break }
+            i += 1
+        }
+        seq_parse_stmt(mut p, src[stmt_start..i], line, stmt_col)?
+    }
+
+    if p.block_stack.len() > 0 {
+        let top = p.block_stack.len() - 1
+        fail .Syntax { line: p.block_lines[top], col: p.block_cols[top], message: "unclosed sequence diagram block" }
+    }
+    if p.participants.len() == 0 {
+        fail .Syntax { line: header.header_line, col: header.header_col, message: "sequence diagram has no participants" }
+    }
+
+    Sequence {
+        title: move p.title,
+        autonumber: p.autonumber,
+        participants: move p.participants,
+        events: move p.events,
+    }
+}
+
+priv fn seq_line(mut strokes: Vec<Stroke>, x0: f32, y0: f32, x1: f32, y1: f32, c: color.Rgba, w: f32, dashed: bool, layer: u8) {
+    let dash_period = if dashed { SEQ_DASH_PERIOD } else { 0.0 }
+    let stroke = rte_line_stroke(Pt.new(x0, y0), Pt.new(x1, y1), w, dash_period, c, layer, 0)
+    stroke.round_cap = !dashed
+    strokes.push(stroke)
+}
+
+priv fn SeqArrow.pullback(head: SeqArrow) -> f32 {
+    if head is .Filled { SEQ_ARROW_LEN * 0.7 } else { 0.0 }
+}
+
+/// Emits a horizontal arrowhead pointing along `dir` (`+1.0` right, `-1.0` left) with tip at `(tx, ty)`.
+priv fn seq_emit_arrow(
+    mut fills: Vec<Fill>,
+    mut tris: Vec<SceneTri>,
+    mut strokes: Vec<Stroke>,
+    mut markers: Vec<Scene.Marker>,
+    tx: f32,
+    ty: f32,
+    dir: f32,
+    head: SeqArrow,
+    c: color.Rgba,
+    sw: f32,
+) {
+    let bx = tx - dir * SEQ_ARROW_LEN
+    let dir_pt = Pt.new(dir, 0.0)
+    match head {
+        .None => {},
+        .Filled => {
+            let from = tris.len().to_u32()
+            tris.push(SceneTri {
+                a: Pt { x: tx, y: ty },
+                b: Pt { x: bx, y: ty - SEQ_ARROW_HALF },
+                c: Pt { x: bx, y: ty + SEQ_ARROW_HALF },
+                sharp_bits: 0,
+            })
+            fills.push(Fill.Tris { from, len: 1, color: c, layer: 1 })
+            markers.push(Scene.Marker { kind: .FilledArrow, at: Pt.new(tx, ty), dir: dir_pt, color: c })
+        },
+        .Open => {
+            let stroke_from = strokes.len().to_u32()
+            seq_line(mut strokes, bx, ty - SEQ_ARROW_HALF, tx, ty, c, sw, false, 1)
+            seq_line(mut strokes, bx, ty + SEQ_ARROW_HALF, tx, ty, c, sw, false, 1)
+            markers.push(Scene.Marker { kind: .OpenArrow, at: Pt.new(tx, ty), dir: dir_pt, color: c, from: stroke_from, len: 2 })
+        },
+        .Cross => {
+            let cx = tx - dir * SEQ_ARROW_HALF
+            let stroke_from = strokes.len().to_u32()
+            seq_line(mut strokes, cx - SEQ_ARROW_HALF, ty - SEQ_ARROW_HALF, cx + SEQ_ARROW_HALF, ty + SEQ_ARROW_HALF, c, sw, false, 1)
+            seq_line(mut strokes, cx - SEQ_ARROW_HALF, ty + SEQ_ARROW_HALF, cx + SEQ_ARROW_HALF, ty - SEQ_ARROW_HALF, c, sw, false, 1)
+            markers.push(Scene.Marker { kind: .Cross, at: Pt.new(cx, ty), dir: dir_pt, color: c, from: stroke_from, len: 2 })
+        },
+    }
+}
+
+priv fn seq_emit_lines(
+    mut labels: Vec<Label>,
+    tag: u8,
+    id: u64,
+    ml: MeasuredLines,
+    x: f32,
+    y: f32,
+    w: f32,
+    font: FontSpec,
+    align: TextAlign,
+    c: color.Rgba,
+    is_edge: bool,
+    group: u32 = 0,
+) fails { Error } {
+    for li in 0..ml.lines.len() {
+        let txt = ml.lines[li]
+        if txt.len() == 0 { continue }
+        if labels.len() >= MAX_TOTAL_LABELS {
+            fail .LimitExceeded { kind: .Labels, limit: MAX_TOTAL_LABELS, line: 1, col: 1 }
+        }
+        labels.push(Label {
+            key: rte_label_key(tag, id, li),
+            text: txt.clone(),
+            x,
+            y: y + li.to_f32() * ml.line_h,
+            w,
+            h: ml.line_h,
+            font,
+            align,
+            color: c,
+            group,
+            is_edge_label: is_edge,
+        })
+    }
+}
+
+priv fn seq_emit_participant(
+    mut fills: Vec<Fill>,
+    mut strokes: Vec<Stroke>,
+    mut labels: Vec<Label>,
+    tag: u8,
+    idx: u64,
+    is_actor: bool,
+    ml: MeasuredLines,
+    cx: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    font: FontSpec,
+    style: Style,
+) fails { Error } {
+    let x = cx - w * 0.5
+    if is_actor {
+        let head_r: f32 = 6.0
+        let head_cy = y + 2.0 + head_r
+        let neck_y = head_cy + head_r
+        let hip_y = neck_y + 10.0
+        let foot_y = hip_y + 8.0
+        let arm_y = neck_y + 4.0
+        fills.push(Fill.Rect { x: cx - head_r, y: head_cy - head_r, w: head_r * 2.0, h: head_r * 2.0, radius: head_r, corners: .Circle, color: style.node_fill, layer: 2 })
+        strokes.push(rte_arc_stroke(cx, head_cy, head_r, 0.0, std.f32.TAU, 1.4, 0.0, style.node_border, 2, 0))
+        seq_line(mut strokes, cx, neck_y, cx, hip_y, style.node_border, 1.4, false, 2)
+        seq_line(mut strokes, cx - 9.0, arm_y, cx + 9.0, arm_y, style.node_border, 1.4, false, 2)
+        seq_line(mut strokes, cx, hip_y, cx - 7.0, foot_y, style.node_border, 1.4, false, 2)
+        seq_line(mut strokes, cx, hip_y, cx + 7.0, foot_y, style.node_border, 1.4, false, 2)
+        let ty = y + SEQ_ACTOR_FIG_H + std.f32.max(0.0, (h - SEQ_ACTOR_FIG_H - ml.h) * 0.5)
+        seq_emit_lines(mut labels, tag, idx, ml, x, ty, w, font, .Center, style.text, false)?
+        return
+    }
+    let r: f32 = 6.0
+    fills.push(Fill.Rect { x, y, w, h, radius: r, corners: .Rounded, color: style.node_fill, layer: 2 })
+    rte_emit_rounded_rect_border(Rect.new(x, y, w, h), r, 1.25, 0.0, style.node_border, 2, 0, mut strokes)
+    let ty = y + std.f32.max(0.0, (h - ml.h) * 0.5)
+    seq_emit_lines(mut labels, tag, idx, ml, x, ty, w, font, .Center, style.text, false)?
+}
+
+priv fn seq_pop_f32(mut v: Vec<f32>) -> Option<f32> {
+    if v.len() == 0 { return .None }
+    let val = v[v.len() - 1]
+    v.truncate(v.len() - 1)
+    .Some(val)
+}
+
+priv fn seq_pop_block(mut v: Vec<SeqOpenBlock>) -> Option<SeqOpenBlock> {
+    try { .Some(v.pop()?) } catch { std.NotFound => .None }
+}
+
+priv fn seq_expand_blocks(mut open: Vec<SeqOpenBlock>, lo: f32, hi: f32) {
+    for i in 0..open.len() {
+        if !open[i].has_span {
+            open[i].min_x = lo
+            open[i].max_x = hi
+            open[i].has_span = true
+        } else {
+            if lo < open[i].min_x { open[i].min_x = lo }
+            if hi > open[i].max_x { open[i].max_x = hi }
+        }
+    }
+}
+
+priv fn seq_spread_gap(mut gaps: Vec<f32>, lo: u64, hi: u64, need: f32) {
+    if hi <= lo { return }
+    let cur: f32 = 0.0
+    for k in lo..hi { cur += gaps[k] }
+    if need <= cur { return }
+    let add = (need - cur) / (hi - lo).to_f32()
+    for k in lo..hi { gaps[k] += add }
+}
+
+/// Resolves activation opens, closes, and self-message right-edge offsets once per event so the
+/// horizontal spacing pass and vertical emission pass share one set of activation transitions.
+priv fn Sequence.resolve_activations(seq: Sequence) -> Vec<Sequence.ActivationStep> {
+    let participant_count = seq.participants.len()
+    let depths: Vec<u64> = Vec.filled(participant_count, 0)
+    let steps: Vec<Sequence.ActivationStep> = Vec.with_capacity(seq.events.len())
+    for event_index in 0..seq.events.len() {
+        let step = Sequence.ActivationStep {}
+        match seq.events[event_index] {
+            .Activate { who } => {
+                let participant = who.to_u64()
+                if participant < participant_count && depths[participant] < SEQ_MAX_ACT_DEPTH {
+                    depths[participant] += 1
+                    step.open = .Some(participant)
+                }
+            },
+            .Deactivate { who } => {
+                let participant = who.to_u64()
+                if participant < participant_count && depths[participant] > 0 {
+                    depths[participant] -= 1
+                    step.close = .Some(participant)
+                }
+            },
+            .Message { from, to, activate_to, deactivate_from, .. } => {
+                let sender = from.to_u64()
+                let receiver = to.to_u64()
+                if sender < participant_count && receiver < participant_count {
+                    if activate_to && depths[receiver] < SEQ_MAX_ACT_DEPTH {
+                        depths[receiver] += 1
+                        step.open = .Some(receiver)
+                    }
+                    if sender == receiver {
+                        step.self_offset = Sequence.activation_right_offset(depths[sender])
+                    }
+                    if deactivate_from && depths[sender] > 0 {
+                        depths[sender] -= 1
+                        step.close = .Some(sender)
+                    }
+                }
+            },
+            _ => {},
+        }
+        steps.push(step)
+    }
+    steps
+}
+
+priv fn Sequence.activation_right_offset(depth: u64) -> f32 {
+    if depth == 0 {
+        0.0
+    } else {
+        SEQ_ACT_W * 0.5 + (depth - 1).to_f32() * SEQ_ACT_STEP
+    }
+}
+
+priv fn Sequence.record_lifeline_cut(
+    mut cuts: Vec<Vec<RteInterval>>,
+    mut total_cuts: u64,
+    centers: Vec<f32>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) fails { Error } {
+    if width < 0.0 || height <= 0.0 { return }
+    let right = x + width
+    let low: u64 = 0
+    let high = centers.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if centers[mid] < x {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let interval = RteInterval { lo: y, hi: y + height }
+    let index = low
+    while index < centers.len() && centers[index] <= right {
+        if total_cuts >= SEQ_MAX_LIFELINE_CUTS {
+            fail .LimitExceeded { kind: .Canvas, limit: SEQ_MAX_LIFELINE_CUTS, line: 1, col: 1 }
+        }
+        cuts[index].push(interval)
+        total_cuts += 1
+        index += 1
+    }
+}
+
+priv fn Sequence.emit_activation(
+    mut fills: Vec<Fill>,
+    mut strokes: Vec<Stroke>,
+    mut cuts: Vec<Vec<RteInterval>>,
+    mut total_cuts: u64,
+    centers: Vec<f32>,
+    participant: u64,
+    depth: u64,
+    start_y: f32,
+    end_y: f32,
+    style: Style,
+) fails { Error } {
+    let x = centers[participant] + Sequence.activation_right_offset(depth + 1) - SEQ_ACT_W
+    let height = std.f32.max(6.0, end_y - start_y)
+    fills.push(.Rect { x, y: start_y, w: SEQ_ACT_W, h: height, radius: 0.0, corners: .Sharp, color: style.node_fill, layer: 1 })
+    rte_emit_rect_border(Rect.new(x, start_y, SEQ_ACT_W, height), 1.0, 0.0, style.node_border, 1, 0, mut strokes)
+    Sequence.record_lifeline_cut(mut cuts, mut total_cuts, centers, x, start_y, SEQ_ACT_W, height)?
+}
+
+priv fn Sequence.emit_lifeline(
+    mut strokes: Vec<Stroke>,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    mut cuts: Vec<RteInterval>,
+    line_color: color.Rgba,
+) {
+    if bottom <= top { return }
+    rte_sort_intervals(mut cuts)
+    let cursor = top
+    for i in 0..cuts.len() {
+        let cut = cuts[i]
+        let cut_start = std.f32.max(top, cut.lo)
+        let cut_end = std.f32.min(bottom, cut.hi)
+        if cut_end <= cut_start { continue }
+        if cut_start > cursor {
+            seq_line(mut strokes, x, cursor, x, cut_start, line_color, 1.0, true, 0)
+        }
+        if cut_end > cursor { cursor = cut_end }
+        if cursor >= bottom { return }
+    }
+    if bottom > cursor {
+        seq_line(mut strokes, x, cursor, x, bottom, line_color, 1.0, true, 0)
+    }
+}
+
+priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -> Scene fails { Error } {
+    let np = seq.participants.len()
+    if np == 0 {
+        fail .Syntax { line: 1, col: 1, message: "sequence diagram has no participants" }
+    }
+    let padding = clamp_finite(style.padding, 0.0, 200.0, 20.0)
+    let node_gap = clamp_finite(style.node_spacing, 12.0, 400.0, 36.0)
+    let pad_x = clamp_finite(style.node_pad_x, 4.0, 100.0, 16.0)
+    let pad_y = clamp_finite(style.node_pad_y, 2.0, 100.0, 10.0)
+    let min_w = clamp_finite(style.min_node_w, 24.0, 400.0, 48.0)
+    let min_h = clamp_finite(style.min_node_h, 20.0, 200.0, 34.0)
+    let wrap_w = clamp_finite(style.wrap_width, 60.0, 1000.0, 200.0)
+
+    let node_font = FontSpec { size_pt: clamp_finite(style.font_pt, 6.0, 48.0, 12.0), weight: 500 }
+    let edge_font = FontSpec { size_pt: clamp_finite(style.edge_font_pt, 6.0, 48.0, 11.0), weight: 400 }
+    let tag_font = FontSpec { size_pt: std.f32.max(6.0, edge_font.size_pt - 1.0), weight: 600 }
+    let title_font = FontSpec { size_pt: clamp_finite(style.title_font_pt, 8.0, 64.0, 14.0), weight: 600 }
+
+    let budget = ParseBudget {}
+    let title_ml = match seq.title {
+        .Some(t) => {
+            charge_label(mut budget, t, 1, 1)?
+            msr_measure_text(m, t, title_font, 0.0)?
+        },
+        .None => MeasuredLines { lines: [], w: 0.0, h: 0.0, line_h: 0.0 },
+    }
+
+    // 1. Measure participant headers.
+    let part_ml: Vec<MeasuredLines> = []
+    let box_w: Vec<f32> = []
+    let hdr_h = min_h
+    for i in 0..np {
+        let part = seq.participants[i]
+        charge_label(mut budget, part.label, 1, 1)?
+        let ml = msr_measure_text(m, part.label, node_font, wrap_w)?
+        let w = std.f32.max(min_w, ml.w + pad_x * 2.0)
+        let h = if part.is_actor {
+            std.f32.max(min_h, SEQ_ACTOR_FIG_H + ml.h + 4.0)
+        } else {
+            std.f32.max(min_h, ml.h + pad_y * 2.0)
+        }
+        if h > hdr_h { hdr_h = h }
+        box_w.push(w)
+        part_ml.push(move ml)
+    }
+
+    // 2. Measure event labels and track maximum block nesting depth.
+    let ev_ml: Vec<MeasuredLines> = []
+    let msg_num: u64 = 0
+    let cur_depth: u64 = 0
+    let max_depth: u64 = 0
+    for ei in 0..seq.events.len() {
+        let ml = match seq.events[ei] {
+            .Message { label, .. } => {
+                msg_num += 1
+                if seq.autonumber {
+                    let _ = flw_check_label(label, 1, 1)?
+                    let shown = if label.len() > 0 { "$msg_num. $label" } else { "$msg_num" }
+                    charge_label(mut budget, shown, 1, 1)?
+                    msr_measure_text(m, shown, edge_font, wrap_w)?
+                } else {
+                    charge_label(mut budget, label, 1, 1)?
+                    msr_measure_text(m, label, edge_font, wrap_w)?
+                }
+            },
+            .Note { text, .. } => {
+                charge_label(mut budget, text, 1, 1)?
+                msr_measure_text(m, text, edge_font, wrap_w)?
+            },
+            .BlockStart { label, .. } => {
+                cur_depth += 1
+                if cur_depth > max_depth { max_depth = cur_depth }
+                charge_label(mut budget, label, 1, 1)?
+                msr_measure_text(m, label, edge_font, wrap_w)?
+            },
+            .BlockDivider { label } => {
+                charge_label(mut budget, label, 1, 1)?
+                msr_measure_text(m, label, edge_font, wrap_w)?
+            },
+            .BlockEnd => {
+                if cur_depth > 0 { cur_depth -= 1 }
+                MeasuredLines { lines: [], w: 0.0, h: 0.0, line_h: 0.0 }
+            },
+            .Activate { .. } | .Deactivate { .. } => {
+                MeasuredLines { lines: [], w: 0.0, h: 0.0, line_h: 0.0 }
+            },
+        }
+        ev_ml.push(move ml)
+    }
+
+    // 3. Solve horizontal participant center positions.
+    let gaps: Vec<f32> = []
+    for i in 0..np - 1 {
+        gaps.push((box_w[i] + box_w[i + 1]) * 0.5 + node_gap)
+    }
+    let left_extra = box_w[0] * 0.5
+    let right_extra = box_w[np - 1] * 0.5
+    let activation_steps = seq.resolve_activations()
+    for ei in 0..seq.events.len() {
+        let ml = ev_ml[ei]
+        match seq.events[ei] {
+            .Message { from, to, .. } => {
+                let a = from.to_u64()
+                let b = to.to_u64()
+                if a >= np || b >= np { continue }
+                if a == b {
+                    let need = activation_steps[ei].self_offset + SEQ_SELF_W + 10.0 + ml.w + 14.0
+                    if a + 1 < np {
+                        if need > gaps[a] { gaps[a] = need }
+                    } else if need > right_extra {
+                        right_extra = need
+                    }
+                } else {
+                    let lo = if a < b { a } else { b }
+                    let hi = if a < b { b } else { a }
+                    seq_spread_gap(mut gaps, lo, hi, ml.w + 32.0)
+                }
+            },
+            .Note { pos, from, to, .. } => {
+                let nw = std.f32.max(40.0, ml.w + SEQ_NOTE_PAD_X * 2.0)
+                let a = from.to_u64()
+                let b = to.to_u64()
+                if a >= np || b >= np { continue }
+                match pos {
+                    .LeftOf => {
+                        let need = nw + 24.0
+                        if a > 0 {
+                            if need > gaps[a - 1] { gaps[a - 1] = need }
+                        } else if nw + 12.0 > left_extra {
+                            left_extra = nw + 12.0
+                        }
+                    },
+                    .RightOf => {
+                        let need = nw + 24.0
+                        if a + 1 < np {
+                            if need > gaps[a] { gaps[a] = need }
+                        } else if nw + 12.0 > right_extra {
+                            right_extra = nw + 12.0
+                        }
+                    },
+                    .Over => {
+                        let lo = if a < b { a } else { b }
+                        let hi = if a < b { b } else { a }
+                        if lo == hi {
+                            let half = nw * 0.5
+                            let need = half + 12.0
+                            if lo > 0 {
+                                if need > gaps[lo - 1] { gaps[lo - 1] = need }
+                            } else if half > left_extra {
+                                left_extra = half
+                            }
+                            if lo + 1 < np {
+                                if need > gaps[lo] { gaps[lo] = need }
+                            } else if half > right_extra {
+                                right_extra = half
+                            }
+                        } else {
+                            seq_spread_gap(mut gaps, lo, hi, nw - 16.0)
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let block_margin = if max_depth > 0 {
+        SEQ_BLOCK_PAD_X + (max_depth - 1).to_f32() * SEQ_BLOCK_STEP_X
+    } else {
+        0.0
+    }
+    let cx: Vec<f32> = []
+    let cur_x = padding + left_extra + block_margin
+    cx.push(cur_x)
+    for i in 0..gaps.len() {
+        cur_x += gaps[i]
+        cx.push(cur_x)
+    }
+    let content_right = cx[np - 1] + right_extra + block_margin
+    let final_w = std.f32.max(content_right + padding, title_ml.w + padding * 2.0)
+    check_canvas_dim(final_w)?
+    let base_right = final_w - padding
+
+    // 4. Vertical pass: emit events, activation bars, and grouping blocks.
+    let fills: Vec<Fill> = []
+    let tris: Vec<SceneTri> = []
+    let strokes: Vec<Stroke> = []
+    let labels: Vec<Label> = []
+    let markers: Vec<Scene.Marker> = []
+
+    let title_h = if title_ml.h > 0.0 { title_ml.h + 12.0 } else { 0.0 }
+    let top_hdr_y = padding + title_h
+    let body_top = top_hdr_y + hdr_h
+    let y = body_top + 18.0
+    check_canvas_dim(y)?
+
+    let act_starts: Vec<Vec<f32>> = []
+    let lifeline_cuts: Vec<Vec<RteInterval>> = []
+    let total_lifeline_cuts: u64 = 0
+    for _ in 0..np {
+        act_starts.push([])
+        lifeline_cuts.push([])
+    }
+    let open_blocks: Vec<SeqOpenBlock> = []
+    let block_fills: Vec<Sequence.BlockFill> = []
+    let block_id: u64 = 0
+
+    for ei in 0..seq.events.len() {
+        let ml = ev_ml[ei]
+        let step = activation_steps[ei]
+        match seq.events[ei] {
+            .Activate => {
+                if step.open is .Some(participant) {
+                    act_starts[participant].push(y)
+                }
+            },
+            .Deactivate => {
+                if step.close is .Some(participant) && seq_pop_f32(mut act_starts[participant]) is .Some(sy) {
+                    Sequence.emit_activation(mut fills, mut strokes, mut lifeline_cuts, mut total_lifeline_cuts, cx, participant, act_starts[participant].len(), sy, y, style)?
+                }
+            },
+            .Message { from, to, dotted, head_from, head_to, .. } => {
+                let a = from.to_u64()
+                let b = to.to_u64()
+                if a >= np || b >= np { continue }
+                if a == b {
+                    let lh = std.f32.max(SEQ_SELF_H, ml.h)
+                    let y0 = y + 4.0
+                    let y1 = y0 + SEQ_SELF_H
+                    if step.open is .Some(participant) {
+                        act_starts[participant].push(y0)
+                    }
+                    let x0 = cx[a] + step.self_offset
+                    let x1 = x0 + SEQ_SELF_W
+                    let start_x = x0 + head_from.pullback()
+                    let end_x = x0 + head_to.pullback()
+                    seq_line(mut strokes, start_x, y0, x1, y0, style.line, 1.4, dotted, 1)
+                    seq_line(mut strokes, x1, y0, x1, y1, style.line, 1.4, dotted, 1)
+                    seq_line(mut strokes, x1, y1, end_x, y1, style.line, 1.4, dotted, 1)
+                    seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, y1, -1.0, head_to, style.line, 1.4)
+                    if head_from != .None {
+                        seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, y0, -1.0, head_from, style.line, 1.4)
+                    }
+                    if ml.h > 0.0 {
+                        let ty = y0 + (SEQ_SELF_H - ml.h) * 0.5
+                        seq_emit_lines(mut labels, 'm', ei, ml, x1 + 6.0, std.f32.max(y, ty), ml.w, edge_font, .Left, style.text, true)?
+                    }
+                    seq_expand_blocks(mut open_blocks, cx[a], x1 + 6.0 + ml.w)
+                    if step.close is .Some(participant) && seq_pop_f32(mut act_starts[participant]) is .Some(sy) {
+                        Sequence.emit_activation(mut fills, mut strokes, mut lifeline_cuts, mut total_lifeline_cuts, cx, participant, act_starts[participant].len(), sy, y1, style)?
+                    }
+                    y += lh + SEQ_ROW_GAP + 6.0
+                } else {
+                    let x0 = cx[a]
+                    let x1 = cx[b]
+                    let dir: f32 = if x1 > x0 { 1.0 } else { -1.0 }
+                    let lo = if x0 < x1 { x0 } else { x1 }
+                    let hi = if x0 < x1 { x1 } else { x0 }
+                    let line_y = y + ml.h + 4.0
+                    if ml.h > 0.0 {
+                        let lw = std.f32.max(ml.w, hi - lo)
+                        let lx = (lo + hi - lw) * 0.5
+                        seq_emit_lines(mut labels, 'm', ei, ml, lx, y, lw, edge_font, .Center, style.text, true)?
+                    }
+                    let sx = x0 + dir * head_from.pullback()
+                    let ex = x1 - dir * head_to.pullback()
+                    seq_line(mut strokes, sx, line_y, ex, line_y, style.line, 1.4, dotted, 1)
+                    seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x1, line_y, dir, head_to, style.line, 1.4)
+                    if head_from != .None {
+                        seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, line_y, -dir, head_from, style.line, 1.4)
+                    }
+                    seq_expand_blocks(mut open_blocks, lo, hi)
+                    if step.open is .Some(participant) {
+                        act_starts[participant].push(line_y)
+                    }
+                    if step.close is .Some(participant) && seq_pop_f32(mut act_starts[participant]) is .Some(sy) {
+                        Sequence.emit_activation(mut fills, mut strokes, mut lifeline_cuts, mut total_lifeline_cuts, cx, participant, act_starts[participant].len(), sy, line_y, style)?
+                    }
+                    y = line_y + SEQ_ROW_GAP
+                }
+            },
+            .Note { pos, from, to, .. } => {
+                let a = from.to_u64()
+                let b = to.to_u64()
+                if a >= np || b >= np { continue }
+                let base_w = std.f32.max(40.0, ml.w + SEQ_NOTE_PAD_X * 2.0)
+                let nh = std.f32.max(22.0, ml.h + SEQ_NOTE_PAD_Y * 2.0)
+                let nx: f32 = 0.0
+                let nw = base_w
+                match pos {
+                    .LeftOf => { nx = cx[a] - 12.0 - nw },
+                    .RightOf => { nx = cx[a] + 12.0 },
+                    .Over => {
+                        let lo = if a < b { cx[a] } else { cx[b] }
+                        let hi = if a < b { cx[b] } else { cx[a] }
+                        if a != b && hi - lo + 20.0 > nw { nw = hi - lo + 20.0 }
+                        nx = (lo + hi - nw) * 0.5
+                    },
+                }
+                fills.push(Fill.Rect { x: nx, y, w: nw, h: nh, radius: 4.0, corners: .Rounded, color: style.cluster_fill, layer: 2 })
+                rte_emit_rounded_rect_border(Rect.new(nx, y, nw, nh), 4.0, 1.0, 0.0, style.cluster_border, 2, 0, mut strokes)
+                Sequence.record_lifeline_cut(mut lifeline_cuts, mut total_lifeline_cuts, cx, nx, y, nw, nh)?
+                let ty = y + (nh - ml.h) * 0.5
+                seq_emit_lines(mut labels, 'n', ei, ml, nx + SEQ_NOTE_PAD_X, ty, nw - SEQ_NOTE_PAD_X * 2.0, edge_font, .Center, style.text, false)?
+                seq_expand_blocks(mut open_blocks, nx, nx + nw)
+                y += nh + SEQ_ROW_GAP
+            },
+            .BlockStart { kind, fill, .. } => {
+                let depth = open_blocks.len()
+                let hdr = if kind == .Rect { 8.0 } else { std.f32.max(20.0, ml.h + 8.0) }
+                let lbl_copy = MeasuredLines { lines: ml.lines.clone(), w: ml.w, h: ml.h, line_h: ml.line_h }
+                open_blocks.push(SeqOpenBlock {
+                    open_index: ei,
+                    kind,
+                    label: move lbl_copy,
+                    fill,
+                    top_y: y,
+                    min_x: cx[0],
+                    max_x: cx[np - 1],
+                    has_span: false,
+                    depth,
+                    dividers: [],
+                })
+                y += hdr + 6.0
+            },
+            .BlockDivider { .. } => {
+                if open_blocks.len() > 0 {
+                    let top = open_blocks.len() - 1
+                    let lbl_copy = MeasuredLines { lines: ml.lines.clone(), w: ml.w, h: ml.h, line_h: ml.line_h }
+                    open_blocks[top].dividers.push(SeqDivider { event_index: ei, y, text: move lbl_copy })
+                    y += std.f32.max(12.0, ml.h + 8.0)
+                }
+            },
+            .BlockEnd => {
+                if seq_pop_block(mut open_blocks) is .Some(blk) {
+                    let pad = SEQ_BLOCK_PAD_X + (max_depth - 1 - blk.depth).to_f32() * SEQ_BLOCK_STEP_X
+                    let bx = std.f32.max(padding, blk.min_x - pad)
+                    let br = std.f32.min(base_right, blk.max_x + pad)
+                    if blk.child_right is .Some(nested_right) {
+                        br = std.f32.max(br, nested_right + SEQ_BLOCK_STEP_X)
+                    }
+                    let bw = std.f32.max(48.0, br - bx)
+                    let bh = std.f32.max(20.0, y - blk.top_y)
+                    if blk.kind == .Rect {
+                        let bg = match blk.fill { .Some(c) => c, .None => style.cluster_fill }
+                        block_fills.push(Sequence.BlockFill {
+                            open_index: blk.open_index,
+                            fill: .Rect { x: bx, y: blk.top_y, w: bw, h: bh, radius: 4.0, corners: .Rounded, color: bg, layer: 0 },
+                        })
+                    } else {
+                        let tag = seq_block_tag(blk.kind)
+                        let tag_ml = msr_measure_text(m, tag, tag_font, 0.0)?
+                        let tw = tag_ml.w + 12.0
+                        let th = std.f32.max(16.0, tag_ml.h + 4.0)
+                        bw = std.f32.max(bw, tw)
+                        if blk.label.h > 0.0 {
+                            bw = std.f32.max(bw, tw + blk.label.w + 14.0)
+                        }
+                        for divider in blk.dividers {
+                            if divider.text.h > 0.0 {
+                                bw = std.f32.max(bw, divider.text.w + 16.0)
+                            }
+                        }
+                        rte_emit_rounded_rect_border(Rect.new(bx, blk.top_y, bw, bh), 2.0, 1.0, 0.0, style.cluster_border, 0, 0, mut strokes)
+                        block_fills.push(Sequence.BlockFill {
+                            open_index: blk.open_index,
+                            fill: .Rect { x: bx, y: blk.top_y, w: tw, h: th, radius: 0.0, corners: .Sharp, color: style.cluster_fill, layer: 0 },
+                        })
+                        rte_emit_rect_border(Rect.new(bx, blk.top_y, tw, th), 1.0, 0.0, style.cluster_border, 0, 0, mut strokes)
+                        Sequence.record_lifeline_cut(mut lifeline_cuts, mut total_lifeline_cuts, cx, bx, blk.top_y, tw, th)?
+                        seq_emit_lines(mut labels, 'k', block_id, tag_ml, bx + 6.0, blk.top_y + (th - tag_ml.h) * 0.5, tag_ml.w, tag_font, .Left, style.text, false)?
+                        if blk.label.h > 0.0 {
+                            let lx = bx + tw + 8.0
+                            let lw = std.f32.max(blk.label.w, bw - tw - 14.0)
+                            seq_emit_lines(mut labels, 'b', block_id, blk.label, lx, blk.top_y + 3.0, lw, edge_font, .Left, style.muted, false)?
+                        }
+                        for di in 0..blk.dividers.len() {
+                            let divider = blk.dividers[di]
+                            seq_line(mut strokes, bx, divider.y, bx + bw, divider.y, style.cluster_border, 1.0, true, 0)
+                            if divider.text.h > 0.0 {
+                                seq_emit_lines(mut labels, 'd', divider.event_index, divider.text, bx + 8.0, divider.y + 3.0, std.f32.max(divider.text.w, bw - 16.0), edge_font, .Left, style.muted, false)?
+                            }
+                        }
+                    }
+                    let block_right = bx + bw
+                    let needed_width = block_right + padding
+                    if needed_width > final_w {
+                        check_canvas_dim(needed_width)?
+                        final_w = needed_width
+                    }
+                    seq_expand_blocks(mut open_blocks, blk.min_x, blk.max_x)
+                    if open_blocks.len() > 0 {
+                        let parent = open_blocks.len() - 1
+                        open_blocks[parent].child_right = match open_blocks[parent].child_right {
+                            .Some(previous) => .Some(std.f32.max(previous, block_right)),
+                            .None => .Some(block_right),
+                        }
+                    }
+                    block_id += 1
+                    y += 10.0
+                }
+            },
+        }
+        check_canvas_dim(y)?
+    }
+
+    // Emit closed block fills in pre-order so outer rects paint behind nested blocks and badges.
+    block_fills.sort_by { a, b => a.open_index.cmp(b.open_index) }
+    for i in 0..block_fills.len() {
+        fills.push(block_fills[i].fill)
+    }
+
+    let body_bottom = y + 8.0
+    let final_h = body_bottom + hdr_h + padding
+    check_canvas_dim(final_h)?
+    // Close any unclosed activation bars at the bottom of the lifelines.
+    for wi in 0..np {
+        while seq_pop_f32(mut act_starts[wi]) is .Some(sy) {
+            Sequence.emit_activation(mut fills, mut strokes, mut lifeline_cuts, mut total_lifeline_cuts, cx, wi, act_starts[wi].len(), sy, body_bottom, style)?
+        }
+    }
+
+    // 5. Lifelines and top + bottom participant headers.
+    for i in 0..np {
+        Sequence.emit_lifeline(mut strokes, cx[i], body_top, body_bottom, mut lifeline_cuts[i], style.line)
+        let part = seq.participants[i]
+        seq_emit_participant(mut fills, mut strokes, mut labels, 'p', i, part.is_actor, part_ml[i], cx[i], top_hdr_y, box_w[i], hdr_h, node_font, style)?
+        seq_emit_participant(mut fills, mut strokes, mut labels, 'q', i, part.is_actor, part_ml[i], cx[i], body_bottom, box_w[i], hdr_h, node_font, style)?
+    }
+
+    if title_ml.h > 0.0 {
+        let tx = (final_w - title_ml.w) * 0.5
+        seq_emit_lines(mut labels, 't', 0, title_ml, tx, padding, title_ml.w, title_font, .Center, style.text, false)?
+    }
+
+    let fit_scale = compute_fit_scale(style, final_w)
+
+    Scene {
+        kind: .Sequence,
+        dir: .Down,
+        turned: false,
+        title: seq.title.clone(),
+        width: final_w,
+        height: final_h,
+        fit_scale,
+        nodes: [],
+        edges: [],
+        subgraphs: [],
+        fills: move fills,
+        tris: move tris,
+        strokes: move strokes,
+        labels: move labels,
+        markers: move markers,
+    }
+}

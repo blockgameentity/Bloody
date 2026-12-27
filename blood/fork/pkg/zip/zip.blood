@@ -1,0 +1,637 @@
+/// Pure-Blood bounded ZIP reader and deterministic writer (`caps: []`).
+///
+/// Supports stored (method 0) and raw RFC 1951 DEFLATE (method 8) entries through
+/// `std.compress.deflate` and `std.hash.crc32`, single-disk archives, ZIP64 records, UTF-8
+/// entry names (without NUL bytes), data-descriptor entries (bit 3 must match in both local and
+/// central headers per APPNOTE 4.4.4; local header CRC-32 and sizes must match the central
+/// directory or be zero under bit 3), and archive comments. Untouched entries keep their exact
+/// compressed bytes through a read/write roundtrip.
+/// Unsupported or inconsistent forms fail closed with a typed [[Error]].
+namespace zip
+
+priv const ZIP_MAX: u64 = 4_294_967_295
+priv const NAME_MAX: u64 = 65_535
+priv const COMMENT_SCAN_MAX: u64 = 65_557
+priv const RATIO_MAX: u64 = 1_032
+
+priv const SIG_LOCAL: u32 = 0x0403_4b50
+priv const SIG_DATA_DESC: u32 = 0x0807_4b50
+priv const SIG_CENTRAL: u32 = 0x0201_4b50
+priv const SIG_EOCD: u32 = 0x0605_4b50
+priv const SIG_ZIP64_EOCD: u32 = 0x0606_4b50
+priv const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001
+priv const FLAG_OPTIONS: u16 = 0x0006
+priv const FLAG_DESCRIPTOR: u16 = 0x0008
+priv const FLAG_ENHANCED: u16 = 0x0010
+priv const FLAG_PATCHED: u16 = 0x0020
+priv const FLAG_STRONG: u16 = 0x0040
+priv const FLAG_UTF8: u16 = 0x0800
+priv const FLAG_CENTRAL_ENCRYPTED: u16 = 0x2000
+priv const SUPPORTED_FLAGS: u16 = FLAG_OPTIONS | FLAG_DESCRIPTOR | FLAG_UTF8
+
+/// Compression method for one entry.
+@derive(Eq, Show, Copy)
+pub enum Method {
+    Stored
+    Deflated
+}
+
+/// An unsupported ZIP feature named by [[Error.Unsupported]].
+@derive(Eq, Show, Copy)
+pub enum Feature {
+    Encrypted
+    EnhancedDeflate
+    PatchedData
+    UnsupportedFlags { bits: u16 }
+    SplitArchive
+    CompressionMethod { method: u16 }
+}
+
+/// Why an archive, entry or operation was refused.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated
+    Malformed
+    InvalidName { len: u64 }
+    DuplicateEntry
+    Overlap
+    Unsupported { feature: Feature }
+    TooManyEntries { count: u64, limit: u64 }
+    ArchiveTooLarge { size: u64, limit: u64 }
+    EntryTooLarge { size: u64, limit: u64 }
+    AggregateTooLarge { used: u64, size: u64, limit: u64 }
+    InflatedTooLarge { limit: u64 }
+    SizeMismatch
+    CrcMismatch
+    Missing
+}
+
+/// Default ceiling on central-directory entries.
+pub const DEFAULT_MAX_ENTRIES: u64 = 16_384
+/// Default ceiling on the input archive byte length.
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 268_435_456
+/// Default ceiling on one entry's declared uncompressed size.
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 67_108_864
+/// Default ceiling on the sum of declared uncompressed sizes across all entries.
+pub const DEFAULT_MAX_INFLATED_BYTES: u64 = 134_217_728
+/// Default cap on the actual output bytes of one entry decode.
+pub const DEFAULT_MAX_INFLATE_BYTES: u64 = 67_108_864
+
+/// Per-call reader policy. `max_entries` and `max_archive_bytes` bound the directory walk;
+/// `max_entry_bytes` bounds one declared entry; `max_inflated_bytes` bounds the declared
+/// aggregate across the archive; `max_inflate_bytes` bounds the actual output of one decode.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_archive_bytes: u64 = DEFAULT_MAX_ARCHIVE_BYTES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+    pub max_inflated_bytes: u64 = DEFAULT_MAX_INFLATED_BYTES
+    pub max_inflate_bytes: u64 = DEFAULT_MAX_INFLATE_BYTES
+}
+
+pub fn Options.default() -> Options { Options {} }
+
+/// One central-directory entry, including its exact compressed payload and creator/attribute
+/// fields for lossless rewriting. Leaving `version_made_by` at `0` tells [[Archive.to_bytes]] to
+/// emit the entry's version-needed (`20`, or `45` when ZIP64 is used).
+pub struct Entry {
+    pub path: str,
+    pub method: Method,
+    pub crc32: u32,
+    pub uncompressed_size: u64,
+    pub raw_compressed: Vec<u8>,
+    pub version_made_by: u16 = 0,
+    pub external_attrs: u32 = 0,
+}
+
+priv const IDX_EMPTY: u8 = 0x80u8
+priv const IDX_TOMB: u8 = 0xfeu8
+priv const IDX_WYP0: u64 = 0xa076_1d64_78bd_642fu64
+priv const IDX_WYP1: u64 = 0xe703_7ed1_a0b4_28dbu64
+priv const IDX_WYP2: u64 = 0x8ebc_6af0_9c88_c6e3u64
+priv const CRC_COPY_CHUNK: u64 = 65_536u64
+priv const CRC_COPY_THRESHOLD: u64 = 262_144u64
+priv const RAW_SCRATCH_MAX: u64 = 65_536u64
+
+/// Reusable decode tables for [[Archive.bytes_into]] and [[Archive.bytes_at_into]].
+/// Allocates lazily on the first inflated entry and keeps its backing storage across calls.
+pub struct DecodeScratch {
+    priv inflate: std.compress.deflate.InflateScratch,
+}
+
+/// Create an empty reusable decode scratch workspace.
+pub fn DecodeScratch.new() -> DecodeScratch {
+    DecodeScratch { inflate: std.compress.deflate.InflateScratch.new() }
+}
+
+/// A parsed or constructed ZIP archive in central-directory order.
+pub struct Archive {
+    priv items: Vec<Entry>
+    priv index: NameIndex
+    priv compress_scratch: std.compress.deflate.CompressScratch
+    priv raw_scratch: Vec<u8>
+}
+
+/// An empty archive with no entries.
+pub fn Archive.new() -> Archive {
+    Archive {
+        items: Vec.new<Entry>(),
+        index: name_index_new(),
+        compress_scratch: std.compress.deflate.CompressScratch.new(),
+        raw_scratch: Vec.new<u8>(),
+    }
+}
+
+/// Entry metadata and raw compressed bytes in central-directory order.
+pub fn Archive.entries(archive: Archive) -> [Entry] {
+    archive.items.view_of()
+}
+
+/// Consume the archive and move its entries out in central-directory order without cloning names
+/// or compressed payloads. The lookup index is dropped.
+pub fn Archive.into_entries(move archive: Archive) -> Vec<Entry> {
+    let Archive { items, .. } = move archive
+    items
+}
+
+/// The entry index with this exact name, or `.None`. Name normalization (case folding and
+/// separator rewriting) belongs to callers such as OPC.
+@inline
+pub fn Archive.find(archive: Archive, path: str) -> Option<u64> {
+    let h: u64 = hash_name(path)
+    match name_index_find_slot(archive.index, archive.items.view_of(), path, h) {
+        .Some((_, e)) => .Some(e),
+        .None => .None,
+    }
+}
+
+/// Parse one complete ZIP archive with the default [[Options]].
+pub fn Archive.from_bytes(data: [u8]) -> Archive fails { Error } {
+    Archive.from_bytes_with(data, Options.default())?
+}
+
+/// Parse one complete single-disk ZIP archive. Every header and bounds check runs before any
+/// payload is decoded; payload checksums and sizes are verified by [[Archive.bytes_at]],
+/// except when resolving an ambiguous classic ZIP64-locator fallback against an earlier empty
+/// EOCD, which verifies only the covering entry payload(s) within `opts` budgets.
+@overflow(wrap)
+pub fn Archive.from_bytes_with(data: [u8], opts: Options) -> Archive fails { Error } {
+    if data.len() > opts.max_archive_bytes {
+        fail Error.ArchiveTooLarge { size: data.len(), limit: opts.max_archive_bytes }
+    }
+    let dir = zip_directory_with(data, opts)?
+    if dir.count > opts.max_entries {
+        fail Error.TooManyEntries { count: dir.count, limit: opts.max_entries }
+    }
+    let archive = Archive {
+        items: Vec.with_capacity<Entry>(dir.count),
+        index: name_index_with_capacity(dir.count),
+        compress_scratch: std.compress.deflate.CompressScratch.new(),
+        raw_scratch: Vec.new<u8>(),
+    }
+    let dir_start: u64 = dir.offset
+    let dir_end: u64 = dir_start + dir.size
+    let p: u64 = dir_start
+    let total_plain: u64 = 0u64
+    let total_compressed: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let in_order: bool = true
+    for idx in 0..dir.count {
+        let m: CdEntryMeta = read_cd_entry_meta(data, p, dir_end)?
+        let version_made_by = m.version_made_by; let flags = m.flags; let method_raw = m.method_raw
+        let method: Method = if method_raw == 0u16 { Method.Stored } else { Method.Deflated }
+        let crc32 = m.crc32; let compressed = m.compressed; let plain = m.plain
+        let disk = m.disk; let external_attrs = m.external_attrs; let offset = m.offset
+        let next = m.next
+        let name_len: u64 = m.name_end - m.name_at
+        if name_len == 0u64 { fail Error.InvalidName { len: 0u64 } }
+        let name_bytes: [u8] = data[m.name_at..m.name_end]
+        if has_nul_fast(name_bytes) { fail Error.InvalidName { len: name_len } }
+        let path: str = std.bytes.to_str(name_bytes) ?? ""
+        if path.len() != name_len { fail Error.InvalidName { len: name_len } }
+        let name_hash: u64 = hash_name(name_bytes)
+        if !name_index_insert_unique(mut archive.index, archive.items.view_of(), name_bytes, name_hash, idx) {
+            fail Error.DuplicateEntry
+        }
+        let has_sentinel: bool = plain == ZIP_MAX || compressed == ZIP_MAX || offset == ZIP_MAX || disk == 65_535
+        if has_sentinel {
+            zip64_extra(data[m.name_end..m.extra_end], mut plain, mut compressed, mut offset, mut disk)?
+        }
+        if disk != 0u64 { fail Error.Unsupported { feature: .SplitArchive } }
+        if plain > opts.max_entry_bytes {
+            fail Error.EntryTooLarge { size: plain, limit: opts.max_entry_bytes }
+        }
+        if plain > opts.max_inflated_bytes - total_plain {
+            fail Error.AggregateTooLarge { used: total_plain, size: plain, limit: opts.max_inflated_bytes }
+        }
+        total_plain += plain
+        let (start, local_name_end, local_has_zip64) = read_local_header_checked(data, dir_start, offset, flags, method_raw, name_bytes, crc32, compressed, plain)?
+        if compressed > dir_start - total_compressed { fail Error.Overlap }
+        total_compressed += compressed
+        let entry_end: u64 = start + compressed
+        let record_end: u64 = if (flags & FLAG_DESCRIPTOR) == 0u16 {
+            entry_end
+        } else {
+            let central_has_zip64: bool = has_sentinel || extra_has_zip64(data[m.name_end..m.extra_end])
+            entry_record_end(data, offset, entry_end, dir_start, data[local_name_end..start], central_has_zip64, local_has_zip64, crc32, compressed, plain)?
+        }
+        if offset < prev_end { in_order = false }
+        prev_end = record_end
+        let raw = zip_copy(data[start..entry_end])
+        archive.items.push(Entry {
+            path,
+            method,
+            crc32,
+            uncompressed_size: plain,
+            raw_compressed: raw,
+            version_made_by,
+            external_attrs,
+        })
+        p = next
+    }
+    if p != dir_end { fail Error.Malformed }
+    if !in_order { check_overlap_from_dir(data, dir)? }
+    archive
+}
+
+@cold
+priv fn map_deflate_error(err: std.compress.deflate.Error, cap: u64) -> Error {
+    match err {
+        std.compress.deflate.Error.OutputTooLarge => Error.InflatedTooLarge { limit: cap },
+        std.compress.deflate.Error.Truncated => Error.Truncated,
+        std.compress.deflate.Error.Malformed => Error.Malformed,
+        std.compress.deflate.Error.ChecksumMismatch => Error.Malformed,
+        std.compress.deflate.Error.BlockLimit => Error.Malformed,
+        std.compress.deflate.Error.UnsupportedDictionary => Error.Malformed,
+    }
+}
+
+priv fn zip_inflate_checked(raw: [u8], plain_size: u64, crc32: u32, opts: Options) -> Vec<u8> fails { Error } {
+    if ratio_impossible(plain_size, raw.len()) { fail Error.Malformed }
+    let cap: u64 = if plain_size < opts.max_inflate_bytes {
+        plain_size
+    } else {
+        opts.max_inflate_bytes
+    }
+    let inflated: std.compress.deflate.Inflated = try {
+        std.compress.deflate.inflate_consumed(
+            raw,
+            std.compress.deflate.Options { max_out: cap, size_hint: cap },
+            std.compress.deflate.WINDOW,
+        )?
+    } catch {
+        err => fail map_deflate_error(err, cap),
+    }
+    if inflated.consumed != raw.len() { fail Error.Malformed }
+    if inflated.bytes.len() != plain_size { fail Error.SizeMismatch }
+    if std.hash.crc32(inflated.bytes.view_of()) != crc32 { fail Error.CrcMismatch }
+    inflated.bytes
+}
+
+priv fn zip_decode(entry: Entry, opts: Options) -> Vec<u8> fails { Error } {
+    let raw: [u8] = entry.raw_compressed.view_of()
+    if entry.uncompressed_size > opts.max_entry_bytes {
+        fail Error.EntryTooLarge { size: entry.uncompressed_size, limit: opts.max_entry_bytes }
+    }
+    match entry.method {
+        .Stored => {
+            if raw.len() != entry.uncompressed_size { fail Error.SizeMismatch }
+            if entry.uncompressed_size > opts.max_inflate_bytes {
+                fail Error.InflatedTooLarge { limit: opts.max_inflate_bytes }
+            }
+            if std.hash.crc32(raw) != entry.crc32 { fail Error.CrcMismatch }
+            zip_copy(raw)
+        }
+        .Deflated => zip_inflate_checked(raw, entry.uncompressed_size, entry.crc32, opts)?,
+    }
+}
+
+priv fn zip_decode_into(entry: Entry, options: Options, mut scratch: DecodeScratch, mut out: Vec<u8>) -> u64 fails { Error } {
+    let raw: [u8] = entry.raw_compressed.view_of()
+    let plain_size: u64 = entry.uncompressed_size
+    if plain_size > options.max_entry_bytes {
+        fail Error.EntryTooLarge { size: plain_size, limit: options.max_entry_bytes }
+    }
+    let base: u64 = out.len()
+    match entry.method {
+        .Stored => {
+            if raw.len() != plain_size { fail Error.SizeMismatch }
+            if plain_size > options.max_inflate_bytes {
+                fail Error.InflatedTooLarge { limit: options.max_inflate_bytes }
+            }
+            // Stream large warm stored reads once through cache without allocating on corrupt input.
+            if plain_size > CRC_COPY_THRESHOLD && out.cap() - base >= plain_size {
+                if copy_and_crc32_chunked(mut out.items, base, raw) != entry.crc32 {
+                    out.truncate(base)
+                    fail Error.CrcMismatch
+                }
+                return plain_size
+            }
+            if std.hash.crc32(raw) != entry.crc32 { fail Error.CrcMismatch }
+            if plain_size > 0u64 {
+                out.reserve_u8(plain_size)
+                out.items.copy_from_slice(base, raw, 0u64, plain_size)
+            }
+            plain_size
+        }
+        .Deflated => {
+            if ratio_impossible(plain_size, raw.len()) { fail Error.Malformed }
+            let cap: u64 = if plain_size < options.max_inflate_bytes { plain_size } else { options.max_inflate_bytes }
+            errdefer out.truncate(base)
+            let inflated: std.compress.deflate.InflatedInto = try {
+                std.compress.deflate.inflate_consumed_with_scratch_into(
+                    raw,
+                    std.compress.deflate.Options { max_out: cap, size_hint: cap },
+                    std.compress.deflate.WINDOW,
+                    mut scratch.inflate,
+                    mut out,
+                )?
+            } catch {
+                err => fail map_deflate_error(err, cap),
+            }
+            if inflated.consumed != raw.len() { fail Error.Malformed }
+            if inflated.written != plain_size { fail Error.SizeMismatch }
+            if std.hash.crc32(out.view_range(base, base + plain_size)) != entry.crc32 { fail Error.CrcMismatch }
+            plain_size
+        }
+    }
+}
+
+/// Decode entry `index` into its verified uncompressed bytes.
+pub fn Archive.bytes_at(archive: Archive, index: u64, opts: Options) -> Vec<u8> fails { Error } {
+    if index >= archive.items.len() { fail Error.Missing }
+    zip_decode(archive.items[index], opts)?
+}
+
+/// Decode the exact-name entry `path` into its verified uncompressed bytes.
+pub fn Archive.bytes(archive: Archive, path: str, opts: Options) -> Vec<u8> fails { Error } {
+    let .Some(i) = Archive.find(archive, path) else { fail Error.Missing }
+    Archive.bytes_at(archive, i, opts)?
+}
+
+/// Decode entry `index` onto the end of `out`, reusing `scratch` and `out`'s allocation, and
+/// return the bytes appended. On failure `out` is truncated back to its prior length.
+pub fn Archive.bytes_at_into(archive: Archive, index: u64, options: Options, mut scratch: DecodeScratch, mut out: Vec<u8>) -> u64 fails { Error } {
+    if index >= archive.items.len() { fail Error.Missing }
+    zip_decode_into(archive.items[index], options, mut scratch, mut out)?
+}
+
+/// Decode the exact-name entry `path` onto the end of `out`, reusing `scratch` and `out`'s
+/// allocation, and return the bytes appended. On failure `out` is truncated back to its prior length.
+pub fn Archive.bytes_into(archive: Archive, path: str, options: Options, mut scratch: DecodeScratch, mut out: Vec<u8>) -> u64 fails { Error } {
+    let .Some(i) = Archive.find(archive, path) else { fail Error.Missing }
+    Archive.bytes_at_into(archive, i, options, mut scratch, mut out)?
+}
+
+/// Reject an invalid entry name before a writer compresses or mutates anything.
+@inline
+priv fn check_entry_name(path: str) fails { Error } {
+    let len = path.len()
+    if len == 0u64 || len > NAME_MAX || has_nul_fast(path) {
+        fail Error.InvalidName { len }
+    }
+}
+
+priv fn check_entry_shape(entry: Entry) fails { Error } {
+    check_entry_name(entry.path)?
+    match entry.method {
+        .Stored => if entry.raw_compressed.len() != entry.uncompressed_size {
+            fail Error.SizeMismatch
+        },
+        .Deflated => if ratio_impossible(entry.uncompressed_size, entry.raw_compressed.len()) {
+            fail Error.Malformed
+        },
+    }
+}
+
+@inline
+priv fn install_entry(mut archive: Archive, move entry: Entry) {
+    let next_i: u64 = archive.items.len()
+    match name_index_upsert(mut archive.index, archive.items.view_of(), entry.path, next_i) {
+        .Some(slot) => archive.items[slot] = move entry,
+        .None => archive.items.push(move entry),
+    }
+}
+
+/// Add or replace an entry from caller-supplied precompressed bytes. `entry.path` selects the
+/// exact name: a replacement keeps its central-directory position and untouched entries keep their
+/// raw payloads, while a new name appends. The caller guarantees `crc32`, `uncompressed_size` and
+/// `raw_compressed` describe the same plain data for `method`; insertion validates only the name in
+/// O(path length) and O(1) shape (stored length equality, exact DEFLATE ratio bound), never scans
+/// `raw_compressed`, and trusts the caller-supplied metadata. [[Archive.bytes]] /
+/// [[Archive.bytes_at]] still verify size and CRC-32 on access.
+pub fn Archive.put_entry(mut archive: Archive, move entry: Entry) -> () fails { Error } {
+    check_entry_shape(entry)?
+    install_entry(mut archive, move entry)
+}
+
+/// Add or replace `path` from plain bytes. Existing unrelated entries keep their exact compressed
+/// payloads; replacing or adding an entry uses `method` deterministically.
+pub fn Archive.put(mut archive: Archive, path: str, plain: [u8], method: Method) -> () fails { Error } {
+    check_entry_name(path)?
+    let (raw, crc32): (Vec<u8>, u32) = match method {
+        .Stored => copy_and_crc32(plain),
+        .Deflated => {
+            let compressed: Vec<u8> = if plain.len() <= RAW_SCRATCH_MAX {
+                archive.raw_scratch.clear()
+                let _ = std.compress.deflate.deflate_with_scratch_into(plain, mut archive.compress_scratch, mut archive.raw_scratch)
+                zip_copy(archive.raw_scratch.view_of())
+            } else {
+                let dst: Vec<u8> = Vec.with_capacity<u8>(plain.len() / 2u64 + 64u64)
+                let _ = std.compress.deflate.deflate_with_scratch_into(plain, mut archive.compress_scratch, mut dst)
+                dst
+            }
+            (compressed, std.hash.crc32(plain))
+        }
+    }
+    let entry = Entry {
+        path: path.clone(),
+        method,
+        crc32,
+        uncompressed_size: plain.len(),
+        raw_compressed: raw,
+    }
+    install_entry(mut archive, move entry)
+}
+
+/// Remove the exact-name entry `path`, keeping remaining entries in order.
+pub fn Archive.remove(mut archive: Archive, path: str) -> bool {
+    let h = hash_name(path)
+    let .Some((slot, i)) = name_index_find_slot(
+        archive.index,
+        archive.items.view_of(),
+        path,
+        h,
+    ) else {
+        return false
+    }
+    if i >= archive.items.len() { return false }
+    name_index_remove(mut archive.index, archive.items.view_of(), slot, i)
+    let _ = archive.items.try_remove(i)
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn write_zip64_extra_buf(mut out: buf<u8>, pos: u64, extra: u16, big: bool, distant: bool, plain: u64, compressed: u64, offset: u64) -> u64 {
+    let buf: [u8; 28] = [0u8; 28]
+    std.bytes.store_u16_le_slice(mut buf, 0u64, 1u16)
+    std.bytes.store_u16_le_slice(mut buf, 2u64, extra - 4u16)
+    let at: u64 = 4u64
+    if big {
+        std.bytes.store_u64_le_slice(mut buf, at, plain)
+        std.bytes.store_u64_le_slice(mut buf, at + 8u64, compressed)
+        at += 16u64
+    }
+    if distant {
+        std.bytes.store_u64_le_slice(mut buf, at, offset)
+        at += 8u64
+    }
+    out.copy_from_slice(pos, buf, 0u64, at)
+    pos + at
+}
+
+@cold
+@overflow(wrap)
+priv fn write_zip64_eocd_buf(mut out: buf<u8>, pos: u64, count: u64, cd_size: u64, cd_start: u64) -> u64 {
+    let buf: [u8; 76] = [0u8; 76]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, SIG_ZIP64_EOCD)
+    std.bytes.store_u64_le_slice(mut buf, 4u64, 44u64)
+    std.bytes.store_u16_le_slice(mut buf, 12u64, 45u16)
+    std.bytes.store_u16_le_slice(mut buf, 14u64, 45u16)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, count)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, count)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, cd_size)
+    std.bytes.store_u64_le_slice(mut buf, 48u64, cd_start)
+    std.bytes.store_u32_le_slice(mut buf, 56u64, SIG_ZIP64_LOCATOR)
+    std.bytes.store_u64_le_slice(mut buf, 64u64, pos)
+    std.bytes.store_u32_le_slice(mut buf, 72u64, 1u32)
+    out.copy_from_slice(pos, buf, 0u64, 76u64)
+    pos + 76u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_local_buf(mut out: buf<u8>, pos: u64, entry: Entry) -> u64 {
+    let raw: [u8] = entry.raw_compressed.view_of()
+    let compressed: u64 = raw.len()
+    let plain: u64 = entry.uncompressed_size
+    let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+    let extra: u32 = if big { 20u32 } else { 0u32 }
+    let w0: u64 = if big { 0x0800_002d_0403_4b50u64 } else { 0x0800_0014_0403_4b50u64 }
+    let nlen: u64 = entry.path.len()
+    let buf: [u8; 30] = [0u8; 30]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, w0)
+    std.bytes.store_u16_le_slice(mut buf, 8u64, method_code(entry.method))
+    std.bytes.store_u16_le_slice(mut buf, 12u64, 33u16)
+    std.bytes.store_u32_le_slice(mut buf, 14u64, entry.crc32)
+    std.bytes.store_u32_le_slice(mut buf, 18u64, if big { 0xffff_ffffu32 } else { compressed.to_u32() })
+    std.bytes.store_u32_le_slice(mut buf, 22u64, if big { 0xffff_ffffu32 } else { plain.to_u32() })
+    std.bytes.store_u32_le_slice(mut buf, 26u64, (nlen.to_u32() & 0xffffu32) | (extra << 16u32))
+    out.copy_from_slice(pos, buf, 0u64, 30u64)
+    let p: u64 = pos + 30u64
+    if nlen > 0u64 {
+        out.copy_from_str(p, entry.path, 0u64, nlen)
+        p += nlen
+    }
+    if big { p = write_zip64_extra_buf(mut out, p, 20u16, true, false, plain, compressed, 0u64) }
+    if compressed > 0u64 {
+        out.copy_from_slice(p, raw, 0u64, compressed)
+        p += compressed
+    }
+    p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_central_buf(mut out: buf<u8>, pos: u64, entry: Entry, offset: u64) -> (u64, u64) {
+    let compressed: u64 = entry.raw_compressed.len()
+    let plain: u64 = entry.uncompressed_size
+    let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+    let distant: bool = offset >= ZIP_MAX
+    let version: u16 = if big || distant { 45u16 } else { 20u16 }
+    let made_by: u16 = if entry.version_made_by == 0u16 { version } else { entry.version_made_by }
+    let extra: u32 = if big {
+        if distant { 28u32 } else { 20u32 }
+    } else if distant {
+        12u32
+    } else {
+        0u32
+    }
+    let nlen: u64 = entry.path.len()
+    let w0: u64 = SIG_CENTRAL.to_u64() | (made_by.to_u64() << 32u64) | (version.to_u64() << 48u64)
+    let buf: [u8; 46] = [0u8; 46]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, w0)
+    std.bytes.store_u32_le_slice(mut buf, 8u64, FLAG_UTF8.to_u32() | (method_code(entry.method).to_u32() << 16u32))
+    std.bytes.store_u16_le_slice(mut buf, 14u64, 33u16)
+    std.bytes.store_u32_le_slice(mut buf, 16u64, entry.crc32)
+    std.bytes.store_u32_le_slice(mut buf, 20u64, if big { 0xffff_ffffu32 } else { compressed.to_u32() })
+    std.bytes.store_u32_le_slice(mut buf, 24u64, if big { 0xffff_ffffu32 } else { plain.to_u32() })
+    std.bytes.store_u32_le_slice(mut buf, 28u64, (nlen.to_u32() & 0xffffu32) | (extra << 16u32))
+    std.bytes.store_u32_le_slice(mut buf, 38u64, entry.external_attrs)
+    std.bytes.store_u32_le_slice(mut buf, 42u64, if distant { 0xffff_ffffu32 } else { offset.to_u32() })
+    out.copy_from_slice(pos, buf, 0u64, 46u64)
+    let p: u64 = pos + 46u64
+    if nlen > 0u64 {
+        out.copy_from_str(p, entry.path, 0u64, nlen)
+        p += nlen
+    }
+    if extra != 0u32 { p = write_zip64_extra_buf(mut out, p, extra.to_u16(), big, distant, plain, compressed, offset) }
+    let next_off: u64 = offset + 30u64 + nlen + (if big { 20u64 } else { 0u64 }) + compressed
+    (p, next_off)
+}
+
+/// Serialize the archive deterministically: fixed UTF-8 flag, fixed DOS timestamp, central-
+/// directory order, preserved `version_made_by` (`0` emits version-needed) and `external_attrs`,
+/// and exact stored raw compressed payloads. ZIP64 records are emitted when the count,
+/// central-directory size or offset needs them.
+pub fn Archive.to_bytes(archive: Archive) -> Vec<u8> {
+    let items: [Entry] = archive.items.view_of()
+    let count: u64 = items.len()
+    let data_len: u64 = 0u64
+    let cd_len: u64 = 0u64
+    for i in 0u64..count {
+        let compressed: u64 = items[i].raw_compressed.len()
+        let plain: u64 = items[i].uncompressed_size
+        let big: bool = compressed >= ZIP_MAX || plain >= ZIP_MAX
+        let distant: bool = data_len >= ZIP_MAX
+        let nlen: u64 = items[i].path.len()
+        let lextra: u64 = if big { 20u64 } else { 0u64 }
+        let cextra: u64 = if big {
+            if distant { 28u64 } else { 20u64 }
+        } else if distant {
+            12u64
+        } else {
+            0u64
+        }
+        data_len += 30u64 + nlen + lextra + compressed
+        cd_len += 46u64 + nlen + cextra
+    }
+    let need_z64: bool = count >= 65_535u64 || data_len >= ZIP_MAX || cd_len >= ZIP_MAX
+    let total: u64 = data_len + cd_len + 22u64 + (if need_z64 { 76u64 } else { 0u64 })
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    let pos: u64 = 0u64
+    for i in 0u64..count {
+        pos = write_local_buf(mut out.items, pos, items[i])
+    }
+    let off: u64 = 0u64
+    for i in 0u64..count {
+        let (np, no) = write_central_buf(mut out.items, pos, items[i], off)
+        pos = np
+        off = no
+    }
+    if need_z64 {
+        pos = write_zip64_eocd_buf(mut out.items, pos, count, cd_len, data_len)
+    }
+    let n: u16 = if count >= 65_535u64 { 65_535u16 } else { count.to_u16() }
+    let eocd: [u8; 22] = [0u8; 22]
+    std.bytes.store_u32_le_slice(mut eocd, 0u64, SIG_EOCD)
+    std.bytes.store_u16_le_slice(mut eocd, 8u64, n)
+    std.bytes.store_u16_le_slice(mut eocd, 10u64, n)
+    std.bytes.store_u32_le_slice(mut eocd, 12u64, zip_narrow(cd_len))
+    std.bytes.store_u32_le_slice(mut eocd, 16u64, zip_narrow(data_len))
+    out.items.copy_from_slice(pos, eocd, 0u64, 22u64)
+    out
+}

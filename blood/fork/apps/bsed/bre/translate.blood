@@ -1,0 +1,296 @@
+/// Identify literal patterns and translate GNU sed BRE and ERE syntax for the regex engine.
+namespace bsed
+
+// ---------------------------------------------------------------------------------------------
+// Literal fast-path probe
+// ---------------------------------------------------------------------------------------------
+
+/// The literal bytes of `raw`, or `.None` when it needs the regex engine at all. This is a pure
+/// pre-pass: it never validates the pattern, only recognises the plainly literal case.
+priv fn probe_literal(raw: [u8], dialect: RegexDialect) -> Option<std.bytes.Bytes> {
+    let bre: bool = match dialect { .Bre => true, .Ere => false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let at_start: bool = true
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == '[' || b == '.' { return .None }
+        if b == '\\' {
+            if i + 1u64 >= raw.len() { return .None }
+            let c: u8 = raw[i + 1u64]
+            if bre {
+                if c == '(' || c == ')' || c == '|' || c == '{' || c == '+' || c == '?' { return .None }
+            }
+            if c >= '1' && c <= '9' { return .None }
+            if c == 96u8 || c == 39u8 || c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'b'
+                || c == 'B' || c == '<' || c == '>' { return .None }
+            let esc: SedEscape = try {
+                gnu_escape(raw, i + 1u64, .Allow)?
+            } catch {
+                SedError { .. } => return .None,
+            }
+            if esc.found {
+                if c == 'x' || c == 'o' || c == 'd' { return .None }
+                out.push_byte(esc.val)
+                i = esc.next
+            } else {
+                out.push_byte(c)
+                i += 2u64
+            }
+            at_start = false
+            continue
+        }
+        if b == '^' {
+            if at_start || !bre { return .None }
+            out.push_byte('^')
+            i = i + 1u64
+            at_start = false
+            continue
+        }
+        if b == '$' {
+            if !bre || at_end_pos(raw, i, bre) { return .None }
+            out.push_byte('$')
+            i = i + 1u64
+            at_start = false
+            continue
+        }
+        if b == '*' {
+            if at_start && bre {
+                out.push_byte('*')
+                i = i + 1u64
+                at_start = false
+                continue
+            }
+            return .None
+        }
+        if (b == '+' || b == '?' || b == '|' || b == '(' || b == ')' || b == '{') && !bre {
+            return .None
+        }
+        out.push_byte(b)
+        i = i + 1u64
+        at_start = false
+    };
+    .Some(out)
+}
+
+/// Whether a `$` at `i` sits where GNU sed reads it as an end-of-line anchor.
+priv fn at_end_pos(raw: [u8], i: u64, bre: bool) -> bool {
+    let j: u64 = i + 1u64
+    if j >= raw.len { return true }
+    if bre {
+        if raw[j] == '\\' && j + 1u64 < raw.len {
+            let c: u8 = raw[j + 1u64]
+            if c == ')' || c == '|' { return true }
+        }
+        return false
+    }
+    raw[j] == ')' || raw[j] == '|'
+}
+
+// ---------------------------------------------------------------------------------------------
+// BRE / ERE translation
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct BreScanFlags {
+    priv branch_start: bool = false,
+    priv after_anchor: bool = false,
+    priv prev_quant: bool = false,
+    priv last_end_anchor: bool = false,
+}
+
+priv fn apply_interval(raw: [u8], i: u64, bre: bool, st: BreScanFlags, atom_start: u64, mut out: std.bytes.Bytes) -> u64 fails { SedError } {
+    if st.branch_start || st.after_anchor || (bre && st.prev_quant) {
+        fail make_error("Invalid preceding regular expression")
+    }
+    if !bre && st.prev_quant { wrap_tail(mut out, atom_start) }
+    let iv: BreInterval = parse_interval(raw, i, bre)
+    if !iv.closed { fail make_error("Unmatched \\{") }
+    if !iv.valid { fail make_error("Invalid content of \\{\\}") }
+    emit_interval(mut out, iv)
+    iv.next
+}
+
+/// Rewrite `raw` into `pkg/regex` ERE text, under GNU sed's rules for the chosen dialect.
+///
+/// BRE: `\(` `\)` `\{` and, outside POSIX mode, `\|` `\+` `\?` are operators; `^` anchors
+/// only at the start of a branch; `$` only at the end of one; `*` never starts a branch.
+/// ERE: `( ) | + ? * {` are operators and their escaped forms are literals.
+///
+/// `pcre_mode` rewrites `\<` / `\>` (which `PcreMatcher` reads as literal `<` / `>`) and emits `\z`
+/// for `$` when `newline_anchor` is false so PCRE2's `$` does not match before a trailing LF.
+priv fn translate_sed_regex(raw: [u8], dialect: RegexDialect, pcre_mode: bool, flags: RegexFlags) -> BreTranslated fails { SedError } {
+    let bre: bool = match dialect { .Bre => true, .Ere => false }
+    let newline_anchor: bool = flags.multiline && !flags.null_data
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let groups: u8 = 0u8
+    let has_backref: bool = false
+    let group_starts: Vec<u64> = []
+    let st = BreScanFlags { branch_start: true }
+    let atom_start: u64 = 0u64
+    let top_alt: bool = false
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == '[' {
+            atom_start = out.len()
+            let br: BreBracket = parse_bracket(raw, i, flags)?
+            out.push_bytes(br.text.view_of())
+            i = br.end
+            st = BreScanFlags {}
+            continue
+        }
+        if b == '.' {
+            atom_start = out.len()
+            out.push_byte('.')
+            i += 1u64
+            st = BreScanFlags {}
+            continue
+        }
+        if b == '\\' {
+            if i + 1u64 >= raw.len { fail make_error("Trailing backslash") }
+            let c: u8 = raw[i + 1u64]
+            if bre {
+                if c == '(' {
+                    push_group_open(mut out, mut groups, mut group_starts, mut atom_start)
+                    i += 2u64
+                    st = BreScanFlags { branch_start: true }
+                    continue
+                }
+                if c == ')' {
+                    push_group_close(mut out, mut group_starts, mut atom_start)?
+                    i += 2u64
+                    st = BreScanFlags {}
+                    continue
+                }
+                if !flags.posix && c == '|' {
+                    push_alternation(mut out, group_starts.len(), mut top_alt)
+                    i += 2u64
+                    st = BreScanFlags { branch_start: true }
+                    continue
+                }
+                if c == '{' {
+                    i = apply_interval(raw, i, true, st, atom_start, mut out)?
+                    st = BreScanFlags { prev_quant: true }
+                    continue
+                }
+                if !flags.posix && (c == '+' || c == '?') {
+                    if st.branch_start || st.after_anchor {
+                        atom_start = out.len()
+                        push_ere_byte(mut out, c)
+                        st = BreScanFlags {}
+                    } else {
+                        if st.prev_quant { wrap_tail(mut out, atom_start) }
+                        out.push_byte(c)
+                        st = BreScanFlags { prev_quant: true }
+                    }
+                    i += 2u64
+                    continue
+                }
+            }
+            if c >= '1' && c <= '9' {
+                if groups < c - '0' { fail make_error("Invalid back reference") }
+                has_backref = true
+                atom_start = out.len()
+                // Delimit sed's single digit before PCRE can consume another as octal or a larger group.
+                out.push_str(r"\g{")
+                out.push_byte(c)
+                out.push_byte('}')
+                i += 2
+                st = BreScanFlags {}
+                continue
+            }
+            atom_start = out.len()
+            let esc: SedEscape = gnu_escape(raw, i + 1u64, .Allow)?
+            if esc.found {
+                push_ere_byte(mut out, esc.val)
+                i = esc.next
+            } else {
+                if c == 'w' || c == 'W' || c == 's' || c == 'S' || c == 'b' || c == 'B' {
+                    out.push_byte('\\'); out.push_byte(c)
+                } else if c == 96u8 {
+                    out.push_byte('\\'); out.push_byte('A')
+                } else if c == 39u8 {
+                    out.push_byte('\\'); out.push_byte('z')
+                } else if c == '<' || c == '>' {
+                    if pcre_mode { out.push_str(if c == '<' { "(?<!\\w)(?=\\w)" } else { "(?<=\\w)(?!\\w)" }) }
+                    else { out.push_byte('\\'); out.push_byte(c) }
+                } else {
+                    push_ere_byte(mut out, c)
+                }
+                i += 2u64
+            }
+            st = BreScanFlags {}
+            continue
+        }
+        if !bre && b == '(' {
+            push_group_open(mut out, mut groups, mut group_starts, mut atom_start)
+            i += 1u64
+            st = BreScanFlags { branch_start: true }
+            continue
+        }
+        if !bre && b == ')' {
+            push_group_close(mut out, mut group_starts, mut atom_start)?
+            i += 1u64
+            st = BreScanFlags {}
+            continue
+        }
+        if !bre && b == '|' {
+            push_alternation(mut out, group_starts.len(), mut top_alt)
+            i += 1u64
+            st = BreScanFlags { branch_start: true }
+            continue
+        }
+        if b == '^' && (st.branch_start || !bre) {
+            out.push_byte('^')
+            i += 1u64
+            st = BreScanFlags { after_anchor: true }
+            continue
+        }
+        if b == '$' {
+            if !bre || at_end_pos(raw, i, bre) {
+                if pcre_mode && !newline_anchor {
+                    out.push_byte('\\'); out.push_byte('z')
+                } else {
+                    out.push_byte('$')
+                }
+                st = BreScanFlags { last_end_anchor: true }
+            } else {
+                atom_start = out.len()
+                push_ere_byte(mut out, b)
+                st = BreScanFlags {}
+            }
+            i += 1u64
+            continue
+        }
+        if b == '*' && (!bre || (!st.branch_start && !st.after_anchor)) {
+            if st.branch_start || st.after_anchor || (bre && st.prev_quant) {
+                fail make_error("Invalid preceding regular expression")
+            }
+            if !bre && st.prev_quant { wrap_tail(mut out, atom_start) }
+            out.push_byte('*')
+            i += 1u64
+            st = BreScanFlags { prev_quant: true }
+            continue
+        }
+        if !bre && (b == '+' || b == '?') {
+            if st.branch_start || st.after_anchor { fail make_error("Invalid preceding regular expression") }
+            if st.prev_quant { wrap_tail(mut out, atom_start) }
+            out.push_byte(b)
+            i += 1u64
+            st = BreScanFlags { prev_quant: true }
+            continue
+        }
+        if !bre && b == '{' {
+            i = apply_interval(raw, i, false, st, atom_start, mut out)?
+            st = BreScanFlags { prev_quant: true }
+            continue
+        }
+        atom_start = out.len()
+        push_ere_byte(mut out, b)
+        i += 1u64
+        st = BreScanFlags {}
+    }
+    if group_starts.len() != 0u64 { fail make_error("Unmatched ( or \\(") }
+    BreTranslated { ere: out, groups, has_backref, anchored_end: st.last_end_anchor && !top_alt }
+}

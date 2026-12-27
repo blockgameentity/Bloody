@@ -1,0 +1,928 @@
+/// Tool-content fingerprint caching, file generation guards, sequential and parallel
+/// BLAKE3 file hashing, and store-backed compiler probe memos for `cc.blood`.
+namespace blood.emit;
+
+/// A local memo guard, never part of an object key. POSIX ctime changes even when a writer
+/// restores mtime. Do not publish a digest in the file's own timestamp tick, or reuse one
+/// where the host cannot supply an inode and a change clock.
+@derive(Copy, Eq, bind.Pack)
+priv struct ToolGeneration {
+    priv dev: u64
+    priv ino: u64
+    priv len: u64
+    priv changed: i64
+    priv nanos: i64
+}
+
+priv fn tool_generation(st: std.sys.CStat) -> ToolGeneration {
+    let ct = std.sys.stat_ctime(st)
+    ToolGeneration {
+        dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), len: std.sys.stat_meta(st).len,
+        changed: ct.sec, nanos: ct.nsec,
+    }
+}
+
+/// Whether a memo keyed by `generation` may answer: the host supplies an inode and a change clock
+/// (Windows `CStat` reports creation time rather than POSIX change time), and the file's last
+/// change is older than the current second, so a write later in the same tick still moves it.
+priv fn tool_generation_reusable(generation: ToolGeneration) -> bool needs { std.os.Libc } {
+    !std.os.windows() && generation.ino != 0 && generation.changed > 0i64 && generation.changed < std.rt.wall_ns() / 1000000000i64 - 1i64
+}
+
+@derive(Copy, bind.Pack)
+priv struct ToolMemo {
+    priv generation: ToolGeneration
+    priv content: blood.Hash
+}
+
+priv fn tool_cached<T: bind.Pack>(path: str) -> Option<T> needs { std.os.Libc } {
+    blood.drive_core.toolchain_cache_read<T>(path)
+}
+
+priv fn tool_save(_store_dir: str, path: str, bytes: Vec<u8>) needs { std.os.Libc } {
+    let _ = blood.drive_core.toolchain_cache_write_bytes(path, bytes)
+}
+
+priv const TOOL_HASH_CHUNK: u64 = 262144u64
+/// Power-of-two subtree hashed independently per worker tile (2^10 chunks = 1 MiB).
+priv const TOOL_B3_TILE_SHIFT: u64 = 10u64
+priv const TOOL_B3_TILE_CHUNKS: u64 = 1u64 << TOOL_B3_TILE_SHIFT
+priv const TOOL_B3_TILE_BYTES: u64 = TOOL_B3_TILE_CHUNKS * std.hash.BLAKE3_CHUNK_LEN
+priv const TOOL_B3_SUB_CHUNKS: u64 = TOOL_HASH_CHUNK / std.hash.BLAKE3_CHUNK_LEN
+/// Fan out once a file holds at least two full 1 MiB tiles plus a non-empty tail (> 2 MiB), so
+/// small binaries and test scripts stay on `std.hash.Blake3` without waking the pool.
+priv const TOOL_B3_PAR_MIN_BYTES: u64 = 2u64 * TOOL_B3_TILE_BYTES + 1u64
+
+/// Domain tags for embedded tool identities, keeping an ELF build id from ever matching a Mach-O
+/// UUID or an unkeyed BLAKE3 file digest.
+priv const TOOL_ELF_BUILD_ID_DOMAIN: str = "b2.emit.tool-elf-build-id.v1"
+priv const TOOL_MACHO_UUID_DOMAIN: str = "b2.emit.tool-macho-uuid.v1"
+/// One initial `pread` covers the ELF header, phdrs and small notes, or the Mach-O header and
+/// load commands, for every stock toolchain binary; a note past the head gets one exact read.
+priv const TOOL_ID_HEAD_BYTES: u64 = 4096u64
+priv const TOOL_ELF_NT_GNU_BUILD_ID: u32 = 3u32
+priv const TOOL_ELF_MAX_PHDRS: u64 = 256u64
+priv const TOOL_ELF_MAX_NOTE_BYTES: u64 = 65536u64
+priv const TOOL_ELF_MAX_TOTAL_NOTE_BYTES: u64 = 262144u64
+priv const TOOL_ELF_MAX_NOTES: u64 = 1024u64
+priv const TOOL_ELF_MIN_BUILD_ID: u64 = 8u64
+priv const TOOL_ELF_MAX_BUILD_ID: u64 = 64u64
+priv const TOOL_MACHO_MAX_CMDS: u64 = 512u64
+priv const TOOL_MACHO_MAX_CMD_BYTES: u64 = 131072u64
+
+priv fn tool_slice_has_nonzero(s: [u8]) -> bool {
+    for i: u64 in 0u64..s.len() {
+        if s[i] != 0u8 { return true }
+    }
+    false
+}
+
+priv fn tool_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i: u64 in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+/// Read exactly `want` bytes from `raw_fd` starting at `at` into `buf` (cleared first), advancing
+/// across short `read_at` returns and failing on offset overflow, premature EOF, `Errno`, or
+/// over-read.
+priv fn tool_read_at_exact(raw_fd: i32, at: u64, want: u64, mut buf: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    buf.clear()
+    if want > std.u64.MAX - at { return false }
+    let got_total: u64 = 0u64
+    while got_total < want {
+        let rem: u64 = want - got_total
+        let got: u64 = try { buf.read_at(raw_fd, at + got_total, rem)? } catch { std.os.Errno { .. } => return false }
+        if got == 0u64 || got > rem { return false }
+        got_total += got
+    }
+    true
+}
+
+/// Hash aligned 1 MiB tiles `[lo..hi)` of `raw_fd` into non-root BLAKE3 subtree chaining values,
+/// reading each tile in four 256 KiB (`2^8`-chunk) aligned slices so per-worker scratch stays
+/// bounded at `TOOL_HASH_CHUNK`.
+priv fn tool_hash_tile_range(raw_fd: i32, lo: u64, hi: u64) -> Option<Vec<[u32; 8]>> needs { std.os.Libc } {
+    assert 4u64 * TOOL_HASH_CHUNK == TOOL_B3_TILE_BYTES
+    let out: Vec<[u32; 8]> = Vec.with_capacity(hi - lo)
+    let buf = std.bytes.Bytes.with_capacity(TOOL_HASH_CHUNK)
+    for t: u64 in lo..hi {
+        let tile_off: u64 = t * TOOL_B3_TILE_BYTES
+        let chunk0: u64 = t * TOOL_B3_TILE_CHUNKS
+        let sub_cvs: [[u32; 8]; 4] = [[0u32; 8]; 4]
+        for i: u64 in 0u64..4u64 {
+            if !tool_read_at_exact(raw_fd, tile_off + i * TOOL_HASH_CHUNK, TOOL_HASH_CHUNK, mut buf) { return Option.None }
+            sub_cvs[i] = std.hash.blake3_subtree_cv(buf.view_of(), chunk0 + i * TOOL_B3_SUB_CHUNKS)
+        }
+        out.push(std.hash.blake3_parent_cv(
+            std.hash.blake3_parent_cv(sub_cvs[0], sub_cvs[1]),
+            std.hash.blake3_parent_cv(sub_cvs[2], sub_cvs[3]),
+        ))
+    }
+    Option.Some { value: out }
+}
+
+/// Stream-hash `len` bytes of `raw_fd` sequentially through `std.hash.Blake3`.
+priv fn tool_hash_fd_seq(raw_fd: i32, len: u64) -> Option<blood.Hash> needs { std.os.Libc } {
+    let h = std.hash.Blake3.new()
+    let chunk = std.bytes.Bytes.with_capacity(TOOL_HASH_CHUNK)
+    let off: u64 = 0u64
+    while off < len {
+        chunk.clear()
+        let rem: u64 = len - off
+        let want: u64 = if rem < TOOL_HASH_CHUNK { rem } else { TOOL_HASH_CHUNK }
+        let got: u64 = try { chunk.read_at(raw_fd, off, want)? } catch { std.os.Errno { .. } => return Option.None }
+        if got == 0u64 || got > rem { return Option.None }
+        h.update(chunk.view_of())
+        off += got
+    }
+    Option.Some { value: blood.hash_from_bytes(h.finish()) }
+}
+
+/// Hash `len > TOOL_B3_TILE_BYTES` bytes of one open descriptor `raw_fd` across up to `max_runs`
+/// `PoolTasks` workers using aligned 1 MiB BLAKE3 subtrees, sharing `raw_fd` via offset reads
+/// (`pread` / overlapped `ReadFile`) so a path swap never alters what is read.
+priv fn tool_hash_fd_par(raw_fd: i32, len: u64, max_runs: u64) -> Option<blood.Hash> needs { std.os.Libc } {
+    if len <= TOOL_B3_TILE_BYTES { return Option.None }
+    let n_tiles: u64 = (len - 1u64) / TOOL_B3_TILE_BYTES
+    let cap: u64 = if max_runs == 0u64 { 1u64 } else if max_runs > 64u64 { 64u64 } else { max_runs }
+    let runs: u64 = if n_tiles < cap { n_tiles } else { cap }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(runs)
+    for r: u64 in 0u64..runs {
+        ranges.push(((r * n_tiles) / runs, ((r + 1u64) * n_tiles) / runs))
+    }
+    let parts: Vec<Option<Vec<[u32; 8]>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ranges.view_of(), |rng: (u64, u64)| -> Option<Vec<[u32; 8]>> {
+            tool_hash_tile_range(raw_fd, rng.0, rng.1)
+        })
+    }
+    let h = std.hash.Blake3.new()
+    for part in parts {
+        let Option.Some { value: cvs } = part else { return Option.None }
+        for cv in cvs { h.push_subtree_cv(cv, TOOL_B3_TILE_SHIFT) }
+    }
+    let tail_off: u64 = n_tiles * TOOL_B3_TILE_BYTES
+    let tail_len: u64 = len - tail_off
+    let tail_buf = std.bytes.Bytes.with_capacity(tail_len)
+    if !tool_read_at_exact(raw_fd, tail_off, tail_len, mut tail_buf) { return Option.None }
+    h.update(tail_buf.view_of())
+    Option.Some { value: blood.hash_from_bytes(h.finish()) }
+}
+
+/// Shared identity modes (`Remember` and `Dirty`) reuse embedded tool IDs and `ToolMemo`; only
+/// `Verify` (`BLOOD_VERIFY=1` / `full`) skips both and hashes full file bytes.
+priv fn tool_fast_identity_allowed() -> bool needs { std.os.Libc } {
+    !(blood.drive_core.VerifyMode.from_env() is blood.drive_core.VerifyMode.Verify)
+}
+
+/// Outcome of resolving a tool binary's embedded identity: a unique valid digest, an image with
+/// no usable supported ID that may fall back to full BLAKE3, or a failed exact read that fails
+/// closed.
+@derive(Eq, Copy)
+priv enum ToolEmbeddedId {
+    Found { digest: blood.Hash }
+    Absent
+    IoError
+}
+
+@derive(Copy)
+priv enum ToolNotePhdr {
+    Skip
+    Reject
+    Segment { off: u64, len: u64, align: u64 }
+}
+
+/// Validate a little-endian ELF64 header in `head` and return `(e_phoff, phnum)`.
+priv fn tool_elf64_phdr_span(file_len: u64, head: [u8]) -> Option<(u64, u64)> {
+    if file_len < 64u64 || head.len() < 64u64 { return .None }
+    if head[0] != 0x7fu8 || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' { return .None }
+    if head[4] != binfmt.ELF_CLASS64 || head[5] != binfmt.ELF_DATA_2LSB || head[6] != binfmt.ELF_VERSION_CURRENT { return .None }
+    let e_version = binfmt.u32_le(head, 20u64)?
+    if e_version != 1u32 { return .None }
+    let e_phoff = binfmt.u64_le(head, 32u64)?
+    let e_phentsize = binfmt.u16_le(head, 54u64)?
+    let e_phnum = binfmt.u16_le(head, 56u64)?
+    if e_phoff < 64u64 || e_phentsize != 56u16 || e_phnum == 0u16 { return .None }
+    let phnum: u64 = e_phnum.to_u64()
+    if phnum > TOOL_ELF_MAX_PHDRS { return .None }
+    let ph_bytes: u64 = phnum * 56u64
+    if e_phoff > file_len || ph_bytes > file_len - e_phoff { return .None }
+    .Some((e_phoff, phnum))
+}
+
+/// Validate program header `idx` as a `PT_NOTE` segment, updating `total_note_bytes`.
+priv fn tool_elf64_note_phdr(ph: [u8], idx: u64, file_len: u64, mut total_note_bytes: u64) -> ToolNotePhdr {
+    let off: u64 = idx * 56u64
+    let .Some(p_type) = binfmt.u32_le(ph, off) else { return .Reject }
+    if p_type != binfmt.PT_NOTE { return .Skip }
+    let .Some(p_offset) = binfmt.u64_le(ph, off + 8u64) else { return .Reject }
+    let .Some(p_filesz) = binfmt.u64_le(ph, off + 32u64) else { return .Reject }
+    let .Some(p_align) = binfmt.u64_le(ph, off + 48u64) else { return .Reject }
+    if p_offset > file_len || p_filesz > file_len - p_offset { return .Reject }
+    if p_align != 0u64 && p_align != 1u64 && p_align != 4u64 && p_align != 8u64 { return .Reject }
+    if (p_align == 4u64 || p_align == 8u64) && (p_offset & (p_align - 1u64)) != 0u64 { return .Reject }
+    if p_filesz > TOOL_ELF_MAX_NOTE_BYTES || p_filesz > TOOL_ELF_MAX_TOTAL_NOTE_BYTES - total_note_bytes { return .Reject }
+    total_note_bytes += p_filesz
+    if p_filesz == 0u64 { return .Skip }
+    let align: u64 = if p_align == 8u64 { 8u64 } else { 4u64 }
+    .Segment { off: p_offset, len: p_filesz, align }
+}
+
+/// Scan one `PT_NOTE` payload for a unique non-zero GNU `NT_GNU_BUILD_ID` of length
+/// `min_len..=TOOL_ELF_MAX_BUILD_ID`. Returns `false` on any malformed, duplicate, zero,
+/// out-of-range or budget-exceeding note.
+priv fn tool_elf64_scan_notes(note: [u8], align: u64, min_len: u64, mut total_notes: u64, mut found: Option<Vec<u8>>) -> bool {
+    let p_filesz: u64 = note.len()
+    let pos: u64 = 0u64
+    while pos < p_filesz {
+        total_notes += 1u64
+        if total_notes > TOOL_ELF_MAX_NOTES { return false }
+        if p_filesz - pos < 12u64 { return false }
+        let .Some(namesz) = binfmt.u32_le(note, pos) else { return false }
+        let .Some(descsz) = binfmt.u32_le(note, pos + 4u64) else { return false }
+        let .Some(ntype) = binfmt.u32_le(note, pos + 8u64) else { return false }
+        let name_size: u64 = namesz.to_u64()
+        let desc_size: u64 = descsz.to_u64()
+        let name_off: u64 = pos + 12u64
+        if name_size > p_filesz - name_off { return false }
+        let .Some(name_end) = compiler.align_up(name_off + name_size, align) else { return false }
+        if name_end > p_filesz || desc_size > p_filesz - name_end { return false }
+        if ntype == TOOL_ELF_NT_GNU_BUILD_ID
+            && name_size == 4u64
+            && note[name_off] == 'G'
+            && note[name_off + 1u64] == 'N'
+            && note[name_off + 2u64] == 'U'
+            && note[name_off + 3u64] == 0u8
+        {
+            if desc_size < min_len || desc_size > TOOL_ELF_MAX_BUILD_ID { return false }
+            let desc: [u8] = note[name_end..name_end + desc_size]
+            if !tool_slice_has_nonzero(desc) { return false }
+            if found is .Some(_) { return false }
+            found = .Some(tool_copy_bytes(desc))
+        }
+        let desc_end: u64 = name_end + desc_size
+        if desc_end == p_filesz { break }
+        let .Some(next_pos) = compiler.align_up(desc_end, align) else { return false }
+        if next_pos > p_filesz { return false }
+        pos = next_pos
+    }
+    true
+}
+
+priv fn tool_elf64_build_id_digest(found: Option<Vec<u8>>) -> Option<blood.Hash> {
+    let id = found?
+    let digest = blood.digest(TOOL_ELF_BUILD_ID_DOMAIN, id.view_of())
+    if digest.eq(blood.zero_hash()) { return .None }
+    .Some(digest)
+}
+
+/// Pure in-memory counterpart of [[tool_elf64_build_id]] (ungated by `BLOOD_VERIFY`) requiring a
+/// build ID of at least `min_len` bytes.
+priv fn tool_elf64_build_id_bytes(bytes: [u8], min_len: u64) -> Option<blood.Hash> {
+    let (e_phoff, phnum) = tool_elf64_phdr_span(bytes.len(), bytes)?
+    let ph: [u8] = bytes[e_phoff..e_phoff + phnum * 56u64]
+    let found: Option<Vec<u8>> = .None
+    let total_note_bytes: u64 = 0u64
+    let total_notes: u64 = 0u64
+    for i: u64 in 0u64..phnum {
+        match tool_elf64_note_phdr(ph, i, bytes.len(), mut total_note_bytes) {
+            .Skip => (),
+            .Reject => return .None,
+            .Segment { off, len, align } => {
+                if !tool_elf64_scan_notes(bytes[off..off + len], align, min_len, mut total_notes, mut found) {
+                    return .None
+                }
+            },
+        }
+    }
+    tool_elf64_build_id_digest(found)
+}
+
+/// Extract the `NT_GNU_BUILD_ID` note descriptor (at least `min_len` bytes) from a little-endian
+/// ELF64 image. The phdrs and each `PT_NOTE` segment come from `head` when inside the first 4 KiB
+/// and otherwise from one exact `pread`. Any malformed, duplicate, zero, out-of-range, misaligned,
+/// oversized or budget-exceeding note answers `Absent` so the caller falls back to full BLAKE3; a
+/// failed exact `pread` answers `IoError` so the caller fails closed.
+priv fn tool_elf64_build_id(raw_fd: i32, file_len: u64, head: [u8], min_len: u64) -> ToolEmbeddedId needs { std.os.Libc } {
+    let .Some((e_phoff, phnum)) = tool_elf64_phdr_span(file_len, head) else { return ToolEmbeddedId.Absent }
+    let ph_bytes: u64 = phnum * 56u64
+    let ph_in_head: bool = e_phoff <= head.len() && ph_bytes <= head.len() - e_phoff
+    let ph_buf = std.bytes.Bytes.with_capacity(if ph_in_head { 0u64 } else { ph_bytes })
+    if !ph_in_head && !tool_read_at_exact(raw_fd, e_phoff, ph_bytes, mut ph_buf) { return ToolEmbeddedId.IoError }
+    let ph: [u8] = if ph_in_head { head[e_phoff..e_phoff + ph_bytes] } else { ph_buf.view_of() }
+    let found: Option<Vec<u8>> = .None
+    let note_buf = std.bytes.Bytes.with_capacity(0u64)
+    let total_note_bytes: u64 = 0u64
+    let total_notes: u64 = 0u64
+    for i: u64 in 0u64..phnum {
+        match tool_elf64_note_phdr(ph, i, file_len, mut total_note_bytes) {
+            .Skip => (),
+            .Reject => return ToolEmbeddedId.Absent,
+            .Segment { off: p_offset, len: p_filesz, align } => {
+                let note_in_head: bool = p_offset <= head.len() && p_filesz <= head.len() - p_offset
+                if !note_in_head && !tool_read_at_exact(raw_fd, p_offset, p_filesz, mut note_buf) { return ToolEmbeddedId.IoError }
+                let note: [u8] = if note_in_head { head[p_offset..p_offset + p_filesz] } else { note_buf.view_of() }
+                if !tool_elf64_scan_notes(note, align, min_len, mut total_notes, mut found) {
+                    return ToolEmbeddedId.Absent
+                }
+            },
+        }
+    }
+    match tool_elf64_build_id_digest(found) {
+        .Some(digest) => ToolEmbeddedId.Found { digest },
+        .None => ToolEmbeddedId.Absent,
+    }
+}
+
+/// Read the initial 4 KiB head of `raw_fd` and run [[tool_elf64_build_id]] (ungated by
+/// `BLOOD_VERIFY`) requiring a build ID of at least `min_len` bytes.
+priv fn tool_elf64_build_id_fd(raw_fd: i32, file_len: u64, min_len: u64) -> ToolEmbeddedId needs { std.os.Libc } {
+    if file_len < 64u64 { return ToolEmbeddedId.Absent }
+    let want: u64 = if file_len < TOOL_ID_HEAD_BYTES { file_len } else { TOOL_ID_HEAD_BYTES }
+    let head = std.bytes.Bytes.with_capacity(want)
+    if !tool_read_at_exact(raw_fd, 0u64, want, mut head) { return ToolEmbeddedId.IoError }
+    tool_elf64_build_id(raw_fd, file_len, head.view_of(), min_len)
+}
+
+/// Extract the `LC_UUID` payload from a thin little-endian Mach-O 64 image. Fat/universal,
+/// 32-bit, big-endian, malformed, zero or duplicate UUIDs answer `Absent` so the caller falls
+/// back to full BLAKE3; a failed exact `pread` answers `IoError` so the caller fails closed.
+priv fn tool_macho64_uuid(raw_fd: i32, file_len: u64, head: [u8]) -> ToolEmbeddedId needs { std.os.Libc } {
+    if file_len < 32u64 || head.len() < 32u64 { return ToolEmbeddedId.Absent }
+    let Option.Some { value: magic } = binfmt.u32_le(head, 0u64) else { return ToolEmbeddedId.Absent }
+    if magic != binfmt.MH_MAGIC_64 { return ToolEmbeddedId.Absent }
+    let Option.Some { value: ncmds_u32 } = binfmt.u32_le(head, 16u64) else { return ToolEmbeddedId.Absent }
+    let Option.Some { value: sizeofcmds_u32 } = binfmt.u32_le(head, 20u64) else { return ToolEmbeddedId.Absent }
+    let ncmds: u64 = ncmds_u32.to_u64()
+    let sizeofcmds: u64 = sizeofcmds_u32.to_u64()
+    if ncmds < 1u64 || ncmds > TOOL_MACHO_MAX_CMDS { return ToolEmbeddedId.Absent }
+    if sizeofcmds < 8u64 || sizeofcmds > TOOL_MACHO_MAX_CMD_BYTES || sizeofcmds > file_len - 32u64 { return ToolEmbeddedId.Absent }
+    let cmds_in_head: bool = sizeofcmds <= head.len() - 32u64
+    let cmds_buf = std.bytes.Bytes.with_capacity(if cmds_in_head { 0u64 } else { sizeofcmds })
+    if !cmds_in_head && !tool_read_at_exact(raw_fd, 32u64, sizeofcmds, mut cmds_buf) { return ToolEmbeddedId.IoError }
+    let cmds: [u8] = if cmds_in_head { head[32u64..32u64 + sizeofcmds] } else { cmds_buf.view_of() }
+    let found: Option<Vec<u8>> = Option.None
+    let pos: u64 = 0u64
+    for _ in 0u64..ncmds {
+        if pos > sizeofcmds || sizeofcmds - pos < 8u64 { return ToolEmbeddedId.Absent }
+        let Option.Some { value: cmd } = binfmt.u32_le(cmds, pos) else { return ToolEmbeddedId.Absent }
+        let Option.Some { value: cmdsize_u32 } = binfmt.u32_le(cmds, pos + 4u64) else { return ToolEmbeddedId.Absent }
+        let cmdsize: u64 = cmdsize_u32.to_u64()
+        if cmdsize < 8u64 || (cmdsize & 7u64) != 0u64 || cmdsize > sizeofcmds - pos { return ToolEmbeddedId.Absent }
+        if cmd == binfmt.LC_UUID {
+            if cmdsize != 24u64 { return ToolEmbeddedId.Absent }
+            let uuid: [u8] = cmds[pos + 8u64..pos + 24u64]
+            if !tool_slice_has_nonzero(uuid) { return ToolEmbeddedId.Absent }
+            if found is .Some(_) { return ToolEmbeddedId.Absent }
+            found = Option.Some { value: tool_copy_bytes(uuid) }
+        }
+        pos += cmdsize
+    }
+    if pos != sizeofcmds { return ToolEmbeddedId.Absent }
+    match found {
+        Option.Some { value: uuid } => ToolEmbeddedId.Found { digest: blood.digest(TOOL_MACHO_UUID_DOMAIN, uuid.view_of()) },
+        Option.None => ToolEmbeddedId.Absent,
+    }
+}
+
+/// Read the first 4 KiB once and resolve an embedded ELF64 build id or Mach-O 64 UUID tied to
+/// the image's content; scripts, fat images, Windows PE and malformed headers answer `Absent`,
+/// and a failed exact read answers `IoError`.
+priv fn tool_embedded_binary_id(raw_fd: i32, file_len: u64) -> ToolEmbeddedId needs { std.os.Libc } {
+    if file_len < 32u64 { return ToolEmbeddedId.Absent }
+    let want: u64 = if file_len < TOOL_ID_HEAD_BYTES { file_len } else { TOOL_ID_HEAD_BYTES }
+    let head = std.bytes.Bytes.with_capacity(want)
+    if !tool_read_at_exact(raw_fd, 0u64, want, mut head) { return ToolEmbeddedId.IoError }
+    let hv: [u8] = head.view_of()
+    if hv[0] == 0x7fu8 { return tool_elf64_build_id(raw_fd, file_len, hv, TOOL_ELF_MIN_BUILD_ID) }
+    tool_macho64_uuid(raw_fd, file_len, hv)
+}
+
+/// Hash the selected executable or DSO on one open descriptor under the trusted-toolchain
+/// contract. Under `Remember` and `Dirty` (`BLOOD_VERIFY` unset / `dirty`), `tool_content`
+/// returns a domain-separated digest of a unique valid ELF64 `NT_GNU_BUILD_ID`
+/// (`b2.emit.tool-elf-build-id.v1`) or thin Mach-O 64 `LC_UUID` (`b2.emit.tool-macho-uuid.v1`)
+/// when present, falling back to `ToolMemo` plus full-file unkeyed BLAKE3 when the ID is
+/// absent, unsupported or malformed. The embedded ID trusts the toolchain binary is not patched
+/// in place after link while preserving its ID; verifying such edits requires `BLOOD_VERIFY=1` /
+/// `full`. Under `Verify` (`1` / `full`), both embedded IDs and `ToolMemo` read/write are
+/// skipped, computing full-file unkeyed BLAKE3; `ToolMemo` read/write is also skipped when
+/// `store_dir` is empty. Short `read_at` returns advance until complete;
+/// premature EOF (an incomplete read), over-read, or concurrent mutation is a failed probe,
+/// never permission to fall back to an unverified version string. Every digest is re-checked
+/// against `fstat` `ToolGeneration` on the same open descriptor before it is returned or
+/// memoized.
+priv fn tool_content(store_dir: str, path: str, lane: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => return Option.None }
+    defer { std.os.close_quiet(move fd) }
+    let st: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
+    let generation = tool_generation(st)
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || generation.len == 0 { return Option.None }
+    let allow_fast = tool_fast_identity_allowed()
+    let raw_fd: i32 = fd.raw
+    if allow_fast {
+        match tool_embedded_binary_id(raw_fd, generation.len) {
+            ToolEmbeddedId.Found { digest } => {
+                let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
+                if !(generation == tool_generation(after)) { return Option.None }
+                return Option.Some { value: digest }
+            }
+            ToolEmbeddedId.IoError => { return Option.None }
+            ToolEmbeddedId.Absent => {
+                let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
+                if !(generation == tool_generation(after)) { return Option.None }
+            }
+        }
+    }
+    let allow_memo = allow_fast && store_dir != "" && tool_generation_reusable(generation)
+    let cache = if allow_memo {
+        "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$lane.blake3"
+    } else {
+        ""
+    }
+    if allow_memo && tool_cached<ToolMemo>(cache) is .Some(memo) && memo.generation == generation {
+        return Option.Some { value: memo.content }
+    }
+    let content_opt: Option<blood.Hash> = if std.os.target() != std.os.Os.Wasm && generation.len >= TOOL_B3_PAR_MIN_BYTES {
+        let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+        if w >= 2u64 { tool_hash_fd_par(raw_fd, generation.len, w) } else { tool_hash_fd_seq(raw_fd, generation.len) }
+    } else {
+        tool_hash_fd_seq(raw_fd, generation.len)
+    }
+    let Option.Some { value: content } = content_opt else { return Option.None }
+    let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
+    if !(generation == tool_generation(after)) { return Option.None }
+    if allow_memo {
+        let _ = blood.drive_core.toolchain_cache_write<ToolMemo>(
+            cache, ToolMemo { generation, content },
+        )
+    }
+    Option.Some { value: content }
+}
+
+priv const CC_IDENTITY_CACHE: str = "cc-identity.v5.cache"
+
+priv const CLANG_CONFIG_SLOTS_MAX: u64 = 8u64
+
+/// One cached Clang default-config guard keyed by invoked path, binary digest, and target flag.
+@derive(bind.Pack)
+priv struct ClangConfigSlot {
+    priv path: str
+    priv content: blood.Hash
+    priv target_flag: str
+    priv guard: blood.drive_core.ClangConfigGuard
+}
+
+/// Target flag source for a `ClangProbe` default-config check.
+priv enum CcConfigTarget {
+    Explicit { flag: str }
+    FromProbedTarget
+}
+
+/// Whether default-config slot lookup and persistence are enabled for a probe.
+@derive(Copy, Eq)
+priv enum CcConfigCache {
+    Use,
+    Bypass,
+}
+
+/// Default-config state (with no `--target=` flag) under which a cached `-dumpmachine` triple ran.
+@derive(Copy, Eq, bind.Pack)
+priv enum ClangTargetConfig {
+    NonClang,
+    Disabled,
+    Absent,
+    Hashed { digest: blood.Hash },
+}
+
+@derive(bind.Pack)
+priv struct ClangProbe {
+    priv path: str
+    priv content: blood.Hash
+    priv version: str
+    priv target: Option<str>
+    priv target_config: Option<ClangTargetConfig> = .None
+}
+
+/// Persisted `cc-identity.v5.cache` payload: an optional compiler identity probe (absent when only
+/// default-config slots have been seeded) plus bounded default-config guard slots.
+@derive(bind.Pack)
+priv struct ClangProbeCache {
+    priv probe: Option<ClangProbe>
+    priv configs: Vec<ClangConfigSlot> = []
+}
+
+/// Whether a `--version` banner identifies any Clang driver (Apple or upstream).
+priv fn cc_version_is_clang(version: str) -> bool {
+    blood.drive_core.clang_version_is_apple(version) is .Some
+}
+
+/// Convert a verified `ClangConfigState` into the tag guarding `ClangProbe.target`.
+priv fn clang_target_config_of(state: blood.drive_core.ClangConfigState) -> Option<ClangTargetConfig> {
+    match state {
+        .Absent => .Some(.Absent),
+        .Hashed { digest, .. } => .Some(.Hashed { digest }),
+        .Unverified => .None,
+    }
+}
+
+/// Query `path --version` and `path -dumpmachine` without trusting `--version`'s `Target:` line,
+/// which cross-compiler wrappers may forward from a host driver. Runs both in parallel on
+/// `PoolTasks` when available, returning `--version`'s fault first if both fail.
+priv fn emit_cc_version_and_target(path: str) -> (str, str) needs { std.os.Libc } fails { EmitFault } {
+    if std.os.target() != std.os.Os.Wasm {
+        let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+        if w >= 2u64 {
+            let flags: Vec<str> = ["--version", "-dumpmachine"]
+            let res: Vec<std.Result<str, EmitFault>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(flags.view_of(), |flag: str| -> std.Result<str, EmitFault> {
+                    try { .Ok(emit_cc_stdout(path, flag)?) } catch { f => .Err(f) }
+                })
+            }
+            if (try res.pop()).ok() is Option.Some { value: r_target } && (try res.pop()).ok() is Option.Some { value: r_version } {
+                let version = match r_version {
+                    .Ok(v) => v
+                    .Err(f) => fail f
+                }
+                let target = match r_target {
+                    .Ok(t) => t
+                    .Err(f) => fail f
+                }
+                return (version, target)
+            }
+        }
+    }
+    let version = emit_cc_stdout(path, "--version")?
+    let target = emit_cc_stdout(path, "-dumpmachine")?
+    (version, target)
+}
+
+/// Revalidate the cached Clang default-config guard matching `(path, content, target_flag)`,
+/// returning `.None` when no slot matches or its guard is stale, or failing with
+/// [[blood.drive_core.ClangConfigIssue]] silently when a listed file cannot be verified.
+priv fn clang_config_slot_lookup(
+    configs: Vec<ClangConfigSlot>, path: str, content: blood.Hash, target_flag: str,
+) -> Option<blood.drive_core.ClangConfigState>
+    needs { std.os.Libc } fails { blood.drive_core.ClangConfigIssue }
+{
+    for slot in configs {
+        if slot.path == path && slot.content.eq(content) && slot.target_flag == target_flag {
+            return slot.guard.revalidate()?
+        }
+    }
+    Option.None
+}
+
+/// Store `slot`, replacing any existing slot with the same key, and keep the newest
+/// `CLANG_CONFIG_SLOTS_MAX` slots in order.
+priv fn clang_config_slot_upsert(mut configs: Vec<ClangConfigSlot>, move slot: ClangConfigSlot) {
+    let kept: Vec<ClangConfigSlot> = []
+    for entry in move std.mem.take(mut configs) {
+        if !(entry.path == slot.path && entry.content.eq(slot.content)
+            && entry.target_flag == slot.target_flag)
+        {
+            kept.push(move entry)
+        }
+    }
+    let drop_n: u64 = if kept.len() >= CLANG_CONFIG_SLOTS_MAX {
+        kept.len() - (CLANG_CONFIG_SLOTS_MAX - 1u64)
+    } else {
+        0u64
+    }
+    let trimmed: Vec<ClangConfigSlot> = Vec.with_capacity(CLANG_CONFIG_SLOTS_MAX)
+    let idx: u64 = 0u64
+    for entry in move kept {
+        if idx >= drop_n { trimmed.push(move entry) }
+        idx += 1u64
+    }
+    trimmed.push(move slot)
+    configs = trimmed
+}
+
+/// Return the cached Clang default-config state for `(cc_prog, content, target_flag)` without
+/// spawning when a live guard matches; on a miss, probe once and store the verified slot. Always
+/// re-checks `tool_content` after probing (even when caching is bypassed under `BLOOD_VERIFY=1`
+/// or an empty `store_dir`), and fails closed to `.Unverified` on bare names or compiler drift.
+priv fn probe_cc_clang_config_cached(store_dir: str, cc_prog: str, content: blood.Hash, target_flag: str) -> blood.drive_core.ClangConfigState needs { std.os.Libc } {
+    if blood.drive_core.clang_default_config_disabled() { return .Absent }
+    if !blood.drive_core.path_has_sep_or_drive(cc_prog) {
+        blood.drive_core.clang_config_warn_unverified(
+            cc_prog, "compiler path has no directory separator", "caching disabled",
+        )
+        return .Unverified
+    }
+    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    let mode: CcConfigCache = if allow_fast { .Use } else { .Bypass }
+    let cache = if allow_fast {
+        "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE"
+    } else {
+        ""
+    }
+    let updated = if allow_fast {
+        tool_cached<ClangProbeCache>(cache) ?? ClangProbeCache { probe: .None }
+    } else {
+        ClangProbeCache { probe: .None }
+    }
+    let dirty = false
+    let resolved = match (try cc_resolve_clang_config(
+        store_dir, cc_prog, content, target_flag, mode, mut updated.configs, mut dirty,
+    )) {
+        .Ok(res) => res,
+        .Err(_) => {
+            blood.drive_core.clang_config_warn_unverified(
+                cc_prog, "compiler changed during probe", "caching disabled",
+            )
+            return .Unverified
+        }
+    }
+    let state: blood.drive_core.ClangConfigState = match resolved {
+        .Ok(st) => st,
+        .Err(issue) => {
+            blood.drive_core.clang_config_warn_unverified(
+                cc_prog, issue.message(), "caching disabled",
+            )
+            .Unverified
+        }
+    }
+    if allow_fast && dirty {
+        let _ = blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache, updated)
+    }
+    state
+}
+
+/// Look up or probe the Clang default-config state for `(path, content, target_flag)`, updating
+/// `configs` in place when `mode` is `.Use` and the probe returns a verified guard. Returns a
+/// stored `Result` carrying any [[blood.drive_core.ClangConfigIssue]] without writing to stderr;
+/// fails with [[EmitFault]] if `path` changes during the probe, even when the probe itself fails.
+priv fn cc_resolve_clang_config(
+    store_dir: str, path: str, content: blood.Hash, target_flag: str,
+    mode: CcConfigCache, mut configs: Vec<ClangConfigSlot>, mut dirty: bool,
+) -> std.Result<blood.drive_core.ClangConfigState, blood.drive_core.ClangConfigIssue>
+    needs { std.os.Libc } fails { EmitFault }
+{
+    if mode is .Use {
+        match (try clang_config_slot_lookup(configs, path, content, target_flag)) {
+            .Ok(.Some(st)) => return .Ok(st),
+            .Ok(.None) => (),
+            .Err(issue) => return .Err(issue),
+        }
+    }
+    let probed = try blood.drive_core.clang_config_probe(path, target_flag)
+    if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
+        fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
+    }
+    let cp = match move probed {
+        .Ok(cp) => cp,
+        .Err(issue) => return .Err(issue),
+    }
+    if mode is .Use && move cp.guard is .Some(guard) {
+        clang_config_slot_upsert(mut configs, ClangConfigSlot {
+            path: path.clone(),
+            content,
+            target_flag: target_flag.clone(),
+            guard,
+        })
+        dirty = true
+    }
+    .Ok(cp.state)
+}
+
+/// Whether `want` still matches the live default-config state for `-dumpmachine` (no `--target=`)
+/// without spawning, so a mid-probe config change is never paired with a cached target triple.
+priv fn clang_target_config_still_holds(
+    want: ClangTargetConfig, configs: Vec<ClangConfigSlot>, path: str, content: blood.Hash,
+) -> bool needs { std.os.Libc } {
+    match want {
+        .NonClang => true,
+        .Disabled => blood.drive_core.clang_default_config_disabled(),
+        .Absent | .Hashed { .. } => {
+            if blood.drive_core.clang_default_config_disabled() { return false }
+            let .Ok(.Some(cur)) = (try clang_config_slot_lookup(configs, path, content, "")) else {
+                return false
+            }
+            clang_target_config_of(cur) == .Some(want)
+        }
+    }
+}
+
+/// Resolve and probe the compiler binary, sharing `ClangProbeCache` through
+/// `cc-identity.v5.cache` only in shared identity modes (`Remember` and `Dirty`); under
+/// `Verify` (`1` / `full`) the cache is neither read nor written.
+priv fn probe_cc_meta_with(
+    store_dir: str,
+    cc_path: str,
+    need_target: bool,
+    cfg_target: CcConfigTarget,
+    hint_target: Option<blood.drive_core.Target> = .None,
+    host_arch: Option<compiler.TargetArch> = .None,
+) -> (str, str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
+    let Option.Some { value: path } = cc_resolve_path(cc_path) else {
+        let eff_arch = host_arch ?? blood.drive_core.physical_host_target().arch()
+        fail EmitFault.CcSpawn { at: "compiler identity", path: cc_path.clone(), target: hint_target, host_arch: .Some(eff_arch) }
+    }
+    let Option.Some { value: content } = tool_content(store_dir, path, "clang") else {
+        let eff_arch = host_arch ?? blood.drive_core.physical_host_target().arch()
+        fail EmitFault.CcSpawn { at: "compiler identity", path: path.clone(), target: hint_target, host_arch: .Some(eff_arch) }
+    }
+    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    let cfg_mode: CcConfigCache = if allow_fast { .Use } else { .Bypass }
+    let cache = if allow_fast { "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE" } else { "" }
+    let raw_cached: Option<ClangProbeCache> = if allow_fast { tool_cached<ClangProbeCache>(cache) } else { .None }
+    let cached: Option<ClangProbe> = .None
+    let configs: Vec<ClangConfigSlot> = []
+    if move raw_cached is .Some(entry) {
+        let ClangProbeCache { probe: saved_probe, configs: saved_configs } = move entry
+        configs = saved_configs
+        if move saved_probe is .Some(hit) {
+            if hit.path == path && hit.content.eq(content) {
+                cached = .Some(hit)
+            }
+        }
+    }
+    let dirty = false
+    let live_target_raw = ""
+    let default_cfg: Option<
+        std.Result<blood.drive_core.ClangConfigState, blood.drive_core.ClangConfigIssue>,
+    > = .None
+    let probe = match move cached {
+        .Some(hit) => {
+            if !need_target {
+                hit
+            } else {
+                let is_clang = cc_version_is_clang(hit.version)
+                let want_tcfg: Option<ClangTargetConfig> = if !is_clang {
+                    .Some(.NonClang)
+                } else if blood.drive_core.clang_default_config_disabled() {
+                    .Some(.Disabled)
+                } else {
+                    let res = cc_resolve_clang_config(
+                        store_dir, path, content, "", cfg_mode, mut configs, mut dirty,
+                    )?
+                    let tc = match res {
+                        .Ok(st) => clang_target_config_of(st),
+                        .Err(_) => .None,
+                    }
+                    default_cfg = .Some(res)
+                    tc
+                }
+                if hit.target is .Some(t) && want_tcfg is .Some(w) && hit.target_config == .Some(w) {
+                    live_target_raw = t.clone()
+                    hit
+                } else {
+                    let t = emit_cc_stdout(path, "-dumpmachine")?
+                    if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
+                        fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
+                    }
+                    live_target_raw = t.clone()
+                    if allow_fast && want_tcfg is .Some(w) && clang_target_config_still_holds(w, configs, path, content) {
+                        dirty = true
+                        ClangProbe { path: path.clone(), content, version: hit.version, target: .Some(t), target_config: .Some(w) }
+                    } else {
+                        hit
+                    }
+                }
+            }
+        }
+        .None => {
+            let disabled_before = blood.drive_core.clang_default_config_disabled()
+            let (v, raw_t) = if need_target {
+                let (pv, pt) = emit_cc_version_and_target(path)?
+                (pv, Option<str>.Some(pt))
+            } else {
+                (emit_cc_stdout(path, "--version")?, Option<str>.None)
+            }
+            if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
+                fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
+            }
+            dirty = true
+            let saved_target: Option<str> = .None
+            let saved_tcfg: Option<ClangTargetConfig> = .None
+            if move raw_t is .Some(t) {
+                live_target_raw = t.clone()
+                let is_clang = cc_version_is_clang(v)
+                let tcfg: Option<ClangTargetConfig> = if !allow_fast {
+                    .None
+                } else if !is_clang {
+                    .Some(.NonClang)
+                } else if disabled_before && blood.drive_core.clang_default_config_disabled() {
+                    .Some(.Disabled)
+                } else if disabled_before != blood.drive_core.clang_default_config_disabled() {
+                    .None
+                } else {
+                    let res = cc_resolve_clang_config(
+                        store_dir, path, content, "", cfg_mode, mut configs, mut dirty,
+                    )?
+                    let tc = match res {
+                        .Ok(st) => clang_target_config_of(st),
+                        .Err(_) => .None,
+                    }
+                    default_cfg = .Some(res)
+                    tc
+                }
+                let stable = match tcfg {
+                    .Some(w) => {
+                        if !clang_target_config_still_holds(w, configs, path, content) {
+                            false
+                        } else if w is .Hashed | .Absent {
+                            // Re-confirm `-dumpmachine` after probing the default config so an edit
+                            // or deletion between `-dumpmachine` and `-v` cannot pair a stale
+                            // triple with the post-change config state (including `.Absent`).
+                            let again = emit_cc_stdout(path, "-dumpmachine")?
+                            again == t && clang_target_config_still_holds(w, configs, path, content)
+                        } else {
+                            true
+                        }
+                    }
+                    .None => false,
+                }
+                if stable && tcfg is .Some(w) {
+                    saved_target = .Some(t)
+                    saved_tcfg = .Some(w)
+                }
+            }
+            ClangProbe { path: path.clone(), content, version: v, target: saved_target, target_config: saved_tcfg }
+        }
+    }
+    let target = if need_target { cc_target_normalized(live_target_raw) } else { "" }
+    let version = cc_version_normalized(probe.version)
+    let trust = CcTrust.Verified
+    if cc_version_is_clang(probe.version) {
+        if blood.drive_core.clang_default_config_disabled() {
+            version.push("\nclang-cfg:disabled")
+        } else {
+            let eff_tf = match cfg_target {
+                .Explicit { flag } => flag.clone(),
+                .FromProbedTarget => cc_compile_target_flag_with(target, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV)),
+            }
+            // Uniform cold/warm policy: when `eff_tf != ""` verifies, stay silent even if the
+            // untargeted `""` probe failed (only `ClangProbe.target` remains uncached; `trust`
+            // stays `.Verified`).
+            let resolved = if eff_tf == "" && move default_cfg is .Some(saved) {
+                saved
+            } else {
+                cc_resolve_clang_config(
+                    store_dir, path, content, eff_tf, cfg_mode, mut configs, mut dirty,
+                )?
+            }
+            match resolved {
+                .Ok(.Absent) => ()
+                .Ok(.Hashed { digest, .. }) => version.push("\nclang-cfg:${digest.hex()}")
+                .Ok(.Unverified) => trust = CcTrust.Unverified
+                .Err(issue) => {
+                    trust = CcTrust.Unverified
+                    blood.drive_core.clang_config_warn_unverified(
+                        path, issue.message(), "compiler caches disabled",
+                    )
+                }
+            }
+        }
+    }
+    if allow_fast && dirty {
+        let _ = blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache, ClangProbeCache { probe: .Some(probe), configs })
+    }
+    version.push("\nblake3:${content.hex()}")
+    (path, version, target, trust)
+}
+
+/// Cached `(resolved_path, version_with_blake3, trust)` for `cc_path` when the caller supplies the
+/// target flag directly, skipping `-dumpmachine` and leaving `ClangProbe.target` unprobed.
+priv fn probe_cc_version(
+    store_dir: str,
+    cc_path: str,
+    target_flag: str = "",
+    target: Option<blood.drive_core.Target> = .None,
+    host_arch: Option<compiler.TargetArch> = .None,
+) -> (str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
+    let (path, version, _, trust) = probe_cc_meta_with(store_dir, cc_path, false, .Explicit { flag: target_flag.clone() }, target, host_arch)?
+    (path, version, trust)
+}
+
+/// Cached `(resolved_path, version_with_blake3, normalized_target, trust)` for `cc_path`, without
+/// computing target flags so callers building flags for a different target skip redundant
+/// CPU/LTO probes while reusing the exact hashed binary path.
+priv fn probe_cc_meta(
+    store_dir: str,
+    cc_path: str,
+    target_flag: str = "",
+    target: Option<blood.drive_core.Target> = .None,
+) -> (str, str, str, CcTrust) needs { std.os.Libc } fails { EmitFault } {
+    probe_cc_meta_with(store_dir, cc_path, true, .Explicit { flag: target_flag.clone() }, target)?
+}
+
+/// The probe cache skips both clang children on a hit. Under `Remember` and `Dirty`, the
+/// compiler digest is the domain-separated digest of a unique valid ELF64 `NT_GNU_BUILD_ID`
+/// or thin Mach-O 64 `LC_UUID` when present (trusted-toolchain contract: post-link in-place
+/// patching preserving the embedded ID requires `BLOOD_VERIFY=1` / `full`), falling back to
+/// `ToolMemo` plus full-file unkeyed BLAKE3 otherwise; under `Verify` (`1` / `full`),
+/// embedded IDs and `ToolMemo` read/write are skipped and `cc-identity.v5.cache` is not read
+/// or written. The path selects a local probe; only normalized version, `tool_content`
+/// identity, target, flags and backend reach the object key.
+priv fn probe_cc_cached(store_dir: str, cc_path: str, purpose: blood.drive_core.EmitPurpose) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    let (path, version, target, trust) = probe_cc_meta_with(store_dir, cc_path, true, .FromProbedTarget)?
+    let resolved = cc_cpu_override_for(path, target)
+    let lto = cc_lto_policy_with_raw(cc_path, path, target, purpose, .Executable, .None)
+    let flags = cc_identity_flags_resolved_with(purpose, target, resolved, lto, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
+    CcIdentity { version, target, flags, trust }
+}

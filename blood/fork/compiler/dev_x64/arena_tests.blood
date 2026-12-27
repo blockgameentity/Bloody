@@ -1,0 +1,356 @@
+namespace blood.dev_x64;
+
+fn install(mut arena: Arena, units: Vec<blood.dev.DevUnit>) -> PatchStats fails { blood.dev.Fallback } {
+    match install_checked(mut arena, units, Set.new<u32>()) {
+        .Ok(stats) => stats
+        .Err(fault) => fail InstallFault.into_fallback(move fault)
+    }
+}
+
+@target(os: "linux")
+priv extern service Probe {
+    @indirect fn invoke(fp: u64, arg: i32) -> i64
+}
+
+fn test_entry(slot: u32) -> blood.dev.Entry {
+    let id = blood.digest("test.entry", [slot.to_u8()])
+    blood.dev.Entry { id, slot, abi: blood.digest("test.abi", b"int(int)") }
+}
+
+fn test_call(slot: u32, to: u32) -> blood.dev.DevUnit {
+    blood.dev.DevUnit {
+        entry: test_entry(slot),
+        // push rbp; call rel32; pop rbp; ret
+        code: [0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Call32, target: .Function(test_entry(to)), addend: -4 }]
+    }
+}
+
+fn test_increment(move padding: Vec<u8>) -> blood.dev.DevUnit {
+    let code: Vec<u8> = [0x8d, 0x47, 1, 0xc3] // lea eax, [rdi+1]; ret
+    for b in padding { code.push(b) }
+    blood.dev.DevUnit { entry: test_entry(1), code }
+}
+
+test "a relocated SysV call writes hello through libc and returns the byte count" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let literal = "hello, Blood!\n"
+    let unit = blood.dev.DevUnit {
+        entry: test_entry(1),
+        // push rbp; lea rsi,[rip+...]; mov edx,len; call write; pop rbp; ret
+        code: [0x55, 0x48, 0x8d, 0x35, 0, 0, 0, 0, 0xba, literal.len.to_u8(), 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3],
+        rodata: std.bytes.of_str(literal),
+        relocs: [
+            blood.dev.Reloc { at: 4, kind: .Rel32, target: .Local { segment: .Rodata, offset: 0 }, addend: -4 },
+            blood.dev.Reloc { at: 14, kind: .Call32, target: .Import { provider: .System, name: "write" }, addend: -4 },
+        ],
+    }
+    let stats = install(mut arena, [test_call(0, 1), unit])?
+    assert stats.added == 2 && stats.changed == 2 && stats.bytes == 8 + 20 + 14 + literal.len
+    provide { Probe, std.sys.ProcSys, std.os.Libc } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut pair)?
+        defer std.sys.close_raw(pair.read)
+        let n = Probe.invoke(arena.base, pair.write)
+        std.sys.close_raw(pair.write)
+        assert n == literal.len.to_i64()
+        let buf = [0u8; 64]
+        assert std.sys.read_raw(pair.read, mut buf)? == literal.len
+        assert buf[0..literal.len].eq(std.bytes.of_str(literal))
+    }
+}
+
+test "absolute data pointers relocate before writable data is first touched" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let unit = blood.dev.DevUnit {
+        entry: test_entry(0),
+        // movabs rax,addr; add [rax],edi; mov eax,[rax]; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x38, 0x8b, 0x00, 0xc3],
+        data: [11, 0, 0, 0],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Abs64, target: .Local { segment: .Data, offset: 0 } }],
+    }
+    let _ = install(mut arena, [unit])?
+    provide { Probe } {
+        assert Probe.invoke(arena.base, 5) == 16
+        assert Probe.invoke(arena.base, 10) == 26
+    }
+}
+
+test "a refused batch preserves every entry and cursor" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let _ = install(mut arena, [test_call(0, 1), test_increment([])])?
+    let before = arena.layout.text_end
+    let bad = test_call(2, 1)
+    bad.relocs[0].at = 5
+    assert (try install(mut arena, [test_call(1, 0), bad.clone()])) is .Err
+    bad.relocs[0].at = 2
+    bad.relocs.push(bad.relocs[0].clone())
+    assert (try install(mut arena, [bad])) is .Err
+    let wrong = test_call(0, 1)
+    wrong.entry.abi = blood.zero_hash()
+    assert (try install(mut arena, [wrong])) is .Err
+    assert (try install(mut arena, [test_call(0, 2)])) is .Err
+    assert (try install(mut arena, [test_call(2, 1), test_call(2, 0)])) is .Err
+    assert arena.layout.text_end == before && arena.layout.slots.len() == 2
+    provide { Probe } { assert Probe.invoke(arena.base, 17) == 18 }
+}
+
+test "one overflow rewrites the entry without relinking a retained caller" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let _ = install(mut arena, [test_call(0, 1), test_increment([])])?
+    let caller = arena.layout.slots[0].code.start
+    let first = arena.layout.slots[1].code.start
+    let next = test_increment([])
+    next.code[2] = 3
+    assert install(mut arena, [next.clone()])?.overflow == 0
+    assert arena.layout.slots[1].code.start == first
+    provide { Probe } { assert Probe.invoke(arena.base, 3) == 6 }
+    for _ in 0..1024u64 { next.code.push(0x90) }
+    next.code[2] = 7
+    let stats = install(mut arena, [next])?
+    assert stats.changed == 1 && stats.added == 0 && stats.overflow == 1
+    assert arena.layout.slots[0].code.start == caller
+    assert arena.layout.slots[1].code.start != first
+    provide { Probe } { assert Probe.invoke(arena.base, 3) == 10 }
+}
+
+test "relocation arithmetic rejects overflow and accepts both signed endpoints" {
+    assert rel32(2147483647, 0)? == 0x7fffffff
+    assert rel32(0, 2147483648)? == 0x80000000
+    assert (try rel32(2147483648, 0)) is .Err
+    assert (try rel32(0, 2147483649)) is .Err
+    assert adjusted(4, -4)? == 0
+    assert (try adjusted(3, -4)) is .Err
+    assert (try adjusted(std.u64.MAX, 1)) is .Err
+}
+
+@target(os: "linux")
+priv extern service Fixture {
+    @indirect fn run(fp: u64) -> u64
+}
+
+fn fixture_result(move objects: Vec<compiler.ObjImage>) -> u64 fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("requires Linux") }
+    let symbols = blood.dev.Symbols {}
+    for i in 0..objects.len() {
+        symbols.entries.insert(objects[i].symbols[0].name.clone(), test_entry(i.to_u32()))
+    }
+    let units: Vec<blood.dev.DevUnit> = []
+    objects.reverse()
+    while objects.len() > 0 {
+        let obj = objects.pop() ?? fail decline("no object")
+        units.push(blood.dev.x64_unit(move obj, symbols)?)
+    }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let _ = install(mut arena, units)?
+    provide { Fixture } { Fixture.run(arena.base) }
+}
+
+test "real BIR fixtures execute through the address-free unit seam" {
+    if !supported() { return }
+    let cases: Vec<(u64, u64)> = [
+        (0, 55), (1, 120), (2, 7), (3, 12), (4, 43), (5, 266), (6, 6), (8, 7),
+        (10, 0x8000000000000000), (14, 127), (18, 7009), (19, 400), (20, 42),
+        (21, 1), (22, 6), (23, 42), (24, 120), (25, 107), (26, 1044), (27, 3214),
+        (28, 84), (29, 17), (30, 1042), (31, 48), (32, 26), (33, (1 + 1) * 1000 + 21 * 6), (34, 709),
+        (35, 0x5a5a + 18), (36, 1042), (37, 0x1234), (38, 0x12345678), (39, 3312),
+        (40, 62), (41, 3312), (42, 98), (43, 107),
+    ]
+    for (i, expected) in cases {
+        let objects = compiler.x64_fixture(i)?
+        assert fixture_result(move objects)? == expected
+    }
+    let unresolved = compiler.x64_fixture(9)?
+    assert (try fixture_result(move unresolved)) is .Err
+}
+
+test "six-byte GOT calls and address-taken entries survive body relocation" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let caller = test_call(0, 1)
+    caller.code = [0x55, 0xff, 0x15, 0, 0, 0, 0, 0x5d, 0xc3]
+    caller.relocs[0].kind = .Slot32
+    caller.relocs[0].at = 3
+    let _ = install(mut arena, [caller.clone(), test_increment([])])?
+    let entry = arena.base + entry_offset(1)
+    let stub = std.rt.atomic_load_at<u64>(entry, .Acquire)
+    let bits = std.rt.atomic_load_at<u64>(arena.base, .Acquire)
+    let target = std.rt.atomic_load_at<u64>(entry + SLOTS, .Acquire)
+    assert (stub & 0xffff) == 0x25ff
+    provide { Probe } { assert Probe.invoke(arena.base, 11) == 12 }
+    let change = caller
+    change.entry = test_entry(1)
+    change.relocs[0].target = .Import { provider: .System, name: "abs" }
+    for _ in 0..24u64 { change.code.push(0x90) }
+    let stats = install(mut arena, [change.clone()])?
+    assert stats.changed == 1 && stats.overflow == 1
+    assert std.rt.atomic_load_at<u64>(entry + SLOTS, .Acquire) != target
+    assert std.rt.atomic_load_at<u64>(entry, .Acquire) == stub
+    assert std.rt.atomic_load_at<u64>(arena.base, .Acquire) == bits
+    provide { Probe } {
+        assert Probe.invoke(arena.base, -42) == 42
+        assert Probe.invoke(entry, -999) == 999
+    }
+    let _ = install(mut arena, [change])?
+    assert arena.imports.len() == 1 && CAGE < 2147483648
+}
+
+test "Call32 requires addend -4 for every target while Rel32 accepts nonzero offsets" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let _ = install(mut arena, [test_call(0, 1), test_increment([])])?
+    // Function Call32 with addend != -4 is rejected.
+    let bad_fn = test_call(2, 1)
+    bad_fn.relocs[0].addend = 0
+    match (try install(mut arena, [bad_fn.clone()])) {
+        .Err(e) => assert e.reason == "invalid call addend",
+        .Ok(_) => assert false,
+    }
+    bad_fn.relocs[0].addend = -8
+    assert (try install(mut arena, [bad_fn])) is .Err
+    // Local Call32 with addend != -4 is rejected.
+    let bad_local = blood.dev.DevUnit {
+        entry: test_entry(2),
+        code: [0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Call32, target: .Local { segment: .Code, offset: 0 }, addend: 0 }],
+    }
+    assert (try install(mut arena, [bad_local])) is .Err
+    // Imported Call32 with addend != -4 is rejected before binding a GOT slot.
+    let bad_imp = blood.dev.DevUnit {
+        entry: test_entry(2),
+        code: [0x55, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Call32, target: .Import { provider: .System, name: "abs" }, addend: 0 }],
+    }
+    assert (try install(mut arena, [bad_imp])) is .Err
+    assert arena.layout.slots.len() == 2 && arena.imports.len() == 0
+    // Rel32 keeps supporting addends other than -4: addend +4 at rodata+0 lands at rodata+8.
+    let rel_ok = blood.dev.DevUnit {
+        entry: test_entry(2),
+        // lea rax, [rip + disp32]; mov eax, [rax]; ret
+        code: [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0x8b, 0x00, 0xc3],
+        rodata: [1, 0, 0, 0, 2, 0, 0, 0, 42, 0, 0, 0],
+        relocs: [blood.dev.Reloc { at: 3, kind: .Rel32, target: .Local { segment: .Rodata, offset: 0 }, addend: 4 }],
+    }
+    let _ = install(mut arena, [rel_ok])?
+    provide { Probe } {
+        assert Probe.invoke(arena.base + entry_offset(2), 0) == 42
+    }
+}
+
+test "Slot32 function-pointer loads return the immutable entry stub across hot-patch" {
+    if !std.os.linux() || !supported() { return }
+    assert RODATA < ENTRIES && ENTRIES + MAX_SLOTS * ENTRY_BYTES == SLOTS
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    // slot 0: mov rax, [rip + disp32]; ret
+    let load_rax = blood.dev.DevUnit {
+        entry: test_entry(0),
+        code: [0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 3, kind: .Slot32, target: .Function(test_entry(1)), addend: -4 }],
+    }
+    // slot 2: mov r8, [rip + disp32]; mov rax, r8; ret
+    let load_r8 = blood.dev.DevUnit {
+        entry: test_entry(2),
+        code: [0x4c, 0x8b, 0x05, 0, 0, 0, 0, 0x4c, 0x89, 0xc0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 3, kind: .Slot32, target: .Function(test_entry(1)), addend: -4 }],
+    }
+    let _ = install(mut arena, [load_rax, test_increment([]), load_r8])?
+    let entry = arena.base + entry_offset(1)
+    let old_body = std.rt.atomic_load_at<u64>(entry + SLOTS, .Acquire)
+    assert std.rt.atomic_load_at<u64>(entry + ENTRIES, .Acquire) == entry
+    assert old_body != entry
+    provide { Probe } {
+        let fp1 = Probe.invoke(arena.base, 0).to_u64()
+        let fp_r8 = Probe.invoke(arena.base + entry_offset(2), 0).to_u64()
+        assert fp1 == entry && fp_r8 == entry
+        assert Probe.invoke(fp1, 10) == 11
+        // Overflow slot 1 so its body moves to a fresh offset.
+        let patched_code: Vec<u8> = [0x8d, 0x47, 100, 0xc3] // lea eax, [rdi+100]; ret
+        for _ in 0..32u64 { patched_code.push(0x90) }
+        let stats = install(mut arena, [blood.dev.DevUnit { entry: test_entry(1), code: patched_code }])?
+        assert stats.changed == 1 && stats.overflow == 1
+        assert std.rt.atomic_load_at<u64>(entry + SLOTS, .Acquire) != old_body
+        assert std.rt.atomic_load_at<u64>(entry + ENTRIES, .Acquire) == entry
+        assert Probe.invoke(fp1, 10) == 110
+        assert Probe.invoke(arena.base, 0).to_u64() == fp1
+    }
+}
+
+test "a failed batch leaves imports and GOT slots untouched until publish" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let next_cell = got_cell(arena.imports.len())?
+    let got_slot = arena.base + LIMIT + next_cell
+    assert std.rt.atomic_load_at<u64>(got_slot, .Acquire) == 0u64
+    let good = blood.dev.DevUnit {
+        entry: test_entry(0),
+        // movabs rax, write; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Abs64, target: .Import { provider: .System, name: "write" } }],
+    }
+    let missing = blood.dev.DevUnit {
+        entry: test_entry(1),
+        // movabs rax, missing; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Abs64, target: .Import { provider: .System, name: "blood_nonexistent_jit_sym_xyz" } }],
+    }
+    assert (try install(mut arena, [good.clone(), missing])) is .Err
+    assert arena.imports.len() == 0
+    assert arena.imports.lookup("C:write") is .None
+    assert std.rt.atomic_load_at<u64>(got_slot, .Acquire) == 0u64
+    let outside = blood.dev.DevUnit {
+        entry: test_entry(1),
+        // movabs rax, write; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 999, kind: .Abs64, target: .Import { provider: .System, name: "write" } }],
+    }
+    assert (try install(mut arena, [good.clone(), outside])) is .Err
+    assert arena.imports.len() == 0
+    assert arena.imports.lookup("C:write") is .None
+    assert std.rt.atomic_load_at<u64>(got_slot, .Acquire) == 0u64
+    let _ = install(mut arena, [good])?
+    assert arena.imports.len() == 1
+    if arena.imports.lookup("C:write") is .Some(b) {
+        assert b.cell == next_cell
+        assert std.rt.atomic_load_at<u64>(got_slot, .Acquire) == b.address
+    } else { assert false }
+}
+
+test "duplicate imports in one batch share a single staged GOT cell" {
+    if !std.os.linux() || !supported() { return }
+    let arena = open_arena(0)?
+    defer close_arena(arena)
+    let first = blood.dev.DevUnit {
+        entry: test_entry(0),
+        // movabs rax, write; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Abs64, target: .Import { provider: .System, name: "write" } }],
+    }
+    let second = blood.dev.DevUnit {
+        entry: test_entry(1),
+        // movabs rax, write; ret
+        code: [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3],
+        relocs: [blood.dev.Reloc { at: 2, kind: .Abs64, target: .Import { provider: .System, name: "write" } }],
+    }
+    let _ = install(mut arena, [first, second])?
+    let cell = got_cell(0)?
+    let unused = got_cell(1)?
+    assert arena.imports.len() == 1
+    if arena.imports.lookup("C:write") is .Some(b) {
+        assert b.cell == cell
+        assert std.rt.atomic_load_at<u64>(arena.base + LIMIT + cell, .Acquire) == b.address
+    } else { assert false }
+    assert std.rt.atomic_load_at<u64>(arena.base + LIMIT + unused, .Acquire) == 0u64
+}

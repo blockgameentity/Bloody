@@ -1,0 +1,745 @@
+/// Scalar LLVM instructions. Integer immediates are bound by `value_frame`, not materialized
+/// with separate instructions. Floating literals are bitcasts (including NaNs and signed zero).
+namespace compiler;
+
+pub fn emit_float_literal(mut out: str, fe: FnEmitter, d: str, value: BirLiteral) {
+    match value {
+        BirLiteral.Scalar { scalar, bits } => match scalar {
+            BirScalar.F32 => emit_ir2(mut out, fe, "  ~0 = bitcast i32 ~1 to float\n", 0, d, "${bits.to_i32()}")
+            BirScalar.F64 => emit_ir2(mut out, fe, "  ~0 = bitcast i64 ~1 to double\n", 0, d, "${bits.to_i64()}")
+            BirScalar.F16 => emit_ir2(mut out, fe, "  ~0 = bitcast i16 ~1 to half\n", 0, d, "${bits.to_i16()}")
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+pub fn push_inst_end(mut out: str, fe: FnEmitter) { if fe.debug is DebugInfo.Dwarfd { location } { out.push(", !dbg !"); out.push_u64(location) }; out.push("\n") }
+
+pub fn push_ty_fast(mut out: str, m: BirModule, mut memo: EmitMemo, ty: u32) {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => out.push("i8"), BirTypeNode.Bool => out.push("i1"), BirTypeNode.Scalar { scalar } => out.push(llvm_scalar(scalar)),
+        BirTypeNode.Str => out.push(str_handle_ty(memo.abi.ptr)), BirTypeNode.Buf { .. } => out.push(handle_ty()), BirTypeNode.Slice { .. } => out.push("{ ptr, i64 }"),
+        BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } if ty.to_u64() < memo.ty_names.len() && memo.ty_names.get(ty.to_u64()).len() > 0 => push_cached_nominal(mut out, m, mut memo, ty, ty.to_u64()),
+        BirTypeNode.Array { elem, len } => { out.push("["); out.push_u64(len.to_u64()); out.push(" x "); if m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar } { out.push(llvm_scalar(scalar)) } else { push_mem_ty(mut out, m, mut memo, elem) }; out.push("]") }
+        _ => push_llvm_ty(mut out, m, mut memo, ty),
+    }
+}
+
+/// The least value of a signed scalar as decimal text, derived from its byte
+/// size: the negation of half its range, so i8 is "-128" and i64 all 19 digits.
+pub fn scalar_min_text(sc: BirScalar) -> str {
+    let out: str = "-";
+    out.push_u64(1u64 << (scalar_layout(sc).size * 8 - 1));
+    out
+}
+
+pub fn fe_blame_sym(fe: FnEmitter) -> str {
+    if fe.strip_blame { return ANON_FN_SYM }
+    if fe.blame_sym.len() > 0 { fe.blame_sym.clone() } else { fn_name_sym(fe.key) }
+}
+
+/// Format `"<sanitized_file>:<line>"` when `fe.source` supplies a non-empty file and positive
+/// line for `origin`, caching [[sanitize_profile_path]] on `fe` while `UnitSource.file` matches.
+priv fn emitter_loc_text(mut fe: FnEmitter, origin: Option<u32>) -> Option<str> {
+    let ln: u64 = 0u64
+    if fe.source is Option.Some(src) && src.file.len() > 0 {
+        let (ln0, _) = profile_origin_loc(fe.source, origin)
+        ln = if ln0 > 0 { ln0 } else { src.line.to_u64() }
+    }
+    if ln == 0u64 { return Option<str>.None }
+    let hit: bool = if fe.source is Option.Some(src) {
+        fe.sanitized_file.len() > 0 && fe.sanitized_file_src == src.file
+    } else {
+        false
+    }
+    if !hit {
+        let raw: str = ""
+        if fe.source is Option.Some(src) { raw = src.file.clone() }
+        if raw.len() == 0 { return Option<str>.None }
+        fe.sanitized_file = sanitize_profile_path(raw)
+        fe.sanitized_file_src = move raw
+    }
+    Option<str>.Some("${fe.sanitized_file}:$ln")
+}
+
+pub fn emitter_site(mut fe: FnEmitter, origin: Option<u32>) -> str {
+    if fe.strip_blame { return intern_anon_site(mut fe.traps, fe.target) }
+    let owner = fe_blame_sym(fe)
+    if fe.ptr_width is PtrWidth.B64 {
+        if emitter_loc_text(mut fe, origin) is Option.Some(loc_text) {
+            return intern_located_site(mut fe.traps, owner, loc_text, fe.target)
+        }
+    }
+    intern_site(mut fe.traps, owner, origin, fe.target)
+}
+pub fn emitter_alloc_site(mut fe: FnEmitter) -> str {
+    emitter_site(mut fe, pos_origin(fe))
+}
+
+/// A `signal_safe` body's or C entry's every trap: the hardware trap, which reads no thread
+/// state, formats nothing and never unwinds through the C frames a signal interrupted.
+pub const SIGNAL_TRAP_IR: str = "  call void @llvm.trap()\n  unreachable\n"
+
+/// One trap's IR: the runtime's `@__blood_trap_<kind>(site)` (it records the trap and unwinds to
+/// the thread's boundary), or [[SIGNAL_TRAP_IR]] in a `signal_safe` body or entry.
+pub fn trap_ir(signal_safe: bool, kind: str, site: str) -> str {
+    if signal_safe { SIGNAL_TRAP_IR } else { "  call void @__blood_trap_$kind(ptr $site) #1\n  unreachable\n" }
+}
+
+/// Whether `fe` emits compact wasm32 `(fn_id, expr_id)` trap calls and omits `@__blood_blame`.
+priv fn fe_compacts_wasm_traps(fe: FnEmitter) -> bool {
+    !fe.strip_blame && wasm_compact_active(fe.traps)
+}
+
+/// Emit a non-`signal_safe` `@__blood_trap_<kind>` call (or its compact wasm32 `_id` form) and
+/// trailing `unreachable` with `fe`'s active debug location.
+priv fn push_emitter_trap(mut out: str, mut fe: FnEmitter, kind: str, origin: Option<u32>) {
+    if fe_compacts_wasm_traps(fe) {
+        let (fn_id, expr_word) = intern_compact_wasm_trap(mut fe.traps, fe_blame_sym(fe), origin, kind)
+        out.push("  call void @__blood_trap_"); out.push(kind); out.push("_id(i32 "); out.push_u64(fn_id.to_u64()); out.push(", i32 "); out.push_i64(expr_word.to_i64()); out.push(") #1")
+    } else {
+        let site = emitter_site(mut fe, origin)
+        out.push("  call void @__blood_trap_"); out.push(kind); out.push("(ptr "); out.push(site); out.push(") #1")
+    }
+    push_inst_end(mut out, fe)
+    out.push("  unreachable"); push_inst_end(mut out, fe)
+}
+
+pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
+    if fe.signal_safe {
+        inst_push(mut out, fe, "  call void @llvm.trap()")
+        inst_push(mut out, fe, "  unreachable")
+        return
+    }
+    let origin: Option<u32> = match fe.at { Option.Some(value) => value.origin, Option.None => Option<u32>.None }
+    push_emitter_trap(mut out, mut fe, kind, origin)
+}
+
+/// A checked op's guard edges: branch on the condition, trap on the bad label, land on the ok.
+pub struct TrapGuard { cond: str, bad: str, ok: str }
+
+pub fn trap_guard(mut out: str, mut fe: FnEmitter, guard: TrapGuard, kind: str) {
+    emit_ir4(mut out, fe, "  br i1 ~0, label %~1, label %~2~T\n~3:~r", 0, "${guard.cond}", "${guard.bad}", "${guard.ok}", guard.bad)
+    inst_trap(mut out, mut fe, kind)
+    emit_ir1(mut out, fe, "~0:~r", 0, guard.ok)
+}
+
+pub fn emit_unary(mut out: str, mut fe: FnEmitter, op: BirUnaryOp, sc: BirScalar, ty: str, d: str, s: str) {
+    match op {
+        BirUnaryOp.BoolNot => { out.push("  "); out.push(d); out.push(" = xor i1 "); out.push(s); out.push(", true"); push_inst_end(mut out, fe) }
+        BirUnaryOp.BitNot => emit_ir3(mut out, fe, "  ~0 = xor ~1 ~2, -1\n", 0, d, ty, s)
+        BirUnaryOp.FloatNeg => emit_ir3(mut out, fe, "  ~0 = fneg ~1 ~2\n", 0, d, ty, s)
+        BirUnaryOp.IntNegWrap => emit_ir3(mut out, fe, "  ~0 = sub ~1 0, ~2\n", 0, d, ty, s)
+        BirUnaryOp.IntNegNoWrap => emit_ir3(mut out, fe, "  ~0 = sub nsw ~1 0, ~2\n", 0, d, ty, s)
+        BirUnaryOp.IntNegChecked => {
+            let n: u64 = fresh_tmp(mut fe)
+            emit_ir3(mut out, fe, "  %ng_ov_~n = icmp eq ~0 ~1, ~2\n", n, ty, s, "${scalar_min_text(sc)}")
+            trap_guard(mut out, mut fe, TrapGuard { cond: "%ng_ov_$n", bad: "ng_trap_$n", ok: "ng_ok_$n" }, "integer_overflow")
+            emit_ir3(mut out, fe, "  ~0 = sub nsw ~1 0, ~2\n", 0, d, ty, s)
+        }
+        BirUnaryOp.TrailingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
+            let n: u64 = fresh_tmp(mut fe)
+            emit_ir2(mut out, fe, "  %ntz_z_~n = icmp eq i64 ~0, 0\n  %ntz_c_~n = call i64 @llvm.cttz.i64(i64 ~0, i1 true)\n  %ntz_s_~n = lshr i64 %ntz_c_~n, 2\n  %ntz_t_~n = trunc i64 %ntz_s_~n to i32\n  ~1 = select i1 %ntz_z_~n, i32 32, i32 %ntz_t_~n\n", n, nib, d)
+        } else {
+            emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.cttz.~1(~1 ~2, i1 false)\n", 0, d, ty, s)
+        }
+        BirUnaryOp.LeadingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
+            let n: u64 = fresh_tmp(mut fe)
+            emit_ir2(mut out, fe, "  %nlz_c_~n = call i64 @llvm.ctlz.i64(i64 ~0, i1 false)\n  %nlz_s_~n = lshr i64 %nlz_c_~n, 2\n  %nlz_t_~n = trunc i64 %nlz_s_~n to i32\n  ~1 = add nuw nsw i32 %nlz_t_~n, 16\n", n, nib, d)
+        } else {
+            emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.ctlz.~1(~1 ~2, i1 false)\n", 0, d, ty, s)
+        }
+        BirUnaryOp.PopCount => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
+            let n: u64 = fresh_tmp(mut fe)
+            emit_ir2(mut out, fe, "  %npc_c_~n = call i64 @llvm.ctpop.i64(i64 ~0)\n  %npc_s_~n = lshr i64 %npc_c_~n, 2\n  ~1 = trunc i64 %npc_s_~n to i32\n", n, nib, d)
+        } else {
+            emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.ctpop.~1(~1 ~2)\n", 0, d, ty, s)
+        }
+        BirUnaryOp.SwapBytes => if bit_width(sc) == 8 {
+            emit_ir3(mut out, fe, "  ~0 = add ~1 ~2, 0\n", 0, d, ty, s)
+        } else {
+            emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.bswap.~1(~1 ~2)\n", 0, d, ty, s)
+        }
+    }
+}
+
+pub struct BinOperands { ty: str, sc: BirScalar, d: str, l: str, r: str, division: DivisionPlan = .Native }
+
+priv fn emit_mul_high(mut out: str, fe: FnEmitter, ty: str, bw: u64, l: str, r: str, d: str, n: u64) {
+    let wide: str = "i${bw * 2}";
+    emit_ir3(mut out, fe, "  %mh_l_~n = zext ~0 ~1 to ~2\n", n, ty, l, wide)
+    emit_ir3(mut out, fe, "  %mh_r_~n = zext ~0 ~1 to ~2\n", n, ty, r, wide)
+    emit_ir4(mut out, fe, "  %mh_p_~n = mul ~0 %mh_l_~n, %mh_r_~n\n  %mh_h_~n = lshr ~0 %mh_p_~n, ~1\n  ~2 = trunc ~0 %mh_h_~n to ~3\n", n, wide, "${bw}", d, ty)
+}
+
+/// Low 64 bits of the GF(2) carry-less product of two u64s: inline `@llvm.x86.pclmulqdq` when
+/// the current function guarantees `PCLMULQDQ`, or through [[clmul_u64_mode]]'s helper.
+pub fn emit_clmul_u64(mut out: str, mut fe: FnEmitter, l: str, r: str, d: str) {
+    let mode: ClmulMode = match fe.clmul_override {
+        .Auto => clmul_u64_mode(fe.target, fe.simd_isa, fe.target_attrs)
+        .Direct => .X86PclmulDirect
+        .Software => .Software
+    }
+    let helper_mode: ClmulHelperMode = match mode {
+        .X86PclmulDirect => {
+            push_x86_pclmul_decl(mut fe.traps)
+            let n = fresh_tmp(mut fe)
+            let ins_a = "  %clm_a_~n = insertelement <2 x i64> zeroinitializer, i64 ~0, i32 0\n"
+            let ins_b = "  %clm_b_~n = insertelement <2 x i64> zeroinitializer, i64 ~0, i32 0\n"
+            let mul_t =
+                "  %clm_p_~n = call ~0 @llvm.x86.pclmulqdq(~0 %clm_a_~n, ~0 %clm_b_~n, i8 0)\n"
+            let ext_t = "  ~0 = extractelement <2 x i64> %clm_p_~n, i32 0\n"
+            emit_ir1(mut out, fe, ins_a, n, l)
+            emit_ir1(mut out, fe, ins_b, n, r)
+            emit_ir1(mut out, fe, mul_t, n, "<2 x i64>")
+            emit_ir1(mut out, fe, ext_t, n, d)
+            return
+        }
+        .X86Pclmul => .X86Pclmul
+        .ArmPmull => .ArmPmull
+        .ArmPmullLinuxProbe => .ArmPmullLinuxProbe
+        .ArmPmullWinProbe => .ArmPmullWinProbe
+        .Software => .Software
+    }
+    let helper = push_clmul_u64_helper(helper_mode, fe.target_attrs, mut fe.traps)
+    inst_ir4(mut out, fe, "  ~0 = call fastcc i64 ~1(i64 ~2, i64 ~3)", d, helper, l, r)
+}
+
+/// A zero key cannot match a live divisor. Only the miss edge fills the
+/// cache. Both cells promote to SSA; a new invocation starts empty.
+pub fn division_entry(mut out: str, mut fe: FnEmitter, f: BirFunction, m: BirModule) {
+    let seen: Set<u32> = Set.new()
+    for i in 0..fe.divisions.len() {
+        let setup = match fe.divisions[i].plan {
+            .Reciprocal { setup } | .Guarded { setup, .. } => setup
+            .Native => continue
+        }
+        let .FirstUse { id } = setup else { continue }
+        if id.to_u64() >= f.reg_types.len() || !seen.insert(id) { continue }
+        let rty = f.reg_types[id.to_u64()].to_u64()
+        if rty >= m.types.len() { continue }
+        let .Scalar { scalar } = m.types[rty] else { continue }
+        let ty = llvm_scalar(scalar)
+        let align = bit_width(scalar) / 8
+        fe.allocas.push(IrAlloca { name: "%rec_key_$id", ty: ty.clone(), align })
+        fe.allocas.push(IrAlloca { name: "%rec_val_$id", ty: ty.clone(), align })
+        emit_ir1(mut out, fe, "  store ~0 0, ptr %rec_key_~n\n", id.to_u64(), ty)
+    }
+}
+
+priv fn emit_reciprocal_setup(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, setup: ReciprocalSetup) {
+    let ty = x.ty
+    if setup is .FirstUse { id } {
+        emit_ir3(mut out, fe, "  %rec_prev_~n = load ~0, ptr %rec_key_~1\n  %rec_hit_~n = icmp eq ~0 %rec_prev_~n, ~2\n  br i1 %rec_hit_~n, label %rec_ready_~n, label %rec_miss_~n\nrec_miss_~n:~r", n, ty, "$id", x.r)
+        emit_ir3(mut out, fe, "  %rec_fill_~n = udiv ~0 -1, ~1\n  store ~0 %rec_fill_~n, ptr %rec_val_~2\n  store ~0 ~1, ptr %rec_key_~2\n  br label %rec_ready_~n\nrec_ready_~n:~r  %rec_m_~n = load ~0, ptr %rec_val_~2\n", n, ty, x.r, "$id")
+    } else {
+        emit_ir2(mut out, fe, "  %rec_m_~n = udiv ~0 -1, ~1\n", n, ty, x.r)
+    }
+}
+
+/// For B = 2^w, write B-1 = md+k, 0 <= k < d. Then
+/// 0 <= x/d - xm/B = x(k+1)/(dB) <= x/B < 1. The high word q
+/// is exact or one low, so qd <= x and r = x-qd fits. r >= d
+/// corrects both results. Only the speculative r-d may wrap.
+/// Keep setup after the original zero trap: LICM may share and move the
+/// reciprocal, but must preserve the zero-trip path and earlier effects.
+priv fn emit_reciprocal(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool, dst: str, setup: ReciprocalSetup) {
+    let ty = x.ty
+    emit_reciprocal_setup(mut out, fe, x, n, setup)
+    emit_mul_high(mut out, fe, ty, bit_width(x.sc), x.l, "%rec_m_$n", "%rec_q_$n", n)
+    emit_ir3(mut out, fe, "  %rec_qd_~n = mul nuw ~0 %rec_q_~n, ~1\n  %rec_r_~n = sub nuw ~0 ~2, %rec_qd_~n\n  %rec_fix_~n = icmp uge ~0 %rec_r_~n, ~1\n", n, ty, x.r, x.l)
+    if quotient {
+        emit_ir2(mut out, fe, "  %rec_inc_~n = zext i1 %rec_fix_~n to ~0\n  ~1 = add nuw ~0 %rec_q_~n, %rec_inc_~n\n", n, ty, dst)
+    } else {
+        emit_ir3(mut out, fe, "  %rec_sub_~n = sub ~0 %rec_r_~n, ~1\n  ~2 = select i1 %rec_fix_~n, ~0 %rec_sub_~n, ~0 %rec_r_~n\n", n, ty, x.r, dst)
+    }
+}
+
+priv fn emit_division(mut out: str, fe: FnEmitter, x: BinOperands, n: u64, quotient: bool) {
+    let inst = if quotient { "div" } else { "rem" }
+    match x.division {
+        .Native => {
+            let prefix = if is_signed_int(x.sc) { "s" } else { "u" }
+            emit_ir3(mut out, fe, "  ~0 = ~1~2", 0, x.d, prefix, inst)
+            emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, x.ty, x.l, x.r)
+        }
+        .Reciprocal { setup } => emit_reciprocal(mut out, fe, x, n, quotient, x.d, setup)
+        .Guarded { begin, bound, scalar, setup } => {
+            emit_ir3(mut out, fe, "  %rec_span_~n = sub ~0 ~1, ~2\n", n, llvm_scalar(scalar), reg_ssa(fe, bound), reg_ssa(fe, begin))
+            emit_ir2(mut out, fe, "  %rec_short_~n = icmp ult ~0 %rec_span_~n, ~1\n  br i1 %rec_short_~n, label %rec_small_~n, label %rec_long_~n\nrec_small_~n:~r", n, llvm_scalar(scalar), "$RECIPROCAL_MIN_TRIPS")
+            emit_ir4(mut out, fe, "  %rec_native_~n = u~0 ~1 ~2, ~3\n  br label %rec_join_~n\nrec_long_~n:~r", n, inst, x.ty, x.l, x.r)
+            emit_reciprocal(mut out, fe, x, n, quotient, "%rec_fast_$n", setup)
+            let from = if setup is .FirstUse { "ready" } else { "long" }
+            emit_ir3(mut out, fe, "  br label %rec_join_~n\nrec_join_~n:~r  ~0 = phi ~1 [ %rec_native_~n, %rec_small_~n ], [ %rec_fast_~n, %rec_~2_~n ]\n", n, x.d, x.ty, from)
+        }
+    }
+}
+
+
+/// A NoWrap op was proved in range by lowering: no trap, and its nuw or nsw lets LLVM
+/// rely on that. A plain add would lose the no-wrap fact a checked add's continue edge gave it.
+pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands) {
+    let ty: str = x.ty
+    let l: str = x.l
+    let r: str = x.r
+    let d: str = x.d
+    let sign: bool = is_signed_int(x.sc); let bw: u64 = bit_width(x.sc)
+    match op {
+        BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked => {
+            let name: str = or_empty(overflow_op(op, sign)); let n: u64 = fresh_tmp(mut fe)
+            out.push("  %ovp_"); out.push_u64(n); out.push(" = call { "); out.push(ty); out.push(", i1 } @llvm."); out.push(name); out.push(".with.overflow."); out.push(ty); out.push("("); out.push(ty); out.push(" "); out.push(l); out.push(", "); out.push(ty); out.push(" "); out.push(r); out.push(")"); push_inst_end(mut out, fe)
+            out.push("  %ovb_"); out.push_u64(n); out.push(" = extractvalue { "); out.push(ty); out.push(", i1 } %ovp_"); out.push_u64(n); out.push(", 1"); push_inst_end(mut out, fe)
+            out.push("  br i1 %ovb_"); out.push_u64(n); out.push(", label %ov_trap_"); out.push_u64(n); out.push(", label %ov_ok_"); out.push_u64(n); out.push(cold_branch_prof(ColdEdge.Then)); push_inst_end(mut out, fe)
+            out.push("ov_trap_"); out.push_u64(n); out.push(":\n"); inst_trap(mut out, mut fe, "integer_overflow"); out.push("ov_ok_"); out.push_u64(n); out.push(":\n")
+            out.push("  "); out.push(d); out.push(" = extractvalue { "); out.push(ty); out.push(", i1 } %ovp_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
+        }
+        BirBinOp.IntDivChecked | BirBinOp.IntRemChecked | BirBinOp.IntDivNonZero | BirBinOp.IntRemNonZero => {
+            let checked = op is BirBinOp.IntDivChecked || op is BirBinOp.IntRemChecked
+            let n: u64 = fresh_tmp(mut fe)
+            if checked {
+                emit_ir2(mut out, fe, "  %dz_~n = icmp eq ~0 ~1, 0\n", n, ty, r)
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%dz_$n", bad: "dz_trap_$n", ok: "dz_nz_$n" }, "division_by_zero")
+            }
+            if sign && checked {
+                emit_ir4(mut out, fe, "  %dmin_~n = icmp eq ~0 ~1, ~2\n  %dm1_~n = icmp eq ~0 ~3, -1\n  %dov_~n = and i1 %dmin_~n, %dm1_~n\n", n, ty, l, "${scalar_min_text(x.sc)}", r)
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%dov_$n", bad: "dov_trap_$n", ok: "dz_ok_$n" }, "integer_overflow")
+            }
+            emit_division(mut out, fe, x, n, op is .IntDivChecked | .IntDivNonZero)
+        }
+        BirBinOp.ShlWrap | BirBinOp.ShrWrap => {
+            // A wrap shift masks its amount to the width's low bits before the shift, so it neither
+            // traps nor hands LLVM an amount at or past the width (which would be `poison`).
+            let n: u64 = fresh_tmp(mut fe)
+            emit_ir3(mut out, fe, "  %shw_~n = and ~0 ~1, ~2\n", n, ty, r, "${bw - 1}")
+            let inst: str = if op is BirBinOp.ShlWrap { "shl" } else if sign { "ashr" } else { "lshr" }
+            emit_ir4(mut out, fe, "  ~0 = ~1 ~2 ~3, %shw_~n\n", n, d, inst, ty, l)
+        }
+        BirBinOp.ShlChecked | BirBinOp.ShrChecked | BirBinOp.ShlInRange | BirBinOp.ShrInRange => {
+            if op is BirBinOp.ShlChecked || op is BirBinOp.ShrChecked {
+                let n: u64 = fresh_tmp(mut fe)
+                emit_ir3(mut out, fe, "  %sho_~n = icmp uge ~0 ~1, ~2\n", n, ty, r, "${bw}")
+                trap_guard(mut out, mut fe, TrapGuard { cond: "%sho_$n", bad: "sh_trap_$n", ok: "sh_ok_$n" }, "shift_out_of_bounds")
+            }
+            let inst: str = if op is BirBinOp.ShlChecked || op is BirBinOp.ShlInRange { "shl" } else if sign { "ashr" } else { "lshr" }
+            emit_ir2(mut out, fe, "  ~0 = ~1", 0, d, inst)
+            emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, ty, l, r)
+        }
+        BirBinOp.IntAddNoWrap | BirBinOp.IntSubNoWrap | BirBinOp.IntMulNoWrap => {
+            let inst: str = if op is BirBinOp.IntAddNoWrap { "add" } else if op is BirBinOp.IntSubNoWrap { "sub" } else { "mul" }
+            let flag: str = if sign { "nsw" } else { "nuw" }
+            emit_ir3(mut out, fe, "  ~0 = ~1 ~2", 0, d, inst, flag)
+            emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, ty, l, r)
+        }
+        BirBinOp.IntMulHigh => {
+            let n: u64 = fresh_tmp(mut fe)
+            emit_mul_high(mut out, fe, ty, bw, l, r, d, n)
+        }
+        BirBinOp.Clmul => emit_clmul_u64(mut out, mut fe, l, r, d)
+        BirBinOp.RotateRight | BirBinOp.RotateLeft => {
+            let n: u64 = fresh_tmp(mut fe)
+            let inst: str = if op is BirBinOp.RotateRight { "fshr" } else { "fshl" }
+            emit_ir3(mut out, fe, "  %rot_amt_~n = and ~0 ~1, ~2\n", n, ty, r, "${bw - 1}")
+            emit_ir4(mut out, fe, "  ~0 = call ~1 @llvm.~2.~1(~1 ~3, ~1 ~3, ~1 %rot_amt_~n)\n", n, d, ty, inst, l)
+        }
+        _ => {
+            let inst: str = simple_binary(op, scalar_class(x.sc))
+            emit_ir2(mut out, fe, "  ~0 = ~1", 0, d, inst)
+            emit_ir3(mut out, fe, " ~0 ~1, ~2\n", 0, ty, l, r)
+        }
+    }
+}
+
+/// Whether `op` is a floating-point arithmetic op whose NaN result must be canonicalized under
+/// comptime LLVM (`fe.monotonic_contracts`) to match the BIR VM.
+pub fn is_float_arith_binop(op: BirBinOp) -> bool {
+    op is BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul | BirBinOp.FloatDiv | BirBinOp.FloatRem
+}
+
+/// Source width accepted by [[emit_wasm_f16_trunc]].
+@derive(Copy)
+priv enum WasmF16Src { F32, F64 }
+
+/// Whether `op` on `sc` must be widened and explicitly rounded to binary16 on `fe.target`.
+priv fn needs_wasm_f16_round(fe: FnEmitter, sc: BirScalar, op: BirBinOp) -> bool {
+    target_is_wasm(fe.target) && sc is .F16 && is_float_arith_binop(op)
+}
+
+/// Source width when a `BirOp.Cast` must round to binary16 via [[emit_wasm_f16_trunc]] on wasm32.
+priv fn wasm_f16_trunc_src(fe: FnEmitter, kind: BirCastKind, src_sc: BirScalar, dst_sc: BirScalar) -> Option<WasmF16Src> {
+    if !target_is_wasm(fe.target) || !(kind is .FloatTrunc) || !(dst_sc is .F16) { return .None }
+    match src_sc {
+        .F32 => .Some(.F32)
+        .F64 => .Some(.F64)
+        .F16 | .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => .None
+    }
+}
+
+/// Narrow `float` or `double` to `half` on wasm32 via the runtime's pure-integer binary16 helper.
+/// LLVM 21 and earlier lower WebAssembly `half` with `PromoteFloat` (skipping rounding after
+/// arithmetic), and `InstCombine` shrinks `fptrunc(fop(fpext(a), fpext(b)))` back to `fop half`.
+/// LLVM 23 removed `llvm.convert.to.fp16`, while both wasm32 runtimes define `@__truncsfhf2` and
+/// `@__truncdfhf2` with integer bit ops, so even ThinLTO inlining cannot re-form `fop half`.
+priv fn emit_wasm_f16_trunc(mut out: str, mut fe: FnEmitter, src_w: WasmF16Src, src: str, dst: str) {
+    let (sym, sty, decl): (str, str, str) = match src_w {
+        .F32 => ("__truncsfhf2", "float", "declare i32 @__truncsfhf2(float) nounwind readnone"),
+        .F64 => ("__truncdfhf2", "double", "declare i32 @__truncdfhf2(double) nounwind readnone"),
+    }
+    fe.traps.sites.push(c_decl(sym, decl))
+    let n = fresh_tmp(mut fe)
+    emit_ir3(mut out, fe, "  %f16i_~n = call i32 @~0(~1 ~2)\n", n, sym, sty, src)
+    emit_ir0(mut out, fe, "  %f16t_~n = trunc i32 %f16i_~n to i16\n", n)
+    emit_ir1(mut out, fe, "  ~0 = bitcast i16 %f16t_~n to half\n", n, dst)
+}
+
+/// Emit one scalar `half` arithmetic op on wasm32 in `float`, then round via
+/// [[emit_wasm_f16_trunc]]. Binary32 (24-bit significand, at least `2 * 11 + 2`) cannot
+/// double-round binary16 `+`, `-`, `*`, or `/`, and `frem` is exact.
+priv fn emit_wasm_f16_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, l: str, r: str, dst: str) {
+    let inst = simple_binary(op, .Float)
+    let n = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %f16l_~n = fpext half ~0 to float\n", n, l)
+    emit_ir1(mut out, fe, "  %f16r_~n = fpext half ~0 to float\n", n, r)
+    emit_ir1(mut out, fe, "  %f16v_~n = ~0 float %f16l_~n, %f16r_~n\n", n, inst)
+    emit_wasm_f16_trunc(mut out, mut fe, .F32, "%f16v_$n", dst)
+}
+
+/// Emit one scalar `fadd`, routing wasm32 `f16` through [[emit_wasm_f16_binop]].
+priv fn emit_scalar_fadd(mut out: str, mut fe: FnEmitter, sc: BirScalar, l: str, r: str, dst: str) {
+    if needs_wasm_f16_round(fe, sc, .FloatAdd) {
+        emit_wasm_f16_binop(mut out, mut fe, .FloatAdd, l, r, dst)
+    } else {
+        emit_ir4(mut out, fe, "  ~0 = fadd ~1 ~2, ~3\n", 0, dst, llvm_scalar(sc), l, r)
+    }
+}
+
+/// Emit one `<W x half>` arithmetic op on wasm32 as a vector `float` op (avoiding lane-by-lane
+/// `fpext` `BUILD_VECTOR` lowering) and round each lane back via [[emit_wasm_f16_trunc]].
+priv fn emit_wasm_f16_vec_binop(mut out: str, mut fe: FnEmitter, op: BirBinOp, width: u32, lv: str, rv: str) -> str {
+    let inst = simple_binary(op, .Float)
+    let n = fresh_tmp(mut fe)
+    let vt = lane_ty_text("<", ">", "half", width)
+    let vtf = lane_ty_text("<", ">", "float", width)
+    emit_ir3(mut out, fe, "  %f16vl_~n = fpext ~0 ~1 to ~2\n", n, vt, lv, vtf)
+    emit_ir3(mut out, fe, "  %f16vr_~n = fpext ~0 ~1 to ~2\n", n, vt, rv, vtf)
+    emit_ir2(mut out, fe, "  %f16vs_~n = ~0 ~1 %f16vl_~n, %f16vr_~n\n", n, inst, vtf)
+    let sv = "%f16vs_$n"
+    let prev = "poison"
+    for k in 0..width.to_u64() {
+        let ev = "%f16ve_${n}_$k"
+        let hv = "%f16vh_${n}_$k"
+        let vv = "%f16vo_${n}_$k"
+        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", k, ev, vtf, sv)
+        emit_wasm_f16_trunc(mut out, mut fe, .F32, ev, hv)
+        emit_ir4(mut out, fe, "  ~0 = insertelement ~1 ~2, half ~3, i32 ~n\n", k, vv, vt, prev, hv)
+        prev = vv
+    }
+    prev
+}
+
+/// Canonicalize scalar NaN values in `raw` to the canonical quiet NaN (`0x7e00` / `0x7fc0_0000` /
+/// `0x7ff8_0000_0000_0000`) and write the selected result into the caller's `dst` SSA name (using
+/// `%fnan_c_<n>` and `%fnan_u_<n>` temporaries). Non-NaN inputs (including `-0.0`) pass through
+/// unchanged; fails `BodyGap` when `sc` is not `F16`, `F32`, or `F64`.
+pub fn emit_canon_nan(mut out: str, mut fe: FnEmitter, sc: BirScalar, dst: str, raw: str) fails { BodyGap } {
+    let (ity, bits, fty): (str, str, str) = match sc {
+        BirScalar.F16 => ("i16", "32256", "half")
+        BirScalar.F32 => ("i32", "2143289344", "float")
+        BirScalar.F64 => ("i64", "9221120237041090560", "double")
+        _ => fail BodyGap { reason: "emit_canon_nan expects a floating-point scalar" }
+    }
+    let n = fresh_tmp(mut fe)
+    emit_ir3(mut out, fe, "  %fnan_c_~n = bitcast ~0 ~1 to ~2\n", n, ity, bits, fty)
+    emit_ir2(mut out, fe, "  %fnan_u_~n = fcmp uno ~0 ~1, ~1\n", n, fty, raw)
+    emit_ir3(mut out, fe, "  ~0 = select i1 %fnan_u_~n, ~1 %fnan_c_~n, ~1 ~2\n", n, dst, fty, raw)
+}
+
+/// Lane-wise canonical quiet NaN for `<width x fty>` under comptime LLVM (`fe.monotonic_contracts`).
+pub fn emit_canon_nan_vec(mut out: str, mut fe: FnEmitter, sc: BirScalar, width: u32, raw: str) -> str {
+    let (ity, bits, fty): (str, str, str) = match sc {
+        BirScalar.F16 => ("i16", "32256", "half")
+        BirScalar.F32 => ("i32", "2143289344", "float")
+        BirScalar.F64 => ("i64", "9221120237041090560", "double")
+        _ => return raw.clone()
+    }
+    let w = width.to_u64()
+    let vt = "<${w} x ${fty}>"
+    let bt = "<${w} x i1>"
+    let n = fresh_tmp(mut fe)
+    emit_ir3(mut out, fe, "  %fnan_c_~n = bitcast ~0 ~1 to ~2\n", n, ity, bits, fty)
+    emit_ir2(mut out, fe, "  %fnan_i_~n = insertelement ~0 poison, ~1 %fnan_c_~n, i32 0\n", n, vt, fty)
+    emit_ir2(mut out, fe, "  %fnan_s_~n = shufflevector ~0 %fnan_i_~n, ~0 poison, <~1 x i32> zeroinitializer\n", n, vt, "${w}")
+    emit_ir2(mut out, fe, "  %fnan_u_~n = fcmp uno ~0 ~1, ~1\n", n, vt, raw)
+    emit_ir3(mut out, fe, "  %fnan_v_~n = select ~0 %fnan_u_~n, ~1 %fnan_s_~n, ~1 ~2\n", n, bt, vt, raw)
+    "%fnan_v_${n}"
+}
+
+priv fn simple_binary(op: BirBinOp, arith: ScalarClass) -> str {
+    match op {
+        BirBinOp.IntAddWrap => "add"
+        BirBinOp.IntSubWrap => "sub"
+        BirBinOp.IntMulWrap => "mul"
+        BirBinOp.BitAnd => "and"
+        BirBinOp.BitOr => "or"
+        BirBinOp.BitXor => "xor"
+        BirBinOp.FloatAdd => "fadd"
+        BirBinOp.FloatSub => "fsub"
+        BirBinOp.FloatMul => "fmul"
+        BirBinOp.FloatDiv => "fdiv"
+        BirBinOp.FloatRem => "frem"
+        BirBinOp.Eq => if arith is ScalarClass.Float { "fcmp oeq" } else { "icmp eq" }
+        BirBinOp.Ne => if arith is ScalarClass.Float { "fcmp une" } else { "icmp ne" }
+        BirBinOp.Lt => match arith { ScalarClass.Float => "fcmp olt", ScalarClass.Signed => "icmp slt", ScalarClass.Unsigned => "icmp ult" }
+        BirBinOp.Le => match arith { ScalarClass.Float => "fcmp ole", ScalarClass.Signed => "icmp sle", ScalarClass.Unsigned => "icmp ule" }
+        BirBinOp.Gt => match arith { ScalarClass.Float => "fcmp ogt", ScalarClass.Signed => "icmp sgt", ScalarClass.Unsigned => "icmp ugt" }
+        BirBinOp.Ge => match arith { ScalarClass.Float => "fcmp oge", ScalarClass.Signed => "icmp sge", ScalarClass.Unsigned => "icmp uge" }
+        _ => ""
+    }
+}
+
+/// A lane vector's emit text: its lane's LLVM memory scalar text and width, from either form the
+/// registers hold - a `simd<T, N>` operand, or the `[bool; N]` storage a compare's bool
+/// vector lands in. A `bool` lane is a whole byte in memory (`i8`, 0 or 1), so `bool_lane` lanes
+/// widen from and narrow to the `i1` a register holds at the boundary.
+pub struct LaneEmit { lane_text: str, width: u32, float: bool, bool_lane: bool = false, scalar: BirScalar = BirScalar.U32, align: u64 = 0 }
+
+pub fn lane_emit_parts(m: BirModule, ty: u32) -> Option<LaneEmit> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Simd { lane, width } => Option<LaneEmit>.Some(LaneEmit { lane_text: llvm_scalar(lane), width, float: is_float(lane), scalar: lane, align: simd_align(lane, width) }),
+        BirTypeNode.Array { elem, len } => match m.types[elem.to_u64()] {
+            BirTypeNode.Bool => Option<LaneEmit>.Some(LaneEmit { lane_text: "i8", width: len, float: false, bool_lane: true, scalar: BirScalar.U8, align: 1 }),
+            _ => Option<LaneEmit>.None,
+        },
+        _ => Option<LaneEmit>.None,
+    }
+}
+
+/// `<N x T>` or `[N x T]`, built the one way every emit text builds its types.
+pub fn lane_ty_text(open: str, close: str, scalar_text: str, width: u32) -> str {
+    let out: str = "";
+    out.push(open);
+    out.push_u64(width.to_u64());
+    out.push(" x ");
+    out.push(scalar_text);
+    out.push(close);
+    out
+}
+
+@derive(Copy)
+priv struct LaneArrSpec { priv vv: view str, priv vt: view str, priv at: view str, priv t: view str }
+
+/// `[N x T]` from the vector `vv` into `d`, lane by lane: LLVM's `bitcast` refuses aggregates,
+/// so the lanes cross one at a time and InstCombine folds the pair back into one bitcast.
+pub fn lane_arr_into(mut out: str, mut fe: FnEmitter, spec: LaneArrSpec, w: u64, d: str) {
+    let n: u64 = fresh_tmp(mut fe)
+    let from: str = "poison"
+    for i in 0..w {
+        let e = "%lne_${n}_$i"
+        emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", i, e, spec.vt, spec.vv)
+        if i + 1 == w {
+            emit_ir2(mut out, fe, "  ~0 = insertvalue ~1", 0, d, spec.at)
+            emit_ir4(mut out, fe, " ~0, ~1 ~2, ~3\n", 0, from, spec.t, e, "${i}")
+        } else {
+            let to = "%lna_${n}_$i"
+            emit_ir2(mut out, fe, "  ~0 = insertvalue ~1", 0, to, spec.at)
+            emit_ir4(mut out, fe, " ~0, ~1 ~2, ~3\n", 0, from, spec.t, e, "${i}")
+            from = to
+        }
+    }
+}
+
+/// The `[W x T]` a lane op reads out of `reg`'s aggregate cell. A SIMD value is an aggregate, so it
+/// stages in `%areg_<reg>` beside every other aggregate and no load, copy or call ever writes
+/// `%r_<reg>` for it; a lane op that read the SSA name read a register nothing filled. No `align`
+/// is named: a cell is at least ABI-aligned, which is the alignment a bare store already assumes.
+pub fn load_lane_arr(mut out: str, mut fe: FnEmitter, reg: u32, at: str) -> str {
+    let n: u64 = fresh_tmp(mut fe)
+    emit_ir2(mut out, fe, "  %lnl_~n = load ~0, ptr %areg_~1\n", n, at, "${reg}")
+    "%lnl_$n"
+}
+
+/// `load_lane_arr`'s other direction: the array value `val` into `reg`'s cell.
+pub fn store_lane_arr(mut out: str, fe: FnEmitter, reg: u32, at: str, val: str) {
+    emit_ir3(mut out, fe, "  store ~0 ~1, ptr %areg_~2\n", 0, at, val, "${reg}")
+}
+
+@derive(Copy)
+priv struct LaneVecSpec { priv av: view str, priv at: view str, priv vt: view str, priv t: view str }
+
+/// The vector the array `av` holds, lane for lane; `lane_arr_into`'s other direction.
+pub fn lane_vec_from(mut out: str, mut fe: FnEmitter, spec: LaneVecSpec, w: u64) -> str {
+    let n: u64 = fresh_tmp(mut fe)
+    let from: str = "poison"
+    for i in 0..w {
+        let e = "%lnv_e_${n}_$i"
+        emit_ir3(mut out, fe, "  ~0 = extractvalue ~1 ~2, ~n\n", i, e, spec.at, spec.av)
+        let to = "%lnv_${n}_$i"
+        emit_ir2(mut out, fe, "  ~0 = insertelement ~1", 0, to, spec.vt)
+        emit_ir4(mut out, fe, " ~0, ~1 ~2, i32 ~3\n", 0, from, spec.t, e, "${i}")
+        from = to
+    }
+    from
+}
+
+/// One broadcast: every lane of the destination vector is the scalar, in the splat idiom LLVM's
+/// own planners recognize. A shuffle mask is `<N x i32>` whatever the lanes are.
+pub fn emit_lane_splat(mut out: str, mut fe: FnEmitter, parts: LaneEmit, dst: u32, s: str) {
+    let t: str = parts.lane_text
+    let vt: str = lane_ty_text("<", ">", t, parts.width)
+    let at: str = lane_ty_text("[", "]", t, parts.width)
+    let w: u64 = parts.width.to_u64()
+    let n: u64 = fresh_tmp(mut fe)
+    let sv: str = if parts.bool_lane { emit_ir1(mut out, fe, "  %lns_z_~n = zext i1 ~0 to i8\n", n, s); "%lns_z_$n" } else { s.clone() }
+    emit_ir4(mut out, fe, "  %lns_i_~n = insertelement ~0 poison, ~1 ~2, i32 0\n  %lns_v_~n = shufflevector ~0 %lns_i_~n, ~0 poison, <~3 x i32> zeroinitializer\n", n, vt, t, sv, "${w}")
+    if parts.align > 0 && lane_is_pow2(parts.width) {
+        store_lane_vec(mut out, fe, dst, vt, "%lns_v_$n", parts.align)
+    } else {
+        let vv = "%lns_v_$n"
+        lane_arr_into(mut out, mut fe, LaneArrSpec { vv, vt, at, t }, w, "%lns_a_$n")
+        store_lane_arr(mut out, fe, dst, at, "%lns_a_$n")
+    }
+}
+
+/// Whether `idx` is a non-negative ASCII decimal literal strictly below `width` (no sign or `%`).
+priv fn is_const_lane_index(idx: str, width: u64) -> bool {
+    if idx.len() == 0 { return false }
+    let val: u64 = 0
+    for i in 0..idx.len() {
+        let b = std.text.byte(idx, i)
+        if !std.text.is_ascii_digit(b) { return false }
+        val = val * 10 + (b.to_u64() - 48)
+        if val >= width { return false }
+    }
+    true
+}
+
+/// Alignment of one scalar lane inside `%areg_<src>`: `1` for byte-backed `bool` lanes or an
+/// unspecified `parts.align`, otherwise the lesser of the cell's alignment and the lane's natural
+/// alignment so loads at `idx * lane_size` are never over-aligned.
+priv fn lane_scalar_align(parts: LaneEmit) -> u64 {
+    if parts.bool_lane || parts.align == 0 { return 1 }
+    let la = scalar_layout(parts.scalar).align
+    if la < parts.align { la } else { parts.align }
+}
+
+/// One lane of a vector operand: the bounds branch a byte read takes, then `extractelement` for an
+/// in-bounds constant index, or a direct scalar GEP and load from `%areg_<src>` otherwise. Every
+/// `simd<T, N>` and `[bool; N]` register keeps contiguous lanes (bytes for `bool`) up to date in
+/// `%areg_<src>`, so a dynamic index avoids a full-vector load and dynamic-extract stack spill.
+pub fn emit_lane_get(mut out: str, mut fe: FnEmitter, parts: LaneEmit, d: str, src: u32, idx: str, bounds: Bounds) {
+    let t: str = parts.lane_text
+    let w: u64 = parts.width.to_u64()
+    if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, "$w") }
+    if !is_const_lane_index(idx, w) {
+        let n: u64 = fresh_tmp(mut fe)
+        let gep: str = "%lng_p_$n"
+        emit_unsigned_gep(mut out, fe, gep, "%lng_i_$n", t, "%areg_$src", idx)
+        if parts.bool_lane {
+            emit_ir2(mut out, fe, "  ~0.b8 = load i8, ptr ~1, align 1\n  ~0 = trunc i8 ~0.b8 to i1\n", 0, d, gep)
+        } else {
+            let al: u64 = lane_scalar_align(parts)
+            emit_ir4(mut out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, d, t, gep, "$al")
+        }
+        return
+    }
+    let vt: str = lane_ty_text("<", ">", t, parts.width)
+    let v: str = if parts.align > 0 && lane_is_pow2(parts.width) {
+        load_lane_vec(mut out, mut fe, src, vt, parts.align)
+    } else {
+        let at: str = lane_ty_text("[", "]", t, parts.width)
+        let av: str = load_lane_arr(mut out, mut fe, src, at)
+        lane_vec_from(mut out, mut fe, LaneVecSpec { av, at, vt, t }, w)
+    }
+    if parts.bool_lane {
+        emit_ir4(mut out, fe, "  ~0.b8 = extractelement ~1 ~2, i64 ~3\n", 0, d, vt, v, idx)
+        emit_ir1(mut out, fe, "  ~0 = trunc i8 ~0.b8 to i1\n", 0, d)
+    } else { emit_ir4(mut out, fe, "  ~0 = extractelement ~1 ~2, i64 ~3\n", 0, d, vt, v, idx) }
+}
+
+/// A vector rotate (`std.simd.u32x4.rotate_left`): `@llvm.fshl` and `@llvm.fshr` take three
+/// `<W x T>` operands, so the scalar amount `amt` splats across the lanes and masks to
+/// `bit_width(lane) - 1`, the amount mod the lane width the scalar rotate takes. An amount of another
+/// integer width (`amt_sc`, e.g. a `u32` turning `u16` lanes) is truncated or zero-extended to the lane
+/// first: the mask keeps only its low bits, so either is the same amount.
+pub fn emit_lane_rotate(mut out: str, mut fe: FnEmitter, lane: BirScalar, width: u32, op: BirBinOp, dst: u32, l: u32, amt_sc: BirScalar, amt: str) fails { BodyGap } {
+    if is_float(lane) { fail BodyGap { reason: "rotate: a float lane has no bit rotation" } }
+    let t: str = llvm_scalar(lane)
+    let vt: str = lane_ty_text("<", ">", t, width)
+    let at: str = lane_ty_text("[", "]", t, width)
+    let w: u64 = width.to_u64()
+    let mask: str = "<"
+    for i in 0..w {
+        if i > 0 { mask.push(", ") }
+        mask.push(t)
+        mask.push(" ")
+        mask.push_u64(bit_width(lane) - 1)
+    }
+    mask.push(">")
+    let n: u64 = fresh_tmp(mut fe)
+    let al = simd_align(lane, width)
+    let lv: str = if lane_is_pow2(width) {
+        load_lane_vec(mut out, mut fe, l, vt, al)
+    } else {
+        let la: str = load_lane_arr(mut out, mut fe, l, at)
+        lane_vec_from(mut out, mut fe, LaneVecSpec { av: la, at, vt, t }, w)
+    }
+    let have: u64 = bit_width(amt_sc)
+    let lane_amt: str = if have == bit_width(lane) { amt.clone() } else {
+        let conv: str = if have > bit_width(lane) { "trunc" } else { "zext" }
+        emit_ir4(mut out, fe, "  %lnr_w_~n = ~0 ~1 ~2 to ~3\n", n, conv, llvm_scalar(amt_sc), amt, t)
+        "%lnr_w_$n"
+    }
+    emit_ir4(mut out, fe, "  %lnr_i_~n = insertelement ~0 poison, ~1 ~2, i32 0\n  %lnr_s_~n = shufflevector ~0 %lnr_i_~n, ~0 poison, <~3 x i32> zeroinitializer\n", n, vt, t, lane_amt, "${w}")
+    emit_ir2(mut out, fe, "  %lnr_m_~n = and ~0 %lnr_s_~n, ~1\n", n, vt, mask)
+    let inst: str = if op is BirBinOp.RotateRight { "fshr" } else { "fshl" }
+    emit_ir4(mut out, fe, "  %lnr_c_~n = call ~0 @llvm.~1.v~2(~0 ~3, ~0 ~3, ~0 %lnr_m_~n)\n", n, vt, inst, "${w}${t}", lv)
+    if lane_is_pow2(width) {
+        store_lane_vec(mut out, fe, dst, vt, "%lnr_c_$n", al)
+    } else {
+        let vv = "%lnr_c_$n"
+        lane_arr_into(mut out, mut fe, LaneArrSpec { vv, vt, at, t }, w, "%lnr_a_$n")
+        store_lane_arr(mut out, fe, dst, at, "%lnr_a_$n")
+    }
+}
+
+/// Source/destination LLVM types and SSA operands for [[emit_cast]] (64 B, `Copy`).
+@derive(Copy)
+pub struct CastOperands {
+    pub sty: view str,
+    pub dty: view str,
+    pub s: view str,
+    pub d: view str,
+}
+
+priv fn cast_is_identity(kind: BirCastKind, sty: str, dty: str) -> bool {
+    kind is BirCastKind.Bitcast && sty == dty
+}
+
+priv fn cast_op_is_identity(m: BirModule, mut memo: EmitMemo, kind: BirCastKind, src_ty: u32, dst_ty: u32) -> bool {
+    if !(kind is BirCastKind.Bitcast) { return false }
+    if src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return false }
+    src_ty == dst_ty || cast_is_identity(kind, llvm_ty(m, mut memo, src_ty), llvm_ty(m, mut memo, dst_ty))
+}
+
+pub fn emit_cast(mut out: str, fe: FnEmitter, kind: BirCastKind, sc: BirScalar, ops: CastOperands) {
+    let CastOperands { sty, dty, s, d } = ops
+    if kind is BirCastKind.FloatToIntSatSigned || kind is BirCastKind.FloatToIntSatUnsigned {
+        let name: str = if kind is BirCastKind.FloatToIntSatSigned { "fptosi" } else { "fptoui" }
+        emit_ir4(mut out, fe, "  ~0 = call ~1 @llvm.~2.sat.~1.~3", 0, d, dty, name, "${float_suffix(sc)}")
+        emit_ir2(mut out, fe, "(~0 ~1)\n", 0, sty, s)
+    } else if cast_is_identity(kind, sty, dty) {
+        push_select(mut out, fe, d, sty, s)
+    } else {
+        let inst: str = match kind {
+            BirCastKind.IntExtendSigned => "sext"
+            BirCastKind.IntExtendUnsigned => "zext"
+            BirCastKind.IntTrunc => "trunc"
+            BirCastKind.IntToFloatSigned => "sitofp"
+            BirCastKind.IntToFloatUnsigned => "uitofp"
+            BirCastKind.FloatExtend => "fpext"
+            BirCastKind.FloatTrunc => "fptrunc"
+            _ => "bitcast"
+        }
+        out.push("  "); out.push(d); out.push(" = "); out.push(inst); out.push(" "); out.push(sty); out.push(" "); out.push(s); out.push(" to "); out.push(dty); push_inst_end(mut out, fe)
+    }
+}

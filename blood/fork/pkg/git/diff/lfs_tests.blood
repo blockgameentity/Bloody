@@ -1,0 +1,192 @@
+/// Unit tests for `pkg/git/diff/lfs.blood` and `git_munged_size`: Windows verbatim
+/// `.gitattributes` path joining, raw non-UTF-8 attribute patterns, slab-backed `FilterRuleSet`
+/// sizing, and ancestor-preserving `FilterAttrs` cache eviction.
+namespace git.diff
+
+@derive(Copy)
+priv struct AttrOpenCounts {
+    priv root: u64 = 0
+    priv sub: u64 = 0
+    priv sub2: u64 = 0
+    priv other: u64 = 0
+}
+
+priv layer CountAttrOpenFs(
+    root_path: str,
+    sub_path: str,
+    sub2_path: str,
+    other_path: str,
+    counts: std.sync.Shared<std.sync.Mutex<AttrOpenCounts>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == root_path { counts.with_mutex { c => c.root += 1 } }
+        else if path == sub_path { counts.with_mutex { c => c.sub += 1 } }
+        else if path == sub2_path { counts.with_mutex { c => c.sub2 += 1 } }
+        else if path == other_path { counts.with_mutex { c => c.other += 1 } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn make_padded_attrs(count: u64, prefix: str, tail: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count {
+        out.push_bytes("${prefix}${i}.dat -filter\n")
+    }
+    out.push_bytes(tail)
+    out
+}
+
+test "dir_attr_path_in replaces interior forward slashes under Windows verbatim roots" {
+    let cases: [(str, str, str); 4] = [
+        ("\\\\?\\C:\\repo", "", "\\\\?\\C:\\repo\\.gitattributes"),
+        ("\\\\?\\C:\\repo", "sub/deep", "\\\\?\\C:\\repo\\sub\\deep\\.gitattributes"),
+        ("\\\\?\\UNC\\srv\\share\\repo", "sub/deep", "\\\\?\\UNC\\srv\\share\\repo\\sub\\deep\\.gitattributes"),
+        ("\\\\?\\Volume{0000}\\repo", "a/b/c", "\\\\?\\Volume{0000}\\repo\\a\\b\\c\\.gitattributes"),
+    ]
+    for (root, rel_dir, want) in cases {
+        let got = dir_attr_path_in(.Windows, root, rel_dir)
+        assert got == want
+        assert std.bytes.find_byte(got, 0, got.len(), '/') == got.len()
+    }
+    assert dir_attr_path_in(.Posix, "/repo", "sub/deep") == "/repo/sub/deep/.gitattributes"
+    assert dir_attr_path_in(.Posix, "/repo", "a\\b/c") == "/repo/a\\b/c/.gitattributes"
+}
+
+test "git_munged_size encodes 32-bit lengths and avoids zero on 4 GiB multiples" {
+    assert git_munged_size(0) == 0
+    assert git_munged_size(42) == 42
+    assert git_munged_size(0xFFFF_FFFF) == 0xFFFF_FFFF
+    assert git_munged_size(0x1_0000_0000) == 0x8000_0000
+    assert git_munged_size(0x1_0000_002A) == 42
+    assert git_munged_size(0x2_0000_0000) == 0x8000_0000
+}
+
+test "parse_filter_rules keeps non-UTF-8 raw-byte patterns and fits every 4 MiB file in cache" {
+    let raw: Vec<u8> = []
+    raw.push_bytes(b"\"\\377.bin\" filter=lfs\n")
+    raw.push(0xFE)
+    raw.push_bytes(b".{a,b} filter=lfs\n")
+    let set = parse_filter_rules(raw.view_of())
+    let ff_bin: [u8; 5] = [0xFF, '.', 'b', 'i', 'n']
+    let fe_brace: [u8; 7] = [0xFE, '.', '{', 'a', ',', 'b', '}']
+    let fe_a: [u8; 3] = [0xFE, '.', 'a']
+    assert match_filter_rules(set, ff_bin, ff_bin) is .Some(.Lfs)
+    assert match_filter_rules(set, fe_brace, fe_brace) is .Some(.Lfs)
+    assert match_filter_rules(set, fe_a, fe_a) is .None
+    assert match_filter_rules(set, b"x.bin", b"x.bin") is .None
+
+    // Shortest rule line is "a filter\n" (9 bytes, 1-byte pattern; 8 bytes at EOF without LF).
+    // Exercise filter_rules_cost directly so a regression in per-rule accounting fails here, and
+    // confirm a full MAX_ATTR_BYTES (4 MiB) file (and two stacked 4 MiB files) fit the budget.
+    let dense_raw: Vec<u8> = []
+    for _ in 0..1000 { dense_raw.push_bytes(b"a filter\n") }
+    dense_raw.push_bytes(b"a filter")
+    let dense = parse_filter_rules(dense_raw.view_of())
+    assert dense.rules.len() == 1001
+    let base_cost = filter_rules_cost(0, FilterRuleSet {})
+    let dense_cost = filter_rules_cost(0, dense)
+    let rule_size = std.mem.size_of<FilterRule>()
+    assert rule_size <= 8
+    assert dense_cost - base_cost == 1001 * (rule_size + 1)
+    assert dense_cost <= dense_raw.len() + 1 + base_cost
+    let worst_file_cost = MAX_ATTR_BYTES + 1 + base_cost + git.index.MAX_PATH
+    assert worst_file_cost * 2 <= MAX_RETAINED_ATTR_BYTES
+}
+
+test "FilterAttrs evicts only non-ancestors and fails closed on oversized ancestor chains" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-lfs-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor = std.path.host_flavor()
+        let root = std.path.join_in(flavor, tmp.path(), "repo")
+        let common = std.path.join_in(flavor, root, ".git")
+        std.sys.Fs.make_dir_all(common)?
+        for d in ["sub", "sub2", "other"] {
+            std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, d))?
+        }
+
+        let root_raw = make_padded_attrs(40, "r", "*.bin filter=lfs\n")
+        let sub_raw = make_padded_attrs(40, "s", "off.bin -filter\n")
+        let sub2_raw = make_padded_attrs(40, "t", "off2.bin -filter\n")
+        let other_raw = make_padded_attrs(40, "o", "o.bin -filter\n")
+        let root_path = dir_attr_path_in(flavor, root, "")
+        let sub_path = dir_attr_path_in(flavor, root, "sub")
+        let sub2_path = dir_attr_path_in(flavor, root, "sub2")
+        let other_path = dir_attr_path_in(flavor, root, "other")
+        std.sys.Fs.write(root_path, root_raw)?
+        std.sys.Fs.write(sub_path, sub_raw)?
+        std.sys.Fs.write(sub2_path, sub2_raw)?
+        std.sys.Fs.write(other_path, other_raw)?
+
+        let root_cost = filter_rules_cost(0, parse_filter_rules(root_raw.view_of()))
+        let sub_cost = filter_rules_cost(3, parse_filter_rules(sub_raw.view_of()))
+        let sub2_cost = filter_rules_cost(4, parse_filter_rules(sub2_raw.view_of()))
+        let other_cost = filter_rules_cost(5, parse_filter_rules(other_raw.view_of()))
+        let two_max = std.num.max(root_cost + sub_cost, std.num.max(root_cost + sub2_cost, root_cost + other_cost))
+        assert two_max < root_cost + sub_cost + other_cost
+
+        // Budget fits root + one child directory, not two siblings + root.
+        let counts = std.sync.Shared.new_mutex(AttrOpenCounts {})
+        defer std.sync.Shared.release_mutex(move counts)
+        let attrs = FilterAttrs {
+            root: root.clone(),
+            common_dir: common.clone(),
+            max_retained_bytes: two_max,
+        }
+        provide { CountAttrOpenFs(root_path.clone(), sub_path.clone(), sub2_path.clone(), other_path.clone(), counts) } {
+            assert is_lfs_filtered(mut attrs, b"other/a.bin")?
+            // Moving into sub/ evicts other/ while keeping root cached; repeated files under sub/
+            // hit both sub/ and root with zero re-reads.
+            assert is_lfs_filtered(mut attrs, b"sub/a.bin")?
+            assert is_lfs_filtered(mut attrs, b"sub/b.bin")?
+            assert !is_lfs_filtered(mut attrs, b"sub/off.bin")?
+            assert is_lfs_filtered(mut attrs, b"sub/c.bin")?
+            // Prefix-sharing sibling sub2/ must evict sub/ (not an ancestor) while keeping root.
+            assert is_lfs_filtered(mut attrs, b"sub2/a.bin")?
+            assert !is_lfs_filtered(mut attrs, b"sub2/off2.bin")?
+        }
+        let got = counts.with_mutex { c => c }
+        assert got.root == 1
+        assert got.other == 1
+        assert got.sub == 1
+        assert got.sub2 == 1
+        assert attrs.retained_bytes <= two_max
+        assert attrs.dirs.contains("")
+        assert attrs.dirs.contains("sub2")
+        assert !attrs.dirs.contains("sub")
+        assert !attrs.dirs.contains("other")
+
+        // Oversized ancestor chain (budget fits sub/ or root alone, not both): fails closed with
+        // ObjectTooLarge instead of re-reading uncached ancestors or evicting sub/.
+        let tight_cap = std.num.max(root_cost, sub_cost)
+        let tight_counts = std.sync.Shared.new_mutex(AttrOpenCounts {})
+        defer std.sync.Shared.release_mutex(move tight_counts)
+        let tight = FilterAttrs {
+            root: root.clone(),
+            common_dir: common.clone(),
+            max_retained_bytes: tight_cap,
+        }
+        provide { CountAttrOpenFs(root_path, sub_path, sub2_path, other_path, tight_counts) } {
+            let err: Option<git.Error> = try {
+                let _ = is_lfs_filtered(mut tight, b"sub/a.bin")?
+                .None
+            } catch {
+                git.Error.ObjectTooLarge { size } => .Some(.ObjectTooLarge { size }),
+                _ => ?,
+            }
+            assert err == .Some(.ObjectTooLarge { size: sub_cost + root_cost })
+            assert tight.retained_bytes == sub_cost
+            assert tight.dirs.contains("sub")
+            assert !tight.dirs.contains("")
+            // Leaving sub/ for a root file evicts sub/ and retains root within budget.
+            assert is_lfs_filtered(mut tight, b"top.bin")?
+            assert tight.retained_bytes == root_cost
+            assert tight.dirs.contains("")
+            assert !tight.dirs.contains("sub")
+        }
+        let tg = tight_counts.with_mutex { c => c }
+        assert tg.sub == 1
+        assert tg.root == 2
+    }
+}

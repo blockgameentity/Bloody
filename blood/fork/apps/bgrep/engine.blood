@@ -1,0 +1,1104 @@
+/// Pattern and regex engine compilation, multiline eligibility, and option cloning for `bgrep`.
+namespace bgrep
+
+/// The matcher one query needs: a single literal, multiple fixed literals, or a compiled Unicode
+/// regex DFA paired with an optional flat ASCII fast-path DFA.
+pub enum Engine {
+    Literal { needle: Vec<u8>, fold: bool, fold_needle: Option<FoldNeedle>, probe: Option<LitScanProbe> = .None, has_nl: bool = false },
+    Literals { plan: AltPlan, fold_needles: Vec<FoldNeedle>, has_empty: bool, probe: Option<LitScanProbe> = .None, has_nl: bool = false, sk_teddy: Option<regex.Teddy> = .None },
+    Regex {
+        matcher: regex.Matcher,
+        ascii_matcher: Option<regex.Matcher>,
+        anchor: Option<AnchorWindow>,
+        lit_anchor: Option<LitAnchor>,
+        hints: Vec<Vec<u8>>,
+        hint_plan: Option<AltPlan>,
+        req_lits: Vec<Vec<u8>> = [],
+        req_fold: bool = false,
+        hint_fold: bool = false,
+        slice: LineSlice,
+        fold: bool,
+        has_lazy: bool,
+        whole_buf_ok: bool = false,
+        non_ascii_req: bool = false,
+        dot_pair: Option<DotPair> = .None,
+        class_pair: Option<ClassPair> = .None,
+        anchored_matcher: Option<regex.Matcher> = .None,
+        anchored_skip: u64 = 0u64,
+        suffix_check: Option<SuffixCheck> = .None,
+        alt_req_plan: Option<AltPlan> = .None,
+        min_one: bool = false,
+    },
+    Pcre {
+        matcher: regex.PcreMatcher,
+        fold: bool,
+    },
+}
+
+/// A Unicode fold needle exists only while Unicode mode is on: under `--no-unicode` the literal
+/// keeps its ASCII twin walk (`fold`), never the `ſ`/`K` one.
+priv fn make_literal_engine(move needle: Vec<u8>, fold: bool, no_unicode: bool) -> Engine {
+    let fold_needle: Option<FoldNeedle> = if fold && !no_unicode && needs_uni_fold(needle.view_of()) {
+        build_fold_needle(needle.view_of())
+    } else {
+        .None
+    }
+    let nv: [u8] = needle.view_of()
+    let probe: Option<LitScanProbe> = .Some(make_lit_probe(nv, fold))
+    let has_nl: bool = std.bytes.find_byte(nv, 0, nv.len, NL) < nv.len
+    Engine.Literal { needle, fold, fold_needle, probe, has_nl }
+}
+
+priv fn make_literals_engine(needles: Vec<Vec<u8>>, fold: bool, has_empty: bool, no_unicode: bool) -> Engine {
+    let fold_needles: Vec<FoldNeedle> = if fold && !no_unicode && any_needs_uni_fold(needles) {
+        build_fold_needles(needles)
+    } else {
+        []
+    }
+    let probe: Option<LitScanProbe> = if needles.len() == 1 {
+        .Some(make_lit_probe(needles[0].view_of(), fold))
+    } else {
+        .None
+    }
+    let has_nl: bool = if needles.len() == 1 {
+        let n: [u8] = needles[0].view_of()
+        std.bytes.find_byte(n, 0, n.len, NL) < n.len
+    } else {
+        false
+    }
+    let sk_teddy: Option<regex.Teddy> = if fold && !no_unicode && needles.len() >= 2u64 && all_needles_ascii(needles) && any_needs_uni_fold(needles) { build_sk_teddy(needles) } else { .None }
+    Engine.Literals { plan: AltPlan.build(needles, fold), fold_needles, has_empty, probe, has_nl, sk_teddy }
+}
+
+/// Compact inline byte-range precheck (up to 6 fixed-offset ASCII ranges, narrowest first) run
+/// before the anchored flat DFA in `drive_regex_prefix_anchored`.
+@derive(Copy)
+pub struct SuffixCheck { pub exact: bool, pub min_len: u8, pub n: u8, pub offs: [u8; 6], pub los: [u8; 6], pub his: [u8; 6] }
+
+priv fn count_sk_bytes(nv: [u8]) -> u64 {
+    let sk: u64 = 0u64
+    for j in 0u64..nv.len { let b: u8 = nv[j] | 32u8; if b == 's' || b == 'k' { sk += 1u64 } }
+    sk
+}
+
+/// Expands pure-ASCII `-i` alternation needles across `s`/`S`/`ſ` and `k`/`K`/`K` in arm order
+/// when the expanded set fits within Teddy's 64-literal budget.
+priv fn build_sk_teddy(needles: Vec<Vec<u8>>) -> Option<regex.Teddy> {
+    let total: u64 = 0u64
+    for i in 0u64..needles.len() {
+        let nv: [u8] = needles[i].view_of()
+        if nv.len == 0u64 { return .None }
+        let sk: u64 = count_sk_bytes(nv)
+        if sk > 6u64 || total + (1u64 << sk) > 64u64 { return .None }
+        total += 1u64 << sk
+    }
+    if total < 2u64 { return .None }
+    let expanded: Vec<Vec<u8>> = Vec.with_capacity(total)
+    for i in 0u64..needles.len() {
+        let nv: [u8] = needles[i].view_of()
+        let sk: u64 = count_sk_bytes(nv)
+        for mask in 0u64..(1u64 << sk) {
+            let out: Vec<u8> = Vec.with_capacity(nv.len + sk * 2u64)
+            let bit: u64 = 1u64
+            for j in 0u64..nv.len {
+                let b: u8 = nv[j]; let lb: u8 = b | 32u8
+                if lb == 's' {
+                    if (mask & bit) != 0u64 { out.push(0xC5u8); out.push(0xBFu8) } else { out.push('s') }
+                    bit = bit << 1u64
+                } else if lb == 'k' {
+                    if (mask & bit) != 0u64 { out.push(0xE2u8); out.push(0x84u8); out.push(0xAAu8) } else { out.push('k') }
+                    bit = bit << 1u64
+                } else { out.push(b) }
+            }
+            expanded.push(out)
+        }
+    }
+    regex.Teddy.from_vecs(expanded, true)
+}
+
+priv fn is_quant_byte(b: u8) -> bool { b == '?' || b == '*' || b == '+' || b == '{' }
+
+priv fn is_class_range_special(b: u8) -> bool { b == '\\' || b == '[' || b == ']' || b == '-' || b == '&' || b == '~' }
+
+/// Returns the index after the `[...]` class at `open`, tracking leading `]`, `[:...:]`, and nested depth.
+priv fn skip_char_class(pat: str, open: u64) -> Option<u64> {
+    let i: u64 = open + 1u64; if i < pat.len && pat.byte(i) == '^' { i += 1u64 }
+    let depth: u64 = 1u64; let first: bool = true
+    while i < pat.len {
+        let c: u8 = pat.byte(i)
+        if c == '\\' { i += if i + 1u64 < pat.len { 2u64 } else { 1u64 }; first = false; continue }
+        if c == ']' && !first { depth -= 1u64; i += 1u64; if depth == 0u64 { return .Some(i) }; first = false; continue }
+        if c == '[' {
+            if i + 1u64 < pat.len && pat.byte(i + 1u64) == ':' {
+                let j: u64 = i + 2u64; if j < pat.len && pat.byte(j) == '^' { j += 1u64 }
+                while j < pat.len { let b: u8 = pat.byte(j); if b == ':' || b == ']' || b == '[' || b == '\n' { break }; j += 1u64 }
+                if j + 1u64 < pat.len && pat.byte(j) == ':' && pat.byte(j + 1u64) == ']' { i = j + 2u64; first = false; continue }
+            }
+            depth += 1u64; first = true; i += 1u64; if i < pat.len && pat.byte(i) == '^' { i += 1u64 }; continue
+        }
+        first = false; i += 1u64
+    }
+    .None
+}
+
+/// Bit 0: unescaped top-level `|` at depth 0; bit 1: any `(?...)` other than `(?:...)` (`3u8` on malformed nesting).
+priv fn q_scan_flags(q: str) -> u8 {
+    let i: u64 = 0u64; let depth: u64 = 0u64; let flags: u8 = 0u8
+    while i < q.len {
+        let c: u8 = q.byte(i)
+        if c == '\\' { i += if i + 1u64 < q.len { 2u64 } else { 1u64 }; continue }
+        if c == '[' { let .Some(nx) = skip_char_class(q, i) else { return 3u8 }; i = nx; continue }
+        if c == '(' {
+            if i + 1u64 < q.len && q.byte(i + 1u64) == '?' && (i + 2u64 >= q.len || q.byte(i + 2u64) != ':') { flags = flags | 2u8 }
+            depth += 1u64
+        } else if c == ')' { if depth == 0u64 { return 3u8 }; depth -= 1u64 }
+        else if c == '|' && depth == 0u64 { flags = flags | 1u8 }
+        i += 1u64
+    }
+    if depth != 0u64 { 3u8 } else { flags }
+}
+
+/// Extracts up to 6 leading fixed-offset ASCII byte ranges (narrowest first) from `body`.
+priv fn try_build_suffix_check(body: str, ascii_digits: bool) -> Option<SuffixCheck> {
+    let sc: SuffixCheck = SuffixCheck { exact: false, min_len: 0u8, n: 0u8, offs: [0u8; 6], los: [0u8; 6], his: [0u8; 6] }
+    let i: u64 = 0u64; let pos: u64 = 0u64
+    while i < body.len && pos < 32u64 {
+        let c: u8 = body.byte(i); let lo: u8 = 0u8; let hi: u8 = 0u8
+        if c == '\\' && i + 1u64 < body.len {
+            let ec: u8 = body.byte(i + 1u64)
+            if ec == 'd' && ascii_digits { lo = '0'; hi = '9'; i += 2u64 }
+            else if is_regex_meta(ec) { lo = ec; hi = ec; i += 2u64 }
+            else { break }
+        } else if c == '[' && i + 2u64 < body.len && body.byte(i + 1u64) != '^' {
+            let a: u8 = body.byte(i + 1u64)
+            if a < 32u8 || a >= 127u8 || a == '\\' || a == '[' || a == ']' { break }
+            if body.byte(i + 2u64) == ']' { lo = a; hi = a; i += 3u64 }
+            else if i + 4u64 < body.len && body.byte(i + 2u64) == '-' && body.byte(i + 4u64) == ']' {
+                let b: u8 = body.byte(i + 3u64)
+                if b >= a && b < 127u8 && !is_class_range_special(a) && !is_class_range_special(b) { lo = a; hi = b; i += 5u64 } else { break }
+            } else { break }
+        } else if c >= 32u8 && c < 127u8 && !is_regex_meta(c) { lo = c; hi = c; i += 1u64 }
+        else { break }
+        let min_rep: u64 = 1u64; let is_var: bool = false
+        if i < body.len {
+            let qc: u8 = body.byte(i)
+            if qc == '?' || qc == '*' { break }
+            if qc == '+' {
+                is_var = true; i += 1u64
+                if i < body.len && body.byte(i) == '?' { i += 1u64 }
+                if i < body.len && is_quant_byte(body.byte(i)) { return .None }
+            } else if qc == '{' {
+                let k: u64 = i + 1u64; let mv: u64 = 0u64; let saw: bool = false
+                while k < body.len && body.byte(k) >= '0' && body.byte(k) <= '9' { saw = true; if mv <= 32u64 { mv = mv * 10u64 + (body.byte(k) - '0').to_u64() }; k += 1u64 }
+                if !saw || mv == 0u64 || mv > 32u64 { break }
+                if k < body.len && body.byte(k) == ',' { is_var = true; k += 1u64; while k < body.len && body.byte(k) >= '0' && body.byte(k) <= '9' { k += 1u64 } }
+                if k >= body.len || body.byte(k) != '}' { break }
+                min_rep = mv; i = k + 1u64
+                if i < body.len && body.byte(i) == '?' { i += 1u64 }
+                if i < body.len && is_quant_byte(body.byte(i)) { return .None }
+            }
+        }
+        let span: u8 = hi - lo
+        for _r in 0u64..min_rep {
+            if pos >= 32u64 { break }
+            let cnt: u64 = sc.n.to_u64(); let ins: u64 = cnt
+            while ins > 0u64 && (sc.his[ins - 1u64] - sc.los[ins - 1u64]) > span { ins -= 1u64 }
+            if ins < 6u64 {
+                let j: u64 = if cnt < 6u64 { cnt } else { 5u64 }
+                while j > ins { sc.offs[j] = sc.offs[j - 1u64]; sc.los[j] = sc.los[j - 1u64]; sc.his[j] = sc.his[j - 1u64]; j -= 1u64 }
+                sc.offs[ins] = pos.to_u8(); sc.los[ins] = lo; sc.his[ins] = hi
+                if cnt < 6u64 { sc.n = (cnt + 1u64).to_u8() }
+            }
+            pos += 1u64
+        }
+        if is_var { break }
+    }
+    if sc.n == 0u8 { .None } else { sc.min_len = pos.to_u8(); sc.exact = i == body.len && sc.n.to_u64() == pos; .Some(sc) }
+}
+
+priv fn non_ascii_skip_sound(required: bool, matcher: regex.Matcher) -> bool {
+    if !required { return false }
+    let asc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    for b: u64 in 0..128 { asc.push_byte(b.to_u8()) }
+    !regex.is_match_bytes(matcher, asc.view_of())
+}
+
+/// Parses a pattern for the engine: the pinned Unicode tables by default, and the runtime byte
+/// mode under `--no-unicode`, where `.` and negated classes step single bytes, `\xFF` names the
+/// raw byte, and `\w`, `\d`, `\s`, `\b` and `(?i)` cover ASCII only (an inline `(?u)` re-enables
+/// Unicode).
+priv fn parse_engine(text: str, no_unicode: bool) -> regex.Parsed fails { regex.Refused } {
+    if no_unicode { regex.parse_runtime_bytes(text)? } else { regex.parse_runtime(text)? }
+}
+
+/// Returns `(min_freq, second_min_freq)` for `lit` under `regex.BYTE_FREQ` (lower is rarer).
+priv fn lit_min_freqs(lit: [u8], fold: bool) -> (u64, u64) {
+    let m1: u64 = std.u64.MAX
+    let m2: u64 = std.u64.MAX
+    for i in 0..lit.len {
+        let b: u8 = lit[i]
+        let f: u64 = if fold { freq_fold(b) } else { regex.BYTE_FREQ[b.to_u64()].to_u64() }
+        if f < m1 {
+            m2 = m1
+            m1 = f
+        } else if f < m2 {
+            m2 = f
+        }
+    }
+    (m1, m2)
+}
+
+/// Whether `cand` is strictly rarer than `cur` by rarest byte, second-rarest byte, then length.
+priv fn lit_is_rarer(cand: [u8], cand_fold: bool, cur: [u8], cur_fold: bool) -> bool {
+    let (c1, c2) = lit_min_freqs(cand, cand_fold)
+    let (r1, r2) = lit_min_freqs(cur, cur_fold)
+    if c1 != r1 { return c1 < r1 }
+    if c2 != r2 { return c2 < r2 }
+    cand.len > cur.len
+}
+
+/// Order-independent equality of two literal arm sets.
+priv fn alts_equal(a: [Vec<u8>], b: [Vec<u8>]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let av: [u8] = a[i].view_of()
+        let found: bool = for j in 0..b.len {
+            let bv: [u8] = b[j].view_of()
+            if std.bytes.eq(av, bv) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    for i in 0..b.len {
+        let bv: [u8] = b[i].view_of()
+        let found: bool = for j in 0..a.len {
+            let av: [u8] = a[j].view_of()
+            if std.bytes.eq(av, bv) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Whether every candidate arm starts with at least one non-empty hint.
+priv fn alts_share_hint_prefix(cands: [Vec<u8>], hints: [Vec<u8>]) -> bool {
+    for i in 0..cands.len {
+        let cv: [u8] = cands[i].view_of()
+        let ok: bool = for j in 0..hints.len {
+            let hv: [u8] = hints[j].view_of()
+            if hv.len > 0u64 && cv.len >= hv.len && std.bytes.eq(cv[0..hv.len], hv) { break true }
+        } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Picks the best required-literal alternation set (`2..=8` arms) for a regex hint plan:
+/// disjoint from the hint prefix first, then fewer arms, then the rarer worst arm.
+priv fn pick_alt_req_plan(sets: Vec<Vec<str>>, hints: Vec<Vec<u8>>) -> Option<AltPlan> {
+    let best_plan: Option<AltPlan> = .None
+    let best_disjoint: bool = false
+    let best_n: u64 = 0u64
+    let best_f: u64 = 0u64
+    let have: bool = false
+    for i in 0..sets.len() {
+        let set: Vec<str> = sets[i].clone()
+        let n: u64 = set.len()
+        if n < 2u64 || n > 8u64 { continue }
+        let bs: Vec<Vec<u8>> = Vec.with_capacity(n)
+        for a in set { bs.push(std.bytes.of_str(a)) }
+        let worst_f: u64 = 0u64
+        for k in 0..bs.len() {
+            let bv: [u8] = bs[k].view_of()
+            let (f1, _f2) = lit_min_freqs(bv, false)
+            if f1 > worst_f { worst_f = f1 }
+        }
+        if any_has_nl(bs) || alts_equal(bs.view_of(), hints.view_of()) { continue }
+        let disjoint: bool = !alts_share_hint_prefix(bs.view_of(), hints.view_of())
+        let beats: bool = if !have {
+            true
+        } else if disjoint != best_disjoint {
+            disjoint
+        } else if n != best_n {
+            n < best_n
+        } else if worst_f != best_f {
+            worst_f < best_f
+        } else {
+            false
+        }
+        if beats {
+            let ap: AltPlan = AltPlan.build(bs, false)
+            if !ap.each {
+                best_plan = .Some(ap)
+                best_disjoint = disjoint
+                best_n = n
+                best_f = worst_f
+                have = true
+            }
+        }
+    }
+    best_plan
+}
+
+priv fn compile_regex_engine(q: str, fold: bool, word: bool, opts: Options) -> Engine fails { regex.Refused } {
+    let no_unicode: bool = query_no_unicode(opts)
+    // `--null-data` searches one NUL record as a single haystack, so `^`/`$` are record anchors:
+    // the line-shaped `^lit`/`lit$`/`-x` shortcuts (which accept a record-inner newline as a
+    // boundary) must stay off or `^bbb` would match inside `aaa\nbbb`.
+    let line_anchors: bool = !opts.null_data
+    let parsed: regex.Parsed = parse_engine(q, no_unicode)?
+    let info: regex.PatternInfo = parsed.info()
+    let has_lazy: bool = info.has_lazy
+    let mixed_or_multi: bool = info.mixed_anchor || info.has_multiline
+    let wq: str = if word { "(?:$q)" } else { q.clone() }
+    let text: str = if fold { "(?i)$wq" } else { wq }
+    // For boolean presence, lazy quantifiers recognize the same language as greedy; clearing
+    // `has_lazy` lets `pkg/regex` build the flat DFA while keeping lazy ops in `prog` for PikeVM.
+    let matcher: regex.Matcher = if word {
+        regex.Matcher.compile(text, unicode: !no_unicode, word: true, budget: .Runtime)?
+    } else if !mixed_or_multi && has_lazy {
+        let p: regex.Parsed = if !fold { parsed.clone() } else { parse_engine(text, no_unicode)? }
+        p.clear_lazy()
+        try { regex.Matcher.from_parsed(p, budget: .Runtime)? } catch { regex.Refused { .. } => regex.Matcher.from_parsed(parse_engine(text, no_unicode)?, budget: .Runtime)? }
+    } else if !fold {
+        regex.Matcher.from_parsed(parsed, budget: .Runtime)?
+    } else {
+        regex.Matcher.from_parsed(parse_engine(text, no_unicode)?, budget: .Runtime)?
+    }
+    let ascii_matcher: Option<regex.Matcher> = if !no_unicode && !mixed_or_multi && !matcher.has_fast_wide_class() && !matcher.uses_pike() && info.allows_ascii_fast {
+        try {
+            let am: regex.Matcher = compile_ascii_matcher(text, word, has_lazy)?
+            if am.uses_pike() { .None } else { .Some(am) }
+        } catch { regex.Refused { .. } => .None }
+    } else {
+        .None
+    }
+    // Derive lead/required literals and non-ASCII facts from the folded tree when `fold` is
+    // active: an unfolded class (such as `[ab&&Ab]`, `[ab--[^Ab]]`, or `[^[^ab][^Ab]]`) can
+    // shrink to a single scalar before `(?i)` widens its operands, dropping matches.
+    let eff_info: regex.PatternInfo = if fold {
+        parse_engine(text, no_unicode)?.info()
+    } else {
+        info
+    }
+    let req_lits: Vec<Vec<u8>> = Vec.with_capacity(eff_info.required_literals.len())
+    let req_fold: bool = false
+    for rl in eff_info.required_literals {
+        req_lits.push(std.bytes.of_str(rl.text))
+        if rl.fold { req_fold = true }
+    }
+    let hints = Vec.with_capacity<Vec<u8>>(eff_info.lead_literals.len())
+    for h in eff_info.lead_literals { hints.push(std.bytes.of_str(h)) }
+    let hint_fold: bool = fold
+    let used_req_as_hints: bool = false
+    if hints.len() == 0 && req_lits.len() > 0 && !any_has_nl(req_lits) {
+        // Use sound inner/folded required literals (e.g. `_SUSPEND`, `(?i)\bTODO(`) as a
+        // full-line SIMD prefilter whenever no leading literal was available.
+        let min_req: u64 = req_lits[0].len()
+        for rl in req_lits { if rl.len() < min_req { min_req = rl.len() } }
+        if min_req >= 2 {
+            for rl in req_lits { hints.push(rl.clone()) }
+            hint_fold = req_fold
+            used_req_as_hints = true
+        }
+    } else if hints.len() == 1 && req_lits.len() == 1 && !any_has_nl(req_lits) && req_lits[0].len() >= 2 && (!req_fold || hint_fold) {
+        if lit_is_rarer(req_lits[0].view_of(), req_fold, hints[0].view_of(), hint_fold) {
+            hints.clear()
+            hints.push(req_lits[0].clone())
+            hint_fold = req_fold
+            used_req_as_hints = true
+        }
+    }
+    let hint_plan: Option<AltPlan> = if hints.len() >= 2 && hints.len() <= 256 && !any_has_nl(hints) {
+        .Some(AltPlan.build(hints, hint_fold))
+    } else {
+        .None
+    }
+    let slice: LineSlice = if used_req_as_hints {
+        .FullLine
+    } else if info.anchored_start {
+        .Anchored
+    } else if mixed_or_multi || word || q.contains("\\b") || q.contains("\\B") || q.contains("\\<") || q.contains("\\>") {
+        .FullLine
+    } else {
+        .Tail
+    }
+    let short_hint: bool = hints.len() == 0u64 || (hints.len() == 1u64 && hints[0].len() == 1u64)
+    let whole_ok: bool = !word && !opts.word && !opts.line_regexp && !opts.crlf && !info.anchored_start && !matcher.is_anchored()
+    let dot_pair: Option<DotPair> = if !no_unicode && !opts.multiline && !opts.null_data && !info.can_match_newline && !mixed_or_multi && !info.has_lookaround && !(matcher.prefilter() is .Pair { .. }) && short_hint {
+        match try_build_dot_pair(q, fold) {
+            .Some(dp) => .Some(DotPair { whole: dp.whole && whole_ok, ..dp }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let class_pair: Option<ClassPair> = if (!no_unicode || !fold) && !opts.multiline && !opts.null_data && !info.can_match_newline && !mixed_or_multi && !info.has_lookaround && (dot_pair is .None) && !(matcher.prefilter() is .Pair { .. }) && short_hint {
+        match try_build_class_pair(q, fold) {
+            .Some(cp) => .Some(ClassPair { whole: cp.whole && whole_ok, ..cp }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if (ascii_matcher is .None) && matcher.has_fast_wide_class() && (dot_pair is .None) && (class_pair is .None) && !no_unicode && !mixed_or_multi && !matcher.uses_pike() && info.allows_ascii_fast && !(matcher.prefilter() is .Pair { .. }) && short_hint {
+        let pair_am: Option<regex.Matcher> = try {
+            let am: regex.Matcher = compile_ascii_matcher(text, word, has_lazy)?
+            if !am.uses_pike() && (am.prefilter() is .Pair { .. }) { .Some(am) } else { .None }
+        } catch { regex.Refused { .. } => .None }
+        ascii_matcher = pair_am
+    }
+    let anchor: Option<AnchorWindow> = if !line_anchors || info.anchored_start || mixed_or_multi || word { .None } else { try_build_anchor_window(q, fold) }
+    let lit_anchor: Option<LitAnchor> = if !line_anchors || info.mixed_anchor { .None } else { try_build_lit_anchor(q, fold) }
+    let non_empty: bool = !regex.is_match_bytes(matcher, b"")
+    let min_one: bool = non_empty && !q.contains("\\b") && !q.contains("\\B") && !q.contains("\\<") && !q.contains("\\>")
+    let whole_buf_ok: bool = !info.can_match_newline && !info.anchored_start && !mixed_or_multi && !word
+        && (matcher.has_flat_dfa() || matcher.teddy_is_full())
+        && parsed.allows_whole_buf()
+        && non_empty
+    // `(?i)` folds `ſ` to `s`/`S` and `K` to `k`/`K`, so the fact must be read from
+    // the folded tree the matcher runs; the unfolded one would skip the ASCII file that matches.
+    let required_non_ascii: bool = if no_unicode { false } else { eff_info.required_non_ascii_atom }
+    let non_ascii_req: bool = whole_buf_ok && non_ascii_skip_sound(required_non_ascii, matcher)
+    let anchored_ok: bool = hints.len() == 1u64 && (slice is LineSlice.Tail)
+        && !matcher.is_anchored() && !info.anchored_start && !info.can_match_newline
+        && !mixed_or_multi && !word && !opts.line_regexp && !has_lazy && !opts.crlf && !fold && !hint_fold
+        && hints[0].len() >= 2u64 && std.bytes.is_ascii(hints[0].view_of())
+        && !q.contains("^") && !q.contains("$") && !q.contains("\\z") && !q.contains("\\Z")
+        && !q.contains("\\A") && !q.contains("\\G") && !q.contains("\\b") && !q.contains("\\B") && (q_scan_flags(q) & 2u8) == 0u8
+    let anchored_skip: u64 = 0u64
+    let suffix_check: Option<SuffixCheck> = .None
+    let alt_req_plan: Option<AltPlan> = if hints.len() >= 1u64 && !mixed_or_multi && !fold && !hint_fold && !opts.fixed && opts.patterns.len() <= 1 && !opts.multiline && !opts.null_data && !opts.line_regexp && !opts.crlf {
+        pick_alt_req_plan(parsed.required_literal_sets(), hints)
+    } else { .None }
+    let anchored_matcher: Option<regex.Matcher> = if anchored_ok {
+        let hv: [u8] = hints[0].view_of()
+        let hlen: u64 = hv.len()
+        let no_top_alt: bool = (q_scan_flags(q) & 1u8) == 0u8
+        let plain_pref: bool = q.len() > hlen && no_top_alt
+        if plain_pref {
+            let k: u64 = 0u64
+            while k < hlen {
+                let qb: u8 = q.byte(k)
+                if qb != hv[k] || !is_plain_ascii_regex_byte(qb) { plain_pref = false; break }
+                k += 1u64
+            }
+            if plain_pref {
+                let nx: u8 = q.byte(hlen)
+                if nx == '?' || nx == '*' || nx == '+' || nx == '{' || nx == '|' { plain_pref = false }
+            }
+        }
+        let body_a: str = if plain_pref { q[hlen..q.len()] } else { q }
+        let aq: str = "^(?:$body_a)"
+        let compiled: Option<regex.Matcher> = try {
+            .Some(regex.Matcher.from_parsed(parse_engine(aq, no_unicode)?, budget: .Runtime)?)
+        } catch {
+            regex.Refused { .. } => .None,
+        }
+        match compiled {
+            .Some(am) => if am.is_anchored() && am.has_flat_dfa() {
+                if plain_pref {
+                    anchored_skip = hlen
+                    suffix_check = try_build_suffix_check(body_a, no_unicode)
+                }
+                .Some(am)
+            } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    Engine.Regex { matcher, ascii_matcher, anchor, lit_anchor, hints, hint_plan, req_lits, req_fold, hint_fold, slice, fold, has_lazy, whole_buf_ok, non_ascii_req, dot_pair, class_pair, anchored_matcher, anchored_skip, suffix_check, alt_req_plan, min_one }
+}
+
+priv fn pattern_routes_to_pcre(pat: str, engine: RegexEngine) -> bool {
+    match engine {
+        RegexEngine.Default => false,
+        RegexEngine.Auto => regex.needs_pcre(pat),
+        RegexEngine.Pcre2 => regex.pcre_only_semantics(pat),
+    }
+}
+
+priv fn any_routes_to_pcre(patterns: [str], engine: RegexEngine) -> bool {
+    for p in patterns {
+        if pattern_routes_to_pcre(p, engine) { return true }
+    }
+    false
+}
+
+/// The first literal `\n` and `\r` (0x0D) `pat` spells, which line mode and `--crlf` refuse the way
+/// `rg` does. A fixed string is scanned as bytes; a parsed pattern asks its own tree, and the
+/// PCRE-only syntax `pkg/regex` refuses to parse falls back to its PCRE text scanner.
+priv fn pcre_breaks_line(pat: str, fixed: bool, engine: RegexEngine) -> (Option<u64>, Option<u64>) fails { regex.Refused } {
+    let plain: bool = fixed || !needs_regex(pat)
+    if plain {
+        let nl: u64 = std.bytes.find_byte(pat, 0, pat.len, NL)
+        let cr: u64 = std.bytes.find_byte(pat, 0, pat.len, 13u8)
+        return (if nl < pat.len { .Some(nl) } else { .None }, if cr < pat.len { .Some(cr) } else { .None })
+    }
+    if pattern_routes_to_pcre(pat, engine) {
+        return (regex.pcre_literal_nl_at(pat), regex.pcre_literal_cr_at(pat))
+    }
+    if engine is RegexEngine.Default {
+        let info: regex.PatternInfo = regex.analyze_runtime(pat)?
+        return (info.literal_newline_at, info.literal_cr_at)
+    }
+    let info: regex.PatternInfo = try { regex.analyze_runtime(pat)? } catch {
+        regex.Refused { .. } => return (regex.pcre_literal_nl_at(pat), regex.pcre_literal_cr_at(pat)),
+    }
+    (info.literal_newline_at, info.literal_cr_at)
+}
+
+priv fn reject_pattern_newline(pat: str, fixed: bool, crlf: bool, engine: RegexEngine) fails { regex.Refused } {
+    let (nl_at, cr_at) = pcre_breaks_line(pat, fixed, engine)?
+    if nl_at is .Some(at) {
+        fail regex.Refused { from: at, to: at + 1, why: "the literal \"\\n\" is not allowed in a pattern" }
+    }
+    if crlf {
+        if cr_at is .Some(at) {
+            fail regex.Refused { from: at, to: at + 1, why: "the literal \"\\r\" is not allowed in a pattern" }
+        }
+    }
+}
+
+/// The first byte `pat` spells as a literal NUL: raw bytes for a fixed string, else the span the
+/// parser remembered (a class of NUL alone is a literal, `[a\x00]` and `[\x00-\x01]` are not).
+priv fn pattern_nul_at(pat: str, options: Options) -> Option<u64> fails { regex.Refused } {
+    if options.fixed || !needs_regex(pat) {
+        let at = std.bytes.find_byte(pat, 0, pat.len(), 0u8)
+        return if at < pat.len() { .Some(at) } else { .None }
+    }
+    if query_no_unicode(options) {
+        if !options.ignore_case { return parse_engine(pat, true)?.info().literal_nul_at }
+        return match parse_engine("(?i)$pat", true)?.info().literal_nul_at {
+            .Some(at) => .Some(if at >= 4u64 { at - 4u64 } else { 0u64 })
+            .None => .None
+        }
+    }
+    regex.analyze_options(pat, options.ignore_case)?.literal_nul_at
+}
+
+/// Refuses a pattern that names a NUL while NUL terminates every record (`--null-data`), the way
+/// `rg` refuses "the literal \"\\0\" is not allowed in a regex". A pattern `pkg/regex` refuses for
+/// another reason is left to the compiler's own fallback.
+priv fn reject_pattern_nul(patterns: [str], opts: Options) fails { regex.Refused } {
+    for p in patterns {
+        let at_opt: Option<u64> = try { pattern_nul_at(p, opts)? } catch { regex.Refused { .. } => .None }
+        if at_opt is .Some { value: at } {
+            fail regex.Refused { from: at, to: at + 1, why: "the literal \"\\0\" is not allowed in a regex" }
+        }
+    }
+}
+
+priv fn pcre_enabled(opts: Options) -> bool {
+    (opts.engine is RegexEngine.Pcre2) || (opts.engine is RegexEngine.Auto)
+}
+
+/// Whether the query turns Unicode mode off (`--no-unicode` and its `--no-pcre2-unicode` alias
+/// both write `opts.no_unicode`). Literal fold needles, the default regex engine and PCRE2 all
+/// read this one fact, so a query can never be ASCII in one path and Unicode-folded in another.
+pub fn query_no_unicode(opts: Options) -> bool {
+    opts.no_unicode
+}
+
+priv fn any_needs_pcre(patterns: [str]) -> bool {
+    for p in patterns {
+        if regex.needs_pcre(p) { return true }
+    }
+    false
+}
+
+/// With implicit line anchors, only whole-haystack assertions remain AtStart/AtEnd.
+priv fn pattern_has_text_anchor(pat: str, opts: Options) -> bool {
+    if !(pat.contains(r"\A") || pat.contains(r"\z") || pat.contains("(?")) { return false }
+    let .Some(parsed) = (try parse_engine("(?m)$pat", query_no_unicode(opts))).ok() else { return false }
+    parsed.has_text_anchor()
+}
+
+priv fn has_text_anchor(opts: Options) -> bool {
+    if opts.fixed { return false }
+    if opts.patterns.len() == 0 { return pattern_has_text_anchor(opts.query, opts) }
+    for pat in opts.patterns {
+        if pattern_has_text_anchor(pat, opts) { return true }
+    }
+    false
+}
+
+priv fn auto_uses_pcre(pat: str, opts: Options) -> bool {
+    (!opts.fixed && regex.needs_pcre(pat)) || (opts.null_data && ((pattern_nul_at(pat, opts) ?? .None) is .Some))
+}
+
+/// ripgrep's slow line search emits only context after `-m`. Use the selected dialect:
+/// even a literal compiled from a PCRE2 query follows that rule.
+pub fn opts_extends_after_matches(opts: Options) -> bool {
+    opts.multiline || opts.multiline_requested || line_extends_after_matches(opts)
+}
+
+priv fn line_extends_after_matches(opts: Options) -> bool {
+    if opts.engine is RegexEngine.Pcre2 { return false }
+    if opts.engine is RegexEngine.Auto {
+        if opts.patterns.len() == 0 && auto_uses_pcre(opts.query, opts) { return false }
+        for pat in opts.patterns {
+            if auto_uses_pcre(pat, opts) { return false }
+        }
+    }
+    opts.null_data || !has_text_anchor(opts)
+}
+
+/// Whether `pat` contains an unescaped `^`, `$`, or `.` outside `[...]` character classes
+/// (which requires CRLF-aware line anchors / dot semantics under `-U --crlf`).
+priv fn pattern_has_crlf_meta(pat: str) -> bool {
+    let cls_depth: u64 = 0
+    let cls_first: bool = false
+    let i: u64 = 0
+    while i < pat.len {
+        let c: u8 = pat.byte(i)
+        if cls_depth > 0 {
+            if c == '\\' && i + 1 < pat.len { i += 2; cls_first = false; continue }
+            if c == ']' && !cls_first { cls_depth -= 1; cls_first = false; i += 1; continue }
+            if c == '[' && i + 1 < pat.len {
+                let nb: u8 = pat.byte(i + 1)
+                if nb == ':' || nb == '.' || nb == '=' {
+                    let j: u64 = i + 2
+                    while j + 1 < pat.len && !(pat.byte(j) == nb && pat.byte(j + 1) == ']') { j += 1 }
+                    if j + 1 < pat.len { i = j + 2; cls_first = false; continue }
+                }
+                cls_depth += 1
+                cls_first = true
+                i += 1
+                if i < pat.len && pat.byte(i) == '^' { i += 1 }
+                continue
+            }
+            cls_first = false
+            i += 1
+            continue
+        }
+        if c == '\\' { i += if i + 1 < pat.len { 2 } else { 1 }; continue }
+        if c == '[' {
+            cls_depth = 1
+            cls_first = true
+            i += 1
+            if i < pat.len && pat.byte(i) == '^' { i += 1 }
+            continue
+        }
+        if c == '^' || c == '$' || c == '.' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn any_has_crlf_meta(patterns: [str]) -> bool {
+    for p in patterns {
+        if pattern_has_crlf_meta(p) { return true }
+    }
+    false
+}
+
+/// Whether `-U` (`opts.multiline`) with `patterns` cannot match `\n` (nor `\r` under `--crlf`)
+/// and uses no line/text boundary anchors, so `rg` runs its standard streaming line searcher.
+pub fn patterns_allow_line_mode(patterns: [str], opts: Options) -> bool {
+    if (opts.engine is RegexEngine.Pcre2) || opts.line_regexp { return false }
+    if opts.fixed {
+        for p in patterns {
+            if std.bytes.find_byte(p, 0, p.len, NL) < p.len { return false }
+            if opts.crlf && (p.len == 0 || std.bytes.find_byte(p, 0, p.len, 13u8) < p.len) { return false }
+        }
+        return true
+    }
+    if any_needs_pcre(patterns) { return false }
+    let prefix: str = if opts.multiline_dotall { "(?ms)" } else { "(?m)" }
+    let body: str = if patterns.len == 1 { patterns[0].clone() } else { combine_regex(patterns) }
+    let full: str = if opts.ignore_case { "(?i)$prefix$body" } else { "$prefix$body" }
+    match (try regex.parse_runtime(full)).ok() {
+        .Some(parsed) => {
+            if !opts.crlf || !any_has_crlf_meta(patterns) {
+                return parsed.allows_line_mode(opts.crlf)
+            }
+            let popts: regex.PcreOptions = regex.PcreOptions {
+                case_insensitive: opts.ignore_case,
+                multi_line: true,
+                dot_all: opts.multiline_dotall,
+                crlf: true,
+                need_captures: false,
+            }
+            match (try regex.compile_pcre_with(body, popts)).ok() {
+                .Some(pm) => pm.allows_line_mode(true),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn multiline_can_use_line_mode(opts: Options) -> bool {
+    if !opts.multiline { return false }
+    if opts.mode is Mode.Files { return true }
+    if opts.patterns.len() == 0 && opts.pattern_files.len() > 0 { return true }
+    if opts.patterns.len() > 0 {
+        patterns_allow_line_mode(opts.patterns.view_of(), opts)
+    } else {
+        let one: Vec<str> = [opts.query.clone()]
+        patterns_allow_line_mode(one.view_of(), opts)
+    }
+}
+
+/// One answer for `-U`: when the pattern cannot cross a line, `rg` runs its standard streaming line
+/// searcher, so `multiline` is cleared once at the entry point and no later stage re-asks it.
+pub fn normalize_multiline(mut opts: Options) {
+    // Records span newlines, but `-U` still determines how the `-m` tail is searched.
+    if opts.null_data {
+        if opts.multiline {
+            opts.multiline_requested = true
+            // PCRE2 multiline counts individual matches even within a single record.
+            if opts.mode is .Count && !line_extends_after_matches(opts) { opts.mode = .CountMatches }
+        }
+        opts.multiline = false
+        opts.multiline_dotall = false
+        return
+    }
+    if opts.multiline && multiline_can_use_line_mode(opts) {
+        opts.multiline = false
+        opts.multiline_dotall = false
+    }
+}
+
+/// A full copy of `opts`: [[Options]] owns vectors and option strings, so copies are explicit.
+pub fn copy_options(opts: Options) -> Options {
+    let o: Options = Options.new()
+    o.mode = opts.mode
+    o.json = opts.json
+    o.hidden = opts.hidden
+    o.no_ignore = opts.no_ignore
+    o.no_ignore_vcs = opts.no_ignore_vcs
+    o.no_ignore_parent = opts.no_ignore_parent
+    o.no_require_git = opts.no_require_git
+    o.follow = opts.follow
+    o.vimgrep = opts.vimgrep
+    o.stats = opts.stats
+    o.passthru = opts.passthru
+    o.crlf = opts.crlf
+    o.ignore_case = opts.ignore_case
+    o.fixed = opts.fixed
+    o.no_messages = opts.no_messages
+    o.quiet = opts.quiet
+    o.invert = opts.invert
+    o.word = opts.word
+    o.line_regexp = opts.line_regexp
+    o.only_matching = opts.only_matching
+    o.text = opts.text
+    o.binary = opts.binary
+    o.search_zip = opts.search_zip
+    o.encoding = opts.encoding
+    o.cache = opts.cache
+    o.mmap = opts.mmap
+    o.walk_mmap = opts.walk_mmap
+    o.multiline = opts.multiline
+    o.multiline_requested = opts.multiline_requested
+    o.multiline_dotall = opts.multiline_dotall
+    o.engine = opts.engine
+    o.include_zero = opts.include_zero
+    o.max_columns_preview = opts.max_columns_preview
+    o.trim = opts.trim
+    o.with_filename = opts.with_filename
+    o.line_number = opts.line_number
+    o.heading = opts.heading
+    o.null_sep = opts.null_sep
+    o.column = opts.column
+    o.byte_offset = opts.byte_offset
+    o.explicit_filename = opts.explicit_filename
+    o.explicit_line_number = opts.explicit_line_number
+    o.explicit_heading = opts.explicit_heading
+    o.explicit_column = opts.explicit_column
+    o.implicit_root = opts.implicit_root
+    o.pattern_from_positional = opts.pattern_from_positional
+    o.sort_mode = opts.sort_mode
+    o.buffer = opts.buffer
+    o.color = opts.color
+    o.before = opts.before
+    o.after = opts.after
+    o.threads = opts.threads
+    o.limit = opts.limit
+    o.max_depth = opts.max_depth
+    o.max_filesize = opts.max_filesize
+    o.max_columns = opts.max_columns
+    o.case_mode = opts.case_mode
+    o.field_sep = clone_field_sep(opts.field_sep)
+    o.path_separator = opts.path_separator
+    o.context_separator = match opts.context_separator {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    o.glob_case_insensitive = opts.glob_case_insensitive
+    o.no_glob_case_insensitive = opts.no_glob_case_insensitive
+    o.no_unicode = opts.no_unicode
+    o.no_ignore_dot = opts.no_ignore_dot
+    o.no_ignore_global = opts.no_ignore_global
+    o.no_ignore_exclude = opts.no_ignore_exclude
+    o.no_ignore_files = opts.no_ignore_files
+    o.ignore_file_case_insensitive = opts.ignore_file_case_insensitive
+    o.one_file_system = opts.one_file_system
+    o.null_data = opts.null_data
+    o.hyperlink = opts.hyperlink
+    o.field_context_sep = clone_field_sep(opts.field_context_sep)
+    o.query = opts.query.clone()
+    o.replace = match opts.replace {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let pats: Vec<str> = Vec.with_capacity(opts.patterns.len())
+    for p in opts.patterns { pats.push(p.clone()) }
+    o.patterns = pats
+    let pfs: Vec<str> = Vec.with_capacity(opts.pattern_files.len())
+    for pf in opts.pattern_files { pfs.push(pf.clone()) }
+    o.pattern_files = pfs
+    o.raw_pattern_files = opts.raw_pattern_files.clone()
+    // The walk filters travel with the copy: a time sort collects through `--files` mode, so
+    // positive `-g`, `-t`, `--ignore-file`, `--colors` and the roots must all survive it.
+    o.globs = clone_globs(opts.globs)
+    o.types = clone_type_filter(opts.types)
+    o.ignore_files = opts.ignore_files.clone()
+    o.raw_ignore_files = opts.raw_ignore_files.clone()
+    o.colors = opts.colors
+    o.roots = opts.roots.clone()
+    o
+}
+
+priv fn compile_pcre_engine_with_fold(raw: str, fold: bool, opts: Options) -> Engine fails { regex.Refused } {
+    let shaped: str = if opts.word { "(?<!\\w)(?:$raw)(?!\\w)" } else { raw.clone() }
+    // `--no-unicode` (and its `--no-pcre2-unicode` alias) scopes the whole PCRE2 pattern,
+    // word boundaries included, to ASCII.
+    if opts.no_unicode { shaped = "(?-u)$shaped" }
+    let popts: regex.PcreOptions = regex.PcreOptions {
+        case_insensitive: fold,
+        multi_line: opts.multiline || opts.crlf,
+        dot_all: opts.multiline && opts.multiline_dotall,
+        crlf: opts.crlf,
+        need_captures: opts.replace is .Some(_),
+    }
+    let matcher: regex.PcreMatcher = regex.compile_pcre_with(shaped, popts)?
+    Engine.Pcre { matcher, fold }
+}
+
+priv fn compile_pcre_engine(raw: str, opts: Options) -> Engine fails { regex.Refused } {
+    compile_pcre_engine_with_fold(raw, opts.ignore_case, opts)?
+}
+
+/// Compiles `q` through `Engine.Regex`, falling back to `PcreMatcher` whenever `q` is valid in
+/// the active dialect (`allow_pcre`, `opts.fixed`, or `regex.parse_runtime(q)` passes) and only
+/// exceeded `PAT_CLASSES = 64` or `Pike`'s 16,384-op table budget.
+priv fn compile_regex_or_fallback(q: str, pcre_pat: str, fold: bool, opts: Options) -> Engine fails { regex.Refused } {
+    try {
+        compile_regex_engine(q, fold, opts.word, opts)?
+    } catch {
+        regex.Refused { from, to, why } => {
+            if !opts.fixed && !pcre_enabled(opts) {
+                let _ = try { parse_engine(q, query_no_unicode(opts))? } catch {
+                    regex.Refused { from: sf, to: st, why: sw } => fail regex.Refused { from: sf, to: st, why: sw },
+                }
+            }
+            let _ = (from, to, why)
+            compile_pcre_engine_with_fold(pcre_pat, fold, opts)?
+        },
+    }
+}
+
+priv fn compile_multiline_patterns(patterns: [str], opts: Options) -> Engine fails { regex.Refused } {
+    // `--null-data` searches each NUL-terminated record as its own haystack, so `(?m)` anchors must
+    // apply to the record's inner newlines even when a pattern cannot itself cross one.
+    if !opts.null_data && patterns_allow_line_mode(patterns, opts) {
+        return compile_line_patterns(patterns, opts_without_multiline(opts), false)?
+    }
+    let allow_pcre: bool = pcre_enabled(opts)
+    if (!opts.fixed && any_routes_to_pcre(patterns, opts.engine)) || ((opts.engine is RegexEngine.Pcre2) && opts.word) {
+        let pat: str = assemble_patterns(patterns, opts.line_regexp, opts.fixed)
+        return compile_pcre_engine(pat, opts)?
+    }
+    // `--null-data` makes NUL the record terminator, so a pattern naming it can never match a
+    // record: only rg's default engine refuses it. PCRE2 keeps its own byte patterns, and
+    // `--auto-hybrid-regex` hands the pattern to PCRE2 instead of refusing it.
+    if opts.null_data && (opts.engine is RegexEngine.Default) {
+        reject_pattern_nul(patterns, opts)?
+    }
+    if opts.fixed && patterns.len == 1 && patterns[0].len > 0 && !opts.word && !opts.line_regexp && (opts.replace is .None) {
+        return make_literal_engine(std.bytes.of_str(patterns[0]), opts.ignore_case, query_no_unicode(opts))
+    }
+    let body: str = assemble_patterns(patterns, opts.line_regexp, opts.fixed)
+    if opts.crlf && (opts.line_regexp || (!opts.fixed && pattern_has_crlf_meta(body))) {
+        if !opts.fixed && !allow_pcre {
+            let _ = parse_engine(body, query_no_unicode(opts))?
+        }
+        return compile_pcre_engine(body, opts)?
+    }
+    let prefix: str = if opts.multiline_dotall { "(?ms)" } else { "(?m)" }
+    let q: str = "$prefix$body"
+    compile_regex_or_fallback(q, body, opts.ignore_case, opts)?
+}
+
+priv fn compile_ascii_matcher(text: str, word: bool, has_lazy: bool) -> regex.Matcher fails { regex.Refused } {
+    if word {
+        regex.Matcher.compile_with_unicode(text, regex.ascii(), word: true, budget: .Runtime)?
+    } else if has_lazy {
+        let ap: regex.Parsed = regex.parse_runtime_with_unicode(text, regex.ascii())?
+        ap.clear_lazy()
+        regex.Matcher.from_parsed(ap, budget: .Runtime)?
+    } else {
+        regex.Matcher.compile_with_unicode(text, regex.ascii(), budget: .Runtime)?
+    }
+}
+
+priv fn assemble_patterns(patterns: [str], line_regexp: bool, fixed: bool) -> str {
+    if line_regexp {
+        wrap_line_regexp(patterns, fixed)
+    } else if fixed {
+        let esc: Vec<str> = Vec.with_capacity(patterns.len)
+        for p in patterns { esc.push(escape_regex(p)) }
+        if esc.len() == 1 { esc[0].clone() } else { combine_regex(esc.view_of()) }
+    } else if patterns.len == 1 {
+        patterns[0].clone()
+    } else {
+        combine_regex(patterns)
+    }
+}
+
+priv fn compile_patterns(patterns: [str], opts: Options) -> Engine fails { regex.Refused } {
+    if opts.multiline {
+        return compile_multiline_patterns(patterns, opts)?
+    }
+    compile_line_patterns(patterns, opts, true)?
+}
+
+priv fn compile_line_patterns(patterns: [str], opts: Options, check_nl: bool) -> Engine fails { regex.Refused } {
+    let allow_pcre: bool = pcre_enabled(opts)
+    if check_nl && !opts.null_data {
+        for p in patterns { reject_pattern_newline(p, opts.fixed, opts.crlf, opts.engine)? }
+    }
+    if (!opts.fixed && any_routes_to_pcre(patterns, opts.engine)) || ((opts.engine is RegexEngine.Pcre2) && opts.word) {
+        let pat: str = assemble_patterns(patterns, opts.line_regexp, opts.fixed)
+        return compile_pcre_engine(pat, opts)?
+    }
+    // The line-shaped searcher reaches `--null-data` records too, so the literal-NUL refusal
+    // runs here as well (PCRE2 and `--auto-hybrid-regex` keep their own byte patterns).
+    if opts.null_data && (opts.engine is RegexEngine.Default) {
+        reject_pattern_nul(patterns, opts)?
+    }
+    if opts.crlf && (opts.line_regexp || (!opts.fixed && any_has_crlf_meta(patterns))) {
+        if !opts.fixed && !allow_pcre {
+            for p in patterns { let _ = parse_engine(p, query_no_unicode(opts))? }
+        }
+        let pat: str = assemble_patterns(patterns, opts.line_regexp, opts.fixed)
+        return compile_pcre_engine(pat, opts)?
+    }
+    if opts.line_regexp {
+        let pat: str = wrap_line_regexp(patterns, opts.fixed)
+        return compile_regex_or_fallback(pat, pat, opts.ignore_case, opts)?
+    }
+    if patterns.len == 1 {
+        let raw_q: str = patterns[0]
+        if raw_q.len == 0 && opts.word { return compile_regex_engine("", opts.ignore_case, true, opts)? }
+        let byte_word: bool = opts.word && query_no_unicode(opts)
+        if (opts.fixed || !needs_regex(raw_q)) && !byte_word { return make_literal_engine(std.bytes.of_str(raw_q), opts.ignore_case, query_no_unicode(opts)) }
+        if opts.fixed {
+            // `-F` under byte-mode `-w` still reaches here, so skip inline `(?i)` hoisting and
+            // literal-alternation rewriting: escape the literal before the regex engine sees it
+            // so `a.b` stays three bytes, `a[0` compiles instead of exiting 2, and `(?i)ABC`
+            // stays case-sensitive unless `-i` is set.
+            let esc_q: str = escape_regex(raw_q)
+            return compile_regex_or_fallback(esc_q, esc_q, opts.ignore_case, opts)?
+        }
+        let hoist: bool = raw_q.len > 4 && raw_q.starts_with("(?i)")
+        let q: str = if hoist { raw_q[4..raw_q.len] } else { raw_q }
+        let fold: bool = opts.ignore_case || hoist
+        if opts.replace is .None {
+            let (ilo, ihi) = strip_outer_parens_range(q)
+            let inner: str = q[ilo..ihi]
+            let hoist_in: bool = inner.len > 4 && inner.starts_with("(?i)")
+            let cand_q: str = if hoist_in { q[ilo + 4..ihi] } else { q[ilo..ihi] }
+            let cand_fold: bool = fold || hoist_in
+            if alternatives_literal(cand_q) && !byte_word {
+                // The tree splits `a|b|c` into its arms; a plain list always parses, and a refusal
+                // only falls back to the regex engine below.
+                let alts: Vec<str> = try { regex.analyze_runtime(cand_q)?.literal_alts } catch { regex.Refused { .. } => [] }
+                let needles: Vec<Vec<u8>> = Vec.with_capacity(alts.len())
+                for a in alts { needles.push(std.bytes.of_str(a)) }
+                if needles.len() == 1 && !any_has_nl(needles) { return make_literal_engine(needles[0].clone(), cand_fold, query_no_unicode(opts)) }
+                if needles.len() >= 2 && needles.len() <= 512 && !any_has_nl(needles) { return make_literals_engine(needles, cand_fold, false, query_no_unicode(opts)) }
+            }
+        }
+        let pat: str = q.clone()
+        return compile_regex_or_fallback(pat, pat, fold, opts)?
+    }
+    let all_literal: bool = opts.fixed || for p in patterns { if needs_regex(p) { break false } } else { true }
+    let any_empty: bool = for p in patterns { if p.len == 0 { break true } } else { false }
+    // Under `--null-data` a literal newline is a legal record byte, but the multi-literal scanner
+    // searches a record line by line; such patterns keep the escaped-regex path that walks the
+    // whole record.
+    let record_newline: bool = opts.null_data && for p in patterns {
+        if p.contains("\n") { break true }
+    } else { false }
+    let byte_word: bool = opts.word && query_no_unicode(opts)
+    if all_literal && !record_newline && !(opts.word && any_empty) && !byte_word {
+        if opts.replace is .Some(_) {
+            let esc: Vec<str> = Vec.with_capacity(patterns.len)
+            for p in patterns { esc.push(if opts.fixed { escape_regex(p) } else { p.clone() }) }
+            let comb_esc: str = combine_regex(esc.view_of())
+            let reg_opt: Option<Engine> = try { .Some(compile_regex_or_fallback(comb_esc, comb_esc, opts.ignore_case, opts)?) } catch { regex.Refused { .. } => .None }
+            if reg_opt is .Some(reg) {
+                return reg
+            }
+        }
+        let needles: Vec<Vec<u8>> = []
+        let has_empty: bool = for p in patterns {
+            if p.len == 0 {
+                break true
+            } else {
+                let b: Vec<u8> = std.bytes.of_str(p)
+                if std.bytes.find_byte(b.view_of(), 0, b.len(), NL) == b.len() { needles.push(b) }
+            }
+        } else { false }
+        if !has_empty && needles.len() == 1 { return make_literal_engine(needles[0].clone(), opts.ignore_case, query_no_unicode(opts)) }
+        return make_literals_engine(needles, opts.ignore_case, has_empty, query_no_unicode(opts))
+    }
+    if opts.fixed {
+        let esc: Vec<str> = Vec.with_capacity(patterns.len)
+        for p in patterns { esc.push(escape_regex(p)) }
+        let comb_fix: str = combine_regex(esc.view_of())
+        return compile_regex_or_fallback(comb_fix, comb_fix, opts.ignore_case, opts)?
+    }
+    let comb: str = combine_regex(patterns)
+    compile_regex_or_fallback(comb, comb, opts.ignore_case, opts)?
+}
+
+pub fn opts_without_multiline(opts: Options) -> Options {
+    let o: Options = copy_options(opts)
+    o.multiline = false
+    o.multiline_dotall = false
+    o
+}
+
+/// The patterns the engine compiles. Under `--null-data` every record is searched as its own
+/// haystack, so `^`/`$`/`-x` anchor at the record's edges through single-line mode (the default),
+/// and an explicit pattern `\n` still matches inside it. An explicit `-U`/`--multiline-dotall`
+/// is left alone, so it compiles the multi-line engine it asks for.
+pub fn engine_opts(opts: Options) -> Options {
+    if !opts.null_data { return copy_options(opts) }
+    let o: Options = copy_options(opts)
+    // The record is the haystack: `multiline` stays whatever the user asked for, so `-U` still
+    // crosses the record's newlines (`^` after one, `.` over one with `--multiline-dotall`). The
+    // record-at-a-time searcher itself does not depend on it: [[normalize_multiline]] settles that
+    // after the engine is built.
+    o.multiline = opts.multiline || opts.multiline_requested
+    o.crlf = false
+    o
+}
+
+pub fn Engine.new(opts: Options) -> Engine fails { regex.Refused } {
+    if opts.mode is .Files { return Engine.Literal { needle: [], fold: false, fold_needle: .None } }
+    let o: Options = engine_opts(opts)
+    // `--no-unicode -w` stays on the default engine: `Matcher.compile(..., unicode: false, word: true, budget: .Runtime)` wraps the
+    // pattern in ASCII boundaries and keeps `\xff` a raw byte, where PCRE2 would judge the input
+    // as UTF-8 (rg searches bytes here).
+    if o.patterns.len() == 0 && o.pattern_files.len() > 0 {
+        return make_literals_engine([], o.ignore_case, false, query_no_unicode(o))
+    }
+    if o.patterns.len() > 0 { compile_patterns(o.patterns.view_of(), o)? }
+    else { let one: Vec<str> = [o.query.clone()]; compile_patterns(one.view_of(), o)? }
+}

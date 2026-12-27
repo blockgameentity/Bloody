@@ -1,0 +1,763 @@
+/// std.rt's arena: the per-thread bump pointer every `provide { std.mem.Arena }` block hands
+/// scratch memory from, plus 1 MiB chained slab segments (`slab_*`).
+///
+/// One arena per thread, used as a stack: `provide { std.mem.Arena }` saves the watermark,
+/// allocates above it, and restores it on the way out. The TLS cells are `STATE_ARENA_BASE` (the
+/// block), the watermark `WM` (a logical offset) and `CAP` (the block's size). Offsets below
+/// `CAP - ARENA_TAIL_BYTES` are in the block; an allocation past it chains an overflow segment
+/// (the slab header, `SLAB_OFF_PREV_USED` holding the offset it opens at, never below `CAP`)
+/// instead of trapping. The block's own path never looks at the chain: the next overflow parks
+/// the segments above its start as spares and reuses one that fits in place (a region looping
+/// over the same big buffers asks the host for no fresh pages), freeing them all when none fits,
+/// and [[arena_release]] frees the rest at thread end, so a thread keeps at most its peak.
+/// Parked spares are capped at [[ARENA_SPARE_MAX_BYTES]] (4 MiB per thread): oversized or excess
+/// slabs are unlinked in list order without flushing smaller spares behind them (newly popped
+/// segments precede prior spares, oldest popped first), while [[arena_grow]] still allows
+/// immediate reuse of a single matching slab over 4 MiB before capping the remaining spares. The
+/// spares, a tag (`BASE ^ ARENA_TAIL_TAG`) and the chain head are the block's last three words, the
+/// tag zeroed by [[arena_block_new]] for every block that becomes an arena (a reused block can
+/// carry its last owner's tag) and by [[arena_tail]] once chain and spares are empty, so a block
+/// goes back to the host untagged. A block too
+/// small for its tail (`CAP < ARENA_TAIL_BYTES`, a program with no arena) is never made, and every
+/// path treats one as no block. Overflow is region memory: it pays no heap charge.
+/// A thread that never ran `worker_enter` (a C callback thread, a foreign pool) adopts its own
+/// block on its first allocation instead of writing near address zero.
+/// On freestanding `wasm32` (`std.os.target_os() == 3u8`) there is no environment to scan and no
+/// freed-page scrub, so both sanitizers read off and the block comes straight from the allocator.
+namespace std.rt;
+
+/// Default segment size for chained arena slabs (1 MiB).
+pub const std.rt.ARENA_SLAB_BYTES: u64 = 1048576;
+
+/// Maximum total bytes of parked overflow spare segments retained per thread (4 MiB).
+priv const ARENA_SPARE_MAX_BYTES: u64 = 4u64 * ARENA_SLAB_BYTES;
+
+/// 64-byte header at the start of each chained slab segment so payload begins cache-line aligned.
+priv const SLAB_HDR_BYTES: u64 = 64;
+priv const SLAB_OFF_PREV: u64 = 0;
+priv const SLAB_OFF_CAP: u64 = 8;
+priv const SLAB_OFF_USED: u64 = 16;
+priv const SLAB_OFF_SEGS: u64 = 24;
+priv const SLAB_OFF_PREV_USED: u64 = 32;
+priv const SLAB_OFF_FLAGS: u64 = 40;
+priv const SLAB_FLAG_REGION: u64 = 1;
+priv const SLAB_FLAG_TRACKED: u64 = 2;
+
+/// 64-byte prefix ahead of each Linux `mmap`-backed per-thread arena block holding the total
+/// mapped length (`cap + ARENA_MMAP_HDR_BYTES`). Keeps the returned base 64-byte aligned while
+/// letting [[arena_block_free]] and emitted teardowns unmap arbitrary block capacities.
+/// Must match `ARENA_MMAP_HDR_BYTES` in `compiler/llvm/llvm_unit.blood`.
+priv const ARENA_MMAP_HDR_BYTES: u64 = 64u64
+
+/// The block's last bytes, past every block offset: the chain tag and head live in its last 16.
+pub const std.rt.ARENA_TAIL_BYTES: u64 = 64;
+priv const ARENA_TAIL_TAG: u64 = 0xB100_DA7E_4A5E_6A11u64;
+
+/// `bytes` more bytes of this thread's arena at `align`, starting from `start`, as its address.
+/// Small enough to inline at every region allocation: anything but a bump inside the block is
+/// [[arena_slow]]'s, and so is a `CAP` too small for the tail, whose `lim` wrapped (`CAP` is a
+/// constant, so that compare folds away).
+/// `align == 0` asks for no memory: it frees the overflow above `start` and rewinds to it, for
+/// callers trimming overflow above a non-zero watermark (full teardown calls [[arena_release]]). The address is
+/// what is aligned, not the offset, so an `@align(32)` or `@align(64)` item lands aligned in a block
+/// `malloc` gave only 16 (a worker's, a C caller's).
+@inline
+@overflow(wrap)
+pub fn arena_alloc(start: u64, bytes: u64, align: u64, oom: bool, site: u64) -> u64 {
+    let base: u64 = rt_state_get(STATE_ARENA_BASE);
+    let begin = arena_aligned(base + start, align) - base;
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP);
+    let lim: u64 = cap - ARENA_TAIL_BYTES;
+    if oom || align == 0u64 || (align & (align - 1u64)) != 0u64 || base == 0u64 || cap < ARENA_TAIL_BYTES || begin < start || begin > lim || bytes > lim - begin { return arena_slow(start, bytes, align, oom, site) }
+    rt_state_set(STATE_ARENA_WM, begin + bytes);
+    base + begin
+}
+
+/// [[arena_alloc]]'s cold path: the release, the trap, the first block of a thread that has none, or overflow.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_slow(start: u64, bytes: u64, align: u64, oom: bool, site: u64) -> u64 {
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP);
+    if align == 0u64 {
+        let _ = arena_trim_commit(rt_state_get(STATE_ARENA_BASE), cap, start, true);
+        rt_state_set(STATE_ARENA_WM, start);
+        return 0u64
+    };
+    if oom || cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    let eff: u64 = slab_align(align);
+    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    let base: u64 = rt_state_get(STATE_ARENA_BASE);
+    let live: u64 = if base == 0u64 { arena_adopt(cap, site) } else { base };
+    let mask: u64 = eff - 1u64;
+    let raw_start: u64 = std.u64.wrapping_add(live, start);
+    let begin: u64 = std.u64.wrapping_sub(std.u64.wrapping_add(raw_start, std.u64.wrapping_sub(eff, raw_start & mask) & mask), live);
+    if begin < start { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    let lim: u64 = cap - ARENA_TAIL_BYTES;
+    if begin > lim || bytes > lim - begin { return arena_grow(live, cap, start, bytes, eff) }
+    rt_state_set(STATE_ARENA_WM, begin + bytes);
+    live + begin
+}
+
+/// This thread's overflow chain, newest first; a tail not tagged for this block, or a block too
+/// small for a tail, holds none.
+@inline
+@overflow(trap)
+priv fn arena_chain(live: u64, cap: u64) -> u64 {
+    if cap < ARENA_TAIL_BYTES { 0u64 }
+    else if rt_load_u64(live, cap - 16u64) == (live ^ ARENA_TAIL_TAG) { rt_load_u64(live, cap - 8u64) } else { 0u64 }
+}
+
+/// This thread's parked overflow segments, linked through `SLAB_OFF_PREV`, under the chain's tag.
+@inline
+@overflow(trap)
+priv fn arena_spares(live: u64, cap: u64) -> u64 {
+    if cap < ARENA_TAIL_BYTES { 0u64 }
+    else if rt_load_u64(live, cap - 16u64) == (live ^ ARENA_TAIL_TAG) { rt_load_u64(live, cap - 24u64) } else { 0u64 }
+}
+
+/// Writes the block's tail, tagged only while a chain or a spare is left.
+@inline
+@overflow(trap)
+priv fn arena_tail(live: u64, cap: u64, head: u64, spares: u64) {
+    rt_store_u64(live, cap - 24u64, spares);
+    rt_store_u64(live, cap - 16u64, if head == 0u64 && spares == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+    rt_store_u64(live, cap - 8u64, head);
+}
+
+/// Splits `spares` in list order into what fits under [[ARENA_SPARE_MAX_BYTES]] (kept in order,
+/// strictly null-terminated) and the rest (prepended newest first, never stopping early so an
+/// oversized slab does not flush smaller spares behind it). The kept head's segment count is
+/// updated to the kept length.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_cap_spares(spares: u64) -> (u64, u64) {
+    let (fits, count): (bool, u64) = loop (cur: u64 = spares, used: u64 = 0u64, n: u64 = 0u64) {
+        if cur == 0u64 { break (true, n) };
+        let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
+        if c > ARENA_SPARE_MAX_BYTES - used { break (false, 0u64) };
+        continue(rt_load_u64(cur, SLAB_OFF_PREV), used + c, n + 1u64)
+    };
+    if fits {
+        if spares != 0u64 && rt_load_u64(spares, SLAB_OFF_SEGS) != count {
+            rt_store_u64(spares, SLAB_OFF_SEGS, count)
+        };
+        return (spares, 0u64)
+    };
+    let (kept_head, kept_n, excess): (u64, u64, u64) = loop (
+        cur: u64 = spares,
+        kept_head: u64 = 0u64,
+        kept_tail: u64 = 0u64,
+        kept_n: u64 = 0u64,
+        used: u64 = 0u64,
+        excess: u64 = 0u64,
+    ) {
+        if cur == 0u64 { break (kept_head, kept_n, excess) };
+        let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
+        if c <= ARENA_SPARE_MAX_BYTES - used {
+            rt_store_u64(cur, SLAB_OFF_PREV, 0u64);
+            if kept_tail == 0u64 {
+                continue(next, cur, cur, kept_n + 1u64, used + c, excess)
+            } else {
+                rt_store_u64(kept_tail, SLAB_OFF_PREV, cur);
+                continue(next, kept_head, cur, kept_n + 1u64, used + c, excess)
+            }
+        } else {
+            rt_store_u64(cur, SLAB_OFF_PREV, excess);
+            continue(next, kept_head, kept_tail, kept_n, used, cur)
+        }
+    };
+    if kept_head != 0u64 { rt_store_u64(kept_head, SLAB_OFF_SEGS, kept_n) };
+    (kept_head, excess)
+}
+
+/// Unchains the overflow segments opened at or above logical offset `start`; the rest stay chained.
+/// With `free_all` false (when neither scrub nor no-cache is active), they join the spares
+/// uncapped for [[arena_take]] before the caller enforces the [[ARENA_SPARE_MAX_BYTES]] policy
+/// documented at the top of this file. With `free_all` set, they and every spare are freed
+/// (scrubbed first when asked). No block, one too small for a tail, or an untagged tail is a
+/// no-op. `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_trim_commit(live: u64, cap: u64, start: u64, free_all: bool) -> u64 {
+    if live == 0u64 || cap < ARENA_TAIL_BYTES || rt_load_u64(live, cap - 16u64) != (live ^ ARENA_TAIL_TAG) { return 0u64 }
+    let (head, cut): (u64, u64) = loop (cur: u64 = rt_load_u64(live, cap - 8u64), sp: u64 = rt_load_u64(live, cap - 24u64)) {
+        if cur == 0u64 || rt_load_u64(cur, SLAB_OFF_PREV_USED) < start { break (cur, sp) };
+        let prev: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        rt_store_u64(cur, SLAB_OFF_PREV, sp);
+        continue(prev, cur)
+    };
+    let sp_out: u64 = if free_all { 0u64 } else { cut };
+    rt_store_u64(live, cap - 24u64, sp_out);
+    rt_store_u64(live, cap - 16u64, if head == 0u64 && sp_out == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+    rt_store_u64(live, cap - 8u64, head);
+    if free_all { slab_free(cut) };
+    head
+}
+
+/// A spare that fits `need` without pinning far more (at most twice `need`, or one default
+/// slab), unlinked, and the spares left; with none, zero and every spare freed.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_take(live: u64, cap: u64, need: u64) -> (u64, u64) {
+    let spares: u64 = if live == 0u64 || cap < ARENA_TAIL_BYTES || rt_load_u64(live, cap - 16u64) != (live ^ ARENA_TAIL_TAG) {
+        0u64
+    } else {
+        rt_load_u64(live, cap - 24u64)
+    };
+    let (got, rest): (u64, u64) = loop (prev: u64 = 0u64, cur: u64 = spares) {
+        if cur == 0u64 { break (0u64, 0u64) };
+        let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
+        let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        if c >= need && (c <= ARENA_SLAB_BYTES || c - need <= need) {
+            if prev == 0u64 { break (cur, next) };
+            rt_store_u64(prev, SLAB_OFF_PREV, next);
+            break (cur, spares)
+        };
+        continue(cur, next)
+    };
+    if got == 0u64 && spares != 0u64 {
+        let chain: u64 = if cap < ARENA_TAIL_BYTES || rt_load_u64(live, cap - 16u64) != (live ^ ARENA_TAIL_TAG) {
+            0u64
+        } else {
+            rt_load_u64(live, cap - 8u64)
+        };
+        rt_store_u64(live, cap - 24u64, 0u64);
+        rt_store_u64(live, cap - 16u64, if chain == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+        rt_store_u64(live, cap - 8u64, chain);
+        slab_free(spares)
+    };
+    (got, rest)
+}
+
+/// Frees this thread's whole overflow chain and its parked spares: the sole owner of overflow
+/// teardown across `worker_exit`, emitted `@__blood_arena_scratch_reset`,
+/// `@__blood_arena_foreign_exit`, and program/test entry exits. Clears the tail before freeing so
+/// repeated calls or a null/untagged block are safe no-ops.
+@cold
+@overflow(trap)
+pub fn arena_release() {
+    let _ = arena_trim_commit(rt_state_get(STATE_ARENA_BASE), rt_state_get(STATE_ARENA_CAP), 0u64, true);
+}
+
+/// Overflow segments this thread holds now.
+@overflow(trap)
+pub fn arena_overflow_segments() -> u64 {
+    let base: u64 = rt_state_get(STATE_ARENA_BASE);
+    if base == 0u64 { 0u64 } else { slab_segments(arena_chain(base, rt_state_get(STATE_ARENA_CAP))) }
+}
+
+/// Caps any spares parked in the block tail at [[ARENA_SPARE_MAX_BYTES]], freeing excess slabs.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_cap_tail_spares(live: u64, cap: u64, head: u64) {
+    let sp: u64 = if live == 0u64 || cap < ARENA_TAIL_BYTES || rt_load_u64(live, cap - 16u64) != (live ^ ARENA_TAIL_TAG) {
+        0u64
+    } else {
+        rt_load_u64(live, cap - 24u64)
+    };
+    if sp != 0u64 {
+        let (kept, excess) = arena_cap_spares(sp);
+        if excess != 0u64 {
+            rt_store_u64(live, cap - 24u64, kept);
+            rt_store_u64(live, cap - 16u64, if head == 0u64 && kept == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+            rt_store_u64(live, cap - 8u64, head);
+            slab_free(excess)
+        }
+    }
+}
+
+/// Cold path for [[arena_alloc]]: bumps the newest overflow segment left after parking those above
+/// `start`, or chains one opened at `start` (at least `cap`, so no two offsets name one byte),
+/// a spare that fits when there is one.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u64 {
+    let eff: u64 = slab_align(align);
+    let free_all: bool = arena_scrub() || arena_nocache();
+    let head: u64 = arena_trim_commit(live, cap, start, free_all);
+    if head != 0u64 {
+        let opened: u64 = rt_load_u64(head, SLAB_OFF_PREV_USED);
+        let seg_cap: u64 = rt_load_u64(head, SLAB_OFF_CAP);
+        let delta: u64 = start - opened;
+        if delta <= seg_cap - SLAB_HDR_BYTES {
+            let used: u64 = SLAB_HDR_BYTES + delta;
+            let abs_used: u64 = head + used;
+            let mask: u64 = eff - 1u64;
+            let abs_at: u64 = std.u64.wrapping_add(abs_used, std.u64.wrapping_sub(eff, abs_used & mask) & mask);
+            if abs_at >= abs_used {
+                let at: u64 = abs_at - head;
+                if at <= seg_cap && bytes <= seg_cap - at {
+                    let span: u64 = (at - SLAB_HDR_BYTES) + bytes;
+                    arena_cap_tail_spares(live, cap, head);
+                    if span > 0xffff_ffff_ffff_ffffu64 - opened { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
+                    rt_state_set(STATE_ARENA_WM, opened + span);
+                    return abs_at
+                }
+            }
+        }
+    };
+    if bytes > 0xffff_ffff_ffff_ffffu64 - SLAB_HDR_BYTES - eff {
+        arena_cap_tail_spares(live, cap, head);
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+    };
+    let need: u64 = SLAB_HDR_BYTES + eff + bytes;
+    let opened: u64 = if start > cap { start } else { cap };
+    if bytes > 0xffff_ffff_ffff_ffffu64 - opened || (eff - 1u64) > 0xffff_ffff_ffff_ffffu64 - opened - bytes {
+        arena_cap_tail_spares(live, cap, head);
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+    };
+    let (spare, rest): (u64, u64) = arena_take(live, cap, need);
+    let (kept, excess): (u64, u64) = if rest != 0u64 { arena_cap_spares(rest) } else { (0u64, 0u64) };
+    let segs: u64 = (if head == 0u64 { 0u64 } else { rt_load_u64(head, SLAB_OFF_SEGS) }) + 1u64;
+    let seg: u64 = if spare != 0u64 {
+        let spare_cap: u64 = rt_load_u64(spare, SLAB_OFF_CAP);
+        rt_store_u64(spare, SLAB_OFF_PREV, head);
+        rt_store_u64(spare, SLAB_OFF_CAP, spare_cap);
+        rt_store_u64(spare, SLAB_OFF_USED, SLAB_HDR_BYTES);
+        rt_store_u64(spare, SLAB_OFF_SEGS, segs);
+        rt_store_u64(spare, SLAB_OFF_PREV_USED, opened);
+        spare
+    } else {
+        if std.os.target_os() < 2u8 && std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Relaxed) == 0u64 {
+            rt_prof_ensure_init_cold();
+        };
+        let seg_bytes: u64 = if need > ARENA_SLAB_BYTES { need } else { ARENA_SLAB_BYTES };
+        let raw: u64 = if std.os.target_os() == 2u8 {
+            std.rt.win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(if seg_bytes == 0u64 { 1u64 } else { seg_bytes }, 16u64) })
+        } else {
+            rt_alloc_host(seg_bytes)
+        };
+        if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
+        let tracked: bool = if std.os.target_os() >= 2u8 {
+            false
+        } else {
+            let pctl: u64 = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Acquire);
+            if (pctl & PROF_CTL_RETAIN) == 0u64 {
+                false
+            } else {
+                let lo: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_PROF_RETAIN_LO, std.sync.Ordering.Relaxed).to_u64();
+                let hi: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_PROF_RETAIN_HI, std.sync.Ordering.Relaxed).to_u64();
+                let ptr: u64 = lo | (hi << 32u64);
+                if ptr == 0u64 {
+                    false
+                } else {
+                    let now: u64 = std.u64.wrapping_add(std.rt.atomic_fetch_add_at<u64>(ptr + PROF_RET_ARENA_REGION_LIVE, seg_bytes, std.sync.Ordering.Relaxed), seg_bytes);
+                    loop (pk: u64 = std.rt.atomic_load_at<u64>(ptr + PROF_RET_ARENA_REGION_PEAK, std.sync.Ordering.Relaxed)) {
+                        if now <= pk { break }
+                        let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(ptr + PROF_RET_ARENA_REGION_PEAK, pk, now, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed);
+                        if won { break } else { continue(prev) }
+                    };
+                    true
+                }
+            }
+        };
+        let flags: u64 = SLAB_FLAG_REGION | (if tracked { SLAB_FLAG_TRACKED } else { 0u64 });
+        rt_store_u64(raw, SLAB_OFF_FLAGS, flags);
+        rt_store_u64(raw, SLAB_OFF_PREV, head);
+        rt_store_u64(raw, SLAB_OFF_CAP, seg_bytes);
+        rt_store_u64(raw, SLAB_OFF_USED, SLAB_HDR_BYTES);
+        rt_store_u64(raw, SLAB_OFF_SEGS, segs);
+        rt_store_u64(raw, SLAB_OFF_PREV_USED, opened);
+        raw
+    };
+    rt_store_u64(live, cap - 24u64, kept);
+    rt_store_u64(live, cap - 16u64, if seg == 0u64 && kept == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+    rt_store_u64(live, cap - 8u64, seg);
+    if excess != 0u64 { slab_free(excess) };
+    let mask: u64 = eff - 1u64;
+    let seg_raw: u64 = std.u64.wrapping_add(seg, SLAB_HDR_BYTES);
+    let at: u64 = std.u64.wrapping_sub(std.u64.wrapping_add(seg_raw, std.u64.wrapping_sub(eff, seg_raw & mask) & mask), seg);
+    rt_state_set(STATE_ARENA_WM, opened + (at - SLAB_HDR_BYTES) + bytes);
+    seg + at
+}
+
+/// Freestanding `wasm32` has no environment for `BLOOD_RT_SCRUB`/`BLOOD_RT_NOCACHE` to scan and no
+/// freed-page scrub to write, so both sanitizers read off there and [[rt_scrub_enabled]] /
+/// [[rt_nocache_enabled]] (and the host probes behind them) are never reached.
+@inline
+priv fn arena_scrub() -> bool {
+    if std.os.target_os() == 3u8 { false } else { rt_scrub_enabled() }
+}
+
+@inline
+priv fn arena_nocache() -> bool {
+    if std.os.target_os() == 3u8 { false } else { rt_nocache_enabled() }
+}
+
+/// A wrapped alignment is detected by the caller's `begin < start`, not an integer trap inside a reader's lock.
+@inline
+@overflow(wrap)
+priv fn arena_aligned(start: u64, align: u64) -> u64 {
+    let mask = align - 1u64;
+    start + ((align - (start & mask)) & mask)
+}
+
+/// This thread's arena when it has none yet: one `cap`-byte block, kept for the thread's life, or
+/// `arena_out_of_memory` when the program has no arena (`CAP < ARENA_TAIL_BYTES`) or the host refuses.
+/// On Linux/Android the block comes straight from `mmap` with a 64-byte size prefix so freeing it
+/// does not raise glibc's dynamic `mmap` threshold; anonymous mappings arrive zero-filled so the
+/// tail needs no initial touch. `pub` for `compiler.unit_name_is_step_uncounted` registration;
+/// internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn arena_adopt(cap: u64, site: u64) -> u64 {
+    if cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    if std.os.target() is .Linux {
+        if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        let total = cap + ARENA_MMAP_HDR_BYTES
+        let got = provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0, total, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0,
+            )
+        }
+        if got == 0 || got == std.rt.MAP_FAILED { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        rt_store_u64(got, 0, total)
+        let base = got + ARENA_MMAP_HDR_BYTES
+        rt_state_set(STATE_ARENA_BASE, base)
+        return base
+    }
+    let raw: u64 = if std.os.target_os() == 2u8 {
+        std.rt.win_opt_ptr_raw_uncounted(provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_malloc(if cap == 0u64 { 1u64 } else { cap }, 64u64) })
+    } else {
+        provide { std.rt.RtSys } {
+            let mem: u64 = 0u64
+            let rc: i32 = std.rt.RtSys.posix_memalign(mut mem, 64u64, cap)
+            if rc != 0 { 0u64 } else { mem }
+        }
+    }
+    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    rt_store_u64(raw, cap - 16u64, 0u64)
+    rt_store_u64(raw, cap - 8u64, 0u64)
+    rt_state_set(STATE_ARENA_BASE, raw)
+    raw
+}
+
+/// A fresh `cap`-byte arena block, or zero when the host refuses or `cap` leaves no room for the
+/// tail (`posix_memalign(64, 0)` answers a live 0-byte chunk): 64-byte aligned as the entry's
+/// block is, and its last 16 bytes zero, so [[arena_chain]] reads a tail this thread wrote rather
+/// than whatever the host left there. On Linux/Android uses anonymous `mmap` with a 64-byte size
+/// prefix, matching [[arena_adopt]], [[arena_block_free]], and the emitted entry/foreign-exit
+/// teardowns. Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs,
+/// and [[rt_host_alloc_aligned]].
+@cold
+@overflow(wrap)
+pub fn arena_block_new(cap: u64) -> u64 {
+    if cap < ARENA_TAIL_BYTES { return 0u64 }
+    if std.os.target() is .Linux {
+        if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { return 0 }
+        let total = cap + ARENA_MMAP_HDR_BYTES
+        let got = provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                0, total, std.rt.PROT_READ | std.rt.PROT_WRITE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0,
+            )
+        }
+        if got == 0 || got == std.rt.MAP_FAILED { return 0 }
+        rt_store_u64(got, 0, total)
+        return got + ARENA_MMAP_HDR_BYTES
+    }
+    // Outside the Linux/Android `mmap` path, emitted teardowns call the host's `free` (or
+    // `_aligned_free` on Windows), so the block stays on the host allocator rather than in the
+    // guarded vault.
+    let raw: u64 = rt_host_alloc_aligned(cap, 64u64)
+    if raw != 0u64 {
+        rt_store_u64(raw, cap - 16u64, 0u64)
+        rt_store_u64(raw, cap - 8u64, 0u64)
+    }
+    raw
+}
+
+/// Frees a per-thread arena block returned by [[arena_block_new]], [[arena_adopt]], or the
+/// program entry's eager setup (never a guarded-vault block or a chained slab segment): `munmap`
+/// via its 64-byte size prefix on Linux/Android, `_aligned_free` on Windows, `free` elsewhere. On
+/// Windows `WinPtr.addr` is private, so the pointer converts through
+/// `std.rt.win_opt_ptr_uncounted`.
+@cold
+@overflow(trap)
+pub fn arena_block_free(addr: u64) {
+    if addr == 0u64 { return () }
+    if std.os.target() is .Linux {
+        let raw = addr - ARENA_MMAP_HDR_BYTES
+        let total = rt_load_u64(raw, 0)
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(raw, total) }
+        return
+    }
+    if std.os.target_os() == 2u8 {
+        provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr_uncounted(addr)) }
+    } else {
+        rt_free_host(addr)
+    }
+}
+
+/// Who pays for a segment: a `SlabArena` is heap the budget counts; the TLS arena's overflow
+/// is region memory, so `@budget(max_heap_allocs: 0)` inside `provide { Arena }` still holds.
+@derive(Copy)
+pub enum SlabCharge { Heap, Region }
+
+@inline
+@overflow(wrap)
+priv fn arena_heap_bytes_add(bytes: u64) {
+    rt_state_set(STATE_HEAP_BYTES, rt_state_get(STATE_HEAP_BYTES) + bytes)
+}
+
+@overflow(trap)
+priv fn slab_alloc_segment(prev: u64, seg_bytes: u64, segs: u64, prev_used: u64, charge: SlabCharge) -> u64 {
+    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    if charge is SlabCharge.Heap { buf_heap_charge(0u64) };
+    // Keep TLS arena overflow segments (`SlabCharge.Region`) on the host allocator rather than in
+    // the guarded vault; [[arena_release]] frees and scrubs them through [[slab_free]] ->
+    // [[slab_release_segment]].
+    let raw: u64 = if charge is SlabCharge.Region { rt_host_alloc_aligned(seg_bytes, 16u64) } else { block_fresh(seg_bytes, 16u64) };
+    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
+    if charge is SlabCharge.Heap {
+        arena_heap_bytes_add(seg_bytes);
+        if std.os.target_os() < 2u8 && (tls_get(TLS_FLAGS) & CACHE_PROF_SITES_ON) != 0u64 {
+            rt_prof_record_site(0u64, seg_bytes, seg_bytes);
+        }
+    };
+    let is_region: bool = charge is SlabCharge.Region;
+    if is_region { rt_prof_ensure_init_cold(); }
+    let tracked: bool = rt_prof_retain_arena_add(seg_bytes, is_region);
+    let flags: u64 = (if is_region { SLAB_FLAG_REGION } else { 0u64 }) | (if tracked { SLAB_FLAG_TRACKED } else { 0u64 });
+    rt_store_u64(raw, SLAB_OFF_FLAGS, flags);
+    slab_init(raw, prev, seg_bytes, segs, prev_used)
+}
+
+/// Writes a segment's header, fresh or a reused spare, and hands it back.
+@inline
+@overflow(trap)
+priv fn slab_init(raw: u64, prev: u64, seg_bytes: u64, segs: u64, prev_used: u64) -> u64 {
+    rt_store_u64(raw, SLAB_OFF_PREV, prev);
+    rt_store_u64(raw, SLAB_OFF_CAP, seg_bytes);
+    rt_store_u64(raw, SLAB_OFF_USED, SLAB_HDR_BYTES);
+    rt_store_u64(raw, SLAB_OFF_SEGS, segs);
+    rt_store_u64(raw, SLAB_OFF_PREV_USED, prev_used);
+    raw
+}
+
+/// Allocates an initial chained slab segment of at least `ARENA_SLAB_BYTES` (1 MiB).
+@overflow(trap)
+pub fn slab_new(min_bytes: u64) -> u64 {
+    let want: u64 = if min_bytes > 0xffff_ffff_ffff_ffffu64 - SLAB_HDR_BYTES {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64);
+        0u64
+    } else {
+        min_bytes + SLAB_HDR_BYTES
+    };
+    let cap: u64 = if want > ARENA_SLAB_BYTES { want } else { ARENA_SLAB_BYTES };
+    slab_alloc_segment(0u64, cap, 1u64, 0u64, SlabCharge.Heap)
+}
+
+/// A request's alignment as a power of two: a non-power-of-two `align` rounds up, so an address
+/// is never handed back off the alignment asked for. `0` and `1` mean byte alignment.
+///
+/// Above `2^63` the round-up itself would pass `u64::MAX`, so it traps
+/// `TRAP_ARENA_OUT_OF_MEMORY`; at or below it the pad stays under `u64::MAX - SLAB_HDR_BYTES`
+/// and the size arithmetic in [[slab_grow]] cannot wrap.
+@inline
+@overflow(trap)
+priv fn slab_align(align: u64) -> u64 {
+    if align <= 1u64 { return 1u64 };
+    if align > 0x8000_0000_0000_0000u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
+    1u64 << (64u64 - std.u64.leading_zeros(align - 1u64))
+}
+
+/// Cold path for [[slab_alloc]]: chains a fresh 1 MiB (or larger) segment onto `head`.
+@cold
+@overflow(trap)
+priv fn slab_grow(head: u64, bytes: u64, align: u64) -> (u64, u64) {
+    let eff_align: u64 = slab_align(align);
+    let pad: u64 = eff_align - 1u64;
+    if bytes > 0xffff_ffff_ffff_ffffu64 - SLAB_HDR_BYTES - pad {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+    };
+    let need: u64 = SLAB_HDR_BYTES + pad + bytes;
+    let seg_cap: u64 = if need > ARENA_SLAB_BYTES { need } else { ARENA_SLAB_BYTES };
+    let segs: u64 = if head == 0u64 { 1u64 } else { rt_load_u64(head, SLAB_OFF_SEGS) + 1u64 };
+    let prev_used: u64 = if head == 0u64 {
+        0u64
+    } else {
+        rt_load_u64(head, SLAB_OFF_PREV_USED) + (rt_load_u64(head, SLAB_OFF_USED) - SLAB_HDR_BYTES)
+    };
+    let next: u64 = slab_alloc_segment(head, seg_cap, segs, prev_used, SlabCharge.Heap);
+    let abs_begin: u64 = arena_aligned(next + SLAB_HDR_BYTES, eff_align);
+    let begin: u64 = abs_begin - next;
+    rt_store_u64(next, SLAB_OFF_USED, begin + bytes);
+    (next, abs_begin)
+}
+
+/// Bumps `bytes` at `align`, rounded up to a power of two by [[slab_align]], from the current
+/// 1 MiB slab, chaining a fresh segment only when the active slab cannot fit the request.
+/// Returns `(new_head, data_addr)`.
+@inline
+@overflow(trap)
+pub fn slab_alloc(head: u64, bytes: u64, align: u64) -> (u64, u64) {
+    let eff_align: u64 = slab_align(align);
+    if head != 0u64 {
+        let used: u64 = rt_load_u64(head, SLAB_OFF_USED);
+        let cap: u64 = rt_load_u64(head, SLAB_OFF_CAP);
+        let abs_used: u64 = head + used;
+        let abs_begin: u64 = arena_aligned(abs_used, eff_align);
+        if abs_begin >= abs_used {
+            let begin: u64 = abs_begin - head;
+            if begin <= cap && bytes <= cap - begin {
+                rt_store_u64(head, SLAB_OFF_USED, begin + bytes);
+                return (head, abs_begin)
+            }
+        }
+    };
+    slab_grow(head, bytes, eff_align)
+}
+
+/// Frees any overflow segments above the base 1 MiB slab and rewinds the base slab for warm reuse.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn slab_reset(head: u64) -> u64 {
+    if head == 0u64 { return 0u64 };
+    let scrub: bool = slab_scrub_latched();
+    let base: u64 = loop (cur: u64 = head) {
+        let prev: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        if prev == 0u64 {
+            break cur
+        } else {
+            let cap: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
+            let flags: u64 = rt_load_u64(cur, SLAB_OFF_FLAGS);
+            slab_release_segment(cur, cap, flags, scrub);
+            continue(prev)
+        }
+    };
+    if scrub {
+        let used: u64 = rt_load_u64(base, SLAB_OFF_USED);
+        if used > SLAB_HDR_BYTES {
+            slab_scrub(base + SLAB_HDR_BYTES, used - SLAB_HDR_BYTES)
+        }
+    };
+    rt_store_u64(base, SLAB_OFF_USED, SLAB_HDR_BYTES);
+    rt_store_u64(base, SLAB_OFF_SEGS, 1u64);
+    rt_store_u64(base, SLAB_OFF_PREV_USED, 0u64);
+    base
+}
+
+/// Frees every segment in the slab chain rooted at `head`.
+@cold
+@overflow(trap)
+pub fn slab_free(head: u64) {
+    if head == 0u64 { return };
+    let scrub: bool = slab_scrub_latched();
+    loop (cur: u64 = head) {
+        if cur == 0u64 { break };
+        let prev: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        let cap: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
+        let flags: u64 = rt_load_u64(cur, SLAB_OFF_FLAGS);
+        slab_release_segment(cur, cap, flags, scrub);
+        continue(prev)
+    }
+}
+
+/// Shared TLS/root scrub latch for [[slab_reset]] and [[slab_free]].
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn slab_scrub_latched() -> bool {
+    if std.os.target_os() == 3u8 {
+        false
+    } else {
+        let raw_flags: u64 = rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS);
+        if (raw_flags & CACHE_SAN_INIT) != 0u64 {
+            (raw_flags & CACHE_SCRUB_ON) != 0u64
+        } else {
+            let once: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_SAN_ONCE, std.sync.Ordering.Acquire).to_u64();
+            (once & CACHE_SAN_INIT) != 0u64 && (once & CACHE_SCRUB_ON) != 0u64
+        }
+    }
+}
+
+/// Per-segment teardown shared by [[slab_reset]] and [[slab_free]]: retain-profiler live bytes,
+/// optional scrub, and guarded-vault/region free dispatch.
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
+    if (flags & SLAB_FLAG_TRACKED) != 0u64 && std.os.target_os() < 2u8 {
+        let pctl: u64 = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Acquire);
+        if (pctl & PROF_CTL_RETAIN) != 0u64 {
+            let lo: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_PROF_RETAIN_LO, std.sync.Ordering.Relaxed).to_u64();
+            let hi: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_PROF_RETAIN_HI, std.sync.Ordering.Relaxed).to_u64();
+            let ptr: u64 = lo | (hi << 32u64);
+            if ptr != 0u64 {
+                let live_off: u64 = if (flags & SLAB_FLAG_REGION) != 0u64 { PROF_RET_ARENA_REGION_LIVE } else { PROF_RET_ARENA_HEAP_LIVE };
+                loop (cur_live: u64 = std.rt.atomic_load_at<u64>(ptr + live_off, std.sync.Ordering.Relaxed)) {
+                    let next_live: u64 = if cur_live <= cap { 0u64 } else { cur_live - cap };
+                    let (prev_live, won): (u64, bool) = std.rt.atomic_cas_at<u64>(ptr + live_off, cur_live, next_live, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed);
+                    if won { break } else { continue(prev_live) }
+                }
+            }
+        }
+    };
+    if scrub { slab_scrub(cur, cap) };
+    // SlabCharge.Region TLS overflow segments never enter the guarded vault, and a
+    // SlabCharge.Heap segment only needs the guarded-vault free path while
+    // BLOOD_RT_GUARD=1 is active (ROOT_GUARD_STATE READY) and the vault actually holds
+    // the block; guarded-vault teardown stays in std/rt/guard.blood. Non-guarded segments
+    // go straight back to the host allocator (not step-counted rt_host_free / win_opt_ptr, and
+    // not arena_block_free, which unmaps mmap-backed per-thread arena blocks on Linux/Android).
+    if cur != 0u64
+        && (flags & SLAB_FLAG_REGION) == 0u64
+        && std.os.target_os() != 3u8
+        && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_GUARD_STATE, std.sync.Ordering.Acquire) == GUARD_STATE_READY
+        && rt_guard_holds(cur)
+    {
+        rt_guard_free(cur)
+    } else if cur != 0u64 {
+        if std.os.target_os() == 2u8 {
+            provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr_uncounted(cur)) }
+        } else {
+            rt_free_host(cur)
+        }
+    }
+}
+
+/// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
+@cold
+@overflow(trap)
+pub fn slab_scrub(addr: u64, bytes: u64) {
+    let words: u64 = bytes >> 3u64;
+    loop (i: u64 = 0u64) {
+        if i >= words { break }
+        else { rt_store_u64(addr, i << 3u64, 0xDDDD_DDDD_DDDD_DDDDu64); continue(i + 1u64) }
+    };
+    loop (off: u64 = words << 3u64) {
+        if off >= bytes { break }
+        else { rt_store_u8(addr, off, 0xDDu8); continue(off + 1u64) }
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn slab_segments(head: u64) -> u64 {
+    if head == 0u64 { 0u64 } else { rt_load_u64(head, SLAB_OFF_SEGS) }
+}
+
+@inline
+@overflow(trap)
+pub fn slab_used(head: u64) -> u64 {
+    if head == 0u64 {
+        0u64
+    } else {
+        rt_load_u64(head, SLAB_OFF_PREV_USED) + (rt_load_u64(head, SLAB_OFF_USED) - SLAB_HDR_BYTES)
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn slab_cap(head: u64) -> u64 {
+    if head == 0u64 { 0u64 } else { rt_load_u64(head, SLAB_OFF_CAP) }
+}

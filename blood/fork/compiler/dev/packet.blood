@@ -1,0 +1,497 @@
+/// Local wire format and length-prefixed socket framing. Trailing bytes are not a successful decode.
+namespace blood.dev;
+
+/// Maximum framed dev packet payload (matches `bind.MAX_PACK_BYTES`, 16 MiB).
+pub const MAX_PACKET_BYTES: u64 = bind.MAX_PACK_BYTES
+
+/// Default coalescing and streaming chunk size for worker reply streams (4 MiB).
+pub const REPLY_CHUNK_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Maximum `WorkerCaseHead` entries sent in one framed header batch packet.
+pub const REPLY_HEAD_CHUNK: u64 = 4096u64
+
+/// Maximum wait in milliseconds covering an entire `receive_case_heads` or `receive_case_results` reply stream.
+pub const REPLY_STREAM_MS: i32 = 10_000i32
+
+/// Maximum wait in milliseconds for a packet payload after its 8-byte length prefix arrives.
+const PACKET_BODY_MS: i32 = 10_000i32
+
+/// Chunking and per-stream size bounds shared by `dev_arm64` and `dev_x64` reply streams.
+@derive(Copy)
+pub struct ReplyLimits {
+    chunk_bytes: u64
+    head_chunk: u64
+    max_stream_bytes: u64
+}
+
+/// Default reply streaming bounds (4 MiB chunks, 4096 headers per batch, `MAX_CAPTURE_BYTES` cap).
+pub fn default_reply_limits() -> ReplyLimits {
+    ReplyLimits {
+        chunk_bytes: REPLY_CHUNK_BYTES,
+        head_chunk: REPLY_HEAD_CHUNK,
+        max_stream_bytes: std.sys.MAX_CAPTURE_BYTES,
+    }
+}
+
+/// Fixed header shared by `dev_arm64` replies and `dev_x64`'s `ObservedReplyHead.Reply` envelope.
+@derive(Copy, bind.Pack)
+pub struct WorkerReplyHead {
+    pid: u32
+    count: u64
+    run_ns: u64
+}
+
+/// Per-case metadata packed in bounded `Vec<WorkerCaseHead>` batches ahead of raw output streams.
+@derive(Copy, bind.Pack)
+pub struct WorkerCaseHead {
+    status: i32
+    stdout_len: u64
+    stderr_len: u64
+    timed_out: bool
+    elapsed_ms: u64
+    truncated: bool
+}
+
+pub fn encode<T: bind.Pack>(value: T) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(value, mut bytes.items)
+    bytes
+}
+
+fn decode_checked<T: bind.Pack>(raw: [u8]) -> T fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(raw, MAX_PACKET_BYTES)?
+    let value: T = bind.Pack.unpack(raw, mut r)?
+    bind.finished(raw, r)?
+    value
+}
+
+pub fn decode<T: bind.Pack>(raw: [u8]) -> T fails { Fallback } {
+    try { decode_checked<T>(raw)? } catch {
+        std.Malformed { at } => fail Fallback { reason: "malformed dev packet at $at" },
+        bind.TooLarge { len, limit } => fail Fallback { reason: "dev packet too large ($len > $limit)" },
+    }
+}
+
+/// Receive budget shared across every byte of one framed header, body, or stream.
+@derive(Copy)
+priv enum ReceiveBudget {
+    Infinite,
+    PollOnce,
+    Deadline(u64),
+}
+
+/// Convert a millisecond wait into a receive budget (`ms < 0` infinite, `0` poll once, else deadline).
+priv fn receive_budget_from_ms(ms: i32) -> ReceiveBudget {
+    if ms < 0i32 { .Infinite }
+    else if ms == 0i32 { .PollOnce }
+    else { .Deadline(deadline_after_ms(ms.to_u64())) }
+}
+
+/// Read exactly `n` bytes from socket `fd` under `budget`, growing the output buffer
+/// incrementally from at most 64 KiB so a large length prefix cannot allocate up to
+/// `MAX_PACKET_BYTES` before any payload byte arrives. `.Infinite` waits indefinitely;
+/// `.PollOnce` reads only immediately-ready bytes without waiting; `.Deadline(deadline)`
+/// enforces one monotonic deadline across every byte and fails immediately when expired even
+/// if bytes are already buffered.
+priv fn receive_bytes_until(fd: i32, n: u64, budget: ReceiveBudget) -> Vec<u8> needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    if n > MAX_PACKET_BYTES { fail bind.TooLarge { len: n, limit: MAX_PACKET_BYTES } }
+    if budget is .Deadline(dl) && std.os.remaining_ms(dl, std.rt.monotonic_ns()) <= 0i32 {
+        fail Fallback { reason: "worker response deadline" }
+    }
+    if n == 0u64 { return [] }
+    let chunk = std.num.min<u64>(n, 65536u64)
+    let scratch = std.bytes.Bytes.zeroed(chunk)
+    let out: Vec<u8> = Vec.with_capacity_u8(chunk)
+    while out.len() < n {
+        let wait_ms: i32 = match budget {
+            .Infinite => -1i32,
+            .PollOnce => 0i32,
+            .Deadline(dl) => {
+                let now = std.rt.monotonic_ns()
+                let rem = std.os.remaining_ms(dl, now)
+                if rem <= 0i32 { fail Fallback { reason: "worker response deadline" } }
+                rem
+            }
+        }
+        let before_poll = std.rt.monotonic_ns()
+        if !readable(fd, wait_ms) {
+            // Retry only when a `remaining_ms`-capped wait (~23.1 days) actually elapsed before `dl`,
+            // never spinning on non-POSIX (`readable` returns false immediately) or `poll` errors.
+            if std.os.target_os() <= 1u8 && budget is .Deadline(dl) && wait_ms >= 2_000_000_000i32 {
+                let after_poll = std.rt.monotonic_ns()
+                if after_poll < dl && after_poll >= std.rt.add_sat_u64(before_poll, (wait_ms.to_u64() / 2u64) * 1_000_000u64) {
+                    continue
+                }
+            }
+            fail Fallback { reason: "worker response deadline" }
+        }
+        if budget is .Deadline(dl) && std.os.remaining_ms(dl, std.rt.monotonic_ns()) <= 0i32 {
+            fail Fallback { reason: "worker response deadline" }
+        }
+        let want = std.num.min<u64>(n - out.len(), scratch.len())
+        let slice = scratch.slice_mut(0u64, want)
+        let got = match (try std.sys.read_raw(fd, mut slice)) {
+            .Ok(count) => count
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN {
+                    if budget is .PollOnce { fail Fallback { reason: "worker response deadline" } }
+                    continue
+                }
+                fail Fallback { reason: "worker socket read: errno ${e.code}" }
+            }
+        }
+        if got == 0u64 { fail Fallback { reason: "worker disconnected" } }
+        out.push_bytes(slice[0u64..got])
+    }
+    out
+}
+
+/// Read exactly `n` bytes from socket `fd`, rejecting `n > MAX_PACKET_BYTES` before allocating.
+/// `ms < 0` waits indefinitely; `ms == 0` reads only immediately-ready bytes without waiting;
+/// `ms > 0` applies one monotonic deadline across all bytes, failing immediately if expired.
+pub fn receive_bytes(fd: i32, n: u64, ms: i32) -> Vec<u8> needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    receive_bytes_until(fd, n, receive_budget_from_ms(ms))?
+}
+
+/// Read one little-endian `u64`-length-prefixed packet from socket `fd` and decode it.
+/// `ms` bounds the 8-byte header; the body gets a fresh `PACKET_BODY_MS` budget.
+pub fn receive_packet<T: bind.Pack>(fd: i32, ms: i32) -> T needs { std.os.Libc } fails { Fallback, std.Malformed, bind.TooLarge } {
+    let head = receive_bytes(fd, 8u64, ms)?
+    let len = std.bytes.load_u64_le(head.view_of(), 0u64)
+    let bytes = receive_bytes(fd, len, PACKET_BODY_MS)?
+    decode_checked<T>(bytes.view_of())?
+}
+
+/// POSIX `POLLNVAL` bit (`<poll.h>`), identical on Linux and Darwin.
+priv const POLLNVAL: i16 = 0x0020i16
+
+/// Monotonic deadline `ms` milliseconds from now, saturating at `std.u64.MAX`.
+pub fn deadline_after_ms(ms: u64) -> u64 {
+    let now = std.rt.monotonic_ns()
+    let add = if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
+    if now > std.u64.MAX - add { std.u64.MAX } else { now + add }
+}
+
+priv fn wait_writable_until(fd: i32, deadline_ns: u64) needs { std.os.Libc } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX socket required" } }
+    if std.rt.monotonic_ns() >= deadline_ns { fail Fallback { reason: "worker write deadline" } }
+    let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let fds = std.os.poll_batch(fd, std.os.POLLOUT)
+    loop {
+        let now = std.rt.monotonic_ns()
+        if now >= deadline_ns { fail Fallback { reason: "worker write deadline" } }
+        let rem = std.os.remaining_ms(deadline_ns, now)
+        if rem <= 0i32 { fail Fallback { reason: "worker write deadline" } }
+        let s = std.rt.pool_host_wait_slice_ns()
+        let step = if s != 0u64 {
+            let cap = std.sys.poll_timeout_ms(std.Option.Some { value: s })
+            if cap < rem { cap } else { rem }
+        } else { rem }
+        fds.items[0].revents = 0i16
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), step)) {
+            .Ok(n) => {
+                if n > 0i32 {
+                    let revents = fds.items[0].revents
+                    if (revents & (std.os.POLLERR | std.os.POLLHUP | POLLNVAL)) != 0i16 {
+                        fail Fallback { reason: "worker socket write" }
+                    }
+                    if (revents & std.os.POLLOUT) != 0i16 { return }
+                }
+                if n == 0i32 && std.rt.monotonic_ns() < deadline_ns {
+                    if step < rem { std.rt.pool_block_hint() }
+                }
+                if std.rt.monotonic_ns() >= deadline_ns {
+                    fail Fallback { reason: "worker write deadline" }
+                }
+            }
+            .Err(e) => if e.code != std.os.EINTR {
+                fail Fallback { reason: "worker socket write: errno ${e.code}" }
+            }
+        }
+    }
+}
+
+/// Write all of `bytes` to non-blocking POSIX socket `fd` before monotonic `deadline_ns` via
+/// `std.os.send` (`MSG_NOSIGNAL` on Linux; Darwin relies on `SO_NOSIGPIPE`) and `POLLOUT` waits
+/// on `EAGAIN`. Callers must have already enabled `O_NONBLOCK` on `fd`.
+priv fn send_all_until(fd: i32, bytes: [u8], deadline_ns: u64) needs { std.os.Libc } fails { Fallback } {
+    if bytes.len() == 0u64 { return }
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX socket required" } }
+    let sock: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move sock) }
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    while pos < n {
+        if std.rt.monotonic_ns() >= deadline_ns { fail Fallback { reason: "worker write deadline" } }
+        let step = std.num.min<u64>(n - pos, REPLY_CHUNK_BYTES)
+        match (try std.os.send(sock, bytes[pos..pos + step])) {
+            .Ok(wrote) => {
+                if wrote == 0u64 { fail Fallback { reason: "worker socket write" } }
+                pos += wrote
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN {
+                    wait_writable_until(fd, deadline_ns)?
+                } else {
+                    fail Fallback { reason: "worker socket write: errno ${e.code}" }
+                }
+            }
+        }
+    }
+}
+
+priv fn send_encoded_until(
+    fd: i32, bytes: [u8], deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback } {
+    let head = std.bytes.Bytes.with_capacity(8u64)
+    head.push_u64_le(bytes.len())
+    send_all_until(fd, head.view_of(), deadline_ns)?
+    send_all_until(fd, bytes, deadline_ns)?
+}
+
+/// Encode `data` and write one little-endian `u64`-length-prefixed frame to non-blocking POSIX
+/// socket `fd` before monotonic `deadline_ns`. Callers must have already enabled `O_NONBLOCK`.
+pub fn send_packet_until<T: bind.Pack>(
+    fd: i32, data: T, deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    let bytes = encode(data)
+    if bytes.len() > MAX_PACKET_BYTES {
+        fail bind.TooLarge { len: bytes.len(), limit: MAX_PACKET_BYTES }
+    }
+    send_encoded_until(fd, bytes.view_of(), deadline_ns)?
+}
+
+/// Encode `data` and write one length-prefixed frame to socket `fd` within `ms` milliseconds,
+/// switching `fd` to `O_NONBLOCK` only after checking `MAX_PACKET_BYTES` and always restoring
+/// blocking mode before returning for blocking callers.
+pub fn send_packet_timed<T: bind.Pack>(fd: i32, data: T, ms: u64) needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    let bytes = encode(data)
+    if bytes.len() > MAX_PACKET_BYTES {
+        fail bind.TooLarge { len: bytes.len(), limit: MAX_PACKET_BYTES }
+    }
+    let deadline_ns = deadline_after_ms(ms)
+    std.os.fcntl_nonblocking(fd, true) ?? fail Fallback { reason: "worker socket nonblocking" }
+    let write_res = try { send_encoded_until(fd, bytes.view_of(), deadline_ns)? }
+    let restored = (try std.os.fcntl_nonblocking(fd, false)).is_ok()
+    if write_res is .Err(e) { fail e }
+    if !restored { fail Fallback { reason: "worker socket blocking" } }
+}
+
+/// Validate send-side reply streaming bounds before emitting a reply header.
+pub fn validate_reply_limits(limits: ReplyLimits) fails { Fallback } {
+    if limits.chunk_bytes == 0u64 || limits.chunk_bytes > REPLY_CHUNK_BYTES {
+        fail Fallback { reason: "invalid reply chunk size (${limits.chunk_bytes}, max $REPLY_CHUNK_BYTES)" }
+    }
+    if limits.head_chunk == 0u64 || limits.head_chunk > REPLY_HEAD_CHUNK {
+        fail Fallback { reason: "invalid reply header chunk (${limits.head_chunk}, max $REPLY_HEAD_CHUNK)" }
+    }
+    if limits.max_stream_bytes > std.sys.MAX_CAPTURE_BYTES {
+        fail Fallback { reason: "invalid reply stream limit (${limits.max_stream_bytes}, max ${std.sys.MAX_CAPTURE_BYTES})" }
+    }
+}
+
+/// Validate receive-side stream bounds before reading a reply header.
+pub fn validate_receive_limits(chunk_bytes: u64, max_stream_bytes: u64) fails { Fallback } {
+    if chunk_bytes == 0u64 || chunk_bytes > MAX_PACKET_BYTES {
+        fail Fallback { reason: "invalid reply chunk size ($chunk_bytes, max $MAX_PACKET_BYTES)" }
+    }
+    if max_stream_bytes > std.sys.MAX_CAPTURE_BYTES {
+        fail Fallback { reason: "invalid reply stream limit ($max_stream_bytes, max ${std.sys.MAX_CAPTURE_BYTES})" }
+    }
+}
+
+/// Reject any case whose `stdout` or `stderr` exceeds `min(max_stream_bytes, std.sys.MAX_CAPTURE_BYTES)`.
+pub fn check_case_streams(results: Vec<WorkerCaseResult>, max_stream_bytes: u64) fails { bind.TooLarge } {
+    let stream_cap = std.num.min<u64>(max_stream_bytes, std.sys.MAX_CAPTURE_BYTES)
+    for r in results {
+        if r.stdout.len() > stream_cap {
+            fail bind.TooLarge { len: r.stdout.len(), limit: stream_cap }
+        }
+        if r.stderr.len() > stream_cap {
+            fail bind.TooLarge { len: r.stderr.len(), limit: stream_cap }
+        }
+    }
+}
+
+/// Flush buffered raw stream bytes to non-blocking POSIX socket `fd` before `deadline_ns`,
+/// clearing `buf` only after the write succeeds.
+priv fn flush_stream_buffer_until(
+    fd: i32, mut buf: Vec<u8>, deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback } {
+    if buf.len() == 0u64 { return }
+    send_all_until(fd, buf.view_of(), deadline_ns)?
+    buf.clear()
+}
+
+/// Coalesce `bytes` into `buf` or flush `buf` and emit `<= chunk_bytes` chunks to non-blocking
+/// POSIX socket `fd` before `deadline_ns`. Preserves `buf.len() < chunk_bytes` on success.
+priv fn send_stream_buffered_until(
+    fd: i32, mut buf: Vec<u8>, bytes: [u8], chunk_bytes: u64, deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback } {
+    if chunk_bytes == 0u64 || chunk_bytes > REPLY_CHUNK_BYTES {
+        fail Fallback { reason: "invalid reply chunk size ($chunk_bytes, max $REPLY_CHUNK_BYTES)" }
+    }
+    if bytes.len() == 0u64 { return }
+    if bytes.len() >= chunk_bytes {
+        flush_stream_buffer_until(fd, mut buf, deadline_ns)?
+        let pos: u64 = 0u64
+        while pos < bytes.len() {
+            let step = std.num.min<u64>(bytes.len() - pos, chunk_bytes)
+            send_all_until(fd, bytes[pos..pos + step], deadline_ns)?
+            pos += step
+        }
+        return
+    }
+    if buf.len() > chunk_bytes - bytes.len() {
+        flush_stream_buffer_until(fd, mut buf, deadline_ns)?
+    }
+    buf.push_bytes(bytes)
+    if buf.len() >= chunk_bytes {
+        flush_stream_buffer_until(fd, mut buf, deadline_ns)?
+    }
+}
+
+/// Send `results` metadata as framed `Vec<WorkerCaseHead>` packets of at most `head_chunk` items
+/// to non-blocking POSIX socket `fd`, enforcing monotonic `deadline_ns` across all batches.
+pub fn send_case_heads_until(
+    fd: i32, results: Vec<WorkerCaseResult>, head_chunk: u64, deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    if head_chunk == 0u64 || head_chunk > REPLY_HEAD_CHUNK {
+        fail Fallback { reason: "invalid reply header chunk ($head_chunk, max $REPLY_HEAD_CHUNK)" }
+    }
+    let count = results.len()
+    let off: u64 = 0u64
+    let heads: Vec<WorkerCaseHead> = Vec.with_capacity(std.num.min<u64>(count, head_chunk))
+    while off < count {
+        let take = std.num.min<u64>(count - off, head_chunk)
+        heads.clear()
+        for i in 0u64..take {
+            let r = results[off + i]
+            heads.push(WorkerCaseHead {
+                status: r.status,
+                stdout_len: r.stdout.len(),
+                stderr_len: r.stderr.len(),
+                timed_out: r.timed_out,
+                elapsed_ms: r.elapsed_ms,
+                truncated: r.truncated,
+            })
+        }
+        send_packet_until(fd, heads, deadline_ns)?
+        off += take
+    }
+}
+
+/// Stream every case's `stdout` and `stderr` to non-blocking POSIX socket `fd` through a shared
+/// `chunk_bytes` buffer, enforcing monotonic `deadline_ns` across the entire stream.
+pub fn send_case_streams_until(
+    fd: i32, results: Vec<WorkerCaseResult>, chunk_bytes: u64, deadline_ns: u64,
+) needs { std.os.Libc } fails { Fallback } {
+    if chunk_bytes == 0u64 || chunk_bytes > REPLY_CHUNK_BYTES {
+        fail Fallback { reason: "invalid reply chunk size ($chunk_bytes, max $REPLY_CHUNK_BYTES)" }
+    }
+    let buf: Vec<u8> = []
+    for r in results {
+        send_stream_buffered_until(fd, mut buf, r.stdout.view_of(), chunk_bytes, deadline_ns)?
+        send_stream_buffered_until(fd, mut buf, r.stderr.view_of(), chunk_bytes, deadline_ns)?
+    }
+    flush_stream_buffer_until(fd, mut buf, deadline_ns)?
+}
+
+/// Body budget bounded by both `header` and `body_ms`, computed once per packet.
+/// `.PollOnce` stays zero-wait; `.Infinite` gets `body_ms`; `.Deadline` takes the earlier bound.
+priv fn receive_body_deadline(header: ReceiveBudget, body_ms: u64) -> ReceiveBudget {
+    match header {
+        .Infinite => .Deadline(deadline_after_ms(body_ms))
+        .PollOnce => .PollOnce
+        .Deadline(dl) => .Deadline(std.num.min<u64>(dl, deadline_after_ms(body_ms)))
+    }
+}
+
+/// Receive framed `Vec<WorkerCaseHead>` batches from `fd` until exactly `expected` items arrive.
+/// One monotonic `ms` deadline covers every batch header and payload; rejects empty or
+/// overshooting batches without adding `heads.len() + part.len()`.
+pub fn receive_case_heads(fd: i32, expected: u64, ms: i32) -> Vec<WorkerCaseHead> needs { std.os.Libc } fails { Fallback, std.Malformed, bind.TooLarge } {
+    receive_case_heads_until(fd, expected, receive_budget_from_ms(ms))?
+}
+
+/// Budget-based head reader sharing one monotonic `budget` across every batch header and payload.
+priv fn receive_case_heads_until(fd: i32, expected: u64, budget: ReceiveBudget) -> Vec<WorkerCaseHead> needs { std.os.Libc } fails { Fallback, std.Malformed, bind.TooLarge } {
+    let heads: Vec<WorkerCaseHead> = Vec.with_capacity(std.num.min<u64>(expected, REPLY_HEAD_CHUNK))
+    while heads.len() < expected {
+        let head = receive_bytes_until(fd, 8u64, budget)?
+        let len = std.bytes.load_u64_le(head.view_of(), 0u64)
+        let bytes = receive_bytes_until(fd, len, receive_body_deadline(budget, PACKET_BODY_MS.to_u64()))?
+        let part: Vec<WorkerCaseHead> = decode_checked<Vec<WorkerCaseHead>>(bytes.view_of())?
+        if part.len() == 0u64 || part.len() > expected - heads.len() {
+            fail Fallback { reason: "incomplete test window" }
+        }
+        for c in part { heads.push(c) }
+    }
+    heads
+}
+
+/// Read one raw worker output stream of `want` bytes from `fd` in chunks up to `chunk_bytes`.
+/// Enforces `want <= min(max_stream_bytes, std.sys.MAX_CAPTURE_BYTES)` before allocating,
+/// reserves at most `min(chunk_bytes, 64 KiB)` upfront, and applies one `budget` to all chunks.
+priv fn receive_stream_budget(fd: i32, want: u64, budget: ReceiveBudget, chunk_bytes: u64, max_stream_bytes: u64) -> Vec<u8> needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    if chunk_bytes == 0u64 || chunk_bytes > MAX_PACKET_BYTES {
+        fail Fallback { reason: "invalid reply chunk size ($chunk_bytes, max $MAX_PACKET_BYTES)" }
+    }
+    let stream_cap = std.num.min<u64>(max_stream_bytes, std.sys.MAX_CAPTURE_BYTES)
+    if want > stream_cap {
+        fail bind.TooLarge { len: want, limit: stream_cap }
+    }
+    if want <= chunk_bytes {
+        return receive_bytes_until(fd, want, budget)?
+    }
+    let out = Vec.with_capacity_u8(std.num.min<u64>(chunk_bytes, 65536u64))
+    let left = want
+    while left > 0u64 {
+        let step = std.num.min<u64>(left, chunk_bytes)
+        let part = receive_bytes_until(fd, step, budget)?
+        out.push_bytes(part.view_of())
+        left -= step
+    }
+    out
+}
+
+/// Read the raw `stdout` and `stderr` streams declared by `heads` from `fd` under one monotonic `ms` deadline.
+pub fn receive_case_results(
+    fd: i32,
+    heads: Vec<WorkerCaseHead>,
+    ms: i32,
+    chunk_bytes: u64,
+    max_stream_bytes: u64,
+) -> Vec<WorkerCaseResult> needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    receive_case_results_until(fd, heads, receive_budget_from_ms(ms), chunk_bytes, max_stream_bytes)?
+}
+
+/// Budget-based result reader sharing one monotonic `budget` across every stream of every head.
+priv fn receive_case_results_until(
+    fd: i32,
+    heads: Vec<WorkerCaseHead>,
+    budget: ReceiveBudget,
+    chunk_bytes: u64,
+    max_stream_bytes: u64,
+) -> Vec<WorkerCaseResult> needs { std.os.Libc } fails { Fallback, bind.TooLarge } {
+    if chunk_bytes == 0u64 || chunk_bytes > MAX_PACKET_BYTES {
+        fail Fallback { reason: "invalid reply chunk size ($chunk_bytes, max $MAX_PACKET_BYTES)" }
+    }
+    let results: Vec<WorkerCaseResult> = Vec.with_capacity(heads.len())
+    for c in heads {
+        let stdout = receive_stream_budget(fd, c.stdout_len, budget, chunk_bytes, max_stream_bytes)?
+        let stderr = receive_stream_budget(fd, c.stderr_len, budget, chunk_bytes, max_stream_bytes)?
+        results.push(WorkerCaseResult {
+            status: c.status,
+            stdout,
+            stderr,
+            timed_out: c.timed_out,
+            elapsed_ms: c.elapsed_ms,
+            truncated: c.truncated,
+        })
+    }
+    results
+}

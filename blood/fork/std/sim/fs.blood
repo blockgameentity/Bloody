@@ -1,0 +1,4083 @@
+/// std.sim.SimFs: an in-memory `std.sys.Fs` that knows what a power loss keeps. Every file has a
+/// live state (what reads see) and a durable one (what a crash leaves): `sync` on a file lands
+/// its bytes, `sync` on a directory lands its names (creates, renames, removes), and
+/// `std.sim.sim_fs_crash` replays a power loss from a seed. Directories land when made, as a
+/// journaling file system orders a `mkdir` ahead of anything written inside it; a directory rename
+/// lands with its whole tree or not at all, and every name carries its own inode.
+namespace std;
+
+/// What a `SimDisk` fails on purpose: the `eio_at`th write, sync or truncate fails `EIO` (`0`:
+/// never), and one that would grow the files past `space` bytes fails `ENOSPC` (`0`: no cap).
+/// Optional fields fault reads, metadata, `EINTR` (bitmask of I/O calls), descriptor short writes
+/// (prefix applied then `EIO`), dropping dirty file pages when sync fails `EIO`, volatile global
+/// write-order barriers for `SyncMode.Ordered` (`ordered_volatile`), and intra-512 B sector tears
+/// (`subsector_tear`). A lock another descriptor holds fails `EAGAIN` with no fault set.
+@derive(Copy)
+pub struct std.sim.SimFsFaults {
+    eio_at: u64,
+    space: u64,
+    eintr_mask: u64 = 0,
+    read_eio_at: u64 = 0,
+    meta_eio_at: u64 = 0,
+    short_write_at: u64 = 0,
+    drop_dirty_on_sync_eio: bool = false,
+    ordered_volatile: bool = false,
+    subsector_tear: bool = false,
+}
+
+@derive(std.Eq, Copy)
+pub enum std.sim.SimLock {
+    Free,
+    Shared,
+    Exclusive,
+}
+
+/// One Open File Description byte-range lock held on a virtual descriptor in `SimFs`, kept
+/// separate from whole-file `SimFd.lock`.
+@derive(std.Eq, Copy)
+pub struct std.sim.SimRangeLock {
+    slot: u64,
+    id: u64,
+    start: u64,
+    len: u64,
+    exclusive: bool,
+}
+
+/// An open descriptor: the inode it opened (it outlives its path), whether it is a directory, the
+/// path it was opened at as a label, its cursor and a non-append write's, and its inode-keyed lock.
+pub struct std.sim.SimFd {
+    path: str,
+    id: u64,
+    dir: bool,
+    pos: u64,
+    how: std.sys.OpenHow,
+    lock: std.sim.SimLock,
+}
+
+/// A name moved across directories that neither has landed yet; a crash lands both sides together.
+pub struct std.sim.SimRename {
+    from: str,
+    id: u64,
+    seq: u64 = 0u64,
+    from_origin: bool = false,
+    is_link: bool = false,
+}
+
+/// An unlanded atomic exchange linking both exchanged inodes and both parent directories so a
+/// partial-directory sync or crash lands both halves and reconciles both directories together.
+pub struct std.sim.SimExchange {
+    id_a: u64,
+    id_b: u64,
+    dir_a: str,
+    dir_b: str,
+    seq: u64 = 0u64,
+}
+
+/// An unlanded same-parent rename tracking the current live alias `cur` back to a durable (or
+/// barrier-visible) origin `from` of the same inode `id`, kept out of `pending` until flushed
+/// by a cross-parent move, exchange, or sync promotion.
+pub struct std.sim.SimOrigin {
+    from: str,
+    cur: str,
+    id: u64,
+    seq: u64 = 0u64,
+}
+
+/// One volatile write-order barrier recorded by `SyncAs(_, Ordered)` when `ordered_volatile` is
+/// enabled: the global monotonic epoch, the live namespace snapshot at the barrier (upper bound if
+/// a crash drops this barrier), and the directory path or file `(id, bytes)` flushed at the barrier.
+pub struct std.sim.SimBarrier {
+    epoch: u64,
+    live: std.sim.MemTree,
+    ino: Map<str, u64>,
+    pending: Vec<std.sim.SimRename>,
+    pending_exchanges: Vec<std.sim.SimExchange> = Vec.new<std.sim.SimExchange>(),
+    same_parent_origins: Vec<std.sim.SimOrigin> = Vec.new<std.sim.SimOrigin>(),
+    next_seq: u64 = 1u64,
+    dir: str,
+    id: u64,
+    bytes: Vec<u8>,
+    mtime_by_id: Map<u64, i64> = Map.new<u64, i64>(),
+    dir_mtime: Option<i64> = Option.None,
+    mtime: Option<i64> = Option.None,
+}
+
+/// Byte span where `files_by_id[id]` may differ from `synced[id]` and every durable alias of
+/// `id` in `disk.files`. Inodes absent from `SimFs.dirty_sync` copy in full on the next sync.
+@derive(Copy)
+priv enum std.sim.SimSyncDirty {
+    /// `synced[id]` and every durable alias match `files_by_id[id]` in length and bytes.
+    Clean,
+    /// Same length as `files_by_id[id]`; only `lo..hi` may differ (`lo <= hi <= len`).
+    Range { lo: u64, hi: u64 },
+    /// Prefix `0..lo` matches (`lo <= min(synced, live)`); `lo..` and length may differ.
+    From { lo: u64 },
+}
+
+/// The two tiers: `live` is what reads see and `disk` what a crash keeps. `ino` and `disk_ino`
+/// name the file id each path reaches in each tier; `synced` holds each id's last flushed bytes,
+/// so a name that lands later lands with what its file had flushed. Construct with `sim_fs` and
+/// mutate through `sim_fs_run`, `sim_fs_crash`, or `sim_fs_crash_from` so `dirty_sync` stays
+/// aligned with `files_by_id`, `synced`, and `disk.files`.
+pub struct std.sim.SimFs {
+    live: std.sim.MemTree,
+    disk: std.sim.MemTree,
+    ino: Map<str, u64>,
+    disk_ino: Map<str, u64>,
+    disk_link_ino: Map<str, u64> = Map.new<str, u64>(),
+    disk_dir_ino: Map<str, u64> = Map.new<str, u64>(),
+    synced: Map<u64, Vec<u8>>,
+    files_by_id: Map<u64, Vec<u8>>,
+    mtime_by_id: Map<u64, i64> = Map.new<u64, i64>(),
+    disk_mtime: Map<u64, i64> = Map.new<u64, i64>(),
+    clock_ns: i64 = 0i64,
+    pending: Vec<std.sim.SimRename>,
+    pending_exchanges: Vec<std.sim.SimExchange> = Vec.new<std.sim.SimExchange>(),
+    same_parent_origins: Vec<std.sim.SimOrigin> = Vec.new<std.sim.SimOrigin>(),
+    next_seq: u64 = 1u64,
+    fds: Vec<Option<std.sim.SimFd>>,
+    free_fds: Vec<u64> = Vec.new<u64>(),
+    diverged_inodes: Set<u64> = Set.new<u64>(),
+    priv dirty_sync: Map<u64, std.sim.SimSyncDirty> = Map.new<u64, std.sim.SimSyncDirty>(),
+    has_unlinked_open: bool = false,
+    ranges: Vec<std.sim.SimRangeLock> = Vec.new(),
+    next_id: u64,
+    ops: u64,
+    faults: std.sim.SimFsFaults,
+    read_ops: u64 = 0,
+    meta_ops: u64 = 0,
+    eintr_ops: u64 = 0,
+    write_ops: u64 = 0,
+    ordered_epoch: u64 = 0,
+    barriers: Vec<std.sim.SimBarrier> = Vec.new<std.sim.SimBarrier>(),
+    /// Mutating edges seen since [[std.sim.SimOp.Cut]] last reset the count, including failing ops
+    /// that already mutated state (short writes and `drop_dirty_on_sync_eio` drops).
+    edges: u64 = 0,
+    /// The edge [[std.sim.SimOp.Cut]] stops at (`0`: never).
+    cut_at: u64 = 0,
+    cut_before: bool = false,
+    /// Whether the armed cut fired (so a sweep can tell it from a real failure).
+    cut_hit: bool = false,
+}
+
+/// An empty `SimFs` (`"/"` and `"."` in both tiers) that injects `faults`.
+pub fn std.sim.sim_fs(faults: std.sim.SimFsFaults) -> std.sim.SimFs {
+    std.sim.SimFs {
+        live: std.sim.mem_tree(),
+        disk: std.sim.mem_tree(),
+        ino: Map.new<str, u64>(),
+        disk_ino: Map.new<str, u64>(),
+        synced: Map.new<u64, Vec<u8>>(),
+        files_by_id: Map.new<u64, Vec<u8>>(),
+        pending: Vec.new(),
+        fds: Vec.new(),
+        ranges: Vec.new(),
+        next_id: 0,
+        ops: 0,
+        faults,
+        edges: 0,
+        cut_at: 0,
+        cut_before: false,
+        cut_hit: false,
+    }
+}
+
+/// One `std.sys.Fs` call as `std.sim.Disk.run` takes it; a descriptor is its raw number.
+pub enum std.sim.SimOp {
+    Read { path: str },
+    /// A whole-file replacement, durable the moment it answers, as `std.sys.Fs.write` is
+    /// (`std.os.save_atomic`): it lands the bytes and the name together, so no later `fsync` is owed.
+    Write { path: str, bytes: Vec<u8> },
+    List { path: str },
+    Stat { path: str },
+    Remove { path: str },
+    Rename { from: str, to: str },
+    Exchange { from: str, to: str },
+    Link { from: str, to: str },
+    Symlink { target: str, link: str },
+    SetTimes { path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime, follow: bool },
+    CreateDir { path: str },
+    ReadLink { path: str },
+    Resolve { path: str },
+    Exists { path: str },
+    MakeDirAll { path: str },
+    RemoveTree { path: str },
+    Open { path: str, how: std.sys.OpenHow },
+    ReadSome { fd: i32 },
+    ReadSomeMax { fd: i32, max_bytes: u64 },
+    ReadAt { fd: i32, at: u64, len: u64 },
+    WriteAt { fd: i32, at: u64, bytes: Vec<u8> },
+    WriteFd { fd: i32, bytes: Vec<u8> },
+    Sync { fd: i32 },
+    /// Flush `fd` under `mode`: `Stable` persists like `Sync` (draining prior barriers); `Ordered`
+    /// persists like `Sync` unless `ordered_volatile` is set, in which case it records a global
+    /// monotonic write-order barrier without updating durable storage.
+    SyncAs { fd: i32, mode: std.os.SyncMode },
+    /// Whether `ordered_volatile` is enabled (returns `Flag` without advancing counters or edges).
+    OrderedVolatile,
+    Lock { fd: i32, how: std.os.FlockMode },
+    StatFd { fd: i32 },
+    Truncate { fd: i32, len: u64 },
+    SetTimesFd { fd: i32, atime: std.sys.FileTime, mtime: std.sys.FileTime },
+    Close { fd: i32 },
+    /// Replace the whole simulated disk with an empty one (counters and faults reset).
+    Reset,
+    /// Arm a deterministic power-loss cut at mutating edge `at`, or reset the edge count
+    /// (`at: 0`) for a baseline pass. `before` cuts just before that edge applies; otherwise
+    /// just after it lands in the live tier.
+    Cut { at: u64, before: bool },
+    /// How many mutating edges the disk has seen, and whether the armed cut fired.
+    CutState,
+    /// Replay a power loss from `seed` at the cut: unsynced names land or drop, and dirty
+    /// files keep their durable bytes, land whole, or tear at a seed-drawn offset.
+    CutCrash { seed: u64 },
+    /// Snapshot of durable disk files `(path, bytes)`, sorted by path for determinism.
+    Dump,
+}
+
+/// What a `SimOp` answers.
+pub enum std.sim.SimOut {
+    Done,
+    Bytes { bytes: Vec<u8> },
+    Text { text: str },
+    Entries { entries: Vec<std.sys.DirEntry> },
+    Meta { stat: std.sys.Stat },
+    Flag { yes: bool },
+    Fd { raw: i32 },
+    Cut { edges: u64, hit: bool },
+    Files { files: Vec<(str, Vec<u8>)> },
+}
+
+/// Rejects paths containing embedded NUL bytes (`EINVAL`), matching host `std.sys.Fs`.
+priv fn simfs_check_path(path: str) fails { std.sys.IoError } {
+    if std.sim.mem_tree_has_nul(path) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+}
+
+/// The errno-shaped signal an armed [[std.sim.SimOp.Cut]] raises: an operation sees an
+/// interrupted call, never a trap, so the sweep can stop at the edge and replay a power loss.
+const std.sim.CUT_ERRNO: i32 = 91;
+
+/// Crash seeds one cut replays. Enough seeds touch base, whole-live and torn writeback plus both
+/// directory-landing outcomes, while the order and count stay deterministic.
+const std.sim.CUT_CRASH_SEEDS: u64 = 16u64;
+
+priv fn simfs_cut_error() -> std.sys.IoError {
+    std.sys.io(std.sys.IoKind.Other { code: std.sim.CUT_ERRNO }, "")
+}
+
+/// Counts a mutating edge before it applies and stops there when the cut is armed `before`.
+priv fn simfs_edge(mut fs: std.sim.SimFs) fails { std.sys.IoError } {
+    if fs.cut_hit {
+        fail simfs_cut_error()
+    };
+    fs.edges = fs.edges + 1u64;
+    if fs.cut_at != 0u64 && fs.edges == fs.cut_at && fs.cut_before {
+        fs.cut_hit = true;
+        fail simfs_cut_error()
+    }
+}
+
+/// Stops just after a mutating edge lands in the live tier when the cut is armed after it.
+priv fn simfs_edge_done(mut fs: std.sim.SimFs) fails { std.sys.IoError } {
+    if fs.cut_at != 0u64 && fs.edges == fs.cut_at && !fs.cut_before {
+        fs.cut_hit = true;
+        fail simfs_cut_error()
+    }
+}
+
+/// Whether opening as `how` may create or truncate a name, so it counts as a mutating edge.
+priv fn simfs_open_mutates(how: std.sys.OpenHow) -> bool {
+    match how {
+        std.sys.OpenHow.Truncate | std.sys.OpenHow.Append | std.sys.OpenHow.CreateNew => true,
+        std.sys.OpenHow.ReadWriteCreate | std.sys.OpenHow.ReadWriteCreateNoFollow | std.sys.OpenHow.ReadWriteCreateNew | std.sys.OpenHow.ReadWriteCreateTrunc => true,
+        std.sys.OpenHow.ReadCreate => true,
+        std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.WriteOnly | std.sys.OpenHow.WriteOnlyNoFollow | std.sys.OpenHow.ReadWrite | std.sys.OpenHow.ReadWriteNoFollow => false,
+    }
+}
+
+/// Runs `op` against `fs`, as the host would.
+pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    let edges_before: u64 = fs.edges;
+    let mutated: bool = false;
+    errdefer if !fs.cut_hit && !mutated { fs.edges = edges_before };
+    match op {
+        std.sim.SimOp.Reset => {
+            fs = std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 });
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Cut { at, before } => {
+            fs.edges = 0u64;
+            fs.cut_at = at;
+            fs.cut_before = before;
+            fs.cut_hit = false;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.CutState => std.sim.SimOut.Cut { edges: fs.edges, hit: fs.cut_hit },
+        std.sim.SimOp.CutCrash { seed } => {
+            std.sim.sim_fs_crash(mut fs, seed);
+            // The crash ends the cut episode: the recovered disk may be read or repaired until
+            // the next Reset arms another one.
+            fs.cut_at = 0u64;
+            fs.cut_hit = false;
+            fs.edges = 0u64;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Dump => simfs_dump(fs),
+        std.sim.SimOp.OrderedVolatile => std.sim.SimOut.Flag { yes: fs.faults.ordered_volatile },
+        std.sim.SimOp.Read { path } => { simfs_check_path(path)?; simfs_eintr(mut fs, path)?; simfs_read_fault(mut fs, path)?; std.sim.SimOut.Bytes { bytes: std.sim.mem_tree_read(fs.live, path)? } },
+        std.sim.SimOp.Write { path, bytes } => {
+            let wp: str = std.sim.mem_tree_walk(fs.live, path, true)?;
+            if fs.live.dirs.contains(wp) { fail std.sys.io(std.sys.IoKind.IsDir, path) };
+            if std.sim.mem_tree_has_trailing_slash(path) { fail std.sys.io(std.sys.IoKind.NotDir, path) };
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_fault(mut fs, path, simfs_kept(fs, wp)?, bytes.len())?;
+            std.sim.mem_tree_write(mut fs.live, path, bytes)?;
+            simfs_drain_barriers(mut fs);
+            let _ = fs.live.links.shift_remove(wp);
+            // Whole-file atomic replacement allocates a fresh inode so hardlinks and open fds stay on the old one.
+            let old_id: Option<u64> = fs.ino.shift_remove(wp);
+            let id: u64 = simfs_bind(mut fs, wp);
+            simfs_drop_origin_at(mut fs, wp);
+            fs.synced.insert(id, bytes.clone());
+            fs.files_by_id.insert(id, bytes.clone());
+            simfs_sync_dir_with(mut fs, simfs_parent(wp), old_id, SimMtimeMode.Sync);
+            simfs_prune(mut fs);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.List { path } => { simfs_check_path(path)?; simfs_eintr(mut fs, path)?; simfs_meta_fault(mut fs, path)?; std.sim.SimOut.Entries { entries: std.sim.mem_tree_list(fs.live, path)? } },
+        std.sim.SimOp.Stat { path } => { simfs_check_path(path)?; simfs_eintr(mut fs, path)?; simfs_meta_fault(mut fs, path)?; std.sim.SimOut.Meta { stat: simfs_stat(mut fs, path)? } },
+        std.sim.SimOp.Remove { path } => {
+            simfs_check_path(path)?;
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, path)?;
+            std.sim.mem_tree_remove(mut fs.live, path)?;
+            simfs_prune(mut fs);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Rename { from, to } => {
+            memtree_reject_dot_leaf(from)?;
+            memtree_reject_dot_leaf(to)?;
+            let f: str = std.sim.mem_tree_walk(fs.live, from, true)?;
+            let t: str = std.sim.mem_tree_walk(fs.live, to, true)?;
+            simfs_eintr(mut fs, from)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, from)?;
+            if fs.live.dirs.contains(f) {
+                simfs_rename_dir(mut fs, f, t, from, to)?;
+                if f != t { simfs_prune(mut fs) }
+            } else {
+                let was_file: bool = fs.live.files.contains(f);
+                let was_link: bool = fs.live.links.contains(f);
+                let fid: u64 = match fs.ino.get_view(f) {
+                    Option.Some(id) => id.to_owned(),
+                    Option.None => 0,
+                };
+                let tid: u64 = match fs.ino.get_view(t) {
+                    Option.Some(id) => id.to_owned(),
+                    Option.None => 0,
+                };
+                let same_ino: bool = f != t && fid != 0 && tid == fid
+                    && ((was_file && fs.live.files.contains(t)) || (was_link && fs.live.links.contains(t)));
+                if !same_ino {
+                    let src_id: u64 = if f != t && (was_file || was_link) { simfs_bind(mut fs, f) } else { 0u64 };
+                    std.sim.mem_tree_rename(mut fs.live, from, to)?;
+                    if f != t {
+                        if was_file { let _ = fs.live.links.shift_remove(t) }
+                        else if was_link { let _ = fs.live.files.shift_remove(t) };
+                        let _ = fs.ino.shift_remove(f);
+                        if src_id != 0u64 {
+                            fs.ino.insert(t.clone(), src_id);
+                            if simfs_parent(f) != simfs_parent(t) {
+                                simfs_drop_origin_at(mut fs, t);
+                                simfs_flush_same_parent_origin(mut fs, f, src_id, was_link);
+                                let seq: u64 = simfs_next_seq(mut fs);
+                                fs.pending.push(std.sim.SimRename { from: f.clone(), id: src_id, seq })
+                            } else {
+                                if fs.same_parent_origins.len() > 0u64 {
+                                    let origins: Vec<std.sim.SimOrigin> = std.mem.take(mut fs.same_parent_origins);
+                                    for i in 0u64..origins.len() {
+                                        let o: std.sim.SimOrigin = std.mem.replace(mut origins[i], std.sim.SimOrigin { from: "", cur: "", id: 0u64 });
+                                        if o.cur == t {
+                                            continue
+                                        } else if o.cur == f && o.id == src_id {
+                                            if t != o.from {
+                                                o.cur = t.clone();
+                                                fs.same_parent_origins.push(o)
+                                            }
+                                        } else {
+                                            fs.same_parent_origins.push(o)
+                                        }
+                                    }
+                                };
+                                if simfs_path_may_be_durable_id(fs, f, src_id, was_link) {
+                                    let seq: u64 = simfs_next_seq(mut fs);
+                                    fs.same_parent_origins.push(std.sim.SimOrigin { from: f.clone(), cur: t.clone(), id: src_id, seq })
+                                }
+                            }
+                        };
+                        simfs_prune(mut fs)
+                    }
+                }
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Exchange { from, to } => {
+            let (f, t): (str, str) = memtree_exchange_paths(fs.live, from, to)?;
+            simfs_eintr(mut fs, from)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, from)?;
+            if f != t {
+                let f_is_dir: bool = fs.live.dirs.contains(f);
+                let t_is_dir: bool = fs.live.dirs.contains(t);
+                let f_is_file: bool = fs.live.files.contains(f);
+                let t_is_file: bool = fs.live.files.contains(t);
+                let f_is_link: bool = fs.live.links.contains(f);
+                let t_is_link: bool = fs.live.links.contains(t);
+                let fid0: u64 = match fs.ino.get_view(f) {
+                    Option.Some(id) => id.to_owned(),
+                    Option.None => 0u64,
+                };
+                let tid0: u64 = match fs.ino.get_view(t) {
+                    Option.Some(id) => id.to_owned(),
+                    Option.None => 0u64,
+                };
+                let same_ino: bool = fid0 != 0u64 && tid0 == fid0
+                    && ((f_is_file && t_is_file) || (f_is_link && t_is_link));
+                if !same_ino {
+                    let id_f: u64 = simfs_bind(mut fs, f);
+                    let id_t: u64 = simfs_bind(mut fs, t);
+                    memtree_swap_checked(mut fs.live, f, t, f_is_dir, t_is_dir);
+                    memtree_exchange_ino(mut fs.ino, f, t, f_is_dir, t_is_dir);
+                    // Record both halves in `pending` unconditionally and link both inodes and
+                    // parent directories in `pending_exchanges` so any sync touching either inode
+                    // or either directory reconciles both sides together without dropping or
+                    // duplicating an entry on crash.
+                    simfs_flush_same_parent_origin(mut fs, f, id_f, f_is_link);
+                    simfs_flush_same_parent_origin(mut fs, t, id_t, t_is_link);
+                    if (f_is_dir || t_is_dir) && fs.same_parent_origins.len() > 0u64 {
+                        for i in 0u64..fs.same_parent_origins.len() {
+                            let c: str = fs.same_parent_origins[i].cur;
+                            if f_is_dir && simfs_under(c, f) {
+                                fs.same_parent_origins[i].cur = std.sim.mem_tree_moved(c, f, t)
+                            } else if t_is_dir && simfs_under(c, t) {
+                                fs.same_parent_origins[i].cur = std.sim.mem_tree_moved(c, t, f)
+                            }
+                        }
+                    };
+                    let seq_f: u64 = simfs_next_seq(mut fs);
+                    let seq_t: u64 = simfs_next_seq(mut fs);
+                    let seq_ex: u64 = simfs_next_seq(mut fs);
+                    fs.pending.push(std.sim.SimRename { from: f.clone(), id: id_f, seq: seq_f });
+                    fs.pending.push(std.sim.SimRename { from: t.clone(), id: id_t, seq: seq_t });
+                    fs.pending_exchanges.push(std.sim.SimExchange {
+                        id_a: id_f,
+                        id_b: id_t,
+                        dir_a: simfs_parent(f),
+                        dir_b: simfs_parent(t),
+                        seq: seq_ex,
+                    });
+                }
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Link { from, to } => {
+            if from.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, from) };
+            if to.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, to) };
+            let f: str = std.sim.mem_tree_walk(fs.live, from, true)?;
+            if fs.live.dirs.contains(f) { fail std.sys.io(.NotPermitted, from) }
+            let was_file: bool = fs.live.files.contains(f);
+            let was_link: bool = fs.live.links.contains(f);
+            if !was_file && !was_link { fail std.sys.io(std.sys.IoKind.NotFound, from) };
+            if std.sim.mem_tree_has_trailing_slash(to) { fail std.sys.io(std.sys.IoKind.NotDir, to) };
+            let t: str = std.sim.mem_tree_walk(fs.live, to, true)?;
+            if std.sim.mem_tree_has_dot_leaf(to) { fail std.sys.io(std.sys.IoKind.Exists, to) };
+            if fs.live.files.contains(t) || fs.live.dirs.contains(t) || fs.live.links.contains(t) {
+                fail std.sys.io(std.sys.IoKind.Exists, to)
+            };
+            simfs_eintr(mut fs, from)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, from)?;
+            let src_id: u64 = simfs_bind(mut fs, f);
+            if was_file {
+                let bytes: Vec<u8> = fs.live.files.get_cloned(f) ?? Vec.new();
+                std.sim.mem_tree_write(mut fs.live, to, bytes)?;
+                if !fs.files_by_id.contains(src_id) { fs.files_by_id.insert(src_id, bytes) };
+            } else {
+                let target: str = fs.live.links.get_cloned(f) ?? "";
+                std.sim.mem_tree_symlink(mut fs.live, to, target)?;
+            };
+            fs.ino.insert(t, src_id);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Symlink { target, link } => {
+            let p: str = memtree_symlink_path(fs.live, link, target)?;
+            simfs_eintr(mut fs, link)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, link)?;
+            fs.live.links.insert(p.clone(), target.clone());
+            let _ = simfs_bind(mut fs, p);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.SetTimes { path, atime, mtime, follow } => {
+            let _ = atime;
+            let key: str = std.sim.mem_tree_set_times_key(fs.live, path, follow)?;
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, path)?;
+            if std.sim.mem_tree_resolve_mtime(mut fs.clock_ns, mtime) is Option.Some(ns) {
+                let id: u64 = simfs_bind(mut fs, key);
+                std.sim.mem_tree_store_mtime(mut fs.mtime_by_id, id, ns);
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.CreateDir { path } => {
+            simfs_check_path(path)?;
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, path)?;
+            std.sim.mem_tree_create_dir(mut fs.live, path)?;
+            simfs_dirs_land(mut fs);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.ReadLink { path } => { simfs_check_path(path)?; std.sim.SimOut.Text { text: std.sim.mem_tree_read_link(fs.live, path)? } },
+        std.sim.SimOp.Resolve { path } => { simfs_check_path(path)?; std.sim.SimOut.Text { text: std.sim.mem_tree_resolve(fs.live, path)? } },
+        std.sim.SimOp.Exists { path } => { simfs_check_path(path)?; std.sim.SimOut.Flag { yes: std.sim.mem_tree_exists(fs.live, path)? } },
+        std.sim.SimOp.MakeDirAll { path } => {
+            simfs_check_path(path)?;
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, path)?;
+            std.sim.mem_tree_make_dir_all(mut fs.live, path)?;
+            simfs_dirs_land(mut fs);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.RemoveTree { path } => {
+            simfs_check_path(path)?;
+            simfs_eintr(mut fs, path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, path)?;
+            std.sim.mem_tree_remove_tree(mut fs.live, path)?;
+            simfs_prune(mut fs);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Open { path, how } => {
+            simfs_check_path(path)?;
+            simfs_eintr(mut fs, path)?;
+            let mutates: bool = simfs_open_mutates(how);
+            if mutates { simfs_edge(mut fs)? };
+            simfs_meta_fault(mut fs, path)?;
+            let raw: i32 = simfs_open(mut fs, path, how)?;
+            if mutates { simfs_edge_done(mut fs)? };
+            std.sim.SimOut.Fd { raw }
+        },
+        std.sim.SimOp.ReadSome { fd } => simfs_read_some(mut fs, fd, std.sys.READ_SPARE)?,
+        std.sim.SimOp.ReadSomeMax { fd, max_bytes } => {
+            if max_bytes == 0u64 {
+                std.sim.SimOut.Bytes { bytes: Vec.new<u8>() }
+            } else {
+                let cap: u64 = if max_bytes > std.sys.READ_SPARE { std.sys.READ_SPARE } else { max_bytes };
+                simfs_read_some(mut fs, fd, cap)?
+            }
+        },
+        std.sim.SimOp.ReadAt { fd, at, len } => {
+            let d: std.sim.SimFd = simfs_reader(fs, fd)?;
+            if at > std.sys.MAX_FILE_LEN { fail std.sys.io(std.sys.IoKind.Invalid, d.path) };
+            simfs_eintr(mut fs, d.path)?;
+            simfs_read_fault(mut fs, d.path)?;
+            std.sim.SimOut.Bytes { bytes: simfs_slice(fs, d.id, at, len)? }
+        },
+        std.sim.SimOp.WriteAt { fd, at, bytes } => {
+            let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+            if d.dir { fail std.sys.io(std.sys.IoKind.IsDir, d.path) };
+            if d.how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.ReadCreate {
+                fail std.sys.io_of(std.os.EBADF, d.path)
+            };
+            if d.how == std.sys.OpenHow.Append {
+                fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+            };
+            if at > std.sys.MAX_FILE_LEN || bytes.len() > std.sys.MAX_FILE_LEN - at {
+                fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+            };
+            let cur_len: u64 = simfs_bytes_len(fs, d.id)?;
+            simfs_eintr(mut fs, d.path)?;
+            simfs_edge(mut fs)?;
+            if bytes.len() == 0u64 {
+                simfs_fault(mut fs, d.path, cur_len, cur_len)?;
+                simfs_edge_done(mut fs)?;
+                return std.sim.SimOut.Done
+            };
+            let new_len: u64 = if at + bytes.len() > cur_len { at + bytes.len() } else { cur_len };
+            simfs_fault(mut fs, d.path, cur_len, new_len)?;
+            let short: bool = simfs_short_write(mut fs, d.id, at, bytes, cur_len, mut mutated);
+            if short {
+                if mutated { simfs_edge_done(mut fs)? };
+                fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, d.path)
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.WriteFd { fd, bytes } => {
+            let d: std.sim.SimFd = simfs_writer(fs, fd)?;
+            let cur_len: u64 = simfs_bytes_len(fs, d.id)?;
+            let at: u64 = if d.how == std.sys.OpenHow.Append { cur_len } else { d.pos };
+            if at > std.sys.MAX_FILE_LEN || bytes.len() > std.sys.MAX_FILE_LEN - at {
+                fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+            };
+            let len: u64 = bytes.len();
+            simfs_eintr(mut fs, d.path)?;
+            simfs_edge(mut fs)?;
+            if len == 0u64 {
+                simfs_fault(mut fs, d.path, cur_len, cur_len)?;
+                simfs_edge_done(mut fs)?;
+                return std.sim.SimOut.Done
+            };
+            let new_len: u64 = if at + len > cur_len { at + len } else { cur_len };
+            simfs_fault(mut fs, d.path, cur_len, new_len)?;
+            let short: bool = simfs_short_write(mut fs, d.id, at, bytes, cur_len, mut mutated);
+            let err_path: str = if short { d.path.clone() } else { "" };
+            d.pos = at + if short { len / 2u64 } else { len };
+            simfs_set(mut fs, simfs_slot(fd), Option.Some(d));
+            if short {
+                if mutated { simfs_edge_done(mut fs)? };
+                fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, err_path)
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Sync { fd } => { simfs_sync(mut fs, fd, std.os.SyncMode.Stable, mut mutated)?; std.sim.SimOut.Done },
+        std.sim.SimOp.SyncAs { fd, mode } => { simfs_sync(mut fs, fd, mode, mut mutated)?; std.sim.SimOut.Done },
+        std.sim.SimOp.Lock { fd, how } => {
+            let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+            std.sim.mem_tree_lock(mut fs.fds, mut fs.ranges, move d, simfs_slot(fd), how)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.StatFd { fd } => {
+            let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+            simfs_eintr(mut fs, d.path)?;
+            simfs_meta_fault(mut fs, d.path)?;
+            let stat: std.sys.Stat = if d.dir {
+                match simfs_key_of(fs.ino, d.id) {
+                    Option.Some(cur_path) => simfs_stat(mut fs, cur_path)?,
+                    Option.None => std.sys.Stat { kind: std.sys.FileKind.Dir, len: 0, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, d.id), inode: d.id },
+                }
+            } else {
+                std.sys.Stat { kind: .File, len: simfs_bytes_len(fs, d.id)?, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, d.id), inode: d.id, nlink: std.sim.mem_tree_nlink(fs.ino, d.id) }
+            };
+            std.sim.SimOut.Meta { stat }
+        },
+        std.sim.SimOp.Truncate { fd, len } => {
+            let d: std.sim.SimFd = simfs_writer(fs, fd)?;
+            let cur_len: u64 = simfs_bytes_len(fs, d.id)?;
+            simfs_eintr(mut fs, d.path)?;
+            simfs_edge(mut fs)?;
+            simfs_fault(mut fs, d.path, cur_len, len)?;
+            if len > std.sys.MAX_FILE_LEN { fail std.sys.io(std.sys.IoKind.Invalid, d.path) };
+            simfs_truncate_inode(mut fs, d.id, len);
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.SetTimesFd { fd, atime, mtime } => {
+            let _ = atime;
+            let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+            simfs_eintr(mut fs, d.path)?;
+            simfs_edge(mut fs)?;
+            simfs_meta_fault(mut fs, d.path)?;
+            if std.sim.mem_tree_resolve_mtime(mut fs.clock_ns, mtime) is Option.Some(ns) {
+                std.sim.mem_tree_store_mtime(mut fs.mtime_by_id, d.id, ns);
+            };
+            simfs_edge_done(mut fs)?;
+            std.sim.SimOut.Done
+        },
+        std.sim.SimOp.Close { fd } => {
+            let slot: u64 = simfs_slot(fd);
+            let closed_id: u64 = simfs_close_slot(mut fs, slot)?;
+            std.sim.mem_tree_drop_ranges(mut fs.ranges, slot);
+            fs.free_fds.push(slot);
+            if fs.has_unlinked_open || !simfs_has_ino(fs.ino, closed_id) { simfs_prune(mut fs) };
+            std.sim.SimOut.Done
+        },
+    }
+}
+
+/// Opens `path` as `how` asks: a missing file is made empty under a new id unless `how` only
+/// reads or requires an existing file (`WriteOnlyNoFollow`); a directory opens to `Read` only,
+/// as the descriptor its `sync` lands names through.
+priv fn simfs_open(mut fs: std.sim.SimFs, path: str, how: std.sys.OpenHow) -> i32 fails { std.sys.IoError } {
+    let opened: std.sim.MemTreeOpened = std.sim.mem_tree_open(mut fs.live, mut fs.ino, mut fs.next_id, mut fs.fds, path, how)?;
+    let raw: i32 = opened.raw;
+    let last_slot: u64 = simfs_slot(raw);
+    while (try fs.free_fds.pop()) is Result.Ok(reuse) {
+        if reuse < last_slot && fs.fds[reuse] is Option.None {
+            if (try fs.fds.pop()) is Result.Ok(entry) {
+                simfs_set(mut fs, reuse, move entry);
+                raw = (reuse + 3u64).to_i32()
+            };
+            break
+        }
+    };
+    if !opened.is_dir {
+        if !opened.existed || how is std.sys.OpenHow.Truncate | std.sys.OpenHow.ReadWriteCreateTrunc {
+            simfs_store(mut fs, opened.id, move Vec.new())
+        } else if !fs.files_by_id.contains(opened.id) {
+            fs.files_by_id.insert(opened.id, fs.live.files.get_cloned(opened.path) ?? Vec.new())
+        }
+    };
+    raw
+}
+
+priv fn simfs_slot(fd: i32) -> u64 { if fd < 3 { 18446744073709551615 } else { (fd - 3).to_u64() } }
+
+priv fn simfs_close_slot(mut fs: std.sim.SimFs, slot: u64) -> u64 fails { std.sys.IoError } {
+    if slot >= fs.fds.len() { fail simfs_odd() };
+    let id: u64 = match fs.fds[slot] {
+        Option.Some(d) => d.id,
+        Option.None => fail simfs_odd(),
+    };
+    simfs_set(mut fs, slot, Option.None);
+    id
+}
+
+/// The open descriptor `fd` names, or `Invalid` (`EBADF`).
+priv fn simfs_fd(fs: std.sim.SimFs, fd: i32) -> std.sim.SimFd fails { std.sys.IoError } {
+    let i: u64 = simfs_slot(fd);
+    if i >= fs.fds.len() { fail simfs_odd() };
+    let Option.Some(value) = fs.fds[i] else { fail simfs_odd() };
+    value.clone()
+}
+
+/// `fd` when it is a readable file descriptor, else `IsDir` / `Invalid` (`EBADF`).
+priv fn simfs_reader(fs: std.sim.SimFs, fd: i32) -> std.sim.SimFd fails { std.sys.IoError } {
+    let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+    if d.dir { fail std.sys.io(std.sys.IoKind.IsDir, d.path) };
+    if d.how == std.sys.OpenHow.WriteOnly || d.how == std.sys.OpenHow.WriteOnlyNoFollow || d.how == std.sys.OpenHow.Truncate || d.how == std.sys.OpenHow.Append || d.how == std.sys.OpenHow.CreateNew {
+        fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+    };
+    d
+}
+
+/// `fd` when it was opened to write, else `IsDir` / `Invalid` (`EBADF`).
+priv fn simfs_writer(fs: std.sim.SimFs, fd: i32) -> std.sim.SimFd fails { std.sys.IoError } {
+    let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+    if d.dir { fail std.sys.io(std.sys.IoKind.IsDir, d.path) };
+    if d.how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.ReadCreate { fail std.sys.io(std.sys.IoKind.Invalid, d.path) };
+    d
+}
+
+priv fn simfs_set(mut fs: std.sim.SimFs, i: u64, move slot: Option<std.sim.SimFd>) {
+    fs.fds.set(i, slot) ?? ()
+}
+
+priv fn simfs_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    a_start < b_start + b_len && b_start < a_start + a_len
+}
+
+/// Drops every byte-range lock held by open descriptor `slot`.
+pub fn std.sim.mem_tree_drop_ranges(mut ranges: Vec<std.sim.SimRangeLock>, slot: u64) {
+    let kept: Vec<std.sim.SimRangeLock> = Vec.new();
+    for r in ranges {
+        if r.slot != slot { kept.push(r) }
+    };
+    ranges = kept;
+}
+
+priv fn simfs_subtract_range(
+    ranges: Vec<std.sim.SimRangeLock>,
+    slot: u64,
+    id: u64,
+    start: u64,
+    len: u64,
+) -> Vec<std.sim.SimRangeLock> {
+    let end: u64 = start + len;
+    let kept: Vec<std.sim.SimRangeLock> = Vec.new();
+    for r in ranges {
+        if r.slot != slot || r.id != id || !simfs_ranges_overlap(r.start, r.len, start, len) {
+            kept.push(r)
+        } else {
+            let r_end: u64 = r.start + r.len;
+            if r.start < start {
+                kept.push(std.sim.SimRangeLock { slot, id, start: r.start, len: start - r.start, exclusive: r.exclusive });
+            };
+            if r_end > end {
+                kept.push(std.sim.SimRangeLock { slot, id, start: end, len: r_end - end, exclusive: r.exclusive });
+            };
+        }
+    };
+    kept
+}
+
+priv fn simfs_range_op(mut ranges: Vec<std.sim.SimRangeLock>, d: std.sim.SimFd, slot: u64, start: u64, len: u64, kind: u8) fails { std.sys.IoError } {
+    if d.dir { fail std.sys.io(std.sys.IoKind.IsDir, d.path) };
+    if start > std.sys.MAX_FILE_LEN || len == 0u64 || len > std.sys.MAX_FILE_LEN - start {
+        fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+    };
+    if kind == 0u8 && (d.how == std.sys.OpenHow.Truncate || d.how == std.sys.OpenHow.Append || d.how == std.sys.OpenHow.CreateNew || d.how == std.sys.OpenHow.WriteOnly || d.how == std.sys.OpenHow.WriteOnlyNoFollow) {
+        fail std.sys.io_of(std.os.EBADF, d.path)
+    };
+    if kind == 1u8 && (d.how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.ReadCreate) {
+        fail std.sys.io_of(std.os.EBADF, d.path)
+    };
+    if kind == 3u8 {
+        ranges = simfs_subtract_range(ranges, slot, d.id, start, len);
+        return
+    };
+    let need_excl: bool = kind == 1u8 || kind == 2u8;
+    for r in ranges {
+        if r.slot != slot && r.id == d.id && simfs_ranges_overlap(r.start, r.len, start, len) {
+            if r.exclusive || need_excl {
+                fail std.sys.io(std.sys.IoKind.WouldBlock, d.path)
+            }
+        }
+    };
+    if kind == 2u8 { return };
+    let kept: Vec<std.sim.SimRangeLock> = simfs_subtract_range(ranges, slot, d.id, start, len);
+    kept.push(std.sim.SimRangeLock { slot, id: d.id, start, len, exclusive: kind == 1u8 });
+    ranges = kept;
+}
+
+/// Applies whole-file advisory `flock` or Open File Description byte-range lock `how` on open
+/// descriptor `d` at `slot`, rejecting conflicts on the same inode with `IoKind.WouldBlock`.
+pub fn std.sim.mem_tree_lock(
+    mut fds: Vec<Option<std.sim.SimFd>>,
+    mut ranges: Vec<std.sim.SimRangeLock>,
+    move d: std.sim.SimFd,
+    slot: u64,
+    how: std.os.FlockMode,
+) fails { std.sys.IoError } {
+    match how {
+        std.os.FlockMode.RangeShared { start, len } => { simfs_range_op(mut ranges, d, slot, start, len, 0u8)?; return },
+        std.os.FlockMode.RangeExclusive { start, len } => { simfs_range_op(mut ranges, d, slot, start, len, 1u8)?; return },
+        std.os.FlockMode.RangeTestExclusive { start, len } => { simfs_range_op(mut ranges, d, slot, start, len, 2u8)?; return },
+        std.os.FlockMode.RangeUnlock { start, len } => { simfs_range_op(mut ranges, d, slot, start, len, 3u8)?; return },
+        _ => (),
+    };
+    let want: std.sim.SimLock = match how {
+        std.os.FlockMode.Shared | std.os.FlockMode.SharedNonBlocking => std.sim.SimLock.Shared,
+        std.os.FlockMode.Unlock => std.sim.SimLock.Free,
+        _ => std.sim.SimLock.Exclusive,
+    };
+    if want != std.sim.SimLock.Free {
+        for i in 0..fds.len() {
+            if fds[i] is .Some(o) {
+                let clash: bool = o.lock == std.sim.SimLock.Exclusive || (o.lock == std.sim.SimLock.Shared && want == std.sim.SimLock.Exclusive);
+                if i != slot && o.id == d.id && clash {
+                    fail std.sys.io(std.sys.IoKind.WouldBlock, d.path)
+                }
+            }
+        }
+    };
+    if slot >= fds.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, d.path)
+    };
+    d.lock = want;
+    fds.set(slot, .Some(move d)) ?? ()
+}
+
+/// The inode id normalized key `p` already reaches in `ino`, or a fresh non-zero id when unbound.
+pub fn std.sim.mem_tree_bind(mut ino: Map<str, u64>, mut next_id: u64, p: str) -> u64 {
+    if ino.get_view(p) is .Some(id) {
+        id.to_owned()
+    } else {
+        next_id += 1;
+        ino.insert(p.clone(), next_id);
+        next_id
+    }
+}
+
+/// Counts the live names bound to an inode in a `MemFs` or `SimFs` volume.
+pub fn std.sim.mem_tree_nlink(ino: Map<str, u64>, id: u64) -> u64 {
+    let count: u64 = 0
+    for bound in ino.values_view() {
+        if bound == id { count += 1 }
+    }
+    count
+}
+
+/// Result of opening a path inside a `MemTree` via [[std.sim.mem_tree_open]].
+pub struct std.sim.MemTreeOpened {
+    path: str,
+    id: u64,
+    existed: bool,
+    is_dir: bool,
+    raw: i32,
+}
+
+/// Resolves `path` in `tree` for `how`, checks `OpenHow` existence, symlink, directory and
+/// trailing-separator rules, creates a missing regular file when allowed, binds its inode id,
+/// and appends an unlocked descriptor to `fds`.
+pub fn std.sim.mem_tree_open(
+    mut tree: std.sim.MemTree,
+    mut ino: Map<str, u64>,
+    mut next_id: u64,
+    mut fds: Vec<Option<std.sim.SimFd>>,
+    path: str,
+    how: std.sys.OpenHow,
+) -> std.sim.MemTreeOpened fails { std.sys.IoError } {
+    let (raw_p, raw_need_dir): (str, bool) = memtree_walk_links_info(tree, path, .NoFollowIgnoreSlash)?;
+    let need_dir: bool = raw_need_dir || std.sim.mem_tree_has_trailing_slash(path);
+    let p: str = if tree.links.contains(raw_p) {
+        if how is std.sys.OpenHow.CreateNew | std.sys.OpenHow.ReadWriteCreateNew { fail std.sys.io(std.sys.IoKind.Exists, path) };
+        // `O_NOFOLLOW` reports `ELOOP`, which `std.sys.IoKind.Invalid` carries.
+        if how == std.sys.OpenHow.ReadWriteCreateNoFollow
+            || how == std.sys.OpenHow.ReadWriteNoFollow
+            || how == std.sys.OpenHow.ReadNonBlockNoFollow
+            || how == std.sys.OpenHow.WriteOnlyNoFollow
+        {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+        let (resolved, follow_need_dir): (str, bool) = memtree_walk_links_info(tree, path, .Follow)?;
+        if follow_need_dir {
+            need_dir = true
+        };
+        simfs_check_path(resolved)?;
+        resolved
+    } else {
+        if tree.files.contains(raw_p) && need_dir {
+            fail std.sys.io(std.sys.IoKind.NotDir, path)
+        };
+        raw_p
+    };
+    let existed: bool = tree.files.contains(p);
+    let is_dir: bool = tree.dirs.contains(p);
+    if (existed || is_dir) && (how is std.sys.OpenHow.CreateNew | std.sys.OpenHow.ReadWriteCreateNew) { fail std.sys.io(std.sys.IoKind.Exists, path) };
+    if is_dir && !(how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow) {
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    };
+    if !existed && !is_dir && (how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlock | std.sys.OpenHow.ReadNonBlockNoFollow | std.sys.OpenHow.WriteOnly | std.sys.OpenHow.WriteOnlyNoFollow | std.sys.OpenHow.ReadWrite | std.sys.OpenHow.ReadWriteNoFollow) {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    };
+    if !is_dir && need_dir { fail std.sys.io(std.sys.IoKind.NotDir, path) };
+    if !existed && !is_dir {
+        std.sim.mem_tree_write(mut tree, p, Vec.new())?
+    };
+    let id: u64 = std.sim.mem_tree_bind(mut ino, mut next_id, p);
+    fds.push(.Some(std.sim.SimFd { path: p.clone(), id, dir: is_dir, pos: 0, how, lock: std.sim.SimLock.Free }));
+    std.sim.MemTreeOpened { path: p, id, existed, is_dir, raw: (fds.len() + 2).to_i32() }
+}
+
+/// The file id live name `p` already reaches, or a new one when unbound.
+priv fn simfs_bind(mut fs: std.sim.SimFs, p: str) -> u64 {
+    std.sim.mem_tree_bind(mut fs.ino, mut fs.next_id, p)
+}
+
+/// Replaces `files[k]` with `bytes`; each `MemTree` entry owns its own buffer.
+priv fn simfs_store_alias(mut files: Map<str, Vec<u8>>, k: str, bytes: Vec<u8>) {
+    files.insert(k.clone(), bytes.clone())
+}
+
+/// Replaces every regular-file entry in `files` whose path maps to inode `id` in `ino`.
+priv fn simfs_store_aliases(mut files: Map<str, Vec<u8>>, ino: Map<str, u64>, id: u64, bytes: Vec<u8>) {
+    let keys: [str] = ino.keys_view();
+    let vals: [u64] = ino.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id && files.contains(keys[i]) {
+            simfs_store_alias(mut files, keys[i], bytes)
+        }
+    }
+}
+
+/// Replaces every regular-file entry in `files` whose path maps to inode `id` with a copy of `bytes`.
+priv fn simfs_store_aliases_view(mut files: Map<str, Vec<u8>>, ino: Map<str, u64>, id: u64, bytes: [u8]) {
+    let keys: [str] = ino.keys_view();
+    let vals: [u64] = ino.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id && files.contains(keys[i]) {
+            files.insert(keys[i].clone(), std.slice.to_vec(bytes))
+        }
+    }
+}
+
+/// Drops any tracked sync baseline for `id` so its next stable sync copies in full.
+priv fn std.sim.simfs_forget_dirty(mut fs: std.sim.SimFs, id: u64) {
+    if !fs.dirty_sync.is_empty() { let _ = fs.dirty_sync.remove(id) }
+}
+
+/// Keeps tracked sync baselines only for inodes in `held`.
+priv fn std.sim.simfs_retain_dirty(mut fs: std.sim.SimFs, held: Set<u64>) {
+    if !fs.dirty_sync.is_empty() { fs.dirty_sync.retain({ id, _ => held.contains(id) }) }
+}
+
+/// Clears every tracked sync baseline on crash reset.
+priv fn std.sim.simfs_clear_dirty(mut fs: std.sim.SimFs) {
+    if !fs.dirty_sync.is_empty() { fs.dirty_sync = Map.new<u64, std.sim.SimSyncDirty>() }
+}
+
+/// Writes `bytes` as inode `id`, and under every live regular-file name mapped to it.
+priv fn simfs_store(mut fs: std.sim.SimFs, id: u64, move bytes: Vec<u8>) {
+    simfs_store_aliases_view(mut fs.live.files, fs.ino, id, bytes.view_of());
+    fs.files_by_id.insert(id, move bytes);
+    let _ = fs.diverged_inodes.remove(id)
+    std.sim.simfs_forget_dirty(mut fs, id)
+}
+
+/// What inode `id` holds, whether or not a name reaches it.
+priv fn simfs_bytes_of(fs: std.sim.SimFs, id: u64) -> Vec<u8> fails { std.sys.IoError } {
+    fs.files_by_id.get_cloned(id) ?? fail std.sys.io(std.sys.IoKind.Invalid, "")
+}
+
+priv fn simfs_bytes_len(fs: std.sim.SimFs, id: u64) -> u64 fails { std.sys.IoError } {
+    match fs.files_by_id.get_view(id) {
+        Option.Some(value) => value.len(),
+        Option.None => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+/// Lands a rename at once: the old name and everything under it go, and the inode's live name
+/// arrives with its flushed bytes, a directory with its whole tree. `from` is the name the move
+/// started from; the inode may have moved again since, and the last name is the one that lands.
+priv fn simfs_ensure_disk_dir_ancestors(mut fs: std.sim.SimFs, dir: str) {
+    let cur: str = dir.clone();
+    loop {
+        if fs.live.dirs.contains(cur) && fs.disk.dirs.insert(cur.clone()) {
+            let id: u64 = simfs_bind(mut fs, cur);
+            let _ = fs.disk_dir_ino.insert(cur.clone(), id)
+        };
+        if std.path.is_root(cur) { break };
+        let up: str = simfs_parent(cur);
+        if up == cur { break };
+        cur = up;
+    }
+}
+
+/// Whether landing a directory entry during sync/crash also promotes live modification timestamps.
+@derive(Copy)
+priv enum SimMtimeMode {
+    Sync,
+    Skip,
+}
+
+priv fn simfs_rename_place_one(mut fs: std.sim.SimFs, to: str, mtime_mode: SimMtimeMode) {
+    if !fs.live.dirs.contains(to) && !fs.live.links.contains(to) && !fs.live.files.contains(to) { return };
+    simfs_ensure_disk_dir_ancestors(mut fs, simfs_parent(to));
+    simfs_land_drop(mut fs, to);
+    if fs.live.dirs.contains(to) {
+        for d in fs.live.dirs.items_view() {
+            if simfs_under(d, to) { simfs_land_dir(mut fs, d) }
+        };
+        for k in fs.live.files.keys_view() { if simfs_under(k, to) { simfs_land_file(mut fs, k) } };
+        for k in fs.live.links.keys_view() {
+            if simfs_under(k, to) { simfs_land_link(mut fs, k, mtime_mode) }
+        }
+    } else if fs.live.links.contains(to) {
+        simfs_land_link(mut fs, to, mtime_mode)
+    } else {
+        simfs_land_file(mut fs, to)
+    }
+}
+
+priv fn simfs_rename_place(mut fs: std.sim.SimFs, id: u64, mtime_mode: SimMtimeMode) {
+    for to in simfs_keys_of(fs.ino, id) { simfs_rename_place_one(mut fs, to, mtime_mode) }
+}
+
+/// Lands live file `k` into the durable tier with its last flushed bytes.
+priv fn simfs_land_file(mut fs: std.sim.SimFs, k: str) {
+    let id: u64 = simfs_bind(mut fs, k);
+    let _ = fs.disk.links.shift_remove(k);
+    let _ = fs.disk_link_ino.shift_remove(k);
+    fs.disk.files.insert(k.clone(), fs.synced.get_cloned(id) ?? Vec.new());
+    fs.disk_ino.insert(k.clone(), id)
+}
+
+/// Lands live symlink `k` into the durable tier and records its inode in `disk_link_ino`.
+priv fn simfs_land_link(mut fs: std.sim.SimFs, k: str, mtime_mode: SimMtimeMode) {
+    let id: u64 = simfs_bind(mut fs, k);
+    let _ = fs.disk.files.shift_remove(k);
+    let _ = fs.disk_ino.shift_remove(k);
+    fs.disk.links.insert(k.clone(), fs.live.links.get(k) ?? "");
+    fs.disk_link_ino.insert(k.clone(), id);
+    if mtime_mode is SimMtimeMode.Sync { simfs_sync_mtime(mut fs, id) }
+}
+
+/// Sets or clears inode `id`'s durable modification timestamp (`0` / `None` removes the entry).
+priv fn simfs_apply_disk_mtime(mut fs: std.sim.SimFs, id: u64, val: Option<i64>) {
+    match val {
+        Option.Some(ns) => std.sim.mem_tree_store_mtime(mut fs.disk_mtime, id, ns),
+        Option.None => {
+            if !fs.disk_mtime.is_empty() { let _ = fs.disk_mtime.shift_remove(id) }
+        },
+    }
+}
+
+/// Copies inode `id`'s live modification timestamp into `disk_mtime` (dropping it when `0`).
+priv fn simfs_sync_mtime(mut fs: std.sim.SimFs, id: u64) {
+    if fs.mtime_by_id.is_empty() && fs.disk_mtime.is_empty() { return };
+    simfs_apply_disk_mtime(mut fs, id, fs.mtime_by_id.get_cloned(id))
+}
+
+/// Lands directory `k` into the durable tier under inode `id` without altering `disk_mtime`.
+/// When `k` replaces a different durable directory inode, drops any stale descendant `disk_dir_ino`
+/// bindings whose inode is no longer live in `fs.ino` (preserving both already-synced descendants
+/// at `p` and still-live descendants with a pending rename elsewhere) so recreated paths never
+/// inherit an earlier directory's `disk_mtime`.
+priv fn simfs_land_dir_id(mut fs: std.sim.SimFs, k: str, id: u64) {
+    let _ = fs.disk.dirs.insert(k.clone());
+    let replaced: bool = match fs.disk_dir_ino.get_view(k) {
+        Option.Some(prev) => prev != id,
+        Option.None => false,
+    };
+    if replaced {
+        fs.disk_dir_ino.retain(|p, v| !simfs_under(p, k) || (p != k && simfs_has_ino(fs.ino, v)))
+    };
+    let _ = fs.disk_dir_ino.insert(k.clone(), id)
+}
+
+/// Lands live directory `k` into the durable tier and records its inode in `disk_dir_ino`.
+priv fn simfs_land_dir(mut fs: std.sim.SimFs, k: str) {
+    let id: u64 = simfs_bind(mut fs, k);
+    simfs_land_dir_id(mut fs, k, id)
+}
+
+/// Whether any path in `m` maps to inode `id`, without cloning the path string.
+priv fn simfs_has_ino(m: Map<str, u64>, id: u64) -> bool {
+    for v in m.values_view() {
+        if v == id { return true }
+    };
+    false
+}
+
+/// The path mapped to inode `id` in `m`, if any.
+priv fn simfs_key_of(m: Map<str, u64>, id: u64) -> Option<str> {
+    let keys: [str] = m.keys_view();
+    let vals: [u64] = m.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id { return Option.Some(keys[i].clone()) }
+    };
+    Option.None
+}
+
+/// Every path mapped to inode `id` in `m`, in insertion order.
+priv fn simfs_keys_of(m: Map<str, u64>, id: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    let keys: [str] = m.keys_view();
+    let vals: [u64] = m.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id { out.push(keys[i].clone()) }
+    };
+    out
+}
+
+/// Whether `p`'s normalized parent equals `dir`, without allocating for long paths.
+priv fn simfs_parent_is(p: str, dir: str) -> bool {
+    match std.path.parent_view(p) {
+        Option.Some(value) => if value.len == 0u64 { dir == "." } else { value == dir },
+        Option.None => dir == ".",
+    }
+}
+
+/// Whether directory `dir` holds `r.from` or any live alias of `r.id`, or lies inside a renamed directory tree.
+priv fn simfs_touches(fs: std.sim.SimFs, r: std.sim.SimRename, dir: str) -> bool {
+    if simfs_parent_is(r.from, dir) || simfs_under(dir, r.from) { return true };
+    let keys: [str] = fs.ino.keys_view();
+    let vals: [u64] = fs.ino.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == r.id && (simfs_parent_is(keys[i], dir) || (fs.live.dirs.contains(keys[i]) && simfs_under(dir, keys[i]))) {
+            return true
+        }
+    };
+    false
+}
+
+/// Renames directory `f` to `t` in the live tier, every name under it keeping its inode; the
+/// move is `pending` so a crash lands the whole tree or none of it.
+priv fn simfs_rename_dir(mut fs: std.sim.SimFs, f: str, t: str, raw_from: str, raw_to: str) -> () fails { std.sys.IoError } {
+    if std.path.is_root(f) || std.path.is_root(t) { fail std.sys.io(std.sys.IoKind.Invalid, raw_from) };
+    if !fs.live.dirs.contains(f) { fail std.sys.io(std.sys.IoKind.NotFound, raw_from) };
+    if f == t { return };
+    if simfs_under(t, f) { fail std.sys.io(std.sys.IoKind.Invalid, raw_to) };
+    let tp: str = simfs_parent(t);
+    if fs.live.files.contains(tp) || fs.live.links.contains(tp) { fail std.sys.io(std.sys.IoKind.NotDir, raw_to) };
+    if !fs.live.dirs.contains(tp) { fail std.sys.io(std.sys.IoKind.NotFound, raw_to) };
+    if fs.live.files.contains(t) || fs.live.links.contains(t) { fail std.sys.io(std.sys.IoKind.NotDir, raw_to) };
+    if fs.live.dirs.contains(t) {
+        if !memtree_dir_empty(fs.live, t) { fail std.sys.io(std.sys.IoKind.NotEmpty, raw_to) };
+        let _ = fs.live.dirs.shift_remove(t);
+        let _ = fs.ino.shift_remove(t);
+    };
+    let id: u64 = simfs_bind(mut fs, f);
+    let dirs: Vec<str> = [k.clone() for k in fs.live.dirs.items_view() if simfs_under(k, f)]
+    let files: Vec<str> = [k.clone() for k in fs.live.files.keys_view() if simfs_under(k, f)]
+    let links: Vec<str> = [k.clone() for k in fs.live.links.keys_view() if simfs_under(k, f)]
+    let batch_ino: bool = dirs.len() + files.len() + links.len() >= 4u64 && !fs.ino.is_empty();
+    if batch_ino {
+        let ino_moved: Vec<(str, u64)> = [];
+        for k in dirs { if fs.ino.get_cloned(k) is Option.Some(iid) { ino_moved.push((std.sim.mem_tree_moved(k, f, t), iid)) } };
+        for k in files { if fs.ino.get_cloned(k) is Option.Some(iid) { ino_moved.push((std.sim.mem_tree_moved(k, f, t), iid)) } };
+        for k in links { if fs.ino.get_cloned(k) is Option.Some(iid) { ino_moved.push((std.sim.mem_tree_moved(k, f, t), iid)) } };
+        if !ino_moved.is_empty() {
+            fs.ino.retain(|k, _v| !(simfs_under(k, f) && (fs.live.dirs.contains(k) || fs.live.files.contains(k) || fs.live.links.contains(k))));
+            ino_moved.reverse();
+            loop {
+                let pair: (str, u64) = try { ino_moved.pop()? } catch { std.NotFound {} => break };
+                let _ = fs.ino.insert(pair.0, pair.1)
+            }
+        }
+    };
+    if dirs.len() >= 4u64 {
+        fs.live.dirs.retain(|k| !simfs_under(k, f));
+        for k in dirs { let _ = fs.live.dirs.insert(std.sim.mem_tree_moved(k, f, t)) }
+    } else {
+        for k in dirs {
+            let np: str = std.sim.mem_tree_moved(k, f, t);
+            let _ = fs.live.dirs.shift_remove(k);
+            if !batch_ino { simfs_move_ino(mut fs, k, np) };
+            let _ = fs.live.dirs.insert(move np)
+        }
+    };
+    if files.len() >= 4u64 {
+        simfs_move_map_under(mut fs.live.files, f, t, true, files.len())
+    } else {
+        for k in files {
+            let np: str = std.sim.mem_tree_moved(k, f, t);
+            let removed: Option<Vec<u8>> = fs.live.files.shift_remove(k);
+            if !batch_ino { simfs_move_ino(mut fs, k, np) };
+            if removed is Option.Some(bytes) { let _ = fs.live.files.insert(move np, move bytes) }
+        }
+    };
+    if links.len() >= 4u64 {
+        simfs_move_map_under(mut fs.live.links, f, t, true, links.len())
+    } else {
+        for k in links {
+            let np: str = std.sim.mem_tree_moved(k, f, t);
+            let removed: Option<str> = fs.live.links.shift_remove(k);
+            if !batch_ino { simfs_move_ino(mut fs, k, np) };
+            if removed is Option.Some(target) { let _ = fs.live.links.insert(move np, move target) }
+        }
+    };
+    if fs.same_parent_origins.len() > 0u64 {
+        let origins: Vec<std.sim.SimOrigin> = std.mem.take(mut fs.same_parent_origins);
+        for i in 0u64..origins.len() {
+            let o: std.sim.SimOrigin = std.mem.replace(mut origins[i], std.sim.SimOrigin { from: "", cur: "", id: 0u64 });
+            if !simfs_under(o.cur, t) {
+                if simfs_under(o.cur, f) { o.cur = std.sim.mem_tree_moved(o.cur, f, t) };
+                fs.same_parent_origins.push(o)
+            }
+        }
+    };
+    let seq: u64 = simfs_next_seq(mut fs);
+    fs.pending.push(std.sim.SimRename { from: f.clone(), id, seq })
+}
+
+priv fn simfs_move_map_under<V: std.Storable>(mut m: Map<str, V>, from: str, to: str, include_eq: bool, count: u64) {
+    let old: Map<str, V> = Map.with_capacity(m.len());
+    std.mem.swap(mut m, mut old);
+    let moved: Vec<(str, V)> = Vec.with_capacity(count);
+    let entries: Vec<(str, V)> = (move old).into_entries();
+    entries.reverse();
+    loop {
+        let (k, v): (str, V) = try { entries.pop()? } catch { std.NotFound {} => break };
+        let hit: bool = if include_eq { simfs_under(k, from) } else { std.sim.mem_tree_under(k, from) };
+        if hit {
+            let np: str = std.sim.mem_tree_moved(k, from, to);
+            moved.push((move np, move v))
+        } else {
+            let _ = m.insert(move k, move v)
+        }
+    };
+    moved.reverse();
+    loop {
+        let (np, v): (str, V) = try { moved.pop()? } catch { std.NotFound {} => break };
+        let _ = m.insert(move np, move v)
+    }
+}
+
+/// `from`'s id, if it had one, now reached by `to`.
+priv fn simfs_move_ino(mut fs: std.sim.SimFs, from: str, to: str) {
+    if fs.ino.shift_remove(from) is Option.Some(id) { let _ = fs.ino.insert(to.clone(), id) }
+}
+
+/// Removes `from` and everything under it from the disk tier: a rename that never landed keeps
+/// the old tree, so no half of both may survive.
+priv fn simfs_land_drop(mut fs: std.sim.SimFs, from: str) {
+    if !fs.disk_ino.is_empty() {
+        fs.disk_ino.retain(|k, _v| !simfs_under(k, from) || !fs.disk.files.contains(k));
+    };
+    if !fs.disk.files.is_empty() { fs.disk.files.retain(|k, _v| !simfs_under(k, from)) };
+    if !fs.disk.dirs.is_empty() { fs.disk.dirs.retain(|k| std.path.is_root(k) || !simfs_under(k, from)) };
+    if !fs.disk_dir_ino.is_empty() { fs.disk_dir_ino.retain(|k, _v| fs.disk.dirs.contains(k)) };
+    if !fs.disk_link_ino.is_empty() {
+        fs.disk_link_ino.retain(|k, _v| !simfs_under(k, from) || !fs.disk.links.contains(k));
+    };
+    if !fs.disk.links.is_empty() { fs.disk.links.retain(|k, _v| !simfs_under(k, from)) }
+}
+
+/// Whether `k` is `dir` or a name below it.
+priv fn simfs_under(k: str, dir: str) -> bool {
+    k == dir || (dir.len > 0 && std.sim.mem_tree_under(k, dir))
+}
+
+priv fn simfs_read_some(mut fs: std.sim.SimFs, fd: i32, cap: u64) -> std.sim.SimOut fails { std.sys.IoError } {
+    let d: std.sim.SimFd = simfs_reader(fs, fd)?;
+    simfs_eintr(mut fs, d.path)?;
+    simfs_read_fault(mut fs, d.path)?;
+    let got: Vec<u8> = simfs_slice(fs, d.id, d.pos, cap)?;
+    d.pos = d.pos + got.len();
+    simfs_set(mut fs, simfs_slot(fd), Option.Some(d));
+    std.sim.SimOut.Bytes { bytes: got }
+}
+
+/// Up to `len` bytes of inode `id` from offset `at`.
+priv fn simfs_slice(fs: std.sim.SimFs, id: u64, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } {
+    match fs.files_by_id.get_view(id) {
+        Option.Some(all) => {
+            let from: u64 = if at > all.len() { all.len() } else { at };
+            let to: u64 = if len > all.len() - from { all.len() } else { from + len };
+            all.slice(from, to)
+        },
+        Option.None => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+/// `MemTree`'s stat with the name's id as its inode, so two descriptors on one file agree and two
+/// names never share inode `0`: a stat binds a name that has none yet.
+priv fn simfs_stat(mut fs: std.sim.SimFs, path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    let (st, key): (std.sys.Stat, str) = std.sim.mem_tree_stat_key(fs.live, path)?;
+    let id: u64 = simfs_bind(mut fs, key);
+    std.sys.Stat { kind: st.kind, len: st.len, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, id), inode: id, nlink: std.sim.mem_tree_nlink(fs.ino, id) }
+}
+
+/// Canonical byte length of bound inode `id` (`files_by_id` when present, else `fallback`).
+priv fn simfs_ino_len(fs: std.sim.SimFs, id: u64, fallback: u64) -> u64 {
+    match fs.files_by_id.get_view(id) {
+        Option.Some(value) => value.len(),
+        Option.None => fallback,
+    }
+}
+
+/// Whether any live path other than `skip` or any open descriptor still references inode `id`.
+priv fn simfs_inode_pinned(fs: std.sim.SimFs, id: u64, skip: str) -> bool {
+    let keys: [str] = fs.ino.keys_view();
+    let vals: [u64] = fs.ino.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id && keys[i] != skip { return true }
+    };
+    for i in 0u64..fs.fds.len() {
+        if fs.fds[i] is Option.Some(d) {
+            if d.id == id { return true }
+        }
+    };
+    false
+}
+
+/// The bytes an atomic replacement of `path` releases (`0` when absent, non-file, or its inode is
+/// still held by another live link or an open descriptor).
+priv fn simfs_kept(fs: std.sim.SimFs, path: str) -> u64 fails { std.sys.IoError } {
+    let p: str = std.sim.mem_tree_norm(path)?;
+    let fallback: u64 = match fs.live.files.get_view(p) {
+        Option.Some(value) => value.len(),
+        Option.None => return 0u64,
+    };
+    match fs.ino.get_view(p) {
+        Option.Some(id) => if simfs_inode_pinned(fs, id, p) { 0u64 } else { simfs_ino_len(fs, id, fallback) },
+        Option.None => fallback,
+    }
+}
+
+priv const SIMFS_SECTOR: u64 = 512u64;
+priv const SIMFS_MIX: u64 = 11400714819323198485u64;
+
+priv fn simfs_eintr(mut fs: std.sim.SimFs, path: str) fails { std.sys.IoError } {
+    if fs.faults.eintr_mask == 0u64 { return };
+    let bit: u64 = fs.eintr_ops;
+    fs.eintr_ops = fs.eintr_ops + 1u64;
+    if bit < 64u64 && ((fs.faults.eintr_mask >> bit) & 1u64) != 0u64 {
+        fail std.sys.io_of(std.os.EINTR, path)
+    }
+}
+
+priv fn simfs_at_eio(mut count: u64, at: u64, path: str) fails { std.sys.IoError } {
+    count = count + 1u64;
+    if at != 0u64 && count == at { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path) }
+}
+priv fn simfs_read_fault(mut fs: std.sim.SimFs, path: str) fails { std.sys.IoError } { simfs_at_eio(mut fs.read_ops, fs.faults.read_eio_at, path)? }
+priv fn simfs_meta_fault(mut fs: std.sim.SimFs, path: str) fails { std.sys.IoError } { simfs_at_eio(mut fs.meta_ops, fs.faults.meta_eio_at, path)? }
+
+priv fn simfs_patch_bytes(mut cur: Vec<u8>, at: u64, chunk: [u8]) {
+    let old_len: u64 = cur.len();
+    if at > old_len {
+        cur.reserve_u8((at - old_len) + chunk.len);
+        cur.resize_u8(at, 0u8);
+        if chunk.len > 0u64 { cur.push_bytes(chunk) };
+        return
+    };
+    let overlap: u64 = simfs_min(old_len - at, chunk.len);
+    if overlap > 0u64 { cur.copy_from_slice(at, chunk, 0u64, overlap) };
+    if overlap < chunk.len {
+        cur.push_bytes(chunk[overlap..])
+    }
+}
+
+priv fn simfs_resize_bytes(mut cur: Vec<u8>, len: u64) {
+    if len <= cur.len() {
+        cur.truncate(len)
+    } else {
+        cur.resize_u8(len, 0u8)
+    }
+}
+
+priv fn simfs_reconcile_live(mut fs: std.sim.SimFs, id: u64) -> bool {
+    let changed: bool = match fs.files_by_id.get_view(id) {
+        Option.Some(full) => {
+            let differ: bool = simfs_aliases_differ(fs.live.files, fs.ino, id, full.view_of());
+            if differ {
+                simfs_store_aliases_view(mut fs.live.files, fs.ino, id, full.view_of())
+            };
+            differ
+        },
+        Option.None => false,
+    };
+    let _ = fs.diverged_inodes.remove(id);
+    changed
+}
+
+/// Dirty delta produced by writing `take` bytes at `at` over a file of length `old_len`.
+priv fn simfs_dirty_write(old_len: u64, at: u64, take: u64) -> std.sim.SimSyncDirty {
+    if take == 0 && at <= old_len { return .Clean }
+    let end = at + take
+    if end > old_len { .From { lo: simfs_min(at, old_len) } }
+    else { .Range { lo: at, hi: end } }
+}
+
+/// Dirty delta produced by resizing a file from `old_len` to `new_len`.
+priv fn simfs_dirty_truncate(old_len: u64, new_len: u64) -> std.sim.SimSyncDirty {
+    if new_len == old_len { .Clean } else { .From { lo: simfs_min(old_len, new_len) } }
+}
+
+/// Merges two dirty deltas for one inode into a sound enclosing span.
+priv fn simfs_dirty_merge(
+    cur: std.sim.SimSyncDirty,
+    delta: std.sim.SimSyncDirty,
+) -> std.sim.SimSyncDirty {
+    match (cur, delta) {
+        (.Clean, d) => d,
+        (d, .Clean) => d,
+        (.From { lo: a }, .From { lo: b }) => .From { lo: simfs_min(a, b) },
+        (.From { lo: a }, .Range { lo: b, .. }) => .From { lo: simfs_min(a, b) },
+        (.Range { lo: a, .. }, .From { lo: b }) => .From { lo: simfs_min(a, b) },
+        (.Range { lo: a, hi: ha }, .Range { lo: b, hi: hb }) => {
+            let hi = if ha > hb { ha } else { hb }
+            .Range { lo: simfs_min(a, b), hi }
+        },
+    }
+}
+
+/// Widens `id`'s tracked dirty span when it already has a verified sync baseline.
+priv fn std.sim.simfs_mark_dirty(mut fs: std.sim.SimFs, id: u64, delta: std.sim.SimSyncDirty) {
+    if delta is .Clean || fs.dirty_sync.is_empty() { return }
+    if fs.dirty_sync.index_of_opt(id) is .Some(idx) {
+        fs.dirty_sync.with_value_mut(idx, { mut slot =>
+            slot = simfs_dirty_merge(slot, delta)
+        })
+    }
+}
+
+/// Replaces `dst` bytes with `src`, reusing its allocation when possible.
+priv fn simfs_replace_bytes(mut dst: Vec<u8>, src: [u8]) {
+    dst.clear()
+    dst.push_bytes(src)
+}
+
+/// Patches `dst` in place to match `src` using a verified dirty span, falling back to full
+/// replacement if `dst`'s length disagrees with the baseline (for example after a direct edit).
+priv fn simfs_apply_dirty(mut dst: Vec<u8>, src: [u8], span: std.sim.SimSyncDirty) {
+    match span {
+        .Clean => (),
+        .Range { lo, hi } => {
+            if dst.len() != src.len() || hi > src.len() { simfs_replace_bytes(mut dst, src) }
+            else { dst.copy_from_slice(lo, src, lo, hi - lo) }
+        },
+        .From { lo } => {
+            if lo > dst.len() || lo > src.len() {
+                simfs_replace_bytes(mut dst, src)
+            } else {
+                let n = src.len()
+                if n < dst.len() { dst.truncate(n) }
+                if lo < n { simfs_patch_bytes(mut dst, lo, src[lo..]) }
+            }
+        },
+    }
+}
+
+priv fn simfs_short_write(mut fs: std.sim.SimFs, id: u64, at: u64, bytes: Vec<u8>, cur_len: u64, mut mutated: bool) -> bool {
+    fs.write_ops = fs.write_ops + 1u64;
+    let short: bool = bytes.len() > 0u64 && fs.faults.short_write_at != 0u64 && fs.write_ops == fs.faults.short_write_at;
+    let take: u64 = if short { bytes.len() / 2u64 } else { bytes.len() };
+    let chunk: [u8] = bytes.view_of()[0u64..take];
+    if fs.files_by_id.index_of_opt(id) is .Some(idx) {
+        let old_len = cur_len
+        fs.files_by_id.with_value_mut(idx, { mut cur =>
+            old_len = cur.len()
+            simfs_patch_bytes(mut cur, at, chunk)
+        })
+        std.sim.simfs_mark_dirty(mut fs, id, simfs_dirty_write(old_len, at, take))
+    } else {
+        let fresh: Vec<u8> = Vec.new();
+        simfs_patch_bytes(mut fresh, at, chunk);
+        fs.files_by_id.insert(id, move fresh)
+        std.sim.simfs_forget_dirty(mut fs, id)
+    };
+    let reconciled_changed: bool = if fs.diverged_inodes.contains(id) {
+        simfs_reconcile_live(mut fs, id)
+    } else {
+        let keys: [str] = fs.ino.keys_view();
+        let vals: [u64] = fs.ino.values_view();
+        for i in 0u64..keys.len {
+            if vals[i] == id {
+                if fs.live.files.index_of_str_opt(keys[i]) is Option.Some(aidx) {
+                    fs.live.files.with_value_mut(aidx, |mut b: Vec<u8>| { simfs_patch_bytes(mut b, at, chunk) })
+                }
+            }
+        };
+        false
+    };
+    if take > 0u64 || at > cur_len || reconciled_changed { mutated = true };
+    short
+}
+
+priv fn simfs_truncate_inode(mut fs: std.sim.SimFs, id: u64, len: u64) {
+    if fs.files_by_id.index_of_opt(id) is .Some(idx) {
+        let old_len: u64 = 0
+        fs.files_by_id.with_value_mut(idx, { mut cur =>
+            old_len = cur.len()
+            simfs_resize_bytes(mut cur, len)
+        })
+        std.sim.simfs_mark_dirty(mut fs, id, simfs_dirty_truncate(old_len, len))
+    } else {
+        let fresh: Vec<u8> = Vec.new();
+        simfs_resize_bytes(mut fresh, len);
+        fs.files_by_id.insert(id, move fresh)
+        std.sim.simfs_forget_dirty(mut fs, id)
+    };
+    if fs.diverged_inodes.contains(id) {
+        let _ = simfs_reconcile_live(mut fs, id)
+    } else {
+        let keys: [str] = fs.ino.keys_view();
+        let vals: [u64] = fs.ino.values_view();
+        for i in 0u64..keys.len {
+            if vals[i] == id {
+                if fs.live.files.index_of_str_opt(keys[i]) is Option.Some(aidx) {
+                    fs.live.files.with_value_mut(aidx, |mut b: Vec<u8>| { simfs_resize_bytes(mut b, len) })
+                }
+            }
+        }
+    }
+}
+
+priv fn simfs_clone_memfs(m: std.sim.MemTree) -> std.sim.MemTree {
+    std.sim.MemTree { files: m.files.clone(), dirs: m.dirs.clone(), links: m.links.clone() }
+}
+
+priv fn simfs_next_seq(mut fs: std.sim.SimFs) -> u64 {
+    let s: u64 = if fs.next_seq == 0u64 { 1u64 } else { fs.next_seq };
+    fs.next_seq = if s == 0xffff_ffff_ffff_ffffu64 { 1u64 } else { s + 1u64 };
+    s
+}
+
+priv fn simfs_ino_eq(m: Map<str, u64>, p: str, id: u64) -> bool {
+    match m.get_view(p) {
+        Option.Some(v) => v == id,
+        Option.None => false,
+    }
+}
+
+priv fn simfs_path_on_disk_id(fs: std.sim.SimFs, p: str, id: u64, is_link: bool) -> bool {
+    if is_link {
+        fs.disk.links.contains(p) && simfs_ino_eq(fs.disk_link_ino, p, id)
+    } else {
+        fs.disk.files.contains(p) && simfs_ino_eq(fs.disk_ino, p, id)
+    }
+}
+
+priv fn simfs_path_may_be_durable_id(fs: std.sim.SimFs, p: str, id: u64, is_link: bool) -> bool {
+    if simfs_path_on_disk_id(fs, p, id, is_link) { return true };
+    for i in 0u64..fs.barriers.len() {
+        let present: bool = if is_link {
+            fs.barriers[i].live.links.contains(p)
+        } else {
+            fs.barriers[i].live.files.contains(p)
+        };
+        if present && simfs_ino_eq(fs.barriers[i].ino, p, id) {
+            return true
+        }
+    };
+    false
+}
+
+priv fn simfs_rename_active(fs: std.sim.SimFs, r: std.sim.SimRename) -> bool {
+    !r.from_origin || simfs_path_on_disk_id(fs, r.from, r.id, r.is_link)
+}
+
+priv fn simfs_disk_matches_other_live(fs: std.sim.SimFs, p: str, id: u64) -> bool {
+    if fs.disk.files.contains(p) && fs.live.files.contains(p) {
+        match fs.disk_ino.get_view(p) {
+            Option.Some(did) => {
+                let d: u64 = did.to_owned();
+                d != id && simfs_ino_eq(fs.ino, p, d)
+            },
+            Option.None => false,
+        }
+    } else if fs.disk.links.contains(p) && fs.live.links.contains(p) {
+        match fs.disk_link_ino.get_view(p) {
+            Option.Some(did) => {
+                let d: u64 = did.to_owned();
+                d != id && simfs_ino_eq(fs.ino, p, d)
+            },
+            Option.None => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn simfs_drop_origin_at(mut fs: std.sim.SimFs, p: str) {
+    if fs.same_parent_origins.len() == 0u64 { return };
+    fs.same_parent_origins = [o.clone() for o in fs.same_parent_origins if o.cur != p]
+}
+
+priv fn simfs_flush_same_parent_origin(mut fs: std.sim.SimFs, cur_from: str, id: u64, is_link: bool) {
+    if fs.same_parent_origins.len() == 0u64 { return };
+    let origins: Vec<std.sim.SimOrigin> = std.mem.take(mut fs.same_parent_origins);
+    for i in 0u64..origins.len() {
+        let entry: std.sim.SimOrigin = std.mem.replace(mut origins[i], std.sim.SimOrigin { from: "", cur: "", id: 0u64 });
+        if entry.cur == cur_from && entry.id == id {
+            if entry.from != cur_from {
+                fs.pending.push(std.sim.SimRename {
+                    from: entry.from,
+                    id: entry.id,
+                    seq: entry.seq,
+                    from_origin: true,
+                    is_link,
+                })
+            }
+        } else {
+            fs.same_parent_origins.push(entry)
+        }
+    }
+}
+
+priv fn simfs_has_origin(xs: Vec<std.sim.SimOrigin>, target: std.sim.SimOrigin) -> bool {
+    for o in xs {
+        if target.seq != 0u64 || o.seq != 0u64 {
+            if o.seq == target.seq { return true }
+        } else if o.id == target.id && o.from == target.from {
+            return true
+        }
+    };
+    false
+}
+
+priv fn simfs_origin_in_renames(xs: Vec<std.sim.SimOrigin>, target: std.sim.SimRename) -> bool {
+    for o in xs {
+        if target.seq != 0u64 || o.seq != 0u64 {
+            if o.seq == target.seq { return true }
+        } else if o.id == target.id && o.from == target.from {
+            return true
+        }
+    };
+    false
+}
+
+priv fn simfs_clone_barrier(b: std.sim.SimBarrier) -> std.sim.SimBarrier {
+    std.sim.SimBarrier {
+        epoch: b.epoch,
+        live: simfs_clone_memfs(b.live),
+        ino: b.ino.clone(),
+        pending: b.pending.clone(),
+        pending_exchanges: b.pending_exchanges.clone(),
+        same_parent_origins: b.same_parent_origins.clone(),
+        next_seq: b.next_seq,
+        dir: b.dir.clone(),
+        id: b.id,
+        bytes: b.bytes.clone(),
+        mtime_by_id: if b.mtime_by_id.is_empty() { Map.new<u64, i64>() } else { b.mtime_by_id.clone() },
+        dir_mtime: b.dir_mtime,
+        mtime: b.mtime,
+    }
+}
+
+priv fn simfs_has_rename(rs: Vec<std.sim.SimRename>, target: std.sim.SimRename) -> bool {
+    for r in rs {
+        if target.seq != 0u64 || r.seq != 0u64 {
+            if r.seq == target.seq { return true }
+        } else if r.id == target.id && r.from == target.from {
+            return true
+        }
+    };
+    false
+}
+
+priv fn simfs_has_exchange(exs: Vec<std.sim.SimExchange>, target: std.sim.SimExchange) -> bool {
+    for e in exs {
+        if target.seq != 0u64 || e.seq != 0u64 {
+            if e.seq == target.seq { return true }
+        } else if e.id_a == target.id_a && e.id_b == target.id_b && e.dir_a == target.dir_a && e.dir_b == target.dir_b {
+            return true
+        }
+    };
+    false
+}
+
+priv fn simfs_apply_barrier(mut fs: std.sim.SimFs, b: std.sim.SimBarrier) {
+    if b.dir.len > 0u64 {
+        let saved_live: std.sim.MemTree = simfs_clone_memfs(fs.live);
+        let saved_ino: Map<str, u64> = fs.ino.clone();
+        let saved_pending: Vec<std.sim.SimRename> = fs.pending.clone();
+        let saved_ex: Vec<std.sim.SimExchange> = fs.pending_exchanges.clone();
+        let saved_origins: Vec<std.sim.SimOrigin> = fs.same_parent_origins.clone();
+        let saved_next_seq: u64 = fs.next_seq;
+        let saved_mtime: Map<u64, i64> = std.mem.take(mut fs.mtime_by_id);
+        let active: Vec<std.sim.SimRename> = [r.clone() for r in b.pending if simfs_has_rename(saved_pending, r)];
+        let active_ex: Vec<std.sim.SimExchange> = [e.clone() for e in b.pending_exchanges if simfs_has_exchange(saved_ex, e)];
+        let active_origins: Vec<std.sim.SimOrigin> = [o.clone() for o in b.same_parent_origins if simfs_path_on_disk_id(fs, o.from, o.id, b.live.links.contains(o.cur))];
+        fs.live = simfs_clone_memfs(b.live);
+        fs.ino = b.ino.clone();
+        fs.pending = active.clone();
+        fs.pending_exchanges = active_ex.clone();
+        fs.same_parent_origins = active_origins.clone();
+        fs.mtime_by_id = if b.mtime_by_id.is_empty() { Map.new<u64, i64>() } else { b.mtime_by_id.clone() };
+        simfs_sync_dir(mut fs, b.dir);
+        if b.dir_mtime is Option.Some(ns) && fs.disk.dirs.contains(b.dir) {
+            if b.ino.get_view(b.dir) is Option.Some(did) {
+                let id: u64 = did.to_owned();
+                simfs_land_dir_id(mut fs, b.dir, id);
+                simfs_apply_disk_mtime(mut fs, id, Option.Some(ns))
+            }
+        };
+        let still: Vec<std.sim.SimRename> = fs.pending.clone();
+        let still_ex: Vec<std.sim.SimExchange> = fs.pending_exchanges.clone();
+        let still_origins: Vec<std.sim.SimOrigin> = fs.same_parent_origins.clone();
+        fs.live = saved_live;
+        fs.ino = saved_ino;
+        fs.next_seq = saved_next_seq;
+        fs.mtime_by_id = saved_mtime;
+        fs.pending = [r.clone() for r in saved_pending if (!simfs_has_rename(active, r) || simfs_has_rename(still, r)) && (!simfs_origin_in_renames(active_origins, r) || simfs_origin_in_renames(still_origins, r))];
+        fs.pending_exchanges = [e.clone() for e in saved_ex if !simfs_has_exchange(active_ex, e) || simfs_has_exchange(still_ex, e)];
+        fs.same_parent_origins = [o.clone() for o in saved_origins if !simfs_has_origin(active_origins, o) || simfs_has_origin(still_origins, o)]
+    } else if b.id != 0u64 {
+        fs.synced.insert(b.id, b.bytes.clone());
+        simfs_store_aliases(mut fs.disk.files, fs.disk_ino, b.id, b.bytes);
+        std.sim.simfs_forget_dirty(mut fs, b.id)
+        simfs_apply_disk_mtime(mut fs, b.id, b.mtime)
+    }
+}
+
+priv fn simfs_drain_barriers(mut fs: std.sim.SimFs) {
+    if fs.barriers.len() == 0u64 { return };
+    let bars: Vec<std.sim.SimBarrier> = std.mem.take(mut fs.barriers);
+    for b in bars { simfs_apply_barrier(mut fs, b) };
+    simfs_prune(mut fs)
+}
+
+priv fn simfs_revert_barrier(b: std.sim.SimBarrier, id: u64, kept: Vec<u8>) -> std.sim.SimBarrier {
+    let nb: std.sim.SimBarrier = simfs_clone_barrier(b);
+    simfs_store_aliases(mut nb.live.files, nb.ino, id, kept);
+    nb
+}
+
+priv fn simfs_aliases_differ(files: Map<str, Vec<u8>>, ino: Map<str, u64>, id: u64, bytes: [u8]) -> bool {
+    let keys: [str] = ino.keys_view();
+    let vals: [u64] = ino.values_view();
+    for i in 0u64..keys.len {
+        if vals[i] == id {
+            if files.get_view_str(keys[i]) is Option.Some(cur) {
+                if !std.bytes.eq(cur.view_of(), bytes) { return true }
+            }
+        }
+    };
+    false
+}
+
+priv fn simfs_drop_ordered_for(mut fs: std.sim.SimFs, id: u64, kept: Vec<u8>) -> bool {
+    if fs.barriers.len() == 0u64 { return false };
+    let changed: bool = false;
+    let next: Vec<std.sim.SimBarrier> = Vec.new<std.sim.SimBarrier>();
+    for i in 0u64..fs.barriers.len() {
+        if fs.barriers[i].dir.len == 0u64 && fs.barriers[i].id == id {
+            changed = true;
+            continue
+        };
+        if !changed && simfs_aliases_differ(fs.barriers[i].live.files, fs.barriers[i].ino, id, kept.view_of()) {
+            changed = true
+        };
+        next.push(simfs_revert_barrier(fs.barriers[i], id, kept))
+    };
+    fs.barriers = next;
+    changed
+}
+
+priv fn simfs_select_barrier(mut fs: std.sim.SimFs, keep: u64) {
+    let bars: Vec<std.sim.SimBarrier> = std.mem.take(mut fs.barriers);
+    if keep < bars.len() {
+        fs.live = std.mem.replace(mut bars[keep].live, std.sim.MemTree {
+            files: Map.new<str, Vec<u8>>(),
+            dirs: Set.new<str>(),
+            links: Map.new<str, str>(),
+        });
+        fs.ino = std.mem.take(mut bars[keep].ino);
+        fs.pending = std.mem.take(mut bars[keep].pending);
+        fs.pending_exchanges = std.mem.take(mut bars[keep].pending_exchanges);
+        fs.same_parent_origins = std.mem.take(mut bars[keep].same_parent_origins);
+        let floor_seq: u64 = if bars[keep].next_seq > fs.next_seq { bars[keep].next_seq } else { fs.next_seq };
+        for r in fs.pending {
+            if r.seq >= floor_seq && r.seq < 0xffff_ffff_ffff_ffffu64 { floor_seq = r.seq + 1u64 }
+        };
+        for e in fs.pending_exchanges {
+            if e.seq >= floor_seq && e.seq < 0xffff_ffff_ffff_ffffu64 { floor_seq = e.seq + 1u64 }
+        };
+        for o in fs.same_parent_origins {
+            if o.seq >= floor_seq && o.seq < 0xffff_ffff_ffff_ffffu64 { floor_seq = o.seq + 1u64 }
+        };
+        fs.next_seq = if floor_seq == 0u64 { 1u64 } else { floor_seq }
+    };
+    for i in 0u64..keep { simfs_apply_barrier(mut fs, bars[i]) }
+}
+
+priv fn simfs_sync(mut fs: std.sim.SimFs, fd: i32, mode: std.os.SyncMode, mut mutated: bool) fails { std.sys.IoError } {
+    let d: std.sim.SimFd = simfs_fd(fs, fd)?;
+    let held: u64 = if !d.dir && simfs_key_of(fs.ino, d.id).is_some() { simfs_bytes_len(fs, d.id)? } else { 0u64 };
+    simfs_eintr(mut fs, d.path)?;
+    simfs_edge(mut fs)?;
+    if fs.faults.drop_dirty_on_sync_eio && !d.dir {
+        let err: Option<std.sys.IoError> = try {
+            simfs_fault(mut fs, d.path, held, 0u64)?;
+            Option.None
+        } catch { e => Option.Some(e) };
+        if err is Option.Some(e) {
+            let kept: Vec<u8> = fs.synced.get_cloned(d.id) ?? Vec.new();
+            let files_changed: bool = match fs.files_by_id.get_view(d.id) {
+                Option.Some(cur) => !std.bytes.eq(cur.view_of(), kept.view_of()),
+                Option.None => true,
+            };
+            let live_changed: bool = files_changed
+                || (fs.diverged_inodes.contains(d.id) && simfs_aliases_differ(fs.live.files, fs.ino, d.id, kept.view_of()));
+            simfs_store(mut fs, d.id, move kept.clone());
+            let barriers_changed: bool = simfs_drop_ordered_for(mut fs, d.id, kept);
+            if live_changed || barriers_changed {
+                mutated = true;
+                simfs_edge_done(mut fs)?
+            };
+            fail e
+        }
+    } else {
+        simfs_fault(mut fs, d.path, held, 0u64)?;
+    };
+    if fs.faults.ordered_volatile && (mode is std.os.SyncMode.Ordered) {
+        fs.ordered_epoch = fs.ordered_epoch + 1u64;
+        let dir_live: Option<str> = if d.dir { simfs_key_of(fs.ino, d.id) } else { Option.None };
+        let dir: str = match dir_live {
+            Option.Some(cur) => cur.clone(),
+            Option.None => if d.dir { d.path.clone() } else { "" },
+        };
+        let bytes: Vec<u8> = if d.dir { Vec.new() } else { simfs_bytes_of(fs, d.id)? };
+        if !d.dir && fs.diverged_inodes.contains(d.id) {
+            simfs_store_aliases(mut fs.live.files, fs.ino, d.id, bytes);
+            let _ = fs.diverged_inodes.remove(d.id)
+        };
+        for k in fs.live.links.keys_view() {
+            if !fs.ino.contains(k) { let _ = simfs_bind(mut fs, k) }
+        };
+        for k in fs.live.dirs.items_view() {
+            if !fs.ino.contains(k) { let _ = simfs_bind(mut fs, k) }
+        };
+        let b_mtime_by_id: Map<u64, i64> = if d.dir && !fs.mtime_by_id.is_empty() {
+            fs.mtime_by_id.clone()
+        } else {
+            Map.new<u64, i64>()
+        };
+        let b_dir_mtime: Option<i64> = if dir_live.is_some() {
+            Option.Some(if fs.mtime_by_id.is_empty() { 0i64 } else { fs.mtime_by_id.get_cloned(d.id) ?? 0i64 })
+        } else {
+            Option.None
+        };
+        let b_mtime: Option<i64> = if !d.dir && !fs.mtime_by_id.is_empty() {
+            fs.mtime_by_id.get_cloned(d.id)
+        } else {
+            Option.None
+        };
+        fs.barriers.push(std.sim.SimBarrier {
+            epoch: fs.ordered_epoch,
+            live: simfs_clone_memfs(fs.live),
+            ino: fs.ino.clone(),
+            pending: fs.pending.clone(),
+            pending_exchanges: fs.pending_exchanges.clone(),
+            same_parent_origins: fs.same_parent_origins.clone(),
+            next_seq: fs.next_seq,
+            dir,
+            id: if d.dir { 0u64 } else { d.id },
+            bytes,
+            mtime_by_id: b_mtime_by_id,
+            dir_mtime: b_dir_mtime,
+            mtime: b_mtime,
+        })
+    } else {
+        simfs_drain_barriers(mut fs);
+        if d.dir {
+            match simfs_key_of(fs.ino, d.id) {
+                Option.Some(cur) => {
+                    simfs_sync_dir(mut fs, cur);
+                    if fs.disk.dirs.contains(cur) {
+                        simfs_land_dir_id(mut fs, cur, d.id);
+                        simfs_sync_mtime(mut fs, d.id)
+                    }
+                },
+                Option.None => simfs_sync_dir(mut fs, d.path),
+            };
+            simfs_prune(mut fs)
+        } else {
+            std.sim.simfs_sync_file_stable(mut fs, d.id)?
+            simfs_sync_mtime(mut fs, d.id)
+        }
+    };
+    simfs_edge_done(mut fs)?
+}
+
+/// Flushes `files_by_id[id]` into `synced` and durable aliases in `disk.files`, patching only
+/// `dirty_sync[id]` in place when a verified baseline exists.
+priv fn std.sim.simfs_sync_file_stable(
+    mut fs: std.sim.SimFs,
+    id: u64,
+) fails { std.sys.IoError } {
+    let .Some(src_view) = fs.files_by_id.get_view(id) else {
+        fail std.sys.io(.Invalid, "")
+    }
+    let src = src_view.view_of()
+    let diverged = fs.diverged_inodes.contains(id)
+    if !diverged {
+        if fs.dirty_sync.index_of_opt(id) is .Some(didx) {
+            let span = fs.dirty_sync.values_view()[didx]
+            if fs.synced.index_of_opt(id) is .Some(sidx) {
+                if !(span is .Clean) {
+                    fs.synced.with_value_mut(sidx, { mut dst =>
+                        simfs_apply_dirty(mut dst, src, span)
+                    })
+                    let keys = fs.disk_ino.keys_view()
+                    let vals = fs.disk_ino.values_view()
+                    for i in 0..keys.len() {
+                        if vals[i] == id {
+                            if fs.disk.files.index_of_str_opt(keys[i]) is .Some(aidx) {
+                                fs.disk.files.with_value_mut(aidx, { mut dst =>
+                                    simfs_apply_dirty(mut dst, src, span)
+                                })
+                            }
+                        }
+                    }
+                    fs.dirty_sync.with_value_mut(didx, { mut slot => slot = .Clean })
+                }
+                return
+            }
+        }
+    }
+    if diverged {
+        simfs_store_aliases_view(mut fs.live.files, fs.ino, id, src)
+        let _ = fs.diverged_inodes.remove(id)
+    }
+    simfs_store_aliases_view(mut fs.disk.files, fs.disk_ino, id, src)
+    fs.synced.insert(id, std.slice.to_vec(src))
+    let _ = fs.dirty_sync.insert(id, .Clean)
+}
+
+priv fn simfs_dump(fs: std.sim.SimFs) -> std.sim.SimOut {
+    let keys: Vec<str> = [k.clone() for k in fs.disk.files.keys_view()];
+    keys.sort();
+    let files: Vec<(str, Vec<u8>)> = Vec.new();
+    for k in keys {
+        files.push((k.clone(), fs.disk.files.get_cloned(k) ?? Vec.new()))
+    };
+    std.sim.SimOut.Files { files }
+}
+
+/// Counts one write, sync or truncate and fails it when `fs.faults` says this one fails.
+/// `held` is what the file holds now, found by its inode so a rename cannot hide it: the budget
+/// already counts those bytes, so they come off before the compare and an overwrite near the cap is
+/// never charged twice for the bytes it replaces. `size` is the bytes it would hold once the op
+/// lands (`0` for a flush).
+priv fn simfs_fault(mut fs: std.sim.SimFs, path: str, held: u64, size: u64) fails { std.sys.IoError } {
+    fs.ops = fs.ops + 1;
+    if fs.ops == fs.faults.eio_at { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path) };
+    if fs.faults.space > 0 {
+        let used: u64 = 0u64;
+        let live_ids: Set<u64> = Set.with_capacity<u64>(fs.live.files.len());
+        let fkeys: [str] = fs.live.files.keys_view();
+        let fvals: [Vec<u8>] = fs.live.files.values_view();
+        for i in 0u64..fkeys.len {
+            let add: u64 = match fs.ino.get_view(fkeys[i]) {
+                Option.Some(id) => if live_ids.insert(id.to_owned()) { simfs_ino_len(fs, id, fvals[i].len()) } else { 0u64 },
+                Option.None => fvals[i].len(),
+            };
+            used = used + add
+        };
+        let bkeys: [u64] = fs.files_by_id.keys_view();
+        let bvals: [Vec<u8>] = fs.files_by_id.values_view();
+        for i in 0u64..bkeys.len {
+            if !live_ids.contains(bkeys[i]) {
+                used = used + bvals[i].len()
+            }
+        };
+        let base: u64 = if used >= held { used - held } else { 0u64 };
+        if size > fs.faults.space || base > fs.faults.space - size { fail std.sys.io(std.sys.IoKind.Other { code: std.os.ENOSPC }, path) }
+    }
+}
+
+priv fn simfs_parent(p: str) -> str {
+    let up: str = std.path.parent(p) ?? "";
+    if up.len == 0 { "." } else { up }
+}
+
+/// Drops the ids of live names a remove took away, and the bytes of every inode that neither a
+/// live name nor an open descriptor still reaches.
+priv fn simfs_prune(mut fs: std.sim.SimFs) {
+    fs.ino.retain(|k, _v| fs.live.files.contains(k) || fs.live.dirs.contains(k) || fs.live.links.contains(k));
+    let held: Set<u64> = Set.with_capacity<u64>(fs.ino.len() + fs.fds.len());
+    for id in fs.ino.values_view() { let _ = held.insert(id) };
+    if fs.same_parent_origins.len() > 0u64 {
+        fs.same_parent_origins = [o.clone() for o in fs.same_parent_origins if simfs_ino_eq(fs.ino, o.cur, o.id)]
+    };
+    let ino_held: u64 = held.len();
+    for i in 0..fs.fds.len() { if fs.fds[i] is Option.Some(d) { let _ = held.insert(d.id) } };
+    fs.has_unlinked_open = held.len() > ino_held;
+    if fs.barriers.len() > 0u64 {
+        for id in fs.disk_ino.values_view() { let _ = held.insert(id) };
+        for i in 0u64..fs.barriers.len() {
+            for id in fs.barriers[i].ino.values_view() { let _ = held.insert(id) };
+            if fs.barriers[i].id != 0u64 { let _ = held.insert(fs.barriers[i].id) }
+        }
+    };
+    fs.files_by_id.retain(|id, _v| held.contains(id));
+    fs.synced.retain(|id, _v| held.contains(id));
+    if !fs.diverged_inodes.is_empty() { fs.diverged_inodes.retain(|id| held.contains(id)) };
+    std.sim.simfs_retain_dirty(mut fs, held)
+    if !fs.mtime_by_id.is_empty() { fs.mtime_by_id.retain(|id, _v| held.contains(id)) };
+    if !fs.disk_dir_ino.is_empty() { fs.disk_dir_ino.retain(|k, _v| fs.disk.dirs.contains(k)) };
+    if !fs.disk_mtime.is_empty() {
+        let disk_held: Set<u64> = Set.with_capacity<u64>(fs.disk_ino.len() + fs.disk_link_ino.len() + fs.disk_dir_ino.len());
+        for id in fs.disk_ino.values_view() { let _ = disk_held.insert(id) };
+        for id in fs.disk_link_ino.values_view() { let _ = disk_held.insert(id) };
+        for id in fs.disk_dir_ino.values_view() { let _ = disk_held.insert(id) };
+        fs.disk_mtime.retain(|id, _v| held.contains(id) || disk_held.contains(id))
+    }
+}
+
+priv fn simfs_dirs_land(mut fs: std.sim.SimFs) {
+    if fs.pending.len() == 0u64 {
+        for d in fs.live.dirs.items_view() {
+            if fs.disk.dirs.insert(d.clone()) {
+                let id: u64 = simfs_bind(mut fs, d);
+                let _ = fs.disk_dir_ino.insert(d.clone(), id)
+            }
+        };
+        return
+    };
+    let targets: Vec<str> = Vec.with_capacity(fs.pending.len());
+    for r in fs.pending {
+        if simfs_key_of(fs.ino, r.id) is Option.Some(to) {
+            if fs.live.dirs.contains(to) { targets.push(to) }
+        }
+    };
+    for d in fs.live.dirs.items_view() {
+        let skip: bool = false;
+        for i in 0u64..targets.len() {
+            if simfs_under(d, targets[i]) { skip = true; break }
+        };
+        if !skip && fs.disk.dirs.insert(d.clone()) {
+            let id: u64 = simfs_bind(mut fs, d);
+            let _ = fs.disk_dir_ino.insert(d.clone(), id)
+        }
+    }
+}
+
+/// Lands directory `dir`'s names: each pending rename into or out of it (with every earlier move
+/// of the same inode, so it never lands under two names), each live file in it with its flushed
+/// bytes (empty when it never flushed), and each durable name gone from it goes.
+priv fn simfs_sync_dir(mut fs: std.sim.SimFs, dir: str) {
+    simfs_sync_dir_with(mut fs, dir, Option.None, SimMtimeMode.Sync)
+}
+
+priv fn simfs_add_sync_dir(mut dirs: Vec<str>, mut seen: Set<str>, dir: str, mut added: bool) {
+    if seen.insert(dir.clone()) {
+        dirs.push(dir.clone());
+        added = true
+    }
+}
+
+priv fn simfs_sync_dir_with(mut fs: std.sim.SimFs, dir: str, displaced_id: Option<u64>, mtime_mode: SimMtimeMode) {
+    let rs: Vec<std.sim.SimRename> = std.mem.take(mut fs.pending);
+    let exs: Vec<std.sim.SimExchange> = std.mem.take(mut fs.pending_exchanges);
+    let ids: Set<u64> = Set.new<u64>();
+    if displaced_id is Option.Some(did) {
+        for r in rs {
+            if simfs_rename_active(fs, r) && r.id == did { let _ = ids.insert(r.id); break }
+        };
+        for ex in exs {
+            if ex.id_a == did || ex.id_b == did { let _ = ids.insert(did); break }
+        }
+    };
+    let sync_dirs: Vec<str> = Vec.new();
+    let sync_dir_set: Set<str> = Set.new<str>();
+    let promoted_origins: Set<u64> = Set.new<u64>();
+    let _ = sync_dir_set.insert(dir.clone());
+    sync_dirs.push(dir.clone());
+    loop {
+        let added: bool = false;
+        let si: u64 = 0u64;
+        while si < sync_dirs.len() {
+            let sd: str = sync_dirs[si];
+            for r in rs {
+                if simfs_rename_active(fs, r) && !ids.contains(r.id) && simfs_touches(fs, r, sd) {
+                    let _ = ids.insert(r.id);
+                    added = true
+                }
+            };
+            // Any pending rename whose source lies under a disk subdir being removed by this sync
+            // (or under `sd` itself if `sd` was renamed/removed) must land atomically so
+            // `simfs_land_drop` never deletes a durable moved file.
+            if !std.path.is_root(sd) && fs.disk.dirs.contains(sd) && !fs.live.dirs.contains(sd) {
+                for r in rs {
+                    if simfs_rename_active(fs, r) && !ids.contains(r.id) && simfs_under(r.from, sd) {
+                        let _ = ids.insert(r.id);
+                        added = true
+                    }
+                }
+            };
+            for k in fs.disk.dirs.items_view() {
+                if simfs_parent(k) == sd && !std.path.is_root(k) && !fs.live.dirs.contains(k) {
+                    for r in rs {
+                        if simfs_rename_active(fs, r) && !ids.contains(r.id) && simfs_under(r.from, k) {
+                            let _ = ids.insert(r.id);
+                            added = true
+                        }
+                    }
+                }
+            };
+            si += 1u64
+        };
+        for ex in exs {
+            let hit: bool = sync_dir_set.contains(ex.dir_a) || sync_dir_set.contains(ex.dir_b)
+                || ids.contains(ex.id_a) || ids.contains(ex.id_b);
+            if !hit {
+                for r in rs {
+                    if simfs_rename_active(fs, r) && ids.contains(r.id)
+                        && (simfs_touches(fs, r, ex.dir_a) || simfs_touches(fs, r, ex.dir_b))
+                    {
+                        hit = true;
+                        break
+                    }
+                }
+            };
+            if hit {
+                if ids.insert(ex.id_a) { added = true };
+                if ids.insert(ex.id_b) { added = true };
+                simfs_add_sync_dir(mut sync_dirs, mut sync_dir_set, ex.dir_a, mut added);
+                simfs_add_sync_dir(mut sync_dirs, mut sync_dir_set, ex.dir_b, mut added);
+            }
+        };
+        for r in rs {
+            if simfs_rename_active(fs, r) && ids.contains(r.id) {
+                for other in rs {
+                    if simfs_rename_active(fs, other) && !ids.contains(other.id) {
+                        if simfs_under(other.from, r.from) {
+                            let _ = ids.insert(other.id);
+                            added = true
+                        } else {
+                            for oto in simfs_keys_of(fs.ino, other.id) {
+                                if simfs_under(oto, r.from) || (fs.live.dirs.contains(oto) && simfs_under(r.from, oto)) {
+                                    let _ = ids.insert(other.id);
+                                    added = true;
+                                    break
+                                }
+                            }
+                        }
+                    }
+                };
+                for to in simfs_keys_of(fs.ino, r.id) {
+                    let parent: str = simfs_parent(to);
+                    for anc in rs {
+                        if simfs_rename_active(fs, anc) && !ids.contains(anc.id) {
+                            if simfs_under(anc.from, to) || simfs_under(to, anc.from) {
+                                let _ = ids.insert(anc.id);
+                                added = true
+                            } else if simfs_key_of(fs.ino, anc.id) is Option.Some(ato) {
+                                if fs.live.dirs.contains(ato) && simfs_under(parent, ato) {
+                                    let _ = ids.insert(anc.id);
+                                    added = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if fs.same_parent_origins.len() > 0u64 {
+            for oi in 0u64..fs.same_parent_origins.len() {
+                if !promoted_origins.contains(oi) {
+                    let oid: u64 = fs.same_parent_origins[oi].id;
+                    let orig: str = fs.same_parent_origins[oi].from;
+                    let ocur: str = fs.same_parent_origins[oi].cur;
+                    if !simfs_ino_eq(fs.ino, ocur, oid) { continue };
+                    let is_link: bool = fs.live.links.contains(ocur);
+                    if !simfs_path_on_disk_id(fs, orig, oid, is_link) { continue };
+                    let hit_orig: bool = ids.contains(oid);
+                    if !hit_orig {
+                        for r in rs {
+                            if simfs_rename_active(fs, r) && ids.contains(r.id) {
+                                if r.from == orig || simfs_under(orig, r.from) {
+                                    hit_orig = true;
+                                    break
+                                };
+                                for to in simfs_keys_of(fs.ino, r.id) {
+                                    if to == orig { hit_orig = true; break }
+                                };
+                                if hit_orig { break }
+                            }
+                        }
+                    };
+                    if hit_orig {
+                        let _ = promoted_origins.insert(oi);
+                        let _ = ids.insert(oid);
+                        rs.push(std.sim.SimRename {
+                            from: orig.clone(),
+                            id: oid,
+                            seq: 0u64,
+                            from_origin: true,
+                            is_link,
+                        });
+                        added = true
+                    }
+                }
+            }
+        };
+        if !added { break }
+    };
+    let rs_active: Vec<bool> = [simfs_rename_active(fs, r) for r in rs];
+    let landed_ids: Vec<u64> = Vec.with_capacity(ids.len());
+    let landed_seen: Set<u64> = Set.with_capacity<u64>(ids.len());
+    let unlanded_origins: Vec<std.sim.SimRename> = Vec.new<std.sim.SimRename>();
+    for i in 0..rs.len() {
+        let rid: u64 = rs[i].id;
+        if rs[i].from_origin {
+            if rs_active[i] && ids.contains(rid) {
+                if simfs_path_on_disk_id(fs, rs[i].from, rid, rs[i].is_link) {
+                    simfs_land_drop(mut fs, rs[i].from)
+                };
+                if landed_seen.insert(rid) { landed_ids.push(rid) }
+            } else if rs[i].seq != 0u64 {
+                unlanded_origins.push(std.mem.replace(mut rs[i], std.sim.SimRename { from: "", id: 0u64 }))
+            }
+        } else if ids.contains(rid) {
+            if !simfs_disk_matches_other_live(fs, rs[i].from, rid) {
+                simfs_land_drop(mut fs, rs[i].from)
+            };
+            if landed_seen.insert(rid) { landed_ids.push(rid) }
+        } else {
+            fs.pending.push(std.mem.replace(mut rs[i], std.sim.SimRename { from: "", id: 0u64 }))
+        }
+    };
+    for i in 0..exs.len() {
+        let landed: bool = ids.contains(exs[i].id_a) || ids.contains(exs[i].id_b)
+            || sync_dir_set.contains(exs[i].dir_a) || sync_dir_set.contains(exs[i].dir_b);
+        if !landed {
+            fs.pending_exchanges.push(std.mem.replace(mut exs[i], std.sim.SimExchange { id_a: 0u64, id_b: 0u64, dir_a: "", dir_b: "" }))
+        }
+    };
+    for id in landed_ids { simfs_rename_place(mut fs, id, mtime_mode) };
+    // Restore any live directories that were recreated at a dropped rename source (skipping still-pending targets).
+    simfs_dirs_land(mut fs);
+    for sd in sync_dirs {
+        if fs.live.dirs.contains(sd) { simfs_ensure_disk_dir_ancestors(mut fs, sd) };
+        if !fs.disk_ino.is_empty() {
+            fs.disk_ino.retain(|k, _v| !(simfs_parent(k) == sd && !fs.live.files.contains(k) && fs.disk.files.contains(k)))
+        };
+        if !fs.disk.files.is_empty() {
+            fs.disk.files.retain(|k, _v| !(simfs_parent(k) == sd && !fs.live.files.contains(k)))
+        };
+        for k in fs.disk.dirs.items() {
+            if simfs_parent(k) == sd && !std.path.is_root(k) && !fs.live.dirs.contains(k) { simfs_land_drop(mut fs, k) }
+        };
+        for k in fs.live.files.keys_view() { if simfs_parent(k) == sd { simfs_land_file(mut fs, k) } };
+        for k in fs.live.dirs.items_view() { if simfs_parent(k) == sd { simfs_land_dir(mut fs, k) } };
+        if !fs.disk_link_ino.is_empty() {
+            fs.disk_link_ino.retain(|k, _v| !(simfs_parent(k) == sd && !fs.live.links.contains(k) && fs.disk.links.contains(k)))
+        };
+        if !fs.disk.links.is_empty() {
+            fs.disk.links.retain(|k, _v| !(simfs_parent(k) == sd && !fs.live.links.contains(k)))
+        };
+        for k in fs.live.links.keys_view() { if simfs_parent(k) == sd { simfs_land_link(mut fs, k, mtime_mode) } };
+    };
+    for i in 0u64..unlanded_origins.len() {
+        let entry: std.sim.SimRename = std.mem.replace(mut unlanded_origins[i], std.sim.SimRename { from: "", id: 0u64 });
+        if !sync_dir_set.contains(simfs_parent(entry.from))
+            && simfs_path_may_be_durable_id(fs, entry.from, entry.id, entry.is_link)
+        {
+            fs.pending.push(entry)
+        }
+    };
+    if fs.same_parent_origins.len() > 0u64 {
+        let kept_origins: Vec<std.sim.SimOrigin> = Vec.new<std.sim.SimOrigin>();
+        let origins: Vec<std.sim.SimOrigin> = std.mem.take(mut fs.same_parent_origins);
+        for oi in 0u64..origins.len() {
+            let entry: std.sim.SimOrigin = std.mem.replace(mut origins[oi], std.sim.SimOrigin { from: "", cur: "", id: 0u64 });
+            let is_link: bool = fs.live.links.contains(entry.cur);
+            if !promoted_origins.contains(oi) && !sync_dir_set.contains(simfs_parent(entry.from))
+                && simfs_ino_eq(fs.ino, entry.cur, entry.id)
+                && simfs_path_may_be_durable_id(fs, entry.from, entry.id, is_link)
+            {
+                kept_origins.push(entry)
+            }
+        };
+        fs.same_parent_origins = kept_origins
+    };
+    if !fs.disk_ino.is_empty() { fs.disk_ino.retain(|k, _v| fs.disk.files.contains(k)) };
+    if !fs.disk_link_ino.is_empty() { fs.disk_link_ino.retain(|k, _v| fs.disk.links.contains(k)) };
+    if !fs.disk_dir_ino.is_empty() { fs.disk_dir_ino.retain(|k, _v| fs.disk.dirs.contains(k)) }
+}
+
+/// Live bytes for durable entry `k` (inode `id`), preferring `k` itself when it still maps to `id`
+/// so a stale sibling alias after a divergent crash cannot overwrite an unmodified entry, and
+/// otherwise falling back to any surviving live alias (e.g. after an unsynced rename or unlink).
+priv fn simfs_live_bytes_of(fs: std.sim.SimFs, k: str, id: u64) -> Option<Vec<u8>> {
+    let same_ino: bool = match fs.ino.get_view(k) {
+        Option.Some(v) => v == id,
+        Option.None => false,
+    };
+    if id != 0u64 && same_ino {
+        return Option.Some(fs.live.files.get_cloned(k) ?? Vec.new())
+    };
+    match simfs_key_of(fs.ino, id) {
+        Option.Some(n) => Option.Some(fs.live.files.get_cloned(n) ?? Vec.new()),
+        Option.None => Option.None,
+    }
+}
+
+priv fn simfs_dirty_base(files: Map<str, Vec<u8>>, k: str, cur: Vec<u8>) -> Option<Vec<u8>> {
+    match files.get_view_str(k) {
+        Option.Some(base) => if std.bytes.eq(cur.view_of(), base.view_of()) { Option.None } else { Option.Some(base.view_of().to_vec()) },
+        Option.None => if cur.len() > 0u64 { Option.Some(Vec.new()) } else { Option.None },
+    }
+}
+
+/// A power loss: each directory's unlanded names land or not, wholesale (a rename is atomic),
+/// then each durable file whose live bytes never flushed keeps its durable bytes, the live
+/// ones, or a torn prefix of the live ones over the durable tail, all drawn from `seed`.
+/// Flushed bytes under landed names always survive. After it the disk is all there is: every
+/// descriptor and lock is gone and live equals durable.
+pub fn std.sim.sim_fs_crash(mut fs: std.sim.SimFs, seed: u64) {
+    let r: u64 = seed;
+    let n_bar: u64 = fs.barriers.len();
+    if n_bar > 0u64 {
+        r = std.hash.mix64(r.wrapping_add(SIMFS_MIX));
+        simfs_select_barrier(mut fs, r % (n_bar + 1u64))
+    };
+    let subsector: bool = fs.faults.subsector_tear;
+    for d in fs.live.dirs.items_view() {
+        r = std.hash.mix64(r.wrapping_add(SIMFS_MIX));
+        if r % 2 == 1 { simfs_sync_dir_with(mut fs, d, Option.None, SimMtimeMode.Skip) }
+    };
+    for k in fs.disk.files.keys() {
+        let id: u64 = match fs.disk_ino.get_view(k) { Option.Some(v) => v.to_owned(), Option.None => 0 };
+        if simfs_live_bytes_of(fs, k, id) is Option.Some(cur) {
+            if simfs_dirty_base(fs.disk.files, k, cur) is Option.Some(base) {
+                r = std.hash.mix64(r.wrapping_add(SIMFS_MIX));
+                fs.disk.files.insert(k.clone(), simfs_cut(move base, move cur, r, subsector))
+            }
+        }
+    };
+    simfs_finish_crash(mut fs)
+}
+
+/// Draws a `SimFsFaults` configuration from `t`: choice `0` disables each fault so shrinking
+/// settles at a clean disk.
+pub fn std.sim.sim_fs_faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) -> std.sim.SimFsFaults {
+    let eio_at: u64 = if max_eio_op == 0 { 0 } else { t.pick(max_eio_op + 1) };
+    let space: u64 = if max_space == 0 { 0 } else { t.pick(max_space + 1) };
+    std.sim.SimFsFaults { eio_at, space }
+}
+
+/// Tape-driven power loss: each directory's unlanded names land or drop (`t.pick(2)`, choice `0`
+/// drops), and each dirty durable file keeps its durable bytes (`0`), lands whole (`1`), or tears
+/// at a tape-drawn cut (`2`), making crash schedules replayable and shrinkable on `std.Tape`.
+pub fn std.sim.sim_fs_crash_from(mut fs: std.sim.SimFs, mut t: std.Tape) {
+    let n_bar: u64 = fs.barriers.len();
+    if n_bar > 0u64 {
+        simfs_select_barrier(mut fs, t.pick(n_bar + 1u64))
+    };
+    let subsector: bool = fs.faults.subsector_tear;
+    for d in fs.live.dirs.items_view() {
+        if t.pick(2) == 1 { simfs_sync_dir_with(mut fs, d, Option.None, SimMtimeMode.Skip) }
+    };
+    for k in fs.disk.files.keys() {
+        let id: u64 = match fs.disk_ino.get_view(k) { Option.Some(v) => v.to_owned(), Option.None => 0 };
+        if simfs_live_bytes_of(fs, k, id) is Option.Some(cur) {
+            if simfs_dirty_base(fs.disk.files, k, cur) is Option.Some(base) {
+                fs.disk.files.insert(k.clone(), simfs_cut_from(move base, move cur, mut t, subsector))
+            }
+        }
+    };
+    simfs_finish_crash(mut fs)
+}
+
+/// Resets `live` to the crashed `disk` tier and drops every open descriptor and lock.
+priv fn simfs_finish_crash(mut fs: std.sim.SimFs) {
+    fs.live = simfs_clone_memfs(fs.disk);
+    fs.ino = fs.disk_ino.clone();
+    fs.synced = Map.new<u64, Vec<u8>>();
+    for k in fs.disk_ino.keys_view() {
+        let id: u64 = match fs.disk_ino.get_view(k) { Option.Some(v) => v.to_owned(), Option.None => 0 };
+        fs.synced.insert(id, fs.disk.files.get_cloned(k) ?? Vec.new())
+    };
+    fs.files_by_id = Map.new<u64, Vec<u8>>();
+    fs.diverged_inodes = Set.new<u64>();
+    std.sim.simfs_clear_dirty(mut fs)
+    for k in fs.ino.keys_view() {
+        let id: u64 = match fs.ino.get_view(k) { Option.Some(v) => v.to_owned(), Option.None => 0 };
+        if fs.files_by_id.contains(id) { let _ = fs.diverged_inodes.insert(id) };
+        fs.files_by_id.insert(id, fs.disk.files.get_cloned(k) ?? Vec.new())
+    };
+    if !fs.disk_dir_ino.is_empty() { fs.disk_dir_ino.retain(|k, _v| fs.disk.dirs.contains(k)) };
+    for d in fs.live.dirs.items_view() {
+        if fs.disk_dir_ino.get_view(d) is Option.Some(did) {
+            fs.ino.insert(d.clone(), did.to_owned())
+        } else {
+            let did: u64 = simfs_bind(mut fs, d);
+            fs.disk_dir_ino.insert(d.clone(), did)
+        }
+    };
+    if !fs.disk_link_ino.is_empty() { fs.disk_link_ino.retain(|k, _v| fs.disk.links.contains(k)) };
+    for k in fs.live.links.keys_view() {
+        if fs.disk_link_ino.get_view(k) is Option.Some(lid) {
+            fs.ino.insert(k.clone(), lid.to_owned())
+        } else {
+            let lid: u64 = simfs_bind(mut fs, k);
+            fs.disk_link_ino.insert(k.clone(), lid)
+        }
+    };
+    if !fs.disk_mtime.is_empty() {
+        let kept_mtime: Set<u64> = Set.with_capacity<u64>(fs.ino.len());
+        for id in fs.ino.values_view() { let _ = kept_mtime.insert(id) };
+        fs.disk_mtime.retain(|id, _v| kept_mtime.contains(id));
+    };
+    fs.mtime_by_id = fs.disk_mtime.clone();
+    fs.barriers = Vec.new<std.sim.SimBarrier>();
+    fs.pending = Vec.new();
+    fs.pending_exchanges = Vec.new<std.sim.SimExchange>();
+    fs.same_parent_origins = Vec.new<std.sim.SimOrigin>();
+    fs.fds = Vec.new();
+    fs.free_fds = Vec.new<u64>();
+    fs.has_unlinked_open = false;
+    fs.ranges = Vec.new()
+}
+
+priv fn simfs_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn simfs_append_span(mut out: Vec<u8>, src: Vec<u8>, lo: u64, hi: u64) {
+    let have: u64 = simfs_min(src.len(), hi);
+    if lo < have { out.append_move(src.slice(lo, have)) };
+    let start: u64 = if have > lo { have } else { lo };
+    if hi > start { out.resize_u8(out.len() + (hi - start), 0u8) }
+}
+
+priv fn simfs_first_diff(base: Vec<u8>, cur: Vec<u8>, lo: u64, hi: u64) -> u64 {
+    let bv: [u8] = base.view_of();
+    let cv: [u8] = cur.view_of();
+    let common: u64 = simfs_min(hi, simfs_min(bv.len, cv.len));
+    let i: u64 = lo;
+    if common >= 8u64 && i < common {
+        let lim8: u64 = common - 8u64;
+        while i <= lim8 {
+            let diff: u64 = std.bytes.load_u64_le(bv, i) ^ std.bytes.load_u64_le(cv, i);
+            if diff != 0u64 { return i + (diff.trailing_zeros() >> 3u64) };
+            i += 8u64
+        }
+    };
+    while i < hi {
+        if (if i < bv.len { bv[i] } else { 0u8 }) != (if i < cv.len { cv[i] } else { 0u8 }) { return i };
+        i += 1u64
+    };
+    hi
+}
+
+priv fn simfs_cut_with(move base: Vec<u8>, move cur: Vec<u8>, subsector_tear: bool, pick: |u64| -> u64) -> Vec<u8> {
+    let n_modes: u64 = 4u64 + (if subsector_tear { 1u64 } else { 0u64 }) + (if cur.len() > base.len() { 1u64 } else { 0u64 });
+    let mode: u64 = pick(n_modes);
+    if mode == 0u64 { return base };
+    if mode == 1u64 { return cur };
+    if mode == 2u64 {
+        let p: u64 = simfs_first_diff(base, cur, 0u64, simfs_min(base.len(), cur.len()));
+        let k: u64 = p + pick(cur.len() - p + 1u64);
+        let out: Vec<u8> = cur.slice(0u64, k);
+        if k < base.len() { out.append_move(base.slice(k, base.len())) };
+        return out
+    };
+    if mode == 3u64 {
+        let out_len: u64 = if base.len() == cur.len() || base.len() == 0u64 || pick(2u64) == 1u64 { cur.len() } else { base.len() };
+        let scan: u64 = simfs_min(out_len, cur.len());
+        let out: Vec<u8> = Vec.new();
+        let lo: u64 = 0u64;
+        while lo < out_len {
+            let hi: u64 = simfs_min(lo + SIMFS_SECTOR, out_len);
+            let cmp_hi: u64 = simfs_min(hi, scan);
+            let take: bool = lo < cmp_hi && simfs_first_diff(base, cur, lo, cmp_hi) < cmp_hi && pick(2u64) == 1u64;
+            if !take { simfs_append_span(mut out, base, lo, hi) }
+            else if cur.len() < hi && cur.len() < base.len() {
+                let mid: u64 = if cur.len() > lo { cur.len() } else { lo };
+                simfs_append_span(mut out, cur, lo, mid);
+                simfs_append_span(mut out, base, mid, hi)
+            } else { simfs_append_span(mut out, cur, lo, hi) };
+            lo = lo + SIMFS_SECTOR
+        };
+        return out
+    };
+    if subsector_tear && mode == 4u64 {
+        let diff: Vec<u64> = Vec.new();
+        let off: u64 = 0u64;
+        while off < cur.len() {
+            let hi: u64 = simfs_min(off + SIMFS_SECTOR, cur.len());
+            if simfs_first_diff(base, cur, off, hi) < hi { diff.push(off) };
+            off = off + SIMFS_SECTOR
+        };
+        if diff.len() == 0u64 { return base };
+        let lo: u64 = diff[pick(diff.len())];
+        let hi: u64 = simfs_min(lo + SIMFS_SECTOR, cur.len());
+        let first: u64 = simfs_first_diff(base, cur, lo, hi);
+        let span: u64 = hi - first;
+        let cut: u64 = if span > 1u64 { first + 1u64 + pick(span - 1u64) } else { hi };
+        let out_len: u64 = if base.len() > cur.len() { base.len() } else { cur.len() };
+        let out: Vec<u8> = Vec.new();
+        simfs_append_span(mut out, base, 0u64, lo);
+        simfs_append_span(mut out, cur, lo, cut);
+        simfs_append_span(mut out, base, cut, out_len);
+        return out
+    };
+    let out: Vec<u8> = base;
+    if cur.len() > out.len() { out.resize_u8(cur.len(), 0u8) };
+    out
+}
+
+/// What a crash leaves of a file flushed as `base` and written since as `cur`: by `r`, keeps
+/// `base`, lands `cur`, tears at a prefix offset, picks a random 512 B subset of differing
+/// sectors, optionally tears a single differing 512 B sector when `subsector_tear` is set, or
+/// zero-extends `base` to `cur.len()`.
+priv fn simfs_cut(move base: Vec<u8>, move cur: Vec<u8>, r: u64, subsector_tear: bool) -> Vec<u8> {
+    let st: u64 = r;
+    simfs_cut_with(move base, move cur, subsector_tear, |n: u64| -> u64 {
+        let v: u64 = st;
+        st = std.hash.mix64(st.wrapping_add(SIMFS_MIX));
+        v % n
+    })
+}
+
+/// Tape-driven variant of [[simfs_cut]] across the same outcomes.
+priv fn simfs_cut_from(move base: Vec<u8>, move cur: Vec<u8>, mut t: std.Tape, subsector_tear: bool) -> Vec<u8> {
+    simfs_cut_with(move base, move cur, subsector_tear, |n: u64| -> u64 { t.pick(n) })
+}
+
+/// The disk a `std.sys.SimFs` writes through: `run` one op, `crash` or `crash_from` it, or set
+/// its `faults` directly or from a `std.Tape`.
+pub shareable service std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError };
+    fn crash(seed: u64);
+    fn crash_from(mut t: std.Tape);
+    /// Replaces the fault policy. The operation counts carry on, except that a different
+    /// `eintr_mask` restarts its own.
+    fn faults(f: std.sim.SimFsFaults);
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64);
+}
+
+/// A fresh `SimFs` behind a lock for each `provide`; a crash outlives the `std.sys.SimFs`
+/// provides inside it, as a disk outlives the process.
+pub layer std.sim.SimDisk(): std.sim.Disk {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }));
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Result<std.sim.SimOut, std.sys.IoError>.Err(simfs_odd());
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try {
+                Result<std.sim.SimOut, std.sys.IoError>.Ok(std.sim.sim_fs_run(mut m, op)?)
+            } catch {
+                e => Result<std.sim.SimOut, std.sys.IoError>.Err(e),
+            };
+        });
+        match got { Result.Ok(value) => value, Result.Err(error) => fail error }
+    }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash(mut m, seed) }) }
+    fn crash_from(mut t: std.Tape) { std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash_from(mut m, mut t) }) }
+    fn faults(f: std.sim.SimFsFaults) { std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { simfs_set_faults(mut m, f) }) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f: std.sim.SimFsFaults = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space);
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { simfs_set_faults(mut m, f) })
+    }
+}
+
+/// The three steps one cut sweep drives: a pre-operation tree, the operation under test, and the
+/// recovery invariant. A caller implements this layer beside `std.sim.Disk` and `std.sys.SimFs`
+/// instead of hand-rolling a `Cuts`/`Process` harness (a closure cannot carry `needs { Fs }`
+/// into a non-inline helper, so the body arrives as a service).
+pub service std.sim.CutSweepTarget {
+    fn setup() fails { std.sys.IoError };
+    fn run() fails { std.sys.IoError };
+    fn verify() -> bool fails { std.sys.IoError };
+}
+
+/// What one [[std.sim.sim_fs_cut_sweep]] learned: how many mutating edges the baseline run
+/// produced, how many crash checks ran (`CUT_CRASH_SEEDS * (1 + 2 * edges)` for a passing
+/// baseline: every seed in `0..CUT_CRASH_SEEDS` after completion and on each side of every edge,
+/// or `0` if the baseline failed), whether every recovery held, and the first cut that did not.
+@derive(Copy)
+pub struct std.sim.CutSweep {
+    edges: u64,
+    checks: u64,
+    passed: bool,
+    baseline_ok: bool,
+    first_bad_at: u64,
+    first_bad_before: bool,
+}
+
+/// Whether the baseline operation ran and every before/after cut recovered.
+pub fn std.sim.CutSweep.passed(s: std.sim.CutSweep) -> bool { s.passed }
+/// Mutating write/sync/rename-style edges the baseline pass counted.
+pub fn std.sim.CutSweep.edges(s: std.sim.CutSweep) -> u64 { s.edges }
+/// Crash checks this sweep ran: every seed after a completed run, then every seed at every
+/// before/after edge.
+pub fn std.sim.CutSweep.checks(s: std.sim.CutSweep) -> u64 { s.checks }
+/// Whether the uncut baseline operation succeeded.
+pub fn std.sim.CutSweep.baseline(s: std.sim.CutSweep) -> bool { s.baseline_ok }
+/// The first edge whose recovery check failed (`0`: none or a post-completion crash), and
+/// whether it cut before the edge; `(0, true)` names a failure after `run` completed.
+pub fn std.sim.CutSweep.first_bad(s: std.sim.CutSweep) -> (u64, bool) {
+    (s.first_bad_at, s.first_bad_before)
+}
+
+/// Replay every mutating write/sync/rename-style edge of `run` through the `std.sim.Disk` and
+/// `std.sys.SimFs` in scope, so a crash test is one call instead of a hand-rolled `Cuts`/`Process`
+/// harness:
+///
+/// 1. `setup` establishes the pre-operation state on a fresh disk (its edges are not swept).
+/// 2. A baseline `run` records how many mutating edges it makes.
+/// 3. After a completed run, every crash seed in `0..CUT_CRASH_SEEDS` replays a power loss, so
+///    unsynced directory entries and dirty bytes are dropped or torn even when `run` returned
+///    success.
+/// 4. For every edge `1..=N`, the disk resets, `setup` runs again, the operation is cut *before*
+///    then *after* that edge, and each crash seed replays a power loss (names land or drop, dirty
+///    bytes stay durable, land whole, or tear).
+/// 5. `verify` checks every recovered tree; a durable writer must accept the old or new bytes,
+///    never a torn or missing result.
+///
+/// A cut is signalled as an ordinary `IoError` (`Other { code: 91 }`), so an operation stops at
+/// the edge without a trap or a `std.sys.Process` dependency. Once a cut fires, every further
+/// mutating or sync op fails the same way, so an `errdefer` cleanup cannot hide a temp file.
+/// The sweep records the first failing edge and continues; a failure after a completed run
+/// reports `first_bad() == (0, true)`.
+pub fn std.sim.sim_fs_cut_sweep() -> std.sim.CutSweep needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let edges: u64 = 0u64;
+    let checks: u64 = 0u64;
+    let passed: bool = true;
+    let baseline_ok: bool = false;
+    let bad_at: u64 = 0u64;
+    let bad_before: bool = false;
+    let has_bad: bool = false;
+
+    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?;
+    std.sim.CutSweepTarget.setup()?;
+    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?;
+    baseline_ok = try {
+        std.sim.CutSweepTarget.run()?;
+        true
+    } catch {
+        e => { let _ = e; false },
+    };
+    if baseline_ok {
+        match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+            std.sim.SimOut.Cut { edges: n, .. } => edges = n,
+            _ => (),
+        };
+        // A successful run still has to survive a power loss: unsynced names and dirty file
+        // bytes may land late, so the committed state is replayed even when no edge cut fires.
+        for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+            checks += 1u64;
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?;
+            std.sim.CutSweepTarget.setup()?;
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0u64, before: false })?;
+            let ran: bool = try {
+                std.sim.CutSweepTarget.run()?;
+                true
+            } catch {
+                e => { let _ = e; false },
+            };
+            if !ran {
+                passed = false;
+                if !has_bad {
+                    has_bad = true;
+                    bad_before = true
+                }
+            } else {
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?;
+                let ok: bool = try {
+                    std.sim.CutSweepTarget.verify()?
+                } catch {
+                    e => { let _ = e; false },
+                };
+                if !ok {
+                    passed = false;
+                    if !has_bad {
+                        has_bad = true;
+                        bad_before = true
+                    }
+                }
+            }
+        }
+        for k in 1u64..edges + 1u64 {
+            for before in [true, false] {
+                for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+                    checks += 1u64;
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?;
+                    std.sim.CutSweepTarget.setup()?;
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before })?;
+                    let _ = try {
+                        std.sim.CutSweepTarget.run()?;
+                        true
+                    } catch {
+                        e => { let _ = e; false },
+                    };
+                    let hit: bool = match std.sim.Disk.run(std.sim.SimOp.CutState)? {
+                        std.sim.SimOut.Cut { hit, .. } => hit,
+                        _ => false,
+                    };
+                    if !hit {
+                        passed = false;
+                        if !has_bad {
+                            has_bad = true;
+                            bad_at = k;
+                            bad_before = before
+                        }
+                    } else {
+                        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?;
+                        let ok: bool = try {
+                            std.sim.CutSweepTarget.verify()?
+                        } catch {
+                            e => { let _ = e; false },
+                        };
+                        if !ok {
+                            passed = false;
+                            if !has_bad {
+                                has_bad = true;
+                                bad_at = k;
+                                bad_before = before
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        passed = false
+    };
+    std.sim.CutSweep {
+        edges,
+        checks,
+        passed,
+        baseline_ok,
+        first_bad_at: bad_at,
+        first_bad_before: bad_before,
+    }
+}
+
+/// `std.sys.Fs` over the `std.sim.Disk` in scope, every op answered from it.
+pub layer std.sys.SimFs: std.sys.Fs needs { std.sim.Disk } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        Option.None
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: path.clone() })?)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let b: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: path.clone() })?)?;
+        into.push_bytes(b.view_of());
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let b: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: path.clone() })?)?;
+        std.bytes.to_str(b.items.slice_u8(0, b.len()))?.clone()
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Write { path: path.clone(), bytes: bytes.clone() })?; }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        match std.sim.Disk.run(std.sim.SimOp.List { path: dir.clone() })? { std.sim.SimOut.Entries { entries } => entries, _ => fail simfs_odd() }
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: path.clone() })?)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { simfs_meta(std.sim.Disk.run(std.sim.SimOp.StatFd { fd: fd.raw })?)? }
+    fn remove(path: str) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Remove { path: path.clone() })?; }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Rename { from: from.clone(), to: to.clone() })?; }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.CreateDir { path: path.clone() })?; }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { simfs_text(std.sim.Disk.run(std.sim.SimOp.ReadLink { path: path.clone() })?)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { simfs_text(std.sim.Disk.run(std.sim.SimOp.Resolve { path: path.clone() })?)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        match std.sim.Disk.run(std.sim.SimOp.Exists { path: path.clone() })? { std.sim.SimOut.Flag { yes } => yes, _ => fail simfs_odd() }
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.MakeDirAll { path: path.clone() })?; }
+    fn remove_tree(path: str) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.RemoveTree { path: path.clone() })?; }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        match std.sim.Disk.run(std.sim.SimOp.Open { path: path.clone(), how })? { std.sim.SimOut.Fd { raw } => std.os.from_raw(raw), _ => fail simfs_odd() }
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let b: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.ReadSome { fd: fd.raw })?)?;
+        into.push_bytes(b.view_of());
+        b.len()
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.WriteFd { fd: fd.raw, bytes: std.slice.to_vec(bytes) })?; }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let op: std.sim.SimOp = match how {
+            std.os.SyncMode.Stable => std.sim.SimOp.Sync { fd: fd.raw },
+            std.os.SyncMode.Ordered => {
+                if simfs_flag(std.sim.Disk.run(std.sim.SimOp.OrderedVolatile)?)? {
+                    std.sim.SimOp.SyncAs { fd: fd.raw, mode: how }
+                } else {
+                    std.sim.SimOp.Sync { fd: fd.raw }
+                }
+            },
+        };
+        let _ = std.sim.Disk.run(op)?;
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Lock { fd: fd.raw, how })?; }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { simfs_meta(std.sim.Disk.run(std.sim.SimOp.StatFd { fd: fd.raw })?)?.len }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let b: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.ReadAt { fd: fd.raw, at, len })?)?;
+        into.push_bytes(b.view_of());
+        b.len()
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.WriteAt { fd: fd.raw, at, bytes: std.slice.to_vec(bytes) })?;
+        bytes.len
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Truncate { fd: fd.raw, len })?; }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { simfs_copy_file(from, to, opts)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.sim.Disk.run(std.sim.SimOp.Close { fd: std.os.into_raw(move fd) })?; }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try {
+            match std.sim.Disk.run(std.sim.SimOp.Open { path: k, how })? { std.sim.SimOut.Fd { raw } => std.os.from_raw(raw), _ => fail simfs_odd() }
+        } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        let b: Vec<u8> = try { simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: k })?)? } catch { e => fail e.with_path(path.display_safe()) };
+        into.push_bytes(b.view_of());
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try { let _ = std.sim.Disk.run(std.sim.SimOp.Write { path: k, bytes: bytes.clone() })?; } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try { simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: k })?)? } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try {
+            let resolved: str = simfs_text(std.sim.Disk.run(std.sim.SimOp.Resolve { path: k })?)?;
+            simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: resolved })?)?
+        } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try {
+            match std.sim.Disk.run(std.sim.SimOp.Exists { path: k })? { std.sim.SimOut.Flag { yes } => yes, _ => fail simfs_odd() }
+        } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try { let _ = std.sim.Disk.run(std.sim.SimOp.Remove { path: k })?; } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let fk: str = std.sys.os_path_vkey(from)?;
+        let tk: str = std.sys.os_path_vkey(to)?;
+        try { let _ = std.sim.Disk.run(std.sim.SimOp.Rename { from: fk, to: tk })?; } catch { e => fail e.with_path(from.display_safe()) }
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let fk: str = std.sys.os_path_vkey(from)?;
+        let tk: str = std.sys.os_path_vkey(to)?;
+        try { let _ = std.sim.Disk.run(std.sim.SimOp.Link { from: fk, to: tk })?; } catch { e => fail e.with_path(to.display_safe()) }
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Symlink { target: target.clone(), link: link.clone() })?;
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        try { let _ = std.sim.Disk.run(std.sim.SimOp.CreateDir { path: k })?; } catch { e => fail e.with_path(path.display_safe()) }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let eff: std.path.OsPath = if dir.len() == 0u64 { std.path.OsPath.from_str(".") } else { dir.clone() };
+        let k: str = std.sys.os_path_vkey(eff)?;
+        try {
+            let resolved: str = simfs_text(std.sim.Disk.run(std.sim.SimOp.Resolve { path: k })?)?;
+            let st: std.sys.Stat = simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: resolved.clone() })?)?;
+            if !(st.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.NotDir, resolved) };
+            let raw: i32 = match std.sim.Disk.run(std.sim.SimOp.Open { path: resolved, how: std.sys.OpenHow.Read })? {
+                std.sim.SimOut.Fd { raw } => raw,
+                _ => fail simfs_odd(),
+            };
+            let sync_res: Result<(), std.sys.IoError> = try {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Sync { fd: raw })?;
+                Result.Ok(())
+            } catch { e => Result.Err(e) };
+            let _ = try std.sim.Disk.run(std.sim.SimOp.Close { fd: raw });
+            match sync_res {
+                Result.Ok { .. } => (),
+                Result.Err(error) => fail error,
+            }
+        } catch { e => fail e.with_path(dir.display_safe()) }
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?;
+        let bytes: Vec<u8> = try {
+            let resolved: str = simfs_text(std.sim.Disk.run(std.sim.SimOp.Resolve { path: k })?)?;
+            let st: std.sys.Stat = simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: resolved.clone() })?)?;
+            if !(st.kind is std.sys.FileKind.File) {
+                fail std.sys.io(if st.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, resolved)
+            };
+            simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: resolved })?)?
+        } catch { e => fail e.with_path(path.display_safe()) };
+        std.ReadMap.from_vec(bytes)
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        let bytes: Vec<u8> = simfs_mmap_fd_bytes(fd)?;
+        std.ReadMap.from_vec(bytes)
+    }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        let bytes: Vec<u8> = simfs_mmap_fd_bytes(fd)?;
+        std.SharedReadMap.from_vec(bytes)
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 { return 0u64 };
+        let b: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.ReadSomeMax { fd: fd.raw, max_bytes })?)?;
+        into.push_bytes(b.view_of());
+        b.len()
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.Exchange { from: from.clone(), to: to.clone() })?;
+    }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.SetTimes { path: path.clone(), atime, mtime, follow: true })?;
+    }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.SetTimes { path: path.clone(), atime, mtime, follow: false })?;
+    }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        let _ = std.sim.Disk.run(std.sim.SimOp.SetTimesFd { fd: fd.raw, atime, mtime })?;
+    }
+}
+
+/// Snapshot of open descriptor `fd`'s full bytes for `SimFs.mmap_ro_fd` / `SimFs.mmap_shm_ro_fd`,
+/// pinned to the descriptor's inode and rejecting directories or non-readable descriptors.
+priv fn simfs_mmap_fd_bytes(fd: std.os.Fd) -> Vec<u8> needs { std.sim.Disk } fails { std.sys.IoError } {
+    let st: std.sys.Stat = simfs_meta(std.sim.Disk.run(std.sim.SimOp.StatFd { fd: fd.raw })?)?;
+    if !(st.kind is std.sys.FileKind.File) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    };
+    simfs_bytes(std.sim.Disk.run(std.sim.SimOp.ReadAt { fd: fd.raw, at: 0u64, len: st.len })?)?
+}
+
+/// Next lookup requested while validating a `MemTree` copy from `from` to `to`.
+pub enum std.sim.MemTreeCopyNeed {
+    Stat { is_to: bool, allow_missing: bool },
+    Resolve { is_to: bool },
+    Ready { to_abs: str },
+}
+
+/// Phase tracked inside [[std.sim.MemTreeCopy]].
+pub enum std.sim.MemTreeCopyStage {
+    TrailFrom,
+    TrailTo,
+    Src,
+    Dst { src_inode: u64 },
+    ResolveFrom,
+    ResolveTo { from_abs: str },
+    Done,
+}
+
+/// Sans-I/O validator for copying `from` to `to`, shared by `MemFs` (direct `MemTree` lookups)
+/// and `SimFs` (through `std.sim.Disk`). Keeps empty/NUL/trailing-separator (`/` and `\`)
+/// checks, non-file rejection, `FailIfExists`, hard-link self-copy detection, and resolved-path
+/// self-copy detection in one place and one exact order.
+pub struct std.sim.MemTreeCopy {
+    fail_if_exists: bool,
+    stage: std.sim.MemTreeCopyStage,
+    same_inode: bool = false,
+}
+
+pub fn std.sim.mem_tree_copy_start(
+    from: str,
+    to: str,
+    opts: std.sys.CopyOptions,
+) -> (std.sim.MemTreeCopy, std.sim.MemTreeCopyNeed) fails { std.sys.IoError } {
+    let fail_if_exists: bool = opts.overwrite is std.sys.CopyOverwrite.FailIfExists;
+    if from.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, from)
+    };
+    if std.sim.mem_tree_has_nul(from) {
+        fail std.sys.io(std.sys.IoKind.Invalid, from)
+    };
+    if std.sim.mem_tree_has_trailing_slash(from) {
+        return (
+            std.sim.MemTreeCopy { fail_if_exists, stage: .TrailFrom },
+            .Stat { is_to: false, allow_missing: false },
+        )
+    };
+    if to.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, to)
+    };
+    if std.sim.mem_tree_has_nul(to) {
+        fail std.sys.io(std.sys.IoKind.Invalid, to)
+    };
+    if std.sim.mem_tree_has_trailing_slash(to) {
+        return (
+            std.sim.MemTreeCopy { fail_if_exists, stage: .TrailTo },
+            .Stat { is_to: true, allow_missing: false },
+        )
+    };
+    (
+        std.sim.MemTreeCopy { fail_if_exists, stage: .Src },
+        .Stat { is_to: false, allow_missing: false },
+    )
+}
+
+pub fn std.sim.mem_tree_copy_stat(
+    mut c: std.sim.MemTreeCopy,
+    from: str,
+    to: str,
+    got: Option<std.sys.Stat>,
+) -> std.sim.MemTreeCopyNeed fails { std.sys.IoError } {
+    match std.mem.replace(mut c.stage, .Done) {
+        .TrailFrom => {
+            let .Some(st) = got else { fail std.sys.io(std.sys.IoKind.NotFound, from) };
+            fail std.sys.io(if st.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.NotDir }, from)
+        },
+        .TrailTo => {
+            let .Some(st) = got else { fail std.sys.io(std.sys.IoKind.NotFound, to) };
+            fail std.sys.io(if st.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.NotDir }, to)
+        },
+        .Src => {
+            let .Some(src_st) = got else { fail std.sys.io(std.sys.IoKind.NotFound, from) };
+            if !(src_st.kind is std.sys.FileKind.File) {
+                fail std.sys.io(if src_st.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, from)
+            };
+            c.stage = .Dst { src_inode: src_st.inode };
+            .Stat { is_to: true, allow_missing: true }
+        },
+        .Dst { src_inode } => {
+            if got is .Some(dst) {
+                if c.fail_if_exists {
+                    fail std.sys.io(std.sys.IoKind.Exists, to)
+                };
+                if !(dst.kind is std.sys.FileKind.File) {
+                    fail std.sys.io(if dst.kind is std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }, to)
+                };
+                // Defer same-inode rejection to `ResolveTo` so `SimFs` still dispatches
+                // `Resolve(from)` and `Resolve(to)` before failing `Invalid` (and before `Read`/`Write`).
+                c.same_inode = src_inode != 0 && src_inode == dst.inode;
+            };
+            c.stage = .ResolveFrom;
+            .Resolve { is_to: false }
+        },
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+pub fn std.sim.mem_tree_copy_resolved(
+    mut c: std.sim.MemTreeCopy,
+    to: str,
+    move resolved: str,
+) -> std.sim.MemTreeCopyNeed fails { std.sys.IoError } {
+    match std.mem.replace(mut c.stage, .Done) {
+        .ResolveFrom => {
+            c.stage = .ResolveTo { from_abs: move resolved };
+            .Resolve { is_to: true }
+        },
+        .ResolveTo { from_abs } => {
+            // Hard links to one inode are a self-copy, as `(st_dev, st_ino)` is on `SystemFs`.
+            if c.same_inode || from_abs == resolved {
+                fail std.sys.io(std.sys.IoKind.Invalid, to)
+            };
+            .Ready { to_abs: move resolved }
+        },
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+    }
+}
+
+priv fn simfs_disk_stat(path: str) -> std.sys.Stat needs { std.sim.Disk } fails { std.sys.IoError } {
+    simfs_meta(std.sim.Disk.run(std.sim.SimOp.Stat { path: path.clone() })?)?
+}
+
+priv fn simfs_disk_resolve(path: str) -> str needs { std.sim.Disk } fails { std.sys.IoError } {
+    simfs_text(std.sim.Disk.run(std.sim.SimOp.Resolve { path: path.clone() })?)?
+}
+
+priv fn simfs_copy_file(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    let (state, first) = std.sim.mem_tree_copy_start(from, to, opts)?;
+    let c: std.sim.MemTreeCopy = state;
+    let _ = loop (need: std.sim.MemTreeCopyNeed = first) {
+        match move need {
+            .Stat { is_to, allow_missing } => {
+                let got: Option<std.sys.Stat> = if allow_missing {
+                    try { .Some(if is_to { simfs_disk_stat(to)? } else { simfs_disk_stat(from)? }) } catch {
+                        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+                        e => fail e,
+                    }
+                } else {
+                    .Some(if is_to { simfs_disk_stat(to)? } else { simfs_disk_stat(from)? })
+                };
+                continue(std.sim.mem_tree_copy_stat(mut c, from, to, got)?)
+            },
+            .Resolve { is_to } => {
+                let resolved: str = if is_to { simfs_disk_resolve(to)? } else { simfs_disk_resolve(from)? };
+                continue(std.sim.mem_tree_copy_resolved(mut c, to, move resolved)?)
+            },
+            .Ready { to_abs } => {
+                let _ = to_abs;
+                break ()
+            },
+        }
+    };
+    let bytes: Vec<u8> = simfs_bytes(std.sim.Disk.run(std.sim.SimOp.Read { path: from.clone() })?)?;
+    let n: u64 = bytes.len();
+    let _ = std.sim.Disk.run(std.sim.SimOp.Write { path: to.clone(), bytes })?;
+    n
+}
+priv fn simfs_set_faults(mut m: std.sim.SimFs, f: std.sim.SimFsFaults) {
+    if f.eintr_mask != m.faults.eintr_mask { m.eintr_ops = 0u64 };
+    m.faults = f
+}
+priv fn simfs_odd() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "") }
+priv fn simfs_bytes(move o: std.sim.SimOut) -> Vec<u8> fails { std.sys.IoError } { match o { std.sim.SimOut.Bytes { bytes } => bytes, _ => fail simfs_odd() } }
+priv fn simfs_text(move o: std.sim.SimOut) -> str fails { std.sys.IoError } { match o { std.sim.SimOut.Text { text } => text, _ => fail simfs_odd() } }
+priv fn simfs_meta(move o: std.sim.SimOut) -> std.sys.Stat fails { std.sys.IoError } { match o { std.sim.SimOut.Meta { stat } => stat, _ => fail simfs_odd() } }
+priv fn simfs_flag(move o: std.sim.SimOut) -> bool fails { std.sys.IoError } { match o { std.sim.SimOut.Flag { yes } => yes, _ => fail simfs_odd() } }
+
+// In-memory path tree backing `SimFs` and delegated to by the in-memory FS test helpers.
+
+/// In-memory file system for deterministic tests: files, directories (`"/"` and `"."` exist
+/// initially) and symlinks. A test owns its `MemTree` and mutates it through the `mem_tree` fns'
+/// `mut fs` argument; no layer holds it.
+pub struct std.sim.MemTree {
+    files: Map<str, Vec<u8>>,
+    dirs: Set<str>,
+    links: Map<str, str>,
+}
+
+/// A fresh `MemTree` with `"/"` and `"."` directories and no files.
+pub fn std.sim.mem_tree() -> std.sim.MemTree {
+    let dirs: Set<str> = Set.new<str>();
+    dirs.insert(std.path.ROOTS[0].clone());
+    dirs.insert(std.path.ROOTS[1].clone());
+    std.sim.MemTree {
+        files: Map.new<str, Vec<u8>>(),
+        dirs,
+        links: Map.new<str, str>(),
+    }
+}
+
+pub fn std.sim.mem_tree_has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0, s.len, 0u8) < s.len
+}
+
+/// Whether `b` is a path separator accepted by `MemTree` (`'/'` or `'\\'`).
+priv fn memtree_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+/// Replaces any `'\\'` separator in `path` with `'/'` so Windows-formatted test paths behave
+/// identically to POSIX paths inside `MemTree` and `SimFs`.
+priv fn memtree_slash(path: str) -> str {
+    let pb: [u8] = path;
+    let n: u64 = pb.len;
+    let first: u64 = std.bytes.find_byte(pb, 0u64, n, 92u8);
+    if first == n {
+        return path.clone()
+    };
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n);
+    out.push_str(path);
+    let pos: u64 = first;
+    while pos < n {
+        out.set(pos, 47u8);
+        pos = std.bytes.find_byte(pb, pos + 1u64, n, 92u8)
+    };
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => path.clone() }
+}
+
+/// Keep relative keys under `.` and absolute keys under `/`. Both roots clamp `..`.
+priv fn memtree_normalize(path: str) -> str {
+    if std.path.is_abs(path) { std.path.normalize(path) } else { std.path.relative("/", path) }
+}
+
+/// Normalizes trailing and consecutive slashes (and `'\\'` -> `'/'`) on a non-empty `MemTree` path,
+/// clamping `..` at `.` for relative paths and `/` for absolute paths. Fails `NotFound` when
+/// `path == ""` and `Invalid` when `path` carries an embedded NUL byte (matching `SystemFs`).
+pub fn std.sim.mem_tree_norm(path: str) -> str fails { std.sys.IoError } {
+    if path.len == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    } else if std.sim.mem_tree_has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    } else if std.text.find_byte_in(path, 0u64, path.len, 92u8) == path.len {
+        memtree_normalize(path)
+    } else {
+        memtree_normalize(memtree_slash(path))
+    }
+}
+
+pub fn std.sim.mem_tree_has_trailing_slash(path: str) -> bool {
+    if path.len == 0 || !memtree_is_sep(path.byte(path.len - 1)) {
+        return false
+    };
+    let end: u64 = path.len;
+    while end > 0u64 && memtree_is_sep(path.byte(end - 1u64)) {
+        end = end - 1u64
+    };
+    end > 0u64
+}
+
+/// Expands symbolic link `target` into `w`, rejecting empty/NUL targets and exceeding
+/// `std.path.MAX_SYMLINKS` (`ELOOP`). Returns the slash-normalized target string.
+priv fn memtree_expand_link(
+    mut w: std.path.ResolveWalk,
+    target: str,
+    raw_path: str,
+) -> str fails { std.sys.IoError } {
+    if target.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
+    }
+    if std.sim.mem_tree_has_nul(target) {
+        fail std.sys.io(std.sys.IoKind.Invalid, raw_path)
+    }
+    let link_norm: str = memtree_slash(target)
+    std.path.resolve_link(mut w, link_norm, raw_path)?
+    link_norm
+}
+
+/// Whether slash-normalized `norm` has `.` as its final component (ignoring trailing `/`).
+priv fn memtree_ends_in_dot(norm: str) -> bool {
+    let end: u64 = std.path.trim_slashes(norm)
+    (end == 1u64 && norm.byte(0u64) == '.')
+        || (end >= 2u64 && norm.byte(end - 1u64) == '.' && norm.byte(end - 2u64) == '/')
+}
+
+/// Whether slash-normalized `norm` has `..` as its final component (ignoring trailing `/`).
+priv fn memtree_ends_in_dotdot(norm: str) -> bool {
+    let end: u64 = std.path.trim_slashes(norm)
+    (end == 2u64 && norm.byte(0u64) == '.' && norm.byte(1u64) == '.')
+        || (end >= 3u64 && norm.byte(end - 1u64) == '.' && norm.byte(end - 2u64) == '.' && norm.byte(end - 3u64) == '/')
+}
+
+/// Whether `path` has `.` or `..` as its syntactic final component (before any symlink
+/// resolution, ignoring trailing `/` or `\`).
+pub fn std.sim.mem_tree_has_dot_leaf(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    let norm: str = memtree_slash(path)
+    memtree_ends_in_dot(norm) || memtree_ends_in_dotdot(norm)
+}
+
+/// Validates that `path` is non-empty, NUL-free, and does not end in `.` or `..` before any
+/// symlink resolution, failing `NotFound` or `Invalid`.
+priv fn memtree_reject_dot_leaf(path: str) fails { std.sys.IoError } {
+    if path.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    if std.sim.mem_tree_has_nul(path) || std.sim.mem_tree_has_dot_leaf(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+}
+
+/// Advances `w` by one component, clamping relative `..` at `.` just as `/` clamps absolute
+/// paths (`push_parts_rev_from` already drops `""` and `.`).
+priv fn memtree_resolve_next(mut w: std.path.ResolveWalk) -> Option<str> {
+    if !w.abs {
+        while resolve_next_is_parent(w) {
+            let _ = w.resolved.try_pop()
+            let _ = w.queue.try_pop()
+        }
+    }
+    std.path.resolve_next(mut w)
+}
+
+/// Follows one required directory component, including those inside a symlink target.
+priv fn memtree_walk_directory(fs: std.sim.MemTree, mut w: std.path.ResolveWalk, path: str, cand: str) fails { std.sys.IoError } {
+    std.sim.mem_tree_require_parent(fs, path, cand)?
+    if fs.links.get_cloned(cand) is .Some(target) {
+        let _ = memtree_expand_link(mut w, target, path)?
+    } else if !fs.dirs.contains(cand) {
+        fail std.sys.io(if fs.files.contains(cand) { .NotDir } else { .NotFound }, path)
+    }
+}
+
+@derive(Copy)
+priv enum MemTreeLeafMode {
+    Follow,
+    NoFollow,
+    NoFollowIgnoreSlash,
+}
+
+/// Walks `raw_path` component by component through `fs`, following intermediate symbolic links
+/// before applying `..` and enforcing `std.path.MAX_SYMLINKS` (`ELOOP`). Returns `(key, need_dir)`
+/// where `need_dir` records a trailing slash (unless `NoFollowIgnoreSlash`), a terminal `.`,
+/// or a directory requirement from a followed link. `ResolveWalk` drops `.` components,
+/// so a terminal `.` must explicitly follow the preceding link and require an existing directory.
+priv fn memtree_walk_links_info(
+    fs: std.sim.MemTree,
+    raw_path: str,
+    mode: MemTreeLeafMode,
+) -> (str, bool) fails { std.sys.IoError } {
+    if raw_path.is_empty() { fail std.sys.io(.NotFound, raw_path) }
+    simfs_check_path(raw_path)?
+    let norm_in: str = memtree_slash(raw_path)
+    let ends_dot: bool = memtree_ends_in_dot(norm_in)
+    let need_existing_dir: bool = ends_dot
+    let need_dir: bool = (!(mode is .NoFollowIgnoreSlash) && std.sim.mem_tree_has_trailing_slash(raw_path)) || ends_dot
+    let follow_last: bool = mode is .Follow || ends_dot
+    let w: std.path.ResolveWalk = std.path.resolve_start("", norm_in)
+    loop {
+        match memtree_resolve_next(mut w) {
+            .None => {
+                let fin: str = std.path.resolve_finish(w)
+                if need_existing_dir {
+                    if fs.files.contains(fin) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
+                    }
+                    if !fs.dirs.contains(fin) {
+                        fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
+                    }
+                } else if need_dir {
+                    if fs.files.contains(fin) || (!follow_last && fs.links.contains(fin)) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
+                    }
+                }
+                break (fin, need_dir)
+            },
+            .Some(cand) => {
+                if !w.queue.is_empty() {
+                    memtree_walk_directory(fs, mut w, raw_path, cand)?
+                    continue
+                }
+                std.sim.mem_tree_require_parent(fs, raw_path, cand)?
+                if follow_last {
+                    if fs.links.get_cloned(cand) is .Some(target) {
+                        let link_norm: str = memtree_expand_link(mut w, target, raw_path)?
+                        if memtree_ends_in_dot(link_norm) {
+                            need_existing_dir = true
+                            need_dir = true
+                        } else if resolve_needs_dir_in(.Posix, link_norm) {
+                            need_dir = true
+                        }
+                        continue
+                    }
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Validates every traversed parent/dot/dot-dot directory component of `raw_path` (following
+/// intermediate symbolic links before applying `..`) and returns its normalized key without
+/// following a final symbolic link. When `require_dir_if_slash` is true and `raw_path` ends
+/// with `/`, rejects regular files/symlinks with `NotDir`.
+pub fn std.sim.mem_tree_walk(fs: std.sim.MemTree, raw_path: str, require_dir_if_slash: bool) -> str fails { std.sys.IoError } {
+    let mode: MemTreeLeafMode = if require_dir_if_slash { .NoFollow } else { .NoFollowIgnoreSlash }
+    let (p, _) = memtree_walk_links_info(fs, raw_path, mode)?
+    p
+}
+
+/// Walks `raw_path` through `fs` following both intermediate and final symbolic links (before
+/// applying `..`), rejecting non-directory or missing intermediate components and enforcing
+/// `std.path.MAX_SYMLINKS` (`ELOOP`).
+pub fn std.sim.mem_tree_walk_follow(fs: std.sim.MemTree, raw_path: str) -> str fails { std.sys.IoError } {
+    let (p, _) = memtree_walk_links_info(fs, raw_path, .Follow)?
+    p
+}
+
+pub fn std.sim.mem_tree_require_parent(fs: std.sim.MemTree, raw_path: str, norm: str) fails { std.sys.IoError } {
+    let parent: str = simfs_parent(norm);
+    if fs.files.contains(parent)
+        || fs.links.contains(parent)
+    {
+        fail std.sys.io(std.sys.IoKind.NotDir, raw_path)
+    } else if !fs.dirs.contains(parent) {
+        fail std.sys.io(std.sys.IoKind.NotFound, raw_path)
+    }
+}
+
+/// Validates `link_path` and `target` for symbolic link creation and returns the normalized link
+/// key without mutating `fs`, matching `std.os.symlink` error kinds and reporting `link_path`.
+priv fn memtree_symlink_path(fs: std.sim.MemTree, link_path: str, target: str) -> str fails { std.sys.IoError } {
+    if target.len() == 0u64 || link_path.len() == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, link_path)
+    };
+    if std.sim.mem_tree_has_nul(target) {
+        fail std.sys.io(std.sys.IoKind.Invalid, link_path)
+    };
+    let p: str = std.sim.mem_tree_walk(fs, link_path, true)?;
+    if std.sim.mem_tree_has_trailing_slash(link_path) {
+        if fs.dirs.contains(p) { fail std.sys.io(std.sys.IoKind.Exists, link_path) };
+        fail std.sys.io(std.sys.IoKind.NotDir, link_path)
+    };
+    if std.sim.mem_tree_has_dot_leaf(link_path)
+        || fs.dirs.contains(p)
+        || fs.files.contains(p)
+        || fs.links.contains(p)
+    {
+        fail std.sys.io(std.sys.IoKind.Exists, link_path)
+    };
+    std.sim.mem_tree_require_parent(fs, link_path, p)?;
+    p
+}
+
+pub fn std.sim.mem_tree_symlink(mut fs: std.sim.MemTree, link_path: str, target: str) fails { std.sys.IoError } {
+    let p: str = memtree_symlink_path(fs, link_path, target)?;
+    fs.links.insert(p, target.clone());
+}
+
+/// Resolves the target entry key for [[std.sys.Fs.set_times]] (`follow == true`) or
+/// [[std.sys.Fs.set_times_nofollow]] (`follow == false`), failing if missing or invalid (reporting
+/// `path`). A trailing slash forces symlink resolution and requires a directory target.
+pub fn std.sim.mem_tree_set_times_key(fs: std.sim.MemTree, path: str, follow: bool) -> str fails { std.sys.IoError } {
+    if follow || std.sim.mem_tree_has_trailing_slash(path) {
+        let resolved: str = std.sim.mem_tree_walk_follow(fs, path)?;
+        if fs.dirs.contains(resolved) || fs.files.contains(resolved) {
+            return resolved
+        };
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    };
+    let (_st, key): (std.sys.Stat, str) = std.sim.mem_tree_stat_key(fs, path)?;
+    key
+}
+
+/// Resolves `mtime` against a deterministic monotonic nanosecond counter (`1, 2, ...`), returning
+/// `None` for `FileTime.Omit`.
+pub fn std.sim.mem_tree_resolve_mtime(mut clock_ns: i64, mtime: std.sys.FileTime) -> Option<i64> {
+    match mtime {
+        std.sys.FileTime.Omit => Option.None,
+        std.sys.FileTime.Now => {
+            if clock_ns < std.i64.MAX { clock_ns = clock_ns + 1i64 };
+            Option.Some(clock_ns)
+        },
+        std.sys.FileTime.At { value } => Option.Some(value.ns),
+    }
+}
+
+/// Stores inode `id`'s modification timestamp in nanoseconds, omitting entries at epoch `0`.
+pub fn std.sim.mem_tree_store_mtime(mut mtimes: Map<u64, i64>, id: u64, ns: i64) {
+    if ns == 0i64 {
+        let _ = mtimes.shift_remove(id)
+    } else {
+        let _ = mtimes.insert(id, ns)
+    }
+}
+
+/// Reads inode `id`'s stored modification timestamp, defaulting to Unix epoch (`ns: 0`).
+pub fn std.sim.mem_tree_get_mtime(mtimes: Map<u64, i64>, id: u64) -> std.time.Timestamp {
+    if id == 0u64 || mtimes.is_empty() {
+        return std.time.Timestamp { ns: 0i64 }
+    };
+    match mtimes.get_view(id) {
+        Option.Some(v) => std.time.Timestamp { ns: v.to_owned() },
+        Option.None => std.time.Timestamp { ns: 0i64 },
+    }
+}
+
+priv fn memtree_file_key(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError } {
+    let p: str = std.sim.mem_tree_walk_follow(fs, path)?;
+    if fs.dirs.contains(p) {
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    };
+    p
+}
+
+pub fn std.sim.mem_tree_read(fs: std.sim.MemTree, path: str) -> Vec<u8> fails { std.sys.IoError } {
+    let p: str = memtree_file_key(fs, path)?;
+    try {
+        fs.files.get(p)?
+    } catch {
+        NotFound {} => fail std.sys.IoError {
+            kind: std.sys.IoKind.NotFound,
+            path: path.clone(),
+        },
+    }
+}
+
+priv fn memtree_has_child_view(keys: [str], dir: str) -> bool {
+    for k in keys {
+        if !std.path.is_root(k) && simfs_parent_is(k, dir) { break true }
+    } else { false }
+}
+
+/// Appends direct children of `dir` from `keys` with `kind` to `out`.
+pub fn std.sim.mem_tree_collect_children(keys: Vec<str>, dir: str, kind: std.sys.FileKind, mut out: Vec<std.sys.DirEntry>) {
+    for k in keys {
+        if !std.path.is_root(k) && simfs_parent_is(k, dir) {
+            match try { Option.Some(std.path.file_name(k)?) } catch { NotFound {} => Option<str>.None } {
+                Option.Some(name) if name.len > 0 => out.push(std.sys.DirEntry { name, kind }),
+                _ => (),
+            }
+        }
+    }
+}
+
+/// `std.sys.Fs.read_into` over `fs`: the file's bytes land in `into`.
+pub fn std.sim.mem_tree_read_into(fs: std.sim.MemTree, path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+    let p: str = memtree_file_key(fs, path)?;
+    match fs.files.get_view_str(p) {
+        Option.Some(bytes) => into.push_bytes(bytes.view_of()),
+        Option.None => fail std.sys.IoError {
+            kind: std.sys.IoKind.NotFound,
+            path: path.clone(),
+        },
+    }
+}
+
+/// `std.sys.Fs.read_text` over `fs`: the file's bytes as an owned `str`.
+pub fn std.sim.mem_tree_read_text(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError, std.Malformed } {
+    let p: str = memtree_file_key(fs, path)?;
+    match fs.files.get_view_str(p) {
+        Option.Some(bytes) => std.bytes.to_str(bytes.view_of())?,
+        Option.None => fail std.sys.IoError {
+            kind: std.sys.IoKind.NotFound,
+            path: path.clone(),
+        },
+    }
+}
+
+/// A file's bytes as an owned `str`, or `Malformed` when they are not UTF-8.
+pub fn std.sim.mem_tree_text(bytes: Vec<u8>) -> str fails { std.Malformed } {
+    std.bytes.to_str(bytes.view_of())?
+}
+
+/// `std.sys.Fs.write` over `fs`: a new file, or a directory refuses with `IsDir`.
+pub fn std.sim.mem_tree_write(mut fs: std.sim.MemTree, path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+    let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    if fs.dirs.contains(p) {
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    };
+    if std.sim.mem_tree_has_trailing_slash(path) {
+        fail std.sys.io(std.sys.IoKind.NotDir, path)
+    };
+    std.sim.mem_tree_require_parent(fs, path, p)?;
+    let _ = fs.links.shift_remove(p);
+    fs.files.insert(p, bytes.clone());
+}
+
+/// `std.sys.Fs.list` over `fs`: the direct children of `dir` (following symbolic links).
+pub fn std.sim.mem_tree_list(fs: std.sim.MemTree, dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+    let d: str = std.sim.mem_tree_walk_follow(fs, dir)?;
+    if fs.files.contains(d) {
+        fail std.sys.io(std.sys.IoKind.NotDir, dir)
+    } else if !fs.dirs.contains(d) {
+        fail std.sys.io(std.sys.IoKind.NotFound, dir)
+    } else {
+        let out: Vec<std.sys.DirEntry> = Vec.new();
+        std.sim.mem_tree_collect_children(fs.dirs.items(), d, std.sys.FileKind.Dir, mut out);
+        std.sim.mem_tree_collect_children(fs.files.keys(), d, std.sys.FileKind.File, mut out);
+        std.sim.mem_tree_collect_children(fs.links.keys(), d, std.sys.FileKind.Symlink, mut out);
+        out
+    }
+}
+
+/// `mem_tree_stat` together with the normalized key `MemTree` binds the inode to, walking and
+/// resolving `path` once so the layer's `stat` need not repeat the path walk.
+pub fn std.sim.mem_tree_stat_key(fs: std.sim.MemTree, path: str) -> (std.sys.Stat, str) fails { std.sys.IoError } {
+    // POSIX `lstat("/link/")` follows a trailing symlink through the trailing slash and answers the
+    // target's kind (a directory, or `NotDir` for a regular file), unlike statting the link itself.
+    if std.sim.mem_tree_has_trailing_slash(path) {
+        let resolved: str = std.sim.mem_tree_walk_follow(fs, path)?;
+        if fs.files.contains(resolved) {
+            fail std.sys.io(std.sys.IoKind.NotDir, path)
+        };
+        if fs.dirs.contains(resolved) {
+            return (memtree_meta(std.sys.FileKind.Dir, 0), resolved)
+        };
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    };
+    let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    if fs.dirs.contains(p) {
+        (memtree_meta(std.sys.FileKind.Dir, 0), p)
+    } else {
+        match fs.files.get_view_str(p) {
+            Option.Some(value) => (memtree_meta(std.sys.FileKind.File, value.len()), p),
+            Option.None => match fs.links.get_view_str(p) {
+                Option.Some(value) => (memtree_meta(std.sys.FileKind.Symlink, value.len), p),
+                Option.None => fail std.sys.io(std.sys.IoKind.NotFound, path),
+            },
+        }
+    }
+}
+
+/// `std.sys.Fs.stat` over `fs`: kind and length, with no time and no inode (a memory file has
+/// neither).
+pub fn std.sim.mem_tree_stat(fs: std.sim.MemTree, path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    let (st, _key) = std.sim.mem_tree_stat_key(fs, path)?;
+    st
+}
+
+/// The `std.sys.Stat` a `MemTree` entry of `kind` and `len` answers: no time, and inode `0`, since
+/// a memory file's bytes live in no inode the host numbers.
+priv fn memtree_meta(kind: std.sys.FileKind, len: u64) -> std.sys.Stat {
+    std.sys.Stat { kind, len, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+}
+
+/// `std.sys.Fs.remove` over `fs`: a file, a symlink or an empty directory.
+pub fn std.sim.mem_tree_remove(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    if path.len == 0u64 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    if std.sim.mem_tree_has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let norm_in: str = memtree_slash(path)
+    if memtree_ends_in_dotdot(norm_in) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    if memtree_ends_in_dot(norm_in) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    if std.path.is_root(p) {
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    } else if fs.files.shift_remove(p).is_some() || fs.links.shift_remove(p).is_some() {
+        ()
+    } else if fs.dirs.contains(p) {
+        if !memtree_dir_empty(fs, p) {
+            fail std.sys.io(std.sys.IoKind.NotEmpty, path)
+        };
+        let _ = fs.dirs.shift_remove(p)
+    } else {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+}
+
+priv fn memtree_dir_empty(fs: std.sim.MemTree, dir: str) -> bool {
+    !memtree_has_child_view(fs.dirs.items_view(), dir)
+        && !memtree_has_child_view(fs.files.keys_view(), dir)
+        && !memtree_has_child_view(fs.links.keys_view(), dir)
+}
+
+pub fn std.sim.mem_tree_moved(k: str, f: str, t: str) -> str { "$t${k[f.len..k.len]}" }
+
+/// `std.sys.Fs.rename` over `fs`: moves a file, symlink, or directory tree.
+pub fn std.sim.mem_tree_rename(mut fs: std.sim.MemTree, from: str, to: str) fails { std.sys.IoError } {
+    memtree_reject_dot_leaf(from)?;
+    memtree_reject_dot_leaf(to)?;
+    let f: str = std.sim.mem_tree_walk(fs, from, true)?;
+    let t: str = std.sim.mem_tree_walk(fs, to, true)?;
+    if fs.dirs.contains(f) {
+        if std.path.is_root(f) || std.path.is_root(t) {
+            fail std.sys.io(std.sys.IoKind.Invalid, from)
+        };
+        if f == t { return };
+        if std.sim.mem_tree_under(t, f) {
+            fail std.sys.io(std.sys.IoKind.Invalid, to)
+        };
+        std.sim.mem_tree_require_parent(fs, to, t)?;
+        if fs.files.contains(t) || fs.links.contains(t) {
+            fail std.sys.io(std.sys.IoKind.NotDir, to)
+        };
+        if fs.dirs.contains(t) {
+            if !memtree_dir_empty(fs, t) {
+                fail std.sys.io(std.sys.IoKind.NotEmpty, to)
+            };
+            let _ = fs.dirs.shift_remove(t);
+        };
+        let dirs: Vec<str> = [k.clone() for k in fs.dirs.items_view() if k == f || std.sim.mem_tree_under(k, f)];
+        let files: Vec<str> = [k.clone() for k in fs.files.keys_view() if std.sim.mem_tree_under(k, f)];
+        let links: Vec<str> = [k.clone() for k in fs.links.keys_view() if std.sim.mem_tree_under(k, f)];
+        if dirs.len() >= 4u64 {
+            fs.dirs.retain(|k| !(k == f || std.sim.mem_tree_under(k, f)));
+            for k in dirs { let _ = fs.dirs.insert(std.sim.mem_tree_moved(k, f, t)) }
+        } else {
+            for k in dirs {
+                let _ = fs.dirs.shift_remove(k);
+                let _ = fs.dirs.insert(std.sim.mem_tree_moved(k, f, t));
+            }
+        };
+        if files.len() >= 4u64 {
+            simfs_move_map_under(mut fs.files, f, t, false, files.len())
+        } else {
+            for k in files {
+                if fs.files.shift_remove(k) is Option.Some(data) {
+                    let _ = fs.files.insert(std.sim.mem_tree_moved(k, f, t), data);
+                }
+            }
+        };
+        if links.len() >= 4u64 {
+            simfs_move_map_under(mut fs.links, f, t, false, links.len())
+        } else {
+            for k in links {
+                if fs.links.shift_remove(k) is Option.Some(target) {
+                    let _ = fs.links.insert(std.sim.mem_tree_moved(k, f, t), target);
+                }
+            }
+        };
+        return
+    };
+    std.sim.mem_tree_require_parent(fs, to, t)?;
+    let dst_dir: bool = fs.dirs.contains(t);
+    if dst_dir || f == t {
+        if !fs.files.contains(f) && !fs.links.contains(f) {
+            fail std.sys.io(std.sys.IoKind.NotFound, from)
+        } else if dst_dir {
+            fail std.sys.io(std.sys.IoKind.IsDir, to)
+        };
+    } else if std.sim.mem_tree_has_trailing_slash(to) {
+        fail std.sys.io(std.sys.IoKind.NotDir, to)
+    } else {
+        try {
+            let data: Vec<u8> = fs.files.shift_remove(f).get()?;
+            let _ = fs.links.shift_remove(t);
+            fs.files.insert(t, data);
+        } catch {
+            NotFound {} => {
+                let target: str = fs.links.shift_remove(f) ?? fail std.sys.io(std.sys.IoKind.NotFound, from);
+                let _ = fs.files.shift_remove(t);
+                fs.links.insert(t, target);
+            }
+        }
+    }
+}
+
+priv struct MemTreeSnap {
+    dirs: Vec<str>,
+    file_keys: Vec<str>,
+    file_data: Vec<Vec<u8>>,
+    link_keys: Vec<str>,
+    link_targets: Vec<str>,
+}
+
+priv fn memtree_has_entry(fs: std.sim.MemTree, p: str) -> bool {
+    fs.files.contains(p) || fs.dirs.contains(p) || fs.links.contains(p)
+}
+
+priv fn memtree_exchange_paths(fs: std.sim.MemTree, from: str, to: str) -> (str, str) fails { std.sys.IoError } {
+    memtree_reject_dot_leaf(from)?;
+    memtree_reject_dot_leaf(to)?;
+    let f: str = std.sim.mem_tree_walk(fs, from, true)?;
+    let t: str = std.sim.mem_tree_walk(fs, to, true)?;
+    if !memtree_has_entry(fs, f) {
+        fail std.sys.io(std.sys.IoKind.NotFound, from)
+    };
+    if !memtree_has_entry(fs, t) {
+        fail std.sys.io(std.sys.IoKind.NotFound, to)
+    };
+    if std.path.is_root(f) {
+        fail std.sys.io(std.sys.IoKind.Invalid, from)
+    };
+    if std.path.is_root(t) {
+        fail std.sys.io(std.sys.IoKind.Invalid, to)
+    };
+    if f != t {
+        if std.sim.mem_tree_under(t, f) {
+            fail std.sys.io(std.sys.IoKind.Invalid, to)
+        };
+        if std.sim.mem_tree_under(f, t) {
+            fail std.sys.io(std.sys.IoKind.Invalid, from)
+        };
+    };
+    (f, t)
+}
+
+priv fn memtree_take_snap(mut fs: std.sim.MemTree, root: str, is_dir: bool) -> MemTreeSnap {
+    if !is_dir {
+        let file_keys: Vec<str> = Vec.new();
+        let file_data: Vec<Vec<u8>> = Vec.new();
+        let link_keys: Vec<str> = Vec.new();
+        let link_targets: Vec<str> = Vec.new();
+        if fs.files.shift_remove(root) is Option.Some(data) {
+            file_keys.push(root.clone());
+            file_data.push(move data);
+        } else if fs.links.shift_remove(root) is Option.Some(target) {
+            link_keys.push(root.clone());
+            link_targets.push(move target);
+        };
+        return MemTreeSnap { dirs: Vec.new(), file_keys, file_data, link_keys, link_targets }
+    };
+    let dirs: Vec<str> = [k.clone() for k in fs.dirs.items_view() if simfs_under(k, root)];
+    for k in dirs { let _ = fs.dirs.shift_remove(k) };
+    let fks: Vec<str> = [k.clone() for k in fs.files.keys_view() if simfs_under(k, root)];
+    let file_keys: Vec<str> = Vec.with_capacity(fks.len());
+    let file_data: Vec<Vec<u8>> = Vec.with_capacity(fks.len());
+    for k in fks {
+        if fs.files.shift_remove(k) is Option.Some(data) {
+            file_keys.push(k.clone());
+            file_data.push(move data);
+        }
+    };
+    let lks: Vec<str> = [k.clone() for k in fs.links.keys_view() if simfs_under(k, root)];
+    let link_keys: Vec<str> = Vec.with_capacity(lks.len());
+    let link_targets: Vec<str> = Vec.with_capacity(lks.len());
+    for k in lks {
+        if fs.links.shift_remove(k) is Option.Some(target) {
+            link_keys.push(k.clone());
+            link_targets.push(move target);
+        }
+    };
+    MemTreeSnap { dirs, file_keys, file_data, link_keys, link_targets }
+}
+
+priv fn memtree_put_snap(mut fs: std.sim.MemTree, move snap: MemTreeSnap, src: str, dst: str) {
+    let MemTreeSnap { dirs, file_keys, file_data, link_keys, link_targets } = move snap;
+    for k in dirs {
+        let _ = fs.dirs.insert(std.sim.mem_tree_moved(k, src, dst));
+    };
+    while (try file_keys.pop()) is Result.Ok(k) {
+        if (try file_data.pop()) is Result.Ok(data) {
+            let _ = fs.files.insert(std.sim.mem_tree_moved(k, src, dst), move data);
+        }
+    };
+    while (try link_keys.pop()) is Result.Ok(k) {
+        if (try link_targets.pop()) is Result.Ok(target) {
+            let _ = fs.links.insert(std.sim.mem_tree_moved(k, src, dst), move target);
+        }
+    };
+}
+
+priv fn memtree_swap_checked(mut fs: std.sim.MemTree, f: str, t: str, f_is_dir: bool, t_is_dir: bool) {
+    let sf: MemTreeSnap = memtree_take_snap(mut fs, f, f_is_dir);
+    let st: MemTreeSnap = memtree_take_snap(mut fs, t, t_is_dir);
+    memtree_put_snap(mut fs, move sf, f, t);
+    memtree_put_snap(mut fs, move st, t, f);
+}
+
+priv fn memtree_take_ino(mut ino: Map<str, u64>, root: str, is_dir: bool) -> (Vec<str>, Vec<u64>) {
+    if !is_dir {
+        let keys: Vec<str> = Vec.new();
+        let ids: Vec<u64> = Vec.new();
+        if ino.shift_remove(root) is Option.Some(id) {
+            keys.push(root.clone());
+            ids.push(id);
+        };
+        return (keys, ids)
+    };
+    let matched: Vec<str> = [k.clone() for k in ino.keys_view() if simfs_under(k, root)];
+    let keys: Vec<str> = Vec.with_capacity(matched.len());
+    let ids: Vec<u64> = Vec.with_capacity(matched.len());
+    for k in matched {
+        if ino.shift_remove(k) is Option.Some(id) {
+            keys.push(k.clone());
+            ids.push(id);
+        }
+    };
+    (keys, ids)
+}
+
+/// Swaps path-to-inode bindings for two validated, disjoint, non-equal entries `f` and `t`
+/// (including descendants when `f_is_dir` or `t_is_dir` is true).
+priv fn memtree_exchange_ino(mut ino: Map<str, u64>, f: str, t: str, f_is_dir: bool, t_is_dir: bool) {
+    let (fk, fi): (Vec<str>, Vec<u64>) = memtree_take_ino(mut ino, f, f_is_dir);
+    let (tk, ti): (Vec<str>, Vec<u64>) = memtree_take_ino(mut ino, t, t_is_dir);
+    for i in 0u64..fk.len() {
+        let _ = ino.insert(std.sim.mem_tree_moved(fk[i], f, t), fi[i]);
+    };
+    for i in 0u64..tk.len() {
+        let _ = ino.insert(std.sim.mem_tree_moved(tk[i], t, f), ti[i]);
+    };
+}
+
+/// `std.sys.Fs.exchange` over `fs`: atomically swaps two existing entries (files, symlinks, or
+/// directory trees, including mixed kinds) without following trailing symlinks.
+pub fn std.sim.mem_tree_exchange(mut fs: std.sim.MemTree, from: str, to: str) fails { std.sys.IoError } {
+    let (f, t): (str, str) = memtree_exchange_paths(fs, from, to)?;
+    if f != t {
+        let f_is_dir: bool = fs.dirs.contains(f);
+        let t_is_dir: bool = fs.dirs.contains(t);
+        memtree_swap_checked(mut fs, f, t, f_is_dir, t_is_dir);
+    }
+}
+
+/// `std.sys.Fs.exchange` over `fs` and its accompanying path-to-inode map `ino`.
+pub fn std.sim.mem_tree_exchange_with_ino(mut fs: std.sim.MemTree, mut ino: Map<str, u64>, from: str, to: str) fails { std.sys.IoError } {
+    let (f, t): (str, str) = memtree_exchange_paths(fs, from, to)?;
+    if f != t {
+        let f_is_dir: bool = fs.dirs.contains(f);
+        let t_is_dir: bool = fs.dirs.contains(t);
+        memtree_swap_checked(mut fs, f, t, f_is_dir, t_is_dir);
+        memtree_exchange_ino(mut ino, f, t, f_is_dir, t_is_dir);
+    }
+}
+
+/// `std.sys.Fs.create_dir` over `fs`.
+pub fn std.sim.mem_tree_create_dir(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    let p: str = std.sim.mem_tree_walk(fs, path, false)?;
+    if std.sim.mem_tree_has_dot_leaf(path)
+        || fs.dirs.contains(p)
+        || fs.files.contains(p)
+        || fs.links.contains(p)
+    {
+        fail std.sys.io(std.sys.IoKind.Exists, path)
+    };
+    std.sim.mem_tree_require_parent(fs, path, p)?;
+    fs.dirs.insert(p);
+    ()
+}
+
+/// `std.sys.Fs.exists` over `fs`: a file, directory or symlink at `path`; `""` is nothing.
+pub fn std.sim.mem_tree_exists(fs: std.sim.MemTree, path: str) -> bool fails { std.sys.IoError } {
+    if path.len == 0 {
+        false
+    } else {
+        if std.sim.mem_tree_has_nul(path) {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        };
+        try {
+            if std.sim.mem_tree_has_trailing_slash(path) {
+                let _ = std.sim.mem_tree_stat_key(fs, path)?;
+                true
+            } else {
+                let p: str = std.sim.mem_tree_walk(fs, path, false)?;
+                fs.dirs.contains(p) || fs.files.contains(p) || fs.links.contains(p)
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                std.sys.IoKind.NotFound | std.sys.IoKind.NotDir => false,
+                _ => fail std.sys.io(kind, path),
+            },
+        }
+    }
+}
+
+/// Creates each missing directory before stepping through `..`. Empty paths fail
+/// `Invalid` (matching `std.os.mkdir_all`). A final symlink is accepted as-is, but
+/// intermediate symlinks must lead to existing directories. A blocking file fails `Exists`
+/// at that step, or `NotDir` on the original path when traversed by `..` or a terminal `.`.
+pub fn std.sim.mem_tree_make_dir_all(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    if path.is_empty() { fail std.sys.io(.Invalid, path) }
+    simfs_check_path(path)?
+    let norm = memtree_slash(path)
+    let ends_dot = memtree_ends_in_dot(norm)
+    let w = std.path.resolve_start("", norm)
+    // The caller's remaining components sit below the expanded target on the queue.
+    let remaining: Option<u64> = .None
+    while memtree_resolve_next(mut w) is .Some(cand) {
+        if remaining is .Some(base) && w.queue.len() >= base {
+            memtree_walk_directory(fs, mut w, path, cand)?
+            continue
+        }
+        remaining = .None
+        if fs.dirs.contains(cand) { continue }
+        if fs.links.get_cloned(cand) is .Some(target) {
+            if !w.queue.is_empty() || ends_dot {
+                remaining = .Some(w.queue.len())
+                let _ = memtree_expand_link(mut w, target, path)?
+            }
+            continue
+        }
+        if fs.files.contains(cand) {
+            let terminal_dot = w.queue.is_empty() && ends_dot
+            if terminal_dot || resolve_next_is_parent(w) { fail std.sys.io(.NotDir, path) }
+            fail std.sys.io(.Exists, cand)
+        }
+        std.sim.mem_tree_require_parent(fs, path, cand)?
+        let _ = fs.dirs.insert(cand)
+    }
+}
+
+/// Whether `key` lies inside directory `dir`, at any depth.
+pub fn std.sim.mem_tree_under(key: str, dir: str) -> bool {
+    if dir == "/" {
+        key.len > 1 && key.byte(0) == 47
+    } else {
+        key.len > dir.len && key.starts_with(dir) && key.byte(dir.len) == 47
+    }
+}
+
+/// `std.sys.Fs.remove_tree` over `fs`: a file or symlink, or a directory and everything under
+/// it. A missing `path` is done; empty paths and terminal `.`/`..` fail `Invalid` before symlink
+/// resolution, a trailing separator rejects a regular file with `NotDir` while still unlinking a
+/// final symlink without touching its target (matching `std.os.remove_all`), and a root refuses
+/// with `IsDir`, as `remove` does.
+pub fn std.sim.mem_tree_remove_tree(mut fs: std.sim.MemTree, path: str) fails { std.sys.IoError } {
+    if path.is_empty() { fail std.sys.io(.Invalid, path) }
+    memtree_reject_dot_leaf(path)?;
+    let p: str = try {
+        std.sim.mem_tree_walk(fs, path, false)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        e => fail e,
+    };
+    if std.path.is_root(p) {
+        fail std.sys.io(std.sys.IoKind.IsDir, path)
+    } else if std.sim.mem_tree_has_trailing_slash(path) && fs.files.contains(p) {
+        fail std.sys.io(.NotDir, path)
+    } else if fs.files.shift_remove(p).is_some() || fs.links.shift_remove(p).is_some() {
+        ()
+    } else if fs.dirs.contains(p) {
+        if !fs.files.is_empty() { fs.files.retain(|k, _v| !std.sim.mem_tree_under(k, p)) };
+        if !fs.links.is_empty() { fs.links.retain(|k, _v| !std.sim.mem_tree_under(k, p)) };
+        fs.dirs.retain(|k| k != p && !std.sim.mem_tree_under(k, p))
+    }
+}
+
+/// `std.sys.Fs.read_link` over `fs`: the symlink's target, `Invalid` on anything else.
+pub fn std.sim.mem_tree_read_link(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError } {
+    let p: str = std.sim.mem_tree_walk(fs, path, true)?;
+    try { fs.links.get(p)? } catch {
+        NotFound {} => fail std.sys.IoError {
+            kind: if fs.dirs.contains(p) || fs.files.contains(p) { std.sys.IoKind.Invalid } else { std.sys.IoKind.NotFound },
+            path: path.clone(),
+        },
+    }
+}
+
+/// `std.sys.Fs.resolve` over `fs`: walks `.` and `..` and follows symlinks to the final path,
+/// clamping `..` at `.` for relative keys and `/` for absolute keys. Fails
+/// `NotFound` or `NotDir` before folding `..` across a missing or non-directory component
+/// (matching POSIX path resolution while leaving missing trailing components folded).
+pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError } {
+    if path.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    if std.sim.mem_tree_has_nul(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let norm_in = memtree_slash(path)
+    let w = std.path.resolve_start("", norm_in)
+    let need_dir = resolve_needs_dir_in(.Posix, norm_in)
+    let missing = false
+    loop {
+        match memtree_resolve_next(mut w) {
+            .None => {
+                let fin = std.path.resolve_finish(w)
+                if need_dir && !missing && fs.files.contains(fin) {
+                    fail std.sys.io(std.sys.IoKind.NotDir, path)
+                }
+                break fin
+            },
+            .Some(cand) => {
+                if missing {
+                    if resolve_next_is_parent(w) {
+                        fail std.sys.io(std.sys.IoKind.NotFound, path)
+                    }
+                    continue
+                }
+                if fs.files.contains(simfs_parent(cand)) {
+                    fail std.sys.io(std.sys.IoKind.NotDir, path)
+                }
+                if fs.links.get_cloned(cand) is .Some(link) {
+                    if std.sim.mem_tree_has_nul(link) {
+                        fail std.sys.io(.Invalid, path)
+                    }
+                    let link_norm = memtree_slash(link)
+                    resolve_follow_link(mut w, link_norm, path, mut need_dir)?
+                } else if !w.queue.is_empty() {
+                    if fs.files.contains(cand) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, path)
+                    }
+                    if !fs.dirs.contains(cand) {
+                        if resolve_next_is_parent(w) {
+                            fail std.sys.io(std.sys.IoKind.NotFound, path)
+                        }
+                        missing = true
+                    }
+                }
+                continue
+            },
+        }
+    }
+}

@@ -1,0 +1,779 @@
+/// Sequence, slice, UTF-8 string, and dynamic buffer lowering for the
+/// shared native backend.
+namespace compiler
+
+/// Ptr names the physical cell. A view stays a pair even when BIR adds
+/// a logical dereference. Only a real 24-byte string has a tag at +23.
+fn NativeCode.parts(mut c: NativeCode, string: bool) {
+    c.ld(.Acc, .Ptr, 0)
+    c.ld(.A3, .Ptr, 8)
+    if !string { return }
+    let done = c.label()
+    c.read(.Tmp, .Ptr, SSO_MAX_LEN.to_i32(), 1)
+    c.mask(.Tmp, SSO_TAG_KIND_MASK)
+    if c.x86() { cmp_ri(mut c.x, .R10, SSO_TAG_BASE.to_i32()) } else { cmp_imm(mut c.a, .X10, SSO_TAG_BASE.to_u32()) }
+    c.branch(.Ne, done)
+    c.mov(.Acc, .Ptr)
+    c.read(.A3, .Ptr, SSO_MAX_LEN.to_i32(), 1)
+    c.mask(.A3, SSO_LEN_MASK)
+    c.bind(done)
+}
+fn NativeCode.pair(mut c: NativeCode, base: G, at: i32) {
+    c.st(base, at, .Acc)
+    c.st(base, at + 8, .A3)
+}
+fn NativeCode.borrowed(mut c: NativeCode, base: G, at: i32) {
+    c.pair(base, at)
+    c.imm(.Tmp, std.rt.STR_CAP_BORROWED)
+    c.st(base, at + 16, .Tmp)
+}
+fn NativeCode.sequence_at(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
+    match b.m.types[ty.to_u64()] {
+        .Array { len, .. } => { c.mov(.Acc, .Ptr); c.imm(.A3, len.to_u64()) }
+        .View { elem } | .Mut { elem } => if view_is_pair(b.m, elem) { c.parts(false) }
+            else { c.ld(.Ptr, .Ptr, 0); c.sequence_at(b, elem)? }
+        .Slice | .Buf => c.parts(false)
+        .Str => c.parts(true)
+        _ => fail NativeGap.Place(.ExpectedSequence)
+    }
+}
+fn NativeCode.sequence(mut c: NativeCode, b: NativeBody, p: BirPlace) fails { NativeGap } {
+    c.place(b, p)?
+    c.sequence_at(b, native_place_cell_ty(b.m, b.f, p))?
+}
+fn NativeCode.seq_reg(mut c: NativeCode, b: NativeBody, r: u32) fails { NativeGap } {
+    c.reg_addr(b, .Ptr, r)
+    c.sequence_at(b, b.ty(r))?
+}
+priv fn NativeCode.bounds(mut c: NativeCode, b: NativeBody) {
+    c.cmp(.Acc, .Tmp)
+    c.guard(b, .Hs, .BoundsWithIndex)
+}
+fn NativeCode.check_bounds(mut c: NativeCode, b: NativeBody, p: BirPlace, index: u32) fails { NativeGap } {
+    c.sequence(b, p)?
+    c.mov(.Tmp, .A3)
+    c.get(b, .Acc, index)?
+    c.bounds(b)
+}
+fn NativeCode.scale(mut c: NativeCode, r: G, stride: u64) {
+    if stride == 1 { return }
+    if stride > 0 && (stride & (stride - 1)) == 0 {
+        c.shl(r, stride.trailing_zeros().to_u32())
+        return
+    }
+    c.imm(.Tmp, stride)
+    if c.x86() { imul_rr(mut c.x, r.x(), .R10) } else { mul(mut c.a, r.arm(), r.arm(), .X10) }
+}
+/// Subtract width from length rather than allowing index+width to wrap.
+fn NativeCode.element(mut c: NativeCode, b: NativeBody, index: u32, bounds: Bounds, width: u64, stride: u64) fails { NativeGap } {
+    c.mov(.Ptr, .Acc)
+    c.get(b, .Acc, index)?
+    if !(bounds is .Proved) {
+        if width == 1 { c.mov(.Tmp, .A3); c.bounds(b) }
+        else {
+            let bad = c.failure(b, .Kind(.BoundsCheck))
+            c.imm(.Tmp, width)
+            c.sub(.A3, .Tmp)
+            c.branch(.Lo, bad)
+            c.cmp(.Acc, .A3)
+            c.branch(.Hi, bad)
+        }
+    }
+    c.scale(.Acc, stride)
+    c.add(.Ptr, .Acc)
+}
+
+priv fn NativeCode.range(mut c: NativeCode, b: NativeBody, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
+    c.get(b, .A2, start)?
+    c.get(b, .A4, end)?
+    if bounds is .Proved { return }
+    let bad = c.failure(b, .Kind(.BoundsCheck))
+    c.cmp(.A2, .A4)
+    c.branch(.Hi, bad)
+    c.cmp(.A4, .A3)
+    c.branch(.Hi, bad)
+}
+priv fn NativeCode.subrange(mut c: NativeCode, stride: u64) {
+    c.mov(.A3, .A4)
+    c.sub(.A3, .A2)
+    c.scale(.A2, stride)
+    c.add(.Acc, .A2)
+}
+fn NativeCode.subslice(mut c: NativeCode, b: NativeBody, dst: u32, ty: u32, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
+    let stride = c.size(b, ty)?
+    c.range(b, start, end, bounds)?
+    c.subrange(stride)
+    c.pair(.Fp, b.reg(dst))
+}
+priv fn native_array_len(m: BirModule, ty: u32) -> Option<u64> {
+    let cur = ty
+    for _ in 0..m.types.len() {
+        let idx = cur.to_u64()
+        if idx >= m.types.len() { return .None }
+        match m.types[idx] {
+            .Array { len, .. } => return .Some(len.to_u64())
+            .View { elem } | .Mut { elem } if elem.to_u64() < m.types.len() && !view_is_pair(m, elem) => cur = elem
+            _ => return .None
+        }
+    }
+    .None
+}
+/// Match `push_buf_slice`: check bounds first, emit an aligned non-null
+/// sentinel for `[T; 0]` or a null backing pointer, and offset every non-null
+/// backing pointer (including empty windows on live buffers).
+priv fn native_buf_slice(mut c: NativeCode, b: NativeBody, dst: u32, ty: u32, place: BirPlace, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
+    c.sequence(b, place)?
+    let l = b.layout(mut c.memo, ty)?
+    c.range(b, start, end, bounds)?
+    c.mov(.A3, .A4)
+    c.sub(.A3, .A2)
+    match native_array_len(b.m, native_place_cell_ty(b.m, b.f, place)) {
+        .Some(len) if len == 0 => c.sentinel(b, l.align)?
+        .Some => { c.scale(.A2, l.size); c.add(.Acc, .A2) }
+        .None => {
+            let empty = c.label()
+            let done = c.label()
+            c.zero_flags(.Acc)
+            c.branch(.Eq, empty)
+            c.scale(.A2, l.size)
+            c.add(.Acc, .A2)
+            c.jump(done)
+            c.bind(empty)
+            c.sentinel(b, l.align)?
+            c.bind(done)
+        }
+    }
+    c.pair(.Fp, b.reg(dst))
+}
+fn NativeCode.little(mut c: NativeCode, b: NativeBody, dst: u32, src: u32, index: u32, bounds: Bounds, n: u64) fails { NativeGap } {
+    c.seq_reg(b, src)?
+    c.element(b, index, bounds, n, 1)?
+    c.read(.Acc, .Ptr, 0, n)
+    c.put(b, dst, .Acc)?
+}
+/// Wipe the payload, not the handle. No elidable call or speculative
+/// store into a zero-length slice's sentinel.
+fn NativeCode.wipe(mut c: NativeCode, b: NativeBody, place: BirPlace) fails { NativeGap } {
+    if !b.dev && !c.x86() { fail NativeGap.Op(.VolatileZero) }
+    let pty = place_ty(b.f, place)
+    let elem_ty = match b.m.types[pty.to_u64()] {
+        .Slice { elem } => elem
+        .Mut { elem } | .View { elem } => match b.m.types[elem.to_u64()] {
+            .Slice { elem: e } => e
+            _ => fail NativeGap.Place(.ExpectedSequence)
+        }
+        _ => fail NativeGap.Place(.ExpectedSequence)
+    }
+    let stride = b.layout(mut c.memo, elem_ty)?.size
+    if stride == 0 {
+        if place.projections.len() > 0 { c.place(b, place)? }
+        return
+    }
+    c.sequence(b, place)?
+    let done = c.label()
+    let again = c.label()
+    c.zero_flags(.A3)
+    c.branch(.Eq, done)
+    if stride > 1 {
+        c.imm(.Tmp, 0x7fff_ffff_ffff_ffffu64 / stride)
+        c.cmp(.A3, .Tmp)
+        c.branch(.Hi, c.trap)
+        c.scale(.A3, stride)
+    }
+    c.imm(.Tmp, 0)
+    c.bind(again)
+    c.write(.Acc, 0, .Tmp, 1)
+    c.addr(.Acc, .Acc, 1)
+    c.addr(.A3, .A3, -1)
+    c.zero_flags(.A3)
+    c.branch(.Ne, again)
+    c.bind(done)
+}
+
+/// Return a non-null pointer to actual storage, even for an over-aligned
+/// zero-length slice. A local literal can move with the image, so round
+/// within a reserved interval, not relative to an assumed image alignment.
+/// On ARM64, the reserved interval sits in one deferred tail stub per image
+/// reached via 26-bit `bl` so large alignments never sit inside 19-bit
+/// conditional-branch span and `rodata` stays empty for dev objects.
+priv fn NativeCode.sentinel(mut c: NativeCode, b: NativeBody, align: u64) fails { NativeGap } {
+    if c.x86() && b.dev && align <= BUF_DATA_ALIGN { c.address(.Acc, "__blood_buf_empty"); return }
+    if align > 1048576 { fail NativeGap.Extent(align) }
+    if !c.x86() && align > 4 {
+        if c.arm64_sentinel_bytes == 0 { c.arm64_sentinel = c.label() }
+        let need = native_align(align, 4)
+        if need > c.arm64_sentinel_bytes { c.arm64_sentinel_bytes = need }
+        bl(mut c.a, c.arm64_sentinel)
+    } else {
+        c.cstring(.Acc, "")
+        if align <= 4 { return }
+        c.x.consts.zeros(align)
+    }
+    c.addr(.Acc, .Acc, (align - 1).to_i32())
+    c.mask(.Acc, 0u64.wrapping_sub(align))
+}
+/// Emit the shared deferred ARM64 sentinel stub and its zeroed interval after
+/// every lowered body and trap block, keeping `.text` 4-byte aligned.
+priv fn flush_arm64_sentinel(mut c: NativeCode) {
+    if c.arm64_sentinel_bytes == 0 { return }
+    c.bind(c.arm64_sentinel)
+    require_arm64_fit(adr_offset(mut c.a, .X9, 8))
+    ret_lr(mut c.a)
+    c.a.bytes.zeros(c.arm64_sentinel_bytes)
+}
+/// Raw-parts validation has no language trap site. Check the complete
+/// allocation, including the trailing guard, before adopting its pointer.
+fn NativeCode.from_parts(mut c: NativeCode, b: NativeBody, dst: u32, elem: u32, data: u32, len: u32, cap: Option<u32>) fails { NativeGap } {
+    let l = b.layout(mut c.memo, elem)?
+    let at = b.reg(dst)
+    let full = c.label()
+    let done = c.label()
+    let bad = c.trap
+    c.get(b, .Acc, data)?
+    c.get(b, .A3, len)?
+    if cap is .Some(r) {
+        c.get(b, .A2, r)?
+        c.cmp(.A3, .A2)
+        c.branch(.Hi, bad)
+        c.zero_flags(.A2)
+        c.branch(.Ne, full)
+        c.zero_flags(.Acc)
+        c.branch(.Ne, bad)
+    } else {
+        c.mov(.A2, .A3)
+        c.zero_flags(.A3)
+        c.branch(.Ne, full)
+        c.sentinel(b, l.align)?
+    }
+    c.jump(done)
+    c.bind(full)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, bad)
+    c.imm(.Tmp, CAP_LIMIT)
+    c.cmp(.A2, .Tmp)
+    c.branch(.Hs, bad)
+    let a = if cap is .Some && l.align < 8 { 8u64 } else { l.align }
+    if a > 0x8000_0000u64 { fail NativeGap.Extent(a) }
+    if a > 1 {
+        c.mov(.Tmp, .Acc)
+        c.mask(.Tmp, a - 1)
+        c.zero_flags(.Tmp)
+        c.branch(.Ne, bad)
+    }
+    let guard = if cap is .Some { RT_BUF_GUARD_BYTES } else { 0u64 }
+    if l.size != 0 {
+        c.imm(.Tmp, (0x7fff_ffff_ffff_ffffu64 - guard) / l.size)
+        c.cmp(.A2, .Tmp)
+        c.branch(.Hi, bad)
+    }
+    let extent = if cap is .Some { c.mov(.Ptr, .A2); G.Ptr } else { G.A2 }
+    c.scale(extent, l.size)
+    if guard != 0 { c.addr(extent, extent, guard.to_i32()) }
+    c.add(extent, .Acc)
+    c.branch(.Carry, bad)
+    c.bind(done)
+    if cap is .Some { c.st(.Fp, at + 16, .A2) }
+    c.pair(.Fp, at)
+}
+
+/// Every literal is immortal: a pointer into read-only storage and cap zero (not the string
+/// length). Never pack a short literal inline into its frame cell: a view of the literal (a
+/// returned `b"\n"`, `[u8]` coercion) would then point into this frame and dangle after return.
+fn NativeCode.string(mut c: NativeCode, b: NativeBody, dst: u32, text: str) {
+    c.cstring(.Acc, text)
+    c.imm(.A3, text.len)
+    c.imm(.Tmp, 0)
+    c.pair(.Fp, b.reg(dst))
+    c.st(.Fp, b.reg(dst) + 16, .Tmp)
+}
+
+fn NativeCode.text_eq(mut c: NativeCode, b: NativeBody, dst: u32, lhs: u32, rhs: u32) fails { NativeGap } {
+    c.seq_reg(b, lhs)?
+    c.mov(.A0, .Acc)
+    c.mov(.A2, .A3)
+    c.seq_reg(b, rhs)?
+    c.mov(.A1, .Acc)
+    let done = c.label()
+    c.imm(.Acc, 0)
+    c.cmp(.A2, .A3)
+    c.branch(.Ne, done)
+    c.imm(.Acc, 1)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.call_c(b, "memcmp")
+    let ret = c.result()
+    c.mask(ret, 0xffff_ffff)
+    c.zero_flags(ret)
+    c.set(.Acc, .Eq)
+    c.bind(done)
+    c.put(b, dst, .Acc)?
+}
+fn NativeCode.text_arg(mut c: NativeCode, b: NativeBody, r: u32, d: G, off: i32) fails { NativeGap } {
+    if b.m.types[b.ty(r).to_u64()] is .Str { c.reg_addr(b, d, r); return }
+    if b.frame.saved == 0 { fail NativeGap.Frame(.MissingStringScratch) }
+    c.seq_reg(b, r)?
+    c.borrowed(.Fp, b.frame.saved + off)
+    c.addr(d, .Fp, b.frame.saved + off)
+}
+/// Proved range bounds do not prove UTF-8 boundaries.
+priv fn NativeCode.boundary(mut c: NativeCode, index: G, bad: Label) {
+    let good = c.label()
+    c.cmp(index, .A3)
+    c.branch(.Eq, good)
+    c.mov(.Tmp, .Acc)
+    c.add(.Tmp, index)
+    c.read(.Tmp, .Tmp, 0, 1)
+    c.mask(.Tmp, 0xc0)
+    c.imm(.Ptr, 0x80)
+    c.cmp(.Tmp, .Ptr)
+    c.branch(.Eq, bad)
+    c.bind(good)
+}
+fn NativeCode.str_slice(mut c: NativeCode, b: NativeBody, dst: u32, src: u32, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
+    c.seq_reg(b, src)?
+    c.range(b, start, end, bounds)?
+    match b.m.types[b.ty(dst).to_u64()] {
+        .Str => {
+            if !b.dev { fail NativeGap.Op(.StrSlice) }
+            b.require_buf()?
+            let borrowed = b.f.counted is .Some(o) && o.regs[dst.to_u64()].borrowed
+            c.text_arg(b, src, .A1, 0)?
+            c.reg_addr(b, .A0, dst)
+            c.mov(.A3, .A4)
+            c.imm(.A4, if borrowed { 1 } else { 0 })
+            c.helper(b.sites, .A5, "str_slice_v2")
+        }
+        .View | .Mut => {
+            let bad = c.failure(b, .Kind(.Utf8Boundary))
+            c.boundary(.A2, bad)
+            c.boundary(.A4, bad)
+            c.subrange(1)
+            c.pair(.Fp, b.reg(dst))
+        }
+        _ => fail NativeGap.Layout(b.ty(dst))
+    }
+}
+fn NativeCode.copy_text(mut c: NativeCode, b: NativeBody, dst: u32, inline_empty: bool) {
+    let done = c.label()
+    if inline_empty {
+        let full = c.label()
+        c.zero_flags(.A3)
+        c.branch(.Ne, full)
+        c.imm(.Acc, 0)
+        c.pair(.Fp, b.reg(dst))
+        c.imm(.Tmp, 0x8000_0000_0000_0000)
+        c.st(.Fp, b.reg(dst) + 16, .Tmp)
+        c.jump(done)
+        c.bind(full)
+    }
+    c.reg_addr(b, .A0, dst)
+    c.mov(.A1, .Acc)
+    c.mov(.A2, .A3)
+    c.helper(b.sites, .A3, "str_copy_bytes")
+    c.bind(done)
+}
+fn NativeCode.str_view(mut c: NativeCode, b: NativeBody, dst: u32, place: BirPlace, start: u32, end: u32, bounds: Bounds) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.BufStrView) }
+    b.require_buf()?
+    c.sequence(b, place)?
+    c.imm(.Tmp, 0)
+    c.zero_flags(.Acc)
+    c.take_if(.Eq, .A3, .Tmp)
+    c.range(b, start, end, bounds)?
+    c.subrange(1)
+    let ready = c.label()
+    let empty = c.label()
+    c.zero_flags(.A3)
+    c.branch(.Eq, empty)
+    c.pair(.Fp, b.frame.saved)
+    c.mov(.A0, .Acc)
+    c.mov(.A1, .A3)
+    c.call_sym("blood_dev_str_utf8_valid")
+    let ret = c.result()
+    c.mask(ret, 255)
+    c.zero_flags(ret)
+    c.guard(b, .Eq, .Kind(.Utf8Boundary))
+    c.ld(.Acc, .Fp, b.frame.saved)
+    c.ld(.A3, .Fp, b.frame.saved + 8)
+    c.jump(ready)
+    c.bind(empty)
+    c.cstring(.Acc, "")
+    c.bind(ready)
+    match b.m.types[b.ty(dst).to_u64()] {
+        .View => c.pair(.Fp, b.reg(dst))
+        .Str if b.f.counted is .Some(o) && o.regs[dst.to_u64()].borrowed => c.borrowed(.Fp, b.reg(dst))
+        .Str => c.copy_text(b, dst, false)
+        _ => fail NativeGap.Layout(b.ty(dst))
+    }
+}
+
+/// Buffer reads are either a projected place or a path through one
+/// provider-owned, baked constant. A read must never make the latter unique.
+priv fn NativeCode.buf_source(mut c: NativeCode, b: NativeBody, source: BirBufRead) fails { NativeGap } {
+    match source {
+        .Place { place } => c.sequence(b, place)?
+        .Const { def, fields } => {
+            if !native_ensure_consts(mut c, b.m) { fail NativeGap.Const(.UnknownBuffer) }
+            let row_opt: Option<u64> = match c.consts { .Some(index) => const_row(index, def), .None => .None }
+            let row = row_opt ?? fail NativeGap.Const(.UnknownBuffer)
+            let ty = b.m.consts[row].ty
+            c.global(b, def)?
+            for i in fields {
+                let off = c.offset(b, ty, .None, i)?
+                c.addr(.Ptr, .Ptr, off)
+                ty = field_ty_at_in(b.m, c.memo, ty, i) ?? fail NativeGap.Layout(ty)
+            }
+            c.sequence_at(b, ty)?
+        }
+    }
+}
+priv fn NativeBody.item(b: NativeBody, p: BirPlace) -> u32 fails { NativeGap } {
+    let ty = place_ty(b.f, p)
+    match b.m.types[ty.to_u64()] {
+        .Buf { elem } | .Slice { elem } | .Array { elem, .. } => elem
+        _ => fail NativeGap.Layout(ty)
+    }
+}
+fn NativeBody.require_buf(b: NativeBody) fails { NativeGap } {
+    if !b.dev || b.frame.saved == 0 { fail NativeGap.Ownership(.UnsolvedBufferOwnership) }
+}
+fn NativeCode.stride(c: NativeCode, size: u64) fails { NativeGap } {
+    if size <= 0x7fff_ffff { return }
+    if c.x86() { fail NativeGap.Frame(.BufferElementStride) }
+    fail NativeGap.Extent(size)
+}
+fn NativeCode.buf_get(mut c: NativeCode, b: NativeBody, dst: u32, source: BirBufRead, index: u32, bounds: Bounds, take: bool) fails { NativeGap } {
+    let size = c.bytes(b, dst)?
+    c.buf_source(b, source)?
+    c.mov(.A2, .Ptr)
+    c.element(b, index, bounds, 1, size)?
+    c.copy_from(b, dst, .Ptr, 0)?
+    if take && b.sites.glue.contains(b.ty(dst)) {
+        let done = c.label()
+        if !b.sites.recoverable && source is .Place { place } {
+            if !(b.m.types[place_ty(b.f, place).to_u64()] is .Buf) { fail NativeGap.Place(.TakeFromNonBuffer) }
+            c.ld(.Acc, .A2, 16)
+            c.zero_flags(.Acc)
+            c.branch(.Ne, done)
+        }
+        c.reg_glue(b, dst, "retain")
+        c.bind(done)
+    }
+}
+fn NativeCode.buf_pop(mut c: NativeCode, b: NativeBody, dst: u32, p: BirPlace, bounds: Bounds) fails { NativeGap } {
+    let size = c.bytes(b, dst)?
+    c.sequence(b, p)?
+    c.mov(.A2, .Ptr)
+    c.mov(.Ptr, .Acc)
+    if !(bounds is .Proved) { c.imm(.Acc, 0); c.mov(.Tmp, .A3); c.bounds(b) }
+    c.addr(.A1, .A3, -1)
+    c.mov(.Acc, .A1)
+    c.scale(.Acc, size)
+    c.add(.Ptr, .Acc)
+    c.copy_from(b, dst, .Ptr, 0)?
+    let unique = c.label()
+    let done = c.label()
+    // Match LLVM (`buf/resize.blood`): popping a non-owning element never mutates the
+    // backing storage, so decrementing the inline `len` keeps a static `cap == 0` block intact
+    // with zero COW. Any later write/push still sees `cap == 0` and detaches.
+    if b.dev && b.sites.glue.contains(b.ty(dst)) {
+        c.ld(.Acc, .A2, 16)
+        c.zero_flags(.Acc)
+        c.branch(.Ne, unique)
+        c.mov(.A0, .A2)
+        c.cow(b, place_ty(b.f, p))?
+        c.reg_glue(b, dst, "retain")
+        c.jump(done)
+    }
+    c.bind(unique)
+    c.st(.A2, 8, .A1)
+    c.bind(done)
+}
+fn NativeCode.buf_set(mut c: NativeCode, b: NativeBody, p: BirPlace, index: u32, elem: u32, bounds: Bounds, taken: bool) fails { NativeGap } {
+    let ty = b.item(p)?
+    let size = c.size(b, ty)?
+    let transfer = taken && !b.sites.recoverable && b.sites.glue.contains(ty)
+    if !(bounds is .Proved) { c.check_bounds(b, p, index)? }
+    if transfer {
+        // Only a previously unique handle actually gave up its old element.
+        c.place(b, p)?
+        c.ld(.Acc, .Ptr, 16)
+        c.st(.Fp, b.frame.saved + 8, .Acc)
+    }
+    if b.dev { c.writable(b, p)? }
+    c.sequence(b, p)?
+    c.element(b, index, .Proved, 1, size)?
+    if b.sites.glue.contains(ty) {
+        let src: BirValueUse = if c.transfers(b, elem) { .Consume(elem) } else { .Acquire(elem) }
+        c.replace(b, ty, src, transfer)?
+    } else { c.copy_to(b, .Ptr, 0, elem)? }
+}
+
+@derive(Copy)
+priv enum NativeGrow { Push, Reserve, Bytes }
+
+/// A grow helper returns either a pair (data, cap), or a triple with the
+/// new initialized length. Stage into scratch first: it can move the data
+/// but the address of the handle stays valid.
+priv fn NativeCode.grow_call(mut c: NativeCode, b: NativeBody, l: TypeLayout, mode: NativeGrow) {
+    let bytes = mode is .Bytes
+    let reserve = !(mode is .Push)
+    let at = b.frame.saved
+    c.addr(.A0, .Fp, at + 8)
+    if !bytes { c.imm(.A4, l.size) }
+    if !reserve { c.imm(.A5, l.align) }
+    let extra: u64 = if !reserve && !c.x86() { 0 } else if reserve && c.x86() { 32 } else { 16 }
+    c.reserve(extra)
+    let flag: u64 = if bytes { 1 } else { 0 }
+    if reserve {
+        if c.x86() {
+            c.imm(.Tmp, flag)
+            c.st(.Sp, 0, .Tmp)
+            c.imm(.Tmp, l.align)
+            c.st(.Sp, 8, .Tmp)
+        } else { mov_imm64(mut c.a, .X6, flag); mov_imm64(mut c.a, .X7, l.align) }
+    }
+    c.site(b.sites, .Tmp)
+    if extra == 0 { mov_reg(mut c.a, .X6, .X10) }
+    else { c.st(.Sp, if extra == 32 { 16 } else { 0 }, .Tmp) }
+    c.call_sym(if reserve { "blood_dev_buf_regrow_u8_val_aligned" } else { "blood_dev_buf_grow_val_aligned" })
+    c.release(extra)
+    c.ld(.Ptr, .Fp, at)
+    c.copy_bytes(.Ptr, 0, .Fp, at + 8, if bytes { 24 } else { 8 })
+    if !bytes {
+        c.ld(.Acc, .Fp, at + if reserve { 24 } else { 16 })
+        c.st(.Ptr, 16, .Acc)
+    }
+}
+priv fn NativeCode.growing(mut c: NativeCode, b: NativeBody, p: BirPlace) fails { NativeGap } {
+    b.require_buf()?
+    c.place(b, p)?
+    c.st(.Fp, b.frame.saved, .Ptr)
+    c.ld(.A1, .Ptr, 0)
+    c.ld(.A2, .Ptr, 8)
+    c.ld(.A3, .Ptr, 16)
+}
+fn NativeCode.buf_push(mut c: NativeCode, b: NativeBody, p: BirPlace, elem: u32) fails { NativeGap } {
+    let ty = b.ty(elem)
+    let l = b.layout(mut c.memo, ty)?
+    c.growing(b, p)?
+    let room = c.label()
+    c.cmp(.A2, .A3)
+    c.branch(.Lo, room)
+    c.grow_call(b, l, .Push)
+    c.bind(room)
+    if l.size != 0 {
+        c.ld(.A0, .Ptr, 0)
+        c.ld(.Acc, .Ptr, 8)
+        c.scale(.Acc, l.size)
+        c.add(.A0, .Acc)
+        c.copy_to(b, .A0, 0, elem)?
+        if !c.transfers(b, elem) { c.glue(b, ty, "retain") }
+        c.ld(.Ptr, .Fp, b.frame.saved)
+    }
+    c.ld(.Acc, .Ptr, 8)
+    c.addr(.Acc, .Acc, 1)
+    c.st(.Ptr, 8, .Acc)
+}
+fn NativeCode.buf_push_within_cap(mut c: NativeCode, b: NativeBody, dst: u32, enum_hash: u32, p: BirPlace, elem: u32) fails { NativeGap } {
+    let elem_ty = b.ty(elem)
+    let l = b.layout(mut c.memo, elem_ty)?
+    if b.sites.glue.contains(elem_ty) && !c.transfers(b, elem) {
+        let is_static_str = match b.f.counted {
+            Option.Some(own) => reg_is_static_str(b.m, b.f, own, elem)
+            Option.None => false
+        }
+        if !is_static_str { fail NativeGap.Op(.BufPushWithinCap) }
+    }
+    let rty = b.ty(dst)
+    let el = enum_layout(b.m, mut c.memo, enum_hash) ?? fail NativeGap.Layout(rty)
+    let row = memo_enum_row(c.memo, enum_hash) ?? fail NativeGap.Layout(rty)
+    let ed = b.m.enums[row.to_u64()]
+    if el.encoding is .Uninhabited || ed.variants.len() != 2
+        || ed.variants[0].fields.len() != 1 || ed.variants[1].fields.len() != 1 {
+        fail NativeGap.Layout(rty)
+    }
+    if is_cell(ed, b.m, 0) || is_cell(ed, b.m, 1) { fail NativeGap.Place(.RecursiveCellConstruction) }
+    c.growing(b, p)?
+    let full = c.label()
+    let done = c.label()
+    c.cmp(.A2, .A3)
+    c.branch(.Hs, full)
+    if l.size != 0 {
+        c.ld(.A0, .Ptr, 0)
+        c.ld(.Acc, .Ptr, 8)
+        c.scale(.Acc, l.size)
+        c.add(.A0, .Acc)
+        c.copy_to(b, .A0, 0, elem)?
+        c.ld(.Ptr, .Fp, b.frame.saved)
+    }
+    c.ld(.Acc, .Ptr, 8)
+    c.addr(.Acc, .Acc, 1)
+    c.st(.Ptr, 8, .Acc)
+    c.make_enum_tag(b, dst, enum_hash, 0, 1)?
+    c.jump(done)
+    c.bind(full)
+    c.make_enum_tag(b, dst, enum_hash, 1, 1)?
+    c.fields(b, dst, .Some(1), [elem])?
+    c.bind(done)
+}
+fn NativeCode.buf_grow(mut c: NativeCode, b: NativeBody, p: BirPlace, used: u32, cap: u32, bounds: Bounds) fails { NativeGap } {
+    let ty = b.item(p)?
+    let l = b.layout(mut c.memo, ty)?
+    let bytes = b.m.types[ty.to_u64()] is .Scalar { scalar: .U8 }
+    c.growing(b, p)?
+    let done = c.label()
+    let grow = c.label()
+    let ready = c.label()
+    c.get(b, .A4, used)?
+    c.get(b, .A5, cap)?
+    if !(bounds is .Proved) { c.cmp(.A4, .A2); c.guard(b, .Hi, .Kind(.BoundsCheck)) }
+    c.cmp(.A5, .A2)
+    c.take_if(.Lo, .A5, .A2)
+    c.cmp(.A5, .A3)
+    c.branch(.Hi, grow)
+    if bytes { c.st(.Ptr, 8, .A5) }
+    c.jump(done)
+    c.bind(grow)
+    c.mov(.Tmp, .A3)
+    c.add(.Tmp, .Tmp)
+    c.branch(.Carry, ready)
+    c.cmp(.A5, .Tmp)
+    c.take_if(.Lo, .A5, .Tmp)
+    c.bind(ready)
+    c.grow_call(b, l, if bytes { .Bytes } else { .Reserve })
+    c.bind(done)
+}
+
+/// Truncation preserves the prefix. On consuming exit the prefix has
+/// already moved out, unless recoverable handles made the takes copies.
+fn NativeCode.shrink(mut c: NativeCode, b: NativeBody, p: BirPlace, start: u32, consuming: bool) fails { NativeGap } {
+    b.require_buf()?
+    let elem = b.item(p)?
+    let size = c.size(b, elem)?
+    c.stride(size)?
+    let done = c.label()
+    let unique = c.label()
+    c.sequence(b, p)?
+    c.zero_flags(.Acc)
+    c.branch(.Eq, done)
+    if consuming && b.sites.recoverable { c.imm(.A1, 0) } else { c.get(b, .A1, start)? }
+    if !consuming { c.cmp(.A1, .A3); c.branch(.Hs, done) }
+    // Match LLVM (`buf/resize.blood`): non-owning `BufTruncate` shrinks the inline `len`
+    // without COW on static `cap == 0`, and owning `BufTruncate` to `0` writes `{ null, 0, 0 }`.
+    if consuming || b.sites.glue.contains(elem) {
+        c.ld(.Tmp, .Ptr, 16)
+        c.zero_flags(.Tmp)
+        c.branch(.Ne, unique)
+        if !consuming {
+            let copy = c.label()
+            c.zero_flags(.A1)
+            c.branch(.Ne, copy)
+            c.zero(.Ptr, 0, 24)
+            c.jump(done)
+            c.bind(copy)
+            c.mov(.A0, .Ptr)
+            c.cow(b, place_ty(b.f, p))?
+        }
+        c.jump(done)
+    }
+    c.bind(unique)
+    if b.sites.glue.contains(elem) {
+        let store = c.label()
+        let top = c.label()
+        let at = b.frame.saved
+        c.st(.Fp, at, .Ptr)
+        c.sub(.A3, .A1)
+        c.branch(.Ls, store)
+        c.scale(.A1, size)
+        c.mov(.A0, .Acc)
+        c.add(.A0, .A1)
+        c.bind(top)
+        c.st(.Fp, at + 8, .A0)
+        c.st(.Fp, at + 16, .A3)
+        c.glue(b, elem, "drop")
+        c.ld(.A0, .Fp, at + 8)
+        c.addr(.A0, .A0, size.to_i32())
+        c.ld(.A3, .Fp, at + 16)
+        c.addr(.A3, .A3, -1)
+        c.zero_flags(.A3)
+        c.branch(.Ne, top)
+        c.bind(store)
+        c.ld(.Ptr, .Fp, at)
+        if !consuming { c.get(b, .A1, start)? }
+    }
+    if consuming { c.imm(.A1, 0) }
+    c.st(.Ptr, 8, .A1)
+    c.bind(done)
+}
+priv fn NativeCode.copy_indices(mut c: NativeCode, b: NativeBody, at: u32, from: u32, count: u32) fails { NativeGap } {
+    c.get(b, .A4, at)?
+    c.get(b, .A5, from)?
+    c.get(b, .A2, count)?
+}
+priv fn NativeCode.copy_range(mut c: NativeCode, size: G, off: G, bad: Label) {
+    c.sub(size, off)
+    c.branch(.Lo, bad)
+    c.cmp(.A2, size)
+    c.branch(.Hi, bad)
+}
+fn NativeCode.buf_copy(mut c: NativeCode, b: NativeBody, p: BirPlace, at: u32, src: Option<u32>, from: u32, count: u32, bounds: Bounds) fails { NativeGap } {
+    b.require_buf()?
+    let elem = b.item(p)?
+    let size = c.size(b, elem)?
+    if b.sites.glue.contains(elem) { fail NativeGap.Place(.NontrivialBufCopyBytes) }
+    let save = b.frame.saved
+    let done = c.label()
+    c.place(b, p)?
+    c.st(.Fp, save, .Ptr)
+    c.ld(.A0, .Ptr, 8)
+    c.ld(.A1, .Ptr, 16)
+    if src is .Some(r) {
+        if size != 1 && b.m.types[b.ty(r).to_u64()] is .Str { fail NativeGap.Place(.BufCopyBytesTextStride) }
+        c.seq_reg(b, r)?
+        if size != 0 { c.st(.Fp, save + 8, .Acc) }
+    } else { c.mov(.A3, .A0) }
+    c.copy_indices(b, at, from, count)?
+    if !(bounds is .Proved) {
+        let bad = c.failure(b, .Kind(.BoundsCheck))
+        c.zero_flags(.A1)
+        c.take_if(.Eq, .A1, .A0)
+        c.copy_range(.A1, .A4, bad)
+        c.copy_range(.A3, .A5, bad)
+        c.cmp(.A4, .A0)
+        c.branch(.Hi, bad)
+    }
+    if size > 1 {
+        let bad = c.failure(b, .Kind(.BoundsCheck))
+        c.imm(.Tmp, 0x7fff_ffff_ffff_ffffu64 / size)
+        for r in [G.A2, .A4, .A5] { c.cmp(r, .Tmp); c.branch(.Hi, bad) }
+    }
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.writable(b, p)?
+    if size != 0 {
+        c.ld(.Ptr, .Fp, save)
+        c.ld(.A0, .Ptr, 0)
+        if src is .Some { c.ld(.A1, .Fp, save + 8) } else { c.mov(.A1, .A0) }
+        c.copy_indices(b, at, from, count)?
+        c.mov(.Acc, .A4)
+        c.add(.Acc, .A2)
+        c.st(.Fp, save + 16, .Acc)
+        for r in [G.A2, .A4, .A5] { c.scale(r, size) }
+        c.add(.A0, .A4)
+        c.add(.A1, .A5)
+        c.call_c(b, "memmove")
+        c.ld(.Acc, .Fp, save + 16)
+    } else {
+        c.get(b, .A4, at)?
+        c.get(b, .A2, count)?
+        c.mov(.Acc, .A4)
+        c.add(.Acc, .A2)
+    }
+    c.ld(.Ptr, .Fp, save)
+    c.ld(.A3, .Ptr, 8)
+    c.cmp(.Acc, .A3)
+    c.branch(.Ls, done)
+    c.st(.Ptr, 8, .Acc)
+    c.bind(done)
+}

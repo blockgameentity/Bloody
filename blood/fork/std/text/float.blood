@@ -1,0 +1,686 @@
+/// std.text floating-point decimal formatting: fixed-precision `push_f64`, `push_f64_trimmed`,
+/// `push_f64_ties_even`, `push_f32`, `push_f32_ties_even` and their owned `fmt_f{64,32}_fixed` /
+/// `fmt_f{64,32}_fixed_ties_even` forms, scientific-notation
+/// `push_f64_sci`, `push_f32_sci` and `fmt_f64_sci` / `fmt_f32_sci`, and shortest round-trip
+/// `push_f64_shortest`, `push_f64_shortest_compact` and `push_f32_shortest` (Dragonbox digits
+/// from `std/text/f64.blood` / `std/text/f32.blood`).
+namespace std;
+
+/// Exact powers of 5 for `0..=18` (`5^18 = 3_814_697_265_625 < 2^42`, so `m * 5^d < 2^95` for
+/// every finite binary64 significand `m < 2^53`).
+priv const FIXED_POW5: [u64; 19] = [
+    1u64, 5u64, 25u64, 125u64, 625u64, 3125u64, 15625u64, 78125u64, 390625u64, 1953125u64,
+    9765625u64, 48828125u64, 244140625u64, 1220703125u64, 6103515625u64, 30517578125u64,
+    152587890625u64, 762939453125u64, 3814697265625u64,
+]
+
+/// Pure-register SWAR: packs 4 zero-padded raw BCD digits (`0..=9`) of `v < 10_000` into `u32`.
+@inline(always)
+@overflow(wrap)
+priv fn dbx_pack_4_bcd(v: u32) -> u32 {
+    let c: u32 = (v * 5243u32) >> 19u32
+    let p: u32 = (v << 16u32) - c * 6553599u32
+    let t: u32 = ((p * 103u32) >> 10u32) & 0x000f_000fu32
+    (p << 8u32) - t * 2559u32
+}
+
+/// Inserts a decimal point into the `klen` (`1..=20`) left-aligned ASCII digits packed in
+/// `(d0, d1, d2)` with `d_eff` (`0..=18`) fractional places (all trailing bytes past `klen` are
+/// `< 0x80`). Prepends `"0.000..."` when `klen <= d_eff`. Output length is `<= 21`.
+@inline(always)
+@overflow(wrap)
+priv fn fixed_insert_dot(d0: u64, d1: u64, d2: u64, klen: u64, d_eff: u64) -> (u64, u64, u64, u64) {
+    if d_eff == 0u64 {
+        return (d0, d1, d2, klen)
+    }
+    if klen > d_eff {
+        let at: u64 = klen - d_eff
+        if at < 8u64 {
+            let sh: u64 = at << 3u64
+            let mask: u64 = (1u64 << sh) - 1u64
+            ((d0 & mask) | (46u64 << sh) | ((d0 & ~mask) << 8u64), (d0 >> 56u64) | (d1 << 8u64), (d1 >> 56u64) | (d2 << 8u64), klen + 1u64)
+        } else if at < 16u64 {
+            let sh: u64 = (at - 8u64) << 3u64
+            let mask: u64 = (1u64 << sh) - 1u64
+            (d0, (d1 & mask) | (46u64 << sh) | ((d1 & ~mask) << 8u64), (d1 >> 56u64) | (d2 << 8u64), klen + 1u64)
+        } else {
+            let sh: u64 = (at - 16u64) << 3u64
+            let mask: u64 = (1u64 << sh) - 1u64
+            (d0, d1, (d2 & mask) | (46u64 << sh) | ((d2 & ~mask) << 8u64), klen + 1u64)
+        }
+    } else {
+        let pfx_bytes: u64 = d_eff - klen + 2u64
+        let out_len: u64 = d_eff + 2u64
+        let z0: u64 = 0x3030_3030_3030_2e30u64
+        if pfx_bytes < 8u64 {
+            let pfx: u64 = pfx_bytes << 3u64
+            let rsh: u64 = 64u64 - pfx
+            ((z0 & ((1u64 << pfx) - 1u64)) | (d0 << pfx), (d0 >> rsh) | (d1 << pfx), (d1 >> rsh) | (d2 << pfx), out_len)
+        } else if pfx_bytes < 16u64 {
+            let pfx: u64 = (pfx_bytes - 8u64) << 3u64
+            let p1: u64 = (DBX_ZEROS & ((1u64 << pfx) - 1u64)) | (d0 << pfx)
+            let p2: u64 = if pfx == 0u64 { d1 } else { (d0 >> (64u64 - pfx)) | (d1 << pfx) }
+            (z0, p1, p2, out_len)
+        } else {
+            let pfx: u64 = (pfx_bytes - 16u64) << 3u64
+            (z0, DBX_ZEROS, (DBX_ZEROS & ((1u64 << pfx) - 1u64)) | (d0 << pfx), out_len)
+        }
+    }
+}
+
+/// Out-of-line formatter for `10^16 <= q <= u64.MAX` (`17..=20` digits), keeping
+/// [[try_push_fixed_u64]]'s common `q < 10^16` path compact.
+@overflow(wrap)
+priv fn push_fixed_u64_hi(mut s: str, neg: bool, q: u64, d: u64, trim: bool) {
+    let q1: u64 = q / 100000000u64
+    let lo8: u32 = (q - q1 * 100000000u64).to_u32()
+    let hi4: u32 = (q / 10000000000000000u64).to_u32()
+    let mid8: u32 = (q1 - hi4.to_u64() * 100000000u64).to_u32()
+    let h_bcd: u32 = dbx_pack_4_bcd(hi4)
+    let m_bcd: u64 = dbx_pack_8_bcd(mid8)
+    let l_bcd: u64 = dbx_pack_8_bcd(lo8)
+    let off_bits: u64 = h_bcd.trailing_zeros().to_u64() & 24u64
+    let hlen: u64 = 4u64 - (off_bits >> 3u64)
+    let hsh: u64 = hlen << 3u64
+    let hrsh: u64 = 64u64 - hsh
+    let hw: u64 = (h_bcd.to_u64() | 0x3030_3030u64) >> off_bits
+    let mw: u64 = m_bcd | DBX_ZEROS
+    let lw: u64 = l_bcd | DBX_ZEROS
+    let r0: u64 = hw | (mw << hsh)
+    let r1: u64 = (mw >> hrsh) | (lw << hsh)
+    let r2: u64 = lw >> hrsh
+    let kl: u64 = 16u64 + hlen
+    let d_eff: u64 = d
+    if trim {
+        let tz: u64 = if lo8 != 0u32 {
+            l_bcd.leading_zeros() >> 3u64
+        } else if mid8 != 0u32 {
+            8u64 + (m_bcd.leading_zeros() >> 3u64)
+        } else {
+            16u64 + (h_bcd.leading_zeros().to_u64() >> 3u64)
+        }
+        let drop: u64 = if tz < d { tz } else { d }
+        kl -= drop
+        d_eff -= drop
+    }
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = fixed_insert_dot(r0, r1, r2, kl, d_eff)
+    let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign_cmov(neg, p0, p1, p2, len)
+    dbx_push_packed(mut s, w0, w1, w2, total)
+}
+
+/// Appends `buf[start..end]` (all ASCII) via inline `<= 23`-byte SSO chunks so pre-reserved
+/// destinations incur zero temporary heap allocations.
+@inline(always)
+@overflow(wrap)
+priv fn push_ascii_sso_chunks(mut s: str, buf: [u8], start: u64, end: u64) {
+    let at: u64 = start
+    while end - at > 23u64 {
+        s.push(raw_str_view(buf[at..at + 23u64]))
+        at += 23u64
+    }
+    if at < end {
+        s.push(raw_str_view(buf[at..end]))
+    }
+}
+
+/// Converts big-natural `x[0..n]` (`n >= 1`, at most 309 decimal digits) into `buf[start..320]`
+/// using constant division by `10^9` (multiply-shift, no hardware `div`) and [[dbx_pack_8_bcd]],
+/// returning `start`.
+@overflow(wrap)
+priv fn format_big_dec_at_end(mut x: [u32; 40], n0: u64, mut buf: [u8; 352]) -> u64 {
+    let n: u64 = n0
+    let pos: u64 = 320u64
+    while n > 0u64 {
+        let r: u64 = 0u64
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            let t: u64 = (r << 32u64) | x[i].to_u64()
+            let q: u64 = t / 1000000000u64
+            r = t - q * 1000000000u64
+            x[i] = q.to_u32()
+        }
+        while n > 0u64 && x[n - 1u64] == 0u32 { n -= 1u64 }
+        if n > 0u64 || r >= 100000000u64 {
+            let top: u64 = r / 100000000u64
+            let lo8: u32 = (r - top * 100000000u64).to_u32()
+            pos -= 9u64
+            buf[pos] = 48u8 + top.to_u8()
+            std.bytes.store_u64_le_slice(mut buf, pos + 1u64, dbx_pack_8_bcd(lo8) | DBX_ZEROS)
+        } else {
+            let dlen: u64 = std.text.decimal_len(r)
+            pos -= dlen
+            let _: u64 = std.text.write_decimal(mut buf, pos, r)
+        }
+    }
+    pos
+}
+
+/// Rounding rule for fixed-point decimal formatting (`push_f{64,32}` and `push_f{64,32}_ties_even`).
+@derive(Copy)
+priv enum FixedRound { HalfAway, TiesEven }
+
+/// `1` when the fractional part (`half` at bit `-1`, `sticky` = any lower fractional bit set)
+/// rounds `q0` up in magnitude under `round`, else `0`.
+@inline(always)
+priv fn fixed_round_up(half: u64, q0: u64, sticky: bool, round: FixedRound) -> u64 {
+    let ties_even: bool = round is .TiesEven
+    if half != 0u64 && (!ties_even || (q0 & 1u64) != 0u64 || sticky) { 1u64 } else { 0u64 }
+}
+
+/// Whether any bit strictly below `bits` (`0..bits`) is set in big-natural `x[0..n]`.
+@overflow(wrap)
+priv fn big_has_low_bits(x: [u32], n: u64, bits: u64) -> bool {
+    let full: u64 = bits >> 5u64
+    let stop: u64 = if full < n { full } else { n }
+    let i: u64 = 0u64
+    while i < stop {
+        if x[i] != 0u32 { return true }
+        i += 1u64
+    }
+    let rem: u32 = (bits & 31u64).to_u32()
+    rem != 0u32 && full < n && (x[full] & ((1u32 << rem) - 1u32)) != 0u32
+}
+
+/// Exact big-natural fallback for [[std.text.push_f64]], [[std.text.push_f64_trimmed]], and
+/// [[std.text.push_f64_ties_even]] when `round(m * 10^d * 2^k) >= 2^64`. Formats directly into a
+/// 352-byte stack buffer with constant `/ 10^9` division and pushes in `<= 23`-byte SSO chunks
+/// (zero temporary heap allocations). When `k >= 0`, `m * 2^k` is an exact integer so
+/// `big_mul_pow5` and rounding are skipped completely.
+@cold
+@overflow(wrap)
+priv fn push_f64_big(mut s: str, neg: bool, m: u64, k: i64, d: u64, trim: bool, round: FixedRound) {
+    let n: [u32; 40] = [0u32; 40]
+    let buf: [u8; 352] = [48u8; 352]
+    if k >= 0i64 {
+        let ku: u64 = k.to_u64()
+        let w: u64 = ku >> 5u64
+        let b: u64 = ku & 31u64
+        let lo: u64 = (m & 0xffff_ffffu64) << b
+        let hi: u64 = ((m >> 32u64) << b) + (lo >> 32u64)
+        let n1: u32 = (hi & 0xffff_ffffu64).to_u32()
+        let top: u32 = (hi >> 32u64).to_u32()
+        n[w] = (lo & 0xffff_ffffu64).to_u32()
+        n[w + 1u64] = n1
+        let len: u64 = if top != 0u32 { n[w + 2u64] = top; w + 3u64 } else if n1 != 0u32 { w + 2u64 } else { w + 1u64 }
+        let start: u64 = format_big_dec_at_end(mut n, len, mut buf)
+        if neg { start -= 1u64; buf[start] = 45u8 }
+        let end: u64 = 320u64
+        if d > 0u64 && !trim { buf[320u64] = 46u8; end = 321u64 + d }
+        push_ascii_sso_chunks(mut s, buf, start, end)
+        return
+    }
+    let len: u64 = big_set(mut n, m); len = big_mul_pow5(mut n, len, d)
+    len = big_shl(mut n, len, d)
+    let shift: u64 = (0i64 - k).to_u64()
+    let half_bit: u64 = shift - 1u64
+    let half: u64 = if big_bit(n, len, half_bit) { 1u64 } else { 0u64 }
+    let sticky: bool = (round is .TiesEven) && half != 0u64 && big_has_low_bits(n, len, half_bit)
+    len = big_shr(mut n, len, shift)
+    let q0_lo: u64 = if len > 0u64 { n[0u64].to_u64() } else { 0u64 }
+    if fixed_round_up(half, q0_lo, sticky, round) != 0u64 {
+        len = big_mul_add(mut n, len, 1u32, 1u32)
+    }
+    let start: u64 = format_big_dec_at_end(mut n, len, mut buf)
+    // Shift integer digits left by 1 (actually `buf[start..320]` has `>= 20 > d` digits)
+    // and insert `.` at `320 - d` (defensively handles `320 - start <= d` too).
+    let out_start: u64 = start
+    let end: u64 = 320u64
+    if d > 0u64 {
+        let min_start: u64 = 320u64 - d - 1u64
+        if out_start > min_start { out_start = min_start }
+        let split: u64 = 320u64 - d
+        let i: u64 = out_start
+        while i < split {
+            buf[i - 1u64] = buf[i]
+            i += 1u64
+        }
+        buf[split - 1u64] = 46u8
+        out_start -= 1u64
+        if trim {
+            while end > split && buf[end - 1u64] == 48u8 { end -= 1u64 }
+            if end == split { end = split - 1u64 }
+        }
+    }
+    if neg { out_start -= 1u64; buf[out_start] = 45u8 }
+    push_ascii_sso_chunks(mut s, buf, out_start, end)
+}
+
+/// Exact fixed-point formatting of `m * 2^k` with `d` decimal places (`0 <= d <= 18`) under `round`
+/// whenever the rounded scaled integer fits in `u64`, using pure-register raw-BCD SWAR packing
+/// (zero variable divisions, zero `write_decimal` calls, zero `while frac % 10 == 0` loops, zero
+/// heap allocations).
+@inline(always)
+@overflow(wrap)
+priv fn try_push_fixed_u64(mut s: str, neg: bool, m: u64, k: i64, d: u64, trim: bool, round: FixedRound) -> bool
+    requires d <= 18u64 {
+    let p: std.u64.Wide = std.u64.mul_wide(m, FIXED_POW5[d])
+    let sh: i64 = k + d.to_i64()
+    let q: u64 = if sh < 0i64 {
+        let r: u64 = (0i64 - sh).to_u64()
+        if r < 64u64 {
+            if (p.hi >> r) != 0u64 { return false }
+            let q0: u64 = (p.lo >> r) | (p.hi << (64u64 - r))
+            let half: u64 = (p.lo >> (r - 1u64)) & 1u64
+            let sticky: bool = (p.lo & ((1u64 << (r - 1u64)) - 1u64)) != 0u64
+            let up: u64 = fixed_round_up(half, q0, sticky, round)
+            if up != 0u64 && q0 == std.u64.MAX { return false }
+            q0 + up
+        } else if r == 64u64 {
+            let q0: u64 = p.hi
+            let half: u64 = p.lo >> 63u64
+            let sticky: bool = (p.lo & 0x7fff_ffff_ffff_ffffu64) != 0u64
+            q0 + fixed_round_up(half, q0, sticky, round)
+        } else if r <= 96u64 {
+            let sr: u64 = r - 64u64
+            let q0: u64 = p.hi >> sr
+            let half: u64 = (p.hi >> (sr - 1u64)) & 1u64
+            let sticky: bool = p.lo != 0u64 || (p.hi & ((1u64 << (sr - 1u64)) - 1u64)) != 0u64
+            q0 + fixed_round_up(half, q0, sticky, round)
+        } else {
+            0u64
+        }
+    } else {
+        if p.hi != 0u64 { return false }
+        let su: u64 = sh.to_u64()
+        if su >= 64u64 {
+            if p.lo != 0u64 { return false }
+            0u64
+        } else if su > 0u64 && (p.lo >> (64u64 - su)) != 0u64 {
+            return false
+        } else {
+            p.lo << su
+        }
+    }
+    if q == 0u64 {
+        if trim || d == 0u64 {
+            if neg { s.push("-0") } else { s.push("0") }
+        } else {
+            let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign_cmov(neg, 0x3030_3030_3030_2e30u64, DBX_ZEROS, DBX_ZEROS, d + 2u64)
+            dbx_push_packed(mut s, w0, w1, w2, total)
+        }
+        return true
+    }
+    if q >= 10000000000000000u64 {
+        push_fixed_u64_hi(mut s, neg, q, d, trim)
+        return true
+    }
+    let (d0, d1, klen, d_eff): (u64, u64, u64, u64) = if q < 100000000u64 {
+        let bcd: u64 = dbx_pack_8_bcd(q.to_u32())
+        let lead: u64 = bcd.trailing_zeros() & 56u64
+        let w: u64 = (bcd | DBX_ZEROS) >> lead
+        let kl: u64 = 8u64 - (lead >> 3u64)
+        if trim {
+            let tz: u64 = bcd.leading_zeros() >> 3u64
+            let drop: u64 = if tz < d { tz } else { d }
+            (w, 0u64, kl - drop, d - drop)
+        } else {
+            (w, 0u64, kl, d)
+        }
+    } else {
+        let hi_all: u64 = q / 100000000u64
+        let lo8: u32 = (q - hi_all * 100000000u64).to_u32()
+        let f0_bcd: u64 = dbx_pack_8_bcd(hi_all.to_u32())
+        let f1_bcd: u64 = dbx_pack_8_bcd(lo8)
+        let lead: u64 = f0_bcd.trailing_zeros() & 56u64
+        let f0: u64 = f0_bcd | DBX_ZEROS
+        let f1: u64 = f1_bcd | DBX_ZEROS
+        let r0: u64 = (f0 >> lead) | ((f1 << 8u64) << ((56u64 - lead) & 63u64))
+        let r1: u64 = f1 >> lead
+        let kl: u64 = 16u64 - (lead >> 3u64)
+        if trim {
+            let tz: u64 = if lo8 != 0u32 { f1_bcd.leading_zeros() >> 3u64 } else { 8u64 + (f0_bcd.leading_zeros() >> 3u64) }
+            let drop: u64 = if tz < d { tz } else { d }
+            (r0, r1, kl - drop, d - drop)
+        } else {
+            (r0, r1, kl, d)
+        }
+    }
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = fixed_insert_dot(d0, d1, 0u64, klen, d_eff)
+    let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign_cmov(neg, p0, p1, p2, len)
+    dbx_push_packed(mut s, w0, w1, w2, total)
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_f64_fixed_impl(mut s: str, x: f64, decimals: u8, trim: bool, round: FixedRound) requires decimals <= 18 {
+    let bits: u64 = x.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let ieee_exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if ieee_exp == 0x7ffu64 {
+        push_f64_special(mut s, neg, ieee_mant)
+        return
+    }
+    let is_sub: bool = ieee_exp == 0u64
+    let k: i64 = if is_sub { -1074i64 } else { ieee_exp.to_i64() - 1075i64 }
+    let m: u64 = if is_sub { ieee_mant } else { ieee_mant | 0x0010_0000_0000_0000u64 }
+    let d: u64 = decimals.to_u64()
+    if try_push_fixed_u64(mut s, neg, m, k, d, trim, round) { return }
+    push_f64_big(mut s, neg, m, k, d, trim, round)
+}
+
+/// Appends `x` with exactly `decimals` digits after the point (none and no point when 0),
+/// rounding its exact value half away from zero: `push_f64(mut s, 2.0 / 3.0, 2)` appends
+/// `0.67`, and `1e300` all 301 digits. NaN appends `NaN` and infinities `inf` or `-inf`.
+pub fn std.text.push_f64(mut s: str, x: f64, decimals: u8) requires decimals <= 18 {
+    push_f64_fixed_impl(mut s, x, decimals, false, .HalfAway)
+}
+
+/// Appends `x` with `decimals` places after the point, then drops the trailing zeros and a point
+/// left with nothing after it: `push_f64_trimmed(mut s, 2.5, 3)` appends `2.5` and `2.0` appends
+/// `2`. The digits are [[std.text.push_f64]]'s rounded ones, so plain fixed-point text comes out
+/// without an exponent; NaN and the infinities hold no point and are appended whole. A negative
+/// value that rounds to zero is `-0`.
+pub fn std.text.push_f64_trimmed(mut s: str, x: f64, decimals: u8) requires decimals <= 18 {
+    push_f64_fixed_impl(mut s, x, decimals, true, .HalfAway)
+}
+
+/// Appends `x` with exactly `decimals` digits after the point (none and no point when 0),
+/// rounding its exact binary64 value to the nearest digit with ties to even (matching Python's
+/// `format(x, ".nf")`): `push_f64_ties_even(mut s, 12.25, 1)` appends `12.2`, `0.125` with `2`
+/// appends `0.12`, and `12.75` with `1` appends `12.8`. NaN appends `NaN`, infinities append
+/// `inf` or `-inf`, and `-0.0` (as well as negative values that round to zero, such as `-0.5` at
+/// `0` decimals) keeps its leading `-`.
+pub fn std.text.push_f64_ties_even(mut s: str, x: f64, decimals: u8) requires decimals <= 18 {
+    push_f64_fixed_impl(mut s, x, decimals, false, .TiesEven)
+}
+
+/// Appends `x` at `f32` width with exactly `decimals` digits after the point. Every `f32` is an
+/// exact `f64`, so this is [[std.text.push_f64]] on the widened value: the same rounding, sign,
+/// `-0.0`, NaN and infinity forms, bit for bit.
+pub fn std.text.push_f32(mut s: str, x: f32, decimals: u8) requires decimals <= 18 {
+    s.push_f64(x.to_f64(), decimals)
+}
+
+/// Appends `x` at `f32` width with exactly `decimals` digits after the point, rounding ties to
+/// even. Every `f32` is an exact `f64`, so this is [[std.text.push_f64_ties_even]] on the widened
+/// value: the same rounding, sign, `-0.0`, NaN and infinity forms, bit for bit.
+pub fn std.text.push_f32_ties_even(mut s: str, x: f32, decimals: u8) requires decimals <= 18 {
+    s.push_f64_ties_even(x.to_f64(), decimals)
+}
+
+/// Exact `floor(e2 * log10(2))` for all binary64 exponents `-1074 <= e2 <= 1023`.
+@inline(always)
+@overflow(wrap)
+priv fn sci_floor_log10_pow2(e2: i64) -> i64 {
+    (e2 * 315653i64) >> 20i64
+}
+
+/// Top 128 bits `H = floor((m64 * F) / 2^64)` where `F = floor(5^s * 2^(127 + s - floor(s * log2(10))))`
+/// from [[POW5_HI]] and [[POW5_LO_CEIL]] (`s in -342..=326`). For `x = m64 * 2^(e2 - 63)` and
+/// `r = 126 - floor(s * log2(10)) - e2`, the scaled value satisfies `H <= x * 10^s * 2^r < H + 2`.
+@inline(always)
+@overflow(wrap)
+priv fn sci_scale_128(m64: u64, s: i64) -> (u64, u64) requires s >= -342i64 && s <= 326i64 {
+    let idx: u64 = (s + 342i64).to_u64()
+    let hi: u64 = POW5_HI[idx]
+    let lo: u64 = POW5_LO_CEIL[idx] - (if s < 0i64 || s > 55i64 { 1u64 } else { 0u64 })
+    let pw: std.u64.Wide = std.u64.mul_wide(m64, hi)
+    let mid: u64 = pw.lo + m64.mul_hi(lo)
+    (pw.hi + (if mid < pw.lo { 1u64 } else { 0u64 }), mid)
+}
+
+/// `floor((hi * 2^64 + lo) / 2^r + 1/2)` for `r in 63..=127` when the rounded quotient fits in `u64`.
+@inline(always)
+@overflow(wrap)
+priv fn sci_round_128(hi: u64, lo: u64, r: u64) -> u64 requires r >= 63u64 && r <= 127u64 {
+    if r == 63u64 {
+        ((hi << 1u64) | (lo >> 63u64)) + ((lo >> 62u64) & 1u64)
+    } else if r == 64u64 {
+        hi + (lo >> 63u64)
+    } else {
+        let sr: u64 = r - 64u64
+        (hi >> sr) + ((hi >> (sr - 1u64)) & 1u64)
+    }
+}
+
+/// Exact comparison `m * 2^k * 10^s >= (2 * target + add1) / 2` using `std/math/float_scratch`
+/// stack big naturals. Called only when [[sci_scale_128]]'s bracket straddles an exact power of 10
+/// (`target = 1, add1 = 0`) or half-way rounding midpoint (`add1 = 1`); both sides stay `<= 32` words.
+@cold
+@overflow(wrap)
+priv fn sci_ge_half(m: u64, k: i64, s: i64, target: u64, add1: u32) -> bool {
+    let lhs: [u32; 40] = [0u32; 40]
+    let rhs: [u32; 40] = [0u32; 40]
+    let nl: u64 = big_set(mut lhs, m)
+    let nr: u64 = big_set(mut rhs, target)
+    nr = big_mul_add(mut rhs, nr, 2u32, add1)
+    if s >= 0i64 {
+        nl = big_mul_pow5(mut lhs, nl, s.to_u64())
+    } else {
+        nr = big_mul_pow5(mut rhs, nr, (0i64 - s).to_u64())
+    }
+    let sh: i64 = k + s + 1i64
+    if sh >= 0i64 {
+        nl = big_shl(mut lhs, nl, sh.to_u64())
+    } else {
+        nr = big_shl(mut rhs, nr, (0i64 - sh).to_u64())
+    }
+    big_cmp(lhs, nl, rhs, nr) >= 0i8
+}
+
+/// Exact `round_half_away(m * 2^k * 10^s)` for extreme subnormals with `327 <= s <= 342` (past
+/// [[POW5_HI]]'s `326` cap). `m * 5^s < 2^847` fits in 27 words and `r = -(k + s)` is `732..=747`.
+@cold
+@overflow(wrap)
+priv fn sci_round_subnormal_big(m: u64, k: i64, s: u64) -> u64 requires s >= 327u64 && s <= 342u64 {
+    let n: [u32; 40] = [0u32; 40]
+    let len: u64 = big_set(mut n, m)
+    len = big_mul_pow5(mut n, len, s)
+    let r: u64 = (0i64 - k - s.to_i64()).to_u64()
+    let up: bool = big_bit(n, len, r - 1u64)
+    len = big_shr(mut n, len, r)
+    let lo: u64 = if len >= 1u64 { n[0u64].to_u64() } else { 0u64 }
+    let hi: u64 = if len >= 2u64 { n[1u64].to_u64() << 32u64 } else { 0u64 }
+    (hi | lo) + (if up { 1u64 } else { 0u64 })
+}
+
+/// Appends the `d + 1` digits `q` (`10^d <= q <= 10^(d + 1)`) and exponent suffix `e±dd` into
+/// `s` using a zero-initialized 32-byte stack buffer (zero temporary heap allocations).
+@inline(always)
+@overflow(wrap)
+priv fn push_sci_formatted(mut s: str, neg: bool, q: u64, d: u64, exp10: i64) requires d <= 18u64 {
+    let buf: [u8; 32] = [48u8; 32]
+    let pos: u64 = if neg { buf[0u64] = 45u8; 1u64 } else { 0u64 }
+    let e: i64 = exp10
+    let limit: u64 = (FIXED_POW5[d] * 5u64) << (d + 1u64)
+    if q == 0u64 {
+        if d > 0u64 { buf[pos + 1u64] = 46u8; pos += d + 2u64 } else { pos += 1u64 }
+    } else if q == limit {
+        e += 1i64
+        buf[pos] = 49u8
+        if d > 0u64 { buf[pos + 1u64] = 46u8; pos += d + 2u64 } else { pos += 1u64 }
+    } else if d == 0u64 {
+        buf[pos] = 48u8 + q.to_u8()
+        pos += 1u64
+    } else {
+        let _: u64 = std.text.write_decimal(mut buf, pos + 1u64, q)
+        buf[pos] = buf[pos + 1u64]
+        buf[pos + 1u64] = 46u8
+        pos += d + 2u64
+    }
+    buf[pos] = 101u8
+    let ea: u64 = if e < 0i64 { buf[pos + 1u64] = 45u8; (0i64 - e).to_u64() } else { buf[pos + 1u64] = 43u8; e.to_u64() }
+    pos += 2u64
+    if ea >= 100u64 {
+        let h: u64 = ea / 100u64
+        buf[pos] = 48u8 + h.to_u8()
+        pos += 1u64
+        ea -= h * 100u64
+    }
+    let tens: u64 = ea / 10u64
+    buf[pos] = 48u8 + tens.to_u8()
+    buf[pos + 1u64] = 48u8 + (ea - tens * 10u64).to_u8()
+    push_ascii_sso_chunks(mut s, buf, 0u64, pos + 2u64)
+}
+
+/// Appends `x` in scientific notation `d.ddde±dd` (no decimal point when `decimals` is 0;
+/// lowercase `e`, explicit `+` or `-` exponent sign, and at least two zero-padded exponent
+/// digits), matching C `%.Ne` (in the standard `"C"` locale), Python `f"{x:.Ne}"`, and Go `'e'`
+/// in notation and layout only. Requires `decimals <= 18` and rounds `x`'s exact binary64 value
+/// half away from zero (matching [[std.text.push_f64]]), where Python, Go, and C under default
+/// IEEE-754 rounding round ties to even (C rounding mode and non-finite spelling can vary by
+/// environment/implementation): `push_f64_sci(mut s, 2.5, 0)` appends `3e+00` (the default
+/// ties-to-even formatters give `2e+00`), `push_f64_sci(mut s, 1234.5, 2)` appends `1.23e+03`,
+/// `9.5` with `0` appends `1e+01`, `0.0` with `2` appends `0.00e+00`, and `-0.0` with `2` keeps
+/// its sign (`-0.00e+00`). NaN and infinities append `NaN`, `inf`, or `-inf` (unlike Python `nan`,
+/// typical C `nan`, or Go `+Inf`).
+@overflow(wrap)
+pub fn std.text.push_f64_sci(mut s: str, x: f64, decimals: u8) requires decimals <= 18 {
+    let bits: u64 = x.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let ieee_exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if ieee_exp == 0x7ffu64 {
+        push_f64_special(mut s, neg, ieee_mant)
+        return
+    }
+    let d: u64 = decimals.to_u64()
+    if ieee_exp == 0u64 && ieee_mant == 0u64 {
+        push_sci_formatted(mut s, neg, 0u64, d, 0i64)
+        return
+    }
+    let is_sub: bool = ieee_exp == 0u64
+    let k: i64 = if is_sub { -1074i64 } else { ieee_exp.to_i64() - 1075i64 }
+    let m: u64 = if is_sub { ieee_mant } else { ieee_mant | 0x0010_0000_0000_0000u64 }
+    let lz: u64 = if is_sub { m.leading_zeros() } else { 11u64 }
+    let m64: u64 = m << lz
+    let e2: i64 = k + 63i64 - lz.to_i64()
+    let exp10: i64 = sci_floor_log10_pow2(e2)
+    let neg_t: i64 = -1i64 - exp10
+    if dbx_floor_log2_pow10(neg_t) + e2 == -1i64 {
+        let (thi, tlo): (u64, u64) = sci_scale_128(m64, neg_t)
+        if (thi >> 63u64) != 0u64 || (thi == 0x7fff_ffff_ffff_ffffu64 && tlo == std.u64.MAX && sci_ge_half(m, k, neg_t, 1u64, 0u32)) {
+            exp10 += 1i64
+        }
+    }
+    let sc: i64 = d.to_i64() - exp10
+    let q: u64 = if sc > 326i64 {
+        sci_round_subnormal_big(m, k, sc.to_u64())
+    } else {
+        let (hi, lo): (u64, u64) = sci_scale_128(m64, sc)
+        let r: u64 = (126i64 - dbx_floor_log2_pow10(sc) - e2).to_u64()
+        let q0: u64 = sci_round_128(hi, lo, r)
+        let lo1: u64 = lo + 1u64
+        let hi1: u64 = hi + (if lo1 == 0u64 { 1u64 } else { 0u64 })
+        if q0 == sci_round_128(hi1, lo1, r) { q0 } else if sci_ge_half(m, k, sc, q0, 1u32) { q0 + 1u64 } else { q0 }
+    }
+    push_sci_formatted(mut s, neg, q, d, exp10)
+}
+
+/// Appends `x` at `f32` width in scientific notation `d.ddde±dd`. Every `f32` is an exact `f64`,
+/// so this is [[std.text.push_f64_sci]] on the widened value: the same rounding, sign, `-0.0`,
+/// NaN and infinity forms, bit for bit.
+pub fn std.text.push_f32_sci(mut s: str, x: f32, decimals: u8) requires decimals <= 18 {
+    s.push_f64_sci(x.to_f64(), decimals)
+}
+/// `decimals` narrowed to the most [[std.text.push_f64]], [[std.text.push_f64_ties_even]], and
+/// [[std.text.push_f64_sci]] round exactly; a larger count is clamped so a formatter never traps
+/// on a width it cannot honour.
+@inline(always)
+priv fn fixed_decimals(decimals: u64) -> u8 {
+    (if decimals > 18u64 { 18u64 } else { decimals }).to_u8()
+}
+
+/// `x` as an owned `str` with exactly `decimals` digits after the point (no point and no digits
+/// when 0), the rounding half away from zero: `fmt_f64_fixed(2.0 / 3.0, 2)` is `0.67`, `-0.0`
+/// keeps its sign, and NaN and the infinities print `NaN`, `inf` and `-inf`. `decimals` above 18
+/// is clamped to 18.
+pub fn std.text.fmt_f64_fixed(x: f64, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f64(x, fixed_decimals(decimals))
+    out
+}
+
+/// `x` as an owned `str` at `f32` width with exactly `decimals` digits after the point: the
+/// `f32` value is widened to `f64` exactly first, so `fmt_f32_fixed(0.1f32, 3)` is `0.100` (the
+/// `f32`'s true value) and the rounding is [[std.text.fmt_f64_fixed]]'s. `decimals` above 18 is
+/// clamped to 18.
+pub fn std.text.fmt_f32_fixed(x: f32, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f32(x, fixed_decimals(decimals))
+    out
+}
+
+/// `x` as an owned `str` with exactly `decimals` digits after the point (no point and no digits
+/// when 0), rounding its exact binary64 value with ties to even: `fmt_f64_fixed_ties_even(12.25, 1)`
+/// is `12.2`, `fmt_f64_fixed_ties_even(12.75, 1)` is `12.8`, `-0.0` (and `-0.5` at `0` decimals)
+/// keeps its sign, and NaN and the infinities print `NaN`, `inf` and `-inf`. `decimals` above 18
+/// is clamped to 18.
+pub fn std.text.fmt_f64_fixed_ties_even(x: f64, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f64_ties_even(x, fixed_decimals(decimals))
+    out
+}
+
+/// `x` as an owned `str` at `f32` width with exactly `decimals` digits after the point, rounding
+/// ties to even: the `f32` value is widened to `f64` exactly first, and the rounding is
+/// [[std.text.fmt_f64_fixed_ties_even]]'s. `decimals` above 18 is clamped to 18.
+pub fn std.text.fmt_f32_fixed_ties_even(x: f32, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f32_ties_even(x, fixed_decimals(decimals))
+    out
+}
+
+/// `x` as an owned `str` in scientific notation `d.ddde±dd` (no decimal point when 0; lowercase
+/// `e`, explicit `+` or `-` exponent sign, and at least two zero-padded exponent digits),
+/// rounding its exact value half away from zero: `fmt_f64_sci(2.0 / 3.0, 2)` is `6.67e-01`,
+/// `-0.0` keeps its sign (`-0.00e+00`), and NaN and infinities print `NaN`, `inf` and `-inf`.
+/// `decimals` above 18 is clamped to 18.
+pub fn std.text.fmt_f64_sci(x: f64, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f64_sci(x, fixed_decimals(decimals))
+    out
+}
+
+/// `x` as an owned `str` at `f32` width in scientific notation `d.ddde±dd`: the `f32` value is
+/// widened to `f64` exactly first, so `fmt_f32_sci(0.1f32, 2)` is `1.00e-01` (and at `10`
+/// decimals `1.0000000149e-01`, the `f32`'s true value) and the rounding is
+/// [[std.text.fmt_f64_sci]]'s. `decimals` above 18 is clamped to 18.
+pub fn std.text.fmt_f32_sci(x: f32, decimals: u64) -> str {
+    let out: str = ""
+    out.push_f32_sci(x, fixed_decimals(decimals))
+    out
+}
+
+/// Appends the shortest decimal that `std.num.parse_f64` reads back as exactly `x`, and of
+/// those the nearest: `0.1`, `100.0`, `0.0001`, `1.5e-7`, `1e16`, `-0.0`. Plain while the point
+/// is within 16 digits left or 4 zeros right of the first digit, else `d.ddde±N`; NaN appends
+/// `NaN` and infinities `inf` or `-inf`. Every finite result is also a JSON number.
+pub fn std.text.push_f64_shortest(mut s: str, x: f64) {
+    push_f64_ryu(mut s, x, .PointZero)
+}
+
+/// Appends the shortest decimal that reads back as exactly `x`, like [[std.text.push_f64_shortest]],
+/// but without the trailing `.0` of an integral value: `42`, `0`, `-0`, `1000000000000000`.
+/// Fractional and scientific spellings, `NaN`, `inf`, and `-inf` are unchanged, so `1.5e-7`
+/// stays scientific and every finite result still parses back to `x`.
+pub fn std.text.push_f64_shortest_compact(mut s: str, x: f64) {
+    push_f64_ryu(mut s, x, .Compact)
+}
+
+/// Appends the shortest decimal that reads back as exactly `x` as an `f32` (one correct
+/// rounding), and of those the nearest, laid out as [[std.text.push_f64_shortest]] lays out an
+/// `f64`: `0.1`, not the `0.10000000149011612` its `f64` widening shows. The digits are
+/// [[zmij32_decimal]]'s, so no candidate is ever formatted and parsed back.
+@overflow(wrap)
+pub fn std.text.push_f32_shortest(mut s: str, x: f32) {
+    let bits: u64 = x.to_bits().to_u64()
+    let neg: bool = (bits >> 31u64) != 0u64
+    let ieee_exp: u64 = (bits >> 23u64) & 0xffu64
+    let ieee_mant: u64 = bits & 0x7f_ffffu64
+    if ieee_exp == 0xffu64 {
+        if ieee_mant != 0u64 { s.push("NaN") } else if neg { s.push("-inf") } else { s.push("inf") }
+        return
+    }
+    if ieee_exp == 0u64 && ieee_mant == 0u64 {
+        if neg { s.push("-0.0") } else { s.push("0.0") }
+        return
+    }
+    let (d0, d1, klen, e): (u64, u64, u64, i64) = zmij32_digits(ieee_exp, ieee_mant)
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = dbx_layout(d0, d1, 0u64, klen, e + klen.to_i64(), 16i64, 3i64, false)
+    let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign(neg, p0, p1, p2, len)
+    dbx_push_packed(mut s, w0, w1, w2, total)
+}

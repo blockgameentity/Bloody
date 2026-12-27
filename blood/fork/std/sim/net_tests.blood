@@ -1,0 +1,2866 @@
+/// Tests for `std/sim/net.blood`: in-memory `SimNet` TCP semantics, deterministic ephemeral ports,
+/// virtual-clock `SimPoll`, tape-driven fault injection (short I/O, EAGAIN, delay/jitter, resets,
+/// asymmetric/symmetric partitions), and exact `std.Tape` replay.
+namespace std.sim;
+
+priv fn net_errno(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .Other { code } => code,
+        .WouldBlock => std.os.EAGAIN,
+        .BrokenPipe => std.os.EPIPE,
+        .TimedOut => std.os.ETIMEDOUT,
+        .Invalid => std.os.EINVAL,
+        _ => -1,
+    }
+}
+
+priv fn net_send_str(fd: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b: Vec<u8> = std.bytes.of_str(s);
+    std.sys.Net.send(fd, b.view_of())?
+}
+
+priv fn net_close_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn net_send_all_nb(fd: std.os.Fd, data: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let off: u64 = 0;
+    let tries: u64 = 0;
+    while off < data.len() {
+        tries += 1;
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, data, off)?) } catch { e => .Err(e) };
+        match step {
+            .Ok(n) => off += n,
+            .Err(e) => {
+                if net_errno(e) != std.os.EAGAIN { fail std.sys.io(e.kind, e.path) }
+            }
+        }
+    }
+    tries
+}
+
+priv fn net_recv_exact_nb(fd: std.os.Fd, want: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let tries: u64 = 0;
+    while out.len() < want {
+        tries += 1;
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv(fd, mut out)?) } catch { e => .Err(e) };
+        match step {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(e) => {
+                if net_errno(e) != std.os.EAGAIN { fail std.sys.io(e.kind, e.path) }
+            }
+        }
+    }
+    tries
+}
+
+/// A `NetCtrl` layer for one test: every op answers trivially and `send_chunk` advances zero bytes,
+/// so a test can prove `SimNet.send` fails closed instead of truncating a message it never sent.
+pub layer ZeroSendCtrl: NetCtrl {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> i32 { 1 }
+    fn listen(_addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError } {
+        if !options.reuse_addr || options.reuse_port { fail std.sys.io_of(std.os.ENOTSUP, "") }
+        1
+    }
+    fn accept(_listener: i32, _nonblocking_client: bool, _now_ns: u64, _inject_eagain: bool) -> i32 { 2 }
+    fn connect(_addr: std.sys.SocketAddr, _now_ns: u64, _force_timeout: bool) -> i32 { 3 }
+    fn set_nonblocking(_fd: i32, _on: bool) {}
+    fn is_nonblocking(_fd: i32) -> bool { false }
+    fn local_port(_fd: i32) -> u16 { 9100 }
+    fn send_chunk(_fd: i32, _bytes: Vec<u8>, _now_ns: u64, _dec: NetDecision) -> u64 { 0u64 }
+    fn recv_chunk(_fd: i32, _max_len: u64, _now_ns: u64, _dec: NetDecision) -> Vec<u8> { [] }
+    fn readable(_fd: i32, _now_ns: u64) -> u64 { 0u64 }
+    fn shutdown_write(_fd: i32, _now_ns: u64, _delay_ns: u64) {}
+    fn bind(_fd: i32, _addr: std.sys.SocketAddr) {}
+    fn send_to(_fd: i32, _addr: std.sys.SocketAddr, _bytes: Vec<u8>, _now_ns: u64, _dec: NetDecision) -> u64 { 0u64 }
+    fn recv_from(_fd: i32, _max_len: u64, _now_ns: u64, _dec: NetDecision) -> (std.sys.DatagramInfo, Vec<u8>) {
+        (std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }, [])
+    }
+    fn close(_fd: i32, _now_ns: u64) {}
+    fn deliver_due(_now_ns: u64) {}
+    fn next_delivery_ns() -> Option<u64> { Option.None }
+    fn alloc_poller_id() -> u64 { 0u64 }
+    fn live_pollers() -> Vec<u64> { [] }
+    fn close_poller(_poller_id: u64) {}
+    fn track_poll_reg(_poller_id: u64, _fd: i32) {}
+    fn untrack_poll_reg(_poller_id: u64, _fd: i32) {}
+    fn has_poll_reg(_poller_id: u64, _fd: i32) -> bool { false }
+    fn untrack_edge(_poller_id: u64, _fd: i32) {}
+    fn poll_fds(_poller_id: u64) -> Vec<i32> { [] }
+    fn poll_ready(_poller_id: u64, _fd: i32, _interest: std.sys.Interest, _consume_edge: bool) -> std.sys.ReadySet { std.sys.ReadySet.empty() }
+    fn faults() -> NetFaults { NetFaults.none() }
+    fn set_faults(_f: NetFaults) {}
+    fn partition(_from: Endpoint, _to: Endpoint) {}
+    fn partition_both(_a: Endpoint, _b: Endpoint) {}
+    fn heal(_from: Endpoint, _to: Endpoint) {}
+    fn heal_both(_a: Endpoint, _b: Endpoint) {}
+    fn heal_all() {}
+    fn is_partitioned(_src_addr: u32, _src_port: u16, _dst_addr: u32, _dst_port: u16) -> bool { false }
+    fn reset_socket(_fd: i32) {}
+    fn open_socket_count() -> u64 { 0u64 }
+    fn in_flight_count() -> u64 { 0u64 }
+    fn partition_count() -> u64 { 0u64 }
+    fn reset() {}
+}
+
+test "SimNet loopback client/server exchange runs cleanly with zero OS sockets" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let ok: bool = {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?;
+            defer net_close_quiet(move listener);
+            let port: u16 = std.sys.Net.local_port(listener)?;
+            assert port == SIMNET_EPHEMERAL_BASE;
+
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?;
+            defer net_close_quiet(move client);
+            assert std.sys.Net.local_port(client)? == SIMNET_EPHEMERAL_BASE + 1;
+            assert std.sys.Net.readable(listener)? == 1;
+
+            let server: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer net_close_quiet(move server);
+            assert std.sys.Net.local_port(server)? == port;
+
+            net_send_str(client, "hello simnet")?;
+            assert std.sys.Net.readable(server)? == 12;
+
+            let req: std.bytes.Bytes = std.bytes.Bytes.new();
+            assert std.sys.Net.recv_upto(server, mut req, 5)? == 5;
+            assert std.sys.Net.recv(server, mut req)? == 7;
+            assert req.to_str()? == "hello simnet";
+
+            // The simulator caps a single read even when the destination has spare capacity.
+            let bulk = "x".repeat(std.sys.READ_SPARE + 1);
+            net_send_str(client, bulk)?;
+            let chunk = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE + 1);
+            assert std.sys.Net.recv(server, mut chunk)? == std.sys.READ_SPARE;
+            assert std.sys.Net.recv(server, mut chunk)? == 1;
+            assert chunk.to_str()? == bulk;
+
+            let tx: std.bytes.Bytes = std.bytes.Bytes.new();
+            tx.push_str("reply-ok");
+            assert std.sys.Net.send_from(server, tx, 0)? == 8;
+            assert std.sys.Net.send_from(server, tx, 8)? == 0;
+
+            let rep: std.bytes.Bytes = std.bytes.Bytes.new();
+            assert std.sys.Net.recv(client, mut rep)? == 8;
+            assert rep.to_str()? == "reply-ok";
+
+            // Graceful shutdown_write delivers clean EOF to peer, and further writes fail BrokenPipe.
+            std.sys.Net.shutdown_write(server)?;
+            assert std.sys.Net.recv(client, mut rep)? == 0;
+            let broken: bool = try {
+                std.sys.Net.send(server, [1u8])?;
+                false
+            } catch {
+                e => e.kind == std.sys.IoKind.BrokenPipe,
+            };
+            assert broken;
+
+            // Raw stream & datagram socket allocation and clean teardown.
+            let raw_s: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Stream)?;
+            defer net_close_quiet(move raw_s);
+            let raw_d: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?;
+            defer net_close_quiet(move raw_d);
+            assert std.sys.Net.local_port(raw_s)? == 0 && std.sys.Net.local_port(raw_d)? == 0;
+            true
+        };
+        assert ok && NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "SimNet enforces port conflicts, backlog caps, ECONNREFUSED, EAGAIN, and EBADF" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let refused: i32 = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(8080), .None)?;
+            net_close_quiet(move c);
+            0
+        } catch { e => net_errno(e) };
+        assert refused == std.os.ECONNREFUSED;
+
+        let stale: i32 = {
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(SIMNET_EPHEMERAL_BASE), std.sys.ListenOptions { backlog: 1 })?;
+            defer net_close_quiet(move l1);
+            let dup_err: i32 = try {
+                let ldup: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(SIMNET_EPHEMERAL_BASE), std.sys.ListenOptions { backlog: 1 })?;
+                net_close_quiet(move ldup);
+                0
+            } catch { e => net_errno(e) };
+            assert dup_err == std.os.EADDRINUSE;
+
+            let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?;
+            defer net_close_quiet(move l2);
+            assert std.sys.Net.local_port(l2)? == SIMNET_EPHEMERAL_BASE + 1;
+
+            let empty_acc: i32 = try {
+                let s: std.os.Fd = std.sys.Net.accept(l1)?;
+                net_close_quiet(move s);
+                0
+            } catch { e => net_errno(e) };
+            assert empty_acc == std.os.EAGAIN;
+
+            let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(SIMNET_EPHEMERAL_BASE), .None)?;
+            defer net_close_quiet(move c1);
+            let full_err: i32 = try {
+                let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(SIMNET_EPHEMERAL_BASE), .None)?;
+                net_close_quiet(move c2);
+                0
+            } catch { e => net_errno(e) };
+            assert full_err == std.os.ECONNREFUSED;
+
+            let s1: std.os.Fd = std.sys.Net.accept_nonblocking(l1)?;
+            defer net_close_quiet(move s1);
+            assert NetCtrl.is_nonblocking(s1.raw);
+            let empty_rx: i32 = try {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new();
+                let _ = std.sys.Net.recv(s1, mut b)?;
+                0
+            } catch { e => net_errno(e) };
+            assert empty_rx == std.os.EAGAIN;
+            s1.raw
+        };
+        let badf: i32 = try {
+            let _ = NetCtrl.local_port(stale)?;
+            0
+        } catch { e => net_errno(e) };
+        assert badf == std.os.EBADF && NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "SimPoll advances virtual clock to exact packet delivery or timeout without sleeping" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9000), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        let tok_l: std.sys.Token = std.sys.Token { raw: 1 };
+        let tok_s: std.sys.Token = std.sys.Token { raw: 2 };
+        std.sys.Poll.register(mut p, listener.raw, tok_l, std.sys.Interest.of(.Readable))?;
+
+        // Non-blocking poll (0 ns) sees nothing and does not advance virtual time.
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0;
+        assert std.sys.Clock.now() == 0;
+
+        // Client connects -> listener becomes immediately readable at t = 0.
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?;
+        defer net_close_quiet(move client);
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(100_000_000))? == 1;
+        assert evs[0].token == tok_l && evs[0].readable && std.sys.Clock.now() == 0;
+
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move server);
+        std.sys.Poll.register(mut p, server.raw, tok_s, std.sys.Interest.of(.Readable))?;
+
+        // Configure 50 ms one-way link delay.
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 50_000_000 });
+        net_send_str(client, "delayed")?;
+        assert std.sys.Net.readable(server)? == 0 && NetCtrl.in_flight_count() == 1;
+
+        // Wait 20 ms -> times out cleanly at t = 20 ms, packet still in flight.
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(20_000_000))? == 0;
+        assert std.sys.Clock.now() == 20_000_000 && NetCtrl.in_flight_count() == 1;
+
+        // Wait up to 200 ms -> wakes at EXACT t = 50 ms when packet lands!
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(200_000_000))? == 1;
+        assert std.sys.Clock.now() == 50_000_000 && evs[0].token == tok_s && evs[0].readable;
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(server, mut buf)? == 7;
+        assert buf.to_str()? == "delayed";
+
+        // Two pollers on the same fd keep distinct tokens, and Waker fires without advancing time.
+        let p2: std.sys.Poller = std.sys.Poll.open()?;
+        let tok_alt: std.sys.Token = std.sys.Token { raw: 77 };
+        std.sys.Poll.register(mut p2, server.raw, tok_alt, std.sys.Interest.of(.Readable))?;
+        let w: std.sys.Waker = p2.waker(std.sys.WAKE_TOKEN)?;
+        defer std.sys.Waker.release(move w);
+        w.wake();
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(500_000_000))? == 1;
+        assert evs[0].token == std.sys.WAKE_TOKEN && std.sys.Clock.now() == 50_000_000;
+
+        // Edge-triggered registration fires once on arrival, stays silent, then fires on new data.
+        NetCtrl.set_faults(NetFaults.none());
+        std.sys.Poll.modify(mut p2, server.raw, tok_alt, std.sys.Interest.of(.Readable).with(.Edge))?;
+        std.sys.Net.send(client, [65u8])?;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 1 && evs[0].token == tok_alt;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 0;
+        std.sys.Net.send(client, [66u8])?;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 1 && evs[0].token == tok_alt;
+
+        std.sys.Poll.deregister(mut p2, server.raw)?;
+        std.sys.Poll.close(mut p2)?;
+        let closed_err: bool = try {
+            let _ = std.sys.Poll.wait(mut p2, mut evs, .Some(10))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.Invalid };
+        assert closed_err;
+
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "SimNet blocking send writes every byte of a tape-driven short write" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(7);
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?;
+        defer net_close_quiet(move client);
+        let server: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?;
+        defer net_close_quiet(move server);
+
+        // Every write is capped well under its length, so a truncating `send` would show.
+        NetCtrl.set_faults(NetFaults { short_io: true });
+        let msg: std.bytes.Bytes = std.bytes.Bytes.new();
+        msg.push_str("a write-all send must never drop a byte a short write kept back");
+        std.sys.Net.send(client, msg.view_of())?
+        let got: std.bytes.Bytes = std.bytes.Bytes.new();
+        while got.len() < msg.len() {
+            let n: u64 = std.sys.Net.recv(server, mut got)?
+            if n == 0u64 { break }
+        }
+        assert got.len() == msg.len() && got.to_str()? == msg.to_str()?
+    }
+}
+
+
+test "SimNet send fails EIO when a NetCtrl layer advances zero bytes of a non-empty write" {
+    provide { SimClockStore, SimTapeStore, ZeroSendCtrl, NetEnv } {
+        let fd: std.os.Fd = std.os.from_raw(1)
+        defer net_close_quiet(move fd)
+        let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+        msg.push_str("a stalled layer must not truncate this write")
+        let step: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(fd, msg.view_of())?) } catch { e => .Err(e) }
+        let refused: bool = match step {
+            Result.Ok(value) => { let _ = value; false }
+            Result.Err(error) => net_errno(error) == std.os.EIO
+        }
+        assert refused
+        let rp_err: i32 = try {
+            let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_port: true })?
+            net_close_quiet(move l)
+            0i32
+        } catch { e => net_errno(e) }
+        assert rp_err == std.os.ENOTSUP
+    }
+}
+
+/// Refuses every address itself, and gives its own name as the path.
+layer RefuseCtrl: NetCtrl needs { NetCtrl } {
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> i32 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "RefuseCtrl") }
+    fn connect(_addr: std.sys.SocketAddr, _now_ns: u64, _force_timeout: bool) -> i32 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "RefuseCtrl") }
+    fn connect_start(_addr: std.sys.SocketAddr, _now_ns: u64, _force_timeout: bool, _delay_ns: u64) -> (i32, bool) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "RefuseCtrl") }
+    fn bind(_fd: i32, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "RefuseCtrl") }
+    ..
+}
+
+test "SimNet keeps a path that the layer below already gave" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, RefuseCtrl, NetEnv } {
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9100)
+        let udp: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move udp)
+        let listened: str = try { net_close_quiet(std.sys.Net.listen(addr, std.sys.ListenOptions {})?); "" } catch { e => e.path }
+        let dialed: str = try { net_close_quiet(std.sys.Net.connect(addr, .None)?); "" } catch { e => e.path }
+        let started: str = try {
+            match move std.sys.Net.connect_start(addr)? {
+                .Connected { fd } => net_close_quiet(move fd),
+                .InProgress { fd } => net_close_quiet(move fd),
+            }
+            ""
+        } catch { e => e.path }
+        let bound: str = try { std.sys.Net.bind(udp, addr)?; "" } catch { e => e.path }
+        for path in [listened, dialed, started, bound] { assert path == "RefuseCtrl" }
+    }
+}
+
+test "SimNet tape-driven short I/O, EAGAIN, reset, and asymmetric partitions work deterministically" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(42);
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9100), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9100), .None)?;
+        defer net_close_quiet(move client);
+        let server: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?;
+        defer net_close_quiet(move server);
+        std.sys.Net.set_nonblocking(client, true)?;
+
+        // Enable tape-driven short writes/reads + transient EAGAIN (1-in-2).
+        NetCtrl.set_faults(NetFaults { short_io: true, eagain_one_in: 2 });
+        let msg: std.bytes.Bytes = std.bytes.Bytes.new();
+        msg.push_str("the quick brown fox jumps over the lazy dog 0123456789");
+        let send_tries: u64 = net_send_all_nb(client, msg)?;
+        let got: std.bytes.Bytes = std.bytes.Bytes.new();
+        let recv_tries: u64 = net_recv_exact_nb(server, msg.len(), mut got)?;
+        assert send_tries > 1 && recv_tries > 1;
+        assert got.to_str()? == msg.to_str()?;
+
+        // Asymmetric (one-way) partition: client -> server blocked, server -> client still delivers.
+        NetCtrl.set_faults(NetFaults.none());
+        let ep_c: Endpoint = Endpoint.loopback(std.sys.Net.local_port(client)?);
+        let ep_s: Endpoint = Endpoint.loopback(9100);
+        NetCtrl.partition(ep_c, ep_s);
+        net_send_str(client, "dropped")?;
+        assert std.sys.Net.readable(server)? == 0;
+        net_send_str(server, "alive")?;
+        let back: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(client, mut back)? == 5 && back.to_str()? == "alive";
+        NetCtrl.heal_all();
+
+        // Explicit socket reset reports Ready.Failed | Ready.Hangup in SimPoll and ECONNRESET on recv.
+        NetCtrl.reset_socket(server.raw)?;
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        std.sys.Poll.register(mut p, server.raw, std.sys.Token { raw: 9 }, std.sys.Interest.of(.Readable))?;
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1 && evs[0].error && evs[0].hangup;
+        let rst_code: i32 = try {
+            let _ = std.sys.Net.recv(server, mut got)?;
+            0
+        } catch { e => net_errno(e) };
+        assert rst_code == std.os.ECONNRESET;
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+@derive(std.Eq, std.Show)
+priv struct PartitionOutcome {
+    steps_part: u64,
+    steps_heal: u64,
+    end_ns: u64,
+    dial_timed_out: bool,
+    reply: str,
+}
+
+/// Runs a partition -> timeout -> heal -> reconnect scenario driven by `TapeCtrl`.
+priv fn partition_scenario() -> PartitionOutcome needs { NetCtrl, ClockCtrl, TapeCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let port: u16 = 9200;
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4 })?;
+    defer net_close_quiet(move listener);
+    let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?;
+    defer net_close_quiet(move c1);
+    let s1: std.os.Fd = std.sys.Net.accept(listener)?;
+    defer net_close_quiet(move s1);
+
+    net_send_str(c1, "before")?;
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new();
+    let _ = std.sys.Net.recv(s1, mut b1)?;
+    assert b1.to_str()? == "before";
+
+    // Drive partition entry from the tape (1-in-2 per step until partitioned).
+    let ep_srv: Endpoint = Endpoint.loopback(port);
+    let ep_any: Endpoint = Endpoint.host(SIMNET_LOOPBACK);
+    let steps_part: u64 = 0;
+    while !tape_partition_step(ep_any, ep_srv, 2) {
+        steps_part += 1;
+        if steps_part > 32 { break }
+    }
+    assert NetCtrl.is_partitioned(SIMNET_LOOPBACK, 50000, SIMNET_LOOPBACK, port);
+
+    // Send during partition is blackholed; server poll times out and advances virtual clock.
+    net_send_str(c1, "lost-in-cut")?;
+    let p: std.sys.Poller = std.sys.Poll.open()?;
+    let evs: Vec<std.sys.PollEvent> = [];
+    std.sys.Poll.register(mut p, s1.raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?;
+    let t0: u64 = std.sys.Clock.now();
+    assert std.sys.Poll.wait(mut p, mut evs, .Some(100_000_000))? == 0;
+    let t1: u64 = std.sys.Clock.now();
+    assert t1 - t0 == 100_000_000;
+
+    // Dialing during partition times out and advances virtual clock by connect timeout.
+    let dial_timed_out: bool = try {
+        let bad: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 25_000_000 }))?;
+        net_close_quiet(move bad);
+        false
+    } catch { e => e.kind == std.sys.IoKind.TimedOut };
+    assert dial_timed_out && std.sys.Clock.now() == 125_000_000;
+
+    // Drive heal from the tape (1-in-2 per step until healed).
+    let steps_heal: u64 = 0;
+    while tape_partition_step(ep_any, ep_srv, 2) {
+        steps_heal += 1;
+        if steps_heal > 32 { break }
+    }
+    assert !NetCtrl.is_partitioned(SIMNET_LOOPBACK, 50000, SIMNET_LOOPBACK, port);
+
+    // Reconnect after heal succeeds cleanly and carries traffic again.
+    let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 25_000_000 }))?;
+    defer net_close_quiet(move c2);
+    let s2: std.os.Fd = std.sys.Net.accept(listener)?;
+    defer net_close_quiet(move s2);
+    net_send_str(c2, "after-heal")?;
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new();
+    let _ = std.sys.Net.recv(s2, mut b2)?;
+    let reply: str = b2.to_str()?;
+
+    std.sys.Poll.close(mut p)?;
+    PartitionOutcome { steps_part, steps_heal, end_ns: std.sys.Clock.now(), dial_timed_out, reply }
+}
+
+test "SimNet partition -> timeout -> heal -> reconnect driven by std.Tape replays identically" {
+    let draws: Vec<u64> = [];
+    let first: Option<PartitionOutcome> = .None;
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(1337);
+        first = .Some(partition_scenario()?);
+        draws = TapeCtrl.draws()
+    };
+    let .Some(r1) = first else { assert false; return };
+    assert r1.end_ns == 125_000_000 && r1.dial_timed_out && r1.reply == "after-heal" && draws.len() >= 2;
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.load_strict(draws);
+        let r2: PartitionOutcome = partition_scenario()?;
+        assert r2 == r1;
+        assert TapeCtrl.check_exact() is .None
+    }
+}
+test "SimNet tape choice 0 selects the healthy path while drop, reset, and connect_timeout faults trigger reliably" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // Choice-0 tape with all faults enabled (one_in >= 2) stays completely healthy.
+        TapeCtrl.load([0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9300), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        NetCtrl.set_faults(NetFaults {
+            short_io: true,
+            eagain_one_in: 2,
+            reset_one_in: 2,
+            max_jitter_ns: 50_000,
+            drop_one_in: 2,
+            connect_timeout_one_in: 2,
+        });
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9300), .None)?;
+        defer net_close_quiet(move client);
+        let server: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?;
+        defer net_close_quiet(move server);
+        std.sys.Net.set_nonblocking(client, true)?;
+        let tx: std.bytes.Bytes = std.bytes.Bytes.new();
+        tx.push_str("full-chunk");
+        assert std.sys.Net.send_from(client, tx, 0)? == 10;
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(server, mut rx)? == 10 && rx.to_str()? == "full-chunk";
+
+        // connect_timeout_one_in == 1 always fails TimedOut and advances virtual clock.
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1 });
+        let timed_out: bool = try {
+            let c_bad: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9300), .Some(std.os.Timespec { sec: 0, nsec: 12_000_000 }))?;
+            net_close_quiet(move c_bad);
+            false
+        } catch { e => e.kind == std.sys.IoKind.TimedOut };
+        assert timed_out && std.sys.Clock.now() == 12_000_000;
+
+        // drop_one_in == 2 with tape choice 0 stays healthy on UDP; drop_one_in == 1 drops datagrams.
+        let udp_addr = std.sys.SocketAddr.localhost(9301)
+        let udp_srv = std.sys.bind_udp(udp_addr)?
+        defer net_close_quiet(move udp_srv)
+        let udp_cli = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move udp_cli)
+        TapeCtrl.load([0, 0, 0, 0])
+        NetCtrl.set_faults(NetFaults { drop_one_in: 2 })
+        assert std.sys.Net.send_to(udp_cli, udp_addr, b"keep")? == 4
+        let udp_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(udp_srv, mut udp_rx, 32)?.len == 4
+        assert udp_rx.view_of().eq(b"keep")
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        assert std.sys.Net.send_to(udp_cli, udp_addr, b"vanish")? == 6
+        assert std.sys.Net.readable(udp_srv)? == 0
+
+        // reset_one_in == 1 triggers ECONNRESET.
+        NetCtrl.set_faults(NetFaults { reset_one_in: 1 });
+        let rst: i32 = try {
+            net_send_str(client, "boom")?;
+            0
+        } catch { e => net_errno(e) };
+        assert rst == std.os.ECONNRESET
+    }
+}
+
+test "SimNet drop_one_in leaves TCP streams intact and drops UDP datagrams" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(1)
+
+        // IPv4 TCP: immediate and delayed sends keep every byte in order under drop_one_in == 1.
+        let v4_tcp = std.sys.SocketAddr.localhost(9302)
+        let l4 = std.sys.Net.listen(v4_tcp, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move l4)
+        let c4 = std.sys.Net.connect(v4_tcp, .None)?
+        defer net_close_quiet(move c4)
+        let s4 = std.sys.Net.accept(l4)?
+        defer net_close_quiet(move s4)
+        std.sys.Net.send(c4, b"one ")?
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(c4, b"two ")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c4, b"three")?
+        let got4 = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s4, mut got4, 64)? == 13
+        assert got4.to_str()? == "one two three"
+
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000, drop_one_in: 1 })
+        std.sys.Net.send(c4, b" four")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c4, b" five")?
+        assert std.sys.Net.readable(s4)? == 0
+        NetCtrl.deliver_due(10_000_000)
+        got4.consume(got4.len())
+        assert std.sys.Net.recv_upto(s4, mut got4, 64)? == 10
+        assert got4.to_str()? == " four five"
+
+        // IPv6 TCP: drop_one_in == 1 also never removes a chunk from the stream.
+        let v6_tcp = std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9303)
+        let l6 = std.sys.Net.listen(v6_tcp, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move l6)
+        let c6 = std.sys.Net.connect(v6_tcp, .None)?
+        defer net_close_quiet(move c6)
+        let s6 = std.sys.Net.accept(l6)?
+        defer net_close_quiet(move s6)
+        std.sys.Net.send(c6, b"a")?
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(c6, b"b")?
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(c6, b"c")?
+        let got6 = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s6, mut got6, 64)? == 3
+        assert got6.to_str()? == "abc"
+
+        // Connected IPv4 UDP and connected/unconnected IPv6 UDP still drop datagrams.
+        let u4_addr = std.sys.SocketAddr.localhost(9304)
+        let u4_srv = std.sys.bind_udp(u4_addr)?
+        defer net_close_quiet(move u4_srv)
+        let u4_cli = std.sys.dial_udp(u4_addr)?
+        defer net_close_quiet(move u4_cli)
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(u4_cli, b"lost4")?
+        assert std.sys.Net.readable(u4_srv)? == 0
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(u4_cli, b"ok4")?
+        let u4_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(u4_srv, mut u4_rx, 32)?.len == 3
+        assert u4_rx.view_of().eq(b"ok4")
+
+        let u6_addr = std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9305)
+        let u6_srv = std.sys.bind_udp(u6_addr)?
+        defer net_close_quiet(move u6_srv)
+        let u6_conn = std.sys.dial_udp(u6_addr)?
+        defer net_close_quiet(move u6_conn)
+        let u6_raw = std.sys.Net.socket(.V6, .Datagram)?
+        defer net_close_quiet(move u6_raw)
+        NetCtrl.set_faults(NetFaults { drop_one_in: 1 })
+        std.sys.Net.send(u6_conn, b"lost6c")?
+        assert std.sys.Net.send_to(u6_raw, u6_addr, b"lost6u")? == 6
+        assert std.sys.Net.readable(u6_srv)? == 0
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.send(u6_conn, b"ok6")?
+        let u6_rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_from(u6_srv, mut u6_rx, 32)?.len == 3
+        assert u6_rx.view_of().eq(b"ok6")
+    }
+}
+
+test "SimNet generation tags prevent FD reuse corruption on delayed close and stale in-flight delivery" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9400), std.sys.ListenOptions { backlog: 8 })?;
+        defer net_close_quiet(move listener);
+
+        // Part 1: c1 sends delayed bytes then closes while last_tx_deliver_ns > now_ns;
+        // c2 immediately reuses c1's FD slot. s1 must NOT corrupt c2 or detach c2 on close.
+        let c1_raw: i32 = {
+            let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9400), .None)?;
+            defer net_close_quiet(move c1);
+            NetCtrl.set_faults(NetFaults { base_delay_ns: 50_000_000 });
+            net_send_str(c1, "from-c1")?;
+            c1.raw
+        };
+        let s1: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move s1);
+
+        // Immediate reuse of c1's FD slot by unrelated connection c2 <-> s2.
+        NetCtrl.set_faults(NetFaults.none());
+        let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9400), .None)?;
+        defer net_close_quiet(move c2);
+        let s2: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move s2);
+        assert c2.raw == c1_raw;
+
+        // s1 attempting to send must fail BrokenPipe rather than injecting into c2.
+        let s1_broken: bool = try {
+            net_send_str(s1, "poison")?;
+            false
+        } catch {
+            e => e.kind == std.sys.IoKind.BrokenPipe,
+        };
+        assert s1_broken;
+        assert std.sys.Net.readable(c2)? == 0;
+
+        // Before 50 ms, s1 has neither data nor premature EOF (EAGAIN).
+        let early_again: i32 = try {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new();
+            let _ = std.sys.Net.recv(s1, mut tmp)?;
+            0
+        } catch { e => net_errno(e) };
+        assert early_again == std.os.EAGAIN;
+
+        // At 50 ms, s1 receives "from-c1" followed by clean EOF, while c2 stays untouched.
+        ClockCtrl.advance(50_000_000);
+        NetCtrl.deliver_due(ClockCtrl.peek_ns());
+        let s1_rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(s1, mut s1_rx)? == 7 && s1_rx.to_str()? == "from-c1";
+        assert std.sys.Net.recv(s1, mut s1_rx)? == 0;
+        assert std.sys.Net.readable(c2)? == 0;
+
+        // c2 <-> s2 remains fully healthy.
+        net_send_str(s2, "clean-c2")?;
+        let c2_rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(c2, mut c2_rx)? == 8 && c2_rx.to_str()? == "clean-c2";
+
+        // Part 2: receiver s3 closes before delayed packet + EOF arrive, and c4/s4 reuses s3's FD.
+        let s3_raw: i32 = {
+            let c3: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9400), .None)?;
+            defer net_close_quiet(move c3);
+            let raw: i32 = {
+                let s3: std.os.Fd = std.sys.Net.accept(listener)?;
+                defer net_close_quiet(move s3);
+                NetCtrl.set_faults(NetFaults { base_delay_ns: 50_000_000 });
+                net_send_str(c3, "stale-secret")?;
+                s3.raw
+            };
+            raw
+        };
+
+        NetCtrl.set_faults(NetFaults.none());
+        let c4: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9400), .None)?;
+        defer net_close_quiet(move c4);
+        let s4: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move s4);
+        assert c4.raw == s3_raw || s4.raw == s3_raw;
+
+        // Advance past delivery time: stale InFlightChunks targeting s3's old generation must drop!
+        ClockCtrl.advance(100_000_000);
+        NetCtrl.deliver_due(ClockCtrl.peek_ns());
+        assert std.sys.Net.readable(c4)? == 0 && std.sys.Net.readable(s4)? == 0;
+        let c4_again: i32 = try {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new();
+            let _ = std.sys.Net.recv(c4, mut b)?;
+            0
+        } catch { e => net_errno(e) };
+        let s4_again: i32 = try {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new();
+            let _ = std.sys.Net.recv(s4, mut b)?;
+            0
+        } catch { e => net_errno(e) };
+        assert c4_again == std.os.EAGAIN && s4_again == std.os.EAGAIN
+    }
+}
+
+test "SimNet close across an active network partition does not deliver instant EOF" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9410), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+
+        {
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9410), .None)?;
+            defer net_close_quiet(move client);
+            let ep_c: Endpoint = Endpoint.loopback(std.sys.Net.local_port(client)?);
+            let ep_s: Endpoint = Endpoint.loopback(9410);
+            NetCtrl.partition_both(ep_c, ep_s);
+        };
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move server);
+
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        std.sys.Poll.register(mut p, server.raw, std.sys.Token { raw: 5 }, std.sys.Interest.of(.Readable))?;
+
+        // Client closed while partitioned: must NOT deliver EOF or wake server's Poller.
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(10_000_000))? == 0;
+        let rx_code: i32 = try {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new();
+            let _ = std.sys.Net.recv(server, mut buf)?;
+            0
+        } catch { e => net_errno(e) };
+        assert rx_code == std.os.EAGAIN;
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "SimPoll tracks InterestFlag.Edge notifications independently per Poller without stealing or wiping" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9420), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9420), .None)?;
+        defer net_close_quiet(move client);
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move server);
+
+        let p1: std.sys.Poller = std.sys.Poll.open()?;
+        let p2: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        let tok1: std.sys.Token = std.sys.Token { raw: 11 };
+        let tok2: std.sys.Token = std.sys.Token { raw: 22 };
+        std.sys.Poll.register(mut p1, server.raw, tok1, std.sys.Interest.of(.Readable).with(.Edge))?;
+        std.sys.Poll.register(mut p2, server.raw, tok2, std.sys.Interest.of(.Readable).with(.Edge))?;
+
+        // Arrival must wake BOTH p1 and p2 once each; p1 must not steal p2's edge.
+        std.sys.Net.send(client, [65u8])?;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 1 && evs[0].token == tok1;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 0;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 1 && evs[0].token == tok2;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 0;
+
+        // Deregistering server from p2 must NOT wipe p1's edge mark and cause a spurious re-fire.
+        std.sys.Poll.deregister(mut p2, server.raw)?;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 0;
+
+        // Subsequent new data still triggers a fresh edge on p1.
+        std.sys.Net.send(client, [66u8])?;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 1 && evs[0].token == tok1;
+
+        std.sys.Poll.close(mut p2)?;
+        std.sys.Poll.close(mut p1)?
+    }
+}
+
+test "SimPoll ignores stale registration after socket close and fd reuse on another poller" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9430), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let p1: std.sys.Poller = std.sys.Poll.open()?;
+        let p2: std.sys.Poller = std.sys.Poll.open()?;
+        let p3: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        let tok1: std.sys.Token = std.sys.Token { raw: 101 };
+        let tok2: std.sys.Token = std.sys.Token { raw: 202 };
+        let tok3: std.sys.Token = std.sys.Token { raw: 303 };
+        let tok4: std.sys.Token = std.sys.Token { raw: 404 };
+
+        // Register s1 on p1 and p3, then close s1 without deregistering it.
+        let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9430), .None)?;
+        defer net_close_quiet(move c1);
+        let reused_raw: i32 = {
+            let s1: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer net_close_quiet(move s1);
+            std.sys.Poll.register(mut p1, s1.raw, tok1, std.sys.Interest.of(.Readable).with(.Writable))?;
+            std.sys.Poll.register(mut p3, s1.raw, tok3, std.sys.Interest.of(.Readable).with(.Edge))?;
+            s1.raw
+        };
+
+        // Reuse s1's fd slot on a new socket c2 and register it only on p2.
+        let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9430), .None)?;
+        defer net_close_quiet(move c2);
+        let s2: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move s2);
+        assert c2.raw == reused_raw;
+        std.sys.Poll.register(mut p2, c2.raw, tok2, std.sys.Interest.of(.Readable))?;
+
+        // Readiness on c2 must wake only p2's token, never p1's or p3's stale tokens.
+        std.sys.Net.send(s2, [65u8])?;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 0;
+        assert std.sys.Poll.wait(mut p3, mut evs, .Some(0))? == 0;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 1 && evs[0].token == tok2 && evs[0].readable;
+
+        // Modifying the stale fd on p1 must fail NotFound instead of adopting c2.
+        let stale_mod_missing: bool = try {
+            std.sys.Poll.modify(mut p1, reused_raw, tok1, std.sys.Interest.of(.Readable))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.NotFound };
+        assert stale_mod_missing;
+        assert std.sys.Poll.wait(mut p1, mut evs, .Some(0))? == 0;
+
+        // Re-registering the reused fd on p3 replaces the stale slot, reports tok4, and rejects duplicates.
+        std.sys.Poll.register(mut p3, reused_raw, tok4, std.sys.Interest.of(.Readable).with(.Edge))?;
+        assert std.sys.Poll.wait(mut p3, mut evs, .Some(0))? == 1 && evs[0].token == tok4 && evs[0].readable;
+        assert std.sys.Poll.wait(mut p3, mut evs, .Some(0))? == 0;
+        let dup_exists: bool = try {
+            std.sys.Poll.register(mut p3, reused_raw, tok4, std.sys.Interest.of(.Readable))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.Exists };
+        assert dup_exists;
+
+        // Deregistering on p3 keeps p2's registration for c2 intact.
+        std.sys.Poll.deregister(mut p3, reused_raw)?;
+        assert std.sys.Poll.wait(mut p2, mut evs, .Some(0))? == 1 && evs[0].token == tok2;
+
+        std.sys.Poll.close(mut p3)?;
+        std.sys.Poll.close(mut p2)?;
+        std.sys.Poll.close(mut p1)?
+    }
+}
+
+test "SimPoll preserves registration without a live SimNet slot at fd 100" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        let raw: i32 = 100;
+        let tok1: std.sys.Token = std.sys.Token { raw: 501 };
+        let tok2: std.sys.Token = std.sys.Token { raw: 502 };
+
+        // Registering an unbacked fd >= 100 stays live: duplicates fail Exists and modify succeeds.
+        std.sys.Poll.register(mut p, raw, tok1, std.sys.Interest.of(.Readable))?;
+        let dup_exists: bool = try {
+            std.sys.Poll.register(mut p, raw, tok2, std.sys.Interest.of(.Readable))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.Exists };
+        assert dup_exists;
+        std.sys.Poll.modify(mut p, raw, tok2, std.sys.Interest.of(.Writable))?;
+
+        // A later SimNet socket claiming fd 100 must neither wake nor evict the unbacked entry.
+        {
+            let sock: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9435u16))?;
+            defer net_close_quiet(move sock);
+            assert sock.raw == raw;
+            assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0;
+        };
+        let dup_after_close: bool = try {
+            std.sys.Poll.register(mut p, raw, tok1, std.sys.Interest.of(.Readable))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.Exists };
+        assert dup_after_close;
+        std.sys.Poll.modify(mut p, raw, tok2, std.sys.Interest.of(.Readable))?;
+        std.sys.test_poll_ready(mut p, raw, std.sys.ReadySet.of(.Readable))?;
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1 && evs[0].token == tok2 && evs[0].readable;
+
+        // Deregistering drops the unbacked entry so a subsequent modify fails NotFound.
+        std.sys.Poll.deregister(mut p, raw)?;
+        let missing_after_dereg: bool = try {
+            std.sys.Poll.modify(mut p, raw, tok2, std.sys.Interest.of(.Readable))?;
+            false
+        } catch { e => e.kind == std.sys.IoKind.NotFound };
+        assert missing_after_dereg;
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+test "SimNet UDP message framing, isolated port space, implicit bind, 0-byte Readable, and EMSGSIZE" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // TCP and UDP port spaces are isolated: the same port can be bound on both.
+        let tcp_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9555u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer std.sys.Net.close_quiet(move tcp_lst);
+        let udp_srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16))?;
+        defer std.sys.Net.close_quiet(move udp_srv);
+        assert std.sys.Net.local_port(tcp_lst)? == 9555u16 && std.sys.Net.local_port(udp_srv)? == 9555u16;
+
+        // Duplicate UDP bind on the same port fails EADDRINUSE.
+        let dup_err: i32 = try {
+            let dup: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16))?;
+            std.sys.Net.close_quiet(move dup);
+            0i32
+        } catch { e => net_errno(e) };
+        assert dup_err == std.os.EADDRINUSE;
+
+        // Unbound Datagram socket implicitly binds an ephemeral port on first send_to.
+        let udp_cli: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move udp_cli);
+        assert std.sys.Net.local_port(udp_cli)? == 0u16;
+        assert std.sys.Net.send_to(udp_cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16), b"one")? == 3u64;
+        let cli_port: u16 = std.sys.Net.local_port(udp_cli)?;
+        assert cli_port >= SIMNET_EPHEMERAL_BASE;
+        assert std.sys.Net.send_to(udp_cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16), b"two!")? == 4u64;
+
+        // Message boundaries are preserved (never coalesced into one stream read).
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        let d1: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_srv, mut rx, 16u64)?;
+        assert d1 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), cli_port), len: 3u64 };
+        assert rx.view_of().eq(b"one");
+        let d2: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_srv, mut rx, 16u64)?;
+        assert d2 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), cli_port), len: 4u64 };
+        assert rx.view_of().eq(b"onetwo!");
+
+        // 0-byte datagram marks SimPoll Ready.Readable and delivers len == 0.
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let tok: std.sys.Token = std.sys.Token { raw: 77 };
+        std.sys.Poll.register(mut p, udp_srv.raw, tok, std.sys.Interest.of(.Readable))?;
+        let evs: Vec<std.sys.PollEvent> = [];
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0;
+        assert std.sys.Net.send_to(udp_cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16), b"")? == 0u64;
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1 && evs[0].token == tok && evs[0].readable;
+        let d0: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_srv, mut rx, 0u64)?;
+        assert d0 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), cli_port), len: 0u64 };
+        assert rx.view_of().eq(b"onetwo!");
+        std.sys.Poll.close(mut p)?;
+
+        // Oversized datagram fails EMSGSIZE and leaves `rx` untouched.
+        assert std.sys.Net.send_to(udp_cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9555u16), b"toolong")? == 7u64;
+        let big_err: i32 = try {
+            let _ = std.sys.Net.recv_from(udp_srv, mut rx, 3u64)?;
+            0i32
+        } catch { e => net_errno(e) };
+        assert big_err == std.os.EMSGSIZE && rx.view_of().eq(b"onetwo!");
+    }
+}
+test "SimNet UDP short_io truncates a posted datagram and reports exactly the bytes it wrote" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        TapeCtrl.seed(19);
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9610u16))?;
+        defer std.sys.Net.close_quiet(move srv);
+        let cli: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move cli);
+        NetCtrl.set_faults(NetFaults { short_io: true });
+        let msg: Vec<u8> = std.bytes.of_str("abcdefghij one two three four five six seven eight nine ten");
+        let short_send: bool = false;
+        let short_read: bool = false;
+        let i: u64 = 0;
+        while i < 8u64 {
+            let sent: u64 = std.sys.Net.send_to(cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9610u16), msg.view_of())?
+            assert sent <= msg.len();
+            if sent < msg.len() { short_send = true }
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+            let info: std.sys.DatagramInfo = std.sys.Net.recv_from(srv, mut rx, 64u64)?
+            assert info.len <= sent;
+            assert rx.len() == info.len;
+            assert rx.view_of().eq(msg.view_of()[0..info.len]);
+            if info.len < sent { short_read = true }
+            i += 1u64;
+        }
+        // The fault is wired on both directions: a post and a read are each capped, and every
+        // report names the bytes that really moved.
+        assert short_send;
+        assert short_read;
+        NetCtrl.set_faults(NetFaults.none());
+    }
+}
+
+test "SimNet UDP reset fault surfaces ECONNRESET on recv_from without consuming the datagram" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9611u16))?;
+        defer std.sys.Net.close_quiet(move srv);
+        let cli: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move cli);
+        assert std.sys.Net.send_to(cli, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9611u16), b"ping")? == 4u64;
+        NetCtrl.set_faults(NetFaults { reset_one_in: 1 });
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        let errno: i32 = try { let _ = std.sys.Net.recv_from(srv, mut rx, 8u64)?; 0i32 } catch { e => net_errno(e) };
+        assert errno == std.os.ECONNRESET;
+        assert rx.len() == 0u64;
+        // The reset reports a fault, so the datagram it did not read is still queued.
+        NetCtrl.set_faults(NetFaults.none());
+        let got: std.sys.DatagramInfo = std.sys.Net.recv_from(srv, mut rx, 8u64)?;
+        assert got.len == 4u64 && rx.view_of().eq(b"ping");
+    }
+}
+
+test "SimNet UDP send_to skips payload allocation when dropped, partitioned, or missing target" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16))?;
+        defer std.sys.Net.close_quiet(move srv);
+        let cli: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?;
+        defer std.sys.Net.close_quiet(move cli);
+        let msg: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        // Warm up implicit client bind and socket-table spare capacity.
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16), msg, 0u64, NetDecision {})? == msg.len();
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv_from(srv, mut rx, 128u64)?.len == msg.len();
+        let cli_port: u16 = std.sys.Net.local_port(cli)?;
+
+        let a_drop: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16), msg, 0u64, NetDecision { drop_chunk: true })? == msg.len();
+        assert std.perf.heap_allocs() == a_drop;
+
+        let a_short_drop: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16), msg, 0u64, NetDecision { short_limit: 12u64, drop_chunk: true })? == 12u64;
+        assert std.perf.heap_allocs() == a_short_drop;
+
+        let a_missing: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9621u16), msg, 0u64, NetDecision {})? == msg.len();
+        assert std.perf.heap_allocs() == a_missing;
+
+        NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, cli_port), Endpoint.of(SIMNET_LOOPBACK, 9620u16));
+        let a_part: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16), msg, 0u64, NetDecision {})? == msg.len();
+        assert std.perf.heap_allocs() == a_part;
+        assert NetCtrl.in_flight_count() == 0u64 && std.sys.Net.readable(srv)? == 0u64;
+
+        // Healing restores delivery with the exact payload.
+        NetCtrl.heal_all();
+        assert NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9620u16), msg, 0u64, NetDecision {})? == msg.len();
+        rx.consume(rx.len());
+        assert std.sys.Net.recv_from(srv, mut rx, 128u64)?.len == msg.len();
+        assert rx.view_of().eq(msg.view_of());
+    }
+}
+
+test "SimNet TCP send_chunk avoids allocation on immediate or dropped sends and preserves delayed FIFO" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9622u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer net_close_quiet(move listener);
+        let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9622u16), .None)?;
+        defer net_close_quiet(move cli);
+        let srv: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer net_close_quiet(move srv);
+        let msg: Vec<u8> = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+
+        // Warm up socket-table and peer receive-buffer capacity.
+        assert NetCtrl.send_chunk(cli.raw, msg, 0u64, NetDecision {})? == msg.len();
+        assert std.sys.Net.recv(srv, mut rx)? == msg.len();
+        rx.consume(rx.len());
+
+        let a_full: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_chunk(cli.raw, msg, 0u64, NetDecision {})? == msg.len();
+        assert std.perf.heap_allocs() == a_full;
+        assert std.sys.Net.recv(srv, mut rx)? == msg.len() && rx.view_of().eq(msg.view_of());
+        rx.consume(rx.len());
+
+        let a_short: u64 = std.perf.heap_allocs();
+        assert NetCtrl.send_chunk(cli.raw, msg, 0u64, NetDecision { short_limit: 16u64 })? == 16u64;
+        assert std.perf.heap_allocs() == a_short;
+        assert std.sys.Net.recv(srv, mut rx)? == 16u64 && rx.view_of().eq(msg.view_of()[0..16u64]);
+        rx.consume(rx.len());
+
+        // drop_chunk is ignored on TCP streams and still delivers without allocating.
+        let a_drop = std.perf.heap_allocs()
+        assert NetCtrl.send_chunk(cli.raw, msg, 0, NetDecision { drop_chunk: true })? == msg.len()
+        assert std.perf.heap_allocs() == a_drop
+        assert std.sys.Net.recv(srv, mut rx)? == msg.len()
+        assert rx.view_of().eq(msg.view_of())
+        rx.consume(rx.len())
+
+        // Partitioned TCP sends still skip payload allocation when dropped on the wire.
+        let cli_port = std.sys.Net.local_port(cli)?
+        NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, cli_port), Endpoint.of(SIMNET_LOOPBACK, 9622))
+        let a_part = std.perf.heap_allocs()
+        assert NetCtrl.send_chunk(cli.raw, msg, 0, NetDecision {})? == msg.len()
+        assert std.perf.heap_allocs() == a_part
+        assert std.sys.Net.readable(srv)? == 0
+        NetCtrl.heal_all()
+
+        // A zero-delay send behind a delayed send stays clamped behind it for FIFO ordering.
+        let p1: Vec<u8> = std.bytes.of_str("first-");
+        let p2: Vec<u8> = std.bytes.of_str("second");
+        assert NetCtrl.send_chunk(cli.raw, p1, 10u64, NetDecision { delay_ns: 50u64 })? == 6u64;
+        assert NetCtrl.send_chunk(cli.raw, p2, 10u64, NetDecision {})? == 6u64;
+        assert NetCtrl.in_flight_count() == 2u64 && std.sys.Net.readable(srv)? == 0u64;
+        NetCtrl.deliver_due(60u64);
+        assert NetCtrl.in_flight_count() == 0u64;
+        assert std.sys.Net.recv(srv, mut rx)? == 12u64 && rx.to_str()? == "first-second";
+    }
+}
+
+test "SimNet.pair opens isolated bidirectional loopback pairs without leaking the listener" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        {
+            let (c1, s1): (std.os.Fd, std.os.Fd) = SimNet.pair()?
+            defer std.sys.Net.close_quiet(move c1)
+            defer std.sys.Net.close_quiet(move s1)
+
+            // Temporary listener is closed before returning.
+            assert NetCtrl.open_socket_count() == 2 && c1.raw != s1.raw
+            let c1_port: u16 = std.sys.Net.local_port(c1)?
+            let s1_port: u16 = std.sys.Net.local_port(s1)?
+            assert c1_port != s1_port && c1_port >= SIMNET_EPHEMERAL_BASE && s1_port >= SIMNET_EPHEMERAL_BASE
+
+            // Bidirectional byte transfer.
+            net_send_str(c1, "hello")?
+            let rx_s1: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(s1, mut rx_s1)? == 5 && rx_s1.to_str()? == "hello"
+            net_send_str(s1, "world")?
+            let rx_c1: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(c1, mut rx_c1)? == 5 && rx_c1.to_str()? == "world"
+
+            // A second concurrent pair gets distinct ports and independent traffic.
+            let (c2, s2): (std.os.Fd, std.os.Fd) = SimNet.pair()?
+            defer std.sys.Net.close_quiet(move c2)
+            defer std.sys.Net.close_quiet(move s2)
+            assert NetCtrl.open_socket_count() == 4
+            let c2_port: u16 = std.sys.Net.local_port(c2)?
+            let s2_port: u16 = std.sys.Net.local_port(s2)?
+            assert c2_port != s2_port
+            assert c2_port != c1_port && c2_port != s1_port
+            assert s2_port != c1_port && s2_port != s1_port
+
+            net_send_str(c2, "two")?
+            assert std.sys.Net.readable(s1)? == 0
+            let rx_s2: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(s2, mut rx_s2)? == 3 && rx_s2.to_str()? == "two"
+        }
+        assert NetCtrl.open_socket_count() == 0
+
+        // Connect failure closes the temporary listener without leaking a socket.
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1 })
+        let timed_out: bool = try {
+            let (cf, sf): (std.os.Fd, std.os.Fd) = SimNet.pair()?
+            std.sys.Net.close_quiet(move cf)
+            std.sys.Net.close_quiet(move sf)
+            false
+        } catch {
+            e => e.kind == std.sys.IoKind.TimedOut,
+        }
+        assert timed_out && NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "SimNet recv_upto strictly bounds reads below spare capacity and handles zero max_bytes" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server): (std.os.Fd, std.os.Fd) = SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+
+        // max_bytes == 0 returns 0 immediately without reading (no WouldBlock) or reserving.
+        let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(server, mut empty, 0u64)? == 0u64
+        assert empty.is_empty() && empty.cap() == 0u64
+
+        std.sys.Net.send(client, b"0123456789")?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        rx.push_bytes(b"xy")
+        assert rx.cap() >= 64u64
+        assert std.sys.Net.recv_upto(server, mut rx, 0u64)? == 0u64 && rx.view_of().eq(b"xy")
+        assert std.sys.Net.readable(server)? == 10u64
+
+        assert std.sys.Net.recv_upto(server, mut rx, 4u64)? == 4u64
+        assert rx.view_of().eq(b"xy0123") && std.sys.Net.readable(server)? == 6u64
+        assert std.sys.Net.recv_upto(server, mut rx, 0u64)? == 0u64 && std.sys.Net.readable(server)? == 6u64
+        assert std.sys.Net.recv_upto(server, mut rx, 4u64)? == 4u64
+        assert std.sys.Net.recv_upto(server, mut rx, 4u64)? == 2u64
+        assert rx.view_of().eq(b"xy0123456789") && std.sys.Net.readable(server)? == 0u64
+
+        std.sys.Net.shutdown_write(client)?
+        assert std.sys.Net.recv_upto(server, mut rx, 4u64)? == 0u64
+    }
+}
+
+test "SimPoll tracks poller identity via test_poll_tag without phantom fd and re-tags after reset" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let .Some(first_tag) = std.sys.test_poll_tag(p) else { assert false; return }
+        assert std.sys.test_poll_count(p) == 0u64
+
+        // Negative fd and WAKE_CHANNEL_TOKEN are rejected without adding a registration.
+        let neg_reg: bool = try {
+            std.sys.Poll.register(mut p, -1, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_empty_reg: bool = try {
+            std.sys.Poll.register(mut p, -1, std.sys.Token { raw: 1u64 }, std.sys.Interest.empty())?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let neg_mod: bool = try {
+            std.sys.Poll.modify(mut p, -1, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EBADF }
+        let wake_reg: bool = try {
+            std.sys.Poll.register(mut p, 12, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Interest.of(.Readable))?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind.eq(std.sys.IoKind.Invalid) }
+        assert neg_reg && neg_empty_reg && neg_mod && wake_reg && std.sys.test_poll_count(p) == 0u64
+
+        // NetCtrl.reset clears live_pollers; reusing p allocates and stores a fresh live tag.
+        NetCtrl.reset()
+        let out: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0u64))? == 0u64
+        let .Some(second_tag) = std.sys.test_poll_tag(p) else { assert false; return }
+        assert second_tag != first_tag && std.sys.test_poll_count(p) == 0u64
+
+        std.sys.Poll.close(mut p)?
+        assert std.sys.test_poll_tag(p) is .None && NetCtrl.live_pollers().is_empty()
+    }
+}
+
+test "SimNet close drops delayed in-flight chunks targeting the closed socket generation" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (c2, s2): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c2);
+        defer std.sys.Net.close_quiet(move s2);
+        let (c1, s1): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c1);
+        {
+            let s1_scoped: std.os.Fd = move s1;
+            defer std.sys.Net.close_quiet(move s1_scoped);
+            NetCtrl.set_faults(NetFaults { base_delay_ns: 50_000_000 });
+            net_send_str(c1, "to-closed-s1")?;
+            net_send_str(c2, "to-live-s2")?;
+            assert NetCtrl.in_flight_count() == 2u64;
+        };
+        // Closing s1 drops only chunks targeting s1, keeping c2 -> s2 intact in FIFO order.
+        assert NetCtrl.in_flight_count() == 1u64;
+
+        // A second delayed chunk on c2 stays queued behind the first in FIFO order.
+        net_send_str(c2, "-tail")?;
+        assert NetCtrl.in_flight_count() == 2u64;
+        ClockCtrl.advance(50_000_000);
+        NetCtrl.deliver_due(ClockCtrl.peek_ns());
+        assert NetCtrl.in_flight_count() == 0u64;
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(s2, mut rx)? == 15u64 && rx.to_str()? == "to-live-s2-tail";
+
+        // Closing a sender keeps its outgoing delayed chunk and trailing EOF for the live receiver.
+        let (c4, s4): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move s4);
+        {
+            let c4_scoped: std.os.Fd = move c4;
+            defer std.sys.Net.close_quiet(move c4_scoped);
+            net_send_str(c4_scoped, "keep-me")?;
+        };
+        assert NetCtrl.in_flight_count() == 2u64;
+        ClockCtrl.advance(50_000_000);
+        NetCtrl.deliver_due(ClockCtrl.peek_ns());
+        assert NetCtrl.in_flight_count() == 0u64;
+        let rx4: std.bytes.Bytes = std.bytes.Bytes.new();
+        assert std.sys.Net.recv(s4, mut rx4)? == 7u64 && rx4.to_str()? == "keep-me";
+        assert std.sys.Net.recv(s4, mut rx4)? == 0u64;
+
+        // Closing a listener drops delayed chunks queued toward its unaccepted pending sockets.
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9701u16), std.sys.ListenOptions { backlog: 4 })?;
+        errdefer std.sys.Net.close_quiet(move listener);
+        let c3: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9701u16), .None)?;
+        defer std.sys.Net.close_quiet(move c3);
+        net_send_str(c3, "pending-drop")?;
+        assert NetCtrl.in_flight_count() == 1u64;
+        std.sys.Net.close_quiet(move listener);
+        assert NetCtrl.in_flight_count() == 0u64;
+    }
+}
+
+test "SimNet connect checks force_timeout and partition before listener lookup or ephemeral port" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // force_timeout returns TimedOut even with no listener and without advancing next_ephemeral.
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1 });
+        let to_no_listener: bool = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9710u16), .None)?;
+            std.sys.Net.close_quiet(move c);
+            false
+        } catch { e => e.kind == std.sys.IoKind.TimedOut };
+        assert to_no_listener;
+        NetCtrl.set_faults(NetFaults.none());
+
+        // Host-level partition returns TimedOut even with no listener (both forward and reverse).
+        NetCtrl.partition(Endpoint.host(SIMNET_LOOPBACK), Endpoint.loopback(9710u16));
+        let to_fwd: bool = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9710u16), .None)?;
+            std.sys.Net.close_quiet(move c);
+            false
+        } catch { e => e.kind == std.sys.IoKind.TimedOut };
+        assert to_fwd;
+        NetCtrl.heal_all();
+
+        NetCtrl.partition(Endpoint.loopback(9710u16), Endpoint.host(SIMNET_LOOPBACK));
+        let to_rev: bool = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9710u16), .None)?;
+            std.sys.Net.close_quiet(move c);
+            false
+        } catch { e => e.kind == std.sys.IoKind.TimedOut };
+        assert to_rev;
+        NetCtrl.heal_all();
+
+        // Port-specific partition on an unrelated port does not mask ECONNREFUSED or bump next_ephemeral.
+        NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, SIMNET_EPHEMERAL_BASE + 5u16), Endpoint.loopback(9710u16));
+        let ref_unrelated: i32 = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9710u16), .None)?;
+            std.sys.Net.close_quiet(move c);
+            0
+        } catch { e => net_errno(e) };
+        assert ref_unrelated == std.os.ECONNREFUSED;
+        NetCtrl.heal_all();
+
+        // None of the failed attempts above consumed SIMNET_EPHEMERAL_BASE.
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?;
+        defer std.sys.Net.close_quiet(move l);
+        assert std.sys.Net.local_port(l)? == SIMNET_EPHEMERAL_BASE;
+
+        // Port-specific partition matching the next ephemeral port also yields TimedOut with no listener.
+        NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, SIMNET_EPHEMERAL_BASE + 1u16), Endpoint.loopback(9711u16));
+        let to_exact: bool = try {
+            let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9711u16), .None)?;
+            std.sys.Net.close_quiet(move c);
+            false
+        } catch { e => e.kind == std.sys.IoKind.TimedOut };
+        assert to_exact;
+    }
+}
+
+test "SimNet NetCtrl.recv_chunk with max_len 0 returns empty without consuming bytes" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move client);
+        defer std.sys.Net.close_quiet(move server);
+
+        // On an empty open connection, max_len == 0 returns empty without EAGAIN.
+        let empty0: Vec<u8> = NetCtrl.recv_chunk(server.raw, 0u64, 0u64, NetDecision {})?;
+        assert empty0.len() == 0u64;
+
+        net_send_str(client, "abcd")?;
+        let zero: Vec<u8> = NetCtrl.recv_chunk(server.raw, 0u64, 0u64, NetDecision {})?;
+        assert zero.len() == 0u64;
+        assert std.sys.Net.readable(server)? == 4u64;
+
+        let all: Vec<u8> = NetCtrl.recv_chunk(server.raw, 4u64, 0u64, NetDecision {})?;
+        assert all.view_of().eq(b"abcd");
+    }
+}
+
+test "SimNet reset propagates InFlightKind.Reset to peer unless partitioned or already closed" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // 1. Explicit reset_socket notifies peer immediately (even after clock advance).
+        ClockCtrl.advance(10_000_000);
+        let (c1, s1): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c1);
+        defer std.sys.Net.close_quiet(move s1);
+        NetCtrl.reset_socket(c1.raw)?;
+        assert NetCtrl.in_flight_count() == 0u64;
+        let s1_send_err: i32 = try { net_send_str(s1, "hi")?; 0 } catch { e => net_errno(e) };
+        assert s1_send_err == std.os.ECONNRESET;
+
+        // 2. Partition drops the reset so the isolated peer does not observe ECONNRESET.
+        let (c2, s2): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c2);
+        defer std.sys.Net.close_quiet(move s2);
+        let ep_c2: Endpoint = Endpoint.loopback(std.sys.Net.local_port(c2)?);
+        let ep_s2: Endpoint = Endpoint.loopback(std.sys.Net.local_port(s2)?);
+        NetCtrl.partition(ep_c2, ep_s2);
+        NetCtrl.reset_socket(c2.raw)?;
+        assert NetCtrl.in_flight_count() == 0u64;
+        let s2_rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        let s2_err: i32 = try { let _ = std.sys.Net.recv(s2, mut s2_rx)?; 0 } catch { e => net_errno(e) };
+        assert s2_err == std.os.EAGAIN;
+        NetCtrl.heal_all();
+
+        // 3. Already-closed peer is handled cleanly with no stranded in-flight chunk.
+        let (c3, s3): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c3);
+        std.sys.Net.close_quiet(move s3);
+        NetCtrl.reset_socket(c3.raw)?;
+        assert NetCtrl.in_flight_count() == 0u64;
+
+        // 4. Injected send reset respects delay_ns and notifies peer once delivered.
+        let (c4, s4): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c4);
+        defer std.sys.Net.close_quiet(move s4);
+        let now4: u64 = ClockCtrl.peek_ns();
+        let c4_err: i32 = try {
+            let _ = NetCtrl.send_chunk(c4.raw, std.bytes.of_str("boom"), now4, NetDecision { inject_reset: true, delay_ns: 20_000_000 })?;
+            0
+        } catch { e => net_errno(e) };
+        assert c4_err == std.os.ECONNRESET && NetCtrl.in_flight_count() == 1u64;
+        let s4_rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        let s4_early: i32 = try { let _ = std.sys.Net.recv(s4, mut s4_rx)?; 0 } catch { e => net_errno(e) };
+        assert s4_early == std.os.EAGAIN;
+        // Repeated send on already-reset c4 does not enqueue a duplicate Reset chunk.
+        let c4_again: i32 = try {
+            let _ = NetCtrl.send_chunk(c4.raw, std.bytes.of_str("x"), now4, NetDecision { delay_ns: 20_000_000 })?;
+            0
+        } catch { e => net_errno(e) };
+        assert c4_again == std.os.ECONNRESET && NetCtrl.in_flight_count() == 1u64;
+        ClockCtrl.advance(20_000_000);
+        let s4_late: i32 = try { let _ = std.sys.Net.recv(s4, mut s4_rx)?; 0 } catch { e => net_errno(e) };
+        assert s4_late == std.os.ECONNRESET && NetCtrl.in_flight_count() == 0u64;
+
+        // 5. Injected recv reset also propagates Reset to peer immediately when unpartitioned.
+        let (c5, s5): (std.os.Fd, std.os.Fd) = SimNet.pair()?;
+        defer std.sys.Net.close_quiet(move c5);
+        defer std.sys.Net.close_quiet(move s5);
+        let now5: u64 = ClockCtrl.peek_ns();
+        let c5_err: i32 = try {
+            let _ = NetCtrl.recv_chunk(c5.raw, 8u64, now5, NetDecision { inject_reset: true })?;
+            0
+        } catch { e => net_errno(e) };
+        assert c5_err == std.os.ECONNRESET;
+        let s5_rx: std.bytes.Bytes = std.bytes.Bytes.new();
+        let s5_err: i32 = try { let _ = std.sys.Net.recv(s5, mut s5_rx)?; 0 } catch { e => net_errno(e) };
+        assert s5_err == std.os.ECONNRESET;
+    }
+}
+
+test "SimNet IPv6 UDP framing, wildcard bind, implicit bind, scope_id, family isolation, and errors" {
+    let any6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 }
+    let doc6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let ll1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("fe80::1")?
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // IPv4 and IPv6 UDP port spaces are isolated.
+        let v4_srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9560u16))?
+        defer std.sys.Net.close_quiet(move v4_srv)
+        let v6_srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16))?
+        defer std.sys.Net.close_quiet(move v6_srv)
+        assert std.sys.Net.local_port(v6_srv)? == 9560u16
+
+        // Duplicate bind on `[::1]:9560` fails EADDRINUSE without leaking a socket slot.
+        let before_dup: u64 = NetCtrl.open_socket_count()
+        let dup_err: i32 = try {
+            let dup: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16))?
+            std.sys.Net.close_quiet(move dup)
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert dup_err == std.os.EADDRINUSE && NetCtrl.open_socket_count() == before_dup
+
+        // Distinct IPv6 addresses and distinct scope_ids coexist on the same port.
+        let doc_srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(doc6, 9560u16))?
+        defer std.sys.Net.close_quiet(move doc_srv)
+        let ll_s1: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6_scoped(ll1, 9560u16, 1u32))?
+        defer std.sys.Net.close_quiet(move ll_s1)
+        let ll_s2: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6_scoped(ll1, 9560u16, 2u32))?
+        defer std.sys.Net.close_quiet(move ll_s2)
+
+        // Unbound IPv6 datagram socket reports port 0, fails EAGAIN on recv, and implicitly binds on send.
+        let cli: std.os.Fd = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move cli)
+        assert std.sys.Net.local_port(cli)? == 0u16
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let empty_unbound: i32 = try { let _ = std.sys.Net.recv_from(cli, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }
+        assert empty_unbound == std.os.EAGAIN
+
+        assert std.sys.Net.send_to(cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"one")? == 3u64
+        let cli_port: u16 = std.sys.Net.local_port(cli)?
+        assert cli_port >= SIMNET_EPHEMERAL_BASE
+        assert std.sys.Net.send_to(cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"two!")? == 4u64
+        assert std.sys.Net.readable(v6_srv)? == 3u64
+
+        // Message boundaries preserved.
+        let d1: std.sys.DatagramInfo = std.sys.Net.recv_from(v6_srv, mut rx, 16u64)?
+        assert d1 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, cli_port), len: 3u64 }
+        let d2: std.sys.DatagramInfo = std.sys.Net.recv_from(v6_srv, mut rx, 16u64)?
+        assert d2 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, cli_port), len: 4u64 }
+        assert rx.view_of().eq(b"onetwo!")
+        let empty_q: i32 = try { let _ = std.sys.Net.recv_from(v6_srv, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }
+        assert empty_q == std.os.EAGAIN
+
+        // Ephemeral `:0` bind and bidirectional reply.
+        let eph: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer std.sys.Net.close_quiet(move eph)
+        let eph_port: u16 = std.sys.Net.local_port(eph)?
+        assert eph_port >= SIMNET_EPHEMERAL_BASE && eph_port != cli_port
+        assert std.sys.Net.send_to(eph, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"ping")? == 4u64
+        let prx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dp: std.sys.DatagramInfo = std.sys.Net.recv_from(v6_srv, mut prx, 16u64)?
+        assert dp == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, eph_port), len: 4u64 }
+        assert std.sys.Net.send_to(v6_srv, dp.addr, b"pong")? == 4u64
+        let dr: std.sys.DatagramInfo = std.sys.Net.recv_from(eph, mut prx, 16u64)?
+        assert dr == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), len: 4u64 }
+        assert prx.view_of().eq(b"pingpong")
+
+        // scope_id preserved across send/recv.
+        assert std.sys.Net.send_to(ll_s2, std.sys.SocketAddr.v6_scoped(ll1, 9560u16, 1u32), b"sc")? == 2u64
+        let ll_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dl: std.sys.DatagramInfo = std.sys.Net.recv_from(ll_s1, mut ll_rx, 16u64)?
+        assert dl == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6_scoped(ll1, 9560u16, 2u32), len: 2u64 }
+        assert ll_rx.view_of().eq(b"sc")
+
+        // Wildcard `::` bind conflicts with `::1` on same port, receives `::1` traffic, and replies as `::1`.
+        let wild: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(any6, 9561u16))?
+        defer std.sys.Net.close_quiet(move wild)
+        let wild_dup: i32 = try {
+            let f: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9561u16))?
+            std.sys.Net.close_quiet(move f)
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert wild_dup == std.os.EADDRINUSE
+        assert std.sys.Net.send_to(eph, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9561u16), b"any")? == 3u64
+        let wrx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dw: std.sys.DatagramInfo = std.sys.Net.recv_from(wild, mut wrx, 16u64)?
+        assert dw == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, eph_port), len: 3u64 }
+        assert std.sys.Net.send_to(wild, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, eph_port), b"ok")? == 2u64
+        let dwr: std.sys.DatagramInfo = std.sys.Net.recv_from(eph, mut wrx, 16u64)?
+        assert dwr == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9561u16), len: 2u64 }
+
+        // 0-byte datagram marks SimPoll Ready.Readable and delivers len == 0.
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let tok: std.sys.Token = std.sys.Token { raw: 78 }
+        std.sys.Poll.register(mut p, v6_srv.raw, tok, std.sys.Interest.of(.Readable))?
+        let evs: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        assert std.sys.Net.send_to(cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"")? == 0u64
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1 && evs[0].token == tok && evs[0].readable
+        let d0: std.sys.DatagramInfo = std.sys.Net.recv_from(v6_srv, mut rx, 0u64)?
+        assert d0 == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, cli_port), len: 0u64 }
+        assert rx.view_of().eq(b"onetwo!")
+        std.sys.Poll.close(mut p)?
+
+        // Oversized recv fails EMSGSIZE leaving `rx` untouched; oversized send > 65527 fails EMSGSIZE.
+        assert std.sys.Net.send_to(cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"toolong")? == 7u64
+        let big_rx: i32 = try { let _ = std.sys.Net.recv_from(v6_srv, mut rx, 3u64)?; 0i32 } catch { e => net_errno(e) }
+        assert big_rx == std.os.EMSGSIZE && rx.view_of().eq(b"onetwo!")
+        let huge: std.bytes.Bytes = std.bytes.Bytes.new()
+        huge.resize(65528u64, 0x41u8)
+        let big_tx: i32 = try { let _ = std.sys.Net.send_to(cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), huge.view_of())?; 0i32 } catch { e => net_errno(e) }
+        assert big_tx == std.os.EMSGSIZE
+
+        // Family mismatch fails EAFNOSUPPORT in both directions.
+        let v4_unbound: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move v4_unbound)
+        let v6_unbound: std.os.Fd = std.sys.Net.socket(.V6, .Datagram)?
+        defer std.sys.Net.close_quiet(move v6_unbound)
+        assert (try { std.sys.Net.bind(v4_unbound, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.send_to(v4_srv, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.recv_from(v4_srv, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        assert (try { std.sys.Net.bind(v6_unbound, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.send_to(v6_srv, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9560u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.recv_from(v6_srv, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        let v4_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move v4_lst)
+        assert (try { std.sys.Net.bind(v4_lst, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.send_to(v4_lst, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.recv_from(v4_lst, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EINVAL
+
+        // Delayed delivery works even with an IPv4 partition installed.
+        NetCtrl.partition(Endpoint.any(), Endpoint.any())
+        let now: u64 = ClockCtrl.peek_ns()
+        let _ = NetCtrl.send_to(cli.raw, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), std.bytes.of_str("later"), now, NetDecision { delay_ns: 5_000_000 })?
+        assert (try { let _ = std.sys.Net.recv_from(v6_srv, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        ClockCtrl.advance(5_000_000)
+        let drx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dlate: std.sys.DatagramInfo = std.sys.Net.recv_from(v6_srv, mut drx, 16u64)?
+        assert dlate.len == 5u64 && drx.view_of().eq(b"later")
+        NetCtrl.heal_all()
+
+        // Negative and closed fds fail EBADF.
+        let neg: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move neg) }
+        assert (try { std.sys.Net.bind(neg, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        assert (try { let _ = std.sys.Net.send_to(neg, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        assert (try { let _ = std.sys.Net.recv_from(neg, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        let tmp: std.os.Fd = std.sys.Net.socket(.V6, .Datagram)?
+        let raw_closed: i32 = tmp.borrow().raw_fd()
+        std.sys.Net.close(move tmp)?
+        let closed: std.os.Fd = std.os.from_raw(raw_closed)
+        defer { let _ = std.os.into_raw(move closed) }
+        assert (try { std.sys.Net.bind(closed, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        assert (try { let _ = std.sys.Net.send_to(closed, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9560u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        assert (try { let _ = std.sys.Net.recv_from(closed, mut rx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+    }
+}
+
+test "SimPoll.wait clears out before validation on closed poller, timeout, and refill" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let stale: std.sys.PollEvent = std.sys.PollEvent {
+            token: std.sys.Token { raw: 0xDEADu64 },
+            readable: true,
+            writable: true,
+            hangup: false,
+            error: false,
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9600), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move listener)
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let tok: std.sys.Token = std.sys.Token { raw: 17u64 }
+        std.sys.Poll.register(mut p, listener.raw, tok, std.sys.Interest.of(.Readable))?
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let cap0: u64 = evs.cap()
+
+        // Timeout clears stale events and keeps capacity.
+        evs.push(stale)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0u64
+        assert evs.len() == 0u64 && evs.cap() == cap0
+
+        // Ready event replaces stale events cleanly.
+        evs.push(stale)
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9600), .None)?
+        defer net_close_quiet(move client)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(10_000_000))? == 1u64
+        assert evs.len() == 1u64 && evs[0].token == tok && evs[0].readable && !evs[0].writable
+
+        // Closed poller clears stale events before failing Invalid without advancing the clock.
+        std.sys.Poll.close(mut p)?
+        let t0: u64 = std.sys.Clock.now()
+        let closed_err: bool = try {
+            let _ = std.sys.Poll.wait(mut p, mut evs, .Some(50_000_000))?
+            false
+        } catch { e => e.kind == std.sys.IoKind.Invalid }
+        assert closed_err && evs.len() == 0u64 && evs.cap() == cap0 && std.sys.Clock.now() == t0
+    }
+}
+
+test "SimNet IPv6 TCP listen, connect, connect_fd, and dial_udp" {
+    let any6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 }
+    let ll1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8,
+    ])
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // Isolated IPv4 and IPv6 TCP port spaces.
+        let v4_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9700u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move v4_lst)
+        let v6_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move v6_lst)
+        assert std.sys.Net.local_port(v6_lst)? == 9700u16
+
+        // Duplicate IPv6 listen conflicts; distinct scope_ids coexist.
+        let dup_err: i32 = try {
+            let f: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16), std.sys.ListenOptions { backlog: 2 })?
+            net_close_quiet(move f)
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert dup_err == std.os.EADDRINUSE
+        let ll_s1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6_scoped(ll1, 9701u16, 1u32), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move ll_s1)
+        let ll_s2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6_scoped(ll1, 9701u16, 2u32), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move ll_s2)
+
+        // Dial, SimPoll readability, accept, send/recv, and EOF.
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let tok: std.sys.Token = std.sys.Token { raw: 91u64 }
+        std.sys.Poll.register(mut p, v6_lst.raw, tok, std.sys.Interest.of(.Readable))?
+        let evs: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0u64
+
+        let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16), .None)?
+        defer net_close_quiet(move cli)
+        assert std.sys.Net.local_port(cli)? >= SIMNET_EPHEMERAL_BASE
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1u64 && evs[0].token == tok && evs[0].readable
+        let srv: std.os.Fd = std.sys.Net.accept(v6_lst)?
+        defer net_close_quiet(move srv)
+        std.sys.Poll.close(mut p)?
+
+        std.sys.Net.send(cli, b"sim-v6")?
+        std.sys.Net.shutdown_write(cli)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(srv, mut rx, 32u64)? == 6u64 && rx.view_of().eq(b"sim-v6")
+        assert std.sys.Net.recv_upto(srv, mut rx, 32u64)? == 0u64
+
+        // IPv4-only port refuses IPv6 connect.
+        let v4_only: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9702u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move v4_only)
+        let ref_err: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9702u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert ref_err == std.os.ECONNREFUSED
+
+        // Wildcard `::` listener conflicts with `::1` and accepts `::1`.
+        let wild: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(any6, 0u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move wild)
+        let wport: u16 = std.sys.Net.local_port(wild)?
+        let wdup: i32 = try {
+            let f: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, wport), std.sys.ListenOptions { backlog: 2 })?
+            net_close_quiet(move f)
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert wdup == std.os.EADDRINUSE
+        let wcli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, wport), .None)?
+        defer net_close_quiet(move wcli)
+        let wsrv: std.os.Fd = std.sys.Net.accept(wild)?
+        defer net_close_quiet(move wsrv)
+
+        // IPv4 partition does not block IPv6 TCP (including delayed delivery).
+        NetCtrl.partition(Endpoint.any(), Endpoint.any())
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 5_000_000u64 })
+        std.sys.Net.send(wcli, b"delay")?
+        let drx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_upto(wsrv, mut drx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        ClockCtrl.advance(5_000_000u64)
+        assert std.sys.Net.recv_upto(wsrv, mut drx, 16u64)? == 5u64 && drx.view_of().eq(b"delay")
+        NetCtrl.heal_all()
+
+        // IPv6 connect forced timeout advances virtual clock by timeout.
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1u64 })
+        let t0: u64 = ClockCtrl.peek_ns()
+        let to_ok: bool = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16), .Some(std.os.Timespec { sec: 0, nsec: 10_000_000 }))?
+            net_close_quiet(move f)
+            false
+        } catch {
+            e => e.kind == std.sys.IoKind.TimedOut,
+        }
+        assert to_ok && ClockCtrl.peek_ns() == t0 + 10_000_000u64
+        NetCtrl.set_faults(NetFaults.none())
+
+        // socket(.V6, .Stream) + connect_fd connects and rejects repeat connect with EISCONN.
+        let scli: std.os.Fd = std.sys.Net.socket(.V6, .Stream)?
+        defer net_close_quiet(move scli)
+        std.sys.Net.connect_fd(scli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?
+        assert (try { std.sys.Net.connect_fd(scli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EISCONN
+        let ssrv: std.os.Fd = std.sys.Net.accept(v6_lst)?
+        defer net_close_quiet(move ssrv)
+        std.sys.Net.send(scli, b"fd-tcp")?
+        let srx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(ssrv, mut srx, 16u64)? == 6u64 && srx.view_of().eq(b"fd-tcp")
+
+        // Connected UDP v6 via dial_udp filters unrelated peers.
+        let usrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move usrv)
+        let uother: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move uother)
+        let uport: u16 = std.sys.Net.local_port(usrv)?
+        let ucli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, uport))?
+        defer net_close_quiet(move ucli)
+        let ucli_port: u16 = std.sys.Net.local_port(ucli)?
+        assert ucli_port >= SIMNET_EPHEMERAL_BASE
+        std.sys.Net.send(ucli, b"ping")?
+        let urx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let uinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(usrv, mut urx, 16u64)?
+        assert uinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, ucli_port), len: 4u64 }
+        assert urx.view_of().eq(b"ping")
+        assert std.sys.Net.send_to(uother, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, ucli_port), b"drop")? == 4u64
+        let ureply: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_upto(ucli, mut ureply, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        assert std.sys.Net.send_to(usrv, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, ucli_port), b"pong")? == 4u64
+        assert std.sys.Net.recv_upto(ucli, mut ureply, 16u64)? == 4u64 && ureply.view_of().eq(b"pong")
+
+        // Pre-bound UDP v6 + connect_fd preserves local port.
+        let pre: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move pre)
+        let pre_port: u16 = std.sys.Net.local_port(pre)?
+        std.sys.Net.connect_fd(pre, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, uport))?
+        assert std.sys.Net.local_port(pre)? == pre_port
+        std.sys.Net.send(pre, b"ok")?
+        let prx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(usrv, mut prx, 16u64)?
+        assert pinfo.addr.port() == pre_port && prx.view_of().eq(b"ok")
+
+        // Cross-family mismatches and bad/closed fds.
+        let v4_s: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        defer net_close_quiet(move v4_s)
+        let v4_d: std.os.Fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move v4_d)
+        let v4_c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9700u16), .None)?
+        defer net_close_quiet(move v4_c)
+        assert (try { std.sys.Net.connect_fd(v4_s, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { std.sys.Net.connect_fd(v4_d, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, uport))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { std.sys.Net.connect_fd(v4_lst, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { std.sys.Net.connect_fd(v4_c, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { std.sys.Net.bind(v6_lst, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 0u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.send_to(v6_lst, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(SIMNET_LOOPBACK), 9700u16), b"x")?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { let _ = std.sys.Net.recv_from(v6_lst, mut urx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EINVAL
+        assert (try { std.sys.Net.connect_fd(v6_lst, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EINVAL
+
+        let neg: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move neg) }
+        assert (try { std.sys.Net.connect_fd(neg, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+        let tmp: std.os.Fd = std.sys.Net.socket(.V6, .Datagram)?
+        let raw_closed: i32 = tmp.borrow().raw_fd()
+        std.sys.Net.close(move tmp)?
+        let closed: std.os.Fd = std.os.from_raw(raw_closed)
+        defer { let _ = std.os.into_raw(move closed) }
+        assert (try { std.sys.Net.connect_fd(closed, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EBADF
+
+        // Connected IPv4 UDP via dial_udp and cross-family connect_fd rejection.
+        let v4_us: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer net_close_quiet(move v4_us)
+        let v4_up: u16 = std.sys.Net.local_port(v4_us)?
+        let v4_uc: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.localhost(v4_up))?
+        defer net_close_quiet(move v4_uc)
+        std.sys.Net.send(v4_uc, b"v4ok")?
+        let v4_urx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let v4_ui: std.sys.DatagramInfo = std.sys.Net.recv_from(v4_us, mut v4_urx, 16u64)?
+        assert v4_ui == std.sys.DatagramInfo { addr: std.sys.SocketAddr.localhost(std.sys.Net.local_port(v4_uc)?), len: 4u64 }
+        assert v4_urx.view_of().eq(b"v4ok")
+        assert (try { std.sys.Net.connect_fd(v6_lst, std.sys.SocketAddr.localhost(9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+    }
+}
+test "SimNet IPv6 UDP wildcard reply source, short_io atomicity, empty send, reconnect filter, recv truncation, and connect_fd timeout" {
+    let any6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 }
+    let doc6: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::1")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let ll1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8,
+    ])
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // 1. Wildcard `::` UDP server stamps reply source with destination address/scope.
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(any6, 0u16))?
+        defer net_close_quiet(move wsrv)
+        let wport: u16 = std.sys.Net.local_port(wsrv)?
+
+        let dcli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6(doc6, wport))?
+        defer net_close_quiet(move dcli)
+        std.sys.Net.send(dcli, b"hi-doc")?
+        let drx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(wsrv, mut drx, 32u64)?
+        assert dinfo.addr.ip() == .V6(doc6) && dinfo.addr.scope_id() == 0u32 && drx.view_of().eq(b"hi-doc")
+        assert std.sys.Net.send_to(wsrv, dinfo.addr, b"ok-doc")? == 6u64
+        let dreply: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(dcli, mut dreply, 32u64)? == 6u64 && dreply.view_of().eq(b"ok-doc")
+
+        let lcli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6_scoped(ll1, wport, 1u32))?
+        defer net_close_quiet(move lcli)
+        std.sys.Net.send(lcli, b"hi-ll")?
+        let lrx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let linfo: std.sys.DatagramInfo = std.sys.Net.recv_from(wsrv, mut lrx, 32u64)?
+        assert linfo.addr.ip() == .V6(ll1) && linfo.addr.scope_id() == 1u32 && lrx.view_of().eq(b"hi-ll")
+        assert std.sys.Net.send_to(wsrv, linfo.addr, b"ok-ll")? == 5u64
+        let lreply: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(lcli, mut lreply, 32u64)? == 5u64 && lreply.view_of().eq(b"ok-ll")
+
+        // 2. Connected UDP `send` delivers one whole datagram under `short_io`, enforces EMSGSIZE,
+        // and treats empty `send` as a no-op without queueing a datagram.
+        let s_srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move s_srv)
+        let s_cli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, std.sys.Net.local_port(s_srv)?))?
+        defer net_close_quiet(move s_cli)
+        TapeCtrl.seed(19)
+        NetCtrl.set_faults(NetFaults { short_io: true })
+        let payload: [u8] = b"abcdefghijklmnopqrstuvwxyz0123456789"
+        std.sys.Net.send(s_cli, payload)?
+        let huge: std.bytes.Bytes = std.bytes.Bytes.new()
+        huge.resize(65528u64, 0x42u8)
+        assert (try { std.sys.Net.send(s_cli, huge.view_of())?; 0i32 } catch { e => net_errno(e) }) == std.os.EMSGSIZE
+        std.sys.Net.send(s_cli, b"")?
+        NetCtrl.set_faults(NetFaults.none())
+        let srx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(s_srv, mut srx, 64u64)?
+        assert sinfo.len == payload.len && srx.view_of().eq(payload)
+        assert (try { let _ = std.sys.Net.recv_from(s_srv, mut srx, 64u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+
+        // 3. Reconnecting UDP drops queued packets from the prior peer and refreshes SimPoll readability.
+        let peer_a: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move peer_a)
+        let peer_b: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16))?
+        defer net_close_quiet(move peer_b)
+        let port_a: u16 = std.sys.Net.local_port(peer_a)?
+        let port_b: u16 = std.sys.Net.local_port(peer_b)?
+        let rcli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port_a))?
+        defer net_close_quiet(move rcli)
+        let rport: u16 = std.sys.Net.local_port(rcli)?
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let tok: std.sys.Token = std.sys.Token { raw: 99u64 }
+        std.sys.Poll.register(mut p, rcli.raw, tok, std.sys.Interest.of(.Readable))?
+        assert std.sys.Net.send_to(peer_a, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, rport), b"stale")? == 5u64
+        let evs: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1u64
+        std.sys.Net.connect_fd(rcli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port_b))?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0u64
+        let rrx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_upto(rcli, mut rrx, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        std.sys.Poll.close(mut p)?
+
+        // 4. Connected UDP `recv_upto` truncates and drops the remainder; `recv_from` stays strict.
+        assert std.sys.Net.send_to(peer_b, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, rport), b"hello")? == 5u64
+        let trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(rcli, mut trunc, 3u64)? == 3u64 && trunc.view_of().eq(b"hel")
+        assert (try { let _ = std.sys.Net.recv_upto(rcli, mut trunc, 16u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+        assert std.sys.Net.send_to(peer_b, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, rport), b"hello")? == 5u64
+        assert (try { let _ = std.sys.Net.recv_from(rcli, mut trunc, 3u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EMSGSIZE
+
+        // 5. `connect_fd` rolls `connect_timeout_one_in` for `.Stream` without mutating the socket.
+        let lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move lst)
+        let lport: u16 = std.sys.Net.local_port(lst)?
+        let st_cli: std.os.Fd = std.sys.Net.socket(.V6, .Stream)?
+        defer net_close_quiet(move st_cli)
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1u64 })
+        let timed_out: bool = try {
+            std.sys.Net.connect_fd(st_cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, lport))?
+            false
+        } catch {
+            e => e.kind == std.sys.IoKind.TimedOut,
+        }
+        assert timed_out
+        // Socket remains unbound/connectable once fault is cleared, and UDP is unaffected.
+        let u_ok: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port_b))?
+        net_close_quiet(move u_ok)
+        NetCtrl.set_faults(NetFaults.none())
+        std.sys.Net.connect_fd(st_cli, std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, lport))?
+        let st_srv: std.os.Fd = std.sys.Net.accept(lst)?
+        net_close_quiet(move st_srv)
+    }
+}
+
+priv fn sim_wait_writable_v6(fd_raw: i32, timeout_ns: u64) -> Option<std.sys.PollEvent> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register(mut p, fd_raw, std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Writable))?
+    let evs: Vec<std.sys.PollEvent> = []
+    let n: u64 = std.sys.Poll.wait(mut p, mut evs, .Some(timeout_ns))?
+    std.sys.Poll.deregister(mut p, fd_raw) ?? ()
+    if n > 0u64 { .Some(evs[0]) } else { .None }
+}
+
+priv fn sim_finish_kind_v6(fd: std.os.Fd) -> Option<std.sys.IoKind> needs { std.sys.Net } {
+    try {
+        std.sys.Net.connect_finish(fd)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind),
+    }
+}
+
+priv fn sim_start_err_v6(addr: std.sys.Ipv6Addr, port: u16, scope_id: u32) -> i32 needs { std.sys.Net } {
+    try {
+        let st: std.os.TcpConnectStart = std.sys.Net.connect_start(std.sys.SocketAddr.v6_scoped(addr, port, scope_id))?
+        match move st {
+            .Connected { fd } => net_close_quiet(move fd),
+            .InProgress { fd } => net_close_quiet(move fd),
+        }
+        0i32
+    } catch {
+        e => net_errno(e),
+    }
+}
+
+test "SimNet IPv6 connect_start covers immediate, delayed, refused, scope_id, wildcard, cancel, reset, partition isolation, and timeout" {
+    let any6: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi: 0u64, lo: 0u64 }
+    let ll1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8,
+    ])
+    let want_refused: std.sys.IoKind = std.sys.io_of(std.os.ECONNREFUSED, "").kind
+    let want_inprog: std.sys.IoKind = std.sys.io_of(std.os.EINPROGRESS, "").kind
+    let want_reset: std.sys.IoKind = std.sys.io_of(std.os.ECONNRESET, "").kind
+
+    // Default NetCtrl.connect_start returns ENOTSUP for both IPv4 and IPv6.
+    provide { ZeroSendCtrl } {
+        let ctrl_err: i32 = try {
+            let _ = NetCtrl.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 8080u16), 0u64, false, 0u64)?
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        let ctrl_err_v4: i32 = try {
+            let _ = NetCtrl.connect_start(std.sys.SocketAddr.localhost(8080u16), 0u64, false, 0u64)?
+            0i32
+        } catch {
+            e => net_errno(e),
+        }
+        assert ctrl_err == std.os.ENOTSUP && ctrl_err_v4 == std.os.ENOTSUP
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // Immediate mode: no listener and port 0 fail ECONNREFUSED; IPv4 listener stays isolated.
+        assert sim_start_err_v6(SIMNET_LOOPBACK_V6, 12345u16, 0u32) == std.os.ECONNREFUSED
+        assert sim_start_err_v6(SIMNET_LOOPBACK_V6, 0u16, 0u32) == std.os.ECONNREFUSED
+        let v4_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move v4_lst)
+        assert sim_start_err_v6(SIMNET_LOOPBACK_V6, std.sys.Net.local_port(v4_lst)?, 0u32) == std.os.ECONNREFUSED
+
+        let lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move lst)
+        let port: u16 = std.sys.Net.local_port(lst)?
+        let scoped_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6_scoped(ll1, 0u16, 1u32), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move scoped_lst)
+        let scoped_port: u16 = std.sys.Net.local_port(scoped_lst)?
+        let wild_lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v6(any6, 0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move wild_lst)
+        let wild_port: u16 = std.sys.Net.local_port(wild_lst)?
+
+        // Immediate connect returns Connected, marks nonblocking, and exchanges bytes.
+        let (c0, c0_conn): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port))? {
+            .Connected { fd } => (move fd, true),
+            .InProgress { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c0)
+        assert c0_conn && NetCtrl.is_nonblocking(c0.raw)
+        assert sim_finish_kind_v6(c0) is .None
+        let a0: std.os.Fd = std.sys.Net.accept(lst)?
+        defer net_close_quiet(move a0)
+        std.sys.Net.send(c0, b"v6-imm")?
+        let rx0: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(a0, mut rx0, 16u64)? == 6u64 && rx0.view_of().eq(b"v6-imm")
+        assert sim_start_err_v6(ll1, scoped_port, 2u32) == std.os.ECONNREFUSED
+
+        // connect_finish rejects non-stream/non-connected IPv6 sockets.
+        assert sim_finish_kind_v6(lst) == .Some(std.sys.IoKind.Invalid)
+        let unbound_v6: std.os.Fd = std.sys.Net.socket(.V6, .Stream)?
+        defer net_close_quiet(move unbound_v6)
+        assert sim_finish_kind_v6(unbound_v6) == .Some(std.sys.IoKind.Invalid)
+
+        // Delayed mode: InProgress -> Poll wakes writable -> connect_finish succeeds and echoes.
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000u64 })
+        let (c1, c1_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c1)
+        assert c1_ip && NetCtrl.is_nonblocking(c1.raw)
+        assert sim_finish_kind_v6(c1) == .Some(want_inprog)
+        assert sim_wait_writable_v6(c1.raw, 0u64)? is .None
+        let ev1: Option<std.sys.PollEvent> = sim_wait_writable_v6(c1.raw, 20_000_000u64)?
+        assert ev1 is .Some
+        if ev1 is .Some(e) { assert e.writable && !e.error }
+        std.sys.Net.connect_finish(c1)?
+        assert NetCtrl.is_nonblocking(c1.raw)
+        let a1: std.os.Fd = std.sys.Net.accept(lst)?
+        defer net_close_quiet(move a1)
+        std.sys.Net.send(c1, b"v6-del")?
+        assert std.sys.Net.readable(a1)? == 0u64
+        let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+        ClockCtrl.advance(10_000_000u64)
+        NetCtrl.deliver_due(ClockCtrl.peek_ns())
+        assert std.sys.Net.recv_upto(a1, mut rx1, 16u64)? == 6u64 && rx1.view_of().eq(b"v6-del")
+
+        // Delayed ECONNREFUSED on closed port and on mismatched scope_id.
+        let (c2, c2_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, 12346u16))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c2)
+        assert c2_ip
+        let ev2: Option<std.sys.PollEvent> = sim_wait_writable_v6(c2.raw, 20_000_000u64)?
+        assert ev2 is .Some
+        if ev2 is .Some(e) { assert e.writable && e.error }
+        assert sim_finish_kind_v6(c2) == .Some(want_refused)
+
+        let (c_bad_scope, cbs_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6_scoped(ll1, scoped_port, 2u32))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c_bad_scope)
+        assert cbs_ip
+        assert sim_wait_writable_v6(c_bad_scope.raw, 20_000_000u64)? is .Some
+        assert sim_finish_kind_v6(c_bad_scope) == .Some(want_refused)
+
+        // Matching scope_id and wildcard `::` listener both succeed asynchronously.
+        let (c_ok_scope, cos_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6_scoped(ll1, scoped_port, 1u32))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c_ok_scope)
+        assert cos_ip
+        assert sim_wait_writable_v6(c_ok_scope.raw, 20_000_000u64)? is .Some
+        std.sys.Net.connect_finish(c_ok_scope)?
+        let a_scope: std.os.Fd = std.sys.Net.accept(scoped_lst)?
+        net_close_quiet(move a_scope)
+
+        let (c_wild, cw_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, wild_port))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c_wild)
+        assert cw_ip
+        assert sim_wait_writable_v6(c_wild.raw, 20_000_000u64)? is .Some
+        std.sys.Net.connect_finish(c_wild)?
+        let a_wild: std.os.Fd = std.sys.Net.accept(wild_lst)?
+        net_close_quiet(move a_wild)
+
+        // Closing an InProgress socket before completion leaks no socket or pending accept.
+        let open_before: u64 = NetCtrl.open_socket_count()
+        let (c3, c3_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        std.sys.Net.close(move c3)?
+        assert c3_ip
+        ClockCtrl.advance(20_000_000u64)
+        NetCtrl.deliver_due(ClockCtrl.peek_ns())
+        assert NetCtrl.open_socket_count() == open_before
+        assert std.sys.Net.readable(lst)? == 0u64
+
+        // Resetting an InProgress socket surfaces ECONNRESET via connect_finish.
+        let (c4, c4_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c4)
+        assert c4_ip
+        NetCtrl.reset_socket(c4.raw)?
+        assert sim_finish_kind_v6(c4) == .Some(want_reset)
+
+        // IPv4 partitions do not block delayed IPv6 connect_start completion.
+        NetCtrl.partition_both(Endpoint.any(), Endpoint.any())
+        let (c5, c5_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(std.sys.SocketAddr.v6(SIMNET_LOOPBACK_V6, port))? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move c5)
+        assert c5_ip
+        assert sim_wait_writable_v6(c5.raw, 20_000_000u64)? is .Some
+        std.sys.Net.connect_finish(c5)?
+        let a5: std.os.Fd = std.sys.Net.accept(lst)?
+        net_close_quiet(move a5)
+        NetCtrl.heal_all()
+
+        // connect_timeout_one_in = 1 fails TimedOut synchronously without leaking a socket.
+        let open_to: u64 = NetCtrl.open_socket_count()
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 1u64 })
+        assert sim_start_err_v6(SIMNET_LOOPBACK_V6, port, 0u32) == std.os.ETIMEDOUT
+        assert NetCtrl.open_socket_count() == open_to
+        NetCtrl.set_faults(NetFaults.none())
+    }
+}
+
+test "SimNet delayed IPv4 connect_start fails TimedOut if partitioned at delivery" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let lst: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer net_close_quiet(move lst)
+        let port: u16 = std.sys.Net.local_port(lst)?
+        let srv: Endpoint = Endpoint.loopback(port)
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        NetCtrl.set_faults(NetFaults { base_delay_ns: 10_000_000u64 })
+
+        // Forward and reverse partitions installed before delivery both fail TimedOut.
+        for reverse in [false, true] {
+            let (c, in_prog): (std.os.Fd, bool) = match move std.sys.Net.connect_start(addr)? {
+                .InProgress { fd } => (move fd, true),
+                .Connected { fd } => (move fd, false),
+            }
+            defer net_close_quiet(move c)
+            assert in_prog
+            let cli: Endpoint = Endpoint.loopback(std.sys.Net.local_port(c)?)
+            if reverse { NetCtrl.partition(srv, cli) } else { NetCtrl.partition(cli, srv) }
+            let ev: Option<std.sys.PollEvent> = sim_wait_writable_v6(c.raw, 20_000_000u64)?
+            assert ev is .Some
+            if ev is .Some(e) { assert e.writable && e.error }
+            assert sim_finish_kind_v6(c) == .Some(std.sys.IoKind.TimedOut)
+            assert std.sys.Net.readable(lst)? == 0u64
+            NetCtrl.heal_all()
+        }
+
+        // A partition installed and healed before delivery still connects cleanly.
+        let (ok, ok_ip): (std.os.Fd, bool) = match move std.sys.Net.connect_start(addr)? {
+            .InProgress { fd } => (move fd, true),
+            .Connected { fd } => (move fd, false),
+        }
+        defer net_close_quiet(move ok)
+        assert ok_ip
+        NetCtrl.partition_both(Endpoint.loopback(std.sys.Net.local_port(ok)?), srv)
+        NetCtrl.heal_all()
+        let ev_ok: Option<std.sys.PollEvent> = sim_wait_writable_v6(ok.raw, 20_000_000u64)?
+        assert ev_ok is .Some
+        if ev_ok is .Some(e) { assert e.writable && !e.error }
+        std.sys.Net.connect_finish(ok)?
+        net_close_quiet(std.sys.Net.accept(lst)?)
+    }
+}
+
+test "SimNet simnet_draw_delay handles max_jitter_ns == u64.MAX without overflow" {
+    provide { SimTapeStore } {
+        TapeCtrl.seed(7)
+        let d0: u64 = simnet_draw_delay(NetFaults { max_jitter_ns: std.u64.MAX })
+        let d1: u64 = simnet_draw_delay(NetFaults { base_delay_ns: 100u64, max_jitter_ns: std.u64.MAX })
+        assert d0 <= std.u64.MAX && d1 >= 100u64
+        // Zero jitter still returns base_delay_ns without drawing.
+        assert simnet_draw_delay(NetFaults { base_delay_ns: 42u64, max_jitter_ns: 0u64 }) == 42u64
+    }
+}
+
+test "SimNet IPv6 TCP pairing preserves local and peer addresses and scope_id" {
+    let srv_addr = std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+    let st: NetState = simnet_empty()
+    let lfd: i32 = simnet_listen_op(mut st, std.sys.SocketAddr.v6_scoped(srv_addr, 9810u16, 7u32), std.sys.ListenOptions { backlog: 4i32 })?
+    // 1. Immediate connect_with_mode
+    let cfd: i32 = simnet_connect_with_mode(mut st, std.sys.SocketAddr.v6_scoped(srv_addr, 9810u16, 7u32), 100u64, false, false)?
+    let afd: i32 = simnet_accept_op(mut st, lfd, false, 100u64, false)?
+    let .Some(sidx) = simnet_slot(afd, st.sockets.len()) else { assert false; return }
+    match st.sockets[sidx] {
+        .Some(SimSocket { role: .Connected { conn }, .. }) => {
+            assert conn.local_addr_v6 == srv_addr && conn.local_scope_v6 == 7u32 && conn.local_port == 9810u16
+            assert conn.peer_addr_v6 == srv_addr && conn.peer_scope_v6 == 7u32
+        },
+        _ => assert false,
+    }
+    let _ = cfd
+    // 2. UnboundV6 simnet_connect_fd_op preserves peer_addr_v6 on client socket too
+    let (ufd, _) = simnet_alloc_slot(mut st, .UnboundV6 { kind: std.sys.SockKind.Stream }, false)
+    simnet_connect_fd_op(mut st, ufd, std.sys.SocketAddr.v6_scoped(srv_addr, 9810u16, 7u32), 200u64, false)?
+    let .Some(uidx) = simnet_slot(ufd, st.sockets.len()) else { assert false; return }
+    match st.sockets[uidx] {
+        .Some(SimSocket { role: .Connected { conn }, .. }) => {
+            assert conn.peer_addr_v6 == srv_addr && conn.peer_scope_v6 == 7u32 && conn.peer_port == 9810u16
+        },
+        _ => assert false,
+    }
+}
+
+test "SimNet IPv4 UDP wildcard reply stamps selected local address for connected client" {
+    let peer_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xc000_0207u32)
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(9000u16))?
+        defer net_close_quiet(move wsrv)
+        let cli: std.os.Fd = std.sys.dial_udp(std.sys.SocketAddr.v4(peer_ip, 9000u16))?
+        defer net_close_quiet(move cli)
+        std.sys.Net.send(cli, b"hi-v4")?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(wsrv, mut rx, 32u64)?
+        assert info.addr.ip() == .V4(peer_ip) && rx.view_of().eq(b"hi-v4")
+        assert std.sys.Net.send_to(wsrv, info.addr, b"ok-v4")? == 5u64
+        let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(cli, mut reply, 32u64)? == 5u64 && reply.view_of().eq(b"ok-v4")
+    }
+}
+
+test "SimNet connect_fd cross-family rejection consumes zero tape draws" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let v4_s: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        defer net_close_quiet(move v4_s)
+        let v6_s: std.os.Fd = std.sys.Net.socket(.V6, .Stream)?
+        defer net_close_quiet(move v6_s)
+        NetCtrl.set_faults(NetFaults { connect_timeout_one_in: 2u64 })
+        let empty: Vec<u64> = []
+        TapeCtrl.load_strict(empty)
+        assert (try { std.sys.Net.connect_fd(v4_s, std.sys.SocketAddr.localhost_v6(9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert (try { std.sys.Net.connect_fd(v6_s, std.sys.SocketAddr.localhost(9700u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EAFNOSUPPORT
+        assert TapeCtrl.check_exact() is .None
+        assert TapeCtrl.draws().len() == 0u64
+    }
+}
+
+test "SimNet connect_fd IPv4 stream honors port-specific partition and connects to listener" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // Fresh store: next ephemeral is SIMNET_EPHEMERAL_BASE; port-specific partition yields TimedOut even with no listener.
+        NetCtrl.partition(Endpoint.loopback(SIMNET_EPHEMERAL_BASE), Endpoint.loopback(9711u16))
+        let s: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        defer net_close_quiet(move s)
+        let timed_out: bool = try {
+            std.sys.Net.connect_fd(s, std.sys.SocketAddr.localhost(9711u16))?
+            false
+        } catch {
+            e => e.kind == std.sys.IoKind.TimedOut,
+        }
+        assert timed_out
+        NetCtrl.heal_all()
+
+        // Socket stayed unbound after TimedOut; now connect to a real listener on 9711.
+        let lst: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9711u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move lst)
+        std.sys.Net.connect_fd(s, std.sys.SocketAddr.localhost(9711u16))?
+        assert (try { std.sys.Net.connect_fd(s, std.sys.SocketAddr.localhost(9711u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.EISCONN
+        let srv: std.os.Fd = std.sys.Net.accept(lst)?
+        defer net_close_quiet(move srv)
+        std.sys.Net.send(s, b"v4-tcp")?
+        std.sys.Net.shutdown_write(s)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(srv, mut rx, 16u64)? == 6u64 && rx.view_of().eq(b"v4-tcp")
+        assert std.sys.Net.recv_upto(srv, mut rx, 16u64)? == 0u64
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // Unrelated port-specific partition does not mask ECONNREFUSED or consume SIMNET_EPHEMERAL_BASE.
+        NetCtrl.partition(Endpoint.loopback(SIMNET_EPHEMERAL_BASE + 5u16), Endpoint.loopback(9712u16))
+        let s: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+        defer net_close_quiet(move s)
+        assert (try { std.sys.Net.connect_fd(s, std.sys.SocketAddr.localhost(9712u16))?; 0i32 } catch { e => net_errno(e) }) == std.os.ECONNREFUSED
+        NetCtrl.heal_all()
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })?
+        defer net_close_quiet(move l)
+        assert std.sys.Net.local_port(l)? == SIMNET_EPHEMERAL_BASE
+    }
+}
+
+test "SimNet IPv4 UDP wildcard reply matches connected peer and preserves specific/unconnected rules" {
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0x7f00_0001u32)
+    let cli_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0x7f00_0002u32)
+    let peer_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xc000_0207u32)
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // (a) Wildcard 0.0.0.0:9000 replying to client explicitly bound 127.0.0.2:5000,
+        // connected to 127.0.0.1:9000: delivers, and recv_from reports 127.0.0.1:9000.
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(9000u16))?
+        defer net_close_quiet(move wsrv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(cli_ip, 5000u16))?
+        defer net_close_quiet(move cli)
+        std.sys.Net.connect_fd(cli, std.sys.SocketAddr.v4(srv_ip, 9000u16))?
+        std.sys.Net.send(cli, b"req-a")?
+        let srx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(wsrv, mut srx, 32u64)?
+        assert sinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(cli_ip, 5000u16), len: 5u64 }
+        assert srx.view_of().eq(b"req-a")
+        assert std.sys.Net.send_to(wsrv, sinfo.addr, b"rep-a")? == 5u64
+        let crx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut crx, 32u64)?
+        assert cinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(srv_ip, 9000u16), len: 5u64 }
+        assert crx.view_of().eq(b"rep-a")
+
+        // (d) Wildcard sender on a different port than the client's peer port is dropped.
+        let wsrv_other: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(9001u16))?
+        defer net_close_quiet(move wsrv_other)
+        assert std.sys.Net.send_to(wsrv_other, std.sys.SocketAddr.v4(cli_ip, 5000u16), b"bad-p")? == 5u64
+        let drx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut drx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+
+        // (e) Unconnected receiver still sees destination-address:sender-port.
+        let unconn: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(peer_ip, 5001u16))?
+        defer net_close_quiet(move unconn)
+        assert std.sys.Net.send_to(wsrv, std.sys.SocketAddr.v4(peer_ip, 5001u16), b"hello")? == 5u64
+        let urx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let uinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(unconn, mut urx, 32u64)?
+        assert uinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(peer_ip, 9000u16), len: 5u64 }
+        assert urx.view_of().eq(b"hello")
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // (c) Specific-bound 127.0.0.1:9000 replying to client connected to 192.0.2.7:9000 is dropped.
+        let ssrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(srv_ip, 9000u16))?
+        defer net_close_quiet(move ssrv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(cli_ip, 5000u16))?
+        defer net_close_quiet(move cli)
+        std.sys.Net.connect_fd(cli, std.sys.SocketAddr.v4(peer_ip, 9000u16))?
+        assert std.sys.Net.send_to(ssrv, std.sys.SocketAddr.v4(cli_ip, 5000u16), b"wrong")? == 5u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut rx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+    }
+}
+
+test "SimNet IPv6 UDP wildcard reply matches connected peer and preserves specific/unconnected rules" {
+    let srv_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::1")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let cli_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::2")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let peer_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::7")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // (a) Wildcard [::]:9000 replying to client explicitly bound [2001:db8::2]:5000,
+        // connected to [2001:db8::1]:9000: delivers, and recv_from reports [2001:db8::1]:9000.
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified_v6(9000u16))?
+        defer net_close_quiet(move wsrv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(cli_ip, 5000u16))?
+        defer net_close_quiet(move cli)
+        std.sys.Net.connect_fd(cli, std.sys.SocketAddr.v6(srv_ip, 9000u16))?
+        std.sys.Net.send(cli, b"req-6")?
+        let srx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(wsrv, mut srx, 32u64)?
+        assert sinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(cli_ip, 5000u16), len: 5u64 }
+        assert srx.view_of().eq(b"req-6")
+        assert std.sys.Net.send_to(wsrv, sinfo.addr, b"rep-6")? == 5u64
+        let crx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut crx, 32u64)?
+        assert cinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(srv_ip, 9000u16), len: 5u64 }
+        assert crx.view_of().eq(b"rep-6")
+
+        // (d) Wildcard sender on a different port than the client's peer port is dropped.
+        let wsrv_other: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified_v6(9001u16))?
+        defer net_close_quiet(move wsrv_other)
+        assert std.sys.Net.send_to(wsrv_other, std.sys.SocketAddr.v6(cli_ip, 5000u16), b"bad-p")? == 5u64
+        let drx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut drx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+
+        // (e) Unconnected receiver still sees destination-address:sender-port.
+        let unconn: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(peer_ip, 5001u16))?
+        defer net_close_quiet(move unconn)
+        assert std.sys.Net.send_to(wsrv, std.sys.SocketAddr.v6(peer_ip, 5001u16), b"hello")? == 5u64
+        let urx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let uinfo: std.sys.DatagramInfo = std.sys.Net.recv_from(unconn, mut urx, 32u64)?
+        assert uinfo == std.sys.DatagramInfo { addr: std.sys.SocketAddr.v6(peer_ip, 9000u16), len: 5u64 }
+        assert urx.view_of().eq(b"hello")
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        // (c) Specific-bound [2001:db8::1]:9000 replying to client connected to [2001:db8::7]:9000 is dropped.
+        let ssrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(srv_ip, 9000u16))?
+        defer net_close_quiet(move ssrv)
+        let cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(cli_ip, 5000u16))?
+        defer net_close_quiet(move cli)
+        std.sys.Net.connect_fd(cli, std.sys.SocketAddr.v6(peer_ip, 9000u16))?
+        assert std.sys.Net.send_to(ssrv, std.sys.SocketAddr.v6(cli_ip, 5000u16), b"wrong")? == 5u64
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut rx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+    }
+}
+
+priv fn run_queued_wildcard_scenario(
+    srv_bind: std.sys.SocketAddr,
+    cli_bind: std.sys.SocketAddr,
+    peer_addr: std.sys.SocketAddr,
+    delay_ns: u64,
+) -> (std.sys.DatagramInfo, str) needs { std.test.Asserts } fails { std.sys.IoError } {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        if delay_ns > 0u64 {
+            NetCtrl.set_faults(NetFaults { base_delay_ns: delay_ns })
+        }
+        let wsrv: std.os.Fd = std.sys.bind_udp(srv_bind)?
+        defer net_close_quiet(move wsrv)
+        let cli: std.os.Fd = std.sys.bind_udp(cli_bind)?
+        defer net_close_quiet(move cli)
+        assert std.sys.Net.send_to(wsrv, cli_bind, b"early")? == 5u64
+        if delay_ns > 0u64 {
+            assert NetCtrl.in_flight_count() == 1u64
+        }
+        std.sys.Net.connect_fd(cli, peer_addr)?
+        if delay_ns > 0u64 {
+            assert NetCtrl.in_flight_count() == 1u64
+            ClockCtrl.advance(delay_ns)
+        }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut rx, 32u64)?
+        let text: str = std.bytes.to_str(rx.view_of()) ?? ""
+        (info, text)
+    }
+}
+
+test "SimNet IPv4 connect_fd preserves queued wildcard datagram provenance and matches delayed delivery" {
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0x7f00_0001u32)
+    let cli_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0x7f00_0002u32)
+    let other_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xc000_0207u32)
+    let cli_bind: std.sys.SocketAddr = std.sys.SocketAddr.v4(cli_ip, 5000u16)
+    let peer: std.sys.SocketAddr = std.sys.SocketAddr.v4(srv_ip, 9000u16)
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(9000u16))?
+        defer net_close_quiet(move wsrv)
+        let ssrv_other: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(other_ip, 9002u16))?
+        defer net_close_quiet(move ssrv_other)
+        let wsrv_other: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(9001u16))?
+        defer net_close_quiet(move wsrv_other)
+        let cli: std.os.Fd = std.sys.bind_udp(cli_bind)?
+        defer net_close_quiet(move cli)
+
+        // Queue early wildcard datagram plus controls (specific wrong addr, wildcard wrong port) before connect_fd.
+        assert std.sys.Net.send_to(wsrv, cli_bind, b"early")? == 5u64
+        assert std.sys.Net.send_to(ssrv_other, cli_bind, b"spec!")? == 5u64
+        assert std.sys.Net.send_to(wsrv_other, cli_bind, b"port!")? == 5u64
+        std.sys.Net.connect_fd(cli, peer)?
+
+        let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut rx1, 32u64)?
+        assert info1 == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+        assert rx1.view_of().eq(b"early")
+        let drain: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut drain, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+
+        // Late datagram also arrives after connect_fd with the connected peer reported.
+        assert std.sys.Net.send_to(wsrv, cli_bind, b"late!")? == 5u64
+        let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut rx2, 32u64)?
+        assert info2 == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+        assert rx2.view_of().eq(b"late!")
+    }
+
+    // Specific-bound sender on the same port 9000 with a non-matching address is still dropped.
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let ssrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v4(other_ip, 9000u16))?
+        defer net_close_quiet(move ssrv)
+        let cli: std.os.Fd = std.sys.bind_udp(cli_bind)?
+        defer net_close_quiet(move cli)
+        assert std.sys.Net.send_to(ssrv, cli_bind, b"wrong")? == 5u64
+        std.sys.Net.connect_fd(cli, peer)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut rx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+    }
+
+    // Determinism: undelayed (queued before connect_fd) matches delayed (in flight past connect_fd).
+    let (imm_info, imm_text) = run_queued_wildcard_scenario(std.sys.SocketAddr.unspecified(9000u16), cli_bind, peer, 0u64)?
+    let (del_info, del_text) = run_queued_wildcard_scenario(std.sys.SocketAddr.unspecified(9000u16), cli_bind, peer, 5_000_000u64)?
+    assert imm_info == del_info && imm_info == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+    assert imm_text == del_text && imm_text == "early"
+}
+
+test "SimNet IPv6 connect_fd preserves queued wildcard datagram provenance and matches delayed delivery" {
+    let srv_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::1")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let cli_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::2")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let other_ip: std.sys.Ipv6Addr = try { std.sys.Ipv6Addr.parse("2001:db8::7")? } catch { std.Malformed { .. } => SIMNET_LOOPBACK_V6 }
+    let cli_bind: std.sys.SocketAddr = std.sys.SocketAddr.v6(cli_ip, 5000u16)
+    let peer: std.sys.SocketAddr = std.sys.SocketAddr.v6(srv_ip, 9000u16)
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let wsrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified_v6(9000u16))?
+        defer net_close_quiet(move wsrv)
+        let wsrv_other: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified_v6(9001u16))?
+        defer net_close_quiet(move wsrv_other)
+        let cli: std.os.Fd = std.sys.bind_udp(cli_bind)?
+        defer net_close_quiet(move cli)
+
+        assert std.sys.Net.send_to(wsrv, cli_bind, b"early")? == 5u64
+        assert std.sys.Net.send_to(wsrv_other, cli_bind, b"port!")? == 5u64
+        std.sys.Net.connect_fd(cli, peer)?
+
+        let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut rx1, 32u64)?
+        assert info1 == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+        assert rx1.view_of().eq(b"early")
+        let drain: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut drain, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+
+        assert std.sys.Net.send_to(wsrv, cli_bind, b"late!")? == 5u64
+        let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(cli, mut rx2, 32u64)?
+        assert info2 == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+        assert rx2.view_of().eq(b"late!")
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let ssrv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.v6(other_ip, 9000u16))?
+        defer net_close_quiet(move ssrv)
+        let cli: std.os.Fd = std.sys.bind_udp(cli_bind)?
+        defer net_close_quiet(move cli)
+        assert std.sys.Net.send_to(ssrv, cli_bind, b"wrong")? == 5u64
+        std.sys.Net.connect_fd(cli, peer)?
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert (try { let _ = std.sys.Net.recv_from(cli, mut rx, 32u64)?; 0i32 } catch { e => net_errno(e) }) == std.os.EAGAIN
+    }
+
+    let (imm_info, imm_text) = run_queued_wildcard_scenario(std.sys.SocketAddr.unspecified_v6(9000u16), cli_bind, peer, 0u64)?
+    let (del_info, del_text) = run_queued_wildcard_scenario(std.sys.SocketAddr.unspecified_v6(9000u16), cli_bind, peer, 5_000_000u64)?
+    assert imm_info == del_info && imm_info == std.sys.DatagramInfo { addr: peer, len: 5u64 }
+    assert imm_text == del_text && imm_text == "early"
+}
+
+test "SimNet.listen rejects unsupported ListenOptions without advancing ephemeral ports and isolates wildcard listeners by family" {
+    let other_v4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0x0a00_0002u32)
+    let other_v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+    let ll_v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0xfeu8, 0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let e_v4: i32 = try {
+            let f: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_port: true })?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        let e_v6: i32 = try {
+            let f: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions { reuse_addr: false })?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        let e_ctrl: i32 = try {
+            let raw: i32 = NetCtrl.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_port: true })?
+            NetCtrl.close(raw, 0u64) ?? ()
+            0i32
+        } catch { e => net_errno(e) }
+        let e_ctrl_v6: i32 = try {
+            let raw: i32 = NetCtrl.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions { reuse_addr: false })?
+            NetCtrl.close(raw, 0u64) ?? ()
+            0i32
+        } catch { e => net_errno(e) }
+        assert e_v4 == std.os.ENOTSUP && e_v6 == std.os.ENOTSUP && e_ctrl == std.os.ENOTSUP && e_ctrl_v6 == std.os.ENOTSUP
+        assert NetCtrl.open_socket_count() == 0u64
+
+        // First real ephemeral binds still start at SIMNET_EPHEMERAL_BASE.
+        let w4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0u16), std.sys.ListenOptions {})?
+        defer net_close_quiet(move w4)
+        let p4: u16 = std.sys.Net.local_port(w4)?
+        assert p4 == SIMNET_EPHEMERAL_BASE
+
+        // Wildcard IPv4 accepts non-loopback IPv4, rejects IPv6 on the same port.
+        let c4: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(other_v4, p4), .None)?
+        defer net_close_quiet(move c4)
+        let s4: std.os.Fd = std.sys.Net.accept(w4)?
+        defer net_close_quiet(move s4)
+        let cross_v6: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(p4), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        assert cross_v6 == std.os.ECONNREFUSED
+
+        // Wildcard IPv6 starts at SIMNET_EPHEMERAL_BASE too (isolated space), accepts non-loopback and scoped IPv6.
+        let w6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move w6)
+        let p6: u16 = std.sys.Net.local_port(w6)?
+        assert p6 == SIMNET_EPHEMERAL_BASE
+        let c6a: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(other_v6, p6), .None)?
+        defer net_close_quiet(move c6a)
+        let s6a: std.os.Fd = std.sys.Net.accept(w6)?
+        defer net_close_quiet(move s6a)
+        let c6b: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6_scoped(ll_v6, p6, 2u32), .None)?
+        defer net_close_quiet(move c6b)
+        let s6b: std.os.Fd = std.sys.Net.accept(w6)?
+        defer net_close_quiet(move s6b)
+
+        // Specific IPv4 listener rejects a different explicit address on the same port.
+        let spec4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9899u16), std.sys.ListenOptions { backlog: 2 })?
+        defer net_close_quiet(move spec4)
+        let miss4: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(other_v4, 9899u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        assert miss4 == std.os.ECONNREFUSED
+
+        // Wildcard IPv6 listener on a port with no IPv4 listener rejects IPv4 connects.
+        let w6_only: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(9902u16), std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move w6_only)
+        let cross_v4_lo: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9902u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        let cross_v4_other: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(other_v4, 9902u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        assert cross_v4_lo == std.os.ECONNREFUSED && cross_v4_other == std.os.ECONNREFUSED
+    }
+}
+
+priv fn assert_backlog_clamps_to_128(addr: std.sys.SocketAddr, backlog: i32) needs { std.sys.Net, NetCtrl } fails { std.sys.IoError } {
+    let overflow: i32 = {
+        let lst: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog })?
+        defer net_close_quiet(move lst)
+        let client_raws: Vec<i32> = []
+        for _ in 0u64..128u64 {
+            let c: std.os.Fd = std.sys.Net.connect(addr, .None)?
+            client_raws.push(std.os.into_raw(move c))
+        }
+        let ov: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(addr, .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        for _ in 0u64..128u64 {
+            let s: std.os.Fd = std.sys.Net.accept(lst)?
+            net_close_quiet(move s)
+        }
+        for raw in client_raws {
+            net_close_quiet(std.os.from_raw(raw))
+        }
+        ov
+    }
+    assert overflow == std.os.ECONNREFUSED
+    assert NetCtrl.open_socket_count() == 0u64
+}
+
+test "SimNet pins per-family backlog-full ephemeral port order and clamps non-positive backlog to 128" {
+    // IPv4: simnet_connect_v4_preflight allocates client_port before checking backlog_full.
+    // Fixed port 9901 leaves next_ephemeral = SIMNET_EPHEMERAL_BASE (49152).
+    // Connect 1 takes 49152 (next = 49153); connect 2 takes 49153 (next = 49154) then fails ECONNREFUSED;
+    // next ephemeral listen gets SIMNET_EPHEMERAL_BASE + 2 (49154).
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let lst4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9901u16), std.sys.ListenOptions { backlog: 1 })?
+        defer net_close_quiet(move lst4)
+        let c4_1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9901u16), .None)?
+        defer net_close_quiet(move c4_1)
+        assert std.sys.Net.local_port(c4_1)? == SIMNET_EPHEMERAL_BASE
+        let c4_2_err: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9901u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        assert c4_2_err == std.os.ECONNREFUSED
+        let eph4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer net_close_quiet(move eph4)
+        assert std.sys.Net.local_port(eph4)? == SIMNET_EPHEMERAL_BASE + 2u16
+        let s4_1: std.os.Fd = std.sys.Net.accept(lst4)?
+        net_close_quiet(move s4_1)
+    }
+
+    // IPv6: simnet_connect_v6_preflight checks backlog room before allocating client_port.
+    // Fixed port 9901 leaves next_ephemeral_v6 = SIMNET_EPHEMERAL_BASE (49152).
+    // Connect 1 takes 49152 (next = 49153); connect 2 fails ECONNREFUSED without advancing;
+    // next ephemeral listen gets SIMNET_EPHEMERAL_BASE + 1 (49153).
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let lst6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(9901u16), std.sys.ListenOptions { backlog: 1 })?
+        defer net_close_quiet(move lst6)
+        let c6_1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(9901u16), .None)?
+        defer net_close_quiet(move c6_1)
+        assert std.sys.Net.local_port(c6_1)? == SIMNET_EPHEMERAL_BASE
+        let c6_2_err: i32 = try {
+            let f: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(9901u16), .None)?
+            net_close_quiet(move f)
+            0i32
+        } catch { e => net_errno(e) }
+        assert c6_2_err == std.os.ECONNREFUSED
+        let eph6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions {})?
+        defer net_close_quiet(move eph6)
+        assert std.sys.Net.local_port(eph6)? == SIMNET_EPHEMERAL_BASE + 1u16
+        let s6_1: std.os.Fd = std.sys.Net.accept(lst6)?
+        net_close_quiet(move s6_1)
+    }
+
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        assert_backlog_clamps_to_128(std.sys.SocketAddr.localhost(9903u16), 0)?
+        assert_backlog_clamps_to_128(std.sys.SocketAddr.localhost_v6(9904u16), -5)?
+    }
+}
+
+priv fn edge_test_pair(port: u16) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+    defer net_close_quiet(move listener)
+    let client = std.sys.Net.connect(addr, .None)?
+    errdefer net_close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    errdefer net_close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    (move client, move server)
+}
+
+test "SimPoll edge mode ignores partial drains and cross-direction arrivals" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let edge_r = std.sys.Interest.of(.Readable).with(.Edge)
+        let edge_w = std.sys.Interest.of(.Writable).with(.Edge)
+        let edge_rw = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+        let evs: Vec<std.sys.PollEvent> = []
+
+        // TCP partial read and local shutdown_write must not re-fire Readable|Edge.
+        let (c1, s1) = edge_test_pair(9911)?
+        defer net_close_quiet(move c1)
+        defer net_close_quiet(move s1)
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let t1 = std.sys.Token { raw: 1 }
+        std.sys.Poll.register(mut p, s1.raw, t1, edge_r)?
+        std.sys.Net.send(c1, [65, 66, 67, 68])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let buf = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(s1, mut buf, 1)? == 1
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.shutdown_write(s1)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c1, [69])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.modify(mut p, s1.raw, t1, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.deregister(mut p, s1.raw)?
+
+        // Peer data must not re-fire Writable|Edge, while peer EOF still delivers Hangup.
+        let (c2, s2) = edge_test_pair(9912)?
+        defer net_close_quiet(move c2)
+        defer net_close_quiet(move s2)
+        let t2 = std.sys.Token { raw: 2 }
+        std.sys.Poll.register(mut p, s2.raw, t2, edge_w)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].writable
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c2, [65, 66])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.shutdown_write(c2)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].hangup
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s2.raw)?
+
+        // Dropping one ready flag under RW|Edge must not spuriously re-fire the remaining flag.
+        let (c3, s3) = edge_test_pair(9913)?
+        defer net_close_quiet(move c3)
+        defer net_close_quiet(move s3)
+        let t3 = std.sys.Token { raw: 3 }
+        std.sys.Poll.register(mut p, s3.raw, t3, edge_rw)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Net.send(c3, [65, 66])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].readable
+        buf.clear()
+        assert std.sys.Net.recv_upto(s3, mut buf, 2)? == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Net.send(c3, [67])?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Net.shutdown_write(s3)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s3.raw)?
+
+        // Repeated send on an already-reset socket must not spuriously re-fire edge readiness.
+        let (c4, s4) = edge_test_pair(9914)?
+        defer net_close_quiet(move c4)
+        defer net_close_quiet(move s4)
+        let t4 = std.sys.Token { raw: 4 }
+        std.sys.Poll.register(mut p, s4.raw, t4, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        NetCtrl.reset_socket(s4.raw)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        assert evs[0].error
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let _ = try std.sys.Net.send(s4, [1])
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        std.sys.Poll.deregister(mut p, s4.raw)?
+
+        // Partial accept drain must not re-fire Readable|Edge; a new arrival still wakes.
+        let laddr = std.sys.SocketAddr.localhost(9915)
+        let lst = std.sys.Net.listen(laddr, std.sys.ListenOptions { backlog: 4 })?
+        defer net_close_quiet(move lst)
+        let lc1 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc1)
+        let lc2 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc2)
+        std.sys.Poll.register(mut p, lst.raw, std.sys.Token { raw: 5 }, edge_r)?
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        let la1 = std.sys.Net.accept(lst)?
+        defer net_close_quiet(move la1)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        let lc3 = std.sys.Net.connect(laddr, .None)?
+        defer net_close_quiet(move lc3)
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        std.sys.Poll.deregister(mut p, lst.raw)?
+
+        // Datagram partial drain and cross-direction arrival under separate pollers.
+        let uaddr = std.sys.SocketAddr.localhost(9916)
+        let usrv = std.sys.bind_udp(uaddr)?
+        defer net_close_quiet(move usrv)
+        let ucli = std.sys.Net.socket(.V4, .Datagram)?
+        defer net_close_quiet(move ucli)
+        let pw = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut pw) }
+        std.sys.Poll.register(mut p, usrv.raw, std.sys.Token { raw: 6 }, edge_r)?
+        std.sys.Poll.register(mut pw, usrv.raw, std.sys.Token { raw: 7 }, edge_w)?
+        assert std.sys.Poll.wait(mut pw, mut evs, .Some(0))? == 1
+        assert std.sys.Net.send_to(ucli, uaddr, b"aa")? == 2
+        assert std.sys.Net.send_to(ucli, uaddr, b"bb")? == 2
+        assert std.sys.Poll.wait(mut pw, mut evs, .Some(0))? == 0
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+        buf.clear()
+        assert std.sys.Net.recv_from(usrv, mut buf, 16)?.len == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 0
+        assert std.sys.Net.send_to(ucli, uaddr, b"cc")? == 2
+        assert std.sys.Poll.wait(mut p, mut evs, .Some(0))? == 1
+    }
+}

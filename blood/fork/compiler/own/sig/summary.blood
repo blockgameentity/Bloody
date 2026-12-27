@@ -1,0 +1,995 @@
+namespace blood.own;
+
+/// The `needs` slot this body takes `std.mem.Arena` at, when it does: the slot a loan on the
+/// caller's arena is published under (`OriginSource.ScopedService`), so a caller can map it to its
+/// own `provide { Arena }` block or forward it as its own slot.
+priv fn sg_arena_slot(env: blood.Sigs, needs: Vec<blood.SlotPath>) -> Option<u16> {
+    for i: u64 in 0..needs.len() {
+        if blood.row_from(env, std.u32.MAX, needs[i]) is Option.Some { value: row } && row.to_u64() < env.sig_count() {
+            let sig = env.sig_view(row.to_u64())
+            if sig.node is blood.SigNode.Service { origin } && origin == STD_MEM_ARENA_ORIGIN { return Option.Some { value: i.to_u16() } }
+        }
+    }
+    Option.None
+}
+
+/// True when `src` is a newly created borrow of a parameter's own storage (not an entry loan
+/// and not reached through a handle the parameter already holds), so `sg_sources` preserves
+/// same-parameter sibling-field borrows (e.g. `h.v = h.data[0..4]` and `h.vv = id(h.v)`) in
+/// `sig.escapes`.
+priv fn sg_is_self_storage(domains: BodyDomains, role: LoanRole, src: blood.OriginSource, slot_addr: bool) -> bool {
+    !(role is LoanRole.Entry) && src is blood.OriginSource.Storage { input, steps } && !sg_param_held(domains, input, steps, slot_addr)
+}
+
+/// Whether `li` is a `move` parameter's entry loan on a `Storage` slot behind a handle (e.g.
+/// `s[]` of `move s: [T]`). `flow_seed_entry_loans` mints it `Mut` for opaque aliasing inside the
+/// body, while callers still treat it as `Held` (and not `Mut`) so ref-free instantiations such
+/// as `T = Vec<u64>` do not inherit the slice's borrow on `.clone()`.
+priv fn moved_held_entry(g: blood.cfg.Cfg, domains: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    if !(loans.metas[li].kind is .Mut) || !flow_entry_move_formal(g, domains, loans, li) { return false }
+    let lender = loans.lender_pool[loans.metas[li].lender_off.to_u64()]
+    path_handle(domains, lender) == .Storage && flow_behind_handle(domains, lender)
+}
+
+/// Whether `li` is a shared `Op.Closure` capture of a root `view` closure parameter whose
+/// environment should be summarized as `Held` rather than `Storage`.
+priv fn closure_capture_held(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    loans: LoanTable,
+    li: u64,
+) -> bool {
+    // Second-class `TyNode.Closure` values cannot be returned, stored, or placed behind `view`,
+    // `mut`, slice, array, or `buf` (`check_body_has_wrapped_closure`). For non-`ScopeFrame`
+    // destinations, capturing one by view therefore forwards only its captured environment,
+    // matching `own_entry_held` and `check_callable_place_marker`, and `tm_walk_node` sets
+    // `TypeQ.Reference` on every `TyNode.Closure` so `flow_sigma` never drops it via
+    // `flow_holds_none_held`. In `() -> ()` task packets, `plan_task_packet_layout` picks
+    // `TaskCapLayoutKind.Plain`, which copies only the 16-byte `{ code, env }` header, not the
+    // caller's stack-allocated `env` backing (`push_make_stack_fn` entry-block `alloca`), so
+    // `sg_sources` skips this helper for `ScopeFrame`-bearing destinations and keeps `Storage`.
+    // Keep `TyNode.Fn` as `Storage`: a closure body can lend a first-class `fn` parameter's slot.
+    let meta = loans.metas[li]
+    if meta.slot_addr || !(meta.role is .Use) || !(meta.kind is .View) || meta.lender_len != 1 {
+        return false
+    }
+    let .Some(si) = checked_op_index(g, meta.site) else { return false }
+    if !(g.ops.rows[si] is .Closure) { return false }
+    if !check_lender_paths_valid(loans, domains, meta.lender_off.to_u64(), 1, .PathsOnly) {
+        return false
+    }
+    let lender = loans.lender_pool[meta.lender_off.to_u64()]
+    let path = domains.tree.paths[blood.Ordinal.index(lender)]
+    if path.steps.len() != 0 || path.has_deref || path.has_element { return false }
+    if path_handle(domains, lender) != .Callable { return false }
+    let .Local { local } = path.root else { return false }
+    let i = blood.Ordinal.index(local)
+    if i >= g.header.param_count.to_u64() || i >= g.locals.rows.len() { return false }
+    let .External { origin: .Storage { input, steps } } = meta.source else { return false }
+    if input.to_u64() != i || steps.len() != 0 { return false }
+    let param = g.locals.rows[i]
+    if !(param.binder is .View) { return false }
+    g.type_node(param.ty) is .Some(.Closure)
+}
+
+/// Caller-visible sources of the loans in `words`: an `External` loan's own origin, a frame
+/// borrow of a `view`/`mut` parameter's place as that parameter's path. `CopiedStrParam` marks
+/// its parameter kept; `Arena` is the caller's arena, published as `arena`'s service slot; every
+/// other source is a local lender J4 refuses at the exit.
+priv fn sg_sources(
+    g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, words: Vec<u64>, into: Option<OwnPathId>,
+    arena: Option<u16>, mut srcs: Vec<blood.OriginSource>, mut kept: Vec<bool>, mut is_mut: bool,
+) {
+    let pc = g.header.param_count.to_u64()
+    let skip_param: Option<u64> = match into {
+        .Some(path) => match domains.tree.paths[blood.Ordinal.index(path)].root {
+            blood.cfg.Root.Local { local } => .Some(blood.Ordinal.index(local))
+            _ => .None
+        }
+        .None => .None
+    }
+    let into_scope_frame = into is .Some(path) && path_has_scope_frame(domains, path)
+    for w: u64 in 0..words.len() {
+        for bit: u64 in 0..64 {
+            if ((words[w] >> bit) & 1u64) == 0 { continue }
+            let li = w * 64 + bit
+            if li >= flow.loans.metas.len() { continue }
+            let meta = flow.loans.metas[li]
+            let slot_addr = flow_slot_address(g, flow.loans, li)
+            match meta.source {
+                LoanSource.External { origin } => {
+                    // A body names every formal's borrow `Storage`; how it reaches the caller is said here.
+                    // A value read/bind of a callable parameter (or callable field), or a shared
+                    // `Op.Closure` capture of a root `view` closure parameter not escaping into a
+                    // `ScopeFrame`, forwards its captured environment as `Held`, matching its entry
+                    // loan (`own_entry_held`). `ScopeFrame` destinations keep `Storage` so a
+                    // caller's stack-allocated closure `env` cannot be popped before `scope_exit`.
+                    let callable_held = check_callable_place_marker(g, domains, flow.loans, li)
+                        || (!slot_addr && !into_scope_frame
+                            && closure_capture_held(g, domains, flow.loans, li))
+                    let moved_held = moved_held_entry(g, domains, flow.loans, li)
+                    let src = match origin.param() {
+                        .Some(p) => if own_entry_held(g, domains, flow.loans, li)
+                            || callable_held || moved_held {
+                            blood.OriginSource.Held { input: p.input, steps: p.steps.clone() }
+                        } else {
+                            sg_param_source(domains, meta.kind, p.input, p.steps, slot_addr)
+                        }
+                        Option.None => origin.clone()
+                    }
+                    let same = origin.input() is Option.Some { value: input } && skip_param is Option.Some { value: sp } && sp == input.to_u64()
+                    // An unchanged entry loan is already in its caller's slot. When an entry
+                    // handle reaches another slot of the same formal, the caller must transfer
+                    // it there too: replacing the source field cannot end the copied loan.
+                    let moved_entry = same && meta.role is LoanRole.Entry && into is .Some(path)
+                        && src.param() is .Some(p) && !sg_steps_eq(p.steps, domains.tree.paths[blood.Ordinal.index(path)].steps)
+                        && (src is .Held { .. } || sg_param_held(domains, p.input, p.steps, slot_addr))
+                    if !same || moved_entry || sg_is_self_storage(domains, meta.role, src, slot_addr) {
+                        sg_note_source(mut srcs, src)
+                        if !moved_held && meta.kind is .Mut { is_mut = true }
+                    }
+                }
+                // Memory this body bumped from the arena its caller lent: the caller maps the slot to
+                // the block it opened (or forwards it again). A body that opened a `provide { Arena }`
+                // of its own is refused at that block's `Leave` before any caller reads this.
+                LoanSource.Arena { .. } => if arena is Option.Some { value: slot } {
+                    sg_note_source(mut srcs, blood.OriginSource.ScopedService { slot })
+                    if meta.kind is blood.LoanKind.Mut { is_mut = true }
+                }
+                LoanSource.CopiedStrParam { param } => if param.to_u64() < kept.len() { kept[param.to_u64()] = true }
+                LoanSource.Static => if meta.role is LoanRole.Copy && flow_static_bound(meta) {
+                    sg_note_source(mut srcs, blood.OriginSource.CopiedReadOnly)
+                }
+                LoanSource.FrameLocal { .. } | LoanSource.Reborrow { .. } | LoanSource.LentHeap { .. } => {
+                    for k: u64 in 0..meta.lender_len.to_u64() {
+                        let at = meta.lender_off.to_u64() + k
+                        if at >= flow.loans.lender_pool.len() { break }
+                        let path = domains.tree.paths[blood.Ordinal.index(flow.loans.lender_pool[at])]
+                        if path.root is blood.cfg.Root.Local { local } {
+                            let i = blood.Ordinal.index(local)
+                            if i < pc && !(g.locals.rows[i].binder is blood.Binder.Move) {
+                                let src = sg_param_source(domains, meta.kind, i.to_u32(), path.steps, slot_addr)
+                                let same = skip_param is Option.Some { value: sp } && sp == i
+                                if !same || sg_is_self_storage(domains, meta.role, src, slot_addr) {
+                                    sg_note_source(mut srcs, src)
+                                    if meta.kind is blood.LoanKind.Mut { is_mut = true }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Whether loan `li` only says where a value sat: it was read out of its lender as it stood
+/// (`v[0]`, `v.pop()`, an element of `v.view_of_mut()`), so it may be written through when what
+/// the lender holds may. A cut (`v[..]`) is no such value. Nor is a `T` from a generic call that
+/// can run code of its caller's: that code knows what `T` is, and may have cut it.
+priv fn sg_value_read(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, loans: LoanTable, oracle: CalleeOracle,
+    li: u64,
+) -> bool {
+    if flow_in_place_loan(g, loans, li) { return true }
+    let meta = loans.metas[li]
+    if !(meta.role is .Result) || !(meta.seed is .Result) || meta.slot_addr
+        || meta.starts is .BlockEntry || meta.lender_len != 1u16 {
+        return false
+    }
+    let oi = blood.Ordinal.index(meta.site)
+    let si = oracle_sig_idx(oracle, oi)
+    if si == std.u32.MAX || oracle.summaries[si.to_u64()].result_origins.len() == 0 { return false }
+    let args = match g.ops.rows[oi] {
+        .Intrinsic { args, .. } => oracle_call_args(oracle, oi, args)
+        .Call { args, .. } => oracle_call_args(oracle, oi, args)
+        _ => return false
+    }
+    let generic: Option<u16> = match g.ops.rows[oi] {
+        .Intrinsic { row, .. } => if flow_borrowing_intrinsic(row) { return false } else { .None }
+        .Call { callee: .Slot { slot }, evidence, .. } => {
+            if oi < oracle.call_captures.len() && oracle.call_captures[oi].len() > 0 {
+                return false
+            }
+            if !evidence.all({ e => sg_marker_evidence(g, env, e) }) { return false }
+            if !flow_fn_is_parametric(g, env, slot, evidence.len()) { return false }
+            .Some(slot)
+        }
+        _ => return false
+    }
+    let lender = loans.lender_pool[meta.lender_off.to_u64()]
+    let exits = oracle.summaries[si.to_u64()].result_origins
+    let found = false
+    for ei in 0..exits.len() {
+        for row in exits[ei] {
+            for source in row.sources {
+                let .Path { path, .. } = resolve_param_source_path(
+                    g, domains, loans, meta.site, args, source,
+                ) else { continue }
+                if path != lender { continue }
+                // An error exit may carry a concrete read-only cut sharing the same seeded loan.
+                if ei != 0 { return false }
+                let whole = match generic {
+                    .Some(slot) => flow_ret_step_is_open(g, env, slot, row.out_steps)
+                    .None => source is .Held
+                }
+                if !whole { return false }
+                found = true
+            }
+        }
+    }
+    found
+}
+
+/// Whether `e` is a direct structural marker grant (`blood.structural_trait_sig`, such as
+/// `std.Copy` or `std.Clone`): user impls are forbidden, so it carries no caller code to run.
+priv fn sg_marker_evidence(g: blood.cfg.Cfg, env: blood.Sigs, e: blood.EvidenceId) -> bool {
+    let ei = blood.Ordinal.index(e)
+    if ei >= g.evidence.len() { return false }
+    let .Impl { slot, inner, .. } = g.evidence[ei] else { return false }
+    if inner.len() != 0 { return false }
+    let row = blood.row_at(env, slot) ?? return false
+    row.to_u64() < env.sig_count() && blood.structural_trait_sig(env.sig_view(row.to_u64()))
+}
+
+/// Whether loan `meta` is an empty `[]`'s: there is no element a write could reach. A `[u8]` slot
+/// takes its literal as lent text (`IntrinsicId.Lend` of `""`).
+priv fn sg_is_empty_slice(
+    g: blood.cfg.Cfg, meta: LoanMeta, mut unique_defs: Option<Vec<Option<blood.cfg.OpId>>>,
+) -> bool {
+    if !(meta.role is .Result) || !flow_static_bound(meta) { return false }
+    match g.ops.rows[blood.Ordinal.index(meta.site)] {
+        .Make { parts, .. } => parts.len() == 0
+        .Intrinsic { row: .Lend, args, .. } => {
+            if args.len() != 1 { return false }
+            let .Temp { temp } = args[0] else { return false }
+            let ti = blood.Ordinal.index(temp)
+            if unique_defs is .None {
+                let d = own_temp_defs(g, .Unique)
+                for b in g.blocks.rows {
+                    for p in b.params {
+                        let pi = blood.Ordinal.index(p.temp)
+                        if pi < d.len() { d[pi] = .None }
+                    }
+                }
+                unique_defs = .Some(move d)
+            }
+            let .Some(defs) = unique_defs else { return false }
+            if ti >= defs.len() { return false }
+            let def = defs[ti] ?? return false
+            g.ops.rows[blood.Ordinal.index(def)] is .Pure { scalar: .Text { value }, .. }
+                && value.len() == 0
+        }
+        _ => false
+    }
+}
+
+/// Whether the caller may write through what the body leaves at `at`: only where the body itself
+/// may. A cut keeps the loans it was made from as parents, so `v[..]` of a `mut v` reaches a
+/// `mut` loan although the cut is read-only.
+priv fn sg_hands_out_mut(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, flow: FlowResult, cur: StateCursor,
+    oracle: CalleeOracle, at: OwnPathId, mut unique_defs: Option<Vec<Option<blood.cfg.OpId>>>,
+) -> bool {
+    let handle = path_handle(domains, at)
+    if handle is .View { return false }
+    if handle is .Callable && !flow_path_folded(domains, at) { return true }
+    let n = flow.loans.metas.len()
+    let words = flow_path_words(domains, cur.origins, check_handle_slot_path(domains, at), false)
+    let seen = Vec.filled(words.len(), 0u64)
+    let work = own_bits(words, n)
+    while work.try_pop() is .Some(li) {
+        if own_bit(seen, 0, li) { continue }
+        own_set(mut seen, 0, li)
+        let meta = flow.loans.metas[li]
+        if sg_is_empty_slice(g, meta, mut unique_defs) {
+            own_clear(mut words, 0, li)
+            continue
+        }
+        if !(meta.kind is .View) || !sg_value_read(g, env, domains, flow.loans, oracle, li) {
+            continue
+        }
+        let held = Vec.filled(words.len(), 0u64)
+        for k in 0..meta.lender_len.to_u64() {
+            let lender = flow.loans.lender_pool[meta.lender_off.to_u64() + k]
+            let home = flow_read_path(domains, lender)
+            let hw = flow_held_at(domains, cur.origins, home)
+            live_or(mut held, 0, hw, 0, held.len())
+        }
+        for p in meta.parents { own_set(mut held, 0, blood.Ordinal.index(p)) }
+        own_clear(mut held, 0, li)
+        if !held.any({ x => x != 0 }) { continue }
+        own_clear(mut words, 0, li)
+        for hi in own_bits(held, n) {
+            if !own_bit(seen, 0, hi) {
+                own_set(mut words, 0, hi)
+                work.push(hi)
+            }
+        }
+    }
+    if handle is .Storage {
+        if !words.any({ x => x != 0 }) { return false }
+        let state = check_loan_set_writable_in(
+            g, .Some(env), domains, flow, cur, words, false, .None,
+        )
+        return !(state is .Shared)
+    }
+    check_words_writable_or_held(g, .Some(env), domains, flow, cur, words, true, .None)
+}
+
+/// Whether open slot `at` (`[]` of `slice_mut(mut v.items, ..)`) holds just what a `mut`
+/// parameter's own slot does, behind a handle the caller may write through: such elements are as
+/// writable as the caller's own.
+priv fn sg_open_behind_mut(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, flow: FlowResult, cur: StateCursor,
+    oracle: CalleeOracle, at: OwnPathId, mut unique_defs: Option<Vec<Option<blood.cfg.OpId>>>,
+) -> bool {
+    let above = flow_holder_base(domains, at)
+    if above == at || !(path_handle(domains, at) is .Storage)
+        || !(path_handle(domains, above) is .Slice | .Mut) {
+        return false
+    }
+    let n = flow.loans.metas.len()
+    let here = own_bits(flow_path_words(domains, cur.origins, at, false), n)
+    if here.len() == 0
+        || !here.all({ li => flow_held_entry_slot(domains, flow.loans.metas[li]) is .Some }) {
+        return false
+    }
+    let up = own_bits(flow_path_words(domains, cur.origins, above, false), n)
+    up.any({ li => flow.loans.metas[li].kind is .Mut })
+        && sg_hands_out_mut(g, env, domains, flow, cur, oracle, above, mut unique_defs)
+}
+
+/// The kind of a row that stands for several: the caller may write through it only when it may
+/// write through each of them.
+priv fn sg_join_kind(a: blood.LoanKind, b: blood.LoanKind) -> blood.LoanKind {
+    if a is .Mut && b is .Mut { .Mut } else { .View }
+}
+
+/// A `mut` row's `Storage(input, steps)` source is checked for writability only at its own slot
+/// (`check_loan_set_writable_in`). When that callee path folds a non-`std.Storable` type parameter
+/// (`flow_folds_open`), is a cut or folded slot (`flow_path_folded`), is a refused type, or cannot
+/// be placed in `domains.tree`, a caller can hold read-only handles in strict descendant slots
+/// (such as `Wrap { s: [u8] }` for `mut m: T`, `s[].s` for `mut s: [T]`, or an extra slot under a
+/// cut or collapsed container). Emit `Held(input, steps)` beside `Storage(input, steps)`, matching
+/// `sg_note_declared_held`, `sg_canonicalize_storage`, and `sg_widen_sources_in`.
+priv fn sg_note_open_held(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mut sources: Vec<blood.OriginSource>,
+) {
+    let extra: Vec<blood.OriginSource> = []
+    let pc = g.header.param_count.to_u64()
+    for s in sources {
+        let .Storage { input, steps } = s else { continue }
+        let iu = input.to_u64()
+        if iu >= pc || iu >= g.locals.rows.len() { continue }
+        let p_row = g.locals.rows[iu]
+        if p_row.binder is .Move { continue }
+        if !sg_ty_may_borrow(g, env, domains, p_row.ty) { continue }
+        let ti = blood.Ordinal.index(p_row.ty)
+        let refused = ti >= domains.type_own.len() || domains.type_own[ti].kind_refused is .Some
+        // Call `flow_folds_open` directly without gating on `type_own.has_param`: `TypeQ.HasParam`
+        // stops at `Slice`/`View`/`Mut`, so `[T]` and `[B<T>]` report `has_param == false` while
+        // their element slot still folds `T`.
+        let needs = match own_param_path(domains, input, steps) {
+            .Some(path) => {
+                let view_clamped = p_row.binder is .View
+                    && !(steps.len() == 0 && path_handle(domains, path) is .Mut)
+                !view_clamped
+                    && (refused || flow_path_folded(domains, path)
+                        || flow_folds_open(g, env, domains, path))
+            }
+            .None => !(p_row.binder is .View && steps.len() > 0)
+        }
+        if needs { extra.push(.Held { input, steps: steps.clone() }) }
+    }
+    if extra.len() > 0 { sg_note_sources(mut sources, extra) }
+}
+
+priv fn sg_note_escape(
+    mut rows: Vec<blood.EscapeRow>, into: u32, steps: Vec<blood.PathStep>, kind: blood.LoanKind,
+    sources: Vec<blood.OriginSource>, transfer: blood.EscapeTransfer = .Borrow,
+) {
+    let lo: u64 = 0
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let before = if rows[mid].into_param != into { rows[mid].into_param < into } else {
+            sg_steps_prefix_before(rows[mid].into_steps, steps, steps.len())
+        }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < rows.len() && rows[lo].into_param == into && sg_steps_eq(rows[lo].into_steps, steps) {
+        if rows[lo].transfer is .StoreBehind || transfer is .StoreBehind {
+            rows[lo].transfer = .StoreBehind
+        } else if rows[lo].transfer != transfer || (transfer is .MoveWhole && (rows[lo].sources != sources || rows[lo].kind != kind)) {
+            rows[lo].transfer = .Borrow
+        }
+        let merged = std.mem.replace<Vec<blood.OriginSource>>(mut rows[lo].sources, Vec.new<blood.OriginSource>())
+        sg_note_sources(mut merged, sources)
+        let _ = std.mem.replace<Vec<blood.OriginSource>>(mut rows[lo].sources, move merged)
+        rows[lo].kind = sg_join_kind(rows[lo].kind, kind)
+        return
+    }
+    let row = blood.EscapeRow { into_param: into, into_steps: steps.clone(), kind, sources: sources.clone(), transfer }
+    std.Vec.insert<blood.EscapeRow>(mut rows, lo, move row) ?? assert false
+}
+
+/// The backing source of a proven direct slice result, and its row and source indices. A buffer
+/// field of a formal (`v.items` in `Vec.view_of_mut`) may be recorded as `Held` beside its
+/// covering `Storage` root after `sg_canonicalize_storage`.
+priv fn sg_direct_slice(sig: blood.FactsSig) -> Option<(blood.ParamPath, u64, u64)> {
+    if sig.result_origins.len() == 0 { return .None }
+    for i in 0..sig.result_origins[0].len() {
+        let row = sig.result_origins[0][i]
+        let .Some(index) = row.direct_slice else { continue }
+        let si = index.to_u64()
+        if row.out_steps.len() != 0 || si >= row.sources.len() { continue }
+        match row.sources[si] {
+            .Storage { input, steps } | .Held { input, steps } => {
+                return .Some((blood.ParamPath { input, steps: steps.clone() }, i, si))
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum SgCopyEndpoint { Source, Destination }
+
+/// A copy endpoint must be a formal or its own fields. A whole temporary may be
+/// its unique read, or (for the source) a buffer slice of those same element cells.
+priv fn sg_copy_formal(
+    g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>,
+    arg: blood.cfg.Arg, endpoint: SgCopyEndpoint,
+) -> Option<blood.ParamPath> {
+    let path = flow_arg_path(g, d, arg) ?? return .None
+    let p = d.tree.paths[blood.Ordinal.index(path)]
+    if p.root is blood.cfg.Root.Temp { temp } {
+        let ti = blood.Ordinal.index(temp)
+        if p.steps.len() != 0 || ti >= defs.len() || g.blocks.rows.any({ block => block.params.any({ param => param.temp == temp }) }) { return .None }
+        let op = defs[ti] ?? return .None
+        path = match g.op_view(op) {
+            blood.cfg.Op.Read { site, .. } => flow_path(g, d, g.use_site(site).place)
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSlice | blood.intrinsics.IntrinsicId.BufSliceMut, args } if endpoint is .Source && args.len() > 0 =>
+                flow_arg_path(g, d, args[0]) ?? return .None
+            blood.cfg.Op.Call { callee: .Slot { .. }, args } if endpoint is .Source => {
+                let si = oracle_sig_idx(oracle, blood.Ordinal.index(op))
+                if si == std.u32.MAX { return .None }
+                let (src, _, _) = sg_direct_slice(oracle.summaries[si.to_u64()]) ?? return .None
+                if src.input.to_u64() >= args.len() { return .None }
+                let base = flow_arg_path(g, d, args[src.input.to_u64()]) ?? return .None
+                flow_extend(d, base, src.steps) ?? return .None
+            }
+            _ => return .None
+        }
+    }
+    let origin = d.tree.paths[blood.Ordinal.index(path)]
+    let blood.cfg.Root.Local { local } = origin.root else { return .None }
+    let li = blood.Ordinal.index(local)
+    if li >= g.header.param_count.to_u64() || flow_behind_handle(d, path)
+        || !origin.steps.all({ step => step is .Field { .. } }) { return .None }
+    .Some(blood.ParamPath { input: li.to_u32(), steps: origin.steps.clone() })
+}
+
+/// Translate the callee's field path ending in Element to the wrapper's formal.
+priv fn sg_copy_element(
+    g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, defs: Vec<Option<blood.cfg.OpId>>,
+    arg: blood.cfg.Arg, formal: Vec<blood.PathStep>, endpoint: SgCopyEndpoint,
+) -> Option<blood.ParamPath> {
+    if formal.len() == 0 || !(formal[formal.len() - 1] is blood.PathStep.Element) { return .None }
+    for i in 0..formal.len() - 1 { if !(formal[i] is .Field { .. }) { return .None } }
+    let p = sg_copy_formal(g, d, oracle, defs, arg, endpoint) ?? return .None
+    for step in formal { p.steps.push(step) }
+    .Some(move p)
+}
+
+@derive(Copy)
+priv enum SgCopyOp {
+    Local, LocalValue, TempScalar,
+    FormalFill { input: u32, src: blood.cfg.TempId },
+    Call { sig: u32, dst: blood.cfg.TempId },
+    Other,
+}
+
+/// Classify operations once for the transparent copy, direct slice, and whole-move
+/// proofs. The first two allow only scalar local writes. A whole move may also write
+/// a whole local value, and must have exactly one whole mutable-formal fill.
+priv fn sg_copy_op(g: blood.cfg.Cfg, oracle: CalleeOracle, oi: u64) -> SgCopyOp {
+    match g.ops.rows[oi] {
+        .Pure { .. } | .ScopeEnd { .. } | .Assert { .. } | .Read { .. } => .Local
+        .Fill { dst, src } => {
+            let p = g.place_view(dst)
+            if p.steps.len() != 0 { return .Other }
+            let scalar = plan_is_plain_scalar_ty(g, p.ty)
+            match p.root {
+                .Temp { .. } => if scalar { .TempScalar } else { .Other }
+                .Local { local } => {
+                    let i = blood.Ordinal.index(local)
+                    if i >= g.header.param_count.to_u64() { if scalar { .Local } else { .LocalValue } }
+                    else if g.locals.rows[i].binder is .Mut { .FormalFill { input: i.to_u32(), src } }
+                    else { .Other }
+                }
+                _ => .Other
+            }
+        }
+        .Bind { local, .. } => {
+            if blood.Ordinal.index(local) < g.header.param_count.to_u64() { .Other }
+            else if plan_is_plain_scalar_ty(g, g.local_of(local).ty) { .Local }
+            else { .LocalValue }
+        }
+        .Call { dst, callee: .Slot { .. }, .. } | .Intrinsic { dst, .. } => {
+            let sig = oracle_sig_idx(oracle, oi)
+            if sig != std.u32.MAX && oracle.summaries[sig.to_u64()].deterministic { .Call { sig, dst } } else { .Other }
+        }
+        _ => .Other
+    }
+}
+
+/// A transparent wrapper forwards the copy distinction only when the corresponding
+/// formal elements pass unchanged to a known copy. A reserve-like call can prepare
+/// just the destination buffer before the copy; it cannot touch the source or reach
+/// through an element. A later write, arbitrary reborrow, or assembled source keeps
+/// the ordinary Held interpretation.
+priv fn sg_forward_element_copies(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, mut rows: Vec<blood.EscapeRow>,
+) {
+    if rows.len() == 0 || !oracle.summaries.any({ s => s.escapes.any({ r => r.transfer is .CopyHeld }) }) { return }
+    let defs = own_temp_defs(g, TempDefMode.Unique)
+    let copied: Vec<(blood.ParamPath, blood.ParamPath)> = []
+    let copy_ops: Vec<blood.cfg.OpId> = []
+    let prepares: Vec<blood.cfg.OpId> = []
+    let prepared: Vec<blood.ParamPath> = []
+    let wrapped = false
+    for oi in 0..g.ops.rows.len() {
+        let op: blood.cfg.OpId = blood.Ordinal.of(oi)
+        let si = match sg_copy_op(g, oracle, oi) {
+            .Local | .TempScalar => continue
+            .Call { sig, .. } => sig
+            _ => return
+        }
+        let args = match g.ops.rows[oi] {
+            blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } => args
+            _ => return
+        }
+        let sig = oracle.summaries[si.to_u64()]
+        if sig.escapes.len() == 0 {
+            if !sig.changes.any({ paths => paths.len() > 0 }) { continue }
+            // A mutable slice requires exclusive access but does not change the element cells.
+            if g.ops.rows[oi] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSliceMut }
+                || (g.ops.rows[oi] is .Call { .. } && sg_direct_slice(sig) is .Some(_)) { continue }
+            if g.ops.rows[oi] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufCopyBytes | blood.intrinsics.IntrinsicId.BufGrowU8 | blood.intrinsics.IntrinsicId.BufTruncate } { continue }
+            let target: Option<blood.ParamPath> = .None
+            for i in 0..args.len() {
+                let ty = sg_arg_ty(g, args[i])
+                if check_arg_binder(g, oracle, op, i, args.len()) is blood.Binder.Mut {
+                    if target is .Some(_) || !(g.type_node(ty) is .Some(blood.TyNode.Buf { .. }))
+                        || i >= sig.changes.len() || sig.changes[i].any({ p => p.steps.len() != 0 }) { return }
+                    target = sg_copy_formal(g, d, oracle, defs, args[i], .Destination)
+                    if target is .None { return }
+                } else if !plan_is_plain_scalar_ty(g, ty) || (i < sig.changes.len() && sig.changes[i].len() > 0) { return }
+            }
+            prepared.push(target ?? return)
+            prepares.push(op)
+            continue
+        }
+        if sig.escapes.any({ r => !(r.transfer is .CopyHeld) }) { return }
+        if g.ops.rows[oi] is .Call { .. } { wrapped = true }
+        copy_ops.push(op)
+        for r in sig.escapes {
+            if r.into_param.to_u64() >= args.len() { return }
+            let dest = sg_copy_element(g, d, oracle, defs, args[r.into_param.to_u64()], r.into_steps, .Destination) ?? return
+            for source in r.sources {
+                if source is blood.OriginSource.CopiedReadOnly { continue }
+                let blood.OriginSource.Held { input, steps } = source else { return }
+                if input.to_u64() >= args.len() { return }
+                let src = sg_copy_element(g, d, oracle, defs, args[input.to_u64()], steps, .Source) ?? return
+                copied.push((dest.clone(), move src))
+            }
+        }
+    }
+    // A wrapped copy may itself prepare its destination; don't apply such preparation
+    // to handles this wrapper already copied, whether by another call or on a prior lap.
+    if wrapped || prepares.len() > 0 {
+        let seen = Vec.filled(g.ops.rows.len(), false)
+        for block in g.blocks.rows {
+            for op in block.ops {
+                let oi = blood.Ordinal.index(op)
+                if seen[oi] && copy_ops.contains(op) { return }
+                seen[oi] = true
+            }
+        }
+        if copy_ops.any({ op => !seen[blood.Ordinal.index(op)] }) { return }
+    }
+    if wrapped && (copy_ops.len() != 1 || mode.cyclic[blood.Ordinal.index(mode.rpo.op_block[blood.Ordinal.index(copy_ops[0])])]) { return }
+    for p in prepared {
+        if copied.any({ pair => pair.1.input == p.input })
+            || !copied.any({ pair => pair.0.steps.len() == p.steps.len() + 1 && sg_covers(p, pair.0) }) { return }
+    }
+    for op in copy_ops {
+        if check_reaches_any(g, mode.rpo, op, blood.Ordinal.of(g.ops.rows.len()), prepares) { return }
+    }
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        if !row.sources.any({ s => s.param() is .Some(_) }) { continue }
+        let dest = blood.ParamPath { input: row.into_param, steps: row.into_steps.clone() }
+        let exact = for source in row.sources {
+            if source is blood.OriginSource.CopiedReadOnly { continue }
+            let p = source.param() ?? break false
+            if !copied.contains((dest.clone(), p)) { break false }
+        } else { true }
+        if exact {
+            // A writable entry handle is ordinarily summarized as Storage, since a
+            // reborrow would keep its slot exclusive. The operation proof establishes
+            // that only the existing element handles were copied, even from a mut formal.
+            let held: Vec<blood.OriginSource> = []
+            for source in row.sources {
+                if source is blood.OriginSource.CopiedReadOnly { sg_note_source(mut held, source) }
+                else if source.param() is .Some(p) { sg_note_source(mut held, blood.OriginSource.Held { input: p.input, steps: p.steps.clone() }) }
+            }
+            rows[ri].sources = move held
+            rows[ri].transfer = .CopyHeld
+        }
+    }
+}
+
+/// A body whose only non-local store fills a mut formal with a direct move of a whole formal.
+/// A plain root Storage row otherwise covers the entire argument and destination, even
+/// when its child rows already describe where their loans went.
+priv fn sg_mark_whole_move(g: blood.cfg.Cfg, mode: ModeResult, oracle: CalleeOracle, mut rows: Vec<blood.EscapeRow>) {
+    if !rows.any({ r => r.into_steps.len() == 0 && r.sources.len() == 1 && r.sources[0] is .Storage { .. } }) { return }
+    let store: Option<(u32, blood.cfg.TempId)> = .None
+    for oi in 0..g.ops.rows.len() {
+        match sg_copy_op(g, oracle, oi) {
+            .Local | .LocalValue => ()
+            .FormalFill { input, src } if store is .None => store = .Some((input, src))
+            _ => return
+        }
+    }
+    let (into, src) = store ?? return
+    let si = blood.Ordinal.index(src)
+    let defs = own_temp_defs(g, TempDefMode.Unique)
+    if si >= defs.len() || g.blocks.rows.any({ b => b.params.any({ p => p.temp == src }) }) { return }
+    let id = defs[si] ?? return
+    let blood.cfg.Op.Read { site, .. } = g.op_view(id) else { return }
+    let use_site = g.use_site(site)
+    let place = g.place_view(use_site.place)
+    if use_site.how != blood.cfg.Use.Move || mode.releases[blood.Ordinal.index(site)] != blood.Release.Take || place.steps.len() != 0 { return }
+    let blood.cfg.Root.Local { local } = place.root else { return }
+    let input = blood.Ordinal.index(local)
+    if input >= g.header.param_count.to_u64() || g.locals.rows[input].binder != blood.Binder.Move { return }
+    let source = blood.OriginSource.Storage { input: input.to_u32(), steps: [] }
+    for row in mut rows {
+        if row.into_param == into && row.into_steps.len() == 0 && row.sources.len() == 1 && row.sources[0] == source && !(row.transfer is .StoreBehind) { row.transfer = .MoveWhole }
+    }
+}
+
+/// Recognize wrappers like `buf.view_of` which return the one direct slice they make
+/// and otherwise only read or compute scalars. A general slice result may assemble new
+/// element reborrows, so its root loan must still cover the whole result.
+priv fn sg_mark_direct_slice(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle,
+    mut results: Vec<Vec<blood.ResultOrigin>>,
+) {
+    if results.len() == 0 || !(g.type_node(g.header.ret) is .Some(blood.TyNode.Slice { .. }))
+        || !flow_slice_elem_can_hold(d, g, g.header.ret) { return }
+    let slice: Option<(blood.cfg.OpId, blood.cfg.TempId, blood.cfg.Arg, blood.LoanKind)> = .None
+    for oi in 0..g.ops.rows.len() {
+        let op: blood.cfg.OpId = blood.Ordinal.of(oi)
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Intrinsic { dst, row, args } if row is blood.intrinsics.IntrinsicId.BufSlice | blood.intrinsics.IntrinsicId.BufSliceMut => {
+                if slice is .Some(_) || args.len() == 0 || !(g.type_node(sg_arg_ty(g, args[0])) is .Some(blood.TyNode.Buf { .. })) { return }
+                slice = .Some((op, dst, args[0], if row is blood.intrinsics.IntrinsicId.BufSliceMut { blood.LoanKind.Mut } else { blood.LoanKind.View }))
+            }
+            _ => match sg_copy_op(g, oracle, oi) {
+                .Local | .TempScalar => ()
+                .Call { sig: si, dst } => {
+                    let sig = oracle.summaries[si.to_u64()]
+                    if !plan_is_plain_scalar_ty(g, g.temp_ty(dst)) || sig.escapes.len() != 0 || sig.changes.any({ ps => ps.len() != 0 }) { return }
+                }
+                _ => return
+            }
+        }
+    }
+    let (op, dst, arg, kind) = slice ?? return
+    let defs = own_temp_defs(g, TempDefMode.Unique)
+    if blood.Ordinal.index(dst) >= defs.len() || defs[blood.Ordinal.index(dst)] != .Some(op)
+        || g.blocks.rows.any({ block => block.params.any({ p => p.temp == dst }) }) { return }
+    let returns = false
+    for bi in 0..g.blocks.rows.len() {
+        if bi < mode.rpo.reached.len() && !mode.rpo.reached[bi] { continue }
+        if g.blocks.rows[bi].term is blood.cfg.Term.Return { value } {
+            if value != dst { return }
+            returns = true
+        }
+    }
+    if !returns { return }
+    let p = sg_copy_formal(g, d, oracle, defs, arg, .Destination) ?? return
+    if g.locals.rows[p.input.to_u64()].binder is blood.Binder.Move { return }
+    let source = blood.OriginSource.Storage { input: p.input, steps: p.steps.clone() }
+    let held = blood.OriginSource.Held { input: p.input, steps: p.steps.clone() }
+    for ri in 0..results[0].len() {
+        if results[0][ri].out_steps.len() != 0 || results[0][ri].kind != kind { continue }
+        let covered = false
+        if p.steps.len() > 0 {
+            for s in results[0][ri].sources {
+                if s is .Storage { input, steps } && input == p.input
+                    && steps.len() < p.steps.len() && sg_steps_prefix(steps, p.steps) {
+                    covered = true
+                    break
+                }
+            }
+        }
+        let found: Option<u32> = .None
+        for i in 0..results[0][ri].sources.len() {
+            let s = results[0][ri].sources[i]
+            if s == source || (covered && s == held) {
+                found = .Some(i.to_u32())
+                break
+            }
+        }
+        if found is .Some(idx) { results[0][ri].direct_slice = .Some(idx) }
+    }
+}
+
+/// Sorted by domain then slot, one merged kind per (domain, slot) pair.
+priv fn sorted_slot_bounds(bounds: Vec<blood.SlotBound>) -> Vec<blood.SlotBound> {
+    let out: Vec<blood.SlotBound> = []
+    for b in bounds {
+        let next: Vec<blood.SlotBound> = []
+        let placed = false
+        let bd = blood.SlotBoundKind.domain(b.kind)
+        for o in out {
+            let od = blood.SlotBoundKind.domain(o.kind)
+            if !placed && bd == od && b.slot == o.slot { next.push(blood.SlotBound { slot: o.slot, kind: blood.SlotBoundKind.join(o.kind, b.kind) }); placed = true }
+            else if !placed && (bd < od || (bd == od && b.slot < o.slot)) { next.push(b); next.push(o); placed = true }
+            else { next.push(o) }
+        }
+        if !placed { next.push(b) }
+        out = next
+    }
+    out
+}
+
+/// One linear projection of a solved body onto its 11 `FactsSig` fields. Reads and changes are
+/// flow's; origins are the loans the returned value holds at each reachable `Return`; escapes
+/// are the non-entry loans each `mut` (or moved slice) formal's slots hold at every exit;
+/// `transient` is every `view`/`move` formal neither of whose loans (`l_in` or its
+/// `CopiedStrParam` taint) leaves; totality and determinism fold the reachable ops' summaries,
+/// where any reachable `Term.Interrupt` (and interruptible callee, spliced call, or closure)
+/// sets `may_interrupt` and clears `deterministic`.
+priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mode: ModeResult, flow: FlowResult, oracle: CalleeOracle, slot_bounds: Vec<blood.SlotBound>) -> blood.FactsSig fails { blood.Unsupported } {
+    let pc = g.header.param_count.to_u64()
+    if pc > g.locals.rows.len() { fail sg_malformed(0) }
+    let results: Vec<Vec<blood.ResultOrigin>> = Vec.filled(g.header.fails.len() + 1, Vec.new<blood.ResultOrigin>())
+    let reads: Vec<Vec<blood.ParamPath>> = []
+    let changes: Vec<Vec<blood.ParamPath>> = []
+    for i: u64 in 0..pc {
+        let r: Vec<blood.ParamPath> = if i < flow.param_reads.len() { flow.param_reads[i].clone() } else { [] }
+        sg_canonicalize_paths(mut r, false)
+        reads.push(r)
+        let c: Vec<blood.ParamPath> = if i < flow.param_changes.len() { flow.param_changes[i].clone() } else { [] }
+        sg_canonicalize_paths(mut c, true)
+        changes.push(c)
+    }
+    let total = true
+    let deterministic = true
+    let worker_sync = true
+    let unshared_extern: Option<blood.NominalOrigin> = Option.None
+    let host_reach: u32 = sg_spliced_host_reach(g, env, oracle.slot_sigs, g.ops.rows.len().to_u32(), oracle.target_os_mask)?
+    let may_interrupt: bool = sg_spliced_may_interrupt(g, env, oracle.slot_sigs, g.ops.rows.len().to_u32())?
+    if may_interrupt { deterministic = false }
+    let cl_seen: Vec<u8> = []
+    let cl_memo: Vec<Option<blood.NominalOrigin>> = []
+    let cl_hr_seen: Vec<u8> = []
+    let cl_hr_memo: Vec<u32> = []
+    let cl_mi_seen: Vec<u8> = []
+    let cl_mi_memo: Vec<bool> = []
+    let result: Vec<blood.OriginSource> = []
+    let kept: Vec<bool> = Vec.filled(pc, false)
+    for i: u64 in 0..pc { if i < flow.copy_lost.len() && flow.copy_lost[i] { kept[i] = true } }
+    // The arena this body lends from its caller, if it does: what a loan bumped from it publishes.
+    let arena = sg_arena_slot(env, g.header.needs)
+    let stated = flow_has_result_from(g.header.from)
+    let unique_defs: Option<Vec<Option<blood.cfg.OpId>>> = .None
+    let escapes: Vec<blood.EscapeRow> = []
+    let cur_opt: Option<StateCursor> = Option.None
+    let words: Vec<u64> = []
+    let sources: Vec<blood.OriginSource> = []
+    let spliced_unshared = sg_spliced_unshared(g, env, oracle.slot_sigs, g.ops.rows.len().to_u32())?
+    if spliced_unshared is Option.Some {
+        unshared_extern = unshared_join(unshared_extern, spliced_unshared)
+        deterministic = false
+    }
+    if !sg_spliced_state_plain(g, env, oracle.slot_sigs) { deterministic = false }
+    let param_escapes: Vec<bool> = [i < g.locals.rows.len() && (g.locals.rows[i].binder is .Mut || sg_ty_may_borrow(g, env, domains, g.locals.rows[i].ty) || domains.type_own[blood.Ordinal.index(g.locals.rows[i].ty)].is_scope_frame) for i in 0..pc]
+    for bi: u64 in 0..g.blocks.rows.len() {
+        if bi < mode.rpo.reached.len() && !mode.rpo.reached[bi] { continue }
+        let blk = g.blocks.rows[bi]
+        // A contract's own stop keeps `total` as the `Unreachable` it replaced did; any other trap clears it.
+        if blk.loop_head is Option.Some || (blk.term is blood.cfg.Term.Trap && !blood.cfg.term_is_contract_trap(blk.term)) { total = false }
+        if blk.term is blood.cfg.Term.Interrupt { deterministic = false; may_interrupt = true }
+        for op in blk.ops {
+            let oi = blood.Ordinal.index(op)
+            match g.op(op) {
+                blood.cfg.Op.Pure { traps, .. } => if traps { total = false }
+                blood.cfg.Op.Call { callee, evidence, .. } => {
+                    if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { total = false }
+                    sg_fold(oracle, oi, mut total, mut deterministic, mut worker_sync, mut unshared_extern, mut host_reach, mut may_interrupt)
+                    for ev in evidence {
+                        unshared_extern = unshared_join(unshared_extern, sg_evidence_unshared(g.evidence, env, oracle.slot_sigs, oi.to_u32(), ev, 0)?)
+                    }
+                    host_reach = host_reach | sg_call_evidence_host_reach(g.evidence, env, oracle.slot_sigs, oi.to_u32(), evidence, sg_call_recv_op(env, callee), oracle.target_os_mask)?
+                    if !may_interrupt && sg_call_evidence_may_interrupt(g.evidence, env, oracle.slot_sigs, oi.to_u32(), evidence, sg_call_recv_op(env, callee))? { may_interrupt = true; deterministic = false }
+                }
+                blood.cfg.Op.Closure { closure, .. } => {
+                    if g.closures.rows.len() != 0 {
+                        if cl_seen.len() == 0 {
+                            cl_seen = Vec.filled(g.closures.rows.len(), 0u8)
+                            cl_memo = Vec.filled(g.closures.rows.len(), Option<blood.NominalOrigin>.None)
+                            cl_hr_seen = Vec.filled(g.closures.rows.len(), 0u8)
+                            cl_hr_memo = Vec.filled(g.closures.rows.len(), 0u32)
+                            cl_mi_seen = Vec.filled(g.closures.rows.len(), 0u8)
+                            cl_mi_memo = Vec.filled(g.closures.rows.len(), false)
+                        }
+                        unshared_extern = unshared_join(unshared_extern, sg_closure_unshared(g, env, oracle, closure, mut cl_seen, mut cl_memo, oi.to_u32())?)
+                        host_reach = host_reach | sg_closure_host_reach(g, env, oracle, closure, mut cl_hr_seen, mut cl_hr_memo, oi.to_u32())?
+                        if !may_interrupt && sg_closure_may_interrupt(g, env, oracle, closure, mut cl_mi_seen, mut cl_mi_memo, oi.to_u32())? { may_interrupt = true; deterministic = false }
+                    }
+                }
+                blood.cfg.Op.Intrinsic { .. } => sg_fold(oracle, oi, mut total, mut deterministic, mut worker_sync, mut unshared_extern, mut host_reach, mut may_interrupt)
+                _ => ()
+            }
+        }
+        let exit = match blk.term {
+            blood.cfg.Term.Return { value } => Option.Some { value: (0u64, value) }
+            blood.cfg.Term.Raise { value, row } => Option.Some { value: (blood.Ordinal.index(row), value) }
+            _ => Option<(u64, blood.cfg.TempId)>.None
+        }
+        if mode_is_exit_term(blk.term) {
+            let cur_taken = std.mem.replace<Option<StateCursor>>(mut cur_opt, Option.None)
+            let cur = match move cur_taken {
+                Option.Some { value: c } => c
+                Option.None => flow_cursor(g, domains, flow.slabs, g.entry)
+            }
+            flow_replay_block(g, domains, mode, flow, oracle, blood.Ordinal.of(bi), mut cur)
+            {
+                let sc = cur.origins
+                for slot in sc.touched {
+                    let slot_path = domains.view_slots[blood.Ordinal.index(slot)]
+                    let path = domains.tree.paths[blood.Ordinal.index(slot_path)]
+                    let target_exit: Option<u64> = Option.None
+                    if exit is Option.Some { value: (e, value) } && path.root == (blood.cfg.Root.Temp { temp: value }) {
+                        target_exit = Option.Some { value: e }
+                    }
+                    let target_param: Option<u64> = Option.None
+                    if target_exit is Option.None {
+                        if path.root is blood.cfg.Root.Local { local } {
+                            let i = blood.Ordinal.index(local)
+                            if i >= pc || !param_escapes[i] { continue }
+                            target_param = Option.Some { value: i }
+                        } else { continue }
+                    }
+                    let stride = sc.word_stride.to_u64()
+                    if words.len() != stride {
+                        words = Vec.filled(stride, 0u64)
+                    } else {
+                        for wi in 0..stride { words[wi] = 0u64 }
+                    }
+                    flow_slot_words(sc, slot, mut words)
+                    live_expand(flow.loans, mut words)
+                    sources.clear()
+                    let is_mut = false
+                    if target_exit is Option.Some { value: e } {
+                        // `slot_path` is rooted at `Root.Temp`, so `skip_param` stays `.None` and
+                        // `moved_entry` stays `false`, while `path_has_scope_frame` guards exits.
+                        sg_sources(
+                            g, domains, flow, words, .Some(slot_path), arena,
+                            mut sources, mut kept, mut is_mut,
+                        )
+                        if is_mut {
+                            is_mut = sg_hands_out_mut(
+                                g, env, domains, flow, cur, oracle, slot_path, mut unique_defs,
+                            )
+                        } else if stated && e == 0 {
+                            is_mut = sg_open_behind_mut(
+                                g, env, domains, flow, cur, oracle, slot_path, mut unique_defs,
+                            )
+                        }
+                        sg_note_sources(mut result, sources)
+                        if sources.len() > 0 && e < results.len() {
+                            sg_result_row(mut results[e], path.steps, if is_mut { blood.LoanKind.Mut } else { blood.LoanKind.View }, sources)
+                        }
+                    } else if target_param is Option.Some { value: i } {
+                        sg_sources(
+                            g, domains, flow, words, .Some(slot_path), arena,
+                            mut sources, mut kept, mut is_mut,
+                        )
+                        if is_mut {
+                            is_mut = sg_hands_out_mut(
+                                g, env, domains, flow, cur, oracle, slot_path, mut unique_defs,
+                            )
+                        }
+                        if sources.len() > 0 {
+                            let si = blood.Ordinal.index(slot)
+                            let transfer: blood.EscapeTransfer = if si < flow.behind_slots.len() && flow.behind_slots[si] { .StoreBehind } else { .Borrow }
+                            sg_note_escape(mut escapes, i.to_u32(), path.steps, if is_mut { .Mut } else { .View }, sources, transfer)
+                        }
+                    }
+                }
+            }
+            cur_opt = Option.Some { value: move cur }
+        }
+    }
+    for rows in mut results {
+        for row in mut rows {
+            if row.kind is .Mut { sg_note_open_held(g, env, domains, mut row.sources) }
+        }
+    }
+    for row in mut escapes {
+        if row.kind is .Mut { sg_note_open_held(g, env, domains, mut row.sources) }
+    }
+    let captured: Vec<bool> = Vec.filled(pc, false)
+    for cl in g.closures.rows { for c in cl.captures { if blood.Ordinal.index(c) < pc { captured[blood.Ordinal.index(c)] = true } } }
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Call { callee: blood.Callee.Local { local }, .. } if local.to_u64() < pc => { captured[local.to_u64()] = true }
+            blood.cfg.Op.Closure { captures, .. } => for ui in captures {
+                if g.place(g.use_site(ui).place).root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) < pc { captured[blood.Ordinal.index(local)] = true }
+            }
+            _ => ()
+        }
+    }
+    let transient: Vec<u32> = []
+    let lent_only: Vec<u32> = []
+    for i: u64 in 0..pc {
+        let binder = g.locals.rows[i].binder
+        if binder is blood.Binder.Mut || captured[i] || kept[i] { continue }
+        lent_only.push(i.to_u32())
+        if sg_sources_name(result, i) || sg_escapes_name(escapes, i) { continue }
+        transient.push(i.to_u32())
+    }
+    sg_forward_element_copies(g, domains, mode, oracle, mut escapes)
+    sg_mark_whole_move(g, mode, oracle, mut escapes)
+    sg_mark_direct_slice(g, domains, mode, oracle, mut results)
+    let origins: Vec<Vec<Vec<blood.ParamPath>>> = Vec.filled(results.len(), Vec.new<Vec<blood.ParamPath>>())
+    for e: u64 in 0..results.len() {
+        for row in results[e] {
+            let paths: Vec<blood.ParamPath> = []
+            for source in row.sources { if source.param() is Option.Some { value: p } { sg_note(mut paths, p) } }
+            origins[e].push(paths)
+        }
+    }
+    let out = blood.FactsSig { hash: blood.zero_hash(), reads, changes, origins, total, deterministic, worker_sync, transient, lent_only, slot_bounds: sorted_slot_bounds(slot_bounds), result_origins: results, escapes, unshared_extern, host_reach, may_interrupt }
+    out.hash = sig_hash(out)
+    out
+}
+
+priv fn sg_fold(oracle: CalleeOracle, oi: u64, mut total: bool, mut deterministic: bool, mut worker_sync: bool, mut unshared_extern: Option<blood.NominalOrigin>, mut host_reach: u32, mut may_interrupt: bool) {
+    let si = oracle_sig_idx(oracle, oi)
+    if si != std.u32.MAX {
+        let s = oracle.summaries[si.to_u64()]
+        {
+            if !s.total { total = false }
+            if !s.deterministic { deterministic = false }
+            if !s.worker_sync { worker_sync = false }
+            unshared_extern = unshared_join(unshared_extern, s.unshared_extern)
+            host_reach = host_reach | s.host_reach
+            if s.may_interrupt { may_interrupt = true; deterministic = false }
+            return
+        }
+    }
+    total = false; deterministic = false; worker_sync = false
+}
+
+priv fn sg_result_row(mut rows: Vec<blood.ResultOrigin>, steps: Vec<blood.PathStep>, kind: blood.LoanKind, sources: Vec<blood.OriginSource>) {
+    for i: u64 in 0..rows.len() {
+        if rows[i].out_steps == steps {
+            sg_note_sources(mut rows[i].sources, sources)
+            rows[i].kind = sg_join_kind(rows[i].kind, kind)
+            return
+        }
+    }
+    rows.push(blood.ResultOrigin { out_steps: steps.clone(), kind, sources: sources.clone() })
+}

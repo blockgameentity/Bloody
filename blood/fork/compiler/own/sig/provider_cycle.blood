@@ -1,0 +1,865 @@
+/// Recursive delegating `provide` cycle detection over service-evidence flow in `Phase.Access`.
+///
+/// Blood specializes every function and layer with evidence-bearing `needs` on its concrete
+/// `Evidence` tree without collapsing `Evidence.Impl`. A directed graph over `(member, op, need)`
+/// gives pass-through `Evidence.Bound` arguments weight 0 and `Evidence.Impl` arguments wrapping a
+/// caller-supplied `Evidence.Bound` weight 1; any cycle containing a weight-1 edge grows evidence
+/// depth without bound during instantiation.
+///
+/// Scope boundary (no `FactsSig` wire-format change): only direct calls (`SelfRef`, `Slot`, mapped
+/// `Member`) and direct `Callee.Op` dispatches on a single-service layer's `Evidence.Impl`
+/// (including `.Inherited` service default methods and `.Forward` routes through single-service
+/// layers, including external forwarders) are modeled.
+/// Higher-order re-entry through any `Callee.Op` on an `Evidence.Bound` receiver (whether in an
+/// external non-`@inline` helper or another op of the same layer), multi-service layers, and
+/// trait-bound dispatch are intentionally left unmodeled here: avoiding false positives requires
+/// pushdown constructor tracking and, across helpers, per-need called-op summaries in `FactsSig`.
+namespace blood.own
+
+@derive(Copy)
+priv enum ProviderLayerRoute {
+    Written(u32)
+    Forward(u32)
+    Inherited(u32)
+    Other
+}
+
+/// How a recursion-group member receives service evidence at a call site.
+priv enum ProviderFlowKind {
+    Fn
+    /// Single-service layer: maps each declared service op ordinal to its route.
+    Layer { routes: Vec<ProviderLayerRoute> }
+    /// Non-foreign service owning `default_count` default-method bodies (1 `Self` need each).
+    Service { default_count: u64 }
+}
+
+/// Generic and trait-bound counts used to locate service-need entries in `Evidence.Bound` and
+/// `Op.Call.evidence`. `SelfNeeds` serves isolated callers whose own `Sig` row is absent.
+@derive(Copy)
+priv enum ProviderFlowArity {
+    Known { generics: u64, bounds: u64 }
+    SelfNeeds { needs: u64 }
+}
+
+/// How `Callee.Member { index }` maps to a `ProviderFlowGraph` member position.
+@derive(Copy)
+priv enum MemberIndexMap {
+    /// `Callee.Member` ordinals are not aligned with graph positions; skip them.
+    Unmapped
+    /// `Callee.Member { index }` directly addresses graph position `index`.
+    Identity
+    /// `Callee.Member { index }` looks up `member_to_scc[index]`.
+    Table
+}
+
+/// Signature-derived evidence layout for one member of a recursive `provide` cycle check.
+pub struct ProviderFlowShape {
+    priv kind: ProviderFlowKind
+    priv arity: ProviderFlowArity
+}
+
+/// Build a member's evidence-flow shape from its signature, or `None` when it cannot carry
+/// tracked evidence-bearing service needs in the cycle graph.
+pub fn ProviderFlowShape.from_sig(sig: blood.Sig) -> Option<ProviderFlowShape> {
+    let generics = sig.generics.len()
+    let bounds: u64 = 0
+    for g in sig.generics { bounds += g.bounds.len() }
+    let arity = ProviderFlowArity.Known { generics, bounds }
+    match sig.node {
+        .Fn { needs, .. } => {
+            if needs.len() == 0 { return .None }
+            .Some(ProviderFlowShape { kind: .Fn, arity })
+        }
+        .Layer { services, needs, routes, .. } => {
+            if needs.len() == 0 || services.len() != 1 { return .None }
+            let mapped: Vec<ProviderLayerRoute> = Vec.with_capacity(routes.len())
+            for route in routes {
+                let entry: ProviderLayerRoute = match route {
+                    .Written { body, .. } => .Written(body.raw)
+                    .Forward { need } => .Forward(need)
+                    .Inherited { body, .. } => .Inherited(body.raw)
+                    .Required => .Other
+                }
+                mapped.push(entry)
+            }
+            .Some(ProviderFlowShape { kind: .Layer { routes: mapped }, arity })
+        }
+        .Service { foreign, defaults, .. } => {
+            if foreign || defaults.len() == 0 { return .None }
+            .Some(ProviderFlowShape {
+                kind: .Service { default_count: defaults.len() },
+                arity,
+            })
+        }
+        .Struct | .Enum | .Const | .Test | .Trait | .Impl | .Refined | .Bundle => .None
+    }
+}
+
+/// Build a forwarding-only shape for an external single-service layer so `.Forward` hops unwrap
+/// through it without recording edges into its own written ops.
+pub fn ProviderFlowShape.forward_only(sig: blood.Sig) -> Option<ProviderFlowShape> {
+    let .Layer { services, needs, routes, .. } = sig.node else { return .None }
+    if needs.len() == 0 || services.len() != 1 { return .None }
+    let has_forward = for route in routes {
+        if route is .Forward { break true }
+    } else { false }
+    if !has_forward { return .None }
+    let mapped: Vec<ProviderLayerRoute> = Vec.with_capacity(routes.len())
+    for route in routes {
+        let entry: ProviderLayerRoute = match route {
+            .Forward { need } => .Forward(need)
+            .Written | .Inherited | .Required => .Other
+        }
+        mapped.push(entry)
+    }
+    let arity = ProviderFlowArity.Known { generics: sig.generics.len(), bounds: 0 }
+    .Some(ProviderFlowShape { kind: .Layer { routes: mapped }, arity })
+}
+
+priv struct ProviderWrapEdge {
+    priv src: u64
+    priv dst: u64
+    priv member: u64
+    priv site: blood.Site
+    priv layer: blood.SlotPath
+}
+
+@derive(Copy)
+priv struct WrappedBound {
+    priv need: u32
+    priv dist: u64
+    priv parent: u64
+}
+
+@derive(Copy)
+priv struct EvidenceFrame {
+    priv node: u64
+    priv next_child: u64
+    priv hit_cycle: bool
+}
+
+/// Reusable per-evidence-table iterative DFS scratch and memo mapping each acyclic `Evidence.Impl`
+/// row index to the caller-supplied `Bound` needs it wraps, keeping the shortest-path innermost
+/// delegating layer (breaking ties by earlier child order).
+priv struct EvidenceWalkScratch {
+    priv generics: Option<u64> = .None
+    priv cache: Map<u64, Vec<WrappedBound>> = Map.new()
+    priv cycle_done: Map<u64, Vec<WrappedBound>> = Map.new()
+    priv visiting: Set<u64> = Set.new()
+    priv seen_needs: Set<u32> = Set.new()
+    priv merge_buf: Vec<WrappedBound> = []
+    priv stack: Vec<EvidenceFrame> = []
+}
+
+/// Directed flow graph over `(member, op, need)` service-evidence parameters.
+pub struct ProviderFlowGraph {
+    priv shapes: Vec<Option<ProviderFlowShape>>
+    priv node_ids: Map<(u64, u64), u64> = Map.new()
+    priv adj: Vec<Vec<u64>> = []
+    priv wraps: Vec<ProviderWrapEdge> = []
+}
+
+/// Create an empty flow graph for `shapes` indexed by recursion-group member position.
+pub fn ProviderFlowGraph.new(move shapes: Vec<Option<ProviderFlowShape>>) -> ProviderFlowGraph {
+    ProviderFlowGraph { shapes }
+}
+
+/// Register an external forwarding-only layer shape (never recorded as a caller) and return its
+/// index for `slot_to_member` / `deep_slots`.
+pub fn ProviderFlowGraph.push_forward_layer(
+    mut g: ProviderFlowGraph,
+    move shape: ProviderFlowShape,
+) -> Option<u32> {
+    let idx = g.shapes.len()
+    if idx > std.u32.MAX_U64 { return .None }
+    g.shapes.push(.Some(move shape))
+    .Some(idx.to_u32())
+}
+
+priv fn ProviderFlowGraph.intern(
+    mut g: ProviderFlowGraph,
+    member: u64,
+    op: u32,
+    need: u32,
+) -> u64 {
+    let key = (member, (op.to_u64() << 32) | need.to_u64())
+    if g.node_ids.get_cloned(key) is .Some(id) { return id }
+    let id = g.adj.len()
+    g.node_ids.insert(key, id)
+    g.adj.push([])
+    id
+}
+
+priv fn ProviderFlowGraph.push_edge(
+    mut g: ProviderFlowGraph,
+    src_member: u64,
+    src_op: u32,
+    src_need: u32,
+    dst_member: u64,
+    dst_op: u32,
+    dst_need: u32,
+    move wrap: Option<(blood.Site, blood.SlotPath)>,
+) {
+    let u = g.intern(src_member, src_op, src_need)
+    let v = g.intern(dst_member, dst_op, dst_need)
+    // Tarjan ignores parallel edges, so append in O(1) without scanning `g.adj[u]`.
+    g.adj[u].push(v)
+    match move wrap {
+        .Some((site, layer)) => {
+            g.wraps.push(ProviderWrapEdge { src: u, dst: v, member: src_member, site, layer })
+        }
+        .None => ()
+    }
+}
+
+/// Stably merge `sub` (sorted by non-decreasing `dist`, distinct `need`s, shifted by `offset`)
+/// into `found` in `O(|found| + |sub|)`, keeping the shortest distance and breaking equal-distance
+/// ties in favor of `found` (earlier child order, matching BFS on DAGs).
+priv fn merge_sorted_bounds(
+    mut found: Vec<WrappedBound>,
+    sub: [WrappedBound],
+    offset: u64,
+    mut seen_needs: Set<u32>,
+    mut merge_buf: Vec<WrappedBound>,
+) {
+    if sub.len() == 0 { return }
+    if found.len() == 0 {
+        for h in sub {
+            found.push(WrappedBound { need: h.need, dist: h.dist + offset, parent: h.parent })
+        }
+        return
+    }
+    seen_needs.clear()
+    merge_buf.clear()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < found.len() && j < sub.len() {
+        let right_dist = sub[j].dist + offset
+        let cand = if found[i].dist <= right_dist {
+            let left = found[i]
+            i += 1
+            left
+        } else {
+            let right = WrappedBound { need: sub[j].need, dist: right_dist, parent: sub[j].parent }
+            j += 1
+            right
+        }
+        if seen_needs.insert(cand.need) { merge_buf.push(cand) }
+    }
+    while i < found.len() {
+        let left = found[i]
+        i += 1
+        if seen_needs.insert(left.need) { merge_buf.push(left) }
+    }
+    while j < sub.len() {
+        let h = sub[j]
+        j += 1
+        if seen_needs.insert(h.need) {
+            merge_buf.push(WrappedBound { need: h.need, dist: h.dist + offset, parent: h.parent })
+        }
+    }
+    found.clear()
+    found.append_copy(merge_buf)
+}
+
+priv fn collect_wrapped_bounds(
+    ev_table: Vec<blood.Evidence>,
+    root_idx: u64,
+    src_generics: u64,
+    mut scratch: EvidenceWalkScratch,
+) {
+    if root_idx >= ev_table.len() { return }
+    // `.SelfNeeds` derives `src_generics` per call site; invalidate if a synthetic CFG varies it.
+    if !(scratch.generics is .Some(prev) && prev == src_generics) {
+        scratch.cache.clear()
+        scratch.generics = .Some(src_generics)
+    }
+    if scratch.cache.contains(root_idx) || !(ev_table[root_idx] is .Impl) { return }
+    // Iterative post-order DFS memoizes every acyclic `.Impl` node once across all roots and
+    // closures sharing `ev_table`. Nodes reaching an active `visiting` ancestor on a malformed
+    // cycle stay in per-call `cycle_done` so incomplete results never poison `cache`.
+    if scratch.cycle_done.len() != 0 { scratch.cycle_done.clear() }
+    scratch.visiting.clear()
+    scratch.stack.clear()
+    let seen_needs = std.mem.replace<Set<u32>>(mut scratch.seen_needs, Set.new())
+    let merge_buf = std.mem.replace<Vec<WrappedBound>>(mut scratch.merge_buf, [])
+    let _ = scratch.visiting.insert(root_idx)
+    scratch.stack.push(EvidenceFrame { node: root_idx, next_child: 0, hit_cycle: false })
+    while scratch.stack.len() != 0 {
+        let top = scratch.stack.len() - 1
+        let frame = scratch.stack[top]
+        let .Impl { inner, .. } = ev_table[frame.node] else {
+            let _ = scratch.stack.pop() ?? break
+            let _ = scratch.visiting.remove(frame.node)
+            continue
+        }
+        if frame.next_child < inner.len() {
+            scratch.stack[top].next_child = frame.next_child + 1
+            let ci = blood.Ordinal.index(inner[frame.next_child])
+            if ci >= ev_table.len() || !(ev_table[ci] is .Impl) { continue }
+            if scratch.cache.contains(ci) { continue }
+            if scratch.visiting.contains(ci) || scratch.cycle_done.contains(ci) {
+                scratch.stack[top].hit_cycle = true
+                continue
+            }
+            let _ = scratch.visiting.insert(ci)
+            scratch.stack.push(EvidenceFrame { node: ci, next_child: 0, hit_cycle: false })
+            continue
+        }
+        let _ = scratch.stack.pop() ?? break
+        let _ = scratch.visiting.remove(frame.node)
+        let found: Vec<WrappedBound> = []
+        let hit_cycle = frame.hit_cycle
+        for child in inner {
+            let ci = blood.Ordinal.index(child)
+            if ci >= ev_table.len() { continue }
+            match ev_table[ci] {
+                .Bound { param, bound } => {
+                    if bound == 0 && param.to_u64() >= src_generics {
+                        let need = (param.to_u64() - src_generics).to_u32()
+                        let one: [WrappedBound; 1] = [
+                            WrappedBound { need, dist: 1, parent: frame.node },
+                        ]
+                        merge_sorted_bounds(mut found, one, 0, mut seen_needs, mut merge_buf)
+                    }
+                }
+                .Impl => {
+                    if scratch.cache.get_view(ci) is .Some(sub) {
+                        merge_sorted_bounds(
+                            mut found, sub.view_of(), 1, mut seen_needs, mut merge_buf,
+                        )
+                    } else if scratch.cycle_done.get_view(ci) is .Some(sub) {
+                        hit_cycle = true
+                        merge_sorted_bounds(
+                            mut found, sub.view_of(), 1, mut seen_needs, mut merge_buf,
+                        )
+                    } else {
+                        hit_cycle = true
+                    }
+                }
+            }
+        }
+        if hit_cycle {
+            scratch.cycle_done.insert(frame.node, move found)
+            if scratch.stack.len() != 0 {
+                let parent_top = scratch.stack.len() - 1
+                scratch.stack[parent_top].hit_cycle = true
+            }
+        } else {
+            scratch.cache.insert(frame.node, move found)
+        }
+    }
+    scratch.seen_needs = move seen_needs
+    scratch.merge_buf = move merge_buf
+}
+
+priv fn ProviderFlowGraph.push_wrapped_edges(
+    mut g: ProviderFlowGraph,
+    src_member: u64,
+    src_op: u32,
+    dst_member: u64,
+    dst_op: u32,
+    dst_need: u32,
+    ev_table: Vec<blood.Evidence>,
+    hits: [WrappedBound],
+    site: blood.Site,
+) {
+    for h in hits {
+        let .Impl { slot, .. } = ev_table[h.parent] else { continue }
+        g.push_edge(
+            src_member, src_op, h.need, dst_member, dst_op, dst_need,
+            .Some((site, slot.clone())),
+        )
+    }
+}
+
+priv fn ProviderFlowGraph.record_evidence(
+    mut g: ProviderFlowGraph,
+    src_member: u64,
+    src_op: u32,
+    src_generics: u64,
+    dst_member: u64,
+    dst_op: u32,
+    dst_need: u32,
+    ev_table: Vec<blood.Evidence>,
+    ev_id: blood.EvidenceId,
+    site: blood.Site,
+    mut scratch: EvidenceWalkScratch,
+) {
+    let root_idx = blood.Ordinal.index(ev_id)
+    if root_idx >= ev_table.len() { return }
+    match ev_table[root_idx] {
+        .Bound { param, bound } => {
+            if bound == 0 && param.to_u64() >= src_generics {
+                let src_need = (param.to_u64() - src_generics).to_u32()
+                g.push_edge(src_member, src_op, src_need, dst_member, dst_op, dst_need, .None)
+            }
+        }
+        .Impl { inner, .. } => {
+            if inner.len() == 0 { return }
+            collect_wrapped_bounds(ev_table, root_idx, src_generics, mut scratch)
+            if scratch.cache.get_view(root_idx) is .Some(hits) {
+                g.push_wrapped_edges(
+                    src_member, src_op, dst_member, dst_op, dst_need,
+                    ev_table, hits.view_of(), site,
+                )
+            } else if scratch.cycle_done.get_view(root_idx) is .Some(hits) {
+                g.push_wrapped_edges(
+                    src_member, src_op, dst_member, dst_op, dst_need,
+                    ev_table, hits.view_of(), site,
+                )
+            }
+        }
+    }
+}
+
+priv fn ProviderFlowGraph.fn_target_arity(
+    g: ProviderFlowGraph,
+    target: u64,
+) -> Option<ProviderFlowArity> {
+    if target >= g.shapes.len() { return .None }
+    let .Some(shape) = g.shapes[target] else { return .None }
+    if shape.kind is .Fn { .Some(shape.arity) } else { .None }
+}
+
+priv fn ProviderFlowGraph.layer_route(
+    g: ProviderFlowGraph,
+    target: u64,
+    op: u32,
+) -> Option<(ProviderLayerRoute, u64)> {
+    if target >= g.shapes.len() { return .None }
+    let .Some(shape) = g.shapes[target] else { return .None }
+    let .Layer { routes } = shape.kind else { return .None }
+    let .Known { bounds, .. } = shape.arity else { return .None }
+    let idx = op.to_u64()
+    if idx >= routes.len() { return .None }
+    .Some((routes[idx], bounds))
+}
+
+priv fn ProviderFlowGraph.has_service_default(
+    g: ProviderFlowGraph,
+    target: u64,
+    body_idx: u32,
+) -> bool {
+    if target >= g.shapes.len() { return false }
+    let .Some(shape) = g.shapes[target] else { return false }
+    shape.kind is .Service { default_count } && body_idx.to_u64() < default_count
+}
+
+priv fn resolve_layer_member(
+    slot: blood.SlotPath,
+    slot_to_member: [Option<u32>],
+    deep_slots: Map<Vec<u16>, u32>,
+) -> Option<u64> {
+    if slot.slots.len() == 1 {
+        let k = slot.slots[0].to_u64()
+        if k < slot_to_member.len() && slot_to_member[k] is .Some(m) {
+            return .Some(m.to_u64())
+        }
+        return .None
+    }
+    if slot.slots.len() > 1 && deep_slots.len() != 0 {
+        if deep_slots.get_cloned(slot.slots) is .Some(m) { return .Some(m.to_u64()) }
+    }
+    .None
+}
+
+priv fn ProviderFlowGraph.record_layer_op(
+    mut g: ProviderFlowGraph,
+    member: u64,
+    op: u32,
+    src_gen: u64,
+    service_slot: u16,
+    callee_op: u32,
+    ev_table: Vec<blood.Evidence>,
+    recv: blood.EvidenceId,
+    site: blood.Site,
+    slot_to_member: [Option<u32>],
+    deep_slots: Map<Vec<u16>, u32>,
+    mut scratch: EvidenceWalkScratch,
+) {
+    let cur = blood.Ordinal.index(recv)
+    // Follow `.Forward` routes on strictly decreasing evidence indices (matching `layer_call`).
+    while cur < ev_table.len() {
+        let .Impl { slot, inner, .. } = ev_table[cur] else { return }
+        let .Some(tm) = resolve_layer_member(slot, slot_to_member, deep_slots) else { return }
+        let .Some((route, dst_bounds)) = g.layer_route(tm, callee_op) else { return }
+        match route {
+            .Written(body_idx) => {
+                for j in dst_bounds..inner.len() {
+                    let need = j - dst_bounds
+                    if need > std.u32.MAX_U64 { return }
+                    g.record_evidence(
+                        member, op, src_gen, tm, body_idx, need.to_u32(),
+                        ev_table, inner[j], site, mut scratch,
+                    )
+                }
+                return
+            }
+            .Inherited(body_idx) => {
+                let sk = service_slot.to_u64()
+                if sk >= slot_to_member.len() { return }
+                let .Some(sm) = slot_to_member[sk] else { return }
+                let svc_member = sm.to_u64()
+                if !g.has_service_default(svc_member, body_idx) { return }
+                // Service default methods take the selected layer's own `Evidence.Impl` as need 0.
+                g.record_evidence(
+                    member, op, src_gen, svc_member, body_idx, 0,
+                    ev_table, blood.Ordinal.of(cur), site, mut scratch,
+                )
+                return
+            }
+            .Forward(need) => {
+                let ni = need.to_u64()
+                if ni >= inner.len() { return }
+                let next = blood.Ordinal.index(inner[ni])
+                if next >= cur { return }
+                cur = next
+            }
+            .Other => return
+        }
+    }
+}
+
+priv fn ProviderFlowGraph.record_body(
+    mut g: ProviderFlowGraph,
+    member: u64,
+    op: u32,
+    own_arity: ProviderFlowArity,
+    body: blood.cfg.Cfg,
+    closure_count: u64,
+    slot_to_member: [Option<u32>],
+    deep_slots: Map<Vec<u16>, u32>,
+    member_map: MemberIndexMap,
+    member_to_scc: [Option<u32>],
+    mut seen_closures: Vec<bool>,
+    mut closure_queue: Vec<u64>,
+    mut scratch: EvidenceWalkScratch,
+) {
+    // `inst_cfg` and `plan_unit` specialize every stored block without dead-block pruning.
+    for blk in body.blocks.rows {
+        for op_id in blk.ops {
+            let oi = blood.Ordinal.index(op_id)
+            if oi >= body.ops.rows.len() { continue }
+            match body.ops.rows[oi] {
+                .Call { callee, type_args, evidence, .. } => {
+                    if evidence.len() == 0 { continue }
+                    if callee is .Op { slot: service_slot, op: callee_op } {
+                        let .Known { generics: src_gen, .. } = own_arity else { continue }
+                        g.record_layer_op(
+                            member, op, src_gen, service_slot, callee_op, body.evidence,
+                            evidence[0], body.op_site(op_id), slot_to_member, deep_slots,
+                            mut scratch,
+                        )
+                        continue
+                    }
+                    let target: Option<u64> = match callee {
+                        .SelfRef => .Some(member)
+                        .Member { index } => {
+                            let ix = index.to_u64()
+                            match member_map {
+                                .Unmapped => .None
+                                .Identity => .Some(ix)
+                                .Table => if ix < member_to_scc.len()
+                                    && member_to_scc[ix] is .Some(m)
+                                {
+                                    .Some(m.to_u64())
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                        .Slot { slot } => {
+                            let k = slot.to_u64()
+                            if k < slot_to_member.len() && slot_to_member[k] is .Some(m) {
+                                .Some(m.to_u64())
+                            } else {
+                                .None
+                            }
+                        }
+                        .Op | .Local => .None
+                    }
+                    let .Some(tm) = target else { continue }
+                    let .Some(dst_arity) = g.fn_target_arity(tm) else { continue }
+                    // `SelfNeeds` only exists for isolated callers without a `Sig` row, where
+                    // `type_args.len()` gives the generic count on a self-call alone.
+                    let pair: Option<(u64, u64)> = match (own_arity, dst_arity) {
+                        (.Known { generics, .. }, .Known { bounds, .. }) =>
+                            .Some((generics, bounds))
+                        (.SelfNeeds { needs }, .SelfNeeds) =>
+                            if tm == member && evidence.len() >= needs {
+                                .Some((type_args.len(), evidence.len() - needs))
+                            } else {
+                                .None
+                            }
+                        (.Known, .SelfNeeds) | (.SelfNeeds, .Known) => .None
+                    }
+                    let .Some((src_gen, dst_bounds)) = pair else { continue }
+                    let site = body.op_site(op_id)
+                    for j in dst_bounds..evidence.len() {
+                        let need = j - dst_bounds
+                        if need > std.u32.MAX_U64 { break }
+                        g.record_evidence(
+                            member, op, src_gen, tm, 0, need.to_u32(),
+                            body.evidence, evidence[j], site, mut scratch,
+                        )
+                    }
+                }
+                .Closure { closure, .. } => {
+                    let ci = blood.Ordinal.index(closure)
+                    if ci < closure_count {
+                        if seen_closures.len() == 0 {
+                            seen_closures = Vec.filled(closure_count, false)
+                        }
+                        if !seen_closures[ci] {
+                            seen_closures[ci] = true
+                            closure_queue.push(ci)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn ProviderFlowGraph.record_cfg_mapped(
+    mut g: ProviderFlowGraph,
+    member: u64,
+    op: u32,
+    root: blood.cfg.Cfg,
+    slot_to_member: [Option<u32>],
+    deep_slots: Map<Vec<u16>, u32>,
+    member_map: MemberIndexMap,
+    member_to_scc: [Option<u32>],
+) {
+    if member >= g.shapes.len() { return }
+    let .Some(shape) = g.shapes[member] else { return }
+    let own_arity = shape.arity
+    let closure_count = root.closures.rows.len()
+    let seen_closures: Vec<bool> = []
+    let closure_queue: Vec<u64> = []
+    let scratch = EvidenceWalkScratch {}
+    let local_scratch = EvidenceWalkScratch {}
+    g.record_body(
+        member, op, own_arity, root, closure_count, slot_to_member, deep_slots,
+        member_map, member_to_scc, mut seen_closures, mut closure_queue, mut scratch,
+    )
+    let head: u64 = 0
+    while head < closure_queue.len() {
+        let ci = closure_queue[head]
+        head += 1
+        // Closures inherit a verbatim clone of `root.evidence` via `cfg_share_closure_tables`;
+        // isolate synthetic closures whose table differs so cached indices never alias.
+        if root.closures.rows[ci].body.evidence == root.evidence {
+            g.record_body(
+                member, op, own_arity, root.closures.rows[ci].body, closure_count,
+                slot_to_member, deep_slots, member_map, member_to_scc,
+                mut seen_closures, mut closure_queue, mut scratch,
+            )
+        } else {
+            local_scratch.cache.clear()
+            g.record_body(
+                member, op, own_arity, root.closures.rows[ci].body, closure_count,
+                slot_to_member, deep_slots, member_map, member_to_scc,
+                mut seen_closures, mut closure_queue, mut local_scratch,
+            )
+        }
+    }
+}
+
+/// Record service-evidence flow edges from `root` (and closures referenced by its blocks) for
+/// `(member, op)`. `slot_to_member` maps single-hop slots (including `member`'s own slot, when
+/// present) and `deep_slots` maps resolved multi-hop bundle `SlotPath`s to indices in `shapes`.
+pub fn ProviderFlowGraph.record_cfg(
+    mut g: ProviderFlowGraph,
+    member: u64,
+    op: u32,
+    root: blood.cfg.Cfg,
+    slot_to_member: [Option<u32>],
+    deep_slots: Map<Vec<u16>, u32>,
+) {
+    let empty: Vec<Option<u32>> = []
+    g.record_cfg_mapped(member, op, root, slot_to_member, deep_slots, .Unmapped, empty.view_of())
+}
+
+priv fn provider_cycle_diag(site: blood.Site, layer: blood.SlotPath) -> blood.Diag {
+    let text = "recursive `provide` wraps a caller-supplied service in a delegating layer, "
+    text.push("growing the layer stack without bound; pass the state as a parameter or ")
+    text.push("provide a non-delegating base layer")
+    let args: Vec<blood.DiagArg> = if layer.slots.len() != 0 {
+        [.Def { slot: layer.clone() }, .Word { text }]
+    } else {
+        [.Word { text }]
+    }
+    blood.Diag { code: .ProviderCycle, site, args }
+}
+
+/// Return one `(member, diagnostic)` per distinct cyclic SCC containing a wrapping edge, in
+/// wrapping-edge insertion order and deduplicated by `member`, recording an SCC only once a
+/// member is accepted.
+pub fn ProviderFlowGraph.find_cycles(g: ProviderFlowGraph) -> Vec<(u64, blood.Diag)> {
+    if g.wraps.len() == 0 { return [] }
+    if g.wraps.len() == 1 && g.wraps[0].src == g.wraps[0].dst {
+        let diag = provider_cycle_diag(g.wraps[0].site, g.wraps[0].layer)
+        return [(g.wraps[0].member, diag)]
+    }
+    // A weight-1 edge (u -> v) lies on a positive-weight cycle iff u and v share an SCC.
+    let n = g.adj.len()
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1)
+    let edge_targets: Vec<u64> = []
+    for i in 0..n {
+        edge_start.push(edge_targets.len())
+        edge_targets.append_copy(g.adj[i])
+    }
+    edge_start.push(edge_targets.len())
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let seen_comps: Set<u64> = Set.new()
+    let seen_members: Set<u64> = Set.new()
+    let out: Vec<(u64, blood.Diag)> = []
+    for w in g.wraps {
+        let comp = sccs.comp[w.src]
+        if w.src == w.dst || comp == sccs.comp[w.dst] {
+            if seen_comps.contains(comp) || !seen_members.insert(w.member) { continue }
+            let _ = seen_comps.insert(comp)
+            out.push((w.member, provider_cycle_diag(w.site, w.layer)))
+        }
+    }
+    out
+}
+
+priv fn has_wrapping_evidence(ev_table: Vec<blood.Evidence>) -> bool {
+    for e in ev_table {
+        if e is .Impl { inner, .. } && inner.len() != 0 { return true }
+    }
+    false
+}
+
+priv fn cfg_has_wrapping_evidence(g: blood.cfg.Cfg) -> bool {
+    if has_wrapping_evidence(g.evidence) { return true }
+    for cl in g.closures.rows {
+        if has_wrapping_evidence(cl.body.evidence) { return true }
+    }
+    false
+}
+
+priv fn collect_env_deep_slots(
+    ev_table: Vec<blood.Evidence>,
+    env: blood.Sigs,
+    slot_to_member: [Option<u32>],
+    mut out: Map<Vec<u16>, u32>,
+) {
+    for e in ev_table {
+        let .Impl { slot, .. } = e else { continue }
+        if slot.slots.len() <= 1 || out.contains(slot.slots) { continue }
+        let .Some(si) = impl_evidence_slot(env, slot) else { continue }
+        if si < slot_to_member.len() && slot_to_member[si] is .Some(m) {
+            out.insert(slot.slots.clone(), m)
+        }
+    }
+}
+
+/// Detect a recursive delegating `provide` cycle across one function SCC before solving loans.
+priv fn check_scc_provider_cycle(
+    members: [SccMemberInput],
+    cfgs: [blood.cfg.Cfg],
+) -> Option<(u64, blood.Diag)> {
+    let n = members.len()
+    if n == 0 || cfgs.len() != n { return .None }
+    let any_wrap = for i in 0..n {
+        if cfgs[i].header.needs.len() != 0 && cfg_has_wrapping_evidence(cfgs[i]) { break true }
+    } else { false }
+    if !any_wrap { return .None }
+    let shapes: Vec<Option<ProviderFlowShape>> = Vec.with_capacity(n)
+    let any_shape = false
+    for i in 0..n {
+        let shape: Option<ProviderFlowShape> =
+            if cx_owner_row(cfgs[i], members[i].self_row, members[i].env) is .Some(row)
+                && row.to_u64() < members[i].env.sig_count()
+            {
+                // Layer and service ops are checked with real per-op ordinals elsewhere;
+                // this function-SCC pass records every member at op 0.
+                let sig = members[i].env.sig_view(row.to_u64())
+                if sig.node is .Fn { ProviderFlowShape.from_sig(sig) } else { .None }
+            } else if cfgs[i].header.needs.len() != 0
+                && cx_blood_needs_from(members[i].env, std.u32.MAX, cfgs[i].header.needs)
+                    is .Some(needs)
+                && needs != 0
+            {
+                .Some(ProviderFlowShape { kind: .Fn, arity: .SelfNeeds { needs } })
+            } else {
+                .None
+            }
+        if shape is .Some { any_shape = true }
+        shapes.push(move shape)
+    }
+    if !any_shape { return .None }
+    let graph = ProviderFlowGraph.new(move shapes)
+    let no_deep: Map<Vec<u16>, u32> = Map.new()
+    for i in 0..n {
+        let ns = sg_slot_count(members[i], i, n)
+        let slots: Vec<Option<u32>> = Vec.with_capacity(ns)
+        for k in 0..ns {
+            let mapped: Option<u32> = match sg_slot_member_at(members[i], k, i, n) {
+                .Some(m) => .Some(m.to_u32())
+                .None => .None
+            }
+            slots.push(mapped)
+        }
+        let map_kind: MemberIndexMap = if members[i].member_to_scc.len() == 0 {
+            .Identity
+        } else {
+            .Table
+        }
+        graph.record_cfg_mapped(
+            i, 0, cfgs[i], slots.view_of(), no_deep,
+            map_kind, members[i].member_to_scc.view_of(),
+        )
+    }
+    let cycles = graph.find_cycles()
+    let first = cycles.swap_remove(0) ?? return .None
+    .Some(first)
+}
+
+/// Detect a recursive delegating `provide` cycle within one single-service layer's written ops.
+pub fn check_layer_provider_cycle(
+    own_sig: blood.Sig,
+    ops: [blood.cfg.Cfg],
+    env: blood.Sigs,
+    own_row: u32,
+) -> Option<blood.Diag> {
+    let .Layer { services, needs, .. } = own_sig.node else { return .None }
+    if needs.len() == 0 || services.len() != 1 { return .None }
+    let any_wrap = for g in ops {
+        if g.blocks.rows.len() != 0 && cfg_has_wrapping_evidence(g) { break true }
+    } else { false }
+    if !any_wrap { return .None }
+    let .Some(shape) = ProviderFlowShape.from_sig(own_sig) else { return .None }
+    let graph = ProviderFlowGraph.new([.Some(move shape)])
+    let slots: Vec<Option<u32>> = Vec.with_capacity(env.slot.len())
+    for r in env.slot {
+        if r == own_row {
+            slots.push(.Some(0u32))
+        } else if r.to_u64() < env.sig_count()
+            && ProviderFlowShape.forward_only(env.sig_view(r.to_u64())) is .Some(fwd)
+        {
+            slots.push(graph.push_forward_layer(move fwd))
+        } else {
+            slots.push(.None)
+        }
+    }
+    let deep: Map<Vec<u16>, u32> = Map.new()
+    for i in 0..ops.len() {
+        if ops[i].blocks.rows.len() != 0 {
+            deep.clear()
+            collect_env_deep_slots(ops[i].evidence, env, slots.view_of(), mut deep)
+            for cl in ops[i].closures.rows {
+                collect_env_deep_slots(cl.body.evidence, env, slots.view_of(), mut deep)
+            }
+            graph.record_cfg(0, i.to_u32(), ops[i], slots.view_of(), deep)
+        }
+    }
+    let cycles = graph.find_cycles()
+    let (_, diag) = cycles.swap_remove(0) ?? return .None
+    .Some(diag)
+}

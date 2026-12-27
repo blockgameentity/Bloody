@@ -1,0 +1,891 @@
+/// VM arena, frame stack, deduplication, dynamic-object helpers, and epsilon closure.
+namespace grammar;
+
+priv fn new_vm_arena() -> VmArena {
+    let frames: Vec<StackFrame> = Vec.with_capacity<StackFrame>(16u64);
+    frames.push(StackFrame { parent: 0u32, ret_pc: 0u32, cur_cnt: 0u64, aux_cnt: 0u32, hash: 0u32 });
+    let a: VmArena = empty_vm_arena();
+    a.frames = move frames;
+    a
+}
+
+priv fn empty_vm_arena() -> VmArena {
+    VmArena {
+        frames: [],
+        work: [],
+        exp_work: [],
+        seen: [],
+        step_seen: [],
+        tmp_a: [],
+        tmp_b: [],
+        dedup_tag: [],
+        dedup_idx: [],
+        dedup_gen: 0u32,
+        dedup_len: DEDUP_INACTIVE,
+        limit_hit: false,
+    }
+}
+
+@inline
+priv fn truncate_frames(mut ar: VmArena, mark: u64) {
+    ar.frames.truncate(mark)
+}
+
+@inline
+priv fn next_aux_cnt(cnt: u32) -> u32 {
+    if cnt < 0xffff_ffffu32 { cnt + 1u32 } else { 0xffff_ffffu32 }
+}
+
+@inline
+priv fn push_frame(mut ar: VmArena, mut st: MachineState, ret_pc: u32, cur_cnt: u64, aux_cnt: u32) -> bool {
+    let d: u64 = st.depth.to_u64();
+    if d >= MAX_STACK || ar.frames.len() >= MAX_STACK_FRAMES {
+        ar.limit_hit = true;
+        return false
+    };
+    let parent: u32 = st.stack_id;
+    let ph: u64 = ar.frames[parent.to_u64()].hash.to_u64();
+    let fh: u64 = std.u64.wrapping_mul(ph, 0x9e37_79b9u64)
+        ^ std.u64.wrapping_mul(ret_pc.to_u64(), 0x27d4_eb2fu64)
+        ^ std.u64.wrapping_mul(cur_cnt ^ (cur_cnt >> 32u64), 0x1656_67b1u64)
+        ^ (aux_cnt.to_u64() << 9u64);
+    let id: u32 = ar.frames.len().to_u32();
+    ar.frames.push(StackFrame { parent, ret_pc, cur_cnt, aux_cnt, hash: (fh ^ (fh >> 32u64)).to_u32() });
+    st.stack_id = id;
+    st.depth = st.depth + 1u16;
+    true
+}
+
+@inline
+priv fn pop_frame(frames: [StackFrame], mut st: MachineState) -> bool {
+    if st.depth == 0u16 { return false };
+    let fr: StackFrame = frames[st.stack_id.to_u64()];
+    st.depth = st.depth - 1u16;
+    st.stack_id = fr.parent;
+    st.pc = fr.ret_pc;
+    st.cur_cnt = fr.cur_cnt;
+    st.aux_cnt = fr.aux_cnt;
+    st.sub = 0u32;
+    true
+}
+
+@inline
+priv fn states_exact_eq(frames: [StackFrame], a: MachineState, b: MachineState) -> bool {
+    if a.pc != b.pc || a.sub != b.sub || a.depth != b.depth || a.utf8_state != b.utf8_state || a.terminated != b.terminated || a.trig != b.trig || a.esc_acc != b.esc_acc {
+        return false
+    };
+    if a.min_rem != b.min_rem || a.max_rem != b.max_rem || a.cur_cnt != b.cur_cnt || a.aux_cnt != b.aux_cnt {
+        return false
+    };
+    if a.stack_id == b.stack_id || a.depth == 0u16 {
+        return true
+    };
+    let ia: u64 = a.stack_id.to_u64();
+    let ib: u64 = b.stack_id.to_u64();
+    if frames[ia].hash != frames[ib].hash {
+        return false
+    };
+    let rem: u16 = a.depth;
+    while rem > 0u16 {
+        if ia == ib { return true };
+        let fa: StackFrame = frames[ia];
+        let fb: StackFrame = frames[ib];
+        if fa.ret_pc != fb.ret_pc || fa.cur_cnt != fb.cur_cnt || fa.aux_cnt != fb.aux_cnt {
+            return false
+        };
+        ia = fa.parent.to_u64();
+        ib = fb.parent.to_u64();
+        rem -= 1u16;
+    };
+    true
+}
+
+@inline
+priv fn state_memo_hash(frames: [StackFrame], st: MachineState) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(st.pc.to_u64(), 0x9e37_79b9u64)
+        ^ std.u64.wrapping_mul(st.sub.to_u64(), 0x85eb_ca6bu64)
+        ^ std.u64.wrapping_mul(st.max_rem.to_u64(), 0xc2b2_ae35u64)
+        ^ (st.min_rem.to_u64() << 7u64)
+        ^ std.u64.wrapping_mul(st.cur_cnt, 0x1656_67b1u64)
+        ^ (st.aux_cnt.to_u64() << 11u64)
+        ^ (st.depth.to_u64() << 13u64)
+        ^ (st.esc_acc.to_u64() << 17u64)
+        ^ (st.trig.to_u64() << 21u64)
+        ^ st.utf8_state.to_u64();
+    if st.depth > 0u16 {
+        h = h ^ std.u64.wrapping_mul(frames[st.stack_id.to_u64()].hash.to_u64(), 0x27d4_eb2fu64);
+    };
+    h ^ (h >> 16u64)
+}
+
+@inline
+priv fn state_memo_slot(frames: [StackFrame], st: MachineState) -> u64 {
+    state_memo_hash(frames, st) & (MEMO_SLOTS - 1u64)
+}
+
+@cold
+priv fn dedup_rebuild(mut ar: VmArena, dst: [MachineState], n: u64) {
+    let want: u64 = 32u64;
+    let need: u64 = (n + 1u64) * 2u64;
+    while want < need { want = want << 1u64; };
+    if ar.dedup_tag.len() < want {
+        ar.dedup_tag = Vec.filled<u32>(want, 0u32);
+        ar.dedup_idx = Vec.filled<u32>(want, 0u32);
+        ar.dedup_gen = 1u32;
+    } else if ar.dedup_gen == 0xffff_ffffu32 {
+        for item in mut ar.dedup_tag { item = 0u32; };
+        ar.dedup_gen = 1u32;
+    } else {
+        ar.dedup_gen += 1u32;
+    };
+    let mask: u64 = ar.dedup_tag.len() - 1u64;
+    let gen: u32 = ar.dedup_gen;
+    let fv: [StackFrame] = ar.frames.view_of();
+    for i in 0..n {
+        let slot: u64 = state_memo_hash(fv, dst[i]) & mask;
+        while ar.dedup_tag[slot] == gen {
+            slot = (slot + 1u64) & mask;
+        };
+        ar.dedup_tag[slot] = gen;
+        ar.dedup_idx[slot] = i.to_u32();
+    };
+    ar.dedup_len = n.to_u32();
+}
+
+@inline
+priv fn push_state_dedup(mut ar: VmArena, mut dst: Vec<MachineState>, st: MachineState) {
+    let n: u64 = dst.len();
+    let fv: [StackFrame] = ar.frames.view_of();
+    if n <= DEDUP_HASH_THRESHOLD {
+        ar.dedup_len = DEDUP_INACTIVE;
+        let i: u64 = 0u64;
+        while i < n {
+            if states_exact_eq(fv, dst[i], st) { return };
+            i += 1u64;
+        };
+        if n >= MAX_MULTI_STATES {
+            ar.limit_hit = true;
+            return
+        };
+        dst.push(st);
+        return
+    };
+    if ar.dedup_len.to_u64() != n || (n + 1u64) * 2u64 > ar.dedup_tag.len() {
+        dedup_rebuild(mut ar, dst.view_of(), n);
+    };
+    let cap: u64 = ar.dedup_tag.len();
+    if cap == 0u64 { return };
+    let mask: u64 = cap - 1u64;
+    let gen: u32 = ar.dedup_gen;
+    let slot: u64 = state_memo_hash(ar.frames.view_of(), st) & mask;
+    let fv2: [StackFrame] = ar.frames.view_of();
+    let dv: [MachineState] = dst.view_of();
+    while ar.dedup_tag[slot] == gen {
+        let idx: u64 = ar.dedup_idx[slot].to_u64();
+        if states_exact_eq(fv2, dv[idx], st) { return };
+        slot = (slot + 1u64) & mask;
+    };
+    if n >= MAX_MULTI_STATES {
+        ar.limit_hit = true;
+        return
+    };
+    ar.dedup_tag[slot] = gen;
+    ar.dedup_idx[slot] = n.to_u32();
+    dst.push(st);
+    ar.dedup_len = (n + 1u64).to_u32();
+}
+
+@inline
+priv fn is_state_transient(g: CompiledGrammar, st: MachineState) -> bool {
+    match g.insts[st.pc.to_u64()] {
+        .Str { bounded, .. } => bounded,
+        .PatStr { max_len, .. } => max_len < NO_BOUND && st.max_rem > 0u32,
+        .PatSeg { max_len, .. } => max_len < NO_BOUND && st.max_rem > 0u32,
+        .Dfa { dfa_id, quoted, .. } => quoted && g.dfas[dfa_id.to_u64()].has_char_bounds,
+        _ => false,
+    }
+}
+
+priv fn state_set_hash(frames: [StackFrame], xs: [MachineState]) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(xs.len, 0x9e37_79b9_7f4a_7c15u64);
+    for i in 0..xs.len {
+        let sh: u64 = state_memo_hash(frames, xs[i]);
+        h = std.u64.wrapping_mul(h ^ sh, 0x1000_0000_01b3u64);
+    };
+    h ^ (h >> 23u64)
+}
+
+/// Encode a single `MachineState` and its call stack into `out` as u32 words for cross-matcher
+/// shared-cache keying (independent of per-matcher `stack_id` numbering).
+priv fn encode_state_key(frames: [StackFrame], st: MachineState, mut out: Vec<u32>) {
+    out.reserve(9u64 + st.depth.to_u64() * 4u64);
+    let flags: u32 = st.utf8_state.to_u32()
+        | (if st.terminated { 0x100u32 } else { 0u32 })
+        | (st.depth.to_u32() << 16u32);
+    let trig_esc: u32 = st.trig.to_u32() | (st.esc_acc.to_u32() << 16u32);
+    out.push(st.pc);
+    out.push(st.sub);
+    out.push(flags);
+    out.push(trig_esc);
+    out.push(st.min_rem);
+    out.push(st.max_rem);
+    out.push(st.cur_cnt.to_u32());
+    out.push((st.cur_cnt >> 32u64).to_u32());
+    out.push(st.aux_cnt);
+    let cur: u64 = st.stack_id.to_u64();
+    let rem: u16 = st.depth;
+    while rem > 0u16 {
+        let fr: StackFrame = frames[cur];
+        out.push(fr.ret_pc);
+        out.push(fr.cur_cnt.to_u32());
+        out.push((fr.cur_cnt >> 32u64).to_u32());
+        out.push(fr.aux_cnt);
+        cur = fr.parent.to_u64();
+        rem -= 1u16;
+    };
+}
+
+priv fn remap_frame_id(
+    old_frames: [StackFrame],
+    mut remap: Vec<u32>,
+    mut new_frames: Vec<StackFrame>,
+    mut chain: Vec<u32>,
+    id: u32,
+) -> u32 {
+    if id == STACK_EMPTY { return STACK_EMPTY };
+    let existing: u32 = remap[id.to_u64()];
+    if existing != STACK_EMPTY { return existing };
+    chain.clear();
+    let cur: u32 = id;
+    while cur != STACK_EMPTY && remap[cur.to_u64()] == STACK_EMPTY {
+        chain.push(cur);
+        cur = old_frames[cur.to_u64()].parent;
+    };
+    let k: u64 = chain.len();
+    while k > 0u64 {
+        k -= 1u64;
+        let oid: u32 = chain[k];
+        let fr: StackFrame = old_frames[oid.to_u64()];
+        let np: u32 = if fr.parent == STACK_EMPTY { STACK_EMPTY } else { remap[fr.parent.to_u64()] };
+        let nid: u32 = new_frames.len().to_u32();
+        new_frames.push(StackFrame { parent: np, ret_pc: fr.ret_pc, cur_cnt: fr.cur_cnt, aux_cnt: fr.aux_cnt, hash: fr.hash });
+        remap[oid.to_u64()] = nid;
+    };
+    remap[id.to_u64()]
+}
+
+priv fn ensure_ring_hist_det(mut m: Matcher) {
+    if m.ring_hist.len() == HIST_CAP { return };
+    m.ring_hist = Vec.with_capacity<MachineState>(HIST_CAP);
+    for _ in 0..HIST_CAP { m.ring_hist.push(m.init); };
+}
+
+priv fn ensure_ring_hist_multi(mut m: Matcher) {
+    if m.ring_set_off.len() == HIST_CAP { return };
+    m.ring_set_off = Vec.filled<u32>(HIST_CAP, 0u32);
+    m.ring_set_cnt = Vec.filled<u32>(HIST_CAP, 0u32);
+    m.ring_set_trig = Vec.filled<u16>(HIST_CAP, 0u16);
+    m.ring_set_term = Vec.filled<u8>(HIST_CAP, 0u8);
+}
+
+priv fn ensure_single_memo(mut m: Matcher) {
+    if m.memo_row.len() == MEMO_SLOTS { return };
+    m.memo_row = Vec.filled<i32>(MEMO_SLOTS, -1i32);
+    m.memo_st = Vec.with_capacity<MachineState>(MEMO_SLOTS);
+    for _ in 0..MEMO_SLOTS { m.memo_st.push(m.init); };
+}
+
+priv fn ensure_set_memo(mut m: Matcher) {
+    if m.set_memo_row.len() == SET_MEMO_SLOTS { return };
+    m.set_memo_hash = Vec.filled<u64>(SET_MEMO_SLOTS, 0u64);
+    m.set_memo_off = Vec.filled<u32>(SET_MEMO_SLOTS, 0u32);
+    m.set_memo_cnt = Vec.filled<u32>(SET_MEMO_SLOTS, 0u32);
+    m.set_memo_row = Vec.filled<i32>(SET_MEMO_SLOTS, -1i32);
+}
+
+@inline
+priv fn bump_state_gen(mut m: Matcher) {
+    m.state_gen += 1u64;
+    if m.state_gen == 0u64 {
+        m.state_gen = 1u64;
+        m.last_l1_gen = 0u64;
+        m.last_l1_row = -1i32;
+        m.last_trans_gen = 0u64;
+        m.last_trans_seen_gen = 0u64;
+    };
+}
+
+priv fn invalidate_matcher_memos(mut m: Matcher) {
+    for item in mut m.memo_row { item = -1i32; };
+    m.memo_next_row = 0u32;
+    m.memo_masks.clear();
+    for item in mut m.set_memo_row { item = -1i32; };
+    m.set_memo_next_row = 0u32;
+    m.set_memo_masks.clear();
+    m.set_memo_items.clear();
+    m.fb_valid = false;
+    m.last_l1_gen = 0u64;
+    m.last_l1_row = -1i32;
+    m.last_trans_gen = 0u64;
+    m.last_trans_seen_gen = 0u64;
+}
+
+priv fn compact_frames_impl(mut m: Matcher, force: bool) {
+    let old_len: u64 = m.arena.frames.len();
+    if !force && old_len <= m.frame_compact_at {
+        if old_len > COMPACT_WATERMARK_MIN {
+            m.frame_compact_deferred = true;
+        };
+        return
+    };
+    if old_len <= 1u64 { return };
+    if force {
+        m.frame_compact_deferred = true;
+    };
+    let old_frames: Vec<StackFrame> = std.mem.take(mut m.arena.frames);
+    let remap: Vec<u32> = Vec.with_capacity<u32>(old_len);
+    for _ in 0..old_len { remap.push(STACK_EMPTY); };
+    let new_frames: Vec<StackFrame> = Vec.with_capacity<StackFrame>(256u64);
+    new_frames.push(StackFrame { parent: 0u32, ret_pc: 0u32, cur_cnt: 0u64, aux_cnt: 0u32, hash: 0u32 });
+    let chain: Vec<u32> = [];
+    let ofv: [StackFrame] = old_frames.view_of();
+
+    m.init.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, m.init.stack_id);
+    m.cur.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, m.cur.stack_id);
+    for item in mut m.init_set {
+        let st: MachineState = item;
+        st.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, st.stack_id);
+        item = st;
+    };
+    for st in mut m.cur_set {
+        st.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, st.stack_id);
+    };
+    let hlen: u64 = m.hist_len.to_u64();
+    let head: u64 = m.hist_head.to_u64();
+    if m.ring_hist.len() == HIST_CAP {
+        for k in 0..hlen {
+            let slot: u64 = (head + HIST_CAP - 1u64 - k) & (HIST_CAP - 1u64);
+            let st: MachineState = m.ring_hist[slot];
+            st.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, st.stack_id);
+            m.ring_hist[slot] = st;
+        };
+    };
+    if m.ring_set_off.len() == HIST_CAP {
+        for k in 0..hlen {
+            let slot: u64 = (head + HIST_CAP - 1u64 - k) & (HIST_CAP - 1u64);
+            let off: u64 = m.ring_set_off[slot].to_u64();
+            let cnt: u64 = m.ring_set_cnt[slot].to_u64();
+            for j in 0..cnt {
+                let st: MachineState = m.ring_set_items[off + j];
+                st.stack_id = remap_frame_id(ofv, mut remap, mut new_frames, mut chain, st.stack_id);
+                m.ring_set_items[off + j] = st;
+            };
+        };
+    };
+    m.arena.frames = move new_frames;
+    let next_at: u64 = next_compact_watermark(m.arena.frames.len());
+    m.frame_compact_at = if next_at < FRAME_COMPACT_WATERMARK_CAP { next_at } else { FRAME_COMPACT_WATERMARK_CAP };
+    if m.frame_compact_at > COMPACT_WATERMARK_MIN {
+        m.frame_compact_deferred = true;
+    };
+    invalidate_matcher_memos(mut m);
+}
+
+/// Compact `m.arena.frames` when it grows past the watermark so long nested streams stay bounded.
+@inline
+priv fn compact_frames_if_needed(mut m: Matcher) {
+    compact_frames_impl(mut m, false);
+}
+
+/// Reclaim dead frames deferred behind a raised watermark (or after an earlier phase-shifting
+/// deferral) following an outer `ERR_LIMIT` restore.
+/// Returns `true` only when at least one dead frame was freed (safe to retry the operation once).
+priv fn reclaim_deferred_frames(mut m: Matcher) -> bool {
+    if m.spec_depth != 0u32 { return false };
+    if m.frame_compact_at <= COMPACT_WATERMARK_MIN && !m.frame_compact_deferred {
+        return false
+    };
+    let before: u64 = m.arena.frames.len();
+    if before == 0u64 { return false };
+    m.frame_compact_at = COMPACT_WATERMARK_MIN;
+    m.frame_compact_deferred = true;
+    compact_frames_impl(mut m, true);
+    m.arena.limit_hit = false;
+    m.arena.frames.len() < before
+}
+
+@inline
+priv fn popcount_u64(x: u64) -> u32 {
+    std.u64.popcount(x).to_u32()
+}
+
+@inline
+priv fn dyn_can_close(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> bool {
+    let c32: u32 = cnt;
+    if obj.large_ordered {
+        if c32 < obj.min_props { return false };
+        if seen == 0u64 {
+            return obj.num_req == 0u32
+        };
+        let last_k: u64 = seen - 1u64;
+        return g.ord_has_later_req[obj.ord_stop_off.to_u64() + last_k] == 0u8
+    };
+    if obj.xgr_approx_any_order {
+        let floor_c: u32 = if obj.min_props > obj.num_req { obj.min_props } else { obj.num_req };
+        return c32 >= floor_c
+    };
+    if (seen & obj.req_mask) != obj.req_mask || c32 < obj.min_props {
+        return false
+    };
+    let doff: u64 = obj.dep_off.to_u64();
+    let dlen: u64 = obj.dep_len.to_u64();
+    let di: u64 = 0u64;
+    while di < dlen {
+        let dp: DepReqPair = g.dep_reqs[doff + di];
+        if (seen & dp.trigger_bit) != 0u64 && (dp.req_mask == 0u64 || (seen & dp.req_mask) != dp.req_mask) {
+            return false
+        };
+        di += 1u64;
+    };
+    true
+}
+
+@inline
+priv fn dyn_allowed_named_mask(obj: DynObjTable, seen: u64, cnt: u32) -> u64 {
+    if (obj.max_props < NO_BOUND && cnt >= obj.max_props) || obj.num_named == 0u16 || obj.large_ordered { return 0u64 };
+    let rem_slots: u32 = if obj.max_props == NO_BOUND { NO_BOUND } else { obj.max_props - cnt };
+    let n_named: u64 = obj.num_named.to_u64();
+    let all_mask: u64 = if n_named >= 63u64 { 0x7fff_ffff_ffff_ffffu64 } else { (1u64 << n_named) - 1u64 };
+
+    if obj.xgr_approx_any_order {
+        return all_mask
+    };
+
+    let allowed: u64 = 0u64;
+    if obj.any_order {
+        let k: u64 = 0u64;
+        while k < n_named {
+            let bit: u64 = 1u64 << k;
+            if (seen & bit) == 0u64 {
+                let after_seen: u64 = seen | bit;
+                let missing_req: u32 = popcount_u64(obj.req_mask & (after_seen ^ 0xffff_ffff_ffff_ffffu64));
+                if rem_slots >= 1u32 + missing_req {
+                    allowed = allowed | bit;
+                };
+            };
+            k += 1u64;
+        };
+        return allowed
+    };
+
+    let extra_flag: u64 = 0x8000_0000_0000_0000u64;
+    if (seen & extra_flag) != 0u64 { return 0u64 };
+    let clean_seen: u64 = seen & 0x7fff_ffff_ffff_ffffu64;
+    let k: u64 = 0u64;
+    while k < n_named {
+        let bit: u64 = 1u64 << k;
+        if clean_seen < bit {
+            let low_mask: u64 = bit - 1u64;
+            if (clean_seen & low_mask & obj.req_mask) == (low_mask & obj.req_mask) {
+                let high_req: u64 = obj.req_mask & ((low_mask | bit) ^ 0xffff_ffff_ffff_ffffu64);
+                let missing_after: u32 = popcount_u64(high_req);
+                if rem_slots >= 1u32 + missing_after {
+                    allowed = allowed | bit;
+                };
+            };
+        };
+        k += 1u64;
+    };
+    allowed
+}
+
+@inline
+priv fn dyn_ord_allowed_range(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> (u16, u16) {
+    if obj.max_props < NO_BOUND && cnt >= obj.max_props { return (0u16, 0u16) };
+    if seen == 0u64 {
+        let hi0: u16 = g.ord_stops[obj.ord_stop_off.to_u64() + obj.num_named.to_u64()];
+        return (0u16, hi0)
+    };
+    let last_k: u64 = seen - 1u64;
+    let lo: u16 = seen.to_u16();
+    let hi: u16 = g.ord_stops[obj.ord_stop_off.to_u64() + last_k];
+    (lo, hi)
+}
+
+@inline
+priv fn dyn_allow_extra(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> bool {
+    if obj.extra_len == 0u16 { return false };
+    if obj.max_props < NO_BOUND && cnt >= obj.max_props { return false };
+    if obj.large_ordered {
+        if seen == 0u64 { return obj.num_req == 0u32 };
+        return g.ord_has_later_req[obj.ord_stop_off.to_u64() + (seen - 1u64)] == 0u8
+    };
+    let rem_slots: u32 = if obj.max_props == NO_BOUND { NO_BOUND } else { obj.max_props - cnt };
+    if !obj.any_order {
+        return (seen & obj.req_mask) == obj.req_mask
+    };
+    let missing_req: u32 = popcount_u64(obj.req_mask & (seen ^ 0xffff_ffff_ffff_ffffu64));
+    rem_slots >= 1u32 + missing_req
+}
+
+@inline
+priv fn ctrie_node_has_prop_in_range(g: CompiledGrammar, node: CTrieNode, lo: u16, hi: u16) -> bool {
+    if lo >= hi || node.prop_list_len == 0u16 { return false };
+    let base: u64 = node.prop_list_off.to_u64();
+    let l: u64 = 0u64;
+    let r: u64 = node.prop_list_len.to_u64();
+    while l < r {
+        let mid: u64 = l + ((r - l) >> 1u64);
+        if g.ct_node_props[base + mid] < lo {
+            l = mid + 1u64;
+        } else {
+            r = mid;
+        };
+    };
+    l < node.prop_list_len.to_u64() && g.ct_node_props[base + l] < hi
+}
+
+@inline(always)
+priv fn ctrie_find_child(g: CompiledGrammar, node_idx: u32, b: u8) -> Option<u32> {
+    let node: CTrieNode = g.ct_nodes[node_idx.to_u64()];
+    let off: u64 = node.edge_off.to_u64();
+    let len: u64 = node.edge_len.to_u64();
+    let i: u64 = 0u64;
+    while i < len {
+        let e: CTrieEdge = g.ct_edges[off + i];
+        if e.byte == b { return .Some(e.child) };
+        i += 1u64;
+    };
+    .None
+}
+
+@inline
+priv fn ctrie_step_node_masked(g: CompiledGrammar, node_idx: u32, b: u8, mask: u64) -> i32 {
+    let .Some(c_idx) = ctrie_find_child(g, node_idx, b) else { return -1i32 };
+    if (g.ct_nodes[c_idx.to_u64()].avail_mask & mask) != 0u64 { c_idx.to_i32() } else { -1i32 }
+}
+
+@inline
+priv fn ctrie_step_node_range(g: CompiledGrammar, node_idx: u32, b: u8, lo: u16, hi: u16) -> i32 {
+    if lo >= hi { return -1i32 };
+    let .Some(c_idx) = ctrie_find_child(g, node_idx, b) else { return -1i32 };
+    if ctrie_node_has_prop_in_range(g, g.ct_nodes[c_idx.to_u64()], lo, hi) { c_idx.to_i32() } else { -1i32 }
+}
+
+@inline(always)
+priv fn dyn_has_named(g: CompiledGrammar, obj: DynObjTable, seen: u64, cnt: u32) -> bool {
+    if obj.large_ordered {
+        let (lo_p, hi_p): (u16, u16) = dyn_ord_allowed_range(g, obj, seen, cnt);
+        lo_p < hi_p
+    } else {
+        dyn_allowed_named_mask(obj, seen, cnt) != 0u64
+    }
+}
+
+@inline(always)
+priv fn dyn_enter_val(obj: DynObjTable, next_seen: u64, target_pc: u32, mut ar: VmArena, mut st: MachineState) -> bool {
+    if !push_frame(mut ar, mut st, obj.after_ws_pc, next_seen, next_aux_cnt(st.aux_cnt)) { return false };
+    st.pc = target_pc;
+    st.sub = 0u32;
+    st.cur_cnt = 0u64;
+    st.aux_cnt = 0u32;
+    true
+}
+
+@inline(always)
+priv fn dyn_enter_extra_val(obj: DynObjTable, ex: DynExtraProp, mut ar: VmArena, mut st: MachineState) -> bool {
+    let extra_flag: u64 = 0x8000_0000_0000_0000u64;
+    let next_seen: u64 = if obj.any_order || obj.large_ordered { st.cur_cnt } else { st.cur_cnt | extra_flag };
+    dyn_enter_val(obj, next_seen, ex.val_entry_pc, mut ar, mut st)
+}
+
+@inline(always)
+priv fn dyn_step_named_ctrie_state(
+    g: CompiledGrammar, obj: DynObjTable, cur_node: u32, b: u8, mut ar: VmArena, mut st: MachineState,
+) -> u8 {
+    let next_idx: i32 = if obj.large_ordered {
+        let (lo_p, hi_p): (u16, u16) = dyn_ord_allowed_range(g, obj, st.cur_cnt, st.aux_cnt);
+        ctrie_step_node_range(g, cur_node, b, lo_p, hi_p)
+    } else {
+        let amask: u64 = dyn_allowed_named_mask(obj, st.cur_cnt, st.aux_cnt);
+        if amask == 0u64 { return 0u8 };
+        ctrie_step_node_masked(g, cur_node, b, amask)
+    };
+    if next_idx < 0i32 { return 0u8 };
+    let child: CTrieNode = g.ct_nodes[next_idx.to_u64()];
+    if child.edge_len == 0u16 && child.target_pc >= 0i32 && child.prop_idx >= 0i16 {
+        if child.prop_idx.to_u16() >= obj.num_named || (!obj.large_ordered && child.prop_idx >= 63i16) {
+            return 0u8
+        };
+        let next_seen: u64 = if obj.large_ordered {
+            child.prop_idx.to_u64() + 1u64
+        } else {
+            st.cur_cnt | (1u64 << child.prop_idx.to_u64())
+        };
+        return if dyn_enter_val(obj, next_seen, child.target_pc.to_u32(), mut ar, mut st) { 2u8 } else { 0u8 }
+    };
+    st.sub = next_idx.to_u32() + 1u32;
+    1u8
+}
+
+priv fn normalize_eps_det(g: CompiledGrammar, mut ar: VmArena, mut st: MachineState) -> bool {
+    let steps: u32 = 0u32;
+    while steps < MAX_EPS_POPS {
+        steps += 1u32;
+        let inst: Inst = g.insts[st.pc.to_u64()];
+        match inst {
+            .Jump { target } => {
+                st.pc = target;
+                st.sub = 0u32;
+            }
+            .Call { callee, ret } => {
+                if !push_frame(mut ar, mut st, ret, 0u64, 0u32) { return false };
+                st.pc = callee;
+                st.sub = 0u32;
+            }
+            .End => {
+                if st.depth == 0u16 {
+                    st.pc = PC_EOF;
+                    st.sub = 0u32;
+                    st.cur_cnt = 0u64;
+                    st.aux_cnt = 0u32;
+                    return true
+                };
+                let _ = pop_frame(ar.frames.view_of(), mut st);
+            }
+            .DynObjOpen { .. } => {
+                if st.sub == 0u32 {
+                    st.cur_cnt = 0u64;
+                    st.aux_cnt = 0u32;
+                };
+                return true
+            }
+            _ => {
+                return true
+            }
+        }
+    };
+    ar.limit_hit = true;
+    false
+}
+
+priv fn seen_contains_or_add(frames: [StackFrame], mut seen: Vec<MachineState>, st: MachineState) -> bool {
+    let n: u64 = seen.len();
+    let i: u64 = 0u64;
+    while i < n {
+        if states_exact_eq(frames, seen[i], st) { return true };
+        i += 1u64;
+    };
+    seen.push(st);
+    false
+}
+
+priv const SEEN_SPILL_INIT_CAP: u64 = 64u64;
+
+/// Local open-addressing index over `VmArena.seen` or `VmArena.step_seen` for a single
+/// `expand_eps_into`, `can_eof_single`, or `step_byte_multi` call. Stays empty while
+/// `seen.len() <= DEDUP_HASH_THRESHOLD`, then stores `idx + 1` (`0` = empty) at `<= 50%` load
+/// without storing hash buckets on `VmArena`.
+priv struct SeenSpill {
+    priv buckets: Vec<u32>,
+}
+
+@cold
+priv fn seen_spill_rebuild(frames: [StackFrame], seen: [MachineState], n: u64, mut spill: SeenSpill) {
+    let want: u64 = SEEN_SPILL_INIT_CAP;
+    let need: u64 = (n + 1u64) * 2u64;
+    while want < need { want = want << 1u64; };
+    let nb: Vec<u32> = Vec.filled<u32>(want, 0u32);
+    let mask: u64 = want - 1u64;
+    for i in 0..n {
+        let slot: u64 = state_memo_hash(frames, seen[i]) & mask;
+        while nb[slot] != 0u32 {
+            slot = (slot + 1u64) & mask;
+        };
+        nb[slot] = (i + 1u64).to_u32();
+    };
+    spill.buckets = move nb;
+}
+
+@inline
+priv fn seen_contains_or_add_spill(
+    frames: [StackFrame],
+    mut seen: Vec<MachineState>,
+    mut spill: SeenSpill,
+    st: MachineState,
+) -> bool {
+    let n: u64 = seen.len();
+    if n <= DEDUP_HASH_THRESHOLD {
+        return seen_contains_or_add(frames, mut seen, st)
+    };
+    if (n + 1u64) * 2u64 > spill.buckets.len() {
+        seen_spill_rebuild(frames, seen.view_of(), n, mut spill);
+    };
+    let mask: u64 = spill.buckets.len() - 1u64;
+    let slot: u64 = state_memo_hash(frames, st) & mask;
+    let sv: [MachineState] = seen.view_of();
+    while spill.buckets[slot] != 0u32 {
+        let idx: u64 = (spill.buckets[slot] - 1u32).to_u64();
+        if states_exact_eq(frames, sv[idx], st) { return true };
+        slot = (slot + 1u64) & mask;
+    };
+    spill.buckets[slot] = (n + 1u64).to_u32();
+    seen.push(st);
+    false
+}
+
+@inline
+priv fn walk_eps_fork(
+    g: CompiledGrammar,
+    mut ar: VmArena,
+    st_in: MachineState,
+    mut dst: Vec<MachineState>,
+    eof_only: bool,
+) -> bool {
+    if (eof_only && st_in.terminated) || ar.limit_hit { return false };
+    let work: Vec<MachineState> = ar.exp_work;
+    ar.exp_work = [];
+    let seen: Vec<MachineState> = ar.seen;
+    ar.seen = [];
+    work.clear();
+    seen.clear();
+    let spill: SeenSpill = SeenSpill { buckets: [] };
+    work.push(st_in);
+    let pops: u32 = 0u32;
+    let found: bool = false;
+    while work.len() > 0u64 {
+        if pops >= MAX_EPS_POPS {
+            ar.limit_hit = true;
+            break
+        };
+        pops += 1u32;
+        let top: u64 = work.len() - 1u64;
+        let st: MachineState = work[top];
+        let _ = work.pop() ?? st;
+        let inst: Inst = g.insts[st.pc.to_u64()];
+        match inst {
+            .Jump { target } => {
+                if !seen_contains_or_add_spill(ar.frames.view_of(), mut seen, mut spill, st) {
+                    st.pc = target; st.sub = 0u32; work.push(st);
+                };
+            }
+            .Fork { first, second } => {
+                if !seen_contains_or_add_spill(ar.frames.view_of(), mut seen, mut spill, st) {
+                    let s2: MachineState = st;
+                    s2.pc = second; s2.sub = 0u32; work.push(s2);
+                    st.pc = first; st.sub = 0u32; work.push(st);
+                };
+            }
+            .Call { callee, ret } => {
+                if !seen_contains_or_add_spill(ar.frames.view_of(), mut seen, mut spill, st) {
+                    if !push_frame(mut ar, mut st, ret, 0u64, 0u32) { break };
+                    st.pc = callee; st.sub = 0u32; work.push(st);
+                };
+            }
+            .End => {
+                if st.depth == 0u16 {
+                    if eof_only { found = true; break };
+                    st.pc = PC_EOF; st.sub = 0u32; st.cur_cnt = 0u64; st.aux_cnt = 0u32;
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                } else if !seen_contains_or_add_spill(ar.frames.view_of(), mut seen, mut spill, st) {
+                    let _ = pop_frame(ar.frames.view_of(), mut st);
+                    work.push(st);
+                };
+            }
+            .Eof => {
+                if eof_only { found = true; break };
+                push_state_dedup(mut ar, mut dst, st);
+                if ar.limit_hit { break };
+            }
+            .DynObjOpen { .. } => {
+                if !eof_only {
+                    if st.sub == 0u32 { st.cur_cnt = 0u64; st.aux_cnt = 0u32; };
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                };
+            }
+            _ => {
+                if eof_only {
+                    if try_step_nullable(g, inst, mut st) { work.push(st); };
+                } else {
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                };
+            }
+        };
+    };
+    ar.exp_work = move work;
+    ar.seen = move seen;
+    found
+}
+
+priv fn expand_eps_into(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState, mut dst: Vec<MachineState>) {
+    let _ = walk_eps_fork(g, mut ar, st_in, mut dst, false);
+}
+
+@inline(always)
+priv fn try_step_nullable(g: CompiledGrammar, inst: Inst, mut st: MachineState) -> bool {
+    match inst {
+        .Ws { next } => { st.pc = next; st.sub = 0u32; true }
+        .Int { next, .. } => {
+            let s8: u8 = st.sub.to_u8();
+            if s8 == INT_ZERO || s8 == INT_DIGITS { st.pc = next; st.sub = 0u32; true } else { false }
+        }
+        .Num { next } => {
+            let s8: u8 = st.sub.to_u8();
+            if s8 == NUM_ZERO || s8 == NUM_INT || s8 == NUM_FRAC || s8 == NUM_EXP_DIG {
+                st.pc = next; st.sub = 0u32; true
+            } else { false }
+        }
+        .PatSeg { min_len, next, .. } => {
+            let eff_min: u32 = if st.sub == 0u32 { min_len } else { st.min_rem };
+            if eff_min == 0u32 { st.pc = next; st.sub = 0u32; st.min_rem = 0u32; true } else { false }
+        }
+        .Dfa { dfa_id, quoted, next, .. } => {
+            if quoted { return false };
+            let ds: u64 = if st.sub >= 1u32 { (st.sub - 1u32).to_u64() } else { g.dfas[dfa_id.to_u64()].start_state.to_u64() };
+            if (g.dfas[dfa_id.to_u64()].accept[ds] & 1u8) != 0u8 { st.pc = next; st.sub = 0u32; true } else { false }
+        }
+        .TagDispatch { td_id, next } => {
+            if !(g.dialect != DIALECT_XGRAMMAR && st.utf8_state != 0u8) && g.tds[td_id.to_u64()].can_eof {
+                st.pc = next; st.sub = 0u32; st.utf8_state = 0u8; true
+            } else { false }
+        }
+        _ => false,
+    }
+}
+priv fn can_eof_det(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState) -> bool {
+    if st_in.terminated || ar.limit_hit { return false };
+    let st: MachineState = st_in;
+    let steps: u32 = 0u32;
+    while steps < MAX_EPS_POPS {
+        steps += 1u32;
+        let inst: Inst = g.insts[st.pc.to_u64()];
+        match inst {
+            .Eof => { return true }
+            .End => {
+                if st.depth == 0u16 { return true };
+                let _ = pop_frame(ar.frames.view_of(), mut st);
+            }
+            .Jump { target } => {
+                st.pc = target;
+                st.sub = 0u32;
+            }
+            .Call { callee, ret } => {
+                if !push_frame(mut ar, mut st, ret, 0u64, 0u32) { return false };
+                st.pc = callee;
+                st.sub = 0u32;
+            }
+            _ => { if !try_step_nullable(g, inst, mut st) { return false }; }
+        };
+    };
+    ar.limit_hit = true;
+    false
+}
+
+priv fn can_eof_single(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState) -> bool {
+    if !g.has_forks { return can_eof_det(g, mut ar, st_in) };
+    let empty: Vec<MachineState> = [];
+    walk_eps_fork(g, mut ar, st_in, mut empty, true)
+}

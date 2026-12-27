@@ -1,0 +1,548 @@
+/// Host CPU entitlement and contention telemetry (`std.sys.HostTelemetry`) for adaptive runtimes.
+///
+/// Two halves:
+/// - Pure parsers for Linux cgroup v2 (`cpu.max`, `cpu.stat`, `pids.max`), PSI
+///   (`cpu.pressure`, `memory.pressure`) and `/proc/stat`, plus the entitlement math
+///   ([[std.sys.effective_entitlement]], [[std.sys.hard_carrier_cap]]). They never allocate and
+///   never trap: malformed, truncated or overflowing input reads as `0` (unlimited / no signal).
+/// - A mockable service: [[std.sys.HostTelemetry.Live]] samples the live host on Linux and macOS
+///   and answers a uniform, unthrottled snapshot on Windows and Wasm. Tests and simulations
+///   provide their own `layer: std.sys.HostTelemetry` with scripted snapshots.
+///
+/// Cumulative counters (`proc_cpu_ns`, `nr_periods`, `nr_throttled`, `throttled_us`, the
+/// `/proc/stat` ticks) only mean something as deltas between two snapshots; the controller that
+/// consumes them (`std.rt.WidthController`) keeps the previous values.
+namespace std.sys;
+
+/// The CFS period Linux uses when `cpu.max` names none (100 ms).
+const TELEMETRY_DEFAULT_PERIOD_US: u64 = 100_000
+
+/// The widest entitlement in CPUs a snapshot reports: one per scheduler slot.
+const TELEMETRY_MAX_CPUS: u64 = 256
+
+/// `memory.pressure` `some avg10` at or above this (basis points) marks reclaim pressure.
+const TELEMETRY_MEM_PRESSURE_BP: u32 = 1000
+
+/// The largest procfs, cgroupfs or PSI file the sampler reads.
+const TELEMETRY_READ_MAX: u64 = 4096
+
+/// One reading of the host: CPU entitlement, quota throttling, pressure, steal and process CPU.
+/// Every field defaults to "unlimited" or "no signal", so a scripted snapshot names only what it
+/// sets. Not `Copy` (it is wider than a cache line): callers borrow it.
+@derive(Eq)
+pub struct std.sys.TelemetrySnapshot {
+    /// Monotonic time of the reading.
+    now_ns: u64 = 0,
+    /// CPUs this process may run on.
+    logical_cpus: u32 = 1,
+    /// Performance-core CPUs (`hw.perflevel0.logicalcpu` on macOS). The live sampler sets it
+    /// equal to `logical_cpus` on uniform hosts; `0` means unknown and counts every CPU.
+    perf_cpus: u32 = 0,
+    /// cgroup v2 `cpu.max` quota; `0` is unlimited (`max`).
+    quota_us: u64 = 0,
+    /// cgroup v2 `cpu.max` period.
+    period_us: u64 = 100_000,
+    /// `cpu.stat` `nr_periods`: CFS periods in which the group was runnable.
+    nr_periods: u64 = 0,
+    /// `cpu.stat` `nr_throttled`.
+    nr_throttled: u64 = 0,
+    /// `cpu.stat` `throttled_usec`, summed over the group's CPUs.
+    throttled_us: u64 = 0,
+    /// PSI `cpu.pressure` `some avg10` in basis points (`12.34%` is `1234`).
+    psi_some_avg10_bp: u32 = 0,
+    /// cgroup v2 `pids.max`; `0` is unlimited (`max`).
+    pids_max: u64 = 0,
+    /// cgroup v2 `pids.current` at the level whose `pids.max` binds (the leaf when none does).
+    pids_current: u64 = 0,
+    /// Cumulative user + system CPU of this process.
+    proc_cpu_ns: u64 = 0,
+    /// `/proc/stat` aggregate `cpu` ticks (user through steal) and its steal column; derive
+    /// `cpu_steal_pm` from two readings with [[std.sys.TelemetrySnapshot.set_steal_since]].
+    cpu_total_ticks: u64 = 0,
+    cpu_steal_ticks: u64 = 0,
+    /// Hypervisor steal over the last sampling interval, per mille (`0..=1000`).
+    cpu_steal_pm: u32 = 0,
+    /// `memory.pressure` `some avg10` is at or above 10%.
+    mem_pressure_high: bool = false,
+    /// Job-server lease ceiling on runnable width; `0` is unset.
+    jobserver_ceiling: u32 = 0,
+}
+
+/// Samples the host. [[std.sys.HostTelemetry.Live]] reads the machine; tests provide scripted layers.
+pub service std.sys.HostTelemetry default std.sys.HostTelemetry.Live {
+    fn sample() -> std.sys.TelemetrySnapshot
+}
+
+/// The machine's telemetry. Requires [[std.os.Libc]] (`.Ffi`), so a `caps: []` package cannot
+/// wire host procfs, cgroupfs or `sysctl` reads without explicit authority.
+pub layer std.sys.HostTelemetry.Live: std.sys.HostTelemetry needs { std.os.Libc } {
+    fn sample() -> std.sys.TelemetrySnapshot { telemetry_sample_host() }
+}
+
+/// Darwin performance-level CPU counts (`sysctlbyname("hw.perflevel0.logicalcpu")`).
+@target(os: "macos")
+priv shareable extern service TelemetryDarwin {
+    fn sysctl_i32(name: str, mut out: i32, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+}
+
+/// Whether `a / b < c / d` exactly (by 128-bit cross products), for nonzero `b` and `d`.
+pub fn std.sys.telemetry_ratio_lt(a: u64, b: u64, c: u64, d: u64) -> bool {
+    let lhs = std.u64.mul_wide(a, d)
+    let rhs = std.u64.mul_wide(c, b)
+    lhs.hi < rhs.hi || (lhs.hi == rhs.hi && lhs.lo < rhs.lo)
+}
+
+/// `floor(a * b / c)` exactly, through a 128-bit product: saturates at `std.u64.MAX` when the
+/// quotient does not fit, and `c == 0` reads as `0`.
+pub fn std.sys.telemetry_mul_div(a: u64, b: u64, c: u64) -> u64 {
+    try {
+        std.u64.div_rem_wide(std.u64.mul_wide(a, b), c)?.0
+    } catch {
+        std.DivByZero {} => 0,
+        std.Overflow {} => std.u64.MAX,
+    }
+}
+
+/// `a - b`, or `0` when `b > a` (a counter that reset or went backwards).
+pub fn std.sys.telemetry_sub_sat(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+fn telemetry_is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// The first index at or after `at` that is not a space or tab.
+fn telemetry_skip_spaces(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// The first index at or after `at` that is not ASCII whitespace.
+fn telemetry_skip_blank(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at
+    while i < n && telemetry_is_blank(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Whether only ASCII whitespace follows `at`.
+fn telemetry_rest_blank(s: str, at: u64) -> bool {
+    telemetry_skip_blank(s, at) == s.len()
+}
+
+/// The index of the `\n` ending the line holding `at`, or `s.len()`.
+fn telemetry_line_end(s: str, at: u64) -> u64 {
+    let n = s.len()
+    let i = at
+    while i < n && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// The index just past the line holding `at` (past its `\n`, or `s.len()`).
+fn telemetry_next_line(s: str, at: u64) -> u64 {
+    let end = telemetry_line_end(s, at)
+    if end < s.len() { end + 1 } else { end }
+}
+
+/// Whether `word` sits at `at`, followed by a space, tab, line end or the end of `s`.
+fn telemetry_word_at(s: str, at: u64, word: str) -> bool {
+    let n = s.len()
+    let w = word.len()
+    if at > n || n - at < w { return false }
+    for k: u64 in 0..w {
+        if s.byte(at + k) != word.byte(k) { return false }
+    }
+    at + w == n || telemetry_is_blank(s.byte(at + w))
+}
+
+/// Whether `s` holds `key` at `at`, with anything after it.
+fn telemetry_prefix_at(s: str, at: u64, key: str) -> bool {
+    let n = s.len()
+    let w = key.len()
+    if at > n || n - at < w { return false }
+    for k: u64 in 0..w {
+        if s.byte(at + k) != key.byte(k) { return false }
+    }
+    true
+}
+
+/// The decimal digits at `at`: `(value, end, ok)`. `ok` is false when no digit starts at `at` or
+/// the value overflows `u64`; `end` is past every digit either way.
+pub fn std.sys.telemetry_scan_u64(s: str, at: u64) -> (u64, u64, bool) {
+    let n = s.len()
+    let i = at
+    let v: u64 = 0
+    let ok = true
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let d = (s.byte(i) - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { ok = false } else { v = v * 10 + d }
+        i += 1
+    }
+    (v, i, ok && i > at)
+}
+
+/// Linux cgroup v2 `cpu.max` (`"<quota|max> [period]"`) as `(quota_us, period_us)`, with quota
+/// `0` for unlimited. A missing period reads as 100 ms; malformed, zero-period or overflowing
+/// input reads as unlimited.
+pub fn std.sys.parse_cgroup_cpu_max(s: str) -> (u64, u64) {
+    let i = telemetry_skip_blank(s, 0)
+    let quota: u64 = 0
+    if telemetry_word_at(s, i, "max") {
+        i += 3
+    } else {
+        let (q, end, ok) = std.sys.telemetry_scan_u64(s, i)
+        if !ok || q == 0 { return (0, TELEMETRY_DEFAULT_PERIOD_US) }
+        if end < s.len() && !telemetry_is_blank(s.byte(end)) { return (0, TELEMETRY_DEFAULT_PERIOD_US) }
+        quota = q
+        i = end
+    }
+    let j = telemetry_skip_spaces(s, i)
+    if j == s.len() || s.byte(j) == '\n' || s.byte(j) == '\r' {
+        if !telemetry_rest_blank(s, j) { return (0, TELEMETRY_DEFAULT_PERIOD_US) }
+        return (quota, TELEMETRY_DEFAULT_PERIOD_US)
+    }
+    let (period, end, ok) = std.sys.telemetry_scan_u64(s, j)
+    if !ok || period == 0 || !telemetry_rest_blank(s, end) { return (0, TELEMETRY_DEFAULT_PERIOD_US) }
+    (quota, period)
+}
+
+/// The value of `key` in a flat `"<key> <u64>\n"` file such as cgroup v2 `cpu.stat`: the line
+/// must hold exactly the key, blanks, and one decimal integer. Absent, malformed or overflowing
+/// values read as `0`.
+pub fn std.sys.parse_cgroup_stat_field(s: str, key: str) -> u64 {
+    let n = s.len()
+    if key.len() == 0 { return 0 }
+    let at: u64 = 0
+    while at < n {
+        let end = telemetry_line_end(s, at)
+        if telemetry_word_at(s, at, key) && at + key.len() < end {
+            let v = telemetry_skip_spaces(s, at + key.len())
+            let (val, stop, ok) = std.sys.telemetry_scan_u64(s, v)
+            let tail = telemetry_skip_spaces(s, stop)
+            let clean = tail == end || (tail + 1 == end && s.byte(tail) == '\r')
+            return if ok && clean { val } else { 0 }
+        }
+        at = telemetry_next_line(s, at)
+    }
+    0
+}
+
+/// cgroup v2 `cpu.stat` as `(nr_throttled, throttled_usec)`; absent or malformed fields read
+/// as `0`.
+pub fn std.sys.parse_cgroup_cpu_stat(s: str) -> (u64, u64) {
+    (std.sys.parse_cgroup_stat_field(s, "nr_throttled"), std.sys.parse_cgroup_stat_field(s, "throttled_usec"))
+}
+
+/// A single-number cgroup v2 file such as `pids.current`; `max`, malformed and overflowing
+/// input read as `0`.
+pub fn std.sys.parse_cgroup_u64(s: str) -> u64 {
+    let i = telemetry_skip_blank(s, 0)
+    let (v, end, ok) = std.sys.telemetry_scan_u64(s, i)
+    if ok && telemetry_rest_blank(s, end) { v } else { 0 }
+}
+
+/// cgroup v2 `pids.max` (`"max"` or a count); `0` is unlimited, and malformed input reads as
+/// unlimited. A numeric `0` (no new tasks at all) reads as `1`, the tightest limit this
+/// encoding carries.
+pub fn std.sys.parse_cgroup_pids_max(s: str) -> u64 {
+    let i = telemetry_skip_blank(s, 0)
+    if telemetry_word_at(s, i, "max") {
+        return 0
+    }
+    let (v, end, ok) = std.sys.telemetry_scan_u64(s, i)
+    if !ok || !telemetry_rest_blank(s, end) { return 0 }
+    if v == 0 { 1 } else { v }
+}
+
+/// PSI `avg10=<pct>` at `at` in basis points (clamped to `10000`), or `0` when malformed.
+fn telemetry_psi_value_bp(s: str, at: u64, end: u64) -> u32 {
+    let (whole, stop, ok) = std.sys.telemetry_scan_u64(s, at)
+    if !ok { return 0 }
+    let frac: u64 = 0
+    let j = stop
+    if j < end && s.byte(j) == '.' {
+        j += 1
+        let digits: u64 = 0
+        while j < end && s.byte(j) >= '0' && s.byte(j) <= '9' {
+            if digits < 2 { frac = frac * 10 + (s.byte(j) - '0').to_u64() }
+            digits += 1
+            j += 1
+        }
+        if digits == 1 { frac *= 10 }
+    }
+    if j < end && !telemetry_is_blank(s.byte(j)) { return 0 }
+    if whole >= 100 { return 10000 }
+    (whole * 100 + frac).to_u32()
+}
+
+/// PSI `some avg10=<pct>` (`cpu.pressure`, `memory.pressure`, `/proc/pressure/*`) in basis
+/// points, clamped to `10000`. Reads the integer part and up to two decimals; an absent `some`
+/// line, a malformed value or an overflowing one reads as `0`.
+pub fn std.sys.parse_psi_some_avg10_bp(s: str) -> u32 {
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let end = telemetry_line_end(s, at)
+        if telemetry_word_at(s, at, "some") {
+            let i = at + 4
+            while i < end {
+                while i < end && telemetry_is_blank(s.byte(i)) { i += 1 }
+                if telemetry_prefix_at(s, i, "avg10=") { return telemetry_psi_value_bp(s, i + 6, end) }
+                while i < end && !telemetry_is_blank(s.byte(i)) { i += 1 }
+            }
+            return 0
+        }
+        at = telemetry_next_line(s, at)
+    }
+    0
+}
+
+/// `/proc/stat`'s aggregate `cpu` line as `(total_ticks, steal_ticks)`, where total sums user,
+/// nice, system, idle, iowait, irq, softirq and steal (guest time is already inside user and
+/// nice). Kernels without a steal column report `0` steal; a missing, malformed or overflowing
+/// line reads as `(0, 0)`.
+pub fn std.sys.parse_proc_stat_cpu_totals(s: str) -> (u64, u64) {
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let end = telemetry_line_end(s, at)
+        if telemetry_word_at(s, at, "cpu") {
+            let i = at + 3
+            let total: u64 = 0
+            let steal: u64 = 0
+            let col: u64 = 0
+            while col < 8 {
+                let j = telemetry_skip_spaces(s, i)
+                if j >= end || s.byte(j) == '\r' { break }
+                let (v, stop, ok) = std.sys.telemetry_scan_u64(s, j)
+                if !ok || (stop < end && !telemetry_is_blank(s.byte(stop))) { return (0, 0) }
+                if total > std.u64.MAX - v { return (0, 0) }
+                total += v
+                if col == 7 { steal = v }
+                col += 1
+                i = stop
+            }
+            return if col == 0 { (0, 0) } else { (total, steal) }
+        }
+        at = telemetry_next_line(s, at)
+    }
+    (0, 0)
+}
+
+/// Steal over the interval between two `/proc/stat` readings, per mille (`0..=1000`). A counter
+/// that did not advance or went backwards reads as `0`.
+pub fn std.sys.steal_permille(prev_total: u64, prev_steal: u64, total: u64, steal: u64) -> u32 {
+    let dt = std.sys.telemetry_sub_sat(total, prev_total)
+    let ds = std.sys.telemetry_sub_sat(steal, prev_steal)
+    if dt == 0 { return 0 }
+    let pm = std.sys.telemetry_mul_div(ds, 1000, dt)
+    if pm > 1000 { 1000 } else { pm.to_u32() }
+}
+
+/// Sets `cur.cpu_steal_pm` from the `/proc/stat` ticks of `prev` and `cur`.
+pub fn std.sys.TelemetrySnapshot.set_steal_since(mut cur: std.sys.TelemetrySnapshot, prev: std.sys.TelemetrySnapshot) {
+    cur.cpu_steal_pm = std.sys.steal_permille(prev.cpu_total_ticks, prev.cpu_steal_ticks, cur.cpu_total_ticks, cur.cpu_steal_ticks)
+}
+
+/// The CPU entitlement in `snap` as `(p_eff_int, c_eff_pm)`: `c_eff_pm` is the fractional
+/// entitlement in milli-CPUs (`min(perf or logical CPUs, quota / period)`, so `1.5` CPUs is
+/// `1500`), and `p_eff_int = ceil(c_eff)` clamped to `1..=256` and capped by a nonzero
+/// `jobserver_ceiling`.
+pub fn std.sys.effective_entitlement(snap: std.sys.TelemetrySnapshot) -> (u32, u32) {
+    let cpus = snap.logical_cpus.to_u64()
+    if snap.perf_cpus > 0 && snap.perf_cpus < snap.logical_cpus { cpus = snap.perf_cpus.to_u64() }
+    if cpus == 0 { cpus = 1 }
+    if cpus > TELEMETRY_MAX_CPUS { cpus = TELEMETRY_MAX_CPUS }
+    let c_pm = cpus * 1000
+    let p = cpus
+    if snap.quota_us > 0 {
+        let period = if snap.period_us == 0 { TELEMETRY_DEFAULT_PERIOD_US } else { snap.period_us }
+        let q_pm = std.sys.telemetry_mul_div(snap.quota_us, 1000, period)
+        if q_pm < c_pm { c_pm = q_pm }
+        // The whole-CPU ceiling comes from the quota itself, so `100001 100000` is 2, not 1.
+        let q_cpus = snap.quota_us / period + (if snap.quota_us % period != 0 { 1 } else { 0 })
+        if q_cpus < p { p = q_cpus }
+    }
+    if c_pm == 0 { c_pm = 1 }
+    if p == 0 { p = 1 }
+    if snap.jobserver_ceiling > 0 && snap.jobserver_ceiling.to_u64() < p { p = snap.jobserver_ceiling.to_u64() }
+    (p.to_u32(), c_pm.to_u32())
+}
+
+/// The carriers a cgroup PID budget leaves: `min((pids_max - pids_current) / 2, pids_max / 4)`,
+/// at least `1` when `pids_max` is small or the budget is spent, and `u64::MAX` when `pids_max`
+/// is `0` (unlimited).
+pub fn std.sys.pids_carrier_bound(pids_max: u64, pids_current: u64) -> u64 {
+    if pids_max == 0 { return std.u64.MAX }
+    let headroom = std.sys.telemetry_sub_sat(pids_max, pids_current) / 2
+    let quarter = pids_max / 4
+    let bound = if quarter < headroom { quarter } else { headroom }
+    if bound == 0 { 1 } else { bound }
+}
+
+/// The hard ceiling on OS carrier threads: `min(max(256, 16 * cpus), rlimit_nproc / 4,
+/// (pids_max - pids_current) / 2, pids_max / 4)`, where `0` limits are unlimited, at least `1`
+/// and at most `u32::MAX`.
+pub fn std.sys.hard_carrier_cap(logical_cpus: u32, rlimit_nproc: u64, pids_max: u64, pids_current: u64) -> u32 {
+    let per_cpu = logical_cpus.to_u64() * 16
+    let cap: u64 = if per_cpu > 256 { per_cpu } else { 256 }
+    if rlimit_nproc > 0 && rlimit_nproc / 4 < cap { cap = rlimit_nproc / 4 }
+    let pids = std.sys.pids_carrier_bound(pids_max, pids_current)
+    if pids < cap { cap = pids }
+    if cap == 0 { cap = 1 }
+    if cap > std.u32.MAX.to_u64() { std.u32.MAX } else { cap.to_u32() }
+}
+
+/// Actual live carrier-slot ceiling (including slot 0) of the initialized `std.tasks.PoolTasks`
+/// root pool, starting it on first use. Returns `1` when pool initialization failed or no detached
+/// carrier can run, and never recomputes an independent host probe that could exceed a frozen cap.
+pub fn std.sys.pool_carrier_limit() -> u64 needs { std.os.Libc } {
+    std.rt.pool_carrier_limit()
+}
+
+/// A small procfs, cgroupfs or PSI file as text (at most [[TELEMETRY_READ_MAX]] bytes), or `""`
+/// when it cannot be opened or any read fails (discarding partial bytes).
+fn telemetry_read_small(path: str) -> str needs { std.os.Libc } {
+    // Allocate the read buffer before opening so an OOM trap cannot jump past close_quiet and leak fd.
+    let buf: Vec<u8> = Vec.filled(TELEMETRY_READ_MAX, 0)
+    let opened = try std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)
+    let fd = match move opened {
+        .Ok(v) => v
+        .Err(_) => return ""
+    }
+    let total: u64 = 0
+    loop {
+        if total >= TELEMETRY_READ_MAX { break }
+        let chunk = buf.slice_mut(total, TELEMETRY_READ_MAX)
+        let r = try std.os.read(fd, mut chunk)
+        match r {
+            .Ok(0) => { break }
+            .Ok(got) => { total += got }
+            .Err(_) => {
+                std.os.close_quiet(move fd)
+                return ""
+            }
+        }
+    }
+    std.os.close_quiet(move fd)
+    std.text.from_utf8_lossy(buf.view_of()[0..total])
+}
+
+/// This process's cgroup v2 directory under `/sys/fs/cgroup` (from `/proc/self/cgroup`'s `0::`
+/// line), or the root when it is absent or names `..` or NUL.
+fn telemetry_cgroup_dir() -> str needs { std.os.Libc } {
+    let text = telemetry_read_small("/proc/self/cgroup")
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = telemetry_line_end(text, at)
+        if end - at > 3 && text.byte(at) == '0' && text.byte(at + 1) == ':' && text.byte(at + 2) == ':' {
+            let stop = end
+            if text.byte(stop - 1) == '\r' { stop -= 1 }
+            while stop > at + 4 && text.byte(stop - 1) == '/' { stop -= 1 }
+            if stop <= at + 4 || text.byte(at + 3) != '/' { return "/sys/fs/cgroup" }
+            let rel = text[at + 3..stop].clone()
+            let probe = "$rel/"
+            if probe.contains("/../") || rel.contains("\u{0}") { return "/sys/fs/cgroup" }
+            return "/sys/fs/cgroup$rel"
+        }
+        at = telemetry_next_line(text, at)
+    }
+    "/sys/fs/cgroup"
+}
+
+/// The index of the last `/` in `s` before `end`, or `0`.
+fn telemetry_last_slash(s: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return i }
+    }
+    0
+}
+
+/// Linux: the tightest `cpu.max` along the cgroup ancestry (by quota / period) and that level's
+/// `cpu.stat`, the tightest `pids.max` level with its own `pids.current`, the leaf's PSI, and
+/// `/proc/stat` ticks.
+fn telemetry_sample_linux(mut snap: std.sys.TelemetrySnapshot) needs { std.os.Libc } {
+    let root_len: u64 = 14
+    let leaf = telemetry_cgroup_dir()
+    let bind_len = leaf.len()
+    let pids_bound = false
+    let best_pids: u64 = 0
+    let cur_len = leaf.len()
+    loop {
+        let cur = leaf[0..cur_len].clone()
+        let (q, p) = std.sys.parse_cgroup_cpu_max(telemetry_read_small("$cur/cpu.max"))
+        if q > 0 {
+            if snap.quota_us == 0 || std.sys.telemetry_ratio_lt(q, p, snap.quota_us, snap.period_us) {
+                snap.quota_us = q
+                snap.period_us = p
+                bind_len = cur_len
+            }
+        }
+        // Keep the level whose PID budget leaves the fewest carriers: its own usage, not the
+        // leaf's, bounds the headroom when siblings share it.
+        let pmax = std.sys.parse_cgroup_pids_max(telemetry_read_small("$cur/pids.max"))
+        if pmax > 0 {
+            let pcur = std.sys.parse_cgroup_u64(telemetry_read_small("$cur/pids.current"))
+            let bound = std.sys.pids_carrier_bound(pmax, pcur)
+            let tighter = !pids_bound || bound < best_pids || (bound == best_pids && std.sys.telemetry_sub_sat(pmax, pcur) < std.sys.telemetry_sub_sat(snap.pids_max, snap.pids_current))
+            if tighter {
+                pids_bound = true
+                best_pids = bound
+                snap.pids_max = pmax
+                snap.pids_current = pcur
+            }
+        }
+        if cur_len <= root_len { break }
+        let slash = telemetry_last_slash(leaf, cur_len)
+        cur_len = if slash <= root_len { root_len } else { slash }
+    }
+    let bind = leaf[0..bind_len].clone()
+    let stat = telemetry_read_small("$bind/cpu.stat")
+    let (thr_n, thr_us) = std.sys.parse_cgroup_cpu_stat(stat)
+    snap.nr_throttled = thr_n
+    snap.throttled_us = thr_us
+    snap.nr_periods = std.sys.parse_cgroup_stat_field(stat, "nr_periods")
+    if !pids_bound { snap.pids_current = std.sys.parse_cgroup_u64(telemetry_read_small("$leaf/pids.current")) }
+    let cpu_psi = telemetry_read_small("$leaf/cpu.pressure")
+    if cpu_psi == "" { cpu_psi = telemetry_read_small("/proc/pressure/cpu") }
+    snap.psi_some_avg10_bp = std.sys.parse_psi_some_avg10_bp(cpu_psi)
+    let mem_psi = telemetry_read_small("$leaf/memory.pressure")
+    if mem_psi == "" { mem_psi = telemetry_read_small("/proc/pressure/memory") }
+    snap.mem_pressure_high = std.sys.parse_psi_some_avg10_bp(mem_psi) >= TELEMETRY_MEM_PRESSURE_BP
+    let (total, steal) = std.sys.parse_proc_stat_cpu_totals(telemetry_read_small("/proc/stat"))
+    snap.cpu_total_ticks = total
+    snap.cpu_steal_ticks = steal
+}
+
+/// macOS performance-core count (`hw.perflevel0.logicalcpu`), or `0` where absent.
+priv fn telemetry_darwin_perf_cpus() -> u32 needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let v: i32 = 0
+    let len: u64 = 4
+    let rc: i32 = provide { TelemetryDarwin } { TelemetryDarwin.sysctl_i32("hw.perflevel0.logicalcpu", mut v, mut len, 0, 0) }
+    if rc != 0 || v <= 0 { 0 } else { v.to_u32() }
+}
+
+/// One live reading of this host.
+fn telemetry_sample_host() -> std.sys.TelemetrySnapshot needs { std.os.Libc } {
+    // A fresh affinity read on Linux and Windows, so a shrunk mask shows; cached count elsewhere.
+    let fresh = std.rt.affinity_cpus()
+    let cpus = if fresh > 0 { fresh } else { std.os.cpu_count() }
+    let logical: u32 = if cpus > std.u32.MAX.to_u64() { std.u32.MAX } else if cpus == 0 { 1 } else { cpus.to_u32() }
+    let snap = std.sys.TelemetrySnapshot { now_ns: std.rt.monotonic_ns(), logical_cpus: logical, perf_cpus: logical }
+    if std.os.target() is .Windows | .Wasm { return snap }
+    snap.proc_cpu_ns = std.rt.proc_cpu_ns()
+    if std.os.target() is .Linux {
+        telemetry_sample_linux(mut snap)
+    } else {
+        let perf = telemetry_darwin_perf_cpus()
+        if perf > 0 && perf < logical { snap.perf_cpus = perf }
+    }
+    snap
+}

@@ -1,0 +1,273 @@
+/// Where each register's `%areg_` cell and each slot's storage live, decided by one forward walk of
+/// the function ([[home_function]]). Every rule proves a copy unneeded from facts local to one block
+/// or one join edge, never a liveness walk; a cell or slot no rule proves keeps its own entry
+/// `alloca`, which is always sound.
+namespace compiler;
+
+/// Where register `r`'s `%areg_r` cell lives.
+@derive(Copy)
+pub enum RegHome {
+    /// Its own entry `alloca`.
+    ScratchAlloca
+    /// Never defined or read (a join's phantom root): no cell, no zeroing, no drop.
+    Dead
+    /// H1: a whole read of `slot` that nothing touches while the register lives, and no thread can
+    /// write (no interior mutability): the cell is the slot's own storage and the read copies nothing.
+    BorrowedPtr { slot: u32 }
+    /// H2: defined once and moved whole into `slot` in the same block with nothing touching the slot's
+    /// storage between: the definition writes it and the store copies nothing. `elide_def`: the
+    /// definition is itself a whole read of storage the slot shares, so it copies nothing either.
+    DestPlace { slot: u32, elide_def: bool }
+    /// H2: defined in the block that returns it through `%__sret`, which it is.
+    DestSret
+    /// H4: single-use borrowed place read feeding a `SlotHome.BorrowPtr` slot directly via `ptr`
+    /// store into `%lptr_<slot>`, skipping `%areg_<r>`, full-value `memcpy`, and `__blood_rehome_t`.
+    BorrowPlace { slot: u32 }
+    /// H5: borrowed place read consumed strictly in place (or unused) with only pure reads before
+    /// its sole use in the same block, an unused non-owning trap-free `Copy` place read, a
+    /// single-use non-owning `Copy` place read consumed by a disjoint `BirOp.StorePlace` across
+    /// pure reads in the same block (`alias: PtrAlias.NoAlias`), or a non-owning addressable
+    /// `ExtractEnumField` (`NicheWords`, `WordPair`, or `LargeAggregate` tagged, non-cell) consumed
+    /// strictly in place (or unused) across pure reads in the same block; `%areg_<r>` is bound
+    /// directly to `place_ptr(P)` or the enum field GEP at the def. Defaults to `PtrAlias.Shared`;
+    /// `PtrAlias.NoAlias` is set only when H5 proves the source disjoint from its sole store
+    /// target, allowing [[push_store_aligned]] to emit `llvm.memcpy` instead of `llvm.memmove`.
+    InlinePlace { alias: PtrAlias = .Shared }
+    /// H6: single-use aggregate register moved whole into `field` of `parent` (non-union
+    /// `MakeStruct`, `MakeTuple`, or dataful `MakeEnum` `NicheWords` / `LargeAggregate` tagged)
+    /// later in the same block while `parent`'s root container is untouched: `%areg_<r>` is that
+    /// field pointer inside `%areg_<parent>` (`gep_slot` is the LLVM struct element index, or
+    /// `None` for byte offset `byte_offset`, e.g. `0` for `NicheWords` or `payload_offset +
+    /// variant_offset` for `LargeAggregate` tagged enums) and the copy into `parent` is skipped.
+    DestField { parent: u32, field: u32, gep_slot: Option<u32>, byte_offset: u64 = 0u64 }
+    /// H7: single-use aggregate register constructed locally and moved whole into a `BirOp.BufPush`
+    /// later in the same block with no intervening traps, calls, allocations, or conflicting
+    /// touches: the buffer's next slot is reserved before the earliest homed def, `%areg_<r>` is
+    /// bound to that slot (along with any `DestField` descendants), and the `BufPush` only commits
+    /// ownership and `len + 1`.
+    DestBuf { push_inst: u64 }
+}
+
+/// Where slot `s`'s storage lives.
+@derive(Copy)
+pub enum SlotHome {
+    /// Its own entry `alloca`.
+    Own
+    /// H3: the join slot an `sret` return reads its value from is `%__sret`.
+    SretOut
+    /// A join slot whose value only crosses one edge into `root`'s storage, which it shares.
+    Join { root: u32 }
+    /// H4: a `LendingTemp` slot whose every write is an addressable borrowed `Read(P)` and every
+    /// other use is read-only. Stored as `alloca ptr` (`%lptr_<slot>`) holding the lender address.
+    BorrowPtr
+    /// Backed directly by an immutable baked constant global (`plan_staged_consts`): no entry `alloca`.
+    Staged
+    /// Never referenced by any op, ownership op, entry state, ownership change, parameter, or home: no entry `alloca`.
+    Dead
+}
+
+/// Minimum aggregate byte size for H7 `DestBuf` emplacement: avoids perturbing small
+/// register-sized pushes while eliminating stack frames for large arrays and structs.
+pub const DEST_BUF_MIN_BYTES: u64 = 64u64
+
+/// One H7 `BufPush` direct-emplacement plan: reserve the target buffer and bind `%areg_<elem>`
+/// plus `fields` (in outer-before-inner topological order) right before flat instruction
+/// `reserve_inst`, then commit the move and updated length at `push_inst` instead of copying.
+pub struct BufPushPlan {
+    reserve_inst: u64
+    push_inst: u64
+    elem: u32
+    fields: Vec<u32>
+}
+
+pub struct FrameHomes { regs: Vec<RegHome>, slots: Vec<SlotHome>, lifetimes: Vec<LifetimeMark> = [], buf_pushes: Vec<BufPushPlan> = [] }
+
+/// Sorted in emission order: start before the instruction, end after it.
+@derive(Copy, Eq, Ord)
+pub enum LifetimeEdge { Start, End }
+/// Which entry-block `alloca` a lifetime marker brackets.
+@derive(Copy, Eq, Ord)
+pub enum LifetimeTarget { Slot { id: u32 }, Reg { id: u32 } }
+@derive(Copy, Eq, Ord)
+pub struct LifetimeMark { inst: u64, edge: LifetimeEdge, target: LifetimeTarget, bytes: u64 }
+
+@derive(Copy)
+priv enum SlotWindow {
+    Unseen
+    Local { chain: u64, first_ord: u64, first_k: u64, first_is_write: bool, last_ord: u64, last_k: u64 }
+    Skip
+}
+
+@derive(Copy)
+priv enum RegWindow {
+    Skip
+    Local { chain: u64, first_ord: u64, first_k: u64, last_k: u64, bytes: u64 }
+}
+
+priv struct BlockChains { priv head: buf<u64>, priv base: buf<u64> }
+
+priv struct LifetimeFacts {
+    priv chains: BlockChains
+    priv start: buf<u64>
+    priv blk: buf<u64>
+    priv defs: Vec<SiteCount>
+    priv uses: Vec<SiteCount>
+    priv escaped: buf<bool>
+    priv val_escaped: buf<bool>
+    priv move_args: buf<bool>
+    priv h6_root_reg: buf<u32>
+}
+
+/// The sites one register's definitions or uses sit at: nowhere, exactly one flat op, or several.
+@derive(Copy)
+pub enum SiteCount { None, One { site: u64 }, Many }
+
+/// A whole-slot read into a fresh register; `take` moves the value out.
+@derive(Copy)
+priv struct WholeRead { priv dst: u32, priv slot: u32, priv take: bool }
+@derive(Copy)
+priv struct WholeStore { priv reg: u32, priv slot: u32 }
+@derive(Copy)
+priv struct Site { priv b: u64, priv j: u64 }
+/// Instructions `from..to` of block `b` while a join slot homed into `root` holds its value.
+@derive(Copy)
+priv struct Span { priv b: u64, priv from: u64, priv to: u64, priv root: u32 }
+/// One `BirOp.LendPlace`, `OwnershipOp.Lend`, or non-`Cannot` direct-call `ByPlace` site recorded
+/// during the initial function walk. `dst` holds the `BirOp.LendPlace` result register when that
+/// instruction carries no ownership row, or `std.u32.MAX` when the lend has no register-scoped end.
+@derive(Copy)
+priv struct LendSite { priv slot: u32, priv b: u64, priv j: u64, priv dst: u32 }
+priv const LEND_KILL_UNCHECKED: u64 = std.u64.MAX
+priv const LEND_KILL_LIVE: u64 = std.u64.MAX - 1u64
+/// Lazy CSR predecessor graph and per-slot lend table used to prove no live lend of a slot can
+/// reach or overlap `[from_j, fill_j]` in `b` (including via CFG predecessors and loop back-edges).
+/// Built only when an H2/H6 candidate targets a slot whose sole escape kind is a lend. `lend_kill`
+/// caches the inclusive block-local end instruction index of a `BirOp.LendPlace` proven dead at a
+/// `PtrEscape.Cannot` direct call (`LEND_KILL_LIVE` when unkilled, `LEND_KILL_UNCHECKED` before
+/// inspection).
+priv struct LendReach {
+    priv built: bool
+    priv cfg_ok: bool
+    priv pred_at: buf<u64>
+    priv preds: buf<u64>
+    priv lend_at: buf<u64>
+    priv lend_b: buf<u64>
+    priv lend_j: buf<u64>
+    priv lend_dst: buf<u32>
+    priv lend_kill: buf<u64>
+    priv reach_gen: buf<u64>
+    priv gen: u64
+    priv cached_b: u64
+    priv queue: Vec<u64>
+}
+/// The ops every rule scans per join slot, all candidates together; past it the rest keep their own
+/// `alloca` (always sound), so no function costs slots × ops.
+pub const HOME_SCAN_CAP: u64 = 1 << 20
+
+pub fn term_read(term: BirTerminator) -> Option<u32> {
+    match term {
+        BirTerminator.Branch { cond, .. } => Option<u32>.Some(cond)
+        BirTerminator.Switch { discr, .. } => Option<u32>.Some(discr)
+        BirTerminator.Return { value, .. } => Option<u32>.Some(value)
+        _ => Option<u32>.None
+    }
+}
+
+/// The storage a homed register's cell is, or "" for one with its own `alloca` or none.
+pub fn reg_home_ptr(fe: FnEmitter, reg: u32) -> str {
+    let i = reg.to_u64()
+    if i >= fe.frame.homes.len() { return "" }
+    match fe.frame.homes[i] {
+        RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => match fe.frame.slots[slot.to_u64()] { SlotStorage.Ptr { name } => name.clone(), _ => "" }
+        RegHome.DestSret => "%__sret"
+        RegHome.DestField { .. } | RegHome.DestBuf { .. } => "%areg_$reg"
+        _ => ""
+    }
+}
+
+/// Whether register `reg` is H6-homed directly into field `field` of register `parent`.
+pub fn reg_is_dest_field(fe: FnEmitter, reg: u32, parent: u32, field: u64) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && fe.frame.homes[i] is RegHome.DestField { parent: p, field: fi, .. } && p == parent && fi.to_u64() == field
+}
+
+priv fn is_areg_ptr(ptr: str, reg: u32) -> bool {
+    let n = ptr.len()
+    if n < 7u64 || n > 16u64 || !std.text.starts_with(ptr, "%areg_") { return false }
+    let d0 = std.text.byte(ptr, 6u64)
+    if d0 < '0' || d0 > '9' { return false }
+    if n > 7u64 && d0 == '0' { return false }
+    let acc: u64 = (d0 - '0').to_u64()
+    for i in 7u64..n {
+        let b = std.text.byte(ptr, i)
+        if b < '0' || b > '9' { return false }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    acc == reg.to_u64()
+}
+
+/// Whether register `reg`'s cell already is the memory at `ptr`: a store there copies nothing.
+pub fn cell_at(fe: FnEmitter, reg: u32, ptr: str) -> bool {
+    if ptr.len() == 0u64 { return false }
+    let i = reg.to_u64()
+    if i >= fe.frame.homes.len() { return false }
+    match fe.frame.homes[i] {
+        RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } => match fe.frame.slots[slot.to_u64()] {
+            SlotStorage.Ptr { name } => name == ptr
+            _ => false
+        }
+        RegHome.DestSret => ptr == "%__sret"
+        RegHome.DestField { .. } | RegHome.DestBuf { .. } => is_areg_ptr(ptr, reg)
+        _ => false
+    }
+}
+
+/// Whether register `reg`'s defining whole read copies nothing: its cell is the storage it reads.
+pub fn def_elided(fe: FnEmitter, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && match fe.frame.homes[i] {
+        RegHome.BorrowedPtr { slot } => slot.to_u64() < fe.frame.slots.len() && fe.frame.slots[slot.to_u64()] is SlotStorage.Ptr
+        RegHome.DestPlace { elide_def, .. } => elide_def
+        _ => false
+    }
+}
+
+/// The `SlotHome.BorrowPtr` slot that register `reg`'s `Read(P)` already wrote directly, if any.
+pub fn reg_borrow_place_slot(fe: FnEmitter, reg: u32) -> Option<u32> {
+    let i = reg.to_u64()
+    if i < fe.frame.homes.len() && fe.frame.homes[i] is RegHome.BorrowPlace { slot } { Option<u32>.Some(slot) } else { Option<u32>.None }
+}
+
+/// Whether ownership effect `own` is the whole read that defines a register [[def_elided]] names.
+pub fn elided_read(fe: FnEmitter, own: OwnershipOp) -> bool {
+    match own {
+        OwnershipOp.Take { dst, .. } | OwnershipOp.Read { dst, .. } | OwnershipOp.Copy { dst, .. } => def_elided(fe, dst)
+        _ => false
+    }
+}
+
+/// A register no op defines or reads (a join's phantom root): it has no cell, and nothing drops or
+/// zeroes it.
+pub fn reg_dead(fe: FnEmitter, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && fe.frame.homes[i] is RegHome.Dead
+}
+
+/// Whether register `reg` is H5-homed: `%areg_<reg>` is bound directly to a lender address at its
+/// definition instead of an entry `alloca`.
+pub fn reg_is_inline_place(fe: FnEmitter, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && fe.frame.homes[i] is .InlinePlace { .. }
+}
+
+/// Whether register `reg` is an H5 `InlinePlace` proved disjoint from its sole `StorePlace` destination.
+pub fn reg_inline_noalias(fe: FnEmitter, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && fe.frame.homes[i] is .InlinePlace { alias: .NoAlias }
+}
+
+/// Whether register `reg` is H1/H5-homed: its cell is the lender's storage itself.
+pub fn reg_borrows_slot(fe: FnEmitter, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < fe.frame.homes.len() && (fe.frame.homes[i] is .BorrowedPtr { .. } || fe.frame.homes[i] is .InlinePlace { .. })
+}

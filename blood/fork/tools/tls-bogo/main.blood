@@ -1,0 +1,762 @@
+/// BoringSSL BoGo `-shim-path` test harness driving `pkg/tls` (TLS 1.3, client and server).
+///
+/// Connects to the BoGo runner on loopback over TCP (even in `-server` mode, per BoGo
+/// `ssl/test/PORTING.md`), writes the 8-byte little-endian `-shim-id`, completes the TLS 1.3
+/// handshake via `pkg/tls` directly, echoes application data inverted (`byte ^ 0xff`), and
+/// exits `0` on success, `89` on explicitly unsupported BoGo flags/capabilities, or `1` on
+/// protocol/verification failure with a structured error code on stderr.
+namespace tls_bogo
+
+priv const EXIT_OK: u8 = 0
+priv const EXIT_FAIL: u8 = 1
+priv const EXIT_UNIMPLEMENTED: u8 = 89
+
+priv const TLS13_VERSION: u16 = 0x0304
+priv const LOOPBACK_IPV4: u32 = 0x7f000001u32
+priv const DEFAULT_HOST: str = "test"
+priv const DEFAULT_READ_SIZE: u64 = 512
+priv const DEFAULT_TIMEOUT_MS: u64 = 15_000
+priv const RECV_CHUNK: u64 = 16_384 + 256
+priv const NS_PER_MS: u64 = 1_000_000
+priv const MAX_WAIT_SLICE_NS: u64 = 2_147_483_647_000_000_000
+priv const POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const HS_SNIFF_LIMIT: u64 = 8_192
+priv const HS_RAW_LIMIT: u64 = HS_SNIFF_LIMIT * 2
+
+/// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") sentinel carried in `ServerHello.random`.
+priv const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+    0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+/// C `struct sockaddr_in6` (28 bytes, 4-byte aligned, matching `std.sys.SOCKADDR_IN6_LEN`).
+/// Mirrors `std.os.SockAddrIn`: on Darwin `len` is 28 and `family` is `AF_INET6`; on Linux
+/// the two-byte little-endian `sa_family_t` stores `AF_INET6` in `len` and `0` in `family`.
+/// Blood passes flat `@repr(C)` extern arguments as `const` pointers (matching `std.os.Libc.connect`).
+@derive(Copy)
+@repr(C)
+priv struct SockAddrIn6 {
+    priv len: u8,
+    priv family: u8,
+    priv port: u16,
+    priv flowinfo: u32,
+    priv addr: [u8; 16],
+    priv scope_id: u32,
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service BogoNetSys {
+    fn connect6(fd: i32, addr: SockAddrIn6, len: u32) -> i32 fails { std.os.Errno } = "connect"
+}
+
+priv enum ShimOutcome {
+    Ok,
+    Fail { msg: str },
+    Unimplemented { msg: str },
+}
+
+priv enum ParseOutcome {
+    HandshakerSupported,
+    Ready { cfg: ShimConfig },
+    Fail { msg: str },
+    Unimplemented { msg: str },
+}
+
+priv struct ShimConfig {
+    priv port: u16,
+    priv has_port: bool,
+    priv ipv6: bool,
+    priv shim_id: u64,
+    priv is_server: bool,
+    priv host_name: Option<str>,
+    priv expect_server_name: Option<str>,
+    priv expect_no_server_name: bool,
+    priv trust_certs: Vec<std.path.OsPath>,
+    priv cert_file: Option<std.path.OsPath>,
+    priv key_file: Option<std.path.OsPath>,
+    priv verify_peer: bool,
+    priv advertise_alpn: Vec<str>,
+    priv has_advertise_alpn: bool,
+    priv expect_alpn: Option<str>,
+    priv expect_advertised_alpn: Option<std.bytes.Bytes>,
+    priv select_alpn: Option<str>,
+    priv decline_alpn: bool,
+    priv reject_alpn: bool,
+    priv curves: Vec<u16>,
+    priv tls13_ciphers: Vec<u16>,
+    priv verify_prefs: Vec<u16>,
+    priv min_version: Option<u16>,
+    priv max_version: Option<u16>,
+    priv expect_version: Option<u16>,
+    priv expect_cipher: Option<u16>,
+    priv expect_cipher_aes: Option<u16>,
+    priv expect_curve_id: Option<u16>,
+    priv expect_peer_sigalg: Option<u16>,
+    priv expect_hrr: bool,
+    priv expect_no_hrr: bool,
+    priv key_update: bool,
+    priv key_update_before_read: bool,
+    priv read_size: u64,
+    priv shim_writes_first: bool,
+    priv shim_initial_write: std.bytes.Bytes,
+    priv repeat_shim_initial_write: u64,
+    priv shim_shuts_down: bool,
+    priv check_close_notify: bool,
+    priv expect_no_peer_cert: bool,
+}
+
+priv fn default_config() -> ShimConfig {
+    let initial = std.bytes.Bytes.new()
+    initial.push_str("hello")
+    ShimConfig {
+        port: 0,
+        has_port: false,
+        ipv6: false,
+        shim_id: 0,
+        is_server: false,
+        host_name: .None,
+        expect_server_name: .None,
+        expect_no_server_name: false,
+        trust_certs: [],
+        cert_file: .None,
+        key_file: .None,
+        verify_peer: false,
+        advertise_alpn: [],
+        has_advertise_alpn: false,
+        expect_alpn: .None,
+        expect_advertised_alpn: .None,
+        select_alpn: .None,
+        decline_alpn: false,
+        reject_alpn: false,
+        curves: [],
+        tls13_ciphers: [],
+        verify_prefs: [],
+        min_version: .None,
+        max_version: .None,
+        expect_version: .None,
+        expect_cipher: .None,
+        expect_cipher_aes: .None,
+        expect_curve_id: .None,
+        expect_peer_sigalg: .None,
+        expect_hrr: false,
+        expect_no_hrr: false,
+        key_update: false,
+        key_update_before_read: false,
+        read_size: DEFAULT_READ_SIZE,
+        shim_writes_first: false,
+        shim_initial_write: initial,
+        repeat_shim_initial_write: 1,
+        shim_shuts_down: false,
+        check_close_notify: false,
+        expect_no_peer_cert: false,
+    }
+}
+
+priv fn parse_u64_bytes(raw: [u8]) -> Option<u64> {
+    let text: str = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => return .None }
+    if text.len() == 0 { return .None }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return try { .Some(std.num.parse_u64_radix(text[2..], 16)?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+    }
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_u16_bytes(raw: [u8]) -> Option<u16> {
+    let .Some(v) = parse_u64_bytes(raw) else { return .None }
+    if v > 65_535 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn decode_utf8(raw: [u8]) -> Option<str> {
+    try { .Some(std.bytes.to_str(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Parses RFC 7301 length-prefixed ALPN wire bytes (`-advertise-alpn`).
+priv fn parse_alpn_wire(raw: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let n: u64 = raw[at].to_u64()
+        at += 1
+        if n == 0 || at + n > raw.len() { return .None }
+        let .Some(proto) = decode_utf8(raw[at..at + n]) else { return .None }
+        out.push(proto)
+        at += n
+    }
+    .Some(out)
+}
+
+priv struct ArgErr {
+    priv unimpl: bool,
+    priv msg: str,
+}
+
+priv fn next_arg(raw: [std.bytes.Bytes], flag: str, mut i: u64) -> u64 fails { ArgErr } {
+    if i + 1 >= raw.len() { fail ArgErr { unimpl: false, msg: "missing value for $flag" } }
+    let idx: u64 = i + 1
+    i += 2
+    idx
+}
+
+priv fn next_utf8(raw: [std.bytes.Bytes], flag: str, mut i: u64) -> str fails { ArgErr } {
+    let idx: u64 = next_arg(raw, flag, mut i)?
+    decode_utf8(raw[idx].view_of()) ?? fail ArgErr { unimpl: true, msg: "non-utf8 $flag" }
+}
+
+priv fn next_u16(raw: [std.bytes.Bytes], flag: str, mut i: u64) -> u16 fails { ArgErr } {
+    let idx: u64 = next_arg(raw, flag, mut i)?
+    parse_u16_bytes(raw[idx].view_of()) ?? fail ArgErr { unimpl: false, msg: "invalid $flag" }
+}
+
+priv fn next_u64(raw: [std.bytes.Bytes], flag: str, mut i: u64) -> u64 fails { ArgErr } {
+    let idx: u64 = next_arg(raw, flag, mut i)?
+    parse_u64_bytes(raw[idx].view_of()) ?? fail ArgErr { unimpl: false, msg: "invalid $flag" }
+}
+
+priv fn parse_args(raw: [std.bytes.Bytes]) -> ParseOutcome {
+    let cfg = default_config()
+    let has_expect_cipher_no_aes = false
+    let i: u64 = 0
+    try {
+    while i < raw.len() {
+        let .Some(flag) = decode_utf8(raw[i].view_of()) else {
+            return .Unimplemented { msg: "non-utf8 flag" }
+        }
+        if flag == "-is-handshaker-supported" {
+            return .HandshakerSupported
+        } else if flag == "-ipv6" {
+            cfg.ipv6 = true
+            i += 1
+        } else if flag == "-server" {
+            cfg.is_server = true
+            i += 1
+        } else if flag == "-verify-peer" {
+            cfg.verify_peer = true
+            i += 1
+        } else if flag == "-expect-no-server-name" {
+            cfg.expect_no_server_name = true
+            i += 1
+        } else if flag == "-decline-alpn" {
+            cfg.decline_alpn = true
+            i += 1
+        } else if flag == "-reject-alpn" {
+            cfg.reject_alpn = true
+            i += 1
+        } else if flag == "-no-tls13" {
+            return .Unimplemented { msg: "TLS 1.3 cannot be disabled in pkg/tls" }
+        } else if flag == "-expect-hrr" {
+            cfg.expect_hrr = true
+            i += 1
+        } else if flag == "-expect-no-hrr" {
+            cfg.expect_no_hrr = true
+            i += 1
+        } else if flag == "-key-update" {
+            cfg.key_update = true
+            i += 1
+        } else if flag == "-key-update-before-read" {
+            cfg.key_update_before_read = true
+            i += 1
+        } else if flag == "-shim-writes-first" {
+            cfg.shim_writes_first = true
+            i += 1
+        } else if flag == "-shim-shuts-down" {
+            cfg.shim_shuts_down = true
+            i += 1
+        } else if flag == "-check-close-notify" {
+            cfg.check_close_notify = true
+            i += 1
+        } else if flag == "-expect-no-peer-cert" {
+            cfg.expect_no_peer_cert = true
+            i += 1
+        } else if flag == "-no-tls1"
+            || flag == "-no-tls11"
+            || flag == "-no-tls12"
+            // Vacuously true: pkg/tls is TLS 1.3-only.
+            || flag == "-expect-no-secure-renegotiation"
+            || flag == "-forbid-renegotiation-after-handshake"
+            // Vacuously true: pkg/tls never implements renegotiation or renegotiation_info.
+            || flag == "-expect-no-next-proto"
+            // Vacuously true: pkg/tls does not implement NPN.
+            || flag == "-expect-no-offer-early-data"
+            // Vacuously true: pkg/tls does not implement 0-RTT / early_data.
+            || flag == "-no-ticket"
+            || flag == "-expect-no-session"
+            || flag == "-expect-no-session-id"
+            // Vacuously true: pkg/tls supports no resumption and its server never emits NewSessionTicket.
+        {
+            i += 1
+        } else if flag == "-port" {
+            let p: u16 = next_u16(raw, flag, mut i)?
+            if p == 0 { return .Fail { msg: "invalid -port 0" } }
+            cfg.port = p
+            cfg.has_port = true
+        } else if flag == "-shim-id" {
+            cfg.shim_id = next_u64(raw, flag, mut i)?
+        } else if flag == "-host-name" {
+            cfg.host_name = .Some(next_utf8(raw, flag, mut i)?)
+        } else if flag == "-expect-server-name" {
+            cfg.expect_server_name = .Some(next_utf8(raw, flag, mut i)?)
+        } else if flag == "-trust-cert" {
+            let idx = next_arg(raw, flag, mut i)?
+            cfg.trust_certs.push(std.path.OsPath.from_bytes(raw[idx].view_of()))
+        } else if flag == "-cert-file" {
+            let idx = next_arg(raw, flag, mut i)?
+            cfg.cert_file = .Some(std.path.OsPath.from_bytes(raw[idx].view_of()))
+        } else if flag == "-key-file" {
+            let idx = next_arg(raw, flag, mut i)?
+            cfg.key_file = .Some(std.path.OsPath.from_bytes(raw[idx].view_of()))
+        } else if flag == "-advertise-alpn" {
+            let idx = next_arg(raw, flag, mut i)?
+            let .Some(list) = parse_alpn_wire(raw[idx].view_of()) else {
+                return .Unimplemented { msg: "unsupported -advertise-alpn value" }
+            }
+            cfg.advertise_alpn = list
+            cfg.has_advertise_alpn = true
+        } else if flag == "-expect-alpn" {
+            cfg.expect_alpn = .Some(next_utf8(raw, flag, mut i)?)
+        } else if flag == "-expect-advertised-alpn" {
+            let idx = next_arg(raw, flag, mut i)?
+            cfg.expect_advertised_alpn = .Some(raw[idx].clone())
+        } else if flag == "-select-alpn" {
+            cfg.select_alpn = .Some(next_utf8(raw, flag, mut i)?)
+        } else if flag == "-curves" {
+            cfg.curves.push(next_u16(raw, flag, mut i)?)
+        } else if flag == "-tls13-ciphers" {
+            cfg.tls13_ciphers.push(next_u16(raw, flag, mut i)?)
+        } else if flag == "-verify-prefs" {
+            cfg.verify_prefs.push(next_u16(raw, flag, mut i)?)
+        } else if flag == "-min-version" {
+            cfg.min_version = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-max-version" {
+            cfg.max_version = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-expect-version" {
+            cfg.expect_version = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-expect-cipher" {
+            cfg.expect_cipher = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-expect-cipher-aes" {
+            cfg.expect_cipher_aes = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-expect-cipher-no-aes" {
+            let _ = next_u16(raw, flag, mut i)?
+            has_expect_cipher_no_aes = true
+        } else if flag == "-expect-curve-id" {
+            cfg.expect_curve_id = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-expect-peer-signature-algorithm" {
+            cfg.expect_peer_sigalg = .Some(next_u16(raw, flag, mut i)?)
+        } else if flag == "-read-size" {
+            let n: u64 = next_u64(raw, flag, mut i)?
+            if n == 0 { return .Fail { msg: "invalid -read-size 0" } }
+            cfg.read_size = n
+        } else if flag == "-shim-initial-write" {
+            let idx = next_arg(raw, flag, mut i)?
+            cfg.shim_initial_write = raw[idx].clone()
+        } else if flag == "-repeat-shim-initial-write" {
+            cfg.repeat_shim_initial_write = next_u64(raw, flag, mut i)?
+        } else if flag == "-resume-count" {
+            if next_u64(raw, flag, mut i)? != 0 { return .Unimplemented { msg: "resumption unsupported" } }
+        } else if flag == "-expect-total-renegotiations" {
+            if next_u64(raw, flag, mut i)? != 0 { return .Unimplemented { msg: "renegotiation unsupported" } }
+        } else if flag == "-write-settings" {
+            return .Unimplemented { msg: "unsupported flag: -write-settings" }
+        } else {
+            return .Unimplemented { msg: "unsupported flag: $flag" }
+        }
+    }
+    } catch {
+        ArgErr { unimpl, msg } => return if unimpl { .Unimplemented { msg } } else { .Fail { msg } },
+    }
+    if !cfg.has_port { return .Fail { msg: "missing required -port" } }
+    // `pkg/tls` always uses AES-preferred cipher ordering (`SUITES`) regardless of host AES hardware,
+    // so accept `-expect-cipher-no-aes` only when paired with `-expect-cipher-aes` (which is enforced).
+    if has_expect_cipher_no_aes && !(cfg.expect_cipher_aes is .Some(_)) {
+        return .Unimplemented { msg: "-expect-cipher-no-aes requires -expect-cipher-aes" }
+    }
+    if cfg.min_version is .Some(v) && v > TLS13_VERSION {
+        return .Unimplemented { msg: "unsupported -min-version above TLS 1.3" }
+    }
+    if cfg.max_version is .Some(v) && v < TLS13_VERSION {
+        return .Unimplemented { msg: "unsupported -max-version below TLS 1.3" }
+    }
+    if cfg.is_server {
+        // Note: -expect-no-peer-cert is trivially satisfied because pkg/tls has no client auth.
+        if cfg.verify_peer {
+            return .Unimplemented { msg: "server client-certificate verification unsupported" }
+        }
+        if cfg.trust_certs.len() > 0 {
+            return .Unimplemented { msg: "server -trust-cert unsupported" }
+        }
+        if cfg.verify_prefs.len() > 0 {
+            return .Unimplemented { msg: "server -verify-prefs unsupported" }
+        }
+        if cfg.host_name is .Some(_) {
+            return .Unimplemented { msg: "server -host-name unsupported" }
+        }
+        if cfg.has_advertise_alpn {
+            return .Unimplemented { msg: "server -advertise-alpn (NPN) unsupported" }
+        }
+        if cfg.expect_peer_sigalg is .Some(_) {
+            return .Unimplemented { msg: "server has no peer signature algorithm" }
+        }
+    } else {
+        if cfg.cert_file is .Some(_) || cfg.key_file is .Some(_) {
+            return .Unimplemented { msg: "client certificates unsupported" }
+        }
+        if cfg.select_alpn is .Some(_) || cfg.decline_alpn || cfg.reject_alpn {
+            return .Unimplemented { msg: "client server-ALPN flag unsupported" }
+        }
+        if cfg.expect_server_name is .Some(_) || cfg.expect_no_server_name {
+            return .Unimplemented { msg: "client server-name expectation flag unsupported" }
+        }
+        if cfg.expect_advertised_alpn is .Some(_) {
+            return .Unimplemented { msg: "client -expect-advertised-alpn unsupported" }
+        }
+    }
+    if cfg.shim_shuts_down && cfg.check_close_notify {
+        return .Unimplemented { msg: "half-closed close_notify read after close_notify write unsupported by pkg/tls" }
+    }
+    .Ready { cfg }
+}
+
+priv fn is_default_client_curves(codes: [u16]) -> bool {
+    codes.len() == 2 && codes[0] == 0x001d && codes[1] == 0x0017
+}
+
+priv fn is_default_client_suites(codes: [u16]) -> bool {
+    codes.len() == 3 && codes[0] == 0x1301 && codes[1] == 0x1302 && codes[2] == 0x1303
+}
+
+priv fn map_groups(codes: [u16]) -> Option<Vec<tls.Group>> {
+    let out: Vec<tls.Group> = []
+    for c in codes {
+        let .Some(g) = tls.Group.from_code(c) else { return .None }
+        out.push(g)
+    }
+    .Some(out)
+}
+
+priv fn map_suites(codes: [u16]) -> Option<Vec<tls.CipherSuite>> {
+    let out: Vec<tls.CipherSuite> = []
+    for c in codes {
+        let .Some(s) = tls.CipherSuite.from_code(c) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn map_sig_schemes(codes: [u16]) -> Option<Vec<tls.SigScheme>> {
+    let out: Vec<tls.SigScheme> = []
+    for c in codes {
+        let .Some(s) = tls.SigScheme.from_code(c) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn deadline_after_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, NS_PER_MS))
+}
+
+priv fn remaining_timespec(deadline_ns: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return .None }
+    std.sys.poll_timespec(.Some(deadline_ns - now))
+}
+
+priv struct FdWaiter {
+    priv poll: std.sys.Poller,
+    priv armed: std.sys.Interest,
+    priv events: Vec<std.sys.PollEvent>,
+}
+
+priv fn open_waiter() -> FdWaiter needs { std.sys.Poll } fails { std.sys.IoError } {
+    FdWaiter { poll: std.sys.Poll.open()?, armed: std.sys.Interest.empty(), events: [] }
+}
+
+priv fn close_waiter(mut waiter: FdWaiter) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut waiter.poll) ?? ()
+}
+
+priv fn deregister_waiter(mut waiter: FdWaiter, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if !waiter.armed.is_empty() {
+        std.sys.Poll.deregister_fd(mut waiter.poll, fd) ?? ()
+        waiter.armed = std.sys.Interest.empty()
+    }
+}
+
+priv fn wait_ready(mut waiter: FdWaiter, fd: std.os.BorrowedFd, want: std.sys.Interest, deadline_ns: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock }
+{
+    if std.sys.Clock.now() >= deadline_ns { return false }
+    if waiter.armed.is_empty() {
+        try {
+            std.sys.Poll.register_fd(mut waiter.poll, fd, POLL_TOKEN, want)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        waiter.armed = want
+    } else if waiter.armed != want {
+        try {
+            std.sys.Poll.modify_fd(mut waiter.poll, fd, POLL_TOKEN, want)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        waiter.armed = want
+    }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let left: u64 = deadline_ns - now
+        let slice: u64 = if left > MAX_WAIT_SLICE_NS { MAX_WAIT_SLICE_NS } else { left }
+        let ready: u64 = try {
+            std.sys.Poll.wait(mut waiter.poll, mut waiter.events, .Some(slice))?
+        } catch {
+            err => if err.is_interrupted() { 0u64 } else { return false },
+        }
+        if ready > 0 { return true }
+    }
+}
+
+priv fn connect_ipv6_loopback(port: u16, mut waiter: FdWaiter, deadline_ns: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Poll, std.sys.Clock, std.os.Libc, BogoNetSys }
+{
+    if std.sys.Clock.now() >= deadline_ns {
+        return .Err("IO:connect6_timeout")
+    }
+    let raw: i32 = try {
+        std.os.Libc.socket(std.os.AF_INET6, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC, 0)?
+    } catch {
+        err => return .Err("IO:socket6:${err.code}"),
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    try {
+        std.os.set_nonblocking(fd)?
+    } catch {
+        err => {
+            std.os.close_quiet(move fd)
+            return .Err("IO:nonblock6:${err.code}")
+        }
+    }
+    let ip: [u8; 16] = [0; 16]
+    ip[15] = 1
+    let sin_len: u8 = if std.os.macos() { 28 } else { std.os.AF_INET6.to_u8() }
+    let sin_family: u8 = if std.os.macos() { std.os.AF_INET6.to_u8() } else { 0 }
+    let addr = SockAddrIn6 {
+        len: sin_len,
+        family: sin_family,
+        port: std.os.htons(port),
+        flowinfo: 0,
+        addr: ip,
+        scope_id: 0,
+    }
+    let res: Result<i32, std.os.Errno> = try {
+        .Ok(BogoNetSys.connect6(raw, addr, std.sys.SOCKADDR_IN6_LEN)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(err) => {
+            if err.code == std.os.EISCONN {
+                ()
+            } else if err.code == std.os.EINPROGRESS
+                || err.code == std.os.EINTR
+                || err.code == std.os.EALREADY
+            {
+                if !wait_ready(mut waiter, fd.borrow(), std.sys.Interest.of(.Writable), deadline_ns) {
+                    deregister_waiter(mut waiter, fd.borrow())
+                    std.os.close_quiet(move fd)
+                    return .Err("IO:connect6_timeout")
+                }
+                let so: i32 = try {
+                    std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_ERROR)?
+                } catch {
+                    gerr => {
+                        deregister_waiter(mut waiter, fd.borrow())
+                        std.os.close_quiet(move fd)
+                        return .Err("IO:so_error6:${gerr.code}")
+                    }
+                }
+                if so != 0 {
+                    deregister_waiter(mut waiter, fd.borrow())
+                    std.os.close_quiet(move fd)
+                    return .Err("IO:connect6:$so")
+                }
+            } else {
+                std.os.close_quiet(move fd)
+                return .Err("IO:connect6:${err.code}")
+            }
+        }
+    }
+    try {
+        std.os.stream_options(fd)?
+    } catch {
+        err => {
+            deregister_waiter(mut waiter, fd.borrow())
+            std.os.close_quiet(move fd)
+            return .Err("IO:sockopt6:${err.code}")
+        }
+    }
+    .Ok(fd)
+}
+
+priv fn connect_loopback(port: u16, ipv6: bool, mut waiter: FdWaiter, deadline_ns: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, BogoNetSys }
+{
+    let fd: std.os.Fd = if ipv6 {
+        match move connect_ipv6_loopback(port, mut waiter, deadline_ns) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let .Some(ts) = remaining_timespec(deadline_ns) else {
+            return .Err("IO:connect_timeout")
+        }
+        try {
+            std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_IPV4), port), .Some(ts))?
+        } catch {
+            err => return .Err("IO:connect4:$err"),
+        }
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("IO:nonblock:$err")
+        }
+    }
+    .Ok(fd)
+}
+
+priv fn drain_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut waiter: FdWaiter, deadline_ns: u64) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    while tx.len() > 0 {
+        let wrote: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, 0)?)
+        } catch {
+            err => .Err(err),
+        }
+        match wrote {
+            .Ok(n) => {
+                if n == 0 { return .Err("IO:broken_pipe") }
+                tx.consume(n)
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if !wait_ready(mut waiter, fd.borrow(), std.sys.Interest.of(.Writable), deadline_ns) {
+                        return .Err("IO:write_timeout")
+                    }
+                } else {
+                    return .Err("IO:write:$err")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn flush_best_effort(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut waiter: FdWaiter, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let _ = drain_tx(fd, mut tx, mut waiter, deadline_ns)
+}
+
+priv enum RecvResult {
+    Got,
+    Eof,
+    Err { msg: str },
+}
+
+priv fn recv_more(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut waiter: FdWaiter, deadline_ns: u64) -> RecvResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx, RECV_CHUNK)?)
+        } catch {
+            err => .Err(err),
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { return .Eof }
+                return .Got
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if !wait_ready(mut waiter, fd.borrow(), std.sys.Interest.of(.Readable), deadline_ns) {
+                        return .Err { msg: "IO:read_timeout" }
+                    }
+                } else {
+                    return .Err { msg: "IO:read:$err" }
+                }
+            }
+        }
+    }
+}
+
+priv fn random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32 {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        return .None
+    }
+    let seed: [u8; 32] = tls.array32(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    .Some(seed)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        BogoNetSys,
+    } {
+        let raw: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        match parse_args(raw.view_of()) {
+            .HandshakerSupported => {
+                std.sys.Stdio.write_out("No\n") ?? ()
+                EXIT_OK
+            }
+            .Fail { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                std.sys.Stdio.eprintln("--- DONE ---")
+                EXIT_FAIL
+            }
+            .Unimplemented { msg } => {
+                std.sys.Stdio.eprintln("UNIMPLEMENTED: $msg")
+                std.sys.Stdio.eprintln("--- DONE ---")
+                EXIT_UNIMPLEMENTED
+            }
+            .Ready { cfg } => {
+                match run_shim(cfg) {
+                    .Ok => {
+                        std.sys.Stdio.eprintln("--- DONE ---")
+                        EXIT_OK
+                    }
+                    .Fail { msg } => {
+                        std.sys.Stdio.eprintln(msg)
+                        std.sys.Stdio.eprintln("--- DONE ---")
+                        EXIT_FAIL
+                    }
+                    .Unimplemented { msg } => {
+                        std.sys.Stdio.eprintln("UNIMPLEMENTED: $msg")
+                        std.sys.Stdio.eprintln("--- DONE ---")
+                        EXIT_UNIMPLEMENTED
+                    }
+                }
+            }
+        }
+    }
+}

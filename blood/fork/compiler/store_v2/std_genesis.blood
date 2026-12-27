@@ -1,0 +1,1090 @@
+namespace blood.store_v2;
+
+/// The first half of initial_layers, not a revision. No owner, branch,
+/// generation, local allocator state or history travels with these roots.
+@derive(bind.Pack)
+priv struct StdDirectory {
+    priv key: blood_core.ContentDigest
+    priv writer: u64
+    priv tree: blood_core.Snapshot
+    priv pack: blood_core.ContentDigest
+    priv catalog: blood_core.ContentDigest
+    priv slots: Vec<u8>
+    priv parts: Vec<StdPart>
+}
+
+priv struct StdIndex {
+    priv directory: StdDirectory
+    priv path: str
+    priv stamp: std.sys.Stat
+}
+
+/// Whether a mounted genesis `backing.pack` is read on demand or verified in memory.
+priv enum StdPack {
+    Lazy
+    Resident(Vec<u8>)
+}
+
+pub struct StdGenesis {
+    priv index: StdIndex
+    priv raw: StdPack
+}
+
+pub const STD_DIRECTORY_DOMAIN: str = "k2.genesis.directory.v1"
+priv const STD_SLOT_BYTES: u64 = 40
+/// Byte offset of the packed `u64` slot cell within one 40-byte slot (after the 32-byte digest).
+priv const STD_SLOT_CELL_OFFSET: u64 = 32u64
+/// Bit shift of the 32-bit part index within a packed `u64` std genesis slot cell.
+priv const STD_SLOT_PART_SHIFT: u64 = 32u64
+/// Low-32-bit mask of the 1-based `offset + 1` field within a packed std genesis slot cell.
+priv const STD_SLOT_OFF_MASK: u64 = 0xffffffffu64
+/// Largest blob count whose `(2 * count + 1)`-slot open-addressed table fits within `MAX_FRAME`.
+priv const STD_MAX_OBJECTS: u64 = (MAX_FRAME - STD_SLOT_BYTES) / (2 * STD_SLOT_BYTES)
+
+/// Encode a `(part, off)` pair into the non-zero `(part << 32) | (off + 1)` slot cell,
+/// returning `.None` when `part` exceeds `u32.MAX` or `off + 1` would overflow 32 bits.
+@inline
+priv fn std_slot_pack(part: u64, off: u64) -> Option<u64> {
+    if part > STD_SLOT_OFF_MASK || off >= STD_SLOT_OFF_MASK { return .None }
+    .Some((part << STD_SLOT_PART_SHIFT) | (off + 1u64))
+}
+
+/// Decode a packed std genesis slot cell into `(part, off)`, returning `.None` for a
+/// vacant (`0`) cell or a corrupt non-zero cell whose low 32-bit `off + 1` field is `0`.
+/// Callers check `cell == 0` first when they must distinguish vacancy from corruption.
+@inline
+priv fn std_slot_unpack(cell: u64) -> Option<(u64, u64)> {
+    let off1 = cell & STD_SLOT_OFF_MASK
+    if off1 == 0u64 { return .None }
+    .Some((cell >> STD_SLOT_PART_SHIFT, off1 - 1u64))
+}
+
+/// Byte length of the `(2 * count + 1)`-slot genesis table, or `.None` when `count` is
+/// zero or exceeds [[STD_MAX_OBJECTS]].
+priv fn std_table_bytes(count: u64) -> Option<u64> {
+    if count == 0 || count > STD_MAX_OBJECTS { return .None }
+    .Some((2 * count + 1) * STD_SLOT_BYTES)
+}
+
+/// Number of non-zero cells in a non-empty, slot-aligned `slots` table, or `.None` otherwise.
+priv fn std_slots_occupied(slots: [u8]) -> Option<u64> {
+    if slots.len == 0 || slots.len % STD_SLOT_BYTES != 0 { return .None }
+    let occupied = 0u64
+    for slot in 0..slots.len / STD_SLOT_BYTES {
+        let cell_at = slot * STD_SLOT_BYTES + STD_SLOT_CELL_OFFSET
+        if std.bytes.load_u64_le(slots, cell_at) != 0 { occupied += 1 }
+    }
+    .Some(occupied)
+}
+
+/// Whether `slots` is non-empty, slot-aligned, and contains at least one vacant (`0`) cell.
+priv fn std_slots_has_vacancy(slots: [u8]) -> bool {
+    if slots.len == 0 || slots.len % STD_SLOT_BYTES != 0 { return false }
+    for slot in 0..slots.len / STD_SLOT_BYTES {
+        let cell_at = slot * STD_SLOT_BYTES + STD_SLOT_CELL_OFFSET
+        if std.bytes.load_u64_le(slots, cell_at) == 0 { return true }
+    }
+    false
+}
+
+/// Whether `a` and `b` agree on the content- and identity-bearing `Stat` fields,
+/// ignoring `changed` (`ctime`) so an external `link(2)`/`unlink(2)` or other
+/// ctime-only drift does not look like a swap or corruption. Callers still
+/// verify bytes separately (for example through [[identical_private_pack]]).
+pub fn same_stat_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.len == b.len && a.modified == b.modified &&
+        a.inode == b.inode && a.inode_hi == b.inode_hi && a.mode == b.mode && a.dev == b.dev
+}
+
+priv fn read_bounded_checked(path: str, st: std.sys.Stat) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(st.kind is .File) { fail DiskFault.Corrupt }
+    let fd = open_regular_read(path)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !same_stat_stamp(st, before) { fail DiskFault.Corrupt }
+    let bytes = read_range(fd, 0, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
+    move bytes
+}
+
+/// A bounded read of exactly one regular file, opened via [[open_regular_read]]
+/// (`.ReadNonBlockNoFollow`, never following symlinks or blocking on FIFOs) and
+/// verified against `lstat` via `stat_fd` before and after reading. Cache
+/// failures are misses before admission.
+pub fn read_bounded(path: str, limit: u64) -> (std.sys.Stat, Vec<u8>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) || st.len > limit { fail DiskFault.Corrupt }
+    let bytes = read_bounded_checked(path, st)?
+    (st, move bytes)
+}
+
+/// Descriptor-bound [[read_bounded]]: opens `leaf` directly under `dir` with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`, verifying it is a regular file within `limit`
+/// both before and after reading so a concurrent path swap cannot redirect the read.
+pub fn read_bounded_at(dir: std.os.DirFd, leaf: str, limit: u64) -> (std.sys.Stat, Vec<u8>) needs { std.os.Libc } fails { DiskFault, std.sys.IoError } {
+    let name_bytes = std.bytes.of_str(leaf)
+    try { std.os.validate_single_leaf_bytes_in(std.os.windows(), name_bytes.view_of())? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf)
+    }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try { dir.open_at_bytes(name_bytes.view_of(), flags, 0u32)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf)
+    }
+    defer std.os.close_quiet(move fd)
+    let before = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf)
+    }
+    if !(before.kind is .File) || before.len > limit { fail DiskFault.Corrupt }
+    let bytes = provide { std.sys.SystemFs } { read_range(fd, 0, before.len)? }
+    let after = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf)
+    }
+    if !same_stat_stamp(after, before) { fail DiskFault.Corrupt }
+    (before, move bytes)
+}
+
+/// Cut the ordinary pack only at object boundaries. The footer stays in
+/// place for the existing pin reader. `StdPart.digest` (`PART_DOMAIN`) is
+/// still written per part by [[std_slots]]; on open it is subsumed by
+/// `BACKING_DOMAIN` over `raw[0..raw.len - 32]`, contiguous `d.parts`, and
+/// the per-frame `blob_id` bijection in [[std_index_verify]].
+@derive(bind.Pack, Copy)
+priv struct StdPart { priv at: u64, priv len: u64, priv digest: blood_core.ContentDigest }
+
+priv const PART_SIZE: u64 = 2 * 1024 * 1024
+pub const PART_DOMAIN: str = "k2.genesis.part.v1"
+
+priv fn std_part(bytes: [u8], at: u64, end: u64) -> StdPart {
+    StdPart { at, len: end - at, digest: blood_core.digest(PART_DOMAIN, bytes[at..end]) }
+}
+
+/// Each open-addressed slot holds the full blob address and a checked
+/// (slab, offset + 1) pair locating its length. Zero denotes vacancy.
+priv fn std_slots(
+    f: Forest,
+    count: u64,
+    raw: [u8],
+) -> (Vec<u8>, Vec<StdPart>) fails { DiskFault } {
+    let .Some(table_bytes) = std_table_bytes(count) else { fail DiskFault.Limit }
+    if raw.len < 72 || count > f.staged().len { fail DiskFault.Corrupt }
+    let end = raw.len - 32
+    let size = count * 2 + 1
+    let slots = Vec.filled(table_bytes, 0u8)
+    let parts: Vec<StdPart> = []
+    let start = 0u64
+    let pos = 40u64
+    for h in f.staged()[0..count] {
+        if pos - start >= PART_SIZE {
+            parts.push(std_part(raw, start, pos))
+            start = pos
+        }
+        let slot = h.a % size
+        while std.bytes.load_u64_le(slots.view_of(), slot * STD_SLOT_BYTES + STD_SLOT_CELL_OFFSET) != 0 { slot = (slot + 1) % size }
+        let at = slot * STD_SLOT_BYTES
+        std.bytes.store_u64_le(mut slots.items, at, h.a)
+        std.bytes.store_u64_le(mut slots.items, at + 8, h.b)
+        std.bytes.store_u64_le(mut slots.items, at + 16, h.c)
+        std.bytes.store_u64_le(mut slots.items, at + 24, h.d)
+        let .Some(cell) = std_slot_pack(parts.len(), pos - start) else { fail DiskFault.Limit }
+        std.bytes.store_u64_le(mut slots.items, at + STD_SLOT_CELL_OFFSET, cell)
+        if end - pos < 8 { fail DiskFault.Corrupt }
+        let n = std.bytes.load_u64_le(raw, pos)
+        if n > end - pos - 8 { fail DiskFault.Corrupt }
+        pos += 8 + n
+    }
+    if pos != end { fail DiskFault.Corrupt }
+    parts.push(std_part(raw, start, raw.len))
+    (move slots, move parts)
+}
+
+priv fn std_directory(
+    key: blood_core.ContentDigest,
+    writer: u64,
+    tree: blood_core.Snapshot,
+    pack: blood_core.ContentDigest,
+    catalog: blood_core.ContentDigest,
+    move slots: Vec<u8>,
+    move parts: Vec<StdPart>,
+) -> Vec<u8> {
+    blood_core.packed(StdDirectory { key, writer, tree, pack, catalog, slots, parts })
+}
+
+/// Only the closed, library-only pass can generate a directory. Encode the
+/// backing pack and `STD_DIRECTORY_DOMAIN` genesis directory envelope without
+/// touching the filesystem so callers can persist both through pinned descriptors.
+pub fn Session.genesis_bytes(s: Session, key: blood_core.ContentDigest, writer: u64, catalog: blood_core.ContentDigest) -> (Vec<u8>, Vec<u8>) fails { DiskFault } {
+    if s.store.serial != 1 || s.store.issued != 0 || s.prefix == 0 || s.prefix != s.store.pages.mark() ||
+        s.current().parents != .One(genesis().id()) || s.store.writer == writer { fail DiskFault.Corrupt }
+    let rows = s.store.pages.entries(s.current()) ?? fail DiskFault.Corrupt
+    for row in rows { if row.id.hi != writer { fail DiskFault.Corrupt } }
+    let raw = backing_bytes(s.store.pages, s.prefix, key)?
+    let pack = blood_core.ContentDigest.load_le(raw.view_of(), raw.len() - 32) ?? fail DiskFault.Corrupt
+    let (slots, parts) = std_slots(s.store.pages, s.prefix, raw)?
+    let meta = std_directory(key, writer, s.current(), pack, catalog, move slots, move parts)
+    if meta.len() > MAX_FRAME { fail DiskFault.Limit }
+    (move raw, envelope(STD_DIRECTORY_DOMAIN, meta))
+}
+
+/// Persist the backing pack and `STD_DIRECTORY_DOMAIN` genesis directory manifest
+/// into `dir`. The ordinary pack is durable before its immutable manifest becomes
+/// visible, and `genesis.k2` is published via `write_durable(..., Stable)`
+/// (exclusive `CreateNew` sibling temp, `Stable` sync, close before rename, and
+/// parent directory sync, matching [[ensure_backing_pack]] without widening the
+/// public effect set to `std.sys.Process`).
+pub fn Session.save_genesis(s: Session, dir: str, key: blood_core.ContentDigest, writer: u64, catalog: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (raw, meta_env) = s.genesis_bytes(key, writer, catalog)?
+    // Reuse an identical pack already written by `pin_backing_bytes` (flushing it `Stable`)
+    // so both paths share one inode.
+    ensure_backing_pack(backing_pack_path(dir), raw.view_of())?
+    std.sys.Fs.write_durable("$dir/genesis.k2", meta_env.view_of(), std.os.SyncMode.Stable)?
+}
+
+priv fn decode_std_directory(meta: [u8], key: blood_core.ContentDigest, writer: u64) -> StdDirectory fails { DiskFault } {
+    let d = open_envelope<StdDirectory>(STD_DIRECTORY_DOMAIN, meta)?
+    if d.key != key || d.writer != writer || d.tree.parents != .One(genesis().id()) || d.tree.image.definitions.is_zero() ||
+        !std_slots_has_vacancy(d.slots.view_of()) { fail DiskFault.Corrupt }
+    move d
+}
+
+priv fn check_std_stamp(d: StdDirectory, stamp: std.sys.Stat) fails { DiskFault } {
+    if !(stamp.kind is .File) || stamp.len < 72 || stamp.len > MAX_OBJECT || d.parts.len() == 0 { fail DiskFault.Corrupt }
+    let pos = 0u64
+    for part in d.parts {
+        if part.at != pos || part.len > stamp.len - pos { fail DiskFault.Corrupt }
+        pos += part.len
+        if part.len < PART_SIZE && pos != stamp.len { fail DiskFault.Corrupt }
+    }
+    if pos != stamp.len || d.parts.len() > MAX_OBJECT / PART_SIZE + 1 { fail DiskFault.Corrupt }
+}
+
+priv fn check_std_meta(
+    d: StdDirectory, meta: BackingPackMeta, key: blood_core.ContentDigest,
+) fails { DiskFault } {
+    if meta.seal != key || meta.pack_digest != d.pack || meta.count == 0 {
+        fail DiskFault.Corrupt
+    }
+    let .Some(table_bytes) = std_table_bytes(meta.count) else { fail DiskFault.Corrupt }
+    if d.slots.len() != table_bytes { fail DiskFault.Corrupt }
+    let .Some(occupied) = std_slots_occupied(d.slots.view_of()) else { fail DiskFault.Corrupt }
+    let size = d.slots.len() / STD_SLOT_BYTES
+    if occupied >= size || occupied != meta.count { fail DiskFault.Corrupt }
+    if d.parts.len() == 0 || d.parts[d.parts.len() - 1].len < BACKING_PACK_FOOTER {
+        fail DiskFault.Corrupt
+    }
+}
+
+priv fn read_std_pack_meta(
+    path: str, st: std.sys.Stat,
+) -> BackingPackMeta needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(st.kind is .File) { fail DiskFault.Corrupt }
+    let fd = open_regular_read(path)?
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !same_stat_stamp(st, before) { fail DiskFault.Corrupt }
+    let meta = read_backing_meta(fd, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
+    meta
+}
+
+/// Read a mounted lazy `StdIndex`'s `backing.pack` strictly against its recorded stamp,
+/// mapping concurrent unlink/replacement between `lstat` and `open` to `DiskFault.Corrupt`
+/// via [[open_verified_regular]] (matching [[ensure_std_prefix_fd]]).
+priv fn read_stamped_std_pack(
+    g: StdIndex,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
+    let .Some(cur) = lstat_if_present(g.path)? else { fail DiskFault.Corrupt }
+    if !same_stat_stamp(cur, g.stamp) { fail DiskFault.Corrupt }
+    let .Some((fd, before)) = open_verified_regular(g.path, g.stamp)? else {
+        fail DiskFault.Corrupt
+    }
+    defer std.sys.close_quiet(move fd)
+    let bytes = read_range(fd, 0u64, g.stamp.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
+    move bytes
+}
+
+/// Read and fully verify a lazy `StdIndex`'s `backing.pack` in one contiguous pass,
+/// checking the recorded stamp, header/footer metadata, `BACKING_DOMAIN` digest, and
+/// every frame's `blob_id` against its slot.
+priv fn read_verified_std_pack(
+    g: StdIndex,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let raw = read_stamped_std_pack(g)?
+    if raw.len() != g.stamp.len { fail DiskFault.Corrupt }
+    std_index_verify(g, raw.view_of())?
+    move raw
+}
+
+priv fn admit_std_prefix_full(
+    mut pages: Forest,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if pages.std_raw is .Resident(_) { return }
+    let raw = match pages.std_prefix {
+        .Some(g) => read_verified_std_pack(g)?
+        .None => return
+    }
+    pages.std_raw = .Resident(move raw)
+    pages.resident_gen += 1
+}
+
+priv fn finish_std_genesis(
+    move d: StdDirectory, move raw: Vec<u8>, path: str,
+    stamp: std.sys.Stat, key: blood_core.ContentDigest,
+) -> StdGenesis fails { DiskFault } {
+    if raw.len() != stamp.len || d.key != key { fail DiskFault.Corrupt }
+    let index = StdIndex { directory: move d, path: path.clone(), stamp }
+    std_index_verify(index, raw.view_of())?
+    StdGenesis { index, raw: .Resident(move raw) }
+}
+
+priv fn open_std_directory(
+    dir: str, key: blood_core.ContentDigest, writer: u64,
+) -> (StdDirectory, str, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (_, meta_bytes) = read_bounded("$dir/genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
+    let d = decode_std_directory(meta_bytes.view_of(), key, writer)?
+    let path = backing_pack_path(dir)
+    let stamp = std.sys.Fs.lstat(path)?
+    check_std_stamp(d, stamp)?
+    (move d, path, stamp)
+}
+
+/// Opens and eagerly verifies a prebuilt genesis prefix in one contiguous read of
+/// `backing.pack`, running [[std_index_verify]] over every frame before returning so
+/// callers over mutable caches (self-heal, concurrent prune) or whole-library walks
+/// serve strictly from the verified in-memory buffer.
+pub fn StdGenesis.open(
+    dir: str, key: blood_core.ContentDigest, writer: u64,
+) -> StdGenesis needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (d, path, stamp) = open_std_directory(dir, key, writer)?
+    let raw = read_bounded_checked(path, stamp)?
+    finish_std_genesis(move d, move raw, path, stamp, key)?
+}
+
+/// Opens a prebuilt genesis prefix lazily against an immutable `dir` (such as a sealed
+/// toolchain sysroot). Verifies the `genesis.k2` envelope, `d.parts` tiling
+/// `backing.pack`'s `stamp`, the 40-byte header (`key`, `count`), slot-table size and
+/// exact occupied count (with at least one vacancy), and the 32-byte footer (`d.pack`)
+/// in one non-following, non-blocking open. Demanded frames are read into owned bytes
+/// against the same `stamp` and verified with `blob_id` before admission. Undemanded
+/// corrupt frames are caught on demand or via full [[std_index_verify]] during
+/// private-copy [[Session.publish]], [[Session.audit]] (including `BackingVerify.Audit`
+/// opens), [[Session.admit_image]], and compaction; a shared `backing.seal` publish
+/// checks only the pack stamp, header/footer, and slot-table metadata.
+/// A simulated disk stays on its own service layer throughout.
+pub fn StdGenesis.open_lazy(
+    dir: str, key: blood_core.ContentDigest, writer: u64,
+) -> StdGenesis needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (d, path, stamp) = open_std_directory(dir, key, writer)?
+    let meta = read_std_pack_meta(path, stamp)?
+    check_std_meta(d, meta, key)?
+    StdGenesis { index: StdIndex { directory: move d, path, stamp }, raw: .Lazy }
+}
+
+/// Descriptor-bound, eager [[StdGenesis.open]]: reads `genesis.k2` and the full `backing.pack`
+/// strictly through pinned `dir` (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW`) and runs
+/// [[std_index_verify]] over every frame before returning. Leaves `index.path` empty so
+/// [[pin_genesis]] persists the verified in-memory buffer without dereferencing any directory path.
+pub fn StdGenesis.open_at(dir: std.os.DirFd, key: blood_core.ContentDigest, writer: u64) -> StdGenesis needs { std.os.Libc } fails { DiskFault, std.sys.IoError } {
+    let (_, meta) = read_bounded_at(dir, "genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
+    let d = decode_std_directory(meta.view_of(), key, writer)?
+    let (stamp, raw) = read_bounded_at(dir, "backing.pack", MAX_OBJECT)?
+    check_std_stamp(d, stamp)?
+    finish_std_genesis(move d, move raw, "", stamp, key)?
+}
+
+/// The directory is only a locator; the pack's own framing is the judge,
+/// held to everything [[backing_ranges]] checks when it reads a pinned
+/// `$dir/backing`, directly over the single contiguous `raw` buffer. The footer
+/// binds `BACKING_DOMAIN` over the whole pack (matching `d.pack` checked by
+/// [[check_std_meta]]), every frame is re-addressed by its `blob_id` and must
+/// sit exactly where its slot says, and the frames, header count and occupied
+/// slots all agree. A second frame for one address cannot also match its slot,
+/// so duplicates fail too. [[std_slots]] cuts parts only at frame boundaries,
+/// so a frame that straddles two parts is damage. Used by [[StdGenesis.open]],
+/// [[StdGenesis.open_at]], [[pin_genesis]], [[Session.audit]], [[Session.admit_image]],
+/// and compaction so every later [[std_index_range]] over `raw` is a plain lookup.
+priv fn std_index_verify(g: StdIndex, raw: [u8]) fails { DiskFault } {
+    let .Some(meta) = pack_meta(raw) else { fail DiskFault.Corrupt }
+    check_std_meta(g.directory, meta, g.directory.key)?
+    let count = meta.count
+    let hasher = std.hash.Blake3.derive_key(BACKING_DOMAIN)
+    let frames = 0u64
+    let part_count = g.directory.parts.len()
+    for i in 0..part_count {
+        let part = g.directory.parts[i]
+        let base = part.at
+        let last = i + 1 == part_count
+        if base > raw.len || part.len > raw.len - base { fail DiskFault.Corrupt }
+        if last && part.len < 32 { fail DiskFault.Corrupt }
+        let end = if last { base + part.len - 32 } else { base + part.len }
+        hasher.update(raw[base..end])
+        let at = if i == 0 { base + 40u64 } else { base }
+        if at > end { fail DiskFault.Corrupt }
+        while at < end {
+            if end - at < 8 { fail DiskFault.Corrupt }
+            let n = std.bytes.load_u64_le(raw, at)
+            if n > PAGE_LIMIT - 8 || n > end - at - 8 { fail DiskFault.Corrupt }
+            let h = blood_core.blob_id(raw[at + 8..at + 8 + n])
+            let hit = std_index_range(g, raw, h) ?? fail DiskFault.Corrupt
+            let .Some((lo, hi)) = hit else { fail DiskFault.Corrupt }
+            if lo != at + 8 || hi != at + 8 + n { fail DiskFault.Corrupt }
+            frames += 1
+            at += 8 + n
+        }
+    }
+    let sum = hasher.finish()
+    // The same words `blood_core.digest` reads from a one-shot derive_key hash.
+    let sealed = blood_core.ContentDigest {
+        a: std.bytes.load_u64_le(sum, 0), b: std.bytes.load_u64_le(sum, 8)
+        c: std.bytes.load_u64_le(sum, 16), d: std.bytes.load_u64_le(sum, 24)
+    }
+    if blood_core.ContentDigest.load_le(raw, raw.len - 32) != .Some(sealed) { fail DiskFault.Corrupt }
+    if frames != count { fail DiskFault.Corrupt }
+}
+
+pub fn StdGenesis.catalog(g: StdGenesis) -> blood_core.ContentDigest { g.index.directory.catalog }
+pub fn StdGenesis.snapshot(g: StdGenesis) -> blood_core.Snapshot { g.index.directory.tree }
+
+/// Locate `h`'s frame header offset and enclosing part's frame-data end `(frame_at, part_end)`
+/// within a pack of `pack_len` bytes, or `.None` when the directory holds no such blob.
+/// [[decode_std_directory]], [[check_std_meta]], and [[std_index_verify]] reject full
+/// (no-vacancy) tables before any `StdIndex` is admitted. An empty or unaligned table,
+/// probe exhaustion, or a slot naming a missing part or out-of-bounds frame header fails
+/// `damaged` so no caller treats it as a miss and admits `h` elsewhere.
+priv fn std_index_slot(
+    g: StdIndex,
+    pack_len: u64,
+    h: blood_core.ContentDigest,
+) -> Option<(u64, u64)> fails { Demand } {
+    let index = g.directory.slots.view_of()
+    let size = index.len / STD_SLOT_BYTES
+    if size == 0 || index.len % STD_SLOT_BYTES != 0 { fail Demand { address: h, damaged: true } }
+    let part_count = g.directory.parts.len()
+    let slot = h.a % size
+    for _ in 0..size {
+        let at = slot * STD_SLOT_BYTES
+        let cell = std.bytes.load_u64_le(index, at + STD_SLOT_CELL_OFFSET)
+        if cell == 0 { return .None }
+        if blood_core.ContentDigest.load_le(index, at) == .Some(h) {
+            let .Some((i, start)) = std_slot_unpack(cell) else {
+                fail Demand { address: h, damaged: true }
+            }
+            if i >= part_count { fail Demand { address: h, damaged: true } }
+            let part = g.directory.parts[i]
+            if part.at > pack_len || part.len > pack_len - part.at {
+                fail Demand { address: h, damaged: true }
+            }
+            let last = i + 1 == part_count
+            if last && part.len < BACKING_PACK_FOOTER {
+                fail Demand { address: h, damaged: true }
+            }
+            let end = if last { part.len - BACKING_PACK_FOOTER } else { part.len }
+            if (i == 0 && start < BACKING_PACK_HEADER) || end < BACKING_FRAME_PREFIX ||
+                start > end - BACKING_FRAME_PREFIX {
+                fail Demand { address: h, damaged: true }
+            }
+            return .Some((part.at + start, part.at + end))
+        }
+        slot = (slot + 1) % size
+    }
+    fail Demand { address: h, damaged: true }
+}
+
+/// Where `h`'s payload sits in `raw`, or `.None` when the directory holds no such blob.
+/// Validates the frame's 8-byte length prefix against `BACKING_MAX_PAYLOAD` and its part end.
+priv fn std_index_range(
+    g: StdIndex,
+    raw: [u8],
+    h: blood_core.ContentDigest,
+) -> Option<(u64, u64)> fails { Demand } {
+    let .Some((frame_at, part_end)) = std_index_slot(g, raw.len, h)? else { return .None }
+    let len = std.bytes.load_u64_le(raw, frame_at)
+    if len > BACKING_MAX_PAYLOAD || len > part_end - frame_at - BACKING_FRAME_PREFIX {
+        fail Demand { address: h, damaged: true }
+    }
+    let lo = frame_at + BACKING_FRAME_PREFIX
+    .Some((lo, lo + len))
+}
+
+priv fn ensure_std_prefix_fd(
+    path: str, stamp: std.sys.Stat, mut bfd: Option<std.os.Fd>,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if path == "" || !(stamp.kind is .File) { fail DiskFault.Corrupt }
+    match bfd {
+        .None => {
+            let .Some(st) = lstat_if_present(path)? else { fail DiskFault.Corrupt }
+            if !same_stat_stamp(st, stamp) { fail DiskFault.Corrupt }
+            let .Some((fd, _)) = open_verified_regular(path, stamp)? else {
+                fail DiskFault.Corrupt
+            }
+            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, .Some(move fd))
+            close_backing_fd(move prev)
+        }
+        .Some(raw_fd) => {
+            if !same_stat_stamp(std.sys.Fs.stat_fd(raw_fd)?, stamp) { fail DiskFault.Corrupt }
+        }
+    }
+}
+
+priv fn read_std_prefix_frame(
+    fd: std.os.Fd, frame_at: u64, part_end: u64, stamp: std.sys.Stat,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if part_end < frame_at || part_end - frame_at < BACKING_FRAME_PREFIX {
+        fail DiskFault.Corrupt
+    }
+    let hdr = read_range(fd, frame_at, BACKING_FRAME_PREFIX)?
+    let len = std.bytes.load_u64_le(hdr.view_of(), 0u64)
+    if len > BACKING_MAX_PAYLOAD || len > part_end - frame_at - BACKING_FRAME_PREFIX {
+        fail DiskFault.Corrupt
+    }
+    let payload = if len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        read_range(fd, frame_at + BACKING_FRAME_PREFIX, len)?
+    }
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, stamp) { fail DiskFault.Corrupt }
+    move payload
+}
+
+/// Read one demanded frame `h` from a mounted lazy `std_prefix` into owned bytes,
+/// verifying `same_stat_stamp` before and after the read and `blob_id` via [[Forest.admit]].
+/// Returns `true` when `h` is resident (or newly admitted into `backing_admitted`), `false`
+/// when `h` is absent from the directory, and fails `DiskFault.Corrupt` on any damage or
+/// stamp drift without modifying `pages`.
+priv fn load_std_index_page(
+    g: StdIndex,
+    mut pages: Forest,
+    mut bfd: Option<std.os.Fd>,
+    h: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if h.is_zero() || pages.objects.contains(h) || pages.ranges.contains(h) { return true }
+    let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
+    let .Some((frame_at, part_end)) = hit else { return false }
+    ensure_std_prefix_fd(g.path, g.stamp, mut bfd)?
+    let .Some(raw_fd) = bfd else { fail DiskFault.Corrupt }
+    let payload = read_std_prefix_frame(raw_fd, frame_at, part_end, g.stamp)?
+    pages.admit(h, move payload) ?? fail DiskFault.Corrupt
+    let _ = pages.backing_admitted.insert(h)
+    true
+}
+
+priv fn load_std_prefix_page(
+    mut pages: Forest, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if h.is_zero() || pages.objects.contains(h) || pages.ranges.contains(h) { return true }
+    if pages.std_raw is .Resident(_) { return pages.has(h) }
+    let .Some(g) = std.mem.replace<Option<StdIndex>>(mut pages.std_prefix, .None) else {
+        return false
+    }
+    let outcome: Result<bool, AdmitBatchFault> = try {
+        .Ok(load_std_index_page(g, mut pages, mut bfd, h)?)
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    pages.std_prefix = .Some(move g)
+    match move outcome {
+        .Ok(hit) => hit
+        .Err(.Disk(f)) => fail f
+        .Err(.Io(e)) => fail e
+    }
+}
+
+priv fn admit_genesis_roots(
+    mut pages: Forest, mut bfd: Option<std.os.Fd>, base: blood_core.Snapshot,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    for h in [base.image.definitions, base.image.bindings, base.image.assets, base.indexes] {
+        if !load_std_prefix_page(mut pages, mut bfd, h)? { fail DiskFault.Corrupt }
+    }
+    let ix = pages.indexes(base) ?? fail DiskFault.Corrupt
+    for h in [ix.names, ix.candidates, ix.references, ix.retired, ix.asset_paths, ix.members] {
+        if !load_std_prefix_page(mut pages, mut bfd, h)? { fail DiskFault.Corrupt }
+    }
+}
+
+/// Pre-admit radix pages touched by `edits` against a lazy `std_prefix` via the shared
+/// [[prepare_admit_at]] walk (`tip = base`, `serial == 0` so `issued == 0`).
+priv fn preadmit_genesis_pages(
+    mut s: Session, mut pages: Forest, mut bfd: Option<std.os.Fd>,
+    base: blood_core.Snapshot, edits: [blood_core.EditOp],
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if edits.len == 0 {
+        admit_genesis_roots(mut pages, mut bfd, base)?
+        return
+    }
+    if s.dir == "" { return }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let prev = std.mem.replace(mut s.store.pages, std.mem.replace(mut pages, Forest.new()))
+    let outcome: Result<(), AdmitBatchFault> = try {
+        prepare_admit_at(mut s, fd, mut bfd, base, base, edits)?
+        .Ok(())
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    pages = std.mem.replace(mut s.store.pages, move prev)
+    match move outcome {
+        .Ok(()) => ()
+        .Err(.Disk(d)) => fail d
+        .Err(.Io(e)) => fail e
+    }
+}
+
+/// The same allocation, validation and single genesis parent as the
+/// two-layer import. Only fresh project declarations are admissible here:
+/// an update or delete could otherwise invalidate the proof substrate.
+pub fn Session.prepare_genesis(mut s: Session, move g: StdGenesis, edits: Vec<blood_core.EditOp>) -> Result<blood_core.Snapshot, blood_core.Conflict> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.store.serial != 0 || s.store.writer == g.index.directory.writer || s.current() != genesis() { return .Err(.InvalidBatch) }
+    for edit in edits { if !(edit is .CreateDef { birth: .Fresh(_), .. }) { return .Err(.InvalidBatch) } }
+    s.admit_history()?
+    let restarts = 0u64
+    let result = stage_genesis(mut s, move g, edits, mut restarts)?
+    if result is .Ok(tip) { s.checkout(tip) ?? fail DiskFault.Corrupt }
+    result
+}
+
+priv fn stage_genesis(
+    mut s: Session,
+    move g: StdGenesis,
+    edits: Vec<blood_core.EditOp>,
+    mut restarts: u64,
+) -> Result<blood_core.Snapshot, blood_core.Conflict>
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let base = g.snapshot()
+    let pages = Forest.new()
+    pages.std_prefix = .Some(move g.index)
+    pages.std_raw = move g.raw
+    let picks = Vec.with_capacity<u64>(edits.len())
+    for i in 0..edits.len() { picks.push(i) }
+    let ids = Map.with_capacity<blood_core.DraftId, blood_core.DefId>(edits.len())
+    let writer = s.store.writer
+    let (p, edges) = match (try seal_fresh_layer(
+        mut pages, edits, picks.view_of(), writer, true, mut ids,
+    )) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    let lazy = has_lazy_std_prefix(pages)
+    if lazy {
+        preadmit_genesis_pages(mut s, mut pages, mut bfd, base, edits.view_of())?
+    }
+    let mark = pages.mark()
+    let first_edges: Option<Map<blood_core.ContentDigest, SealedEdges>> = .Some(move edges)
+    let tip = loop {
+        let step: Result<blood_core.Snapshot, Demand> = try {
+            let snap = match std.mem.replace(mut first_edges, .None) {
+                .Some(sealed) => {
+                    materialize_with(mut pages, base, p, .One(genesis().id()), move sealed)?
+                }
+                .None => materialize(mut pages, base, p, .One(genesis().id()))?
+            }
+            .Ok(snap)
+        } catch {
+            Demand { address, damaged } => .Err(Demand { address, damaged })
+            e => return .Err(e)
+        }
+        match step {
+            .Ok(snap) => break snap
+            .Err(miss) => {
+                pages.rewind(mark)
+                if !lazy || miss.damaged || miss.address.is_zero() || pages.has(miss.address) {
+                    fail DiskFault.Corrupt
+                }
+                if !load_std_prefix_page(mut pages, mut bfd, miss.address)? {
+                    fail DiskFault.Corrupt
+                }
+                restarts += 1u64
+            }
+        }
+    }
+    // Keep all base roots resident so `genesis_delta` and `publish`'s `overlay_addresses`
+    // need no extra `backing.pack` open (every tip root is either staged or a base root).
+    if lazy && edits.len() != 0 {
+        admit_genesis_roots(mut pages, mut bfd, base)?
+    }
+    let issued = p.issued
+    s.store.pages = move pages
+    s.store.versions.insert(tip.id(), tip)
+    store_set_issued(mut s.store, issued)
+    .Ok(tip)
+}
+
+/// Host-independent source for the guard check and local roots. It is
+/// deliberately not a SnapshotView: the prefix never owned this branch.
+pub fn Session.genesis_delta(s: Session, key: blood_core.ContentDigest) -> Option<(blood_core.Snapshot, Changes)> {
+    let .Some(g) = s.store.pages.std_prefix else { return .None }
+    if g.directory.key != key || s.store.serial != 1 || s.owner().generation.value != 0 { return .None }
+    let base = g.directory.tree
+    let changes = s.store.pages.changes(base, s.current()) ?? return .None
+    .Some((base, move changes))
+}
+
+priv fn raw_backing_matches_meta(raw: [u8], expected_len: u64, meta: BackingPackMeta) -> bool {
+    if raw.len != expected_len { return false }
+    let .Some(end) = pack_frame_end(raw.len) else { return false }
+    if end != meta.end { return false }
+    let .Some(got) = pack_meta_parts(raw[0u64..BACKING_PACK_HEADER], raw[end..raw.len], raw.len) else { return false }
+    got.seal == meta.seal && got.count == meta.count && got.pack_digest == meta.pack_digest && got.end == meta.end
+}
+
+priv fn mounted_backing_matches(pages: Forest, key: blood_core.ContentDigest, expected_len: u64, meta: BackingPackMeta) -> bool {
+    if pages.backing.len() != 0 && !raw_backing_matches_meta(pages.backing.view_of(), expected_len, meta) {
+        return false
+    }
+    if pages.std_prefix is .Some(g) && (g.directory.key != key || g.directory.pack != meta.pack_digest) {
+        return false
+    }
+    true
+}
+
+/// Revoke any verified-backing side-table authorization and drop any attached table.
+pub fn Session.clear_backing_genesis_table(mut s: Session) {
+    s.verified_backing_at = .None
+    let _ = s.store.swap_table([])
+}
+
+@derive(Copy)
+priv enum BackingGenesisSource { Local, Sealed }
+
+/// Verify the workspace's backing pack (private `$dir/backing` or shared toolchain pack for
+/// `$dir/backing.seal`) and `$std_root/genesis.k2` against `key`, `writer`, and `want_tree`,
+/// returning the genesis snapshot, pinned backing descriptor, and parsed pack metadata. When
+/// `load_index` is true and no pack is mounted, caches `s.backing_index` (for `.Local`) or
+/// `s.std_backing_index` (for `.Sealed`, so `load_backing_page` treats `bfd` as the shared pack).
+/// On failure `errdefer` closes `bfd`; the caller owns the returned descriptor.
+priv fn verify_backing_genesis_checked(
+    mut s: Session,
+    source: BackingGenesisSource,
+    move bfd: std.os.Fd,
+    bst: std.sys.Stat,
+    key: blood_core.ContentDigest,
+    writer: u64,
+    std_root: str,
+    want_tree: blood_core.SnapshotId,
+    load_index: bool,
+) -> (blood_core.Snapshot, std.os.Fd, BackingPackMeta)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    errdefer std.sys.close_quiet(move bfd)
+    let meta = read_backing_meta(bfd, bst.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(bfd)?, bst) { fail DiskFault.Corrupt }
+    if meta.seal != key { fail DiskFault.Corrupt }
+    let (_, meta_bytes) = read_bounded("$std_root/genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
+    let d = decode_std_directory(meta_bytes.view_of(), key, writer)?
+    if d.pack != meta.pack_digest || d.tree.id() != want_tree { fail DiskFault.Corrupt }
+    let .Some(table_bytes) = std_table_bytes(meta.count) else { fail DiskFault.Corrupt }
+    if d.slots.len() != table_bytes { fail DiskFault.Corrupt }
+    check_std_stamp(d, bst)?
+    let tree = d.tree
+    match source {
+        .Local => {
+            s.std_backing_index = .None
+            let stale_index = match s.backing_index {
+                .Some(idx) => !same_stat_stamp(bst, idx.stamp)
+                .None => false
+            }
+            if stale_index { s.backing_index = .None }
+            if load_index && !s.store.pages.mounted()
+                && s.backing_index is .None && !s.backing_index_disabled
+            {
+                let loaded = try_load_backing_index(s.dir, meta, bst.len, bst)?
+                if loaded is .Some(idx) {
+                    s.backing_index = .Some(move idx)
+                }
+            }
+        }
+        .Sealed => {
+            check_std_meta(d, meta, key)?
+            s.backing_index = .None
+            if load_index && !s.store.pages.mounted() {
+                s.std_backing_index = .Some(StdIndex {
+                    directory: move d, path: backing_pack_path(std_root), stamp: bst,
+                })
+            }
+        }
+    }
+    (tree, move bfd, meta)
+}
+
+/// Verify the workspace's backing pin and `$std_root/genesis.k2` against `key`, `writer`, and
+/// `want_tree`, returning the genesis snapshot, pinned backing descriptor, stat stamp, and
+/// parsed pack metadata. For `$dir/backing.seal`, `std_root` must match `s.std_backing_dir`.
+/// Any read, parse, or mismatch failure returns `.None` without leaking `bfd`.
+priv fn verify_backing_genesis_dir(
+    mut s: Session,
+    key: blood_core.ContentDigest,
+    writer: u64,
+    std_root: str,
+    want_tree: blood_core.SnapshotId,
+    load_index: bool,
+) -> Option<(blood_core.Snapshot, std.os.Fd, std.sys.Stat, BackingPackMeta)>
+needs { std.sys.Fs } {
+    if s.owner().generation.value == 0 || s.durable_count == 0 || s.dir == ""
+        || std_root == "" || s.store.writer == writer || s.store.serial == 0
+    {
+        return .None
+    }
+    let opened: Option<(BackingGenesisSource, std.os.Fd, std.sys.Stat)> = try {
+        match open_backing_pin(s.dir)? {
+            .Absent => .None
+            .Local(fd, st) => .Some((.Local, move fd, st))
+            .Sealed(rec) => {
+                if rec.seal != key || rec.writer != writer { return .None }
+                let .Some(bd) = s.std_backing_dir else { return .None }
+                if bd != std_root { return .None }
+                let (fd, st, _) = open_sealed_backing_pack(rec, .Some(bd.clone()))?
+                .Some((.Sealed, move fd, st))
+            }
+        }
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted
+        | DiskFault.Limit | DiskFault.Unavailable => return .None
+        std.sys.IoError { .. } => return .None
+    }
+    let .Some((source, bfd, bst)) = opened else { return .None }
+    try {
+        let (tree, fd, meta) = verify_backing_genesis_checked(
+            mut s, source, move bfd, bst, key, writer, std_root, want_tree, load_index,
+        )?
+        .Some((tree, move fd, bst, meta))
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted
+        | DiskFault.Limit | DiskFault.Unavailable => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn Session.admit_backing_genesis_delta(mut s: Session, base: blood_core.Snapshot, mut bfd: Option<std.os.Fd>) -> Changes needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    s.admit_delta_between(fd, mut bfd, base)?
+}
+
+/// Verify the store's pinned `$dir/backing` or `$dir/backing.seal` and `$std_root/genesis.k2`
+/// for a published branch (`gen >= 1`), admit only the pages the endpoint diff
+/// from `want_tree` to the current snapshot needs, and authorize `swap_table`
+/// for this exact `(serial, tip_id)`. Any mismatch or I/O failure clears
+/// authorization and returns `.None`.
+pub fn Session.backing_genesis_delta(mut s: Session, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId) -> Option<(blood_core.Snapshot, Changes)> needs { std.sys.Fs } {
+    s.clear_backing_genesis_table()
+    let .Some((base, raw_bfd, bst, meta)) = verify_backing_genesis_dir(
+        mut s, key, writer, std_root, want_tree, true,
+    ) else { return .None }
+    let bfd: Option<std.os.Fd> = .Some(move raw_bfd)
+    defer close_backing_fd(move bfd)
+    if !mounted_backing_matches(s.store.pages, key, bst.len, meta) { return .None }
+    let outcome: Option<Changes> = try {
+        Option<Changes>.Some(s.admit_backing_genesis_delta(base, mut bfd)?)
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => Option<Changes>.None
+        std.sys.IoError { .. } => Option<Changes>.None
+    }
+    let .Some(delta) = outcome else { return .None }
+    let remaining = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
+    let identity_ok: bool = match remaining {
+        .Some(raw_fd) => {
+            let ok = match (try std.sys.Fs.stat_fd(raw_fd)).ok() {
+                .Some(after) => same_stat_stamp(after, bst)
+                .None => false
+            }
+            std.sys.close_quiet(move raw_fd)
+            ok
+        }
+        .None => s.store.pages.backing.len() != 0 && raw_backing_matches_meta(s.store.pages.backing.view_of(), bst.len, meta)
+    }
+    if !identity_ok { return .None }
+    s.verified_backing_at = .Some((s.store.serial, s.store.tip_id))
+    .Some((base, move delta))
+}
+
+/// Verify `$dir/backing` or `$dir/backing.seal` and `$std_root/genesis.k2` for this exact
+/// `(serial, tip_id)` and authorize `swap_table` without admitting pages or
+/// loading a backing index. Returns false (clearing any prior authorization)
+/// on any mismatch or I/O failure.
+pub fn Session.verify_backing_genesis_table(mut s: Session, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId) -> bool needs { std.sys.Fs } {
+    s.clear_backing_genesis_table()
+    let .Some((_, bfd, bst, meta)) = verify_backing_genesis_dir(
+        mut s, key, writer, std_root, want_tree, false,
+    ) else { return false }
+    let stamp_ok = match (try std.sys.Fs.stat_fd(bfd)).ok() {
+        .Some(after) => same_stat_stamp(after, bst)
+        .None => false
+    }
+    std.sys.close_quiet(move bfd)
+    if !stamp_ok || !mounted_backing_matches(s.store.pages, key, bst.len, meta) { return false }
+    s.verified_backing_at = .Some((s.store.serial, s.store.tip_id))
+    true
+}
+
+priv fn write_genesis_pin_fallback(
+    pin: str, raw: [u8], src_mode: u16, mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let quiet = Cuts { mode: mode }
+    if !(std.os.target() is .Windows) && src_mode != 0 {
+        replace_durable_mode(pin, raw, pack_data_mode(src_mode), mut quiet)?
+    } else {
+        replace_durable(pin, raw, mut quiet)?
+    }
+    if !identical_private_pack(pin, raw)? { fail DiskFault.Corrupt }
+}
+
+@derive(Copy)
+priv enum GenesisPin { Unchanged, Private, SharedSeal }
+
+/// Write a digest-only `$dir/backing.seal` referencing `g` after confirming `g.path` still
+/// matches `g.stamp` and `g.directory`'s header/footer and slot-table metadata.
+priv fn pin_genesis_seal(
+    dir: str,
+    g: StdIndex,
+    mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
+    let meta = read_std_pack_meta(g.path, g.stamp)?
+    check_std_meta(g.directory, meta, g.directory.key)?
+    let rec = BackingSeal {
+        seal: g.directory.key,
+        pack_digest: g.directory.pack,
+        len: g.stamp.len,
+        count: meta.count,
+        writer: g.directory.writer,
+    }
+    let raw = backing_seal_bytes(rec)?
+    let quiet = Cuts { mode: mode }
+    replace_durable(backing_seal_path(dir), raw.view_of(), mut quiet)?
+    sync_directory(dir, mut quiet)?
+}
+
+/// Under the owner's exclusive lock, after the exact anchor recheck. When `std_backing_dir`
+/// matches `g.path`, writes a digest-only `$dir/backing.seal` (zero paths or links) and returns
+/// `.SharedSeal`. Otherwise stages a private-inode `$dir/backing` copy (never a hard link to
+/// the shared `std-store` or cache pack) through [[stage_private_pack_copy]] and returns
+/// `.Private`: for `StdPack.Resident`, [[identical_private_pack]] verifies exact bytes and
+/// single-link ownership; for `StdPack.Lazy`, [[read_private_pack]] reads the landed pin once
+/// and [[std_index_verify]] checks `BACKING_DOMAIN`, frame tiling, and every slot-to-`blob_id`
+/// bijection before committing or writing `backing.idx`. No failure leaves `$dir/backing` or
+/// `$dir/backing.seal` behind for a later audit.
+priv fn pin_genesis(
+    dir: str,
+    g: StdIndex,
+    pack: StdPack,
+    mode: std.os.SyncMode,
+    std_backing_dir: Option<str> = .None,
+) -> GenesisPin needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let pin = "$dir/backing"
+    discard_backing(dir)?
+    errdefer { discard_backing(dir) ?? () }
+    if std_backing_dir is .Some(root) && root != "" && g.path == backing_pack_path(root) {
+        if pack is .Resident(raw) {
+            if raw.len() != g.stamp.len { fail DiskFault.Corrupt }
+            std_index_verify(g, raw.view_of())?
+        }
+        pin_genesis_seal(dir, g, mode)?
+        return .SharedSeal
+    }
+    let size_ok = match pack {
+        .Lazy => {
+            if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
+            true
+        }
+        .Resident(raw) => g.stamp.len == raw.len()
+    }
+    let can_copy = g.path != "" && g.stamp.kind is .File && size_ok &&
+        g.stamp.file_id() is .Some(_)
+    let copied = false
+    if can_copy {
+        let staged_tmp: Option<(str, std.sys.Stat)> = try {
+            .Some(stage_private_pack_copy(g.path, pin, g.stamp, .Some(mode))?)
+        } catch {
+            DiskFault.Superseded | DiskFault.Corrupt | DiskFault.Unavailable | DiskFault.Limit => {
+                .None
+            }
+            std.sys.IoError { .. } => .None
+            err => fail err
+        }
+        if staged_tmp is .Some((tmp, copy_st)) {
+            let renamed = false
+            commit_staged_pack(tmp, pin, copy_st, mut renamed)?
+            copied = true
+        }
+    }
+    let idx_bytes: Option<Vec<u8>> = match pack {
+        .Lazy => {
+            let verified = if copied {
+                let .Some(pinned) = read_private_pack(pin, g.stamp.len)? else {
+                    fail DiskFault.Corrupt
+                }
+                std_index_verify(g, pinned.view_of())?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                move pinned
+            } else {
+                let loaded = read_verified_std_pack(g)?
+                write_genesis_pin_fallback(pin, loaded.view_of(), g.stamp.mode, mode)?
+                move loaded
+            }
+            backing_index_from_std(g, verified.view_of())
+        }
+        .Resident(raw) => {
+            if copied {
+                if !identical_private_pack(pin, raw.view_of())? { fail DiskFault.Corrupt }
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+            } else {
+                write_genesis_pin_fallback(pin, raw.view_of(), g.stamp.mode, mode)?
+            }
+            backing_index_from_std(g, raw.view_of())
+        }
+    }
+    if idx_bytes is .Some(encoded) {
+        try_write_backing_index(dir, encoded.view_of())
+    }
+    .Private
+}
+
+/// Carry a query's immutable side table across a worker horizon without making
+/// it a K2 input or persisting it. Allowed only for a `gen == 0` session with a
+/// mounted `std_prefix`, or a `gen >= 1` session whose `backing_genesis_delta`
+/// or `verify_backing_genesis_table` verified `$dir/backing` and `genesis.k2`
+/// for this exact `(serial, tip_id)`. It is visible only on this exact
+/// preparation.
+priv fn Session.allows_genesis_table(s: Session) -> bool {
+    if s.store.serial == 1 && s.owner().generation.value == 0 && s.store.pages.std_prefix is .Some(_) {
+        return true
+    }
+    s.store.serial >= 1 && s.verified_backing_at == .Some((s.store.serial, s.store.tip_id))
+}
+
+pub fn Session.swap_table(mut s: Session, move table: Vec<u8>) -> Vec<u8> {
+    if table.len() != 0 && !s.allows_genesis_table() { return [] }
+    s.store.swap_table(move table)
+}
+
+priv fn Store.swap_table(mut s: Store, move table: Vec<u8>) -> Vec<u8> {
+    let at: Option<(u64, blood_core.SnapshotId)> = if table.len() == 0 { .None } else { .Some((s.serial, s.tip_id)) }
+    s.pages.swap_table(at, move table)
+}
+
+pub fn Store.genesis_table(s: Store, at: blood_core.SnapshotId) -> [u8] from { s } {
+    if s.serial == 0 || s.tip_id != at || s.pages.table_at != .Some((s.serial, at)) { return s.pages.table.view_of()[0..0] }
+    s.pages.table.view_of()
+}
+
+priv fn Forest.swap_table(
+    mut f: Forest,
+    at: Option<(u64, blood_core.SnapshotId)>,
+    move table: Vec<u8>,
+) -> Vec<u8> {
+    f.table_at = at
+    let old = move f.table
+    f.table = move table
+    old
+}

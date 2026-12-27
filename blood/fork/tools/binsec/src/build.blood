@@ -1,0 +1,197 @@
+/// Staging, building, verifying, and smoke-testing the pure-Blood BINSEC ELF harness.
+namespace blood_binsec;
+
+pub struct BuildConfig {
+    pub root: str,
+    pub blood_bin: str,
+    pub bin_out: str,
+    pub blood_cpu: str,
+    pub blood_lto: str,
+    pub skip_smoke: bool,
+}
+
+priv fn copy_tree_clean(src: str, dst: str) needs { std.sys.Fs } fails { DriverError } {
+    try {
+        std.sys.Fs.create_dir(dst)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "mkdir $p: $kind" },
+    }
+    let entries = try {
+        std.sys.Fs.list(src)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "list $p: $kind" },
+    }
+    for e in entries {
+        if e.name == ".blood" { continue }
+        let from_path = std.path.join(src, e.name)
+        let to_path = std.path.join(dst, e.name)
+        match e.kind {
+            .Dir => copy_tree_clean(from_path, to_path)?,
+            .File => {
+                let _ = try {
+                    std.sys.Fs.copy_file(from_path, to_path)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail .Runtime { message: "copy $p: $kind" },
+                }
+            },
+            _ => fail .Runtime { message: "cannot stage non-regular entry: $from_path" },
+        }
+    }
+}
+
+priv fn resolve_blood_binary(spec: str) -> str needs { std.sys.Env, std.sys.Fs } fails { DriverError } {
+    if spec.contains("/") {
+        let abs = try {
+            std.path.resolve(spec)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail .Usage { message: "resolve --blood $p: $kind" },
+        }
+        let st = try {
+            std.sys.Fs.stat(abs)?
+        } catch {
+            std.sys.IoError { .. } => fail .Usage { message: "blood compiler is not a readable regular file: $abs" },
+        }
+        if !(st.kind is .File) || (st.mode & 73u16) == 0u16 {
+            fail .Usage { message: "blood compiler is not executable: $abs" }
+        }
+        return abs
+    }
+    let found = std.sys.which(spec, .BinaryOnly) ?? fail .Usage { message: "blood compiler not found on PATH: $spec" }
+    try {
+        std.path.resolve(found)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Usage { message: "resolve $p: $kind" },
+    }
+}
+
+pub fn has_exported_text_symbol(nm_out: str, sym: str) -> bool {
+    for line in std.text.lines(nm_out) {
+        let cols = split_ws(line)
+        if cols.len() == 3 && is_lower_hex(cols[0]) && cols[1] == "T" && cols[2] == sym {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_harness(cfg: BuildConfig, targets: Vec<Target>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { DriverError }
+{
+    let uname_out = run_capture(env_command("uname", [], ["-sm"]), "uname -sm")?
+    require_exit_zero(uname_out, "uname -sm")?
+    let host = trim_ascii(uname_out.stdout)
+    if host != "Linux x86_64" {
+        fail .Usage { message: "building the BINSEC ELF harness requires Linux x86_64 (got $host)" }
+    }
+
+    let blood_abs = resolve_blood_binary(cfg.blood_bin)?
+    require_cmd_on_path("readelf")?
+    require_cmd_on_path("nm")?
+
+    check_output_file_arg(cfg.bin_out, "--bin destination")?
+
+    let root_pkg = std.path.join(cfg.root, "package.blood")
+    let root_std = std.path.join(cfg.root, "std")
+    let root_tls = std.path.join(std.path.join(cfg.root, "pkg"), "tls")
+    let hdir = harness_dir(cfg.root)
+    if !is_regular_file(root_pkg) { fail .Runtime { message: "missing $root_pkg" } }
+    if !is_dir(root_std) { fail .Runtime { message: "missing $root_std" } }
+    if !is_dir(root_tls) { fail .Runtime { message: "missing $root_tls" } }
+
+    let parent_res = try std.path.parent(cfg.bin_out)
+    if parent_res is .Ok(parent) {
+        make_dir_all_checked(parent)?
+    }
+
+    let stage_dir = make_temp_dir("blood-binsec-stage")?
+    defer remove_tree_quiet(stage_dir)
+
+    let ws_dir = std.path.join(stage_dir, "ws")
+    let db_dir = std.path.join(stage_dir, "db")
+    let bin_tmp = std.path.join(stage_dir, "harness.tmp")
+    try {
+        std.sys.Fs.create_dir(ws_dir)?
+        let _ = std.sys.Fs.copy_file(root_pkg, std.path.join(ws_dir, "package.blood"))?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "stage $p: $kind" },
+    }
+    copy_tree_clean(root_std, std.path.join(ws_dir, "std"))?
+    let ws_pkg = std.path.join(ws_dir, "pkg")
+    try {
+        std.sys.Fs.create_dir(ws_pkg)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "mkdir $p: $kind" },
+    }
+    copy_tree_clean(root_tls, std.path.join(ws_pkg, "tls"))?
+    copy_tree_clean(hdir, std.path.join(ws_dir, "harness"))?
+    write_text_atomic(
+        std.path.join(ws_dir, "workspace.blood"),
+        "Workspace {\n    members: [\"std\", \"pkg/tls\", \"harness\"]\n}\n",
+    )?
+
+    print_out("building harness with $blood_abs (BLOOD_CPU=${cfg.blood_cpu}, BLOOD_LTO=${cfg.blood_lto}, BLOOD_STD_STORE=0)\n")
+
+    let extra_env: Vec<str> = [
+        "BLOOD_STD_STORE=0",
+        "BLOOD_CPU=${cfg.blood_cpu}",
+        "BLOOD_LTO=${cfg.blood_lto}",
+        "BLOOD_DB=$db_dir",
+    ]
+    let build_args: Vec<str> = [
+        "build",
+        "--release",
+        "--symbols",
+        "--export-rt",
+        "binsec_harness.main",
+        "-o",
+        bin_tmp.clone(),
+    ]
+    let build_cmd = env_command(blood_abs, extra_env, build_args)
+    std.sys.in_dir(mut build_cmd, ws_dir)
+    let build_out = run_capture(build_cmd, "blood build")?
+    if build_out.stdout.len() > 0 { print_out(build_out.stdout) }
+    if build_out.stderr.len() > 0 { print_err(build_out.stderr) }
+    require_exit_zero(build_out, "blood build")?
+
+    let built_st = try {
+        std.sys.Fs.stat(bin_tmp)?
+    } catch {
+        std.sys.IoError { .. } => fail .Runtime { message: "build did not produce executable: $bin_tmp" },
+    }
+    if !(built_st.kind is .File) || (built_st.mode & 73u16) == 0u16 {
+        fail .Runtime { message: "build did not produce executable: $bin_tmp" }
+    }
+
+    let hdr = run_capture(env_command("readelf", [], ["-h", "--", bin_tmp.clone()]), "readelf -h")?
+    require_exit_zero(hdr, "readelf -h")?
+    if !hdr.stdout.contains("ELF64") { fail .Runtime { message: "harness is not ELF64" } }
+    if !hdr.stdout.contains("X86-64") { fail .Runtime { message: "harness is not x86-64" } }
+
+    let nm = run_capture(env_command("nm", [], ["-n", "--", bin_tmp.clone()]), "nm -n")?
+    require_exit_zero(nm, "nm -n")?
+    for t in targets {
+        if !has_exported_text_symbol(nm.stdout, t.symbol) {
+            fail .Runtime { message: "compiled harness is missing exported symbol: ${t.symbol}" }
+        }
+    }
+
+    if !cfg.skip_smoke {
+        let smoke_cmd = std.sys.command(bin_tmp)
+        let smoke_out = run_capture(smoke_cmd, "harness smoke execution")?
+        if smoke_out.stdout.len() > 0 { print_out(smoke_out.stdout) }
+        if smoke_out.stderr.len() > 0 { print_err(smoke_out.stderr) }
+        require_exit_zero(smoke_out, "harness smoke execution")?
+    }
+
+    let _ = try {
+        std.sys.Fs.copy_file_with(
+            bin_tmp,
+            cfg.bin_out,
+            std.sys.CopyOptions { overwrite: .Replace, mode: .Preserve },
+        )?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail .Runtime { message: "publish harness $p: $kind" },
+    }
+    print_out("harness ready: ${cfg.bin_out}\n")
+}

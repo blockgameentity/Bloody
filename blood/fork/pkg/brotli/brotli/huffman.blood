@@ -1,0 +1,898 @@
+/// Canonical prefix-code tables, decoding helpers, and simple/complex code readers.
+namespace brotli
+
+/// A canonical prefix code: an eight-bit root table with per-prefix subtables, and `single >= 0`
+/// when the code has one symbol and consumes no bits at all.
+pub struct Huffman {
+    pub table: buf<u32>
+    pub single: i32
+}
+
+priv fn huffman_empty() -> Huffman {
+    Huffman { table: std.buf.new<u32>(), single: -1 }
+}
+
+/// Counts code lengths, collects packed `(symbol << 4) | len` entries into `syms`, verifies the
+/// Kraft invariant, and returns `(used, only_symbol, max_len)`.
+@overflow(wrap)
+priv fn huff_count_and_check(
+    lengths: [u8],
+    alphabet: u64,
+    mut counts: [u16],
+    mut syms: [u16],
+) -> (u64, u64, u64) fails { Error } {
+    if alphabet > CMD_SYMBOLS || alphabet > lengths.len { fail Error.InvalidStream }
+    let used: u64 = 0u64
+    let only: u64 = 0u64
+    let max_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < alphabet {
+        let len: u64 = lengths[i].to_u64()
+        if len != 0u64 {
+            if len > MAX_BITS { fail Error.InvalidStream }
+            counts[len] += 1u16
+            syms[used] = ((i << 4u64) | len).to_u16()
+            only = i
+            if len > max_len { max_len = len }
+            used += 1u64
+        }
+        i += 1u64
+    }
+    if used == 0u64 { fail Error.InvalidStream }
+    if used == 1u64 { return (1u64, only, max_len) }
+    let left: i64 = 1
+    let l: u64 = 1u64
+    while l <= MAX_BITS {
+        left = (left << 1) - counts[l].to_i64()
+        if left < 0 { fail Error.InvalidStream }
+        l += 1u64
+    }
+    if left != 0 { fail Error.InvalidStream }
+    (used, only, max_len)
+}
+
+/// Builds the 5-bit (32-slot) code-length Huffman table directly into `dst[0..32]` with
+/// compile-time constant masks so LLVM drops all bounds checks (no `root_max` or `sorted`).
+@inline
+@overflow(wrap)
+priv fn huff_build_cl(
+    counts: [u16],
+    lengths: [u8],
+    used: u64,
+    only: u64,
+    mut dst: [u16],
+) {
+    if counts.len < 6u64 || lengths.len < 18u64 || dst.len < 32u64 { return }
+    if used == 1u64 {
+        let slot: u16 = (only.to_u32() << 4u32).to_u16()
+        let i: u64 = 0u64
+        while i < 32u64 { dst[i & 31u64] = slot; i += 1u64 }
+        return
+    }
+    let next_code: [u32; 6] = [0u32; 6]
+    let code: u32 = 0u32
+    let l: u64 = 1u64
+    while l <= 5u64 {
+        code = (code + counts[l - 1u64].to_u32()) << 1u32
+        next_code[l] = code
+        l += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < 18u64 {
+        let len: u64 = lengths[ci].to_u64()
+        if len != 0u64 && len <= 5u64 {
+            let fwd: u32 = next_code[len]
+            next_code[len] = fwd + 1u32
+            let rev: u64 = std.compress.deflate.reverse_bits(fwd & 31u32, len).to_u64() & 31u64
+            let slot: u16 = ((ci << 4u64) | len).to_u16()
+            let step: u64 = 1u64 << len
+            let idx: u64 = rev
+            while idx < 32u64 {
+                dst[idx & 31u64] = slot
+                idx += step
+            }
+        }
+        ci += 1u64
+    }
+}
+
+/// Fills a packed `u16` decoding table at `dst[0..size]` (fixed 8-bit root, 256 root slots)
+/// and returns `size`. `syms[0..used]` holds `(symbol << 4) | len` entries in ascending symbol
+/// order. `root_max[0..256]` is scratch space (need not be zeroed on entry or exit): whenever
+/// `max_len > ROOT_BITS`, every canonical prefix in `[fwd_start, ROOT_SIZE)` is overwritten.
+@overflow(wrap)
+priv fn huff_build_u16(
+    counts: [u16],
+    syms: [u16],
+    used: u64,
+    only: u64,
+    max_len: u64,
+    mut sorted: [u16],
+    mut root_max: [u8],
+    mut dst: [u16],
+) -> u64 {
+    if counts.len < 16u64 || max_len > MAX_BITS || root_max.len < ROOT_SIZE || syms.len < used || sorted.len < used { return 0u64 }
+    let need_dst: u64 = if max_len <= ROOT_BITS { ROOT_SIZE } else if used <= 256u64 { MAX_HUFF_256 } else { MAX_HUFF_TABLE }
+    if dst.len < need_dst { return 0u64 }
+    if used == 1u64 {
+        let slot: u16 = (only.to_u32() << 4u32).to_u16()
+        let i: u64 = 0u64
+        while i < ROOT_SIZE { dst[i & ROOT_MASK] = slot; i += 1u64 }
+        return ROOT_SIZE
+    }
+    let offs: [u16; 16] = [0u16; 16]
+    let acc: u16 = 0u16
+    let l: u64 = 1u64
+    while l <= max_len {
+        offs[l & 15u64] = acc
+        acc += counts[l & 15u64]
+        l += 1u64
+    }
+    let i: u64 = 0u64
+    while i < used {
+        let slot: u16 = syms[i]
+        let lv: u64 = (slot & 15u16).to_u64()
+        let p: u64 = offs[lv].to_u64()
+        offs[lv] = (p + 1u64).to_u16()
+        if p < used { sorted[p] = slot }
+        i += 1u64
+    }
+    let root_lim: u64 = if max_len < ROOT_BITS { max_len } else { ROOT_BITS }
+    let fwd: u32 = 0u32
+    let si: u64 = 0u64
+    let len: u64 = 1u64
+    while len <= root_lim {
+        let cnt: u64 = counts[len & 15u64].to_u64()
+        if cnt != 0u64 {
+            let end_si: u64 = si + cnt
+            if end_si > used { return 0u64 }
+            if len == 8u64 {
+                while si < end_si {
+                    let rev: u64 = std.compress.deflate.reverse_bits(fwd & 255u32, 8u64).to_u64() & ROOT_MASK
+                    dst[rev] = sorted[si]
+                    fwd += 1u32
+                    si += 1u64
+                }
+            } else if len == 7u64 {
+                while si < end_si {
+                    let rev: u64 = std.compress.deflate.reverse_bits(fwd & 255u32, 7u64).to_u64() & 127u64
+                    let slot: u16 = sorted[si]
+                    dst[rev] = slot
+                    dst[rev + 128u64] = slot
+                    fwd += 1u32
+                    si += 1u64
+                }
+            } else if len == 6u64 {
+                while si < end_si {
+                    let rev: u64 = std.compress.deflate.reverse_bits(fwd & 255u32, 6u64).to_u64() & 63u64
+                    let slot: u16 = sorted[si]
+                    dst[rev] = slot
+                    dst[rev + 64u64] = slot
+                    dst[rev + 128u64] = slot
+                    dst[rev + 192u64] = slot
+                    fwd += 1u32
+                    si += 1u64
+                }
+            } else {
+                let step: u64 = 1u64 << len
+                let smask: u64 = step - 1u64
+                while si < end_si {
+                    let idx: u64 = std.compress.deflate.reverse_bits(fwd & 255u32, len).to_u64() & smask
+                    let slot: u16 = sorted[si]
+                    while idx < ROOT_SIZE {
+                        dst[idx & ROOT_MASK] = slot
+                        dst[(idx + step) & ROOT_MASK] = slot
+                        dst[(idx + (step << 1u64)) & ROOT_MASK] = slot
+                        dst[(idx + step + (step << 1u64)) & ROOT_MASK] = slot
+                        idx += step << 2u64
+                    }
+                    fwd += 1u32
+                    si += 1u64
+                }
+            }
+        }
+        fwd <<= 1u32
+        len += 1u64
+    }
+    if max_len <= ROOT_BITS { return ROOT_SIZE }
+    let fwd_sub: u32 = fwd
+    let fwd_start: u64 = (fwd >> 1u32).to_u64() & ROOT_MASK
+    let si_sub: u64 = si
+    let l2: u64 = ROOT_BITS + 1u64
+    while l2 <= max_len {
+        let cnt: u64 = counts[l2 & 15u64].to_u64()
+        if cnt != 0u64 {
+            let sh: u32 = (l2 - ROOT_BITS).to_u32()
+            let p_lo: u64 = (fwd >> sh).to_u64() & ROOT_MASK
+            let p_hi: u64 = ((fwd + cnt.to_u32() - 1u32) >> sh).to_u64() & ROOT_MASK
+            let p: u64 = p_lo
+            while p <= p_hi {
+                root_max[p & ROOT_MASK] = l2.to_u8()
+                p += 1u64
+            }
+            fwd += cnt.to_u32()
+        }
+        fwd <<= 1u32
+        l2 += 1u64
+    }
+    let cursor: u64 = ROOT_SIZE
+    let p: u64 = fwd_start
+    while p < ROOT_SIZE {
+        let longest: u64 = root_max[p & ROOT_MASK].to_u64()
+        if longest > ROOT_BITS {
+            let r: u64 = std.compress.deflate.reverse_bits(p.to_u32(), ROOT_BITS).to_u64() & ROOT_MASK
+            dst[r] = ((cursor << 4u64) | longest).to_u16()
+            cursor += 1u64 << (longest - ROOT_BITS)
+        }
+        p += 1u64
+    }
+    let fwd2: u32 = fwd_sub
+    let si2: u64 = si_sub
+    let l3: u64 = ROOT_BITS + 1u64
+    while l3 <= max_len {
+        let cnt: u64 = counts[l3 & 15u64].to_u64()
+        if cnt != 0u64 {
+            let end_si: u64 = si2 + cnt
+            if end_si > used { return 0u64 }
+            let sh: u64 = l3 - ROOT_BITS
+            let sh32: u32 = sh.to_u32()
+            let step: u64 = 1u64 << sh
+            let smask: u32 = (step - 1u64).to_u32()
+            let prev_pf: u64 = 256u64
+            let off: u64 = ROOT_SIZE
+            let end: u64 = 0u64
+            while si2 < end_si {
+                let slot: u16 = sorted[si2]
+                let pf: u64 = (fwd2 >> sh32).to_u64() & ROOT_MASK
+                if pf != prev_pf {
+                    prev_pf = pf
+                    let r: u64 = std.compress.deflate.reverse_bits(pf.to_u32(), ROOT_BITS).to_u64() & ROOT_MASK
+                    let re: u64 = dst[r].to_u64()
+                    off = re >> 4u64
+                    end = 1u64 << ((re & 15u64) - ROOT_BITS)
+                }
+                let idx: u64 = std.compress.deflate.reverse_bits(fwd2 & smask, sh).to_u64()
+                if end == step {
+                    dst[off + idx] = slot
+                } else {
+                    while idx < end {
+                        dst[off + idx] = slot
+                        idx += step
+                    }
+                }
+                fwd2 += 1u32
+                si2 += 1u64
+            }
+        }
+        fwd2 <<= 1u32
+        l3 += 1u64
+    }
+    cursor
+}
+
+/// Compact reusable scratch buffers for building multiple Huffman tables (3,072 B total, down from
+/// 18,112 B: no `lengths`, `packed`, `l_offs`, `d_offs`, `table`, or `cmd_table`).
+/// `root_max` needs no clearing between calls; `huff_build_u16` writes every active prefix range.
+priv struct HuffScratch {
+    priv syms: [u16; 704]
+    priv sorted: [u16; 704]
+    priv root_max: [u8; 256]
+}
+
+@inline
+priv fn huff_scratch_new() -> HuffScratch {
+    HuffScratch {
+        syms: [0u16; 704],
+        sorted: [0u16; 704],
+        root_max: [0u8; 256],
+    }
+}
+
+/// Widens a packed `u16` table (`root_bits == ROOT_BITS`) into a standalone `Huffman`.
+@overflow(wrap)
+priv fn widen_huffman(src: [u16], sz: u64) -> Huffman {
+    if sz == 0u64 { return huffman_empty() }
+    let e0: u64 = src[0u64].to_u64()
+    if (e0 & 15u64) == 0u64 {
+        return Huffman { table: std.buf.new<u32>(), single: (e0 >> 4u64).to_i32() }
+    }
+    let table: buf<u32> = std.buf.filled<u32>(sz, 0u32)
+    {
+        let _ts: [u32] = table.slice_mut(0u64, sz)
+        let i: u64 = 0u64
+        while i < ROOT_SIZE {
+            let e: u64 = src[i].to_u64()
+            let low: u64 = e & 15u64
+            let hi: u32 = (e >> 4u64).to_u32()
+            if low <= ROOT_BITS {
+                _ts[i] = (hi << 8u32) | low.to_u32()
+            } else {
+                _ts[i] = (hi << 8u32) | 0x80u32 | (low - ROOT_BITS).to_u32()
+            }
+            i += 1u64
+        }
+        while i < sz {
+            let e: u64 = src[i].to_u64()
+            _ts[i] = ((e >> 4u64).to_u32() << 8u32) | (e & 15u64).to_u32()
+            i += 1u64
+        }
+    }
+    Huffman { table: move table, single: -1 }
+}
+
+/// Builds a decoding table from a code-length vector of alphabet entries.
+priv fn huffman_from(lengths: [u8], alphabet: u64) -> Huffman fails { Error } {
+    let counts: [u16; 16] = [0u16; 16]
+    let syms: [u16; 704] = [0u16; 704]
+    let (used, only, max_len): (u64, u64, u64) = huff_count_and_check(lengths, alphabet, mut counts, mut syms)?
+    if used == 1u64 {
+        return Huffman { table: std.buf.new<u32>(), single: only.to_i32() }
+    }
+    let sorted: [u16; 704] = [0u16; 704]
+    let root_max: [u8; 256] = [0u8; 256]
+    let scratch: [u16; 1088] = [0u16; 1088]
+    let sz: u64 = huff_build_u16(counts, syms, used, only, max_len, mut sorted, mut root_max, mut scratch)
+    widen_huffman(scratch, sz)
+}
+
+/// Decodes one symbol using the eight-bit root table and per-prefix subtables, masking out any
+/// uncredited bits when fewer than the looked-up width remain at the end of the stream.
+@inline
+@overflow(wrap)
+priv fn hdecode(input: [u8], mut b: Bits, h: Huffman) -> u16 fails { Error } {
+    if h.single >= 0 { return h.single.to_u16() }
+    if b.count < MAX_BITS { bits_fill(input, mut b) }
+    let tbl: [u32] = h.table.view_of()
+    if tbl.len < ROOT_SIZE { fail Error.InvalidStream }
+    let look: u64 = if b.count >= ROOT_BITS { b.buffer } else { b.buffer & bits_mask(b.count) }
+    let entry: u32 = tbl[look & ROOT_MASK]
+    let low: u64 = (entry & 0xff).to_u64()
+    if (low & 0x80) == 0 {
+        if low == 0 || low > ROOT_BITS { fail Error.InvalidStream }
+        if low > b.count { fail Error.Truncated }
+        drop_bits(mut b, low)
+        return ((entry >> 8) & 0xffff).to_u16()
+    }
+    let extra: u64 = low & 0x7f
+    if extra == 0 || extra > MAX_BITS - ROOT_BITS { fail Error.InvalidStream }
+    let need_sub: u64 = ROOT_BITS + extra
+    let slook: u64 = (if b.count >= need_sub { b.buffer } else { b.buffer & bits_mask(b.count) }) >> ROOT_BITS
+    let at: u64 = (entry >> 8).to_u64() + (slook & bits_mask(extra))
+    if at >= tbl.len { fail Error.InvalidStream }
+    let sub: u32 = tbl[at]
+    let len: u64 = (sub & 0xff).to_u64()
+    if len == 0 || len > MAX_BITS { fail Error.InvalidStream }
+    if len > b.count { fail Error.Truncated }
+    drop_bits(mut b, len)
+    ((sub >> 8) & 0xffff).to_u16()
+}
+
+/// Inline register-resident safe 8-bit-root `u16` Huffman lookup for short streams and tails.
+@inline(always)
+@overflow(wrap)
+priv fn hdecode_u16_inline(
+    input: [u8],
+    in_lim8: u64,
+    has8: bool,
+    pool: [u16],
+    base: u64,
+    mut at: u64,
+    mut buffer: u64,
+    mut count: u64,
+) -> u64 fails { Error } {
+    if count < MAX_BITS {
+        if has8 && at <= in_lim8 {
+            buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+            at += (63u64 - count) >> 3u64
+            count |= 56u64
+        } else {
+            let nb: Bits = bits_fill_slow(input, Bits { at: at, buffer: buffer, count: count })
+            at = nb.at; buffer = nb.buffer; count = nb.count
+        }
+    }
+    let look: u64 = if count >= ROOT_BITS { buffer } else { buffer & bits_mask(count) }
+    let entry: u64 = pool[base + (look & ROOT_MASK)].to_u64()
+    let low: u64 = entry & 15u64
+    if low == 0u64 { return entry >> 4u64 }
+    if low <= ROOT_BITS {
+        if low > count { fail Error.Truncated }
+        buffer >>= low
+        count -= low
+        return entry >> 4u64
+    }
+    let extra: u64 = low - ROOT_BITS
+    let slook: u64 = (if count >= low { buffer } else { buffer & bits_mask(count) }) >> ROOT_BITS
+    let sub_at: u64 = base + (entry >> 4u64) + (slook & bits_mask(extra))
+    if sub_at >= pool.len { fail Error.InvalidStream }
+    let sub: u64 = pool[sub_at].to_u64()
+    let len: u64 = sub & 15u64
+    if len <= ROOT_BITS { fail Error.InvalidStream }
+    if len > count { fail Error.Truncated }
+    buffer >>= len
+    count -= len
+    sub >> 4u64
+}
+
+/// Safe pooled `u16` lookup used on headers and the end-of-stream tail, masking uncredited bits.
+@cold
+@overflow(wrap)
+priv fn hdecode_pool_safe(
+    input: [u8],
+    mut b: Bits,
+    pool: [u16],
+    base: u64,
+    root_bits: u64,
+) -> u64 fails { Error } {
+    if b.count < MAX_BITS { bits_fill(input, mut b) }
+    let rs: u64 = 1u64 << root_bits
+    if base > pool.len || pool.len - base < rs { fail Error.InvalidStream }
+    let look: u64 = if b.count >= root_bits { b.buffer } else { b.buffer & bits_mask(b.count) }
+    let entry: u64 = pool[base + (look & (rs - 1u64))].to_u64()
+    let low: u64 = entry & 15u64
+    if low == 0u64 { return entry >> 4u64 }
+    if low <= root_bits {
+        if low > b.count { fail Error.Truncated }
+        drop_bits(mut b, low)
+        return entry >> 4u64
+    }
+    let extra: u64 = low - root_bits
+    let slook: u64 = (if b.count >= low { b.buffer } else { b.buffer & bits_mask(b.count) }) >> root_bits
+    let at: u64 = base + (entry >> 4u64) + (slook & bits_mask(extra))
+    if at >= pool.len { fail Error.InvalidStream }
+    let sub: u64 = pool[at].to_u64()
+    let len: u64 = sub & 15u64
+    if len <= root_bits { fail Error.InvalidStream }
+    if len > b.count { fail Error.Truncated }
+    drop_bits(mut b, len)
+    sub >> 4u64
+}
+
+/// Safe fused `u64` command lookup used on the end-of-stream tail, masking uncredited bits.
+@cold
+@overflow(wrap)
+priv fn hdecode_cmd_safe(
+    input: [u8],
+    mut b: Bits,
+    cmd_pool: [u64],
+    base: u64,
+) -> u64 fails { Error } {
+    if b.count < MAX_BITS { bits_fill(input, mut b) }
+    if base > cmd_pool.len || cmd_pool.len - base < ROOT_SIZE { fail Error.InvalidStream }
+    let look: u64 = if b.count >= ROOT_BITS { b.buffer } else { b.buffer & bits_mask(b.count) }
+    let entry: u64 = cmd_pool[base + (look & ROOT_MASK)]
+    let low: u64 = entry & 15u64
+    if low == 0u64 { return entry }
+    if low <= ROOT_BITS {
+        if low > b.count { fail Error.Truncated }
+        drop_bits(mut b, low)
+        return entry
+    }
+    let extra: u64 = low - ROOT_BITS
+    let slook: u64 = (if b.count >= low { b.buffer } else { b.buffer & bits_mask(b.count) }) >> ROOT_BITS
+    let at: u64 = base + (entry >> 4u64) + (slook & bits_mask(extra))
+    if at >= cmd_pool.len { fail Error.InvalidStream }
+    let sub: u64 = cmd_pool[at]
+    let len: u64 = sub & 15u64
+    if len <= ROOT_BITS { fail Error.InvalidStream }
+    if len > b.count { fail Error.Truncated }
+    drop_bits(mut b, len)
+    sub
+}
+
+/// Smallest number of bits that names every symbol of an alphabet.
+@inline(always)
+@overflow(wrap)
+priv fn alphabet_bits(alphabet: u64) -> u64 {
+    if alphabet <= 1u64 { 0u64 } else { 64u64 - (alphabet - 1u64).leading_zeros() }
+}
+
+/// Reads `n <= 32` bits from register-resident bit reader state.
+@inline(always)
+@overflow(wrap)
+priv fn take_reg(
+    input: [u8],
+    in_lim8: u64,
+    has8: bool,
+    mut at: u64,
+    mut buffer: u64,
+    mut count: u64,
+    n: u64,
+) -> u64 fails { Error } {
+    if count < n {
+        if has8 && at <= in_lim8 {
+            buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+            at += (63u64 - count) >> 3u64
+            count |= 56u64
+        } else {
+            let nb: Bits = bits_fill_slow(input, Bits { at: at, buffer: buffer, count: count })
+            at = nb.at; buffer = nb.buffer; count = nb.count
+            if count < n { fail Error.Truncated }
+        }
+    }
+    let sh: u64 = n & 63u64
+    let v: u64 = buffer & bits_mask(sh)
+    buffer >>= sh
+    count -= n
+    v
+}
+
+/// Reads the up-to-four-symbol short form (RFC 7932 section 3.4) directly into `dst[0..256]`.
+/// Caller guarantees `dst.len >= ROOT_SIZE`.
+@overflow(wrap)
+priv fn read_simple_code_u16(
+    input: [u8],
+    mut d: Decoder,
+    alphabet: u64,
+    mut dst: [u16],
+) -> u64 fails { Error } {
+    let rs: u64 = ROOT_SIZE
+    if dst.len < rs { fail Error.InvalidStream }
+    let has8: bool = input.len >= 8u64
+    let in_lim8: u64 = if has8 { input.len - 8u64 } else { 0u64 }
+    let at: u64 = d.bits.at
+    let buffer: u64 = d.bits.buffer
+    let count: u64 = d.bits.count
+    let nsym: u64 = take_reg(input, in_lim8, has8, mut at, mut buffer, mut count, 2u64)? + 1u64
+    let bits: u64 = alphabet_bits(alphabet)
+    let syms: [u16; 4] = [0u16; 4]
+    let i: u64 = 0u64
+    while i < nsym {
+        let v: u64 = take_reg(input, in_lim8, has8, mut at, mut buffer, mut count, bits)?
+        if v >= alphabet { fail Error.InvalidStream }
+        syms[i] = v.to_u16()
+        let j: u64 = 0u64
+        while j < i {
+            if syms[j] == syms[i] { fail Error.InvalidStream }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if nsym == 1u64 {
+        d.bits = Bits { at: at, buffer: buffer, count: count }
+        let e0: u16 = (syms[0u64].to_u32() << 4u32).to_u16()
+        let k: u64 = 0u64
+        while k < rs { dst[k] = e0; k += 1u64 }
+        return rs
+    }
+    if nsym == 2u64 {
+        d.bits = Bits { at: at, buffer: buffer, count: count }
+        let a: u32 = syms[0u64].to_u32()
+        let b: u32 = syms[1u64].to_u32()
+        let (s0, s1): (u32, u32) = if a < b { (a, b) } else { (b, a) }
+        let e0: u16 = ((s0 << 4u32) | 1u32).to_u16()
+        let e1: u16 = ((s1 << 4u32) | 1u32).to_u16()
+        let k: u64 = 0u64
+        while k < rs {
+            dst[k] = e0
+            dst[k + 1u64] = e1
+            k += 2u64
+        }
+        return rs
+    }
+    if nsym == 3u64 {
+        d.bits = Bits { at: at, buffer: buffer, count: count }
+        let s0: u32 = syms[0u64].to_u32()
+        let a: u32 = syms[1u64].to_u32()
+        let b: u32 = syms[2u64].to_u32()
+        let (s1, s2): (u32, u32) = if a < b { (a, b) } else { (b, a) }
+        let e0: u16 = ((s0 << 4u32) | 1u32).to_u16()
+        let e1: u16 = ((s1 << 4u32) | 2u32).to_u16()
+        let e2: u16 = ((s2 << 4u32) | 2u32).to_u16()
+        let k: u64 = 0u64
+        while k < rs {
+            dst[k] = e0
+            dst[k + 1u64] = e1
+            dst[k + 2u64] = e0
+            dst[k + 3u64] = e2
+            k += 4u64
+        }
+        return rs
+    }
+    let tree_sel: u64 = take_reg(input, in_lim8, has8, mut at, mut buffer, mut count, 1u64)?
+    d.bits = Bits { at: at, buffer: buffer, count: count }
+    if tree_sel == 0u64 {
+        let a: u32 = syms[0u64].to_u32()
+        let b: u32 = syms[1u64].to_u32()
+        let c: u32 = syms[2u64].to_u32()
+        let e: u32 = syms[3u64].to_u32()
+        if a > b { let t = a; a = b; b = t }
+        if c > e { let t = c; c = e; e = t }
+        if a > c { let t = a; a = c; c = t }
+        if b > e { let t = b; b = e; e = t }
+        if b > c { let t = b; b = c; c = t }
+        let e0: u16 = ((a << 4u32) | 2u32).to_u16()
+        let e1: u16 = ((c << 4u32) | 2u32).to_u16()
+        let e2: u16 = ((b << 4u32) | 2u32).to_u16()
+        let e3: u16 = ((e << 4u32) | 2u32).to_u16()
+        let k: u64 = 0u64
+        while k < rs {
+            dst[k] = e0
+            dst[k + 1u64] = e1
+            dst[k + 2u64] = e2
+            dst[k + 3u64] = e3
+            k += 4u64
+        }
+        return rs
+    }
+    let s0: u32 = syms[0u64].to_u32()
+    let s1: u32 = syms[1u64].to_u32()
+    let a: u32 = syms[2u64].to_u32()
+    let b: u32 = syms[3u64].to_u32()
+    let (s2, s3): (u32, u32) = if a < b { (a, b) } else { (b, a) }
+    let e0: u16 = ((s0 << 4u32) | 1u32).to_u16()
+    let e1: u16 = ((s1 << 4u32) | 2u32).to_u16()
+    let e2: u16 = ((s2 << 4u32) | 3u32).to_u16()
+    let e3: u16 = ((s3 << 4u32) | 3u32).to_u16()
+    let k: u64 = 0u64
+    while k < rs {
+        dst[k] = e0
+        dst[k + 1u64] = e1
+        dst[k + 2u64] = e0
+        dst[k + 3u64] = e2
+        dst[k + 4u64] = e0
+        dst[k + 5u64] = e1
+        dst[k + 6u64] = e0
+        dst[k + 7u64] = e3
+        k += 8u64
+    }
+    rs
+}
+
+/// Reads one prefix code (RFC 7932 section 3.4 simple, 3.5 complex) directly into `dst[0..size]`.
+@overflow(wrap)
+priv fn read_prefix_code_u16(
+    input: [u8],
+    mut d: Decoder,
+    alphabet: u64,
+    mut sc: HuffScratch,
+    mut dst: [u16],
+) -> u64 fails { Error } {
+    if alphabet > CMD_SYMBOLS { fail Error.InvalidStream }
+    let has8: bool = input.len >= 8u64
+    let in_lim8: u64 = if has8 { input.len - 8u64 } else { 0u64 }
+    let at: u64 = d.bits.at
+    let buffer: u64 = d.bits.buffer
+    let count: u64 = d.bits.count
+    let hskip: u64 = take_reg(input, in_lim8, has8, mut at, mut buffer, mut count, 2u64)?
+    if hskip == 1u64 {
+        d.bits = Bits { at: at, buffer: buffer, count: count }
+        return read_simple_code_u16(input, mut d, alphabet, mut dst)?
+    }
+    let cl_lengths: [u8; 18] = [0u8; 18]
+    let cl_counts: [u16; 6] = [0u16; 6]
+    let space: i64 = 32
+    let num_codes: u64 = 0u64
+    let cl_only: u64 = 0u64
+    let index: u64 = hskip
+    while index < 18u64 {
+        if count < 4u64 {
+            if has8 && at <= in_lim8 {
+                buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+                at += (63u64 - count) >> 3u64
+                count |= 56u64
+            } else {
+                let nb: Bits = bits_fill_slow(input, Bits { at: at, buffer: buffer, count: count })
+                at = nb.at; buffer = nb.buffer; count = nb.count
+            }
+        }
+        let ix: u64 = buffer & 15u64
+        let clen: u64 = CL_PREFIX_LEN[ix].to_u64()
+        let cval: u64 = CL_PREFIX_VALUE[ix].to_u64()
+        if count < clen { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.Truncated }
+        buffer >>= clen
+        count -= clen
+        let target: u64 = CL_ORDER[index].to_u64()
+        cl_lengths[target] = cval.to_u8()
+        if cval != 0u64 {
+            cl_counts[cval] += 1u16
+            cl_only = target
+            space -= (32u64 >> cval).to_i64()
+            num_codes += 1u64
+            if space <= 0 { break }
+        }
+        index += 1u64
+    }
+    if !(num_codes == 1u64 || space == 0) { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+    let cl_tbl: [u16; 32] = [0u16; 32]
+    huff_build_cl(cl_counts, cl_lengths, num_codes, cl_only, mut cl_tbl)
+    let counts: [u16; 16] = [0u16; 16]
+    let used: u64 = 0u64
+    let only: u64 = 0u64
+    let max_len: u64 = 0u64
+    let symbol: u64 = 0u64
+    let budget: u64 = 32768u64
+    let repeat: u64 = 0u64
+    let repeat_len: u64 = 0u64
+    let prev: u64 = 8u64
+    while symbol < alphabet && budget > 0u64 {
+        if count < 8u64 {
+            if has8 && at <= in_lim8 {
+                buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+                at += (63u64 - count) >> 3u64
+                count |= 56u64
+            } else {
+                let nb: Bits = bits_fill_slow(input, Bits { at: at, buffer: buffer, count: count })
+                at = nb.at; buffer = nb.buffer; count = nb.count
+            }
+        }
+        let ce: u64 = cl_tbl[buffer & 31u64].to_u64()
+        let cl: u64 = ce & 15u64
+        if cl > count { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.Truncated }
+        buffer >>= cl
+        count -= cl
+        let code: u64 = ce >> 4u64
+        if code < 16u64 {
+            repeat = 0u64
+            if code != 0u64 {
+                let cost: u64 = 32768u64 >> code
+                if cost > budget { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+                budget -= cost
+                counts[code] += 1u16
+                sc.syms[used] = ((symbol << 4u64) | code).to_u16()
+                only = symbol
+                if code > max_len { max_len = code }
+                used += 1u64
+                prev = code
+            }
+            symbol += 1u64
+        } else {
+            let extra: u64 = if code == 16u64 { 2u64 } else { 3u64 }
+            if count < extra { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.Truncated }
+            let delta: u64 = buffer & bits_mask(extra)
+            buffer >>= extra
+            count -= extra
+            let new_len: u64 = if code == 16u64 { prev } else { 0u64 }
+            if repeat_len != new_len { repeat = 0u64; repeat_len = new_len }
+            let old: u64 = repeat
+            if repeat > 0u64 { repeat = (repeat - 2u64) << extra }
+            repeat += delta + 3u64
+            let added: u64 = repeat - old
+            if symbol + added > alphabet { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+            if new_len != 0u64 {
+                let cost: u64 = added << (15u64 - new_len)
+                if cost > budget { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+                budget -= cost
+                counts[new_len] += added.to_u16()
+                if new_len > max_len { max_len = new_len }
+                let k: u64 = 0u64
+                while k < added {
+                    sc.syms[used] = ((symbol << 4u64) | new_len).to_u16()
+                    only = symbol
+                    used += 1u64
+                    symbol += 1u64
+                    k += 1u64
+                }
+            } else {
+                symbol += added
+            }
+        }
+    }
+    d.bits = Bits { at: at, buffer: buffer, count: count }
+    if budget != 0u64 { fail Error.InvalidStream }
+    huff_build_u16(counts, sc.syms, used, only, max_len, mut sc.sorted, mut sc.root_max, mut dst)
+}
+
+/// Promotes an 8-bit-root `u16` literal table at `pool[loff..]` into a 10-bit-root `u16`
+/// table at `dst[0..2048]` (max 1302 entries for R=10, M=15, N=256).
+@overflow(wrap)
+priv fn promote_lit10(pool: [u16], loff: u64, mut dst: [u16]) {
+    if dst.len < 2048u64 || loff > pool.len || pool.len - loff < ROOT_SIZE { return }
+    let cursor: u64 = 1024u64
+    let r: u64 = 0u64
+    while r < ROOT_SIZE {
+        let e: u16 = pool[loff + r]
+        let low: u64 = (e & 15u16).to_u64()
+        if low <= ROOT_BITS {
+            dst[r] = e; dst[r + 256u64] = e; dst[r + 512u64] = e; dst[r + 768u64] = e
+        } else if low <= 10u64 {
+            let sub: u64 = loff + (e >> 4u16).to_u64()
+            let smask: u64 = (1u64 << (low - ROOT_BITS)) - 1u64
+            let hi: u64 = 0u64
+            while hi < 4u64 { dst[r + (hi << 8u64)] = pool[sub + (hi & smask)]; hi += 1u64 }
+        } else {
+            let sub: u64 = loff + (e >> 4u16).to_u64()
+            let qlen: u64 = 1u64 << (low - 10u64)
+            let hi: u64 = 0u64
+            while hi < 4u64 {
+                let qmax: u64 = 0u64
+                let q: u64 = 0u64
+                while q < qlen {
+                    let ql: u64 = (pool[sub + hi + (q << 2u64)] & 15u16).to_u64()
+                    if ql > qmax { qmax = ql }
+                    q += 1u64
+                }
+                if qmax <= 10u64 {
+                    dst[r + (hi << 8u64)] = pool[sub + hi]
+                } else {
+                    let nsub: u64 = 1u64 << (qmax - 10u64)
+                    dst[r + (hi << 8u64)] = ((cursor << 4u64) | qmax).to_u16()
+                    let s: u64 = 0u64
+                    while s < nsub { dst[(cursor + s) & 2047u64] = pool[sub + hi + (s << 2u64)]; s += 1u64 }
+                    cursor += nsub
+                }
+                hi += 1u64
+            }
+        }
+        r += 1u64
+    }
+}
+
+/// Builds a fused 4x256 UTF-8 context table into `out[0..1024]`, mapping `(c2 << 8) | prev1`
+/// to `(pool_offset << 12) | (LUT1[prev1] << 8)`.
+@overflow(wrap)
+priv fn build_utf8_ctx(l_cmap: [u32], mut out: [u32]) {
+    if l_cmap.len < 64u64 || out.len < 1024u64 { return }
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let lu: u64 = LUT_UTF8[b].to_u64()
+        let c1: u64 = lu & 63u64
+        let c2s: u32 = (lu & 0x300u64).to_u32()
+        out[b] = (l_cmap[c1] << 12u32) | c2s
+        out[b + 256u64] = (l_cmap[(c1 | 1u64) & 63u64] << 12u32) | c2s
+        out[b + 512u64] = (l_cmap[(c1 | 2u64) & 63u64] << 12u32) | c2s
+        out[b + 768u64] = (l_cmap[(c1 | 3u64) & 63u64] << 12u32) | c2s
+        b += 1u64
+    }
+}
+
+/// Reads one prefix code and appends it to `pool`, returning its starting offset.
+priv fn pool_read_code(
+    input: [u8],
+    mut d: Decoder,
+    alphabet: u64,
+    mut sc: HuffScratch,
+    mut tmp: [u16],
+    mut pool: buf<u16>,
+) -> u32 fails { Error } {
+    let sz: u64 = read_prefix_code_u16(input, mut d, alphabet, mut sc, mut tmp)?
+    let base: u64 = pool.len()
+    pool.reserve(sz)
+    pool.copy_from_slice(base, tmp, 0u64, sz)
+    base.to_u32()
+}
+
+/// Fuses a packed `u16` command table (`src[0..sz]`) with `CMD_LUT[sym]` into `dst[0..sz]`,
+/// keeping subtable root links (`low4 > ROOT_BITS`) verbatim.
+@inline
+@overflow(wrap)
+priv fn fuse_cmd_table(src: [u16], sz: u64, mut dst: [u64]) {
+    if src.len < sz || dst.len < sz || sz < ROOT_SIZE { return }
+    let i: u64 = 0u64
+    while i < ROOT_SIZE {
+        let e: u64 = src[i].to_u64()
+        let low: u64 = e & 15u64
+        dst[i] = if low <= ROOT_BITS { CMD_LUT[(e >> 4u64) & 1023u64] | low } else { e }
+        i += 1u64
+    }
+    while i < sz {
+        let e: u64 = src[i].to_u64()
+        dst[i] = CMD_LUT[(e >> 4u64) & 1023u64] | (e & 15u64)
+        i += 1u64
+    }
+}
+
+/// Reads one command prefix code, fuses each direct/subtable entry with `CMD_LUT[sym]`, and
+/// appends it to `cmd_pool`, returning its starting offset.
+@overflow(wrap)
+priv fn pool_read_cmd(
+    input: [u8],
+    mut d: Decoder,
+    mut sc: HuffScratch,
+    mut tmp: [u16],
+    mut cmd_tmp: [u64],
+    mut cmd_pool: buf<u64>,
+) -> u32 fails { Error } {
+    let sz: u64 = read_prefix_code_u16(input, mut d, CMD_SYMBOLS, mut sc, mut tmp)?
+    fuse_cmd_table(tmp, sz, mut cmd_tmp)
+    let base: u64 = cmd_pool.len()
+    cmd_pool.reserve(sz)
+    cmd_pool.copy_from_slice(base, cmd_tmp, 0u64, sz)
+    base.to_u32()
+}
+
+/// Reads one standalone prefix code for a `BlockState`.
+priv fn read_prefix_code(input: [u8], mut d: Decoder, alphabet: u64, mut sc: HuffScratch) -> Huffman fails { Error } {
+    let tmp: [u16; 1088] = [0u16; 1088]
+    let sz: u64 = read_prefix_code_u16(input, mut d, alphabet, mut sc, mut tmp)?
+    widen_huffman(tmp, sz)
+}

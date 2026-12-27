@@ -1,0 +1,417 @@
+/// RPO worklist bitset (`FlowWorklist`), `FlowBlockPlan` gen/kill precomputation, slot reachability,
+/// active-op plan building (`flow_plan_build`), and narrow-edge offset helpers for `flow.blood`.
+namespace blood.own;
+
+/// Compact bitset indexed by RPO position (`0..rpo_len`), keeping up to 128 blocks inline in
+/// `w0`/`w1` with no heap allocation and falling back to flat `u64` words beyond 128.
+priv struct FlowWorklist {
+    priv w0: u64 = 0u64
+    priv w1: u64 = 0u64
+    priv words: Vec<u64> = []
+    priv min_word: u64 = 0u64
+}
+
+priv fn flow_wl_new(len: u64) -> FlowWorklist {
+    if len <= 128 { return FlowWorklist { w0: 0u64, w1: 0u64, words: [], min_word: 0u64 } }
+    let nw = (len + 63) / 64
+    FlowWorklist { w0: 0u64, w1: 0u64, words: Vec.filled(nw, 0u64), min_word: nw }
+}
+
+@inline
+priv fn flow_wl_push(mut wl: FlowWorklist, bit: u64) {
+    if wl.words.len() == 0 {
+        if bit < 64 { wl.w0 = wl.w0 | (1u64 << bit) }
+        else { wl.w1 = wl.w1 | (1u64 << (bit - 64)) }
+        return
+    }
+    let wi = bit >> 6
+    wl.words[wi] = wl.words[wi] | (1u64 << (bit & 63))
+    if wi < wl.min_word { wl.min_word = wi }
+}
+
+@inline
+priv fn flow_wl_pop(mut wl: FlowWorklist) -> Option<u64> {
+    if wl.words.len() == 0 {
+        if wl.w0 != 0 {
+            let b = wl.w0.trailing_zeros()
+            wl.w0 = wl.w0 & (wl.w0 - 1)
+            return .Some(b)
+        }
+        if wl.w1 != 0 {
+            let b = wl.w1.trailing_zeros()
+            wl.w1 = wl.w1 & (wl.w1 - 1)
+            return .Some(64 + b)
+        }
+        return .None
+    }
+    let n = wl.words.len()
+    let wi = wl.min_word
+    while wi < n && wl.words[wi] == 0 { wi += 1 }
+    wl.min_word = wi
+    if wi >= n { return .None }
+    let word = wl.words[wi]
+    let b = word.trailing_zeros()
+    wl.words[wi] = word & (word - 1)
+    .Some((wi << 6) + b)
+}
+
+@inline
+priv fn flow_bits_mark(mut bs: FlowWorklist, bit: u64) -> bool {
+    if bs.words.len() == 0 {
+        if bit < 64 {
+            let m = 1u64 << bit
+            if (bs.w0 & m) != 0 { return false }
+            bs.w0 = bs.w0 | m
+            return true
+        }
+        let m = 1u64 << (bit - 64)
+        if (bs.w1 & m) != 0 { return false }
+        bs.w1 = bs.w1 | m
+        return true
+    }
+    let wi = bit >> 6
+    let m = 1u64 << (bit & 63)
+    let old = bs.words[wi]
+    if (old & m) != 0 { return false }
+    bs.words[wi] = old | m
+    true
+}
+
+/// Pre-compiled per-block transfer summaries and per-edge switch-narrowing masks built once
+/// before `solve_flow`'s fixpoint iterations.
+/// - `leaf_kill`/`leaf_gen`: flat `n * state_w` pure gen/kill pairs for `leaves[0..state_w]`
+///   (`out = (in & ~kill) | gen`; `flow_step` never reads `leaves` and only assigns constant 1/2).
+/// - `edge_narrow` / `narrow_*`: per-edge static kill masks for inactive `Switch` variant leaves
+///   and cross-block view slots (eliminating per-iteration `flow_edge_variant` and leaf clones).
+/// - `act_op_off`/`act_ops`: flat CSR of ops per block that may affect `origins`, `parent_edges`,
+///   `parent_reads`, or `vacancies` (empty blocks pass `block_origins` straight through).
+priv struct FlowBlockPlan {
+    priv state_w: u64
+    priv leaf_kill: Vec<u64>
+    priv leaf_gen: Vec<u64>
+    priv edge_off: Vec<u32>
+    priv edge_narrow: Vec<u32>
+    priv narrow_leaf_off: Vec<u32>
+    priv narrow_leaf_kill: Vec<u64>
+    priv narrow_slot_off: Vec<u32>
+    priv narrow_slot_kill: Vec<u64>
+    priv act_op_off: Vec<u32>
+    priv act_ops: Vec<blood.cfg.OpId>
+}
+
+@inline
+priv fn flow_gk_set2(mut kill: Vec<u64>, mut gen: Vec<u64>, base: u64, off: u64, i: u64, value: u64) {
+    let wi = base + off + (i >> 5)
+    let shift = (i & 31) << 1
+    let mask = 3u64 << shift
+    kill[wi] = kill[wi] | mask
+    gen[wi] = (gen[wi] & ~mask) | (value << shift)
+}
+
+priv fn flow_gk_full_leaves(d: BodyDomains, loc_w: u64, base: u64, path: OwnPathId, value: u64, mut kill: Vec<u64>, mut gen: Vec<u64>) {
+    let pi = blood.Ordinal.index(path)
+    if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref { return }
+    let blood.cfg.Root.Local { local } = d.tree.paths[pi].root else { return }
+    let li = blood.Ordinal.index(local)
+    if li + 1 < d.local_leaf_off.len() {
+        let lo = d.local_leaf_off[li].to_u64()
+        let hi = d.local_leaf_off[li + 1].to_u64()
+        for k in lo..hi {
+            let i = d.local_leaf_ids[k].to_u64()
+            if own_path_covers(d.tree, path, d.leaves[i].path) { flow_gk_set2(mut kill, mut gen, base, loc_w, i, value) }
+        }
+        return
+    }
+    for i in 0..d.leaves.len() {
+        if own_path_covers(d.tree, path, d.leaves[i].path) { flow_gk_set2(mut kill, mut gen, base, loc_w, i, value) }
+    }
+}
+
+priv fn flow_gk_full(d: BodyDomains, loc_w: u64, base: u64, path: OwnPathId, value: u64, mut kill: Vec<u64>, mut gen: Vec<u64>) {
+    let pi = blood.Ordinal.index(path)
+    if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref { return }
+    if d.tree.paths[pi].root is blood.cfg.Root.Local { local } && d.tree.paths[pi].steps.len() == 0 {
+        flow_gk_set2(mut kill, mut gen, base, 0u64, blood.Ordinal.index(local), value)
+    }
+    flow_gk_full_leaves(d, loc_w, base, path, value, mut kill, mut gen)
+}
+
+/// Per-block gen/kill accumulation of `flow_step`'s unconditional local/leaf standing writes
+/// into `(kill[base..base+state_w], gen[base..base+state_w])`, preserving per-op order (takes
+/// before fills/binds).
+priv struct FlowStandingGenKill {
+    priv loc_w: u64
+    priv base: u64
+    priv kill: Vec<u64>
+    priv gen: Vec<u64>
+}
+
+impl StandingSink for FlowStandingGenKill {
+    @inline fn set_full(mut s: Self, _g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId, value: u64) {
+        flow_gk_full(d, s.loc_w, s.base, path, value, mut s.kill, mut s.gen)
+    }
+    @inline fn set_leaves(mut s: Self, _g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId, value: u64) {
+        flow_gk_full_leaves(d, s.loc_w, s.base, path, value, mut s.kill, mut s.gen)
+    }
+}
+
+/// Whether a view slot sits at/under a path (`AtOrUnder`), strictly above it (`Above`), or both.
+@derive(Copy)
+priv enum PathSlotHit { None, AtOrUnder, Above, Both }
+
+@inline
+priv fn PathSlotHit.mark_at_or_under(hit: PathSlotHit) -> PathSlotHit { if hit is .None { PathSlotHit.AtOrUnder } else if hit is .Above { PathSlotHit.Both } else { hit } }
+@inline
+priv fn PathSlotHit.mark_above(hit: PathSlotHit) -> PathSlotHit { if hit is .None { PathSlotHit.Above } else if hit is .AtOrUnder { PathSlotHit.Both } else { hit } }
+@inline
+priv fn PathSlotHit.is_hit(hit: PathSlotHit) -> bool { !(hit is .None) }
+
+/// Per `OwnPathId`, whether a view slot sits at/under it or strictly above it.
+priv fn flow_build_slot_reach(d: BodyDomains) -> Vec<PathSlotHit> {
+    if d.view_slots.len() == 0 { return [] }
+    let reach = Vec.filled(d.tree.paths.len(), PathSlotHit.None)
+    let work: Vec<u64> = []
+    for sp in d.view_slots {
+        let up: Option<OwnPathId> = .Some(sp)
+        while up is .Some(at) {
+            let ai = blood.Ordinal.index(at)
+            if reach[ai] is .AtOrUnder || reach[ai] is .Both { break }
+            reach[ai] = reach[ai].mark_at_or_under()
+            up = d.tree.paths[ai].up
+        }
+        let si = blood.Ordinal.index(sp)
+        for ch in d.tree.child_lists[si] { work.push(blood.Ordinal.index(ch)) }
+        while work.len() > 0 {
+            let ci = work.pop() ?? break
+            if reach[ci] is .Above || reach[ci] is .Both { continue }
+            reach[ci] = reach[ci].mark_above()
+            for ch in d.tree.child_lists[ci] { work.push(blood.Ordinal.index(ch)) }
+        }
+    }
+    reach
+}
+
+@inline
+priv fn flow_slot_hit(reach: Vec<PathSlotHit>, path: OwnPathId) -> bool {
+    let pi = blood.Ordinal.index(path)
+    pi < reach.len() && reach[pi].is_hit()
+}
+
+/// Whether `id` may mutate `cur.origins` slots, emit `parent_edge_*` / `parent_reads`, or touch
+/// element-take `vacancies` / `leaves[state_w..fw]`. Returns `false` only when `flow_step` is a
+/// strict no-op on those states (ignoring `cur.origins.lost`, which is only collected after the
+/// fixpoint loop finishes).
+priv fn flow_plan_op_active(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    m: ModeResult,
+    oracle: CalleeOracle,
+    loans: LoanTable,
+    slot_reach: Vec<PathSlotHit>,
+    w: u64,
+    has_elem: bool,
+    id: blood.cfg.OpId,
+) -> bool {
+    let oi = blood.Ordinal.index(id)
+    if oi < loans.op_loans.len() && loans.op_loans[oi].len() > 0 { return true }
+    if oi < loans.frame_aliases.len() && loans.frame_aliases[oi].len() > 0 { return true }
+    if oi < loans.storage_tree_loans.len() && loans.storage_tree_loans[oi].len() > 0 { return true }
+    if d.op_touch_off.len() != g.ops.rows.len() + 1 { return true }
+    let t_lo = d.op_touch_off[oi].to_u64()
+    let t_hi = d.op_touch_off[oi + 1].to_u64()
+    for ti in t_lo..t_hi {
+        if d.op_touches[ti].operand is blood.cfg.Operand.Site { site } {
+            let ui = blood.Ordinal.index(site)
+            if w > 0 && g.uses.rows[ui].op == id && loans.use_loan[ui] is .Some { return true }
+            if has_elem && m.rpo.use_consumer[ui] == id && m.releases[ui] == blood.Release.Take && g.place(g.uses.rows[ui].place).indexes() { return true }
+        }
+    }
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Read { dst, site, .. } => {
+            if w == 0 { return false }
+            let .Some(into) = flow_root(d, blood.cfg.Root.Temp { temp: dst }) else { return false }
+            let ui = blood.Ordinal.index(site)
+            if (g.uses.rows[ui].how == blood.cfg.Use.Copy || m.releases[ui] == blood.Release.Copy) && flow_holds_text(g, d, into) { return true }
+            flow_slot_hit(slot_reach, into)
+        }
+        blood.cfg.Op.Fill { dst, .. } => {
+            if has_elem && g.place(dst).indexes() { return true }
+            if w == 0 { return false }
+            let path = flow_path(g, d, dst)
+            let pi = blood.Ordinal.index(path)
+            if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref { return true }
+            flow_slot_hit(slot_reach, path)
+        }
+        blood.cfg.Op.Bind { local, .. } => {
+            if w == 0 { return false }
+            let .Some(into) = flow_root(d, blood.cfg.Root.Local { local }) else { return false }
+            flow_slot_hit(slot_reach, into)
+        }
+        blood.cfg.Op.Make { dst, .. } | blood.cfg.Op.Closure { dst, .. } => {
+            if w == 0 { return false }
+            let .Some(into) = flow_root(d, blood.cfg.Root.Temp { temp: dst }) else { return false }
+            flow_slot_hit(slot_reach, into)
+        }
+        blood.cfg.Op.Call { dst, callee, args, .. } => {
+            if w == 0 { return false }
+            if oi < loans.join_jobs.len() && loans.join_jobs[oi] is .Some { return true }
+            let rown = d.type_own[blood.Ordinal.index(g.temps.rows[blood.Ordinal.index(dst)])]
+            if rown.is_cancel_token || rown.is_task || callee is blood.Callee.Local { return true }
+            let si = oracle_sig_idx(oracle, oi)
+            if si == std.u32.MAX { return false }
+            let sig = oracle.summaries[si.to_u64()]
+            if sig.escapes.len() > 0 { return true }
+            for group in sig.result_origins { if group.len() > 0 { return true } }
+            let call_args = oracle_call_args(oracle, oi, args)
+            for ai in 0..call_args.len() { if !sig.transient.contains(ai.to_u32()) { return true } }
+            false
+        }
+        blood.cfg.Op.Intrinsic { row, .. } => {
+            if w == 0 { return false }
+            if flow_borrowing_intrinsic(row) || row is blood.intrinsics.IntrinsicId.SliceSplitAtMut || row is blood.intrinsics.IntrinsicId.BufPush || row is blood.intrinsics.IntrinsicId.BufPushWithinCap || row is blood.intrinsics.IntrinsicId.BufSet || row is blood.intrinsics.IntrinsicId.BufCopyBytes || row is blood.intrinsics.IntrinsicId.AtomicIntoInner { return true }
+            oracle_sig_idx(oracle, oi) != std.u32.MAX
+        }
+        _ => false
+    }
+}
+
+@inline
+priv fn flow_checked_narrow_off(len: u64, site: blood.Site) -> u32 fails { blood.Unsupported } {
+    if len >= std.u32.MAX.to_u64() { fail blood.Unsupported { feature: blood.Feature.Budget, site } }
+    len.to_u32()
+}
+
+@inline
+priv fn flow_switch_narrow_off(g: blood.cfg.Cfg, bid: blood.cfg.BlockId, len: u64) -> u32 fails { blood.Unsupported } {
+    if len < std.u32.MAX.to_u64() { return len.to_u32() }
+    flow_checked_narrow_off(len, own_point_site(g, blood.cfg.Point.BeforeTerm { block: bid }))?
+}
+
+@inline
+priv fn flow_alloc_narrow_row(g: blood.cfg.Cfg, bid: blood.cfg.BlockId, mut pool: Vec<u64>, width: u64, off: Option<u32>) -> u32 fails { blood.Unsupported } {
+    if off is Option.Some(base) { return base }
+    let base = flow_switch_narrow_off(g, bid, pool.len())?
+    for _ in 0..width { pool.push(0u64) }
+    base
+}
+
+priv fn flow_plan_build(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    m: ModeResult,
+    oracle: CalleeOracle,
+    loans: LoanTable,
+    n: u64,
+    state_w: u64,
+    loc_w: u64,
+    w: u64,
+    has_elem: bool,
+) -> FlowBlockPlan fails { blood.Unsupported } {
+    let leaf_kill: Vec<u64> = if state_w > 0 { Vec.filled(n * state_w, 0u64) } else { [] }
+    let leaf_gen: Vec<u64> = if state_w > 0 { Vec.filled(n * state_w, 0u64) } else { [] }
+    let leaf_gk = FlowStandingGenKill { loc_w, base: 0, kill: move leaf_kill, gen: move leaf_gen }
+    let edge_off: Vec<u32> = Vec.with_capacity(n + 1)
+    let total_edges: u64 = 0
+    for b in 0..n {
+        edge_off.push(total_edges.to_u32())
+        total_edges += m.rpo.succs[b].len()
+    }
+    edge_off.push(total_edges.to_u32())
+    let edge_narrow: Vec<u32> = Vec.filled(total_edges, std.u32.MAX)
+    let narrow_leaf_off: Vec<u32> = []
+    let narrow_leaf_kill: Vec<u64> = []
+    let narrow_slot_off: Vec<u32> = []
+    let narrow_slot_kill: Vec<u64> = []
+    let slot_w = if w > 0 { (d.view_slots.len() + 63) / 64 } else { 0u64 }
+    let var_leaves: Vec<(u32, u32)> = []
+    let var_slots: Vec<(u32, u32)> = []
+    for bid in m.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        if state_w > 0 {
+            leaf_gk.base = b * state_w
+            for id in g.blocks.rows[b].ops { flow_step_standing_op(g, d, m, id, mut leaf_gk) }
+        }
+        if g.blocks.rows[b].term is blood.cfg.Term.Switch { on, arms, default } {
+            if flow_switch_subject(g, d, bid, on) is .Some(subject) {
+                let prefix = d.tree.paths[blood.Ordinal.index(subject)].steps.len()
+                var_leaves.truncate(0)
+                if state_w > 0 {
+                    for li in 0..d.leaves.len() {
+                        if flow_path_variant_at(g, d, d.leaves[li].path, subject, prefix) is .Some(v) { var_leaves.push((li.to_u32(), v)) }
+                    }
+                }
+                var_slots.truncate(0)
+                if slot_w > 0 {
+                    for vi in 0..d.view_slots.len() {
+                        if d.view_slot_cross_block[vi] && flow_path_variant_at(g, d, d.view_slots[vi], subject, prefix) is .Some(v) { var_slots.push((vi.to_u32(), v)) }
+                    }
+                }
+                if var_leaves.len() > 0 || var_slots.len() > 0 {
+                    let on_ty = g.temps.rows[blood.Ordinal.index(on)]
+                    let e_lo = edge_off[b].to_u64()
+                    let succ_len = m.rpo.succs[b].len()
+                    for k in 0..succ_len {
+                        let s = m.rpo.succs[b][k]
+                        let .Some(tag) = flow_edge_switch_tag(d, on_ty, arms, default, s) else { continue }
+                        let nlo: Option<u32> = Option.None
+                        for (li, v) in var_leaves {
+                            if v.to_u64() != tag {
+                                let base = flow_alloc_narrow_row(g, bid, mut narrow_leaf_kill, state_w, nlo)?
+                                nlo = Option.Some(base)
+                                let lu = li.to_u64()
+                                let wi = base.to_u64() + loc_w + (lu >> 5)
+                                narrow_leaf_kill[wi] = narrow_leaf_kill[wi] | (3u64 << ((lu & 31) << 1))
+                            }
+                        }
+                        let nso: Option<u32> = Option.None
+                        for (vi, v) in var_slots {
+                            if v.to_u64() != tag {
+                                let base = flow_alloc_narrow_row(g, bid, mut narrow_slot_kill, slot_w, nso)?
+                                nso = Option.Some(base)
+                                own_set(mut narrow_slot_kill, base.to_u64(), vi.to_u64())
+                            }
+                        }
+                        if nlo.is_some() || nso.is_some() {
+                            let nid = flow_switch_narrow_off(g, bid, narrow_leaf_off.len())?
+                            narrow_leaf_off.push(nlo ?? std.u32.MAX)
+                            narrow_slot_off.push(nso ?? std.u32.MAX)
+                            edge_narrow[e_lo + k] = nid
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let FlowStandingGenKill { kill: leaf_kill, gen: leaf_gen, .. } = move leaf_gk
+    let act_op_off: Vec<u32> = []
+    let act_ops: Vec<blood.cfg.OpId> = []
+    if w > 0 || has_elem {
+        let slot_reach = if w > 0 { flow_build_slot_reach(d) } else { [] }
+        act_op_off = Vec.with_capacity(n + 1)
+        for b in 0..n {
+            act_op_off.push(act_ops.len().to_u32())
+            if !m.rpo.reached[b] { continue }
+            for id in g.blocks.rows[b].ops {
+                if flow_plan_op_active(g, d, m, oracle, loans, slot_reach, w, has_elem, id) {
+                    act_ops.push(id)
+                }
+            }
+        }
+        act_op_off.push(act_ops.len().to_u32())
+    }
+    FlowBlockPlan { state_w, leaf_kill, leaf_gen, edge_off, edge_narrow, narrow_leaf_off, narrow_leaf_kill, narrow_slot_off, narrow_slot_kill, act_op_off, act_ops }
+}
+
+@inline
+priv fn flow_narrow_leaf_off(plan: FlowBlockPlan, has_leaf_narrow: bool, ei: u64) -> u32 {
+    if !has_leaf_narrow { return std.u32.MAX }
+    let ni = plan.edge_narrow[ei]
+    if ni == std.u32.MAX { std.u32.MAX } else { plan.narrow_leaf_off[ni.to_u64()] }
+}
+
+@inline
+priv fn flow_narrow_slot_off(plan: FlowBlockPlan, has_slot_narrow: bool, ei: u64) -> u32 {
+    if !has_slot_narrow { return std.u32.MAX }
+    let ni = plan.edge_narrow[ei]
+    if ni == std.u32.MAX { std.u32.MAX } else { plan.narrow_slot_off[ni.to_u64()] }
+}

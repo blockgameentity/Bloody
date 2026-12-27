@@ -1,0 +1,991 @@
+/// Single-source-of-truth BIR heap-allocation classifier shared by LLVM deadline-frame elision
+/// (`compiler/llvm/llvm_deadlines.blood`), WASM allocator-export demand, and closed-bundle
+/// cross-shard `alloc_cone` scans (`compiler/link/prepare.blood`).
+///
+/// Every `BirOp` is matched exhaustively with no catch-all so a new instruction must declare
+/// whether it can charge the tracked Blood heap counter. Missing types, out-of-range registers,
+/// and unresolved nominal rows fail closed (`AllocReason.IncompleteNominal`).
+namespace compiler;
+
+/// Whether a BIR operation allocates: never, on some runs (growth, copy-on-write, a callee),
+/// or on every run.
+@derive(Eq, Copy)
+pub enum AllocKind { Never, Maybe, Always }
+
+/// Root-cause category for why an instruction or unit cannot be proven free of heap charges.
+@derive(Eq, Copy)
+pub enum AllocReason {
+    Op,
+    CowBufPlace,
+    OwnerClone,
+    StackFnSpill,
+    LoadConst,
+    IndirectOrForeign,
+    UnknownCallee,
+    IncompleteNominal,
+}
+
+/// First instruction in a body that may charge the heap counter, paired with its category.
+@derive(Eq, Copy)
+pub struct AllocCause {
+    pub block: u32,
+    pub inst: u32,
+    pub reason: AllocReason,
+}
+
+/// Instruction coordinate inside a `BirFunction`, used by per-body checks that inspect
+/// `f.counted.blocks[block].insts[inst].single_use_dead`.
+@derive(Copy)
+pub struct AllocSite { block: u64, inst: u64 }
+
+/// Lazily populated per-body never-static root list and single-def register table.
+pub struct AllocScanCache {
+    has_ns: bool = false
+    ns: Vec<u32> = []
+    defs: Option<FreshDefs> = Option<FreshDefs>.None
+}
+
+/// Canonical short label for an [[AllocReason]], used by diagnostics and budget audits.
+pub fn alloc_reason_name(reason: AllocReason) -> str {
+    match reason {
+        AllocReason.Op => "op"
+        AllocReason.CowBufPlace => "cow_buf_place"
+        AllocReason.OwnerClone => "owner_clone"
+        AllocReason.StackFnSpill => "stack_fn_spill"
+        AllocReason.LoadConst => "load_const"
+        AllocReason.IndirectOrForeign => "indirect_or_foreign"
+        AllocReason.UnknownCallee => "unknown_callee"
+        AllocReason.IncompleteNominal => "incomplete_nominal"
+    }
+}
+
+/// Whether `f` declares a heap-allocation budget (`max_heap_allocs: N`, including `0`).
+pub fn bir_has_heap_budget(f: BirFunction) -> bool {
+    f.budget is Option.Some(value) && value.max_heap_allocs is Option.Some
+}
+
+/// Capturing nullary unit closures use a task packet. Ownership and both sides of LLVM closure
+/// lowering share this predicate (`blood.task_packet_shape` delegates here).
+pub fn bir_task_packet_shape(params: u64, unit_ret: bool, captures: u64) -> bool {
+    captures != 0u64 && params == 0u64 && unit_ret
+}
+
+/// Whether `place`'s root and projections yield a type id, or `None` if `place.root` is OOB.
+priv fn ha_place_ty(f: BirFunction, place: BirPlace) -> Option<u32> {
+    if place.root.to_u64() >= f.slots.len() { return Option.None }
+    let ty = f.slots[place.root.to_u64()].ty
+    for p in place.projections { ty = projection_ty(p) }
+    Option.Some(ty)
+}
+
+/// Whether a mutable walk of `place` indexes into a buffer not proved never-static in `ns`:
+/// `walk_place` copies a static (`cap == 0`) buffer (`buf_static_guard`) before handing out a
+/// writable element pointer. Out-of-range slot or type indices before an `Index` fail closed.
+pub fn place_crosses_buf_in_ns(types: [BirTypeNode], f: BirFunction, place: BirPlace, ns: [u32]) -> bool {
+    if place.root.to_u64() >= f.slots.len() { return true }
+    let ty = f.slots[place.root.to_u64()].ty
+    for i in 0..place.projections.len() {
+        let p = place.projections[i]
+        if p is BirProj.Index {
+            if ty.to_u64() >= types.len { return true }
+            if types[ty.to_u64()] is BirTypeNode.Buf && !buf_roots_never_static_at(ns, place, i) { return true }
+        }
+        ty = projection_ty(p)
+    }
+    false
+}
+
+/// [[place_crosses_buf_in_ns]] with no never-static roots.
+pub fn place_crosses_buf_in(types: [BirTypeNode], f: BirFunction, place: BirPlace) -> bool {
+    let empty: Vec<u32> = []
+    place_crosses_buf_in_ns(types, f, place, empty.view_of())
+}
+
+/// True when `place` names an inline `[T; N]` without indexing through a potentially-static
+/// `buf<T>` (or an out-of-range base type).
+pub fn place_is_stack_array_in_ns(types: [BirTypeNode], f: BirFunction, place: BirPlace, ns: [u32]) -> bool {
+    if place.root.to_u64() >= f.slots.len() { return false }
+    let ty = f.slots[place.root.to_u64()].ty
+    for i in 0..place.projections.len() {
+        let p = place.projections[i]
+        if p is BirProj.Index {
+            if ty.to_u64() >= types.len { return false }
+            if types[ty.to_u64()] is BirTypeNode.Buf && !buf_roots_never_static_at(ns, place, i) { return false }
+        }
+        ty = projection_ty(p)
+    }
+    ty.to_u64() < types.len && types[ty.to_u64()] is BirTypeNode.Array
+}
+
+/// True when `place` names an inline `[T; N]` without indexing through a `buf<T>` (or an
+/// out-of-range base type).
+pub fn place_is_stack_array_in(types: [BirTypeNode], f: BirFunction, place: BirPlace) -> bool {
+    let empty: Vec<u32> = []
+    place_is_stack_array_in_ns(types, f, place, empty.view_of())
+}
+
+/// True when `place` names an inline `[T; N]` without indexing through a `buf<T>`.
+pub fn place_is_stack_array(types: Vec<BirTypeNode>, f: BirFunction, place: BirPlace) -> bool {
+    place_is_stack_array_in(types.view_of(), f, place)
+}
+
+/// The places an op walks mutably unconditionally: `StorePlace`, `BufPushWithinCap`, both sides of `SwapPlaces`, and
+/// every non-`Read` (`Inout` / `Move`) `ByPlace` argument of a `Call`, `CallFn`, or `MakeStackFn`.
+/// `Read` `ByPlace` arguments are checked separately for inline interior mutability
+/// (`RefAccess.SharedInteriorMut`) by [[ha_read_place_is_writable]].
+pub fn op_written_places(op: BirOp) -> Vec<BirPlace> {
+    match op {
+        BirOp.StorePlace { place, .. } => [place.clone()]
+        BirOp.BufPushWithinCap { place, .. } => [place.clone()]
+        BirOp.SwapPlaces { a, b } => [a.clone(), b.clone()]
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.MakeStackFn { captures: args, .. } =>
+            [place.clone() for a in args if a is BirCallArg.ByPlace { place, convention } && !(convention is ParamConvention.Read)]
+        _ => []
+    }
+}
+
+/// The registers an op may clone: what it reads out of a field, a variant, an element, or a
+/// register into one of its own, what it keeps in a place, a cell, a region slice fill
+/// (`CopyMode.Deep`), or an aggregate, and what a call, an indirect `CallFn`, or a stack closure
+/// takes by value (`glue_retain` when not moved). A kept operand is moved only where the emitter
+/// finds it dead (`moving`), so every one counts conservatively.
+pub fn op_clone_regs(op: BirOp) -> Vec<u32> {
+    match op {
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.MakeStackFn { captures: args, .. } =>
+            [reg for a in args if a is BirCallArg.ByValue { reg, .. }]
+        BirOp.ExtractField { dst, .. } | BirOp.ExtractEnumField { dst, .. }
+        | BirOp.BufGet { dst, .. } | BirOp.Copy { dst, .. } => [dst]
+        BirOp.StorePlace { src, .. } => [src]
+        BirOp.CellStore { val, .. } => [val]
+        BirOp.ArenaAllocSlice { init, .. } => [init]
+        BirOp.MakeStruct { fields, .. } | BirOp.MakeEnum { fields, .. } => fields.clone()
+        BirOp.MakeTuple { elems, .. } => elems.clone()
+        _ => []
+    }
+}
+
+/// Whether the ownership plan leaves a register borrowed: it lends its value and copies no bytes.
+pub fn reg_is_borrowed(f: BirFunction, reg: u32) -> bool {
+    match f.counted {
+        Option.Some(value) => reg.to_u64() < value.regs.len() && value.regs[reg.to_u64()].borrowed
+        Option.None => false
+    }
+}
+
+/// Whether the ownership plan marks `slot` as borrowed (stores never retain into a borrowed slot
+/// in LLVM `llvm_places/ops.blood` or native `asm/native/own.blood`).
+priv fn ha_slot_is_borrowed(f: BirFunction, slot: u32) -> bool {
+    match f.counted {
+        Option.Some(value) => slot.to_u64() < value.slots.len() && value.slots[slot.to_u64()].borrowed
+        Option.None => false
+    }
+}
+
+/// Whether `reg` is a single-use dead non-borrowed register at `site` (`can_move_reg`).
+/// Fails closed (`false`) when `site` or `f.counted` is absent or any index is out of range.
+priv fn ha_site_can_move(f: BirFunction, site: Option<AllocSite>, reg: u32) -> bool {
+    let Option.Some(pos) = site else { return false }
+    let Option.Some(counted) = f.counted else { return false }
+    let ri = reg.to_u64()
+    if ri >= counted.regs.len() || pos.block >= counted.blocks.len() || pos.inst >= counted.blocks[pos.block].insts.len() {
+        return false
+    }
+    can_move_reg(counted, counted.blocks[pos.block].insts[pos.inst], reg)
+}
+
+/// Whether a `StrSlice` into `dst` only lends `src`'s bytes, so no copy reaches the heap: a
+/// `{ ptr, i64 }` view destination builds the pair in place, and a borrowed destination of a str
+/// source takes the runtime's no-copy slice. Any other slice (or out-of-range register/type index)
+/// fails closed.
+pub fn str_slice_lends_in(types: [BirTypeNode], f: BirFunction, src: u32, dst: u32) -> bool {
+    let di = dst.to_u64()
+    if di >= f.reg_types.len() || f.reg_types[di].to_u64() >= types.len { return false }
+    if types[f.reg_types[di].to_u64()] is BirTypeNode.View { return true }
+    let si = src.to_u64()
+    if si >= f.reg_types.len() || f.reg_types[si].to_u64() >= types.len { return false }
+    !(types[f.reg_types[si].to_u64()] is BirTypeNode.View) && reg_is_borrowed(f, dst)
+}
+
+@inline
+priv fn ha_reg_owns(reg_owns: [bool], reg: u32) -> bool {
+    let i = reg.to_u64()
+    if i >= reg_owns.len { true } else { reg_owns[i] }
+}
+
+@inline
+priv fn ha_reg_reason(reg_incomplete: [bool], reg: u32, fallback: AllocReason) -> AllocReason {
+    let i = reg.to_u64()
+    if i >= reg_incomplete.len || reg_incomplete[i] { AllocReason.IncompleteNominal } else { fallback }
+}
+
+@inline
+priv fn ha_slice_contains_u32(xs: [u32], target: u32) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Binary search over a sorted ascending `u32` slice (used for `static_text_defs`).
+@inline
+priv fn ha_sorted_contains_u32(xs: [u32], target: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target { return true }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Whether `target` appears exactly once in `xs`.
+priv fn ha_reg_count_is_one(xs: [u32], target: u32) -> bool {
+    let n: u64 = 0u64
+    for i in 0..xs.len {
+        if xs[i] == target { n += 1u64; if n > 1u64 { return false } }
+    }
+    n == 1u64
+}
+
+/// Whether a type id needs lookup in `ty_im` (non-empty inline composite).
+priv fn ha_ty_needs_im_table(types: [BirTypeNode], ty: u32) -> bool {
+    let cur = ty
+    for _depth in 0u64..16u64 {
+        let tu = cur.to_u64()
+        if tu >= types.len { return false }
+        match types[tu] {
+            BirTypeNode.View { elem } => {
+                let eu = elem.to_u64()
+                if eu >= types.len { return false }
+                if types[eu] is BirTypeNode.Str | BirTypeNode.Slice { return false }
+                cur = elem
+            }
+            BirTypeNode.Struct | BirTypeNode.Enum | BirTypeNode.Tuple => return true
+            BirTypeNode.Array { len, .. } => return len != 0u32
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether a `Read` `ByPlace` arg can map to `RefAccess.SharedInteriorMut` in `param_abi`
+/// (causing LLVM `render_by_place_ref_arg` / `env_capture_cell` to call `walk_place(..., true)`).
+/// Unwraps thin `View` layers (stopping at wide `view str` / `view [T]` and `Slice`, which pass
+/// as `UnpackedSlice` without a mutable walk) and fails closed on OOB indices or missing `ty_im`.
+priv fn ha_read_place_is_writable(types: [BirTypeNode], ty_im: [bool], f: BirFunction, place: BirPlace) -> bool {
+    let Option.Some(ty) = ha_place_ty(f, place) else { return true }
+    let cur = ty
+    for _depth in 0u64..16u64 {
+        let tu = cur.to_u64()
+        if tu >= types.len { return true }
+        match types[tu] {
+            BirTypeNode.View { elem } => {
+                let eu = elem.to_u64()
+                if eu >= types.len { return true }
+                if types[eu] is BirTypeNode.Str | BirTypeNode.Slice { return false }
+                cur = elem
+            }
+            BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar | BirTypeNode.Simd
+            | BirTypeNode.Str | BirTypeNode.Fn | BirTypeNode.Closure
+            | BirTypeNode.Slice | BirTypeNode.Buf | BirTypeNode.Mut => return false
+            BirTypeNode.Array { len: 0u32, .. } => return false
+            BirTypeNode.RuntimeCell => return true
+            BirTypeNode.Struct | BirTypeNode.Enum | BirTypeNode.Tuple | BirTypeNode.Array =>
+                return tu >= ty_im.len || ty_im[tu]
+        }
+    }
+    true
+}
+
+/// Whether `place` names a `Buf { elem }` whose element type is definitely non-owning.
+/// Fails closed (`false`) on non-buffer, out-of-range, or unpopulated `ty_owns` entries.
+priv fn ha_buf_place_elem_is_plain(types: [BirTypeNode], ty_owns: [bool], f: BirFunction, place: BirPlace) -> bool {
+    let Option.Some(ty) = ha_place_ty(f, place) else { return false }
+    let tu = ty.to_u64()
+    if tu >= types.len { return false }
+    let BirTypeNode.Buf { elem } = types[tu] else { return false }
+    let eu = elem.to_u64()
+    if eu >= types.len { return false }
+    match types[eu] {
+        .Unit | .Bool | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => true
+        .Str | .Buf | .RuntimeCell => false
+        BirTypeNode.Struct | BirTypeNode.Enum | BirTypeNode.Tuple | BirTypeNode.Array =>
+            eu < ty_owns.len && !ty_owns[eu]
+    }
+}
+
+priv fn ha_args_need_im(types: [BirTypeNode], f: BirFunction, args: Vec<BirCallArg>) -> bool {
+    for a in args {
+        if a is BirCallArg.ByPlace { place, convention: ParamConvention.Read } && place_crosses_buf_in(types, f, place) {
+            if ha_place_ty(f, place) is Option.Some(ty) && ha_ty_needs_im_table(types, ty) { return true }
+        }
+    }
+    false
+}
+
+/// Cheap single-pass guard answering `(need_ty_owns, need_ty_im)` so callers skip allocating
+/// per-type `owns_buf` / `inline_interior_mut` tables on bodies that never inspect them.
+pub fn body_needs_type_tables(types: [BirTypeNode], f: BirFunction) -> (bool, bool) {
+    let need_owns = false
+    let need_im = false
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                BirOp.BufTruncate { place, .. } if !need_owns => {
+                    if ha_place_ty(f, place) is Option.Some(ty) && ty.to_u64() < types.len {
+                        if types[ty.to_u64()] is BirTypeNode.Buf { elem } && elem.to_u64() < types.len {
+                            if types[elem.to_u64()] is BirTypeNode.Struct | BirTypeNode.Enum | BirTypeNode.Tuple | BirTypeNode.Array {
+                                need_owns = true
+                            }
+                        }
+                    }
+                }
+                BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.MakeStackFn { captures: args, .. } if !need_im => {
+                    if ha_args_need_im(types, f, args) { need_im = true }
+                }
+                _ => ()
+            }
+            if need_owns && need_im { return (true, true) }
+        }
+    }
+    (need_owns, need_im)
+}
+
+/// Computes `owns_buf_or_unknown` for every entry in `m.types` (fail-closed).
+pub fn bir_ty_owns_table(m: BirModule, mut memo: AbiMemo) -> Vec<bool> {
+    let nt = m.types.len()
+    let out = Vec.with_capacity<bool>(nt)
+    for i in 0..nt { out.push(owns_buf_or_unknown(m, i.to_u32(), mut memo)) }
+    out
+}
+
+/// Computes `inline_interior_mut_in` for every entry in `m.types` (fail-closed).
+pub fn bir_ty_im_table(m: BirModule, mut memo: AbiMemo) -> Vec<bool> {
+    let nt = m.types.len()
+    let out = Vec.with_capacity<bool>(nt)
+    for i in 0..nt { out.push(inline_interior_mut_in(m, mut memo, i.to_u32())) }
+    out
+}
+
+/// Whether closure type `ty` has an out-of-range type/return index (`Unknown`), is a task-packet
+/// closure (`Yes`), or is definitely non-task-packet (`No`).
+pub fn bir_task_packet_ty_status(types: [BirTypeNode], ty: u32, ncaps: u64) -> ValueReach {
+    if ncaps == 0u64 { return ValueReach.No }
+    let dty = ty.to_u64()
+    if dty >= types.len { return ValueReach.Unknown }
+    match types[dty] {
+        BirTypeNode.Closure { params, ret, .. } => {
+            if ret.to_u64() >= types.len { return ValueReach.Unknown }
+            if bir_task_packet_shape(params.len(), types[ret.to_u64()] is BirTypeNode.Unit, ncaps) { ValueReach.Yes } else { ValueReach.No }
+        }
+        _ => ValueReach.No
+    }
+}
+
+/// Whether a `MakeStackFn` destination register has an out-of-range type/return index (`Unknown`),
+/// is a task-packet closure (`Yes`), or is definitely non-task-packet (`No`).
+pub fn bir_task_packet_dst_status(types: [BirTypeNode], f: BirFunction, dst: u32, ncaps: u64) -> ValueReach {
+    if ncaps == 0u64 { return ValueReach.No }
+    let di = dst.to_u64()
+    if di >= f.reg_types.len() { return ValueReach.Unknown }
+    bir_task_packet_ty_status(types, f.reg_types[di], ncaps)
+}
+
+/// Whether a `MakeStackFn` can reach `stack_capture_cell`'s `RetainUntilReturn` heap-spill path:
+/// task-packet closures (`|| -> ()` with at least one capture) carrying a non-borrowed
+/// buffer-owning capture by value keep iteration 0 in the entry cell and chain later iterations
+/// onto `malloc`-backed nodes. Synchronous closures (`Replace`), empty captures, borrowed
+/// registers, plain by-value captures, and by-place captures stay on the stack; missing dst/ret
+/// type indices fail closed (`IncompleteNominal`).
+priv fn ha_stack_fn_may_spill(types: [BirTypeNode], f: BirFunction, reg_owns: [bool], reg_incomplete: [bool], dst: u32, captures: Vec<BirCallArg>) -> Option<AllocReason> {
+    match bir_task_packet_dst_status(types, f, dst, captures.len()) {
+        ValueReach.No => return Option.None
+        ValueReach.Unknown => return Option.Some(AllocReason.IncompleteNominal)
+        ValueReach.Yes => ()
+    }
+    for a in captures {
+        if a is BirCallArg.ByValue { reg, .. } && !reg_is_borrowed(f, reg) && ha_reg_owns(reg_owns, reg) {
+            return Option.Some(ha_reg_reason(reg_incomplete, reg, AllocReason.StackFnSpill))
+        }
+    }
+    Option.None
+}
+
+priv fn ha_ensure_defs(f: BirFunction, mut cache: AllocScanCache) {
+    if cache.defs is Option.None { cache.defs = Option.Some(buf_fresh_defs(f)) }
+}
+
+priv fn ha_ensure_ns(types: [BirTypeNode], f: BirFunction, mut cache: AllocScanCache) {
+    if cache.has_ns { return }
+    cache.has_ns = true
+    let has_local = false
+    for s in f.slots {
+        if s.kind is BirSlotKind.Local | BirSlotKind.Temp { has_local = true; break }
+    }
+    if !has_local { return }
+    let empty_clean: Map<u32, u64> = Map.new()
+    cache.ns = buf_never_static_roots(f, types, [], 0u64, empty_clean)
+}
+
+/// Returns the single defining `(block, inst)` index of `reg` when `reg` is defined once and never edited.
+priv fn ha_unique_def_pos(f: BirFunction, defs: FreshDefs, reg: u32) -> Option<(u64, u64)> {
+    let ri = reg.to_u64()
+    if ri >= defs.block.len() || defs.edited.get(ri) || defs.lent.get(ri) { return Option.None }
+    let bi = defs.block[ri]
+    if bi == 0u32 || bi == FRESH_DUP { return Option.None }
+    let bidx = (bi - 1u32).to_u64()
+    let iidx = (defs.inst[ri] - 1u32).to_u64()
+    if bidx >= f.blocks.len() || iidx >= f.blocks[bidx].insts.len() { return Option.None }
+    Option.Some((bidx, iidx))
+}
+
+/// Whether `reg` is uniquely defined as a `cap == 0` immortal `Str` (`StrConst` or `LoadConstDef`
+/// in `static_text_defs`) or an empty `BufNew` (`{ null, 0, 0 }`). All three backends treat
+/// retaining such a handle as a zero-allocation no-op (`llvm_type_glue.blood`,
+/// `asm/native/seq.blood`, `eval/value.blood`).
+priv fn ha_cache_static_cap0(types: [BirTypeNode], f: BirFunction, mut cache: AllocScanCache, static_text_defs: [u32], reg: u32) -> bool {
+    let ri = reg.to_u64()
+    if ri >= f.reg_types.len() { return false }
+    let ty = f.reg_types[ri].to_u64()
+    if ty >= types.len { return false }
+    if !(types[ty] is BirTypeNode.Str | BirTypeNode.Buf) { return false }
+    ha_ensure_defs(f, mut cache)
+    let Option.Some(defs) = cache.defs else { return false }
+    let Option.Some((bidx, iidx)) = ha_unique_def_pos(f, defs, reg) else { return false }
+    match f.blocks[bidx].insts[iidx].op {
+        BirOp.StrConst { .. } => types[ty] is BirTypeNode.Str
+        BirOp.LoadConstDef { def_hash, .. } => types[ty] is BirTypeNode.Str && ha_sorted_contains_u32(static_text_defs, def_hash)
+        BirOp.BufNew { .. } => types[ty] is BirTypeNode.Buf
+        _ => false
+    }
+}
+
+/// Whether `reg` is uniquely defined as an integer constant `0` (e.g. `Vec.clear()` -> `truncate(0)`).
+priv fn ha_cache_const_zero(types: [BirTypeNode], f: BirFunction, mut cache: AllocScanCache, reg: u32) -> bool {
+    let ri = reg.to_u64()
+    if ri >= f.reg_types.len() { return false }
+    let ty = f.reg_types[ri].to_u64()
+    if ty >= types.len { return false }
+    let BirTypeNode.Scalar { scalar } = types[ty] else { return false }
+    if scalar is BirScalar.F16 | BirScalar.F32 | BirScalar.F64 { return false }
+    ha_ensure_defs(f, mut cache)
+    let Option.Some(defs) = cache.defs else { return false }
+    let Option.Some((bidx, iidx)) = ha_unique_def_pos(f, defs, reg) else { return false }
+    f.blocks[bidx].insts[iidx].op is BirOp.Const { value: BirLiteral.Scalar { bits: 0u64, .. }, .. }
+}
+
+priv fn ha_reg_no_clone(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    mut cache: AllocScanCache,
+    static_text_defs: [u32],
+    use_body: bool,
+    reg: u32,
+) -> bool {
+    if !ha_reg_owns(reg_owns, reg) { return true }
+    use_body && ha_cache_static_cap0(types, f, mut cache, static_text_defs, reg)
+}
+
+priv fn ha_fields_clone_reason(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    mut cache: AllocScanCache,
+    static_text_defs: [u32],
+    site: Option<AllocSite>,
+    use_body: bool,
+    fields: [u32],
+) -> Option<AllocReason> {
+    for i in 0..fields.len {
+        let r = fields[i]
+        if ha_reg_no_clone(types, f, reg_owns, mut cache, static_text_defs, use_body, r) { continue }
+        if ha_site_can_move(f, site, r) && ha_reg_count_is_one(fields, r) { continue }
+        return Option.Some(ha_reg_reason(reg_incomplete, r, AllocReason.OwnerClone))
+    }
+    Option.None
+}
+
+priv fn ha_read_args_cross_buf(types: [BirTypeNode], ty_im: [bool], f: BirFunction, ns: [u32], args: Vec<BirCallArg>) -> bool {
+    for a in args {
+        if a is BirCallArg.ByPlace { place, convention: ParamConvention.Read } {
+            if place_crosses_buf_in_ns(types, f, place, ns) && ha_read_place_is_writable(types, ty_im, f, place) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Core exhaustive allocation classification of every `BirOp` with no catch-all.
+priv fn ha_op_alloc_kind(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    ty_owns: [bool],
+    static_text_defs: [u32],
+    clean: [u32],
+    defer_direct_calls: bool,
+    site: Option<AllocSite>,
+    use_body: bool,
+    mut cache: AllocScanCache,
+    op: BirOp,
+) -> (AllocKind, AllocReason) {
+    match op {
+        BirOp.BufFilled { .. } | BirOp.StrConcat { .. } | BirOp.MakeFn { .. }
+        | BirOp.RtAlloc { .. } => (AllocKind.Always, AllocReason.Op)
+        BirOp.BufSet { place, elem, .. } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            if buf_roots_never_static(cache.ns.view_of(), place) {
+                if !ha_reg_no_clone(types, f, reg_owns, mut cache, static_text_defs, use_body, elem)
+                    && !ha_site_can_move(f, site, elem) {
+                    (AllocKind.Maybe, ha_reg_reason(reg_incomplete, elem, AllocReason.OwnerClone))
+                } else {
+                    (AllocKind.Never, AllocReason.Op)
+                }
+            } else {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            }
+        }
+        BirOp.BufCopyBytes { place, .. } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            if buf_roots_never_static(cache.ns.view_of(), place) {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            }
+        }
+        BirOp.StoreLe { place, .. } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            let nsv = cache.ns.view_of()
+            match ha_place_ty(f, place) {
+                Option.Some(ty) if ty.to_u64() < types.len => {
+                    if types[ty.to_u64()] is BirTypeNode.Buf {
+                        if buf_roots_never_static(nsv, place) { (AllocKind.Never, AllocReason.Op) } else { (AllocKind.Maybe, AllocReason.CowBufPlace) }
+                    } else if !place_crosses_buf_in_ns(types, f, place, nsv) {
+                        (AllocKind.Never, AllocReason.Op)
+                    } else {
+                        (AllocKind.Maybe, AllocReason.CowBufPlace)
+                    }
+                }
+                _ => (AllocKind.Maybe, AllocReason.CowBufPlace)
+            }
+        }
+        BirOp.BufPop { dst, place, .. } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            let nsv = cache.ns.view_of()
+            if place_crosses_buf_in_ns(types, f, place, nsv) {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            } else if buf_roots_never_static(nsv, place) || !ha_reg_owns(reg_owns, dst) {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                (AllocKind.Maybe, ha_reg_reason(reg_incomplete, dst, AllocReason.CowBufPlace))
+            }
+        }
+        BirOp.BufPushWithinCap { place, .. } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            if place_crosses_buf_in_ns(types, f, place, cache.ns.view_of()) {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            } else {
+                (AllocKind.Never, AllocReason.Op)
+            }
+        }
+        BirOp.BufTruncate { place, len } => {
+            if use_body { ha_ensure_ns(types, f, mut cache) }
+            let nsv = cache.ns.view_of()
+            if place_crosses_buf_in_ns(types, f, place, nsv) {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            } else if buf_roots_never_static(nsv, place)
+                || ha_buf_place_elem_is_plain(types, ty_owns, f, place)
+                || (use_body && ha_cache_const_zero(types, f, mut cache, len)) {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                (AllocKind.Maybe, AllocReason.CowBufPlace)
+            }
+        }
+        BirOp.MakeArrayRepeat { dst, len, elem, .. } => {
+            if len == 0u32 {
+                (AllocKind.Never, AllocReason.Op)
+            } else if !ha_reg_owns(reg_owns, elem) && !ha_reg_owns(reg_owns, dst) {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                let r = if ha_reg_owns(reg_owns, elem) { elem } else { dst }
+                (AllocKind.Maybe, ha_reg_reason(reg_incomplete, r, AllocReason.Op))
+            }
+        }
+        BirOp.CallFn { .. } | BirOp.CCall { .. } => (AllocKind.Maybe, AllocReason.IndirectOrForeign)
+        BirOp.BufPush { .. } | BirOp.BufGrowU8 { .. } | BirOp.StrPush { .. }
+        | BirOp.StrFromUtf8Unchecked { .. } | BirOp.ConstructRec { .. }
+        | BirOp.QuoteDef { .. } | BirOp.HostIo { .. }
+        | BirOp.TakeRec { .. } | BirOp.BufStrView { .. } | BirOp.BufIntoStr { .. } => (AllocKind.Maybe, AllocReason.Op)
+        BirOp.LoadConstDef { dst, def_hash } => {
+            if ha_reg_owns(reg_owns, dst) && !ha_sorted_contains_u32(static_text_defs, def_hash) {
+                (AllocKind.Maybe, ha_reg_reason(reg_incomplete, dst, AllocReason.LoadConst))
+            } else {
+                (AllocKind.Never, AllocReason.Op)
+            }
+        }
+        BirOp.StrSlice { src, dst, .. } => {
+            if str_slice_lends_in(types, f, src, dst) { (AllocKind.Never, AllocReason.Op) } else { (AllocKind.Maybe, AllocReason.OwnerClone) }
+        }
+        BirOp.Call { callee, .. } => {
+            if defer_direct_calls || ha_slice_contains_u32(clean, callee) {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                (AllocKind.Maybe, AllocReason.UnknownCallee)
+            }
+        }
+        BirOp.BufSlice { place, writable, .. } => {
+            if !writable {
+                (AllocKind.Never, AllocReason.Op)
+            } else {
+                if use_body { ha_ensure_ns(types, f, mut cache) }
+                let nsv = cache.ns.view_of()
+                if place_is_stack_array_in_ns(types, f, place, nsv) || buf_roots_never_static(nsv, place) {
+                    (AllocKind.Never, AllocReason.Op)
+                } else {
+                    (AllocKind.Maybe, AllocReason.CowBufPlace)
+                }
+            }
+        }
+        BirOp.MakeStackFn { dst, captures, .. } => match ha_stack_fn_may_spill(types, f, reg_owns, reg_incomplete, dst, captures) {
+            Option.Some(reason) => (AllocKind.Maybe, reason)
+            Option.None => (AllocKind.Never, AllocReason.Op)
+        }
+        BirOp.Const { .. } | BirOp.Copy { .. } | BirOp.Unary { .. } | BirOp.Binary { .. } | BirOp.Cast { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. }
+        | BirOp.BlackBox { .. } | BirOp.LaneBinary { .. } | BirOp.LaneSplat { .. } | BirOp.LaneGet { .. } | BirOp.LaneOp { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. }
+        | BirOp.ContractBegin | BirOp.ContractEnd | BirOp.UnwindBegin { .. } | BirOp.InterruptTake { .. } | BirOp.UnwindEnd { .. } | BirOp.TraceFail { .. }
+        | BirOp.MonotonicNs { .. } | BirOp.WallNs { .. } | BirOp.PerfCounter { .. }
+        | BirOp.TestCheck { .. } | BirOp.TargetLinux { .. } | BirOp.TypeSize { .. } | BirOp.SiteHere { .. }
+        | BirOp.RtCellAddr { .. } | BirOp.CurrentTid { .. } | BirOp.TargetOs { .. } | BirOp.CpuHas { .. } | BirOp.RtSlicePtr { .. } | BirOp.Crc32Ieee { .. }
+        | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. } | BirOp.ExtractField { .. } | BirOp.MakeEnum { .. }
+        | BirOp.ExtractEnumTag { .. } | BirOp.ExtractEnumField { .. } | BirOp.ReadRecTag { .. }
+        | BirOp.LoadPlace { .. } | BirOp.StorePlace { .. } | BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.CheckBounds { .. }
+        | BirOp.StrConst { .. } | BirOp.StrFromChar { .. } | BirOp.StrLen { .. } | BirOp.StrEq { .. } | BirOp.StrByte { .. }
+        | BirOp.LoadLe { .. } | BirOp.SliceSub { .. } | BirOp.BufNew { .. } | BirOp.BufLen { .. }
+        | BirOp.BufGet { .. } | BirOp.BufDropFrom { .. } | BirOp.SliceLen { .. } | BirOp.VolatileZero { .. }
+        | BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } | BirOp.ArenaEmptySlice { .. } | BirOp.ArenaAllocSlice { .. }
+        | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStoreU8 { .. } | BirOp.RtStoreU64 { .. }
+        | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. } | BirOp.RtMemcmp { .. } | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. }
+        | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
+        | BirOp.RtStateGet { .. } | BirOp.RtStateSet { .. } | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. } | BirOp.RtStrFromParts { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtBindBorrow { .. }
+        | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. } | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. } | BirOp.AtomicCmpXchg { .. }
+        | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
+        | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. } | BirOp.LendPlace { .. } => (AllocKind.Never, AllocReason.Op)
+    }
+}
+
+/// Exhaustive allocation classification of every `BirOp` with no catch-all (single-op, no
+/// per-body never-static or `FreshDefs` cache). `static_text_defs` must be sorted ascending.
+/// When `defer_direct_calls` is `true`, `BirOp.Call` returns `(AllocKind.Never, AllocReason.Op)`
+/// so callers propagating across a call graph judge direct callees by their edges (a direct
+/// call's own by-value argument clones and by-place buffer walks are still caught by
+/// [[op_non_alloc_reason]]).
+pub fn op_alloc_kind_pure(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    static_text_defs: [u32],
+    clean: [u32],
+    defer_direct_calls: bool,
+    op: BirOp,
+) -> (AllocKind, AllocReason) {
+    let empty_ty: Vec<bool> = []
+    let cache = AllocScanCache {}
+    ha_op_alloc_kind(types, f, reg_owns, reg_incomplete, empty_ty.view_of(), static_text_defs, clean, defer_direct_calls, Option.None, false, mut cache, op)
+}
+
+/// Whether `op` charges the heap counter independently of [[op_alloc_kind_pure]] (and for
+/// `BirOp.Call`, independently of whether its callee is clean): cloning a buffer owner, writing
+/// thread state, or walking a written place through an unproved buffer.
+pub fn op_non_alloc_reason(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    ty_im: [bool],
+    static_text_defs: [u32],
+    site: Option<AllocSite>,
+    use_body: bool,
+    mut cache: AllocScanCache,
+    op: BirOp,
+) -> Option<AllocReason> {
+    match op {
+        BirOp.StorePlace { place, src } => {
+            if !ha_reg_no_clone(types, f, reg_owns, mut cache, static_text_defs, use_body, src)
+                && !ha_slot_is_borrowed(f, place.root)
+                && !ha_site_can_move(f, site, src) {
+                return Option.Some(ha_reg_reason(reg_incomplete, src, AllocReason.OwnerClone))
+            }
+        }
+        BirOp.Copy { dst, src } => {
+            let needs = ha_reg_owns(reg_owns, dst) || ha_reg_owns(reg_owns, src)
+            if needs
+                && !(use_body && ha_cache_static_cap0(types, f, mut cache, static_text_defs, src))
+                && !ha_site_can_move(f, site, src) {
+                let r = if ha_reg_owns(reg_owns, src) { src } else { dst }
+                return Option.Some(ha_reg_reason(reg_incomplete, r, AllocReason.OwnerClone))
+            }
+        }
+        BirOp.MakeStruct { fields, .. } | BirOp.MakeEnum { fields, .. } => {
+            if ha_fields_clone_reason(types, f, reg_owns, reg_incomplete, mut cache, static_text_defs, site, use_body, fields.view_of()) is Option.Some(reason) {
+                return Option.Some(reason)
+            }
+        }
+        BirOp.MakeTuple { elems, .. } => {
+            if ha_fields_clone_reason(types, f, reg_owns, reg_incomplete, mut cache, static_text_defs, site, use_body, elems.view_of()) is Option.Some(reason) {
+                return Option.Some(reason)
+            }
+        }
+        _ => {
+            for r in op_clone_regs(op) {
+                if ha_reg_owns(reg_owns, r) {
+                    return Option.Some(ha_reg_reason(reg_incomplete, r, AllocReason.OwnerClone))
+                }
+            }
+        }
+    }
+    if op is BirOp.RtStateSet { return Option.Some(AllocReason.Op) }
+    let written = op_written_places(op)
+    if written.len() > 0u64 {
+        if use_body { ha_ensure_ns(types, f, mut cache) }
+        let nsv = cache.ns.view_of()
+        for p in written {
+            if place_crosses_buf_in_ns(types, f, p, nsv) { return Option.Some(AllocReason.CowBufPlace) }
+        }
+    }
+    match op {
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } | BirOp.MakeStackFn { captures: args, .. } => {
+            if use_body {
+                // Only compute `never_static` if a `Read` `ByPlace` arg actually has an `Index` projection.
+                let has_read_idx = false
+                for a in args {
+                    if a is BirCallArg.ByPlace { place, convention: ParamConvention.Read } && place_crosses_buf_in(types, f, place) {
+                        has_read_idx = true; break
+                    }
+                }
+                if has_read_idx {
+                    ha_ensure_ns(types, f, mut cache)
+                    if ha_read_args_cross_buf(types, ty_im, f, cache.ns.view_of(), args) {
+                        return Option.Some(AllocReason.CowBufPlace)
+                    }
+                }
+            } else if ha_read_args_cross_buf(types, ty_im, f, cache.ns.view_of(), args) {
+                return Option.Some(AllocReason.CowBufPlace)
+            }
+        }
+        _ => ()
+    }
+    Option.None
+}
+
+/// Whether an instruction's ownership step clones a buffer owner or writes through a buffer element.
+pub fn inst_own_alloc_reason(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    static_text_defs: [u32],
+    use_body: bool,
+    mut cache: AllocScanCache,
+    inst: BirInst,
+) -> Option<AllocReason> {
+    match inst.ownership {
+        Option.Some { value: OwnershipOp.Fill { access, .. } }
+        | Option.Some { value: OwnershipOp.Replace { access, .. } }
+        | Option.Some { value: OwnershipOp.Drop { access, .. } } => {
+            let p = access_place(access)
+            if p.projections.len() > 0u64 {
+                if use_body { ha_ensure_ns(types, f, mut cache) }
+                if place_crosses_buf_in_ns(types, f, p, cache.ns.view_of()) {
+                    return Option.Some(AllocReason.CowBufPlace)
+                }
+            } else if p.root.to_u64() >= f.slots.len() {
+                return Option.Some(AllocReason.CowBufPlace)
+            }
+        }
+        _ => ()
+    }
+    match inst.ownership {
+        Option.Some { value: OwnershipOp.Copy { dst, .. } } => {
+            if ha_reg_owns(reg_owns, dst) {
+                return Option.Some(ha_reg_reason(reg_incomplete, dst, AllocReason.OwnerClone))
+            }
+        }
+        Option.Some { value: OwnershipOp.CopyReg { dst, src: BirValueUse.Acquire { reg } } } => {
+            let needs = ha_reg_owns(reg_owns, dst) || ha_reg_owns(reg_owns, reg)
+            if needs && !(use_body && ha_cache_static_cap0(types, f, mut cache, static_text_defs, reg)) {
+                let r = if ha_reg_owns(reg_owns, reg) { reg } else { dst }
+                return Option.Some(ha_reg_reason(reg_incomplete, r, AllocReason.OwnerClone))
+            }
+        }
+        Option.Some { value: OwnershipOp.Fill { src: BirValueUse.Acquire { reg }, .. } }
+        | Option.Some { value: OwnershipOp.Replace { src: BirValueUse.Acquire { reg }, .. } } => {
+            if !ha_reg_no_clone(types, f, reg_owns, mut cache, static_text_defs, use_body, reg) {
+                return Option.Some(ha_reg_reason(reg_incomplete, reg, AllocReason.OwnerClone))
+            }
+        }
+        _ => ()
+    }
+    Option.None
+}
+
+
+
+/// First instruction in `f` that may charge the heap counter, or `None` when the body is clean.
+pub fn body_first_alloc_cause(
+    types: [BirTypeNode],
+    f: BirFunction,
+    reg_owns: [bool],
+    reg_incomplete: [bool],
+    ty_owns: [bool],
+    ty_im: [bool],
+    static_text_defs: [u32],
+    clean: [u32],
+    defer_direct_calls: bool,
+) -> Option<AllocCause> {
+    let cache = AllocScanCache {}
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            if inst_own_alloc_reason(types, f, reg_owns, reg_incomplete, static_text_defs, true, mut cache, inst) is Option.Some(reason) {
+                return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
+            }
+            // In LLVM (`emit_solved_op`), native (`NativeCode.counted`), and the VM (`eval_inst`),
+            // a solved `Fill`/`Replace` replaces `StorePlace` and `CopyReg` replaces `Copy`: do
+            // not fall through to the unsolved `StorePlace`/`Copy` clone check when ownership
+            // already chose `Consume` or `Inspect`.
+            match (inst.op, inst.ownership) {
+                (BirOp.StorePlace { place, .. }, Option.Some(OwnershipOp.Fill | OwnershipOp.Replace)) => {
+                    if place.projections.len() > 0u64 || place.root.to_u64() >= f.slots.len() {
+                        ha_ensure_ns(types, f, mut cache)
+                        if place_crosses_buf_in_ns(types, f, place, cache.ns.view_of()) {
+                            return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason: AllocReason.CowBufPlace })
+                        }
+                    }
+                    continue
+                }
+                (BirOp.Copy { .. }, Option.Some(OwnershipOp.CopyReg)) => continue
+                _ => ()
+            }
+            // Check task-packet stack-closure spill before generic `op_clone_regs` so diagnostics
+            // and audits distinguish `StackFnSpill` from `OwnerClone`.
+            if inst.op is BirOp.MakeStackFn { dst, captures, .. } {
+                if ha_stack_fn_may_spill(types, f, reg_owns, reg_incomplete, dst, captures) is Option.Some(reason) {
+                    return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
+                }
+            }
+            let site = Option.Some(AllocSite { block: bi, inst: ii })
+            if op_non_alloc_reason(types, f, reg_owns, reg_incomplete, ty_im, static_text_defs, site, true, mut cache, inst.op) is Option.Some(reason) {
+                return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
+            }
+            let (kind, reason) = ha_op_alloc_kind(types, f, reg_owns, reg_incomplete, ty_owns, static_text_defs, clean, defer_direct_calls, site, true, mut cache, inst.op)
+            if !(kind is AllocKind.Never) {
+                return Option.Some(AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason })
+            }
+        }
+    }
+    Option.None
+}
+
+/// Computes fail-closed `(reg_owns, reg_incomplete)` tables for `f.reg_types` using
+/// [[owns_buf_status]] against `m` and `memo`.
+pub fn bir_reg_owns_buf(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> (Vec<bool>, Vec<bool>) {
+    let nr = f.reg_types.len()
+    let owns = Vec.with_capacity<bool>(nr)
+    let incomplete = Vec.with_capacity<bool>(nr)
+    for i in 0..nr {
+        match owns_buf_status(m, f.reg_types[i], mut memo) {
+            ValueReach.No => { owns.push(false); incomplete.push(false) }
+            ValueReach.Yes => { owns.push(true); incomplete.push(false) }
+            ValueReach.Unknown => { owns.push(true); incomplete.push(true) }
+        }
+    }
+    (owns, incomplete)
+}
+
+/// Collects sorted, distinct `LoadConstDef.def_hash` indices referenced by `f` (in `O(N log N)`).
+pub fn body_load_const_defs(f: BirFunction) -> Vec<u32> {
+    let seen = Set.new<u32>()
+    let out: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is BirOp.LoadConstDef { def_hash, .. } && seen.insert(def_hash) {
+                out.push(def_hash)
+            }
+        }
+    }
+    if out.len() > 1u64 { out.sort_unstable() }
+    out
+}
+
+/// Greatest fixed point of [[body_first_alloc_cause]] over `bodies` (ignoring edges outside
+/// `bodies` by poisoning the caller): runs in `O(V + E)` via a reverse-call-graph worklist,
+/// keeping clean cycles clean while duplicate `def`s fail closed.
+pub fn heap_clean_bodies_with(
+    types: [BirTypeNode],
+    bodies: Vec<BirFunction>,
+    reg_owns_all: Vec<Vec<bool>>,
+    reg_inc_all: Vec<Vec<bool>>,
+    ty_owns: [bool],
+    ty_im: [bool],
+    static_text_all: Vec<Vec<u32>>,
+) -> Vec<u32> {
+    let n = bodies.len()
+    if n == 0u64 { return [] }
+    let known = Set.with_capacity<u32>(n)
+    for f in bodies { let _ = known.insert(f.def) }
+    let alive = Vec.filled<bool>(n, true)
+    let poisoned = std.Worklist.new()
+    let caller_slot: Map<u32, u64> = Map.new()
+    let caller_lists: Vec<Vec<u64>> = []
+    let empty_clean: Vec<u32> = []
+    for bi in 0..n {
+        let f = bodies[bi]
+        let ro = reg_owns_all[bi].view_of()
+        let ri = reg_inc_all[bi].view_of()
+        let st = static_text_all[bi].view_of()
+        let dirty = body_first_alloc_cause(types, f, ro, ri, ty_owns, ty_im, st, empty_clean.view_of(), true) is Option.Some
+        if !dirty {
+            for block in f.blocks {
+                for inst in block.insts {
+                    if inst.op is BirOp.Call { callee, .. } {
+                        if !known.contains(callee) { dirty = true; break () }
+                        if callee != f.def {
+                            match caller_slot.get_cloned(callee) {
+                                Option.Some(si) => caller_lists[si].push(bi)
+                                Option.None => { caller_slot.insert(callee, caller_lists.len()); caller_lists.push([bi]) }
+                            }
+                        }
+                    }
+                }
+                if dirty { break () }
+            }
+        }
+        if dirty {
+            alive[bi] = false
+            let _ = poisoned.push(f.def.to_u64())
+        }
+    }
+    while poisoned.pop() is Option.Some(def) {
+        if caller_slot.get_cloned(def.to_u32()) is Option.Some(si) {
+            for ci in caller_lists[si] {
+                if alive[ci] {
+                    alive[ci] = false
+                    let _ = poisoned.push(bodies[ci].def.to_u64())
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<u32>(n)
+    for bi in 0..n {
+        if alive[bi] && !poisoned.has_seen(bodies[bi].def.to_u64()) { out.push(bodies[bi].def) }
+    }
+    out
+}

@@ -1,0 +1,918 @@
+/// Regression tests for Windows job-exit confirmation, racing post-cancel pipe reads, and bounded
+/// IOCP cancellation drains in `std/sys/win_process/`.
+namespace std
+
+@derive(Copy)
+priv struct DrainRaceTest {}
+
+priv fn DrainRaceTest.create_event(signaled: i32) -> u64 {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_event_w(.None, 1, signaled, .None)
+        }
+    } else {
+        0
+    }
+}
+
+priv fn DrainRaceTest.dup_handle(handle: u64, options: u32) -> u64 {
+    if std.os.target() is .Windows {
+        let out: u64 = 0
+        let ok = provide { std.rt.WinKernelSys } {
+            let cur = std.rt.WinKernelSys.get_current_process()
+            std.rt.WinKernelSys.duplicate_handle(cur, handle, cur, mut out, 0, 0, options)
+        }
+        if ok != 0 { out } else { 0 }
+    } else {
+        0
+    }
+}
+
+
+priv fn DrainRaceTest.write_sync(handle: u64, bytes: [u8]) -> bool {
+    if std.os.target() is .Windows {
+        let len = bytes.len()
+        let wrote = std.rt.win_u32_out_some()
+        let ok = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.write_file(
+                std.rt.win_opt_ptr(handle),
+                std.rt.win_opt_ptr(winp_slice_u8_ptr(bytes)),
+                len.to_u32(),
+                mut wrote,
+                .None,
+            )
+        }
+        let _keep = bytes.len()
+        ok != 0 && std.rt.win_u32_out_value(wrote).to_u64() == len
+    } else {
+        false
+    }
+}
+
+priv fn DrainRaceTest.write_job_entry(entries_ptr: u64, key: u64, msg: u32, raw_pid: u64) {
+    winp_zero_words(entries_ptr, 4)
+    winp_rt_store_u64(entries_ptr, WINP_OV_ENTRY_OFF_KEY, key)
+    winp_rt_store_u64(entries_ptr, WINP_OV_ENTRY_OFF_OVERLAPPED, raw_pid)
+    winp_store_u32_le(entries_ptr, WINP_OV_ENTRY_OFF_TRANSFERRED, msg)
+}
+
+priv fn DrainRaceTest.make_pipe_with_block(
+    iocp: u64,
+    key: u64,
+) -> (u64, u64, u64) fails { std.sys.IoError } {
+    let (parent_h, child_h) = winp_make_pipe_pair(.ParentRead, iocp, key, "drain-test")?
+    let blk = try {
+        winp_alloc_zeroed(WINP_OV_BYTES + std.sys.READ_CHUNK)?
+    } catch {
+        e => {
+            winp_close_handle(parent_h)
+            winp_close_handle(child_h)
+            fail e
+        },
+    }
+    (parent_h, child_h, blk)
+}
+
+priv fn DrainRaceTest.make_completed_pipe(
+    iocp: u64,
+    key: u64,
+    payload: str,
+) -> WinReadPipe fails { std.sys.IoError } {
+    let (parent_h, child_h, blk) = DrainRaceTest.make_pipe_with_block(iocp, key)?
+    let pipe = WinReadPipe { handle: parent_h, block: blk, in_flight: false, closed_eof: false }
+    let ok = DrainRaceTest.write_sync(child_h, payload)
+    winp_close_handle(child_h)
+    assert ok
+    winp_arm_read(mut pipe, "drain-test")?
+    assert pipe.in_flight
+    pipe
+}
+
+priv fn DrainRaceTest.make_slot(index: u64, child: WinChild) -> WinBatchSlot {
+    WinBatchSlot {
+        index,
+        program: "drain-test",
+        child,
+        out: Vec.new(),
+        err: Vec.new(),
+    }
+}
+
+/// Pairs a synthetic non-process `h_process` with a real Job Object so `winp_kill_child_tree`
+/// calls `TerminateJobObject` instead of passing a non-process handle to `TerminateProcess`.
+priv fn DrainRaceTest.make_grouped_stub(h_process: u64) -> WinChild {
+    let job = winp_create_job()
+    assert job != 0
+    let child = winp_child_empty()
+    child.h_process = h_process
+    child.h_job = job
+    child.grouped = true
+    child
+}
+
+/// Spawns a real `waitfor.exe` child, abandons it via `winp_batch_abandon`, and checks its exit
+/// code via a caller-owned duplicate handle with bounded cleanup on failure. Never touches
+/// `orig_hp`/`orig_hj` after `winp_batch_abandon` takes ownership.
+priv fn DrainRaceTest.assert_abandon_real_child(
+    iocp: u64,
+    entries: u64,
+    slot: u64,
+    sysroot: str,
+    signal: str,
+    group: WinGroupMode,
+) fails { std.sys.IoError } {
+    let cmd = std.sys.command("$sysroot\\System32\\waitfor.exe")
+    std.sys.arg(mut cmd, "/t")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, signal)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let key = slot * 4
+    let child = winp_spawn_child(
+        cmd, iocp, key, key + 1, key + 2,
+        WinStdinMode.Null, group, WinConsoleMode.DetachedNoWindow,
+    )?
+    let orig_hp = child.h_process
+    let orig_hj = child.h_job
+    let dup_h = if orig_hp != 0 {
+        DrainRaceTest.dup_handle(orig_hp, WINP_DUPLICATE_SAME_ACCESS)
+    } else {
+        0
+    }
+    if orig_hp == 0 || dup_h == 0 {
+        if orig_hp != 0 {
+            let _ = winp_terminate_process(orig_hp, 1)
+            let _ = winp_wait_single(orig_hp, 5000)
+            winp_close_handle(orig_hp)
+        }
+        winp_close_handle(orig_hj)
+        assert orig_hp != 0
+        assert dup_h != 0
+        return
+    }
+    let active: Vec<WinBatchSlot> = [DrainRaceTest.make_slot(slot, child)]
+    winp_batch_abandon(iocp, entries, mut active)
+    let exited = winp_wait_single(dup_h, 5000) == WINP_WAIT_OBJECT_0
+    let got_code = false
+    let code: u32 = 0
+    if exited {
+        got_code = winp_get_exit_code_process(dup_h, mut code) != 0
+    } else {
+        let _ = winp_terminate_process(dup_h, 1)
+        let _ = winp_wait_single(dup_h, 5000)
+    }
+    winp_close_handle(dup_h)
+    if group is .KillTree { assert orig_hj != 0 }
+    assert active.is_empty()
+    assert exited
+    assert got_code
+    assert code == WINP_KILL_EXIT_CODE
+}
+
+test "Windows job exit packets mark process_exited only after h_process signals" {
+    if !(std.os.target() is .Windows) { return }
+    let unsignaled = DrainRaceTest.create_event(0)
+    assert unsignaled != 0
+    defer winp_close_handle(unsignaled)
+    let signaled = DrainRaceTest.create_event(1)
+    assert signaled != 0
+    defer winp_close_handle(signaled)
+    let entries = winp_alloc_zeroed(WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    let child = winp_child_empty()
+    child.h_process = unsignaled
+    child.job_iocp_attached = true
+    child.pid = 4242
+    assert !child.exit_pending
+    assert winp_child_iocp_slice_ms(child) == WINP_IOCP_SLICE_MS
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 4242)
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Pending
+    assert !child.process_exited
+    assert child.exit_pending
+    assert winp_child_iocp_slice_ms(child) == WINP_JOBLESS_SLICE_MS
+
+    // Interactive winp_on_job_notification also latches exit_pending for a later close().
+    let notif_child = winp_child_empty()
+    notif_child.h_process = unsignaled
+    notif_child.job_iocp_attached = true
+    notif_child.pid = 4242
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS, 4242)
+    winp_on_job_notification(mut notif_child, entries, 0)
+    assert !notif_child.process_exited
+    assert notif_child.exit_pending
+    assert winp_child_iocp_slice_ms(notif_child) == WINP_JOBLESS_SLICE_MS
+
+    // Non-matching PID, high-bit-polluted 64-bit PID, and non-exit job message are ignored.
+    child.h_process = signaled
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 9999)
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Ignored
+    assert !child.process_exited
+
+    let wide_pid: u64 = (1u64 << 32) | 4242
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, wide_pid)
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Ignored
+    assert !child.process_exited
+
+    DrainRaceTest.write_job_entry(entries, 2, 4, 4242)
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Ignored
+    assert !child.process_exited
+
+    // Missing process handle is ignored rather than falsely marking exited.
+    let empty_child = winp_child_empty()
+    empty_child.pid = 4242
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 4242)
+    assert winp_on_job_exit_within(mut empty_child, entries, 0, 0) is .Ignored
+    assert !empty_child.process_exited
+
+    // Handle lacking SYNCHRONIZE reports Failed (not Pending) and never marks exited.
+    let no_sync = DrainRaceTest.dup_handle(unsignaled, 0)
+    assert no_sync != 0
+    defer winp_close_handle(no_sync)
+    let bad_child = winp_child_empty()
+    bad_child.h_process = no_sync
+    bad_child.pid = 4242
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 4242)
+    match winp_on_job_exit_within(mut bad_child, entries, 0, 0) {
+        .Failed { code } => assert code == WINP_ERROR_ACCESS_DENIED,
+        .Ignored | .Exited | .Pending => assert false,
+    }
+    assert !bad_child.process_exited
+    assert !bad_child.exit_pending
+
+    // Signaled handle marks process_exited and clears exit_pending for normal and abnormal exits.
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 4242)
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Exited
+    assert child.process_exited
+    assert !child.exit_pending
+    assert winp_child_iocp_slice_ms(child) == WINP_IOCP_SLICE_MS
+    assert winp_on_job_exit_within(mut child, entries, 0, 0) is .Ignored
+
+    let abnormal = winp_child_empty()
+    abnormal.h_process = signaled
+    abnormal.pid = 4343
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS, 4343)
+    winp_on_job_notification(mut abnormal, entries, 0)
+    assert abnormal.process_exited
+}
+
+test "Windows batch dispatch defers unsignaled job exit and shortens the IOCP slice" {
+    if !(std.os.target() is .Windows) { return }
+    let unsignaled = DrainRaceTest.create_event(0)
+    assert unsignaled != 0
+    defer winp_close_handle(unsignaled)
+    let signaled = DrainRaceTest.create_event(1)
+    assert signaled != 0
+    defer winp_close_handle(signaled)
+    let entries = winp_alloc_zeroed(WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    let c0 = winp_child_empty()
+    c0.h_process = unsignaled
+    c0.job_iocp_attached = true
+    c0.pid = 5001
+    let c1 = winp_child_empty()
+    c1.h_process = signaled
+    c1.job_iocp_attached = true
+    c1.pid = 5002
+    let active: Vec<WinBatchSlot> = Vec.new()
+    active.push(DrainRaceTest.make_slot(0, c0))
+    active.push(DrainRaceTest.make_slot(1, c1))
+    assert !winp_batch_any_short_slice(active)
+
+    DrainRaceTest.write_job_entry(entries, 2, WINP_JOB_MSG_EXIT_PROCESS, 5001)
+    assert winp_batch_dispatch(entries, 1, mut active, .Capture, .Capture) is .None
+    assert !active[0].child.process_exited
+    assert active[0].child.exit_pending
+    assert winp_batch_any_short_slice(active)
+
+    DrainRaceTest.write_job_entry(entries, 6, WINP_JOB_MSG_ABNORMAL_EXIT_PROCESS, 5002)
+    assert winp_batch_dispatch(entries, 1, mut active, .Capture, .Capture) is .None
+    assert active[1].child.process_exited
+    assert !active[1].child.exit_pending
+}
+
+test "Windows cancelled read completion keeps bytes under Capture and drops under Discard" {
+    if !(std.os.target() is .Windows) { return }
+    let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
+    assert iocp != 0
+    defer winp_close_handle(iocp)
+    let entries = winp_alloc_zeroed(WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    // 1. Capture keeps bytes completed before winp_cancel_read and releases without re-arming.
+    let p_cap = DrainRaceTest.make_completed_pipe(iocp, 0, "trailing-ok")?
+    let removed: u32 = 0
+    assert winp_get_completions(iocp, entries, 1, mut removed, 2000) != 0
+    assert removed == 1
+    winp_cancel_read(mut p_cap)
+    let out: Vec<u8> = Vec.new()
+    winp_on_read_completion_limited(mut p_cap, mut out, "drain-test", 1024, .Capture)?
+    assert std.sys.decode_utf8_lossy(out) == "trailing-ok"
+    assert !p_cap.in_flight
+    assert p_cap.closed_eof
+    assert p_cap.handle == 0
+    assert p_cap.block == 0
+
+    // 2. Capture still enforces the byte limit on racing bytes and releases the pipe.
+    let p_lim = DrainRaceTest.make_completed_pipe(iocp, 0, "0123456789")?
+    removed = 0
+    assert winp_get_completions(iocp, entries, 1, mut removed, 2000) != 0
+    assert removed == 1
+    winp_cancel_read(mut p_lim)
+    let lim_out: Vec<u8> = Vec.new()
+    let lim_failed = try {
+        winp_on_read_completion_limited(mut p_lim, mut lim_out, "drain-test", 4, .Capture)?
+        false
+    } catch {
+        std.sys.IoError => true,
+    }
+    assert lim_failed
+    assert !p_lim.in_flight
+    assert p_lim.handle == 0
+    assert p_lim.block == 0
+
+    // 3. Discard drops racing bytes and releases the pipe.
+    let p_drop = DrainRaceTest.make_completed_pipe(iocp, 0, "drop-me")?
+    removed = 0
+    assert winp_get_completions(iocp, entries, 1, mut removed, 2000) != 0
+    assert removed == 1
+    winp_cancel_read(mut p_drop)
+    let drop_out: Vec<u8> = Vec.new()
+    winp_on_read_completion_limited(mut p_drop, mut drop_out, "drain-test", 1024, .Discard)?
+    assert drop_out.is_empty()
+    assert !p_drop.in_flight
+    assert p_drop.handle == 0
+    assert p_drop.block == 0
+
+    // 4. Late completion after finalization (handle == 0) frees the retained block safely.
+    let late_blk = winp_alloc_zeroed(WINP_OV_BYTES)?
+    let p_late = WinReadPipe { handle: 0, block: late_blk, in_flight: true, closed_eof: true }
+    let late_out: Vec<u8> = Vec.new()
+    winp_on_read_completion_limited(mut p_late, mut late_out, "drain-test", 1024, .Capture)?
+    assert !p_late.in_flight
+    assert p_late.block == 0
+}
+
+test "Windows single-child cancelled drain captures racing stdout and stderr bytes" {
+    if !(std.os.target() is .Windows) { return }
+    let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
+    assert iocp != 0
+    defer winp_close_handle(iocp)
+    let entries = winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    let child = winp_child_empty()
+    child.out_pipe = DrainRaceTest.make_completed_pipe(iocp, 0, "out-tail")?
+    child.err_pipe = DrainRaceTest.make_completed_pipe(iocp, 1, "err-tail")?
+    let out: Vec<u8> = Vec.new()
+    let err: Vec<u8> = Vec.new()
+    let drain_error = winp_drain_cancelled_single_into(
+        iocp, entries, mut child, "drain-test", 1024,
+        .CaptureTail(winp_stuck_reap_budget()), mut out, mut err,
+    )
+    assert drain_error is .None
+    assert std.sys.decode_utf8_lossy(out) == "out-tail"
+    assert std.sys.decode_utf8_lossy(err) == "err-tail"
+    assert !winp_child_in_flight(child)
+    assert child.out_pipe.block == 0
+    assert child.err_pipe.block == 0
+
+    // Multi-chunk racing cancellation with the write end still held open (quiet grandchild):
+    // chunk 1 completes the armed read and stays queued; chunk 2 sits behind it in the pipe.
+    let (mp, mc, mblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(mc)
+    let multi = winp_child_empty()
+    multi.out_pipe = WinReadPipe { handle: mp, block: mblk, in_flight: false, closed_eof: false }
+    winp_arm_read(mut multi.out_pipe, "drain-test")?
+    assert DrainRaceTest.write_sync(mc, "chunk-one|")
+    assert DrainRaceTest.write_sync(mc, "chunk-two")
+    let mout: Vec<u8> = Vec.new()
+    let merr: Vec<u8> = Vec.new()
+    let t0 = std.rt.monotonic_ns()
+    let multi_error = winp_drain_cancelled_single_into(
+        iocp, entries, mut multi, "drain-test", 1024,
+        .CaptureTail(winp_stuck_reap_budget()), mut mout, mut merr,
+    )
+    let dt_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
+    assert multi_error is .None
+    assert std.sys.decode_utf8_lossy(mout) == "chunk-one|chunk-two"
+    assert dt_ms < 1_000
+    assert !winp_child_in_flight(multi)
+    assert multi.out_pipe.handle == 0
+    assert multi.out_pipe.block == 0
+}
+
+test "Windows cancel drain wait helper grants one final zero-ms poll after expiry" {
+    let now = std.rt.monotonic_ns()
+    let live = std.sys.RunBudget { started: now, limit_ns: 60_000_000_000 }
+    let polled_after_expiry = false
+    let first = winp_cancel_drain_wait_ms(live, mut polled_after_expiry)
+    assert first is .Some
+    assert !polled_after_expiry
+
+    let past = std.sys.RunBudget { started: 0, limit_ns: 1 }
+    match winp_cancel_drain_wait_ms(past, mut polled_after_expiry) {
+        .Some(ms) => assert ms == 0,
+        .None => assert false,
+    }
+    assert polled_after_expiry
+    assert winp_cancel_drain_wait_ms(past, mut polled_after_expiry) is .None
+
+    // Step drain stops re-arming CaptureTail as soon as budget expires (even before
+    // polled_after_expiry flips), when limit_ns == 0, or once a stream hits its own cap.
+    let zero = std.sys.RunBudget { started: 0, limit_ns: 0 }
+    assert WINP_MAX_CANCEL_TAIL_READS == 16
+    assert winp_cancel_step_drain(.CaptureTail(live), false, 0) is .CaptureTail
+    assert winp_cancel_step_drain(.CaptureTail(live), false, WINP_MAX_CANCEL_TAIL_READS - 1)
+        is .CaptureTail
+    assert winp_cancel_step_drain(.CaptureTail(live), false, WINP_MAX_CANCEL_TAIL_READS)
+        is .Capture
+    assert winp_cancel_step_drain(.CaptureTail(live), true, 0) is .Capture
+    assert winp_cancel_step_drain(.CaptureTail(past), false, 0) is .Capture
+    assert winp_cancel_step_drain(.CaptureTail(zero), false, 0) is .Capture
+    assert winp_cancel_step_drain(.Capture, false, 0) is .Capture
+    assert winp_cancel_step_drain(.Discard, false, 0) is .Discard
+}
+
+test "Windows single-child Discard dequeue error does not mask a spent budget" {
+    if !(std.os.target() is .Windows) { return }
+    let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
+    assert iocp != 0
+    defer winp_close_handle(iocp)
+    let entries = winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+    let unsignaled = DrainRaceTest.create_event(0)
+    assert unsignaled != 0
+    defer winp_close_handle(unsignaled)
+
+    // CaptureTail still surfaces a non-timeout IOCP dequeue failure (iocp == 0).
+    let (cp, cc, cblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(cc)
+    let cap_child = winp_child_empty()
+    cap_child.out_pipe = WinReadPipe { handle: cp, block: cblk, in_flight: true, closed_eof: false }
+    let cout: Vec<u8> = Vec.new()
+    let cerr: Vec<u8> = Vec.new()
+    assert winp_drain_cancelled_single_into(
+        0, entries, mut cap_child, "drain-test", 1024,
+        .CaptureTail(winp_stuck_reap_budget()), mut cout, mut cerr,
+    ) is .Some
+    assert cap_child.out_pipe.handle == 0
+    assert cap_child.out_pipe.in_flight
+    // Safe only because no kernel ReadFile IRP was ever issued against cblk.
+    std.rt.cell_free(cblk)
+
+    // Timed-out single-child drain uses Discard, so the same dequeue error does not mask spent.
+    let (tp, tc, tblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(tc)
+    let spent_child = DrainRaceTest.make_grouped_stub(unsignaled)
+    let spent_job = spent_child.h_job
+    defer winp_close_handle(spent_job)
+    spent_child.budget = std.sys.RunBudget { started: 0, limit_ns: 1 }
+    spent_child.out_pipe = WinReadPipe {
+        handle: tp, block: tblk, in_flight: true, closed_eof: false,
+    }
+    let tout: Vec<u8> = Vec.new()
+    let terr: Vec<u8> = Vec.new()
+    winp_drain_single_child_limited(
+        0, entries, mut spent_child, "drain-test", 1024, mut tout, mut terr,
+    )?
+    assert spent_child.spent
+    assert spent_child.out_pipe.handle == 0
+    assert spent_child.out_pipe.in_flight
+    assert spent_child.out_pipe.block == tblk
+    std.rt.cell_free(tblk)
+}
+
+test "Windows batch cancel drain captures multi-chunk tails and isolates per-stream caps" {
+    if !(std.os.target() is .Windows) { return }
+    let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
+    assert iocp != 0
+    defer winp_close_handle(iocp)
+    let entries = winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    // 1. winp_batch_drain_cancelled_slot drains >READ_CHUNK buffered follow-up chunks on both
+    //    streams (7 * 8 KiB + 1 B = 8 tail reads + 1 empty probe = 9 per stream, 18 total > 16)
+    //    while write ends remain open (quiet grandchild).
+    let tail_len = 7 * std.sys.READ_CHUNK + 1
+    let tail_buf = std.bytes.Bytes.new()
+    let unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for _ in 0..(7 * std.sys.READ_CHUNK / 64) {
+        tail_buf.push_bytes(unit)
+    }
+    tail_buf.push_bytes("Z")
+    assert tail_buf.len() == tail_len
+
+    let active: Vec<WinBatchSlot> = Vec.new()
+    active.push(DrainRaceTest.make_slot(0, winp_child_empty()))
+    defer winp_batch_abandon(iocp, entries, mut active)
+    active[0].child.process_exited = true
+    let (op, oc, oblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(oc)
+    active[0].child.out_pipe = WinReadPipe {
+        handle: op, block: oblk, in_flight: false, closed_eof: false,
+    }
+    let (ep, ec, eblk) = DrainRaceTest.make_pipe_with_block(iocp, 1)?
+    defer winp_close_handle(ec)
+    active[0].child.err_pipe = WinReadPipe {
+        handle: ep, block: eblk, in_flight: false, closed_eof: false,
+    }
+    winp_arm_read(mut active[0].child.out_pipe, "drain-test")?
+    winp_arm_read(mut active[0].child.err_pipe, "drain-test")?
+    assert DrainRaceTest.write_sync(oc, "O")
+    assert DrainRaceTest.write_sync(oc, tail_buf)
+    assert DrainRaceTest.write_sync(ec, "E")
+    assert DrainRaceTest.write_sync(ec, tail_buf)
+    assert winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0) is .None
+    assert active[0].out.len() == tail_len + 1
+    assert active[0].out[0] == 'O'
+    assert active[0].out[tail_len] == 'Z'
+    assert active[0].err.len() == tail_len + 1
+    assert active[0].err[0] == 'E'
+    assert active[0].err[tail_len] == 'Z'
+    assert !winp_child_in_flight(active[0].child)
+    assert active[0].child.out_pipe.block == 0
+    assert active[0].child.err_pipe.block == 0
+
+    // 2. Exhausting stdout's tail-read cap downgrades only stdout to Capture; stderr still re-arms
+    //    under CaptureTail and collects its buffered >READ_CHUNK remainder.
+    let two_chunk = std.bytes.Bytes.new()
+    for _ in 0..(std.sys.READ_CHUNK / 64) {
+        two_chunk.push_bytes(unit)
+    }
+    two_chunk.push_bytes("TAIL")
+    let slots: Vec<WinBatchSlot> = Vec.new()
+    slots.push(DrainRaceTest.make_slot(1, winp_child_empty()))
+    defer winp_batch_abandon(iocp, entries, mut slots)
+    slots[0].child.process_exited = true
+    let (op2, oc2, oblk2) = DrainRaceTest.make_pipe_with_block(iocp, 4)?
+    defer winp_close_handle(oc2)
+    slots[0].child.out_pipe = WinReadPipe {
+        handle: op2, block: oblk2, in_flight: false, closed_eof: false,
+    }
+    let (ep2, ec2, eblk2) = DrainRaceTest.make_pipe_with_block(iocp, 5)?
+    defer winp_close_handle(ec2)
+    slots[0].child.err_pipe = WinReadPipe {
+        handle: ep2, block: eblk2, in_flight: false, closed_eof: false,
+    }
+    assert DrainRaceTest.write_sync(oc2, two_chunk)
+    assert DrainRaceTest.write_sync(ec2, two_chunk)
+    winp_arm_read(mut slots[0].child.out_pipe, "drain-test")?
+    winp_arm_read(mut slots[0].child.err_pipe, "drain-test")?
+    let got: u32 = 0
+    while got < 2 {
+        let step: u32 = 0
+        let dst = entries + got.to_u64() * WINP_OV_BYTES
+        assert winp_get_completions(iocp, dst, 2 - got, mut step, 2000) != 0
+        got += step
+    }
+    winp_cancel_read(mut slots[0].child.out_pipe)
+    winp_cancel_read(mut slots[0].child.err_pipe)
+    let live = std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 60_000_000_000 }
+    let out_drain = winp_cancel_step_drain(.CaptureTail(live), false, WINP_MAX_CANCEL_TAIL_READS)
+    let err_drain = winp_cancel_step_drain(.CaptureTail(live), false, 0)
+    assert winp_batch_dispatch(entries, got, mut slots, out_drain, err_drain) is .None
+    assert slots[0].out.len() == std.sys.READ_CHUNK
+    assert !slots[0].child.out_pipe.in_flight
+    assert slots[0].child.out_pipe.block == 0
+    assert slots[0].err.len() == std.sys.READ_CHUNK
+    assert slots[0].child.err_pipe.in_flight
+    assert winp_batch_drain_cancelled_slot(iocp, entries, mut slots, 0) is .None
+    assert slots[0].out.len() == std.sys.READ_CHUNK
+    assert slots[0].err.len() == std.sys.READ_CHUNK + 4
+    assert !winp_child_in_flight(slots[0].child)
+    assert slots[0].child.err_pipe.block == 0
+
+    // 3. An expired CaptureTail budget passed straight into winp_on_read_completion_limited keeps
+    //    the completed chunk and releases the pipe without re-arming (no late re-arm after expiry).
+    let exp_child = winp_child_empty()
+    defer winp_drain_cancelled_single(iocp, entries, mut exp_child)
+    let (xp, xc, xblk) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(xc)
+    exp_child.out_pipe = WinReadPipe {
+        handle: xp, block: xblk, in_flight: false, closed_eof: false,
+    }
+    assert DrainRaceTest.write_sync(xc, two_chunk)
+    winp_arm_read(mut exp_child.out_pipe, "drain-test")?
+    let xgot: u32 = 0
+    assert winp_get_completions(iocp, entries, 1, mut xgot, 2000) != 0
+    assert xgot == 1
+    winp_cancel_read(mut exp_child.out_pipe)
+    let xout: Vec<u8> = Vec.new()
+    let past = std.sys.RunBudget { started: 0, limit_ns: 1 }
+    winp_on_read_completion_limited(
+        mut exp_child.out_pipe, mut xout, "drain-test", std.sys.MAX_CAPTURE_BYTES,
+        .CaptureTail(past),
+    )?
+    assert xout.len() == std.sys.READ_CHUNK
+    assert !exp_child.out_pipe.in_flight
+    assert exp_child.out_pipe.handle == 0
+    assert exp_child.out_pipe.block == 0
+}
+
+test "win batch cancel-drain stuck pipe" {
+    if !(std.os.target() is .Windows) { return }
+    let iocp = winp_create_iocp(WINP_INVALID_HANDLE, 0, 0)
+    assert iocp != 0
+    defer winp_close_handle(iocp)
+    let entries = winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)?
+    defer std.rt.cell_free(entries)
+
+    // 1. Slot cancel-drain bounds a stuck pipe, closes its handle, keeps its block allocated, and
+    // still expires a live sibling whose 50 ms budget runs out during the drain.
+    let (p1, c1, blk1) = DrainRaceTest.make_pipe_with_block(iocp, 0)?
+    defer winp_close_handle(c1)
+    let child1 = winp_child_empty()
+    child1.process_exited = true
+    child1.out_pipe = WinReadPipe { handle: p1, block: blk1, in_flight: true, closed_eof: false }
+    let sib_ev = DrainRaceTest.create_event(0)
+    assert sib_ev != 0
+    defer winp_close_handle(sib_ev)
+    let sib = DrainRaceTest.make_grouped_stub(sib_ev)
+    let sib_job = sib.h_job
+    defer winp_close_handle(sib_job)
+    sib.budget = std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 50_000_000 }
+    let active: Vec<WinBatchSlot> = Vec.new()
+    active.push(DrainRaceTest.make_slot(0, child1))
+    active.push(DrainRaceTest.make_slot(1, sib))
+    let want_incomplete = std.sys.win_error_to_io(WINP_ERROR_IO_INCOMPLETE, "drain-test")
+    let t0 = std.rt.monotonic_ns()
+    let got_err = winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0)
+    assert got_err is .Some(e) && e.kind == want_incomplete.kind && e.path == "drain-test"
+    let dt1_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
+    assert dt1_ms < 10_000
+    assert active[0].child.out_pipe.handle == 0
+    assert !DrainRaceTest.write_sync(c1, "x")
+    assert active[0].child.out_pipe.closed_eof
+    assert active[0].child.out_pipe.in_flight
+    assert active[0].child.out_pipe.block == blk1
+    assert active[1].child.spent
+    assert !active[1].child.process_exited
+
+    // Remove the synthetic sibling before checking a spent slot and zero-wait abandon of slot 0.
+    let _ = active.swap_remove(1)?
+    // Timed-out (spent) slots report per-slot `timed_out: true` instead of aborting the batch.
+    active[0].child.spent = true
+    assert winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0) is .None
+    assert active[0].child.out_pipe.block == blk1
+    let t1 = std.rt.monotonic_ns()
+    winp_batch_abandon(iocp, entries, mut active)
+    let dt2_ms = (std.rt.monotonic_ns() - t1) / 1_000_000
+    assert dt2_ms < 1_000
+    assert active.is_empty()
+    // Safe only because no kernel ReadFile IRP was ever issued against `blk1`.
+    std.rt.cell_free(blk1)
+
+    // 2. Abandon bounds a fresh stuck pipe and clears active slots.
+    let (p2, c2, blk2) = DrainRaceTest.make_pipe_with_block(iocp, 5)?
+    defer winp_close_handle(c2)
+    let child2 = winp_child_empty()
+    child2.err_pipe = WinReadPipe { handle: p2, block: blk2, in_flight: true, closed_eof: false }
+    active.push(DrainRaceTest.make_slot(1, child2))
+    let t2 = std.rt.monotonic_ns()
+    winp_batch_abandon(iocp, entries, mut active)
+    let dt3_ms = (std.rt.monotonic_ns() - t2) / 1_000_000
+    assert dt3_ms < 10_000
+    assert active.is_empty()
+    // Confirm `p2` was closed via its still-open write peer rather than probing a closed handle.
+    assert !DrainRaceTest.write_sync(c2, "x")
+    std.rt.cell_free(blk2)
+
+    // 3. Direct checks on winp_reap_child_handles_bounded (timeout + handle close via write peer).
+    let direct = winp_child_empty()
+    direct.h_process = DrainRaceTest.create_event(0)
+    assert direct.h_process != 0
+    assert winp_reap_child_handles_bounded(mut direct, 0) is .None
+    assert direct.h_process == 0 && direct.reaped
+
+    let (p0, c0) = winp_make_pipe_pair(.ParentRead, iocp, 6, "drain-test")?
+    defer winp_close_handle(c0)
+    let direct_pipe = winp_child_empty()
+    direct_pipe.h_process = p0
+    let _ = winp_reap_child_handles_bounded(mut direct_pipe, 0)
+    assert direct_pipe.h_process == 0 && direct_pipe.reaped
+    assert !DrainRaceTest.write_sync(c0, "x")
+
+    // 4. Abandon closes h_process and h_job for single slots and across multiple slots sharing one
+    // reap budget. Synthetic non-process handles use a real Job Object (grouped = true) so
+    // TerminateProcess only ever receives real process handles; h_job peer closure uses
+    // grouped = false with h_process = 0 to skip both Terminate* calls.
+    let (p3a, c3a) = winp_make_pipe_pair(.ParentRead, iocp, 7, "drain-test")?
+    defer winp_close_handle(c3a)
+    active.push(DrainRaceTest.make_slot(2, DrainRaceTest.make_grouped_stub(p3a)))
+    winp_batch_abandon(iocp, entries, mut active)
+    assert active.is_empty()
+    assert !DrainRaceTest.write_sync(c3a, "x")
+
+    let (pj, cj) = winp_make_pipe_pair(.ParentRead, iocp, 8, "drain-test")?
+    defer winp_close_handle(cj)
+    let job_only = winp_child_empty()
+    job_only.h_job = pj
+    active.push(DrainRaceTest.make_slot(3, job_only))
+    winp_batch_abandon(iocp, entries, mut active)
+    assert active.is_empty()
+    assert !DrainRaceTest.write_sync(cj, "x")
+
+    let (p3b, c3b) = winp_make_pipe_pair(.ParentRead, iocp, 9, "drain-test")?
+    defer winp_close_handle(c3b)
+    for i in 0u64..6u64 {
+        let stuck_ev = DrainRaceTest.create_event(0)
+        assert stuck_ev != 0
+        active.push(DrainRaceTest.make_slot(4 + i, DrainRaceTest.make_grouped_stub(stuck_ev)))
+    }
+    active.push(DrainRaceTest.make_slot(10, DrainRaceTest.make_grouped_stub(p3b)))
+    assert active.len() == 7
+    assert active[6].child.h_process == p3b
+    assert !active[6].child.reaped
+    let t3 = std.rt.monotonic_ns()
+    winp_batch_abandon(iocp, entries, mut active)
+    let dt4_ms = (std.rt.monotonic_ns() - t3) / 1_000_000
+    assert dt4_ms >= 1_000
+    assert dt4_ms < 10_000
+    assert active.is_empty()
+    assert !DrainRaceTest.write_sync(c3b, "x")
+
+    // 5. Real child processes cover both winp_kill_child_tree branches (TerminateProcess for
+    // Ungrouped, TerminateJobObject for KillTree). After 2 warmup rounds, 12 rounds per mode
+    // exceed the +8 tolerance and catch a 1-handle leak without probing closed handles.
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sysroot = win_sysroot()
+        let pid = std.sys.Process.pid()
+        let stamp = std.rt.monotonic_ns()
+        let modes: Vec<(str, WinGroupMode, u64)> = [
+            ("U", WinGroupMode.Ungrouped, 30u64),
+            ("K", WinGroupMode.KillTree, 60u64),
+        ]
+        for (tag, group, base_slot) in modes {
+            for w in 0u64..2u64 {
+                DrainRaceTest.assert_abandon_real_child(
+                    iocp, entries, base_slot + w, sysroot,
+                    "BloodAbandon${pid}${tag}W${w}T$stamp", group,
+                )?
+            }
+            let before = std.rt.win_process_handle_count()
+            assert before > 0
+            for i in 0u64..12u64 {
+                DrainRaceTest.assert_abandon_real_child(
+                    iocp, entries, base_slot + 2 + i, sysroot,
+                    "BloodAbandon${pid}${tag}${i}T$stamp", group,
+                )?
+            }
+            let after = std.rt.win_process_handle_count()
+            assert after > 0
+            assert after <= before + 8
+        }
+    }
+}
+
+test "Windows run_batch preserves trailing stdout, stderr, 1-byte output, and exit code 259" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cmds: Vec<std.sys.Command> = Vec.new()
+        for i in 0..32u64 {
+            let script = if i % 4 == 0 {
+                "<nul set /p =x& (echo e$i 1>&2) & exit /b 0"
+            } else if i % 4 == 1 {
+                "(echo o$i) & (echo e$i 1>&2) & exit /b 259"
+            } else if i % 4 == 2 {
+                "(echo o$i) & (echo e$i 1>&2) & exit /b 7"
+            } else {
+                "(echo o$i) & (echo e$i 1>&2) & exit /b 0"
+            }
+            cmds.push(std.sys.shell_command(script))
+        }
+        let outs = std.sys.run_batch(cmds, 8)?
+        assert outs.len() == 32
+        for i in 0..32u64 {
+            assert !outs[i].timed_out
+            assert outs[i].stderr.trim() == "e$i"
+            if i % 4 == 0 {
+                assert outs[i].stdout == "x"
+                assert outs[i].status is .Code { code: 0 }
+            } else if i % 4 == 1 {
+                assert outs[i].stdout.trim() == "o$i"
+                assert outs[i].status.eq(std.sys.win_exit_code_to_exit(259))
+            } else if i % 4 == 2 {
+                assert outs[i].stdout.trim() == "o$i"
+                assert outs[i].status is .Code { code: 7 }
+            } else {
+                assert outs[i].stdout.trim() == "o$i"
+                assert outs[i].status is .Code { code: 0 }
+            }
+        }
+    }
+}
+
+test "Windows run_batch drains multi-chunk output larger than the 64 KiB pipe buffer" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.sys.temp_dir()
+        let stamp = std.rt.monotonic_ns()
+        let path = std.path.join(dir, "blood-drain-race-$stamp.txt")
+        let payload = std.bytes.Bytes.new()
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\r\n"
+        for _ in 0..2048u64 {
+            payload.push_bytes(line)
+        }
+        let want_len = payload.len()
+        assert want_len == 131_072
+        std.sys.Fs.write_atomic(path, payload)?
+        defer {
+            let _ = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError => false,
+            }
+        }
+        let win_path = win_backslashes(path)
+        let cmds: Vec<std.sys.Command> = Vec.new()
+        for _ in 0..4u64 {
+            cmds.push(std.sys.shell_command("type \"$win_path\""))
+        }
+        let outs = std.sys.run_batch(cmds, 4)?
+        assert outs.len() == 4
+        for i in 0..4u64 {
+            assert outs[i].status is .Code { code: 0 }
+            assert outs[i].stdout.len() == want_len
+            assert outs[i].stdout.ends_with(line)
+        }
+    }
+}
+
+test "Windows run_batch returns promptly when a grandchild still holds stdout open" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sysroot = win_sysroot()
+        let ping_exe = "$sysroot\\System32\\ping.exe"
+        let script = "echo parent-ready& start /b \"\" \"$ping_exe\" -n 30 127.0.0.1"
+        let cmd = std.sys.shell_command(script)
+        let t0 = std.rt.monotonic_ns()
+        let outs = std.sys.run_batch([cmd], 1)?
+        let elapsed_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
+        assert elapsed_ms < 10_000
+        assert outs.len() == 1
+        assert !outs[0].timed_out
+        assert outs[0].status is .Code { code: 0 }
+        assert outs[0].stdout.contains("parent-ready")
+    }
+}
+
+test "Windows PipeChild and IoChild preserve trailing stdout and stderr across repeated exits" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        for i in 0..20u64 {
+            let cmd = std.sys.shell_command("(echo po$i) & (echo pe$i 1>&2)")
+            let child = std.sys.spawn_stdin(cmd)?
+            let _ = try {
+                child.write_all("in\r\n")?
+                true
+            } catch {
+                std.sys.IoError => false,
+            }
+            let out = std.sys.PipeChild.close(move child)?
+            assert out.status is .Code { code: 0 }
+            assert out.stdout.trim() == "po$i"
+            assert out.stderr.trim() == "pe$i"
+        }
+
+        for i in 0..20u64 {
+            let cmd = std.sys.shell_command("(echo io$i) & (echo ie$i 1>&2)")
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                .Ok(child.wait_within(5_000_000_000)?)
+            } catch {
+                e => .Err(e),
+            }
+            let out = std.sys.IoChild.close(move child)?
+            match waited {
+                .Ok(exit_opt) => assert exit_opt is .Some,
+                .Err(e) => fail e,
+            }
+            assert out.status is .Code { code: 0 }
+            assert out.stdout.trim() == "io$i"
+            assert out.stderr.trim() == "ie$i"
+        }
+
+        let sysroot = win_sysroot()
+        let ping_cmd = std.sys.command("$sysroot\\System32\\ping.exe")
+        std.sys.arg(mut ping_cmd, "-n")
+        std.sys.arg(mut ping_cmd, "30")
+        std.sys.arg(mut ping_cmd, "127.0.0.1")
+        let live = std.sys.spawn_io(ping_cmd, std.sys.SpawnOptions.piped())?
+        let t0 = std.rt.monotonic_ns()
+        let zero: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(live.wait_within(0)?)
+        } catch {
+            e => .Err(e),
+        }
+        let dt_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
+        std.sys.IoChild.abort(move live)
+        match zero {
+            .Ok(exit_opt) => assert exit_opt is .None,
+            .Err(e) => fail e,
+        }
+        assert dt_ms < 1_000
+    }
+}

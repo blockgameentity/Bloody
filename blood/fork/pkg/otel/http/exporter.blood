@@ -1,0 +1,509 @@
+/// OTLP/HTTP trace exporter and shared HTTP transport over `http.Client` with protobuf or JSON
+/// encoding, optional gzip compression, bounded response reads, and exponential-backoff retries.
+namespace otel.http
+
+priv const BACKOFF_SLICE_NS: u64 = 50_000_000u64
+priv const MAX_SLICED_BACKOFF_NS: u64 = 30_000_000_000u64
+
+/// Backoff sleep strategy for `send_payload`: `Single` issues one `Clock.sleep` per retry (so
+/// huge `Duration` values never loop in 50 ms slices); `Sliced` caps each sleep at 30 s and wakes
+/// every 50 ms to observe a `Queue` shutdown deadline.
+@derive(std.Eq, std.Show, Copy)
+priv enum SleepMode {
+    Single,
+    Sliced,
+}
+
+priv fn is_reserved_header(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-type")
+        || std.text.eq_ignore_ascii_case(name, "content-encoding")
+}
+
+/// Maps `http.ClientError` to `(retryable, summary)` using static, secret-free messages that
+/// never echo URLs, header values, or transport error details.
+priv fn classify_client_error(err: http.ClientError) -> (bool, str) {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl => (false, "invalid OTLP endpoint"),
+            .InvalidHeader => (false, "invalid OTLP header"),
+            .Insecure => (false, "insecure OTLP endpoint"),
+            .PrivateAddress => (false, "OTLP private address refused"),
+            .Downgrade => (false, "insecure OTLP endpoint"),
+            .BadRedirect => (false, "OTLP redirect refused"),
+            .TooManyRedirects => (false, "OTLP redirect refused"),
+            .Connect => (true, "OTLP connect error"),
+            .Dns => (true, "OTLP DNS error"),
+            .Tls => (false, "OTLP TLS error"),
+            .Timeout => (true, "OTLP request timeout"),
+            .Cancelled => (false, "OTLP request cancelled"),
+            .Transport => (true, "OTLP transport error"),
+            .BodyRead => (true, "OTLP response read error"),
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => (is_retryable_status(status), "HTTP ${status}"),
+            .BodyTooLarge => (false, "OTLP response too large"),
+            .Decode => (false, "OTLP malformed response"),
+            .Malformed => (false, "OTLP malformed response"),
+        },
+    }
+}
+
+/// Computes a non-zero `http.ClientTimeout` (ceiling-divided to milliseconds, never `0` which
+/// disables timeouts in `http.ClientTimeout`), clamped to any remaining `deadline_ns`.
+priv fn request_timeout(timeout: std.time.Duration, deadline_ns: Option<u64>) -> http.ClientTimeout needs { std.sys.Clock } {
+    let base_ns: u64 = if timeout.ns <= 0i64 { 1u64 } else { timeout.ns.to_u64() }
+    let base_raw: u64 = base_ns.saturating_add(999_999u64) / 1_000_000u64
+    let base_ms: u64 = if base_raw == 0u64 { 1u64 } else { base_raw }
+    let ms: u64 = match deadline_ns {
+        .None => base_ms,
+        .Some(dl) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= dl {
+                1u64
+            } else {
+                let rem_raw: u64 = (dl - now_ns).saturating_add(999_999u64) / 1_000_000u64
+                let rem_ms: u64 = if rem_raw == 0u64 { 1u64 } else { rem_raw }
+                std.num.min<u64>(rem_ms, base_ms)
+            }
+        },
+    }
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// Builds the request for one OTLP/HTTP export attempt from already-validated `headers`:
+/// appends custom headers (preserving duplicate names and skipping caller-supplied `Content-Type`
+/// / `Content-Encoding` case-insensitively), then sets `Content-Type` and `Content-Encoding`
+/// (`gzip` under compression, removed otherwise).
+priv fn build_encoded_request(
+    url: str,
+    protocol: Protocol,
+    compression: otel.Compression,
+    headers: [otel.Header],
+    timeout: http.ClientTimeout,
+    max_response_bytes: u64,
+) -> http.ClientRequest fails { Error } {
+    let cur: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_response_bytes)
+    for i in 0u64..headers.len() {
+        let name: str = headers[i].name.clone()
+        if !is_reserved_header(name) {
+            let value: str = std.Redacted.expose<str>(headers[i].value).to_owned()
+            cur = match try cur.with_added_header(name, value) {
+                .Ok(next) => next,
+                .Err(_) => fail Error.InvalidHeader { name: name.clone() },
+            }
+        }
+    }
+    cur = match try cur.with_header("Content-Type", protocol.content_type()) {
+        .Ok(next) => next,
+        .Err(_) => fail Error.InvalidHeader { name: "Content-Type" },
+    }
+    if compression is .Gzip {
+        cur = match try cur.with_header("Content-Encoding", "gzip") {
+            .Ok(next) => next,
+            .Err(_) => fail Error.InvalidHeader { name: "Content-Encoding" },
+        }
+    } else {
+        cur.headers.remove("Content-Encoding")
+    }
+    move cur
+}
+
+/// Parses an integer delta-seconds `Retry-After` header into nanoseconds, saturating at `u64.MAX`.
+priv fn parse_retry_after_ns(raw: str) -> Option<u64> {
+    let secs: u64 = http.parse_retry_after_secs(raw)?
+    .Some(secs.saturating_mul(1_000_000_000u64))
+}
+
+/// Optionally gzip-compresses `payload` once using the caller's reusable scratch buffers and
+/// sends it with bounded response reads and `pkg/schedule` retries. Callers must validate
+/// `config` via `Config.validate` before calling.
+/// Returns the raw 2xx response body bytes (never exceeding `config.max_response_bytes`).
+priv fn send_payload(
+    config: Config,
+    url: str,
+    payload: [u8],
+    mut gzip_buf: Vec<u8>,
+    mut deflate_scratch: std.compress.deflate.CompressScratch,
+    deadline_ns: Option<u64>,
+    sleep_mode: SleepMode,
+    poll_close: (u64) -> Option<u64>,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    if config.compression is .Gzip {
+        gzip_buf.clear()
+        let _ = std.compress.gzip.compress_with_scratch_into(payload, mut deflate_scratch, mut gzip_buf)
+    }
+
+    let base_ns: u64 = config.initial_backoff.ns.to_u64()
+    let max_ns: u64 = config.max_backoff.ns.to_u64()
+    let max_retries: u64 = config.max_retries.to_u64()
+    let sched: schedule.Schedule = try {
+        schedule.exponential(base_ns).capped(max_ns)?.intersect(schedule.recurs(max_retries))?
+    } catch {
+        schedule.Error { .. } => schedule.recurs(max_retries),
+    }
+    let driver: schedule.Driver = schedule.Driver.new_at(move sched, std.sys.Clock.now())
+    let last_status: Option<u16> = .None
+    let last_msg: str = ""
+
+    loop {
+        let eff_dl: Option<u64> = match deadline_ns {
+            .Some(dl) => .Some(dl),
+            .None => if sleep_mode is .Sliced { poll_close(std.sys.Clock.now()) } else { .None },
+        }
+        if eff_dl is .Some(dl) && std.sys.Clock.now() >= dl {
+            let msg: str = if last_msg.len() > 0u64 { last_msg } else { "shutdown deadline exceeded" }
+            fail Error.Transport { status: last_status, retryable: false, message: msg }
+        }
+
+        let req1: http.ClientRequest = build_encoded_request(
+            url,
+            config.protocol,
+            config.compression,
+            config.headers.view_of(),
+            request_timeout(config.timeout, eff_dl),
+            config.max_response_bytes,
+        )?
+        let wire: [u8] = if config.compression is .Gzip { gzip_buf.view_of() } else { payload }
+        let body_copy: Vec<u8> = Vec.with_capacity_u8(wire.len())
+        body_copy.push_bytes(wire)
+        let req: http.ClientRequest = req1.with_bytes_body(move body_copy)
+
+        let outcome: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(req)
+        let err_status: Option<u16> = .None
+        let retryable: bool = false
+        let msg: str = ""
+        let retry_after_ns: Option<u64> = .None
+
+        match move outcome {
+            .Ok(response) => {
+                let (status, resp_headers, handle) = http.OpenedResponse.into_parts(move response)
+                if status >= 200u16 && status < 300u16 {
+                    let buf: Vec<u8> = []
+                    let read_err: Option<(bool, str)> = .None
+                    let reached_eof: bool = false
+                    let reading: bool = true
+                    let read_cap: u64 = config.max_response_bytes.saturating_add(1u64)
+                    while reading && buf.len() < read_cap {
+                        if sleep_mode is .Sliced || eff_dl is .Some {
+                            let now_read: u64 = std.sys.Clock.now()
+                            let read_dl: Option<u64> = match eff_dl {
+                                .Some(dl) => .Some(dl),
+                                .None => poll_close(now_read),
+                            }
+                            if read_dl is .Some(dl) && now_read >= dl {
+                                read_err = .Some((false, "shutdown deadline exceeded"))
+                                break
+                            }
+                        }
+                        let rem: u64 = read_cap - buf.len()
+                        let want: u64 = std.num.min<u64>(rem, http.CLIENT_READ_CHUNK_BYTES)
+                        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> =
+                            try http.Client.read_body(mut handle, want)
+                        match move chunk_res {
+                            .Ok(chunk) => {
+                                let http.ClientBodyChunk { data, done } = move chunk
+                                if data.len() > rem { break }
+                                if data.len() > 0u64 { buf.push_bytes(data.view_of()) }
+                                if done {
+                                    reached_eof = true
+                                    reading = false
+                                }
+                            },
+                            .Err(err) => {
+                                read_err = .Some(classify_client_error(err))
+                                break
+                            },
+                        }
+                    }
+                    http.Client.close_body_quiet(move handle)
+                    if read_err is .Some(pair) {
+                        let (can_retry, summary) = move pair
+                        err_status = .Some(status)
+                        retryable = can_retry
+                        msg = move summary
+                    } else if !reached_eof || buf.len() > config.max_response_bytes {
+                        fail Error.Transport {
+                            status: .Some(status),
+                            retryable: false,
+                            message: "OTLP response too large",
+                        }
+                    } else {
+                        return buf
+                    }
+                } else {
+                    http.Client.close_body_quiet(move handle)
+                    retry_after_ns = match resp_headers.get("Retry-After") {
+                        .Some(ra) => parse_retry_after_ns(ra),
+                        .None => .None,
+                    }
+                    err_status = .Some(status)
+                    retryable = is_retryable_status(status)
+                    msg = "HTTP ${status}"
+                }
+            },
+            .Err(err) => {
+                err_status = err.status()
+                let (can_retry, summary) = classify_client_error(err)
+                retryable = can_retry
+                msg = summary
+            },
+        }
+
+        if !retryable {
+            fail Error.Transport { status: err_status, retryable: false, message: msg }
+        }
+        last_status = err_status
+        last_msg = msg.clone()
+        let now_ns: u64 = std.sys.Clock.now()
+        match driver.step(now_ns, 0u64, .None) {
+            .Done => fail Error.Transport { status: err_status, retryable: true, message: msg },
+            .Continue { delay_ns, .. } => {
+                let wait_ns: u64 = match retry_after_ns {
+                    .Some(ra) => std.num.min<u64>(ra, max_ns),
+                    .None => delay_ns,
+                }
+                match sleep_mode {
+                    .Single => {
+                        if wait_ns > 0u64 {
+                            std.sys.Clock.sleep(std.time.nanos(wait_ns))
+                        }
+                    },
+                    .Sliced => {
+                        let capped_wait: u64 = std.num.min<u64>(wait_ns, MAX_SLICED_BACKOFF_NS)
+                        let sleep_dl: Option<u64> = match eff_dl {
+                            .Some(dl) => .Some(dl),
+                            .None => poll_close(now_ns),
+                        }
+                        if sleep_dl is .Some(dl) && now_ns.saturating_add(capped_wait) >= dl {
+                            fail Error.Transport { status: err_status, retryable: true, message: msg }
+                        }
+                        let remaining: u64 = capped_wait
+                        while remaining > 0u64 {
+                            let slice: u64 = if remaining > BACKOFF_SLICE_NS { BACKOFF_SLICE_NS } else { remaining }
+                            std.sys.Clock.sleep(std.time.nanos(slice))
+                            remaining -= slice
+                            let after_ns: u64 = std.sys.Clock.now()
+                            let close_dl: Option<u64> = match eff_dl {
+                                .Some(dl) => .Some(dl),
+                                .None => poll_close(after_ns),
+                            }
+                            if close_dl is .Some(dl) && after_ns.saturating_add(remaining) >= dl {
+                                fail Error.Transport { status: err_status, retryable: true, message: msg }
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn rejected_span_count(resp: otel.ExportTraceResponse) -> u64 {
+    match resp.partial_success {
+        .Some(ps) => if ps.rejected_spans > 0i64 { ps.rejected_spans.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+}
+
+/// Stateful OTLP/HTTP trace exporter with reusable encoding, gzip, DEFLATE scratch, and
+/// batch-drain buffers.
+pub struct Exporter {
+    priv config: Config,
+    priv validated: bool,
+    priv encode_buf: std.bytes.Bytes,
+    priv gzip_buf: Vec<u8>,
+    priv deflate_scratch: std.compress.deflate.CompressScratch,
+    priv batch_buf: Vec<otel.SpanData>,
+}
+
+/// Creates a new `Exporter` from `config`. `config.validate()` runs once on the first
+/// non-empty export.
+pub fn Exporter.new(move config: Config = Config {}) -> Exporter {
+    Exporter {
+        config: move config,
+        validated: false,
+        encode_buf: std.bytes.Bytes.with_capacity(4096u64),
+        gzip_buf: [],
+        deflate_scratch: std.compress.deflate.CompressScratch.new(),
+        batch_buf: [],
+    }
+}
+
+priv fn send_trace_buf(
+    mut exp: Exporter,
+) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    if !exp.validated {
+        exp.config.validate()?
+        exp.validated = true
+    }
+    let url: str = exp.config.url(.Traces)
+    let body: Vec<u8> = send_payload(
+        exp.config,
+        url,
+        exp.encode_buf.view_of(),
+        mut exp.gzip_buf,
+        mut exp.deflate_scratch,
+        .None,
+        .Single,
+        { _now => .None },
+    )?
+    if body.len() == 0u64 {
+        return otel.ExportTraceResponse {}
+    }
+    match exp.config.protocol {
+        .Protobuf => otel.decode_export_trace_response(body.view_of())?,
+        .Json => otel.decode_export_trace_response_json(body.view_of())?,
+    }
+}
+
+/// Encodes and exports `req` over OTLP/HTTP. Returns immediately without sending when
+/// `req.resource_spans` is empty.
+pub fn Exporter.export_traces(
+    mut exp: Exporter,
+    req: otel.ExportTraceRequest,
+) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    if req.resource_spans.len() == 0u64 {
+        return otel.ExportTraceResponse {}
+    }
+    exp.encode_buf.clear()
+    match exp.config.protocol {
+        .Protobuf => otel.encode_export_trace_request_into(req, mut exp.encode_buf),
+        .Json => otel.encode_export_trace_json_into(req, mut exp.encode_buf),
+    }
+    send_trace_buf(mut exp)?
+}
+
+/// Encodes and exports `(resource, spans)` over OTLP/HTTP without cloning `SpanData`.
+/// Returns immediately without sending when `spans` is empty.
+pub fn Exporter.export_spans(
+    mut exp: Exporter,
+    resource: otel.Resource,
+    spans: [otel.SpanData],
+) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    if spans.len() == 0u64 {
+        return otel.ExportTraceResponse {}
+    }
+    exp.encode_buf.clear()
+    match exp.config.protocol {
+        .Protobuf => otel.encode_spans_proto_into(resource, spans, mut exp.encode_buf),
+        .Json => otel.encode_spans_json_into(resource, spans, mut exp.encode_buf),
+    }
+    send_trace_buf(mut exp)?
+}
+
+/// Drains one batch from `batch` using `exp`'s reusable batch buffer, exports it, and updates
+/// `batch`'s accounting.
+pub fn Exporter.flush_batch(
+    mut exp: Exporter,
+    mut batch: otel.BatchProcessor,
+) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let buf: Vec<otel.SpanData> = std.mem.take<Vec<otel.SpanData>>(mut exp.batch_buf)
+    buf.clear()
+    let sent: u64 = batch.take_batch_into(now_ms, mut buf)
+    if sent == 0u64 {
+        exp.batch_buf = move buf
+        return otel.ExportTraceResponse {}
+    }
+    let resp: otel.ExportTraceResponse = try {
+        exp.export_spans(batch.resource, buf.view_of())?
+    } catch {
+        err => {
+            buf.clear()
+            exp.batch_buf = move buf
+            batch.record_export_error(sent)
+            fail err
+        },
+    }
+    buf.clear()
+    exp.batch_buf = move buf
+    batch.record_export_ok(sent, rejected_span_count(resp))
+    resp
+}
+
+/// Drains and exports all currently queued batches from `batch` until empty.
+pub fn Exporter.flush_all(
+    mut exp: Exporter,
+    mut batch: otel.BatchProcessor,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    while !batch.is_empty() {
+        let _ = exp.flush_batch(mut batch)?
+    }
+    batch.stats()
+}
+
+/// Drains up to `min(max_spans, max_export_batch_size)` spans from `shared` (releasing the
+/// mutex before network I/O), exports them via `exp`'s reusable batch buffer, updates
+/// accounting on `shared`, and returns `(drained_count, response)`.
+priv fn Exporter.flush_shared_up_to(
+    mut exp: Exporter,
+    shared: otel.SharedBatchProcessor,
+    max_spans: u64,
+) -> (u64, otel.ExportTraceResponse) needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    if max_spans == 0u64 {
+        return (0u64, otel.ExportTraceResponse {})
+    }
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let buf: Vec<otel.SpanData> = std.mem.take<Vec<otel.SpanData>>(mut exp.batch_buf)
+    buf.clear()
+    let sent: u64 = shared.take_batch_up_to_into(now_ms, max_spans, mut buf)
+    if sent == 0u64 {
+        exp.batch_buf = move buf
+        return (0u64, otel.ExportTraceResponse {})
+    }
+    let resource: otel.Resource = shared.resource()
+    let resp: otel.ExportTraceResponse = try {
+        exp.export_spans(resource, buf.view_of())?
+    } catch {
+        err => {
+            buf.clear()
+            exp.batch_buf = move buf
+            shared.record_export_error(sent)
+            fail err
+        },
+    }
+    buf.clear()
+    exp.batch_buf = move buf
+    shared.record_export_ok(sent, rejected_span_count(resp))
+    (sent, resp)
+}
+
+/// Drains one batch from `shared` (releasing the mutex before network I/O), exports it via
+/// `exp`'s reusable batch buffer, and records outcome accounting on `shared`.
+pub fn Exporter.flush_shared_batch(
+    mut exp: Exporter,
+    shared: otel.SharedBatchProcessor,
+) -> otel.ExportTraceResponse needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    let (_sent, resp): (u64, otel.ExportTraceResponse) = exp.flush_shared_up_to(shared, std.u64.MAX)?
+    resp
+}
+
+/// Drains and exports at most the count of spans pending in `shared` at entry (`shared.len()`),
+/// in FIFO batches of up to `max_export_batch_size` spans.
+///
+/// This is a count cap rather than a per-span identity snapshot, preventing sustained concurrent
+/// producers from starving `flush_shared_all`. With a single drainer, spans enqueued after entry
+/// remain buffered for later flushes; with multiple concurrent drainers, other drainers may
+/// dequeue earlier spans while producers refill the queue before the next batch, so this call
+/// can consume newer arrivals up to the entry count cap. Returns immediately with zero export
+/// calls when `shared` is empty at entry, and stops early if the queue empties mid-flush.
+pub fn Exporter.flush_shared_all(
+    mut exp: Exporter,
+    shared: otel.SharedBatchProcessor,
+) -> otel.BatchStats needs { http.Client, std.sys.Clock } fails { otel.Error, Error } {
+    let pending: u64 = shared.len()
+    if pending == 0u64 {
+        return shared.stats()
+    }
+    let remaining: u64 = pending
+    while remaining > 0u64 {
+        let (sent, _resp): (u64, otel.ExportTraceResponse) = exp.flush_shared_up_to(shared, remaining)?
+        if sent == 0u64 {
+            break
+        }
+        remaining = remaining.saturating_sub(sent)
+    }
+    shared.stats()
+}

@@ -1,0 +1,470 @@
+/// The differential runner: every case runs the tool and its counterpart (and a fast-path self
+/// check when the case has one) on the same corpus, then compares exit status, normalized stdout
+/// and stderr presence byte for byte.
+namespace bconform;
+
+/// How one differential run is narrowed and bounded.
+pub struct DiffOptions {
+    tool: Option<str> = .None
+    counterpart: Option<str> = .None
+    filter: Option<str> = .None
+    selected: Option<str> = .None
+    allow_missing: bool = false
+    timeout_ms: u64 = 120000
+}
+
+/// `bytes` as a single-quoted POSIX `/bin/sh` `printf` command that prints them back: printable
+/// ASCII as itself, every other byte and `%`, `'` and `\` as three-digit octal.
+pub fn encode_shell_printf(bytes: [u8]) -> str {
+    let out: str = "printf -- '"
+    for b in bytes {
+        if b >= 32 && b <= 126 && b != '%' && b != '\'' && b != '\\' {
+            out.push_byte(b & 127)
+        } else {
+            out.push_byte('\\')
+            out.push_byte('0' + ((b >> 6) & 3))
+            out.push_byte('0' + ((b >> 3) & 7))
+            out.push_byte('0' + (b & 7))
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// The program and argv that run `command args`: direct when every argument is text, else through
+/// a POSIX shell (`/bin/sh` on Linux; `/bin/dash` on macOS, where `/bin/sh` is bash 3.2 and exits 1
+/// instead of 126/127 on `exec` failure) running `-c '...; exec ...'` with raw-byte arguments
+/// rebuilt by `printf` via a trailing `x` sentinel so command substitution keeps trailing newlines.
+pub fn spawn_argv(command: str, args: Vec<DiffArg>) -> (str, Vec<str>) {
+    let raw: bool = for a in args {
+        if a is .Raw { .. } { break true }
+    } else {
+        false
+    }
+    if !raw {
+        let plain: Vec<str> = []
+        for a in args {
+            if a is .Text { s } { plain.push(s.clone()) }
+        }
+        return (command.clone(), plain)
+    }
+    let sh_args: Vec<str> = [command.clone()]
+    let assigns: str = ""
+    let exprs: str = "exec \"$$1\""
+    let raw_idx: u64 = 0
+    for a in args {
+        match a {
+            .Raw { bytes } => {
+                let v: str = "_bconform_$raw_idx"
+                raw_idx += 1
+                assigns.push("$v=$$(${encode_shell_printf(bytes)}; printf x); $v=$${$v%x}; ")
+                exprs.push(" \"$$$v\"")
+            },
+            .Text { s } => {
+                sh_args.push(s.clone())
+                exprs.push(" \"$${${sh_args.len()}}\"")
+            },
+        }
+    }
+    assigns.push(exprs)
+    let argv: Vec<str> = ["-c", assigns, "_"]
+    for a in move sh_args { argv.push(a) }
+    let shell: str = if std.os.linux() { "/bin/sh" } else { "/bin/dash" }
+    (shell, argv)
+}
+
+/// Runs `command args` in `cwd` with `env`, stdin from `stdin` bytes, else `stdin_file`, else
+/// `/dev/null`, killed after `timeout_ms`.
+pub fn spawn_diff(command: str, args: Vec<DiffArg>, cwd: str, env: Vec<str>, stdin: Option<Vec<u8>>, stdin_file: str, timeout_ms: u64) -> RunOut needs { PosixProc, std.sys.ProcSys, std.sys.Clock, std.sys.Process } {
+    let (program, argv) = spawn_argv(command, args)
+    let src: StdinSrc = match stdin {
+        .Some(data) => .Bytes { data: data.clone() },
+        .None => if stdin_file.len() > 0 { .File { path: stdin_file.clone() } } else { .Null },
+    }
+    run(RunSpec { program, args: argv, cwd: cwd.clone(), env: env.clone(), stdin: src, timeout_ms })
+}
+
+/// The pieces of `buf` between bytes `sep` accepts; with `drop_empty` empty pieces go.
+priv fn split_on(buf: [u8], sep: |u8| -> bool, drop_empty: bool) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..buf.len() {
+        if sep(buf[i]) {
+            if !drop_empty || i > start { parts.push(buf[start..i].to_vec()) }
+            start = i + 1
+        }
+    }
+    if start < buf.len() { parts.push(buf[start..].to_vec()) }
+    parts
+}
+
+/// `lines` sorted in byte order, each followed by a newline.
+priv fn join_sorted(move lines: Vec<Vec<u8>>) -> Vec<u8> {
+    lines.sort_by(|a: Vec<u8>, b: Vec<u8>| -> Ordering { std.bytes.cmp(a, b) })
+    let out: Vec<u8> = []
+    for l in lines {
+        out.push_bytes(l)
+        out.push('\n')
+    }
+    out
+}
+
+/// `buf` as `mode` compares it.
+pub fn normalize_bytes(buf: [u8], mode: Normalize) -> Vec<u8> {
+    match mode {
+        .Raw => buf.to_vec(),
+        .Sorted => if buf.len() == 0 { [] } else { join_sorted(split_on(buf, |b: u8| -> bool { b == '\n' }, false)) },
+        .Nul => join_sorted(split_on(buf, |b: u8| -> bool { b == 0 }, true)),
+        .Batch => join_sorted(split_on(buf, |b: u8| -> bool { b == ' ' || b == '\n' }, true)),
+        .Count => {
+            let n: u64 = 0
+            for b in buf {
+                if b == '\n' { n += 1 }
+            }
+            std.bytes.of_str("$n\n")
+        },
+        .BgrepTimings => strip_bgrep_timings(buf),
+        .HelpHidden => extract_help_hidden(buf),
+    }
+}
+
+/// A binary's `--version` first line (`raw`), the first `N[.N[.N]]` in it, and its major and minor.
+pub struct VersionInfo {
+    raw: str
+    version: str
+    major: u64
+    minor: u64
+}
+
+/// The first `N[.N[.N]]` run in `s` as `(text, major, minor)`, `None` when `s` has no digit or
+/// any component overflows `u64`.
+pub fn first_version(s: str) -> Option<(str, u64, u64)> {
+    let start: u64 = for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= '0' && c <= '9' { break i }
+    } else {
+        return .None
+    }
+    let parts: Vec<u64> = []
+    let end: u64 = loop (at: u64 = start) {
+        let run_end: u64 = loop (j: u64 = at) {
+            if j < s.len() && s.byte(j) >= '0' && s.byte(j) <= '9' { continue(j + 1) }
+            break j
+        }
+        let part: u64 = try {
+            std.num.parse_u64(s[at..run_end])?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow {} => return .None,
+        }
+        parts.push(part)
+        let more: bool = parts.len() < 3 && run_end + 1 < s.len() && s.byte(run_end) == '.' && s.byte(run_end + 1) >= '0' && s.byte(run_end + 1) <= '9'
+        if !more { break run_end }
+        continue(run_end + 1)
+    }
+    .Some((s[start..end].clone(), parts[0], if parts.len() > 1 { parts[1] } else { 0 }))
+}
+
+/// Probes `bin --version` (five seconds at most).
+pub fn probe_version(bin: str) -> VersionInfo needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let r: RunOut = run(RunSpec { program: bin.clone(), args: ["--version"], cwd: "", env: host_env(), timeout_ms: 5000 })
+    let text: str = std.text.from_utf8_lossy(r.stdout)
+    let line: str = text.split("\n")[0].trim()
+    let raw: str = if line.len() > 0 { line } else { "unknown" }
+    match first_version(raw) {
+        .Some((version, major, minor)) => VersionInfo { raw, version, major, minor },
+        .None => VersionInfo { raw, version: "unknown", major: 0, minor: 0 },
+    }
+}
+
+/// Whether `bin args` (stdin `stdin`, in `cwd`) runs and exits with a status other than 2: the
+/// capability probe a suite gates cases on.
+pub fn probe_exit_not2(bin: str, args: Vec<str>, cwd: str, env: Vec<str>, stdin: [u8]) -> bool needs { PosixProc, std.sys.ProcSys, std.sys.Clock, std.sys.Process } {
+    let r: RunOut = run(RunSpec { program: bin.clone(), args: args.clone(), cwd: cwd.clone(), env: env.clone(), stdin: .Bytes { data: stdin.to_vec() }, timeout_ms: 5000 })
+    r.error is .None && !r.timed_out && r.code() is .Some(c) && c != 2
+}
+
+/// The observation a differential run reports: hashes of normalized stdout and of stderr.
+pub fn diff_observation(r: RunOut, stdout: [u8]) -> Observation {
+    Observation {
+        exit_code: r.code(),
+        signal: r.signal_name(),
+        stdout_sha: .Some(sha_hex(stdout)),
+        stderr_sha: .Some(sha_hex(r.stderr)),
+        wall_us: r.wall_us,
+        timed_out: r.timed_out,
+        error: r.error.clone(),
+    }
+}
+
+/// `s` as JavaScript's `JSON.stringify` quotes a line.
+priv fn quoted_line(line: Option<str>) -> str {
+    match line {
+        .Some(l) => json_string(l),
+        .None => json_string("<EOF>"),
+    }
+}
+
+/// The first line of `err` cut to 140 characters.
+priv fn first_err_line(err: [u8]) -> str {
+    let line: str = std.text.from_utf8_lossy(err).split("\n")[0]
+    let cut: str = ""
+    let n: u64 = 0
+    for ch in line.chars() {
+        if n >= 140 { break }
+        cut.push_char(ch)
+        n += 1
+    }
+    cut
+}
+
+/// The diagnostics a `DIFF` prints: a hex prefix of each stdout when either looks binary, else up
+/// to six differing lines, then each side's first stderr line.
+pub fn format_diff_detail(tool: str, counterpart: str, tool_out: [u8], cp_out: [u8], tool_err: [u8], cp_err: [u8]) -> Vec<str> {
+    let detail: Vec<str> = []
+    if !tool_out.eq(cp_out) {
+        let binary: bool = contains_nul(tool_out) || contains_nul(cp_out)
+        if binary {
+            detail.push("$tool hex: ${std.enc.hex_str(tool_out[0..std.num.min<u64>(64, tool_out.len())])} (${tool_out.len()}B)")
+            detail.push("$counterpart hex: ${std.enc.hex_str(cp_out[0..std.num.min<u64>(64, cp_out.len())])} (${cp_out.len()}B)")
+        } else {
+            let a: Vec<str> = std.text.from_utf8_lossy(tool_out).split("\n")
+            let b: Vec<str> = std.text.from_utf8_lossy(cp_out).split("\n")
+            let n: u64 = std.num.max<u64>(a.len(), b.len())
+            for i in 0..n {
+                if detail.len() >= 12 { break }
+                let la: Option<str> = a.get_cloned(i)
+                let lb: Option<str> = b.get_cloned(i)
+                if la != lb {
+                    detail.push("line ${i + 1} -$tool: ${quoted_line(la)}")
+                    detail.push("line ${i + 1} +$counterpart: ${quoted_line(lb)}")
+                }
+            }
+            if detail.len() == 0 { detail.push("stdout bytes differ (${tool_out.len()}B vs ${cp_out.len()}B)") }
+        }
+    }
+    if tool_err.len() > 0 { detail.push("$tool stderr: ${first_err_line(tool_err)}") }
+    if cp_err.len() > 0 { detail.push("$counterpart stderr: ${first_err_line(cp_err)}") }
+    detail
+}
+
+/// Whether the first 512 bytes of `b` hold a NUL.
+priv fn contains_nul(b: [u8]) -> bool {
+    for i in 0..std.num.min<u64>(512, b.len()) {
+        if b[i] == 0 { return true }
+    }
+    false
+}
+/// The verdict of tool-only check `check` on run `r`: `None` when it passes, else why not.
+pub fn tool_only_verdict(check: ToolOnly, r: RunOut) -> Option<str> {
+    let text: str = std.text.from_utf8_lossy(r.stdout)
+    let bad_exit: Option<str> = if r.code() != .Some(0) { .Some("expected exit 0, got ${exit_text(r.code())}") } else { .None }
+    match check {
+        .None => .None,
+        .VersionLine => {
+            if bad_exit is .Some(_) { return bad_exit }
+            let line: str = text.trim()
+            if is_bdiff_version(line) { .None } else { .Some("unexpected version: $line") }
+        },
+        .HelpFlags => {
+            if bad_exit is .Some(_) { return bad_exit }
+            if text.contains("--normal") && text.contains("--ignore-blank-lines") { .None } else { .Some("--help missing --normal or --ignore-blank-lines") }
+        },
+        .StdoutIs { text: want } => {
+            if bad_exit is .Some(_) { return bad_exit }
+            if text == want { .None } else { .Some("bad") }
+        },
+        .Fail { message } => .Some(message.clone()),
+    }
+}
+
+/// An exit code as JavaScript prints it: the number, or `null`.
+pub fn exit_text(code: Option<u64>) -> str {
+    match code {
+        .Some(c) => "$c",
+        .None => "null",
+    }
+}
+
+priv fn signal_text(sig: Option<str>) -> str {
+    match sig {
+        .Some(s) => s.clone(),
+        .None => "null",
+    }
+}
+
+/// Whether `line` is exactly `bdiff N.N.N`.
+priv fn is_bdiff_version(line: str) -> bool {
+    if !line.starts_with("bdiff ") { return false }
+    let rest: str = line[6..].clone()
+    let parts: Vec<str> = rest.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts {
+        if p.len() == 0 { return false }
+        for i in 0..p.len() {
+            if p.byte(i) < '0' || p.byte(i) > '9' { return false }
+        }
+    }
+    true
+}
+
+/// Whether `hay` holds the bytes of `needle`.
+pub fn bytes_contain(hay: [u8], needle: str) -> bool {
+    let n: [u8] = std.bytes.of_str(needle)
+    if n.len() > hay.len() { return false }
+    for i in 0..hay.len() - n.len() + 1 {
+        if hay[i..].starts_with(needle) { return true }
+    }
+    false
+}
+
+/// Everything a differential case run needs besides the case.
+pub struct DiffCtx {
+    tool: str
+    counterpart: str
+    tool_path: Option<str>
+    counterpart_path: Option<str>
+    corpus_dir: str
+    env: Vec<str>
+    timeout_ms: u64
+    default_normalize: Normalize
+    default_stderr: StderrMode
+}
+
+/// Runs prepared suite `p` for `tool` against `counterpart`: checks ids are unique, narrows by
+/// `opts`, then runs each case in order. Removing the corpus is the caller's job.
+pub fn run_prepared(tool: str, counterpart: str, p: Prepared, tool_path: Option<str>, counterpart_path: Option<str>, opts: DiffOptions) -> ToolReport needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Fatal } {
+    let seen: Vec<str> = []
+    for c in p.cases {
+        if seen.contains(c.id) { fail Fatal { msg: "$tool: duplicate diff case id: ${c.id}" } }
+        seen.push(c.id.clone())
+    }
+    let cases: Vec<DiffCase> = []
+    for c in p.cases {
+        let full: str = "${c.id}@$counterpart"
+        let picked: bool = match opts.selected {
+            .Some(s) => c.id == s || full == s,
+            .None => true,
+        }
+        let kept: bool = match opts.filter {
+            .Some(f) => c.id.contains(f) || full.contains(f),
+            .None => true,
+        }
+        if picked && kept { cases.push(c.clone()) }
+    }
+    if opts.selected is .Some(s) && cases.len() == 0 && !opts.allow_missing {
+        let any: bool = for c in p.cases {
+            if c.id == s || "${c.id}@$counterpart" == s { break true }
+        } else {
+            false
+        }
+        if !any { fail Fatal { msg: "$tool: case not found: $s" } }
+    }
+    let ctx: DiffCtx = DiffCtx {
+        tool: tool.clone(),
+        counterpart: counterpart.clone(),
+        tool_path: tool_path.clone(),
+        counterpart_path: counterpart_path.clone(),
+        corpus_dir: p.corpus_dir.clone(),
+        env: env_with(p.env.set, p.env.unset),
+        timeout_ms: opts.timeout_ms,
+        default_normalize: p.default_normalize,
+        default_stderr: p.default_stderr,
+    }
+    let results: Vec<CaseResult> = []
+    for c in cases { results.push(run_diff_case(ctx, c)) }
+    ToolReport { tool: tool.clone(), suite: .Diff, versions: p.versions.clone(), cases: results }
+}
+
+/// Runs one differential case.
+pub fn run_diff_case(ctx: DiffCtx, c: DiffCase) -> CaseResult needs { PosixProc, std.sys.ProcSys, std.sys.Clock, std.sys.Process } {
+    let id: str = "${c.id}@${ctx.counterpart}"
+    let skipped: CaseResult = CaseResult { tool: ctx.tool.clone(), id: id.clone(), counterpart: ctx.counterpart.clone(), status: .Skip }
+    let missing_bin: bool = ctx.tool_path is .None || (c.tool_only is .None && ctx.counterpart_path is .None)
+    if c.skip_reason is .Some(why) { return CaseResult { reason: .Some(why.clone()), missing_binary: missing_bin || c.skip_missing_binary, ..skipped } }
+    let .Some(tool_bin) = ctx.tool_path else {
+        return CaseResult { reason: .Some("tool not found on PATH; set ${override_name(ctx.tool)}"), missing_binary: true, ..skipped }
+    }
+    let cwd: str = if c.cwd.len() > 0 { std.path.join(ctx.corpus_dir, c.cwd) } else { ctx.corpus_dir.clone() }
+    let stdin_file: str = if c.stdin_file.len() > 0 { std.path.join(ctx.corpus_dir, c.stdin_file) } else { "" }
+    let norm: Normalize = c.normalize ?? ctx.default_normalize
+    let t: u64 = ctx.timeout_ms
+    if !(c.tool_only is .None) {
+        let r: RunOut = spawn_diff(tool_bin, c.args, cwd, ctx.env, c.stdin, stdin_file, t)
+        let fail_msg: Option<str> = if r.timed_out {
+            .Some("tool exceeded $t ms")
+        } else if r.error is .Some(err) {
+            .Some("tool spawn error: $err")
+        } else {
+            tool_only_verdict(c.tool_only, r)
+        }
+        let differences: Vec<str> = []
+        if fail_msg is .Some(m) { differences.push(m.clone()) }
+        return CaseResult {
+            status: if differences.len() > 0 { .Diff } else { .Pass },
+            differences,
+            observed_tool: .Some(diff_observation(r, normalize_bytes(r.stdout, norm))),
+            ..skipped
+        }
+    }
+    let .Some(cp_bin) = ctx.counterpart_path else {
+        return CaseResult { reason: .Some("counterpart ${ctx.counterpart} not found on PATH; set ${override_name(ctx.counterpart)}"), missing_binary: true, ..skipped }
+    }
+    let tr: RunOut = spawn_diff(tool_bin, c.args, cwd, ctx.env, c.stdin, stdin_file, t)
+    let rr: RunOut = spawn_diff(cp_bin, c.counterpart_args.clone() ?? c.args.clone(), cwd, ctx.env, c.stdin, stdin_file, t)
+    let tool_norm: Vec<u8> = normalize_bytes(tr.stdout, norm)
+    let ref_norm: Vec<u8> = normalize_bytes(rr.stdout, norm)
+    let differences: Vec<str> = []
+    if tr.timed_out { differences.push("tool exceeded $t ms") }
+    if rr.timed_out { differences.push("counterpart exceeded $t ms") }
+    if tr.error is .Some(err) { differences.push("tool spawn error: $err") }
+    if rr.error is .Some(err) { differences.push("counterpart spawn error: $err") }
+    if c.self_check is .Some(sc) {
+        let sr: RunOut = spawn_diff(tool_bin, sc.args, cwd, ctx.env, c.stdin, stdin_file, t)
+        let self_norm: Vec<u8> = normalize_bytes(sr.stdout, norm)
+        if sr.timed_out { differences.push("${sc.label} exceeded $t ms") }
+        if sr.error is .Some(err) { differences.push("${sc.label} spawn error: $err") }
+        if tr.code() != sr.code() || tr.signal_name() != sr.signal_name() || !tool_norm.eq(self_norm) {
+            differences.push("fast path and ${sc.label} disagree (rc ${exit_text(tr.code())}/${exit_text(sr.code())})")
+        }
+    }
+    if tr.code() != rr.code() || tr.signal_name() != rr.signal_name() {
+        let sig: str = if tr.signal_name() is .Some(_) || rr.signal_name() is .Some(_) {
+            " signal ${signal_text(tr.signal_name())}/${signal_text(rr.signal_name())}"
+        } else {
+            ""
+        }
+        differences.push("exit ${exit_text(tr.code())}/${exit_text(rr.code())}$sig")
+    }
+    if !tool_norm.eq(ref_norm) { differences.push("stdout differs") }
+    match c.stderr_mode ?? ctx.default_stderr {
+        .Presence => {
+            if tr.stderr.len() > 0 && rr.stderr.len() == 0 {
+                differences.push("stderr(${ctx.tool} only)")
+            } else if tr.stderr.len() == 0 && rr.stderr.len() > 0 {
+                differences.push("stderr(${ctx.counterpart} only)")
+            }
+        },
+        .BothNonemptyNoStdout => {
+            if tr.stderr.len() == 0 || rr.stderr.len() == 0 { differences.push("expected non-empty stderr from both") }
+            if tr.stdout.len() > 0 || rr.stdout.len() > 0 { differences.push("error path wrote stdout") }
+        },
+        .Ignore => (),
+    }
+    if differences.len() == 0 && c.post_check is .StderrLacks { needle, message } && bytes_contain(tr.stderr, needle) {
+        differences.push(message.clone())
+    }
+    let detail: Vec<str> = if differences.len() > 0 {
+        format_diff_detail(ctx.tool, ctx.counterpart, tool_norm, ref_norm, tr.stderr, rr.stderr)
+    } else {
+        []
+    }
+    CaseResult {
+        status: if differences.len() > 0 { .Diff } else { .Pass },
+        differences,
+        detail,
+        observed_tool: .Some(diff_observation(tr, tool_norm)),
+        observed_counterpart: .Some(diff_observation(rr, ref_norm)),
+        ..skipped
+    }
+}

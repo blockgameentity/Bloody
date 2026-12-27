@@ -1,0 +1,940 @@
+/// Pure-Blood, zero-copy GGUF v2/v3 header, KV metadata, and tensor-table validator
+/// (`caps: []`, zero `unsafe`, zero FFI). [[inspect]], tensor iteration/lookup, and all KV readers
+/// except [[Span.to_str]], [[KvEntry.to_str]], and [[get_str]] perform zero heap allocations;
+/// [[inspect_strict]] allocates bounded span tables to reject
+/// duplicate keys and tensor names.
+///
+/// Inspects untrusted `.gguf` files or leading header prefixes while preventing out-of-bounds
+/// reads, integer-overflow length bombs, deeply nested array DoS, invalid alignments, and
+/// truncated-file errors.
+///
+/// Reference: ggml `gguf.h` GGUF v2/v3 binary layout (little-endian).
+namespace gguf
+
+/// Little-endian 4-byte file magic `"GGUF"`.
+pub const MAGIC_LE: u32 = 0x4655_4747
+/// Default byte alignment for the tensor data section and tensor offsets.
+pub const DEFAULT_ALIGNMENT: u64 = 32
+/// Maximum accepted `general.alignment` value (must also be a power of two).
+pub const MAX_ALIGNMENT: u64 = 65_536
+/// Maximum accepted tensor count in a single GGUF file.
+pub const MAX_TENSORS: u64 = 262_144
+/// Maximum accepted KV metadata entry count in a single GGUF file.
+pub const MAX_KV: u64 = 262_144
+/// Maximum accepted array nesting depth when skipping KV values.
+pub const MAX_ARRAY_DEPTH: u32 = 4
+/// Maximum accepted element count in a single KV array.
+pub const MAX_ARRAY_LEN: u64 = 16_777_216
+/// Maximum accepted byte length of a generic KV string value.
+pub const MAX_STR_LEN: u64 = 16_777_216
+/// Maximum accepted byte length of a KV key string.
+pub const MAX_KEY_LEN: u64 = 65_536
+/// Maximum accepted byte length of a tensor name in [[inspect]].
+pub const MAX_TENSOR_NAME_LEN: u64 = 512
+/// Maximum accepted byte length of a tensor name in [[inspect_strict]] (`GGML_MAX_NAME - 1`).
+pub const STRICT_MAX_TENSOR_NAME_LEN: u64 = 63
+/// Maximum accepted tensor rank (`n_dimensions`).
+pub const MAX_DIMS: u32 = 4
+/// Highest supported `ggml_type` numeric tag.
+pub const MAX_GGML_TYPE: u32 = 43
+
+priv const HEADER_SIZE: u64 = 24
+priv const MAX_ARCH_LEN: u64 = 256
+priv const MAX_NAME_LEN: u64 = 1_024
+priv const MAX_TENSOR_ELEMS: u64 = 0x0000_ffff_ffff_ffff
+
+/// Outcome of validating a GGUF header and tensor table via [[inspect]] or [[inspect_strict]].
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Header, KV metadata, and tensor table are valid (and fit in `file_size` when non-zero).
+    Ok,
+    /// Input does not begin with `"GGUF"`.
+    BadMagic,
+    /// Format version is neither 2 nor 3.
+    BadVersion,
+    /// A count, string length, array depth, or aligned data offset exceeded safety limits.
+    LimitExceeded,
+    /// Unknown metadata value type tag, non-boolean (`> 1`) bool byte, duplicate/mistyped reserved `general.*` key, or (in [[inspect_strict]]) an empty, NUL-containing, or duplicate KV key.
+    BadType,
+    /// `general.alignment` is not a power of two or exceeds [[MAX_ALIGNMENT]].
+    BadAlignment,
+    /// Invalid tensor descriptor (empty/duplicate name, invalid dims/type, misaligned row or offset, non-contiguous strict offset, or overflow).
+    BadTensor,
+    /// Tensor payload or aligned data section extends past `file_size` or overflows `u64`.
+    TruncatedFile,
+    /// Prefix is valid so far, but the header or tensor table continues past `buf.len()`.
+    NeedMoreBytes,
+}
+
+/// GGUF metadata value type tags (`enum gguf_type`).
+@derive(Copy, Eq, Show)
+pub enum ValueType {
+    Uint8,
+    Int8,
+    Uint16,
+    Int16,
+    Uint32,
+    Int32,
+    Float32,
+    Bool,
+    String,
+    Array,
+    Uint64,
+    Int64,
+    Float64,
+}
+
+/// Decodes a raw little-endian `gguf_type` wire tag, or `None` for unknown tags.
+pub fn ValueType.from_u32(tag: u32) -> Option<ValueType> {
+    match tag {
+        0 => .Some(.Uint8),
+        1 => .Some(.Int8),
+        2 => .Some(.Uint16),
+        3 => .Some(.Int16),
+        4 => .Some(.Uint32),
+        5 => .Some(.Int32),
+        6 => .Some(.Float32),
+        7 => .Some(.Bool),
+        8 => .Some(.String),
+        9 => .Some(.Array),
+        10 => .Some(.Uint64),
+        11 => .Some(.Int64),
+        12 => .Some(.Float64),
+        _ => .None,
+    }
+}
+
+/// Encodes `ty` back to its `gguf_type` wire tag (`0..=12`).
+pub fn ValueType.to_u32(ty: ValueType) -> u32 {
+    match ty {
+        .Uint8 => 0,
+        .Int8 => 1,
+        .Uint16 => 2,
+        .Int16 => 3,
+        .Uint32 => 4,
+        .Int32 => 5,
+        .Float32 => 6,
+        .Bool => 7,
+        .String => 8,
+        .Array => 9,
+        .Uint64 => 10,
+        .Int64 => 11,
+        .Float64 => 12,
+    }
+}
+
+/// Fixed wire width in bytes for scalar value types, or `0` for `String` and `Array`.
+pub fn ValueType.scalar_size(ty: ValueType) -> u64 {
+    match ty {
+        .Uint8 | .Int8 | .Bool => 1,
+        .Uint16 | .Int16 => 2,
+        .Uint32 | .Int32 | .Float32 => 4,
+        .Uint64 | .Int64 | .Float64 => 8,
+        .String | .Array => 0,
+    }
+}
+
+/// Half-open byte span `[offset, offset + len)` indexing into a caller-supplied GGUF buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Borrows `buf[sp.offset .. sp.offset + sp.len]`, or returns `None` if out of bounds.
+pub fn Span.slice(sp: Span, buf: [u8]) -> Option<[u8]> {
+    if sp.offset > buf.len() || sp.len > buf.len() - sp.offset {
+        return .None
+    }
+    .Some(buf[sp.offset..sp.offset + sp.len])
+}
+
+/// Decodes `sp` inside `buf` as an owned UTF-8 `str`, or returns `None` if out of bounds or invalid UTF-8.
+pub fn Span.to_str(sp: Span, buf: [u8]) -> Option<str> {
+    let .Some(bytes) = sp.slice(buf) else { return .None }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+/// Quantization or element block geometry `(elements, bytes)` for a `ggml_type`.
+@derive(Copy, Eq, Show)
+pub struct BlockLayout {
+    pub elements: u64,
+    pub bytes: u64,
+}
+
+/// Zero-copy summary of an inspected GGUF header (`arch` and `name` index directly into `buf`).
+@derive(Eq, Show)
+pub struct Info {
+    pub status: Status,
+    pub version: u32,
+    pub file_type: Option<u32>,
+    pub tensors_checked: u32,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+    pub kv_parsed: u64,
+    pub alignment: u64,
+    pub tensor_table_offset: u64,
+    pub header_end: u64,
+    pub data_offset: u64,
+    pub arch: Option<Span>,
+    pub name: Option<Span>,
+}
+
+/// True iff `info.status` is `Status.Ok`.
+pub fn Info.is_ok(info: Info) -> bool {
+    info.status == .Ok
+}
+
+/// Decoded descriptor for a single GGUF tensor (`name` indexes directly into the source buffer).
+///
+/// Unused trailing entries in `dims` (indices `>= n_dims.to_u64()`) are set to `1` (matching
+/// `ggml`'s `ne[4]` convention, so the product of all 4 entries equals the tensor element count).
+/// `offset` is relative to `Info.data_offset`, and `byte_len` is the unpadded on-disk payload
+/// size in bytes computed from [[block_layout]] with overflow checks.
+@derive(Eq, Show)
+pub struct TensorInfo {
+    pub name: Span,
+    pub n_dims: u32,
+    pub elem_type: u32,
+    pub dims: [u64; 4],
+    pub offset: u64,
+    pub byte_len: u64,
+}
+
+/// Zero-allocation forward cursor over a GGUF file's tensor descriptors.
+///
+/// Constructed with [[TensorIter.new]]; each call to [[TensorIter.next]] borrows the GGUF
+/// buffer slice and yields the next [[TensorInfo]]. Fuses to `None` after the final tensor
+/// or on any truncated/malformed descriptor.
+@derive(Copy, Eq, Show)
+pub struct TensorIter {
+    priv pos: u64,
+    priv remaining: u64,
+    priv alignment: u64,
+}
+
+/// Result of reading a length-prefixed GGUF string with exact status preservation.
+@derive(Copy, Eq)
+priv enum StrOutcome {
+    Ok { span: Span },
+    LimitExceeded,
+    NeedMoreBytes,
+}
+
+/// Result of decoding a `ValueType` wire tag with exact status preservation.
+@derive(Copy, Eq)
+priv enum ValueTypeOutcome {
+    Ok { value_type: ValueType },
+    Err { status: Status },
+}
+
+/// Result of reading a KV entry key and value-type tag with exact status preservation.
+@derive(Copy, Eq)
+priv enum KvHeadOutcome {
+    Ok { entry: KvEntry },
+    Err { status: Status },
+}
+
+priv fn empty_info(status: Status) -> Info {
+    Info {
+        status,
+        version: 0,
+        file_type: .None,
+        tensors_checked: 0,
+        tensor_count: 0,
+        kv_count: 0,
+        kv_parsed: 0,
+        alignment: DEFAULT_ALIGNMENT,
+        tensor_table_offset: 0,
+        header_end: 0,
+        data_offset: 0,
+        arch: .None,
+        name: .None,
+    }
+}
+
+/// Bounds-checked `u8` load at `off`, returning `None` when `off >= buf.len()`.
+@inline
+priv fn read_u8(buf: [u8], off: u64) -> Option<u8> {
+    if off >= buf.len() {
+        return .None
+    }
+    .Some(buf[off])
+}
+
+/// Bounds-checked little-endian `u16` load at `off`, returning `None` when fewer than 2 bytes remain.
+@inline
+priv fn read_u16_le(buf: [u8], off: u64) -> Option<u16> {
+    if off > buf.len() || buf.len() - off < 2 {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, off))
+}
+
+/// Bounds-checked little-endian `u32` load at `off`, returning `None` when fewer than 4 bytes remain.
+@inline
+priv fn read_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off > buf.len() || buf.len() - off < 4 {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, off))
+}
+
+/// Bounds-checked little-endian `u64` load at `off`, returning `None` when fewer than 8 bytes remain.
+@inline
+priv fn read_u64_le(buf: [u8], off: u64) -> Option<u64> {
+    if off > buf.len() || buf.len() - off < 8 {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, off))
+}
+
+/// Opens a `std.bytes.Reader` over `buf` positioned at `pos` (preserving absolute offsets),
+/// or returns `None` when `pos > buf.len()`.
+@inline
+priv fn reader_at(buf: [u8], pos: u64) -> Option<std.bytes.Reader> {
+    let r = std.bytes.Reader.new(buf)
+    let .Some(_) = r.skip(pos) else { return .None }
+    .Some(r)
+}
+
+priv fn is_pow2(v: u64) -> bool {
+    v > 0 && (v & (v - 1)) == 0
+}
+
+priv fn align_up(off: u64, align: u64) -> Option<u64> {
+    if !is_pow2(align) {
+        return .None
+    }
+    let rem = off & (align - 1)
+    if rem == 0 {
+        return .Some(off)
+    }
+    let add = align - rem
+    if off > std.u64.MAX - add {
+        return .None
+    }
+    .Some(off + add)
+}
+
+/// Byte-exact comparison of `span` inside `buf` against `target` without allocating.
+priv fn span_eq_bytes(buf: [u8], span: Span, target: [u8]) -> bool {
+    if span.len != target.len() || span.offset > buf.len() || buf.len() - span.offset < span.len {
+        return false
+    }
+    std.bytes.eq(buf[span.offset..span.offset + span.len], target)
+}
+
+priv fn span_has_nul(buf: [u8], span: Span) -> bool {
+    if span.offset > buf.len() || buf.len() - span.offset < span.len {
+        return false
+    }
+    for i in 0..span.len {
+        if buf[span.offset + i] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads a GGUF `u64`-length-prefixed string from `r`, enforcing `max_len`.
+priv fn read_str_checked(mut r: std.bytes.Reader, max_len: u64) -> StrOutcome {
+    let .Some(slen) = r.u64_le() else { return .NeedMoreBytes }
+    if slen > max_len {
+        return .LimitExceeded
+    }
+    let start = r.pos()
+    let .Some(_) = r.skip(slen) else { return .NeedMoreBytes }
+    .Ok { span: Span { offset: start, len: slen } }
+}
+
+/// Reads and decodes a `gguf_type` wire tag from `r`, preserving `NeedMoreBytes` vs `BadType`.
+priv fn read_kv_value_type(mut r: std.bytes.Reader) -> ValueTypeOutcome {
+    let .Some(vtag) = r.u32_le() else { return .Err { status: .NeedMoreBytes } }
+    match ValueType.from_u32(vtag) {
+        .Some(value_type) => .Ok { value_type },
+        .None => .Err { status: .BadType },
+    }
+}
+
+/// Reads a KV entry key and value-type tag from `r`, leaving `r` positioned at `value_offset`.
+priv fn read_kv_head(mut r: std.bytes.Reader) -> KvHeadOutcome {
+    let key = match read_str_checked(mut r, MAX_KEY_LEN) {
+        .Ok { span } => span,
+        .LimitExceeded => return .Err { status: .LimitExceeded },
+        .NeedMoreBytes => return .Err { status: .NeedMoreBytes },
+    }
+    match read_kv_value_type(mut r) {
+        .Ok { value_type } => .Ok { entry: KvEntry { key, value_type, value_offset: r.pos() } },
+        .Err { status } => .Err { status },
+    }
+}
+
+/// Validates and skips one typed GGUF KV value from `r` with bounded recursion.
+/// When `strict` is true, nested arrays (including empty ones with element type `Array`) are rejected.
+/// Scalar arrays (except `Bool`, which checks every byte is `0` or `1`) advance in O(1).
+priv fn skip_value_with_limit(mut r: std.bytes.Reader, ty: ValueType, depth: u32, strict: bool) -> Status {
+    let ssz = ty.scalar_size()
+    if ssz > 0 {
+        if ty == .Bool {
+            let .Some(b) = r.u8() else { return .NeedMoreBytes }
+            return if b > 1 { .BadType } else { .Ok }
+        }
+        let .Some(_) = r.skip(ssz) else { return .NeedMoreBytes }
+        return .Ok
+    }
+    if ty == .String {
+        return match read_str_checked(mut r, MAX_STR_LEN) {
+            .Ok { .. } => .Ok,
+            .LimitExceeded => .LimitExceeded,
+            .NeedMoreBytes => .NeedMoreBytes,
+        }
+    }
+    if depth >= MAX_ARRAY_DEPTH {
+        return .LimitExceeded
+    }
+    let .Some(elem_tag) = r.u32_le() else { return .NeedMoreBytes }
+    let .Some(count) = r.u64_le() else { return .NeedMoreBytes }
+    if count > MAX_ARRAY_LEN {
+        return .LimitExceeded
+    }
+    let .Some(elem_ty) = ValueType.from_u32(elem_tag) else { return .BadType }
+    if strict && elem_ty == .Array {
+        return .LimitExceeded
+    }
+    let esz = elem_ty.scalar_size()
+    if esz > 0 {
+        if elem_ty == .Bool {
+            if r.remaining() < count {
+                return .NeedMoreBytes
+            }
+            for _ in 0..count {
+                let .Some(b) = r.u8() else { return .NeedMoreBytes }
+                if b > 1 {
+                    return .BadType
+                }
+            }
+            return .Ok
+        }
+        // Safe multiply: count <= 16_777_216 and esz <= 8 -> at most 128 MiB.
+        let total = count * esz
+        let .Some(_) = r.skip(total) else { return .NeedMoreBytes }
+        return .Ok
+    }
+    for _ in 0..count {
+        let st = skip_value_with_limit(mut r, elem_ty, depth + 1, strict)
+        if st != .Ok {
+            return st
+        }
+    }
+    .Ok
+}
+
+/// Validates and skips one typed GGUF KV value from `r` with bounded recursion (`depth <= MAX_ARRAY_DEPTH`).
+priv fn skip_value_checked(mut r: std.bytes.Reader, ty: ValueType, depth: u32) -> Status {
+    skip_value_with_limit(mut r, ty, depth, false)
+}
+
+/// Validates the 24-byte GGUF v2/v3 header and returns `kv_count`, or `None` when magic/version
+/// are invalid, the header is truncated, or `kv_count > MAX_KV`.
+priv fn read_kv_count(buf: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(buf)
+    let .Some(magic) = r.u32_le() else { return .None }
+    if magic != MAGIC_LE {
+        return .None
+    }
+    let .Some(ver) = r.u32_le() else { return .None }
+    if ver != 2 && ver != 3 {
+        return .None
+    }
+    let .Some(_) = r.u64_le() else { return .None }
+    let .Some(n_kv) = r.u64_le() else { return .None }
+    if n_kv > MAX_KV {
+        return .None
+    }
+    .Some(n_kv)
+}
+
+/// Returns the on-disk block geometry for `ggml_type` from `ggml.h` / `ggml-common.h`, or `None`
+/// for retired and unknown types. Every returned layout has `elements >= 1` and `bytes >= 1`.
+pub fn block_layout(ggml_type: u32) -> Option<BlockLayout> {
+    match ggml_type {
+        0 => .Some(BlockLayout { elements: 1, bytes: 4 }),       // F32
+        1 => .Some(BlockLayout { elements: 1, bytes: 2 }),       // F16
+        2 => .Some(BlockLayout { elements: 32, bytes: 18 }),     // Q4_0
+        3 => .Some(BlockLayout { elements: 32, bytes: 20 }),     // Q4_1
+        6 => .Some(BlockLayout { elements: 32, bytes: 22 }),     // Q5_0
+        7 => .Some(BlockLayout { elements: 32, bytes: 24 }),     // Q5_1
+        8 => .Some(BlockLayout { elements: 32, bytes: 34 }),     // Q8_0
+        9 => .Some(BlockLayout { elements: 32, bytes: 36 }),     // Q8_1
+        10 => .Some(BlockLayout { elements: 256, bytes: 84 }),   // Q2_K
+        11 => .Some(BlockLayout { elements: 256, bytes: 110 }),  // Q3_K
+        12 => .Some(BlockLayout { elements: 256, bytes: 144 }),  // Q4_K
+        13 => .Some(BlockLayout { elements: 256, bytes: 176 }),  // Q5_K
+        14 => .Some(BlockLayout { elements: 256, bytes: 210 }),  // Q6_K
+        15 => .Some(BlockLayout { elements: 256, bytes: 292 }),  // Q8_K
+        16 => .Some(BlockLayout { elements: 256, bytes: 66 }),   // IQ2_XXS
+        17 => .Some(BlockLayout { elements: 256, bytes: 74 }),   // IQ2_XS
+        18 => .Some(BlockLayout { elements: 256, bytes: 98 }),   // IQ3_XXS
+        19 => .Some(BlockLayout { elements: 256, bytes: 50 }),   // IQ1_S
+        20 => .Some(BlockLayout { elements: 32, bytes: 18 }),    // IQ4_NL
+        21 => .Some(BlockLayout { elements: 256, bytes: 110 }),  // IQ3_S
+        22 => .Some(BlockLayout { elements: 256, bytes: 82 }),   // IQ2_S
+        23 => .Some(BlockLayout { elements: 256, bytes: 136 }),  // IQ4_XS
+        24 => .Some(BlockLayout { elements: 1, bytes: 1 }),      // I8
+        25 => .Some(BlockLayout { elements: 1, bytes: 2 }),      // I16
+        26 => .Some(BlockLayout { elements: 1, bytes: 4 }),      // I32
+        27 => .Some(BlockLayout { elements: 1, bytes: 8 }),      // I64
+        28 => .Some(BlockLayout { elements: 1, bytes: 8 }),      // F64
+        29 => .Some(BlockLayout { elements: 256, bytes: 56 }),   // IQ1_M
+        30 => .Some(BlockLayout { elements: 1, bytes: 2 }),      // BF16
+        34 => .Some(BlockLayout { elements: 256, bytes: 54 }),   // TQ1_0
+        35 => .Some(BlockLayout { elements: 256, bytes: 66 }),   // TQ2_0
+        39 => .Some(BlockLayout { elements: 32, bytes: 17 }),    // MXFP4
+        40 => .Some(BlockLayout { elements: 64, bytes: 36 }),    // NVFP4
+        41 => .Some(BlockLayout { elements: 128, bytes: 18 }),   // Q1_0
+        42 => .Some(BlockLayout { elements: 64, bytes: 18 }),    // Q2_0
+        43 => .Some(BlockLayout { elements: 1, bytes: 1 }),      // F8_E4M3
+        _ => .None,
+    }
+}
+
+priv fn inspect_kv_value(buf: [u8], key_span: Span, vty: ValueType, mut r: std.bytes.Reader, mut info: Info, mut seen: u32, strict: bool) -> Status {
+    if span_eq_bytes(buf, key_span, "general.architecture") {
+        if (seen & 1u32) != 0 || vty != .String { return .BadType }
+        seen = seen | 1u32
+        match read_str_checked(mut r, MAX_ARCH_LEN) {
+            .Ok { span } => { info.arch = .Some(span); .Ok },
+            .LimitExceeded => .LimitExceeded,
+            .NeedMoreBytes => .NeedMoreBytes,
+        }
+    } else if span_eq_bytes(buf, key_span, "general.name") {
+        if (seen & 2u32) != 0 || vty != .String { return .BadType }
+        seen = seen | 2u32
+        match read_str_checked(mut r, MAX_NAME_LEN) {
+            .Ok { span } => { info.name = .Some(span); .Ok },
+            .LimitExceeded => .LimitExceeded,
+            .NeedMoreBytes => .NeedMoreBytes,
+        }
+    } else if span_eq_bytes(buf, key_span, "general.alignment") {
+        if (seen & 4u32) != 0 { return .BadType }
+        if vty != .Uint32 { return .BadAlignment }
+        seen = seen | 4u32
+        let .Some(al) = r.u32_le() else { return .NeedMoreBytes }
+        let al64 = al.to_u64()
+        if !is_pow2(al64) || al64 > MAX_ALIGNMENT {
+            return .BadAlignment
+        }
+        info.alignment = al64
+        .Ok
+    } else if span_eq_bytes(buf, key_span, "general.file_type") {
+        if (seen & 8u32) != 0 || vty != .Uint32 { return .BadType }
+        seen = seen | 8u32
+        let .Some(ft) = r.u32_le() else { return .NeedMoreBytes }
+        info.file_type = .Some(ft)
+        .Ok
+    } else {
+        skip_value_with_limit(mut r, vty, 0, strict)
+    }
+}
+
+priv fn inspect_kv(buf: [u8], mut r: std.bytes.Reader, mut info: Info) -> Status {
+    let seen: u32 = 0
+    for i in 0..info.kv_count {
+        let entry = match read_kv_head(mut r) {
+            .Ok { entry } => entry,
+            .Err { status } => return status,
+        }
+        let st = inspect_kv_value(buf, entry.key, entry.value_type, mut r, mut info, mut seen, false)
+        if st != .Ok {
+            return st
+        }
+        info.kv_parsed = i + 1
+    }
+    .Ok
+}
+
+priv fn inspect_kv_strict(buf: [u8], mut r: std.bytes.Reader, mut info: Info) -> Status {
+    let seen: u32 = 0
+    let keys: Vec<SpanEntry> = []
+    for i in 0..info.kv_count {
+        let key_span = match read_str_checked(mut r, MAX_KEY_LEN) {
+            .Ok { span } => span,
+            .LimitExceeded => return finish_strict_kv(buf, mut keys, mut info, .LimitExceeded),
+            .NeedMoreBytes => return finish_strict_kv(buf, mut keys, mut info, .NeedMoreBytes),
+        }
+        if key_span.len == 0 || span_has_nul(buf, key_span) {
+            return finish_strict_kv(buf, mut keys, mut info, .BadType)
+        }
+        keys.push(SpanEntry { span: key_span, index: i.to_u32() })
+        let vty = match read_kv_value_type(mut r) {
+            .Ok { value_type } => value_type,
+            .Err { status } => return finish_strict_kv(buf, mut keys, mut info, status),
+        }
+        let st = inspect_kv_value(buf, key_span, vty, mut r, mut info, mut seen, true)
+        if st != .Ok {
+            return finish_strict_kv(buf, mut keys, mut info, st)
+        }
+        info.kv_parsed = i + 1
+    }
+    finish_strict_kv(buf, mut keys, mut info, .Ok)
+}
+
+@derive(Eq)
+priv enum TensorOutcome {
+    Ok { tensor: TensorInfo },
+    Err { status: Status },
+}
+
+@derive(Copy, Eq)
+priv struct SpanEntry {
+    priv span: Span,
+    priv index: u32,
+}
+
+priv fn inspect_header_and_kv(buf: [u8], strict: bool) -> (std.bytes.Reader, Info) {
+    let r = std.bytes.Reader.new(buf)
+    let .Some(magic) = r.u32_le() else { return (r, empty_info(.NeedMoreBytes)) }
+    if magic != MAGIC_LE {
+        return (r, empty_info(.BadMagic))
+    }
+    let .Some(ver) = r.u32_le() else { return (r, empty_info(.NeedMoreBytes)) }
+    if ver != 2 && ver != 3 {
+        let info = empty_info(.BadVersion)
+        info.version = ver
+        return (r, info)
+    }
+    let info = empty_info(.NeedMoreBytes)
+    info.version = ver
+    let .Some(n_tensors) = r.u64_le() else { return (r, info) }
+    info.tensor_count = n_tensors
+    let .Some(n_kv) = r.u64_le() else {
+        if n_tensors > MAX_TENSORS { info.status = .LimitExceeded }
+        return (r, info)
+    }
+    info.kv_count = n_kv
+    info.status = .Ok
+    if n_tensors > MAX_TENSORS || n_kv > MAX_KV {
+        info.status = .LimitExceeded
+        return (r, info)
+    }
+    let kv_status = if strict { inspect_kv_strict(buf, mut r, mut info) } else { inspect_kv(buf, mut r, mut info) }
+    if kv_status != .Ok {
+        info.status = kv_status
+    } else {
+        info.tensor_table_offset = r.pos()
+    }
+    (r, info)
+}
+
+/// Decodes and validates one GGUF tensor descriptor from `r` (caller ensures `is_pow2(alignment)`).
+/// Guarantees `tensor.offset + tensor.byte_len <= std.u64.MAX`.
+priv fn read_tensor_desc(mut r: std.bytes.Reader, alignment: u64) -> TensorOutcome {
+    let name_span = match read_str_checked(mut r, MAX_TENSOR_NAME_LEN) {
+        .Ok { span } => span,
+        .LimitExceeded => return .Err { status: .LimitExceeded },
+        .NeedMoreBytes => return .Err { status: .NeedMoreBytes },
+    }
+    if name_span.len == 0 {
+        return .Err { status: .BadTensor }
+    }
+    let .Some(ndims) = r.u32_le() else { return .Err { status: .NeedMoreBytes } }
+    if ndims == 0 || ndims > MAX_DIMS {
+        return .Err { status: .BadTensor }
+    }
+    let dims_bytes = ndims.to_u64() * 8
+    if r.remaining() < dims_bytes + 12 {
+        return .Err { status: .NeedMoreBytes }
+    }
+    let dims: [u64; 4] = [1, 1, 1, 1]
+    let prod: u64 = 1
+    for d in 0..ndims.to_u64() {
+        let .Some(ne) = r.u64_le() else { return .Err { status: .NeedMoreBytes } }
+        if ne == 0 || ne > MAX_TENSOR_ELEMS / prod {
+            return .Err { status: .BadTensor }
+        }
+        dims[d] = ne
+        prod = prod * ne
+    }
+    let .Some(ggml_ty) = r.u32_le() else { return .Err { status: .NeedMoreBytes } }
+    let .Some(layout) = block_layout(ggml_ty) else { return .Err { status: .BadTensor } }
+    if dims[0] % layout.elements != 0 {
+        return .Err { status: .BadTensor }
+    }
+    let .Some(toff) = r.u64_le() else { return .Err { status: .NeedMoreBytes } }
+    if (toff & (alignment - 1)) != 0 {
+        return .Err { status: .BadTensor }
+    }
+    // Each row contains whole blocks. Check both operations before forming byte_len / end.
+    let blocks = prod / layout.elements
+    if blocks > (std.u64.MAX - toff) / layout.bytes {
+        return .Err { status: .TruncatedFile }
+    }
+    let byte_len = blocks * layout.bytes
+    .Ok {
+        tensor: TensorInfo {
+            name: name_span,
+            n_dims: ndims,
+            elem_type: ggml_ty,
+            dims,
+            offset: toff,
+            byte_len,
+        },
+    }
+}
+
+priv fn finalize_data_section(header_end: u64, file_size: u64, max_tensor_end: u64, mut info: Info) {
+    info.header_end = header_end
+    let .Some(data_off) = align_up(header_end, info.alignment) else {
+        info.status = .LimitExceeded
+        return
+    }
+    info.data_offset = data_off
+    if max_tensor_end > std.u64.MAX - data_off || (file_size > 0 && (data_off > file_size || max_tensor_end > file_size - data_off)) {
+        info.status = .TruncatedFile
+    }
+}
+
+priv fn cmp_span_entry(buf: [u8], a: SpanEntry, b: SpanEntry) -> Ordering {
+    if a.span.len < b.span.len { return .Less }
+    if a.span.len > b.span.len { return .Greater }
+    let ord = std.bytes.cmp(
+        buf[a.span.offset..a.span.offset + a.span.len],
+        buf[b.span.offset..b.span.offset + b.span.len],
+    )
+    if ord != .Equal { return ord }
+    if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+}
+
+/// Returns the smallest duplicate entry index among `entries`, or `None` if all spans are unique.
+/// Sorts in `O(n log n)` worst-case time using byte spans (immune to hash-collision DoS).
+priv fn first_duplicate_span(buf: [u8], mut entries: Vec<SpanEntry>) -> Option<u32> {
+    if entries.len() < 2 {
+        return .None
+    }
+    std.slice.sort_by(mut entries.view_of_mut(), |a, b| cmp_span_entry(buf, a, b))
+    let best: Option<u32> = .None
+    for i in 1..entries.len() {
+        let prev = entries[i - 1]
+        let cur = entries[i]
+        if prev.span.len == cur.span.len
+            && std.bytes.eq(
+                buf[prev.span.offset..prev.span.offset + prev.span.len],
+                buf[cur.span.offset..cur.span.offset + cur.span.len],
+            )
+        {
+            let earlier = match best {
+                .None => true,
+                .Some(b) => cur.index < b,
+            }
+            if earlier {
+                best = .Some(cur.index)
+            }
+        }
+    }
+    best
+}
+
+priv fn finish_strict_kv(buf: [u8], mut keys: Vec<SpanEntry>, mut info: Info, fallback: Status) -> Status {
+    if first_duplicate_span(buf, mut keys) is .Some(dup_idx) {
+        info.kv_parsed = dup_idx.to_u64()
+        return .BadType
+    }
+    fallback
+}
+
+priv fn apply_strict_dup_or(buf: [u8], mut names: Vec<SpanEntry>, mut info: Info, fallback: Status) {
+    if first_duplicate_span(buf, mut names) is .Some(dup_idx) {
+        info.tensors_checked = dup_idx
+        info.status = .BadTensor
+        return
+    }
+    info.status = fallback
+}
+
+/// Validates a GGUF v2/v3 buffer (full file or leading header prefix) with zero heap allocations.
+///
+/// Pass `file_size = 0` when inspecting an in-memory header without a known on-disk total size.
+/// Returns `Status.Ok` when the header, KV table, and full tensor table are verified,
+/// `Status.NeedMoreBytes` when the prefix is valid so far (`version`, `tensor_count`, `kv_count`,
+/// `kv_parsed`, `tensor_table_offset` once KV parsing completes, `tensors_checked`, and any
+/// already-read `general.*` fields remain populated), or a specific error `Status` on malformed input.
+pub fn inspect(buf: [u8], file_size: u64) -> Info {
+    let (r, info) = inspect_header_and_kv(buf, false)
+    if info.status != .Ok {
+        return info
+    }
+    let max_tensor_end: u64 = 0
+    for ti in 0..info.tensor_count {
+        match read_tensor_desc(mut r, info.alignment) {
+            .Ok { tensor } => {
+                let end = tensor.offset + tensor.byte_len
+                if end > max_tensor_end {
+                    max_tensor_end = end
+                }
+            },
+            .Err { status } => {
+                info.status = status
+                return info
+            },
+        }
+        info.tensors_checked = (ti + 1).to_u32()
+    }
+    finalize_data_section(r.pos(), file_size, max_tensor_end, mut info)
+    info
+}
+
+/// Stricter variant of [[inspect]] matching `ggml`'s `gguf.cpp` header and layout rules.
+///
+/// In addition to every check in [[inspect]], rejects:
+/// - empty KV keys, KV keys containing a NUL byte, and duplicate KV keys (byte-exact) with `Status.BadType`,
+/// - nested KV arrays (including empty arrays whose element type is `Array`) with `Status.LimitExceeded`,
+/// - tensor names longer than [[STRICT_MAX_TENSOR_NAME_LEN]] (63 bytes, `GGML_MAX_NAME - 1`) or containing a NUL byte with `Status.BadTensor`,
+/// - duplicate tensor names (byte-exact) with `Status.BadTensor`,
+/// - non-contiguous, leading-gap, out-of-order, or overlapping tensor offsets (each tensor must start at
+///   `align_up(prev_end, alignment)`, beginning at `0`) with `Status.BadTensor`,
+/// - missing trailing alignment padding after the final tensor (or `u64` overflow when padding it) with `Status.TruncatedFile`.
+///
+/// Unlike [[inspect]], allocates temporary span `Vec`s (plus `std.slice.sort_by` scratch for large counts)
+/// proportional to parsed KV entries and tensor descriptors (nothing when counts are `0` or before the
+/// first entry is parsed) to detect duplicates in `O(n log n)` worst-case time without string copies.
+/// Duplicate checks run on early exits too so `kv_parsed` / `tensors_checked` reflect the earliest duplicate.
+pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
+    let (r, info) = inspect_header_and_kv(buf, true)
+    if info.status != .Ok {
+        return info
+    }
+    let names: Vec<SpanEntry> = []
+    let expected_offset: u64 = 0
+    let expected_overflow = false
+    for ti in 0..info.tensor_count {
+        let tensor = match read_tensor_desc(mut r, info.alignment) {
+            .Ok { tensor } => tensor,
+            .Err { status } => {
+                apply_strict_dup_or(buf, mut names, mut info, status)
+                return info
+            },
+        }
+        let name_span = tensor.name
+        let toff = tensor.offset
+        let end = toff + tensor.byte_len
+        if name_span.len > STRICT_MAX_TENSOR_NAME_LEN || span_has_nul(buf, name_span) {
+            apply_strict_dup_or(buf, mut names, mut info, .BadTensor)
+            return info
+        }
+        names.push(SpanEntry { span: name_span, index: ti.to_u32() })
+        if expected_overflow {
+            apply_strict_dup_or(buf, mut names, mut info, .TruncatedFile)
+            return info
+        }
+        if toff != expected_offset {
+            apply_strict_dup_or(buf, mut names, mut info, .BadTensor)
+            return info
+        }
+        match align_up(end, info.alignment) {
+            .Some(next_off) => expected_offset = next_off,
+            .None => expected_overflow = true,
+        }
+        info.tensors_checked = (ti + 1).to_u32()
+    }
+    if first_duplicate_span(buf, mut names) is .Some(dup_idx) {
+        info.tensors_checked = dup_idx
+        info.status = .BadTensor
+        return info
+    }
+    if expected_overflow {
+        info.header_end = r.pos()
+        info.status = .TruncatedFile
+        return info
+    }
+    finalize_data_section(r.pos(), file_size, expected_offset, mut info)
+    info
+}
+
+/// Creates a [[TensorIter]] positioned at `info.tensor_table_offset`.
+///
+/// Returns an empty iterator if `info.status != Status.Ok` or `info` carries an invalid
+/// alignment, tensor count, or tensor-table offset.
+pub fn TensorIter.new(info: Info) -> TensorIter {
+    if !info.is_ok()
+        || info.tensor_table_offset < HEADER_SIZE
+        || info.tensor_table_offset > info.header_end
+        || info.tensor_count > MAX_TENSORS
+        || !is_pow2(info.alignment)
+        || info.alignment > MAX_ALIGNMENT
+    {
+        return TensorIter { pos: 0, remaining: 0, alignment: DEFAULT_ALIGNMENT }
+    }
+    TensorIter { pos: info.tensor_table_offset, remaining: info.tensor_count, alignment: info.alignment }
+}
+
+/// Returns how many tensor descriptors remain unread (drops to `0` on exhaustion or error).
+pub fn TensorIter.remaining(it: TensorIter) -> u64 {
+    it.remaining
+}
+
+/// Decodes and returns the next tensor descriptor from `buf`, advancing `it`.
+///
+/// Returns `None` and fuses `it` to empty when exhausted or if `buf` is truncated or contains a
+/// malformed descriptor at the current offset.
+pub fn TensorIter.next(mut it: TensorIter, buf: [u8]) -> Option<TensorInfo> {
+    if it.remaining == 0 {
+        return .None
+    }
+    let .Some(r) = reader_at(buf, it.pos) else {
+        it.remaining = 0
+        return .None
+    }
+    match read_tensor_desc(mut r, it.alignment) {
+        .Ok { tensor } => {
+            it.pos = r.pos()
+            it.remaining = it.remaining - 1
+            .Some(tensor)
+        },
+        .Err { .. } => {
+            it.remaining = 0
+            .None
+        },
+    }
+}
+
+/// Locates the first tensor descriptor whose exact name bytes equal `name` without allocating.
+///
+/// Returns `None` if `info.status != Status.Ok`, no tensor matches, or a truncated/malformed
+/// descriptor is encountered before a match.
+pub fn find_tensor_bytes(buf: [u8], info: Info, name: [u8]) -> Option<TensorInfo> {
+    if name.len() == 0 || name.len() > MAX_TENSOR_NAME_LEN {
+        return .None
+    }
+    let it = TensorIter.new(info)
+    while it.next(buf) is .Some(tensor) {
+        if span_eq_bytes(buf, tensor.name, name) {
+            return .Some(tensor)
+        }
+    }
+    .None
+}
+
+/// Locates the first tensor descriptor whose exact UTF-8 name equals `name` without allocating.
+pub fn find_tensor(buf: [u8], info: Info, name: str) -> Option<TensorInfo> {
+    find_tensor_bytes(buf, info, name)
+}
+
+/// Returns the absolute byte [[Span]] of tensor `t`'s raw payload inside the GGUF file buffer,
+/// or `None` if `info.status != Status.Ok` or `info.data_offset + t.offset + t.byte_len`
+/// overflows `u64`.
+///
+/// Pass the returned `Span` to [[Span.slice]] to bounds-check against a concrete `[u8]` slice.
+pub fn tensor_data_span(info: Info, t: TensorInfo) -> Option<Span> {
+    if !info.is_ok() || t.offset > std.u64.MAX - info.data_offset {
+        return .None
+    }
+    let start = info.data_offset + t.offset
+    if t.byte_len > std.u64.MAX - start {
+        return .None
+    }
+    .Some(Span { offset: start, len: t.byte_len })
+}

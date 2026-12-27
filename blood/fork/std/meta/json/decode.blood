@@ -1,0 +1,548 @@
+/// Object scanning loop, field presence/absence lowering, and record/variant builders.
+namespace std;
+
+/// Reads an object (`{`, keys and values, `}`), saving each known key's value position in its
+/// `j_p<i>` and skipping the rest: `}` ends, `,` goes on after the first member, a key
+/// starts the first. A second key mapping to a slot already saved is refused.
+priv fn json_scan(mut b: std.meta.Builder, cx: JsonCx, slots: std.Vec<JsonSlot>, base_depth: u64, deny_unknown: bool) -> std.meta.Expr {
+    json_scan_with(mut b, cx, slots, base_depth, deny_unknown, "")
+}
+
+/// Like [[json_scan]], additionally treating `skip_key` (when non-empty) as an accepted member
+/// whose value is skipped without storing a slot (used for the internal `tag` key).
+priv fn json_scan_with(mut b: std.meta.Builder, cx: JsonCx, slots: std.Vec<JsonSlot>, base_depth: u64, deny_unknown: bool, skip_key: str) -> std.meta.Expr {
+    json_scan_members(mut b, cx, slots, base_depth, .Save, deny_unknown, skip_key)
+}
+
+/// Refuses combining `deny_unknown_fields` with `flatten` on a struct or enum variant.
+priv fn json_refuse_deny_flatten(plan: JsonPlan, owner: str, deny_unknown: bool) fails { std.meta.Refused } {
+    if deny_unknown && plan.has_flatten {
+        fail std.meta.Refused {
+            field: owner.clone(),
+            reason: "deny_unknown_fields cannot be combined with flatten",
+        }
+    }
+}
+
+/// Refuses any participating variant field whose wire name (after `rename_all` / `rename`,
+/// including fields inlined via `flatten`) or `alias` equals the enclosing enum's `tag` key.
+priv fn json_check_tag_collision(slots: std.Vec<JsonSlot>, tag: str) fails { std.meta.Refused } {
+    for ws in slots {
+        if ws.slot is std.Option.Some { .. } {
+            if ws.policy.name == tag {
+                fail std.meta.Refused {
+                    field: ws.field.name.clone(),
+                    reason: "field wire name `${ws.policy.name}` collides with enum tag `${tag}`",
+                }
+            }
+            if ws.policy.alias.len() > 0 && ws.policy.alias == tag {
+                fail std.meta.Refused {
+                    field: ws.field.name.clone(),
+                    reason: "field alias `${ws.policy.alias}` collides with enum tag `${tag}`",
+                }
+            }
+        }
+    }
+}
+
+/// Scans an internally-tagged enum's enclosing JSON object once to locate its `tag` member.
+/// Rejects non-objects, missing or duplicate `tag` keys, non-string `tag` values, and malformed
+/// members (including depth overflow). Nested values are skipped whole so inner keys named `tag`
+/// do not affect the outer variant selection. Binds `j_tag_at` and `j_name`.
+priv fn json_scan_tag(mut b: std.meta.Builder, cx: JsonCx, tag: str, mut steps: std.Vec<std.meta.Step>) {
+    let (u, opt) = (cx.u64_ty, cx.opt)
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let start0: std.meta.Expr = std.meta.local(mut b, "j_start")
+    let opt_str_ty: std.meta.Ty = json_opt_ty(mut b, opt, cx.str_ty)
+    steps.push(std.meta.Step.Let { name: "j_tag", ty: opt_str_ty, value: json_field_none(mut b, cx) })
+    steps.push(std.meta.Step.Let { name: "j_tag_at", ty: u, value: start0 })
+    let (j_tag, j_tag_at) = (std.meta.local(mut b, "j_tag"), std.meta.local(mut b, "j_tag_at"))
+    let ks = std.meta.local(mut b, "j_ks")
+    let tag_table = std.text.with_capacity(tag.len() + 4)
+    json_derive_table_push(mut tag_table, 0u64, tag)
+    let dup_fail = json_fail(mut b, cx, ks, .Some(tag.clone()), "a unique field", "Str")
+    let tag_lit = std.meta.str_lit(mut b, tag)
+    let raw_val = json_read(mut b, cx)
+    let read_val = json_in_named_field(mut b, tag_lit, raw_val)
+    let skip = json_skip(mut b, cx, 1u64)
+    let (vs, tv) = (std.meta.local(mut b, "j_vs"), std.meta.local(mut b, "j_tv"))
+    let assign_tag = quote { $j_tag = $opt.Some { value: $tv }; $j_tag_at = $vs }
+    let with_tv = std.meta.let_expr(mut b, "j_tv", cx.str_ty, read_val, assign_tag)
+    let vs_val = quote { $(cx.skip)($bytes, $at) }
+    let with_vs = std.meta.let_expr(mut b, "j_vs", u, vs_val, with_tv)
+    let on_match = quote { if $j_tag is $opt.None { $with_vs } else { $dup_fail } }
+    steps.push(.Do {
+        expr: json_scan_loop(mut b, cx, tag_table, on_match, skip, 1u64),
+    })
+    let miss_fail: std.meta.Expr = json_fail(mut b, cx, start0, std.Option.Some(tag.clone()), "str", "Missing")
+    let extract: std.meta.Expr = quote {
+        match move $j_tag {
+            $opt.Some { value: v } => v,
+            _ => $miss_fail,
+        }
+    }
+    steps.push(std.meta.Step.Let { name: "j_name", ty: cx.str_ty, value: extract })
+}
+
+/// Check an opening brace against the parser's limit and report its exact offset.
+priv fn json_check_object_depth(
+    mut b: std.meta.Builder,
+    at: std.meta.Expr,
+    depth: std.meta.Expr,
+) -> std.meta.Expr {
+    let limit = std.json.MAX_DEPTH
+    quote { if $depth >= $limit { fail json_bad_depth($at, true) } }
+}
+
+@derive(Copy)
+priv enum JsonEofCursor { Keep, Advance }
+
+/// Loops over remaining members of an already-opened JSON object, binding `j_ks` (key
+/// opening-quote offset) for both branches and `j_hit` (the matched slot) for `on_match`.
+priv fn json_field_loop(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    key_table: std.meta.Expr,
+    first_init: std.meta.Expr,
+    eof_cursor: JsonEofCursor,
+    on_match: std.meta.Expr,
+    on_unknown: std.meta.Expr,
+) -> std.meta.Expr {
+    let (u, opt) = (cx.u64_ty, cx.opt)
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let first = std.meta.local(mut b, "j_first")
+    let ks = std.meta.local(mut b, "j_ks")
+    let next_call = match eof_cursor {
+        .Keep => quote { json_derive_next_field($bytes, mut $at, $first, $key_table, mut $ks)? },
+        .Advance => quote {
+            json_derive_scan_next_field($bytes, mut $at, $first, $key_table, mut $ks)?
+        },
+    }
+    let next_hit = quote {
+        match $next_call {
+            $opt.None => break,
+            $opt.Some { value: entry } => {
+                $first = false
+                match entry {
+                    $opt.Some { value: v } => v,
+                    $opt.None => {
+                        $on_unknown
+                        continue
+                    },
+                }
+            },
+        }
+    }
+    let step = std.meta.let_expr(mut b, "j_hit", u, next_hit, on_match)
+    let walk = quote { loop { $step } }
+    let zero = quote { 0u64 }
+    let with_ks = std.meta.let_expr(mut b, "j_ks", u, zero, walk)
+    std.meta.let_expr(mut b, "j_first", cx.bool_ty, first_init, with_ks)
+}
+
+/// Opens a JSON object (checking `depth + 1` for wrapped `base_depth == 2` enum payloads, else
+/// `depth`) and walks its members with [[json_field_loop]], advancing `at` on delimiter EOF.
+priv fn json_scan_loop(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    key_table: str,
+    on_match: std.meta.Expr,
+    on_unknown: std.meta.Expr,
+    base_depth: u64,
+) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let open_depth = if base_depth == 2u64 {
+        json_depth_expr(mut b, 1u64)
+    } else {
+        std.meta.param(mut b, 2)
+    }
+    let name = cx.name.clone()
+    let tbl = std.meta.str_lit(mut b, key_table)
+    let first_init = quote { true }
+    let scan = json_field_loop(mut b, cx, tbl, first_init, .Advance, on_match, on_unknown)
+    quote {
+        json_derive_open_object($bytes, mut $at, $open_depth, $name)?
+        $scan
+    }
+}
+
+@derive(Copy)
+priv enum JsonAbsentMode { Required { fail_expr: std.meta.Expr }, DirectOrAbsent, AbsentOnly }
+
+/// Emits the absent/default expression for `presence` under `mode`.
+priv fn json_presence_expr(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, field: std.meta.Field, presence: JsonPresence, mode: JsonAbsentMode) -> std.meta.Expr fails { std.meta.Refused } {
+    match presence {
+        JsonPresence.DefaultTrait => {
+            let dtr: std.meta.Def = std.meta.declared_use(s, "std.Default")?
+            quote { $dtr.default() }
+        },
+        JsonPresence.Literal { value: lit } => std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: lit.clone() }),
+        JsonPresence.Required => if mode is .Required { fail_expr } { fail_expr } else { json_absent(mut b, cx) },
+        JsonPresence.Absent => {
+            if !(mode is .AbsentOnly) {
+                if json_direct_absent(mut b, s, cx, field) is std.Option.Some { value } { return value }
+            }
+            let absent: std.meta.Expr = json_absent(mut b, cx)
+            if mode is .Required { fail_expr } { quote { try { $absent } catch { _ => $fail_expr } } } else { absent }
+        },
+        // A computed default is left out of the built struct, never read through this answer.
+        JsonPresence.Computed => json_absent(mut b, cx),
+    }
+}
+
+priv fn json_expected_type_name(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    field: std.meta.Field,
+) -> str {
+    match field.refined {
+        .Some(r) => std.meta.refined_what(r),
+        .None => json_b_type_name(s, b, field.ty),
+    }
+}
+
+/// The value a missing key decodes to: the field's own declaration is the whole
+/// truth. A declared literal is that literal, not the type's zero; a Pack-derived `= []`
+/// names the type's own empty, so the absent value is it; a member marked `omit_empty` has
+/// its writer leave the key out when it holds nothing, so its reader takes the absent value
+/// back; `@std.Json(default: true)` asks the type's `std.Default`; an `Option` member's
+/// absent is `None`, the type's contract. A field with none of these is required:
+/// `fail Bad { at: j_start, field, expected: T, found: Missing }`, naming the wire key it
+/// would have been written as. A refined field has no `absent` to try: the base's would break
+/// the rule, so a missing key fails naming the rule the value would have to keep.
+priv fn json_missing(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, field: std.meta.Field, policy: JsonFieldPolicy) -> std.meta.Expr fails { std.meta.Refused } {
+    let at0: std.meta.Expr = std.meta.local(mut b, "j_start")
+    let tname = json_expected_type_name(s, b, field)
+    let fail_expr: std.meta.Expr = json_fail(mut b, cx, at0, std.Option.Some(policy.name.clone()), tname, "Missing")
+    json_presence_expr(mut b, s, cx, field, policy.presence, JsonAbsentMode.Required { fail_expr })?
+}
+
+/// Seek only when the scanner saved an offset. The two branches may yield a
+/// field value, or perform an override on a struct built with its own defaults.
+priv fn json_saved_or(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    slot: u64,
+    present: std.meta.Expr,
+    missing: std.meta.Expr,
+) -> std.meta.Expr {
+    let saved = std.meta.local(mut b, std.meta.numbered("j_p", slot))
+    let at = std.meta.param(mut b, 1)
+    let opt = cx.opt
+    quote {
+        match $saved {
+            $opt.Some { value: offset } => { $at = offset; $present },
+            _ => $missing,
+        }
+    }
+}
+
+/// Read a value at the current offset; an error not yet in a field gets this one.
+/// A refined field reads its base, keeps the rule, and builds the refined value.
+priv fn json_present(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, field: std.meta.Field, policy: JsonFieldPolicy, slot: u64, depth_add: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let read = json_read_member(mut b, cx, policy, depth_add)
+    match field.refined {
+        std.Option.Some { value: r } => {
+            let fname_lit: std.meta.Expr = std.meta.str_lit(mut b, policy.name)
+            let fexpr: std.meta.Expr = json_field_some(mut b, cx, fname_lit)
+            json_present_refined(mut b, cx, field, r, slot, read, fexpr)?
+        },
+        std.Option.None {} => read,
+    }
+}
+
+/// `let j_r<slot>: base = from_json?; if !T__rule(j_r<slot>) { <seek back to the saved
+/// position, skip the post-colon whitespace, lex one token> fail Bad { at: the value's
+/// position, field, expected: the rule, found: the token there> } else T(j_r<slot>)`. The
+/// base's impl reads the value, the predicate the loader derived from the rule checks it, and
+/// a value that breaks the rule fails naming the rule in `expected`, with `at` at the value
+/// itself — `std.json.skip_ws` from where the scan saved the position after the colon — and
+/// the token that starts it in `found`. The read, the check and the construction are
+/// `std.meta.refine_guard`'s; only the fail is this trait's.
+priv fn json_present_refined(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    field: std.meta.Field,
+    r: std.meta.Refined,
+    slot: u64,
+    read: std.meta.Expr,
+    fexpr: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let refined_def: std.meta.Def = if json_b_ty_node(b, field.ty) is std.meta.TyNode.Named { def, args: _ } {
+        def
+    } else {
+        fail std.meta.Refused { field: field.name.clone(), reason: "a refined field's type must be a named type" }
+    }
+    let (u, tt, bad, skip, lex) = (cx.u64_ty, cx.token_ty, cx.bad, cx.skip, cx.lex)
+    let bytes: std.meta.Expr = std.meta.param(mut b, 0)
+    let at: std.meta.Expr = std.meta.param(mut b, 1)
+    let saved = std.meta.local(mut b, "j_ref_start")
+    let what: str = std.meta.refined_what(r)
+    let broken: std.meta.Expr = quote {
+        $at = $saved;
+        let value_at: $(u) = $(skip)($bytes, $saved);
+        let found: $(tt) = $(lex)($bytes, mut $at);
+        fail $bad { at: value_at, field: $fexpr, expected: $what, found: found }
+    }
+    let checked = std.meta.refine_guard(mut b, std.meta.numbered("j_r", slot), refined_def, r, read, broken)
+    std.meta.let_expr(mut b, "j_ref_start", u, at, checked)
+}
+
+/// Attaches `here` (an `Option<str>` expression) when `value` fails without an inner field name.
+priv fn json_in_field(
+    mut b: std.meta.Builder,
+    here: std.meta.Expr,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    quote {
+        try { $value } catch {
+            e => fail json_derive_bad_with_field(move e, $here),
+        }
+    }
+}
+
+/// Attaches `here` (a `str` expression) when `value` fails without an inner field name.
+priv fn json_in_named_field(
+    mut b: std.meta.Builder,
+    here: std.meta.Expr,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    quote {
+        try { $value } catch {
+            e => fail json_derive_bad_in_field(move e, $here),
+        }
+    }
+}
+
+/// A field's value from its saved position, its `absent` value when the key wasn't there.
+/// An error names the innermost field it happened in.
+priv fn json_field(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, field: std.meta.Field, policy: JsonFieldPolicy, slot: u64, depth_add: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let missing: std.meta.Expr = json_missing(mut b, s, cx, field, policy)?
+    let present: std.meta.Expr = json_present(mut b, s, cx, field, policy, slot, depth_add)?
+    json_saved_or(mut b, cx, slot, present, missing)
+}
+
+/// Whether `f` is the record's own type, read from `b`'s arena — the arena the plan was built
+/// in, where [[std.meta.target_field]] asks the schema's, which a flattened generic instance's
+/// member can sit past. A flattened member is never the target: a cycle is refused first.
+priv fn json_b_target_field(s: std.meta.Schema, b: std.meta.Builder, f: std.meta.Field) -> bool {
+    match json_b_ty_node(b, f.ty) {
+        std.meta.TyNode.Named { def, args } => {
+            if def.id != s.target.id { return false }
+            for i in 0..args.len() {
+                match json_b_ty_node(b, args[i]) {
+                    std.meta.TyNode.Param { index } => if index.to_u64() != i { return false },
+                    _ => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// A plan node's field name: the member it writes or builds.
+priv fn json_node_name(node: JsonPlanNode) -> str {
+    match node {
+        JsonPlanNode.Leaf { field_name, .. } => field_name.clone(),
+        JsonPlanNode.Flat { field_name, .. } => field_name.clone(),
+    }
+}
+
+/// Whether a plan node's field declares a non-literal default: its key may be absent, and the
+/// reader leaves the member out of the literal it builds, so the language's own initializer
+/// supplies it. A recursive `Self` field never takes one (the read needs the child present).
+priv fn json_node_computed(s: std.meta.Schema, b: std.meta.Builder, slots: std.Vec<JsonSlot>, node: JsonPlanNode) -> bool {
+    match node {
+        JsonPlanNode.Leaf { slot_idx, .. } => match slots[slot_idx].slot {
+            std.Option.Some { .. } => (slots[slot_idx].policy.presence is JsonPresence.Computed) && !json_b_target_field(s, b, slots[slot_idx].field),
+            std.Option.None => false,
+        },
+        JsonPlanNode.Flat { .. } => false,
+    }
+}
+
+/// Leave computed defaults out of the initial literal so Blood evaluates them.
+priv fn json_record_parts(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    slots: std.Vec<JsonSlot>,
+    nodes: std.Vec<JsonPlanNode>,
+    depth_add: u64,
+) -> (Vec<std.meta.FieldInit>, Vec<u64>) fails { std.meta.Refused } {
+    let inits: std.Vec<std.meta.FieldInit> = []
+    let deferred: std.Vec<u64> = []
+    for node in nodes {
+        if json_node_computed(s, b, slots, node) {
+            match node {
+                JsonPlanNode.Leaf { slot_idx, .. } => deferred.push(slot_idx),
+                JsonPlanNode.Flat { .. } => (),
+            }
+        } else {
+            let value: std.meta.Expr = json_build_node(mut b, s, cx, slots, node, depth_add)?
+            inits.push(std.meta.FieldInit { name: json_node_name(node), value })
+        }
+    }
+    (inits, deferred)
+}
+
+/// A plan node's value from the saved positions: a leaf's bound `j_f<slot>` (`()` for a
+/// member the text never writes), or a flattened struct built from its own members in turn.
+priv fn json_build_node(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    slots: std.Vec<JsonSlot>,
+    node: JsonPlanNode,
+    depth_add: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match node {
+        JsonPlanNode.Leaf { slot_idx, .. } => match slots[slot_idx].slot {
+            std.Option.Some { .. } => std.meta.local(mut b, std.meta.numbered("j_f", slot_idx)),
+            std.Option.None => quote { () },
+        },
+        JsonPlanNode.Flat { struct_def, ty, children, .. } => json_build_record(mut b, s, cx, struct_def, "", std.Option.Some { value: ty }, slots, children, depth_add)?,
+    }
+}
+
+/// Tuple variants number their fields from zero. Unit variants have no fields.
+priv fn json_enum_init(mut b: std.meta.Builder, target: std.meta.Def, variant: str, move inits: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    if inits.len() != 0 && inits[0].name == "0" {
+        std.meta.positional_variant(mut b, target, variant, inits)
+    } else {
+        quote { $target.$variant { ..$inits } }
+    }
+}
+
+/// Build a record from saved positions. Computed defaults come from the language's
+/// own initializer. A struct can take overrides in place; a variant needs a move match.
+priv fn json_build_record(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    target: std.meta.Def,
+    variant: str,
+    rec_ty: std.Option<std.meta.Ty>,
+    slots: std.Vec<JsonSlot>,
+    nodes: std.Vec<JsonPlanNode>,
+    depth_add: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let (inits, deferred): (std.Vec<std.meta.FieldInit>, std.Vec<u64>) = json_record_parts(mut b, s, cx, slots, nodes, depth_add)?
+    if deferred.len() == 0 {
+        return if variant == "" { quote { $target { ..$inits } } } else { json_enum_init(mut b, target, variant, move inits) }
+    }
+    if variant != "" {
+        return json_variant_defaults(mut b, s, cx, variant, slots, move inits, deferred, depth_add)?
+    }
+    let built: std.meta.Expr = quote { $target { ..$inits } }
+    let ty: std.meta.Ty = match rec_ty {
+        std.Option.Some { value } => value,
+        std.Option.None => std.meta.push_ty(mut b, std.meta.TyNode.SelfType),
+    }
+    let vname: str = std.meta.numbered("j_vb", target.id)
+    let v: std.meta.Expr = std.meta.local(mut b, vname)
+    let steps: std.Vec<std.meta.Step> = std.Vec.new()
+    steps.push(std.meta.Step.Let { name: vname.clone(), ty, value: built })
+    for si in deferred {
+        let ws: JsonSlot = slots[si]
+        let read = json_present(mut b, s, cx, ws.field, ws.policy, si, depth_add)?
+        let assign = quote { $v.$(ws.field.name) = $read }
+        let missing = quote { () }
+        let expr = json_saved_or(mut b, cx, si, assign, missing)
+        steps.push(std.meta.Step.Do { expr })
+    }
+    // A present member's read seeks back to its own value, so put the cursor back where the
+    // record's scan left it: the reader after this one starts there.
+    steps.push(std.meta.Step.Do { expr: json_seek(mut b, "j_end") })
+    std.meta.seq(mut b, steps, v)
+}
+
+/// The schema marks a computed initializer without exposing its expression. Let
+/// Blood supply all those defaults in one literal, then move its fields out.
+/// Each override selects one value; no branch contains the rest of the record.
+priv fn json_variant_defaults(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    variant: str,
+    slots: Vec<JsonSlot>,
+    move base: Vec<std.meta.FieldInit>,
+    deferred: Vec<u64>,
+    depth_add: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let variants = s.variants()
+    let pat = for v in variants {
+        if v.name == variant {
+            break std.meta.variant_bind_pat(mut b, s.target, variant, "j_seed_", v.fields)
+        }
+    } else { fail std.meta.Refused { field: variant.clone(), reason: "unknown JSON variant" } }
+    let inits: Vec<std.meta.FieldInit> = []
+    for init in base {
+        let value = std.meta.local(mut b, "j_seed_".concat(init.name))
+        inits.push(std.meta.FieldInit { name: init.name.clone(), value })
+    }
+    let seed = json_enum_init(mut b, s.target, variant, move base)
+    let steps: Vec<std.meta.Step> = []
+    for slot in deferred {
+        let ws = slots[slot]
+        let fallback = std.meta.local(mut b, "j_seed_".concat(ws.field.name))
+        let read = json_present(mut b, s, cx, ws.field, ws.policy, slot, depth_add)?
+        let pick = json_saved_or(mut b, cx, slot, read, fallback)
+        let name = std.meta.numbered("j_f", slot)
+        steps.push(std.meta.Step.Let { name: name.clone(), ty: ws.field.ty, value: pick })
+        inits.push(std.meta.FieldInit { name: ws.field.name.clone(), value: std.meta.local(mut b, name) })
+    }
+    steps.push(std.meta.Step.Do { expr: json_seek(mut b, "j_end") })
+    let built = json_enum_init(mut b, s.target, variant, move inits)
+    let body = std.meta.seq(mut b, steps, built)
+    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, pat, body)]
+    if variants.len() > 1 {
+        let other = std.meta.wild_pat(mut b)
+        let bad = json_read_bad(mut b, cx)
+        arms.push(std.meta.arm(mut b, other, bad))
+    }
+    quote {
+        let initial: Self = $seed;
+        match move initial { ..$arms }
+    }
+}
+
+/// Builds the struct or variant from the saved positions, leaving `at` at `j_end`: every
+/// participating slot is read once, then the flatten tree assembles the members. A `flatten`
+/// member is built from its own members, which the enclosing scan saved.
+priv fn json_build(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    is_enum: bool,
+    variant: str,
+    plan: JsonPlan,
+    depth_add: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let kids: std.Vec<std.meta.ReadChild> = std.Vec.new()
+    let steps: std.Vec<std.meta.Step> = std.Vec.new()
+    for k: u64 in 0..plan.slots.len() {
+        let ws: JsonSlot = plan.slots[k]
+        if ws.slot is std.Option.Some { value: slot } {
+            let fname: str = std.meta.numbered("j_f", slot)
+            if json_b_target_field(s, b, ws.field) {
+                let at: std.meta.Expr = std.meta.local(mut b, "j_start")
+                let absent: std.meta.Expr = json_fail(mut b, cx, at, std.Option.Some(ws.policy.name.clone()), cx.name, "Missing")
+                kids.push(std.meta.ReadChild { name: fname.clone(), pos: std.meta.numbered("j_p", slot), label: ws.policy.name.clone(), absent })
+            } else if !(ws.policy.presence is JsonPresence.Computed) {
+                let read: std.meta.Expr = json_field(mut b, s, cx, ws.field, ws.policy, slot, depth_add)?
+                steps.push(std.meta.Step.Let { name: fname, ty: ws.field.ty, value: read })
+            }
+        }
+    }
+    steps.push(std.meta.Step.Do { expr: json_seek(mut b, "j_end") })
+    let built: std.meta.Expr = json_build_record(mut b, s, cx, s.target, if is_enum { variant } else { "" }, std.Option<std.meta.Ty>.None, plan.slots, plan.nodes, depth_add)?
+    let record: std.meta.Expr = std.meta.seq(mut b, steps, built)
+    if std.meta.recursive(s) { std.meta.read_build(s, mut b, kids, record)? } else { record }
+}
+
+priv fn json_read_bad(mut b: std.meta.Builder, cx: JsonCx) -> std.meta.Expr {
+    let at: std.meta.Expr = std.meta.param(mut b, 1)
+    json_fail(mut b, cx, at, std.Option.None, cx.name, "Missing")
+}

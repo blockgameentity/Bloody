@@ -1,0 +1,403 @@
+/// Unit tests for Windows Winsock2 loopback waker and accept socket-setup helpers.
+/// Target guards run on every platform; live socket and option checks execute on Windows.
+namespace std;
+
+priv fn win_wsa_test_get_opt(sock: u64, level: i32, name: i32) -> i32 {
+    if !(std.os.target() is .Windows) {
+        return -1i32
+    }
+    let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let len: std.os.SockLen = std.os.SockLen { len: 4u32 }
+    let rc: i32 = provide { WinNetSys } {
+        WinNetSys.getsockopt(sock, level, name, mut val, mut len)
+    }
+    if rc == std.sys.WIN_SOCKET_ERROR { -1i32 } else { std.os.SockValue.load_u32_le(val, 0u64).to_i32() }
+}
+
+test "win_wsa_waker_open_pair enforces target guard, TCP_NODELAY on both ends, and fail-closed helpers" {
+    if std.os.target() is .Windows {
+        let (rd, wr): (u64, u64) = std.rt.win_wsa_waker_open_pair()?
+        defer {
+            std.rt.win_wsa_close_socket(rd)
+            std.rt.win_wsa_close_socket(wr)
+        }
+        assert rd != std.sys.WIN_INVALID_SOCKET && rd != 0u64
+        assert wr != std.sys.WIN_INVALID_SOCKET && wr != 0u64
+        assert rd != wr
+        assert win_wsa_test_get_opt(rd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY) != 0i32
+        assert win_wsa_test_get_opt(wr, std.os.IPPROTO_TCP, std.os.TCP_NODELAY) != 0i32
+        std.rt.win_wsa_waker_send_byte(wr)
+        std.rt.win_wsa_waker_drain(rd)
+        assert win_wsa_clear_inherit(std.sys.WIN_INVALID_SOCKET) != 0i32
+        assert win_wsa_raw_set_opt(
+            std.sys.WIN_INVALID_SOCKET,
+            std.os.IPPROTO_TCP,
+            std.os.TCP_NODELAY,
+            1i32,
+        ) != 0i32
+    } else {
+        let open_err: i32 = try {
+            let _ = std.rt.win_wsa_waker_open_pair()?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert open_err == std.os.ENOSYS
+        assert win_wsa_clear_inherit(0u64) == std.os.ENOSYS
+        assert win_wsa_raw_set_opt(0u64, std.os.SOL_SOCKET, std.os.SO_EXCLUSIVEADDRUSE, 1i32)
+            == std.os.ENOSYS
+        assert win_wsa_raw_nonblock(0u64) == std.os.ENOSYS
+    }
+}
+
+/// Mode selector for [[accept_when_ready]].
+@derive(Copy)
+priv enum WinAcceptKind {
+    Blocking,
+    NonBlocking,
+}
+
+/// Accepts one queued connection on a non-blocking `listener`, waiting via `Poll` on `WouldBlock`.
+priv fn accept_when_ready(
+    listener: std.os.Fd,
+    kind: WinAcceptKind,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.rt.monotonic_ns() + 5_000_000_000
+    loop {
+        let got: Result<std.os.Fd, std.sys.IoError> = try {
+            let fd = match kind {
+                .Blocking => std.sys.Net.accept(listener)?,
+                .NonBlocking => std.sys.Net.accept_nonblocking(listener)?,
+            }
+            .Ok(move fd)
+        } catch {
+            err => .Err(err),
+        }
+        match move got {
+            .Ok(fd) => break fd,
+            .Err(err) => {
+                if !(err.kind is .WouldBlock) { fail err }
+                let now = std.rt.monotonic_ns()
+                if now >= deadline { fail err }
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+            },
+        }
+    }
+}
+
+/// Calls `std.os.recv` directly on an idle `fd` (bypassing `Net.Live` readiness slicing) and
+/// returns `(errno, elapsed_ns)` when it fails.
+priv fn raw_recv_error(
+    fd: std.os.Fd,
+) -> (i32, u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let scratch: [u8; 8] = [0; 8]
+    let start = std.rt.monotonic_ns()
+    let err: Option<i32> = try {
+        let _ = std.os.recv(fd, mut scratch)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    let elapsed = std.rt.monotonic_ns() - start
+    let .Some(code) = err else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    (code, elapsed)
+}
+
+/// Calls `Net.recv` once on an idle `fd` and returns `(kind, elapsed_ns)` when it fails.
+priv fn recv_error(
+    fd: std.os.Fd,
+) -> (std.sys.IoKind, u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let start = std.rt.monotonic_ns()
+    let err: Option<std.sys.IoKind> = try {
+        let _ = std.sys.Net.recv(fd, mut rx)?
+        .None
+    } catch {
+        e => .Some(e.kind),
+    }
+    let elapsed = std.rt.monotonic_ns() - start
+    let .Some(kind) = err else {
+        fail std.sys.io(.Invalid, "expected recv failure on idle peer")
+    }
+    if rx.len() != 0 {
+        fail std.sys.io(.Invalid, "expected empty buffer after failed recv")
+    }
+    (kind, elapsed)
+}
+
+/// Returns the `IoKind` of an idle `Net.accept` on `listener`, or `.None` if one succeeded.
+priv fn idle_accept_kind(
+    listener: std.os.Fd,
+) -> Option<std.sys.IoKind> needs { std.sys.Net } {
+    try {
+        let stray = std.sys.Net.accept(listener)?
+        std.sys.Net.close_quiet(move stray)
+        .None
+    } catch {
+        e => .Some(e.kind),
+    }
+}
+
+test "Net.Live.accept on a non-blocking Windows listener returns a blocking socket" {
+    if std.os.target() is .Windows {
+        provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+            let bind_addr = std.sys.SocketAddr.localhost(0)
+            let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let peer_addr = std.sys.SocketAddr.localhost(port)
+            let dial_timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5, nsec: 0 })
+
+            let c0 = std.sys.Net.connect(peer_addr, dial_timeout)?
+            defer std.sys.Net.close_quiet(move c0)
+            let s0 = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move s0)
+            assert (win_fd_get_flags(s0.borrow().raw_fd())? & std.os.WIN_FD_FLAG_NONBLOCK) == 0
+
+            std.sys.Net.set_nonblocking(listener, true)?
+            assert idle_accept_kind(listener) is .Some(.WouldBlock)
+
+            let c1 = std.sys.Net.connect(peer_addr, dial_timeout)?
+            defer std.sys.Net.close_quiet(move c1)
+            let s1 = accept_when_ready(listener, .Blocking)?
+            defer std.sys.Net.close_quiet(move s1)
+            let s1_raw = s1.borrow().raw_fd()
+            assert (win_fd_get_flags(s1_raw)? & std.os.WIN_FD_FLAG_NONBLOCK) == 0
+            assert std.os.get_option(s1, std.os.IPPROTO_TCP, std.os.TCP_NODELAY)? != 0
+            let (s1_sock, _) = std.rt.win_fd_resolve_socket(s1_raw)?
+            let hflags: u32 = 0
+            let got_info = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.get_handle_information(s1_sock, mut hflags)
+            }
+            assert got_info != 0
+            assert (hflags & WIN_HANDLE_FLAG_INHERIT) == 0
+
+            let lraw = listener.borrow().raw_fd()
+            assert (win_fd_get_flags(lraw)? & std.os.WIN_FD_FLAG_NONBLOCK) != 0
+            assert idle_accept_kind(listener) is .Some(.WouldBlock)
+
+            std.os.set_option(s1, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, 250)?
+            let (k1, elapsed1) = recv_error(s1)?
+            assert k1 is .TimedOut
+            assert elapsed1 >= 150_000_000
+
+            let c2 = std.sys.Net.connect(peer_addr, dial_timeout)?
+            defer std.sys.Net.close_quiet(move c2)
+            let s2 = accept_when_ready(listener, .NonBlocking)?
+            defer std.sys.Net.close_quiet(move s2)
+            assert (win_fd_get_flags(s2.borrow().raw_fd())? & std.os.WIN_FD_FLAG_NONBLOCK) != 0
+            std.os.set_option(s2, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, 250)?
+            let (k2, _) = recv_error(s2)?
+            assert k2 is .WouldBlock
+
+            let c3 = std.sys.Net.connect(peer_addr, dial_timeout)?
+            defer std.sys.Net.close_quiet(move c3)
+            let s3 = accept_when_ready(listener, .Blocking)?
+            defer std.sys.Net.close_quiet(move s3)
+            std.os.set_option(s3, std.os.SOL_SOCKET, NET_SO_RCVTIMEO, 250)?
+            let (e3, elapsed3) = raw_recv_error(s3)?
+            assert e3 == std.os.ETIMEDOUT
+            assert elapsed3 >= 150_000_000
+        }
+    } else {
+        let acc_err = try {
+            let fd = std.rt.win_net_accept(0)?
+            std.rt.wfd_close_raw(std.os.into_raw(move fd)) ?? ()
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert acc_err == std.os.ENOSYS
+        let acc_nb_err = try {
+            let fd = std.rt.win_net_accept_nonblocking(0)?
+            std.rt.wfd_close_raw(std.os.into_raw(move fd)) ?? ()
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert acc_nb_err == std.os.ENOSYS
+        let set_err = try {
+            std.rt.win_net_set_nonblocking(0, 0)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert set_err == std.os.ENOSYS
+    }
+}
+
+namespace std.rt
+
+test "win_send_wsa_to_errno maps WSAECONNABORTED to EPIPE without altering shared table" {
+    assert win_send_wsa_to_errno(10053) == std.os.EPIPE
+    assert std.sys.io_of(win_send_wsa_to_errno(10053), "").kind is .BrokenPipe
+    assert std.sys.wsa_err_to_errno(10053) == std.os.ECONNABORTED
+    assert win_send_wsa_to_errno(10054) == std.os.ECONNRESET
+    assert win_send_wsa_to_errno(10058) == std.os.EPIPE
+    assert win_send_wsa_to_errno(10101) == std.os.EPIPE
+    assert win_send_wsa_to_errno(10035) == std.os.EAGAIN
+    assert win_send_wsa_to_errno(10004) == std.os.EINTR
+    assert win_send_wsa_to_errno(995) == std.os.EINTR
+    assert win_send_wsa_to_errno(6) == std.os.EBADF
+    assert win_send_wsa_to_errno(-1) == std.os.EIO
+    assert win_send_wsa_to_errno(99999) == std.os.EIO
+    if !(std.os.target() is .Windows) {
+        let buf: [u8; 4] = [1; 4]
+        let code = try {
+            let _ = std.rt.win_net_send(0, buf[0..4])?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert code == std.os.ENOSYS
+    }
+}
+
+namespace std
+
+/// Selector for the Windows stream-send operation exercised by [[send_until_error]].
+@derive(Copy)
+priv enum WinSendOp {
+    Send,
+    SendFrom,
+    SendVectored2,
+    SendVectored2Sliced,
+}
+
+/// Calls `op` repeatedly with `payload` until the closed peer causes an `IoError`, failing
+/// `.TimedOut` once the bounded retry budget expires.
+priv fn send_until_error(
+    fd: std.os.Fd,
+    op: WinSendOp,
+    payload: [u8],
+) -> std.sys.IoKind needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    if op is .SendFrom {
+        tx.push_bytes(payload)
+    }
+    let mid = payload.len() / 2
+    for _ in 0..1000 {
+        let outcome: Option<std.sys.IoKind> = try {
+            match op {
+                .Send => std.sys.Net.send(fd, payload)?,
+                .SendFrom => { let _ = std.sys.Net.send_from(fd, tx, 0)? },
+                .SendVectored2 => {
+                    let _ = std.sys.Net.send_vectored2(fd, payload[0..mid], payload[mid..])?
+                },
+                .SendVectored2Sliced => {
+                    let _ = try {
+                        win_net_send_vectored2(
+                            fd.borrow().raw_fd(),
+                            payload[0..mid],
+                            payload[mid..],
+                            .Sliced { began_ns: std.rt.monotonic_ns() },
+                        )?
+                    } catch {
+                        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                    }
+                },
+            }
+            .None
+        } catch {
+            e => .Some(e.kind),
+        }
+        if outcome is .Some(kind) {
+            return kind
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.io(.TimedOut, "expected closed-peer send failure")
+}
+
+/// Waits until `fd` reports at least `want` readable bytes, failing `.TimedOut` on expiry.
+priv fn wait_readable(
+    fd: std.os.Fd,
+    want: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..1000 {
+        if std.sys.Net.readable(fd)? >= want {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.io(.TimedOut, "expected peer unread bytes before close")
+}
+
+/// Waits via `Poll` until `fd` signals readability, hangup, or error without consuming `SO_ERROR`.
+priv fn wait_socket_event(
+    fd: std.os.Fd,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.rt.monotonic_ns() + 5_000_000_000
+    loop {
+        events.clear()
+        let now = std.rt.monotonic_ns()
+        if now >= deadline {
+            fail std.sys.io(.TimedOut, "expected peer reset event on socket")
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        if events.len() > 0 {
+            return
+        }
+    }
+}
+
+test "Windows stream sends to a closed peer fail BrokenPipe while reset stays ECONNRESET" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 5, nsec: 0 })
+        let payload: [u8; 16] = [65; 16]
+        let ops: [WinSendOp; 4] = [.Send, .SendFrom, .SendVectored2, .SendVectored2Sliced]
+        let rx = std.bytes.Bytes.new()
+
+        for op in ops {
+            let client = std.sys.Net.connect(addr, timeout)?
+            defer std.sys.Net.close_quiet(move client)
+            let peer = std.sys.Net.accept(listener)?
+            std.sys.Net.close_quiet(move peer)
+            rx.clear()
+            assert std.sys.Net.recv(client, mut rx)? == 0
+            let kind = send_until_error(client, op, payload[0..16])?
+            assert kind is .BrokenPipe
+        }
+
+        // Own shutdown_write keeps mapping WSAESHUTDOWN to BrokenPipe.
+        let c_shut = std.sys.Net.connect(addr, timeout)?
+        defer std.sys.Net.close_quiet(move c_shut)
+        let s_shut = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s_shut)
+        std.sys.Net.shutdown_write(c_shut)?
+        let shut_kind = send_until_error(c_shut, .Send, payload[0..16])?
+        assert shut_kind is .BrokenPipe
+
+        // Closing a peer with unread bytes sends RST (WSAECONNRESET) and stays ECONNRESET.
+        let c_rst = std.sys.Net.connect(addr, timeout)?
+        defer std.sys.Net.close_quiet(move c_rst)
+        {
+            let s_rst = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move s_rst)
+            std.sys.Net.send(c_rst, payload[0..16])?
+            wait_readable(s_rst, 16)?
+        }
+        wait_socket_event(c_rst)?
+        let rst_kind = send_until_error(c_rst, .Send, payload[0..16])?
+        assert rst_kind is .Other { code } && code == std.os.ECONNRESET
+    }
+}

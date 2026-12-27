@@ -1,0 +1,1254 @@
+namespace blood.drive;
+
+@derive(std.Json)
+pub struct V2Report {
+    route: str
+    stage: str
+    packages: Vec<str>
+    bindings: str
+    peak_rss_bytes: u64
+    cold: bool
+    ok: bool
+    head: str
+    generation: u64
+    evaluated: str
+    roots: str
+    diagnostics: Vec<str>
+    causes: str
+    answers: str
+    defs: u64
+    records: u64
+    rechecked: u64
+    producers: u64
+    pages: u64
+    rebuilds: u64
+    seal_hit: bool
+    work: blood.query.WorkLedger = blood.query.WorkLedger {}
+}
+
+fn qv2_hex(h: blood_core.ContentDigest) -> str {
+    blood.Hash.hex(blood.Hash { a: h.a, b: h.b, c: h.c, d: h.d })
+}
+
+/// Render a load refusal for non-JSON formats, keeping the TTY document and compact receipt.
+priv fn qv2_render_non_json_refusal(fault: ImportFault, delta: blood.ingest.IngestDelta, fmt: blood.diag.RenderFormat, errors: blood.diag.ErrorLimit) -> blood.diag.Rendered {
+    let doc = qv2_build_import_doc(fault, delta, errors)
+    let compact_text: Option<str> = if fmt is .Tty { Option.Some(qv2_import_text(fault, delta, .Compact, errors)) } else { Option.None }
+    blood.diag.Rendered { text: qv2_import_text(fault, delta, fmt, errors), code: 1u8, doc, compact_text }
+}
+
+/// Binding can fail before there is a candidate snapshot. Keep the accepted
+/// pin and report the exact captured bytes and structured root faults.
+fn qv2_refusal(fault: ImportFault, pin: blood_core.PublishFence, capture: QueryCapture, request: blood.query.QueryRequest, fmt: blood.diag.RenderFormat, errors: blood.diag.ErrorLimit = blood.diag.ErrorLimit.Default) -> blood.diag.Rendered {
+    match fault {
+        .Query(qf) => return qv2_host_refused(HostRefusal { text: "import: ${qv2_query_fault_text(qf)}" }, fmt, 2u8)
+        .Malformed(msg) => return qv2_host_refused(HostRefusal { text: "import: $msg" }, fmt, 2u8)
+        _ => ()
+    }
+    if !(fmt is .Json) {
+        if fault is .Rejected(rows) && rows.len() > 1u64 {
+            let order = qv2_sort_rejected(rows, capture.delta)
+            let sorted: Vec<blood.ingest.LocatedFault> = Vec.with_capacity(rows.len())
+            for row in move order { sorted.push(rows[row.index].clone()) }
+            return qv2_render_non_json_refusal(.Rejected(move sorted), capture.delta, fmt, errors)
+        }
+        return qv2_render_non_json_refusal(fault, capture.delta, fmt, errors)
+    }
+    let messages: Vec<str> = []
+    let causes: Vec<Vec<u8>> = []
+    if fault is .Rejected(rows) {
+        let order = qv2_sort_rejected(rows, capture.delta)
+        for entry in move order {
+            let f = rows[entry.index]
+            causes.push(blood_core.packed(blood.drive_core.Fault.rejected(.Load, f.path, f.diags)))
+            messages.push(entry.sort.text)
+        }
+    } else if fault is .Duplicate(name) {
+        let label = blood.declared_join(name.ns, name.label)
+        let who = "${name.pkg}:$label"
+        let item = blood.drive_core.build_fault_word(.Load, who, "'$who' is claimed twice or against the wrong branch", blood.Code.DuplicateDefinition)
+        causes.push(blood_core.packed(item))
+        messages.push(blood.diag.render_fault(item, .Compact))
+    }
+    causes.sort()
+    let checkout: Vec<u8> = []
+    // A stat hit carries the digest and an empty text placeholder.
+    // Bind the same captured bytes on both sides of the replay.
+    for i in 0..capture.delta.ops.len() {
+        if capture.delta.ops[i] is .Upsert { unit } {
+            bind.Pack.pack(unit.path, mut checkout.items)
+            bind.Pack.pack(capture.digests[i], mut checkout.items)
+        }
+    }
+    let roots = blood_core.digest("b2.query.import.v2", checkout)
+    let refusals = blood_core.digest("b2.query.load-faults.v1", blood_core.packed(causes))
+    let answers = blood_core.digest("b2.query.refusals.v1", blood_core.packed((roots, refusals, pin)))
+    blood.diag.Rendered.json(V2Report {
+        route: "query-v2", cold: request.mode is .Cold, ok: false, stage: "load", packages: [], bindings: "",
+        head: qv2_hex(pin.head.root), generation: pin.generation.value, evaluated: qv2_hex(pin.head.root)
+        roots: qv2_hex(roots), diagnostics: messages, causes: qv2_hex(refusals), answers: qv2_hex(answers)
+        defs: 0, records: 0, rechecked: 0, producers: 0, pages: 0, rebuilds: 0, seal_hit: false
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0
+    }, 1u8)
+}
+
+/// Decode once per refused definition, then render each independent diagnosis.
+priv fn qv2_diagnostic_groups(issue: blood.query.QueryIssue) -> Option<Vec<blood.drive_core.Fault>> {
+    let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? return .None
+    .Some(blood.diag.diagnostic_groups(move fault))
+}
+
+/// Deterministic diagnostic ordering key: located diagnostics sort by `(path, line, col)`
+/// before unlocated diagnostics, breaking ties by compact rendered text.
+priv struct DiagSortKey {
+    priv rank: u8
+    priv path: str
+    priv line: u64
+    priv col: u64
+    priv text: str
+}
+
+priv fn qv2_diag_sort_key(move loc: Option<blood.diag.FaultLocation>, move text: str) -> DiagSortKey {
+    match move loc {
+        Option.Some(l) if l.path != "" => DiagSortKey { rank: 0u8, path: l.path, line: l.line, col: l.col, text }
+        Option.Some(l) if l.line > 0u64 => DiagSortKey { rank: 1u8, path: "", line: l.line, col: l.col, text }
+        _ => DiagSortKey { rank: 2u8, path: "", line: 0u64, col: 0u64, text }
+    }
+}
+
+priv fn qv2_cmp_diag_sort_key(a: DiagSortKey, b: DiagSortKey) -> std.Ordering {
+    if a.rank != b.rank { return a.rank.cmp(b.rank) }
+    let by_path = a.path.cmp(b.path)
+    if !(by_path is std.Ordering.Equal) { return by_path }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    if a.col != b.col { return a.col.cmp(b.col) }
+    a.text.cmp(b.text)
+}
+
+priv struct RejectedSortRow {
+    priv sort: DiagSortKey
+    priv index: u64
+}
+
+priv fn qv2_sort_rejected(rows: Vec<blood.ingest.LocatedFault>, delta: blood.ingest.IngestDelta) -> Vec<RejectedSortRow> {
+    let order: Vec<RejectedSortRow> = Vec.with_capacity(rows.len())
+    let index: u64 = 0u64
+    for f in rows {
+        let item = blood.drive_core.Fault.rejected(.Load, f.path, f.diags)
+        let ctx = load_context(delta, f.path)
+        let line = blood.diag.render_fault_with_context(item, ctx, .Compact)
+        let loc: Option<blood.diag.FaultLocation> = match blood.diag.fault_source_location(item, ctx) {
+            Option.Some(l) => Option.Some(l)
+            Option.None if f.path != "" => Option.Some(blood.diag.FaultLocation { path: f.path.clone(), line: 0u64, col: 0u64 })
+            Option.None => Option.None
+        }
+        order.push(RejectedSortRow { sort: qv2_diag_sort_key(move loc, move line), index })
+        index += 1u64
+    }
+    order.sort_by(|a: RejectedSortRow, b: RejectedSortRow| -> std.Ordering {
+        let by_key = qv2_cmp_diag_sort_key(a.sort, b.sort)
+        if !(by_key is std.Ordering.Equal) { return by_key }
+        a.index.cmp(b.index)
+    })
+    order
+}
+
+priv struct VerdictRow {
+    priv sort: DiagSortKey
+    priv line: str
+    priv frame: Option<blood.diag.DiagFrame>
+}
+
+/// The JSON report's diagnostic lines, sorted in source order; `.None` when a fault cannot be decoded.
+fn qv2_messages(issues: [blood.query.QueryIssue], contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) -> Option<Vec<str>> {
+    let rows: Vec<DiagSortKey> = []
+    for issue in blood.query.reported_issues(issues) {
+        let groups = qv2_diagnostic_groups(issue) ?? return .None
+        let context = contexts.get_cloned(issue.member)
+        for group in groups {
+            let line = blood.diag.render_fault_with_context(group, context, .Compact)
+            rows.push(qv2_diag_sort_key(blood.diag.fault_source_location(group, context), move line))
+        }
+    }
+    rows.sort_by(|a: DiagSortKey, b: DiagSortKey| -> std.Ordering { qv2_cmp_diag_sort_key(a, b) })
+    let messages: Vec<str> = Vec.with_capacity(rows.len())
+    for row in move rows { messages.push(row.text) }
+    .Some(messages)
+}
+
+/// What a green workspace `--json check` reported, kept beside the seal so a repeat of the very
+/// same question answers the whole report without replaying every product's answer again.
+@derive(bind.Pack)
+struct QueryEvidence { key: blood_core.ContentDigest, obs: blood.query.ReplayObservation, defs: u64, packages: Vec<str>, bindings: blood_core.ContentDigest }
+
+priv const EVIDENCE_TAG: str = "b2.drive.evidence.v1"
+priv const EVIDENCE_PIN_TAG: str = "b2.drive.evidence-pin.v1"
+
+/// The question a seal hit answers: the pin, the checkout, the stage domains and the scope. The
+/// checkout digest covers the files and package names every request parameter derives from.
+fn qv2_evidence_key(pin: blood.query.CacheStamp, request: blood.query.QueryRequest) -> blood_core.ContentDigest {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(pin, mut raw.items)
+    bind.Pack.pack(request.checkout, mut raw.items)
+    bind.Pack.pack(request.domains, mut raw.items)
+    bind.Pack.pack(request.scope, mut raw.items)
+    blood_core.digest(EVIDENCE_TAG, raw.view_of())
+}
+
+/// Semantic-only evidence key for a clean workspace seal hit: every input `replay_evidence`
+/// reads (`pin`, `owner`, stage `domains`, `ban`, and `seal_coverage`), excluding raw checkout
+/// bytes so comment/whitespace edits (`records == 0`) reuse cached evidence without replaying K2.
+priv fn qv2_evidence_pin_key(pin: blood.query.CacheStamp, owner: blood_core.PublishFence, request: blood.query.QueryRequest, coverage: blood_core.ContentDigest) -> blood_core.ContentDigest {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(pin, mut raw.items)
+    bind.Pack.pack(owner, mut raw.items)
+    bind.Pack.pack(request.domains, mut raw.items)
+    bind.Pack.pack(request.ban, mut raw.items)
+    bind.Pack.pack(coverage, mut raw.items)
+    blood_core.digest(EVIDENCE_PIN_TAG, raw.view_of())
+}
+
+fn evidence_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/evidence", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+priv fn evidence_pin_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/evidence-pin", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+/// Like the seal, a hint over K2's authority: a lost or damaged file costs one evaluation.
+fn qv2_save_evidence(dir: str, e: QueryEvidence) needs { std.sys.Fs } {
+    let _ = evidence_file(dir).save(blood.store_v2.envelope(EVIDENCE_TAG, blood_core.packed(e)))
+}
+
+fn qv2_load_evidence(dir: str, key: blood_core.ContentDigest) -> Option<QueryEvidence> needs { std.sys.Fs } {
+    let bytes = evidence_file(dir).read() ?? return .None
+    let e = (try blood.store_v2.open_envelope<QueryEvidence>(EVIDENCE_TAG, bytes.view_of())).ok() ?? return .None
+    if e.key != key { return .None }
+    .Some(e)
+}
+
+priv fn qv2_save_evidence_pin(dir: str, e: QueryEvidence) needs { std.sys.Fs } {
+    let _ = evidence_pin_file(dir).save(blood.store_v2.envelope(EVIDENCE_PIN_TAG, blood_core.packed(e)))
+}
+
+priv fn qv2_load_evidence_pin(dir: str, key: blood_core.ContentDigest) -> Option<QueryEvidence> needs { std.sys.Fs } {
+    let bytes = evidence_pin_file(dir).read() ?? return .None
+    let e = (try blood.store_v2.open_envelope<QueryEvidence>(EVIDENCE_PIN_TAG, bytes.view_of())).ok() ?? return .None
+    if e.key != key { return .None }
+    .Some(e)
+}
+
+priv const EVIDENCE_BASE_HDR_TAG: str = "b2.drive.evidence-base-hdr.v1"
+priv const EVIDENCE_BASE_IDX_TAG: str = "b2.drive.evidence-base-idx.v1"
+/// "B2EVB001".
+priv const EV_BASE_MAGIC: [u8; 8] = [66u8, 50u8, 69u8, 86u8, 66u8, 48u8, 48u8, 49u8]
+/// 8-byte magic, `hdr_len` u64 LE, then the 32-byte header digest as 4 u64 LE.
+priv const EV_BASE_PREFIX_LEN: u64 = 48u64
+priv const EV_BASE_HDR_MAX: u64 = 1_048_576u64
+/// One index record: `hi: u64`, `lo: u64`, `(off << 8) | phase_tag` as u64 LE.
+priv const EV_BASE_REC_LEN: u64 = 24u64
+/// Three index records per definition: `Contract`, `Access` and `Check`.
+priv const EV_BASE_DEF_REC_LEN: u64 = 3u64 * EV_BASE_REC_LEN
+priv const EV_BASE_MAX_OFFSET: u64 = 1u64 << 56u64
+/// Most definitions whose three index records fit beside the prefix inside `DERIVED_FRAME_MAX`.
+priv const EV_BASE_MAX_DEFS: u64 = (blood.codec.DERIVED_FRAME_MAX - EV_BASE_PREFIX_LEN) / EV_BASE_DEF_REC_LEN
+/// Past this many distinct dirty leaf pages the delta scan gives up: the caller falls back to a
+/// full replay and, when recording is enabled (`record == true`), best-effort removes
+/// `evidence-base` after a successful replay so a later incremental `--json check` rebuilds it.
+/// Frozen checks (`record == false`) skip removal, so a later check rebuilds on a pin miss.
+priv const EV_BASE_MAX_DIRTY_PAGES: u64 = 256u64
+
+/// What a clean workspace `--json` check computed for one pin: every workspace member's
+/// answer bytes in `packed(Product)` order, plus an index beside them. The seal and a digest
+/// over every header/index/answer byte authenticate it; a stale or damaged file costs one replay.
+@derive(bind.Pack)
+priv struct EvidenceBaseHeader {
+    bindings_root: blood_core.ContentDigest
+    image_root: blood.query.Span
+    slot: blood.query.PackSlot
+    tail: Option<blood.query.PackSlot>
+    base: u64
+    base_tier_root: blood.query.Span
+    prefix: Option<blood.query.StdPrefix>
+    borrowed: Option<blood.query.BorrowedBase>
+    intern_len: u32
+    intern_digest: blood_core.ContentDigest
+    library: u32
+    domains: blood.query.StageDomains
+    ban: blood.query.BanFence
+    coverage: blood_core.ContentDigest
+    defs: u64
+    packages: Vec<str>
+    bindings: blood_core.ContentDigest
+    count: u64
+    index_digest: blood_core.ContentDigest
+    answers_len: u64
+    answers_digest: blood_core.ContentDigest
+}
+
+priv fn evidence_base_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/evidence-base", limit: blood.codec.DERIVED_FRAME_MAX }
+}
+
+/// Validates the fixed prefix against `file_len` and returns `hdr_len`.
+priv fn ev_parse_base_prefix(pfx: [u8], file_len: u64) -> Option<u64> {
+    if pfx.len() != EV_BASE_PREFIX_LEN || file_len < EV_BASE_PREFIX_LEN { return .None }
+    if !std.bytes.eq(pfx[0u64..8u64], EV_BASE_MAGIC) { return .None }
+    let hdr_len = std.bytes.load_u64_le(pfx, 8u64)
+    if hdr_len == 0u64 || hdr_len > EV_BASE_HDR_MAX || hdr_len > file_len - EV_BASE_PREFIX_LEN { return .None }
+    .Some(hdr_len)
+}
+
+/// Validates the fixed prefix, the header digest, the header decode and every file-offset
+/// relation against `file_len`. Returns `.None` on any mismatch or malformed field.
+priv fn ev_parse_base_header(pfx: [u8], file_len: u64, hdr_bytes: [u8]) -> Option<EvidenceBaseHeader> {
+    let hdr_len = ev_parse_base_prefix(pfx, file_len) ?? return .None
+    if hdr_len != hdr_bytes.len() { return .None }
+    let stored = blood_core.ContentDigest.load_le(pfx, 16u64) ?? return .None
+    if stored != blood_core.digest(EVIDENCE_BASE_HDR_TAG, hdr_bytes) { return .None }
+    let hdr = blood_core.unpacked_within<EvidenceBaseHeader>(hdr_bytes, EV_BASE_HDR_MAX) ?? return .None
+    if hdr.defs > EV_BASE_MAX_DEFS { return .None }
+    if hdr.count != hdr.defs * 3u64 { return .None }
+    let index_offset = EV_BASE_PREFIX_LEN + hdr_len
+    let index_len = hdr.count * EV_BASE_REC_LEN
+    if index_len > file_len - index_offset { return .None }
+    let answers_offset = index_offset + index_len
+    let answers_len = file_len - answers_offset
+    if hdr.answers_len != answers_len || hdr.answers_len >= EV_BASE_MAX_OFFSET { return .None }
+    if hdr.count == 0u64 && hdr.answers_len != 0u64 { return .None }
+    .Some(hdr)
+}
+
+/// Whether `tail` (index records then answers) matches the header's index length, answers
+/// length and index digest.
+priv fn ev_base_tail_ok(hdr: EvidenceBaseHeader, tail: [u8]) -> bool {
+    let index_len = hdr.count * EV_BASE_REC_LEN
+    if index_len > tail.len() || hdr.answers_len != tail.len() - index_len { return false }
+    blood_core.digest(EVIDENCE_BASE_IDX_TAG, tail[0u64..index_len]) == hdr.index_digest
+}
+
+/// Reads exactly `len` bytes at `at` from `fd` into an owned buffer. Starts from an empty
+/// buffer so `std.sys.Fs.read_at` reserves from the file itself (exact for small or backed
+/// files, capped for sparse files) and stops at EOF.
+priv fn ev_read_exact(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if len == 0u64 { return .Some([]) }
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_at(fd, at, len, mut bytes)).ok() != .Some(len) { return .None }
+    if bytes.len() != len { return .None }
+    .Some(bytes.into_vec())
+}
+
+/// Reads only the fixed 48-byte prefix and the `hdr_len` header bytes, leaving the index and
+/// answers unread, and returns the validated header with the tail offset.
+priv fn ev_read_base_header_fd(fd: std.os.Fd, file_len: u64) -> Option<(EvidenceBaseHeader, u64)> needs { std.sys.Fs } {
+    if file_len < EV_BASE_PREFIX_LEN { return .None }
+    let pfx = ev_read_exact(fd, 0u64, EV_BASE_PREFIX_LEN) ?? return .None
+    let hdr_len = ev_parse_base_prefix(pfx.view_of(), file_len) ?? return .None
+    let hdr_bytes = ev_read_exact(fd, EV_BASE_PREFIX_LEN, hdr_len) ?? return .None
+    let hdr = ev_parse_base_header(pfx.view_of(), file_len, hdr_bytes.view_of()) ?? return .None
+    .Some((hdr, EV_BASE_PREFIX_LEN + hdr_len))
+}
+
+/// Reads only the fixed prefix and header bytes, leaving the answers unread, so `select` can
+/// test compatibility without touching the full file.
+priv fn ev_read_base_header(dir: str) -> Option<EvidenceBaseHeader> needs { std.sys.Fs } {
+    let f = evidence_base_file(dir)
+    let (fd, file_len) = checkout_file_open_read(f) ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let (hdr, _) = ev_read_base_header_fd(fd, file_len) ?? return .None
+    .Some(hdr)
+}
+
+/// Opens the evidence base and bounds its size without reading any bytes. Sets `saw_file` when
+/// a regular file stood there so the caller can unlink a stale or damaged base.
+priv fn ev_open_base_fd(dir: str, mut saw_file: bool) -> Option<(std.os.Fd, u64)> needs { std.sys.Fs } {
+    let f = evidence_base_file(dir)
+    let .Some((fd, file_len)) = checkout_file_open_read(f) else {
+        let named_opt = (try std.sys.Fs.lstat(f.path)).ok()
+        if named_opt is .Some(named) && named.kind is std.sys.FileKind.File { saw_file = true }
+        return .None
+    }
+    saw_file = true
+    if file_len < EV_BASE_PREFIX_LEN {
+        std.sys.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, file_len))
+}
+
+/// Whether the live seal describes the same image generation, library prefix and question as
+/// the evidence base header.
+priv fn ev_seal_compatible(hdr: EvidenceBaseHeader, seal: blood.query.QueryIndex, request: blood.query.QueryRequest, coverage: blood_core.ContentDigest) -> bool {
+    let tail_ok = seal.image.tail == hdr.tail || (hdr.tail is .None && seal.image.tail == .Some(.Main))
+    let intern_ok = seal.intern_len >= hdr.intern_len && (seal.intern_len != hdr.intern_len || seal.intern_digest == hdr.intern_digest)
+    seal.certified && seal.bad == 0u64 && seal.pending == 0u64 && !seal.unverified_roots &&
+        seal.domains == hdr.domains && hdr.domains == request.domains &&
+        hdr.ban == request.ban && seal.coverage == hdr.coverage && hdr.coverage == coverage &&
+        seal.image.slot == hdr.slot && tail_ok && seal.image.base == hdr.base &&
+        seal.image.base_root == hdr.base_tier_root && seal.image.prefix == hdr.prefix &&
+        seal.image.borrowed == hdr.borrowed && seal.library == hdr.library && intern_ok
+}
+
+/// Compares two u64s in `bind.Pack` LEB128 byte order without packing or allocating.
+@inline(always)
+@overflow(wrap)
+priv fn ev_cmp_varint_u64(a: u64, b: u64) -> std.Ordering {
+    if a == b { return .Equal }
+    let shift: u64 = (((a ^ b).trailing_zeros() * 147u64) >> 10u64) * 7u64
+    let x: u64 = a >> shift
+    let y: u64 = b >> shift
+    let bx: u64 = if x < 128u64 { x } else { (x & 127u64) | 128u64 }
+    let by: u64 = if y < 128u64 { y } else { (y & 127u64) | 128u64 }
+    if bx < by { .Less } else { .Greater }
+}
+
+priv fn ev_cmp_def_id_packed(a: blood_core.DefId, b: blood_core.DefId) -> std.Ordering {
+    let o = ev_cmp_varint_u64(a.hi, b.hi)
+    if !(o is .Equal) { return o }
+    ev_cmp_varint_u64(a.lo, b.lo)
+}
+
+priv fn ev_phase_tag(phase: blood_core.Phase) -> u8 {
+    match phase {
+        .Contract => 2u8
+        .Access => 3u8
+        .Check => 4u8
+        _ => 255u8
+    }
+}
+
+/// Compares a member `(DefId, phase tag)` in the exact byte order of
+/// `blood_core.packed(Product { subject: .Member(id), phase, specialization: .None })`.
+priv fn ev_cmp_member_product_key(a_id: blood_core.DefId, a_tag: u8, b_id: blood_core.DefId, b_tag: u8) -> std.Ordering {
+    let o = ev_cmp_varint_u64(a_id.hi, b_id.hi)
+    if !(o is .Equal) { return o }
+    let o = ev_cmp_varint_u64(a_id.lo, b_id.lo)
+    if !(o is .Equal) { return o }
+    if a_tag < b_tag { .Less } else if a_tag > b_tag { .Greater } else { .Equal }
+}
+
+/// Binary search in the validated index slice for `(id, tag)`, reading fixed 24-byte records
+/// at offsets relative to that slice.
+priv fn ev_index_find(index: [u8], count: u64, id: blood_core.DefId, tag: u8) -> Option<u64> {
+    if count > index.len() / EV_BASE_REC_LEN { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rec = mid * EV_BASE_REC_LEN
+        let r_hi = std.bytes.load_u64_le(index, rec)
+        let r_lo = std.bytes.load_u64_le(index, rec + 8u64)
+        let r_tag = (std.bytes.load_u64_le(index, rec + 16u64) & 255u64).to_u8()
+        let ord = ev_cmp_member_product_key(id, tag, blood_core.DefId { hi: r_hi, lo: r_lo }, r_tag)
+        if ord is .Equal { return .Some(mid) }
+        if ord is .Less { hi = mid } else { lo = mid + 1u64 }
+    }
+    .None
+}
+
+priv fn ev_save_base(dir: str, hdr: EvidenceBaseHeader, index_bytes: [u8], answers: [u8]) needs { std.sys.Fs } {
+    let hdr_bytes = blood_core.packed(hdr)
+    let hdr_len = hdr_bytes.len()
+    if hdr_len == 0u64 || hdr_len > EV_BASE_HDR_MAX { return }
+    if index_bytes.len() > blood.codec.DERIVED_FRAME_MAX - EV_BASE_PREFIX_LEN - hdr_len { return }
+    let used = EV_BASE_PREFIX_LEN + hdr_len + index_bytes.len()
+    if answers.len() > blood.codec.DERIVED_FRAME_MAX - used { return }
+    let total = used + answers.len()
+    let out = Vec.with_capacity<u8>(total)
+    out.push_bytes(EV_BASE_MAGIC)
+    out.push_u64_le(hdr_len)
+    let dh = blood_core.digest(EVIDENCE_BASE_HDR_TAG, hdr_bytes.view_of())
+    out.push_u64_le(dh.a)
+    out.push_u64_le(dh.b)
+    out.push_u64_le(dh.c)
+    out.push_u64_le(dh.d)
+    out.push_bytes(hdr_bytes.view_of())
+    out.push_bytes(index_bytes)
+    out.push_bytes(answers)
+    let _ = evidence_base_file(dir).save(out)
+}
+
+/// Whether the request is a bare workspace question whose answers the workspace evidence base
+/// covers. Scoped roots and selected-root requests always replay through the exact path.
+priv fn ev_bare_workspace(scope: blood.query.QueryScope) -> bool {
+    match scope {
+        .Default(_) => true
+        .Workspace(roots) => roots.len() == 0
+        .Roots(_) => false
+    }
+}
+
+/// Select-side shortcut: returns true only when a live, compatible evidence base exists so
+/// `qv2_evidence_members` can skip resolving every workspace declaration.
+priv fn ev_base_can_delta(owner: blood.store_v2.Session, request: blood.query.QueryRequest) -> bool needs { std.sys.Fs } {
+    if !ev_bare_workspace(request.scope) { return false }
+    let hdr = ev_read_base_header(request.cache_dir) ?? return false
+    if owner.current().image.bindings != hdr.bindings_root { return false }
+    let seal = (try blood.query.read_seal(request.cache_dir)).ok() ?? return false
+    if seal.pin.fence != owner.owner() || seal.pin.snapshot.image.bindings != hdr.bindings_root { return false }
+    ev_seal_compatible(hdr, seal, request, blood.query.seal_coverage(request))
+}
+
+/// Rewrites only entries whose products changed on the dirty leaf pages since `hdr.image_root`,
+/// streaming the old and new answer digests through one shared BLAKE3 prefix. Returns `.None`
+/// on any stale, damaged or unsupported base so the caller falls back to a full replay.
+priv fn qv2_delta_workspace_evidence(cs: blood.query.QuerySession, request: blood.query.QueryRequest, coverage: blood_core.ContentDigest, mut saw_base: bool) -> Option<(blood.query.ReplayObservation, u64, blood.query.ReplayBindings, u64, u64)> needs { std.sys.Fs } {
+    if !cs.is_clean() || !(request.mode is .Incremental) || !(request.index is .BranchGreen) ||
+        cs.result.owner != cs.result.evaluated.fence || !(cs.result.stats.install_fault is .None) ||
+        !ev_bare_workspace(request.scope) {
+        return .None
+    }
+    let opened = ev_open_base_fd(request.cache_dir, mut saw_base) ?? return .None
+    let (fd, file_len) = opened
+    defer std.sys.close_quiet(move fd)
+    let (hdr, tail_offset) = ev_read_base_header_fd(fd, file_len) ?? return .None
+    if cs.result.evaluated.snapshot.image.bindings != hdr.bindings_root { return .None }
+    if hdr.domains != request.domains || hdr.ban != request.ban || hdr.coverage != coverage { return .None }
+    let cache = (try blood.query.open_cache(cs.result.evaluated, request)).ok() ?? return .None
+    defer cache.close()
+    let .Some(seal) = cache.parent else { return .None }
+    if seal.pin != cs.result.evaluated || seal.checkout != request.checkout || seal.catalog != request.catalog ||
+        cache.options_changed || cache.instance_changed || cache.foreign {
+        return .None
+    }
+    if !ev_seal_compatible(hdr, seal, request, coverage) { return .None }
+    let dirty_opt = (try blood.query.dirty_member_evidence_since(mut cache, hdr.image_root, request.domains, EV_BASE_MAX_DIRTY_PAGES)).ok() ?? return .None
+    let .Some(dirty) = dirty_opt else { return .None }
+    let products_read = dirty.products_read
+    let tail_len = file_len - tail_offset
+    let tail_buf = ev_read_exact(fd, tail_offset, tail_len) ?? return .None
+    let tail_bytes = tail_buf.view_of()
+    if tail_bytes.len() != tail_len || !ev_base_tail_ok(hdr, tail_bytes) { return .None }
+    let index_len = hdr.count * EV_BASE_REC_LEN
+    if index_len > tail_len { return .None }
+    let index_bytes = tail_bytes[0u64..index_len]
+    let ans = tail_bytes[index_len..tail_len]
+    let patches: Vec<(u64, u64, u64, Vec<u8>)> = []
+    let dirty_entries = move dirty.entries
+    for (product, projs) in move dirty_entries {
+        let .Member(id) = product.subject else { continue }
+        let tag = ev_phase_tag(product.phase)
+        if tag == 255u8 { continue }
+        let .Some(idx) = ev_index_find(index_bytes, hdr.count, id, tag) else { continue }
+        let rec = idx * EV_BASE_REC_LEN
+        if rec + EV_BASE_REC_LEN > index_bytes.len() { return .None }
+        let start = std.bytes.load_u64_le(index_bytes, rec + 16u64) >> 8u64
+        let end = if idx + 1u64 < hdr.count {
+            std.bytes.load_u64_le(index_bytes, rec + EV_BASE_REC_LEN + 16u64) >> 8u64
+        } else {
+            hdr.answers_len
+        }
+        if start > end || end > hdr.answers_len { return .None }
+        let entry = Vec.with_capacity<u8>(128u64)
+        bind.Pack.pack(product, mut entry.items)
+        bind.Pack.pack(projs, mut entry.items)
+        let old = ans[start..end]
+        if std.bytes.eq(entry.view_of(), old) { continue }
+        patches.push((idx, start, end, move entry))
+    }
+    patches.sort_unstable_by(|a: (u64, u64, u64, Vec<u8>), b: (u64, u64, u64, Vec<u8>)| -> std.Ordering {
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    })
+    let prev_idx = std.u64.MAX
+    let prev_end = 0u64
+    for i in 0..patches.len() {
+        if i > 0u64 && (patches[i].0 == prev_idx || patches[i].1 < prev_end) { return .None }
+        prev_idx = patches[i].0
+        prev_end = patches[i].2
+    }
+    let new_digest: blood_core.ContentDigest = if patches.len() == 0u64 {
+        let h_old = std.hash.Blake3.derive_key("b2.query.answers.v1")
+        h_old.update(ans)
+        let old_d = blood_core.ContentDigest.load_le(h_old.finish(), 0u64) ?? return .None
+        if old_d != hdr.answers_digest { return .None }
+        old_d
+    } else {
+        let first_start = patches[0u64].1
+        let h_old = std.hash.Blake3.derive_key("b2.query.answers.v1")
+        if first_start != 0u64 { h_old.update(ans[0u64..first_start]) }
+        let h_new = h_old
+        let cursor = first_start
+        for i in 0..patches.len() {
+            let start = patches[i].1
+            let end = patches[i].2
+            if start > cursor {
+                let gap = ans[cursor..start]
+                h_old.update(gap)
+                h_new.update(gap)
+            }
+            if end > start { h_old.update(ans[start..end]) }
+            let entry_view = patches[i].3.view_of()
+            if entry_view.len() != 0u64 { h_new.update(entry_view) }
+            cursor = end
+        }
+        if cursor < ans.len() {
+            let tail = ans[cursor..ans.len()]
+            h_old.update(tail)
+            h_new.update(tail)
+        }
+        let old_d = blood_core.ContentDigest.load_le(h_old.finish(), 0u64) ?? return .None
+        if old_d != hdr.answers_digest { return .None }
+        blood_core.ContentDigest.load_le(h_new.finish(), 0u64) ?? return .None
+    }
+    let pin = cs.result.owner
+    let at = cs.result.evaluated.fence.head
+    let empty_faults: Vec<Vec<u8>> = []
+    let obs = blood.query.ReplayObservation {
+        exit_code: 0u8, accepted: true, head: pin.head
+        roots: blood_core.digest("b2.query.roots.v1", blood_core.packed((pin, at, coverage)))
+        diagnostics: blood_core.digest("b2.query.diagnostics.v1", blood_core.packed(empty_faults))
+        projections: new_digest
+    }
+    let extra_pages = cache.stats.pages
+    .Some((obs, hdr.defs, blood.query.ReplayBindings { packages: move hdr.packages, bindings: hdr.bindings }, extra_pages, products_read))
+}
+
+fn qv2_report(e: QueryEvidence, generation: u64, evaluated: blood_core.ContentDigest, cold: bool, records: u64, move diagnostics: Vec<str>, stats: blood.query.QueryStats) -> V2Report {
+    V2Report {
+        route: "query-v2", stage: "check", peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0
+        packages: e.packages.clone(), bindings: qv2_hex(e.bindings)
+        cold, ok: e.obs.accepted, head: qv2_hex(e.obs.head.root), generation, evaluated: qv2_hex(evaluated)
+        roots: qv2_hex(e.obs.roots), diagnostics, causes: qv2_hex(e.obs.diagnostics), answers: qv2_hex(e.obs.projections)
+        defs: e.defs, records: if e.obs.accepted { records } else { 0 }
+        rechecked: stats.checks, producers: stats.producers, pages: stats.pages, rebuilds: stats.rebuilds
+        seal_hit: stats.seal_hit, work: stats.work
+    }
+}
+
+priv fn qv2_json(mut cs: blood.query.QuerySession, records: u64, request: blood.query.QueryRequest, contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>, failures: [str]) -> blood.diag.Rendered needs { std.sys.Fs } {
+    qv2_json_with_output(mut cs, records, request, contexts, failures, .None, true)
+}
+
+/// Batch-resolves non-skipped workspace declarations to their K2 `DefId`s so clean `--json`
+/// evidence avoids `replay_evidence`'s full genesis diff and `.Binding` scan over skipped `std`
+/// packages. Returns `.None` on any unresolved entry so the caller falls back to `replay_evidence`.
+priv fn qv2_evidence_resolve_members(mut owner: blood.store_v2.Session, decls: [V2Decl], skip: Vec<str>) -> Option<Vec<(blood_core.DefName, blood_core.DefId)>> needs { std.sys.Fs } {
+    let indices: Vec<u64> = []
+    let keys: Vec<blood_core.InputKey> = []
+    for i in 0..decls.len() {
+        let name = decls[i].name
+        if skip.contains(name.pkg) { continue }
+        keys.push(blood.store_v2.candidate(name))
+        indices.push(i)
+    }
+    if keys.len() != 0 {
+        let _: Option<()> = try owner.admit_inputs(keys.view_of())
+    }
+    let out = Vec.with_capacity<(blood_core.DefName, blood_core.DefId)>(indices.len())
+    for idx in indices {
+        let name = decls[idx].name
+        let id = qv2_maybe_id(mut owner, name) ?? return .None
+        out.push((name.clone(), id))
+    }
+    .Some(move out)
+}
+
+/// Batch-resolves owned non-skipped workspace `names` to their K2 `DefId`s, moving each `DefName`
+/// into the result without cloning. Returns `.None` on any unresolved entry so the caller falls
+/// back to `replay_evidence`.
+priv fn qv2_evidence_resolve_names(mut owner: blood.store_v2.Session, move names: Vec<blood_core.DefName>) -> Option<Vec<(blood_core.DefName, blood_core.DefId)>> needs { std.sys.Fs } {
+    if names.len() == 0 { return .Some([]) }
+    let keys = [blood.store_v2.candidate(name) for name in names.view_of()]
+    let _: Option<()> = try owner.admit_inputs(keys.view_of())
+    let out = Vec.with_capacity<(blood_core.DefName, blood_core.DefId)>(names.len())
+    for name in move names {
+        let id = qv2_maybe_id(mut owner, name) ?? return .None
+        out.push((move name, id))
+    }
+    .Some(move out)
+}
+
+/// Opens an already-authenticated lazy checkout catalog at `(slot, digest)`, rejects pathless
+/// declarations, empty paths, duplicate rows, corrupt index/catalog state, mismatched path or
+/// lineage, and declarations whose package is in `skip_pkgs`, then maps every declaration of
+/// each path in `paths` (deduplicating repeated paths).
+priv fn qv2_catalog_lazy_collect<T>(
+    cache_dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    paths: [str],
+    skip_pkgs: Set<str>,
+    map: |move V2Decl| -> T,
+) -> Option<Vec<T>> needs { std.sys.Fs } {
+    let try_eager = false
+    let opened = catalog_open_lazy(cache_dir, slot, digest, mut try_eager) ?? return .None
+    let CatalogLazyOpen { cat: lazy_cat, .. } = move opened
+    defer { catalog_lazy_close(lazy_cat) }
+    let idx = catalog_index_open_with_offsets(cache_dir, slot, digest, lazy_cat.decl_count, lazy_cat.decls_start, lazy_cat.body_len) ?? return .None
+    let CatalogIndex { frozen, row_offsets } = move idx
+    defer { blood.ingest.frozen_checkout_index_close(frozen) }
+    // Any pathless declaration would be invisible to the per-file walk below.
+    if frozen.file_entries("").len() != 0u64 || blood.ingest.frozen_checkout_index_is_corrupt(frozen) { return .None }
+    let offsets = row_offsets.view_of()
+    let seen_paths = Set.new<str>()
+    let seen_rows = Set.new<u64>()
+    let out: Vec<T> = Vec.new()
+    for path in paths {
+        if path == "" { return .None }
+        if !seen_paths.insert_str_view(path) { continue }
+        let entries = frozen.file_entries(path)
+        if blood.ingest.frozen_checkout_index_is_corrupt(frozen) { return .None }
+        for entry in move entries {
+            if !seen_rows.insert(entry.row) { return .None }
+            let d = catalog_lazy_read_decl(lazy_cat, offsets, entry.row) ?? return .None
+            if d.path != path || d.lineage != entry.lineage || skip_pkgs.contains_str(d.name.pkg) { return .None }
+            out.push(map(move d))
+        }
+    }
+    if blood.ingest.frozen_checkout_index_is_corrupt(frozen) || catalog_lazy_is_corrupt(lazy_cat) { return .None }
+    .Some(move out)
+}
+
+/// Reads only the non-skipped files' declaration names from a lazily mapped `checkout.pack` v8 and
+/// its `checkout.index` v4 sidecar so `--json` bare-check edits do not eagerly unpack and hash
+/// skipped `std` declarations when `checkout_edit` left `decls` empty. Returns `.None` on any
+/// unmapped/missing/corrupt sidecar, unskipped mounted package, unnameable/empty path, pathless
+/// index row, or mismatched metadata so the caller falls back to `checkout_directory_in`.
+priv fn qv2_evidence_lazy_names(cache_dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest, skip: [str], lib: QueryStd, program: blood.drive_core.PkgProgram) -> Option<Vec<blood_core.DefName>> needs { std.sys.Fs } {
+    // When nothing is skipped, `checkout_directory_in`'s single sequential read/verify/unpack avoids
+    // opening `checkout.index` and decoding rows out of order.
+    if skip.len() == 0 { return .None }
+    if program.unnameable.len() != 0 { return .None }
+    if lib.packages.len() == 0 && lib.paths.len() != 0 { return .None }
+    let skip_set = Set.with_capacity<str>(skip.len())
+    for s in skip { let _ = skip_set.insert_str_view(s) }
+    let mounted_ids = Set.with_capacity<blood.PackageId>(lib.packages.len())
+    for pkg in lib.packages.view_of() {
+        if pkg.root == "" { return .None }
+        let mounted_name = program.names.get_view(pkg.id) ?? return .None
+        // `QueryStd.mount` records `pkg.root` as the mounted package name; require both in `skip`.
+        if !skip_set.contains_str(mounted_name) || !skip_set.contains(pkg.root) { return .None }
+        let _ = mounted_ids.insert(pkg.id)
+    }
+    if lib.packages.len() != 0 {
+        // Mirror `QueryStd.overlay`: a nested local package (even one with zero selected files)
+        // may not override a mounted root or take ownership of any `lib.paths` entry.
+        for pkg in program.pkgs.view_of() {
+            if mounted_ids.contains(pkg.id) { continue }
+            for mp in lib.packages.view_of() {
+                if pkg.root == mp.root || blood.pkg_root_holds(mp.root, pkg.root) { return .None }
+            }
+        }
+        for path in lib.paths.view_of() {
+            let mid = blood.ingest.pkg_id_of_path(lib.packages, path)
+            if !mounted_ids.contains(mid) || blood.ingest.pkg_id_of_path(program.pkgs, path) != mid { return .None }
+        }
+    }
+    let skipped_any = lib.packages.len() != 0
+    let paths: Vec<str> = []
+    let pkg_cache = Map.new<blood.PackageId, str>()
+    for f in program.files.view_of() {
+        if f.path == "" { return .None }
+        let pid = blood.ingest.pkg_id_of_path(program.pkgs, f.path)
+        let pkg_name = match pkg_cache.get_view(pid) {
+            .Some(n) => n
+            .None => {
+                let n = program.names.get_view(pid) ?? return .None
+                pkg_cache.insert(pid, n.to_owned())
+                n
+            }
+        }
+        if skip_set.contains_str(pkg_name) {
+            skipped_any = true
+            continue
+        }
+        paths.push(f.path.clone())
+    }
+    if !skipped_any { return .None }
+    qv2_catalog_lazy_collect<blood_core.DefName>(
+        cache_dir, slot, digest, paths.view_of(), skip_set,
+        |move d| -> blood_core.DefName { move d.name },
+    )
+}
+
+/// Captures the non-skipped workspace `(DefName, DefId)` table right before `qv2_run` drops
+/// `decls` and hands `owner` to `QuerySession`. Skips all work when `evidence-pin` already
+/// covers the live accepted pin (e.g. a plain-comment edit) or the scope is not a bare workspace.
+priv fn qv2_evidence_members(mut owner: blood.store_v2.Session, request: blood.query.QueryRequest, decls: [V2Decl], sites: ImportSites, lib: QueryStd, program: blood.drive_core.PkgProgram) -> Option<Vec<(blood_core.DefName, blood_core.DefId)>> needs { std.sys.Fs } {
+    let pin = blood.query.CacheStamp.of(owner)
+    if owner.owner() == pin.fence {
+        let pin_key = qv2_evidence_pin_key(pin, owner.owner(), request, blood.query.seal_coverage(request))
+        if qv2_load_evidence_pin(request.cache_dir, pin_key) is .Some(_) { return .None }
+    }
+    if request.mode is .Incremental && request.index is .BranchGreen && ev_base_can_delta(owner, request) {
+        return .None
+    }
+    let skip: Vec<str> = match request.scope {
+        .Default(pkgs) => {
+            if sites.library.catalog is .Some(_) {
+                for pkg in lib.packages {
+                    let .Some(name) = program.names.get_view(pkg.id) else { return .None }
+                    let known = false
+                    for other in pkgs.view_of() {
+                        if other == name {
+                            known = true
+                            break
+                        }
+                    }
+                    if !known { return .None }
+                }
+            }
+            pkgs.clone()
+        }
+        .Workspace(roots) => {
+            if roots.len() != 0 || sites.library.catalog is .Some(_) { return .None }
+            []
+        }
+        .Roots(_) => return .None
+    }
+    if decls.len() == 0 && sites.reuse is .Some((digest, _)) {
+        if qv2_evidence_lazy_names(request.cache_dir, sites.reuse_slot, digest, skip.view_of(), lib, program) is .Some(names) {
+            return qv2_evidence_resolve_names(mut owner, move names)
+        }
+        let table = checkout_directory_in(request.cache_dir, sites.reuse_slot, digest) ?? return .None
+        return qv2_evidence_resolve_members(mut owner, table.declarations.view_of(), skip)
+    }
+    qv2_evidence_resolve_members(mut owner, decls, skip)
+}
+
+/// Computes the exact `ReplayObservation` and `ReplayBindings` for a clean workspace check from
+/// the authenticated `HEAD` memo index (`saved.blob.digest` equals `blood_core.projection(row).digest`
+/// from `stage_blob` and lives in verified leaf pages), skipping `replay_evidence`'s genesis diff,
+/// skipped-`std` binding fetches, and answer-blob decompression. Returns `.None` to fall back.
+priv fn qv2_fast_workspace_evidence(cs: blood.query.QuerySession, request: blood.query.QueryRequest, coverage: blood_core.ContentDigest, members: [(blood_core.DefName, blood_core.DefId)], record: bool) -> Option<(blood.query.ReplayObservation, u64, blood.query.ReplayBindings, u64)> needs { std.sys.Fs } {
+    if !cs.is_clean() || !(request.mode is .Incremental) || !(request.index is .BranchGreen) ||
+        cs.result.owner != cs.result.evaluated.fence || !(cs.result.stats.install_fault is .None) ||
+        !ev_bare_workspace(request.scope) {
+        return .None
+    }
+    let cache = (try blood.query.open_cache(cs.result.evaluated, request)).ok() ?? return .None
+    defer cache.close()
+    let .Some(seal) = cache.parent else { return .None }
+    if seal.pin != cs.result.evaluated || seal.checkout != request.checkout || seal.catalog != request.catalog ||
+        seal.domains != request.domains || seal.coverage != coverage ||
+        !seal.certified || seal.bad != 0 || seal.pending != 0 ||
+        cache.options_changed || cache.instance_changed || cache.foreign {
+        return .None
+    }
+    let names = Map.with_capacity<blood_core.DefName, blood_core.DefId>(members.len())
+    let seen_ids = Set.new<blood_core.DefId>()
+    let packages = Set.new<str>()
+    let ids_sorted = Vec.with_capacity<blood_core.DefId>(members.len())
+    for i in 0..members.len() {
+        let name = members[i].0
+        let id = members[i].1
+        if !seen_ids.insert(id) { return .None }
+        let _ = packages.insert_str_view(name.pkg)
+        names.insert(name.clone(), id)
+        ids_sorted.push(id)
+    }
+    if names.len() != members.len() { return .None }
+    ids_sorted.sort_unstable_by(|a: blood_core.DefId, b: blood_core.DefId| -> std.Ordering { ev_cmp_def_id_packed(a, b) })
+    let answers = Vec.with_capacity<u8>(ids_sorted.len() * 256u64)
+    let can_save = record && ids_sorted.len() <= EV_BASE_MAX_DEFS
+    let index_buf: Vec<u8> = if can_save { Vec.with_capacity<u8>(ids_sorted.len() * EV_BASE_DEF_REC_LEN) } else { [] }
+    let phases = [blood_core.Phase.Contract, blood_core.Phase.Access, blood_core.Phase.Check]
+    let tags = [ev_phase_tag(phases[0]), ev_phase_tag(phases[1]), ev_phase_tag(phases[2])]
+    for id in ids_sorted.view_of() {
+        for pi in 0..3u64 {
+            let phase = phases[pi]
+            let product = blood.query.member_product(id, phase)
+            let probe = blood_core.Probe { product, domain: request.domains.at(phase) }
+            let off = answers.len()
+            bind.Pack.pack(product, mut answers.items)
+            let ok = (try blood.query.pack_memo_projections(mut cache, probe, mut answers)).ok() ?? return .None
+            if !ok { return .None }
+            if can_save {
+                if off >= EV_BASE_MAX_OFFSET || answers.len() >= blood.codec.DERIVED_FRAME_MAX {
+                    can_save = false
+                    index_buf = []
+                } else {
+                    index_buf.push_u64_le(id.hi)
+                    index_buf.push_u64_le(id.lo)
+                    index_buf.push_u64_le((off << 8u64) | tags[pi].to_u64())
+                }
+            }
+        }
+    }
+    let pin = cs.result.owner
+    let at = cs.result.evaluated.fence.head
+    let empty_faults: Vec<Vec<u8>> = []
+    let obs = blood.query.ReplayObservation {
+        exit_code: 0u8, accepted: true, head: pin.head
+        roots: blood_core.digest("b2.query.roots.v1", blood_core.packed((pin, at, coverage)))
+        diagnostics: blood_core.digest("b2.query.diagnostics.v1", blood_core.packed(empty_faults))
+        projections: blood_core.digest("b2.query.answers.v1", answers.view_of())
+    }
+    let ids = packages.items()
+    ids.sort()
+    let bindings = blood_core.digest("b2.replay.bindings.v1", blood_core.packed(names))
+    if can_save && !seal.unverified_roots && answers.len() < EV_BASE_MAX_OFFSET {
+        let hdr = EvidenceBaseHeader {
+            bindings_root: cs.result.evaluated.snapshot.image.bindings
+            image_root: seal.image.root
+            slot: seal.image.slot
+            tail: seal.image.tail
+            base: seal.image.base
+            base_tier_root: seal.image.base_root
+            prefix: seal.image.prefix
+            borrowed: seal.image.borrowed
+            intern_len: seal.intern_len
+            intern_digest: seal.intern_digest
+            library: seal.library
+            domains: seal.domains
+            ban: request.ban
+            coverage
+            defs: members.len()
+            packages: ids.clone()
+            bindings
+            count: members.len() * 3u64
+            index_digest: blood_core.digest(EVIDENCE_BASE_IDX_TAG, index_buf.view_of())
+            answers_len: answers.len()
+            answers_digest: obs.projections
+        }
+        ev_save_base(request.cache_dir, hdr, index_buf.view_of(), answers.view_of())
+    }
+    let extra_pages = cache.stats.pages
+    .Some((obs, members.len(), blood.query.ReplayBindings { packages: ids, bindings }, extra_pages))
+}
+
+/// `record` is false for a `--frozen` read, which leaves no evidence or product behind.
+fn qv2_json_with_output(mut cs: blood.query.QuerySession, records: u64, request: blood.query.QueryRequest, contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>, failures: [str], move output: Option<(str, BuildProduct)>, record: bool) -> blood.diag.Rendered needs { std.sys.Fs } {
+    qv2_json_render(mut cs, records, request, contexts, failures, move output, record, .None)
+}
+
+priv fn qv2_json_render(mut cs: blood.query.QuerySession, records: u64, request: blood.query.QueryRequest, contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>, failures: [str], move output: Option<(str, BuildProduct)>, record: bool, move members: Option<Vec<(blood_core.DefName, blood_core.DefId)>>) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let clean_ws = cs.is_clean() && failures.len() == 0 && request.mode is .Incremental &&
+        request.index is .BranchGreen && blood.query.workspace_roots(request.scope) &&
+        cs.result.owner == cs.result.evaluated.fence
+    let coverage = if clean_ws { blood.query.seal_coverage(request) } else { blood_core.ContentDigest.zero() }
+    let pin_key = if clean_ws {
+        qv2_evidence_pin_key(cs.result.evaluated, cs.result.owner, request, coverage)
+    } else { blood_core.ContentDigest.zero() }
+    let pin_hit = false
+    let extra_pages: u64 = 0
+    let ev_members_read: u64 = 0u64
+    let ev_products_read: u64 = 0u64
+    let saw_base = false
+    let resolved = Option<(blood.query.ReplayObservation, u64, blood.query.ReplayBindings)>.None
+    if clean_ws && cs.result.replayed_from == .Some(cs.result.evaluated) &&
+        cs.result.stats.seal_hit && cs.result.stats.producers == 0 &&
+        cs.result.stats.checks == 0 && cs.result.stats.rebuilds == 0 {
+        if qv2_load_evidence_pin(request.cache_dir, pin_key) is .Some(held) &&
+            held.obs.accepted && held.obs.exit_code == 0u8 && held.obs.head == cs.result.owner.head {
+            pin_hit = true
+            resolved = .Some((held.obs, held.defs, blood.query.ReplayBindings { packages: held.packages, bindings: held.bindings }))
+        }
+    }
+    if resolved is .None && clean_ws && members is .None {
+        if qv2_delta_workspace_evidence(cs, request, coverage, mut saw_base) is .Some((o, c, n, pages, prods)) {
+            extra_pages = pages
+            ev_products_read = prods
+            resolved = .Some((o, c, n))
+        }
+    }
+    if resolved is .None && clean_ws && members is .Some(list) {
+        let n_mem = list.len()
+        if qv2_fast_workspace_evidence(cs, request, coverage, list.view_of(), record) is .Some((o, c, n, pages)) {
+            extra_pages = pages
+            ev_members_read = n_mem
+            ev_products_read = n_mem * 3u64
+            resolved = .Some((o, c, n))
+        }
+    }
+    let used_replay = resolved is .None
+    let (obs, count, names) = match move resolved {
+        .Some(value) => value
+        .None => try {
+            // Clean incremental runs read stored BlobRef digests from verified memo leaf pages
+            // (matching qv2_fast_workspace_evidence); cold and failing runs keep the blob oracle.
+            if request.mode is .Incremental && cs.is_clean() && failures.len() == 0 {
+                cs.memo_replay_evidence()?
+            } else {
+                cs.replay_evidence()?
+            }
+        } catch {
+            fault => return k2_render_query_message(k2_query_fault_kind(fault), "evidence: ${qv2_query_fault_text(fault)}", .Json)
+        }
+    }
+    if used_replay {
+        let extra_roots: u64 = match request.scope {
+            .Workspace(roots) | .Roots(roots) => roots.len()
+            .Default(_) => 0u64
+        }
+        if blood.query.workspace_roots(request.scope) {
+            let root_access: u64 = match request.scope {
+                .Workspace(roots) | .Roots(roots) => {
+                    let n = 0u64
+                    for p in roots { if p.phase is .Access { n += 1u64 } }
+                    n
+                }
+                .Default(_) => 0u64
+            }
+            let ws_members = if count >= root_access { count - root_access } else { 0u64 }
+            ev_members_read = ws_members
+            ev_products_read = ws_members * 3u64 + extra_roots
+        } else {
+            ev_members_read = 0u64
+            ev_products_read = extra_roots
+        }
+    }
+    if used_replay && saw_base && record && clean_ws && cs.result.stats.install_fault is .None {
+        let _ = (try std.sys.Fs.remove(evidence_base_file(request.cache_dir).path)).ok()
+    }
+    let messages = qv2_messages(cs.result.issues.view_of(), contexts) ?? return blood.diag.Rendered { text: "error: malformed query diagnostic\n", code: 2u8 }
+    let e = QueryEvidence {
+        key: qv2_evidence_key(cs.result.evaluated, request),
+        obs: move obs, defs: count, packages: names.packages, bindings: names.bindings,
+    }
+    // Only a green incremental workspace check is the question `qv2_repeat_json` answers.
+    if record && e.obs.accepted && failures.len() == 0 && request.mode is .Incremental &&
+        blood.query.workspace_roots(request.scope) {
+        qv2_save_evidence(request.cache_dir, e)
+        if clean_ws && !pin_hit {
+            qv2_save_evidence_pin(request.cache_dir, QueryEvidence { key: pin_key, ..e.clone() })
+        }
+    }
+    if record && output is .Some((dir, product)) && e.obs.accepted && failures.len() == 0 {
+        build_product_save(dir, product, cs, .Some(e.clone()))
+    }
+    // Read after the evidence, so the report counts the pages and blobs the evidence read too.
+    let stats = cs.ledger()
+    stats.pages += extra_pages
+    let work = stats.work
+    work.evidence_members_read += ev_members_read
+    work.evidence_products_read += ev_products_read
+    stats.work = work
+    let report = qv2_report(e, cs.result.owner.generation.value, cs.result.evaluated.fence.head.root, request.mode is .Cold, records, move messages, stats)
+    qv2_report_json(move report, e.obs.exit_code, failures)
+}
+
+/// A seal hit under `--json` answers from the evidence its green check left beside the seal. With
+/// none for this exact question it falls through to one full evaluation, which leaves some.
+fn qv2_repeat_json(owner: blood.store_v2.Session, request: blood.query.QueryRequest) -> Option<blood.diag.Rendered> needs { std.sys.Fs } {
+    let pin = blood.query.CacheStamp.of(owner)
+    let e = qv2_load_evidence(request.cache_dir, qv2_evidence_key(pin, request)) ?? return .None
+    let stats = blood.query.QueryStats { seal_hit: true, work: blood.query.WorkLedger.with_reads(blood.query.WorkLedger {}, owner.reads()) }
+    let report = qv2_report(e, owner.owner().generation.value, pin.fence.head.root, false, 0, [], stats)
+    .Some(qv2_report_json(move report, e.obs.exit_code, []))
+}
+
+priv const SCOPED_DECLS_TAG: str = "blood.drive.scoped-decls.v4"
+priv const SCOPED_DECLS_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(bind.Pack)
+priv struct ScopedDeclsEntry {
+    priv catalog: blood_core.ContentDigest
+    priv slot_tag: u8
+    priv wanted: Vec<str>
+    priv decls: Vec<V2Decl>
+}
+
+priv fn scoped_decls_slot_tag(slot: CatalogSlot) -> u8 {
+    match slot { .Accepted => 1, .Staged => 2 }
+}
+
+priv fn scoped_decls_file(cache_root: str, catalog: blood_core.ContentDigest, slot_tag: u8, wanted: Vec<str>) -> CheckoutFile {
+    let raw: Vec<u8> = []
+    bind.Pack.pack(catalog, mut raw.items)
+    bind.Pack.pack(slot_tag, mut raw.items)
+    bind.Pack.pack(wanted, mut raw.items)
+    let hex = qv2_hex(blood_core.digest(SCOPED_DECLS_TAG, raw))
+    // 16 fixed buckets keep on-disk entries O(1) while letting alternating targets stay warm,
+    // stored directly under `cache_root` alongside other catalog sidecars so repeat hits against
+    // the workspace seal do not materialize `$cache_root/selected`.
+    CheckoutFile { path: "$cache_root/scoped-decls-${hex[0..1]}", limit: SCOPED_DECLS_MAX_BYTES + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+priv fn qv2_scoped_decls_read(cache_root: str, catalog: blood_core.ContentDigest, slot: CatalogSlot, wanted: Vec<str>) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    if wanted.len() == 0 { return .None }
+    let tag = scoped_decls_slot_tag(slot)
+    let raw = scoped_decls_file(cache_root, catalog, tag, wanted).read() ?? return .None
+    let entry = (try blood.store_v2.open_envelope<ScopedDeclsEntry>(SCOPED_DECLS_TAG, raw.view_of())).ok() ?? return .None
+    if entry.catalog != catalog || entry.slot_tag != tag || entry.wanted != wanted || entry.decls.len() == 0 { return .None }
+    .Some(move entry.decls)
+}
+
+/// Persist a filtered `V2Decl` subset for `wanted` under `WriteCap` when it is at most half of
+/// `decls` and fits within `SCOPED_DECLS_MAX_BYTES`.
+priv fn qv2_scoped_decls_write(_cap: blood.drive.admit.WriteCap, cache_root: str, catalog: blood_core.ContentDigest, slot: CatalogSlot, wanted: Vec<str>, decls: Vec<V2Decl>) needs { std.sys.Fs } {
+    if wanted.len() == 0 || decls.len() == 0 { return }
+    // Keep every decl matching `wanted` under `.Workspace([])` (independent of `.Default(skip)`),
+    // with empty `disk_files` so an absent-from-catalog `.blood` operand also retains any
+    // same-titled declaration if an untracked/empty file later disappears; both
+    // `qv2_scoped_repeat_hit` and `qv2_host_roots` re-run `qv2_prepare_wanted` with live
+    // `disk_files` against this subset (and verbatim `r#` / `decl.path` matches stay preserved).
+    let prepared = qv2_prepare_wanted(decls.view_of(), wanted)
+    let subset: Vec<V2Decl> = []
+    for d in decls {
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if qv2_wanted_args(d, full, prepared, .Workspace([])) { subset.push(d.clone()) }
+    }
+    if subset.len() == 0 || subset.len() > decls.len() / 2 { return }
+    let tag = scoped_decls_slot_tag(slot)
+    let bytes = blood_core.packed(ScopedDeclsEntry { catalog, slot_tag: tag, wanted: wanted.clone(), decls: move subset })
+    if bytes.len() > SCOPED_DECLS_MAX_BYTES { return }
+    blood.drive_core.fs_make_store_dir_checked(cache_root) ?? return
+    let _ = scoped_decls_file(cache_root, catalog, tag, wanted).save(blood.store_v2.envelope(SCOPED_DECLS_TAG, bytes.view_of()))
+}
+
+/// Whether a scoped `blood check <names>` with zero imported edits is already proven clean by the
+/// workspace `BranchGreen` seal. Every matched declaration must exist in the pinned owner, and a
+/// `.Default(durable)` seal (which skips uncalled `trust: .Std` packages) only answers when none
+/// of the matched declarations belongs to a skipped package. Callers pass the current checkout
+/// digest for `--frozen` or exact-byte runs, or the matched seal's `held_checkout` digest for an
+/// unfrozen `records == 0` semantic no-op verified by `checkout_edit`.
+fn qv2_scoped_repeat_hit(mut owner: blood.store_v2.Session, request: blood.query.QueryRequest, catalog: blood_core.ContentDigest, checkout: blood_core.ContentDigest, decls: Vec<V2Decl>, root: str, names: Vec<str>) -> bool needs { std.sys.Fs } {
+    if request.index is .Selection || request.mode is .Cold { return false }
+    let raw_wanted = [qv2_target(root, arg) for arg in names]
+    let disk_files = qv2_existing_blood_files_fs(root, raw_wanted)
+    let wanted = qv2_prepare_wanted(decls.view_of(), raw_wanted, .All, disk_files)
+    let matched: Vec<bool> = [false for _ in 0..wanted.len()]
+    let any_matched = false
+    let all_non_durable = true
+    for d in decls {
+        let full = blood.declared_join(d.name.ns, d.name.label)
+        if !qv2_wanted_mark_args(d, full, wanted, .Workspace([]), mut matched) { continue }
+        if qv2_maybe_id(mut owner, d.name) is Option.None { return false }
+        any_matched = true
+        if request.durable.contains(d.name.pkg) { all_non_durable = false }
+    }
+    if !any_matched || !(owner.current_on_disk() ?? false) { return false }
+    for m in matched { if !m { return false } }
+    let pin = blood.query.CacheStamp.of(owner)
+    if owner.owner() != pin.fence { return false }
+    let ws_req = blood.query.QueryRequest { scope: .Workspace([]), catalog: .Some(catalog), checkout: .Some(checkout), ..request.clone() }
+    if blood.query.repeat_check(pin, ws_req) { return true }
+    if all_non_durable {
+        let def_req = blood.query.QueryRequest { scope: .Default(request.durable.clone()), catalog: .Some(catalog), checkout: .Some(checkout), ..request.clone() }
+        if blood.query.repeat_check(pin, def_req) { return true }
+    }
+    false
+}
+
+/// A test verdict rides the same report a check prints: each failed test refuses it and is named
+/// beside the checker's diagnostics.
+fn qv2_report_json(move report: V2Report, code: u8, failures: [str]) -> blood.diag.Rendered {
+    if failures.len() == 0 { return blood.diag.Rendered.json(report, code) }
+    let out = move report
+    let extra: Vec<str> = [line.clone() for line in failures]
+    extra.sort()
+    for line in move extra { out.diagnostics.push(move line) }
+    out.ok = false
+    out.records = 0
+    blood.diag.Rendered.json(out, 1u8)
+}
+
+/// Work varies with the hit path; keep it in JSON and profiles, not the verdict.
+priv fn qv2_clean(verb: str) -> blood.diag.Rendered {
+    let label = if verb == "check" { "clean" } else { verb.clone() }
+    blood.diag.Rendered { text: "ok: $verb\n", code: 0u8, doc: Option.Some(blood.diag.HumanDoc.Clean { verb: label }) }
+}
+
+/// The verdict one evaluation produced: every issue rendered from its packed fault, and the
+/// counters that say whether a cache answered.
+priv fn qv2_render_verdict(issues: [blood.query.QueryIssue], fmt: blood.diag.RenderFormat, verb: str, contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) -> blood.diag.Rendered {
+    // Sort by source location `(path, line, col)` with compact line tie-break, matching `--json`.
+    let want_compact = fmt is .Tty
+    let want_doc = !(fmt is .Json)
+    let empty_peers = Map.new<str, blood.diag.DiagSpanContext>()
+    let rows: Vec<VerdictRow> = []
+    let reported = blood.query.reported_issues(issues)
+    for issue in reported {
+        let .Some(groups) = qv2_diagnostic_groups(issue) else {
+            let err_line = "error: a fault this driver could not decode\n"
+            let frame: Option<blood.diag.DiagFrame> = if want_doc { Option.Some(blood.diag.DiagFrame { head: "a fault this driver could not decode" }) } else { Option.None }
+            rows.push(VerdictRow { sort: qv2_diag_sort_key(Option.None, err_line.clone()), line: err_line, frame })
+            continue
+        }
+        let context = contexts.get_cloned(issue.member)
+        for group in groups {
+            let compact = blood.diag.render_fault_with_context(group, context, .Compact)
+            let line = if fmt is .Compact { compact.clone() } else { blood.diag.render_fault_with_context(group, context, fmt) }
+            if !line.ends_with("\n") { line.push("\n") }
+            let frame: Option<blood.diag.DiagFrame> = if want_doc { Option.Some(blood.diag.build_fault_frame(group, context, empty_peers)) } else { Option.None }
+            let sort = qv2_diag_sort_key(blood.diag.fault_source_location(group, context), move compact)
+            rows.push(VerdictRow { sort, line, frame })
+        }
+    }
+    if rows.len() == 0 { return qv2_clean(verb) }
+    rows.sort_by(|a: VerdictRow, b: VerdictRow| -> std.Ordering { qv2_cmp_diag_sort_key(a.sort, b.sort) })
+    let text = ""
+    let compact_buf = ""
+    let frames: Vec<blood.diag.DiagFrame> = []
+    for row in rows {
+        text.push(row.line)
+        if want_compact {
+            compact_buf.push(row.sort.text)
+            if !row.sort.text.ends_with("\n") { compact_buf.push("\n") }
+        }
+        if row.frame is Option.Some(fr) { frames.push(fr.clone()) }
+    }
+    let count = rows.len()
+    let refused = reported.len()
+    let footer = "error: $refused definition(s) refused\n"
+    text.push(footer)
+    let compact_text: Option<str> = if want_compact {
+        compact_buf.push(footer)
+        Option.Some(move compact_buf)
+    } else {
+        Option.None
+    }
+    let doc: Option<blood.diag.HumanDoc> = if want_doc && frames.len() > 0u64 {
+        Option.Some(blood.diag.HumanDoc.Frames { frames, footer_count: count, footer_refused: refused })
+    } else {
+        Option.None
+    }
+    blood.diag.Rendered { text, code: 1u8, doc, compact_text }
+}
+
+/// A cold K2 store is created once, then recovered as the branch it is. The cache lives beside
+/// it and is disposable; neither is the checkout's business.
+priv fn qv2_open(
+    dir: str,
+    backing: blood.store_v2.StdBacking,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
+    try { .Ok(blood.query.QuerySession.open(dir, backing)?) } catch {
+        blood.store_v2.DiskFault.Unavailable => .Err(.StaleBacking)
+        blood.store_v2.DiskFault.Superseded => .Err(.Superseded)
+        std.sys.IoError { kind, path } => {
+            let message = blood.drive_core.io_error_text(std.sys.io(kind, path), dir)
+            .Err(.OpenFailed { message })
+        }
+        fault => .Err(.OpenFailed { message: "store recovery failed: $fault" })
+    }
+}
+
+fn qv2_open_writer(
+    dir: str,
+    writer: u64,
+    branch: str,
+    backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Result<blood.store_v2.Session, str> needs { std.sys.Fs, std.sys.Process } {
+    match move admit_has_head(dir) {
+        .Ok(true) => return match qv2_open(dir, backing) {
+            .Ok(s) => .Ok(s)
+            .Err(err) => .Err(admit_open_error_text(err, dir))
+        }
+        .Ok(false) => ()
+        .Err(err) => return .Err(admit_open_error_text(err, dir))
+    }
+    let cuts = blood.store_v2.Cuts {}
+    try { blood.store_v2.initialize_atomic(dir, writer, branch, mut cuts)? } catch {
+        std.sys.IoError { kind, path } => return .Err("initialization failed at ${blood.drive_core.io_error_text(std.sys.io(kind, path), dir)}")
+        fault => return .Err("store initialization failed: $fault")
+    }
+    match qv2_open(dir, backing) {
+        .Ok(s) => .Ok(s)
+        .Err(err) => .Err(admit_open_error_text(err, dir))
+    }
+}
+
+priv fn qv2_mkdir(mut disk: blood.drive_core.Disk, dir: str) {
+    let _ = try {
+        if disk.is_system() {
+            provide { std.sys.SystemFs } { blood.drive_core.fs_make_store_dir_checked(dir)? }
+        } else {
+            blood.drive_core.disk_make_dir_all(mut disk, dir)?
+        }
+        Result<bool, bool>.Ok { value: true }
+    } catch {
+        _ => Result<bool, bool>.Err { error: true }
+    }
+}

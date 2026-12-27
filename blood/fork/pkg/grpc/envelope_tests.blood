@@ -1,0 +1,689 @@
+namespace grpc;
+
+priv fn env_frame_code(payload: [u8], encoding: Compression, limits: EnvelopeLimits) -> Code {
+    try {
+        let _ = frame_message(payload, encoding, limits)?;
+        .Ok
+    } catch {
+        Status { code, .. } => code
+    }
+}
+
+priv fn env_feed_code(mut d: Deframer, src: [u8]) -> Code {
+    let out: Vec<Vec<u8>> = []
+    try {
+        d.feed(src, mut out)?;
+        .Ok
+    } catch {
+        Status { code, .. } => code
+    }
+}
+
+@overflow(wrap)
+priv fn env_rand(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+priv fn env_incompressible(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let st: u64 = 1u64
+    for _i in 0..len {
+        out.push((env_rand(mut st) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn env_finish_code(d: Deframer) -> Code {
+    try {
+        d.finish()?;
+        .Ok
+    } catch {
+        Status { code, .. } => code
+    }
+}
+
+test "frame wraps payloads in the five-byte envelope including empty messages" {
+    let limits = EnvelopeLimits.default()
+    let f = frame_message(b"hello", .Identity, limits)?
+    assert f.len() == 10
+    assert f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 0 && f[4] == 5
+    assert f[5] == 'h' && f[6] == 'e' && f[7] == 'l' && f[8] == 'l' && f[9] == 'o'
+    let e = frame_message(b"", .Identity, limits)?
+    assert e.len() == 5 && e[0] == 0 && e[4] == 0
+}
+
+test "deframer handles byte-at-a-time fragmentation and coalesced messages" {
+    let limits = EnvelopeLimits.default()
+    let one = frame_message(b"one", .Identity, limits)?
+    let two = frame_message(b"two", .Identity, limits)?
+    let empty = frame_message(b"", .Identity, limits)?
+    let wire: Vec<u8> = []
+    wire.push_bytes(one.view_of())
+    wire.push_bytes(two.view_of())
+    wire.push_bytes(empty.view_of())
+    let d = Deframer.new(.Identity, limits)
+    let out: Vec<Vec<u8>> = []
+    let view = wire.view_of()
+    for i in 0..view.len {
+        let byte: [u8; 1] = [view[i]]
+        d.feed(byte, mut out)?
+    }
+    assert out.len() == 3
+    assert std.bytes.eq(out[0].view_of(), b"one")
+    assert std.bytes.eq(out[1].view_of(), b"two")
+    assert out[2].len() == 0
+    d.finish()?
+    assert !d.is_pending()
+}
+
+test "deframer emits coalesced frames and splits a prefix across feeds" {
+    let limits = EnvelopeLimits.default()
+    let one = frame_message(b"abc", .Identity, limits)?
+    let two = frame_message(b"defg", .Identity, limits)?
+    let d = Deframer.new(.Identity, limits)
+    let out: Vec<Vec<u8>> = []
+    d.feed(one.view_of()[0..2], mut out)?
+    assert out.len() == 0 && d.is_pending()
+    assert env_finish_code(d) is .Internal
+    let rest: Vec<u8> = []
+    rest.push_bytes(one.view_of()[2..one.len()])
+    rest.push_bytes(two.view_of())
+    d.feed(rest.view_of(), mut out)?
+    assert out.len() == 2
+    assert std.bytes.eq(out[0].view_of(), b"abc")
+    assert std.bytes.eq(out[1].view_of(), b"defg")
+    d.finish()?
+}
+
+test "deframer enforces receive, send and flag limits with typed status codes" {
+    let small = EnvelopeLimits { max_recv_message_bytes: 4, max_send_message_bytes: 4 }
+    assert env_frame_code(b"12345", .Identity, small) is .ResourceExhausted
+    let ok = frame_message(b"1234", .Identity, small)?
+    let d = Deframer.new(.Identity, small)
+    let out: Vec<Vec<u8>> = []
+    d.feed(ok.view_of(), mut out)?
+    assert out.len() == 1 && std.bytes.eq(out[0].view_of(), b"1234")
+    let big = Deframer.new(.Identity, small)
+    let hdr: [u8; 5] = [0u8, 0, 0, 0, 5]
+    assert env_feed_code(mut big, hdr) is .ResourceExhausted
+    assert env_feed_code(mut big, b"x") is .Internal
+    let badflag = Deframer.new(.Identity, small)
+    let f2: [u8; 5] = [2u8, 0, 0, 0, 0]
+    assert env_feed_code(mut badflag, f2) is .Internal
+    let flag_no_gzip = Deframer.new(.Identity, small)
+    let f1: [u8; 5] = [1u8, 0, 0, 0, 0]
+    assert env_feed_code(mut flag_no_gzip, f1) is .Internal
+}
+
+test "deframer tails reject partial header and partial body and finish cleanly when empty" {
+    let limits = EnvelopeLimits.default()
+    let d = Deframer.new(.Identity, limits)
+    let out: Vec<Vec<u8>> = []
+    d.feed(b"\x00\x01", mut out)?
+    assert d.is_pending() && out.len() == 0
+    assert env_finish_code(d) is .Internal
+    let b = Deframer.new(.Identity, limits)
+    let hdr: [u8; 5] = [0u8, 0, 0, 0, 3]
+    b.feed(hdr, mut out)?
+    assert b.is_pending() && out.len() == 0
+    assert env_finish_code(b) is .Internal
+    let clean = Deframer.new(.Identity, limits)
+    clean.finish()?
+    assert !clean.is_pending()
+}
+
+test "gzip framing round-trips, accepts uncompressed frames, and rejects corrupt streams" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 1_000_000, max_send_message_bytes: 1_000_000 }
+    let big: Vec<u8> = []
+    for i: u64 in 0..4096 { big.push((i % 251).to_u8()) }
+    let zipped = frame_message(big.view_of(), .Gzip, limits)?
+    assert zipped[0] == 1 && zipped.len() < big.len() + 5
+    let d = Deframer.new(.Gzip, limits)
+    let out: Vec<Vec<u8>> = []
+    d.feed(zipped.view_of(), mut out)?
+    assert out.len() == 1 && std.bytes.eq(out[0].view_of(), big.view_of())
+    let raw = frame_message(b"raw", .Identity, limits)?
+    let mixed: Vec<u8> = []
+    mixed.push_bytes(zipped.view_of())
+    mixed.push_bytes(raw.view_of())
+    let d2 = Deframer.new(.Gzip, limits)
+    let out2: Vec<Vec<u8>> = []
+    d2.feed(mixed.view_of(), mut out2)?
+    assert out2.len() == 2 && std.bytes.eq(out2[1].view_of(), b"raw")
+    let corrupt: [u8; 9] = [1u8, 0, 0, 0, 4, 255, 255, 255, 255]
+    let d3 = Deframer.new(.Gzip, limits)
+    assert env_feed_code(mut d3, corrupt) is .Internal
+    let empty_gz = frame_message(b"", .Gzip, limits)?
+    let d4 = Deframer.new(.Gzip, limits)
+    let out4: Vec<Vec<u8>> = []
+    d4.feed(empty_gz.view_of(), mut out4)?
+    assert out4.len() == 1 && out4[0].len() == 0
+}
+
+test "gzip decompression is bounded by max_recv_message_bytes before expansion" {
+    let loose = EnvelopeLimits { max_recv_message_bytes: 20_000, max_send_message_bytes: 20_000 }
+    let zeros: Vec<u8> = []
+    for _i: u64 in 0..10_000 { zeros.push(0u8) }
+    let bomb = frame_message(zeros.view_of(), .Gzip, loose)?
+    assert bomb.len() < 1_000
+    let tight = EnvelopeLimits { max_recv_message_bytes: 1_000, max_send_message_bytes: 20_000 }
+    let d = Deframer.new(.Gzip, tight)
+    assert env_feed_code(mut d, bomb.view_of()) is .ResourceExhausted
+}
+test "gzip receive size is exact at the boundary and rejects one byte more" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 32, max_send_message_bytes: 32 }
+    let payload: Vec<u8> = []
+    for i: u64 in 0..32 { payload.push((i % 7).to_u8()) }
+    let f = frame_message(payload.view_of(), .Gzip, limits)?
+    let d = Deframer.new(.Gzip, limits)
+    let out: Vec<Vec<u8>> = []
+    d.feed(f.view_of(), mut out)?
+    assert out.len() == 1 && out[0].len() == 32
+    assert std.bytes.eq(out[0].view_of(), payload.view_of())
+    let tight = EnvelopeLimits { max_recv_message_bytes: 31, max_send_message_bytes: 32 }
+    let d2 = Deframer.new(.Gzip, tight)
+    let out2: Vec<Vec<u8>> = []
+    assert env_feed_code(mut d2, f.view_of()) is .ResourceExhausted
+    // Send limit applies to the uncompressed payload before compression.
+    let send_tight = EnvelopeLimits { max_recv_message_bytes: 32, max_send_message_bytes: 31 }
+    assert env_frame_code(payload.view_of(), .Gzip, send_tight) is .ResourceExhausted
+}
+
+test "gzip compression overhead is accepted within the receive message limit" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 100, max_send_message_bytes: 100 }
+    let payload = env_incompressible(100)
+    let zipped = frame_message(payload.view_of(), .Gzip, limits)?
+    assert zipped[0] == 1 && zipped.len() > 105
+    let d = Deframer.new(.Gzip, limits)
+    let out: Vec<Vec<u8>> = []
+    d.feed(zipped.view_of(), mut out)?
+    assert out.len() == 1 && out[0].len() == 100
+    assert std.bytes.eq(out[0].view_of(), payload.view_of())
+    d.finish()?
+    let plain = frame_message(payload.view_of(), .Identity, limits)?
+    let d2 = Deframer.new(.Identity, limits)
+    let out2: Vec<Vec<u8>> = []
+    d2.feed(plain.view_of(), mut out2)?
+    assert out2.len() == 1 && std.bytes.eq(out2[0].view_of(), payload.view_of())
+    let one_more = env_incompressible(101)
+    let send_more = EnvelopeLimits { max_recv_message_bytes: 100, max_send_message_bytes: 101 }
+    let zipped_more = frame_message(one_more.view_of(), .Gzip, send_more)?
+    let d3 = Deframer.new(.Gzip, limits)
+    assert env_feed_code(mut d3, zipped_more.view_of()) is .ResourceExhausted
+    let plain_more = frame_message(one_more.view_of(), .Identity, send_more)?
+    let d4 = Deframer.new(.Identity, limits)
+    assert env_feed_code(mut d4, plain_more.view_of()) is .ResourceExhausted
+    // Multi-block gzip overhead stays within the ceiling too.
+    let large_limits = EnvelopeLimits { max_recv_message_bytes: 100_000, max_send_message_bytes: 100_000 }
+    let large = env_incompressible(100_000)
+    let large_zip = frame_message(large.view_of(), .Gzip, large_limits)?
+    assert large_zip.len() > 100_005
+    let dl = Deframer.new(.Gzip, large_limits)
+    let outl: Vec<Vec<u8>> = []
+    dl.feed(large_zip.view_of(), mut outl)?
+    assert outl.len() == 1 && std.bytes.eq(outl[0].view_of(), large.view_of())
+}
+
+/// Builds an independent RFC 1952 gzip member using 16,383-byte stored DEFLATE blocks (matching
+/// zlib/Go worst-case incompressible framing) plus a final empty stored block.
+priv fn env_zlib_stored_gzip(payload: [u8]) -> Vec<u8> {
+    let gz: Vec<u8> = [0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8]
+    let pos: u64 = 0
+    while pos < payload.len {
+        let rem: u64 = payload.len - pos
+        let blk: u64 = if rem > 16_383u64 { 16_383u64 } else { rem }
+        let blen: u16 = blk.to_u16()
+        let nlen: u16 = blen ^ 0xffffu16
+        gz.push(0u8)
+        gz.push((blen & 0xffu16).to_u8())
+        gz.push((blen >> 8u16).to_u8())
+        gz.push((nlen & 0xffu16).to_u8())
+        gz.push((nlen >> 8u16).to_u8())
+        for i in 0..blk { gz.push(payload[pos + i]) }
+        pos += blk
+    }
+    // Final empty stored block (BFINAL=1, BTYPE=00, LEN=0, NLEN=0xffff).
+    for b in [1u8, 0u8, 0u8, 0xffu8, 0xffu8] { gz.push(b) }
+    let crc: u32 = std.hash.crc32(payload)
+    let isize: u32 = (payload.len & 0xffff_ffffu64).to_u32()
+    for b in [
+        (crc & 0xffu32).to_u8(), ((crc >> 8u32) & 0xffu32).to_u8(), ((crc >> 16u32) & 0xffu32).to_u8(), ((crc >> 24u32) & 0xffu32).to_u8(),
+        (isize & 0xffu32).to_u8(), ((isize >> 8u32) & 0xffu32).to_u8(), ((isize >> 16u32) & 0xffu32).to_u8(), ((isize >> 24u32) & 0xffu32).to_u8(),
+    ] { gz.push(b) }
+    gz
+}
+
+priv fn env_header_only(flag: u8, len: u64) -> [u8; 5] {
+    [flag, ((len >> 24) & 0xffu64).to_u8(), ((len >> 16) & 0xffu64).to_u8(), ((len >> 8) & 0xffu64).to_u8(), (len & 0xffu64).to_u8()]
+}
+
+test "compressed frame above the worst-case gzip ceiling is rejected before buffering" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 100, max_send_message_bytes: 100 }
+    let ceil: u64 = gzip_envelope_ceiling(100)
+    assert ceil == 133u64 && gzip_envelope_ceiling(4_194_304) == 4_195_617u64
+    // Header at exact ceiling is accepted (pending body); ceiling + 1 fails ResourceExhausted.
+    let d_exact = Deframer.new(.Gzip, limits)
+    assert env_feed_code(mut d_exact, env_header_only(1u8, ceil)) is .Ok
+    let d_over = Deframer.new(.Gzip, limits)
+    assert env_feed_code(mut d_over, env_header_only(1u8, ceil + 1)) is .ResourceExhausted
+    assert env_feed_code(mut d_over, b"x") is .Internal
+    // Identity rejects compressed flag with Internal even when length exceeds the ceiling.
+    let d_id = Deframer.new(.Identity, limits)
+    assert env_feed_code(mut d_id, env_header_only(1u8, ceil + 1000)) is .Internal
+    // Independent 16,383-byte stored-block gzip (zlib/Go worst case) at 65,536 bytes passes.
+    let ext_limits = EnvelopeLimits { max_recv_message_bytes: 65_536, max_send_message_bytes: 65_536 }
+    let ext_payload = env_incompressible(65_536)
+    let ext_gz = env_zlib_stored_gzip(ext_payload.view_of())
+    assert ext_gz.len() == 65_584u64
+    let ext_wire = envelope_wire(ext_gz.view_of(), 1u8)?
+    let d_ext = Deframer.new(.Gzip, ext_limits)
+    let ext_out: Vec<Vec<u8>> = []
+    d_ext.feed(ext_wire.view_of(), mut ext_out)?
+    assert ext_out.len() == 1 && std.bytes.eq(ext_out[0].view_of(), ext_payload.view_of())
+}
+
+test "compressed receive limits handle zero and u64 MAX without overflow" {
+    let recv_zero = EnvelopeLimits { max_recv_message_bytes: 0, max_send_message_bytes: 0 }
+    let send_any = EnvelopeLimits { max_recv_message_bytes: 1_000_000, max_send_message_bytes: 1_000_000 }
+    let empty_gz = frame_message(b"", .Gzip, send_any)?
+    assert empty_gz[0] == 1 && empty_gz.len() > 0
+    let d = Deframer.new(.Gzip, recv_zero)
+    let out: Vec<Vec<u8>> = []
+    d.feed(empty_gz.view_of(), mut out)?
+    assert out.len() == 1 && out[0].len() == 0
+    d.finish()?
+    let one_gz = frame_message(b"x", .Gzip, send_any)?
+    let d1 = Deframer.new(.Gzip, recv_zero)
+    assert env_feed_code(mut d1, one_gz.view_of()) is .ResourceExhausted
+    let d2 = Deframer.new(.Gzip, recv_zero)
+    let huge: [u8; 5] = [1u8, 0, 0, 0x28u8, 0]
+    assert env_feed_code(mut d2, huge) is .ResourceExhausted
+    let max_limits = EnvelopeLimits { max_recv_message_bytes: std.u64.MAX, max_send_message_bytes: std.u64.MAX }
+    let payload = env_incompressible(100)
+    let frame = frame_message(payload.view_of(), .Gzip, max_limits)?
+    let d3 = Deframer.new(.Gzip, max_limits)
+    let out3: Vec<Vec<u8>> = []
+    d3.feed(frame.view_of(), mut out3)?
+    assert out3.len() == 1 && std.bytes.eq(out3[0].view_of(), payload.view_of())
+    let d4 = Deframer.new(.Gzip, max_limits)
+    let max_hdr: [u8; 5] = [1u8, 255, 255, 255, 255]
+    assert env_feed_code(mut d4, max_hdr) is .Ok
+}
+
+test "deframer pending state after header and gzip failures matches whole and split feeds" {
+    let small = EnvelopeLimits { max_recv_message_bytes: 4, max_send_message_bytes: 4 }
+    let send_ok = EnvelopeLimits { max_recv_message_bytes: 4, max_send_message_bytes: 64 }
+    let over_gz: Vec<u8> = []
+    for b in env_header_only(1u8, gzip_envelope_ceiling(4) + 1) { over_gz.push(b) }
+    let gz_big = frame_message(b"12345", .Gzip, send_ok)?
+    let wires: Vec<Vec<u8>> = [
+        [2u8, 0, 0, 0, 0],
+        [2u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8],
+        [2u8, 0, 0, 0, 2, 0x61u8, 0x62u8],
+        [1u8, 0, 0, 0, 0],
+        [1u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8],
+        [0u8, 0, 0, 0, 5],
+        [0u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8],
+        [0u8, 0, 0, 0, 5, 1, 2, 3, 4, 5],
+        move over_gz,
+        [0u8, 0, 0, 0, 0, 2, 0, 0, 0, 0],
+        [1u8, 0, 0, 0, 0],
+        [1u8, 0, 0, 0, 4, 0xffu8, 0xffu8, 0xffu8, 0xffu8],
+        move gz_big,
+    ]
+    let encs: Vec<Compression> = [
+        .Identity, .Identity, .Identity,
+        .Identity, .Identity,
+        .Identity, .Identity, .Identity,
+        .Gzip,
+        .Identity,
+        .Gzip, .Gzip, .Gzip,
+    ]
+    let codes: Vec<Code> = [
+        .Internal, .Internal, .Internal,
+        .Internal, .Internal,
+        .ResourceExhausted, .ResourceExhausted, .ResourceExhausted,
+        .ResourceExhausted,
+        .Internal,
+        .Internal, .Internal, .ResourceExhausted,
+    ]
+    let pendings: Vec<bool> = [
+        true, true, true,
+        true, true,
+        true, true, true,
+        true,
+        true,
+        false, false, false,
+    ]
+    let cuts: Vec<u64> = [2, 2, 2, 2, 2, 2, 2, 2, 2, 7, 2, 2, 2]
+    for i in 0..wires.len() {
+        let view = wires[i].view_of()
+        let whole = Deframer.new(encs[i], small)
+        assert env_feed_code(mut whole, view) == codes[i]
+        assert whole.is_pending() == pendings[i]
+        assert env_feed_code(mut whole, b"x") is .Internal
+        assert env_finish_code(whole) is .Internal
+        let split = Deframer.new(encs[i], small)
+        assert env_feed_code(mut split, view[0..cuts[i]]) is .Ok && split.is_pending()
+        assert env_feed_code(mut split, view[cuts[i]..view.len]) == codes[i]
+        assert split.is_pending() == pendings[i]
+        assert env_feed_code(mut split, b"x") is .Internal
+        assert env_finish_code(split) is .Internal
+    }
+    let hb = Deframer.new(.Gzip, small)
+    let corrupt: Vec<u8> = [1u8, 0, 0, 0, 4, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let cv = corrupt.view_of()
+    assert env_feed_code(mut hb, cv[0..5]) is .Ok && hb.is_pending()
+    assert env_feed_code(mut hb, cv[5..cv.len]) is .Internal && !hb.is_pending()
+    assert env_finish_code(hb) is .Internal
+}
+
+test "deframer_feed_bounded stops before decoding or buffering frames past the queue budget" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 65_536, max_send_message_bytes: 65_536 }
+    // 1. Coalesced frames past max_messages: frame 2 (and trailing corrupt gzip) is never decompressed.
+    let ok_gz = frame_message(b"ok", .Gzip, limits)?
+    let bad_gz: [u8; 9] = [1u8, 0, 0, 0, 4, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let wire: Vec<u8> = []
+    wire.push_bytes(ok_gz.view_of())
+    wire.push_bytes(bad_gz)
+    for _ in 0..50 { wire.push_bytes(bad_gz) }
+    let d1 = Deframer.new(.Gzip, limits)
+    let out1: Vec<Vec<u8>> = []
+    let q1: bool = false
+    let err1: Option<Status> = try {
+        deframer_feed_bounded(mut d1, wire.view_of(), mut out1, true, 1, 1024, 1, 1024, true, mut q1)?
+        .None
+    } catch { st => .Some(st) }
+    assert q1 && out1.len() == 1u64
+    let .Some(st1) = err1 else { assert false; return }
+    assert st1.code is .ResourceExhausted && st1.message == "per-call receive queue limit exceeded"
+    assert d1.is_pending()
+
+    // 2. Uncompressed header exceeding total max_bytes fails immediately without buffering.
+    let d2 = Deframer.new(.Identity, limits)
+    let out2: Vec<Vec<u8>> = []
+    let q2: bool = false
+    let big_hdr: [u8; 5] = [0u8, 0, 0, 0x04u8, 0]
+    let err2: Option<Status> = try {
+        deframer_feed_bounded(mut d2, big_hdr, mut out2, true, 4, 64, 4, 64, true, mut q2)?
+        .None
+    } catch { st => .Some(st) }
+    assert q2 && out2.len() == 0u64 && d2.body.len() == 0u64
+    let .Some(st2) = err2 else { assert false; return }
+    assert st2.code is .ResourceExhausted && st2.message == "per-call receive queue limit exceeded"
+
+    // 3. Invalid flag on frame 2 still fails Internal before queue-budget rejection.
+    let d3 = Deframer.new(.Identity, limits)
+    let out3: Vec<Vec<u8>> = []
+    let q3: bool = false
+    let bad_flag: [u8; 10] = [0u8, 0, 0, 0, 0, 2u8, 0, 0, 0, 0]
+    let err3: Option<Status> = try {
+        deframer_feed_bounded(mut d3, bad_flag, mut out3, true, 1, 64, 1, 64, true, mut q3)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q3
+    let .Some(st3) = err3 else { assert false; return }
+    assert st3.code is .Internal
+
+    // 4. Single compressed frame exceeding max_recv_message_bytes (< max_bytes) keeps per-message error.
+    let small_limits = EnvelopeLimits { max_recv_message_bytes: 4, max_send_message_bytes: 64 }
+    let five_gz = frame_message(b"12345", .Gzip, limits)?
+    let d4 = Deframer.new(.Gzip, small_limits)
+    let out4: Vec<Vec<u8>> = []
+    let q4: bool = false
+    let err4: Option<Status> = try {
+        deframer_feed_bounded(mut d4, five_gz.view_of(), mut out4, true, 4, 100, 4, 100, true, mut q4)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q4
+    let .Some(st4) = err4 else { assert false; return }
+    assert st4.code is .ResourceExhausted && st4.message == "decompressed message exceeds limit"
+}
+
+test "bounded deframer rejects partial compressed frames exceeding total_max_bytes ceiling before buffering" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 4_194_304, max_send_message_bytes: 4_194_304 }
+    let q_cap: u64 = 16u64
+    let ceil: u64 = gzip_envelope_ceiling(q_cap)
+
+    // Whole 5-byte header at exact ceiling is accepted as pending; ceiling + 1 fails queue limit before buffering.
+    let d_ok = Deframer.new(.Gzip, limits)
+    let out_ok: Vec<Vec<u8>> = []
+    let q_ok: bool = false
+    deframer_feed_bounded(mut d_ok, env_header_only(1u8, ceil), mut out_ok, true, 4, q_cap, 4, q_cap, true, mut q_ok)?
+    assert d_ok.is_pending() && !q_ok && out_ok.is_empty()
+
+    let hdr_over: [u8; 5] = env_header_only(1u8, ceil + 1u64)
+    let d_over = Deframer.new(.Gzip, limits)
+    let out_over: Vec<Vec<u8>> = []
+    let q_over: bool = false
+    let err_over: Option<Status> = try {
+        deframer_feed_bounded(mut d_over, hdr_over, mut out_over, true, 4, q_cap, 4, q_cap, true, mut q_over)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_over && d_over.is_pending()
+    let .Some(st_over) = err_over else { assert false; return }
+    assert st_over.code is .ResourceExhausted && st_over.message == "per-call receive queue limit exceeded"
+
+    // Split-header path (1 byte then 4 bytes) enforces the exact same ceiling and flag precedence.
+    let d_split = Deframer.new(.Gzip, limits)
+    let out_split: Vec<Vec<u8>> = []
+    let q_split: bool = false
+    deframer_feed_bounded(mut d_split, hdr_over[0..1], mut out_split, true, 4, q_cap, 4, q_cap, true, mut q_split)?
+    let err_split: Option<Status> = try {
+        deframer_feed_bounded(mut d_split, hdr_over[1..5], mut out_split, true, 4, q_cap, 4, q_cap, true, mut q_split)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_split && d_split.is_pending()
+    let .Some(st_split) = err_split else { assert false; return }
+    assert st_split.code is .ResourceExhausted && st_split.message == "per-call receive queue limit exceeded"
+}
+
+test "bounded deframer rejects partial trailing frames without buffering when non-draining" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 1_048_576, max_send_message_bytes: 1_048_576 }
+    let first_id: Vec<u8> = frame_message(b"one", .Identity, limits)?
+    let first_gz: Vec<u8> = frame_message(b"one", .Gzip, limits)?
+
+    // 1. Coalesced complete frame + partial identity frame rejects before buffering when allow_partial_when_full == false.
+    let wire_id: Vec<u8> = []
+    wire_id.push_bytes(first_id.view_of())
+    wire_id.push_bytes([0u8, 0u8, 0u8, 0x04u8, 0u8, 0x41u8, 0x42u8])
+    let d_id = Deframer.new(.Identity, limits)
+    let out_id: Vec<Vec<u8>> = []
+    let q_id: bool = false
+    let err_id: Option<Status> = try {
+        deframer_feed_bounded(mut d_id, wire_id.view_of(), mut out_id, true, 1u64, std.u64.MAX, 1u64, std.u64.MAX, false, mut q_id)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_id && out_id.len() == 1u64 && d_id.body.len() == 0u64 && d_id.body.cap() == 0u64 && d_id.is_pending()
+    let .Some(st_id) = err_id else { assert false; return }
+    assert st_id.code is .ResourceExhausted
+
+    // 2. Draining callers (allow_partial_when_full == true) still buffer a partial trailing frame when total_max_msgs >= 1.
+    let d_drain = Deframer.new(.Identity, limits)
+    let out_drain: Vec<Vec<u8>> = []
+    let q_drain: bool = false
+    deframer_feed_bounded(mut d_drain, wire_id.view_of(), mut out_drain, true, 1u64, 4096u64, 1u64, 4096u64, true, mut q_drain)?
+    assert !q_drain && out_drain.len() == 1u64 && d_drain.is_pending() && d_drain.body.len() == 2u64
+
+    // 3. Continuation fragment of an already-started frame is rejected when non-draining with rem_msgs == 0.
+    let q_cont: bool = false
+    let err_cont: Option<Status> = try {
+        deframer_feed_bounded(mut d_drain, b"CD", mut out_drain, true, 0u64, std.u64.MAX, 1u64, std.u64.MAX, false, mut q_cont)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_cont && d_drain.header_len == 5u64 && d_drain.is_pending() && d_drain.poisoned && d_drain.body.len() == 0u64
+    let .Some(st_cont) = err_cont else { assert false; return }
+    assert st_cont.code is .ResourceExhausted
+
+    // 4. Coalesced complete gzip frame + partial gzip frame rejects before buffering when non-draining.
+    let wire_gz: Vec<u8> = []
+    wire_gz.push_bytes(first_gz.view_of())
+    wire_gz.push_bytes([1u8, 0u8, 0x04u8, 0u8, 0u8, 0x1fu8, 0x8bu8])
+    let d_gz = Deframer.new(.Gzip, limits)
+    let out_gz: Vec<Vec<u8>> = []
+    let q_gz: bool = false
+    let err_gz: Option<Status> = try {
+        deframer_feed_bounded(mut d_gz, wire_gz.view_of(), mut out_gz, true, 1u64, std.u64.MAX, 1u64, std.u64.MAX, false, mut q_gz)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_gz && out_gz.len() == 1u64 && d_gz.body.len() == 0u64 && d_gz.body.cap() == 0u64 && d_gz.is_pending()
+    let .Some(st_gz) = err_gz else { assert false; return }
+    assert st_gz.code is .ResourceExhausted
+
+    // 5. Split 5-byte header on a follow-up non-draining feed with rem_msgs == 0 allocates no body.
+    let d_sp = Deframer.new(.Identity, limits)
+    let out_sp: Vec<Vec<u8>> = []
+    let q_sp: bool = false
+    deframer_feed_bounded(mut d_sp, [0u8, 0u8], mut out_sp, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_sp)?
+    assert !q_sp && d_sp.body.cap() == 0u64
+    let err_sp: Option<Status> = try {
+        deframer_feed_bounded(mut d_sp, [0x04u8, 0u8, 0u8, 0x41u8, 0x42u8], mut out_sp, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_sp)?
+        .None
+    } catch { st => .Some(st) }
+    assert q_sp && d_sp.body.len() == 0u64 && d_sp.body.cap() == 0u64
+    let .Some(st_sp) = err_sp else { assert false; return }
+    assert st_sp.code is .ResourceExhausted
+
+    // 6. Error precedence: invalid flag, compressed-without-gzip, and len > max_recv still win over queue cap.
+    let d_flag = Deframer.new(.Identity, limits)
+    let out_f: Vec<Vec<u8>> = []
+    let q_f: bool = false
+    let err_f: Option<Status> = try {
+        deframer_feed_bounded(mut d_flag, [2u8, 0u8, 0u8, 0u8, 4u8], mut out_f, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_f)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q_f
+    let .Some(st_f) = err_f else { assert false; return }
+    assert st_f.code is .Internal
+
+    let d_enc = Deframer.new(.Identity, limits)
+    let q_e: bool = false
+    let err_e: Option<Status> = try {
+        deframer_feed_bounded(mut d_enc, [1u8, 0u8, 0u8, 0u8, 4u8], mut out_f, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_e)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q_e
+    let .Some(st_e) = err_e else { assert false; return }
+    assert st_e.code is .Internal
+
+    let d_big = Deframer.new(.Identity, limits)
+    let q_b: bool = false
+    let err_b: Option<Status> = try {
+        deframer_feed_bounded(mut d_big, [0u8, 0u8, 0x10u8, 0u8, 1u8], mut out_f, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_b)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q_b
+    let .Some(st_b) = err_b else { assert false; return }
+    assert st_b.code is .ResourceExhausted && st_b.message == "received message exceeds limit"
+
+    let d_big_gz = Deframer.new(.Gzip, limits)
+    let q_bg: bool = false
+    let gz_over: u64 = gzip_envelope_ceiling(limits.max_recv_message_bytes) + 1u64
+    let err_bg: Option<Status> = try {
+        deframer_feed_bounded(mut d_big_gz, env_header_only(1u8, gz_over), mut out_f, true, 0u64, std.u64.MAX, 0u64, std.u64.MAX, false, mut q_bg)?
+        .None
+    } catch { st => .Some(st) }
+    assert !q_bg
+    let .Some(st_bg) = err_bg else { assert false; return }
+    assert st_bg.code is .ResourceExhausted && st_bg.message == "received message exceeds limit"
+}
+
+test "Deframer.feed fresh fast path preserves coalesced, split, flag, and error precedence" {
+    try {
+        let lim: EnvelopeLimits = EnvelopeLimits { max_recv_message_bytes: 16u64, max_send_message_bytes: 16u64 }
+        let d: Deframer = Deframer.new(.Gzip, lim)
+        let out: Vec<Vec<u8>> = []
+        // Coalesced empty + non-empty + compressed frame in one fresh buffer.
+        let f0: Vec<u8> = frame_message(b"", .Identity, lim)?
+        let f1: Vec<u8> = frame_message(b"hello", .Identity, lim)?
+        let f2: Vec<u8> = frame_message(b"world-gzip", .Gzip, lim)?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(f0.view_of())
+        buf.push_bytes(f1.view_of())
+        buf.push_bytes(f2.view_of())
+        d.feed(buf.view_of(), mut out)?
+        assert !d.is_pending() && out.len() == 3u64
+        assert out[0].len() == 0u64
+        assert std.bytes.eq(out[1].view_of(), b"hello")
+        assert std.bytes.eq(out[2].view_of(), b"world-gzip")
+
+        // Fresh partial body transition and completion.
+        out.clear()
+        let f3: Vec<u8> = frame_message(b"abcdef012345", .Identity, lim)?
+        d.feed(f3.view_of()[0u64..8u64], mut out)?
+        assert d.is_pending() && out.len() == 0u64
+        d.feed(f3.view_of()[8u64..f3.len()], mut out)?
+        assert !d.is_pending() && out.len() == 1u64
+        assert std.bytes.eq(out[0].view_of(), b"abcdef012345")
+
+        // Oversized frame on fresh fast path fails ResourceExhausted and marks pending/poisoned.
+        let d_big: Deframer = Deframer.new(.Identity, lim)
+        let big_hdr: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 17u8]
+        let big_err: Option<Status> = try { d_big.feed(big_hdr, mut out)?; .None } catch { st => .Some(st) }
+        assert d_big.is_pending()
+        let .Some(st_big) = big_err else { assert false; return }
+        assert st_big.code is .ResourceExhausted
+
+        // CallState.feed_data tracks exact queued_bytes across coalesced + partial frames.
+        let cs: CallState = CallState.new(1u32, std.u64.MAX, .Identity, lim, 4u64, 10u64)
+        cs.apply_initial_headers(parse_response_headers(response_headers(.Identity, Metadata.new()))?)?
+        let b_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+        b_ok.push_bytes(f1.view_of()) // 5 bytes
+        b_ok.push_bytes(f1.view_of()) // 5 bytes -> exact 10
+        cs.feed_data(b_ok.view_of())?
+        let f1b: Vec<u8> = frame_message(b"x", .Identity, lim)?
+        let q_err: Option<Status> = try { cs.feed_data(f1b.view_of())?; .None } catch { st => .Some(st) }
+        let .Some(st_q) = q_err else { assert false; return }
+        assert st_q.code is .ResourceExhausted
+
+    } catch {
+        _ => assert false
+    }
+}
+
+/// `count` copies of one gzip frame that inflates to 4 MiB of zeros from a few KiB.
+priv fn env_gzip_bomb(count: u64) -> Vec<u8> fails { Status } {
+    let limits = EnvelopeLimits.default()
+    let zeros: Vec<u8> = Vec.filled<u8>(limits.max_send_message_bytes, 0u8)
+    let frame: Vec<u8> = frame_message(zeros.view_of(), .Gzip, limits)?
+    let wire: Vec<u8> = []
+    for _ in 0..count { wire.push_bytes(frame.view_of()) }
+    wire
+}
+
+test "Deframer.feed bounds the total inflated size of coalesced gzip frames" {
+    let bomb = env_gzip_bomb(64u64)?
+    assert bomb.len() < 2_097_152u64
+    let d = Deframer.new(.Gzip, EnvelopeLimits.default())
+    let out: Vec<Vec<u8>> = []
+    // A leading identity frame takes the fresh fast path before reaching the gzip frames.
+    let wire: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 1u8, 7u8]
+    wire.push_bytes(bomb.view_of())
+    let err: Option<Status> = try { d.feed(wire.view_of(), mut out)?; .None } catch { st => .Some(st) }
+    let .Some(st) = err else { assert false; return }
+    assert st.code is .ResourceExhausted
+    let total: u64 = 0u64
+    for m in out { total += m.len() }
+    assert out.len() == 17u64
+    assert total <= FEED_MAX_INFLATED_BYTES + wire.len()
+    assert env_finish_code(d) is .Internal
+}
+
+test "ServerCall.feed_deframer rejects coalesced gzip frames split across feeds" {
+    let bomb = env_gzip_bomb(64u64)?
+    let call = ServerCall.new(1u32, "/test/bomb", Metadata.new(), .Gzip, .None, EnvelopeLimits.default(), .Open)
+    let out: Vec<Vec<u8>> = []
+    call.feed_deframer(bomb.view_of()[0u64..100u64], mut out)?
+    assert out.len() == 0u64
+    let err: Option<Status> = try {
+        call.feed_deframer(bomb.view_of()[100u64..bomb.len()], mut out)?
+        .None
+    } catch { st => .Some(st) }
+    let .Some(st) = err else { assert false; return }
+    assert st.code is .ResourceExhausted
+    // Four 4 MiB messages reach the server's 16 MiB per-feed receive budget.
+    assert out.len() == 4u64
+}

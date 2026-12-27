@@ -1,0 +1,838 @@
+/// Single/set bitmask computation, L1 memoization, and override stops.
+namespace grammar;
+
+@inline(always)
+priv fn set_tok_bit_to(mut out: [u32], tid: u32, val: bool) {
+    let w: u64 = (tid >> 5u32).to_u64();
+    let bit: u32 = 1u32 << (tid & 31u32);
+    if val { out[w] = out[w] | bit; } else { out[w] = out[w] & (bit ^ 0xffff_ffffu32); };
+}
+
+@inline(always)
+priv fn bitmask_after_next(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState, next: u32) -> Option<MachineState> {
+    let after_st: MachineState = st_in;
+    after_st.pc = next;
+    after_st.sub = 0u32;
+    after_st.min_rem = 0u32;
+    after_st.max_rem = 0u32;
+    if !g.has_forks && !normalize_eps_det(g, mut ar, mut after_st) { return .None };
+    .Some(after_st)
+}
+
+/// Core uncached single-state bitmask evaluation into `out[0..mw]`.
+/// Moves `m.arena` out and truncates any temporary stack frames back to `fmark` on exit.
+priv fn compute_bitmask_single_uncached(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    st: MachineState,
+    mut out: [u32],
+) {
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    let fmark: u64 = ar.frames.len();
+    compute_bitmask_single_body(v, g, mut m, mut ar, fmark, st, mut out);
+    truncate_frames(mut ar, fmark);
+    m.arena = move ar;
+}
+
+priv fn compute_bitmask_single_body(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    mut ar: VmArena,
+    fmark: u64,
+    st: MachineState,
+    mut out: [u32],
+) {
+    let mw: u64 = v.mask_words.to_u64();
+    let inst: Inst = g.insts[st.pc.to_u64()];
+
+    // Fast Path 1: Inside JSON String at clean character boundary (`O(1)` Dynamic-Horizon
+    // counter-automaton!). The base mask is ONE copy of the pre-OR'd `combined_close0_le` slab
+    // (`clean | part | exact_close`); only `suffix_len > 0` close candidates need grammar steps,
+    // and those are grouped by `first_b` so each reachable first byte is stepped ONCE.
+    if inst is .Str { bounded, next, .. } && st.sub == STR_CLEAN.to_u32() && v.dialect == g.dialect {
+        let use_unbounded_tbl: bool = v.use_separate_bounded && !bounded;
+        let max_r: u32 = st.max_rem;
+        let min_r: u32 = st.min_rem;
+        let long_branch: bool = false;
+        let hi_b: u64 = 0u64;
+        // `min_r == 0` (100% of A, B1, B3 and every step past `minLength`): one copy of the
+        // pre-OR'd slab. Below `minLength` the base is the same slab without the exact-close bits
+        // plus the few close tokens inside `[min_r, hi_b]`, so no whole-mask rewrite is needed.
+        if use_unbounded_tbl {
+            let cs: [u32] = v.str_unbounded.combined_close0_le.view_of()[0..mw];
+            copy_words_fast(cs, mut out, mw);
+        } else {
+            let scap: u32 = v.str_bounded.slab_cap;
+            let ubkt: u32 = v.str_bounded.unbounded_bucket;
+            if max_r <= scap {
+                hi_b = max_r.to_u64();
+            } else if max_r > v.max_tok_chars {
+                hi_b = ubkt.to_u64();
+            } else {
+                long_branch = true;
+                hi_b = scap.to_u64();
+            };
+            let base: u64 = hi_b * mw;
+            let cs: [u32] = v.str_bounded.combined_close0_le.view_of()[base..(base + mw)];
+            copy_words_fast(cs, mut out, mw);
+            if long_branch {
+                for li in 0..v.str_bounded.long_str_toks.len() {
+                    let lt: LongStrTok = v.str_bounded.long_str_toks[li];
+                    let ok_l: bool = if lt.is_part { lt.chars < max_r } else { lt.chars <= max_r };
+                    if ok_l { close_set_tok_bit(mut out, lt.tok_id); };
+                };
+            };
+            if min_r > 0u32 {
+                // Dynamic Horizon lower bound: clear exactly the exact-close tokens below `min_r`
+                // (each token has ONE codepoint count, so the bucket lists are disjoint and exact).
+                let lim: u64 = if min_r > (UNBOUNDED_LEN_BUCKET + 1u32) {
+                    (UNBOUNDED_LEN_BUCKET + 1u32).to_u64()
+                } else {
+                    min_r.to_u64()
+                };
+                if v.str_bounded.exact_close_off.len() >= lim + 1u64 {
+                    let cend: u64 = v.str_bounded.exact_close_off[lim].to_u64();
+                    let ei2: u64 = 0u64;
+                    while ei2 < cend {
+                        let et: u32 = v.str_bounded.exact_close_toks[ei2];
+                        set_tok_bit_to(mut out, et, false);
+                        ei2 += 1u64;
+                    };
+                };
+            };
+        };
+        if min_r <= max_r {
+            if bitmask_after_next(g, mut ar, st, next) is .Some(after_st) {
+                let dat_v: [u8] = v.data.view_of();
+                let terminal: bool = g.insts[after_st.pc.to_u64()] is .Eof;
+                if use_unbounded_tbl {
+                    if min_r > 0u32 {
+                        // Single-bucket table: `close_cands` keeps exact-close tokens per length
+                        // bucket, so this stays bit-exact for the rare `min_r > 0` step.
+                        if min_r <= SHORT_LEN_CAP {
+                            let hb: u64 = (if max_r >= UNBOUNDED_LEN_BUCKET { UNBOUNDED_LEN_BUCKET } else { max_r }).to_u64();
+                            let cstart: u64 = v.str_unbounded.close_bucket_off[min_r.to_u64()].to_u64();
+                            let cend: u64 = v.str_unbounded.close_bucket_off[hb + 1u64].to_u64();
+                            eval_close_cands_fast(g, mut ar, after_st, dat_v, v.str_unbounded.close_cands.view_of(), cstart, cend, mut out);
+                        } else if min_r <= v.max_tok_chars {
+                            eval_long_close_cands(g, mut ar, after_st, dat_v, v.str_unbounded.long_close_cands.view_of(), min_r, max_r, mut out);
+                        };
+                    } else if !terminal {
+                        eval_close_by_fb(g, mut ar, fmark, after_st, dat_v, v.str_unbounded.by_fb_off.view_of(), v.str_unbounded.by_fb_cands.view_of(), 0u32, max_r, false, mut m, mut out);
+                    };
+                } else {
+                    if long_branch || (min_r > UNBOUNDED_LEN_BUCKET && hi_b == v.str_bounded.unbounded_bucket.to_u64()) {
+                        eval_long_close_cands(g, mut ar, after_st, dat_v, v.str_bounded.long_close_cands.view_of(), min_r, max_r, mut out);
+                    };
+                    if !terminal {
+                        eval_close_by_fb(g, mut ar, fmark, after_st, dat_v, v.str_bounded.by_fb_off.view_of(), v.str_bounded.by_fb_cands.view_of(), min_r, max_r, true, mut m, mut out);
+                    };
+                };
+            };
+        };
+        let eof_s: bool = can_eof_single(g, mut ar, st);
+        finalize_mask_tail_eof(v, m, eof_s, mut out);
+        return
+    };
+
+    // Fast Path 1b: Open object key (`DynExtraKey` backed by `build_excluded_key_dfa`).
+    // Reuses the precomputed unbounded string slab instead of walking the entire vocabulary trie.
+    if inst is .DynExtraKey { obj_id, extra_idx } && v.dialect == g.dialect {
+        let obj: DynObjTable = g.dyn_objs[obj_id.to_u64()];
+        let ex: DynExtraProp = g.dyn_extras[obj.extra_off.to_u64() + extra_idx.to_u64()];
+        let nt: u64 = ex.open_trie_states.to_u64();
+        if nt > 0u64 && st.sub >= 1u32 {
+            let ds: u64 = (st.sub - 1u32).to_u64();
+            let du: u64 = ex.key_dfa_id.to_u64();
+            let uses_tr: bool = g.dfas[du].uses_utf8_transducer;
+            let clean_start: bool = if uses_tr { st.utf8_state == QESC_CLEAN } else { true };
+            let root_accepts: bool = (g.dfas[du].accept[0] & 1u8) != 0u8;
+            let is_unconstrained: bool = (nt == 1u64 && ds == 0u64 && root_accepts) || ds == nt;
+            let is_root_excl: bool = !uses_tr && ds == 0u64 && !is_unconstrained;
+            if clean_start && (is_unconstrained || is_root_excl) && st.depth.to_u64() + 1u64 < MAX_STACK {
+                if v.use_separate_bounded {
+                    let cs: [u32] = v.str_unbounded.combined_close0_le.view_of()[0..mw];
+                    copy_words_fast(cs, mut out, mw);
+                } else {
+                    let base: u64 = v.str_bounded.unbounded_bucket.to_u64() * mw;
+                    let cs: [u32] = v.str_bounded.combined_close0_le.view_of()[base..(base + mw)];
+                    copy_words_fast(cs, mut out, mw);
+                };
+                let filter_nt: u64 = 0u64;
+                if is_root_excl {
+                    clear_excluded_exact_close_keys(v, g, du, nt, mut out);
+                    filter_nt = nt;
+                };
+                let after_st: MachineState = st;
+                if dyn_enter_extra_val(obj, ex, mut ar, mut after_st) {
+                    after_st.utf8_state = 0u8;
+                    after_st.esc_acc = 0u16;
+                    after_st.min_rem = 0u32;
+                    after_st.max_rem = 0u32;
+                    let norm_ok: bool = if !g.has_forks { normalize_eps_det(g, mut ar, mut after_st) } else { true };
+                    if norm_ok && !ar.limit_hit {
+                        let dat_v: [u8] = v.data.view_of();
+                        let v_offs: [u32] = v.offsets.view_of();
+                        if v.use_separate_bounded {
+                            eval_close_by_fb_ex(v_offs, g, mut ar, fmark, after_st, dat_v, v.str_unbounded.by_fb_off.view_of(), v.str_unbounded.by_fb_cands.view_of(), 0u32, NO_BOUND, du, filter_nt, false, mut m, mut out);
+                        } else {
+                            eval_close_by_fb_ex(v_offs, g, mut ar, fmark, after_st, dat_v, v.str_bounded.by_fb_off.view_of(), v.str_bounded.by_fb_cands.view_of(), 0u32, NO_BOUND, du, filter_nt, true, mut m, mut out);
+                        };
+                    };
+                };
+                finalize_mask_tail_eof(v, m, false, mut out);
+                return
+            };
+        };
+    };
+
+    // Fast Path 2: Inside `[char-class]{min,max}` Pattern String at clean boundary (`O(1)`)
+    if inst is .PatStr { pat_id, max_len, next, .. } && st.sub == 1u32 {
+        let pu: u64 = pat_id.to_u64();
+        // Materialize this matcher's `BuiltPatTable` slab on first use (O(1) lookup afterwards;
+        // the `CompiledGrammar` spec stays a 48-byte `@derive(Copy)` struct).
+        if m.lazy_pat_slot[pu] < 0i32 {
+            let pat_spec: PatTable = g.pats[pu];
+            if max_len > pat_spec.max_len_hint { pat_spec.max_len_hint = max_len; };
+            if st.max_rem > pat_spec.max_len_hint { pat_spec.max_len_hint = st.max_rem; };
+            let built: BuiltPatTable = build_pat_table_now(v, pat_spec);
+            let slot: i32 = m.lazy_pats.len().to_i32();
+            m.lazy_pats.push(move built);
+            m.lazy_pat_slot[pu] = slot;
+        };
+        let lu: u64 = m.lazy_pat_slot[pu].to_u64();
+        let max_b: u32 = m.lazy_pats[lu].max_bucket;
+        let slab_cap: u32 = m.lazy_pats[lu].slab_cap;
+        let max_tok: u32 = m.lazy_pats[lu].max_tok_chars;
+        let max_r: u32 = st.max_rem;
+        let min_r: u32 = st.min_rem;
+        let missing_short_ovf: bool = slab_cap < max_tok
+            && max_b < UNBOUNDED_LEN_BUCKET
+            && (max_r > slab_cap || min_r > slab_cap);
+        if !missing_short_ovf {
+            let scan_long_clean: bool = false;
+            let rc: u64 = if max_r <= slab_cap {
+                max_r.to_u64()
+            } else if max_r >= max_tok {
+                max_b.to_u64()
+            } else {
+                scan_long_clean = true;
+                slab_cap.to_u64()
+            };
+            let c_base: u64 = rc * mw;
+            let pcs: [u32] = m.lazy_pats[lu].clean_le.view_of()[c_base..(c_base + mw)];
+            let scan_long_part: bool = false;
+            let pm: u32 = if max_r >= NO_BOUND {
+                NO_BOUND
+            } else if max_r >= 1u32 {
+                max_r - 1u32
+            } else {
+                0u32
+            };
+            if max_r >= 1u32 && g.pats[pu].allow_u00_esc && m.lazy_pats[lu].has_part {
+                let rp: u64 = if pm <= slab_cap {
+                    pm.to_u64()
+                } else if pm >= max_tok {
+                    max_b.to_u64()
+                } else {
+                    scan_long_part = true;
+                    slab_cap.to_u64()
+                };
+                let p_base: u64 = rp * mw;
+                let pps: [u32] = m.lazy_pats[lu].part_le.view_of()[p_base..(p_base + mw)];
+                or_words_fast(pcs, pps, mut out, mw);
+            } else {
+                copy_words_fast(pcs, mut out, mw);
+            };
+            if scan_long_clean || scan_long_part {
+                for li in 0..m.lazy_pats[lu].long_str_toks.len() {
+                    let lt: LongStrTok = m.lazy_pats[lu].long_str_toks[li];
+                    let ok_l: bool = if lt.is_part {
+                        scan_long_part && lt.chars <= pm
+                    } else {
+                        scan_long_clean && lt.chars <= max_r
+                    };
+                    if ok_l { close_set_tok_bit(mut out, lt.tok_id); };
+                };
+            };
+            if min_r <= max_r && min_r <= max_tok {
+                if bitmask_after_next(g, mut ar, st, next) is .Some(after_st) {
+                    let dat_v: [u8] = v.data.view_of();
+                    let fast_hi: u32 = if max_r <= slab_cap { max_r } else if min_r <= max_b && max_r >= max_tok { max_b } else { slab_cap };
+                    let need_long: bool = max_r > slab_cap && !(min_r <= max_b && max_r >= max_tok);
+                    if !need_long || min_r <= slab_cap {
+                        let cstart: u64 = m.lazy_pats[lu].close_bucket_off[min_r.to_u64()].to_u64();
+                        let cend: u64 = m.lazy_pats[lu].close_bucket_off[fast_hi.to_u64() + 1u64].to_u64();
+                        eval_close_cands_fast(g, mut ar, after_st, dat_v, m.lazy_pats[lu].close_cands.view_of(), cstart, cend, mut out);
+                    };
+                    if need_long && !ar.limit_hit {
+                        eval_long_close_cands(g, mut ar, after_st, dat_v, m.lazy_pats[lu].long_close_cands.view_of(), min_r, max_r, mut out);
+                    };
+                };
+            };
+            finalize_mask_tail_eof(v, m, can_eof_single(g, mut ar, st), mut out);
+            return
+        };
+    };
+
+    // Fast Path 3: Free-text `TagDispatch` at UTF-8 boundary 0
+    if inst is .TagDispatch { td_id, .. } && st.utf8_state == 0u8 && g.tds[td_id.to_u64()].all_lt && v.dialect == g.dialect {
+        let fnl: [u32] = v.free_no_lt.view_of()[0..mw];
+        copy_words_fast(fnl, mut out, mw);
+        let dat_v: [u8] = v.data.view_of();
+        let ac_st: u64 = st.sub.to_u64();
+        let init_set_arr: [MachineState; 1] = [st];
+        if ac_st > 0u64 {
+            let tdu: u64 = td_id.to_u64();
+            let soff: u64 = g.tds[tdu].state_suf_off[ac_st].to_u64();
+            let slen: u64 = g.tds[tdu].state_suf_len[ac_st].to_u64();
+            let pbytes: [u8] = g.tds[tdu].pat_bytes.view_of();
+            for si in 0..slen {
+                let suf: TdActiveSuffix = g.tds[tdu].active_suffixes[soff + si];
+                let u_i32: i32 = vocab_trie_find_prefix(v, pbytes, suf.rem_off.to_u64(), suf.rem_len.to_u64());
+                if u_i32 >= 0i32 {
+                    let din: u64 = v.node_dfs_in[u_i32.to_u64()].to_u64();
+                    let dout: u64 = v.node_dfs_out[u_i32.to_u64()].to_u64();
+                    for di in din..dout {
+                        let tid: u32 = v.dfs_toks[di];
+                        let w: u64 = (tid >> 5u32).to_u64();
+                        let bit: u32 = 1u32 << (tid & 31u32);
+                        out[w] = out[w] & (bit ^ 0xffff_ffffu32);
+                        let ts: u64 = v.offsets[tid.to_u64()].to_u64();
+                        let te: u64 = v.offsets[tid.to_u64() + 1u64].to_u64();
+                        let ok: bool = close_step_suffix_ok(g, mut ar, !g.has_forks, st, init_set_arr, dat_v, ts, te);
+                        if ok { out[w] = out[w] | bit; };
+                        if ar.limit_hit { return };
+                    };
+                };
+            };
+        };
+        for li in 0..v.lt_cands.len() {
+            let tid: u32 = v.lt_cands[li];
+            let ts: u64 = v.offsets[tid.to_u64()].to_u64();
+            let te: u64 = v.offsets[tid.to_u64() + 1u64].to_u64();
+            let ok: bool = close_step_suffix_ok(g, mut ar, !g.has_forks, st, init_set_arr, dat_v, ts, te);
+            if ok { close_set_tok_bit(mut out, tid); };
+            if ar.limit_hit { return };
+        };
+        finalize_mask_tail_eof(v, m, can_eof_single(g, mut ar, st), mut out);
+        return
+    };
+
+    if !g.has_forks {
+        let saved_frames: u64 = ar.frames.len();
+        let used_plain: bool = run_det_trie_dfs(v, g, mut m, mut ar, st, PlainDfsMode.Enabled, mut out);
+        if ar.limit_hit {
+            reset_det_dfs_scratch(mut ar, saved_frames, mut m);
+            if !used_plain { return };
+            ar.limit_hit = false;
+            let _ = run_det_trie_dfs(v, g, mut m, mut ar, st, PlainDfsMode.Disabled, mut out);
+            if ar.limit_hit {
+                reset_det_dfs_scratch(mut ar, saved_frames, mut m);
+                return
+            };
+        };
+        truncate_frames(mut ar, saved_frames);
+        finalize_mask_tail_eof(v, m, can_eof_det(g, mut ar, st), mut out);
+        return
+    };
+
+    // Fork-aware sparse byte-trie DFS with hoisted `PatSeg` inner DFS and exit-byte caching.
+    splat_words_fast(0u32, mut out, mw);
+    run_fork_trie_dfs(v, g, mut m, mut ar, st, mut out);
+    finalize_mask_tail_eof(v, m, can_eof_single(g, mut ar, st), mut out);
+}
+
+@inline
+priv fn ensure_u32_scratch(mut dst: Vec<u32>, want: u64) {
+    let cur: u64 = dst.len();
+    if cur < want {
+        dst.reserve(want - cur);
+        for _ in cur..want { dst.push(0u32); };
+    };
+}
+
+/// Fill `out[0..mw]` for a single `MachineState` using `m`'s per-matcher 64-slot memo table
+/// (`CompiledGrammar` is 100% read-only!). Leaves `out` untouched on `ERR_LIMIT`.
+priv fn fill_bitmask_single_into(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    st: MachineState,
+    mut out: [u32],
+) -> i32 {
+    let mw: u64 = v.mask_words.to_u64();
+    if out.len < mw { return ERR_ARGS };
+    if st.trig != 0u16 {
+        fill_trigger_mask(v, m, st.trig, mut out);
+        return 0i32
+    };
+    if st.terminated {
+        splat_words_fast(0xffff_ffffu32, mut out, mw);
+        mask_tail_bits(v, mut out);
+        return 0i32
+    };
+
+    let can_cache: bool = !m.has_override_stops && !is_state_transient(g, st);
+    if can_cache && m.memo_row.len() == MEMO_SLOTS {
+        let base_slot: u64 = state_memo_slot(m.arena.frames.view_of(), st);
+        let p: u64 = 0u64;
+        while p < 8u64 {
+            let slot: u64 = (base_slot + p) & (MEMO_SLOTS - 1u64);
+            let r_i32: i32 = m.memo_row[slot];
+            if r_i32 < 0i32 { break };
+            if states_exact_eq(m.arena.frames.view_of(), m.memo_st[slot], st) {
+                let m_base: u64 = r_i32.to_u64() * mw;
+                copy_words_fast(m.memo_masks.view_of()[m_base..(m_base + mw)], mut out, mw);
+                return 0i32
+            };
+            p += 1u64;
+        };
+    };
+
+    let drc: i32 = fill_str_fast_direct(v, g, mut m, st, mut out);
+    if drc < 0i32 { return drc };
+    if drc == 1i32 {
+        if can_cache && m.spec_depth == 0u32 { insert_single_l1_memo(mw, mut m, st, out); };
+        return 0i32
+    };
+
+    let sc: Vec<u32> = m.out_scratch;
+    m.out_scratch = [];
+    ensure_u32_scratch(mut sc, mw);
+    m.arena.limit_hit = false;
+    compute_bitmask_single_uncached(v, g, mut m, st, mut sc.slice_mut(0, mw))
+    if m.arena.limit_hit {
+        m.out_scratch = move sc;
+        return ERR_LIMIT
+    };
+    let sc_v: [u32] = sc.view_of()[0..mw];
+    copy_words_fast(sc_v, mut out, mw);
+    if can_cache && m.spec_depth == 0u32 { insert_single_l1_memo(mw, mut m, st, sc_v); };
+    m.out_scratch = move sc;
+    0i32
+}
+
+priv fn insert_single_l1_memo(mw: u64, mut m: Matcher, st: MachineState, mask: [u32]) {
+    if m.spec_depth != 0u32 || m.has_override_stops || mask.len() < mw { return };
+    ensure_single_memo(mut m);
+    let base_slot: u64 = state_memo_slot(m.arena.frames.view_of(), st);
+    let target_slot: u64 = base_slot;
+    let p: u64 = 0u64;
+    while p < 8u64 {
+        let slot: u64 = (base_slot + p) & (MEMO_SLOTS - 1u64);
+        let r_i32: i32 = m.memo_row[slot];
+        if r_i32 < 0i32 || states_exact_eq(m.arena.frames.view_of(), m.memo_st[slot], st) {
+            target_slot = slot;
+            break
+        };
+        p += 1u64;
+    };
+    let prev_row: i32 = m.memo_row[target_slot];
+    let write_row: u64 = if prev_row >= 0i32 {
+        if !m.last_l1_is_set && m.last_l1_row == prev_row { m.last_l1_gen = 0u64; m.last_l1_row = -1i32; };
+        let wr: u64 = prev_row.to_u64();
+        let m_base: u64 = wr * mw;
+        copy_words_fast(mask[0..mw], mut m.memo_masks.slice_mut(m_base, m_base + mw), mw)
+        wr
+    } else {
+        let nr: u64 = m.memo_next_row.to_u64();
+        m.memo_next_row += 1u32;
+        append_copy_u32(mut m.memo_masks, mask, mw);
+        nr
+    };
+    m.memo_row[target_slot] = write_row.to_i32();
+    m.memo_st[target_slot] = st;
+}
+
+priv fn try_fill_set_l1_memo_row(mw: u64, m: Matcher, sh: u64, mut out: [u32]) -> i32 {
+    if m.set_memo_row.len() != SET_MEMO_SLOTS { return -1i32 };
+    let n_active: u64 = m.cur_set.len();
+    let base_slot: u64 = sh & (SET_MEMO_SLOTS - 1u64);
+    let fv: [StackFrame] = m.arena.frames.view_of();
+    let p: u64 = 0u64;
+    while p < 4u64 {
+        let slot: u64 = (base_slot + p) & (SET_MEMO_SLOTS - 1u64);
+        let r_i32: i32 = m.set_memo_row[slot];
+        if r_i32 < 0i32 { return -1i32 };
+        if m.set_memo_hash[slot] == sh && m.set_memo_cnt[slot].to_u64() == n_active {
+            let off: u64 = m.set_memo_off[slot].to_u64();
+            let same: bool = for i in 0..n_active {
+                if !states_exact_eq(fv, m.set_memo_items[off + i], m.cur_set[i]) {
+                    break false
+                };
+            } else { true };
+            if same {
+                let m_base: u64 = r_i32.to_u64() * mw;
+                copy_words_fast(m.set_memo_masks.view_of()[m_base..(m_base + mw)], mut out, mw);
+                return r_i32
+            };
+        };
+        p += 1u64;
+    };
+    -1i32
+}
+
+priv fn try_fill_set_l1_memo(mw: u64, m: Matcher, sh: u64, mut out: [u32]) -> bool {
+    try_fill_set_l1_memo_row(mw, m, sh, mut out) >= 0i32
+}
+
+priv fn insert_set_l1_memo(mw: u64, mut m: Matcher, sh: u64, mask: [u32]) {
+    if m.spec_depth != 0u32 || m.has_override_stops || mask.len() < mw { return };
+    ensure_set_memo(mut m);
+    if m.set_memo_items.len() > 8192u64 {
+        for i in 0..SET_MEMO_SLOTS { m.set_memo_row[i] = -1i32; };
+        m.set_memo_items.clear();
+        m.set_memo_next_row = 0u32;
+        m.set_memo_masks.clear();
+        if m.last_l1_is_set { m.last_l1_gen = 0u64; m.last_l1_row = -1i32; };
+    };
+    let n_active: u64 = m.cur_set.len();
+    let base_slot: u64 = sh & (SET_MEMO_SLOTS - 1u64);
+    let target_slot: u64 = base_slot;
+    let p: u64 = 0u64;
+    while p < 4u64 {
+        let slot: u64 = (base_slot + p) & (SET_MEMO_SLOTS - 1u64);
+        if m.set_memo_row[slot] < 0i32 {
+            target_slot = slot;
+            break
+        };
+        p += 1u64;
+    };
+    let prev_row: i32 = m.set_memo_row[target_slot];
+    let write_row: u64 = if prev_row >= 0i32 {
+        if m.last_l1_is_set && m.last_l1_row == prev_row { m.last_l1_gen = 0u64; m.last_l1_row = -1i32; };
+        let wr: u64 = prev_row.to_u64();
+        let m_base: u64 = wr * mw;
+        copy_words_fast(mask[0..mw], mut m.set_memo_masks.slice_mut(m_base, m_base + mw), mw)
+        wr
+    } else {
+        let nr: u64 = m.set_memo_next_row.to_u64();
+        m.set_memo_next_row += 1u32;
+        append_copy_u32(mut m.set_memo_masks, mask, mw);
+        nr
+    };
+    let off: u32 = m.set_memo_items.len().to_u32();
+    for i in 0..n_active {
+        let st: MachineState = m.cur_set[i];
+        m.set_memo_items.push(st);
+    };
+    m.set_memo_hash[target_slot] = sh;
+    m.set_memo_off[target_slot] = off;
+    m.set_memo_cnt[target_slot] = n_active.to_u32();
+    m.set_memo_row[target_slot] = write_row.to_i32();
+}
+
+priv fn matcher_is_cacheable(g: CompiledGrammar, m: Matcher) -> bool {
+    if m.has_override_stops || m.cur.trig != 0u16 || m.cur.terminated { return false };
+    if !g.has_forks {
+        return !is_state_transient(g, m.cur)
+    };
+    let n: u64 = m.cur_set.len();
+    if n == 0u64 || n > 256u64 { return false };
+    for i in 0..n {
+        if is_state_transient(g, m.cur_set[i]) { return false };
+    };
+    true
+}
+
+/// Fast L1-only memo lookup (0 atomics, 0 allocations). Returns `1` on hit, `0` on miss.
+priv fn try_fill_matcher_l1_only(mw: u64, g: CompiledGrammar, mut m: Matcher, mut out: [u32]) -> i32 {
+    if out.len < mw { return ERR_ARGS };
+    if m.spec_depth == 0u32 && !m.has_override_stops && m.last_l1_gen == m.state_gen && m.last_l1_row >= 0i32 {
+        let m_base: u64 = m.last_l1_row.to_u64() * mw;
+        if m.last_l1_is_set {
+            if m_base + mw <= m.set_memo_masks.len() {
+                copy_words_fast(m.set_memo_masks.view_of()[m_base..(m_base + mw)], mut out, mw);
+                return 1i32
+            };
+        } else if m_base + mw <= m.memo_masks.len() {
+            copy_words_fast(m.memo_masks.view_of()[m_base..(m_base + mw)], mut out, mw);
+            return 1i32
+        };
+    };
+    if !matcher_is_cacheable(g, m) {
+        if m.spec_depth == 0u32 && !m.has_override_stops && m.cur.trig == 0u16 && !m.cur.terminated
+            && m.last_trans_gen == m.state_gen && m.last_trans_mask.len() >= mw {
+            copy_words_fast(m.last_trans_mask.view_of()[0..mw], mut out, mw);
+            return 1i32
+        };
+        return 0i32
+    };
+    let fv: [StackFrame] = m.arena.frames.view_of();
+    if !g.has_forks || m.cur_set.len() == 1u64 {
+        if m.memo_row.len() != MEMO_SLOTS { return 0i32 };
+        let st: MachineState = if !g.has_forks { m.cur } else { m.cur_set[0] };
+        let base_slot: u64 = state_memo_slot(fv, st);
+        let p: u64 = 0u64;
+        while p < 8u64 {
+            let slot: u64 = (base_slot + p) & (MEMO_SLOTS - 1u64);
+            let r_i32: i32 = m.memo_row[slot];
+            if r_i32 < 0i32 { return 0i32 };
+            if states_exact_eq(fv, m.memo_st[slot], st) {
+                let m_base: u64 = r_i32.to_u64() * mw;
+                copy_words_fast(m.memo_masks.view_of()[m_base..(m_base + mw)], mut out, mw);
+                if m.spec_depth == 0u32 {
+                    m.last_l1_gen = m.state_gen;
+                    m.last_l1_row = r_i32;
+                    m.last_l1_is_set = false;
+                };
+                return 1i32
+            };
+            p += 1u64;
+        };
+        return 0i32
+    };
+    let sh: u64 = state_set_hash(fv, m.cur_set.view_of());
+    let r_set: i32 = try_fill_set_l1_memo_row(mw, m, sh, mut out);
+    if r_set >= 0i32 {
+        if m.spec_depth == 0u32 {
+            m.last_l1_gen = m.state_gen;
+            m.last_l1_row = r_set;
+            m.last_l1_is_set = true;
+        };
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn insert_matcher_l1_only(mw: u64, g: CompiledGrammar, mut m: Matcher, mask: [u32]) {
+    if m.spec_depth != 0u32 || !matcher_is_cacheable(g, m) { return };
+    if !g.has_forks || m.cur_set.len() == 1u64 {
+        let st: MachineState = if !g.has_forks { m.cur } else { m.cur_set[0] };
+        insert_single_l1_memo(mw, mut m, st, mask);
+        return
+    };
+    let sh: u64 = state_set_hash(m.arena.frames.view_of(), m.cur_set.view_of());
+    insert_set_l1_memo(mw, mut m, sh, mask);
+}
+
+priv fn build_matcher_cache_key(g: CompiledGrammar, m: Matcher, mut key_out: Vec<u32>) -> u64 {
+    key_out.clear();
+    let fv: [StackFrame] = m.arena.frames.view_of();
+    if !g.has_forks {
+        key_out.push(0u32);
+        encode_state_key(fv, m.cur, mut key_out);
+        return state_memo_hash(fv, m.cur)
+    };
+    let n: u64 = m.cur_set.len();
+    key_out.push(n.to_u32());
+    for i in 0..n {
+        encode_state_key(fv, m.cur_set[i], mut key_out);
+    };
+    state_set_hash(fv, m.cur_set.view_of())
+}
+
+/// Reevaluate every default vocabulary stop token that is no longer a stop token under this
+/// matcher's override set (since default stop tokens were excluded from the vocab precompute),
+/// and re-apply `m.override_stop_ids` against the exact EOF closure.
+priv fn patch_override_stops_det(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    st: MachineState,
+    mut out: [u32],
+) -> i32 {
+    if !m.has_override_stops || st.trig != 0u16 || st.terminated { return 0i32 };
+    let ar: VmArena = m.arena;
+    m.arena = empty_vm_arena();
+    ar.limit_hit = false;
+    let fm: u64 = ar.frames.len();
+    let allow_eof: bool = can_eof_det(g, mut ar, st);
+    truncate_frames(mut ar, fm);
+    if ar.limit_hit { m.arena = move ar; return ERR_LIMIT };
+
+    for i in 0..v.stop_ids.len() {
+        let sid: u32 = v.stop_ids[i];
+        let su: u64 = sid.to_u64();
+        if v.is_special[su] == 0u8 && m.override_is_stop[su] == 0u8 {
+            let s: u64 = v.offsets[su].to_u64();
+            let e: u64 = v.offsets[su + 1u64].to_u64();
+            let fm2: u64 = ar.frames.len();
+            let ok: bool = e > s && step_bytes_det_ok(g, mut ar, st, v.data.view_of(), s, e);
+            truncate_frames(mut ar, fm2);
+            if ar.limit_hit { m.arena = move ar; return ERR_LIMIT };
+            set_tok_bit_to(mut out, sid, ok);
+        };
+    };
+    m.arena = move ar;
+    finalize_mask_tail_eof(v, m, allow_eof, mut out);
+    0i32
+}
+
+priv fn patch_override_stops_matcher(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    mut out: [u32],
+) -> i32 {
+    if !m.has_override_stops || m.cur.trig != 0u16 || m.cur.terminated { return 0i32 };
+    if !g.has_forks {
+        let st: MachineState = m.cur;
+        return patch_override_stops_det(v, g, mut m, st, mut out)
+    };
+    let eof_rc: i32 = matcher_is_complete_once(g, mut m);
+    if eof_rc < 0i32 { return eof_rc };
+    let allow_eof: bool = eof_rc != 0i32;
+    for i in 0..v.stop_ids.len() {
+        let sid: u32 = v.stop_ids[i];
+        let su: u64 = sid.to_u64();
+        if v.is_special[su] == 0u8 && m.override_is_stop[su] == 0u8 {
+            let pr: i32 = matcher_probe_token_once(v, g, mut m, sid.to_i32());
+            if pr < 0i32 { return pr };
+            set_tok_bit_to(mut out, sid, pr == 1i32);
+        };
+    };
+    finalize_mask_tail_eof(v, m, allow_eof, mut out);
+    0i32
+}
+
+priv fn fill_bitmask_single_with_overrides(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    st: MachineState,
+    mut out: [u32],
+) -> i32 {
+    if !m.has_override_stops {
+        return fill_bitmask_single_into(v, g, mut m, st, mut out)
+    };
+    let mw: u64 = v.mask_words.to_u64();
+    if out.len < mw { return ERR_ARGS };
+    let stage: Vec<u32> = m.fork_out_scratch;
+    m.fork_out_scratch = [];
+    ensure_u32_scratch(mut stage, mw);
+    let rc = fill_bitmask_single_into(v, g, mut m, st, mut stage.slice_mut(0, mw))
+    if rc == 0i32 {
+        rc = patch_override_stops_det(v, g, mut m, st, mut stage.slice_mut(0, mw))
+    };
+    if rc == 0i32 {
+        copy_words_fast(stage.view_of()[0..mw], mut out, mw);
+    };
+    m.fork_out_scratch = move stage;
+    rc
+}
+
+priv fn fill_matcher_bitmask_once(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    mut out: [u32],
+) -> i32 {
+    let mw: u64 = v.mask_words.to_u64();
+    if out.len < mw { return ERR_ARGS };
+    if !g.has_forks {
+        let st: MachineState = m.cur;
+        return fill_bitmask_single_with_overrides(v, g, mut m, st, mut out)
+    };
+
+    if m.cur.trig != 0u16 {
+        fill_trigger_mask(v, m, m.cur.trig, mut out);
+        return 0i32
+    };
+    if m.cur.terminated {
+        splat_words_fast(0xffff_ffffu32, mut out, mw);
+        mask_tail_bits(v, mut out);
+        return 0i32
+    };
+    let n_active: u64 = m.cur_set.len();
+    if n_active == 0u64 {
+        splat_words_fast(0u32, mut out, mw);
+        return 0i32
+    };
+    if n_active == 1u64 {
+        let s0: MachineState = m.cur_set[0];
+        if !m.has_override_stops {
+            return fill_bitmask_single_into(v, g, mut m, s0, mut out)
+        };
+        let stage: Vec<u32> = m.fork_out_scratch;
+        m.fork_out_scratch = [];
+        ensure_u32_scratch(mut stage, mw);
+        let rc1 = fill_bitmask_single_into(v, g, mut m, s0, mut stage.slice_mut(0, mw))
+        if rc1 == 0i32 {
+            rc1 = patch_override_stops_matcher(v, g, mut m, mut stage.slice_mut(0, mw))
+        };
+        if rc1 == 0i32 {
+            copy_words_fast(stage.view_of()[0..mw], mut out, mw);
+        };
+        m.fork_out_scratch = move stage;
+        return rc1
+    };
+
+    if mw > 32768u64 { return ERR_ARGS };
+    let cacheable: bool = matcher_is_cacheable(g, m);
+    let set_h: u64 = 0u64;
+    if cacheable {
+        set_h = state_set_hash(m.arena.frames.view_of(), m.cur_set.view_of());
+        if try_fill_set_l1_memo(mw, m, set_h, mut out) {
+            return 0i32
+        };
+    };
+
+    let stage: Vec<u32> = m.fork_out_scratch;
+    m.fork_out_scratch = [];
+    ensure_u32_scratch(mut stage, mw);
+    ensure_u32_scratch(mut m.multi_mask_scratch, mw);
+
+    let s0: MachineState = m.cur_set[0];
+    let rc0 = fill_bitmask_single_into(v, g, mut m, s0, mut stage.slice_mut(0, mw))
+    if rc0 != 0i32 {
+        m.fork_out_scratch = move stage;
+        return rc0
+    };
+
+    let extras: Vec<MachineState> = m.step_scratch;
+    m.step_scratch = [];
+    extras.clear();
+    let n_ex: u64 = n_active - 1u64;
+    for i in 0..n_ex { extras.push(m.cur_set[i + 1u64]); };
+
+    let merge_rc: i32 = 0i32;
+    for ei in 0..n_ex {
+        let scratch_v: Vec<u32> = m.multi_mask_scratch;
+        m.multi_mask_scratch = [];
+        let rc = fill_bitmask_single_into(v, g, mut m, extras[ei], mut scratch_v.slice_mut(0, mw))
+        if rc != 0i32 {
+            m.multi_mask_scratch = move scratch_v;
+            merge_rc = rc;
+            break
+        };
+        or_into_words_fast(scratch_v.view_of()[0..mw], mut stage.slice_mut(0, mw), mw)
+        m.multi_mask_scratch = move scratch_v;
+    };
+    m.step_scratch = move extras;
+    if merge_rc != 0i32 {
+        m.fork_out_scratch = move stage;
+        return merge_rc
+    };
+
+    if m.has_override_stops {
+        let prc = patch_override_stops_matcher(v, g, mut m, mut stage.slice_mut(0, mw))
+        if prc != 0i32 {
+            m.fork_out_scratch = move stage;
+            return prc
+        };
+    } else if cacheable && m.spec_depth == 0u32 {
+        insert_set_l1_memo(mw, mut m, set_h, stage.view_of()[0..mw]);
+    };
+    copy_words_fast(stage.view_of()[0..mw], mut out, mw);
+    m.fork_out_scratch = move stage;
+    0i32
+}
+
+priv fn fill_matcher_bitmask(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    mut out: [u32],
+) -> i32 {
+    let rc: i32 = fill_matcher_bitmask_once(v, g, mut m, mut out);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return fill_matcher_bitmask_once(v, g, mut m, mut out)
+    };
+    rc
+}

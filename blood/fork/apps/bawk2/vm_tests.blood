@@ -1,0 +1,2979 @@
+/// Comprehensive end-to-end VM & `StrPool` balance tests for `bawk2`.
+namespace bawk2;
+
+priv fn vt_bytes(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    if s.len > 0 { b.push_str(s) }
+    b
+}
+
+priv fn vt_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+}
+
+priv fn count_str_id(sid: StrId, mut reach: Vec<u32>) {
+    if !sid.is_dyn() { return }
+    let idx = sid.index()
+    if idx < reach.len() && reach[idx] < std.u32.MAX {
+        reach[idx] += 1
+    }
+}
+
+priv fn count_val(v: Val, mut reach: Vec<u32>) {
+    if v.has_str_id() {
+        count_str_id(v.str_id(), mut reach)
+    }
+}
+
+priv fn count_array(arr: AwkArray, mut reach: Vec<u32>) {
+    if arr.str_id_pages.len() == 0 { return }
+    for i in 0..arr.entry_count {
+        let p = i >> ARR_PAGE_SHIFT
+        let s = i & (ARR_PAGE_SIZE - 1)
+        let tag = arr.tag_pages[p][s]
+        if tag == ARR_TAG_STR || tag == ARR_TAG_STRNUM {
+            if p < arr.str_id_pages.len() && s < arr.str_id_pages[p].len() {
+                count_str_id(arr.str_id_pages[p][s], mut reach)
+            }
+        }
+    }
+}
+
+/// Verifies `StrPool` reference-count balance across every live root in `vm`.
+priv fn vm_verify_str_pool_balanced(vm: Vm) fails { RuntimeError } {
+    let reach = Vec.filled<u32>(vm.str_pool.refs.len(), 0)
+    for v in vm.v_regs { count_val(v, mut reach) }
+    for v in vm.g_v { count_val(v, mut reach) }
+    for v in vm.local_vals { count_val(v, mut reach) }
+    for v in vm.rec.mod_fields { count_val(v, mut reach) }
+    for v in vm.split_rec.mod_fields { count_val(v, mut reach) }
+    for v in vm.tmp_rec.mod_fields { count_val(v, mut reach) }
+    count_val(vm.filename, mut reach)
+    if vm.nr_ov is .Some(v) { count_val(v, mut reach) }
+    if vm.fnr_ov is .Some(v) { count_val(v, mut reach) }
+    if vm.nf_ov is .Some(v) { count_val(v, mut reach) }
+    if vm.rstart_ov is .Some(v) { count_val(v, mut reach) }
+    if vm.rlength_ov is .Some(v) { count_val(v, mut reach) }
+    if vm.argc_ov is .Some(v) { count_val(v, mut reach) }
+    for a in vm.globals_arr { count_array(a, mut reach) }
+    for a in vm.array_pool.arrays { count_array(a, mut reach) }
+    count_array(vm.argv_arr, mut reach)
+    count_array(vm.environ_arr, mut reach)
+    count_array(vm.environ_deleted, mut reach)
+    assert_str_pool_balanced(vm.str_pool, reach.view_of(), false)?
+}
+
+/// Drops every live `StrId` held by `vm` so tests can confirm all dynamic pool
+/// slots hit `refs == 0`.
+priv fn vm_release_all_strings(mut vm: Vm) {
+    vm_unwind_all(mut vm)
+    vm_clear_top_vregs(mut vm)
+    for item in mut vm.g_v { drop_slot(mut vm.str_pool, mut item) }
+    let old_fs = vm.rec.saved_fs
+    vm.rec.reset(mut vm.str_pool)
+    vm.rec.saved_fs = .DefaultSpace
+    vm_unpin_fs_snap(mut vm.re_cache, old_fs)
+    vm.split_rec.reset(mut vm.str_pool)
+    vm.tmp_rec.reset(mut vm.str_pool)
+    drop_slot(mut vm.str_pool, mut vm.filename)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.nr_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.fnr_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.nf_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.rstart_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.rlength_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.argc_ov)
+    vm.ov_mask = 0
+    for item in mut vm.globals_arr { item.clear(mut vm.str_pool) }
+    for array in mut vm.array_pool.arrays { array.clear(mut vm.str_pool) }
+    vm.argv_arr.clear(mut vm.str_pool)
+    vm.environ_arr.clear(mut vm.str_pool)
+    vm.environ_deleted.clear(mut vm.str_pool)
+}
+
+/// Runs `src` against `stdin_data` via `Vm`, verifies `StrPool` balance both live and after
+/// `vm_release_all_strings`, and returns `(exit_code, stdout, runtime_err_opt)`.
+priv fn vt_run_balanced(src: str, stdin_data: str, posix_mode: bool, safe_mode: bool) -> (u8, str, Option<str>) {
+    vt_run_balanced_enc(src, stdin_data, Encoding.Utf8, posix_mode, safe_mode)
+}
+
+priv fn vt_run_balanced_enc(src: str, stdin_data: [u8], enc: Encoding, posix_mode: bool, safe_mode: bool) -> (u8, str, Option<str>) {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Stdio.Capture.feed(stdin_data)
+        let ast: ProgramAst = try {
+            parse_program_safe(vt_bytes(src), posix_mode, enc, safe_mode)?
+        } catch {
+            ParseError { msg, .. } => return (2u8, "", .Some(msg)),
+        }
+        let re_cache: RegexCache = RegexCache.new()
+        let prog: CompiledProg = try {
+            compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode, posix_mode, enc })?
+        } catch {
+            CompileError { msg, .. } => return (2u8, "", .Some(msg)),
+        }
+        let vm: Vm = Vm.new(move prog, move re_cache, enc, posix_mode, safe_mode, vt_sip())
+        let res: Result<u8, RuntimeError> = try {
+            vm.init_cli_args("bawk2", [])?;
+            .Ok(vm.run()?)
+        } catch {
+            e => .Err(e),
+        }
+        let bal_ok1 = try {
+            vm_verify_str_pool_balanced(vm)?
+            true
+        } catch {
+            RuntimeError => false,
+        }
+        let iters_empty: bool = vm.iters.len() == 0
+        let frames_empty: bool = vm.frames.len() == 0
+        vm_release_all_strings(mut vm)
+        let zeros: Vec<u32> = Vec.filled<u32>(vm.str_pool.refs.len(), 0u32)
+        let bal_ok2: bool = try { assert_str_pool_balanced(vm.str_pool, zeros.view_of(), false)?; true } catch { RuntimeError { .. } => false }
+        vm.close()
+        let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let out_str: str = std.text.from_utf8_lossy(out_vec.view_of())
+        if !bal_ok1 { return (99u8, out_str, .Some("str_pool live balance mismatch")) }
+        if !bal_ok2 { return (99u8, out_str, .Some("str_pool post-release balance mismatch")) }
+        if !iters_empty { return (99u8, out_str, .Some("for-in iterators not unwound")) }
+        if !frames_empty { return (99u8, out_str, .Some("call frames not unwound")) }
+        match res {
+            .Ok(c) => (c, out_str, .None),
+            .Err(RuntimeError { msg, .. }) => (2u8, out_str, .Some(msg)),
+        }
+    }
+}
+
+priv fn vt_cli(args: [str], stdin_data: str) -> (u8, str, str) {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.Stdio.Capture.feed(stdin_data)
+        let raw: Vec<std.bytes.Bytes> = []
+        for i in 0..args.len { raw.push(vt_bytes(args[i])) }
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let out_v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let err_v: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let out_s: str = std.text.from_utf8_lossy(out_v.view_of())
+        let err_s: str = std.text.from_utf8_lossy(err_v.view_of());
+        (code, out_s, err_s)
+    }
+}
+
+test "vm: arithmetic, rhs assignment, out-of-range fields, and -0.0" {
+    let (c1, o1, e1) = vt_run_balanced("BEGIN { print 1 + 2 * 3, \"hi\" }", "", false, false)
+    assert c1 == 0u8 && o1 == "7 hi\n" && e1 is .None
+
+    let (c2, o2, _) = vt_run_balanced("BEGIN { a == b = 1; print a, b }", "", false, false)
+    assert c2 == 0u8 && o2 == " 1\n"
+
+    let (c3, o3, _) = vt_run_balanced("{ print ($9 == 0), ($9 == \"\") }", "a b\n", false, false)
+    assert c3 == 0u8 && o3 == "1 1\n"
+
+    let (c4, o4, _) = vt_run_balanced("BEGIN { print 2 ^ 10, -0.0 + 0, 7 % 3, int(-2.9) }", "", false, false)
+    assert c4 == 0u8 && o4 == "1024 0 1 -2\n"
+}
+
+test "vm: NumLoopPlan i64 fast path, exact -0.0 / overflow deopt, and f64 division loop" {
+    let (c1, o1, _) = vt_run_balanced("BEGIN { s = 0; for (i = 1; i <= 1000; i++) s += i * (-3); print s }", "", false, false)
+    assert c1 == 0u8 && o1 == "-1501500\n"
+
+    // Deopt on 0 * (-3) -> -0.0
+    let (c2, o2, _) = vt_run_balanced("BEGIN { s = 0; for (i = 0; i <= 10; i++) { x = i * (-3); if (i == 0) printf \"%.1f \", x; s += x } print s }", "", false, false)
+    assert c2 == 0u8 && o2 == "-0.0 -165\n"
+
+    // Deopt on i53 overflow: IEEE-754 2^53 + 1 rounds to even (2^53), while + 2 advances cleanly.
+    let (c3, o3, _) = vt_run_balanced("BEGIN { s = 9007199254740990; for (i = 1; i <= 4; i++) s += 1; printf \"%.0f\\n\", s }", "", false, false)
+    assert c3 == 0u8 && o3 == "9007199254740992\n"
+    let (c3b, o3b, _) = vt_run_balanced("BEGIN { s = 9007199254740990; for (i = 1; i <= 4; i++) s += 2; printf \"%.0f\\n\", s }", "", false, false)
+    assert c3b == 0u8 && o3b == "9007199254740998\n"
+
+    // f64 mode loop with division
+    let (c4, o4, _) = vt_run_balanced("BEGIN { s = 0; for (i = 1; i <= 4; i++) s += 1 / i; printf \"%.4f\\n\", s }", "", false, false)
+    assert c4 == 0u8 && o4 == "2.0833\n"
+}
+
+test "vm: fields, NF mutations, regex FS, range rules, and $0 rebuild" {
+    let (c1, o1, _) = vt_run_balanced("{ $2 = \"X\"; print $0 \"|\" NF }", "a   b   c\n", false, false)
+    assert c1 == 0u8 && o1 == "a X c|3\n"
+
+    let (c2, o2, _) = vt_run_balanced("{ NF = 2; print $0; NF = 4; $4 = \"z\"; print $0 }", "a b c d\n", false, false)
+    assert c2 == 0u8 && o2 == "a b\na b  z\n"
+
+    let (c3, o3, _) = vt_run_balanced("BEGIN { FS = \"[,;]+\"; OFS = \"-\" } { $2 = \"MID\"; print $0, NF }", "a,,b;c\n", false, false)
+    assert c3 == 0u8 && o3 == "a-MID-c-3\n"
+
+    let (c4, o4, _) = vt_run_balanced("/start/,/end/ { print NR \":\" $0 }", "0\nstart\n1\nend\n2\nstart end\n3\n", false, false)
+    assert c4 == 0u8 && o4 == "2:start\n3:1\n4:end\n6:start end\n"
+
+    // Negative NF triggers RuntimeError with balanced pool
+    let (c5, _, e5) = vt_run_balanced("{ NF = -1 }", "a b\n", false, false)
+    assert c5 == 2u8 && e5 is .Some(_)
+}
+
+test "vm: BEGIN/END/exit, next, nextfile inside functions, and END-only input drain" {
+    let (c1, o1, _) = vt_run_balanced("BEGIN { print \"B\"; exit 7 } { print \"M\" } END { print \"E\", NF, \"[\" $0 \"]\" }", "hi\n", false, false)
+    assert c1 == 7u8 && o1 == "B\nE 0 []\n"
+
+    let (c2, o2, _) = vt_run_balanced("BEGIN { exit 4 } END { print \"E\"; exit; print \"NO\" }", "", false, false)
+    assert c2 == 4u8 && o2 == "E\n"
+
+    let (c3, o3, _) = vt_run_balanced("END { print NR }", "a\nb\nc\n", false, false)
+    assert c3 == 0u8 && o3 == "3\n"
+
+    let (c4, o4, _) = vt_run_balanced("function skip(x) { if (x == 2) next } { skip(NR); print NR }", "a\nb\nc\n", false, false)
+    assert c4 == 0u8 && o4 == "1\n3\n"
+
+    let (c5, _, e5) = vt_run_balanced("function f() { next } BEGIN { f() }", "", false, false)
+    assert c5 == 2u8 && e5 is .Some(_)
+}
+
+test "vm: functions, recursion, lazy scalar/array resolution, and for-in cleanup" {
+    let (c1, o1, _) = vt_run_balanced("function fact(n) { return n <= 1 ? 1 : n * fact(n - 1) } BEGIN { print fact(10) }", "", false, false)
+    assert c1 == 0u8 && o1 == "3628800\n"
+
+    // Uncommitted local array passed to callee + length(u) without committing kind
+    let (c2, o2, _) = vt_run_balanced("function fill(a) { a[\"k\"] = 42 } function g(x) { fill(x); return x[\"k\"] } BEGIN { print length(u), g(); u[1] = 9; print length(u) }", "", false, false)
+    assert c2 == 0u8 && o2 == "0 42\n1\n"
+
+    // An array created in a callee reaches the caller's untyped local, directly, through
+    // intermediate calls, through recursion, and afresh for each activation.
+    for (src, want) in [
+        ("function f(a) { a[1] = 1 } function g(  b) { f(b); return length(b) } BEGIN { print g() }", "1\n"),
+        ("function f(a) { a[1] = 1 } function h(a) { f(a) } function g(  b) { h(b); return (1 in b) b[1] } BEGIN { print g() }", "11\n"),
+        ("function f(a) { split(\"x y z\", a) } function g(  b) { f(b); return length(b) } BEGIN { print g() }", "3\n"),
+        ("function f(a, n) { if (n) f(a, n - 1); else a[1] = 1 } function g(  b) { f(b, 5); return length(b) } BEGIN { print g() }", "1\n"),
+        ("function f(a) { a[length(a)] = 1 } function g(  b) { f(b); f(b); return length(b) } BEGIN { print g(), g() }", "2 2\n"),
+    ] {
+        let (c, o, e) = vt_run_balanced(src, "", false, false)
+        assert c == 0 && o == want && e is .None
+    }
+
+    // for-in with delete during iteration, break, and return
+    let (c3, o3, _) = vt_run_balanced("function pick(a,   k) { for (k in a) return k } BEGIN { split(\"x y z\", a); delete a[2]; s = 0; for (k in a) { s++; delete a[k] } print s, length(a) }", "", false, false)
+    assert c3 == 0u8 && o3 == "2 0\n"
+
+    // RuntimeError inside for-in inside recursion unwinds all iterators cleanly
+    let (c4, _, e4) = vt_run_balanced("function boom(a,   k) { for (k in a) { x = 1 / 0 } } BEGIN { a[1] = \"s\" \"t\"; a[2] = \"u\" \"v\"; boom(a) }", "", false, false)
+    assert c4 == 2u8 && e4 is .Some(_)
+}
+
+test "vm: builtins, string concat CoW, split, sub/gsub, match, sprintf, and UTF-8" {
+    let (c1, o1, _) = vt_run_balanced("BEGIN { s = \"\"; for (i = 0; i < 1000; i++) s = s \"a\"; t = s; s = s \"b\"; print length(t), length(s) }", "", false, false)
+    assert c1 == 0u8 && o1 == "1000 1001\n"
+
+    let (c2, o2, _) = vt_run_balanced("BEGIN { n = split(\"65,beta,\", a, \",\"); printf \"%d:%c:%s:[%s]\\n\", n, a[1], a[2], a[3] }", "", false, false)
+    assert c2 == 0u8 && o2 == "3:A:beta:[]\n"
+
+    let (c3, o3, _) = vt_run_balanced("BEGIN { s = \"foo bar foo\"; c = gsub(/foo/, \"[&]\", s); print c, s }", "", false, false)
+    assert c3 == 0u8 && o3 == "2 [foo] bar [foo]\n"
+
+    let (c4, o4, _) = vt_run_balanced("BEGIN { r = match(\"abc123def\", /[0-9]+/); print r, RSTART, RLENGTH, index(\"hello\", \"ll\"), substr(\"abcdef\", 0, 2), tolower(\"Hi\"), toupper(\"Hi\") }", "", false, false)
+    assert c4 == 0u8 && o4 == "4 4 3 3 ab hi HI\n"
+
+    let (c5, o5, _) = vt_run_balanced("BEGIN { srand(42); a = rand(); srand(42); b = rand(); print (a == b), (a >= 0 && a < 1) }", "", false, false)
+    assert c5 == 0u8 && o5 == "1 1\n"
+}
+
+test "vm: prefilter chunk-skipping preserves NR/FNR and disables on RS in needle" {
+    let (c1, o1, _) = vt_run_balanced("/needle/ { print NR, $0 }", "one\ntwo\nneedle here\nfour\nanother needle\nsix\n", false, false)
+    assert c1 == 0u8 && o1 == "3 needle here\n5 another needle\n"
+
+    let (c2, o2, _) = vt_run_balanced("/foo/ || /bar/", "a\nbar\nc\nfoo\nd\n", false, false)
+    assert c2 == 0u8 && o2 == "bar\nfoo\n"
+
+    let (c3, o3, _) = vt_run_balanced("BEGIN { RS = \":\" } /a:b/ { print NR }", "x:a:b:y", false, false)
+    assert c3 == 0u8 && o3 == ""
+}
+
+test "vm: CLI flags -F, -v, -e, --, ARGV assignments, and -safe" {
+    let (c1, o1, _) = vt_cli(["-F:", "-vx=10", "-v", "y=\\t", "BEGIN { print x, length(y) } { print $2 }"], "a:b:c\n")
+    assert c1 == 0u8 && o1 == "10 1\nb\n"
+
+    let (c2, o2, _) = vt_cli(["-e", "BEGIN { a = 3 }", "-e", "BEGIN { print a * 7 }"], "")
+    assert c2 == 0u8 && o2 == "21\n"
+
+    let (c3, o3, _) = vt_cli(["-safe", "BEGIN { print (int(system(\"id\"))) }"], "")
+    assert c3 == 2u8 && o3 == ""
+
+    let (c4, o4, _) = vt_cli(["--", "BEGIN { print 99 }"], "")
+    assert c4 == 0u8 && o4 == "99\n"
+}
+
+test "vm: file redirection and getline via MemFs" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/in.txt", std.slice.to_vec("r1\nr2\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("BEGIN { print \"hi\" > \"/o.txt\"; print \"lo\" >> \"/o.txt\"; close(\"/o.txt\"); while ((getline line < \"/o.txt\") > 0) print \"G:\" line; close(\"/o.txt\") } { print FILENAME \":\" FNR \":\" $0 }"),
+            vt_bytes("x=5"),
+            vt_bytes("/in.txt"),
+        ]
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let out_v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let out_s: str = std.text.from_utf8_lossy(out_v.view_of())
+        assert code == 0u8
+        assert out_s == "G:hi\nG:lo\n/in.txt:1:r1\n/in.txt:2:r2\n"
+    }
+}
+
+test "vm: recursion cap, for-in delete-all, modified Str field compare, and fake-process pipes" {
+    let (c1, _, e1) = vt_run_balanced("function inf(n) { return inf(n + 1) } BEGIN { inf(0) }", "", false, false)
+    assert c1 == 2 && e1 is .Some("function call nesting too deep")
+    let (c1b, o1b, e1b) = vt_run_balanced("function f(n) { return n == 0 ? 0 : 1 + f(n - 1) } BEGIN { print f(50000) }", "", false, false)
+    assert c1b == 0 && o1b == "50000\n" && e1b is .None
+
+    // Stack-base u32 guard rejects overflow before narrowing or allocating.
+    let u32_max: u64 = std.u32.MAX.to_u64()
+    for (base, add, ok) in [
+        (0u64, 0u64, true),
+        (u32_max, 0, true),
+        (u32_max - 65_536, 65_536, true),
+        (u32_max - 65_535, 65_536, false),
+        (u32_max, 1, false),
+        (u32_max + 1, 0, false),
+        (0, u32_max + 1, false),
+        (std.u64.MAX, 1, false),
+        (1, std.u64.MAX, false),
+    ] {
+        let err: Option<str> = try {
+            vm_check_call_u32(base, add)?
+            .None
+        } catch {
+            RuntimeError { msg } => .Some(msg),
+        }
+        if ok { assert err is .None } else { assert err is .Some("function call nesting too deep") }
+    }
+
+    // delete whole array mid-iteration terminates cleanly via clear_epoch
+    let (c2, o2, _) = vt_run_balanced("BEGIN { a[1]=1; a[2]=2; a[3]=3; c=0; for (k in a) { c++; delete a } print c, length(a) }", "", false, false)
+    assert c2 == 0u8 && o2 == "1 0\n"
+
+    // Modified field assigned a pure string compares as string, not numeric
+    let (c3, o3, _) = vt_run_balanced("{ $1 = \"10\"; print ($1 > 2), ($1 == 10) }", "10\n", false, false)
+    assert c3 == 0u8 && o3 == "0 1\n"
+
+    // sub on $0, $2, array element, and special variable
+    let (c4, o4, _) = vt_run_balanced("{ sub(/a/, \"A\"); sub(/b/, \"B\", $2); print $0 }", "ax by\n", false, false)
+    assert c4 == 0u8 && o4 == "Ax By\n"
+
+    // Under Process.Test (no native spawn token), output pipe fails cleanly and input pipe yields -1.
+    let (c5, _, e5) = vt_run_balanced("BEGIN { print \"x\" | \"cat\" }", "", false, false)
+    assert c5 == 2u8 && e5 is .Some(_)
+    let (c6, o6, e6) = vt_run_balanced("BEGIN { print (\"echo hi\" | getline x) }", "", false, false)
+    assert c6 == 0u8 && e6 is .None && o6 == "-1\n"
+
+    // getline EOF preserves $0, missing file yields -1
+    let (c7, o7, _) = vt_run_balanced("BEGIN { r1 = (getline x < \"/no-such-file\"); print r1 } { r2 = getline; print r2, $0 }", "only\n", false, false)
+    assert c7 == 0u8 && o7 == "-1\n0 only\n"
+
+    // nextfile across two MemFs files
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/f1", std.slice.to_vec("1a\n1b\n"))?
+        std.sys.Fs.write("/f2", std.slice.to_vec("2a\n2b\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("function jump() { nextfile } { print $0; jump() }"),
+            vt_bytes("/f1"),
+            vt_bytes(""),
+            vt_bytes("/f2"),
+        ]
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let ov: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert code == 0u8 && std.text.from_utf8_lossy(ov.view_of()) == "1a\n2a\n"
+    }
+}
+
+test "vm: semantic fixes (-F/-v order, NF=NF, pow, split / /, getline -, overflow, errmsg)" {
+    // 1. p1_10_fs_flag_order: -F and -v apply in command-line order
+    let (c1, o1, _) = vt_cli(["-v", "FS=:", "-F,", "{ print NF }"], "a,b,c:d\n")
+    assert c1 == 0u8 && o1 == "3\n"
+    let (c1b, o1b, _) = vt_cli(["-F,", "-v", "FS=:", "{ print NF }"], "a,b,c:d\n")
+    assert c1b == 0u8 && o1b == "2\n"
+
+    // 2. t.NF: assigning NF = NF still rebuilds $0 with OFS
+    let (c2, o2, _) = vt_run_balanced("BEGIN { OFS = \"|\" } { NF = 2; print }", "a\tb\n", false, false)
+    assert c2 == 0u8 && o2 == "a|b\n"
+
+    // 3. t.addops: exact integer powers via ^, **, ^=, **=
+    let (c3, o3, _) = vt_run_balanced("BEGIN { n = 25; a = n ^ 2; b = n ** 2; m = n; m ^= 2; k = n; k **= 2; print (a == 625), (b == 625), (m == 625), (k == 625), 0 ^ 0, (-2) ^ 3 }", "", false, false)
+    assert c3 == 0u8 && o3 == "1 1 1 1 1 -8\n"
+
+    // 4. T.gawk splitwht: regex / / splits single space, string " " collapses whitespace
+    let (c4, o4, _) = vt_run_balanced("BEGIN { s = \"a   b\\t\\tc d\"; print split(s, a, \" \"), split(s, b, / /), split(\"a  b\", c, / /), split(\"a  b\", d, \" \") }", "", false, false)
+    assert c4 == 0u8 && o4 == "4 5 3 2\n"
+    // Preserved across function inlining
+    let (c4b, o4b, _) = vt_run_balanced("function sp(s, a) { return split(s, a, / /) } BEGIN { print sp(\"a  b\", x) }", "", false, false)
+    assert c4b == 0u8 && o4b == "3\n"
+
+    // 5. T.getline: getline < "-" reads from stdin and close("-") returns 0 then -1
+    let (c5, o5, _) = vt_run_balanced("BEGIN { while ((getline line < \"-\") > 0) print line; print close(\"-\"), close(\"-\") }", "r1\nr2\n", false, false)
+    assert c5 == 0u8 && o5 == "r1\nr2\n0 -1\n"
+    let (c5b, o5b, _) = vt_run_balanced("BEGIN { while (getline < \"-\") print; exit }", "x\ny\n", false, false)
+    assert c5b == 0u8 && o5b == "x\ny\n"
+
+    // 6. T.overflow wording + -safe wording + %z weird printf conversion + duplicate argument
+    let (c6, _, e6) = vt_run_balanced("{ print $40000000000000 }", "x\n", false, false)
+    assert c6 == 2u8
+    match e6 { .Some(m) => assert m.contains("out of range field"), .None => assert false }
+
+    let (cs, _, es) = vt_cli(["-safe", "BEGIN { system(\"true\") }"], "")
+    assert cs == 2u8 && es.contains("is unsafe")
+
+    let (cz, _, ez) = vt_run_balanced("BEGIN { printf(\"%z\", \"foo\") }", "", false, false)
+    assert cz == 2u8
+    match ez { .Some(m) => assert m.contains("weird printf conversion"), .None => assert false }
+
+    let (cd, _, ed) = vt_run_balanced("function f(a, a) { return a }", "", false, false)
+    assert cd == 2u8
+    match ed { .Some(m) => assert m.contains("duplicate argument"), .None => assert false }
+
+    let (cu, _, eu) = vt_run_balanced("BEGIN { nope(1) }", "", false, false)
+    assert cu == 2u8
+    match eu { .Some(m) => assert m.contains("nope"), .None => assert false }
+}
+
+test "vm: NumLoopPlan tier-down, -0.0 preservation, mandelbrot &&, and multi-loop" {
+    // Observable -0.0 from MulI preserved via in-place i64 -> f64 tier-down
+    let (c1, o1, _) = vt_run_balanced("BEGIN { for (i = 0; i < 1; i++) s = i * (-3); printf \"%g\\n\", s }", "", false, false)
+    assert c1 == 0u8 && o1 == "-0\n"
+
+    // -0.0 entry preserved: -0.0 + (-0.0) == -0.0
+    let (c2, o2, _) = vt_run_balanced("BEGIN { s = -0.0; for (i = 0; i < 1; i++) s += i * (-3); printf \"%g\\n\", s }", "", false, false)
+    assert c2 == 0u8 && o2 == "-0\n"
+
+    // Unobservable -0.0 stays exact (+0.0 + (-0.0) == +0.0) in i64 mode
+    let (c3, o3, _) = vt_run_balanced("BEGIN { s = 0; for (i = 0; i < 10; i++) s += i * (-3); print s }", "", false, false)
+    assert c3 == 0u8 && o3 == "-135\n"
+
+    // i53 overflow on AddI and MulI tiers down cleanly in place
+    let (c4, o4, _) = vt_run_balanced("BEGIN { s = 9007199254740990; for (i = 0; i < 5; i++) s += 2; printf \"%.0f\\n\", s }", "", false, false)
+    assert c4 == 0u8 && o4 == "9007199254741000\n"
+    let (c5, o5, _) = vt_run_balanced("BEGIN { p = 1000000; for (i = 0; i < 4; i++) p = p * 10000; printf \"%.0f\\n\", p }", "", false, false)
+    assert c5 == 0u8 && o5 == "10000000000000000000000\n"
+
+    // Mandelbrot-style && loop executes cleanly and matches expected iteration counts + qualifies for NumLoopPlan
+    let mandel: str = "BEGIN { sum = 0; for (k = 0; k < 4; k++) { cr = -0.5 + k * 0.6; ci = 0.0; zr = 0.0; zi = 0.0; it = 0; while (it < 50 && zr * zr + zi * zi <= 4.0) { t = zr * zr - zi * zi + cr; zi = 2.0 * zr * zi + ci; zr = t; it++ } sum += it } print sum }"
+    let (cm, om, _) = vt_run_balanced(mandel, "", false, false)
+    assert cm == 0u8 && om == "105\n"
+    let ast_m: ProgramAst = parse_program_safe(vt_bytes(mandel), false, Encoding.Utf8, false)?
+    let rc_m: RegexCache = RegexCache.new()
+    let prog_m: CompiledProg = compile_and_optimize(move ast_m, mut rc_m, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8 })?
+    assert prog_m.num_loops.len() == 1
+
+    // Multiple innermost numeric loops in one function are both extracted
+    let two_loops: str = "BEGIN { a = 0; for (i = 0; i < 10; i++) a += i; b = 0; for (j = 0; j < 10; j++) b += j * 2; print a, b }"
+    let (ct, ot, _) = vt_run_balanced(two_loops, "", false, false)
+    assert ct == 0u8 && ot == "45 90\n"
+    let ast_t: ProgramAst = parse_program_safe(vt_bytes(two_loops), false, Encoding.Utf8, false)?
+    let rc_t: RegexCache = RegexCache.new()
+    let prog_t: CompiledProg = compile_and_optimize(move ast_t, mut rc_t, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8 })?
+    assert prog_t.num_loops.len() == 2
+}
+
+test "vm: split reuse (equal/grow/shrink/alias/self), array ops, and END multi-chunk" {
+    // split reuse across grow, equal, shrink, empty, alias preservation, self-split, and delete invalidation
+    let (c1, o1, _) = vt_run_balanced("BEGIN { n1 = split(\"a,b\", arr, \",\"); keep = arr[1]; n2 = split(\"10,20,30,40\", arr, \",\"); n3 = split(\"x,y\", arr, \",\"); n4 = split(\"\", arr, \",\"); n5 = split(\"p:q,r\", arr, \",\"); n6 = split(arr[1], arr, \":\"); print n1, n2, n3, n4, n5, n6, keep, arr[1], arr[2], length(arr), (\"01\" in arr), (\"1\" in arr), (\"3\" in arr) }", "", false, false)
+    assert c1 == 0u8 && o1 == "2 4 2 0 2 2 a p q 2 0 1 0\n"
+
+    // delete invalidates split_keys cleanly before next split
+    let (c2, o2, _) = vt_run_balanced("BEGIN { split(\"u v w\", a); delete a[2]; print (\"2\" in a), length(a); split(\"1 2 3\", a); print (a[2] == 2), (a[2] == \"02\"), length(a) }", "", false, false)
+    assert c2 == 0u8 && o2 == "0 2\n1 0 3\n"
+
+    // a[k]++ / a[k]-- match a[k] += 1 / -= 1, self-keyed string value a["5"] = "5"; a["5"]++, and a[k] = k; delete a[k]
+    let (c3, o3, _) = vt_run_balanced("BEGIN { a[\"x\"]++; a[\"x\"]++; b[\"x\"] += 2; a[\"x\"]--; b[\"x\"] -= 1; k = \"5\"; k = k \"\"; a[k] = k; a[k]++; d[k] = k; delete d[k]; print a[\"x\"], b[\"x\"], a[k], length(d) }", "", false, false)
+    assert c3 == 0u8 && o3 == "1 1 6 0\n"
+
+    // Verify a[k]++ emits Op.ArrAdd (not ArrLd + ArrSt)
+    let ast_inc: ProgramAst = parse_program_safe(vt_bytes("{ for (i = 1; i <= NF; i++) w[$$i]++ }"), false, Encoding.Utf8, false)?
+    let rc_inc: RegexCache = RegexCache.new()
+    let prog_inc: CompiledProg = compile_and_optimize(move ast_inc, mut rc_inc, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8 })?
+    let add_cnt: u64 = 0
+    for pc in 0..prog_inc.code.len() {
+        if prog_inc.code[pc].op == Op.ArrAdd.bytecode_tag() { add_cnt += 1 }
+    }
+    assert add_cnt == 1
+
+    // Multi-chunk (> 64 KiB) input with END { print $0, $1, NF } verifies deferred detach_rec0 on refill/EOF
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80_000)
+    for i in 0..4_000 {
+        big.push_str("row_")
+        big.push_u64(i)
+        big.push_str(" val_")
+        big.push_u64(i * 3)
+        big.push_byte('\n')
+    }
+    let big_s: str = std.text.from_utf8_lossy(big.view_of())
+    let (c4, o4, _) = vt_run_balanced("{ s += 1 } END { print s, NF, $0 }", big_s, false, false)
+    assert c4 == 0u8 && o4 == "4000 2 row_3999 val_11997\n"
+    let (c5, o5, _) = vt_run_balanced("{ s += $1 } END { print s }", "10\n20\n30\n", false, false)
+    assert c5 == 0u8 && o5 == "60\n"
+}
+
+test "vm: g_f unboxing, uninit empty input, -v/ARGV exclusion, and field fusion" {
+    // Unboxed global counter/sum: empty input still prints blank line (g_f_init == 0).
+    let ast_s: ProgramAst = parse_program_safe(vt_bytes("{ s += $1 } END { print s }"), false, Encoding.Utf8, false)?
+    let rc_s: RegexCache = RegexCache.new()
+    let prog_s: CompiledProg = compile_and_optimize(move ast_s, mut rc_s, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8 })?
+    assert prog_s.n_global_f >= 1u32
+    let has_fld_num: bool = false
+    for pc in 0..prog_s.code.len() {
+        if prog_s.code[pc].op == Op.LdFldNum.bytecode_tag() { has_fld_num = true }
+    }
+    assert has_fld_num
+
+    let (ce, oe, _) = vt_run_balanced("{ s += $1 } END { print s }", "", false, false)
+    assert ce == 0u8 && oe == "\n"
+    let (cb, ob, _) = vt_run_balanced("BEGIN { s = 0 } { s += $1 } END { print s }", "", false, false)
+    assert cb == 0u8 && ob == "0\n"
+
+    // -v and ARGV mutation exclude globals from g_f unboxing safely.
+    let (cv, ov, _) = vt_cli(["-v", "s=hello", "END { print s }"], "")
+    assert cv == 0u8 && ov == "hello\n"
+    let (cv2, ov2, _) = vt_cli(["-v", "s=42", "{ s += $1 } END { print s }"], "8\n")
+    assert cv2 == 0u8 && ov2 == "50\n"
+    let (ca, oa, _) = vt_cli(["BEGIN { ARGV[1] = \"s=99\"; ARGC = 2 } { s += 0 } END { print s }"], "")
+    assert ca == 0u8 && oa == "99\n"
+
+    // CmpFieldNum fusion in both operand orders ($1 < 5 and 10 > $2).
+    let ast_c: ProgramAst = parse_program_safe(vt_bytes("{ if ($1 < 5 && 10 > $2) c += 1 } END { print c + 0 }"), false, Encoding.Utf8, false)?
+    let rc_c: RegexCache = RegexCache.new()
+    let prog_c: CompiledProg = compile_and_optimize(move ast_c, mut rc_c, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8 })?
+    let cmp_cnt: u64 = 0
+    for pc in 0..prog_c.code.len() {
+        if prog_c.code[pc].op == Op.CmpFieldNum.bytecode_tag() { cmp_cnt += 1 }
+    }
+    assert cmp_cnt >= 2
+    let (cc, oc, _) = vt_run_balanced("{ if ($1 < 5 && 10 > $2) c += 1 } END { print c + 0 }", "3 8\n5 8\n4 12\n2 9\n", false, false)
+    assert cc == 0u8 && oc == "2\n"
+
+    // Record-local promotion when unread outside main vs preserved when read in END.
+    let (cr1, or1, _) = vt_run_balanced("{ t = $1; u = $2; print u, t }", "alpha beta\ngamma delta\n", false, false)
+    assert cr1 == 0u8 && or1 == "beta alpha\ndelta gamma\n"
+    let (cr2, or2, _) = vt_run_balanced("{ t = $1 } END { print t }", "first\nlast\n", false, false)
+    assert cr2 == 0u8 && or2 == "last\n"
+    let (cr3, or3, _) = vt_run_balanced("{ s = 0; for (i = 1; i <= NF; i++) s += $$i; print s }", "1 2 3 4\n", false, false)
+    assert cr3 == 0u8 && or3 == "10\n"
+}
+
+test "vm: printf RecSpan, %c strnum, dirty $0, sprintf reuse, getline, sub/gsub, concat" {
+    // printf %c on RecSpan Strnum vs non-Strnum, canonical int, dirty $0, UTF-8 %5s.
+    let (cp, op, _) = vt_run_balanced("{ printf \"%c|%c|%05d|%.0d|%5s\\n\", $1, $2, $3, $4, $5 }", "65 65x 007 0 café\n", false, false)
+    assert cp == 0u8 && op == "A|6|00007|| café\n"
+    let (cd, od, _) = vt_run_balanced("{ $2 = \"Z\"; printf \"%s|%s\\n\", $1, $0 }", "a b c\n", false, false)
+    assert cd == 0u8 && od == "a|a Z c\n"
+    let (cs, os, _) = vt_run_balanced("{ r = sprintf(\"%s=%d\", $1, $2); print r }", "k 123\nm -0\n", false, false)
+    assert cs == 0u8 && os == "k=123\nm=0\n"
+
+    // getline var across > 64 KiB refill preserves $0 and $1 of triggering record & Strnum.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80_000)
+    big.push_str("HEAD_KEY HEAD_VAL\n")
+    for i in 0..4_000 {
+        big.push_str("line_")
+        big.push_u64(i)
+        big.push_str("_payload_padding\n")
+    }
+    big.push_str("007\n")
+    let big_s: str = std.text.from_utf8_lossy(big.view_of())
+    let (cg, og, _) = vt_run_balanced("NR == 1 { k = 0; while ((getline x) > 0) { k++; last = x } print k, $1, $0, last, (last == 7) }", big_s, false, false)
+    assert cg == 0u8 && og == "4001 HEAD_KEY HEAD_KEY HEAD_VAL 007 1\n"
+
+    // getline x < "-" reads stdin.
+    let (cg2, og2, _) = vt_run_balanced("BEGIN { while ((getline x < \"-\") > 0) n += x; print n }", "10\n20\n", false, false)
+    assert cg2 == 0u8 && og2 == "30\n"
+
+    // getline x < file + close(file) invalidates last_in_idx cache.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/gl_a.txt", std.slice.to_vec("one\ntwo\n"))?
+        let raw: Vec<std.bytes.Bytes> = [vt_bytes("BEGIN { getline a < \"/gl_a.txt\"; getline b < \"/gl_a.txt\"; close(\"/gl_a.txt\"); getline c < \"/gl_a.txt\"; print a, b, c }")]
+        let rc_code: u8 = exec_raw_args("bawk2", raw)
+        let out_v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert rc_code == 0u8 && std.text.from_utf8_lossy(out_v.view_of()) == "one two one\n"
+    }
+
+    // sub/gsub: miss, hit on $0, refs==1 SipHash invalidation, refs==2 alias isolation.
+    let (cu, ou, _) = vt_run_balanced(
+        "BEGIN { s = \"a\" \"xb\"; a[s] = 1; n = gsub(/x/, \"y\", s); print n, s, (s in a), (\"ayb\" in a); t = s; gsub(/y/, \"z\", s); print s, t }",
+        "",
+        false,
+        false,
+    )
+    assert cu == 0u8 && ou == "1 ayb 0 0\nazb ayb\n"
+    let (cu2, ou2, _) = vt_run_balanced("{ n = gsub(/foo/, \"bar\"); print n, $0, NF }", "no hit here\nfoo and foo\n", false, false)
+    assert cu2 == 0u8 && ou2 == "0 no hit here 3\n2 bar and bar 3\n"
+
+    // ConcatAppend single-owner fast path: SipHash invalidation + Strnum clearing + alias isolation.
+    let (cc1, oc1, _) = vt_run_balanced(
+        "BEGIN { s = \"4\" \"2\"; a[s] = 1; s = s \"!\"; print s, (s in a); t = s; s = s \"?\"; print s, t }",
+        "",
+        false,
+        false,
+    )
+    assert cc1 == 0u8 && oc1 == "42! 0\n42!? 42!\n"
+
+    // CmpV zero-copy RecSpan vs Str (both orders) + modified field + regex ByteSet FS.
+    let (cm, om, _) = vt_run_balanced(
+        "BEGIN { FS = \"[,;]+\" } { print ($1 == \"ok\"), (\"ok\" == $1), ($0 == \"ok,no\"), ($2 == \"no\"); $2 = \"yes\"; print ($2 == \"yes\") }",
+        "ok,no\nok;;no\n",
+        false,
+        false,
+    )
+    assert cm == 0u8 && om == "1 1 1 1\n1\n1 1 0 1\n1\n"
+
+    // Direct u8 opcode constants must match Op.bytecode_tag() exactly (OP_COUNT == 68).
+    assert OP_COUNT == 68u32
+    assert OP_NOP == Op.Nop.bytecode_tag() && OP_CONST_I == Op.ConstI.bytecode_tag() && OP_CONST_F == Op.ConstF.bytecode_tag()
+    assert OP_CONST_S == Op.ConstS.bytecode_tag() && OP_CONST_U == Op.ConstU.bytecode_tag() && OP_MOV_I == Op.MovI.bytecode_tag()
+    assert OP_MOV_F == Op.MovF.bytecode_tag() && OP_MOV_V == Op.MovV.bytecode_tag() && OP_I2F == Op.I2F.bytecode_tag() && OP_F2I == Op.F2I.bytecode_tag()
+    assert OP_V2I == Op.V2I.bytecode_tag() && OP_V2F == Op.V2F.bytecode_tag() && OP_I2V == Op.I2V.bytecode_tag()
+    assert OP_F2V == Op.F2V.bytecode_tag() && OP_TO_STR == Op.ToStr.bytecode_tag() && OP_PIN_V == Op.PinV.bytecode_tag()
+    assert OP_ADD_I == Op.AddI.bytecode_tag() && OP_SUB_I == Op.SubI.bytecode_tag() && OP_MUL_I == Op.MulI.bytecode_tag()
+    assert OP_DIV_MOD_F == Op.DivModF.bytecode_tag() && OP_ADD_F == Op.AddF.bytecode_tag() && OP_SUB_F == Op.SubF.bytecode_tag()
+    assert OP_MUL_F == Op.MulF.bytecode_tag() && OP_NEG_F == Op.NegF.bytecode_tag() && OP_POW_F == Op.PowF.bytecode_tag()
+    assert OP_CONCAT_APPEND == Op.ConcatAppend.bytecode_tag() && OP_CONCAT_TAKE == Op.ConcatTake.bytecode_tag()
+    assert OP_CMP_I == Op.CmpI.bytecode_tag() && OP_CMP_F == Op.CmpF.bytecode_tag() && OP_CMP_V == Op.CmpV.bytecode_tag()
+    assert OP_CMP_FIELD_NUM == Op.CmpFieldNum.bytecode_tag() && OP_JMP == Op.Jmp.bytecode_tag() && OP_JMP_TRUE == Op.JmpTrue.bytecode_tag()
+    assert OP_JMP_FALSE == Op.JmpFalse.bytecode_tag() && OP_ENTER_NUM_LOOP == Op.EnterNumLoop.bytecode_tag()
+    assert OP_CALL_FN == Op.CallFn.bytecode_tag() && OP_RET == Op.Ret.bytecode_tag() && OP_LD_G == Op.LdG.bytecode_tag()
+    assert OP_ST_G == Op.StG.bytecode_tag() && OP_LD_L == Op.LdL.bytecode_tag() && OP_ST_L == Op.StL.bytecode_tag()
+    assert OP_LD_SPEC == Op.LdSpec.bytecode_tag() && OP_ST_SPEC == Op.StSpec.bytecode_tag() && OP_LD_FLD_V == Op.LdFldV.bytecode_tag()
+    assert OP_LD_FLD_NUM == Op.LdFldNum.bytecode_tag() && OP_ST_FLD == Op.StFld.bytecode_tag() && OP_INC_FLD == Op.IncFld.bytecode_tag()
+    assert OP_NEXT_REC == Op.NextRec.bytecode_tag() && OP_NEXT_FILE == Op.NextFile.bytecode_tag() && OP_EXIT_PROG == Op.ExitProg.bytecode_tag()
+    assert OP_ARR_LD == Op.ArrLd.bytecode_tag() && OP_ARR_ST == Op.ArrSt.bytecode_tag() && OP_ARR_ADD == Op.ArrAdd.bytecode_tag()
+    assert OP_ARR_IN == Op.ArrIn.bytecode_tag() && OP_ARR_DEL == Op.ArrDel.bytecode_tag() && OP_ARR_DEL_ALL == Op.ArrDelAll.bytecode_tag()
+    assert OP_ARR_LEN == Op.ArrLen.bytecode_tag() && OP_FOR_IN_BEG == Op.ForInBeg.bytecode_tag() && OP_FOR_IN_NEXT == Op.ForInNext.bytecode_tag()
+    assert OP_FOR_IN_END == Op.ForInEnd.bytecode_tag() && OP_MATCH_CONST == Op.MatchConst.bytecode_tag() && OP_MATCH_DYN == Op.MatchDyn.bytecode_tag()
+    assert OP_SUB_OP == Op.SubOp.bytecode_tag() && OP_PRINT_REC == Op.PrintRec.bytecode_tag() && OP_PRINT_ARGS == Op.PrintArgs.bytecode_tag()
+    assert OP_PRINT_FMT == Op.PrintFmt.bytecode_tag() && OP_GETLINE == Op.Getline.bytecode_tag() && OP_CALL_BUILTIN == Op.CallBuiltin.bytecode_tag()
+    assert VM_SPEC_NF == SpecialVar.Nf.bytecode_tag().to_u32() && VM_BUILTIN_LENGTH == BuiltinFn.Length.bytecode_tag() && VM_BUILTIN_SPLIT == BuiltinFn.Split.bytecode_tag()
+    assert VM_GL_INTO_VAR == GetlineMode.IntoVar.bytecode_tag() && VM_GL_INTO_VAR_FILE == GetlineMode.IntoVarFile.bytecode_tag()
+}
+
+test "vm: P1 regressions (prefilter, record-local, sprintf+sub, NumLoop, cli_vars, END, ForIn, sub convfmt)" {
+    // Conjunction prefilters must evaluate remaining conjuncts.
+    let (c1a, o1a, _) = vt_run_balanced("/foo/ && NR == 1 { print }", "foo1\nfoo2\nbar\nfoo3\n", false, false)
+    assert c1a == 0u8 && o1a == "foo1\n"
+    let (c1b, o1b, _) = vt_run_balanced("NR == 1 && /foo/ { print }", "foo1\nfoo2\n", false, false)
+    assert c1b == 0u8 && o1b == "foo1\n"
+    let (c1c, o1c, _) = vt_run_balanced("/foo/ && /bar|baz/ { print }", "foo\nfoo bar\nfoo qux\nbaz foo\n", false, false)
+    assert c1c == 0u8 && o1c == "foo bar\nbaz foo\n"
+    let (c1d, o1d, _) = vt_run_balanced("/bar|baz/ && /foo/ { print }", "bar\nbar foo\nbaz\nfoo baz\n", false, false)
+    assert c1d == 0u8 && o1d == "bar foo\nfoo baz\n"
+
+    // promote_record_locals_func must block globals written by other functions or ARGV getline.
+    let (c2a, o2a, _) = vt_run_balanced("function f(n) { if (n > 0) f(n - 1); t = 2 } { t = 1; f(0); print t }", "x\ny\n", false, false)
+    assert c2a == 0u8 && o2a == "2\n2\n"
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/p2_f1.txt", std.slice.to_vec("a\n"))?
+        std.sys.Fs.write("/p2_f2.txt", std.slice.to_vec("b\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("{ t = 1; getline; print t, $$0 }"),
+            vt_bytes("/p2_f1.txt"),
+            vt_bytes("t=2"),
+            vt_bytes("/p2_f2.txt"),
+        ]
+        let rc2: u8 = exec_raw_args("bawk2", raw)
+        let ov2: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert rc2 == 0u8 && std.text.from_utf8_lossy(ov2.view_of()) == "2 b\n"
+    }
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/p2_g1.txt", std.slice.to_vec("a\n"))?
+        std.sys.Fs.write("/p2_g2.txt", std.slice.to_vec("b\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("BEGIN { ARGV[2] = \"t=9\"; ARGV[3] = \"/p2_g2.txt\"; ARGC = 4 } { t = 1; getline v; print t, v }"),
+            vt_bytes("/p2_g1.txt"),
+        ]
+        let rc2b: u8 = exec_raw_args("bawk2", raw)
+        let ov2b: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert rc2b == 0u8 && std.text.from_utf8_lossy(ov2b.view_of()) == "9 b\n"
+    }
+
+    // Step 8b must not drop StL when local is read by sub/gsub or ArrLen.
+    let (c3a, o3a, _) = vt_run_balanced("function f(a, n,   s) { if (n > 0) return f(a, n - 1); s = sprintf(\"%s\", a); print s; return sub(/h/, \"H\", s) } BEGIN { print f(\"hello\", 0) }", "", false, false)
+    assert c3a == 0u8 && o3a == "hello\n1\n"
+
+    // NumLoopPlan preserves string locals, Uninit on 0-iter & untaken branch, and bool &&/||.
+    let (c4a, o4a, _) = vt_run_balanced("function f(a, n,   i, s) { if (n > 0) return f(a, n - 1); s = a; for (i = 0; i < 0; i++) s = 1; return s } BEGIN { print f(\"keep\", 0) }", "", false, false)
+    assert c4a == 0u8 && o4a == "keep\n"
+    let (c4b, o4b, _) = vt_run_balanced("BEGIN { n = 0; if (ARGC > 99) n = 1; for (i = 0; i < n; i++) x = 1; print \"<\" x \">\" }", "", false, false)
+    assert c4b == 0u8 && o4b == "<>\n"
+    let (c4c, o4c, _) = vt_run_balanced("BEGIN { n = 5; for (i = 0; i < n; i++) { if (i > 10) x = 1; if (i == 3) y = 7 } print \"<\" x \"> <\" y \">\" }", "", false, false)
+    assert c4c == 0u8 && o4c == "<> <7>\n"
+    let (c4d, o4d, _) = vt_run_balanced("BEGIN { a = 2; b = 3; for (i = 0; i < 1; i++) { z1 = (a && b); z2 = (a || b); z3 = (0 && b); z4 = (0 || 0) } print z1, z2, z3, z4 }", "", false, false)
+    assert c4d == 0u8 && o4d == "1 1 0 0\n"
+
+    // -v x=foo survives 0-iteration loop assigning x = 1.
+    let (c5a, o5a, _) = vt_cli(["-v", "x=foo", "BEGIN { n = 0; if (ARGC > 99) n = 1; for (i = 0; i < n; i++) x = 1; print x }"], "")
+    assert c5a == 0u8 && o5a == "foo\n"
+    let (c5b, o5b, _) = vt_cli(["BEGIN { n = 0; if (ARGC > 99) n = 1; getline x; for (i = 0; i < n; i++) x = 1; print x }"], "bar\n")
+    assert c5b == 0u8 && o5b == "bar\n"
+
+    // END retains last record when reading fields via CmpFieldNum (const & dynamic).
+    let (c6a, o6a, _) = vt_run_balanced("END { print ($$1 == 42) }", "42\n", false, false)
+    assert c6a == 0u8 && o6a == "1\n"
+    let (c6b, o6b, _) = vt_run_balanced("END { k = 1; print ($$k == 42) }", "42\n", false, false)
+    assert c6b == 0u8 && o6b == "1\n"
+
+    // for (a in a) fails cleanly at compile time.
+    let (c7, _, e7) = vt_run_balanced("function f(a) { for (a in a) print 1 } BEGIN { x[1] = 1; f(x) }", "", false, false)
+    assert c7 == 2u8 && (e7 is .Some(_))
+
+    // sub slow path (numeric replacement) preserves CONVFMT when rebuilding dirty $0.
+    let (c8a, o8a, _) = vt_run_balanced("BEGIN { $$1 = 1.5; $$2 = \"x\"; sub(/x/, 2); print \"<\" $$0 \">\" }", "", false, false)
+    assert c8a == 0u8 && o8a == "<1.5 2>\n"
+    let (c8b, o8b, _) = vt_run_balanced("BEGIN { $$1 = 1.5; $$2 = \"x\"; sub(/z/, 2); print \"<\" $$0 \">\" }", "", false, false)
+    assert c8b == 0u8 && o8b == "<1.5 x>\n"
+    let (c8c, o8c, _) = vt_run_balanced("BEGIN { $$1 = 1.5; $$2 = \"x\"; k = 0; sub(/x/, 2, $$k); print \"<\" $$0 \">\" }", "", false, false)
+    assert c8c == 0u8 && o8c == "<1.5 2>\n"
+}
+
+test "vm: R2 NumLoopPlan writeback, def_init stickiness, and Uninit copy regressions" {
+    // Writeback preserved when loop can execute more than once (FN_MAIN, outer loop, user fn).
+    let (cr1a, or1a, _) = vt_run_balanced("{ for (i = 0; i < 1; i++) y = ++x; print y }", "a\nb\n", false, false)
+    assert cr1a == 0u8 && or1a == "1\n2\n"
+    let (cr1b, or1b, _) = vt_run_balanced("BEGIN { for (k = 0; k < 2; k++) { for (i = 0; i < 1; i++) { if (k == 0) x = 1; else if (x == 0) i = -1 }; print k } }", "", false, false)
+    assert cr1b == 0u8 && or1b == "0\n1\n"
+    let (cr1c, or1c, er1c) = vt_run_balanced("{ for (i = 0; i < 1; i++) { x = x + 1; d = 1 / (x - 2) }; print \"ok\" }", "a\nb\n", false, false)
+    assert cr1c == 2u8 && or1c == "ok\n" && (er1c is .Some(_))
+    let (cr1d, or1d, _) = vt_run_balanced("function bump(n) { if (n > 0) return bump(n - 1); for (i = 0; i < 1; i++) { x = x + 1; y = x + 0 }; return y } BEGIN { print bump(0), bump(0) }", "", false, false)
+    assert cr1d == 0u8 && or1d == "1 2\n"
+
+    // def_init disqualified whenever any active function can store possibly-Uninit into g.
+    let (cr2a, or2a, _) = vt_run_balanced("BEGIN { x = 1; x = u; for (i = 0; i < 0; i++) x = 2; print \"<\" x \">\" }", "", false, false)
+    assert cr2a == 0u8 && or2a == "<>\n"
+    let (cr2b, or2b, _) = vt_run_balanced("BEGIN { x = 1; if (ARGC > 0) x = u; for (i = 0; i < 0; i++) x = 2; print \"<\" x \">\" }", "", false, false)
+    assert cr2b == 0u8 && or2b == "<>\n"
+    let (cr2c, or2c, _) = vt_run_balanced("BEGIN { x = 1 } { for (i = 0; i < 0; i++) x = 2; print \"<\" x \">\"; x = u }", "a\nb\n", false, false)
+    assert cr2c == 0u8 && or2c == "<1>\n<>\n"
+    let (cr2d, or2d, _) = vt_run_balanced("function empty(n) { if (n > 0) return empty(n - 1); return } BEGIN { x = 1; x = (ARGC > 0 ? empty(0) : 1); for (i = 0; i < 0; i++) x = 2; print \"<\" x \">\" }", "", false, false)
+    assert cr2d == 0u8 && or2d == "<>\n"
+
+    // StG copying possibly-Uninit vreg inside loop preserves Uninit instead of 0.
+    let (cr3a, or3a, _) = vt_run_balanced("BEGIN { for (i = 0; i < 1; i++) { if (i == 10) q = 7; z = q } print \"<\" z \">\" }", "", false, false)
+    assert cr3a == 0u8 && or3a == "<>\n"
+    let (cr3b, or3b, _) = vt_run_balanced("BEGIN { if (ARGC > 99) x = 1; y = 5; for (i = 0; i < 1; i++) y = x; print \"<\" y \">\" }", "", false, false)
+    assert cr3b == 0u8 && or3b == "<>\n"
+}
+
+test "vm: R4 exit_lbl bypass, monotonic pass5 MovV, and live-in/out loop reg regressions" {
+    // External jumps to exit_lbl do not execute stale exit writebacks.
+    let (c1a, o1a, _) = vt_run_balanced("BEGIN { x = 7 } { if (NR == 2) do { t++; y = ++x } while (t < 1); print y }", "a\nb\n", false, false)
+    assert c1a == 0u8 && o1a == "\n8\n"
+    let (c1b, o1b, _) = vt_run_balanced("BEGIN { if (ARGC > 100) { x = 1; while (1) x = 2 } print \"<\" x \">\" }", "", false, false)
+    assert c1b == 0u8 && o1b == "<>\n"
+    let (c1c, o1c, _) = vt_run_balanced("BEGIN { x = 42; y = 7; if (ARGC > 100) while (1) x = 2; print x, y }", "", false, false)
+    assert c1c == 0u8 && o1c == "42 7\n"
+
+    // Ternary with AWK_TY_ANY then-arm retains string/uninit type across pass5.
+    let (c2a, o2a, _) = vt_run_balanced("BEGIN { x = (ARGC > 0 ? FS : 1); for (i = 0; i < 1; i++) r = !x; print r }", "", false, false)
+    assert c2a == 0u8 && o2a == "0\n"
+    let (c2b, o2b, _) = vt_run_balanced("BEGIN { a[1] = \"9\"; a[2] = \"10\"; x = (ARGC > 0 ? a[1] : 1); y = (ARGC > 0 ? a[2] : 1); for (i = 0; i < 1; i++) r = (x < y); print r }", "", false, false)
+    assert c2b == 0u8 && o2b == "0\n"
+    let (c2c, o2c, _) = vt_run_balanced("BEGIN { a[1] = \"abc\"; x = (ARGC ? a[1] : 1) } { for (i = 0; i < 1; i++) { y = x + 0; if (!x) x = 1 }; print y }", "a\nb\n", false, false)
+    assert c2c == 0u8 && o2c == "0\n0\n"
+    let (c2d, o2d, _) = vt_run_balanced("function none_v() { return } BEGIN { x = 1; x = (ARGC > 0 ? none_v() : 2); for (i = 0; i < 0; i++) x = 3; print \"<\" x \">\" }", "", false, false)
+    assert c2d == 0u8 && o2d == "<>\n"
+
+    // Inlined scalar param live-in and live-out of loop are preserved.
+    let (c3a, o3a, _) = vt_run_balanced("function f(a) { for (i = 0; i < 1; i++) { x = a + 1; a = 2 }; return x } BEGIN { if (ARGC) q = 7; print f(q) }", "", false, false)
+    assert c3a == 0u8 && o3a == "8\n"
+    let (c3b, o3b, _) = vt_run_balanced("function f(a) { for (i = 0; i < 1; i++) { x = a + 1; a = 2 }; return x } BEGIN { if (ARGC) q = 7; g = f(q) } { for (j = 0; j < 1; j++) { y = (g == 2); g++ }; print y }", "a\nb\n", false, false)
+    assert c3b == 0u8 && o3b == "0\n0\n"
+    let (c3c, o3c, _) = vt_run_balanced("function f(a) { for (i = 0; i < 1; i++) a = 2; return a } BEGIN { print f(7) }", "", false, false)
+    assert c3c == 0u8 && o3c == "2\n"
+    let (c3d, o3d, _) = vt_run_balanced("function f(a) { for (i = 0; i < 1; i++) a = a + 3; return a } BEGIN { print f(4) }", "", false, false)
+    assert c3d == 0u8 && o3d == "7\n"
+}
+
+test "vm: invariants (concat aliasing, gsub escapes/zero-len, getline RS/EOF, split alias, array rebuild/delete, CmpV, utf8)" {
+    // 1. Concat aliasing, self-concat, Strnum clearing on fused ConcatAppend + StG, and empty LHS.
+    let (c1, o1, _) = vt_run_balanced(
+        "BEGIN { s = \"\"; s = s \"ab\"; t = s; s = s \"cd\"; u = s s; print s, t, u }",
+        "", false, false,
+    )
+    assert c1 == 0u8 && o1 == "abcd ab abcdabcd\n"
+    let (c1s, o1s, _) = vt_run_balanced(
+        "{ n = $1; was = (n == 1); n = n \"2\"; print was, n, (n == 12), (n == \"012\") }",
+        "01\n", false, false,
+    )
+    assert c1s == 0u8 && o1s == "1 012 0 1\n"
+    let (c1b, o1b, _) = vt_run_balanced(
+        "{ x = $1; y = x; x = x \":\" $2; print x, y, $1 }",
+        "01 2\n", false, false,
+    )
+    assert c1b == 0u8 && o1b == "01:2 01 01\n"
+
+    // 2. gsub &, \\&, \\\\, \\\\&, and zero-length matches (default and POSIX).
+    let (c2a, o2a, _) = vt_run_balanced(
+        "BEGIN { s = \"a1b2\"; n1 = gsub(/[0-9]/, \"[&]\", s); t = \"x\"; n2 = gsub(/x/, \"\\\\&\", t); u = \"ab\"; n3 = gsub(//, \"-\", u); v = \"aba\"; n4 = gsub(/a*/, \"X\", v); print n1, s, n2, t, n3, u, n4, v }",
+        "", false, false,
+    )
+    assert c2a == 0u8 && o2a == "2 a[1]b[2] 1 & 3 -a-b- 2 XbX\n"
+    let (c2b, o2b, _) = vt_run_balanced("BEGIN { w = \"bb\"; n5 = gsub(/a*/, \"X\", w); print n5, w }", "", false, false)
+    assert c2b == 0u8 && o2b == "3 XbXbX\n"
+    let (c2p, o2p, _) = vt_run_balanced(
+        "BEGIN { s = \"x\"; gsub(/x/, \"\\\\\\\\\", s); t = \"x\"; gsub(/x/, \"\\\\&\", t); print s, t }",
+        "", true, false,
+    )
+    assert c2p == 0u8 && o2p == "\\ &\n"
+
+    // 3. getline EOF (including missing trailing newline), custom single-byte RS, alias preservation across last-use drop.
+    let (c3, o3, _) = vt_run_balanced(
+        "BEGIN { RS = \";\"; saved = \"\"; while ((r = (getline line)) > 0) { if (saved == \"\") saved = line; out = out \"[\" line \"]\" } print r, saved, out }",
+        "alpha;beta;gamma", false, false,
+    )
+    assert c3 == 0u8 && o3 == "0 alpha [alpha][beta][gamma]\n"
+    let (c3b, o3b, _) = vt_run_balanced(
+        "{ a = $0; r1 = (getline b); r2 = (getline c); print r1, r2, a, b, c }",
+        "L1\nL2\n", false, false,
+    )
+    assert c3b == 0u8 && o3b == "1 0 L1 L2 \n"
+    // Stale v_reg reuse vs live alias inside loop with getline < file.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/w3c_gl.txt", std.slice.to_vec("first\nsecond\nthird"))?
+        let raw: Vec<std.bytes.Bytes> = [vt_bytes("BEGIN { f = \"/w3c_gl.txt\"; while ((getline ln < f) > 0) { tot += length(ln); if (tot == 5) keep = ln } r = (getline ln < f); close(f); print tot, keep, r }")]
+        let rc: u8 = exec_raw_args("bawk2", raw)
+        let ov: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert rc == 0u8 && std.text.from_utf8_lossy(ov.view_of()) == "16 first 0\n"
+    }
+
+    // 4. split self-alias (`split(a[1], a, "/")`) and length-change reuse safety.
+    let (c4, o4, _) = vt_run_balanced(
+        "BEGIN { n1 = split(\"p/q/r/s\", a, \"/\"); n2 = split(\"x/y/z\", a, \"/\"); a[1] = \"u/v/w\"; n3 = split(a[1], a, \"/\"); print n1, n2, n3, a[1], a[2], a[3] }",
+        "", false, false,
+    )
+    assert c4 == 0u8 && o4 == "4 3 3 u v w\n"
+
+    // 5. AwkArray rebuild_table + hash_lo_pages + for-in delete across >100 entries + field hash cache invalidation.
+    let (c5, o5, _) = vt_run_balanced(
+        "BEGIN { for (i = 0; i < 150; i++) a[\"k\" i] = i; s = 0; for (k in a) { s += a[k]; delete a[k] } n = 0; for (k in a) n++; print s, n }",
+        "", false, false,
+    )
+    assert c5 == 0u8 && o5 == "11175 0\n"
+    let (c5b, o5b, _) = vt_run_balanced(
+        "{ a[$1]++; $1 = \"mut\"; b[$1]++; print a[\"orig\"], b[\"mut\"], (\"mut\" in a) }",
+        "orig\n", false, false,
+    )
+    assert c5b == 0u8 && o5b == "1 1 0\n"
+
+    // 6. pass8d CmpV unboxing with uninit numeric globals.
+    let (c6, o6, _) = vt_run_balanced(
+        "BEGIN { print (u == 0), (u == \"\"), (u < 1), (u == v); u = 5; v = 5; print (u == v), (u != 0), (u < 3) }",
+        "", false, false,
+    )
+    assert c6 == 0u8 && o6 == "1 1 1 1\n1 1 0\n"
+
+    // 7. PrefilterPlan + NR/FNR + Guard-equivalent + UTF-8 tolower/toupper/index.
+    let (c7, o7, _) = vt_run_balanced(
+        "/alpha|beta/ { n++; last = NR } END { print n, last }",
+        "zero\nalpha\nnope\nbeta\ntail\n", false, false,
+    )
+    assert c7 == 0u8 && o7 == "2 4\n"
+    let (c8, o8, _) = vt_run_balanced(
+        "{ s = tolower($0); t = toupper(\"cafe\"); print s, t, index(s, \"cafe\"), index(s, \"zzz\") }",
+        "HELLO Cafe WORLD\n", false, false,
+    )
+    assert c8 == 0u8 && o8 == "hello cafe world CAFE 7 0\n"
+    let tl = std.bytes.Bytes.new()
+    utf_tolower_into("HELLO Café WORLD", .Utf8, mut tl)
+    assert std.bytes.eq(tl.view_of(), "hello café world")
+    let tu = std.bytes.Bytes.new()
+    utf_toupper_into("café", .Utf8, mut tu)
+    assert std.bytes.eq(tu.view_of(), "CAFÉ")
+    assert utf_index("hello café world", "café", Encoding.Utf8) == 7
+    assert utf_index("hello café world", "zzz", Encoding.Utf8) == 0
+}
+
+test "vm: sub/gsub on NR and FNR under active prefilter (main, END, helper, MemFs)" {
+    let (c1, o1, _) = vt_run_balanced("/hit/ { print sub(/^3$/, \"9\", NR) }", "a\nb\nhit\n", false, false)
+    assert c1 == 0u8 && o1 == "1\n"
+    let (c1b, o1b, _) = vt_run_balanced("/hit/ { print sub(/^3$/, \"9\", NR), NR }", "a\nb\nhit\n", false, false)
+    assert c1b == 0u8 && o1b == "1 9\n"
+    let (c2, o2, _) = vt_run_balanced("/match/ { print sub(/5/, \"5\", NR) }", "a\nb\nc\nd\nmatch\n", false, false)
+    assert c2 == 0u8 && o2 == "1\n"
+    let (c3, o3, _) = vt_run_balanced("/hit/ { print gsub(/^3$/, \"9\", FNR) }", "a\nb\nhit\n", false, false)
+    assert c3 == 0u8 && o3 == "1\n"
+    let (c3b, o3b, _) = vt_run_balanced("/hit/ { print gsub(/^3$/, \"9\", FNR), FNR }", "a\nb\nhit\n", false, false)
+    assert c3b == 0u8 && o3b == "1 9\n"
+    let (c4, o4, _) = vt_run_balanced("/match/ { } END { print sub(/^3$/, \"9\", NR) }", "match\na\nb\n", false, false)
+    assert c4 == 0u8 && o4 == "1\n"
+    let (c5, o5, _) = vt_run_balanced("/match/ { } END { print sub(/^3$/, \"9\", NR) }", "a\nb\nc\n", false, false)
+    assert c5 == 0u8 && o5 == "1\n"
+    let (c6, o6, _) = vt_run_balanced("/match/ { } END { print gsub(/^3$/, \"9\", FNR) }", "a\nb\nc\n", false, false)
+    assert c6 == 0u8 && o6 == "1\n"
+    let (c7, o7, _) = vt_run_balanced("function h(n) { if (n > 0) return h(n - 1); return sub(/^3$/, \"9\", NR) } /hit/ { print h(0) }", "a\nb\nhit\n", false, false)
+    assert c7 == 0u8 && o7 == "1\n"
+    // Multi-file MemFs: FNR resets on file 2 and counts skipped leading lines.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/w3c_f1.txt", std.slice.to_vec("x\ny\n"))?
+        std.sys.Fs.write("/w3c_f2.txt", std.slice.to_vec("a\nhit\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("/hit/ { print gsub(/^2$/, \"9\", FNR) }"),
+            vt_bytes("/w3c_f1.txt"),
+            vt_bytes("/w3c_f2.txt"),
+        ]
+        let rc: u8 = exec_raw_args("bawk2", raw)
+        let ov: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert rc == 0u8 && std.text.from_utf8_lossy(ov.view_of()) == "1\n"
+    }
+}
+
+test "vm: SubOp and Getline direct-effect regressions (NF/FS/NR/$3/array/END)" {
+    // sub on $3 under lazy field splitting rebuilds $0 cleanly.
+    let (c1, o1, _) = vt_run_balanced("{ n = sub(/a/, \"b\", $3); print n, $0 }", "x y cat z\n", false, false)
+    assert c1 == 0u8 && o1 == "1 x y cbt z\n"
+    // sub on NF in main truncates $0; sub on NF in END preserves last record under active prefilter.
+    let (c2, o2, _) = vt_run_balanced("{ n = sub(/2/, \"1\", NF); print n, NF, $0 }", "alpha beta\n", false, false)
+    assert c2 == 0u8 && o2 == "1 1 alpha\n"
+    let (c3, o3, _) = vt_run_balanced("/hit/ { } END { print sub(/3/, \"9\", NF) }", "a b c\nd e f\n", false, false)
+    assert c3 == 0u8 && o3 == "1\n"
+    let (c3b, o3b, _) = vt_run_balanced("/hit/ { } END { n = sub(/3/, \"2\", NF); print n, NF, $0 }", "a b c\nd e f\n", false, false)
+    assert c3b == 0u8 && o3b == "1 2 d e\n"
+    // sub on FS updates subsequent record splitting.
+    let (c4, o4, _) = vt_run_balanced("NR == 1 { sub(/ /, \",\", FS) } NR == 2 { print $1, $2 }", "h\np,q\n", false, false)
+    assert c4 == 0u8 && o4 == "p q\n"
+    // gsub on NR under prefilter.
+    let (c5, o5, _) = vt_run_balanced("/hit/ { print gsub(/3/, \"9\", NR), NR }", "a\nb\nhit\n", false, false)
+    assert c5 == 0u8 && o5 == "1 9\n"
+    // sub on missing array element vivifies the key even when count == 0.
+    let (c6, o6, _) = vt_run_balanced("BEGIN { n = sub(/zzz/, \"x\", a[\"k\"]); print n, (\"k\" in a), \"<\" a[\"k\"] \">\" }", "", false, false)
+    assert c6 == 0u8 && o6 == "0 1 <>\n"
+    // getline into $2, FS, NF, NR from MemFs file.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/eff_in.txt", std.slice.to_vec("a b c\nx,y\n"))?
+        std.sys.Fs.write("/eff_f2.txt", std.slice.to_vec("NEW\n"))?
+        let r1: u8 = exec_raw_args("bawk2", [vt_bytes("NR == 1 { getline $2 < \"/eff_f2.txt\"; print $0 }"), vt_bytes("/eff_in.txt")])
+        let o1v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert r1 == 0u8 && std.text.from_utf8_lossy(o1v.view_of()) == "a NEW c\n"
+    }
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/eff_in.txt", std.slice.to_vec("a b c\nx,y\n"))?
+        std.sys.Fs.write("/eff_f2.txt", std.slice.to_vec("NEW\n"))?
+        let r1e: u8 = exec_raw_args("bawk2", [vt_bytes("/hit/ { } END { getline $2 < \"/eff_f2.txt\"; print $0 }"), vt_bytes("/eff_in.txt")])
+        let o1ev: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert r1e == 0u8 && std.text.from_utf8_lossy(o1ev.view_of()) == "x,y NEW\n"
+    }
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/eff_in.txt", std.slice.to_vec("a b c\nx,y\n"))?
+        std.sys.Fs.write("/eff_fs.txt", std.slice.to_vec(",\n"))?
+        let r2: u8 = exec_raw_args("bawk2", [vt_bytes("NR == 1 { getline FS < \"/eff_fs.txt\" } NR == 2 { print $1, $2 }"), vt_bytes("/eff_in.txt")])
+        let o2v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert r2 == 0u8 && std.text.from_utf8_lossy(o2v.view_of()) == "x y\n"
+    }
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/eff_in.txt", std.slice.to_vec("a b c\nx,y\n"))?
+        std.sys.Fs.write("/eff_nf.txt", std.slice.to_vec("2\n"))?
+        let r3: u8 = exec_raw_args("bawk2", [vt_bytes("NR == 1 { getline NF < \"/eff_nf.txt\"; print NF, $0 }"), vt_bytes("/eff_in.txt")])
+        let o3v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert r3 == 0u8 && std.text.from_utf8_lossy(o3v.view_of()) == "2 a b\n"
+    }
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/eff_in.txt", std.slice.to_vec("a b c\nx,y\n"))?
+        std.sys.Fs.write("/eff_nr.txt", std.slice.to_vec("42\n"))?
+        let r4: u8 = exec_raw_args("bawk2", [vt_bytes("NR == 1 { getline NR < \"/eff_nr.txt\"; print NR }"), vt_bytes("/eff_in.txt")])
+        let o4v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert r4 == 0u8 && std.text.from_utf8_lossy(o4v.view_of()) == "42\n"
+    }
+    // Unredirected getline into NR/FNR advances counters and clears old overrides before target assignment.
+    let (c7, o7, e7) = vt_run_balanced("BEGIN { getline NR; print NR,FNR; getline FNR; print NR,FNR }", "23\n45\n", false, false)
+    assert c7 == 0u8 && o7 == "23 1\n24 45\n" && (e7 is .None)
+}
+
+priv fn vt_zigzag_unresolved_prog(c0_body: str, f_body: str, tail: str) -> str {
+    // Interleave 259 functions c0 -> c1 -> ... -> c258 so pass2_callgraph_and_kinds's
+    // 64-iteration fixpoint stops before c0 (scalar) and c258 (array) merge, leaving
+    // c0's `b` as an `UnresolvedArg` whose root (`f`'s `a`) stays uncommitted until runtime.
+    let m: u64 = 258u64
+    let n: u64 = m + 1u64
+    let order: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let lo: u64 = 0u64
+    let hi: u64 = m
+    for u in 0..n {
+        if (u & 1u64) == 0u64 { order[lo] = u; lo += 1u64 }
+        else { order[hi] = u; hi -= 1u64 }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for fi in 0..n {
+        let u: u64 = order[fi]
+        buf.push_str("function c"); buf.push_u64(u); buf.push_str("(b){")
+        if u == 0u64 {
+            buf.push_str(c0_body)
+        } else if u == m {
+            buf.push_str("b[1]=1")
+        } else {
+            buf.push_str("c"); buf.push_u64(u + 1u64); buf.push_str("(b)")
+        }
+        buf.push_str("}\n")
+    }
+    buf.push_str("function f(a){"); buf.push_str(f_body); buf.push_str("}\n")
+    buf.push_str(tail)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn vt_zigzag_unresolved_awk(use_b: str) -> str {
+    vt_zigzag_unresolved_prog("c1(b);$use_b", "c0(a)", "BEGIN{f()}\n")
+}
+
+test "vm: UnresolvedArg promoted to array fails in scalar context and field sub error frees StrId" {
+    // Short 3-function chains are rejected statically by pass2_callgraph_and_kinds.
+    let (cs1, _, es1) = vt_run_balanced("function g(x){x[1]=1} function h(b){g(b); b=2} function f(a){h(a)} BEGIN{f()}", "", false, false)
+    assert cs1 == 2u8
+    match es1 {
+        .Some(msg) => assert msg == "variable or parameter used as both scalar and array across call",
+        .None => assert false,
+    }
+    let (cs2, _, es2) = vt_run_balanced("function g(x){x[1]=1} function h(b){g(b); return b+0} function f(a){h(a)} BEGIN{f()}", "", false, false)
+    assert cs2 == 2u8
+    match es2 {
+        .Some(msg) => assert msg == "variable or parameter used as both scalar and array across call",
+        .None => assert false,
+    }
+    // Past pass2's 64-iteration cap, the VM catches the promoted UnresolvedArg at runtime.
+    let want: str = "attempt to use array in a scalar context"
+    let (c1, _, e1) = vt_run_balanced(vt_zigzag_unresolved_awk("b=2"), "", false, false)
+    assert c1 == 2u8
+    match e1 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c2, _, e2) = vt_run_balanced(vt_zigzag_unresolved_awk("return b+0"), "", false, false)
+    assert c2 == 2u8
+    match e2 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c3, _, e3) = vt_run_balanced(vt_zigzag_unresolved_awk("sub(/a/, \"b\", b)"), "", false, false)
+    assert c3 == 2u8
+    match e3 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c4, _, e4) = vt_run_balanced(vt_zigzag_unresolved_awk("sub(/a/, 1, b)"), "", false, false)
+    assert c4 == 2u8
+    match e4 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c5, _, e5) = vt_run_balanced(vt_zigzag_unresolved_awk("getline b"), "hi\n", false, false)
+    assert c5 == 2u8
+    match e5 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c6, _, e6) = vt_run_balanced(vt_zigzag_unresolved_awk("getline b"), "hi", false, false)
+    assert c6 == 2u8
+    match e6 { .Some(msg) => assert msg == want, .None => assert false }
+    let (c6b, _, e6b) = vt_run_balanced(vt_zigzag_unresolved_awk("getline b < \"-\""), "hi\n", false, false)
+    assert c6b == 2u8
+    match e6b { .Some(msg) => assert msg == want, .None => assert false }
+    // Uncommitted UnresolvedArg remains usable as a scalar.
+    let (c7, o7, e7) = vt_run_balanced("function h(b){b=2; return b+1} function f(a){return h(a) + (a == \"\" ? 10 : 0)} BEGIN{print f()}", "", false, false)
+    assert c7 == 0u8 && o7 == "13\n" && (e7 is .None)
+    // General-path sub on $0 failing in vm_set_field (invalid FS regex) releases nval cleanly.
+    let (c8, _, e8) = vt_run_balanced("BEGIN{$0=\"x\"; FS=\"[a\"; sub(/x/, 1, $0)}", "", false, false)
+    assert c8 == 2u8
+    match e8 { .Some(msg) => assert msg == "unterminated bracket expression", .None => assert false }
+}
+
+test "vm: unconverged scalar-before-array fails as scalar and preserves disjoint snapshots" {
+    let want_scalar: str = "attempt to use scalar in an array context"
+    let want_array: str = "attempt to use array in a scalar context"
+    // Scalar committed before the call fails in c258 as scalar-in-array-context.
+    let (s1, _, es1) = vt_run_balanced(vt_zigzag_unresolved_prog("b=2; c1(b)", "c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert s1 == 2u8
+    match es1 { .Some(msg) => assert msg == want_scalar, .None => assert false }
+    let (s2, _, es2) = vt_run_balanced(vt_zigzag_unresolved_prog("t=b+0; c1(b); return t", "c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert s2 == 2u8
+    match es2 { .Some(msg) => assert msg == want_scalar, .None => assert false }
+    let (s3, _, es3) = vt_run_balanced(vt_zigzag_unresolved_prog("c1(b); print b", "a=1; c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert s3 == 2u8
+    match es3 { .Some(msg) => assert msg == want_scalar, .None => assert false }
+    let (s4, _, es4) = vt_run_balanced(vt_zigzag_unresolved_prog("c1(b, b=2)", "c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert s4 == 2u8
+    match es4 { .Some(msg) => assert msg == want_scalar, .None => assert false }
+    // Multi-arg call with pure trailing arg still avoids eager scalar snapshotting.
+    let (a1, _, ea1) = vt_run_balanced(vt_zigzag_unresolved_prog("c1(b, 1); b=2", "c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert a1 == 2u8
+    match ea1 { .Some(msg) => assert msg == want_array, .None => assert false }
+    // Unreached scalar branch after the call does not block runtime array promotion.
+    let (d1, od1, ed1) = vt_run_balanced(vt_zigzag_unresolved_prog("c1(b); if (0) b=2", "c0(a)", "BEGIN{f()}\n"), "", false, false)
+    assert d1 == 0u8 && od1 == "" && (ed1 is .None)
+    // Disjoint scalar components still snapshot in evaluation order alongside an unconverged chain.
+    let (p1, op1, ep1) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return x \" \" y}\nfunction h(z){return p(z, z=2) \" \" z}\nBEGIN{x=1; print p(x, x=2), x, h(1)}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert p1 == 0u8 && op1 == "1 2 2 1 2 2\n" && (ep1 is .None)
+}
+
+test "vm: unconverged same-component scalar snapshots preserve evaluation order" {
+    // Untaken c0(x) places global x and h.z (sharing p's formal) in c258's array component.
+    let (g1, og1, eg1) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return x \" \" y}\nfunction h(z){return p(z, z=2) \" \" z}\nBEGIN{x=1; if(NR) c0(x); print p(x, x=2), x, h(1)}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert g1 == 0u8 && og1 == "1 2 2 1 2 2\n" && (eg1 is .None)
+    let (g2, og2, eg2) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function bump(){x=9; return 9}\nfunction p(x, y){return x \" \" y}\nBEGIN{x=4; if(NR) c0(x); print p(x, bump()), x}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert g2 == 0u8 && og2 == "4 9 9\n" && (eg2 is .None)
+    // Local directly passed to untaken c0(z): committed scalar, uninit, dynamic string, repeated, and looped.
+    let (l1, ol1, el1) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return x \" \" y}\nfunction h(z){if(NR) c0(z); return p(z, z=2) \" \" z}\nBEGIN{print h(1)}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l1 == 0u8 && ol1 == "1 2 2\n" && (el1 is .None)
+    let (l2, ol2, el2) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return \"[\" x \"][\" y \"]\"}\nfunction h(z){if(NR) c0(z); return p(z, z=2) \" \" z}\nBEGIN{print h()}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l2 == 0u8 && ol2 == "[][2] 2\n" && (el2 is .None)
+    let (l3, ol3, el3) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return \"[\" x \"][\" y \"]\"}\nfunction h(z, s){s=sprintf(\"%s\",\"hi\"); z=s; if(NR) c0(z); return p(z, z=z \"!\") \" \" z}\nBEGIN{print h()}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l3 == 0u8 && ol3 == "[hi][hi!] hi!\n" && (el3 is .None)
+    let (l4, ol4, el4) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function q(a, b, c){return a \" \" b \" \" c}\nfunction h(z){if(NR) c0(z); return q(z, z=2, z) \" \" z}\nBEGIN{print h(1)}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l4 == 0u8 && ol4 == "1 2 2 2\n" && (el4 is .None)
+    let (l5, ol5, el5) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); b=2",
+            "c0(a)",
+            "function p(x, y){return \"[\" x \"][\" y \"]\"}\nfunction h(z, i, out){if(NR) c0(z); out=\"\"; for(i=0;i<2;i++){z=sprintf(\"v%d\",i); out=out p(z, z=z \"!\") \";\"} return out}\nBEGIN{print h()}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l5 == 0u8 && ol5 == "[v0][v0!];[v1][v1!];\n" && (el5 is .None)
+    // Local promoted to array by a later argument still binds as array alias (not scalar snapshot).
+    let (l6, _, el6) = vt_run_balanced(
+        vt_zigzag_unresolved_prog(
+            "c1(b); if(0) b=2",
+            "c0(a)",
+            "function mk(z){c0(z); return 9}\nfunction p(x, y){return x}\nfunction h(z){if(0) z=1; return p(z, mk(z))}\nBEGIN{print h()}\n",
+        ),
+        "",
+        false,
+        false,
+    )
+    assert l6 == 2u8
+    match el6 { .Some(msg) => assert msg == "attempt to use array in a scalar context", .None => assert false }
+    // Converged short chains still reject cross-call scalar/array conflicts at compile time.
+    let (cs, _, ecs) = vt_run_balanced(
+        "function c0(b){b[1]=1} function p(u, v){return u \" \" v} BEGIN{x=1; if(NR) c0(x); print p(x, x=2)}",
+        "",
+        false,
+        false,
+    )
+    assert cs == 2u8
+    match ecs { .Some(msg) => assert msg == "variable or parameter used as both scalar and array across call", .None => assert false }
+}
+
+priv fn vt_cli_sandboxed(prog: [u8], raw: Vec<std.bytes.Bytes>, stdin_data: str, secret_env: bool) -> (u8, Vec<u8>, str) {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        let _ = try std.sys.Fs.write("/prog.awk", std.slice.to_vec("{ print \"P:\" $0 }\n"))
+        let _ = try std.sys.Fs.write("/evil.awk", std.slice.to_vec("BEGIN { system(\"echo no\") }\n"))
+        let _ = try std.sys.Fs.write("/data.txt", std.slice.to_vec("ok\n"))
+        let _ = try std.sys.Fs.write("/secret.txt", std.slice.to_vec("nope\n"))
+        if secret_env {
+            std.sys.Env.Test.set("SECRET", "1")
+        }
+        std.sys.Stdio.Capture.feed(stdin_data)
+        let code: u8 = exec_raw_args_sandboxed(prog, raw, vt_sip())
+        let out_v: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let err_v: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let err_s: str = std.text.from_utf8_lossy(err_v.view_of());
+        (code, out_v, err_s)
+    }
+}
+
+test "vm: exec_raw_args_sandboxed enforces safe mode and preserves raw non-UTF-8 args" {
+    let blocked: [str; 8] = [
+        "BEGIN { system(\"echo no\") }",
+        "BEGIN { print 1 | \"cat\" }",
+        "BEGIN { printf \"%s\", \"x\" | \"cat\" }",
+        "BEGIN { \"echo hi\" | getline x }",
+        "BEGIN { print 1 > \"/out.txt\" }",
+        "BEGIN { print 1 >> \"/out.txt\" }",
+        "BEGIN { getline x < \"/data.txt\" }",
+        "BEGIN { ARGV[1] = \"/secret.txt\"; ARGC = 2 } { print }",
+    ]
+    for i in 0..blocked.len {
+        let (code, out_v, err_s) = vt_cli_sandboxed("awk", [vt_bytes(blocked[i])], "", false)
+        assert code == 2u8
+        assert out_v.len() == 0
+        assert err_s.contains("safe mode:")
+    }
+
+    // ENVIRON stays empty in sandboxed mode even when the host env tape contains entries.
+    let (ce, out_e, err_e) = vt_cli_sandboxed("awk", [vt_bytes("BEGIN { print (\"SECRET\" in ENVIRON) }")], "", true)
+    assert ce == 0u8 && err_e == "" && std.bytes.eq(out_e.view_of(), "0\n")
+
+    // `-f` still reads through the caller's `Fs`, while enforcing safe mode on its source;
+    // explicit `-safe` / `--sandbox` continues to reject `-f`.
+    let (cf_ok, out_f, err_f) = vt_cli_sandboxed("awk", [vt_bytes("-f"), vt_bytes("/prog.awk"), vt_bytes("/data.txt")], "", false)
+    assert cf_ok == 0u8 && err_f == "" && std.bytes.eq(out_f.view_of(), "P:ok\n")
+
+    let (cf_evil, _, err_evil) = vt_cli_sandboxed("awk", [vt_bytes("-f"), vt_bytes("/evil.awk"), vt_bytes("/data.txt")], "", false)
+    assert cf_evil == 2u8 && err_evil.contains("safe mode:")
+
+    let (cf_safe, _, err_safe) = vt_cli_sandboxed("awk", [vt_bytes("-safe"), vt_bytes("-f"), vt_bytes("/prog.awk"), vt_bytes("/data.txt")], "", false)
+    assert cf_safe == 2u8 && err_safe.contains("safe mode:")
+
+    let (cf_sb, _, err_sb) = vt_cli_sandboxed("awk", [vt_bytes("--sandbox"), vt_bytes("-f"), vt_bytes("/prog.awk"), vt_bytes("/data.txt")], "", false)
+    assert cf_sb == 2u8 && err_sb.contains("safe mode:")
+
+    // Raw non-UTF-8 bytes in prog_name, -v value, and ARGV operands round-trip intact.
+    let raw_prog: [u8; 3] = ['a', 0xffu8, 'k']
+    let raw_v: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_v.push_str("k=")
+    raw_v.push_byte(0xfeu8)
+    raw_v.push_byte(0x80u8)
+    let raw_arg: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_arg.push_byte('x')
+    raw_arg.push_byte(0xffu8)
+    raw_arg.push_byte('y')
+    let (cr, out_r, err_r) = vt_cli_sandboxed(
+        raw_prog,
+        [vt_bytes("-v"), move raw_v, vt_bytes("BEGIN { print ARGV[0], k, ARGV[1] }"), move raw_arg],
+        "",
+        false,
+    )
+    assert cr == 0u8 && err_r == ""
+    let want_r: [u8; 11] = ['a', 0xffu8, 'k', ' ', 0xfeu8, 0x80u8, ' ', 'x', 0xffu8, 'y', '\n']
+    assert std.bytes.eq(out_r.view_of(), want_r)
+}
+
+test "vm: RecSpan-vs-RecSpan compare and borrowed concat" {
+    // Unmodified input fields carry Strnum provenance: 010 == 10 and 2 < 10 compare numerically.
+    let (c1, o1, _) = vt_run_balanced(
+        "{ print ($1 == $2), ($1 < $2), ($1 > $2) }",
+        "010 10\n2 10\n10 10\n",
+        false,
+        false,
+    )
+    assert c1 == 0u8 && o1 == "1 0 0\n0 1 0\n1 0 0\n"
+
+    // String literals stay byte-compared, and Strnum field vs Str literal is a string compare.
+    let (c2, o2, _) = vt_run_balanced(
+        "BEGIN { print (\"010\" == \"10\"), (\"2\" < \"10\") } { print ($1 == \"10\") }",
+        "010\n",
+        false,
+        false,
+    )
+    assert c2 == 0u8 && o2 == "0 0\n0\n"
+
+    // Borrowed RecSpan concat ($1 $2), self-concat ($1 $1), and original field bytes.
+    let (c3, o3, _) = vt_run_balanced(
+        "{ print ($1 $2), ($1 $1), $0 }",
+        "foo bar\n010 10\n",
+        false,
+        false,
+    )
+    assert c3 == 0u8 && o3 == "foobar foofoo foo bar\n01010 010010 010 10\n"
+
+    // Mutated field: modified Str compares as Str against Strnum field and concatenates.
+    let (c4, o4, _) = vt_run_balanced(
+        "{ $1 = \"10\"; print ($1 == $2), ($0 == \"10 010\"), ($1 $2) }",
+        "x 010\n",
+        false,
+        false,
+    )
+    assert c4 == 0u8 && o4 == "0 1 10010\n"
+
+    // Mutated field invalidates $0: rebuilt $0 compares as plain Str, RecSpan vs modified falls back.
+    let (c5, o5, _) = vt_run_balanced(
+        "{ $2 = \"20\"; print ($0 == $0), ($0 == \"10 20\"), ($1 == $2), ($1 < $2), ($1 $2) }",
+        "10 30\n",
+        false,
+        false,
+    )
+    assert c5 == 0u8 && o5 == "1 1 0 1 1020\n"
+
+    // Past-NF $2 is uninitialized (not an empty string constant): $2 == $1 compares numerically.
+    let (c6, o6, _) = vt_run_balanced("{ print ($2 == $1), ($2 == \"\") }", "0\n", false, false)
+    assert c6 == 0u8 && o6 == "1 1\n"
+
+    // Rebuilt $0 after modifying $2 compares correctly against $1 (RecSpan-vs-RecSpan).
+    let (c7, o7, _) = vt_run_balanced("BEGIN { OFS = \"\" } { $2 = \"\"; print ($0 == $1), ($0 == \"0\") }", "0 x\n", false, false)
+    assert c7 == 0u8 && o7 == "11\n"
+
+    // Leading-space and length-changing rebuilds keep unmodified field slices accurate.
+    let (c8, o8, _) = vt_run_balanced("{ $2 = \"c\"; print ($0 $1), ($1 == $0) }", "  a b\n", false, false)
+    assert c8 == 0u8 && o8 == "a ca 0\n"
+    let (c9, o9, _) = vt_run_balanced("BEGIN { OFS = \"--\" } { $1 = \"xxy\"; print $0, $2, ($0 $2), ($2 == \"b\") }", "a b\n", false, false)
+    assert c9 == 0u8 && o9 == "xxy--b--b--xxy--bb--1\n"
+}
+
+test "vm: reject scalar CLI and between-file assignments to array names" {
+    // -v (separate and attached) fails on a global array name before BEGIN runs.
+    let (c1, o1, e1) = vt_cli(["-v", "a=1", "BEGIN { a[1] = 2; print a[1] }"], "")
+    assert c1 == 2u8 && o1 == "" && e1.contains("can't assign to a; it's an array name")
+
+    let (c1b, o1b, e1b) = vt_cli(["-va=hello", "BEGIN { a[1] = 2; print a[1] }"], "")
+    assert c1b == 2u8 && o1b == "" && e1b.contains("can't assign to a; it's an array name")
+
+    // Global array inferred through a callee parameter is also rejected.
+    let (c2, o2, e2) = vt_cli(["-v", "a=1", "function f(x) { x[1] = 2 } BEGIN { f(a); print \"ok\" }"], "")
+    assert c2 == 2u8 && o2 == "" && e2.contains("can't assign to a; it's an array name")
+
+    // Scalar control and uncommitted length() variable remain assignable via -v.
+    let (cs1, os1, es1) = vt_cli(["-v", "s=7", "BEGIN { a[1] = 2; print s, a[1] }"], "")
+    assert cs1 == 0u8 && os1 == "7 2\n" && es1 == ""
+
+    let (cu, ou, eu) = vt_cli(["-v", "u=abc", "BEGIN { print length(u) }"], "")
+    assert cu == 0u8 && ou == "3\n" && eu == ""
+
+    // Between-file ARGV assignment to an array name stops before the second file and END.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/arr_f1.txt", std.slice.to_vec("one\n"))?
+        std.sys.Fs.write("/arr_f2.txt", std.slice.to_vec("two\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("BEGIN { a[1] = 2 } { print $0 } END { print a[1] }"),
+            vt_bytes("/arr_f1.txt"),
+            vt_bytes("a=hello"),
+            vt_bytes("/arr_f2.txt"),
+        ]
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let ov: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let ev: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let out_s: str = std.text.from_utf8_lossy(ov.view_of())
+        let err_s: str = std.text.from_utf8_lossy(ev.view_of())
+        assert code == 2u8
+        assert out_s == "one\n"
+        assert err_s.contains("can't assign to a; it's an array name")
+    }
+
+    // Between-file scalar control succeeds alongside an array.
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Fixed,
+    } {
+        std.sys.Fs.write("/scl_f1.txt", std.slice.to_vec("one\n"))?
+        std.sys.Fs.write("/scl_f2.txt", std.slice.to_vec("two\n"))?
+        let raw: Vec<std.bytes.Bytes> = [
+            vt_bytes("-v"),
+            vt_bytes("s=first"),
+            vt_bytes("BEGIN { a[1] = 2 } { print s, $0 } END { print s, a[1] }"),
+            vt_bytes("/scl_f1.txt"),
+            vt_bytes("s=second"),
+            vt_bytes("/scl_f2.txt"),
+        ]
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let ov: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let ev: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let out_s: str = std.text.from_utf8_lossy(ov.view_of())
+        let err_s: str = std.text.from_utf8_lossy(ev.view_of())
+        assert code == 0u8
+        assert out_s == "first one\nsecond two\nsecond 2\n"
+        assert err_s == ""
+    }
+
+    // CompiledProg preserves global_arr_slot, and rejected assign_named_var leaves g_v uninit and StrPool balanced.
+    let ast: ProgramAst = parse_program_safe(vt_bytes("BEGIN { a[1] = 2; s = 0 }"), false, Encoding.Utf8, false)?
+    let rc: RegexCache = RegexCache.new()
+    let prog: CompiledProg = compile_and_optimize(
+        move ast,
+        mut rc,
+        CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Utf8, cli_vars: ["a", "s"] },
+    )?
+    assert prog.global_arr_slot.len() == prog.global_names.len()
+    assert prog.n_global_arr == 1u32
+    let saw_a: bool = false
+    let saw_s: bool = false
+    for gi in 0..prog.global_names.len() {
+        if prog.global_names[gi] == "a" {
+            assert prog.global_arr_slot[gi] != 0xffff_ffffu32
+            saw_a = true
+        }
+        if prog.global_names[gi] == "s" {
+            assert prog.global_arr_slot[gi] == 0xffff_ffffu32
+            saw_s = true
+        }
+    }
+    assert saw_a && saw_s
+
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Capture,
+        std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test,
+    } {
+        let vm: Vm = Vm.new(move prog, move rc, Encoding.Utf8, false, false, vt_sip())
+        let err_opt: Option<str> = try {
+            vm.assign_named_var("a", "heap_value")?;
+            .None
+        } catch {
+            RuntimeError { msg, .. } => .Some(msg),
+        }
+        let g_uninit: bool = false
+        for gi in 0..vm.prog.global_names.len() {
+            if vm.prog.global_names[gi] == "a" {
+                g_uninit = vm.g_v[gi].is_uninit()
+            }
+        }
+        let bal_err1: Option<str> = try {
+            vm_verify_str_pool_balanced(vm)?
+            .None
+        } catch {
+            RuntimeError { msg, .. } => .Some(msg),
+        }
+        vm_release_all_strings(mut vm)
+        let zeros: Vec<u32> = Vec.filled<u32>(vm.str_pool.refs.len(), 0u32)
+        let bal_err2: Option<str> = try {
+            assert_str_pool_balanced(vm.str_pool, zeros.view_of(), false)?;
+            .None
+        } catch {
+            RuntimeError { msg, .. } => .Some(msg),
+        }
+        vm.close()
+        match err_opt {
+            .Some(m) => assert m == "can't assign to a; it's an array name",
+            .None => assert false,
+        }
+        assert g_uninit
+        assert bal_err1 is .None && bal_err2 is .None
+    }
+}
+test "vm: counted-for reduction bailouts, aliasing, and >64B case conversion" {
+    // >64B field under tolower/toupper alongside exact 64B field under Encoding.Single.
+    let f64_u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64u64 { f64_u.push_byte('A') }
+    let f65_u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65)
+    for _ in 0..65u64 { f65_u.push_byte('B') }
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.push_str("Hi ")
+    line.push_bytes(f64_u.view_of())
+    line.push_byte(' ')
+    line.push_bytes(f65_u.view_of())
+    line.push_byte(' ')
+    line.push_bytes(f65_u.view_of())
+    line.push_str(" hi\n")
+    let (cl, ol, el) = vt_run_balanced_enc(
+        "{ for (i = 1; i <= NF; i++) c[tolower($$i)]++ } END { print length(c), c[\"hi\"], c[tolower($2)], c[tolower($3)], i }",
+        line.view_of(), Encoding.Single, false, false,
+    )
+    assert cl == 0u8 && ol == "3 2 1 2 6\n" && el is .None
+    let (cu, ou, eu) = vt_run_balanced_enc(
+        "{ for (i = 1; i <= NF; i++) c[toupper($$i)]++ } END { print c[$3], c[$2], c[\"HI\"], length(c), i }",
+        line.view_of(), Encoding.Single, false, false,
+    )
+    assert cu == 0u8 && ou == "2 1 2 3 6\n" && eu is .None
+
+    // NaN start via sqrt(-1) and "+nan"+0, plus 0/0 division-by-zero, plus float start.
+    let (cn1, on1, en1) = vt_run_balanced_enc(
+        "{ for (i = sqrt(-1); i <= NF; i++) c[$$i]++ } END { print length(c), (i != i) }",
+        "a b c\n", Encoding.Single, false, false,
+    )
+    assert cn1 == 0u8 && on1 == "0 1\n" && en1 is .None
+    let (cn2, on2, en2) = vt_run_balanced_enc(
+        "{ for (i = \"+nan\" + 0; i <= NF; i++) c[$$i]++ } END { print length(c), (i != i) }",
+        "a b c\n", Encoding.Single, false, false,
+    )
+    assert cn2 == 0u8 && on2 == "0 1\n" && en2 is .None
+    let (cn3, _, en3) = vt_run_balanced_enc(
+        "{ for (i = 0/0; i <= NF; i++) c[$$i]++ }",
+        "a b\n", Encoding.Single, false, false,
+    )
+    let cn3_ok: bool = match en3 { .Some(m) => m.contains("division by zero"), .None => false }
+    assert cn3 == 2u8 && cn3_ok
+    let (cf, of, ef) = vt_run_balanced_enc(
+        "{ for (i = 1.5; i <= NF; i++) c[$$i]++ } END { print c[\"a\"], c[\"b\"], c[\"c\"], length(c), i }",
+        "a b c\n", Encoding.Single, false, false,
+    )
+    assert cf == 0u8 && of == "1 1  3 3.5\n" && ef is .None
+
+    // Non-string/float bailout mid-loop for kind 4 (c[a[i]]++) and kind 5 (c[i] += length(a[i])).
+    let (cb1, ob1, eb1) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"x y z\", a); a[2] = 3.5; for (i = 1; i <= n; i++) c[a[i]]++; print c[\"x\"], c[\"3.5\"], c[\"z\"], length(c) }",
+        "", Encoding.Single, false, false,
+    )
+    assert cb1 == 0u8 && ob1 == "1 1 1 3\n" && eb1 is .None
+    let (cb2, ob2, eb2) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"a bb ccc\", a); split(\"10 20 30\", c); a[2] = 1.5; c[3] = 0.5; for (i = 1; i <= n; i++) c[i] += length(a[i]); print c[1], c[2], c[3] }",
+        "", Encoding.Single, false, false,
+    )
+    assert cb2 == 0u8 && ob2 == "11 23 3.5\n" && eb2 is .None
+
+    // c == a aliasing for kind 4 and kind 5.
+    let (ca1, oa1, ea1) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"x y z\", a); for (i = 1; i <= n; i++) a[a[i]]++; print a[\"x\"], a[\"y\"], a[\"z\"], a[1], length(a) }",
+        "", Encoding.Single, false, false,
+    )
+    assert ca1 == 0u8 && oa1 == "1 1 1 x 6\n" && ea1 is .None
+    let (ca2, oa2, ea2) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"1 22 333\", a); for (i = 1; i <= n; i++) a[i] += length(a[i]); print a[1], a[2], a[3] }",
+        "", Encoding.Single, false, false,
+    )
+    assert ca2 == 0u8 && oa2 == "2 24 336\n" && ea2 is .None
+
+    // split_keys array with delete hole.
+    let (ch1, oh1, eh1) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"aa bb cc\", a); delete a[2]; for (i = 1; i <= n; i++) c[a[i]]++; print c[\"aa\"], c[\"\"], c[\"cc\"], length(c), (\"2\" in a) }",
+        "", Encoding.Single, false, false,
+    )
+    assert ch1 == 0u8 && oh1 == "1 1 1 3 1\n" && eh1 is .None
+    let (ch2, oh2, eh2) = vt_run_balanced_enc(
+        "BEGIN { n = split(\"aa bb cc\", a); split(\"1 2 3\", c); delete a[2]; for (i = 1; i <= n; i++) c[i] += length(a[i]); print c[1], c[2], c[3] }",
+        "", Encoding.Single, false, false,
+    )
+    assert ch2 == 0u8 && oh2 == "3 2 5\n" && eh2 is .None
+}
+
+test "vm: counted-for MAX_FIELD_INDEX boundary" {
+    let commas: Vec<u8> = Vec.filled<u8>(MAX_FIELD_INDEX.to_u64(), ',')
+    commas.push('\n')
+    let cv: [u8] = commas.view_of()
+    let at_lim: [u8] = cv[1..cv.len]
+    let (c_ok, o_ok, e_ok) = vt_run_balanced_enc(
+        "BEGIN { FS = \",\" } { for (i = 1; i <= NF; i++) c[$$i]++ } END { print NF, c[\"\"], i }",
+        at_lim, Encoding.Single, false, false,
+    )
+    assert c_ok == 0u8 && o_ok == "1048576 1048576 1048577\n" && e_ok is .None
+
+    let (c_hi, _, e_hi) = vt_run_balanced_enc(
+        "BEGIN { FS = \",\" } { for (i = 1; i <= NF; i++) c[$$i]++ }",
+        cv, Encoding.Single, false, false,
+    )
+    let hi_ok: bool = match e_hi { .Some(m) => m.contains("out of range field"), .None => false }
+    assert c_hi == 2u8 && hi_ok
+
+    let (c_lo, _, e_lo) = vt_run_balanced_enc(
+        "BEGIN { FS = \",\" } { for (i = 1; i <= NF; i++) c[tolower($$i)]++ }",
+        cv, Encoding.Single, false, false,
+    )
+    let lo_ok: bool = match e_lo { .Some(m) => m.contains("out of range field"), .None => false }
+    assert c_lo == 2u8 && lo_ok
+}
+
+test "vm: ConcatTake rhs/lhs alias, self-concat, tolower dyn, and split_fill reuse" {
+    // Live alias on LHS, live alias on RHS (bit 2u8), self-concat x = x x, and dyn + $0.
+    let (c1, o1, e1) = vt_run_balanced_enc(
+        "{ x = \"A\" $1; y = x; x = x \"B\"; r = \"C\" $2; z = x r; w = tolower($1); u = z w; print x, y, r, z, w, u }",
+        "p q\n", Encoding.Single, false, false,
+    )
+    assert c1 == 0u8 && o1 == "ApB Ap Cq ApBCq p ApBCqp\n" && e1 is .None
+
+    let (c2, o2, e2) = vt_run_balanced_enc(
+        "{ x = \"k\" $1; y = x; x = x x; s = \"z\" $2; s = s s; print x, y, s }",
+        "1 2\n", Encoding.Single, false, false,
+    )
+    assert c2 == 0u8 && o2 == "k1k1 k1 z2z2\n" && e2 is .None
+
+    // tolower(x) in-place on unique dyn vs aliased dyn, and x = tolower(x) y.
+    let (c3, o3, e3) = vt_run_balanced_enc(
+        "{ x = \"AB\" $1; y = \"cd\" $2; x = tolower(x) y; a = \"XY\" $1; keep = a; a = tolower(a) \"!\"; print x, a, keep }",
+        "Z W\n", Encoding.Single, false, false,
+    )
+    assert c3 == 0u8 && o3 == "abzcdW xyz! XYZ\n" && e3 is .None
+
+    let (c4, o4, e4) = vt_run_balanced_enc(
+        "{ p = tolower($1) \":\" toupper($2) \":\" substr($3, 1, 4); q = p; p = p \"|\" $0; print q, p }",
+        "Ab cd efghij\n", Encoding.Single, false, false,
+    )
+    assert c4 == 0u8 && o4 == "ab:CD:efgh ab:CD:efgh|Ab cd efghij\n" && e4 is .None
+
+    // vm_split_fill_same_count: grow, shrink (stale tail keys gone from `in` and `for-in`), empty, self-split.
+    let (cs, os, es) = vt_run_balanced_enc(
+        "BEGIN { n1 = split(\"a,b\", a, \",\"); n2 = split(\"10,20,30,40,50\", a, \",\"); keep = a[4]; n3 = split(\"p,q\", a, \",\"); cnt = 0; sum = 0; for (k in a) { cnt++; sum += k }; print n1, n2, n3, keep, length(a), cnt, sum, (\"3\" in a), (\"4\" in a), (\"5\" in a) }",
+        "", Encoding.Single, false, false,
+    )
+    assert cs == 0u8 && os == "2 5 2 40 2 2 3 0 0 0\n" && es is .None
+
+    let (ce, oe, ee) = vt_run_balanced_enc(
+        "BEGIN { split(\"a,b,c\", a, \",\"); n0 = split(\"\", a, \",\"); l0 = length(a); h1 = (\"1\" in a); cnt = 0; for (k in a) cnt++; nr = split(\"x,y,z\", a, \",\"); print n0, l0, h1, cnt, nr, length(a), a[1], a[3] }",
+        "", Encoding.Single, false, false,
+    )
+    assert ce == 0u8 && oe == "0 0 0 0 3 3 x z\n" && ee is .None
+
+    let (ca, oa, ea) = vt_run_balanced_enc(
+        "BEGIN { split(\"m:n,o,p\", a, \",\"); n1 = split(a[1], a, \":\"); h3 = (\"3\" in a); c1 = 0; for (k in a) c1++; split(\"1:2:3:4,b\", a, \",\"); n2 = split(a[1], a, \":\"); print n1, h3, c1, a[1], a[2], a[4], (\"3\" in a), n2, length(a) }",
+        "", Encoding.Single, false, false,
+    )
+    assert ca == 0u8 && oa == "2 0 2 1 2 4 1 4 4\n" && ea is .None
+}
+
+test "vm: chunk streaming, counted-for field sum, only-field fusion, printf canonical fix, and PrefixSet" {
+    // Chunk gsub single-byte (same/diff/no-match), ByteSet single-range & multi, sub per-line & trailing partial.
+    let (c1, o1, e1) = vt_run_balanced_enc("{gsub(/,/, \";\"); print}", "a,b,c\nxyz\np,q", Encoding.Single, false, false)
+    assert c1 == 0u8 && o1 == "a;b;c\nxyz\np;q\n" && e1 is .None
+    let (c2, o2, e2) = vt_run_balanced_enc("{gsub(/,/, \",\"); print}", "a,b\nc", Encoding.Single, false, false)
+    assert c2 == 0u8 && o2 == "a,b\nc\n" && e2 is .None
+    let (c3, o3, e3) = vt_run_balanced_enc("{gsub(/[0-9]+/, \"#\"); print}", "x12y345\nno\n9", Encoding.Single, false, false)
+    assert c3 == 0u8 && o3 == "x#y#\nno\n#\n" && e3 is .None
+    let (c4, o4, e4) = vt_run_balanced_enc("{gsub(/[aeiou]+/, \"*\"); print}", "queue\nbcd\na", Encoding.Single, false, false)
+    assert c4 == 0u8 && o4 == "q*\nbcd\n*\n" && e4 is .None
+    let (c5, o5, e5) = vt_run_balanced_enc("{sub(/aa/, \"XYZ\"); print}", "aaaa\nno\naa", Encoding.Single, false, false)
+    assert c5 == 0u8 && o5 == "XYZaa\nno\nXYZ\n" && e5 is .None
+    // Chunk print/case/sum_len/inc/inc_nonempty (including fractional init fallback, RS=":", RS="\n\n", FS=",").
+    let (c6, o6, e6) = vt_run_balanced_enc("{print tolower($$0)}", "AbC\n123\nXy", Encoding.Single, false, false)
+    assert c6 == 0u8 && o6 == "abc\n123\nxy\n" && e6 is .None
+    let (c7, o7, e7) = vt_run_balanced_enc("BEGIN {s=1.5} {s += length($$0)} END {print s, NR}", "ab\ncde\nf", Encoding.Single, false, false)
+    assert c7 == 0u8 && o7 == "7.5 3\n" && e7 is .None
+    let (c8, o8, e8) = vt_run_balanced_enc("BEGIN {RS=\":\"} {c++} END {print c, NR}", "a:b::c:", Encoding.Single, false, false)
+    assert c8 == 0u8 && o8 == "4 4\n" && e8 is .None
+    let (c9, o9, e9) = vt_run_balanced_enc("BEGIN {RS=\"\\n\\n\"} {c++} END {print c, NR}", "a\n\nb\n\n\n\nc", Encoding.Single, false, false)
+    assert c9 == 0u8 && o9 == "4 4\n" && e9 is .None
+    let (c10, o10, e10) = vt_run_balanced_enc("NF > 0 {c++} END {print c, NR}", "\n   \t \na\n\nb c\n", Encoding.Single, false, false)
+    assert c10 == 0u8 && o10 == "2 5\n" && e10 is .None
+    let (c11, o11, e11) = vt_run_balanced_enc("BEGIN {FS=\",\"} NF > 0 {c++} END {print c}", "\n \na,b\n", Encoding.Single, false, false)
+    assert c11 == 0u8 && o11 == "2\n" && e11 is .None
+    // Counted-for `s += $$i` (empty/negative/text/modified), only_k cmp/len/arr_add, NF SIMD count.
+    let (c12, o12, e12) = vt_run_balanced_enc("{for (i=1; i<=NF; i++) s += $$i} END {print s}", "1 2.5 -0.5 abc\n\n10\n", Encoding.Single, false, false)
+    assert c12 == 0u8 && o12 == "13\n" && e12 is .None
+    let (c13, o13, e13) = vt_run_balanced_enc("{s += NF; print NR, NF} END {print s}", "\na b c\n  x  \n", Encoding.Single, false, false)
+    assert c13 == 0u8 && o13 == "1 0\n2 3\n3 1\n4\n" && e13 is .None
+    let (c14, o14, e14) = vt_run_balanced_enc("BEGIN {OFS=\",\"; ORS=\"\\r\\n\"} {print $$1, $$2}", "a b\nc\n", Encoding.Single, false, false)
+    assert c14 == 0u8 && o14 == "a,b\r\nc,\r\n" && e14 is .None
+    // printf 2-%s (including missing/modified) & canonical fixed-point (including non-canonical/neg/00.50).
+    let (c15, o15, e15) = vt_run_balanced_enc("{printf \"%s\\t%s\\n\", $$1, $$3}", "a b c\nx\n", Encoding.Single, false, false)
+    assert c15 == 0u8 && o15 == "a\tc\nx\t\n" && e15 is .None
+    let (c16, o16, e16) = vt_run_balanced_enc("{printf \"%8.2f|\", $$1}", "12.34\n0.00\n00.50\n-1.25\n1.239\n", Encoding.Single, false, false)
+    assert c16 == 0u8 && o16 == "   12.34|    0.00|    0.50|   -1.25|    1.24|" && e16 is .None
+    // PrefixSet `^ab[0-9]` & ensure_rec0 reuse across borrowed records.
+    let (c17, o17, e17) = vt_run_balanced_enc("/^ab[0-9]/ {print}", "ab0x\nab9\nabx\nxab0\nab\n", Encoding.Single, false, false)
+    assert c17 == 0u8 && o17 == "ab0x\nab9\n" && e17 is .None
+    let (c18, o18, e18) = vt_run_balanced_enc("{$$2 = $$2 + 10; print}", "a 1 b\nc 2 d\ne 3 f\n", Encoding.Single, false, false)
+    assert c18 == 0u8 && o18 == "a 11 b\nc 12 d\ne 13 f\n" && e18 is .None
+    let (c19, o19, e19) = vt_run_balanced_enc("NF > 0 {c++} END {print \"[\" c \"]\"}", "\n  \t\n\n", Encoding.Single, false, false)
+    assert c19 == 0u8 && o19 == "[]\n" && e19 is .None
+    // Single-field numeric cmp, field length, ConstF+ArrAdd, fused substr/toupper, 64B+ SIMD & 32-hit prefilter transition.
+    let (c20, o20, e20) = vt_run_balanced_enc("$2 > 5 {c++} END {print c}", "a 3\nb 6\nc 10\nd 5\n", Encoding.Single, false, false)
+    assert c20 == 0u8 && o20 == "2\n" && e20 is .None
+    let (c21a, o21a, e21a) = vt_run_balanced_enc("{s += length($$2)} END {print s}", "x ab\ny cde\nx f\n", Encoding.Single, false, false)
+    assert c21a == 0u8 && o21a == "6\n" && e21a is .None
+    let (c21b, o21b, e21b) = vt_run_balanced_enc("{a[$$1] += 2} END {print a[\"x\"], a[\"y\"]}", "x ab\ny cde\nx f\n", Encoding.Single, false, false)
+    assert c21b == 0u8 && o21b == "4 2\n" && e21b is .None
+    let (c22, o22, e22) = vt_run_balanced_enc("{print substr($1, 2, 3)}", "abcdef\nxy\n", Encoding.Single, false, false)
+    assert c22 == 0u8 && o22 == "bcd\ny\n" && e22 is .None
+    let (c23, o23, e23) = vt_run_balanced_enc("{print toupper($2)}", "1 ab\n2 Cd\n", Encoding.Single, false, false)
+    assert c23 == 0u8 && o23 == "AB\nCD\n" && e23 is .None
+    let wide: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200)
+    wide.push_str("                                                                        ")
+    wide.push_str("\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,BBBB\n")
+    let (c24, o24, e24) = vt_run_balanced_enc("{gsub(/,/, \";\"); print}", wide.view_of(), Encoding.Single, false, false)
+    assert c24 == 0u8 && o24.len == wide.len() && std.bytes.find_byte(o24, 0, o24.len, ';') == 145 && e24 is .None
+    let (c25, o25, e25) = vt_run_balanced_enc("NF > 0 {c++} END {print c}", wide.view_of(), Encoding.Single, false, false)
+    assert c25 == 0u8 && o25 == "1\n" && e25 is .None
+    let many: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    for _ in 0..40 { many.push_str("ab1\n") }
+    let (c26, o26, e26) = vt_run_balanced_enc("/ab/ {c++} END {print c}", many.view_of(), Encoding.Single, false, false)
+    assert c26 == 0u8 && o26 == "40\n" && e26 is .None
+    // find_bytes_from_pair equal-offset (m=2,3) and overlapping 5..16-byte needles on <256 and >=256 haystacks.
+    let h32: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..32 { h32.push_byte('a') }
+    let h32s: [u8] = h32.view_of()
+    assert find_bytes_from_pair(h32s, 0, "aa", 0, 0, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h32s, 0, "ab", 0, 0, 'a', 'a') is .None
+    assert find_bytes_from_pair(h32s, 0, "aaa", 0, 0, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h32s, 0, "aab", 0, 0, 'a', 'a') is .None
+    assert find_bytes_from_pair(h32s, 0, "aaaaa", 0, 1, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h32s, 0, "aaaab", 0, 1, 'a', 'a') is .None
+    assert find_bytes_from_pair(h32s, 0, "aaaaaaaaa", 0, 1, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h32s, 0, "aaaaaaaab", 0, 1, 'a', 'a') is .None
+    let h260: std.bytes.Bytes = std.bytes.Bytes.with_capacity(272)
+    for _ in 0..260 { h260.push_byte('a') }
+    h260.push_str("bcdefghijk")
+    let h260s: [u8] = h260.view_of()
+    assert find_bytes_from_pair(h260s, 0, "aa", 0, 0, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h260s, 0, "ab", 0, 0, 'a', 'a') is .Some(259)
+    assert find_bytes_from_pair(h260s, 0, "aaa", 0, 0, 'a', 'a') is .Some(0)
+    assert find_bytes_from_pair(h260s, 0, "abcde", 0, 4, 'a', 'e') is .Some(259)
+    assert find_bytes_from_pair(h260s, 0, "abcdefghijk", 0, 10, 'a', 'k') is .Some(259)
+    assert find_bytes_from_pair(h260s, 0, "abcdefghijz", 0, 1, 'a', 'b') is .None
+}
+
+priv fn vt_gsub_prog(pat: str, repl_len: u64, fill: u8) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pat.len + repl_len + 24u64)
+    b.push_str("{gsub(/")
+    b.push_str(pat)
+    b.push_str("/, \"")
+    let cur: u64 = b.len()
+    b.resize(cur + repl_len, fill)
+    b.push_str("\"); print}")
+    b
+}
+
+priv fn vt_all_eq(xs: [u8], want: u8) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] != want { return false }
+    }
+    true
+}
+
+priv fn vt_check_chunk_cap(pat: str, repl_len: u64, want_mode: u8, want_cap: u64) {
+    let src_b: std.bytes.Bytes = vt_gsub_prog(pat, repl_len, 'X')
+    let ast: ProgramAst = try {
+        parse_program_safe(move src_b, false, Encoding.Single, false)?
+    } catch {
+        ParseError { .. } => { assert false; return },
+    }
+    let re_cache: RegexCache = RegexCache.new()
+    let prog: CompiledProg = try {
+        compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Single })?
+    } catch {
+        CompileError { .. } => { assert false; return },
+    }
+    let (cm_mode, got_cap): (u8, u64) = provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        let vm: Vm = Vm.new(move prog, move re_cache, Encoding.Single, false, false, vt_sip())
+        let (cm_arg, cm_sid, mode): (u32, u32, u8) = match vm.prog.main_rule {
+            .Some(mr) => vm_detect_chunk_mode(vm, vm.prog.code.view_of(), mr.entry_pc, mr.end_pc),
+            .None => (0u32, 0u32, 0u8),
+        }
+        let cap: u64 = vm_chunk_max_bytes(vm, cm_arg, cm_sid, mode)
+        vm_release_all_strings(mut vm)
+        vm.close()
+        (mode, cap)
+    }
+    assert cm_mode == want_mode && got_cap == want_cap
+}
+
+@derive(Copy)
+priv struct MemChunkCaps {
+    priv scratch: u64,
+    priv max_live: u64,
+    priv max_any: u64,
+}
+
+priv fn run_mem_chunk_caps(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, MemChunkCaps, Option<str>) {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        let src_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prog_src.len())
+        if prog_src.len() > 0 { src_b.push_bytes(prog_src) }
+        let ast: ProgramAst = try {
+            parse_program_safe(move src_b, false, .Single, false)?
+        } catch {
+            ParseError { msg, .. } => return (2, Vec.new(), MemChunkCaps { scratch: 0, max_live: 0, max_any: 0 }, .Some(msg)),
+        }
+        let re_cache: RegexCache = RegexCache.new()
+        let prog: CompiledProg = try {
+            compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: .Single })?
+        } catch {
+            CompileError { msg, .. } => return (2, Vec.new(), MemChunkCaps { scratch: 0, max_live: 0, max_any: 0 }, .Some(msg)),
+        }
+        let vm: Vm = Vm.new(move prog, move re_cache, .Single, false, false, vt_sip())
+        vm.reader.reset_source(.Mem)
+        if input.len() > 0 { vm.reader.buf.push_bytes(input) }
+        let res: Result<u8, RuntimeError> = try {
+            .Ok(vm.run()?)
+        } catch {
+            e => .Err(e),
+        }
+        let scap = vm.scratch_d.cap()
+        let max_live: u64 = 0
+        let max_any: u64 = 0
+        for i in 0..vm.str_pool.bufs.len() {
+            let c: u64 = vm.str_pool.bufs[i].bytes.cap()
+            if c > max_any { max_any = c }
+            if vm.str_pool.refs[i] > 0 && c > max_live { max_live = c }
+        }
+        let caps: MemChunkCaps = MemChunkCaps { scratch: scap, max_live, max_any }
+        let bal_ok1 = try {
+            vm_verify_str_pool_balanced(vm)?
+            true
+        } catch {
+            RuntimeError => false,
+        }
+        let iters_empty: bool = vm.iters.len() == 0
+        let frames_empty: bool = vm.frames.len() == 0
+        vm_release_all_strings(mut vm)
+        let zeros: Vec<u32> = Vec.filled(vm.str_pool.refs.len(), 0)
+        let bal_ok2: bool = try { assert_str_pool_balanced(vm.str_pool, zeros.view_of(), false)?; true } catch { RuntimeError { .. } => false }
+        vm.close()
+        let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        if !bal_ok1 { return (99, move out_vec, caps, .Some("str_pool live balance mismatch")) }
+        if !bal_ok2 { return (99, move out_vec, caps, .Some("str_pool post-release balance mismatch")) }
+        if !iters_empty { return (99, move out_vec, caps, .Some("for-in iterators not unwound")) }
+        if !frames_empty { return (99, move out_vec, caps, .Some("call frames not unwound")) }
+        match res {
+            .Ok(c) => (c, move out_vec, caps, .None),
+            .Err(RuntimeError { msg, .. }) => (2, move out_vec, caps, .Some(msg)),
+        }
+    }
+}
+
+priv fn vt_run_mem_chunk(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, u64, Option<str>) {
+    let (c, out, caps, err) = run_mem_chunk_caps(prog_src, input)
+    (c, move out, caps.scratch, move err)
+}
+
+test "vm: chunk gsub bounds scratch allocation and caps expanding chunks to MAX_STR_BYTES" {
+    // Chunk size cap enforces (MAX_STR_BYTES / rlen) * m using compiled literal length.
+    vt_check_chunk_cap("Z", 4_096u64, 1u8, 262_144u64)
+    vt_check_chunk_cap("\\.", 4_096u64, 1u8, 262_144u64)
+    vt_check_chunk_cap("ZZ", 4_096u64, 1u8, 524_288u64)
+    vt_check_chunk_cap("ZZZZ", 4_096u64, 1u8, 1_048_576u64)
+    vt_check_chunk_cap("ZZZZZ", 4_096u64, 1u8, 1_048_576u64)
+    vt_check_chunk_cap("ZZZZ", 4u64, 1u8, 1_048_576u64)
+    vt_check_chunk_cap("ZZZZ", 2u64, 1u8, 1_048_576u64)
+    vt_check_chunk_cap("[0-9]+", 16u64, 3u8, 131_072u64)
+
+    // 1. Sparse 64 KiB expanding literal (m=1, rlen=4096) enters chunk mode and stays bounded.
+    let p_z: std.bytes.Bytes = vt_gsub_prog("Z", 4_096u64, 'X')
+    let p_z_s: [u8] = p_z.view_of()
+    let in1: std.bytes.Bytes = std.bytes.Bytes.new()
+    in1.resize(65_536u64, 'a')
+    {
+        let sm: [u8] = in1.slice_mut(0u64, 65_536u64)
+        sm[0u64] = 'h'; sm[1u64] = '\n'
+        sm[102u64] = 'Z'; sm[65_535u64] = '\n'
+    }
+    let (c1, o1, cap1, e1) = vt_run_mem_chunk(p_z_s, in1.view_of())
+    assert c1 == 0u8 && e1 is .None && cap1 <= 65_536u64 + 262_144u64
+    let o1_s: [u8] = o1.view_of()
+    assert o1_s.len == 69_631u64
+    assert std.bytes.eq(o1_s[0..2], "h\n")
+    assert vt_all_eq(o1_s[2..102], 'a')
+    assert vt_all_eq(o1_s[102..4_198], 'X')
+    assert vt_all_eq(o1_s[4_198..69_630], 'a')
+    assert o1_s[69_630u64] == '\n'
+
+    // 2. Sparse 1 MiB expanding literal (m=4, rlen=4096, max_c=1 MiB) streams in chunk mode.
+    let p_z4: std.bytes.Bytes = vt_gsub_prog("ZZZZ", 4_096u64, 'X')
+    let in2: std.bytes.Bytes = std.bytes.Bytes.new()
+    in2.resize(1_048_578u64, 'a')
+    {
+        let sm: [u8] = in2.slice_mut(0u64, 1_048_578u64)
+        sm[0u64] = 'h'; sm[1u64] = '\n'
+        sm[102u64] = 'Z'; sm[103u64] = 'Z'; sm[104u64] = 'Z'; sm[105u64] = 'Z'
+        sm[1_048_577u64] = '\n'
+    }
+    let (c2, o2, cap2, e2) = vt_run_mem_chunk(p_z4.view_of(), in2.view_of())
+    assert c2 == 0u8 && e2 is .None && cap2 <= 1_048_576u64 + 262_144u64
+    let o2_s: [u8] = o2.view_of()
+    assert o2_s.len == 1_052_670u64
+    assert std.bytes.eq(o2_s[0..2], "h\n")
+    assert vt_all_eq(o2_s[2..102], 'a')
+    assert vt_all_eq(o2_s[102..4_198], 'X')
+    assert vt_all_eq(o2_s[4_198..1_052_669], 'a')
+    assert o2_s[1_052_669u64] == '\n'
+
+    // 3. Buffered span exceeding max_c (300,000 > 262,144) falls through to per-record path cleanly.
+    let in3: std.bytes.Bytes = std.bytes.Bytes.new()
+    in3.resize(300_002u64, 'a')
+    {
+        let sm: [u8] = in3.slice_mut(0u64, 300_002u64)
+        sm[0u64] = 'h'; sm[1u64] = '\n'
+        sm[12u64] = 'Z'; sm[150_001u64] = '\n'
+        sm[150_012u64] = 'Z'; sm[300_001u64] = '\n'
+    }
+    let (c3, o3, cap3, e3) = vt_run_mem_chunk(p_z_s, in3.view_of())
+    assert c3 == 0u8 && e3 is .None && cap3 <= 150_000u64 + 262_144u64
+    let o3_s: [u8] = o3.view_of()
+    assert o3_s.len == 308_192u64
+    assert std.bytes.eq(o3_s[0..2], "h\n")
+    assert vt_all_eq(o3_s[2..12], 'a')
+    assert vt_all_eq(o3_s[12..4_108], 'X')
+    assert vt_all_eq(o3_s[4_108..154_096], 'a')
+    assert o3_s[154_096u64] == '\n'
+    assert vt_all_eq(o3_s[154_097..154_107], 'a')
+    assert vt_all_eq(o3_s[154_107..158_203], 'X')
+    assert vt_all_eq(o3_s[158_203..308_191], 'a')
+    assert o3_s[308_191u64] == '\n'
+
+    // 4. ByteSet chunk mode (cm_mode=3, 128 KiB, rlen=16) streams sparse matches with bounded cap.
+    let p_bs: std.bytes.Bytes = vt_gsub_prog("[0-9]+", 16u64, 'X')
+    let in4: std.bytes.Bytes = std.bytes.Bytes.new()
+    in4.resize(131_072u64, 'b')
+    {
+        let sm: [u8] = in4.slice_mut(0u64, 131_072u64)
+        sm[0u64] = 'h'; sm[1u64] = '\n'
+        sm[102u64] = '1'; sm[103u64] = '2'; sm[104u64] = '3'
+        sm[131_070u64] = '9'; sm[131_071u64] = '\n'
+    }
+    let (c4, o4, cap4, e4) = vt_run_mem_chunk(p_bs.view_of(), in4.view_of())
+    assert c4 == 0u8 && e4 is .None && cap4 <= 131_072u64 + 262_144u64
+    let o4_s: [u8] = o4.view_of()
+    assert o4_s.len == 131_100u64
+    assert std.bytes.eq(o4_s[0..2], "h\n")
+    assert vt_all_eq(o4_s[2..102], 'b')
+    assert vt_all_eq(o4_s[102..118], 'X')
+    assert vt_all_eq(o4_s[118..131_083], 'b')
+    assert vt_all_eq(o4_s[131_083..131_099], 'X')
+    assert o4_s[131_099u64] == '\n'
+}
+
+priv fn vt_mem_str(prog: str, input: str) -> str {
+    let (c, out, _, err) = vt_run_mem_chunk(prog, input)
+    assert c == 0u8 && err is .None
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "field-stream and prefilter-count fast paths edge cases" {
+    // 1. Exact sum, empty file, missing trailing newline, negatives, floats, prefix, >2^53, -0.0, OFMT.
+    assert vt_mem_str("{ s += $6 } END { print s }", "") == "\n"
+    assert vt_mem_str("{ s += $6 } END { print (s == \"\") }", "") == "1\n"
+    assert vt_mem_str("{ s += $2 } END { print s }", "a 10\nb 20\nc 30") == "60\n"
+    assert vt_mem_str("{ s += $1 } END { print s }", "12abc\n-5\n2.5\n0500\n\nxyz\n") == "509.5\n"
+    assert vt_mem_str("{ s += $1 } END { printf \"%.2f\\n\", s }", "1.25\n2.5\n") == "3.75\n"
+    assert vt_mem_str("BEGIN { OFMT = \"%.1f\" } { s += $1 } END { print s }", "1.25\n2.25\n") == "3.5\n"
+    assert vt_mem_str("BEGIN { s = -0.0 } { s += $1 } END { print s + 0 }", "-0\n0\n") == "0\n"
+    assert vt_mem_str("BEGIN { s = -0.0 } { s += $1 } END { print sprintf(\"%.1f\", s) }", "-0\n-0\n-0\n") == "-0.0\n"
+    assert vt_mem_str("BEGIN { s = -0.0 } { s += $1 } END { print sprintf(\"%.1f\", s) }", "-0\n0\n0\n") == "0.0\n"
+    assert vt_mem_str("BEGIN { s = 9007199254740990 } { s += $1 } END { printf \"%.0f\\n\", s }", "1\n1\n1\n1\n10\n") == "9007199254741002\n"
+    assert vt_mem_str("{ s += $1 } END { print s }", "  \t 7 \t\n\t8\n") == "15\n"
+
+    // 2. Line lengths crossing 16/32/63/64/65/128 bytes.
+    let lens: [u64] = [0, 1, 15, 16, 17, 31, 32, 33, 42, 63, 64, 65, 128]
+    let lines_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..lens.len {
+        let l: u64 = lens[i]
+        if l >= 3 {
+            for _ in 0..(l - 2) { lines_b.push_byte('a') }
+            lines_b.push_str(" 3")
+        } else if l == 1 {
+            lines_b.push_byte('x')
+        }
+        lines_b.push_byte('\n')
+    }
+    let lines_s: str = std.text.from_utf8_lossy(lines_b.view_of())
+    assert vt_mem_str("{ s += $2 } END { print s, NR }", lines_s) == "33 13\n"
+
+    // 3. Comparisons: strnum vs string, leading zeros, missing field, all 6 relops, zero hits.
+    let cmp_in: str = "0500\n500\n0000000000000000500\nabc\n\n-5\n500.0\n0\n"
+    assert vt_mem_str("$1 == 500 { c++ } END { print c }", cmp_in) == "4\n"
+    assert vt_mem_str("$1 != 500 { c++ } END { print c }", cmp_in) == "4\n"
+    assert vt_mem_str("$1 < 500 { c++ } END { print c }", cmp_in) == "3\n"
+    assert vt_mem_str("$1 <= 500 { c++ } END { print c }", cmp_in) == "7\n"
+    assert vt_mem_str("$1 > 500 { c++ } END { print c }", cmp_in) == "1\n"
+    assert vt_mem_str("$1 >= 500 { c++ } END { print c }", cmp_in) == "5\n"
+    assert vt_mem_str("BEGIN { c = 9007199254740992 } $1 == 1 { c++ } END { printf \"%.0f\\n\", c }", "1\n1\n") == "9007199254740992\n"
+    assert vt_mem_str("$1 == 0 { c++ } END { print c }", cmp_in) == "2\n"
+    assert vt_mem_str("$1 == 99999 { c++ } END { print (c == \"\") }", cmp_in) == "1\n"
+    assert vt_mem_str("$5 == 0 { c++ } END { print c }", "a b\nc d\n") == "2\n"
+    assert vt_mem_str("$5 == 1 { c++ } END { print (c == \"\") }", "a b\nc d\n") == "1\n"
+    assert vt_mem_str("$5 > -1 { c++ } END { print c }", "a b\nc d\n") == "2\n"
+
+    // 4. Print 2/3, filter+print, OFS/ORS, out-of-order, dup, >32B field, $0, missing fields.
+    assert vt_mem_str("{ print $2, $3 }", "a b c\nd e\nf\n\n") == "b c\ne \n \n \n"
+    assert vt_mem_str("{ print $3, $1 }", "a b c\n") == "c a\n"
+    assert vt_mem_str("{ print $2, $2 }", "a b c\n") == "b b\n"
+    assert vt_mem_str("BEGIN { OFS = \"\\t\" } { print $2, $3 }", "a b c\n") == "b\tc\n"
+    assert vt_mem_str("BEGIN { OFS = \"\\t\" } { print $2, $3 }", "a b c\nd e f\ng h\n") == "b\tc\ne\tf\nh\t\n"
+    assert vt_mem_str("BEGIN { OFS = \", \"; ORS = \";\" } { print $1, $2 }", "a b\nc d\n") == "a, b;c, d;"
+    assert vt_mem_str("$2 > 10 { print $1, $3, $2 }", "x 5 y\np 20 q\nr 10 s\nt 15\n") == "p q 20\nt  15\n"
+    let long35: str = "abcdefghijklmnopqrstuvwxyz012345678"
+    let lp: str = long35.clone(); lp.push(" "); lp.push(long35); lp.push(" "); lp.push(long35); lp.push("\n")
+    let exp2: str = long35.clone(); exp2.push(" "); exp2.push(long35); exp2.push("\n")
+    let exp3: str = long35.clone(); exp3.push(" "); exp3.push(long35); exp3.push(" "); exp3.push(long35); exp3.push("\n")
+    assert vt_mem_str("{ print $1, $2 }", lp) == exp2
+    assert vt_mem_str("{ print $1, $2, $3 }", lp) == exp3
+    let lp3: str = lp.clone(); lp3.push(lp); lp3.push(lp)
+    let exp2_3: str = exp2.clone(); exp2_3.push(exp2); exp2_3.push(exp2)
+    let exp3_3: str = exp3.clone(); exp3_3.push(exp3); exp3_3.push(exp3)
+    assert vt_mem_str("{ print $1, $2 }", lp3) == exp2_3
+    assert vt_mem_str("{ print $1, $2, $3 }", lp3) == exp3_3
+    assert vt_mem_str("{ print $0, $1 }", "hi there\n") == "hi there hi\n"
+
+    // 5. Group-by add field & const, split_keys transition, tombstones, >256 keys, missing key/val.
+    assert vt_mem_str(
+        "{ a[$1] += $2 } END { print length(a), a[\"x\"], a[\"y\"], a[\"\"] }",
+        "x 10\ny 2.5\nx -3\n\nz\n",
+    ) == "4 7 2.5 0\n"
+    assert vt_mem_str(
+        "BEGIN { a[\"1\"] = 0; a[\"w\"] = 9; delete a[\"w\"] } { a[$1] += $2 } END { print length(a), a[\"1\"], a[\"2\"] }",
+        "1 4\n2 5\n1 6\n",
+    ) == "2 10 5\n"
+    let hi_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..300 {
+        let ks: str = "k"; i.show(mut ks); hi_b.push_str(ks); hi_b.push_str(" 2\n")
+        hi_b.push_str(ks); hi_b.push_str(" 3\n")
+    }
+    let hi_s: str = std.text.from_utf8_lossy(hi_b.view_of())
+    assert vt_mem_str("{ a[$1] += $2 } END { print length(a), a[\"k0\"], a[\"k299\"] }", hi_s) == "300 5 5\n"
+    assert vt_mem_str("{ c[$1]++ } END { print length(c), c[\"k10\"] }", hi_s) == "300 2\n"
+    assert vt_mem_str(
+        "BEGIN { a[\"x\"] = \"10\"; a[\"y\"] = \"2.5\" } { a[$1] += $2 } END { print length(a), a[\"x\"], a[\"y\"] }",
+        "x 1\nx 4\ny 1.5\ny 2\n",
+    ) == "2 15 6\n"
+    let col_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        for i in 0..100 {
+            let ks: str = "k"; i.show(mut ks); col_b.push_str(ks); col_b.push_str(" 2\n")
+        }
+    }
+    let col_s: str = std.text.from_utf8_lossy(col_b.view_of())
+    assert vt_mem_str("{ a[$1] += $2 } END { print length(a), a[\"k0\"], a[\"k63\"], a[\"k64\"], a[\"k99\"] }", col_s) == "100 6 6 6 6\n"
+    assert vt_mem_str("{ c[$1]++ } END { print length(c), c[\"k0\"], c[\"k64\"], c[\"k99\"] }", col_s) == "100 3 3 3\n"
+
+    // 6. Prefilter-count fast path (/lit/ { c++ }): duplicate hits on same line, EOF w/o NL, NR/NF.
+    assert vt_mem_str("/orders/ { c++ } END { print c }", "orders orders\nno\norders") == "2\n"
+    assert vt_mem_str("/orders/ { c++ } END { print (c == \"\"), NR }", "a\nb\nc") == "1 3\n"
+    assert vt_mem_str("/orders/ { c++ } END { print c, NR, NF }", "x orders y\na b\n") == "1 2 2\n"
+    assert vt_mem_str("BEGIN { c = -2 } /orders/ { c++ } END { print c, NR }", "orders\nno\norders\norders\n") == "1 4\n"
+    assert vt_mem_str("BEGIN { c = 0.5 } /orders/ { c++ } END { print c, NR }", "orders\nno\norders\n") == "2.5 3\n"
+    assert vt_mem_str("BEGIN { c = 9007199254740991 } /orders/ { c++ } END { printf \"%.0f %d\\n\", c, NR }", "no\norders\nno\norders\n") == "9007199254740992 4\n"
+
+    // 7. Non-default FS/RS, END reading NF/$0, sub/exit/getline disabling fast path.
+    assert vt_mem_str("BEGIN { FS = \",\" } { s += $2 } END { print s }", "a,10\nb,20\n") == "30\n"
+    assert vt_mem_str("BEGIN { RS = \"\" } { s += $3 } END { print s, NR }", "1 2\n3\n\n4 5\n6\n") == "9 2\n"
+    assert vt_mem_str("{ s += $1 } END { print s, NF, $0 }", "10 20\n30 40 50\n") == "40 3 30 40 50\n"
+    assert vt_mem_str("{ sub(/1/, \"9\", $1); s += $1 } END { print s }", "1\n2\n") == "11\n"
+    assert vt_mem_str("{ s += $1; if (NR == 2) exit } END { print s }", "10\n20\n30\n") == "30\n"
+    assert vt_mem_str("{ getline x; s += $1 } END { print s }", "1\n2\n3\n4\n") == "4\n"
+
+    // 8. Multiple files + -F, + NR/FNR via MemFs and exec_raw_args.
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.write_text("/f1.txt", "a 10\nb 20\n")?
+        std.sys.write_text("/f2.txt", "c 30\nd 40\ne 50\n")?
+        let rc1: u8 = exec_raw_args("bawk2", [vt_bytes("{ s += $2 } END { print s, NR, FNR }"), vt_bytes("/f1.txt"), vt_bytes("/f2.txt")])
+        assert rc1 == 0u8
+        let o1: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert std.text.from_utf8_lossy(o1.view_of()) == "150 5 3\n"
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.write_text("/c1.csv", "a,7\nb,8\n")?
+        let rc2: u8 = exec_raw_args("bawk2", [vt_bytes("-F,"), vt_bytes("{ s += $2 } END { print s }"), vt_bytes("/c1.csv")])
+        assert rc2 == 0u8
+        let o2: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert std.text.from_utf8_lossy(o2.view_of()) == "15\n"
+    }
+}
+
+test "vm: assigning a number, strnum, or uninit to $0 preserves type and full precision" {
+    // 1. Numeric comparisons on $0 after numeric assignment (not lexicographic string order).
+    let (c1, o1, _) = vt_run_balanced("{$$0=$$1*$$2} $$0>9{print}", "5 2\n", false, false)
+    assert c1 == 0u8 && o1 == "10\n"
+    let (c2, o2, _) = vt_run_balanced("{$$0=$$1*$$2} $$0<9{print}", "5 2\n", false, false)
+    assert c2 == 0u8 && o2 == ""
+
+    // 2. Numeric zero assigned to $0 is falsy, whereas explicit string "0" stays truthy.
+    let (c3, o3, _) = vt_run_balanced("{$$0=$$2+0; if ($$0) print \"nonzero\"; else print \"zero\"}", "a 0\n", false, false)
+    assert c3 == 0u8 && o3 == "zero\n"
+    let (c3s, o3s, _) = vt_run_balanced("{$$0=\"0\"; if ($$0) print \"nonzero\"; else print \"zero\"}", "a 0\n", false, false)
+    assert c3s == 0u8 && o3s == "nonzero\n"
+
+    // 3. Strnum and uninitialized assignments preserve provenance.
+    let (c3n, o3n, _) = vt_run_balanced("{$$0=$$2; if ($$0) print \"nonzero\"; else print \"zero\"}", "a 0\n", false, false)
+    assert c3n == 0u8 && o3n == "zero\n"
+    let (c3u, o3u, _) = vt_run_balanced("{$$0=u; print ($$0==0), ($$0==\"\"), ($$0 ? 1 : 0)}", "5 2\n", false, false)
+    assert c3u == 0u8 && o3u == "1 1 0\n"
+    let (c3e, o3e, _) = vt_run_balanced("{$$0=\"\"; print ($$0==0), ($$0==\"\")}", "5 2\n", false, false)
+    assert c3e == 0u8 && o3e == "0 1\n"
+
+    // 4. Full f64 precision is preserved for $0 arithmetic and printf (not CONVFMT-rounded).
+    let (c4, o4, _) = vt_run_balanced("{$$0=$$1*$$2; t+=$$0} END{printf \"%.2f\\n\", t}", "1234567 1.5\n", false, false)
+    assert c4 == 0u8 && o4 == "1851850.50\n"
+    let (c4p, o4p, _) = vt_run_balanced("{$$0=$$1*$$2; x=$$0; printf \"%.2f %.2f %.2f\\n\", $$0, x, $$1}", "1234567 1.5\n", false, false)
+    assert c4p == 0u8 && o4p == "1851850.50 1851850.50 1851850.00\n"
+
+    // 5. OFMT/CONVFMT formatting, %c, self-assignment, ++$0, and string/numeric comparisons.
+    let (c5, o5, _) = vt_run_balanced("{OFMT=\"%.2f\"; $$0=$$1*$$2; print $$0; print}", "1234567 1.5\n", false, false)
+    assert c5 == 0u8 && o5 == "1851850.50\n1851850.50\n"
+    let (c6, o6, _) = vt_run_balanced("{$$0=$$1*$$2; CONVFMT=\"%.1f\"; a[$$0]=1; n=split($$0, p, \".\"); print $$0 \"\", length(), length($$0), ($$0==\"1851850.5\"), (\"1851850.5\" in a), index($$0, \"0.5\"), n, p[1], p[2], ($$0 ~ /0\\.5/), tolower($$0), toupper($$0)}", "1234567 1.5\n", false, false)
+    assert c6 == 0u8 && o6 == "1851850.5 9 9 1 1 7 2 1851850 5 1 1851850.5 1851850.5\n"
+    let (c6s, o6s, _) = vt_run_balanced("{$$0=$$1*$$2; CONVFMT=\"%.1f\"; print sub(/0\\.5/, \"X\"), $$0}", "1234567 1.5\n", false, false)
+    assert c6s == 0u8 && o6s == "1 185185X\n"
+    let (c6c, o6c, _) = vt_run_balanced("BEGIN{FS=\"3\"; CONVFMT=\"%.2f\"; $$0=1/3; CONVFMT=\"%.8f\"; print NF}", "", false, false)
+    assert c6c == 0u8 && o6c == "3\n"
+    let (c7, o7, _) = vt_run_balanced("{$$0=65; printf \"[%c]\\n\", $$0}", "x\n", false, false)
+    assert c7 == 0u8 && o7 == "[A]\n"
+    let (c8, o8, _) = vt_run_balanced("{$$0=9; ++$$0; $$0=$$0; print ($$0>9), ($$0>\"9\"), ($$0==\"10\"), ($$0==$$1)}", "x\n", false, false)
+    assert c8 == 0u8 && o8 == "1 0 1 1\n"
+
+    // 6. Field rebuild, NF write, and matching sub clear numeric provenance; non-matching sub keeps it.
+    let (c9, o9, _) = vt_run_balanced("{$$0=$$1*$$2; $$1=$$1; print ($$0>9)}", "5 2\n", false, false)
+    assert c9 == 0u8 && o9 == "0\n"
+    let (c10, o10, _) = vt_run_balanced("{$$0=$$1*$$2; NF=NF; print ($$0>9)}", "5 2\n", false, false)
+    assert c10 == 0u8 && o10 == "0\n"
+    let (c11, o11, _) = vt_run_balanced("{$$0=$$1*$$2; sub(/9/,\"X\"); a=($$0>9); sub(/0/,\"0\"); b=($$0>9); print a, b}", "5 2\n", false, false)
+    assert c11 == 0u8 && o11 == "1 0\n"
+    let (c12, o12, _) = vt_run_balanced("{$$0=10; getline; print ($$0>9)}", "x\n2\n", false, false)
+    assert c12 == 0u8 && o12 == "0\n"
+
+    // 7. Reusing a global string slot (vm_stg_recspan_inplace) does not lose numeric type.
+    let (c13, o13, _) = vt_run_balanced("{x=\"abc\" \"def\"; $$0=10; x=$$0; print (x>9), (x==10)}", "5 2\n", false, false)
+    assert c13 == 0u8 && o13 == "1 1\n"
+}
+
+test "vm: adjacent prefix increments and decrements concatenate" {
+    for (src, want) in [
+        ("BEGIN { b = 1; c = 8; print ++b ++c, b, c }", "29 2 9\n"),
+        ("BEGIN { b = 1; c = 8; print --b --c, b, c }", "07 0 7\n"),
+        ("BEGIN { b = 1; c = 8; print ++b --c, b++ ++c, b, c }", "27 28 3 8\n"),
+        ("BEGIN { a[1] = 1; c = 8; print ++a[1] ++c, a[1], c }", "29 2 9\n"),
+        ("BEGIN { $$0 = \"3 4 5\"; i = 1; print ++$$1 ++i, $$++i++, $$0 }", "42 5 4 4 6\n"),
+        ("BEGIN { b = 2; print ++b^2, -++b --b }", "9 -43\n"),
+    ] {
+        let (c, o, e) = vt_run_balanced(src, "", true, false)
+        assert c == 0 && o == want && e is .None
+    }
+}
+
+test "vm: nonexistent field comparisons match uninit across fast and slow paths" {
+    let pad64 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    // Issue #2969: static-field fast path, numeric variable, dynamic index, NF, and string literals.
+    for (src, inp, want) in [
+        (
+            "BEGIN { x = 0 } { print ($$2 == 0), ($$2 == x), ($$(1+1) == 0), (NF > $$1), ($$2 == $$1), ($$2 == \"\"), ($$2 == \"0\") }",
+            "\n",
+            "1 1 1 0 1 1 0\n",
+        ),
+        (
+            "BEGIN { y = 0; k = 3 } { print ($$3 == 0), ($$(1+2) == 0), ($$3 == y), ($$k == 0), ($$3 == 0.0), ($$3 == -0.0), ($$3 == 1-1) }",
+            "a b\n",
+            "1 1 1 1 1 1 1\n",
+        ),
+        // All 6 relational operators in both operand orders, matching a numeric variable.
+        (
+            "{ print ($$2 == 0), ($$2 != 0), ($$2 < 0), ($$2 <= 0), ($$2 > 0), ($$2 >= 0) }",
+            "\n",
+            "1 0 0 1 0 1\n",
+        ),
+        (
+            "BEGIN { x = 0 } { print ($$2 == x), ($$2 != x), ($$2 < x), ($$2 <= x), ($$2 > x), ($$2 >= x) }",
+            "\n",
+            "1 0 0 1 0 1\n",
+        ),
+        (
+            "{ print ($$2 == 1), ($$2 != 1), ($$2 < 1), ($$2 <= 1), ($$2 > 1), ($$2 >= 1) }",
+            "\n",
+            "0 1 1 1 0 0\n",
+        ),
+        (
+            "{ print ($$2 == -1), ($$2 != -1), ($$2 < -1), ($$2 <= -1), ($$2 > -1), ($$2 >= -1) }",
+            "\n",
+            "0 1 0 0 1 1\n",
+        ),
+        (
+            "{ print (0 == $$2), (0 != $$2), (0 < $$2), (0 <= $$2), (0 > $$2), (0 >= $$2), (-1 < $$2), (1 > $$2) }",
+            "\n",
+            "1 0 0 1 0 1 1 1\n",
+        ),
+        // Single-field `only_k` fast path on short, empty, and whitespace-only lines.
+        ("{ print ($$2 == 0) }", "a\n\n   \na 0\na x\n", "1\n1\n1\n1\n0\n"),
+        ("{ print ($$2 > -1) }", "a\n\n   \na -2\n", "1\n1\n1\n0\n"),
+        ("{ print ($$2 < 0) }", "a\n\n   \na -1\n", "0\n0\n0\n1\n"),
+        // `$0` is an existing empty record on a blank line and in BEGIN; past-NF fields are uninit.
+        (
+            "BEGIN { x = 0 } { print ($$0 == 0), ($$0 == x), ($$0 == \"\"), ($$0 == \"0\"), ($$1 == 0), ($$1 == x) }",
+            "\n",
+            "0 0 1 0 1 1\n",
+        ),
+        (
+            "BEGIN { x = 0; print ($$0 == 0), ($$0 == \"\"), ($$1 == 0), ($$1 == x), ($$2 == 0) }",
+            "",
+            "0 1 1 1 1\n",
+        ),
+        // Past-NF vs strnum field, and scalar copy of a nonexistent field.
+        (
+            "{ x = $$2; print ($$2 == $$1), ($$1 == $$2), ($$2 == 0), (x == 0), (x == \"\"), (x == \"0\") }",
+            "0\n",
+            "1 1 1 1 1 0\n",
+        ),
+        // Assigned empty string vs unset vs assigned uninit vs shrinking NF.
+        (
+            "BEGIN { x = 0 } { $$2 = \"\"; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$2 == \"0\"), ($$3 == 0), ($$3 == x) }",
+            "a b\n",
+            "0 0 1 0 1 1\n",
+        ),
+        (
+            "BEGIN { x = 0 } { $$2 = u; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$2 == \"0\") }",
+            "a b\n",
+            "1 1 1 0\n",
+        ),
+        (
+            "BEGIN { x = 0 } { NF = 1; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$3 == 0) }",
+            "a 0 c\n",
+            "1 1 1 1\n",
+        ),
+        // Same field before and after high-precision numeric assignment.
+        (
+            "BEGIN { z = 0; limit = 1000000 } { a = ($$2 == 0); b = ($$2 == z); $$2 = 999999.70; print a, b, ($$2 < 1000000), ($$2 < limit) }",
+            "a\n",
+            "1 1 1 1\n",
+        ),
+        // Guarded constant array increment uses CmpFieldNum (not field-streamed: kind 4 requires !p.has_cmp).
+        ("$$3 > -1 { a[$$1] += 1 } END { print a[\"p\"] + 0, a[\"q\"] + 0 }", "p\nq x -5\np x 0\n", "2 0\n"),
+        // Field-stream fast paths on missing fields: record 1 clears fs_dirty via vm_exec_rule,
+        // record 2 is a short missing-$3 row with >= 64 bytes left (fs_scan_line fast = true),
+        // and trailing missing-$3 rows cover fast = false (>= 64-byte line and < 64 bytes left).
+        (
+            "$$3 == 0 { s += $$1 } END { print s }",
+            "1 x 0\n2 x\n3 x 0\n4 x 1\n5 ${pad64}\n8 x\n",
+            "19\n",
+        ),
+        (
+            "$$3 == 0 { c++ } END { print c }",
+            "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
+            "4\n",
+        ),
+        (
+            "$$3 == 0 { print $$1, $$2 }",
+            "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
+            "w x\na b\ne f\ng h\n",
+        ),
+        (
+            "$$3 == 0 { print $$1, $$2, $$3 }",
+            "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
+            "w x 0\na b \ne f 0\ng h \n",
+        ),
+        (
+            "$$3 > -1 { a[$$1] += $$2 } END { print a[\"p\"] + 0, a[\"q\"] + 0 }",
+            "p 1 0\np 7\nq 4 -5 ${pad64}\np 2 0\np 5\n",
+            "15 0\n",
+        ),
+    ] {
+        let (c, o, e) = vt_run_balanced(src, inp, false, false)
+        assert c == 0
+        assert o == want
+        assert e is .None
+    }
+
+    // Real empty fields with explicit `-F` (single-byte and regex) stay plain `""` (not uninit),
+    // including on the `only_k` fallback, while fields past NF compare as uninit.
+    for (fs, src, inp, want) in [
+        (",", "BEGIN { x = 0 } { print ($$2 == 0), ($$2 == x), ($$(1+1) == 0), ($$2 == \"\"), ($$4 == 0), ($$4 == x) }", "a,,c\n", "0 0 0 1 1 1\n"),
+        (",", "{ print ($$2 == 0) }", "a,,c\n", "0\n"),
+        (",", "{ print ($$1 == 0) }", ",b\n", "0\n"),
+        (",", "{ print ($$2 == 0) }", "a,\n", "0\n"),
+        (",", "{ print ($$4 == 0) }", "a,,c\n", "1\n"),
+        (",", "{ print ($$1 == 0) }", "\n", "1\n"),
+        ("[:,]", "{ print ($$2 == 0) }", "a:,c\n", "0\n"),
+        ("[:,]", "{ print ($$4 == 0) }", "a:,c\n", "1\n"),
+    ] {
+        let (c, o, e) = vt_cli(["-F", fs.clone(), src.clone()], inp)
+        assert c == 0
+        assert o == want
+        assert e == ""
+    }
+}
+
+priv fn run_mem_pool_caps(prog_src: [u8], input: [u8]) -> (u8, str, MemChunkCaps, Option<str>) {
+    let (c, out, caps, err) = run_mem_chunk_caps(prog_src, input)
+    let out_str: str = std.text.from_utf8_lossy(out.view_of())
+    (c, out_str, caps, move err)
+}
+
+test "constant-field sub/gsub and modified-field print preserve semantics and bound buffers" {
+    for (src, inp, want) in [
+        (
+            "BEGIN { FS = \",\"; OFS = \":\" } { n = gsub(/z/, \"Q\", $$2); print n, $$0, NF }",
+            "a,b,c\n",
+            "0:a,b,c:3\n",
+        ),
+        ("{ n = gsub(/9/, \"8\", $$1); print n, ($$1 == 42) }", "042\n", "0 1\n"),
+        ("{ n = gsub(/z/, \"Q\", $$6); print n, NF, $$0 }", "a b c\n", "0 3 a b c\n"),
+        ("{ n = sub(/foo/, \"qux\", $$2); print n, $$0 }", "a foo b\n", "1 a qux b\n"),
+        ("{ n = gsub(/foo/, \"qux\", $$2); print n, $$0 }", "x foo_foo_foo y\n", "3 x qux_qux_qux y\n"),
+        ("{ n = sub(/oooo/, \"o\", $$2); print n, $$2 }", "a zoooo b\n", "1 zo\n"),
+        ("{ n = gsub(/a/, \"bb\", $$2); print n, $$0 }", "x aaa y\n", "3 x bbbbbb y\n"),
+        ("{ n = gsub(/a/, \"\", $$2); print n, \"[\" $$2 \"]\", $$0 }", "p qaqa r\n", "2 [qq] p qq r\n"),
+        ("{ n = gsub(/foo/, u, $$2); print n, \"[\" $$2 \"]\" }", "a foobar b\n", "1 [bar]\n"),
+        ("{ n = gsub(/foo/, \"[&]\", $$2); print n, $$2 }", "a foofoo b\n", "2 [foo][foo]\n"),
+        ("{ n = gsub(/foo/, \"\\\\&\", $$2); print n, $$2 }", "a foofoo b\n", "2 &&\n"),
+        ("{ r = \"q\" $$1; n = gsub(/foo/, r, $$2); print n, $$2 }", "ux foo b\n", "1 qux\n"),
+        ("{ r = sprintf(\"%c%c\", 92, 92); n = gsub(/foo/, r, $$2); print n, length($$2) }", "a foo b\n", "1 2\n"),
+        (
+            "{ n = gsub(/x/, \"\", $$2); print n, \"[\" $$2 \"]\", $$0 }",
+            "a x b\nm miss z\nq xx r\ne x f\n",
+            "1 [] a  b\n0 [miss] m miss z\n2 [] q  r\n1 [] e  f\n",
+        ),
+        (
+            "{ n = gsub(/x/, \"longer\", $$2); print n, $$2 }",
+            "a x b\nc miss d\ne xx f\ng x h\n",
+            "1 longer\n0 miss\n2 longerlonger\n1 longer\n",
+        ),
+        ("{ gsub(/a/, \"A\", $$2); gsub(/A/, \"AA\", $$2); print $$2 }", "p aaa q\n", "AAAAAA\n"),
+        ("{ gsub(/a/, \"A\", $$2); n = gsub(/A/, \"\", $$2); print n, \"[\" $$2 \"]\" }", "p aaa q\n", "3 []\n"),
+        ("{ $$2 = $$1 \"z\"; x = $$2; gsub(/a/, \"A\", $$2); print x, $$2 }", "ma b\n", "maz mAz\n"),
+        ("{ n = gsub(/foo/, $$2, $$2); print n, $$2 }", "a foo_1 b\n", "1 foo_1_1\n"),
+        ("{ $$2 = \"foo_1\"; n = gsub(/foo/, $$2, $$2); print n, $$2 }", "a b c\n", "1 foo_1_1\n"),
+        ("{ $$2 = $$1 \"_1\"; n = gsub(/foo/, $$2, $$2); print n, $$2 }", "foo b c\n", "1 foo_1_1\n"),
+        ("BEGIN { CONVFMT = \"%.2f\" } { $$2 = 1.5; gsub(/0/, \"9\", $$2); print $$2 }", "a b c\n", "1.59\n"),
+        (
+            "{ $$2 = $$1; n = gsub(/0/, \"0\", $$2); print n, ($$2 == 42), $$2; $$2 = $$1; m = gsub(/9/, \"8\", $$2); print m, ($$2 == 42), $$2 }",
+            "042 x\n",
+            "1 0 042\n0 1 042\n",
+        ),
+        (
+            "{ $$2 = u; n = gsub(/^$/, \"X\", $$2); print n, $$2; $$2 = u; m = gsub(/z/, \"X\", $$2); print m, \"[\" $$2 \"]\" }",
+            "a b c\n",
+            "1 X\n0 []\n",
+        ),
+        (
+            "BEGIN { FS = \",\"; OFS = \"|\" } { n = gsub(/^$/, \"X\", $$5); printf \"%d %d [%s]\\n\", n, NF, $$0 }",
+            "a,b\n",
+            "1 5 [a|b|||X]\n",
+        ),
+        (
+            "BEGIN { FS = \"[:,]\"; OFS = \"|\" } { n = gsub(/b/, \"B\", $$2); printf \"%d %s [%s]\\n\", n, $$4, $$0 }",
+            "a:b,c:d\n",
+            "1 d [a|B|c|d]\n",
+        ),
+        ("{ print $$2, gsub(/foo/, \"qux\", $$2), $$2 }", "a foo_1 b\n", "foo_1 1 qux_1\n"),
+        ("{ print $$0, gsub(/foo/, \"qux\", $$2), $$0 }", "a foo_1 b\n", "a foo_1 b 1 a qux_1 b\n"),
+        (
+            "{ print; gsub(/foo/, \"qux\", $$2); print $$2 }",
+            "x foo y\np fooq r\n",
+            "x foo y\nqux\np fooq r\nquxq\n",
+        ),
+        (
+            "BEGIN { OFS = \":\" } { NF = 2; gsub(/foo/, \"qux\", $$1); printf \"%d %s\\n\", NF, $$0 }",
+            "foo bar baz\n",
+            "2 qux:bar\n",
+        ),
+        (
+            "BEGIN { OFS = \":\" } { NF = \"02\"; before = NF; gsub(/foo/, \"qux\", $$1); printf \"%s %s %s\\n\", before, NF, $$0 }",
+            "foo bar baz\n",
+            "02 2 qux:bar\n",
+        ),
+        ("BEGIN { $$0 = 123; n = gsub(/2/, \"9\", $$1); print n, $$1, $$0 }", "", "1 193 193\n"),
+        ("{ $$2 = \"abc\"; print $$2 }", "x y z\n", "abc\n"),
+        ("{ $$2 = \"\"; print $$2 }", "x y z\n", "\n"),
+        ("BEGIN { OFMT = \"%.3f\" } { $$2 = 1.5; print $$2 }", "x y z\n", "1.500\n"),
+        ("BEGIN { ORS = \"!\\n\" } { $$2 = \"abc\"; print $$2 }", "x y z\n", "abc!\n"),
+        ("{ $$2 = $$1; print $$2 }", "007 x\n", "007\n"),
+    ] {
+        let (c, o, e) = vt_run_balanced(src, inp, false, false)
+        assert c == 0
+        assert o == want
+        assert e is .None
+    }
+
+    let s32: str = "abcdefghijklmnopqrstuvwxyz012345"
+    let s40: str = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+    assert s32.len() == 32
+    assert s40.len() == 40
+    let (c32, o32, e32) = vt_run_balanced("{ $$2 = \"${s32}\"; print $$2 }", "x y z\n", false, false)
+    assert c32 == 0
+    assert o32 == "${s32}\n"
+    assert e32 is .None
+    let (c40, o40, e40) = vt_run_balanced("{ $$2 = \"${s40}\"; print $$2 }", "x y z\n", false, false)
+    assert c40 == 0
+    assert o40 == "${s40}\n"
+    assert e40 is .None
+
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    big.resize(70_000, 'a')
+    let inp_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        inp_a.push_str("x ")
+        inp_a.push_bytes(big.view_of())
+        inp_a.push_str(" y\n")
+    }
+    let prog_a: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); print length($$2) }")
+    let (ca, oa, capsa, ea) = run_mem_pool_caps(prog_a.view_of(), inp_a.view_of())
+    assert ca == 0
+    assert ea is .None
+    assert capsa.scratch <= STR_POOL_MAX_REUSE_CAP
+    assert oa == "70000\n70000\n70000\n"
+
+    let inp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    inp_b.push_str("x ")
+    inp_b.push_bytes(big.view_of())
+    inp_b.push_str(" y\n")
+    let prog_b: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); n = sub(/.+/, \"Z\", $$2); print n, $$2 }")
+    let (cb, ob, capsb, eb) = run_mem_pool_caps(prog_b.view_of(), inp_b.view_of())
+    assert cb == 0
+    assert eb is .None
+    assert capsb.scratch <= STR_POOL_MAX_REUSE_CAP
+    assert capsb.max_live <= STR_POOL_MIN_CAP
+    assert capsb.max_any <= STR_POOL_MAX_REUSE_CAP
+    assert ob == "1 Z\n"
+
+    let prog_c: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); sub(/.+/, \"\", $$2); print \"[\" $$2 \"]\" }")
+    let (cc, oc, capsc, ec) = run_mem_pool_caps(prog_c.view_of(), inp_b.view_of())
+    assert cc == 0
+    assert ec is .None
+    assert capsc.scratch <= STR_POOL_MAX_REUSE_CAP
+    assert capsc.max_live <= STR_POOL_MIN_CAP
+    assert capsc.max_any <= STR_POOL_MAX_REUSE_CAP
+    assert oc == "[]\n"
+
+    let shrink_sizes: [u64] = [60_000, STR_POOL_MAX_REUSE_CAP, 70_000]
+    for sz in shrink_sizes {
+        let sz_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        sz_buf.resize(sz, 'a')
+        let inp_s1: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..2 {
+            inp_s1.push_str("x ")
+            inp_s1.push_bytes(sz_buf.view_of())
+            inp_s1.push_str(" y\n")
+        }
+        let prog_s1: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); sub(/.+/, \"Z\", $$2); keep[NR] = $$2 } END { print length(keep), keep[1], keep[2] }")
+        let (cs1, os1, caps1, es1) = run_mem_pool_caps(prog_s1.view_of(), inp_s1.view_of())
+        assert cs1 == 0
+        assert es1 is .None
+        assert os1 == "2 Z Z\n"
+        assert caps1.scratch <= STR_POOL_MAX_REUSE_CAP
+        assert caps1.max_live <= STR_POOL_MIN_CAP
+        assert caps1.max_any <= STR_POOL_MAX_REUSE_CAP
+
+        let krow: std.bytes.Bytes = std.bytes.Bytes.new()
+        krow.push_str("x k:")
+        krow.resize(sz + 2, 'a')
+        krow.push_str(" y\n")
+        let inp_s2: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..3 {
+            inp_s2.push_bytes(krow.view_of())
+        }
+        let prog_s2: std.bytes.Bytes = vt_bytes("{ t = $$1 \"x\"; sub(/:.*/, \"\", $$2); keep[NR] = $$2 } END { print length(keep), keep[1], keep[2], keep[3], t }")
+        let (cs2, os2, caps2, es2) = run_mem_pool_caps(prog_s2.view_of(), inp_s2.view_of())
+        assert cs2 == 0
+        assert es2 is .None
+        assert os2 == "3 k k k xx\n"
+        assert caps2.scratch <= STR_POOL_MAX_REUSE_CAP
+        assert caps2.max_live <= STR_POOL_MIN_CAP
+        assert caps2.max_any <= STR_POOL_MAX_REUSE_CAP
+    }
+
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    big_b.resize(130_000, 'b')
+    let inp_s3: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        inp_s3.push_str("x ")
+        inp_s3.push_bytes(big.view_of())
+        inp_s3.push_str(":")
+        inp_s3.push_bytes(big_b.view_of())
+        inp_s3.push_str(" y\n")
+    }
+    let prog_s3: std.bytes.Bytes = vt_bytes("{ t = $$1 \"x\"; sub(/:.*/, \"\", $$2); keep[NR] = $$2 } END { print length(keep[1]), length(keep[2]), t }")
+    let (cs3, os3, caps3, es3) = run_mem_pool_caps(prog_s3.view_of(), inp_s3.view_of())
+    assert cs3 == 0
+    assert es3 is .None
+    assert os3 == "70000 70000 xx\n"
+    assert caps3.scratch <= STR_POOL_MAX_REUSE_CAP
+    assert caps3.max_live < 150_000
+    assert caps3.max_any < 150_000
+
+    let prog_s4: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"c\", $$2); sub(/:.*/, \"\", $$2); keep[NR] = $$2 } END { print length(keep[1]), length(keep[2]) }")
+    let (cs4, os4, caps4, es4) = run_mem_pool_caps(prog_s4.view_of(), inp_s3.view_of())
+    assert cs4 == 0
+    assert es4 is .None
+    assert os4 == "70000 70000\n"
+    assert caps4.scratch <= STR_POOL_MAX_REUSE_CAP
+    assert caps4.max_live < 150_000
+    assert caps4.max_any < 150_000
+}
+
+test "StrPool.try_alloc_swap rejects oversized buffers and preserves empty buffers" {
+    let pool: StrPool = StrPool.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STR_POOL_MIN_CAP)
+    b.push_str("hello")
+    assert pool.try_alloc_swap(mut b) is .None
+    assert b.len() == 5
+    let seed: StrId = pool.alloc_bytes("seed")?
+    pool.release(seed)
+    assert pool.free_ids.len() == 1
+    let empty_big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70_000)
+    let orig_cap: u64 = empty_big.cap()
+    let .Some(eid) = pool.try_alloc_swap(mut empty_big) else { assert false; return }
+    assert eid == STR_EMPTY
+    assert empty_big.cap() == orig_cap
+    assert pool.free_ids.len() == 1
+    let rejected: [(u64, u64)] = [(128, 64), (60_000, 1), (STR_POOL_MAX_REUSE_CAP, 1), (70_000, 1), (70_000, 60_000), (200_000, 70_000)]
+    for (cap, len) in rejected {
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+        rb.resize(len, 'z')
+        assert pool.try_alloc_swap(mut rb) is .None
+        assert rb.len() == len
+        assert pool.free_ids.len() == 1
+    }
+    let small: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STR_POOL_MIN_CAP)
+    small.push_byte('q')
+    let .Some(sid1) = pool.try_alloc_swap(mut small) else { assert false; return }
+    assert pool.free_ids.len() == 0
+    assert small.len() == 0
+    assert small.cap() <= STR_POOL_MAX_REUSE_CAP
+    assert std.bytes.eq(pool.dyn_slice(sid1), "q")
+    pool.release(sid1)
+    let full: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60_000)
+    full.resize(60_000, 'm')
+    let .Some(sid2) = pool.try_alloc_swap(mut full) else { assert false; return }
+    assert pool.free_ids.len() == 0
+    assert full.len() == 0
+    assert pool.dyn_slice(sid2).len() == 60_000
+    pool.release(sid2)
+    let zeros: Vec<u32> = Vec.filled(pool.refs.len(), 0)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+priv fn assert_single_concat_buf(src: str, want_out: str, want_begin_calls: u64) needs { std.test.Asserts } fails { ParseError, CompileError } {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        let ast = parse_program_safe(vt_bytes(src), false, .Single, false)?
+        let re_cache = RegexCache.new()
+        let prog = compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: .Single })?
+        let begin_calls = 0u64
+        if prog.begin_rule is .Some(br) {
+            for pc in br.entry_pc.to_u64()..br.end_pc.to_u64() {
+                if prog.code[pc].op == Op.CallFn.bytecode_tag() { begin_calls += 1 }
+            }
+        }
+        assert begin_calls == want_begin_calls
+        let vm = Vm.new(move prog, move re_cache, .Single, false, false, vt_sip())
+        vm.reader.reset_source(.Mem)
+        let res: Result<u8, RuntimeError> = try { .Ok(vm.run()?) } catch { e => .Err(e) }
+        let n_bufs = vm.str_pool.bufs.len()
+        let n_free = vm.str_pool.free_ids.len()
+        let bal_ok = try { vm_verify_str_pool_balanced(vm)?; true } catch { RuntimeError => false }
+        vm_release_all_strings(mut vm)
+        vm.close()
+        let out = std.sys.Stdio.Capture.stdout_bytes()
+        assert res is .Ok(0u8)
+        assert bal_ok
+        assert std.text.from_utf8_lossy(out.view_of()) == want_out
+        assert n_bufs == 1
+        assert n_free == 0
+    }
+}
+
+test "vm: multi-operand concat append ownership, aliasing, and side effects" {
+    // Both global and non-inlined local multi-operand appends grow one StrPool buffer in place.
+    assert_single_concat_buf(
+        "BEGIN { for (i = 1; i <= 20; i++) s = s \"ab\" \"cd\"; print length(s) }",
+        "80\n", 0,
+    )?
+    assert_single_concat_buf(
+        "function build(n,  i, r) { if (n < 0) return build(n + 1); for (i = 1; i <= n; i++) r = r \"ab\" \"cd\"; return r } BEGIN { s = build(20) } END { print length(s) }",
+        "80\n", 1,
+    )?
+
+    let (c1, o1, _) = vt_run_balanced(
+        "{ s = s $1 \"\\n\" } END { printf \"%s\", s }",
+        "alpha\nbeta\ngamma\n", false, false,
+    )
+    assert c1 == 0u8 && o1 == "alpha\nbeta\ngamma\n"
+
+    // Alias preservation and strnum clearing on multi-operand append (split across rules so LdG reaches Pass 8).
+    let (c2, o2, _) = vt_run_balanced(
+        "{ s = $1; t = s } END { s = s \"\" \"\"; print (t == 1), (s == 1), s, t }",
+        "01\n", false, false,
+    )
+    assert c2 == 0u8 && o2 == "1 0 01 01\n"
+
+    let (c3, o3, _) = vt_run_balanced(
+        "BEGIN { s = \"a\" \"b\"; t = s } END { s = s \"-\" \"c\"; print s, t }",
+        "", false, false,
+    )
+    assert c3 == 0u8 && o3 == "ab-c ab\n"
+
+    // Self-append and self-assignment inside RHS (global).
+    let (c4, o4, _) = vt_run_balanced(
+        "BEGIN { s1 = \"x\" \"y\"; s2 = \"p\" \"q\"; s3 = \"m\" \"n\"; s4 = \"u\" \"v\"; s5 = \"h\" \"i\" } END { s1 = s1 s1; s2 = s2 \":\" s2; s3 = s3 (s3 = \"z\"); s4 = s4 \"-\" (s4 = \"w\"); s5 = s5 (t = s5) \"!\"; print s1, s2, s3, s4, s5, t }",
+        "", false, false,
+    )
+    assert c4 == 0u8 && o4 == "xyxy pq:pq mnz uv-w hihi! hi\n"
+
+    let (c5, o5, _) = vt_run_balanced(
+        "BEGIN { s = \"a\" \"b\" } END { s = s (s = s \"c\") \"d\"; print s }",
+        "", false, false,
+    )
+    assert c5 == 0u8 && o5 == "ababcd\n"
+
+    // Function calls (inlined and non-inlined) reading/mutating s or exiting to END.
+    let (c6, o6, _) = vt_run_balanced(
+        "function peek() { return \"[\" s1 \"]\" } function bump(k) { if (k < 0) return bump(k + 1); s = s \"!\"; return s } BEGIN { s1 = \"a\" \"b\"; s = \"c\" \"d\" } END { s1 = s1 \"-\" peek(); s = s \"-\" bump(0); print s1, s }",
+        "", false, false,
+    )
+    assert c6 == 0u8 && o6 == "ab-[ab] cd-cd!\n"
+
+    let (c7, o7, _) = vt_run_balanced(
+        "function bail(k) { if (k < 0) return bail(k + 1); exit 0 } BEGIN { s = \"keep\" \"me\" } { s = s \"-\" bail(0) } END { print s }",
+        "1\n", false, false,
+    )
+    assert c7 == 0u8 && o7 == "keepme\n"
+
+    // length(s), sub(..., s), and getline s inside RHS.
+    let (c8, o8, _) = vt_run_balanced(
+        "BEGIN { s1 = \"ab\" \"cd\"; s2 = \"ab\" \"ca\" } END { s1 = s1 \":\" length(s1); s2 = s2 \":\" sub(/a/, \"X\", s2); print s1, s2 }",
+        "", false, false,
+    )
+    assert c8 == 0u8 && o8 == "abcd:4 abca:1\n"
+
+    let (c9, o9, _) = vt_run_balanced(
+        "BEGIN { s = \"old\" \"1\" } { s = s \":\" (getline s); print s }",
+        "x\nnew\n", false, false,
+    )
+    assert c9 == 0u8 && o9 == "old1:1\n"
+
+    // CONVFMT interaction when LHS or RHS is numeric.
+    let (c10, o10, _) = vt_run_balanced(
+        "BEGIN { s = 1.25; t = 1.25; CONVFMT = \"%.1f\" } END { s = s \":\" 3.75; t = t \":\" (CONVFMT = \"%.3f\") \":\" 2.5; print s, t }",
+        "", false, false,
+    )
+    assert c10 == 0u8 && o10 == "1.2:3.8 1.2:%.3f:2.500\n"
+
+    // Inlined and non-inlined local appends, including self-append and alias.
+    let (c11, o11, _) = vt_run_balanced(
+        "function join_in(n,  i, r) { for (i = 1; i <= n; i++) r = r a[i]; return r } function join_sep(arr, n, sep,  i, r) { r = arr[1]; for (i = 2; i <= n; i++) r = r sep arr[i]; return r } function join_rec(n, sep,  i, r) { if (n < 0) return join_rec(n + 1, sep); for (i = 1; i <= n; i++) r = r sep a[i]; return r } function self_in(x,  i, r, t) { r = x \"1\"; t = r; while (i < 1) { r = r \":\" r; i = 1 } return r \"/\" t } function self_rec(n, x,  i, r) { if (n < 0) return self_rec(n + 1, x); r = x \"1\"; for (i = 0; i < 1; i++) r = r \":\" length(r) \":\" r; return r } { a[NR] = $1 } END { print join_in(NR), join_sep(a, NR, \",\"), join_rec(NR, \"-\"), self_in(\"k\"), self_rec(0, \"k\") }",
+        "10\n20\n30\n", false, false,
+    )
+    assert c11 == 0u8 && o11 == "102030 10,20,30 -10-20-30 k1:k1/k1 k1:2:k1\n"
+
+    // Trapping RHS after a moved load aborts cleanly, skips END, and keeps StrPool balanced.
+    let (c13, o13, e13) = vt_run_balanced(
+        "{ s = s \":\" (1 / $1) } END { print \"END:\", s }",
+        "1\n0\n", false, false,
+    )
+    assert c13 == 2u8 && o13 == "" && e13 is .Some
+}
+
+test "vm: single-byte FS field stream, empty vs missing fields, and FS switch" {
+    assert vm_field_sep(.DefaultSpace) is .Some(.DefaultSpace)
+    assert vm_field_sep(.SingleByte { sep: '\t' }) is .Some(.Byte { sep: '\t' })
+    assert vm_field_sep(.SingleByte { sep: ',' }) is .Some(.Byte { sep: ',' })
+    assert vm_field_sep(.SingleByte { sep: 0 }) is .Some(.Byte { sep: 0 })
+    assert vm_field_sep(.SingleByte { sep: ' ' }) is .None
+    assert vm_field_sep(.SingleByte { sep: '\n' }) is .None
+    assert vm_field_sep(.SingleByte { sep: 0x80 }) is .None
+    assert vm_field_sep(.EmptyChars) is .None
+    assert vm_field_sep(.ParagraphByte { sep: ',' }) is .None
+
+    // 62 'a' bytes + ',' puts the trailing separator at index 62 and '\n' at index 63 (nl_off == 63).
+    let pad62 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pad70 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    // Row 1 clears fs_dirty; following rows hit both fast (<64B, >=64B left) and slow paths.
+    // $2 == 0 matches numeric 0 and missing $2 (k > NF, incl. empty line), NOT present empty "".
+    let csv = "x,1\n,5\n5,\n1,,3\n,\n\n9,0\n8, 0 \n7,00\n6,abc\nonly\n${pad62},\n${pad70},\n${pad70}\ntail,\nend\n"
+    let (c1, o1, e1) = vt_cli(["-F", ",", "$$2 == 0 { c++ } END { print c, NR, FNR }"], csv)
+    assert c1 == 0 && o1 == "7 16 16\n" && e1 == ""
+    // $1 == 0 matches only the empty line (NF == 0), never leading-empty ",5" or ",".
+    let (c2, o2, e2) = vt_cli(["-F", ",", "$$1 == 0 { c++ } END { print c }"], csv)
+    assert c2 == 0 && o2 == "1\n" && e2 == ""
+    // Sum, guarded sum, group-add, group-count, print 2/3 with TSV, strnums, and no trailing newline.
+    let tsv = "k\t1\t0\nk\t 2 \t0\nm\t003\t\n\t4\t\nm\t\t5\nk\t1.5\t0\n${pad70}\t10\t0\nm\t6\t0"
+    let (c3, o3, e3) = vt_cli(["-F", "\t", "{ s += $$2 } END { print s, NR }"], tsv)
+    assert c3 == 0 && o3 == "27.5 8\n" && e3 == ""
+    let (c4, o4, e4) = vt_cli(["-F", "\t", "$$3 == 0 { s += $$2 } END { print s }"], tsv)
+    assert c4 == 0 && o4 == "20.5\n" && e4 == ""
+    let (c5, o5, e5) = vt_cli(["-F", "\t", "{ a[$$1] += $$2 } END { print a[\"k\"], a[\"m\"], a[\"\"] }"], tsv)
+    assert c5 == 0 && o5 == "4.5 9 4\n" && e5 == ""
+    let (c6, o6, e6) = vt_cli(["-F", "\t", "{ a[$$1]++ } END { print a[\"k\"], a[\"m\"], a[\"\"] }"], tsv)
+    assert c6 == 0 && o6 == "3 3 1\n" && e6 == ""
+    let p_in = "a,b,c\n,y,\n,,\n\n${pad62},\nx,z\n"
+    let (c7, o7, e7) = vt_cli(["-F", ",", "{ print $$1, $$2 }"], p_in)
+    assert c7 == 0 && o7 == "a b\n y\n \n \n${pad62} \nx z\n" && e7 == ""
+    let (c8, o8, e8) = vt_cli(["-F", ",", "{ print $$1, $$2, $$3 }"], p_in)
+    assert c8 == 0 && o8 == "a b c\n y \n  \n  \n${pad62}  \nx z \n" && e8 == ""
+
+    // Switching FS between files via ARGV re-evaluates vm.fs_snap and keeps NR/FNR exact.
+    let (c9, o9) = provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.write_text("/a.csv", "1,10\n2,20\n3,30\n${pad70},40\n")?
+        std.sys.write_text("/b.tsv", "1\t5\n2\t6\n${pad70}\t7\n")?
+        std.sys.write_text("/c.txt", "1   8\n2   9\n")?
+        let args: Vec<std.bytes.Bytes> = [
+            vt_bytes("{ s += $$2 } END { print s, NR, FNR }"),
+            vt_bytes("FS=,"), vt_bytes("/a.csv"),
+            vt_bytes("FS=\t"), vt_bytes("/b.tsv"),
+            vt_bytes("FS= "), vt_bytes("/c.txt"),
+        ]
+        let rc = exec_raw_args("bawk2", args)
+        (rc, std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes().view_of()))
+    }
+    assert c9 == 0 && o9 == "135 9 2\n"
+}
+
+test "vm: UTF-8 ASCII chunk and peephole fast paths preserve multibyte and invalid bytes" {
+    // Build > 64 KiB input with ASCII chunks, 2/3/4-byte UTF-8 straddling 4 KiB and 64 KiB offsets,
+    // a byte-growing fold (U+023A -> U+2C65), and isolated invalid UTF-8 bytes.
+    let inp = std.bytes.Bytes.with_capacity(66_000)
+    let want_lo = std.bytes.Bytes.with_capacity(66_000)
+    let want_len: u64 = 0
+    while inp.len() + 16 < 4_090 {
+        inp.push_str("AbCdEfGhIjKlMnO\n")
+        want_lo.push_str("abcdefghijklmno\n")
+        want_len += 15
+    }
+    // Pad so 2-byte U+00C9 (0xc3 0x89) crosses offset 4096.
+    while inp.len() < 4_095 { inp.push_byte('X'); want_lo.push_byte('x'); want_len += 1 }
+    inp.push_bytes([0xc3u8, 0x89u8, 0xc8u8, 0xbau8, 0xffu8, 0xc3u8, '\n'])
+    want_lo.push_bytes([0xc3u8, 0xa9u8, 0xe2u8, 0xb1u8, 0xa5u8, 0xffu8, 0xc3u8, '\n'])
+    want_len += 4
+    while inp.len() + 16 < 65_530 {
+        inp.push_str("ZyXwVuTsRqPoNmL\n")
+        want_lo.push_str("zyxwvutsrqponml\n")
+        want_len += 15
+    }
+    // Pad so 4-byte U+1F600 crosses offset 65536.
+    while inp.len() < 65_534 { inp.push_byte('Q'); want_lo.push_byte('q'); want_len += 1 }
+    inp.push_bytes([0xf0u8, 0x9fu8, 0x98u8, 0x80u8, 'Z', '\n'])
+    want_lo.push_bytes([0xf0u8, 0x9fu8, 0x98u8, 0x80u8, 'z', '\n'])
+    want_len += 2
+    inp.push_str("TAIL\n")
+    want_lo.push_str("tail\n")
+    want_len += 4
+
+    // Check raw stdout bytes for tolower under unset locale (Encoding.Utf8).
+    let (rc_lo, out_lo) = provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        std.sys.Stdio.Capture.feed(inp.view_of())
+        let rc = exec_raw_args("bawk2", [vt_bytes("{ print tolower($$0) }")])
+        (rc, std.sys.Stdio.Capture.stdout_bytes())
+    }
+    assert rc_lo == 0 && std.bytes.eq(out_lo.view_of(), want_lo.view_of())
+
+    let (rc_len, out_len, err_len) = vt_run_balanced_enc("{ s += length($$0) } END { print s }", inp.view_of(), .Utf8, false, false)
+    assert rc_len == 0 && err_len is .None && out_len == "${want_len}\n"
+
+    // Non-integer accumulator fallback and toupper with non-newline ASCII RS/ORS.
+    let (rc_f, out_f, _) = vt_run_balanced_enc("BEGIN { s = 0.5 } { s += length($$0) } END { print s }", "ab\ncd\n\u{00e9}f\n", .Utf8, false, false)
+    assert rc_f == 0 && out_f == "6.5\n"
+    let (rc_up, out_up, _) = vt_run_balanced_enc("BEGIN { RS = \"|\"; ORS = \"|\" } { print toupper($$0) }", "ab|cd|\u{00e9}x|yz|", .Utf8, false, false)
+    assert rc_up == 0 && out_up == "AB|CD|\u{00c9}X|YZ|"
+
+    // Peepholes under Encoding.Utf8: counted-for tolower with mid-line multibyte, substr+length, index, length($2), dyn case.
+    let (rc_cf, out_cf, err_cf) = vt_run_balanced(
+        "{ for (i = 1; i <= NF; i++) a[tolower($$i)]++ } END { print a[\"hi\"], a[\"\u{00e9}\"], a[\"ok\"] }",
+        "HI \u{00c9} OK\nhi \u{00e9} ok\n", false, false,
+    )
+    assert rc_cf == 0 && err_cf is .None && out_cf == "2 2 2\n"
+    let (rc_sl, out_sl, err_sl) = vt_run_balanced(
+        "{ s += length(substr($$0, 2, 3)) } END { print s }",
+        "abcdef\na\u{00e9}\u{00e9}b\nxy\n", false, false,
+    )
+    assert rc_sl == 0 && err_sl is .None && out_sl == "7\n"
+    let (rc_ix, out_ix, err_ix) = vt_run_balanced(
+        "{ p = index($$0, \"b\"); print p }",
+        "ab\n\u{00e9}b\nzz\n", false, false,
+    )
+    assert rc_ix == 0 && err_ix is .None && out_ix == "2\n2\n0\n"
+    let (rc_l2, out_l2, err_l2) = vt_run_balanced(
+        "{ s += length($$2) } END { print s }",
+        "x abc\ny \u{00e9}z\nz\n", false, false,
+    )
+    assert rc_l2 == 0 && err_l2 is .None && out_l2 == "5\n"
+    let (rc_dc, out_dc, err_dc) = vt_run_balanced(
+        "BEGIN { s = \"Ab\" \"Cd\"; s = tolower(s); u = \"\u{00c9}\" \"Z\"; u = tolower(u); print s, u }",
+        "", false, false,
+    )
+    assert rc_dc == 0 && err_dc is .None && out_dc == "abcd \u{00e9}z\n"
+}
+
+test "vm: dynamic regex zero-copy match and 1-slot RegexCache" {
+    let cache = RegexCache.new()
+    assert cache.last_idx is .None
+    let h1 = cache.get_or_compile("foo", .Utf8, false, false)?
+    assert cache.last_idx == .Some(h1.id)
+    let h2 = cache.get_or_compile("foo", .Single, false, false)?
+    assert h2 != h1 && cache.last_idx == .Some(h2.id)
+    let h3 = cache.get_or_compile("foo", .Utf8, true, false)?
+    let h4 = cache.get_or_compile("foo", .Utf8, false, true)?
+    assert h3 != h1 && h4 != h1 && cache.last_idx == .Some(h4.id)
+    assert cache.get_or_compile("foo", .Utf8, false, false)? == h1
+    assert cache.last_idx == .Some(h1.id)
+    assert cache.get_or_compile("foo", .Utf8, false, false)? == h1
+
+    let (c1, o1, e1) = vt_run_balanced(
+        "BEGIN { p = \"ER\"; p = p \"R\" } { r1 = ($$0 ~ p); r2 = ($$0 !~ p); r3 = ($$0 ~ u); r4 = ($$0 ~ \"\"); if (NR == 2) p = tolower(p); if (NR == 3) p = \"^z\"; print r1, r2, r3, r4 }",
+        "aERRb\nERR\nerr\nz9\n", false, false,
+    )
+    assert c1 == 0 && e1 is .None && o1 == "1 0 1 1\n1 0 1 1\n1 0 1 1\n1 0 1 1\n"
+
+    // Strnum pattern keeps raw bytes ("01"), numeric pattern honors CONVFMT, field pattern and dirty $0 work.
+    let (c2, o2, e2) = vt_run_balanced(
+        "{ p = $$1; print (\"1\" ~ p), (\"01\" ~ p), ($$2 ~ $$1); $$1 = \"hi\"; print ($$0 ~ \"^hi \") } END { CONVFMT = \"%.2f\"; n = 1.5; print (\"1.50\" ~ n), (\"1.5\" ~ n) }",
+        "01 x01y\n", false, false,
+    )
+    assert c2 == 0 && e2 is .None && o2 == "0 1 1\n1\n1 0\n"
+
+    let (c3, _, e3) = vt_run_balanced("BEGIN { p = \"[\" } { print ($$0 ~ p) }", "a\n", false, false)
+    assert c3 == 2 && e3 is .Some
+}
+
+priv fn vt_main_only_k(src: str, enc: Encoding) -> u32 {
+    let ast: ProgramAst = try {
+        parse_program_safe(vt_bytes(src), false, enc, false)?
+    } catch {
+        ParseError { .. } => { assert false; return std.u32.MAX },
+    }
+    let re_cache: RegexCache = RegexCache.new()
+    let prog: CompiledProg = try {
+        compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc })?
+    } catch {
+        CompileError { .. } => { assert false; return std.u32.MAX },
+    }
+    match prog.main_rule {
+        .Some(mr) => {
+            let (_, only_k) = vm_analyze_main_fields(prog.code.view_of(), mr.entry_pc.to_u64(), mr.end_pc.to_u64())
+            only_k
+        },
+        .None => { assert false; std.u32.MAX },
+    }
+}
+
+test "vm: backward jumps disable uncached only_k field lookup" {
+    // Straight-line and forward-only branches keep the direct single-field lookup.
+    assert vt_main_only_k("{ s += length($$2) } END { print s }", .Utf8) == 2u32
+    assert vt_main_only_k("{ if (NR > 0) s += length($$2) } END { print s }", .Utf8) == 2u32
+    // Any backward jump disables only_k so lazy splitting caches $2 once per record.
+    assert vt_main_only_k("{ n = length($$0); while (n > 0) { s += length($$2); n-- } } END { print s }", .Utf8) == 0u32
+    assert vt_main_only_k("{ n = length($$0); while (n > 0) { s += length($$2); n-- } } END { print s }", .Single) == 0u32
+    assert vt_main_only_k("{ n = 2; do { s += length($$2); n-- } while (n > 0) } END { print s }", .Utf8) == 0u32
+    assert vt_main_only_k("{ for (i = 0; i < 3; i++) s += length($$2) } END { print s }", .Utf8) == 0u32
+    assert vt_main_only_k("{ for (k in a) s += length($$2) } END { print s }", .Utf8) == 0u32
+
+    // Verify a batched UTF-8 loop over a long record splits and caches $2 in rec.fields.
+    let inp = std.bytes.Bytes.with_capacity(2_100)
+    inp.push_str("a,x\n")
+    for _ in 0..2_048 { inp.push_byte('a') }
+    inp.push_str(",x\n")
+    let src = "BEGIN { FS = \",\" } { n = length($$0); while (n > 0) { s += length($$2); n-- } } END { print s, length($$0) }"
+    let (rc, out, cached_fields) = provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Stdio.Capture.feed(inp.view_of())
+        let ast = parse_program_safe(vt_bytes(src), false, .Utf8, false)?
+        let re_cache = RegexCache.new()
+        let prog = compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: .Utf8 })?
+        let vm = Vm.new(move prog, move re_cache, .Utf8, false, false, vt_sip())
+        let res: Result<u8, RuntimeError> = try {
+            vm.init_cli_args("bawk2", [])?
+            let code = vm.run()?
+            vm_verify_str_pool_balanced(vm)?
+            .Ok(code)
+        } catch {
+            e => .Err(e),
+        }
+        let nf_cached = vm.rec.fields.len()
+        vm_release_all_strings(mut vm)
+        vm.close()
+        (res?, std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes().view_of()), nf_cached)
+    }
+    assert rc == 0 && out == "2053 2050\n" && cached_fields == 2
+
+    // Multibyte $2 inside the same loop preserves UTF-8 character length.
+    let (rc_u, out_u, err_u) = vt_run_balanced_enc(
+        "BEGIN { FS = \",\" } { n = 3; while (n > 0) { s += length($$2); n-- } } END { print s }",
+        "aaa,\u{00e9}x\nbbb,\u{00e9}\u{00e9}z\n", .Utf8, false, false,
+    )
+    assert rc_u == 0 && err_u is .None && out_u == "15\n"
+}

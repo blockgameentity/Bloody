@@ -1,0 +1,679 @@
+namespace bjq;
+
+/// How a value is written out: `compact` is `-c`, `sorted` is `-S`, `zero` is `--raw-output0`
+/// (every value ends with a NUL instead of a newline, and fast plans stand aside), and `indent`/
+/// `tab` are `--indent N` / `--tab` — jq's two-space default unless one of those was given.
+@derive(Copy)
+priv struct Format {
+    compact: bool,
+    sorted: bool,
+    zero: bool = false,
+    indent: u64 = 2,
+    tab: bool = false,
+    ascii: bool = false,
+    color: bool = false,
+    seq: bool = false,
+}
+
+/// The output contract is identical for generator continuations and owned
+/// single-result plans. Raw strings bypass both the palette and the RS prefix.
+priv fn write_result(
+    mut out: std.bytes.Bytes, v: Value, f: Format, style: EmitStyle,
+) fails { Fault } {
+    if v is .Str(value) && !(style is .Json) {
+        if f.ascii {
+            std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+        } else {
+            if f.zero && std.bytes.find_byte(value, 0, value.len, 0) < value.len {
+                fail runtime("Cannot dump a string containing NUL with --raw-output0 option")
+            }
+            out.push_str(value)
+        }
+    } else {
+        if f.seq { out.push_byte(30) }
+        render(v, f, 0, mut out)
+    }
+    if f.zero { out.push_byte(0) }
+    else if !(style is .Join) { out.push_byte('\n') }
+}
+
+/// Renders an owned output value without cloning deep trees and drops it iteratively.
+priv fn write_result_owned(
+    mut out: std.bytes.Bytes, move v: Value, f: Format, style: EmitStyle,
+) -> bool fails { Fault } {
+    let is_true = truthy(v);
+    if !has_depth_at_least(v, FAST_WALK_DEPTH) {
+        write_result(mut out, v, f, style)?;
+        return is_true
+    }
+    if f.seq { out.push_byte(30) }
+    render_owned(move v, f, 0, mut out);
+    if f.zero { out.push_byte(0) }
+    else if !(style is .Join) { out.push_byte('\n') }
+    is_true
+}
+
+priv const RESET_COLOR: str = "\u{1b}[0m";
+priv const CONTAINER_COLOR: str = "\u{1b}[1;39m";
+
+priv fn print_string(mut out: std.bytes.Bytes, text: str, ascii: bool) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: ascii })
+}
+
+/// The two-space indentation width jq's pretty printer uses when neither flag was given.
+priv const INDENT: u64 = 2;
+
+@inline
+priv fn render_member_prefix(
+    k: str,
+    f: Format,
+    child_indent: u64,
+    first: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if !first {
+        if f.compact { out.push_byte(',') } else { push_comma_indent(mut out, child_indent, f) }
+    }
+    if f.color { out.push_str("\u{1b}[0m\u{1b}[1;34m") }
+    print_string(mut out, k, f.ascii);
+    if f.color { out.push_str(RESET_COLOR); out.push_str(CONTAINER_COLOR) }
+    if f.compact { out.push_byte(':') } else { out.push_str(": ") }
+    if f.color { out.push_str(RESET_COLOR) }
+}
+
+@inline
+priv fn render_member_at(
+    k: str,
+    val: Value,
+    f: Format,
+    child_indent: u64,
+    depth: u64,
+    first: bool,
+    mut out: std.bytes.Bytes,
+) {
+    render_member_prefix(k, f, child_indent, first, mut out);
+    render_at(val, f, child_indent, depth, mut out);
+    if f.color { out.push_str(CONTAINER_COLOR) }
+}
+
+priv struct RenderListFrame {
+    items: buf<Value>,
+    at: u64,
+    indent: u64,
+}
+
+priv struct RenderObjFrame {
+    keys: buf<str>,
+    values: buf<Value>,
+    order: Option<Vec<u64>>,
+    at: u64,
+    indent: u64,
+}
+
+priv enum RenderFrame {
+    List(RenderListFrame),
+    Obj(RenderObjFrame),
+}
+
+priv fn render_owned(move root: Value, f: Format, base_indent: u64, mut out: std.bytes.Bytes) {
+    let stack: Vec<RenderFrame> = [];
+    let cur = move root;
+    let indent = base_indent;
+    loop {
+        if f.color {
+            out.push_str(match cur {
+                .Null => "\u{1b}[0;90m",
+                .Str => "\u{1b}[0;32m",
+                .List | .Object => CONTAINER_COLOR,
+                _ => "\u{1b}[0;39m",
+            })
+        }
+        let child_opt: Option<Value> = match move cur {
+            .Null => { out.push_str("null"); .None },
+            .Bool { value } => { out.push_str(if value { "true" } else { "false" }); .None },
+            .Number { value } => { push_number_text(mut out, value.text); .None },
+            .Str { value } => { print_string(mut out, value, f.ascii); .None },
+            .List { items } => if items.len() == 0 {
+                out.push_str("[]");
+                .None
+            } else {
+                let next_indent = indent + 1;
+                if f.compact { out.push_byte('[') } else { push_open_arr_indent(mut out, next_indent, f) }
+                let b = move items;
+                let first = take_slot_null(mut b, 0);
+                stack.push(.List(RenderListFrame { items: move b, at: 1, indent }));
+                indent = next_indent;
+                .Some(move first)
+            },
+            .Object(obj) => if obj.keys.len() == 0 {
+                out.push_str("{}");
+                .None
+            } else {
+                let next_indent = indent + 1;
+                if f.compact { out.push_byte('{') } else { push_open_obj_indent(mut out, next_indent, f) }
+                let ks = move obj.keys;
+                let vs = move obj.values;
+                let order: Option<Vec<u64>> = if f.sorted { .Some(sorted_order(ks)) } else { .None };
+                let idx0 = match order { .Some(ord) => ord[0], .None => 0 };
+                render_member_prefix(ks.get(idx0), f, next_indent, true, mut out);
+                let first = take_slot_null(mut vs, idx0);
+                stack.push(.Obj(RenderObjFrame { keys: move ks, values: move vs, order, at: 1, indent }));
+                indent = next_indent;
+                .Some(move first)
+            },
+        };
+        if child_opt is .Some(next) {
+            cur = move next;
+            continue
+        }
+        cur = .Null;
+        if f.color { out.push_str(RESET_COLOR) }
+        let stepped = false;
+        while stack.len() > 0 {
+            if f.color { out.push_str(CONTAINER_COLOR) }
+            let top = stack.items.pop();
+            match move top {
+                .List(lf) => {
+                    let b = move lf.items;
+                    let at = lf.at;
+                    let parent_indent = lf.indent;
+                    if at < b.len() {
+                        let next_indent = parent_indent + 1;
+                        if f.compact { out.push_byte(',') } else { push_comma_indent(mut out, next_indent, f) }
+                        let next = take_slot_null(mut b, at);
+                        stack.push(.List(RenderListFrame { items: move b, at: at + 1, indent: parent_indent }));
+                        cur = move next;
+                        indent = next_indent;
+                        stepped = true;
+                        break
+                    }
+                    if !f.compact { push_nl_indent(mut out, parent_indent, f) }
+                    if f.color { out.push_str(CONTAINER_COLOR) }
+                    out.push_byte(']');
+                    if f.color { out.push_str(RESET_COLOR) }
+                },
+                .Obj(of) => {
+                    let ks = move of.keys;
+                    let vs = move of.values;
+                    let order = move of.order;
+                    let at = of.at;
+                    let parent_indent = of.indent;
+                    if at < ks.len() {
+                        let next_indent = parent_indent + 1;
+                        let idx = match order { .Some(ord) => ord[at], .None => at };
+                        render_member_prefix(ks.get(idx), f, next_indent, false, mut out);
+                        let next = take_slot_null(mut vs, idx);
+                        stack.push(.Obj(RenderObjFrame { keys: move ks, values: move vs, order, at: at + 1, indent: parent_indent }));
+                        cur = move next;
+                        indent = next_indent;
+                        stepped = true;
+                        break
+                    }
+                    if !f.compact { push_nl_indent(mut out, parent_indent, f) }
+                    if f.color { out.push_str(CONTAINER_COLOR) }
+                    out.push_byte('}');
+                    if f.color { out.push_str(RESET_COLOR) }
+                },
+            }
+        }
+        if !stepped { return }
+    }
+}
+
+priv fn render_at(v: Value, f: Format, indent: u64, depth: u64, mut out: std.bytes.Bytes) {
+    if depth >= FAST_WALK_DEPTH {
+        render_owned(clone_value(v), f, indent, mut out);
+        return
+    }
+    if f.color {
+        out.push_str(match v {
+            .Null => "\u{1b}[0;90m",
+            .Str => "\u{1b}[0;32m",
+            .List | .Object => CONTAINER_COLOR,
+            _ => "\u{1b}[0;39m",
+        })
+    }
+    match v {
+        Value.Null => out.push_str("null"),
+        Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        Value.Number { value } => push_number_text(mut out, value.text),
+        Value.Str { value } => print_string(mut out, value, f.ascii),
+        Value.List { items } => {
+            if items.len() == 0 { out.push_str("[]"); if f.color { out.push_str(RESET_COLOR) }; return }
+            let next_indent: u64 = indent + 1;
+            if f.compact { out.push_byte('[') } else { push_open_arr_indent(mut out, next_indent, f) }
+            for i in 0..items.len() {
+                if i > 0 {
+                    if f.compact { out.push_byte(',') } else { push_comma_indent(mut out, next_indent, f) }
+                }
+                render_at(items.get(i), f, next_indent, depth + 1, mut out);
+                if f.color { out.push_str(CONTAINER_COLOR) }
+            }
+            if !f.compact { push_nl_indent(mut out, indent, f) }
+            if f.color { out.push_str(CONTAINER_COLOR) }
+            out.push_byte(']');
+        },
+        Value.Object(JsonObj { keys, values, .. }) => {
+            if keys.len() == 0 { out.push_str("{}"); if f.color { out.push_str(RESET_COLOR) }; return }
+            let next_indent: u64 = indent + 1;
+            if f.compact { out.push_byte('{') } else { push_open_obj_indent(mut out, next_indent, f) }
+            if f.sorted {
+                let kn: u64 = keys.len();
+                let ord: [u64; 32] = [0u64; 32];
+                let big: Vec<u64> = if kn <= 32u64 { [] } else { sorted_order(keys) };
+                if kn <= 32u64 {
+                    for i in 0..kn {
+                        let ki: str = keys.get(i); let j: u64 = i;
+                        while j > 0u64 && (std.text.cmp(keys.get(ord[j - 1u64]), ki) is .Greater) { ord[j] = ord[j - 1u64]; j -= 1u64 }
+                        ord[j] = i
+                    }
+                }
+                for i in 0..kn {
+                    let at: u64 = if kn <= 32u64 { ord[i] } else { big[i] };
+                    render_member_at(keys.get(at), values.get(at), f, next_indent, depth + 1, i == 0, mut out);
+                }
+            } else {
+                for i in 0..keys.len() {
+                    render_member_at(keys.get(i), values.get(i), f, next_indent, depth + 1, i == 0, mut out);
+                }
+            }
+            if !f.compact { push_nl_indent(mut out, indent, f) }
+            if f.color { out.push_str(CONTAINER_COLOR) }
+            out.push_byte('}');
+        },
+    }
+    if f.color { out.push_str(RESET_COLOR) }
+}
+
+/// Appends `v` as JSON, the way jq writes it: pretty with two spaces unless `f.compact`, and
+/// objects' keys in codepoint order when `f.sorted`. No trailing newline.
+priv fn render(v: Value, f: Format, indent: u64, mut out: std.bytes.Bytes) {
+    render_at(v, f, indent, 0, mut out)
+}
+
+priv const SPACES64: [u8; 64] = b"                                                                ";
+priv const COMMA_NL_SPACES: [u8; 66] = b",\n                                                                ";
+priv const OPEN_OBJ_SPACES: [u8; 66] = b"{\n                                                                ";
+priv const OPEN_ARR_SPACES: [u8; 66] = b"[\n                                                                ";
+priv const NL_SPACES: [u8; 65] = b"\n                                                                ";
+
+/// The layout the byte-splicing fast paths write: jq's two-space pretty printer.
+@inline(always)
+priv fn plain_format() -> Format { Format { compact: false, sorted: false } }
+
+/// One level of indentation: `f.tab` writes a tab per level (`--tab`), everything else writes
+/// `f.indent` spaces (`--indent N`; 2 is jq's default).
+@inline
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64, f: Format) {
+    if f.tab {
+        for _i in 0..level { out.push_byte(9u8) };
+        return
+    };
+    let rem: u64 = level * f.indent;
+    while rem >= 64 {
+        out.push_bytes(SPACES64);
+        rem -= 64
+    }
+    if rem > 0 { out.push_bytes(SPACES64[0..rem]) }
+}
+
+/// Whether the two-space slices below can write this level's indentation in one store.
+@inline(always)
+priv fn plain_indent(f: Format) -> bool {
+    !f.tab && f.indent == INDENT
+}
+
+@inline(always)
+priv fn push_comma_indent(mut out: std.bytes.Bytes, level: u64, f: Format) {
+    let spaces: u64 = level * INDENT;
+    if plain_indent(f) && spaces <= 64 { out.push_bytes(COMMA_NL_SPACES[0..2 + spaces]) }
+    else { out.push_bytes(b",\n"); push_indent(mut out, level, f) }
+}
+
+@inline(always)
+priv fn push_open_obj_indent(mut out: std.bytes.Bytes, level: u64, f: Format) {
+    let spaces: u64 = level * INDENT;
+    if plain_indent(f) && spaces <= 64 { out.push_bytes(OPEN_OBJ_SPACES[0..2 + spaces]) }
+    else { out.push_bytes(b"{\n"); push_indent(mut out, level, f) }
+}
+
+@inline(always)
+priv fn push_open_arr_indent(mut out: std.bytes.Bytes, level: u64, f: Format) {
+    let spaces: u64 = level * INDENT;
+    if plain_indent(f) && spaces <= 64 { out.push_bytes(OPEN_ARR_SPACES[0..2 + spaces]) }
+    else { out.push_bytes(b"[\n"); push_indent(mut out, level, f) }
+}
+
+@inline(always)
+priv fn push_nl_indent(mut out: std.bytes.Bytes, level: u64, f: Format) {
+    let spaces: u64 = level * INDENT;
+    if plain_indent(f) && spaces <= 64 { out.push_bytes(NL_SPACES[0..1 + spaces]) }
+    else { out.push_byte('\n'); push_indent(mut out, level, f) }
+}
+
+priv fn natural_order(n: u64) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(n);
+    for i in 0..n { order.push(i) };
+    order
+}
+
+/// Indices into an object's member list, by key in codepoint order: UTF-8 bytes compare the
+/// same way, so `std.text.cmp` decides it.
+priv fn sorted_order(keys: buf<str>) -> Vec<u64> {
+    let order: Vec<u64> = natural_order(keys.len());
+    order.sort_by(|a: u64, b: u64| -> Ordering { std.text.cmp(keys.get(a), keys.get(b)) });
+    order
+}
+
+/// `s` as a JSON string, escaping DEL (`0x7f`) as `\u007f` so every byte matches jq 1.7.
+@inline
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true })
+}
+
+/// jq's decNumber exponent limits: literals past `DECNUM_MAX_EXP` saturate to `DBL_MAX`, and
+/// literals below `DECNUM_ETINY` round half-up / underflow to `(-)0E-1147483646`, matching jq 1.7.
+priv const DECNUM_MAX_EXP: i64 = 999_999_999;
+priv const DECNUM_ETINY: i64 = -1_147_483_646;
+priv const EXP_ACC_CAP: i64 = 100_000_000_000_000;
+
+/// Whether a raw JSON number literal needs decNumber re-layout: either it carries an exponent
+/// (`e`/`E`) or it is a tiny plain fraction `(-)0.000000...` with at least 7 fractional digits
+/// (adjusted exponent `< -6`, so `0.0000001` writes `1E-7` and `0.0000000` writes `0E-7`).
+@inline
+priv fn is_tiny_plain_frac(data: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let p: u64 = if data[start] == '-' { start + 1 } else { start };
+    if end - p < 9 || data[p] != '0' || data[p + 1] != '.' { return false }
+    data[p + 2] == '0' && data[p + 3] == '0' && data[p + 4] == '0'
+        && data[p + 5] == '0' && data[p + 6] == '0' && data[p + 7] == '0'
+}
+
+@inline
+priv fn needs_dec_reformat(data: [u8], start: u64, end: u64) -> bool {
+    // A valid exponent needs at least one digit on each side of its marker.
+    if end - start < 3 { return false }
+    is_tiny_plain_frac(data, start, end) || std.bytes.find_byte2(data, start + 1, end - 1, 'e', 'E') < end - 1
+}
+
+priv struct SciNum {
+    digits: str,
+    decpt: i64,
+    neg_exp: bool,
+    exp_overflow: bool,
+}
+
+/// Parses unsigned decimal digits and optional `e`/`E` exponent starting at `start`, normalizing
+/// leading zeros (and trailing zeros when `trim_trailing` is true) without repeated clones.
+priv fn parse_sci(data: [u8], start: u64, trim_trailing: bool) -> SciNum {
+    let i: u64 = start;
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() - start);
+    let int_len: u64 = 0;
+    let seen_point: bool = false;
+    while i < data.len() {
+        let c: u8 = data[i];
+        if is_digit(c) {
+            raw.push_byte(c);
+            if !seen_point { int_len += 1 }
+        } else if c == '.' {
+            seen_point = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    let raw_str: str = std.bytes.Bytes.into_str(move raw) ?? "0";
+    let neg_exp: bool = false;
+    let exp_overflow: bool = false;
+    let exp: i64 = 0;
+    if i < data.len() && (data[i] == 'e' || data[i] == 'E') {
+        i += 1;
+        if i < data.len() && (data[i] == '+' || data[i] == '-') {
+            neg_exp = data[i] == '-';
+            i += 1
+        }
+        let v: i64 = 0;
+        while i < data.len() && is_digit(data[i]) {
+            let d: i64 = (data[i] - '0').to_i64();
+            if v >= EXP_ACC_CAP {
+                exp_overflow = true
+            } else {
+                v = v * 10 + d
+            }
+            i += 1
+        }
+        exp = if neg_exp { -v } else { v }
+    }
+    let hi: u64 = raw_str.len;
+    if trim_trailing {
+        while hi > 1 && raw_str.byte(hi - 1) == '0' { hi -= 1 }
+    }
+    let lo: u64 = 0;
+    while lo + 1 < hi && raw_str.byte(lo) == '0' { lo += 1 }
+    let digits: str = if lo == 0 && hi == raw_str.len { raw_str } else { raw_str[lo..hi].clone() };
+    let decpt: i64 = int_len.to_i64() - lo.to_i64() + exp;
+    SciNum { digits, decpt, neg_exp, exp_overflow }
+}
+
+priv fn push_sci(mut out: std.bytes.Bytes, neg: bool, digits: str, exp_char: u8, e: i64, pad: bool) {
+    if neg { out.push_byte('-') }
+    out.push_str(digits[0..1]);
+    if digits.len > 1 {
+        out.push_byte('.');
+        out.push_str(digits[1..digits.len])
+    }
+    out.push_byte(exp_char);
+    push_signed_exponent(mut out, e, pad)
+}
+
+/// Rounds `digits` half-up to `keep` leading digits (`1 <= keep < digits.len`), returning the
+/// rounded digits and the updated `decpt` (incremented by 1 on all-9 carry).
+priv fn round_half_up_digits(digits: str, keep: u64, decpt: i64, mut out_decpt: i64) -> str {
+    if digits.byte(keep) < '5' {
+        out_decpt = decpt;
+        return digits[0..keep].clone()
+    }
+    let pos: u64 = keep;
+    while pos > 0 && digits.byte(pos - 1) == '9' { pos -= 1 }
+    let rounded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(keep + 1);
+    if pos == 0 {
+        rounded.push_byte('1');
+        for _ in 0..keep { rounded.push_byte('0') }
+        out_decpt = decpt + 1;
+        (rounded).to_str() ?? "1"
+    } else {
+        rounded.push_bytes(digits[0..pos - 1]);
+        rounded.push_byte(digits.byte(pos - 1) + 1);
+        for _ in pos..keep { rounded.push_byte('0') }
+        out_decpt = decpt;
+        (rounded).to_str() ?? "0"
+    }
+}
+
+/// Emits subnormal / underflowed negative-exponent numbers using jq's `decNumber` `DECNUM_ETINY`
+/// and `DEC_ROUND_HALF_UP` rules.
+priv fn push_underflow_sci(mut out: std.bytes.Bytes, neg: bool, digits: str, decpt: i64, drop: i64, all_zero: bool) {
+    let n: i64 = digits.len.to_i64();
+    if all_zero || drop > n {
+        push_sci(mut out, neg, "0", 'E', DECNUM_ETINY, false);
+        return
+    }
+    if drop == n {
+        let d0: str = if digits.byte(0) >= '5' { "1" } else { "0" };
+        push_sci(mut out, neg, d0, 'E', DECNUM_ETINY, false);
+        return
+    }
+    let keep: u64 = (n - drop).to_u64();
+    let new_decpt: i64 = decpt;
+    let rounded: str = round_half_up_digits(digits, keep, decpt, mut new_decpt);
+    push_sci(mut out, neg, rounded, 'E', new_decpt - 1, false)
+}
+
+priv enum DirectNum { Slice(u64), Lit(str), Reformat }
+
+/// Classifies a stored number's bytes without decNumber reformatting when it is a computed
+/// (`+`-prefixed) number, a `NaN`/`inf` sentinel, or an already-canonical literal.
+@inline
+priv fn classify_direct_number(data: [u8]) -> DirectNum {
+    if data.len() > 0 && data[0] == '+' {
+        if data.eq(b"+nan") { return .Lit("null") }
+        if data.eq(b"+inf") { return .Lit("1.7976931348623157e+308") }
+        if data.eq(b"+-inf") { return .Lit("-1.7976931348623157e+308") }
+        return .Slice(1)
+    }
+    if data.eq(b"NaN") { return .Lit("null") }
+    if !needs_dec_reformat(data, 0, data.len()) { return .Slice(0) }
+    .Reformat
+}
+
+priv fn format_prefixed_value_str(prefix_s: str, val: Value) -> str {
+    match val {
+        .Str { value: sv } => return prefix_s.concat(sv),
+        .Number { value: nv } => {
+            let t = nv.text
+            match classify_direct_number(t) {
+                .Lit(s) => return prefix_s.concat(s),
+                .Slice(off) => return prefix_s.concat(t[off..t.len()]),
+                .Reformat => (),
+            }
+        },
+        _ => (),
+    }
+    let b = std.bytes.Bytes.with_capacity(prefix_s.len + 24);
+    b.push_str(prefix_s);
+    render(val, Format { compact: true, sorted: false }, 0, mut b);
+    (b).to_str() ?? ""
+}
+
+/// A number exactly as the input wrote it, except when decNumber re-lays it out (`1.10e2` ->
+/// `110`, `1e-7` -> `1E-7`, `0.0000001` -> `1E-7`, `0.0000000` -> `0E-7`).
+priv fn push_number_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    match classify_direct_number(data) {
+        .Lit(s) => { out.push_str(s); return },
+        .Slice(off) => { out.push_bytes(data[off..data.len()]); return },
+        .Reformat => (),
+    }
+    let neg: bool = data[0] == '-';
+    let sci: SciNum = parse_sci(data, if neg { 1 } else { 0 }, false);
+    let all_zero: bool = sci.digits.len == 1 && sci.digits.byte(0) == '0';
+    if !sci.neg_exp && (sci.exp_overflow || sci.decpt - 1 > DECNUM_MAX_EXP) {
+        if !all_zero {
+            out.push_str(if neg { "-1.7976931348623157e+308" } else { "1.7976931348623157e+308" });
+            return
+        }
+        push_sci(mut out, neg, sci.digits, 'E', DECNUM_MAX_EXP, false);
+        return
+    }
+    let n: i64 = sci.digits.len.to_i64();
+    if sci.neg_exp && sci.exp_overflow {
+        push_sci(mut out, neg, "0", 'E', DECNUM_ETINY, false);
+        return
+    }
+    let lsd_exp: i64 = sci.decpt - n;
+    if lsd_exp < DECNUM_ETINY {
+        push_underflow_sci(mut out, neg, sci.digits, sci.decpt, DECNUM_ETINY - lsd_exp, all_zero);
+        return
+    }
+    if lsd_exp > 0 || sci.decpt - 1 < -6 {
+        push_sci(mut out, neg, sci.digits, 'E', sci.decpt - 1, false)
+    } else {
+        push_plain(mut out, neg, sci.digits, sci.decpt)
+    }
+}
+
+priv fn push_number_text(mut out: std.bytes.Bytes, text: str) {
+    push_number_bytes(mut out, text)
+}
+
+/// A computed number (an arithmetic result) as jq writes a double: the shortest digits that
+/// read back exactly, laid out by `jvp_dtoa_fmt`'s rule, with jq's lowercase `e` and at least
+/// two exponent digits. Infinity comes out as the largest finite double, which is what jq's
+/// decimal arithmetic answers.
+priv fn push_double(mut out: std.bytes.Bytes, x: f64) {
+    if x != x { out.push_str("null"); return }
+    if x == 1.0 / 0.0 { out.push_str("1.7976931348623157e+308"); return }
+    if x == -1.0 / 0.0 { out.push_str("-1.7976931348623157e+308"); return }
+    let neg: bool = x.to_bits() >> 63 == 1;
+    if x == 0.0 {
+        out.push_str(if neg { "-0" } else { "0" });
+        return
+    }
+    if x >= -999_999_999_999_999.0 && x <= 999_999_999_999_999.0 {
+        let iv: i64 = x.to_i64();
+        if iv.to_f64() == x { out.push_i64(iv); return }
+    }
+    let ax: f64 = x.abs();
+    if ax >= 0.0001 && ax < 1e16 {
+        if neg { out.push_byte('-') }
+        let s: str = "";
+        s.push_f64_shortest_compact(ax);
+        out.push_str(s);
+        return
+    }
+    let s: str = "";
+    s.push_f64_shortest(ax);
+    let sci: SciNum = parse_sci(s, 0, true);
+    let nd: i64 = sci.digits.len.to_i64();
+    if sci.decpt <= -4 || sci.decpt > nd + 15 {
+        push_sci(mut out, neg, sci.digits, 'e', sci.decpt - 1, true)
+    } else {
+        push_plain(mut out, neg, sci.digits, sci.decpt)
+    }
+}
+
+/// `digits` with its decimal point `decpt` places from the left, which may need leading zeros,
+/// trailing zeros, or both.
+priv fn push_plain(mut out: std.bytes.Bytes, neg: bool, digits: str, decpt: i64) {
+    if neg { out.push_byte('-') }
+    let n: i64 = digits.len.to_i64();
+    if decpt <= 0 {
+        out.push_str("0.");
+        for _ in 0..-decpt { out.push_byte('0') };
+        out.push_str(digits)
+    } else if decpt >= n {
+        out.push_str(digits);
+        for _ in 0..decpt - n { out.push_byte('0') }
+    } else {
+        out.push_str(digits[0..decpt.to_u64()]);
+        out.push_byte('.');
+        out.push_str(digits[decpt.to_u64()..digits.len])
+    }
+}
+
+/// `e+16`, `e-05`: jq always writes the sign, and a double's exponent keeps two digits.
+priv fn push_signed_exponent(mut out: std.bytes.Bytes, e: i64, pad: bool) {
+    out.push_byte(if e < 0 { '-' } else { '+' });
+    let v: u64 = if e < 0 { (-e).to_u64() } else { e.to_u64() };
+    if pad && v < 10 { out.push_byte('0') };
+    out.push_u64(v)
+}
+
+/// The text a computed number keeps: push_double's bytes behind a leading plus, which no JSON
+/// literal can start with, so push_number_text writes the rest as it is and never re-lays a
+/// computed number out as a literal.
+priv fn double_text(x: f64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32);
+    b.push_byte('+');
+    push_double(mut b, x);
+    (b).to_str() ?? "0"
+}
+
+/// `v` as compact JSON text: what `tostring` answers for a non-string and what `tojson` answers.
+priv fn to_json_text(v: Value) -> str {
+    match v {
+        .Null => return "null",
+        .Bool { value } => return if value { "true" } else { "false" },
+        .Number { value: nv } => {
+            let t = nv.text
+            match classify_direct_number(t) {
+                .Lit(s) => return s,
+                .Slice(off) => return t[off..t.len()].clone(),
+                .Reformat => (),
+            }
+        },
+        _ => (),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    render(v, Format { compact: true, sorted: false }, 0, mut out)
+    if out.len() <= 23 { (out).to_str() ?? "" } else { std.bytes.Bytes.into_str(move out) ?? "" }
+}

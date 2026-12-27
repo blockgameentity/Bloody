@@ -1,0 +1,617 @@
+/// Unit tests for `layout.blood`: tab lifecycle, MRU selection, binary-tree splits, arena
+/// compaction, resize clamping (including NaN/Inf), geometry & divider coverage, zoom, unread
+/// suppression, and directional navigation.
+namespace bterm
+
+priv fn lyt_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn lyt_rect_approx(a: ui.Rect, b: ui.Rect, eps: f32) -> bool {
+    lyt_approx(a.x, b.x, eps) && lyt_approx(a.y, b.y, eps) && lyt_approx(a.w, b.w, eps) && lyt_approx(a.h, b.h, eps)
+}
+
+priv fn lyt_find_pane_rect(layout: LyLayoutResult, pane: PaneId) -> Option<ui.Rect> {
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        if layout.panes[i].pane == pane {
+            return .Some(layout.panes[i].rect)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lyt_is_compact_tree(tab: LyTab) -> bool {
+    let count: u64 = ly_pane_count(tab)
+    if count == 0u64 {
+        return false
+    }
+    let n: u64 = tab.nodes.len()
+    if n != 2u64 * count - 1u64 || tab.root >= n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        match tab.nodes[i] {
+            LyNode.Leaf { .. } => {}
+            LyNode.Split { first, second, .. } => {
+                if first >= n || second >= n || first == second {
+                    return false
+                }
+            }
+        }
+        i += 1u64
+    }
+    ly_tab_panes(tab).len() == count
+}
+
+priv fn lyt_find_split_ratio(tab: LyTab, split: SplitId) -> Option<f32> {
+    let i: u64 = 0u64
+    while i < tab.nodes.len() {
+        if tab.nodes[i] is LyNode.Split { id, ratio, .. } {
+            if id == split {
+                return .Some(ratio)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "ly_workspace_new starts with one tab, one pane, ids at 1, and closing last pane empties workspace" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    assert !ly_is_empty(ws)
+    assert ws.tabs.len() == 1u64
+    assert ws.active == 0u64
+    assert ly_pane_raw(p0) == 1u64
+    assert ly_tab_raw(ws.tabs[0u64].id) == 1u64
+    assert ly_active_pane(ws) == .Some(p0)
+    assert ly_pane_count(ws.tabs[0u64]) == 1u64
+    assert ws.tabs[0u64].nodes.len() == 1u64
+    assert ws.tabs[0u64].root == 0u64
+    assert ws.tabs[0u64].focused == p0
+    assert ws.tabs[0u64].zoomed is .None
+    assert ws.tabs[0u64].title is .None
+    assert !ws.tabs[0u64].unread
+    assert ws.tabs[0u64].mru_seq == 1u64
+    assert lyt_is_compact_tree(ws.tabs[0u64])
+
+    assert ly_cycle_tab(mut ws, 1i64) && ws.active == 0u64
+
+    // Closing the sole pane removes the tab and leaves an empty workspace.
+    assert ly_close_pane(mut ws, p0)
+    assert ly_is_empty(ws)
+    assert ws.tabs.len() == 0u64
+    assert ws.active == 0u64
+    assert ly_active_pane(ws) is .None
+
+    // Operations on an empty workspace fail cleanly.
+    let bounds: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+    assert !ly_close_pane(mut ws, p0)
+    assert ly_close_tab(mut ws, 0u64).len() == 0u64
+    assert !ly_select_tab(mut ws, 0u64)
+    assert !ly_cycle_tab(mut ws, 1i64)
+    assert !ly_move_tab(mut ws, 0u64, 0u64)
+    assert !ly_rename_tab(mut ws, 0u64, .Some("x"))
+    assert !ly_set_unread(mut ws, p0, true)
+    assert ly_split(mut ws, SplitDir.Horizontal) is .None
+    assert !ly_toggle_zoom(mut ws)
+    assert !ly_focus_pane(mut ws, p0)
+    assert !ly_resize_split(mut ws, SplitId { raw: 0u64 }, 0.5)
+    assert !ly_equalize(mut ws)
+    assert !ly_focus_dir(mut ws, NavDir.Right, bounds)
+    let empty_layout: LyLayoutResult = ly_compute_rects(ws, bounds, 2.0)
+    assert empty_layout.panes.len() == 0u64
+    assert empty_layout.dividers.len() == 0u64
+
+    // Creating a new tab after emptying keeps monotonic IDs.
+    let .Some(p_next) = ly_new_tab(mut ws) else { assert false; return }
+    assert !ly_is_empty(ws)
+    assert ws.tabs.len() == 1u64
+    assert ws.active == 0u64
+    assert ly_pane_raw(p_next) == 2u64
+    assert ly_tab_raw(ws.tabs[0u64].id) == 2u64
+    assert ly_active_pane(ws) == .Some(p_next)
+}
+
+test "ly_new_tab, ly_select_tab, ly_cycle_tab, ly_move_tab, and ly_rename_tab manage tabs" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let t0: TabId = ws.tabs[0u64].id
+    let .Some(p1) = ly_new_tab(mut ws) else { assert false; return }
+    let t1: TabId = ws.tabs[1u64].id
+    let .Some(p2) = ly_new_tab(mut ws) else { assert false; return }
+    let t2: TabId = ws.tabs[2u64].id
+
+    assert ws.tabs.len() == 3u64
+    assert ws.active == 2u64
+    assert ly_active_pane(ws) == .Some(p2)
+    assert ws.tabs[0u64].mru_seq < ws.tabs[1u64].mru_seq
+    assert ws.tabs[1u64].mru_seq < ws.tabs[2u64].mru_seq
+
+    // Rename set, overwrite, clear, and out-of-bounds.
+    assert ly_rename_tab(mut ws, 1u64, .Some("editor"))
+    assert ws.tabs[1u64].title == .Some("editor")
+    assert ly_rename_tab(mut ws, 1u64, .Some("build"))
+    assert ws.tabs[1u64].title == .Some("build")
+    assert ly_rename_tab(mut ws, 1u64, .None)
+    assert ws.tabs[1u64].title is .None
+    assert !ly_rename_tab(mut ws, 3u64, .Some("oob"))
+
+    // Select updates active, clears unread, bumps mru_seq, rejects OOB.
+    assert ly_set_unread(mut ws, p0, true)
+    assert ws.tabs[0u64].unread
+    let prev_seq2: u64 = ws.tabs[2u64].mru_seq
+    assert ly_select_tab(mut ws, 0u64)
+    assert ws.active == 0u64
+    assert !ws.tabs[0u64].unread
+    assert ws.tabs[0u64].mru_seq > prev_seq2
+    assert !ly_select_tab(mut ws, 99u64)
+
+    // Cycle wraps forward, backward, across multiples, and handles extreme i64 without overflow.
+    assert ly_cycle_tab(mut ws, 1i64) && ws.active == 1u64 && ly_active_pane(ws) == .Some(p1)
+    assert ly_cycle_tab(mut ws, 1i64) && ws.active == 2u64
+    assert ly_cycle_tab(mut ws, 1i64) && ws.active == 0u64
+    assert ly_cycle_tab(mut ws, -1i64) && ws.active == 2u64
+    assert ly_cycle_tab(mut ws, -4i64) && ws.active == 1u64
+    assert ly_cycle_tab(mut ws, 5i64) && ws.active == 0u64
+    assert ly_cycle_tab(mut ws, 0i64) && ws.active == 0u64
+    // 2^63 mod 3 == 2, so moving backward by 2^63 from 0 lands on 1.
+    assert ly_cycle_tab(mut ws, std.i64.MIN) && ws.active == 1u64
+    // (2^63 - 1) mod 3 == 1, so moving forward by (2^63 - 1) from 1 lands on 2.
+    assert ly_cycle_tab(mut ws, std.i64.MAX) && ws.active == 2u64
+
+    // Move tab keeps `active` pointing at the same tab across all relative shifts.
+    // Order: [t0, t1, t2], active = 2 (t2).
+    assert ly_move_tab(mut ws, 1u64, 1u64)
+    assert !ly_move_tab(mut ws, 0u64, 3u64)
+    assert !ly_move_tab(mut ws, 3u64, 0u64)
+
+    // Move active tab backward: [t2, t0, t1], active = 0 (t2).
+    assert ly_move_tab(mut ws, 2u64, 0u64)
+    assert ws.active == 0u64
+    assert ws.tabs[0u64].id == t2 && ws.tabs[1u64].id == t0 && ws.tabs[2u64].id == t1
+
+    // Move active tab forward: [t0, t2, t1], active = 1 (t2).
+    assert ly_move_tab(mut ws, 0u64, 1u64)
+    assert ws.active == 1u64
+    assert ws.tabs[0u64].id == t0 && ws.tabs[1u64].id == t2 && ws.tabs[2u64].id == t1
+
+    // Move non-active tab forward past active: [t2, t1, t0], active = 0 (t2).
+    assert ly_move_tab(mut ws, 0u64, 2u64)
+    assert ws.active == 0u64
+    assert ws.tabs[0u64].id == t2 && ws.tabs[1u64].id == t1 && ws.tabs[2u64].id == t0
+
+    // Move non-active tab backward past active: [t0, t2, t1], active = 1 (t2).
+    assert ly_move_tab(mut ws, 2u64, 0u64)
+    assert ws.active == 1u64
+    assert ws.tabs[0u64].id == t0 && ws.tabs[1u64].id == t2 && ws.tabs[2u64].id == t1
+    assert ly_active_pane(ws) == .Some(p2)
+
+    // Move non-active tabs without crossing active keeps active unchanged.
+    assert ly_move_tab(mut ws, 1u64, 0u64)
+    assert ws.active == 0u64
+    assert ly_move_tab(mut ws, 1u64, 2u64)
+    assert ws.active == 0u64 && ws.tabs[0u64].id == t2
+}
+
+test "ly_new_tab and ly_split enforce LY_MAX_TABS and LY_MAX_PANES_PER_TAB caps" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let i: u64 = 1u64
+    while i < LY_MAX_TABS {
+        assert ly_new_tab(mut ws) is .Some(_)
+        i += 1u64
+    }
+    assert ws.tabs.len() == LY_MAX_TABS
+    assert ly_new_tab(mut ws) is .None
+    assert ws.tabs.len() == LY_MAX_TABS
+
+    assert ly_select_tab(mut ws, 0u64)
+    let j: u64 = 1u64
+    while j < LY_MAX_PANES_PER_TAB {
+        let dir: SplitDir = if (j & 1u64) == 0u64 { SplitDir.Horizontal } else { SplitDir.Vertical }
+        assert ly_split(mut ws, dir) is .Some(_)
+        j += 1u64
+    }
+    assert ly_pane_count(ws.tabs[0u64]) == LY_MAX_PANES_PER_TAB
+    assert ws.tabs[0u64].nodes.len() == 2u64 * LY_MAX_PANES_PER_TAB - 1u64
+    assert ly_split(mut ws, SplitDir.Horizontal) is .None
+
+    // Closing one pane makes room for one more split while preserving compaction.
+    assert ly_close_pane(mut ws, p0)
+    assert ly_pane_count(ws.tabs[0u64]) == LY_MAX_PANES_PER_TAB - 1u64
+    assert lyt_is_compact_tree(ws.tabs[0u64])
+    assert ly_split(mut ws, SplitDir.Vertical) is .Some(_)
+    assert ly_pane_count(ws.tabs[0u64]) == LY_MAX_PANES_PER_TAB
+    assert lyt_is_compact_tree(ws.tabs[0u64])
+}
+
+test "ly_close_tab and ly_close_pane handle non-active tabs and MRU selection on active tab close" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(p0b) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(p1) = ly_new_tab(mut ws) else { assert false; return }
+    let t1: TabId = ws.tabs[1u64].id
+    let .Some(p2) = ly_new_tab(mut ws) else { assert false; return }
+    let t2: TabId = ws.tabs[2u64].id
+    let .Some(p3) = ly_new_tab(mut ws) else { assert false; return }
+
+    // Touch tabs in order t1, t3, t0, t2 so MRU order is t2 > t0 > t3 > t1.
+    assert ly_select_tab(mut ws, 1u64)
+    assert ly_select_tab(mut ws, 3u64)
+    assert ly_select_tab(mut ws, 0u64)
+    assert ly_select_tab(mut ws, 2u64)
+    assert ws.active == 2u64
+
+    // Closing non-active tab after active keeps active index unchanged.
+    assert ly_close_tab(mut ws, 99u64).len() == 0u64
+    let closed_p3: Vec<PaneId> = ly_close_tab(mut ws, 3u64)
+    assert closed_p3.len() == 1u64 && closed_p3[0u64] == p3
+    assert ws.active == 2u64 && ws.tabs[ws.active].id == t2
+
+    // Closing non-active tab before active (t0, with two panes) shifts active down and returns all panes.
+    let closed_t0: Vec<PaneId> = ly_close_tab(mut ws, 0u64)
+    assert closed_t0.len() == 2u64 && closed_t0[0u64] == p0 && closed_t0[1u64] == p0b
+    assert ws.tabs.len() == 2u64
+    assert ws.active == 1u64 && ws.tabs[ws.active].id == t2
+    assert ws.tabs[0u64].id == t1
+
+    // Add t4 and t5; touch t4, then t2, so remaining MRU order is t2 > t4 > t5 > t1.
+    let .Some(p4) = ly_new_tab(mut ws) else { assert false; return }
+    let t4: TabId = ws.tabs[2u64].id
+    let .Some(p5) = ly_new_tab(mut ws) else { assert false; return }
+    let t5: TabId = ws.tabs[3u64].id
+    assert ly_select_tab(mut ws, 2u64)
+    assert ly_select_tab(mut ws, 1u64)
+    assert ws.active == 1u64 && ws.tabs[1u64].id == t2
+
+    // Mark background MRU targets unread to verify promotion clears unread on both close paths.
+    assert ly_set_unread(mut ws, p4, true)
+    assert ly_set_unread(mut ws, p5, true)
+
+    // Close active tab t2 via ly_close_tab -> jumps to highest MRU (t4) and clears unread.
+    let closed_t2: Vec<PaneId> = ly_close_tab(mut ws, 1u64)
+    assert closed_t2.len() == 1u64 && closed_t2[0u64] == p2
+    assert ws.tabs.len() == 3u64
+    assert ws.tabs[ws.active].id == t4 && ly_active_pane(ws) == .Some(p4)
+    assert !ws.tabs[ws.active].unread
+
+    // Close active tab t4's sole pane via ly_close_pane -> jumps to highest MRU (t5) and clears unread.
+    assert ly_close_pane(mut ws, p4)
+    assert ws.tabs.len() == 2u64
+    assert ws.tabs[ws.active].id == t5 && ly_active_pane(ws) == .Some(p5)
+    assert !ws.tabs[ws.active].unread
+
+    // Close non-active tab t1 via its sole pane -> t5 stays active at index 0.
+    assert ly_close_pane(mut ws, p1)
+    assert ws.tabs.len() == 1u64
+    assert ws.active == 0u64 && ws.tabs[0u64].id == t5
+
+    // Close last tab via ly_close_tab -> workspace becomes empty.
+    let closed_t5: Vec<PaneId> = ly_close_tab(mut ws, 0u64)
+    assert closed_t5.len() == 1u64 && closed_t5[0u64] == p5
+    assert ly_is_empty(ws)
+}
+
+test "ly_set_unread suppresses active focused pane and allows unfocused/inactive panes and explicit clear" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(p1) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(p2) = ly_new_tab(mut ws) else { assert false; return }
+    assert ly_select_tab(mut ws, 0u64)
+    // Tab 0 is active, p1 is focused, p0 is unfocused in tab 0, p2 is in inactive tab 1.
+
+    assert !ly_set_unread(mut ws, p1, true)
+    assert !ws.tabs[0u64].unread
+
+    // Unfocused pane in active tab marks tab unread; explicit false clears even via focused pane.
+    assert ly_set_unread(mut ws, p0, true)
+    assert ws.tabs[0u64].unread
+    assert ly_set_unread(mut ws, p1, false)
+    assert !ws.tabs[0u64].unread
+
+    // Inactive tab's focused pane is NOT suppressed.
+    assert ly_set_unread(mut ws, p2, true)
+    assert ws.tabs[1u64].unread
+    // Focusing p2 switches active tab and clears unread.
+    assert ly_focus_pane(mut ws, p2)
+    assert ws.active == 1u64
+    assert !ws.tabs[1u64].unread
+
+    // Unknown (closed) pane returns false.
+    assert ly_close_pane(mut ws, p2)
+    assert !ly_set_unread(mut ws, p2, true)
+    assert !ly_set_unread(mut ws, p2, false)
+}
+
+test "ly_toggle_zoom, ly_focus_pane, ly_split, and ly_close_pane auto-unzoom rules" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let bounds: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }
+
+    // Cannot zoom with only 1 pane.
+    assert !ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed is .None
+
+    let .Some(p1) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(p2) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+    assert ly_focus_pane(mut ws, p0)
+
+    // Toggle zoom on p0 -> compute_rects emits only p0 at full bounds with 0 dividers.
+    assert ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed == .Some(p0)
+    let zoomed_layout: LyLayoutResult = ly_compute_rects(ws, bounds, 4.0)
+    assert zoomed_layout.panes.len() == 1u64
+    assert zoomed_layout.panes[0u64].pane == p0
+    assert zoomed_layout.panes[0u64].rect == bounds
+    assert zoomed_layout.dividers.len() == 0u64
+
+    // Directional navigation is disabled while zoomed.
+    assert !ly_focus_dir(mut ws, NavDir.Right, bounds)
+
+    // Focusing the already-zoomed pane preserves zoom; focusing another pane clears it.
+    assert ly_focus_pane(mut ws, p0)
+    assert ws.tabs[0u64].zoomed == .Some(p0)
+    assert ly_focus_pane(mut ws, p1)
+    assert ws.tabs[0u64].zoomed is .None
+
+    // Splitting clears zoom.
+    assert ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed == .Some(p1)
+    let .Some(p3) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    assert ws.tabs[0u64].zoomed is .None
+    assert ly_active_pane(ws) == .Some(p3)
+
+    // Closing the zoomed pane clears zoom and promotes sibling's first leaf.
+    assert ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed == .Some(p3)
+    assert ly_close_pane(mut ws, p3)
+    assert ws.tabs[0u64].zoomed is .None
+    assert ly_active_pane(ws) == .Some(p1)
+
+    // Closing a non-zoomed pane keeps zoom while > 1 pane remains, then clears when 1 remains.
+    assert ly_focus_pane(mut ws, p0)
+    assert ly_toggle_zoom(mut ws)
+    assert ly_close_pane(mut ws, p2)
+    assert ws.tabs[0u64].zoomed == .Some(p0)
+    assert ly_pane_count(ws.tabs[0u64]) == 2u64
+    assert ly_close_pane(mut ws, p1)
+    assert ws.tabs[0u64].zoomed is .None
+    assert ly_pane_count(ws.tabs[0u64]) == 1u64
+
+    // Toggle zoom off explicitly with 2 panes.
+    let .Some(_) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    assert ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed is .Some(_)
+    assert ly_toggle_zoom(mut ws)
+    assert ws.tabs[0u64].zoomed is .None
+}
+
+test "ly_close_pane focuses first leaf of promoted subtree and arena stays compact over repeated cycles" {
+    let (ws, p0): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(p1) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(p2) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+    // Tree: Split(H, p0, Split(V, p1, p2)).
+    let order0: Vec<PaneId> = ly_tab_panes(ws.tabs[0u64])
+    assert order0.len() == 3u64 && order0[0u64] == p0 && order0[1u64] == p1 && order0[2u64] == p2
+
+    // Close p0 while focused -> promoted sibling is Split(V, p1, p2), focus moves to first leaf p1.
+    assert ly_focus_pane(mut ws, p0)
+    assert ly_close_pane(mut ws, p0)
+    assert ly_active_pane(ws) == .Some(p1)
+    assert lyt_is_compact_tree(ws.tabs[0u64])
+    let order1: Vec<PaneId> = ly_tab_panes(ws.tabs[0u64])
+    assert order1.len() == 2u64 && order1[0u64] == p1 && order1[1u64] == p2
+
+    // Close p2 while p1 is focused -> focus stays p1.
+    assert ly_close_pane(mut ws, p2)
+    assert ly_active_pane(ws) == .Some(p1)
+    assert ws.tabs[0u64].nodes.len() == 1u64
+    assert lyt_is_compact_tree(ws.tabs[0u64])
+
+    // Repeated split/close churn never leaves dead slots behind.
+    let iter: u64 = 0u64
+    while iter < 120u64 {
+        let .Some(a) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+        let .Some(b) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+        assert lyt_is_compact_tree(ws.tabs[0u64])
+        if (iter & 1u64) == 0u64 {
+            assert ly_close_pane(mut ws, a)
+            assert lyt_is_compact_tree(ws.tabs[0u64])
+            assert ly_close_pane(mut ws, b)
+        } else {
+            let cur_panes: Vec<PaneId> = ly_tab_panes(ws.tabs[0u64])
+            assert cur_panes.len() == 3u64
+            let oldest: PaneId = cur_panes[0u64]
+            assert ly_focus_pane(mut ws, oldest)
+            assert ly_close_pane(mut ws, oldest)
+            assert lyt_is_compact_tree(ws.tabs[0u64])
+            assert ly_close_pane(mut ws, b)
+        }
+        assert lyt_is_compact_tree(ws.tabs[0u64])
+        assert ly_pane_count(ws.tabs[0u64]) == 1u64
+        assert ws.tabs[0u64].nodes.len() == 1u64
+        assert ws.tabs[0u64].root == 0u64
+        iter += 1u64
+    }
+}
+
+test "ly_resize_split clamps finite ratios, ignores NaN/Inf/invalid indices, and ly_equalize resets active tab only" {
+    let (ws, _): (LyWorkspace, PaneId) = ly_workspace_new()
+    assert ly_equalize(mut ws)
+    let .Some(_) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let bounds: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 }
+    let t0_layout: LyLayoutResult = ly_compute_rects(ws, bounds, 0.0)
+    let root_split: SplitId = t0_layout.dividers[0u64].split
+    assert ly_split_raw(root_split) == 1u64
+    assert ly_resize_split(mut ws, root_split, 0.25)
+    assert lyt_find_split_ratio(ws.tabs[0u64], root_split) == .Some(0.25)
+
+    // Create tab 1 with two splits and exercise clamping + NaN/Inf.
+    let .Some(t1_left) = ly_new_tab(mut ws) else { assert false; return }
+    let .Some(_) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(_) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+    let layout: LyLayoutResult = ly_compute_rects(ws, bounds, 0.0)
+    assert layout.dividers.len() == 2u64
+    let d0: SplitId = layout.dividers[0u64].split
+    let d1: SplitId = layout.dividers[1u64].split
+
+    assert ly_resize_split(mut ws, d0, 0.001)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(LY_MIN_RATIO)
+    assert ly_resize_split(mut ws, d0, -5.0)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(LY_MIN_RATIO)
+    assert ly_resize_split(mut ws, d0, 0.999)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(LY_MAX_RATIO)
+    assert ly_resize_split(mut ws, d0, 42.0)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(LY_MAX_RATIO)
+    assert ly_resize_split(mut ws, d0, 0.35)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(0.35)
+
+    // NaN and Inf are ignored without changing ratio.
+    assert !ly_resize_split(mut ws, d0, std.f32.NAN)
+    assert !ly_resize_split(mut ws, d0, std.f32.INFINITY)
+    assert !ly_resize_split(mut ws, d0, std.f32.NEG_INFINITY)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d0) == .Some(0.35)
+
+    // Unknown and other-tab split IDs return false.
+    assert !ly_resize_split(mut ws, SplitId { raw: 999u64 }, 0.5)
+    assert !ly_resize_split(mut ws, root_split, 0.5)
+
+    assert ly_resize_split(mut ws, d1, 0.75)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d1) == .Some(0.75)
+
+    // Closing t1_left removes root split d0 and compacts d1 into slot 0; stale d0 must not resize d1.
+    assert ly_close_pane(mut ws, t1_left)
+    assert !ly_resize_split(mut ws, d0, 0.2)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d1) == .Some(0.75)
+
+    // Equalize resets only active tab (tab 1), leaving tab 0 at 0.25.
+    assert ly_equalize(mut ws)
+    assert lyt_find_split_ratio(ws.tabs[1u64], d1) == .Some(0.5)
+    assert lyt_find_split_ratio(ws.tabs[0u64], root_split) == .Some(0.25)
+}
+
+test "ly_compute_rects divider geometry, exact coverage, and degenerate bounds" {
+    let (ws, tl): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(tr) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(br) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+    assert ly_focus_pane(mut ws, tl)
+    let .Some(bl) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+
+    let bounds: ui.Rect = ui.Rect { x: 10.0, y: 20.0, w: 804.0, h: 604.0 }
+    let init_layout: LyLayoutResult = ly_compute_rects(ws, bounds, 4.0)
+    assert init_layout.dividers.len() == 3u64
+    // Pre-order: divider 0 is root (H), divider 1 is left (V), divider 2 is right (V).
+    assert ly_resize_split(mut ws, init_layout.dividers[1u64].split, 0.25)
+
+    let layout: LyLayoutResult = ly_compute_rects(ws, bounds, 4.0)
+    assert layout.panes.len() == 4u64
+    assert layout.dividers.len() == 3u64
+
+    let eps: f32 = 0.001f32
+    let .Some(r_tl) = lyt_find_pane_rect(layout, tl) else { assert false; return }
+    let .Some(r_bl) = lyt_find_pane_rect(layout, bl) else { assert false; return }
+    let .Some(r_tr) = lyt_find_pane_rect(layout, tr) else { assert false; return }
+    let .Some(r_br) = lyt_find_pane_rect(layout, br) else { assert false; return }
+    assert lyt_rect_approx(r_tl, ui.Rect { x: 10.0, y: 20.0, w: 400.0, h: 150.0 }, eps)
+    assert lyt_rect_approx(r_bl, ui.Rect { x: 10.0, y: 174.0, w: 400.0, h: 450.0 }, eps)
+    assert lyt_rect_approx(r_tr, ui.Rect { x: 414.0, y: 20.0, w: 400.0, h: 300.0 }, eps)
+    assert lyt_rect_approx(r_br, ui.Rect { x: 414.0, y: 324.0, w: 400.0, h: 300.0 }, eps)
+
+    let d_root: LyDivider = layout.dividers[0u64]
+    let d_left: LyDivider = layout.dividers[1u64]
+    let d_right: LyDivider = layout.dividers[2u64]
+    assert d_root.dir == SplitDir.Horizontal
+    assert lyt_rect_approx(d_root.rect, ui.Rect { x: 410.0, y: 20.0, w: 4.0, h: 604.0 }, eps)
+    assert lyt_approx(d_root.container_start, 10.0, eps) && lyt_approx(d_root.container_span, 804.0, eps)
+    assert d_left.dir == SplitDir.Vertical
+    assert lyt_rect_approx(d_left.rect, ui.Rect { x: 10.0, y: 170.0, w: 400.0, h: 4.0 }, eps)
+    assert lyt_approx(d_left.container_start, 20.0, eps) && lyt_approx(d_left.container_span, 604.0, eps)
+    assert d_right.dir == SplitDir.Vertical
+    assert lyt_rect_approx(d_right.rect, ui.Rect { x: 414.0, y: 320.0, w: 400.0, h: 4.0 }, eps)
+    assert lyt_approx(d_right.container_start, 20.0, eps) && lyt_approx(d_right.container_span, 604.0, eps)
+
+    // Panes + dividers tile the entire bounding rectangle exactly.
+    let area: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        area += layout.panes[i].rect.w * layout.panes[i].rect.h
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < layout.dividers.len() {
+        area += layout.dividers[j].rect.w * layout.dividers[j].rect.h
+        j += 1u64
+    }
+    assert lyt_approx(area, bounds.w * bounds.h, 0.5f32)
+
+    // Oversized divider, negative/zero/NaN bounds and negative divider never yield negative sizes.
+    let tiny: LyLayoutResult = ly_compute_rects(ws, ui.Rect { x: 0.0, y: 0.0, w: 2.0, h: 3.0 }, 20.0)
+    assert tiny.panes.len() == 4u64
+    let k: u64 = 0u64
+    while k < tiny.panes.len() {
+        let r: ui.Rect = tiny.panes[k].rect
+        assert std.f32.is_finite(r.w) && std.f32.is_finite(r.h) && r.w >= 0.0f32 && r.h >= 0.0f32
+        k += 1u64
+    }
+    let bad: LyLayoutResult = ly_compute_rects(
+        ws,
+        ui.Rect { x: std.f32.NAN, y: std.f32.INFINITY, w: -50.0, h: std.f32.NAN },
+        -3.0,
+    )
+    assert bad.panes.len() == 4u64
+    let m: u64 = 0u64
+    while m < bad.panes.len() {
+        let r: ui.Rect = bad.panes[m].rect
+        assert r.x == 0.0f32 && r.y == 0.0f32 && r.w == 0.0f32 && r.h == 0.0f32
+        m += 1u64
+    }
+}
+
+test "ly_focus_dir navigates 2x2 grid, blocks at outer edges, and prefers overlapping perpendicular span" {
+    let (ws, tl): (LyWorkspace, PaneId) = ly_workspace_new()
+    let bounds: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }
+
+    // Single pane returns false in every direction.
+    assert !ly_focus_dir(mut ws, NavDir.Left, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Right, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Up, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Down, bounds)
+
+    // Build 2x2: [tl | tr] over [bl | br].
+    let .Some(tr) = ly_split(mut ws, SplitDir.Horizontal) else { assert false; return }
+    let .Some(br) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+    assert ly_focus_pane(mut ws, tl)
+    let .Some(bl) = ly_split(mut ws, SplitDir.Vertical) else { assert false; return }
+
+    // Walk clockwise around the 2x2 and check outer-edge refusals.
+    assert ly_focus_pane(mut ws, tl)
+    assert !ly_focus_dir(mut ws, NavDir.Left, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Up, bounds)
+    assert ly_focus_dir(mut ws, NavDir.Right, bounds) && ly_active_pane(ws) == .Some(tr)
+    assert !ly_focus_dir(mut ws, NavDir.Right, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Up, bounds)
+    assert ly_focus_dir(mut ws, NavDir.Down, bounds) && ly_active_pane(ws) == .Some(br)
+    assert !ly_focus_dir(mut ws, NavDir.Right, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Down, bounds)
+    assert ly_focus_dir(mut ws, NavDir.Left, bounds) && ly_active_pane(ws) == .Some(bl)
+    assert !ly_focus_dir(mut ws, NavDir.Left, bounds)
+    assert !ly_focus_dir(mut ws, NavDir.Down, bounds)
+    assert ly_focus_dir(mut ws, NavDir.Up, bounds) && ly_active_pane(ws) == .Some(tl)
+
+    // Degenerate zero-area and f32-overflowing bounds cannot move focus; large finite offsets still work.
+    assert !ly_focus_dir(mut ws, NavDir.Right, ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    assert !ly_focus_dir(mut ws, NavDir.Right, ui.Rect { x: 0.0, y: 0.0, w: 800.0, h: 0.0 })
+    assert !ly_focus_dir(mut ws, NavDir.Right, ui.Rect { x: 2.0e38, y: 0.0, w: 3.0e38, h: 600.0 })
+    assert ly_focus_dir(mut ws, NavDir.Right, ui.Rect { x: 1.0e20, y: 0.0, w: 800.0, h: 600.0 })
+    assert ly_active_pane(ws) == .Some(tr)
+
+    // Left pane tall (0..600), right side split 0.25/0.75 (top 0..150, bottom 150..600):
+    // moving Right from left prefers bottom because it has much larger perpendicular overlap (450 vs 150).
+    let (ws2, left): (LyWorkspace, PaneId) = ly_workspace_new()
+    let .Some(_) = ly_split(mut ws2, SplitDir.Horizontal) else { assert false; return }
+    let .Some(r_bot) = ly_split(mut ws2, SplitDir.Vertical) else { assert false; return }
+    let l2: LyLayoutResult = ly_compute_rects(ws2, bounds, 0.0)
+    assert l2.dividers.len() == 2u64
+    assert ly_resize_split(mut ws2, l2.dividers[1u64].split, 0.25)
+    assert ly_focus_pane(mut ws2, left)
+    assert ly_focus_dir(mut ws2, NavDir.Right, bounds)
+    assert ly_active_pane(ws2) == .Some(r_bot)
+}

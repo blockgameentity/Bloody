@@ -1,0 +1,675 @@
+/// Regression tests for `blood profile --prove` propagating `QueryFault` from `closed` and
+/// `selected_link`, plus unit-body decode faults, instead of swallowing them as "no checked
+/// function body".
+namespace blood.drive;
+
+@derive(Copy, Eq)
+priv enum PpfAction {
+    Pass
+    IoFail
+    SwapHead
+}
+
+priv struct PpfState {
+    target_head: str = ""
+    opens: u64 = 0u64
+    trip_at: u64 = 0u64
+    action: PpfAction = PpfAction.Pass
+    alt_head: str = ""
+}
+
+priv shareable service PpfGate {
+    fn arm(target_head: str, trip_at: u64, action: PpfAction, alt_head: str);
+    fn on_head_open(path: str) -> PpfAction;
+    fn alt_head() -> str;
+    fn opens() -> u64;
+}
+
+priv layer PpfStore(): PpfGate {
+    let state: std.sync.Shared<std.sync.Mutex<PpfState>> =
+        std.sync.Shared.new_mutex<PpfState>(PpfState {})
+
+    fn arm(target_head: str, trip_at: u64, action: PpfAction, alt_head: str) {
+        std.sync.Shared.with_mutex<PpfState, ()>(state, |mut s: PpfState| {
+            s.target_head = target_head.clone()
+            s.opens = 0u64
+            s.trip_at = trip_at
+            s.action = action
+            s.alt_head = alt_head.clone()
+        })
+    }
+
+    fn on_head_open(path: str) -> PpfAction {
+        std.sync.Shared.with_mutex<PpfState, PpfAction>(state, |mut s: PpfState| -> PpfAction {
+            if path != s.target_head {
+                PpfAction.Pass
+            } else {
+                s.opens += 1u64
+                if s.trip_at != 0u64 && s.opens == s.trip_at { s.action } else { PpfAction.Pass }
+            }
+        })
+    }
+
+    fn alt_head() -> str {
+        let out: str = ""
+        std.sync.Shared.with_mutex<PpfState, ()>(state, |mut s: PpfState| {
+            out = s.alt_head.clone()
+        })
+        out
+    }
+
+    fn opens() -> u64 {
+        std.sync.Shared.with_mutex<PpfState, u64>(state, |mut s: PpfState| -> u64 {
+            s.opens
+        })
+    }
+}
+
+/// Forwarding `Fs` that counts read opens of the store `HEAD` anchor and injects a one-shot
+/// `IoError` or superseded `HEAD` redirect on a configured open index.
+priv layer PpfFaultFs: std.sys.Fs needs { std.sys.Fs, PpfGate } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is std.sys.OpenHow.Read | std.sys.OpenHow.ReadNonBlockNoFollow {
+            match PpfGate.on_head_open(path.clone()) {
+                PpfAction.Pass => ()
+                PpfAction.IoFail => fail std.sys.io(std.sys.IoKind.Denied, path)
+                PpfAction.SwapHead => return std.sys.Fs.open(PpfGate.alt_head(), how)?
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv fn ppf_run(
+    root: str,
+    db: str,
+    entry: str,
+    fmt: blood.diag.RenderFormat,
+    id: blood.emit.BinaryIdentity,
+    head_path: str,
+    trip_at: u64,
+    action: PpfAction,
+    alt_head: str,
+) -> (blood.diag.Rendered, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    provide { PpfStore } {
+        PpfGate.arm(head_path, trip_at, action, alt_head)
+        let req = ProfileRequest { entry: entry.clone(), mode: ProfileMode.Prove {} }
+        let inv = CliInvocation { format: fmt, read_only_store: true, ..b2b_inv(db, Command.Profile { req }) }
+        let out = provide { PpfFaultFs } { b2b_profile(root, inv, id) }
+        (out, PpfGate.opens())
+    }
+}
+
+test "profile --prove propagates QueryFault from closed and selected_link instead of counting cold" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "ppf-qfault")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn mul(a: u64, b: u64) -> u64 { a * b }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 91 }, "")?
+        assert b2b_check(root, db, id.clone()).code == 0u8
+
+        // Build a second accepted store with a distinct owner fence to simulate a concurrent
+        // writer advancing HEAD without mutating `db` on disk.
+        let root2 = "$dir/app2"
+        let db2 = "$dir/db2"
+        b2b_put(root2, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root2, "lib.blood", "namespace app;\npub fn other(a: u64) -> u64 { a + 1 }\n")
+        assert b2b_check(root2, db2, id.clone()).code == 0u8
+        let head_path = "${k2_store_dir(db)}/HEAD"
+        let alt_head = "${k2_store_dir(db2)}/HEAD"
+
+        let (base_one, opens_one) = ppf_run(root, db, "app.add", blood.diag.RenderFormat.Compact, id.clone(), head_path, 0u64, PpfAction.Pass, alt_head)
+        assert base_one.code == 0u8
+        let (base_two, opens_two) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Compact, id.clone(), head_path, 0u64, PpfAction.Pass, alt_head)
+        assert base_two.code == 0u8
+        assert base_two.text.contains("def app.add") && base_two.text.contains("def app.mul")
+        // Each selected root performs four live_fence HEAD reads: closed (enter, exit) then
+        // selected_link (enter, exit).
+        assert opens_one >= 4u64
+        assert opens_two == opens_one + 4u64
+
+        // Fault `closed` on the second root after the first root already proved/checked sites:
+        // must exit 2 with QueryFault and stop before calling `selected_link`.
+        let closed_trip = opens_two - 3u64
+        let (cf_txt, cf_opens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Compact, id.clone(), head_path, closed_trip, PpfAction.SwapHead, alt_head)
+        assert cf_txt.code == 2u8
+        assert cf_txt.text.contains("superseded")
+        assert !cf_txt.text.contains("no checked function body")
+        assert cf_opens == closed_trip
+
+        let (cf_json, cf_jopens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Json, id.clone(), head_path, closed_trip, PpfAction.SwapHead, alt_head)
+        assert cf_json.code == 2u8
+        assert !cf_json.text.contains("no checked function body")
+        assert cf_json.text.contains("superseded")
+        assert cf_jopens == closed_trip
+        let cf_doc = std.json.decode<std.json.Value>(cf_json.text.trim())?
+        assert b2b_json_get(cf_doc, "ok") is std.json.Value.Bool { value: false }
+        assert cf_json.text.contains("host_refused")
+
+        // Fault `selected_link` on the second root after `closed` succeeded: must exit 2 with
+        // QueryFault (both Superseded and I/O with path and errno), never exit 0 as cold.
+        let link_trip = opens_two - 1u64
+        let (lf_txt, lf_opens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Compact, id.clone(), head_path, link_trip, PpfAction.SwapHead, alt_head)
+        assert lf_txt.code == 2u8
+        assert lf_txt.text.contains("superseded")
+        assert !lf_txt.text.contains("no checked function body")
+        assert lf_opens == link_trip
+
+        let want_io = "I/O fault: $head_path: Permission denied (EACCES, errno ${std.os.EACCES})"
+        let (lf_io, lf_io_opens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Json, id.clone(), head_path, link_trip, PpfAction.IoFail, alt_head)
+        assert lf_io.code == 2u8
+        let lf_io_doc = std.json.decode<V2HostRefusal>(lf_io.text.trim())?
+        assert !lf_io_doc.ok
+        assert lf_io_doc.message == want_io
+        assert !lf_io.text.contains("no checked function body")
+        assert lf_io_opens == link_trip
+
+        // Fault `closed` on a single-root target where zero sites were proved: must exit 2,
+        // not exit 1 with "have no checked function body to prove".
+        let one_trip = opens_one - 3u64
+        let (of_txt, of_opens) = ppf_run(root, db, "app.add", blood.diag.RenderFormat.Compact, id, head_path, one_trip, PpfAction.IoFail, alt_head)
+        assert of_txt.code == 2u8
+        assert of_txt.text.contains(want_io)
+        assert !of_txt.text.contains("no checked function body")
+        assert of_opens == one_trip
+    }
+}
+
+test "profile --prove still reports genuine cold definitions with no checked function body" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "ppf-cold")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "cold.blood", "namespace app;\npub fn add(a: u64, b: u64) -> u64 { a + b }\npub const ANSWER: u64 = 42\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 92 }, "")?
+        assert b2b_check(root, db, id.clone()).code == 0u8
+
+        let only_const = b2b_profile(root, b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "app.ANSWER", mode: ProfileMode.Prove {} } }), id.clone())
+        assert only_const.code == 1u8
+        assert only_const.text.contains("no checked function body")
+
+        let only_const_json = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "app.ANSWER", mode: ProfileMode.Prove {} } }) }, id.clone())
+        assert only_const_json.code == 1u8
+        let cdoc = std.json.decode<std.json.Value>(only_const_json.text.trim())?
+        assert b2b_json_get(cdoc, "ok") is std.json.Value.Bool { value: false }
+        assert only_const_json.text.contains("\"cold\": 1") || only_const_json.text.contains("\"cold\":1")
+
+        let mixed = b2b_profile(root, b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "cold.blood", mode: ProfileMode.Prove {} } }), id)
+        assert mixed.code == 0u8
+        assert mixed.text.contains("def app.add")
+        assert mixed.text.contains("no checked function body for 1 of 2 definitions")
+        assert !mixed.text.contains("skipped")
+    }
+}
+
+test "profile --prove skips non-closed functions and emits per-site JSON" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "ppf-skip")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "mixed.blood", "namespace app;\npub service Marker {}\npub service Counter default ZeroCounter { fn get() -> u64 }\npub layer ZeroCounter: Counter { fn get() -> u64 { 0u64 } }\npub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn id<T>(move x: T) -> T { x }\npub fn uses_svc(a: u64) -> u64 needs { Counter } { a + Counter.get() }\npub fn uses_marker(a: u64) -> u64 needs { Marker } { a + 1u64 }\npub fn main() -> u64 needs { Counter } { Counter.get() + 1u64 }\n")
+        b2b_put(root, "only_open.blood", "namespace app;\npub fn only_gen<T>(move x: T) -> T { x }\npub const K: u64 = 1u64\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 93 }, "")?
+        let chk = b2b_check(root, db, id)
+        if chk.code != 0u8 { assert chk.text == "" }
+
+        let txt = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "mixed.blood", mode: ProfileMode.Prove {} } }) }, id)
+        if txt.code != 0u8 { assert txt.text == "" }
+        assert txt.text.contains("def app.add") && txt.text.contains("def app.uses_marker") && txt.text.contains("def app.main")
+        assert !txt.text.contains("def app.id") && !txt.text.contains("def app.uses_svc")
+        assert txt.text.contains("skipped 2 non-closed functions")
+
+        let jout = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "mixed.blood", mode: ProfileMode.Prove {} } }) }, id)
+        if jout.code != 0u8 { assert jout.text == "" }
+        let rep = std.json.decode<ProveReport>(jout.text.trim())?
+        assert rep.ok && rep.skipped_fns == 2u64 && rep.cold == 3u64 && rep.defs.len() == 3u64
+        let saw_add = false
+        for d in rep.defs {
+            assert d.name != "app.id" && d.name != "app.uses_svc"
+            if d.name == "app.add" {
+                saw_add = true
+                assert d.sites.len() == 1u64
+                assert d.sites[0].what == "int_add" && !d.sites[0].proved && d.sites[0].located && d.sites[0].line > 0u64 && d.sites[0].file == "mixed.blood" && !d.sites[0].looped
+            }
+        }
+        assert saw_add
+
+        let open_txt = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "only_open.blood", mode: ProfileMode.Prove {} } }) }, id)
+        if open_txt.code != 0u8 { assert open_txt.text == "" }
+        assert open_txt.text.contains("0 proved, 0 checked") && open_txt.text.contains("skipped 1 non-closed function")
+
+        let open_json = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "only_open.blood", mode: ProfileMode.Prove {} } }) }, id)
+        if open_json.code != 0u8 { assert open_json.text == "" }
+        let orep = std.json.decode<ProveReport>(open_json.text.trim())?
+        assert orep.ok && orep.skipped_fns == 1u64 && orep.cold == 1u64 && orep.proved == 0u64 && orep.checked == 0u64 && orep.defs.len() == 0u64
+
+        let one_gen = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: ProfileRequest { entry: "app.id", mode: ProfileMode.Prove {} } }) }, id)
+        if one_gen.code != 0u8 { assert one_gen.text == "" }
+        let grep = std.json.decode<ProveReport>(one_gen.text.trim())?
+        assert grep.ok && grep.skipped_fns == 1u64 && grep.cold == 0u64 && grep.defs.len() == 0u64
+
+        let sroot = "$dir/stdws"
+        let sdb = "$dir/sdb"
+        b2b_put(sroot, "workspace.blood", "Workspace { members: [\"std\"] }\n")
+        b2b_put(sroot, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(sroot, "std/intr.blood", "namespace std;\npub fn raw_byte(s: str, i: u64) -> u8 = @intrinsic(\"str_byte\")\npub fn bump(a: u64) -> u64 { a + 1u64 }\n")
+        let schk = b2b_check(sroot, sdb, id)
+        if schk.code != 0u8 { assert schk.text == "" }
+        let sj = b2b_profile(sroot, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(sdb, Command.Profile { req: ProfileRequest { entry: "std/intr.blood", mode: ProfileMode.Prove {} } }) }, id)
+        if sj.code != 0u8 { assert sj.text == "" }
+        let srep = std.json.decode<ProveReport>(sj.text.trim())?
+        assert srep.ok && srep.skipped_fns == 1u64 && srep.cold == 0u64 && srep.defs.len() == 1u64 && srep.defs[0].name == "std.bump"
+    }
+}
+
+test "profile --prove batches files, directories, and packages, deduplicates, and fails closed on missing target or profdata" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "ppf-batch")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"pkg_a\", \"pkg_b\"] }\n")
+        b2b_put(root, "pkg_a/package.blood", "Package { name: \"alpha\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_a/src/a.blood", "namespace alpha;\npub fn fa(x: u64) -> u64 { x + 1u64 }\n")
+        b2b_put(root, "pkg_a/src/b.blood", "namespace alpha;\npub fn fb(x: u64) -> u64 { x + 2u64 }\n")
+        b2b_put(root, "pkg_b/package.blood", "Package { name: \"beta\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_b/c.blood", "namespace beta;\npub fn fc(x: u64) -> u64 { x + 3u64 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 94 }, "")?
+        assert b2b_check(root, db, id.clone()).code == 0u8
+
+        // Multi-file + duplicate target deduplicates cleanly.
+        let dup_req = ProfileRequest { entry: "pkg_a/src/a.blood", mode: ProfileMode.Prove { targets: ["pkg_a/src/a.blood", "pkg_a/src/a.blood", "pkg_a/src/b.blood"] } }
+        let dup_out = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: dup_req }) }, id.clone())
+        if dup_out.code != 0u8 { assert dup_out.text == "" }
+        let dup_rep = std.json.decode<ProveReport>(dup_out.text.trim())?
+        assert dup_rep.ok && dup_rep.schema_version == 1u64 && dup_rep.defs.len() == 2u64
+
+        // Directory prefix (with and without trailing slash) + package name in one call.
+        let mix_req = ProfileRequest { entry: "pkg_a/src", mode: ProfileMode.Prove { targets: ["pkg_a/src", "beta"] } }
+        let mix_out = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: mix_req }) }, id.clone())
+        if mix_out.code != 0u8 { assert mix_out.text == "" }
+        let mix_rep = std.json.decode<ProveReport>(mix_out.text.trim())?
+        assert mix_rep.ok && mix_rep.defs.len() == 3u64 && mix_rep.checked == 3u64
+
+        // Trailing slash directory works identically.
+        let slash_req = ProfileRequest { entry: "pkg_a/src/", mode: ProfileMode.Prove { targets: ["pkg_a/src/"] } }
+        let slash_out = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: slash_req }) }, id.clone())
+        assert slash_out.code == 0u8
+        assert (std.json.decode<ProveReport>(slash_out.text.trim())?).defs.len() == 2u64
+
+        // Missing target in a multi-target batch fails closed naming the missing target.
+        let miss_req = ProfileRequest { entry: "pkg_a/src/a.blood", mode: ProfileMode.Prove { targets: ["pkg_a/src/a.blood", "pkg_a/nope.blood"] } }
+        let miss_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: miss_req }) }, id.clone())
+        assert miss_out.code == 1u8 && miss_out.text.contains("pkg_a/nope.blood") && !miss_out.text.contains("def alpha.fa")
+
+        // Missing --profdata fails closed without printing unweighted results.
+        let no_pd_path = "$dir/missing.profdata"
+        let no_pd_req = ProfileRequest { entry: "pkg_a/src/a.blood", mode: ProfileMode.Prove { targets: ["pkg_a/src/a.blood"], profdata: Option.Some(no_pd_path) } }
+        let no_pd_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: no_pd_req }) }, id.clone())
+        assert no_pd_out.code != 0u8 && no_pd_out.text.contains("not found") && !no_pd_out.text.contains("def alpha.fa")
+
+        // End-to-end --prove --profdata with mock llvm-profdata ranks hot functions and fails closed on show error.
+        if std.os.target_os() != 2u8 {
+            let bin_dir = "$dir/bin"
+            std.sys.Fs.make_dir_all(bin_dir)?
+            let script_path = "$bin_dir/llvm-profdata"
+            let fail_flag = "$dir/fail-show"
+            let script = "#!/bin/sh\nif [ -f \"$fail_flag\" ]; then\n  echo 'error: truncated profile data' >&2\n  exit 1\nfi\necho 'Instrumentation level: Front-end'\necho 'Total functions: 2'\necho 'Maximum function count: 500'\necho 'Maximum internal block count: 500'\necho 'Top 1000000 functions with the largest internal block counts: '\necho '  blood$$beta.fc$$aaaaaaaaaaaaaaaa, max count = 500'\necho '  blood$$alpha.fa$$bbbbbbbbbbbbbbbb, max count = 20'\n"
+            profdata_t_write_exec(script_path, script)?
+            let pd_file = "$dir/app.profdata"
+            blood.drive_core.write_rsp(pd_file, "fake")?
+            let old_llvm = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_BIN") } ?? ""
+            defer {
+                blood.drive_core.host_setenv("BLOOD_LLVM_BIN", old_llvm)
+            }
+            blood.drive_core.host_setenv("BLOOD_LLVM_BIN", bin_dir)
+
+            let rank_req = ProfileRequest { entry: "pkg_a/src", mode: ProfileMode.Prove { targets: ["pkg_a/src", "beta"], profdata: Option.Some(pd_file.clone()) }, limit: 2u64, limit_explicit: true }
+            let rank_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: rank_req }) }, id.clone())
+            if rank_out.code != 0u8 { assert rank_out.text == "" }
+            assert rank_out.text.contains("matched 2/3 checked functions")
+            assert rank_out.text.contains("hot=500  beta.fc")
+            assert rank_out.text.contains("hot=20  alpha.fa")
+            assert rank_out.text.contains("+1 more checked sites")
+            let p_fc = (try std.text.find(rank_out.text, "beta.fc")).ok() ?? 999999u64
+            let p_fa = (try std.text.find(rank_out.text, "alpha.fa")).ok() ?? 999999u64
+            assert p_fc < p_fa
+
+            blood.drive_core.write_rsp(fail_flag, "1")?
+            let bad_pd_req = ProfileRequest { entry: "pkg_a/src/a.blood", mode: ProfileMode.Prove { targets: ["pkg_a/src/a.blood"], profdata: Option.Some(pd_file) } }
+            let bad_pd_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: bad_pd_req }) }, id)
+            assert bad_pd_out.code != 0u8 && bad_pd_out.text.contains("truncated profile data") && !bad_pd_out.text.contains("0 proved")
+        }
+    }
+}
+
+priv fn ppf_sym_hex(root: str, db: str, entry: str, id: blood.emit.BinaryIdentity) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let req = ProfileRequest { entry: entry.clone(), mode: ProfileMode.Prove {} }
+    let inv = CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req }) }
+    let read = match qv2_b2b_prepare_at(inv, root, mut lib, id, inv.cmd, Qv2Roots.Named([entry.clone()]), Option<Qv2Injection>.None, [], mut prof)? {
+        .Ok(v) => v
+        .Err(_) => return ""
+    }
+    defer read.cs.close()
+    if !read.cs.is_clean() || read.roots.len() != 1u64 { return "" }
+    let r = read.roots[0u64].clone()
+    let .Ok(prog) = (try read.cs.closed(r.product)) else { return "" }
+    let .Ok(link) = (try read.cs.selected_link(r.product)) else { return "" }
+    let unit_names = prof_k2_unit_names(link)
+    for cu in prog.units {
+        let blood.link.UnitId.Symbol { sym } = cu.id else { continue }
+        if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { continue }
+        let .Some(dn) = unit_names.get_view(cu.id) else { continue }
+        if blood.declared_join(dn.ns, dn.label) == entry {
+            return compiler.symbol_hex(sym, compiler.INTERNAL_HEX_DIGITS)
+        }
+    }
+    ""
+}
+
+test "profile --prove --profdata matches IR PGO semicolon prefix via sym_labels and rejects malformed exit-0 output" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "ppf-pgo-r2")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"pkg_a\", \"pkg_b\"] }\n")
+        b2b_put(root, "pkg_a/package.blood", "Package { name: \"alpha\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_a/src/a.blood", "namespace alpha;\npub fn fa(x: u64) -> u64 { x + 1u64 }\n")
+        b2b_put(root, "pkg_a/src/b.blood", "namespace alpha;\npub fn fb(x: u64) -> u64 { x + 2u64 }\n")
+        b2b_put(root, "pkg_b/package.blood", "Package { name: \"beta\", version: \"0.1.0\" }\n")
+        b2b_put(root, "pkg_b/c.blood", "namespace beta;\npub fn fc(x: u64) -> u64 { x + 3u64 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 95 }, "")?
+        assert b2b_check(root, db, id.clone()).code == 0u8
+
+        let fa_hex = ppf_sym_hex(root, db, "alpha.fa", id.clone())?
+        let fb_hex = ppf_sym_hex(root, db, "alpha.fb", id.clone())?
+        assert fa_hex.len() == 32u64 && fb_hex.len() == 32u64
+
+        let bin_dir = "$dir/bin"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let out_file = "$dir/show.out"
+        let script_path = "$bin_dir/llvm-profdata"
+        profdata_t_write_exec(script_path, "#!/bin/sh\ncat \"$out_file\"\n")?
+        let pd_file = "$dir/app.profdata"
+        blood.drive_core.write_rsp(pd_file, "fake")?
+        let old_llvm = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_BIN") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_LLVM_BIN", old_llvm)
+        }
+        blood.drive_core.host_setenv("BLOOD_LLVM_BIN", bin_dir)
+
+        let req = ProfileRequest { entry: "pkg_a/src", mode: ProfileMode.Prove { targets: ["pkg_a/src", "beta"], profdata: Option.Some(pd_file.clone()) } }
+
+        // 1. IR PGO `shard0.ll;` and `dir:1/shard0.ll;` prefixes match via `sym_labels` (scoped count 900 wins over unscoped decoy 1, rather than summing to 901 or falling to unmatched).
+        let ir_out = "Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0\nTotal functions: 4\nMaximum function count: 900\nMaximum internal block count: 900\nTotal number of blocks: 8\nTotal count: 1176\nTop 1000000 functions with the largest internal block counts: \n  shard0.ll;blood$$alpha.fa$$${fa_hex}, max count = 900\n  blood$$beta.fc$$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, max count = 200\n  dir:1/shard0.ll;blood$$alpha.fb$$${fb_hex}, max count = 75\n  blood$$alpha.fa$$00000000000000000000000000000000, max count = 1\n"
+        blood.drive_core.write_rsp(out_file, ir_out)?
+        let ranked = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id.clone())
+        assert ranked.code == 0u8
+        assert ranked.text.contains("matched 3/3 checked functions")
+        assert ranked.text.contains("hot=900  alpha.fa") && !ranked.text.contains("hot=901")
+        assert ranked.text.contains("hot=200  beta.fc")
+        assert ranked.text.contains("hot=75  alpha.fb")
+        assert !ranked.text.contains("hot=unmatched (0)")
+        let p_fa = (try std.text.find(ranked.text, "alpha.fa")).ok() ?? 999999u64
+        let p_fc = (try std.text.find(ranked.text, "beta.fc")).ok() ?? 999999u64
+        let p_fb = (try std.text.find(ranked.text, "alpha.fb")).ok() ?? 999999u64
+        assert p_fa < p_fc && p_fc < p_fb
+
+        // 2. Exit-0 garbage stdout is refused (both text and JSON, and standalone --profdata) with no unweighted report.
+        blood.drive_core.write_rsp(out_file, "not a profdata report\n")?
+        let gar_txt = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id.clone())
+        assert gar_txt.code != 0u8 && gar_txt.text.contains("malformed profdata") && gar_txt.text.contains(pd_file)
+        assert !gar_txt.text.contains("0 proved") && !gar_txt.text.contains("CHECKED")
+        let gar_json = b2b_profile(root, CliInvocation { format: blood.diag.RenderFormat.Json, read_only_store: true, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id.clone())
+        assert gar_json.code != 0u8 && gar_json.text.contains("profdata_malformed") && gar_json.text.contains(pd_file)
+        let gar_doc = std.json.decode<std.json.Value>(gar_json.text.trim())?
+        assert b2b_json_get(gar_doc, "ok") is std.json.Value.Bool { value: false }
+        let gar_standalone = profile_profdata_standalone(ProfileRequest { entry: "", mode: ProfileMode.Profdata { path: pd_file.clone() } }, "1234abcd", blood.diag.RenderFormat.Tty)
+        assert gar_standalone.code != 0u8 && gar_standalone.text.contains("malformed profdata") && gar_standalone.text.contains(pd_file)
+
+        // 3. Exit-0 nonzero header with only invalid Top rows is refused.
+        let bad_rows = "Instrumentation level: IR\nTotal functions: 2\nMaximum function count: 10\nMaximum internal block count: 10\nTop 10 functions with the largest internal block counts: \n  bad_row_without_max_count\n  , max count = 5\n"
+        blood.drive_core.write_rsp(out_file, bad_rows)?
+        let br_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id.clone())
+        assert br_out.code != 0u8 && br_out.text.contains("malformed profdata") && br_out.text.contains(pd_file)
+        assert !br_out.text.contains("0 proved") && !br_out.text.contains("CHECKED")
+
+        // 4. Exit-0 valid empty profile (`Total functions: 0`) succeeds cleanly with all sites unmatched.
+        let empty_out = "Instrumentation level: Front-end\nTotal functions: 0\nMaximum function count: 0\nMaximum internal block count: 0\nTotal number of blocks: 0\nTotal count: 0\nTop 10 functions with the largest internal block counts: \n"
+        blood.drive_core.write_rsp(out_file, empty_out)?
+        let em_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req: req.clone() }) }, id.clone())
+        assert em_out.code == 0u8 && em_out.text.contains("matched 0/3 checked functions") && em_out.text.contains("hot=unmatched (0)")
+
+        // 5. Exit-0 valid non-empty profile whose symbols do not match the target succeeds cleanly with all sites unmatched.
+        let miss_out = "Instrumentation level: IR\nTotal functions: 1\nMaximum function count: 50\nMaximum internal block count: 50\nTop 10 functions with the largest internal block counts: \n  blood$$other.unrelated$$0123456789abcdef0123456789abcdef, max count = 50\n"
+        blood.drive_core.write_rsp(out_file, miss_out)?
+        let ms_out = b2b_profile(root, CliInvocation { read_only_store: true, ..b2b_inv(db, Command.Profile { req }) }, id)
+        assert ms_out.code == 0u8 && ms_out.text.contains("matched 0/3 checked functions") && ms_out.text.contains("hot=unmatched (0)")
+    }
+}
+
+test "prof_k2_attach_std_proofs attaches proofs only after Roots scope for catalog or staged edit" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved_env = bp_save_env(["BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "ppf-attach-std")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let cache_home = "$dir/xdg-cache"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
+
+        assert qv2_std_seed(dir, "x + 1")? == 0u8
+        let disk = blood.drive_core.system_disk()
+        let image = blood.zero_hash()
+        qv2_std_seal(mut disk, dir, image)?
+        let lib = query_std(mut disk, "$dir/sysroot", image)?
+
+        let base = evidence_request()
+        base.cache_dir = "$dir/queries"
+        base.upstream = .Some(lib.key)
+        base.durable = ["std"]
+        base.copy_answers = false
+        base.scope = .Roots([])
+        base.parameters.insert(
+            blood.query.pkg_meta_key("std"),
+            blood_core.packed(blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: false }),
+        )
+        base.parameters.insert(
+            blood.query.close_target_key(),
+            blood_core.packed(blood.query.CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }),
+        )
+        std.sys.Fs.make_dir_all("$dir/queries")?
+
+        let plain = ImportSites {}
+        let catalog = ImportSites { library: StdOverlay { catalog: .Some(StdSummary { runtime: [], sources: blood_core.ContentDigest.zero() }) } }
+
+        // The premature call under `Workspace` scope was a silent no-op even when the catalog
+        // or staged-edit gate wanted proofs; scope must be finalized to `.Roots(_)` first.
+        let workspace = base.clone()
+        workspace.scope = .Workspace([])
+        prof_k2_attach_std_proofs(disk, lib, catalog, true, mut workspace)
+        assert workspace.proofs is .None
+
+        // `.Roots(_)` with neither a catalog nor a staged edit declines proofs.
+        let no_catalog = base.clone()
+        prof_k2_attach_std_proofs(disk, lib, plain, false, mut no_catalog)
+        assert no_catalog.proofs is .None
+
+        // `.Roots(_)` with a mounted catalog attaches (and certifies on first use) proofs.
+        let with_catalog = base.clone()
+        prof_k2_attach_std_proofs(disk, lib, catalog, false, mut with_catalog)
+        assert with_catalog.proofs is .Some(_)
+
+        // `.Roots(_)` with a mounted upstream and a staged edit attaches proofs even when the
+        // catalog is absent (the gen-1 `checkout_edit` / `staged-catalog` path).
+        let staged = base.clone()
+        prof_k2_attach_std_proofs(disk, lib, plain, true, mut staged)
+        assert staged.proofs is .Some(_)
+
+        // A staged edit without a mounted upstream cannot attach proofs.
+        let no_upstream = move base
+        no_upstream.upstream = Option<blood_core.ContentDigest>.None
+        prof_k2_attach_std_proofs(disk, lib, plain, true, mut no_upstream)
+        assert no_upstream.proofs is .None
+    }
+}
+
+test "profile --prove reuses std proofs once on a staged-catalog head" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved_env = bp_save_env([
+            "BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "BLOOD_QUERY_V2_COLD", "BLOOD_RT_NOCACHE",
+            "BLOOD_NO_VERDICT_CACHE", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_PROFILE",
+            "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        bp_unsetenv("BLOOD_RT_NOCACHE")
+        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "ppf-std-proofs-once")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let cache_home = "${dir}/xdg-cache"
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", cache_home)
+        blood.drive_core.host_setenv("LOCALAPPDATA", cache_home)
+
+        let std_src = "namespace std;\npub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n"
+        assert staged_std_source("profile prove std seed", dir, std_src) == 0u8
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 96 }, "")?
+
+        let ws = "${dir}/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn add(x: u64) -> u64 { std.std_helper(x) }\n")
+
+        let db = "${dir}/db"
+        let cache = k2_cache_dir(db)
+        let lib_load = staged_open_std("profile prove load std", mut disk, dir, id)
+        let p_load = qv2_test_profile()
+        let inv_load = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: Command.Load { dir: ws.clone(), mode: .StageOnly } }
+        let r_load = staged_qv2_run("profile prove load stage-only", inv_load, ws, mut lib_load, id, mut p_load)
+        assert r_load.code == 0u8
+        assert std.sys.Fs.exists(staged_checkout_path(db))?
+        assert std.sys.Fs.exists(staged_catalog_path(cache))?
+        assert !(std.sys.Fs.exists("${cache}/HEAD") ?? true)
+
+        let want_cache_root = if std.path.host_flavor() is .Windows {
+            std.path.join_in(.Windows, std.path.join_in(.Windows, cache_home, "blood"), "cache")
+        } else {
+            "${cache_home}/blood"
+        }
+        let cache_root = cli_user_cache_dir()
+        assert cache_root == want_cache_root
+        let k2_std = "${cache_root}/k2-std"
+        if std.sys.Fs.exists(k2_std) ?? false { std.os.remove_all(k2_std)? }
+        assert !(std.sys.Fs.exists(k2_std) ?? true)
+
+        let lib_profile = staged_open_std("profile prove std", mut disk, dir, id)
+        let target_names = "${std_bundle(lib_profile.dir, lib_profile.key)}/std.names"
+        let req = ProfileRequest { entry: "app.add", mode: ProfileMode.Prove { targets: ["app.add"] } }
+        let inv = CliInvocation { db: move db, branch: "main", format: blood.diag.RenderFormat.Json, frozen: false, cmd: Command.Profile { req: req.clone() } }
+        let p_prof = qv2_test_profile()
+        let (res, opens) = provide { PpfStore } {
+            PpfGate.arm(target_names, 0u64, PpfAction.Pass, "")
+            let out = provide { PpfFaultFs } {
+                profile_prove_k2(inv, ws, mut lib_profile, id, req, mut p_prof)?
+            }
+            (out, PpfGate.opens())
+        }
+        assert opens == 1u64
+        assert res.code == 0u8
+        assert res.text.contains("app.add")
+        let doc = std.json.decode<std.json.Value>(res.text.trim())?
+        assert b2b_json_get(doc, "error") is std.json.Value.Null
+        let rep = std.json.decode<ProveReport>(res.text.trim())?
+        assert rep.ok && rep.defs.len() == 1u64 && rep.defs[0].name == "app.add"
+        assert !(std.sys.Fs.exists("${cache}/HEAD") ?? true)
+        assert std.sys.Fs.exists(k2_std)?
+    }
+}
+
+test "profile --prove surfaces corrupt and mismatched unit body frames instead of returning cold" {
+    let hash = blood.Hash { a: 7, b: 8, c: 9, d: 10 }
+    let other_hash = blood.Hash { a: 7, b: 8, c: 9, d: 11 }
+    let target = blood_core.DefName { pkg: "app", ns: "app", label: "add" }
+    let other = blood_core.DefName { pkg: "app", ns: "app", label: "other" }
+    let missing = blood_core.DefName { pkg: "app", ns: "app", label: "missing" }
+
+    let good = prof_test_final_unit(hash, compiler.public_symbol("app.add"), .Plain)?
+    let bad_other = prof_test_final_unit(other_hash, compiler.public_symbol("app.other"), .Plain)?
+    bad_other.unit.unit.body = [0, 1]
+    let names = Map.new<blood.link.UnitId, blood_core.DefName>()
+    names.insert(good.id, target.clone())
+    names.insert(bad_other.id, other)
+
+    // Valid target decodes cleanly, skipping an unrelated corrupt unit; absent target stays `.Ok(.None)`.
+    let mixed: Vec<blood.query.FinalUnit> = [bad_other, good]
+    assert prof_k2_decode_own_body(mixed, names, target, "app.add", .Compact) is .Ok(.Some)
+    assert prof_k2_decode_own_body(mixed, names, missing, "app.missing", .Compact) is .Ok(.None)
+
+    // Corrupt wire bytes (`std.Malformed`) return an exit-2 `host_refused` fault in both formats.
+    let corrupt = prof_test_final_unit(hash, compiler.public_symbol("app.add"), .Plain)?
+    corrupt.unit.unit.body = [0, 1, 2]
+    let corrupt_units: Vec<blood.query.FinalUnit> = [corrupt]
+    let .Err(mal_txt) = prof_k2_decode_own_body(corrupt_units, names, target, "app.add", .Compact) else {
+        assert false
+        return
+    }
+    assert mal_txt.code == 2
+    assert mal_txt.text.contains("corrupt unit body for `app.add` at byte 0 of 3")
+    let .Err(mal_json) = prof_k2_decode_own_body(corrupt_units, names, target, "app.add", .Json) else {
+        assert false
+        return
+    }
+    assert mal_json.code == 2
+    assert mal_json.text.contains("host_refused")
+    assert mal_json.text.contains("corrupt unit body for `app.add` at byte 0 of 3")
+    let mal_doc = std.json.decode<std.json.Value>(mal_json.text.trim())?
+    assert b2b_json_get(mal_doc, "ok") is .Bool(false)
+
+    // Mismatched `refs` and trailing frame bytes (`blood.Unsupported` / `LinkStop.BadFrame`) also exit 2.
+    let bad_refs = prof_test_final_unit(hash, compiler.public_symbol("app.add"), .Plain)?
+    bad_refs.unit.refs = []
+    let .Err(refs_txt) = prof_k2_decode_own_body([bad_refs], names, target, "app.add", .Compact) else {
+        assert false
+        return
+    }
+    assert refs_txt.code == 2
+    assert refs_txt.text.contains("invalid unit body frame for `app.add`")
+
+    let trailing = prof_test_final_unit(hash, compiler.public_symbol("app.add"), .Plain)?
+    trailing.unit.unit.body.push(0)
+    let .Err(trail_json) = prof_k2_decode_own_body([trailing], names, target, "app.add", .Json) else {
+        assert false
+        return
+    }
+    assert trail_json.code == 2
+    assert trail_json.text.contains("host_refused")
+    assert trail_json.text.contains("invalid unit body frame for `app.add`")
+    let trail_doc = std.json.decode<std.json.Value>(trail_json.text.trim())?
+    assert b2b_json_get(trail_doc, "ok") is .Bool(false)
+}

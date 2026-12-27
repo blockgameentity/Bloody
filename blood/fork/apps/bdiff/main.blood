@@ -1,0 +1,299 @@
+namespace bdiff
+
+pub const VERSION_TRIPLE: str = "0.2.3"
+pub const VERSION: str = "bdiff ${VERSION_TRIPLE}"
+
+pub const COMPARE_CHUNK: u64 = 131072
+
+pub fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn emit_bytes(b: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn open_arg_read(arg: std.path.OsPath) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    if arg.is_empty() { fail std.sys.io_of(std.os.ENOENT, "''") }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.os.Fd, i32> = try {
+        Result.Ok(cwd.open_at_bytes(arg.view_of(), std.os.O_RDONLY, 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let _handed_back: i32 = std.os.DirFd.into_raw(move cwd)
+    match res {
+        .Ok(fd) => fd,
+        .Err(code) => fail std.sys.io_of(code, arg.to_str_lossy()),
+    }
+}
+
+/// Whether `arg`'s parent directory is a kernel pseudo-filesystem that cannot hold sibling
+/// `AtomicFile` staging files (Linux kernfs such as `procfs`, or macOS `devfs`). Uses kernel
+/// filesystem identity rather than path-string matching, so non-canonical spellings,
+/// `/proc/<pid>/fd/N`, and relative paths inside `/dev/fd` return `true`, while subpaths through a
+/// directory descriptor (`/dev/fd/3/out.txt`) and `..` escapes into normal mounts return `false`.
+priv fn parent_is_unstageable(arg: std.path.OsPath, devfs: Option<u64>) -> bool needs { std.os.Libc } {
+    if !std.os.linux() && devfs is .None { return false }
+    let .Some(raw_dir) = arg.parent_in(.Posix) else { return false }
+    let dir_path: [u8] = if raw_dir.len == 0u64 { b"." } else { raw_dir }
+    if std.os.linux() {
+        let dir = try { std.os.DirFd.open_path_bytes(dir_path, true)? } catch { std.os.Errno { .. } => return false }
+        defer std.os.DirFd.close_quiet(move dir)
+        return dir.is_linux_kernfs()
+    }
+    if devfs is .Some(d) {
+        return try { std.sys.stat_dev(std.os.stat_bytes(dir_path)?) == d } catch { std.os.Errno { .. } => false }
+    }
+    false
+}
+
+/// Whether symlink `st` (from `stat_os`) is one of Linux's `/dev/std{in,out,err}` symlinks, which
+/// live on `/dev` rather than `procfs` and must not be replaced by `AtomicFile` even on a writable
+/// `/dev`.
+priv fn is_linux_stdio_link(st: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if !std.os.linux() || st.dev == 0u64 { return false }
+    for name in ["/dev/stdin", "/dev/stdout", "/dev/stderr"] {
+        let res = try std.sys.Fs.stat_os(std.path.OsPath.from_str(name))
+        if res is .Ok(s) && s.kind is .Symlink && s.dev == st.dev && s.inode == st.inode {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes `bytes` to `-o arg` without truncating an existing regular file before write and close
+/// succeed. Special files (FIFOs, `/dev/null`, `/dev/full`, including symlinks to them), entries
+/// in unstageable kernel directories (Linux kernfs/`/dev/fd`, macOS `devfs`), and Linux
+/// `/dev/std{in,out,err}` symlinks are opened with `OpenHow.WriteOnly` and propagate `Fs.close`
+/// errors; on Linux, where reopening `/dev/fd/N` creates a fresh offset-0 descriptor, longer
+/// non-kernfs regular targets are truncated to `bytes.len()` after `write_all` (macOS duplicates
+/// the caller's descriptor and preserves its cursor). Other paths stage through
+/// `std.sys.AtomicFile`: new files and replaced symlinks use mode `0666` (masked by umask), while
+/// existing regular files stage at `0600` and preserve their `0777` mode bits on POSIX.
+priv fn write_arg_file(arg: std.path.OsPath, move bytes: std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if arg.is_empty() { fail std.sys.io_of(std.os.ENOENT, "''") }
+    let shown = arg.to_str_lossy()
+    try {
+        let devfs = macos_devfs_dev()
+        let direct = false
+        let keep_mode: Option<u32> = .None
+        let lstat: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_os(arg)?)
+        } catch {
+            err => if err.kind is .NotFound { .None } else { fail err },
+        }
+        match lstat {
+            .Some(st) => match st.kind {
+                .Dir => fail std.sys.io(.IsDir, shown),
+                .Other => { direct = true },
+                .File => {
+                    if (devfs is .Some(d) && st.dev == d) || (st.dev != 0u64 && parent_is_unstageable(arg, devfs)) {
+                        direct = true
+                    } else if !std.os.windows() && st.mode != 0u16 {
+                        keep_mode = .Some((st.mode & 511u16).to_u32())
+                    }
+                },
+                .Symlink => {
+                    let target: Option<std.sys.Stat> = try {
+                        .Some(std.sys.Fs.stat_follow_os(arg)?)
+                    } catch {
+                        err => if err.kind is .NotFound { .None } else { fail err },
+                    }
+                    if target is .Some(ts) {
+                        if ts.kind is .Dir { fail std.sys.io(.IsDir, shown) }
+                        if ts.kind is .Other || (devfs is .Some(d) && ts.dev == d) { direct = true }
+                    }
+                    if !direct && ((devfs is .Some(d) && st.dev == d)
+                        || (st.dev != 0u64 && parent_is_unstageable(arg, devfs))
+                        || is_linux_stdio_link(st)) {
+                        direct = true
+                    }
+                },
+            },
+            .None => { direct = parent_is_unstageable(arg, devfs) },
+        }
+        if direct {
+            let fd = std.sys.Fs.open_mode_os(arg, .WriteOnly, 438u32)?
+            {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes.view_of())?
+                if std.os.linux() {
+                    let fst = std.sys.Fs.stat_fd(fd)?
+                    if fst.kind is .File && fst.len > bytes.len() {
+                        let is_kern = std.sys.Fs.native_fd(fd) is .Some(_) && fd_is_linux_kernfs(fd.borrow().raw_fd())
+                        if !is_kern { std.sys.Fs.truncate(fd, bytes.len())? }
+                    }
+                }
+            }
+            std.sys.Fs.close(move fd)?
+            return
+        }
+        let open_mode: u32 = if keep_mode is .Some(_) { 384u32 } else { 438u32 }
+        let staged = std.sys.AtomicFile.create_os(arg, open_mode)?
+        {
+            errdefer std.sys.AtomicFile.abort(move staged)
+            std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+            if keep_mode is .Some(mode) {
+                // Route through set_file_mode so Fs.native_fd guards against synthetic layer fds.
+                let view_fd = std.os.from_raw(staged.borrow_fd().raw_fd())
+                defer { let _ = std.os.into_raw(move view_fd) }
+                std.sys.set_file_mode(view_fd, mode)?
+            }
+        }
+        std.sys.AtomicFile.commit(move staged)?
+    } catch {
+        err => fail std.sys.IoError.with_path(err, shown),
+    }
+}
+
+pub fn write_out(o: Options, move bytes: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    match o.out {
+        .Some(value) => write_arg_file(value, move bytes)?,
+        .None => emit_bytes(bytes)?,
+    }
+}
+
+priv fn stat_fd_path(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat_fd(fd)? } catch { err => fail std.sys.IoError.with_path(err, path) }
+}
+
+priv fn read_some_path(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_some(fd, mut into)? } catch { err => fail std.sys.IoError.with_path(err, path) }
+}
+
+priv fn read_rest(fd: std.os.Fd, path: str, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let got: u64 = read_some_path(fd, path, mut into)?
+        if got == 0u64 { break }
+    }
+}
+
+priv fn read_full_fd(fd: std.os.Fd, path: str, size_hint: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cap: u64 = if size_hint > 0u64 && size_hint <= std.u64.MAX - 4096u64 { size_hint + 4096u64 } else { 4096u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    read_rest(fd, path, mut b)?
+    b
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail e.with_path("<stdin>") }
+}
+
+priv fn read_operand(arg: std.path.OsPath) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if arg.eq_bytes("-") { return read_stdin_bytes()? }
+    let fd = open_arg_read(arg)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let shown: str = arg.to_str_lossy()
+    let st = stat_fd_path(fd, shown)?
+    let hint: u64 = if st.kind is std.sys.FileKind.File { st.len } else { 0u64 }
+    read_full_fd(fd, shown, hint)?
+}
+
+pub fn apply_run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Fault, std.sys.IoError } {
+    if o.operands.len() != 2 { fail Fault.Usage }
+    if o.operands[0].eq_bytes("-") && o.operands[1].eq_bytes("-") {
+        std.sys.Stdio.eprintln("bdiff: cannot read both patch and base from standard input")
+        return 2u8
+    }
+    let patch = read_operand(o.operands[0])?
+    let base = read_operand(o.operands[1])?
+    let outcome = apply_quiet(base.view_of(), patch.view_of())
+    match outcome {
+        Applied.Ok { bytes } => {
+            if o.check {
+                0u8
+            } else {
+                write_out(o, move bytes)?
+                0u8
+            }
+        },
+        Applied.Mismatch => {
+            std.sys.Stdio.eprintln("bdiff: patch does not apply to ${o.operands[1].to_str_lossy()}")
+            1u8
+        },
+        Applied.Multi => {
+            std.sys.Stdio.eprintln("bdiff: ${o.operands[0].to_str_lossy()} names more than one file; apply one at a time")
+            2u8
+        },
+        Applied.Bad => {
+            std.sys.Stdio.eprintln("bdiff: ${o.operands[0].to_str_lossy()} is not a readable unified patch")
+            2u8
+        },
+    }
+}
+
+/// Stdio.eprintln takes text. Fall back to the byte sink only when a
+/// filename or label cannot be represented by a Blood string.
+priv fn diagnostic(prefix: str, raw: [u8], suffix: str) needs { std.sys.Stdio, std.os.Libc } {
+    let name = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let buf = std.bytes.Bytes.with_capacity(prefix.len() + raw.len + suffix.len() + 8)
+            buf.push_str("bdiff: ")
+            buf.push_str(prefix)
+            buf.push_bytes(raw)
+            buf.push_str(suffix)
+            buf.push_byte('\n')
+            std.os.write_stderr(buf)
+            return
+        },
+    }
+    std.sys.Stdio.eprintln("bdiff: $prefix$name$suffix")
+}
+
+priv fn operand_error(what: str, raw: [u8]) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    diagnostic("$what '", raw, "'\nbdiff: Try 'bdiff --help' for more information.")
+    2
+}
+
+pub fn run_raw_words(words: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError }
+{
+    let o = parse_raw_words(words)?
+    if o.help { emit(usage())?; return 0 }
+    if o.version { emit("$VERSION\n")?; return 0 }
+    if o.stat && (o.apply || o.out is .Some) { fail Fault.Usage }
+    if !o.apply && (o.check || o.out is .Some) { fail Fault.Usage }
+    if o.operands.len() == 0 {
+        if words.len() == 0 { return operand_error("missing operand after", "bdiff") }
+        return operand_error("missing operand after", words[words.len() - 1].view_of())
+    }
+    if o.operands.len() == 1 { return operand_error("missing operand after", o.operands[0].view_of()) }
+    if o.operands.len() > 2 { return operand_error("extra operand", o.operands[2].view_of()) }
+    if o.apply { return apply_run(o)? }
+    o.presentation.color = o.color.is_enabled(1)
+    diff_run(o)?
+}
+
+pub fn exec_raw_words(words: Vec<std.bytes.Bytes>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+{
+    try {
+        run_raw_words(words)?
+    } catch {
+        Fault.Usage => { std.sys.Stdio.eprintln(usage()); 2 },
+        Fault.TooManyLabels => { std.sys.Stdio.eprintln("bdiff: too many file label options"); 2 },
+        Fault.Bad { message } => {
+            std.sys.Stdio.eprintln("bdiff: $message\nbdiff: Try 'bdiff --help' for more information.")
+            2
+        },
+        std.sys.IoError { kind, path } => {
+            if path == "<stdout>" || path.len() == 0 {
+                std.sys.Stdio.eprintln("bdiff: standard output: ${kind.message()}")
+            } else {
+                std.sys.Stdio.eprintln("bdiff: $path: ${kind.message()}")
+            }
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let raw_args = provide { std.os.Argv } { std.os.args_bytes() }
+        exec_raw_words(raw_args)
+    }
+}

@@ -1,0 +1,1400 @@
+/// Static binary census for `blood profile --static`: chunks disassembler invocations across all
+/// emitted `.o` files (removing the legacy 16-object cap), falls back to `otool -tV` on macOS and
+/// matching-arch `objdump` on Linux when `llvm-objdump` is absent, parses ARM64 and x86-64
+/// disassembly (with relocations) for the Section 3.3 metrics, and renders a `<= 40`-line summary.
+namespace blood.drive;
+
+/// Maximum rendered text lines when a report carries a `ProfileStaticCensus` (`--static`).
+pub const PROFILE_STATIC_MAX_TEXT_LINES: u64 = 40u64
+/// Maximum object paths passed to a single disassembler invocation.
+pub const PROFILE_DISASM_BATCH_MAX_FILES: u64 = 64u64
+/// Maximum combined argv path bytes (counting one separator byte per path) per invocation,
+/// staying well beneath Windows's 32 KiB command-line ceiling as well as POSIX `ARG_MAX`.
+pub const PROFILE_DISASM_BATCH_MAX_BYTES: u64 = 16_384u64
+
+/// Which CLI syntax and output format a discovered disassembler speaks.
+@derive(std.Eq, std.Show, Copy)
+pub enum ProfDisasmKind {
+    /// `llvm-objdump` or GNU `objdump` (`-d --no-show-raw-insn -r`; `llvm-objdump` adds `--macho` on Mach-O targets, plus `--mattr=+all` on AArch64).
+    Objdump,
+    /// macOS `otool` (`-tV -r`) and `llvm-objdump --macho` output format.
+    Otool,
+}
+
+/// A resolved host disassembler executable and its invocation flavor.
+@derive(std.Eq, std.Show)
+pub struct ProfDisasmTool {
+    kind: ProfDisasmKind,
+    path: str,
+}
+
+/// Target metadata driving disassembler fallback selection, L1I sizing, and mnemonic parsing.
+pub struct ProfStaticTargetInfo {
+    triple: str,
+    arch: ProfArch,
+    is_apple: bool,
+    is_elf: bool,
+    is_wasm: bool,
+    matches_host_arch: bool,
+}
+
+/// Per-function static counts and x86 SIMD counters extracted from disassembly (one entry per symbol header).
+@derive(std.Eq, std.Show)
+pub struct ProfStaticFn {
+    raw_sym: str,
+    fn_name: str,
+    sym_hex: str,
+    size_bytes: u64,
+    insns: u64,
+    calls: u64,
+    branches: u64,
+    trap_calls: u64,
+    trap_insns: u64,
+    acquire_lock: u64,
+    buf_guard_calls: u64,
+    buf_guard_checked: u64,
+    tls_ops: u64,
+    magic_divs: u64,
+    hw_divs: u64,
+    vec_bytes: u8 = 1u8,
+    avx2_ops: u64 = 0u64,
+    zmm_ops: u64 = 0u64,
+    k_mask_ops: u64 = 0u64,
+    vmovmskps_ops: u64 = 0u64,
+}
+
+/// Aggregated output of running a disassembler across all chunked object-file batches.
+pub struct ProfDisasmResult {
+    static_fns: Vec<ProfStaticFn>,
+    objects_total: u64,
+    objects_disassembled: u64,
+    warning: Option<str>,
+}
+
+/// One function row in the `--static` binary census (sized against estimated L1I capacity).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileCensusFn {
+    fn_name: str,
+    size_bytes: u64,
+    l1i_pct: Option<f64>,
+    insns: u64,
+    trap_calls: u64,
+}
+
+/// Binary-wide static disassembly census produced by `blood profile --static` across all `.o`s.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileStaticCensus {
+    objects_scanned: u64,
+    objects_total: u64,
+    objects_disassembled: u64,
+    disassembler: Option<str>,
+    arch: str,
+    l1i_bytes: u64,
+    l1i_label: str,
+    total_fns: u64,
+    total_text_bytes: u64,
+    total_insns: u64,
+    total_calls: u64,
+    total_branches: u64,
+    trap_calls: u64,
+    trap_insns: u64,
+    trap_call_pct: Option<f64>,
+    acquire_lock: u64,
+    buf_guard_calls: u64,
+    buf_guard_checked: u64,
+    tls_ops: u64,
+    magic_divs: u64,
+    hw_divs: u64,
+    top_fns: Vec<ProfileCensusFn>,
+    warning: Option<str> = Option.None,
+}
+
+@derive(Eq, Ord)
+priv struct ProfCensusOrder {
+    priv inv_size: u64,
+    priv name: str,
+    priv key: str,
+}
+
+@derive(Copy)
+priv enum ProfInsnKind {
+    Other,
+    Call,
+    Jump,
+}
+
+priv struct ProfOtoolReloc {
+    priv addr: u64,
+    priv sym: str,
+    priv is_tlv_page: bool,
+}
+
+priv struct ProfScanAcc {
+    priv active: bool = false,
+    priv raw_sym: str = "",
+    priv fn_name: str = "",
+    priv sym_hex: str = "",
+    priv first_a: u64 = 0u64,
+    priv last_a: u64 = 0u64,
+    priv has_a: bool = false,
+    priv vec_b: u8 = 1u8,
+    priv avx2: u64 = 0u64,
+    priv zmm: u64 = 0u64,
+    priv km: u64 = 0u64,
+    priv vmsk: u64 = 0u64,
+    priv insns: u64 = 0u64,
+    priv calls: u64 = 0u64,
+    priv branches: u64 = 0u64,
+    priv trap_calls: u64 = 0u64,
+    priv trap_insns: u64 = 0u64,
+    priv acquire_lock: u64 = 0u64,
+    priv buf_guard_calls: u64 = 0u64,
+    priv buf_guard_checked: u64 = 0u64,
+    priv tls_ops: u64 = 0u64,
+    priv magic_divs: u64 = 0u64,
+    priv hw_divs: u64 = 0u64,
+    priv prev_kind: ProfInsnKind = ProfInsnKind.Other,
+    priv prev_counted_call: bool = false,
+    priv prev_counted_trap: bool = false,
+    priv prev_counted_buf: bool = false,
+    priv prev_counted_tls: bool = false,
+    priv prev_was_guarded: bool = false,
+    priv guard_window: u8 = 0u8,
+    priv test_window: u8 = 0u8,
+}
+
+/// Canonical `ProfStaticTargetInfo` derived from an LLVM target triple string.
+pub fn prof_static_target_info(target_triple: str) -> ProfStaticTargetInfo {
+    let host_cpu = std.os.host_cpu()
+    match (try blood.drive_core.Target.parse_or_host(target_triple)).ok() {
+        .Some(pt) => {
+            let ta = blood.drive_core.Target.arch(pt)
+            let arch = match ta {
+                compiler.TargetArch.Aarch64 => ProfArch.Aarch64
+                compiler.TargetArch.X86_64 => ProfArch.X86_64
+                compiler.TargetArch.Wasm32 => ProfArch.Other
+            }
+            let matches_host = match (ta, host_cpu) {
+                (compiler.TargetArch.Aarch64, std.os.CpuArch.Aarch64) => true
+                (compiler.TargetArch.X86_64, std.os.CpuArch.X86_64) => true
+                _ => false
+            }
+            ProfStaticTargetInfo {
+                triple: target_triple.clone(),
+                arch,
+                is_apple: blood.drive_core.Target.is_apple(pt),
+                is_elf: blood.drive_core.Target.is_elf(pt),
+                is_wasm: blood.drive_core.Target.is_wasm(pt),
+                matches_host_arch: matches_host,
+            }
+        }
+        .None => {
+            let low = blood.drive_core.ascii_lower(target_triple)
+            let arch = if low.starts_with("aarch64") || low.starts_with("arm64") {
+                ProfArch.Aarch64
+            } else if low.starts_with("x86_64") || low.starts_with("x86-64") {
+                ProfArch.X86_64
+            } else {
+                ProfArch.Other
+            }
+            let matches_host = match (arch, host_cpu) {
+                (ProfArch.Aarch64, std.os.CpuArch.Aarch64) => true
+                (ProfArch.X86_64, std.os.CpuArch.X86_64) => true
+                _ => false
+            }
+            let is_apple = low.contains("apple") || low.contains("darwin")
+            let is_wasm = low.starts_with("wasm")
+            let is_elf = !is_apple && !is_wasm && !low.contains("windows") && !low.contains("msvc") && !low.contains("mingw") && !low.contains("coff") && !low.contains("uefi")
+            ProfStaticTargetInfo {
+                triple: target_triple.clone(),
+                arch,
+                is_apple,
+                is_elf,
+                is_wasm,
+                matches_host_arch: matches_host,
+            }
+        }
+    }
+}
+
+/// Estimated L1 instruction cache capacity in bytes and display label for `(arch, is_apple)`.
+pub fn prof_static_l1i_estimate(arch: ProfArch, is_apple: bool) -> (u64, str) {
+    match arch {
+        ProfArch.Aarch64 => {
+            if is_apple {
+                (131_072u64, "128 KiB (est, apple-arm64 E; 192 KiB P)")
+            } else {
+                (65_536u64, "64 KiB (est)")
+            }
+        }
+        ProfArch.X86_64 => (32_768u64, "32 KiB (est)")
+        ProfArch.Other => (0u64, "n/a")
+    }
+}
+
+priv fn pstat_arch_name(arch: ProfArch, is_wasm: bool) -> str {
+    match arch {
+        ProfArch.Aarch64 => "aarch64"
+        ProfArch.X86_64 => "x86_64"
+        ProfArch.Other => if is_wasm { "wasm32" } else { "other" }
+    }
+}
+
+priv fn pstat_find_tool(base: str, kind: blood.drive_core.ToolKind, cc_path: str, probe: Option<blood.drive_core.HostToolProbe>) -> Option<str> needs { std.os.Libc } {
+    match probe {
+        .Some(p) => blood.drive_core.find_host_tool_with(base, kind, p)
+        .None => if kind is blood.drive_core.ToolKind.Llvm { blood.drive_core.find_host_tool_for_cc(base, kind, cc_path) } else { blood.drive_core.find_host_tool(base, kind) }
+    }
+}
+
+priv fn pstat_find_disasm(tinfo: ProfStaticTargetInfo, cc_path: str, probe: Option<blood.drive_core.HostToolProbe>) -> Option<ProfDisasmTool> needs { std.os.Libc } {
+    if pstat_find_tool("llvm-objdump", blood.drive_core.ToolKind.Llvm, cc_path, probe) is .Some(path) {
+        return .Some(ProfDisasmTool { kind: ProfDisasmKind.Objdump, path })
+    }
+    if tinfo.is_wasm { return .None }
+    let os = match probe { .Some(p) => p.os, .None => std.os.target_os() }
+    let (tool, kind) = if os == 1u8 && tinfo.is_apple { ("otool", ProfDisasmKind.Otool) }
+        else if os == 0u8 && tinfo.is_elf && tinfo.matches_host_arch { ("objdump", ProfDisasmKind.Objdump) }
+        else { return .None }
+    if pstat_find_tool(tool, blood.drive_core.ToolKind.Plain, cc_path, probe) is .Some(path) { .Some(ProfDisasmTool { kind, path }) } else { .None }
+}
+
+/// Locate a host disassembler on the running machine.
+pub fn prof_find_disasm_tool(cc_path: str, tinfo: ProfStaticTargetInfo) -> Option<ProfDisasmTool> needs { std.os.Libc } {
+    pstat_find_disasm(tinfo, cc_path, .None)
+}
+
+/// Honest warning when no disassembler is available for `tinfo` on `host_os`.
+pub fn prof_static_missing_tool_warning(host_os: u8, tinfo: ProfStaticTargetInfo) -> str {
+    let hint = blood.drive_core.host_tool_install_hint_for(host_os, "llvm-objdump")
+    if host_os == 1u8 && tinfo.is_apple && !tinfo.is_wasm {
+        "no disassembler found (tried llvm-objdump, otool); disassembly metrics unavailable — $hint"
+    } else if host_os == 0u8 && tinfo.is_elf && !tinfo.is_wasm && tinfo.matches_host_arch {
+        "no disassembler found (tried llvm-objdump, objdump); disassembly metrics unavailable — $hint"
+    } else {
+        "llvm-objdump not found for ${tinfo.triple}; disassembly metrics unavailable — $hint"
+    }
+}
+
+/// Partition `paths` in order into non-empty batches bounded by `max_files` and `max_bytes`
+/// (counting one separator byte per path plus the 2-byte `./` guard prefix added to leading-`-`
+/// or leading-`@` paths). A single path longer than `max_bytes` stays in its own 1-element batch
+/// so none drop.
+pub fn profile_chunk_paths(paths: [str], max_files: u64, max_bytes: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    if paths.len() == 0u64 { return out }
+    let mf = if max_files == 0u64 { 1u64 } else { max_files }
+    let mb = if max_bytes == 0u64 { 1u64 } else { max_bytes }
+    let cur: Vec<str> = []
+    let cur_bytes: u64 = 0u64
+    for p in paths {
+        let extra: u64 = if profile_needs_arg_prefix(p) { 3u64 } else { 1u64 }
+        let cost = profile_sat_add_u64(p.len(), extra)
+        if cur.len() > 0u64 && (cur.len() >= mf || cur_bytes > mb || cost > mb - cur_bytes) {
+            out.push(cur)
+            cur = []
+            cur_bytes = 0u64
+        }
+        cur.push(p.clone())
+        cur_bytes = profile_sat_add_u64(cur_bytes, cost)
+    }
+    if cur.len() > 0u64 { out.push(cur) }
+    out
+}
+
+priv fn pstat_parse_hex_u64(raw: str) -> Option<u64> {
+    if raw.len() > 16u64 || !prof_is_hex_slice(raw, 0u64, raw.len()) { return Option<u64>.None }
+    let r: Option<u64> = try std.num.parse_u64_radix(raw, 16u8)
+    r
+}
+
+priv fn pstat_io_err_msg(kind: std.sys.IoKind) -> str {
+    if prof_is_efbig_kind(kind) || kind.message() == "File too large" {
+        let mib = std.sys.MAX_CAPTURE_BYTES / 1_048_576u64
+        "output exceeded capture limit ($mib MiB)"
+    } else {
+        "spawn failed (${kind.message()})"
+    }
+}
+
+/// Guards a file path against being parsed as a flag (`-`) or response file (`@`) by external
+/// tools (`llvm-objdump`, GNU `objdump`, `otool`, `llvm-mca`). LLVM expands `@file` before `--`,
+/// so a leading `./` prefix is required.
+pub fn pstat_safe_arg_path(path: str) -> str {
+    profile_safe_arg_path(path)
+}
+
+/// CLI flags and output-parser flavor for running `tool_kind` on `tinfo` objects.
+/// `llvm-objdump` takes `--macho` on Mach-O targets so section-start `ltmp0` labels do not hide
+/// offset-0 functions, emitting `otool`-style output (GNU `objdump` is only selected for ELF).
+/// AArch64 also adds `--mattr=+all` (LLVM 15+) so `llvm-objdump --macho -d` decodes post-ARMv8.0
+/// instructions on `CPU_SUBTYPE_ARM64_ALL` objects; x86-64 omits it to avoid an unrecognized-feature
+/// warning.
+priv fn static_disasm_invocation(tool_kind: ProfDisasmKind, tinfo: ProfStaticTargetInfo) -> (Vec<str>, ProfDisasmKind) {
+    match tool_kind {
+        .Objdump => if tinfo.is_apple && !tinfo.is_wasm {
+            let flags: Vec<str> = ["--macho", "-d", "--no-show-raw-insn", "-r"]
+            if tinfo.arch is .Aarch64 { flags.push("--mattr=+all") }
+            (flags, .Otool)
+        } else {
+            (["-d", "--no-show-raw-insn", "-r"], .Objdump)
+        }
+        .Otool => (["-tV", "-r"], .Otool)
+    }
+}
+
+/// Parses an `otool -tV` (`0000000000000000`) or `llvm-objdump --macho -d` (`0:`) address token.
+priv fn parse_otool_addr(tok: str) -> Option<u64> {
+    let raw: view str = if tok.ends_with(":") { tok[0..(tok.len() - 1)] } else { tok }
+    pstat_parse_hex_u64(raw)
+}
+
+/// True when the first severity marker on a trimmed stderr line is `error:` rather than `warning:`.
+priv fn is_stderr_error_line(t: str) -> bool {
+    if t.starts_with("error: ") { return true }
+    if t.starts_with("warning: ") { return false }
+    let .Some(err_at) = (try std.text.find(t, ": error: ")).ok() else { return false }
+    match (try std.text.find(t, ": warning: ")).ok() {
+        .Some(warn_at) => err_at < warn_at
+        .None => true
+    }
+}
+
+/// `llvm-objdump --macho` (and `otool`) exit 0 on LLVM bitcode, non-object files, non-Mach-O
+/// objects, and unregistered targets, reporting the failure only on stdout or stderr. Returns the
+/// first such diagnostic line (keeping `warning:` lines non-fatal) so the batch fails with a
+/// warning instead of reporting silent zero counts.
+priv fn macho_disasm_error(stdout: str, stderr: str) -> Option<str> {
+    let err_n = stderr.len()
+    let err_pos: u64 = 0
+    while err_pos < err_n {
+        let nl = std.text.find_byte_in(stderr, err_pos, err_n, '\n')
+        let t: view str = stderr[err_pos..nl].trim_view()
+        err_pos = if nl < err_n { nl + 1 } else { err_n }
+        if is_stderr_error_line(t) { return .Some(t.to_owned()) }
+    }
+    let out_n = stdout.len()
+    let out_pos: u64 = 0
+    while out_pos < out_n {
+        let nl = std.text.find_byte_in(stdout, out_pos, out_n, '\n')
+        let t: view str = stdout[out_pos..nl].trim_view()
+        out_pos = if nl < out_n { nl + 1 } else { out_n }
+        if t.ends_with(": is not an object file") || t.ends_with(": is an LLVM bit-code file") {
+            // Skip address-prefixed instruction lines (`<hex>:\t...` or 8/16-digit `<hex>\t...`)
+            // while still catching paths with leading spaces or interior tabs.
+            let tab = std.text.find_byte_in(t, 0, t.len(), '\t')
+            let is_insn = if tab < t.len() {
+                let head: view str = t[0..tab]
+                (head.ends_with(":") || head.len() == 8 || head.len() == 16) && parse_otool_addr(head) is .Some(_)
+            } else {
+                false
+            }
+            if !is_insn { return .Some(t.to_owned()) }
+        }
+    }
+    .None
+}
+
+priv fn pstat_run_one_batch(
+    tool_path: str,
+    flags: [str],
+    parse_kind: ProfDisasmKind,
+    batch: [str],
+    arch: ProfArch,
+) -> Result<Vec<ProfStaticFn>, str> needs { std.os.Libc } {
+    let cmd = std.sys.command(tool_path)
+    for flag in flags { std.sys.arg(mut cmd, flag) }
+    for p in batch { std.sys.arg(mut cmd, pstat_safe_arg_path(p)) }
+    let out = try {
+        provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    } catch {
+        std.sys.IoError { kind, .. } => return Result.Err(pstat_io_err_msg(kind))
+    }
+    if out.status is std.sys.Exit.Code { code: 0u8 } {
+        if parse_kind is .Otool && macho_disasm_error(out.stdout, out.stderr) is .Some(msg) {
+            return .Err(msg)
+        }
+        .Ok(profile_scan_disasm(out.stdout, parse_kind, arch, ""))
+    } else {
+        let why = match out.status {
+            std.sys.Exit.Code { code } => "exit $code"
+            std.sys.Exit.Signal { number } => "signal $number"
+            std.sys.Exit.Unknown => "unknown status"
+        }
+        let tail = profile_first_nonempty_line(out.stderr)
+        Result.Err(if tail != "" { "$why: $tail" } else { why })
+    }
+}
+
+/// Run `tool_opt` across all `paths` (sorted deterministically) using caller-specified batch bounds.
+pub fn prof_run_disasm_bounded(
+    tool_opt: Option<ProfDisasmTool>,
+    paths: [str],
+    tinfo: ProfStaticTargetInfo,
+    max_files: u64,
+    max_bytes: u64,
+) -> ProfDisasmResult needs { std.os.Libc } {
+    let total = paths.len()
+    if total == 0u64 {
+        return ProfDisasmResult {
+            static_fns: [],
+            objects_total: 0u64,
+            objects_disassembled: 0u64,
+            warning: Option<str>.None,
+        }
+    }
+    let .Some(tool) = tool_opt else {
+        return ProfDisasmResult {
+            static_fns: [],
+            objects_total: total,
+            objects_disassembled: 0u64,
+            warning: Option.Some(prof_static_missing_tool_warning(std.os.target_os(), tinfo)),
+        }
+    }
+    let tool_path = tool.path.clone()
+    let (flags, parse_kind) = static_disasm_invocation(tool.kind, tinfo)
+    let sorted: Vec<str> = blood.sorted<str>(paths)
+    let batches = profile_chunk_paths(sorted.view_of(), max_files, max_bytes)
+    let st_all: Vec<ProfStaticFn> = []
+    let done: u64 = 0u64
+    let failed: u64 = 0u64
+    let first_err = ""
+    for batch in batches {
+        match pstat_run_one_batch(tool_path, flags.view_of(), parse_kind, batch.view_of(), tinfo.arch) {
+            Result.Ok(rows) => {
+                st_all.append_move(move rows)
+                done += batch.len()
+            }
+            Result.Err(error) => {
+                failed += 1u64
+                if first_err == "" { first_err = error.clone() }
+            }
+        }
+    }
+    let warn: Option<str> = if failed > 0u64 {
+        let base = blood.drive_core.path_basename(tool_path)
+        Option.Some("$base failed on $failed/${batches.len()} batch(es) ($done/$total objects disassembled): $first_err")
+    } else {
+        Option<str>.None
+    }
+    ProfDisasmResult {
+        static_fns: st_all,
+        objects_total: total,
+        objects_disassembled: done,
+        warning: warn,
+    }
+}
+
+/// Run `tool_opt` across all `paths` using default batch bounds.
+pub fn prof_run_disasm(tool_opt: Option<ProfDisasmTool>, paths: [str], tinfo: ProfStaticTargetInfo) -> ProfDisasmResult needs { std.os.Libc } {
+    prof_run_disasm_bounded(tool_opt, paths, tinfo, PROFILE_DISASM_BATCH_MAX_FILES, PROFILE_DISASM_BATCH_MAX_BYTES)
+}
+
+priv fn pstat_flush(mut s: ProfScanAcc, filter: str, mut st_out: Vec<ProfStaticFn>) {
+    if !s.active { return }
+    let sz: u64 = if s.has_a && s.last_a >= s.first_a { profile_sat_add_u64(s.last_a - s.first_a, 4u64) } else { 0u64 }
+    if filter == "" || s.fn_name.contains(filter) || s.raw_sym.contains(filter) {
+        st_out.push(ProfStaticFn {
+            raw_sym: s.raw_sym.clone(),
+            fn_name: s.fn_name.clone(),
+            sym_hex: s.sym_hex.clone(),
+            size_bytes: sz,
+            insns: s.insns,
+            calls: s.calls,
+            branches: s.branches,
+            trap_calls: s.trap_calls,
+            trap_insns: s.trap_insns,
+            acquire_lock: s.acquire_lock,
+            buf_guard_calls: s.buf_guard_calls,
+            buf_guard_checked: s.buf_guard_checked,
+            tls_ops: s.tls_ops,
+            magic_divs: s.magic_divs,
+            hw_divs: s.hw_divs,
+            vec_bytes: s.vec_b,
+            avx2_ops: s.avx2,
+            zmm_ops: s.zmm,
+            k_mask_ops: s.km,
+            vmovmskps_ops: s.vmsk,
+        })
+    }
+    s = ProfScanAcc {}
+}
+
+priv fn pstat_start_fn(mut s: ProfScanAcc, sym: str) {
+    s = ProfScanAcc {}
+    s.active = true
+    s.raw_sym = sym.clone()
+    s.fn_name = prof_demangle(sym)
+    s.sym_hex = prof_sym_hex(sym)
+}
+
+priv fn pstat_is_ws(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn pstat_split_first(text: str) -> (str, str) {
+    let t = text.trim()
+    if t == "" { return ("", "") }
+    let i: u64 = 0u64
+    while i < t.len() && !pstat_is_ws(t.byte(i)) { i += 1u64 }
+    if i >= t.len() { (t, "") } else { (t[0..i].clone(), t[(i + 1u64)..t.len()].trim()) }
+}
+
+priv fn pstat_strip_comment(ops: str, arch: ProfArch) -> str {
+    if arch is ProfArch.Aarch64 {
+        let end = ops.len()
+        if (try std.text.find(ops, ";")).ok() is .Some(p) && p < end { end = p }
+        if (try std.text.find(ops, "//")).ok() is .Some(p) && p < end { end = p }
+        ops[0..end].trim()
+    } else {
+        let end = ops.len()
+        if (try std.text.find(ops, "#")).ok() is .Some(p) && p < end { end = p }
+        if (try std.text.find(ops, ";")).ok() is .Some(p) && p < end { end = p }
+        ops[0..end].trim()
+    }
+}
+
+priv fn pstat_strip_sym_suffix(sym: str) -> str {
+    let end = sym.len
+    if (try std.text.find(sym, "@")).ok() is .Some(p) && p < end { end = p }
+    if (try std.text.find(sym, "+")).ok() is .Some(p) && p < end { end = p }
+    if (try std.text.find(sym, "-")).ok() is .Some(p) && p < end { end = p }
+    sym[0..end].trim()
+}
+
+priv fn pstat_target_sym(raw_ops: str, arch: ProfArch) -> str {
+    if (try std.text.find(raw_ops, "<")).ok() is .Some(lt) {
+        let rest = raw_ops[(lt + 1u64)..raw_ops.len()]
+        if (try std.text.find(rest, ">")).ok() is .Some(gt) {
+            return pstat_strip_sym_suffix(rest[0..gt])
+        }
+    }
+    let stub_key = "symbol stub for:"
+    if (try std.text.find(raw_ops, stub_key)).ok() is .Some(sp) {
+        let (tok, _) = pstat_split_first(raw_ops[(sp + stub_key.len())..raw_ops.len()])
+        return pstat_strip_sym_suffix(tok)
+    }
+    let (tok, _) = pstat_split_first(pstat_strip_comment(raw_ops, arch))
+    // `llvm-objdump --macho` and `otool` symbolize zero-displacement x86-64 indirect calls/jumps
+    // (such as `callq *(%rdi)`) with the offset-0 symbol; ignore `*`-prefixed indirect operands.
+    if arch is .X86_64 && tok.starts_with("*") { return "" }
+    pstat_strip_sym_suffix(tok)
+}
+
+priv fn pstat_is_trap_sym(sym: str) -> bool {
+    if sym == "" { return false }
+    sym.contains("__blood_trap_") || sym.contains("bounds_check")
+}
+
+priv fn pstat_is_buf_guard_sym(sym: str) -> bool {
+    if sym == "" { return false }
+    sym.contains("__blood_buf_cow_")
+        || sym.contains("buf_free_sized")
+        || sym == "str_clone_val" || sym.contains("std.rt.str_clone_val")
+        || sym == "str_free_val" || sym.contains("std.rt.str_free_val")
+}
+
+priv fn pstat_is_tlv_reloc_type(rtype: str) -> bool {
+    if rtype == "" { return false }
+    if rtype == "TLV" || rtype.contains("X86_64_RELOC_TLV") { return true }
+    if (rtype.contains("TLVLDP") || rtype.contains("TLVP"))
+        && !rtype.contains("PAGEOFF")
+        && !rtype.contains("TLVLDPOF")
+    {
+        return true
+    }
+    let low = blood.drive_core.ascii_lower(rtype)
+    if low.contains("tlsdesc")
+        && !low.contains("tlsdesc_ld")
+        && !low.contains("tlsdesc_add")
+        && !low.contains("tlsdesc_call")
+        && !low.contains("tlsdesc_lo12")
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_tls_helper_sym(sym: str) -> bool {
+    sym.contains("tlv_get_addr") || sym.contains("__tls_get_addr")
+}
+
+priv fn pstat_is_tlv_operand(raw_ops: str) -> bool {
+    if raw_ops == "" { return false }
+    if (raw_ops.contains("@TLVPPAGE") || raw_ops.contains("@TLVP"))
+        && !raw_ops.contains("PAGEOFF")
+    {
+        return true
+    }
+    let low = blood.drive_core.ascii_lower(raw_ops)
+    low.contains(":tlsdesc:")
+}
+
+priv fn pstat_has_x64_seg_prefix(ops: str) -> bool {
+    let low = blood.drive_core.ascii_lower(ops)
+    if low.contains("%fs:") || low.contains("%gs:") { return true }
+    for tag in ["fs:", "gs:"] {
+        let pos: u64 = 0u64
+        while pos + tag.len() <= low.len() {
+            let sub = low[pos..low.len()]
+            let .Some(rel) = (try std.text.find(sub, tag)).ok() else { break }
+            let at = pos + rel
+            if at == 0u64 { return true }
+            let prev = low.byte(at - 1u64)
+            if pstat_is_ws(prev) || prev == ',' || prev == '[' || prev == '*' || prev == '(' {
+                return true
+            }
+            pos = at + tag.len()
+        }
+    }
+    false
+}
+
+priv fn pstat_has_top_level_comma(ops: str) -> bool {
+    let depth: u64 = 0u64
+    for i in 0u64..ops.len() {
+        let b = ops.byte(i)
+        if b == '(' || b == '[' { depth += 1u64 }
+        else if (b == ')' || b == ']') && depth > 0u64 { depth -= 1u64 }
+        else if b == ',' && depth == 0u64 { return true }
+    }
+    false
+}
+
+priv fn pstat_arm64_lse_acquire(mnem: str) -> bool {
+    for root in ["ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin", "casp", "cas", "swp"] {
+        if mnem.starts_with(root) && mnem.len() > root.len() {
+            let sfx = mnem[root.len()..mnem.len()]
+            if sfx == "a" || sfx == "al" || sfx == "ab" || sfx == "ah" || sfx == "alb" || sfx == "alh" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pstat_arm64_is_call(mnem: str) -> bool {
+    mnem == "bl" || mnem == "blr" || mnem == "blraa" || mnem == "blrab" || mnem == "blraaz" || mnem == "blrabz"
+}
+
+priv fn pstat_arm64_is_jump(mnem: str) -> bool {
+    mnem == "b" || mnem.starts_with("b.")
+}
+
+priv fn pstat_arm64_is_branch(mnem: str) -> bool {
+    pstat_arm64_is_jump(mnem) || mnem == "br" || mnem == "cbz" || mnem == "cbnz" || mnem == "tbz" || mnem == "tbnz"
+}
+
+priv fn pstat_x64_is_call(mnem: str) -> bool {
+    mnem == "call" || mnem == "callq" || mnem == "calll"
+}
+
+priv fn pstat_x64_is_jump(mnem: str) -> bool {
+    mnem == "jmp" || mnem == "jmpq" || mnem == "je" || mnem == "jne" || mnem == "jz" || mnem == "jnz"
+        || mnem == "ja" || mnem == "jae" || mnem == "jb" || mnem == "jbe"
+        || mnem == "jg" || mnem == "jge" || mnem == "jl" || mnem == "jle"
+        || mnem == "jo" || mnem == "jno" || mnem == "js" || mnem == "jns"
+        || mnem == "jp" || mnem == "jnp" || mnem == "jc" || mnem == "jnc"
+        || mnem == "jrcxz" || mnem == "jecxz"
+}
+
+priv fn pstat_x64_is_mul(mnem: str) -> bool {
+    mnem == "mul" || mnem == "mulb" || mnem == "mulw" || mnem == "mull" || mnem == "mulq"
+        || mnem == "imul" || mnem == "imulb" || mnem == "imulw" || mnem == "imull" || mnem == "imulq"
+}
+
+priv fn pstat_x64_is_div(mnem: str) -> bool {
+    mnem == "div" || mnem == "divb" || mnem == "divw" || mnem == "divl" || mnem == "divq"
+        || mnem == "idiv" || mnem == "idivb" || mnem == "idivw" || mnem == "idivl" || mnem == "idivq"
+}
+
+priv fn pstat_x64_is_test(mnem: str) -> bool {
+    mnem == "test" || mnem == "testb" || mnem == "testw" || mnem == "testl" || mnem == "testq"
+}
+
+priv fn pstat_count_cf_target(mut s: ProfScanAcc, sym: str) {
+    if !(s.prev_kind is ProfInsnKind.Call || s.prev_kind is ProfInsnKind.Jump) { return }
+    if !s.prev_counted_trap && pstat_is_trap_sym(sym) {
+        s.trap_calls += 1u64
+        s.prev_counted_trap = true
+        if !s.prev_counted_call { s.calls += 1u64; s.prev_counted_call = true }
+    }
+    if !s.prev_counted_buf && pstat_is_buf_guard_sym(sym) {
+        s.buf_guard_calls += 1u64
+        if s.prev_was_guarded { s.buf_guard_checked += 1u64 }
+        s.prev_counted_buf = true
+        if !s.prev_counted_call { s.calls += 1u64; s.prev_counted_call = true }
+    }
+    if !s.prev_counted_tls && is_tls_helper_sym(sym) {
+        s.tls_ops += 1
+        s.prev_counted_tls = true
+    }
+}
+
+priv fn pstat_apply_reloc(mut s: ProfScanAcc, reloc_type: str, reloc_sym: str) {
+    if !s.active { return }
+    let sym = pstat_strip_sym_suffix(reloc_sym)
+    pstat_count_cf_target(mut s, sym)
+    if !s.prev_counted_tls && (pstat_is_tlv_reloc_type(reloc_type) || is_tls_helper_sym(sym)) {
+        s.tls_ops += 1u64
+        s.prev_counted_tls = true
+    }
+}
+
+priv fn pstat_is_reloc_body(body: str) -> bool {
+    let (tok, _) = pstat_split_first(body)
+    profile_is_reloc_kind(tok)
+}
+
+/// True when trimmed `ops` starts with a complete AVX-512 opmask register (`%k0`..`%k7`, or
+/// unprefixed `k0`..`k7` for Intel-syntax `.Objdump` output).
+priv fn starts_with_k_mask_reg(ops: str, kind: ProfDisasmKind) -> bool {
+    let off: u64 = if ops.starts_with("%") { 1 } else if kind is .Objdump { 0 } else { return false }
+    if ops.len() < off + 2 { return false }
+    let k = ops.byte(off)
+    let d = ops.byte(off + 1)
+    if (k != 'k' && k != 'K') || d < '0' || d > '7' { return false }
+    if ops.len() == off + 2 { return true }
+    let next = ops.byte(off + 2)
+    next == ',' || next == '{' || pstat_is_ws(next)
+}
+
+priv fn pstat_scan_insn(mut s: ProfScanAcc, body: str, arch: ProfArch, kind: ProfDisasmKind) {
+    s.insns += 1
+    let (mnem0, ops0) = pstat_split_first(body)
+    let mnem = blood.drive_core.ascii_lower(mnem0)
+    let raw_ops = ops0
+    if arch is .X86_64 && (mnem == "bnd" || mnem == "notrack") && raw_ops != "" {
+        let (m1, o1) = pstat_split_first(raw_ops)
+        mnem = blood.drive_core.ascii_lower(m1)
+        raw_ops = o1
+    }
+    let clean_ops = pstat_strip_comment(raw_ops, arch)
+    // Populate x86 SIMD width and hazard counters from comment-stripped operands (so `literal pool
+    // for: "..."` comments cannot trigger false hits). Mach-O `otool` and `llvm-objdump --macho`
+    // emit AT&T syntax and symbolize zero-displacement operands with the offset-0 symbol, so
+    // require `%`-prefixed register names there.
+    let (zmm, ymm, xmm) = if kind is .Otool { ("%zmm", "%ymm", "%xmm") } else { ("zmm", "ymm", "xmm") }
+    if clean_ops.contains(zmm) { s.zmm += 1; s.vec_b = 64 }
+    else if clean_ops.contains(ymm) { s.avx2 += 1; if s.vec_b < 32 { s.vec_b = 32 } }
+    else if clean_ops.contains(xmm) && s.vec_b < 16 { s.vec_b = 16 }
+    if clean_ops.contains("{%k") || clean_ops.contains(", %k") || mnem.starts_with("k") || starts_with_k_mask_reg(clean_ops, kind) { s.km += 1 }
+    if mnem == "vmovmskps" { s.vmsk += 1 }
+    let had_guard = s.guard_window > 0u8
+    let had_test = s.test_window > 0u8
+    if s.guard_window > 0u8 { s.guard_window -= 1u8 }
+    if s.test_window > 0u8 { s.test_window -= 1u8 }
+
+    s.prev_kind = ProfInsnKind.Other
+    s.prev_counted_call = false
+    s.prev_counted_trap = false
+    s.prev_counted_buf = false
+    s.prev_counted_tls = false
+    s.prev_was_guarded = had_guard
+
+    match arch {
+        ProfArch.Aarch64 => {
+            if pstat_arm64_is_call(mnem) {
+                s.calls += 1u64
+                s.prev_kind = ProfInsnKind.Call
+                s.prev_counted_call = true
+                s.guard_window = 0u8
+            } else if pstat_arm64_is_branch(mnem) {
+                s.branches += 1u64
+                if pstat_arm64_is_jump(mnem) { s.prev_kind = ProfInsnKind.Jump }
+                if mnem == "cbz" || mnem == "cbnz" { s.guard_window = 3u8 }
+            }
+            if s.prev_kind is ProfInsnKind.Call || s.prev_kind is ProfInsnKind.Jump { pstat_count_cf_target(mut s, pstat_target_sym(raw_ops, arch)) }
+            let low_ops = blood.drive_core.ascii_lower(clean_ops)
+            if mnem == "brk" && (low_ops == "#1" || low_ops == "#0x1" || low_ops == "#0x01") {
+                s.trap_insns += 1u64
+            }
+            if mnem.starts_with("ldapr")
+                || mnem.starts_with("ldar")
+                || mnem.starts_with("ldaxr")
+                || mnem == "ldaxp"
+                || pstat_arm64_lse_acquire(mnem)
+                || (mnem == "dmb" && low_ops.starts_with("ish"))
+            {
+                s.acquire_lock += 1u64
+            }
+            if !s.prev_counted_tls && ((mnem == "mrs" && low_ops.contains("tpidr_el0")) || pstat_is_tlv_operand(clean_ops)) {
+                s.tls_ops += 1u64
+                s.prev_counted_tls = true
+            }
+            if mnem == "umulh" || mnem == "smulh" { s.magic_divs += 1u64 }
+            if mnem == "udiv" || mnem == "sdiv" { s.hw_divs += 1u64 }
+        }
+        ProfArch.X86_64 => {
+            if pstat_x64_is_call(mnem) {
+                s.calls += 1u64
+                s.prev_kind = ProfInsnKind.Call
+                s.prev_counted_call = true
+                s.guard_window = 0u8
+                s.test_window = 0u8
+            } else if pstat_x64_is_jump(mnem) {
+                s.branches += 1u64
+                s.prev_kind = ProfInsnKind.Jump
+                if had_test && (mnem == "je" || mnem == "jne" || mnem == "jz" || mnem == "jnz") {
+                    s.guard_window = 3u8
+                }
+            } else if pstat_x64_is_test(mnem) {
+                s.test_window = 2u8
+            }
+            if s.prev_kind is ProfInsnKind.Call || s.prev_kind is ProfInsnKind.Jump { pstat_count_cf_target(mut s, pstat_target_sym(raw_ops, arch)) }
+            if mnem == "ud2" { s.trap_insns += 1u64 }
+            if mnem == "lock" || mnem == "mfence" || mnem == "lfence" {
+                s.acquire_lock += 1u64
+            } else if mnem.starts_with("xchg") {
+                let low_ops = blood.drive_core.ascii_lower(clean_ops)
+                if low_ops.contains("(") || low_ops.contains("[") || low_ops.contains("ptr") {
+                    s.acquire_lock += 1u64
+                }
+            }
+            if !s.prev_counted_tls && (pstat_has_x64_seg_prefix(clean_ops) || pstat_is_tlv_operand(clean_ops)) {
+                s.tls_ops += 1u64
+                s.prev_counted_tls = true
+            }
+            if pstat_x64_is_mul(mnem) && clean_ops != "" && !pstat_has_top_level_comma(clean_ops) {
+                s.magic_divs += 1u64
+            }
+            if pstat_x64_is_div(mnem) { s.hw_divs += 1u64 }
+        }
+        ProfArch.Other => {
+            if pstat_x64_is_call(mnem) || pstat_arm64_is_call(mnem) {
+                s.calls += 1u64
+                s.prev_kind = ProfInsnKind.Call
+                s.prev_counted_call = true
+                let sym = pstat_target_sym(raw_ops, arch)
+                if pstat_is_trap_sym(sym) {
+                    s.trap_calls += 1u64
+                    s.prev_counted_trap = true
+                }
+            } else if pstat_x64_is_jump(mnem) || pstat_arm64_is_jump(mnem) {
+                s.branches += 1u64
+                s.prev_kind = ProfInsnKind.Jump
+                let sym = pstat_target_sym(raw_ops, arch)
+                if pstat_is_trap_sym(sym) {
+                    s.trap_calls += 1u64
+                    s.prev_counted_trap = true
+                    s.calls += 1u64
+                    s.prev_counted_call = true
+                }
+            }
+        }
+    }
+}
+
+priv fn pstat_detect_format_arch(line: str, fallback: ProfArch) -> ProfArch {
+    match (try std.text.rfind(line, "file format ")).ok() {
+        .None => fallback
+        .Some(pos) => {
+            let low = blood.drive_core.ascii_lower(line[(pos + 12u64)..line.len()])
+            if low.contains("aarch64") || low.contains("arm64") { ProfArch.Aarch64 }
+            else if low.contains("x86-64") || low.contains("x86_64") { ProfArch.X86_64 }
+            else if low.contains("wasm") { ProfArch.Other }
+            else { fallback }
+        }
+    }
+}
+
+priv fn pstat_scan_objdump(disasm: str, default_arch: ProfArch, filter: str) -> Vec<ProfStaticFn> {
+    let st_out: Vec<ProfStaticFn> = []
+    let s = ProfScanAcc {}
+    let cur_arch = default_arch
+    for raw in disasm.split("\n") {
+        let t: view str = raw.trim_view()
+        if t == "" { continue }
+        if t.contains("file format ") {
+            pstat_flush(mut s, filter, mut st_out)
+            cur_arch = pstat_detect_format_arch(t, default_arch)
+            continue
+        }
+        if t.starts_with("Disassembly of section ") {
+            pstat_flush(mut s, filter, mut st_out)
+            continue
+        }
+        if t.ends_with(">:") {
+            pstat_flush(mut s, filter, mut st_out)
+            if (try std.text.find(t, "<")).ok() is .Some(lt) && lt + 1u64 < t.len() - 2u64 {
+                let sym = t[(lt + 1u64)..(t.len() - 2u64)].clone()
+                if sym != "__eof__" { pstat_start_fn(mut s, sym) }
+            }
+            continue
+        }
+        if !s.active { continue }
+        if (try std.text.find(t, ":")).ok() is .Some(col) && col > 0u64 && col <= 16u64 {
+            let .Some(addr) = pstat_parse_hex_u64(t[0..col]) else { continue }
+            let body = t[(col + 1u64)..t.len()]
+            if raw.starts_with("\t\t") || pstat_is_reloc_body(body) {
+                let (rtype, rrest) = pstat_split_first(body)
+                let (rsym, _) = pstat_split_first(rrest)
+                pstat_apply_reloc(mut s, rtype, rsym)
+            } else {
+                if !s.has_a { s.first_a = addr; s.has_a = true }
+                s.last_a = addr
+                pstat_scan_insn(mut s, body, cur_arch, .Objdump)
+            }
+        }
+    }
+    pstat_flush(mut s, filter, mut st_out)
+    st_out
+}
+
+priv fn pstat_is_otool_file_header(raw: str, t: str) -> bool {
+    if raw == "" || pstat_is_ws(raw.byte(0u64)) { return false }
+    if !t.ends_with(":") { return false }
+    t.contains("/") || t.contains("\\") || t.ends_with(".o:") || t.ends_with("):")
+}
+
+priv fn pstat_is_otool_fn_label(raw: str, t: str) -> bool {
+    if raw == "" || pstat_is_ws(raw.byte(0u64)) { return false }
+    if t.len() < 2u64 || !t.ends_with(":") { return false }
+    !t.contains(" ") && !t.contains("\t") && !t.contains("/") && !t.contains("\\") && !t.contains("(") && !t.contains(")") && !t.ends_with(".o:")
+}
+
+fn pstat_split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        while i < text.len() && pstat_is_ws(text.byte(i)) { i += 1u64 }
+        if i >= text.len() { break }
+        let start = i
+        while i < text.len() && !pstat_is_ws(text.byte(i)) { i += 1u64 }
+        out.push(text[start..i].clone())
+    }
+    out
+}
+
+priv fn pstat_parse_otool_reloc(line: str) -> Option<ProfOtoolReloc> {
+    let toks = pstat_split_ws(line)
+    if toks.len() < 5u64 { return Option<ProfOtoolReloc>.None }
+    let .Some(addr) = pstat_parse_hex_u64(toks[0u64]) else { return Option<ProfOtoolReloc>.None }
+    // Handle `?( 3)` length token split across whitespace in `otool -tV -r`.
+    let len_idx: u64 = if toks[2u64] == "?(" && toks.len() >= 6u64 { 3u64 } else { 2u64 }
+    let ext_idx = len_idx + 1u64
+    let type_idx = len_idx + 2u64
+    if type_idx >= toks.len() { return Option<ProfOtoolReloc>.None }
+    let raw_type = toks[type_idx]
+    let rtype: view str = if raw_type.ends_with("False") && raw_type.len() > 5u64 {
+        raw_type[0..(raw_type.len() - 5u64)]
+    } else if raw_type.ends_with("True") && raw_type.len() > 4u64 {
+        raw_type[0..(raw_type.len() - 4u64)]
+    } else {
+        raw_type
+    }
+    let glued_scat = raw_type.len() != rtype.len()
+    let sym_min_idx = if glued_scat { type_idx + 1u64 } else { type_idx + 2u64 }
+    let is_tlv = pstat_is_tlv_reloc_type(rtype)
+    let is_extern = toks[ext_idx] == "True"
+    let sym = if is_extern && toks.len() > sym_min_idx {
+        let last = toks[toks.len() - 1u64]
+        if last.starts_with("(") { "" } else { last.clone() }
+    } else {
+        ""
+    }
+    Option.Some(ProfOtoolReloc { addr, sym, is_tlv_page: is_tlv })
+}
+
+priv fn pstat_sort_otool_relocs(raw: [ProfOtoolReloc]) -> Vec<ProfOtoolReloc> {
+    if raw.len() == 0u64 { return [] }
+    let keys: Vec<u64> = [r.addr for r in raw]
+    let ord = blood.sort_order<u64>(keys)
+    [raw[ord[i]].clone() for i in 0u64..ord.len()]
+}
+
+priv fn pstat_max_insn_span(arch: ProfArch) -> u64 {
+    if arch is ProfArch.Aarch64 { 4u64 } else { 15u64 }
+}
+
+priv fn pstat_attach_otool_range(mut s: ProfScanAcc, relocs: [ProfOtoolReloc], mut pos: u64, lo: u64, hi_incl: u64) {
+    while pos < relocs.len() && relocs[pos].addr < lo { pos += 1u64 }
+    while pos < relocs.len() && relocs[pos].addr <= hi_incl {
+        let rtype = if relocs[pos].is_tlv_page { "TLV" } else { "" }
+        pstat_apply_reloc(mut s, rtype, relocs[pos].sym)
+        pos += 1u64
+    }
+}
+
+priv fn pstat_otool_end_section(
+    mut s: ProfScanAcc,
+    relocs: [ProfOtoolReloc],
+    mut reloc_pos: u64,
+    mut has_pending: bool,
+    pending_addr: u64,
+    max_span: u64,
+    mut pending_syms: Vec<str>,
+    filter: str,
+    mut st_out: Vec<ProfStaticFn>,
+) {
+    if has_pending {
+        pstat_attach_otool_range(mut s, relocs, mut reloc_pos, pending_addr, profile_sat_add_u64(pending_addr, max_span - 1u64))
+        has_pending = false
+    }
+    pstat_flush(mut s, filter, mut st_out)
+    for i in 0u64..pending_syms.len() {
+        pstat_start_fn(mut s, pending_syms[i])
+        pstat_flush(mut s, filter, mut st_out)
+    }
+    pending_syms.clear()
+}
+
+priv fn scan_otool_text(
+    disasm: str,
+    from: u64,
+    to: u64,
+    relocs: [ProfOtoolReloc],
+    arch: ProfArch,
+    filter: str,
+    mut st_out: Vec<ProfStaticFn>,
+) {
+    let s = ProfScanAcc {}
+    let reloc_pos: u64 = 0
+    let has_pending = false
+    let pending_addr: u64 = 0
+    let pending_syms: Vec<str> = []
+    let max_span = pstat_max_insn_span(arch)
+    let pos = from
+    while pos < to {
+        let nl = std.text.find_byte_in(disasm, pos, to, '\n')
+        let raw: view str = disasm[pos..nl]
+        pos = if nl < to { nl + 1 } else { to }
+        let t: view str = raw.trim_view()
+        if t == "" { continue }
+        if pstat_is_otool_fn_label(raw, t) {
+            let sym = t[0..(t.len() - 1u64)].clone()
+            if has_pending {
+                // Defer flush until the next instruction address bounds the previous one.
+                pending_syms.push(sym)
+            } else {
+                pstat_flush(mut s, filter, mut st_out)
+                pstat_start_fn(mut s, sym)
+            }
+            continue
+        }
+        if !s.active && pending_syms.len() == 0u64 { continue }
+        let (addr_tok, body) = pstat_split_first(t)
+        if body == "" { continue }
+        let .Some(addr) = parse_otool_addr(addr_tok) else { continue }
+        if has_pending {
+            let hi_incl = if addr > pending_addr {
+                let bound = profile_sat_add_u64(pending_addr, max_span - 1u64)
+                let prev_last = addr - 1u64
+                if prev_last < bound { prev_last } else { bound }
+            } else {
+                pending_addr
+            }
+            pstat_attach_otool_range(mut s, relocs, mut reloc_pos, pending_addr, hi_incl)
+            has_pending = false
+        }
+        if pending_syms.len() > 0u64 {
+            for i in 0u64..pending_syms.len() {
+                pstat_flush(mut s, filter, mut st_out)
+                pstat_start_fn(mut s, pending_syms[i])
+            }
+            pending_syms.clear()
+        }
+        if !s.has_a { s.first_a = addr; s.has_a = true }
+        s.last_a = addr
+        pstat_scan_insn(mut s, body, arch, .Otool)
+        has_pending = true
+        pending_addr = addr
+    }
+    pstat_otool_end_section(mut s, relocs, mut reloc_pos, mut has_pending, pending_addr, max_span, mut pending_syms, filter, mut st_out)
+}
+
+priv fn close_otool_span(mut span_start: Option<u64>, end: u64, mut spans: Vec<(u64, u64)>) {
+    if span_start is .Some(start) && start < end { spans.push((start, end)) }
+    span_start = .None
+}
+
+priv fn flush_otool_file(
+    disasm: str,
+    mut span_start: Option<u64>,
+    end: u64,
+    mut text_spans: Vec<(u64, u64)>,
+    mut raw_relocs: Vec<ProfOtoolReloc>,
+    arch: ProfArch,
+    filter: str,
+    mut st_out: Vec<ProfStaticFn>,
+) {
+    close_otool_span(mut span_start, end, mut text_spans)
+    if text_spans.len() > 0 {
+        let relocs = pstat_sort_otool_relocs(raw_relocs.view_of())
+        for (from, to) in text_spans {
+            scan_otool_text(disasm, from, to, relocs.view_of(), arch, filter, mut st_out)
+        }
+        text_spans.clear()
+    }
+    raw_relocs.clear()
+}
+
+priv fn pstat_scan_otool(disasm: str, arch: ProfArch, filter: str) -> Vec<ProfStaticFn> {
+    // Collect each object's `(__TEXT,__text)` byte spans and relocations before scanning so both
+    // `otool -tV -r` (relocations before text) and `llvm-objdump --macho -d -r` (relocations after
+    // text) attach relocations without copying instruction lines.
+    let st_out: Vec<ProfStaticFn> = []
+    let text_spans: Vec<(u64, u64)> = []
+    let raw_relocs: Vec<ProfOtoolReloc> = []
+    let span_start: Option<u64> = .Some(0)
+    let in_text_relocs = false
+    let saw_text_section = false
+    let saw_text_relocs = false
+    let n = disasm.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.text.find_byte_in(disasm, pos, n, '\n')
+        let raw: view str = disasm[pos..nl]
+        let next_pos = if nl < n { nl + 1 } else { n }
+        let t: view str = raw.trim_view()
+        if t != "" {
+            if pstat_is_otool_file_header(raw, t) {
+                flush_otool_file(disasm, mut span_start, pos, mut text_spans, mut raw_relocs, arch, filter, mut st_out)
+                in_text_relocs = false
+                saw_text_section = false
+                saw_text_relocs = false
+            } else if t.starts_with("Relocation information ") {
+                close_otool_span(mut span_start, pos, mut text_spans)
+                in_text_relocs = t.contains("(__TEXT,__text)")
+                if in_text_relocs {
+                    if saw_text_relocs {
+                        flush_otool_file(disasm, mut span_start, pos, mut text_spans, mut raw_relocs, arch, filter, mut st_out)
+                        saw_text_section = false
+                    }
+                    saw_text_relocs = true
+                }
+            } else if t.starts_with("(") && t.ends_with(") section") {
+                close_otool_span(mut span_start, pos, mut text_spans)
+                in_text_relocs = false
+                if t.starts_with("(__TEXT,__text)") {
+                    if saw_text_section {
+                        flush_otool_file(disasm, mut span_start, pos, mut text_spans, mut raw_relocs, arch, filter, mut st_out)
+                        saw_text_relocs = false
+                    }
+                    saw_text_section = true
+                    span_start = .Some(next_pos)
+                }
+            } else if in_text_relocs && !(t.starts_with("address ") && t.contains("pcrel")) {
+                if pstat_parse_otool_reloc(t) is .Some(rel) {
+                    raw_relocs.push(move rel)
+                }
+            }
+        }
+        pos = next_pos
+    }
+    flush_otool_file(disasm, mut span_start, n, mut text_spans, mut raw_relocs, arch, filter, mut st_out)
+    st_out
+}
+
+/// Pure disassembly parser returning `ProfStaticFn` rows (static census counts plus x86 SIMD width
+/// and hazard counters) for `llvm-objdump`/`objdump`, `llvm-objdump --macho`, or macOS `otool -tV`.
+pub fn profile_scan_disasm(disasm: str, kind: ProfDisasmKind, arch: ProfArch, filter: str) -> Vec<ProfStaticFn> {
+    match kind {
+        ProfDisasmKind.Objdump => pstat_scan_objdump(disasm, arch, filter)
+        ProfDisasmKind.Otool => pstat_scan_otool(disasm, arch, filter)
+    }
+}
+
+/// Aggregate object-scan functions and disassembly output into a deterministic `ProfileStaticCensus`.
+pub fn profile_build_static_census(
+    hot_list: [ProfileHotFn],
+    hot_keys: [str],
+    disasm: ProfDisasmResult,
+    labels: Map<str, (str, str)>,
+    filter: str,
+    limit: u64,
+    objects_scanned: u64,
+    tinfo: ProfStaticTargetInfo,
+    disassembler: Option<str>,
+) -> ProfileStaticCensus {
+    let (l1i_bytes, l1i_label) = prof_static_l1i_estimate(tinfo.arch, tinfo.is_apple)
+    let seen_hex = Set.new<str>()
+    let by_key = Map.new<str, (u64, u64)>()
+    let dedup_st: Vec<(str, str, u64, u64, u64)> = []
+    let total_insns: u64 = 0u64
+    let total_calls: u64 = 0u64
+    let total_branches: u64 = 0u64
+    let trap_calls: u64 = 0u64
+    let trap_insns: u64 = 0u64
+    let acquire_lock: u64 = 0u64
+    let buf_guard_calls: u64 = 0u64
+    let buf_guard_checked: u64 = 0u64
+    let tls_ops: u64 = 0u64
+    let magic_divs: u64 = 0u64
+    let hw_divs: u64 = 0u64
+    let st_total_bytes: u64 = 0u64
+
+    for sf in disasm.static_fns {
+        if sf.sym_hex != "" && !seen_hex.insert_str_view(sf.sym_hex) { continue }
+        let disp = match labels.get_view(sf.sym_hex) {
+            .Some(lb) => lb.0.clone()
+            .None => sf.fn_name.clone()
+        }
+        if filter != "" && !disp.contains(filter) && !sf.fn_name.contains(filter) && !sf.raw_sym.contains(filter) {
+            continue
+        }
+        total_insns += sf.insns
+        total_calls += sf.calls
+        total_branches += sf.branches
+        trap_calls += sf.trap_calls
+        trap_insns += sf.trap_insns
+        acquire_lock += sf.acquire_lock
+        buf_guard_calls += sf.buf_guard_calls
+        buf_guard_checked += sf.buf_guard_checked
+        tls_ops += sf.tls_ops
+        magic_divs += sf.magic_divs
+        hw_divs += sf.hw_divs
+        let skey = prof_k2_sym_key(sf.sym_hex, sf.raw_sym)
+        by_key.insert(skey.clone(), (sf.insns, sf.trap_calls))
+        if filter != "" || !prof_is_rt_stub(disp) {
+            st_total_bytes = profile_sat_add_u64(st_total_bytes, sf.size_bytes)
+            dedup_st.push((disp, skey, sf.size_bytes, sf.insns, sf.trap_calls))
+        }
+    }
+
+    let cands: Vec<(str, str, u64, u64, u64)> = []
+    let total_fns: u64 = 0u64
+    let total_text_bytes: u64 = 0u64
+    if hot_list.len() > 0u64 {
+        total_fns = hot_list.len()
+        for i in 0u64..hot_list.len() {
+            let h = hot_list[i]
+            let hk = if i < hot_keys.len() { hot_keys[i].clone() } else { "raw:${h.fn_name}" }
+            total_text_bytes = profile_sat_add_u64(total_text_bytes, h.size_bytes)
+            let (ins, od_tr) = match by_key.get_cloned(hk) {
+                .Some(pair) => pair
+                .None => (0u64, 0u64)
+            }
+            let tr = if od_tr > h.traps { od_tr } else { h.traps }
+            cands.push((h.fn_name.clone(), hk, h.size_bytes, ins, tr))
+        }
+    } else {
+        total_fns = dedup_st.len()
+        total_text_bytes = st_total_bytes
+        cands.append_move(move dedup_st)
+    }
+
+    let ord = blood.sort_order<ProfCensusOrder>([
+        ProfCensusOrder { inv_size: std.u64.MAX - c.2, name: c.0.clone(), key: c.1.clone() }
+        for c in cands
+    ])
+    let cap = prof_cap_limit(ord.len(), limit)
+    let top_fns: Vec<ProfileCensusFn> = []
+    for i in 0u64..cap {
+        let c = cands[ord[i]]
+        let pct: Option<f64> = if l1i_bytes > 0u64 {
+            Option.Some(c.2.to_f64() * 100.0 / l1i_bytes.to_f64())
+        } else {
+            Option<f64>.None
+        }
+        top_fns.push(ProfileCensusFn {
+            fn_name: c.0.clone(),
+            size_bytes: c.2,
+            l1i_pct: pct,
+            insns: c.3,
+            trap_calls: c.4,
+        })
+    }
+
+    let trap_pct: Option<f64> = if total_calls > 0u64 {
+        Option.Some(trap_calls.to_f64() * 100.0 / total_calls.to_f64())
+    } else {
+        Option<f64>.None
+    }
+    let tool_lbl: Option<str> = match disassembler {
+        .Some(p) => Option.Some(blood.drive_core.path_basename(p))
+        .None => Option<str>.None
+    }
+
+    ProfileStaticCensus {
+        objects_scanned,
+        objects_total: disasm.objects_total,
+        objects_disassembled: disasm.objects_disassembled,
+        disassembler: tool_lbl,
+        arch: pstat_arch_name(tinfo.arch, tinfo.is_wasm),
+        l1i_bytes,
+        l1i_label,
+        total_fns,
+        total_text_bytes,
+        total_insns,
+        total_calls,
+        total_branches,
+        trap_calls,
+        trap_insns,
+        trap_call_pct: trap_pct,
+        acquire_lock,
+        buf_guard_calls,
+        buf_guard_checked,
+        tls_ops,
+        magic_divs,
+        hw_divs,
+        top_fns,
+        warning: disasm.warning.clone(),
+    }
+}
+
+/// Render `sc` into concise lines fitting within `max_lines` (including the leading blank line).
+pub fn profile_render_static_census(sc: ProfileStaticCensus, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0u64 { return out }
+    let tool_s = sc.disassembler ?? "none"
+    let partial_s = if sc.objects_total > 0u64 && sc.objects_disassembled > 0u64 && sc.objects_disassembled < sc.objects_total {
+        ", partial"
+    } else {
+        ""
+    }
+    out.push("")
+    out.push("STATIC CENSUS (${sc.objects_disassembled}/${sc.objects_total} disassembled$partial_s, tool=$tool_s, arch=${sc.arch}, L1I=${sc.l1i_label})")
+    if sc.warning is .Some(w) && w != "" {
+        out.push("  warning: $w")
+    }
+    let has_disasm = sc.objects_total == 0u64 || sc.objects_disassembled > 0u64
+    if has_disasm {
+        out.push("  code: ${sc.total_fns} fns, ${prof_fmt_kib(sc.total_text_bytes)} total, ${sc.total_insns} insns, ${sc.total_calls} calls, ${sc.total_branches} branches")
+        let pct_s = match sc.trap_call_pct {
+            .Some(v) => "${prof_fmt_f64(v, 1u8)}%"
+            .None => "n/a"
+        }
+        let ti_lbl = if sc.arch == "aarch64" { "brk #1" } else if sc.arch == "x86_64" { "ud2" } else { "trap-insns" }
+        out.push("  trap-calls: ${sc.trap_calls}/${sc.total_calls} ($pct_s)  $ti_lbl: ${sc.trap_insns}")
+        let tso_s = if sc.arch == "x86_64" { " (x86-64 TSO: plain loads are acquire)" } else { "" }
+        out.push("  acquire/lock: ${sc.acquire_lock}$tso_s")
+        out.push("  empty/static-buf (heuristic): ${sc.buf_guard_calls} calls (${sc.buf_guard_checked} guarded)")
+        let div_note = if sc.arch == "aarch64" {
+            "; crypto also uses umulh"
+        } else if sc.arch == "x86_64" {
+            "; 1-op widening mul/imul"
+        } else {
+            ""
+        }
+        out.push("  tls/tlv: ${sc.tls_ops}  mulh/magic-div: ${sc.magic_divs} (hw div: ${sc.hw_divs}$div_note)")
+    } else if sc.total_fns > 0u64 {
+        out.push("  disassembly metrics unavailable (showing ${sc.total_fns} object symbols, ${prof_fmt_kib(sc.total_text_bytes)} total)")
+    } else {
+        out.push("  disassembly metrics unavailable")
+    }
+    if sc.top_fns.len() > 0u64 && out.len() + 2u64 <= max_lines {
+        let avail = max_lines - (out.len() + 1u64)
+        let trunc = sc.top_fns.len() > avail
+        let show = if trunc {
+            if avail > 1u64 { avail - 1u64 } else { 0u64 }
+        } else {
+            sc.top_fns.len()
+        }
+        if show > 0u64 {
+            out.push("  top fns vs L1I (est) (top $show of ${sc.total_fns}):")
+            for i in 0u64..show {
+                let f = sc.top_fns[i]
+                let lp = match f.l1i_pct {
+                    .Some(v) => "${prof_fmt_f64(v, 1u8)}% of L1I"
+                    .None => "n/a"
+                }
+                let ins_s = if has_disasm && f.insns > 0u64 { "  ${f.insns} insns" } else { "" }
+                out.push("    ${prof_fmt_kib(f.size_bytes)} ($lp)$ins_s  traps=${f.trap_calls}  ${f.fn_name}")
+            }
+            if show < sc.top_fns.len() && out.len() < max_lines {
+                out.push("    ... (+${sc.top_fns.len() - show} more; pass --json for full list)")
+            }
+        }
+    }
+    if out.len() > max_lines { out.truncate(max_lines) }
+    out
+}

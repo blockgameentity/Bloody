@@ -1,0 +1,1027 @@
+/// Sorted parallel directory walk (`--sort=path`) with bounded DFS reorder frontier, inline leaf
+/// batch search, `root_dir`-relative `openat` (`DirFd.open_path_bytes` fallback past `PATH_MAX`),
+/// and unified `par_search_dir` / `par_search_dir_with_caps` entry points.
+namespace bgrep
+
+/// Sorted walk: the bank rides on `WalkState`, so resolving is one more step of the walk lock.
+/// The operations themselves are `walk.DigBank`'s (one implementation, shared with `bfd`).
+pub fn take_dig(walk_mutex: std.sync.Mutex<WalkState>, dig_id: u64) -> walk.DirIgnore {
+    if dig_id == 0u64 { return walk.DirIgnore.root(false) }
+    walk_mutex.with(|mut st: WalkState| -> walk.DirIgnore { walk.DigBank.take(mut st.dig_bank, dig_id) })
+}
+
+/// Stores `ig` owned by `init_refs` queued sorted jobs (bgrep's name for `walk.DigBank.publish`).
+pub fn bank_publish(mut bank: walk.DigBank, move dig: walk.DirIgnore, init_refs: u64) -> u64 {
+    walk.DigBank.publish(mut bank, move dig, init_refs)
+}
+
+/// Sorted walk cancel path: drop the queued job's reference without materializing a clone.
+pub fn release_sorted_dig(walk_mutex: std.sync.Mutex<WalkState>, dig_id: u64) {
+    if dig_id == 0u64 { return }
+    walk_mutex.with(|mut st: WalkState| { walk.DigBank.release(mut st.dig_bank, dig_id) })
+}
+
+/// Releases the ignore snapshot of every queued directory job before a stopped walk drops them.
+pub fn release_heap_digs(mut st: WalkState) {
+    let n: u64 = st.work_heap.len()
+    let i: u64 = 0
+    while i < n {
+        match (try st.work_heap.pop()) {
+            .Ok(it) => match move it {
+                .Dir(dt) => walk.DigBank.release(mut st.dig_bank, dt.dig_id),
+                .Files(_) => (),
+            },
+            .Err(NotFound {}) => break,
+        }
+        i += 1
+    }
+}
+
+/// Immutable per-run settings every worker of one sorted pool shares.
+priv struct SortedRun {
+    priv shown_prefix: std.bytes.Bytes,
+    priv glob_prefix: std.bytes.Bytes,
+    priv opts: view Options,
+    priv engine: view Engine,
+}
+
+/// The skip rules of one walk root: its exclude globs and inherited ignore state.
+@derive(Copy)
+priv struct SortedRules {
+    priv excludes: [walk.Glob],
+    priv root_ig: view walk.RootIgnore,
+}
+
+/// Shared handles and sizing of one sorted worker pool.
+priv struct SortedPool {
+    priv mutex: std.sync.Mutex<WalkState>,
+    priv wake: std.sync.Channel<()>,
+    priv captured: std.sync.Mutex<std.bytes.Bytes>,
+    priv cfg: WalkRunCfg,
+}
+
+/// One sorted worker's reusable buffers: its directory listing, match scratch and context ring.
+priv struct SortedWorker {
+    priv log: FragmentLog = FragmentLog {},
+    priv list: SortedListBufs,
+    priv scratch: std.bytes.Bytes,
+    priv ctx: Ctx,
+}
+
+/// The raw listing scratch one worker fills before splitting a directory into work.
+priv struct SortedListBufs {
+    priv dent: std.bytes.Bytes,
+    priv names: std.bytes.Bytes,
+    priv spans: Vec<walk.RawDirItem>,
+}
+
+/// Where a queued file batch's directory lives, for reopening it under the walk root.
+priv struct SortedDirRef {
+    priv rel: std.bytes.Bytes,
+    priv cstr: std.bytes.Bytes,
+    priv off: u32,
+}
+
+/// The directory handle and tree position whose listing partition_sorted_dir splits.
+@derive(Copy)
+priv struct SortedDir {
+    priv dir: view std.os.DirFd,
+    priv path_cstr: view std.bytes.Bytes,
+    priv rel_off: u32,
+    priv depth: u32,
+}
+
+/// One file batch of a listed directory: its slot in the sorted plan plus the buffers it fills.
+priv struct SortedBatchJob {
+    priv dir_id: u32,
+    priv dfs_key: u64,
+    priv step_idx: u32,
+    priv batch_idx: u32,
+    priv start_i: u64,
+    priv total_n: u64,
+    priv reserved: u64,
+    priv names: std.bytes.Bytes,
+    priv spans: Vec<walk.RawDirItem>,
+    priv out: std.bytes.Bytes,
+}
+
+/// A walked file too large to search inline, plus the batch slot its chunked output belongs to.
+priv struct SortedHugeJob {
+    priv fd: std.os.Fd,
+    priv size: u64,
+    priv dir_id: u32,
+    priv batch_idx: u32,
+}
+
+/// Batch-wide output state a chunked huge file carries across its chunks.
+@derive(Copy)
+priv struct SortedStreamProg {
+    priv first_seen: bool,
+    priv starts_sep: bool,
+}
+
+priv fn partition_sorted_dir(
+    sd: SortedDir, rel: [u8], names: std.bytes.Bytes, spans: [walk.RawDirItem],
+    run: SortedRun, rules: SortedRules, dig: walk.DirIgnore, mut walk_errors: Vec<str>,
+) -> (Vec<PendingChildDir>, Vec<FileBatch>, u32) needs { std.os.Libc } {
+    let subdirs: Vec<PendingChildDir> = []
+    let batches: Vec<FileBatch> = []
+    let cur_names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur_spans: Vec<walk.RawDirItem> = []
+    let glob_parent: std.bytes.Bytes = make_glob_parent_bytes(run.glob_prefix.view_of(), rel)
+    let ig_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let glob_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let descend: bool = can_descend_depth(run.opts, sd.depth.to_u64())
+    // A directory with no subdirectories (the common leaf package dir) keeps its plain files in
+    // one large sorted batch so the worker that listed it can search the whole directory inline
+    // with the open DirFd and reusable path buffer, avoiding per-batch task dispatch, directory
+    // reopen and duplicate shown-path allocation. Directories with children keep the small
+    // frontier batch size; `-z` keeps archive-extension files in tiny batches.
+    let has_dirs: bool = for sp in spans { if sp.kind is std.sys.FileKind.Dir { break true } } else { false }
+    let plain_batch_files: u64 = if sd.depth > 0u32 && !has_dirs && !run.opts.search_zip {
+        256u64
+    } else if sd.depth == 0u32 && !has_dirs && !run.opts.search_zip && flat_dir_wants_par(sd.dir, names, spans, run.opts) {
+        1u64
+    } else {
+        SORT_BATCH_FILES
+    }
+    let cur_zip: bool = false
+    let order_pos: u32 = 0
+    for sp in spans {
+        let is_dir: bool = sp.kind is std.sys.FileKind.Dir
+        let is_broken_sym: bool = run.opts.follow && (sp.kind is std.sys.FileKind.Symlink)
+        let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+        let leaf: [u8] = names.view_of()[off..off + len]
+        let keep: bool = keep_dir_entry(run.opts, rules.excludes, rules.root_ig, dig, glob_parent.view_of(), rel, leaf, sp, mut ig_scratch, mut glob_scratch)
+        if !keep { continue }
+        if is_broken_sym {
+            // A *kept* dangling link is diagnosed here too: `--files` never opens the file, so
+            // leaving it in a `FileBatch` would print the broken target and exit 0 instead of
+            // diagnosing it (`rg -L --files` reports it and exits 2). It never enters a batch, so
+            // the file-open path cannot report it a second time.
+            let eshown: std.bytes.Bytes = format_shown_leaf(run.shown_prefix.view_of(), rel, leaf, true)
+            walk_errors.push(fmt_errno_msg(eshown.view_of(), broken_symlink_errno(sd.dir, names, off, len)))
+            continue
+        }
+        if is_dir {
+            if !descend { continue }
+            if one_fs_crosses(run.opts, sd.dir, names, off, len) { continue }
+            if cur_spans.len() > 0 {
+                batches.push(FileBatch { names: move cur_names, spans: move cur_spans, order_pos })
+                cur_names = std.bytes.Bytes.new(); cur_spans = []; cur_zip = false; order_pos += 1
+            }
+            let lf: [u8] = names.view_of()[off..off + len]
+            let (crel, ccstr) = (join_rel_bytes(rel, lf), walk.join_path_cstr(sd.path_cstr, lf))
+            subdirs.push(PendingChildDir { rel: crel, path_cstr: ccstr, rel_off: sd.rel_off, order_pos })
+            order_pos += 1
+        } else {
+            let is_zip: bool = run.opts.search_zip && name_is_compressed(leaf)
+            if cur_spans.len() > 0 && run.opts.search_zip && is_zip != cur_zip {
+                batches.push(FileBatch { names: move cur_names, spans: move cur_spans, order_pos })
+                cur_names = std.bytes.Bytes.new(); cur_spans = []; cur_zip = false; order_pos += 1
+            }
+            let noff: u32 = cur_names.len().to_u32()
+            cur_names.push_bytes(names.view_of()[off..off + len])
+            cur_names.push_byte(0u8)
+            cur_spans.push(walk.RawDirItem { off: noff, len: sp.len, kind: sp.kind, hidden: sp.hidden })
+            if cur_spans.len() == 1 { cur_zip = is_zip }
+            let batch_limit: u64 = if run.opts.search_zip && cur_zip { PAR_ZIP_BATCH_FILES } else { plain_batch_files }
+            if cur_spans.len() >= batch_limit {
+                batches.push(FileBatch { names: move cur_names, spans: move cur_spans, order_pos })
+                cur_names = std.bytes.Bytes.new(); cur_spans = []; cur_zip = false; order_pos += 1
+            }
+        }
+    }
+    if cur_spans.len() > 0 {
+        batches.push(FileBatch { names: move cur_names, spans: move cur_spans, order_pos })
+        order_pos += 1
+    }
+    (subdirs, batches, order_pos)
+}
+
+priv fn flush_sorted_stream_out(
+    run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, cfg: WalkRunCfg,
+    dir_id: u32, batch_idx: u32, has_match: bool, printed_before: bool,
+    mut w: SortedWorker, mut out: std.bytes.Bytes, mut prog: SortedStreamProg,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    if !prog.first_seen && out.len() > 0 {
+        prog.first_seen = true
+        if !printed_before && (w.ctx.printed_any || has_match) { prog.starts_sep = true }
+    }
+    if out.len() >= cfg.sub_batch_cap {
+        let chunk_out: std.bytes.Bytes = move out
+        out = take_worker_out_buf(pool.mutex, run.opts.quiet)
+        let cb: BatchResult = BatchResult { out: chunk_out, errs: [], totals: Totals {}, matched: false, had_error: false, starts_with_sep: prog.starts_sep, set_printed_any: true }
+        prog.starts_sep = false; w.ctx.printed_any = true
+        post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move cb, false, 0, .None)
+    }
+}
+
+priv fn stream_huge_preflight(
+    shown: [u8], opts: Options, engine: Engine, paint: Paint, shape: Shape,
+    mut st: StreamState, from: u64, size: u64, read_step: u64,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+    fd: std.os.Fd, sink_mode: SinkMode,
+) -> Option<FileHit> needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    if opts.multiline {
+        return .Some(search_multiline_raw_carry(shown, opts, engine, mut scratch, mut out, mut ctx, paint, shape, fd, size, .Walked, sink_mode)?)
+    }
+    if st.remaining is .Some(left) {
+        let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+        if left == 0 && st.stop_line == 0 && (!passthru_on || budget_spent(opts.limit)) {
+            scratch.clear()
+            return .Some(finish_stream_ok(shown, opts, engine, st, size, mut out, mut ctx, paint, shape, sink_mode)?)
+        }
+    }
+    if size == 0 && scratch.len() > 0 && !(opts.encoding is Encoding.None) {
+        let (tc0, bskip) = Transcoder.sniff(opts.encoding, scratch.view_of())
+        if tc0.needs_decode() {
+            let raw_init: std.bytes.Bytes = move scratch
+            scratch = std.bytes.Bytes.new()
+            return .Some(stream_transcoded_raw_prefix(shown, opts, engine, st, tc0, bskip, move raw_init, mut out, mut ctx, paint, shape, fd, .Walked, sink_mode)?)
+        }
+    }
+    if !opts.text && scratch.len() > 0 {
+        let init_nul: u64 = find_nul_range(scratch.view_of(), 0, scratch.len())
+        if init_nul < scratch.len() {
+            let nul_abs: u64 = st.base + init_nul
+            if treat_as_binary(opts, .Walked) && binary_scans_full(opts) {
+                if st.binary_offset is .None { st.binary_offset = .Some(nul_abs) }
+            } else if read_step > READ_BLOCK || scratch.len() > READ_BLOCK {
+                return .Some(finish_huge_nul(shown, opts, engine, .Walked, nul_abs, from, mut st, mut scratch, mut out, mut ctx, paint, shape, fd, size, sink_mode)?)
+            } else {
+                st.binary_offset = .Some(nul_abs)
+                let raw_tc: Transcoder = Transcoder.passthrough()
+                return .Some(finish_stream_binary(shown, opts, engine, .Walked, nul_abs, mut raw_tc, mut st, mut scratch, mut out, mut ctx, paint, shape, fd, sink_mode)?)
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_stream_step(fd: std.os.Fd, mut buf: std.bytes.Bytes, step: u64, align_pos: Option<u64> = .None) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if step > READ_BLOCK {
+        if align_pos is .Some(pos) { read_chunk_aligned(fd, mut buf, pos, step)? } else { buf.read_from_fd(fd, step)? }
+    } else {
+        read_append(fd, mut buf, step, step)?
+    }
+}
+
+priv fn finish_stream_hit_nul(
+    shown: [u8], opts: Options, engine: Engine, nul_abs: u64, from: u64, size: u64, read_step: u64,
+    mut st: StreamState, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+    paint: Paint, shape: Shape, fd: std.os.Fd, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    if read_step > READ_BLOCK {
+        finish_huge_nul(shown, opts, engine, .Walked, nul_abs, from, mut st, mut scratch, mut out, mut ctx, paint, shape, fd, size, sink_mode)?
+    } else {
+        st.binary_offset = .Some(nul_abs)
+        let raw_tc: Transcoder = Transcoder.passthrough()
+        finish_stream_binary(shown, opts, engine, .Walked, nul_abs, mut raw_tc, mut st, mut scratch, mut out, mut ctx, paint, shape, fd, sink_mode)?
+    }
+}
+
+priv fn stream_walked_huge_sorted(
+    shown: [u8], move job: SortedHugeJob, run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+    mut out: std.bytes.Bytes, mut prog: SortedStreamProg, printed_before: bool,
+) -> FileHit needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
+    let SortedHugeJob { fd, size, dir_id, batch_idx } = move job
+    let cfg: WalkRunCfg = pool.cfg
+    defer std.os.close_quiet(move fd)
+    if tok.is_cancelled() { return no_hit() }
+    let shape: Shape = file_shape(run.opts)
+    let paint: Paint = make_paint(shown, run.opts, cfg.color, shape)
+    let st: StreamState = StreamState {
+        base: 0, line_no: 1, remaining: file_limit(run.opts), matched_lines: 0, matches: 0,
+        started: false, stopped: .None, stop_line: 0, done: false, binary_offset: .None,
+        bytes_printed: 0, start_ns: if run.opts.json || run.opts.stats { std.perf.now_ns() } else { 0 },
+    }
+    let from: u64 = 0
+    let read_step: u64 = if size == 0 { READ_BLOCK } else { CHUNK }
+    let align_nul: bool = chunk_aligns_nul(run.opts, .Walked, run.opts.text, read_step, size)
+    if w.scratch.cap() < read_step { w.scratch.reserve(read_step - w.scratch.len()) }
+    let pre: Option<FileHit> = stream_huge_preflight(shown, run.opts, run.engine, paint, shape, mut st, from, size, read_step, mut w.scratch, mut out, mut w.ctx, fd, .Buffer)?
+    match pre {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let hit_nul: Option<u64> = .None
+    loop {
+        if tok.is_cancelled() { return no_hit() }
+        if st.remaining is .Some(left) {
+            let passthru_on: bool = run.opts.passthru && ((run.opts.mode is Mode.Lines) || run.opts.json)
+            if left == 0 && st.stop_line == 0 && (!passthru_on || budget_spent(run.opts.limit)) { st.done = true }
+        }
+        if st.done { break }
+        let scan_len: u64 = if align_nul { aligned_read_block_len(st.base, w.scratch.len()) } else { w.scratch.len() }
+        let cut: u64 = last_line_end(w.scratch.view_of()[0..scan_len], from)
+        if cut > 0 {
+            stream_part(shown, run.opts, run.engine, mut st, mut out, mut w.ctx, paint, shape, w.scratch.view_of()[0..cut])?
+            w.scratch.consume(cut)
+            flush_sorted_stream_out(run, pool, tok, cfg, dir_id, batch_idx, st.matched_lines > 0, printed_before, mut w, mut out, mut prog)
+        }
+        from = scan_len - cut
+        if st.done { break }
+        if tok.is_cancelled() { return no_hit() }
+        let prev: u64 = w.scratch.len()
+        let align_pos: Option<u64> = if align_nul { .Some(st.base + prev) } else { .None }
+        let got: u64 = read_stream_step(fd, mut w.scratch, read_step, align_pos)?
+        if got == 0 {
+            if w.scratch.len() > 0 { stream_part(shown, run.opts, run.engine, mut st, mut out, mut w.ctx, paint, shape, w.scratch.view_of())?; w.scratch.clear() }
+            break
+        }
+        if !run.opts.text {
+            let nul_rel: u64 = find_nul_range(w.scratch.view_of(), prev, w.scratch.len())
+            if nul_rel < w.scratch.len() {
+                let nul_abs: u64 = st.base + nul_rel
+                if size > 0 && late_nul_named(run.opts, .Walked) {
+                    match open_late_nul_map(run.opts, .Walked, shape, nul_abs, st.base, fd) {
+                        .Some(map) => {
+                            defer { let _ = try std.ReadMap.close(move map); () }
+                            let raw: [u8] = std.ReadMap.view_of(map)
+                            w.scratch.clear()
+                            let text: Options = copy_options(run.opts)
+                            text.text = true
+                            text.binary = false
+                            st.binary_offset = .None
+                            while st.base < raw.len && !st.done && !tok.is_cancelled() {
+                                if step_mapped_chunk(shown, run.opts, text, run.engine, raw, mut st, mut w.scratch, mut out, mut w.ctx, paint, shape, fd, .Buffer, .Walked)? is .Some(hit) {
+                                    return hit
+                                }
+                                flush_sorted_stream_out(run, pool, tok, cfg, dir_id, batch_idx, st.matched_lines > 0, printed_before, mut w, mut out, mut prog)
+                            }
+                            if tok.is_cancelled() { return no_hit() }
+                            return finish_stream_ok(shown, text, run.engine, st, raw.len, mut out, mut w.ctx, paint, shape, .Buffer)?
+                        },
+                        .None => (),
+                    }
+                }
+                if treat_as_binary(run.opts, .Walked) && binary_scans_full(run.opts) {
+                    // Raw NUL bytes stay line content in `--json`/count: only `\n` breaks a line.
+                    if st.binary_offset is .None { st.binary_offset = .Some(nul_abs) }
+                } else { hit_nul = .Some(nul_abs); break }
+            }
+        }
+    }
+    match hit_nul {
+        .Some(nul_abs) => finish_stream_hit_nul(shown, run.opts, run.engine, nul_abs, from, size, read_step, mut st, mut w.scratch, mut out, mut w.ctx, paint, shape, fd, .Buffer)?,
+        .None => {
+            finish_stream_ok(shown, run.opts, run.engine, st, size, mut out, mut w.ctx, paint, shape, .Buffer)?
+        },
+    }
+}
+
+/// Whether a directory lives on a local Linux filesystem where a short read of a regular file
+/// is proof of EOF (local disk/tmpfs/overlay, not proc/sys/FUSE/NFS). Always `false` when
+/// `follow` is set so symlinks into `/proc`, `/sys`, FUSE, or NFS never inherit the parent's magic.
+pub fn lean_trusts_short_eof(dir: std.os.DirFd, follow: bool) -> bool needs { std.os.Libc } {
+    if follow || !std.os.linux() { return false }
+    let magic: u64 = try { dir.linux_fs_magic()? } catch { std.os.Errno { .. } => return false }
+    magic == 0xEF53u64
+        || magic == 0x5846_5342u64
+        || magic == 0x9123_683Eu64
+        || magic == 0x0102_1994u64
+        || magic == 0x794C_7630u64
+        || magic == 0x2FC1_2FC1u64
+}
+
+/// Single-open walked-file reader: on local Linux filesystems where a short read of a regular file
+/// proves EOF (`trust_short`), finishes `< cap_now` non-BOM files in one `read` without `fstat` or
+/// a trailing `read -> 0`. Full buffers (`>= cap_now`) and potential BOM bytes continue on the same
+/// already-open descriptor via `read_lean_fd_from_head` without closing, reopening, or rereading.
+pub fn lean_read_in_dir(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    mut scratch: std.bytes.Bytes, policy: ReadPolicy, trust_short: bool,
+) -> Load needs { std.os.Libc } {
+    if !trust_short || !(policy.known_size is .None) || !(policy.encoding is .Auto || policy.encoding is .None) {
+        return read_lean_in_dir(dir, names, off, len, mut scratch, policy)
+    }
+    if scratch.cap() < READ_BLOCK || scratch.cap() > WALKED_WHOLE_MAX {
+        scratch = std.bytes.Bytes.with_capacity(READ_BLOCK)
+    } else {
+        scratch.clear()
+    }
+    let cap_now: u64 = scratch.cap()
+    let opened: Result<std.os.Fd, i32> = try { .Ok(dir.open_file_at_in(names, off, len)?) } catch { std.os.Errno { code } => .Err(code) }
+    match move opened {
+        .Err(code) => Load.Failed { code },
+        .Ok(fd) => {
+            let got_res: Result<u64, i32> = try { .Ok(scratch.read_from_fd(fd, READ_BLOCK)?) } catch { std.os.Errno { code } => .Err(code) }
+            let got: u64 = match move got_res {
+                .Err(code) => { std.os.close_quiet(move fd); return Load.Failed { code } },
+                .Ok(n) => n,
+            }
+            let short_read: bool = got < cap_now
+            let needs_bom: bool = (policy.encoding is .Auto) && got > 0 && scratch.byte(0) >= 0xEFu8
+            if short_read && !needs_bom {
+                std.os.close_quiet(move fd)
+                if policy.binary is .Check {
+                    let nul: u64 = find_nul_range(scratch.view_of(), 0, got)
+                    if nul < got { return Load.Binary { at: nul, stream: nul >= READ_BLOCK } }
+                }
+                return Load.Whole
+            }
+            read_lean_fd_from_head(move fd, mut scratch, cap_now, got, got == 0, WALKED_WHOLE_MAX, policy)
+        },
+    }
+}
+
+/// Whether `opts`/`fcfg` use the sorted-walk direct fast path.
+priv fn is_par_direct_step(opts: Options, fcfg: WalkFileCfg) -> bool {
+    !opts.search_zip && !opts.null_data && !fcfg.early_64k && (opts.fragments is .None)
+        && is_direct_human(opts, fcfg.color, fcfg.shape)
+}
+
+/// Sorted-walk fast path: reuses the caller's `shown_buf` for direct-human whole-buffer files
+/// via `scan_human_block_reuse` (zero per-file path allocation), and otherwise falls back to
+/// the shared walked-file reader. Mirrors `search_walked_direct_reuse`'s common branch while
+/// preserving `WalkFileStep.Huge` for sorted frontier deferral.
+priv fn par_walked_step(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, trust_short_eof: bool, frag_bytes: [u8],
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+) -> WalkFileStep needs { std.os.Libc } {
+    let nr: bool = false
+    par_walked_step_in(dir, names, off, len, mut shown_buf, opts, engine, fcfg, trust_short_eof, frag_bytes, mut scratch, mut out, mut ctx, mut log, mut nr)
+}
+
+priv fn par_walked_step_in(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, trust_short_eof: bool, frag_bytes: [u8],
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+    mut non_replayable: bool,
+) -> WalkFileStep needs { std.os.Libc } {
+    if is_par_direct_step(opts, fcfg) {
+        let policy = read_policy(opts)
+        policy.expect_reg = fcfg.expect_reg
+        let loaded: Load = lean_read_in_dir(dir, names, off, len, mut scratch, policy, trust_short_eof)
+        match move loaded {
+            .Whole => {
+                let data: [u8] = scratch.view_of()
+                let limit: Option<u64> = file_limit(opts)
+                let res: Result<FileHit, i32> = try {
+                    let hh: HumanHit = scan_human_block_reuse(data, mut shown_buf, 1, opts, engine, limit, mut out)?
+                    let searched: u64 = if hh.matched_lines > 0 && reached_limit(hh.matched_lines, limit) { hh.last_full_end } else { data.len }
+                    .Ok(FileHit { matched: hh.matched_lines > 0, matched_lines: hh.matched_lines, matches: 0, searched })
+                } catch { std.os.Errno { code } => .Err(code) }
+                return WalkFileStep.Done { res }
+            },
+            .Huge { fd: hfd, size } => {
+                if size == 0 { non_replayable = true }
+                return WalkFileStep.Huge { fd: hfd, size, key: .None, existing_pos: 0 }
+            },
+            .Failed { code } => return WalkFileStep.Done { res: .Err(code) },
+            .Binary { at, stream, peek_len } => {
+                // Mirror `load_walked_in_dir` without re-reading the file: skip immediately when
+                // no complete line sits inside `BOM_PEEK`, reuse `scratch` for prefix / `--binary`
+                // checks, and jump straight into 64 KiB streaming when `can_stream` holds.
+                let can_stream: bool = stream || at >= READ_BLOCK
+                if !opts.binary && !can_stream {
+                    if !reports_walked_binary_prefix(opts, at, peek_len) || line_begin(scratch.view_of(), peek_len) == 0 {
+                        return WalkFileStep.Done { res: .Ok(no_hit()) }
+                    }
+                    let shown: [u8] = shown_buf.view_of()
+                    let res: Result<FileHit, i32> = try {
+                        let fd2: std.os.Fd = dir.open_file_at_in(names, off, len)?
+                        defer std.os.close_quiet(move fd2)
+                        .Ok(search_walked_binary_prefix_fd(shown, opts, engine, fcfg.color, fcfg.shape, at, peek_len, fd2, mut scratch, mut out, mut ctx, fcfg.sink_mode)?)
+                    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+                    return WalkFileStep.Done { res }
+                }
+                if opts.binary && (!can_stream || (binary_scans_full(opts) && !(at >= READ_BLOCK && late_nul_named(opts, .Walked)))) {
+                    let shown: [u8] = shown_buf.view_of()
+                    let res: Result<FileHit, i32> = try {
+                        let fd2: std.os.Fd = dir.open_file_at_in(names, off, len)?
+                        defer std.os.close_quiet(move fd2)
+                        .Ok(search_binary_fd(shown, opts, engine, fcfg.color, fcfg.shape, at, fd2, mut scratch, mut out, mut ctx, fcfg.sink_mode)?)
+                    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+                    return WalkFileStep.Done { res }
+                }
+                let shown: [u8] = shown_buf.view_of()
+                let sfcfg: WalkFileCfg = fcfg
+                sfcfg.early_64k = true
+                non_replayable = true
+                return search_walked_in_dir(dir, names, off, len, shown, opts, engine, sfcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log)
+            },
+            .HugeBom { fd: bfd, size, tc } => {
+                if size == 0 { non_replayable = true }
+                defer std.os.close_quiet(move bfd)
+                let shown: [u8] = shown_buf.view_of()
+                let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+                let res: Result<FileHit, i32> = try {
+                    .Ok(search_huge_bom(shown, opts, engine, tc, bfd, size, .Walked, mut scratch, mut out, mut ctx, paint, fcfg.shape, fcfg.sink_mode)?)
+                } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+                return WalkFileStep.Done { res }
+            },
+        }
+    }
+    let shown: [u8] = shown_buf.view_of()
+    non_replayable = true
+    search_walked_in_dir(dir, names, off, len, shown, opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log)
+}
+
+priv fn inline_huge_fd_search(
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, hfd: std.os.Fd, size: u64,
+    tok: std.tasks.CancelToken, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
+    let shape: Shape = fcfg.shape
+    let paint: Paint = make_paint(shown, opts, fcfg.color, shape)
+    let step: u64 = if size == 0 { READ_BLOCK } else { CHUNK }
+    let align_nul: bool = chunk_aligns_nul(opts, .Walked, opts.text, step, size)
+    if scratch.cap() < step { scratch.reserve(step - scratch.len()) }
+    let st: StreamState = StreamState {
+        base: 0, line_no: 1, remaining: file_limit(opts), matched_lines: 0, matches: 0,
+        started: false, stopped: .None, stop_line: 0, done: false, binary_offset: .None,
+        bytes_printed: 0, start_ns: if opts.json || opts.stats { std.perf.now_ns() } else { 0 },
+    }
+    let from: u64 = 0
+    let pre: Option<FileHit> = stream_huge_preflight(shown, opts, engine, paint, shape, mut st, from, size, step, mut scratch, mut out, mut ctx, hfd, fcfg.sink_mode)?
+    match pre {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    let hit_nul: Option<u64> = .None
+    loop {
+        if tok.is_cancelled() { return no_hit() }
+        if st.remaining is .Some(left) {
+            let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+            if left == 0 && st.stop_line == 0 && (!passthru_on || budget_spent(opts.limit)) { st.done = true }
+        }
+        if st.done { break }
+        let scan_len: u64 = if align_nul { aligned_read_block_len(st.base, scratch.len()) } else { scratch.len() }
+        let cut: u64 = last_line_end(scratch.view_of()[0..scan_len], from)
+        if cut > 0 {
+            stream_part(shown, opts, engine, mut st, mut out, mut ctx, paint, shape, scratch.view_of()[0..cut])?
+            scratch.consume(cut)
+        }
+        from = scan_len - cut
+        if st.done { break }
+        if tok.is_cancelled() { return no_hit() }
+        let prev: u64 = scratch.len()
+        let align_pos: Option<u64> = if align_nul { .Some(st.base + prev) } else { .None }
+        let got: u64 = read_stream_step(hfd, mut scratch, step, align_pos)?
+        if got == 0 {
+            if scratch.len() > 0 { stream_part(shown, opts, engine, mut st, mut out, mut ctx, paint, shape, scratch.view_of())?; scratch.clear() }
+            break
+        }
+        if !opts.text {
+            let nul_rel: u64 = find_nul_range(scratch.view_of(), prev, scratch.len())
+            if nul_rel < scratch.len() {
+                let nul_abs: u64 = st.base + nul_rel
+                if size > 0 && late_nul_named(opts, .Walked) {
+                    if finish_late_nul(shown, opts, engine, nul_abs, mut st, mut scratch, mut out, mut ctx, paint, shape, hfd, fcfg.sink_mode, .Walked)? is .Some(hit) {
+                        return hit
+                    }
+                }
+                if treat_as_binary(opts, .Walked) && binary_scans_full(opts) {
+                    if st.binary_offset is .None { st.binary_offset = .Some(nul_abs) }
+                } else { hit_nul = .Some(nul_abs); break }
+            }
+        }
+    }
+    match hit_nul {
+        .Some(nul_abs) => finish_stream_hit_nul(shown, opts, engine, nul_abs, from, size, step, mut st, mut scratch, mut out, mut ctx, paint, shape, hfd, fcfg.sink_mode)?,
+        .None => finish_stream_ok(shown, opts, engine, st, size, mut out, mut ctx, paint, shape, fcfg.sink_mode)?,
+    }
+}
+
+priv fn run_inline_huge_fd(
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, move hfd: std.os.Fd, size: u64,
+    tok: std.tasks.CancelToken, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+) -> Result<FileHit, i32> needs { std.os.Libc, std.tasks.Tasks } {
+    defer std.os.close_quiet(move hfd)
+    if tok.is_cancelled() { return .Ok(no_hit()) }
+    try {
+        .Ok(inline_huge_fd_search(shown, opts, engine, fcfg, hfd, size, tok, mut scratch, mut out, mut ctx)?)
+    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+}
+
+priv enum InlineBatch {
+    Bail
+    Done { res: BatchResult }
+    Partial { res: BatchResult, next_idx: u64 }
+}
+
+priv fn try_inline_batch(
+    dir: std.os.DirFd, dir_rel: [u8], fb: FileBatch, move init_out: std.bytes.Bytes,
+    run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+) -> InlineBatch needs { std.os.Libc, std.tasks.Tasks } {
+    if run.opts.mode is .Files { return .Bail }
+    let cfg: WalkRunCfg = pool.cfg
+    let shape: Shape = file_shape(run.opts)
+    let fcfg: WalkFileCfg = WalkFileCfg { color: cfg.color, shape, early_64k: is_early_stream(run.opts, shape), sink_mode: .Buffer }
+    // Decline speculative inline processing outside the direct fast path because
+    // `search_walked_in_dir` does not report whether a `.Done` step drained a one-shot stream.
+    if !is_par_direct_step(run.opts, fcfg) { return .Bail }
+    let trust_short: bool = lean_trusts_short_eof(dir, run.opts.follow)
+    let need_path: bool = !(run.opts.quiet && !run.opts.json)
+    let out: std.bytes.Bytes = move init_out
+    out.clear()
+    let errs: Vec<str> = []
+    let totals: Totals = Totals {}
+    let matched: bool = false
+    let had_error: bool = false
+    let starts_sep: bool = false
+    let first_seen: bool = false
+    let consumed_stream: bool = false
+    let shown_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if need_path { 128 } else { 0 })
+    let shown_prefix_len: u64 = 0
+    if need_path {
+        format_shown_dir_into(mut shown_buf, run.shown_prefix.view_of(), dir_rel)
+        shown_prefix_len = shown_buf.len()
+    }
+    w.ctx.printed_any = false
+    for i in 0..fb.spans.len() {
+        if tok.is_cancelled() { break }
+        let sp: walk.RawDirItem = fb.spans[i]
+        let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+        if file_exceeds_max_size(dir, fb.names, off, len, run.opts) { continue }
+        if need_path {
+            shown_buf.truncate(shown_prefix_len)
+            shown_buf.push_bytes(fb.names.view_of()[off..off + len])
+        }
+        let lb: u64 = out.len(); let pb: bool = w.ctx.printed_any
+        // A FileKind.File swapped to a FIFO returned as Load.Whole (plain UTF-8 under scratch.cap(),
+        // up to WALKED_WHOLE_MAX, or UTF-8 BOM up to READ_BLOCK + 2) or a short-read Load.Binary is
+        // closed without replayability metadata; Load.Huge and Load.HugeBom with size == 0 set
+        // step_nr (size == 0 also covers huge regular transcoded files).
+        let step_nr: bool = !(sp.kind is std.sys.FileKind.File)
+        let res: Result<FileHit, i32> = match par_walked_step_in(dir, fb.names, off, len, mut shown_buf, run.opts, run.engine, fcfg, trust_short && (sp.kind is std.sys.FileKind.File), b"", mut w.scratch, mut out, mut w.ctx, mut w.log, mut step_nr) {
+            .Huge { fd: hfd, size, .. } => {
+                if size == 0 {
+                    consumed_stream = true
+                    run_inline_huge_fd(shown_buf.view_of(), run.opts, run.engine, fcfg, move hfd, size, tok, mut w.scratch, mut out, mut w.ctx)
+                } else {
+                    // Never stream a huge regular file to EOF into the reorder buffer inline: close
+                    // it and queue the remaining spans after preserving any completed prefix.
+                    std.os.close_quiet(move hfd)
+                    shrink_scratch_if_large(mut w.scratch)
+                    if consumed_stream && i > 0 {
+                        return .Partial { res: BatchResult { out, errs, totals, matched, had_error, starts_with_sep: starts_sep, set_printed_any: w.ctx.printed_any }, next_idx: i }
+                    }
+                    return .Bail
+                }
+            },
+            .Done { res: r } => {
+                if step_nr { consumed_stream = true }
+                r
+            },
+        };
+        match res {
+            .Err(code) => {
+                had_error = true
+                if !run.opts.no_messages {
+                    let ep: std.bytes.Bytes = format_shown_leaf(run.shown_prefix.view_of(), dir_rel, fb.names.view_of()[off..off + len], true)
+                    errs.push(fmt_errno_msg(ep.view_of(), code))
+                }
+            },
+            .Ok(hit) => {
+                if record_hit(mut totals, hit) { matched = true; if run.opts.stop_on_match() { tok.cancel(); break } }
+                if !first_seen && out.len() > lb { first_seen = true; if !pb && w.ctx.printed_any { starts_sep = true } }
+            },
+        }
+        shrink_scratch_if_large(mut w.scratch)
+        if i + 1 < fb.spans.len() && out.len() >= cfg.sub_batch_cap {
+            if consumed_stream {
+                return .Partial { res: BatchResult { out, errs, totals, matched, had_error, starts_with_sep: starts_sep, set_printed_any: w.ctx.printed_any }, next_idx: i + 1 }
+            }
+            return .Bail
+        }
+    }
+    InlineBatch.Done { res: BatchResult { out, errs, totals, matched, had_error, starts_with_sep: starts_sep, set_printed_any: w.ctx.printed_any } }
+}
+
+/// Split the inline head of a batch at `split_idx` so the unprocessed spans and later batches are
+/// re-queued behind the already-completed prefix; every position after `p0` shifts up by one.
+priv fn split_inline_batch_head(
+    mut subdirs: Vec<PendingChildDir>, move batches: Vec<FileBatch>, total_steps: u32, split_idx: u64,
+) -> (Vec<FileBatch>, u32) requires batches.len() > 0 && split_idx > 0 && split_idx < batches[0].spans.len() && total_steps < std.u32.MAX {
+    let b_in: Vec<FileBatch> = move batches
+    let rev: Vec<FileBatch> = Vec.with_capacity(b_in.len())
+    while (try b_in.pop()) is .Ok(item) { rev.push(move item) }
+    let b0: FileBatch = try { rev.pop()? } catch { NotFound {} => return ([], total_steps) }
+    let p0: u32 = b0.order_pos
+    let tail_spans: Vec<walk.RawDirItem> = Vec.with_capacity(b0.spans.len() - split_idx)
+    let ti: u64 = split_idx
+    while ti < b0.spans.len() {
+        tail_spans.push(b0.spans[ti])
+        ti += 1u64
+    }
+    let out_batches: Vec<FileBatch> = Vec.with_capacity(rev.len() + 2u64)
+    out_batches.push(FileBatch { names: std.bytes.Bytes.new(), spans: [], order_pos: p0 })
+    out_batches.push(FileBatch { names: b0.names, spans: tail_spans, order_pos: p0 + 1u32 })
+    while (try rev.pop()) is .Ok(rest) {
+        let rp: u32 = rest.order_pos + 1u32
+        out_batches.push(FileBatch { names: rest.names, spans: rest.spans, order_pos: rp })
+    }
+    for si in 0..subdirs.len() {
+        if subdirs[si].order_pos > p0 { subdirs[si].order_pos += 1u32 }
+    }
+    (out_batches, total_steps + 1u32)
+}
+
+priv fn publish_failed_dir(
+    walk_mutex: std.sync.Mutex<WalkState>, wake_ch: std.sync.Channel<()>,
+    captured_out: std.sync.Mutex<std.bytes.Bytes>, tok: std.tasks.CancelToken,
+    opts: Options, cfg: WalkRunCfg, dir_id: u32, disp_dir: str,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let we_h: Vec<Vec<str>> = [[disp_dir.clone()]]
+    let lease: FlushLease = walk_mutex.with(|mut st: WalkState| -> FlushLease {
+        let we: Vec<str> = try { we_h.pop()? } catch { NotFound {} => [] }
+        publish_dir_plan(mut st, dir_id, 0, std.bytes.Bytes.new(), std.bytes.Bytes.new(), 0, walk.DirIgnore.root(false), [], move we, [], [], 0, .None, true, opts, cfg.max_free_bufs)
+        claim_flush_and_wakes(mut st, opts, cfg)
+    })
+    run_flush_lease(move lease, walk_mutex, wake_ch, captured_out, tok, opts, cfg)
+}
+
+priv struct DirPlanBox {
+    priv depth: u32, priv rel: std.bytes.Bytes, priv path_cstr: std.bytes.Bytes, priv ig: walk.DirIgnore, priv ancestors: Vec<DevIno>, priv walk_errors: Vec<str>,
+    priv subdirs: Vec<PendingChildDir>, priv batches: Vec<FileBatch>, priv inline_b0: Option<BatchResult>,
+}
+
+priv fn process_sorted_dir(
+    move dt: DirTask, move init_out: std.bytes.Bytes, root_dir: std.os.DirFd, root_path: [u8],
+    run: SortedRun, rules: SortedRules, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let DirTask { dir_id, depth: dt_depth, rel, path_cstr, rel_off, dig_id: dt_dig, ancestors: dt_anc_in, inline_ok, .. } = move dt
+    let cfg: WalkRunCfg = pool.cfg
+    let dt_anc: Vec<DevIno> = move dt_anc_in
+    if tok.is_cancelled() {
+        release_sorted_dig(pool.mutex, dt_dig)
+        let lease: FlushLease = pool.mutex.with(|mut st: WalkState| -> FlushLease {
+            if st.pending_units > 0 { st.pending_units -= 1 }
+            claim_flush_and_wakes(mut st, run.opts, cfg)
+        })
+        run_flush_lease(move lease, pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg)
+        return
+    }
+    let disp_dir: str = join_root_rel(root_path, rel.view_of())
+    let ig: walk.DirIgnore = take_dig(pool.mutex, dt_dig)
+    let opened: Result<std.os.DirFd, i32> = try { .Ok(walk.open_dir_under_opt(root_dir, path_cstr, rel_off, run.opts.follow)?) } catch { std.os.Errno { code } => .Err(code) }
+    let sub_dir: std.os.DirFd = match move opened {
+        .Err(code) => { publish_failed_dir(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, fmt_errno_msg(disp_dir, code)); return },
+        .Ok(d) => move d,
+    }
+    defer std.os.DirFd.close_quiet(move sub_dir)
+    if run.opts.follow {
+        if dir_dev_ino(sub_dir) is .Some(cid) {
+            if ancestors_contain(dt_anc.view_of(), cid) {
+                publish_failed_dir(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, fmt_loop_msg(disp_dir))
+                return
+            }
+            dt_anc.push(cid)
+        }
+    }
+    let dots_res: Result<walk.DirMeta, i32> = try { .Ok(bgrep_list_dir_raw(sub_dir, run.opts, ListCfg { has_excludes: rules.excludes.len > 0, sort_entries: !run.opts.stop_on_match() }, mut w.list.dent, mut w.list.names, mut w.list.spans)?) } catch { std.os.Errno { code } => .Err(code) }
+    let dots: walk.DirMeta = match dots_res {
+        .Err(code) => { publish_failed_dir(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, fmt_errno_msg(disp_dir, code)); return },
+        .Ok(d) => d,
+    }
+    let walk_errors: Vec<str> = []
+    if !run.opts.no_ignore {
+        let _ = ig.extend_in_dir_options(sub_dir, disp_dir, rel.view_of(), dots, gitignore_policy(run.opts), ignore_opts(run.opts), mut walk_errors)
+        resolve_walk_errors(mut walk_errors)
+    }
+    let split: SortedDir = SortedDir { dir: sub_dir, path_cstr, rel_off, depth: dt_depth }
+    let (subdirs, batches, total_steps) = partition_sorted_dir(split, rel.view_of(), w.list.names, w.list.spans.view_of(), run, rules, ig, mut walk_errors)
+    shrink_dir_buf_if_large(mut w.list.dent)
+    shrink_dir_buf_if_large(mut w.list.names)
+    let do_inline: bool = inline_ok && batches.len() > 0 && ((subdirs.len() == 0 && batches.len() == 1) || batches[0].spans.len() <= 8) && !tok.is_cancelled() && total_steps < std.u32.MAX
+    let (inline_b0, batches, total_steps, spare_buf): (Option<BatchResult>, Vec<FileBatch>, u32, std.bytes.Bytes) = if do_inline {
+        let ib: InlineBatch = try_inline_batch(sub_dir, rel.view_of(), batches[0], move init_out, run, pool, tok, mut w)
+        match move ib {
+            .Bail => (.None, move batches, total_steps, std.bytes.Bytes.new()),
+            .Done { res } => (.Some(move res), move batches, total_steps, std.bytes.Bytes.new()),
+            .Partial { res, next_idx } => {
+                let (nb, ns): (Vec<FileBatch>, u32) = split_inline_batch_head(mut subdirs, move batches, total_steps, next_idx)
+                (.Some(move res), move nb, ns, std.bytes.Bytes.new())
+            },
+        }
+    } else {
+        (.None, move batches, total_steps, move init_out)
+    }
+    let plan_h: Vec<DirPlanBox> = [DirPlanBox { depth: dt_depth, rel, path_cstr, ig, ancestors: dt_anc, walk_errors, subdirs, batches, inline_b0 }]
+    let rec_h: Vec<std.bytes.Bytes> = if spare_buf.cap() > 0 { [move spare_buf] } else { [] }
+    let lease: FlushLease = pool.mutex.with(|mut st: WalkState| -> FlushLease {
+        if st.free_bufs.len() < cfg.max_free_bufs {
+            if (try rec_h.pop()) is .Ok(b) { st.free_bufs.push(move b) }
+        }
+        if (try plan_h.pop()) is .Ok(p) {
+            publish_dir_plan(mut st, dir_id, p.depth, move p.rel, move p.path_cstr, rel_off, move p.ig, move p.ancestors, move p.walk_errors, move p.subdirs, move p.batches, total_steps, move p.inline_b0, true, run.opts, cfg.max_free_bufs)
+        }
+        claim_flush_and_wakes(mut st, run.opts, cfg)
+    })
+    run_flush_lease(move lease, pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg)
+}
+
+priv fn post_dir_reopen_error(
+    code: i32, move job: SortedBatchJob, dir_rel: [u8],
+    run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let SortedBatchJob { dir_id, batch_idx, start_i, total_n, reserved, names, spans, out, .. } = move job
+    let errs: Vec<str> = []
+    if !run.opts.no_messages && start_i < total_n {
+        let sp0: walk.RawDirItem = spans[start_i]
+        let sh0: std.bytes.Bytes = format_shown_leaf(run.shown_prefix.view_of(), dir_rel, names.view_of()[sp0.off.to_u64()..(sp0.off + sp0.len).to_u64()], true)
+        errs.push(fmt_errno_msg(sh0.view_of(), code))
+    }
+    let eb: BatchResult = BatchResult { out, errs, totals: Totals {}, matched: false, had_error: true, starts_with_sep: false, set_printed_any: false }
+    post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, pool.cfg, dir_id, batch_idx, move eb, true, reserved, .None)
+}
+
+priv fn process_sorted_files(
+    move ft: FileTask, move init_out: std.bytes.Bytes, dref: SortedDirRef, root_dir: std.os.DirFd,
+    run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken, mut w: SortedWorker,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let FileTask { dir_id, dfs_key, step_idx, batch_idx, at, names, spans, reserved, .. } = move ft
+    let out: std.bytes.Bytes = move init_out
+    out.clear()
+    w.ctx.printed_any = false
+    let start_i: u64 = at.to_u64()
+    let total_n: u64 = spans.len()
+
+    if run.opts.mode is .Files {
+        if (run.opts.max_filesize is .Some(_)) && dref.rel.len() > 0 {
+            let fdir_res: Result<std.os.DirFd, i32> = try { .Ok(walk.open_dir_under_opt(root_dir, dref.cstr, dref.off, run.opts.follow)?) } catch { std.os.Errno { code } => .Err(code) }
+            match move fdir_res {
+                .Ok(fdir) => {
+                    defer std.os.DirFd.close_quiet(move fdir)
+                    emit_files_batch(fdir, true, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok)
+                },
+                .Err(code) => post_dir_reopen_error(code, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok),
+            }
+        } else {
+            emit_files_batch(root_dir, dref.rel.len() == 0, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok)
+        }
+        return
+    }
+
+    if dref.rel.len() == 0 {
+        search_sorted_batch(root_dir, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok, mut w)
+        return
+    }
+    let bdir_res: Result<std.os.DirFd, i32> = try { .Ok(walk.open_dir_under_opt(root_dir, dref.cstr, dref.off, run.opts.follow)?) } catch { std.os.Errno { code } => .Err(code) }
+    let bdir: std.os.DirFd = match move bdir_res {
+        .Ok(d) => move d,
+        .Err(code) => {
+            post_dir_reopen_error(code, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok)
+            return
+        },
+    }
+    defer std.os.DirFd.close_quiet(move bdir)
+    search_sorted_batch(bdir, SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: move out }, dref.rel.view_of(), run, pool, tok, mut w)
+}
+
+priv fn emit_files_batch(
+    fdir: std.os.DirFd, can_stat: bool, move job: SortedBatchJob, dir_rel: [u8], run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: out_in } = move job
+    let cfg: WalkRunCfg = pool.cfg
+    let out: std.bytes.Bytes = move out_in
+    let errs: Vec<str> = []
+    let totals: Totals = Totals {}
+    let matched: bool = false
+    let shown_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if !run.opts.quiet { 128 } else { 0 })
+    let shown_prefix_len: u64 = 0
+    if !run.opts.quiet {
+        format_shown_dir_into(mut shown_buf, run.shown_prefix.view_of(), dir_rel)
+        shown_prefix_len = shown_buf.len()
+    }
+    for i in start_i..total_n {
+        if tok.is_cancelled() { break }
+        let sp: walk.RawDirItem = spans[i]
+        if can_stat && file_exceeds_max_size(fdir, names, sp.off.to_u64(), sp.len.to_u64(), run.opts) { continue }
+        if !run.opts.quiet {
+            shown_buf.truncate(shown_prefix_len)
+            shown_buf.push_bytes(names.view_of()[sp.off.to_u64()..(sp.off + sp.len).to_u64()])
+            push_path(mut out, shown_buf.view_of(), run.opts, cfg.color)
+        }
+        matched = true
+        if run.opts.stop_on_match() { tok.cancel(); break }
+        if i + 1 < total_n && out.len() >= cfg.sub_batch_cap {
+            let pb: BatchResult = BatchResult { out, errs, totals, matched, had_error: false, starts_with_sep: false, set_printed_any: true }
+            let cont: FileTask = FileTask { dir_id, dfs_key, step_idx, batch_idx, at: (i + 1).to_u32(), names, spans, reserved: 0, deferred_huge: false }
+            post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move pb, false, reserved, .Some(cont))
+            return
+        }
+    }
+    let db: BatchResult = BatchResult { out, errs, totals, matched, had_error: false, starts_with_sep: false, set_printed_any: matched && !run.opts.quiet }
+    post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move db, true, reserved, .None)
+}
+
+priv fn search_sorted_batch(
+    bdir: std.os.DirFd, move job: SortedBatchJob, dir_rel: [u8], run: SortedRun, pool: SortedPool, tok: std.tasks.CancelToken,
+    mut w: SortedWorker,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let SortedBatchJob { dir_id, dfs_key, step_idx, batch_idx, start_i, total_n, reserved, names, spans, out: init_out } = move job
+    let cfg: WalkRunCfg = pool.cfg
+    let out: std.bytes.Bytes = move init_out
+    let errs: Vec<str> = []
+    let totals: Totals = Totals {}
+    let matched: bool = false
+    let had_error: bool = false
+    let prog: SortedStreamProg = SortedStreamProg { first_seen: false, starts_sep: false }
+    let need_path: bool = !(run.opts.quiet && !run.opts.json)
+    let shape: Shape = file_shape(run.opts)
+    let fcfg: WalkFileCfg = WalkFileCfg { color: cfg.color, shape, early_64k: is_early_stream(run.opts, shape), sink_mode: .Buffer }
+    let trust_short: bool = lean_trusts_short_eof(bdir, run.opts.follow)
+    let shown_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if need_path { 128 } else { 0 })
+    let shown_prefix_len: u64 = 0
+    if need_path {
+        format_shown_dir_into(mut shown_buf, run.shown_prefix.view_of(), dir_rel)
+        shown_prefix_len = shown_buf.len()
+    }
+    for i in start_i..total_n {
+        if tok.is_cancelled() { break }
+        let sp: walk.RawDirItem = spans[i]
+        let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+        if file_exceeds_max_size(bdir, names, off, len, run.opts) { continue }
+        if need_path {
+            shown_buf.truncate(shown_prefix_len)
+            shown_buf.push_bytes(names.view_of()[off..off + len])
+        }
+        let lb: u64 = out.len(); let pb: bool = w.ctx.printed_any
+        let defer_huge: bool = false
+        let res: Result<FileHit, i32> = match par_walked_step(bdir, names, off, len, mut shown_buf, run.opts, run.engine, fcfg, trust_short && (sp.kind is std.sys.FileKind.File), b"", mut w.scratch, mut out, mut w.ctx, mut w.log) {
+            .Done { res: r } => r,
+            .Huge { fd: hfd, size, key: _, existing_pos: _ } => {
+                // A size == 0 non-regular or unknown-size fd cannot be closed and reopened safely:
+                // that would lose its already-read prefix or break a one-shot writer.
+                let can_now: bool = size == 0 || (i == start_i && pool.mutex.with(|mut st: WalkState| -> bool {
+                    is_exact_frontier_step(st, dir_id, step_idx) || live_reorder_bytes(st) < cfg.caps.soft_cap
+                }))
+                if !can_now { std.os.close_quiet(move hfd); defer_huge = true; .Ok(no_hit()) }
+                else {
+                    try { .Ok(stream_walked_huge_sorted(shown_buf.view_of(), SortedHugeJob { fd: move hfd, size, dir_id, batch_idx }, run, pool, tok, mut w, mut out, mut prog, pb)?) }
+                    catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+                }
+            },
+        }
+        if defer_huge {
+            let partial: BatchResult = BatchResult { out, errs, totals, matched, had_error, starts_with_sep: prog.starts_sep, set_printed_any: w.ctx.printed_any }
+            let cont: FileTask = FileTask { dir_id, dfs_key, step_idx, batch_idx, at: i.to_u32(), names, spans, reserved: 0, deferred_huge: i == start_i }
+            post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move partial, false, reserved, .Some(cont))
+            return
+        }
+        match res {
+            .Err(code) => {
+                if code == std.os.EPIPE {
+                    pool.mutex.with(|mut st: WalkState| { st.epipe = true; release_heap_digs(mut st); st.work_heap.clear(); st.pending_units = 0 })
+                    tok.cancel(); pool.wake.close(); break
+                }
+                had_error = true
+                if !run.opts.no_messages {
+                    let ep: std.bytes.Bytes = format_shown_leaf(run.shown_prefix.view_of(), dir_rel, names.view_of()[off..off + len], true)
+                    errs.push(fmt_errno_msg(ep.view_of(), code))
+                }
+            },
+            .Ok(hit) => {
+                if record_hit(mut totals, hit) { matched = true; if run.opts.stop_on_match() { tok.cancel(); break } }
+                if !prog.first_seen && out.len() > lb { prog.first_seen = true; if !pb && w.ctx.printed_any { prog.starts_sep = true } }
+            },
+        }
+        shrink_scratch_if_large(mut w.scratch)
+        if i + 1 < total_n && out.len() >= cfg.sub_batch_cap && !tok.is_cancelled() {
+            let partial: BatchResult = BatchResult { out, errs, totals, matched, had_error, starts_with_sep: prog.starts_sep, set_printed_any: w.ctx.printed_any }
+            let cont: FileTask = FileTask { dir_id, dfs_key, step_idx, batch_idx, at: (i + 1).to_u32(), names, spans, reserved: 0, deferred_huge: false }
+            post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move partial, false, reserved, .Some(cont))
+            return
+        }
+    }
+    let fb: BatchResult = BatchResult { out, errs, totals, matched, had_error, starts_with_sep: prog.starts_sep, set_printed_any: w.ctx.printed_any }
+    post_batch_chunk(pool.mutex, pool.wake, pool.captured, tok, run.opts, cfg, dir_id, batch_idx, move fb, true, reserved, .None)
+}
+
+priv fn run_sorted_worker(
+    root_dir: std.os.DirFd, root_path: [u8], run: SortedRun, rules: SortedRules, pool: SortedPool, tok: std.tasks.CancelToken,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let cfg: WalkRunCfg = pool.cfg
+    let w: SortedWorker = SortedWorker {
+        list: SortedListBufs { dent: std.bytes.Bytes.new(), names: std.bytes.Bytes.new(), spans: [] },
+        scratch: std.bytes.Bytes.new(),
+        ctx: Ctx.new(run.opts.before, run.opts.after),
+    }
+    loop {
+        let cancelled_now: bool = tok.is_cancelled()
+        let pop: PopOutcome = pool.mutex.with(|mut st: WalkState| -> PopOutcome {
+            pop_work_item(mut st, cfg, PopCfg { cancelled: cancelled_now, quiet: run.opts.quiet })
+        })
+        match move pop {
+            .Done => { pool.wake.close(); break },
+            .Wait => {
+                if (try pool.wake.recv()) is .Err(_) {
+                    let cancelled_wait: bool = tok.is_cancelled()
+                    let done_now: bool = pool.mutex.with(|mut st: WalkState| -> bool {
+                        if st.parked_waiters > 0 { st.parked_waiters -= 1 }
+                        st.pending_units == 0 || cancelled_wait || st.epipe || st.write_errno != 0
+                    })
+                    if done_now { break }
+                }
+            },
+            .Work { item, out_buf, dir_rel, dir_cstr, rel_off } => match move item {
+                .Dir(dt) => process_sorted_dir(move dt, move out_buf, root_dir, root_path, run, rules, pool, tok, mut w),
+                .Files(ft) => process_sorted_files(move ft, move out_buf, SortedDirRef { rel: move dir_rel, cstr: move dir_cstr, off: rel_off }, root_dir, run, pool, tok, mut w),
+            },
+        }
+    }
+}

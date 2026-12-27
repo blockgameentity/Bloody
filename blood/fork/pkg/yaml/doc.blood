@@ -1,0 +1,836 @@
+/// Public types, flat 16-byte tape layout, Core Schema lazy accessors, and parse entry points
+/// for YAML 1.2.2 (`namespace yaml`).
+namespace yaml
+
+/// Specific failure category reported in [[Error]].
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Syntax,
+    UnexpectedEof,
+    InvalidUtf8,
+    InvalidEscape,
+    InvalidIndent,
+    InvalidTab,
+    InvalidDirective,
+    DuplicateKey,
+    UndefinedAlias,
+    MultipleDocuments,
+    ImplicitKeyTooLong,
+    DepthLimit,
+    NodeLimit,
+    AliasLimit,
+    DecodedLimit,
+    InputTooLarge,
+}
+
+/// Diagnostic returned when YAML parsing fails, with 1-based line and Unicode scalar column plus
+/// a 0-based byte offset into the input.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub line: u64,
+    pub col: u64,
+    pub offset: u64,
+    pub msg: str,
+}
+
+/// Limits and behavioral flags controlling [[Doc]] parsing and alias resolution.
+@derive(Copy, Eq)
+pub struct Options {
+    pub max_depth: u64 = 128,
+    pub max_nodes: u64 = 1_000_000,
+    pub max_alias_expansions: u64 = 10_000,
+    pub max_decoded_bytes: u64 = 67_108_864,
+    pub max_input_bytes: u64 = 268_435_456,
+    pub allow_duplicate_keys: bool = true,
+    pub validate_aliases: bool = false,
+    pub hash_seed: u64 = 0,
+}
+
+/// Returns the default YAML 1.2.2 parsing [[Options]].
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Formatting options for [[emit_with]] and [[emit_with_src]].
+@derive(Copy, Eq)
+pub struct EmitOptions {
+    pub indent: u8 = 2,
+    pub explicit_start: bool = false,
+    pub canonical: bool = false,
+}
+
+/// Returns the default YAML emission [[EmitOptions]].
+pub fn EmitOptions.default() -> EmitOptions {
+    EmitOptions {}
+}
+
+/// Discriminant of a node inside a parsed [[Doc]].
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Doc,
+    Map,
+    Seq,
+    Scalar,
+    Alias,
+}
+
+/// Original syntactic style of a `Scalar` node.
+@derive(Copy, Eq, Show)
+pub enum ScalarStyle {
+    Plain,
+    Single,
+    Double,
+    Literal,
+    Folded,
+}
+
+/// Compact 4-byte handle identifying one node inside its owning [[Doc]].
+@derive(Copy, Eq, Show)
+pub struct NodeId {
+    pub idx: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Internal 16-byte tape layout & parser scratch types
+// ---------------------------------------------------------------------------
+
+priv const KIND_MASK: u32 = 0x07u32
+priv const KIND_DOC: u32 = 0u32
+priv const KIND_MAP: u32 = 1u32
+priv const KIND_SEQ: u32 = 2u32
+priv const KIND_SCALAR: u32 = 3u32
+priv const KIND_ALIAS: u32 = 4u32
+
+priv const STYLE_SHIFT: u32 = 4u32
+priv const STYLE_MASK: u32 = 0x0Fu32
+priv const STYLE_PLAIN: u32 = 0u32
+priv const STYLE_SINGLE: u32 = 1u32
+priv const STYLE_DOUBLE: u32 = 2u32
+priv const STYLE_LITERAL: u32 = 3u32
+priv const STYLE_FOLDED: u32 = 4u32
+
+priv const FLAG_IN_ARENA: u32 = 1u32 << 9u32
+priv const FLAG_HAS_ANCHOR: u32 = 1u32 << 10u32
+priv const FLAG_HAS_TAG: u32 = 1u32 << 11u32
+priv const FLAG_FLOW: u32 = 1u32 << 12u32
+priv const FLAG_DOC_START: u32 = 1u32 << 13u32
+priv const FLAG_DOC_END: u32 = 1u32 << 14u32
+
+priv const ALIAS_UNRESOLVED: u32 = 0xFFFF_FFFFu32
+priv const TAG_IN_ARENA: u32 = 1u32 << 31u32
+priv const TAG_LEN_MASK: u32 = 0x7FFF_FFFFu32
+priv const MAX_SAFE_INPUT: u64 = 0x3FFF_FFFFu64
+priv const MAX_IMPLICIT_KEY_CHARS: u64 = 1024u64
+
+// Frame kinds in bits 0..4 of `Frame.kind_flags`.
+priv const FK_MASK: u16 = 0x0Fu16
+priv const FK_DOC: u16 = 0u16
+priv const FK_BMAP: u16 = 1u16
+priv const FK_BMAP_VAL: u16 = 2u16
+priv const FK_BMAP_EXP_KEY: u16 = 3u16
+priv const FK_BMAP_AFTER_EXP_KEY: u16 = 4u16
+priv const FK_BSEQ: u16 = 5u16
+priv const FK_BSEQ_ITEM: u16 = 6u16
+priv const FK_FMAP: u16 = 7u16
+priv const FK_FSEQ: u16 = 8u16
+priv const FK_FSEQ_PAIR: u16 = 9u16
+
+// Frame flags in bits 4..15 of `Frame.kind_flags`.
+priv const FF_INDENTLESS: u16 = 0x0010u16
+priv const FF_EXPECT_SEP: u16 = 0x0020u16
+priv const FF_EXPECT_VAL: u16 = 0x0040u16
+priv const FF_EXPECT_COLON: u16 = 0x0080u16
+priv const FF_IN_KEY: u16 = 0x0100u16
+priv const FF_HAS_OUTER_PROP: u16 = 0x0200u16
+priv const FF_IS_EXPLICIT: u16 = 0x1000u16
+
+// `TagHandle.flags` bits.
+priv const TH_DEFAULT_PRIMARY: u8 = 1u8
+priv const TH_DEFAULT_SECONDARY: u8 = 2u8
+priv const TH_USER: u8 = 4u8
+
+/// Exact 16-byte flat node record stored in [[Doc]].
+@derive(Copy)
+@repr(C)
+priv struct RawNode {
+    priv hdr: u32,
+    priv aux: u32,
+    priv start: u32,
+    priv len: u32,
+}
+
+/// Optional anchor and tag spans for a node; stored sorted by ascending `node_idx`.
+/// Bit 31 of `tag_len` ([[TAG_IN_ARENA]]) marks tags stored in `Doc.arena`.
+@derive(Copy)
+priv struct NodeProps {
+    priv node_idx: u32,
+    priv anchor_start: u32,
+    priv anchor_len: u32,
+    priv tag_start: u32,
+    priv tag_len: u32,
+}
+
+/// Anchor declaration stored sorted by ascending `node_idx` (preorder tape order, which also
+/// groups entries monotonically by `doc_idx`).
+@derive(Copy)
+priv struct AnchorEntry {
+    priv name_start: u32,
+    priv name_len: u32,
+    priv node_idx: u32,
+    priv doc_idx: u32,
+}
+
+/// Explicit container frame on the iterative parser stack.
+@derive(Copy)
+priv struct Frame {
+    priv node_idx: u32,
+    priv count: u32,
+    priv indent: i32,
+    priv kind_flags: u16,
+}
+
+/// Active `%TAG` handle mapping for the current document.
+@derive(Copy)
+priv struct TagHandle {
+    priv handle_start: u32,
+    priv handle_len: u32,
+    priv prefix_start: u32,
+    priv prefix_len: u32,
+    priv flags: u8,
+}
+
+/// Anchor and/or tag parsed immediately before a node or block collection.
+@derive(Copy)
+priv struct PendingProp {
+    priv has_anchor: bool,
+    priv has_tag: bool,
+    priv anchor_start: u32,
+    priv anchor_len: u32,
+    priv tag_start: u32,
+    priv tag_len: u32,
+    priv line_start: u64,
+}
+
+/// Reusable scratch buffers retained across repeated parses (`frames`, `tag_handles`, outer
+/// property stack, duplicate-key classes, and per-document anchor lookup index).
+pub struct ParseScratch {
+    priv frames: buf<Frame>,
+    priv tag_handles: buf<TagHandle>,
+    priv outer_props: buf<PendingProp>,
+    priv keys: KeyClasses,
+    priv anchor_tab: buf<u32>,
+    priv anchor_hashes: buf<u64>,
+}
+
+/// Creates an empty [[ParseScratch]] with no initial heap allocation.
+pub fn ParseScratch.new() -> ParseScratch {
+    ParseScratch {
+        frames: std.buf.new<Frame>(),
+        tag_handles: std.buf.new<TagHandle>(),
+        outer_props: std.buf.new<PendingProp>(),
+        keys: empty_key_classes(),
+        anchor_tab: std.buf.new<u32>(),
+        anchor_hashes: std.buf.new<u64>(),
+    }
+}
+
+/// Clears all entries in `scratch` while keeping allocated capacity for reuse.
+pub fn ParseScratch.clear(mut scratch: ParseScratch) {
+    scratch.frames.clear()
+    scratch.tag_handles.clear()
+    scratch.outer_props.clear()
+    clear_key_classes(mut scratch.keys)
+    scratch.anchor_tab.clear()
+    scratch.anchor_hashes.clear()
+}
+
+/// Parsed YAML 1.2.2 document stream stored as a flat tape of 16-byte nodes.
+///
+/// Use [[parse]] / [[Doc.parse]] / [[Doc.parse_into]] to populate `src` for self-contained
+/// accessors, or [[Doc.parse_view_into]] / [[Doc.parse_bytes_view_into]] to leave `src` empty and
+/// read scalars zero-copy via the `*_with` accessors passing the caller's byte slice.
+pub struct Doc {
+    priv src: std.bytes.Bytes,
+    priv has_src: bool,
+    priv src_len: u64,
+    priv nodes: buf<RawNode>,
+    priv arena: std.bytes.Bytes,
+    priv props: buf<NodeProps>,
+    priv docs: buf<NodeId>,
+    priv anchors: buf<AnchorEntry>,
+    priv max_alias_expansions: u64,
+}
+
+/// Creates an empty [[Doc]] with no initial heap allocation.
+pub fn Doc.new() -> Doc {
+    Doc {
+        src: std.bytes.Bytes.new(),
+        has_src: false,
+        src_len: 0u64,
+        nodes: std.buf.new<RawNode>(),
+        arena: std.bytes.Bytes.new(),
+        props: std.buf.new<NodeProps>(),
+        docs: std.buf.new<NodeId>(),
+        anchors: std.buf.new<AnchorEntry>(),
+        max_alias_expansions: 10_000u64,
+    }
+}
+
+/// Clears all parsed nodes and retained buffers while keeping their backing capacity.
+pub fn Doc.reset(mut doc: Doc) {
+    doc.src.clear()
+    doc.has_src = false
+    doc.src_len = 0u64
+    doc.nodes.clear()
+    doc.arena.clear()
+    doc.props.clear()
+    doc.docs.clear()
+    doc.anchors.clear()
+}
+
+@inline(always)
+priv fn empty_bytes() -> [u8] { "" }
+
+@inline(always)
+priv fn prop_empty() -> PendingProp {
+    PendingProp {
+        has_anchor: false,
+        has_tag: false,
+        anchor_start: 0u32,
+        anchor_len: 0u32,
+        tag_start: 0u32,
+        tag_len: 0u32,
+        line_start: 0u64,
+    }
+}
+
+@inline(always)
+priv fn prop_is_empty(pp: PendingProp) -> bool {
+    !pp.has_anchor && !pp.has_tag
+}
+
+// ---------------------------------------------------------------------------
+// Parse entry points
+// ---------------------------------------------------------------------------
+
+/// Parses a single YAML 1.2.2 document from `input` using default [[Options]].
+pub fn parse(input: str) -> Doc fails { Error } {
+    Doc.parse_with(input, Options.default())?
+}
+
+/// Parses a single YAML 1.2.2 document from UTF-8 `input` bytes using default [[Options]].
+pub fn parse_bytes(input: [u8]) -> Doc fails { Error } {
+    Doc.parse_bytes_with(input, Options.default())?
+}
+
+/// Parses a single YAML 1.2.2 document from `input` using `options`.
+pub fn parse_with(input: str, options: Options) -> Doc fails { Error } {
+    Doc.parse_with(input, options)?
+}
+
+/// Parses a single YAML 1.2.2 document from UTF-8 `input` bytes using `options`.
+pub fn parse_bytes_with(input: [u8], options: Options) -> Doc fails { Error } {
+    Doc.parse_bytes_with(input, options)?
+}
+
+/// Parses a YAML 1.2.2 stream (zero or more documents) from `input` using default [[Options]].
+pub fn parse_all(input: str) -> Doc fails { Error } {
+    Doc.parse_all_with(input, Options.default())?
+}
+
+/// Parses a YAML 1.2.2 stream from UTF-8 `input` bytes using default [[Options]].
+pub fn parse_all_bytes(input: [u8]) -> Doc fails { Error } {
+    Doc.parse_all_bytes_with(input, Options.default())?
+}
+
+/// Parses a YAML 1.2.2 stream from `input` using `options`.
+pub fn parse_all_with(input: str, options: Options) -> Doc fails { Error } {
+    Doc.parse_all_with(input, options)?
+}
+
+/// Parses a YAML 1.2.2 stream from UTF-8 `input` bytes using `options`.
+pub fn parse_all_bytes_with(input: [u8], options: Options) -> Doc fails { Error } {
+    Doc.parse_all_bytes_with(input, options)?
+}
+
+/// Parses a single YAML 1.2.2 document from `input` using default [[Options]].
+pub fn Doc.parse(input: str) -> Doc fails { Error } {
+    Doc.parse_with(input, Options.default())?
+}
+
+/// Parses a single YAML 1.2.2 document from `input` bytes using default [[Options]].
+pub fn Doc.parse_bytes(input: [u8]) -> Doc fails { Error } {
+    Doc.parse_bytes_with(input, Options.default())?
+}
+
+/// Parses a single YAML 1.2.2 document from `input` with `options`.
+pub fn Doc.parse_with(input: str, options: Options) -> Doc fails { Error } {
+    Doc.parse_bytes_with(input, options)?
+}
+
+/// Parses a single YAML 1.2.2 document from `input` bytes with `options`.
+pub fn Doc.parse_bytes_with(input: [u8], options: Options) -> Doc fails { Error } {
+    let scratch: ParseScratch = ParseScratch.new()
+    let doc: Doc = Doc.new()
+    parse_into_core(input, options, false, true, mut scratch, mut doc)?
+    doc
+}
+
+/// Parses a YAML 1.2.2 stream from `input` using default [[Options]].
+pub fn Doc.parse_all(input: str) -> Doc fails { Error } {
+    Doc.parse_all_with(input, Options.default())?
+}
+
+/// Parses a YAML 1.2.2 stream from `input` bytes using default [[Options]].
+pub fn Doc.parse_all_bytes(input: [u8]) -> Doc fails { Error } {
+    Doc.parse_all_bytes_with(input, Options.default())?
+}
+
+/// Parses a YAML 1.2.2 stream from `input` with `options`.
+pub fn Doc.parse_all_with(input: str, options: Options) -> Doc fails { Error } {
+    Doc.parse_all_bytes_with(input, options)?
+}
+
+/// Parses a YAML 1.2.2 stream from `input` bytes with `options`.
+pub fn Doc.parse_all_bytes_with(input: [u8], options: Options) -> Doc fails { Error } {
+    let scratch: ParseScratch = ParseScratch.new()
+    let doc: Doc = Doc.new()
+    parse_into_core(input, options, true, true, mut scratch, mut doc)?
+    doc
+}
+
+/// Parses a single YAML document into `doc`, copying `input` into `doc`'s retained source buffer.
+pub fn Doc.parse_into(input: str, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    let bytes: [u8] = input
+    parse_into_core(bytes, Options.default(), false, true, mut scratch, mut doc)?
+}
+
+/// Parses a single YAML document into `doc`, copying `input` into `doc`'s retained source buffer.
+pub fn Doc.parse_bytes_into(input: [u8], mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(input, Options.default(), false, true, mut scratch, mut doc)?
+}
+
+/// Parses a single YAML document into `doc` with `options`, copying `input` into `doc`.
+pub fn Doc.parse_into_with(input: str, options: Options, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    let bytes: [u8] = input
+    parse_into_core(bytes, options, false, true, mut scratch, mut doc)?
+}
+
+/// Parses a single YAML document into `doc` with `options`, copying `input` bytes into `doc`.
+pub fn Doc.parse_bytes_into_with(input: [u8], options: Options, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(input, options, false, true, mut scratch, mut doc)?
+}
+
+/// Parses a multi-document stream into `doc`, copying `input` into `doc`.
+pub fn Doc.parse_all_into(input: str, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    let bytes: [u8] = input
+    parse_into_core(bytes, Options.default(), true, true, mut scratch, mut doc)?
+}
+
+/// Parses a multi-document stream into `doc`, copying `input` bytes into `doc`.
+pub fn Doc.parse_all_bytes_into(input: [u8], mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(input, Options.default(), true, true, mut scratch, mut doc)?
+}
+
+/// Zero-copy parse of a single YAML document into `doc` without copying `src` into `doc`.
+/// Pass the same `src` slice to `*_with` accessors such as [[Doc.as_bytes_with]].
+pub fn Doc.parse_view_into(src: [u8], mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(src, Options.default(), false, false, mut scratch, mut doc)?
+}
+
+/// Alias of [[Doc.parse_view_into]] for zero-copy byte-slice parsing.
+pub fn Doc.parse_bytes_view_into(src: [u8], mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(src, Options.default(), false, false, mut scratch, mut doc)?
+}
+
+/// Zero-copy parse of a single YAML document into `doc` with `options`.
+pub fn Doc.parse_view_into_with(src: [u8], options: Options, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(src, options, false, false, mut scratch, mut doc)?
+}
+
+/// Zero-copy parse of a multi-document YAML stream into `doc` without copying `src`.
+pub fn Doc.parse_all_view_into(src: [u8], mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(src, Options.default(), true, false, mut scratch, mut doc)?
+}
+
+/// Zero-copy parse of a multi-document YAML stream into `doc` with `options`.
+pub fn Doc.parse_all_view_into_with(src: [u8], options: Options, mut scratch: ParseScratch, mut doc: Doc) fails { Error } {
+    parse_into_core(src, options, true, false, mut scratch, mut doc)?
+}
+
+// ---------------------------------------------------------------------------
+// Structural & tape inspection accessors
+// ---------------------------------------------------------------------------
+
+/// Number of documents in the parsed stream (`0` for an empty or comment-only stream).
+@inline(always)
+pub fn Doc.doc_count(doc: Doc) -> u64 {
+    doc.docs.len()
+}
+
+/// The `Doc` wrapper node for document `i`, or `.None` if out of range.
+@inline(always)
+pub fn Doc.doc_id(doc: Doc, i: u64) -> Option<NodeId> {
+    if i < doc.docs.len() { .Some(doc.docs.get(i)) } else { .None }
+}
+
+/// The root content node of document `i`, or `.None` if out of range or empty.
+@inline(always)
+pub fn Doc.doc_root(doc: Doc, i: u64) -> Option<NodeId> {
+    if i >= doc.docs.len() { return .None }
+    let did: NodeId = doc.docs.get(i)
+    doc.first_child(did)
+}
+
+/// The root content node of the first document, or `.None` for an empty stream.
+@inline(always)
+pub fn Doc.root_id(doc: Doc) -> Option<NodeId> {
+    doc.doc_root(0u64)
+}
+
+/// Total number of raw nodes stored in the flat tape (including `Doc` wrapper nodes).
+@inline(always)
+pub fn Doc.node_count(doc: Doc) -> u64 {
+    doc.nodes.len()
+}
+
+/// Raw header word of tape slot `i`, or `0` if out of range.
+@inline(always)
+priv fn node_hdr(doc: Doc, i: u64) -> u32 {
+    if i < doc.nodes.len() { doc.nodes.get(i).hdr } else { 0u32 }
+}
+
+@inline(always)
+priv fn is_container_kind(kind: u32) -> bool {
+    kind == KIND_MAP || kind == KIND_SEQ || kind == KIND_DOC
+}
+
+/// Exclusive end tape index of the closed node `idx`.
+@inline(always)
+priv fn node_end(nodes: buf<RawNode>, idx: u64) -> u64 {
+    let nd = nodes.get(idx)
+    if is_container_kind(nd.hdr & KIND_MASK) { nd.aux.to_u64() } else { idx + 1 }
+}
+
+/// Kind of node `id` (defaults to `.Scalar` if `id` is out of range).
+@inline(always)
+pub fn Doc.kind(doc: Doc, id: NodeId) -> NodeKind {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .Scalar }
+    let k: u32 = doc.nodes.get(idx).hdr & KIND_MASK
+    if k == KIND_DOC { .Doc }
+    else if k == KIND_MAP { .Map }
+    else if k == KIND_SEQ { .Seq }
+    else if k == KIND_ALIAS { .Alias }
+    else { .Scalar }
+}
+
+/// Syntactic style of a `Scalar` node (defaults to `.Plain` for non-scalars).
+@inline(always)
+pub fn Doc.scalar_style(doc: Doc, id: NodeId) -> ScalarStyle {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .Plain }
+    let nd: RawNode = doc.nodes.get(idx)
+    if (nd.hdr & KIND_MASK) != KIND_SCALAR { return .Plain }
+    let st: u32 = (nd.hdr >> STYLE_SHIFT) & STYLE_MASK
+    if st == STYLE_SINGLE { .Single }
+    else if st == STYLE_DOUBLE { .Double }
+    else if st == STYLE_LITERAL { .Literal }
+    else if st == STYLE_FOLDED { .Folded }
+    else { .Plain }
+}
+
+/// `true` when `id` is a flow-style mapping (`{...}`) or sequence (`[...]`).
+@inline(always)
+pub fn Doc.is_flow(doc: Doc, id: NodeId) -> bool {
+    let idx: u64 = id.idx.to_u64()
+    idx < doc.nodes.len() && (doc.nodes.get(idx).hdr & FLAG_FLOW) != 0u32
+}
+
+/// Direct child count (`2 * pairs` for `Map`, alternating key and value; `0` for scalars/aliases).
+@inline(always)
+pub fn Doc.child_count(doc: Doc, id: NodeId) -> u64 {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return 0u64 }
+    let nd: RawNode = doc.nodes.get(idx)
+    if is_container_kind(nd.hdr & KIND_MASK) { nd.len.to_u64() } else { 0 }
+}
+
+/// Number of key/value pairs in a `Map` node (`0` for non-maps).
+@inline(always)
+pub fn Doc.pair_count(doc: Doc, id: NodeId) -> u64 {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return 0u64 }
+    let nd: RawNode = doc.nodes.get(idx)
+    if (nd.hdr & KIND_MASK) == KIND_MAP { (nd.len >> 1u32).to_u64() } else { 0u64 }
+}
+
+/// First direct child of a container (`Doc`, `Map`, `Seq`), or `.None` if empty or a leaf.
+@inline(always)
+pub fn Doc.first_child(doc: Doc, id: NodeId) -> Option<NodeId> {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    let nd: RawNode = doc.nodes.get(idx)
+    if is_container_kind(nd.hdr & KIND_MASK) && nd.len > 0 {
+        let next: u64 = idx + 1u64
+        if next < nd.aux.to_u64() && next < doc.nodes.len() {
+            return .Some(NodeId { idx: next.to_u32() })
+        }
+    }
+    .None
+}
+
+/// Exclusive end tape index of `id`'s subtree (`id.idx + 1` for leaves).
+@inline(always)
+pub fn Doc.subtree_end(doc: Doc, id: NodeId) -> u32 {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return id.idx }
+    node_end(doc.nodes, idx).to_u32()
+}
+
+/// Node immediately following `id`'s subtree in the flat tape, or `.None` at tape end.
+/// Pair with [[Doc.child_count]] or [[Doc.next_child]] when iterating inside a specific parent.
+@inline(always)
+pub fn Doc.next_sibling(doc: Doc, id: NodeId) -> Option<NodeId> {
+    let end: u32 = doc.subtree_end(id)
+    if end.to_u64() < doc.nodes.len() { .Some(NodeId { idx: end }) } else { .None }
+}
+
+/// Next direct child of `parent` after `cur`, or `.None` when `cur` is the last child
+/// (or `parent` is out of range / `cur` is not strictly after `parent`).
+@inline(always)
+pub fn Doc.next_child(doc: Doc, parent: NodeId, cur: NodeId) -> Option<NodeId> {
+    if parent.idx.to_u64() >= doc.nodes.len() || cur.idx <= parent.idx { return .None }
+    let end: u32 = doc.subtree_end(cur)
+    let pend: u32 = doc.subtree_end(parent)
+    if end < pend && end.to_u64() < doc.nodes.len() { .Some(NodeId { idx: end }) } else { .None }
+}
+
+/// Returns the `i`-th direct child of `id` (`Seq` element, `Doc` root, or alternating `Map`
+/// key/value slot), or `.None` if out of bounds.
+pub fn Doc.at(doc: Doc, id: NodeId, i: u64) -> Option<NodeId> {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    let nd: RawNode = doc.nodes.get(idx)
+    if !is_container_kind(nd.hdr & KIND_MASK) { return .None }
+    if i >= nd.len.to_u64() { return .None }
+    let cur: u64 = idx + 1u64
+    let end: u64 = nd.aux.to_u64()
+    let step: u64 = 0u64
+    while step < i && cur < end && cur < doc.nodes.len() {
+        cur = node_end(doc.nodes, cur)
+        step += 1u64
+    }
+    if cur < end && cur < doc.nodes.len() { .Some(NodeId { idx: cur.to_u32() }) } else { .None }
+}
+
+/// Looks up the value for scalar key `key` in a `Map` node (last matching key wins). Matches the
+/// decoded text of a key, following a key written as an alias to its target.
+pub fn Doc.get(doc: Doc, id: NodeId, key: str) -> Option<NodeId> {
+    if !doc.has_src { return .None }
+    doc.get_with(doc.src.view_of(), id, key)
+}
+
+/// Zero-copy-source variant of [[Doc.get]] for documents parsed with [[Doc.parse_view_into]].
+pub fn Doc.get_with(doc: Doc, src: [u8], id: NodeId, key: str) -> Option<NodeId> {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    let nd: RawNode = doc.nodes.get(idx)
+    if (nd.hdr & KIND_MASK) != KIND_MAP { return .None }
+    let kb: [u8] = key
+    let klen: u64 = kb.len
+    let end: u64 = nd.aux.to_u64()
+    let cur: u64 = idx + 1u64
+    let found: Option<NodeId> = .None
+    while cur < end && cur < doc.nodes.len() {
+        let kn: RawNode = doc.nodes.get(cur)
+        let kk: u32 = kn.hdr & KIND_MASK
+        let val_idx = if is_container_kind(kk) { kn.aux.to_u64() } else { cur + 1 }
+        if val_idx >= end || val_idx >= doc.nodes.len() { break }
+        let target: RawNode = kn
+        if kk == KIND_ALIAS {
+            if doc.resolve(NodeId { idx: cur.to_u32() }) is .Some(t) { target = doc.nodes.get(t.idx.to_u64()) }
+        }
+        if (target.hdr & KIND_MASK) == KIND_SCALAR && target.len.to_u64() == klen {
+            if node_slice_checked(doc, src, target) is .Some(got) {
+                if std.bytes.eq(got, kb) {
+                    found = .Some(NodeId { idx: val_idx.to_u32() })
+                }
+            }
+        }
+        cur = node_end(doc.nodes, val_idx)
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, property & alias accessors
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn find_props(props: buf<NodeProps>, node_idx: u32) -> Option<NodeProps> {
+    let lo: u64 = 0u64
+    let hi: u64 = props.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let e: NodeProps = props.get(mid)
+        if e.node_idx == node_idx {
+            return .Some(e)
+        } else if e.node_idx < node_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn slice_src_checked(src: [u8], s: u64, l: u64) -> Option<[u8]> from { src } {
+    if s <= src.len && l <= src.len - s { .Some(src[s..s + l]) } else { .None }
+}
+
+@inline(always)
+priv fn node_slice_checked(doc: Doc, src: [u8], nd: RawNode) -> Option<[u8]> from { doc, src } {
+    let s: u64 = nd.start.to_u64()
+    let l: u64 = nd.len.to_u64()
+    if (nd.hdr & FLAG_IN_ARENA) != 0u32 {
+        slice_src_checked(doc.arena.view_of(), s, l)
+    } else {
+        slice_src_checked(src, s, l)
+    }
+}
+
+@inline(always)
+priv fn tag_slice(
+    arena: std.bytes.Bytes, src: [u8], tag_start: u32, tag_len: u32,
+) -> Option<[u8]> from { arena, src } {
+    let tl = (tag_len & TAG_LEN_MASK).to_u64()
+    if tl == 0 { return .None }
+    let ts = tag_start.to_u64()
+    if (tag_len & TAG_IN_ARENA) != 0 {
+        slice_src_checked(arena.view_of(), ts, tl)
+    } else {
+        slice_src_checked(src, ts, tl)
+    }
+}
+
+/// Decoded UTF-8 bytes of a `Scalar` (or name bytes of an `Alias`), or empty for containers or
+/// when `src` is shorter than the referenced span.
+@inline
+pub fn Doc.as_bytes_with(doc: Doc, src: [u8], id: NodeId) -> [u8] from { doc, src } {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return empty_bytes() }
+    let nd: RawNode = doc.nodes.get(idx)
+    let k: u32 = nd.hdr & KIND_MASK
+    if k != KIND_SCALAR && k != KIND_ALIAS { return empty_bytes() }
+    match node_slice_checked(doc, src, nd) {
+        .Some(bs) => bs,
+        .None => empty_bytes(),
+    }
+}
+
+/// Alias of [[Doc.as_bytes_with]].
+@inline(always)
+pub fn Doc.bytes_of(doc: Doc, src: [u8], id: NodeId) -> [u8] from { doc, src } {
+    doc.as_bytes_with(src, id)
+}
+
+/// Decoded UTF-8 bytes of a `Scalar` (or name bytes of an `Alias`), reading `doc`'s owned source.
+/// Returns empty on view-parsed documents without a retained source copy.
+@inline(always)
+pub fn Doc.as_bytes(doc: Doc, id: NodeId) -> [u8] from { doc } {
+    if !doc.has_src { return empty_bytes() }
+    doc.as_bytes_with(doc.src.view_of(), id)
+}
+
+/// Owned `str` copy of a `Scalar` node, or `.None` for non-scalars or view-parsed documents.
+pub fn Doc.as_str(doc: Doc, id: NodeId) -> Option<str> {
+    if !doc.has_src { return .None }
+    doc.as_str_with(doc.src.view_of(), id)
+}
+
+/// Zero-copy-source variant of [[Doc.as_str]].
+pub fn Doc.as_str_with(doc: Doc, src: [u8], id: NodeId) -> Option<str> {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    let nd: RawNode = doc.nodes.get(idx)
+    if (nd.hdr & KIND_MASK) != KIND_SCALAR { return .None }
+    let .Some(bs) = node_slice_checked(doc, src, nd) else { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(bs)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Anchor name bytes attached to `id` (without `&`), or `.None`.
+pub fn Doc.anchor(doc: Doc, id: NodeId) -> Option<[u8]> from { doc } {
+    if !doc.has_src { return .None }
+    doc.anchor_with(doc.src.view_of(), id)
+}
+
+/// Zero-copy-source variant of [[Doc.anchor]].
+pub fn Doc.anchor_with(doc: Doc, src: [u8], id: NodeId) -> Option<[u8]> from { doc, src } {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    if (doc.nodes.get(idx).hdr & FLAG_HAS_ANCHOR) == 0u32 { return .None }
+    let .Some(pp) = find_props(doc.props, id.idx) else { return .None }
+    if pp.anchor_len == 0u32 { return .None }
+    slice_src_checked(src, pp.anchor_start.to_u64(), pp.anchor_len.to_u64())
+}
+
+/// Resolved tag bytes attached to `id` (without `<` / `>`), or `.None`.
+pub fn Doc.tag(doc: Doc, id: NodeId) -> Option<[u8]> from { doc } {
+    if !doc.has_src { return .None }
+    doc.tag_with(doc.src.view_of(), id)
+}
+
+/// Zero-copy-source variant of [[Doc.tag]].
+pub fn Doc.tag_with(doc: Doc, src: [u8], id: NodeId) -> Option<[u8]> from { doc, src } {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    if (doc.nodes.get(idx).hdr & FLAG_HAS_TAG) == 0u32 { return .None }
+    let .Some(pp) = find_props(doc.props, id.idx) else { return .None }
+    tag_slice(doc.arena, src, pp.tag_start, pp.tag_len)
+}
+
+/// Alias name bytes of an `Alias` node (without `*`), or `.None` for other kinds.
+pub fn Doc.alias_name(doc: Doc, id: NodeId) -> Option<[u8]> from { doc } {
+    if !doc.has_src { return .None }
+    doc.alias_name_with(doc.src.view_of(), id)
+}
+
+/// Zero-copy-source variant of [[Doc.alias_name]].
+pub fn Doc.alias_name_with(doc: Doc, src: [u8], id: NodeId) -> Option<[u8]> from { doc, src } {
+    let idx: u64 = id.idx.to_u64()
+    if idx >= doc.nodes.len() { return .None }
+    let nd: RawNode = doc.nodes.get(idx)
+    if (nd.hdr & KIND_MASK) != KIND_ALIAS { return .None }
+    node_slice_checked(doc, src, nd)
+}
+
+/// Resolves an `Alias` node to its target node, respecting `Options.max_alias_expansions`.
+/// Returns `.Some(id)` unchanged for non-alias nodes, and `.None` if unresolved or over budget.
+pub fn Doc.resolve(doc: Doc, id: NodeId) -> Option<NodeId> {
+    let budget: u64 = doc.max_alias_expansions
+    doc.resolve_with_budget(id, mut budget)
+}
+
+/// Resolves an `Alias` node while decrementing a caller-owned expansion `budget`.
+pub fn Doc.resolve_with_budget(doc: Doc, id: NodeId, mut budget: u64) -> Option<NodeId> {
+    let cur: u64 = id.idx.to_u64()
+    while cur < doc.nodes.len() {
+        let nd: RawNode = doc.nodes.get(cur)
+        if (nd.hdr & KIND_MASK) != KIND_ALIAS {
+            return .Some(NodeId { idx: cur.to_u32() })
+        }
+        if nd.aux == ALIAS_UNRESOLVED || budget == 0u64 {
+            return .None
+        }
+        budget -= 1u64
+        cur = nd.aux.to_u64()
+    }
+    .None
+}

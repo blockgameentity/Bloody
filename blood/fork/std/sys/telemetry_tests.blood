@@ -1,0 +1,418 @@
+/// Tests for `std.sys.HostTelemetry`: the cgroup v2, PSI and `/proc/stat` parsers on valid,
+/// edge, `max`, overflowing and malformed input, the entitlement and carrier-cap math, a scripted
+/// layer, and one live reading of this host.
+namespace std.sys.telemetry_tests;
+
+@target(os: "linux", os: "macos")
+priv extern service TelemetryFifo {
+    fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+}
+
+fn cpu_max_is(s: str, quota: u64, period: u64) -> bool {
+    let (q, p) = std.sys.parse_cgroup_cpu_max(s)
+    q == quota && p == period
+}
+
+fn cpu_stat_is(s: str, nr: u64, us: u64) -> bool {
+    let (a, b) = std.sys.parse_cgroup_cpu_stat(s)
+    a == nr && b == us
+}
+
+fn proc_stat_is(s: str, total: u64, steal: u64) -> bool {
+    let (t, st) = std.sys.parse_proc_stat_cpu_totals(s)
+    t == total && st == steal
+}
+
+fn entitlement_is(snap: std.sys.TelemetrySnapshot, p: u32, c_pm: u32) -> bool {
+    let (pe, ce) = std.sys.effective_entitlement(snap)
+    pe == p && ce == c_pm
+}
+
+test "parse_cgroup_cpu_max reads quotas, max, defaults and refuses malformed input as unlimited" {
+    assert cpu_max_is("max 100000", 0, 100000)
+    assert cpu_max_is("max 100000\n", 0, 100000)
+    assert cpu_max_is("max", 0, 100000)
+    assert cpu_max_is("max 50000", 0, 50000)
+    assert cpu_max_is("150000 100000", 150000, 100000)
+    assert cpu_max_is("200000 100000\n", 200000, 100000)
+    assert cpu_max_is("  230000\t100000  \r\n", 230000, 100000)
+    assert cpu_max_is("150000", 150000, 100000)
+    assert cpu_max_is("150000\n", 150000, 100000)
+    assert cpu_max_is("", 0, 100000)
+    assert cpu_max_is("\n", 0, 100000)
+    assert cpu_max_is("abc 100000", 0, 100000)
+    assert cpu_max_is("maxx 100000", 0, 100000)
+    assert cpu_max_is("150000x 100000", 0, 100000)
+    assert cpu_max_is("150000 100000 7", 0, 100000)
+    assert cpu_max_is("150000 0", 0, 100000)
+    assert cpu_max_is("0 100000", 0, 100000)
+    assert cpu_max_is("-1 100000", 0, 100000)
+    assert cpu_max_is("150000 abc", 0, 100000)
+    assert cpu_max_is("99999999999999999999999 100000", 0, 100000)
+    assert cpu_max_is("150000 99999999999999999999999", 0, 100000)
+    assert cpu_max_is("18446744073709551615 100000", 18446744073709551615, 100000)
+    assert cpu_max_is("18446744073709551616 100000", 0, 100000)
+}
+
+test "parse_cgroup_cpu_stat reads exact keys and zeroes absent, malformed and overflowing values" {
+    let stat = "usage_usec 81234567\nuser_usec 61234567\nsystem_usec 20000000\nnr_periods 4200\nnr_throttled 731\nthrottled_usec 9182736\nnr_bursts 0\nburst_usec 0\n"
+    assert cpu_stat_is(stat, 731, 9182736)
+    assert std.sys.parse_cgroup_stat_field(stat, "nr_periods") == 4200
+    assert std.sys.parse_cgroup_stat_field(stat, "nr_bursts") == 0
+    assert std.sys.parse_cgroup_stat_field(stat, "missing") == 0
+    assert std.sys.parse_cgroup_stat_field(stat, "") == 0
+    assert cpu_stat_is("", 0, 0)
+    assert cpu_stat_is("usage_usec 5\n", 0, 0)
+    assert cpu_stat_is("nr_throttled_extra 5\nnr_throttled 7\nthrottled_usec 9", 7, 9)
+    assert cpu_stat_is("nr_throttled abc\nthrottled_usec 12\n", 0, 12)
+    assert cpu_stat_is("nr_throttled 3 4\nthrottled_usec 12\n", 0, 12)
+    assert cpu_stat_is("nr_throttled\nthrottled_usec 99999999999999999999999\n", 0, 0)
+    assert cpu_stat_is("nr_throttled 2\r\nthrottled_usec 3\r\n", 2, 3)
+    assert cpu_stat_is("nr_throttled\t4\nthrottled_usec   8   \n", 4, 8)
+    assert cpu_stat_is("nr_throttled 1\nthrottled_usec 2", 1, 2)
+}
+
+test "parse_cgroup_pids_max reads counts and treats max, malformed and overflow as unlimited" {
+    assert std.sys.parse_cgroup_pids_max("max\n") == 0
+    assert std.sys.parse_cgroup_pids_max("max") == 0
+    assert std.sys.parse_cgroup_pids_max("128\n") == 128
+    assert std.sys.parse_cgroup_pids_max("  64 \n") == 64
+    assert std.sys.parse_cgroup_pids_max("12a") == 0
+    assert std.sys.parse_cgroup_pids_max("") == 0
+    assert std.sys.parse_cgroup_pids_max("-1") == 0
+    assert std.sys.parse_cgroup_pids_max("12 13") == 0
+    assert std.sys.parse_cgroup_pids_max("maximum") == 0
+    assert std.sys.parse_cgroup_pids_max("99999999999999999999999") == 0
+    assert std.sys.parse_cgroup_pids_max("0\n") == 1
+    assert std.sys.parse_cgroup_u64("10\n") == 10
+    assert std.sys.parse_cgroup_u64("0\n") == 0
+    assert std.sys.parse_cgroup_u64("max") == 0
+    assert std.sys.parse_cgroup_u64("7 8") == 0
+}
+
+test "parse_psi_some_avg10_bp reads basis points from the some line and clamps or zeroes the rest" {
+    let psi = "some avg10=12.34 avg60=1.00 avg300=0.50 total=12345\nfull avg10=3.00 avg60=0.00 avg300=0.00 total=99\n"
+    assert std.sys.parse_psi_some_avg10_bp(psi) == 1234
+    assert std.sys.parse_psi_some_avg10_bp("full avg10=50.00 avg60=0.00\nsome avg10=1.23 avg60=0.00\n") == 123
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=100.00 avg60=0.00") == 10000
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=250.00 avg60=0.00") == 10000
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=5.5 avg60=0.00") == 550
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=7 avg60=0.00") == 700
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=0.125") == 12
+    assert std.sys.parse_psi_some_avg10_bp("some avg60=1.00 avg10=2.50") == 250
+    assert std.sys.parse_psi_some_avg10_bp("garbage") == 0
+    assert std.sys.parse_psi_some_avg10_bp("") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=abc avg60=0.00") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=1.2x avg60=0.00") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg60=1.00") == 0
+    assert std.sys.parse_psi_some_avg10_bp("somewhere avg10=9.00") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=99999999999999999999999.00") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg60=1.00\r\n") == 0
+    assert std.sys.parse_psi_some_avg10_bp("some avg60=1.00 \r avg10=2.00\r\n") == 200
+    assert std.sys.parse_psi_some_avg10_bp("some avg10=1.50\r\nfull avg10=9.00\r\n") == 150
+    assert std.sys.parse_psi_some_avg10_bp("some \t\r ") == 0
+}
+
+test "parse_proc_stat_cpu_totals sums the aggregate cpu line and steal_permille diffs two readings" {
+    let stat = "cpu  100 20 30 400 10 5 5 30 7 0\ncpu0 50 10 15 200 5 2 3 15 0 0\nintr 1 2 3\n"
+    assert proc_stat_is(stat, 600, 30)
+    assert proc_stat_is("intr 1 2\ncpu  1 2 3 4\n", 10, 0)
+    assert proc_stat_is("cpu0 1 2 3\n", 0, 0)
+    assert proc_stat_is("", 0, 0)
+    assert proc_stat_is("cpu\n", 0, 0)
+    assert proc_stat_is("cpu  1 x 3\n", 0, 0)
+    assert proc_stat_is("cpu  18446744073709551615 1\n", 0, 0)
+    assert proc_stat_is("cpu  99999999999999999999999 1\n", 0, 0)
+    assert proc_stat_is("cpu  1 2 3 4 5 6 7 8\r\n", 36, 8)
+    assert std.sys.steal_permille(600, 30, 1600, 430) == 400
+    assert std.sys.steal_permille(600, 30, 600, 30) == 0
+    assert std.sys.steal_permille(600, 30, 500, 10) == 0
+    assert std.sys.steal_permille(0, 0, 10, 50) == 1000
+    assert std.sys.steal_permille(0, 0, 18446744073709551615, 18446744073709551615) == 1000
+    let prev = std.sys.TelemetrySnapshot { cpu_total_ticks: 600, cpu_steal_ticks: 30 }
+    let cur = std.sys.TelemetrySnapshot { cpu_total_ticks: 1600, cpu_steal_ticks: 130 }
+    cur.set_steal_since(prev)
+    assert cur.cpu_steal_pm == 100
+}
+
+test "telemetry_mul_div and telemetry_sub_sat saturate instead of trapping" {
+    assert std.sys.telemetry_mul_div(150000, 1000, 100000) == 1500
+    assert std.sys.telemetry_mul_div(7, 3, 0) == 0
+    assert std.sys.telemetry_mul_div(18446744073709551615, 1000, 1) == 18446744073709551615
+    assert std.sys.telemetry_mul_div(18446744073709551615, 1000, 1000) == 18446744073709551615
+    assert std.sys.telemetry_mul_div(18446744073709551615, 2, 4) == 9223372036854775807
+    assert std.sys.telemetry_mul_div(2, 18446744073709551615, 3) == 12297829382473034410
+    assert std.sys.telemetry_mul_div(3, 9223372036854775808, 18446744073709551615) == 1
+    assert std.sys.telemetry_mul_div(18446744073709551615, 18446744073709551615, 18446744073709551615) == 18446744073709551615
+    assert std.sys.telemetry_mul_div(18446744073709551615, 18446744073709551615, 1) == 18446744073709551615
+    assert std.sys.telemetry_mul_div(1099511627776, 1099511627776, 1073741824) == 1125899906842624
+    assert std.sys.telemetry_mul_div(4294967296, 4294967296, 18446744073709551615) == 1
+    assert std.sys.telemetry_mul_div(std.u64.MAX, std.u64.MAX, std.u64.MAX - 1) == std.u64.MAX
+    assert std.sys.telemetry_mul_div(std.u64.MAX, 9223372036854775809, std.u64.MAX) == 9223372036854775809
+    assert std.sys.telemetry_mul_div(0, std.u64.MAX, std.u64.MAX) == 0
+    assert std.sys.telemetry_ratio_lt(100000, 100000, 100001, 100000)
+    assert !std.sys.telemetry_ratio_lt(100001, 100000, 100000, 100000)
+    assert !std.sys.telemetry_ratio_lt(150000, 100000, 300000, 200000)
+    assert std.sys.telemetry_ratio_lt(18446744073709551614, 18446744073709551615, 1, 1)
+    assert std.sys.telemetry_ratio_lt(4294967296, 4294967296, 4294967297, 4294967296)
+    assert std.sys.telemetry_sub_sat(5, 9) == 0
+    assert std.sys.telemetry_sub_sat(9, 5) == 4
+}
+
+test "effective_entitlement rounds fractional quotas up and honours perf cores, slots and leases" {
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16 }, 16, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16 }, 16, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, quota_us: 100001, period_us: 100000 }, 2, 1000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, quota_us: 1600000, period_us: 100000 }, 16, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, quota_us: 1600001, period_us: 100000 }, 16, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 200000, period_us: 100000 }, 2, 2000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 150000, period_us: 100000 }, 2, 1500)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 230000, period_us: 100000 }, 3, 2300)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 50000, period_us: 100000 }, 1, 500)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 1, period_us: 1000000 }, 1, 1)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 150000, period_us: 0 }, 2, 1500)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, quota_us: 18446744073709551615, period_us: 1 }, 16, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 10, perf_cpus: 8 }, 8, 8000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 10, perf_cpus: 0 }, 10, 10000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 512, perf_cpus: 512 }, 256, 256000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 0, perf_cpus: 0 }, 1, 1000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, jobserver_ceiling: 4 }, 4, 16000)
+    assert entitlement_is(std.sys.TelemetrySnapshot { logical_cpus: 16, perf_cpus: 16, jobserver_ceiling: 64 }, 16, 16000)
+}
+
+test "hard_carrier_cap intersects 16 per CPU, rlimit_nproc and cgroup pids" {
+    assert std.sys.hard_carrier_cap(16, 0, 0, 0) == 256
+    assert std.sys.hard_carrier_cap(64, 0, 0, 0) == 1024
+    assert std.sys.hard_carrier_cap(0, 0, 0, 0) == 256
+    assert std.sys.hard_carrier_cap(16, 4096, 0, 0) == 256
+    assert std.sys.hard_carrier_cap(16, 400, 0, 0) == 100
+    assert std.sys.hard_carrier_cap(16, 18446744073709551615, 0, 0) == 256
+    assert std.sys.hard_carrier_cap(16, 3, 0, 0) == 1
+    assert std.sys.hard_carrier_cap(16, 0, 128, 10) == 32
+    assert std.sys.hard_carrier_cap(16, 0, 128, 100) == 14
+    assert std.sys.hard_carrier_cap(16, 0, 128, 127) == 1
+    assert std.sys.hard_carrier_cap(16, 0, 128, 200) == 1
+    assert std.sys.hard_carrier_cap(16, 100, 128, 10) == 25
+    assert std.sys.hard_carrier_cap(4294967295, 0, 0, 0) == 4294967295
+    assert std.sys.hard_carrier_cap(16, 0, 1, 10) == 1
+    assert std.sys.hard_carrier_cap(64, 0, 4096, 3496) == 300
+    assert std.sys.pids_carrier_bound(0, 5) == 18446744073709551615
+    assert std.sys.pids_carrier_bound(4096, 100) == 1024
+    assert std.sys.pids_carrier_bound(4096, 3496) == 300
+    assert std.sys.pids_carrier_bound(4096, 5000) == 1
+    assert std.sys.pids_carrier_bound(1, 0) == 1
+    assert std.sys.pids_carrier_bound(2, 0) == 1
+    assert std.sys.pids_carrier_bound(3, 0) == 1
+    assert std.sys.pids_carrier_bound(3, 3) == 1
+    assert std.sys.pids_carrier_bound(1, 5) == 1
+    assert std.sys.pids_carrier_bound(100, 96) == 2
+    assert std.sys.pids_carrier_bound(100, 97) == 1
+    assert std.sys.pids_carrier_bound(100, 98) == 1
+    assert std.sys.pids_carrier_bound(100, 99) == 1
+    assert std.sys.pids_carrier_bound(100, 100) == 1
+    assert std.sys.pids_carrier_bound(100, 200) == 1
+    let prev = std.sys.pids_carrier_bound(100, 0)
+    for cur: u64 in 1..110 {
+        let bound = std.sys.pids_carrier_bound(100, cur)
+        assert bound >= 1 && bound <= prev
+        prev = bound
+    }
+}
+
+fn scripted_width() -> u32 needs { std.sys.HostTelemetry } {
+    let (p, _) = std.sys.effective_entitlement(std.sys.HostTelemetry.sample())
+    p
+}
+
+/// A scripted host: 16 CPUs under a 1.5-CPU quota.
+layer QuotaTelemetry: std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot {
+        std.sys.TelemetrySnapshot { now_ns: 7, logical_cpus: 16, perf_cpus: 16, quota_us: 150000, period_us: 100000 }
+    }
+}
+
+test "HostTelemetry is mockable with a scripted layer" {
+    assert provide { QuotaTelemetry } { scripted_width() } == 2
+}
+
+test "HostTelemetry.Live reads a consistent snapshot of this host" {
+    let snap = provide { std.os.Libc } { provide { std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample() } }
+    assert snap.logical_cpus >= 1
+    assert snap.perf_cpus >= 1 && snap.perf_cpus <= snap.logical_cpus
+    assert snap.period_us > 0
+    assert snap.psi_some_avg10_bp <= 10000
+    assert snap.cpu_steal_pm == 0
+    assert snap.jobserver_ceiling == 0
+    let (p, c_pm) = std.sys.effective_entitlement(snap)
+    assert p >= 1 && p <= 256 && c_pm >= 1
+    if std.os.linux() || std.os.target_os() == 1 {
+        assert snap.now_ns > 0
+        assert snap.proc_cpu_ns > 0
+    }
+    if std.os.target_os() == 1 {
+        assert snap.quota_us == 0 && snap.pids_max == 0
+    }
+    let again = provide { std.os.Libc } { provide { std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample() } }
+    assert again.now_ns >= snap.now_ns
+    assert again.proc_cpu_ns >= snap.proc_cpu_ns
+    assert again.logical_cpus == snap.logical_cpus
+}
+
+test "HostTelemetry.Live host probes stay portable across target guards" {
+    let snap = provide { std.os.Libc } { provide { std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample() } }
+    let os = std.os.target_os()
+    assert snap.logical_cpus >= 1
+    assert snap.perf_cpus >= 1 && snap.perf_cpus <= snap.logical_cpus
+    if os == 0 || os == 1 {
+        assert snap.proc_cpu_ns > 0
+    } else {
+        assert snap.proc_cpu_ns == 0
+    }
+    if os != 1 {
+        assert snap.perf_cpus == snap.logical_cpus
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn telemetry_parsers_zero_alloc(
+    cpu_max: str,
+    cpu_stat: str,
+    psi: str,
+    proc_stat: str,
+) -> bool {
+    let (v, end, ok) = std.sys.telemetry_scan_u64("  12345x", 2)
+    let (_, ov_end, ov_ok) = std.sys.telemetry_scan_u64("99999999999999999999999", 0)
+    let (q, p) = std.sys.parse_cgroup_cpu_max(cpu_max)
+    let (mq, mp) = std.sys.parse_cgroup_cpu_max("max 50000\n")
+    let (nr, us) = std.sys.parse_cgroup_cpu_stat(cpu_stat)
+    let (total, steal) = std.sys.parse_proc_stat_cpu_totals(proc_stat)
+
+    ok && v == 12345 && end == 7
+        && !ov_ok && ov_end == 23
+        && q == 150000 && p == 100000
+        && mq == 0 && mp == 50000
+        && std.sys.parse_cgroup_stat_field(cpu_stat, "nr_periods") == 4200
+        && std.sys.parse_cgroup_stat_field(cpu_stat, "missing") == 0
+        && nr == 731 && us == 9182736
+        && std.sys.parse_cgroup_u64("  42\n") == 42
+        && std.sys.parse_cgroup_u64("max") == 0
+        && std.sys.parse_cgroup_pids_max("  128 \n") == 128
+        && std.sys.parse_cgroup_pids_max("max\n") == 0
+        && std.sys.parse_psi_some_avg10_bp(psi) == 1234
+        && total == 600 && steal == 30
+}
+
+@budget(max_heap_allocs: 0)
+priv fn telemetry_math_zero_alloc(
+    prev: std.sys.TelemetrySnapshot,
+    mut cur: std.sys.TelemetrySnapshot,
+) -> bool {
+    cur.set_steal_since(prev)
+    let (p_eff, c_pm) = std.sys.effective_entitlement(cur)
+
+    std.sys.telemetry_ratio_lt(100000, 100000, 100001, 100000)
+        && !std.sys.telemetry_ratio_lt(150000, 100000, 300000, 200000)
+        && std.sys.telemetry_mul_div(150000, 1000, 100000) == 1500
+        && std.sys.telemetry_mul_div(std.u64.MAX, 1000, 1) == std.u64.MAX
+        && std.sys.telemetry_mul_div(7, 3, 0) == 0
+        && std.sys.telemetry_sub_sat(9, 5) == 4
+        && std.sys.telemetry_sub_sat(5, 9) == 0
+        && std.sys.steal_permille(600, 30, 1600, 430) == 400
+        && cur.cpu_steal_pm == 100
+        && p_eff == 2 && c_pm == 2300
+        && std.sys.pids_carrier_bound(4096, 3496) == 300
+        && std.sys.pids_carrier_bound(0, 5) == std.u64.MAX
+        && std.sys.hard_carrier_cap(16, 100, 128, 10) == 25
+        && std.sys.hard_carrier_cap(64, 0, 4096, 3496) == 300
+}
+
+test "telemetry parsers and entitlement math do not allocate on the heap" {
+    let cpu_max = ""
+    cpu_max.push("  150000\t100000  \r\n")
+    let cpu_stat = ""
+    cpu_stat.push("usage_usec 81234567\nnr_periods 4200\n")
+    cpu_stat.push("nr_throttled 731\nthrottled_usec 9182736\n")
+    let psi = ""
+    psi.push("full avg10=3.00 avg60=0.00\n")
+    psi.push("some avg10=12.34 avg60=1.00 avg300=0.50 total=12345\n")
+    let proc_stat = ""
+    proc_stat.push("cpu  100 20 30 400 10 5 5 30 7 0\ncpu0 50 10 15 200 5 2 3 15 0 0\n")
+    assert telemetry_parsers_zero_alloc(cpu_max, cpu_stat, psi, proc_stat)
+
+    let prev = std.sys.TelemetrySnapshot { cpu_total_ticks: 600, cpu_steal_ticks: 30 }
+    let cur = std.sys.TelemetrySnapshot {
+        logical_cpus: 16,
+        perf_cpus: 12,
+        quota_us: 230000,
+        period_us: 100000,
+        cpu_total_ticks: 1600,
+        cpu_steal_ticks: 130,
+        jobserver_ceiling: 2,
+    }
+    assert telemetry_math_zero_alloc(prev, mut cur)
+}
+
+test "telemetry_read_small discards partial bytes when a later read fails" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp_dir = std.r#test.TempDir.with_prefix("blood_telemetry_read")?
+        defer std.r#test.TempDir.close_quiet(move temp_dir)
+        let dir = temp_dir.path()
+
+        let fifo = "$dir/pids.max"
+        provide { TelemetryFifo } {
+            let _ = TelemetryFifo.mkfifo(fifo, 384)?
+        }
+        // Keep one nonblocking reader open so the FIFO retains buffered bytes across opens.
+        let reader = std.os.open(fifo, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+        defer std.os.close_quiet(move reader)
+
+        // First read consumes "12"; with the writer still open, the second read fails EAGAIN.
+        let partial = {
+            let writer = std.os.open(fifo, std.os.O_WRONLY | std.os.O_NONBLOCK, 0)?
+            defer std.os.close_quiet(move writer)
+            std.os.write_all(writer, b"12")?
+            std.sys.telemetry_read_small(fifo)
+        }
+        assert partial == ""
+
+        // Once the writer closes, reading drains the buffered bytes and stops cleanly at EOF.
+        {
+            let writer = std.os.open(fifo, std.os.O_WRONLY | std.os.O_NONBLOCK, 0)?
+            defer std.os.close_quiet(move writer)
+            std.os.write_all(writer, b"128\n")?
+        }
+        assert std.sys.telemetry_read_small(fifo) == "128\n"
+
+        // Regular files read whole, missing paths and directories return "", and files above
+        // 4096 bytes keep their 4096-byte prefix (needed for /proc/stat on large hosts).
+        let small = "$dir/small"
+        std.sys.write_text(small, "256\n")?
+        assert std.sys.telemetry_read_small(small) == "256\n"
+        assert std.sys.telemetry_read_small("$dir/missing") == ""
+        assert std.sys.telemetry_read_small(dir) == ""
+
+        let large = "$dir/large"
+        let body = "cpu  1 2 3 4 5 6 7 8\n"
+        while body.len() < 4112 { body.push("x") }
+        std.sys.write_text(large, body)?
+        let prefix = std.sys.telemetry_read_small(large)
+        assert prefix.len() == 4096
+        assert std.sys.parse_proc_stat_cpu_totals(prefix) == (36, 8)
+    }
+}
+
+test "std.rt.thread_cpu_ns is monotonic on Linux/macOS and None on unsupported targets" {
+    let os = std.os.target_os()
+    if os == 0 || os == 1 {
+        let .Some(c1) = std.rt.thread_cpu_ns() else { assert false; return }
+        let acc: u64 = 0
+        for i in 0u64..10_000u64 { acc = acc.wrapping_add(i ^ 0x9e37u64) }
+        let .Some(c2) = std.rt.thread_cpu_ns() else { assert false; return }
+        assert acc > 0 && c1 > 0 && c2 >= c1
+    } else {
+        assert std.rt.thread_cpu_ns() is .None
+    }
+}

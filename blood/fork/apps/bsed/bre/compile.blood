@@ -1,0 +1,489 @@
+/// Detect byte-class and pivot-pair patterns and select a matcher for each sed expression.
+namespace bsed
+
+// ---------------------------------------------------------------------------------------------
+// `[class]+` and pivot-pair fast-path detectors
+// ---------------------------------------------------------------------------------------------
+
+priv fn table_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The member bytes a table selects, when they are one non-empty contiguous interval
+/// (`[0-9]` is `48..=57`, `[a-zA-Z0-9]` is not). The flag is false, and the bounds zero, for any
+/// other shape.
+priv fn detect_contiguous_range(table: [u8; 256]) -> (bool, u8, u8) {
+    let lo: u64 = 0u64
+    while lo < 256u64 && table[lo] == 0u8 { lo = lo + 1u64 }
+    if lo >= 256u64 { return (false, 0u8, 0u8) }
+    let hi: u64 = lo
+    while hi + 1u64 < 256u64 && table[hi + 1u64] != 0u8 { hi = hi + 1u64 }
+    let k: u64 = hi + 1u64
+    while k < 256u64 {
+        if table[k] != 0u8 { return (false, 0u8, 0u8) }
+        k = k + 1u64
+    };
+    (true, lo.to_u8(), hi.to_u8())
+}
+
+priv fn RegexFlags.is_class_plus(flags: RegexFlags, suffix: [u8], dialect: RegexDialect) -> bool {
+    match dialect {
+        .Bre => !flags.posix && std.bytes.eq(suffix, b"\\+"),
+        .Ere => std.bytes.eq(suffix, b"+"),
+    }
+}
+
+/// Recognise one (optionally parenthesised) bracket expression plus `+` (BRE: `\+`) or `C C*`.
+priv fn detect_class_plus(raw: [u8], dialect: RegexDialect, flags: RegexFlags) -> BreClassPlus {
+    let found: BreClassPlus = BreClassPlus {}
+    let bre: bool = dialect is .Bre
+    let inner: [u8] = if bre && raw.len >= 4u64 && raw[0] == '\\' && raw[1] == '(' && raw[raw.len - 2u64] == '\\' && raw[raw.len - 1u64] == ')' {
+        raw[2u64..raw.len - 2u64]
+    } else if !bre && raw.len >= 2u64 && raw[0] == '(' && raw[raw.len - 1u64] == ')' {
+        raw[1u64..raw.len - 1u64]
+    } else {
+        raw
+    }
+    if inner.len == 0u64 || inner[0] != '[' { return found }
+    let br: BreBracket = parse_bracket(inner, 0u64, flags) ?? empty_bracket()
+    if br.end == 0u64 { return found }
+    if flags.is_class_plus(inner[br.end..], dialect) {
+        found.has = true
+    } else if br.end < inner.len && inner[br.end] == '[' {
+        let br2: BreBracket = parse_bracket(inner, br.end, flags) ?? empty_bracket()
+        if br2.end > br.end && br2.end + 1u64 == inner.len && inner[br2.end] == '*'
+            && table_eq(br.table, br2.table) {
+            found.has = true
+        }
+    }
+    if found.has { found.table = br.table }
+    found
+}
+
+/// Recognizes `^[class]*`/`+` (1/2) or `[class]*$`/`+$` (3/4) when non-multiline.
+priv fn detect_anchored_class(raw: [u8], dialect: RegexDialect, flags: RegexFlags) -> (u8, Vec<u8>) {
+    if raw.len < 3u64 { return (0u8, []) }
+    let at_end: bool = raw[0] == '[' && raw[raw.len - 1u64] == '$'
+    if !at_end && !(raw[0] == '^' && raw[1] == '[') { return (0u8, []) }
+    let br: BreBracket = parse_bracket(raw, if at_end { 0u64 } else { 1u64 }, flags) ?? empty_bracket()
+    if br.end == 0 { return (0, []) }
+    let end = if at_end { raw.len() - 1 } else { raw.len() }
+    let suffix = raw[br.end..end]
+    let qk: u8 = if std.bytes.eq(suffix, b"*") { 1 }
+        else if flags.is_class_plus(suffix, dialect) { 2 }
+        else { return (0, []) }
+    (if at_end { qk + 2 } else { qk }, [br.table[i] for i in 0..256])
+}
+
+/// Whether `b` stands for itself unescaped in a compiled pattern, so it can serve as a pivot.
+priv fn pivot_byte_ok(b: u8) -> bool {
+    if b < ' ' || b == 127u8 || b >= 128u8 { return false };
+    !pivot_escape_ok(b)
+}
+
+/// Whether a backslash before `b` makes it literal, so an escaped `b` in the pattern is the byte
+/// `b`. These are exactly the metacharacters `pkg/regex` must escape to emit a literal byte.
+priv fn pivot_escape_ok(b: u8) -> bool {
+    b == '.' || b == '\\' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?'
+        || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|'
+}
+
+/// The pivot byte spelled at `i` and the index just past it, when it is one plain literal byte.
+/// In BRE the escaped forms of `( ) | { + ?` are operators, so they pivot nothing.
+priv fn pivot_at(raw: [u8], i: u64, bre: bool) -> (bool, u8, u64) {
+    if i >= raw.len { return (false, 0u8, i) }
+    if raw[i] != '\\' {
+        if !pivot_byte_ok(raw[i]) { return (false, 0u8, i) }
+        return (true, raw[i], i + 1u64)
+    }
+    if i + 1u64 >= raw.len { return (false, 0u8, i) }
+    let c: u8 = raw[i + 1u64]
+    if bre && (c == '(' || c == ')' || c == '|' || c == '{' || c == '+' || c == '?') {
+        return (false, 0u8, i)
+    }
+    if !pivot_escape_ok(c) { return (false, 0u8, i) };
+    (true, c, i + 2u64)
+}
+
+/// Recognise `[(]<class>+[)] <pivot> [(]<class>+[)]` in either dialect, with the capture
+/// parentheses on each side optional.
+///
+/// The pivot must be one literal byte that neither class contains. Then every match holds exactly
+/// one pivot, each side is the maximal run of its class beside it, and POSIX leftmost-longest is
+/// decided by a single byte scan per match.
+priv fn detect_pivot_pair(raw: [u8], dialect: RegexDialect, flags: RegexFlags) -> BrePivotPair {
+    let found: BrePivotPair = BrePivotPair {}
+    let bre: bool = match dialect { .Bre => true, .Ere => false }
+    let i: u64 = 0u64
+    let left_group: u8 = 0u8
+    if i < raw.len {
+        if bre && i + 1u64 < raw.len && raw[i] == '\\' && raw[i + 1u64] == '(' {
+            left_group = 1u8
+            i = i + 2u64
+        } else if !bre && raw[i] == '(' {
+            left_group = 1u8
+            i = i + 1u64
+        }
+    }
+    if i >= raw.len || raw[i] != '[' { return found }
+    let left: BreBracket = parse_bracket(raw, i, flags) ?? empty_bracket()
+    if left.end == 0u64 { return found }
+    i = left.end
+    let width: u64 = if bre { 2 } else { 1 }
+    if i + width > raw.len() || !flags.is_class_plus(raw[i..i + width], dialect) { return found }
+    i += width
+    if left_group > 0u8 {
+        if bre {
+            if i + 1u64 >= raw.len || raw[i] != '\\' || raw[i + 1u64] != ')' { return found }
+            i = i + 2u64
+        } else {
+            if i >= raw.len || raw[i] != ')' { return found }
+            i = i + 1u64
+        }
+    }
+    let (has_pivot, pivot, after_pivot) = pivot_at(raw, i, bre)
+    if !has_pivot { return found }
+    i = after_pivot
+    let right_group: u8 = 0u8
+    if i < raw.len {
+        if bre && i + 1u64 < raw.len && raw[i] == '\\' && raw[i + 1u64] == '(' {
+            right_group = 1u8
+            i = i + 2u64
+        } else if !bre && raw[i] == '(' {
+            right_group = 1u8
+            i = i + 1u64
+        }
+    }
+    if i >= raw.len || raw[i] != '[' { return found }
+    let right: BreBracket = parse_bracket(raw, i, flags) ?? empty_bracket()
+    if right.end == 0u64 { return found }
+    i = right.end
+    if i + width > raw.len() || !flags.is_class_plus(raw[i..i + width], dialect) { return found }
+    i += width
+    if right_group > 0u8 {
+        if bre {
+            if i + 1u64 >= raw.len || raw[i] != '\\' || raw[i + 1u64] != ')' { return found }
+            i = i + 2u64
+        } else {
+            if i >= raw.len || raw[i] != ')' { return found }
+            i = i + 1u64
+        }
+    }
+    if i != raw.len { return found }
+    // Soundness: the pivot belongs to neither class, so a match holds exactly one of it.
+    if left.table[pivot.to_u64()] != 0u8 || right.table[pivot.to_u64()] != 0u8 { return found }
+    found.has = true
+    found.pivot = pivot
+    found.left_table = left.table
+    found.right_table = right.table
+    // Groups are numbered in reading order: a grouped right side is 1 or, after a grouped left
+    // side, 2.
+    let right_slot: u8 = right_group
+    if left_group > 0u8 && right_group > 0u8 { right_slot = 2u8 }
+    found.left_group = left_group
+    found.right_group = right_slot
+    found
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compilation
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_plain_ascii_lit(b: u8) -> bool {
+    b >= 1u8 && b <= '~'
+        && b != '\\' && b != '.' && b != '^' && b != '$' && b != '*' && b != '+' && b != '?'
+        && b != '(' && b != ')' && b != '[' && b != ']' && b != '{' && b != '}' && b != '|'
+}
+
+/// Index past the closing `]` of the bracket expression at `open`, or `0` if invalid/rejected.
+priv fn skip_ere_class(pat: [u8], open: u64, allow_posix: bool) -> u64 {
+    let i: u64 = open + 1u64
+    if i < pat.len && pat[i] == '^' { i = i + 1u64 }
+    let first: bool = true
+    while i < pat.len {
+        let b: u8 = pat[i]
+        if b == '\\' {
+            if i + 1u64 >= pat.len { return 0u64 }
+            i = i + 2u64; first = false; continue
+        }
+        if b == '[' {
+            if !allow_posix || i + 1u64 >= pat.len || pat[i + 1u64] != ':' { return 0u64 }
+            let j: u64 = i + 2u64
+            while j + 1u64 < pat.len && !(pat[j] == ':' && pat[j + 1u64] == ']') { j = j + 1u64 }
+            if j + 1u64 >= pat.len { return 0u64 }
+            i = j + 2u64; first = false; continue
+        }
+        if b == ']' && !first { return i + 1u64 }
+        i = i + 1u64; first = false
+    }
+    0u64
+}
+
+/// Recognizes `FixedLit(BODY)FixedLit` with one unquantified capturing group and no nested groups,
+/// returning `(pre, suf)` so group 1 is `[lo + pre, hi - suf]`.
+priv fn detect_fixed_single_cap(pat: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < pat.len && pat[i] != '(' {
+        if !is_plain_ascii_lit(pat[i]) { return .None }
+        i = i + 1u64
+    }
+    if i >= pat.len { return .None }
+    let pre: u64 = i
+    i = i + 1u64
+    if i >= pat.len || pat[i] == '?' { return .None }
+    let found_close: bool = false
+    while i < pat.len {
+        let b: u8 = pat[i]
+        if b == '\\' {
+            if i + 1u64 >= pat.len { return .None }
+            i = i + 2u64; continue
+        }
+        if b == '[' {
+            let next: u64 = skip_ere_class(pat, i, false)
+            if next == 0u64 { return .None }
+            i = next; continue
+        }
+        if b == '(' { return .None }
+        if b == ')' { found_close = true; i = i + 1u64; break }
+        i = i + 1u64
+    }
+    if !found_close { return .None }
+    let suf_start: u64 = i
+    while i < pat.len {
+        if !is_plain_ascii_lit(pat[i]) { return .None }
+        i = i + 1u64
+    };
+    .Some((pre, pat.len - suf_start))
+}
+
+priv fn push_regex_flags(mut out: str, flags: RegexFlags, lf_multiline: bool, nul_multiline: bool) {
+    out.push("(?")
+    if lf_multiline {
+        out.push("m")
+    } else if !flags.multiline {
+        out.push("s")
+    }
+    if flags.icase { out.push("i") }
+    if nul_multiline { out.push("-msu)") } else { out.push("-u)") }
+}
+
+/// Compile a raw sed pattern into the cheapest exact engine.
+///
+/// Non-multiline patterns carry `(?s-u)` (dot matches LF); LF-multiline carries `(?m-u)`;
+/// NUL-multiline (`-z` with `m`/`M`) carries `(?-msu)` because callers split on NUL so `^`/`$`
+/// anchor to NUL boundaries while `.` and `[^...]` still exclude LF (matching `LC_ALL=C gsed 4.9`).
+/// Backreferences force the PCRE engine; otherwise the pattern builds a `Matcher` (flat DFA) plus a `Pike` for captures.
+priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
+    let nul_multiline: bool = flags.multiline && flags.null_data
+    let lf_multiline: bool = flags.multiline && !flags.null_data
+    // A bare `^` or `$` outside multiline mode matches at exactly one offset of a line.
+    if !flags.multiline && raw_pat.len == 1u64 && raw_pat[0] == '^' {
+        return CompiledRegex {
+            engine: .AnchorStart,
+            num_groups: 0u8,
+            has_captures: false,
+            icase: flags.icase,
+            multiline: flags.multiline,
+            anchored_start: true,
+            anchored_end: false,
+            prefilter_lit: std.bytes.Bytes.new(),
+        }
+    }
+    if !flags.multiline && raw_pat.len == 1u64 && raw_pat[0] == '$' {
+        return CompiledRegex {
+            engine: .AnchorEnd,
+            num_groups: 0u8,
+            has_captures: false,
+            icase: flags.icase,
+            multiline: flags.multiline,
+            anchored_start: false,
+            anchored_end: true,
+            prefilter_lit: std.bytes.Bytes.new(),
+        }
+    }
+    if probe_literal(raw_pat, dialect) is .Some(needle) {
+        // Under `-z` multiline, matching splits on NUL so a raw-NUL literal never matches;
+        // skipping `.Literal` keeps literal fast paths (`PairJoin`, `LinearPipeline`) sound.
+        if !nul_multiline || std.bytes.find_byte(needle.view_of(), 0u64, needle.len(), 0u8) == needle.len() {
+            let prefilter: std.bytes.Bytes = std.bytes.Bytes.new()
+            // hand: clone until `prefilter_lit` can borrow the engine's needle.
+            if !flags.icase { prefilter = needle.clone() }
+            return CompiledRegex {
+                engine: .Literal { needle, icase: flags.icase },
+                num_groups: 0u8,
+                has_captures: false,
+                icase: flags.icase,
+                multiline: flags.multiline,
+                nul_multiline,
+                anchored_start: false,
+                anchored_end: false,
+                prefilter_lit: prefilter,
+            }
+        }
+    }
+    let first: BreTranslated = translate_sed_regex(raw_pat, dialect, false, flags)?
+    let tr: BreTranslated = if first.has_backref {
+        translate_sed_regex(raw_pat, dialect, true, flags)?
+    } else {
+        first
+    }
+    if tr.has_backref {
+        let pat: str = "(?-u)"
+        let body: str = try { tr.ere.to_str_ascii()? } catch {
+            std.Malformed { .. } => fail make_error("Invalid regular expression"),
+        }
+        pat.push(body)
+        let opts: regex.PcreOptions = regex.PcreOptions {
+            case_insensitive: flags.icase,
+            multi_line: lf_multiline,
+            dot_all: !flags.multiline,
+            crlf: false,
+            need_captures: true,
+        }
+        let matcher: regex.PcreMatcher = try { regex.compile_pcre_with(pat, opts)? } catch {
+            regex.Refused { .. } => fail make_error("Invalid regular expression"),
+        }
+        return CompiledRegex {
+            engine: .Pcre { matcher, icase: flags.icase, multiline: flags.multiline },
+            num_groups: tr.groups,
+            has_captures: tr.groups > 0u8,
+            icase: flags.icase,
+            multiline: flags.multiline,
+            nul_multiline,
+            anchored_start: false,
+            anchored_end: tr.anchored_end,
+            prefilter_lit: std.bytes.Bytes.new(),
+        }
+    }
+    let pat: str = ""
+    push_regex_flags(mut pat, flags, lf_multiline, nul_multiline)
+    let body: str = try { tr.ere.to_str_ascii()? } catch {
+        std.Malformed { .. } => fail make_error("Invalid regular expression"),
+    }
+    pat.push(body)
+    let parsed: regex.Parsed = try { regex.parse_runtime(pat)? } catch {
+        regex.Refused { .. } => fail make_error("Invalid regular expression"),
+    }
+    let info: regex.PatternInfo = parsed.info()
+    let matcher: regex.Matcher = try { regex.Matcher.from_parsed(parsed, budget: .Runtime, longest: true)? } catch {
+        regex.Refused { .. } => fail make_error("Invalid regular expression"),
+    }
+    let pike: regex.Pike = try { regex.pike_from_parsed(parsed)? } catch {
+        regex.Refused { .. } => fail make_error("Invalid regular expression"),
+    }
+    let prefilter: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !flags.icase {
+        if info.lead_literals.len() == 1u64 {
+            let lead: str = info.lead_literals.get(0u64) ?? ""
+            if lead.len > 0u64 { prefilter.push_str(lead) }
+        }
+        if prefilter.len() == 0u64 {
+            match matcher.prefilter() {
+                .Byte { anchor, has_after, .. } => {
+                    if !has_after && !anchor.fold { prefilter.push_byte(anchor.b) }
+                },
+                .Pair { first: head, .. } => {
+                    if !head.fold { prefilter.push_byte(head.b) }
+                },
+                .None => (),
+            }
+        }
+    }
+    let plus: BreClassPlus = detect_class_plus(raw_pat, dialect, flags)
+    if plus.has && !flags.icase && tr.groups <= 1u8 {
+        let (is_range, range_lo, range_hi) = detect_contiguous_range(plus.table)
+        return CompiledRegex {
+            engine: .ByteClassPlus {
+                table: plus.table,
+                is_range,
+                range_lo,
+                range_hi,
+                matcher,
+                pike,
+            },
+            num_groups: tr.groups,
+            has_captures: tr.groups > 0u8,
+            icase: flags.icase,
+            multiline: flags.multiline,
+            nul_multiline,
+            anchored_start: false,
+            anchored_end: tr.anchored_end,
+            prefilter_lit: prefilter,
+        }
+    }
+    let pair: BrePivotPair = detect_pivot_pair(raw_pat, dialect, flags)
+    let pair_groups: u8 = 0u8
+    if pair.left_group > 0u8 { pair_groups = pair_groups + 1u8 }
+    if pair.right_group > 0u8 { pair_groups = pair_groups + 1u8 }
+    if pair.has && !flags.icase && !flags.multiline && tr.groups == pair_groups {
+        let pivot_prefilter: std.bytes.Bytes = std.bytes.Bytes.new()
+        pivot_prefilter.push_byte(pair.pivot)
+        return CompiledRegex {
+            engine: .PivotPair {
+                pivot: pair.pivot,
+                left_table: pair.left_table,
+                right_table: pair.right_table,
+                left_group: pair.left_group,
+                right_group: pair.right_group,
+                matcher,
+                pike,
+            },
+            num_groups: pair_groups,
+            has_captures: pair_groups > 0u8,
+            icase: flags.icase,
+            multiline: flags.multiline,
+            anchored_start: false,
+            anchored_end: tr.anchored_end,
+            prefilter_lit: pivot_prefilter,
+        }
+    }
+    let anchored_start: bool = info.anchored_start
+    let ere_view: [u8] = tr.ere.view_of()
+    let exact_prefix_lit: bool = false
+    if !flags.multiline && !flags.icase && raw_pat.len() >= 2u64 && raw_pat[0] == '^' {
+        if probe_literal(raw_pat[1..raw_pat.len()], dialect) is .Some(plit) {
+            if plit.len() > 0u64 {
+                prefilter = plit
+                exact_prefix_lit = true
+            }
+        }
+    }
+    let cap1_wrap: Option<(u64, u64)> = if !flags.icase && tr.groups == 1u8 {
+        detect_fixed_single_cap(ere_view)
+    } else {
+        .None
+    }
+    let (trim_mode, trim_table): (u8, Vec<u8>) = if !flags.icase && !flags.multiline { detect_anchored_class(raw_pat, dialect, flags) } else { (0u8, Vec.new<u8>()) }
+    let pfx_class_lo: u8 = 1u8; let pfx_class_hi: u8 = 0u8; let plen: u64 = prefilter.len()
+    if !flags.icase && !flags.multiline && !anchored_start && !tr.anchored_end && tr.groups <= 1u8 && plen > 0u64 && raw_pat.len() > plen && std.bytes.eq(raw_pat[0..plen], prefilter.view_of()) {
+        let plain_ok: bool = true; let pi: u64 = 0u64
+        while pi < plen { if !is_plain_ascii_lit(raw_pat[pi]) { plain_ok = false; break }; pi += 1u64 }
+        if plain_ok {
+            let tp: BreClassPlus = detect_class_plus(raw_pat[plen..raw_pat.len()], dialect, flags)
+            if tp.has { let (ir, rlo, rhi) = detect_contiguous_range(tp.table); if ir { pfx_class_lo = rlo; pfx_class_hi = rhi } }
+        }
+    }
+    CompiledRegex {
+        engine: .Dfa { matcher, pike, anchored_start, icase: flags.icase, multiline: flags.multiline },
+        num_groups: tr.groups,
+        has_captures: tr.groups > 0u8,
+        icase: flags.icase,
+        multiline: flags.multiline,
+        nul_multiline,
+        anchored_start,
+        anchored_end: tr.anchored_end,
+        prefilter_lit: prefilter,
+        cap1_wrap,
+        exact_prefix_lit,
+        trim_mode,
+        trim_table,
+        pfx_class_lo,
+        pfx_class_hi,
+    }
+}

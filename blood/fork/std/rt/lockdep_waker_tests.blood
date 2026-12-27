@@ -1,0 +1,340 @@
+/// Tests for lockdep enforcement forbidding `std.sys.Waker.wake` and `std.sys.Waker.release`
+/// while holding any lockdep-tracked mutex (`std/rt/lockdep.blood`, `std/sys/poll.blood`).
+namespace std.rt;
+
+priv fn wld_exited(status: i32, want: i32) -> bool {
+    (status & 127i32) == 0i32 && ((status >> 8i32) & 255i32) == want
+}
+
+priv fn wld_reset_lockdep_state(state: u32) {
+    lockdep_hooks_clear(LD_HOOK_ATFORK_REG ^ 0xFFFF_FFFFu32);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_LO), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_GRAPH_HI), 0u32, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u32>(root_at(ROOT_LOCKDEP_STATE), state, std.sync.Ordering.Release);
+    tls_set(TLS_LOCKDEP, 0u64);
+}
+
+priv fn wld_enable_lockdep() -> u64 {
+    wld_reset_lockdep_state(LD_STATE_PENDING_ON);
+    let g: u64 = lockdep_ensure_graph();
+    assert g != 0u64;
+    g
+}
+
+priv fn wld_sim_mutex_unwind(depth: u64) {
+    let new_depth: u64 = if depth > 0u64 { depth - 1u64 } else { 0u64 };
+    tls_set(std.sync.TLS_EXPORT_DEPTH, new_depth);
+    if depth > 0u64 {
+        let ts: u64 = tls_get(TLS_LOCKDEP);
+        if ts > LOCKDEP_TLS_OFF {
+            rt_store_u64(ts, LOCKDEP_TS_UNWIND_EPOCH, rt_load_u64(ts, LOCKDEP_TS_UNWIND_EPOCH) + 1u64);
+            let cur_min: u64 = rt_load_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH);
+            if new_depth < cur_min {
+                rt_store_u64(ts, LOCKDEP_TS_UNWIND_MIN_DEPTH, new_depth);
+            }
+        }
+    }
+}
+
+priv fn wld_open_waker(close_first: bool) -> (std.sys.Poller, std.sys.Waker) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?;
+    let w: std.sys.Waker = try {
+        p.waker(std.sys.WAKE_TOKEN)?
+    } catch {
+        err => {
+            let _ = try std.sys.Poll.close(mut p);
+            fail err
+        },
+    };
+    if close_first {
+        let _ = try std.sys.Poll.close(mut p);
+    }
+    (p, move w)
+}
+
+priv fn wld_release_opt(move opt: Option<std.sys.Waker>) {
+    if move opt is Option.Some(w) {
+        std.sys.Waker.release(move w);
+    }
+}
+
+priv fn wld_wake_under_mutex(w: std.sys.Waker) {
+    let mu: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64);
+    mu.with(|mut _v: u64| -> () {
+        w.wake();
+    });
+    let _ = std.sync.Mutex.into_inner<u64>(move mu);
+}
+
+priv fn wld_release_under_mutex(move w: std.sys.Waker) {
+    let mu: std.sync.Mutex<Option<std.sys.Waker>> =
+        std.sync.Mutex.new<Option<std.sys.Waker>>(Option.Some(move w));
+    mu.with(|mut slot: Option<std.sys.Waker>| -> () {
+        let cur: Option<std.sys.Waker> =
+            std.mem.replace<Option<std.sys.Waker>>(mut slot, Option.None);
+        wld_release_opt(move cur);
+    });
+    wld_release_opt(std.sync.Mutex.into_inner<Option<std.sys.Waker>>(move mu));
+}
+
+priv fn wld_case_wake_traps() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    defer std.sys.Waker.release(move w);
+    wld_wake_under_mutex(w);
+    std.sys.Poll.close(mut p)?;
+}
+
+priv fn wld_case_release_traps() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    wld_release_under_mutex(move w);
+    std.sys.Poll.close(mut p)?;
+}
+
+priv fn wld_case_coalesced_wake_traps() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    w.wake();
+    let one: bool = w.signal_count() == 1u64;
+    if one { wld_wake_under_mutex(w) }
+    std.sys.Waker.release(move w);
+    std.sys.Poll.close(mut p)?;
+    assert one;
+}
+
+priv fn wld_case_closed_wake_traps() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (_p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(true)?;
+    let closed: bool = w.is_closed();
+    if closed { wld_wake_under_mutex(w) }
+    std.sys.Waker.release(move w);
+    assert closed;
+}
+
+priv fn wld_case_after_unlock_ok() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    let mu: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(1u64);
+    mu.with(|mut v: u64| -> () { v = v + 1u64 });
+    let tls_ok: bool = tls_get(TLS_LOCKDEP) > LOCKDEP_TLS_OFF;
+    let before: u64 = std.perf.heap_allocs();
+    w.wake();
+    w.wake();
+    let after: u64 = std.perf.heap_allocs();
+    std.sys.Waker.release(move w);
+    let out: u64 = std.sync.Mutex.into_inner<u64>(move mu);
+    std.sys.Poll.close(mut p)?;
+    assert tls_ok && after == before && out == 2u64 && lockdep_active();
+}
+
+priv fn wld_case_pending_no_init() needs { std.sys.Poll } fails { std.sys.IoError } {
+    wld_reset_lockdep_state(LD_STATE_PENDING_ON);
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    w.wake();
+    let mid_ok: bool = tls_get(TLS_LOCKDEP) == 0u64 && !lockdep_active() && lockdep_mapped_bytes() == 0u64;
+    std.sys.Waker.release(move w);
+    std.sys.Poll.close(mut p)?;
+    assert mid_ok && tls_get(TLS_LOCKDEP) == 0u64 && !lockdep_active() && lockdep_mapped_bytes() == 0u64;
+}
+
+priv fn wld_case_disabled_allows(init_state: u32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    wld_reset_lockdep_state(init_state);
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    wld_wake_under_mutex(w);
+    wld_release_under_mutex(move w);
+    std.sys.Poll.close(mut p)?;
+    assert !lockdep_active() && lockdep_mapped_bytes() == 0u64 && tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF;
+}
+
+priv fn wld_case_unwind_clears_stale(wake_first: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    let ts: u64 = lockdep_before_lock(0x41000u64, 0u64);
+    lockdep_after_acquire(ts, 0x41000u64, 0u64);
+    let had_one: bool = ld_u32(ts, TS_HELD_LEN) == 1u32;
+    wld_sim_mutex_unwind(1u64);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    if wake_first { w.wake() }
+    std.sys.Waker.release(move w);
+    let cleared: bool = ld_u32(ts, TS_HELD_LEN) == 0u32;
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+    std.sys.Poll.close(mut p)?;
+    assert had_one && cleared;
+}
+
+priv fn wld_case_unwind_keeps_outer() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    defer std.sys.Waker.release(move w);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64);
+    let t0: u64 = lockdep_before_lock(0x41000u64, 0u64);
+    lockdep_after_acquire(t0, 0x41000u64, 0u64);
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64);
+    let t1: u64 = lockdep_before_lock(0x42000u64, 0u64);
+    lockdep_after_acquire(t1, 0x42000u64, 0u64);
+    wld_sim_mutex_unwind(1u64);
+    w.wake();
+    lockdep_on_unlock(0x41000u64);
+    std.sys.Poll.close(mut p)?;
+}
+
+priv fn wld_case_in_lockdep_skips() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    let ts: u64 = lockdep_before_lock(0x51000u64, 0u64);
+    lockdep_after_acquire(ts, 0x51000u64, 0u64);
+    rt_store_u64(ts, TS_IN_LOCKDEP, 1u64);
+    w.wake();
+    rt_store_u64(ts, TS_IN_LOCKDEP, 0u64);
+    lockdep_on_unlock(0x51000u64);
+    std.sys.Waker.release(move w);
+    std.sys.Poll.close(mut p)?;
+}
+
+priv fn wld_case_stale_fork_sweeps() needs { std.sys.Poll } fails { std.sys.IoError } {
+    let g: u64 = wld_enable_lockdep();
+    let (p, w): (std.sys.Poller, std.sys.Waker) = wld_open_waker(false)?;
+    let ts: u64 = lockdep_before_lock(0x52000u64, 0u64);
+    lockdep_after_acquire(ts, 0x52000u64, 0u64);
+    let my_pid: u32 = lockdep_os_pid();
+    let fake_pid: u32 = if my_pid == 1u32 { 2u32 } else { 1u32 };
+    let peer_owner: u64 = if lockdep_os_tid() == 1u64 { 2u64 } else { 1u64 };
+    std.rt.atomic_store_at<u64>(g + G_LOCK_OWNER, peer_owner, std.sync.Ordering.Release);
+    st_u32(g, G_LOCK, 1u32);
+    std.rt.atomic_store_at<u32>(
+        root_at(ROOT_LOCKDEP_STATE),
+        lockdep_tag_pid(LD_STATE_READY, fake_pid),
+        std.sync.Ordering.Release,
+    );
+    w.wake();
+    let swept: bool = !lockdep_active() && tls_get(TLS_LOCKDEP) == LOCKDEP_TLS_OFF && ld_u32(g, G_LOCK) == 1u32 && std.rt.atomic_load_at<u64>(g + G_LOCK_OWNER, std.sync.Ordering.Acquire) == peer_owner;
+    std.sys.Waker.release(move w);
+    std.sys.Poll.close(mut p)?;
+    assert swept;
+}
+
+priv fn wld_dispatch_case(id: u32) {
+    provide { std.sys.Poll.Test } {
+        let res: Result<(), std.sys.IoError> = try {
+            if id == 1u32 { wld_case_wake_traps()? }
+            else if id == 2u32 { wld_case_release_traps()? }
+            else if id == 3u32 { wld_case_coalesced_wake_traps()? }
+            else if id == 4u32 { wld_case_closed_wake_traps()? }
+            else if id == 5u32 { wld_case_after_unlock_ok()? }
+            else if id == 6u32 { wld_case_pending_no_init()? }
+            else if id == 7u32 { wld_case_disabled_allows(LD_STATE_OFF)? }
+            else if id == 8u32 { wld_case_disabled_allows(LD_STATE_UNSET)? }
+            else if id == 9u32 { wld_case_unwind_clears_stale(true)? }
+            else if id == 10u32 { wld_case_unwind_clears_stale(false)? }
+            else if id == 11u32 { wld_case_unwind_keeps_outer()? }
+            else if id == 12u32 { wld_case_in_lockdep_skips()? }
+            else if id == 13u32 { wld_case_stale_fork_sweeps()? }
+            else { return () };
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        };
+        assert res is Result.Ok;
+    }
+}
+
+priv fn wld_run_child(id: u32) -> (i32, str) needs { std.os.Libc, std.test.TrapChild } fails { std.os.Errno } {
+    std.test.child_report(|| { wld_dispatch_case(id) })?
+}
+
+test "lockdep forbids Waker.wake while holding Mutex" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = wld_run_child(1u32)?;
+        assert wld_exited(status, 101i32);
+        assert msg.contains("blood lockdep: Waker.wake called while holding mutex");
+        assert msg.contains("tid=");
+        assert msg.contains("held=1");
+        assert msg.contains("top=0x");
+        assert msg.contains("deadlock");
+    }
+}
+
+test "lockdep forbids Waker.release while holding Mutex" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = wld_run_child(2u32)?;
+        assert wld_exited(status, 101i32);
+        assert msg.contains("blood lockdep: Waker.release called while holding mutex");
+        assert msg.contains("tid=");
+        assert msg.contains("held=1");
+        assert msg.contains("top=0x");
+        assert msg.contains("deadlock");
+    }
+}
+
+test "lockdep forbids coalesced and closed Waker.wake while holding Mutex" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st_coal, msg_coal): (i32, str) = wld_run_child(3u32)?;
+        assert wld_exited(st_coal, 101i32);
+        assert msg_coal.contains("blood lockdep: Waker.wake called while holding mutex");
+        assert msg_coal.contains("deadlock");
+
+        let (st_closed, msg_closed): (i32, str) = wld_run_child(4u32)?;
+        assert wld_exited(st_closed, 101i32);
+        assert msg_closed.contains("blood lockdep: Waker.wake called while holding mutex");
+        assert msg_closed.contains("deadlock");
+    }
+}
+
+test "lockdep allows Waker.wake and Waker.release after Mutex unlock with zero heap allocs" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, msg): (i32, str) = wld_run_child(5u32)?;
+        assert wld_exited(status, 0i32) && msg.len() == 0u64;
+    }
+}
+
+test "lockdep off or uninitialized allows Waker ops without initializing TLS or graph" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st_pend, msg_pend): (i32, str) = wld_run_child(6u32)?;
+        assert wld_exited(st_pend, 0i32) && msg_pend.len() == 0u64;
+
+        let (st_off, msg_off): (i32, str) = wld_run_child(7u32)?;
+        assert wld_exited(st_off, 0i32) && msg_off.len() == 0u64;
+
+        let env_mode: LockdepMode = lockdep_parse_env(rt_state_get(STATE_ENVIRON), EnvCase.Exact);
+        if env_mode is LockdepMode.Off {
+            let (st_env, msg_env): (i32, str) = wld_run_child(8u32)?;
+            assert wld_exited(st_env, 0i32) && msg_env.len() == 0u64;
+        }
+    }
+}
+
+test "lockdep reconciles stale @export unwind held lock before Waker check" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st_ok, msg_ok): (i32, str) = wld_run_child(9u32)?;
+        assert wld_exited(st_ok, 0i32) && msg_ok.len() == 0u64;
+
+        let (st_rel, msg_rel): (i32, str) = wld_run_child(10u32)?;
+        assert wld_exited(st_rel, 0i32) && msg_rel.len() == 0u64;
+
+        let (st_trap, msg_trap): (i32, str) = wld_run_child(11u32)?;
+        assert wld_exited(st_trap, 101i32);
+        assert msg_trap.contains("blood lockdep: Waker.wake called while holding mutex");
+        assert msg_trap.contains("held=1");
+        assert msg_trap.contains("top=0x41000");
+        assert msg_trap.contains("deadlock");
+    }
+}
+
+test "lockdep skips Waker check during TS_IN_LOCKDEP and stale parent-PID fork state" {
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (st_re, msg_re): (i32, str) = wld_run_child(12u32)?;
+        assert wld_exited(st_re, 0i32) && msg_re.len() == 0u64;
+
+        let (st_fork, msg_fork): (i32, str) = wld_run_child(13u32)?;
+        assert wld_exited(st_fork, 0i32) && msg_fork.len() == 0u64;
+    }
+}

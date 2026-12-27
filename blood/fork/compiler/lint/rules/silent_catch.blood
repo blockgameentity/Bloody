@@ -1,0 +1,529 @@
+/// The two catch rules. `SilentCatch`: a catch-all `catch` arm that drops the failure.
+/// `EmptyCatchSwallow`: any `catch` arm that answers with `()` or `""` and does nothing else.
+namespace blood.lint;
+
+/// Whether `arm` takes every failure without saying which. Takes `subject` by view (no `Def` copy).
+priv fn sc_is_catch_all(subject: LintSubject, arm: std.meta.MatchArm, mut scratch: Vec<u32>) -> bool {
+    if arm.has_guard || arm.pat.id >= subject.def.pats.len() { return false }
+    match subject.def.pats[arm.pat.id] {
+        std.meta.PatNode.Wildcard => true
+        std.meta.PatNode.Bind { name } => !sc_reads_local(subject, arm.body, name, mut scratch)
+        _ => false
+    }
+}
+
+/// Whether some unshadowed expression under `e` (`e` included) reads `name`, including closure
+/// invocations (`CallClosure`) and `Quote` builders/splices. Iterative and O(arm size) on DAGs/cycles.
+priv fn sc_reads_local(subject: LintSubject, e: std.meta.Expr, name: str, mut scratch: Vec<u32>) -> bool {
+    let en = subject.def.exprs.len()
+    if e.id >= en || e.id > std.u32.MAX.to_u64() { return false }
+    let base = scratch.len()
+    let seen: Set<u32> = Set.new<u32>()
+    scratch.push(e.id.to_u32())
+    let hit = loop {
+        if scratch.len() <= base { break false }
+        let cur_u = scratch.pop() ?? break false
+        let cur = cur_u.to_u64()
+        if cur >= en || !seen.insert(cur_u) { continue }
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Local { name: read } => if read == name { break true }
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                if closure == name { break true }
+                for a in args { blood.push_expr_id(mut scratch, a.value) }
+            }
+            std.meta.ExprNode.Quote { quote } => {
+                if quote.builder == name { break true }
+                blood.push_quote_tree_exprs(mut scratch, quote.tree, 256u64)
+            }
+            std.meta.ExprNode.Let { name: bound, value, body, .. } => {
+                blood.push_expr_id(mut scratch, value)
+                if bound != name { blood.push_expr_id(mut scratch, body) }
+            }
+            std.meta.ExprNode.Closure { closure } => {
+                let shadowed = for cp in closure.params {
+                    if cp.name == name { break true }
+                } else { false }
+                if !shadowed { blood.push_expr_id(mut scratch, closure.body) }
+            }
+            std.meta.ExprNode.TailLoop { inits, body } => {
+                let shadowed = false
+                for init in inits {
+                    blood.push_expr_id(mut scratch, init.value)
+                    if init.name == name { shadowed = true }
+                }
+                if !shadowed { blood.push_expr_id(mut scratch, body) }
+            }
+            std.meta.ExprNode.Match { scrutinee: head, arms } | std.meta.ExprNode.Try { body: head, arms, .. } => {
+                blood.push_expr_id(mut scratch, head)
+                for arm in arms {
+                    if !(blood.pat_binds_name(subject.def.pats, arm.pat, name) ?? false) {
+                        if arm.has_guard { blood.push_expr_id(mut scratch, arm.guard) }
+                        blood.push_expr_id(mut scratch, arm.body)
+                    }
+                }
+            }
+            std.meta.ExprNode.For { each } => {
+                blood.push_for_source_exprs(mut scratch, each.source)
+                if each.else_body is .Some(value) { blood.push_expr_id(mut scratch, value) }
+                if !(blood.pat_binds_name(subject.def.pats, each.binder, name) ?? false) { blood.push_expr_id(mut scratch, each.body) }
+            }
+            std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+                blood.push_expr_id(mut scratch, value)
+                if else_body is .Some(eb) { blood.push_expr_id(mut scratch, eb) }
+                if !(blood.pat_binds_name(subject.def.pats, pattern, name) ?? false) { blood.push_expr_id(mut scratch, body) }
+            }
+            std.meta.ExprNode.List { items, clause } => {
+                for item in items { blood.push_list_item_exprs(mut scratch, item) }
+                if clause is .Some(cl) {
+                    blood.push_for_source_exprs(mut scratch, cl.source)
+                    if cl.binder != name {
+                        if cl.filter is .Some(flt) { blood.push_expr_id(mut scratch, flt) }
+                        blood.push_list_item_exprs(mut scratch, cl.body)
+                    }
+                }
+            }
+            // An `errdefer` action runs only if `body` exits with a failure, not when the catch succeeds.
+            std.meta.ExprNode.Errdefer { body, .. } => blood.push_expr_id(mut scratch, body)
+            node => blood.push_expr_children(mut scratch, node)
+        }
+    }
+    scratch.truncate(base)
+    hit
+}
+
+priv fn sc_sig_is_constructor(sig: blood.Sig, has_member: bool, member: str) -> bool {
+    match sig.node {
+        blood.SigNode.Enum { variants, .. } => has_member && (for v in variants {
+            if v.name == member { break true }
+        } else { false }),
+        blood.SigNode.Refined { .. } => !has_member,
+        _ => false
+    }
+}
+
+/// Whether `callee` names a positional constructor of enum variant `member` (when
+/// `has_member`) or of a refined type (when not): a struct is never one, and an enum member must
+/// be one of its variants. Functions, traits and unresolved refs are not constructors either.
+priv fn sc_callee_is_type(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    if callee.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[callee.id] {
+        blood.DefRef.External { slot } => match def_slot_env_row_in(subject.def, subject.env, slot) {
+            Option.Some { value: row } => row < subject.env.sig_count() && sc_sig_is_constructor(subject.env.sig_view(row), has_member, member)
+            Option.None => false
+        }
+        blood.DefRef.SelfRef => match subject.sig {
+            Option.Some { value: sig } => sc_sig_is_constructor(sig, has_member, member)
+            Option.None => false
+        }
+        blood.DefRef.Member { .. } | blood.DefRef.Open => false
+    }
+}
+
+@derive(Copy)
+priv struct OpenErrScan {
+    priv saw_err_make: bool = false
+    priv saw_call: bool = false
+    priv saw_conc_op: bool = false
+    priv saw_plain_pure: bool = false
+}
+
+priv fn sc_sig_variant_is_err(sig: blood.Sig, variant: u32) -> bool {
+    match sig.node {
+        blood.SigNode.Enum { variants, .. } => variant.to_u64() < variants.len() && variants[variant.to_u64()].name == "Err",
+        _ => false
+    }
+}
+
+/// Whether temp `dst` in graph `g` is an enum value whose variant `variant` is named `Err`.
+priv fn sc_temp_is_err_variant(subject: LintSubject, g: blood.cfg.Cfg, dst: blood.cfg.TempId, variant: u32) -> bool {
+    let Option.Some(ty) = perf_temp_ty(g, dst) else { return false }
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return false }
+    match g.types.nodes[ti] {
+        blood.TyNode.Named { slot, .. } => if slot.slots.len() == 0 {
+            match subject.sig {
+                Option.Some(s) => sc_sig_variant_is_err(s, variant)
+                Option.None => false
+            }
+        } else {
+            let Option.Some(row) = blood.row_at(subject.env, slot) else { return false }
+            let ru = row.to_u64()
+            ru < subject.env.sig_count() && sc_sig_variant_is_err(subject.env.sig_view(ru), variant)
+        }
+        _ => false
+    }
+}
+
+/// Whether checked callee `callee` is an `.Err` companion function: service operation calls,
+/// locals, and non-`fn` slots are not; unresolved or unnamed slots and member callees fail closed.
+priv fn sc_callee_is_err_companion(subject: LintSubject, callee: blood.Callee) -> bool {
+    match callee {
+        blood.Callee.Op { .. } | blood.Callee.Local { .. } => false
+        blood.Callee.Slot { slot } => {
+            let Option.Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else { return true }
+            let ru = row.to_u64()
+            if ru >= subject.env.sig_count() { return true }
+            if !(subject.env.sig_view(ru).node is blood.SigNode.Fn) { return false }
+            if ru < subject.env.names.len() && subject.env.names[ru] != "" {
+                leaf_eq(blood.ingest.vis_label(subject.env.names[ru]), "Err")
+            } else { true }
+        }
+        blood.Callee.SelfRef => {
+            let is_fn = match subject.sig {
+                Option.Some(s) => s.node is blood.SigNode.Fn,
+                Option.None => true
+            }
+            is_fn && (subject.def_name == "" || leaf_eq(blood.ingest.vis_label(subject.def_name), "Err"))
+        }
+        blood.Callee.Member { .. } => true
+    }
+}
+
+/// Whether temp `dst` in graph `g` has a nominal type.
+priv fn sc_temp_is_named(g: blood.cfg.Cfg, dst: blood.cfg.TempId) -> bool {
+    let Option.Some(ty) = perf_temp_ty(g, dst) else { return false }
+    let ti = blood.Ordinal.index(ty)
+    ti < g.types.nodes.len() && g.types.nodes[ti] is blood.TyNode.Named
+}
+
+/// Whether intrinsic `row` is a synthetic one emitted at an arm/body `expr_id`: `c_claim_winner`
+/// in `conc.blood`'s five-argument `AtomicCompareExchangeAt` producing `(u64, bool)`, or
+/// `splice_defer` in `emit.blood`'s `UnwindBegin` (`0` args, `i32` prior depth) and
+/// `UnwindEnd` (`1` arg, `()` result).
+priv fn sc_is_synthetic_intrinsic(g: blood.cfg.Cfg, row: blood.intrinsics.IntrinsicId, dst: blood.cfg.TempId, argc: u64) -> bool {
+    if row is blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt {
+        if argc != 5u64 { return false }
+        let Option.Some(ty) = perf_temp_ty(g, dst) else { return false }
+        let ti = blood.Ordinal.index(ty)
+        if ti >= g.types.nodes.len() { return false }
+        let blood.TyNode.Tuple { items } = g.types.nodes[ti] else { return false }
+        if items.len() != 2u64 { return false }
+        let i0 = blood.Ordinal.index(items[0])
+        let i1 = blood.Ordinal.index(items[1])
+        return i0 < g.types.nodes.len() && i1 < g.types.nodes.len()
+            && g.types.nodes[i0] is blood.TyNode.Int { signed: false, bits: 64u8 }
+            && g.types.nodes[i1] is blood.TyNode.Bool
+    }
+    if row is blood.intrinsics.IntrinsicId.UnwindBegin {
+        if argc != 0u64 { return false }
+        let Option.Some(ty) = perf_temp_ty(g, dst) else { return false }
+        let ti = blood.Ordinal.index(ty)
+        return ti < g.types.nodes.len() && g.types.nodes[ti] is blood.TyNode.Int { signed: true, bits: 32u8 }
+    }
+    if row is blood.intrinsics.IntrinsicId.UnwindEnd {
+        if argc != 1u64 { return false }
+        let Option.Some(ty) = perf_temp_ty(g, dst) else { return false }
+        let ti = blood.Ordinal.index(ty)
+        return ti < g.types.nodes.len() && g.types.nodes[ti] is blood.TyNode.Unit
+    }
+    false
+}
+
+/// What checked graph `g` emits at `expr_id` with `argc` arguments. A real leading-dot `.Err(x)`
+/// lowers to `Op.Make { shape: Shape.Enum }` of the `Err` variant with `argc` parts; an
+/// `Obj.Err(x)` companion lowers to a companion `Op.Call` / `Op.Intrinsic` / nominal `Op.Pure`.
+/// Concurrency wrappers (`race`, `race_ok`, `all`, `with_timeout`) and masked defer expansion
+/// also share the arm's `expr_id` with `Callee.Op` `Tasks` calls, `Option.Some`/`None` makes, the
+/// winner-claim CAS, `UnwindBegin`/`UnwindEnd`, and scalar/unit `Op.Pure` ops, so those are
+/// recorded separately from a companion call.
+priv fn sc_cfg_open_err_at(subject: LintSubject, g: blood.cfg.Cfg, expr_id: u32, argc: u64, depth: u64, mut scan: OpenErrScan) {
+    if depth >= MAX_LINT_DEPTH || scan.saw_call { return }
+    for oi in 0..g.ops.rows.len() {
+        if perf_op_span(g, oi) is Option.Some { value: origin } && origin == expr_id {
+            match g.ops.rows[oi] {
+                blood.cfg.Op.Make { dst, shape: blood.cfg.Shape.Enum { variant }, parts } => {
+                    if parts.len() == argc && sc_temp_is_err_variant(subject, g, dst, variant) { scan.saw_err_make = true }
+                }
+                blood.cfg.Op.Call { callee, .. } => {
+                    if callee is blood.Callee.Op { .. } {
+                        scan.saw_conc_op = true
+                    } else if sc_callee_is_err_companion(subject, callee) {
+                        scan.saw_call = true
+                        return
+                    }
+                }
+                blood.cfg.Op.Intrinsic { row, dst, args, .. } => {
+                    if !sc_is_synthetic_intrinsic(g, row, dst, args.len()) {
+                        scan.saw_call = true
+                        return
+                    }
+                }
+                blood.cfg.Op.Pure { dst, .. } => {
+                    if sc_temp_is_named(g, dst) {
+                        scan.saw_call = true
+                        return
+                    }
+                    scan.saw_plain_pure = true
+                }
+                _ => ()
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        sc_cfg_open_err_at(subject, g.closures.rows[ci].body, expr_id, argc, depth + 1u64, mut scan)
+        if scan.saw_call { return }
+    }
+}
+
+/// Whether draft leading-dot `.Err(x)` at `expr_id` with `argc` arguments checked as an enum
+/// variant value. Without a checked graph the resolver's open `.Err` keeps its prior allowance.
+priv fn sc_open_err_makes_enum(subject: LintSubject, expr_id: u32, argc: u64) -> bool {
+    match subject.checked {
+        Option.Some(checked) => {
+            let scan = OpenErrScan {}
+            let saw_call = any_checked_cfg(checked, { g =>
+                sc_cfg_open_err_at(subject, g, expr_id, argc, 0u64, mut scan)
+                scan.saw_call
+            })
+            scan.saw_err_make && !saw_call && !(scan.saw_plain_pure && !scan.saw_conc_op)
+        }
+        Option.None => true
+    }
+}
+
+/// Whether `Call(callee, has_member, member)` with `argc` arguments builds an error value by
+/// position: `.Err(x)`, `Result.Err(x)`, `LoadFault.Missing(x)`, or an error type's one-argument
+/// refined constructor. Lowercase helpers and receiver method calls (`obj.Err()`, `obj.clear_err()`)
+/// are not one; nullary variants are `EnumInit`, not calls.
+priv fn call_parts_is_err(subject: LintSubject, expr_id: u32, callee: std.meta.Def, has_member: bool, member: str, argc: u64) -> bool {
+    if argc == 0u64 { return false }
+    if has_member {
+        let cut = leaf_start(member)
+        if cut >= member.len || !std.text.is_ascii_upper(member.byte(cut)) { return false }
+        if leaf_eq(member, "Err") && callee.id < subject.def.refs.len() && subject.def.refs[callee.id] is blood.DefRef.Open {
+            return sc_open_err_makes_enum(subject, expr_id, argc)
+        }
+        if !sc_callee_is_type(subject, callee, has_member, member) { return false }
+        if leaf_eq(member, "Err") { return true }
+        slot_leaf_is_err_type(subject, callee)
+    } else {
+        if argc != 1u64 { return false }
+        if !sc_callee_is_type(subject, callee, has_member, member) { return false }
+        let Option.Some { value: at } = slot_name_idx(subject, callee) else { return false }
+        let Option.Some { value: pres } = subject.presentation else { return false }
+        let name = pres.slots[at]
+        let cut = leaf_start(name)
+        cut < name.len && std.text.is_ascii_upper(name.byte(cut)) && slot_leaf_is_err_type(subject, callee)
+    }
+}
+
+/// Whether `(name, op)` is a canonical standard-library stderr, `std.Log`, or unconditional
+/// `std.test` outcome reporting target (`op == ""` for direct functions, non-empty `op` for
+/// service operations).
+priv fn sc_name_is_std_report(name: view str, op: view str) -> bool {
+    if op.len == 0u64 {
+        return is_std_test_outcome(name)
+            || name == "std.Log.log"
+            || name == "std.Log.trace"
+            || name == "std.Log.debug"
+            || name == "std.Log.info"
+            || name == "std.Log.warn"
+            || name == "std.Log.error"
+            || name == "std.os.eprint"
+            || name == "std.os.write_stderr"
+    }
+    if name == "std.sys.Stdio" {
+        op == "eprintln" || op == "write_err_bytes" || op == "write_err_bytes_no_sigpipe"
+    } else {
+        name == "std.Log" && op == "emit"
+    }
+}
+
+priv fn sc_sig_is_std_report(sig: blood.Sig, op: view str) -> bool {
+    if op.len == 0u64 { return sig.node is blood.SigNode.Fn }
+    match sig.node {
+        blood.SigNode.Service { ops, foreign: false, .. } => {
+            for o in ops { if o.name == op { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Resolve `ref_` once to its canonical name and borrowed signature (`def_slot_env_row_in`, falling
+/// back to `presentation.slots` only when `subject.env` holds no `lineages` or `defs`), and verify
+/// it matches `(name, op)`. Rejects out-of-bounds, zero-hash, and missing-env-row slots.
+priv fn sc_ref_is_std_report(subject: LintSubject, ref_: std.meta.Def, op: view str) -> bool {
+    if ref_.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[ref_.id] {
+        blood.DefRef.External { slot } => {
+            let si = slot.to_u64()
+            if si >= subject.def.slots.len() || subject.def.slots[si].target == blood.zero_hash() {
+                return false
+            }
+            if def_slot_env_row_in(subject.def, subject.env, slot) is Option.Some(row) {
+                let Option.Some(name) = subject.env.names.get_view(row) else { return false }
+                if !sc_name_is_std_report(name, op) { return false }
+                return row >= subject.env.sig_count() || sc_sig_is_std_report(subject.env.sig_view(row), op)
+            }
+            if subject.env.lineages.len() > 0u64 || subject.env.defs.len() > 0u64 { return false }
+            let Option.Some(pres) = subject.presentation else { return false }
+            let Option.Some(name) = pres.slots.get_view(si) else { return false }
+            sc_name_is_std_report(name, op)
+        }
+        blood.DefRef.SelfRef => {
+            if !sc_name_is_std_report(subject.def_name, op) { return false }
+            match subject.sig {
+                Option.Some(sig) => sc_sig_is_std_report(sig, op)
+                Option.None => true
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether `Call(callee, has_member, member)` at `expr_id` resolves directly to a canonical
+/// standard-library stderr, `std.Log`, or unconditional `std.test` outcome call (never bare user
+/// helpers or value-receiver methods). Unsealed draft service-op calls (`DefRef.Open`) resolve via
+/// `dot_owner_call_ref` plus `perf_open_dot_member` and fail closed when `subject.open` lacks the
+/// member word.
+priv fn sc_call_is_std_report(subject: LintSubject, expr_id: u32, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    if callee.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[callee.id] {
+        blood.DefRef.External { .. } | blood.DefRef.SelfRef => {
+            if has_member {
+                member.len != 0u64 && sc_ref_is_std_report(subject, callee, member)
+            } else {
+                member.len == 0u64 && sc_ref_is_std_report(subject, callee, "")
+            }
+        }
+        blood.DefRef.Open => {
+            let ci = expr_id.to_u64()
+            if has_member || member.len != 0u64 || ci >= subject.def.exprs.len() { return false }
+            let Option.Some(owner_ref) = blood.check.dot_owner_call_ref(subject.def.exprs[ci], subject.def.exprs) else {
+                return false
+            }
+            let Option.Some(word) = perf_open_dot_member(subject, expr_id) else { return false }
+            word.len != 0u64 && sc_ref_is_std_report(subject, owner_ref, word)
+        }
+        blood.DefRef.Member { .. } => false
+    }
+}
+
+/// Whether evaluating `e` keeps the failure visible. Iterative and O(arm size) on DAGs/cycles.
+priv fn sc_keeps_failure(subject: LintSubject, e: std.meta.Expr, mut scratch: Vec<u32>) -> bool {
+    let en = subject.def.exprs.len()
+    if e.id >= en || e.id > std.u32.MAX.to_u64() { return false }
+    let base = scratch.len()
+    let seen: Set<u32> = Set.new<u32>()
+    scratch.push(e.id.to_u32())
+    let hit = loop {
+        if scratch.len() <= base { break false }
+        let cur_u = scratch.pop() ?? break false
+        let cur = cur_u.to_u64()
+        if cur >= en || !seen.insert(cur_u) { continue }
+        match subject.def.exprs[cur] {
+            std.meta.ExprNode.Fail { .. }
+            | std.meta.ExprNode.Propagate { .. }
+            | std.meta.ExprNode.Assert { .. } => break true
+            std.meta.ExprNode.Closure { .. } => continue
+            std.meta.ExprNode.Call { callee, has_member, member, args }
+                if call_parts_reports(subject, callee, has_member, member) || sc_call_is_std_report(subject, cur_u, callee, has_member, member) || call_parts_is_err(subject, cur_u, callee, has_member, member, args.len()) => break true
+            std.meta.ExprNode.EnumInit { ty, variant, .. } if variant == "Err" || slot_leaf_is_err_type(subject, ty) => break true
+            std.meta.ExprNode.StructInit { ty, .. } if slot_leaf_is_err_type(subject, ty) => break true
+            // An `errdefer` action does not run when `body` succeeds and swallows the caught failure.
+            std.meta.ExprNode.Errdefer { body, .. } => blood.push_expr_id(mut scratch, body)
+            node => blood.push_expr_children(mut scratch, node)
+        }
+    }
+    scratch.truncate(base)
+    hit
+}
+
+/// Judge the `catch` arms of one `Try` node for both catch rules (`EmptyCatchSwallow` and
+/// `SilentCatch`). Called from the single flat `def.exprs` pass in `rules.blood`.
+priv fn check_try_arms(subject: LintSubject, arms: Vec<std.meta.MatchArm>, swallow: bool, silent: bool, mut out: LintReport) {
+    let scratch: Vec<u32> = []
+    for arm in arms {
+        let site = blood.Site.Expr { id: arm.body.id.to_u32() }
+        if swallow && silent_swallow_value(subject, arm.body, 64) is .Some(swallowed) {
+            flag_finding(
+                mut out,
+                RuleId.EmptyCatchSwallow,
+                subject.def_name,
+                site,
+                "`catch` arm silently swallows failure by returning `$swallowed`",
+                "propagate with `?`, re-fail, log/handle explicitly, or return a meaningful fallback",
+            )
+        } else if silent && sc_is_catch_all(subject, arm, mut scratch) && !sc_keeps_failure(subject, arm.body, mut scratch) {
+            flag_finding(
+                mut out,
+                RuleId.SilentCatch,
+                subject.def_name,
+                site,
+                "catch-all arm drops the failure: it neither fails again, reports it, nor returns an error value",
+                "name the failures this arm expects, and let the rest propagate or report them",
+            )
+        }
+    }
+}
+
+priv fn all_inert(subject: LintSubject, xs: Vec<std.meta.Expr>, fuel: u64, mut memo: Map<u32, u8>) -> bool {
+    for x in xs {
+        if !expr_is_inert(subject, x, fuel, mut memo) { break false }
+    } else { true }
+}
+
+/// Memoized inertia check (`1 = visiting (cycle -> false)`, `2 = false`, `3 = true`), bounded depth `fuel`.
+priv fn expr_is_inert(subject: LintSubject, e: std.meta.Expr, fuel: u64, mut memo: Map<u32, u8>) -> bool {
+    if fuel == 0 || e.id >= subject.def.exprs.len() || e.id > std.u32.MAX.to_u64() { return false }
+    let key = e.id.to_u32()
+    if memo.lookup(key) is .Some(st) {
+        return st == 3u8
+    }
+    memo.insert(key, 1u8)
+    let next = fuel - 1
+    let res = match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Lit
+        | std.meta.ExprNode.Local
+        | std.meta.ExprNode.Def
+        | std.meta.ExprNode.Param
+        | std.meta.ExprNode.Unit
+        | std.meta.ExprNode.Bool
+        | std.meta.ExprNode.Int
+        | std.meta.ExprNode.Uint
+        | std.meta.ExprNode.LitU64
+        | std.meta.ExprNode.LitI64
+        | std.meta.ExprNode.Str => true
+        std.meta.ExprNode.Unary { operand, .. } => expr_is_inert(subject, operand, next, mut memo)
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => expr_is_inert(subject, lhs, next, mut memo) && expr_is_inert(subject, rhs, next, mut memo)
+        std.meta.ExprNode.Field { base, .. } => expr_is_inert(subject, base, next, mut memo)
+        std.meta.ExprNode.Tuple { items } => all_inert(subject, items, next, mut memo)
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            all_inert(subject, stmts, next, mut memo) && (!has_tail || expr_is_inert(subject, tail, next, mut memo))
+        }
+        std.meta.ExprNode.Let { value, body, .. } => expr_is_inert(subject, value, next, mut memo) && expr_is_inert(subject, body, next, mut memo)
+        _ => false
+    }
+    memo.insert(key, if res { 3u8 } else { 2u8 })
+    res
+}
+
+priv fn silent_swallow_value(subject: LintSubject, e: std.meta.Expr, fuel: u64) -> Option<str> {
+    let en = subject.def.exprs.len()
+    let seen: Set<u32> = Set.new<u32>()
+    let memo: Map<u32, u8> = Map.new<u32, u8>()
+    loop (cur: std.meta.Expr = e, rem: u64 = fuel) {
+        if rem == 0 || cur.id >= en || cur.id > std.u32.MAX.to_u64() { break Option<str>.None }
+        if !seen.insert(cur.id.to_u32()) { break Option<str>.None }
+        let next = rem - 1
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Unit => break Option<str>.Some("()")
+            std.meta.ExprNode.Lit { lit } => match lit {
+                std.meta.Literal.Unit => break Option<str>.Some("()")
+                std.meta.Literal.Str { value } if value.len == 0 => break Option<str>.Some("\"\"")
+                _ => break Option<str>.None
+            }
+            std.meta.ExprNode.Str { value } if value.len == 0 => break Option<str>.Some("\"\"")
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                if !all_inert(subject, stmts, next, mut memo) { break Option<str>.None }
+                else if !has_tail { break Option<str>.Some("()") }
+                else { continue(tail, next) }
+            }
+            std.meta.ExprNode.Let { value, body, .. } => {
+                if expr_is_inert(subject, value, next, mut memo) { continue(body, next) } else { break Option<str>.None }
+            }
+            _ => break Option<str>.None
+        }
+    }
+}

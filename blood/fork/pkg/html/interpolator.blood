@@ -1,0 +1,2579 @@
+/// Context-aware `@interpolator` backing `html"..."` and `html"""..."""` (plus the strict twin in
+/// `strict.blood`). Scans trusted static literal chunks through a conservative WHATWG HTML5
+/// tokenizer and SVG/MathML/restricted-HTML context stack (delegating CSS and JS sub-lexing to
+/// `interpolator/css.blood` and `interpolator/js.blood`), escaping or refusing each interpolated
+/// [[Render]] value according to the active context and replacing raw NUL (`0x00`) with `U+FFFD`.
+namespace html
+
+priv const MAX_HINT_HOLES: u64 = 4_096
+priv const MAX_HINT_BYTES: u64 = 65_536
+priv const HOLE_HINT_BYTES: u64 = 16
+priv const CDATA_PREFIX: str = "[CDATA["
+priv const INVALID_IDENT: str = "x-invalid"
+
+@derive(Copy, Eq)
+priv enum Origin {
+    Template,
+    Buffer,
+}
+
+@derive(Copy, Eq)
+priv enum Quote {
+    Double,
+    Single,
+    Unquoted,
+}
+
+@derive(Copy, Eq)
+priv enum TagKind {
+    Start,
+    End,
+    /// Closing tag of an active `Rcdata`, `RawStyle`, or `RawScript` element (not on `stack`).
+    RawEnd,
+}
+
+@derive(Copy, Eq)
+priv enum TagClose {
+    Normal,
+    SelfClosing,
+}
+
+@derive(Copy, Eq)
+priv enum TagRole {
+    Ordinary,
+    Script,
+    ForeignBlocked,
+    AnnotationXml,
+    ForeignFont,
+}
+
+@derive(Copy, Eq)
+priv enum AttrKind {
+    Plain,
+    Url,
+    Ping,
+    Srcset,
+    Srcdoc,
+    Style,
+    JsExpr,
+    Event,
+    ForeignBlocked,
+    Tainted,
+}
+
+@derive(Copy, Eq)
+priv enum AttrValueState {
+    Static,
+    SoleSealed,
+    Dynamic,
+    Rejected,
+}
+
+@derive(Copy, Eq)
+priv enum DeclState {
+    Bang,
+    Dash,
+    Cdata { matched: u8 },
+}
+
+@derive(Copy, Eq)
+priv enum CommentState {
+    Start,
+    StartDash,
+    Body,
+    EndDash,
+    End,
+    EndBang,
+}
+
+@derive(Copy, Eq)
+priv enum CdataState {
+    Body,
+    Bracket1,
+    Bracket2,
+}
+
+@derive(Copy, Eq)
+priv enum RcdataHost {
+    Normal,
+    Restricted,
+}
+
+@derive(Copy, Eq)
+priv enum RawHost {
+    Html,
+    Foreign,
+    Restricted,
+}
+
+@derive(Copy, Eq)
+priv enum ScriptEscape {
+    Normal,
+    Escaped { dashes: u8 },
+    DoubleEscaped { dashes: u8 },
+}
+
+@derive(Copy, Eq)
+priv enum EdgeKind {
+    Style,
+    Script,
+    Rcdata { tag_index: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum RawKind {
+    Style,
+    Script,
+}
+
+@derive(Copy, Eq)
+priv enum StringQuote {
+    Double,
+    Single,
+}
+
+@derive(Copy, Eq)
+priv enum NulEscape {
+    Html,
+    JsString,
+}
+
+priv struct Interpolator.HoleGuard {
+    priv id: u64
+    priv depth: u32
+    priv origin: Origin
+    priv lit_pos: u64
+    priv epoch: u64
+    priv clear_epoch: u64
+    priv error: Option<Error>
+}
+
+@derive(Copy, Eq)
+priv enum NodeNamespace {
+    Html,
+    Foreign,
+}
+
+priv struct StackFrame {
+    priv tag: str
+    priv context: MarkupContext
+    priv node_ns: NodeNamespace
+    priv open_at: u64
+}
+
+@derive(Copy, Eq)
+priv enum TokenizerState {
+    Data,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue { kind: AttrKind },
+    AttrValue { quote: Quote, kind: AttrKind },
+    AfterAttrValueQuoted,
+    SelfClosing,
+    MarkupDecl { state: DeclState },
+    Comment { state: CommentState },
+    BogusComment,
+    Cdata { state: CdataState },
+    Rcdata { tag_index: u64, host: RcdataHost },
+    RawStyle { host: RawHost },
+    RawScript { host: RawHost },
+}
+
+/// Context-aware HTML template builder backing `html"..."` and `html"""..."""`.
+///
+/// Tracks HTML5 tokenizer context plus a conservative SVG/MathML/restricted-HTML element stack
+/// (sharing `Buffer`'s and `Attr`'s policy tables). [[Interpolator.finish]] is infallible and
+/// fails closed: rejected URLs become `about:invalid`, disallowed holes write nothing (or
+/// `x-invalid` in tag/attribute names, and `""` when an unquoted attribute value would otherwise
+/// be empty), and malformed templates or incomplete tracked constructs return [[Html.empty]]
+/// (ordinary HTML elements such as `<p>` are not tracked for matching end tags). Use
+/// `html.strict"..."?` or [[Interpolator.finish_strict]] to surface the first latched [[Error]].
+pub struct Interpolator {
+    priv buffer: Buffer
+    priv state: TokenizerState
+    priv origin: Origin
+    priv malformed: bool
+    priv hole_depth: u32
+    priv lit_pos: u64
+    priv open_at: u64
+    priv raw_start: u64
+    priv tag_kind: TagKind
+    priv tag_name: str
+    priv tag_role: TagRole
+    priv tag_encoding: EncodingAttr
+    priv tag_font_breakout: bool
+    priv after_attr_hole: bool
+    priv attr_name: str
+    priv attr_tainted: bool
+    priv attr_val_start: u64
+    priv attr_saw_static: bool
+    priv attr_saw_hole: bool
+    priv value_state: AttrValueState
+    priv open_entity: bool
+    priv pending_cr: bool
+    priv css: CssState
+    priv js: JsState
+    priv script_escape: ScriptEscape
+    priv stack: Vec<StackFrame>
+}
+
+/// Starts an HTML template for `holes` interpolated values and `static_bytes` UTF-8 bytes of
+/// static literal text. Initial capacity hints are clamped and skipped when both are zero; the
+/// buffer still grows as needed.
+///
+/// Marked `@interpolator` so `html"..."` and `html"""..."""` lower directly to `html.begin`,
+/// [[Interpolator.lit]], [[Interpolator.val]], and [[Interpolator.finish]].
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Interpolator {
+    let buffer = if holes == 0 && static_bytes == 0 {
+        Buffer.new()
+    } else {
+        let clamped_holes = if holes > MAX_HINT_HOLES { MAX_HINT_HOLES } else { holes }
+        let hole_bytes = std.u64.saturating_mul(clamped_holes, HOLE_HINT_BYTES)
+        let wanted = std.u64.saturating_add(static_bytes, hole_bytes)
+        let cap = if wanted > MAX_HINT_BYTES { MAX_HINT_BYTES } else { wanted }
+        Buffer.with_capacity(cap)
+    }
+    new_interpolator(move buffer, .Data, .Template)
+}
+
+/// Appends and scans one trusted static literal template chunk. Empty chunks are accepted as a
+/// no-op (matching `@interpolator` lowering). Refused when called from inside
+/// [[Render.render_into]] (latching `Error.DisallowedHole("literal")`).
+pub fn Interpolator.lit(mut b: Interpolator, chunk: str) {
+    scan_literal(mut b, chunk)
+}
+
+/// Appends one interpolated `value` via its [[Render]] implementation under the active context.
+/// Runs the same context preflight as an outer template hole (including for nested calls and empty
+/// values such as `()` or `Option.None`). Replacing `b` (or its `Buffer` inside
+/// [[Interpolator.with_buffer]]) with a distinct builder discards the swapped-in output and any
+/// error recorded during `render_into`, restores any error recorded before `val`, and marks `b`
+/// malformed (`Error.MalformedTemplate`).
+pub fn Interpolator.val<T: Render>(mut b: Interpolator, value: T) {
+    if !prepare_hole(mut b) { return }
+    let prev_depth = b.hole_depth
+    if prev_depth == std.u32.MAX {
+        fail_template(mut b, .MalformedTemplate(b.lit_pos))
+        return
+    }
+    let guard = begin_hole_guard(mut b)
+    b.hole_depth = prev_depth + 1
+    Render.render_into(value, mut b)
+    finish_hole_guard(mut b, move guard)
+}
+
+/// Appends `s` as an interpolated plain-text value under the active context (same rules as
+/// interpolating a `str`, including `Url.parse` validation in URL attributes, JS/CSS string
+/// escaping inside quoted `<script>`/`<style>` strings, and NUL to `U+FFFD` replacement).
+pub fn Interpolator.text(mut b: Interpolator, s: str) {
+    write_text_hole(mut b, s)
+}
+
+/// Appends sealed `h` under the active context: verbatim in unrestricted HTML data context
+/// (refused inside `<svg>`, `<math>`, `<select>`, and `<template>` subtrees with
+/// `Error.InvalidTag("html")`, matching [[Buffer.html]]), text-escaped in RCDATA/RAWTEXT,
+/// attribute-escaped in quoted plain attributes and whole-value `srcdoc`, and disallowed
+/// elsewhere. Raw NUL bytes become `U+FFFD`.
+pub fn Interpolator.html(mut b: Interpolator, h: Html) {
+    write_html_hole(mut b, h)
+}
+
+/// Records `err` as the first latched [[Error]] on `b` if none has been recorded yet.
+pub fn Interpolator.record_error(mut b: Interpolator, move err: Error) {
+    if b.buffer.error is .None {
+        b.buffer.error = .Some(move err)
+    }
+}
+
+/// Runs `body` directly against `b`'s underlying [[Buffer]] in a nested mark scope when `b` is in
+/// HTML/foreign/restricted data context, preserving `Buffer`'s current subtree guards.
+///
+/// Outside data context (including RCDATA/RAWTEXT, attributes, `<style>`, `<script>`, and
+/// comments), skips `body` and latches `Error.DisallowedHole`. Any error recorded before
+/// `with_buffer` is held outside `body` without cloning, so [[Buffer.error]] inside `body` reports
+/// only errors recorded during `body`; the prior error is restored on return (except inside
+/// [[Buffer.render]] when [[Buffer.clear]] was called without replacing the builder, including
+/// inside a failing inner rollback). Any unpaired text-only element left open by [[Buffer.open]] is
+/// closed and latches `Error.InvalidTag`. Calling [[Buffer.clear]] inside a template marks it
+/// malformed, discards errors recorded during `body`, restores any error recorded before
+/// `with_buffer`, and otherwise latches `Error.MalformedTemplate`. Replacing `body`'s `mut Buffer`
+/// (or a nested `mut Buffer` / `mut Tag`) with a distinct builder resets the buffer to empty
+/// top-level HTML, rotates its ID (so enclosing scopes also observe the mismatch), discards
+/// swapped-in bytes and errors recorded during `body`, restores any error recorded before
+/// `with_buffer`, and marks `b` malformed (`Error.MalformedTemplate`). Raw NUL bytes written by
+/// `body` are replaced with `U+FFFD`.
+pub fn Interpolator.with_buffer(mut b: Interpolator, body: (mut Buffer) -> ()) {
+    write_with_buffer(mut b, body)
+}
+
+/// Finishes the template infallibly, returning [[Html.empty]] if the template was malformed or
+/// ended inside incomplete tag syntax (such as `<div` or an unclosed attribute), a comment, a
+/// CDATA section, or an unclosed text-only element, `<style>`, `<script>`, `<svg>`, `<math>`,
+/// `<select>`, or `<template>`. Ordinary HTML elements such as `<p>` do not require end tags.
+pub fn Interpolator.finish(move b: Interpolator) -> Html {
+    finalize_template(mut b)
+    if b.malformed { return Html.empty() }
+    let Interpolator { buffer, .. } = b
+    buffer.finish()
+}
+
+/// Strict twin of [[Interpolator.finish]]: fails with the first latched [[Error]], including
+/// `Error.MalformedTemplate` when the template ended inside an unclosed construct.
+pub fn Interpolator.finish_strict(move b: Interpolator) -> Html fails { Error } {
+    finalize_template(mut b)
+    let Interpolator { buffer, .. } = b
+    buffer.finish_strict()?
+}
+
+priv fn begin_hole_guard(mut b: Interpolator) -> Interpolator.HoleGuard {
+    let id = ensure_builder_id(mut b.buffer)
+    Interpolator.HoleGuard {
+        id,
+        depth: b.hole_depth,
+        origin: b.origin,
+        lit_pos: b.lit_pos,
+        epoch: b.buffer.epoch,
+        clear_epoch: b.buffer.clear_epoch,
+        error: std.mem.take(mut b.buffer.error),
+    }
+}
+
+priv fn finish_hole_guard(mut b: Interpolator, move guard: Interpolator.HoleGuard) {
+    let Interpolator.HoleGuard { id, depth, origin, lit_pos, epoch, clear_epoch, error } = guard
+    let replaced = b.buffer.id != id || b.hole_depth != depth + 1
+    b.hole_depth = depth
+    if replaced {
+        b.origin = origin
+        b.lit_pos = lit_pos
+        b.stack.clear()
+        reset_replaced(mut b.buffer, epoch, clear_epoch, move error)
+        fail_template(mut b, .MalformedTemplate(lit_pos))
+        return
+    }
+    let cleared_buffer = origin == .Buffer && b.buffer.clear_epoch != clear_epoch
+    if !cleared_buffer && error is .Some {
+        b.buffer.error = move error
+    }
+}
+
+priv fn new_interpolator(
+    move buffer: Buffer,
+    state: TokenizerState,
+    origin: Origin,
+) -> Interpolator {
+    let raw_start = buffer.len()
+    Interpolator {
+        buffer,
+        state,
+        origin,
+        malformed: false,
+        hole_depth: 0,
+        lit_pos: 0,
+        open_at: 0,
+        raw_start,
+        tag_kind: .Start,
+        tag_name: "",
+        tag_role: .Ordinary,
+        tag_encoding: .Absent,
+        tag_font_breakout: false,
+        after_attr_hole: false,
+        attr_name: "",
+        attr_tainted: false,
+        attr_val_start: 0,
+        attr_saw_static: false,
+        attr_saw_hole: false,
+        value_state: .Static,
+        open_entity: false,
+        pending_cr: false,
+        css: new_css_state(),
+        js: new_js_state(),
+        script_escape: .Normal,
+        stack: [],
+    }
+}
+
+priv fn interpolator_from_buffer(move buffer: Buffer, state: TokenizerState) -> Interpolator {
+    new_interpolator(move buffer, state, .Buffer)
+}
+
+priv fn interpolator_into_buffer(move b: Interpolator) -> Buffer {
+    let Interpolator { buffer, .. } = b
+    buffer
+}
+
+priv fn disallow(mut b: Interpolator, label: str) {
+    latch_error(mut b.buffer.error) { => .DisallowedHole(label.clone()) }
+}
+
+priv fn fail_template(mut b: Interpolator, move err: Error) {
+    b.malformed = true
+    b.record_error(move err)
+}
+
+priv fn finalize_template(mut b: Interpolator) {
+    if b.malformed { return }
+    if b.state != .Data {
+        fail_template(mut b, .MalformedTemplate(b.open_at))
+        return
+    }
+    if !b.stack.is_empty() {
+        let at = b.stack[b.stack.len() - 1].open_at
+        fail_template(mut b, .MalformedTemplate(at))
+    }
+}
+
+priv fn attr_kind_label(kind: AttrKind, quote: Quote) -> str {
+    match kind {
+        .Plain => if quote == .Unquoted { "attr-unquoted" } else { "attr" },
+        .Url | .Ping => "url-attr",
+        .Srcset => "srcset-attr",
+        .Srcdoc => "srcdoc-attr",
+        .Style => "style-attr",
+        .JsExpr => "js-expr-attr",
+        .Event => "event-attr",
+        .ForeignBlocked => "foreign-blocked-attr",
+        .Tainted => "attr-name",
+    }
+}
+
+priv fn context_label(b: Interpolator) -> str {
+    match b.state {
+        .Data => "data",
+        .TagOpen | .EndTagOpen | .TagName => "tag-name",
+        .BeforeAttrName | .AfterAttrName | .AfterAttrValueQuoted | .SelfClosing => {
+            if b.tag_kind != .Start { "end-tag" } else { "attr-list" }
+        },
+        .AttrName => if b.tag_kind != .Start { "end-tag" } else { "attr-name" },
+        .BeforeAttrValue { kind } => {
+            if b.tag_kind != .Start { "end-tag" } else { attr_kind_label(kind, .Unquoted) }
+        },
+        .AttrValue { quote, kind } => {
+            if b.tag_kind != .Start { "end-tag" } else { attr_kind_label(kind, quote) }
+        },
+        .MarkupDecl | .Comment | .BogusComment => "comment",
+        .Cdata => "cdata",
+        .Rcdata => "rcdata",
+        .RawStyle { host } => match host {
+            .Restricted => "restricted-style",
+            .Html | .Foreign => css_context_label(b.css),
+        },
+        .RawScript { host } => match host {
+            .Restricted => "restricted-script",
+            .Html | .Foreign => js_context_label(b.js),
+        },
+    }
+}
+
+priv fn disallow_current(mut b: Interpolator) {
+    let label = context_label(b)
+    disallow(mut b, label)
+}
+
+/// Validates and normalizes `b`'s state before dispatching any hole or nested write, rejecting
+/// contexts where no `Render` type is ever permitted (including empty values such as `()` or
+/// `.None`). Idempotent once it returns `true` for an unchanged context, so outer holes, nested
+/// `Interpolator.val` calls (including `Vec<T>`/`[T]` elements), and direct writers share one rule.
+priv fn prepare_hole(mut b: Interpolator) -> bool {
+    if b.malformed { return false }
+    match b.state {
+        .Data => true,
+        .TagOpen => {
+            start_tag_name(mut b, .Start)
+            b.tag_name.push(INVALID_IDENT)
+            b.buffer.bytes.push_str(INVALID_IDENT)
+            disallow(mut b, "tag-name")
+            false
+        },
+        .EndTagOpen => {
+            start_tag_name(mut b, .End)
+            b.tag_name.push(INVALID_IDENT)
+            b.buffer.bytes.push_str(INVALID_IDENT)
+            disallow(mut b, "tag-name")
+            false
+        },
+        .TagName => {
+            b.tag_name.push(INVALID_IDENT)
+            b.buffer.bytes.push_str(INVALID_IDENT)
+            disallow(mut b, "tag-name")
+            false
+        },
+        .AttrName => {
+            if b.tag_kind != .Start {
+                disallow(mut b, "end-tag")
+                return false
+            }
+            b.attr_name.push(INVALID_IDENT)
+            b.attr_tainted = true
+            b.buffer.bytes.push_str(INVALID_IDENT)
+            disallow(mut b, "attr-name")
+            false
+        },
+        .AfterAttrName => {
+            finish_boolean_attr(mut b)
+            b.state = .BeforeAttrName
+            b.after_attr_hole = false
+            prepare_attr_list_hole(mut b)
+        },
+        .AfterAttrValueQuoted => {
+            b.state = .BeforeAttrName
+            b.after_attr_hole = false
+            prepare_attr_list_hole(mut b)
+        },
+        .BeforeAttrName => prepare_attr_list_hole(mut b),
+        .SelfClosing => {
+            disallow_current(mut b)
+            false
+        },
+        .BeforeAttrValue { kind } => {
+            begin_attr_value(mut b, .Unquoted, kind)
+            prepare_attr_value_hole(mut b, kind)
+        },
+        .AttrValue { kind, .. } => prepare_attr_value_hole(mut b, kind),
+        .MarkupDecl | .Comment | .BogusComment => {
+            disallow(mut b, "comment")
+            false
+        },
+        .Cdata => {
+            disallow(mut b, "cdata")
+            false
+        },
+        .Rcdata { host, .. } => {
+            if host == .Restricted && ends_with_lt(b.buffer.bytes, b.raw_start) {
+                fail_template(mut b, .MalformedTemplate(b.lit_pos))
+                return false
+            }
+            true
+        },
+        .RawStyle { host } => prepare_raw_style_hole(mut b, host),
+        .RawScript { host } => prepare_raw_script_hole(mut b, host),
+    }
+}
+
+priv fn prepare_attr_list_hole(mut b: Interpolator) -> bool {
+    if b.tag_kind != .Start {
+        disallow(mut b, "end-tag")
+        return false
+    }
+    if b.tag_role == .ForeignBlocked {
+        disallow(mut b, "foreign-blocked-attr")
+        return false
+    }
+    true
+}
+
+priv fn prepare_attr_value_hole(mut b: Interpolator, kind: AttrKind) -> bool {
+    if b.tag_kind != .Start {
+        disallow(mut b, "end-tag")
+        return false
+    }
+    b.attr_saw_hole = true
+    match kind {
+        .Event => {
+            disallow(mut b, "event-attr")
+            false
+        },
+        .ForeignBlocked => {
+            disallow(mut b, "foreign-blocked-attr")
+            false
+        },
+        .Tainted => {
+            disallow(mut b, "attr-name")
+            false
+        },
+        .Style => {
+            if b.open_entity || b.pending_cr {
+                b.css.lex = .Ambiguous
+                disallow(mut b, "style-attr")
+                return false
+            }
+            if !css_in_plain_code(b.css) {
+                taint_css_boundary(mut b.css)
+                disallow(mut b, "style-attr")
+                return false
+            }
+            true
+        },
+        .Plain | .Url | .Ping | .Srcset | .Srcdoc | .JsExpr => true,
+    }
+}
+
+priv fn prepare_raw_style_hole(mut b: Interpolator, host: RawHost) -> bool {
+    match host {
+        .Restricted => {
+            if ends_with_lt(b.buffer.bytes, b.raw_start) {
+                fail_template(mut b, .MalformedTemplate(b.lit_pos))
+            } else {
+                disallow(mut b, "restricted-style")
+            }
+            return false
+        },
+        .Foreign => {
+            escape_trailing_lt(mut b.buffer.bytes, b.raw_start)
+            if b.open_entity {
+                b.css.lex = .Ambiguous
+                disallow(mut b, "raw-style")
+                return false
+            }
+            if b.pending_cr {
+                disallow_current(mut b)
+                b.css.lex = .Ambiguous
+                return false
+            }
+        },
+        .Html => {},
+    }
+    if css_allows_raw_hole(b.css) { return true }
+    let label = context_label(b)
+    taint_css_boundary(mut b.css)
+    disallow(mut b, label)
+    false
+}
+
+priv fn prepare_raw_script_hole(mut b: Interpolator, host: RawHost) -> bool {
+    match host {
+        .Restricted => {
+            if ends_with_lt(b.buffer.bytes, b.raw_start) {
+                fail_template(mut b, .MalformedTemplate(b.lit_pos))
+            } else {
+                disallow(mut b, "restricted-script")
+            }
+            return false
+        },
+        .Foreign => {
+            escape_trailing_lt(mut b.buffer.bytes, b.raw_start)
+            if b.open_entity {
+                b.js.lex = .Ambiguous
+                disallow(mut b, "raw-script")
+                return false
+            }
+            if b.pending_cr {
+                disallow_current(mut b)
+                b.js.lex = .Ambiguous
+                return false
+            }
+        },
+        .Html => {
+            if b.script_escape != .Normal {
+                fail_template(mut b, .DisallowedHole("raw-script"))
+                return false
+            }
+        },
+    }
+    if js_allows_raw_hole(b.js) { return true }
+    let label = context_label(b)
+    taint_js_boundary(mut b.js)
+    disallow(mut b, label)
+    false
+}
+
+// Type x Context hole writers.
+
+priv fn write_text_hole(mut b: Interpolator, s: str) {
+    if !prepare_hole(mut b) { return }
+    match b.state {
+        .Data => escape_html_no_nul_into(s, mut b.buffer.bytes),
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote, kind } => match kind {
+            .Plain => push_attr_value_escaped(mut b.buffer.bytes, s, quote),
+            .Url | .Ping => {
+                if b.value_state != .Rejected { b.value_state = .Dynamic }
+                // Keep raw NUL until finish_url_attr so Url.parse rejects embedded NUL bytes.
+                escape_attr_into(s, mut b.buffer.bytes)
+            },
+            .Srcdoc => {
+                if b.attr_saw_static {
+                    disallow(mut b, "srcdoc-attr")
+                    return
+                }
+                let inner = std.bytes.Bytes.with_capacity(s.len())
+                escape_text_into(s, mut inner)
+                push_attr_value_escaped(mut b.buffer.bytes, inner.into_str_lossy(), quote)
+            },
+            .Srcset | .Style | .JsExpr | .Event | .ForeignBlocked | .Tainted => {
+                disallow(mut b, attr_kind_label(kind, quote))
+            },
+        },
+        .RawStyle { host } => {
+            if css_in_ready_string(b.css) {
+                let cut = b.buffer.bytes.len()
+                escape_css_string_into(s, mut b.buffer.bytes)
+                if host == .Html {
+                    neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Style)
+                }
+            } else {
+                disallow_current(mut b)
+            }
+        },
+        .RawScript { host } => {
+            if js_in_ready_string(b.js) {
+                let cut = b.buffer.bytes.len()
+                escape_js_string_no_nul_into(s, mut b.buffer.bytes)
+                note_js_string_hole_written(mut b.js, s)
+                if host == .Html {
+                    neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Script)
+                }
+            } else {
+                disallow_current(mut b)
+            }
+        },
+        .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName | .AfterAttrName
+        | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing | .MarkupDecl | .Comment
+        | .BogusComment | .Cdata => disallow_current(mut b),
+    }
+}
+
+priv fn write_html_hole(mut b: Interpolator, h: Html) {
+    if !prepare_hole(mut b) { return }
+    let s = h.as_str()
+    match b.state {
+        .Data => {
+            if !check_unrestricted_html(mut b.buffer, "html") { return }
+            push_bytes_no_nul(mut b.buffer.bytes, s)
+        },
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote: .Double | .Single, kind: .Plain } => {
+            escape_html_no_nul_into(s, mut b.buffer.bytes)
+        },
+        .AttrValue { quote, kind: .Srcdoc } => {
+            if b.attr_saw_static {
+                disallow(mut b, "srcdoc-attr")
+                return
+            }
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+        },
+        .AttrValue | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName
+        | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing | .MarkupDecl
+        | .Comment | .BogusComment | .Cdata | .RawStyle | .RawScript => disallow_current(mut b),
+    }
+}
+
+priv fn write_url_hole(mut b: Interpolator, u: Url) {
+    if !prepare_hole(mut b) { return }
+    let s = u.as_str()
+    match b.state {
+        .Data => escape_html_no_nul_into(s, mut b.buffer.bytes),
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote, kind: .Plain } => push_attr_value_escaped(mut b.buffer.bytes, s, quote),
+        .AttrValue { quote, kind: .Url } => {
+            advance_sealed_url_state(mut b)
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+        },
+        .AttrValue { quote, kind: .Ping } => {
+            if has_ascii_space(s) {
+                b.value_state = .Rejected
+                latch_error(mut b.buffer.error) { => .UnsafeUrl(s.to_owned()) }
+                return
+            }
+            advance_sealed_url_state(mut b)
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+        },
+        .AttrValue | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName
+        | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing | .MarkupDecl
+        | .Comment | .BogusComment | .Cdata | .RawStyle | .RawScript => disallow_current(mut b),
+    }
+}
+
+priv fn advance_sealed_url_state(mut b: Interpolator) {
+    match b.value_state {
+        .Static => {
+            b.value_state = if b.attr_saw_static { .Dynamic } else { .SoleSealed }
+        },
+        .SoleSealed => { b.value_state = .Dynamic },
+        .Dynamic | .Rejected => {},
+    }
+}
+
+priv fn write_srcset_hole(mut b: Interpolator, ss: Srcset) {
+    if !prepare_hole(mut b) { return }
+    let s = ss.as_str()
+    match b.state {
+        .Data => escape_html_no_nul_into(s, mut b.buffer.bytes),
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote, kind: .Plain } => push_attr_value_escaped(mut b.buffer.bytes, s, quote),
+        .AttrValue { quote, kind: .Srcset } => {
+            // Require a single whole sealed Srcset so static prefixes like `java&` cannot combine
+            // with a fragment URL like `#115;cript:...` after HTML entity decoding.
+            if b.attr_saw_static || b.value_state != .Static {
+                b.value_state = .Rejected
+                disallow(mut b, "srcset-attr")
+                return
+            }
+            b.value_state = .SoleSealed
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+        },
+        .AttrValue | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName
+        | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing | .MarkupDecl
+        | .Comment | .BogusComment | .Cdata | .RawStyle | .RawScript => disallow_current(mut b),
+    }
+}
+
+priv fn write_style_hole(mut b: Interpolator, style: Style) {
+    if style.is_empty() {
+        write_css_hole(mut b, "")
+        return
+    }
+    let css = Css.from_style(style)
+    write_css_hole(mut b, css.as_str())
+}
+
+priv fn write_css_hole(mut b: Interpolator, s: str) {
+    if !prepare_hole(mut b) { return }
+    match b.state {
+        .Data | .AttrValue { quote: .Double | .Single, kind: .Plain } => {
+            escape_html_no_nul_into(s, mut b.buffer.bytes)
+        },
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote, kind: .Style } => {
+            let cut = b.buffer.bytes.len()
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+            let end = b.buffer.bytes.len()
+            step_css_decoded(
+                mut b.css, mut b.pending_cr, b.buffer.bytes.view_of()[cut..end], .Attribute,
+            )
+        },
+        .RawStyle { host: .Html } => {
+            if !css_in_plain_code(b.css) {
+                disallow_current(mut b)
+                return
+            }
+            let cut = b.buffer.bytes.len()
+            push_raw_style(mut b.buffer.bytes, s)
+            replace_nul_from(mut b.buffer.bytes, cut)
+            let before = b.buffer.bytes.len()
+            neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Style)
+            if b.buffer.bytes.len() > before {
+                b.css.lex = .Ambiguous
+                return
+            }
+            let end = b.buffer.bytes.len()
+            step_css_bytes(mut b.css, b.buffer.bytes.view_of()[cut..end])
+        },
+        .RawStyle { host: .Foreign } => {
+            if !css_in_plain_code(b.css) {
+                disallow_current(mut b)
+                return
+            }
+            let cut = b.buffer.bytes.len()
+            push_foreign_raw(mut b.buffer.bytes, s)
+            let end = b.buffer.bytes.len()
+            step_css_decoded(
+                mut b.css, mut b.pending_cr, b.buffer.bytes.view_of()[cut..end], .Data,
+            )
+        },
+        .AttrValue | .RawStyle | .RawScript | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName
+        | .AttrName | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing
+        | .MarkupDecl | .Comment | .BogusComment | .Cdata => disallow_current(mut b),
+    }
+}
+
+priv fn write_js_hole(mut b: Interpolator, js: Js) {
+    if !prepare_hole(mut b) { return }
+    let s = js.as_str()
+    match b.state {
+        .Data => escape_html_no_nul_into(s, mut b.buffer.bytes),
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, s, tag_index),
+        .AttrValue { quote, kind: .JsExpr } => {
+            push_attr_value_escaped(mut b.buffer.bytes, s, quote)
+        },
+        .RawScript { host: .Html } => {
+            if b.js.lex != .Code {
+                disallow_current(mut b)
+                return
+            }
+            let cut = b.buffer.bytes.len()
+            push_raw_script(mut b.buffer.bytes, s)
+            replace_nul_from(mut b.buffer.bytes, cut)
+            let before = b.buffer.bytes.len()
+            neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Script)
+            if b.buffer.bytes.len() > before {
+                b.js.lex = .Ambiguous
+                return
+            }
+            let end = b.buffer.bytes.len()
+            step_js_bytes(mut b.js, b.buffer.bytes.view_of()[cut..end])
+        },
+        .RawScript { host: .Foreign } => {
+            if b.js.lex != .Code {
+                disallow_current(mut b)
+                return
+            }
+            let cut = b.buffer.bytes.len()
+            push_foreign_raw(mut b.buffer.bytes, s)
+            let end = b.buffer.bytes.len()
+            step_js_decoded(mut b.js, mut b.pending_cr, b.buffer.bytes.view_of()[cut..end])
+        },
+        .AttrValue | .RawStyle | .RawScript | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName
+        | .AttrName | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing
+        | .MarkupDecl | .Comment | .BogusComment | .Cdata => disallow_current(mut b),
+    }
+}
+
+priv fn write_json_hole(mut b: Interpolator, encoded: str) {
+    if !prepare_hole(mut b) { return }
+    match b.state {
+        .Data | .AttrValue { quote: .Double | .Single, kind: .Plain } => {
+            escape_html_no_nul_into(encoded, mut b.buffer.bytes)
+        },
+        .Rcdata { tag_index, .. } => push_rcdata_text(mut b, encoded, tag_index),
+        .RawScript { host: .Html | .Foreign } => {
+            if b.js.lex != .Code {
+                disallow_current(mut b)
+                return
+            }
+            let is_html = b.state is .RawScript { host: .Html }
+            let cut = b.buffer.bytes.len()
+            escape_js_json_into(encoded, mut b.buffer.bytes)
+            replace_nul_from(mut b.buffer.bytes, cut)
+            if is_html {
+                let before = b.buffer.bytes.len()
+                neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Script)
+                if b.buffer.bytes.len() > before {
+                    b.js.lex = .Ambiguous
+                    return
+                }
+            }
+            let end = b.buffer.bytes.len()
+            let written = b.buffer.bytes.view_of()[cut..end]
+            if is_html {
+                step_js_bytes(mut b.js, written)
+            } else {
+                step_js_decoded(mut b.js, mut b.pending_cr, written)
+            }
+        },
+        .AttrValue | .RawStyle | .RawScript | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName
+        | .AttrName | .AfterAttrName | .BeforeAttrValue | .AfterAttrValueQuoted | .SelfClosing
+        | .MarkupDecl | .Comment | .BogusComment | .Cdata => disallow_current(mut b),
+    }
+}
+
+priv fn write_attr_hole(mut b: Interpolator, a: Attr) {
+    if !prepare_hole(mut b) { return }
+    if b.state != .BeforeAttrName {
+        disallow_current(mut b)
+        return
+    }
+    emit_in_attr_list(mut b) { mut out, mut error, filter =>
+        push_attr_item(mut out, mut error, a, filter)
+    }
+    match b.tag_role {
+        .AnnotationXml => { b.tag_encoding = next_attr_encoding(b.tag_encoding, a) },
+        .ForeignFont => {
+            if attr_has_name_in(a, FONT_BREAKOUT_ATTRS) { b.tag_font_breakout = true }
+        },
+        .Ordinary | .Script | .ForeignBlocked => {},
+    }
+}
+
+priv fn write_attrs_hole(mut b: Interpolator, attrs: Attrs) {
+    if !prepare_hole(mut b) { return }
+    if b.state != .BeforeAttrName {
+        disallow_current(mut b)
+        return
+    }
+    emit_in_attr_list(mut b) { mut out, mut error, filter =>
+        push_attrs(mut out, mut error, attrs, filter)
+    }
+    match b.tag_role {
+        .AnnotationXml => { b.tag_encoding = next_attrs_encoding(b.tag_encoding, attrs) },
+        .ForeignFont => {
+            if attrs_has_name_in(attrs, FONT_BREAKOUT_ATTRS) { b.tag_font_breakout = true }
+        },
+        .Ordinary | .Script | .ForeignBlocked => {},
+    }
+}
+
+priv fn emit_in_attr_list(
+    mut b: Interpolator,
+    emit: (mut std.bytes.Bytes, mut Option<Error>, AttrFilter) -> (),
+) {
+    // Strip src/href/xlink:href/type on <script> so spread attributes cannot redirect an inline
+    // script or override a later static type="application/json" (HTML keeps the first duplicate).
+    let filter: AttrFilter = if b.tag_role == .Script { .JsonScript } else { .All }
+    let prev_len = b.buffer.bytes.len()
+    let saved_ws: Option<u8> = if prev_len > 0 {
+        let last = b.buffer.bytes.byte(prev_len - 1)
+        if std.text.is_ascii_space(last) { .Some(last) } else { .None }
+    } else {
+        .None
+    }
+    let base = if saved_ws is .Some {
+        b.buffer.bytes.truncate(prev_len - 1)
+        prev_len - 1
+    } else {
+        prev_len
+    }
+    emit(mut b.buffer.bytes, mut b.buffer.error, filter)
+    let wrote = b.buffer.bytes.len() > base
+    if saved_ws is .Some(ws) {
+        if wrote {
+            b.buffer.bytes.set(base, ws)
+        } else {
+            b.buffer.bytes.push_byte(ws)
+        }
+    }
+    if wrote {
+        replace_nul_from(mut b.buffer.bytes, base + 1)
+        b.after_attr_hole = true
+    }
+}
+
+priv fn write_with_buffer(mut b: Interpolator, body: (mut Buffer) -> ()) {
+    if !prepare_hole(mut b) { return }
+    if b.state != .Data {
+        disallow_current(mut b)
+        return
+    }
+    let saved_error = std.mem.take(mut b.buffer.error)
+    let scope = enter_scope(mut b.buffer)
+    body(mut b.buffer)
+    let exit = leave_scope(mut b.buffer, scope)
+    if exit != .Replaced && b.buffer.text_only is .Some(.Open { index }) {
+        let tag = TEXT_ONLY_TAGS[index]
+        push_close_tag(mut b.buffer, tag)
+        b.buffer.text_only = .None
+        latch_error(mut b.buffer.error) { => .InvalidTag(tag.clone()) }
+    }
+    match exit {
+        .Normal => {
+            replace_nul_from(mut b.buffer.bytes, scope.len)
+            if saved_error is .Some { b.buffer.error = move saved_error }
+        },
+        .Cleared => {
+            replace_nul_from(mut b.buffer.bytes, 0)
+            b.stack.clear()
+            if b.origin == .Template {
+                b.buffer.error = move saved_error
+                fail_template(mut b, .MalformedTemplate(b.lit_pos))
+            }
+        },
+        .Replaced => {
+            b.stack.clear()
+            b.buffer.error = move saved_error
+            fail_template(mut b, .MalformedTemplate(b.lit_pos))
+        },
+    }
+}
+
+// Static literal scanner.
+
+priv fn scan_literal(mut b: Interpolator, chunk: str) {
+    if b.hole_depth > 0 {
+        disallow(mut b, "literal")
+        return
+    }
+    if b.malformed || chunk.is_empty() { return }
+    let sb: [u8] = chunk
+    let n = sb.len()
+    let base_pos = b.lit_pos
+    let i = handle_literal_entry_edge(mut b, sb, base_pos)
+    while i < n && !b.malformed {
+        let at = base_pos + i
+        i = match b.state {
+            .Data => scan_data(mut b, sb, i, n, base_pos),
+            .TagOpen => scan_tag_open(mut b, sb, i),
+            .EndTagOpen => scan_end_tag_open(mut b, sb, i),
+            .TagName => scan_tag_name(mut b, chunk, sb, i, n),
+            .BeforeAttrName => scan_before_attr_name(mut b, sb, i, at),
+            .AttrName => scan_attr_name(mut b, chunk, sb, i, n),
+            .AfterAttrName => scan_after_attr_name(mut b, sb, i),
+            .BeforeAttrValue { kind } => scan_before_attr_value(mut b, sb, i, at, kind),
+            .AttrValue { quote, kind } => scan_attr_value(mut b, sb, i, n, base_pos, quote, kind),
+            .AfterAttrValueQuoted => scan_after_attr_value_quoted(mut b, sb, i),
+            .SelfClosing => scan_self_closing(mut b, sb, i),
+            .MarkupDecl { state } => scan_markup_decl(mut b, sb, i, state),
+            .Comment { state } => scan_comment(mut b, sb, i, n, state),
+            .BogusComment => scan_bogus_comment(mut b, sb, i, n),
+            .Cdata { state } => scan_cdata(mut b, sb, i, state),
+            .Rcdata { tag_index, host } => scan_rcdata(mut b, sb, i, n, base_pos, tag_index, host),
+            .RawStyle { host } => scan_raw_style(mut b, sb, i, n, base_pos, host),
+            .RawScript { host } => scan_raw_script(mut b, sb, i, n, base_pos, host),
+        }
+    }
+    b.lit_pos = base_pos + n
+}
+
+priv fn handle_literal_entry_edge(mut b: Interpolator, sb: [u8], base_pos: u64) -> u64 {
+    match b.state {
+        .RawStyle { host: .Html } => {
+            let before = b.buffer.bytes.len()
+            let skip = neutralize_lit_edge(mut b.buffer.bytes, b.raw_start, sb, .Style)
+            if skip > 0 {
+                step_css_bytes(mut b.css, b"\\2f ")
+            } else if b.buffer.bytes.len() > before {
+                note_css_edge_rewrite(mut b.css)
+            }
+            skip
+        },
+        .RawScript { host: .Html } => {
+            if b.script_escape != .Normal {
+                if last_lt_in_tail(b.buffer.bytes, b.raw_start, 8) is .Some {
+                    fail_template(mut b, .MalformedTemplate(base_pos))
+                }
+                return 0
+            }
+            let before = b.buffer.bytes.len()
+            let _ = neutralize_lit_edge(mut b.buffer.bytes, b.raw_start, sb, .Script)
+            if b.buffer.bytes.len() > before { note_js_edge_rewrite(mut b.js) }
+            0
+        },
+        .RawStyle { host: .Foreign } => {
+            escape_trailing_lt(mut b.buffer.bytes, b.raw_start)
+            if b.open_entity { b.css.lex = .Ambiguous }
+            0
+        },
+        .RawScript { host: .Foreign } => {
+            escape_trailing_lt(mut b.buffer.bytes, b.raw_start)
+            if b.open_entity { b.js.lex = .Ambiguous }
+            0
+        },
+        .RawStyle { host: .Restricted } | .RawScript { host: .Restricted } => {
+            if ends_with_lt(b.buffer.bytes, b.raw_start) {
+                fail_template(mut b, .MalformedTemplate(base_pos))
+            }
+            0
+        },
+        .Rcdata { tag_index, host } => {
+            if host == .Restricted && ends_with_lt(b.buffer.bytes, b.raw_start) {
+                fail_template(mut b, .MalformedTemplate(base_pos))
+                return 0
+            }
+            neutralize_lit_edge(mut b.buffer.bytes, b.raw_start, sb, .Rcdata(tag_index))
+        },
+        .AttrValue { kind: .Style, .. } => {
+            if b.open_entity { b.css.lex = .Ambiguous }
+            0
+        },
+        .Data | .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName | .AfterAttrName
+        | .BeforeAttrValue | .AttrValue | .AfterAttrValueQuoted | .SelfClosing | .MarkupDecl
+        | .Comment | .BogusComment | .Cdata => 0,
+    }
+}
+
+priv fn scan_data(mut b: Interpolator, sb: [u8], i: u64, n: u64, base_pos: u64) -> u64 {
+    let stop = std.bytes.find_byte2(sb, i, n, '<', 0)
+    if i < stop { b.buffer.bytes.push_bytes(sb[i..stop]) }
+    if stop == n { return n }
+    if sb[stop] == 0 {
+        b.buffer.bytes.push_str("\u{FFFD}")
+        return stop + 1
+    }
+    b.buffer.bytes.push_byte('<')
+    b.open_at = base_pos + stop
+    b.state = .TagOpen
+    stop + 1
+}
+
+priv fn scan_tag_open(mut b: Interpolator, sb: [u8], i: u64) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_alpha(c) {
+        start_tag_name(mut b, .Start)
+        return i
+    }
+    match c {
+        '/' => {
+            b.buffer.bytes.push_byte('/')
+            b.state = .EndTagOpen
+            i + 1
+        },
+        '!' => {
+            b.buffer.bytes.push_byte('!')
+            b.state = .MarkupDecl(.Bang)
+            i + 1
+        },
+        '?' => {
+            b.buffer.bytes.push_byte('?')
+            b.state = .BogusComment
+            i + 1
+        },
+        _ => {
+            b.state = .Data
+            i
+        },
+    }
+}
+
+priv fn scan_end_tag_open(mut b: Interpolator, sb: [u8], i: u64) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_alpha(c) {
+        start_tag_name(mut b, .End)
+        return i
+    }
+    if c == '>' {
+        b.buffer.bytes.push_byte('>')
+        b.state = .Data
+        return i + 1
+    }
+    b.state = .BogusComment
+    i
+}
+
+priv fn start_tag_name(mut b: Interpolator, kind: TagKind) {
+    b.tag_kind = kind
+    b.tag_name.clear()
+    b.tag_role = .Ordinary
+    b.tag_encoding = .Absent
+    b.tag_font_breakout = false
+    b.after_attr_hole = false
+    b.state = .TagName
+}
+
+priv fn scan_tag_name(mut b: Interpolator, chunk: str, sb: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n {
+        let c = sb[j]
+        if std.text.is_ascii_space(c) || c == '/' || c == '>' || c == 0 { break }
+        j += 1
+    }
+    if i < j {
+        b.tag_name.push(chunk[i..j])
+        b.buffer.bytes.push_bytes(sb[i..j])
+    }
+    if j == n { return n }
+    let c = sb[j]
+    if c == 0 {
+        b.tag_name.push("\u{FFFD}")
+        b.buffer.bytes.push_str("\u{FFFD}")
+        return j + 1
+    }
+    b.buffer.bytes.push_byte(c)
+    finish_tag_name(mut b)
+    if c == '>' {
+        finish_tag(mut b, .Normal)
+    } else if c == '/' {
+        b.state = .SelfClosing
+    } else {
+        b.state = .BeforeAttrName
+    }
+    j + 1
+}
+
+priv fn finish_tag_name(mut b: Interpolator) {
+    if b.tag_kind != .Start {
+        b.tag_role = .Ordinary
+        return
+    }
+    let context = b.buffer.context
+    if std.text.eq_ignore_ascii_case(b.tag_name, "script") {
+        b.tag_role = .Script
+    } else if is_foreign_context(context) && matches_ascii_name(b.tag_name, FOREIGN_BLOCKED_TAGS) {
+        b.tag_role = .ForeignBlocked
+    } else if (context == .Math || context == .MathAnnotationXml)
+        && std.text.eq_ignore_ascii_case(b.tag_name, "annotation-xml")
+    {
+        b.tag_role = .AnnotationXml
+    } else if is_foreign_context(context) && std.text.eq_ignore_ascii_case(b.tag_name, "font") {
+        b.tag_role = .ForeignFont
+    } else {
+        b.tag_role = .Ordinary
+    }
+}
+
+priv fn scan_before_attr_name(mut b: Interpolator, sb: [u8], i: u64, at: u64) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_space(c) {
+        b.after_attr_hole = false
+        b.buffer.bytes.push_byte(c)
+        return i + 1
+    }
+    if c == '/' {
+        b.after_attr_hole = false
+        b.buffer.bytes.push_byte('/')
+        b.state = .SelfClosing
+        return i + 1
+    }
+    if c == '>' {
+        b.after_attr_hole = false
+        b.buffer.bytes.push_byte('>')
+        finish_tag(mut b, .Normal)
+        return i + 1
+    }
+    if c == '=' {
+        fail_template(mut b, .MalformedTemplate(at))
+        return i + 1
+    }
+    if b.after_attr_hole {
+        b.buffer.bytes.push_byte(' ')
+        b.after_attr_hole = false
+    }
+    b.attr_name.clear()
+    b.attr_tainted = false
+    b.state = .AttrName
+    i
+}
+
+priv fn scan_attr_name(mut b: Interpolator, chunk: str, sb: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n {
+        let c = sb[j]
+        if std.text.is_ascii_space(c) || c == '/' || c == '>' || c == '=' || c == 0 { break }
+        j += 1
+    }
+    if i < j {
+        b.attr_name.push(chunk[i..j])
+        b.buffer.bytes.push_bytes(sb[i..j])
+    }
+    if j == n { return n }
+    let c = sb[j]
+    if c == 0 {
+        b.attr_name.push("\u{FFFD}")
+        b.buffer.bytes.push_str("\u{FFFD}")
+        return j + 1
+    }
+    b.buffer.bytes.push_byte(c)
+    if std.text.is_ascii_space(c) {
+        b.state = .AfterAttrName
+    } else if c == '=' {
+        note_font_attr(mut b)
+        b.state = .BeforeAttrValue(classify_attr(b))
+    } else if c == '/' {
+        finish_boolean_attr(mut b)
+        b.state = .SelfClosing
+    } else {
+        finish_boolean_attr(mut b)
+        finish_tag(mut b, .Normal)
+    }
+    j + 1
+}
+
+priv fn scan_after_attr_name(mut b: Interpolator, sb: [u8], i: u64) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_space(c) {
+        b.buffer.bytes.push_byte(c)
+        return i + 1
+    }
+    if c == '=' {
+        b.buffer.bytes.push_byte('=')
+        note_font_attr(mut b)
+        b.state = .BeforeAttrValue(classify_attr(b))
+        return i + 1
+    }
+    finish_boolean_attr(mut b)
+    if c == '/' {
+        b.buffer.bytes.push_byte('/')
+        b.state = .SelfClosing
+        return i + 1
+    }
+    if c == '>' {
+        b.buffer.bytes.push_byte('>')
+        finish_tag(mut b, .Normal)
+        return i + 1
+    }
+    b.attr_name.clear()
+    b.attr_tainted = false
+    b.state = .AttrName
+    i
+}
+
+priv fn note_font_attr(mut b: Interpolator) {
+    if b.tag_kind == .Start && b.tag_role == .ForeignFont && !b.attr_tainted
+        && matches_ascii_name(b.attr_name, FONT_BREAKOUT_ATTRS)
+    {
+        b.tag_font_breakout = true
+    }
+}
+
+priv fn finish_boolean_attr(mut b: Interpolator) {
+    if b.tag_kind != .Start { return }
+    note_font_attr(mut b)
+    if b.tag_role == .AnnotationXml && !b.attr_tainted {
+        b.tag_encoding = next_encoding(b.tag_encoding, b.attr_name, "")
+    }
+}
+
+priv fn classify_attr(b: Interpolator) -> AttrKind {
+    if b.tag_kind != .Start { return .Plain }
+    if b.attr_tainted { return .Tainted }
+    if b.tag_role == .ForeignBlocked { return .ForeignBlocked }
+    let name = b.attr_name
+    if is_event_attr(name) { return .Event }
+    if is_js_expr_attr(name) { return .JsExpr }
+    if is_srcdoc_attr(name) { return .Srcdoc }
+    if is_srcset_attr(name) { return .Srcset }
+    if is_style_attr(name) { return .Style }
+    if is_ping_attr(name) { return .Ping }
+    if is_url_attr(name) { return .Url }
+    .Plain
+}
+
+priv fn begin_attr_value(mut b: Interpolator, quote: Quote, kind: AttrKind) {
+    b.attr_val_start = b.buffer.bytes.len()
+    b.attr_saw_static = false
+    b.attr_saw_hole = false
+    b.value_state = .Static
+    if kind == .Style {
+        b.css = new_css_state()
+        b.open_entity = false
+        b.pending_cr = false
+    }
+    b.state = .AttrValue { quote, kind }
+}
+
+priv fn scan_before_attr_value(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    at: u64,
+    kind: AttrKind,
+) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_space(c) {
+        b.buffer.bytes.push_byte(c)
+        return i + 1
+    }
+    if c == '"' {
+        b.buffer.bytes.push_byte('"')
+        begin_attr_value(mut b, .Double, kind)
+        return i + 1
+    }
+    if c == '\'' {
+        b.buffer.bytes.push_byte('\'')
+        begin_attr_value(mut b, .Single, kind)
+        return i + 1
+    }
+    if c == '>' {
+        finish_boolean_attr(mut b)
+        b.buffer.bytes.push_byte('>')
+        finish_tag(mut b, .Normal)
+        return i + 1
+    }
+    if c == '<' || c == '=' || c == '`' {
+        fail_template(mut b, .MalformedTemplate(at))
+        return i + 1
+    }
+    begin_attr_value(mut b, .Unquoted, kind)
+    i
+}
+
+priv fn scan_attr_value(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    n: u64,
+    base_pos: u64,
+    quote: Quote,
+    kind: AttrKind,
+) -> u64 {
+    match quote {
+        .Double | .Single => {
+            let q: u8 = if quote == .Double { '"' } else { '\'' }
+            let stop = std.bytes.find_byte(sb, i, n, q)
+            if i < stop {
+                push_static_attr_segment(mut b, sb[i..stop], kind)
+            }
+            if stop == n { return n }
+            finish_attr_value(mut b, quote, kind)
+            b.buffer.bytes.push_byte(q)
+            b.state = .AfterAttrValueQuoted
+            stop + 1
+        },
+        .Unquoted => {
+            let j = i
+            while j < n {
+                let c = sb[j]
+                if std.text.is_ascii_space(c) || c == '>' { break }
+                if c == '"' || c == '\'' || c == '<' || c == '=' || c == '`' {
+                    fail_template(mut b, .MalformedTemplate(base_pos + j))
+                    return j + 1
+                }
+                j += 1
+            }
+            if i < j {
+                push_static_attr_segment(mut b, sb[i..j], kind)
+            }
+            if j == n { return n }
+            let c = sb[j]
+            finish_attr_value(mut b, .Unquoted, kind)
+            b.buffer.bytes.push_byte(c)
+            if c == '>' {
+                finish_tag(mut b, .Normal)
+            } else {
+                b.state = .BeforeAttrName
+            }
+            j + 1
+        },
+    }
+}
+
+priv fn push_static_attr_segment(mut b: Interpolator, seg: [u8], kind: AttrKind) {
+    b.attr_saw_static = true
+    if b.value_state == .SoleSealed { b.value_state = .Dynamic }
+    push_bytes_no_nul(mut b.buffer.bytes, seg)
+    if kind == .Style && b.tag_kind == .Start && b.css.lex != .Ambiguous {
+        step_css_decoded(mut b.css, mut b.pending_cr, seg, .Attribute)
+        update_open_entity(mut b.open_entity, seg)
+    }
+}
+
+priv fn finish_attr_value(mut b: Interpolator, quote: Quote, kind: AttrKind) {
+    if b.tag_kind == .Start {
+        match kind {
+            .Url => finish_url_attr(mut b, quote, .Url),
+            .Ping => finish_url_attr(mut b, quote, .Ping),
+            .Srcset => {
+                if (b.attr_saw_hole && b.attr_saw_static) || b.value_state == .Rejected {
+                    b.buffer.bytes.truncate(b.attr_val_start)
+                    disallow(mut b, "srcset-attr")
+                }
+            },
+            .Srcdoc => {
+                if b.attr_saw_hole && b.attr_saw_static {
+                    b.buffer.bytes.truncate(b.attr_val_start)
+                    disallow(mut b, "srcdoc-attr")
+                }
+            },
+            .Plain => {
+                if b.tag_role == .AnnotationXml && b.tag_encoding == .Absent && !b.attr_tainted
+                    && std.text.eq_ignore_ascii_case(b.attr_name, "encoding")
+                {
+                    let decoded = decode_attr_text(b.buffer.bytes, b.attr_val_start)
+                    b.tag_encoding = next_encoding(b.tag_encoding, "encoding", decoded)
+                }
+            },
+            .Style | .JsExpr | .Event | .ForeignBlocked | .Tainted => {},
+        }
+    }
+    if quote == .Unquoted && b.buffer.bytes.len() == b.attr_val_start {
+        b.buffer.bytes.push_bytes(b"\"\"")
+    }
+}
+
+priv struct DecodedAttr {
+    priv text: str
+    priv amp_flags: Option<std.bytes.Bytes>
+}
+
+priv fn decode_attr_text(out: std.bytes.Bytes, start: u64) -> str {
+    let raw = out.view_of()[start..out.len()]
+    let decoded = std.bytes.Bytes.with_capacity(raw.len())
+    decode_syntax_entities_into(raw, .Attribute, .Literal, mut decoded)
+    decoded.into_str_lossy()
+}
+
+priv fn decode_url_attr(out: std.bytes.Bytes, start: u64) -> DecodedAttr {
+    let raw = out.view_of()[start..out.len()]
+    let decoded = std.bytes.Bytes.with_capacity(raw.len())
+    let amp_flags = decode_syntax_entities_tracked_into(raw, .Attribute, mut decoded)
+    DecodedAttr { text: decoded.into_str_lossy(), amp_flags }
+}
+
+/// Appends a `Url.parse`-normalized URL (or space-joined `ping` list) escaped for `quote`,
+/// leaving `&` bytes marked `1` in `amp_flags` (preserved `UnknownTerminated` references)
+/// unescaped and escaping every other `&` as `&amp;`.
+///
+/// `Url.parse` and `std.text.next_word` only trim/strip bytes `<= 0x20` and never insert or drop
+/// `&`, so `amp_flags` stays in 1-to-1 correspondence with the `&` bytes of `value`.
+priv fn escape_url_attr_into(
+    value: str,
+    amp_flags: [u8],
+    quote: Quote,
+    mut out: std.bytes.Bytes,
+) {
+    let bytes: [u8] = value
+    let len = bytes.len()
+    let at: u64 = 0
+    let flag_index: u64 = 0
+    while at < len {
+        let amp = std.bytes.find_byte(bytes, at, len, '&')
+        if at < amp {
+            push_attr_value_escaped(mut out, value[at..amp], quote)
+        }
+        if amp == len { break }
+        if amp_flags[flag_index] == 1 {
+            out.push_byte('&')
+        } else {
+            out.push_bytes(b"&amp;")
+        }
+        flag_index += 1
+        at = amp + 1
+    }
+    assert flag_index == amp_flags.len()
+}
+
+priv fn replace_url_attr(
+    mut b: Interpolator,
+    quote: Quote,
+    value: str,
+    amp_flags: Option<std.bytes.Bytes>,
+) {
+    b.buffer.bytes.truncate(b.attr_val_start)
+    match amp_flags {
+        .Some(flags) => {
+            escape_url_attr_into(value, flags.view_of(), quote, mut b.buffer.bytes)
+        },
+        .None => push_attr_value_escaped(mut b.buffer.bytes, value, quote),
+    }
+}
+
+priv fn finish_url_attr(mut b: Interpolator, quote: Quote, kind: AttrKind) {
+    let state: AttrValueState = if b.value_state == .Static && b.attr_saw_hole {
+        .Dynamic
+    } else {
+        b.value_state
+    }
+    match state {
+        .Static | .SoleSealed => {},
+        .Rejected => {
+            b.buffer.bytes.truncate(b.attr_val_start)
+            b.buffer.bytes.push_str(INVALID_URL)
+        },
+        .Dynamic => {
+            let decoded = decode_url_attr(b.buffer.bytes, b.attr_val_start)
+            if kind == .Ping {
+                finish_ping_value(mut b, quote, decoded)
+                return
+            }
+            match (try Url.parse(decoded.text)) {
+                .Ok(parsed) => {
+                    replace_url_attr(mut b, quote, parsed.as_str(), decoded.amp_flags)
+                },
+                .Err(err) => {
+                    b.buffer.bytes.truncate(b.attr_val_start)
+                    b.buffer.bytes.push_str(INVALID_URL)
+                    b.record_error(move err)
+                },
+            }
+        },
+    }
+}
+
+priv fn finish_ping_value(mut b: Interpolator, quote: Quote, decoded: DecodedAttr) {
+    let text = decoded.text
+    let n = text.len()
+    let joined = ""
+    let at: u64 = 0
+    loop {
+        let (start, end) = std.text.next_word(text, at)
+        if start == n { break }
+        let token = text[start..end].clone()
+        match (try Url.parse(token)) {
+            .Ok(parsed) => {
+                if !parsed.is_empty() {
+                    if !joined.is_empty() { joined.push_byte(' ') }
+                    joined.push(parsed.as_str())
+                }
+            },
+            .Err => {
+                b.buffer.bytes.truncate(b.attr_val_start)
+                b.buffer.bytes.push_str(INVALID_URL)
+                latch_error(mut b.buffer.error) { => .UnsafeUrl(text.clone()) }
+                return
+            },
+        }
+        at = end
+    }
+    replace_url_attr(mut b, quote, joined, decoded.amp_flags)
+}
+
+priv fn scan_after_attr_value_quoted(mut b: Interpolator, sb: [u8], i: u64) -> u64 {
+    let c = sb[i]
+    if std.text.is_ascii_space(c) {
+        b.buffer.bytes.push_byte(c)
+        b.state = .BeforeAttrName
+        return i + 1
+    }
+    if c == '/' {
+        b.buffer.bytes.push_byte('/')
+        b.state = .SelfClosing
+        return i + 1
+    }
+    if c == '>' {
+        b.buffer.bytes.push_byte('>')
+        finish_tag(mut b, .Normal)
+        return i + 1
+    }
+    b.state = .BeforeAttrName
+    i
+}
+
+priv fn scan_self_closing(mut b: Interpolator, sb: [u8], i: u64) -> u64 {
+    let c = sb[i]
+    if c == '>' {
+        b.buffer.bytes.push_byte('>')
+        finish_tag(mut b, .SelfClosing)
+        return i + 1
+    }
+    b.state = .BeforeAttrName
+    i
+}
+
+// Start/end tag transitions and foreign/restricted stack tracking.
+
+priv fn finish_tag(mut b: Interpolator, close: TagClose) {
+    match b.tag_kind {
+        .Start => finish_start_tag(mut b, close),
+        .End => finish_end_tag(mut b),
+        .RawEnd => { b.state = .Data },
+    }
+}
+
+priv fn is_breakout_start_tag(b: Interpolator, tag: str) -> bool {
+    if !matches_ascii_name(tag, FOREIGN_BREAKOUT_TAGS) { return false }
+    if std.text.eq_ignore_ascii_case(tag, "font") { return b.tag_font_breakout }
+    true
+}
+
+priv fn pop_foreign_run(mut b: Interpolator) {
+    while !b.stack.is_empty() && is_foreign_context(b.stack[b.stack.len() - 1].context) {
+        b.stack.truncate(b.stack.len() - 1)
+    }
+    sync_markup_context(mut b)
+}
+
+priv fn sync_markup_context(mut b: Interpolator) {
+    b.buffer.context = if b.stack.is_empty() {
+        .Html
+    } else {
+        b.stack[b.stack.len() - 1].context
+    }
+}
+
+priv fn in_foreign_node(b: Interpolator) -> bool {
+    !b.stack.is_empty() && b.stack[b.stack.len() - 1].node_ns == .Foreign
+}
+
+priv fn push_frame(mut b: Interpolator, tag: str, context: MarkupContext, node_ns: NodeNamespace) {
+    b.stack.push(StackFrame { tag: tag.clone(), context, node_ns, open_at: b.open_at })
+    b.buffer.context = context
+}
+
+priv fn enter_raw_style(mut b: Interpolator, host: RawHost) {
+    b.raw_start = b.buffer.bytes.len()
+    b.css = new_css_state()
+    b.open_entity = false
+    b.pending_cr = false
+    b.state = .RawStyle(host)
+}
+
+priv fn enter_raw_script(mut b: Interpolator, host: RawHost) {
+    b.raw_start = b.buffer.bytes.len()
+    b.js = new_js_state()
+    b.open_entity = false
+    b.pending_cr = false
+    b.script_escape = .Normal
+    b.state = .RawScript(host)
+}
+
+priv fn enter_rcdata(mut b: Interpolator, tag_index: u64, host: RcdataHost) {
+    b.raw_start = b.buffer.bytes.len()
+    b.state = .Rcdata { tag_index, host }
+}
+
+priv fn finish_start_tag(mut b: Interpolator, close: TagClose) {
+    let tag = b.tag_name.clone()
+    if is_foreign_context(b.buffer.context) && is_breakout_start_tag(b, tag) {
+        pop_foreign_run(mut b)
+    }
+    let parent = b.buffer.context
+    if is_foreign_context(parent) {
+        if close == .SelfClosing {
+            b.state = .Data
+            return
+        }
+        if std.text.eq_ignore_ascii_case(tag, "style") {
+            enter_raw_style(mut b, .Foreign)
+            return
+        }
+        if std.text.eq_ignore_ascii_case(tag, "script") {
+            enter_raw_script(mut b, .Foreign)
+            return
+        }
+        let next = child_context(parent, tag, b.tag_encoding)
+        push_frame(mut b, tag, next, .Foreign)
+        b.state = .Data
+        return
+    }
+    match parent {
+        .Html | .RestrictedHtml => finish_html_start_tag(mut b, parent, tag, close),
+        .ForeignFlow | .ForeignPhrasing => {
+            finish_integration_start_tag(mut b, parent, tag, close)
+        },
+        .Svg | .Math | .MathAnnotationXml => {},
+    }
+}
+
+priv fn finish_html_start_tag(
+    mut b: Interpolator,
+    parent: MarkupContext,
+    tag: str,
+    close: TagClose,
+) {
+    if std.text.eq_ignore_ascii_case(tag, "plaintext") {
+        fail_template(mut b, .MalformedTemplate(b.open_at))
+        return
+    }
+    if std.text.eq_ignore_ascii_case(tag, "frameset") {
+        fail_template(mut b, .InvalidTag(tag.clone()))
+        return
+    }
+    let raw_host: RawHost = if parent == .RestrictedHtml { .Restricted } else { .Html }
+    if std.text.eq_ignore_ascii_case(tag, "style") {
+        enter_raw_style(mut b, raw_host)
+        return
+    }
+    if std.text.eq_ignore_ascii_case(tag, "script") {
+        enter_raw_script(mut b, raw_host)
+        return
+    }
+    if text_only_tag_index(tag) is .Some(index) {
+        // `<noscript>` parses as RAWTEXT when scripting is enabled and as normal HTML when
+        // scripting is disabled; reject non-closing tag starts to match `Buffer`'s text-only rule.
+        let host: RcdataHost = if parent == .RestrictedHtml
+            || std.text.eq_ignore_ascii_case(tag, "noscript")
+        {
+            .Restricted
+        } else {
+            .Normal
+        }
+        enter_rcdata(mut b, index, host)
+        return
+    }
+    if foreign_root_context(tag) is .Some(root) {
+        if parent == .RestrictedHtml {
+            fail_template(mut b, .InvalidTag(tag.clone()))
+            return
+        }
+        if close == .Normal {
+            push_frame(mut b, tag, root, .Foreign)
+        }
+        b.state = .Data
+        return
+    }
+    if matches_ascii_name(tag, RESTRICTED_HTML_TAGS) {
+        push_frame(mut b, tag, .RestrictedHtml, .Html)
+    }
+    b.state = .Data
+}
+
+priv fn finish_integration_start_tag(
+    mut b: Interpolator,
+    parent: MarkupContext,
+    tag: str,
+    close: TagClose,
+) {
+    if foreign_root_context(tag) is .Some(root) {
+        if close == .Normal {
+            push_frame(mut b, tag, root, .Foreign)
+        }
+        b.state = .Data
+        return
+    }
+    if is_void_tag_allowed(parent, tag) {
+        b.state = .Data
+        return
+    }
+    if !is_element_tag_allowed(parent, tag) {
+        fail_template(mut b, .InvalidTag(tag.clone()))
+        return
+    }
+    let next = child_context(parent, tag, .Absent)
+    push_frame(mut b, tag, next, .Html)
+    b.state = .Data
+}
+
+priv fn finish_end_tag(mut b: Interpolator) {
+    b.state = .Data
+    if b.stack.is_empty() { return }
+    let context = b.buffer.context
+    if is_foreign_context(context) {
+        let i = b.stack.len()
+        while i > 0 {
+            i -= 1
+            if !is_foreign_context(b.stack[i].context) { break }
+            if std.text.eq_ignore_ascii_case(b.stack[i].tag, b.tag_name) {
+                b.stack.truncate(i)
+                sync_markup_context(mut b)
+                return
+            }
+        }
+        // An unmatched end tag in foreign content can delegate to HTML mode and pop enclosing
+        // foreign ancestors (WHATWG §13.2.6.5); fail closed instead of guessing.
+        fail_template(mut b, .MalformedTemplate(b.open_at))
+        return
+    }
+    match context {
+        .ForeignFlow | .ForeignPhrasing => {
+            let top = b.stack.len() - 1
+            if std.text.eq_ignore_ascii_case(b.stack[top].tag, b.tag_name) {
+                b.stack.truncate(top)
+                sync_markup_context(mut b)
+            } else {
+                fail_template(mut b, .MalformedTemplate(b.open_at))
+            }
+        },
+        .RestrictedHtml => {
+            if std.text.eq_ignore_ascii_case(b.tag_name, "template") {
+                let i = b.stack.len()
+                while i > 0 {
+                    i -= 1
+                    if std.text.eq_ignore_ascii_case(b.stack[i].tag, "template") {
+                        b.stack.truncate(i)
+                        sync_markup_context(mut b)
+                        return
+                    }
+                }
+            } else if std.text.eq_ignore_ascii_case(b.tag_name, "select") {
+                let top = b.stack.len() - 1
+                if std.text.eq_ignore_ascii_case(b.stack[top].tag, "select") {
+                    b.stack.truncate(top)
+                    sync_markup_context(mut b)
+                }
+            }
+        },
+        .Html | .Svg | .Math | .MathAnnotationXml => {},
+    }
+}
+
+// Declarations, comments, and CDATA.
+
+priv fn scan_markup_decl(mut b: Interpolator, sb: [u8], i: u64, state: DeclState) -> u64 {
+    let c = sb[i]
+    push_byte_no_nul(mut b.buffer.bytes, c)
+    b.state = match state {
+        .Bang => {
+            if c == '-' {
+                .MarkupDecl(.Dash)
+            } else if c == '[' && in_foreign_node(b) {
+                .MarkupDecl(.Cdata(1))
+            } else if c == '>' {
+                .Data
+            } else {
+                .BogusComment
+            }
+        },
+        .Dash => {
+            if c == '-' {
+                .Comment(.Start)
+            } else if c == '>' {
+                .Data
+            } else {
+                .BogusComment
+            }
+        },
+        .Cdata { matched } => {
+            if c == CDATA_PREFIX.byte(matched.to_u64()) {
+                let next = matched + 1
+                if next.to_u64() == CDATA_PREFIX.len() {
+                    .Cdata(.Body)
+                } else {
+                    .MarkupDecl(.Cdata(next))
+                }
+            } else if c == '>' {
+                .Data
+            } else {
+                .BogusComment
+            }
+        },
+    }
+    i + 1
+}
+
+priv fn scan_comment(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    n: u64,
+    state: CommentState,
+) -> u64 {
+    if state == .Body {
+        let stop = std.bytes.find_byte2(sb, i, n, '-', 0)
+        if i < stop { b.buffer.bytes.push_bytes(sb[i..stop]) }
+        if stop == n { return n }
+        if sb[stop] == 0 {
+            b.buffer.bytes.push_str("\u{FFFD}")
+            return stop + 1
+        }
+        b.buffer.bytes.push_byte('-')
+        b.state = .Comment(.EndDash)
+        return stop + 1
+    }
+    let c = sb[i]
+    push_byte_no_nul(mut b.buffer.bytes, c)
+    b.state = match state {
+        .Start => match c {
+            '-' => .Comment(.StartDash),
+            '>' => .Data,
+            _ => .Comment(.Body),
+        },
+        .StartDash => match c {
+            '-' => .Comment(.End),
+            '>' => .Data,
+            _ => .Comment(.Body),
+        },
+        .EndDash => if c == '-' { .Comment(.End) } else { .Comment(.Body) },
+        .End => match c {
+            '>' => .Data,
+            '!' => .Comment(.EndBang),
+            '-' => .Comment(.End),
+            _ => .Comment(.Body),
+        },
+        .EndBang => match c {
+            '-' => .Comment(.EndDash),
+            '>' => .Data,
+            _ => .Comment(.Body),
+        },
+        .Body => .Comment(.Body),
+    }
+    i + 1
+}
+
+priv fn scan_bogus_comment(mut b: Interpolator, sb: [u8], i: u64, n: u64) -> u64 {
+    let stop = std.bytes.find_byte(sb, i, n, '>')
+    if i < stop { push_bytes_no_nul(mut b.buffer.bytes, sb[i..stop]) }
+    if stop == n { return n }
+    b.buffer.bytes.push_byte('>')
+    b.state = .Data
+    stop + 1
+}
+
+priv fn scan_cdata(mut b: Interpolator, sb: [u8], i: u64, state: CdataState) -> u64 {
+    let c = sb[i]
+    push_byte_no_nul(mut b.buffer.bytes, c)
+    b.state = match state {
+        .Body => if c == ']' { .Cdata(.Bracket1) } else { .Cdata(.Body) },
+        .Bracket1 => if c == ']' { .Cdata(.Bracket2) } else { .Cdata(.Body) },
+        .Bracket2 => match c {
+            '>' => .Data,
+            ']' => .Cdata(.Bracket2),
+            _ => .Cdata(.Body),
+        },
+    }
+    i + 1
+}
+
+// RCDATA/RAWTEXT, <style>, and <script> scanning.
+
+@inline
+priv fn is_data_tag_start_after_lt(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c == '/' || c == '!' || c == '?'
+}
+
+priv fn exit_raw_end_tag(
+    mut b: Interpolator,
+    sb: [u8],
+    pos: u64,
+    name_len: u64,
+    at: u64,
+) -> u64 {
+    let delim_at = pos + 2 + name_len
+    let delim = sb[delim_at]
+    b.buffer.bytes.push_bytes(sb[pos..delim_at + 1])
+    if delim == '>' {
+        b.state = .Data
+    } else {
+        b.open_at = at
+        b.tag_kind = .RawEnd
+        b.tag_role = .Ordinary
+        b.after_attr_hole = false
+        b.state = if delim == '/' { .SelfClosing } else { .BeforeAttrName }
+    }
+    delim_at + 1
+}
+
+priv fn scan_rcdata(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    n: u64,
+    base_pos: u64,
+    tag_index: u64,
+    host: RcdataHost,
+) -> u64 {
+    let name = TEXT_ONLY_TAGS[tag_index]
+    let scan = i
+    while scan < n {
+        let pos = std.bytes.find_byte(sb, scan, n, '<')
+        if pos == n { break }
+        if is_closed_end_tag_at(sb, pos, n, name) {
+            if i < pos { push_bytes_no_nul(mut b.buffer.bytes, sb[i..pos]) }
+            return exit_raw_end_tag(mut b, sb, pos, name.len(), base_pos + pos)
+        }
+        if host == .Restricted && pos + 1 < n && is_data_tag_start_after_lt(sb[pos + 1]) {
+            fail_template(mut b, .MalformedTemplate(base_pos + pos))
+            return n
+        }
+        scan = pos + 1
+    }
+    push_bytes_no_nul(mut b.buffer.bytes, sb[i..n])
+    n
+}
+
+priv fn scan_raw_style(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    n: u64,
+    base_pos: u64,
+    host: RawHost,
+) -> u64 {
+    let scan = i
+    while scan < n {
+        let pos = std.bytes.find_byte(sb, scan, n, '<')
+        if pos == n { break }
+        if is_closed_end_tag_at(sb, pos, n, "style") {
+            if i < pos { emit_raw_segment(mut b, sb[i..pos], .Style, host) }
+            return exit_raw_end_tag(mut b, sb, pos, 5, base_pos + pos)
+        }
+        if host != .Html && pos + 1 < n && is_data_tag_start_after_lt(sb[pos + 1]) {
+            fail_template(mut b, .MalformedTemplate(base_pos + pos))
+            return n
+        }
+        scan = pos + 1
+    }
+    emit_raw_segment(mut b, sb[i..n], .Style, host)
+    n
+}
+
+priv fn is_closed_script_start_at(sb: [u8], pos: u64, n: u64) -> bool {
+    n - pos > 7
+        && std.bytes.eq_ignore_ascii_case(sb, pos + 1, pos + 7, "script")
+        && is_end_tag_delimiter(sb[pos + 7])
+}
+
+priv fn scan_raw_script(
+    mut b: Interpolator,
+    sb: [u8],
+    i: u64,
+    n: u64,
+    base_pos: u64,
+    host: RawHost,
+) -> u64 {
+    if host == .Html && b.script_escape != .Normal {
+        return scan_escaped_script(mut b, sb, i, n, base_pos)
+    }
+    let scan = i
+    while scan < n {
+        let pos = std.bytes.find_byte(sb, scan, n, '<')
+        if pos == n { break }
+        if is_closed_end_tag_at(sb, pos, n, "script") {
+            if i < pos { emit_raw_segment(mut b, sb[i..pos], .Script, host) }
+            return exit_raw_end_tag(mut b, sb, pos, 6, base_pos + pos)
+        }
+        if host == .Html {
+            if is_html_comment_open_at(sb, pos, n) {
+                emit_raw_segment(mut b, sb[i..pos + 4], .Script, .Html)
+                b.script_escape = .Escaped(2)
+                return pos + 4
+            }
+        } else if pos + 1 < n && is_data_tag_start_after_lt(sb[pos + 1]) {
+            fail_template(mut b, .MalformedTemplate(base_pos + pos))
+            return n
+        }
+        scan = pos + 1
+    }
+    emit_raw_segment(mut b, sb[i..n], .Script, host)
+    n
+}
+
+priv fn scan_escaped_script(mut b: Interpolator, sb: [u8], i: u64, n: u64, base_pos: u64) -> u64 {
+    let cur = i
+    let state = b.script_escape
+    while cur < n {
+        let c = sb[cur]
+        match state {
+            .Escaped { dashes } => {
+                if c == '-' {
+                    state = .Escaped(if dashes < 2 { dashes + 1 } else { 2 })
+                    cur += 1
+                } else if c == '>' && dashes == 2 {
+                    emit_raw_segment(mut b, sb[i..cur + 1], .Script, .Html)
+                    b.script_escape = .Normal
+                    return cur + 1
+                } else if c == '<' {
+                    if is_closed_end_tag_at(sb, cur, n, "script") {
+                        if i < cur { emit_raw_segment(mut b, sb[i..cur], .Script, .Html) }
+                        b.script_escape = .Normal
+                        return exit_raw_end_tag(mut b, sb, cur, 6, base_pos + cur)
+                    }
+                    if is_closed_script_start_at(sb, cur, n) {
+                        state = .DoubleEscaped(0)
+                        cur += 8
+                    } else {
+                        state = .Escaped(0)
+                        cur += 1
+                    }
+                } else {
+                    state = .Escaped(0)
+                    cur += 1
+                }
+            },
+            .DoubleEscaped { dashes } => {
+                if c == '-' {
+                    state = .DoubleEscaped(if dashes < 2 { dashes + 1 } else { 2 })
+                    cur += 1
+                } else if c == '>' && dashes == 2 {
+                    emit_raw_segment(mut b, sb[i..cur + 1], .Script, .Html)
+                    b.script_escape = .Normal
+                    return cur + 1
+                } else if c == '<' && is_closed_end_tag_at(sb, cur, n, "script") {
+                    state = .Escaped(0)
+                    cur += 9
+                } else {
+                    state = .DoubleEscaped(0)
+                    cur += 1
+                }
+            },
+            .Normal => break,
+        }
+    }
+    b.script_escape = state
+    emit_raw_segment(mut b, sb[i..n], .Script, .Html)
+    n
+}
+
+priv fn emit_raw_segment(mut b: Interpolator, seg: [u8], kind: RawKind, host: RawHost) {
+    push_bytes_no_nul(mut b.buffer.bytes, seg)
+    match (kind, host) {
+        (.Style, .Html) => step_css_bytes(mut b.css, seg),
+        (.Style, .Foreign) => {
+            if b.css.lex != .Ambiguous {
+                step_css_decoded(mut b.css, mut b.pending_cr, seg, .Data)
+                update_open_entity(mut b.open_entity, seg)
+            }
+        },
+        (.Script, .Html) => step_js_bytes(mut b.js, seg),
+        (.Script, .Foreign) => {
+            if b.js.lex != .Ambiguous {
+                step_js_decoded(mut b.js, mut b.pending_cr, seg)
+                update_open_entity(mut b.open_entity, seg)
+            }
+        },
+        (.Style | .Script, .Restricted) => {},
+    }
+}
+
+// Cross-hole-edge neutralization and NUL/escaping helpers.
+
+priv fn edge_tag_name(kind: EdgeKind) -> str {
+    match kind {
+        .Style => "style",
+        .Script => "script",
+        .Rcdata { tag_index } => TEXT_ONLY_TAGS[tag_index],
+    }
+}
+
+priv fn last_lt_in_tail(out: std.bytes.Bytes, raw_start: u64, max_back: u64) -> Option<u64> {
+    last_lt_before(out, raw_start, out.len(), max_back)
+}
+
+priv fn last_lt_before(
+    out: std.bytes.Bytes,
+    raw_start: u64,
+    cut: u64,
+    max_back: u64,
+) -> Option<u64> {
+    if cut <= raw_start { return .None }
+    let lo = if cut - raw_start > max_back { cut - max_back } else { raw_start }
+    match std.bytes.rfind_byte(out.view_of()[lo..cut], '<') {
+        .Some(rel) => .Some(lo + rel),
+        .None => .None,
+    }
+}
+
+priv fn ends_with_lt(out: std.bytes.Bytes, raw_start: u64) -> bool {
+    let n = out.len()
+    n > raw_start && out.byte(n - 1) == '<'
+}
+
+priv fn escape_trailing_lt(mut out: std.bytes.Bytes, raw_start: u64) {
+    if ends_with_lt(out, raw_start) {
+        out.truncate(out.len() - 1)
+        out.push_str("&lt;")
+    }
+}
+
+/// Updates whether the current entity-decoded static context ends with an unterminated
+/// `&[A-Za-z0-9#]*` reference (including unbounded numeric references) in one pass over `seg`.
+/// Interpolated holes in these contexts always escape `&`, so they never open a new reference.
+priv fn update_open_entity(mut open: bool, seg: [u8]) {
+    let i = seg.len()
+    while i > 0 {
+        i -= 1
+        let c = seg[i]
+        if c == '&' {
+            open = true
+            return
+        }
+        if !std.text.is_ascii_alnum(c) && c != '#' {
+            open = false
+            return
+        }
+    }
+}
+
+/// Checks whether a forbidden closing tag (or `<!--` for `<script>`) starts at `pos < cut` in
+/// `out` and crosses into `tail`. Copies at most 21 bytes into a stack window.
+priv fn edge_matches(
+    out: std.bytes.Bytes,
+    pos: u64,
+    cut: u64,
+    tail: [u8],
+    kind: EdgeKind,
+) -> bool {
+    let name = edge_tag_name(kind)
+    let prefix_len = cut - pos
+    let max_suffix = 3 + name.len()
+    let suffix_len = if tail.len() < max_suffix { tail.len() } else { max_suffix }
+    let win: [u8; 24] = [0; 24]
+    for k in 0..prefix_len {
+        win[k] = out.byte(pos + k)
+    }
+    for k in 0..suffix_len {
+        win[prefix_len + k] = tail[k]
+    }
+    let total = prefix_len + suffix_len
+    if is_end_tag_at(win[0..total], 0, total, name) { return true }
+    kind == .Script && prefix_len < 4 && is_html_comment_open_at(win[0..total], 0, total)
+}
+
+priv fn splice_bytes(mut out: std.bytes.Bytes, at: u64, remove_len: u64, insert: [u8]) {
+    let n = out.len()
+    let grow = insert.len() - remove_len
+    out.reserve(grow)
+    for _ in 0..grow { out.push_byte(0) }
+    let idx = n
+    while idx > at + remove_len {
+        idx -= 1
+        let byte = out.byte(idx)
+        out.set(idx + grow, byte)
+    }
+    for k in 0..insert.len() {
+        out.set(at + k, insert[k])
+    }
+}
+
+priv fn apply_edge_rewrite(mut out: std.bytes.Bytes, pos: u64, kind: EdgeKind) -> u64 {
+    match kind {
+        .Script => {
+            splice_bytes(mut out, pos + 1, 0, b"\\")
+            0
+        },
+        .Style => {
+            if pos + 1 < out.len() {
+                splice_bytes(mut out, pos + 1, 1, b"\\2f ")
+                0
+            } else {
+                out.push_str("\\2f ")
+                1
+            }
+        },
+        .Rcdata => {
+            splice_bytes(mut out, pos, 1, b"&lt;")
+            0
+        },
+    }
+}
+
+priv fn neutralize_written_edge(
+    mut out: std.bytes.Bytes,
+    raw_start: u64,
+    cut: u64,
+    kind: EdgeKind,
+) {
+    let end = out.len()
+    if end <= cut { return }
+    let max_back = 2 + edge_tag_name(kind).len()
+    let .Some(pos) = last_lt_before(out, raw_start, cut, max_back) else { return }
+    if edge_matches(out, pos, cut, out.view_of()[cut..end], kind) {
+        let _ = apply_edge_rewrite(mut out, pos, kind)
+    }
+}
+
+priv fn neutralize_lit_edge(
+    mut out: std.bytes.Bytes,
+    raw_start: u64,
+    chunk: [u8],
+    kind: EdgeKind,
+) -> u64 {
+    if chunk.is_empty() { return 0 }
+    let cut = out.len()
+    let max_back = 2 + edge_tag_name(kind).len()
+    let .Some(pos) = last_lt_before(out, raw_start, cut, max_back) else { return 0 }
+    if edge_matches(out, pos, cut, chunk, kind) {
+        return apply_edge_rewrite(mut out, pos, kind)
+    }
+    0
+}
+
+@inline
+priv fn push_byte_no_nul(mut out: std.bytes.Bytes, c: u8) {
+    if c == 0 { out.push_str("\u{FFFD}") } else { out.push_byte(c) }
+}
+
+priv fn push_bytes_no_nul(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n = sb.len()
+    let at: u64 = 0
+    while at < n {
+        let pos = std.bytes.find_byte(sb, at, n, 0)
+        if at < pos { out.push_bytes(sb[at..pos]) }
+        if pos == n { return }
+        out.push_str("\u{FFFD}")
+        at = pos + 1
+    }
+}
+
+priv fn replace_nul_from(mut out: std.bytes.Bytes, from: u64) {
+    let n = out.len()
+    if from >= n { return }
+    let first = std.bytes.find_byte(out.view_of(), from, n, 0)
+    if first == n { return }
+    let tail = std.bytes.Bytes.with_capacity(n - first + 2)
+    push_bytes_no_nul(mut tail, out.view_of()[first..n])
+    out.truncate(first)
+    out.push_bytes(tail.view_of())
+}
+
+priv fn push_rcdata_text(mut b: Interpolator, s: str, tag_index: u64) {
+    let cut = b.buffer.bytes.len()
+    escape_html_no_nul_into(s, mut b.buffer.bytes)
+    neutralize_written_edge(mut b.buffer.bytes, b.raw_start, cut, .Rcdata(tag_index))
+}
+
+priv fn push_escaped_no_nul(mut out: std.bytes.Bytes, s: str, mode: NulEscape) {
+    let sb: [u8] = s
+    let n = sb.len()
+    let at: u64 = 0
+    while at < n {
+        let pos = std.bytes.find_byte(sb, at, n, 0)
+        if at < pos {
+            let part: view str = s[at..pos]
+            match mode {
+                .Html => escape_text_into(part, mut out),
+                .JsString => escape_js_string_into(part, mut out),
+            }
+        }
+        if pos == n { return }
+        match mode {
+            .Html => out.push_str("\u{FFFD}"),
+            .JsString => out.push_str("\\ufffd"),
+        }
+        at = pos + 1
+    }
+}
+
+priv fn escape_html_no_nul_into(s: str, mut out: std.bytes.Bytes) {
+    push_escaped_no_nul(mut out, s, .Html)
+}
+
+priv fn escape_js_string_no_nul_into(s: str, mut out: std.bytes.Bytes) {
+    push_escaped_no_nul(mut out, s, .JsString)
+}
+
+priv fn push_attr_value_escaped(mut out: std.bytes.Bytes, s: str, quote: Quote) {
+    match quote {
+        .Double | .Single => escape_html_no_nul_into(s, mut out),
+        .Unquoted => {
+            if !s.is_empty() { escape_attr_unquoted_into(s, mut out) }
+        },
+    }
+}
+
+/// Escapes `<`, `>`, `&`, and NUL for `<svg><style>` / `<svg><script>`, which HTML5 parses in Data
+/// state (decoding character references back into the element's text content while leaving quotes
+/// literal).
+priv fn push_foreign_raw(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n = sb.len()
+    out.reserve(n)
+    let at: u64 = 0
+    for i in 0..n {
+        let c = sb[i]
+        if c == '<' || c == '>' || c == '&' {
+            if at < i { out.push_bytes(sb[at..i]) }
+            if html_special_entity(c) is .Some(ent) { out.push_str(ent) }
+            at = i + 1
+        } else if c == 0 {
+            if at < i { out.push_bytes(sb[at..i]) }
+            out.push_str("\u{FFFD}")
+            at = i + 1
+        }
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+@inline
+priv fn quote_byte(q: StringQuote) -> u8 {
+    match q {
+        .Double => '"',
+        .Single => '\'',
+    }
+}
+
+/// Normalizes literal HTML newlines (`CRLF` and bare `CR` to `LF`, WHATWG §13.2.3.5) across chunk
+/// boundaries via `pending_cr`, then decodes numeric and syntax-relevant character references into
+/// `out` (mapping unmatched terminated `&name;` spans to `U+FFFD` so CSS/JS sub-lexing stays
+/// conservative without linking the full named-entity table).
+///
+/// Returns `true` when `out` holds the preprocessed bytes (possibly empty when a lone `\n`
+/// completes a prior trailing `\r`), or `false` when `seg` can be scanned directly.
+priv fn preprocess_html_segment(
+    mut pending_cr: bool,
+    seg: [u8],
+    context: DecodeContext,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n = seg.len()
+    if n == 0 { return false }
+    let start: u64 = if pending_cr && seg[0] == '\n' { 1 } else { 0 }
+    pending_cr = false
+    if start == n { return true }
+    let first = std.bytes.find_byte2(seg, start, n, '\r', '&')
+    if first == n {
+        if start == 0 { return false }
+        out.push_bytes(seg[start..n])
+        return true
+    }
+    let has_cr = std.bytes.find_byte(seg, first, n, '\r') < n
+    let has_amp = std.bytes.find_byte(seg, first, n, '&') < n
+    if !has_cr {
+        out.reserve(n - start)
+        decode_syntax_entities_into(seg[start..n], context, .ReplacementCharacter, mut out)
+        return true
+    }
+    let norm = std.bytes.Bytes.with_capacity(n - start)
+    let i = start
+    while i < n {
+        let c = seg[i]
+        if c == '\r' {
+            norm.push_byte('\n')
+            if i + 1 < n {
+                if seg[i + 1] == '\n' { i += 1 }
+            } else {
+                pending_cr = true
+            }
+        } else {
+            norm.push_byte(c)
+        }
+        i += 1
+    }
+    if has_amp {
+        out.reserve(norm.len())
+        decode_syntax_entities_into(norm.view_of(), context, .ReplacementCharacter, mut out)
+    } else {
+        out = move norm
+    }
+    true
+}
+
+/// Advances a 4-byte `<!--` matcher (`0..=3` matched bytes), returning `true` and resetting `state`
+/// when the final `-` completes `<!--`. Shared by the CSS and JS sub-lexers.
+@inline
+priv fn step_html_comment_open(mut state: u8, c: u8) -> bool {
+    if c == '<' {
+        state = 1
+    } else if c == '!' && state == 1 {
+        state = 2
+    } else if c == '-' && state == 2 {
+        state = 3
+    } else if c == '-' && state == 3 {
+        state = 0
+        return true
+    } else {
+        state = 0
+    }
+    false
+}

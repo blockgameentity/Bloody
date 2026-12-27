@@ -1,0 +1,189 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use; 1 helper adapted where marked.
+
+// Main has (10,20). Commit one updates b, commit two updates a. Each
+// transaction writes one leaf and a committing page one.
+priv fn two_table_wal() -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = write_test_script("CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES(10); INSERT INTO b VALUES(20); PRAGMA journal_mode=WAL; UPDATE b SET x=21; UPDATE a SET x=11")?
+    (std.sys.Fs.read("/db")?, std.sys.Fs.read("/db-wal")?)
+}
+
+test "a partial main page needs committed coverage of every missing page before publishing a snapshot" {
+    provide { std.sys.MemFs } {
+        let (db, wal) = two_table_wal()?
+        db.truncate(4096 + 512)
+        std.sys.Fs.write("/db", db)?
+        // The last commit is torn: pages 1 and 3 count, but page 2 does not.
+        std.sys.Fs.write("/db-wal", wal.slice(0, wal.len() - 1))?
+        assert try { let _ = write_test_script("PRAGMA page_count")?; false } catch { e => e is .Truncated }
+        assert try { let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?; false } catch { e => e is .Truncated }
+        assert std.sys.Fs.stat("/db-wal")?.len == wal.len() - 1
+        std.sys.Fs.write("/db-wal", wal)?
+        let query = "SELECT x FROM a; SELECT x FROM b"
+        assert write_test_script(query)? == "11\n21\n"
+        assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")? == "0\t0\t0\n"
+        assert std.sys.Fs.stat("/db")?.len == 3 * 4096
+        assert write_test_script(query)? == "11\n21\n"
+        let extra = std.sys.Fs.read("/db")?
+        extra.push(1)
+        std.sys.Fs.write("/db", extra)?
+        std.sys.Fs.write("/db-wal", wal)?
+        assert write_test_script(query)? == "11\n21\n"
+        std.sys.Fs.write("/db-wal", wal.slice(0, WAL_HEADER_LEN))?
+        assert try { let _ = write_test_script("PRAGMA page_count")?; false } catch { e => e is .Truncated }
+        std.sys.Fs.remove("/db-wal")?
+        assert try { let _ = write_test_script("PRAGMA page_count")?; false } catch { e => e is .Truncated }
+    }
+}
+
+test "a partial checkpoint cannot retire a log that contradicts the effective page one" {
+    provide { std.sys.MemFs } {
+        let (db, _) = two_table_wal()?
+        let wal = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 7, 9)
+        let h = parse_wal_header(wal.view_of())?
+        let _ = h_wal_frame(mut wal, 3, 3, db.view_of()[8192..12288], 7, 9, h.cksum1, h.cksum2)
+        db.truncate(8192 + 512)
+        std.sys.Fs.write("/db-wal", wal)?
+        for n in [2u32, 4] {
+            put_be32(mut db, 28, n)
+            std.sys.Fs.write("/db", db)?
+            assert try { let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?; false } catch { e => e is .Truncated }
+            assert std.sys.Fs.stat("/db-wal")?.len == wal.len()
+        }
+        db[92] = db[92] ^ 1
+        std.sys.Fs.write("/db", db)?
+        assert write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")? == "0\t0\t0\n"
+        assert write_test_script("SELECT x FROM b")? == "20\n"
+    }
+}
+
+test "an aligned WAL overlay proves exact tail coverage and a WAL-mode page one" {
+    provide { std.sys.MemFs } {
+        let (db, _) = two_table_wal()?
+        for missing in [true, false] {
+            let first = db.slice(0, 4096)
+            if missing { std.sys.Fs.write("/db", db.slice(0, 8192))? }
+            else {
+                first[18] = 1
+                first[19] = 1
+                std.sys.Fs.write("/db", db)?
+            }
+            let w = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 7, 9)
+            let h = parse_wal_header(w.view_of())?
+            let _ = h_wal_frame(mut w, 1, 3, first.view_of(), 7, 9, h.cksum1, h.cksum2)
+            std.sys.Fs.write("/db-wal", w)?
+            assert try { let p = Pager.open("/db")?; Pager.close(move p); false } catch { e => e is .Truncated }
+        }
+    }
+}
+
+// Adapted helper (the test body stays verbatim): the frozen version opened
+// the removed writer_state; the island's writer is write_session.
+priv fn verify_generations() needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = two_table_wal()?
+    let w = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, 0xffff_ffff, 9)
+    std.sys.Fs.write("/db-wal", w)?
+    let old = parse_wal_header(w.view_of())?
+    let sql = "UPDATE a SET x=x+1"
+    let s = write_session("/db", "/")?
+    defer close_session(move s)
+    let out = Output.memory()
+    defer out.release()
+    for kind in ["", "RESTART", "RESTART", "TRUNCATE"] {
+        if kind != "" {
+            let cp = "PRAGMA wal_checkpoint(${kind})"
+            let _ = execute_one(mut s, cp, false, mut out)?
+        }
+        let _ = execute_one(mut s, sql, false, mut out)?
+        let curr = std.sys.Fs.read("/db-wal")?
+        let now = parse_wal_header(curr.view_of())?
+        assert now.checkpoint_seq == old.checkpoint_seq.wrapping_add(1)
+        assert now.salt1 == old.salt1.wrapping_add(1)
+        old = now
+    }
+}
+
+test "a WAL generation advances on a pinned log even with a deterministic seed" {
+    provide { std.sys.MemFs } {
+        verify_generations()?
+        assert write_test_script("SELECT x FROM a; SELECT x FROM b")? == "14\n20\n"
+    }
+}
+
+test "a regular file cannot stand in for the parent directory" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/notdir", [])?
+        assert try { sync_parent("/notdir/db")?; false } catch { e => e is .Io }
+    }
+}
+
+test "an empty checkpoint reports no success when an inherited flush fails" {
+    let (db, w) = provide { std.sys.MemFs } { two_table_wal()? }
+    let last: u64 = if std.os.target_os() == 2 { 4 } else { 5 }
+    for cut in 3..(last + 1) {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.write("/db", db)?
+                std.sys.Fs.write("/db-wal", w.slice(0, 32))?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                let cp = "PRAGMA wal_checkpoint(FULL)"
+                assert try { let _ = write_test_script(cp)?; false } catch { e => e is .Io }
+                assert std.sys.Fs.stat("/out")?.len == 0 && std.sys.Fs.stat("/db-wal")?.len == 32
+                assert write_test_script(cp)? == "0\t0\t0\n"
+            }
+        }
+    }
+}
+
+test "a failed WAL drain probe leaves DELETE mode and any existing sidecar intact" {
+    if !std.os.macos() { return }
+    let db = provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(x); INSERT INTO t VALUES(8)")?
+        std.sys.Fs.read("/db")?
+    }
+    for pinned in [false, true] {
+        // Main, the exact WAL (including a transient empty probe), parent.
+        for position in 1..4u64 {
+            provide { std.sim.SimDisk } {
+                provide { std.sys.SimFs } {
+                    std.sys.Fs.write("/db", db)?
+                    if pinned { std.sys.Fs.write("/db-wal", [])? }
+                    let seeds: u64 = if pinned { 2 } else { 1 }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: seeds + position, space: 0 })
+                    assert try { let _ = write_test_script("PRAGMA journal_mode=WAL")?; false } catch { e => e is .Io }
+                    assert std.sys.Fs.stat("/out")?.len == 0
+                    assert std.sys.Fs.read("/db")? == db
+                    assert std.sys.Fs.exists("/db-wal")? == pinned
+                    assert !std.sys.Fs.exists("/db-journal")?
+                    assert write_test_script("UPDATE t SET x=9 RETURNING x; PRAGMA journal_mode")? == "9\ndelete\n"
+                }
+            }
+        }
+    }
+}
+
+test "an inherited WAL without a commit cannot coexist with a new rollback journal" {
+    // One two-page transaction: its first frame is valid but commits nothing.
+    let wal = provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(x); CREATE TABLE b(x); INSERT INTO a VALUES(10); INSERT INTO b VALUES(20); PRAGMA journal_mode=WAL; BEGIN; UPDATE b SET x=21; UPDATE a SET x=11; COMMIT")?
+        std.sys.Fs.read("/db-wal")?
+    }
+    for n in [17u64, WAL_HEADER_LEN, WAL_HEADER_LEN + WAL_FRAME_HEADER_LEN + 4096] {
+        provide { std.sys.MemFs } {
+            let _ = write_test_script("CREATE TABLE a(x); INSERT INTO a VALUES(10)")?
+            let before = std.sys.Fs.read("/db")?
+            let prefix = wal.slice(0, n)
+            std.sys.Fs.write("/db-wal", prefix)?
+            assert write_test_script("SELECT x FROM a")? == "10\n"
+            for sql in ["UPDATE a SET x=12 WHERE rowid=1 RETURNING x", "PRAGMA journal_mode=WAL"] {
+                assert try { let _ = write_test_script(sql)?; false } catch { e => e is .Corrupt }
+                assert std.sys.Fs.stat("/out")?.len == 0
+                assert std.sys.Fs.read("/db")? == before && std.sys.Fs.read("/db-wal")? == prefix
+                assert !std.sys.Fs.exists("/db-journal")?
+            }
+        }
+    }
+}

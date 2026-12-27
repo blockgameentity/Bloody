@@ -1,0 +1,690 @@
+/// Trap and terminator lowering, coerced-return merge helpers, and solved-op emission.
+/// Also emits loop-idiom prechecks and edge redirects around `push_term`.
+namespace compiler;
+
+pub fn origin_id(origin: Option<u32>) -> i32 {
+    match origin { Option.Some(value) => value.to_i32(), Option.None => -1 }
+}
+
+/// Whether a trap kind first reports the contract's blame. The trap call a deferred loop guards
+/// would defer past that call, so the plan keeps the whole trap in place.
+pub fn blames(kind: BirTrapKind) -> bool {
+    kind is BirTrapKind.RequiresViolation || kind is BirTrapKind.EnsuresViolation
+}
+
+pub fn push_body_trap(mut out: str, mut fe: FnEmitter, origin: Option<u32>, kind: BirTrapKind) {
+    if fe.bounds is BoundsPolicy.Unchecked && kind is BirTrapKind.BoundsCheck {
+        emit_ir0(mut out, fe, "  unreachable\n", 0)
+    } else if fe.signal_safe {
+        emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
+    } else {
+        if blames(kind) && !fe_compacts_wasm_traps(fe) {
+            if kind is BirTrapKind.RequiresViolation {
+                emit_ir0(mut out, fe, "  call void @__blood_blame(ptr nonnull @.blame_caller, ptr nonnull %__blame_fn, i32 %__blame_site)\n", 0)
+            } else {
+                let blame_fn: str = if fe.strip_blame { intern_anon_fn(mut fe.traps, fe.target) } else { fe_blame_sym(fe) }
+                let blame_expr: i64 = if fe.strip_blame { SITE_EXPR_NONE.to_i64() } else { origin_id(origin).to_i64() }
+                out.push("  call void @__blood_blame(ptr nonnull @.blame_callee, ptr nonnull "); out.push(blame_fn); out.push(", i32 "); out.push_i64(blame_expr); out.push(")"); push_inst_end(mut out, fe)
+            }
+        }
+        push_emitter_trap(mut out, mut fe, trap_name(kind), origin)
+    }
+}
+
+/// Whether `term` leaves into block `id` or one written before it. Blocks are emitted in index
+/// order, so this is the backward branch a shard reads as "this body holds a loop".
+pub fn term_branches_back(term: BirTerminator, id: u32) -> bool {
+    match term {
+        BirTerminator.Jump { target } => target <= id
+        BirTerminator.Branch { cond: _, then_bb, else_bb, weights: _ } => then_bb <= id || else_bb <= id
+        BirTerminator.Switch { default_bb, cases, .. } => default_bb <= id || for arm in cases { if arm.block <= id { break true } } else { false }
+        BirTerminator.Return { .. } => false
+        BirTerminator.Trap { .. } => false
+        BirTerminator.Interrupt { .. } => false
+    }
+}
+
+/// One incoming arm of a merged `RetAbi.Coerced` (`{ i64, i64 }`) return block: keeping the two
+/// 64-bit words as separate scalar `i64` PHIs stops LLVM's inliner from building an aggregate
+/// `phi { i64, i64 }` that InstCombine refuses to scalarize (which otherwise leaks dead tag checks
+/// into inlined `Option`/`fails` loops like `Vec.pop() ?? 0`).
+priv struct CoercedRetArm { pred: str, w0: str, w1: str }
+priv struct CoercedMerge { active: bool = false, arms: Vec<CoercedRetArm> = Vec.new() }
+
+priv fn coerced_merge_plan(run: FnEmit, ret: RetEmit) -> CoercedMerge {
+    let c = run.ctx
+    if !(c.abi.ret is RetAbi.Coerced) || !(ret.plan is RetEpilogue.Inline) || c.f.cold || c.f.inline_never || c.f.target_features != 0u16 { return CoercedMerge {} }
+    let inlinable: bool = c.f.always_inline
+        || c.f.inline_hint
+        || run.inline_attr is InlineAttr.Always
+        || run.inline_attr is InlineAttr.Hint
+        || leaf_weight(c.f) <= ARRAY_PLACE_INLINE_LINE
+    if !inlinable { return CoercedMerge {} }
+    let returns: u64 = 0
+    for bi in 0..c.f.blocks.len() {
+        if c.f.blocks[bi].term is BirTerminator.Return {
+            returns = returns + 1
+            if returns >= 2 { return CoercedMerge { active: true } }
+        }
+    }
+    CoercedMerge {}
+}
+
+priv fn push_coerced_merge_epilogue(mut out: str, mut fe: FnEmitter, cm: CoercedMerge) {
+    if !cm.active || cm.arms.len() == 0 { return }
+    let n = fresh_tmp(mut fe)
+    out.push("retc_exit:\n  %retc_w0_"); out.push_u64(n); out.push(" = phi i64 ")
+    for i in 0..cm.arms.len() {
+        if i > 0 { out.push(", ") }
+        out.push("[ "); out.push(cm.arms[i].w0); out.push(", %"); out.push(cm.arms[i].pred); out.push(" ]")
+    }
+    push_inst_end(mut out, fe)
+    out.push("  %retc_w1_"); out.push_u64(n); out.push(" = phi i64 ")
+    for i in 0..cm.arms.len() {
+        if i > 0 { out.push(", ") }
+        out.push("[ "); out.push(cm.arms[i].w1); out.push(", %"); out.push(cm.arms[i].pred); out.push(" ]")
+    }
+    push_inst_end(mut out, fe)
+    out.push("  %retc_s0_"); out.push_u64(n); out.push(" = insertvalue { i64, i64 } poison, i64 %retc_w0_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
+    out.push("  %retc_s1_"); out.push_u64(n); out.push(" = insertvalue { i64, i64 } %retc_s0_"); out.push_u64(n); out.push(", i64 %retc_w1_"); out.push_u64(n); out.push(", 1"); push_inst_end(mut out, fe)
+    out.push("  ret { i64, i64 } %retc_s1_"); out.push_u64(n); push_inst_end(mut out, fe)
+}
+
+/// Static `.rodata` string literals (`StrConst`) always carry `cap == 0`, so retaining them is a
+/// no-op and overwriting a slot with one cannot alias the old heap buffer. Downgrading `Acquire`
+/// to `Inspect` drops the cross-shard `@__blood_retain` call and keeps the slot unescaped for SROA.
+priv fn is_static_str_reg(fe: FnEmitter, c: FnCtx, m: BirModule, reg: u32) -> bool {
+    m.types[body_reg_ty(c, reg).to_u64()] is BirTypeNode.Str && str_lit_at(fe, reg) is Option.Some
+}
+
+pub fn emit_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: OwnershipOp) fails { BodyGap } {
+    match op {
+        OwnershipOp.Fill { access, src: BirValueUse.Acquire { reg } } if is_static_str_reg(fe, c, m, reg) =>
+            push_solved_op(mut out, mut fe, c, m, mut memo, OwnershipOp.Fill { access: access.clone(), src: BirValueUse.Inspect { reg } })?
+        OwnershipOp.Replace { access, src: BirValueUse.Acquire { reg } } if is_static_str_reg(fe, c, m, reg) =>
+            push_solved_op(mut out, mut fe, c, m, mut memo, OwnershipOp.Replace { access: access.clone(), src: BirValueUse.Inspect { reg } })?
+        _ => push_solved_op(mut out, mut fe, c, m, mut memo, op)?
+    }
+}
+
+priv fn push_int_literal(mut out: str, sc: BirScalar, bits: u64) {
+    match sc {
+        BirScalar.I8 => out.push_i64(bits.to_i8().to_i64())
+        BirScalar.I16 => out.push_i64(bits.to_i16().to_i64())
+        BirScalar.I32 => out.push_i64(bits.to_i32().to_i64())
+        BirScalar.U8 => out.push_u64(bits.to_u8().to_u64())
+        BirScalar.U16 => out.push_u64(bits.to_u16().to_u64())
+        BirScalar.U32 => out.push_u64(bits.to_u32().to_u64())
+        _ => out.push_i64(bits.to_i64())
+    }
+}
+
+/// Target-label formatting strategy shared by [[push_term]] and [[push_term_with_idioms]].
+@derive(Copy)
+priv enum TermTarget {
+    Plain,
+    LoopIdioms { from_bb: u32, idioms: view Vec<LoopIdiom> },
+    LoopGuards { from_bb: u32, idioms: view Vec<LoopIdiom>, cow_hoists: view Vec<CowHoist> },
+}
+
+@inline
+priv fn push_term_target(mut out: str, targets: TermTarget, target: u32) {
+    match targets {
+        TermTarget.Plain => { out.push("%bb_"); out.push_u64(target.to_u64()) }
+        TermTarget.LoopIdioms { from_bb, idioms } => push_idiom_target(mut out, from_bb, target, idioms)
+        TermTarget.LoopGuards { from_bb, idioms, cow_hoists } => push_loop_guard_target(mut out, from_bb, target, idioms, cow_hoists)
+    }
+}
+
+/// Read-only function context, module, block-edge metadata, and target-label strategy for
+/// [[push_term_core]] and [[push_term_with_idioms]], plus the optional index of the emitting
+/// block in `c.f.blocks` for block-local switch analyses.
+priv struct TermEmitCtx {
+    c: view FnCtx
+    m: view BirModule
+    prof: view str
+    latch: view str
+    pred: view str
+    targets: TermTarget
+    block: Option<u64> = Option<u64>.None
+}
+
+priv fn find_bir_block(blocks: Vec<BirBlock>, id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx < blocks.len() && blocks[idx].id == id { return Option<u64>.Some(idx) }
+    for i in 0u64..blocks.len() {
+        if blocks[i].id == id { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
+    let n = insts.len()
+    for i in 0u64..n {
+        let idx = n - 1u64 - i
+        match insts[idx].ownership {
+            Option.Some(own) => match own {
+                OwnershipOp.Read { dst, .. } | OwnershipOp.Take { dst, .. } | OwnershipOp.Copy { dst, .. } | OwnershipOp.CopyReg { dst, .. } =>
+                    if dst == reg { return Option<u32>.None }
+                _ => ()
+            }
+            Option.None => {
+                let (d0, d1) = op_defs(insts[idx].op)
+                if (d0 is Option.Some(r) && r == reg) || (d1 is Option.Some(r) && r == reg) {
+                    return match insts[idx].op {
+                        BirOp.ExtractEnumTag { dst, enum_hash, .. } if dst == reg => Option<u32>.Some(enum_hash),
+                        _ => Option<u32>.None
+                    }
+                }
+            }
+        }
+    }
+    Option<u32>.None
+}
+
+/// Whether a switch on `discr` (an in-block `ExtractEnumTag` of a `BirRepr.Default` enum whose
+/// cases cover every variant `0..variants.len()`) can redirect its default edge away from an
+/// empty `Trap { AssertionFailed }` block. Relies on [[compiler.enum_tag_range_md]]'s
+/// `BirRepr.Default` validity contract (every tag is a valid variant index) and stays within
+/// the zero-allocation, zero-copy budget of [[push_term_core]].
+priv fn exhaustive_enum_switch_default(ctx: TermEmitCtx, abi: AbiMemo, discr: u32, discr_ty: BirScalar, cases: Vec<BirSwitchCase>, default_bb: u32) -> bool {
+    let Option.Some(b) = ctx.block else { return false }
+    if b >= ctx.c.f.blocks.len() { return false }
+    match ctx.targets {
+        TermTarget.LoopIdioms { idioms, .. } => if find_loop_idiom(idioms, default_bb) is Option.Some { return false },
+        TermTarget.LoopGuards { idioms, cow_hoists, .. } => {
+            if find_loop_idiom(idioms, default_bb) is Option.Some { return false }
+            if find_cow_hoist(cow_hoists, default_bb) is Option.Some { return false }
+        }
+        TermTarget.Plain => ()
+    }
+    let Option.Some(def_idx) = find_bir_block(ctx.c.f.blocks, default_bb) else { return false }
+    if ctx.c.f.blocks[def_idx].insts.len() != 0u64 { return false }
+    if !(ctx.c.f.blocks[def_idx].term is BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, .. }) { return false }
+    let Option.Some(enum_hash) = block_enum_tag_def(ctx.c.f.blocks[b].insts, discr) else { return false }
+    let Option.Some(row) = memo_enum_row(abi, enum_hash) else { return false }
+    let row_i = row.to_u64()
+    if row_i >= ctx.m.enums.len() { return false }
+    if !(ctx.m.enums[row_i].repr is BirRepr.Default) { return false }
+    let nv = ctx.m.enums[row_i].variants.len()
+    if nv == 0u64 || cases.len() < nv { return false }
+    if discr_ty != enum_tag_scalar(ctx.m.enums[row_i]) { return false }
+    if nv <= 64u64 {
+        let seen: u64 = 0u64
+        for i in 0u64..cases.len() {
+            let c = cases[i].case
+            if c < nv { seen = seen | (1u64 << c) }
+        }
+        let full: u64 = if nv == 64u64 { std.u64.MAX } else { (1u64 << nv) - 1u64 }
+        seen == full
+    } else {
+        if cases.len() != nv { return false }
+        for i in 0u64..nv {
+            if cases[i].case != i { return false }
+        }
+        true
+    }
+}
+
+priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx, term: BirTerminator, mut ret: RetEmit, mut cm: CoercedMerge) fails { BodyGap } {
+    match term {
+        BirTerminator.Jump { target } => {
+            out.push("  br label ")
+            push_term_target(mut out, ctx.targets, target)
+            out.push(ctx.latch)
+            push_inst_end(mut out, fe)
+        }
+        BirTerminator.Branch { cond, then_bb, else_bb, weights: _ } => {
+            out.push("  br i1 ")
+            out.push(fe.frame.regs[cond.to_u64()])
+            out.push(", label ")
+            push_term_target(mut out, ctx.targets, then_bb)
+            out.push(", label ")
+            push_term_target(mut out, ctx.targets, else_bb)
+            out.push(ctx.prof)
+            out.push(ctx.latch)
+            push_inst_end(mut out, fe)
+        }
+        BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            let unreach_default: Option<u64> = if exhaustive_enum_switch_default(ctx, memo.abi, discr, discr_ty, cases, default_bb) {
+                Option<u64>.Some(fresh_tmp(mut fe))
+            } else {
+                Option<u64>.None
+            }
+            let ty = llvm_scalar(discr_ty)
+            out.push("  switch "); out.push(ty); out.push(" "); out.push(fe.frame.regs[discr.to_u64()]); out.push(", label ")
+            match unreach_default {
+                Option.Some(n) => { out.push("%sw_unr_"); out.push_u64(n) }
+                Option.None => push_term_target(mut out, ctx.targets, default_bb)
+            }
+            out.push(" [\n")
+            for i in 0..cases.len() {
+                let arm = cases[i]
+                out.push("    "); out.push(ty); out.push(" "); push_int_literal(mut out, discr_ty, arm.case); out.push(", label ")
+                push_term_target(mut out, ctx.targets, arm.block)
+                out.push("\n")
+            }
+            out.push("  ]"); out.push(ctx.prof); push_inst_end(mut out, fe)
+            if unreach_default is Option.Some(n) {
+                push_ir_label_id(mut out, "sw_unr_", n)
+                out.push("  unreachable")
+                push_inst_end(mut out, fe)
+            }
+        }
+        BirTerminator.Trap { kind, origin } => push_body_trap(mut out, mut fe, origin, kind)
+        BirTerminator.Interrupt { origin: _ } => push_interrupt(mut out, mut fe, ctx.c, ctx.m, mut memo)?
+        BirTerminator.Return { value, origin: _ } => match ctx.c.abi.ret {
+            RetAbi.Sret { size, align, .. } => {
+                if !cell_at(fe, value, "%__sret") { push_memcpy(mut out, fe, "%__sret", align, "%areg_$value", align, size) }
+                push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "", "", mut ret)?
+            }
+            RetAbi.Coerced => {
+                let rsa = type_size_align(ctx.m, mut memo.abi, ctx.c.f.return_type)
+                let n = fresh_tmp(mut fe)
+                let src: str = if rsa.size < 16 || rsa.align < 8 {
+                    emit_ir0(mut out, fe, "  store { i64, i64 } zeroinitializer, ptr %retbuf, align 8\n", 0)
+                    push_memcpy(mut out, fe, "%retbuf", 8, "%areg_$value", rsa.align, rsa.size)
+                    "%retbuf"
+                } else { "%areg_$value" }
+                if cm.active {
+                    emit_ir1(mut out, fe, "  %retw0_~n = load i64, ptr ~0, align 8\n  %retp1_~n = getelementptr inbounds i8, ptr ~0, i64 8\n  %retw1_~n = load i64, ptr %retp1_~n, align 8\n", n, src)
+                    cleanup_slots(mut out, mut fe, ctx.c, ctx.m, mut memo)?
+                    let arm: str = "retc_arm_${ctx.pred}"
+                    out.push("  br label %"); out.push(arm); push_inst_end(mut out, fe)
+                    out.push(arm); out.push(":\n")
+                    cm.arms.push(CoercedRetArm { pred: arm, w0: "%retw0_$n", w1: "%retw1_$n" })
+                    inst_push(mut out, fe, "  br label %retc_exit")
+                } else {
+                    emit_ir1(mut out, fe, "  %retw_~n = load { i64, i64 }, ptr ~0, align 8\n", n, src)
+                    push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "%retw_$n", "{ i64, i64 }", mut ret)?
+                }
+            }
+            RetAbi.Scalar { value: av } => {
+                let llvm_ty = llvm_value_ty(av)
+                if uses_reg_cell(ctx.m, mut memo.abi, ctx.c.f.return_type) {
+                    let n = fresh_tmp(mut fe)
+                    let ral = type_size_align(ctx.m, mut memo.abi, ctx.c.f.return_type).align
+                    out.push("  %retb_"); out.push_u64(n); out.push(" = load "); out.push(llvm_ty); out.push(", ptr %areg_"); out.push_u64(value.to_u64()); out.push(", align "); out.push_u64(ral); push_inst_end(mut out, fe)
+                    push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, "%retb_$n", llvm_ty, mut ret)?
+                } else { push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, ctx.pred, reg_ssa(fe, value), llvm_ty, mut ret)? }
+            }
+        }
+    }
+}
+
+/// A zero-valued LLVM literal for a direct return value, used when an interruption exits with
+/// no returned value.
+priv fn llvm_zero_value(value: AbiValue) -> str {
+    match value {
+        AbiValue.Bool => "false"
+        AbiValue.Pointer => "null"
+        AbiValue.Scalar { scalar } => if is_float(scalar) { "0.0" } else { "0" }
+        AbiValue.Slice | AbiValue.Function | AbiValue.Handle | AbiValue.Str32 | AbiValue.Words { .. } => "zeroinitializer"
+    }
+}
+
+/// Exits the body on a colourless interruption: drops owned slots, marks the thread unwinding,
+/// and returns a zero value in the function's return ABI. `RetAbi.Sret` zeroes `%__sret` after
+/// `cleanup_slots`, so caller `dead_on_entry` / `unused_def` `drop_reg` observes safe zeroed
+/// bytes even after NRVO aliasing.
+priv fn push_interrupt(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo) fails { BodyGap } {
+    cleanup_slots(mut out, mut fe, c, m, mut memo)?
+    push_interrupt_set(mut out, mut fe, c)
+    match c.abi.ret {
+        RetAbi.Sret { size, .. } => {
+            if size > 0 { zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot) }
+            inst_push(mut out, fe, "  ret void")
+        }
+        RetAbi.Coerced => inst_push(mut out, fe, "  ret { i64, i64 } zeroinitializer")
+        RetAbi.Scalar { value: av } => inst_ir2(mut out, fe, "  ret ~0 ~1", llvm_value_ty(av), llvm_zero_value(av))
+    }
+}
+
+pub fn push_term(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, term: BirTerminator, prof: str, latch: str, pred: str, mut ret: RetEmit, mut cm: CoercedMerge, block: Option<u64> = Option<u64>.None) fails { BodyGap } {
+    let ctx = TermEmitCtx { c, m, prof, latch, pred, targets: TermTarget.Plain, block }
+    push_term_core(mut out, mut fe, mut memo, ctx, term, mut ret, mut cm)?
+}
+
+/// Deferred unsigned checked-add accumulator state carried from `emit_function_blocks` to return
+/// sites when tail-recursion elimination is active.
+priv struct TreRet {
+    active: bool = false,
+    llvm_ty: str = "",
+    align: u64 = 1u64,
+    origin: Option<u32> = Option<u32>.None,
+}
+
+/// Lowers `term` when unsigned checked-add TRE is active: every scalar `Return` folds
+/// `%__tre_acc` into the returned value and raises a deferred `integer_overflow` trap attributed
+/// to the eliminated tail-add's `origin` only if any accumulated step or the final add overflowed.
+priv fn push_term_tre(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx, term: BirTerminator, tre: TreRet, mut ret: RetEmit, mut cm: CoercedMerge) fails { BodyGap } {
+    if tre.active && term is BirTerminator.Return { value, .. } {
+        if ctx.c.abi.ret is RetAbi.Scalar { value: av } && !uses_reg_cell(ctx.m, mut memo.abi, ctx.c.f.return_type) {
+            let n = fresh_tmp(mut fe)
+            let ty = tre.llvm_ty
+            let al = tre.align
+            let val = reg_ssa(fe, value)
+            let nid = ir_id("", n)
+            inst_ir3(mut out, fe, "  %tre_ra_~0 = load ~1, ptr %__tre_acc, align ~2", nid, ty, ir_id("", al))
+            inst_ir3(mut out, fe, "  %tre_rp_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_ra_~0, ~1 ~2)", nid, ty, val)
+            inst_ir2(mut out, fe, "  %tre_rs_~0 = extractvalue { ~1, i1 } %tre_rp_~0, 0", nid, ty)
+            inst_ir2(mut out, fe, "  %tre_rb_~0 = extractvalue { ~1, i1 } %tre_rp_~0, 1", nid, ty)
+            inst_ir1(mut out, fe, "  %tre_ro0_~0 = load i1, ptr %__tre_ovf, align 1", nid)
+            inst_ir1(mut out, fe, "  %tre_ro1_~0 = or i1 %tre_ro0_~0, %tre_rb_~0", nid)
+            inst_ir2(mut out, fe, "  br i1 %tre_ro1_~0, label %tre_trap_~0, label %tre_ok_~0~1", nid, cold_branch_prof(ColdEdge.Then))
+            push_ir_label_id(mut out, "tre_trap_", n)
+            push_body_trap(mut out, mut fe, tre.origin, BirTrapKind.IntegerOverflow)
+            push_ir_label_id(mut out, "tre_ok_", n)
+            push_return(mut out, mut fe, ctx.c, ctx.m, mut memo, "tre_ok_${n}", "%tre_rs_${n}", llvm_value_ty(av), mut ret)?
+            return
+        }
+    }
+    push_term_core(mut out, mut fe, mut memo, ctx, term, mut ret, mut cm)?
+}
+
+priv fn find_loop_idiom(idioms: Vec<LoopIdiom>, header: u32) -> Option<u64> {
+    for i: u64 in 0u64..idioms.len() {
+        if idioms[i].header == header { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn push_idiom_target(mut out: str, from_bb: u32, target: u32, idioms: Vec<LoopIdiom>) {
+    if find_loop_idiom(idioms, target) is Option.Some(idx) && !idioms[idx].body.contains(from_bb) {
+        out.push("%loop_pre_")
+        out.push_u64(target.to_u64())
+    } else {
+        out.push("%bb_")
+        out.push_u64(target.to_u64())
+    }
+}
+
+/// Emit the label a branch from `from_bb` to `target` names: a loop header's precheck when the
+/// edge enters from outside its loop, else its plain block label. Idiom prechecks outrank cow
+/// prechecks, and the planner never assigns both to one header.
+priv fn push_loop_guard_target(mut out: str, from_bb: u32, target: u32, idioms: Vec<LoopIdiom>, cow_hoists: Vec<CowHoist>) {
+    if find_loop_idiom(idioms, target) is Option.Some(idx) && !idioms[idx].body.contains(from_bb) {
+        out.push("%loop_pre_")
+        out.push_u64(target.to_u64())
+    } else if find_cow_hoist(cow_hoists, target) is Option.Some(idx) && !cow_hoists[idx].body.contains(from_bb) {
+        out.push("%cow_pre_")
+        out.push_u64(target.to_u64())
+    } else {
+        out.push("%bb_")
+        out.push_u64(target.to_u64())
+    }
+}
+
+priv fn push_term_with_idioms(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx, term: BirTerminator, mut ret: RetEmit, mut cm: CoercedMerge) fails { BodyGap } {
+    push_term_core(mut out, mut fe, mut memo, ctx, term, mut ret, mut cm)?
+}
+
+priv fn push_idiom_len_load(mut out: str, fe: FnEmitter, ptr_tmp: str, dst: str, kind: IdiomBufKind, base: str) fails { BodyGap } {
+    let agg_ty = match kind {
+        .Slice => "{ ptr, i64 }"
+        .Buf => handle_ty()
+        .Array => fail BodyGap { reason: "loop idiom len load expects slice or buf" }
+    }
+    let ity = ptr_idx_ty(fe.ptr_width)
+    inst_ir4(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, ~3 0, i32 1", ptr_tmp, agg_ty, base, ity)
+    push_ir_load(mut out, fe, dst, "i64", ptr_tmp, 8)
+}
+
+priv fn push_idiom_u64(mut out: str, fe: FnEmitter, tag: str, n: u64, v: IdiomScalar) -> str fails { BodyGap } {
+    match v {
+        .Const(val) => ir_id("", val)
+        .Slot(slot) => {
+            let p = slot_ptr(fe, slot)?
+            let r = ir_id(tag, n)
+            push_ir_load(mut out, fe, r, "i64", p, 8)
+            r
+        }
+        .SliceLen(slot) => match fe.frame.slots[slot.to_u64()] {
+            .SsaSlice { len, .. } => len.clone()
+            .Ptr(name) if name.len() > 0 => {
+                let r = ir_id(tag, n)
+                push_idiom_len_load(mut out, fe, ir_id("${tag}p_", n), r, .Slice, name)?
+                r
+            }
+            _ => fail BodyGap { reason: "loop idiom slice len slot expects Ptr or SsaSlice storage" }
+        }
+        .BufLen(slot) => match fe.frame.slots[slot.to_u64()] {
+            .Ptr(name) if name.len() > 0 => {
+                let r = ir_id(tag, n)
+                push_idiom_len_load(mut out, fe, ir_id("${tag}p_", n), r, .Buf, name)?
+                r
+            }
+            _ => fail BodyGap { reason: "loop idiom buf len slot expects Ptr storage" }
+        }
+    }
+}
+
+priv fn push_idiom_bytes(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, memo: EmitMemo, n: u64, slot: u32, kind: IdiomBufKind) -> (str, str) fails { BodyGap } {
+    let pal = ptr_bytes(fe.ptr_width)
+    match kind {
+        IdiomBufKind.Array { len } => match fe.frame.slots[slot.to_u64()] {
+            SlotStorage.Ptr { name } => if name.len() > 0u64 {
+                (name.clone(), ir_id("", len.to_u64()))
+            } else {
+                match staged_def(c, slot) {
+                    Option.Some(def) => (memo_const_symbol(m, memo, def)?, ir_id("", len.to_u64()))
+                    Option.None => fail BodyGap { reason: "loop idiom array slot lacks storage" }
+                }
+            }
+            _ => fail BodyGap { reason: "loop idiom array slot expects Ptr storage" }
+        }
+        IdiomBufKind.Slice => match fe.frame.slots[slot.to_u64()] {
+            SlotStorage.SsaSlice { ptr, len } => (ptr.clone(), len.clone())
+            SlotStorage.Ptr { name } => {
+                let sp = ir_id("%li_sp0_", n)
+                let sl = ir_id("%li_sl_", n)
+                push_ir_load(mut out, fe, sp, "ptr", name, pal)
+                push_idiom_len_load(mut out, fe, ir_id("%li_slp_", n), sl, .Slice, name)?
+                (sp, sl)
+            }
+            _ => fail BodyGap { reason: "loop idiom slice slot expects Ptr or SsaSlice storage" }
+        }
+        IdiomBufKind.Buf => match fe.frame.slots[slot.to_u64()] {
+            SlotStorage.Ptr { name } => {
+                let bp = ir_id("%li_bp_", n)
+                let bl = ir_id("%li_bl_", n)
+                push_ir_load(mut out, fe, bp, "ptr", name, pal)
+                push_idiom_len_load(mut out, fe, ir_id("%li_blp_", n), bl, .Buf, name)?
+                (bp, bl)
+            }
+            _ => fail BodyGap { reason: "loop idiom buf slot expects Ptr storage" }
+        }
+    }
+}
+
+priv fn push_idiom_scale(mut out: str, fe: FnEmitter, tag: str, n: u64, v: IdiomScalar, v_s: str, elem_size: u64) -> str {
+    if elem_size == 1 { return v_s.clone() }
+    if v is .Const(0) { return "0" }
+    let r = ir_id(tag, n)
+    inst_ir3(mut out, fe, "  ~0 = mul nuw i64 ~1, ~2", r, v_s, ir_id("", elem_size))
+    r
+}
+
+priv fn push_idiom_byte_gep(mut out: str, fe: FnEmitter, gep_tag: str, idx_tag: str, n: u64, base_ptr: str, off: IdiomScalar, off_s: str) -> str {
+    match off {
+        IdiomScalar.Const { val } if val == 0u64 => base_ptr.clone()
+        _ => {
+            let addr = ir_id(gep_tag, n)
+            emit_unsigned_gep(mut out, fe, addr, ir_id(idx_tag, n), "i8", base_ptr, off_s)
+            addr
+        }
+    }
+}
+
+priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, memo: EmitMemo, header: u32, exit_bb: u32, kind: LoopIdiomKind, idioms: Vec<LoopIdiom>, hoists: Vec<CowHoist>) fails { BodyGap } {
+    let exit_br: str = "  br label "
+    push_loop_guard_target(mut exit_br, header, exit_bb, idioms, hoists)
+    push_ir_label_id(mut out, "loop_pre_", header.to_u64())
+    let n = fresh_tmp(mut fe)
+    let w_ok = cold_branch_prof(ColdEdge.Else)
+    let is_b32 = fe.ptr_width is PtrWidth.B32
+    match kind {
+        LoopIdiomKind.ByteCopy { copy } => {
+            let es = copy.element.size
+            let ea = copy.element.align
+            if es == 0 || ea == 0 { fail BodyGap { reason: "loop idiom copy element has zero size or align" } }
+            let j_ptr = slot_ptr(fe, copy.idx_slot)?
+            let nid = ir_id("", n)
+            let hdr_s = ir_id("", header.to_u64())
+            inst_ir2(mut out, fe, "  %li_j0_~0 = load i64, ptr ~1, align 8", nid, j_ptr)
+            inst_ir1(mut out, fe, "  %li_jz_~0 = icmp eq i64 %li_j0_~0, 0", nid)
+            let d0_s = push_idiom_u64(mut out, fe, "%li_d0_", n, copy.d0)?
+            let s0_s = push_idiom_u64(mut out, fe, "%li_s0_", n, copy.s0)?
+            let tk_s = push_idiom_u64(mut out, fe, "%li_tk_", n, copy.take)?
+            let nd = fresh_tmp(mut fe)
+            let ns = fresh_tmp(mut fe)
+            let (dp, dlen) = push_idiom_bytes(mut out, fe, c, m, memo, nd, copy.dst_slot, copy.dst_kind)?
+            let (sp, slen) = push_idiom_bytes(mut out, fe, c, m, memo, ns, copy.src_slot, copy.src_kind)?
+            inst_ir3(mut out, fe, "  %li_dok0_~0 = icmp ule i64 ~1, ~2", nid, d0_s, dlen)
+            inst_ir3(mut out, fe, "  %li_drem_~0 = sub i64 ~1, ~2", nid, dlen, d0_s)
+            inst_ir2(mut out, fe, "  %li_dok1_~0 = icmp ule i64 ~1, %li_drem_~0", nid, tk_s)
+            inst_ir3(mut out, fe, "  %li_sok0_~0 = icmp ule i64 ~1, ~2", nid, s0_s, slen)
+            inst_ir3(mut out, fe, "  %li_srem_~0 = sub i64 ~1, ~2", nid, slen, s0_s)
+            inst_ir2(mut out, fe, "  %li_sok1_~0 = icmp ule i64 ~1, %li_srem_~0", nid, tk_s)
+            inst_ir1(mut out, fe, "  %li_ok0_~0 = and i1 %li_jz_~0, %li_dok0_~0", nid)
+            inst_ir1(mut out, fe, "  %li_ok1_~0 = and i1 %li_ok0_~0, %li_dok1_~0", nid)
+            inst_ir1(mut out, fe, "  %li_ok2_~0 = and i1 %li_ok1_~0, %li_sok0_~0", nid)
+            let ok_s = ir_id("%li_ok3_", n)
+            inst_ir2(mut out, fe, "  ~0 = and i1 %li_ok2_~1, %li_sok1_~1", ok_s, nid)
+            if is_b32 || es > 1 {
+                let max_elems = ir_id("", slice_len_max(fe.ptr_width, 1) / es)
+                inst_ir3(mut out, fe, "  %li_dmax_~0 = icmp ule i64 ~1, ~2", nid, dlen, max_elems)
+                inst_ir3(mut out, fe, "  %li_smax_~0 = icmp ule i64 ~1, ~2", nid, slen, max_elems)
+                inst_ir2(mut out, fe, "  %li_ok4_~0 = and i1 ~1, %li_dmax_~0", nid, ok_s)
+                ok_s = ir_id("%li_ok5_", n)
+                inst_ir2(mut out, fe, "  ~0 = and i1 %li_ok4_~1, %li_smax_~1", ok_s, nid)
+            }
+            inst_ir4(mut out, fe, "  br i1 ~0, label %li_fast_~1, label %bb_~2~3", ok_s, nid, hdr_s, w_ok)
+            push_ir_label_id(mut out, "li_fast_", n)
+            let const_pos = copy.take is .Const(val) && val > 0
+            if !const_pos {
+                inst_ir2(mut out, fe, "  %li_nz_~0 = icmp ugt i64 ~1, 0", nid, tk_s)
+                inst_ir1(mut out, fe, "  br i1 %li_nz_~0, label %li_cp_~0, label %li_done_~0", nid)
+                push_ir_label_id(mut out, "li_cp_", n)
+            }
+            let d0_b = push_idiom_scale(mut out, fe, "%li_d0b_", n, copy.d0, d0_s, es)
+            let s0_b = push_idiom_scale(mut out, fe, "%li_s0b_", n, copy.s0, s0_s, es)
+            let nb_s = push_idiom_scale(mut out, fe, "%li_nb_", n, copy.take, tk_s, es)
+            let daddr = push_idiom_byte_gep(mut out, fe, "%li_dpa_", "%li_dpi_", n, dp, copy.d0, d0_b)
+            let saddr = push_idiom_byte_gep(mut out, fe, "%li_spa_", "%li_spi_", n, sp, copy.s0, s0_b)
+            if copy.alias is .CheckRuntime {
+                // Overflow-free disjointness for non-empty [d, d + nb) and [s, s + nb) in
+                // pointer-width wrapping arithmetic: (d - s) >= nb && (s - d) >= nb.
+                let ity = ptr_idx_ty(fe.ptr_width)
+                let nb_p = if is_b32 {
+                    let t = ir_id("%li_nbp_", n)
+                    inst_ir2(mut out, fe, "  ~0 = trunc i64 ~1 to i32", t, nb_s)
+                    t
+                } else { nb_s.clone() }
+                inst_ir3(mut out, fe, "  %li_di_~0 = ptrtoint ptr ~1 to ~2", nid, daddr, ity)
+                inst_ir3(mut out, fe, "  %li_si_~0 = ptrtoint ptr ~1 to ~2", nid, saddr, ity)
+                inst_ir2(mut out, fe, "  %li_ds_~0 = sub ~1 %li_di_~0, %li_si_~0", nid, ity)
+                inst_ir2(mut out, fe, "  %li_sd_~0 = sub ~1 %li_si_~0, %li_di_~0", nid, ity)
+                inst_ir3(mut out, fe, "  %li_dj0_~0 = icmp uge ~1 %li_ds_~0, ~2", nid, ity, nb_p)
+                inst_ir3(mut out, fe, "  %li_dj1_~0 = icmp uge ~1 %li_sd_~0, ~2", nid, ity, nb_p)
+                inst_ir1(mut out, fe, "  %li_dj_~0 = and i1 %li_dj0_~0, %li_dj1_~0", nid)
+                inst_ir3(mut out, fe, "  br i1 %li_dj_~0, label %li_mc_~0, label %bb_~1~2", nid, hdr_s, w_ok)
+                push_ir_label_id(mut out, "li_mc_", n)
+            }
+            let ea_s = ir_id("", ea)
+            inst_ir4(mut out, fe, "  call void @llvm.memcpy.p0.p0.i64(ptr align ~0 ~1, ptr align ~0 ~2, i64 ~3, i1 false)", ea_s, daddr, saddr, nb_s)
+            if !const_pos {
+                inst_ir1(mut out, fe, "  br label %li_done_~0", nid)
+                push_ir_label_id(mut out, "li_done_", n)
+            }
+            push_ir_store(mut out, fe, "i64", tk_s, j_ptr, 8)
+            inst_push(mut out, fe, exit_br)
+        }
+        LoopIdiomKind.ReadLe { read } => {
+            let i_ptr = slot_ptr(fe, read.idx_slot)?
+            let v_ptr = slot_ptr(fe, read.acc_slot)?
+            let b_s = push_idiom_u64(mut out, fe, "%li_b_", n, read.base)?
+            let ns = fresh_tmp(mut fe)
+            let (sp, slen) = push_idiom_bytes(mut out, fe, c, m, memo, ns, read.src_slot, read.src_kind)?
+            let w = read.width
+            let nid = ir_id("", n)
+            let ws = ir_id("", w)
+            inst_ir3(mut out, fe, "  %li_lt_~0 = icmp ult i64 ~1, ~2", nid, b_s, slen)
+            inst_ir3(mut out, fe, "  %li_rem_~0 = sub i64 ~1, ~2", nid, slen, b_s)
+            inst_ir2(mut out, fe, "  %li_ge_~0 = icmp uge i64 %li_rem_~0, ~1", nid, ws)
+            let ok_s = ir_id("%li_ok0_", n)
+            inst_ir2(mut out, fe, "  ~0 = and i1 %li_lt_~1, %li_ge_~1", ok_s, nid)
+            if !read.idx_init_zero {
+                inst_ir2(mut out, fe, "  %li_i0_~0 = load i64, ptr ~1, align 8", nid, i_ptr)
+                inst_ir1(mut out, fe, "  %li_iz_~0 = icmp eq i64 %li_i0_~0, 0", nid)
+                let ok1 = ir_id("%li_ok1_", n)
+                inst_ir3(mut out, fe, "  ~0 = and i1 ~1, %li_iz_~2", ok1, ok_s, nid)
+                ok_s = ok1
+            }
+            if is_b32 {
+                inst_ir2(mut out, fe, "  %li_sb32_~0 = icmp ule i64 ~1, 4294967295", nid, slen)
+                let ok2 = ir_id("%li_ok2_", n)
+                inst_ir3(mut out, fe, "  ~0 = and i1 ~1, %li_sb32_~2", ok2, ok_s, nid)
+                ok_s = ok2
+            }
+            inst_ir4(mut out, fe, "  br i1 ~0, label %li_fast_~1, label %bb_~2~3", ok_s, nid, ir_id("", header.to_u64()), w_ok)
+            push_ir_label_id(mut out, "li_fast_", n)
+            let saddr = push_idiom_byte_gep(mut out, fe, "%li_spa_", "%li_spi_", n, sp, read.base, b_s)
+            let load_bits = w * 8u64
+            let v_bits = read.acc_bits
+            let v_al = v_bits / 8u64
+            let load_bits_s = ir_id("", load_bits)
+            let v_bits_s = ir_id("", v_bits)
+            let v_al_s = ir_id("", v_al)
+            let ld = ir_id("%li_ld_", n)
+            inst_ir3(mut out, fe, "  ~0 = load i~1, ptr ~2, align 1", ld, load_bits_s, saddr)
+            let val_s: str = if v_bits > load_bits {
+                let ext = ir_id("%li_ext_", n)
+                inst_ir4(mut out, fe, "  ~0 = zext i~1 ~2 to i~3", ext, load_bits_s, ld, v_bits_s)
+                ext
+            } else { ld }
+            inst_ir4(mut out, fe, "  %li_vo_~0 = load i~1, ptr ~2, align ~3", nid, v_bits_s, v_ptr, v_al_s)
+            inst_ir3(mut out, fe, "  %li_vn_~0 = or i~1 %li_vo_~0, ~2", nid, v_bits_s, val_s)
+            inst_ir4(mut out, fe, "  store i~0 %li_vn_~1, ptr ~2, align ~3", v_bits_s, nid, v_ptr, v_al_s)
+            push_ir_store(mut out, fe, "i64", ws, i_ptr, 8)
+            inst_push(mut out, fe, exit_br)
+        }
+        LoopIdiomKind.ReverseSwap { swap } => {
+            let lo_ptr = slot_ptr(fe, swap.lo_slot)?
+            let hi_ptr = slot_ptr(fe, swap.hi_slot)?
+            let buf_ptr = slot_ptr(fe, swap.buf_slot)?
+            let pal: u64 = if is_b32 { 4u64 } else { 8u64 }
+            let el_ty = llvm_scalar(swap.scalar)
+            let el_al = scalar_layout(swap.scalar).align
+            let nid = ir_id("", n)
+            let exit_lbl: str = ""
+            push_loop_guard_target(mut exit_lbl, header, exit_bb, idioms, hoists)
+            let lo0 = ir_id("%li_lo0_", n)
+            let hi0 = ir_id("%li_hi0_", n)
+            push_ir_load(mut out, fe, lo0, "i64", lo_ptr, 8)
+            push_ir_load(mut out, fe, hi0, "i64", hi_ptr, 8)
+            inst_ir3(mut out, fe, "  %li_lt_~0 = icmp ult i64 ~1, ~2", nid, lo0, hi0)
+            inst_ir2(mut out, fe, "  br i1 %li_lt_~0, label %li_sw_~0, label ~1", nid, exit_lbl)
+            push_ir_label_id(mut out, "li_sw_", n)
+            let bh = ir_id("%li_bh_", n)
+            push_ir_load(mut out, fe, bh, "ptr", buf_ptr, pal)
+            let pa = ir_id("%li_pa_", n)
+            let pb = ir_id("%li_pb_", n)
+            emit_unsigned_gep(mut out, fe, pa, ir_id("%li_pai_", n), el_ty, bh, lo0)
+            emit_unsigned_gep(mut out, fe, pb, ir_id("%li_pbi_", n), el_ty, bh, hi0)
+            let va = ir_id("%li_va_", n)
+            let vb = ir_id("%li_vb_", n)
+            push_ir_load(mut out, fe, va, el_ty, pa, el_al)
+            push_ir_load(mut out, fe, vb, el_ty, pb, el_al)
+            push_ir_store(mut out, fe, el_ty, vb, pa, el_al)
+            push_ir_store(mut out, fe, el_ty, va, pb, el_al)
+            let lo1 = ir_id("%li_lo1_", n)
+            let hi1 = ir_id("%li_hi1_", n)
+            inst_ir2(mut out, fe, "  ~0 = add nuw i64 ~1, 1", lo1, lo0)
+            inst_ir2(mut out, fe, "  ~0 = sub nuw i64 ~1, 1", hi1, hi0)
+            push_ir_store(mut out, fe, "i64", lo1, lo_ptr, 8)
+            push_ir_store(mut out, fe, "i64", hi1, hi_ptr, 8)
+            inst_ir1(mut out, fe, "  br label %bb_~0", ir_id("", header.to_u64()))
+        }
+    }
+}

@@ -1,0 +1,1980 @@
+/// High-performance 8-bit-stride compressed multi-bit IP routing tables:
+/// `Ipv4Table<V>`, `Ipv6Table<V>`, and dual-stack `IpTable<V>`.
+///
+/// Inspired by Knuth's Allotment Routing Table / BART:
+/// - Each stride covers 8 address bits (at most 4 levels for IPv4, 16 for IPv6).
+/// - Sub-stride prefixes of length `0..=7` live in a 256-bit `BitTable` (`[u64; 4]` plus
+///   precomputed `[u8; 4]` per-word popcount offsets), so rank lookup is one `popcount` and one add.
+/// - Exact `/8` boundaries sit directly in the parent's child table as `Slot.Entry.Fringe` when no
+///   deeper routes share that octet, or in the child node's `STRIDE_ROOT_BIT` prefix slot when a
+///   child node exists at `depth + 1`; lone deeper routes sit as path-compressed `Slot.Entry.Leaf`
+///   entries.
+/// - Per-node prefix and child lists share one flat power-of-2 bucketed `U32Slab` arena (zero
+///   per-node heap allocations, one contiguous `[u32]` slice on lookup).
+/// - Depth 0 uses a direct 256-entry `root_children` array for zero-popcount first-byte dispatch.
+/// - `Ipv6Table` compresses multi-octet shared chains via a sparse `skips: buf<K>` table (`V6Key`
+///   for `Ipv6Table`, empty and unallocated for `Ipv4Table`) while leaving non-skipping hops inside
+///   88-byte `StrideNode` entries with zero skip-table reads.
+/// - Values live in `values: buf<V>` with O(1) swap-remove via `val_owners`, enabling
+///   zero-allocation `Option<view V>` lookups with no trait bounds on `V`.
+namespace trie
+
+priv const SLOT_TAG_SHIFT: u32 = 30
+priv const SLOT_ID_MASK: u32 = 0x3fff_ffff
+priv const SLOT_EMPTY: u32 = std.u32.MAX
+priv const NO_ID: u32 = std.u32.MAX
+priv const NO_SKIP: u32 = 0x00ff_ffff
+priv const ROOT_ID: u32 = 0
+priv const STRIDE_ROOT_BIT: u64 = 1
+priv const SLAB_ZERO_16: [u32; 16] = [0; 16]
+
+/// For `k = oct >> 3` (`0..=31`), bitmask over `prefixes.words[0]` of all `/0..=/5` ancestors of `oct`.
+priv const ANCESTOR_MASK_6: [u64; 32] = [
+    0x0000000100010116, 0x0000000200010116, 0x0000000400020116, 0x0000000800020116,
+    0x0000001000040216, 0x0000002000040216, 0x0000004000080216, 0x0000008000080216,
+    0x0000010000100426, 0x0000020000100426, 0x0000040000200426, 0x0000080000200426,
+    0x0000100000400826, 0x0000200000400826, 0x0000400000800826, 0x0000800000800826,
+    0x000100000100104a, 0x000200000100104a, 0x000400000200104a, 0x000800000200104a,
+    0x001000000400204a, 0x002000000400204a, 0x004000000800204a, 0x008000000800204a,
+    0x010000001000408a, 0x020000001000408a, 0x040000002000408a, 0x080000002000408a,
+    0x100000004000808a, 0x200000004000808a, 0x400000008000808a, 0x800000008000808a,
+]
+
+/// Top `d * 8` bits mask (high 64 bits) for `d` in `0..=16`.
+priv const V6_BYTE_MASK_HI: [u64; 17] = [
+    0x0000_0000_0000_0000, 0xff00_0000_0000_0000, 0xffff_0000_0000_0000, 0xffff_ff00_0000_0000,
+    0xffff_ffff_0000_0000, 0xffff_ffff_ff00_0000, 0xffff_ffff_ffff_0000, 0xffff_ffff_ffff_ff00,
+    0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+]
+
+/// Top `d * 8` bits mask (low 64 bits) for `d` in `0..=16`.
+priv const V6_BYTE_MASK_LO: [u64; 17] = [
+    0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000, 0xff00_0000_0000_0000, 0xffff_0000_0000_0000, 0xffff_ff00_0000_0000,
+    0xffff_ffff_0000_0000, 0xffff_ffff_ff00_0000, 0xffff_ffff_ffff_0000, 0xffff_ffff_ffff_ff00,
+    0xffff_ffff_ffff_ffff,
+]
+
+/// Prefix bit index (`1..=255`) for `sub_len` in `0..=7` and `oct` in `0..=255`.
+/// When `sub_len == 0`, `oct >> 8` is 0, yielding `STRIDE_ROOT_BIT` (1) without branching.
+@inline(always)
+@overflow(wrap)
+priv fn prefix_bit(sub_len: u64, oct: u64) -> u64 {
+    (1u64 << sub_len) + (oct >> (8 - sub_len))
+}
+
+// ===========================================================================
+// Packed child slots and value ownership back-pointers
+// ===========================================================================
+
+/// Packed 32-bit child-table entry: top 2 bits tag node (0), fringe (1), or leaf (2), with
+/// `SLOT_EMPTY` (`std.u32.MAX`, tag 3) for empty; low 30 bits hold the arena index (`< 2^30 - 1`).
+@derive(Copy, Eq)
+priv struct Slot {
+    priv raw: u32,
+}
+
+/// Decoded view of a [[Slot]], ordered to match its 2-bit packed tag.
+@derive(Copy, Eq)
+priv enum Slot.Entry {
+    Node(u32),
+    Fringe(u32),
+    Leaf(u32),
+    Empty,
+}
+
+@inline(always)
+priv fn Slot.from_raw(raw: u32) -> Slot { Slot { raw } }
+
+@inline
+priv fn Slot.node(id: u32) -> Slot { Slot { raw: id } }
+
+@inline
+@overflow(wrap)
+priv fn Slot.fringe(val_id: u32) -> Slot { Slot { raw: (1u32 << SLOT_TAG_SHIFT) | val_id } }
+
+@inline
+@overflow(wrap)
+priv fn Slot.leaf(leaf_id: u32) -> Slot { Slot { raw: (2u32 << SLOT_TAG_SHIFT) | leaf_id } }
+
+@inline(always)
+priv fn Slot.is_empty(s: Slot) -> bool { s.raw == SLOT_EMPTY }
+
+@inline(always)
+@overflow(wrap)
+priv fn Slot.as_node(s: Slot) -> Option<u32> {
+    if s.raw < (1u32 << SLOT_TAG_SHIFT) { .Some(s.raw) } else { .None }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Slot.decode(s: Slot) -> Slot.Entry {
+    if s.raw == SLOT_EMPTY { return .Empty }
+    let tag = s.raw >> SLOT_TAG_SHIFT
+    let id = s.raw & SLOT_ID_MASK
+    if tag == 1 {
+        .Fringe(id)
+    } else if tag == 2 {
+        .Leaf(id)
+    } else {
+        .Node(id)
+    }
+}
+
+/// Discriminator for the trie slot owning a value in `values`.
+@derive(Copy, Eq)
+priv enum ValOwner.Kind {
+    Prefix,
+    Fringe,
+    Leaf,
+    RootFringe,
+}
+
+/// Back-pointer (8 bytes) from `values[val_id]` to its owning slot for O(1) swap-remove.
+@derive(Copy)
+priv struct ValOwner {
+    priv kind: ValOwner.Kind,
+    priv slot: u8,
+    priv owner_id: u32,
+}
+
+@inline
+priv fn ValOwner.prefix(node_id: u32, bit_idx: u64) -> ValOwner {
+    ValOwner { kind: .Prefix, slot: bit_idx.to_u8(), owner_id: node_id }
+}
+
+@inline
+priv fn ValOwner.fringe(node_id: u32, oct: u64) -> ValOwner {
+    let kind: ValOwner.Kind = if node_id == ROOT_ID { .RootFringe } else { .Fringe }
+    ValOwner { kind, slot: oct.to_u8(), owner_id: node_id }
+}
+
+@inline
+priv fn ValOwner.leaf(leaf_id: u32) -> ValOwner {
+    ValOwner { kind: .Leaf, slot: 0, owner_id: leaf_id }
+}
+
+// ===========================================================================
+// Bucketed flat u32 slab
+// ===========================================================================
+
+/// Power-of-2 bucketed flat `u32` arena for `StrideNode` prefix-value and child-entry lists.
+/// Buckets `1..=8` hold block sizes `2, 4, 8, 16, 32, 64, 128, 256`; bucket `0` is empty.
+/// Freed blocks link intrusively through their first `u32` word (`data[off]`), terminated by
+/// `NO_ID`, so freeing never allocates (every bucket `1..=8` holds at least 2 `u32`s, and `alloc`
+/// keeps `off + cap < SLOT_EMPTY`, where `SLOT_EMPTY == NO_ID`).
+priv struct U32Slab {
+    priv data: buf<u32>,
+    priv free_heads: [u32; 8],
+}
+
+priv fn U32Slab.new() -> U32Slab {
+    U32Slab { data: std.buf.new(), free_heads: [NO_ID; 8] }
+}
+
+priv fn U32Slab.clear(mut s: U32Slab) {
+    s.data.truncate(0)
+    s.free_heads = [NO_ID; 8]
+}
+
+@inline
+priv fn U32Slab.set(mut s: U32Slab, idx: u64, val: u32) { s.data.set(idx, val) }
+
+@inline
+@overflow(wrap)
+priv fn U32Slab.pop_free(mut s: U32Slab, bucket: u8) -> Option<u32> {
+    if bucket == 0 || bucket > 8 { return .None }
+    let index = (bucket - 1).to_u64()
+    let head = s.free_heads[index]
+    if head == NO_ID { return .None }
+    s.free_heads[index] = s.data.get(head.to_u64())
+    .Some(head)
+}
+
+@inline
+@overflow(wrap)
+priv fn U32Slab.alloc(mut s: U32Slab, bucket: u8) -> u32 {
+    if s.pop_free(bucket) is .Some(off) { return off }
+    let cap = 1u64 << bucket.to_u64()
+    let off = s.data.len()
+    assert off + cap < SLOT_EMPTY.to_u64()
+    s.data.reserve(cap)
+    let rem = cap
+    let cur = off
+    while rem >= 16 {
+        s.data.copy_from_slice(cur, SLAB_ZERO_16, 0, 16)
+        cur += 16
+        rem -= 16
+    }
+    if rem > 0 { s.data.copy_from_slice(cur, SLAB_ZERO_16, 0, rem) }
+    off.to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn U32Slab.free(mut s: U32Slab, bucket: u8, off: u32) {
+    if bucket == 0 || bucket > 8 { return }
+    let index = (bucket - 1).to_u64()
+    s.data.set(off.to_u64(), s.free_heads[index])
+    s.free_heads[index] = off
+}
+
+/// Inserts `x` at `pos` (`pos <= len`) into block `(off, bucket, len)`, growing into `bucket + 1`
+/// with a single split copy when full. Returns `(new_off, new_bucket)`.
+@inline
+@overflow(wrap)
+priv fn U32Slab.insert_at(mut s: U32Slab, off: u32, bucket: u8, len: u64, pos: u64, x: u32) -> (u32, u8) {
+    let cap = if bucket == 0 { 0 } else { 1u64 << bucket.to_u64() }
+    if len == cap {
+        let next_bucket = bucket + 1
+        let next_off = s.alloc(next_bucket)
+        let dst = next_off.to_u64()
+        let src = off.to_u64()
+        if pos > 0 { s.data.copy_within(dst, src, pos) }
+        if pos < len { s.data.copy_within(dst + pos + 1, src + pos, len - pos) }
+        if bucket != 0 { s.free(bucket, off) }
+        s.data.set(dst + pos, x)
+        return (next_off, next_bucket)
+    }
+    let base = off.to_u64()
+    if pos < len { s.data.copy_within(base + pos + 1, base + pos, len - pos) }
+    s.data.set(base + pos, x)
+    (off, bucket)
+}
+
+/// Removes the element at `pos` (`pos < len`), returning `(removed, new_off, new_bucket)` and
+/// freeing the block when it becomes empty.
+@inline
+@overflow(wrap)
+priv fn U32Slab.remove_at(mut s: U32Slab, off: u32, bucket: u8, len: u64, pos: u64) -> (u32, u32, u8) {
+    let base = off.to_u64()
+    let out = s.data.get(base + pos)
+    let next_len = len - 1
+    if next_len == 0 {
+        s.free(bucket, off)
+        return (out, 0, 0)
+    }
+    if pos < next_len { s.data.copy_within(base + pos, base + pos + 1, next_len - pos) }
+    (out, off, bucket)
+}
+
+// ===========================================================================
+// 256-bit ranked bitmap and 88-byte StrideNode
+// ===========================================================================
+
+/// 256-bit presence bitmap (40 bytes) with precomputed per-word popcount offsets and a `U32Slab`
+/// block offset, indexing either a node's sub-stride prefixes (`1..=255`) or its children (`0..=255`).
+@derive(Copy)
+priv struct BitTable {
+    priv words: [u64; 4],
+    priv word_pops: [u8; 4],
+    priv off: u32,
+}
+
+@inline
+priv fn BitTable.empty(off: u32) -> BitTable {
+    BitTable { words: [0; 4], word_pops: [0; 4], off }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BitTable.has(b: BitTable, idx: u64) -> bool {
+    ((b.words[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BitTable.rank(b: BitTable, idx: u64) -> u64 {
+    let w = idx >> 6
+    let mask = (1u64 << (idx & 63)) - 1
+    b.word_pops[w].to_u64() + (b.words[w] & mask).popcount()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BitTable.slot_index(b: BitTable, idx: u64) -> u64 {
+    b.off.to_u64() + b.rank(idx)
+}
+
+/// Returns the stored `u32` for `idx`, or `NO_ID` when absent.
+@inline(always)
+@overflow(wrap)
+priv fn BitTable.get(b: BitTable, slab: [u32], idx: u64) -> u32 {
+    let w = idx >> 6
+    let bit = 1u64 << (idx & 63)
+    let word = b.words[w]
+    if (word & bit) == 0 { return NO_ID }
+    let rank = b.word_pops[w].to_u64() + (word & (bit - 1)).popcount()
+    slab[b.off.to_u64() + rank]
+}
+
+@inline
+@overflow(wrap)
+priv fn BitTable.set_bit(mut b: BitTable, idx: u64) {
+    b.words[idx >> 6] |= 1u64 << (idx & 63)
+}
+
+@inline
+@overflow(wrap)
+priv fn BitTable.clear_bit(mut b: BitTable, idx: u64) {
+    b.words[idx >> 6] &= ~(1u64 << (idx & 63))
+}
+
+/// Inserts `val` at absent `idx`, returning the updated slab bucket.
+@inline
+@overflow(wrap)
+priv fn BitTable.insert(mut b: BitTable, mut slab: U32Slab, bucket: u8, len: u64, idx: u64, val: u32) -> u8 {
+    let rank = b.rank(idx)
+    let (next_off, next_bucket) = slab.insert_at(b.off, bucket, len, rank, val)
+    b.off = next_off
+    let w = idx >> 6
+    b.words[w] |= 1u64 << (idx & 63)
+    if w < 1 { b.word_pops[1] += 1 }
+    if w < 2 { b.word_pops[2] += 1 }
+    if w < 3 { b.word_pops[3] += 1 }
+    next_bucket
+}
+
+/// Removes present `idx`, returning `(removed_val, new_bucket)`.
+@inline
+@overflow(wrap)
+priv fn BitTable.remove(mut b: BitTable, mut slab: U32Slab, bucket: u8, len: u64, idx: u64) -> (u32, u8) {
+    let rank = b.rank(idx)
+    let (out, next_off, next_bucket) = slab.remove_at(b.off, bucket, len, rank)
+    b.off = next_off
+    let w = idx >> 6
+    b.words[w] &= ~(1u64 << (idx & 63))
+    if w < 1 { b.word_pops[1] -= 1 }
+    if w < 2 { b.word_pops[2] -= 1 }
+    if w < 3 { b.word_pops[3] -= 1 }
+    (out, next_bucket)
+}
+
+/// Smallest set bit index (`0..=255`), or `256` if empty.
+@inline
+@overflow(wrap)
+priv fn BitTable.first_set(b: BitTable) -> u64 {
+    for w in 0u64..4 {
+        if b.words[w] != 0 { return (w << 6) | b.words[w].trailing_zeros() }
+    }
+    256
+}
+
+/// Returns `true` if any bit in the power-of-2-aligned range `[lo..lo + count)` is set.
+@inline
+@overflow(wrap)
+priv fn BitTable.any_in_range(b: BitTable, lo: u64, count: u64) -> bool {
+    if count == 0 { return false }
+    if count == 256 { return (b.words[0] | b.words[1] | b.words[2] | b.words[3]) != 0 }
+    let w = lo >> 6
+    if count == 128 { return (b.words[w] | b.words[w + 1]) != 0 }
+    if count == 64 { return b.words[w] != 0 }
+    let mask = ((1u64 << count) - 1) << (lo & 63)
+    (b.words[w] & mask) != 0
+}
+
+/// One 8-bit stride node (88 bytes, zero nested heap buffers) shared by `Ipv4Table` and `Ipv6Table`.
+/// Holds two 40-byte `BitTable`s and 8 bytes of packed metadata (no 64-byte alignment padding).
+/// `buckets` packs the prefix bucket (low nibble) and child bucket (high nibble); `depth_skip`
+/// packs `depth` (low 8 bits) and the 24-bit skip index (high 24 bits, `NO_SKIP` when unused).
+priv struct StrideNode {
+    priv children: BitTable,
+    priv child_len: u16,
+    priv pfx_len: u8,
+    priv buckets: u8,
+    priv depth_skip: u32,
+    priv prefixes: BitTable,
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.new_at(depth: u8, skip_id: u32) -> StrideNode {
+    StrideNode {
+        children: BitTable.empty(0),
+        child_len: 0,
+        pfx_len: 0,
+        buckets: 0,
+        depth_skip: depth.to_u32() | (skip_id << 8),
+        prefixes: BitTable.empty(0),
+    }
+}
+
+/// Sentinel node on the intrusive node free list, reusing `children.off` for the next free ID.
+@inline
+@overflow(wrap)
+priv fn StrideNode.free_link(next_id: u32) -> StrideNode {
+    StrideNode {
+        children: BitTable.empty(next_id),
+        child_len: 0,
+        pfx_len: 0,
+        buckets: 0,
+        depth_skip: NO_SKIP << 8,
+        prefixes: BitTable.empty(0),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn StrideNode.depth(n: StrideNode) -> u64 { (n.depth_skip & 0xff).to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn StrideNode.skip_id(n: StrideNode) -> u32 { n.depth_skip >> 8 }
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.set_skip_id(mut n: StrideNode, id: u32) {
+    n.depth_skip = (n.depth_skip & 0xff) | (id << 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.pfx_bucket(n: StrideNode) -> u8 { n.buckets & 0x0f }
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.child_bucket(n: StrideNode) -> u8 { n.buckets >> 4 }
+
+@inline(always)
+priv fn StrideNode.child(n: StrideNode, slab: [u32], oct: u64) -> Slot {
+    Slot.from_raw(n.children.get(slab, oct))
+}
+
+@inline
+priv fn StrideNode.mark_root_child(mut n: StrideNode, oct: u64) { n.children.set_bit(oct) }
+
+@inline
+priv fn StrideNode.clear_root_child(mut n: StrideNode, oct: u64) { n.children.clear_bit(oct) }
+
+/// Value ID stored at `STRIDE_ROOT_BIT` (always rank 0 because bit 0 is unused), or `NO_ID`.
+@inline(always)
+priv fn StrideNode.root_prefix(n: StrideNode, slab: [u32]) -> u32 {
+    if n.prefixes.has(STRIDE_ROOT_BIT) { slab[n.prefixes.off.to_u64()] } else { NO_ID }
+}
+
+/// Longest matching prefix bit (`1..=255`) for `oct`, or `0` if none.
+@inline
+@overflow(wrap)
+priv fn StrideNode.lpm_bit(n: StrideNode, oct: u64) -> u64 {
+    let half = oct >> 1
+    if ((n.prefixes.words[2 + (oct >> 7)] >> (half & 63)) & 1) != 0 { return 128 + half }
+    let qtr = oct >> 2
+    if ((n.prefixes.words[1] >> qtr) & 1) != 0 { return 64 + qtr }
+    let m0 = n.prefixes.words[0] & ANCESTOR_MASK_6[oct >> 3]
+    if m0 != 0 { 63 - m0.leading_zeros() } else { 0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.insert_prefix(mut n: StrideNode, mut slab: U32Slab, bit_idx: u64, vid: u32) {
+    let nb = n.prefixes.insert(mut slab, n.pfx_bucket(), n.pfx_len.to_u64(), bit_idx, vid)
+    n.buckets = (n.buckets & 0xf0) | (nb & 0x0f)
+    n.pfx_len += 1
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.remove_prefix(mut n: StrideNode, mut slab: U32Slab, bit_idx: u64) -> u32 {
+    let (out, nb) = n.prefixes.remove(mut slab, n.pfx_bucket(), n.pfx_len.to_u64(), bit_idx)
+    n.buckets = (n.buckets & 0xf0) | (nb & 0x0f)
+    n.pfx_len -= 1
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideNode.set_child(mut n: StrideNode, mut slab: U32Slab, oct: u64, slot: Slot) {
+    if n.children.has(oct) {
+        slab.set(n.children.slot_index(oct), slot.raw)
+    } else {
+        let nb = n.children.insert(mut slab, n.child_bucket(), n.child_len.to_u64(), oct, slot.raw)
+        n.buckets = (n.buckets & 0x0f) | ((nb & 0x0f) << 4)
+        n.child_len += 1
+    }
+}
+
+/// Clears child entry for `oct`. Precondition: `oct` is currently present.
+@inline
+@overflow(wrap)
+priv fn StrideNode.clear_child(mut n: StrideNode, mut slab: U32Slab, oct: u64) {
+    let (_out, nb) = n.children.remove(mut slab, n.child_bucket(), n.child_len.to_u64(), oct)
+    n.buckets = (n.buckets & 0x0f) | ((nb & 0x0f) << 4)
+    n.child_len -= 1
+}
+
+/// Returns `true` if any prefix or child exists inside the subtree `(sub_len, prefix_val)`.
+@inline
+@overflow(wrap)
+priv fn StrideNode.has_any_under(n: StrideNode, sub_len: u64, prefix_val: u64) -> bool {
+    let shift = 8 - sub_len
+    if n.children.any_in_range(prefix_val << shift, 1u64 << shift) { return true }
+    if n.pfx_len == 0 { return false }
+    let start = (1u64 << sub_len) + prefix_val
+    let width = 1u64
+    for _d in sub_len..8 {
+        if n.prefixes.any_in_range(start, width) { return true }
+        start = start << 1
+        width = width << 1
+    }
+    false
+}
+
+// ===========================================================================
+// Address keys and path-compressed leaves
+// ===========================================================================
+
+/// Address-family bit operations shared by `StrideArena`. `compress_skips` is a compile-time
+/// constant per implementation so IPv4 monomorphizes away every skip check and branch.
+priv trait IpKey {
+    fn zero() -> Self
+    fn compress_skips() -> bool
+    fn mask(prefix_len: u8) -> Self
+    fn masked(k: Self, mask: Self) -> Self
+    fn octet(k: Self, depth: u64) -> u64
+    fn with_octet(k: Self, depth: u64, oct: u64) -> Self
+    fn matches_prefix(k: Self, prefix: Self, depth: u64) -> bool
+    fn first_diff_byte(a: Self, b: Self) -> u64
+    /// Intrusive free-list link stored in unused `StrideArena.skips` slots.
+    fn free_link(next: u32) -> Self
+    fn next_free(k: Self) -> u32
+}
+
+/// Converts an already-canonical `(key, prefix_len)` directly into its public CIDR type so
+/// iteration helpers invoke caller callbacks without an intermediate wrapper closure.
+priv trait ToNet<N> {
+    fn to_net(k: Self, prefix_len: u8) -> N
+}
+
+@inline(always)
+priv fn skip_matches<K: IpKey + std.Copy>(skips: [K], sid: u32, key: K, depth: u64) -> bool {
+    sid == NO_SKIP || key.matches_prefix(skips[sid.to_u64()], depth)
+}
+
+@inline
+@overflow(wrap)
+priv fn truncate_key<K: IpKey + std.Copy>(key: K, prefix_len: u8) -> K {
+    key.masked(IpKey.mask(prefix_len))
+}
+
+@derive(Copy, Eq)
+priv struct V4Key {
+    priv bits: u32,
+}
+
+@inline
+priv fn V4Key.from_addr(ip: std.sys.Ipv4Addr) -> V4Key { V4Key { bits: ip.bits() } }
+
+impl IpKey for V4Key {
+    @inline
+    fn zero() -> Self { V4Key { bits: 0 } }
+
+    @inline(always)
+    fn compress_skips() -> bool { false }
+
+    @inline
+    fn mask(prefix_len: u8) -> Self { V4Key { bits: v4_mask_u32(prefix_len) } }
+
+    @inline(always)
+    @overflow(wrap)
+    fn masked(k: Self, mask: Self) -> Self { V4Key { bits: k.bits & mask.bits } }
+
+    @inline(always)
+    @overflow(wrap)
+    fn octet(k: Self, depth: u64) -> u64 {
+        ((k.bits >> (24 - (depth.to_u32() << 3))) & 0xff).to_u64()
+    }
+
+    @inline
+    @overflow(wrap)
+    fn with_octet(k: Self, depth: u64, oct: u64) -> Self {
+        V4Key { bits: k.bits | (oct.to_u32() << (24 - (depth.to_u32() << 3))) }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn matches_prefix(k: Self, prefix: Self, depth: u64) -> bool {
+        ((k.bits ^ prefix.bits) & v4_mask_u32((depth << 3).to_u8())) == 0
+    }
+
+    @inline
+    @overflow(wrap)
+    fn first_diff_byte(a: Self, b: Self) -> u64 {
+        let x = a.bits ^ b.bits
+        if x != 0 { (x.leading_zeros() >> 3).to_u64() } else { 4 }
+    }
+
+    @inline
+    fn free_link(next: u32) -> Self { V4Key { bits: next } }
+
+    @inline
+    fn next_free(k: Self) -> u32 { k.bits }
+}
+
+impl ToNet<Ipv4Net> for V4Key {
+    @inline
+    fn to_net(k: Self, prefix_len: u8) -> Ipv4Net { ipv4_net_canonical(k.bits, prefix_len) }
+}
+
+@derive(Copy, Eq)
+priv struct V6Key {
+    priv hi: u64,
+    priv lo: u64,
+}
+
+@inline
+priv fn V6Key.from_addr(ip: std.sys.Ipv6Addr) -> V6Key { V6Key { hi: ip.hi, lo: ip.lo } }
+
+impl IpKey for V6Key {
+    @inline
+    fn zero() -> Self { V6Key { hi: 0, lo: 0 } }
+
+    @inline(always)
+    fn compress_skips() -> bool { true }
+
+    @inline
+    fn mask(prefix_len: u8) -> Self {
+        let (hi, lo) = v6_mask_u64s(prefix_len)
+        V6Key { hi, lo }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn masked(k: Self, mask: Self) -> Self {
+        V6Key { hi: k.hi & mask.hi, lo: k.lo & mask.lo }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn octet(k: Self, depth: u64) -> u64 {
+        let shift = 56 - ((depth & 7) << 3)
+        let word = if depth < 8 { k.hi } else { k.lo }
+        (word >> shift) & 0xff
+    }
+
+    @inline
+    @overflow(wrap)
+    fn with_octet(k: Self, depth: u64, oct: u64) -> Self {
+        let shift = 56 - ((depth & 7) << 3)
+        if depth < 8 {
+            V6Key { hi: k.hi | (oct << shift), lo: k.lo }
+        } else {
+            V6Key { hi: k.hi, lo: k.lo | (oct << shift) }
+        }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn matches_prefix(k: Self, prefix: Self, depth: u64) -> bool {
+        (((k.hi ^ prefix.hi) & V6_BYTE_MASK_HI[depth]) | ((k.lo ^ prefix.lo) & V6_BYTE_MASK_LO[depth])) == 0
+    }
+
+    @inline
+    @overflow(wrap)
+    fn first_diff_byte(a: Self, b: Self) -> u64 {
+        let xh = a.hi ^ b.hi
+        if xh != 0 { return xh.leading_zeros() >> 3 }
+        let xl = a.lo ^ b.lo
+        if xl != 0 { 8 + (xl.leading_zeros() >> 3) } else { 16 }
+    }
+
+    @inline
+    fn free_link(next: u32) -> Self { V6Key { hi: 0, lo: next.to_u64() } }
+
+    @inline
+    fn next_free(k: Self) -> u32 { k.lo.to_u32() }
+}
+
+impl ToNet<Ipv6Net> for V6Key {
+    @inline
+    fn to_net(k: Self, prefix_len: u8) -> Ipv6Net { ipv6_net_canonical(k.hi, k.lo, prefix_len) }
+}
+
+/// Path-compressed lone route (16 bytes for IPv4, 40 bytes for IPv6).
+/// When on the intrusive leaf free list, `val_id` stores the next free leaf ID.
+@derive(Copy)
+priv struct Leaf<K> {
+    priv addr: K,
+    priv mask: K,
+    priv val_id: u32,
+    priv prefix_len: u8,
+}
+
+@inline
+priv fn Leaf.new<K: IpKey + std.Copy>(addr: K, prefix_len: u8, val_id: u32) -> Leaf<K> {
+    Leaf<K> { addr, mask: IpKey.mask(prefix_len), val_id, prefix_len }
+}
+
+@inline
+priv fn Leaf.set_val_id<K>(mut lf: Leaf<K>, val_id: u32) { lf.val_id = val_id }
+
+@inline(always)
+priv fn Leaf.matches<K: IpKey + std.Copy + std.Eq>(lf: Leaf<K>, key: K) -> bool {
+    key.masked(lf.mask) == lf.addr
+}
+
+@inline
+priv fn Leaf.is_exact<K: std.Copy + std.Eq>(lf: Leaf<K>, key: K, prefix_len: u8) -> bool {
+    lf.prefix_len == prefix_len && lf.addr == key
+}
+
+@inline
+priv fn Leaf.is_within<K: IpKey + std.Copy + std.Eq>(lf: Leaf<K>, key: K, prefix_len: u8) -> bool {
+    prefix_len <= lf.prefix_len && truncate_key(lf.addr, prefix_len) == key
+}
+
+@inline
+priv fn Leaf.overlaps<K: IpKey + std.Copy + std.Eq>(lf: Leaf<K>, key: K, prefix_len: u8) -> bool {
+    if prefix_len <= lf.prefix_len {
+        truncate_key(lf.addr, prefix_len) == key
+    } else {
+        key.masked(lf.mask) == lf.addr
+    }
+}
+
+// ===========================================================================
+// Shared stride-trie arena
+// ===========================================================================
+
+/// Shared arena storage and algorithms for `Ipv4Table` and `Ipv6Table`.
+/// Freed nodes, leaves, and skips are linked intrusively via `free_node_head`, `free_leaf_head`,
+/// and `free_skip_head` so recycling needs no side free-list buffers. `skips` holds canonical
+/// prefixes only for `StrideNode` instances whose `depth > parent_depth + 1` and stays empty and
+/// unallocated whenever `IpKey.compress_skips<K>()` is `false`.
+priv struct StrideArena<K, V> {
+    priv nodes: buf<StrideNode>,
+    priv leaves: buf<Leaf<K>>,
+    priv skips: buf<K>,
+    priv root_children: buf<u32>,
+    priv values: buf<V>,
+    priv val_owners: buf<ValOwner>,
+    priv slab: U32Slab,
+    priv free_node_head: u32,
+    priv free_leaf_head: u32,
+    priv free_skip_head: u32,
+}
+
+priv fn StrideArena.new<K, V>() -> StrideArena<K, V> {
+    StrideArena<K, V> {
+        nodes: std.buf.new(),
+        leaves: std.buf.new(),
+        skips: std.buf.new(),
+        root_children: std.buf.new(),
+        values: std.buf.new(),
+        val_owners: std.buf.new(),
+        slab: U32Slab.new(),
+        free_node_head: NO_ID,
+        free_leaf_head: NO_ID,
+        free_skip_head: NO_SKIP,
+    }
+}
+
+priv fn StrideArena.clear<K, V>(mut a: StrideArena<K, V>) {
+    a.nodes.truncate(0)
+    a.leaves.truncate(0)
+    a.skips.truncate(0)
+    a.root_children.fill(SLOT_EMPTY)
+    a.values.clear()
+    a.val_owners.truncate(0)
+    a.slab.clear()
+    a.free_node_head = NO_ID
+    a.free_leaf_head = NO_ID
+    a.free_skip_head = NO_SKIP
+}
+
+@inline
+priv fn StrideArena.ensure_root<K, V>(mut a: StrideArena<K, V>) {
+    if a.nodes.len() == 0 {
+        a.nodes.reserve(4)
+        a.nodes.push(StrideNode.new_at(0, NO_SKIP))
+        if a.root_children.len() == 0 {
+            a.root_children = std.buf.filled<u32>(256, SLOT_EMPTY)
+        }
+    }
+}
+
+@inline
+priv fn StrideArena.alloc_skip<K: IpKey + std.Copy, V>(mut a: StrideArena<K, V>, move key: K) -> u32 {
+    if a.free_skip_head != NO_SKIP {
+        let id = a.free_skip_head
+        a.free_skip_head = a.skips.get(id.to_u64()).next_free()
+        a.skips.set(id.to_u64(), move key)
+        return id
+    }
+    let raw = a.skips.len()
+    assert raw < NO_SKIP.to_u64()
+    a.skips.push(move key)
+    raw.to_u32()
+}
+
+@inline
+priv fn StrideArena.free_skip<K: IpKey, V>(mut a: StrideArena<K, V>, sid: u32) {
+    if sid != NO_SKIP {
+        let link: K = IpKey.free_link(a.free_skip_head)
+        a.skips.set(sid.to_u64(), link)
+        a.free_skip_head = sid
+    }
+}
+
+/// Allocates a `StrideNode` at `depth`, recording a skip entry only when `depth > parent_depth + 1`.
+@inline
+@overflow(wrap)
+priv fn StrideArena.alloc_node<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, depth: u64, parent_depth: u64, key: K,
+) -> u32 {
+    let sid = if IpKey.compress_skips<K>() && depth > parent_depth + 1 {
+        a.alloc_skip(truncate_key(key, (depth << 3).to_u8()))
+    } else {
+        NO_SKIP
+    }
+    let node = StrideNode.new_at(depth.to_u8(), sid)
+    if a.free_node_head != NO_ID {
+        let id = a.free_node_head
+        a.free_node_head = a.nodes[id.to_u64()].children.off
+        a.nodes.set(id.to_u64(), move node)
+        return id
+    }
+    let raw = a.nodes.len()
+    assert raw < SLOT_ID_MASK.to_u64()
+    a.nodes.push(move node)
+    raw.to_u32()
+}
+
+@inline
+priv fn StrideArena.free_node<K: IpKey, V>(mut a: StrideArena<K, V>, id: u32) {
+    let idx = id.to_u64()
+    a.slab.free(a.nodes[idx].pfx_bucket(), a.nodes[idx].prefixes.off)
+    a.slab.free(a.nodes[idx].child_bucket(), a.nodes[idx].children.off)
+    if IpKey.compress_skips<K>() {
+        let sid = a.nodes[idx].skip_id()
+        a.free_skip(sid)
+    }
+    a.nodes.set(idx, StrideNode.free_link(a.free_node_head))
+    a.free_node_head = id
+}
+
+@inline
+priv fn StrideArena.alloc_leaf<K: std.Copy, V>(mut a: StrideArena<K, V>, move leaf: Leaf<K>) -> u32 {
+    if a.free_leaf_head != NO_ID {
+        let id = a.free_leaf_head
+        a.free_leaf_head = a.leaves.get(id.to_u64()).val_id
+        a.leaves.set(id.to_u64(), move leaf)
+        return id
+    }
+    let raw = a.leaves.len()
+    assert raw < SLOT_ID_MASK.to_u64()
+    a.leaves.push(move leaf)
+    raw.to_u32()
+}
+
+@inline
+priv fn StrideArena.free_leaf<K, V>(mut a: StrideArena<K, V>, id: u32) {
+    let next_free = a.free_leaf_head
+    let ls = a.leaves.view_of_mut()
+    ls[id.to_u64()].set_val_id(next_free)
+    a.free_leaf_head = id
+}
+
+@inline
+priv fn StrideArena.alloc_val<K, V>(mut a: StrideArena<K, V>, owner: ValOwner, move val: V) -> u32 {
+    let raw = a.values.len()
+    assert raw < SLOT_ID_MASK.to_u64()
+    a.values.push(move val)
+    a.val_owners.push(owner)
+    raw.to_u32()
+}
+
+@inline
+priv fn StrideArena.replace_val<K, V>(mut a: StrideArena<K, V>, vid: u32, move val: V) -> V {
+    let last = a.values.len()
+    a.values.push(move val)
+    a.values.swap(vid.to_u64(), last)
+    a.values.pop()
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideArena.remove_val<K, V>(mut a: StrideArena<K, V>, vid: u32) -> V {
+    let idx = vid.to_u64()
+    let last = a.values.len() - 1
+    if idx != last {
+        let tail = a.val_owners.get(last)
+        let oid = tail.owner_id.to_u64()
+        let slot = tail.slot.to_u64()
+        match tail.kind {
+            .Prefix => a.slab.set(a.nodes[oid].prefixes.slot_index(slot), vid),
+            .Fringe => a.slab.set(a.nodes[oid].children.slot_index(slot), Slot.fringe(vid).raw),
+            .Leaf => {
+                let ls = a.leaves.view_of_mut()
+                ls[oid].set_val_id(vid)
+            },
+            .RootFringe => a.root_children.set(slot, Slot.fringe(vid).raw),
+        }
+        a.values.swap(idx, last)
+        a.val_owners.set(idx, tail)
+    }
+    a.val_owners.truncate(last)
+    a.values.pop()
+}
+
+@inline(always)
+priv fn slot_at(nodes: [StrideNode], rch: [u32], slab: [u32], nid: u32, oct: u64) -> Slot {
+    if nid == ROOT_ID { Slot.from_raw(rch[oct]) } else { nodes[nid.to_u64()].child(slab, oct) }
+}
+
+@inline
+priv fn StrideArena.slot<K, V>(a: StrideArena<K, V>, nid: u32, oct: u64) -> Slot {
+    slot_at(a.nodes.view_of(), a.root_children.view_of(), a.slab.data.view_of(), nid, oct)
+}
+
+@inline
+priv fn StrideArena.set_slot<K, V>(mut a: StrideArena<K, V>, nid: u32, oct: u64, slot: Slot) {
+    let ns = a.nodes.view_of_mut()
+    if nid == ROOT_ID {
+        a.root_children.set(oct, slot.raw)
+        ns[0].mark_root_child(oct)
+    } else {
+        ns[nid.to_u64()].set_child(mut a.slab, oct, slot)
+    }
+}
+
+@inline
+priv fn StrideArena.clear_slot<K, V>(mut a: StrideArena<K, V>, nid: u32, oct: u64) {
+    let ns = a.nodes.view_of_mut()
+    if nid == ROOT_ID {
+        a.root_children.set(oct, SLOT_EMPTY)
+        ns[0].clear_root_child(oct)
+    } else {
+        ns[nid.to_u64()].clear_child(mut a.slab, oct)
+    }
+}
+
+@inline
+priv fn StrideArena.insert_prefix<K, V>(mut a: StrideArena<K, V>, nid: u32, bit_idx: u64, vid: u32) {
+    let ns = a.nodes.view_of_mut()
+    ns[nid.to_u64()].insert_prefix(mut a.slab, bit_idx, vid)
+}
+
+@inline
+priv fn StrideArena.remove_prefix<K, V>(mut a: StrideArena<K, V>, nid: u32, bit_idx: u64) -> u32 {
+    let ns = a.nodes.view_of_mut()
+    ns[nid.to_u64()].remove_prefix(mut a.slab, bit_idx)
+}
+
+@inline
+priv fn StrideArena.replace_prefix<K, V>(
+    mut a: StrideArena<K, V>, nid: u32, bit_idx: u64, move val: V,
+) -> Option<V> {
+    let old_vid = a.nodes[nid.to_u64()].prefixes.get(a.slab.data.view_of(), bit_idx)
+    if old_vid != NO_ID { return .Some(a.replace_val(old_vid, move val)) }
+    let vid = a.alloc_val(ValOwner.prefix(nid, bit_idx), move val)
+    a.insert_prefix(nid, bit_idx, vid)
+    .None
+}
+
+@inline
+priv fn StrideArena.insert_leaf<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, nid: u32, oct: u64, key: K, prefix_len: u8, move val: V,
+) {
+    let vid = a.alloc_val(ValOwner.leaf(0), move val)
+    a.promote_to_leaf(nid, oct, key, prefix_len, vid)
+}
+
+@inline
+priv fn StrideArena.promote_to_leaf<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, parent_id: u32, parent_oct: u64, addr: K, prefix_len: u8, vid: u32,
+) {
+    let lid = a.alloc_leaf(Leaf.new(addr, prefix_len, vid))
+    a.val_owners.set(vid.to_u64(), ValOwner.leaf(lid))
+    a.set_slot(parent_id, parent_oct, Slot.leaf(lid))
+}
+
+@overflow(wrap)
+priv fn StrideArena.place_leaf<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, nid: u32, depth: u64, lid: u32,
+) {
+    let lf = a.leaves.get(lid.to_u64())
+    let plen = lf.prefix_len.to_u64()
+    let stride_bits = depth << 3
+    let oct = lf.addr.octet(depth)
+    let vid = lf.val_id
+    if plen < stride_bits + 8 {
+        let bit_idx = prefix_bit(plen - stride_bits, oct)
+        a.insert_prefix(nid, bit_idx, vid)
+        a.val_owners.set(vid.to_u64(), ValOwner.prefix(nid, bit_idx))
+        a.free_leaf(lid)
+    } else if plen == stride_bits + 8 {
+        a.set_slot(nid, oct, Slot.fringe(vid))
+        a.val_owners.set(vid.to_u64(), ValOwner.fringe(nid, oct))
+        a.free_leaf(lid)
+    } else {
+        a.set_slot(nid, oct, Slot.leaf(lid))
+    }
+}
+
+/// Splits a skipped edge above `nid` if `(key, plen)` stops short of or diverges before `nid`'s
+/// depth. Returns the new intermediate node ID, or `nid` unchanged when `key` matches the skip.
+@overflow(wrap)
+priv fn StrideArena.split_skip<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, parent_nid: u32, parent_oct: u64, nid: u32, key: K, plen: u64,
+) -> u32 {
+    let ni = nid.to_u64()
+    let depth = a.nodes[ni].depth()
+    let sid = a.nodes[ni].skip_id()
+    let sk = a.skips.get(sid.to_u64()).clone()
+    let diff = key.first_diff_byte(sk)
+    if plen >= (depth << 3) && diff >= depth { return nid }
+    let parent_depth = a.nodes[parent_nid.to_u64()].depth()
+    let split_d = std.num.min(diff, plen >> 3)
+    if depth == split_d + 1 {
+        let ns = a.nodes.view_of_mut()
+        ns[ni].set_skip_id(NO_SKIP)
+        a.free_skip(sid)
+    }
+    let split_nid = a.alloc_node(split_d, parent_depth, sk)
+    a.set_slot(split_nid, sk.octet(split_d), Slot.node(nid))
+    a.set_slot(parent_nid, parent_oct, Slot.node(split_nid))
+    split_nid
+}
+
+@overflow(wrap)
+priv fn StrideArena.replace<K: IpKey + std.Copy + std.Eq, V>(
+    mut a: StrideArena<K, V>, key: K, prefix_len: u8, move val: V,
+) -> Option<V> {
+    a.ensure_root()
+    let plen = prefix_len.to_u64()
+    let parent_nid = NO_ID
+    let parent_oct = 0u64
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { a.nodes[ni].depth() } else { cur_depth }
+        if IpKey.compress_skips<K>() && a.nodes[ni].skip_id() != NO_SKIP {
+            let next = a.split_skip(parent_nid, parent_oct, nid, key, plen)
+            if next != nid {
+                nid = next
+                continue
+            }
+        }
+
+        let stride_bits = depth << 3
+        let end_bits = stride_bits + 8
+        let oct = key.octet(depth)
+        if plen < end_bits {
+            return a.replace_prefix(nid, prefix_bit(plen - stride_bits, oct), move val)
+        }
+
+        let is_fringe = plen == end_bits
+        let next_nid = match a.slot(nid, oct).decode() {
+            .Empty => {
+                if is_fringe {
+                    let vid = a.alloc_val(ValOwner.fringe(nid, oct), move val)
+                    a.set_slot(nid, oct, Slot.fringe(vid))
+                } else {
+                    a.insert_leaf(nid, oct, key, prefix_len, move val)
+                }
+                return .None
+            },
+            .Fringe(vid) => {
+                if is_fringe { return .Some(a.replace_val(vid, move val)) }
+                let child = a.alloc_node(depth + 1, depth, key)
+                a.set_slot(nid, oct, Slot.node(child))
+                a.insert_prefix(child, STRIDE_ROOT_BIT, vid)
+                a.val_owners.set(vid.to_u64(), ValOwner.prefix(child, STRIDE_ROOT_BIT))
+                child
+            },
+            .Leaf(lid) => {
+                let lf = a.leaves.get(lid.to_u64())
+                if !is_fringe && lf.is_exact(key, prefix_len) {
+                    let old_vid = lf.val_id
+                    return .Some(a.replace_val(old_vid, move val))
+                }
+                let target_d = if !is_fringe && IpKey.compress_skips<K>() {
+                    let min_bytes = std.num.min(plen, lf.prefix_len.to_u64()) >> 3
+                    std.num.min(key.first_diff_byte(lf.addr), min_bytes)
+                } else {
+                    depth + 1
+                }
+                let child = a.alloc_node(target_d, depth, key)
+                a.set_slot(nid, oct, Slot.node(child))
+                a.place_leaf(child, target_d, lid)
+                if is_fringe {
+                    let vid = a.alloc_val(ValOwner.prefix(child, STRIDE_ROOT_BIT), move val)
+                    a.insert_prefix(child, STRIDE_ROOT_BIT, vid)
+                    return .None
+                }
+                child
+            },
+            .Node(cid) => cid,
+        }
+        parent_nid = nid
+        parent_oct = oct
+        nid = next_nid
+        cur_depth = depth + 1
+    }
+}
+
+/// Collapses `cur_id` into `(parent_id, parent_oct)` when empty or holding a single collapsible
+/// entry (a lone root prefix, leaf, fringe, or skipped grandchild; a lone non-root sub-stride
+/// prefix stays in its node). Returns `true` if `cur_id` was freed so the caller continues pruning.
+@overflow(wrap)
+priv fn StrideArena.collapse_node<K: IpKey + std.Copy, V>(
+    mut a: StrideArena<K, V>, parent_id: u32, parent_oct: u64, cur_id: u32, key: K,
+) -> bool {
+    let ci = cur_id.to_u64()
+    let pcnt = a.nodes[ci].pfx_len.to_u64()
+    let ccnt = a.nodes[ci].child_len.to_u64()
+    if pcnt == 0 && ccnt == 0 {
+        a.free_node(cur_id)
+        a.clear_slot(parent_id, parent_oct)
+        return true
+    }
+
+    let c_depth = a.nodes[ci].depth()
+    if pcnt == 1 && ccnt == 0 {
+        let vid = a.nodes[ci].root_prefix(a.slab.data.view_of())
+        if vid == NO_ID { return false }
+        let p_depth = a.nodes[parent_id.to_u64()].depth()
+        a.free_node(cur_id)
+        if !IpKey.compress_skips<K>() || c_depth == p_depth + 1 {
+            a.set_slot(parent_id, parent_oct, Slot.fringe(vid))
+            a.val_owners.set(vid.to_u64(), ValOwner.fringe(parent_id, parent_oct))
+        } else {
+            let plen = (c_depth << 3).to_u8()
+            a.promote_to_leaf(parent_id, parent_oct, truncate_key(key, plen), plen, vid)
+        }
+        return true
+    }
+
+    if pcnt != 0 || ccnt != 1 { return false }
+    let only = Slot.from_raw(a.slab.data.get(a.nodes[ci].children.off.to_u64()))
+    match only.decode() {
+        .Leaf(_) => {
+            a.free_node(cur_id)
+            a.set_slot(parent_id, parent_oct, only)
+            true
+        },
+        .Fringe(vid) => {
+            let only_oct = a.nodes[ci].children.first_set()
+            let addr = truncate_key(key, (c_depth << 3).to_u8()).with_octet(c_depth, only_oct)
+            let plen = ((c_depth + 1) << 3).to_u8()
+            a.free_node(cur_id)
+            a.promote_to_leaf(parent_id, parent_oct, addr, plen, vid)
+            true
+        },
+        .Node(gc_id) => {
+            if !IpKey.compress_skips<K>() { return false }
+            // Promoting a grandchild makes its edge skip at least `c_depth`, so give it a skip entry
+            // if it previously sat directly below `cur_id`.
+            let gci = gc_id.to_u64()
+            if a.nodes[gci].skip_id() == NO_SKIP {
+                let only_oct = a.nodes[ci].children.first_set()
+                let pfx = truncate_key(key, (c_depth << 3).to_u8()).with_octet(c_depth, only_oct)
+                let cur_sid = a.nodes[ci].skip_id()
+                if cur_sid != NO_SKIP {
+                    let ns = a.nodes.view_of_mut()
+                    ns[ci].set_skip_id(NO_SKIP)
+                    a.free_skip(cur_sid)
+                }
+                let sid = a.alloc_skip(move pfx)
+                let ns = a.nodes.view_of_mut()
+                ns[gci].set_skip_id(sid)
+            }
+            a.free_node(cur_id)
+            a.set_slot(parent_id, parent_oct, only)
+            true
+        },
+        .Empty => false,
+    }
+}
+
+@overflow(wrap)
+priv fn StrideArena.remove<K: IpKey + std.Copy + std.Eq, V>(
+    mut a: StrideArena<K, V>, key: K, prefix_len: u8,
+) -> Option<V> {
+    if a.nodes.len() == 0 { return .None }
+    let plen = prefix_len.to_u64()
+    let path_nodes: [u32; 17] = [0; 17]
+    let path_octs: [u8; 17] = [0; 17]
+    let path_len = 0u64
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+    let removed_vid = NO_ID
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { a.nodes[ni].depth() } else { cur_depth }
+        if IpKey.compress_skips<K>() {
+            let sid = a.nodes[ni].skip_id()
+            if sid != NO_SKIP && (plen < (depth << 3) || !skip_matches(a.skips.view_of(), sid, key, depth)) {
+                return .None
+            }
+        }
+
+        let stride_bits = depth << 3
+        let end_bits = stride_bits + 8
+        let oct = key.octet(depth)
+        path_nodes[path_len] = nid
+        path_octs[path_len] = oct.to_u8()
+
+        if plen < end_bits {
+            let bit_idx = prefix_bit(plen - stride_bits, oct)
+            if !a.nodes[ni].prefixes.has(bit_idx) { return .None }
+            removed_vid = a.remove_prefix(nid, bit_idx)
+            break
+        }
+
+        match a.slot(nid, oct).decode() {
+            .Empty => return .None,
+            .Fringe(vid) => {
+                if plen != end_bits { return .None }
+                a.clear_slot(nid, oct)
+                removed_vid = vid
+                break
+            },
+            .Leaf(lid) => {
+                if plen == end_bits { return .None }
+                let lf = a.leaves.get(lid.to_u64())
+                if !lf.is_exact(key, prefix_len) { return .None }
+                removed_vid = lf.val_id
+                a.free_leaf(lid)
+                a.clear_slot(nid, oct)
+                break
+            },
+            .Node(cid) => {
+                if plen == end_bits {
+                    let ci = cid.to_u64()
+                    if IpKey.compress_skips<K>() && a.nodes[ci].depth() != depth + 1 { return .None }
+                    if !a.nodes[ci].prefixes.has(STRIDE_ROOT_BIT) { return .None }
+                    removed_vid = a.remove_prefix(cid, STRIDE_ROOT_BIT)
+                    path_len += 1
+                    path_nodes[path_len] = cid
+                    break
+                }
+                path_len += 1
+                nid = cid
+                cur_depth = depth + 1
+            },
+        }
+    }
+
+    let removed = a.remove_val(removed_vid)
+    let idx = path_len
+    while idx > 0 {
+        let parent_id = path_nodes[idx - 1]
+        let parent_oct = path_octs[idx - 1].to_u64()
+        if !a.collapse_node(parent_id, parent_oct, path_nodes[idx], key) { break }
+        idx -= 1
+    }
+    .Some(move removed)
+}
+
+@inline
+@overflow(wrap)
+priv fn StrideArena.exact<K: IpKey + std.Copy + std.Eq, V>(
+    a: StrideArena<K, V>, key: K, prefix_len: u8,
+) -> u32 {
+    if a.nodes.len() == 0 { return NO_ID }
+    let plen = prefix_len.to_u64()
+    let nodes = a.nodes.view_of()
+    let slab = a.slab.data.view_of()
+    let leaves = a.leaves.view_of()
+    let rch = a.root_children.view_of()
+    let skips = a.skips.view_of()
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { nodes[ni].depth() } else { cur_depth }
+        if IpKey.compress_skips<K>() {
+            let sid = nodes[ni].skip_id()
+            if sid != NO_SKIP && (plen < (depth << 3) || !skip_matches(skips, sid, key, depth)) {
+                return NO_ID
+            }
+        }
+
+        let stride_bits = depth << 3
+        let end_bits = stride_bits + 8
+        let oct = key.octet(depth)
+        if plen < end_bits {
+            return nodes[ni].prefixes.get(slab, prefix_bit(plen - stride_bits, oct))
+        }
+
+        let slot = slot_at(nodes, rch, slab, nid, oct)
+        if slot.as_node() is .Some(cid) {
+            if plen == end_bits {
+                let ci = cid.to_u64()
+                if IpKey.compress_skips<K>() && nodes[ci].depth() != depth + 1 { return NO_ID }
+                return nodes[ci].root_prefix(slab)
+            }
+            nid = cid
+            cur_depth = depth + 1
+            continue
+        }
+        return match slot.decode() {
+            .Fringe(vid) => if plen == end_bits { vid } else { NO_ID },
+            .Leaf(lid) => {
+                let lf = leaves[lid.to_u64()]
+                if plen > end_bits && lf.is_exact(key, prefix_len) { lf.val_id } else { NO_ID }
+            },
+            .Node(_) | .Empty => NO_ID,
+        }
+    }
+}
+
+/// Core longest-prefix match returning `(matched_prefix_len, val_id)` (`NO_ID` on miss).
+@inline
+@overflow(wrap)
+priv fn StrideArena.lpm<K: IpKey + std.Copy + std.Eq, V>(
+    a: StrideArena<K, V>, key: K,
+) -> (u8, u32) {
+    if a.nodes.len() == 0 { return (0, NO_ID) }
+    let nodes = a.nodes.view_of()
+    let slab = a.slab.data.view_of()
+    let leaves = a.leaves.view_of()
+    let rch = a.root_children.view_of()
+    let skips = a.skips.view_of()
+
+    let best_nid = NO_ID
+    let best_bit = 0u64
+    let best_depth = 0u64
+
+    let b0 = key.octet(0)
+    if nodes[0].pfx_len != 0 {
+        let hit0 = nodes[0].lpm_bit(b0)
+        if hit0 != 0 {
+            best_nid = ROOT_ID
+            best_bit = hit0
+        }
+    }
+    let slot = Slot.from_raw(rch[b0])
+    let exp_d = 1u64
+
+    while slot.as_node() is .Some(nid) {
+        // Compute the expected-depth octet in parallel with the `nodes[ni]` cache fetch.
+        let oct = key.octet(exp_d)
+        let ni = nid.to_u64()
+        let d = exp_d
+        if IpKey.compress_skips<K>() {
+            let nd = nodes[ni].depth()
+            if nd != exp_d {
+                if !skip_matches(skips, nodes[ni].skip_id(), key, nd) { break }
+                d = nd
+                oct = key.octet(d)
+            }
+        }
+        if nodes[ni].pfx_len != 0 {
+            let hit = nodes[ni].lpm_bit(oct)
+            if hit != 0 {
+                best_nid = nid
+                best_bit = hit
+                best_depth = d
+            }
+        }
+        slot = nodes[ni].child(slab, oct)
+        exp_d = d + 1
+    }
+
+    match slot.decode() {
+        .Fringe(vid) => return ((exp_d << 3).to_u8(), vid),
+        .Leaf(lid) => {
+            let lf = leaves[lid.to_u64()]
+            if lf.matches(key) { return (lf.prefix_len, lf.val_id) }
+        },
+        .Node(_) | .Empty => (),
+    }
+
+    if best_nid == NO_ID { return (0, NO_ID) }
+    let sub_len = 63 - best_bit.leading_zeros()
+    let total_len = ((best_depth << 3) + sub_len).to_u8()
+    (total_len, slab[nodes[best_nid.to_u64()].prefixes.slot_index(best_bit)])
+}
+
+@overflow(wrap)
+priv fn StrideArena.overlaps<K: IpKey + std.Copy + std.Eq, V>(
+    a: StrideArena<K, V>, key: K, prefix_len: u8,
+) -> bool {
+    if a.nodes.len() == 0 { return false }
+    let plen = prefix_len.to_u64()
+    if plen == 0 { return a.values.len() > 0 }
+    let nodes = a.nodes.view_of()
+    let slab = a.slab.data.view_of()
+    let leaves = a.leaves.view_of()
+    let rch = a.root_children.view_of()
+    let skips = a.skips.view_of()
+
+    let target_depth = plen >> 3
+    let rem_bits = plen & 7
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { nodes[ni].depth() } else { cur_depth }
+        if IpKey.compress_skips<K>() {
+            let sid = nodes[ni].skip_id()
+            if depth > target_depth {
+                if sid == NO_SKIP { return true }
+                return truncate_key(skips[sid.to_u64()], prefix_len) == key
+            }
+            if !skip_matches(skips, sid, key, depth) { return false }
+        }
+
+        let oct = key.octet(depth)
+        // `key` is canonical (host bits zero), so any stored prefix covering `key` at
+        // `depth <= target_depth` is either a supernet of `net` or a subnet containing its start.
+        if nodes[ni].pfx_len != 0 && nodes[ni].lpm_bit(oct) != 0 { return true }
+        if depth == target_depth {
+            return nodes[ni].has_any_under(rem_bits, oct >> (8 - rem_bits))
+        }
+
+        match slot_at(nodes, rch, slab, nid, oct).decode() {
+            .Empty => return false,
+            .Fringe(_) => return true,
+            .Leaf(lid) => return leaves[lid.to_u64()].overlaps(key, prefix_len),
+            .Node(cid) => {
+                nid = cid
+                cur_depth = depth + 1
+            },
+        }
+    }
+}
+
+/// Visits every stored route covering `key` with length `<= max_len`, shortest to longest.
+@overflow(wrap)
+priv fn StrideArena.for_each_matching<K: IpKey + ToNet<N> + std.Copy + std.Eq, N, V>(
+    a: StrideArena<K, V>, key: K, max_len: u8, f: (N, V) -> () fails E,
+) fails E {
+    if a.nodes.len() == 0 { return }
+    let max_bits = max_len.to_u64()
+    let nodes = a.nodes.view_of()
+    let slab = a.slab.data.view_of()
+    let leaves = a.leaves.view_of()
+    let rch = a.root_children.view_of()
+    let skips = a.skips.view_of()
+    let vals = a.values.view_of()
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { nodes[ni].depth() } else { cur_depth }
+        let stride_bits = depth << 3
+        if stride_bits > max_bits { return }
+        if IpKey.compress_skips<K>() && !skip_matches(skips, nodes[ni].skip_id(), key, depth) { return }
+
+        let oct = key.octet(depth)
+        if nodes[ni].pfx_len != 0 {
+            let limit = std.num.min(8, max_bits - stride_bits + 1)
+            for sub in 0..limit {
+                let vid = nodes[ni].prefixes.get(slab, prefix_bit(sub, oct))
+                if vid != NO_ID {
+                    let plen = (stride_bits + sub).to_u8()
+                    f(truncate_key(key, plen).to_net(plen), vals[vid.to_u64()])?
+                }
+            }
+        }
+
+        let end_bits = stride_bits + 8
+        if end_bits > max_bits { return }
+        match slot_at(nodes, rch, slab, nid, oct).decode() {
+            .Empty => return,
+            .Fringe(vid) => {
+                let plen = end_bits.to_u8()
+                f(truncate_key(key, plen).to_net(plen), vals[vid.to_u64()])?
+                return
+            },
+            .Leaf(lid) => {
+                let lf = leaves[lid.to_u64()]
+                if lf.prefix_len <= max_len && lf.matches(key) {
+                    f(lf.addr.to_net(lf.prefix_len), vals[lf.val_id.to_u64()])?
+                }
+                return
+            },
+            .Node(cid) => {
+                nid = cid
+                cur_depth = depth + 1
+            },
+        }
+    }
+}
+
+/// Pre-order binary walk of one stride's `(sub_len, prefix_val)` subtree, yielding routes in
+/// canonical ascending `(addr, prefix_len)` order.
+@overflow(wrap)
+priv fn StrideArena.walk_octet<K: IpKey + ToNet<N> + std.Copy, N, V>(
+    a: StrideArena<K, V>,
+    nid: u32,
+    depth: u64,
+    base: K,
+    sub_len: u64,
+    prefix_val: u64,
+    f: (N, V) -> () fails E,
+) fails E {
+    let ni = nid.to_u64()
+    if sub_len == 8 {
+        let slot = a.slot(nid, prefix_val)
+        if slot.is_empty() { return }
+        let next_base = base.with_octet(depth, prefix_val)
+        match slot.decode() {
+            .Empty => (),
+            .Fringe(vid) => {
+                let plen = ((depth + 1) << 3).to_u8()
+                f(next_base.to_net(plen), a.values[vid.to_u64()])?
+            },
+            .Leaf(lid) => {
+                let lf = a.leaves.get(lid.to_u64())
+                f(lf.addr.to_net(lf.prefix_len), a.values[lf.val_id.to_u64()])?
+            },
+            .Node(cid) => {
+                let next_d = depth + 1
+                let child_base = next_base
+                if IpKey.compress_skips<K>() {
+                    let ci = cid.to_u64()
+                    next_d = a.nodes[ci].depth()
+                    let sid = a.nodes[ci].skip_id()
+                    if sid != NO_SKIP { child_base = a.skips.get(sid.to_u64()).clone() }
+                }
+                a.walk_octet(cid, next_d, child_base, 0, 0, f)?
+            },
+        }
+        return
+    }
+
+    if !a.nodes[ni].has_any_under(sub_len, prefix_val) { return }
+    let vid = a.nodes[ni].prefixes.get(a.slab.data.view_of(), (1u64 << sub_len) + prefix_val)
+    if vid != NO_ID {
+        let addr = base.with_octet(depth, prefix_val << (8 - sub_len))
+        let plen = ((depth << 3) + sub_len).to_u8()
+        f(addr.to_net(plen), a.values[vid.to_u64()])?
+    }
+    let next_sub = sub_len + 1
+    let left = prefix_val << 1
+    a.walk_octet(nid, depth, base, next_sub, left, f)?
+    a.walk_octet(nid, depth, base, next_sub, left | 1, f)?
+}
+
+priv fn StrideArena.for_each<K: IpKey + ToNet<N> + std.Copy, N, V>(
+    a: StrideArena<K, V>, f: (N, V) -> () fails E,
+) fails E {
+    if a.nodes.len() == 0 { return }
+    let zero: K = IpKey.zero()
+    a.walk_octet(ROOT_ID, 0, zero, 0, 0, f)?
+}
+
+@overflow(wrap)
+priv fn StrideArena.for_each_subnet<K: IpKey + ToNet<N> + std.Copy + std.Eq, N, V>(
+    a: StrideArena<K, V>, key: K, prefix_len: u8, f: (N, V) -> () fails E,
+) fails E {
+    if a.nodes.len() == 0 { return }
+    let plen = prefix_len.to_u64()
+    let target_depth = plen >> 3
+    let rem_bits = plen & 7
+    let nid = ROOT_ID
+    let cur_depth = 0u64
+    let cur: K = IpKey.zero()
+
+    loop {
+        let ni = nid.to_u64()
+        let depth = if IpKey.compress_skips<K>() { a.nodes[ni].depth() } else { cur_depth }
+        if IpKey.compress_skips<K>() {
+            let sid = a.nodes[ni].skip_id()
+            if sid != NO_SKIP { cur = a.skips.get(sid.to_u64()).clone() }
+            if depth > target_depth {
+                if truncate_key(cur, prefix_len) == key {
+                    a.walk_octet(nid, depth, cur, 0, 0, f)?
+                }
+                return
+            }
+            if sid != NO_SKIP && !key.matches_prefix(cur, depth) { return }
+        }
+
+        let oct = key.octet(depth)
+        if depth == target_depth {
+            a.walk_octet(nid, depth, cur, rem_bits, oct >> (8 - rem_bits), f)?
+            return
+        }
+
+        let next_cur = cur.with_octet(depth, oct)
+        match a.slot(nid, oct).decode() {
+            .Empty => return,
+            .Fringe(vid) => {
+                let fplen = ((depth + 1) << 3).to_u8()
+                if fplen >= prefix_len { f(next_cur.to_net(fplen), a.values[vid.to_u64()])? }
+                return
+            },
+            .Leaf(lid) => {
+                let lf = a.leaves.get(lid.to_u64())
+                if lf.is_within(key, prefix_len) {
+                    f(lf.addr.to_net(lf.prefix_len), a.values[lf.val_id.to_u64()])?
+                }
+                return
+            },
+            .Node(cid) => {
+                cur = next_cur
+                nid = cid
+                cur_depth = depth + 1
+            },
+        }
+    }
+}
+
+// ===========================================================================
+// IPv4 Routing Table
+// ===========================================================================
+
+/// An 8-bit-stride compressed IPv4 CIDR routing table mapping [[trie.Ipv4Net]] prefixes to `V`.
+///
+/// Exact lookup, longest-prefix match (`longest_prefix`, `longest_prefix_view`), and supernet
+/// scans perform zero heap allocations and touch at most 4 stride levels (3 for typical `/24`
+/// BGP prefixes). No `Clone`, `Default`, or `Storable` bound is required on `V`.
+pub struct Ipv4Table<V> {
+    priv arena: StrideArena<V4Key, V>,
+}
+
+/// Creates an empty `Ipv4Table`. Allocates nothing until the first insert.
+@inline
+pub fn Ipv4Table.new<V>() -> Ipv4Table<V> {
+    Ipv4Table<V> { arena: StrideArena.new() }
+}
+
+/// Number of CIDR routes stored in `t`.
+@inline
+pub fn Ipv4Table.len<V>(t: Ipv4Table<V>) -> u64 { t.arena.values.len() }
+
+/// Returns `true` when `t` holds zero routes.
+@inline
+pub fn Ipv4Table.is_empty<V>(t: Ipv4Table<V>) -> bool { t.arena.values.len() == 0 }
+
+/// Removes all routes while retaining backing capacity.
+@inline
+pub fn Ipv4Table.clear<V>(mut t: Ipv4Table<V>) { t.arena.clear() }
+
+/// Inserts `(net, val)` into `t`, returning the previous value if `net` was already present.
+@inline
+pub fn Ipv4Table.replace<V>(mut t: Ipv4Table<V>, net: Ipv4Net, move val: V) -> Option<V> {
+    t.arena.replace(V4Key.from_addr(net.addr()), net.prefix_len(), move val)
+}
+
+/// Inserts `(net, val)` into `t`, overwriting any existing route for `net`.
+@inline
+pub fn Ipv4Table.insert<V>(mut t: Ipv4Table<V>, net: Ipv4Net, move val: V) {
+    let _ = t.replace(net, move val)
+}
+
+/// Borrows the value stored for the exact prefix `net`, or `.None` if absent. Zero allocations.
+@inline
+pub fn Ipv4Table.get_view<V>(t: Ipv4Table<V>, net: Ipv4Net) -> Option<view V> {
+    let vid = t.arena.exact(V4Key.from_addr(net.addr()), net.prefix_len())
+    if vid == NO_ID { .None } else { .Some(t.arena.values[vid.to_u64()]) }
+}
+
+/// Returns `true` if the exact prefix `net` is stored in `t`. Zero allocations.
+@inline
+pub fn Ipv4Table.contains<V>(t: Ipv4Table<V>, net: Ipv4Net) -> bool {
+    t.arena.exact(V4Key.from_addr(net.addr()), net.prefix_len()) != NO_ID
+}
+
+/// Finds the longest matching route for `ip`, returning `.Some((matched_net, value_view))`
+/// with zero heap allocations.
+@inline
+pub fn Ipv4Table.longest_prefix<V>(t: Ipv4Table<V>, ip: std.sys.Ipv4Addr) -> Option<(Ipv4Net, view V)> {
+    let (plen, vid) = t.arena.lpm(V4Key.from_addr(ip))
+    if vid == NO_ID { return .None }
+    let net = ipv4_net_canonical(ip.bits() & v4_mask_u32(plen), plen)
+    .Some((net, t.arena.values[vid.to_u64()]))
+}
+
+/// Finds the longest matching route's value for `ip` with zero heap allocations.
+@inline
+pub fn Ipv4Table.longest_prefix_view<V>(t: Ipv4Table<V>, ip: std.sys.Ipv4Addr) -> Option<view V> {
+    let (_plen, vid) = t.arena.lpm(V4Key.from_addr(ip))
+    if vid == NO_ID { .None } else { .Some(t.arena.values[vid.to_u64()]) }
+}
+
+/// Removes the exact prefix `net` from `t` and returns its value, collapsing empty nodes and
+/// nodes left with only a root prefix, leaf, or fringe (a lone non-root sub-stride prefix stays).
+@inline
+pub fn Ipv4Table.remove<V>(mut t: Ipv4Table<V>, net: Ipv4Net) -> Option<V> {
+    t.arena.remove(V4Key.from_addr(net.addr()), net.prefix_len())
+}
+
+/// Visits every stored route covering `ip` in shortest-to-longest prefix order (zero allocations).
+pub fn Ipv4Table.for_each_matching<V>(t: Ipv4Table<V>, ip: std.sys.Ipv4Addr, f: (Ipv4Net, V) -> () fails E) fails E {
+    t.arena.for_each_matching(V4Key.from_addr(ip), 32, f)?
+}
+
+/// Visits every stored supernet covering `net` (including `net` itself if present) in
+/// shortest-to-longest prefix order (zero allocations).
+pub fn Ipv4Table.for_each_supernet<V>(t: Ipv4Table<V>, net: Ipv4Net, f: (Ipv4Net, V) -> () fails E) fails E {
+    t.arena.for_each_matching(V4Key.from_addr(net.addr()), net.prefix_len(), f)?
+}
+
+/// Visits every route in `t` in canonical ascending `(addr, prefix_len)` order.
+pub fn Ipv4Table.for_each<V>(t: Ipv4Table<V>, f: (Ipv4Net, V) -> () fails E) fails E {
+    t.arena.for_each(f)?
+}
+
+/// Visits every stored subnet contained in `net` (including `net` itself if present) in canonical
+/// ascending `(addr, prefix_len)` order.
+pub fn Ipv4Table.for_each_subnet<V>(t: Ipv4Table<V>, net: Ipv4Net, f: (Ipv4Net, V) -> () fails E) fails E {
+    t.arena.for_each_subnet(V4Key.from_addr(net.addr()), net.prefix_len(), f)?
+}
+
+/// Returns `true` if any stored route in `t` overlaps `net` (either as a supernet or subnet).
+/// Runs in O(depth) with zero heap allocations.
+@inline
+pub fn Ipv4Table.overlaps<V>(t: Ipv4Table<V>, net: Ipv4Net) -> bool {
+    t.arena.overlaps(V4Key.from_addr(net.addr()), net.prefix_len())
+}
+
+impl<V> std.Default for Ipv4Table<V> {
+    fn default() -> Self { Ipv4Table.new<V>() }
+}
+
+// ===========================================================================
+// IPv6 Routing Table
+// ===========================================================================
+
+/// An 8-bit-stride path-compressed IPv6 CIDR routing table mapping [[trie.Ipv6Net]] prefixes to `V`.
+///
+/// Exact lookup, longest-prefix match (`longest_prefix`, `longest_prefix_view`), and supernet
+/// scans perform zero heap allocations. Multi-octet shared chains store their skipped prefix in
+/// a sparse `skips` table and jump straight to the first diverging byte, while non-skipping hops
+/// stay inside compact 88-byte stride nodes with zero skip-table reads. No `Clone`, `Default`, or
+/// `Storable` bound is required on `V`.
+pub struct Ipv6Table<V> {
+    priv arena: StrideArena<V6Key, V>,
+}
+
+/// Creates an empty `Ipv6Table`. Allocates nothing until the first insert.
+@inline
+pub fn Ipv6Table.new<V>() -> Ipv6Table<V> {
+    Ipv6Table<V> { arena: StrideArena.new() }
+}
+
+/// Number of CIDR routes stored in `t`.
+@inline
+pub fn Ipv6Table.len<V>(t: Ipv6Table<V>) -> u64 { t.arena.values.len() }
+
+/// Returns `true` when `t` holds zero routes.
+@inline
+pub fn Ipv6Table.is_empty<V>(t: Ipv6Table<V>) -> bool { t.arena.values.len() == 0 }
+
+/// Removes all routes while retaining backing capacity.
+@inline
+pub fn Ipv6Table.clear<V>(mut t: Ipv6Table<V>) { t.arena.clear() }
+
+/// Inserts `(net, val)` into `t`, returning the previous value if `net` was already present.
+@inline
+pub fn Ipv6Table.replace<V>(mut t: Ipv6Table<V>, net: Ipv6Net, move val: V) -> Option<V> {
+    t.arena.replace(V6Key.from_addr(net.addr()), net.prefix_len(), move val)
+}
+
+/// Inserts `(net, val)` into `t`, overwriting any existing route for `net`.
+@inline
+pub fn Ipv6Table.insert<V>(mut t: Ipv6Table<V>, net: Ipv6Net, move val: V) {
+    let _ = t.replace(net, move val)
+}
+
+/// Borrows the value stored for the exact prefix `net`, or `.None` if absent. Zero allocations.
+@inline
+pub fn Ipv6Table.get_view<V>(t: Ipv6Table<V>, net: Ipv6Net) -> Option<view V> {
+    let vid = t.arena.exact(V6Key.from_addr(net.addr()), net.prefix_len())
+    if vid == NO_ID { .None } else { .Some(t.arena.values[vid.to_u64()]) }
+}
+
+/// Returns `true` if the exact prefix `net` is stored in `t`. Zero allocations.
+@inline
+pub fn Ipv6Table.contains<V>(t: Ipv6Table<V>, net: Ipv6Net) -> bool {
+    t.arena.exact(V6Key.from_addr(net.addr()), net.prefix_len()) != NO_ID
+}
+
+/// Finds the longest matching route for `ip`, returning `.Some((matched_net, value_view))`
+/// with zero heap allocations.
+@inline
+pub fn Ipv6Table.longest_prefix<V>(t: Ipv6Table<V>, ip: std.sys.Ipv6Addr) -> Option<(Ipv6Net, view V)> {
+    let (plen, vid) = t.arena.lpm(V6Key.from_addr(ip))
+    if vid == NO_ID { return .None }
+    let (mhi, mlo) = v6_mask_u64s(plen)
+    let net = ipv6_net_canonical(ip.hi & mhi, ip.lo & mlo, plen)
+    .Some((net, t.arena.values[vid.to_u64()]))
+}
+
+/// Finds the longest matching route's value for `ip` with zero heap allocations.
+@inline
+pub fn Ipv6Table.longest_prefix_view<V>(t: Ipv6Table<V>, ip: std.sys.Ipv6Addr) -> Option<view V> {
+    let (_plen, vid) = t.arena.lpm(V6Key.from_addr(ip))
+    if vid == NO_ID { .None } else { .Some(t.arena.values[vid.to_u64()]) }
+}
+
+/// Removes the exact prefix `net` from `t` and returns its value, collapsing empty nodes and
+/// nodes left with only a root prefix or single child into compressed edges, leaves, and fringes
+/// (a lone non-root sub-stride prefix stays).
+@inline
+pub fn Ipv6Table.remove<V>(mut t: Ipv6Table<V>, net: Ipv6Net) -> Option<V> {
+    t.arena.remove(V6Key.from_addr(net.addr()), net.prefix_len())
+}
+
+/// Visits every stored route covering `ip` in shortest-to-longest prefix order (zero allocations).
+pub fn Ipv6Table.for_each_matching<V>(t: Ipv6Table<V>, ip: std.sys.Ipv6Addr, f: (Ipv6Net, V) -> () fails E) fails E {
+    t.arena.for_each_matching(V6Key.from_addr(ip), 128, f)?
+}
+
+/// Visits every stored supernet covering `net` (including `net` itself if present) in
+/// shortest-to-longest prefix order (zero allocations).
+pub fn Ipv6Table.for_each_supernet<V>(t: Ipv6Table<V>, net: Ipv6Net, f: (Ipv6Net, V) -> () fails E) fails E {
+    t.arena.for_each_matching(V6Key.from_addr(net.addr()), net.prefix_len(), f)?
+}
+
+/// Visits every route in `t` in canonical ascending `(addr, prefix_len)` order.
+pub fn Ipv6Table.for_each<V>(t: Ipv6Table<V>, f: (Ipv6Net, V) -> () fails E) fails E {
+    t.arena.for_each(f)?
+}
+
+/// Visits every stored subnet contained in `net` (including `net` itself if present) in canonical
+/// ascending `(addr, prefix_len)` order.
+pub fn Ipv6Table.for_each_subnet<V>(t: Ipv6Table<V>, net: Ipv6Net, f: (Ipv6Net, V) -> () fails E) fails E {
+    t.arena.for_each_subnet(V6Key.from_addr(net.addr()), net.prefix_len(), f)?
+}
+
+/// Returns `true` if any stored route in `t` overlaps `net`.
+/// Runs in O(depth) with zero heap allocations.
+@inline
+pub fn Ipv6Table.overlaps<V>(t: Ipv6Table<V>, net: Ipv6Net) -> bool {
+    t.arena.overlaps(V6Key.from_addr(net.addr()), net.prefix_len())
+}
+
+impl<V> std.Default for Ipv6Table<V> {
+    fn default() -> Self { Ipv6Table.new<V>() }
+}
+
+// ===========================================================================
+// Dual-stack IPv4 + IPv6 Routing Table
+// ===========================================================================
+
+/// A dual-stack IPv4/IPv6 CIDR routing table backed by independent [[trie.Ipv4Table]] and
+/// [[trie.Ipv6Table]] tries.
+pub struct IpTable<V> {
+    priv v4: Ipv4Table<V>,
+    priv v6: Ipv6Table<V>,
+}
+
+/// Creates an empty dual-stack `IpTable`.
+@inline
+pub fn IpTable.new<V>() -> IpTable<V> {
+    IpTable<V> { v4: Ipv4Table.new(), v6: Ipv6Table.new() }
+}
+
+/// Total number of IPv4 and IPv6 routes stored in `t`.
+@inline
+pub fn IpTable.len<V>(t: IpTable<V>) -> u64 { t.v4.len() + t.v6.len() }
+
+/// Number of IPv4 routes stored in `t`.
+@inline
+pub fn IpTable.len_v4<V>(t: IpTable<V>) -> u64 { t.v4.len() }
+
+/// Number of IPv6 routes stored in `t`.
+@inline
+pub fn IpTable.len_v6<V>(t: IpTable<V>) -> u64 { t.v6.len() }
+
+/// Returns `true` when `t` holds zero routes.
+@inline
+pub fn IpTable.is_empty<V>(t: IpTable<V>) -> bool { t.v4.is_empty() && t.v6.is_empty() }
+
+/// Removes all IPv4 and IPv6 routes while retaining backing capacity.
+@inline
+pub fn IpTable.clear<V>(mut t: IpTable<V>) {
+    t.v4.clear()
+    t.v6.clear()
+}
+
+/// Inserts `(net, val)` into `t`, returning any previous value for `net`.
+@inline
+pub fn IpTable.replace<V>(mut t: IpTable<V>, net: IpNet, move val: V) -> Option<V> {
+    match net {
+        .V4(n4) => t.v4.replace(n4, move val),
+        .V6(n6) => t.v6.replace(n6, move val),
+    }
+}
+
+/// Inserts `(net, val)` into `t`, overwriting any previous value for `net`.
+@inline
+pub fn IpTable.insert<V>(mut t: IpTable<V>, net: IpNet, move val: V) {
+    let _ = t.replace(net, move val)
+}
+
+/// Removes the exact prefix `net` from `t` and returns its value.
+@inline
+pub fn IpTable.remove<V>(mut t: IpTable<V>, net: IpNet) -> Option<V> {
+    match net {
+        .V4(n4) => t.v4.remove(n4),
+        .V6(n6) => t.v6.remove(n6),
+    }
+}
+
+/// Borrows the value stored for exact prefix `net`.
+@inline
+pub fn IpTable.get_view<V>(t: IpTable<V>, net: IpNet) -> Option<view V> {
+    match net {
+        .V4(n4) => t.v4.get_view(n4),
+        .V6(n6) => t.v6.get_view(n6),
+    }
+}
+
+/// Returns `true` if exact prefix `net` is stored in `t`.
+@inline
+pub fn IpTable.contains<V>(t: IpTable<V>, net: IpNet) -> bool {
+    match net {
+        .V4(n4) => t.v4.contains(n4),
+        .V6(n6) => t.v6.contains(n6),
+    }
+}
+
+/// Finds the longest matching route for `ip` with zero heap allocations.
+@inline
+pub fn IpTable.longest_prefix<V>(t: IpTable<V>, ip: std.sys.IpAddr) -> Option<(IpNet, view V)> {
+    match ip {
+        .V4(a4) => {
+            let (n4, v) = t.v4.longest_prefix(a4)?
+            .Some((.V4(n4), v))
+        },
+        .V6(a6) => {
+            let (n6, v) = t.v6.longest_prefix(a6)?
+            .Some((.V6(n6), v))
+        },
+    }
+}
+
+/// Finds the longest matching route's value for `ip` with zero heap allocations.
+@inline
+pub fn IpTable.longest_prefix_view<V>(t: IpTable<V>, ip: std.sys.IpAddr) -> Option<view V> {
+    match ip {
+        .V4(a4) => t.v4.longest_prefix_view(a4),
+        .V6(a6) => t.v6.longest_prefix_view(a6),
+    }
+}
+
+/// Returns `true` if any route in `t` overlaps `net`.
+@inline
+pub fn IpTable.overlaps<V>(t: IpTable<V>, net: IpNet) -> bool {
+    match net {
+        .V4(n4) => t.v4.overlaps(n4),
+        .V6(n6) => t.v6.overlaps(n6),
+    }
+}
+
+/// Visits every IPv4 route followed by every IPv6 route in canonical ascending order.
+pub fn IpTable.for_each<V>(t: IpTable<V>, f: (IpNet, V) -> () fails E) fails E {
+    t.v4.for_each({ n4, v => f(.V4(n4), v)? })?
+    t.v6.for_each({ n6, v => f(.V6(n6), v)? })?
+}
+
+impl<V> std.Default for IpTable<V> {
+    fn default() -> Self { IpTable.new<V>() }
+}

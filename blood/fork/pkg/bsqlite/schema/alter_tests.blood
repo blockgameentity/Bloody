@@ -1,0 +1,483 @@
+namespace bsqlite
+
+test "ADD COLUMN keeps old records short, applies affinity and invalidates prepared projection" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,a INT); INSERT INTO t VALUES(4,2),(8,5)")?
+        let old = std.sys.Fs.read("/db")?
+        assert write_test_script("ALTER TABLE t ADD COLUMN z INT")? == ""
+        assert write_test_script("ALTER TABLE main.t ADD n INTEGER NOT NULL DEFAULT '07'")? == ""
+        let current = std.sys.Fs.read("/db")?
+        assert std.slice.eq(old.view_of()[512..old.len()], current.view_of()[512..current.len()])
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let st = db.prepare("SELECT * FROM t WHERE id=?1")?
+        let run = try {
+            st.bind(1, .Int(4))?
+            assert st.column_count() == 4
+            let _ = db.exec("BEGIN; UPDATE t SET a=a+1 WHERE id=8;SAVEPOINT a")?
+            assert statement_run(mut db, "ALTER TABLE t ADD b BLOB DEFAULT X'AB00' CHECK(b IS NOT NULL)")? == .Done
+            assert st.step(mut db)? == .Row
+            assert st.column_count() == 5 && test_integer(st, 3)? == 7
+            assert blob_is(st.column(4)?, [171, 0])
+            st.reset(mut db)?
+            let _ = db.exec("UPDATE t SET a=9;ROLLBACK TO a;RELEASE a;COMMIT")?
+            assert st.step(mut db)? == .Row
+            assert st.column_count() == 4 && test_integer(st, 1)? == 2
+            st.reset(mut db)?
+            st.bind(1, .Int(8))?
+            assert st.step(mut db)? == .Row && test_integer(st, 1)? == 6
+            assert test_integer(st, 3)? == 7
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "ADD COLUMN empty exceptions and existing row validation never commit partial edits" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT) STRICT;ALTER TABLE t ADD b TEXT NOT NULL;BEGIN;INSERT INTO t VALUES(2,'x')")?
+        let before = db.session.layout
+        for part in ["a INT", "c INT UNIQUE", "d INT PRIMARY KEY", "e INT NOT NULL", "f INT NOT NULL DEFAULT NULL",
+                     "g INT NOT NULL DEFAULT 'a'", "h INT DEFAULT 5 CHECK(h<a)", "i INT CHECK(unknown>0)", "j",
+                     "x TEXT DEFAULT x'abc'", "y INT DEFAULT (1+2)", "z INT DEFAULT -(1)", "z1 INT, z2 INT",
+                     "rowid INT", "[OID] INT", "_ROWID_ INT", "bad DEFERRABLE INT", "other TEXT DEFAULT CURRENT_TIME"] {
+            assert (try statement_run(mut db, "ALTER TABLE t ADD COLUMN $part")) is .Err
+        }
+        assert db.session.layout == before
+        let _ = db.exec("ALTER TABLE t ADD COLUMN f INT NOT NULL DEFAULT 7 CHECK(f>a);UPDATE t SET a=3;COMMIT")?
+        assert connection_int(mut db, "SELECT a+f FROM t")? == 10
+        assert (try db.exec("INSERT INTO t VALUES(10,'c',9)")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 1
+    }
+}
+
+test "3.55 ALTER CHECK and column nullability rebind rules and validate pending rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a,b); BEGIN;INSERT INTO t VALUES(1,NULL),(2,2);ALTER TABLE t ADD CHECK(a+b>0)")?
+        assert (try db.exec("ALTER TABLE t ADD CONSTRAINT c CHECK(a <> b)")) is .Err(.Constraint)
+        assert (try db.exec("ALTER TABLE t ALTER b SET NOT NULL")) is .Err(.Constraint)
+        let _ = db.exec("UPDATE t SET b=a+1")?
+        let ddl = db.prepare("ALTER TABLE t ADD CONSTRAINT c CHECK(a <> b)")?
+        let run = try {
+            assert ddl.column_count() == 1
+            assert std.slice.eq(ddl.column_name(0)?, b"sqlite_fail('constraint c already exists', 1)")
+            assert ddl.step(mut db)? == .Done
+            ddl.reset(mut db)?
+            assert (try ddl.step(mut db)) is .Err(.Sql)
+            assert (try ddl.reset(mut db)) is .Err(.Sql)
+        }
+        checked_finish(move ddl, mut db)?
+        if run is .Err(e) { fail e }
+        let _ = db.exec("ALTER TABLE t ALTER b SET NOT NULL")?
+        for row in ["(1,NULL)", "(2,2)", "(-1,1)"] {
+            assert (try db.exec("INSERT INTO t VALUES$row")) is .Err(.Constraint)
+        }
+        assert (try db.exec("ALTER TABLE t DROP CONSTRAINT unknown")) is .Err
+        let _ = db.exec("ALTER TABLE t ALTER COLUMN b DROP NOT NULL;ALTER TABLE t DROP CONSTRAINT c;INSERT INTO t VALUES(1,NULL),(2,2);COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 4
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE sql='CREATE TABLE t(a,b, CHECK(a+b>0))'")? == 1
+    }
+}
+
+test "DROP COLUMN preserves rowids, implicit indexes and clustered composite primary order" {
+    provide { std.sys.MemFs } {
+        for tail in ["", " WITHOUT ROWID"] {
+            let _ = write_test_script("CREATE TABLE t(first TEXT,a INT,mid BLOB,b TEXT UNIQUE,last INT, PRIMARY KEY(b DESC,a))$tail; CREATE INDEX j ON t(a,b); INSERT INTO t VALUES('hi',1,NULL,'a',3),('bye',2,x'02','b',4)")?
+            if tail.len == 0 { let _ = write_test_script("UPDATE t SET rowid=rowid+100")? }
+            assert write_test_script("ALTER TABLE t ADD e INT DEFAULT 7;BEGIN; UPDATE t SET e=8 WHERE a=1; SAVEPOINT s;ALTER TABLE t DROP mid;SELECT * FROM t ORDER BY a;ROLLBACK TO s;SELECT last FROM t ORDER BY a;RELEASE s;COMMIT")? == "hi\t1\ta\t3\t8\nbye\t2\tb\t4\t7\n3\n4\n"
+            assert write_test_script("ALTER TABLE t DROP COLUMN first;ALTER TABLE t DROP last; ALTER TABLE t DROP mid;ALTER TABLE t DROP e;SELECT a,b FROM t INDEXED BY j ORDER BY a")? == "1\ta\n2\tb\n"
+            if tail.len == 0 { assert write_test_script("SELECT rowid FROM t ORDER BY a")? == "101\n102\n" }
+            assert (try write_test_script("INSERT INTO t VALUES(3,'b')")) is .Err(.Constraint)
+            assert write_test_script("INSERT INTO t VALUES(3,'c');DROP TABLE t")? == ""
+        }
+        assert write_test_script("CREATE TABLE t(x TEXT,k INTEGER PRIMARY KEY,y INT);INSERT INTO t VALUES('x',-72,4);ALTER TABLE t DROP x;SELECT rowid,k,y FROM t")? == "-72\t-72\t4\n"
+    }
+}
+
+test "DROP COLUMN checks the projected catalog for dependencies even without rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY,v INT,x,y,z,k UNIQUE, CHECK(z>0)); CREATE VIEW vw AS SELECT v FROM t; CREATE INDEX ix ON t(y);CREATE TABLE one(a)")?
+        let before = db.session.layout
+        for col in ["v", "y", "z", "id", "k", "missing"] {
+            assert (try statement_run(mut db, "ALTER TABLE t DROP COLUMN $col")) is .Err
+        }
+        assert (try statement_run(mut db, "ALTER TABLE one DROP a")) is .Err
+        assert db.session.layout == before
+        let _ = db.exec("ALTER TABLE t DROP x;INSERT INTO t VALUES(4,9,1,2,3)")?
+        assert connection_int(mut db, "SELECT v FROM vw")? == 9
+        let _ = db.exec("DROP VIEW vw;ALTER TABLE t DROP v;UPDATE t SET z=4")?
+        assert connection_int(mut db, "SELECT z FROM t INDEXED BY ix WHERE y=1")? == 4
+    }
+}
+
+test "constraint source spans skip comments, literals and named siblings" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a,b int CONSTRAINT n NOT NULL ON CONFLICT ABORT  default 1, /*same*/ CONSTRAINT k CHECK(a!='k'))")?
+        let _ = write_test_script("ALTER TABLE t DROP CONSTRAINT n; ALTER TABLE t ADD [new] REAL DEFAULT 2.5;ALTER TABLE t ALTER b SET NOT NULL")?
+        assert write_test_script("SELECT sql FROM sqlite_schema")? == "CREATE TABLE t(a,b int default 1 NOT NULL, [new] REAL DEFAULT 2.5, /*same*/ CONSTRAINT k CHECK(a!='k'))\n"
+        assert write_test_script("ALTER TABLE t DROP CONSTRAINT K;ALTER TABLE t ALTER b DROP NOT NULL;SELECT sql FROM sqlite_schema")? == "CREATE TABLE t(a,b int default 1, [new] REAL DEFAULT 2.5)\n"
+    }
+}
+
+test "ALTER literal defaults distinguish bare names, strings, NULL and clock expressions" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a);INSERT INTO t VALUES(2);ALTER TABLE t ADD z TEXT DEFAULT word;ALTER TABLE t ADD q TEXT DEFAULT 'NULL';ALTER TABLE t ADD b INTEGER DEFAULT TRUE;INSERT INTO t(a) VALUES(3)")?
+        assert write_test_script("SELECT a,z,q,b FROM t ORDER BY a")? == "2\tword\tNULL\t1\n3\tword\tNULL\t1\n"
+        for bad in ["ADD z1 DEFERRABLE INT", "ADD rowid TEXT", "ADD x DEFAULT (word)", "ADD x DEFAULT CURRENT_DATE", "ADD x DEFAULT (1+2)", "ADD x DEFAULT (x'abc')"] {
+            assert (try write_test_script("ALTER TABLE t $bad")) is .Err
+        }
+    }
+}
+
+priv fn run_alter_direct(mut db: Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut db.session)?
+    prepare_names(mut db.session, sql)?
+    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+    let lines = catalog_lines(cat)?
+    let delta = plan_alter(cat, lines.view_of(), sql)?
+    delta.stamp = db.session.layout
+    execute_delta(mut db.session, move delta)?
+}
+
+test "DROP COLUMN validates trigger guards and bodies and RENAME fails closed with triggers" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db-trig-drop", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT, c INT, d INT); CREATE TABLE other(x INT); CREATE TABLE t_sel(a INT, b INT); CREATE TABLE log(x INT); CREATE TRIGGER tr_new AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END; CREATE TRIGGER tr_when AFTER DELETE ON t WHEN OLD.b > 0 BEGIN INSERT INTO log VALUES(1); END; CREATE TRIGGER tr_sel AFTER INSERT ON other BEGIN INSERT INTO log SELECT a FROM t_sel; END")?
+            // schema_edit still refuses DROP COLUMN when a trigger may reference the table.
+            assert (try db.exec("ALTER TABLE t DROP COLUMN c")) is .Err(.Unsupported)
+            let before = db.session.layout
+            let old = std.sys.Fs.read("/db-trig-drop")?
+            assert (try run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN a")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN b")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE t_sel DROP COLUMN a")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE t RENAME COLUMN a TO a2")) is .Err(.Unsupported)
+            assert (try run_alter_direct(mut db, "ALTER TABLE t RENAME TO t2")) is .Err(.Unsupported)
+            assert db.session.layout == before
+            let current = std.sys.Fs.read("/db-trig-drop")?
+            assert std.slice.eq(old.view_of(), current.view_of())
+            run_alter_direct(mut db, "ALTER TABLE t DROP COLUMN c")?
+            run_alter_direct(mut db, "ALTER TABLE t_sel DROP COLUMN b")?
+            let _ = db.exec("INSERT INTO t(a, b, d) VALUES(11, 22, 33); DELETE FROM t WHERE a = 11")?
+            assert connection_int(mut db, "SELECT sum(x) FROM log")? == 12
+        }
+        {
+            let db = Database.open_writer("/db-trig-clauses", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE u(a INT, b INT, c INT); CREATE TABLE s(x INT, y INT); CREATE TRIGGER tr_u AFTER INSERT ON s WHEN NEW.x > 0 BEGIN UPDATE u SET c = 1 WHERE a = NEW.x; END; CREATE TRIGGER tr_d AFTER INSERT ON s BEGIN DELETE FROM u WHERE b = NEW.x; END; CREATE TABLE r(a INT, b INT); CREATE TRIGGER tr_r AFTER INSERT ON r BEGIN SELECT RAISE(ABORT, 'bad') WHERE NEW.a > 0; END")?
+            assert (try run_alter_direct(mut db, "ALTER TABLE u DROP COLUMN a")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE u DROP COLUMN b")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE s DROP COLUMN x")) is .Err(.NotFound)
+            assert (try run_alter_direct(mut db, "ALTER TABLE r DROP COLUMN a")) is .Err(.NotFound)
+            run_alter_direct(mut db, "ALTER TABLE s DROP COLUMN y")?
+            run_alter_direct(mut db, "ALTER TABLE r DROP COLUMN b")?
+        }
+        {
+            let db = Database.open_writer("/db-trig-view", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE vt(a INT, b INT, c INT); CREATE TABLE vlog(x INT); CREATE VIEW vv AS SELECT a, b FROM vt; CREATE TRIGGER tr_v INSTEAD OF INSERT ON vv BEGIN INSERT INTO vlog VALUES(NEW.a); END")?
+            assert (try run_alter_direct(mut db, "ALTER TABLE vt DROP COLUMN a")) is .Err(.NotFound)
+            run_alter_direct(mut db, "ALTER TABLE vt DROP COLUMN c")?
+            let _ = db.exec("INSERT INTO vv(a, b) VALUES(42, 7)")?
+            assert connection_int(mut db, "SELECT x FROM vlog")? == 42
+        }
+        {
+            let db = Database.open_writer("/db-trig-broken", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(a INT, b INT); CREATE TABLE q(x INT); CREATE TRIGGER tr_bad AFTER INSERT ON q BEGIN INSERT INTO p VALUES(NEW.missing, 1); END")?
+            assert (try run_alter_direct(mut db, "ALTER TABLE p DROP COLUMN b")) is .Err(.NotFound)
+        }
+        {
+            let db = Database.open_writer("/db-trig-missing-tbl", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(a INT, b INT); CREATE TABLE q(x INT); CREATE TRIGGER tr_gone AFTER INSERT ON q BEGIN SELECT x FROM missing_tbl; END")?
+            assert (try run_alter_direct(mut db, "ALTER TABLE p DROP COLUMN b")) is .Err(.NotFound)
+        }
+    }
+}
+
+test "execute_delta rejects empty edits with non-Metadata rewrite" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-empty-delta", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT)")?
+        let stamp = db.session.layout
+        execute_delta(mut db.session, SchemaDelta { stamp, edits: [], rewrite: .Metadata })?
+        assert db.session.layout == stamp
+        assert (try execute_delta(mut db.session, SchemaDelta { stamp, edits: [], rewrite: .Validate(TableId { raw: 0 }) })) is .Err(.Corrupt)
+        assert db.session.layout == stamp
+        assert (try execute_delta(mut db.session, SchemaDelta { stamp, edits: [], rewrite: .Rebuild(TableId { raw: 0 }, []) })) is .Err(.Corrupt)
+        assert db.session.layout == stamp
+    }
+}
+
+test "DROP NOT NULL and SET NOT NULL remove all duplicate NOT NULL rules" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a INT NOT NULL NOT NULL NOT NULL);CREATE TABLE s(a INT NOT NULL NOT NULL, b INT NOT NULL);CREATE TABLE u(a INT NOT NULL   /* dup */ NOT NULL DEFAULT 7, b INT);CREATE TABLE v(a INT CONSTRAINT n1 NOT NULL ON CONFLICT ABORT DEFAULT 3 NOT NULL);CREATE TABLE w(a INT NOT NULL NOT NULL)")?
+        let _ = write_test_script("ALTER TABLE t ALTER COLUMN a DROP NOT NULL;ALTER TABLE s ALTER COLUMN a DROP NOT NULL;ALTER TABLE u ALTER COLUMN a DROP NOT NULL")?
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='t'")? == "CREATE TABLE t(a INT)\n"
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='s'")? == "CREATE TABLE s(a INT, b INT NOT NULL)\n"
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='u'")? == "CREATE TABLE u(a INT DEFAULT 7, b INT)\n"
+        let _ = write_test_script("INSERT INTO t VALUES(NULL);INSERT INTO s VALUES(NULL, 1);INSERT INTO u VALUES(NULL, 2)")?
+        assert (try write_test_script("INSERT INTO s VALUES(1, NULL)")) is .Err(.Constraint)
+        let _ = write_test_script("ALTER TABLE v ALTER COLUMN a SET NOT NULL;ALTER TABLE w ALTER COLUMN a SET NOT NULL ON CONFLICT ABORT")?
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='v'")? == "CREATE TABLE v(a INT DEFAULT 3 NOT NULL)\n"
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='w'")? == "CREATE TABLE w(a INT NOT NULL ON CONFLICT ABORT)\n"
+        assert (try write_test_script("INSERT INTO v VALUES(NULL)")) is .Err(.Constraint)
+        assert (try write_test_script("INSERT INTO w VALUES(NULL)")) is .Err(.Constraint)
+        let _ = write_test_script("ALTER TABLE v ALTER COLUMN a DROP NOT NULL;ALTER TABLE w ALTER COLUMN a DROP NOT NULL;INSERT INTO v VALUES(NULL);INSERT INTO w VALUES(NULL)")?
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='v'")? == "CREATE TABLE v(a INT DEFAULT 3)\n"
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE name='w'")? == "CREATE TABLE w(a INT)\n"
+    }
+}
+
+test "ALTER TABLE ADD COLUMN with expression defaults matches SQLite empty-table rules" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-alter-expr-dflt", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE empty_t(id INTEGER PRIMARY KEY); CREATE TABLE full_t(id INTEGER PRIMARY KEY); INSERT INTO full_t VALUES (1)")?
+
+        // Empty table accepts expression defaults (including NOT NULL and date/time).
+        let _ = db.exec("ALTER TABLE empty_t ADD COLUMN sum_v INTEGER DEFAULT (1 + 2)")?
+        let _ = db.exec("ALTER TABLE empty_t ADD COLUMN ts INTEGER NOT NULL DEFAULT (unixepoch())")?
+        let _ = db.exec("INSERT INTO empty_t(id) VALUES (1)")?
+        assert connection_int(mut db, "SELECT sum_v FROM empty_t WHERE id = 1")? == 3
+        assert connection_int(mut db, "SELECT ts FROM empty_t WHERE id = 1")? == 1797350400
+
+        // Non-empty table rejects non-constant expression defaults (matching SQLite),
+        // while still accepting parenthesized constant literals.
+        assert (try statement_run(mut db, "ALTER TABLE full_t ADD COLUMN a INT DEFAULT (1 + 2)")) is .Err(.Sql { .. })
+        assert (try statement_run(mut db, "ALTER TABLE full_t ADD COLUMN b INT DEFAULT (unixepoch())")) is .Err(.Sql { .. })
+        let _ = db.exec("ALTER TABLE full_t ADD COLUMN c INT DEFAULT (5)")?
+        let _ = db.exec("ALTER TABLE full_t ADD COLUMN d TEXT DEFAULT ('hi')")?
+        assert connection_int(mut db, "SELECT c FROM full_t WHERE id = 1")? == 5
+
+        // Disallowed or unsupported expression defaults are rejected even on an empty table.
+        let _ = db.exec("CREATE TABLE empty2(id INTEGER PRIMARY KEY)")?
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad1 INT DEFAULT (id + 1)")) is .Err(.Sql { .. })
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad2 INT DEFAULT ((SELECT 1))")) is .Err(.Sql { .. })
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad3 TEXT DEFAULT (foo.bar.baz)")) is .Err(.Sql { .. })
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad4 TEXT DEFAULT (uuid())")) is .Err(_)
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad5 TEXT DEFAULT (custom_udf(1))")) is .Err(.Unsupported)
+        assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad6 TEXT DEFAULT (uuid() + ) DEFAULT 'ok'")) is .Err(_)
+    }
+}
+
+test "ALTER TABLE accepts trailing line and block comments and rejects unclosed comments" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-alter-comment", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT); INSERT INTO t VALUES (1)")?
+        for stmt in [
+            "ALTER TABLE t ADD COLUMN b INT -- line",
+            "ALTER TABLE t ADD COLUMN c INT -- line\n",
+            "ALTER TABLE t ADD COLUMN d INT -- line\n;",
+            "ALTER TABLE t ADD COLUMN e INT; -- after semi",
+            "ALTER TABLE t ADD COLUMN f INT /* block */",
+            "ALTER TABLE t ADD COLUMN g INT /* a */ -- b",
+            "ALTER TABLE t ADD COLUMN h TEXT DEFAULT '--x' -- trailing",
+            "ALTER TABLE t ADD COLUMN i TEXT DEFAULT '/*x' /* trailing */",
+            "ALTER TABLE t ADD COLUMN j INT -- mid\n DEFAULT 2 -- end",
+            "ALTER TABLE t ADD CHECK(a > 0) -- check",
+            "ALTER TABLE t ADD CONSTRAINT ck CHECK(a < 9) -- named",
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL -- nn",
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL ON CONFLICT ABORT -- abort",
+            "ALTER TABLE t RENAME COLUMN b TO b2 -- rename col",
+            "ALTER TABLE t DROP COLUMN c -- drop col",
+            "ALTER TABLE t DROP CONSTRAINT ck -- drop ck",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL -- drop nn",
+            "ALTER TABLE t RENAME TO t2 -- rename tbl",
+        ] {
+            let _ = db.exec(stmt)?
+        }
+        assert statement_run(mut db, "ALTER TABLE t2 ADD COLUMN k INT -- prepared")? == .Done
+        let want = "CREATE TABLE \"t2\"(a INT, b2 INT, d INT, e INT, f INT, g INT, "
+        want.push("h TEXT DEFAULT '--x', i TEXT DEFAULT '/*x', j INT -- mid\n DEFAULT 2, ")
+        want.push("k INT, CHECK(a > 0))")
+        let st = db.prepare("SELECT sql FROM sqlite_schema WHERE name='t2'")?
+        let check = try {
+            assert st.step(mut db)? == .Row
+            assert text_is(st.column(0)?, want)
+        }
+        checked_finish(move st, mut db)?
+        if check is .Err(e) { fail e }
+        for bad in [
+            "ALTER TABLE t2 ADD COLUMN bad INT /* unclosed",
+            "ALTER TABLE t2 ADD COLUMN -- missing",
+            "ALTER TABLE t2 ALTER COLUMN a SET NOT NULL bogus",
+        ] {
+            assert (try db.exec(bad)) is .Err(.Sql)
+        }
+        assert (try run_alter_direct(mut db, "ALTER TABLE t2 ADD COLUMN bad INT /*")) is .Err(.Sql)
+        assert (try run_alter_direct(mut db, "ALTER TABLE t2 ADD CHECK(a > 0) /*")) is .Err(.Sql)
+    }
+}
+
+test "RENAME COLUMN and DROP COLUMN allow unrelated triggers and fail closed on reachable ones" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db-trig-unrelated", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT, c INT, d INT);")?
+            let _ = db.exec("CREATE TABLE o(a INT, z INT); CREATE TABLE log(msg TEXT);")?
+            let _ = db.exec("CREATE VIEW vt AS SELECT a FROM t;")?
+            // Trigger shares table name `t`, logs literal 't', mentions t in comments,
+            // and updates a same-named column `a` on unrelated table `o`.
+            let _ = db.exec("""
+                CREATE TRIGGER t AFTER INSERT ON o BEGIN
+                    INSERT /* t */ INTO log VALUES('t') -- t
+                    ;
+                    UPDATE o SET a = NEW.z WHERE z = NEW.z;
+                END;
+                """)?
+            let _ = db.exec("INSERT INTO t VALUES(10, 20, 30, 40);")?
+            let _ = db.exec("ALTER TABLE t RENAME COLUMN a TO a2;")?
+            let _ = db.exec("ALTER TABLE t DROP COLUMN b;")?
+            assert statement_run(mut db, "ALTER TABLE main.t RENAME c TO c2")? == .Done
+            assert statement_run(mut db, "ALTER TABLE t DROP d")? == .Done
+            assert (try db.exec("ALTER TABLE t RENAME TO t2")) is .Err(.Unsupported)
+            assert connection_int(mut db, "SELECT a2 + c2 FROM t")? == 40
+            assert connection_int(mut db, "SELECT a2 FROM vt")? == 10
+            let _ = db.exec("INSERT INTO o VALUES(0, 7);")?
+            assert connection_int(mut db, "SELECT a FROM o")? == 7
+            assert connection_int(mut db, "SELECT count(*) FROM log WHERE msg = 't'")? == 1
+        }
+        {
+            // Quoted column names matching TO and CONSTRAINT still route as column edits.
+            let db = Database.open_writer("/db-trig-kw-cols", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(\"to\" INT, \"constraint\" INT, keep INT);")?
+            let _ = db.exec("CREATE TABLE o(z INT);")?
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT 1; END;")?
+            let _ = db.exec("ALTER TABLE t RENAME \"to\" TO renamed;")?
+            let _ = db.exec("ALTER TABLE t DROP \"constraint\";")?
+            let _ = db.exec("INSERT INTO t VALUES(3, 4);")?
+            assert connection_int(mut db, "SELECT renamed + keep FROM t")? == 7
+        }
+        {
+            // Broken unrelated triggers still fail validation instead of silently passing.
+            let db = Database.open_writer("/db-trig-unrelated-broken", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT); CREATE TABLE o(z INT);")?
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT x FROM gone; END;")?
+            assert (try db.exec("ALTER TABLE t RENAME COLUMN a TO c")) is .Err(.NotFound)
+            assert (try db.exec("ALTER TABLE t DROP COLUMN b")) is .Err(.NotFound)
+        }
+        // Any trigger that may reach the target directly, quoted/case-folded, in WHEN,
+        // via subquery, transitively via views, or via external-content FTS5 fails closed.
+        let blocked = [
+            "CREATE TRIGGER tr AFTER UPDATE OF a ON t BEGIN SELECT 1; END;",
+            "CREATE TRIGGER tr AFTER INSERT ON o BEGIN INSERT INTO \"T\"(a) VALUES(1); END;",
+            "CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM [t]; END;",
+            "CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM `t`; END;",
+            """
+            CREATE TRIGGER tr AFTER INSERT ON o
+            WHEN EXISTS (SELECT 1 FROM t) BEGIN SELECT 1; END;
+            """,
+            """
+            CREATE TRIGGER tr AFTER INSERT ON o
+            BEGIN DELETE FROM o WHERE z IN (SELECT a FROM t); END;
+            """,
+            """
+            CREATE VIEW v2 AS SELECT * FROM v1;
+            CREATE VIEW v1 AS SELECT * FROM t;
+            CREATE TRIGGER tr INSTEAD OF INSERT ON v2 BEGIN SELECT 1; END;
+            """,
+            """
+            CREATE VIEW v1 AS SELECT a FROM t;
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM v1; END;
+            """,
+            """
+            CREATE VIEW vf AS SELECT a FROM ft;
+            CREATE VIRTUAL TABLE ft USING fts5(a, content='t');
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM vf; END;
+            """,
+            """
+            CREATE VIEW vi AS SELECT a FROM t;
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN DELETE FROM o WHERE z IN vi; END;
+            """,
+            "CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT RAISE(ABORT, 'no') FROM t; END;",
+            """
+            CREATE TRIGGER tr AFTER INSERT ON o
+            WHEN EXISTS (SELECT 1 FROM main.t) BEGIN SELECT 1; END;
+            """,
+            """
+            CREATE VIEW vc AS WITH c AS (SELECT a FROM t) SELECT a FROM c;
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM vc; END;
+            """,
+            """
+            CREATE VIEW vu AS SELECT z FROM o UNION ALL SELECT a FROM t;
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT z FROM vu; END;
+            """,
+            """
+            CREATE VIEW vd AS SELECT * FROM (SELECT a FROM t);
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN SELECT a FROM vd; END;
+            """,
+        ]
+        for i in 0..blocked.len() {
+            let db = Database.open_writer("/db-trig-blocked-$i", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a INT, b INT); CREATE TABLE o(z INT);")?
+            let _ = db.exec(blocked[i])?
+            assert (try db.exec("ALTER TABLE t RENAME COLUMN a TO c")) is .Err(.Unsupported)
+            assert (try db.exec("ALTER TABLE t DROP COLUMN b")) is .Err(.Unsupported)
+            let direct = try run_alter_direct(mut db, "ALTER TABLE t RENAME COLUMN a TO c")
+            assert direct is .Err(.Unsupported)
+        }
+    }
+}
+
+test "DROP COLUMN reports lookup and syntax errors before the trigger gate" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-trig-drop-order", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE o(status INT); CREATE TABLE t(a INT, b INT);")?
+        let _ = db.exec(
+            "CREATE TRIGGER tr_o AFTER INSERT ON o BEGIN UPDATE o SET status = 1; END;",
+        )?
+        let _ = db.exec(
+            "CREATE TRIGGER tr_ref AFTER INSERT ON o BEGIN SELECT 1 FROM missing_tbl; END;",
+        )?
+        let _ = db.exec("CREATE TRIGGER tr_t AFTER INSERT ON t BEGIN SELECT 1; END;")?
+        assert (try db.exec("ALTER TABLE status DROP COLUMN a")) is .Err(.NotFound)
+        assert (try db.exec("ALTER TABLE status RENAME COLUMN a TO b")) is .Err(.NotFound)
+        assert (try db.exec("ALTER TABLE missing_tbl DROP COLUMN a")) is .Err(.NotFound)
+        assert (try db.exec("ALTER TABLE t DROP COLUMN missing")) is .Err(.NotFound)
+        assert (try db.exec("ALTER TABLE t DROP COLUMN a EXTRA")) is .Err(.Sql)
+    }
+}
+
+test "RENAME and DROP COLUMN ignore trigger columns, aliases, and NEW matching table names" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-trig-non-rel-names", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE account(a INT, b INT, c INT);")?
+        let _ = db.exec("CREATE TABLE new(a INT, b INT);")?
+        let _ = db.exec("CREATE TABLE o(account INT); CREATE TABLE log(x INT);")?
+        let _ = db.exec("CREATE VIEW v AS SELECT account AS account FROM o AS account;")?
+        let _ = db.exec("CREATE VIEW vu AS SELECT account FROM o UNION ALL SELECT 1;")?
+        let _ = db.exec("""
+            CREATE TRIGGER tr AFTER INSERT ON o BEGIN
+                INSERT INTO log VALUES(NEW.account);
+                UPDATE o SET account = NEW.account;
+                SELECT account AS account FROM v AS account;
+                SELECT account FROM vu;
+            END;
+            """)?
+        let _ = db.exec("INSERT INTO account VALUES(1, 2, 3);")?
+        let _ = db.exec("ALTER TABLE account RENAME COLUMN a TO a2;")?
+        let _ = db.exec("ALTER TABLE account DROP COLUMN b;")?
+        let _ = db.exec("ALTER TABLE new RENAME COLUMN a TO a2;")?
+        let _ = db.exec("ALTER TABLE new DROP COLUMN b;")?
+        let _ = db.exec("INSERT INTO o VALUES(9);")?
+        assert connection_int(mut db, "SELECT a2 + c FROM account")? == 4
+        assert connection_int(mut db, "SELECT x FROM log")? == 9
+    }
+}

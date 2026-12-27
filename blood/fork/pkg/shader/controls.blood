@@ -1,0 +1,496 @@
+namespace shader
+
+// Binding a shader's params (as written, possibly `var(--token)`) to uniform values, and the
+// control schema as JSON: a full description, knobs `ControlDescriptor`s, a leva schema, and
+// the config a WebGPU runtime mounts.
+
+/// A named text value: a param's setting (`speed` = `0.5`) or a design token
+/// (`--color-primary` = `#5b5bf0`).
+pub struct Setting { pub name: str, pub value: str }
+
+priv fn find_setting(given: [Setting], name: str) -> Option<u64> {
+    for i in 0..given.len() {
+        if given[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The text param `p` has among `given` (else the schema default).
+pub fn param_text(p: Param, given: [Setting]) -> str {
+    if find_setting(given, p.name) is .Some(i) { return given[i].value.clone() }
+    p.default.clone()
+}
+
+/// `var(--name)` or `var(--name, fallback)` → (name, fallback).
+priv fn parse_var(t: str) -> Option<(str, str)> {
+    if !t.starts_with("var(") || !t.ends_with(")") { return .None }
+    let body: str = t[4..t.len() - 1].clone()
+    let comma: Option<u64> = for i in 0..body.len() { if body.byte(i) == ',' { break .Some(i) } } else { .None }
+    let (name, fallback) = if comma is .Some(c) { (body[0..c].trim(), body[c + 1..body.len()].trim()) } else { (body.trim(), "") }
+    if !name.starts_with("--") || name.len() < 3 { return .None }
+    .Some((name, fallback))
+}
+
+priv fn bind_value_found(p: Param, name: str, fallback: str, found: Option<str>) -> V fails { Error } {
+    let .Some(raw) = found else {
+        if fallback.len() > 0 { return value_of(p, fallback)? }
+        fail serr("${p.name}: no token $name", p.line)
+    }
+    let is_color: bool = color_bits(raw).is_some()
+    if p.control is .Color {
+        if !is_color { fail serr("${p.name}: token $name is not a colour", p.line) }
+        return value_of(p, raw)?
+    }
+    if is_color { fail serr("${p.name}: colour token $name on a ${p.control.name()} param", p.line) }
+    let number: str = if raw.ends_with("px") { raw[0..raw.len() - 2].clone() } else { raw }
+    value_of(p, number)?
+}
+
+/// `text` for param `p`, resolving a `var(--token)` through `tokens`: a colour token feeds a
+/// colour param, a number or `px` dimension token a numeric one. An unknown token uses the
+/// `var()` fallback when it has one.
+pub fn bind_value(p: Param, text: str, tokens: [Setting]) -> V fails { Error } {
+    let t: str = text.trim()
+    if !t.starts_with("var(") { return value_of(p, t)? }
+    let .Some((name, fallback)) = parse_var(t) else { fail serr("${p.name}: `$t` is not a var(--token)", p.line) }
+    let found: Option<str> = match find_setting(tokens, name) {
+        .Some(ti) => .Some(tokens[ti].value.trim()),
+        .None => .None,
+    }
+    bind_value_found(p, name, fallback, found)?
+}
+
+priv fn bind_value_indexed(
+    p: Param,
+    text: str,
+    tokens: [Setting],
+    mut token_idx: std.Map<str, u64>,
+) -> V fails { Error } {
+    let t: str = text.trim()
+    if !t.starts_with("var(") { return value_of(p, t)? }
+    let .Some((name, fallback)) = parse_var(t) else { fail serr("${p.name}: `$t` is not a var(--token)", p.line) }
+    let hit: Option<u64> = if tokens.len() > 8u64 {
+        if token_idx.is_empty() {
+            token_idx.reserve(tokens.len())
+            for ti in 0u64..tokens.len() {
+                let _ = token_idx.ensure_str(tokens[ti].name, ti)
+            }
+        }
+        token_idx.get_cloned_str(name)
+    } else {
+        find_setting(tokens, name)
+    }
+    let found: Option<str> = match hit {
+        .Some(ti) => .Some(tokens[ti].value.trim()),
+        .None => .None,
+    }
+    bind_value_found(p, name, fallback, found)?
+}
+
+priv fn expands_vec_knobs(p: Param) -> bool { p.control is .Vec && ty_n(p.ty) > 3 }
+
+priv fn is_vec_lane_key(s: Schema, name: str) -> bool {
+    let n: u64 = name.len()
+    if n < 3 || name.byte(n - 2) != '.' { return false }
+    let .Some(idx) = s.find(name[0..n - 2]) else { return false }
+    let p: view Param = s.params[idx]
+    if !expands_vec_knobs(p) { return false }
+    for li in 0..VEC_AXES.len() {
+        if name[n - 1..n] == VEC_AXES[li] { return true }
+    }
+    false
+}
+
+priv fn lane_param(p: Param, key: str) -> Param {
+    Param {
+        name: key.clone(), ty: ty_of(ty_k(p.ty), 1), offset: p.offset, control: .Knob,
+        label: "", hint: "", folder: "", min: p.min, max: p.max, step: p.step,
+        unit: "", options: [], default: "", inferred: p.inferred, line: p.line,
+    }
+}
+
+/// Uniform values for every param of `s` from `given` settings and design `tokens`. Expanded
+/// 4-lane `@vec` knob keys (`key.{x,y,z,w}`) override the matching lane. A setting naming no
+/// param is refused.
+pub fn bind_values(s: Schema, given: [Setting], tokens: [Setting]) -> Vec<V> fails { Error } {
+    let use_map: bool = given.len() > 0 && (given.len() > 8 || s.params.len() > 8)
+    let param_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+    let given_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+    if use_map {
+        for pi in 0..s.params.len() {
+            if param_idx.lookup_str(s.params[pi].name) is .None {
+                let _ = param_idx.insert(s.params[pi].name.clone(), pi)
+            }
+        }
+        for gi in 0..given.len() {
+            if given_idx.lookup_str(given[gi].name) is .None {
+                let _ = given_idx.insert(given[gi].name.clone(), gi)
+            }
+        }
+    }
+    for a in given {
+        let known: bool = if use_map {
+            if param_idx.lookup_str(a.name) is .Some(_) {
+                true
+            } else {
+                let an: u64 = a.name.len()
+                if an >= 3 && a.name.byte(an - 2) == '.' {
+                    match param_idx.lookup_str(a.name[0..an - 2]) {
+                        .Some(idx) => {
+                            if expands_vec_knobs(s.params[idx]) {
+                                let last: str = a.name[an - 1..an]
+                                for li in 0..VEC_AXES.len() {
+                                    if last == VEC_AXES[li] { break true }
+                                } else { false }
+                            } else { false }
+                        },
+                        .None => false,
+                    }
+                } else { false }
+            }
+        } else {
+            !(s.find(a.name).is_none()) || is_vec_lane_key(s, a.name)
+        }
+        if !known {
+            let names: Vec<str> = [p.name.clone() for p in s.params]
+            fail serr("unknown param `${a.name}` (params: ${std.text.join(names, ", ")})", 0)
+        }
+    }
+    let out: Vec<V> = Vec.with_capacity<V>(s.params.len())
+    let token_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+    for p in s.params {
+        let txt: str = if use_map {
+            match given_idx.lookup_str(p.name) {
+                .Some(gi) => given[gi].value.clone(),
+                .None => p.default.clone(),
+            }
+        } else {
+            param_text(p, given)
+        }
+        let v: V = bind_value_indexed(p, txt, tokens, mut token_idx)?
+        if given.len() > 0 && expands_vec_knobs(p) {
+            let k: u8 = ty_k(p.ty)
+            for li in 0..VEC_AXES.len() {
+                let key: str = "${p.name}.${VEC_AXES[li]}"
+                let hit: Option<u64> = if use_map { given_idx.lookup_str(key) } else { find_setting(given, key) }
+                if hit is .Some(gi) {
+                    let lv: V = bind_value_indexed(lane_param(p, key), given[gi].value, tokens, mut token_idx)?
+                    let lane: u8 = li.to_u8()
+                    if k == K_F { v.set_f(lane, lv.f0) } else { v.set_u(lane, lv.u0) }
+                }
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- JSON
+
+priv fn jf(x: f32) -> str { fnum(x.to_f64()) }
+
+priv fn jbool(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn push_lane_json(mut o: std.bytes.Bytes, v: V, i: u8) {
+    if v.k == K_F {
+        o.push_str(jf(v.f(i)))
+    } else if v.k == K_AF {
+        o.push_str(fnum(v.af))
+    } else if v.k == K_A {
+        o.push_i64(v.ai)
+    } else if v.k == K_I {
+        o.push_i64(v.u(i).to_i32().to_i64())
+    } else {
+        o.push_u64(v.u(i).to_u64())
+    }
+}
+
+priv fn lanes_json(v: V, n: u8) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("[")
+    for li in 0..n.to_u64() {
+        if li > 0 { o.push_str(",") }
+        push_lane_json(mut o, v, li.to_u8())
+    }
+    o.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+priv fn color_hex(v: V) -> str {
+    let alpha: u32 = if v.n == 4 { q8(v.f(3)).to_u32() } else { 255 }
+    hex_of((q8(v.f(0)).to_u32() << 24) | (q8(v.f(1)).to_u32() << 16) | (q8(v.f(2)).to_u32() << 8) | alpha)
+}
+
+priv fn push_options(mut o: std.bytes.Bytes, key: str, options: [str]) {
+    o.push_str(",\"$key\":[")
+    for j in 0..options.len() {
+        if j > 0 { o.push_str(",") }
+        std.json.push_str(mut o, options[j])
+    }
+    o.push_str("]")
+}
+
+priv fn push_bounds(mut o: std.bytes.Bytes, p: Param) {
+    o.push_str(",\"min\":${fnum(p.min)},\"max\":${fnum(p.max)},\"step\":${fnum(p.step)}")
+}
+
+priv const VEC_AXES: [str; 4] = ["x", "y", "z", "w"]
+
+/// The knobs-shaped value `v` of param `p` as JSON (`"#ff6b4a"`, `{"x":0.5,"y":0.3}`, `"ribbon"`,
+/// `true`, `0.35`).
+priv fn knob_value(mut o: std.bytes.Bytes, p: Param, v: V) {
+    let n: u8 = ty_n(p.ty)
+    match p.control {
+        .Color => std.json.push_str(mut o, color_hex(v)),
+        .Point | .Vec => {
+            o.push_str("{")
+            let m: u8 = if n > 4 { 4 } else { n }
+            for li in 0..m.to_u64() {
+                if li > 0 { o.push_str(",") }
+                o.push_str("\"${VEC_AXES[li]}\":")
+                push_lane_json(mut o, v, li.to_u8())
+            }
+            o.push_str("}")
+        },
+        .Choice => {
+            let i: u64 = v.as_f(0).to_u64()
+            std.json.push_str(mut o, if i < p.options.len() { p.options[i] } else { "" })
+        },
+        .Toggle => o.push_str(jbool(v.as_f(0) != 0.0)),
+        .Knob | .Int | .Angle | .Seed | .Monitor | .Hidden => push_lane_json(mut o, v, 0),
+    }
+}
+
+// 4-lane `.Vec` params expand into scalar `key.{x,y,z,w}` `"knob"` descriptors in `push_knobs`
+// because `knobs` `ControlDescriptor` only supports `vec2` and `vec3`.
+priv fn knob_kind(p: Param) -> str {
+    match p.control {
+        .Knob | .Int => "knob",
+        .Color => "color",
+        .Point => "point",
+        .Vec => if ty_n(p.ty) == 2 { "vec2" } else { "vec3" },
+        .Choice => "choice",
+        .Toggle => "toggle",
+        .Angle => "angle",
+        .Seed => "seed",
+        .Monitor => "watch",
+        .Hidden => "",
+    }
+}
+
+/// The control schema of `sh` with current values `vals` and their texts as written `texts`
+/// (one each per param): `{v, shader, name, about, tags, animated, size, params[], knobs[], leva{}}`.
+pub fn controls_json(sh: Shader, vals: [V], texts: [str]) -> str {
+    let o = std.bytes.Bytes.new()
+    push_controls(mut o, sh.id, sh.schema, vals, texts)
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+priv fn push_controls(mut o: std.bytes.Bytes, id: str, s: Schema, vals: [V], texts: [str]) {
+    o.push_str("{\"v\":1,\"shader\":")
+    std.json.push_str(mut o, id)
+    o.push_str(",\"name\":")
+    std.json.push_str(mut o, s.meta.name)
+    o.push_str(",\"about\":")
+    std.json.push_str(mut o, s.meta.about)
+    o.push_str(",\"tags\":[")
+    for i in 0..s.meta.tags.len() {
+        if i > 0 { o.push_str(",") }
+        std.json.push_str(mut o, s.meta.tags[i])
+    }
+    o.push_str("],\"animated\":${jbool(s.animated())},\"size\":${s.size},\"params\":[")
+    for i in 0..s.params.len() {
+        let p: view Param = s.params[i]
+        if i > 0 { o.push_str(",") }
+        o.push_str("{\"key\":")
+        std.json.push_str(mut o, p.name)
+        o.push_str(",\"type\":\"${ty_show(p.ty)}\",\"offset\":${p.offset},\"control\":\"${p.control.name()}\",\"inferred\":${jbool(p.inferred)},\"label\":")
+        std.json.push_str(mut o, p.label)
+        o.push_str(",\"folder\":")
+        std.json.push_str(mut o, p.folder)
+        push_bounds(mut o, p)
+        o.push_str(",\"default\":")
+        std.json.push_str(mut o, p.default)
+        o.push_str(",\"value\":")
+        std.json.push_str(mut o, texts[i])
+        o.push_str(",\"lanes\":${lanes_json(vals[i], ty_n(p.ty))}")
+        if p.options.len() > 0 { push_options(mut o, "options", p.options) }
+        if p.hint.len() > 0 {
+            o.push_str(",\"hint\":")
+            std.json.push_str(mut o, p.hint)
+        }
+        o.push_str("}")
+    }
+    o.push_str("],\"knobs\":")
+    push_knobs(mut o, s, vals)
+    o.push_str(",\"leva\":")
+    push_leva(mut o, s, vals)
+    o.push_str("}")
+}
+
+priv fn push_knob_meta(mut o: std.bytes.Bytes, p: Param) {
+    if p.folder.len() > 0 {
+        o.push_str(",\"group\":")
+        std.json.push_str(mut o, p.folder)
+    }
+    if p.hint.len() > 0 {
+        o.push_str(",\"description\":")
+        std.json.push_str(mut o, p.hint)
+    }
+}
+
+priv fn push_knob_unit(mut o: std.bytes.Bytes, p: Param) {
+    if p.unit.len() > 0 {
+        o.push_str(",\"unit\":")
+        std.json.push_str(mut o, p.unit)
+    }
+}
+
+/// knobs `ControlDescriptor[]` (`createRemoteControls`): one per visible param (4-lane `@vec`
+/// expands to four `key.{x,y,z,w}` `"knob"` descriptors, since `knobs` supports `vec2`/`vec3`
+/// only), folders as groups.
+pub fn knobs_json(s: Schema, vals: [V]) -> str {
+    let o = std.bytes.Bytes.new()
+    push_knobs(mut o, s, vals)
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+priv fn push_knobs(mut o: std.bytes.Bytes, s: Schema, vals: [V]) {
+    o.push_str("[")
+    let first: bool = true
+    for i in 0..s.params.len() {
+        let p: view Param = s.params[i]
+        if p.control is .Hidden { continue }
+        if expands_vec_knobs(p) {
+            let v: V = vals[i]
+            for li in 0..VEC_AXES.len() {
+                if !first { o.push_str(",") }
+                first = false
+                o.push_str("{\"key\":")
+                std.json.push_str(mut o, "${p.name}.${VEC_AXES[li]}")
+                o.push_str(",\"kind\":\"knob\",\"label\":")
+                std.json.push_str(mut o, "${p.label} ${VEC_AXES[li]}")
+                push_knob_meta(mut o, p)
+                o.push_str(",\"default\":")
+                push_lane_json(mut o, v, li.to_u8())
+                push_bounds(mut o, p)
+                push_knob_unit(mut o, p)
+                o.push_str("}")
+            }
+            continue
+        }
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str("{\"key\":")
+        std.json.push_str(mut o, p.name)
+        o.push_str(",\"kind\":\"${knob_kind(p)}\",\"label\":")
+        std.json.push_str(mut o, p.label)
+        push_knob_meta(mut o, p)
+        if p.control is .Monitor {
+            o.push_str(",\"decimals\":2}")
+            continue
+        }
+        o.push_str(",\"default\":")
+        knob_value(mut o, p, vals[i])
+        if p.control is .Knob | .Int | .Angle | .Point | .Vec | .Seed { push_bounds(mut o, p) }
+        push_knob_unit(mut o, p)
+        if p.control is .Choice { push_options(mut o, "choices", p.options) }
+        o.push_str("}")
+    }
+    o.push_str("]")
+}
+
+/// A leva `useControls` schema: `{folder: {key: {value, label, min, max, step, options}}}`
+/// (folderless params at the top level).
+pub fn leva_json(s: Schema, vals: [V]) -> str {
+    let o = std.bytes.Bytes.new()
+    push_leva(mut o, s, vals)
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+priv fn push_leva(mut o: std.bytes.Bytes, s: Schema, vals: [V]) {
+    let folders: Vec<str> = []
+    let folder_slot: std.Map<str, u64> = std.Map.new<str, u64>()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..s.params.len() {
+        let p: view Param = s.params[i]
+        if p.control is .Hidden { continue }
+        let slot: u64 = match folder_slot.lookup_str(p.folder) {
+            .Some(g) => g,
+            .None => {
+                let g: u64 = folders.len()
+                folders.push(p.folder.clone())
+                folder_slot.insert(p.folder.clone(), g)
+                groups.push([])
+                g
+            },
+        }
+        groups[slot].push(i)
+    }
+    o.push_str("{")
+    let first_entry: bool = true
+    for fi in 0..folders.len() {
+        let f: str = folders[fi]
+        if f.len() > 0 {
+            if !first_entry { o.push_str(",") }
+            first_entry = false
+            std.json.push_str(mut o, f)
+            o.push_str(":{")
+        }
+        let first_in_folder: bool = true
+        for i in groups[fi] {
+            let p: view Param = s.params[i]
+            let first: bool = if f.len() > 0 { first_in_folder } else { first_entry }
+            if !first { o.push_str(",") }
+            first_in_folder = false
+            if f.len() == 0 { first_entry = false }
+            std.json.push_str(mut o, p.name)
+            o.push_str(":{\"value\":")
+            knob_value(mut o, p, vals[i])
+            o.push_str(",\"label\":")
+            std.json.push_str(mut o, p.label)
+            if p.control is .Knob | .Int | .Angle | .Point | .Seed { push_bounds(mut o, p) }
+            if p.control is .Choice { push_options(mut o, "options", p.options) }
+            if p.control is .Point { o.push_str(",\"joystick\":false") }
+            if p.control is .Monitor { o.push_str(",\"disabled\":true") }
+            o.push_str("}")
+        }
+        if f.len() > 0 { o.push_str("}") }
+    }
+    o.push_str("}")
+}
+
+/// The config a WebGPU runtime mounts: the assembled WGSL, the uniform layout, values (lanes),
+/// time and whether it plays.
+pub fn runtime_config(sh: Shader, vals: [V], time: f32, play: bool) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"shader\":")
+    std.json.push_str(mut o, sh.id)
+    o.push_str(",\"size\":${sh.schema.size},\"time\":${jf(time)},\"play\":${jbool(play)},\"layout\":[")
+    for i in 0..sh.schema.params.len() {
+        let p: view Param = sh.schema.params[i]
+        if i > 0 { o.push_str(",") }
+        o.push_str("{\"key\":")
+        std.json.push_str(mut o, p.name)
+        o.push_str(",\"type\":\"${ty_show(p.ty)}\",\"offset\":${p.offset}}")
+    }
+    o.push_str("],\"values\":{")
+    for i in 0..sh.schema.params.len() {
+        let p: view Param = sh.schema.params[i]
+        if i > 0 { o.push_str(",") }
+        std.json.push_str(mut o, p.name)
+        o.push_str(":${lanes_json(vals[i], ty_n(p.ty))}")
+    }
+    o.push_str("},\"wgsl\":")
+    std.json.push_str(mut o, sh.wgsl)
+    o.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+/// Whether a shader plays live: tagged `animated`, `play` on, and a non-zero `speed` param when
+/// it has one. Otherwise a host renders it once.
+pub fn plays(sh: Shader, vals: [V], play: bool) -> bool {
+    if !play || !sh.schema.animated() { return false }
+    if sh.schema.find("speed") is .Some(i) { return vals[i].as_f(0) != 0.0 }
+    true
+}

@@ -1,0 +1,888 @@
+namespace blood.drive_core
+
+/// A member's manifest path as a refusal names it, spelled from the checkout root.
+priv fn pkg_manifest_name(dir: str) -> str {
+    if pkg_at_root(dir) { "package.blood" } else { "${dir}/package.blood" }
+}
+
+/// Verify that `d` covers every capability in `required` and that the caller's own ceiling `own`
+/// includes each one (`pkg_caps_declared` for `deps` and external packages, or `caps | test_caps`
+/// for a local package's `test_deps`, so `caps: []` mints no authority to hand down, while a local
+/// package that writes no `caps` hands down exactly its edges). Collects all uncovered capabilities
+/// into sorted, deduplicated `missing_edge` and `missing_own` lists before failing.
+priv fn pkg_cap_check_edge(
+    manifest: view str,
+    own: u32,
+    d: DepSpec,
+    required: Vec<Cap>,
+    test_only: bool,
+) fails { blood.drive.ManifestRefusal } {
+    let missing_edge: Vec<Cap> = []
+    let missing_own: Vec<Cap> = []
+    for c in required {
+        if !d.caps.contains(c) && !missing_edge.contains(c) { missing_edge.push(c) }
+        if (own & pkg_cap_bit(c)) == 0u32 && !missing_own.contains(c) { missing_own.push(c) }
+    }
+    if missing_edge.len() == 0 && missing_own.len() == 0 { return }
+    fail blood.drive.ManifestRefusal.CapEscalation {
+        manifest: manifest.to_owned(),
+        dep: d.name.clone(),
+        missing_edge: [pkg_cap_word(c) for c in lock_caps_sorted(missing_edge)],
+        missing_own: [pkg_cap_word(c) for c in lock_caps_sorted(missing_own)],
+        test_only,
+    }
+}
+
+/// Whether a root `Grant` matching `target_dir` (`.blood/pkgs/<64hex>`) along final hop
+/// `parent_name -> target_name` covers capability `c` under `root_own`, so a pure intermediate
+/// does not have to hold `c` itself.
+priv fn pkg_grant_covers_cap(
+    grants: Vec<Grant>,
+    root_own: u32,
+    parent_name: view str,
+    target_dir: view str,
+    target_name: view str,
+    c: Cap,
+) -> bool {
+    if grants.len() == 0 || (root_own & pkg_cap_bit(c)) == 0u32 { return false }
+    let folded = pkg_fold_dir(target_dir.to_owned())
+    let .Some(parsed) = pkg_external_split(folded) else { return false }
+    if parsed.inner is .Some { return false }
+    let pin = "blake3:${parsed.hash_hex}"
+    let Option.Some(g) = root_grant_for(
+        PackageManifest { name: "", grants: grants.clone() },
+        LockedDep { name: target_name.to_owned(), rev: "", hash: pin },
+    ) else { return false }
+    g.via.len() >= 2 && g.via[g.via.len() - 2u64] == parent_name && g.caps.contains(c)
+}
+
+priv fn pkg_caps_gate_edges(
+    found: Vec<PkgFound>,
+    dir: str,
+    caller_name: view str,
+    manifest: view str,
+    own: u32,
+    edges: Vec<DepSpec>,
+    test_only: bool,
+    grants: Vec<Grant>,
+    root_own: u32,
+) -> () fails { blood.drive.ManifestRefusal } {
+    let caller_external = pkg_external_dir(dir)
+    for d in edges {
+        let Option.Some(j) = pkg_dep_index(found, dir, d) else { continue }
+        let dep = found[j].manifest
+        let dep_dir = found[j].dir
+        let uncovered: Vec<Cap> = []
+        for inner in dep.deps {
+            if inner.caps.len() == 0 { continue }
+            let inner_dir: str = match pkg_dep_index(found, dep_dir, inner) {
+                Option.Some(k) => found[k].dir.clone()
+                Option.None => ""
+            }
+            for c in inner.caps {
+                if (own & pkg_cap_bit(c)) != 0u32 && d.caps.contains(c) { continue }
+                if (caller_external || (own & pkg_cap_bit(c)) != 0u32)
+                    && pkg_grant_covers_cap(grants, root_own, dep.name, inner_dir, inner.name, c)
+                {
+                    continue
+                }
+                uncovered.push(c)
+            }
+        }
+        for c in dep.caps ?? [] {
+            if (own & pkg_cap_bit(c)) != 0u32 && d.caps.contains(c) { continue }
+            if (caller_external || (own & pkg_cap_bit(c)) != 0u32)
+                && pkg_grant_covers_cap(grants, root_own, caller_name, dep_dir, dep.name, c)
+            {
+                continue
+            }
+            uncovered.push(c)
+        }
+        if uncovered.len() > 0 {
+            pkg_cap_check_edge(manifest, own, d, uncovered, test_only)?
+        }
+    }
+}
+
+/// Gate every local member's edges: `deps` stay bounded by `pkg_caps_declared` (`caps` alone),
+/// while a local package's `test_deps` are bounded by `caps | test_caps`, matching
+/// `provide_pkg_ceiling`. External packages never inherit or grant `test_caps` and skip
+/// `test_deps` entirely. Each hop is monotone so no chain reaches a power its root never granted;
+/// root `Grant` approvals stay bounded by `root_own` (`root.caps`), enforced here via
+/// `pkg_grant_covers_cap` and by `pkg_validate_lock`, `pkg_locked_grant_covers_cap`, and
+/// `pkg_cli_check_root_ceiling`. Edges naming no workspace member are left to that tree's own
+/// manifests; `allow_ffi` stays the native link's selector (`pkg_native_link`), and external
+/// cached packages are also gated before loading.
+priv fn pkg_caps_gate_with(found: Vec<PkgFound>, grants: Vec<Grant>, root_own: u32) -> () fails { blood.drive.ManifestRefusal } {
+    for f in found {
+        let manifest = pkg_manifest_name(f.dir)
+        let own = pkg_caps_declared(f.dir, f.manifest.caps)
+        pkg_caps_gate_edges(found, f.dir, f.manifest.name, manifest, own, f.manifest.deps, false, grants, root_own)?
+        if !pkg_external_dir(f.dir) && f.manifest.test_deps.len() > 0 {
+            let own_test = own | pkg_test_caps_declared(f.dir, f.manifest.test_caps)
+            pkg_caps_gate_edges(found, f.dir, f.manifest.name, manifest, own_test, f.manifest.test_deps, true, grants, root_own)?
+        }
+    }
+}
+
+priv fn pkg_cap_bit(c: Cap) -> u32 {
+    let host = pkg_cap_spec(c).host
+    host.bit()
+}
+
+priv fn pkg_caps_mask(caps: Vec<Cap>) -> u32 {
+    let bits: u32 = 0u32
+    for c in caps { bits = bits | pkg_cap_bit(c) }
+    bits
+}
+
+/// The local derived mask, computed once from the closed manifest vocabulary: every manifest
+/// capability's bit widened one-way via `blood.widen_derived_caps` (adding the internal `Poll`,
+/// `TlsRoots`, and `Signals` bits), and never `Ffi` (an `ffi: .Some { .. }` declaration, not a cap
+/// word, nor its derived `Caps` and `HostTelemetry` bits) or `Unsafe` (no manifest grants it).
+priv fn pkg_derived_caps_mask() -> u32 {
+    let bits: u32 = 0u32
+    for c in PKG_CAPS { bits = bits | pkg_cap_bit(c) }
+    blood.widen_derived_caps(bits)
+}
+
+priv const PKG_DERIVED_CAPS: u32 = pkg_derived_caps_mask();
+
+/// The authority a local package has when its manifest writes no `caps`: every host capability, and
+/// never `Ffi` (an `ffi: .Some { .. }` declaration, not a cap word) nor `Unsafe` (no manifest grants
+/// it). The closed `needs {}` graph its code writes is the real authority; this mask only says the
+/// manifest pins no narrower ceiling over it. An external package derives nothing: its `Dep` edge's
+/// `caps` is its whole grant (`pkg_check_cached` stamps it onto the manifest).
+pub fn pkg_derived_caps() -> u32 {
+    PKG_DERIVED_CAPS
+}
+
+/// Parsed virtual external package key `.blood/pkgs/<64 lowercase hex>[/<inner>]`.
+@derive(std.Eq, std.Show)
+pub struct ExternalPackagePath {
+    pub hash_hex: str
+    pub inner: Option<str>
+}
+
+priv fn pkg_external_inner_ok(inner: str) -> bool {
+    !inner.contains("\0") && !inner.contains("\\") && !path_is_drive_prefix(inner)
+        && pkg_clean_rel_segments(inner)
+}
+
+/// Splits a canonical virtual external package path into its 64-digit lowercase hex digest and
+/// optional inner relative path. Unlike [[pkg_external_dir]] (which folds ASCII case to guard
+/// reserved spellings), this stays strictly lowercase and accepts only exact `.blood/pkgs/<64hex>`
+/// (`inner: .None`) or `.blood/pkgs/<64hex>/<inner>` (`inner: .Some(inner)`). Rejects mixed-case
+/// prefixes, uppercase or wrong-length hex, trailing slashes, empty segments (`//`), `.` or `..`
+/// segments, backslashes, NUL bytes, and leading Windows drive prefixes in `inner`.
+pub fn pkg_external_split(rel: str) -> Option<ExternalPackagePath> {
+    let prefix = blood.host.EXTERNAL_PACKAGE_PREFIX
+    let prefix_len = prefix.len()
+    if rel.len() <= prefix_len || !rel.starts_with(prefix) || rel.byte(prefix_len) != '/' {
+        return .None
+    }
+    let rest_start = prefix_len + 1
+    let rest_len = rel.len()
+    let slash: Option<u64> = for i in rest_start..rest_len {
+        if rel.byte(i) == '/' { break .Some(i) }
+    } else { .None }
+    match slash {
+        .None => {
+            let hash_hex = rel[rest_start..rest_len].clone()
+            if !pkg_pin_hash_ok("blake3:$hash_hex") { return .None }
+            .Some(ExternalPackagePath { hash_hex, inner: .None })
+        }
+        .Some(pos) => {
+            let hash_hex = rel[rest_start..pos].clone()
+            if !pkg_pin_hash_ok("blake3:$hash_hex") { return .None }
+            let inner = rel[pos + 1..rest_len].clone()
+            if !pkg_external_inner_ok(inner) { return .None }
+            .Some(ExternalPackagePath { hash_hex, inner: .Some(inner) })
+        }
+    }
+}
+
+priv fn pkg_external_root_key(hash_hex: str) -> str {
+    "${blood.host.EXTERNAL_PACKAGE_PREFIX}/$hash_hex"
+}
+
+/// Virtual store key `.blood/pkgs/<64hex>` for a validated `blake3:<64 lowercase hex>` pin.
+pub fn pkg_external_key(hash: str) -> Option<str> {
+    if !pkg_pin_hash_ok(hash) { return .None }
+    let tag_len = "blake3:".len()
+    .Some(pkg_external_root_key(hash[tag_len..hash.len()]))
+}
+
+/// Joins a validated 64-digit lowercase hex package digest onto a non-empty package cache root
+/// using the host path flavor.
+pub fn pkg_external_cache_dir(cache: str, hash_hex: str) -> Option<str> {
+    if cache == "" || !pkg_pin_hash_ok("blake3:$hash_hex") { return .None }
+    .Some(std.path.join_in(std.path.host_flavor(), cache, hash_hex))
+}
+
+/// Joins a parsed [[ExternalPackagePath]] onto a non-empty package cache root, delegating digest
+/// validation to [[pkg_external_cache_dir]] and appending `path.inner` when present.
+pub fn pkg_external_cache_path(cache: str, path: ExternalPackagePath) -> Option<str> {
+    let .Some(tree) = pkg_external_cache_dir(cache, path.hash_hex) else { return .None }
+    match path.inner {
+        .None => .Some(tree)
+        .Some(inner) => if pkg_external_inner_ok(inner) { .Some(join_root_rel(tree, inner)) } else { .None }
+    }
+}
+
+/// Resolves a canonical external package root key (`.blood/pkgs/<64hex>`) to its directory inside
+/// an already-resolved package cache root `cache`, failing closed on malformed keys.
+priv fn pkg_external_tree_dir(cache: str, dir: str) -> str fails { WorkspaceFault } {
+    let .Some(parsed) = pkg_external_split(dir) else {
+        fail .Malformed { path: dir.clone(), at: "invalid external package path" }
+    }
+    if parsed.inner is .Some {
+        fail .Malformed { path: dir.clone(), at: "invalid external package path" }
+    }
+    let .Some(tree) = pkg_external_cache_path(cache, parsed) else {
+        fail .Malformed { path: dir.clone(), at: "invalid external package cache path" }
+    }
+    tree
+}
+
+/// Re-prefixes relative paths walked inside an external package tree with its virtual key `prefix`.
+priv fn pkg_prefix_external_paths(prefix: str, move items: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(items.len())
+    for item in move items {
+        if item == "" || item == "." {
+            out.push(prefix.clone())
+        } else {
+            out.push("$prefix/$item")
+        }
+    }
+    out
+}
+
+/// Whether a package directory is a fetched, locked dependency: `pkg_check_cached` keys every one
+/// under `.blood/pkgs/<hash>`, the one package class that derives no authority of its own. The test
+/// folds separators and ASCII case (unlike [[pkg_external_split]], which stays strictly lowercase),
+/// so `.blood\pkgs\x`, `./.blood/pkgs/x`, `.BLOOD/pkgs/x`, and `.blood/pkgs` itself are all
+/// recognized: a spelling that dodged this test would hand an external tree the derived local
+/// authority. A workspace member under `.blood` is refused earlier (`pkg_member_cache`).
+pub fn pkg_external_dir(dir: str) -> bool {
+    let prefix = blood.host.EXTERNAL_PACKAGE_PREFIX
+    let plen = prefix.len()
+    if dir.len() < plen { return false }
+    let b0 = dir.byte(0)
+    // Without `..`, a path not starting with `.` or a separator keeps its first byte after folding.
+    if b0 != '.' && !path_is_sep(b0)
+        && std.text.ascii_lower(b0) != std.text.ascii_lower(prefix.byte(0))
+        && !dir.contains("..") {
+        return false
+    }
+    let folded = pkg_fold_dir(dir)
+    (folded.len() == plen || (folded.len() > plen && folded.byte(plen) == '/'))
+        && ascii_eq_ignore_case(folded[0..plen], prefix)
+}
+
+/// The mask a package's own manifest declares over the authority it hands a dependency: its `caps`
+/// list, `0` for an explicit `caps: []` (a pure ceiling), and every host capability when a local
+/// package writes none. An external package that writes none derives none.
+priv fn pkg_caps_declared(dir: str, caps: Option<Vec<Cap>>) -> u32 {
+    match caps {
+        Option.Some(own) => pkg_caps_mask(own),
+        Option.None => if pkg_external_dir(dir) { 0u32 } else { pkg_derived_caps() },
+    }
+}
+
+/// The extra authority a local package's `test_deps` may reach on top of its `caps`: its written
+/// `test_caps` mask, `0` when omitted, and `0` for an external package (which never grants or
+/// inherits `test_caps`, matching `provide_pkg_ceiling`).
+priv fn pkg_test_caps_declared(dir: str, test_caps: Option<Vec<Cap>>) -> u32 {
+    if pkg_external_dir(dir) { return 0u32 }
+    match test_caps {
+        Option.Some(tests) => pkg_caps_mask(tests),
+        Option.None => 0u32,
+    }
+}
+
+priv fn pkg_check_specs(found: Vec<PkgFound>, i: u64, dir: str, specs: Vec<str>) fails { blood.drive.ManifestRefusal } {
+    for spec in specs {
+        if !(pkg_home_of(found, spec) is Option.Some(h) && h == i) {
+            fail blood.drive.ManifestRefusal.NamesOutsidePackage { manifest: pkg_manifest_name(dir), spec: spec.clone() }
+        }
+    }
+}
+
+priv fn pkg_cap_dot_list(words: Vec<str>) -> str {
+    std.text.join([".$w" for w in words], ", ")
+}
+
+priv fn pkg_cap_noun(n: u64) -> str {
+    if n == 1u64 { "capability" } else { "capabilities" }
+}
+
+/// Format a `CapEscalation` refusal with `subject` naming the offending manifest or package.
+priv fn pkg_cap_escalation_text(
+    subject: view str,
+    dep: view str,
+    missing_edge: Vec<str>,
+    missing_own: Vec<str>,
+    test_only: bool,
+) -> str {
+    let ceiling = if test_only { "caps/test_caps" } else { "caps" }
+    if missing_edge.len() > 0 && missing_own.len() == 0 {
+        let noun = pkg_cap_noun(missing_edge.len())
+        return "$subject: dependency '$dep' requires $noun ${pkg_cap_dot_list(missing_edge)}, not granted in Dep { name: \"$dep\", caps: [...] }"
+    }
+    if missing_edge.len() == 0 && missing_own.len() > 0 {
+        let noun = pkg_cap_noun(missing_own.len())
+        let verb = if missing_own.len() == 1u64 { "exceeds" } else { "exceed" }
+        return "$subject: cannot grant '$dep' $noun ${pkg_cap_dot_list(missing_own)}: $verb own $ceiling ceiling"
+    }
+    if missing_edge.len() > 0 && missing_own.len() > 0 {
+        if missing_edge == missing_own {
+            let noun = pkg_cap_noun(missing_edge.len())
+            return "$subject: dependency '$dep' requires $noun ${pkg_cap_dot_list(missing_edge)}, not granted in Dep { name: \"$dep\", caps: [...] } and exceeding own $ceiling ceiling"
+        }
+        let verb = if missing_own.len() == 1u64 { "exceeds" } else { "exceed" }
+        return "$subject: dependency '$dep' requires ${pkg_cap_dot_list(missing_edge)} in Dep { name: \"$dep\", caps: [...] }, and ${pkg_cap_dot_list(missing_own)} $verb own $ceiling ceiling"
+    }
+    "$subject: dependency '$dep' has an unsatisfied capability requirement"
+}
+
+/// Render the synthetic pathspec for default source discovery as the directory tree actually
+/// walked. A trailing slash is the generated `src/` spec; `*` means the checkout root.
+priv fn pkg_implicit_sources_text(manifest: str, spec: str) -> str {
+    let dir: str = if spec.ends_with("/") {
+        spec[0u64..spec.len() - 1u64].clone()
+    } else {
+        "."
+    }
+    "$manifest: no .blood source files found under '$dir'"
+}
+
+/// Render a `ManifestRefusal` as a plain diagnostic message.
+pub fn pkg_manifest_refusal_text(err: blood.drive.ManifestRefusal) -> str {
+    match err {
+        blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec, implicit } => {
+            if implicit { return pkg_implicit_sources_text(manifest, spec) }
+            if line == 0 { return "$manifest: '$spec' matched no files" }
+            "$manifest:$line: '$spec' matched no files"
+        }
+        blood.drive.ManifestRefusal.ClaimedTwice { path, first, second } => "$path is claimed by both $first and $second"
+        blood.drive.ManifestRefusal.ManifestMissing { path } => "missing manifest $path"
+        blood.drive.ManifestRefusal.ManifestIo { path } => "cannot read $path"
+        blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, spec } => "$manifest: '$spec' names files outside its package"
+        blood.drive.ManifestRefusal.DuplicatePackage { first, second } => "$first and $second share one root"
+        blood.drive.ManifestRefusal.CapEscalation { manifest, dep, missing_edge, missing_own, test_only } => pkg_cap_escalation_text(manifest, dep, missing_edge, missing_own, test_only)
+        blood.drive.ManifestRefusal.StoreAhead { branch, head, checkout, .. } => "branch '$branch' is ahead of its checkout ($head vs $checkout)"
+    }
+}
+
+/// Reject a fetched external package whose name is malformed or starts with any reserved
+/// compiler, std, or built-in head (`PKG_BUILTIN_HEADS`).
+priv fn pkg_check_external_name_entry(ext_dir: str, ext_name: str) fails { blood.drive.ManifestRefusal } {
+    if pkg_external_name_refusal(ext_name) is Option.Some(_) {
+        let first = match pkg_reserved_external_head(ext_name) {
+            Option.Some(root_ns) => "reserved namespace `$root_ns`"
+            Option.None => "invalid external package name"
+        }
+        fail blood.drive.ManifestRefusal.ClaimedTwice { path: "package `$ext_name`", first, second: pkg_manifest_name(ext_dir) }
+    }
+}
+
+/// Reject a fetched external package whose name equals, nests under, or encloses a local package.
+priv fn pkg_check_external_against_local(ext_dir: str, ext_name: str, local_dir: str, local_name: str) fails { blood.drive.ManifestRefusal } {
+    if local_name == "" { return }
+    if ext_name == local_name {
+        fail blood.drive.ManifestRefusal.ClaimedTwice { path: "package `$ext_name`", first: pkg_manifest_name(local_dir), second: pkg_manifest_name(ext_dir) }
+    }
+    if pkg_name_under(ext_name, local_name) {
+        fail blood.drive.ManifestRefusal.ClaimedTwice { path: "names under `$local_name.`", first: pkg_manifest_name(local_dir), second: pkg_manifest_name(ext_dir) }
+    }
+    if pkg_name_under(local_name, ext_name) {
+        fail blood.drive.ManifestRefusal.ClaimedTwice { path: "names under `$ext_name.`", first: pkg_manifest_name(local_dir), second: pkg_manifest_name(ext_dir) }
+    }
+}
+
+/// Verify that no two packages share a root or name, no fetched external package claims a reserved
+/// root or nests under or above a local package name, and every batch/unloaded pathspec stays
+/// inside its own package. Shared by `pkg_table` and `manifest_validate_local_graph`.
+priv fn pkg_check_member_entries(found: Vec<PkgFound>) -> Vec<blood.PackageId> fails { blood.drive.ManifestRefusal } {
+    let ids: Vec<blood.PackageId> = []
+    for i in 0..found.len() {
+        let f = found[i]
+        let src = pkg_src(f.dir, f.manifest.src)
+        let id = blood.PackageId.of_root(src)
+        for k in 0..ids.len() {
+            if ids[k] == id { fail blood.drive.ManifestRefusal.DuplicatePackage { first: found[k].dir.clone(), second: f.dir.clone() } }
+            if found[k].manifest.name == f.manifest.name { fail blood.drive.ManifestRefusal.ClaimedTwice { path: "package `${f.manifest.name}`", first: pkg_manifest_name(found[k].dir), second: pkg_manifest_name(f.dir) } }
+        }
+        if pkg_external_dir(f.dir) {
+            pkg_check_external_name_entry(f.dir, f.manifest.name)?
+            for k in 0..found.len() {
+                if k == i || pkg_external_dir(found[k].dir) { continue }
+                pkg_check_external_against_local(f.dir, f.manifest.name, found[k].dir, found[k].manifest.name)?
+            }
+        }
+        pkg_check_specs(found, i, f.dir, f.manifest.unloaded)?
+        for b in f.manifest.batches {
+            pkg_check_specs(found, i, f.dir, b.include)?
+            pkg_check_specs(found, i, f.dir, b.exclude)?
+        }
+        ids.push(id)
+    }
+    ids
+}
+
+/// Resolve a dependency edge `d` from directory `from` into its index in `found`.
+pub fn pkg_dep_target_index(found: Vec<PkgFound>, from: str, d: DepSpec) -> Option<u64> {
+    pkg_dep_index(found, from, d)
+}
+
+priv fn pkg_resolved_entries(found: Vec<PkgFound>, root_entry_in: str) -> Vec<str> {
+    let owner_idx: Option<u64> = Option<u64>.None
+    let owner_len: u64 = 0u64
+    if root_entry_in != "" {
+        for i in 0..found.len() {
+            let f = found[i]
+            let name = f.manifest.name
+            if !pkg_at_root(f.dir) && !pkg_external_dir(f.dir) && name != "" && (root_entry_in == name || root_entry_in.starts_with("$name.")) {
+                if owner_idx is Option.None || name.len() > owner_len {
+                    owner_idx = Option<u64>.Some(i)
+                    owner_len = name.len()
+                }
+            }
+        }
+    }
+    let entries: Vec<str> = []
+    for i in 0..found.len() {
+        let f = found[i]
+        let entry: str = if f.manifest.entry != "" { f.manifest.entry.clone() }
+            else if owner_idx is Option.Some(idx) && idx == i { root_entry_in.clone() }
+            else { "" }
+        entries.push(entry)
+    }
+    entries
+}
+
+priv fn pkg_roots_for_entries(found: Vec<PkgFound>, entries: Vec<str>) -> Vec<u64> {
+    let in_deg: Vec<u64> = [0u64 for _ in found]
+    for f in found {
+        for d in f.manifest.deps {
+            if pkg_dep_index(found, f.dir, d) is Option.Some(j) { in_deg[j] = in_deg[j] + 1u64 }
+        }
+    }
+    let roots: Vec<u64> = []
+    for i in 0..found.len() {
+        if !pkg_external_dir(found[i].dir) && (entries[i] != "" || pkg_at_root(found[i].dir) || in_deg[i] == 0u64) {
+            roots.push(i)
+        }
+    }
+    roots
+}
+
+/// Indices into `found` that act as workspace program roots under `pkg_table`: non-external
+/// packages that declare or inherit an `entry`, live at the checkout root `.`, or have zero
+/// incoming ordinary `deps` edges.
+pub fn pkg_program_roots(found: Vec<PkgFound>, root_entry: str) -> Vec<u64> {
+    let entries = pkg_resolved_entries(found, root_entry)
+    pkg_roots_for_entries(found, entries)
+}
+
+/// Indices into `found` reachable for FFI from `starts` in deterministic BFS order by following
+/// `allow_ffi: true` edges plus fetched packages approved by `grants` via `pkg_local_granted_ffi`
+/// (ordinary `deps` only when `takes_tests` is `false`; also `test_deps` on every reached local
+/// member when `takes_tests` is `true`, never external members' `test_deps`).
+priv fn pkg_ffi_reachable_order(found: Vec<PkgFound>, starts: Vec<u64>, grants: Vec<Grant>, takes_tests: bool) -> Vec<u64> {
+    pkg_ffi_reachable_order_with(found, starts, pkg_local_granted_ffi(found, starts, grants, takes_tests), takes_tests)
+}
+
+priv fn pkg_ffi_reachable_order_with(found: Vec<PkgFound>, starts: Vec<u64>, move granted: Vec<u64>, takes_tests: bool) -> Vec<u64> {
+    let seen: Set<u64> = Set.new<u64>()
+    let order: Vec<u64> = []
+    let work: Vec<u64> = starts.clone()
+    work.append_move(move granted)
+    loop (k: u64 = 0u64) {
+        if k >= work.len() { break }
+        let i = work[k]
+        if seen.insert(i) {
+            order.push(i)
+            for d in found[i].manifest.deps {
+                if d.allow_ffi && pkg_dep_index(found, found[i].dir, d) is Option.Some(j) { work.push(j) }
+            }
+            if takes_tests && !pkg_external_dir(found[i].dir) {
+                for d in found[i].manifest.test_deps {
+                    if d.allow_ffi && pkg_dep_index(found, found[i].dir, d) is Option.Some(j) { work.push(j) }
+                }
+            }
+        }
+        continue(k + 1u64)
+    }
+    order
+}
+
+/// Indices into `found` reachable for FFI from `starts` by following `allow_ffi: true` edges plus
+/// fetched packages approved by `grants` via `pkg_local_granted_ffi` (ordinary `deps` only when
+/// `takes_tests` is `false`; also local `test_deps` when `takes_tests` is `true`).
+pub fn pkg_ffi_reachable(found: Vec<PkgFound>, starts: Vec<u64>, grants: Vec<Grant>, takes_tests: bool) -> Set<u64> {
+    pkg_ffi_reachable_with(found, starts, pkg_local_granted_ffi(found, starts, grants, takes_tests), takes_tests)
+}
+
+priv fn pkg_ffi_reachable_with(found: Vec<PkgFound>, starts: Vec<u64>, move granted: Vec<u64>, takes_tests: bool) -> Set<u64> {
+    let seen: Set<u64> = Set.new<u64>()
+    for i in pkg_ffi_reachable_order_with(found, starts, move granted, takes_tests) {
+        let _ = seen.insert(i)
+    }
+    seen
+}
+
+/// Sorted, deduplicated local `owner -> target` edges lacking `allow_ffi: true` that lie on an
+/// ordinary path from `roots` to a local member able to reach `target_name` (external when
+/// `target_external` is `true`, local when `false`) via ordinary `allow_ffi: true` edges.
+pub fn pkg_ffi_blocking_local_edges(found: Vec<PkgFound>, roots: Vec<u64>, target_name: view str, target_external: bool) -> Vec<str> {
+    let target_opt: Option<u64> = for i in 0..found.len() {
+        if pkg_external_dir(found[i].dir) == target_external && found[i].manifest.name == target_name { break Option.Some(i) }
+    } else { Option.None }
+    let Option.Some(target_idx) = target_opt else { return [] }
+    let n = found.len()
+    let rev_ffi: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    let rev_local: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    for u in 0..n {
+        let u_ext = pkg_external_dir(found[u].dir)
+        for d in found[u].manifest.deps {
+            let Option.Some(v) = pkg_dep_index(found, found[u].dir, d) else { continue }
+            if d.allow_ffi { rev_ffi[v].push(u) }
+            if !u_ext && !pkg_external_dir(found[v].dir) { rev_local[v].push(u) }
+        }
+    }
+    let can_reach_target: Set<u64> = Set.new<u64>()
+    let q_ffi: Vec<u64> = [target_idx]
+    loop (k: u64 = 0u64) {
+        if k >= q_ffi.len() { break }
+        let cur = q_ffi[k]
+        if can_reach_target.insert(cur) {
+            for prev in rev_ffi[cur] { q_ffi.push(prev) }
+        }
+        continue(k + 1u64)
+    }
+    let bwd_local: Set<u64> = Set.new<u64>()
+    let q_bwd: Vec<u64> = []
+    for u in 0..n {
+        if !pkg_external_dir(found[u].dir) && can_reach_target.contains(u) { q_bwd.push(u) }
+    }
+    loop (k: u64 = 0u64) {
+        if k >= q_bwd.len() { break }
+        let cur = q_bwd[k]
+        if bwd_local.insert(cur) {
+            for prev in rev_local[cur] { q_bwd.push(prev) }
+        }
+        continue(k + 1u64)
+    }
+    let fwd_local: Set<u64> = Set.new<u64>()
+    let q_fwd: Vec<u64> = []
+    for r in roots {
+        if !pkg_external_dir(found[r].dir) { q_fwd.push(r) }
+    }
+    loop (k: u64 = 0u64) {
+        if k >= q_fwd.len() { break }
+        let cur = q_fwd[k]
+        if fwd_local.insert(cur) {
+            for d in found[cur].manifest.deps {
+                if pkg_dep_index(found, found[cur].dir, d) is Option.Some(v) && !pkg_external_dir(found[v].dir) {
+                    q_fwd.push(v)
+                }
+            }
+        }
+        continue(k + 1u64)
+    }
+    let raw: Vec<str> = []
+    for u in 0..n {
+        if !fwd_local.contains(u) { continue }
+        for d in found[u].manifest.deps {
+            if d.allow_ffi { continue }
+            let Option.Some(v) = pkg_dep_index(found, found[u].dir, d) else { continue }
+            if pkg_external_dir(found[v].dir) || !bwd_local.contains(v) { continue }
+            let label = match d.source {
+                DepSource.Path { path } => path.clone()
+                _ => d.name.clone()
+            }
+            raw.push("${found[u].manifest.name} -> $label")
+        }
+    }
+    lock_names_sorted(raw)
+}
+
+priv fn pkg_dep_ffi_eligible(out: Vec<blood.PkgMeta>, root_idx: u64, dep_idx: u64) -> bool {
+    dep_idx != root_idx && out[dep_idx].is_ffi_dep_eligible()
+}
+
+priv fn pkg_str_insert_sorted(mut out: Vec<str>, s: str) {
+    if s == "" { return }
+    let pos = loop (k: u64 = 0u64) {
+        if k >= out.len() { break k }
+        match s.cmp(out[k]) {
+            Ordering.Equal => return
+            Ordering.Less => break k
+            Ordering.Greater => continue(k + 1u64)
+        }
+    }
+    out.push(s.clone())
+    loop (i: u64 = out.len() - 1u64) {
+        if i <= pos { break }
+        out[i] = out[i - 1u64].clone()
+        continue(i - 1u64)
+    }
+    out[pos] = s.clone()
+}
+
+priv fn pkg_id_insert_sorted(mut out: Vec<blood.PackageId>, id: blood.PackageId) {
+    let pos = loop (k: u64 = 0u64) {
+        if k >= out.len() { break k }
+        let cur = out[k]
+        if cur == id { return }
+        if id.hi < cur.hi || (id.hi == cur.hi && id.lo < cur.lo) { break k }
+        continue(k + 1u64)
+    }
+    out.push(id)
+    loop (i: u64 = out.len() - 1u64) {
+        if i <= pos { break }
+        out[i] = out[i - 1u64]
+        continue(i - 1u64)
+    }
+    out[pos] = id
+}
+
+/// The workspace's packages as `PKG2` stamps them, in load order. Trust is root-vouched: a member
+/// a root `workspace.blood` names keeps the `trust` its manifest claims, and a lone package is
+/// `User` whatever it is called. A member with `ffi` may write FFI only when a program root
+/// reaches it over `allow_ffi` edges (`pkg_native_link`'s own walk): a package no link carries is
+/// never symbols-gated, so granting it FFI would bypass both its parent's edge and its `symbols`.
+/// A root is the member a program entry names, a lone package owning the checkout root, or a member
+/// no other package depends on (a library that is its own program, `pkg/ui` beside `src`).
+/// The root program's `entry`
+/// goes to the member whose name is the longest prefix of it (`ui.desktop.main` to `ui.desktop`
+/// over `ui`, `blood.drive.main` to `blood`), which holds the file defining it. Refuses two members on one root, two members on one name (a dependency edge naming
+/// it would resolve by first match), and a pathspec that reaches another package's files.
+priv fn pkg_table(found: Vec<PkgFound>, vouched: bool, root: Option<PackageManifest>, grants: Vec<Grant>, mode: DiscoveryPurpose) -> Vec<blood.PkgMeta> fails { blood.drive.ManifestRefusal } {
+    let ids = pkg_check_member_entries(found)?
+    if root is Option.Some(rp) && rp.name != "" {
+        let has_root = for f in found { if pkg_at_root(f.dir) { break true } } else { false }
+        if !has_root {
+            for f in found {
+                if pkg_external_dir(f.dir) {
+                    pkg_check_external_against_local(f.dir, f.manifest.name, ".", rp.name)?
+                }
+            }
+        }
+    }
+    let root_entry: str = match root { Option.Some(value) => value.entry.clone(), Option.None => "" }
+    let entries = pkg_resolved_entries(found, root_entry)
+    let out: Vec<blood.PkgMeta> = []
+    for i in 0..found.len() {
+        let f = found[i]
+        let src = pkg_src(f.dir, f.manifest.src)
+        let id = ids[i]
+        let entry = entries[i].clone()
+        let trust = pkg_vouched_trust(src, f.manifest.trust, vouched)
+        let is_external = pkg_external_dir(f.dir)
+        let caps = pkg_caps_declared(f.dir, f.manifest.caps)
+        let test_caps = pkg_test_caps_declared(f.dir, f.manifest.test_caps)
+        out.push(blood.PkgMeta { id, trust, allow_ffi: false, is_root: false, is_external, caps, test_caps, root: src, entry, name: f.manifest.name.clone() })
+    }
+    let roots = pkg_roots_for_entries(found, entries)
+    for r in roots { out[r].is_root = true }
+    let purpose: LoadPurpose = pkg_resolve_purpose(out, mode)
+    let takes_tests = load_purpose_takes_tests(purpose)
+    for i in 0..found.len() {
+        let deps: Vec<str> = []
+        for d in found[i].manifest.deps {
+            let dep_name: str = match pkg_dep_index(found, found[i].dir, d) {
+                Option.Some(j) => found[j].manifest.name.clone()
+                Option.None => d.name.clone()
+            }
+            pkg_str_insert_sorted(mut deps, dep_name)
+        }
+        out[i].deps = move deps
+        // Keep direct `test_deps` populated identically under `Ordinary` and `Test` so frozen
+        // projection keeps `PkgMeta` invariant while `qt_scope_of` gates them to test items and
+        // `.Test`-marked batches. External package tests never load.
+        if !out[i].is_external {
+            let tdeps: Vec<str> = []
+            for d in found[i].manifest.test_deps {
+                let dep_name: str = match pkg_dep_index(found, found[i].dir, d) {
+                    Option.Some(j) => found[j].manifest.name.clone()
+                    Option.None => d.name.clone()
+                }
+                pkg_str_insert_sorted(mut tdeps, dep_name)
+            }
+            out[i].test_deps = move tdeps
+        }
+    }
+    let ord_granted = pkg_local_granted_ffi_matches(found, roots, grants, false)
+    let ord_targets: Vec<u64> = [m.target for m in ord_granted]
+    let ord_seen = pkg_ffi_reachable_with(found, roots, move ord_targets, false)
+    let test_seen = if takes_tests { pkg_ffi_reachable(found, roots, grants, true) } else { Set.new<u64>() }
+    for i in 0..found.len() {
+        let in_seen = if takes_tests { test_seen.contains(i) } else { ord_seen.contains(i) }
+        if in_seen && found[i].manifest.ffi is Option.Some {
+            out[i].allow_ffi = true
+            out[i].caps = out[i].caps | blood.Cap.Ffi.bit()
+        }
+    }
+    // A local test is an entry even when its package has a consumer. Keep direct grants
+    // along ordinary FFI-approved paths without making the member a program root.
+    for r in 0..found.len() {
+        if out[r].is_external || !ord_seen.contains(r) { continue }
+        let granted: Vec<blood.PackageId> = []
+        for d in found[r].manifest.deps {
+            if !d.allow_ffi { continue }
+            let Option.Some(j) = pkg_dep_index(found, found[r].dir, d) else { continue }
+            if pkg_dep_ffi_eligible(out, r, j) {
+                pkg_id_insert_sorted(mut granted, out[j].id)
+            }
+        }
+        out[r].allow_ffi_deps = move granted
+    }
+    // Non-root external pure-Blood wrappers (no own `ffi` block, `!allow_ffi`) may declare `needs`
+    // on direct non-`@indirect` `extern service`s of a `User` dependency `j` whose own `allow_ffi`
+    // is enabled, when the wrapper writes `d.allow_ffi: true` and the root explicitly approved the
+    // edge in the ordinary graph (`ord_seen` / `ord_granted`, matching root `allow_ffi_deps` so
+    // `LoadPurpose.Test` and `LoadPurpose.Ordinary` stay identical for frozen projection).
+    // Unapproved sibling diamonds stay excluded, and external packages cannot use these grants to `provide`.
+    for i in 0..found.len() {
+        if out[i].is_root || out[i].allow_ffi || found[i].manifest.ffi is Option.Some || !pkg_external_dir(found[i].dir) { continue }
+        let via_ffi = ord_seen.contains(i)
+        let granted: Vec<blood.PackageId> = []
+        for d in found[i].manifest.deps {
+            if !d.allow_ffi { continue }
+            let Option.Some(j) = pkg_dep_index(found, found[i].dir, d) else { continue }
+            if !pkg_dep_ffi_eligible(out, i, j) { continue }
+            let approved = if via_ffi { true } else {
+                for m in ord_granted {
+                    if m.target == j && m.parent is Option.Some(p) && p == i { break true }
+                } else { false }
+            }
+            if approved { pkg_id_insert_sorted(mut granted, out[j].id) }
+        }
+        out[i].allow_ffi_deps = move granted
+    }
+    let root_own = match root { Option.Some(r) => pkg_caps_declared(".", r.caps), Option.None => pkg_derived_caps() }
+    pkg_caps_gate_with(found, grants, root_own)?
+    out
+}
+
+/// One fetched package index approved by a root `Grant` along its matching `via` chain.
+/// `parent` is the resolved `found` index of the penultimate hop (`via[via.len() - 2]`).
+priv struct PkgGrantFfiMatch {
+    priv target: u64
+    priv parent: Option<u64> = Option.None
+    priv via: Vec<str>
+}
+
+/// The fetched packages the checkout root's `grants` (its `package.blood`'s, whether or not the
+/// root is a workspace member) approve FFI for from member `i`, as `(target, via)` matches into
+/// `found`: each is a root-owned authority edge, so a granted transitive package's C is reached
+/// without every parent on its chain carrying `allow_ffi` itself. A grant applies where member `i`
+/// writes its first `Dep` itself, and its `via` is followed edge by edge to the cached external
+/// package it names, so a member that never reaches the granted package gains nothing, and a
+/// fetched package starts none. The lock entry still passed `validate_locked_deps` first
+/// (`pkg_check_cached`).
+priv fn pkg_granted_ffi_matches(found: Vec<PkgFound>, i: u64, grants: Vec<Grant>, takes_tests: bool) -> Vec<PkgGrantFfiMatch> {
+    let out: Vec<PkgGrantFfiMatch> = []
+    if pkg_external_dir(found[i].dir) { return out }
+    for g in grants {
+        if !g.allow_ffi || g.via.len() < 2 { continue }
+        let prev: Option<u64> = Option<u64>.None
+        let at: Option<u64> = Option<u64>.Some(i)
+        for hop in 0..g.via.len() {
+            let name = g.via[hop]
+            let Option.Some(k) = at else { break }
+            prev = Option<u64>.Some(k)
+            at = Option<u64>.None
+            for d in found[k].manifest.deps {
+                if d.name == name { at = pkg_dep_index(found, found[k].dir, d); break }
+            }
+            if at is Option.None && hop == 0 && takes_tests {
+                for d in found[k].manifest.test_deps {
+                    if d.name == name { at = pkg_dep_index(found, found[k].dir, d); break }
+                }
+            }
+        }
+        if at is Option.Some(j) && pkg_external_dir(found[j].dir) && found[j].manifest.name == g.via[g.via.len() - 1] {
+            out.push(PkgGrantFfiMatch { target: j, parent: prev, via: g.via.clone() })
+        }
+    }
+    out
+}
+
+/// The fetched packages and matching `via` paths the root's `grants` approve FFI for from every
+/// local member an ordinary `Dep` edge reaches from `starts`, so a pure-Blood member between a
+/// program and the member writing a grant's first `Dep` (`apps/app -> pkg/client -> http`) still
+/// carries the approval. The walk never leaves the workspace (a fetched package starts no grant)
+/// and the local members it crosses gain no FFI themselves: only the granted packages join the
+/// caller's `allow_ffi` walk.
+priv fn pkg_local_granted_ffi_matches(found: Vec<PkgFound>, starts: Vec<u64>, grants: Vec<Grant>, takes_tests: bool) -> Vec<PkgGrantFfiMatch> {
+    let out: Vec<PkgGrantFfiMatch> = []
+    if grants.len() == 0 { return out }
+    let seen: Vec<bool> = []
+    for k in 0..found.len() { seen.push(pkg_external_dir(found[k].dir)) }
+    let work: Vec<u64> = []
+    for s in starts { if !seen[s] && !pkg_external_dir(found[s].dir) { seen[s] = true; work.push(s) } }
+    loop (k: u64 = 0) {
+        if k >= work.len() { break }
+        let m = work[k]
+        if pkg_external_dir(found[m].dir) { continue(k + 1) }
+        let granted = pkg_granted_ffi_matches(found, m, grants, takes_tests)
+        out.append_move(move granted)
+        for d in found[m].manifest.deps {
+            if pkg_dep_index(found, found[m].dir, d) is Option.Some(j) && !seen[j] && !pkg_external_dir(found[j].dir) { seen[j] = true; work.push(j) }
+        }
+        if takes_tests {
+            for d in found[m].manifest.test_deps {
+                if pkg_dep_index(found, found[m].dir, d) is Option.Some(j) && !seen[j] && !pkg_external_dir(found[j].dir) { seen[j] = true; work.push(j) }
+            }
+        }
+        continue(k + 1)
+    }
+    out
+}
+
+/// Fetched package indices returned by `pkg_local_granted_ffi_matches`.
+priv fn pkg_local_granted_ffi(found: Vec<PkgFound>, starts: Vec<u64>, grants: Vec<Grant>, takes_tests: bool) -> Vec<u64> {
+    [m.target for m in pkg_local_granted_ffi_matches(found, starts, grants, takes_tests)]
+}
+
+/// Whether a root grant's `via` is a path the graph really takes: its first name is a root `Dep`,
+/// and every later name is a dependency the fetched manifest before it writes. A grant can only
+/// approve a package where the request actually comes from.
+priv fn pkg_grant_via_ok(root: PackageManifest, found: Vec<PkgFound>, via: Vec<str>) -> bool {
+    if via.len() < 2 { return false }
+    let starts: bool = for e in root.deps { if e.name == via[0] { break true } } else { false }
+    if !starts { return false }
+    for k in 1..via.len() {
+        let hop: bool = false
+        for f in found {
+            if f.manifest.name != via[k - 1] { continue }
+            for e in f.manifest.deps { if e.name == via[k] { hop = true } }
+        }
+        if !hop { return false }
+    }
+    true
+}
+
+/// A member's `trust` as the root vouches for it: the claim holds only where a root `workspace.blood`
+/// named the member and the tree that realm names holds it, and `User` everywhere else.
+priv fn pkg_vouched_trust(root: str, claim: blood.PackageTrust, vouched: bool) -> blood.PackageTrust {
+    if vouched && pkg_trust_root_ok(root, claim) { claim } else { blood.PackageTrust.User }
+}
+
+/// A vouched member's `trust` only where the tree that realm names holds it: `Std` under a standard-
+/// library root, `Compiler` under this checkout's `compiler`. A cloned
+/// `workspace.blood` naming any other directory (or a lone package, whatever it is called) mints
+/// no platform trust, so a peer's manifest alone can never make its code the compiler's.
+priv fn pkg_trust_root_ok(root: str, trust: blood.PackageTrust) -> bool {
+    if !blood.is_platform(trust) { return true }
+    if root == "" { return false }
+    match blood.resolve.realm_file("${root}/x.blood") {
+        blood.resolve.Realm.Std => trust is blood.PackageTrust.Std
+        blood.resolve.Realm.Compiler => trust is blood.PackageTrust.Compiler
+        blood.resolve.Realm.User => false
+    }
+}

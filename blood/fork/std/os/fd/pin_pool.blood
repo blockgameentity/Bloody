@@ -1,0 +1,235 @@
+/// Bounded reference-counted parent-`DirFd` pin pool (`DirPinPool` and `DirPin`).
+namespace std;
+
+// ============================================================================
+// Bounded reference-counted parent-`DirFd` pin pool (`DirPinPool` + `DirPin`)
+// ============================================================================
+
+/// Generation- and pool-checked token referencing one pinned parent `DirFd` inside its owning
+/// `DirPinPool`. Never exposes a raw `i32` descriptor outside `std.os`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.os.DirPin {
+    priv pool_id: u64,
+    priv slot: u32,
+    priv gen: u32,
+}
+
+priv fn std.os.mk_dir_pin(pool_id: u64, slot: u32, gen: u32) -> std.os.DirPin { std.os.DirPin { pool_id, slot, gen } }
+priv fn std.os.dir_pin_pool_id(p: std.os.DirPin) -> u64 { p.pool_id }
+priv fn std.os.dir_pin_slot(p: std.os.DirPin) -> u32 { p.slot }
+priv fn std.os.dir_pin_gen(p: std.os.DirPin) -> u32 { p.gen }
+
+priv fn next_dir_pin_pool_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+@derive(Copy)
+priv struct DirPinSlot {
+    raw_fd: i32,
+    refs: u32,
+    inflight: u32,
+    gen: u32,
+}
+
+priv struct DirPinInner {
+    pool_id: u64,
+    slots: std.Vec<DirPinSlot>,
+    free_list: std.Vec<u32>,
+    pinned: u32,
+    budget: u32,
+}
+
+/// Per-worker bounded pool of reference-counted open parent directory descriptors (`linear` so all
+/// held descriptors must be closed via `DirPinPool.close(move pool)`).
+pub linear struct std.os.DirPinPool {
+    priv cell: std.sync.Mutex<DirPinInner>,
+}
+
+priv fn std.os.mk_pin_pool(budget: u32) -> std.os.DirPinPool {
+    std.os.DirPinPool {
+        cell: std.sync.Mutex.new<DirPinInner>(DirPinInner {
+            pool_id: next_dir_pin_pool_id(), slots: [], free_list: [], pinned: 0u32, budget,
+        }),
+    }
+}
+
+priv fn std.os.pin_pool_cell(pool: std.os.DirPinPool) -> view std.sync.Mutex<DirPinInner> {
+    pool.cell
+}
+
+priv fn std.os.unwrap_pin_pool(move pool: std.os.DirPinPool) -> DirPinInner {
+    match pool { std.os.DirPinPool { cell } => std.sync.Mutex.into_inner<DirPinInner>(move cell) }
+}
+
+priv fn acquire_pin_inner(mut st: DirPinInner, pin: std.os.DirPin) -> i32 {
+    let pid: u64 = std.os.dir_pin_pool_id(pin)
+    if pid == 0u64 || pid != st.pool_id { return -1 }
+    let idx: u64 = std.os.dir_pin_slot(pin).to_u64()
+    if idx >= st.slots.len() { return -1 }
+    let s: DirPinSlot = st.slots[idx]
+    if s.refs == 0u32 || s.gen != std.os.dir_pin_gen(pin) || s.raw_fd < 0 { return -1 }
+    if s.inflight == 0xFFFF_FFFFu32 { return -2 }
+    st.slots[idx].inflight = s.inflight + 1u32
+    s.raw_fd
+}
+
+priv fn retire_pin_slot_inner(mut st: DirPinInner, slot_u32: u32, idx: u64) -> i32 {
+    let s: DirPinSlot = st.slots[idx]
+    let fd: i32 = s.raw_fd
+    let next_gen: u32 = if s.gen == 0xFFFF_FFFFu32 { 1u32 } else { s.gen + 1u32 }
+    st.slots[idx].raw_fd = -1
+    st.slots[idx].refs = 0u32
+    st.slots[idx].inflight = 0u32
+    st.slots[idx].gen = next_gen
+    st.free_list.push(slot_u32)
+    if st.pinned > 0u32 { st.pinned -= 1u32 }
+    fd
+}
+
+/// Acquires an in-flight lease on `pin` under the pool mutex so concurrent `release` calls
+/// cannot close or recycle the underlying descriptor until `release_inflight_pin` runs.
+priv fn acquire_pin_raw(pool: std.os.DirPinPool, pin: std.os.DirPin) -> i32 fails { std.os.Errno } {
+    let raw_dir: i32 = std.os.pin_pool_cell(pool).with(|mut st: DirPinInner| -> i32 {
+        acquire_pin_inner(mut st, pin)
+    })
+    if raw_dir >= 0 { return raw_dir }
+    fail std.os.Errno { code: if raw_dir == -2 { std.os.EAGAIN } else { std.os.EBADF } }
+}
+
+/// Drops one in-flight lease acquired by `acquire_pin_raw`, retiring and closing the descriptor
+/// if all external `refs` were released while the syscall ran.
+priv fn release_inflight_pin(pool: std.os.DirPinPool, pin: std.os.DirPin) needs { std.os.Libc } {
+    let to_close: i32 = std.os.pin_pool_cell(pool).with(|mut st: DirPinInner| -> i32 {
+        let pid: u64 = std.os.dir_pin_pool_id(pin)
+        if pid == 0u64 || pid != st.pool_id { return -1 }
+        let slot_u32: u32 = std.os.dir_pin_slot(pin)
+        let idx: u64 = slot_u32.to_u64()
+        if idx >= st.slots.len() { return -1 }
+        let s: DirPinSlot = st.slots[idx]
+        if s.inflight == 0u32 || s.gen != std.os.dir_pin_gen(pin) { return -1 }
+        let next_in: u32 = s.inflight - 1u32
+        st.slots[idx].inflight = next_in
+        if s.refs == 0u32 && next_in == 0u32 {
+            retire_pin_slot_inner(mut st, slot_u32, idx)
+        } else {
+            -1
+        }
+    })
+    if to_close >= 0 { std.os.close_quiet(wrap_fd_raw(to_close)) }
+}
+
+/// Creates a `DirPinPool` allowing at most `budget` simultaneously open parent descriptors.
+pub fn std.os.DirPinPool.new(budget: u32) -> std.os.DirPinPool {
+    std.os.mk_pin_pool(budget)
+}
+
+/// Number of currently open pinned descriptors in `pool`.
+pub fn std.os.DirPinPool.pinned_count(pool: std.os.DirPinPool) -> u32 {
+    std.os.pin_pool_cell(pool).with(|mut st: DirPinInner| -> u32 { st.pinned })
+}
+
+/// Consumes `dir`: pins it with `refs` outstanding child references when `refs > 0` and
+/// `pool.pinned < pool.budget`, otherwise closes `dir` quietly and returns `None`.
+pub fn std.os.DirPinPool.pin_or_close(
+    pool: std.os.DirPinPool, move dir: std.os.DirFd, refs: u32,
+) -> std.Option<std.os.DirPin> needs { std.os.Libc } {
+    let raw_fd: i32 = unwrap_dir_fd_raw(move dir)
+    if refs == 0u32 {
+        std.os.close_quiet(wrap_fd_raw(raw_fd))
+        return .None
+    }
+    let pinned_opt: std.Option<std.os.DirPin> = std.os.pin_pool_cell(pool).with(|mut st: DirPinInner| -> std.Option<std.os.DirPin> {
+        if st.pinned >= st.budget { return .None }
+        st.pinned += 1u32
+        if st.free_list.len() > 0u64 {
+            let idx: u32 = try { st.free_list.pop()? } catch { std.NotFound {} => 0u32 }
+            let i: u64 = idx.to_u64()
+            let gen: u32 = st.slots[i].gen
+            st.slots[i].raw_fd = raw_fd
+            st.slots[i].refs = refs
+            st.slots[i].inflight = 0u32
+            .Some(std.os.mk_dir_pin(st.pool_id, idx, gen))
+        } else {
+            let idx: u32 = st.slots.len().to_u32()
+            st.slots.push(DirPinSlot { raw_fd, refs, inflight: 0u32, gen: 1u32 })
+            .Some(std.os.mk_dir_pin(st.pool_id, idx, 1u32))
+        }
+    })
+    if pinned_opt is .None {
+        std.os.close_quiet(wrap_fd_raw(raw_fd))
+    }
+    pinned_opt
+}
+
+/// Zero-copy `openat(2)` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) relative to `pin`
+/// directly out of NUL-terminated `buf[off..off + len]`.
+pub fn std.os.DirPinPool.open_dir_at_nofollow_in(
+    pool: std.os.DirPinPool, pin: std.os.DirPin, buf: std.bytes.Bytes, off: u64, len: u64,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let p: RawCPath = cpath_in_bytes(buf, off, len)?
+    let raw_dir: i32 = acquire_pin_raw(pool, pin)?
+    defer release_inflight_pin(pool, pin)
+    wrap_dir_fd_raw(open_raw_at_cpath(raw_dir, buf, off, len, p, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow())?)
+}
+
+/// Zero-copy `fstatat(2)` relative to `pin` directly out of NUL-terminated `buf[off..off + len]`.
+pub fn std.os.DirPinPool.fstatat_in(
+    pool: std.os.DirPinPool, pin: std.os.DirPin,
+    buf: std.bytes.Bytes, off: u64, len: u64, mut st: std.sys.CStat, flags: i32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let p: RawCPath = cpath_in_bytes(buf, off, len)?
+    let raw_dir: i32 = acquire_pin_raw(pool, pin)?
+    defer release_inflight_pin(pool, pin)
+    if std.os.target() is .Windows {
+        std.rt.win_fstatat(raw_dir, buf.view_range(off, off + len), mut st, flags)?
+        return
+    }
+    fstatat_cpath_raw(raw_dir, p, mut st, flags)?
+    check_cpath_nul(buf, off, len)?
+}
+
+/// Zero-copy Linux `statx(2)` relative to `pin` directly out of NUL-terminated `buf[off..off + len]`.
+pub fn std.os.DirPinPool.statx_in(
+    pool: std.os.DirPinPool, pin: std.os.DirPin,
+    buf: std.bytes.Bytes, off: u64, len: u64, flags: i32, mask: u32, mut stx: std.os.StatxBuf,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let p: RawCPath = cpath_in_bytes(buf, off, len)?
+    let raw_dir: i32 = acquire_pin_raw(pool, pin)?
+    defer release_inflight_pin(pool, pin)
+    statx_cpath_raw(raw_dir, p, flags, mask, mut stx)?
+    check_cpath_nul(buf, off, len)?
+}
+
+/// Releases one external reference to `pin`, closing the underlying `DirFd` once both external
+/// `refs` and any in-flight descriptor syscalls reach `0`.
+pub fn std.os.DirPinPool.release(pool: std.os.DirPinPool, pin: std.os.DirPin) needs { std.os.Libc } {
+    let to_close: i32 = std.os.pin_pool_cell(pool).with(|mut st: DirPinInner| -> i32 {
+        let pid: u64 = std.os.dir_pin_pool_id(pin)
+        if pid == 0u64 || pid != st.pool_id { return -1 }
+        let slot_u32: u32 = std.os.dir_pin_slot(pin)
+        let idx: u64 = slot_u32.to_u64()
+        if idx >= st.slots.len() { return -1 }
+        let s: DirPinSlot = st.slots[idx]
+        if s.refs == 0u32 || s.gen != std.os.dir_pin_gen(pin) { return -1 }
+        let next_refs: u32 = s.refs - 1u32
+        st.slots[idx].refs = next_refs
+        if next_refs == 0u32 && s.inflight == 0u32 {
+            retire_pin_slot_inner(mut st, slot_u32, idx)
+        } else {
+            -1
+        }
+    })
+    if to_close >= 0 { std.os.close_quiet(wrap_fd_raw(to_close)) }
+}
+
+/// Closes all remaining pinned descriptors and consumes linear `pool`.
+pub fn std.os.DirPinPool.close(move pool: std.os.DirPinPool) needs { std.os.Libc } {
+    let inner: DirPinInner = std.os.unwrap_pin_pool(move pool)
+    for i in 0..inner.slots.len() {
+        let fd: i32 = inner.slots[i].raw_fd
+        if (inner.slots[i].refs > 0u32 || inner.slots[i].inflight > 0u32) && fd >= 0 {
+            std.os.close_quiet(wrap_fd_raw(fd))
+        }
+    }
+}

@@ -1,0 +1,887 @@
+namespace bench.conc
+
+pub const WS_LISTENER_TOK: u64 = 0xffff_fffeu64
+
+@derive(Copy, std.Eq)
+priv enum WsSrvPhase {
+    Free,
+    Handshake,
+    Open,
+}
+
+priv struct WsSrvConn {
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64 = 0u64,
+    priv phase: WsSrvPhase = WsSrvPhase.Free,
+    priv counted: bool = false,
+    priv want_write: bool = false,
+    priv closing: bool = false,
+}
+
+priv fn ws_srv_flush(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsSrvConn>,
+    mut poller: std.sys.Poller,
+    mut local_tx: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while conns[slot].tx_off < conns[slot].tx.len() {
+        let v = conns[slot].tx.view_of()
+        let off = conns[slot].tx_off
+        let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, v[off..v.len()]) } else { -2i64 }
+        if sent < -1i64 { return false }
+        if sent <= 0i64 { break }
+        let n = sent.to_u64()
+        conns[slot].tx_off += n
+        local_tx += n
+    }
+    if conns[slot].tx_off >= conns[slot].tx.len() {
+        if conns[slot].tx.len() > 0 { conns[slot].tx = std.bytes.Bytes.new(); conns[slot].tx_off = 0u64 }
+        if conns[slot].want_write {
+            if !poll_modify_slot(mut poller, fds, slot, false) { return false }
+            conns[slot].want_write = false
+        }
+        true
+    } else {
+        if !conns[slot].want_write {
+            if !poll_modify_slot(mut poller, fds, slot, true) { return false }
+            conns[slot].want_write = true
+        }
+        true
+    }
+}
+
+priv fn ws_srv_close(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsSrvConn>,
+    mut free: Vec<u32>,
+    mut poller: std.sys.Poller,
+    ctrs: std.sync.Shared<ArenaCounters>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conns[slot].counted {
+        ctr_leave(ctrs)
+        conns[slot].counted = false
+    }
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move prev is .Some(cfd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+        std.sys.Net.close_quiet(move cfd)
+    }
+    if conns[slot].rx.cap() > 0u64 { conns[slot].rx = std.bytes.Bytes.new() }
+    if conns[slot].tx.cap() > 0u64 { conns[slot].tx = std.bytes.Bytes.new() }
+    conns[slot].tx_off = 0u64
+    conns[slot].want_write = false
+    conns[slot].closing = false
+    conns[slot].phase = WsSrvPhase.Free
+    if slot <= std.u32.MAX_U64 { free.push(slot.to_u32()) }
+}
+
+pub fn ws_server_shard(
+    shard: u64,
+    port: u16,
+    target: u64,
+    timeout_ms: u64,
+    port_ch: std.sync.Channel<u16>,
+    ctrs: std.sync.Shared<ArenaCounters>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(loopback_ip(shard)), port), std.sys.ListenOptions { backlog: 4096 }) catch {
+        std.sys.IoError { .. } => {
+            if shard == 0 { let _ = port_ch.send(0u16) }
+            ctr_add_fail(ctrs, 1)
+            ctr_stop(ctrs)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            if shard == 0 { let _ = port_ch.send(0u16) }
+            ctr_add_fail(ctrs, 1)
+            ctr_stop(ctrs)
+            return
+        }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: WS_LISTENER_TOK }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        if shard == 0 { let _ = port_ch.send(0u16) }
+        ctr_add_fail(ctrs, 1)
+        ctr_stop(ctrs)
+        return
+    }
+    let _ = ctr_mark_ready(ctrs)
+    if shard == 0 { let _ = port_ch.send(bound_port) }
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    let conns: Vec<WsSrvConn> = []
+    let free: Vec<u32> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let prev_full = false
+    let local_rx = 0u64
+    let local_tx = 0u64
+    let local_frames = 0u64
+    let local_done = 0u64
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if timeout_ms > 0 { start_ns + timeout_ms * 1_000_000u64 } else { 0u64 }
+
+    while !ctr_is_stopped(ctrs) {
+        if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns { ctr_stop(ctrs); break }
+
+        let acc_n = 0u64
+        let acc_retries = 0u64
+        while acc_n < 512u64 {
+            let cfd = match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => move fd
+                .Err(err) => {
+                    if is_would_block(err) { break }
+                    if is_transient_accept(err) {
+                        acc_retries += 1
+                        if acc_retries >= 64u64 { break }
+                        continue
+                    }
+                    ctr_add_fail(ctrs, 1)
+                    ctr_stop(ctrs)
+                    break
+                }
+            }
+            let slot = match (try free.pop()) {
+                .Ok(raw_idx) => {
+                    let idx = raw_idx.to_u64()
+                    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[idx], .Some(move cfd))
+                    if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                    conns[idx].phase = WsSrvPhase.Handshake
+                    conns[idx].rx.clear()
+                    conns[idx].tx.clear()
+                    conns[idx].tx_off = 0u64
+                    conns[idx].counted = false
+                    conns[idx].want_write = false
+                    conns[idx].closing = false
+                    idx
+                }
+                .Err(_) => {
+                    let idx = fds.len_linear()
+                    fds.push_linear(.Some(move cfd))
+                    conns.push(WsSrvConn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), phase: WsSrvPhase.Handshake })
+                    idx
+                }
+            }
+            let reg_ok = if fds[slot] is .Some(ref_fd) {
+                (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Ok(_)
+            } else { false }
+            if !reg_ok {
+                ctr_add_fail(ctrs, 1)
+                ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                break
+            }
+            acc_n += 1
+        }
+
+        events.clear()
+        let wait_ns = if acc_n >= 512u64 || prev_full { 0u64 } else { 1_000_000u64 }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+        let ev_len = events.len()
+        prev_full = ev_len >= std.sys.POLL_BATCH
+
+        for k in 0..ev_len {
+            let slot = events[k].token.raw
+            if slot == WS_LISTENER_TOK { continue }
+            if slot >= conns.len() || conns[slot].phase is WsSrvPhase.Free { continue }
+            let ev_read = events[k].readable || events[k].hangup || events[k].error
+
+            if conns[slot].want_write {
+                if !ws_srv_flush(slot, mut fds, mut conns, mut poller, mut local_tx) {
+                    if conns[slot].closing { local_done += 1 } else { ctr_add_fail(ctrs, 1) }
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+                if conns[slot].closing && !conns[slot].want_write {
+                    local_done += 1
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+            }
+
+            if !ev_read { continue }
+            let got = if fds[slot] is .Some(ref_fd) { recv_nb(ref_fd, mut conns[slot].rx, 512) } else { -2i64 }
+            if got == 0i64 || got < -1i64 {
+                if got < -1i64 && !conns[slot].closing {
+                    ctr_add_fail(ctrs, 1)
+                } else if conns[slot].phase is WsSrvPhase.Open {
+                    local_done += 1
+                }
+                ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                continue
+            }
+            if got > 0i64 { local_rx += got.to_u64() }
+
+            if conns[slot].phase is WsSrvPhase.Handshake {
+                let .Some(hend) = find_head_end(conns[slot].rx.view_of()) else { continue }
+                let head_txt = std.bytes.to_str(conns[slot].rx.view_of()[0u64..hend]) ?? ""
+                conns[slot].rx.consume(hend)
+                if conns[slot].rx.len() == 0 { conns[slot].rx = std.bytes.Bytes.new() }
+                let req_path = parse_get_target(head_txt) ?? "/"
+                if req_path == "/__stop" {
+                    ctr_stop(ctrs)
+                    let ok_wire = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    conns[slot].tx.push_bytes(ok_wire.view_of())
+                    let _ = ws_srv_flush(slot, mut fds, mut conns, mut poller, mut local_tx)
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    break
+                }
+                let .Some(key) = parse_header_ci(head_txt, "sec-websocket-key") else {
+                    ctr_add_fail(ctrs, 1)
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+                let accept = http.websocket_accept_key(key)
+                let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                conns[slot].tx.push_bytes(std.bytes.of_str(reply).view_of())
+                conns[slot].phase = WsSrvPhase.Open
+                let cur = ctr_enter(ctrs)
+                conns[slot].counted = true
+                if target == 0 || cur >= target { ctr_release(ctrs) }
+                if !ws_srv_flush(slot, mut fds, mut conns, mut poller, mut local_tx) {
+                    ctr_add_fail(ctrs, 1)
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+            }
+
+            if conns[slot].phase is WsSrvPhase.Open && conns[slot].rx.len() > 0 {
+                let drop_conn = false
+                loop {
+                    let dec = http.ws_decode_frame(conns[slot].rx.view_of(), 65_536)
+                    match move dec {
+                        http.WsDecoded.Incomplete => break
+                        http.WsDecoded.Frame { frame, consumed } => {
+                            conns[slot].rx.consume(consumed)
+                            if frame.opcode == http.WS_OPCODE_CLOSE {
+                                let empty_p: [u8; 0] = []
+                                http.ws_encode_frame_into(mut conns[slot].tx, true, http.WS_OPCODE_CLOSE, empty_p, .None)
+                                conns[slot].closing = true
+                                break
+                            } else if frame.opcode == http.WS_OPCODE_PING {
+                                http.ws_encode_frame_into(mut conns[slot].tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                                local_frames += 1
+                            } else if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                                http.ws_encode_frame_into(mut conns[slot].tx, true, frame.opcode, frame.payload.view_of(), .None)
+                                local_frames += 1
+                            }
+                        }
+                        http.WsDecoded.TooLarge { .. } | http.WsDecoded.Malformed => {
+                            drop_conn = true
+                            break
+                        }
+                    }
+                }
+                if conns[slot].rx.len() == 0 { conns[slot].rx = std.bytes.Bytes.new() }
+                if drop_conn {
+                    ctr_add_fail(ctrs, 1)
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+                if !ws_srv_flush(slot, mut fds, mut conns, mut poller, mut local_tx) {
+                    if conns[slot].closing { local_done += 1 } else { ctr_add_fail(ctrs, 1) }
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                    continue
+                }
+                if conns[slot].closing && !conns[slot].want_write {
+                    local_done += 1
+                    ws_srv_close(slot, mut fds, mut conns, mut free, mut poller, ctrs)
+                }
+            }
+        }
+    }
+
+    ctr_add_done(ctrs, local_done)
+    ctr_add_frames(ctrs, local_frames)
+    ctr_add_bytes(ctrs, local_rx, local_tx)
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(cfd) { std.sys.Net.close_quiet(move cfd) }
+    }
+}
+
+pub fn run_ws_server(port: u16, shards_in: u64, target: u64, timeout_ms: u64, ready_file: str) -> CounterSnap
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let shards = std.num.clamp<u64>(shards_in, 1, 63)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let port_ch = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release<u16>(move port_ch)
+    let cg0 = read_cgroup_cpu_stat()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork {
+            let cs = ctrs.share()
+            defer std.sync.Shared.release<ArenaCounters>(move cs)
+            ws_server_shard(0, port, target, timeout_ms, port_ch, cs)
+        })
+        let actual_port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+        if actual_port != 0u16 {
+            for s in 1..shards {
+                tasks.push_linear(fork {
+                    let cs = ctrs.share()
+                    defer std.sync.Shared.release<ArenaCounters>(move cs)
+                    ws_server_shard(s, actual_port, target, timeout_ms, port_ch, cs)
+                })
+            }
+            wait_shards_ready(ctrs, shards, 0u64)
+            if !ctr_is_stopped(ctrs) {
+                let ready_line = "READY port=$actual_port shards=$shards"
+                if ready_file.len() > 0 {
+                    let _ = try std.sys.Fs.write_atomic(ready_file, std.bytes.of_str("$ready_line\n").view_of())
+                }
+                println(ready_line)
+            }
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+
+    let snap = ctr_snap(ctrs)
+    let cg1 = read_cgroup_cpu_stat()
+    let thr_us = if cg1.2 > cg0.2 { cg1.2 - cg0.2 } else { 0 }
+    let met = if snap.released { "true" } else { "false" }
+    println("{\"suite\":\"ws\",\"role\":\"server\",\"target\":$target,\"shards\":$shards,\"peak_open\":${snap.peak},\"barrier_met\":$met,\"closed_conns\":${snap.completed},\"frames_ok\":${snap.frames_ok},\"failed\":${snap.failed},\"bytes_rx\":${snap.bytes_rx},\"bytes_tx\":${snap.bytes_tx},\"rss_kib\":${read_vm_hwm_kib()},\"cpu_ms\":${read_cpu_ms()},\"cgroup_throttled_us\":$thr_us}")
+    snap
+}
+
+@derive(Copy, std.Eq)
+priv enum WsCliPhase {
+    Connecting,
+    Handshaking,
+    WaitingBarrier,
+    Messaging,
+    Closing,
+    Done,
+}
+
+priv struct WsCliConn {
+    priv client: http.WsClient,
+    priv id: u64 = 0u64,
+    priv msg_start_ns: u64 = 0u64,
+    priv round_sent: u32 = 0u32,
+    priv phase: WsCliPhase = WsCliPhase.Done,
+    priv want_write: bool = false,
+    priv counted: bool = false,
+}
+
+priv fn ws_cli_update_interest(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsCliConn>,
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Poll } {
+    let need_w = conns[slot].client.has_tx()
+    if need_w != conns[slot].want_write {
+        if !poll_modify_slot(mut poller, fds, slot, need_w) { return false }
+        conns[slot].want_write = need_w
+    }
+    true
+}
+
+priv fn ws_cli_flush(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsCliConn>,
+    mut poller: std.sys.Poller,
+    mut local_tx: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while conns[slot].client.has_tx() {
+        let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, conns[slot].client.tx_view()) } else { -2i64 }
+        if sent < -1i64 { return false }
+        if sent <= 0i64 { break }
+        let n = sent.to_u64()
+        conns[slot].client.consume_tx(n)
+        local_tx += n
+    }
+    ws_cli_update_interest(slot, mut fds, mut conns, mut poller)
+}
+
+/// Sends `data` straight from a shard-local scratch slice after flushing any queued `client.tx`
+/// bytes (preserving wire order), spilling only an unsent tail into `client.tx`.
+priv fn ws_cli_send_scratch(
+    slot: u64,
+    data: [u8],
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsCliConn>,
+    mut poller: std.sys.Poller,
+    mut local_tx: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while conns[slot].client.has_tx() {
+        let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, conns[slot].client.tx_view()) } else { -2i64 }
+        if sent < -1i64 { return false }
+        if sent <= 0i64 { break }
+        let n = sent.to_u64()
+        conns[slot].client.consume_tx(n)
+        local_tx += n
+    }
+    if conns[slot].client.has_tx() {
+        conns[slot].client.push_unsent_tx(data)
+    } else {
+        let off = 0u64
+        while off < data.len() {
+            let sent = if fds[slot] is .Some(ref_fd) { send_slice_nb(ref_fd, data[off..data.len()]) } else { -2i64 }
+            if sent < -1i64 { return false }
+            if sent <= 0i64 { break }
+            let n = sent.to_u64()
+            off += n
+            local_tx += n
+        }
+        if off < data.len() {
+            conns[slot].client.push_unsent_tx(data[off..data.len()])
+        }
+    }
+    ws_cli_update_interest(slot, mut fds, mut conns, mut poller)
+}
+
+priv fn ws_mask_for(id: u64, round: u64) -> [u8; 4] {
+    let m = mix64(id ^ mix64(round + 1u64))
+    let b0 = (m & 0xffu64).to_u8()
+    let b1 = ((m >> 8) & 0xffu64).to_u8()
+    let b2 = ((m >> 16) & 0xffu64).to_u8()
+    let b3 = ((m >> 24) & 0xffu64).to_u8()
+    if b0 == 0u8 && b1 == 0u8 && b2 == 0u8 && b3 == 0u8 { [1u8, 2u8, 3u8, 4u8] } else { [b0, b1, b2, b3] }
+}
+
+priv fn ws_nonce_for(id: u64) -> [u8; 16] {
+    let lo = mix64(id + 0x1234u64)
+    let hi = mix64(lo ^ 0x5678u64)
+    let out = [0u8; 16]
+    for i in 0..8 {
+        out[i] = ((lo >> (i * 8)) & 0xffu64).to_u8()
+        out[8 + i] = ((hi >> (i * 8)) & 0xffu64).to_u8()
+    }
+    out
+}
+
+priv fn ws_cli_close(
+    slot: u64,
+    mut fds: Vec<Option<std.os.Fd>>,
+    mut conns: Vec<WsCliConn>,
+    mut poller: std.sys.Poller,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    mut active: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conns[slot].counted { ctr_leave(ctrs); conns[slot].counted = false }
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move prev is .Some(cfd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
+        std.sys.Net.close_quiet(move cfd)
+    }
+    conns[slot].client = http.WsClient.closed()
+    conns[slot].want_write = false
+    conns[slot].phase = WsCliPhase.Done
+    if active > 0 { active -= 1 }
+}
+
+/// Multiplexes `count` sans-I/O `http.WsClient` state machines on one `std.sys.Poll` loop.
+priv fn ws_client_shard(
+    shard: u64,
+    shards: u64,
+    port: u16,
+    count: u64,
+    global_target: u64,
+    rounds: u64,
+    timeout_ms: u64,
+    ctrs: std.sync.Shared<ArenaCounters>,
+    lats_out: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if count == 0 {
+        let _ = ctr_mark_ready(ctrs)
+        return
+    }
+    if rounds > std.u32.MAX_U64 {
+        let _ = ctr_mark_ready(ctrs)
+        ctr_add_fail(ctrs, count)
+        return
+    }
+    let ip = loopback_ip(shard)
+    let host = loopback_str(shard)
+    let deadline_ns = if timeout_ms > 0 { std.sys.Clock.now() + timeout_ms * 1_000_000u64 } else { 0u64 }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => {
+            let _ = ctr_mark_ready(ctrs)
+            ctr_add_fail(ctrs, count)
+            return
+        }
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let ready = ctr_mark_ready(ctrs)
+    if ready < shards {
+        wait_shards_ready(ctrs, shards, deadline_ns)
+    }
+    if ctr_is_stopped(ctrs) {
+        ctr_add_fail(ctrs, count)
+        return
+    }
+
+    let fds = Vec.with_capacity<Option<std.os.Fd>>(count)
+    let conns: Vec<WsCliConn> = Vec.with_capacity(count)
+    let waiting: Vec<u32> = Vec.with_capacity(count)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let ws_events: Vec<http.WsEvent> = Vec.with_capacity(4)
+    let rx_tmp = std.bytes.Bytes.with_capacity(2048)
+    let tx_scratch = std.bytes.Bytes.with_capacity(512)
+    let local_lats: Vec<u64> = []
+    let lat_stride = std.num.max<u64>((count * std.num.max<u64>(rounds, 1)) / 4096u64, 1u64)
+    let empty_hdrs: [(str, str); 0] = []
+    let ws_cfg = http.WsClientConfig { max_frame_bytes: 4096, max_message_bytes: 4096 }
+
+    let started = 0u64
+    let active = 0u64
+    let barrier_started = false
+    let prev_full = false
+    let local_done = 0u64
+    let local_fail = 0u64
+    let local_frames = 0u64
+    let local_ck = 0u64
+    let local_rx = 0u64
+    let local_tx = 0u64
+
+    while !ctr_is_stopped(ctrs) && (started < count || active > 0) && (deadline_ns == 0 || std.sys.Clock.now() < deadline_ns) {
+        let batch = 0u64
+        while started < count && batch < 256u64 {
+            let gid = shard + started * shards
+            started += 1
+            batch += 1
+            match (try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port))) {
+                .Ok(cs) => {
+                    let (fd, connected) = match move cs {
+                        std.os.TcpConnectStart.Connected { fd } => (move fd, true)
+                        std.os.TcpConnectStart.InProgress { fd } => (move fd, false)
+                    }
+                    if connected {
+                        tx_scratch.clear()
+                        let .Ok(cli) = (try http.WsClient.connect_into(host, "/ws", ws_nonce_for(gid), empty_hdrs, .None, ws_cfg, mut tx_scratch)) else {
+                            std.sys.Net.close_quiet(move fd)
+                            local_fail += 1
+                            continue
+                        }
+                        let off = 0u64
+                        let send_err = false
+                        let wire = tx_scratch.view_of()
+                        while off < wire.len() {
+                            let sent = send_slice_nb(fd, wire[off..wire.len()])
+                            if sent < -1i64 { send_err = true; break }
+                            if sent <= 0i64 { break }
+                            let n = sent.to_u64()
+                            off += n
+                            local_tx += n
+                        }
+                        if send_err {
+                            std.sys.Net.close_quiet(move fd)
+                            local_fail += 1
+                            continue
+                        }
+                        if off < wire.len() {
+                            cli.push_unsent_tx(wire[off..wire.len()])
+                        }
+                        let need_w = cli.has_tx()
+                        let slot = fds.len_linear()
+                        fds.push_linear(.Some(move fd))
+                        conns.push(WsCliConn { client: move cli, id: gid, phase: WsCliPhase.Handshaking, want_write: need_w })
+                        active += 1
+                        let init_flags: std.sys.Interest = if need_w {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        }
+                        let reg_ok = if fds[slot] is .Some(ref_fd) {
+                            (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, init_flags)) is .Ok(_)
+                        } else { false }
+                        if !reg_ok {
+                            local_fail += 1
+                            ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        }
+                    } else {
+                        let slot = fds.len_linear()
+                        fds.push_linear(.Some(move fd))
+                        conns.push(WsCliConn { client: http.WsClient.closed(), id: gid, phase: WsCliPhase.Connecting, want_write: true })
+                        active += 1
+                        let reg_ok = if fds[slot] is .Some(ref_fd) {
+                            (try std.sys.Poll.register_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Writable))) is .Ok(_)
+                        } else { false }
+                        if !reg_ok {
+                            local_fail += 1
+                            ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        }
+                    }
+                }
+                .Err(_) => { local_fail += 1 }
+            }
+        }
+
+        // Once all global_target WS connections are upgraded, release messaging/close.
+        if !barrier_started && ctr_is_released(ctrs) {
+            barrier_started = true
+            let now = std.sys.Clock.now()
+            for wi in 0..waiting.len() {
+                let s = waiting[wi].to_u64()
+                if !(conns[s].phase is WsCliPhase.WaitingBarrier) { continue }
+                tx_scratch.clear()
+                if rounds == 0 {
+                    let _ = try conns[s].client.close_into(http.WsClose.normal(), ws_mask_for(conns[s].id, 0), mut tx_scratch)
+                    if !ws_cli_send_scratch(s, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                        local_fail += 1
+                        ws_cli_close(s, mut fds, mut conns, mut poller, ctrs, mut active)
+                    } else if conns[s].client.has_tx() {
+                        conns[s].phase = WsCliPhase.Closing
+                    } else {
+                        local_done += 1
+                        local_ck = checksum_add(local_ck, checksum_tag(conns[s].id, 0))
+                        ws_cli_close(s, mut fds, mut conns, mut poller, ctrs, mut active)
+                    }
+                } else {
+                    conns[s].phase = WsCliPhase.Messaging
+                    conns[s].round_sent = 1u32
+                    conns[s].msg_start_ns = now
+                    let msg = "p-${conns[s].id}-1"
+                    let _ = try conns[s].client.send_text_into(msg, ws_mask_for(conns[s].id, 1), mut tx_scratch)
+                    if !ws_cli_send_scratch(s, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                        local_fail += 1
+                        ws_cli_close(s, mut fds, mut conns, mut poller, ctrs, mut active)
+                    }
+                }
+            }
+            waiting.clear()
+        }
+
+        if active == 0 && started >= count { break }
+        let drain = 0u64
+        loop {
+            events.clear()
+            let wait_ns = if drain > 0u64 || prev_full || started < count { 0u64 } else { 1_000_000u64 }
+            let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+            let ev_len = events.len()
+            prev_full = ev_len >= std.sys.POLL_BATCH
+            if ev_len == 0u64 { break }
+            let ev_now = std.sys.Clock.now()
+
+            for k in 0..ev_len {
+                let slot = events[k].token.raw
+                if slot >= conns.len() || conns[slot].phase is WsCliPhase.Done { continue }
+                let ev_read = events[k].readable || events[k].hangup || events[k].error
+
+                if conns[slot].phase is WsCliPhase.Connecting {
+                    let ok = if fds[slot] is .Some(ref_fd) { (try std.sys.Net.connect_finish(ref_fd)) is .Ok(_) } else { false }
+                    if !ok {
+                        local_fail += 1
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        continue
+                    }
+                    tx_scratch.clear()
+                    let .Ok(cli) = (try http.WsClient.connect_into(host, "/ws", ws_nonce_for(conns[slot].id), empty_hdrs, .None, ws_cfg, mut tx_scratch)) else {
+                        local_fail += 1
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        continue
+                    }
+                    conns[slot].client = move cli
+                    conns[slot].phase = WsCliPhase.Handshaking
+                    if !ws_cli_send_scratch(slot, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                        local_fail += 1
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        continue
+                    }
+                } else if conns[slot].want_write {
+                    if !ws_cli_flush(slot, mut fds, mut conns, mut poller, mut local_tx) {
+                        local_fail += 1
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        continue
+                    }
+                    if conns[slot].phase is WsCliPhase.Closing && !conns[slot].want_write {
+                        local_done += 1
+                        if rounds == 0 { local_ck = checksum_add(local_ck, checksum_tag(conns[slot].id, 0)) }
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                        continue
+                    }
+                }
+
+                if !ev_read { continue }
+                rx_tmp.clear()
+                let got = if fds[slot] is .Some(ref_fd) { recv_nb(ref_fd, mut rx_tmp, 2048) } else { -2i64 }
+                if got == 0i64 || got < -1i64 {
+                    if conns[slot].phase is WsCliPhase.Closing && got == 0i64 && !conns[slot].want_write {
+                        local_done += 1
+                        if rounds == 0 { local_ck = checksum_add(local_ck, checksum_tag(conns[slot].id, 0)) }
+                    } else if !(conns[slot].phase is WsCliPhase.Done) {
+                        local_fail += 1
+                    }
+                    ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                    continue
+                }
+                if conns[slot].phase is WsCliPhase.Closing { continue }
+                if got <= 0i64 { continue }
+                local_rx += got.to_u64()
+
+                ws_events.clear()
+                if (try conns[slot].client.receive(rx_tmp.view_of(), mut ws_events)) is .Err(_) {
+                    local_fail += 1
+                    ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                    continue
+                }
+
+                let finished = false
+                let errored = false
+                for ei in 0..ws_events.len() {
+                    match ws_events[ei] {
+                        http.WsEvent.Opened { .. } => {
+                            if !conns[slot].counted {
+                                let cur = ctr_enter(ctrs)
+                                conns[slot].counted = true
+                                if cur >= global_target { ctr_release(ctrs) }
+                            }
+                            if ctr_is_released(ctrs) {
+                                tx_scratch.clear()
+                                if rounds == 0 {
+                                    let _ = try conns[slot].client.close_into(http.WsClose.normal(), ws_mask_for(conns[slot].id, 0), mut tx_scratch)
+                                    if !ws_cli_send_scratch(slot, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                                        errored = true
+                                    } else {
+                                        finished = true
+                                    }
+                                    break
+                                } else {
+                                    conns[slot].phase = WsCliPhase.Messaging
+                                    conns[slot].round_sent = 1u32
+                                    conns[slot].msg_start_ns = ev_now
+                                    let msg = "p-${conns[slot].id}-1"
+                                    let _ = try conns[slot].client.send_text_into(msg, ws_mask_for(conns[slot].id, 1), mut tx_scratch)
+                                    if !ws_cli_send_scratch(slot, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                                        errored = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                conns[slot].phase = WsCliPhase.WaitingBarrier
+                                if slot <= std.u32.MAX_U64 { waiting.push(slot.to_u32()) }
+                            }
+                        }
+                        http.WsEvent.Message(msg) => {
+                            let rs = conns[slot].round_sent.to_u64()
+                            let exp = "p-${conns[slot].id}-$rs"
+                            let matched = match msg {
+                                http.WsMessage.Text(txt) => txt == exp
+                                http.WsMessage.Binary(_) => false
+                            }
+                            if !matched {
+                                errored = true
+                                break
+                            }
+                            local_frames += 1
+                            local_ck = checksum_add(local_ck, checksum_tag(conns[slot].id, rs))
+                            if local_frames % lat_stride == 0u64 && local_lats.len() < 4096u64 {
+                                let dt_us = if ev_now > conns[slot].msg_start_ns { (ev_now - conns[slot].msg_start_ns) / 1000u64 } else { 0u64 }
+                                local_lats.push(dt_us)
+                            }
+                            tx_scratch.clear()
+                            if rs >= rounds {
+                                let _ = try conns[slot].client.close_into(http.WsClose.normal(), ws_mask_for(conns[slot].id, rounds + 1), mut tx_scratch)
+                                if !ws_cli_send_scratch(slot, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                                    errored = true
+                                } else {
+                                    finished = true
+                                }
+                                break
+                            } else {
+                                let next_r = rs + 1u64
+                                conns[slot].round_sent = next_r.to_u32()
+                                conns[slot].msg_start_ns = ev_now
+                                let next_msg = "p-${conns[slot].id}-$next_r"
+                                let _ = try conns[slot].client.send_text_into(next_msg, ws_mask_for(conns[slot].id, next_r), mut tx_scratch)
+                                if !ws_cli_send_scratch(slot, tx_scratch.view_of(), mut fds, mut conns, mut poller, mut local_tx) {
+                                    errored = true
+                                    break
+                                }
+                            }
+                        }
+                        http.WsEvent.Closed(_) => {
+                            if !finished { errored = true }
+                        }
+                        http.WsEvent.Ping(_) | http.WsEvent.Pong(_) => ()
+                    }
+                }
+                if !errored && conns[slot].want_write {
+                    if !ws_cli_flush(slot, mut fds, mut conns, mut poller, mut local_tx) { errored = true }
+                }
+                if errored {
+                    local_fail += 1
+                    ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                } else if finished {
+                    if conns[slot].client.has_tx() {
+                        conns[slot].phase = WsCliPhase.Closing
+                    } else {
+                        local_done += 1
+                        if rounds == 0 { local_ck = checksum_add(local_ck, checksum_tag(conns[slot].id, 0)) }
+                        ws_cli_close(slot, mut fds, mut conns, mut poller, ctrs, mut active)
+                    }
+                }
+            }
+            drain += 1u64
+            if !prev_full || drain >= 16u64 || ctr_is_stopped(ctrs) || (active == 0 && started >= count) || (!barrier_started && ctr_is_released(ctrs)) {
+                break
+            }
+        }
+    }
+
+    if active > 0 { local_fail += active }
+    if started < count { local_fail += count - started }
+    ctr_add_done(ctrs, local_done)
+    ctr_add_fail(ctrs, local_fail)
+    ctr_add_frames(ctrs, local_frames)
+    ctr_add_bytes(ctrs, local_rx, local_tx)
+    ctr_add_checksum(ctrs, local_ck)
+    std.sync.Shared.with_mutex<Vec<u64>, ()>(lats_out, |mut all_l| {
+        for i in 0..local_lats.len() { all_l.push(local_lats[i]) }
+    })
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move opt =>
+        if move opt is .Some(cfd) { std.sys.Net.close_quiet(move cfd) }
+    }
+}
+
+pub fn run_ws_client(port: u16, shards_in: u64, target: u64, rounds: u64, timeout_ms: u64) -> CounterSnap
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let shards = std.num.clamp<u64>(shards_in, 1, 63)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let lats = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex<Vec<u64>>(move lats)
+    let cg0 = read_cgroup_cpu_stat()
+    let t0 = std.sys.Clock.now()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for s in 0..shards {
+            let sc = shard_share(target, shards, s)
+            tasks.push_linear(fork {
+                let cs = ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ls = lats.share()
+                defer std.sync.Shared.release_mutex<Vec<u64>>(move ls)
+                ws_client_shard(s, shards, port, sc, target, rounds, timeout_ms, cs, ls)
+            })
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let wall_ms = wall_ns / 1_000_000u64
+    let (p50, p99) = std.sync.Shared.with_mutex<Vec<u64>, (u64, u64)>(lats, |mut v| {
+        v.sort_u64()
+        let sl = v.view_of()
+        (pct_sorted(sl, 50, 100), pct_sorted(sl, 99, 100))
+    })
+    let snap = ctr_snap(ctrs)
+    let cg1 = read_cgroup_cpu_stat()
+    let thr_us = if cg1.2 > cg0.2 { cg1.2 - cg0.2 } else { 0 }
+    let bpc = if target > 0 { (snap.bytes_rx + snap.bytes_tx) / target } else { 0 }
+    println("{\"suite\":\"ws\",\"role\":\"client\",\"target\":$target,\"rounds\":$rounds,\"shards\":$shards,\"peak_open\":${snap.peak},\"completed\":${snap.completed},\"frames_ok\":${snap.frames_ok},\"failed\":${snap.failed},\"wall_ms\":$wall_ms,\"p50_us\":$p50,\"p99_us\":$p99,\"bytes_per_conn\":$bpc,\"checksum\":${snap.checksum},\"rss_kib\":${read_vm_hwm_kib()},\"cpu_ms\":${read_cpu_ms()},\"cgroup_throttled_us\":$thr_us}")
+    snap
+}

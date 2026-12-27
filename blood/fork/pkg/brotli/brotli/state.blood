@@ -1,0 +1,540 @@
+/// Block switching, meta-block and decoder state, context/distance helpers, and dictionary words.
+namespace brotli
+
+/// One block category's switching state: how many block types exist, which is current, the type
+/// before it (a block type symbol of 0 returns to it), the items left in the block, and the two
+/// prefix codes a switch reads.
+pub struct BlockState {
+    pub ntypes: u64
+    pub current: u64
+    pub previous: u64
+    pub count: u64
+    pub type_code: Huffman
+    pub len_code: Huffman
+}
+
+priv fn block_state_empty() -> BlockState {
+    BlockState {
+        ntypes: 1,
+        current: 0,
+        previous: 1,
+        count: WHOLE_BLOCK,
+        type_code: huffman_empty(),
+        len_code: huffman_empty(),
+    }
+}
+
+/// Remainder of NBLTYPESx (RFC 7932 section 9.2) after its leading `1` bit has been consumed.
+@cold
+priv fn read_ntypes_gt1(input: [u8], mut d: Decoder) -> u64 fails { Error } {
+    let n: u64 = take(input, mut d.bits, 3)?
+    if n == 0 { return 2 }
+    (1u64 << n) + 1 + take(input, mut d.bits, n)?
+}
+
+/// NBLTYPESx (RFC 7932 section 9.2): one fixed code for 1 and 2, else (1 << n) + 1 + extra.
+@inline
+priv fn read_ntypes(input: [u8], mut d: Decoder) -> u64 fails { Error } {
+    if take(input, mut d.bits, 1)? == 0 { return 1 }
+    read_ntypes_gt1(input, mut d)?
+}
+
+/// One block count: a 26-symbol prefix code plus 2..24 extra bits (RFC 7932 section 6).
+priv fn read_block_count(input: [u8], mut d: Decoder, code: Huffman) -> u64 fails { Error } {
+    let sym: u64 = hdecode(input, mut d.bits, code)?.to_u64()
+    if sym >= 26 { fail Error.InvalidStream }
+    BLOCK_OFF[sym].to_u64() + take(input, mut d.bits, BLOCK_EXTRA[sym].to_u64())?
+}
+
+/// A block switch command: a block type symbol and the new block count.
+@cold
+priv fn block_switch(input: [u8], mut d: Decoder, mut b: BlockState) fails { Error } {
+    // A category with one block type has no switch code; a stream that tries to switch is invalid.
+    if b.ntypes < 2 { fail Error.InvalidStream }
+    let sym: u64 = hdecode(input, mut d.bits, b.type_code)?.to_u64()
+    let next: u64 = if sym == 0 {
+        b.previous
+    } else if sym == 1 {
+        if b.current + 1 == b.ntypes { 0 } else { b.current + 1 }
+    } else {
+        if sym - 2 >= b.ntypes { fail Error.InvalidStream }
+        sym - 2
+    }
+    b.previous = b.current
+    b.current = next
+    b.count = read_block_count(input, mut d, b.len_code)?
+}
+
+/// Reads a context map (RFC 7932 section 7.3) into `map[0..size]`: zero-run codes, then optional
+/// inverse move-to-front. Caller guarantees `map[0..size]` is zeroed on entry.
+@overflow(wrap)
+priv fn read_context_map_into(
+    input: [u8],
+    mut d: Decoder,
+    size: u64,
+    ntrees: u64,
+    mut sc: HuffScratch,
+    mut map: [u8],
+) fails { Error } {
+    if ntrees <= 1u64 { return }
+    let rlemax: u64 = if take(input, mut d.bits, 1u64)? == 0u64 { 0u64 } else { take(input, mut d.bits, 4u64)? + 1u64 }
+    let cm_tbl: [u16; 1088] = [0u16; 1088]
+    let _ = read_prefix_code_u16(input, mut d, ntrees + rlemax, mut sc, mut cm_tbl)?
+    let has8: bool = input.len >= 8u64
+    let in_lim8: u64 = if has8 { input.len - 8u64 } else { 0u64 }
+    let at: u64 = d.bits.at
+    let buffer: u64 = d.bits.buffer
+    let count: u64 = d.bits.count
+    let written: u64 = 0u64
+    while written < size {
+        let sym: u64 = hdecode_u16_inline(input, in_lim8, has8, cm_tbl, 0u64, mut at, mut buffer, mut count)?
+        if sym == 0u64 {
+            written += 1u64
+        } else if sym <= rlemax {
+            let reps: u64 = (1u64 << sym) + take_reg(input, in_lim8, has8, mut at, mut buffer, mut count, sym)?
+            if written + reps > size { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+            written += reps
+        } else {
+            let value: u64 = sym - rlemax
+            if value >= ntrees { d.bits = Bits { at: at, buffer: buffer, count: count }; fail Error.InvalidStream }
+            map[written] = value.to_u8()
+            written += 1u64
+        }
+    }
+    d.bits = Bits { at: at, buffer: buffer, count: count }
+    if take(input, mut d.bits, 1u64)? == 1u64 {
+        let mtf: [u8; 256] = [0u8; 256]
+        let i: u64 = 0u64
+        while i < 256u64 { mtf[i] = i.to_u8(); i += 1u64 }
+        let k: u64 = 0u64
+        while k < size {
+            let index: u64 = map[k].to_u64()
+            let value: u8 = mtf[index]
+            map[k] = value
+            let j: u64 = index
+            while j > 0u64 {
+                mtf[j] = mtf[j - 1u64]
+                j -= 1u64
+            }
+            mtf[0u64] = value
+            k += 1u64
+        }
+    }
+}
+
+/// Block-switching state for a meta-block whose flattened prefix tables live in borrowed slices.
+priv struct MetaBlocks {
+    priv mlen: u64
+    priv lblk: BlockState
+    priv iblk: BlockState
+    priv dblk: BlockState
+    priv npostfix: u64
+    priv ndirect: u64
+}
+
+/// Decoding state shared by every meta-block: the bit reader, the window size in bytes, the
+/// caller's cap, the output byte the stream started at, and the four last distances (RFC 7932
+/// section 4), newest first.
+@derive(Copy)
+pub struct Decoder {
+    pub bits: Bits
+    pub window: u64
+    pub max_out: u64
+    pub base: u64
+    pub dist: [u64; 4]
+    pub p1: u8
+    pub p2: u8
+}
+
+/// A decoder over a stream that starts writing at byte `base` of its output buffer.
+pub fn Decoder.new(max_out: u64, base: u64) -> Decoder {
+    Decoder { bits: Bits.empty(), window: 0, max_out: max_out, base: base, dist: [4, 11, 15, 16], p1: 0, p2: 0 }
+}
+
+@inline
+priv fn guard_out(max_out: u64, base: u64, out_len: u64, add: u64) fails { Error } {
+    if out_len < base || add > max_out || out_len - base > max_out - add { fail Error.OutputTooLarge }
+}
+
+/// Refreshes the cached last two output bytes after a bulk write, so the literal loop's context
+/// lookup never re-reads the buffer.
+@inline
+@overflow(wrap)
+priv fn sync_context(mut d: Decoder, out: buf<u8>) {
+    let n: u64 = out.len()
+    if n <= d.base { return }
+    if n - d.base == 1u64 {
+        d.p2 = 0u8
+        d.p1 = out.get(n - 1u64)
+        return
+    }
+    d.p1 = out.get(n - 1u64)
+    d.p2 = out.get(n - 2u64)
+}
+
+/// WBITS (RFC 7932 section 9.1): 10..24, where 9 is reserved.
+priv fn read_wbits(input: [u8], mut d: Decoder) -> u64 fails { Error } {
+    if take(input, mut d.bits, 1)? == 0 { return 16 }
+    let n: u64 = take(input, mut d.bits, 3)?
+    if n != 0 { return 17 + n }
+    let m: u64 = take(input, mut d.bits, 3)?
+    if m == 1 { fail Error.InvalidStream }
+    if m != 0 { return 8 + m }
+    17
+}
+
+/// A metadata meta-block: a reserved zero bit, a byte-count length, aligned padding, then the
+/// metadata bytes which this decoder skips.
+priv fn read_metadata(input: [u8], mut d: Decoder) -> u64 fails { Error } {
+    if take(input, mut d.bits, 1)? != 0 { fail Error.InvalidStream }
+    let nbytes: u64 = take(input, mut d.bits, 2)?
+    let length: u64 = 0
+    for i in 0..nbytes {
+        let b: u64 = take(input, mut d.bits, 8)?
+        if i + 1 == nbytes && nbytes > 1 && b == 0 { fail Error.InvalidStream }
+        length |= b << (i * 8)
+    }
+    align_checked(input, mut d.bits)?
+    let total: u64 = if nbytes > 0 { length + 1 } else { 0 }
+    skip_bytes(input, mut d.bits, total)?
+    total
+}
+
+/// An uncompressed meta-block: aligned zeros, then MLEN literal bytes.
+@overflow(wrap)
+priv fn read_uncompressed(input: [u8], mut d: Decoder, mut out: buf<u8>, len: u64) fails { Error } {
+    align_checked(input, mut d.bits)?
+    guard_out(d.max_out, d.base, out.len(), len)?
+    let left: u64 = len
+    while left > 0 && d.bits.count >= 8 {
+        out.push((d.bits.buffer & 0xff).to_u8())
+        d.bits.buffer >>= 8
+        d.bits.count -= 8
+        left -= 1
+    }
+    let avail: u64 = if d.bits.at < input.len { input.len - d.bits.at } else { 0 }
+    if avail < left { fail Error.Truncated }
+    if left > 0 {
+        out.reserve(left)
+        out.copy_from_slice(out.len(), input, d.bits.at, left)
+        d.bits.buffer = 0
+        d.bits.at += left
+    }
+    sync_context(mut d, out)
+}
+
+/// The context ID for the next literal (RFC 7932 section 7.1): LSB6, MSB6, UTF8 or Signed.
+@inline
+@overflow(wrap)
+priv fn literal_context(mode: u8, p1: u8, p2: u8) -> u64 {
+    if mode == 0u8 {
+        (p1 & 0x3fu8).to_u64()
+    } else if mode == 1u8 {
+        (p1 >> 2u8).to_u64()
+    } else if mode == 2u8 {
+        (LUT_UTF8[p1.to_u64()] & 63u16).to_u64() | (LUT_UTF8[p2.to_u64()] >> 8u16).to_u64()
+    } else {
+        (LUT2[p1].to_u64() << 3u64) | LUT2[p2].to_u64()
+    }
+}
+
+/// The context ID for a distance code is its copy length's class: 2, 3, 4 and more than 4.
+@inline
+@overflow(wrap)
+priv fn distance_context(clen: u64) -> u64 {
+    if clen <= 2u64 { 0u64 } else if clen >= 5u64 { 3u64 } else { clen - 2u64 }
+}
+
+@inline
+priv fn push_distance(mut d: Decoder, dist: u64) {
+    d.dist[3] = d.dist[2]
+    d.dist[2] = d.dist[1]
+    d.dist[1] = d.dist[0]
+    d.dist[0] = dist
+}
+
+/// Resolves a distance code to a backward distance (RFC 7932 section 4) on the safe tail path.
+@overflow(wrap)
+priv fn resolve_distance(
+    input: [u8],
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    mut b: Bits,
+    dcode: u64,
+    npostfix: u64,
+    ndirect: u64,
+) -> u64 fails { Error } {
+    if dcode < 16u64 {
+        if dcode < 4u64 {
+            let rv: u64 = if dcode == 0u64 { d0 } else if dcode == 1u64 { d1 } else if dcode == 2u64 { d2 } else { d3 }
+            if rv == 0u64 { fail Error.InvalidStream }
+            return rv
+        }
+        let idx: u64 = if dcode < 10u64 { dcode - 4u64 } else { dcode - 10u64 }
+        let delta: i64 = SHORT_DELTA[idx].to_i64()
+        let base: u64 = if dcode < 10u64 { d0 } else { d1 }
+        if delta < 0 {
+            let abs: u64 = (0 - delta).to_u64()
+            if base <= abs { fail Error.InvalidStream }
+            return base - abs
+        }
+        let add: u64 = delta.to_u64()
+        if add > std.u64.MAX - base { fail Error.InvalidStream }
+        return base + add
+    }
+    if ndirect > 120u64 || npostfix > 3u64 { fail Error.InvalidStream }
+    if dcode < 16u64 + ndirect { return dcode - 15u64 }
+    let adj: u64 = dcode - ndirect - 16u64
+    let hcode: u64 = adj >> (npostfix & 63u64)
+    let lcode: u64 = adj & bits_mask(npostfix)
+    let ndistbits: u64 = 1u64 + (hcode >> 1u64)
+    if ndistbits > 24u64 { fail Error.InvalidStream }
+    let offset: u64 = ((2u64 + (hcode & 1u64)) << (ndistbits & 63u64)) - 4u64
+    let dextra: u64 = take(input, mut b, ndistbits)?
+    ((offset + dextra) << (npostfix & 63u64)) + lcode + ndirect + 1u64
+}
+
+/// Chooses the next spare-tail size within `rem_in_mb` and `max_avail`, starting from at least
+/// 64 KiB (or up to 4x `input_len`, capped at 4 MiB) and doubling `span` so a tiny corrupt frame
+/// cannot force a large allocation while a real multi-megabyte meta-block grows in a few steps.
+@inline
+@overflow(wrap)
+priv fn room_step(
+    pos: u64,
+    span: u64,
+    block_start: u64,
+    input_len: u64,
+    need: u64,
+    rem_in_mb: u64,
+    max_avail: u64,
+) -> u64 {
+    let cur_span: u64 = std.num.max<u64>(span, pos - block_start)
+    let hint: u64 = std.num.min<u64>(input_len, 1_048_576u64) * 4u64
+    let target: u64 = std.num.max<u64>(need, std.num.max<u64>(std.num.max<u64>(65_536u64, hint), cur_span))
+    let room_cap: u64 = std.num.min<u64>(std.num.min<u64>(rem_in_mb, max_avail), std.u64.MAX - pos)
+    std.num.min<u64>(room_cap, target)
+}
+
+/// One elementary RFC 7932 ferment step at `pos`, returning how many bytes it consumed.
+@inline
+@overflow(wrap)
+priv fn ferment_at(mut word: [u8], word_len: u64, pos: u64) -> u64 {
+    let c: u8 = word[pos]
+    if c < 192 {
+        if c >= 97 && c <= 122 { word[pos] = c ^ 32 }
+        1
+    } else if c < 224 {
+        if pos + 1 < word_len { word[pos + 1] = word[pos + 1] ^ 32 }
+        2
+    } else {
+        if pos + 2 < word_len { word[pos + 2] = word[pos + 2] ^ 5 }
+        3
+    }
+}
+
+/// Resolves and writes one static dictionary word directly into `dst[pos..]` when it fits.
+/// Returns `add >= 0` on success, `-1` when `dst` needs growth, `-2` invalid stream, `-3` too large.
+@cold
+@overflow(wrap)
+priv fn dict_step_inline(
+    mut dst: [u8],
+    pos: u64,
+    dist: u64,
+    maxdist: u64,
+    clen: u64,
+    rem_mb: u64,
+    max_avail: u64,
+) -> i64 {
+    if clen < 4u64 || clen > 24u64 { return -2 }
+    let word_id: u64 = dist - maxdist - 1u64
+    let bits: u64 = DICT_BITS[clen].to_u64()
+    if bits == 0u64 || bits > 32u64 { return -2 }
+    let transform: u64 = word_id >> (bits & 63u64)
+    if transform >= 121u64 { return -2 }
+    let off: u64 = DICT_OFF[clen].to_u64() + (word_id & bits_mask(bits)) * clen
+    let rem_w: u64 = if pos <= dst.len { dst.len - pos } else { 0u64 }
+    if transform == 0u64 {
+        if clen > rem_mb { return -2 }
+        if clen > max_avail { return -3 }
+        if off + clen > DICT.len { return -2 }
+        if clen > rem_w { return -1 }
+        // Copy via element indexing directly into `dst` so the compiler never materializes the
+        // 122 KiB const and avoids any intermediate stack buffer or store-forwarding stall.
+        let ri: u64 = 0u64
+        while ri + 8u64 <= clen {
+            std.bytes.store_u64_le_slice(mut dst, pos + ri, std.bytes.load_u64_le(DICT, off + ri))
+            ri += 8u64
+        }
+        if ri + 4u64 <= clen {
+            std.bytes.store_u32_le_slice(mut dst, pos + ri, std.bytes.load_u32_le(DICT, off + ri))
+            ri += 4u64
+        }
+        while ri < clen {
+            dst[pos + ri] = DICT[off + ri]
+            ri += 1u64
+        }
+        return clen.to_i64()
+    }
+    let spec: TrSpec = TR_SPEC[transform]
+    let kind: u64 = spec.kind.to_u64()
+    let plen: u64 = spec.prefix_len.to_u64()
+    let slen: u64 = spec.suffix_len.to_u64()
+    let omit_first: u64 = if kind >= 3u64 && kind <= 11u64 { kind - 2u64 } else { 0u64 }
+    let omit_last: u64 = if kind >= 12u64 && kind <= 20u64 { kind - 11u64 } else { 0u64 }
+    let end: u64 = if omit_last < clen { clen - omit_last } else { 0u64 }
+    let from: u64 = if omit_first < end { omit_first } else { end }
+    let n: u64 = end - from
+    let add: u64 = plen + n + slen
+    if add > rem_mb { return -2 }
+    if add > max_avail { return -3 }
+    if off + clen > DICT.len { return -2 }
+    if add > rem_w { return -1 }
+    let pbase: u64 = spec.prefix.to_u64()
+    let sbase: u64 = spec.suffix.to_u64()
+    if pbase + plen > TR_STR.len || sbase + slen > TR_STR.len { return -2 }
+    let out_i: u64 = pos
+    let pi: u64 = 0u64
+    while pi < plen {
+        dst[out_i] = TR_STR[pbase + pi]
+        out_i += 1u64
+        pi += 1u64
+    }
+    let w_start: u64 = out_i
+    let wi: u64 = 0u64
+    while wi < n {
+        dst[out_i] = DICT[off + from + wi]
+        out_i += 1u64
+        wi += 1u64
+    }
+    if n > 0u64 && (kind == 1u64 || kind == 2u64) {
+        let w_end: u64 = w_start + n
+        if kind == 1u64 {
+            let _ = ferment_at(mut dst, w_end, w_start)
+        } else {
+            let fi: u64 = w_start
+            while fi < w_end { fi += ferment_at(mut dst, w_end, fi) }
+        }
+    }
+    let si: u64 = 0u64
+    while si < slen {
+        dst[out_i] = TR_STR[sbase + si]
+        out_i += 1u64
+        si += 1u64
+    }
+    add.to_i64()
+}
+
+/// Computes the exact transformed length of a static dictionary reference so `decode_dict_word`
+/// can reserve `add` bytes when a word does not fit in the current `SpareWriter` span.
+@cold
+priv fn dict_output_len(dist: u64, maxdist: u64, clen: u64) -> u64 fails { Error } {
+    if clen < 4u64 || clen > 24u64 { fail Error.InvalidStream }
+    let word_id: u64 = dist - maxdist - 1u64
+    let bits: u64 = DICT_BITS[clen].to_u64()
+    if bits == 0u64 || bits > 32u64 { fail Error.InvalidStream }
+    let transform: u64 = word_id >> (bits & 63u64)
+    if transform >= 121u64 { fail Error.InvalidStream }
+    let spec: TrSpec = TR_SPEC[transform]
+    let kind: u64 = spec.kind.to_u64()
+    let omit_first: u64 = if kind >= 3u64 && kind <= 11u64 { kind - 2u64 } else { 0u64 }
+    let omit_last: u64 = if kind >= 12u64 && kind <= 20u64 { kind - 11u64 } else { 0u64 }
+    let kept: u64 = if omit_first + omit_last < clen { clen - omit_first - omit_last } else { 0u64 }
+    spec.prefix_len.to_u64() + kept + spec.suffix_len.to_u64()
+}
+
+/// Decodes `count` literals into `dst[pos..pos + count]` on the safe/block-switching path.
+/// Caller guarantees `pos + count <= dst.len`.
+@overflow(wrap)
+priv fn read_literals(
+    input: [u8],
+    mut d: Decoder,
+    b0: Bits,
+    mut dst: [u8],
+    pos0: u64,
+    mut lblk: BlockState,
+    pool: [u16],
+    modes: [u8],
+    cmap_l_off: [u32],
+    count: u64,
+) -> Bits fails { Error } {
+    let b: Bits = b0
+    let pos: u64 = pos0
+    let p1: u8 = d.p1
+    let p2: u8 = d.p2
+    let lblk_cnt: u64 = lblk.count
+    let rem: u64 = count
+    while rem > 0u64 {
+        if lblk_cnt == 0u64 {
+            d.bits = b
+            lblk.count = 0u64
+            block_switch(input, mut d, mut lblk)?
+            b = d.bits
+            lblk_cnt = lblk.count
+            if lblk_cnt == 0u64 { fail Error.InvalidStream }
+        }
+        let run: u64 = std.num.min<u64>(rem, lblk_cnt)
+        lblk_cnt -= run
+        rem -= run
+        let bt: u64 = lblk.current
+        if bt >= modes.len { fail Error.InvalidStream }
+        let mode: u8 = modes[bt]
+        let cb: u64 = bt << 6u64
+        if cmap_l_off.len < 64u64 || cb > cmap_l_off.len - 64u64 { fail Error.InvalidStream }
+        let has8: bool = input.len >= 8u64
+        let in_lim8: u64 = if has8 { input.len - 8u64 } else { 0u64 }
+        let at: u64 = b.at
+        let buffer: u64 = b.buffer
+        let bcnt: u64 = b.count
+        let left: u64 = run
+        while left > 0u64 {
+            let cid: u64 = literal_context(mode, p1, p2)
+            let off: u64 = cmap_l_off[cb + cid].to_u64()
+            if off > pool.len || pool.len - off < ROOT_SIZE { fail Error.InvalidStream }
+            let ch: u8 = hdecode_u16_inline(input, in_lim8, has8, pool, off, mut at, mut buffer, mut bcnt)?.to_u8()
+            dst[pos] = ch
+            pos += 1u64
+            p2 = p1
+            p1 = ch
+            left -= 1u64
+        }
+        b = Bits { at: at, buffer: buffer, count: bcnt }
+    }
+    lblk.count = lblk_cnt
+    d.p1 = p1
+    d.p2 = p2
+    b
+}
+
+/// Decodes one static dictionary reference (`dist > maxdist`) onto the end of `out`,
+/// returning the updated output length.
+@cold
+priv fn decode_dict_word(
+    mut d: Decoder,
+    mut out: Vec<u8>,
+    pos: u64,
+    base: u64,
+    max_out: u64,
+    mlen: u64,
+    made: u64,
+    dist: u64,
+    maxdist: u64,
+    clen: u64,
+) -> u64 fails { Error } {
+    let rem_mb: u64 = mlen - made
+    let max_avail: u64 = max_out - (pos - base)
+    let add: u64 = dict_output_len(dist, maxdist, clen)?
+    if add > rem_mb { fail Error.InvalidStream }
+    if add > max_avail { fail Error.OutputTooLarge }
+    if add > 0u64 {
+        append_zeroed(mut out, add)
+        let dst: [u8] = out.items.slice_u8_mut(0u64, pos + add)
+        let r: i64 = dict_step_inline(mut dst, pos, dist, maxdist, clen, rem_mb, max_avail)
+        if r == -2 { fail Error.InvalidStream }
+        if r == -3 { fail Error.OutputTooLarge }
+        if r < 0 { fail Error.InvalidStream }
+    }
+    sync_context(mut d, out.items)
+    out.len()
+}

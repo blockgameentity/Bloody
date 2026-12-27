@@ -1,0 +1,1362 @@
+/// Pure memory-safe Blood entry for the One Billion Row Challenge (1BRC).
+///
+/// Architecture:
+/// 1. `33,554,432`-byte (`32 MiB`) file windows mapped read-only at page-aligned offsets via
+///    `std.os.mmap_ro_fd_at` (`std.ReadMap`, zero `unsafe`), advised `MmapAdvice.Sequential`,
+///    and claimed with an atomic work-stealing counter across `std.tasks.PoolTasks` scoped
+///    `fork` workers. Single-threaded runs (or files at most one window) map the whole file once.
+///    If the window mapping probe is refused (for example on Windows/WASM, whose offset helpers
+///    return `ENOSYS`), scanning falls back to positioned reads over reusable `1 MiB` segments.
+/// 2. Each window is split into `32 MiB` scan chunks; rows are scanned by eight interleaved
+///    cursors in `std.simd` 32-byte lanes (`u8x32` `';'` compare, masked 32-byte keys, `u32x8`
+///    temperature parse and validation) into a 64-byte-aligned `32,768`-slot fast table
+///    (`FastSlot` packs a 28-bit row count above a 36-bit biased tenths sum, flushed into the
+///    exact `i64`/`u64` cold table after every scan chunk so a chunk's worst-case biased sum
+///    (`< 2^34`) and count (`< 2^23`) never overflow). Cache misses, station names over 31
+///    bytes, long lines, and tail rows drain through the validating slow path into a
+///    `16,384`-slot open-addressed `Entry` table. Malformed rows (empty names, missing or extra
+///    `';'`, invalid temperatures, names over `SEGMENT_BYTES`, or a missing newline between rows
+///    (a trailing newline at EOF is optional)) fail the scan cleanly instead of being aggregated.
+/// 3. Per-worker tables merge into one exact `Entry` table, sort by lexicographic UTF-8 bytes,
+///    and format minima, means (exact integer round-half-toward-positive-infinity), and maxima
+///    in tenths.
+namespace brc;
+
+priv const TABLE_BITS: u64 = 14
+priv const TABLE_SIZE: u64 = 1 << TABLE_BITS
+priv const TABLE_MASK: u64 = TABLE_SIZE - 1
+priv const FAST_BITS: u64 = 15
+priv const FAST_SIZE: u64 = 1 << FAST_BITS
+priv const FAST_MASK: u64 = FAST_SIZE - 1
+priv const FAST_HASH_MULT: u32 = 0x27d4_eb2du32
+priv const FAST_HASH_SHIFT: u32 = 32u32 - FAST_BITS.to_u32()
+
+priv const HASH_MULT: u64 = 0x517c_c1b7_2722_0a95
+priv const SEGMENT_BYTES: u64 = 1 << 20
+priv const SEGMENT_OVERLAP: u64 = 256
+priv const LONG_LINE_CHUNK: u64 = 65536
+priv const MAX_WORKERS: u64 = 64
+priv const WIN_BYTES: u64 = 33554432
+priv const SUB_BYTES: u64 = 33554432
+priv const SUB_MASK: u64 = SUB_BYTES - 1
+priv const WIN_OVERLAP: u64 = 4096
+priv const NAME_SPACE_MAX: u64 = 0xffff_ffffu64
+
+priv const MASK_LUT: [u8; 65] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+@repr(C)
+@align(64)
+@derive(Copy)
+priv struct FastSlot {
+    priv key: simd<u8, 32>,
+    priv sum_count: u64,
+    priv min_u: u16,
+    priv max_u: u16,
+    priv used_flag: u32,
+    priv pad0: u64,
+    priv pad1: u64,
+}
+
+@inline
+priv fn empty_fast_slot() -> FastSlot {
+    // 32x ';' sentinel: no valid masked key (starts with non-';') and no invalid/no-';'
+    // masked key (no ';' at all) can ever equal this.
+    FastSlot { key: std.simd.u8x32.splat(59), sum_count: 0, min_u: 65535, max_u: 0, used_flag: 0, pad0: 0, pad1: 0 }
+}
+
+@repr(C)
+@align(64)
+@derive(Copy)
+priv struct Entry {
+    priv w0: u64,
+    priv w1: u64,
+    priv sum: i64,
+    priv count: u64,
+    priv key_off: u32,
+    priv key_len: u32,
+    priv min: i32,
+    priv max: i32,
+    priv tail_word: u64,
+    priv pad: u64,
+}
+
+priv struct WorkerTable {
+    priv slots: buf<Entry>,
+    priv names: Vec<u8>,
+    priv used: Vec<u32>,
+}
+
+priv struct ColdState {
+    priv fused: Vec<u32>,
+    priv wt: WorkerTable,
+}
+
+@derive(Copy)
+priv struct ParScanCtx {
+    priv raw_fd: i32,
+    priv file_len: u64,
+    priv num_segs: u64,
+}
+
+@derive(Copy)
+priv enum IoFail {
+    Failed,
+}
+
+@derive(Copy)
+priv struct SlowRow {
+    priv row_start: u64,
+    priv name_len: u64,
+    priv err: u64,
+    priv temp: i32,
+}
+
+@derive(Copy)
+priv struct StationRow {
+    priv name_off: u32,
+    priv name_len: u32,
+    priv min: i32,
+    priv max: i32,
+    priv sum: i64,
+    priv count: u64,
+}
+
+@inline
+priv fn empty_entry() -> Entry {
+    Entry { w0: 0, w1: 0, sum: 0, count: 0, key_off: 0, key_len: 0, min: 0, max: 0, tail_word: 0, pad: 0 }
+}
+
+priv fn new_worker_table() -> WorkerTable {
+    WorkerTable {
+        slots: std.buf.filled<Entry>(TABLE_SIZE, empty_entry()),
+        names: Vec.with_capacity(65536),
+        used: Vec.with_capacity(512),
+    }
+}
+
+priv fn new_cold_state() -> ColdState {
+    ColdState {
+        fused: Vec.with_capacity(512),
+        wt: new_worker_table(),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_words(w0: u64, w1: u64, name_len: u64) -> u64 {
+    let mix: u64 = (w0 + (w1 << 1)) ^ name_len
+    ((mix * HASH_MULT) >> (64 - TABLE_BITS))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_prefix_fast(data: [u8], row_start: u64, name_len: u64) -> (u64, u64) {
+    let n: u64 = if name_len < 8 { name_len } else { 8 }
+    let tail: u64 = if name_len > 8 { name_len - 8 } else { 0 }
+    let off: u64 = if tail < 8 { tail } else { 8 }
+    let mask: u64 = std.u64.MAX >> (((8 - n) << 3) & 63)
+    let w0: u64 = std.bytes.load_u64_le(data, row_start) & mask
+    let w1: u64 = std.bytes.load_u64_le(data, row_start + off) & mask
+    (w0, w1)
+}
+
+@overflow(wrap)
+priv fn load_prefix_tail(data: [u8], row_start: u64, name_len: u64) -> (u64, u64) {
+    let n: u64 = if name_len < 8 { name_len } else { 8 }
+    let tail: u64 = if name_len > 8 { name_len - 8 } else { 0 }
+    let off: u64 = if tail < 8 { tail } else { 8 }
+    let w0: u64 = 0
+    let w1: u64 = 0
+    for i in 0..n {
+        w0 |= data[row_start + i].to_u64() << ((i << 3) & 63)
+        w1 |= data[row_start + off + i].to_u64() << ((i << 3) & 63)
+    }
+    (w0, w1)
+}
+
+@inline
+priv fn name_offset_fits(names_len: u64, name_len: u64) -> bool {
+    names_len <= NAME_SPACE_MAX && name_len <= NAME_SPACE_MAX - names_len
+}
+
+@cold
+priv fn long_name_eq(e: Entry, tail_word: u64, names: [u8], data: [u8], row_start: u64, name_len: u64) -> bool {
+    if e.tail_word != tail_word { return false }
+    if name_len <= 24 { return true }
+    let extra: u64 = name_len - 24
+    let a_off: u64 = e.key_off.to_u64() + 16
+    let b_off: u64 = row_start + 16
+    if a_off + extra > names.len() || b_off + extra > data.len() { return false }
+    names[a_off..a_off + extra].eq(data[b_off..b_off + extra])
+}
+
+@overflow(wrap)
+priv fn record_agg(
+    mut slots: [Entry],
+    mut names: Vec<u8>,
+    mut used: Vec<u32>,
+    data: [u8],
+    row_start: u64,
+    name_len: u64,
+    sum: i64,
+    count: u64,
+    min: i32,
+    max: i32,
+) -> bool {
+    if slots.len() < TABLE_SIZE || name_len == 0 || name_len > SEGMENT_BYTES { return false }
+    if row_start > data.len() || name_len > data.len() - row_start { return false }
+    let (w0, w1): (u64, u64) = if data.len() - row_start >= 16 {
+        load_prefix_fast(data, row_start, name_len)
+    } else {
+        load_prefix_tail(data, row_start, name_len)
+    }
+    let start_idx: u64 = hash_words(w0, w1, name_len)
+    let tail_word: u64 = if name_len > 16 { std.bytes.load_u64_le(data, row_start + name_len - 8) } else { 0 }
+    let len32: u32 = name_len.to_u32()
+    let idx: u64 = start_idx & TABLE_MASK
+    loop {
+        let klen: u32 = slots[idx].key_len
+        if klen != 0 && klen == len32 && slots[idx].w0 == w0 && slots[idx].w1 == w1 {
+            if name_len <= 16 || long_name_eq(slots[idx], tail_word, names.view_of(), data, row_start, name_len) {
+                if min < slots[idx].min { slots[idx].min = min }
+                if max > slots[idx].max { slots[idx].max = max }
+                slots[idx].sum += sum
+                slots[idx].count += count
+                break
+            }
+        } else if klen == 0 {
+            if used.len() + 1 >= TABLE_SIZE { return false }
+            if !name_offset_fits(names.len(), name_len) { return false }
+            let off32: u32 = names.len().to_u32()
+            for k in 0..name_len {
+                names.push(data[row_start + k])
+            }
+            used.push(idx.to_u32())
+            slots[idx] = Entry { w0, w1, sum, count, key_off: off32, key_len: len32, min, max, tail_word, pad: 0 }
+            break
+        }
+        idx = (idx + 1) & TABLE_MASK
+    }
+    true
+}
+
+@cold
+priv fn record_slow(mut slots: [Entry], mut names: Vec<u8>, mut used: Vec<u32>, data: [u8], row: SlowRow) -> bool {
+    if row.err != 0 { return false }
+    record_agg(mut slots, mut names, mut used, data, row.row_start, row.name_len, row.temp.to_i64(), 1, row.temp, row.temp)
+}
+
+/// Drains packed `sum_count` from active fast slots into `cold.wt` without clearing keys, so
+/// the fast table stays hot. Called after every `<= 32 MiB` scan chunk: a chunk holds at most
+/// `32 MiB / 6 < 5.59M` rows (`< 2^23`, well under the 28-bit count), and its biased sum is at
+/// most `5.59M * 1999 < 11.18e9 < 2^34` (well under the 36-bit sum field).
+@cold
+@overflow(wrap)
+priv fn flush_fast_counts(mut fslots: [FastSlot], mut cold: ColdState) -> bool {
+    if fslots.len() < FAST_SIZE { return false }
+    let slots: [Entry] = cold.wt.slots.slice_mut(0, TABLE_SIZE)
+    let v_semi: simd<u8, 32> = std.simd.u8x32.splat(';')
+    for i in 0..cold.fused.len() {
+        let idx: u64 = cold.fused[i].to_u64()
+        let sc: u64 = fslots[idx].sum_count
+        if sc == 0 { continue }
+        fslots[idx].sum_count = 0
+        let cnt: u64 = sc >> 36
+        let biased_sum: u64 = sc & 0x0000_000f_ffff_ffff
+        let sum: i64 = biased_sum.to_i64() - (cnt.to_i64() * 1000)
+        let mn: i32 = fslots[idx].min_u.to_i32() - 1000
+        let mx: i32 = fslots[idx].max_u.to_i32() - 1000
+        let klen: u64 = (fslots[idx].key == v_semi).bitmask().trailing_zeros().to_u64()
+        let arr: [u8; 32] = fslots[idx].key.to_array()
+        if !record_agg(mut slots, mut cold.wt.names, mut cold.wt.used, arr[0..32], 0, klen, sum, cnt, mn, mx) {
+            return false
+        }
+    }
+    true
+}
+
+@cold
+priv fn flush_fast_table(mut fbuf: buf<FastSlot>, mut cold: ColdState) -> bool {
+    let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+    flush_fast_counts(mut fslots, mut cold)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn update_fast_hit(mut fslots: [FastSlot], idx: u64, tu: u32, inc_sc: u64) {
+    let tu64: u64 = tu.to_u64()
+    fslots[idx].sum_count += tu64 + inc_sc
+    let tu16: u16 = tu.to_u16()
+    if tu16 < fslots[idx].min_u { fslots[idx].min_u = tu16 }
+    if tu16 > fslots[idx].max_u { fslots[idx].max_u = tu16 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_slot_idx_hashed(h32: u32) -> u64 {
+    (h32 >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_slot_idx(wl: u32, wh: u32, len: u32) -> u64 {
+    fast_slot_idx_hashed((wl ^ wh ^ len) * FAST_HASH_MULT)
+}
+
+@cold
+@overflow(wrap)
+priv fn step_miss_one(
+    mut fslots: [FastSlot],
+    mut cold: ColdState,
+    data: [u8],
+    pos: u64,
+    end: u64,
+) -> u64 {
+    if pos >= end { return pos }
+    let nl_pos: u64 = data.find_byte(pos, end, '\n')
+    let (row_end, has_nl): (u64, bool) = if nl_pos < end { (nl_pos + 1, true) } else { (end, false) }
+    let content_end: u64 = if has_nl { row_end - 1 } else { row_end }
+    if content_end <= pos { return std.u64.MAX }
+    let semi_pos: u64 = data.find_byte(pos, content_end, ';')
+    if semi_pos >= content_end { return std.u64.MAX }
+    let name_len: u64 = semi_pos - pos
+    if name_len == 0 || name_len > SEGMENT_BYTES { return std.u64.MAX }
+    let .Some(temp) = parse_temp_checked(data, semi_pos + 1, content_end) else { return std.u64.MAX }
+    if name_len <= 31 && fslots.len() >= FAST_SIZE {
+        let arr: [u8; 32] = [0u8; 32]
+        for i in 0..name_len { arr[i] = data[pos + i] }
+        arr[name_len] = ';'
+        let k: simd<u8, 32> = std.simd.u8x32.from_array(arr)
+        let wl: u32 = std.bytes.load_u32_le(arr[0..32], 0)
+        let wh: u32 = std.bytes.load_u32_le(arr[0..32], 4)
+        let idx: u64 = fast_slot_idx(wl, wh, name_len.to_u32())
+        let tu: u32 = (temp + 1000).to_u32()
+        let tu16: u16 = tu.to_u16()
+        let cur: FastSlot = fslots[idx]
+        if (cur.key == k).all() {
+            update_fast_hit(mut fslots, idx, tu, 1u64 << 36)
+            return row_end
+        }
+        if cur.used_flag == 0 {
+            fslots[idx] = FastSlot {
+                key: k,
+                sum_count: tu.to_u64() + (1u64 << 36),
+                min_u: tu16,
+                max_u: tu16,
+                used_flag: 1,
+                pad0: 0,
+                pad1: 0,
+            }
+            cold.fused.push(idx.to_u32())
+            return row_end
+        }
+    }
+    let slots: [Entry] = cold.wt.slots.slice_mut(0, TABLE_SIZE)
+    if !record_slow(mut slots, mut cold.wt.names, mut cold.wt.used, data, SlowRow { row_start: pos, name_len, err: 0, temp }) {
+        return std.u64.MAX
+    }
+    row_end
+}
+
+@cold
+priv fn drain_checked(data: [u8], start: u64, end: u64, mut cold: ColdState) -> bool {
+    let p: u64 = start
+    while p < end {
+        let nl_pos: u64 = data.find_byte(p, end, '\n')
+        let (row_end, has_nl): (u64, bool) = if nl_pos < end { (nl_pos + 1, true) } else { (end, false) }
+        let slots: [Entry] = cold.wt.slots.slice_mut(0, TABLE_SIZE)
+        if !record_checked_row(data, p, row_end, has_nl, mut slots, mut cold.wt.names, mut cold.wt.used) {
+            return false
+        }
+        p = row_end
+    }
+    true
+}
+
+
+@cold
+@overflow(wrap)
+priv fn step_miss_8(
+    mut fslots: [FastSlot],
+    mut cold: ColdState,
+    data: [u8],
+    vp: simd<u32, 8>,
+    ve: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let pa: [u32; 8] = std.simd.u32x8.to_array(vp)
+    let ea: [u32; 8] = std.simd.u32x8.to_array(ve)
+    let out: [u32; 8] = [0u32; 8]
+    for i in 0..8 {
+        let np: u64 = step_miss_one(mut fslots, mut cold, data, pa[i].to_u64() & SUB_MASK, ea[i].to_u64())
+        if np == std.u64.MAX { return std.simd.u32x8.splat(std.u32.MAX) }
+        out[i] = np.to_u32()
+    }
+    std.simd.u32x8.from_array(out)
+}
+
+@overflow(wrap)
+priv fn scan_kstream_win(
+    data: [u8],
+    init_p0: u32, e0: u32, init_p1: u32, e1: u32, init_p2: u32, e2: u32, init_p3: u32, e3: u32, init_p4: u32, e4: u32, init_p5: u32, e5: u32, init_p6: u32, e6: u32, init_p7: u32, e7: u32,
+    mut fslots: [FastSlot],
+    mut cold: ColdState,
+) -> bool {
+    if fslots.len() < FAST_SIZE || data.len() < SUB_BYTES + 64 { return false }
+    let lim32: u32 = (SUB_BYTES - 64).to_u32()
+    if e0 > lim32 || e1 > lim32 || e2 > lim32 || e3 > lim32 || e4 > lim32 || e5 > lim32 || e6 > lim32 || e7 > lim32 { return false }
+    let vp: simd<u32, 8> = std.simd.u32x8.from_array([init_p0, init_p1, init_p2, init_p3, init_p4, init_p5, init_p6, init_p7])
+    let ve: simd<u32, 8> = std.simd.u32x8.from_array([e0, e1, e2, e3, e4, e5, e6, e7])
+    let v_semi: simd<u8, 32> = std.simd.u8x32.splat(';')
+    let v_zero: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let v_u0: simd<u32, 8> = std.simd.u32x8.splat(0)
+    let inc_sc: u64 = 1u64 << 36
+    let mask_arr: [u8; 65] = MASK_LUT
+    let mask_lut: [u8] = mask_arr[0..65]
+    let pa: [u32; 8] = [0u32; 8]
+    let sa: [u32; 8] = [0u32; 8]
+    let tb: [u8; 64] = [0u8; 64]
+    let vb8: [u8; 32] = [0u8; 32]
+    let cb: [u8; 32] = [0u8; 32]
+    let hb: [u8; 64] = [0u8; 64]
+    let kb: [u8; 32] = [0u8; 32]
+    while (vp < ve).all() {
+        std.simd.u32x8.store_slice(vp, mut pa[0..8], 0)
+        let p0: u64 = pa[0].to_u64() & SUB_MASK
+        let p1: u64 = pa[1].to_u64() & SUB_MASK
+        let p2: u64 = pa[2].to_u64() & SUB_MASK
+        let p3: u64 = pa[3].to_u64() & SUB_MASK
+        let p4: u64 = pa[4].to_u64() & SUB_MASK
+        let p5: u64 = pa[5].to_u64() & SUB_MASK
+        let p6: u64 = pa[6].to_u64() & SUB_MASK
+        let p7: u64 = pa[7].to_u64() & SUB_MASK
+        let raw0: simd<u8, 32> = std.simd.u8x32.load(data, p0)
+        let raw1: simd<u8, 32> = std.simd.u8x32.load(data, p1)
+        let raw2: simd<u8, 32> = std.simd.u8x32.load(data, p2)
+        let raw3: simd<u8, 32> = std.simd.u8x32.load(data, p3)
+        let raw4: simd<u8, 32> = std.simd.u8x32.load(data, p4)
+        let raw5: simd<u8, 32> = std.simd.u8x32.load(data, p5)
+        let raw6: simd<u8, 32> = std.simd.u8x32.load(data, p6)
+        let raw7: simd<u8, 32> = std.simd.u8x32.load(data, p7)
+        let l0_32: u32 = (raw0 == v_semi).bitmask().trailing_zeros()
+        let l1_32: u32 = (raw1 == v_semi).bitmask().trailing_zeros()
+        let l2_32: u32 = (raw2 == v_semi).bitmask().trailing_zeros()
+        let l3_32: u32 = (raw3 == v_semi).bitmask().trailing_zeros()
+        let l4_32: u32 = (raw4 == v_semi).bitmask().trailing_zeros()
+        let l5_32: u32 = (raw5 == v_semi).bitmask().trailing_zeros()
+        let l6_32: u32 = (raw6 == v_semi).bitmask().trailing_zeros()
+        let l7_32: u32 = (raw7 == v_semi).bitmask().trailing_zeros()
+        let vlen: simd<u32, 8> = std.simd.u32x8.from_array([l0_32, l1_32, l2_32, l3_32, l4_32, l5_32, l6_32, l7_32])
+        let len0: u64 = l0_32.to_u64()
+        let len1: u64 = l1_32.to_u64()
+        let len2: u64 = l2_32.to_u64()
+        let len3: u64 = l3_32.to_u64()
+        let len4: u64 = l4_32.to_u64()
+        let len5: u64 = l5_32.to_u64()
+        let len6: u64 = l6_32.to_u64()
+        let len7: u64 = l7_32.to_u64()
+        let mo0: u64 = 32 - len0
+        let mo1: u64 = 32 - len1
+        let mo2: u64 = 32 - len2
+        let mo3: u64 = 32 - len3
+        let mo4: u64 = 32 - len4
+        let mo5: u64 = 32 - len5
+        let mo6: u64 = 32 - len6
+        let mo7: u64 = 32 - len7
+        let k0: simd<u8, 32> = raw0 & std.simd.u8x32.load(mask_lut, mo0)
+        let k1: simd<u8, 32> = raw1 & std.simd.u8x32.load(mask_lut, mo1)
+        let k2: simd<u8, 32> = raw2 & std.simd.u8x32.load(mask_lut, mo2)
+        let k3: simd<u8, 32> = raw3 & std.simd.u8x32.load(mask_lut, mo3)
+        let k4: simd<u8, 32> = raw4 & std.simd.u8x32.load(mask_lut, mo4)
+        let k5: simd<u8, 32> = raw5 & std.simd.u8x32.load(mask_lut, mo5)
+        let k6: simd<u8, 32> = raw6 & std.simd.u8x32.load(mask_lut, mo6)
+        let k7: simd<u8, 32> = raw7 & std.simd.u8x32.load(mask_lut, mo7)
+        std.simd.u8x32.store(k0, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 0, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k1, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 8, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k4, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 16, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k5, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 24, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k2, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 32, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k3, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 40, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k6, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 48, std.bytes.load_u64_le(kb[0..32], 0))
+        std.simd.u8x32.store(k7, mut kb[0..32], 0)
+        std.bytes.store_u64_le_slice(mut hb[0..64], 56, std.bytes.load_u64_le(kb[0..32], 0))
+        let ha: [u32; 8] = std.simd.u32x8.to_array(std.simd.u32x8.load(hb[0..64], 0))
+        let hb2: [u32; 8] = std.simd.u32x8.to_array(std.simd.u32x8.load(hb[0..64], 32))
+        let vlo: simd<u32, 8> = std.simd.u32x8.from_array([ha[0], ha[2], hb2[0], hb2[2], ha[4], ha[6], hb2[4], hb2[6]])
+        let vhi: simd<u32, 8> = std.simd.u32x8.from_array([ha[1], ha[3], hb2[1], hb2[3], ha[5], ha[7], hb2[5], hb2[7]])
+        let vh: simd<u32, 8> = (vlo ^ vhi ^ vlen) * std.simd.u32x8.splat(FAST_HASH_MULT)
+        let idx0: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 0))
+        let idx1: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 1))
+        let idx2: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 2))
+        let idx3: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 3))
+        let idx4: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 4))
+        let idx5: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 5))
+        let idx6: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 6))
+        let idx7: u64 = fast_slot_idx_hashed(std.simd.u32x8.lane(vh, 7))
+        let diff: simd<u8, 32> = (fslots[idx0].key ^ k0) | (fslots[idx1].key ^ k1) | (fslots[idx2].key ^ k2) | (fslots[idx3].key ^ k3) | (fslots[idx4].key ^ k4) | (fslots[idx5].key ^ k5) | (fslots[idx6].key ^ k6) | (fslots[idx7].key ^ k7)
+        if !(diff == v_zero).all() {
+            let sf: [FastSlot] = fslots
+            let nvp: simd<u32, 8> = step_miss_8(mut sf, mut cold, data, vp, ve)
+            if std.simd.u32x8.lane(nvp, 0) == std.u32.MAX { return false }
+            vp = nvp
+            continue
+        }
+        let vs: simd<u32, 8> = vp + vlen
+        std.simd.u32x8.store_slice(vs, mut sa[0..8], 0)
+        std.bytes.store_u64_le_slice(mut tb[0..64], 0, std.bytes.load_u64_le(data, (sa[0].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 8, std.bytes.load_u64_le(data, (sa[1].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 16, std.bytes.load_u64_le(data, (sa[4].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 24, std.bytes.load_u64_le(data, (sa[5].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 32, std.bytes.load_u64_le(data, (sa[2].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 40, std.bytes.load_u64_le(data, (sa[3].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 48, std.bytes.load_u64_le(data, (sa[6].to_u64() & SUB_MASK) + 1))
+        std.bytes.store_u64_le_slice(mut tb[0..64], 56, std.bytes.load_u64_le(data, (sa[7].to_u64() & SUB_MASK) + 1))
+        let ta: [u32; 8] = std.simd.u32x8.to_array(std.simd.u32x8.load(tb[0..64], 0))
+        let tc: [u32; 8] = std.simd.u32x8.to_array(std.simd.u32x8.load(tb[0..64], 32))
+        let va: simd<u32, 8> = std.simd.u32x8.from_array([ta[0], ta[2], tc[0], tc[2], ta[4], ta[6], tc[4], tc[6]])
+        let vc: simd<u32, 8> = std.simd.u32x8.from_array([ta[1], ta[3], tc[1], tc[3], ta[5], ta[7], tc[5], tc[7]])
+        // Kept separate from scan_kstream's validator: distinct u32 masked-lane vs u64 cursor layouts.
+        let is_neg: simd<bool, 8> = (va & std.simd.u32x8.splat(0xff)) == std.simd.u32x8.splat(0x2d)
+        let vb: simd<u32, 8> = (va >> std.simd.u32x8.splat(8)) | (vc << std.simd.u32x8.splat(24))
+        let vu: simd<u32, 8> = std.simd.u32x8.select(is_neg, vb, va)
+        let nl_hi: simd<u32, 8> = std.simd.u32x8.select(is_neg, vc >> std.simd.u32x8.splat(8), vc)
+        let one_d: simd<bool, 8> = (vu & std.simd.u32x8.splat(0x1000)) == v_u0
+        let aligned: simd<u32, 8> = std.simd.u32x8.select(one_d, (vu << std.simd.u32x8.splat(8)) | std.simd.u32x8.splat(0x30), vu)
+        let end_nl: simd<u32, 8> = std.simd.u32x8.select(one_d, vu >> std.simd.u32x8.splat(24), nl_hi)
+        std.simd.u32x8.store(std.simd.u32x8.splat(0x302e_3030), mut cb[0..32], 0)
+        let v_base8: simd<u8, 32> = std.simd.u8x32.load(cb[0..32], 0)
+        std.simd.u32x8.store(std.simd.u32x8.splat(0x0900_0909), mut cb[0..32], 0)
+        let v_max8: simd<u8, 32> = std.simd.u8x32.load(cb[0..32], 0)
+        std.simd.u32x8.store(aligned, mut vb8[0..32], 0)
+        let vd8: simd<u8, 32> = std.simd.u8x32.load(vb8[0..32], 0) - v_base8
+        let verr8: simd<u8, 32> = std.simd.u8x32.sat_sub(vd8, v_max8)
+        std.simd.u8x32.store(verr8, mut vb8[0..32], 0)
+        let vbad: simd<u32, 8> = std.simd.u32x8.load(vb8[0..32], 0) | ((end_nl ^ std.simd.u32x8.splat(10)) & std.simd.u32x8.splat(0xff))
+        if !(vbad == v_u0).all() { return false }
+        std.simd.u8x32.store(vd8, mut vb8[0..32], 0)
+        let vxd: simd<u32, 8> = std.simd.u32x8.load(vb8[0..32], 0)
+        let vmag: simd<u32, 8> = ((vxd & std.simd.u32x8.splat(0xff)) * std.simd.u32x8.splat(100)) + (((vxd >> std.simd.u32x8.splat(8)) & std.simd.u32x8.splat(0xff)) * std.simd.u32x8.splat(10)) + (vxd >> std.simd.u32x8.splat(24))
+        let vtemp: simd<u32, 8> = std.simd.u32x8.select(is_neg, std.simd.u32x8.splat(1000) - vmag, std.simd.u32x8.splat(1000) + vmag)
+        let d_neg: simd<u32, 8> = std.simd.u32x8.select(is_neg, std.simd.u32x8.splat(0xffff_ffffu32), v_u0)
+        let d_one: simd<u32, 8> = std.simd.u32x8.select(one_d, std.simd.u32x8.splat(0xffff_ffffu32), v_u0)
+        vp = (vs + d_one - d_neg) + std.simd.u32x8.splat(6)
+        update_fast_hit(mut fslots, idx0, std.simd.u32x8.lane(vtemp, 0), inc_sc)
+        update_fast_hit(mut fslots, idx1, std.simd.u32x8.lane(vtemp, 1), inc_sc)
+        update_fast_hit(mut fslots, idx2, std.simd.u32x8.lane(vtemp, 2), inc_sc)
+        update_fast_hit(mut fslots, idx3, std.simd.u32x8.lane(vtemp, 3), inc_sc)
+        update_fast_hit(mut fslots, idx4, std.simd.u32x8.lane(vtemp, 4), inc_sc)
+        update_fast_hit(mut fslots, idx5, std.simd.u32x8.lane(vtemp, 5), inc_sc)
+        update_fast_hit(mut fslots, idx6, std.simd.u32x8.lane(vtemp, 6), inc_sc)
+        update_fast_hit(mut fslots, idx7, std.simd.u32x8.lane(vtemp, 7), inc_sc)
+    }
+    std.simd.u32x8.store_slice(vp, mut pa[0..8], 0)
+    if !drain_checked(data, pa[0].to_u64(), e0.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[1].to_u64(), e1.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[2].to_u64(), e2.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[3].to_u64(), e3.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[4].to_u64(), e4.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[5].to_u64(), e5.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[6].to_u64(), e6.to_u64(), mut cold) { return false }
+    if !drain_checked(data, pa[7].to_u64(), e7.to_u64(), mut cold) { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn scan_kstream(
+    data: [u8],
+    init_p0: u64, e0: u64, init_p1: u64, e1: u64, init_p2: u64, e2: u64, init_p3: u64, e3: u64, init_p4: u64, e4: u64, init_p5: u64, e5: u64, init_p6: u64, e6: u64, init_p7: u64, e7: u64,
+    mut fslots: [FastSlot],
+    mut cold: ColdState,
+) -> bool {
+    if fslots.len() < FAST_SIZE || data.len() < 64 { return false }
+    let lim: u64 = data.len() - 64
+    if e0 > lim || e1 > lim || e2 > lim || e3 > lim || e4 > lim || e5 > lim || e6 > lim || e7 > lim { return false }
+    let p0: u64 = init_p0
+    let p1: u64 = init_p1
+    let p2: u64 = init_p2
+    let p3: u64 = init_p3
+    let p4: u64 = init_p4
+    let p5: u64 = init_p5
+    let p6: u64 = init_p6
+    let p7: u64 = init_p7
+    let v_semi: simd<u8, 32> = std.simd.u8x32.splat(';')
+    let v_zero: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let v_u0: simd<u32, 8> = std.simd.u32x8.splat(0)
+    let v_1: simd<u32, 8> = std.simd.u32x8.splat(1)
+    let v_4: simd<u32, 8> = std.simd.u32x8.splat(4)
+    let v_sh8: simd<u32, 8> = std.simd.u32x8.splat(8)
+    let v_sh12: simd<u32, 8> = std.simd.u32x8.splat(12)
+    let v_sh16: simd<u32, 8> = std.simd.u32x8.splat(16)
+    let v_0030: simd<u32, 8> = std.simd.u32x8.splat(0x30)
+    let v_exp: simd<u32, 8> = std.simd.u32x8.splat(0x302e_3030)
+    let v_f0fff0f0: simd<u32, 8> = std.simd.u32x8.splat(0xf0ff_f0f0)
+    let v_06000606: simd<u32, 8> = std.simd.u32x8.splat(0x0600_0606)
+    let v_10001010: simd<u32, 8> = std.simd.u32x8.splat(0x1000_1010)
+    let v_sh24: simd<u32, 8> = std.simd.u32x8.splat(24)
+    let v_00ff: simd<u32, 8> = std.simd.u32x8.splat(0xff)
+    let v_ff0000: simd<u32, 8> = std.simd.u32x8.splat(0x00ff_0000)
+    let v_minus: simd<u32, 8> = std.simd.u32x8.splat(0x2d)
+    let v_1000: simd<u32, 8> = std.simd.u32x8.splat(0x1000)
+    let v_0f000f0f: simd<u32, 8> = std.simd.u32x8.splat(0x0f00_0f0f)
+    let v_10: simd<u32, 8> = std.simd.u32x8.splat(10)
+    let v_100: simd<u32, 8> = std.simd.u32x8.splat(100)
+    let v_bias: simd<u32, 8> = std.simd.u32x8.splat(1000)
+    let inc_sc: u64 = 1u64 << 36
+    let mask_arr: [u8; 65] = MASK_LUT
+    let mask_lut: [u8] = mask_arr[0..65]
+    while p0 < e0 && p1 < e1 && p2 < e2 && p3 < e3 && p4 < e4 && p5 < e5 && p6 < e6 && p7 < e7 {
+        let raw0: simd<u8, 32> = std.simd.u8x32.load(data, p0)
+        let raw1: simd<u8, 32> = std.simd.u8x32.load(data, p1)
+        let raw2: simd<u8, 32> = std.simd.u8x32.load(data, p2)
+        let raw3: simd<u8, 32> = std.simd.u8x32.load(data, p3)
+        let raw4: simd<u8, 32> = std.simd.u8x32.load(data, p4)
+        let raw5: simd<u8, 32> = std.simd.u8x32.load(data, p5)
+        let raw6: simd<u8, 32> = std.simd.u8x32.load(data, p6)
+        let raw7: simd<u8, 32> = std.simd.u8x32.load(data, p7)
+        let len0: u64 = (raw0 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len1: u64 = (raw1 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len2: u64 = (raw2 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len3: u64 = (raw3 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len4: u64 = (raw4 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len5: u64 = (raw5 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len6: u64 = (raw6 == v_semi).bitmask().trailing_zeros().to_u64()
+        let len7: u64 = (raw7 == v_semi).bitmask().trailing_zeros().to_u64()
+        let mo0: u64 = 32 - len0
+        let mo1: u64 = 32 - len1
+        let mo2: u64 = 32 - len2
+        let mo3: u64 = 32 - len3
+        let mo4: u64 = 32 - len4
+        let mo5: u64 = 32 - len5
+        let mo6: u64 = 32 - len6
+        let mo7: u64 = 32 - len7
+        let k0: simd<u8, 32> = raw0 & std.simd.u8x32.load(mask_lut, mo0)
+        let k1: simd<u8, 32> = raw1 & std.simd.u8x32.load(mask_lut, mo1)
+        let k2: simd<u8, 32> = raw2 & std.simd.u8x32.load(mask_lut, mo2)
+        let k3: simd<u8, 32> = raw3 & std.simd.u8x32.load(mask_lut, mo3)
+        let k4: simd<u8, 32> = raw4 & std.simd.u8x32.load(mask_lut, mo4)
+        let k5: simd<u8, 32> = raw5 & std.simd.u8x32.load(mask_lut, mo5)
+        let k6: simd<u8, 32> = raw6 & std.simd.u8x32.load(mask_lut, mo6)
+        let k7: simd<u8, 32> = raw7 & std.simd.u8x32.load(mask_lut, mo7)
+        let wl0: u32 = std.bytes.load_u32_le(data, p0) & std.bytes.load_u32_le(mask_lut, mo0)
+        let wh0: u32 = std.bytes.load_u32_le(data, p0 + 4) & std.bytes.load_u32_le(mask_lut, mo0 + 4)
+        let wl1: u32 = std.bytes.load_u32_le(data, p1) & std.bytes.load_u32_le(mask_lut, mo1)
+        let wh1: u32 = std.bytes.load_u32_le(data, p1 + 4) & std.bytes.load_u32_le(mask_lut, mo1 + 4)
+        let wl2: u32 = std.bytes.load_u32_le(data, p2) & std.bytes.load_u32_le(mask_lut, mo2)
+        let wh2: u32 = std.bytes.load_u32_le(data, p2 + 4) & std.bytes.load_u32_le(mask_lut, mo2 + 4)
+        let wl3: u32 = std.bytes.load_u32_le(data, p3) & std.bytes.load_u32_le(mask_lut, mo3)
+        let wh3: u32 = std.bytes.load_u32_le(data, p3 + 4) & std.bytes.load_u32_le(mask_lut, mo3 + 4)
+        let wl4: u32 = std.bytes.load_u32_le(data, p4) & std.bytes.load_u32_le(mask_lut, mo4)
+        let wh4: u32 = std.bytes.load_u32_le(data, p4 + 4) & std.bytes.load_u32_le(mask_lut, mo4 + 4)
+        let wl5: u32 = std.bytes.load_u32_le(data, p5) & std.bytes.load_u32_le(mask_lut, mo5)
+        let wh5: u32 = std.bytes.load_u32_le(data, p5 + 4) & std.bytes.load_u32_le(mask_lut, mo5 + 4)
+        let wl6: u32 = std.bytes.load_u32_le(data, p6) & std.bytes.load_u32_le(mask_lut, mo6)
+        let wh6: u32 = std.bytes.load_u32_le(data, p6 + 4) & std.bytes.load_u32_le(mask_lut, mo6 + 4)
+        let wl7: u32 = std.bytes.load_u32_le(data, p7) & std.bytes.load_u32_le(mask_lut, mo7)
+        let wh7: u32 = std.bytes.load_u32_le(data, p7 + 4) & std.bytes.load_u32_le(mask_lut, mo7 + 4)
+        let idx0: u64 = (((wl0 ^ wh0 ^ len0.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx1: u64 = (((wl1 ^ wh1 ^ len1.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx2: u64 = (((wl2 ^ wh2 ^ len2.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx3: u64 = (((wl3 ^ wh3 ^ len3.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx4: u64 = (((wl4 ^ wh4 ^ len4.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx5: u64 = (((wl5 ^ wh5 ^ len5.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx6: u64 = (((wl6 ^ wh6 ^ len6.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let idx7: u64 = (((wl7 ^ wh7 ^ len7.to_u32()) * FAST_HASH_MULT) >> FAST_HASH_SHIFT).to_u64() & FAST_MASK
+        let diff: simd<u8, 32> = (fslots[idx0].key ^ k0) | (fslots[idx1].key ^ k1) | (fslots[idx2].key ^ k2) | (fslots[idx3].key ^ k3) | (fslots[idx4].key ^ k4) | (fslots[idx5].key ^ k5) | (fslots[idx6].key ^ k6) | (fslots[idx7].key ^ k7)
+        if !(diff == v_zero).all() {
+            let sf: [FastSlot] = fslots
+            p0 = step_miss_one(mut sf, mut cold, data, p0, e0)
+            if p0 == std.u64.MAX { return false }
+            p1 = step_miss_one(mut sf, mut cold, data, p1, e1)
+            if p1 == std.u64.MAX { return false }
+            p2 = step_miss_one(mut sf, mut cold, data, p2, e2)
+            if p2 == std.u64.MAX { return false }
+            p3 = step_miss_one(mut sf, mut cold, data, p3, e3)
+            if p3 == std.u64.MAX { return false }
+            p4 = step_miss_one(mut sf, mut cold, data, p4, e4)
+            if p4 == std.u64.MAX { return false }
+            p5 = step_miss_one(mut sf, mut cold, data, p5, e5)
+            if p5 == std.u64.MAX { return false }
+            p6 = step_miss_one(mut sf, mut cold, data, p6, e6)
+            if p6 == std.u64.MAX { return false }
+            p7 = step_miss_one(mut sf, mut cold, data, p7, e7)
+            if p7 == std.u64.MAX { return false }
+            continue
+        }
+        let s0: u64 = p0 + len0 + 1
+        let s1: u64 = p1 + len1 + 1
+        let s2: u64 = p2 + len2 + 1
+        let s3: u64 = p3 + len3 + 1
+        let s4: u64 = p4 + len4 + 1
+        let s5: u64 = p5 + len5 + 1
+        let s6: u64 = p6 + len6 + 1
+        let s7: u64 = p7 + len7 + 1
+        let va: simd<u32, 8> = std.simd.u32x8.from_array([std.bytes.load_u32_le(data, s0), std.bytes.load_u32_le(data, s1), std.bytes.load_u32_le(data, s2), std.bytes.load_u32_le(data, s3), std.bytes.load_u32_le(data, s4), std.bytes.load_u32_le(data, s5), std.bytes.load_u32_le(data, s6), std.bytes.load_u32_le(data, s7)])
+        let vc: simd<u32, 8> = std.simd.u32x8.from_array([std.bytes.load_u32_le(data, s0 + 2), std.bytes.load_u32_le(data, s1 + 2), std.bytes.load_u32_le(data, s2 + 2), std.bytes.load_u32_le(data, s3 + 2), std.bytes.load_u32_le(data, s4 + 2), std.bytes.load_u32_le(data, s5 + 2), std.bytes.load_u32_le(data, s6 + 2), std.bytes.load_u32_le(data, s7 + 2)])
+        // Kept separate from scan_kstream_win's validator: distinct u64 cursor vs u32 masked-lane layouts.
+        let is_neg: simd<bool, 8> = (va & v_00ff) == v_minus
+        let vb: simd<u32, 8> = (va >> v_sh8) | ((vc & v_ff0000) << v_sh8)
+        let vu: simd<u32, 8> = std.simd.u32x8.select(is_neg, vb, va)
+        let nl16: simd<u32, 8> = vc >> v_sh16
+        let nl_hi: simd<u32, 8> = std.simd.u32x8.select(is_neg, nl16 >> v_sh8, nl16)
+        let two_d: simd<bool, 8> = (vu & v_1000) != v_u0
+        let aligned: simd<u32, 8> = std.simd.u32x8.select(two_d, vu, (vu << v_sh8) | v_0030)
+        let end_nl: simd<u32, 8> = std.simd.u32x8.select(two_d, nl_hi, vu >> v_sh24)
+        let vx: simd<u32, 8> = aligned ^ v_exp
+        let vxd: simd<u32, 8> = vx & v_0f000f0f
+        let vbad: simd<u32, 8> = (vx & v_f0fff0f0) | ((vxd + v_06000606) & v_10001010) | ((end_nl ^ v_10) & v_00ff)
+        if (vbad != v_u0).any() { return false }
+        let vmag: simd<u32, 8> = ((vxd & v_00ff) * v_100) + (((vxd >> v_sh8) & v_00ff) * v_10) + (vxd >> v_sh24)
+        let vtemp: simd<u32, 8> = std.simd.u32x8.select(is_neg, v_bias - vmag, v_bias + vmag)
+        let vadv: simd<u32, 8> = v_4 + std.simd.u32x8.select(is_neg, v_1, v_u0) + ((vu >> v_sh12) & v_1)
+        update_fast_hit(mut fslots, idx0, std.simd.u32x8.lane(vtemp, 0), inc_sc)
+        p0 = s0 + std.simd.u32x8.lane(vadv, 0).to_u64()
+        update_fast_hit(mut fslots, idx1, std.simd.u32x8.lane(vtemp, 1), inc_sc)
+        p1 = s1 + std.simd.u32x8.lane(vadv, 1).to_u64()
+        update_fast_hit(mut fslots, idx2, std.simd.u32x8.lane(vtemp, 2), inc_sc)
+        p2 = s2 + std.simd.u32x8.lane(vadv, 2).to_u64()
+        update_fast_hit(mut fslots, idx3, std.simd.u32x8.lane(vtemp, 3), inc_sc)
+        p3 = s3 + std.simd.u32x8.lane(vadv, 3).to_u64()
+        update_fast_hit(mut fslots, idx4, std.simd.u32x8.lane(vtemp, 4), inc_sc)
+        p4 = s4 + std.simd.u32x8.lane(vadv, 4).to_u64()
+        update_fast_hit(mut fslots, idx5, std.simd.u32x8.lane(vtemp, 5), inc_sc)
+        p5 = s5 + std.simd.u32x8.lane(vadv, 5).to_u64()
+        update_fast_hit(mut fslots, idx6, std.simd.u32x8.lane(vtemp, 6), inc_sc)
+        p6 = s6 + std.simd.u32x8.lane(vadv, 6).to_u64()
+        update_fast_hit(mut fslots, idx7, std.simd.u32x8.lane(vtemp, 7), inc_sc)
+        p7 = s7 + std.simd.u32x8.lane(vadv, 7).to_u64()
+    }
+    if !drain_checked(data, p0, e0, mut cold) { return false }
+    if !drain_checked(data, p1, e1, mut cold) { return false }
+    if !drain_checked(data, p2, e2, mut cold) { return false }
+    if !drain_checked(data, p3, e3, mut cold) { return false }
+    if !drain_checked(data, p4, e4, mut cold) { return false }
+    if !drain_checked(data, p5, e5, mut cold) { return false }
+    if !drain_checked(data, p6, e6, mut cold) { return false }
+    if !drain_checked(data, p7, e7, mut cold) { return false }
+    true
+}
+
+@inline
+priv fn align_to_next_line(data: [u8], pos: u64, end: u64) -> u64 {
+    if pos == 0 || pos >= end { return pos }
+    let nl: u64 = data.find_byte(pos, end, '\n')
+    if nl < end { nl + 1 } else { end }
+}
+
+@overflow(wrap)
+priv fn scan_chunk_fast(sub: [u8], sub_lo: u64, sub_end: u64, mut fslots: [FastSlot], mut cold: ColdState) -> bool {
+    if sub_lo >= sub_end { return true }
+    if sub_end > sub.len() || fslots.len() < FAST_SIZE { return false }
+    if sub.len() >= 4096 {
+        let cap_lim: u64 = if sub.len() >= SUB_BYTES + 64 && sub_end <= SUB_BYTES { SUB_BYTES - 64 } else { sub.len() - 64 }
+        let safe_end: u64 = std.num.min(sub_end, cap_lim)
+        if safe_end > sub_lo + 2048 {
+            let e_last: u64 = find_last_nl(sub, sub_lo, safe_end)
+            if e_last > sub_lo + 2048 {
+                let span: u64 = e_last - sub_lo
+                let q: u64 = span / 8
+                let e0: u64 = align_to_next_line(sub, sub_lo + q * 1, e_last)
+                let e1: u64 = align_to_next_line(sub, sub_lo + q * 2, e_last)
+                let e2: u64 = align_to_next_line(sub, sub_lo + q * 3, e_last)
+                let e3: u64 = align_to_next_line(sub, sub_lo + q * 4, e_last)
+                let e4: u64 = align_to_next_line(sub, sub_lo + q * 5, e_last)
+                let e5: u64 = align_to_next_line(sub, sub_lo + q * 6, e_last)
+                let e6: u64 = align_to_next_line(sub, sub_lo + q * 7, e_last)
+                if e0 >= sub_lo && e1 >= e0 && e2 >= e1 && e3 >= e2 && e4 >= e3 && e5 >= e4 && e6 >= e5 {
+                    let ok: bool = if sub.len() >= SUB_BYTES + 64 && e_last <= SUB_BYTES - 64 {
+                        scan_kstream_win(sub, sub_lo.to_u32(), e0.to_u32(), e0.to_u32(), e1.to_u32(), e1.to_u32(), e2.to_u32(), e2.to_u32(), e3.to_u32(), e3.to_u32(), e4.to_u32(), e4.to_u32(), e5.to_u32(), e5.to_u32(), e6.to_u32(), e6.to_u32(), e_last.to_u32(), mut fslots, mut cold)
+                    } else {
+                        scan_kstream(sub, sub_lo, e0, e0, e1, e1, e2, e2, e3, e3, e4, e4, e5, e5, e6, e6, e_last, mut fslots, mut cold)
+                    }
+                    if !ok { return false }
+                    return drain_checked(sub, e_last, sub_end, mut cold)
+                }
+            }
+        }
+    }
+    drain_checked(sub, sub_lo, sub_end, mut cold)
+}
+
+@overflow(wrap)
+priv fn scan_range_fast(data: [u8], start: u64, end: u64, mut fslots: [FastSlot], mut cold: ColdState) -> bool {
+    if start >= end { return true }
+    if end > data.len() || fslots.len() < FAST_SIZE { return false }
+    let cur: u64 = start
+    while cur < end {
+        let rem: u64 = end - cur
+        let c_end: u64 = if rem <= SUB_BYTES {
+            end
+        } else {
+            let raw_hi: u64 = cur + SUB_BYTES - 128
+            let lim_hi: u64 = cur + SUB_BYTES
+            let nl: u64 = data.find_byte(raw_hi, lim_hi, '\n')
+            if nl < lim_hi {
+                nl + 1
+            } else {
+                // A line crosses SUB_BYTES-128: split after the last complete row before it. If no
+                // newline exists even in [cur, raw_hi), the row exceeds SUB_BYTES-128 and is invalid.
+                let last_nl: u64 = find_last_nl(data, cur, raw_hi)
+                if last_nl > cur { last_nl } else { return false }
+            }
+        }
+        let view_end: u64 = std.num.min(data.len(), cur + SUB_BYTES + 128)
+        let sub: [u8] = data[cur..view_end]
+        if !scan_chunk_fast(sub, 0, c_end - cur, mut fslots, mut cold) { return false }
+        if !flush_fast_counts(mut fslots, mut cold) { return false }
+        cur = c_end
+    }
+    true
+}
+
+@inline
+priv fn read_exact_at(mut buf: std.bytes.Bytes, raw_fd: i32, at: u64, want: u64) -> bool needs { std.os.Libc } {
+    let got: u64 = try { buf.read_at(raw_fd, at, want)? } catch { std.os.Errno { .. } => return false }
+    got == want
+}
+
+priv fn find_last_nl(data: [u8], lo: u64, hi: u64) -> u64 {
+    let i: u64 = hi
+    while i > lo {
+        let prev: u64 = i - 1
+        if data[prev] == '\n' { return i }
+        i = prev
+    }
+    lo
+}
+
+priv fn parse_temp_checked(data: [u8], from: u64, end: u64) -> Option<i32> {
+    if from >= end || end - from > 5 { return .None }
+    let p: u64 = from
+    let neg: bool = false
+    if data[p] == '-' {
+        neg = true
+        p += 1
+    }
+    let rem: u64 = end - p
+    if rem != 3 && rem != 4 { return .None }
+    let d0: u8 = data[p]
+    if d0 < '0' || d0 > '9' { return .None }
+    let acc: i32 = (d0 - '0').to_i32()
+    p += 1
+    if rem == 4 {
+        let d1: u8 = data[p]
+        if d1 < '0' || d1 > '9' { return .None }
+        acc = acc * 10 + (d1 - '0').to_i32()
+        p += 1
+    }
+    if data[p] != '.' { return .None }
+    let frac: u8 = data[p + 1]
+    if frac < '0' || frac > '9' { return .None }
+    acc = acc * 10 + (frac - '0').to_i32()
+    .Some(if neg { -acc } else { acc })
+}
+
+@cold
+priv fn record_checked_row(
+    data: [u8],
+    row_start: u64,
+    row_end: u64,
+    has_nl: bool,
+    mut slots: [Entry],
+    mut names: Vec<u8>,
+    mut used: Vec<u32>,
+) -> bool {
+    if has_nl && row_end <= row_start { return false }
+    let content_end: u64 = if has_nl { row_end - 1 } else { row_end }
+    if content_end <= row_start { return false }
+    let semi_rel: u64 = data.find_byte(row_start, content_end, ';')
+    if semi_rel >= content_end { return false }
+    let name_len: u64 = semi_rel - row_start
+    if name_len == 0 || name_len > SEGMENT_BYTES { return false }
+    let .Some(temp) = parse_temp_checked(data, semi_rel + 1, content_end) else { return false }
+    record_slow(mut slots, mut names, mut used, data, SlowRow { row_start, name_len, err: 0, temp })
+}
+
+priv fn scan_long_line(
+    mut buf: std.bytes.Bytes,
+    raw_fd: i32,
+    line_start: u64,
+    nom_hi: u64,
+    file_len: u64,
+    mut slots: [Entry],
+    mut names: Vec<u8>,
+    mut used: Vec<u32>,
+) -> bool needs { std.os.Libc } {
+    let pos: u64 = line_start
+    let found_semi: bool = false
+    let semi_pos: u64 = 0
+    while pos < file_len {
+        let chunk_len: u64 = std.num.min(LONG_LINE_CHUNK, file_len - pos)
+        buf.clear()
+        if !read_exact_at(mut buf, raw_fd, pos, chunk_len) { return false }
+        let chunk_end: u64 = chunk_len
+        let found_nl: bool = false
+        if pos + chunk_len > nom_hi {
+            let nl_from: u64 = if nom_hi > pos { nom_hi - pos } else { 0 }
+            let nl_rel: u64 = buf.view_of().find_byte(nl_from, chunk_len, '\n')
+            if nl_rel < chunk_len {
+                chunk_end = nl_rel
+                found_nl = true
+            }
+        }
+        let semi_rel: u64 = buf.view_of().find_byte(0, chunk_end, ';')
+        if semi_rel < chunk_end {
+            semi_pos = pos + semi_rel
+            found_semi = true
+            break
+        }
+        if found_nl { return false }
+        pos += chunk_len
+        if pos - line_start > SEGMENT_BYTES { return false }
+    }
+    if !found_semi { return false }
+    let name_len: u64 = semi_pos - line_start
+    if name_len == 0 || name_len > SEGMENT_BYTES { return false }
+    let fetch_end: u64 = std.num.min(file_len, semi_pos + 7)
+    let fetch_len: u64 = fetch_end - line_start
+    buf.clear()
+    if !read_exact_at(mut buf, raw_fd, line_start, fetch_len) { return false }
+    let nl_rel: u64 = buf.view_of().find_byte(name_len + 1, fetch_len, '\n')
+    let (row_end, has_nl): (u64, bool) = if nl_rel < fetch_len {
+        (nl_rel + 1, true)
+    } else if fetch_end == file_len {
+        (fetch_len, false)
+    } else {
+        return false
+    }
+    record_checked_row(buf.view_of(), 0, row_end, has_nl, mut slots, mut names, mut used)
+}
+
+priv fn scan_window_slice(
+    data: [u8],
+    mut long_buf: std.bytes.Bytes,
+    raw_fd: i32,
+    nom_lo: u64,
+    nom_hi: u64,
+    core_len: u64,
+    want: u64,
+    file_len: u64,
+    mut fslots: [FastSlot],
+    mut cold: ColdState,
+) -> bool needs { std.os.Libc } {
+    let lo: u64 = if nom_lo == 0 {
+        0
+    } else {
+        let nl0: u64 = data.find_byte(0, core_len, '\n')
+        if nl0 >= core_len { return true }
+        nl0 + 1
+    }
+    if nom_hi == file_len {
+        if lo < core_len {
+            return scan_range_fast(data, lo, core_len, mut fslots, mut cold)
+        }
+        return true
+    }
+    let tail_start: u64 = find_last_nl(data, lo, core_len)
+    if lo < tail_start {
+        if !scan_range_fast(data, lo, tail_start, mut fslots, mut cold) { return false }
+    }
+    let nl1: u64 = data.find_byte(core_len, want, '\n')
+    let slots: [Entry] = cold.wt.slots.slice_mut(0, TABLE_SIZE)
+    if nl1 < want {
+        record_checked_row(data, tail_start, nl1 + 1, true, mut slots, mut cold.wt.names, mut cold.wt.used)
+    } else if nom_lo + want == file_len {
+        record_checked_row(data, tail_start, want, false, mut slots, mut cold.wt.names, mut cold.wt.used)
+    } else {
+        scan_long_line(mut long_buf, raw_fd, nom_lo + tail_start, nom_hi, file_len, mut slots, mut cold.wt.names, mut cold.wt.used)
+    }
+}
+
+@overflow(wrap)
+priv fn run_steal_worker(ctx: ParScanCtx, next_seg: std.sync.Atomic<u64>) -> Option<WorkerTable> needs { std.os.Libc } {
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let init_cap: u64 = std.num.min(ctx.file_len, SEGMENT_BYTES + SEGMENT_OVERLAP)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        loop {
+            let seg: u64 = next_seg.fetch_add(1, std.sync.Ordering.Relaxed)
+            if seg >= ctx.num_segs { break }
+            let nom_lo: u64 = seg * SEGMENT_BYTES
+            let nom_hi: u64 = std.num.min(nom_lo + SEGMENT_BYTES, ctx.file_len)
+            let core_len: u64 = nom_hi - nom_lo
+            let read_end: u64 = std.num.min(nom_hi + SEGMENT_OVERLAP, ctx.file_len)
+            let want: u64 = read_end - nom_lo
+            buf.clear()
+            if !read_exact_at(mut buf, ctx.raw_fd, nom_lo, want) { return .None }
+            if !scan_window_slice(buf.view_of(), mut long_buf, ctx.raw_fd, nom_lo, nom_hi, core_len, want, ctx.file_len, mut fslots, mut cold) {
+                return .None
+            }
+        }
+    }
+    if !flush_fast_table(mut fbuf, mut cold) { return .None }
+    .Some(cold.wt)
+}
+
+@derive(Copy)
+priv struct WinCtx {
+    priv fd: std.os.BorrowedFd,
+    priv file_len: u64,
+    priv num_wins: u64,
+}
+
+@overflow(wrap)
+priv fn run_win_mmap_worker(
+    ctx: WinCtx,
+    next_win: std.sync.Atomic<u64>,
+) -> Option<WorkerTable> needs { std.os.Libc } {
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    {
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        loop {
+            let wid: u64 = next_win.fetch_add(1, std.sync.Ordering.Relaxed)
+            if wid >= ctx.num_wins { break }
+            let nom_lo: u64 = wid * WIN_BYTES
+            let nom_hi: u64 = std.num.min(nom_lo + WIN_BYTES, ctx.file_len)
+            let core_len: u64 = nom_hi - nom_lo
+            let read_end: u64 = std.num.min(nom_hi + WIN_OVERLAP, ctx.file_len)
+            let want: u64 = read_end - nom_lo
+            let mapped: Option<std.ReadMap> = try {
+                .Some(std.os.mmap_ro_fd_at(ctx.fd, nom_lo, want)?)
+            } catch {
+                std.os.Errno { .. } => .None
+            }
+            let map: std.ReadMap = match move mapped {
+                .Some(m) => m,
+                .None => return .None,
+            }
+            let _adv = try std.ReadMap.advise(map, std.MmapAdvice.Sequential)
+            let win_ok: bool = {
+                let data: [u8] = std.ReadMap.view_of(map)
+                if data.len() != want {
+                    false
+                } else {
+                    scan_window_slice(data, mut long_buf, ctx.fd.raw_fd(), nom_lo, nom_hi, core_len, want, ctx.file_len, mut fslots, mut cold)
+                }
+            }
+            let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+            if !win_ok { return .None }
+        }
+    }
+    if !flush_fast_table(mut fbuf, mut cold) { return .None }
+    .Some(cold.wt)
+}
+
+@derive(Copy)
+priv enum WorkerMode {
+    Steal(ParScanCtx),
+    Win(WinCtx),
+}
+
+priv fn run_worker(mode: WorkerMode, next_work: std.sync.Atomic<u64>) -> Option<WorkerTable> needs { std.os.Libc } {
+    match mode {
+        WorkerMode.Steal(ctx) => run_steal_worker(ctx, next_work),
+        WorkerMode.Win(ctx) => run_win_mmap_worker(ctx, next_work),
+    }
+}
+
+priv fn fork_workers_rec(
+    rem: u64,
+    mode: WorkerMode,
+    next_work: std.sync.Atomic<u64>,
+    mut outs: Vec<WorkerTable>,
+) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    if rem == 0 {
+        if run_worker(mode, next_work) is .Some(wt) {
+            outs.push(move wt)
+            return true
+        }
+        return false
+    }
+    scope {
+        let t: std.tasks.Task<Option<WorkerTable>, std.tasks.NoError> = fork {
+            run_worker(mode, next_work)
+        }
+        let ok: bool = fork_workers_rec(rem - 1, mode, next_work, mut outs)
+        if std.tasks.Task.join(move t) is .Ok(res) {
+            if res is .Some(wt) {
+                outs.push(move wt)
+                return ok
+            }
+        }
+        false
+    }
+}
+
+priv fn fork_workers(
+    rem: u64,
+    mode: WorkerMode,
+    next_work: std.sync.Atomic<u64>,
+    mut outs: Vec<WorkerTable>,
+) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    fork_workers_rec(rem, mode, next_work, mut outs)
+}
+
+priv fn try_scan_mmap_par(
+    fd: std.os.BorrowedFd,
+    file_len: u64,
+) -> Option<Vec<WorkerTable>> needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let probe_len: u64 = std.num.min(file_len, 4096)
+    let probe_ok: bool = try {
+        let pm: std.ReadMap = std.os.mmap_ro_fd_at(fd, 0, probe_len)?
+        let ok_len: bool = std.ReadMap.len(pm) == probe_len
+        let _c = try std.ReadMap.close(move pm)
+        ok_len
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !probe_ok { return .None }
+    // Probe a non-zero offset too so platforms that map offset 0 but refuse shifted
+    // windows (Windows returns ENOSYS from read_map_raw_at) fall back to positioned reads.
+    let hi_off: u64 = WIN_BYTES
+    let hi_len: u64 = std.num.min(file_len - hi_off, 4096)
+    let hi_ok: bool = try {
+        let hm: std.ReadMap = std.os.mmap_ro_fd_at(fd, hi_off, hi_len)?
+        let ok_len: bool = std.ReadMap.len(hm) == hi_len
+        let _c = try std.ReadMap.close(move hm)
+        ok_len
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !hi_ok { return .None }
+    let num_wins: u64 = (file_len - 1) / WIN_BYTES + 1
+    let raw_w: u64 = std.tasks.Tasks.width()
+    let cap_w: u64 = if raw_w < 1 { 1 } else if raw_w > MAX_WORKERS { MAX_WORKERS } else { raw_w }
+    let workers: u64 = if num_wins < cap_w { num_wins } else { cap_w }
+    let outs: Vec<WorkerTable> = Vec.with_capacity(workers)
+    let ctx: WinCtx = WinCtx { fd, file_len, num_wins }
+    let next_win: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let ok: bool = fork_workers(workers - 1, WorkerMode.Win(ctx), next_win, mut outs)
+    let _ = std.sync.Atomic.into_inner<u64>(move next_win)
+    if !ok { fail IoFail.Failed }
+    .Some(outs)
+}
+
+@overflow(wrap)
+priv fn merge_entry_into(mut dst_slots: [Entry], mut dst_names: Vec<u8>, mut dst_used: Vec<u32>, src_e: Entry, src_names: [u8]) -> bool {
+    if dst_slots.len() < TABLE_SIZE { return false }
+    let name_len: u64 = src_e.key_len.to_u64()
+    let src_off: u64 = src_e.key_off.to_u64()
+    if src_off > src_names.len() || name_len > src_names.len() - src_off { return false }
+    let idx: u64 = hash_words(src_e.w0, src_e.w1, name_len)
+    loop {
+        let e: Entry = dst_slots[idx]
+        if e.key_len == src_e.key_len && e.w0 == src_e.w0 && e.w1 == src_e.w1 {
+            if name_len <= 16 || long_name_eq(e, src_e.tail_word, dst_names.view_of(), src_names, src_off, name_len) {
+                if src_e.min < e.min { dst_slots[idx].min = src_e.min }
+                if src_e.max > e.max { dst_slots[idx].max = src_e.max }
+                dst_slots[idx].sum = e.sum + src_e.sum
+                dst_slots[idx].count = e.count + src_e.count
+                return true
+            }
+        } else if e.key_len == 0 {
+            if dst_used.len() + 1 >= TABLE_SIZE || !name_offset_fits(dst_names.len(), name_len) { return false }
+            let off32: u32 = dst_names.len().to_u32()
+            for k in 0..name_len { dst_names.push(src_names[src_off + k]) }
+            dst_used.push(idx.to_u32())
+            dst_slots[idx] = Entry { w0: src_e.w0, w1: src_e.w1, sum: src_e.sum, count: src_e.count, key_off: off32, key_len: src_e.key_len, min: src_e.min, max: src_e.max, tail_word: src_e.tail_word, pad: 0 }
+            return true
+        }
+        idx = (idx + 1) & TABLE_MASK
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let m: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..m {
+        let ba: u8 = a[i]
+        let bb: u8 = b[i]
+        if ba < bb { return Ordering.Less }
+        if ba > bb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+@inline
+priv fn round_mean_tenths(sum: i64, count: u64) -> i64 {
+    let c: i64 = count.to_i64()
+    let d: i64 = c * 2
+    let n: i64 = sum * 2 + c
+    let q: i64 = n / d
+    let r: i64 = n % d
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn push_tenths(mut out: std.bytes.Bytes, tenths: i64) {
+    let v: i64 = tenths
+    if v < 0 {
+        out.push_byte('-')
+        v = -v
+    }
+    let whole: u64 = (v / 10).to_u64()
+    let frac: u8 = (v % 10).to_u8()
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_byte('0' + frac)
+}
+
+priv fn format_results(wt: WorkerTable) -> std.bytes.Bytes {
+    let n_unique: u64 = wt.used.len()
+    if n_unique == 0 {
+        let empty_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+        empty_out.push_bytes(b"{}\n")
+        return empty_out
+    }
+    let rows: Vec<StationRow> = Vec.with_capacity(n_unique)
+    {
+        let slots_view: [Entry] = wt.slots.slice(0, TABLE_SIZE)
+        for i in 0..n_unique {
+            let slot_idx: u64 = wt.used[i].to_u64()
+            let e: Entry = slots_view[slot_idx]
+            rows.push(StationRow { name_off: e.key_off, name_len: e.key_len, min: e.min, max: e.max, sum: e.sum, count: e.count })
+        }
+    }
+    {
+        let names_view: [u8] = wt.names.view_of()
+        rows.sort_by(|a: StationRow, b: StationRow| -> Ordering {
+            let sa: [u8] = names_view[a.name_off.to_u64()..a.name_off.to_u64() + a.name_len.to_u64()]
+            let sb: [u8] = names_view[b.name_off.to_u64()..b.name_off.to_u64() + b.name_len.to_u64()]
+            cmp_bytes_lex(sa, sb)
+        })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_unique * 48 + 16)
+    out.push_byte('{')
+    {
+        let names_view: [u8] = wt.names.view_of()
+        for i in 0..rows.len() {
+            if i > 0 { out.push_bytes(b", ") }
+            let r: StationRow = rows[i]
+            out.push_bytes(names_view[r.name_off.to_u64()..r.name_off.to_u64() + r.name_len.to_u64()])
+            out.push_byte('=')
+            push_tenths(mut out, r.min.to_i64())
+            out.push_byte('/')
+            push_tenths(mut out, round_mean_tenths(r.sum, r.count))
+            out.push_byte('/')
+            push_tenths(mut out, r.max.to_i64())
+        }
+    }
+    out.push_bytes(b"}\n")
+    out
+}
+
+priv fn scan_fd(raw_fd: i32, file_len: u64) -> Vec<WorkerTable> needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let outs: Vec<WorkerTable> = []
+    if file_len > 0 {
+        let num_segs: u64 = (file_len - 1) / SEGMENT_BYTES + 1
+        let raw_w: u64 = std.tasks.Tasks.width()
+        let cap_w: u64 = if raw_w < 1 { 1 } else if raw_w > MAX_WORKERS { MAX_WORKERS } else { raw_w }
+        let workers: u64 = if num_segs < cap_w { num_segs } else { cap_w }
+        outs = Vec.with_capacity(workers)
+        let ctx: ParScanCtx = ParScanCtx { raw_fd, file_len, num_segs }
+        let next_seg: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let ok: bool = fork_workers(workers - 1, WorkerMode.Steal(ctx), next_seg, mut outs)
+        let _ = std.sync.Atomic.into_inner<u64>(move next_seg)
+        if !ok { fail IoFail.Failed }
+    }
+    outs
+}
+
+priv fn try_scan_mmap(fd: std.os.BorrowedFd, file_len: u64) -> Option<WorkerTable> needs { std.os.Libc } fails { IoFail } {
+    let mapped: Option<std.ReadMap> = try { .Some(std.os.mmap_ro_fd(fd, file_len)?) } catch { std.os.Errno { .. } => .None }
+    let map: std.ReadMap = match move mapped { .Some(m) => m, .None => return .None }
+    defer {
+        let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+    }
+    if std.ReadMap.len(map) != file_len { return .None }
+    let fbuf: buf<FastSlot> = std.buf.filled<FastSlot>(FAST_SIZE, empty_fast_slot())
+    let cold: ColdState = new_cold_state()
+    let ok: bool = {
+        let data: [u8] = std.ReadMap.view_of(map)
+        let fslots: [FastSlot] = fbuf.slice_mut(0, FAST_SIZE)
+        scan_range_fast(data, 0, file_len, mut fslots, mut cold)
+    }
+    if !ok { fail IoFail.Failed }
+    if !flush_fast_table(mut fbuf, mut cold) { fail IoFail.Failed }
+    .Some(cold.wt)
+}
+
+priv fn scan_file(path: str) -> Vec<WorkerTable> needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let opened: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { _err => fail IoFail.Failed }
+    let raw: i32 = std.os.into_raw(move opened)
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.CStat = try { fd.fstat()? } catch { _err => fail IoFail.Failed }
+    let meta: std.sys.Stat = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) { fail IoFail.Failed }
+    if meta.len > 0 {
+        if std.tasks.Tasks.width() <= 1 || meta.len <= WIN_BYTES {
+            if try_scan_mmap(fd.borrow(), meta.len)? is .Some(wt) {
+                let outs: Vec<WorkerTable> = Vec.with_capacity(1)
+                outs.push(move wt)
+                return outs
+            }
+        } else if try_scan_mmap_par(fd.borrow(), meta.len)? is .Some(outs) {
+            return outs
+        }
+    }
+    scan_fd(raw, meta.len)?
+}
+
+priv fn merge_tables(move outs: Vec<WorkerTable>) -> Option<WorkerTable> {
+    let pop0: Result<WorkerTable, NotFound> = try outs.pop()
+    let acc: WorkerTable = match move pop0 { .Ok(first) => first, .Err(_) => return .Some(new_worker_table()) }
+    {
+        let acc_slots: [Entry] = acc.slots.slice_mut(0, TABLE_SIZE)
+        while outs.len() > 0 {
+            let next_res: Result<WorkerTable, NotFound> = try outs.pop()
+            match move next_res {
+                .Ok(wt) => {
+                    let src_slots: [Entry] = wt.slots.slice(0, TABLE_SIZE)
+                    let src_names: [u8] = wt.names.view_of()
+                    for u in 0..wt.used.len() {
+                        let sidx: u64 = wt.used[u].to_u64()
+                        if !merge_entry_into(mut acc_slots, mut acc.names, mut acc.used, src_slots[sidx], src_names) {
+                            return .None
+                        }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    .Some(acc)
+}
+
+priv fn run_1brc(path: str) -> u8 needs { std.os.Libc, std.tasks.Tasks } fails { IoFail } {
+    let outs: Vec<WorkerTable> = scan_file(path)?
+    let merged: WorkerTable = match move merge_tables(move outs) {
+        .Some(wt) => wt,
+        .None => fail IoFail.Failed,
+    }
+    let rendered: std.bytes.Bytes = format_results(merged)
+    try { std.os.write_raw_all(1, rendered)? } catch { _err => fail IoFail.Failed }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let path: str = std.sys.Env.arg(0) ?? "./measurements.txt"
+        run_1brc(path) ?? 2
+    }
+}
+

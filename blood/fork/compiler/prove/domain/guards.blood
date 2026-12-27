@@ -1,0 +1,250 @@
+/// Terminal edge-guard and arm-guard synthesis into `BoolArena` (including `SubRel` and delta edges).
+namespace blood.prove;
+
+priv fn vb_term_bool(f: compiler.BirFunction, env: BirEnv, from: u64) -> Option<u32> {
+    if from >= f.blocks.len() { return .None }
+    match f.blocks[from].term {
+        compiler.BirTerminator.Branch { cond, .. } | compiler.BirTerminator.Switch { discr: cond, .. } =>
+            if cond.to_u64() < env.reg_bool.len() { env.reg_bool[cond.to_u64()] } else { .None }
+        _ => .None
+    }
+}
+priv fn vb_term_discr(f: compiler.BirFunction, env: BirEnv, from: u64) -> Option<Aff> {
+    if from < f.blocks.len() && f.blocks[from].term is compiler.BirTerminator.Switch { discr, .. } { vb_reg(env, discr) } else { .None }
+}
+priv fn vb_switch_bool_sense(cases: Vec<compiler.BirSwitchCase>, default_bb: u32, target: u64) -> Option<bool> {
+    let ht = false; let hf = false; let st = false; let sf = false
+    for c in cases {
+        if c.case == 1 { st = true; if c.block.to_u64() == target { ht = true } }
+        if c.case == 0 { sf = true; if c.block.to_u64() == target { hf = true } }
+    }
+    if !st && default_bb.to_u64() == target { ht = true }
+    if !sf && default_bb.to_u64() == target { hf = true }
+    if ht != hf { .Some(ht) } else { .None }
+}
+priv fn vb_term_edge_guard_from(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, cb: Option<u32>, da_o: Option<Aff>, from: u64, target: u64) -> Option<u32> {
+    if from >= f.blocks.len() { return .None }
+    match f.blocks[from].term {
+        compiler.BirTerminator.Branch { then_bb, else_bb, .. } if then_bb != else_bb && (target == then_bb.to_u64() || target == else_bb.to_u64()) => {
+            let .Some(bid) = cb else { return .None }
+            .Some(if target == then_bb.to_u64() { bid } else { BoolArena.neg(mut pool.bools, bid) })
+        }
+        compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            let is_b = discr.to_u64() < f.reg_types.len() && { let t = f.reg_types[discr.to_u64()].to_u64(); t < types.len() && types[t] is compiler.BirTypeNode.Bool }
+            if is_b {
+                let .Some(bid) = cb else { return .None }
+                match vb_switch_bool_sense(cases, default_bb, target) { .Some(s) => .Some(if s { bid } else { BoolArena.neg(mut pool.bools, bid) }), .None => .None }
+            } else if da_o is .Some(da) {
+                let hits: Vec<u64> = []; let is_def = default_bb.to_u64() == target
+                for c in cases { if c.block.to_u64() == target { hits.push(c.case) } }
+                if hits.len() == 1 && !is_def {
+                    let .Some(sp) = vb_lit_span(discr_ty, hits[0]) else { return .None }
+                    let kv = vb_pool_mint(mut pool, Option.Some { value: sp })
+                    return .Some(BoolArena.push(mut pool.bools, BoolNode.Cmp { cmp: CmpGuard { op: CmpOp.Eq, lhs: da, rhs: Aff { root: kv, offset: 0 } } }))
+                }
+                if is_def && hits.len() == 0 && cases.len() > 0 && cases.len() <= 16 {
+                    let acc: Option<u32> = .None
+                    for c in cases {
+                        let .Some(sp) = vb_lit_span(discr_ty, c.case) else { continue }
+                        let kv = vb_pool_mint(mut pool, Option.Some { value: sp })
+                        let ne = BoolArena.push(mut pool.bools, BoolNode.Cmp { cmp: CmpGuard { op: CmpOp.Ne, lhs: da, rhs: Aff { root: kv, offset: 0 } } })
+                        acc = match acc { .None => Option.Some { value: ne }, .Some(prev) => Option.Some { value: BoolArena.push(mut pool.bools, BoolNode.And { a: prev, b: ne }) } }
+                    }
+                    return acc
+                }
+                .None
+            } else { .None }
+        }
+        _ => .None
+    }
+}
+priv fn vb_arm_guard(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, cfg: BirCfg, block_guard: Vec<Option<u32>>, stop: u64, pred: u64, pe: PredSnap, target: u64) -> Option<u32> {
+    let edge_guard: Option<u32> = match pe.kind {
+        .Full { term_bool, term_discr, .. } => {
+            vb_term_edge_guard_from(types, f, mut pool, term_bool, term_discr, pred, target)
+        }
+        .CompactSparse | .CompactDelta => .None
+    }
+    let acc: Option<u32> = match edge_guard {
+        .Some(g0) => bool_guard_and(mut pool.bools, Option<u32>.None, g0)
+        .None => Option<u32>.None
+    }
+    let cur = pred; let nb = cfg.nb.to_u64()
+    for _step: u64 in 0..nb + 1 {
+        if cur == stop || cur >= nb { break }
+        if cur < block_guard.len() && block_guard[cur] is .Some(g) {
+            acc = bool_guard_and(mut pool.bools, acc, g)
+        }
+        let d = cfg.idom.get(cur).to_u64()
+        if d >= nb || d == cur { break }
+        cur = d
+    }
+    acc
+}
+
+/// Encode distinct valid `SubRel`s from `rels` not already in `existing` (capped at
+/// `MAX_SUBREL_SCAN`) as a balanced `BoolNode.And` tree so arm guards grow by at most one depth hop.
+priv fn vb_sub_rels_bool(mut arena: BoolArena, existing: Vec<SubRel>, span_len: u64, rels: Vec<SubRel>) -> Option<u32> {
+    let ids: Vec<u32> = []
+    let seen: Vec<SubRel> = []
+    let rels_n = rels.len()
+    let rels_end = if rels_n > MAX_SUBREL_SCAN { MAX_SUBREL_SCAN } else { rels_n }
+    for i: u64 in 0..rels_end {
+        let sr = rels.items.get(i)
+        if sr.lhs.scale != 1 || sr.rhs.scale < 1 { continue }
+        if sr.dst.to_u64() >= span_len || sr.lhs.root.to_u64() >= span_len || sr.rhs.root.to_u64() >= span_len { continue }
+        if sub_rel_contains_bounded(existing, sr, MAX_SUBREL_SCAN) || sub_rel_contains_bounded(seen, sr, MAX_SUBREL_SCAN) { continue }
+        seen.push(sr)
+        ids.push(BoolArena.push(mut arena, BoolNode.SubRel { sr }))
+    }
+    vb_and_tree(mut arena, mut ids)
+}
+
+priv fn vb_and_tree(mut arena: BoolArena, mut ids: Vec<u32>) -> Option<u32> {
+    let len = ids.len()
+    if len == 0 { return Option.None }
+    while len > 1 {
+        let w: u64 = 0; let i: u64 = 0
+        while i + 1 < len {
+            ids[w] = BoolArena.push(mut arena, BoolNode.And { a: ids[i], b: ids[i + 1] })
+            w += 1; i += 2
+        }
+        if i < len { ids[w] = ids[i]; w += 1 }
+        len = w
+    }
+    Option.Some { value: ids[0] }
+}
+
+priv const MAX_ARM_DELTA_EDGES: u64 = 16u64
+priv const MAX_ARM_DELTA_SCALED: u64 = 8u64
+
+/// Whether `gid` at `sense = true` already implies `sa * a - sb * b <= c` via a direct `Cmp` leaf.
+priv fn vb_guard_has_rel(arena: BoolArena, gid: u32, a: u32, sa: i64, b: u32, sb: i64, c: i64) -> bool {
+    let nn = arena.nodes.len()
+    let stk: Vec<(u32, bool, u32)> = [(gid, true, 0u32)]
+    let steps: u64 = 0u64
+    while stk.len() > 0 && steps < 64u64 {
+        let top = stk.len() - 1
+        let (cur, s, d) = stk[top]; stk.truncate(top)
+        steps += 1
+        if d > MAX_BOOL_DEPTH || cur.to_u64() >= nn { continue }
+        match arena.nodes.items.get(cur.to_u64()) {
+            BoolNode.Cmp { cmp } => {
+                let eff = if s { cmp.op } else { cmp_flip(cmp.op) }
+                match eff {
+                    CmpOp.Lt | CmpOp.Le | CmpOp.Eq => {
+                        if cmp.lhs.root == a && cmp.lhs.scale == sa && cmp.rhs.root == b && cmp.rhs.scale == sb {
+                            let bk = if eff is CmpOp.Lt { BoundKind.Strict } else { BoundKind.Inclusive }
+                            if edge_weight(cmp.rhs.offset, cmp.lhs.offset, bk) is .Some(w) && w <= c { return true }
+                        }
+                        if eff is CmpOp.Eq && cmp.rhs.root == a && cmp.rhs.scale == sa && cmp.lhs.root == b && cmp.lhs.scale == sb {
+                            if edge_weight(cmp.lhs.offset, cmp.rhs.offset, BoundKind.Inclusive) is .Some(w) && w <= c { return true }
+                        }
+                    }
+                    CmpOp.Gt | CmpOp.Ge => {
+                        if cmp.rhs.root == a && cmp.rhs.scale == sa && cmp.lhs.root == b && cmp.lhs.scale == sb {
+                            let bk = if eff is CmpOp.Gt { BoundKind.Strict } else { BoundKind.Inclusive }
+                            if edge_weight(cmp.lhs.offset, cmp.rhs.offset, bk) is .Some(w) && w <= c { return true }
+                        }
+                    }
+                    CmpOp.Ne => ()
+                }
+            }
+            BoolNode.WithSub { inner, rels, on_sense } => {
+                if s == on_sense { stk.push((rels, true, d)) }
+                stk.push((inner, s, d))
+            }
+            BoolNode.Not { inner } => stk.push((inner, !s, d + 1))
+            BoolNode.And { a: xa, b: xb } => if s { stk.push((xb, true, d + 1)); stk.push((xa, true, d + 1)) }
+            BoolNode.Or { a: xa, b: xb } => if !s { stk.push((xb, false, d + 1)); stk.push((xa, false, d + 1)) }
+            BoolNode.Both { on_true, on_false } => stk.push((if s { on_true } else { on_false }, s, d + 1))
+            BoolNode.Unknown | BoolNode.Const { .. } | BoolNode.SubRel { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn vb_push_dedup_diff(mut seen: Vec<DiffEdge>, a: u32, b: u32, c: i64, cap: u64) {
+    for i: u64 in 0..seen.len() {
+        let e = seen.items.get(i)
+        if e.a == a && e.b == b { if c < e.c { seen[i].c = c }; return () }
+    }
+    if seen.len() < cap { seen.push(DiffEdge { a, b, c }) }
+}
+
+/// Encode sole-arm delta difference/scaled edges not already in `j_env` or `guard` as a balanced
+/// `BoolNode.And` tree of `BoolNode.Cmp` leaves (attached via `WithSub` on `sense = true` only).
+priv fn vb_arm_edges_bool(mut arena: BoolArena, guard: Option<u32>, base_edges: Vec<DiffEdge>, base_scaled: Vec<ScaledEdge>, base_ne: u64, join_bb: u64, span_len: u64, pk: PredSnap) -> Option<u32> {
+    let delta_opt = pred_snap_delta_for(pk, join_bb, base_ne)
+    let has_delta = delta_opt is .Some(d0) && (d0.adds.len() > 0 || d0.mods.len() > 0)
+    if !has_delta && pk.scaled_edges.len() == 0 { return .None }
+    let lim = if pk.span_len < span_len { pk.span_len } else { span_len }
+    let seen_s: Vec<ScaledEdge> = []
+    let se_end = if pk.scaled_edges.len() > MAX_SCALED_EDGES { MAX_SCALED_EDGES } else { pk.scaled_edges.len() }
+    for si: u64 in 0..se_end {
+        let se = pk.scaled_edges.items.get(si)
+        if se.sa < 1 || se.sb < 1 || se.sa == se.sb || se.a.to_u64() >= lim || se.b.to_u64() >= lim { continue }
+        if vb_scaled_edge_subsumed(base_scaled, se) { continue }
+        if guard is .Some(gid) && vb_guard_has_rel(arena, gid, se.a, se.sa, se.b, se.sb, se.c) { continue }
+        let hit = false
+        for j: u64 in 0..seen_s.len() {
+            let cur = seen_s.items.get(j)
+            if cur.a == se.a && cur.sa == se.sa && cur.b == se.b && cur.sb == se.sb {
+                if se.c < cur.c { seen_s[j].c = se.c }
+                hit = true; break
+            }
+        }
+        if !hit && seen_s.len() < MAX_ARM_DELTA_SCALED { seen_s.push(se) }
+    }
+    let seen_d: Vec<DiffEdge> = []
+    if delta_opt is .Some(d) {
+        let be_lim = if base_ne < base_edges.len() { base_ne } else { base_edges.len() }
+        let nm = if d.mods.len() > MAX_SUBREL_SCAN {
+            MAX_SUBREL_SCAN
+        } else {
+            d.mods.len()
+        }
+        for mi in 0..nm {
+            let (idx, nc) = d.mods.items.get(mi)
+            let iu = idx.to_u64()
+            if iu >= be_lim { continue }
+            let be = base_edges.items.get(iu)
+            if nc >= be.c || (be.a == be.b && nc >= 0) || be.a.to_u64() >= lim || be.b.to_u64() >= lim { continue }
+            if guard is .Some(gid) && vb_guard_has_rel(arena, gid, be.a, 1, be.b, 1, nc) { continue }
+            vb_push_dedup_diff(mut seen_d, be.a, be.b, nc, MAX_ARM_DELTA_EDGES)
+        }
+        let ne = if d.adds.len() > MAX_SUBREL_SCAN {
+            MAX_SUBREL_SCAN
+        } else {
+            d.adds.len()
+        }
+        for ei in 0..ne {
+            let e = d.adds.items.get(ei)
+            if (e.a == e.b && e.c >= 0) || e.a.to_u64() >= lim || e.b.to_u64() >= lim { continue }
+            if guard is .Some(gid) && vb_guard_has_rel(arena, gid, e.a, 1, e.b, 1, e.c) { continue }
+            vb_push_dedup_diff(mut seen_d, e.a, e.b, e.c, MAX_ARM_DELTA_EDGES)
+        }
+    }
+    if seen_s.len() == 0 && seen_d.len() == 0 { return Option.None }
+    let ids: Vec<u32> = Vec.with_capacity(seen_s.len() + seen_d.len())
+    for i: u64 in 0..seen_s.len() {
+        let se = seen_s.items.get(i)
+        ids.push(BoolArena.push(mut arena, BoolNode.Cmp { cmp: CmpGuard { op: CmpOp.Le, lhs: Aff { root: se.a, offset: 0, scale: se.sa }, rhs: Aff { root: se.b, offset: se.c, scale: se.sb } } }))
+    }
+    for i: u64 in 0..seen_d.len() {
+        let e = seen_d.items.get(i)
+        ids.push(BoolArena.push(mut arena, BoolNode.Cmp { cmp: CmpGuard { op: CmpOp.Le, lhs: Aff { root: e.a, offset: 0, scale: 1 }, rhs: Aff { root: e.b, offset: e.c, scale: 1 } } }))
+    }
+    vb_and_tree(mut arena, mut ids)
+}
+
+@inline priv fn vb_snap_len_span(len_of: Vec<Option<Aff>>, spans: Vec<Option<Span>>, av: Option<Aff>) -> Option<Span> {
+    let Option.Some { value: pa } = av else { return Option.None }
+    if pa.scale != 1 || pa.offset != 0 { return Option.None }
+    let pr = pa.root.to_u64()
+    if pr >= len_of.len() { return Option.None }
+    match len_of[pr] {
+        Option.Some { value: la } => vb_aff_span_raw(spans, la)
+        Option.None => Option.None
+    }
+}

@@ -1,0 +1,335 @@
+/// Empty-destination (zero header `cap == 0 && len == 0` or empty inline SSO tag
+/// `cap == (SSO_TAG_BASE << SSO_TAG_SHIFT).to_i64()`, owning no heap block) fast path and
+/// dying-source drop elision for `BirOp.StrPush` across `PtrWidth.B64`/`B32`, `Dwarfd`, const eval,
+/// and `BLOOD_RT_SCRUB=1`.
+namespace compiler;
+
+priv const STR_PUSH_MOVING_EDGE_C: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\ntypedef struct { uint64_t w[3]; } S;\nextern void sp_move(S *, S *);\nextern void sp_move_zero(S *, S *);\nextern void sp_live(S *, S *);\nextern void str_drop(S *);\nstatic int slows, frees, clones;\nstatic const char *s_ptr(const S *s) { return (int64_t)s->w[2] < (int64_t)0xA000000000000000ULL ? (const char *)s : (const char *)(uintptr_t)s->w[0]; }\nstatic uint64_t s_len(const S *s) { return (int64_t)s->w[2] < (int64_t)0xA000000000000000ULL ? ((s->w[2] >> 56) & 31ULL) : s->w[1]; }\nvoid c_clone(S *s) { (void)s; clones++; abort(); }\nvoid c_free(S *s) {\n  frees++;\n  if ((int64_t)s->w[2] <= 0 || s->w[0] == 0) abort();\n  memset((void *)(uintptr_t)s->w[0], 0xdd, (size_t)s->w[2]);\n  free((void *)(uintptr_t)s->w[0]);\n}\nvoid c_push_bytes(S *out, uint64_t place, uint64_t q, uint64_t n, uint64_t site) {\n  (void)site;\n  S *cell = (S *)(uintptr_t)place;\n  slows++;\n  uint64_t len = s_len(cell);\n  uint64_t total = len + n;\n  if (total <= 23) {\n    S r = {{0, 0, (0x80ULL | total) << 56}};\n    if (len) memcpy(&r, s_ptr(cell), (size_t)len);\n    if (n) memcpy((char *)&r + len, (const void *)(uintptr_t)q, (size_t)n);\n    if ((int64_t)cell->w[2] > 0 && cell->w[0]) { memset((void *)(uintptr_t)cell->w[0], 0xdd, (size_t)cell->w[2]); free((void *)(uintptr_t)cell->w[0]); }\n    *out = r;\n    return;\n  }\n  uint64_t cap = total < 32 ? 32 : total;\n  char *nb = malloc((size_t)cap);\n  if (len) memcpy(nb, s_ptr(cell), (size_t)len);\n  if (n) memcpy(nb + len, (const void *)(uintptr_t)q, (size_t)n);\n  if ((int64_t)cell->w[2] > 0 && cell->w[0]) { memset((void *)(uintptr_t)cell->w[0], 0xdd, (size_t)cell->w[2]); free((void *)(uintptr_t)cell->w[0]); }\n  out->w[0] = (uintptr_t)nb;\n  out->w[1] = total;\n  out->w[2] = cap;\n}\nstatic S mk_sso(const void *b, size_t n) {\n  S s = {{0, 0, (0x80ULL | n) << 56}};\n  if (n) memcpy(&s, b, n);\n  return s;\n}\nstatic S mk_heap(const char *b, size_t n, size_t cap) {\n  char *p = malloc(cap);\n  if (n) memcpy(p, b, n);\n  S s = {{(uintptr_t)p, n, cap}};\n  return s;\n}\nint main(void) {\n  const char *u23 = \"18446744073709551615_23\";\n  const char *u30 = \"heap_owned_string_over_23_byte\";\n  if (strlen(u23) != 23 || strlen(u30) != 30) return 99;\n\n  /* 1. Empty dst + dying SSO (0B, 1..8B with w[1]==0, 15B, 23B): inline store, 0 slow, 0 free. */\n  S d = {{(uintptr_t)\"\", 0, 0}}, src = mk_sso(\"7\", 1);\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || s_len(&d) != 1 || s_ptr(&d)[0] != '7') return 1;\n  d = (S){{0, 0, 0}}; src = mk_sso(u23, 23);\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || s_len(&d) != 23 || memcmp(s_ptr(&d), u23, 23) != 0) return 2;\n  d = (S){{(uintptr_t)\"\", 0, 0}}; src = mk_sso(\"\", 0);\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || s_len(&d) != 0) return 3;\n  /* The tagged empty SSO destination can take a dying static string too. */\n  src = (S){{(uintptr_t)u30, 30, 0}};\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || d.w[2] != 0 || d.w[1] != 30 || d.w[0] != (uintptr_t)u30) return 103;\n\n  /* 2. Empty dst + dying immortal (.rodata and empty): inline store, 0 slow, 0 free. */\n  d = (S){{0, 0, 0}}; src = (S){{(uintptr_t)\"immortal_rodata\", 15, 0}};\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || d.w[2] != 0 || d.w[1] != 15 || memcmp(s_ptr(&d), \"immortal_rodata\", 15) != 0) return 4;\n  d = (S){{(uintptr_t)\"\", 0, 0}}; src = (S){{(uintptr_t)\"\", 0, 0}};\n  sp_move(&d, &src);\n  if (slows != 0 || frees != 0 || d.w[2] != 0 || d.w[1] != 0) return 5;\n\n  /* 3. Empty dst + STR_CAP_BORROWED src: MUST NOT shallow-copy; deep-copies via slow, 0 free. */\n  char *lender = malloc(32);\n  memcpy(lender, u30, 30);\n  d = (S){{(uintptr_t)\"\", 0, 0}};\n  src = (S){{(uintptr_t)lender, 30, 0xB000000000000000ULL}};\n  sp_move(&d, &src);\n  memset(lender, 0xdd, 32);\n  free(lender);\n  if (slows != 1 || frees != 0 || (int64_t)d.w[2] <= 0 || d.w[1] != 30 || memcmp(s_ptr(&d), u30, 30) != 0) return 6;\n  str_drop(&d);\n  if (frees != 1) return 7;\n\n  /* 4. Empty dst + dying heap-owned src (len > 23, len <= 23, len == 0): steals buffer, 0 slow, 1 free on dst drop. */\n  d = (S){{(uintptr_t)\"\", 0, 0}};\n  src = mk_heap(u30, 30, 40);\n  uint64_t orig_ptr = src.w[0];\n  sp_move(&d, &src);\n  if (slows != 1 || frees != 1 || d.w[0] != orig_ptr || d.w[1] != 30 || d.w[2] != 40 || memcmp(s_ptr(&d), u30, 30) != 0) return 8;\n  str_drop(&d);\n  if (frees != 2) return 9;\n\n  d = (S){{0, 0, 0}};\n  src = mk_heap(\"short\", 5, 32);\n  uint64_t short_ptr = src.w[0];\n  sp_move(&d, &src);\n  if (slows != 1 || frees != 2 || d.w[0] != short_ptr || d.w[1] != 5 || d.w[2] != 32 || memcmp(s_ptr(&d), \"short\", 5) != 0) return 23;\n  str_drop(&d);\n  if (frees != 3) return 24;\n\n  d = (S){{(uintptr_t)\"\", 0, 0}};\n  src = mk_heap(\"\", 0, 64);\n  uint64_t emp_ptr = src.w[0];\n  sp_move(&d, &src);\n  if (slows != 1 || frees != 3 || d.w[0] != emp_ptr || d.w[1] != 0 || d.w[2] != 64) return 10;\n  str_drop(&d);\n  if (frees != 4) return 25;\n\n  /* 5. Pre-allocated with_capacity(128) dst: preserves buffer & cap, 0 slow calls. */\n  S capd = mk_heap(\"\", 0, 128);\n  uint64_t cap_ptr = capd.w[0];\n  src = mk_sso(\"hello_sso_13b\", 13);\n  sp_move(&capd, &src);\n  if (slows != 1 || frees != 4 || capd.w[0] != cap_ptr || capd.w[1] != 13 || capd.w[2] != 128) return 11;\n  src = mk_heap(u30, 30, 32);\n  sp_move(&capd, &src);\n  if (slows != 1 || frees != 5 || capd.w[0] != cap_ptr || capd.w[1] != 43 || capd.w[2] != 128) return 12;\n  if (memcmp(s_ptr(&capd), \"hello_sso_13b\", 13) != 0 || memcmp(s_ptr(&capd) + 13, u30, 30) != 0) return 13;\n  str_drop(&capd);\n  if (frees != 6) return 14;\n\n  /* 6. Non-empty 1..8B SSO dst has w[1] == 0 and w[2] < 0: MUST NOT take empty steal! */\n  S sso_dst = mk_sso(\"abcd\", 4);\n  if (sso_dst.w[1] != 0) return 15;\n  src = mk_sso(\"efgh\", 4);\n  sp_move(&sso_dst, &src);\n  if (slows != 2 || frees != 6 || s_len(&sso_dst) != 8 || memcmp(s_ptr(&sso_dst), \"abcdefgh\", 8) != 0) return 16;\n\n  /* 7. needs_zero clears %areg_src on SSO steal, heap steal, and non-empty drop paths. */\n  d = (S){{0, 0, 0}}; src = mk_sso(\"zero_me\", 7);\n  sp_move_zero(&d, &src);\n  if (src.w[0] != 0 || src.w[1] != 0 || src.w[2] != 0 || s_len(&d) != 7) return 17;\n  str_drop(&d);\n  d = (S){{0, 0, 0}}; src = mk_heap(u30, 30, 32);\n  uint64_t z_ptr = src.w[0];\n  sp_move_zero(&d, &src);\n  str_drop(&src);\n  if (src.w[0] != 0 || src.w[1] != 0 || src.w[2] != 0 || slows != 2 || frees != 6 || d.w[0] != z_ptr || d.w[1] != 30 || d.w[2] != 32 || memcmp(s_ptr(&d), u30, 30) != 0) return 18;\n  str_drop(&d);\n  if (frees != 7) return 19;\n  S zcap = mk_heap(\"ab\", 2, 64); src = mk_heap(u30, 30, 32);\n  sp_move_zero(&zcap, &src);\n  str_drop(&src);\n  if (src.w[0] != 0 || src.w[1] != 0 || src.w[2] != 0 || slows != 2 || frees != 8 || zcap.w[1] != 32) return 26;\n  str_drop(&zcap);\n  if (frees != 9) return 27;\n\n  /* 8. Live heap-owned src pushed twice onto empty \"\": never shallow-copied or dropped early. */\n  S live_src = mk_heap(u30, 30, 48);\n  S d1 = {{(uintptr_t)\"\", 0, 0}}, d2 = {{(uintptr_t)\"\", 0, 0}};\n  sp_live(&d1, &live_src);\n  sp_live(&d2, &live_src);\n  if (slows != 4 || frees != 9 || d1.w[0] == live_src.w[0] || d2.w[0] == live_src.w[0] || d1.w[0] == d2.w[0]) return 20;\n  str_drop(&live_src);\n  if (frees != 10 || memcmp(s_ptr(&d1), u30, 30) != 0 || memcmp(s_ptr(&d2), u30, 30) != 0) return 21;\n  str_drop(&d1);\n  str_drop(&d2);\n  if (frees != 12 || clones != 0) return 22;\n  return 0;\n}\n"
+
+priv fn emit_str_push_case(m: BirModule, mut memo: EmitMemo, moving_src: bool, needs_zero: bool) -> (str, str, Vec<u32>) fails { BodyGap } {
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0,
+        slots: [BirSlot { id: 0, name: "s", ty: 0, kind: BirSlotKind.Local }], reg_types: [0, 0],
+        blocks: [BirBlock { id: 0, label: "entry", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let sfl = RcFlags { needs_zero: false, borrowed: false }
+    let rfl = RcFlags { needs_zero, borrowed: false }
+    let io = if moving_src {
+        InstOwnership { dead_uses: [1], single_use_dead: [1], unused_def: Option.None, changes: [] }
+    } else {
+        InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    }
+    let c = FnCtx {
+        f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f),
+        ownership: FnOwnership { slots: [sfl], regs: [sfl, rfl], blocks: [BlockOwnership { dead_on_entry: [], entry: [SlotState.Init], insts: [io.clone()] }] },
+        strings: static_strings(),
+    }
+    let fe = FnEmitter {
+        frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1"], next: 0 },
+        key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [],
+        at: Option.Some(InstPosition { block: 0, index: 0, origin: Option.Some(1) }),
+    }
+    let op = BirOp.StrPush { place: BirPlace { root: 0, projections: [] }, src: 1 }
+    let body = ""
+    push_rt_view(mut body, mut fe, c, m, mut memo, op.clone())?
+    post_kills(mut body, mut fe, c, m, mut memo, io, op)?
+    let allocas = ""
+    push_ir_allocas(mut allocas, take_entry_allocas(mut fe))
+    (allocas, body, fe.glue)
+}
+
+test "clang-23 -O3 ASan+UBSan verifies empty-dst StrPush fast path, borrowed/heap safety, with_capacity, and drop elision" {
+    provide { Arena, std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let m = empty_module()
+        m.types = [BirTypeNode.Str]
+        m.refs = [tcallee(1), tcallee(2), tcallee(3)]
+        m.runtime = [
+            BirName { def: 0, name: "std.rt.str_clone_val" },
+            BirName { def: 1, name: "std.rt.str_free_val" },
+            BirName { def: 2, name: "std.rt.str_push_bytes" },
+        ]
+        let memo = emit_memo(m)
+        let ids: Vec<u32> = []
+        let _ = intern_glue(mut ids, m, mut memo.abi, 0)
+        let (a_mv, b_mv, _): (str, str, Vec<u32>) = emit_str_push_case(m, mut memo, true, false)?
+        let (a_zr, b_zr, _): (str, str, Vec<u32>) = emit_str_push_case(m, mut memo, true, true)?
+        let (a_lv, b_lv, _): (str, str, Vec<u32>) = emit_str_push_case(m, mut memo, false, false)?
+        assert b_mv.contains("sp_emp_") && b_mv.contains("sp_eset_") && b_mv.contains("sp_drop_")
+        assert b_mv.contains("icmp sge i64 %sp_sc_") && b_mv.contains("or i1 %sp_sso_") && !b_mv.contains("sp_imm_")
+        assert !b_lv.contains("sp_emp_")
+        let cl_s = rt_symbol_in(m, memo, "std.rt.str_clone_val")?
+        let fr_s = rt_symbol_in(m, memo, "std.rt.str_free_val")?
+        let pb_s = rt_symbol_in(m, memo, "std.rt.str_push_bytes")?
+        let ir = "@.fn_01000000000000000000000000000000 = private constant i8 0\n@.site_.fn_01000000000000000000000000000000_1 = private constant i8 0\ndeclare void @llvm.assume(i1 noundef)\ndeclare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\ndeclare void @c_clone(ptr)\ndeclare void @c_free(ptr)\ndeclare void @c_push_bytes(ptr, i64, i64, i64, i64)\n"
+        for i in 0..ids.len() { host_type_glue_ir(mut ir, m, mut memo, ids, i)? }
+        ir.push("define fastcc { i64, i64, i64 } ${cl_s}(i64 %d, i64 %l, i64 %c) {\n  %q = alloca { i64, i64, i64 }, align 8\n  %v0 = insertvalue { i64, i64, i64 } poison, i64 %d, 0\n  %v1 = insertvalue { i64, i64, i64 } %v0, i64 %l, 1\n  %v2 = insertvalue { i64, i64, i64 } %v1, i64 %c, 2\n  store { i64, i64, i64 } %v2, ptr %q, align 8\n  call void @c_clone(ptr %q)\n  %r = load { i64, i64, i64 }, ptr %q, align 8\n  ret { i64, i64, i64 } %r\n}\ndefine fastcc i8 ${fr_s}(i64 %d, i64 %c) {\n  %q = alloca { i64, i64, i64 }, align 8\n  %v0 = insertvalue { i64, i64, i64 } poison, i64 %d, 0\n  %v1 = insertvalue { i64, i64, i64 } %v0, i64 0, 1\n  %v2 = insertvalue { i64, i64, i64 } %v1, i64 %c, 2\n  store { i64, i64, i64 } %v2, ptr %q, align 8\n  call void @c_free(ptr %q)\n  ret i8 0\n}\ndefine fastcc { ptr, i64, i64 } ${pb_s}(i64 %place, i64 %q, i64 %n, i64 %st) {\n  %o = alloca { ptr, i64, i64 }, align 8\n  call void @c_push_bytes(ptr %o, i64 %place, i64 %q, i64 %n, i64 %st)\n  %v = load { ptr, i64, i64 }, ptr %o, align 8\n  ret { ptr, i64, i64 } %v\n}\n")
+        ir.push("define void @sp_move(ptr %slot_0, ptr %areg_1) #0 {\nentry:\n${a_mv}${b_mv}  ret void\n}\ndefine void @sp_move_zero(ptr %slot_0, ptr %areg_1) #0 {\nentry:\n${a_zr}${b_zr}  ret void\n}\ndefine void @sp_live(ptr %slot_0, ptr %areg_1) #0 {\nentry:\n${a_lv}${b_lv}  ret void\n}\ndefine void @str_drop(ptr %p) #0 {\n  call void @__blood_drop_0(ptr nonnull %p)\n  ret void\n}\nattributes #0 = { nounwind }\n")
+        ir.push(COLD_PROF_THEN_ROW); ir.push(COLD_PROF_ELSE_ROW)
+        let dir = std.os.temp_dir("/tmp", "blood-str-push-emp")?
+        shard_test_write("$dir/u.ll", ir)?
+        shard_test_write("$dir/main.c", STR_PUSH_MOVING_EDGE_C)?
+        let san: str = if std.os.linux() { "-fsanitize=address,undefined" } else { "" }
+        let out = shard_test_command(["-c", "\"$$1\" -Wno-override-module -O3 $$3 -c -x ir \"$$2/u.ll\" -o \"$$2/u.o\" && \"$$1\" -O3 $$3 \"$$2/main.c\" \"$$2/u.o\" -o \"$$2/t\" && BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ASAN_OPTIONS=detect_stack_use_after_return=1 UBSAN_OPTIONS=halt_on_error=1 \"$$2/t\" && rm -rf \"$$2\" && echo STR_PUSH_EMP_OK", "sh", cc, dir, san])?
+        assert out.contains("STR_PUSH_EMP_OK")
+    }
+}
+
+/// Moving `StrPush` loads `len`/`cap` once before `sp_emp_` and skips reloading them inside
+/// `sp_chk_`, while live `StrPush` loads `len`/`cap` right after `%sp_d_` inside `sp_chk_`.
+test "moving and live StrPush emit identical fast/slow tail with exact len/cap load placement" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Str]
+    m.refs = [tcallee(1), tcallee(2), tcallee(3)]
+    m.runtime = [
+        BirName { def: 0, name: "std.rt.str_clone_val" },
+        BirName { def: 1, name: "std.rt.str_free_val" },
+        BirName { def: 2, name: "std.rt.str_push_bytes" },
+    ]
+    let memo = emit_memo(m)
+    let ids: Vec<u32> = []
+    let _ = intern_glue(mut ids, m, mut memo.abi, 0)
+    let pb_s = rt_symbol_in(m, memo, "std.rt.str_push_bytes")?
+    let (_, b_mv, _): (str, str, Vec<u32>) = emit_str_push_case(m, mut memo, true, false)?
+    let (_, b_lv, _): (str, str, Vec<u32>) = emit_str_push_case(m, mut memo, false, false)?
+    let mv_want = ""
+    mv_want.push("  %sp_ng_0 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 1\n")
+    mv_want.push("  %sp_n_0 = load i64, ptr %sp_ng_0, align 8\n")
+    mv_want.push("  %sp_cg_0 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 2\n")
+    mv_want.push("  %sp_c_0 = load i64, ptr %sp_cg_0, align 8\n")
+    mv_want.push("  %sp_dc_0 = or i64 %sp_n_0, %sp_c_0\n")
+    assert b_mv.starts_with(mv_want)
+    let mv_tail = ""
+    mv_tail.push("  %sp_z_0 = icmp eq i64 %strl_1, 0\n")
+    mv_tail.push("  br i1 %sp_z_0, label %sp_done_0, label %sp_chk_0\n")
+    mv_tail.push("sp_chk_0:\n")
+    mv_tail.push("  %sp_dg_0 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 0\n")
+    mv_tail.push("  %sp_d_0 = load ptr, ptr %sp_dg_0, align 8\n")
+    mv_tail.push("  %sp_pos_0 = icmp sgt i64 %sp_c_0, 0\n")
+    mv_tail.push("  %sp_nn_0 = icmp ne ptr %sp_d_0, null\n")
+    mv_tail.push("  %sp_le_0 = icmp ule i64 %sp_n_0, %sp_c_0\n")
+    mv_tail.push("  %sp_rem_0 = sub i64 %sp_c_0, %sp_n_0\n")
+    mv_tail.push("  %sp_fit_0 = icmp ule i64 %strl_1, %sp_rem_0\n")
+    mv_tail.push("  %sp_ok0_0 = and i1 %sp_pos_0, %sp_nn_0\n")
+    mv_tail.push("  %sp_ok1_0 = and i1 %sp_le_0, %sp_fit_0\n")
+    mv_tail.push("  %sp_go_0 = and i1 %sp_ok0_0, %sp_ok1_0\n")
+    mv_tail.push("  br i1 %sp_go_0, label %sp_fast_0, label %sp_slow_0, !prof !1\n")
+    mv_tail.push("sp_fast_0:\n")
+    mv_tail.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %sp_d_0, ptr %slot_0) ]\n")
+    mv_tail.push("  %sp_tail_0 = getelementptr inbounds i8, ptr %sp_d_0, i64 %sp_n_0\n")
+    mv_tail.push("  call void @llvm.memmove.p0.p0.i64(ptr align 1 %sp_tail_0, ptr align 1 %strp_1, i64 %strl_1, i1 false)\n")
+    mv_tail.push("  %sp_sum_0 = add nuw nsw i64 %sp_n_0, %strl_1\n")
+    mv_tail.push("  store i64 %sp_sum_0, ptr %sp_ng_0, align 8\n")
+    mv_tail.push("  br label %sp_done_0\n")
+    mv_tail.push("sp_slow_0:\n")
+    mv_tail.push("  %sp_cur_0 = load { ptr, i64, i64 }, ptr %slot_0, align 8\n")
+    mv_tail.push("  store { ptr, i64, i64 } %sp_cur_0, ptr %sptmp_0, align 8\n")
+    mv_tail.push("  %rtsite_2 = ptrtoint ptr @.site_.fn_01000000000000000000000000000000_1 to i64\n")
+    mv_tail.push("  %rtp2i_3 = ptrtoint ptr %sptmp_0 to i64\n")
+    mv_tail.push("  %rtp2i_4 = ptrtoint ptr %strp_1 to i64\n")
+    mv_tail.push("  %sp_new_5 = call fastcc { ptr, i64, i64 } ${pb_s}(i64 %rtp2i_3, i64 %rtp2i_4, i64 %strl_1, i64 %rtsite_2) noinline\n")
+    mv_tail.push("  store { ptr, i64, i64 } %sp_new_5, ptr %slot_0, align 8\n")
+    mv_tail.push("  br label %sp_done_0\n")
+    mv_tail.push("sp_done_0:\n")
+    assert b_mv.contains(mv_tail)
+    assert b_lv.contains("sp_chk_1:\n  %sp_dg_1 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 0\n  %sp_d_1 = load ptr, ptr %sp_dg_1, align 8\n  %sp_ng_1 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 1\n  %sp_n_1 = load i64, ptr %sp_ng_1, align 8\n  %sp_cg_1 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_0, i64 0, i32 2\n  %sp_c_1 = load i64, ptr %sp_cg_1, align 8\n  %sp_pos_1 = icmp sgt i64 %sp_c_1, 0\n")
+}
+
+priv fn ir_probe_moving_strpush_wire() -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Str]
+    m.refs = [tcallee(0xD11), tcallee(0xD12), tcallee(0xD13), tcallee(0xD14)]
+    let take_x = BirInst {
+        origin: Option.None, op: BirOp.TakeSlot { dst: 1, slot: 1 }, body_start: 0, body_len: 0,
+        ownership: Option.Some(OwnershipOp.Take { dst: 1, access: BirMem.Root { at: BirPlace { root: 1, projections: [] } } }),
+    }
+    let proc = ir_probe_fn(
+        0,
+        [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Inout }, BirParam { name: "x", slot: 1, ty: 2, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamInout }, BirSlot { id: 1, name: "x", ty: 2, kind: BirSlotKind.ParamSink }],
+        0,
+        [2, 2, 0],
+        [
+            take_x,
+            ir_probe_inst(BirOp.StrPush { place: BirPlace { root: 0, projections: [] }, src: 1 }),
+            ir_probe_const(2, BirLiteral.Unit),
+        ],
+        2,
+    )
+    let own: FnOwnership = proc.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    own.blocks[0].entry = [SlotState.Init, SlotState.Init]
+    own.blocks[0].insts[0].changes = [SlotChange { slot: 1, state: SlotState.Uninit }]
+    own.blocks[0].insts[1].dead_uses = [1]
+    own.blocks[0].insts[1].single_use_dead = [1]
+    proc.counted = Option.Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    ir_probe_rt_args(mut m, 1, "std.rt.str_push_bytes", 4)
+    ir_probe_rt(mut m, 2, "std.rt.str_free_val")
+    ir_probe_rt(mut m, 3, "std.rt.str_clone_val")
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+}
+
+priv fn verify_moving_strpush_wasm32(cc: str, w: BirWire, rts: Vec<str>, triple: str) needs { std.os.Libc, std.test.Asserts } fails { Malformed, BodyGap, std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let u32_push = dt_at(dt_unit(w, rts)?, triple)
+    let ir32 = emit_fn_shard([u32_push], ShardConfig { target: triple.clone() })?
+    assert ir32.contains("getelementptr inbounds { ptr, i32, i64, i64 }, ptr %arg_0, i64 0, i32 2")
+    assert ir32.contains("getelementptr inbounds { ptr, i32, i64, i64 }, ptr %arg_0, i64 0, i32 3")
+    assert ir32.contains("extractvalue { ptr, i32, i64, i64 } %sp_sv_")
+    assert ir32.contains("icmp sge i64 %sp_sc_") && ir32.contains("or i1 %sp_sso_") && !ir32.contains("sp_imm_")
+    w32_assert_clean_ptr_align(ir32)?
+    w32_judge_opt(cc, triple, "moving_strpush_o3", ["-O3", "-msimd128"], ir32)?
+    w32_judge_opt(cc, triple, "moving_strpush_o0", ["-O0", "-msimd128"], ir32)?
+}
+
+test "clang-23 accepts moving StrPush across x86_64 Dwarfd and wasm32 PtrWidth.B32 { ptr, i32, i64, i64 }" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rts: Vec<str> = ["std.rt.str_push_bytes", "std.rt.str_free_val", "std.rt.str_clone_val"]
+        let w = ir_probe_moving_strpush_wire()
+        let u64_dbg = ir_probe_unit(w.clone(), rts.clone())?
+        u64_dbg.located = true
+        let ir64 = emit_fn_unit(u64_dbg)?
+        assert ir64.contains("sp_emp_") && ir64.contains("sp_eset_") && ir64.contains("icmp sge i64 %sp_sc_") && !ir64.contains("sp_imm_") && ir64.contains(", !dbg !")
+        assert !ir64.contains("blood_ir_template_escape_error")
+        ir_judge(cc, "moving_strpush_b64_dbg", ir64)?
+        verify_moving_strpush_wasm32(cc, w.clone(), rts.clone(), "wasm32-unknown-unknown")?
+        verify_moving_strpush_wasm32(cc, w, rts, "wasm32-wasip1")?
+    }
+}
+
+priv fn const_str_push_matrix() -> bool {
+    let a: str = ""
+    a.push_u64(0u64)
+    if a != "0" { return false }
+    let b: str = ""
+    b.push_u64(18446744073709551615u64)
+    if b != "18446744073709551615" { return false }
+    let c: str = ""
+    c.push_i64(-9223372036854775808i64)
+    if c != "-9223372036854775808" { return false }
+    let d: str = ""
+    d.push_u64(42u64)
+    d.push("_")
+    d.push_i64(-7i64)
+    if d != "42_-7" { return false }
+    let e: str = ""
+    e.push("")
+    e.len == 0
+}
+
+priv const STR_PUSH_EMPTY_CONST_OK: bool = const_str_push_matrix()
+
+@budget(max_heap_allocs: 0)
+priv fn push_sso_onto_empty_zero_allocs() -> bool {
+    let s1: str = ""
+    s1.push_u64(18446744073709551615u64)
+    if s1 != "18446744073709551615" { return false }
+    let s2: str = ""
+    s2.push_i64(-9223372036854775808i64)
+    if s2 != "-9223372036854775808" { return false }
+    let sso: str = "sso_inline_twice_19"
+    let a: str = ""
+    let b: str = ""
+    a.push(sso)
+    b.push(sso)
+    if a != "sso_inline_twice_19" || b != "sso_inline_twice_19" { return false }
+    let emp: str = ""
+    emp.push("")
+    emp == ""
+}
+
+test "StrPush onto empty and non-empty destinations preserves heap ownership, borrowed slices, SSO, with_capacity, and const eval" {
+    assert STR_PUSH_EMPTY_CONST_OK
+    assert push_sso_onto_empty_zero_allocs()
+
+    // Pushing live heap-owned src (> 23B) twice onto "" and mutating/dropping src afterwards.
+    let copy1: str = ""
+    let copy2: str = ""
+    {
+        let heap_src: str = "heap_owned_source_string_over_23_bytes"
+        copy1.push(heap_src)
+        copy2.push(heap_src)
+        heap_src.push("_mutated_tail")
+        assert heap_src == "heap_owned_source_string_over_23_bytes_mutated_tail"
+    }
+    assert copy1 == "heap_owned_source_string_over_23_bytes"
+    assert copy2 == "heap_owned_source_string_over_23_bytes"
+
+    // Pushing dying heap-owned src and borrowed >23B slice onto "" after lender drops.
+    let from_dying_heap: str = ""
+    let from_borrowed_slice: str = ""
+    {
+        let lender: str = "prefix_borrowed_heap_slice_exceeding_23_bytes_suffix"
+        lender.push("!")
+        from_borrowed_slice.push(lender[7..45])
+        let dying: str = "dying_heap_string_with_more_than_23_bytes"
+        dying.push("?")
+        from_dying_heap.push(dying)
+    }
+    assert from_borrowed_slice == "borrowed_heap_slice_exceeding_23_bytes"
+    assert from_dying_heap == "dying_heap_string_with_more_than_23_bytes?"
+
+    // Pre-allocated std.text.with_capacity(128) keeps its buffer with 0 extra heap allocations.
+    let pre: str = std.text.with_capacity(128)
+    let a0: u64 = std.perf.heap_allocs()
+    pre.push_u64(9876543210123456789u64)
+    pre.push(":")
+    pre.push_i64(-1234567890123456789i64)
+    pre.push(":heap_tail_still_within_128_bytes_capacity")
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert pre == "9876543210123456789:-1234567890123456789:heap_tail_still_within_128_bytes_capacity"
+
+    // Non-empty 1..8B SSO destination (whose raw middle word is 0) appends rather than overwriting.
+    let short_dst: str = ""
+    short_dst.push_u64(42u64)
+    short_dst.push_u64(99u64)
+    assert short_dst == "4299"
+
+    // Dying temporary heap string (>23B), short heap string (<=23B), and arena-scoped producer.
+    let from_temp: str = ""
+    from_temp.push(std.text.repeat("z", 40))
+    assert from_temp == std.text.repeat("z", 40)
+
+    let from_short_heap: str = ""
+    {
+        let sh: str = std.text.with_capacity(48)
+        sh.push("short")
+        from_short_heap.push(sh)
+    }
+    assert from_short_heap == "short"
+
+    let escaped_arena: str = ""
+    provide { Arena } {
+        escaped_arena.push(std.text.repeat("a", 48))
+    }
+    assert escaped_arena == std.text.repeat("a", 48)
+
+    // Empty heap-backed src pushed onto empty "" leaves "" empty without leaking.
+    let empty_dst: str = ""
+    empty_dst.push(std.text.with_capacity(64))
+    assert empty_dst == "" && empty_dst.len == 0
+}
+
+test "str_cap_seed with empty head preserves reserved capacity without reallocating" {
+    let empty: str = str_cap_seed(128u64, "")
+    assert empty == "" && empty.len() == 0u64
+    let a0: u64 = std.perf.heap_allocs()
+    empty.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let a1: u64 = std.perf.heap_allocs()
+    if std.perf.steps() == 0u64 { assert a1 == a0 }
+    assert empty.len() == 64u64
+
+    let zero: str = str_cap_seed(0u64, "")
+    assert zero == "" && zero.len() == 0u64
+
+    let seeded: str = str_cap_seed(64u64, "hi:")
+    let b0: u64 = std.perf.heap_allocs()
+    seeded.push("0123456789abcdef0123456789abcdef")
+    let b1: u64 = std.perf.heap_allocs()
+    if std.perf.steps() == 0u64 { assert b1 == b0 }
+    assert seeded == "hi:0123456789abcdef0123456789abcdef"
+}

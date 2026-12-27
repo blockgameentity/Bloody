@@ -1,0 +1,798 @@
+/// Seed-driven random state-machine differential fuzz oracle for `KvDb` (the
+/// phase-scripted oracle lives in `model_tests.blood`). Every step draws one operation from
+/// a `std.Tape` driven by `verify.property` and applies it to both the engine on `std.sim.SimFs` and a sorted
+/// in-memory reference map, then asserts they agree. Small memtables, small tables and
+/// `blob_threshold: 24` keep flushes, compactions and WiscKey blobs in constant play.
+///
+/// A `crash` step cuts power with `std.sim.Disk.crash` and reopens. Under
+/// `Durability.Stable` every acknowledged write must survive exactly. Under
+/// `Durability.Async` the reopened state must equal the model at one of the acknowledged
+/// states since the last durable sync point (flush, compact and blob GC all sync the WAL first),
+/// so the test keeps that history and accepts any prefix; it never accepts a wrong value, a
+/// resurrected delete, or a state off the history. At most three MVCC snapshots stay pinned, and
+/// a crash drops them, since snapshots are not durable.
+///
+/// The stream runs in epochs: an epoch owns one `KvDb`, and a graceful reopen or a power loss
+/// ends it, so the handle is consumed on every exit path. Snapshots do not cross an epoch.
+namespace kv
+
+priv const FZ_SEEDS: u64 = 64u64;
+priv const FZ_STEPS: u64 = 400u64;
+priv const FZ_MAX_PINS: u64 = 3u64;
+
+priv struct FzRow { priv key: Vec<u8>, priv val: Vec<u8> }
+
+/// A pinned snapshot plus the reference rows at its sequence. The snapshot is parked as its
+/// package-internal `SnapshotPin` and rebuilt with `snapshot_repin` to release it, so no linear
+/// value hides inside a `Vec`.
+priv struct FzPin { priv pin: SnapshotPin, priv rows: Vec<FzRow> }
+
+@derive(Copy)
+priv struct FzCount {
+    priv seeds: u64,
+    priv steps: u64,
+    priv ops: u64,
+    priv crashes: u64,
+    priv reopens: u64,
+    priv flushes: u64,
+    priv compact_steps: u64,
+    priv compacts: u64,
+    priv blob_gcs: u64,
+    priv snapshots: u64,
+    priv releases: u64,
+    priv rolled_back: u64,
+}
+
+/// How the epoch that just ended left the database, so the next open can prove the model.
+@derive(Copy)
+priv enum FzStart { Fresh, Clean, Crashed }
+
+/// Why an epoch stopped: it always closed (or spent) its handle first.
+@derive(Copy)
+priv enum FzEnd {
+    Fault { fault: Error },
+    Mismatch { tag: u64 },
+    Done,
+    Crashed,
+    Reopened,
+}
+
+priv struct FzState {
+    priv model: Vec<FzRow>,
+    priv history: Vec<Vec<FzRow>>,
+    priv pins: Vec<FzPin>,
+    priv keys: Vec<Vec<u8>>,
+    priv step: u64,
+    priv count: FzCount,
+    priv dur: Durability,
+}
+
+priv fn fz_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    if src.len > 0u64 { out.push_bytes(src) }
+    out
+}
+
+priv fn fz_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0u64
+    while i < a.len && i < b.len {
+        if a[i] < b[i] { return std.Ordering.Less }
+        if a[i] > b[i] { return std.Ordering.Greater }
+        i += 1u64
+    }
+    if a.len == b.len { return std.Ordering.Equal }
+    if a.len < b.len { std.Ordering.Less } else { std.Ordering.Greater }
+}
+
+priv fn fz_has_prefix(s: [u8], p: [u8]) -> bool {
+    if s.len < p.len { return false }
+    let i: u64 = 0u64
+    while i < p.len {
+        if s[i] != p[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fz_clone_row(r: FzRow) -> FzRow {
+    FzRow { key: r.key.clone(), val: r.val.clone() }
+}
+
+priv fn fz_clone_rows(rows: [FzRow]) -> Vec<FzRow> {
+    let out: Vec<FzRow> = Vec.with_capacity<FzRow>(rows.len)
+    for i in 0u64..rows.len { out.push(fz_clone_row(rows[i])) }
+    out
+}
+
+priv fn fz_find(rows: [FzRow], key: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rows.len {
+        if fz_cmp(rows[i].key.view_of(), key) is std.Ordering.Equal {
+            return Option<u64>.Some(i)
+        }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn fz_put(mut rows: Vec<FzRow>, key: [u8], val: [u8]) {
+    let out: Vec<FzRow> = Vec.with_capacity<FzRow>(rows.len() + 1u64)
+    let placed: bool = false
+    for i in 0u64..rows.len() {
+        let ord: std.Ordering = fz_cmp(rows[i].key.view_of(), key)
+        if ord is std.Ordering.Equal {
+            out.push(FzRow { key: rows[i].key.clone(), val: fz_bytes(val) })
+            placed = true
+        } else {
+            if !placed && ord is std.Ordering.Greater {
+                out.push(FzRow { key: fz_bytes(key), val: fz_bytes(val) })
+                placed = true
+            }
+            out.push(fz_clone_row(rows[i]))
+        }
+    }
+    if !placed { out.push(FzRow { key: fz_bytes(key), val: fz_bytes(val) }) }
+    rows = out
+}
+
+priv fn fz_delete(mut rows: Vec<FzRow>, key: [u8]) {
+    let out: Vec<FzRow> = Vec.with_capacity<FzRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if !(fz_cmp(rows[i].key.view_of(), key) is std.Ordering.Equal) {
+            out.push(fz_clone_row(rows[i]))
+        }
+    }
+    rows = out
+}
+
+/// Values span empty to 200 bytes, so lengths sit on both sides of `blob_threshold: 24` and
+/// WiscKey separation runs throughout the stream.
+priv const FZ_LENS: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 7u64, 15u64, 23u64, 24u64, 25u64, 41u64, 120u64, 200u64]
+
+@overflow(wrap)
+priv fn fz_val(mut t: std.Tape, step: u64, ki: u64) -> Vec<u8> {
+    let len: u64 = FZ_LENS[t.pick(12u64)]
+    let salt: u64 = t.draw<u64>()
+    let x: u64 = (step.wrapping_mul(0x517c_c1b7_2722_0a95u64)
+        ^ ki.wrapping_mul(131u64)
+        ^ salt)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(((x + i * 29u64 + (i << 3u64)) & 255u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// The binary key universe: the empty key, NUL and 0xff runs, prefix chains around `a` and
+/// `0xff`, and a tape-drawn family that adds fresh prefix relations.
+priv fn fz_keys(mut t: std.Tape) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    keys.push(fz_bytes(b""))
+    keys.push(fz_bytes(b"\x00"))
+    keys.push(fz_bytes(b"\x00\xff"))
+    keys.push(fz_bytes(b"\x00\xff\x00"))
+    keys.push(fz_bytes(b"\x01"))
+    keys.push(fz_bytes(b"\x01\x00"))
+    keys.push(fz_bytes(b"\x7f\x00"))
+    keys.push(fz_bytes(b"a"))
+    keys.push(fz_bytes(b"a\x00"))
+    keys.push(fz_bytes(b"a\x00\xff"))
+    keys.push(fz_bytes(b"a\xff"))
+    keys.push(fz_bytes(b"a\xff\x00"))
+    keys.push(fz_bytes(b"\xff"))
+    keys.push(fz_bytes(b"\xff\x00"))
+    keys.push(fz_bytes(b"\xff\x00\x00"))
+    keys.push(fz_bytes(b"\xff\xff"))
+    let fam: u8 = t.draw<u8>()
+    let b1: u8 = t.draw<u8>()
+    let b2: u8 = t.draw<u8>()
+    keys.push(fz_bytes([fam]))
+    keys.push(fz_bytes([fam, b1]))
+    keys.push(fz_bytes([fam, b1, 255u8]))
+    keys.push(fz_bytes([fam, b1, 0u8]))
+    keys.push(fz_bytes([fam, b2]))
+    keys.push(fz_bytes([fam, b2, b1, 255u8]))
+    keys
+}
+
+priv fn fz_row_in_range(r: FzRow, lo: [u8], hi: [u8]) -> bool {
+    let k: [u8] = r.key.view_of()
+    let above_lo: bool = lo.len == 0u64 || !(fz_cmp(k, lo) is std.Ordering.Less)
+    let below_hi: bool = hi.len == 0u64 || fz_cmp(k, hi) is std.Ordering.Less
+    above_lo && below_hi
+}
+
+priv fn fz_scan_totals(want: [FzRow], lo: [u8], hi: [u8]) -> (u64, u64) {
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0u64..want.len() {
+        if fz_row_in_range(want[i], lo, hi) {
+            rows += 1u64
+            bytes += want[i].key.len() + want[i].val.len()
+        }
+    }
+    (rows, bytes)
+}
+
+priv fn fz_prefix_totals(want: [FzRow], prefix: [u8]) -> (u64, u64) {
+    let rows: u64 = 0u64
+    let bytes: u64 = 0u64
+    for i in 0u64..want.len() {
+        if fz_has_prefix(want[i].key.view_of(), prefix) {
+            rows += 1u64
+            bytes += want[i].key.len() + want[i].val.len()
+        }
+    }
+    (rows, bytes)
+}
+
+priv fn fz_entries_eq(got: [Entry], want: [FzRow]) -> bool {
+    if got.len != want.len { return false }
+    for i in 0u64..want.len {
+        if !std.bytes.eq(got[i].key.view_of(), want[i].key.view_of()) { return false }
+        if !std.bytes.eq(got[i].value.view_of(), want[i].val.view_of()) { return false }
+    }
+    true
+}
+
+priv fn fz_entries_match_scan(got: [Entry], want: [FzRow], lo: [u8], hi: [u8]) -> bool {
+    let at: u64 = 0u64
+    for i in 0u64..want.len {
+        if fz_row_in_range(want[i], lo, hi) {
+            if at >= got.len { return false }
+            if !std.bytes.eq(got[at].key.view_of(), want[i].key.view_of()) { return false }
+            if !std.bytes.eq(got[at].value.view_of(), want[i].val.view_of()) { return false }
+            at += 1u64
+        }
+    }
+    at == got.len
+}
+
+priv fn fz_entries_match_prefix(got: [Entry], want: [FzRow], prefix: [u8]) -> bool {
+    let at: u64 = 0u64
+    for i in 0u64..want.len {
+        if fz_has_prefix(want[i].key.view_of(), prefix) {
+            if at >= got.len { return false }
+            if !std.bytes.eq(got[at].key.view_of(), want[i].key.view_of()) { return false }
+            if !std.bytes.eq(got[at].value.view_of(), want[i].val.view_of()) { return false }
+            at += 1u64
+        }
+    }
+    at == got.len
+}
+
+priv fn fz_point_eq(want: [FzRow], key: [u8], got: Option<Vec<u8>>) -> bool {
+    match fz_find(want, key) {
+        Option.None => got is Option.None,
+        Option.Some(i) => match got {
+            Option.Some(v) => std.bytes.eq(v.view_of(), want[i].val.view_of()),
+            Option.None => false,
+        },
+    }
+}
+
+priv fn fz_check_points(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..keys.len() {
+        let k: [u8] = keys[i].view_of()
+        if !fz_point_eq(want, k, db.get(k)?) { return 1u64 }
+        if db.contains(k)? != (fz_find(want, k) is Option.Some) { return 2u64 }
+    }
+    0u64
+}
+
+priv fn fz_check_scan(mut db: KvDb, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
+    let got: Vec<Entry> = db.scan(from, to)?
+    if fz_entries_match_scan(got.view_of(), want, lo, hi) { 0u64 } else { 3u64 }
+}
+
+priv fn fz_check_prefix(mut db: KvDb, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let got: Vec<Entry> = db.scan_prefix(prefix)?
+    if fz_entries_match_prefix(got.view_of(), want, prefix) { 0u64 } else { 4u64 }
+}
+
+priv fn fz_check_scan_each(mut db: KvDb, want: [FzRow], lo: [u8], hi: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let seen: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let summed: u64 = 0u64
+    let from: Option<[u8]> = if lo.len() > 0u64 { .Some(lo) } else { .None }
+    let to: Option<[u8]> = if hi.len() > 0u64 { .Some(hi) } else { .None }
+    let sc: ScanStats = db.scan_each(from, to, |k: [u8], v: [u8]| {
+        seen.push(fz_bytes(k))
+        summed += k.len + v.len
+    })?
+    let (want_rows, want_bytes) = fz_scan_totals(want, lo, hi)
+    if sc.rows != want_rows { return 5u64 }
+    if sc.bytes != want_bytes { return 6u64 }
+    if summed != sc.bytes { return 7u64 }
+    let at: u64 = 0u64
+    for i in 0u64..want.len() {
+        if fz_row_in_range(want[i], lo, hi) {
+            if at >= seen.len() || !std.bytes.eq(seen[at].view_of(), want[i].key.view_of()) { return 8u64 }
+            at += 1u64
+        }
+    }
+    if at == seen.len() { 0u64 } else { 9u64 }
+}
+
+priv fn fz_check_prefix_each(mut db: KvDb, want: [FzRow], prefix: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let seen: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let summed: u64 = 0u64
+    let sc: ScanStats = db.scan_prefix_each(prefix, |k: [u8], v: [u8]| {
+        seen.push(fz_bytes(k))
+        summed += k.len + v.len
+    })?
+    let (want_rows, want_bytes) = fz_prefix_totals(want, prefix)
+    if sc.rows != want_rows { return 10u64 }
+    if sc.bytes != want_bytes { return 11u64 }
+    if summed != sc.bytes { return 12u64 }
+    let at: u64 = 0u64
+    for i in 0u64..want.len() {
+        if fz_has_prefix(want[i].key.view_of(), prefix) {
+            if at >= seen.len() || !std.bytes.eq(seen[at].view_of(), want[i].key.view_of()) { return 13u64 }
+            at += 1u64
+        }
+    }
+    if at == seen.len() { 0u64 } else { 14u64 }
+}
+
+priv fn fz_check_all(mut db: KvDb, want: [FzRow], keys: [Vec<u8>]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if db.count()? != want.len { return 15u64 }
+    let tag: u64 = fz_check_points(mut db, want, keys)?
+    if tag != 0u64 { return tag }
+    let none: Vec<u8> = Vec.new<u8>()
+    let t1: u64 = fz_check_scan(mut db, want, none.view_of(), none.view_of())?
+    if t1 != 0u64 { return t1 }
+    let t2: u64 = fz_check_scan(mut db, want, none.view_of(), b"\xff\xff\xff")?
+    if t2 != 0u64 { return t2 }
+    let t3: u64 = fz_check_scan(mut db, want, b"\x00", b"\xff")?
+    if t3 != 0u64 { return t3 }
+    let t4: u64 = fz_check_prefix(mut db, want, none.view_of())?
+    if t4 != 0u64 { return t4 }
+    let t5: u64 = fz_check_prefix(mut db, want, b"\x00")?
+    if t5 != 0u64 { return t5 }
+    fz_check_prefix(mut db, want, b"\xff")?
+}
+
+/// Checks every key at `snap` plus the whole range through the MVCC read path.
+priv fn fz_check_pin(mut db: KvDb, want: [FzRow], keys: [Vec<u8>], snap: Snapshot) -> u64 needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..keys.len() {
+        let k: [u8] = keys[i].view_of()
+        if !fz_point_eq(want, k, db.get_at(k, snap)?) { return 16u64 }
+    }
+    let got: Vec<Entry> = db.scan_at(.None, .None, snap)?
+    if fz_entries_eq(got.view_of(), want) { 0u64 } else { 17u64 }
+}
+
+/// A random range bound: empty (unbounded), a key, a key prefix, or a key plus one extra byte.
+priv fn fz_bound(mut t: std.Tape, keys: [Vec<u8>]) -> Vec<u8> {
+    if keys.len == 0u64 || t.pick(7u64) == 0u64 { return Vec.new<u8>() }
+    let ki: u64 = t.pick(keys.len)
+    let k: [u8] = keys[ki].view_of()
+    let mode: u64 = t.pick(3u64)
+    if mode == 0u64 {
+        let cut: u64 = t.pick(k.len + 1u64)
+        fz_bytes(k[0u64..cut])
+    } else if mode == 1u64 {
+        let out: Vec<u8> = fz_bytes(k)
+        out.push(t.draw<u8>())
+        out
+    } else {
+        fz_bytes(k)
+    }
+}
+
+priv fn fz_range(mut t: std.Tape, keys: [Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    let a: Vec<u8> = fz_bound(mut t, keys)
+    let b: Vec<u8> = fz_bound(mut t, keys)
+    if fz_cmp(a.view_of(), b.view_of()) is std.Ordering.Greater { (b, a) } else { (a, b) }
+}
+
+priv fn fz_prefix(mut t: std.Tape, keys: [Vec<u8>]) -> Vec<u8> {
+    if keys.len == 0u64 || t.pick(11u64) == 0u64 { return Vec.new<u8>() }
+    let ki: u64 = t.pick(keys.len)
+    let k: [u8] = keys[ki].view_of()
+    let cut: u64 = t.pick(k.len + 1u64)
+    fz_bytes(k[0u64..cut])
+}
+
+/// Under `Async`, remembers the model after an acknowledged write; under `Stable` the
+/// model at the last ack is itself the durable state, so no history is needed.
+priv fn fz_record(mut history: Vec<Vec<FzRow>>, rows: [FzRow], dur: Durability) {
+    if dur is Durability.Async { history.push(fz_clone_rows(rows)) }
+}
+
+/// Everything acknowledged so far is durable now, so the history restarts at the current model.
+priv fn fz_durable(mut history: Vec<Vec<FzRow>>, rows: [FzRow], dur: Durability) {
+    if dur is Durability.Async {
+        history.clear()
+        history.push(fz_clone_rows(rows))
+    }
+}
+
+priv fn fz_match_history(got: [Entry], history: [Vec<FzRow>]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < history.len {
+        if fz_entries_eq(got, history[i].view_of()) { return Option<u64>.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn fz_release_snap(mut db: KvDb, move snap: Snapshot) {
+    match db.release_snapshot(move snap) {
+        Result.Ok { .. } => ()
+        Result.Err { error: back } => {
+            let _ = snapshot_unpin(move back)
+            assert false
+        }
+    }
+}
+
+priv fn fz_release_pins(mut db: KvDb, mut pins: Vec<FzPin>) {
+    while pins.len() > 0u64 {
+        match (try pins.pop()) {
+            Result.Ok { value: p } => {
+                let snap: Snapshot = snapshot_repin(p.pin, db)
+                fz_release_snap(mut db, move snap)
+            }
+            Result.Err { .. } => ()
+        }
+    }
+}
+
+priv fn fz_release_one(mut db: KvDb, mut pins: Vec<FzPin>, at: u64) {
+    match (try pins.remove(at)) {
+        Result.Ok { value: p } => {
+            let snap: Snapshot = snapshot_repin(p.pin, db)
+            fz_release_snap(mut db, move snap)
+        }
+        Result.Err { .. } => ()
+    }
+}
+
+/// Proves the model against a freshly opened database, then adopts whichever acknowledged state a
+/// power loss legitimately left. `Fresh` is the first open of a seed.
+priv fn fz_verify_open(mut state: FzState, mut db: KvDb, start: FzStart) -> u64 needs { std.sys.Fs } fails { Error } {
+    match start {
+        FzStart.Fresh => 0u64
+        FzStart.Clean => {
+            state.count.reopens += 1u64
+            let got: Vec<Entry> = db.scan(.None, .None)?
+            if fz_entries_eq(got.view_of(), state.model.view_of()) { 0u64 } else { 30u64 }
+        }
+        FzStart.Crashed => {
+            state.count.reopens += 1u64
+            let got: Vec<Entry> = db.scan(.None, .None)?
+            if state.dur is Durability.Stable {
+                if fz_entries_eq(got.view_of(), state.model.view_of()) { 0u64 } else { 31u64 }
+            } else {
+                match fz_match_history(got.view_of(), state.history.view_of()) {
+                    Option.Some(idx) => {
+                        if idx + 1u64 < state.history.len() {
+                            state.count.rolled_back += 1u64
+                        }
+                        state.model = fz_clone_rows(state.history[idx].view_of())
+                        fz_durable(mut state.history, state.model.view_of(), state.dur)
+                        0u64
+                    }
+                    Option.None => 32u64
+                }
+            }
+        }
+    }
+}
+
+/// One handle's worth of the stream. Returns after spending the handle, so a `?` inside never
+/// leaks it: faults are caught inside and reported through `FzEnd.Fault`.
+priv fn fz_epoch(mut state: FzState, mut t: std.Tape, dir: str, db_options: Config, start: FzStart) -> FzEnd needs { std.sys.Fs, std.sim.Disk } {
+    let n_keys: u64 = state.keys.len()
+    if n_keys == 0u64 { return FzEnd.Mismatch { tag: 33u64 } }
+    let opened: Result<KvDb, Error> = try { Result.Ok { value: KvDb.open_with(dir, db_options)? } } catch { e => Result.Err { error: e } }
+    let db: KvDb = match opened {
+        Result.Ok { value } => value
+        Result.Err { error } => return FzEnd.Fault { fault: error }
+    }
+    let mismatch: u64 = 0u64
+    let opened_fault: Option<Error> = try {
+        db.fsck()?
+        mismatch = fz_verify_open(mut state, mut db, start)?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    match opened_fault {
+        Option.Some(err) => {
+            KvDb.close_quiet(move db)
+            return FzEnd.Fault { fault: err }
+        }
+        Option.None => ()
+    }
+    if mismatch != 0u64 {
+        KvDb.close_quiet(move db)
+        return FzEnd.Mismatch { tag: mismatch }
+    }
+
+    let crashed: bool = false
+    let graceful: bool = false
+    let faulted: Option<Error> = try {
+        while state.step < FZ_STEPS && !crashed && !graceful && mismatch == 0u64 {
+            state.step += 1u64
+            state.count.steps += 1u64
+            if state.step % 29u64 == 0u64 {
+                mismatch = fz_check_all(mut db, state.model.view_of(), state.keys.view_of())?
+                if mismatch != 0u64 { break }
+                state.count.ops += 1u64
+            }
+            let roll: u64 = t.pick(100u64)
+            if roll < 20u64 {
+                let ki: u64 = t.pick(n_keys)
+                let k: Vec<u8> = state.keys[ki].clone()
+                let v: Vec<u8> = fz_val(mut t, state.step, ki)
+                db.put(k.view_of(), v.view_of())?
+                fz_put(mut state.model, k.view_of(), v.view_of())
+                fz_record(mut state.history, state.model.view_of(), state.dur)
+                state.count.ops += 1u64
+            } else if roll < 32u64 {
+                let ki: u64 = t.pick(n_keys)
+                let k: Vec<u8> = state.keys[ki].clone()
+                db.delete(k.view_of())?
+                fz_delete(mut state.model, k.view_of())
+                fz_record(mut state.history, state.model.view_of(), state.dur)
+                state.count.ops += 1u64
+            } else if roll < 42u64 {
+                let batch: WriteBatch = WriteBatch.new()
+                let ops: u64 = 1u64 + t.pick(5u64)
+                let j: u64 = 0u64
+                while j < ops {
+                    let bi: u64 = t.pick(n_keys)
+                    let bk: Vec<u8> = state.keys[bi].clone()
+                    if t.pick(3u64) == 0u64 {
+                        batch.delete(bk.view_of())
+                        fz_delete(mut state.model, bk.view_of())
+                    } else {
+                        let bv: Vec<u8> = fz_val(mut t, state.step, bi)
+                        batch.put(bk.view_of(), bv.view_of())
+                        fz_put(mut state.model, bk.view_of(), bv.view_of())
+                    }
+                    j += 1u64
+                    state.count.ops += 1u64
+                }
+                db.write_batch(batch)?
+                fz_record(mut state.history, state.model.view_of(), state.dur)
+            } else if roll < 52u64 {
+                let j: u64 = 0u64
+                while j < 3u64 {
+                    let ki: u64 = t.pick(n_keys)
+                    let k: Vec<u8> = state.keys[ki].clone()
+                    if !fz_point_eq(state.model.view_of(), k.view_of(), db.get(k.view_of())?) {
+                        mismatch = 18u64
+                        break
+                    }
+                    j += 1u64
+                    state.count.ops += 1u64
+                }
+            } else if roll < 58u64 {
+                let ki: u64 = t.pick(n_keys)
+                let k: Vec<u8> = state.keys[ki].clone()
+                if db.contains(k.view_of())? != (fz_find(state.model.view_of(), k.view_of()) is Option.Some) {
+                    mismatch = 19u64
+                } else {
+                    state.count.ops += 1u64
+                }
+            } else if roll < 67u64 {
+                let (lo, hi) = fz_range(mut t, state.keys.view_of())
+                mismatch = fz_check_scan(mut db, state.model.view_of(), lo.view_of(), hi.view_of())?
+                state.count.ops += 1u64
+            } else if roll < 73u64 {
+                let prefix: Vec<u8> = fz_prefix(mut t, state.keys.view_of())
+                mismatch = fz_check_prefix(mut db, state.model.view_of(), prefix.view_of())?
+                state.count.ops += 1u64
+            } else if roll < 78u64 {
+                if t.bool() {
+                    let (lo, hi) = fz_range(mut t, state.keys.view_of())
+                    mismatch = fz_check_scan_each(mut db, state.model.view_of(), lo.view_of(), hi.view_of())?
+                } else {
+                    let prefix: Vec<u8> = fz_prefix(mut t, state.keys.view_of())
+                    mismatch = fz_check_prefix_each(mut db, state.model.view_of(), prefix.view_of())?
+                }
+                state.count.ops += 1u64
+            } else if roll < 82u64 {
+                if state.pins.len() >= FZ_MAX_PINS {
+                    let at: u64 = t.pick(state.pins.len())
+                    fz_release_one(mut db, mut state.pins, at)
+                    state.count.releases += 1u64
+                }
+                let snap: Snapshot = db.snapshot()
+                state.pins.push(FzPin { pin: snapshot_unpin(move snap), rows: fz_clone_rows(state.model.view_of()) })
+                state.count.snapshots += 1u64
+            } else if roll < 86u64 {
+                if state.pins.len() > 0u64 {
+                    let pi: u64 = t.pick(state.pins.len())
+                    let rows: Vec<FzRow> = fz_clone_rows(state.pins[pi].rows.view_of())
+                    let snap: Snapshot = snapshot_repin(state.pins[pi].pin, db)
+                    let checked: Result<u64, Error> = try {
+                        Result.Ok { value: fz_check_pin(mut db, rows.view_of(), state.keys.view_of(), snap)? }
+                    } catch { e => Result.Err { error: e } }
+                    let _ = snapshot_unpin(move snap)
+                    match checked {
+                        Result.Ok { value } => mismatch = value
+                        Result.Err { error } => fail error
+                    }
+                    state.count.ops += 1u64
+                }
+            } else if roll < 88u64 {
+                if state.pins.len() > 0u64 {
+                    let pi: u64 = t.pick(state.pins.len())
+                    fz_release_one(mut db, mut state.pins, pi)
+                    state.count.releases += 1u64
+                }
+            } else if roll < 92u64 {
+                db.flush()?
+                fz_durable(mut state.history, state.model.view_of(), state.dur)
+                state.count.flushes += 1u64
+                state.count.ops += 1u64
+            } else if roll < 94u64 {
+                let _ran: bool = db.compact_step()?
+                fz_durable(mut state.history, state.model.view_of(), state.dur)
+                state.count.compact_steps += 1u64
+                state.count.ops += 1u64
+            } else if roll < 95u64 {
+                db.compact()?
+                fz_durable(mut state.history, state.model.view_of(), state.dur)
+                state.count.compacts += 1u64
+                state.count.ops += 1u64
+            } else if roll < 96u64 {
+                let pcts: [u64; 5] = [1u64, 5u64, 25u64, 50u64, 100u64]
+                let pct: u64 = pcts[t.pick(5u64)]
+                let _ = db.blob_gc(pct)?
+                fz_durable(mut state.history, state.model.view_of(), state.dur)
+                state.count.blob_gcs += 1u64
+                state.count.ops += 1u64
+            } else if roll < 98u64 {
+                graceful = true
+            } else {
+                let cut: u64 = t.draw<u64>()
+                std.sim.Disk.crash(cut)
+                crashed = true
+                state.count.crashes += 1u64
+            }
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+
+    match faulted {
+        Option.Some(err) => {
+            KvDb.close_quiet(move db)
+            FzEnd.Fault { fault: err }
+        }
+        Option.None => {
+            fz_release_pins(mut db, mut state.pins)
+            state.pins = Vec.new<FzPin>()
+            if mismatch != 0u64 {
+                KvDb.close_quiet(move db)
+                FzEnd.Mismatch { tag: mismatch }
+            } else if crashed {
+                KvDb.close_quiet(move db)
+                FzEnd.Crashed
+            } else if graceful {
+                match (try KvDb.close(move db)) {
+                    Result.Ok { .. } => FzEnd.Reopened
+                    Result.Err { error } => FzEnd.Fault { fault: error }
+                }
+            } else {
+                match (try KvDb.close(move db)) {
+                    Result.Ok { .. } => FzEnd.Done
+                    Result.Err { error } => FzEnd.Fault { fault: error }
+                }
+            }
+        }
+    }
+}
+
+priv fn fz_zero_count() -> FzCount {
+    FzCount {
+        seeds: 0u64, steps: 0u64, ops: 0u64, crashes: 0u64, reopens: 0u64,
+        flushes: 0u64, compact_steps: 0u64, compacts: 0u64, blob_gcs: 0u64,
+        snapshots: 0u64, releases: 0u64, rolled_back: 0u64,
+    }
+}
+
+priv fn fz_add_count(mut dst: FzCount, src: FzCount) {
+    dst.seeds += src.seeds
+    dst.steps += src.steps
+    dst.ops += src.ops
+    dst.crashes += src.crashes
+    dst.reopens += src.reopens
+    dst.flushes += src.flushes
+    dst.compact_steps += src.compact_steps
+    dst.compacts += src.compacts
+    dst.blob_gcs += src.blob_gcs
+    dst.snapshots += src.snapshots
+    dst.releases += src.releases
+    dst.rolled_back += src.rolled_back
+}
+
+priv fn fz_run_trial(mut t: std.Tape, mut count: FzCount, mut mode_mask: u64) -> bool needs { std.sys.Fs, std.sim.Disk } {
+    let is_async: bool = t.bool()
+    let use_blake3: bool = t.bool()
+    let dur: Durability = if is_async { Durability.Async } else { Durability.Stable }
+    let checksum: ChecksumKind = if use_blake3 { ChecksumKind.Blake3 } else { ChecksumKind.Xxh64 }
+    let trial_count: FzCount = fz_zero_count()
+    trial_count.seeds = 1u64
+    let db_options: Config = Config {
+        memtable_bytes: 1024u64,
+        blob_threshold: 24u64,
+        blob_file_max_bytes: 2048u64,
+        l0_trigger: 2u32,
+        l1_max_bytes: 4096u64,
+        level_ratio: 2u64,
+        target_file_bytes: 2048u64,
+        block_size: 256u64,
+        cold_block_size: 256u64,
+        checksum,
+        durability: dur,
+        verify_on_open: VerifyMode.Full,
+        auto_compact: false,
+    }
+    let state: FzState = FzState {
+        model: Vec.new<FzRow>(),
+        history: Vec.new<Vec<FzRow>>(),
+        pins: Vec.new<FzPin>(),
+        keys: fz_keys(mut t),
+        step: 0u64,
+        count: trial_count,
+        dur,
+    }
+    // An Async trial starts with the empty database as its one durable state.
+    fz_durable(mut state.history, state.model.view_of(), state.dur)
+    let start: FzStart = FzStart.Fresh
+    let dur_name: str = if is_async { "Async" } else { "Stable" }
+    let csum_name: str = if use_blake3 { "Blake3" } else { "Xxh64" }
+    loop {
+        match fz_epoch(mut state, mut t, "/fz_kv", db_options, start) {
+            FzEnd.Fault { fault } => {
+                t.show("step", state.step)
+                t.show("durability", dur_name)
+                t.show("checksum", csum_name)
+                t.show("fault", fault)
+                return false
+            }
+            FzEnd.Mismatch { tag } => {
+                t.show("step", state.step)
+                t.show("tag", tag)
+                t.show("durability", dur_name)
+                t.show("checksum", csum_name)
+                return false
+            }
+            FzEnd.Done => {
+                fz_add_count(mut count, state.count)
+                let mode_bit: u64 = (if is_async { 2u64 } else { 0u64 }) | (if use_blake3 { 1u64 } else { 0u64 })
+                mode_mask |= 1u64 << mode_bit
+                return true
+            }
+            FzEnd.Crashed => start = FzStart.Crashed
+            FzEnd.Reopened => start = FzStart.Clean
+        }
+    }
+}
+
+test "fuzz: 64 seeds of random ops match a sorted model across MVCC, compaction and power loss" {
+    let count: FzCount = fz_zero_count()
+    let mode_mask: u64 = 0u64
+    verify.property(name: "kv_model_ops", seed: 0x4B56_0001u64, trials: FZ_SEEDS, shrink_replays: 64u64) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            fz_run_trial(mut t, mut count, mut mode_mask)
+        }
+    }
+    assert count.seeds == FZ_SEEDS
+    assert count.steps == FZ_SEEDS * FZ_STEPS
+    assert count.ops >= count.steps
+    assert count.crashes > 0u64
+    assert count.reopens > count.crashes
+    assert count.compact_steps + count.compacts > 0u64
+    assert count.snapshots >= FZ_SEEDS
+    assert count.rolled_back > 0u64
+    assert mode_mask == 0xFu64
+    ()
+}

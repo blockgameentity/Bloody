@@ -1,0 +1,310 @@
+/// jq 1.7.1's stream family: `tostream`, `fromstream` and `truncate_stream`. jq spells all three
+/// in `builtin.jq` over `path(..)`, `foreach` and `setpath`; here `tostream` walks the document
+/// once and streams every event through the shared [[EvalSink]] (so `tostream | f` runs `f` per
+/// event without buffering the stream), and the two consumers take one stream value at a time
+/// through [[event_state]] / [[event_step]].
+namespace bjq;
+
+// ---------------------------------------------------------------- event values
+
+/// One stream event as the value jq prints: `[path, value]` for a leaf, `[path]` for a container's
+/// end marker.
+priv fn event_pair(move path: Value, move v: Value) -> Value {
+    let items: buf<Value> = std.buf.new<Value>()
+    items.push(move path)
+    items.push(move v)
+    list_of(move items)
+}
+
+priv fn event_mark(move path: Value) -> Value {
+    let items: buf<Value> = std.buf.new<Value>()
+    items.push(move path)
+    list_of(move items)
+}
+
+// ---------------------------------------------------------------- tostream
+
+/// jq's `tostream`, the event order its streaming parser emits: every leaf (a scalar, an empty
+/// array or an empty object) as `[path, value]`, then one `[path of the container's last child]`
+/// marker per non-empty container, deepest first. The root's marker names its last child's path
+/// too, so `[1,2]` ends with `[[1]]` and `{"a":{}}` with `[["a"]]`.
+priv fn tostream_deep(
+    mut ast: Ast,
+    move start: Value,
+    mut prefix: Vec<PathStep>,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let base_len = prefix.len()
+    let frames: Vec<WalkFrame> = []
+    let cur = move start
+    let res: Option<Fault> = try {
+        loop {
+            if sink_reached(sink, stop) {
+                drop_value_iter(move cur)
+                break
+            }
+            let desc = walk_descend(move cur, true, mut frames)
+            match move desc {
+                .Child { value: next, step } => {
+                    if step is .Some(s) { prefix.push(move s) }
+                    cur = move next
+                    continue
+                },
+                .Leaf { value: leaf } => {
+                    let ev = event_pair(path_value_of(prefix.view_of()), move leaf)
+                    eval_pipe_owned_limited(mut ast, conts, at, move ev, stop, mut sink)?
+                },
+            }
+            cur = .Null
+            let stepped = false
+            while frames.len() > 0 {
+                if sink_reached(sink, stop) {
+                    prefix.truncate(prefix.len() - 1)
+                    break
+                }
+                let popped = walk_pop_next(mut frames, true)
+                match move popped {
+                    .Child { value: next, step } => {
+                        prefix.truncate(prefix.len() - 1)
+                        if step is .Some(s) { prefix.push(move s) }
+                        cur = move next
+                        stepped = true
+                        break
+                    },
+                    .Done => {
+                        // Top of `prefix` still holds the exhausted container's last child step.
+                        tostream_end(mut ast, prefix.view_of(), conts, at, stop, mut sink)?
+                        prefix.truncate(prefix.len() - 1)
+                    },
+                }
+            }
+            if !stepped { break }
+        }
+        .None
+    } catch { err => .Some(err) }
+    prefix.truncate(base_len)
+    drop_walk_frames(move frames)
+    if res is .Some(err) { fail err }
+}
+
+priv fn tostream_walk(
+    mut ast: Ast,
+    node: Value,
+    mut prefix: Vec<PathStep>,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    if prefix.len() >= FAST_WALK_DEPTH {
+        tostream_deep(mut ast, clone_value(node), mut prefix, conts, at, stop, mut sink)?
+        return
+    }
+    match node {
+        Value.List { items } => {
+            if items.len() == 0u64 {
+                tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?
+                return
+            }
+            for i in 0..items.len() {
+                if sink_reached(sink, stop) { return }
+                prefix.push(array_step(i.to_i64()))
+                tostream_walk(mut ast, items.get(i), mut prefix, conts, at, stop, mut sink)?
+                prefix.truncate(prefix.len() - 1u64)
+            }
+            prefix.push(array_step((items.len() - 1u64).to_i64()))
+            tostream_end(mut ast, prefix.view_of(), conts, at, stop, mut sink)?
+            prefix.truncate(prefix.len() - 1u64)
+        },
+        Value.Object(JsonObj { keys, values, .. }) => {
+            if keys.len() == 0u64 {
+                tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?
+                return
+            }
+            for i in 0..keys.len() {
+                if sink_reached(sink, stop) { return }
+                prefix.push(PathStep.Key { name: keys.get(i).clone() })
+                tostream_walk(mut ast, values.get(i), mut prefix, conts, at, stop, mut sink)?
+                prefix.truncate(prefix.len() - 1u64)
+            }
+            prefix.push(PathStep.Key { name: keys.get(keys.len() - 1u64).clone() })
+            tostream_end(mut ast, prefix.view_of(), conts, at, stop, mut sink)?
+            prefix.truncate(prefix.len() - 1u64)
+        },
+        Value.Null => tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?,
+        Value.Bool { .. } => tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?,
+        Value.Number { .. } => tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?,
+        Value.Str { .. } => tostream_leaf(mut ast, prefix.view_of(), node, conts, at, stop, mut sink)?,
+    }
+}
+
+/// One `[path, value]` event, fed through the pipeline continuation so `tostream | f` runs `f` on
+/// it, exactly as [[paths_walk]] feeds `paths`.
+priv fn tostream_leaf(
+    mut ast: Ast,
+    steps: [PathStep],
+    node: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let ev: Value = event_pair(path_value_of(steps), clone_value(node))
+    eval_pipe_owned_limited(mut ast, conts, at, move ev, stop, mut sink)?
+}
+
+/// One `[path]` end marker, fed through the same continuation.
+priv fn tostream_end(
+    mut ast: Ast,
+    steps: [PathStep],
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let ev: Value = event_mark(path_value_of(steps))
+    eval_pipe_owned_limited(mut ast, conts, at, move ev, stop, mut sink)?
+}
+
+priv fn tostream_limited(
+    mut ast: Ast,
+    v: Value,
+    conts: Vec<Cont>,
+    at: u64,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let prefix: Vec<PathStep> = []
+    tostream_walk(mut ast, v, mut prefix, conts, at, stop, mut sink)?
+}
+
+/// `tostream` into a plain buffer, the shape `[.. | tostream]` and the tests use: no `Stdio` at
+/// the caller, one event at a time and no document buffered.
+priv fn tostream_into(mut ast: Ast, v: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let taken: buf<Value> = move out
+    out = std.buf.new<Value>()
+    let sink: EvalSink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            tostream_limited(mut ast, v, no_conts(), 0, .None, mut sink)?;
+            .None
+        } catch { err => .Some(err) }
+    }
+    out = move sink.items
+    if failed is .Some(err) { fail err }
+}
+
+/// fromstream carries one partial tree. truncate_stream carries only the
+/// depth; both consume their event generator through the same continuation.
+priv struct EventState {
+    priv depth: Option<Value>,
+    priv partial: buf<Value>,
+}
+
+priv fn event_step(mut state: EventState, event: Value) -> Option<Value> fails { Fault } {
+    if state.depth is .Some(depth) { return truncate_step(depth, event)? }
+    let path = stream_event_at(event, 0)?
+    let leaf = stream_count_is(event, 2.0)?
+    if leaf {
+        let steps = path_steps_of_value(path)?
+        let value = stream_event_at(event, 1)?
+        let base = if state.partial.len() == 0 { Value.Null } else { state.partial.pop() }
+        state.partial.push(path_set(move base, steps.view_of(), 0, move value)?)
+    }
+    if !stream_count_is(path, if leaf { 0.0 } else { 1.0 })? { return .None }
+    if state.partial.len() == 0 { return .Some(Value.Null) }
+    .Some(state.partial.pop())
+}
+
+priv fn truncate_step(depth: Value, event: Value) -> Option<Value> fails { Fault } {
+    let path = stream_event_at(event, 0)?
+    if !(value_cmp(stream_length(path)?, depth) is .Greater) {
+        drop_value_iter(move path)
+        return .None
+    }
+    let sliced_val = if path is .List | .Str && depth is .Null | .Number {
+        let start: Option<SliceBound> = match depth {
+            .Null => .None,
+            .Number(n) => .Some(slice_bound_of_text(n.text)),
+            _ => .None,
+        }
+        let sliced = std.buf.new<Value>()
+        slice_into(path, start, .None, false, mut sliced)?
+        drop_value_iter(move path)
+        sliced.pop()
+    } else {
+        let obj = ObjAccum.new()
+        obj.set("start", clone_value(depth))
+        obj.set("end", Value.Null)
+        let slice_key = obj.into_value()
+        let res = try { subscript(path, slice_key)? } catch {
+            err => {
+                drop_value_iter(move slice_key)
+                drop_value_iter(move path)
+                fail err
+            },
+        }
+        drop_value_iter(move slice_key)
+        drop_value_iter(move path)
+        move res
+    }
+    let steps: Vec<PathStep> = [array_step(0)];
+    .Some(path_set(clone_value(event), steps.view_of(), 0, move sliced_val)?)
+}
+
+priv fn stream_length(v: Value) -> Value fails { Fault } {
+    let out = std.buf.new<Value>()
+    length_into(v, mut out)?
+    out.pop()
+}
+
+priv fn stream_count_is(v: Value, count: f64) -> bool fails { Fault } {
+    value_eq(stream_length(v)?, number_of(count))
+}
+
+priv fn stream_event_at(event: Value, index: i64) -> Value fails { Fault } {
+    let out = std.buf.new<Value>()
+    index_into(event, index, false, mut out)?
+    out.pop()
+}
+
+priv fn events_limited(
+    mut ast: Ast, op: Builtin, arg: NodeId, v: Value, conts: Vec<Cont>,
+    at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let step = EventState {
+        depth: if op is .TruncateStream { .Some(clone_value(v)) } else { .None },
+        partial: std.buf.new<Value>(),
+    }
+    let slot = ast.events.len()
+    ast.events.push(move step)
+    defer { ast.events.truncate(slot) }
+    let next = conts_prefix(Cont { id: arg, env: ast.cur, kind: .Event { slot } }, conts, at)
+    // jq defines `truncate_stream(stream)` as `. as $n | null | stream | ...`, whereas
+    // `fromstream` runs its stream argument against the current input.
+    if op is .TruncateStream {
+        eval_stage_limited(mut ast, arg, next, 0, Value.Null, stop, mut sink)?
+    } else {
+        eval_stage_limited(mut ast, arg, next, 0, v, stop, mut sink)?
+    }
+}
+
+priv fn events_into(
+    mut ast: Ast, op: Builtin, arg: NodeId, v: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let taken = move out
+    out = std.buf.new<Value>()
+    let sink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            events_limited(mut ast, op, arg, v, no_conts(), 0, .None, mut sink)?;
+            .None
+        } catch { err => .Some(err) }
+    }
+    out = move sink.items
+    if failed is .Some(err) { fail err }
+}

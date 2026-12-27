@@ -1,0 +1,648 @@
+/// Backend-neutral C-ABI classification and foreign-tag helpers for `@export` signatures.
+///
+/// Shared by unit-input validation, native lowering, C header emission, and export wrapper
+/// generation without depending on LLVM emission state or LLVM error types.
+namespace compiler;
+
+/// Why a function signature cannot cross the `@export` C ABI boundary.
+pub struct ExportFault { reason: str }
+
+/// Tag range check for a `@repr(uN)` / `@repr(C, uN)` enum crossing C -> Blood.
+@derive(Copy)
+pub struct ExportTagCheck { scalar: BirScalar, variants: u64 }
+
+/// Symmetric C-ABI classification for `@export`, shared by validation, lowering, and header emission.
+@derive(Copy)
+pub enum ExportParam {
+    Scalar { scalar: BirScalar }, Bool, ScalarPtr { scalar: BirScalar }, BoolPtr,
+    EnumTag { tag: ExportTagCheck }, EnumTagPtr { tag: ExportTagCheck }, Handle { nullable: bool },
+    StructPtr { def: u32, writable: bool, nullable: bool, tag: Option<ExportTagCheck> },
+    StructVal { def: u32, tag: Option<ExportTagCheck> }, Slice { writable: bool },
+    TargetInt { kind: CTargetIntKind, signed: bool },
+}
+
+@derive(Copy)
+pub enum ExportRet {
+    Void, Scalar { scalar: BirScalar }, Bool, EnumTag { scalar: BirScalar },
+    Handle { nullable: bool }, StructVal { def: u32 },
+    TargetInt { kind: CTargetIntKind, signed: bool },
+}
+
+pub struct ExportSigPlan { params: Vec<ExportParam>, ret: ExportRet }
+
+/// How deep foreign-tag checks follow records and fixed arrays: covers `FOREIGN_DEPTH`
+/// (16 nested records or arrays) plus leaf `bool`/enum and outer slice.
+priv const TAG_WALK_DEPTH: u64 = FOREIGN_DEPTH.to_u64() + 2
+
+/// High-bit tag for struct `def` keys (and combined `def` keys in [[has_foreign_def_tags_walk]])
+/// inside [[DepthCache]], keeping them disjoint from `BirModule.types` indices.
+priv const EXPORT_CACHE_STRUCT_TAG: u64 = 0x1_0000_0000u64
+
+/// High-bit tag for enum `def` keys inside [[DepthCache]] when struct and enum lookups are
+/// distinct ([[bir_flat_struct_ok]] vs [[bir_flat_enum_ok]]).
+priv const EXPORT_CACHE_ENUM_TAG: u64 = 0x2_0000_0000u64
+
+/// Inline entry limit before [[DepthCache]] spills from a linear scan to `Map<u64, u32>`.
+priv const DEPTH_CACHE_SPILL_MIN: u64 = 16u64
+
+/// Nominal table length above which [[ExportNominalIndex]] may build a first-wins `Map<u32, u32>`.
+priv const EXPORT_NOMINAL_INDEX_SPILL: u64 = 16u64
+
+/// Minimum probe count before [[ExportNominalIndex]] allocates its first-wins `Map<u32, u32>`.
+priv const EXPORT_NOMINAL_INDEX_PROBES: u32 = 4u32
+
+/// One cached node and its extreme verified depth (`min_clean_depth` or `max_ok_depth`).
+@derive(Copy)
+priv struct DepthCacheEntry {
+    priv key: u64
+    priv depth: u32
+}
+
+/// Depth-aware DAG cache for `ty` and tagged `def` keys: holds up to [[DEPTH_CACHE_SPILL_MIN]]
+/// entries inline in a `Vec`, then spills once to `Map<u64, u32>`.
+priv struct DepthCache {
+    priv ready: bool = false
+    priv small: Vec<DepthCacheEntry> = []
+    priv map: Map<u64, u32> = Map.new<u64, u32>()
+}
+
+/// Lazy first-wins nominal row index shared across one [[classify_export_signature]] call.
+/// Stays unallocated until a table exceeds [[EXPORT_NOMINAL_INDEX_SPILL]] rows and at least
+/// [[EXPORT_NOMINAL_INDEX_PROBES]] lookups run, keeping small or shallow signatures allocation-free.
+priv struct ExportNominalIndex {
+    priv structs_ready: bool = false
+    priv struct_probes: u32 = 0u32
+    priv struct_rows: Map<u32, u32> = Map.new<u32, u32>()
+    priv enums_ready: bool = false
+    priv enum_probes: u32 = 0u32
+    priv enum_rows: Map<u32, u32> = Map.new<u32, u32>()
+}
+
+priv fn depth_cache_get(cache: DepthCache, key: u64) -> Option<u32> {
+    if !cache.ready {
+        for i in 0..cache.small.len() {
+            if cache.small[i].key == key { return Option.Some(cache.small[i].depth) }
+        }
+        return Option<u32>.None
+    }
+    cache.map.lookup(key)
+}
+
+@inline
+priv fn depth_cache_min_hit(cache: DepthCache, key: u64, depth: u32) -> bool {
+    depth_cache_get(cache, key) is .Some(prev) && prev <= depth
+}
+
+@inline
+priv fn depth_cache_max_hit(cache: DepthCache, key: u64, depth: u32) -> bool {
+    depth_cache_get(cache, key) is .Some(prev) && depth <= prev
+}
+
+/// Which extreme depth [[depth_cache_put]] retains for a cached key.
+@derive(Copy)
+priv enum DepthKeep { Min, Max }
+
+@inline
+priv fn depth_replaces(keep: DepthKeep, depth: u32, prev: u32) -> bool {
+    match keep {
+        .Min => depth < prev
+        .Max => depth > prev
+    }
+}
+
+/// Records `depth` for `key`, retaining the shallowest depth for `.Min` and the deepest for `.Max`.
+priv fn depth_cache_put(mut cache: DepthCache, key: u64, depth: u32, keep: DepthKeep) {
+    if !cache.ready {
+        let n = cache.small.len()
+        for i in 0..n {
+            if cache.small[i].key == key {
+                if depth_replaces(keep, depth, cache.small[i].depth) { cache.small[i].depth = depth }
+                return
+            }
+        }
+        if n < DEPTH_CACHE_SPILL_MIN {
+            cache.small.push(DepthCacheEntry { key, depth })
+            return
+        }
+        let spilled: Map<u64, u32> = Map.with_capacity<u64, u32>(n + 1u64)
+        for i in 0..n { spilled.insert(cache.small[i].key, cache.small[i].depth) }
+        spilled.insert(key, depth)
+        cache.map = spilled
+        cache.ready = true
+        return
+    }
+    if cache.map.lookup(key) is .Some(prev) && !depth_replaces(keep, depth, prev) { return }
+    cache.map.insert(key, depth)
+}
+
+priv fn export_struct_row(m: BirModule, def: u32, mut idx: ExportNominalIndex) -> Option<u32> {
+    let n = m.structs.len()
+    if !idx.structs_ready {
+        if n <= EXPORT_NOMINAL_INDEX_SPILL { return struct_at(m, def) }
+        idx.struct_probes = idx.struct_probes + 1u32
+        if idx.struct_probes < EXPORT_NOMINAL_INDEX_PROBES { return struct_at(m, def) }
+        let rows = Map.with_capacity<u32, u32>(n)
+        for i in 0..n {
+            let d = m.structs[i].def
+            if rows.lookup(d) is .None { rows.insert(d, i.to_u32()) }
+        }
+        idx.struct_rows = rows
+        idx.structs_ready = true
+    }
+    idx.struct_rows.lookup(def)
+}
+
+priv fn export_enum_row(m: BirModule, def: u32, mut idx: ExportNominalIndex) -> Option<u32> {
+    let n = m.enums.len()
+    if !idx.enums_ready {
+        if n <= EXPORT_NOMINAL_INDEX_SPILL { return enum_at(m, def) }
+        idx.enum_probes = idx.enum_probes + 1u32
+        if idx.enum_probes < EXPORT_NOMINAL_INDEX_PROBES { return enum_at(m, def) }
+        let rows = Map.with_capacity<u32, u32>(n)
+        for i in 0..n {
+            let d = m.enums[i].def
+            if rows.lookup(d) is .None { rows.insert(d, i.to_u32()) }
+        }
+        idx.enum_rows = rows
+        idx.enums_ready = true
+    }
+    idx.enum_rows.lookup(def)
+}
+
+/// The struct row of `ty` when it is a struct the module defines.
+pub fn ty_struct_at(m: BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return Option<u32>.None }
+    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return Option<u32>.None }
+    struct_at(m, def)
+}
+
+/// The sole non-unit field's BIR type when `s` is a valid single-field `@repr(transparent)` struct,
+/// matching `blood.check.foreign_transparent` (also reused by `blood.prove`).
+pub fn bir_transparent_single_field(m: BirModule, s: BirStructDef) -> Option<u32> {
+    if !(s.repr is BirRepr.Transparent) || s.fields.len() != 1u64 { return Option.None }
+    let fty = s.fields[0].ty
+    if fty.to_u64() >= m.types.len() || m.types[fty.to_u64()] is BirTypeNode.Unit { return Option.None }
+    Option.Some(fty)
+}
+
+/// Structural classification of a `@repr(transparent)` struct as a C pointer handle in BIR.
+/// Matches `blood.check.foreign_transparent_handle` on non-generic wrappers; BIR is monomorphized,
+/// so concrete generic-wrapper instantiations also match here (while `blood.check` refuses generic
+/// intermediate wrappers at the C boundary).
+@derive(Copy)
+pub enum TransparentHandle {
+    /// Direct `@repr(transparent)` struct whose sole field is a private `u64`.
+    Direct,
+    /// `@repr(transparent)` chain (up to `FOREIGN_DEPTH` layers) around `Direct`.
+    Wrapped,
+    /// Walk reached a struct `def` absent from the module's struct table.
+    Missing,
+    /// Not a transparent `u64` handle, or exceeded `FOREIGN_DEPTH`.
+    NotHandle,
+}
+
+/// Walk a `@repr(transparent)` single-field chain starting at `m.structs[start_row]`.
+/// `Plain` also rejects `linear` or `interior_mut` structs at every layer for 32-bit C compaction.
+priv fn classify_transparent_handle_row(
+    m: BirModule, start_row: u64, filter: HandleFilter, lookup: u32 -> Option<u32>,
+) -> TransparentHandle {
+    let row = start_row
+    for step in 0..(FOREIGN_DEPTH + 1) {
+        if row >= m.structs.len() { return .Missing }
+        match transparent_handle_step(m.structs[row], m.types, filter) {
+            .Direct => return if step == 0 { .Direct } else { .Wrapped }
+            .Inner { def } => {
+                if step == FOREIGN_DEPTH { return .NotHandle }
+                let .Some(at) = lookup(def) else { return .Missing }
+                row = at.to_u64()
+            }
+            .Stop => return .NotHandle
+        }
+    }
+    .NotHandle
+}
+
+/// Classify struct `def` using `memo`'s first-wins struct-row index.
+pub fn classify_transparent_handle_in(m: BirModule, memo: AbiMemo, def: u32) -> TransparentHandle {
+    let .Some(at) = memo_struct_row(memo, def) else { return .Missing }
+    classify_transparent_handle_row(m, at.to_u64(), .Any, { d => memo_struct_row(memo, d) })
+}
+
+/// Classify struct `def` using first-wins `struct_at` lookup.
+pub fn classify_transparent_handle(m: BirModule, def: u32) -> TransparentHandle {
+    let .Some(at) = struct_at(m, def) else { return .Missing }
+    classify_transparent_handle_row(m, at.to_u64(), .Any, { d => struct_at(m, d) })
+}
+
+/// Whether struct `def` is a non-linear, non-`interior_mut` transparent `u64` handle at every
+/// wrapper layer, eligible for 4-byte storage in 32-bit C records.
+priv fn is_compact_transparent_handle_in(m: BirModule, memo: AbiMemo, def: u32) -> bool {
+    let .Some(at) = memo_struct_row(memo, def) else { return false }
+    classify_transparent_handle_row(m, at.to_u64(), .Plain, { d => memo_struct_row(memo, d) })
+        is .Direct | .Wrapped
+}
+
+/// Whether `m.structs[start_row]` is a direct or wrapped transparent `u64` handle, resolving
+/// intermediate wrapper hops through the caller's `ExportNominalIndex`.
+priv fn is_transparent_u64_at(m: BirModule, start_row: u64, mut idx: ExportNominalIndex) -> bool {
+    let row = start_row
+    for step in 0..(FOREIGN_DEPTH + 1) {
+        if row >= m.structs.len() { return false }
+        match transparent_handle_step(m.structs[row], m.types, .Any) {
+            .Direct => return true
+            .Inner { def } => {
+                if step == FOREIGN_DEPTH { return false }
+                let .Some(at) = export_struct_row(m, def, mut idx) else { return false }
+                row = at.to_u64()
+            }
+            .Stop => return false
+        }
+    }
+    false
+}
+
+/// Indexed counterpart to [[is_transparent_u64_struct]] using `memo`'s first-wins struct-row index.
+priv fn is_transparent_u64_struct_in(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    classify_transparent_handle_in(m, memo, def) is .Direct | .Wrapped
+}
+
+/// Whether `ty` is a direct or wrapped `@repr(transparent)` private-`u64` handle struct.
+pub fn is_transparent_u64_struct(m: BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct { def } = m.types[ty.to_u64()] else { return false }
+    classify_transparent_handle(m, def) is .Direct | .Wrapped
+}
+
+/// Whether `ty` is `std.ffi.Ctx` (authenticated by `STD_FFI_CTX_FIELD_RANGE`).
+pub fn is_ffi_ctx_ty(m: BirModule, ty: u32) -> bool {
+    let .Some(at) = ty_struct_at(m, ty) else { return false }
+    is_std_ffi_ctx_struct(m.structs[at.to_u64()], m.types)
+}
+
+@derive(Copy)
+pub enum CbCtxMode { CtxParam { index: u64 }, Tls }
+
+pub fn cb_ctx_mode(m: BirModule, f: BirFunction, cb: CCallback) -> CbCtxMode {
+    let Option.Some(idx) = cb.ctx_param else { return CbCtxMode.Tls }
+    let j = idx.to_u64()
+    if j < cb.params.len() && cb.params[j] is CParam.Handle { nullable: false } && j < f.params.len() && is_ffi_ctx_ty(m, f.params[j].ty) {
+        CbCtxMode.CtxParam { index: j }
+    } else {
+        CbCtxMode.Tls
+    }
+}
+
+priv fn has_foreign_tags_walk(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u64, mut cache: DepthCache) -> bool {
+    if depth > TAG_WALK_DEPTH || ty.to_u64() >= m.types.len() { return false }
+    let key = ty.to_u64()
+    match m.types[key] {
+        BirTypeNode.Bool => true
+        BirTypeNode.Array { elem, len } => {
+            if len == 0u32 || depth == TAG_WALK_DEPTH || elem.to_u64() >= m.types.len() { return false }
+            match m.types[elem.to_u64()] {
+                BirTypeNode.Bool => true
+                BirTypeNode.Array { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => {
+                    let d32 = depth.to_u32()
+                    if depth_cache_min_hit(cache, key, d32) { return false }
+                    if has_foreign_tags_walk(m, mut memo, elem, depth + 1u64, mut cache) { return true }
+                    depth_cache_put(mut cache, key, d32, .Min)
+                    false
+                }
+                _ => false
+            }
+        }
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } =>
+            has_foreign_def_tags_walk(m, mut memo, def, depth, mut cache)
+        _ => false
+    }
+}
+
+priv fn has_foreign_def_tags_walk(m: BirModule, mut memo: AbiMemo, def: u32, depth: u64, mut cache: DepthCache) -> bool {
+    if depth > TAG_WALK_DEPTH { return false }
+    let key = def.to_u64() | EXPORT_CACHE_STRUCT_TAG
+    let d32 = depth.to_u32()
+    if depth_cache_min_hit(cache, key, d32) { return false }
+    if memo_struct_row(memo, def) is .Some(srow) {
+        let s = m.structs[srow.to_u64()]
+        if s.repr is BirRepr.Union || s.fields.len() == 0u64 {
+            depth_cache_put(mut cache, key, 0u32, .Min)
+            return false
+        }
+        if depth < TAG_WALK_DEPTH {
+            for f in s.fields {
+                if has_foreign_tags_walk(m, mut memo, f.ty, depth + 1u64, mut cache) { return true }
+            }
+        }
+        depth_cache_put(mut cache, key, d32, .Min)
+        return false
+    }
+    if memo_enum_row(memo, def) is .Some(erow) {
+        if has_cells(m.enums[erow.to_u64()], m) {
+            depth_cache_put(mut cache, key, 0u32, .Min)
+            return false
+        }
+        if enum_layout(m, mut memo, def) is .Some(el) && !(el.encoding is EnumEncoding.Niche) {
+            return true
+        }
+    }
+    depth_cache_put(mut cache, key, 0u32, .Min)
+    false
+}
+
+priv fn has_foreign_fields_walk(m: BirModule, mut memo: AbiMemo, fields: Vec<BirField>, start: u64, depth: u64) -> bool {
+    let cache = DepthCache {}
+    for i in start..fields.len() {
+        if has_foreign_tags_walk(m, mut memo, fields[i].ty, depth, mut cache) { return true }
+    }
+    false
+}
+
+/// Whether memory of type `ty` holds a `bool` or a fieldless or tagged enum's tag that C could
+/// write out of range: through struct fields, fixed arrays and tagged enum payloads. A niche enum's
+/// niche, a recursive cell, and `@repr(C, union)` members (whose active member is unknown at the C
+/// boundary, and whose non-`BitExact` reads require `std.Unsafe`) are left alone. Clean nodes are
+/// memoized by shallowest verified depth so diamond DAGs stay bounded up to [[TAG_WALK_DEPTH]].
+pub fn has_foreign_tags(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u64) -> bool {
+    if depth > TAG_WALK_DEPTH || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Bool => true
+        BirTypeNode.Array { elem, len } => {
+            if len == 0u32 || depth == TAG_WALK_DEPTH || elem.to_u64() >= m.types.len() { return false }
+            match m.types[elem.to_u64()] {
+                BirTypeNode.Bool => true
+                BirTypeNode.Struct { def } | BirTypeNode.Enum { def } =>
+                    has_foreign_def_tags(m, mut memo, def, depth + 1u64)
+                BirTypeNode.Array { .. } => {
+                    let cache = DepthCache {}
+                    has_foreign_tags_walk(m, mut memo, elem, depth + 1u64, mut cache)
+                }
+                _ => false
+            }
+        }
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => has_foreign_def_tags(m, mut memo, def, depth)
+        _ => false
+    }
+}
+
+/// [[has_foreign_tags]] for the struct or enum `def`.
+pub fn has_foreign_def_tags(m: BirModule, mut memo: AbiMemo, def: u32, depth: u64) -> bool {
+    if depth > TAG_WALK_DEPTH { return false }
+    if memo_struct_row(memo, def) is .Some(srow) {
+        let s = m.structs[srow.to_u64()]
+        if s.repr is BirRepr.Union || depth == TAG_WALK_DEPTH { return false }
+        for i in 0..s.fields.len() {
+            let fty = s.fields[i].ty
+            if fty.to_u64() >= m.types.len() { continue }
+            match m.types[fty.to_u64()] {
+                BirTypeNode.Bool => return true
+                BirTypeNode.Array { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } =>
+                    return has_foreign_fields_walk(m, mut memo, s.fields, i, depth + 1u64)
+                _ => ()
+            }
+        }
+        return false
+    }
+    let .Some(erow) = memo_enum_row(memo, def) else { return false }
+    if has_cells(m.enums[erow.to_u64()], m) { return false }
+    match enum_layout(m, mut memo, def) { .Some(el) => !(el.encoding is EnumEncoding.Niche), .None => false }
+}
+
+priv fn is_bir_enum_handle(m: BirModule, e: BirEnumDef) -> bool {
+    e.group.len() == 0 && e.repr is BirRepr.Default && e.variants.len() == 1 && e.variants[0].fields.len() == 1 && e.variants[0].fields[0].ty.to_u64() < m.types.len() && m.types[e.variants[0].fields[0].ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+priv fn is_bir_handle_ty(m: BirModule, ty: u32, mut idx: ExportNominalIndex) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => match export_struct_row(m, def, mut idx) {
+            .Some(at) => is_transparent_u64_at(m, at.to_u64(), mut idx)
+            .None => false
+        }
+        BirTypeNode.Enum { def } => match export_enum_row(m, def, mut idx) {
+            .Some(at) => is_bir_enum_handle(m, m.enums[at.to_u64()])
+            .None => false
+        }
+        _ => false
+    }
+}
+
+pub fn is_bir_option(e: BirEnumDef) -> bool {
+    e.group.len() == 0 && e.repr is BirRepr.Default && e.variants.len() == 2 && e.variants[0].name == "None" && e.variants[0].fields.len() == 0 && e.variants[1].name == "Some" && e.variants[1].fields.len() == 1
+}
+
+pub fn bir_enum_has_payload(e: BirEnumDef) -> bool { for v in e.variants { if v.fields.len() != 0 { break true } } else { false } }
+
+/// Whether `e` is a fieldless `@repr(uN|iN)` enum whose explicit `@align(N)` exceeds its tag's
+/// natural alignment. Layout rounds such enums to `N`, while `EnumTag` / C11 scalar typedefs carry
+/// only the tag's size and alignment.
+pub fn bir_overaligned_fieldless_enum(e: BirEnumDef) -> bool {
+    let BirRepr.Tag { tag } = e.repr else { return false }
+    !bir_enum_has_payload(e) && e.align.to_u64() > scalar_layout(tag).align
+}
+
+priv fn bir_flat_crosses(m: BirModule, ty: u32, depth: u32, mut idx: ExportNominalIndex, mut cache: DepthCache) -> bool {
+    if ty.to_u64() >= m.types.len() || depth >= FOREIGN_DEPTH { return false }
+    let key = ty.to_u64()
+    match m.types[key] {
+        BirTypeNode.Scalar { .. } | BirTypeNode.Bool => true
+        BirTypeNode.Array { elem, len } => {
+            if len == 0u32 || depth + 1u32 >= FOREIGN_DEPTH || elem.to_u64() >= m.types.len() { return false }
+            match m.types[elem.to_u64()] {
+                BirTypeNode.Scalar { .. } | BirTypeNode.Bool => true
+                BirTypeNode.Simd { width, .. } => width == 2u32 || width == 4u32 || width == 8u32 || width == 16u32
+                BirTypeNode.Array { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => {
+                    if depth >= 1u32 && depth_cache_max_hit(cache, key, depth) { return true }
+                    if !bir_flat_crosses(m, elem, depth + 1u32, mut idx, mut cache) { return false }
+                    if depth >= 1u32 { depth_cache_put(mut cache, key, depth, .Max) }
+                    true
+                }
+                _ => false
+            }
+        }
+        BirTypeNode.Simd { width, .. } => width == 2u32 || width == 4u32 || width == 8u32 || width == 16u32
+        BirTypeNode.Struct { def } => bir_flat_struct_ok(m, def, depth + 1u32, mut idx, mut cache)
+        BirTypeNode.Enum { def } => bir_flat_enum_ok(m, def, depth + 1u32, mut idx, mut cache)
+        _ => false
+    }
+}
+
+priv fn bir_flat_struct_row_ok(m: BirModule, s: BirStructDef, depth: u32, mut idx: ExportNominalIndex, mut cache: DepthCache) -> bool {
+    if depth > FOREIGN_DEPTH || s.fields.len() == 0u64 { return false }
+    if s.repr is BirRepr.TargetInt {
+        if depth == 0u32 { return false }
+        depth_cache_put(mut cache, s.def.to_u64() | EXPORT_CACHE_STRUCT_TAG, FOREIGN_DEPTH, .Max)
+        return true
+    }
+    if s.repr is BirRepr.Transparent {
+        let Option.Some(fty) = bir_transparent_single_field(m, s) else { return false }
+        if !bir_flat_crosses(m, fty, depth, mut idx, mut cache) { return false }
+        if depth >= 1u32 { depth_cache_put(mut cache, s.def.to_u64() | EXPORT_CACHE_STRUCT_TAG, depth, .Max) }
+        return true
+    }
+    if !(s.repr is BirRepr.C || s.repr is BirRepr.Union) { return false }
+    for f in s.fields {
+        if !bir_flat_crosses(m, f.ty, depth, mut idx, mut cache) { return false }
+    }
+    if depth >= 1u32 { depth_cache_put(mut cache, s.def.to_u64() | EXPORT_CACHE_STRUCT_TAG, depth, .Max) }
+    true
+}
+
+priv fn bir_flat_struct_ok(m: BirModule, def: u32, depth: u32, mut idx: ExportNominalIndex, mut cache: DepthCache) -> bool {
+    if depth > FOREIGN_DEPTH { return false }
+    let key = def.to_u64() | EXPORT_CACHE_STRUCT_TAG
+    // Restrict `max_ok_depth` hits to `depth >= 1` because `BirRepr.TargetInt` is valid when nested
+    // (`depth >= 1`) yet rejected at `depth == 0` (e.g. `Option<CLong>`).
+    if depth >= 1u32 && depth_cache_max_hit(cache, key, depth) { return true }
+    let .Some(at) = export_struct_row(m, def, mut idx) else { return false }
+    bir_flat_struct_row_ok(m, m.structs[at.to_u64()], depth, mut idx, mut cache)
+}
+
+priv fn bir_flat_enum_row_ok(m: BirModule, e: BirEnumDef, depth: u32, mut idx: ExportNominalIndex, mut cache: DepthCache) -> bool {
+    if depth > FOREIGN_DEPTH || e.group.len() != 0u64 || !(e.repr is BirRepr.Tag) || e.variants.len() == 0u64 || bir_overaligned_fieldless_enum(e) { return false }
+    let any: bool = false
+    for v in e.variants {
+        for f in v.fields {
+            any = true
+            if !bir_flat_crosses(m, f.ty, depth, mut idx, mut cache) { return false }
+        }
+    }
+    if depth >= 1u32 {
+        let key = e.def.to_u64() | EXPORT_CACHE_ENUM_TAG
+        depth_cache_put(mut cache, key, if any { depth } else { FOREIGN_DEPTH }, .Max)
+    }
+    true
+}
+
+priv fn bir_flat_enum_ok(m: BirModule, def: u32, depth: u32, mut idx: ExportNominalIndex, mut cache: DepthCache) -> bool {
+    if depth > FOREIGN_DEPTH { return false }
+    let key = def.to_u64() | EXPORT_CACHE_ENUM_TAG
+    if depth >= 1u32 && depth_cache_max_hit(cache, key, depth) { return true }
+    let .Some(at) = export_enum_row(m, def, mut idx) else { return false }
+    bir_flat_enum_row_ok(m, m.enums[at.to_u64()], depth, mut idx, mut cache)
+}
+
+priv fn export_fault(c_name: str, msg: str) -> ExportFault { ExportFault { reason: "@export(\"$c_name\"): $msg" } }
+
+priv fn classify_export_option_param(m: BirModule, inner_ty: u32, conv: ParamConvention, c_name: str, i: u64, mut idx: ExportNominalIndex, mut flat: DepthCache) -> ExportParam fails { ExportFault } {
+    if inner_ty.to_u64() >= m.types.len() { fail export_fault(c_name, "parameter $i Option must be read-only") }
+    let no_tag = Option<ExportTagCheck>.None
+    match m.types[inner_ty.to_u64()] {
+        BirTypeNode.Struct { def: sdef } => if export_struct_row(m, sdef, mut idx) is .Some(sat) {
+            let s = m.structs[sat.to_u64()]
+            if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
+                if conv is ParamConvention.Inout { fail export_fault(c_name, "parameter $i handle option cannot be mut") }
+                return ExportParam.Handle { nullable: true }
+            }
+            if conv is ParamConvention.Read && bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) {
+                return ExportParam.StructPtr { def: sdef, writable: false, nullable: true, tag: no_tag }
+            }
+        }
+        BirTypeNode.Enum { def: edef } => if export_enum_row(m, edef, mut idx) is .Some(eat) {
+            let ie = m.enums[eat.to_u64()]
+            if is_bir_enum_handle(m, ie) {
+                if conv is ParamConvention.Inout { fail export_fault(c_name, "parameter $i handle option cannot be mut") }
+                return ExportParam.Handle { nullable: true }
+            }
+            if conv is ParamConvention.Read && bir_flat_enum_row_ok(m, ie, 0u32, mut idx, mut flat) {
+                let BirRepr.Tag { tag } = ie.repr else { fail export_fault(c_name, "missing tag") }
+                if !bir_enum_has_payload(ie) { fail export_fault(c_name, "parameter $i invalid Option<enum>") }
+                return ExportParam.StructPtr { def: edef, writable: false, nullable: true, tag: Option.Some(ExportTagCheck { scalar: tag, variants: ie.variants.len() }) }
+            }
+        }
+        _ => ()
+    }
+    if !(conv is ParamConvention.Read) { fail export_fault(c_name, "parameter $i Option must be read-only") }
+    fail export_fault(c_name, "parameter $i Option payload does not cross to C")
+}
+
+priv fn classify_export_param(m: BirModule, p: BirParam, c_name: str, i: u64, mut idx: ExportNominalIndex, mut flat: DepthCache) -> ExportParam fails { ExportFault } {
+    let no_tag = Option<ExportTagCheck>.None
+    if p.ty.to_u64() >= m.types.len() { fail export_fault(c_name, "parameter $i type out of bounds") }
+    match m.types[p.ty.to_u64()] {
+        BirTypeNode.Scalar { scalar } => match p.convention { ParamConvention.Read => ExportParam.Scalar { scalar }, ParamConvention.Inout => ExportParam.ScalarPtr { scalar }, ParamConvention.Move => fail export_fault(c_name, "parameter $i scalar cannot be move") }
+        BirTypeNode.Bool => match p.convention { ParamConvention.Read => ExportParam.Bool, ParamConvention.Inout => ExportParam.BoolPtr, ParamConvention.Move => fail export_fault(c_name, "parameter $i bool cannot be move") }
+        BirTypeNode.Slice { elem } => {
+            if p.convention is ParamConvention.Move || !bir_flat_crosses(m, elem, 0u32, mut idx, mut flat) { fail export_fault(c_name, "parameter $i invalid slice") }
+            ExportParam.Slice { writable: p.convention is ParamConvention.Inout }
+        }
+        BirTypeNode.Struct { def } => {
+            let sat = export_struct_row(m, def, mut idx)
+                ?? fail export_fault(c_name, "parameter $i missing struct")
+            let s = m.structs[sat.to_u64()]
+            if s.repr is BirRepr.TargetInt { kind, signed } {
+                if p.convention is ParamConvention.Inout { fail export_fault(c_name, "parameter $i target-sized C integer cannot be mut") }
+                ExportParam.TargetInt { kind, signed }
+            } else if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
+                if p.convention is ParamConvention.Inout { ExportParam.StructPtr { def, writable: true, nullable: false, tag: no_tag } } else { ExportParam.Handle { nullable: false } }
+            } else if !bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) { fail export_fault(c_name, "parameter $i struct must be flat @repr(C), @repr(C, union) or @repr(transparent)") }
+            else if p.convention is ParamConvention.Move || (s.repr is BirRepr.Transparent && p.convention is ParamConvention.Read) { ExportParam.StructVal { def, tag: no_tag } }
+            else { ExportParam.StructPtr { def, writable: p.convention is ParamConvention.Inout, nullable: false, tag: no_tag } }
+        }
+        BirTypeNode.Enum { def } => {
+            let e = m.enums[(export_enum_row(m, def, mut idx) ?? fail export_fault(c_name, "parameter $i missing enum")).to_u64()]
+            if is_bir_enum_handle(m, e) {
+                if p.convention is ParamConvention.Inout { fail export_fault(c_name, "parameter $i handle cannot be mut") }
+                ExportParam.Handle { nullable: false }
+            } else if is_bir_option(e) {
+                classify_export_option_param(m, e.variants[1].fields[0].ty, p.convention, c_name, i, mut idx, mut flat)?
+            } else if e.repr is BirRepr.Tag { tag } && e.group.len() == 0 && e.variants.len() > 0 {
+                let chk = ExportTagCheck { scalar: tag, variants: e.variants.len() }
+                if !bir_enum_has_payload(e) {
+                    if bir_overaligned_fieldless_enum(e) { fail export_fault(c_name, "parameter $i over-aligned fieldless enum does not cross to C") }
+                    match p.convention { ParamConvention.Read => ExportParam.EnumTag { tag: chk }, ParamConvention.Inout => ExportParam.EnumTagPtr { tag: chk }, ParamConvention.Move => fail export_fault(c_name, "parameter $i fieldless enum cannot be move") }
+                } else if !bir_flat_enum_row_ok(m, e, 0u32, mut idx, mut flat) { fail export_fault(c_name, "parameter $i tagged enum payload does not cross to C") }
+                else if p.convention is ParamConvention.Move { ExportParam.StructVal { def, tag: Option.Some(chk) } }
+                else { ExportParam.StructPtr { def, writable: p.convention is ParamConvention.Inout, nullable: false, tag: Option.Some(chk) } }
+            } else { fail export_fault(c_name, "parameter $i enum does not cross to C") }
+        }
+        _ => fail export_fault(c_name, "parameter $i type does not cross to C")
+    }
+}
+
+priv fn classify_export_ret(m: BirModule, ty: u32, c_name: str, mut idx: ExportNominalIndex, mut flat: DepthCache) -> ExportRet fails { ExportFault } {
+    if ty.to_u64() >= m.types.len() { fail export_fault(c_name, "return type out of bounds") }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => ExportRet.Void
+        BirTypeNode.Bool => ExportRet.Bool
+        BirTypeNode.Scalar { scalar } => ExportRet.Scalar { scalar }
+        BirTypeNode.Struct { def } => {
+            let sat = export_struct_row(m, def, mut idx)
+                ?? fail export_fault(c_name, "return missing struct")
+            let s = m.structs[sat.to_u64()]
+            if s.repr is BirRepr.TargetInt { kind, signed } { ExportRet.TargetInt { kind, signed } }
+            else if is_transparent_u64_at(m, sat.to_u64(), mut idx) {
+                ExportRet.Handle { nullable: false }
+            }
+            else if bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) { ExportRet.StructVal { def } }
+            else { fail export_fault(c_name, "return struct must be flat @repr(C), @repr(C, union) or @repr(transparent)") }
+        }
+        BirTypeNode.Enum { def } => {
+            let e = m.enums[(export_enum_row(m, def, mut idx) ?? fail export_fault(c_name, "return enum missing")).to_u64()]
+            if is_bir_enum_handle(m, e) { ExportRet.Handle { nullable: false } }
+            else if is_bir_option(e) && is_bir_handle_ty(m, e.variants[1].fields[0].ty, mut idx) { ExportRet.Handle { nullable: true } }
+            else if e.repr is BirRepr.Tag { tag } && e.group.len() == 0 && e.variants.len() > 0 {
+                if !bir_enum_has_payload(e) {
+                    if bir_overaligned_fieldless_enum(e) { fail export_fault(c_name, "return over-aligned fieldless enum does not cross to C") }
+                    ExportRet.EnumTag { scalar: tag }
+                } else if bir_flat_enum_row_ok(m, e, 0u32, mut idx, mut flat) { ExportRet.StructVal { def } } else { fail export_fault(c_name, "return tagged enum does not cross to C") }
+            } else { fail export_fault(c_name, "return enum does not cross to C") }
+        }
+        _ => fail export_fault(c_name, "return type does not cross to C")
+    }
+}
+
+pub fn classify_export_signature(m: BirModule, f: BirFunction, c_name: str) -> ExportSigPlan fails { ExportFault } {
+    // The one rule for an `@export` symbol name, read where the wrapper is classified too: a name
+    // the attribute gate already refused (`main`, `environ`, `memory`, `__blood_`) can reach BIR
+    // from an older store, and the wrapper must refuse it rather than export a reserved symbol.
+    if !blood.export_name_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
+    if f.fails is Option.Some { fail export_fault(c_name, "fallible functions cannot be exported to C") }
+    let idx = ExportNominalIndex {}
+    let flat = DepthCache {}
+    let params: Vec<ExportParam> = [classify_export_param(m, f.params[i], c_name, i, mut idx, mut flat)? for i in 0..f.params.len()]
+    ExportSigPlan { params, ret: classify_export_ret(m, f.return_type, c_name, mut idx, mut flat)? }
+}
+
+pub fn check_export_signature(m: BirModule, f: BirFunction, c_name: str) fails { ExportFault } { let _ = classify_export_signature(m, f, c_name)? }

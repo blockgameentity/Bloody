@@ -1,0 +1,1192 @@
+namespace blood.drive
+
+// ---------------------------------------------------------------------------------------------
+// The opt-in dispatcher
+// ---------------------------------------------------------------------------------------------
+
+priv fn k2_cache_marker_path(db: str, branch: str, leaf: str) -> Option<str> {
+    try { Option<str>.Some { value: branch_state_path_in(k2_cache_dir(db), branch, leaf)? } } catch {
+        blood.drive_core.Corrupt { .. } => Option<str>.None
+    }
+}
+
+priv fn k2_cache_marker_bytes(mut disk: blood.drive_core.Disk, path: str) -> Option<Vec<u8>> {
+    try { Option<Vec<u8>>.Some { value: blood.drive_core.disk_read(mut disk, path)? } } catch {
+        NotFound {} => Option<Vec<u8>>.None
+        blood.drive_core.IoFailed { .. } => Option<Vec<u8>>.None
+    }
+}
+
+priv fn k2_cache_marker_read(mut disk: blood.drive_core.Disk, db: str, branch: str, leaf: str) -> Option<str> {
+    let .Some(path) = k2_cache_marker_path(db, branch, leaf) else { return Option<str>.None }
+    let .Some(bytes) = k2_cache_marker_bytes(mut disk, path) else { return Option<str>.None }
+    let recorded = std.bytes.to_str(bytes.view_of()) ?? return Option<str>.None
+    let trimmed = recorded.trim()
+    if trimmed == "" { return Option<str>.None }
+    Option<str>.Some { value: trimmed }
+}
+
+priv fn k2_cache_marker_write(mut disk: blood.drive_core.Disk, db: str, branch: str, leaf: str, value: str) {
+    let .Some(path) = k2_cache_marker_path(db, branch, leaf) else { return }
+    if k2_cache_marker_bytes(mut disk, path) is Option.Some(bytes) {
+        let prior = std.bytes.to_str(bytes.view_of()) ?? ""
+        if prior == value { return }
+    }
+    qv2_mkdir(mut disk, k2_cache_dir(db))
+    let _ = try blood.drive_core.disk_replace(mut disk, path, [value.byte(i) for i in 0..value.len])
+}
+
+/// Read the trimmed K2 root marker text, never the V1 checkout-root file. A stale V1
+/// marker is another driver's local state and cannot redirect a K2 capture.
+priv fn k2_checkout_root_raw(mut disk: blood.drive_core.Disk, db: str, branch: str) -> Option<str> {
+    k2_cache_marker_read(mut disk, db, branch, "checkout-root")
+}
+
+/// Read only the K2 root marker, never the V1 checkout-root file. A stale V1
+/// marker is another driver's local state and cannot redirect a K2 capture.
+priv fn k2_checkout_root(mut disk: blood.drive_core.Disk, db: str, branch: str) -> Option<str> needs { std.os.Libc } {
+    let .Some(recorded) = k2_checkout_root_raw(mut disk, db, branch) else { return Option<str>.None }
+    checkout_root_key(disk, db, recorded)
+}
+
+/// Persist the checkout root in the store-relative spelling when inside a project-owned `.blood/`
+/// store, or the canonical absolute path otherwise. Absolute markers also pin the store's own
+/// canonical path in `checkout-store.<branch>` so a copied or relocated external store is detected
+/// without overriding intentional cross-directory `--db` invocations. Repeat hits refresh it too.
+fn k2_remember_root(mut disk: blood.drive_core.Disk, db: str, branch: str, root: str) needs { std.os.Libc } {
+    let Option.Some(recorded) = checkout_root_record(disk, db, root) else { return }
+    k2_cache_marker_write(mut disk, db, branch, "checkout-root", recorded)
+    if !disk.is_system() { return }
+    if cli_split_root_in(std.path.host_flavor(), recorded).is_abs {
+        if checkout_dir_key(disk, db) is .Some(store_key) {
+            k2_cache_marker_write(mut disk, db, branch, "checkout-store", store_key)
+        }
+        return
+    }
+    if k2_cache_marker_path(db, branch, "checkout-store") is .Some(store_path) {
+        if k2_cache_marker_bytes(mut disk, store_path) is .Some(_) {
+            blood.drive_core.disk_remove(mut disk, store_path)
+        }
+    }
+}
+
+/// Discover the workspace or package root above `launch_dir`, canonicalized on a live disk.
+priv fn query_v2_cwd_root_from(mut disk: blood.drive_core.Disk, launch_dir: str) -> Option<str> needs { std.os.Libc } {
+    match blood.drive_core.pkg_root_above(mut disk, launch_dir) {
+        .Some(r) => .Some(checkout_dir_key(disk, r) ?? r)
+        .None => .None
+    }
+}
+
+/// Resolve the recorded K2 root marker with system-disk guardrails so a copied, relocated, or
+/// symlinked store cannot silently validate an older checkout still on disk:
+/// - If `db` lies lexically under `.blood/` whose resolved owner differs from that lexical parent,
+///   never trust the recorded marker (return the lexical project owner when it directly holds a
+///   manifest, else `None` so the caller falls back to `launch_dir`).
+/// - If the marker is absolute inside a project-owned `.blood/` store and `checkout-store.<branch>`
+///   does not match `db`'s canonical path (copied from another store or unpinned), anchor directly
+///   to that owning project (overriding `launch_dir` for explicit `--db`, and when an implicit
+///   store is launched outside any workspace). A matching store pin stays authoritative (e.g.
+///   explicit `--db /B/.blood/custom load /A` or a member-local store recording its workspace).
+/// - If the marker is absolute outside a project-owned `.blood/` store, or is a non-`.` relative
+///   path under a non-project `.blood/` parent, and `checkout-store.<branch>` does not match `db`'s
+///   canonical path (copied, relocated, or unpinned), prefer the caller-supplied canonical
+///   `local` workspace or package root when it differs (`!sync_roots_match`).
+priv fn query_v2_marker_root(mut disk: blood.drive_core.Disk, db: str, branch: str, local: Option<str>) -> Option<str> needs { std.os.Libc } {
+    let .Some(recorded) = k2_checkout_root_raw(mut disk, db, branch) else { return Option<str>.None }
+    if disk.is_system() {
+        let flavor = std.path.host_flavor()
+        let lex_raw = cli_dot_blood_root_for(flavor, db)
+        let real_owner = checkout_store_project(db)
+        if lex_raw is .Some(raw_owner) {
+            let lex_owner = checkout_dir_key(disk, raw_owner)
+            if lex_owner is .Some(owner) {
+                if !cli_same_owner_in(flavor, owner, real_owner) {
+                    if checkout_dir_has_manifest(owner) { return .Some(owner) }
+                    return Option<str>.None
+                }
+            } else {
+                return Option<str>.None
+            }
+        }
+        let project_owner: Option<str> = match real_owner {
+            .Some(owner) => if checkout_dir_has_manifest(owner) { .Some(owner) } else { .None }
+            .None => .None
+        }
+        let is_abs = cli_split_root_in(flavor, recorded).is_abs
+        let rel = cli_path_key_in(flavor, recorded)
+        let unowned_rel = !is_abs && rel != "." && rel != "" && project_owner is .None
+        if is_abs || unowned_rel {
+            let store_pinned = match (k2_cache_marker_read(mut disk, db, branch, "checkout-store"), checkout_dir_key(disk, db)) {
+                (.Some(saved), .Some(current)) => saved == current
+                _ => false
+            }
+            if !store_pinned {
+                if is_abs {
+                    if project_owner is .Some(owner) { return .Some(owner) }
+                }
+                if local is .Some(here) {
+                    if !sync_roots_match(disk, db, here, recorded) {
+                        return .Some(here.clone())
+                    }
+                }
+            }
+        }
+    }
+    checkout_root_key(disk, db, recorded)
+}
+
+/// Whether two checkout roots name the same directory under the disk's path normalization rules.
+priv fn query_v2_same_root(disk: blood.drive_core.Disk, a: str, b: str) -> bool {
+    if !disk.is_system() { return cli_path_key(a) == cli_path_key(b) }
+    let flavor = std.path.host_flavor()
+    cli_collapse_path_key_for(flavor, a) == cli_collapse_path_key_for(flavor, b)
+}
+
+/// How an explicit store was chosen for user-facing mismatch diagnostics.
+priv fn query_v2_db_flag_label(argv: Vec<str>) -> str {
+    if argv.len() == 0 || cli_argv_names_db(argv) { "--db" } else { "BLOOD_DB" }
+}
+
+/// Whether `path` is a regular file without opening it: `lstat` on a system disk so a symlink,
+/// FIFO or directory returns `false` without blocking or following links, and membership in the
+/// `Mem` file table otherwise.
+priv fn qv2_has_regular_manifest(disk: blood.drive_core.Disk, path: str) -> bool needs { std.os.Libc } {
+    if !disk.is_system() { return disk.mem_contains(path) }
+    let st: std.sys.Stat = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.lstat(path)? }
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File
+}
+
+/// Join a manifest leaf under `base`, normalized for system and Mem disks so roots (`/`, `C:/`)
+/// never produce a double separator and a Mem `.` stays `./leaf`.
+priv fn qv2_manifest_path(disk: blood.drive_core.Disk, base: str, leaf: str) -> str {
+    if disk.is_system() { return cli_join_rel_in(std.path.host_flavor(), base, leaf) }
+    blood.drive_core.path_join_sep(cli_path_key(base), leaf)
+}
+
+/// Replaces ASCII control bytes (`< 0x20` and `0x7F`) and UTF-8 C1 controls (`0xC2` followed by
+/// `0x80..=0x9F`) with `'?'` so a path can never inject terminal escapes or line breaks into a
+/// single-line stderr hint; a 2-byte C1 sequence becomes one `'?'` so the result stays valid UTF-8.
+priv fn qv2_sanitize_ctrl(s: str) -> str {
+    let dirty = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 127u8 || (b == 0xC2u8 && i + 1u64 < s.len() && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9Fu8) {
+            dirty = true
+            break
+        }
+    }
+    if !dirty { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 0xC2u8 && i + 1u64 < s.len() && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9Fu8 {
+            out.push_byte(63u8)
+            continue(i + 2u64)
+        }
+        out.push_byte(if b < ' ' || b == 127u8 { 63u8 } else { b })
+        continue(i + 1u64)
+    }
+    (try out.to_str()).ok() ?? "?"
+}
+
+priv fn query_v2_load_target_dir(disk: blood.drive_core.Disk, dir: str, launch_dir: str) -> str {
+    let flavor: std.path.PathFlavor = if disk.is_system() { std.path.host_flavor() } else { .Posix }
+    if dir == "." {
+        if launch_dir != "" { launch_dir.clone() } else { dir.clone() }
+    } else if launch_dir != "." && launch_dir != "" {
+        let abs = if disk.is_system() { cli_split_root_in(flavor, dir).is_abs } else { blood.drive_core.path_split_root(dir).is_abs }
+        let win_rooted = flavor is .Windows && std.path.parse_win_prefix(dir).kind is .Rooted
+        if !abs || win_rooted { std.path.join_in(flavor, launch_dir, dir) } else { dir.clone() }
+    } else {
+        dir.clone()
+    }
+}
+
+/// A stderr hint when `load` names a declared member of an enclosing workspace from outside the
+/// workspace root: loading the member alone leaves sibling workspace dependencies unresolved, so
+/// the command should run `blood load .` from the workspace root instead. Never fails on missing,
+/// unreadable, or malformed manifests; a failed probe simply produces no hint.
+priv fn query_v2_load_member_hint(mut disk: blood.drive_core.Disk, dir: str, launch_dir: str) -> Option<str> needs { std.os.Libc } {
+    if dir == "" { return Option<str>.None }
+    let flavor = if disk.is_system() { std.path.host_flavor() } else { std.path.PathFlavor.Posix }
+    let target_dir = query_v2_load_target_dir(disk, dir, launch_dir)
+    if target_dir == "" { return Option<str>.None }
+    let target_key: str = if disk.is_system() {
+        let .Some(k) = checkout_dir_key(disk, target_dir) else { return Option<str>.None }
+        k
+    } else {
+        let k = cli_path_key(target_dir)
+        if k == "" { return Option<str>.None }
+        k
+    }
+    if !qv2_has_regular_manifest(disk, qv2_manifest_path(disk, target_key, "package.blood")) {
+        return Option<str>.None
+    }
+    if blood.drive_core.pkg_has_workspace_manifest(mut disk, qv2_manifest_path(disk, target_key, "workspace.blood")) {
+        return Option<str>.None
+    }
+    let .Some(ws_root) = blood.drive_core.pkg_root_above(mut disk, target_key) else { return Option<str>.None }
+    let ws_key: str = if disk.is_system() {
+        checkout_dir_key(disk, ws_root) ?? ws_root.clone()
+    } else {
+        cli_path_key(ws_root)
+    }
+    let target_norm = if disk.is_system() { cli_path_key_in(flavor, target_key) } else { cli_path_key(target_key) }
+    let ws_norm = if disk.is_system() { cli_path_key_in(flavor, ws_key) } else { cli_path_key(ws_key) }
+    if target_norm == ws_norm || target_norm == "" || ws_norm == "" { return Option<str>.None }
+    let rel: str = if ws_norm == "/" {
+        if !target_norm.starts_with("/") || target_norm.len() <= 1u64 { return Option<str>.None }
+        target_norm[1u64..target_norm.len()].clone()
+    } else if ws_norm.ends_with("/") {
+        if !target_norm.starts_with(ws_norm) || target_norm.len() <= ws_norm.len() { return Option<str>.None }
+        target_norm[ws_norm.len()..target_norm.len()].clone()
+    } else {
+        let prefix = "${ws_norm}/"
+        if !target_norm.starts_with(prefix) || target_norm.len() <= prefix.len() { return Option<str>.None }
+        target_norm[prefix.len()..target_norm.len()].clone()
+    }
+    if rel == "" || rel == "." || rel == ".." || rel.starts_with("../") || rel.starts_with("/") { return Option<str>.None }
+    for seg in rel.split("/") {
+        if seg == "" || seg == "." || seg == ".." { return Option<str>.None }
+    }
+    let ws = try {
+        blood.drive_core.pkg_read_workspace(mut disk, qv2_manifest_path(disk, ws_norm, "workspace.blood"))?
+    } catch {
+        blood.drive_core.WorkspaceFault.Missing { .. } => return Option<str>.None
+        blood.drive_core.WorkspaceFault.Unreadable { .. } => return Option<str>.None
+        blood.drive_core.WorkspaceFault.Malformed { .. } => return Option<str>.None
+    }
+    if !blood.drive_core.pkg_workspace_member_covers(ws.members, rel) { return Option<str>.None }
+    let launch_display: str = if launch_dir == "" {
+        ""
+    } else if disk.is_system() {
+        cli_path_key_in(flavor, checkout_dir_key(disk, launch_dir) ?? launch_dir.clone())
+    } else {
+        cli_path_key(launch_dir)
+    }
+    let ws_label: str = if launch_display != "" && query_v2_same_root(disk, ws_norm, launch_display) {
+        "."
+    } else {
+        ws_norm.clone()
+    }
+    let safe_dir = qv2_sanitize_ctrl(dir)
+    let safe_ws = qv2_sanitize_ctrl(ws_label)
+    Option<str>.Some { value: "hint: '${safe_dir}' is a member of workspace '${safe_ws}'; run `blood load .` from the workspace root so sibling dependencies resolve" }
+}
+
+/// Resolve the enclosing workspace for a K2 command, returning the selected root together with an
+/// optional stderr notice: a workspace-mismatch warning when an explicit store (`--db` or
+/// `BLOOD_DB`) redirects from the workspace above `launch_dir` to a different checkout root, or a
+/// member-dir load hint when `load` targets a declared workspace member from outside its root.
+priv fn query_v2_resolve_root_from(
+    mut disk: blood.drive_core.Disk,
+    cmd: Command,
+    db: str,
+    branch: str,
+    db_explicit: bool,
+    db_label: str,
+    launch_dir: str,
+) -> (str, Option<str>) needs { std.os.Libc } {
+    if cmd is .Load { dir, .. } {
+        let hint = query_v2_load_member_hint(mut disk, dir, launch_dir)
+        return (dir.clone(), hint)
+    }
+    let local = query_v2_cwd_root_from(mut disk, launch_dir)
+    if db_explicit {
+        if query_v2_marker_root(mut disk, db, branch, local) is .Some(resolved) {
+            let warning: Option<str> = if local is .Some(here) && !query_v2_same_root(disk, resolved, here) {
+                .Some("warning: $db_label '$db' belongs to workspace '$resolved' (running in '$here'); using its checkout root")
+            } else {
+                .None
+            }
+            return (resolved, warning)
+        }
+        return (local ?? launch_dir.clone(), .None)
+    }
+    (local ?? query_v2_marker_root(mut disk, db, branch, .None) ?? launch_dir.clone(), .None)
+}
+
+/// Resolve the enclosing workspace for a K2 command and write any explicit-store workspace mismatch
+/// warning or workspace-member load hint to stderr so stdout (including `--json`) stays untouched.
+priv fn query_v2_root_or_warn(
+    mut disk: blood.drive_core.Disk,
+    cmd: Command,
+    db: str,
+    branch: str,
+    db_explicit: bool,
+    argv: Vec<str>,
+    launch_dir: str,
+) -> str needs { std.os.Libc, std.sys.Stdio } {
+    let (root, warning) = query_v2_resolve_root_from(mut disk, cmd, db, branch, db_explicit, query_v2_db_flag_label(argv), launch_dir)
+    if warning is .Some(msg) { std.sys.Stdio.eprintln(msg) }
+    root
+}
+
+/// Resolve the enclosing workspace for a K2 command. An explicitly selected store (`--db` or
+/// `BLOOD_DB`) keeps its recorded K2 root marker authoritative whenever it still resolves and
+/// passes `query_v2_marker_root`'s guardrails, falling back to the canonical workspace above the
+/// launch directory when missing or stale. An implicit local store (`.blood/store*`) prefers the
+/// canonical workspace above the launch directory first, so a clone or sibling worktree with a
+/// copied store checks its own tree instead of redirecting. V1 checkout-root markers are never
+/// consulted here.
+priv fn query_v2_root(mut disk: blood.drive_core.Disk, cmd: Command, db: str, branch: str, db_explicit: bool) -> str needs { std.os.Libc } {
+    query_v2_root_from(mut disk, cmd, db, branch, db_explicit, ".")
+}
+
+priv fn query_v2_root_from(mut disk: blood.drive_core.Disk, cmd: Command, db: str, branch: str, db_explicit: bool, launch_dir: str) -> str needs { std.os.Libc } {
+    if cmd is .Load { dir, .. } { return dir.clone() }
+    query_v2_resolve_root_from(mut disk, cmd, db, branch, db_explicit, "--db", launch_dir).0
+}
+
+/// The verb word the shadow path reports.
+priv fn query_v2_verb(cmd: Command) -> str {
+    match cmd {
+        Command.Load { .. } => "load"
+        Command.Check { .. } => "check"
+        Command.Lint { .. } => "lint"
+        Command.Build { .. } => "build"
+        Command.Test { .. } => "test"
+        Command.Bench { .. } => "bench"
+        Command.Show { .. } => "show"
+        _ => "query"
+    }
+}
+
+/// The checkout root `qv2_read` opens: trailing separators are trimmed under the host's path
+/// flavor while drive, UNC, and verbatim roots (`C:/`, `C:\`, `\\server\share/`, `\\?\C:/`, `/`)
+/// stay whole, so a root never collapses into a drive-relative path or loses its share separator.
+/// An empty root stays empty; `ing_read_checkout` maps it to `.`.
+priv fn qv2_source_root(flavor: std.path.PathFlavor, root: str) -> str {
+    std.path.trim_dir_in(flavor, root)
+}
+
+/// Read one source file under `root`. Source reads pass `Option.None` on both System and `Mem`
+/// (bounded only by `std.sys.MAX_FILE_LEN - 1`) and do NOT inherit the 16 MiB manifest cap, so
+/// `lint --fix` planning and re-read handle files over 16 MiB identically on both disks
+/// while System keeps descriptor-pinned `openat` / `O_NOFOLLOW` / regular-file checks.
+priv fn qv2_read(mut disk: blood.drive_core.Disk, root: str, path: str, package_cache: Option<str> = .None) -> Result<Vec<u8>, blood.ingest.LocatedFault> needs { std.os.Libc } {
+    if path.contains("\\") {
+        return Result<Vec<u8>, blood.ingest.LocatedFault>.Err {
+            error: qv2_fault(path, "source path contains a literal backslash (`\\`); source paths must use `/` separators"),
+        }
+    }
+    let clean = qv2_source_root(std.path.host_flavor(), root)
+    let mem_path = cli_disk_for_rel(clean, path)
+    let read: Option<CheckoutRead> = try {
+        .Some(ing_read_checkout(mut disk, clean, path, mem_path, .None, package_cache)?)
+    } catch {
+        blood.drive_core.IoFailed { .. } => Option<CheckoutRead>.None
+    }
+    let .Some(got) = read else {
+        return Result<Vec<u8>, blood.ingest.LocatedFault>.Err { error: qv2_fault(path, "cannot read this file") }
+    }
+    match got {
+        CheckoutRead.Bytes { bytes } => Result<Vec<u8>, blood.ingest.LocatedFault>.Ok { value: bytes }
+        CheckoutRead.Missing => Result<Vec<u8>, blood.ingest.LocatedFault>.Err { error: qv2_fault(path, "cannot read this file") }
+        CheckoutRead.Refused { why } => Result<Vec<u8>, blood.ingest.LocatedFault>.Err { error: qv2_fault(path, "cannot read this file: $why") }
+    }
+}
+
+priv fn qv2_text(raw: Vec<u8>, path: str) -> Result<str, blood.ingest.LocatedFault> {
+    try {
+        Result<str, blood.ingest.LocatedFault>.Ok { value: std.bytes.to_str(raw.view_of())? }
+    } catch {
+        std.Malformed { at } => Result<str, blood.ingest.LocatedFault>.Err { error: qv2_fault_code(path, blood.Code.Syntax, "invalid UTF-8 at byte $at") }
+    }
+}
+
+/// One capture as the logical delta the binder stages, plus the files it could not decode. A
+/// file that is not UTF-8 is that file's fault, never the store's.
+priv struct QueryCapture {
+    priv delta: blood.ingest.IngestDelta
+    priv faults: Vec<blood.ingest.LocatedFault>
+    priv digests: Vec<blood_core.ContentDigest>
+    priv omitted: Set<u64>
+    priv test_paths: Set<str> = Set.new()
+}
+
+/// Counter-only sub-span timers: no clock read when profiling is off, no RSS probes, and no
+/// overlapping wall intervals (so outer-phase intervals stay strictly contiguous). Gates
+/// phase-level nested sub-stages on `RunProfile.record_sub_stages`.
+priv fn qv2_sub_begin(prof: blood.drive_core.RunProfile) -> Option<u64> {
+    if !blood.drive_core.RunProfile.record_sub_stages(prof) { Option<u64>.None } else { Option<u64>.Some { value: blood.drive_core.clock_now_ns() } }
+}
+
+/// Counter-only timer for per-file nested sub-stages (`CaptureStat`, `CaptureReadHash`):
+/// gated on `RunProfile.record_file_sub_stages` so default `ProfileSink.Telemetry` runs avoid
+/// per-file clock reads.
+priv fn qv2_file_sub_begin(prof: blood.drive_core.RunProfile) -> Option<u64> {
+    if !blood.drive_core.RunProfile.record_file_sub_stages(prof) { Option<u64>.None } else { Option<u64>.Some { value: blood.drive_core.clock_now_ns() } }
+}
+
+priv fn qv2_sub_end(mut prof: blood.drive_core.RunProfile, stage: blood.drive_core.ProfileStage, started: Option<u64>) {
+    if started is Option.Some(t0) {
+        blood.drive_core.record_stage(mut prof, stage, blood.drive_core.profile_since_ns(t0, blood.drive_core.clock_now_ns()))
+    }
+}
+
+/// 1-slot pinned parent-directory cache for `query_v2_capture_profiled` on Linux/macOS. Because
+/// `program.files` lists siblings adjacently, keeping the last verified non-symlink parent `DirFd`
+/// replaces per-file `cli_disk_for_rel` + `lstat` + ancestor `stat_v3_parents` walks with a single
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)` while holding at most one cached parent descriptor.
+priv struct CaptureDirCursor {
+    parent_rel: str = ""
+    parent_fd: Option<std.os.DirFd> = .None
+}
+
+priv fn capture_close_opt_dir(move opt: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move opt {
+        .Some(fd) => std.os.DirFd.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn capture_dir_cursor_reset(mut c: CaptureDirCursor) needs { std.os.Libc } {
+    capture_close_opt_dir(std.mem.replace<Option<std.os.DirFd>>(mut c.parent_fd, .None))
+    c.parent_rel = ""
+}
+
+priv fn capture_dir_cursor_close(move c: CaptureDirCursor) needs { std.os.Libc } {
+    let CaptureDirCursor { parent_rel: _, parent_fd } = move c
+    capture_close_opt_dir(move parent_fd)
+}
+
+priv fn capture_probe_from_raw(raw: std.sys.CStat) -> Option<blood.drive_core.ProbeStat> {
+    let mode = std.sys.stat_mode(raw)
+    // Reject symlinks (0o120000 = 0xa000), matching `blood.drive_core.ProbeStat.read`.
+    if (mode & STAT_V3_TYPE_MASK) == 0xa000u16 { return .None }
+    let size = std.sys.stat_size(raw)
+    if size < 0 { return .None }
+    let mt = std.sys.stat_mtime(raw)
+    let ct = std.sys.stat_ctime(raw)
+    .Some(blood.drive_core.ProbeStat {
+        dev: std.sys.stat_dev(raw), ino: std.sys.stat_ino(raw), mode, size: size.to_u64(),
+        mtime_sec: mt.sec, mtime_nsec: mt.nsec, ctime_sec: ct.sec, ctime_nsec: ct.nsec,
+    })
+}
+
+priv fn capture_dir_probe(root_fd: std.os.DirFd, mut c: CaptureDirCursor, rel: str) -> Option<blood.drive_core.ProbeStat> needs { std.os.Libc } {
+    let rb: [u8] = rel
+    if rb.len() == 0u64 { return .None }
+    let i = rb.len()
+    let last_slash: Option<u64> = .None
+    while i > 0u64 {
+        i -= 1u64
+        if rb[i] == 47u8 {
+            last_slash = .Some(i)
+            break
+        }
+    }
+    let .Some(slash) = last_slash else {
+        if std.bytes.eq(rb, ".") || std.bytes.eq(rb, "..") { return .None }
+        let raw = (try root_fd.fstatat_bytes(rb, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return .None
+        return capture_probe_from_raw(raw)
+    }
+    let parent = rb[0u64..slash]
+    let leaf = rb[slash + 1u64..rb.len()]
+    if parent.len() == 0u64 || leaf.len() == 0u64 || std.bytes.eq(leaf, ".") || std.bytes.eq(leaf, "..") {
+        return .None
+    }
+    if c.parent_fd is .Some(pfd) && std.bytes.eq(c.parent_rel, parent) {
+        let raw = (try pfd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return .None
+        return capture_probe_from_raw(raw)
+    }
+    capture_dir_cursor_reset(mut c)
+    let opened = capture_open_parent_dir(root_fd, parent) ?? return .None
+    let res = (try opened.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+    c.parent_rel = rel[0u64..slash].clone()
+    capture_close_opt_dir(std.mem.replace<Option<std.os.DirFd>>(mut c.parent_fd, .Some(move opened)))
+    let raw = res ?? return .None
+    capture_probe_from_raw(raw)
+}
+
+priv fn capture_open_parent_dir(root_fd: std.os.DirFd, parent: [u8]) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let slash = parent.len()
+    if slash == 0u64 || parent[slash - 1u64] == 47u8 { return .None }
+    let end0 = 0u64
+    while end0 < slash && parent[end0] != 47u8 { end0 += 1u64 }
+    let comp0 = parent[0u64..end0]
+    if comp0.len() == 0u64 || std.bytes.eq(comp0, ".") || std.bytes.eq(comp0, "..") { return .None }
+    let cur = (try root_fd.open_dir_at_nofollow_bytes(comp0)).ok() ?? return .None
+    let seg = end0 + 1u64
+    while seg < slash {
+        let end = seg
+        while end < slash && parent[end] != 47u8 { end += 1u64 }
+        let comp = parent[seg..end]
+        if comp.len() == 0u64 || std.bytes.eq(comp, ".") || std.bytes.eq(comp, "..") {
+            std.os.DirFd.close_quiet(move cur)
+            return .None
+        }
+        let next_opt = (try cur.open_dir_at_nofollow_bytes(comp)).ok()
+        std.os.DirFd.close_quiet(move cur)
+        let .Some(next) = move next_opt else { return .None }
+        cur = move next
+        seg = end + 1u64
+    }
+    .Some(move cur)
+}
+
+/// Capture-scoped probe state shared across `capture_file` calls in one workspace sweep.
+/// Keeping `root_fd` and `parent` in disjoint fields lets `capture_file` borrow `root_fd` while
+/// updating the cached parent cursor.
+priv struct CaptureDirProbe {
+    active: bool
+    root_fd: Option<std.os.DirFd>
+    parent: CaptureDirCursor
+}
+
+priv fn capture_dir_probe_open(root: str, active: bool) -> CaptureDirProbe needs { std.os.Libc } {
+    let root_fd: Option<std.os.DirFd> = if active {
+        let open_root = if root != "" && root != "." { root } else { "." }
+        // `open_dir_bytes` takes `[u8]` so `root` stays transient in the ownership summary
+        // (`FdAtSys.open` takes `str`) and avoids heap-copying short paths.
+        (try std.os.DirFd.open_dir_bytes(open_root)).ok()
+    } else { .None }
+    CaptureDirProbe { active, root_fd, parent: CaptureDirCursor {} }
+}
+
+priv fn capture_dir_probe_close(move p: CaptureDirProbe) needs { std.os.Libc } {
+    let CaptureDirProbe { active: _, root_fd, parent } = move p
+    capture_dir_cursor_close(move parent)
+    capture_close_opt_dir(move root_fd)
+}
+
+/// Reuse V3 observations only for a regular file below checked directories.
+/// A metadata miss always reads bytes before recording its new stamp.
+/// Kept as the live capture entry (`blood.drive.capture_file`) that invokes `capture_dir_probe`,
+/// because `compiler/emit/stage_cone.blood` roots the `query` stage digest here.
+fn capture_file(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    path: str,
+    cutoff: (i64, i64),
+    mut probe: CaptureDirProbe,
+    mut stats: StatCacheV3,
+    reuse: bool,
+    mut prof: blood.drive_core.RunProfile,
+    package_cache: Option<str> = .None,
+) -> Result<(str, blood.Hash, bool), blood.ingest.LocatedFault> needs { std.os.Libc } {
+    let stat_t0 = qv2_file_sub_begin(prof)
+    let observe = disk.is_system() && !blood.drive_core.pkg_external_dir(path) && checkout_rel_fault(path) is .None
+    let parents_checked = false
+    let before: Option<blood.drive_core.ProbeStat> = if observe {
+        if probe.active {
+            if probe.root_fd is .Some(rfd) {
+                match capture_dir_probe(rfd, mut probe.parent, path) {
+                    .Some(stamp) => {
+                        parents_checked = true
+                        .Some(stamp)
+                    }
+                    .None => .None
+                }
+            } else { .None }
+        } else {
+            blood.drive_core.probe_stat(cli_disk_for_rel(root, path))
+        }
+    } else { .None }
+    // Windows Stat.ctime is creation time until pal_win_fs uses FileBasicInfo.ChangeTime: an
+    // in-place overwrite that restores size and mtime would read as unchanged, so read bytes.
+    if reuse && stats.sources.len() != 0 && std.os.target_os() != 2u8 && before is .Some(stamp) {
+        let saved = stats.sources.lookup_str(path)
+        if saved is .Some(row) &&
+            stat_v3_regular(stamp.mode) &&
+            stat_v3_hit(saved, stamp, row.digest, cutoff) &&
+            (parents_checked || stat_v3_parents(root, path)) {
+            qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureStat, stat_t0)
+            return .Ok(("", row.digest, true))
+        }
+    }
+    qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureStat, stat_t0)
+    let read_t0 = qv2_file_sub_begin(prof)
+    let raw = match qv2_read(mut disk, root, path, package_cache) {
+        .Ok(bytes) => bytes
+        .Err(fault) => {
+            stat_v3_evict(mut stats, path)
+            qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
+            return .Err(fault)
+        }
+    }
+    let text = match qv2_text(raw, path) {
+        .Ok(s) => s
+        .Err(fault) => {
+            stat_v3_evict(mut stats, path)
+            qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
+            return .Err(fault)
+        }
+    }
+    let digest = blood.ingest.source_digest(text)
+    // Re-stat via the path string (not only the pinned `probe`) so a mid-loop ancestor swap
+    // between `before` and `qv2_read` cannot record `before`'s stamp for bytes read through a link.
+    if before is .Some(stamp) && stat_v3_regular(stamp.mode) && blood.drive_core.probe_stat_safe(stamp, cutoff) &&
+        blood.drive_core.probe_stat(cli_disk_for_rel(root, path)) == before && stat_v3_parents(root, path) {
+        stats.sources.insert(path.clone(), StatFileV3 { observed: stamp, digest })
+        stats.dirty = true
+    } else { stat_v3_evict(mut stats, path) }
+    qv2_sub_end(mut prof, blood.drive_core.ProfileStage.CaptureReadHash, read_t0)
+    .Ok((text, digest, false))
+}
+
+priv fn query_v2_capture(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, mut stats: StatCacheV3, reuse: bool) -> QueryCapture needs { std.os.Libc } {
+    let off = blood.drive_core.RunProfile.off()
+    query_v2_capture_with_ops(mut disk, root, program, Map.new<str, str>(), mut stats, reuse, true, mut off)
+}
+
+/// Capture `program` using in-memory `overlays` (keyed by canonical checkout-relative path) in
+/// place of disk reads for matching local (non-external) package files, keeping `delta.ops` and
+/// `digests` aligned 1:1 with `program.files` even for unsaved new files not yet written to disk
+/// or files with invalid UTF-8 on disk. Cached external dependencies under `.blood/pkgs/<hash>`
+/// always read their locked bytes from disk and never take overlays.
+priv fn query_v2_capture_with_overlays(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, overlays: Map<str, str>, mut stats: StatCacheV3, reuse: bool) -> QueryCapture needs { std.os.Libc } {
+    let off = blood.drive_core.RunProfile.off()
+    query_v2_capture_with_ops(mut disk, root, program, overlays, mut stats, reuse, true, mut off)
+}
+
+/// Capture content digests and read/UTF-8 faults without materializing `delta.ops`, `omitted`, or
+/// `delta.pkgs`, for callers (such as `k2_run_probe` when not verifying a frozen head) that never
+/// inspect the delta.
+priv fn query_v2_capture_digests(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, mut stats: StatCacheV3, reuse: bool) -> QueryCapture needs { std.os.Libc } {
+    let off = blood.drive_core.RunProfile.off()
+    query_v2_capture_with_ops(mut disk, root, program, Map.new<str, str>(), mut stats, reuse, false, mut off)
+}
+
+priv fn query_v2_capture_profiled(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, mut stats: StatCacheV3, reuse: bool, mut prof: blood.drive_core.RunProfile) -> QueryCapture needs { std.os.Libc } {
+    query_v2_capture_with_ops(mut disk, root, program, Map.new<str, str>(), mut stats, reuse, true, mut prof)
+}
+
+priv fn query_v2_capture_with_ops(mut disk: blood.drive_core.Disk, root: str, program: blood.drive_core.PkgProgram, overlays: Map<str, str>, mut stats: StatCacheV3, reuse: bool, want_ops: bool, mut prof: blood.drive_core.RunProfile) -> QueryCapture needs { std.os.Libc } {
+    let n = program.files.len()
+    let has_overlays = overlays.len() != 0u64
+    let has_saved = reuse && stats.sources.len() != 0
+    let ops: Vec<blood.ingest.DeltaOp> = if want_ops { Vec.with_capacity<blood.ingest.DeltaOp>(n) } else { [] }
+    let faults: Vec<blood.ingest.LocatedFault> = []
+    let digests = Vec.with_capacity<blood_core.ContentDigest>(n)
+    let omitted = if want_ops && has_saved { Set.with_capacity<u64>(n) } else { Set.new<u64>() }
+    let test_paths = Set.new<str>()
+    let cutoff = blood.drive_core.probe_cutoff()
+    // Only open a pinned root/parent DirFd when reuse can actually hit the stat cache; cold or
+    // non-reusing captures skip pre-read `stat_v3_parents` walks and would otherwise pay extra
+    // `openat`/`close` syscalls.
+    let use_dirfd = has_saved && n != 0 && disk.is_system() && (std.os.target() is .Linux | .MacOs)
+    let probe = capture_dir_probe_open(root, use_dirfd)
+    defer capture_dir_probe_close(move probe)
+    for path in program.unnameable { faults.push(qv2_fault_code(path, blood.Code.Syntax, "source name is not UTF-8")) }
+    for f in program.files {
+        if has_overlays && !blood.drive_core.pkg_external_dir(f.path) {
+            if overlays.get_cloned_str(cli_path_key(f.path)) is .Some(ov_text) {
+                let hash = blood.ingest.source_digest(ov_text)
+                digests.push(blood.query.as_digest(hash))
+                if want_ops {
+                    if f.is_test { let _ = test_paths.insert(f.path.clone()) }
+                    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text: ov_text } })
+                }
+                continue
+            }
+        }
+        let (text, hash, skipped) = match capture_file(mut disk, root, f.path, cutoff, mut probe, mut stats, reuse, mut prof, program.package_cache) {
+            .Ok(row) => row
+            .Err(fault) => { faults.push(fault); continue }
+        }
+        digests.push(blood.query.as_digest(hash))
+        if want_ops {
+            if skipped { let _ = omitted.insert(ops.len()) }
+            if f.is_test { let _ = test_paths.insert(f.path.clone()) }
+            ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text } })
+        }
+    }
+    let pkgs = if want_ops { program.pkgs.clone() } else { [] }
+    QueryCapture { delta: blood.ingest.IngestDelta { ops, pkgs }, faults, digests, omitted, test_paths }
+}
+
+/// The code every K2 answer can depend on: the four stage closures K2's phases run (`sig`,
+/// `check`, `access`, `body`) and the record's `query` closure (K2's coordinator, scheduler,
+/// method index, binder and store, and all they call, `compiler/emit/stage_cone.blood`
+/// `stage_query_roots`). The executable image is not folded, so a compiler rebuilt for an edit
+/// no closure reaches keeps every K2 answer. `Emit` is left out: no K2 phase reaches the
+/// emitter, the native test runner or `CcIdentity` (`.Emit`/`.Behavior` derivers and `.Link`
+/// are `body`'s), so a `compiler/emit/*`, `compiler/runner/*` or host clang change keeps the
+/// K2 memo. Every cache of emitted code keys `stages.emit` itself (`build_product_base`,
+/// `k2_verdict_pack_common`, object shards by `emitter`), while the `ffi-symbols` cache keys
+/// `BinaryIdentity.image` because `pkg_source_symbol_split` calls `blood.parse` outside `Emit`.
+/// A binary with no current stage record (`BinaryIdentity.from_hash`, a seed-built or `--dev`
+/// compiler) answers `StageIds.whole_image` stages and `query = image`, so it still pins its
+/// whole image here.
+priv fn qv2_toolchain(identity: blood.emit.BinaryIdentity) -> blood_core.ContentDigest {
+    let parts: Vec<blood.Hash> = [
+        blood.drive_core.StageId.digest(identity.stages.sig),
+        blood.drive_core.StageId.digest(identity.stages.check),
+        blood.drive_core.StageId.digest(identity.stages.access),
+        blood.drive_core.StageId.digest(identity.stages.body),
+        identity.query,
+    ]
+    let out: Vec<u8> = Vec.with_capacity<u8>(parts.len() * 32)
+    for h in parts.view_of() { bind.Pack.pack(h, mut out.items) }
+    blood_core.digest("b2.drive.toolchain.v3", out.view_of())
+}
+
+/// The one digest that names a canonical `target` triple: the options half of every K2 stage domain
+/// ([[qv2_domains]]) and the directory of a cross target's cache ([[qv2_target_cache_root]]).
+priv fn qv2_target_digest(target: str) -> blood_core.ContentDigest {
+    blood_core.digest("b2.drive.target.v1", std.bytes.of_str(target))
+}
+
+/// Hex digest leaf under `k2-cache/targets/` for a non-physical-host `triple`, or `None` for
+/// the physical host (which uses `cache_root` directly).
+priv fn qv2_target_cache_leaf(triple: str) -> Option<str> {
+    if triple == "" || triple == blood.drive_core.physical_host_target().triple() { return .None }
+    .Some(qv2_hex(qv2_target_digest(triple)))
+}
+
+/// Where builds for `triple` keep their query caches and private K2 cursors. The physical host
+/// keeps `cache_root` itself; every other target (including a non-host `BLOOD_NATIVE_TARGET`
+/// override) gets `<cache_root>/targets/<64 hex>`. A cache directory holds one seal and a cursor
+/// holds one head, and [[qv2_domains]] folds the target into both, so targets sharing a
+/// directory would evict each other in turn and supersede each other in parallel. The name is a
+/// digest, so no spelling of `--target` can leave `cache_root`.
+priv fn qv2_target_cache_root(cache_root: str, triple: str) -> str {
+    match qv2_target_cache_leaf(triple) {
+        .Some(hex) => "$cache_root/$K2_TARGETS_LEAF/$hex"
+        .None => cache_root.clone()
+    }
+}
+
+/// Active K2 query cache mode for this process (`Cold` when `BLOOD_QUERY_V2_COLD=1`).
+priv fn qv2_cache_mode() -> blood.query.CacheMode needs { std.os.Libc } {
+    if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") == "1" { .Cold } else { .Incremental }
+}
+
+/// Every probe uses the certificate for its own producer: `Contract` is `front_run_sig`'s,
+/// `Check` `front_run_types`', `Access` `body_run_waves`' and `solve_access`', and every phase the
+/// BIR VM or lowering answers (`Expand`, `Members`, derivers, `Bake`, `Instance`, `Unit`, `Link`,
+/// `Test`) the body stage's (`compiler/emit/stage_cone.blood`).
+priv fn qv2_domains(identity: blood.emit.BinaryIdentity, target: str) -> blood.query.StageDomains {
+    let options = qv2_target_digest(target)
+    let runtime = blood.query.as_digest(identity.query)
+    let sig = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.sig))
+    let check = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.check))
+    let access = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.access))
+    let body = blood.query.as_digest(blood.drive_core.StageId.digest(identity.stages.body))
+    let space = blood_core.CacheSpace { toolchain: qv2_toolchain(identity), format: blood_core.CACHE_FORMAT }
+    blood.query.StageDomains {
+        expand: blood_core.domain(space, body, options, runtime),
+        contract: blood_core.domain(space, sig, options, runtime),
+        check: blood_core.domain(space, check, options, runtime),
+        access: blood_core.domain(space, access, options, runtime),
+        emit: blood_core.domain(space, body, options, runtime),
+        bake: blood_core.domain(space, body, options, runtime),
+        instance: blood_core.domain(space, body, options, runtime),
+        link: blood_core.domain(space, body, options, runtime),
+        tests: blood_core.domain(space, body, options, runtime),
+    }
+}
+
+/// The request identifies questions, never a caller-supplied delta: cold mode reads no cache,
+/// strict/export request a media flush, and the ban fence is private to this cache.
+/// Emitter settings and native sources are observed by the host planner.
+/// A native-input build cannot reuse an incremental image (dev_stream).
+priv fn qv2_request(db: str, cmd: Command, identity: blood.emit.BinaryIdentity) -> blood.query.QueryRequest needs { std.os.Libc } {
+    let triple = qv2_target_triple(cmd)
+    let domains = qv2_domains(identity, triple)
+    let mode = qv2_cache_mode()
+    let sync = if blood.drive_core.env_text("BLOOD_QUERY_V2_STRICT") == "1" { blood.query.SyncPolicy.StableCi } else { blood.query.SyncPolicy.LocalDev }
+    let space = domains.check.space
+    let params = Map.new<blood_core.InputKey, Vec<u8>>()
+    params.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { dev_image: qv2_native(cmd, triple), triple }))
+    blood.query.QueryRequest {
+        cache_dir: k2_cache_dir(db), parameters: params,
+        mode,
+        sync,
+        domains,
+        ban: blood.query.BanFence { space, state: blood.query.BanState.Clean, epoch: K2_BAN_EPOCH },
+        scope: blood.query.QueryScope.Workspace([]),
+    }
+}
+
+/// Every package this capture binds, keyed by the name its manifest gives it. A package with
+/// no name in `names` keeps no parameter: a name is the only key a stage can ask for. Its
+/// `PkgMeta` decides capabilities, entry allowance, cross-package privacy and the logical path a
+/// checker is handed, so a rename or a cap tightening moves the seal. Only a `.Std` package from
+/// a mounted upstream standard-library store is durable: a local workspace `std/` is ordinary
+/// editable source whose edits move the delta.
+priv fn qv2_pkg_parameters(names: Map<blood.PackageId, str>, pkgs: Vec<blood.PkgMeta>, mounted: Vec<blood.PkgMeta>, mut request: blood.query.QueryRequest) {
+    for meta in pkgs {
+        match names.get_view(meta.id) {
+            Option.Some(pkg_name) => {
+                if meta.trust is .Std && request.upstream is .Some && mounted.contains(meta) && !request.durable.contains(pkg_name) { request.durable.push(pkg_name.to_owned()) }
+                request.parameters.insert(blood.query.pkg_meta_key(pkg_name), blood_core.packed(meta))
+            }
+            Option.None => ()
+        }
+    }
+}
+
+priv fn qv2_cache_fault_text(f: blood.query.CacheFault) -> str {
+    match f {
+        blood.query.CacheFault.Missing => "missing"
+        blood.query.CacheFault.Damaged => "damaged"
+        blood.query.CacheFault.Stale => "stale"
+        blood.query.CacheFault.Exhausted => "exhausted"
+        blood.query.CacheFault.Storage => "storage"
+        blood.query.CacheFault.Invariant => "invariant"
+    }
+}
+
+/// The suffix callers prefix with "source " to form [[SUPERSEDED_MSG]].
+priv const SUPERSEDED_SUFFIX: str = "was superseded by a newer owner"
+
+/// The source-refusal sentence a superseded writer reports; the CLI appends the owner stamp to it.
+priv const SUPERSEDED_MSG: str = "source ${SUPERSEDED_SUFFIX}"
+
+priv fn qv2_source_fault_text(f: blood_core.SourceFault) -> str {
+    match f {
+        blood_core.SourceFault.Superseded => SUPERSEDED_SUFFIX.clone()
+        blood_core.SourceFault.Unavailable => "is unavailable"
+        blood_core.SourceFault.Corrupt => "is corrupt"
+        blood_core.SourceFault.Conflict => "is in conflict"
+        blood_core.SourceFault.Exhausted => "is exhausted"
+    }
+}
+
+fn qv2_phase_text(phase: blood_core.Phase) -> str {
+    match phase {
+        .Contract => "contract"
+        .Expand => "expand"
+        .Access => "access"
+        .Check => "check"
+        .Members => "members"
+        .Behavior => "deriver"
+        .Emit => "deriver emit"
+        .Test => "test"
+        .Instance => "instance"
+        .Link => "link"
+        .Bake => "bake"
+        .Verify => "verify"
+        .Unit => "unit"
+        .CountedUnit => "counted unit"
+    }
+}
+
+/// One request fault as the line the driver prints. A cache fault forces a clean rebuild; an
+/// unavailable authoritative input cannot, and says so.
+priv fn qv2_query_fault_text(f: blood.query.QueryFault) -> str {
+    match f {
+        blood.query.QueryFault.Cache(c) => "cache fault (${qv2_cache_fault_text(c)})"
+        blood.query.QueryFault.Disk(_) => "the compiler store could not be read"
+        blood.query.QueryFault.Source(s) => if s is blood_core.SourceFault.Superseded {
+            SUPERSEDED_MSG.clone()
+        } else {
+            "source ${qv2_source_fault_text(s)}"
+        }
+        blood.query.QueryFault.Conflict(_) => "the batch conflicts with the branch"
+        blood.query.QueryFault.Producer { product, .. } => {
+            let phase = qv2_phase_text(product.phase)
+            let member = if product.subject is .Member(id) { " for ${id.hi}:${id.lo}" } else { "" }
+            "inconsistent $phase input$member"
+        }
+        blood.query.QueryFault.Read(_) => "a stage read an inconsistent fact"
+        .Io(err) => "I/O fault: ${blood.drive_core.io_error_text(err)}"
+        blood.query.QueryFault.CycleNoConvergence => "recursive queries did not converge"
+        blood.query.QueryFault.MissingMemo => "expected query memo is missing"
+        blood.query.QueryFault.MissingFacet => "expected query output facet is missing or not ready"
+        blood.query.QueryFault.MissingInput => "expected declaration binding input is missing"
+        blood.query.QueryFault.MissingSeal => "expected cache seal or accepted verdict is missing or mismatched"
+        blood.query.QueryFault.MissingTrace => "dependency trace is missing or already consumed"
+        blood.query.QueryFault.SchedulerFault => "query scheduler round did not complete"
+        blood.query.QueryFault.Unsettled => "query wave did not settle cleanly"
+        blood.query.QueryFault.Invalid => "the request is invalid"
+        blood.query.QueryFault.LinkFrame { size, at } => if size > blood.codec.DERIVED_FRAME_MAX {
+            "link plan is $size bytes, exceeding the ${blood.codec.DERIVED_FRAME_MAX}-byte record limit"
+        } else { "malformed link plan at byte $at of $size" }
+        blood.query.QueryFault.Unavailable => "the compiler query engine is unavailable"
+    }
+}
+
+/// Whether `cmd` stages the checkout's `.Test` batches: every verb except a non-frozen ordinary
+/// program `build`. A `--frozen` build inspects the accepted or staged workspace head (always
+/// written by `check`, `load`, `lint`, or cold `test`, which include `.Test` batches), so it
+/// observes the same layout to stay at zero edits and verify the full head digest; for a `.Test`
+/// load, `qv2_run` then projects the session onto an uncommitted in-memory `Ordinary` snapshot
+/// before preparing and running the read-only build query, while a `.Compiler` root's `.Tool`
+/// load stays on the checked head (see [[DiscoveryPurpose]]).
+priv fn qv2_wants_tests(cmd: Command, frozen: bool) -> bool {
+    frozen || !(cmd is Command.Build { .. })
+}
+
+/// Startup-resolved image digest for locked `ffi-symbols` caching, or `None` when frozen or cold.
+priv fn qv2_discover_image(identity: blood.emit.BinaryIdentity, frozen: bool, mode: blood.query.CacheMode) -> Option<blood.Hash> {
+    if frozen || mode is .Cold { .None } else { .Some(identity.image) }
+}
+
+/// The manifests as a program (including local `.Test` batches), or the refusal line.
+priv fn query_v2_discover(mut disk: blood.drive_core.Disk, root: str, image: Option<blood.Hash> = .None) -> Result<blood.drive_core.PkgProgram, str> needs { std.os.Libc } {
+    query_v2_discover_for(mut disk, root, true, image)
+}
+
+/// The manifests as a program for either a test-bearing load (`include_tests == true`) or an
+/// ordinary build (`LoadPurpose.Ordinary`, `include_tests == false`), or the refusal line.
+priv fn query_v2_discover_for(mut disk: blood.drive_core.Disk, root: str, include_tests: bool, image: Option<blood.Hash> = .None) -> Result<blood.drive_core.PkgProgram, str> needs { std.os.Libc } {
+    query_v2_discover_with_overlays(mut disk, root, include_tests, [], image)
+}
+
+/// The manifests as a program with optional unsaved checkout-relative `.blood` overlay paths
+/// admitted into local packages under the same discovery rules as disk files.
+priv fn query_v2_discover_with_overlays(mut disk: blood.drive_core.Disk, root: str, include_tests: bool, overlays: [str], image: Option<blood.Hash> = .None) -> Result<blood.drive_core.PkgProgram, str> needs { std.os.Libc } {
+    match query_v2_discover_typed(mut disk, root, include_tests, overlays, image) {
+        .Ok(program) => .Ok(program)
+        .Err(.MissingLocked { text } | .Refused { text }) => .Err(text)
+    }
+}
+
+/// Discovery failure preserving strict-`ENOENT` missing locked dependencies separately from
+/// manifest, provenance, and authority refusals.
+priv enum DiscoverError {
+    MissingLocked { text: str },
+    Refused { text: str },
+}
+
+priv fn query_v2_discover_typed(mut disk: blood.drive_core.Disk, root: str, include_tests: bool, overlays: [str], image: Option<blood.Hash> = .None) -> Result<blood.drive_core.PkgProgram, DiscoverError> needs { std.os.Libc } {
+    try {
+        let mode = if include_tests {
+            blood.drive_core.DiscoveryPurpose.CheckoutWithTests
+        } else {
+            blood.drive_core.DiscoveryPurpose.Checkout
+        }
+        // Always call `pkg_discover_with_overlays` (even for `[]`) so `PkgCacheMiss` stays typed.
+        let program = blood.drive_core.pkg_discover_with_overlays(mut disk, root, mode, overlays, image)?
+        .Ok(program)
+    } catch {
+        blood.drive_core.PkgCacheMiss { path, at } => .Err(.MissingLocked { text: "$path: $at" })
+        blood.drive_core.WorkspaceFault.Missing { path } => .Err(.Refused { text: "manifest missing: $path" })
+        blood.drive_core.WorkspaceFault.Unreadable { path } => .Err(.Refused { text: "cannot read $path" })
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => .Err(.Refused { text: "$path: $at" })
+        err => .Err(.Refused { text: blood.drive_core.pkg_manifest_refusal_text(err) })
+    }
+}
+
+fn load_context(delta: blood.ingest.IngestDelta, path: str) -> Option<blood.diag.DiagSpanContext> {
+    for op in delta.ops {
+        if op is .Upsert { unit } && unit.path == path {
+            return .Some(.Text { path: path.clone(), source: unit.text.clone(), default_ns: unit.default_ns.clone() })
+        }
+    }
+    .None
+}
+
+priv fn qv2_is_parse_code(code: blood.Code) -> bool {
+    code is blood.Code.Syntax
+        | blood.Code.UnclosedDelimiter
+        | blood.Code.OldSyntax
+        | blood.Code.UnterminatedString
+}
+
+priv fn qv2_is_whole_file_parse(lf: blood.ingest.LocatedFault) -> bool {
+    if !lf.whole_file { return false }
+    for d in lf.diags {
+        if qv2_is_parse_code(d.code) { return true }
+    }
+    false
+}
+
+/// A member with broken sources and its dependents cannot be bound independently.
+priv fn qv2_add_dependents(program: blood.drive_core.PkgProgram, mut members: Set<blood.PackageId>) {
+    loop {
+        let before = members.len()
+        for (from, to) in program.dependencies {
+            if members.contains(to) { let _ = members.insert(from) }
+        }
+        if before == members.len() { break }
+    }
+}
+
+/// Manifest edges can prove a target is blocked, but their absence says nothing about
+/// callers: any member can use a public namespace, and std is implicit.
+priv fn qv2_path_selection(
+    program: blood.drive_core.PkgProgram, targets: [str], faults: Vec<blood.ingest.LocatedFault>,
+) -> Vec<u64> {
+    if targets.len() == 0 || program.member_dirs.len() < 2 { return [] }
+    let blocked = Set.new<blood.PackageId>()
+    let broken = Set.new<str>()
+    for f in faults {
+        // An unbound sibling may also declare a public name the target uses. Without
+        // a complete binding for that file, even a suspected cascade must fail closed.
+        if !qv2_is_whole_file_parse(f) { return [] }
+        let _ = broken.insert_str_view(f.path)
+        let _ = blocked.insert(blood.ingest.pkg_id_of_path(program.pkgs, f.path))
+    }
+    if broken.len() == 0 { return [] }
+    qv2_add_dependents(program, mut blocked)
+    for pkg in program.pkgs {
+        if pkg.trust is .Std && blocked.contains(pkg.id) { return [] }
+    }
+    for key in targets {
+        if key == "." { return [] }
+        let hit = false
+        for file in program.files {
+            if !k2_file_hit(key, file.path) { continue }
+            if blocked.contains(blood.ingest.pkg_id_of_path(program.pkgs, file.path)) { return [] }
+            hit = true
+        }
+        if !hit { return [] }
+    }
+    // Keep every parseable file, even in a blocked package: its public declarations
+    // still participate in duplicate detection and can shadow prelude names.
+    [i for i in 0..program.files.len() if !broken.contains(program.files[i].path)]
+}
+
+priv enum CheckoutRetry { Disabled, Paths(Vec<str>) }
+
+priv struct CheckoutImport {
+    priv workers: u64
+    priv rule: blood.ingest.CommitRule
+    priv retry: CheckoutRetry
+    priv errors: blood.diag.ErrorLimit
+    priv format: blood.diag.RenderFormat
+}
+
+priv enum CheckoutProjection { Complete, Projected(str) }
+
+priv fn qv2_check_retry(disk: blood.drive_core.Disk, root: str, cmd: Command, policy: blood.drive.admit.AdmitPolicy) -> CheckoutRetry {
+    if policy.is_frozen() { return .Disabled }
+    let .Check { names } = cmd else { return .Disabled }
+    let targets: Vec<str> = []
+    for name in names {
+        let key = qv2_target_for_disk(disk, root, name)
+        if key.ends_with("/") { targets.push(key[0..key.len() - 1].clone()) }
+        else if blood.host.has_blood_source_ext(key) { targets.push(key) }
+        else { return .Disabled }
+    }
+    .Paths(move targets)
+}
+
+/// A rejected parse leaves the owner untouched. Retry once with the same captured bytes.
+/// Keep the original diagnostic until the test planner can prove the paths are local.
+priv fn qv2_import_checkout(
+    mut owner: blood.store_v2.Session, lib: QueryStd, mut program: blood.drive_core.PkgProgram,
+    mut capture: QueryCapture, mut decls: Vec<V2Decl>, mut sites: ImportSites, options: CheckoutImport,
+    mut prof: blood.drive_core.RunProfile,
+) -> (Vec<blood_core.EditOp>, CheckoutProjection) needs { std.sys.Fs } fails { ImportFault } {
+    try {
+        let edits = import_query_edits_profiled(mut owner, lib, capture.delta, options.rule, [], options.workers, program.names, mut decls, mut sites, mut prof, capture.test_paths)?
+        (move edits, .Complete)
+    } catch {
+        fault => {
+            let .Paths(targets) = options.retry else { fail fault }
+            let .Rejected(faults) = fault else { fail fault }
+            let indices = qv2_path_selection(program, targets.view_of(), faults)
+            if indices.len() == 0 || indices.len() == program.files.len() { fail fault }
+            let delta = blood.ingest.IngestDelta {
+                ops: [capture.delta.ops[i].clone() for i in indices], pkgs: capture.delta.pkgs.clone()
+            }
+            let test_paths = qv2_filter_test_paths(capture.test_paths, delta.ops.view_of())
+            let edits = try {
+                import_query_edits_profiled(mut owner, lib, delta, options.rule, [], options.workers, program.names, mut decls, mut sites, mut prof, test_paths)?
+            } catch {
+                retry => {
+                    if retry is .Rejected(_) { fail fault }
+                    fail retry
+                }
+            }
+            let text = qv2_import_text(fault, capture.delta, .Compact, options.errors, !(options.format is .Json))
+            program.files = [program.files[i].clone() for i in indices]
+            capture.delta = move delta
+            capture.test_paths = move test_paths
+            capture.digests = [capture.digests[i] for i in indices]
+            (move edits, .Projected(move text))
+        }
+    }
+}
+
+priv fn qv2_is_unbound_only(lf: blood.ingest.LocatedFault) -> bool {
+    if lf.diags.len() == 0 { return false }
+    for d in lf.diags {
+        if !(d.code is blood.Code.UnboundName) { return false }
+    }
+    true
+}
+
+priv fn qv2_push_load_fault(mut out: str, lf: blood.ingest.LocatedFault, delta: blood.ingest.IngestDelta, fmt: blood.diag.RenderFormat) {
+    out.push(blood.diag.render_fault_with_context(blood.drive_core.Fault.rejected(blood.drive_core.Stage.Load, lf.path, lf.diags), load_context(delta, lf.path), fmt))
+    out.push("\n")
+}
+
+priv fn qv2_load_fold_note(parse_files: u64, blocked: u64, errors: blood.diag.ErrorLimit) -> str {
+    let noun = if parse_files == 1 { "1 file failed to parse" } else { "$parse_files files failed to parse" }
+    let refs = if blocked == 1 { "1 unbound_name reference" } else { "$blocked unbound_name references" }
+    let fix = if parse_files == 1 { "the parse error" } else { "the parse errors" }
+    match errors {
+        blood.diag.ErrorLimit.Default => "root cause: $noun ($refs hidden; may be downstream); fix $fix first (pass --all-errors to show all)\n"
+        blood.diag.ErrorLimit.All => "root cause: $noun ($refs also reported; may be downstream); fix $fix first\n"
+    }
+}
+
+priv struct FoldedLoadFaults {
+    order: Vec<u64>
+    note: str = ""
+}
+
+/// Order `faults` for human rendering when whole-file parse errors fold downstream
+/// `unbound_name`-only cascades, returning indices into `faults` and any trailing
+/// root-cause summary line (empty when no folding applies).
+priv fn qv2_fold_load_faults(faults: Vec<blood.ingest.LocatedFault>, errors: blood.diag.ErrorLimit) -> FoldedLoadFaults {
+    let parse_files = Set.new<str>()
+    let parses: Vec<u64> = []
+    let others: Vec<u64> = []
+    let unbounds: Vec<u64> = []
+    let n = faults.len()
+    for i in 0u64..n {
+        let lf = faults[i]
+        if qv2_is_whole_file_parse(lf) {
+            let _ = parse_files.insert(lf.path.clone())
+            parses.push(i)
+        } else if qv2_is_unbound_only(lf) {
+            // Both render_fault_with_context and build_fault_frame render diags[0] only, so count one per fault.
+            unbounds.push(i)
+        } else {
+            others.push(i)
+        }
+    }
+    if parse_files.len() == 0u64 || unbounds.len() == 0u64 {
+        let order: Vec<u64> = []
+        for i in 0u64..n { order.push(i) }
+        return FoldedLoadFaults { order }
+    }
+    let blocked = unbounds.len()
+    let order = move parses
+    for i in others { order.push(i) }
+    if errors is blood.diag.ErrorLimit.All {
+        for i in unbounds { order.push(i) }
+    }
+    FoldedLoadFaults { order, note: qv2_load_fold_note(parse_files.len(), blocked, errors) }
+}
+
+/// The importer's refusal as text: parse faults keep their own file and span, a structural
+/// claim names the label it refuses, and a query fault names the layer that refused it.
+/// When `fold` is true, `fmt` is not `.Json`, and at least one file aborted whole-file parsing,
+/// `unbound_name`-only faults fold into a single root-cause line under `ErrorLimit.Default`
+/// (or print after root faults with the same trailing summary under `ErrorLimit.All`).
+priv fn qv2_import_text(f: ImportFault, delta: blood.ingest.IngestDelta, fmt: blood.diag.RenderFormat, errors: blood.diag.ErrorLimit = blood.diag.ErrorLimit.Default, fold: bool = true) -> str {
+    match f {
+        ImportFault.Rejected(faults) => {
+            let out = ""
+            if !fold || fmt is blood.diag.RenderFormat.Json {
+                for lf in faults { qv2_push_load_fault(mut out, lf, delta, fmt) }
+                return out
+            }
+            let folded = qv2_fold_load_faults(faults, errors)
+            for idx in folded.order { qv2_push_load_fault(mut out, faults[idx], delta, fmt) }
+            out.push(folded.note)
+            out
+        }
+        ImportFault.Duplicate(name) => {
+            let label = blood.declared_join(name.ns, name.label)
+            "error: '${name.pkg}:$label' is claimed twice or against the wrong branch\n"
+        }
+        ImportFault.Malformed(text) => "error: import: $text\n"
+        ImportFault.Query(fault) => "error: import: ${qv2_query_fault_text(fault)}\n"
+    }
+}

@@ -1,0 +1,660 @@
+/// Shared-glue hoisting: at shard close each typed `linkonce_odr` glue body that is not pinned
+/// inline is emitted once, `weak_odr`, into `glue_shard_0..15`, keeping its `declare` in the
+/// originating shard only when the remaining shard still references it. Soft-pinned bodies stay
+/// inline as `linkonce_odr` and, when transitively reached by a hoisted body, are also mirrored
+/// once as `weak_odr` into `glue_shard_0..15` (so one symbol can appear in both). Its writer stated
+/// the globals it names (`used_syms`) and the named types it spells by value (`used_types`), so
+/// `ParGlueSupport` is captured by key first; a single linear scan then drops unreferenced
+/// hoisted-glue declarations and unreferenced nominal/hoisted-glue typedefs from the shard.
+namespace blood.emit;
+
+/// Sixteen buckets, so the `-O1` glue a big build hoists splits into tiles small enough that no
+/// one of them trails a parallel libLLVM batch. A bucket is a `ShardKind.GlueShard { bucket: u8 }`.
+pub const EMIT_GLUE_SHARD_COUNT: u32 = 16
+
+/// One body a shard's `b2.shard.glue-index.v1` names: its symbol and the `b2.shard.glue-def.v2`
+/// key its packed `IrGlueDef` is stored under, so a helper every shard hoists is stored once.
+@derive(Eq, bind.Pack)
+pub struct ParGlueRef { sym: str, def: blood.Hash }
+
+/// The store key of one packed `IrGlueDef`.
+priv fn emit_glue_def_key(raw: [u8]) -> blood.Hash {
+    blood.digest("b2.shard.glue-def.v2", raw)
+}
+
+/// `defs`' index rows, in `defs`' (symbol-sorted) order.
+priv fn emit_glue_refs(defs: [compiler.IrGlueDef]) -> Vec<ParGlueRef> {
+    let refs: Vec<ParGlueRef> = Vec.with_capacity(defs.len())
+    let buf: Vec<u8> = []
+    for gd in defs {
+        buf.clear()
+        bind.Pack.pack(gd, mut buf.items)
+        refs.push(ParGlueRef { sym: gd.sym.clone(), def: emit_glue_def_key(buf.view_of()) })
+    }
+    refs
+}
+
+priv struct GluePool { priv defs: Map<str, compiler.IrGlueDef> = Map.new(), priv types: Map<str, str> = Map.new(), priv decls: Map<str, str> = Map.new(), priv attrs: Map<str, str> = Map.new() }
+
+priv fn emit_glue_empty_support() -> ParGlueSupport { ParGlueSupport { types: [], attrs: [], decls: [] } }
+
+/// Extraction policy shared by [[emit_glue_pin_plan]] and [[emit_extract_shard_glue_with]].
+@derive(Copy)
+priv enum GlueExtractMode {
+    /// Keep `alwaysinline` `qfnthunk_*` closure thunks (including external-callee thunks) and
+    /// `_drain` or `alwaysinline` bodies naming a shard-defined `AvailableExternally` callee inline
+    /// (mirroring any reached by hoisted glue into `glue_shard_*`); prune unreferenced typedefs and
+    /// reinsert `declare` rows still referenced by the surviving LLVM IR shard.
+    KeepInline,
+    /// Pin only unit-local references and skip pruning or `declare` reinsertion because no LLVM IR
+    /// shard survives (native dev lowering).
+    HoistAll,
+}
+
+/// Partition of one shard's glue bodies for [[emit_extract_shard_glue_with]]. `inline` stays in the
+/// shard as `linkonce_odr` (hard-pinned unit-local bodies, their transitive callers, and
+/// soft-pinned `KeepInline` bodies). `mirror` is the subset of soft-pinned `inline` bodies
+/// transitively reached by a hoisted body; each is also cloned into `glue_shard_*` as `weak_odr` so
+/// hoisted callers never depend on a shard-local `linkonce_odr` copy, without pinning those callers
+/// inline.
+priv struct GluePinPlan {
+    priv inline: Set<str> = Set.new()
+    priv mirror: Set<str> = Set.new()
+}
+
+/// Per-body disposition computed by [[emit_glue_pin_plan]].
+@derive(Copy, Eq)
+priv enum GluePinPlan.Kind { Hoist, Soft, Mirror, Hard }
+
+/// Whether `s` hard-pins a glue body to its function shard: a unit-private symbol
+/// (`@.u_<scope>_...`), an internal function, or a text or storage row the shard defines rather
+/// than declares.
+priv fn emit_glue_sym_local(assembly: compiler.ShardAssembly, s: str) -> bool {
+    if s.starts_with("@.u_") || s.starts_with("@\".u_") { return true }
+    if assembly.fns.get_view_str(s) is .Some(f) && f.linkage is .Internal { return true }
+    assembly.rows.contains_str(s) && !assembly.declares.contains_str(s)
+}
+
+/// Whether a non-hard-pinned body stays inline under [[GlueExtractMode.KeepInline]]: every
+/// `alwaysinline` `qfnthunk_*` closure thunk (even when its callee lives in another shard, so
+/// callers left in the function shard keep an inline copy for ThinLTO import and avoid a thunk hop
+/// without LTO; hoisted glue callers get a mirrored copy), or a `_drain` or `alwaysinline` body
+/// naming a shard-defined `AvailableExternally` callee.
+priv fn emit_glue_is_soft_inline(assembly: compiler.ShardAssembly, d: compiler.IrGlueDef) -> bool {
+    let is_always_inline = d.attrs.starts_with("alwaysinline")
+    if is_always_inline && d.sym.starts_with("qfnthunk_") { return true }
+    if !is_always_inline && !d.sym.ends_with("_drain") { return false }
+    for s in d.used_syms {
+        if assembly.fns.get_view_str(s) is .Some(f) && f.linkage is .AvailableExternally {
+            return true
+        }
+    }
+    false
+}
+
+/// Partition `assembly.glue` into hoisted, inline, and mirrored bodies in `O(G + E)`. Hard pins
+/// (unit-local references) close backward over callers so no hoisted or mirrored body ever names a
+/// shard-private symbol; soft pins ([[GlueExtractMode.KeepInline]] only) do not close backward, so
+/// an `alwaysinline` leaf referencing an `AvailableExternally` runtime helper cannot trap its
+/// `noinline` callers in the function shard. Instead, soft-pinned bodies reachable forward from any
+/// hoisted body enter `mirror` and are also emitted `weak_odr` into `glue_shard_*`.
+priv fn emit_glue_pin_plan(assembly: compiler.ShardAssembly, mode: GlueExtractMode) -> GluePinPlan {
+    let g = assembly.glue.len()
+    if g == 0 { return GluePinPlan {} }
+    let keep_inline = mode is .KeepInline
+    let vals = assembly.glue.values_view()
+    let kind = Vec.filled<GluePinPlan.Kind>(g, .Hoist)
+    let hard_work: Vec<u64> = []
+    let soft_count: u64 = 0
+    for i in 0..g {
+        let hard = for s in vals[i].used_syms {
+            if emit_glue_sym_local(assembly, s) { break true }
+        } else { false }
+        if hard {
+            kind[i] = .Hard
+            hard_work.push(i)
+        } else if keep_inline && emit_glue_is_soft_inline(assembly, vals[i]) {
+            kind[i] = .Soft
+            soft_count += 1
+        }
+    }
+    if hard_work.len() == 0 && soft_count == 0 { return GluePinPlan {} }
+    let keys = assembly.glue.keys_view()
+    if hard_work.len() + soft_count == g {
+        let all = Set.with_capacity<str>(g)
+        for key in keys { let _ = all.insert_str_view(key) }
+        return GluePinPlan { inline: all }
+    }
+    if hard_work.len() > 0 {
+        let rev = [Vec.new<u64>() for _ in 0..g]
+        for i in 0..g {
+            if kind[i] is .Hard { continue }
+            for s in vals[i].used_syms {
+                if assembly.glue.index_of_str_opt(s) is .Some(j) && j != i {
+                    rev[j].push(i)
+                }
+            }
+        }
+        let head: u64 = 0
+        while head < hard_work.len() {
+            let j = hard_work[head]
+            head += 1
+            for caller in rev[j] {
+                if !(kind[caller] is .Hard) {
+                    if kind[caller] is .Soft { soft_count -= 1 }
+                    kind[caller] = .Hard
+                    hard_work.push(caller)
+                }
+            }
+        }
+    }
+    let inline_count = hard_work.len() + soft_count
+    let mirror_count: u64 = 0
+    if soft_count > 0 && inline_count < g {
+        let work = Vec.with_capacity<u64>(g - inline_count)
+        for i in 0..g {
+            if kind[i] is .Hoist { work.push(i) }
+        }
+        let head: u64 = 0
+        while head < work.len() {
+            let j = work[head]
+            head += 1
+            for s in vals[j].used_syms {
+                if assembly.glue.index_of_str_opt(s) is .Some(k) && kind[k] is .Soft {
+                    kind[k] = .Mirror
+                    mirror_count += 1
+                    work.push(k)
+                }
+            }
+        }
+    }
+    let inline = Set.with_capacity<str>(inline_count)
+    let mirror = Set.with_capacity<str>(mirror_count)
+    for i in 0..g {
+        match kind[i] {
+            .Hoist => ()
+            .Hard | .Soft => { let _ = inline.insert_str_view(keys[i]) }
+            .Mirror => {
+                let _ = inline.insert_str_view(keys[i])
+                let _ = mirror.insert_str_view(keys[i])
+            }
+        }
+    }
+    GluePinPlan { inline, mirror }
+}
+
+/// `keys`' records in `rows`, in key order; a key `rows` lacks (a type no body here spells) is skipped.
+priv fn emit_glue_named(rows: Map<str, str>, keys: Set<str>) -> Vec<ParNamedRow> {
+    if keys.len() == 0u64 { return [] }
+    let sorted = compiler.sorted_text(keys.items_view())
+    let out: Vec<ParNamedRow> = Vec.with_capacity(sorted.len())
+    for k in move sorted {
+        if rows.get_cloned(k) is Option.Some { value: row } {
+            out.push(ParNamedRow { key: k, row })
+        }
+    }
+    out
+}
+
+/// Whether `k` is a nominal typedef key (`%S_*`, `%E_*`, or `%EV_*`).
+@inline
+priv fn emit_glue_is_nominal_ty(k: str) -> bool {
+    let n = k.len
+    if n < 4u64 || k.byte(0u64) != 37u8 { return false }
+    let b1 = k.byte(1u64)
+    let b2 = k.byte(2u64)
+    if (b1 == 83u8 || b1 == 69u8) && b2 == 95u8 { return true }
+    n >= 5u64 && b1 == 69u8 && b2 == 86u8 && k.byte(3u64) == 95u8
+}
+
+@inline
+priv fn emit_glue_mask_has(m0: u64, m1: u64, hi: bool, b: u8) -> bool {
+    if b < 64u8 { (m0 & (1u64 << b.to_u64())) != 0u64 }
+    else if b < 128u8 { (m1 & (1u64 << (b.to_u64() - 64u64))) != 0u64 }
+    else { hi }
+}
+
+@inline
+priv fn emit_glue_bare_end(bytes: [u8], at: u64, n: u64) -> u64 {
+    let i: u64 = at + 1u64
+    while i < n && compiler.shard_ident(bytes[i]) { i += 1u64 }
+    i
+}
+
+/// End of a quoted LLVM identifier starting at `at` (`@"` or `%"`), or `at + 1` if it does not
+/// close before the end of the line. Callers advance by 1 after probing so a sigil before the
+/// closing quote of a string literal (such as `c"a@"`) can never skip past following references.
+priv fn emit_glue_quoted_end(bytes: [u8], at: u64, n: u64) -> u64 {
+    let i: u64 = at + 2u64
+    while i < n {
+        let b = bytes[i]
+        if b == 10u8 { return at + 1u64 }
+        if b == 92u8 { i += 2u64 }
+        else if b == 34u8 { return i + 1u64 }
+        else { i += 1u64 }
+    }
+    at + 1u64
+}
+
+priv struct GluePruneState {
+    priv cand_syms: Map<str, u64>
+    priv cand_types: Map<str, u64>
+    priv keep_sym: Vec<bool>
+    priv keep_type: Vec<bool>
+    priv rem_syms: u64
+    priv rem_types: u64
+    priv sym_work: Vec<u64> = []
+    priv type_work: Vec<u64> = []
+    priv sym_m0: u64
+    priv sym_m1: u64
+    priv sym_hi: bool
+    priv all_nominal: bool
+    priv has_quoted_type: bool
+}
+
+priv fn emit_glue_mark_sym(mut st: GluePruneState, s: str) {
+    if st.rem_syms == 0u64 { return }
+    if st.cand_syms.lookup_str(s) is Option.Some(si) && !st.keep_sym[si] {
+        st.keep_sym[si] = true
+        st.rem_syms -= 1u64
+        st.sym_work.push(si)
+    }
+}
+
+priv fn emit_glue_mark_type(mut st: GluePruneState, t: str) {
+    if st.rem_types == 0u64 { return }
+    if st.cand_types.lookup_str(t) is Option.Some(ti) && !st.keep_type[ti] {
+        st.keep_type[ti] = true
+        st.rem_types -= 1u64
+        st.type_work.push(ti)
+    }
+}
+
+/// Conservatively scan `text[from..]` for `%` typedef and (when `scan_syms` holds) `@` hoisted
+/// glue tokens using SIMD byte search and zero-allocation `lookup_bytes` probes. False positives
+/// (e.g. a token inside a string literal) retain the row; every real token outside quotes is seen.
+priv fn emit_glue_scan_from(mut st: GluePruneState, text: str, from: u64, scan_syms: bool) {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let pos = from
+    while pos < n {
+        let want_t = st.rem_types > 0u64
+        let want_s = scan_syms && st.rem_syms > 0u64
+        if !want_t && !want_s { return }
+        let hit = if want_t && want_s {
+            std.bytes.find_byte2(bytes, pos, n, 37u8, 64u8)
+        } else if want_t {
+            std.bytes.find_byte(bytes, pos, n, 37u8)
+        } else {
+            std.bytes.find_byte(bytes, pos, n, 64u8)
+        }
+        if hit + 1u64 >= n { return }
+        let b = bytes[hit]
+        let b1 = bytes[hit + 1u64]
+        if b == 64u8 {
+            if !emit_glue_mask_has(st.sym_m0, st.sym_m1, st.sym_hi, b1) {
+                pos = hit + 1u64
+                continue
+            }
+            let quoted = b1 == 34u8
+            let end = if quoted { emit_glue_quoted_end(bytes, hit, n) } else { emit_glue_bare_end(bytes, hit, n) }
+            if end > hit + 1u64 && st.cand_syms.lookup_bytes(bytes[hit..end]) is Option.Some(si) && !st.keep_sym[si] {
+                st.keep_sym[si] = true
+                st.rem_syms -= 1u64
+                st.sym_work.push(si)
+            }
+            pos = if quoted { hit + 1u64 } else { end }
+        } else if st.all_nominal {
+            if hit + 3u64 >= n { pos = hit + 1u64; continue }
+            let b2 = bytes[hit + 2u64]
+            let is_nom = ((b1 == 83u8 || b1 == 69u8) && b2 == 95u8)
+                || (b1 == 69u8 && b2 == 86u8 && hit + 4u64 < n && bytes[hit + 3u64] == 95u8)
+            if !is_nom { pos = hit + 1u64; continue }
+            let end = emit_glue_bare_end(bytes, hit, n)
+            if st.cand_types.lookup_bytes(bytes[hit..end]) is Option.Some(ti) && !st.keep_type[ti] {
+                st.keep_type[ti] = true
+                st.rem_types -= 1u64
+                st.type_work.push(ti)
+            }
+            pos = end
+        } else {
+            let quoted = b1 == 34u8
+            let end = if quoted {
+                if st.has_quoted_type { emit_glue_quoted_end(bytes, hit, n) } else { hit + 1u64 }
+            } else {
+                emit_glue_bare_end(bytes, hit, n)
+            }
+            if end > hit + 1u64 && st.cand_types.lookup_bytes(bytes[hit..end]) is Option.Some(ti) && !st.keep_type[ti] {
+                st.keep_type[ti] = true
+                st.rem_types -= 1u64
+                st.type_work.push(ti)
+            }
+            pos = if quoted { hit + 1u64 } else { end }
+        }
+    }
+}
+
+@inline
+priv fn emit_glue_scan_text(mut st: GluePruneState, text: str, scan_syms: bool) {
+    if text.len > 0u64 { emit_glue_scan_from(mut st, text, 0u64, scan_syms) }
+}
+
+/// Computes the unreferenced nominal/hoisted-glue typedef keys to drop from `assembly.rows` and
+/// the referenced hoisted-glue `(key, defs_index)` pairs that still need `declare` rows after
+/// hoisting `defs` out of `assembly`. Closes over inline glue, `used_syms`, non-candidate rows
+/// (kept declares, globals, text defines, metadata, non-nominal typedefs), `assembly.fns`, the
+/// signatures of kept hoisted-glue declarations, and transitive typedef dependencies.
+priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compiler.IrGlueDef>, move hoisted_idx: Map<str, u64>, hoisted_types: Set<str>) -> (Vec<str>, Vec<(str, u64)>) {
+    let n_defs = defs.len()
+    let candidate_count = hoisted_idx.len()
+    let sym_m0: u64 = 0u64
+    let sym_m1: u64 = 0u64
+    let sym_hi: bool = false
+    for hk in hoisted_idx.keys_view() {
+        if hk.len > 1u64 {
+            let b1 = hk.byte(1u64)
+            if b1 < 64u8 { sym_m0 = sym_m0 | (1u64 << b1.to_u64()) }
+            else if b1 < 128u8 { sym_m1 = sym_m1 | (1u64 << (b1.to_u64() - 64u64)) }
+            else { sym_hi = true }
+        }
+    }
+    let rkeys = assembly.rows.keys_view()
+    let rvals = assembly.rows.values_view()
+    let nr = rkeys.len
+    let cand_types = Map.with_capacity<str, u64>(hoisted_types.len())
+    let type_ridxs: Vec<u64> = Vec.with_capacity(hoisted_types.len())
+    let is_cand_row: Vec<bool> = Vec.filled(nr, false)
+    let all_nominal = true
+    let has_quoted_type = false
+    for ri in 0..nr {
+        let k = rkeys[ri]
+        if k.len <= 1u64 || k.byte(0u64) != 37u8 { continue }
+        if assembly.declares.contains_str(k) || assembly.definitions.contains_str(k) { continue }
+        let nom = emit_glue_is_nominal_ty(k)
+        if !nom && !hoisted_types.contains_str(k) { continue }
+        let ti = type_ridxs.len()
+        type_ridxs.push(ri)
+        cand_types.insert_str_view(k, ti)
+        is_cand_row[ri] = true
+        if !nom { all_nominal = false }
+        if k.byte(1u64) == 34u8 { has_quoted_type = true }
+    }
+    let n_types = type_ridxs.len()
+    let st = GluePruneState {
+        cand_syms: move hoisted_idx,
+        cand_types: move cand_types,
+        keep_sym: Vec.filled(n_defs, false),
+        keep_type: Vec.filled(n_types, false),
+        rem_syms: candidate_count,
+        rem_types: n_types,
+        sym_m0, sym_m1, sym_hi, all_nominal, has_quoted_type,
+    }
+    let gvals = assembly.glue.values_view()
+    for gi in 0..gvals.len {
+        if st.rem_types == 0u64 && st.rem_syms == 0u64 { break }
+        let g = gvals[gi]
+        for s in g.used_syms { emit_glue_mark_sym(mut st, s) }
+        for t in g.used_types { emit_glue_mark_type(mut st, t) }
+        emit_glue_scan_text(mut st, g.ret, false)
+        for p in g.params { emit_glue_scan_text(mut st, p.ty, false) }
+        emit_glue_scan_text(mut st, g.attrs, true)
+        emit_glue_scan_text(mut st, g.body, true)
+    }
+    for s in assembly.used_syms {
+        if st.rem_syms == 0u64 { break }
+        emit_glue_mark_sym(mut st, s)
+    }
+    for s in assembly.compiler_used_syms {
+        if st.rem_syms == 0u64 { break }
+        emit_glue_mark_sym(mut st, s)
+    }
+    for ri in 0..nr {
+        if st.rem_types == 0u64 && st.rem_syms == 0u64 { break }
+        if is_cand_row[ri] { continue }
+        let scan_syms = !assembly.declares.contains_str(rkeys[ri])
+        emit_glue_scan_text(mut st, rvals[ri], scan_syms)
+    }
+    let fvals = assembly.fns.values_view()
+    for fi in 0..fvals.len {
+        if st.rem_types == 0u64 && st.rem_syms == 0u64 { break }
+        let f = fvals[fi]
+        emit_glue_scan_text(mut st, f.ret, false)
+        emit_glue_scan_text(mut st, f.params, false)
+        emit_glue_scan_text(mut st, f.attrs, true)
+        for a in f.allocas { emit_glue_scan_text(mut st, a.ty, false) }
+        emit_glue_scan_text(mut st, f.body, true)
+    }
+    let sh: u64 = 0u64
+    while sh < st.sym_work.len() && (st.rem_types > 0u64 || st.rem_syms > 0u64) {
+        let d = defs[st.sym_work[sh]]
+        sh += 1u64
+        emit_glue_scan_text(mut st, d.ret, false)
+        for p in d.params { emit_glue_scan_text(mut st, p.ty, false) }
+        emit_glue_scan_text(mut st, d.attrs, true)
+    }
+    let th: u64 = 0u64
+    while th < st.type_work.len() && st.rem_types > 0u64 {
+        let ti = st.type_work[th]
+        th += 1u64
+        let row = rvals[type_ridxs[ti]]
+        let eq = std.text.find_byte_in(row, 0u64, row.len, 61u8)
+        if eq + 1u64 < row.len {
+            emit_glue_scan_from(mut st, row, eq + 1u64, false)
+        }
+    }
+    let drop_types: Vec<str> = Vec.with_capacity(st.rem_types)
+    if st.rem_types > 0u64 {
+        for ti in 0..n_types {
+            if !st.keep_type[ti] { drop_types.push(rkeys[type_ridxs[ti]].clone()) }
+        }
+    }
+    let out_keys = st.cand_syms.keys_view()
+    let out_vals = st.cand_syms.values_view()
+    let keep_syms: Vec<(str, u64)> = Vec.with_capacity(candidate_count - st.rem_syms)
+    if st.rem_syms < candidate_count {
+        for hi in 0..out_keys.len {
+            let di = out_vals[hi]
+            if st.keep_sym[di] { keep_syms.push((out_keys[hi].clone(), di)) }
+        }
+    }
+    (drop_types, keep_syms)
+}
+
+/// Hoist every glue body `assembly` holds that is not pinned inline, dropping its comdat
+/// record and leaving its `declare` only when the remaining shard still references it; unreferenced
+/// nominal and hoisted-glue typedefs are pruned from `assembly` after `ParGlueSupport` is captured.
+/// `glue_shard_*` holds `weak_odr` copies of hoisted bodies and reachable soft-pinned mirrors,
+/// whatever their inline attribute (`alwaysinline`, `inlinehint` or `noinline`); hard-pinned
+/// bodies and unreached soft-pinned bodies remain exclusively inline. Soft-pinned glue
+/// (`alwaysinline` `qfnthunk_*` closure thunks, and `_drain` or `alwaysinline` glue naming a
+/// shard-defined `AvailableExternally` callee) stays inline in `assembly` as `linkonce_odr` and is
+/// also cloned into the returned `defs` (without inserting a duplicate `declare` into `assembly`)
+/// when transitively reached by a hoisted body. Defs come back sorted by symbol, with the
+/// declarations, typedefs and attribute groups they reach.
+priv fn emit_extract_shard_glue(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
+    emit_extract_shard_glue_with(mut assembly, .KeepInline)
+}
+
+/// Like [[emit_extract_shard_glue]], but uses [[GlueExtractMode.HoistAll]] (also hoisting
+/// `alwaysinline` `qfnthunk_*` closure thunks and `_drain` or `alwaysinline` bodies pinned only by
+/// shard-defined `AvailableExternally` callees) and skips pruning `assembly` or reinserting removed
+/// `declare` rows (used when no LLVM IR shard survives, as in native dev lowering).
+priv fn emit_extract_shard_glue_all(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
+    emit_extract_shard_glue_with(mut assembly, .HoistAll)
+}
+
+priv fn emit_extract_shard_glue_with(mut assembly: compiler.ShardAssembly, mode: GlueExtractMode) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
+    if assembly.glue.len() == 0u64 { return ([], emit_glue_empty_support()) }
+    let plan = emit_glue_pin_plan(assembly, mode)
+    if plan.inline.len() >= assembly.glue.len() { return ([], emit_glue_empty_support()) }
+    let removed_count = assembly.glue.len() - plan.inline.len()
+    let defs: Vec<compiler.IrGlueDef> = Vec.with_capacity(removed_count + plan.mirror.len())
+    let hoisted_idx = Map.with_capacity<str, u64>(removed_count)
+    let syms = Set.new<str>(); let types = Set.new<str>()
+    let sorted_keys = compiler.sorted_text(assembly.glue.keys_view())
+    for key in move sorted_keys {
+        let d = if plan.inline.contains(key) {
+            if !plan.mirror.contains(key) { continue }
+            let .Some(copy) = assembly.glue.get_cloned(key) else { continue }
+            copy
+        } else {
+            let .Some(removed) = assembly.glue.remove(key) else { continue }
+            let _ = assembly.rows.remove(compiler.ir_glue_comdat_key(removed))
+            let _ = assembly.definitions.remove(key)
+            hoisted_idx.insert(move key, defs.len())
+            removed
+        }
+        for s in d.used_syms { let _ = syms.insert_str_view(s) }
+        for t in d.used_types { let _ = types.insert_str_view(t) }
+        defs.push(move d)
+    }
+    if defs.len() == 0u64 { return ([], emit_glue_empty_support()) }
+    let decls = Map.with_capacity<str, str>(syms.len())
+    for s in syms.items_view() {
+        if compiler.shard_fn_decl(assembly, s) is Option.Some(d) { decls.insert_str_view(s, move d) }
+        else if hoisted_idx.lookup_str(s) is Option.Some(di) { decls.insert_str_view(s, compiler.ir_glue_decl(defs[di])) }
+        else if assembly.declares.contains(s) && assembly.rows.get_cloned(s) is Option.Some(row) { decls.insert_str_view(s, move row) }
+    }
+    let attr_keys = Set.with_capacity<str>(4u64); attr_keys.insert("attributes #0"); attr_keys.insert("attributes #1"); attr_keys.insert("!0"); attr_keys.insert("!1")
+    let support = ParGlueSupport { types: emit_glue_named(assembly.rows, types), attrs: emit_glue_named(assembly.rows, attr_keys), decls: emit_glue_named(decls, syms) }
+    if mode is .HoistAll { return (defs, support) }
+    let (drop_types, keep_syms) = emit_glue_plan_prune(assembly, defs, move hoisted_idx, types)
+    for k in move drop_types { let _ = assembly.rows.remove(k) }
+    for entry in move keep_syms {
+        let (sym_key, di): (str, u64) = move entry
+        let row = decls.get_cloned(sym_key) ?? compiler.ir_glue_decl(defs[di])
+        assembly.rows.insert_str_view(sym_key, move row)
+        let _ = assembly.declares.insert_str_view(sym_key)
+        assembly.decl_kinds.insert(move sym_key, compiler.DeclKind.RuntimeFn)
+    }
+    (defs, support)
+}
+
+/// One glue bucket's support rows: the declarations and named types its own bodies name, never
+/// rows only another bucket uses. Emitted glue shards select through [[emit_glue_bucket_support]];
+/// [[emit_receipt_glue_bucket_key]] collects the matching `want_syms`/`want_types` sets directly
+/// and hashes them via [[emit_receipt_glue_support_digest_names]].
+priv struct GlueBucketSupport { priv types: Map<str, str>, priv decls: Map<str, str> }
+
+priv fn emit_glue_bucket_support(defs: Vec<compiler.IrGlueDef>, sup_types: Map<str, str>, sup_decls: Map<str, str>) -> GlueBucketSupport {
+    let want_syms = Set.new<str>()
+    let want_types = Set.new<str>()
+    for d in defs {
+        for s in d.used_syms { want_syms.insert_str_view(s); () }
+        for t in d.used_types { want_types.insert_str_view(t); () }
+    }
+    let types = Map.with_capacity<str, str>(want_types.len())
+    for t in want_types.items_view() {
+        if sup_types.get_cloned(t) is Option.Some(row) { types.insert_str_view(t, move row) }
+    }
+    let decls = Map.with_capacity<str, str>(want_syms.len())
+    for s in want_syms.items_view() {
+        if sup_decls.get_cloned(s) is Option.Some(row) { decls.insert_str_view(s, move row) }
+    }
+    GlueBucketSupport { types, decls }
+}
+
+/// Assemble one `glue_shard_<gb>` IR unit from its unique bodies, each now `weak_odr`, and the
+/// declarations, typedefs and attribute groups those bodies name, from the pooled support records.
+priv fn emit_assemble_one_glue_shard(gb: u32, defs: Vec<compiler.IrGlueDef>, sup_types: Map<str, str>, sup_decls: Map<str, str>, sup_attrs: Map<str, str>, target: str, emitter: compiler.UnitEmitterId) -> EmittedUnit fails { EmitFault } {
+    let sname = "glue_shard_$gb"
+    let assembly = compiler.ShardAssembly {}
+    let support = emit_glue_bucket_support(defs, sup_types, sup_decls)
+    let ir = try {
+        for d in defs {
+            let w = d.clone()
+            w.linkage = compiler.IrGlueLinkage.WeakOdr
+            compiler.shard_add_row(mut assembly, compiler.glue_def_row(w))?
+        }
+        let decl_keys = compiler.sorted_text(support.decls.keys_view())
+        for k in move decl_keys {
+            if support.decls.remove(k) is Option.Some(row) {
+                compiler.shard_add_row(mut assembly, compiler.decl_row(k, move row))?
+            }
+        }
+        let type_keys = compiler.sorted_text(support.types.keys_view())
+        for k in move type_keys {
+            if support.types.remove(k) is Option.Some(row) {
+                compiler.shard_add_row(mut assembly, compiler.named_row(k, move row))?
+            }
+        }
+        let attr_keys = compiler.sorted_text(sup_attrs.keys_view())
+        for ak in move attr_keys {
+            if sup_attrs.get_cloned(ak) is Option.Some(row) {
+                compiler.shard_add_row(mut assembly, compiler.named_row(ak, move row))?
+            }
+        }
+        compiler.shard_finish(assembly, compiler.ShardConfig { target: target.clone() })?
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+    }
+    let bytes_hex = emit_bytes_hex(ir)
+    let key = compiler.unit_blob_key("b2.unit-glue-shard.v2", emitter, bytes_hex)
+    EmittedUnit { name: sname, ir, key, bytes_hex, shared: [] }
+}
+
+/// One row per name: two shards that hoist different text under one key fail instead of the pool
+/// keeping whichever shard the wave happened to record first, which would hand the linker an
+/// `attributes #0` group that no longer matches the row the other shard compiled against.
+priv fn emit_record_named_row(mut held: Map<str, str>, r: ParNamedRow, what: str) fails { EmitFault } {
+    match held.get_view(r.key) {
+        Option.Some(have) => if have != r.row { fail EmitFault.BodyGap { item: r.key.clone(), reason: "two shards hoist one ${what} with different rows" } }
+        Option.None => { held.insert(r.key.clone(), r.row.clone()) }
+    }
+}
+
+/// One body per symbol: two different bodies under one symbol fail instead of losing one.
+priv fn emit_record_glue_pool(mut pool: GluePool, defs: Vec<compiler.IrGlueDef>, sup: ParGlueSupport) fails { EmitFault } {
+    emit_record_glue_pool_view(mut pool, defs.view_of(), sup)?
+}
+
+/// Borrowed-slice form of [[emit_record_glue_pool]] for callers reading a map view.
+priv fn emit_record_glue_pool_view(mut pool: GluePool, defs: [compiler.IrGlueDef], sup: ParGlueSupport) fails { EmitFault } {
+    for gd in defs { emit_pool_glue_def(mut pool, gd)? }
+    emit_record_glue_support(mut pool, sup)?
+}
+
+priv fn emit_pool_glue_def(mut pool: GluePool, gd: compiler.IrGlueDef) fails { EmitFault } {
+    if pool.defs.get_view(gd.sym) is Option.Some(held) {
+        if !compiler.ir_glue_same_text(held, gd) { fail EmitFault.BodyGap { item: gd.sym.clone(), reason: "two shards hoist one symbol with different bodies" } }
+        return
+    }
+    pool.defs.insert(gd.sym.clone(), gd.clone())
+}
+
+/// Like [[emit_pool_glue_def]], moving an owned `gd` straight into `pool.defs` on first insert.
+priv fn emit_pool_glue_def_owned(mut pool: GluePool, move gd: compiler.IrGlueDef) fails { EmitFault } {
+    if pool.defs.get_view(gd.sym) is Option.Some(held) {
+        if !compiler.ir_glue_same_text(held, gd) { fail EmitFault.BodyGap { item: gd.sym.clone(), reason: "two shards hoist one symbol with different bodies" } }
+        return
+    }
+    let sym = gd.sym.clone()
+    pool.defs.insert(move sym, move gd)
+}
+
+priv fn emit_record_glue_support(mut pool: GluePool, sup: ParGlueSupport) fails { EmitFault } {
+    for tr in sup.types { emit_record_named_row(mut pool.types, tr, "type")? }
+    for dr in sup.decls { emit_record_named_row(mut pool.decls, dr, "decl")? }
+    for ar in sup.attrs { emit_record_named_row(mut pool.attrs, ar, "attr")? }
+}
+
+/// `emit_record_glue_pool` for a shard this build just made, whose `refs` key its `defs` one for
+/// one (`emit_glue_refs`: same symbols, same order, each `def` the hash of the packed body).
+/// `keys` keeps the key each symbol was first pooled under, beside the body it keys. A later shard
+/// naming the symbol under that same key carries the same packed body, so it is neither copied nor
+/// rendered to text to compare; only one under a different key is compared by text, so bodies that
+/// render alike still pool exactly as `emit_record_glue_pool` pools them.
+priv fn emit_record_glue_pool_keyed(mut pool: GluePool, mut keys: Map<str, blood.Hash>, defs: Vec<compiler.IrGlueDef>, refs: Vec<ParGlueRef>, sup: ParGlueSupport) fails { EmitFault } {
+    if refs.len() != defs.len() { fail EmitFault.BodyGap { item: "glue", reason: "a shard's glue refs do not match its bodies" } }
+    for i in 0..defs.len() {
+        let gd = defs[i]
+        if refs[i].sym != gd.sym { fail EmitFault.BodyGap { item: gd.sym.clone(), reason: "a shard's glue refs do not match its bodies" } }
+        if keys.get_cloned(gd.sym) is Option.Some(prev) {
+            if prev.eq(refs[i].def) { continue }
+        } else {
+            keys.insert(gd.sym.clone(), refs[i].def)
+        }
+        emit_pool_glue_def(mut pool, gd)?
+    }
+    emit_record_glue_support(mut pool, sup)?
+}

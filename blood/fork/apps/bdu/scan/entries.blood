@@ -1,0 +1,605 @@
+/// Cache-dir/kernfs checks, `DerefSeen`, `WorkerScratch`, `WalkSink`, and chunk decoding.
+namespace bdu
+
+/// Returns `true` when `CACHEDIR.TAG`'s lstat describes a local regular file (skipping macOS
+/// `SF_DATALESS` cloud placeholders so `--exclude-caches` never triggers iCloud downloads).
+pub fn cachedir_tag_stat_ok(mode: u16, flags: u32, target_os: u8) -> bool {
+    if !(mode_to_kind(mode) is EntryKind.File) { return false }
+    if target_os == 1u8 && (flags & DARWIN_SF_DATALESS) != 0u32 { return false }
+    true
+}
+
+pub fn verify_cachedir_tag(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = dir.fstatat_bytes("CACHEDIR.TAG", STAT_FLAGS)?
+        let fl: u32 = if std.os.target_os() == 1u8 { std.sys.stat_flags(st) } else { 0u32 }
+        if !cachedir_tag_stat_ok(std.sys.stat_mode(st), fl, std.os.target_os()) { return false }
+        let fd: std.os.Fd = dir.open_at_bytes("CACHEDIR.TAG", std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+        defer std.os.close_quiet(move fd)
+        let sig: std.bytes.Bytes = std.bytes.Bytes.zeroed(43u64)
+        let got: u64 = 0u64
+        while got < 43u64 {
+            let n: u64 = { let s: [u8] = sig.slice_mut(got, 43u64); fd.pread(mut s, got)? }
+            if n == 0u64 { return false }
+            got += n
+        }
+        for k in 0..43u64 { if sig.byte(k) != CACHEDIR_SIG.byte(k) { return false } }
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// `--exclude-caches`: whether the directory entry `buf[off..off+len]` under `dir` carries a
+/// `CACHEDIR.TAG` signature, decided in the parent so the cache directory and its tag are
+/// excluded from totals and listing before either is counted or descended into.
+priv fn child_is_cache_dir(dir: std.os.DirFd, buf: std.bytes.Bytes, off: u64, len: u64) -> bool needs { std.os.Libc } {
+    let sub: std.os.DirFd = try { dir.open_dir_at_nofollow_in(buf, off, len)? } catch { std.os.Errno { .. } => return false }
+    let is_c: bool = verify_cachedir_tag(sub)
+    std.os.DirFd.close_quiet(move sub)
+    is_c
+}
+
+priv fn check_child_kernfs(dir: std.os.DirFd, job: walk.DirJob, buf: std.bytes.Bytes, off: u64, len: u64, cur_dev: u64, child_dev: u64, kern_dev: Option<u64>) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return false }
+    if is_dev_child_of_root(job, buf.view_range(off, off + len)) { return true }
+    if kern_dev == .Some(child_dev) { return true }
+    if child_dev == cur_dev || std.os.target_os() != 0u8 { return false }
+    let sub: std.os.DirFd = try { dir.open_dir_at_nofollow_in(buf, off, len)? } catch { std.os.Errno { .. } => return false }
+    let is_k: bool = sub.is_linux_kernfs()
+    std.os.DirFd.close_quiet(move sub)
+    is_k
+}
+
+@derive(Copy)
+pub struct DiscoveredSubdir {
+    entry_ord: u32, sink_idx: u64, dev: u64, ino: u64 = 0u64, pre_own_dsize: u64,
+    need_own_stat: bool, name_off: u32, name_len: u16, follow_self: bool = false,
+}
+
+/// Open-addressed `(dev, ino)` set of directories already visited under `-L`. `len` is the
+/// number of inserted keys; growth is driven by the load factor against the table capacity
+/// (`used.len()`), never by the capacity against itself.
+pub struct DerefSeen { devs: Vec<u64>, inos: Vec<u64>, used: Vec<bool>, len: u64 }
+pub fn DerefSeen.new() -> DerefSeen { DerefSeen { devs: [], inos: [], used: [], len: 0u64 } }
+priv fn deref_seen_grow(mut s: DerefSeen) {
+    let new_cap: u64 = if s.used.len() == 0u64 { 64u64 } else { s.used.len() * 2u64 }
+    let nd: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let ni: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let nu: Vec<bool> = Vec.filled<bool>(new_cap, false)
+    if s.used.len() > 0u64 {
+        let mask: u64 = new_cap - 1u64
+        for k in 0..s.used.len() {
+            if !s.used[k] { continue }
+            let p: u64 = mix_dev_ino(s.devs[k], s.inos[k]) & mask
+            while nu[p] { p = (p + 1u64) & mask }
+            nu[p] = true; nd[p] = s.devs[k]; ni[p] = s.inos[k]
+        }
+    }
+    s.devs = nd; s.inos = ni; s.used = nu
+}
+/// Inserts `(dev, ino)`; returns `true` when it was already present.
+pub fn DerefSeen.take(mut s: DerefSeen, dev: u64, ino: u64) -> bool {
+    // Load factor: inserted keys against table capacity. Comparing capacity with itself was
+    // always true and doubled the table on every insert (~17 GiB after 25 directories).
+    if s.used.len() == 0u64 || (s.len + 1u64) * 10u64 >= s.used.len() * 7u64 { deref_seen_grow(mut s) }
+    let mask: u64 = s.used.len() - 1u64
+    let p: u64 = mix_dev_ino(dev, ino) & mask
+    loop {
+        if !s.used[p] { s.used[p] = true; s.devs[p] = dev; s.inos[p] = ino; s.len += 1u64; return false }
+        if s.devs[p] == dev && s.inos[p] == ino { return true }
+        p = (p + 1u64) & mask
+    }
+}
+
+@inline(always) priv fn stx_dev(stx: std.os.StatxBuf) -> u64 {
+    let maj: u64 = stx.dev_major.to_u64(); let min: u64 = stx.dev_minor.to_u64()
+    (min & 0xFFu64) | ((maj & 0xFFFu64) << 8u64) | ((min & ~0xFFu64) << 12u64) | ((maj & ~0xFFFu64) << 32u64)
+}
+
+/// Pre-compiled simple basename exclude rule (`exact`, `*suffix`, `prefix*`) matching
+/// `walk.excluded_bytes` for unanchored, case-sensitive, non-negated globs without metacharacters.
+priv struct FastExcl { priv kind: u8, priv dir_only: bool, priv edge: u8, priv mask: u64, priv word: u64, priv lit: std.bytes.Bytes }
+
+priv fn is_glob_meta(b: u8) -> bool {
+    b == '*' || b == '?' || b == '[' || b == '{' || b == '}' || b == '\\' || b == '/'
+}
+
+priv fn compile_fast_excludes(globs: [walk.Glob]) -> Option<Vec<FastExcl>> {
+    let out: Vec<FastExcl> = Vec.with_capacity(globs.len)
+    for i in 0..globs.len {
+        let g: walk.Glob = globs[i]; let pat: str = g.pattern
+        if g.anchored || g.case_insensitive || g.negated || pat.len == 0u64 { return .None }
+        let lead_star: bool = pat.byte(0u64) == '*'; let trail_star: bool = pat.byte(pat.len - 1u64) == '*'
+        if lead_star && trail_star { return .None }
+        let lo: u64 = if lead_star { 1u64 } else { 0u64 }; let hi: u64 = if trail_star { pat.len - 1u64 } else { pat.len }
+        if lo >= hi { return .None }
+        for k in lo..hi { if is_glob_meta(pat.byte(k)) { return .None } }
+        let kind: u8 = if lead_star { 1u8 } else if trail_star { 2u8 } else { 0u8 }
+        let m: u64 = hi - lo; let lit: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m); lit.push_str(pat[lo..hi])
+        let edge: u8 = if kind == 1u8 { pat.byte(hi - 1u64) } else { pat.byte(lo) }
+        let mask: u64 = 0u64; let word: u64 = 0u64
+        if m <= 8u64 {
+            let base: u64 = if kind == 1u8 { 8u64 - m } else { 0u64 }
+            for k in 0..m { let sh: u64 = (base + k) * 8u64; mask = mask | (0xFFu64 << sh); word = word | (pat.byte(lo + k).to_u64() << sh) }
+        }
+        out.push(FastExcl { kind, dir_only: g.dir_only, edge, mask, word, lit: move lit })
+    }
+    .Some(move out)
+}
+
+priv fn clone_fast_excludes(rules: [FastExcl]) -> Vec<FastExcl> {
+    let out: Vec<FastExcl> = Vec.with_capacity(rules.len)
+    for i in 0..rules.len {
+        let r: FastExcl = rules[i]
+        out.push(FastExcl { kind: r.kind, dir_only: r.dir_only, edge: r.edge, mask: r.mask, word: r.word, lit: r.lit.clone() })
+    }
+    out
+}
+
+@cold priv fn clamp_leaf_len_slow(v: [u8], noff: u64, raw_len: u64) -> u64 {
+    let rf: [u8] = v[noff..(noff + raw_len)]
+    if std.bytes.is_valid_utf8(rf) { clamp_utf8_prefix(rf, 65534u64) } else { 65534u64 }
+}
+
+@inline priv fn clamp_leaf_len(v: [u8], noff: u64, raw_len: u64) -> u64 {
+    if raw_len <= 65534u64 { raw_len } else { clamp_leaf_len_slow(v, noff, raw_len) }
+}
+
+@inline(always) priv fn fast_excl_matches(rules: [FastExcl], leaf: [u8], is_dir: bool) -> bool {
+    let n: u64 = leaf.len
+    if n == 0u64 { return false }
+    let first_b: u8 = leaf[0u64]; let last_b: u8 = leaf[n - 1u64]
+    for i in 0..rules.len {
+        let r: FastExcl = rules[i]; let m: u64 = r.lit.len()
+        if (r.dir_only && !is_dir) || n < m || (r.kind == 0u8 && n != m) { continue }
+        let is_suf: bool = r.kind == 1u8
+        if (if is_suf { last_b } else { first_b }) != r.edge { continue }
+        if m == 1u64 { return true }
+        if r.mask != 0u64 && n >= 8u64 {
+            if (std.bytes.load_u64_le(leaf, if is_suf { n - 8u64 } else { 0u64 }) & r.mask) == r.word { return true }
+        } else {
+            let off: u64 = if is_suf { n - m } else { 0u64 }
+            if std.bytes.eq(leaf[off..(off + m)], r.lit.view_of()) { return true }
+        }
+    }
+    false
+}
+
+/// Decoded `struct linux_dirent64` coordinates inside a `getdents64` chunk.
+@derive(Copy)
+priv struct LinuxDirent { priv next_at: u64, priv name_off: u64, priv name_len: u64, priv dtype: u8 }
+
+@inline(always) @overflow(wrap) priv fn nul_mask_u64(w: u64) -> u64 { (w - 0x0101_0101_0101_0101u64) & ~w & 0x8080_8080_8080_8080u64 }
+
+@inline(always) priv fn decode_linux_dirent(v: [u8], at: u64) -> Option<LinuxDirent> {
+    let rem: u64 = v.len - at
+    if rem < 20u64 { return .None }
+    let reclen: u64 = v[at + 16u64].to_u64() | (v[at + 17u64].to_u64() << 8u64)
+    if reclen < 20u64 || reclen > rem { return .None }
+    let name_at: u64 = at + 19u64; let rec_end: u64 = at + reclen; let nend: u64 = rec_end; let p: u64 = name_at
+    if reclen >= 27u64 {
+        let lim: u64 = rec_end - 8u64
+        while p <= lim {
+            let m: u64 = nul_mask_u64(std.bytes.load_u64_le(v, p))
+            if m != 0u64 { nend = p + (m.trailing_zeros() >> 3u64); break }
+            p += 8u64
+        }
+        if nend == rec_end && p < rec_end {
+            let m: u64 = nul_mask_u64(std.bytes.load_u64_le(v, lim))
+            if m != 0u64 { nend = lim + (m.trailing_zeros() >> 3u64) }
+        }
+    } else {
+        while p < rec_end && v[p] != 0u8 { p += 1u64 }
+        nend = p
+    }
+    let nlen: u64 = nend - name_at
+    if nlen == 0u64 || nend >= rec_end { return .None }
+    .Some(LinuxDirent { next_at: rec_end, name_off: name_at, name_len: nlen, dtype: v[at + 18u64] })
+}
+
+@inline
+priv fn is_dot_name(v: [u8], noff: u64, nlen: u64) -> bool {
+    nlen <= 2u64 && v[noff] == '.' && (nlen == 1u64 || v[noff + 1u64] == '.')
+}
+
+pub struct WorkerScratch {
+    dent_buf: std.bytes.Bytes, dent_buf2: std.bytes.Bytes, excl_scratch: std.bytes.Bytes,
+    subdir_names: std.bytes.Bytes, subdirs: Vec<DiscoveredSubdir>,
+    child_jobs: Vec<walk.DirJob>, stx: std.os.StatxBuf, st: std.sys.CStat,
+    /// `-L` only: identities the serial deref walk already opened, so a followed symlink cycle
+    /// terminates without a shared lock. The ancestor `(dev, ino)` chain itself rides in each
+    /// `DirJob` ([[walk.DirJob.push_ancestor]]), never in worker state: a stolen job must still
+    /// check the ancestors walked by the worker that created it.
+    deref_seen: DerefSeen,
+    fast_excl: Vec<FastExcl> = [],
+    fast_excl_state: u8 = 0u8,
+}
+
+pub fn WorkerScratch.new() -> WorkerScratch {
+    WorkerScratch {
+        dent_buf: std.bytes.Bytes.new(), dent_buf2: std.bytes.Bytes.new(),
+        excl_scratch: std.bytes.Bytes.with_capacity(128u64), subdir_names: std.bytes.Bytes.new(),
+        subdirs: [], child_jobs: [], stx: std.os.zero_statx(), st: std.sys.zero_stat(),
+        deref_seen: DerefSeen.new(),
+        fast_excl: [],
+        fast_excl_state: 0u8,
+    }
+}
+
+pub trait WalkSink {
+    fn want_mtime(s: Self) -> bool;
+    fn on_open_err(mut s: Self, job: walk.DirJob, own_err: RawDirMeta);
+    fn begin_dir(mut s: Self, job: walk.DirJob, own: RawDirMeta);
+    fn on_dirent_err(mut s: Self, job: walk.DirJob, code: i32);
+    fn on_entry(mut s: Self, job: walk.DirJob, cur_ord: u32, raw_leaf: [u8], valid_utf8: bool, e: RawEntry) -> u64;
+    fn on_child_ticket(mut s: Self, sink_idx: u64, child_ticket: u32);
+    fn end_dir(mut s: Self, job: walk.DirJob, sub_count: u32, first_child_ticket: u32);
+}
+
+@derive(Copy)
+priv enum ChunkSlot { Primary, Secondary }
+
+priv fn stat_dirent_raw(
+    dir: std.os.DirFd, cbuf: std.bytes.Bytes, noff: u64, raw_len: u64,
+    init_kind: EntryKind, cur_dev: u64, want_mtime: bool, follow: bool,
+    mut stx: std.os.StatxBuf, mut st: std.sys.CStat,
+) -> (RawEntry, u32) needs { std.os.Libc } {
+    let st_flags: i32 = if follow { follow_stat_flags() } else { STAT_FLAGS }
+    let sx_flags: i32 = if follow { std.os.AT_STATX_DONT_SYNC } else { STATX_FLAGS }
+    if std.os.target_os() == 0u8 {
+        let mask: u32 = if want_mtime { std.os.STATX_LITE_MTIME } else { std.os.STATX_LITE }
+        let code: i32 = try { dir.statx_in(cbuf, noff, raw_len, sx_flags, mask, mut stx)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            return (RawEntry { name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: ExcludeKind.None, dsize: 0u64, asize: 0u64, dev: cur_dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err: true, flags_extra: 0u16, errno_code: code }, 0u32)
+        }
+        let k: EntryKind = mode_to_kind(stx.mode)
+        return (RawEntry {
+            name_off: 0u32, name_len: 0u16, kind: k, exclude: ExcludeKind.None,
+            dsize: u64_blocks_to_disk_bytes(stx.blocks), asize: if k is EntryKind.Dir { 0u64 } else { stx.size },
+            dev: stx.dev(), ino: stx.ino, nlink: if k is EntryKind.Dir { 1u32 } else { clamp_nlink_u32(stx.nlink.to_u64()) },
+            mtime: if want_mtime { stx.mtime_sec } else { 0i64 }, read_err: false, flags_extra: 0u16,
+        }, 0u32)
+    }
+    let code: i32 = try { dir.fstatat_in(cbuf, noff, raw_len, mut st, st_flags)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        return (RawEntry { name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: ExcludeKind.None, dsize: 0u64, asize: 0u64, dev: cur_dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err: true, flags_extra: 0u16, errno_code: code }, 0u32)
+    }
+    let k: EntryKind = mode_to_kind(std.sys.stat_mode(st))
+    let fl: u32 = if std.os.target_os() == 1u8 { std.sys.stat_flags(st) } else { 0u32 }
+    let extra: u16 = if std.os.target_os() == 1u8 { darwin_stat_extra_flags(fl) } else { 0u16 }
+    (RawEntry {
+        name_off: 0u32, name_len: 0u16, kind: k, exclude: ExcludeKind.None,
+        dsize: stat_disk_bytes(st), asize: if k is EntryKind.Dir { 0u64 } else { stat_apparent_bytes(st) },
+        dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st),
+        nlink: if k is EntryKind.Dir { 1u32 } else { clamp_nlink_u32(std.sys.stat_nlink(st)) },
+        mtime: if want_mtime { std.sys.stat_mtime(st).sec } else { 0i64 },
+        read_err: false, flags_extra: extra,
+    }, fl)
+}
+
+@inline
+priv fn finish_scanned_entry<S: WalkSink>(
+    opts: ScanOpts, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64,
+    has_excludes: bool, rel_off: u64, full_len: u64, slot: ChunkSlot,
+    noff: u64, raw_len: u64, take_len: u64, cur_ord: u32,
+    known_type: bool, st_fl: u32, via_symlink: bool,
+    mut we: RawEntry, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.os.Libc } {
+    // The exclusions that need either the entry's stat or its directory: a cache directory and a
+    // cycle are decided here, from the stat every entry already gets, so both are skipped before
+    // they are counted or descended into.
+    if (we.exclude is ExcludeKind.None) && !we.read_err {
+        let post_ex: ExcludeKind = if !known_type && has_excludes && {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            walk.excluded_bytes(opts.excludes, job.path_cstr.view_range(rel_off, full_len), cbuf.view_range(noff, noff + take_len), if we.kind is EntryKind.Dir { .Dir } else { .File }, mut ws.excl_scratch)
+        } { ExcludeKind.Pattern }
+        else if std.os.target_os() == 1u8 && is_darwin_firmlink(st_fl, opts.one_file_system) { ExcludeKind.Firmlink }
+        else if is_other_fs(opts.one_file_system, we.dev, root_dev) { ExcludeKind.OtherFs }
+        else if opts.exclude_kernfs && (we.kind is EntryKind.Dir) && {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            check_child_kernfs(dir, job, cbuf, noff, raw_len, cur_dev, we.dev, opts.kern_dev)
+        } { ExcludeKind.KernFs } else { ExcludeKind.None }
+        if !(post_ex is ExcludeKind.None) {
+            we.exclude = post_ex; we.dsize = 0u64; we.asize = 0u64; we.ino = 0u64; we.nlink = 1u32; we.mtime = 0i64; we.flags_extra = 0u16
+        }
+        if opts.exclude_caches && (we.exclude is ExcludeKind.None) && (we.kind is EntryKind.Dir) && {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            child_is_cache_dir(dir, cbuf, noff, raw_len)
+        } {
+            we.exclude = ExcludeKind.CacheTag; we.dsize = 0u64; we.asize = 0u64; we.ino = 0u64; we.nlink = 1u32; we.mtime = 0i64; we.flags_extra = 0u16
+        }
+    }
+    // A directory whose `(dev, ino)` is one of its own ancestors is a cycle — a bind mount of the
+    // scan root inside itself, or (under `-L`) a link back up. It is skipped, never descended, so
+    // its subtree is not counted twice. The job carries the whole chain, so this holds for a job
+    // this worker stole as much as for one it walked itself.
+    if (we.exclude is ExcludeKind.None) && (we.kind is EntryKind.Dir) && !we.read_err && we.ino != 0u64
+        && job.ancestor_has(we.dev, we.ino) {
+        we.exclude = ExcludeKind.Cycle; we.dsize = 0u64; we.asize = 0u64; we.ino = 0u64; we.nlink = 1u32; we.mtime = 0i64; we.flags_extra = 0u16
+    }
+    // `-L` descends inner symlinked directories. Duplicate or cyclic targets are hidden (zero
+    // bytes, no children): without `-l` every visited `(dev, ino)` is counted once, while `-l`
+    // only breaks cycles by testing the ancestor stack. The deref walk is serial, so the guard
+    // needs no shared lock and `DT_UNKNOWN` entries get the same follow-open without `ELOOP`.
+    let follow_child: bool = false
+    if opts.deref && (we.exclude is ExcludeKind.None) && (we.kind is EntryKind.Dir) && !we.read_err {
+        follow_child = via_symlink || !known_type
+        let dup: bool = if opts.count_links {
+            job.ancestor_has(we.dev, we.ino)
+        } else if we.ino != 0u64 {
+            ws.deref_seen.take(we.dev, we.ino)
+        } else {
+            job.ancestor_has(we.dev, we.ino)
+        }
+        if dup {
+            we.exclude = ExcludeKind.Pattern; we.dsize = 0u64; we.asize = 0u64; we.ino = 0u64; we.nlink = 1u32; follow_child = false
+        }
+    }
+    if (we.exclude is ExcludeKind.None) && (we.kind is EntryKind.File) { dir_reg_files += 1u64 }
+    if we.exclude is ExcludeKind.None { dir_bytes = add_sat(dir_bytes, we.dsize) }
+    let sink_idx: u64 = {
+        let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+        sink.on_entry(job, cur_ord, cbuf.view_range(noff, noff + take_len), true, we)
+    }
+    if (we.kind is EntryKind.Dir) && (we.exclude is ExcludeKind.None) && !we.read_err {
+        let soff: u32 = ws.subdir_names.len().to_u32()
+        {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            ws.subdir_names.push_bytes(cbuf.view_range(noff, noff + take_len))
+        }
+        ws.subdirs.push(DiscoveredSubdir {
+            entry_ord: cur_ord, sink_idx, dev: we.dev,
+            pre_own_dsize: we.dsize,
+            need_own_stat: false, name_off: soff, name_len: take_len.to_u16(), follow_self: follow_child, ino: we.ino,
+        })
+    }
+}
+
+priv fn ensure_fast_excl(opts: ScanOpts, mut ws: WorkerScratch) -> bool {
+    if ws.fast_excl_state == 0u8 {
+        match compile_fast_excludes(opts.excludes.view_of()) {
+            .Some(rules) => { ws.fast_excl = move rules; ws.fast_excl_state = 1u8 },
+            .None => { ws.fast_excl_state = 2u8 },
+        }
+    }
+    ws.fast_excl_state == 1u8
+}
+
+@inline priv fn stub_raw_entry(kind: EntryKind, exclude: ExcludeKind, dev: u64, read_err: bool, errno_code: i32) -> RawEntry {
+    RawEntry { name_off: 0u32, name_len: 0u16, kind, exclude, dsize: 0u64, asize: 0u64, dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err, flags_extra: 0u16, errno_code }
+}
+
+priv fn process_linux_dirent_chunk_fast<S: WalkSink>(
+    one_fs: bool, has_fast_excl: bool, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64,
+    want_mtime: bool, start_at: u64, filled: u64,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if filled > ws.dent_buf.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let v: [u8] = ws.dent_buf.view_range(0u64, filled)
+    let fx: [FastExcl] = ws.fast_excl.view_of()
+    let mask: u32 = if want_mtime { std.os.STATX_LITE_MTIME } else { std.os.STATX_LITE }
+    let bdir: std.os.BorrowedDirFd = dir.borrow_dir()
+    let at: u64 = start_at
+    while at < filled {
+        let de: LinuxDirent = match decode_linux_dirent(v, at) {
+            .Some(d) => d,
+            .None => fail std.os.Errno { code: std.os.EINVAL },
+        }
+        at = de.next_at
+        let noff: u64 = de.name_off; let raw_len: u64 = de.name_len
+        if is_dot_name(v, noff, raw_len) { continue }
+        let cur_ord: u32 = entry_ord; entry_ord += 1u32
+        let dt: u8 = de.dtype
+        let take_len: u64 = clamp_leaf_len(v, noff, raw_len)
+        let leaf: [u8] = v[noff..(noff + take_len)]
+        if has_fast_excl && dt != 0u8 && fast_excl_matches(fx, leaf, dt == 4u8) {
+            let _ = sink.on_entry(job, cur_ord, leaf, true, stub_raw_entry(dtype_to_kind(dt), ExcludeKind.Pattern, cur_dev, false, 0))
+            continue
+        }
+        let code: i32 = try { bdir.statx_in(ws.dent_buf, noff, raw_len, STATX_FLAGS, mask, mut ws.stx)?; 0 } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            let _ = sink.on_entry(job, cur_ord, leaf, true, stub_raw_entry(dtype_to_kind(dt), ExcludeKind.None, cur_dev, true, code))
+            continue
+        }
+        let k: EntryKind = mode_to_kind(ws.stx.mode)
+        let is_dir: bool = k is EntryKind.Dir
+        let dev: u64 = stx_dev(ws.stx); let ino: u64 = ws.stx.ino
+        let excl: ExcludeKind = if has_fast_excl && dt == 0u8 && fast_excl_matches(fx, leaf, is_dir) { ExcludeKind.Pattern }
+            else if one_fs && dev != root_dev { ExcludeKind.OtherFs }
+            else if is_dir && ino != 0u64 && job.ancestor_has(dev, ino) { ExcludeKind.Cycle }
+            else { ExcludeKind.None }
+        if !(excl is ExcludeKind.None) {
+            let _ = sink.on_entry(job, cur_ord, leaf, true, stub_raw_entry(k, excl, dev, false, 0))
+            continue
+        }
+        let dsize: u64 = u64_blocks_to_disk_bytes(ws.stx.blocks)
+        let asize: u64 = if is_dir { 0u64 } else { ws.stx.size }
+        if k is EntryKind.File { dir_reg_files += 1u64 }
+        dir_bytes = add_sat(dir_bytes, dsize)
+        let we: RawEntry = RawEntry {
+            name_off: 0u32, name_len: 0u16, kind: k, exclude: ExcludeKind.None,
+            dsize, asize, dev, ino,
+            nlink: if is_dir || ws.stx.nlink == 0u32 { 1u32 } else { ws.stx.nlink },
+            mtime: if want_mtime { ws.stx.mtime_sec } else { 0i64 },
+            read_err: false, flags_extra: 0u16,
+        }
+        let sink_idx: u64 = sink.on_entry(job, cur_ord, leaf, true, we)
+        if is_dir {
+            let soff: u32 = ws.subdir_names.len().to_u32()
+            ws.subdir_names.push_bytes(leaf)
+            ws.subdirs.push(DiscoveredSubdir {
+                entry_ord: cur_ord, sink_idx, dev, pre_own_dsize: dsize,
+                need_own_stat: false, name_off: soff, name_len: take_len.to_u16(), follow_self: false, ino,
+            })
+        }
+    }
+}
+
+priv fn process_dirent_chunk<S: WalkSink>(
+    opts: ScanOpts, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64,
+    want_mtime: bool, slot: ChunkSlot,
+    mut cur: std.os.DirCursor, mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let has_excludes: bool = opts.excludes.len() > 0u64
+    let use_fast_excl: bool = has_excludes && ensure_fast_excl(opts, mut ws)
+    if std.os.target_os() == 0u8 && (slot is ChunkSlot.Primary) && !opts.deref && !opts.exclude_caches
+        && !opts.exclude_kernfs && !opts.force_dt_unknown && (!has_excludes || use_fast_excl)
+    {
+        let filled: u64 = cur.chunk_bytes()
+        process_linux_dirent_chunk_fast<S>(
+            opts.one_file_system, use_fast_excl, dir, job, root_dev, cur_dev, want_mtime,
+            std.os.DirCursor.at(cur), filled, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink,
+        )?
+        return
+    }
+    let rel_off: u64 = job.rel_off.to_u64(); let full_len: u64 = job.full_len()
+    let is_lin_pri: bool = std.os.target_os() == 0u8 && (slot is ChunkSlot.Primary)
+    let lin_filled: u64 = if is_lin_pri { cur.chunk_bytes() } else { 0u64 }
+    if is_lin_pri && lin_filled > ws.dent_buf.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let lin_at: u64 = if is_lin_pri { std.os.DirCursor.at(cur) } else { 0u64 }
+    loop {
+        let noff: u64 = 0u64; let raw_len: u64 = 0u64; let raw_dt: u8 = 0u8
+        if is_lin_pri {
+            if lin_at >= lin_filled { break }
+            let lv: [u8] = ws.dent_buf.view_range(0u64, lin_filled)
+            let de: LinuxDirent = match decode_linux_dirent(lv, lin_at) {
+                .Some(d) => d,
+                .None => fail std.os.Errno { code: std.os.EINVAL },
+            }
+            lin_at = de.next_at
+            if is_dot_name(lv, de.name_off, de.name_len) { continue }
+            noff = de.name_off; raw_len = de.name_len; raw_dt = de.dtype
+        } else {
+            let next_d: Option<std.os.RawDirent> = match slot {
+                ChunkSlot.Primary => cur.next_in_chunk(ws.dent_buf)?,
+                ChunkSlot.Secondary => cur.next_in_chunk(ws.dent_buf2)?,
+            }
+            let d: std.os.RawDirent = match next_d { .Some(v) => v, .None => break }
+            noff = d.name_off; raw_len = d.name_len; raw_dt = d.dtype
+        }
+        let cur_ord: u32 = entry_ord; entry_ord += 1u32
+        let dt: u8 = if opts.force_dt_unknown { 0u8 } else { raw_dt }
+        let known_type: bool = dt != 0u8
+        let init_kind: EntryKind = dtype_to_kind(dt)
+        let take_len: u64 = {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            let raw_full: [u8] = cbuf.view_range(noff, noff + raw_len)
+            if raw_len <= 65534u64 { raw_len } else if std.bytes.is_valid_utf8(raw_full) { clamp_utf8_prefix(raw_full, 65534u64) } else { 65534u64 }
+        }
+        let pre_excl: ExcludeKind = {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            let leaf_view: [u8] = cbuf.view_range(noff, noff + take_len)
+            if has_excludes && known_type && (if use_fast_excl { fast_excl_matches(ws.fast_excl.view_of(), leaf_view, init_kind is EntryKind.Dir) } else { walk.excluded_bytes(opts.excludes, job.path_cstr.view_range(rel_off, full_len), leaf_view, if init_kind is EntryKind.Dir { .Dir } else { .File }, mut ws.excl_scratch) }) { ExcludeKind.Pattern }
+            else { ExcludeKind.None }
+        }
+        let st_fl: u32 = 0u32
+        let we: RawEntry = RawEntry {
+            name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: pre_excl, dsize: 0u64, asize: 0u64,
+            dev: cur_dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err: false, flags_extra: 0u16,
+        }
+        if pre_excl is ExcludeKind.None {
+            // Every entry is statted here, directories included: the stat of a mount point names
+            // the mounted root, which is the identity the ancestor guard needs to skip a bind
+            // mount of the scan root inside itself before it is counted.
+            let (st_we, fl) = match slot {
+                ChunkSlot.Primary => stat_dirent_raw(dir, ws.dent_buf, noff, raw_len, init_kind, cur_dev, want_mtime, opts.deref, mut ws.stx, mut ws.st),
+                ChunkSlot.Secondary => stat_dirent_raw(dir, ws.dent_buf2, noff, raw_len, init_kind, cur_dev, want_mtime, opts.deref, mut ws.stx, mut ws.st),
+            }
+            we = st_we; st_fl = fl
+        }
+        finish_scanned_entry<S>(
+            opts, dir, job, root_dev, cur_dev, has_excludes, rel_off, full_len, slot,
+            noff, raw_len, take_len, cur_ord, known_type, st_fl, known_type && dt == 10u8,
+            mut we, mut dir_reg_files, mut dir_bytes, mut ws, mut sink,
+        )
+    }
+}
+priv fn process_darwin_bulk_chunk<S: WalkSink>(
+    opts: ScanOpts, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64,
+    want_mtime: bool, slot: ChunkSlot, count: i32,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if count <= 0 { return }
+    let has_excludes: bool = opts.excludes.len() > 0u64
+    let rel_off: u64 = job.rel_off.to_u64(); let full_len: u64 = job.full_len()
+    let req_file: u32 = walk.DARWIN_FILE_ATTRS_REQUIRED
+    let rec_at: u64 = 0u64
+    for _idx in 0..count.to_u64() {
+        let parsed: walk.BulkRec = {
+            let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+            walk.bulk_decode_rec(cbuf.view_of(), rec_at, cur_dev)
+        }
+        match parsed {
+            walk.BulkRec.Truncated => fail std.os.Errno { code: std.os.EINVAL },
+            walk.BulkRec.DotSkip { rec_end } => { rec_at = rec_end },
+            walk.BulkRec.Malformed { rec_end } => {
+                sink.on_dirent_err(job, std.os.EINVAL)
+                rec_at = rec_end
+            },
+            walk.BulkRec.Entry {
+                rec_end, noff, raw_len, entry_err, ret_cmn, has_objtype, objtype,
+                has_fileid, ret_file, dev, ino, nlink, mtime_sec, st_fl, mnt_status, dsize, asize, ..
+            } => {
+                rec_at = rec_end
+                let cur_ord: u32 = entry_ord; entry_ord += 1u32
+                let take_len: u64 = {
+                    let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+                    let raw_full: [u8] = cbuf.view_range(noff, noff + raw_len)
+                    if raw_len <= 65534u64 { raw_len } else if std.bytes.is_valid_utf8(raw_full) { clamp_utf8_prefix(raw_full, 65534u64) } else { 65534u64 }
+                }
+                let known_type: bool = has_objtype && objtype != 0u32
+                let init_kind: EntryKind = entry_kind_of_file_kind(walk.darwin_objtype_kind(objtype))
+                // A file's and a symlink's sizes are the record's `ATTR_FILE_DATALENGTH`; a
+                // record that leaves it out would report 0 B, so it is a stat instead.
+                let size_kind: bool = init_kind is EntryKind.File || init_kind is EntryKind.Symlink
+                let has_req_attrs: bool = has_fileid && (!size_kind || (ret_file & req_file) == req_file)
+                let has_mtime: bool = (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) != 0u32
+                let pre_excl: ExcludeKind = {
+                    let cbuf: view std.bytes.Bytes = match slot { ChunkSlot.Primary => ws.dent_buf, ChunkSlot.Secondary => ws.dent_buf2 }
+                    let leaf_view: [u8] = cbuf.view_range(noff, noff + take_len)
+                    if has_excludes && known_type && walk.excluded_bytes(opts.excludes, job.path_cstr.view_range(rel_off, full_len), leaf_view, if init_kind is EntryKind.Dir { .Dir } else { .File }, mut ws.excl_scratch) { ExcludeKind.Pattern }
+                    else { ExcludeKind.None }
+                }
+                let final_fl: u32 = st_fl
+                let we: RawEntry = if !(pre_excl is ExcludeKind.None) {
+                    RawEntry {
+                        name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: pre_excl, dsize: 0u64, asize: 0u64,
+                        dev: cur_dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err: false, flags_extra: 0u16,
+                    }
+                } else if entry_err != 0 || !known_type || !has_req_attrs || (want_mtime && !has_mtime)
+                    || ((init_kind is EntryKind.Dir) && (mnt_status != 0u32 || (st_fl & DARWIN_SF_FIRMLINK) != 0u32)) {
+                    // The kernel could not describe this entry, or left out an attribute the
+                    // scanner reads: one `fstatat` answers exactly what the cursor path answers,
+                    // so the entry is never reported as 0 B or dropped as `Other`.
+                    let (st_we, fl) = match slot {
+                        ChunkSlot.Primary => stat_dirent_raw(dir, ws.dent_buf, noff, raw_len, init_kind, cur_dev, want_mtime, opts.deref, mut ws.stx, mut ws.st),
+                        ChunkSlot.Secondary => stat_dirent_raw(dir, ws.dent_buf2, noff, raw_len, init_kind, cur_dev, want_mtime, opts.deref, mut ws.stx, mut ws.st),
+                    }
+                    final_fl = fl | (st_fl & DARWIN_SF_FIRMLINK)
+                    st_we
+                } else if is_darwin_firmlink(st_fl, opts.one_file_system) {
+                    RawEntry {
+                        name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: ExcludeKind.Firmlink, dsize: 0u64, asize: 0u64,
+                        dev: cur_dev, ino: 0u64, nlink: 1u32, mtime: 0i64, read_err: false, flags_extra: 0u16,
+                    }
+                } else {
+                    RawEntry {
+                        name_off: 0u32, name_len: 0u16, kind: init_kind, exclude: ExcludeKind.None,
+                        dsize, asize: if init_kind is EntryKind.Dir { 0u64 } else { asize },
+                        dev, ino, nlink: if init_kind is EntryKind.Dir { 1u32 } else { nlink },
+                        mtime: if want_mtime { mtime_sec } else { 0i64 },
+                        read_err: false, flags_extra: darwin_stat_extra_flags(st_fl),
+                    }
+                }
+                finish_scanned_entry<S>(
+                    opts, dir, job, root_dev, cur_dev, has_excludes, rel_off, full_len, slot,
+                    noff, raw_len, take_len, cur_ord, known_type, final_fl, init_kind is EntryKind.Symlink,
+                    mut we, mut dir_reg_files, mut dir_bytes, mut ws, mut sink,
+                )
+            },
+        }
+    }
+}

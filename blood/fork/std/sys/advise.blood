@@ -1,0 +1,126 @@
+/// Portable, advisory file cache hints: [[std.sys.advise_file]] and [[std.sys.set_file_nocache]],
+/// capability-safe over the active `std.sys.Fs` layer. Only a descriptor that layer vouches for
+/// with `Fs.native_fd` reaches the OS; a virtual (`MemFs`, `SimFs`, test) descriptor never touches
+/// a host descriptor that happens to share its number.
+///
+/// - **Linux:** `posix_fadvise(fd, offset, len, advice)`, which returns a positive errno directly
+///   (never `-1` + `errno`).
+/// - **macOS:** `fcntl(F_RDAHEAD)` toggles read-ahead for the whole descriptor (`Sequential` and
+///   `Normal` enable it, `Random` disables it; the range is ignored). `WillNeed` and `DontNeed` are
+///   advisory no-ops. `fcntl(F_NOCACHE)` backs [[std.sys.set_file_nocache]].
+/// - **Other hosts (Windows, WASM) and virtual descriptors:** [[std.sys.advise_file]] is an
+///   advisory no-op that validates arguments and returns `()`.
+namespace std;
+
+@target(os: "linux")
+priv shareable extern service AdviseSys {
+    /// Returns `0` on success or a positive POSIX error code directly.
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
+}
+
+/// Cache-usage hint for a file range.
+@derive(Copy, Eq, Show)
+pub enum std.sys.FileAdvice {
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+    DontNeed,
+}
+
+priv const ADVISE_F_RDAHEAD: i32 = 45;
+priv const ADVISE_F_NOCACHE: i32 = 48;
+priv const ADVISE_I64_MAX: u64 = 0x7fff_ffff_ffff_ffffu64;
+
+priv fn advise_linux_flag(advice: std.sys.FileAdvice) -> i32 {
+    match advice {
+        std.sys.FileAdvice.Normal => 0,
+        std.sys.FileAdvice.Random => 1,
+        std.sys.FileAdvice.Sequential => 2,
+        std.sys.FileAdvice.WillNeed => 3,
+        std.sys.FileAdvice.DontNeed => 4,
+    }
+}
+
+/// `fcntl(raw, cmd, on)` on a host descriptor, the host error as an `IoError`.
+priv fn advise_fcntl(raw: i32, cmd: i32, on: i32) fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    try {
+        provide { std.os.Libc } { let _ = std.os.Libc.fcntl(raw, cmd, on)?; }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+/// Resolves borrowed descriptor `fd` through `Fs.native_fd`, returning `None` when the active
+/// `std.sys.Fs` layer does not vouch for it (virtual layers such as `MemFs` or `SimFs`).
+///
+/// Wraps `fd.raw_fd()` in a transient linear `std.os.Fd` solely for the non-consuming, infallible
+/// `Fs.native_fd` call, then releases it via `std.os.into_raw` without closing the descriptor.
+priv fn advise_native_raw(fd: std.os.BorrowedFd) -> std.Option<i32> needs { std.sys.Fs } {
+    let probe: std.os.Fd = std.os.from_raw(fd.raw_fd())
+    let raw: std.Option<i32> = match std.sys.Fs.native_fd(probe) {
+        .Some(native) => .Some(native.inner.raw_fd()),
+        .None => .None,
+    }
+    let _ = std.os.into_raw(move probe)
+    raw
+}
+
+/// Hints the kernel about expected access to `[offset, offset + len)` of borrowed descriptor `fd`
+/// (`len == 0` means to end of file on Linux). Accepts a non-owning [[std.os.BorrowedFd]] (for
+/// example from [[std.os.Fd.borrow]] or [[std.os.borrow_fd_opt]]) so callers holding
+/// `Option<std.os.Fd>` can advise in place without moving it out. Purely advisory; see the module
+/// docs for per-OS behavior. A descriptor the active `std.sys.Fs` layer does not vouch for with
+/// `Fs.native_fd` is a no-op.
+///
+/// Fails `Invalid` when `offset` or `len` exceeds `i64::MAX`, `EBADF` for a negative host
+/// descriptor, or the error the OS reports.
+pub fn std.sys.advise_file(fd: std.os.BorrowedFd, offset: u64, len: u64, advice: std.sys.FileAdvice) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if offset > ADVISE_I64_MAX || len > ADVISE_I64_MAX {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let raw: i32 = match advise_native_raw(fd) {
+        .Some(value) => value,
+        .None => return,
+    }
+    if raw < 0 {
+        fail std.sys.io_of(std.os.EBADF, "")
+    }
+    if std.os.linux() {
+        let rc: i32 = provide { AdviseSys } {
+            AdviseSys.posix_fadvise(raw, offset.to_i64(), len.to_i64(), advise_linux_flag(advice))
+        }
+        if rc != 0 {
+            fail std.sys.io_of(rc, "")
+        }
+    } else if std.os.target() is .MacOs {
+        match advice {
+            std.sys.FileAdvice.Sequential => { advise_fcntl(raw, ADVISE_F_RDAHEAD, 1)? },
+            std.sys.FileAdvice.Normal => { advise_fcntl(raw, ADVISE_F_RDAHEAD, 1)? },
+            std.sys.FileAdvice.Random => { advise_fcntl(raw, ADVISE_F_RDAHEAD, 0)? },
+            std.sys.FileAdvice.WillNeed => { () },
+            std.sys.FileAdvice.DontNeed => { () },
+        }
+    }
+}
+
+/// Enables or disables page-cache bypass for borrowed descriptor `fd` (`fcntl(F_NOCACHE)`) on
+/// macOS. Accepts a non-owning [[std.os.BorrowedFd]] so callers holding `Option<std.os.Fd>` can
+/// configure caching in place via [[std.os.borrow_fd_opt]]. Linux has no per-descriptor equivalent
+/// without reopening with `O_DIRECT`, so non-macOS hosts and virtual descriptors (no
+/// `Fs.native_fd`) fail with the `ENOTSUP` kind. A negative host descriptor fails `EBADF`.
+pub fn std.sys.set_file_nocache(fd: std.os.BorrowedFd, enabled: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: i32 = match advise_native_raw(fd) {
+        .Some(value) => value,
+        .None => fail std.sys.io_of(std.os.ENOTSUP, ""),
+    }
+    if raw < 0 {
+        fail std.sys.io_of(std.os.EBADF, "")
+    }
+    if std.os.target() is .MacOs {
+        advise_fcntl(raw, ADVISE_F_NOCACHE, if enabled { 1 } else { 0 })?
+    } else {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+}

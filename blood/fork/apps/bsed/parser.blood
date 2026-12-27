@@ -1,0 +1,1046 @@
+/// POSIX + GNU `sed 4.9` script parser and bytecode compiler: `#n` auto-quiet, every address form,
+/// nested `{ }` blocks, all commands, `s`/`y` compilation, and resolved labels.
+namespace bsed;
+
+// ---------------------------------------------------------------------------
+// Parser state
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ParJumpKind {
+    Branch,
+    TestBranch,
+    TestFailBranch,
+}
+
+priv struct ParLabel {
+    priv name: str,
+    priv target: u32,
+}
+
+priv struct ParPending {
+    priv at: u32,
+    priv label: str,
+    priv kind: ParJumpKind,
+}
+
+priv struct ParState {
+    priv pos: u64,
+    priv prog: Program,
+    priv labels: Vec<ParLabel>,
+    priv pending: Vec<ParPending>,
+    priv blocks: Vec<u32>,
+    priv posix: bool,
+    priv null_data: bool,
+    priv breaks: Vec<SourceBreak>,
+    priv write_file_ids: std.Map<std.path.OsPath, ()>,
+    priv read_line_file_ids: std.Map<std.path.OsPath, ()>,
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn par_is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+priv fn par_starts_addr(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || b == '$' || b == '/' || b == '\\'
+}
+
+/// The POSIX class opener byte after `[` (`:`, `.` or `=`), or zero when `pos` is not one.
+@inline
+priv fn par_bracket_kind(src: [u8], pos: u64) -> u8 {
+    if pos + 1 >= src.len { return 0u8 }
+    let n: u8 = src[pos + 1]
+    if n == ':' || n == '.' || n == '=' { return n }
+    0u8
+}
+
+@inline
+priv fn par_byte_str(b: u8) -> str {
+    let one: [u8; 1] = [b]
+    std.text.from_utf8_lossy(one)
+}
+
+// ---------------------------------------------------------------------------
+// Cursor movement
+// ---------------------------------------------------------------------------
+
+/// Skips blanks, newlines and `;` between commands, and consumes `#` comments to end of line.
+priv fn par_skip_seps(src: [u8], mut st: ParState) {
+    loop {
+        if st.pos >= src.len { break }
+        let c: u8 = src[st.pos]
+        if c == ' ' || c == '\t' || c == '\n' || c == ';' {
+            st.pos += 1
+        } else if c == '#' {
+            while st.pos < src.len && src[st.pos] != '\n' { st.pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn par_skip_blanks(src: [u8], mut st: ParState) {
+    while st.pos < src.len && par_is_blank(src[st.pos]) { st.pos += 1 }
+}
+
+/// After a command, only blanks followed by `;`, a newline, `}`, a `#` comment or end of script
+/// may remain.
+priv fn par_expect_end(src: [u8], mut st: ParState) fails { SedError } {
+    par_skip_blanks(src, mut st)
+    if st.pos >= src.len { return }
+    let c: u8 = src[st.pos]
+    if c == '\n' || c == ';' || c == '}' || c == '#' { return }
+    fail make_error("extra characters after command")
+}
+
+priv fn par_number(src: [u8], mut st: ParState) -> u64 {
+    let n: u64 = 0u64
+    while st.pos < src.len && std.text.is_ascii_digit(src[st.pos]) {
+        let d: u64 = (src[st.pos] - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 {
+            n = std.u64.MAX
+        } else {
+            n = n * 10u64 + d
+        }
+        st.pos += 1
+    }
+    n
+}
+
+/// A filename runs to the next newline (or end of script); `;` and `}` belong to it.
+/// Keeps raw bytes verbatim so non-UTF-8 POSIX names are never rewritten with `U+FFFD`.
+priv fn ParState.scan_filename(mut st: ParState, src: [u8]) -> std.path.OsPath fails { SedError } {
+    par_skip_blanks(src, mut st)
+    let start = st.pos
+    while st.pos < src.len() && src[st.pos] != '\n' { st.pos += 1 }
+    if start == st.pos { fail make_error("missing filename in r/R/w/W commands") }
+    std.path.OsPath.from_bytes(src[start..st.pos])
+}
+
+/// A label ends at blank, `;`, `}`, `#` or end of script (GNU reads it as one word).
+priv fn par_label(src: [u8], mut st: ParState) -> str {
+    let start: u64 = st.pos
+    while st.pos < src.len {
+        let c: u8 = src[st.pos]
+        if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '}' || c == '#' { break }
+        st.pos += 1
+    }
+    let lo: u64 = start
+    let hi: u64 = st.pos
+    while lo < hi && par_is_blank(src[lo]) { lo += 1 }
+    while hi > lo && par_is_blank(src[hi - 1]) { hi -= 1 }
+    if lo >= hi { return "" }
+    std.text.from_utf8_lossy(src[lo..hi])
+}
+
+priv fn par_emit(mut st: ParState, addr: AddrRange, op: Op) -> u32 {
+    let idx: u32 = st.prog.instrs.len().to_u32()
+    st.prog.instrs.push(Instr { addr, op })
+    idx
+}
+
+/// Interns `name` by exact raw bytes in insertion order, returning its stable table index.
+priv fn intern_filename(mut ids: std.Map<std.path.OsPath, ()>, move name: std.path.OsPath) -> u32 {
+    ids.ensure(move name, ()).to_u32()
+}
+
+/// Moves interned filenames out of `ids` in their original insertion order without cloning.
+priv fn into_interned_paths(move ids: std.Map<std.path.OsPath, ()>) -> Vec<std.path.OsPath> {
+    let entries = ids.into_entries()
+    let out: Vec<std.path.OsPath> = Vec.with_capacity(entries.len())
+    for (path, _) in move entries {
+        out.push(move path)
+    }
+    out
+}
+
+priv fn par_branch_op(kind: ParJumpKind) -> Op {
+    match kind {
+        .Branch => Op.Branch { target: 0u32 },
+        .TestBranch => Op.TestBranch { target: 0u32 },
+        .TestFailBranch => Op.TestFailBranch { target: 0u32 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regex text scanning
+// ---------------------------------------------------------------------------
+
+/// Decode a GNU escape at `pos` without letting `\c` consume a bare newline or `\<LF>`.
+priv fn gnu_escape_in_line(src: [u8], pos: u64) -> SedEscape fails { SedError } {
+    if pos < src.len() && src[pos] == 'c' && pos + 1 < src.len() && src[pos + 1] == '\n' {
+        return SedEscape {}
+    }
+    gnu_escape(src, pos, .Reject)?
+}
+
+/// Bytes consumed by a backslash inside `[...]`, matching `read_class_atom`, or `0` at EOF or a
+/// raw newline. A control escape may not consume the raw newline that ends the command.
+priv fn par_bracket_escape_len(src: [u8], pos: u64) -> u64 {
+    if pos + 1u64 >= src.len() { return 0u64 }
+    if src[pos + 1] == '\n' { return 0 }
+    let esc = try {
+        gnu_escape_in_line(src, pos + 1)?
+    } catch {
+        // `read_class_atom` rejects the recursive escape once the bracket closes. Skip all of
+        // `\c\` so the second `\c` in `[\c\c]` cannot consume `]`; a following `\n` still stops
+        // the caller on the next iteration as unterminated.
+        SedError { .. } => return 3u64,
+    }
+    if esc.found { return esc.next - pos }
+    1u64
+}
+
+/// Whether a newline ending a non-final `-e`/`-f` source was present in the file or inserted.
+@derive(Copy)
+priv enum BreakKind {
+    Physical,
+    Synthetic,
+}
+
+/// Byte offset and kind of one newline terminating a non-final `-e`/`-f` source.
+@derive(Copy)
+priv struct SourceBreak {
+    priv pos: u64,
+    priv kind: BreakKind,
+}
+
+/// Returns the boundary kind if byte offset `pos` terminates a non-final `-e`/`-f` source.
+priv fn par_break_at(breaks: [SourceBreak], pos: u64) -> Option<BreakKind> {
+    try {
+        let idx = breaks.binary_search_by { b => b.pos.cmp(pos) }?
+        .Some(breaks[idx].kind)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Reads a delimiter-terminated regex, honouring `[...]` classes (where the delimiter does not
+/// close it), POSIX `[:class:]` forms, and backslash escapes. Outside `[...]`, `\<delim>` becomes
+/// the delimiter itself and every other escape (including backslash-newline within one source,
+/// stopping as unterminated on a newline ending a non-final `-e`/`-f` source) keeps its
+/// backslash; inside `[...]`, backslashes follow `read_class_atom` so literal `[\]` and `[\/]`
+/// stay raw.
+priv fn par_scan_regex_bytes(src: [u8], mut st: ParState, delim: u8, subst: bool) -> Vec<u8> fails { SedError } {
+    let out: Vec<u8> = []
+    let in_br: bool = false
+    let br_chars: u64 = 0
+    let closed: bool = false
+    while st.pos < src.len {
+        let c: u8 = src[st.pos]
+        if c == '\n' { break }
+        if !in_br {
+            if c == delim {
+                st.pos += 1
+                closed = true
+                break
+            }
+            if c == '\\' {
+                st.pos += 1
+                if st.pos >= src.len() { break }
+                let e: u8 = src[st.pos]
+                if e == '\n' && par_break_at(st.breaks.view_of(), st.pos) is .Some(_) { break }
+                if e == delim {
+                    out.push(delim)
+                } else {
+                    out.push('\\')
+                    out.push(e)
+                }
+                st.pos += 1
+            } else if c == '[' {
+                out.push(c)
+                st.pos += 1
+                if st.pos < src.len && src[st.pos] == '^' {
+                    out.push('^')
+                    st.pos += 1
+                }
+                in_br = true
+                br_chars = 0
+            } else {
+                out.push(c)
+                st.pos += 1
+            }
+        } else {
+            if c == '\\' {
+                let take: u64 = if st.posix {
+                    if st.pos + 1u64 >= src.len() || src[st.pos + 1u64] == '\n' { 0u64 } else { 1u64 }
+                } else {
+                    par_bracket_escape_len(src, st.pos)
+                }
+                if take == 0u64 { break }
+                out.push_bytes(src[st.pos..st.pos + take])
+                st.pos += take
+                br_chars += 1
+            } else if c == ']' {
+                out.push(c)
+                st.pos += 1
+                if br_chars > 0 {
+                    in_br = false
+                    br_chars = 0
+                } else {
+                    br_chars = 1
+                }
+            } else if c == '[' && par_bracket_kind(src, st.pos) != 0u8 {
+                let kind: u8 = par_bracket_kind(src, st.pos)
+                out.push('[')
+                out.push(kind)
+                st.pos += 2
+                br_chars += 2
+                while st.pos < src.len {
+                    let d: u8 = src[st.pos]
+                    if d == '\n' { break }
+                    if d == kind && st.pos + 1 < src.len && src[st.pos + 1] == ']' {
+                        out.push(kind)
+                        out.push(']')
+                        st.pos += 2
+                        br_chars += 2
+                        break
+                    }
+                    out.push(d)
+                    st.pos += 1
+                    br_chars += 1
+                }
+            } else {
+                out.push(c)
+                st.pos += 1
+                br_chars += 1
+            }
+        }
+    }
+    if !closed {
+        if subst { fail make_error("unterminated `s' command") }
+        fail make_error("unterminated address regex")
+    }
+    out
+}
+
+/// Address regex flags are capital `I` (case fold) and `M` (multiline) only: lowercase `i` and
+/// `m` are the `i` command and an unknown command, exactly as GNU sed reads them.
+priv fn par_regex_tail(src: [u8], mut st: ParState) -> RegexFlags {
+    let icase: bool = false
+    let multiline: bool = false
+    if !st.posix {
+        while st.pos < src.len() {
+            let c: u8 = src[st.pos]
+            if c == 'I' {
+                icase = true
+                st.pos += 1u64
+            } else if c == 'M' {
+                multiline = true
+                st.pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix }
+}
+
+priv fn par_make_regex(mut st: ParState, pat: Vec<u8>, dialect: RegexDialect, flags: RegexFlags) -> Option<RegexId> fails { SedError } {
+    if pat.len() == 0 {
+        return .None
+    }
+    let cre: CompiledRegex = compile_sed_regex(pat, dialect, flags)?
+    let id: RegexId = RegexId { raw: st.prog.regexes.len().to_u32() }
+    st.prog.regexes.push(move cre)
+    .Some(id)
+}
+
+priv fn par_regex_addr(src: [u8], mut st: ParState, delim: u8, dialect: RegexDialect) -> Option<RegexId> fails { SedError } {
+    let pat: Vec<u8> = par_scan_regex_bytes(src, mut st, delim, false)?
+    let flags: RegexFlags = par_regex_tail(src, mut st)
+    if pat.len() == 0 && (flags.icase || flags.multiline) {
+        fail make_error("cannot specify modifiers on empty regexp")
+    }
+    par_make_regex(mut st, pat, dialect, flags)?
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+priv fn par_one_addr(src: [u8], mut st: ParState, dialect: RegexDialect) -> AddrKind fails { SedError } {
+    let c: u8 = src[st.pos]
+    if std.text.is_ascii_digit(c) {
+        let first = par_number(src, mut st)
+        if st.pos < src.len() && src[st.pos] == '~' {
+            st.pos += 1
+            if st.pos >= src.len() || !std.text.is_ascii_digit(src[st.pos]) {
+                fail make_error("unexpected `,'")
+            }
+            if st.posix { fail make_error("invalid usage of ~ in --posix mode") }
+            let step = par_number(src, mut st)
+            if step > 0 { return .Step { first, step } }
+        }
+        return .Line(first)
+    }
+    if c == '$' {
+        st.pos += 1
+        return AddrKind.Last
+    }
+    if c == '/' {
+        st.pos += 1
+        return AddrKind.Regex { re: par_regex_addr(src, mut st, '/', dialect)? }
+    }
+    if c == '\\' {
+        st.pos += 1
+        if st.pos >= src.len || src[st.pos] == '\n' {
+            fail make_error("unterminated address regex")
+        }
+        let delim: u8 = src[st.pos]
+        st.pos += 1
+        return AddrKind.Regex { re: par_regex_addr(src, mut st, delim, dialect)? }
+    }
+    fail make_error("unexpected `,'")
+}
+
+/// Parses `[addr1][,addr2]`; blanks and `!` are left to the caller.
+priv fn par_addr_range(src: [u8], mut st: ParState, dialect: RegexDialect) -> AddrRange fails { SedError } {
+    par_skip_blanks(src, mut st)
+    if st.pos >= src.len || !par_starts_addr(src[st.pos]) {
+        return AddrRange {}
+    }
+    let a1: AddrKind = par_one_addr(src, mut st, dialect)?
+    par_skip_blanks(src, mut st)
+    if st.pos < src.len && src[st.pos] == ',' {
+        st.pos += 1
+        par_skip_blanks(src, mut st)
+        if st.pos >= src.len {
+            fail make_error("unexpected `,'")
+        }
+        let c2: u8 = src[st.pos]
+        let a2: AddrKind = if c2 == '+' {
+            if st.posix { fail make_error("invalid usage of +N in --posix mode") }
+            st.pos += 1
+            if st.pos >= src.len || !std.text.is_ascii_digit(src[st.pos]) {
+                fail make_error("unexpected `,'")
+            }
+            AddrKind.RelPlus { offset: par_number(src, mut st) }
+        } else if c2 == '~' {
+            if st.posix { fail make_error("invalid usage of ~N in --posix mode") }
+            st.pos += 1
+            if st.pos >= src.len || !std.text.is_ascii_digit(src[st.pos]) {
+                fail make_error("unexpected `,'")
+            }
+            AddrKind.RelMult { mult: par_number(src, mut st) }
+        } else {
+            if !par_starts_addr(c2) {
+                fail make_error("unexpected `,'")
+            }
+            par_one_addr(src, mut st, dialect)?
+        }
+        if (a1 is .Line { n: 0u64 }) && (st.posix || !(a2 is .Regex { .. })) {
+            fail make_error("invalid usage of line address 0")
+        }
+        let slot: u32 = st.prog.num_range_slots
+        st.prog.num_range_slots += 1
+        par_skip_blanks(src, mut st)
+        return AddrRange { spec: .Range { a1, a2, slot }, negated: false }
+    }
+    if a1 is .Line { n: 0u64 } {
+        fail make_error("invalid usage of line address 0")
+    }
+    AddrRange { spec: .One { addr: a1 }, negated: false }
+}
+
+// ---------------------------------------------------------------------------
+// Command text scanning
+// ---------------------------------------------------------------------------
+
+/// How `a`/`i`/`c` text began: after `\<LF>` (or without `\`), or inline right after `\`.
+/// For `.InlineLead`, only the end-of-text scan skips pairing a leading `\` against the next
+/// byte; the `\` stays in the slice so the decoder still pairs it (for example `1a\\x` -> `x`).
+@derive(Copy)
+priv enum TextStart {
+    Standard,
+    InlineLead,
+}
+
+/// Scans `a`/`i`/`c` text to the first bare newline, physical non-final source end, or EOF in one
+/// pass, stripping any continuation `\` right before a synthetic `-e`/`-f` source break (failing
+/// `incomplete command` under `--posix` on an unpaired trailing `\` at a synthetic break or EOF).
+/// Returns the collected text raw on an unpaired trailing `\` at EOF, or decodes it via
+/// `par_decode_gnu_bytes` with `.Reject`.
+priv fn par_scan_text(
+    src: [u8], mut st: ParState, text_start: TextStart,
+) -> std.bytes.Bytes fails { SedError } {
+    let start: u64 = st.pos
+    let end: u64 = if text_start is .InlineLead && start < src.len() && src[start] == '\\' {
+        start + 1u64
+    } else {
+        start
+    }
+    let chunk_start: u64 = start
+    let stripped: std.bytes.Bytes = std.bytes.Bytes.new()
+    let text_end: u64 = loop {
+        if end >= src.len() || src[end] == '\n' {
+            st.pos = end
+            break end
+        }
+        if src[end] == '\\' {
+            let next: u64 = end + 1u64
+            if next >= src.len() {
+                st.pos = src.len()
+                if st.posix { fail make_error("incomplete command") }
+                if chunk_start == start { return bytes_own(src[start..end]) }
+                stripped.push_bytes(src[chunk_start..end])
+                return stripped
+            }
+            if src[next] == '\n' {
+                match par_break_at(st.breaks.view_of(), next) {
+                    .Some(.Synthetic) => {
+                        if st.posix { fail make_error("incomplete command") }
+                        stripped.push_bytes(src[chunk_start..end])
+                        chunk_start = next
+                    }
+                    .Some(.Physical) => {
+                        // Keep physical `\<LF>` in this source's text while leaving `st.pos` on
+                        // `'\n'` so `par_expect_end` accepts the next source's command.
+                        st.pos = next
+                        break next + 1u64
+                    }
+                    .None => ()
+                }
+            }
+            end += 2u64
+        } else {
+            end += 1u64
+        }
+    }
+    let slice: [u8] = if chunk_start == start {
+        src[start..text_end]
+    } else {
+        stripped.push_bytes(src[chunk_start..text_end])
+        stripped.view_of()
+    }
+    std.bytes.Bytes.from_vec(par_decode_gnu_bytes(slice, .Reject)?)
+}
+
+/// Read one `s` replacement or `y` operand up to its unescaped delimiter. Only `\<delim>` when
+/// `delim != '&'` is unescaped here; every other escape, including `\&` and backslash-newline,
+/// stays raw for the decoder (matching GNU sed 4.9, so `s&a&\c\&&` stays recursive).
+/// Returns `.None` on a bare newline, an escaped newline ending a non-final `-e`/`-f` source, or
+/// end of input before the closing delimiter.
+priv fn par_scan_operand_bytes(src: [u8], mut st: ParState, delim: u8) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    while st.pos < src.len() {
+        let c: u8 = src[st.pos]
+        if c == '\n' { return .None }
+        if c == delim {
+            st.pos += 1u64
+            return .Some(out)
+        }
+        if c == '\\' {
+            st.pos += 1u64
+            if st.pos >= src.len() { return .None }
+            let e: u8 = src[st.pos]
+            if e == '\n' && par_break_at(st.breaks.view_of(), st.pos) is .Some(_) { return .None }
+            if e == delim && delim != '&' {
+                out.push(delim)
+            } else {
+                out.push('\\')
+                out.push(e)
+            }
+            st.pos += 1u64
+        } else {
+            out.push(c)
+            st.pos += 1u64
+        }
+    }
+    .None
+}
+
+/// Decode one already sliced operand or text block so escapes cannot cross its delimiter or end.
+priv fn par_decode_gnu_bytes(raw: [u8], escaped_lf: EscapedLf) -> Vec<u8> fails { SedError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c != '\\' {
+            out.push(c)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= raw.len() { break }
+        let esc: SedEscape = gnu_escape(raw, i, escaped_lf)?
+        if esc.found {
+            out.push(esc.val)
+            i = esc.next
+        } else {
+            out.push(raw[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn par_scan_y(src: [u8], mut st: ParState, delim: u8) -> Vec<u8> fails { SedError } {
+    let .Some(raw) = par_scan_operand_bytes(src, mut st, delim) else {
+        fail make_error("unterminated `y' command")
+    }
+    par_decode_gnu_bytes(raw.view_of(), .Allow)?
+}
+
+// ---------------------------------------------------------------------------
+// s/// and y///
+// ---------------------------------------------------------------------------
+
+priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fails { SedError } {
+    if st.pos >= src.len || src[st.pos] == '\n' {
+        fail make_error("unterminated `s' command")
+    }
+    let delim: u8 = src[st.pos]
+    st.pos += 1
+    let pat: Vec<u8> = par_scan_regex_bytes(src, mut st, delim, true)?
+    let .Some(raw) = par_scan_operand_bytes(src, mut st, delim) else {
+        fail make_error("unterminated `s' command")
+    }
+    let parts: Vec<ReplPart> = []
+    let lit: Vec<u8> = []
+    let only_lit: bool = true
+    let max_group: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let c: u8 = raw[pos]
+        let part: Option<ReplPart> = .None
+        // When `delim == '&'`, `par_scan_operand_bytes` keeps `\&` escaped; no bare `&` occurs.
+        if c == '&' {
+            part = .Some(.WholeMatch)
+            pos += 1u64
+        } else if c == '\\' {
+            pos += 1u64
+            if pos >= raw.len() { break }
+            let e: u8 = raw[pos]
+            pos += 1u64
+            if e == '\n' {
+                lit.push('\n')
+            } else if e == '0' {
+                part = .Some(.WholeMatch)
+            } else if e >= '1' && e <= '9' {
+                let idx: u8 = e - '0'
+                if idx > max_group { max_group = idx }
+                part = .Some(.Group { idx })
+            } else if e == 'u' && !st.posix {
+                part = .Some(.Case { kind: .UpperNext })
+            } else if e == 'l' && !st.posix {
+                part = .Some(.Case { kind: .LowerNext })
+            } else if e == 'U' && !st.posix {
+                part = .Some(.Case { kind: .UpperAll })
+            } else if e == 'L' && !st.posix {
+                part = .Some(.Case { kind: .LowerAll })
+            } else if e == 'E' && !st.posix {
+                part = .Some(.Case { kind: .EndCase })
+            } else {
+                let esc = gnu_escape(raw.view_of(), pos - 1u64, .Allow)?
+                if esc.found {
+                    lit.push(esc.val)
+                    pos = esc.next
+                } else {
+                    lit.push(e)
+                }
+            }
+        } else {
+            lit.push(c)
+            pos += 1u64
+        }
+        match part {
+            .Some(p) => {
+                if lit.len() > 0u64 {
+                    parts.push(.Literal { bytes: std.bytes.Bytes.from_vec(move lit) })
+                    lit = []
+                }
+                only_lit = false
+                parts.push(move p)
+            },
+            .None => (),
+        }
+    }
+    let plain: std.bytes.Bytes = if only_lit {
+        let tmp = lit.clone()
+        std.bytes.Bytes.from_vec(move tmp)
+    } else { std.bytes.Bytes.new() }
+    if lit.len() > 0 {
+        parts.push(.Literal { bytes: std.bytes.Bytes.from_vec(move lit) })
+    }
+    let global: bool = false
+    let print: bool = false
+    let icase: bool = false
+    let multiline: bool = false
+    let nth: u64 = 0u64
+    let write_file: Option<WriteFileId> = .None
+    loop {
+        par_skip_blanks(src, mut st)
+        if st.pos >= src.len { break }
+        let f: u8 = src[st.pos]
+        if f == 'g' {
+            if global { fail make_error("multiple `g' options to `s' command") }
+            global = true
+            st.pos += 1
+        } else if f == 'p' {
+            print = true
+            st.pos += 1
+        } else if f == 'i' || f == 'I' {
+            if st.posix { fail make_error("unknown option to `s'") }
+            icase = true
+            st.pos += 1
+        } else if f == 'm' || f == 'M' {
+            if st.posix { fail make_error("unknown option to `s'") }
+            multiline = true
+            st.pos += 1
+        } else if std.text.is_ascii_digit(f) {
+            if nth > 0u64 {
+                fail make_error("multiple number options to `s' command")
+            }
+            let n: u64 = par_number(src, mut st)
+            if n == 0 {
+                fail make_error("number option to `s' command may not be zero")
+            }
+            nth = n
+        } else if f == 'w' {
+            st.pos += 1
+            let name = st.scan_filename(src)?
+            write_file = .Some(WriteFileId {
+                raw: intern_filename(mut st.write_file_ids, move name),
+            })
+            break
+        } else if f == '\n' || f == ';' || f == '}' || f == '#' {
+            break
+        } else {
+            fail make_error("unknown option to `s'")
+        }
+    }
+    if pat.len() == 0 && (icase || multiline) {
+        fail make_error("cannot specify modifiers on empty regexp")
+    }
+    let re: Option<RegexId> = if pat.len() > 0 {
+        let flags: RegexFlags = RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix }
+        let cre: CompiledRegex = compile_sed_regex(pat, dialect, flags)?
+        if cre.num_groups < max_group {
+            fail make_error("invalid reference on `s' command's RHS")
+        }
+        let id: RegexId = RegexId { raw: st.prog.regexes.len().to_u32() }
+        st.prog.regexes.push(move cre)
+        .Some(id)
+    } else {
+        .None
+    }
+    let sid: SubstId = SubstId { raw: st.prog.substs.len().to_u32() }
+    st.prog.substs.push(SubstCmd {
+        re,
+        repl: move parts,
+        global,
+        nth,
+        print,
+        write_file,
+        icase,
+        multiline,
+        max_group,
+        is_plain_literal: only_lit,
+        plain_repl: move plain,
+    })
+    Op.Subst { subst_id: sid }
+}
+
+priv fn par_translit(src: [u8], mut st: ParState) -> Op fails { SedError } {
+    if st.pos >= src.len || src[st.pos] == '\n' {
+        fail make_error("unterminated `y' command")
+    }
+    let delim: u8 = src[st.pos]
+    st.pos += 1
+    let from: Vec<u8> = par_scan_y(src, mut st, delim)?
+    let to: Vec<u8> = par_scan_y(src, mut st, delim)?
+    if from.len() != to.len() {
+        fail make_error("strings for `y' command are different lengths")
+    }
+    let lut: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        lut[i] = i.to_u8()
+    }
+    for i in 0..from.len() {
+        lut[from[i].to_u64()] = to[i]
+    }
+    let lid: LutId = LutId { raw: st.prog.luts.len().to_u32() }
+    st.prog.luts.push(move lut)
+    Op.Translit { lut_id: lid }
+}
+
+// ---------------------------------------------------------------------------
+// Command dispatch
+// ---------------------------------------------------------------------------
+
+/// Whether `cmd` is a GNU-only command rejected under `--posix` / `POSIXLY_CORRECT`.
+@inline
+priv fn par_is_gnu_only_cmd(cmd: u8) -> bool {
+    cmd == 'Q' || cmd == 'T' || cmd == 'R' || cmd == 'W' || cmd == 'F' || cmd == 'z'
+}
+
+/// The command letter is at `st.pos`; addresses and `!` have already been consumed.
+priv fn par_command(src: [u8], mut st: ParState, cmd: u8, dialect: RegexDialect, line_wrap: u64, addr: AddrRange) -> Option<Op> fails { SedError } {
+    if st.posix && par_is_gnu_only_cmd(cmd) {
+        let cs: str = par_byte_str(cmd)
+        fail make_error("unknown command: `$cs'")
+    }
+    st.pos += 1
+    if cmd == 's' { return .Some(par_subst(src, mut st, dialect)?) }
+    if cmd == 'y' { return .Some(par_translit(src, mut st)?) }
+    if cmd == 'a' || cmd == 'i' || cmd == 'c' {
+        par_skip_blanks(src, mut st)
+        if st.pos >= src.len || src[st.pos] == '\n' {
+            fail make_error("expected \\ after `a', `c' or `i'")
+        }
+        let empty_bs: bool = false
+        let text_start: TextStart = .Standard
+        if src[st.pos] == '\\' {
+            st.pos += 1
+            if st.pos >= src.len() {
+                empty_bs = true
+            } else if src[st.pos] == '\n' {
+                if st.posix && par_break_at(st.breaks.view_of(), st.pos) is .Some(.Synthetic) {
+                    fail make_error("incomplete command")
+                }
+                st.pos += 1
+            } else {
+                text_start = .InlineLead
+            }
+        } else if st.posix {
+            fail make_error("expected \\ after `a', `c' or `i'")
+        }
+        let text: Option<TextId> = if empty_bs {
+            .None
+        } else {
+            let body: std.bytes.Bytes = par_scan_text(src, mut st, text_start)?
+            let tid: TextId = TextId { raw: st.prog.texts.len().to_u32() }
+            st.prog.texts.push(move body)
+            .Some(tid)
+        }
+        if cmd == 'a' { return .Some(Op.Append { text }) }
+        if cmd == 'i' { return .Some(Op.Insert { text }) }
+        return .Some(Op.Change { text })
+    }
+    if cmd == 'r' || cmd == 'R' || cmd == 'w' || cmd == 'W' {
+        let name = st.scan_filename(src)?
+        if cmd == 'r' {
+            let path_id: ReadFileId = ReadFileId { raw: st.prog.read_files.len().to_u32() }
+            st.prog.read_files.push(move name)
+            return .Some(Op.ReadFile { path_id })
+        }
+        if cmd == 'R' {
+            let id = ReadLineFileId {
+                raw: intern_filename(mut st.read_line_file_ids, move name),
+            }
+            return .Some(.ReadLine(id))
+        }
+        let id = WriteFileId { raw: intern_filename(mut st.write_file_ids, move name) }
+        if cmd == 'w' { return .Some(.WriteFile(id)) }
+        return .Some(.WriteFirstLine(id))
+    }
+    if cmd == 'b' || cmd == 't' || cmd == 'T' {
+        par_skip_blanks(src, mut st)
+        let lbl: str = par_label(src, mut st)
+        let kind: ParJumpKind = if cmd == 'b' { .Branch } else if cmd == 't' { .TestBranch } else { .TestFailBranch }
+        let at: u32 = par_emit(mut st, addr, par_branch_op(kind))
+        st.pending.push(ParPending { at, label: move lbl, kind })
+        return .None
+    }
+    if cmd == ':' {
+        if !(addr.spec is .Any) || addr.negated {
+            fail make_error(": doesn't want any addresses")
+        }
+        par_skip_blanks(src, mut st)
+        let lbl: str = par_label(src, mut st)
+        if lbl.len == 0 {
+            fail make_error("\":\" lacks a label")
+        }
+        let target: u32 = st.prog.instrs.len().to_u32()
+        st.labels.push(ParLabel { name: move lbl, target })
+        return .None
+    }
+    if cmd == 'l' {
+        par_skip_blanks(src, mut st)
+        let width: u64 = line_wrap
+        if st.pos < src.len && std.text.is_ascii_digit(src[st.pos]) {
+            if st.posix { fail make_error("extra characters after command") }
+            width = par_number(src, mut st)
+        }
+        return .Some(Op.List { width })
+    }
+    if cmd == 'q' || cmd == 'Q' {
+        if addr.spec is .Range { .. } {
+            fail make_error("command only uses one address")
+        }
+        par_skip_blanks(src, mut st)
+        let code: u8 = 0u8
+        if st.pos < src.len && std.text.is_ascii_digit(src[st.pos]) {
+            if st.posix { fail make_error("extra characters after command") }
+            let n: u64 = par_number(src, mut st)
+            code = n.to_u8()
+        }
+        if cmd == 'q' { return .Some(Op.Quit { code }) }
+        return .Some(Op.QuitSilent { code })
+    }
+    if cmd == 'd' { return .Some(Op.Delete) }
+    if cmd == 'D' { return .Some(Op.DeleteFirstLine) }
+    if cmd == 'p' { return .Some(Op.Print) }
+    if cmd == 'P' { return .Some(Op.PrintFirstLine) }
+    if cmd == 'n' { return .Some(Op.Next) }
+    if cmd == 'N' { return .Some(Op.NextAppend) }
+    if cmd == 'h' { return .Some(Op.HoldCopy) }
+    if cmd == 'H' { return .Some(Op.HoldAppend) }
+    if cmd == 'g' { return .Some(Op.GetCopy) }
+    if cmd == 'G' { return .Some(Op.GetAppend) }
+    if cmd == 'x' { return .Some(Op.Exchange) }
+    if cmd == '=' { return .Some(Op.LineNum) }
+    if cmd == 'F' { return .Some(Op.FileName) }
+    if cmd == 'z' { return .Some(Op.ClearPS) }
+    let cs: str = par_byte_str(cmd)
+    fail make_error("unknown command: `$cs'")
+}
+
+// ---------------------------------------------------------------------------
+// Finalization
+// ---------------------------------------------------------------------------
+
+priv fn par_resolve_jumps(mut st: ParState) fails { SedError } {
+    let end_target: u32 = st.prog.instrs.len().to_u32()
+    // GNU sed 4.9 prepends both labels and pending jumps (in both default and `--posix` modes),
+    // so duplicate labels resolve to the last definition and multiple undefined jumps report the
+    // last missing label (e.g. `b foo bar` reports `ar`).
+    let use_map: bool = st.labels.len() > 8u64 && st.pending.len() > 8u64
+    let label_map: Map<str, u32> = Map.new()
+    if use_map {
+        // Insert in forward order so the last duplicate label wins, matching the backward scan.
+        for j in 0..st.labels.len() {
+            label_map.insert(st.labels[j].name.clone(), st.labels[j].target)
+        }
+    }
+    let i: u64 = st.pending.len()
+    while i > 0u64 {
+        i -= 1u64
+        let at: u64 = st.pending[i].at.to_u64()
+        let kind: ParJumpKind = st.pending[i].kind
+        let numbered: bool = st.pending[i].label.len > 0
+        let target: u32 = end_target
+        if numbered {
+            let found: bool = false
+            if use_map {
+                if label_map.get_cloned(st.pending[i].label) is .Some(t) {
+                    target = t
+                    found = true
+                }
+            } else {
+                let j: u64 = st.labels.len()
+                while j > 0u64 {
+                    j -= 1u64
+                    if st.labels[j].name == st.pending[i].label {
+                        target = st.labels[j].target
+                        found = true
+                        break
+                    }
+                }
+            }
+            if !found {
+                fail make_error_code("can't find label for jump to `${st.pending[i].label}'", 4u8)
+            }
+        }
+        match kind {
+            .Branch => { st.prog.instrs[at].op = Op.Branch { target } },
+            .TestBranch => { st.prog.instrs[at].op = Op.TestBranch { target } },
+            .TestFailBranch => { st.prog.instrs[at].op = Op.TestFailBranch { target } },
+        }
+    }
+}
+
+priv fn par_parse_script(src: [u8], mut st: ParState, dialect: RegexDialect, line_wrap: u64) fails { SedError } {
+    loop {
+        par_skip_seps(src, mut st)
+        if st.pos >= src.len { break }
+        let addr: AddrRange = par_addr_range(src, mut st, dialect)?
+        par_skip_blanks(src, mut st)
+        if st.pos < src.len && src[st.pos] == '!' {
+            addr.negated = true
+            st.pos += 1
+            par_skip_blanks(src, mut st)
+            if st.pos < src.len && src[st.pos] == '!' {
+                fail make_error("multiple `!'s")
+            }
+        }
+        if st.pos >= src.len {
+            fail make_error("missing command")
+        }
+        let cmd: u8 = src[st.pos]
+        if cmd == '#' {
+            fail make_error("comments don't accept any addresses")
+        }
+        if cmd == '{' {
+            st.pos += 1
+            let at: u32 = par_emit(mut st, addr, Op.JumpIfNo { target: 0u32 })
+            st.blocks.push(at)
+        } else if cmd == '}' {
+            st.pos += 1
+            if !(addr.spec is .Any) || addr.negated {
+                fail make_error("unexpected `}'")
+            }
+            if st.blocks.len() == 0 {
+                fail make_error("unexpected `}'")
+            }
+            let last: u64 = st.blocks.len() - 1
+            let at: u32 = st.blocks[last]
+            st.blocks.truncate(last)
+            let target: u32 = st.prog.instrs.len().to_u32()
+            st.prog.instrs[at.to_u64()].op = Op.JumpIfNo { target }
+            par_expect_end(src, mut st)?
+        } else {
+            let op: Option<Op> = par_command(src, mut st, cmd, dialect, line_wrap, addr)?
+            match op {
+                .Some(instr) => {
+                    let _ = par_emit(mut st, addr, instr)
+                    par_expect_end(src, mut st)?
+                },
+                // `b`, `t`, `T`, and `:` intentionally skip `par_expect_end`: in GNU sed 4.9 (both
+                // default and `--posix`), a label ends at whitespace, `;`, `\n`, `}`, or `#`, and
+                // the next non-blank token starts a new command (e.g. `:lbl p`, `:a s/x//;ta`, and
+                // `:foo;q;b foo bar` reads `bar` as `b ar`). `{:lbl}p` still fails on `}` above.
+                .None => (),
+            }
+        }
+    }
+    if st.blocks.len() > 0 {
+        fail make_error("unmatched `{'")
+    }
+}
+
+priv fn parse_program(
+    script_bytes: [u8], move breaks: Vec<SourceBreak>, cfg: CliConfig,
+) -> Program fails { SedError } {
+    let initial: Program = empty_program(cfg.quiet)
+    if script_bytes.len >= 2 && script_bytes[0] == '#' && script_bytes[1] == 'n' {
+        initial.quiet = true
+    }
+    let st0: ParState = ParState {
+        pos: 0u64,
+        prog: move initial,
+        labels: [],
+        pending: [],
+        blocks: [],
+        posix: cfg.posix,
+        null_data: cfg.sep is .Nul,
+        breaks: move breaks,
+        write_file_ids: std.Map.new(),
+        read_line_file_ids: std.Map.new(),
+    }
+    par_parse_script(script_bytes, mut st0, cfg.dialect, cfg.line_wrap)?
+    par_resolve_jumps(mut st0)?
+    let ParState { prog, write_file_ids, read_line_file_ids, .. } = move st0
+    prog.write_files = into_interned_paths(move write_file_ids)
+    prog.read_line_files = into_interned_paths(move read_line_file_ids)
+    let plan: FastPlan = analyze_fast_plan(prog, cfg)
+    prog.fast_plan = plan
+    prog
+}

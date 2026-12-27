@@ -1,0 +1,952 @@
+/// Unit, precision, pacing/cancel, reconfiguration, overflow, and zero-alloc tests for `Limiter`.
+namespace ratelimit
+
+priv fn must_rate_every(interval_ns: u64) -> Rate {
+    match (try Rate.every(interval_ns)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+}
+
+priv fn must_rate_per_period(tokens: u64, period_ns: u64) -> Rate {
+    match (try Rate.per_period(tokens, period_ns)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+}
+
+priv fn must_reserved(dec: ReserveDecision) -> Reservation {
+    match dec {
+        .Reserved(r) => r,
+        _ => {
+            assert false
+            Reservation {
+                issued_at_ns: 0,
+                wait_ns: 0,
+                ready_at_ns: 0,
+                weight: 0,
+                cost_hi: 0,
+                cost_lo: 0,
+                cost_rem: 0,
+                rate_num: 0,
+                rate_den: 1,
+                zero_rate: false,
+            }
+        },
+    }
+}
+
+test "Rate canonicalizes fractions and rejects zero period" {
+    assert (try Rate.per_period(10, 0)).is_err()
+    assert (try Rate.every(0)).is_err()
+
+    let r1: Rate = Rate.per_second(100)
+    assert r1.tokens() == 1 && r1.period_ns() == 10_000_000
+    assert r1.interval_ns() == .Some(10_000_000)
+
+    let r2: Rate = Rate.per_minute(60)
+    assert r2 == Rate.per_second(1)
+    assert r2.interval_ns() == .Some(NS_PER_SEC)
+
+    let r3: Rate = Rate.per_hour(3600)
+    assert r3 == Rate.per_second(1)
+
+    let r4: Rate = Rate.per_second(3)
+    assert r4.tokens() == 3 && r4.period_ns() == NS_PER_SEC
+    assert r4.interval_ns() == .None
+
+    let r5: Rate = Rate.per_second(2_000_000_000)
+    assert r5.tokens() == 2 && r5.period_ns() == 1
+
+    assert Rate.per_second(0).is_zero()
+    assert Rate.per_minute(0).is_zero()
+    assert Rate.per_hour(0).is_zero()
+    assert Rate.unlimited().is_unlimited()
+    assert !Rate.unlimited().is_zero()
+    assert !Rate.zero().is_unlimited()
+}
+
+test "Limiter enforces burst, steady-state replenishment, and exact retry_after_ns" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 3 })
+    assert lim.available_tokens(0) == 3
+
+    // Consume full burst at t = 0.
+    assert lim.allow(0)
+    assert lim.available_tokens(0) == 2
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert lim.available_tokens(0) == 0
+
+    // 4th request at t = 0 must deny with exact retry_after_ns = 100.
+    assert lim.check(0) == .Denied { retry_after_ns: 100 }
+    // At t = 99: still denied with retry_after_ns = 1.
+    assert lim.check(99) == .Denied { retry_after_ns: 1 }
+    // At t = 100: allowed.
+    assert lim.check(100) == .Allowed
+    assert lim.check(100) == .Denied { retry_after_ns: 100 }
+
+    // After long idle gap, bucket refills capped at burst = 3 (never exceeds burst).
+    assert lim.available_tokens(1_000_000) == 3
+    assert lim.allow_n(1_000_000, 3)
+    assert lim.available_tokens(1_000_000) == 0
+    assert lim.check(1_000_000) == .Denied { retry_after_ns: 100 }
+}
+
+test "Limiter handles weighted requests, zero weight, and exceeds-burst" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(50), burst: 5 })
+    assert lim.check_n(0, 0) == .Allowed
+    assert lim.available_tokens(0) == 5
+
+    assert lim.check_n(0, 6) == .ExceedsBurst
+    assert lim.available_tokens(0) == 5
+
+    assert lim.check_n(0, 4) == .Allowed
+    assert lim.available_tokens(0) == 1
+
+    // Need 3 tokens, have 1 -> missing 2 tokens = 100 ns.
+    assert lim.check_n(0, 3) == .Denied { retry_after_ns: 100 }
+    assert lim.check_n(99, 3) == .Denied { retry_after_ns: 1 }
+    assert lim.check_n(100, 3) == .Allowed
+    assert lim.available_tokens(100) == 0
+}
+
+test "Limiter exact rational rates have zero drift and support >1 token/ns" {
+    // 3 tokens per 10 ns, burst 3.
+    let lim: Limiter = Limiter.new(Config {
+        rate: must_rate_per_period(3, 10),
+        burst: 3,
+    })
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert lim.allow(0)
+    // Next token needs 10/3 = 3.333... ns -> ceil = 4 ns.
+    assert lim.check(0) == .Denied { retry_after_ns: 4 }
+    assert lim.check(3) == .Denied { retry_after_ns: 1 }
+    assert lim.check(4) == .Allowed
+
+    // Verify long-run zero drift over 100 seconds for 3 tokens/sec (1_000_000_000 / 3).
+    // With burst >= 2, stepping to retry_after_ns keeps the bucket non-full so sub-nanosecond
+    // fractional debt is preserved across every token without rounding drift.
+    let r3: Limiter = Limiter.new(Config { rate: Rate.per_second(3), burst: 2 })
+    let admitted: u64 = 0
+    let t: u64 = 0
+    while t < 100 * NS_PER_SEC {
+        match r3.check(t) {
+            .Allowed => { admitted += 1 },
+            .Denied { retry_after_ns } => { t += retry_after_ns },
+            .ExceedsBurst => { assert false; break },
+        }
+    }
+    // Initial burst 2 at t=0 + 299 replenishments in (0, 100s) = 301; the 302nd arrives at exact 100s.
+    assert admitted == 301
+    assert r3.check(100 * NS_PER_SEC) == .Allowed
+
+    // > 1 token per nanosecond: 2 tokens per 1 ns, burst 4.
+    let fast: Limiter = Limiter.new(Config {
+        rate: Rate.per_second(2_000_000_000),
+        burst: 4,
+    })
+    assert fast.allow_n(0, 4)
+    assert fast.check(0) == .Denied { retry_after_ns: 1 }
+    // At t = 1 ns, 2 tokens refilled!
+    assert fast.available_tokens(1) == 2
+    assert fast.allow(1)
+    assert fast.allow(1)
+    assert fast.check(1) == .Denied { retry_after_ns: 1 }
+}
+
+test "Limiter pacing reservations and cancel preserve burst safety" {
+    // burst = 1, tau = 10 ns.
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 1 })
+
+    let r_a: Reservation = must_reserved(lim.reserve(0, 100))
+    assert r_a.is_ready() && r_a.wait_ns == 0 && r_a.ready_at_ns == 0
+
+    let r_b: Reservation = must_reserved(lim.reserve(0, 100))
+    assert !r_b.is_ready() && r_b.wait_ns == 10 && r_b.ready_at_ns == 10
+
+    let r_c: Reservation = must_reserved(lim.reserve(0, 100))
+    assert r_c.wait_ns == 20 && r_c.ready_at_ns == 20
+
+    // Request with max_wait_ns = 25 cannot fit (needs 30 ns).
+    assert lim.reserve(0, 25) == .Denied { retry_after_ns: 30 }
+
+    // Cancel B while C is scheduled after B: B's tokens cannot be restored because C already
+    // occupies t = 20 and burst = 1.
+    lim.cancel(0, r_b)
+    assert lim.reserve(0, 25) == .Denied { retry_after_ns: 30 }
+
+    // Cancel C (the latest reservation): C's 10 ns IS restored!
+    lim.cancel(0, r_c)
+    let r_d: Reservation = must_reserved(lim.reserve(0, 25))
+    assert r_d.wait_ns == 20 && r_d.ready_at_ns == 20
+
+    // Cancelling after ready_at_ns is a no-op.
+    lim.cancel(25, r_d)
+    assert lim.check(25) == .Denied { retry_after_ns: 5 }
+}
+
+test "Limiter handles zero rate, burst=0, unlimited rate, and live reconfiguration" {
+    let z: Limiter = Limiter.new(Config { rate: Rate.zero(), burst: 2 })
+    assert z.allow(0)
+    assert z.allow(0)
+    assert z.check(1_000_000_000) == .ExceedsBurst
+    assert z.reserve(1_000_000_000, std.u64.MAX) == .ExceedsBurst
+
+    let b0: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 0 })
+    assert b0.check(0) == .ExceedsBurst
+    assert b0.allow_n(0, 0)
+
+    let inf: Limiter = Limiter.new(Config.unlimited())
+    assert inf.allow_n(0, std.u64.MAX)
+    assert inf.available_tokens(0) == std.u64.MAX
+
+    // Live set_rate and set_burst.
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 10 })
+    assert lim.allow_n(0, 6) // 4 tokens left at t = 0
+    assert lim.available_tokens(0) == 4
+    // Lower burst to 2: tokens clamp to 2.
+    lim.set_burst(0, 2)
+    assert lim.available_tokens(0) == 2
+    // Speed up rate to 1 per 10 ns: still 2 tokens at t = 0, wait after draining is 10 ns.
+    lim.set_rate(0, must_rate_every(10))
+    assert lim.allow_n(0, 2)
+    assert lim.check(0) == .Denied { retry_after_ns: 10 }
+
+    // Reset restores full burst.
+    lim.reset()
+    assert lim.available_tokens(0) == 2
+}
+
+test "Limiter handles backwards clocks and extreme u64 overflow boundaries" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 2 })
+    assert lim.allow(1000)
+    assert lim.allow(1000)
+    // Backwards timestamp: never traps, never refunds tokens.
+    assert lim.check(500) == .Denied { retry_after_ns: 100 }
+    assert lim.check(0) == .Denied { retry_after_ns: 100 }
+    assert lim.available_tokens(500) == 0
+    // Forward to 1100 refills 1 token.
+    assert lim.check(1100) == .Allowed
+
+    // Timestamps at std.u64.MAX.
+    let hi_lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 2 })
+    assert hi_lim.allow(std.u64.MAX)
+    assert hi_lim.allow(std.u64.MAX)
+    assert hi_lim.check(std.u64.MAX) == .Denied { retry_after_ns: 100 }
+    // Reserve at u64.MAX saturates ready_at_ns safely without trapping.
+    let rr: Reservation = must_reserved(hi_lim.reserve(std.u64.MAX, 100))
+    assert rr.wait_ns == 100 && rr.ready_at_ns == std.u64.MAX
+
+    // Jump from 0 all the way to std.u64.MAX.
+    let jump_lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 2 })
+    assert jump_lim.allow_n(0, 2)
+    assert jump_lim.available_tokens(std.u64.MAX) == 2
+    assert jump_lim.allow_n(std.u64.MAX, 2)
+    assert jump_lim.check(std.u64.MAX) == .Denied { retry_after_ns: 100 }
+
+    // Huge 128-bit burst_time (burst = u64.MAX, tau = 1_000_000_000).
+    let huge: Limiter = Limiter.new(Config { rate: must_rate_every(NS_PER_SEC), burst: std.u64.MAX })
+    assert huge.available_tokens(0) == std.u64.MAX
+    assert huge.allow_n(0, std.u64.MAX)
+    assert huge.available_tokens(0) == 0
+    assert huge.check(0) == .Denied { retry_after_ns: NS_PER_SEC }
+    assert huge.check(NS_PER_SEC) == .Allowed
+
+    // Huge period_ns = u64.MAX, tokens = u64.MAX -> reduces to 1/1!
+    let r_max: Rate = must_rate_per_period(std.u64.MAX, std.u64.MAX)
+    assert r_max.tokens() == 1 && r_max.period_ns() == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_limiter_zero_alloc(mut lim: Limiter) -> u64 {
+    let allowed: u64 = 0
+    for i: u64 in 0..1000 {
+        if lim.allow(i * 10) {
+            allowed += 1
+        }
+        let _ = lim.check_n(i * 10, 1)
+    }
+    allowed
+}
+
+test "Limiter hot path performs zero heap allocations" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(20), burst: 4 })
+    let n: u64 = run_limiter_zero_alloc(mut lim)
+    assert n > 0
+}
+
+test "Limiter enforces 128-bit reservation debt without fast-path bypass" {
+    // Choose fast_tau = 10 and burst such that burst_time = burst * 10 = u64.MAX - 5 (< u64.MAX),
+    // so p.fast_tau > 0 is active. Reserving past burst_time pushes debt_hi to 1 with small debt_lo!
+    let burst: u64 = (std.u64.MAX - 5) / 10
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst })
+    assert lim.allow_n(0, burst)
+    assert lim.available_tokens(0) == 0
+    // Reserve 2 more tokens (20 ns past burst_time -> wraps lo past u64.MAX, setting debt_hi = 1!).
+    let r: Reservation = must_reserved(lim.reserve_n(0, 2, 100))
+    assert r.wait_ns == 20
+    // Must NOT bypass debt_hi == 1 on allow(), check(), or available_tokens()!
+    assert !lim.allow(0)
+    assert lim.check(0) == .Denied { retry_after_ns: 30 }
+    assert lim.available_tokens(0) == 0
+    assert lim.check(29) == .Denied { retry_after_ns: 1 }
+    assert lim.check(30) == .Allowed
+}
+
+test "Limiter cancel at u64.MAX saturation preserves later reservations and backwards clock safety" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let t0: u64 = std.u64.MAX - 10
+    let r_a: Reservation = must_reserved(lim.reserve(t0, 1000))
+    assert r_a.wait_ns == 0 && r_a.ready_at_ns == t0
+
+    // Both B and C saturate ready_at_ns to std.u64.MAX!
+    let r_b: Reservation = must_reserved(lim.reserve(t0, 1000))
+    assert r_b.wait_ns == 100 && r_b.ready_at_ns == std.u64.MAX
+    let r_c: Reservation = must_reserved(lim.reserve(t0, 1000))
+    assert r_c.wait_ns == 200 && r_c.ready_at_ns == std.u64.MAX
+
+    // Cancelling B while C is waiting after B must NOT restore B's tokens (would collide with C).
+    lim.cancel(t0, r_b)
+    assert lim.reserve(t0, 250) == .Denied { retry_after_ns: 300 }
+
+    // Cancelling C (the latest reservation) restores C's 100 ns cleanly.
+    lim.cancel(t0, r_c)
+    let r_d: Reservation = must_reserved(lim.reserve(t0, 250))
+    assert r_d.wait_ns == 200 && r_d.ready_at_ns == std.u64.MAX
+
+    // Backwards clock on cancel (now_ns < issued_at_ns) never underflows or traps.
+    lim.cancel(t0 - 50, r_d)
+    assert lim.reserve(t0, 250).is_reserved()
+}
+
+test "Limiter cancel preserves later reservations across u64.MAX exact and near boundaries" {
+    let lim_a: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let t_a: u64 = std.u64.MAX - 100u64
+    let ra_a: Reservation = must_reserved(lim_a.reserve(t_a, 1000))
+    let rb_a: Reservation = must_reserved(lim_a.reserve(t_a, 1000))
+    let rc_a: Reservation = must_reserved(lim_a.reserve(t_a, 1000))
+    assert ra_a.wait_ns == 0 && ra_a.ready_at_ns == t_a
+    assert rb_a.wait_ns == 100 && rb_a.ready_at_ns == std.u64.MAX
+    assert rc_a.wait_ns == 200 && rc_a.ready_at_ns == std.u64.MAX
+    lim_a.cancel(t_a, rb_a)
+    assert lim_a.check(t_a) == .Denied { retry_after_ns: 300 }
+    lim_a.cancel(t_a, rc_a)
+    assert lim_a.state.last_event_hi == 0u64 && lim_a.state.last_event_ns == std.u64.MAX
+    assert lim_a.check(t_a) == .Denied { retry_after_ns: 200 }
+
+    let lim_b: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let t_b: u64 = std.u64.MAX - 110u64
+    let ra_b: Reservation = must_reserved(lim_b.reserve(t_b, 1000))
+    let rb_b: Reservation = must_reserved(lim_b.reserve(t_b, 1000))
+    let rc_b: Reservation = must_reserved(lim_b.reserve(t_b, 1000))
+    assert ra_b.wait_ns == 0 && ra_b.ready_at_ns == t_b
+    assert rb_b.wait_ns == 100 && rb_b.ready_at_ns == std.u64.MAX - 10u64
+    assert rc_b.wait_ns == 200 && rc_b.ready_at_ns == std.u64.MAX
+    lim_b.cancel(t_b, rb_b)
+    assert lim_b.check(t_b) == .Denied { retry_after_ns: 300 }
+
+    let lim_c: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let t_c: u64 = std.u64.MAX
+    let ra_c: Reservation = must_reserved(lim_c.reserve(t_c, 1000))
+    let rb_c: Reservation = must_reserved(lim_c.reserve(t_c, 1000))
+    assert ra_c.wait_ns == 0 && ra_c.ready_at_ns == std.u64.MAX
+    assert rb_c.wait_ns == 100 && rb_c.ready_at_ns == std.u64.MAX
+    lim_c.cancel(t_c, ra_c)
+    assert lim_c.check(t_c) == .Denied { retry_after_ns: 200 }
+}
+
+test "Limiter cancel uses st.last_ns on backward clock near u64.MAX" {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let t0: u64 = std.u64.MAX - 50u64
+    let r_a: Reservation = must_reserved(lim.reserve(t0, 1000))
+    let r_b: Reservation = must_reserved(lim.reserve(t0, 1000))
+    let r_c: Reservation = must_reserved(lim.reserve(std.u64.MAX, 1000))
+    assert r_a.wait_ns == 0 && r_a.ready_at_ns == t0
+    assert r_b.wait_ns == 100 && r_b.ready_at_ns == std.u64.MAX
+    assert r_c.wait_ns == 150 && r_c.ready_at_ns == std.u64.MAX
+    lim.cancel(t0, r_b)
+    assert lim.check(std.u64.MAX) == .Denied { retry_after_ns: 250 }
+
+    let rep: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let p_a: Reservation = must_reserved(rep.reserve(t0, 1000))
+    let p_b: Reservation = must_reserved(rep.reserve(t0, 1000))
+    assert p_a.wait_ns == 0 && p_a.ready_at_ns == t0
+    assert p_b.wait_ns == 100 && p_b.ready_at_ns == std.u64.MAX
+    rep.set_rate(t0, must_rate_every(200))
+    let p_c: Reservation = must_reserved(rep.reserve(std.u64.MAX, 1000))
+    assert p_c.wait_ns == 350u64
+    let d_hi: u64 = rep.state.debt_hi
+    let d_lo: u64 = rep.state.debt_lo
+    rep.cancel(t0, p_b)
+    assert rep.state.debt_hi == d_hi && rep.state.debt_lo == d_lo
+}
+
+priv fn check_partial_cancel_parity(t: u64, ev0: (u64, u64), ev1: (u64, u64)) {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 10 })
+    let r_a: Reservation = must_reserved(lim.reserve_n(t, 10, 1000))
+    let r_b: Reservation = must_reserved(lim.reserve_n(t, 10, 1000))
+    let r_c: Reservation = must_reserved(lim.reserve_n(t, 1, 1000))
+    assert r_a.wait_ns == 0 && r_b.wait_ns == 100 && r_c.wait_ns == 110
+    assert lim.state.debt_lo == 210u64
+    assert (lim.state.last_event_hi, lim.state.last_event_ns) == ev0
+    lim.cancel(t, r_b)
+    assert lim.state.debt_lo == 120u64
+    assert (lim.state.last_event_hi, lim.state.last_event_ns) == ev0
+    lim.cancel(t, r_a)
+    assert lim.state.debt_lo == 120u64
+    lim.cancel(t, r_c)
+    assert lim.state.debt_lo == 110u64
+    assert (lim.state.last_event_hi, lim.state.last_event_ns) == ev1
+}
+
+test "Limiter partial cancel near u64.MAX matches t=0 parity" {
+    check_partial_cancel_parity(0u64, (0u64, 110u64), (0u64, 10u64))
+    check_partial_cancel_parity(std.u64.MAX - 50u64, (1u64, 59u64), (0u64, std.u64.MAX - 40u64))
+
+    let t: u64 = std.u64.MAX - 30u64
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 10 })
+    let r_a: Reservation = must_reserved(lim.reserve_n(t, 10, 1000))
+    let r_b: Reservation = must_reserved(lim.reserve_n(t, 10, 1000))
+    let r_c: Reservation = must_reserved(lim.reserve_n(t, 1, 1000))
+    assert r_a.wait_ns == 0 && r_b.wait_ns == 100 && r_c.wait_ns == 110
+    lim.cancel(t, r_b)
+    assert lim.state.last_event_hi == 1u64 && lim.state.last_event_ns == 79u64
+    assert lim.allow(std.u64.MAX)
+    assert lim.state.last_event_hi == 1u64
+        && lim.state.last_event_ns == 79u64
+        && !lim.state.debt_clamped
+}
+
+priv fn check_cross_rate_cancel_noop(t: u64) {
+    // Speedup: cancelling the middle reservation fb must not erode fc's paced slot.
+    let fast: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    let _ = must_reserved(fast.reserve(t, 1000))
+    let fb: Reservation = must_reserved(fast.reserve(t, 1000))
+    let fc: Reservation = must_reserved(fast.reserve(t, 1000))
+    fast.set_rate(t, must_rate_every(50))
+    assert fast.rate_gen == 1u64
+    let fast_snap: BucketState = fast.state
+    fast.cancel(t, fb)
+    fast.cancel(t, fc)
+    assert fast.state == fast_snap
+    assert fast.check(t) == .Denied { retry_after_ns: 150 }
+
+    let fp1: Reservation = must_reserved(fast.reserve(t, 1000))
+    let fp2: Reservation = must_reserved(fast.reserve_n(t, 1, 1000))
+    assert fp1.rate_gen == 1u64 && fp2.rate_gen == 1u64
+    fast.cancel(t, fp2)
+    fast.cancel(t, fp1)
+    assert fast.state == fast_snap
+
+    let slow: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    assert slow.allow(t)
+    let sb: Reservation = must_reserved(slow.reserve(t, 1000))
+    slow.set_rate(t, must_rate_every(200))
+    let slow_snap: BucketState = slow.state
+    slow.cancel(t, sb)
+    slow.cancel(std.u64.saturating_add(t, 5u64), sb)
+    assert slow.state == slow_snap
+
+    // Direct A -> B -> A round-trip.
+    let aba: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 1 })
+    assert aba.allow(t)
+    let aba_r: Reservation = must_reserved(aba.reserve(t, 100))
+    aba.set_rate(t, must_rate_every(20))
+    aba.set_rate(t, must_rate_every(10))
+    let aba_snap: BucketState = aba.state
+    aba.cancel(t, aba_r)
+    assert aba.state == aba_snap
+
+    // Multi-rate A -> B -> C -> A chain.
+    let abca: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 1 })
+    assert abca.allow(t)
+    let abca_r: Reservation = must_reserved(abca.reserve(t, 100))
+    abca.set_rate(t, must_rate_every(20))
+    abca.set_rate(t, must_rate_every(5))
+    abca.set_rate(t, must_rate_every(10))
+    let abca_snap: BucketState = abca.state
+    abca.cancel(t, abca_r)
+    assert abca.state == abca_snap
+
+    // finite -> unlimited -> finite; consume one token so a stale refund would be observable.
+    let fu: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 1 })
+    assert fu.allow(t)
+    let fur: Reservation = must_reserved(fu.reserve(t, 100))
+    fu.set_rate(t, Rate.unlimited())
+    fu.set_rate(t, must_rate_every(10))
+    assert fu.allow(t)
+    let fu_snap: BucketState = fu.state
+    fu.cancel(t, fur)
+    assert fu.state == fu_snap
+
+    let fz: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 1 })
+    assert fz.allow(t)
+    let fzr: Reservation = must_reserved(fz.reserve(t, 100))
+    fz.set_rate(t, Rate.zero())
+    fz.set_rate(t, must_rate_every(10))
+    let fz_snap: BucketState = fz.state
+    fz.cancel(t, fzr)
+    assert fz.state == fz_snap
+
+    let zf: Limiter = Limiter.new(Config { rate: Rate.zero(), burst: 2 })
+    let zfr: Reservation = must_reserved(zf.reserve(t, 0))
+    zf.set_rate(t, must_rate_every(10))
+    zf.set_rate(t, Rate.zero())
+    let zf_snap: BucketState = zf.state
+    zf.cancel(t, zfr)
+    assert zf.state == zf_snap && zf.state.debt_lo == 1u64
+}
+
+test "Limiter cancel is a no-op across rate changes and preserved across set_burst" {
+    check_cross_rate_cancel_noop(0u64)
+    check_cross_rate_cancel_noop(std.u64.MAX - 10u64)
+
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 4 })
+    assert lim.allow_n(0, 4)
+    let r: Reservation = must_reserved(lim.reserve_n(0, 2, 100))
+    lim.set_rate(0, must_rate_every(10))
+    lim.set_burst(0, 2)
+    assert lim.rate_gen == 0u64
+    lim.cancel(0, r)
+    assert lim.state.debt_lo == 20u64 && lim.state.last_event_ns == 0u64
+
+    let r2: Reservation = must_reserved(lim.reserve_n(0, 2, 100))
+    lim.set_burst(0, 6)
+    assert lim.rate_gen == 0u64
+    lim.cancel(0, r2)
+    assert lim.state.debt_lo == 60u64 && lim.state.last_event_ns == 0u64
+
+    // Burst shrink returning `state` to `bucket_state_new()` at t = 0 must still bump `rate_gen`
+    // on a subsequent rate round-trip (both finite-positive and zero-rate).
+    let fin_s: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 2 })
+    let fin_r: Reservation = must_reserved(fin_s.reserve(0, 0))
+    fin_s.set_burst(0, 1)
+    assert fin_s.state == bucket_state_new() && fin_s.used
+    fin_s.set_rate(0, must_rate_every(20))
+    fin_s.set_rate(0, must_rate_every(10))
+    assert fin_s.allow(0)
+    fin_s.cancel(0, fin_r)
+    assert !fin_s.allow(0)
+
+    let zero_s: Limiter = Limiter.new(Config { rate: Rate.zero(), burst: 2 })
+    let zero_r: Reservation = must_reserved(zero_s.reserve(0, 0))
+    zero_s.set_burst(0, 1)
+    assert zero_s.state == bucket_state_new() && zero_s.used
+    zero_s.set_rate(0, must_rate_every(10))
+    zero_s.set_rate(0, Rate.zero())
+    assert zero_s.allow(0)
+    zero_s.cancel(0, zero_r)
+    assert !zero_s.allow(0)
+
+    // Unlimited reservations leave `used == false` and cannot refund after switching to finite.
+    let unlim: Limiter = Limiter.new(Config { rate: Rate.unlimited(), burst: 2 })
+    let unlim_r: Reservation = must_reserved(unlim.reserve(0, 0))
+    unlim.set_rate(0, must_rate_every(10))
+    assert !unlim.used && unlim.rate_gen == 0u64
+    assert unlim.allow(0)
+    unlim.cancel(0, unlim_r)
+    assert unlim.available_tokens(0) == 1u64
+
+    // Same-rate set_burst must preserve a detached `last_event` tail after a non-latest cancel.
+    let tail: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 3 })
+    let ta: Reservation = must_reserved(tail.reserve_n(0, 3, 10))
+    let tb: Reservation = must_reserved(tail.reserve_n(0, 3, 10))
+    let _ = must_reserved(tail.reserve_n(0, 1, 10))
+    tail.cancel(0, tb)
+    assert tail.state.debt_lo == 5u64 && tail.state.last_event_ns == 4u64
+    tail.set_burst(0, 4)
+    assert tail.state.debt_lo == 6u64 && tail.state.last_event_ns == 4u64
+    let tail_snap: BucketState = tail.state
+    tail.cancel(0, ta)
+    assert tail.state == tail_snap
+
+    // Cancelling the latest event rolls `last_event` back to live debt (0 + (4 - 3) = 1), not
+    // Go's `res_event - res_cost` (4 - 1 = 3), so cancelling `ra` afterward restores 3 - 1 = 2.
+    let rb: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 3 })
+    let ra: Reservation = must_reserved(rb.reserve_n(0, 3, 10))
+    let rbb: Reservation = must_reserved(rb.reserve_n(0, 3, 10))
+    let rc: Reservation = must_reserved(rb.reserve_n(0, 1, 10))
+    rb.cancel(0, rbb)
+    assert rb.state.debt_lo == 5u64 && rb.state.last_event_ns == 4u64
+    rb.cancel(0, rc)
+    assert rb.state.debt_lo == 4u64 && rb.state.last_event_ns == 1u64
+    rb.cancel(0, ra)
+    assert rb.state.debt_lo == 2u64
+
+    // Exhausted `rate_gen == std.u64.MAX` fails `cancel` closed until `reset`.
+    let exh: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 2 })
+    assert exh.allow(0)
+    exh.rate_gen = std.u64.MAX - 1u64
+    exh.set_rate(0, must_rate_every(20))
+    assert exh.rate_gen == std.u64.MAX
+    let exh_r: Reservation = must_reserved(exh.reserve(0, 100))
+    assert exh_r.rate_gen == std.u64.MAX
+    let exh_snap: BucketState = exh.state
+    exh.cancel(0, exh_r)
+    assert exh.state == exh_snap
+    // A further rate change at `std.u64.MAX` must saturate rather than wrap, keeping `cancel` closed.
+    exh.set_rate(0, must_rate_every(10))
+    assert exh.rate_gen == std.u64.MAX
+    let exh_r2: Reservation = must_reserved(exh.reserve(0, 100))
+    assert exh_r2.rate_gen == std.u64.MAX
+    let exh_snap2: BucketState = exh.state
+    exh.cancel(0, exh_r2)
+    assert exh.state == exh_snap2
+    exh.reset()
+    assert exh.rate_gen == 0u64 && !exh.used
+}
+
+priv fn check_exact_max_wait_shift(t: u64) {
+    let lim: Limiter = Limiter.new(Config { rate: must_rate_every(std.u64.MAX), burst: 2 })
+    assert lim.allow_n(t, 2)
+    let empty_snap: BucketState = lim.state
+    let r: Reservation = must_reserved(lim.reserve(t, std.u64.MAX))
+    assert r.issued_at_ns == t
+        && r.wait_ns == std.u64.MAX
+        && r.ready_at_ns == std.u64.MAX
+    // Independent identity for t + (2^64 - 1): (0, MAX) at t = 0, (1, t - 1) for t > 0.
+    let ev_hi: u64 = if t == 0u64 { 0u64 } else { 1u64 }
+    let ev_lo: u64 = if t == 0u64 { std.u64.MAX } else { t - 1u64 }
+    assert lim.state.last_event_hi == ev_hi
+        && lim.state.last_event_ns == ev_lo
+        && !lim.state.debt_clamped
+    // Second queued reservation needs wait 2 * u64.MAX > u64.MAX.
+    let queued_snap: BucketState = lim.state
+    assert lim.reserve(t, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    assert lim.state == queued_snap
+    lim.cancel(t, r)
+    assert lim.state == empty_snap
+    if t == 0u64 {
+        assert lim.allow(std.u64.MAX)
+    } else {
+        assert lim.check(std.u64.MAX) == .Denied { retry_after_ns: t }
+    }
+}
+
+test "Limiter reserve_n enforces max_wait_ns before saturating and stays shift-invariant" {
+    let (b1_hi, b1_lo): (u64, u64) = rat_ceil_add_u64_128(
+        0u64,
+        RatTime { hi: 0u64, lo: std.u64.MAX, rem: 1u64 },
+    )
+    assert b1_hi == 1u64 && b1_lo == 0u64
+    let (b2_hi, b2_lo): (u64, u64) = rat_ceil_add_u64_128(
+        0u64,
+        RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: 0u64 },
+    )
+    assert b2_hi == std.u64.MAX && b2_lo == std.u64.MAX
+    let (b3_hi, b3_lo): (u64, u64) = rat_ceil_add_u64_128(
+        1u64,
+        RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: 0u64 },
+    )
+    assert b3_hi == std.u64.MAX && b3_lo == std.u64.MAX
+    let (b4_hi, b4_lo): (u64, u64) = rat_ceil_add_u64_128(
+        0u64,
+        RatTime { hi: std.u64.MAX, lo: std.u64.MAX, rem: 1u64 },
+    )
+    assert b4_hi == std.u64.MAX && b4_lo == std.u64.MAX
+
+    assert rat_ceil_u64_checked(RatTime { hi: 0u64, lo: std.u64.MAX, rem: 0u64 })
+        == (std.u64.MAX, false)
+    assert rat_ceil_u64_checked(RatTime { hi: 0u64, lo: std.u64.MAX, rem: 1u64 })
+        == (std.u64.MAX, true)
+    assert rat_ceil_u64_checked(RatTime { hi: 1u64, lo: 0u64, rem: 0u64 })
+        == (std.u64.MAX, true)
+    assert rat_ceil_u64_checked(RatTime { hi: 0u64, lo: 41u64, rem: 1u64 }) == (42u64, false)
+
+    // Exact over = (0, u64.MAX, 0) cancels shift-invariantly across t = 0, 1, MAX - 10, MAX.
+    check_exact_max_wait_shift(0u64)
+    check_exact_max_wait_shift(1u64)
+    check_exact_max_wait_shift(std.u64.MAX - 10u64)
+    check_exact_max_wait_shift(std.u64.MAX)
+
+    // Fractional excess over = (0, u64.MAX, 1) at rate 2/1.
+    let frac: Limiter = Limiter.new(Config { rate: must_rate_per_period(2, 1), burst: std.u64.MAX })
+    assert frac.allow_n(0, std.u64.MAX)
+    let _ = must_reserved(frac.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    let f_exact: Reservation = must_reserved(frac.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    assert f_exact.wait_ns == std.u64.MAX
+    let frac_snap: BucketState = frac.state
+    assert frac.reserve_n(0, 1, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    assert frac.state == frac_snap
+
+    // Integer excess over = (1, 0, 0) at rate 1/1.
+    let one: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: std.u64.MAX })
+    assert one.allow_n(0, std.u64.MAX)
+    let _ = must_reserved(one.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    let one_snap: BucketState = one.state
+    assert one.reserve_n(0, 1, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    assert one.state == one_snap
+
+    // Non-latest same-rate cancel behind a queued reservation does not over-refund.
+    let earlier: Limiter = Limiter.new(Config { rate: must_rate_every(std.u64.MAX), burst: 2 })
+    assert earlier.allow(0)
+    let er1: Reservation = must_reserved(earlier.reserve(0, std.u64.MAX))
+    let er2: Reservation = must_reserved(earlier.reserve(0, std.u64.MAX))
+    assert er1.wait_ns == 0u64 && er2.wait_ns == std.u64.MAX
+    let er_snap: BucketState = earlier.state
+    earlier.cancel(0, er1)
+    assert earlier.state == er_snap
+}
+
+/// Checks `Limiter` vs `AtomicLimiter` reservation `Eq` parity for matching `wait_ns` results
+/// (since `ATOMIC_MODE_CEIL_NS` rounds step ticks upward).
+priv fn check_limiter_atomic_eq(config: Config) {
+    let lim: Limiter = Limiter.new(config)
+    let atom: AtomicLimiter = AtomicLimiter.new(config)
+    let r1_lim: Reservation = must_reserved(lim.reserve(0, 1_000_000_000))
+    let r1_atom: Reservation = must_reserved(atom.reserve(0, 1_000_000_000))
+    assert r1_lim == r1_atom
+    let r2_lim: Reservation = must_reserved(lim.reserve(0, 1_000_000_000))
+    let r2_atom: Reservation = must_reserved(atom.reserve(0, 1_000_000_000))
+    assert r2_lim == r2_atom
+}
+
+test "Limiter and AtomicLimiter preserve Eq parity after set_rate and on fractional rates" {
+    let a: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 2 })
+    a.set_rate(0, must_rate_every(20))
+    assert a == Limiter.new(Config { rate: must_rate_every(20), burst: 2 })
+
+    check_limiter_atomic_eq(Config.per_second(3, 1))
+    check_limiter_atomic_eq(Config { rate: must_rate_per_period(2, 1), burst: 1 })
+    check_limiter_atomic_eq(Config { rate: must_rate_per_period(1025, 1026), burst: 1 })
+}
+
+test "Limiter Eq parity after non-latest cancel" {
+    let cfg: Config = Config { rate: must_rate_every(10), burst: 2 }
+
+    // (a) Cancel an earlier reservation, then cancel the later reservation at t = 10.
+    let a: Limiter = Limiter.new(cfg)
+    let ar1: Reservation = must_reserved(a.reserve_n(0, 2, 100))
+    let ar2: Reservation = must_reserved(a.reserve_n(0, 1, 100))
+    a.cancel(0, ar1)
+    a.cancel(10, ar2)
+    let b: Limiter = Limiter.new(cfg)
+    let brb: Reservation = must_reserved(b.reserve(10, 0))
+    b.cancel(10, brb)
+    assert a == b
+
+    // (b) Cancel an earlier reservation, then allow at t = 10.
+    let a_allow: Limiter = Limiter.new(cfg)
+    let aa_r1: Reservation = must_reserved(a_allow.reserve_n(0, 2, 100))
+    let _ = must_reserved(a_allow.reserve_n(0, 1, 100))
+    a_allow.cancel(0, aa_r1)
+    assert a_allow.allow(10)
+    let b_allow: Limiter = Limiter.new(cfg)
+    assert b_allow.allow_n(10, 2)
+    assert a_allow == b_allow
+
+    // (c) Cancel an earlier reservation, then reserve at t = 0.
+    let a_res: Limiter = Limiter.new(cfg)
+    let ars_r1: Reservation = must_reserved(a_res.reserve_n(0, 2, 100))
+    let _ = must_reserved(a_res.reserve_n(0, 1, 100))
+    a_res.cancel(0, ars_r1)
+    let _ = must_reserved(a_res.reserve_n(0, 1, 100))
+    let b_res: Limiter = Limiter.new(cfg)
+    let _ = must_reserved(b_res.reserve_n(0, 2, 100))
+    let _ = must_reserved(b_res.reserve_n(0, 1, 100))
+    assert a_res == b_res
+
+    // (d) Shift (a) and (b) to t0 with last_event == (0, std.u64.MAX).
+    let t0: u64 = std.u64.MAX - 10u64
+    let da: Limiter = Limiter.new(cfg)
+    let dar1: Reservation = must_reserved(da.reserve_n(t0, 2, 100))
+    let dar2: Reservation = must_reserved(da.reserve_n(t0, 1, 100))
+    da.cancel(t0, dar1)
+    assert da.state.last_event_hi == 0u64
+        && da.state.last_event_ns == std.u64.MAX
+        && !da.state.debt_clamped
+    da.cancel(std.u64.MAX, dar2)
+    let db: Limiter = Limiter.new(cfg)
+    let dbrb: Reservation = must_reserved(db.reserve(std.u64.MAX, 0))
+    db.cancel(std.u64.MAX, dbrb)
+    assert da == db
+
+    let da_allow: Limiter = Limiter.new(cfg)
+    let daa_r1: Reservation = must_reserved(da_allow.reserve_n(t0, 2, 100))
+    let _ = must_reserved(da_allow.reserve_n(t0, 1, 100))
+    da_allow.cancel(t0, daa_r1)
+    assert da_allow.allow(std.u64.MAX)
+    let db_allow: Limiter = Limiter.new(cfg)
+    assert db_allow.allow_n(std.u64.MAX, 2)
+    assert da_allow == db_allow
+
+    // (e) Fractional rate after non-latest cancel.
+    let fcfg: Config = Config { rate: must_rate_per_period(2, 1), burst: 3 }
+    let fa: Limiter = Limiter.new(fcfg)
+    let far1: Reservation = must_reserved(fa.reserve_n(0, 3, 100))
+    let _ = must_reserved(fa.reserve_n(0, 1, 100))
+    fa.cancel(0, far1)
+    let _ = must_reserved(fa.reserve_n(0, 1, 100))
+    let fb: Limiter = Limiter.new(fcfg)
+    let _ = must_reserved(fb.reserve_n(0, 3, 100))
+    let _ = must_reserved(fb.reserve_n(0, 1, 100))
+    assert fa == fb
+
+    // (f) Isolate `rate_gen` and `used` in derived `Eq` and verify `reset` restores a fresh value.
+    // (`reset` is a reservation-lifetime boundary; pre-reset reservations must be discarded.)
+    let ra: Limiter = Limiter.new(Config { rate: must_rate_every(100), burst: 1 })
+    assert ra.allow(0)
+    let rar: Reservation = must_reserved(ra.reserve(0, 100))
+    ra.set_rate(0, must_rate_every(1))
+    let rb: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 1 })
+    assert rb.allow(0)
+    let _ = must_reserved(rb.reserve(0, 10))
+    assert ra.state == rb.state && ra.used && rb.used && ra.rate_gen == 1u64 && rb.rate_gen == 0u64
+    assert ra != rb
+    let ra_snap: BucketState = ra.state
+    ra.cancel(1, rar)
+    assert ra.state == ra_snap
+    let fresh: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 1 })
+    ra.reset()
+    assert ra.rate_gen == 0u64 && !ra.used && ra == fresh
+
+    let used_eq: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 2 })
+    assert used_eq.allow(0)
+    used_eq.set_burst(0, 1)
+    assert used_eq.state == fresh.state && used_eq.rate_gen == 0u64 && used_eq.used
+    assert used_eq != fresh
+}
+
+test "Limiter records usage only for positive-weight non-unlimited admissions" {
+    let used_chk: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 2 })
+    assert used_chk.check_n(0, 1) == .Allowed && used_chk.used
+    let used_an: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: 2 })
+    assert used_an.allow_n(0, 1) && used_an.used
+
+    let one_cfg: Config = Config { rate: must_rate_every(1), burst: 1 }
+    let zero_w: Limiter = Limiter.new(one_cfg)
+    assert zero_w.allow_n(0, 0)
+    assert zero_w.check_n(0, 0) == .Allowed
+    let _ = must_reserved(zero_w.reserve_n(0, 0, 0))
+    assert !zero_w.used && zero_w == Limiter.new(one_cfg)
+
+    let empty_cfg: Config = Config { rate: must_rate_every(1), burst: 0 }
+    let exceeds: Limiter = Limiter.new(empty_cfg)
+    assert !exceeds.allow(0)
+    assert exceeds.check(0) == .ExceedsBurst
+    assert exceeds.reserve(0, 0) == .ExceedsBurst
+    assert !exceeds.used && exceeds == Limiter.new(empty_cfg)
+
+    // Unused-but-empty bucket exercises `.Denied` (not just `.ExceedsBurst`) without setting `used`.
+    let waiting: Limiter = Limiter.new(Config { rate: must_rate_every(10), burst: 0 })
+    waiting.set_burst(0, 1)
+    let before: BucketState = waiting.state
+    assert !waiting.allow(0)
+    assert waiting.check(0) == .Denied { retry_after_ns: 10 }
+    assert waiting.reserve(0, 0) == .Denied { retry_after_ns: 10 }
+    assert !waiting.used && waiting.rate_gen == 0u64 && waiting.state == before
+}
+
+test "Limiter.set_config debt clamp stays fail-closed across reserve, cancel, set_burst, and set_rate" {
+    // 1. rat_add overflow path via valid over <= u64.MAX reservation (M^2 + 3M >= 2^128).
+    let ov: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: std.u64.MAX })
+    assert ov.allow_n(0, std.u64.MAX)
+    let ov_r: Reservation = must_reserved(ov.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    ov.set_config(0, Config { rate: must_rate_every(std.u64.MAX), burst: 3 })
+    assert ov.state.last_ns == 0u64
+        && ov.state.debt_hi == std.u64.MAX
+        && ov.state.debt_lo == std.u64.MAX
+        && ov.state.debt_rem == 0u64
+        && ov.state.last_event_hi == std.u64.MAX
+        && ov.state.last_event_ns == std.u64.MAX
+        && ov.state.debt_clamped
+    let ov_snap: BucketState = ov.state
+    assert ov.reserve_n(0, 1, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    assert ov.reserve_n(0, 4, std.u64.MAX) == .ExceedsBurst
+    let _ = must_reserved(ov.reserve_n(0, 0, std.u64.MAX))
+    // At t = MAX, cur = 2^128 - 2^64: weight 1 fits in u128 (wait > MAX), weight 2 overflows.
+    assert ov.available_tokens(std.u64.MAX) == 0u64
+    assert !ov.allow(std.u64.MAX)
+    assert ov.check_n(std.u64.MAX, 1) == .Denied { retry_after_ns: std.u64.MAX }
+    assert ov.check_n(std.u64.MAX, 2) == .Denied { retry_after_ns: std.u64.MAX }
+    assert ov.state == ov_snap
+    // Cross-rate and matching-gen cancel both stay no-ops without advancing `last_ns` or `debt_lo`.
+    ov.cancel(10u64, ov_r)
+    let same_rate_r: Reservation = Reservation {
+        issued_at_ns: 0,
+        wait_ns: std.u64.MAX,
+        ready_at_ns: std.u64.MAX,
+        weight: 1,
+        cost_hi: 0,
+        cost_lo: std.u64.MAX,
+        cost_rem: 0,
+        rate_num: 1,
+        rate_den: std.u64.MAX,
+        zero_rate: false,
+        rate_gen: ov.rate_gen,
+    }
+    ov.cancel(10u64, same_rate_r)
+    assert ov.state == ov_snap
+    ov.set_burst(10u64, 1)
+    assert ov.state == bucket_state_clamped(10u64, 1u64)
+    ov.set_rate(10u64, must_rate_per_period(3, 2))
+    assert ov.state.last_ns == 10u64
+        && ov.state.debt_hi == std.u64.MAX
+        && ov.state.debt_lo == std.u64.MAX
+        && ov.state.debt_rem == 2u64
+        && ov.state.last_event_hi == std.u64.MAX
+        && ov.state.last_event_ns == std.u64.MAX
+        && ov.state.debt_clamped
+        && ov.state == bucket_state_clamped(10u64, 3u64)
+    ov.set_burst(std.u64.MAX, 5)
+    assert ov.state == bucket_state_clamped(std.u64.MAX, 3u64)
+    ov.reset()
+    assert ov == Limiter.new(Config { rate: must_rate_per_period(3, 2), burst: 5 })
+
+    // 2. whole_toks > u64.MAX path via valid over <= u64.MAX reservations (M + 1 tokens at 2/1).
+    let wt: Limiter = Limiter.new(Config { rate: must_rate_per_period(2, 1), burst: std.u64.MAX })
+    assert wt.allow_n(0, std.u64.MAX)
+    let _ = must_reserved(wt.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    let _ = must_reserved(wt.reserve_n(0, 1, std.u64.MAX))
+    wt.set_config(0, Config { rate: must_rate_every(1), burst: 100 })
+    assert wt.state == bucket_state_clamped(0u64, 1u64)
+    assert wt.reserve(std.u64.MAX, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    wt.reset()
+    assert !wt.state.debt_clamped && wt.rate_gen == 0u64 && !wt.used
+
+    // Boundary: exact whole_toks == u64.MAX at 2/1 stays unclamped.
+    let wt_ok: Limiter = Limiter.new(Config { rate: must_rate_per_period(2, 1), burst: std.u64.MAX })
+    assert wt_ok.allow_n(0, std.u64.MAX)
+    let _ = must_reserved(wt_ok.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    wt_ok.set_config(0, Config { rate: must_rate_every(1), burst: 1 })
+    assert !wt_ok.state.debt_clamped && wt_ok.state.debt_hi == 1u64 && wt_ok.state.debt_lo == 0u64
+
+    // 3. Exact (unclamped) set_burst and set_rate when debt_clamped is false.
+    let ex: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: std.u64.MAX })
+    assert ex.allow_n(0, std.u64.MAX)
+    let _ = must_reserved(ex.reserve_n(0, std.u64.MAX, std.u64.MAX))
+    ex.set_config(0, Config { rate: must_rate_every(std.u64.MAX), burst: 1 })
+    ex.set_burst(0, 2)
+    assert ex.state.debt_hi == std.u64.MAX
+        && ex.state.debt_lo == std.u64.MAX
+        && ex.state.last_event_hi == std.u64.MAX - 1u64
+        && ex.state.last_event_ns == 1u64
+        && !ex.state.debt_clamped
+    ex.set_burst(0, 1)
+    assert ex.state.debt_hi == std.u64.MAX
+        && ex.state.debt_lo == 0u64
+        && !ex.state.debt_clamped
+    ex.set_burst(0, 2)
+    ex.set_rate(0, must_rate_every(1))
+    assert ex.state.debt_hi == 1u64
+        && ex.state.debt_lo == 1u64
+        && !ex.state.debt_clamped
+
+    // 4. Unclamped set_config at t = MAX denies follow-up over > MAX without clamping, and a
+    //    same-rate set_burst overflow clamps cleanly.
+    let ex2: Limiter = Limiter.new(Config { rate: must_rate_every(1), burst: std.u64.MAX })
+    assert ex2.allow_n(std.u64.MAX, std.u64.MAX)
+    let _ = must_reserved(ex2.reserve_n(std.u64.MAX, std.u64.MAX, std.u64.MAX))
+    ex2.set_config(std.u64.MAX, Config { rate: must_rate_every(std.u64.MAX), burst: 1 })
+    assert ex2.state.debt_hi == std.u64.MAX
+        && ex2.state.debt_lo == 0u64
+        && ex2.state.last_event_hi == std.u64.MAX
+        && ex2.state.last_event_ns == 0u64
+        && !ex2.state.debt_clamped
+    let ex2_snap: BucketState = ex2.state
+    assert ex2.reserve_n(std.u64.MAX, 1, std.u64.MAX) == .Denied { retry_after_ns: std.u64.MAX }
+    assert ex2.state == ex2_snap
+    ex2.set_burst(std.u64.MAX, 3)
+    assert ex2.state == bucket_state_clamped(std.u64.MAX, 1u64)
+}

@@ -1,0 +1,199 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Hardware-accelerated FIPS 180-4 SHA-256 (`CryptoSha256Blocks` + streaming `Sha256`).
+///
+/// Pure Blood, zero heap allocations, with explicit DSE-proof stack zeroization (`Sha256.wipe`,
+/// also run automatically by `finish`, `finish_into_wipe`, `finish_into` on its fork, `sha256`,
+/// and `sha256_into`). Tests: `sha256_tests.blood`, `pkg/tls/sha2_tests.blood`,
+/// `apps/bhash/bhash_tests.blood`.
+namespace std.crypto;
+
+priv fn sha256_blocks_raw(mut state: [u32], blocks: [u8]) = @intrinsic("crypto_sha256_blocks");
+
+/// Compresses every complete 64-byte block of `blocks` into the 8-word SHA-256 chaining state
+/// `state`, ignoring any trailing bytes shorter than one block (`blocks.len >> 6` blocks).
+///
+/// Dispatches at runtime to x86-64 SHA-NI (`+sha,+ssse3,+sse4.1`, via a one-time atomic CPUID
+/// latch) or ARMv8 `FEAT_SHA256` (always on macOS arm64; `AT_HWCAP` latch on Linux arm64),
+/// falling back to a scalar FIPS 180-4 compressor when hardware SHA-256 is absent. In the BIR
+/// VM (`const`-eval), executes the built-in pure-Blood FIPS 180-4 implementation.
+///
+/// Wrapped behind a plain `@inline` function so callers can pass `mut arr` for `arr: [u32; 8]`
+/// directly via array-to-slice coercion. Stays `priv` to `namespace std.crypto;` for `sha256`,
+/// `hmac`, `hkdf`, and tests.
+@inline
+priv fn sha256_blocks(mut state: [u32], blocks: [u8]) requires state.len >= 8 {
+    sha256_blocks_raw(mut state, blocks)
+}
+
+/// SHA-256 initial hash value (FIPS 180-4 §5.3.3): fractional parts of `sqrt(p_1..p_8)`.
+priv const SHA256_IV: [u32; 8] = [
+    0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+    0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+]
+
+/// A running FIPS 180-4 SHA-256 digest keeping native 32-bit chaining words so
+/// `sha256_blocks` compresses directly in place.
+@derive(Copy)
+pub struct Sha256 {
+    priv state: [u32; 8]
+    priv block: [u8; 64]
+    priv fill: u64
+    priv total: u64
+    priv wiped: bool
+}
+
+/// Zeroes SHA-256's 8-word chaining state via volatile memset so LLVM cannot DSE any word.
+@inline(always)
+priv fn sha_wipe_u32_8(mut st: [u32; 8]) {
+    std.mem.volatile_zero_slice(mut st)
+}
+
+/// Traps when a SHA-256 message reaches 2^61 bytes (the 64-bit bit-length cap, §5.1.2).
+@inline
+priv fn sha256_len_ok(bytes: u64) requires bytes < (1u64 << 61) { () }
+
+/// Writes the 8 big-endian SHA-256 state words into `out[0..32]`.
+@inline(always)
+priv fn sha256_store_digest(st: [u32; 8], mut out: [u8]) requires out.len >= 32 {
+    for i in 0..8 {
+        std.bytes.store_u32_le_slice(mut out, i * 4, st[i].swap_bytes())
+    }
+}
+
+/// Starts an empty SHA-256 digest.
+@inline
+pub fn Sha256.new() -> Sha256 {
+    Sha256 { state: SHA256_IV, block: [0u8; 64], fill: 0, total: 0, wiped: false }
+}
+
+priv fn sha256_update_blocks(mut h: Sha256, data: [u8]) {
+    let n: u64 = data.len
+    let next_total: u64 = h.total + n
+    sha256_len_ok(next_total)
+    let at: u64 = 0
+    if h.fill > 0 {
+        let room: u64 = 64 - h.fill
+        sha512_copy_lt128(mut h.block, h.fill, data[0..room])
+        sha256_blocks(mut h.state, h.block)
+        h.fill = 0
+        at = room
+    }
+    let full: u64 = (n - at) & ~63u64
+    if full > 0 {
+        let end: u64 = at + full
+        sha256_blocks(mut h.state, data[at..end])
+        at = end
+    }
+    if at < n {
+        let tail: u64 = n - at
+        sha512_copy_lt128(mut h.block, 0, data[at..n])
+        h.fill = tail
+    }
+    h.total = next_total
+}
+
+/// Absorbs `data` of any length, routing full 64-byte blocks directly to `sha256_blocks`.
+/// Refuses a wiped state: call [[Sha256.reset]] first to start a new message.
+pub fn Sha256.update(mut h: Sha256, data: [u8]) requires !h.wiped {
+    let n: u64 = data.len
+    if n == 0 { return }
+    let fill: u64 = h.fill
+    if n < 64 - fill {
+        let next_total: u64 = h.total + n
+        sha256_len_ok(next_total)
+        sha512_copy_lt128(mut h.block, fill, data)
+        h.fill = fill + n
+        h.total = next_total
+        return
+    }
+    sha256_update_blocks(mut h, data)
+}
+
+/// Overwrites the chaining state and partial block of `h` in place, resets counters, and marks
+/// `h` wiped. Idempotent: wiping an already wiped state is always safe.
+pub fn Sha256.wipe(mut h: Sha256) {
+    std.mem.volatile_zero(mut h.block)
+    sha_wipe_u32_8(mut h.state)
+    h.fill = 0
+    h.total = 0
+    h.wiped = true
+}
+
+/// Restarts `h` from the FIPS 180-4 initial hash value after wiping its old state, so a digest
+/// that was finished or wiped can absorb a new message.
+pub fn Sha256.reset(mut h: Sha256) {
+    h.wipe()
+    h.state = SHA256_IV
+    h.wiped = false
+}
+
+/// Whether `h` has been finished or wiped and requires [[Sha256.reset]] before reuse.
+@inline
+pub fn Sha256.is_wiped(h: Sha256) -> bool {
+    h.wiped
+}
+
+/// Pads `h` in place (FIPS 180-4 §5.1.1), writes the 32-byte big-endian digest into `out`,
+/// and wipes `h`.
+@overflow(wrap)
+pub fn Sha256.finish_into_wipe(mut h: Sha256, mut out: [u8]) requires !h.wiped && out.len >= 32 {
+    sha256_len_ok(h.total)
+    h.block[h.fill] = 0x80u8
+    let pos: u64 = h.fill + 1
+    if pos > 56 {
+        for i in pos..64 { h.block[i] = 0u8 }
+        sha256_blocks(mut h.state, h.block)
+        for i in 0..7 { std.bytes.store_u64_le_slice(mut h.block, i * 8, 0u64) }
+    } else {
+        for i in pos..56 { h.block[i] = 0u8 }
+    }
+    std.bytes.store_u64_le_slice(mut h.block, 56, h.total.wrapping_mul(8).swap_bytes())
+    sha256_blocks(mut h.state, h.block)
+    sha256_store_digest(h.state, mut out)
+    h.wipe()
+}
+
+/// Writes the digest of everything absorbed so far into `out`, leaving `h` usable.
+pub fn Sha256.finish_into(h: Sha256, mut out: [u8]) requires !h.wiped && out.len == 32 {
+    let c: Sha256 = h
+    c.finish_into_wipe(mut out)
+}
+
+/// Finishes `h` in place, wipes `h`, and returns the 32-byte digest.
+pub fn Sha256.finish(mut h: Sha256) -> [u8; 32] requires !h.wiped {
+    let out: [u8; 32] = [0u8; 32]
+    h.finish_into_wipe(mut out)
+    out
+}
+
+/// Computes SHA-256(`data`) directly into `out` in one call, wiping temporary stack state.
+@overflow(wrap)
+pub fn sha256_into(data: [u8], mut out: [u8]) requires out.len == 32 {
+    let n: u64 = data.len
+    sha256_len_ok(n)
+    let st: [u32; 8] = SHA256_IV
+    let full: u64 = n & ~63u64
+    if full > 0 { sha256_blocks(mut st, data[0..full]) }
+    let rem: u64 = n - full
+    let blk: [u8; 64] = [0u8; 64]
+    sha512_copy_lt128(mut blk, 0, data[full..n])
+    blk[rem] = 0x80u8
+    if rem >= 56 {
+        sha256_blocks(mut st, blk)
+        for i in 0..7 { std.bytes.store_u64_le_slice(mut blk, i * 8, 0u64) }
+    }
+    std.bytes.store_u64_le_slice(mut blk, 56, n.wrapping_mul(8).swap_bytes())
+    sha256_blocks(mut st, blk)
+    sha256_store_digest(st, mut out)
+    std.mem.volatile_zero(mut blk)
+    sha_wipe_u32_8(mut st)
+}
+
+/// Computes SHA-256(`data`) in one call, wiping temporary stack state.
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    sha256_into(data, mut out)
+    out
+}

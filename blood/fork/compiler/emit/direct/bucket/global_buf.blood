@@ -1,0 +1,664 @@
+/// Closed-world release `ParamInout` buffer fixed-point analysis (`GlobalBufFacts`),
+/// parallel body decode/drop, and reverse-caller worklist passes for
+/// `compiler/emit/direct/bucket.blood`.
+namespace blood.emit;
+
+priv fn emit_buf_worker_count(n: u64, workers: u64) -> u64 {
+    if n < 64u64 || workers <= 1u64 { return 1u64 }
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if n < w_n { n } else { w_n }
+}
+
+priv fn emit_buf_weighted_spans(all: [DirectFnUnit], w_n: u64) -> (Vec<u64>, Vec<ChunkSpan>) {
+    let weights: Vec<u64> = [all[i].unit.body.len() + 256u64 for i in 0..all.len]
+    partition_weighted(weights, w_n)
+}
+
+/// What the closed-world buffer passes read of one decoded body, taken on the worker that decoded
+/// it while the body is hot: its `clean_buf_params` seed, its `ParamInout` mask, whether a
+/// never-static seed may stand on it (uncounted, `StepCount.Off`, no `export_name`), and, for a
+/// seeded body, the distinct `all` indices it names in ascending order.
+@derive(std.Default)
+priv struct BufUnitFacts {
+    priv seed: u64
+    priv inout: u64
+    priv seedable: bool
+    priv callees: Vec<u64>
+}
+
+/// Minimum dirty-caller wave size before `emit_buf_propagate_ns` fans out across `PoolTasks`.
+priv const BUF_NS_PAR_MIN: u64 = 16u64
+
+priv fn emit_buf_ref_target(ref_idx: [u32], callee: u32) -> u32 {
+    let ri = callee.to_u64()
+    if ri < ref_idx.len { ref_idx[ri] } else { std.u32.MAX }
+}
+
+priv fn emit_buf_refs_any_nz(ref_idx: [u32], arr: [u64]) -> bool {
+    for ui in ref_idx {
+        if ui != std.u32.MAX && arr[ui.to_u64()] != 0u64 { return true }
+    }
+    false
+}
+
+priv fn emit_buf_and_site_idx(mut sites: Map<u64, u64>, ti: u64, m: u64) {
+    let e = sites.ensure(ti, std.u64.MAX)
+    let vals = sites.values_view_mut()
+    vals[e] = vals[e] & m
+}
+
+priv struct BufDecodedRow {
+    priv dec: blood.link.DecodedClosed
+    priv facts: BufUnitFacts
+    priv ref_idx: Vec<u32>
+    priv no_buf: Vec<bool>
+    priv defs: compiler.FreshDefs
+}
+
+priv fn emit_buf_unit_facts(dec: blood.link.DecodedClosed, counted: bool, idx_of_id: Map<blood.link.UnitId, u64>) -> (BufUnitFacts, Vec<u32>) {
+    let seed = compiler.buf_clean_seed(dec.function)
+    let inout = compiler.buf_inout_params(dec.function)
+    let seedable = emit_buf_unit_seedable(dec, counted, inout)
+    let ref_idx: Vec<u32> = Vec.with_capacity(dec.refs.len())
+    let named: Vec<u64> = if seed == 0u64 { [] } else { Vec.with_capacity(dec.refs.len()) }
+    let max_u32 = std.u32.MAX.to_u64()
+    for r in dec.refs {
+        if r is Option.Some(blood.link.DefRef.Unit { id: cid }) && idx_of_id.get_cloned(cid) is Option.Some(ci) {
+            ref_idx.push(if ci < max_u32 { ci.to_u32() } else { std.u32.MAX })
+            if seed != 0u64 { named.push(ci) }
+        } else {
+            ref_idx.push(std.u32.MAX)
+        }
+    }
+    if seed != 0u64 {
+        named.sort_u64()
+        named.dedup()
+    }
+    (BufUnitFacts { seed, inout, seedable, callees: named }, ref_idx)
+}
+
+priv fn emit_buf_decode_range(
+    all: [DirectFnUnit],
+    order: Vec<u64>,
+    span: ChunkSpan,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+) -> Result<Vec<(u64, BufDecodedRow)>, EmitFault> {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let out: Vec<(u64, BufDecodedRow)> = Vec.with_capacity(end - start)
+    for pos in start..end {
+        let idx = order[pos]
+        let fu = all[idx]
+        match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(dec) => {
+                let (uf, ref_idx) = emit_buf_unit_facts(dec, fu.counted, idx_of_id)
+                let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+                let defs = compiler.buf_fresh_defs(dec.function)
+                out.push((idx, BufDecodedRow { dec: move dec, facts: move uf, ref_idx: move ref_idx, no_buf: move no_buf, defs: move defs }))
+            }
+            Result.Err(error) => return Result.Err(error)
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Every unit of `all` decoded, with its [[BufUnitFacts]], dense `ref_idx` (`std.u32.MAX` when
+/// absent), per-ref buffer-free nominal flags, and reusable `FreshDefs`, in `all` order. Across
+/// `spans` each worker builds these while it holds the decoded body, so no serial pass re-walks
+/// them. Each unit decodes from its borrowed parts; only `fu.refs` is cloned, as it becomes the
+/// decoded body's own `refs`.
+priv fn emit_buf_decode_all(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+) -> (Vec<blood.link.DecodedClosed>, Vec<BufUnitFacts>, Vec<Vec<u32>>, Vec<Vec<bool>>, Vec<compiler.FreshDefs>) fails { EmitFault } {
+    let n = all.len
+    if spans.len() <= 1u64 {
+        let decs: Vec<blood.link.DecodedClosed> = Vec.with_capacity(n)
+        let facts: Vec<BufUnitFacts> = Vec.with_capacity(n)
+        let ref_idxs: Vec<Vec<u32>> = Vec.with_capacity(n)
+        let no_bufs: Vec<Vec<bool>> = Vec.with_capacity(n)
+        let fresh_defs: Vec<compiler.FreshDefs> = Vec.with_capacity(n)
+        for i in 0..n {
+            let fu = all[i]
+            let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+            let (uf, ref_idx) = emit_buf_unit_facts(dec, fu.counted, idx_of_id)
+            let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+            let defs = compiler.buf_fresh_defs(dec.function)
+            facts.push(move uf)
+            ref_idxs.push(move ref_idx)
+            no_bufs.push(move no_buf)
+            fresh_defs.push(move defs)
+            decs.push(move dec)
+        }
+        return (decs, facts, ref_idxs, no_bufs, fresh_defs)
+    }
+    let outcomes = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<Vec<(u64, BufDecodedRow)>, EmitFault> {
+            emit_buf_decode_range(all, w_order, span, rt_by_name, idx_of_id, no_buf_noms)
+        })
+    }
+    // Rows move straight into their `all` slot and slots straight into `decs`: each body moves
+    // twice, with no reversal pass over the outcomes, rows or slots.
+    let slots: Vec<Option<BufDecodedRow>> = [Option<BufDecodedRow>.None for _i in 0..n]
+    for oc in move outcomes {
+        match oc {
+            Result.Ok(rows) => {
+                for item in move rows {
+                    let (idx, row) = move item
+                    slots[idx] = Option.Some(move row)
+                }
+            }
+            Result.Err(error) => fail error
+        }
+    }
+    let decs: Vec<blood.link.DecodedClosed> = Vec.with_capacity(n)
+    let facts: Vec<BufUnitFacts> = Vec.with_capacity(n)
+    let ref_idxs: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let no_bufs: Vec<Vec<bool>> = Vec.with_capacity(n)
+    let fresh_defs: Vec<compiler.FreshDefs> = Vec.with_capacity(n)
+    for slot in move slots {
+        let i = decs.len()
+        let row = slot ?? fail EmitFault.BodyGap { item: "buf_decode_$i", reason: "missing decoded unit" }
+        let BufDecodedRow { dec, facts: uf, ref_idx, no_buf, defs } = move row
+        decs.push(move dec)
+        facts.push(move uf)
+        ref_idxs.push(move ref_idx)
+        no_bufs.push(move no_buf)
+        fresh_defs.push(move defs)
+    }
+    (decs, facts, ref_idxs, no_bufs, fresh_defs)
+}
+
+/// Free the decoded bodies across `PoolTasks` in `w_n` contiguous chunks instead of one serial
+/// free of every body on the caller. Serial (dropped here) for one worker or fewer than two bodies.
+priv fn emit_buf_drop_decs(move decs: Vec<blood.link.DecodedClosed>, w_n: u64) {
+    let n = decs.len()
+    if w_n <= 1u64 || n < 2u64 { return }
+    let parts_n: u64 = if w_n > n { n } else { w_n }
+    let per = (n + parts_n - 1u64) / parts_n
+    let chunks: Vec<Vec<blood.link.DecodedClosed>> = [Vec.with_capacity<blood.link.DecodedClosed>(per) for _c in 0..parts_n]
+    let k: u64 = 0
+    for d in move decs {
+        chunks[k / per].push(d)
+        k += 1u64
+    }
+    emit_buf_par_free<Vec<blood.link.DecodedClosed>>(mut chunks, parts_n, 2u64)
+}
+
+/// [[emit_buf_drop_decs]] over the bodies `slots` still holds, once nothing will claim them.
+priv fn emit_buf_drop_opt_decs(move slots: Vec<Option<blood.link.DecodedClosed>>, w_n: u64) {
+    let left: Vec<blood.link.DecodedClosed> = []
+    for s in move slots {
+        let Option.Some(d) = s else { continue }
+        left.push(move d)
+    }
+    emit_buf_drop_decs(move left, w_n)
+}
+
+/// Free `defs` across `PoolTasks` via [[emit_buf_par_free]] in `w_n` contiguous chunks instead of
+/// dropping every `FreshDefs` serially on the caller.
+priv fn emit_buf_drop_fresh_defs(move defs: Vec<compiler.FreshDefs>, w_n: u64) {
+    let n = defs.len()
+    if w_n <= 1u64 || n < 64u64 || std.perf.steps() != 0u64 { return }
+    let parts_n: u64 = if w_n > n { n } else { w_n }
+    let per = (n + parts_n - 1u64) / parts_n
+    let chunks: Vec<Vec<compiler.FreshDefs>> = [Vec.with_capacity<compiler.FreshDefs>(per) for _c in 0..parts_n]
+    let k: u64 = 0
+    for d in move defs {
+        chunks[k / per].push(move d)
+        k += 1u64
+    }
+    emit_buf_par_free<Vec<compiler.FreshDefs>>(mut chunks, parts_n, 2u64)
+}
+
+/// Move the first `keep_n` of `decs` (`all[0..keep_n]` order) into the empty `kept` and free the
+/// rest with [[emit_buf_drop_decs]].
+priv fn emit_buf_keep_head(move decs: Vec<blood.link.DecodedClosed>, keep_n: u64, mut kept: Vec<blood.link.DecodedClosed>, w_n: u64) {
+    let n = decs.len()
+    if keep_n >= n { kept = move decs; return }
+    kept = Vec.with_capacity(keep_n)
+    let rest: Vec<blood.link.DecodedClosed> = Vec.with_capacity(n - keep_n)
+    for d in move decs { if kept.len() < keep_n { kept.push(d) } else { rest.push(d) } }
+    emit_buf_drop_decs(move rest, w_n)
+}
+
+/// Free every element of `items` across `PoolTasks` in `w_n` chunks once the buffer passes are
+/// done with them, instead of one serial free per element at the caller's exit. Left to the caller
+/// for one worker or fewer than `min_n` elements.
+priv fn emit_buf_par_free<T: std.Portable + std.Default + std.Storable>(mut items: Vec<T>, w_n: u64, min_n: u64) {
+    let n = items.len()
+    if w_n <= 1u64 || n < min_n || std.perf.steps() != 0u64 { return }
+    let per = (n + w_n - 1u64) / w_n
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<T>(mut items.view_of_mut(), per, |_ci: u64, mut part: [T]| -> () {
+            for item in mut part { let _dead: T = std.mem.take<T>(mut item) }
+        })
+    }
+}
+
+priv fn emit_buf_clean_range(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    no_bufs: Vec<Vec<bool>>,
+    fresh_defs: Vec<compiler.FreshDefs>,
+    indices: Vec<u64>,
+    span: ChunkSpan,
+    clean_arr: Vec<u64>,
+) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let clean_view: [u64] = clean_arr.view_of()
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = indices[pos]
+        let cur = clean_view[i]
+        if cur == 0u64 { continue }
+        let next = cur & compiler.buf_clean_param_mask_in_dense(decs[i].function, decs[i].types.view_of(), no_bufs[i].view_of(), cur, fresh_defs[i], ref_idxs[i].view_of(), clean_view)
+        if next != cur { out.push((i, next)) }
+    }
+    out
+}
+
+priv fn emit_buf_scan_ns_calls_idx(
+    dec: blood.link.DecodedClosed,
+    ref_idx: [u32],
+    seed_ns_arr: [u64],
+    ns_arr: [u64],
+    roots: Vec<u32>,
+    mut sites: Map<u64, u64>,
+) -> bool {
+    let called_any = false
+    for bl in dec.function.blocks {
+        for inst in bl.insts {
+            if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                let ui = emit_buf_ref_target(ref_idx, callee)
+                if ui != std.u32.MAX {
+                    let ti = ui.to_u64()
+                    if seed_ns_arr[ti] != 0u64 {
+                        called_any = true
+                        if ns_arr[ti] != 0u64 {
+                            emit_buf_and_site_idx(mut sites, ti, compiler.buf_never_static_args(args, roots))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    called_any
+}
+
+/// Scan `order[span]` against `seed_ns_arr` keyed by unit index, reusing one per-span `local` map
+/// and precomputed `ref_idxs`, `no_bufs`, `fresh_defs`, and dense mask slices. Sound because
+/// [[emit_buf_scan_ns_calls_idx]] never mutates `local` when returning `false` and
+/// [[emit_buf_and_site_idx]] is associative and commutative.
+priv fn emit_buf_ns_init_range_dense(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    no_bufs: Vec<Vec<bool>>,
+    fresh_defs: Vec<compiler.FreshDefs>,
+    order: Vec<u64>,
+    span: ChunkSpan,
+    seed_ns_arr: [u64],
+    ns_arr: [u64],
+    clean_arr: [u64],
+) -> (Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>) {
+    let rows: Vec<(u64, u64, Vec<u32>)> = []
+    let local = Map.new<u64, u64>()
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = order[pos]
+        let ridx = ref_idxs[i].view_of()
+        if !emit_buf_refs_any_nz(ridx, seed_ns_arr) { continue }
+        let own = ns_arr[i]
+        let roots = compiler.buf_never_static_roots_dense(decs[i].function, decs[i].types.view_of(), no_bufs[i].view_of(), own, fresh_defs[i], ridx, clean_arr)
+        if emit_buf_scan_ns_calls_idx(decs[i], ridx, seed_ns_arr, ns_arr, roots, mut local) {
+            rows.push((i, own, move roots))
+        }
+    }
+    let ks = local.keys_view(); let ms = local.values_view()
+    let pairs: Vec<(u64, u64)> = [(ks[k], ms[k]) for k in 0..ks.len()]
+    (rows, pairs)
+}
+
+/// The seeded units `dec` names as a function value (`MakeFn`/`MakeStackFn`/...): each loses its
+/// never-static seed, and `dec`'s own unit turns sensitive. Empty when `dec` refers to no seed.
+priv fn emit_buf_seeded_fn_values(dec: blood.link.DecodedClosed, ref_idx: [u32], seed_ns: Map<blood.link.UnitId, u64>, seed_ns_arr: [u64]) -> Vec<blood.link.UnitId> {
+    let out: Vec<blood.link.UnitId> = []
+    if !emit_buf_refs_any_nz(ref_idx, seed_ns_arr) { return out }
+    let named = emit_direct_fn_value_refs(dec.function, dec.refs)
+    for tid in named { if seed_ns.contains(tid) { out.push(tid) } }
+    out
+}
+
+/// [[emit_buf_seeded_fn_values]] for the units `order[span]` names, keeping only those that name one.
+priv fn emit_buf_fn_value_range(
+    decs: Vec<blood.link.DecodedClosed>,
+    ref_idxs: Vec<Vec<u32>>,
+    order: Vec<u64>,
+    span: ChunkSpan,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    seed_ns_arr: [u64],
+) -> Vec<(u64, Vec<blood.link.UnitId>)> {
+    let out: Vec<(u64, Vec<blood.link.UnitId>)> = []
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = order[pos]
+        let tids = emit_buf_seeded_fn_values(decs[i], ref_idxs[i].view_of(), seed_ns, seed_ns_arr)
+        if tids.len() > 0u64 { out.push((i, tids)) }
+    }
+    out
+}
+
+/// The units `order[span]` names whose refs reach an `uncalled` seed: each turns sensitive.
+priv fn emit_buf_uncalled_range(
+    decs: Vec<blood.link.DecodedClosed>,
+    order: Vec<u64>,
+    span: ChunkSpan,
+    uncalled: Set<blood.link.UnitId>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = order[pos]
+        if emit_direct_refs_any_in(decs[i].refs, uncalled) { out.push(i) }
+    }
+    out
+}
+
+/// One caller's closing never-static verdict once `ns` settled: whether a call it makes into a
+/// seeded unit passes a root the callee's final mask does not hold, or reaches a callee whose mask
+/// fell (it is then sensitive), and the guard over the never-static callees it reaches, if any.
+/// `own` is its final mask; its roots are recomputed only when that moved off `own_init`.
+priv fn emit_buf_ns_final_unit(
+    dec: blood.link.DecodedClosed,
+    ref_idx: [u32],
+    no_buf: [bool],
+    defs: compiler.FreshDefs,
+    ids: Vec<blood.link.UnitId>,
+    own_init: u64,
+    roots_init: Vec<u32>,
+    own: u64,
+    masks: BufNsMasks,
+) -> (bool, Option<blood.Hash>) {
+    let roots = if own == own_init {
+        roots_init.clone()
+    } else {
+        compiler.buf_never_static_roots_dense(dec.function, dec.types.view_of(), no_buf, own, defs, ref_idx, masks.clean_arr)
+    }
+    let sensitive = false
+    let called_ns = Set.new<blood.link.UnitId>()
+    for bl in dec.function.blocks {
+        for inst in bl.insts {
+            if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                let ui = emit_buf_ref_target(ref_idx, callee)
+                if ui != std.u32.MAX {
+                    let ti = ui.to_u64()
+                    let sm = masks.seed_ns_arr[ti]
+                    if sm != 0u64 {
+                        let tm = masks.ns_arr[ti]
+                        if (compiler.buf_never_static_args(args, roots) & sm) != sm || tm != sm { sensitive = true }
+                        if tm != 0u64 { called_ns.insert(ids[ti]); () }
+                    }
+                }
+            }
+        }
+    }
+    if called_ns.len() == 0u64 { return (sensitive, Option<blood.Hash>.None) }
+    (sensitive, Option.Some(emit_hash_sorted_unit_ids(called_ns.items())))
+}
+
+/// [[emit_buf_ns_final_unit]] for every candidate caller `order[span]` names, as `(unit, sensitive,
+/// guard)`.
+priv fn emit_buf_ns_final_range(
+    dense: BufNsDense,
+    order: Vec<u64>,
+    span: ChunkSpan,
+    state: BufNsState,
+    masks: BufNsMasks,
+) -> Vec<(u64, bool, Option<blood.Hash>)> {
+    let out: Vec<(u64, bool, Option<blood.Hash>)> = []
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = order[pos]
+        if !state.has_cand_call[i] { continue }
+        let (sens, guard) = emit_buf_ns_final_unit(dense.decs[i], dense.ref_idxs[i].view_of(), dense.no_bufs[i].view_of(), dense.fresh_defs[i], dense.ids, state.init_own[i], state.init_roots[i], masks.ns_arr[i], masks)
+        out.push((i, sens, guard))
+    }
+    out
+}
+
+/// Closed-world release `ParamInout` buffer facts across all units of a link, plus the per-memo
+/// guards a release patch checks before replaying them without re-running the full close.
+priv struct GlobalBufFacts {
+    priv clean: Map<blood.link.UnitId, u64>
+    priv never_static: Map<blood.link.UnitId, u64>
+    priv sensitive: Vec<blood.Hash>
+    priv guards: Vec<(blood.Hash, blood.Hash)>
+    priv inout: Map<blood.link.UnitId, u64> = Map.new()
+}
+
+priv fn emit_direct_clean_masks_global(
+    ids: Vec<blood.link.UnitId>,
+    decs: Vec<blood.link.DecodedClosed>,
+    facts: Vec<BufUnitFacts>,
+    ref_idxs: Vec<Vec<u32>>,
+    no_bufs: Vec<Vec<bool>>,
+    fresh_defs: Vec<compiler.FreshDefs>,
+    w_order: Vec<u64>,
+    spans: Vec<ChunkSpan>,
+) -> (Map<blood.link.UnitId, u64>, Vec<u64>) {
+    let n = ids.len()
+    let seeds: Vec<u64> = [facts[i].seed for i in 0..n]
+    // `clean` by unit index (`ids` are distinct), kept dense during the fixed point and
+    // materialized into `Map<UnitId, u64>` once settled.
+    let clean_arr: Vec<u64> = [seeds[i] for i in 0..n]
+    let (rev_off, rev_edges) = emit_buf_rev_callers(seeds, facts)
+    let dirty: Vec<u64> = []
+    let in_dirty: Vec<bool> = Vec.filled(n, false)
+    let w_n = spans.len()
+    if w_n <= 1u64 {
+        for i in 0..n {
+            let cur = seeds[i]
+            if cur == 0u64 { continue }
+            let next = cur & compiler.buf_clean_param_mask_in_dense(decs[i].function, decs[i].types.view_of(), no_bufs[i].view_of(), cur, fresh_defs[i], ref_idxs[i].view_of(), clean_arr.view_of())
+            if next != cur {
+                clean_arr[i] = next
+                emit_buf_dirty_callers(rev_off, rev_edges, i, i, clean_arr, mut in_dirty, mut dirty)
+            }
+        }
+    } else {
+        let init_drops = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(u64, u64)> {
+                emit_buf_clean_range(decs, ref_idxs, no_bufs, fresh_defs, w_order, span, clean_arr)
+            })
+        }
+        for part in init_drops {
+            for (i, next) in part {
+                clean_arr[i] = next
+                emit_buf_dirty_callers(rev_off, rev_edges, i, n, clean_arr, mut in_dirty, mut dirty)
+            }
+        }
+    }
+    while dirty.len() > 0u64 {
+        if w_n > 1u64 && dirty.len() >= 16u64 {
+            let wave = move dirty
+            dirty = []
+            for wi in wave { in_dirty[wi] = false }
+            let d_spans = partition_chunks(wave.len(), w_n)
+            let drops = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(d_spans.view_of(), |span: ChunkSpan| -> Vec<(u64, u64)> {
+                    emit_buf_clean_range(decs, ref_idxs, no_bufs, fresh_defs, wave, span, clean_arr)
+                })
+            }
+            for part in drops {
+                for (i, next) in part {
+                    clean_arr[i] = next
+                    emit_buf_dirty_callers(rev_off, rev_edges, i, n, clean_arr, mut in_dirty, mut dirty)
+                }
+            }
+        } else {
+            let i = dirty.pop() ?? break
+            in_dirty[i] = false
+            let cur = clean_arr[i]
+            if cur == 0u64 { continue }
+            let next = cur & compiler.buf_clean_param_mask_in_dense(decs[i].function, decs[i].types.view_of(), no_bufs[i].view_of(), cur, fresh_defs[i], ref_idxs[i].view_of(), clean_arr.view_of())
+            if next != cur {
+                clean_arr[i] = next
+                emit_buf_dirty_callers(rev_off, rev_edges, i, n, clean_arr, mut in_dirty, mut dirty)
+            }
+        }
+    }
+    let clean_n: u64 = 0u64
+    for i in 0..n { if clean_arr[i] != 0u64 { clean_n += 1u64 } }
+    let clean = Map.with_capacity<blood.link.UnitId, u64>(clean_n)
+    for i in 0..n { if clean_arr[i] != 0u64 { clean.insert(ids[i], clean_arr[i]) } }
+    (clean, clean_arr)
+}
+
+/// Every seeded body's callers as one flat CSR: unit `ci`'s callers are
+/// `edges[off[ci]..off[ci + 1]]`, in ascending caller order. Each seeded body's distinct callees
+/// were taken where it decoded ([[emit_buf_unit_facts]]), so no per-body set is needed.
+priv fn emit_buf_rev_callers(seeds: Vec<u64>, facts: Vec<BufUnitFacts>) -> (Vec<u64>, Vec<u64>) {
+    let n = seeds.len()
+    let off: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    for i in 0..n {
+        if seeds[i] == 0u64 { continue }
+        for ci in facts[i].callees { off[ci + 1u64] += 1u64 }
+    }
+    for i in 0..n { off[i + 1u64] += off[i] }
+    let cursor: Vec<u64> = [off[i] for i in 0..n]
+    let edges: Vec<u64> = Vec.filled(off[n], 0u64)
+    for i in 0..n {
+        if seeds[i] == 0u64 { continue }
+        for ci in facts[i].callees {
+            edges[cursor[ci]] = i
+            cursor[ci] += 1u64
+        }
+    }
+    (off, edges)
+}
+
+/// Queue each caller `<= max` of unit `i` that still holds a clean bit and is not queued yet.
+priv fn emit_buf_dirty_callers(off: Vec<u64>, edges: Vec<u64>, i: u64, max: u64, clean_arr: Vec<u64>, mut in_dirty: Vec<bool>, mut dirty: Vec<u64>) {
+    for e in off[i]..off[i + 1u64] {
+        let caller = edges[e]
+        if caller <= max && !in_dirty[caller] && clean_arr[caller] != 0u64 {
+            in_dirty[caller] = true; dirty.push(caller)
+        }
+    }
+}
+
+/// Whole-program greatest fixed point for `clean_buf_params` and `never_static_params` across all
+/// shards of a closed `Release` link (`RtMode.Program` or `RtMode.Library`, where non-`@export`
+/// definitions have `hidden` visibility and `walks_all` answers `emit_direct_plan_walks_all` once
+/// for release leaf planning). Never seeds `never_static` on plan roots, `@export`/`@c_fn`,
+/// runtime bindings or `std.rt.*` entries, callees of un-emitted plan nodes, step-counted bodies,
+/// or units named outside `BirOp.Call`.
+priv fn emit_direct_global_buf_facts_walked(
+    plan: ShardPlan,
+    inp: DirectEmitInput,
+    all: [DirectFnUnit],
+    bucket_of_id: Map<blood.link.UnitId, ShardBucket>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    walks_all: bool,
+) -> Option<GlobalBufFacts> fails { EmitFault } {
+    let unkept: Vec<blood.link.DecodedClosed> = []
+    emit_direct_global_buf_facts_walked_keep(plan, inp, all, bucket_of_id, rt_by_name, walks_all, 0u64, mut unkept)?
+}
+
+/// Whether closed-world release buffer-fact analysis applies to `(inp, walks_all, n)`.
+priv fn emit_buf_facts_enabled(inp: DirectEmitInput, walks_all: bool, n: u64) -> bool {
+    let closed_mode = inp.table.rt_mode is compiler.RtMode.Program || inp.table.rt_mode is compiler.RtMode.Library
+    inp.purpose is blood.drive_core.EmitPurpose.Release && closed_mode && walks_all && n > 0u64
+}
+
+/// [[emit_direct_global_buf_facts_walked]] that also hands back, in `kept` (empty on entry), the
+/// bodies it decoded for `all[0..keep_n]` (each `emit_decode_fn_unit` against `rt_by_name`, in
+/// `all` order) instead of freeing them. `kept` stays empty when no walk ran.
+priv fn emit_direct_global_buf_facts_walked_keep(
+    plan: ShardPlan,
+    inp: DirectEmitInput,
+    all: [DirectFnUnit],
+    bucket_of_id: Map<blood.link.UnitId, ShardBucket>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    walks_all: bool,
+    keep_n: u64,
+    mut kept: Vec<blood.link.DecodedClosed>,
+) -> Option<GlobalBufFacts> fails { EmitFault } {
+    if !emit_buf_facts_enabled(inp, walks_all, all.len) {
+        return Option.None
+    }
+    let n = all.len
+    let idx_of_id = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { idx_of_id.insert(all[i].id, i) }
+    if idx_of_id.len() != n { return Option.None }
+    let (by_def, by_memo) = emit_direct_node_maps(plan)
+    emit_direct_global_buf_facts_walked_keep_with(
+        BufFactsGraph { plan, all, bucket_of_id, rt_by_name },
+        inp, walks_all,
+        BufFactsNodeMaps { idx_of_id, by_def, by_memo, has_maps: true },
+        keep_n, mut kept,
+    )?
+}
+
+/// [[emit_direct_global_buf_facts_walked_keep]] reusing prebuilt `idx_of_id` (bijecting `all`)
+/// and `(by_def, by_memo)` from [[emit_direct_node_maps]].
+priv fn emit_direct_global_buf_facts_walked_keep_with(
+    graph: BufFactsGraph,
+    inp: DirectEmitInput,
+    walks_all: bool,
+    maps: BufFactsNodeMaps,
+    keep_n: u64,
+    mut kept: Vec<blood.link.DecodedClosed>,
+) -> Option<GlobalBufFacts> fails { EmitFault } {
+    let plan = graph.plan
+    let all = graph.all
+    let bucket_of_id = graph.bucket_of_id
+    let rt_by_name = graph.rt_by_name
+    let idx_of_id = maps.idx_of_id
+    let by_def = maps.by_def
+    let by_memo = maps.by_memo
+    if !emit_buf_facts_enabled(inp, walks_all, all.len) {
+        return Option.None
+    }
+    let n = all.len
+    if idx_of_id.len() != n { return Option.None }
+    let ids: Vec<blood.link.UnitId> = [all[i].id for i in 0..n]
+    let Option.Some(external) = emit_buf_external_units_with(plan, inp.table, idx_of_id, by_def, by_memo) else { return Option.None }
+    let w_n = emit_buf_worker_count(n, inp.workers)
+    let (w_order, spans) = if w_n > 1u64 { emit_buf_weighted_spans(all, w_n) } else { (Vec.new<u64>(), Vec.new<ChunkSpan>()) }
+    let no_buf_noms = emit_no_buf_nominals_slice(inp.table.nominals.view_of())
+    let (decs, ufacts, ref_idxs, no_bufs, fresh_defs) = emit_buf_decode_all(all, rt_by_name, idx_of_id, no_buf_noms, w_order, spans)?
+    let (clean, clean_arr) = emit_direct_clean_masks_global(
+        ids, decs, ufacts, ref_idxs, no_bufs, fresh_defs, w_order, spans,
+    )
+    let sensitive_flag: Vec<bool> = Vec.filled(n, false)
+    let BufNsSeeds { seed_ns, ns, seed_ns_arr, ns_arr, inout_map } = emit_buf_seed_never_static(ids, ufacts, bucket_of_id, external, mut sensitive_flag)
+    emit_buf_par_free<BufUnitFacts>(mut ufacts, spans.len(), 64u64)
+    let guards: Vec<(blood.Hash, blood.Hash)> = if ns.len() > 0u64 {
+        let has_fn_val = emit_buf_drop_fn_value_seeds(decs, ref_idxs, seed_ns, seed_ns_arr.view_of(), w_order, spans, mut ns, mut sensitive_flag)
+        for tid in has_fn_val.items_view() {
+            if idx_of_id.get_cloned(tid) is Option.Some(ti) { ns_arr[ti] = 0u64 }
+        }
+        let dense = BufNsDense { decs, ids, ref_idxs, no_bufs, fresh_defs }
+        let state = emit_buf_collect_ns_sites_dense(dense, BufNsMasks { ns_arr: ns_arr.view_of(), seed_ns_arr: seed_ns_arr.view_of(), clean_arr: clean_arr.view_of() }, seed_ns.len(), w_order, spans)
+        emit_buf_propagate_ns(dense, idx_of_id, seed_ns, mut ns, mut ns_arr, mut state, clean_arr.view_of(), spans.len())
+        emit_buf_mark_uncalled_sensitive(decs, seed_ns, state.sites, has_fn_val, w_order, spans, mut sensitive_flag)
+        let out_guards = emit_buf_collect_ns_finals(all, dense, state, BufNsMasks { ns_arr: ns_arr.view_of(), seed_ns_arr: seed_ns_arr.view_of(), clean_arr: clean_arr.view_of() }, w_order, spans, mut sensitive_flag)
+        emit_buf_par_free<Vec<u32>>(mut state.init_roots, spans.len(), 64u64)
+        out_guards
+    } else {
+        []
+    }
+    emit_buf_drop_fresh_defs(move fresh_defs, spans.len())
+    emit_buf_par_free<Vec<bool>>(mut no_bufs, spans.len(), 64u64)
+    emit_buf_par_free<Vec<u32>>(mut ref_idxs, spans.len(), 64u64)
+    // Every pass above is done with the decoded bodies: keep the first `keep_n` for their shards
+    // and free the rest across the same workers.
+    if keep_n > 0u64 { emit_buf_keep_head(move decs, keep_n, mut kept, spans.len()) } else { emit_buf_drop_decs(move decs, spans.len()) }
+    let sensitive: Vec<blood.Hash> = []
+    for i in 0..n { if sensitive_flag[i] { sensitive.push(all[i].content) } }
+    emit_sort_hashes(mut sensitive)
+    guards.sort_by(|x: (blood.Hash, blood.Hash), y: (blood.Hash, blood.Hash)| -> Ordering { emit_hash_cmp(x.0, y.0) })
+    Option.Some(GlobalBufFacts { clean, never_static: ns, sensitive, guards, inout: inout_map })
+}

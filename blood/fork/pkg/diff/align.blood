@@ -1,0 +1,438 @@
+namespace diff
+
+/// A run of changed lines can trade its last line for the identical one just
+/// before it, or its first for the line after it. Slide both ways to join runs.
+/// If the opposite side also has a change, prefer the last position that aligns
+/// the two. Otherwise use the last possible position. Never move through the
+/// common file edges: both the prefix and suffix have already been committed.
+@overflow(wrap)
+priv fn slide(d: [u8], starts: [u64], mut changed: Vec<u8>, opposite: [u8]) {
+    let n = changed.len()
+    if n == 0 || starts.len <= n { return }
+    let ch = changed.slice_mut(0, n)
+    if ch.len != n { return }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n {
+        while i < n && ch[i] == KEEP {
+            while j < opposite.len && opposite[j] != KEEP { j += 1 }
+            i += 1
+            j += 1
+        }
+        if i == n { break }
+        let start = i
+        while i < n && ch[i] != KEEP { i += 1 }
+        while j < opposite.len && opposite[j] != KEEP { j += 1 }
+        let align: Option<u64> = .None
+        loop {
+            let size = i - start
+            while start > 0 && bytes_eq_inline(d[starts[start - 1]..starts[start]], d[starts[i - 1]..starts[i]]) {
+                start -= 1
+                i -= 1
+                ch[start] = DROP
+                ch[i] = KEEP
+                while start > 0 && ch[start - 1] != KEEP { start -= 1 }
+                j -= 1
+                while j > 0 && opposite[j] != KEEP { j -= 1 }
+            }
+            align = if j > 0 && opposite[j - 1] != KEEP { .Some(i) } else { .None }
+            while i < n && bytes_eq_inline(d[starts[start]..starts[start + 1]], d[starts[i]..starts[i + 1]]) {
+                ch[start] = KEEP
+                ch[i] = DROP
+                start += 1
+                i += 1
+                while i < n && ch[i] != KEEP { i += 1 }
+                j += 1
+                while j < opposite.len && opposite[j] != KEEP {
+                    align = .Some(i)
+                    j += 1
+                }
+            }
+            if i - start == size { break }
+        }
+        if align is .Some(stop) {
+            while stop < i {
+                start -= 1
+                i -= 1
+                ch[start] = DROP
+                ch[i] = KEEP
+                j -= 1
+                while j > 0 && opposite[j] != KEEP { j -= 1 }
+            }
+        }
+    }
+}
+
+/// Consume unchanged lines in pairs. Each group of marked lines becomes
+/// one delete then one insert, without a per-line match or traceback vector.
+@overflow(wrap)
+priv fn append_script(mut out: Vec<Edit>, left: [u8], right: [u8], a0: u64, b0: u64) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len || j < right.len {
+        let ai = i
+        let bj = j
+        while i < left.len && left[i] != KEEP { i += 1 }
+        while j < right.len && right[j] != KEEP { j += 1 }
+        if i > ai { emit(mut out, .Delete, a0 + ai, i - ai, b0 + bj, 0) }
+        if j > bj { emit(mut out, .Insert, a0 + i, 0, b0 + bj, j - bj) }
+        let first = i
+        let other = j
+        while i < left.len && j < right.len && left[i] == KEEP && right[j] == KEEP {
+            i += 1
+            j += 1
+        }
+        if i > first { emit(mut out, .Equal, a0 + first, i - first, b0 + other, i - first) }
+    }
+}
+
+priv struct ClassScratch {
+    priv ca: Vec<u32> = []
+    priv cb: Vec<u32> = []
+    priv left: Vec<u8> = []
+    priv right: Vec<u8> = []
+    priv search: SearchScratch = SearchScratch {}
+}
+
+/// Class IDs are consumed by compaction and the wavefront. Only the
+/// representative table and the prepared base IDs survive across updates.
+priv fn solve_classes(a: [u8], sa: [u64], b: [u8], sb: [u64], a0: u64, b0: u64, mode: SearchKind,
+                 classes: [Class], indexed: Side, mut st: ClassScratch, mut out: Vec<Edit>,
+                 mut work: Work, mut vf: Vec<i32>, mut vb: Vec<i32>) {
+    compact(mut st.ca, classes, indexed, mode, mut st.left)
+    compact(mut st.cb, classes, if indexed is .Left { Side.Right } else { Side.Left }, mode, mut st.right)
+    mark_changes_anchored(mut st.ca, mut st.cb, classes, mode, mut work, mut vf, mut vb, mut st.search)
+    expand_changes(mut st.left, st.ca)
+    expand_changes(mut st.right, st.cb)
+    slide(a, sa, mut st.left, st.right)
+    slide(b, sb, mut st.right, st.left)
+    append_script(mut out, st.left, st.right, a0, b0)
+}
+
+priv fn class_range(a: [u8], sa: [u64], b: [u8], sb: [u64], a0: u64, b0: u64, mode: SearchKind,
+               mut out: Vec<Edit>, mut work: Work, mut vf: Vec<i32>, mut vb: Vec<i32>) {
+    let st = ClassScratch {}
+    let dict = Dictionary { slots: [], items: [] }
+    class_range_into(a, sa, b, sb, a0, b0, mode, mut out, mut work, mut vf, mut vb, mut dict, mut st)
+}
+
+priv fn class_range_into(a: [u8], sa: [u64], b: [u8], sb: [u64], a0: u64, b0: u64, mode: SearchKind,
+                    mut out: Vec<Edit>, mut work: Work, mut vf: Vec<i32>, mut vb: Vec<i32>,
+                    mut dict: Dictionary, mut st: ClassScratch) {
+    let n = sa.len - 1
+    let m = sb.len - 1
+    if n > 0 && m > 0 && n < SLOT_LIMIT && m < SLOT_LIMIT {
+        st.ca.clear()
+        st.cb.clear()
+        st.ca.reserve(n)
+        st.cb.reserve(m)
+        // Index the shorter side. A large insertion and its reverse must
+        // have the same dictionary footprint, even with unique rows.
+        let shared = if n <= m {
+            classify_lines(a, sa, b, sb, mut st.ca, mut st.cb, mut dict)
+        } else {
+            classify_lines(b, sb, a, sa, mut st.cb, mut st.ca, mut dict)
+        }
+        if shared {
+            solve_classes(a, sa, b, sb, a0, b0, mode, dict.items, if n <= m { Side.Left } else { Side.Right },
+                          mut st, mut out, mut work, mut vf, mut vb)
+            return
+        }
+    }
+    if n > 0 { emit(mut out, .Delete, a0, n, b0, 0) }
+    if m > 0 { emit(mut out, .Insert, a0 + n, 0, b0, m) }
+}
+
+priv const SYNC_MIN_LINES: u64 = 512
+priv const SYNC_WIN: u64 = 24
+priv const SYNC_CONFIRM_LINES: u64 = 4
+priv const SYNC_CONFIRM_SHORT: u64 = 8
+priv const SYNC_CONFIRM_BYTES: u64 = 128
+
+/// Whether `a` starting at line `i` and `b` starting at line `j` agree for a firm anchor run
+/// (`>= 4` lines and `>= 128` bytes, or `>= 8` lines, or all remaining lines to `(ae, be)`).
+@inline
+priv fn sync_confirmed(a: [u8], sa: [u64], ae: u64, i: u64, b: [u8], sb: [u64], be: u64, j: u64) -> bool {
+    let rem_a = ae - i
+    let rem_b = be - j
+    let rem = std.num.min(rem_a, rem_b)
+    if rem == 0 { return rem_a == 0 && rem_b == 0 }
+    if !line_eq_at(a, sa, i, b, sb, j) {
+        return false
+    }
+    let want_n = std.num.min(rem, SYNC_CONFIRM_SHORT)
+    let bytes_a = sa[i + want_n] - sa[i]
+    let bytes_b = sb[j + want_n] - sb[j]
+    if bytes_a == bytes_b && a[sa[i]..sa[i + want_n]].eq(b[sb[j]..sb[j + want_n]]) {
+        return want_n >= SYNC_CONFIRM_SHORT || (rem_a == rem_b && i + want_n == ae)
+    }
+    if rem >= SYNC_CONFIRM_LINES {
+        let ba4 = sa[i + SYNC_CONFIRM_LINES] - sa[i]
+        let bb4 = sb[j + SYNC_CONFIRM_LINES] - sb[j]
+        if ba4 >= SYNC_CONFIRM_BYTES && ba4 == bb4
+           && a[sa[i]..sa[i + SYNC_CONFIRM_LINES]].eq(b[sb[j]..sb[j + SYNC_CONFIRM_LINES]]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the smallest local edit `(di, dj)` with `1 <= di + dj <= SYNC_WIN` where `a[i+di..]`
+/// and `b[j+dj..]` firmly re-synchronize, then check longer one-sided moves. Returns `None` on a miss so
+/// the caller hands the remaining range to `class_range` (Patience + Histogram + Myers).
+priv fn find_local_resync(a: [u8], sa: [u64], ae: u64, i: u64, b: [u8], sb: [u64], be: u64, j: u64, allow_band: bool) -> Option<(u64, u64)> {
+    let max_a = std.num.min(SYNC_WIN, ae - i)
+    let max_b = std.num.min(SYNC_WIN, be - j)
+    let max_d = std.num.min(SYNC_WIN, max_a + max_b)
+    for d in 1..max_d + 1 {
+        let lo_a = if d > max_b { d - max_b } else { 0u64 }
+        let hi_a = std.num.min(d, max_a)
+        for di in lo_a..hi_a + 1 {
+            let dj = d - di
+            if sync_confirmed(a, sa, ae, i + di, b, sb, be, j + dj) {
+                return .Some((di, dj))
+            }
+        }
+    }
+    // Bridge short near-diagonal edit clusters (`|di - dj| <= 3`) once the prefix has already
+    // proven sparse, so dense diffs bail immediately without probing wider bands.
+    if allow_band {
+        let band_lim = std.num.min(48u64, std.num.min(ae - i, be - j))
+        if band_lim > SYNC_WIN / 2 {
+            for s in SYNC_WIN / 2 + 1..band_lim + 1 {
+                if sync_confirmed(a, sa, ae, i + s, b, sb, be, j + s) { return .Some((s, s)) }
+                for off in 1..4u64 {
+                    if s >= off && sync_confirmed(a, sa, ae, i + s - off, b, sb, be, j + s) { return .Some((s - off, s)) }
+                    if s >= off && sync_confirmed(a, sa, ae, i + s, b, sb, be, j + s - off) { return .Some((s, s - off)) }
+                }
+            }
+        }
+    }
+    // Try a single moved block before building a dictionary for the
+    // remainder. Demand a longer run than the small local window: in a
+    // repeated file even eight equal lines can be an accidental match.
+    let confirm: u64 = 32
+    let limit = std.num.min(1024u64, std.num.max(ae - i, be - j))
+    for d in SYNC_WIN + 1..limit + 1 {
+        if i + d + confirm <= ae && j + confirm <= be
+           && a[sa[i + d]..sa[i + d + confirm]].eq(b[sb[j]..sb[j + confirm]]) { return .Some((d, 0)) }
+        if j + d + confirm <= be && i + confirm <= ae
+           && a[sa[i]..sa[i + confirm]].eq(b[sb[j + d]..sb[j + d + confirm]]) { return .Some((0, d)) }
+    }
+    .None
+}
+
+/// Fast SIMD equal-run + local-resync pass for large `Standard` diffs: jumps across unchanged
+/// multi-KiB/MiB stretches at memory bandwidth without hashing or indexing unchanged lines,
+/// falling back to `class_range` (Patience + Histogram + Myers) on any non-local change.
+@overflow(wrap)
+priv fn sync_range(a: [u8], sa: [u64], b: [u8], sb: [u64], head: u64, ae: u64, be: u64, mode: SearchKind,
+              mut out: Vec<Edit>, mut work: Work, mut vf: Vec<i32>, mut vb: Vec<i32>) {
+    let i = head
+    let j = head
+    let left = sa[0..ae + 1]
+    let right = sb[0..be + 1]
+    // Matching bytes prove a run is real, not that jumping to it is
+    // cheap. Treat local edits as provisional until the box is solved.
+    // Keep skewed jumps (`|di - dj| > 4`) tightly capped at 1/64 of the shorter
+    // side so repetitive moved blocks fall back to class search, while charging
+    // near-diagonal clusters only for their actual unmatched lines up to 1/8.
+    let checkpoint = out.len()
+    let short = std.num.min(ae, be) - head
+    let wide_limit = short / 64
+    let total_limit = short / 8
+    let wide_lost: u64 = 0
+    let total_lost: u64 = 0
+    let probed = false
+    let dict = Dictionary { slots: [], items: [] }
+    let cls = ClassScratch {}
+    while i < ae && j < be {
+        // 1. Peel synchronized byte-identical lines via 64-byte SIMD prefix scan.
+        let end = snake(a, left, i, b, right, j)
+        if end > i {
+            emit(mut out, .Equal, i, end - i, j, end - i)
+            j += end - i
+            i = end
+            if i >= ae || j >= be { break }
+        }
+        // 2. Try a tiny local re-sync; on failure hand the rest to Patience + Histogram + Myers.
+        let seen_now = i - head
+        let allow_band = seen_now >= 64 && total_lost * 8 <= seen_now
+        match find_local_resync(a, sa, ae, i, b, sb, be, j, allow_band) {
+            .Some((di, dj)) => {
+                // A wider local choice can hide a much better alignment
+                // in repetitive data. Try the bounded trace once per file.
+                if !probed && di + dj > 2 && di + dj <= SYNC_WIN {
+                    probed = true
+                    if append_sparse(a, sa[i..ae + 1], b, sb[j..be + 1], i, j, mut out) { return }
+                }
+                let skew = if di > dj { di - dj } else { dj - di }
+                if di == 0 {
+                    emit(mut out, .Insert, i, 0, j, dj)
+                    if skew > 4 { wide_lost += dj }
+                    total_lost += dj
+                } else if dj == 0 {
+                    emit(mut out, .Delete, i, di, j, 0)
+                    if skew > 4 { wide_lost += di }
+                    total_lost += di
+                } else if di == 1 && dj == 1 {
+                    emit(mut out, .Delete, i, 1, j, 0)
+                    emit(mut out, .Insert, i + 1, 0, j, 1)
+                    total_lost += 1
+                } else {
+                    let before = out.len()
+                    class_range_into(a, sa[i..i + di + 1], b, sb[j..j + dj + 1], i, j, mode,
+                                     mut out, mut work, mut vf, mut vb, mut dict, mut cls)
+                    let del_n: u64 = 0
+                    let ins_n: u64 = 0
+                    for k in before..out.len() {
+                        if out[k].op is .Delete { del_n += out[k].a_len }
+                        else if out[k].op is .Insert { ins_n += out[k].b_len }
+                    }
+                    let lost = std.num.max(del_n, ins_n)
+                    if skew > 4 || lost * 3 > std.num.min(di, dj) * 2 { wide_lost += lost }
+                    total_lost += lost
+                }
+                i += di
+                j += dj
+                let seen = i - head
+                if wide_lost > wide_limit || total_lost > total_limit || (seen >= 128 && total_lost * 8 > seen) {
+                    break
+                }
+                // Slide a trailing pure delete/insert past identical lines at the sub-box edge
+                // so sub-box tie-breaks match full-file `slide`.
+                if out.len() > checkpoint && (di > 0 && dj > 0) {
+                    let last = out.len() - 1
+                    let op = out[last].op
+                    if op is .Delete {
+                        let shift: u64 = 0
+                        while i < ae && j < be && line_eq_at(a, sa, i, b, sb, j)
+                              && line_eq_at(a, sa, out[last].a_start + shift, a, sa, i) {
+                            i += 1; j += 1; shift += 1
+                        }
+                        if shift > 0 {
+                            let e = out[last]
+                            out[last] = Edit { op: .Equal, a_start: e.a_start, a_len: shift, b_start: e.b_start, b_len: shift }
+                            emit(mut out, .Delete, e.a_start + shift, e.a_len, e.b_start + shift, 0)
+                        }
+                    } else if op is .Insert && (last == checkpoint || !(out[last - 1].op is .Delete)) {
+                        let shift: u64 = 0
+                        while i < ae && j < be && line_eq_at(a, sa, i, b, sb, j)
+                              && line_eq_at(b, sb, out[last].b_start + shift, b, sb, j) {
+                            i += 1; j += 1; shift += 1
+                        }
+                        if shift > 0 {
+                            let e = out[last]
+                            out[last] = Edit { op: .Equal, a_start: e.a_start, a_len: shift, b_start: e.b_start, b_len: shift }
+                            emit(mut out, .Insert, e.a_start + shift, 0, e.b_start + shift, e.b_len)
+                        }
+                    }
+                }
+            },
+            .None => {
+                if !probed && append_sparse(a, sa[i..ae + 1], b, sb[j..be + 1], i, j, mut out) { return }
+                break
+            },
+        }
+    }
+    if i < ae && j < be {
+        out.truncate(checkpoint)
+        class_range_into(a, sa[head..ae + 1], b, sb[head..be + 1], head, head, mode,
+                         mut out, mut work, mut vf, mut vb, mut dict, mut cls)
+        return
+    }
+    if i < ae { emit(mut out, .Delete, i, ae - i, j, 0) }
+    if j < be { emit(mut out, .Insert, i, 0, j, be - j) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn line_eq_at(a: [u8], sa: [u64], i: u64, b: [u8], sb: [u64], j: u64) -> bool {
+    let a0 = sa[i]
+    let a1 = sa[i + 1]
+    let b0 = sb[j]
+    let b1 = sb[j + 1]
+    a1 - a0 == b1 - b0 && bytes_eq_inline(a[a0..a1], b[b0..b1])
+}
+
+/// Fast path for a single non-sliding contiguous change (pure insert, pure delete, or 1-for-1
+/// replacement) inside `[head, ae)` vs `[head, be)`. Skips allocating a `Dictionary` and
+/// `ClassScratch` whenever neither boundary line matches its neighbor so `slide` is a no-op.
+@overflow(wrap)
+priv fn try_single_change(a: [u8], sa: [u64], b: [u8], sb: [u64], head: u64, ae: u64, be: u64,
+                          tail: u64, mut out: Vec<Edit>) -> bool {
+    let a0 = head
+    let b0 = head
+    while a0 < ae && b0 < be && line_eq_at(a, sa, a0, b, sb, b0) {
+        a0 += 1
+        b0 += 1
+    }
+    let a1 = ae
+    let b1 = be
+    while a1 > a0 && b1 > b0 && line_eq_at(a, sa, a1 - 1, b, sb, b1 - 1) {
+        a1 -= 1
+        b1 -= 1
+    }
+    let da = a1 - a0
+    let db = b1 - b0
+    if da == 0 && db == 0 {
+        let total = ae + tail
+        if total > 0 { emit(mut out, .Equal, 0, total, 0, total) }
+        return true
+    }
+    if da == 0 {
+        if (b0 > head && line_eq_at(b, sb, b0 - 1, b, sb, b1 - 1))
+           || (b1 < be && line_eq_at(b, sb, b0, b, sb, b1)) {
+            return false
+        }
+    } else if db == 0 {
+        if (a0 > head && line_eq_at(a, sa, a0 - 1, a, sa, a1 - 1))
+           || (a1 < ae && line_eq_at(a, sa, a0, a, sa, a1)) {
+            return false
+        }
+    } else if da == 1 && db == 1 {
+        if (a0 > head && line_eq_at(a, sa, a0 - 1, a, sa, a0))
+           || (a1 < ae && line_eq_at(a, sa, a0, a, sa, a1))
+           || (b0 > head && line_eq_at(b, sb, b0 - 1, b, sb, b0))
+           || (b1 < be && line_eq_at(b, sb, b0, b, sb, b1)) {
+            return false
+        }
+    } else {
+        return false
+    }
+    if a0 > 0 { emit(mut out, .Equal, 0, a0, 0, b0) }
+    if da > 0 { emit(mut out, .Delete, a0, da, b0, 0) }
+    if db > 0 { emit(mut out, .Insert, a1, 0, b0, db) }
+    let trail = (ae - a1) + tail
+    if trail > 0 { emit(mut out, .Equal, a1, trail, b1, trail) }
+    true
+}
+
+/// Decide the horizon on raw bytes, before any case folding or whitespace
+/// handling. An extra equal line introduced by normalization stays movable.
+priv fn aligned(a: [u8], sa: [u64], b: [u8], sb: [u64], head: u64, tail: u64, algorithm: Algorithm) -> Vec<Edit> {
+    let ae = sa.len - 1 - tail
+    let be = sb.len - 1 - tail
+    if !(algorithm is .Minimal) && (ae - head) + (be - head) < SYNC_MIN_LINES {
+        let fast = Vec.with_capacity<Edit>(4)
+        if try_single_change(a, sa, b, sb, head, ae, be, tail, mut fast) {
+            return fast
+        }
+    }
+    let out: Vec<Edit> = []
+    let mode = if algorithm is .Minimal { SearchKind.Exact(std.u64.MAX) } else { SearchKind.Standard }
+    let work = Work { steps: if algorithm is .Minimal { std.u64.MAX } else { REPORT_BUDGET } }
+    let vf: Vec<i32> = []
+    let vb: Vec<i32> = []
+    if head > 0 { emit(mut out, .Equal, 0, head, 0, head) }
+    let left = sa[head..ae + 1]
+    let right = sb[head..be + 1]
+    if !(mode is .Exact) && (ae - head) + (be - head) >= SYNC_MIN_LINES {
+        sync_range(a, sa, b, sb, head, ae, be, mode, mut out, mut work, mut vf, mut vb)
+    } else if !(mode is .Exact) || !append_sparse(a, left, b, right, head, head, mut out) {
+        class_range(a, left, b, right, head, head, mode,
+                    mut out, mut work, mut vf, mut vb)
+    }
+    if tail > 0 { emit(mut out, .Equal, ae, tail, be, tail) }
+    merge_edits(move out)
+}

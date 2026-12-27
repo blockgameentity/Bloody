@@ -1,0 +1,461 @@
+/// Shared `@derive` expansion and compile-time constant evaluation helpers used by both the
+/// K2 query stages (`stage_expand`, `stage_inst`, `scc`) and the V1 conductor (`expand`,
+/// `const_bake`, `expand_deriver`, `front`). None of these touch V1 store `Session`,
+/// `ReceiptBank`, or mutable conductor state.
+namespace blood.query;
+
+/// Structured reason an expansion stopped; callers match variants directly, never message text.
+pub enum ExpandWhy {
+    Unsupported { gap: blood.Unsupported }
+    EvalGap { what: str }
+    DeriverRefused { field: str, reason: str }
+    DeriverTrapped { kind: compiler.BirTrapKind, func: u32, steps: u64, detail: str = "" }
+}
+
+pub struct ExpandFault { item: str, why: ExpandWhy }
+
+/// Build the optional second diagnostic word for a trapped deriver or const initializer.
+/// Omit the step count unless `steps > 0`.
+priv fn trap_detail_arg(kind: compiler.BirTrapKind, steps: u64, detail: str) -> str {
+    let hint = if kind is compiler.BirTrapKind.StepBudgetExceeded {
+        let where_text = if steps > 0u64 { "after $steps steps; " } else { "" }
+        "${where_text}raise `@budget(max_steps: ..)` if the input is legitimately large (within the compiler limit)"
+    } else {
+        ""
+    }
+    if detail != "" && hint != "" {
+        "$detail ($hint)"
+    } else if detail != "" {
+        detail.clone()
+    } else {
+        hint
+    }
+}
+
+/// The item lives in `expand_fault_item` or the stub's binding. Keep only the
+/// cause in the diagnostic: a marker can acquire a new name without changing it.
+priv fn expand_conduct_fault(why: ExpandWhy, code: blood.Code) -> ConductFault {
+    let args: Vec<blood.DiagArg> = match why {
+        .Unsupported { gap } => return .Unsupported { stage: .Lower, gap }
+        .EvalGap { what } => [.Word { text: what.clone() }]
+        .DeriverRefused { field, reason } => [.Word { text: field.clone() }, .Word { text: reason.clone() }]
+        .DeriverTrapped { kind, steps, detail, .. } => {
+            let extra = trap_detail_arg(kind, steps, detail)
+            if extra != "" {
+                [.Word { text: compiler.trap_name(kind) }, .Word { text: extra }]
+            } else {
+                [.Word { text: compiler.trap_name(kind) }]
+            }
+        }
+    }
+    .Rejected { stage: .Check, diags: [blood.Diag { code, site: .Whole, args }] }
+}
+
+pub fn dr_conduct_fault(why: ExpandWhy) -> ConductFault {
+    expand_conduct_fault(why, .DeriveAttr)
+}
+
+/// One compile-time constant to evaluate.
+pub struct ConstEvalRequest { def: blood.Hash, name: str, ty: blood.TyTree, lin: Option<blood.ingest.Lineage> = Option.None }
+
+/// A derive-expansion failure reports the same cause at the expansion stage.
+pub fn expand_fault_to_fault(err: ExpandFault) -> blood.drive_core.Fault {
+    blood.drive_core.Fault { stage: .Expand, ..inst_conduct_fault(err.item, dr_conduct_fault(err.why)) }
+}
+
+/// A constant-evaluation failure reports the same cause at the expansion stage as
+/// `InvalidConstExpression` rather than `DeriveAttr`.
+pub fn const_fault_to_fault(err: ExpandFault) -> blood.drive_core.Fault {
+    blood.drive_core.Fault { stage: .Expand, ..inst_conduct_fault(err.item, expand_conduct_fault(err.why, .InvalidConstExpression)) }
+}
+
+priv fn deriver_sort_units(units: Vec<blood.link.LinkUnit>) -> Vec<blood.link.LinkUnit> {
+    let n = units.len()
+    if n < 2 { return units.clone() }
+    let a = Vec.with_capacity<u64>(n); let b = Vec.with_capacity<u64>(n); let c = Vec.with_capacity<u64>(n); let d = Vec.with_capacity<u64>(n)
+    for lu in units { a.push(lu.id.a.swap_bytes()); b.push(lu.id.b.swap_bytes()); c.push(lu.id.c.swap_bytes()); d.push(lu.id.d.swap_bytes()) }
+    blood.permute(units, blood.sort_within(a, blood.sort_within(b, blood.sort_within(c, blood.sort_order(d)))))
+}
+
+/// Link a compiled `@deriver` function's `LinkUnit`s into BIR wire bytes for the BIR VM, with
+/// its `std.meta.*` host callees stubbed.
+pub fn deriver_build_wire(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, rt: Vec<blood.link.RtBinding>, target: str, entry: Option<blood.Hash>, item: str) -> Vec<u8> fails { ExpandFault } {
+    let l = deriver_link_stub(units, all, consts, [], rt, target, entry, item)?
+    try { blood.link.write_module(l.wire, l.frames, compiler.WIRE_VERSION)? } catch {
+        std.Malformed { at } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "malformed deriver wire at $at" } }
+    }
+}
+
+/// Link a `@deriver`'s or staged `const`'s units as a library and stub its `std.meta.*` host
+/// callees in memory: nothing written as wire, nothing read back. Under `OmitImplicit`, refuses
+/// modules whose placed functions fail `bake_fn_bits` (such as `BirOp.SiteHere`; `m.consts`
+/// initializers are empty frames or clones of `m.functions`) so the caller falls back to the full
+/// runtime cone.
+priv fn deriver_link_stub(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, inits: Vec<blood.link.ConstInit>, rt: Vec<blood.link.RtBinding>, target: str, entry: Option<blood.Hash>, item: str, runtime_policy: blood.link.RuntimePolicy = .Require) -> blood.link.LinkedBir fails { ExpandFault } {
+    let sorted = deriver_sort_units(units)
+    let l = try { blood.link.link_bir_named(sorted, all, consts, inits, rt, target, compiler.EntryAbi.Library, entry, blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Refuse, runtime_policy)? } catch {
+        blood.Unsupported { feature, site } => fail ExpandFault { item: item.clone(), why: ExpandWhy.Unsupported { gap: blood.Unsupported { feature, site } } }
+        std.Malformed { at } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "malformed deriver BIR at $at" } }
+        compiler.InvalidBir { .. } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "invalid deriver BIR" } }
+        compiler.BodyGap { reason } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: reason } }
+        blood.link.RtMissing { names, .. } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "missing deriver runtime: ${std.text.join(names, ", ")}" } }
+    }
+    if runtime_policy is .OmitImplicit {
+        for row in l.wire.module.functions {
+            if bake_fn_bits(row.function) is .None {
+                fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "const initializer uses site_here; link with full runtime" } }
+            }
+        }
+    }
+    deriver_stub_bir(mut l, item)?
+    l
+}
+
+priv fn deriver_keep_compiled_body(name: str) -> bool {
+    name == "std.meta.takes_part" || name == "std.meta.emit" || name == "std.meta.emit_one" || name == "std.meta.define"
+}
+
+/// Replace the BIR body of every callee the link named with a `std.meta.*` host name
+/// (`wire.module.names`) with `meta_host_stub_function` before anything persists or executes the
+/// module; fast host dispatch still runs when layouts match. The four drift-sensitive ops
+/// (`takes_part`, `emit`, `emit_one`, `define`) keep their compiled bodies so layout drift can
+/// fall back to the guest body. Non-stubbed functions keep their original raw frame bytes untouched,
+/// preserving `Borrowed` (`LendingTemp`) slots and full solved ownership.
+pub fn deriver_stub_bir(mut l: blood.link.LinkedBir, item: str) fails { ExpandFault } {
+    let stubbed: Set<u32> = Set.new<u32>()
+    for row in l.wire.module.names { if blood.eval.meta_host_is_stubbed(row.name) && !deriver_keep_compiled_body(row.name) { let _ = stubbed.insert(row.def) } }
+    let has_stubbed = stubbed.len() > 0 && for fe in l.wire.module.functions { if stubbed.contains(fe.def) { break true } } else { false }
+    if has_stubbed {
+        let idx = blood.link.string_index(l.wire.module.strings)
+        for i in 0..l.wire.module.functions.len() {
+            let def = l.wire.module.functions[i].def
+            if stubbed.contains(def) {
+                let f = l.wire.module.functions[i].function
+                let stub_f = blood.eval.meta_host_stub_function(f.def, f.params, f.slots, f.return_type)
+                let raw = try { blood.link.write_function_indexed(stub_f, mut l.wire.module.strings, mut idx, compiler.WIRE_VERSION)? } catch {
+                    std.Malformed { at } => fail ExpandFault { item: item.clone(), why: ExpandWhy.EvalGap { what: "malformed stubbed deriver BIR at $at" } }
+                }
+                l.frames[i] = raw
+            }
+        }
+    }
+}
+
+/// Whether `ty` is a primitive leaf or `str` (or out of range) that neither `type_own_table` nor
+/// `sig_type_has_interior_mut` can classify as linear, `@interior_mut`, or unsupported.
+/// (`TyNode` has no separate `Char` variant; `char` lowers to `Int`.)
+priv fn const_is_plain_scalar_or_str(types: blood.Types, ty: blood.TyId) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return true }
+    types.nodes[idx] is blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Str
+}
+
+/// Last row index matching `target` in `defs`, preserving map `insert` last-write-wins semantics
+/// without allocating a hash table for single-thunk batches.
+priv fn const_last_def_row(defs: Vec<blood.Hash>, target: blood.Hash) -> Option<u64> {
+    let i = defs.len()
+    while i > 0 {
+        i -= 1
+        if defs[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Defense in depth: `make_const_thunk_raw` rewrites `DefKind.Const` to a zero-arg `DefKind.Fn`,
+/// bypassing `stage.blood`'s `ref_linear` and `NoInteriorMut` checks if a caller skips `Key.Types`.
+/// Refuse any linear or `@interior_mut` return type (including aggregates, buffers, slices, and
+/// views containing one) before linking or running thunks.
+priv fn const_reject_linear_thunks(all: blood.Sigs, thunks: Vec<blood.Hash>, reqs: Vec<ConstEvalRequest>) fails { ExpandFault } {
+    if thunks.len() == 0 { return }
+    let need: Vec<(u64, u64, blood.TyId)> = []
+    if thunks.len() == 1 {
+        let hit: Option<u64> = match const_last_def_row(all.defs, thunks[0]) { .Some(value) => .Some(value), .None => const_last_def_row(all.defs, reqs[0].def) }
+        let .Some(ri) = hit else { return }
+        let sig = all.sig_view(ri)
+        let ret = match sig.node { blood.SigNode.Fn { ret, .. } => ret, blood.SigNode.Const { ty, .. } => ty, _ => return }
+        if const_is_plain_scalar_or_str(sig.types, ret) { return }
+        need.push((0u64, ri, ret))
+    } else {
+        let row_of_def = Map.with_capacity<blood.Hash, u64>(all.defs.len())
+        for i in 0..all.defs.len() { row_of_def.insert(all.defs[i], i) }
+        for k in 0..thunks.len() {
+            let hit: Option<u64> = match row_of_def.get_cloned(thunks[k]) { .Some(value) => .Some(value), .None => row_of_def.get_cloned(reqs[k].def) }
+            let .Some(ri) = hit else { continue }
+            let row_sig = all.sig_view(ri)
+            let ret = match row_sig.node { blood.SigNode.Fn { ret, .. } => ret, blood.SigNode.Const { ty, .. } => ty, _ => continue }
+            if const_is_plain_scalar_or_str(row_sig.types, ret) { continue }
+            need.push((k, ri, ret))
+        }
+        if need.len() == 0 { return }
+    }
+    let env = all.clone()
+    env.slot_index = []
+    for idx in 0..need.len() {
+        let (k, ri, ret) = need[idx]
+        env.slot = [e ?? std.u32.MAX for e in all.edges[ri]]
+        let memo = blood.own.type_memo_new()
+        let thunk_sig = all.sig_view(ri)
+        let tctx = blood.own.type_ctx_new(all.defs[ri], thunk_sig.types.clone(), move env, [])
+        let kinds = blood.own.type_own_table(tctx, mut memo)
+        let ridx = blood.Ordinal.index(ret)
+        if ridx < kinds.len() && kinds[ridx].linear {
+            fail ExpandFault { item: reqs[k].name.clone(), why: ExpandWhy.EvalGap { what: "a `const` is read each time it is named, so it cannot hold a linear value" } }
+        }
+        let next_env = move tctx.env
+        if idx + 1 == need.len() {
+            const_check_interior_mut(move next_env, thunk_sig.to_owned(), ret, reqs[k].name)?
+            return
+        }
+        const_check_interior_mut(next_env.clone(), thunk_sig.to_owned(), ret, reqs[k].name)?
+        env = move next_env
+    }
+}
+
+priv fn const_check_interior_mut(move env: blood.Sigs, move own: blood.Sig, ret: blood.TyId, name: str) fails { ExpandFault } {
+    let has_im = try { blood.check.sig_type_has_interior_mut(move env, move own, ret)? } catch {
+        blood.Unsupported { feature, site } => fail ExpandFault { item: name.clone(), why: ExpandWhy.Unsupported { gap: blood.Unsupported { feature, site } } }
+    }
+    if has_im {
+        fail ExpandFault { item: name.clone(), why: ExpandWhy.EvalGap { what: "a `const` lives in read-only storage and cannot hold interior mutability" } }
+    }
+}
+
+priv fn const_find_sig_row(all: blood.Sigs, def: blood.Hash, lin_opt: Option<blood.ingest.Lineage>) -> Option<u64> {
+    if lin_opt is Option.Some(lin) {
+        for i in 0..all.defs.len() {
+            if i < all.lineages.len() && inst_lineage(all.lineages[i]) is Option.Some(l) && l == lin && all.defs[i].eq(def) {
+                return Option.Some(i)
+            }
+        }
+    }
+    for i in 0..all.defs.len() {
+        if all.defs[i].eq(def) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// First-match index matching `const_find_sig_row` for larger aliased const batches (`reqs.len() > 8`):
+/// `by_def_lin` tracks the first row with a given `(def, lineage)`, and `by_def` tracks the first row
+/// with a given `def` for fallback when `lin` is absent or unmatched.
+priv struct ConstSigIndex {
+    priv by_def: Map<blood.Hash, u64>
+    priv by_def_lin: Map<(blood.Hash, blood.ingest.Lineage), u64>
+}
+
+priv fn const_sig_index_build(all: blood.Sigs) -> ConstSigIndex {
+    let n = all.defs.len()
+    let nl = all.lineages.len()
+    let by_def = Map.with_capacity<blood.Hash, u64>(n)
+    let by_def_lin: Map<(blood.Hash, blood.ingest.Lineage), u64> = if nl > 0 {
+        Map.with_capacity<(blood.Hash, blood.ingest.Lineage), u64>(std.num.min(n, nl))
+    } else { Map.new() }
+    for i in 0..n {
+        let d = all.defs[i]
+        let _ = by_def.ensure(d, i)
+        if i < nl && inst_lineage(all.lineages[i]) is Option.Some(l) {
+            let _ = by_def_lin.ensure((d, l), i)
+        }
+    }
+    ConstSigIndex { by_def, by_def_lin }
+}
+
+priv fn const_sig_index_find(index: ConstSigIndex, def: blood.Hash, lin_opt: Option<blood.ingest.Lineage>) -> Option<u64> {
+    if lin_opt is Option.Some(lin) {
+        if index.by_def_lin.get_cloned((def, lin)) is Option.Some(i) { return Option.Some(i) }
+    }
+    index.by_def.get_cloned(def)
+}
+
+priv fn const_alias_hash(def: blood.Hash, thunk: blood.Hash, name: str, ordinal: u64) -> blood.Hash {
+    let buf: Vec<u8> = Vec.new()
+    bind.Pack.pack(def, mut buf.items)
+    bind.Pack.pack(thunk, mut buf.items)
+    bind.Pack.pack(name, mut buf.items)
+    bind.Pack.pack(ordinal, mut buf.items)
+    blood.digest("b2.conduct.const_init_alias.v1", buf.view_of())
+}
+
+/// Link `thunks[k]` (the thunk compiled for `reqs[k]`) as that const's initializer, named by
+/// `reqs[k].name` in the module's `m.names`, with every other reachable const baked, returning the
+/// linked module for [[eval_staged_consts]] so callers can separate link refusals from post-link
+/// VM or purity refusals. When distinct lineages share a `def` hash, secondary initializers receive
+/// synthetic sig-table aliases so `link_bir_named` keeps every thunk and `m.names` entry separate
+/// without `DuplicateDef`.
+priv fn link_const_inits(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, thunks: Vec<blood.Hash>, rt: Vec<blood.link.RtBinding>, target: str, reqs: Vec<ConstEvalRequest>, runtime_policy: blood.link.RuntimePolicy = .Require) -> compiler.BirModule fails { ExpandFault } {
+    let item = "const initializers"
+    if thunks.len() != reqs.len() { fail ExpandFault { item: item, why: ExpandWhy.EvalGap { what: "${thunks.len()} thunks for ${reqs.len()} const requests" } } }
+    const_reject_linear_thunks(all, thunks, reqs)?
+    let seen_defs = Set.with_capacity<blood.Hash>(consts.len() + reqs.len())
+    let link_consts = Vec.with_capacity<blood.Baked>(consts.len())
+    for c in consts {
+        if seen_defs.insert(c.def) { link_consts.push(c.clone()) }
+    }
+    let has_alias = for r in reqs { if !seen_defs.insert(r.def) { break true } } else { false }
+    let m: compiler.BirModule = if !has_alias {
+        let inits = [blood.link.ConstInit { def: reqs[k].def, thunk: thunks[k], name: reqs[k].name.clone() } for k in 0..reqs.len()]
+        deriver_link_stub(units, all, link_consts, inits, rt, target, .None, item, runtime_policy)?.wire.module
+    } else {
+        let claimed = Set.with_capacity<blood.Hash>(link_consts.len() + reqs.len())
+        for c in link_consts { let _ = claimed.insert(c.def) }
+        let link_all = all.clone()
+        let sig_index: Option<ConstSigIndex> = if reqs.len() > 8 { Option.Some(const_sig_index_build(link_all)) } else { Option.None }
+        let inits = Vec.with_capacity<blood.link.ConstInit>(reqs.len())
+        for k in 0..reqs.len() {
+            let r = reqs[k]
+            let init_def: blood.Hash = if claimed.insert(r.def) {
+                r.def
+            } else {
+                let found: Option<u64> = match sig_index {
+                    Option.Some(index) => const_sig_index_find(index, r.def, r.lin)
+                    Option.None => const_find_sig_row(link_all, r.def, r.lin)
+                }
+                let ri = found ?? fail ExpandFault { item: r.name.clone(), why: ExpandWhy.EvalGap { what: "missing const signature for ${r.name}" } }
+                let alias = const_alias_hash(r.def, thunks[k], r.name, k)
+                link_all.defs.push(alias)
+                let dup = link_all.sig_view(ri).to_owned()
+                link_all.push_sig(move dup)
+                link_all.edges.push(link_all.edges[ri].clone())
+                if ri < link_all.edge_lens.len() { link_all.edge_lens.push(link_all.edge_lens[ri]) }
+                if ri < link_all.lineages.len() { link_all.lineages.push(link_all.lineages[ri]) }
+                if ri < link_all.names.len() { link_all.names.push(link_all.names[ri].clone()) }
+                alias
+            }
+            inits.push(blood.link.ConstInit { def: init_def, thunk: thunks[k], name: r.name.clone() })
+        }
+        deriver_link_stub(units, link_all, link_consts, inits, rt, target, .None, item, runtime_policy)?.wire.module
+    }
+    m
+}
+
+/// Reject the first requested staged `const` whose reachable cone contains a non-deterministic
+/// comptime-disallowed intrinsic (`BufPushWithinCap`, `CpuHas`, `VolatileLoad`, `VolatileStore`),
+/// before evaluating.
+/// Stops collecting at the first unnamed request so a later bad entry never masks an earlier
+/// `"missing initializer"` fault.
+priv fn const_reject_nondet_ops(module: compiler.BirModule, reqs: Vec<ConstEvalRequest>) fails { ExpandFault } {
+    if reqs.len() == 0u64 { return }
+    let rows = Vec.with_capacity<u64>(reqs.len())
+    if reqs.len() > 8u64 {
+        let by_name = const_named_rows_map(module)
+        for req in reqs {
+            let Option.Some(k) = by_name.get_cloned(req.name) else { break }
+            rows.push(k)
+        }
+    } else {
+        for req in reqs {
+            let Option.Some(k) = const_named_row(module, req.name) else { break }
+            rows.push(k)
+        }
+    }
+    if blood.comptime.const_nondet_fault(module, rows) is .Some((pos, what)) {
+        fail ExpandFault { item: reqs[pos].name.clone(), why: ExpandWhy.EvalGap { what } }
+    }
+}
+
+/// Evaluate each staged constant initializer inside `module`, in order, each under its declared
+/// `@budget(max_steps)`, as one `blood.eval.ConstBatch`: a const an earlier one reached runs once.
+/// Rejects any request whose reachable cone contains `BufPushWithinCap`, `CpuHas`,
+/// `VolatileLoad`, or `VolatileStore` before running.
+pub fn eval_staged_consts(world: blood.eval.World, module: compiler.BirModule, reqs: Vec<ConstEvalRequest>) -> Vec<blood.Baked> fails { ExpandFault } {
+    const_reject_nondet_ops(module, reqs)?
+    eval_staged_consts_vm(world, module, reqs)?
+}
+
+priv fn eval_staged_consts_vm(world: blood.eval.World, module: compiler.BirModule, reqs: Vec<ConstEvalRequest>) -> Vec<blood.Baked> fails { ExpandFault } {
+    let batch = blood.eval.const_batch(module, world.target_os, world.ptr_width)
+    let out = Vec.with_capacity<blood.Baked>(reqs.len())
+    for req in reqs {
+        out.push(try {
+            let k = batch.rows.get_cloned(req.name) ?? fail blood.eval.Gap { what: "missing initializer ${req.name}" }
+            let v = blood.eval.const_batch_value(module, mut batch, k, const_budget(world, module, k, req))?
+            blood.eval.bake(world, v, batch.heap, req.def, req.ty)?
+        } catch {
+            blood.eval.Gap { what } => fail ExpandFault { item: req.name.clone(), why: ExpandWhy.EvalGap { what } }
+            blood.eval.Trap { kind, func, steps, detail, .. } => fail ExpandFault { item: req.name.clone(), why: ExpandWhy.DeriverTrapped { kind, func, steps, detail } }
+        })
+    }
+    out
+}
+
+/// The budget the VM runs staged const row `k` (`req`) under: its declared `@budget` merged with
+/// its initializer's.
+priv fn const_budget(world: blood.eval.World, module: compiler.BirModule, k: u64, req: ConstEvalRequest) -> blood.eval.Budget {
+    let declared: Option<blood.DefBudget> = match world.defs.get_view(req.def) {
+        Option.Some(d) => blood.eval.const_declared_budget(d)
+        Option.None => Option<blood.DefBudget>.None
+    }
+    let own = module.consts[k].init_fn.budget
+    blood.eval.Budget {
+        max_steps: blood.eval.const_step_allowance(declared, own),
+        max_allocs: blood.eval.const_alloc_allowance(declared, own),
+        max_copies: blood.eval.const_copy_allowance(declared, own),
+    }
+}
+
+/// First `m.consts` row bound to `name` via `m.names`, ignoring defs `>= m.refs.len()` to match
+/// `blood.eval.const_batch` (`eval_clock`).
+priv fn const_named_row(m: compiler.BirModule, name: str) -> Option<u64> {
+    let n_refs = m.refs.len()
+    for row in m.names {
+        if row.name != name || row.def.to_u64() >= n_refs { continue }
+        for k in 0..m.consts.len() { if m.consts[k].def == row.def { return Option.Some(k) } }
+    }
+    Option.None
+}
+
+/// First-valid-row name lookup matching `const_named_row` and `blood.eval.const_batch` for larger
+/// staged-const batches (`reqs.len() > 8`), built once in `O(|m.consts| + |m.names|)`.
+priv fn const_named_rows_map(m: compiler.BirModule) -> Map<str, u64> {
+    let n_refs = m.refs.len()
+    let first_def = Map.with_capacity<u32, u64>(m.consts.len())
+    for k in 0..m.consts.len() {
+        let d = m.consts[k].def
+        if d.to_u64() < n_refs && first_def.lookup(d) is Option.None { first_def.insert(d, k) }
+    }
+    let by_name = Map.with_capacity<str, u64>(m.names.len())
+    for row in m.names {
+        if !by_name.contains(row.name) && first_def.lookup(row.def) is Option.Some(k) {
+            by_name.insert(row.name.clone(), k)
+        }
+    }
+    by_name
+}
+
+/// Give a recursive family its caller's canonical member numbers before
+/// `sig_of_group_at`. `order[position]` indexes the original item and def.
+/// The group digest, member hashes and every sibling slot use that same order.
+pub fn dr_synth_group_defs(items: Vec<FrontSigItem>, defs: Vec<blood.Def>, order: Vec<u64>) -> Vec<blood.Def> {
+    let n = order.len()
+    let lins: Vec<blood.ingest.Lineage> = [items[i].lin for i in order]
+    let gbuf = blood.codec.pack(lins)
+    let gh = blood.digest("b2.drive.s3_group.v1", gbuf.view_of())
+    let member_idx = Map.with_capacity<blood.ingest.Lineage, u32>(n)
+    for pos in 0..n { member_idx.insert(lins[pos], pos.to_u32()) }
+    let out_defs: Vec<blood.Def> = Vec.with_capacity(n)
+    for pos in 0..n {
+        let i = order[pos]
+        let d = defs[i].clone()
+        d.group = .Some(blood.GroupMember { group_hash: gh, index: pos.to_u32(), count: n.to_u32() })
+        let slot_mem: Vec<Option<u32>> = Vec.filled<Option<u32>>(d.slots.len(), Option<u32>.None)
+        for j in 0..d.slots.len() {
+            let m_opt: Option<u32> = if j < items[i].iface_slots.len() && items[i].iface_slots[j] is Option.Some(dl) {
+                member_idx.get_cloned(dl)
+            } else if blood.ingest.slot_handle_lineage(d.slots[j].target) is Option.Some(dl) {
+                member_idx.get_cloned(dl)
+            } else { Option<u32>.None }
+            if m_opt is Option.Some(mj) {
+                let sl = d.slots[j]; sl.target = blood.member_hash(gh, mj.to_u64()); d.slots[j] = sl
+                slot_mem[j] = Option<u32>.Some(mj)
+            }
+        }
+        for item in mut d.refs {
+            if item is blood.DefRef.External { slot } && slot.to_u64() < slot_mem.len() {
+                if slot_mem[slot.to_u64()] is Option.Some(mj) {
+                    item = blood.DefRef.Member { index: mj }
+                }
+            }
+        }
+        out_defs.push(d)
+    }
+    out_defs
+}

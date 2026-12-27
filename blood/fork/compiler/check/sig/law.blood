@@ -1,0 +1,366 @@
+/// A refined type's law as clauses its signature carries (blood.SigLaw), so callers prove a value
+/// against it without reading its body. A clause is a range when it compares `self` with an
+/// integer literal over an integer base, a folded constant over an unsigned base (including
+/// `!= min` and `!= max`), or a finite float literal over a float base with an ordered operator
+/// (`<`, `<=`, `>`, `>=`, `==`). Signed and float literals use ordered unsigned ranks. Any other
+/// clause is Unread, and a value entering a type with one needs `T(x)`, which checks it when it
+/// runs.
+namespace blood.check;
+
+/// The values a law allows: `lo <= self && self <= hi`, both inclusive. Unsigned bases use
+/// their ordinary bits. Signed bases use `low ^ (1 << 63)`, which orders their two's-complement
+/// bits from `i64.MIN` through `i64.MAX`. Float bases (`f16`, `f32`, `f64`) map non-NaN IEEE-754
+/// values onto `0..=(2 * inf)` with `-0.0` and `+0.0` sharing rank `inf`, without changing the
+/// wire representation.
+@derive(Copy, Eq)
+pub struct IntSpan { pub lo: u64, pub hi: u64 }
+
+/// The scalar domain whose literal comparisons `law_clauses` can read.
+@derive(Copy)
+pub enum LawBase { Unsigned { max: u64 }, Signed { bits: u8 }, Float { bits: u8 }, Opaque }
+
+/// Ordered rank of a checked scalar literal, or `Unordered` for an IEEE-754 NaN.
+@derive(Copy, Eq)
+priv enum LitRank { Ordered { rank: u64 }, Unordered }
+
+/// The largest value of an unsigned integer `bits` wide.
+pub fn law_word_max(bits: u8) -> u64 { blood.prove.unsigned_max(bits) }
+
+/// The clauses of `rule`, each operand of its top-level `&&`, resolving named unsigned integer
+/// constants from `deps`. `self` is the predicate's one local, `v0`
+/// (blood.resolve.item_more_alias). `base` also selects the representation of each `InSpan`.
+pub fn law_clauses(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: LawBase,
+) -> blood.SigLaw {
+    let out = blood.SigLaw { clauses: [] }
+    law_clauses_into(d, deps, rule, base, mut out)
+    out
+}
+
+/// Walks the top-level `&&` tree with an explicit stack, stopping with one trailing Unread past
+/// `d.exprs.len()` visits so any cycle or shared DAG terminates.
+priv fn law_clauses_into(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: LawBase,
+    mut out: blood.SigLaw,
+) {
+    let stack: Vec<std.meta.Expr> = [rule]
+    let visits: u64 = 0
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        if cur.id < d.exprs.len() {
+            if visits >= d.exprs.len() {
+                out.clauses.push(.Unread)
+                break
+            }
+            visits += 1
+            if d.exprs[cur.id] is std.meta.ExprNode.Binary { op, lhs, rhs }
+                && op is std.meta.BinOp.And
+            {
+                stack.push(rhs)
+                stack.push(lhs)
+                continue
+            }
+        }
+        let span = law_bounds(d, deps, cur, base)
+        out.clauses.push(match span {
+            .Some(value) => .InSpan { lo: value.lo, hi: value.hi }
+            .None => .Unread
+        })
+    }
+}
+
+/// The bounds one clause states exactly within `base`, or None for any other clause.
+priv fn law_bounds(
+    d: blood.Def,
+    deps: blood.Sigs,
+    rule: std.meta.Expr,
+    base: LawBase,
+) -> Option<IntSpan> {
+    if rule.id >= d.exprs.len() { return .None }
+    let domain = match base {
+        .Unsigned { max } => IntSpan { lo: 0, hi: max }
+        .Signed { bits } => law_signed_domain(bits) ?? return .None
+        .Float { bits } => law_float_domain(bits) ?? return .None
+        .Opaque => return .None
+    }
+    match d.exprs[rule.id] {
+        std.meta.ExprNode.Binary { op, lhs, rhs } => {
+            // IEEE-754 `!=` holds for NaN, so no non-NaN span represents it exactly.
+            if base is .Float && op is .Ne { return .None }
+            if law_is_self(d, lhs) && law_bound_value(d, deps, rhs, base) is .Some(k) {
+                law_compare(op, k, domain)
+            } else if law_is_self(d, rhs)
+                && law_bound_value(d, deps, lhs, base) is .Some(k)
+                && law_flip(op) is .Some(flipped)
+            {
+                law_compare(flipped, k, domain)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn law_to_uspan(s: IntSpan) -> blood.prove.UnsignedSpan { blood.prove.UnsignedSpan { lo: s.lo, hi: s.hi } }
+
+pub fn law_from_uspan(s: Option<blood.prove.UnsignedSpan>) -> Option<IntSpan> {
+    match s {
+        .Some(value) => .Some(IntSpan { lo: value.lo, hi: value.hi })
+        .None => .None
+    }
+}
+
+/// Map a surface binary operator to the kernel comparison operator, if relational.
+pub fn law_cmp_op(op: std.meta.BinOp) -> Option<blood.prove.CmpOp> {
+    match op {
+        std.meta.BinOp.Lt => .Some(blood.prove.CmpOp.Lt)
+        std.meta.BinOp.Le => .Some(blood.prove.CmpOp.Le)
+        std.meta.BinOp.Gt => .Some(blood.prove.CmpOp.Gt)
+        std.meta.BinOp.Ge => .Some(blood.prove.CmpOp.Ge)
+        std.meta.BinOp.Eq => .Some(blood.prove.CmpOp.Eq)
+        std.meta.BinOp.Ne => .Some(blood.prove.CmpOp.Ne)
+        _ => .None
+    }
+}
+
+/// Both bounds at once, or None when they allow nothing.
+pub fn law_meet(a: IntSpan, b: IntSpan) -> Option<IntSpan> {
+    law_from_uspan(blood.prove.uspan_meet(law_to_uspan(a), law_to_uspan(b)))
+}
+
+/// Compare `self` with `k` and clamp the result to `domain`.
+priv fn law_compare(op: std.meta.BinOp, k: u64, domain: IntSpan) -> Option<IntSpan> {
+    if k < domain.lo || k > domain.hi { return .None }
+    if op is std.meta.BinOp.Ne {
+        if k == domain.lo && domain.hi > domain.lo {
+            return .Some(IntSpan { lo: domain.lo + 1, hi: domain.hi })
+        }
+        if k == domain.hi && domain.hi > domain.lo {
+            return .Some(IntSpan { lo: domain.lo, hi: domain.hi - 1 })
+        }
+        return .None
+    }
+    let .Some(cop) = law_cmp_op(op) else { return .None }
+    let bound = blood.prove.UnsignedSpan { lo: k, hi: k }
+    let raw = blood.prove.uspan_cmp_bound(cop, bound, domain.hi)
+    law_meet(law_from_uspan(raw) ?? return .None, domain)
+}
+
+/// `k op self` read as `self op' k`.
+pub fn law_flip(op: std.meta.BinOp) -> Option<std.meta.BinOp> {
+    match op {
+        std.meta.BinOp.Le => .Some(std.meta.BinOp.Ge)
+        std.meta.BinOp.Lt => .Some(std.meta.BinOp.Gt)
+        std.meta.BinOp.Ge => .Some(std.meta.BinOp.Le)
+        std.meta.BinOp.Gt => .Some(std.meta.BinOp.Lt)
+        std.meta.BinOp.Eq => .Some(std.meta.BinOp.Eq)
+        std.meta.BinOp.Ne => .Some(std.meta.BinOp.Ne)
+        _ => .None
+    }
+}
+
+/// The value of an unsigned integer constant at `slot` when its signature folded a literal whose
+/// width matches `max` (`law_word_max(bits) == max`), else `None`.
+pub fn law_const_bits(deps: blood.Sigs, slot: u16, max: u64) -> Option<u64> {
+    let s = slot.to_u64()
+    if s >= deps.slot.len() { return .None }
+    let row = deps.slot[s].to_u64()
+    if row >= deps.sig_count() { return .None }
+    let sig = deps.sig_view(row)
+    let blood.SigNode.Const { ty, value: blood.SigConstValue.Bits { bits }, .. } = sig.node else { return .None }
+    let ti = blood.Ordinal.index(ty)
+    if ti >= sig.types.nodes.len() { return .None }
+    match sig.types.nodes[ti] {
+        blood.TyNode.Int { signed: false, bits: width } if law_word_max(width) == max && bits <= max => .Some(bits)
+        _ => .None
+    }
+}
+
+priv fn law_bound_value(
+    d: blood.Def,
+    deps: blood.Sigs,
+    e: std.meta.Expr,
+    base: LawBase,
+) -> Option<u64> {
+    let max = match base {
+        .Unsigned { max } => max
+        .Signed { bits } => return law_signed_literal(d, e, bits)
+        .Float { bits } => return law_float_literal(d, e, bits)
+        .Opaque => return .None
+    }
+    if law_literal(d, e) is .Some(value) { return .Some(value) }
+    if e.id >= d.exprs.len() { return .None }
+    let std.meta.ExprNode.Def { target, type_args } = d.exprs[e.id] else { return .None }
+    if type_args.len() != 0 || target.id >= d.refs.len() { return .None }
+    let blood.DefRef.External { slot } = d.refs[target.id] else { return .None }
+    if slot.to_u64() >= d.slots.len() || !d.slots[slot.to_u64()].iface { return .None }
+    law_const_bits(deps, slot, max)
+}
+
+pub fn law_is_self(d: blood.Def, e: std.meta.Expr) -> bool {
+    e.id < d.exprs.len() && d.exprs[e.id] is std.meta.ExprNode.Local { name } && name == blood.codec.expr_local_name(0)
+}
+
+/// Whether Blood has a signed scalar of width `bits`.
+priv fn law_signed_width_ok(bits: u8) -> bool {
+    bits == 8 || bits == 16 || bits == 32 || bits == 64
+}
+
+/// The ordered rank of a signed literal, or None when it is outside the requested width.
+priv fn law_signed_rank(high: i64, low: u64, bits: u8) -> Option<u64> {
+    if !law_signed_width_ok(bits) { return .None }
+    let sign = 1u64 << 63
+    if !((high == 0 && low < sign) || (high == -1 && low >= sign)) { return .None }
+    let value = low.to_i64()
+    if value < blood.prove.signed_min(bits) || value > blood.prove.signed_max(bits) { return .None }
+    .Some(low ^ sign)
+}
+
+/// The full ordered domain of a signed scalar, clamped to its actual width.
+priv fn law_signed_domain(bits: u8) -> Option<IntSpan> {
+    if !law_signed_width_ok(bits) { return .None }
+    let sign = 1u64 << 63
+    .Some(IntSpan {
+        lo: blood.prove.signed_min(bits).to_u64() ^ sign,
+        hi: blood.prove.signed_max(bits).to_u64() ^ sign,
+    })
+}
+
+/// Rank a suffixed integer after validating its width and all bits above that width.
+priv fn law_signed_scalar_rank(bits: u64, signed: bool, width: u8, want: u8) -> Option<u64> {
+    if !law_signed_width_ok(width) { return .None }
+    let hi_mask = if width == 64 { 0 } else { ~blood.prove.unsigned_max(width) }
+    let negative = signed && (bits & (1u64 << (width.to_u64() - 1))) != 0
+    let upper = bits & hi_mask
+    if upper != 0 && (!negative || upper != hi_mask) { return .None }
+    let low = if negative { bits | hi_mask } else { bits }
+    law_signed_rank(if negative { -1 } else { 0 }, low, want)
+}
+
+/// The rank of checked signed bits, accepting only clean narrow or sign-extended high bits.
+priv fn law_signed_bits_rank(bits: u64, width: u8) -> Option<u64> {
+    law_signed_scalar_rank(bits, true, width, width)
+}
+
+/// Rank one literal node whose suffix may differ from the requested signed width.
+priv fn law_signed_lit(lit: std.meta.Literal, bits: u8) -> Option<u64> {
+    if lit is std.meta.Literal.Int { high, low } { return law_signed_rank(high, low, bits) }
+    let .Some((kind, value)) = lit_scalar(lit) else { return .None }
+    let .Int { signed, bits: width } = sig_type_scalar(kind) else { return .None }
+    law_signed_scalar_rank(value, signed, width, bits)
+}
+
+/// Rank a literal expression in a signed refinement law.
+priv fn law_signed_literal(d: blood.Def, e: std.meta.Expr, bits: u8) -> Option<u64> {
+    if e.id >= d.exprs.len() { return .None }
+    match d.exprs[e.id] {
+        .Int { value } | .LitI64 { value } => {
+            law_signed_rank(if value < 0 { -1 } else { 0 }, value.to_u64(), bits)
+        }
+        .Uint { value } | .LitU64 { value } => law_signed_rank(0, value, bits)
+        .Lit { lit } => law_signed_lit(lit, bits)
+        _ => .None
+    }
+}
+
+/// Sign bit and positive-infinity magnitude for a supported IEEE-754 float width.
+priv fn law_float_layout(bits: u8) -> Option<(u64, u64)> {
+    match bits {
+        16 => .Some((std.f16.SIGN.to_u64(), std.f16.INF.to_u64()))
+        32 => .Some((std.f32.SIGN.to_u64(), std.f32.INF.to_u64()))
+        64 => .Some((std.f64.SIGN, std.f64.INF))
+        _ => .None
+    }
+}
+
+/// The full ordered non-NaN domain (`-inf..=+inf`) of a float scalar of width `bits`.
+priv fn law_float_domain(bits: u8) -> Option<IntSpan> {
+    let (_, inf) = law_float_layout(bits) ?? return .None
+    .Some(IntSpan { lo: 0, hi: inf * 2 })
+}
+
+/// The rank of checked float bits, accepting only zero bits above `width`. `-0.0` and `+0.0`
+/// share rank `inf` so every ordered IEEE-754 comparison agrees with rank order; NaN is
+/// `Unordered`.
+priv fn law_float_bits_rank(bits: u64, width: u8) -> Option<LitRank> {
+    let (sign, inf) = law_float_layout(width) ?? return .None
+    if width < 64 && (bits & ~blood.prove.unsigned_max(width)) != 0 { return .None }
+    let mag = bits & (sign - 1)
+    if mag > inf { return .Some(.Unordered) }
+    let rank = if (bits & sign) != 0 { inf - mag } else { inf + mag }
+    .Some(.Ordered { rank })
+}
+
+/// Rank a finite float literal expression at `width`, narrowing bare literals with the same
+/// `compiler.float_bits_at` rounding as `scalar_lit` and leaving mismatched suffixes, overflows,
+/// and non-finite literals unread.
+priv fn law_float_literal(d: blood.Def, e: std.meta.Expr, width: u8) -> Option<u64> {
+    if e.id >= d.exprs.len() { return .None }
+    let .Lit { lit } = d.exprs[e.id] else { return .None }
+    let (_, inf) = law_float_layout(width) ?? return .None
+    let raw = match lit {
+        .Float { bits } => compiler.float_bits_at(width.to_u64(), std.f64.from_bits(bits))
+        .F32 { bits } if width == 32 => bits.to_u64()
+        .F64 { bits } if width == 64 => bits
+        _ => return .None
+    }
+    match law_float_bits_rank(raw, width) {
+        .Some(.Ordered { rank }) if rank > 0 && rank < inf * 2 => .Some(rank)
+        _ => .None
+    }
+}
+
+/// A nonnegative integer literal, bare or suffixed.
+pub fn law_literal(d: blood.Def, e: std.meta.Expr) -> Option<u64> {
+    if e.id >= d.exprs.len() { return .None }
+    match d.exprs[e.id] {
+        std.meta.ExprNode.Uint { value } => .Some(value)
+        std.meta.ExprNode.LitU64 { value } => .Some(value)
+        std.meta.ExprNode.Int { value } if value >= 0 => .Some(value.to_u64())
+        std.meta.ExprNode.Lit { lit } => match lit {
+            std.meta.Literal.Int { high, low } if high == 0 => .Some(low)
+            std.meta.Literal.U8 { value } => .Some(value.to_u64())
+            std.meta.Literal.U16 { value } => .Some(value.to_u64())
+            std.meta.Literal.U32 { value } => .Some(value.to_u64())
+            std.meta.Literal.U64 { value } => .Some(value)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// The domain a refined type's law allows when every clause is a range, keeping an empty
+/// intersection (`.Empty`) distinct from a missing or unread law (`.Open`).
+priv fn law_domain(sig: blood.Sig) -> RefineDomain {
+    let .Refined { law, .. } = sig.node else { return .Open }
+    if law.clauses.len() == 0 { return .Open }
+    let out: Option<IntSpan> = .Some(IntSpan { lo: 0, hi: std.u64.MAX })
+    for c in law.clauses {
+        let .InSpan { lo, hi } = c else { return .Open }
+        out = match out {
+            .Some(value) => law_meet(value, IntSpan { lo, hi })
+            .None => .None
+        }
+    }
+    match out {
+        .Some(value) => .Span { lo: value.lo, hi: value.hi }
+        .None => .Empty
+    }
+}
+
+/// The bounds a refined type's law allows, when every clause is a range: the values inside
+/// them all need no check. Spans over signed and float bases use the ordered representations
+/// documented on `IntSpan`. None for any other signature or law, or one that allows nothing.
+pub fn law_of(sig: blood.Sig) -> Option<IntSpan> {
+    match law_domain(sig) {
+        .Span { lo, hi } => .Some(IntSpan { lo, hi })
+        .Open | .Empty => .None
+    }
+}

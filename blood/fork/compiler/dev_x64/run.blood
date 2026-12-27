@@ -1,0 +1,255 @@
+/// A development output pins the compiler, provider and every function.
+/// The kernel invokes the compiler as interpreter. The supervisor receives
+/// the three open descriptions (not pathnames or a copy of standard input).
+namespace blood.dev_x64;
+
+pub const RUN_FLAG: str = "--internal-x64-run"
+priv const LAUNCHER_MAX_BYTES: u64 = 256u64 + 32u64 + blood.dev.MAX_PACKET_BYTES
+
+@derive(Copy)
+@repr(C)
+priv struct Message {
+    priv name: u64 = 0, priv name_len: u32 = 0, priv pad: u32 = 0
+    priv iov: u64, priv count: u64 = 1, priv control: u64, priv size: u64 = 32
+    priv flags: i32 = 0, priv tail: u32 = 0
+}
+
+@target(os: "linux")
+priv extern service RunSys {
+    fn put(fd: i32, msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn get(fd: i32, mut msg: Message, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn fork_child() -> i32 fails { std.os.Errno } = "fork";
+    fn group(pid: i32) -> i32 = "getpgid";
+    fn join(pid: i32, group: i32) -> i32 = "setpgid";
+    fn parent_pid() -> i32 = "getppid";
+    fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl";
+    fn pidfd(nr: i64, ...pid: i64, flags: i64) -> i64 = "syscall";
+}
+
+/// Request `SIGKILL` if `parent` dies, then check `getppid()` to close the fork-to-prctl race.
+fn arm_pdeathsig(parent: i32) needs { RunSys, std.sys.ProcSys } {
+    if !std.os.linux() { return }
+    let _ = RunSys.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64(), 0u64, 0u64, 0u64)
+    if RunSys.parent_pid() != parent { std.sys.ProcSys._exit(126) }
+}
+
+/// Fill holes in ascending order before even opening the RPC socket.
+fn reserve_stdio() needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux descriptors") }
+    for i in 0..3u64 {
+        let fd = i.to_i32()
+        match (try std.os.Libc.fcntl(fd, F_GETFD, 0)) {
+            .Ok(_) => continue
+            .Err(e) => if e.code != std.os.EBADF { fail decline("check standard stream") }
+        }
+        let opened = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0) ?? fail decline("open standard stream")
+        if opened != fd { std.sys.close_raw(opened); fail decline("reserve standard stream") }
+    }
+}
+
+/// Linux installs the prefix of a truncated SCM_RIGHTS array. Even the
+/// padding in CMSG_SPACE(3 * sizeof(int)) can hold a fourth descriptor.
+fn received_streams(msg: Message) -> [i32; 3] needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let c = msg.control
+    if msg.size < 16 || std.rt.cell_load_at<i32>(c + 8) != std.os.SOL_SOCKET || std.rt.cell_load_at<i32>(c + 12) != SCM_RIGHTS {
+        fail decline("missing standard streams")
+    }
+    let len = std.rt.cell_load_at<u64>(c)
+    if msg.size != 32 || msg.flags & MSG_CTRUNC != 0 || len != CMSG_SPACE_THREE_FDS {
+        for i in 0..4u64 {
+            let at = 16 + i * 4
+            if at + 4 > len || at + 4 > msg.size { break }
+            std.sys.close_raw(std.rt.cell_load_at<i32>(c + at))
+        }
+        fail decline("invalid standard streams")
+    }
+    let streams = [-1i32; 3]
+    for i in 0..3u64 { streams[i] = std.rt.cell_load_at<i32>(c + 16 + i * 4) }
+    streams
+}
+
+/// Linux LP64: an iovec, one byte of stream data, then CMSG_SPACE(3*4).
+/// The storage is live only during sendmsg/recvmsg, never on the wire.
+fn pass_streams(fd: i32, sending: bool) -> [i32; 3] needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux descriptors") }
+    let base = std.rt.cell_alloc(56)
+    if base == 0 { fail decline("allocate message") }
+    defer std.rt.cell_free(base)
+    let msg = Message { iov: base, control: base + 24 }
+    std.rt.cell_store_at<u64>(base, base + 16)
+    std.rt.cell_store_at<u64>(base + 8, 1)
+    std.rt.cell_store_at<u64>(base + 16, 1)
+    if sending {
+        std.rt.cell_store_at<u64>(base + 24, CMSG_SPACE_THREE_FDS)
+        std.rt.cell_store_at<i32>(base + 32, std.os.SOL_SOCKET)
+        std.rt.cell_store_at<i32>(base + 36, SCM_RIGHTS)
+        for i in 0..3u64 { std.rt.cell_store_at<i32>(base + 40 + 4 * i, i.to_i32()) }
+        std.rt.cell_store_at<i32>(base + 52, -1)
+    } else if !blood.dev.readable(fd, 5000) { fail decline("standard streams deadline") }
+    provide { RunSys } {
+        loop {
+            let result = if sending { try RunSys.put(fd, msg, MSG_NOSIGNAL) }
+                else { try RunSys.get(fd, mut msg, MSG_CMSG_CLOEXEC) }
+            match result {
+                .Ok(n) => { if n != 1 { fail decline("transfer standard streams") }; break }
+                .Err(e) => if e.code != std.os.EINTR { fail decline("transfer standard streams") }
+            }
+        }
+    }
+    if sending { return [0, 1, 2] }
+    received_streams(msg)?
+}
+
+/// The launcher sends nothing after SCM_RIGHTS. Any further socket event
+/// cancels this run. A pidfd wakes short programs immediately; older kernels
+/// use bounded waitpid probes instead. Never signal the launcher's group.
+fn wait_program(pid: i32, fd: i32) -> i32 needs { RunSys, std.sys.ProcSys, std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux execution") }
+    let child = RunSys.pidfd(SYS_PIDFD_OPEN, pid.to_i64(), 0).to_i32()
+    defer { if child >= 0 { std.sys.close_raw(child) } }
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: child, events: std.os.POLLIN, revents: 0 }
+    let timeout = if child < 0 { 10i32 } else { -1i32 }
+    let st = std.sys.SpawnStatus { value: 0 }
+    let options = std.sys.WNOHANG
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, options)) {
+            .Ok(done) => if done == pid { return st.value }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                fail decline("wait program")
+            }
+        }
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout)) {
+            .Ok(_) => if fds.items[0].revents == 0 { continue }
+            .Err(e) => if e.code == std.os.EINTR { continue }
+        }
+        let _ = std.sys.ProcSys.kill(pid, std.os.SIGTERM)
+        if !blood.dev.readable(child, 100) { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+        options = 0
+    }
+}
+
+/// Install one received standard descriptor onto `dst` after `fork`.
+/// A same-descriptor `dup2(dst, dst)` is a no-op that preserves `FD_CLOEXEC`, so clear it explicitly.
+/// A distinct descriptor is duplicated with `dup2_retry`, which retries `EINTR`.
+priv fn install_stdio_fd(src: i32, dst: i32) -> bool needs { std.os.Libc } {
+    if !std.os.linux() { return false }
+    if src != dst {
+        if !blood.dev.dup2_retry(src, dst) { return false }
+        std.sys.close_raw(src)
+        return true
+    }
+    match (try std.os.Libc.fcntl(dst, std.os.F_SETFD, 0)) {
+        .Ok(_) => true
+        .Err(_) => false,
+    }
+}
+
+/// After stdio is installed on 0..=2, never close a standard stream, the listener, or an
+/// already-closed descriptor in the forked child.
+priv fn should_close_child_fd(candidate: i32, listener: i32, skip: i32) -> bool {
+    candidate > 2 && candidate != listener && candidate != skip
+}
+
+fn run_program(entry: u64, cmd: std.sys.Command, fd: i32, launcher_pid: i32, busy_raw: i32) -> i32 needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("Linux execution") }
+    let streams = pass_streams(fd, false)?
+    defer { for i in 0..3u64 { std.sys.close_raw(streams[i]) } }
+    provide { RunSys, std.sys.ProcSys } {
+        if launcher_pid <= 0 { fail decline("launcher process group") }
+        let group = RunSys.group(launcher_pid)
+        if group <= 0 { fail decline("launcher process group") }
+        let parent = std.os.current_pid().to_i32()
+        blood.dev.flush_stdio()
+        let pid = RunSys.fork_child() ?? fail decline("fork program")
+        if pid == 0 {
+            arm_pdeathsig(parent)
+            // Keep terminal reads and job-control signals in the caller's job.
+            if RunSys.join(0, group) != 0 { std.sys.ProcSys._exit(126) }
+            for i in 0..3u64 {
+                let dst = i.to_i32()
+                if !install_stdio_fd(streams[i], dst) { std.sys.ProcSys._exit(126) }
+            }
+            std.sys.close_raw(LISTENER)
+            if should_close_child_fd(fd, LISTENER, -1i32) { std.sys.close_raw(fd) }
+            if should_close_child_fd(busy_raw, LISTENER, fd) { std.sys.close_raw(busy_raw) }
+            std.sys.ProcSys._exit(blood.dev.child_main(cmd, entry, -1))
+        }
+        wait_program(pid, fd)?
+    }
+}
+
+fn write_executable(path: str, bytes: [u8]) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed(path)
+        let temp = "$path.$pid.$nonce.tmp"
+        let fd = std.sys.Fs.open(temp, .CreateNew) ?? fail decline("create executable")
+        let wrote = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        let mode = try { std.os.fchmod(fd.borrow().raw_fd(), LAUNCHER_MODE)?; true } catch { std.os.Errno { .. } => false }
+        let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote || !mode || !closed || (try std.sys.Fs.rename(temp, path)) is .Err {
+            std.sys.Fs.remove(temp) ?? ()
+            fail decline("publish executable $path")
+        }
+    }
+}
+
+fn read_launcher(path: str) -> Image needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let raw_launcher = std.sys.Fs.read_regular_bounded_nofollow(path, LAUNCHER_MAX_BYTES) ?? fail decline("read launcher")
+    let bytes = raw_launcher.view_of()
+    let off: u64 = 0u64
+    while off < bytes.len() && off < 256u64 && bytes[off] != '\n' { off += 1u64 }
+    let suffix = std.bytes.of_str(" $RUN_FLAG")
+    // `publish_launcher_digest` emits `#!<exe> <RUN_FLAG>\n` with `header.len < 256` (`\n` at `off < 255`)
+    // and no spaces, tabs, or newlines in `<exe>`; also require a non-empty, NUL-free `<exe>`.
+    if off >= bytes.len() || off >= 255u64 || bytes[off] != '\n'
+        || off <= 2u64 + suffix.len() || bytes[0] != '#' || bytes[1] != '!'
+        || !std.bytes.ends_with(bytes[0u64..off], suffix.view_of()) {
+        fail decline("invalid launcher header")
+    }
+    let exe_end = off - suffix.len()
+    for i in 2u64..exe_end {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == 0u8 { fail decline("invalid launcher header") }
+    }
+    off += 1u64
+    if off + 32u64 >= bytes.len() { fail decline("short launcher") }
+    let raw = bytes[off + 32u64..bytes.len()]
+    let expected = blood.hash_to_bytes(blood.digest("blood.x64.snapshot.v2", raw))
+    for i in 0..32u64 { if expected[i] != bytes[off + i] { fail decline("damaged launcher") } }
+    blood.dev.decode<Image>(raw)?
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.os.Libc, LocalSys, std.sys.Fs } fails { blood.dev.Fallback } {
+    if !std.os.linux() || args.len() < 2 { fail decline("missing program") }
+    reserve_stdio()?
+    let image = read_launcher(args[1])?
+    let case = blood.dev.WorkerCase { args: [args[i].clone() for i in 2..args.len()], cwd: current_dir()?, env: process_env()?, timeout_ns: 0 }
+    let req = Request { image, program: args[1].clone(), cases: [case] }
+    let (fd, _) = ready(mut req)?
+    defer std.sys.close_raw(fd)
+    if fd <= 2 { fail decline("standard stream is worker socket") }
+    send(fd, true)?
+    let _ = pass_streams(fd, true)?
+    match std.sys.wait_exit(receive<i32>(fd, -1)?) {
+        .Code { code } => code
+        .Signal { number } => {
+            provide { std.sys.ProcSys } {
+                let _ = std.sys.ProcSys.signal(number.to_i32(), 0)
+                let _ = std.sys.ProcSys.kill(std.os.current_pid().to_i32(), number.to_i32())
+            }
+            128u8 + number
+        }
+        .Unknown => fail decline("unknown wait status")
+    }
+}
+
+pub fn run_main(args: Vec<str>) -> u8 {
+    if !std.os.linux() { return 2 }
+    provide { std.os.Libc, LocalSys, std.sys.SystemFs } {
+        try { run(args)? } catch {
+            blood.dev.Fallback { reason } => { let _ = try std.os.eprint("x64 launcher: $reason\n"); 126u8 }
+        }
+    }
+}

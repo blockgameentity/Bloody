@@ -1,0 +1,1200 @@
+/// Core blood update engine: fetch the Anomaly Releases stable manifest, validate the
+/// target digest, and install the verified prebuilt toolchain.
+namespace blood.drive_core;
+
+pub const UPDATE_DEFAULT_RELEASE_URL: str = "https://anoma.ly/release"
+pub const UPDATE_RELEASE_URL_ENV: str = "BLOOD_RELEASE_URL"
+pub const UPDATE_CHANNEL: str = "stable"
+priv const UPDATE_MAX_MANIFEST_BYTES: u64 = 262_144u64
+
+/// Parsed `release.rollout_percent` policy from the stable manifest (`0`, `1..=99`, or `100`).
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdateRollout {
+    Paused,
+    Partial { percent: u8 },
+    Full,
+}
+
+/// One parsed stable release manifest entry for the current target platform.
+@derive(std.Eq, std.Show)
+pub struct UpdateReleaseInfo {
+    pub version: str,
+    pub rollout: UpdateRollout,
+    pub sha256: str,
+    pub notes_url: Option<str>,
+}
+
+/// Release target key for the host OS and CPU, or None when no prebuilt archive exists.
+priv fn update_target_key_for(os: std.os.Os, cpu: Option<std.os.CpuArch>) -> Option<str> {
+    match (os, cpu) {
+        (.MacOs, .Some(.Aarch64)) => Option<str>.Some("macos-arm64"),
+        (.Linux, .Some(.X86_64)) => Option<str>.Some("linux-x64"),
+        (.Linux, .Some(.Aarch64)) => Option<str>.Some("linux-arm64"),
+        (.Windows, .Some(.X86_64)) => Option<str>.Some("windows-x64"),
+        _ => Option<str>.None,
+    }
+}
+
+/// Whether rest begins with a loopback host followed by end-of-string, ':', or '/'.
+priv fn update_http_loopback_ok(rest: str) -> bool {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest.starts_with(host) {
+            let n = host.len()
+            if rest.len() == n { return true }
+            let b = rest.byte(n)
+            if b == ':' || b == '/' { return true }
+        }
+    }
+    false
+}
+
+/// Validate and normalize the release base URL from BLOOD_RELEASE_URL (or the default).
+pub fn update_release_base_url(raw_env: str) -> Result<str, str> {
+    let trimmed = raw_env.trim()
+    if trimmed == "" { return Result.Ok(UPDATE_DEFAULT_RELEASE_URL) }
+    let min_len: u64 = if trimmed.starts_with("https://") {
+        8u64
+    } else if trimmed.starts_with("http://") {
+        7u64
+    } else {
+        1u64
+    }
+    let cut: u64 = {
+        let at: u64 = trimmed.len()
+        while at > min_len && trimmed.byte(at - 1u64) == '/' {
+            at -= 1u64
+        }
+        at
+    }
+    let url = trimmed[0u64..cut].clone()
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b >= 0x80u8 || b == '\\' || b == '?' || b == '#' || b == '@' || b == '{' || b == '}' {
+            return Result.Err("invalid release URL '$url': contains a forbidden character")
+        }
+    }
+    if url.starts_with("https://") {
+        if url.len() > 8u64 && url.byte(8u64) != '/' {
+            return Result.Ok(url)
+        }
+        return Result.Err("invalid release URL '$url': expected a host after https://")
+    }
+    if url.starts_with("http://") {
+        let rest = url[7u64..url.len()]
+        if update_http_loopback_ok(rest) {
+            return Result.Ok(url)
+        }
+        return Result.Err("invalid release URL '$url': plain http is only allowed for localhost, 127.0.0.1, or [::1]")
+    }
+    Result.Err("invalid release URL '$url': expected https://")
+}
+
+/// Whether url is a non-empty, single-line https URL with no whitespace or control bytes.
+priv fn update_notes_url_ok(url: str) -> bool {
+    if url.len() <= 8u64 || !url.starts_with("https://") { return false }
+    let first = url.byte(8u64)
+    if first == '/' || first == '?' || first == '#' || first == ':' { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Whether etag is a non-empty single-line ETag with no control bytes.
+priv fn update_etag_ok(etag: str) -> bool {
+    if etag == "" || etag.len() > 512u64 { return false }
+    for i in 0..etag.len() {
+        let b = etag.byte(i)
+        if b < 0x20u8 || b >= 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Fetch a field from a decoded JSON object, or None when it is absent or not an object.
+priv fn update_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.Value.get(v, key)?)
+    } catch {
+        std.NotFound {} => Option<std.json.Value>.None
+    }
+    got
+}
+
+/// Whether `current_ver` is already equal to or newer than `release_ver`.
+priv fn update_is_current_or_newer(current_ver: str, release_ver: str) -> bool {
+    release_ver == current_ver
+        || (pkg_toolchain_version_ok(current_ver) && tc_ver_lt(release_ver, current_ver))
+}
+
+/// Parse and validate the stable channel manifest JSON for `target_key`. Leaves `sha256` empty
+/// when rollout is paused, or when `current_ver` is at or ahead of the manifest version and
+/// `targets` or `targets[target_key]` is absent; present target entries are still validated.
+pub fn update_parse_manifest(
+    text: str,
+    target_key: str,
+    current_ver: Option<str> = .None,
+) -> Result<UpdateReleaseInfo, str> {
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(text), 16u64)?
+    } catch {
+        std.json.Bad { .. } => return Result.Err("invalid release manifest JSON")
+    }
+    let Option.Some(release) = update_json_get(root, "release") else {
+        return Result.Err("release manifest is missing the 'release' object")
+    }
+    let Option.Some(version_val) = update_json_get(release, "version") else {
+        return Result.Err("release manifest is missing release.version")
+    }
+    let version = match version_val {
+        std.json.Value.Str { value } => value.clone(),
+        _ => return Result.Err("release.version must be a string"),
+    }
+    if !pkg_toolchain_version_ok(version) {
+        return Result.Err("invalid release.version '$version': expected X.Y.Z (no leading 'v')")
+    }
+    let notes_url: Option<str> = match update_json_get(release, "notes_url") {
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => {
+                if update_notes_url_ok(value) { Option<str>.Some(value.clone()) } else { Option<str>.None }
+            }
+            std.json.Value.Null => Option<str>.None,
+            _ => return Result.Err("release.notes_url must be a string"),
+        },
+        Option.None => Option<str>.None,
+    }
+    let rollout: UpdateRollout = match update_json_get(release, "rollout_percent") {
+        Option.Some(v) => {
+            let Option.Some(n) = v.as_u64() else {
+                return Result.Err("release.rollout_percent must be an integer in 0..=100")
+            }
+            if n > 100u64 {
+                return Result.Err("release.rollout_percent must be in 0..=100")
+            }
+            if n == 0u64 {
+                UpdateRollout.Paused
+            } else if n == 100u64 {
+                UpdateRollout.Full
+            } else {
+                UpdateRollout.Partial { percent: n.to_u8() }
+            }
+        }
+        Option.None => UpdateRollout.Full,
+    }
+    let at_or_ahead = current_ver is .Some(cur) && update_is_current_or_newer(cur, version)
+    if rollout is .Paused {
+        return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
+    }
+    let .Some(targets) = update_json_get(release, "targets") else {
+        if at_or_ahead {
+            return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
+        }
+        return .Err("release $version has no prebuilt archive for $target_key")
+    }
+    let .Some(target) = update_json_get(targets, target_key) else {
+        if at_or_ahead && targets is .Object {
+            return .Ok(UpdateReleaseInfo { version, rollout, sha256: "", notes_url })
+        }
+        return .Err("release $version has no prebuilt archive for $target_key")
+    }
+    let Option.Some(sha_val) = update_json_get(target, "sha256") else {
+        return Result.Err("release $version target $target_key is missing sha256")
+    }
+    let sha_raw = match sha_val {
+        std.json.Value.Str { value } => value.clone(),
+        _ => return Result.Err("release $version target $target_key sha256 must be a string"),
+    }
+    if !tc_is_hex64(sha_raw) {
+        return Result.Err("release $version target $target_key has an invalid SHA-256 digest")
+    }
+    Result.Ok(UpdateReleaseInfo {
+        version: version,
+        rollout: rollout,
+        sha256: std.text.lower(sha_raw),
+        notes_url: notes_url,
+    })
+}
+
+/// ASCII lowercase copy for case-insensitive Windows path comparisons without touching host FS.
+priv fn update_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Quote one PowerShell single-quoted literal, rejecting control bytes and UTF-8 curly single
+/// quotes (U+2018..U+201B) that PowerShell also parses as quote delimiters.
+priv fn update_ps_single_quote(s: str) -> Result<str, str> {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return Result.Err("install path contains unsafe characters for PowerShell command")
+        }
+        if b == 0xE2u8 && i + 2u64 < s.len() && s.byte(i + 1u64) == 0x80u8 {
+            let third = s.byte(i + 2u64)
+            if third >= 0x98u8 && third <= 0x9Bu8 {
+                return Result.Err("install path contains unsafe characters for PowerShell command")
+            }
+        }
+    }
+    let escaped = s.replace("'", "''")
+    Result.Ok("'$escaped'")
+}
+
+/// Normalize a Windows path to backslashes and trim trailing separators while preserving roots.
+priv fn update_trim_win_seps(raw: str) -> str {
+    trim_trailing_win_seps(raw.replace("/", "\\"))
+}
+
+/// Strip trailing Windows separators without folding `/` on strict `\\?\` verbatim prefixes.
+priv fn update_trim_win_root(raw: str) -> str {
+    let wp = std.path.parse_win_prefix(raw)
+    if std.path.win_kind_seps_literal(wp.kind) {
+        let end = raw.len()
+        while end > wp.root_end && raw.byte(end - 1u64) == '\\' { end -= 1u64 }
+        if end == raw.len() { raw } else { raw[0u64..end].clone() }
+    } else {
+        update_trim_win_seps(raw)
+    }
+}
+
+/// Deterministic local-only rollout bucket in `0..100` keyed by `(tc_root, version)`.
+/// Never persisted and never transmitted over HTTP.
+priv fn update_rollout_bucket(tc_root: str, version: str) -> u8 {
+    let clean = update_trim_win_seps(tc_root)
+    if clean == "" { return 99u8 }
+    let payload = "blood.update.rollout.v1\0${clean.len()}:$clean:${version.len()}:$version"
+    let digest = std.crypto.sha256(std.bytes.of_str(payload).view_of())
+    let v = std.bytes.load_u64_le(digest, 0u64)
+    (v % 100u64).to_u8()
+}
+
+/// Whether dir is a versioned dispatcher slot (`<prefix>\toolchains\v<ver>`).
+priv fn update_is_versioned_dispatcher_dir(dir: str) -> bool {
+    let lower = update_ascii_lower(dir)
+    let needle = "\\toolchains\\v"
+    try {
+        let at = lower.rfind(needle)?
+        let ver = lower[(at + needle.len())..lower.len()]
+        pkg_toolchain_version_ok(ver)
+    } catch {
+        std.NotFound {} => false
+    }
+}
+
+/// Install root for a Windows self-update: Some((root, is_dispatcher)) or None for the default.
+priv fn update_win_install_root(self_exe: str, tc_root: str, version: str) -> Option<(str, bool)> {
+    if tc_root != "" && tc_parse_host_path_for(PathStyle.Windows, tc_root, "toolchain root") is Result.Err(_) {
+        return Option.None
+    }
+    if tc_root != "" && update_is_managed_install(update_ascii_lower(self_exe), update_ascii_lower(tc_root)) {
+        let norm_tc = update_trim_win_root(tc_root)
+        if norm_tc != "" {
+            let target = if norm_tc.byte(norm_tc.len() - 1u64) == '\\' {
+                "${norm_tc}toolchains\\v$version"
+            } else {
+                "$norm_tc\\toolchains\\v$version"
+            }
+            return Option.Some((target, true))
+        }
+    }
+    if self_exe != "" {
+        let Result.Ok(exe_parts) = tc_parse_host_path_for(PathStyle.Windows, self_exe, "executable") else {
+            return Option.None
+        }
+        if !std.path.win_prefix_is_complete(self_exe, std.path.parse_win_prefix(self_exe)) {
+            return Option.None
+        }
+        let norm_exe = if exe_parts.is_verbatim { self_exe } else { self_exe.replace("/", "\\") }
+        let suffix = "\\bin\\blood.exe"
+        if update_ascii_lower(norm_exe).ends_with(suffix) && norm_exe.len() > suffix.len() {
+            let prefix = norm_exe[0u64..(norm_exe.len() - suffix.len())].clone()
+            let dir = update_trim_win_root(prefix)
+            let wp = std.path.parse_win_prefix(dir)
+            let literal_seps = std.path.win_kind_seps_literal(wp.kind)
+            let has_component = false
+            for i in wp.root_end..dir.len() {
+                let b = dir.byte(i)
+                let is_sep = if literal_seps { b == '\\' } else { path_is_sep(b) }
+                if !is_sep {
+                    has_component = true
+                    break
+                }
+            }
+            let bare_drive = dir.len() == 2u64 && path_is_drive_prefix(dir)
+            if dir != "" && !bare_drive && std.path.win_prefix_is_complete(dir, wp)
+                && has_component && !update_is_versioned_dispatcher_dir(dir) {
+                return Option.Some((dir, false))
+            }
+        }
+    }
+    Option.None
+}
+
+priv const UPDATE_INSTALL_MANIFEST_FILE: str = ".blood-install-manifest.json"
+
+/// Whether a Windows `install.ps1` upgrade command should pass `-NoPathUpdate` for an install
+/// root outside the managed `toolchains\` layout.
+@derive(Copy, std.Eq, std.Show)
+priv enum UpdateWinPathUpdate {
+    Default
+    Skip
+}
+
+/// Read `path_updated` from a Windows `.blood-install-manifest.json` document.
+/// Returns `.Skip` only when `product` is `"blood"` and `path_updated` is explicitly the JSON
+/// boolean `false`; missing, wrong-product, non-boolean, `true`, and malformed manifests return
+/// `.Default` (matching `install.ps1` and `uninstall.ps1`).
+priv fn update_parse_win_install_path_update(text: str) -> UpdateWinPathUpdate {
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(std.bytes.of_str(text), 16)?
+    } catch {
+        std.json.Bad => return .Default
+    }
+    let .Some(product) = update_json_get(root, "product") else { return .Default }
+    if product.as_str() != .Some("blood") { return .Default }
+    let .Some(field) = update_json_get(root, "path_updated") else { return .Default }
+    if field.as_bool() == .Some(false) { .Skip } else { .Default }
+}
+
+/// Inspect `<root>/.blood-install-manifest.json` without following symlinks and return whether
+/// `install.ps1` recorded `path_updated: false`. Missing, symlinked, oversized, or unreadable
+/// roots and manifests return `.Default`.
+priv fn update_win_manifest_path_update(root: str) -> UpdateWinPathUpdate needs { std.os.Libc } {
+    if root == "" { return .Default }
+    let open_res: Result<std.os.DirFd, std.os.Errno> = try {
+        .Ok(std.os.DirFd.open_dir_nofollow(root)?)
+    } catch {
+        std.os.Errno { code } => .Err(std.os.Errno { code })
+    }
+    let .Ok(root_fd) = open_res else { return .Default }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let .Some(text) = tc_read_small_file_at_nofollow(
+        root_fd.borrow_dir(),
+        UPDATE_INSTALL_MANIFEST_FILE,
+        UPDATE_MAX_MANIFEST_BYTES,
+    ) else {
+        return .Default
+    }
+    update_parse_win_install_path_update(text)
+}
+
+/// Format validated PowerShell 7 `install.ps1` arguments for `install_root` and `path_update`.
+/// Omits `-ExpectedSha256` when `sha256` is `.None` (paused or missing-target downgrade manifest)
+/// and omits the `blood toolchain use` suggestion when `version` is below `OLDEST_CHECKOUT_PIN`.
+priv fn update_win_install_ps1_args_for_root(
+    version: str,
+    repo: str,
+    sha256: Option<str>,
+    install_root: Option<(str, bool)>,
+    path_update: UpdateWinPathUpdate,
+) -> Result<(str, Option<str>), str> {
+    let sha_flag = match sha256 {
+        .Some(digest) => " -ExpectedSha256 '$digest'"
+        .None => ""
+    }
+    let flags = ""
+    let activation: Option<str> = .None
+    if install_root is .Some((root, is_dispatcher)) {
+        let q_root = update_ps_single_quote(root)?
+        if is_dispatcher {
+            flags = " -InstallRoot $q_root -NoPathUpdate"
+            let l1 = "Then activate it in PowerShell 7 with:\n"
+            let l2 = "  $$env:BLOOD_TOOLCHAIN = '$version'\n"
+            let l3 = if tc_pin_too_old(version) {
+                ""
+            } else {
+                "(Or pin a project with: blood toolchain use $version)\n"
+            }
+            activation = .Some("$l1$l2$l3")
+        } else if path_update is .Skip {
+            flags = " -InstallRoot $q_root -NoPathUpdate"
+        } else {
+            flags = " -InstallRoot $q_root"
+        }
+    }
+    .Ok(("-Version '$version' -Repo '$repo'$sha_flag$flags", activation))
+}
+
+/// PowerShell 7 arguments pinned to the selected release, repo, optional digest, and install root.
+/// Shared by Windows install guidance, partial-rollout overrides, and downgrade hints.
+priv fn update_win_install_ps1_args(
+    version: str,
+    repo: str,
+    sha256: Option<str>,
+    self_exe: str,
+    tc_root: str,
+) -> Result<(str, Option<str>), str> needs { std.os.Libc } {
+    if !pkg_toolchain_version_ok(version) {
+        return .Err("invalid release version '$version'")
+    }
+    tc_check_repo_slug(repo)?
+    if sha256 is .Some(digest) && !tc_is_hex64(digest) {
+        return .Err("release $version has an invalid SHA-256 digest")
+    }
+    let install_root = update_win_install_root(self_exe, tc_root, version)
+    let path_update: UpdateWinPathUpdate = if std.os.target() is .Windows {
+        match install_root {
+            .Some((root, false)) => {
+                let _ = update_ps_single_quote(root)?
+                update_win_manifest_path_update(root)
+            }
+            .Some | .None => .Default
+        }
+    } else {
+        .Default
+    }
+    update_win_install_ps1_args_for_root(version, repo, sha256, install_root, path_update)
+}
+
+/// Render inspectable PowerShell 7 instructions pinned to the selected release, repo, and digest.
+priv fn update_win_install_instructions(
+    version: str,
+    repo: str,
+    sha256: str,
+    self_exe: str,
+    tc_root: str,
+) -> Result<str, str> needs { std.os.Libc } {
+    let (args, activation_opt) = update_win_install_ps1_args(
+        version, repo, .Some(sha256.clone()), self_exe, tc_root,
+    )?
+    let url = "https://raw.githubusercontent.com/$repo/v$version/tools/install/install.ps1"
+    let activation: str = match activation_opt {
+        Option.Some(a) => a,
+        Option.None => "",
+    }
+    Result.Ok("Run in PowerShell 7 (pwsh) to download, inspect, and install on Windows:\n  $$installer = Join-Path ([System.IO.Path]::GetTempPath()) \"blood-install-$version-$$([guid]::NewGuid().ToString('N')).ps1\"\n  Invoke-WebRequest -Uri '$url' -OutFile $$installer\n  # Inspect $$installer before running:\n  pwsh -NoProfile -File $$installer $args\n  Remove-Item -LiteralPath $$installer -ErrorAction SilentlyContinue\n$activation")
+}
+
+/// Whether normalized exe lives inside <norm_root><sep>toolchains<sep>v<ver><sep>.
+/// sep is '/' for POSIX and non-verbatim Windows paths, '\\' for strict verbatim Windows paths.
+priv fn update_managed_exe_under(exe: str, norm_root: str, sep: u8) -> bool {
+    let sep_str = if sep == '\\' { "\\" } else { "/" }
+    let root_all_seps = norm_root.len() > 0u64
+    for i in 0..norm_root.len() {
+        if norm_root.byte(i) != sep {
+            root_all_seps = false
+            break
+        }
+    }
+    let prefix = if root_all_seps {
+        "${sep_str}toolchains${sep_str}v"
+    } else if norm_root.len() > 0u64 && norm_root.byte(norm_root.len() - 1u64) == sep {
+        "${norm_root}toolchains${sep_str}v"
+    } else {
+        "$norm_root${sep_str}toolchains${sep_str}v"
+    }
+    if !exe.starts_with(prefix) { return false }
+    if exe.len() <= prefix.len() { return false }
+    let after = exe[prefix.len()..exe.len()]
+    let slash_opt: Option<u64> = Option.None
+    for i in 0..after.len() {
+        if after.byte(i) == sep {
+            slash_opt = Option.Some(i)
+            break
+        }
+    }
+    let Option.Some(slash) = slash_opt else { return false }
+    let seg = after[0u64..slash]
+    if !pkg_toolchain_version_ok(seg) { return false }
+    slash + 1u64 < after.len()
+}
+
+/// Case- and separator-normalized volume prefix key. UNC, verbatim UNC, and verbatim roots
+/// key on the prefix before any trailing separator so roots with and without a trailing
+/// separator compare equal; drive, rooted, verbatim-drive, and device kinds key on the root
+/// prefix including its separator so \\.\C: stays distinct from \\.\C:\.
+priv fn update_win_prefix_key(path: str, wp: std.path.WinPrefix, is_verbatim: bool) -> str {
+    let end = match wp.kind {
+        std.path.WinPrefixKind.Unc
+        | std.path.WinPrefixKind.VerbatimUnc
+        | std.path.WinPrefixKind.Verbatim => wp.prefix_end,
+        std.path.WinPrefixKind.Relative
+        | std.path.WinPrefixKind.Rooted
+        | std.path.WinPrefixKind.DriveRel
+        | std.path.WinPrefixKind.DriveAbs
+        | std.path.WinPrefixKind.VerbatimDrive
+        | std.path.WinPrefixKind.Device => wp.root_end,
+    }
+    let raw = path[0u64..end].clone()
+    if is_verbatim {
+        update_ascii_lower(raw)
+    } else {
+        update_ascii_lower(raw.replace("\\", "/"))
+    }
+}
+
+/// Whether self_exe lives inside tc_root/toolchains/v<ver>/ for the explicit path style.
+/// POSIX treats only '/' as a separator (backslash is literal); Windows accepts both '/' and
+/// '\\' separators outside strict \\?\ verbatim paths, where only '\\' separates.
+priv fn update_is_managed_install_for(style: PathStyle, self_exe: str, tc_root: str) -> bool {
+    if self_exe == "" || tc_root == "" { return false }
+    let Result.Ok(exe_parts) = tc_parse_host_path_for(style, self_exe, "executable") else { return false }
+    let Result.Ok(root_parts) = tc_parse_host_path_for(style, tc_root, "toolchain root") else { return false }
+    if style is PathStyle.Posix {
+        return update_managed_exe_under(self_exe, trim_trailing_slash(tc_root), '/')
+    }
+    if exe_parts.is_drive_rel || root_parts.is_drive_rel { return false }
+    let exe_wp = std.path.parse_win_prefix(self_exe)
+    let root_wp = std.path.parse_win_prefix(tc_root)
+    if !std.path.win_prefix_is_complete(self_exe, exe_wp) { return false }
+    if !std.path.win_prefix_is_complete(tc_root, root_wp) { return false }
+    if exe_parts.is_verbatim != root_parts.is_verbatim { return false }
+    if exe_wp.kind != root_wp.kind { return false }
+    let exe_prefix = update_win_prefix_key(self_exe, exe_wp, exe_parts.is_verbatim)
+    let root_prefix = update_win_prefix_key(tc_root, root_wp, root_parts.is_verbatim)
+    if exe_prefix != root_prefix { return false }
+    if root_parts.is_verbatim {
+        return update_managed_exe_under(update_ascii_lower(self_exe), update_ascii_lower(update_trim_win_root(tc_root)), '\\')
+    }
+    let norm_root = update_ascii_lower(update_trim_win_root(tc_root).replace("\\", "/"))
+    let norm_exe = update_ascii_lower(self_exe.replace("\\", "/"))
+    update_managed_exe_under(norm_exe, norm_root, '/')
+}
+
+/// Whether self_exe lives inside tc_root/toolchains/v<ver>/, using PathStyle.Windows semantics
+/// (both '/' and '\\' act as separators outside strict '\\?\' verbatim paths; callers with a
+/// known POSIX root should call update_is_managed_install_for(PathStyle.Posix, ...)).
+pub fn update_is_managed_install(self_exe: str, tc_root: str) -> bool {
+    update_is_managed_install_for(PathStyle.Windows, self_exe, tc_root)
+}
+
+/// Manifest fetch control-file paths (`headers.txt`, `body.json`) for `dir` under `style`.
+/// Windows strict verbatim roots keep backslash joins while POSIX and ordinary Windows roots
+/// join with `/`.
+priv fn update_manifest_paths_for(dir: str, style: PathStyle) -> (str, str) {
+    (join_root_rel_for(dir, "headers.txt", style), join_root_rel_for(dir, "body.json", style))
+}
+
+priv const UPDATE_PKG_HINT: str = "Note: to update project dependencies, run 'blood pkg update'.\n"
+
+/// One-line migration hint for `os`; omits `blood rewrite` on Windows where it is unsupported.
+priv fn update_migrate_hint_for(os: std.os.Os) -> str {
+    if os is .Windows { return "Migrate: run 'blood lint --fix'.\n" }
+    "Migrate: preview changes with 'blood rewrite --pass <name>' (see 'blood rewrite --list'; pass --apply to write) and run 'blood lint --fix'.\n"
+}
+
+@derive(Copy, Eq)
+priv enum UpdateReleaseDoc { UpgradeGuide, ApiDiff, AgentSkill }
+
+priv fn update_release_doc_spec(doc: UpdateReleaseDoc) -> (str, str, str) {
+    match doc {
+        .UpgradeGuide => ("Upgrade guide", "migrations", "UPGRADE.md"),
+        .ApiDiff => ("API diff", "migrations", "api-diff.txt"),
+        .AgentSkill => ("Agent skill", "skill", "SKILL.md"),
+    }
+}
+
+/// Share root holding `migrations/` and `skill/` under `<clean_root>/toolchains/v<version>/`:
+/// `share` on POSIX, `share\blood` on Windows (matching `install.ps1` and Windows archives).
+priv fn update_share_root_for(clean_root: str, version: str, style: PathStyle) -> str {
+    let share_dir = join_root_rel_for(tc_version_dir_for(style, clean_root, version), "share", style)
+    if style is PathStyle.Windows { join_root_rel_for(share_dir, "blood", style) } else { share_dir }
+}
+
+/// Bundled release-doc path under `update_share_root_for`, using verbatim-safe joins.
+priv fn update_release_doc_path_for(clean_root: str, version: str, doc: UpdateReleaseDoc, style: PathStyle) -> str {
+    let (_, subdir, name) = update_release_doc_spec(doc)
+    let sub_dir = join_root_rel_for(update_share_root_for(clean_root, version, style), subdir, style)
+    join_root_rel_for(sub_dir, name, style)
+}
+
+/// Returns concise `Upgrade guide:` / `API diff:` / `Agent skill:` lines for installed release
+/// files that exist as regular files under non-symlink toolchain share directories.
+priv fn update_release_docs_lines(clean_root: str, version: str, style: PathStyle) -> str needs { std.os.Libc } {
+    let tcs_dir = tc_toolchains_dir_for(style, clean_root)
+    let ver_dir = tc_version_dir_for(style, clean_root, version)
+    let share_dir = join_root_rel_for(ver_dir, "share", style)
+    if !tc_is_dir_nofollow(tcs_dir) || !tc_is_dir_nofollow(ver_dir) || !tc_is_dir_nofollow(share_dir) {
+        return ""
+    }
+    let doc_root = update_share_root_for(clean_root, version, style)
+    if (style is PathStyle.Windows) && !tc_is_dir_nofollow(doc_root) { return "" }
+    let out = ""
+    for doc in [UpdateReleaseDoc.UpgradeGuide, UpdateReleaseDoc.ApiDiff, UpdateReleaseDoc.AgentSkill] {
+        let (label, subdir, _) = update_release_doc_spec(doc)
+        if !tc_is_dir_nofollow(join_root_rel_for(doc_root, subdir, style)) { continue }
+        let file_path = update_release_doc_path_for(clean_root, version, doc, style)
+        if tc_is_regular_file_nofollow(file_path) {
+            out.push("$label: $file_path\n")
+        }
+    }
+    out
+}
+
+/// Whether jumping from `current_ver` to `target_ver` may skip one or more intermediate releases
+/// (a patch gap > 1, or any minor/major bump where the prior line's final patch is unknown).
+priv fn update_skips_release(current_ver: str, target_ver: str) -> bool {
+    let Option.Some(cur) = (try lock_semver(current_ver)).ok() else { return false }
+    let Option.Some(tgt) = (try lock_semver(target_ver)).ok() else { return false }
+    if cur.pre.len() != 0 || tgt.pre.len() != 0 { return false }
+    if tgt.major != cur.major { return tgt.major > cur.major }
+    if tgt.minor != cur.minor { return tgt.minor > cur.minor }
+    tgt.patch > cur.patch && tgt.patch - cur.patch > 1
+}
+
+/// One-line pointer to the releases index when `current_ver -> target_ver` may skip releases.
+priv fn update_skipped_notes_line(current_ver: str, target_ver: str, repo: str) -> str {
+    if !update_skips_release(current_ver, target_ver) { return "" }
+    "Older release notes: https://github.com/$repo/releases (notes above cover only v$target_ver)\n"
+}
+
+/// Cached manifest ETag recorded for current_ver and base_url, when the cache is present and valid.
+priv fn update_read_cached_etag(tc_root: str, current_ver: str, base_url: str) -> Option<str> needs { std.os.Libc } {
+    if tc_root == "" || current_ver == "" || base_url == "" { return Option.None }
+    let Result.Ok(clean) = tc_normalize_root_path(tc_root) else { return Option.None }
+    let root_open: Result<std.os.DirFd, std.os.Errno> = try {
+        Result.Ok(std.os.DirFd.open_dir_nofollow(clean)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let root_fd = match root_open {
+        Result.Ok(fd) => fd
+        Result.Err(_) => return Option.None
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let Option.Some(text) = tc_read_small_file_at_nofollow(root_fd.borrow_dir(), "update-stable.etag", 4096u64) else {
+        return Option.None
+    }
+    let line = text.trim()
+    if line == "" { return Option.None }
+    let sp1_opt: Option<u64> = Option.None
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' {
+            sp1_opt = Option.Some(i)
+            break
+        }
+    }
+    let Option.Some(sp1) = sp1_opt else { return Option.None }
+    if line[0u64..sp1] != current_ver { return Option.None }
+    let rest = line[(sp1 + 1u64)..line.len()]
+    let sp2_opt: Option<u64> = Option.None
+    for i in 0..rest.len() {
+        if rest.byte(i) == ' ' {
+            sp2_opt = Option.Some(i)
+            break
+        }
+    }
+    let Option.Some(sp2) = sp2_opt else { return Option.None }
+    if rest[0u64..sp2] != base_url { return Option.None }
+    let etag = rest[(sp2 + 1u64)..rest.len()].clone()
+    if !update_etag_ok(etag) { return Option.None }
+    Option.Some(etag)
+}
+
+/// Whether `path` is an existing real directory with `expected_id`, opened without following a
+/// trailing symlink and compared by `FileId`.
+priv fn update_dir_matches_id(path: str, expected_id: std.sys.FileId) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let opened: Option<std.os.DirFd> = (try std.os.DirFd.open_dir_nofollow(path)).ok()
+    let Option.Some { value: p_fd } = opened else { return false }
+    defer std.os.DirFd.close_quiet(move p_fd)
+    let st_opt: Option<std.sys.CStat> = (try p_fd.borrow().fstat()).ok()
+    let Option.Some { value: st } = st_opt else { return false }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.Dir) { return false }
+    let Option.Some { value: id } = meta.file_id() else { return false }
+    id == expected_id
+}
+
+/// Best-effort unlink of bare leaf `name` under `dir` for error cleanup paths.
+priv fn update_unlink_at_quiet(dir: std.os.BorrowedDirFd, name: str) needs { std.os.Libc } {
+    let _ = try { let _ = dir.unlink_at(name, 0)?; 0i32 } catch {
+        std.os.Errno { .. } => 0i32
+    }
+}
+
+/// Stage the ETag line in a fresh `O_EXCL` temp file under `dir`, retrying `EEXIST` up to 16
+/// attempts. Returns the attempt index of the written and closed temp file, or None after
+/// cleaning up if writing or closing fails.
+priv fn update_write_etag_tmp_at(dir: std.os.BorrowedDirFd, pid: u64, body: str) -> Option<u64> needs { std.os.Libc } {
+    let body_bytes = std.bytes.of_str(body)
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let name = ".update-stable.etag.tmp.${pid}.${attempt}"
+        let open_res: Result<std.os.Fd, std.os.Errno> = try {
+            Result.Ok(dir.open_at_bytes(std.bytes.of_str(name).view_of(), flags, 0o600u32)?)
+        } catch {
+            std.os.Errno { code } => Result.Err(std.os.Errno { code })
+        }
+        match open_res {
+            Result.Ok(fd) => {
+                let write_res: Result<(), std.os.Errno> = try {
+                    std.os.write_all(fd, body_bytes.view_of())?
+                    Result.Ok(())
+                } catch {
+                    std.os.Errno { code } => Result.Err(std.os.Errno { code })
+                }
+                match write_res {
+                    Result.Ok(_) => {}
+                    Result.Err(_) => {
+                        std.os.close_quiet(move fd)
+                        update_unlink_at_quiet(dir, name)
+                        return Option.None
+                    }
+                }
+                let close_res: Result<(), std.os.Errno> = try {
+                    std.os.close(move fd)?
+                    Result.Ok(())
+                } catch {
+                    std.os.Errno { code } => Result.Err(std.os.Errno { code })
+                }
+                match close_res {
+                    Result.Ok(_) => return Option.Some(attempt),
+                    Result.Err(_) => {
+                        update_unlink_at_quiet(dir, name)
+                        return Option.None
+                    }
+                }
+            }
+            Result.Err(err) => {
+                if err.code == std.os.EEXIST {
+                    attempt += 1u64
+                    continue
+                }
+                return Option.None
+            }
+        }
+    }
+    Option.None
+}
+
+/// Best-effort, descriptor-anchored atomic write of the cached ETag line
+/// (`<ver> <base_url> <etag>`) to <tc_root>/update-stable.etag. Creates missing real directories
+/// along `tc_root` when needed, refusing a symlinked root, a symlink at the deepest existing
+/// ancestor of a missing tail, an existing non-regular target, or a symlink at the target, stages
+/// a fresh `O_EXCL` temp file beside it, and renames it into place leaving no temp file behind on
+/// any failure. On POSIX, directory creation and publication stay pinned to the directory
+/// descriptor (`tc_ensure_real_dir_fd` + `rename_at_bytes`). On Windows and Wasm (where
+/// `rename_at_bytes` returns `ENOSYS`), missing directories are created via `tc_ensure_real_dir`
+/// before opening `clean`, and publication re-verifies `clean`'s `FileId` via `open_dir_nofollow`
+/// immediately before falling back to path-based `std.os.rename`, skipping the write (and removing
+/// the temp file) if `FileId` is unavailable or changes.
+priv fn update_write_cached_etag(tc_root: str, ver: str, base_url: str, etag: str) needs { std.os.Libc } {
+    if tc_root == "" || ver == "" || base_url == "" || !update_etag_ok(etag) { return }
+    let .Ok(clean) = tc_normalize_root_path(tc_root) else { return }
+    let win_or_wasm = std.os.target() is .Windows | .Wasm
+    let root_fd: std.os.DirFd = if win_or_wasm {
+        let .Ok(()) = tc_ensure_real_dir(clean, "toolchain root") else { return }
+        let .Some(fd) = (try std.os.DirFd.open_dir_nofollow(clean)).ok() else { return }
+        move fd
+    } else {
+        let .Ok(fd) = tc_ensure_real_dir_fd(clean, "toolchain root") else { return }
+        move fd
+    }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let root_stat: Result<std.sys.CStat, std.os.Errno> = try {
+        Result.Ok(root_fd.borrow_dir().fstatat_bytes(".", 0)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    let cst = match root_stat {
+        Result.Ok(st) => st
+        Result.Err(_) => return
+    }
+    let root_meta = std.sys.stat_meta(cst)
+    if !(root_meta.kind is std.sys.FileKind.Dir) { return }
+    if win_or_wasm && root_meta.file_id() is .None { return }
+    let existing: Result<Option<std.sys.CStat>, std.os.Errno> = try {
+        Result.Ok(Option<std.sys.CStat>.Some(root_fd.borrow_dir().fstatat("update-stable.etag", std.os.AT_SYMLINK_NOFOLLOW)?))
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT {
+            Result.Ok(Option<std.sys.CStat>.None)
+        } else {
+            Result.Err(std.os.Errno { code })
+        }
+    }
+    match existing {
+        Result.Ok(Option.None) => {}
+        Result.Ok(Option.Some(st)) => {
+            if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) { return }
+        }
+        Result.Err(_) => return
+    }
+    let pid = std.os.current_pid().to_u64()
+    let body = "$ver $base_url $etag\n"
+    let Option.Some(tmp_attempt) = update_write_etag_tmp_at(root_fd.borrow_dir(), pid, body) else { return }
+    let tmp_name = ".update-stable.etag.tmp.${pid}.${tmp_attempt}"
+    let recheck: Result<Option<std.sys.CStat>, std.os.Errno> = try {
+        Result.Ok(Option<std.sys.CStat>.Some(root_fd.borrow_dir().fstatat("update-stable.etag", std.os.AT_SYMLINK_NOFOLLOW)?))
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT {
+            Result.Ok(Option<std.sys.CStat>.None)
+        } else {
+            Result.Err(std.os.Errno { code })
+        }
+    }
+    let replace_ok: bool = match recheck {
+        Result.Ok(Option.None) => true,
+        Result.Ok(Option.Some(st)) => std.sys.stat_meta(st).kind is std.sys.FileKind.File,
+        Result.Err(_) => false,
+    }
+    if !replace_ok {
+        update_unlink_at_quiet(root_fd.borrow_dir(), tmp_name)
+        return
+    }
+    if win_or_wasm {
+        let Option.Some { value: root_id } = root_meta.file_id() else {
+            update_unlink_at_quiet(root_fd.borrow_dir(), tmp_name)
+            return
+        }
+        if !update_dir_matches_id(clean, root_id) {
+            update_unlink_at_quiet(root_fd.borrow_dir(), tmp_name)
+            return
+        }
+    }
+    let tmp_bytes = std.bytes.of_str(tmp_name)
+    let rename_res: Result<(), std.os.Errno> = try {
+        if win_or_wasm {
+            std.os.rename(join_root_rel(clean, tmp_name), join_root_rel(clean, "update-stable.etag"))?
+        } else {
+            root_fd.borrow_dir().rename_at_bytes(tmp_bytes.view_of(), root_fd.borrow_dir(), b"update-stable.etag")?
+        }
+        Result.Ok(())
+    } catch {
+        std.os.Errno { code } => Result.Err(std.os.Errno { code })
+    }
+    match rename_res {
+        Result.Ok(_) => {}
+        Result.Err(_) => update_unlink_at_quiet(root_fd.borrow_dir(), tmp_name)
+    }
+}
+
+/// Extract the last valid ETag response header (case-insensitive), or None.
+priv fn update_extract_etag_header(headers_text: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    for raw_line in headers_text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("HTTP/") { found = Option<str>.None; continue }
+        if !ascii_starts_with_ignore_case(line, "etag:") { continue }
+        let value = line[5u64..line.len()].trim()
+        if value == "" { continue }
+        if !update_etag_ok(value) { continue }
+        found = Option<str>.Some(value.clone())
+    }
+    found
+}
+
+/// Result of fetching the stable channel manifest.
+priv enum UpdateFetch {
+    Body { text: str, etag: Option<str> },
+    NotModified,
+    NotPublished,
+}
+
+/// Fetch <base_url>/blood/cli/stable.json with optional If-None-Match.
+priv fn update_fetch_manifest(
+    base_url: str,
+    current_ver: str,
+    etag: Option<str>,
+) -> Result<UpdateFetch, str> needs { std.os.Libc } {
+    let dir = try {
+        std.os.temp_dir(host_temp_dir(), "blood-upd")?
+    } catch {
+        std.os.Errno { code } => return Result.Err("failed to create temp directory for release manifest: errno $code")
+    }
+    defer tc_rm_tree_best_effort(dir.clone())
+    tc_require_real_dir(dir.clone(), "release manifest directory")?
+    let (hdr_path, body_path) = update_manifest_paths_for(dir, host_path_style())
+    let url = "$base_url/blood/cli/$UPDATE_CHANNEL.json"
+    let ua = "blood/$UPDATE_CHANNEL/$current_ver"
+    let cmd = std.sys.command("curl")
+    let base_args = tc_curl_base_args(base_url.starts_with("http://"))
+    for a in base_args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "-g")
+    std.sys.arg(mut cmd, "-sSL")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "30")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "262144")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, ua)
+    std.sys.arg(mut cmd, "-D")
+    std.sys.arg(mut cmd, hdr_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, body_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    if etag is Option.Some(et) {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "If-None-Match: $et")
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    cmd.timeout_ns = 45_000_000_000u64
+    let output = provide { std.sys.SystemProcess } {
+        try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { kind, .. } => return Result.Err("failed to run curl for $url: $kind")
+            std.sys.Nonzero { output } => return Result.Err("curl failed for $url: ${output.stderr.trim()}")
+        }
+    }
+    let code = output.stdout.trim()
+    if code == "304" { return Result.Ok(UpdateFetch.NotModified) }
+    if code == "404" { return Result.Ok(UpdateFetch.NotPublished) }
+    if code != "200" {
+        return Result.Err("release server returned HTTP $code for $url")
+    }
+    let text = match tc_read_small_file_nofollow(body_path, UPDATE_MAX_MANIFEST_BYTES) {
+        Result.Ok(t) => t,
+        Result.Err(msg) => return Result.Err("failed to read release manifest: $msg"),
+    }
+    let hdr_opt: Result<str, str> = tc_read_small_file_nofollow(hdr_path, 65_536u64)
+    let new_etag: Option<str> = match hdr_opt {
+        Result.Ok(h) => update_extract_etag_header(h),
+        Result.Err(_) => Option<str>.None,
+    }
+    Result.Ok(UpdateFetch.Body { text: text, etag: new_etag })
+}
+
+/// Read the enclosing manifest toolchain pin through a fresh system disk.
+priv fn update_read_manifest_pin(cwd: str) -> Result<Option<(str, str)>, str> needs { std.os.Libc } {
+    let disk = system_disk()
+    tc_read_manifest_pin(mut disk, cwd)
+}
+
+/// Whether cwd is inside a workspace or standalone package manifest.
+priv fn update_pkg_root_exists(cwd: str) -> bool needs { std.os.Libc } {
+    let disk = system_disk()
+    pkg_root_above(mut disk, cwd) is Option.Some(_)
+}
+
+/// Project pin notice printed when the enclosing manifest pins a different toolchain.
+priv fn update_pin_notice(pin: str, pin_path: str, target_ver: str) -> str {
+    "This project pins $pin in $pin_path and will keep using it.\nTo move it: blood toolchain use $target_ver\n"
+}
+
+/// Handle an HTTP 200 manifest response for toolchain_update_exec_with.
+priv fn update_handle_body(
+    check_only: bool,
+    current_ver: str,
+    self_exe: str,
+    tc_root: str,
+    base_url: str,
+    cwd: str,
+    os: std.os.Os,
+    target_key: str,
+    text: str,
+    etag: Option<str>,
+) -> (str, u8) needs { std.os.Libc } {
+    let info = match update_parse_manifest(text, target_key, .Some(current_ver.clone())) {
+        Result.Ok(v) => v,
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    if info.version == current_ver {
+        match etag.clone() {
+            Option.Some(et) => update_write_cached_etag(tc_root, current_ver, base_url, et),
+            Option.None => {}
+        }
+        return ("blood $current_ver is up to date\n", 0u8)
+    }
+    if update_is_current_or_newer(current_ver, info.version) {
+        let (guidance, activation_note) = if os is .Windows {
+            let repo = match toolchain_release_repo() {
+                .Ok(r) => r
+                .Err(msg) => return ("blood: $msg\n", 2)
+            }
+            let sha: Option<str> = if info.sha256 != "" {
+                .Some(info.sha256.clone())
+            } else {
+                .None
+            }
+            let (args, activation) = match update_win_install_ps1_args(
+                info.version, repo, sha, self_exe, tc_root,
+            ) {
+                .Ok(v) => v
+                .Err(msg) => return ("blood: $msg\n", 2)
+            }
+            ("install.ps1 $args", activation ?? "")
+        } else {
+            let inst = "'blood toolchain install ${info.version}'"
+            ("$inst and 'blood toolchain default ${info.version}'", "")
+        }
+        let head = "blood $current_ver is newer than stable (${info.version})"
+        return ("$head; use $guidance to downgrade\n$activation_note", 0)
+    }
+    match info.rollout {
+        UpdateRollout.Paused => {
+            return ("blood: update to ${info.version} is currently paused (rollout 0%)\n", 0u8)
+        }
+        UpdateRollout.Partial { percent } => {
+            if update_rollout_bucket(tc_root, info.version) >= percent {
+                let (manual, activation_note) = if os is .Windows {
+                    let repo = match toolchain_release_repo() {
+                        Result.Ok(r) => r,
+                        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+                    }
+                    let (args, activation) = match update_win_install_ps1_args(
+                        info.version, repo, .Some(info.sha256.clone()), self_exe, tc_root,
+                    ) {
+                        Result.Ok(v) => v,
+                        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+                    }
+                    let note: str = match activation {
+                        Option.Some(act) => act,
+                        Option.None => "",
+                    }
+                    ("install.ps1 $args", note)
+                } else {
+                    ("'blood toolchain install ${info.version}' and 'blood toolchain default ${info.version}'", "")
+                }
+                return ("blood: update to ${info.version} is rolling out ($percent%); this install is not in the active cohort yet (use $manual to install now)\n$activation_note", 0u8)
+            }
+        }
+        UpdateRollout.Full => {}
+    }
+    let notes: str = match info.notes_url.clone() {
+        Option.Some(u) => u.clone(),
+        Option.None => "https://github.com/$TOOLCHAIN_DEFAULT_REPO/releases/tag/v${info.version}",
+    }
+    if check_only {
+        let notes_repo = match toolchain_release_repo() {
+            Result.Ok(r) => r,
+            Result.Err(_) => TOOLCHAIN_DEFAULT_REPO,
+        }
+        let skipped = update_skipped_notes_line(current_ver, info.version, notes_repo)
+        let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
+        match update_read_manifest_pin(cwd) {
+            Result.Ok(Option.Some(pair)) => {
+                let (pin, pin_path) = pair
+                if pin != info.version {
+                    out.push(update_pin_notice(pin, pin_path, info.version))
+                }
+            }
+            Result.Ok(Option.None) => {}
+            Result.Err(_) => {}
+        }
+        return (out, 1u8)
+    }
+    if os is .Windows {
+        let repo = match toolchain_release_repo() {
+            Result.Ok(r) => r,
+            Result.Err(msg) => return ("blood: $msg\n", 2u8),
+        }
+        let guidance = match update_win_install_instructions(info.version, repo, info.sha256, self_exe, tc_root) {
+            Result.Ok(g) => g,
+            Result.Err(msg) => return ("blood: $msg\n", 2u8),
+        }
+        let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+        return ("blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped$guidance", 0u8)
+    }
+    if tc_root == "" {
+        return ("blood: cannot determine toolchain directory (HOME/LOCALAPPDATA is unset)\n", 2u8)
+    }
+    let clean_root = match tc_normalize_root_path(tc_root) {
+        Result.Ok(r) => r,
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    match tc_check_root_not_symlink(clean_root) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    let resolved_opt = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(clean_root)).ok() }
+    let Option.Some(resolved_root) = resolved_opt else {
+        return ("blood: refusing to update '$self_exe' because toolchain root '$tc_root' cannot be resolved\n", 2u8)
+    }
+    if !update_is_managed_install_for(PathStyle.Posix, self_exe, resolved_root) {
+        return ("blood: refusing to update '$self_exe' because it is not a managed install under '$tc_root/toolchains/' (update via your package manager or rebuild from source)\n", 2u8)
+    }
+    let repo = match toolchain_release_repo() {
+        Result.Ok(r) => r,
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    match toolchain_install_verified(clean_root, info.version, repo, Option<str>.Some(info.sha256.clone()), false) {
+        Result.Ok(_) => {}
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    match toolchain_set_default(clean_root, info.version) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    match etag {
+        Option.Some(et) => update_write_cached_etag(clean_root, info.version, base_url, et),
+        Option.None => {}
+    }
+    let skipped = update_skipped_notes_line(current_ver, info.version, repo)
+    let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"
+    out.push(update_release_docs_lines(clean_root, info.version, host_path_style()))
+    match update_read_manifest_pin(cwd) {
+        Result.Ok(Option.Some(pair)) => {
+            let (pin, pin_path) = pair
+            if pin != info.version {
+                out.push(update_pin_notice(pin, pin_path, info.version))
+            }
+            out.push(update_migrate_hint_for(os))
+            out.push(UPDATE_PKG_HINT)
+        }
+        Result.Ok(Option.None) => {
+            out.push(update_migrate_hint_for(os))
+            if update_pkg_root_exists(cwd) {
+                out.push(UPDATE_PKG_HINT)
+            }
+        }
+        Result.Err(_) => {
+            out.push(update_migrate_hint_for(os))
+        }
+    }
+    (out, 0u8)
+}
+
+/// Execute blood update [--check] [--offline] for the running compiler process.
+pub fn toolchain_update_exec(check_only: bool, offline: bool) -> (str, u8) needs { std.os.Libc } {
+    let os = std.os.target()
+    let cpu = if os is .Windows { Option.Some(windows_host_cpu()) } else { std.os.host_arch_raw() }
+    let cwd = call_cwd() ?? "."
+    let self_exe = self_image_path() ?? ""
+    let tc_root = toolchain_root_dir()
+    toolchain_update_exec_with_cpu(check_only, offline, blood.BLOOD_VERSION, self_exe, tc_root, cwd, os, cpu)
+}
+
+/// Execute update logic with explicit host state, deterministic for unit tests.
+/// self_exe is expected to be canonical, as returned by self_image_path().
+priv fn toolchain_update_exec_with(
+    check_only: bool,
+    offline: bool,
+    current_ver: str,
+    self_exe: str,
+    tc_root: str,
+    cwd: str,
+    os: std.os.Os,
+    cpu: std.os.CpuArch,
+) -> (str, u8) needs { std.os.Libc } {
+    toolchain_update_exec_with_cpu(check_only, offline, current_ver, self_exe, tc_root, cwd, os, Option.Some(cpu))
+}
+
+priv fn toolchain_update_exec_with_cpu(
+    check_only: bool,
+    offline: bool,
+    current_ver: str,
+    self_exe: str,
+    tc_root: str,
+    cwd: str,
+    os: std.os.Os,
+    cpu: Option<std.os.CpuArch>,
+) -> (str, u8) needs { std.os.Libc } {
+    if offline || env_switch_on(env_text(TOOLCHAIN_OFFLINE_ENV)) {
+        return ("blood: cannot check for updates while offline (--offline or BLOOD_OFFLINE=1)\n", 2u8)
+    }
+    let target_key = match update_target_key_for(os, cpu) {
+        Option.Some(k) => k,
+        Option.None => return ("blood: no prebuilt Blood release for this host platform\n", 2u8),
+    }
+    let base_url = match update_release_base_url(env_text(UPDATE_RELEASE_URL_ENV)) {
+        Result.Ok(u) => u,
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    let cached_etag = update_read_cached_etag(tc_root, current_ver, base_url)
+    let fetched = match update_fetch_manifest(base_url, current_ver, cached_etag) {
+        Result.Ok(f) => f,
+        Result.Err(msg) => return ("blood: $msg\n", 2u8),
+    }
+    match fetched {
+        UpdateFetch.NotModified => ("blood $current_ver is up to date\n", 0u8),
+        UpdateFetch.NotPublished => ("blood: no stable release is published yet\n", 2u8),
+        UpdateFetch.Body { text, etag } => update_handle_body(check_only, current_ver, self_exe, tc_root, base_url, cwd, os, target_key, text, etag),
+    }
+}

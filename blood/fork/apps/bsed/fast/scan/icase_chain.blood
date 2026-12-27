@@ -1,0 +1,360 @@
+/// Case-insensitive literal matching, literal-substitution chains, and single-byte replacement.
+namespace bsed
+
+/// ASCII case-insensitive literal search in `src[from..src.len]`, returning `src.len` if absent.
+@inline(always)
+@overflow(wrap)
+priv fn fast_icase_find_from(src: [u8], from: u64, needle: [u8], ip: regex.FastIcasePair) -> u64 {
+    let n: u64 = src.len
+    let m = ip.m
+    if m == 0u64 { return from }
+    if from >= n || n - from < m { return n }
+    let starts: u64 = n - m + 1u64
+    let hit = regex.fast_icase_find_from(src, from, starts, needle, ip)
+    if hit < starts { hit } else { n }
+}
+
+/// In-place equal-length substitution for `s/lit/repl/`, `s/lit/repl/I`, and `s/lit/repl/gI`.
+@overflow(wrap)
+priv fn fast_lit_replace_one_inplace(mut buf: std.bytes.Bytes, cut: u64, needle: [u8], repl: [u8], icase: bool, global: bool, sep: u8) {
+    let m: u64 = needle.len
+    let lp = if icase { regex.FastLitPair {} } else { regex.fast_lit_pair_new(needle) }
+    let ip = if icase { regex.fast_icase_pair_new(needle) } else { regex.FastIcasePair {} }
+    let cur: u64 = if icase { fast_icase_find_from(buf.view_range(0u64, cut), 0u64, needle, ip) } else { fast_lit_find_from(buf.view_range(0u64, cut), 0u64, needle, lp) }
+    if cur >= cut { return }
+    let s: [u8] = buf.slice_mut(0u64, cut)
+    let r0: u8 = repl[0]
+    while cur < cut {
+        if m == 1u64 { s[cur] = r0 } else { let _ = std.slice.copy_bytes(mut s[cur..cur + m], repl) }
+        let next: u64 = if global { cur + m } else { fast_line_end(s, cur + m, sep) }
+        if next >= cut { break }
+        cur = if icase { fast_icase_find_from(s, next, needle, ip) } else { fast_lit_find_from(s, next, needle, lp) }
+    }
+}
+
+/// Whole-chunk single literal substitution (`s/lit/repl/`, `s/lit/repl/I`, `s/lit/repl/gI`) into `stage` (`memcpy`).
+@overflow(wrap)
+priv fn fast_single_lit_chunk(data: [u8], needle: [u8], repl: [u8], icase: bool, global: bool, sep: u8, mut stage: std.bytes.Bytes) -> FastChunkOut {
+    let n: u64 = data.len
+    let m: u64 = needle.len
+    let lp = if icase { regex.FastLitPair {} } else { regex.fast_lit_pair_new(needle) }
+    let ip = if icase { regex.fast_icase_pair_new(needle) } else { regex.FastIcasePair {} }
+    let cur: u64 = if icase { fast_icase_find_from(data, 0u64, needle, ip) } else { fast_lit_find_from(data, 0u64, needle, lp) }
+    if cur >= n {
+        if stage.len() == 0u64 { return .Passthrough }
+        stage.push_bytes(data)
+        return .Stage
+    }
+    stage.reserve(n)
+    let emit: u64 = 0u64
+    while cur < n {
+        stage.push_bytes(data[emit..cur])
+        stage.push_bytes(repl)
+        emit = cur + m
+        let next: u64 = if global { emit } else { fast_line_end(data, emit, sep) }
+        if next >= n { break }
+        cur = if icase { fast_icase_find_from(data, next, needle, ip) } else { fast_lit_find_from(data, next, needle, lp) }
+    }
+    stage.push_bytes(data[emit..n])
+    .Stage
+}
+
+// ---------------------------------------------------------------------------
+// Path A: chained global literal substitutions (whole-buffer SIMD)
+// ---------------------------------------------------------------------------
+
+/// Runs one `GlobalLiteralChain` stage into `dst` only if it matches; returns `true` when matched.
+/// When `needle` and `repl` are both 1 byte, returns `false` if `pat == rep` or `pat` is absent.
+priv fn fast_literal_stage_if_match(src: [u8], prog: Program, subst_id: SubstId, mut dst: std.bytes.Bytes) -> bool {
+    let sid: u64 = subst_id.raw.to_u64()
+    if sid >= prog.substs.len() {
+        return false
+    }
+    let .Some(re) = prog.substs[sid].re else {
+        return false
+    }
+    let rid: u64 = re.raw.to_u64()
+    if rid >= prog.regexes.len() {
+        return false
+    }
+    match prog.regexes[rid].engine {
+        .Literal { needle, .. } => {
+            let nv: [u8] = needle.view_of()
+            let rv: [u8] = prog.substs[sid].plain_repl.view_of()
+            if nv.len == 1u64 && rv.len == 1u64 {
+                let pat: u8 = nv[0]
+                let rep: u8 = rv[0]
+                if pat == rep || std.bytes.find_byte(src, 0u64, src.len, pat) >= src.len {
+                    return false
+                }
+                fast_replace_byte(src, pat, rep, mut dst)
+                true
+            } else {
+                fast_literal_into_if_match(src, nv, rv, mut dst)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Applies an equal-length literal stage in place on `buf` when eligible, returning `true` if handled.
+priv fn fast_literal_stage_try_inplace(mut buf: std.bytes.Bytes, prog: Program, subst_id: SubstId) -> bool {
+    let sid: u64 = subst_id.raw.to_u64()
+    if sid >= prog.substs.len() {
+        return false
+    }
+    let .Some(re) = prog.substs[sid].re else {
+        return false
+    }
+    let rid: u64 = re.raw.to_u64()
+    if rid >= prog.regexes.len() {
+        return false
+    }
+    match prog.regexes[rid].engine {
+        .Literal { needle, .. } => {
+            let nv: [u8] = needle.view_of()
+            let rv: [u8] = prog.substs[sid].plain_repl.view_of()
+            if nv.len == 0u64 || nv.len != rv.len {
+                return false
+            }
+            let n: u64 = buf.len()
+            if nv.len == 1u64 {
+                let pat: u8 = nv[0]
+                let rep: u8 = rv[0]
+                if pat != rep {
+                    let s: [u8] = buf.slice_mut(0u64, n)
+                    fast_replace_byte_inplace(mut s, pat, rep)
+                }
+            } else if !std.bytes.eq(nv, rv) {
+                let hit: u64 = std.bytes.find(buf.view_of(), 0u64, n, nv)
+                if hit < n {
+                    let lp = regex.fast_lit_pair_new(nv)
+                    let s: [u8] = buf.slice_mut(0u64, n)
+                    fast_lit_replace_inplace(mut s, hit, nv, rv, lp)
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Path A: applies every literal stage in order, skipping unchanged stages and writing the last
+/// stage directly into `stage`. Returns `true` when `data` itself can be emitted unchanged.
+priv fn fast_chunk_literal_chain(prog: Program, data: [u8], mut st: FastRun, mut stage: std.bytes.Bytes, mut buf_a: std.bytes.Bytes, mut buf_b: std.bytes.Bytes, mut slab: std.bytes.Bytes) -> FastChunkOut {
+    fast_begin_all(mut stage, mut st, data)
+    let n: u64 = prog.instrs.len()
+    if n == 1u64 {
+        if stage.len() == 0u64 {
+            if prog.instrs[0].op is .Subst { subst_id } {
+                let sid: u64 = subst_id.raw.to_u64()
+                if sid < prog.substs.len() && prog.substs[sid].re is .Some(re) && re.raw.to_u64() < prog.regexes.len() {
+                    if prog.regexes[re.raw.to_u64()].engine is .Literal { needle, .. } {
+                        let nv: [u8] = needle.view_of(); let rv: [u8] = prog.substs[sid].plain_repl.view_of()
+                        if nv.len > 0u64 && !(nv.len == 1u64 && rv.len == 1u64) {
+                            let hit: u64 = if nv.len == 1u64 { std.bytes.find_byte(data, 0u64, data.len, nv[0]) } else { std.bytes.find(data, 0u64, data.len, nv) }
+                            if hit >= data.len { fast_end_all(mut st, data); return .Passthrough }
+                            let lp = regex.fast_lit_pair_new(nv)
+                            if fast_lit_spare_max(data.len, hit, lp.m, rv.len) is .Some(max_add) {
+                                fast_end_all(mut st, data)
+                                return .Slab { len: fast_lit_replace_slab(data, hit, nv, rv, lp, mut slab, max_add) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let matched: bool = match prog.instrs[0].op {
+            .Subst { subst_id } => fast_literal_stage_if_match(data, prog, subst_id, mut stage),
+            _ => false,
+        }
+        fast_end_all(mut st, data)
+        if !matched {
+            if stage.len() == 0u64 {
+                return .Passthrough
+            }
+            stage.push_bytes(data)
+        }
+        return .Stage
+    }
+    let src_is_buf: bool = false
+    let buf_i: u64 = 0u64
+    let wrote_stage: bool = false
+    let k: u64 = 0u64
+    while k < n {
+        let ins: Instr = prog.instrs[k]
+        let is_last: bool = k + 1u64 == n
+        match ins.op {
+            .Subst { subst_id } => {
+                if !src_is_buf {
+                    if is_last {
+                        if fast_literal_stage_if_match(data, prog, subst_id, mut stage) {
+                            wrote_stage = true
+                        }
+                    } else {
+                        buf_a.clear()
+                        if fast_literal_stage_if_match(data, prog, subst_id, mut buf_a) {
+                            src_is_buf = true
+                            buf_i = 0u64
+                        }
+                    }
+                } else if is_last {
+                    let cur_matched: bool = if buf_i == 0u64 {
+                        fast_literal_stage_if_match(buf_a.view_of(), prog, subst_id, mut stage)
+                    } else {
+                        fast_literal_stage_if_match(buf_b.view_of(), prog, subst_id, mut stage)
+                    }
+                    if cur_matched {
+                        wrote_stage = true
+                    }
+                } else if buf_i == 0u64 {
+                    if !fast_literal_stage_try_inplace(mut buf_a, prog, subst_id) {
+                        buf_b.clear()
+                        if fast_literal_stage_if_match(buf_a.view_of(), prog, subst_id, mut buf_b) {
+                            buf_i = 1u64
+                        }
+                    }
+                } else {
+                    if !fast_literal_stage_try_inplace(mut buf_b, prog, subst_id) {
+                        buf_a.clear()
+                        if fast_literal_stage_if_match(buf_b.view_of(), prog, subst_id, mut buf_a) {
+                            buf_i = 0u64
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        k += 1u64
+    }
+    fast_end_all(mut st, data)
+    if wrote_stage {
+        return .Stage
+    }
+    if !src_is_buf {
+        if stage.len() == 0u64 {
+            return .Passthrough
+        }
+        stage.push_bytes(data)
+    } else if buf_i == 0u64 {
+        stage.push_bytes(buf_a.view_of())
+    } else {
+        stage.push_bytes(buf_b.view_of())
+    }
+    .Stage
+}
+
+/// Replaces every non-overlapping `needle` in `src` with `repl`, appending to `dst`; false and
+/// `dst` untouched when `src` does not contain `needle` (the line stays zero-copy).
+priv fn fast_literal_into_if_match(src: [u8], needle: [u8], repl: [u8], mut dst: std.bytes.Bytes) -> bool {
+    if needle.len == 0u64 {
+        return false
+    }
+    let hit: u64 = if needle.len == 1u64 {
+        std.bytes.find_byte(src, 0u64, src.len, needle[0])
+    } else {
+        std.bytes.find(src, 0u64, src.len, needle)
+    }
+    if hit >= src.len {
+        return false
+    }
+    let lp = regex.fast_lit_pair_new(needle)
+    fast_lit_replace_bytes(src, hit, needle, repl, lp, mut dst)
+    true
+}
+
+/// 1-byte to 1-byte in-place substitution: 64 bytes per iteration via 2x `u8x32`.
+@overflow(wrap)
+priv fn fast_replace_byte_inplace(mut buf: [u8], pat: u8, rep: u8) {
+    let n: u64 = buf.len
+    let rep_v: simd<u8, 32> = std.simd.u8x32.splat(rep)
+    let at: u64 = 0u64
+    while n - at >= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(buf, at)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(buf, at + 32u64)
+        let r0: simd<u8, 32> = std.simd.u8x32.select(v0 == pat, rep_v, v0)
+        let r1: simd<u8, 32> = std.simd.u8x32.select(v1 == pat, rep_v, v1)
+        std.simd.u8x32.store(r0, mut buf, at)
+        std.simd.u8x32.store(r1, mut buf, at + 32u64)
+        at += 64u64
+    }
+    while at < n {
+        if buf[at] == pat { buf[at] = rep }
+        at += 1u64
+    }
+}
+
+/// 1-byte to 1-byte substitution buffered in 4 KiB L1 stack blocks (amortizes `push_bytes` and `vzeroupper`).
+@overflow(wrap)
+priv fn fast_replace_byte_block(src: [u8], pat: u8, rep: u8, mut dst: std.bytes.Bytes) {
+    let n: u64 = src.len
+    dst.reserve(n)
+    let rep_v: simd<u8, 32> = std.simd.u8x32.splat(rep)
+    let block: [u8; 4096] = [0u8; 4096]
+    let at: u64 = 0u64
+    while n - at >= 4096u64 {
+        let w: [u8] = src[at..at + 4096u64]
+        let j: u64 = 0u64
+        while j < 4096u64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(w, j)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(w, j + 32u64)
+            std.simd.u8x32.store(std.simd.u8x32.select(v0 == pat, rep_v, v0), mut block, j)
+            std.simd.u8x32.store(std.simd.u8x32.select(v1 == pat, rep_v, v1), mut block, j + 32u64)
+            j += 64u64
+        }
+        dst.push_bytes(block)
+        at += 4096u64
+    }
+    let rem: u64 = n - at
+    if rem > 0u64 {
+        let j: u64 = 0u64
+        while rem - j >= 64u64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(src, at + j)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(src, at + j + 32u64)
+            std.simd.u8x32.store(std.simd.u8x32.select(v0 == pat, rep_v, v0), mut block, j)
+            std.simd.u8x32.store(std.simd.u8x32.select(v1 == pat, rep_v, v1), mut block, j + 32u64)
+            j += 64u64
+        }
+        while j < rem {
+            let b: u8 = src[at + j]
+            block[j] = if b == pat { rep } else { b }
+            j += 1u64
+        }
+        dst.push_bytes(block[0..rem])
+    }
+}
+
+/// 1-byte to 1-byte substitution: 2x `u8x32` load/compare/select/store.
+@overflow(wrap)
+priv fn fast_replace_byte(src: [u8], pat: u8, rep: u8, mut dst: std.bytes.Bytes) {
+    if pat == rep {
+        dst.push_bytes(src)
+        return
+    }
+    let n: u64 = src.len
+    if n >= FAST_BLOCK_MIN {
+        fast_replace_byte_block(src, pat, rep, mut dst)
+        return
+    }
+    let rep_v: simd<u8, 32> = std.simd.u8x32.splat(rep)
+    let block: [u8; 64] = [0u8; 64]
+    let at: u64 = 0u64
+    while n - at >= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(src, at)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(src, at + 32u64)
+        std.simd.u8x32.store(std.simd.u8x32.select(v0 == pat, rep_v, v0), mut block, 0u64)
+        std.simd.u8x32.store(std.simd.u8x32.select(v1 == pat, rep_v, v1), mut block, 32u64)
+        dst.push_bytes(block)
+        at += 64u64
+    }
+    let rem: u64 = n - at
+    if rem > 0u64 {
+        let j: u64 = 0u64
+        while j < rem {
+            let b: u8 = src[at + j]
+            block[j] = if b == pat { rep } else { b }
+            j += 1u64
+        }
+        dst.push_bytes(block[0..rem])
+    }
+}

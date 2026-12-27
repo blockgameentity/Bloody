@@ -1,0 +1,589 @@
+/// Suite metrics, publication-tier grading, report building, and ingest parity.
+namespace bbench
+
+/// Computes `(mib_per_sec, mb_per_sec)` when `bytes > 0` and `median_s > 0.0`.
+fn compute_throughput(input_bytes: Option<u64>, median_s: f64) -> (Option<f64>, Option<f64>) {
+    let .Some(nb) = input_bytes else { return (.None, .None) }
+    if nb == 0u64 || !median_s.is_finite() || median_s <= 0.0 {
+        return (.None, .None)
+    }
+    let nf: f64 = nb.to_f64()
+    let mib: f64 = nf / 1_048_576.0 / median_s
+    let mb: f64 = nf / 1_000_000.0 / median_s
+    (if mib.is_finite() { .Some(mib) } else { .None }, if mb.is_finite() { .Some(mb) } else { .None })
+}
+
+/// Computes `(ratio, size_delta_pct)` from optional raw bytes, command coded bytes, and baseline coded bytes.
+fn compute_coded_metrics(input_bytes: Option<u64>, coded: Option<u64>, base_coded: Option<u64>, index: u64) -> (Option<f64>, Option<f64>) {
+    let .Some(cb) = coded else { return (.None, .None) }
+    let ratio: Option<f64> = match input_bytes {
+        .Some(nb) if nb > 0u64 => .Some(cb.to_f64() / nb.to_f64()),
+        _ => .None,
+    }
+    let delta: Option<f64> = if index > 0u64 {
+        match base_coded {
+            .Some(bc) if bc > 0u64 => .Some((cb.to_f64() - bc.to_f64()) / bc.to_f64() * 100.0),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    (ratio, delta)
+}
+
+/// Per-arm execution or ingestion capture passed into [[build_suite_report]].
+priv struct ArmCapture {
+    priv name: str,
+    priv raw_cmd: str,
+    priv parity: ParityRecord,
+    priv disqualified: bool,
+    priv binary: Option<BinaryMeta>,
+    priv samples: Vec<Sample>,
+    priv rss_floor: Option<u64> = .None,
+    priv rss_probe_count: Option<u64> = .None,
+    priv rss_method: Option<str> = .None,
+    priv input_bytes: Option<u64> = .None,
+    priv coded_bytes: Option<u64> = .None,
+}
+
+/// Shared assembly metadata passed from both live execution and `--ingest-jsonl` into [[build_suite_report]].
+struct SuiteReportMeta {
+    host: HostInfo,
+    warmup: u64,
+    completed_runs: u64,
+    order_text: str,
+    seed: Option<u64>,
+    shell_text: str,
+    verify: VerifySwitch,
+    verify_sort: VerifyOrder,
+    verify_hash: ParityHash,
+    ignore_failure: bool,
+    locked: bool,
+    origin: RunOrigin,
+    hw_mux_min_pct: Option<f64>,
+    suite_notes: Vec<str>,
+    priv arms: Vec<ArmCapture>,
+    baseline_path: Option<str>,
+    baseline_rows: Vec<BaselineRow>,
+}
+
+/// Classifies a run as `"publishable"` iff `max_load <= 0.5`, `locked`, `runs >= 10`, and `pin` is set.
+fn evaluate_publication_tier(max_load: Option<f64>, locked: bool, runs: u64, pin: Option<u64>) -> (str, Vec<str>) {
+    let reasons: Vec<str> = []
+    match max_load {
+        .None => reasons.push("missing --max-load (requires <= 0.5)"),
+        .Some(ml) => if !ml.is_finite() || ml > 0.5 {
+            reasons.push("--max-load ${fmt_load_threshold(ml)} exceeds 0.5")
+        },
+    }
+    if !locked { reasons.push("missing --lock") }
+    if runs < 10u64 { reasons.push("runs ($runs) < 10") }
+    if pin is .None { reasons.push("missing --pin") }
+    if reasons.len() == 0u64 { ("publishable", reasons) } else { ("exploratory", reasons) }
+}
+
+priv fn aggregate_hw_mux_status(arms: [ArmCapture]) -> HwMuxStatus {
+    let saw_resident: bool = false
+    for arm in arms {
+        for s in arm.samples {
+            match s.hw_mux_status {
+                .Scaled => return HwMuxStatus.Scaled,
+                .Resident => saw_resident = true,
+                .Unavailable => (),
+            }
+        }
+    }
+    if saw_resident { HwMuxStatus.Resident } else { HwMuxStatus.Unavailable }
+}
+
+priv fn count_nonzero_rss(samples: [Sample]) -> u64 {
+    let nz: u64 = 0u64
+    for s in samples {
+        if s.peak_rss_bytes > 0u64 { nz += 1u64 }
+    }
+    nz
+}
+
+fn check_live_hw_sample(
+    label: str,
+    round: u64,
+    seq: u64,
+    hw_active: bool,
+    samp: Sample,
+    mux_mode: HwMuxMode,
+    mut min_pct: Option<f64>,
+) -> Result<(), SuiteError> {
+    if !hw_active { return .Ok(()) }
+    let src: str = "live sample '$label' (round $round, seq $seq)"
+    match update_hw_mux(src, true, samp.hw_time_enabled, samp.hw_time_running, mux_mode, mut min_pct) {
+        .Ok(()) => .Ok(()),
+        .Err(message) => .Err(SuiteError.HwMuxFailed { message }),
+    }
+}
+
+priv fn build_suite_report(opts: BenchOptions, meta: SuiteReportMeta) -> (SuiteReport, u8) {
+    let num_cmds: u64 = meta.arms.len()
+    let do_verify: bool = meta.verify is .On
+    let parity_ok: bool = for arm in meta.arms {
+        if arm.disqualified { break false }
+    } else { true }
+    let base_disq: bool = num_cmds > 0u64 && meta.arms[0].disqualified
+    let base_hw_inst: Option<u64> = .None
+    let base_coded: Option<u64> = if num_cmds > 0u64 { meta.arms[0].coded_bytes } else { .None }
+    let results: Vec<CommandReport> = Vec.with_capacity(num_cmds)
+    let cmp_rows: Vec<ComparisonRow> = Vec.with_capacity(num_cmds)
+    for i in 0..num_cmds {
+        let arm: ArmCapture = meta.arms[i]
+        let (tstats, rstats, warnings) = summarize_samples(arm.samples, meta.warmup, meta.origin)
+        if arm.disqualified {
+            warnings.push("DISQUALIFIED from speedup ratios: ${arm.parity.reason}")
+        }
+        let hw_stats: Option<HwStats> = match summarize_hw(arm.samples.view_of()) {
+            .None => .None,
+            .Some(hs) => {
+                if i == 0u64 && !base_disq {
+                    base_hw_inst = hs.instructions_median
+                }
+                let ratio: Option<f64> = if base_disq || arm.disqualified || i == 0u64 {
+                    .None
+                } else {
+                    compute_instructions_ratio(base_hw_inst, hs.instructions_median)
+                }
+                .Some(HwStats { instructions_ratio: ratio, ..hs })
+            },
+        }
+        let speedup: Option<std.perf.stats.PerfVerdict> = if base_disq || arm.disqualified || i == 0u64 {
+            .None
+        } else {
+            .Some(compute_speedup(meta.arms[0].samples, arm.samples))
+        }
+        let welch: Option<WelchTest> = if base_disq || arm.disqualified || i == 0u64 {
+            .None
+        } else {
+            let base_ns: Vec<f64> = current_ns(meta.arms[0].samples.view_of())
+            let cand_ns: Vec<f64> = current_ns(arm.samples.view_of())
+            .Some(welch_test(base_ns.view_of(), cand_ns.view_of()))
+        }
+        let samples_s: Vec<f64> = samples_seconds(arm.samples.view_of())
+        let rb: Option<u64> = arm.input_bytes
+        let rc: Option<u64> = arm.coded_bytes
+        let (mib_s, mb_s) = compute_throughput(rb, tstats.median_s)
+        let (size_ratio, size_delta) = compute_coded_metrics(rb, rc, base_coded, i)
+        if meta.baseline_path.is_some() {
+            let cmp: ComparisonRow = compare_row(i, arm.name, arm.disqualified, tstats.median_s, samples_s.view_of(), meta.baseline_rows.view_of())
+            cmp_rows.push(cmp)
+        }
+        results.push(CommandReport {
+            index: i,
+            name: arm.name.clone(),
+            command: arm.raw_cmd.clone(),
+            is_baseline: i == 0u64,
+            disqualified: arm.disqualified,
+            parity: arm.parity.clone(),
+            binary: arm.binary.clone(),
+            stats: tstats,
+            resources: ResourceStats {
+                peak_rss_floor_bytes: if rstats.peak_rss_median_bytes == 0u64 && arm.rss_floor.is_some() { arm.rss_floor } else { rstats.peak_rss_floor_bytes },
+                rss_probe_samples: arm.rss_probe_count ?? rstats.rss_probe_samples,
+                rss_method: match arm.rss_method { .Some(m) => m.clone(), .None => rstats.rss_method.clone() },
+                ..rstats
+            },
+            hw: hw_stats,
+            speedup,
+            welch,
+            warnings,
+            samples: arm.samples.clone(),
+            bytes: rb,
+            mib_per_sec: mib_s,
+            mb_per_sec: mb_s,
+            coded_bytes: rc,
+            ratio: size_ratio,
+            size_delta_pct: size_delta,
+            samples_s,
+        })
+    }
+    let comparison: Option<ComparisonReport> = match meta.baseline_path.clone() {
+        .None => .None,
+        .Some(path) => .Some(finalize_comparison(move cmp_rows, move path, opts.fail_on_regression)),
+    }
+    let tier_wire: Option<str> = match opts.tier {
+        .Some(t) => .Some(bench_tier_name(t)),
+        .None => .None,
+    }
+    let strict_mux_opt: Option<bool> = match opts.hw_mux {
+        .Strict => .Some(true),
+        .Relaxed => .None,
+    }
+    let ingested_opt: Option<bool> = match meta.origin {
+        .Ingested => .Some(true),
+        .Live => .None,
+    }
+    let cfg_max_load: Option<f64> = match meta.origin { .Live => opts.max_load, .Ingested => .None }
+    let (pub_tier, tier_reasons): (str, Vec<str>) = evaluate_publication_tier(cfg_max_load, meta.locked, meta.completed_runs, opts.pin_cpu)
+    let mux_status: HwMuxStatus = aggregate_hw_mux_status(meta.arms.view_of())
+    let isa_deps_opt: Option<bool> = match opts.isa_mode {
+        .Off => .None,
+        .Check | .ForbidAvx512 => .Some(opts.isa_deps),
+    }
+    let report: SuiteReport = SuiteReport {
+        schema: SCHEMA_V1,
+        version: VERSION,
+        host: meta.host.clone(),
+        config: ConfigSummary {
+            warmup: meta.warmup,
+            runs: meta.completed_runs,
+            order: meta.order_text.clone(),
+            seed: meta.seed,
+            shell: meta.shell_text.clone(),
+            verify: do_verify,
+            verify_sort: meta.verify_sort is .SortedLines,
+            ignore_failure: meta.ignore_failure,
+            cwd: opts.cwd.clone(),
+            stdin_file: opts.stdin_file.clone(),
+            hw: opts.hw,
+            max_load: cfg_max_load,
+            locked: meta.locked,
+            pinned_cpu: opts.pin_cpu,
+            parity_hash: if do_verify { .Some(parity_hash_name(meta.verify_hash)) } else { .None },
+            isa_mode: isa_mode_wire(opts.isa_mode),
+            isa_deps: isa_deps_opt,
+            tier: tier_wire,
+            cpu_target: opts.cpu_target.clone(),
+            bytes: opts.input_bytes,
+            strict_hw_mux: strict_mux_opt,
+            ingested_jsonl: ingested_opt,
+        },
+        parity_checked: do_verify,
+        parity_ok,
+        results,
+        comparison,
+        caveats: opts.caveats.clone(),
+        hw_mux_min_pct: meta.hw_mux_min_pct,
+        hw_mux_status: mux_status,
+        publication_tier: pub_tier,
+        tier_reasons,
+        notes: meta.suite_notes.clone(),
+    }
+    let failed_gate: bool = match report.comparison {
+        .Some(c) => c.failed,
+        .None => false,
+    }
+    let exit_code: u8 = if parity_ok && !failed_gate { 0u8 } else { 1u8 }
+    (report, exit_code)
+}
+
+fn evaluate_ingest_parity(
+    groups: [IngestGroup],
+    verify: VerifySwitch,
+    verify_order: VerifyOrder,
+    verify_hash: ParityHash,
+    ignore_failure: bool,
+) -> Result<(Vec<ParityRecord>, Vec<bool>), SuiteError> {
+    let n: u64 = groups.len()
+    let is_sorted: bool = verify_order is .SortedLines
+    let parities: Vec<ParityRecord> = Vec.with_capacity(n)
+    let disqualified: Vec<bool> = Vec.filled(n, false)
+    if verify is .Off {
+        for _ in 0..n {
+            parities.push(ParityRecord {
+                checked: false,
+                status: "SKIPPED",
+                matches_baseline: true,
+                exit_code: 0i32,
+                stdout_bytes: 0u64,
+                stdout_blake3: "",
+                sorted: is_sorted,
+                reason: "",
+            })
+        }
+        return .Ok((parities, disqualified))
+    }
+    if n == 0u64 {
+        return .Ok((parities, disqualified))
+    }
+    let base: IngestGroup = groups[0]
+    let base_self_bad: bool = base.internal_error.len() > 0u64
+    let base_has_dig: bool = base.has_digest && (match base.first_digest { .Some(d) => d.len() > 0u64, .None => false })
+    if base_self_bad {
+        disqualified[0] = true
+        parities.push(ParityRecord {
+            checked: base_has_dig,
+            status: "DIFFER",
+            matches_baseline: false,
+            exit_code: base.first_exit,
+            stdout_bytes: base.first_stdout_bytes ?? 0u64,
+            stdout_blake3: match base.first_digest { .Some(d) => parity_blake3_field(verify_hash, d), .None => "" },
+            sorted: is_sorted,
+            reason: base.internal_error.clone(),
+            parity_hash: if base_has_dig { .Some(parity_hash_name(verify_hash)) } else { .None },
+            digest: base.first_digest.clone(),
+        })
+    } else if base.first_exit != 0i32 && !ignore_failure {
+        return .Err(SuiteError.CommandFailed {
+            message: "baseline command '${base.name}' failed with exit ${fmt_exit_code(base.first_exit)} (pass -i/--ignore-failure if non-zero exit is expected)",
+        })
+    } else if !base_has_dig {
+        disqualified[0] = true
+        parities.push(ParityRecord {
+            checked: false,
+            status: "UNVERIFIED",
+            matches_baseline: false,
+            exit_code: base.first_exit,
+            stdout_bytes: base.first_stdout_bytes ?? 0u64,
+            stdout_blake3: "",
+            sorted: is_sorted,
+            reason: "missing digest (pass --no-verify to skip parity)",
+            parity_hash: .None,
+            digest: .None,
+        })
+    } else {
+        parities.push(ParityRecord {
+            checked: true,
+            status: if n >= 2u64 { "BASELINE" } else { "PASS" },
+            matches_baseline: true,
+            exit_code: base.first_exit,
+            stdout_bytes: base.first_stdout_bytes ?? 0u64,
+            stdout_blake3: match base.first_digest { .Some(d) => parity_blake3_field(verify_hash, d), .None => "" },
+            sorted: is_sorted,
+            reason: "",
+            parity_hash: .Some(parity_hash_name(verify_hash)),
+            digest: base.first_digest.clone(),
+        })
+    }
+    for i in 1..n {
+        let g: IngestGroup = groups[i]
+        let g_has_dig: bool = g.has_digest && (match g.first_digest { .Some(d) => d.len() > 0u64, .None => false })
+        let reasons: Vec<str> = []
+        let self_bad: bool = g.internal_error.len() > 0u64
+        let missing_both_dig: bool = false
+        if self_bad {
+            reasons.push(g.internal_error.clone())
+        }
+        if base_self_bad {
+            reasons.push("baseline '${base.name}' was disqualified")
+        } else {
+            if g.first_exit != base.first_exit {
+                reasons.push("exit ${fmt_exit_code(g.first_exit)} != baseline ${fmt_exit_code(base.first_exit)}")
+            }
+            match (base.first_stdout_bytes, g.first_stdout_bytes) {
+                (.Some(bb), .Some(cb)) => if cb != bb {
+                    reasons.push("stdout $cb B != baseline $bb B")
+                },
+                (.Some(_), .None) => reasons.push("missing stdout_bytes while baseline provided one"),
+                (.None, .Some(_)) => reasons.push("provided stdout_bytes while baseline omitted one"),
+                (.None, .None) => (),
+            }
+            match (base.first_digest, g.first_digest) {
+                (.Some(bd), .Some(cd)) => if cd != bd {
+                    reasons.push("stdout ${parity_hash_label(verify_hash)} $cd != baseline $bd")
+                },
+                (.Some(_), .None) => reasons.push("missing digest while baseline provided one"),
+                (.None, .Some(_)) => reasons.push("provided digest while baseline omitted one"),
+                (.None, .None) => {
+                    missing_both_dig = true
+                    reasons.push("missing digest on both sides (pass --no-verify to skip parity)")
+                },
+            }
+        }
+        let ok: bool = reasons.len() == 0u64 && base_has_dig && g_has_dig
+        if !ok {
+            disqualified[i] = true
+        }
+        let status: str = if ok {
+            "PASS"
+        } else if base_self_bad && !self_bad {
+            "BASELINE_DISQUALIFIED"
+        } else if missing_both_dig && reasons.len() == 1u64 && !self_bad {
+            "UNVERIFIED"
+        } else {
+            "DIFFER"
+        }
+        parities.push(ParityRecord {
+            checked: base_has_dig && g_has_dig,
+            status,
+            matches_baseline: ok,
+            exit_code: g.first_exit,
+            stdout_bytes: g.first_stdout_bytes ?? 0u64,
+            stdout_blake3: match g.first_digest { .Some(d) => parity_blake3_field(verify_hash, d), .None => "" },
+            sorted: is_sorted,
+            reason: std.text.join(reasons, "; "),
+            parity_hash: if g_has_dig { .Some(parity_hash_name(verify_hash)) } else { .None },
+            digest: g.first_digest.clone(),
+        })
+    }
+    .Ok((parities, disqualified))
+}
+
+fn execute_suite_ingest_locked(
+    opts: BenchOptions,
+    move bundle: IngestBundle,
+    move baseline_path: Option<str>,
+    baseline_rows: Vec<BaselineRow>,
+    mut lease: SuiteLock,
+) -> Result<(SuiteReport, u8), SuiteError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, BenchWaitSys } {
+    let locked: bool = !(lease.lock is .None)
+    let num_cmds: u64 = bundle.groups.len()
+    let is_win: bool = std.os.target_os() == 2u8
+    let path_env: str = if is_win {
+        std.sys.Env.var("PATH") ?? (std.sys.Env.var("Path") ?? "")
+    } else {
+        std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    }
+    let base_host: HostInfo = detect_host_info()
+    let suite_notes: Vec<str> = []
+    if opts.max_load.is_some() {
+        suite_notes.push("--max-load ignored for offline --ingest-jsonl input (analysis host load is not sampled)")
+    }
+    let ingest_label: str = opts.ingest_jsonl ?? "<ingest>"
+    if validate_ingest_rounds(bundle.groups.view_of(), ingest_label) is .Err(message) {
+        return .Err(SuiteError.InvalidIngest { message })
+    }
+    let binaries: Vec<Option<BinaryMeta>> = Vec.with_capacity(num_cmds)
+    let bin_targets: Vec<Option<BinaryTarget>> = Vec.with_capacity(num_cmds)
+    for i in 0..num_cmds {
+        if i < opts.ingest_bins.len() {
+            let dummy: CommandSpec = CommandSpec {
+                label: bundle.groups[i].name.clone(),
+                raw: "",
+                argv: [],
+                bin_override: .Some(opts.ingest_bins[i].clone()),
+                prepare: .None,
+                prepare_raw: .None,
+                cleanup: .None,
+                cleanup_raw: .None,
+            }
+            match inspect_command_binary(dummy, .None, opts.cwd, path_env) {
+                .Ok(.Some(insp)) => {
+                    binaries.push(.Some(insp.meta))
+                    bin_targets.push(.Some(insp.target))
+                },
+                .Ok(.None) => {
+                    binaries.push(.None)
+                    bin_targets.push(.None)
+                },
+                .Err(message) => return .Err(SuiteError.InvalidBinary { message: message.clone() }),
+            }
+        } else {
+            binaries.push(.None)
+            bin_targets.push(.None)
+        }
+    }
+    let scan_env: Option<Vec<str>> = if opts.env_vars.len() > 0u64 {
+        let inherited: Vec<str> = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+        .Some(merge_env(inherited, opts.env_vars))
+    } else {
+        .None
+    }
+    match apply_isa_scan(mut binaries, bin_targets.view_of(), opts.isa_mode, opts.isa_deps, path_env, opts.cwd, scan_env) {
+        .Ok(isa_notes) => for note in isa_notes { suite_notes.push(note.clone()) },
+        .Err(e) => return .Err(e),
+    }
+    if suite_lock_renew_if_due(mut lease) is .Err(e) {
+        return .Err(e)
+    }
+    let do_verify: bool = verify_active(opts.verify, num_cmds)
+    let all_have_digest: bool = for g in bundle.groups {
+        let has_d: bool = match g.first_digest { .Some(d) => d.len() > 0u64, .None => false }
+        if !has_d || !g.has_digest { break false }
+    } else { true }
+    if do_verify && !all_have_digest {
+        suite_notes.push("--ingest-jsonl: parity not checked because one or more samples lack a digest (pass --no-verify to skip parity)")
+    }
+    let vsw: VerifySwitch = if do_verify { VerifySwitch.On } else { VerifySwitch.Off }
+    let (parities, disqualified): (Vec<ParityRecord>, Vec<bool>) = match evaluate_ingest_parity(bundle.groups.view_of(), vsw, opts.verify_order, opts.verify_hash, opts.ignore_failure) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    // Guard vectors returned by or passed mutably to helpers before indexing or draining.
+    if parities.len() != num_cmds || binaries.len() != num_cmds || disqualified.len() != num_cmds {
+        return .Err(.InvalidIngest(
+            "internal invariant: ingest arm metadata length mismatch (expected ${num_cmds}: parities=${parities.len()}, binaries=${binaries.len()}, disqualified=${disqualified.len()})",
+        ))
+    }
+    if !opts.ignore_failure {
+        for i in 0..num_cmds {
+            if disqualified[i] { continue }
+            let g: IngestGroup = bundle.groups[i]
+            for k in 0..g.samples.len() {
+                let s: Sample = g.samples[k]
+                if s.exit_code != 0i32 {
+                    return .Err(SuiteError.CommandFailed {
+                        message: "command '${g.name}' failed in round ${s.round} with exit ${fmt_exit_code(s.exit_code)} (pass -i/--ignore-failure to ignore)",
+                    })
+                }
+            }
+        }
+    }
+    let min_runs_seen: u64 = if num_cmds > 0u64 { bundle.groups[0].samples.len() } else { 0u64 }
+    let hw_mux_min_pct: Option<f64> = bundle.hw_mux_min_pct
+    let arms: Vec<ArmCapture> = Vec.with_capacity(num_cmds)
+    for step in 0..num_cmds {
+        let i: u64 = num_cmds - 1u64 - step
+        let (.Some(g), .Some(parity), .Some(binary)) = (
+            bundle.groups.try_pop(),
+            parities.try_pop(),
+            binaries.try_pop(),
+        ) else {
+            return .Err(.InvalidIngest("internal invariant: ingest arm metadata truncated at index ${i}"))
+        }
+        let nz: u64 = count_nonzero_rss(g.samples.view_of())
+        let cb: Option<u64> = if i < opts.coded_bytes.len() { .Some(opts.coded_bytes[i]) } else { g.coded_bytes }
+        let input_bytes: Option<u64> = match opts.input_bytes { .Some(b) => .Some(b), .None => g.input_bytes }
+        let raw_cmd: str = g.name.clone()
+        arms.push(ArmCapture {
+            name: move g.name,
+            raw_cmd,
+            parity,
+            disqualified: disqualified[i],
+            binary,
+            samples: move g.samples,
+            rss_floor: .None,
+            rss_probe_count: .Some(nz),
+            rss_method: .Some(if nz > 0u64 { "ingested" } else { "none" }),
+            input_bytes,
+            coded_bytes: cb,
+        })
+    }
+    arms.reverse()
+    // Offline ingestion does not sample the analysis host's load average or host telemetry.
+    let host: HostInfo = HostInfo {
+        load_1m: .None,
+        loadavg_before_1m: .None,
+        loadavg_peak_1m: .None,
+        loadavg_after_1m: .None,
+        steal_pct: .None,
+        cpu_governor: .None,
+        smt_active: .None,
+        thp: .None,
+        ..base_host
+    }
+    let report_vsw: VerifySwitch = if do_verify && all_have_digest { VerifySwitch.On } else { VerifySwitch.Off }
+    let meta: SuiteReportMeta = SuiteReportMeta {
+        host,
+        warmup: 0u64,
+        completed_runs: min_runs_seen,
+        order_text: "ingested",
+        seed: .None,
+        shell_text: "none",
+        verify: report_vsw,
+        verify_sort: opts.verify_order,
+        verify_hash: opts.verify_hash,
+        ignore_failure: opts.ignore_failure,
+        locked,
+        origin: RunOrigin.Ingested,
+        hw_mux_min_pct,
+        suite_notes,
+        arms,
+        baseline_path,
+        baseline_rows: baseline_rows.clone(),
+    }
+    .Ok(build_suite_report(opts, meta))
+}
+
+/// Linear holder for an optional `std.perf.EpochLock` lease renewed every `stale_after_ns / 4`.
+priv linear struct SuiteLock {
+    lock: Option<std.perf.EpochLock>,
+    dir: str,
+    last_renew_ns: u64,
+    renew_every_ns: u64,
+}

@@ -1,0 +1,151 @@
+/// Apache Parquet value & level encodings:
+/// - RLE / Bit-Packed Hybrid decoder with fast 8-at-a-time unpackers for widths 1..16
+///   and generic shift-register decoding for widths 17..32.
+/// - Zero-allocation definition-level all-valid fast check and bitset decoding.
+/// - Direct RLE/bit-packed dictionary-code equality scan into a `u64` selection bitset
+///   (with SWAR/specialized fast paths for bit widths 1, 2, 4, 5, and 7).
+/// - Legacy `BIT_PACKED` decoder (1..8 bits, MSB-first).
+/// - `DELTA_BINARY_PACKED` decoder for `INT32` and `INT64` (Parquet V2).
+/// - Bitset helpers (`bitset_fill`, `bitset_count`, `bitset_any_in_range`, `bitset_clear_tail`).
+namespace parquet
+
+/// Compute the number of `u64` words required to hold `n_bits` bits.
+@inline(always)
+priv fn bitset_words(n_bits: u64) -> u64 {
+    if n_bits == 0 { 0 } else { (n_bits - 1) / 64 + 1 }
+}
+
+/// Resize `bits` to hold `n_bits` (capped at `MAX_RG_ROWS`) and fill every word with
+/// `0` or `std.u64.MAX`, clearing unused trailing bits in the final word when `fill_ones`.
+@overflow(wrap)
+priv fn bitset_reset(mut bits: Vec<u64>, n_bits: u64, fill_ones: bool) fails { Error } {
+    if n_bits > MAX_RG_ROWS {
+        fail .SizeLimit
+    }
+    let nw: u64 = bitset_words(n_bits)
+    let wv: u64 = if fill_ones { std.u64.MAX } else { 0 }
+    let cur: u64 = bits.len()
+    if cur < nw {
+        bits.reserve(nw - cur)
+    }
+    let keep: u64 = if cur < nw { cur } else { nw }
+    let s: [u64] = bits.slice_mut(0, keep)
+    for i in 0..keep {
+        s[i] = wv
+    }
+    if cur > nw {
+        bits.truncate(nw)
+    } else {
+        for _ in keep..nw {
+            bits.push(wv)
+        }
+    }
+    if fill_ones && nw > 0 {
+        let rem: u64 = n_bits & 63
+        if rem != 0 {
+            let tail_mask: u64 = (1u64 << rem) - 1
+            bits[nw - 1] = bits[nw - 1] & tail_mask
+        }
+    }
+}
+
+/// Set bit `idx` in `bits` (caller guarantees `idx / 64 < bits.len()`).
+@inline(always)
+@overflow(wrap)
+priv fn bitset_set(mut bits: [u64], idx: u64) {
+    let w: u64 = idx >> 6
+    bits[w] = bits[w] | (1u64 << (idx & 63))
+}
+
+/// Clear bit `idx` in `bits` (caller guarantees `idx / 64 < bits.len()`).
+@inline(always)
+@overflow(wrap)
+priv fn bitset_clear(mut bits: [u64], idx: u64) {
+    let w: u64 = idx >> 6
+    bits[w] = bits[w] & ((1u64 << (idx & 63)) ^ std.u64.MAX)
+}
+
+/// Return `(first_word, last_word, first_mask, last_mask)` for non-empty `[start, start + count)`.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_range_bounds(start: u64, count: u64) -> (u64, u64, u64, u64) {
+    let last: u64 = start + count - 1
+    let lo_mask: u64 = std.u64.MAX << (start & 63)
+    let hi_mask: u64 = std.u64.MAX >> (63 - (last & 63))
+    (start >> 6, last >> 6, lo_mask, hi_mask)
+}
+
+/// Set `count` bits starting at `start` to 1 using word-level OR masks.
+@inline
+@overflow(wrap)
+priv fn bitset_set_range(mut bits: [u64], start: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    let (w0, w1, lo_mask, hi_mask) = bitset_range_bounds(start, count)
+    if w0 == w1 {
+        bits[w0] = bits[w0] | (lo_mask & hi_mask)
+        return
+    }
+    bits[w0] = bits[w0] | lo_mask
+    for w in (w0 + 1)..w1 {
+        bits[w] = std.u64.MAX
+    }
+    bits[w1] = bits[w1] | hi_mask
+}
+
+/// Clear all bits in `[start, start + count)` within `bits`.
+@overflow(wrap)
+priv fn bitset_clear_range(mut bits: [u64], start: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    let (w0, w1, lo_mask, hi_mask) = bitset_range_bounds(start, count)
+    if w0 == w1 {
+        bits[w0] = bits[w0] & ((lo_mask & hi_mask) ^ std.u64.MAX)
+        return
+    }
+    bits[w0] = bits[w0] & (lo_mask ^ std.u64.MAX)
+    for w in (w0 + 1)..w1 {
+        bits[w] = 0
+    }
+    bits[w1] = bits[w1] & (hi_mask ^ std.u64.MAX)
+}
+
+/// Test whether bit `idx` is set in `bits`.
+@inline(always)
+@overflow(wrap)
+priv fn bitset_test(bits: [u64], idx: u64) -> bool {
+    ((bits[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
+/// Count total set bits in `bits[0..nw]`.
+@overflow(wrap)
+priv fn bitset_count(bits: [u64], nw: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..nw {
+        total += popcount64(bits[i])
+    }
+    total
+}
+
+/// Return true if any bit in `[start, start + count)` is set in `bits`.
+@overflow(wrap)
+priv fn bitset_any_in_range(bits: [u64], start: u64, count: u64) -> bool {
+    if count == 0 {
+        return false
+    }
+    let (w0, w1, lo_mask, hi_mask) = bitset_range_bounds(start, count)
+    if w0 == w1 {
+        return (bits[w0] & lo_mask & hi_mask) != 0
+    }
+    if (bits[w0] & lo_mask) != 0 {
+        return true
+    }
+    for w in (w0 + 1)..w1 {
+        if bits[w] != 0 {
+            return true
+        }
+    }
+    (bits[w1] & hi_mask) != 0
+}

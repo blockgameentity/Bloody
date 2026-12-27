@@ -1,0 +1,896 @@
+/// Backing pack wire format, derived sorted index, and lazy demand-page loading.
+namespace blood.store_v2
+
+/// A shared pack is a sequence of bounded K2 objects. The footer covers
+/// the complete sequence; individual addresses are recomputed, never taken
+/// from a possibly stale or corrupt directory. Only a digest requested by
+/// the verified workspace tree can therefore be served by this pack.
+priv const BACKING_DOMAIN: str = "k2.backing.objects.v1"
+priv const BACKING_DIGEST_BYTES: u64 = 32u64
+priv const BACKING_PACK_COUNT_AT: u64 = BACKING_DIGEST_BYTES
+priv const BACKING_PACK_HEADER: u64 = BACKING_PACK_COUNT_AT + 8u64
+priv const BACKING_PACK_FOOTER: u64 = BACKING_DIGEST_BYTES
+priv const BACKING_PACK_MIN: u64 = BACKING_PACK_HEADER + BACKING_PACK_FOOTER
+priv const BACKING_FRAME_PREFIX: u64 = 8u64
+priv const BACKING_PACK_FIRST_PAYLOAD: u64 = BACKING_PACK_HEADER + BACKING_FRAME_PREFIX
+priv const BACKING_INDEX_DOMAIN: str = "k2.backing.index.v1"
+priv const BACKING_INDEX_MAGIC: u64 = 0x313058444942324bu64
+priv const BACKING_INDEX_VERSION: u64 = 1u64
+priv const BACKING_INDEX_VERSION_AT: u64 = 8u64
+priv const BACKING_INDEX_SEAL_AT: u64 = 16u64
+priv const BACKING_INDEX_DIGEST_AT: u64 = 48u64
+priv const BACKING_INDEX_LEN_AT: u64 = 80u64
+priv const BACKING_INDEX_COUNT_AT: u64 = 88u64
+priv const BACKING_INDEX_HEADER: u64 = 96u64
+priv const BACKING_INDEX_FOOTER: u64 = BACKING_DIGEST_BYTES
+priv const BACKING_INDEX_ENTRY_AT: u64 = BACKING_DIGEST_BYTES
+priv const BACKING_INDEX_ENTRY_LEN: u64 = BACKING_INDEX_ENTRY_AT + 8u64
+priv const BACKING_INDEX_ENTRY: u64 = 48u64
+priv const BACKING_INDEX_MAX_COUNT: u64 = (MAX_OBJECT - BACKING_INDEX_HEADER - BACKING_INDEX_FOOTER) / BACKING_INDEX_ENTRY
+priv const PAGE_LIMIT: u64 = 4 * 1024 * 1024
+priv const BACKING_MAX_PAYLOAD: u64 = PAGE_LIMIT - BACKING_FRAME_PREFIX
+
+/// Optional derived sorted index beside `$dir/backing` inside a store directory.
+/// Bound to the pack's seal, footer digest, length, and object count; never authoritative
+/// without verifying each demanded frame's length prefix and `blob_id`.
+priv fn backing_index_path(dir: str) -> str {
+    "$dir/backing.idx"
+}
+
+priv fn backing_seal_path(dir: str) -> str {
+    "$dir/backing.seal"
+}
+
+/// Whether `$dir` has either a `$dir/backing` or `$dir/backing.seal` entry (via `lstat`, so
+/// symlinks and non-regular leftovers are seen without following them).
+priv fn has_backing_entry(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    lstat_if_present("$dir/backing")? is .Some(_)
+        || lstat_if_present(backing_seal_path(dir))? is .Some(_)
+}
+
+/// Exclusive workspace backing pin discovered under `$dir`.
+priv enum BackingPin {
+    Absent
+    Local(std.os.Fd, std.sys.Stat)
+    Sealed(BackingSeal)
+}
+
+priv struct BackingPackMeta {
+    priv seal: blood_core.ContentDigest
+    priv count: u64
+    priv pack_digest: blood_core.ContentDigest
+    priv end: u64
+}
+
+@derive(Copy)
+priv struct BackingEntry {
+    id: blood_core.ContentDigest
+    at: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct BackingSpan {
+    start: u64
+    end: u64
+}
+
+/// Return the exclusive end of a backing pack's frame region when `backing_len`
+/// lies in `[BACKING_PACK_MIN, MAX_OBJECT]`.
+priv fn pack_frame_end(backing_len: u64) -> Option<u64> {
+    if backing_len < BACKING_PACK_MIN || backing_len > MAX_OBJECT { return .None }
+    .Some(backing_len - BACKING_PACK_FOOTER)
+}
+
+/// True when `count` minimum-sized frames fit inside `[BACKING_PACK_HEADER, end)`.
+priv fn pack_count_fits(end: u64, count: u64) -> bool {
+    if end < BACKING_PACK_HEADER { return false }
+    count <= (end - BACKING_PACK_HEADER) / BACKING_FRAME_PREFIX
+}
+
+/// Parse and range-check a backing pack's header and footer slices without
+/// reading or hashing the frame region.
+priv fn pack_meta_parts(hdr: [u8], ftr: [u8], backing_len: u64) -> Option<BackingPackMeta> {
+    let end = pack_frame_end(backing_len) ?? return .None
+    if hdr.len != BACKING_PACK_HEADER || ftr.len != BACKING_PACK_FOOTER { return .None }
+    let seal = blood_core.ContentDigest.load_le(hdr, 0u64) ?? return .None
+    let count = std.bytes.load_u64_le(hdr, BACKING_PACK_COUNT_AT)
+    if !pack_count_fits(end, count) { return .None }
+    let pack_digest = blood_core.ContentDigest.load_le(ftr, 0u64) ?? return .None
+    .Some(BackingPackMeta { seal, count, pack_digest, end })
+}
+
+/// Parse and range-check header/footer metadata from an in-memory backing pack.
+priv fn pack_meta(raw: [u8]) -> Option<BackingPackMeta> {
+    let end = pack_frame_end(raw.len) ?? return .None
+    pack_meta_parts(raw[0u64..BACKING_PACK_HEADER], raw[end..raw.len], raw.len)
+}
+
+/// True when `(payload_at, payload_len)` names a bounded frame payload inside
+/// `[BACKING_PACK_HEADER, end)` including its preceding `BACKING_FRAME_PREFIX`.
+priv fn pack_payload_in_bounds(end: u64, payload_at: u64, payload_len: u64) -> bool {
+    payload_at >= BACKING_PACK_FIRST_PAYLOAD &&
+        payload_at <= end &&
+        payload_len <= BACKING_MAX_PAYLOAD &&
+        payload_len <= end - payload_at
+}
+
+priv fn backing_index_len(count: u64) -> u64 {
+    BACKING_INDEX_HEADER + count * BACKING_INDEX_ENTRY + BACKING_INDEX_FOOTER
+}
+
+/// Verified sorted flat index over a pinned `$dir/backing` pack.
+/// Layout: 96-byte LE header `[magic, version, seal (32B), pack_digest (32B), backing_len, count]`,
+/// `count` strictly ascending `48`-byte entries `[id (32B), payload_at, payload_len]`,
+/// and a 32-byte `BACKING_INDEX_DOMAIN` BLAKE3 footer.
+pub struct BackingIndex {
+    priv backing_len: u64
+    priv count: u64
+    priv stamp: std.sys.Stat
+    priv raw: Vec<u8>
+}
+
+priv fn backing_bytes(f: Forest, count: u64, seal: blood_core.ContentDigest) -> Vec<u8> fails { DiskFault } {
+    let all = f.staged()
+    if count > all.len { fail DiskFault.Corrupt }
+    let staged = all[0..count]
+    let est = BACKING_PACK_MIN
+    for h in staged {
+        let bytes = f.bytes(h) ?? fail DiskFault.Corrupt
+        if bytes.len > BACKING_MAX_PAYLOAD || bytes.len + BACKING_FRAME_PREFIX > MAX_OBJECT - est { fail DiskFault.Limit }
+        est += bytes.len + BACKING_FRAME_PREFIX
+    }
+    let out = std.bytes.Bytes.with_capacity(est)
+    seal.append_le(mut out)
+    out.push_u64_le(count)
+    for h in staged {
+        let bytes = f.bytes(h) ?? fail DiskFault.Corrupt
+        out.push_u64_le(bytes.len)
+        out.push_bytes(bytes)
+    }
+    let digest = blood_core.digest(BACKING_DOMAIN, out.view_of())
+    digest.append_le(mut out)
+    out.into_vec()
+}
+
+priv fn backing_ranges(bytes: [u8]) -> Map<blood_core.ContentDigest, (u64, u64)> fails { DiskFault } {
+    let meta = pack_meta(bytes) ?? fail DiskFault.Corrupt
+    if meta.pack_digest != blood_core.digest(BACKING_DOMAIN, bytes[0..meta.end]) { fail DiskFault.Corrupt }
+    let index: Map<blood_core.ContentDigest, (u64, u64)> = Map.with_capacity(meta.count)
+    let seen = 0u64
+    let at = BACKING_PACK_HEADER
+    while at < meta.end {
+        if meta.end - at < BACKING_FRAME_PREFIX { fail DiskFault.Corrupt }
+        let n = std.bytes.load_u64_le(bytes, at)
+        at += BACKING_FRAME_PREFIX
+        if n > BACKING_MAX_PAYLOAD || n > meta.end - at { fail DiskFault.Corrupt }
+        // A writer stages each address once: a repeated or surplus frame is
+        // damage, never a second copy to overwrite the first with.
+        seen += 1
+        if seen > meta.count { fail DiskFault.Corrupt }
+        let h = blood_core.blob_id(bytes[at..at + n])
+        if index.contains(h) { fail DiskFault.Corrupt }
+        index.insert(h, (at, at + n))
+        at += n
+    }
+    if seen != meta.count || index.len() != meta.count { fail DiskFault.Corrupt }
+    index
+}
+
+priv fn encode_backing_index(
+    seal: blood_core.ContentDigest,
+    pack_digest: blood_core.ContentDigest,
+    backing_len: u64,
+    move entries: Vec<BackingEntry>,
+) -> Option<Vec<u8>> {
+    let end = pack_frame_end(backing_len) ?? return .None
+    let count = entries.len()
+    if !pack_count_fits(end, count) || count > BACKING_INDEX_MAX_COUNT { return .None }
+    entries.sort_unstable_by(|a: BackingEntry, b: BackingEntry| -> Ordering { digest_order(a.id, b.id) })
+    let out = std.bytes.Bytes.with_capacity(backing_index_len(count))
+    out.push_u64_le(BACKING_INDEX_MAGIC)
+    out.push_u64_le(BACKING_INDEX_VERSION)
+    seal.append_le(mut out)
+    pack_digest.append_le(mut out)
+    out.push_u64_le(backing_len)
+    out.push_u64_le(count)
+    for i in 0..count {
+        let e = entries[i]
+        if i > 0 && !(digest_order(entries[i - 1].id, e.id) is .Less) { return .None }
+        e.id.append_le(mut out)
+        out.push_u64_le(e.at)
+        out.push_u64_le(e.len)
+    }
+    blood_core.digest(BACKING_INDEX_DOMAIN, out.view_of()).append_le(mut out)
+    .Some(out.into_vec())
+}
+
+priv fn backing_index_from_ranges(raw: [u8], ranges: Map<blood_core.ContentDigest, (u64, u64)>) -> Option<Vec<u8>> {
+    let meta = pack_meta(raw) ?? return .None
+    if ranges.len() != meta.count || meta.count > BACKING_INDEX_MAX_COUNT { return .None }
+    let entries = Vec.with_capacity<BackingEntry>(meta.count)
+    for h in ranges.keys_view() {
+        let (lo, hi) = ranges.get_cloned(h) ?? return .None
+        if hi < lo { return .None }
+        entries.push(BackingEntry { id: h, at: lo, len: hi - lo })
+    }
+    encode_backing_index(meta.seal, meta.pack_digest, raw.len, move entries)
+}
+
+priv fn backing_index_from_staged(f: Forest, count: u64, seal: blood_core.ContentDigest, raw: [u8]) -> Option<Vec<u8>> {
+    let meta = pack_meta(raw) ?? return .None
+    if meta.seal != seal || meta.count != count || count > BACKING_INDEX_MAX_COUNT { return .None }
+    let staged = f.staged()
+    if count > staged.len { return .None }
+    let entries = Vec.with_capacity<BackingEntry>(count)
+    let pos = BACKING_PACK_HEADER
+    for h in staged[0..count] {
+        if meta.end - pos < BACKING_FRAME_PREFIX { return .None }
+        let n = std.bytes.load_u64_le(raw, pos)
+        let payload_at = pos + BACKING_FRAME_PREFIX
+        if !pack_payload_in_bounds(meta.end, payload_at, n) { return .None }
+        entries.push(BackingEntry { id: h, at: payload_at, len: n })
+        pos = payload_at + n
+    }
+    if pos != meta.end { return .None }
+    encode_backing_index(meta.seal, meta.pack_digest, raw.len, move entries)
+}
+
+priv fn backing_index_from_std(g: StdIndex, raw: [u8]) -> Option<Vec<u8>> {
+    let meta = pack_meta(raw) ?? return .None
+    if g.directory.key != meta.seal || g.directory.pack != meta.pack_digest || meta.count > BACKING_INDEX_MAX_COUNT { return .None }
+    let slots = g.directory.slots.view_of()
+    if slots.len == 0u64 || slots.len % STD_SLOT_BYTES != 0u64 { return .None }
+    let parts = g.directory.parts.view_of()
+    let entries = Vec.with_capacity<BackingEntry>(meta.count)
+    for slot in 0..slots.len / STD_SLOT_BYTES {
+        let at = slot * STD_SLOT_BYTES
+        let cell = std.bytes.load_u64_le(slots, at + STD_SLOT_CELL_OFFSET)
+        if cell == 0u64 { continue }
+        let .Some((part_i, start)) = std_slot_unpack(cell) else { return .None }
+        if part_i >= parts.len { return .None }
+        let part_at = parts[part_i].at
+        if part_at > meta.end || start > meta.end - part_at { return .None }
+        let frame_at = part_at + start
+        if frame_at < BACKING_PACK_HEADER || meta.end - frame_at < BACKING_FRAME_PREFIX { return .None }
+        let n = std.bytes.load_u64_le(raw, frame_at)
+        let payload_at = frame_at + BACKING_FRAME_PREFIX
+        if !pack_payload_in_bounds(meta.end, payload_at, n) { return .None }
+        let id = blood_core.ContentDigest.load_le(slots, at) ?? return .None
+        entries.push(BackingEntry { id, at: payload_at, len: n })
+    }
+    if entries.len() != meta.count { return .None }
+    encode_backing_index(meta.seal, meta.pack_digest, raw.len, move entries)
+}
+
+priv fn try_write_backing_index(dir: str, bytes: [u8]) needs { std.sys.Fs } {
+    // Derived sidecar: a read-only store or concurrent write failure simply skips caching.
+    std.sys.Fs.write_atomic(backing_index_path(dir), bytes) ?? ()
+}
+
+priv fn validate_backing_index_bytes(
+    bytes: [u8],
+    seal: blood_core.ContentDigest,
+    pack_digest: blood_core.ContentDigest,
+    backing_len: u64,
+    count: u64,
+) fails { DiskFault } {
+    let backing_end = pack_frame_end(backing_len) ?? fail DiskFault.Corrupt
+    if !pack_count_fits(backing_end, count) || count > BACKING_INDEX_MAX_COUNT { fail DiskFault.Corrupt }
+    let body_end = BACKING_INDEX_HEADER + count * BACKING_INDEX_ENTRY
+    if bytes.len != body_end + BACKING_INDEX_FOOTER { fail DiskFault.Corrupt }
+    if std.bytes.load_u64_le(bytes, 0u64) != BACKING_INDEX_MAGIC { fail DiskFault.Corrupt }
+    if std.bytes.load_u64_le(bytes, BACKING_INDEX_VERSION_AT) != BACKING_INDEX_VERSION { fail DiskFault.Corrupt }
+    if blood_core.ContentDigest.load_le(bytes, BACKING_INDEX_SEAL_AT) != .Some(seal) { fail DiskFault.Corrupt }
+    if blood_core.ContentDigest.load_le(bytes, BACKING_INDEX_DIGEST_AT) != .Some(pack_digest) { fail DiskFault.Corrupt }
+    if std.bytes.load_u64_le(bytes, BACKING_INDEX_LEN_AT) != backing_len { fail DiskFault.Corrupt }
+    if std.bytes.load_u64_le(bytes, BACKING_INDEX_COUNT_AT) != count { fail DiskFault.Corrupt }
+    if blood_core.ContentDigest.load_le(bytes, body_end) != .Some(blood_core.digest(BACKING_INDEX_DOMAIN, bytes[0..body_end])) {
+        fail DiskFault.Corrupt
+    }
+    // Entries are stored in digest order, not pack order. Collect each bounded frame
+    // span, sort by start offset, and verify an exact contiguous partition of
+    // `[BACKING_PACK_HEADER..backing_end)` with no gaps or overlaps (O(N log N)).
+    let spans = Vec.with_capacity<BackingSpan>(count)
+    let prev = blood_core.ContentDigest.zero()
+    for i in 0..count {
+        let off = BACKING_INDEX_HEADER + i * BACKING_INDEX_ENTRY
+        let id = blood_core.ContentDigest.load_le(bytes, off) ?? fail DiskFault.Corrupt
+        if i > 0 && !(digest_order(prev, id) is .Less) { fail DiskFault.Corrupt }
+        prev = id
+        let payload_at = std.bytes.load_u64_le(bytes, off + BACKING_INDEX_ENTRY_AT)
+        let payload_len = std.bytes.load_u64_le(bytes, off + BACKING_INDEX_ENTRY_LEN)
+        if !pack_payload_in_bounds(backing_end, payload_at, payload_len) { fail DiskFault.Corrupt }
+        spans.push(BackingSpan {
+            start: payload_at - BACKING_FRAME_PREFIX,
+            end: payload_at + payload_len,
+        })
+    }
+    spans.sort_unstable_by(|a: BackingSpan, b: BackingSpan| -> Ordering { a.start.cmp(b.start) })
+    let cursor = BACKING_PACK_HEADER
+    for span in spans.view_of() {
+        if span.start != cursor { fail DiskFault.Corrupt }
+        cursor = span.end
+    }
+    if cursor != backing_end { fail DiskFault.Corrupt }
+}
+
+priv fn decode_backing_index(
+    move raw: Vec<u8>,
+    seal: blood_core.ContentDigest,
+    pack_digest: blood_core.ContentDigest,
+    backing_len: u64,
+    count: u64,
+    stamp: std.sys.Stat,
+) -> BackingIndex fails { DiskFault } {
+    validate_backing_index_bytes(raw.view_of(), seal, pack_digest, backing_len, count)?
+    BackingIndex { backing_len, count, stamp, raw: move raw }
+}
+
+pub fn BackingIndex.lookup(idx: BackingIndex, h: blood_core.ContentDigest) -> Option<(u64, u64)> {
+    let bytes = idx.raw.view_of()
+    let low = 0u64
+    let high = idx.count
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        let off = BACKING_INDEX_HEADER + mid * BACKING_INDEX_ENTRY
+        let a = std.bytes.load_u64_le(bytes, off)
+        let ord = if a != h.a {
+            a.cmp(h.a)
+        } else {
+            let b = std.bytes.load_u64_le(bytes, off + 8u64)
+            if b != h.b {
+                b.cmp(h.b)
+            } else {
+                let c = std.bytes.load_u64_le(bytes, off + 16u64)
+                if c != h.c {
+                    c.cmp(h.c)
+                } else {
+                    std.bytes.load_u64_le(bytes, off + 24u64).cmp(h.d)
+                }
+            }
+        }
+        match ord {
+            .Less => low = mid + 1u64
+            .Greater => high = mid
+            .Equal => return .Some((
+                std.bytes.load_u64_le(bytes, off + BACKING_INDEX_ENTRY_AT),
+                std.bytes.load_u64_le(bytes, off + BACKING_INDEX_ENTRY_LEN),
+            ))
+        }
+    }
+    .None
+}
+
+priv fn close_backing_fd(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(h) => std.sys.close_quiet(move h)
+        .None => ()
+    }
+}
+
+priv fn lstat_if_present(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.sys.Stat>.None
+        err => fail err
+    }
+}
+
+priv fn open_regular_if_present(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        Option<std.os.Fd>.Some(open_regular_read(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.os.Fd>.None
+        err => fail err
+    }
+}
+
+/// Open `path` as a regular file without following symlinks or blocking on FIFOs,
+/// verifying that `lstat` and `stat_fd` agree on the opened inode. Retries once
+/// on stamp drift so a lock-free reader racing a one-time legacy detach rename
+/// observes the detached private inode instead of a spurious `DiskFault.Corrupt`.
+priv fn open_backing_if_present(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    for _attempt in 0..2 {
+        let .Some(st) = lstat_if_present(path)? else { return .None }
+        if !(st.kind is .File) { fail DiskFault.Corrupt }
+        let .Some(fd) = open_regular_if_present(path)? else { return .None }
+        let fd_st = {
+            errdefer std.sys.close_quiet(move fd)
+            std.sys.Fs.stat_fd(fd)?
+        }
+        if same_stat_stamp(st, fd_st) {
+            return .Some((move fd, fd_st))
+        }
+        std.sys.close_quiet(move fd)
+    }
+    fail DiskFault.Corrupt
+}
+
+priv fn read_backing_meta(fd: std.os.Fd, backing_len: u64) -> BackingPackMeta needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let end = pack_frame_end(backing_len) ?? fail DiskFault.Corrupt
+    let hdr = read_range(fd, 0u64, BACKING_PACK_HEADER)?
+    let ftr = read_range(fd, end, BACKING_PACK_FOOTER)?
+    pack_meta_parts(hdr.view_of(), ftr.view_of(), backing_len) ?? fail DiskFault.Corrupt
+}
+
+/// Read and verify `$dir/backing.idx` against the pinned pack's header/footer metadata.
+/// Non-regular entries (symlinks, dangling symlinks, FIFOs, directories) fail `DiskFault.Corrupt`
+/// via `open_regular_read` without following or blocking; an absent, swapped, truncated, stale,
+/// or digest-mismatched regular file returns `.None` so the caller falls back to the full scan.
+priv fn try_load_backing_index(
+    dir: str,
+    meta: BackingPackMeta,
+    backing_len: u64,
+    stamp: std.sys.Stat,
+) -> Option<BackingIndex> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if meta.count > BACKING_INDEX_MAX_COUNT { return .None }
+    let expected_len = backing_index_len(meta.count)
+    let idx_path = backing_index_path(dir)
+    let .Some(st) = lstat_if_present(idx_path)? else { return .None }
+    if !(st.kind is .File) { fail DiskFault.Corrupt }
+    let .Some(fd) = open_regular_if_present(idx_path)? else { return .None }
+    defer std.sys.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !same_stat_stamp(st, before) || before.len != expected_len { return .None }
+    let raw: Vec<u8> = try {
+        read_range(fd, 0u64, before.len)?
+    } catch {
+        DiskFault.Corrupt => return .None
+        err => fail err
+    }
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { return .None }
+    try {
+        .Some(decode_backing_index(move raw, meta.seal, meta.pack_digest, backing_len, meta.count, stamp)?)
+    } catch {
+        DiskFault.Corrupt => .None
+        err => fail err
+    }
+}
+
+priv fn read_backing_frame(fd: std.os.Fd, payload_at: u64, payload_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if payload_at < BACKING_PACK_FIRST_PAYLOAD || payload_len > BACKING_MAX_PAYLOAD { fail DiskFault.Corrupt }
+    let frame = read_range(fd, payload_at - BACKING_FRAME_PREFIX, BACKING_FRAME_PREFIX + payload_len)?
+    let view = frame.view_of()
+    if std.bytes.load_u64_le(view, 0u64) != payload_len { fail DiskFault.Corrupt }
+    view[BACKING_FRAME_PREFIX..BACKING_FRAME_PREFIX + payload_len].to_vec()
+}
+
+priv fn Session.evict_backing_admitted(mut s: Session) {
+    s.store.pages.promoted.clear()
+    if s.store.pages.backing_admitted.len() == 0 { return }
+    let evicted = std.mem.replace(mut s.store.pages.backing_admitted, Set.new())
+    for h in evicted.items_view() {
+        let _ = s.store.pages.objects.remove(h)
+    }
+}
+
+priv fn clear_backing_mount(mut s: Session) {
+    s.evict_backing_admitted()
+    s.store.pages.std_prefix = .None
+    s.store.pages.std_raw = .Lazy
+    s.store.pages.attach([], [])
+    s.verified_backing_at = .None
+}
+
+/// Drop cached backing metadata, promoted-page marks, and any live backing mount
+/// or backing-admitted pages. Callers re-enabling the sidecar index also clear
+/// `backing_index_disabled`.
+priv fn reset_backing_state(mut s: Session) {
+    s.backing_index = .None
+    s.std_backing_index = .None
+    s.clear_backing_genesis_table()
+    s.store.pages.promoted.clear()
+    if s.store.pages.mounted() || s.store.pages.backing_admitted.len() != 0 {
+        clear_backing_mount(mut s)
+    }
+}
+
+/// Read and fully verify an already-open `$dir/backing` descriptor bounded by
+/// `MAX_OBJECT`, closing it on every path. When `expected` is supplied the read
+/// must stay on that exact inode stamp; otherwise the descriptor's own stamp is
+/// captured before reading.
+priv fn read_backing_pack_fd(move fd: std.os.Fd, expected: Option<std.sys.Stat>) -> (Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let bytes = {
+        defer std.sys.close_quiet(move fd)
+        let before = match expected {
+            .Some(st) => st
+            .None => std.sys.Fs.stat_fd(fd)?
+        }
+        if before.len > MAX_OBJECT { fail DiskFault.Corrupt }
+        let raw = read_range(fd, 0u64, before.len)?
+        if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
+        move raw
+    }
+    let index = backing_ranges(bytes.view_of())?
+    (move bytes, move index)
+}
+
+/// Read and authenticate `$dir/backing.seal` as a bounded regular file without following
+/// symlinks or blocking on special files. Returns `.None` when absent.
+priv fn read_backing_seal_file(
+    dir: str,
+) -> Option<BackingSeal> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((fd, st)) = open_backing_if_present(backing_seal_path(dir))? else { return .None }
+    defer std.sys.close_quiet(move fd)
+    if st.len > BACKING_SEAL_MAX_BYTES { fail DiskFault.Corrupt }
+    let raw = read_range(fd, 0u64, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+    .Some(decode_backing_seal(raw.view_of())?)
+}
+
+/// Probe `$dir` for its single backing pin: either a private `$dir/backing` pack or a
+/// digest-only `$dir/backing.seal`. Having both entries present fails `DiskFault.Corrupt`.
+priv fn open_backing_pin(
+    dir: str,
+) -> BackingPin needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if open_backing_if_present("$dir/backing")? is .Some((fd, st)) {
+        let has_seal = {
+            errdefer std.sys.close_quiet(move fd)
+            lstat_if_present(backing_seal_path(dir))? is .Some(_)
+        }
+        if has_seal {
+            std.sys.close_quiet(move fd)
+            fail DiskFault.Corrupt
+        }
+        return .Local(move fd, st)
+    }
+    match read_backing_seal_file(dir)? {
+        .Some(rec) => .Sealed(rec)
+        .None => .Absent
+    }
+}
+
+/// Open `$root/backing.pack` for a verified `BackingSeal` using only the caller-supplied
+/// `std_backing_dir`. Missing/empty directories, absent packs, and packs sealed for a different
+/// `seal` fail `DiskFault.Unavailable`; matching-seal digest, size, or count mismatches and
+/// non-regular entries fail `DiskFault.Corrupt`.
+priv fn open_sealed_backing_pack(
+    rec: BackingSeal,
+    std_backing_dir: Option<str>,
+) -> (std.os.Fd, std.sys.Stat, BackingPackMeta)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
+    if root == "" { fail DiskFault.Unavailable }
+    let .Some((fd, st)) = open_backing_if_present(backing_pack_path(root))? else {
+        fail DiskFault.Unavailable
+    }
+    errdefer std.sys.close_quiet(move fd)
+    let meta = read_backing_meta(fd, st.len)?
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { fail DiskFault.Corrupt }
+    if meta.seal != rec.seal { fail DiskFault.Unavailable }
+    if meta.pack_digest != rec.pack_digest || st.len != rec.len || meta.count != rec.count {
+        fail DiskFault.Corrupt
+    }
+    (move fd, st, meta)
+}
+
+/// Read and validate `$root/genesis.k2` against `rec`, `st`, and `meta`. An absent `genesis.k2`
+/// fails `DiskFault.Unavailable`; any envelope, stamp, or slot-table mismatch fails `Corrupt`.
+priv fn read_sealed_genesis_index(
+    root: str,
+    rec: BackingSeal,
+    st: std.sys.Stat,
+    meta: BackingPackMeta,
+) -> StdIndex needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (_, meta_bytes) = try {
+        read_bounded("$root/genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail DiskFault.Unavailable
+        _ => ?
+    }
+    let d = decode_std_directory(meta_bytes.view_of(), rec.seal, rec.writer)?
+    check_std_stamp(d, st)?
+    check_std_meta(d, meta, rec.seal)?
+    StdIndex { directory: move d, path: backing_pack_path(root), stamp: st }
+}
+
+priv fn std_backing_index_matches(
+    g: StdIndex,
+    rec: BackingSeal,
+    pack_path: str,
+    st: std.sys.Stat,
+) -> bool {
+    g.path == pack_path
+        && g.directory.key == rec.seal
+        && g.directory.pack == rec.pack_digest
+        && g.directory.writer == rec.writer
+        && same_stat_stamp(g.stamp, st)
+}
+
+/// Check whether `$dir`'s backing pin is usable with `std_backing_dir` without reading pack
+/// frames. Absent and private `$dir/backing` pins are `.Ready`; a valid `$dir/backing.seal`
+/// is `.Ready` when `backing.pack` matches its header/footer and a regular `genesis.k2` sits
+/// beside it, and `.Unavailable` when the toolchain directory, pack, or `genesis.k2` is
+/// missing or sealed for another key. Corrupt, non-regular, or dual pins and matching-seal
+/// damage fail `DiskFault.Corrupt`.
+priv fn probe_backing_dir(
+    dir: str,
+    std_backing_dir: Option<str>,
+) -> BackingStatus needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .Ready
+        .Local(fd, _) => {
+            std.sys.close_quiet(move fd)
+            .Ready
+        }
+        .Sealed(rec) => sealed_backing_status(rec, std_backing_dir)?
+    }
+}
+
+/// Probe a decoded `backing.seal` record against `std_backing_dir`. Returns `.Ready` only when
+/// a matching `backing.pack` and a regular `genesis.k2` are both present, `.Unavailable` when
+/// the directory, pack, or `genesis.k2` is missing or sealed for another key, and fails
+/// `DiskFault.Corrupt` on matching-seal metadata damage or a non-regular `genesis.k2`.
+priv fn sealed_backing_status(
+    rec: BackingSeal,
+    std_backing_dir: Option<str>,
+) -> BackingStatus needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(root) = std_backing_dir else { return .Unavailable }
+    if root == "" { return .Unavailable }
+    let opened: Option<std.os.Fd> = try {
+        let (fd, _, _) = open_sealed_backing_pack(rec, .Some(root.clone()))?
+        .Some(move fd)
+    } catch {
+        DiskFault.Unavailable => .None
+        _ => ?
+    }
+    let .Some(fd) = move opened else { return .Unavailable }
+    std.sys.close_quiet(move fd)
+    match lstat_if_present("$root/genesis.k2")? {
+        .None => .Unavailable
+        .Some(gst) => if gst.kind is .File { .Ready } else { fail DiskFault.Corrupt }
+    }
+}
+
+/// Probe `$dir`'s backing pin against `backing` without opening a [[Session]].
+/// Returns `.Ready` for absent, private, or matching sealed pins, `.Unavailable` when a
+/// valid `backing.seal` cannot be resolved from `backing`, and fails `DiskFault.Corrupt` on
+/// damaged, non-regular, or co-existing pins or matching-seal metadata mismatches.
+pub fn probe_backing(
+    dir: str,
+    backing: StdBacking,
+) -> BackingStatus needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if dir == "" { return .Ready }
+    probe_backing_dir(dir, backing.dir)?
+}
+
+/// Probe this session's backing pin against its caller-supplied `std_backing_dir`.
+/// Generation-0 and detached sessions are always `.Ready`. Checks `HEAD`'s incarnation on
+/// `.Unavailable` and `DiskFault.Corrupt` so a concurrent reset yields `DiskFault.Superseded`
+/// without opening `HEAD` on the `.Ready` fast path.
+pub fn Session.backing_status(
+    s: Session,
+) -> BackingStatus needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.anchor.fence.generation.value == 0 || s.dir == "" { return .Ready }
+    let status: Option<BackingStatus> = try {
+        .Some(probe_backing_dir(s.dir, s.std_backing_dir)?)
+    } catch {
+        DiskFault.Corrupt => .None
+        _ => ?
+    }
+    let .Some(found) = status else {
+        corrupt_or_superseded(s.dir, s.anchor.format)?
+        fail DiskFault.Corrupt
+    }
+    if found is .Unavailable {
+        require_incarnation(s.dir, s.anchor.format)?
+    }
+    found
+}
+
+/// Read and fully verify the workspace's backing pack (either private `$dir/backing` or the
+/// caller-supplied toolchain `backing.pack` plus `genesis.k2` named by `$dir/backing.seal`)
+/// without mutating session state.
+priv fn read_backing_pack(
+    dir: str,
+    std_backing_dir: Option<str> = .None,
+) -> Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)>
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match open_backing_pin(dir)? {
+        .Absent => .None
+        .Local(fd, before) => .Some(read_backing_pack_fd(move fd, .Some(before))?)
+        .Sealed(rec) => {
+            let .Some(root) = std_backing_dir else { fail DiskFault.Unavailable }
+            if root == "" { fail DiskFault.Unavailable }
+            let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()))?
+            let (bytes, index) = read_backing_pack_fd(move fd, .Some(st))?
+            let verified = pack_meta(bytes.view_of()) ?? fail DiskFault.Corrupt
+            if verified.seal != rec.seal || verified.pack_digest != rec.pack_digest
+                || bytes.len() != rec.len || verified.count != rec.count
+            {
+                fail DiskFault.Corrupt
+            }
+            let g = read_sealed_genesis_index(root, rec, st, meta)?
+            std_index_verify(g, bytes.view_of())?
+            .Some((move bytes, move index))
+        }
+    }
+}
+
+/// Outcome of an indexed lookup probe against `$dir/backing`.
+@derive(Copy)
+priv enum BackingProbe { Missing, Admitted, Fallback }
+
+priv fn backing_bounded_lookup(idx: BackingIndex, h: blood_core.ContentDigest) -> Option<(u64, u64)> {
+    let (at, len) = idx.lookup(h) ?? return .None
+    let end = pack_frame_end(idx.backing_len) ?? return .None
+    if pack_payload_in_bounds(end, at, len) { .Some((at, len)) } else { .None }
+}
+
+priv fn ensure_backing_fd(dir: str, mut bfd: Option<std.os.Fd>) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    match bfd {
+        .None => {
+            let .Some((fd, st)) = open_backing_if_present("$dir/backing")? else { return .None }
+            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.Some(move fd))
+            close_backing_fd(move prev)
+            .Some(st)
+        }
+        .Some(raw_fd) => .Some(std.sys.Fs.stat_fd(raw_fd)?)
+    }
+}
+
+priv fn admit_from_backing_index(bfd: Option<std.os.Fd>, idx: BackingIndex, h: blood_core.ContentDigest, mut dst: Forest) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((payload_at, payload_len)) = backing_bounded_lookup(idx, h) else { return false }
+    let .Some(raw_fd) = bfd else { return false }
+    let payload: Vec<u8> = try {
+        read_backing_frame(raw_fd, payload_at, payload_len)?
+    } catch {
+        // Frame length/range mismatch (stale or forged index): retry via verified full scan.
+        DiskFault.Corrupt => return false
+        err => fail err
+    }
+    // Digest mismatch (e.g., swapped `(at, len)` locators in `backing.idx`):
+    // `Forest.admit` leaves `objects` untouched on mismatch; retry via verified full scan.
+    (try dst.admit(h, move payload)).is_ok()
+}
+
+/// Try to admit `h` from `$dir/backing` via a bounded `backing.idx` lookup into `dst`,
+/// caching any newly loaded index in `local`. Callers must skip this helper when
+/// `backing_index_disabled` is set.
+priv fn probe_backing_indexed_into(dir: str, mut local: Option<BackingIndex>, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest, mut dst: Forest) -> BackingProbe needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(st) = ensure_backing_fd(dir, mut bfd)? else { return .Missing }
+    if local is .Some(idx) {
+        if !same_stat_stamp(st, idx.stamp) { return .Fallback }
+        return if admit_from_backing_index(bfd, idx, h, mut dst)? { .Admitted } else { .Fallback }
+    }
+    let meta = match bfd {
+        .Some(raw_fd) => read_backing_meta(raw_fd, st.len)?
+        .None => fail DiskFault.Corrupt
+    }
+    let .Some(loaded) = try_load_backing_index(dir, meta, st.len, st)? else { return .Fallback }
+    local = .Some(move loaded)
+    if local is .Some(idx) && admit_from_backing_index(bfd, idx, h, mut dst)? { .Admitted } else { .Fallback }
+}
+
+/// Only an accepted revision past genesis owns `$dir/backing`: every pin is
+/// made by the first publish, which advances the generation. At generation zero
+/// a pack on disk is a crashed first publish's leftover that the next `install`
+/// or `swap_checkpoint` discards, so mounting it would let a local page
+/// deduplicate against bytes about to be deleted. It is never read.
+///
+/// Fallback full verified scan for lazy demand admission: mounts `$dir/backing`
+/// via [[read_backing_pack_fd]] on the already-open `bfd` when supplied, so the
+/// fallback stays bound to the caller's verified inode instead of reopening
+/// `$dir/backing` by pathname, or via [[read_backing_pack]] when not yet open.
+/// Persists a derived `$dir/backing.idx` atomically on a best-effort basis
+/// after verification.
+priv fn Session.fallback_backing_full(mut s: Session, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    s.backing_index = .None
+    s.backing_index_disabled = true
+    if s.anchor.fence.generation.value == 0 || s.store.pages.mounted() {
+        let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
+        close_backing_fd(move pinned)
+        return
+    }
+    let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
+    let (bytes, index) = match pinned {
+        .Some(fd) => read_backing_pack_fd(move fd, .None)?
+        .None => match open_backing_pin(s.dir)? {
+            .Absent => return
+            .Local(fd, before) => read_backing_pack_fd(move fd, .Some(before))?
+            .Sealed(_) => fail DiskFault.Corrupt
+        }
+    }
+    require_incarnation(s.dir, s.anchor.format)?
+    if backing_index_from_ranges(bytes.view_of(), index) is .Some(idx_bytes) {
+        try_write_backing_index(s.dir, idx_bytes.view_of())
+    }
+    s.store.pages.attach(move bytes, move index)
+    s.backing_index = .None
+}
+
+priv fn load_local_backing_page(
+    mut s: Session,
+    mut bfd: Option<std.os.Fd>,
+    h: blood_core.ContentDigest,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.backing_index_disabled {
+        s.fallback_backing_full(mut bfd)?
+        return
+    }
+    let was_resident = s.store.pages.has(h)
+    match probe_backing_indexed_into(s.dir, mut s.backing_index, mut bfd, h, mut s.store.pages)? {
+        .Missing => return
+        .Admitted => {
+            if !was_resident { let _ = s.store.pages.backing_admitted.insert(h) }
+        }
+        .Fallback => s.fallback_backing_full(mut bfd)?
+    }
+}
+
+priv fn load_sealed_backing_page(
+    mut s: Session,
+    rec: BackingSeal,
+    mut bfd: Option<std.os.Fd>,
+    h: blood_core.ContentDigest,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    s.backing_index = .None
+    let .Some(root) = s.std_backing_dir else {
+        s.std_backing_index = .None
+        fail DiskFault.Unavailable
+    }
+    if root == "" {
+        s.std_backing_index = .None
+        fail DiskFault.Unavailable
+    }
+    let (fd, st, meta) = open_sealed_backing_pack(rec, .Some(root.clone()))?
+    let pack_path = backing_pack_path(root)
+    let keep = match s.std_backing_index {
+        .Some(g) => std_backing_index_matches(g, rec, pack_path, st)
+        .None => false
+    }
+    if !keep {
+        s.std_backing_index = .None
+        let loaded = {
+            errdefer std.sys.close_quiet(move fd)
+            read_sealed_genesis_index(root, rec, st, meta)?
+        }
+        s.std_backing_index = .Some(move loaded)
+    }
+    let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, .Some(move fd))
+    close_backing_fd(move prev)
+    if s.std_backing_index is .Some(g) {
+        let _ = load_std_index_page(g, mut s.store.pages, mut bfd, h)?
+    }
+}
+
+/// Admit a single demanded object `h` from the workspace's backing pin, reusing the
+/// caller-scoped descriptor `bfd`. For a private `$dir/backing`, probes the derived sorted
+/// `$dir/backing.idx` and falls back to a full verified scan (rewriting `backing.idx`
+/// best-effort) when the index is absent, stale, corrupt, or misses `h`. For a digest-only
+/// `$dir/backing.seal`, reads from the caller-supplied `std_backing_dir` via `genesis.k2`
+/// slots without writing `backing.idx`, failing `DiskFault.Unavailable` when the toolchain
+/// pack is missing or sealed for another `seal` and `DiskFault.Corrupt` on matching-seal
+/// damage. Both paths verify frame length and `blob_id` via `Forest.admit`. At
+/// `generation == 0`, reads `h` from a mounted lazy `std_prefix` instead.
+pub fn Session.load_backing_page(
+    mut s: Session, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.anchor.fence.generation.value == 0 {
+        if has_lazy_std_prefix(s.store.pages) {
+            let _ = load_std_prefix_page(mut s.store.pages, mut bfd, h)?
+        }
+        return
+    }
+    if s.store.pages.mounted() { return }
+    if bfd is .Some(_) {
+        if s.std_backing_index is .Some(g) {
+            let _ = load_std_index_page(g, mut s.store.pages, mut bfd, h)?
+            return
+        }
+        load_local_backing_page(mut s, mut bfd, h)?
+        return
+    }
+    match open_backing_pin(s.dir)? {
+        .Absent => { s.std_backing_index = .None }
+        .Local(fd, _) => {
+            s.std_backing_index = .None
+            let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, .Some(move fd))
+            close_backing_fd(move prev)
+            load_local_backing_page(mut s, mut bfd, h)?
+        }
+        .Sealed(rec) => load_sealed_backing_page(mut s, rec, mut bfd, h)?
+    }
+}

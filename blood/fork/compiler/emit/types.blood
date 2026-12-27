@@ -1,0 +1,490 @@
+/// Core emission types, binary identity, and pure BIR/ABI decode helpers for `blood.emit`.
+namespace blood.emit;
+
+/// Which compiler turns an LLVM module into a cached object.
+@derive(Eq, bind.Pack, Copy)
+pub enum CcBackend { Clang, LibLlvm }
+
+/// Whether a probed compiler's default configuration files were fully verified for caching.
+@derive(Eq, bind.Pack, Copy)
+pub enum CcTrust { Verified, Unverified }
+
+/// The compiler identity folded into every object key.
+@derive(Eq, bind.Pack)
+pub struct CcIdentity {
+    version: str
+    target: str
+    flags: Vec<str>
+    backend: CcBackend = CcBackend.Clang
+    /// Whether the compiler's default configuration files were verified for caching.
+    pub trust: CcTrust = CcTrust.Verified
+}
+
+/// How a build may use the host `.o` cache (`EmitConfig.host_cache`): `ReadOnly` reads and
+/// direct-links verified hits in place without publishing misses, touching `mtime`, or creating
+/// directories inside it.
+@derive(Eq, Copy)
+pub enum HostCacheAccess { ReadWrite, ReadOnly }
+
+/// Configuration for emitting, compiling, and linking one `ClosedBundle`.
+pub struct EmitConfig {
+    purpose: blood.drive_core.EmitPurpose
+    emitter: compiler.UnitEmitterId
+    cc: CcIdentity
+    cc_path: str
+    /// Where `compile_objects` may reuse and direct-publish compiled `.o` files in place; `None`
+    /// keeps every unit in `objs_dir`. Callers sharing a pruned cache must hold the shared `objs/`
+    /// reader lease across emit, link, and `dsymutil`. Only the CLI resolves this from
+    /// `BLOOD_OBJ_CACHE` / `HOME`, so a test's `EmitConfig` never reads the machine's cache.
+    host_cache: Option<str> = Option<str>.None
+    host_cache_access: HostCacheAccess = HostCacheAccess.ReadWrite
+    /// `blood profile`: also ask clang for its optimization records, one `<obj>.opt.yaml` per unit.
+    remarks: bool = false
+}
+
+/// One emitted LLVM IR unit ready for object compilation or inspection.
+@derive(bind.Pack)
+pub struct EmittedUnit {
+    name: str
+    ir: str
+    key: compiler.DefHash
+    bytes_hex: str
+    shared: Vec<compiler.UnitSharedSym>
+    rendered_in_process: bool = true
+}
+
+/// Complete per-unit emission result for one `ClosedBundle`.
+pub struct EmitPlan {
+    target: str
+    units: Vec<EmittedUnit>
+    hits: u64
+    renders: u64
+}
+
+/// The file operation that failed during emission or native compilation.
+@derive(Copy)
+pub enum IoOp { Mkdir, Open, Read, Write, Close, Replace, Rename, Remove, Verify }
+
+/// Structured failure from emission or object compilation; never matched on message text.
+pub enum EmitFault {
+    InvalidTarget { target: str }
+    Unsupported { item: str, gap: blood.Unsupported }
+    Malformed { item: str, at: u64 }
+    BodyGap { item: str, reason: str }
+    DuplicateUnit { name: str }
+    SharedSymbolConflict { unit: str, reason: str }
+    ReuseConflict { unit: str, held_len: u64, offered_len: u64 }
+    StoreIo { path: str, code: i32 }
+    StoreCorrupt { what: str, at: u64 }
+    CcSpawn { at: str, path: str, target: Option<blood.drive_core.Target> = .None, host_arch: Option<compiler.TargetArch> = .None }
+    CcFailed { at: str, exit: u32, stderr: str }
+    /// `path` is what the failed call named (`from -> to` for a rename).
+    Io { op: IoOp, code: i32, path: str }
+}
+
+@derive(Copy)
+priv enum ArenaUse { Absent, Used }
+priv struct EmitFlags {
+    priv arena: ArenaUse
+    priv process: blood.link.ProcessUse
+    priv arena_pre_adopt: bool = false
+    priv step_cone: Set<blood.link.UnitId>
+    /// `step_cone` plus visited `UncountedBody` units that can reach a counted unit; used to clear
+    /// pure and `willreturn` effect summaries without step-counting runtime bodies.
+    priv step_impure: Set<blood.link.UnitId>
+    priv arena_cone: Set<blood.link.UnitId>
+    priv frame_cone: Set<blood.link.UnitId>
+    /// Closed-bundle units that may reach a tracked Blood heap allocation (including indirect calls
+    /// and callees outside `prog.units`).
+    priv alloc_cone: Set<blood.link.UnitId> = Set.new()
+    /// Units declaring `max_heap_allocs`. Only these may set `elide_heap_deadline = true`, so
+    /// unbudgeted callers default to `false` and suffer zero cache churn when a callee flips.
+    priv heap_budget_units: Set<blood.link.UnitId> = Set.new()
+    /// Units only reachable through false target-OS branches (`std.os.target()` / `target_os()` /
+    /// `linux()` or excluded `@target` bodies) on the build's target: kept in `EmitFrozenTable`
+    /// for caller ABI verification before `prune_target_blocks`, but omitted from shards, leaves,
+    /// and native/LLVM lowering.
+    priv target_dead_units: Set<blood.link.UnitId> = Set.new()
+    /// Whether any live unit in `prog.units` (excluding `target_dead_units`) contains a
+    /// target-live `BirOp.CCall` binding Objective-C (recorded by `emit_scan_flags` and
+    /// `emit_scan_merge` so planning reuses it without rescanning or re-decoding units).
+    priv unit_binds_objc: bool = false
+}
+
+/// Target-pruned reachability facts for one scanned unit on the build's target OS.
+@derive(bind.Pack)
+priv struct TargetReachScan {
+    /// When `Some`, the exact `UnitId` callees (`Call`, `MakeFn`, `MakeStackFn`, `CCall` callbacks)
+    /// remaining in live blocks after `compiler.target_live_blocks`; `None` when no target-dead
+    /// call or C symbol reference was cut (all `UnitEdges` callees and `make_fn_targets` stay live).
+    priv pruned_callees: Option<Vec<blood.link.UnitId>> = Option.None
+    /// Whether target-block folding cut at least one callee or `CCall` symbol reference.
+    priv pruned_any: bool = false
+    /// Unique C symbol names referenced by `BirOp.CCall` (`Plain` or `Address`) in live blocks.
+    priv c_syms: Vec<str> = []
+    /// The unit's own `@export` / `@c_fn` C symbol name, if any.
+    priv export_name: Option<str> = Option.None
+    /// Whether any target-live `BirOp.CCall` (allowed by `sig.target_mask`) binds Objective-C.
+    priv binds_objc: bool = false
+}
+
+/// Whether a zero-allocation arena frame must enter with its block already adopted.
+priv fn emit_arena_pre_adopt(f: compiler.BirFunction) -> bool {
+    if !f.uses_arena { return false }
+    match f.budget {
+        Option.Some(b) => b.max_heap_allocs is Option.Some(0),
+        Option.None => false,
+    }
+}
+
+@derive(bind.Pack)
+priv struct ResolvedCallee {
+    priv abi: blood.link.CalleeAbi
+    priv failure: Option<blood.link.FailureSet>
+    priv switch_arm_inline: bool = false
+}
+
+priv struct RtContext {
+    priv table: Vec<compiler.UnitRtDecl>
+    priv bindings: Vec<blood.link.UnitRtBinding>
+    priv callees: Vec<blood.link.CalleeAbi>
+    priv failures: Vec<blood.link.CalleeFailure>
+}
+
+/// Certified identity of the executing compiler binary, resolved once at CLI entry. `query` is
+/// the embedded record's K2 `query` closure digest (`StageCodeHashes.query`); a binary that embeds
+/// no current record answers `image` there, as its `stages` are `StageIds.whole_image`.
+pub struct BinaryIdentity {
+    image: blood.Hash
+    stages: blood.drive_core.StageIds
+    emitter: compiler.UnitEmitterId
+    query: blood.Hash
+}
+
+pub fn BinaryIdentity.from_bytes(move bytes: Vec<u8>, tool_flags: str) -> BinaryIdentity fails { EmitFault } {
+    let stable = stabilize_identity_image(move bytes)
+    binary_identity_from_raw(stable.view_of(), tool_flags, Option<StageCodeHashes>.None)?
+}
+
+/// `from_bytes` of the running compiler's own image: its stage ids come from the record it links,
+/// read through `@__b2_stage_ids_ptr()` in O(1); only a binary that links none scans `bytes`.
+pub fn BinaryIdentity.from_self_bytes(move bytes: Vec<u8>, tool_flags: str) -> BinaryIdentity fails { EmitFault } {
+    if embedded_stage_code_hashes() is Option.Some(sc) {
+        let stable = stabilize_identity_image(move bytes)
+        return binary_identity_from_raw(stable.view_of(), tool_flags, Option.Some(sc))?
+    }
+    BinaryIdentity.from_bytes(move bytes, tool_flags)?
+}
+
+/// The running compiler's `BinaryIdentity` read in O(1) from its embedded stage-id record, or
+/// `.None` when the binary links none (a `--dev` build, a test, or a mismatched seed record) or
+/// the record is rejected as invalid (for example, a zero stage hash). Never reads the executable
+/// file or writes to the `v1/bin-id` cache.
+pub fn BinaryIdentity.embedded() -> Option<BinaryIdentity> {
+    let .Some(sc) = embedded_stage_code_hashes() else { return .None }
+    (try binary_identity_from_stage_hashes(sc, "")).ok()
+}
+
+pub fn BinaryIdentity.from_hash(image: blood.Hash, tool_flags: str) -> BinaryIdentity fails { EmitFault } {
+    whole_image_identity(image, image, tool_flags, "stage hash is zero")?
+}
+
+/// `bytes` as the code they carry rather than the link that produced them: `binfmt` zeroes
+/// every `LC_UUID` payload and the ad-hoc `LC_CODE_SIGNATURE` blob Apple's `ld` writes fresh on
+/// every link, so two byte-identical `__TEXT`/`__DATA` images hash the same and a macOS stage shard
+/// stays warm. A non-Mach-O image (Linux ELF) and any image this cannot parse keep every byte they
+/// read: a wrong identity costs a cache miss, never a wrong answer.
+priv fn stabilize_identity_image(move bytes: Vec<u8>) -> Vec<u8> {
+    match binfmt.parse_macho64(bytes.view_of()) {
+        Option.Some(file) => binfmt.stabilize_image(bytes, file),
+        Option.None => bytes,
+    }
+}
+
+priv fn emit_bytes_hex(ir: str) -> str {
+    {
+        let d = std.hash.blake3_derive_key("b2.unit.bytes.v2", ir)
+        compiler.hash_hex(blood.Hash.def(blood.hash_from_bytes(d)), 64)
+    }
+}
+
+priv fn emit_nominal_id(nom: blood.link.NominalLayout) -> blood.link.LayoutId {
+    match nom { blood.link.NominalLayout.Struct { id } => id, blood.link.NominalLayout.Enum { id } => id }
+}
+
+priv fn emit_unit_file_name(id: blood.link.UnitId) -> str {
+    match id {
+        blood.link.UnitId.Symbol { sym } => compiler.symbol_fn_file_name(sym)
+        blood.link.UnitId.Content { hash } => "fn_${compiler.hash_hex(blood.Hash.def(hash), 64)}"
+    }
+}
+
+priv fn emit_const_file_name(id: blood.link.UnitId) -> str {
+    match id {
+        blood.link.UnitId.Symbol { sym } => compiler.symbol_const_file_name(sym)
+        blood.link.UnitId.Content { hash } => compiler.unit_const_file_name(blood.Hash.def(hash))
+    }
+}
+
+priv fn emit_const_trap(trap: blood.query.ConstTrap) -> Option<compiler.EntryConstTrap> {
+    match trap {
+        blood.query.ConstTrap.None => Option<compiler.EntryConstTrap>.None
+        blood.query.ConstTrap.Trapped { trap: t } => Option<compiler.EntryConstTrap>.Some(t)
+    }
+}
+
+priv fn emit_sort_indices_desc(sizes: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..sizes.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering { sizes[b].cmp(sizes[a]).then(a.cmp(b)) })
+    order
+}
+
+priv fn emit_unit_refs_with(lu: blood.link.LinkUnit, prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>) -> Vec<Option<blood.link.DefRef>> {
+    let out = Vec.with_capacity<Option<blood.link.DefRef>>(lu.refs.len())
+    for i in 0..lu.refs.len() {
+        match lu.refs[i] {
+            Option.None => out.push(Option.None)
+            Option.Some(h) => {
+                if i < lu.unit.refs.len() && lu.unit.refs[i] is blood.UnitRef.QuoteDef {
+                    out.push(blood.link.quote_def_ref(h))
+                    continue
+                }
+                let dref: blood.link.DefRef = match prog.unit_by_hash.lookup(h) {
+                    Option.Some(idx) => blood.link.DefRef.Unit { id: prog.units[idx].id }
+                    Option.None => match const_by_hash.lookup(h) {
+                        Option.Some(cid) => blood.link.DefRef.Unit { id: cid }
+                        Option.None => blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) }
+                    }
+                }
+                out.push(Option.Some(dref))
+            }
+        }
+    }
+    out
+}
+
+/// Decode one link unit's body into the BIR function its emitter rewrites, with the unit's own
+/// type table; a link gap becomes the `EmitFault` the failing item names.
+pub fn emit_decode_unit_body_only(lu: blood.link.LinkUnit) -> (compiler.BirFunction, Vec<compiler.BirTypeNode>) fails { EmitFault } {
+    emit_decode_unit_parts_body(lu.id, lu.unit, lu.refs)?
+}
+
+/// `emit_decode_unit_body_only` over a unit's borrowed parts; the item name is formatted only on failure.
+priv fn emit_decode_unit_parts_body(id: blood.Hash, unit: blood.Unit, refs: Vec<Option<blood.Hash>>) -> (compiler.BirFunction, Vec<compiler.BirTypeNode>) fails { EmitFault } {
+    let f: compiler.BirFunction = try {
+        blood.link.decode_unit_parts(id, unit, refs, unit.body)?
+    } catch {
+        blood.Unsupported { feature, site } => fail EmitFault.Unsupported { item: "#${id.a}", gap: blood.Unsupported { feature, site } }
+        std.Malformed { at } => fail EmitFault.Malformed { item: "#${id.a}", at }
+    }
+    (f, unit.types.clone())
+}
+
+priv fn emit_const_u8_map(prog: blood.query.ClosedBundle) -> Map<blood.link.UnitId, u8> {
+    let out = Map.new<blood.link.UnitId, u8>()
+    if prog.const_trap is blood.query.ConstTrap.Trapped { return out }
+    for c in prog.consts {
+        if blood.link.rt_unit_const_u8(c.slice) is Option.Some(value) {
+            out.insert(c.id, value)
+        }
+    }
+    out
+}
+
+/// Constants backed by baked static text (`UnitConstSlice.static_text`), skipped when `const_trap`
+/// fired (matching [[emit_const_u8_map]] so trapped bundles stay conservative).
+priv fn emit_static_text_consts(prog: blood.query.ClosedBundle) -> Set<blood.link.UnitId> {
+    let out = Set.new<blood.link.UnitId>()
+    if prog.const_trap is blood.query.ConstTrap.Trapped { return out }
+    for c in prog.consts {
+        if c.slice.static_text is Option.Some { let _ = out.insert(c.id) }
+    }
+    out
+}
+
+/// Precomputed closed-bundle lookup tables folded into every unit's scan key (`const_u8` for
+/// `RtStateGet` slot folding, `nom_reach` for fail-closed `owns_buf`, and `static_text` for
+/// zero-alloc `LoadConstDef` of baked string constants).
+priv struct ScanKeyDeps {
+    priv const_u8: Map<blood.link.UnitId, u8> = Map.new()
+    priv nom_reach: Map<blood.link.LayoutId, compiler.ValueReach> = Map.new()
+    priv nom_im: Set<blood.link.LayoutId> = Set.new()
+    priv static_text: Set<blood.link.UnitId> = Set.new()
+}
+
+priv fn emit_scan_key_deps(prog: blood.query.ClosedBundle) -> ScanKeyDeps {
+    ScanKeyDeps {
+        const_u8: emit_const_u8_map(prog),
+        nom_reach: blood.link.nominal_owns_buf_map(prog.nominals),
+        nom_im: blood.link.nominal_interior_mut_set(prog.nominals),
+        static_text: emit_static_text_consts(prog),
+    }
+}
+
+/// Decode a unit from its borrowed parts and finish rewriting runtime markers using `const_u8`, so
+/// a `DirectFnUnit` decodes without cloning its `blood.Unit` into a `LinkUnit`.
+priv fn emit_decode_fn_unit_consts(id: blood.Hash, unit: blood.Unit, unit_refs: Vec<Option<blood.Hash>>, move refs: Vec<Option<blood.link.DefRef>>, rt_by_name: Map<str, blood.link.UnitId>, const_u8: [(u32, u8)]) -> blood.link.DecodedClosed fails { EmitFault } {
+    let (f, local_types) = emit_decode_unit_parts_body(id, unit, unit_refs)?
+    let (dec, _) = emit_finish_decoded_consts(move f, move local_types, move refs, rt_by_name, const_u8)?
+    dec
+}
+
+/// Like `emit_decode_fn_unit_consts`, and also answers whether a runtime marker was rewritten: on
+/// `false` the answer's `function` and `types` are the decoded body and type table, untouched.
+priv fn emit_decode_unit_raw_consts_tracked(lu: blood.link.LinkUnit, move refs: Vec<Option<blood.link.DefRef>>, rt_by_name: Map<str, blood.link.UnitId>, const_u8: [(u32, u8)]) -> (blood.link.DecodedClosed, bool) fails { EmitFault } {
+    let (f, local_types) = emit_decode_unit_parts_body(lu.id, lu.unit, lu.refs)?
+    emit_finish_decoded_consts(move f, move local_types, move refs, rt_by_name, const_u8)?
+}
+
+priv fn emit_finish_decoded_consts(move f: compiler.BirFunction, move local_types: Vec<compiler.BirTypeNode>, move refs: Vec<Option<blood.link.DefRef>>, rt_by_name: Map<str, blood.link.UnitId>, const_u8: [(u32, u8)]) -> (blood.link.DecodedClosed, bool) fails { EmitFault } {
+    try { blood.link.finish_decoded_consts_tracked(move f, move local_types, move refs, rt_by_name, const_u8)? } catch {
+        blood.link.RuntimeMarkerFault { item, gap } => fail EmitFault.Unsupported { item, gap }
+    }
+}
+
+priv fn emit_decode_fn_unit(id: blood.Hash, unit: blood.Unit, unit_refs: Vec<Option<blood.Hash>>, move refs: Vec<Option<blood.link.DefRef>>, rt_by_name: Map<str, blood.link.UnitId>) -> blood.link.DecodedClosed fails { EmitFault } {
+    emit_decode_fn_unit_consts(id, unit, unit_refs, move refs, rt_by_name, [])?
+}
+
+priv fn emit_decode_unit_with(cu: blood.query.FinalUnit, prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, const_u8_by_id: Map<blood.link.UnitId, u8>) -> blood.link.DecodedClosed fails { EmitFault } {
+    let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
+    let const_u8 = blood.link.rt_refs_const_u8_map(refs.view_of(), const_u8_by_id)
+    emit_decode_fn_unit_consts(cu.unit.id, cu.unit.unit, cu.unit.refs, move refs, prog.rt_by_name, const_u8.view_of())?
+}
+
+priv fn emit_sig_row_for_unit(prog: blood.query.ClosedBundle, content: blood.Hash) -> Option<u64> {
+    match prog.def_rows.lookup(content) {
+        Option.Some(row) => {
+            let s = prog.sigs.sig_view(row.to_u64())
+            match s.node {
+                blood.SigNode.Fn { has_requires } => if s.generics.len() == 0 && !has_requires { Option.Some(row.to_u64()) } else { Option.None }
+                _ => Option.None
+            }
+        }
+        Option.None => Option.None
+    }
+}
+
+priv fn emit_resolve_callee_from_body(id: blood.link.UnitId, lu: blood.link.LinkUnit, refs: Vec<Option<blood.link.DefRef>>) -> ResolvedCallee fails { EmitFault } {
+    let item = "#${lu.id.a}"
+    let (f, types) = emit_decode_unit_body_only(lu)?
+    try {
+        ResolvedCallee {
+            abi: blood.link.callee_abi_of(id, f, refs, types)?,
+            failure: blood.link.failure_set_of(f, refs, types)?,
+        }
+    } catch {
+        compiler.BodyGap { reason } => fail EmitFault.BodyGap { item, reason }
+    }
+}
+
+/// What a caller reads of a callee's own body beside its signature: `compiler.body_nocapture`, so
+/// its `home_function` reads the escape proof that body made instead of capturing every borrow
+/// (`CalleeAbi.body_nocapture`), its `@cold` mark, so its declaration says `cold`
+/// (`CalleeAbi.cold`), its sound effect summary, so its declaration states the proved
+/// `memory(...)` / `willreturn` attributes (`CalleeAbi.memory`, `CalleeAbi.willreturn`), and
+/// `compiler.body_switch_arm_inline` (`switch_arm_inline`, carried on `ResolvedCallee` rather than
+/// `CalleeAbi`). The default is a body not at hand: it captures, is not cold, claims nothing, and
+/// leaves `switch_arm_inline` `false`.
+@derive(Eq, Copy, bind.Pack)
+priv struct BodyMarks { priv nocapture: bool = false, priv cold: bool = false, priv memory: compiler.FnMemory = compiler.FnMemory.Impure, priv willreturn: bool = false, priv switch_arm_inline: bool = false }
+
+/// The draft module carries the unit's type table alone: a struct or enum whose row it lacks
+/// answers "carries a pointer" (`compiler.type_carries_pointer`), so a missing nominal costs
+/// precision, never soundness.
+priv fn emit_body_marks_of(f: compiler.BirFunction, move types: Vec<compiler.BirTypeNode>) -> BodyMarks {
+    let effect = compiler.body_effect_summary(f, types)
+    let sw_inline = compiler.body_switch_arm_inline(f)
+    BodyMarks { nocapture: blood.link.decoded_nocapture(f, move types), cold: f.cold, memory: effect.memory, willreturn: effect.willreturn, switch_arm_inline: sw_inline }
+}
+
+priv fn emit_callee_body_marks(lu: blood.link.LinkUnit) -> BodyMarks fails { EmitFault } {
+    let (f, types) = emit_decode_unit_body_only(lu)?
+    emit_body_marks_of(f, move types)
+}
+
+/// `emit_callee_body_marks` where a body that does not decode answers `BodyMarks {}`, the answer
+/// a caller already takes for a callee whose body is not at hand. The scan and patch paths state a
+/// callee ABI where they keep it, so neither caches `false` for a body that measures `true` and
+/// neither has to refuse a build over one body it cannot read.
+priv fn emit_body_marks_or_capture(lu: blood.link.LinkUnit) -> BodyMarks {
+    let f: compiler.BirFunction = try { blood.link.decode_unit_body(lu)? } catch {
+        blood.Unsupported { .. } => return BodyMarks {}
+        std.Malformed { .. } => return BodyMarks {}
+    }
+    emit_body_marks_of(f, move lu.unit.types.clone())
+}
+
+priv fn emit_resolve_callee_with(prog: blood.query.ClosedBundle, idx: u64, const_by_hash: Map<blood.Hash, blood.link.UnitId>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> ResolvedCallee fails { EmitFault } {
+    let cu = prog.units[idx]
+    if cache.lookup(cu.id) is Option.Some(value) { return value }
+    let resolved: ResolvedCallee = match emit_sig_row_for_unit(prog, cu.content) {
+        Option.Some(row) => emit_resolve_callee_from_sig(prog, cu, row)?
+        Option.None => {
+            let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
+            emit_resolve_callee_from_body(cu.id, cu.unit, refs)?
+        }
+    }
+    // A signature row knows none of the body marks, so they come from the body.
+    let marked = emit_mark_resolved(move resolved, emit_callee_body_marks(cu.unit)?)
+    cache.insert(cu.id, marked.clone())
+    marked
+}
+
+/// A signature-row callee's ABI and failure set, before its body marks.
+priv fn emit_resolve_callee_from_sig(prog: blood.query.ClosedBundle, cu: blood.query.FinalUnit, row: u64) -> ResolvedCallee fails { EmitFault } {
+    try {
+        ResolvedCallee {
+            abi: blood.link.callee_abi_from_sig(cu.id, row, prog.sigs)?,
+            failure: blood.link.failure_set_from_sig(row, prog.sigs)?,
+        }
+    } catch {
+        blood.Unsupported { feature, site } => fail EmitFault.Unsupported { item: "#${cu.content.a}", gap: blood.Unsupported { feature, site } }
+    }
+}
+
+/// `resolved` stating its body's escape proof, `@cold` mark, proved effect summary, and
+/// `switch_arm_inline` flag: propagates the first four onto `CalleeAbi` and `switch_arm_inline`
+/// onto `ResolvedCallee`, whether the marks were decoded here or read back from the unit's scan
+/// row.
+priv fn emit_mark_resolved(move resolved: ResolvedCallee, marks: BodyMarks) -> ResolvedCallee {
+    let ResolvedCallee { abi, failure, switch_arm_inline: _ } = move resolved
+    ResolvedCallee {
+        abi: blood.link.CalleeAbi { body_nocapture: marks.nocapture, cold: marks.cold, memory: marks.memory, willreturn: marks.willreturn, ..abi },
+        failure,
+        switch_arm_inline: marks.switch_arm_inline,
+    }
+}
+
+priv fn emit_rt_context(prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> RtContext fails { EmitFault } {
+    let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
+    let table = compiler.runtime_decls_for_target(prog.rt_mode, target)
+    let bindings: Vec<blood.link.UnitRtBinding> = []
+    let callees: Vec<blood.link.CalleeAbi> = []
+    let failures: Vec<blood.link.CalleeFailure> = []
+    for r in prog.runtime {
+        bindings.push(blood.link.UnitRtBinding { name: r.name.clone(), id: r.id })
+        let rc = emit_resolve_callee_with(prog, r.unit_index, const_by_hash, mut cache)?
+        callees.push(rc.abi)
+        if rc.failure is Option.Some(fs) { failures.push(blood.link.CalleeFailure { id: r.id, failure: fs }) }
+    }
+    RtContext { table, bindings, callees, failures }
+}
+
+/// Convert `CcDigestInfo` into a `CcIdentity` with zero `clang --version` spawns.
+pub fn cc_identity_from_digest(info: CcDigestInfo) -> CcIdentity {
+    CcIdentity {
+        version: blood.Hash.hex(info.digest),
+        target: info.target.clone(),
+        flags: info.flags.clone(),
+        backend: info.backend,
+        trust: info.trust,
+    }
+}
+
+/// Digest of a `CcIdentity` (version, target, flags, backend, trust).
+pub fn cc_identity_digest(cc: CcIdentity) -> blood.Hash {
+    let out: Vec<u8> = []
+    bind.Pack.pack(cc, mut out.items)
+    blood.digest("blood.cc.identity.v3", out.view_of())
+}

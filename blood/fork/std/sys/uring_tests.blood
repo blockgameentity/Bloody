@@ -1,0 +1,1607 @@
+/// Regression tests for `std.sys.Uring`: `NativeSocketFd` gating against virtual `Net` layers,
+/// `needs { std.sys.Net }` capability wiring, and owned `push_send` buffer lifetime tracking.
+namespace std.sys;
+
+priv fn ut_call_with_net(u: std.sys.Uring, nat: std.sys.NativeSocketFd) needs { std.sys.Net } {
+    std.sys.Uring.tune_tcp(u, nat);
+    std.sys.Uring.shutdown_rd(u, nat);
+    std.sys.Uring.shutdown_rdwr(u, nat);
+}
+
+priv layer UringVirtualNet: std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: std.Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(0) }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.os.TcpConnectStart.Connected { fd: std.os.from_raw(0) } }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> std.Option<u64> fails { std.sys.IoError } { std.Option.None }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> { std.Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _spare: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd);
+    }
+}
+
+test "Uring: virtual Net layer returns None from native_fd and Net.Live returns Some" {
+    provide { UringVirtualNet } {
+        let vf: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move vf) ?? () };
+        assert std.sys.Net.native_fd(vf) is std.Option.None;
+    }
+    provide { std.sys.Net.Live } {
+        let rf: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move rf) ?? () };
+        assert std.sys.Net.native_fd(rf) is std.Option.Some;
+        // Even with an outer Net.Live witness, an inner virtual Net layer must reject Uring.open and UringWake.open.
+        match std.sys.Net.native_fd(rf) {
+            .Some { value: nat } => {
+                provide { std.sys.Net = UringVirtualNet } {
+                    let inner: std.Option<std.sys.Uring> = std.sys.Uring.open(nat);
+                    match move inner {
+                        .None => (),
+                        .Some { value: u } => {
+                            std.sys.Uring.close(move u);
+                            assert false;
+                        },
+                    }
+                    let inner_wake: std.Option<std.sys.UringWake> = std.sys.UringWake.open(nat);
+                    match move inner_wake {
+                        .None => (),
+                        .Some { value: w } => {
+                            std.sys.UringWake.close(move w);
+                            assert false;
+                        },
+                    }
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "Uring: UringSendTable pins owned buffer pointer and lifetime until completion" {
+    let tbl: UringSendTable = UringSendTable {};
+    assert tbl.inflight == 0u32;
+
+    let buf1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64);
+    buf1.push_bytes(b"hello io_uring send lifetime");
+    let orig_ptr: u64 = uring_slice_ptr(buf1.view_of());
+    let orig_cap: u64 = buf1.cap();
+    let ud1: u64 = 0x1234_5678u64;
+
+    let (slot1, ptr1, n1): (u32, u64, u32) = uring_send_tbl_insert(mut tbl, move buf1, 6u64, ud1);
+    assert ptr1 == orig_ptr + 6u64;
+    assert n1 == 22u32;
+    assert tbl.inflight == 1u32;
+
+    // Lookup for cancel does not release the buffer or decrement inflight (cancel != complete).
+    match uring_send_tbl_find(tbl, ud1) {
+        .Some { value: found } => assert found == slot1,
+        .None => assert false,
+    }
+    assert tbl.inflight == 1u32;
+
+    // Only completion releases the slot, restores caller user_data, and makes buffer reclaimable.
+    match uring_send_tbl_complete(mut tbl, slot1.to_u64()) {
+        .Some { value: got_ud } => assert got_ud == ud1,
+        .None => assert false,
+    }
+    assert tbl.inflight == 0u32;
+    assert uring_send_tbl_find(tbl, ud1) is std.Option.None;
+
+    let reclaimed: std.bytes.Bytes = uring_send_tbl_take(mut tbl);
+    assert uring_slice_ptr(reclaimed.view_of()) == orig_ptr;
+    assert reclaimed.cap() == orig_cap;
+    assert std.bytes.eq(reclaimed.view_of(), b"hello io_uring send lifetime");
+
+    // Second take is empty.
+    assert uring_send_tbl_take(mut tbl).len() == 0u64;
+
+    // Un-taken completed buffer is safely dropped on clear_last and slot is reused.
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    buf2.push_bytes(b"discarded");
+    let (slot2, _, _): (u32, u64, u32) = uring_send_tbl_insert(mut tbl, move buf2, 0u64, 99u64);
+    assert slot2 == slot1;
+    assert tbl.inflight == 1u32;
+    assert uring_send_tbl_complete(mut tbl, slot2.to_u64()) is std.Option.Some;
+    uring_send_tbl_clear(mut tbl);
+    assert uring_send_tbl_take(mut tbl).len() == 0u64;
+    assert tbl.inflight == 0u32;
+
+    // On unrecoverable close drain failure, leak_active clears inflight and keeps active slot
+    // data un-freed (backing pointer remains readable, table slot is emptied to empty Bytes).
+    let buf3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+    buf3.push_bytes(b"pinned-on-fatal-drain");
+    let (_, ptr3, _): (u32, u64, u32) = uring_send_tbl_insert(mut tbl, move buf3, 0u64, 123u64);
+    assert tbl.inflight == 1u32;
+    uring_send_tbl_leak(mut tbl);
+    assert tbl.inflight == 0u32;
+    assert uring_send_tbl_find(tbl, 123u64) is std.Option.None;
+    assert (uring_load_u64(ptr3, 0u64) & 0xffu64) == 112u64;
+    assert std.sys.URING_USER_DATA_MAX == 0x1fff_ffff_ffff_ffffu64;
+
+    // Drain no-progress budget resets on progress and stops at limit on repeated stalled passes.
+    let np: u32 = 0u32;
+    assert uring_drain_budget_ok(mut np, false, false, 3u32) && np == 1u32;
+    assert uring_drain_budget_ok(mut np, true, false, 3u32) && np == 0u32;
+    assert uring_drain_budget_ok(mut np, false, true, 3u32) && np == 0u32;
+    assert uring_drain_budget_ok(mut np, false, false, 3u32) && np == 1u32;
+    assert uring_drain_budget_ok(mut np, false, false, 3u32) && np == 2u32;
+    assert !uring_drain_budget_ok(mut np, false, false, 3u32) && np == 3u32;
+
+    // submit_and_wait(0) must enter with GETEVENTS on DEFER_TASKRUN or when SQ flags
+    // report CQ_OVERFLOW or TASKRUN on the Linux 6.0 COOP_TASKRUN fallback.
+    assert !uring_submit_needs_getevents(0u32, false, 0u32);
+    assert uring_submit_needs_getevents(1u32, false, 0u32);
+    assert uring_submit_needs_getevents(0u32, true, 0u32);
+    assert uring_submit_needs_getevents(0u32, false, URING_SQ_CQ_OVERFLOW);
+    assert uring_submit_needs_getevents(0u32, false, URING_SQ_TASKRUN);
+    assert uring_submit_needs_getevents(0u32, false, URING_SQ_CQ_OVERFLOW | URING_SQ_TASKRUN);
+}
+
+test "UringWake: opens on Linux (None elsewhere), signals, and wakes live poll_wake" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let wk_opt: std.Option<std.sys.UringWake> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.UringWake.open(nat),
+            .None => std.Option.None,
+        };
+        let wk: std.sys.UringWake = match move wk_opt {
+            .None => {
+                assert !std.os.linux();
+                return;
+            },
+            .Some { value: w } => {
+                if !std.os.linux() {
+                    std.sys.UringWake.close(move w);
+                    assert false;
+                    return;
+                }
+                w
+            },
+        };
+        defer { std.sys.UringWake.close(move wk) };
+        let opened: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => std.Option.None,
+        };
+        let ring: std.sys.Uring = match move opened {
+            .Some { value: u } => u,
+            .None => return,
+        };
+        defer { std.sys.Uring.close(move ring) };
+        assert ring.push_poll_wake(wk, 777u64);
+        wk.signal();
+        let _ = ring.submit_and_wait(1u32);
+        let cqe: std.sys.UringCqe = ring.pop_cqe();
+        ring.commit_cq();
+        assert cqe.ok && cqe.user_data == 777u64 && cqe.res > 0;
+
+        // Drain the level-triggered eventfd (and ensure an extra drain on empty is a no-op);
+        // re-arming push_poll_wake must not fire immediately, and a second signal must wake it.
+        wk.drain();
+        wk.drain();
+        assert ring.push_poll_wake(wk, 778u64);
+        assert ring.push_timeout(10_000_000u64, 779u64);
+        let _ = ring.submit_and_wait(1u32);
+        let idle: std.sys.UringCqe = ring.pop_cqe();
+        ring.commit_cq();
+        assert idle.ok && idle.user_data == 779u64 && idle.res == -62;
+
+        wk.signal();
+        let _ = ring.submit_and_wait(1u32);
+        let again: std.sys.UringCqe = ring.pop_cqe();
+        ring.commit_cq();
+        assert again.ok && again.user_data == 778u64 && again.res > 0;
+    }
+}
+
+test "Uring: live Linux open, push_send ownership, bit-63 guard, and close (no-op on non-Linux)" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let opened: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => std.Option.None,
+        };
+        let ring: std.sys.Uring = match move opened {
+            .None => return,
+            .Some { value: u } => {
+                if !std.os.linux() {
+                    std.sys.Uring.close(move u);
+                    assert false;
+                    return;
+                }
+                u
+            },
+        };
+        defer { std.sys.Uring.close(move ring) };
+        let port: u16 = std.sys.Net.local_port(listener)?;
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+        defer { std.sys.Net.close(move client) ?? () };
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer { std.sys.Net.close(move server) ?? () };
+
+        match std.sys.Net.native_fd(server) {
+            .Some { value: snat } => {
+                // All ops reject reserved bits 61..63 in user_data.
+                assert !ring.push_recv_mshot(snat, 0x8000_0000_0000_0001u64);
+                assert !ring.push_recv_mshot(snat, 0x4000_0000_0000_0001u64);
+                assert !ring.push_recv_mshot(snat, 0x2000_0000_0000_0001u64);
+                assert !ring.push_cancel_raw(0x2000_0000_0000_0001u64, 1u64);
+                assert !ring.push_cancel_recv(0x2000_0000_0000_0001u64, 1u64);
+                assert !ring.push_cancel_accept(0x2000_0000_0000_0001u64, 1u64);
+                assert !ring.push_cancel_any(0x8000_0000_0000_0001u64);
+                assert !ring.push_timeout(1000u64, 0x8000_0000_0000_0001u64);
+                // Inner virtual Net layer rejects push_recv_mshot even with outer witness.
+                provide { std.sys.Net = UringVirtualNet } {
+                    assert !ring.push_recv_mshot(snat, 1u64);
+                }
+
+                // Empty push_send immediately returns the buffer without increasing inflight.
+                let empty_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64);
+                match ring.push_send(snat, move empty_b, 0u64, 7u64) {
+                    .Empty { buf } => assert buf.cap() >= 32u64,
+                    .Queued => assert false,
+                    .Full { .. } => assert false,
+                }
+                assert ring.send_inflight() == 0u32;
+
+                // Non-empty push_send owns the buffer until the CQE is popped.
+                let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+                payload.push_bytes(b"ping-uring");
+                let raw_ptr: u64 = uring_slice_ptr(payload.view_of());
+                match ring.push_send(snat, move payload, 0u64, 42u64) {
+                    .Queued => (),
+                    .Empty { .. } => assert false,
+                    .Full { .. } => assert false,
+                }
+                assert ring.send_inflight() == 1u32;
+                let _ = ring.submit_and_wait(1u32);
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                ring.commit_cq();
+                assert cqe.ok && cqe.user_data == 42u64 && cqe.res == 10 && cqe.has_send_buf;
+                assert ring.send_inflight() == 0u32;
+                let got_buf: std.bytes.Bytes = ring.take_send_buf();
+                assert uring_slice_ptr(got_buf.view_of()) == raw_ptr;
+                assert std.bytes.eq(got_buf.view_of(), b"ping-uring");
+                ut_call_with_net(ring, snat);
+            },
+            .None => assert false,
+        }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new();
+        let n: u64 = std.sys.Net.recv_upto(client, mut got, 64u64)?;
+        assert n == 10u64 && std.bytes.eq(got.view_of(), b"ping-uring");
+    }
+}
+
+test "Uring: timespec scratch sizing and slot capacity" {
+    // Page-rounded byte sizing (16 bytes per SQE slot, overflow-safe across full u32 range).
+    assert uring_ts_scratch_bytes(0u32) == 0u64;
+    assert uring_ts_scratch_bytes(1u32) == 4096u64;
+    assert uring_ts_scratch_bytes(4u32) == 4096u64;
+    assert uring_ts_scratch_bytes(8u32) == 4096u64;
+    assert uring_ts_scratch_bytes(255u32) == 4096u64;
+    assert uring_ts_scratch_bytes(256u32) == 4096u64;
+    assert uring_ts_scratch_bytes(257u32) == 8192u64;
+    assert uring_ts_scratch_bytes(512u32) == 8192u64;
+    assert uring_ts_scratch_bytes(4096u32) == 65_536u64;
+    assert uring_ts_scratch_bytes(32_768u32) == 524_288u64;
+    assert uring_ts_scratch_bytes(0xffff_ffffu32) == 68_719_476_736u64;
+
+    // Slot capacity checks null, MAP_FAILED, and partial trailing bytes.
+    assert uring_ts_slot_cap(0u64, 8192u64) == 0u64;
+    assert uring_ts_slot_cap(std.rt.MAP_FAILED, 8192u64) == 0u64;
+    assert uring_ts_slot_cap(0x1000u64, 0u64) == 0u64;
+    assert uring_ts_slot_cap(0x1000u64, 15u64) == 0u64;
+    assert uring_ts_slot_cap(0x1000u64, 16u64) == 1u64;
+    assert uring_ts_slot_cap(0x1000u64, 4096u64) == 256u64;
+    assert uring_ts_slot_cap(0x1000u64, 8191u64) == 511u64;
+    assert uring_ts_slot_cap(0x1000u64, 8192u64) == 512u64;
+}
+
+test "Uring: push_timeout capacity guard, wraparound, and full-ring isolation" {
+    // Synthetic 4-slot ring starting at u32::MAX - 1 (tests wraparound on all platforms/kernels).
+    let sqes_buf: u64 = std.rt.cell_alloc_aligned(256u64, 64u64);
+    let head_buf: u64 = std.rt.cell_alloc_aligned(16u64, 16u64);
+    let ts_buf: u64 = std.rt.cell_alloc_aligned(64u64, 16u64);
+    assert sqes_buf != 0u64 && head_buf != 0u64 && ts_buf != 0u64;
+    defer { std.rt.cell_free_aligned(sqes_buf, 64u64) };
+    defer { std.rt.cell_free_aligned(head_buf, 16u64) };
+    defer { std.rt.cell_free_aligned(ts_buf, 16u64) };
+    uring_zero_page(sqes_buf, 256u64);
+    uring_zero_page(head_buf, 16u64);
+    uring_zero_page(ts_buf, 64u64);
+    let start: u32 = 0xffff_fffeu32;
+    std.rt.atomic_store_at<u32>(head_buf, start, std.sync.Ordering.Release);
+
+    // Undersized / null / MAP_FAILED timespec scratch rejects without queuing an SQE.
+    let bad_small: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, 0u64, ts_buf, 48u64, 4u32, 3u32, start, start);
+    defer { uring_fake_drop(move bad_small) };
+    assert !bad_small.push_timeout(1000u64, 1u64);
+    assert bad_small.sq_pending_count() == 0u32;
+
+    let bad_null: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, 0u64, 0u64, 64u64, 4u32, 3u32, start, start);
+    defer { uring_fake_drop(move bad_null) };
+    assert !bad_null.push_timeout(1000u64, 1u64);
+    assert bad_null.sq_pending_count() == 0u32;
+
+    let bad_failed: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, 0u64, std.rt.MAP_FAILED, 64u64, 4u32, 3u32, start, start);
+    defer { uring_fake_drop(move bad_failed) };
+    assert !bad_failed.push_timeout(1000u64, 1u64);
+    assert bad_failed.sq_pending_count() == 0u32;
+
+    let ring: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, 0u64, ts_buf, 64u64, 4u32, 3u32, start, start);
+    defer { uring_fake_drop(move ring) };
+
+    // Reserved bits 61..63 rejected before touching SQE or scratch.
+    assert !ring.push_timeout(1000u64, 0x2000_0000_0000_0001u64);
+    assert ring.sq_pending_count() == 0u32;
+
+    // Queue across u32 wraparound: indices 2, 3, 0, 1.
+    // user_data 1, 2, and (4 << 32) | 5 all share (user_data >> 32) & 3 == 0.
+    assert ring.push_timeout(1_000_000u64, 1u64);
+    assert ring.push_timeout(5_000_000_000u64, 2u64);
+    assert ring.push_timeout(3_000_000_042u64, (4u64 << 32u64) | 5u64);
+    assert ring.push_timeout(0xffff_ffff_ffff_ffffu64, 3u64);
+    assert ring.sq_pending_count() == 4u32;
+
+    // Ring is full: 5th push must fail without clobbering wrapped slot 2 (tail & 3 == 2).
+    assert !ring.push_timeout(99_000_000_099u64, 99u64);
+    assert ring.sq_pending_count() == 4u32;
+
+    let (op2, a2, s2, n2, u2): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, 2u32);
+    let (op3, a3, s3, n3, u3): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, 3u32);
+    let (op0, a0, s0, n0, u0): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, 0u32);
+    let (op1, a1, s1, n1, u1): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, 1u32);
+    assert op2 == URING_OP_TIMEOUT && a2 == ts_buf + 32u64 && s2 == 0u64 && n2 == 1_000_000u64 && u2 == 1u64;
+    assert op3 == URING_OP_TIMEOUT && a3 == ts_buf + 48u64 && s3 == 5u64 && n3 == 0u64 && u3 == 2u64;
+    assert op0 == URING_OP_TIMEOUT && a0 == ts_buf + 0u64 && s0 == 3u64 && n0 == 42u64 && u0 == ((4u64 << 32u64) | 5u64);
+    assert op1 == URING_OP_TIMEOUT && a1 == ts_buf + 16u64 && s1 == 18_446_744_073u64 && n1 == 709_551_615u64 && u1 == 3u64;
+}
+
+priv fn ut_check_ring_fill(mut ring: std.sys.Uring, min_entries: u32, min_ts_bytes: u64) {
+    let (sq_entries, scratch, ts_base, ts_sz): (u32, u64, u64, u64) = uring_ts_meta(ring);
+    assert sq_entries >= min_entries;
+    assert ts_sz >= min_ts_bytes;
+    assert ts_sz >= sq_entries.to_u64() * 16u64;
+    assert ts_base != 0u64 && ts_base != std.rt.MAP_FAILED && (ts_base & 15u64) == 0u64;
+    // Dedicated timespec mapping must not overlap the 4096-byte control scratch page.
+    assert ts_base + ts_sz <= scratch || scratch + 4096u64 <= ts_base;
+
+    for i: u32 in 0u32..sq_entries {
+        let k: u64 = (i + 1u32).to_u64();
+        let delay: u64 = k * 1_000_000_000u64 + (k + 6u64);
+        assert ring.push_timeout(delay, k);
+    }
+    assert ring.sq_pending_count() == sq_entries;
+
+    // Overflowing the full SQ ring must return false without clobbering slot 0.
+    assert !ring.push_timeout(999_000_000_999u64, 99_999u64);
+    assert ring.sq_pending_count() == sq_entries;
+
+    let (op0, a0, s0, n0, u0): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, 0u32);
+    assert op0 == URING_OP_TIMEOUT && a0 == ts_base && s0 == 1u64 && n0 == 7u64 && u0 == 1u64;
+    let last: u32 = sq_entries - 1u32;
+    let lk: u64 = sq_entries.to_u64();
+    let (opl, al, sl, nl, ul): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring, last);
+    assert opl == URING_OP_TIMEOUT && al == ts_base + last.to_u64() * 16u64 && sl == lk && nl == lk + 6u64 && ul == lk;
+}
+
+test "Uring: live push_timeout sequential user_data, >4 timeouts, and full SQ ring" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => {
+                assert false;
+                return;
+            },
+        };
+
+        // 0 requested SQ entries is rejected cleanly.
+        match uring_open_with_entries(nat, 0u32) {
+            .None => (),
+            .Some { value: u } => {
+                std.sys.Uring.close(move u);
+                assert false;
+            },
+        }
+
+        // 1. Two sequential user_data (1 and 2, identical upper 32 bits): 1 ms fires promptly,
+        //    not overwritten by the queued 5 s timeout.
+        {
+            let ring1: std.sys.Uring = match std.sys.Uring.open(nat) {
+                .None => return,
+                .Some { value: u } => u,
+            };
+            defer { std.sys.Uring.close(move ring1) };
+            let (_, _, ts1_base, ts1_sz): (u32, u64, u64, u64) = uring_ts_meta(ring1);
+            assert ts1_sz >= 8192u64;
+            assert ring1.push_timeout(1_000_000u64, 1u64);
+            assert ring1.push_timeout(5_000_000_000u64, 2u64);
+            let (op0, a0, s0, n0, u0): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring1, 0u32);
+            let (op1, a1, s1, n1, u1): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring1, 1u32);
+            assert op0 == URING_OP_TIMEOUT && op1 == URING_OP_TIMEOUT;
+            assert a0 != a1;
+            assert a0 >= ts1_base && a0 + 16u64 <= ts1_base + ts1_sz;
+            assert a1 >= ts1_base && a1 + 16u64 <= ts1_base + ts1_sz;
+            assert s0 == 0u64 && n0 == 1_000_000u64 && u0 == 1u64;
+            assert s1 == 5u64 && n1 == 0u64 && u1 == 2u64;
+
+            let t0: u64 = std.sys.Clock.now();
+            let rc: i32 = ring1.submit_and_wait(1u32);
+            let t1: u64 = std.sys.Clock.now();
+            assert rc >= 0;
+            assert t1 >= t0 && (t1 - t0) < 500_000_000u64;
+            let cqe: std.sys.UringCqe = ring1.pop_cqe();
+            ring1.commit_cq();
+            assert cqe.ok && cqe.user_data == 1u64 && cqe.res == -62;
+        }
+
+        // 2. Queue 6 timeouts (> 4) including user_data = 1 and (4 << 32) | 5 (both previously
+        //    hashed to slot 0) before submit; verify distinct timespec pointers and exact values.
+        {
+            let ring6: std.sys.Uring = match std.sys.Uring.open(nat) {
+                .None => {
+                    assert false;
+                    return;
+                },
+                .Some { value: u } => u,
+            };
+            defer { std.sys.Uring.close(move ring6) };
+            let (_, _, ts6_base, ts6_sz): (u32, u64, u64, u64) = uring_ts_meta(ring6);
+            let uds: [u64; 6] = [1u64, 2u64, 3u64, 4u64, (4u64 << 32u64) | 5u64, 6u64];
+            for i: u64 in 0u64..6u64 {
+                let k: u64 = i + 1u64;
+                assert ring6.push_timeout(k * 1_000_000_000u64 + k, uds[i]);
+            }
+            assert ring6.sq_pending_count() == 6u32;
+            let addrs: [u64; 6] = [0u64; 6];
+            for i: u64 in 0u64..6u64 {
+                let k: u64 = i + 1u64;
+                let (op, addr, sec, nsec, ud): (u8, u64, u64, u64, u64) = uring_sqe_timeout_at(ring6, i.to_u32());
+                assert op == URING_OP_TIMEOUT;
+                assert addr >= ts6_base && addr + 16u64 <= ts6_base + ts6_sz && (addr & 15u64) == 0u64;
+                assert sec == k && nsec == k && ud == uds[i];
+                for j: u64 in 0u64..i {
+                    assert addrs[j] != addr;
+                }
+                addrs[i] = addr;
+            }
+        }
+
+        // 3. Fill full SQ ring on default (512 -> 8192 B > 4096 B) and small (8, 4) rings.
+        match std.sys.Uring.open(nat) {
+            .Some { value: r_big } => {
+                defer { std.sys.Uring.close(move r_big) };
+                ut_check_ring_fill(mut r_big, 512u32, 8192u64);
+            },
+            .None => assert false,
+        }
+        match uring_open_with_entries(nat, 8u32) {
+            .Some { value: r8 } => {
+                defer { std.sys.Uring.close(move r8) };
+                ut_check_ring_fill(mut r8, 8u32, 4096u64);
+            },
+            .None => assert false,
+        }
+        match uring_open_with_entries(nat, 4u32) {
+            .Some { value: r4 } => {
+                defer { std.sys.Uring.close(move r4) };
+                ut_check_ring_fill(mut r4, 4u32, 4096u64);
+            },
+            .None => assert false,
+        }
+    }
+}
+
+priv fn ut_push_send_queued(mut ring: std.sys.Uring, nat: std.sys.NativeSocketFd, msg: [u8], ud: u64) needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len);
+    buf.push_bytes(msg);
+    match ring.push_send(nat, move buf, 0u64, ud) {
+        .Queued => (),
+        .Empty { .. } => assert false,
+        .Full { .. } => assert false,
+    }
+}
+
+priv fn ut_assert_would_block(fd: std.os.Fd) needs { std.sys.Net } {
+    let probe: std.bytes.Bytes = std.bytes.Bytes.new();
+    let blocked: bool = try {
+        let _ = std.sys.Net.recv_upto(fd, mut probe, 64u64)?;
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+    };
+    assert blocked && probe.len() == 0u64;
+}
+
+priv fn ut_read_to_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, 256u64)?;
+        if n == 0u64 { break }
+    }
+    out
+}
+
+test "Uring: retire_unsubmitted_sqes rewinds tail across wraparound and preserves submitted" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => {
+                assert false;
+                return;
+            },
+        };
+        let sqes_buf: u64 = std.rt.cell_alloc_aligned(256u64, 64u64);
+        let head_buf: u64 = std.rt.cell_alloc_aligned(16u64, 16u64);
+        let tail_buf: u64 = std.rt.cell_alloc_aligned(16u64, 16u64);
+        let ts_buf: u64 = std.rt.cell_alloc_aligned(64u64, 16u64);
+        assert sqes_buf != 0u64 && head_buf != 0u64 && tail_buf != 0u64 && ts_buf != 0u64;
+        defer { std.rt.cell_free_aligned(sqes_buf, 64u64) };
+        defer { std.rt.cell_free_aligned(head_buf, 16u64) };
+        defer { std.rt.cell_free_aligned(tail_buf, 16u64) };
+        defer { std.rt.cell_free_aligned(ts_buf, 16u64) };
+        uring_zero_page(sqes_buf, 256u64);
+        uring_zero_page(head_buf, 16u64);
+        uring_zero_page(tail_buf, 16u64);
+        uring_zero_page(ts_buf, 64u64);
+
+        let start: u32 = 0xffff_fffeu32;
+        std.rt.atomic_store_at<u32>(head_buf, start, std.sync.Ordering.Release);
+        std.rt.atomic_store_at<u32>(tail_buf, start, std.sync.Ordering.Release);
+
+        let ring: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, tail_buf, ts_buf, 64u64, 4u32, 3u32, start, start);
+        defer { uring_fake_drop(move ring) };
+
+        // Fill all 4 SQ slots across u32 wraparound: indices 2, 3, 0, 1.
+        ut_push_send_queued(mut ring, nat, b"unsent-wrap", 11u64);
+        assert ring.push_recv_mshot(nat, 12u64);
+        assert ring.push_accept(nat, 13u64);
+        assert ring.push_timeout(1_000_000u64, 14u64);
+        assert ring.sq_pending_count() == 4u32;
+        let (s0, r0, a0): (u32, u32, u32) = uring_tracked_counts(ring);
+        assert s0 == 1u32 && r0 == 1u32 && a0 == 1u32;
+
+        // Simulate a prior partial submit that had already published shared sq_tail ahead of sq_head.
+        std.rt.atomic_store_at<u32>(tail_buf, 2u32, std.sync.Ordering.Release);
+        uring_retire_unsubmitted_sqes(mut ring);
+
+        let (sh1, st1, tl1, hc1): (u32, u32, u32, u32) = uring_sq_state(ring);
+        assert sh1 == start && st1 == start && tl1 == start && hc1 == start;
+        assert ring.sq_pending_count() == 0u32;
+        let (s1, r1, a1): (u32, u32, u32) = uring_tracked_counts(ring);
+        assert s1 == 0u32 && r1 == 0u32 && a1 == 0u32;
+        assert ring.take_send_buf().len() == 0u64;
+
+        // Partial submission: slot 2 (SEND #1) was consumed by kernel; slots 3 and 0 were not.
+        ut_push_send_queued(mut ring, nat, b"submitted-one", 21u64);
+        ut_push_send_queued(mut ring, nat, b"unsubmitted-two", 22u64);
+        assert ring.push_accept(nat, 23u64);
+        let consumed: u32 = 0xffff_ffffu32;
+        std.rt.atomic_store_at<u32>(head_buf, consumed, std.sync.Ordering.Release);
+        std.rt.atomic_store_at<u32>(tail_buf, 1u32, std.sync.Ordering.Release);
+        uring_retire_unsubmitted_sqes(mut ring);
+
+        let (sh2, st2, tl2, hc2): (u32, u32, u32, u32) = uring_sq_state(ring);
+        assert sh2 == consumed && st2 == consumed && tl2 == consumed && hc2 == consumed;
+        assert ring.sq_pending_count() == 0u32;
+        let (s2, r2, a2): (u32, u32, u32) = uring_tracked_counts(ring);
+        assert s2 == 1u32 && r2 == 0u32 && a2 == 0u32;
+
+        // Idempotent on repeat call: submitted SEND #1 stays tracked.
+        uring_retire_unsubmitted_sqes(mut ring);
+        let (s3, r3, a3): (u32, u32, u32) = uring_tracked_counts(ring);
+        assert s3 == 1u32 && r3 == 0u32 && a3 == 0u32;
+    }
+}
+
+test "Uring: close discards unsubmitted SQEs without transmitting or leaking" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let lnat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => {
+                assert false;
+                return;
+            },
+        };
+        let port: u16 = std.sys.Net.local_port(listener)?;
+
+        // (a) 0 unsubmitted + 0 inflight: drain_for_close submits nothing and try_close succeeds.
+        let ring0: std.sys.Uring = match std.sys.Uring.open(lnat) {
+            .None => return,
+            .Some { value: u } => u,
+        };
+        assert uring_drain_for_close(mut ring0);
+        let (h0, t0, tl0, _): (u32, u32, u32, u32) = uring_sq_state(ring0);
+        assert h0 == 0u32 && t0 == 0u32 && tl0 == 0u32 && ring0.sq_pending_count() == 0u32;
+        match std.sys.Uring.try_close(move ring0) {
+            .Ok { .. } => (),
+            .Err { error: r } => {
+                std.sys.Uring.close(move r);
+                assert false;
+            },
+        }
+
+        // (b) Unsubmitted-only SEND/RECV/ACCEPT on a fresh ring: discarded without submitting.
+        {
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+            defer { std.sys.Net.close(move client) ?? () };
+            let server: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer { std.sys.Net.close(move server) ?? () };
+            let ring: std.sys.Uring = match std.sys.Uring.open(lnat) {
+                .Some { value: u } => u,
+                .None => {
+                    assert false;
+                    return;
+                },
+            };
+            match std.sys.Net.native_fd(server) {
+                .Some { value: snat } => {
+                    ut_push_send_queued(mut ring, snat, b"never-transmit-me", 101u64);
+                    assert ring.push_recv_mshot(snat, 102u64);
+                    assert ring.push_accept(lnat, 103u64);
+                },
+                .None => assert false,
+            }
+            assert ring.sq_pending_count() == 3u32;
+            assert uring_drain_for_close(mut ring);
+            let (hb, tb, tlb, hcb): (u32, u32, u32, u32) = uring_sq_state(ring);
+            assert hb == 0u32 && tb == 0u32 && tlb == 0u32 && hcb == 0u32;
+            assert ring.sq_pending_count() == 0u32;
+            let (sb, rb, ab): (u32, u32, u32) = uring_tracked_counts(ring);
+            assert sb == 0u32 && rb == 0u32 && ab == 0u32;
+            assert ring.take_send_buf().len() == 0u64;
+            std.sys.Uring.close(move ring);
+
+            std.sys.Net.set_nonblocking(client, true)?;
+            ut_assert_would_block(client);
+            std.sys.Net.set_nonblocking(client, false)?;
+            std.sys.Net.shutdown_write(server)?;
+            let got: std.bytes.Bytes = ut_read_to_eof(client)?;
+            assert got.len() == 0u64;
+        }
+
+        // (c) Direct Uring.close after an earlier submitted SEND: only the submitted SEND is sent.
+        {
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+            defer { std.sys.Net.close(move client) ?? () };
+            let server: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer { std.sys.Net.close(move server) ?? () };
+            let ring: std.sys.Uring = match std.sys.Uring.open(lnat) {
+                .Some { value: u } => u,
+                .None => {
+                    assert false;
+                    return;
+                },
+            };
+            match std.sys.Net.native_fd(server) {
+                .Some { value: snat } => {
+                    ut_push_send_queued(mut ring, snat, b"ok", 201u64);
+                    let _ = ring.submit_and_wait(1u32);
+                    let cqe: std.sys.UringCqe = ring.pop_cqe();
+                    ring.commit_cq();
+                    assert cqe.ok && cqe.user_data == 201u64 && cqe.res == 2;
+                    ut_push_send_queued(mut ring, snat, b"NOPE", 202u64);
+                    assert ring.push_recv_mshot(snat, 203u64);
+                },
+                .None => assert false,
+            }
+            std.sys.Uring.close(move ring);
+            std.sys.Net.shutdown_write(server)?;
+            let got: std.bytes.Bytes = ut_read_to_eof(client)?;
+            assert std.bytes.eq(got.view_of(), b"ok");
+        }
+
+        // (d) Mixed submitted-inflight ACCEPT/RECV plus unsubmitted SEND/RECV/ACCEPT.
+        {
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+            defer { std.sys.Net.close(move client) ?? () };
+            let server: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer { std.sys.Net.close(move server) ?? () };
+            let ring: std.sys.Uring = match std.sys.Uring.open(lnat) {
+                .Some { value: u } => u,
+                .None => {
+                    assert false;
+                    return;
+                },
+            };
+            match std.sys.Net.native_fd(server) {
+                .Some { value: snat } => {
+                    assert ring.push_accept(lnat, 301u64);
+                    assert ring.push_recv_mshot(snat, 302u64);
+                    let src: i32 = ring.submit_and_wait(0u32);
+                    assert src >= 0 && ring.sq_pending_count() == 0u32;
+                    ut_push_send_queued(mut ring, snat, b"drop-me", 303u64);
+                    assert ring.push_recv_mshot(snat, 304u64);
+                    assert ring.push_accept(lnat, 305u64);
+                },
+                .None => assert false,
+            }
+            assert ring.sq_pending_count() == 3u32;
+            let (sm0, rm0, am0): (u32, u32, u32) = uring_tracked_counts(ring);
+            assert sm0 == 1u32 && rm0 == 2u32 && am0 == 2u32;
+            assert uring_drain_for_close(mut ring);
+            assert ring.sq_pending_count() == 0u32;
+            let (sm1, rm1, am1): (u32, u32, u32) = uring_tracked_counts(ring);
+            assert sm1 == 0u32 && rm1 == 0u32 && am1 == 0u32;
+            match std.sys.Uring.try_close(move ring) {
+                .Ok { .. } => (),
+                .Err { error: r } => {
+                    std.sys.Uring.close(move r);
+                    assert false;
+                },
+            }
+            std.sys.Net.set_nonblocking(client, true)?;
+            ut_assert_would_block(client);
+            std.sys.Net.set_nonblocking(client, false)?;
+            std.sys.Net.shutdown_write(server)?;
+            let got: std.bytes.Bytes = ut_read_to_eof(client)?;
+            assert got.len() == 0u64;
+        }
+
+        // (e) Full 4-slot SQ ring filled with unsubmitted SENDs while an ACCEPT is inflight.
+        {
+            let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+            defer { std.sys.Net.close(move client) ?? () };
+            let server: std.os.Fd = std.sys.Net.accept(listener)?;
+            defer { std.sys.Net.close(move server) ?? () };
+            let ring: std.sys.Uring = match uring_open_with_entries(lnat, 4u32) {
+                .Some { value: u } => u,
+                .None => {
+                    assert false;
+                    return;
+                },
+            };
+            let (sq_entries, _, _, _): (u32, u64, u64, u64) = uring_ts_meta(ring);
+            assert ring.push_accept(lnat, 400u64);
+            let src: i32 = ring.submit_and_wait(0u32);
+            assert src >= 0 && ring.sq_pending_count() == 0u32;
+            match std.sys.Net.native_fd(server) {
+                .Some { value: snat } => {
+                    for i: u32 in 0u32..sq_entries {
+                        ut_push_send_queued(mut ring, snat, b"X", 401u64 + i.to_u64());
+                    }
+                    let extra: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64);
+                    extra.push_bytes(b"Y");
+                    match ring.push_send(snat, move extra, 0u64, 999u64) {
+                        .Full { .. } => (),
+                        .Queued => assert false,
+                        .Empty { .. } => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            assert ring.sq_pending_count() == sq_entries;
+            std.sys.Uring.close(move ring);
+            std.sys.Net.shutdown_write(server)?;
+            let got: std.bytes.Bytes = ut_read_to_eof(client)?;
+            assert got.len() == 0u64;
+        }
+    }
+}
+
+priv fn ut_write_cqe(cqes: u64, slot: u32, ud: u64, res: i32, flags: u32) {
+    let cqe: u64 = cqes + slot.to_u64() * 16u64;
+    uring_store_u64(cqe, 0u64, ud);
+    uring_store_u32(cqe, 8u64, res.to_u32());
+    uring_store_u32(cqe, 12u64, flags);
+}
+
+test "Uring: pop_cqe skips orphaned and non-terminal SEND CQEs without leaking raw tags or looping" {
+    let cqes_buf: u64 = std.rt.cell_alloc_aligned(128u64, 16u64);
+    assert cqes_buf != 0u64;
+    defer { std.rt.cell_free_aligned(cqes_buf, 16u64) };
+    uring_zero_page(cqes_buf, 128u64);
+
+    // 8-slot CQ ring (mask 7) spanning u32 wraparound: head = 0xffff_fffd, tail = 5.
+    let head0: u32 = 0xffff_fffdu32;
+    let tail0: u32 = 5u32;
+    let ring: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, head0, tail0, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move ring) };
+
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64);
+    tx.push_bytes(b"abc");
+    let slot: u32 = uring_fake_insert_send(mut ring, move tx, 42u64);
+    assert slot == 0u32;
+    let (s0, _, _): (u32, u32, u32) = uring_tracked_counts(ring);
+    assert s0 == 1u32;
+
+    // 5: orphaned out-of-range SEND slot -> skip.
+    ut_write_cqe(cqes_buf, 5u32, URING_SEND_UD_BIT | 99u64, 1, 0u32);
+    // 6: non-terminal (F_MORE) SEND on live slot 0 -> skip and keep buffer pinned.
+    ut_write_cqe(cqes_buf, 6u32, URING_SEND_UD_BIT | 0u64, 2, std.sys.URING_CQE_F_MORE);
+    // 7: terminal SEND on live slot 0 -> deliver caller user_data 42 with has_send_buf.
+    ut_write_cqe(cqes_buf, 7u32, URING_SEND_UD_BIT | 0u64, 3, 0u32);
+    // 0: duplicate terminal SEND on now-free slot 0 -> skip.
+    ut_write_cqe(cqes_buf, 0u32, URING_SEND_UD_BIT | 0u64, 4, 0u32);
+    // 1: internal cancel CQE -> skip.
+    ut_write_cqe(cqes_buf, 1u32, URING_INTERNAL_CANCEL_UD, 0, 0u32);
+    // 2: RECV CQE -> strip tag and deliver 77.
+    ut_write_cqe(cqes_buf, 2u32, URING_RECV_UD_BIT | 77u64, 5, 0u32);
+    // 3: ACCEPT CQE -> strip tag and deliver 88.
+    ut_write_cqe(cqes_buf, 3u32, URING_ACCEPT_UD_BIT | 88u64, 6, 0u32);
+    // 4: trailing orphaned SEND CQE -> skip and return ok == false.
+    ut_write_cqe(cqes_buf, 4u32, URING_SEND_UD_BIT | 0u64, 7, 0u32);
+
+    let c1: std.sys.UringCqe = ring.pop_cqe();
+    assert c1.ok && c1.user_data == 42u64 && c1.res == 3 && c1.has_send_buf;
+    let reclaimed: std.bytes.Bytes = ring.take_send_buf();
+    assert std.bytes.eq(reclaimed.view_of(), b"abc");
+    let (s1, _, _): (u32, u32, u32) = uring_tracked_counts(ring);
+    assert s1 == 0u32;
+
+    let c2: std.sys.UringCqe = ring.pop_cqe();
+    assert c2.ok && c2.user_data == 77u64 && c2.res == 5 && !c2.has_send_buf;
+
+    let c3: std.sys.UringCqe = ring.pop_cqe();
+    assert c3.ok && c3.user_data == 88u64 && c3.res == 6 && !c3.has_send_buf;
+
+    let c4: std.sys.UringCqe = ring.pop_cqe();
+    assert !c4.ok;
+    let (h_end, _, _, _): (u32, u32, u16, bool) = uring_fake_cq_state(ring);
+    assert h_end == tail0;
+
+    // A non-terminal F_MORE SEND alone must advance cq_head without releasing the active send slot.
+    uring_zero_page(cqes_buf, 128u64);
+    let ring2: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, 0u32, 1u32, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move ring2) };
+    let tx2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64);
+    tx2.push_bytes(b"ok");
+    let _ = uring_fake_insert_send(mut ring2, move tx2, 99u64);
+    ut_write_cqe(cqes_buf, 0u32, URING_SEND_UD_BIT | 0u64, 0, std.sys.URING_CQE_F_MORE);
+    let c5: std.sys.UringCqe = ring2.pop_cqe();
+    assert !c5.ok;
+    let (h2, _, _, _): (u32, u32, u16, bool) = uring_fake_cq_state(ring2);
+    let (s2, _, _): (u32, u32, u32) = uring_tracked_counts(ring2);
+    assert h2 == 1u32 && s2 == 1u32 && ring2.take_send_buf().len() == 0u64;
+}
+
+test "Uring: copy_buf_into and recycle_buf ignore out-of-range buffer ids without aliasing" {
+    let ring_sz: u64 = URING_PBUF_COUNT.to_u64() * 16u64;
+    let pool_sz: u64 = URING_PBUF_COUNT.to_u64() * URING_PBUF_SIZE.to_u64();
+    let pbuf_ring: u64 = std.rt.cell_alloc_aligned(ring_sz, 16u64);
+    let pbuf_pool: u64 = std.rt.cell_alloc_aligned(pool_sz, 64u64);
+    assert pbuf_ring != 0u64 && pbuf_pool != 0u64;
+    defer { std.rt.cell_free_aligned(pbuf_ring, 16u64) };
+    defer { std.rt.cell_free_aligned(pbuf_pool, 64u64) };
+
+    let sentinel: u64 = 0x5a5a_5a5a_5a5a_5a5au64;
+    uring_store_u64(pbuf_ring, 0u64, sentinel);
+    uring_store_u64(pbuf_ring, 8u64, sentinel);
+
+    uring_store_u8(pbuf_pool, 0u64, 0x41u8);
+    uring_store_u8(pbuf_pool, 1u64, 0x42u8);
+    let last_off: u64 = (URING_PBUF_COUNT - 1u32).to_u64() * URING_PBUF_SIZE.to_u64();
+    uring_store_u8(pbuf_pool, last_off, 0x59u8);
+    uring_store_u8(pbuf_pool, last_off + 1u64, 0x5au8);
+
+    let ring: std.sys.Uring = uring_fake_cq_new(0u64, 0u32, 0u32, 0u32, pbuf_ring, pbuf_pool, 0u32);
+    defer { uring_fake_drop(move ring) };
+
+    let dst: std.bytes.Bytes = std.bytes.Bytes.new();
+    ring.copy_buf_into(128u16, 2u32, mut dst);
+    ring.copy_buf_into(129u16, 2u32, mut dst);
+    ring.copy_buf_into(255u16, 2u32, mut dst);
+    ring.copy_buf_into(65535u16, 2u32, mut dst);
+    assert dst.len() == 0u64;
+
+    ring.copy_buf_into(0u16, 2u32, mut dst);
+    ring.copy_buf_into(127u16, 2u32, mut dst);
+    assert std.bytes.eq(dst.view_of(), b"ABYZ");
+
+    ring.recycle_buf(128u16);
+    ring.recycle_buf(129u16);
+    ring.recycle_buf(255u16);
+    ring.recycle_buf(65535u16);
+    let (_, pt0, bid0_0, dirty0): (u32, u32, u16, bool) = uring_fake_cq_state(ring);
+    assert pt0 == 0u32 && bid0_0 == 0u16 && !dirty0;
+    assert uring_load_u64(pbuf_ring, 0u64) == sentinel && uring_load_u64(pbuf_ring, 8u64) == sentinel;
+
+    ring.recycle_buf(127u16);
+    let (_, pt1, bid0_1, dirty1): (u32, u32, u16, bool) = uring_fake_cq_state(ring);
+    assert pt1 == 1u32 && bid0_1 == 127u16 && dirty1;
+    assert uring_load_u64(pbuf_ring, 0u64) == pbuf_pool + last_off;
+    assert uring_load_u32(pbuf_ring, 8u64) == URING_PBUF_SIZE;
+    assert (uring_load_u32(pbuf_ring, 12u64) & 0xffffu32) == 127u32;
+
+    ring.recycle_buf(0u16);
+    let (_, pt2, bid0_2, dirty2): (u32, u32, u16, bool) = uring_fake_cq_state(ring);
+    assert pt2 == 2u32 && bid0_2 == 127u16 && dirty2;
+    assert uring_load_u64(pbuf_ring + 16u64, 0u64) == pbuf_pool;
+    assert uring_load_u32(pbuf_ring + 16u64, 8u64) == URING_PBUF_SIZE;
+    assert (uring_load_u32(pbuf_ring + 16u64, 12u64) & 0xffffu32) == 0u32;
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service UringTestProcSys {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+    fn exit_now(code: i32) = "_exit";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+priv fn ut_peek_low_fd() -> i32 {
+    if !std.os.linux() { return -1i32 }
+    provide { UringTestProcSys } {
+        let fd: i32 = UringTestProcSys.dup(0i32);
+        if fd >= 0 { let _ = UringTestProcSys.close(fd); }
+        fd
+    }
+}
+
+priv fn ut_probe_block_token() -> std.rt.BlockToken {
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+    std.rt.exit_blocking(tok);
+    tok
+}
+
+priv fn ut_listen_loopback() -> std.Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        std.Option.Some { value: std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })? }
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+}
+
+priv fn ut_uring_available() -> bool {
+    provide { std.sys.Net.Live } {
+        let lopt: std.Option<std.os.Fd> = ut_listen_loopback();
+        let listener: std.os.Fd = match move lopt {
+            .Some { value: f } => f,
+            .None => return false,
+        };
+        defer { std.sys.Net.close(move listener) ?? () };
+        let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => std.Option.None,
+        };
+        match move ropt {
+            .Some { value: u } => {
+                std.sys.Uring.close(move u);
+                true
+            },
+            .None => false,
+        }
+    }
+}
+
+priv fn ut_width1_waiter(wk: std.sys.UringWake, ready: std.sync.Atomic<u32>) -> i32 needs { std.sys.Net } {
+    let lopt: std.Option<std.os.Fd> = ut_listen_loopback();
+    let listener: std.os.Fd = match move lopt {
+        .Some { value: f } => f,
+        .None => return 11i32,
+    };
+    defer { std.sys.Net.close(move listener) ?? () };
+    let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.Uring.open(nat),
+        .None => std.Option.None,
+    };
+    let ring: std.sys.Uring = match move ropt {
+        .Some { value: u } => u,
+        .None => return 11i32,
+    };
+    defer { std.sys.Uring.close(move ring) };
+    if !ring.push_poll_wake(wk, 555u64) { return 12i32 }
+    std.sync.Atomic.store(ready, 1u32, std.sync.Ordering.Release);
+    let rc: i32 = ring.submit_and_wait(1u32);
+    if rc < 0 { return 13i32 }
+    let cqe: std.sys.UringCqe = ring.pop_cqe();
+    ring.commit_cq();
+    if !cqe.ok || cqe.user_data != 555u64 || cqe.res <= 0 { return 14i32 }
+    0i32
+}
+
+priv fn ut_width1_waker(wk: std.sys.UringWake, ready: std.sync.Atomic<u32>, tok: std.tasks.CancelToken) -> i32 needs { std.tasks.Tasks } {
+    let spins: u64 = 0u64;
+    while std.sync.Atomic.load(ready, std.sync.Ordering.Acquire) == 0u32 && spins < 2000u64 {
+        spins += 1u64;
+        let _ = tok.wait_timeout(1_000_000u64);
+    }
+    if std.sync.Atomic.load(ready, std.sync.Ordering.Acquire) == 0u32 { return 21i32 }
+    let _ = tok.wait_timeout(15_000_000u64);
+    wk.signal();
+    0i32
+}
+
+priv fn ut_width1_handoff_child() -> i32 {
+    if !ut_uring_available() { return 0i32 }
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), 0u64, std.sync.Ordering.SeqCst);
+    std.rt.tls_set(std.rt.TLS_POOL_SLOT_PAGE, 0u64);
+    std.rt.tls_set(std.rt.TLS_POOL_SLOT_HINT, 0u64);
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), 1u64, std.sync.Ordering.SeqCst);
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_LIMIT), 1u64, std.sync.Ordering.SeqCst);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        let lopt: std.Option<std.os.Fd> = ut_listen_loopback();
+        let listener: std.os.Fd = match move lopt {
+            .Some { value: f } => f,
+            .None => return 10i32,
+        };
+        defer { std.sys.Net.close(move listener) ?? () };
+        let wk_opt: std.Option<std.sys.UringWake> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.UringWake.open(nat),
+            .None => std.Option.None,
+        };
+        let wk: std.sys.UringWake = match move wk_opt {
+            .Some { value: w } => w,
+            .None => return 10i32,
+        };
+        let ready: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32);
+        let code: i32 = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token();
+            let waiter = fork { ut_width1_waiter(wk, ready) };
+            let waker = fork { ut_width1_waker(wk, ready, tok) };
+            let r_waker: i32 = match std.tasks.Task.join(move waker) {
+                .Ok { value: v } => v,
+                .Err { .. } => 22i32,
+            };
+            let r_waiter: i32 = match std.tasks.Task.join(move waiter) {
+                .Ok { value: v } => v,
+                .Err { .. } => 15i32,
+            };
+            if r_waker != 0i32 { r_waker } else { r_waiter }
+        };
+        let _ = std.sync.Atomic.into_inner<u32>(move ready);
+        std.sys.UringWake.close(move wk);
+        code
+    }
+}
+
+priv fn ut_check_blocking_entries() -> i32 needs { std.sys.Net } {
+    let lopt: std.Option<std.os.Fd> = ut_listen_loopback();
+    let listener: std.os.Fd = match move lopt {
+        .Some { value: f } => f,
+        .None => return 1i32,
+    };
+    defer { std.sys.Net.close(move listener) ?? () };
+    let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.Uring.open(nat),
+        .None => std.Option.None,
+    };
+    let ring: std.sys.Uring = match move ropt {
+        .Some { value: u } => u,
+        .None => return 1i32,
+    };
+    defer { std.sys.Uring.close(move ring) };
+
+    let b0: std.rt.BlockToken = ut_probe_block_token();
+    if ring.submit_and_wait(0u32) < 0 { return 2i32 }
+    let a0: std.rt.BlockToken = ut_probe_block_token();
+    if ring.cancel_wake_cell != 0u64 { return 3i32 }
+    if std.rt.block_token_held(b0) && (a0.slot != b0.slot || a0.gen != b0.gen + 2u64) { return 4i32 }
+
+    if !ring.push_timeout(5_000_000u64, 701u64) { return 5i32 }
+    let b1: std.rt.BlockToken = ut_probe_block_token();
+    if ring.submit_and_wait(1u32) < 0 { return 6i32 }
+    let a1: std.rt.BlockToken = ut_probe_block_token();
+    if std.rt.block_token_held(b1) && (a1.slot != b1.slot || a1.gen != b1.gen + 4u64) { return 7i32 }
+    let cqe: std.sys.UringCqe = ring.pop_cqe();
+    ring.commit_cq();
+    if !cqe.ok || cqe.user_data != 701u64 || cqe.res != -62 { return 8i32 }
+    0i32
+}
+
+priv fn ut_run_cancel_waiter(about: std.sync.Atomic<u32>, trackable: bool) -> i32 needs { std.sys.Net } {
+    if !trackable { std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64); }
+    defer {
+        if !trackable { std.rt.tls_set(std.sync.TLS_EXPORT_DEPTH, 0u64); }
+    };
+    let lopt: std.Option<std.os.Fd> = ut_listen_loopback();
+    let listener: std.os.Fd = match move lopt {
+        .Some { value: f } => f,
+        .None => return 3i32,
+    };
+    defer { std.sys.Net.close(move listener) ?? () };
+    let wk1_opt: std.Option<std.sys.UringWake> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.UringWake.open(nat),
+        .None => std.Option.None,
+    };
+    let wk1: std.sys.UringWake = match move wk1_opt {
+        .Some { value: w } => w,
+        .None => return 1i32,
+    };
+    defer { std.sys.UringWake.close(move wk1) };
+    let wk2_opt: std.Option<std.sys.UringWake> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.UringWake.open(nat),
+        .None => std.Option.None,
+    };
+    let wk2: std.sys.UringWake = match move wk2_opt {
+        .Some { value: w } => w,
+        .None => return 2i32,
+    };
+    defer { std.sys.UringWake.close(move wk2) };
+    let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some { value: nat } => std.sys.Uring.open(nat),
+        .None => std.Option.None,
+    };
+    let ring: std.sys.Uring = match move ropt {
+        .Some { value: u } => u,
+        .None => return 3i32,
+    };
+    defer { std.sys.Uring.close(move ring) };
+
+    if !ring.push_poll_wake(wk1, 801u64) { return 4i32 }
+    std.sync.Atomic.store(about, 1u32, std.sync.Ordering.Release);
+    let t0: u64 = std.perf.now_ns();
+    let rc1: i32 = ring.submit_and_wait(1u32);
+    let took1: u64 = std.perf.now_ns() - t0;
+    if rc1 != -std.os.EINTR { return 5i32 }
+    if trackable && ring.cancel_wake_cell == 0u64 { return 6i32 }
+    if !trackable && ring.cancel_wake_cell != 0u64 { return 7i32 }
+    if took1 < 25_000_000u64 || took1 >= 500_000_000u64 { return 8i32 }
+    let leaked: std.sys.UringCqe = ring.pop_cqe();
+    if leaked.ok { return 9i32 }
+
+    // Already-cancelled scope (a): a wait with a queued op that completes immediately flushes it
+    // and returns 1 promptly without sleeping a full CANCEL_POLL_SLICE_NS slice.
+    wk2.signal();
+    if !ring.push_poll_wake(wk2, 802u64) { return 10i32 }
+    if ring.sq_pending_count() != 1u32 { return 11i32 }
+    let t1: u64 = std.perf.now_ns();
+    let rc2: i32 = ring.submit_and_wait(1u32);
+    let took2: u64 = std.perf.now_ns() - t1;
+    if rc2 != 1i32 { return 12i32 }
+    if took2 >= 15_000_000u64 { return 13i32 }
+    if ring.sq_pending_count() != 0u32 { return 14i32 }
+    let flushed: std.sys.UringCqe = ring.pop_cqe();
+    ring.commit_cq();
+    if !flushed.ok || flushed.user_data != 802u64 || flushed.res <= 0 { return 15i32 }
+
+    // Already-cancelled scope (b): an idle wait (to_submit == 0, min_complete == 1) must throttle
+    // for one CANCEL_POLL_SLICE_NS (~20 ms) slice and return -EINTR rather than spinning.
+    let t2: u64 = std.perf.now_ns();
+    let rc3: i32 = ring.submit_and_wait(1u32);
+    let took3: u64 = std.perf.now_ns() - t2;
+    if rc3 != -std.os.EINTR { return 18i32 }
+    if took3 < 10_000_000u64 || took3 >= 500_000_000u64 { return 19i32 }
+
+    // Non-blocking submit_and_wait(0) stays non-EINTR even while cancelled.
+    if ring.submit_and_wait(0u32) < 0 { return 16i32 }
+
+    // Exercise close-drain with an inflight op under an already-cancelled scope (must not hang or abort early).
+    match std.sys.Net.native_fd(listener) {
+        .Some { value: lnat } => {
+            if ring.push_accept(lnat, 803u64) {
+                let _ = ring.submit_and_wait(0u32);
+            }
+        },
+        .None => return 17i32,
+    }
+    0i32
+}
+
+priv fn ut_run_cancel_round(trackable: bool) -> i32 needs { std.tasks.Tasks, std.sys.Net } {
+    let about: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32);
+    let res: i32 = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token();
+        let waiter = fork { ut_run_cancel_waiter(about, trackable) };
+        let spins: u64 = 0u64;
+        while std.sync.Atomic.load(about, std.sync.Ordering.Acquire) == 0u32 && spins < 5000u64 {
+            spins += 1u64;
+            let _ = tok.wait_timeout(1_000_000u64);
+        }
+        let _ = tok.wait_timeout(50_000_000u64);
+        tok.cancel();
+        match std.tasks.Task.join(move waiter) {
+            .Ok { value: v } => v,
+            .Err { .. } => 99i32,
+        }
+    };
+    let _ = std.sync.Atomic.into_inner<u32>(move about);
+    res
+}
+
+test "Uring: slice selector, internal wake tag disjointness, and leading wake CQE drain" {
+    assert uring_select_wait_slice_ns(0u64, 0u64) == 0u64;
+    assert uring_select_wait_slice_ns(5_000_000u64, 0u64) == 5_000_000u64;
+    assert uring_select_wait_slice_ns(0u64, 20_000_000u64) == 20_000_000u64;
+    assert uring_select_wait_slice_ns(5_000_000u64, 20_000_000u64) == 5_000_000u64;
+    assert uring_select_wait_slice_ns(50_000_000u64, 20_000_000u64) == 20_000_000u64;
+
+    assert (URING_INTERNAL_WAKE_TAG & URING_TAG_MASK) == URING_INTERNAL_WAKE_TAG;
+    assert URING_INTERNAL_WAKE_TAG != URING_SEND_UD_BIT;
+    assert URING_INTERNAL_WAKE_TAG != URING_ACCEPT_UD_BIT;
+    assert URING_INTERNAL_WAKE_TAG != URING_RECV_UD_BIT;
+    assert URING_INTERNAL_WAKE_TAG != URING_INTERNAL_CANCEL_UD;
+
+    let cqes_buf: u64 = std.rt.cell_alloc_aligned(128u64, 16u64);
+    assert cqes_buf != 0u64;
+    defer { std.rt.cell_free_aligned(cqes_buf, 16u64) };
+    uring_zero_page(cqes_buf, 128u64);
+
+    let ring: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, 0u32, 4u32, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move ring) };
+    ring.cancel_poll_gen = 3u64;
+    ring.cancel_poll_armed = true;
+
+    // 0: matching internal wake CQE -> drained by uring_drain_leading_wake, clears cancel_poll_armed.
+    ut_write_cqe(cqes_buf, 0u32, URING_INTERNAL_WAKE_TAG | 3u64, 1, 0u32);
+    // 1: close-cancel CQE -> NOT drained by uring_drain_leading_wake (drain_close_cqes owns it).
+    ut_write_cqe(cqes_buf, 1u32, URING_INTERNAL_CANCEL_UD, 0, 0u32);
+    // 2: stale-generation internal wake CQE -> counted by uring_scan_wake, does not clear gen 4.
+    ut_write_cqe(cqes_buf, 2u32, URING_INTERNAL_WAKE_TAG | 2u64, 1, 0u32);
+    // 3: caller CQE -> preserved.
+    ut_write_cqe(cqes_buf, 3u32, 42u64, 9, 0u32);
+
+    let (drained1, err1): (bool, bool) = uring_drain_leading_wake(mut ring);
+    assert drained1 && !err1;
+    assert !ring.cancel_poll_armed;
+    let (h1, _, _, _): (u32, u32, u16, bool) = uring_fake_cq_state(ring);
+    assert h1 == 1u32;
+
+    ring.cancel_poll_gen = 4u64;
+    ring.cancel_poll_armed = true;
+    let (wakes1, scan_err1): (u32, bool) = uring_scan_wake(mut ring);
+    assert wakes1 == 1u32 && !scan_err1;
+    assert ring.cancel_poll_armed;
+
+    // pop_cqe skips both URING_INTERNAL_CANCEL_UD and URING_INTERNAL_WAKE_TAG, delivering 42.
+    let got: std.sys.UringCqe = ring.pop_cqe();
+    assert got.ok && got.user_data == 42u64 && got.res == 9 && !got.has_send_buf;
+    assert !ring.pop_cqe().ok;
+
+    // Matching-generation wake CQE: -ECANCELED clears armed without flagging poll_err;
+    // a non-cancel negative res (e.g. -9 / -EBADF) flags poll_err; stale gen flags neither.
+    let err_ring: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, 0u32, 1u32, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move err_ring) };
+    err_ring.cancel_poll_gen = 5u64;
+    err_ring.cancel_poll_armed = true;
+    ut_write_cqe(cqes_buf, 0u32, URING_INTERNAL_WAKE_TAG | 5u64, -125i32, 0u32);
+    let (d_can, e_can): (bool, bool) = uring_drain_leading_wake(mut err_ring);
+    assert d_can && !e_can && !err_ring.cancel_poll_armed;
+
+    let bad_ring: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, 0u32, 2u32, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move bad_ring) };
+    bad_ring.cancel_poll_gen = 6u64;
+    bad_ring.cancel_poll_armed = true;
+    ut_write_cqe(cqes_buf, 0u32, 99u64, 0i32, 0u32);
+    ut_write_cqe(cqes_buf, 1u32, URING_INTERNAL_WAKE_TAG | 6u64, -9i32, 0u32);
+    let (w_bad, e_bad): (u32, bool) = uring_scan_wake(mut bad_ring);
+    assert w_bad == 1u32 && e_bad && !bad_ring.cancel_poll_armed;
+
+    let stale_ring: std.sys.Uring = uring_fake_cq_new(cqes_buf, 7u32, 0u32, 1u32, 0u64, 0u64, 0u32);
+    defer { uring_fake_drop(move stale_ring) };
+    stale_ring.cancel_poll_gen = 7u64;
+    stale_ring.cancel_poll_armed = true;
+    ut_write_cqe(cqes_buf, 0u32, URING_INTERNAL_WAKE_TAG | 6u64, -9i32, 0u32);
+    let (d_stale, e_stale): (bool, bool) = uring_drain_leading_wake(mut stale_ring);
+    assert d_stale && !e_stale && stale_ring.cancel_poll_armed;
+
+    // Rewinding an unsubmitted trailing internal POLL_ADD works across u32 wraparound and leaves
+    // caller SQEs untouched.
+    let sqes_buf: u64 = std.rt.cell_alloc_aligned(256u64, 64u64);
+    let head_buf: u64 = std.rt.cell_alloc_aligned(16u64, 16u64);
+    let tail_buf: u64 = std.rt.cell_alloc_aligned(16u64, 16u64);
+    let ts_buf: u64 = std.rt.cell_alloc_aligned(64u64, 16u64);
+    assert sqes_buf != 0u64 && head_buf != 0u64 && tail_buf != 0u64 && ts_buf != 0u64;
+    defer { std.rt.cell_free_aligned(sqes_buf, 64u64) };
+    defer { std.rt.cell_free_aligned(head_buf, 16u64) };
+    defer { std.rt.cell_free_aligned(tail_buf, 16u64) };
+    defer { std.rt.cell_free_aligned(ts_buf, 16u64) };
+    uring_zero_page(sqes_buf, 256u64);
+    std.rt.atomic_store_at<u32>(head_buf, 0xffff_fffeu32, std.sync.Ordering.Release);
+    std.rt.atomic_store_at<u32>(tail_buf, 0u32, std.sync.Ordering.Release);
+    let sq_ring: std.sys.Uring = uring_fake_new(sqes_buf, head_buf, tail_buf, ts_buf, 64u64, 4u32, 3u32, 0u32, 0xffff_fffeu32);
+    defer { uring_fake_drop(move sq_ring) };
+    sq_ring.sq_pending = 2u32;
+    sq_ring.cancel_poll_gen = 8u64;
+    sq_ring.cancel_poll_armed = true;
+    uring_store_u64(sqes_buf + 2u64 * 64u64, 32u64, 77u64);
+    uring_store_u64(sqes_buf + 3u64 * 64u64, 32u64, URING_INTERNAL_WAKE_TAG | 8u64);
+    uring_rewind_cancel_poll(mut sq_ring);
+    let (_, st_after, tl_after, _): (u32, u32, u32, u32) = uring_sq_state(sq_ring);
+    assert st_after == 0xffff_ffffu32 && tl_after == 0xffff_ffffu32;
+    assert sq_ring.sq_pending_count() == 1u32 && !sq_ring.cancel_poll_armed;
+    // Trailing caller SQE is not rewound even if cancel_poll_armed is set (already submitted earlier).
+    sq_ring.cancel_poll_armed = true;
+    uring_rewind_cancel_poll(mut sq_ring);
+    let (_, st_keep, tl_keep, _): (u32, u32, u32, u32) = uring_sq_state(sq_ring);
+    assert st_keep == 0xffff_ffffu32 && tl_keep == 0xffff_ffffu32;
+    assert sq_ring.sq_pending_count() == 1u32 && sq_ring.cancel_poll_armed;
+}
+
+test "Uring: width-1 PoolTasks submit_and_wait hands off P instead of deadlocking" {
+    if !std.os.linux() { return }
+    provide { UringTestProcSys } {
+        let pid: i32 = UringTestProcSys.fork();
+        assert pid >= 0;
+        if pid == 0 {
+            let _ = UringTestProcSys.alarm(10u32);
+            let code: i32 = ut_width1_handoff_child();
+            UringTestProcSys.exit_now(code);
+        }
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                std.os.Attempt.Done(UringTestProcSys.waitpid(pid, mut st, 0)?)
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            };
+            if std.os.settle(got)? is .Some(_) { break }
+        }
+        assert (st.value & 127) == 0;
+        assert ((st.value >> 8) & 255) == 0;
+    }
+}
+
+test "Uring: submit_and_wait(0) skips enter_blocking and submit_and_wait(1) enters once" {
+    if !std.os.linux() { return }
+    if !ut_uring_available() { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        let rc: i32 = scope {
+            let t = fork { ut_check_blocking_entries() };
+            match std.tasks.Task.join(move t) {
+                .Ok { value: v } => v,
+                .Err { .. } => -1i32,
+            }
+        };
+        assert rc == 0i32;
+
+        // Outside any scope, blocking wait attaches no cancel wake cell.
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => std.Option.None,
+        };
+        let ring: std.sys.Uring = match move ropt {
+            .Some { value: u } => u,
+            .None => return,
+        };
+        defer { std.sys.Uring.close(move ring) };
+        assert ring.push_timeout(2_000_000u64, 702u64);
+        assert ring.submit_and_wait(1u32) >= 0;
+        assert ring.cancel_wake_cell == 0u64;
+    }
+}
+
+test "Uring: scope cancellation wakes submit_and_wait promptly (trackable and EXT_ARG sliced), throttles already-cancelled waits, and leaks no fds" {
+    if !std.os.linux() { return }
+    if !ut_uring_available() { return }
+    let low_before: i32 = ut_peek_low_fd();
+    assert low_before >= 0;
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        assert ut_run_cancel_round(true) == 0i32;
+        assert ut_run_cancel_round(false) == 0i32;
+
+        // Stale cancellation signal left on a ring reused outside any scope must not cut a wait short.
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let ropt: std.Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => std.Option.None,
+        };
+        let ring: std.sys.Uring = match move ropt {
+            .Some { value: u } => u,
+            .None => return,
+        };
+        defer { std.sys.Uring.close(move ring) };
+        scope {
+            assert ring.push_timeout(1_000_000u64, 901u64);
+            let _ = ring.submit_and_wait(1u32);
+            let _ = ring.pop_cqe();
+            ring.commit_cq();
+        };
+        assert ring.cancel_wake_cell != 0u64;
+        std.rt.poll_cancel_wake(ring.cancel_wake_cell);
+        assert ring.push_timeout(40_000_000u64, 902u64);
+        let t0: u64 = std.perf.now_ns();
+        let rc: i32 = ring.submit_and_wait(1u32);
+        let took: u64 = std.perf.now_ns() - t0;
+        assert rc >= 0;
+        assert took >= 25_000_000u64;
+        let cqe: std.sys.UringCqe = ring.pop_cqe();
+        ring.commit_cq();
+        assert cqe.ok && cqe.user_data == 902u64 && cqe.res == -62;
+    }
+
+    assert ut_peek_low_fd() == low_before;
+}
+
+priv fn ut_pbuf_resv_zeroed(reg: u64) -> bool {
+    uring_load_u64(reg, 16u64) == 0u64 && uring_load_u64(reg, 24u64) == 0u64 && uring_load_u64(reg, 32u64) == 0u64
+}
+
+test "Uring: io_uring_buf_reg layout matches the kernel ABI and clears stale bytes" {
+    let reg: u64 = std.rt.cell_alloc_aligned(64u64, 8u64);
+    assert reg != 0u64;
+    defer { std.rt.cell_free_aligned(reg, 8u64) };
+    for i: u64 in 0u64..8u64 { uring_store_u64(reg, i * 8u64, 0xffff_ffff_ffff_ffffu64) }
+
+    uring_write_pbuf_reg(reg, 0x7000_1000u64, URING_PBUF_COUNT, 0u64);
+    assert uring_load_u64(reg, 0u64) == 0x7000_1000u64;
+    // ring_entries (u32) = 128, bgid (u16) = 0, flags (u16) = 0.
+    assert uring_load_u64(reg, 8u64) == 128u64;
+    for i: u64 in 2u64..5u64 { assert uring_load_u64(reg, i * 8u64) == 0u64 }
+
+    uring_write_pbuf_reg(reg, 0u64, 0u32, 1u64);
+    assert uring_load_u64(reg, 0u64) == 0u64 && uring_load_u64(reg, 8u64) == 0u64;
+    assert uring_load_u64(reg, 16u64) == 0u64 && uring_load_u64(reg, 24u64) == 0u64;
+    assert uring_load_u64(reg, 32u64) == 1u64;
+}
+
+test "Uring: buffer ring registers on kernels with an inverted reserved-field check" {
+    let reg: u64 = std.rt.cell_alloc_aligned(64u64, 8u64);
+    assert reg != 0u64;
+    defer { std.rt.cell_free_aligned(reg, 8u64) };
+    // Correct kernel: the valid all-zero form is accepted first time.
+    let correct: std.Option<u64> = uring_register_pbuf(reg, 4096u64, { r => if ut_pbuf_resv_zeroed(r) { 0i32 } else { std.os.EINVAL } });
+    assert (correct ?? 99u64) == 0u64;
+    // Inverted check: accepted once a reserved word is set, with the other fields unchanged.
+    let inverted: std.Option<u64> = uring_register_pbuf(reg, 4096u64, { r => if ut_pbuf_resv_zeroed(r) { std.os.EINVAL } else { 0i32 } });
+    assert (inverted ?? 99u64) == 1u64;
+    assert uring_load_u64(reg, 0u64) == 4096u64 && uring_load_u64(reg, 8u64) == 128u64;
+    // Real refusals still fail, and only `EINVAL` is retried.
+    assert uring_register_pbuf(reg, 4096u64, { _ => std.os.EINVAL }) is std.Option.None;
+    assert uring_register_pbuf(reg, 4096u64, { r => if ut_pbuf_resv_zeroed(r) { std.os.ENOMEM } else { 0i32 } }) is std.Option.None;
+}
+
+test "Uring: live multishot recv keeps delivering as buffers are recycled past the pool size" {
+    if !std.os.linux() || !ut_uring_available() { return }
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?;
+        defer { std.sys.Net.close(move listener) ?? () };
+        let port: u16 = std.sys.Net.local_port(listener)?;
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.Option.None)?;
+        defer { std.sys.Net.close(move client) ?? () };
+        let server: std.os.Fd = std.sys.Net.accept(listener)?;
+        defer { std.sys.Net.close(move server) ?? () };
+        let nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(server) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let ring: std.sys.Uring = match std.sys.Uring.open(nat) {
+            .Some { value: u } => u,
+            .None => { assert false; return },
+        };
+        defer { std.sys.Uring.close(move ring) };
+
+        assert ring.push_recv_mshot(nat, 7u64);
+        let got: std.bytes.Bytes = std.bytes.Bytes.new();
+        // One buffer per round trip, so every buffer is handed out more than twice.
+        for round: u32 in 0u32..300u32 {
+            std.sys.Net.send(client, b"ping")?;
+            // A signal can end a wait early.
+            let cqe: std.sys.UringCqe = loop {
+                let rc: i32 = ring.submit_and_wait(1u32);
+                assert rc >= 0 || rc == -std.os.EINTR;
+                let next: std.sys.UringCqe = ring.pop_cqe();
+                if next.ok { break next }
+            };
+            ring.commit_cq();
+            assert cqe.user_data == 7u64 && cqe.res == 4;
+            assert (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 && (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32;
+            let bid: u16 = (cqe.flags >> 16u32).to_u16();
+            got.clear();
+            ring.copy_buf_into(bid, 4u32, mut got);
+            assert std.bytes.eq(got.view_of(), b"ping");
+            ring.recycle_buf(bid);
+        }
+    }
+}
+
+test "Uring: IORING_ENTER_NO_IOWAIT flag gating and UAPI bit positions" {
+    let feat_bit: u32 = 1 << 17
+    let enter_bit: u32 = 1 << 7
+    assert URING_FEAT_NO_IOWAIT == feat_bit
+    assert URING_ENTER_NO_IOWAIT == enter_bit
+
+    assert uring_iowait_from_features(0) == .Default
+    assert uring_iowait_from_features(URING_FEAT_SINGLE_MMAP | URING_FEAT_EXT_ARG) == .Default
+    assert uring_iowait_from_features(std.u32.MAX ^ URING_FEAT_NO_IOWAIT) == .Default
+    assert uring_iowait_from_features(URING_FEAT_NO_IOWAIT) == .Suppress
+    let with_feat = URING_FEAT_SINGLE_MMAP | URING_FEAT_EXT_ARG | URING_FEAT_NO_IOWAIT
+    assert uring_iowait_from_features(with_feat) == .Suppress
+    assert uring_iowait_from_features(std.u32.MAX) == .Suppress
+
+    let get_ext = URING_ENTER_GETEVENTS | URING_ENTER_EXT_ARG
+    assert uring_enter_flags(0, .Default) == 0
+    assert uring_enter_flags(URING_ENTER_GETEVENTS, .Default) == URING_ENTER_GETEVENTS
+    assert uring_enter_flags(get_ext, .Default) == get_ext
+
+    let get_no_io = URING_ENTER_GETEVENTS | URING_ENTER_NO_IOWAIT
+    let get_ext_no_io = get_ext | URING_ENTER_NO_IOWAIT
+    assert uring_enter_flags(0, .Suppress) == 0
+    assert uring_enter_flags(URING_ENTER_EXT_ARG, .Suppress) == URING_ENTER_EXT_ARG
+    assert uring_enter_flags(URING_ENTER_GETEVENTS, .Suppress) == get_no_io
+    assert uring_enter_flags(get_ext, .Suppress) == get_ext_no_io
+    assert uring_enter_flags(get_no_io, .Suppress) == get_no_io
+}
+
+/// Waits on `ring` for one CQE, retrying `EINTR` and empty-CQ returns up to 1024 times.
+priv fn ut_wait_one_cqe(mut ring: std.sys.Uring) -> std.sys.UringCqe {
+    let attempts: u32 = 0
+    let cqe = loop {
+        assert attempts < 1024
+        attempts += 1
+        let rc = ring.submit_and_wait(1)
+        assert rc >= 0 || rc == -std.os.EINTR
+        let next = ring.pop_cqe()
+        if next.ok { break next }
+    }
+    ring.commit_cq()
+    cqe
+}
+
+test "Uring: live open matches kernel IORING_FEAT_NO_IOWAIT and enters cleanly" {
+    if !std.os.linux() { return }
+    if !ut_uring_available() { return }
+    let features: u32 = 0
+    {
+        let params = std.rt.cell_alloc_aligned(128, 8)
+        assert params != 0
+        defer std.rt.cell_free_aligned(params, 8)
+        let probe_fd = uring_try_setup(params, 1, URING_SETUP_CQSIZE)
+        assert probe_fd >= 0
+        defer uring_close_raw_fd(probe_fd)
+        features = uring_load_u32(params, 20)
+    }
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let nat = match std.sys.Net.native_fd(listener) {
+            .Some { value: n } => n,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let ring = match std.sys.Uring.open(nat) {
+            .Some { value: u } => u,
+            .None => {
+                assert false
+                return
+            },
+        }
+        defer std.sys.Uring.close(move ring)
+
+        assert ring.iowait == uring_iowait_from_features(features)
+        assert ring.push_timeout(1_000_000, 11)
+        assert ring.submit_and_wait(0) >= 0
+        let plain = ut_wait_one_cqe(mut ring)
+        assert plain.user_data == 11
+        assert plain.res == -URING_LINUX_ETIME
+        assert uring_flush_cq_events(mut ring) >= 0
+
+        let (sub_rc, _) = uring_enter_once(mut ring, 0, 0, 0, 0)
+        assert sub_rc == 0 || sub_rc == -std.os.EINTR
+        let (get_rc, _) = uring_enter_once(mut ring, 0, 0, URING_ENTER_GETEVENTS, 0)
+        assert get_rc == 0 || get_rc == -std.os.EINTR
+        let (ext_rc, _) = uring_enter_once(mut ring, 0, 1, URING_ENTER_GETEVENTS, 1_000_000)
+        assert ext_rc == -URING_LINUX_ETIME || ext_rc == -std.os.EINTR
+
+        scope {
+            assert ring.push_timeout(1_000_000, 12)
+            let sliced = ut_wait_one_cqe(mut ring)
+            assert sliced.user_data == 12
+            assert sliced.res == -URING_LINUX_ETIME
+        }
+    }
+}

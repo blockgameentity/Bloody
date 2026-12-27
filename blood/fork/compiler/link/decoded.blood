@@ -1,0 +1,127 @@
+namespace blood.link;
+
+@derive(bind.Pack, Copy)
+pub enum ProcessUse { Absent, Used }
+
+@derive(bind.Pack)
+pub struct DecodedClosed {
+    function: compiler.BirFunction
+    types: Vec<compiler.BirTypeNode>
+    refs: Vec<Option<DefRef>>
+    process: ProcessUse
+}
+
+pub struct RuntimeMarkerFault { item: str, gap: blood.Unsupported }
+
+priv fn intern_ref(mut refs: Vec<Option<DefRef>>, id: UnitId) -> u32 {
+    let want = DefRef.Unit { id }
+    let hit: Option<u32> = for i in 0..refs.len() {
+        if refs[i] is Option.Some(value) && value == want { break Option.Some(i.to_u32()) }
+    } else { Option.None }
+    match hit {
+        Option.Some(value) => value
+        Option.None => { let idx = refs.len().to_u32(); refs.push(Option.Some(want)); idx }
+    }
+}
+
+priv fn rt_rewrite_op(op: compiler.BirOp, mut refs: Vec<Option<DefRef>>, rt: Map<str, UnitId>) -> (Option<compiler.BirOp>, ProcessUse) fails { RuntimeMarkerFault } {
+    match op {
+        .CCall { dst, errno, sig, args } => match rt_marker_of(sig) {
+            .None => (.None, .Absent)
+            .Some(row) => {
+                if errno is .Some(_) || sig.errno || !(sig.ret is .NullableCStr) || sig.params.len() != 1 || args.len() != 1 {
+                    fail RuntimeMarkerFault { item: row.helper.clone(), gap: link_gap(blood.Construct.LinkRuntime, 807) }
+                }
+                let uid = rt.lookup(row.helper) ?? fail RuntimeMarkerFault { item: row.helper.clone(), gap: link_gap(blood.Construct.LinkRuntime, 806) }
+                let call = compiler.BirOp.Call { dst, callee: intern_ref(mut refs, uid), args: args.clone() }
+                (.Some(call), .Used)
+            }
+        }
+        .PerfCounter { dst, counter: .NowNs } => {
+            let uid = rt.lookup(RT_CLOCK) ?? fail RuntimeMarkerFault { item: RT_CLOCK, gap: link_gap(blood.Construct.LinkRuntime, 806) }
+            (.Some(.Call { dst, callee: intern_ref(mut refs, uid), args: [] }), .Absent)
+        }
+        .PerfCounter { dst, counter: .Steps } => {
+            // Native backends (LLVM and direct asm) have no monotonic step counter and always
+            // lower Steps to 0; folding runs only on native decode, never before the BIR VM.
+            (.Some(.Const { dst, value: .Scalar { scalar: .U64, bits: 0 } }), .Absent)
+        }
+        _ => (.None, .Absent)
+    }
+}
+
+/// Rewrite a native-decoded body's runtime-marker `CCall`s, `PerfCounter.NowNs`, and
+/// `PerfCounter.Steps` (folded to `0u64`) in place; every other instruction is read by borrow and
+/// never copied. `BirOp.RtStateGet` slot operands resolve through `BirOp.Const` and `const_u8`
+/// (`LoadConstDef` `(ref_index, u8_slot)` pairs), failing closed on unresolved slots.
+pub fn finish_decoded_consts(move f: compiler.BirFunction, move local_types: Vec<compiler.BirTypeNode>, move refs: Vec<Option<DefRef>>, rt_by_name: Map<str, UnitId>, const_u8: [(u32, u8)]) -> DecodedClosed fails { RuntimeMarkerFault } {
+    let (dec, _) = finish_decoded_consts_tracked(move f, move local_types, move refs, rt_by_name, const_u8)?
+    dec
+}
+
+/// `finish_decoded_consts` that also answers whether it rewrote any instruction: on `false` the
+/// answer's `function` and `types` are the decoded `f` and `local_types`, untouched.
+pub fn finish_decoded_consts_tracked(move f: compiler.BirFunction, move local_types: Vec<compiler.BirTypeNode>, move refs: Vec<Option<DefRef>>, rt_by_name: Map<str, UnitId>, const_u8: [(u32, u8)]) -> (DecodedClosed, bool) fails { RuntimeMarkerFault } {
+    let proc = ProcessUse.Absent
+    let has_state_get = false
+    let rewrote = false
+    for block in mut f.blocks {
+        for inst in mut block.insts {
+            let op = inst.op
+            if op is compiler.BirOp.RtStateGet { has_state_get = true }
+            let (rep, p) = rt_rewrite_op(op, mut refs, rt_by_name)?
+            if p is ProcessUse.Used { proc = ProcessUse.Used }
+            if rep is Option.Some(value) {
+                rewrote = true
+                inst.op = value
+            }
+        }
+    }
+    if proc is ProcessUse.Absent && has_state_get && rt_fn_state_get_reads_process(f, const_u8) {
+        proc = ProcessUse.Used
+    }
+    (DecodedClosed { function: f, types: local_types, refs, process: proc }, rewrote)
+}
+
+/// `finish_decoded_consts` with no baked constant map (so `LoadConstDef` slots fail closed).
+pub fn finish_decoded(move f: compiler.BirFunction, move local_types: Vec<compiler.BirTypeNode>, move refs: Vec<Option<DefRef>>, rt_by_name: Map<str, UnitId>) -> DecodedClosed fails { RuntimeMarkerFault } {
+    finish_decoded_consts(move f, move local_types, move refs, rt_by_name, [])?
+}
+
+pub fn decoded_nocapture(f: compiler.BirFunction, move types: Vec<compiler.BirTypeNode>) -> bool {
+    let m = compiler.BirModule { types, ..compiler.empty_module() }
+    let memo = compiler.abi_memo(m)
+    compiler.body_nocapture(m, mut memo, f)
+}
+
+pub fn step_count_flag(dec: DecodedClosed, counted: bool) -> compiler.StepCount {
+    match dec.function.budget {
+        Option.Some(bg) => match bg.max_steps {
+            Option.Some(limit) => compiler.StepCount.Own { limit }
+            Option.None => if counted { compiler.StepCount.Shared } else { compiler.StepCount.Off }
+        }
+        Option.None => if counted { compiler.StepCount.Shared } else { compiler.StepCount.Off }
+    }
+}
+
+/// Direct body edits can change the borrow proof, the `@cold` mark or the proved effect summary
+/// without changing the machine calling convention. Callers still observe the complete ABI.
+/// Packs `CalleeAbi`'s fields directly in `@derive(bind.Pack)` declaration order (with `id`
+/// prefixed and the four non-physical fields normalized) so callers never deep-clone `abi`.
+pub fn physical_signature(abi: CalleeAbi, failure: Option<FailureSet>) -> blood.Hash {
+    let CalleeAbi { id, params, return_type, caller_site, types, defs, body_nocapture: _, cold: _, memory: _, willreturn: _ } = abi
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(id, mut bytes.items)
+    bind.Pack.pack(id, mut bytes.items)
+    bind.Pack.pack(params, mut bytes.items)
+    bind.Pack.pack(return_type, mut bytes.items)
+    bind.Pack.pack(caller_site, mut bytes.items)
+    bind.Pack.pack(types, mut bytes.items)
+    bind.Pack.pack(defs, mut bytes.items)
+    bind.Pack.pack(false, mut bytes.items)
+    bind.Pack.pack(false, mut bytes.items)
+    bind.Pack.pack(compiler.FnMemory.Impure, mut bytes.items)
+    bind.Pack.pack(false, mut bytes.items)
+    bind.Pack.pack(failure, mut bytes.items)
+    blood.digest("b2.arm64.signature.v2", bytes.view_of())
+}

@@ -1,0 +1,680 @@
+namespace bsqlite
+
+// Targeted tests for lock-free gate reset/range-buffer handoff,
+// write_binding_int64 retained accounting, 8-byte header-cached FastRange refill,
+// try_step_fast_dml single-fallback outcome, exclusive_wal resident PK, and
+// fast_paths 1/0 parity.
+
+priv fn w9_open_wal(path: str, page_size: i64, fast: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = 0u64
+    let rc = match (try abi_open(path, ABI_WRITER)) {
+        .Ok(c) => publish_db(move c, mut db),
+        .Err(e) => abi_code(e),
+    }
+    if rc != ABI_OK || db == 0 { fail Error.Io }
+    let fp = if fast { b"PRAGMA bsqlite_fast_paths=1;" } else { b"PRAGMA bsqlite_fast_paths=0;" }
+    if api_exec(db, fp) != ABI_OK { fail Error.Io }
+    if page_size == 512 {
+        if api_exec(db, b"PRAGMA page_size=512; PRAGMA journal_mode=WAL;") != ABI_OK { fail Error.Io }
+    } else {
+        if api_exec(db, b"PRAGMA page_size=4096; PRAGMA journal_mode=WAL;") != ABI_OK { fail Error.Io }
+    }
+    db
+}
+
+priv fn w9_retained(st: u64) -> u64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let n = child.data[0].stmt.retained
+    put_child(move child)
+    n
+}
+
+priv fn w9_rb_state(st: u64) -> (u32, u32) fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let res = (child.data[0].stmt.rb_pos, child.data[0].stmt.rb_len)
+    put_child(move child)
+    res
+}
+
+priv fn w9_gate_word(st: u64) -> u64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let w = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(child.data[0].stmt.gate, |word: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(word, .Acquire)
+    })
+    put_child(move child)
+    w
+}
+
+priv fn w9_col_i64(st: u64, col: u32) -> i64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let out: Result<i64, Error> = match (try child.data[0].stmt.column(col)) {
+        .Ok(cell) => .Ok(abi_integer(cell)),
+        .Err(e) => .Err(e),
+    }
+    put_child(move child)
+    match out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn w9_col_ok(st: u64, col: u32) -> bool {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return false }
+    let ok = (try child.data[0].stmt.column(col)) is .Ok
+    put_child(move child)
+    ok
+}
+
+priv fn w9_col_type(st: u64, col: u32) -> u32 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let out: Result<u32, Error> = match (try child.data[0].stmt.column(col)) {
+        .Ok(cell) => .Ok(abi_kind(cell)),
+        .Err(e) => .Err(e),
+    }
+    put_child(move child)
+    match out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn w9_mix(h: u64, x: i64) -> u64 {
+    (h ^ x.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+}
+
+priv fn w9_scan_digest(st: u64, lo: i64, hi: i64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    assert abi_bind_int64(st, 1, lo) == ABI_OK
+    assert abi_bind_int64(st, 2, hi) == ABI_OK
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let n = 0u64
+    loop {
+        let rc = call_child(st, .Step)
+        if rc == ABI_DONE { break }
+        assert rc == ABI_ROW
+        let k0 = w9_col_type(st, 0)?
+        let k1 = w9_col_type(st, 1)?
+        h = w9_mix(w9_mix(h, k0.to_i64()), k1.to_i64())
+        if k0 != 5u32 { h = w9_mix(h, w9_col_i64(st, 0)?) }
+        if k1 != 5u32 { h = w9_mix(h, w9_col_i64(st, 1)?) }
+        n += 1
+    }
+    assert call_child(st, .Reset) == ABI_OK
+    (n, h)
+}
+
+test "bind_int64 overwrites all variants without leaking retained bytes" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let st = api_prepare(db, b"SELECT ?1, typeof(?1)")?
+        assert w9_retained(st)? == 0
+
+        // NULL -> INT -> INT
+        assert abi_bind(st, 1, .Null) == ABI_OK
+        assert w9_retained(st)? == 0
+        assert abi_bind_int64(st, 1, 42) == ABI_OK
+        assert w9_retained(st)? == 0
+        assert abi_bind_int64(st, 1, -9_000_000_000_000) == ABI_OK
+        assert w9_retained(st)? == 0
+        assert call_child(st, .Step) == ABI_ROW
+        assert w9_col_i64(st, 0)? == -9_000_000_000_000
+        assert call_child(st, .Reset) == ABI_OK
+
+        // REAL -> INT
+        assert abi_bind(st, 1, .Real(3.75)) == ABI_OK
+        assert w9_retained(st)? == 0
+        assert abi_bind_int64(st, 1, 7) == ABI_OK
+        assert w9_retained(st)? == 0
+
+        // TEXT -> INT and BLOB -> INT repeatedly across many iterations
+        let text_payload = b"hello-world-retained-text-0123456789"
+        let blob_payload = b"\x00\x01\x02\x03\xfe\xffblob-payload"
+        for i in 0i64..64i64 {
+            assert abi_bind(st, 1, .Text(text_payload)) == ABI_OK
+            assert w9_retained(st)? == text_payload.len
+            assert abi_bind_int64(st, 1, i) == ABI_OK
+            assert w9_retained(st)? == 0
+
+            assert abi_bind(st, 1, .Blob(blob_payload)) == ABI_OK
+            assert w9_retained(st)? == blob_payload.len
+            assert abi_bind_int64(st, 1, -i) == ABI_OK
+            assert w9_retained(st)? == 0
+        }
+        assert call_child(st, .Step) == ABI_ROW
+        assert w9_col_i64(st, 0)? == -63
+        assert w9_col_type(st, 0)? == 1u32
+        assert call_child(st, .Reset) == ABI_OK
+
+        // Bounds errors preserve prior retained accounting and integer binding.
+        assert abi_bind(st, 1, .Text(text_payload)) == ABI_OK
+        assert abi_bind_int64(st, 0, 1) == ABI_RANGE
+        assert abi_bind_int64(st, 2, 1) == ABI_RANGE
+        assert w9_retained(st)? == text_payload.len
+        assert abi_bind_int64(st, 1, 99) == ABI_OK
+        assert w9_retained(st)? == 0
+
+        assert call_child(st, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "statement reset enforces gate busy, clears parent error diag, and covers all states" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10), (2, 20);") == ABI_OK
+        let sel = api_prepare(db, b"SELECT v FROM t WHERE id = ?1")?
+        let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2)")?
+        let bad = api_prepare(db, b"SELECT abs(?1)")?
+
+        // READY reset (clean and after ABI_RANGE child diag)
+        assert call_child(sel, .Reset) == ABI_OK
+        assert abi_bind_int64(sel, 9, 1) == ABI_RANGE
+        assert call_child(sel, .Reset) == ABI_OK
+        let buf: [u8; 4] = [0, 0, 0, 0]
+        let needed = 0u64
+        assert read_diagnostic(sel, mut buf, mut needed) == ABI_OK && buf[0] == 'n'
+
+        // ROW reset (.SingleRow)
+        assert abi_bind_int64(sel, 1, 1) == ABI_OK
+        assert call_child(sel, .Step) == ABI_ROW
+        assert w9_col_i64(sel, 0)? == 10
+        assert call_child(sel, .Reset) == ABI_OK
+        assert !w9_col_ok(sel, 0)
+
+        // DONE reset must still return ABI_BUSY while DB_KEY is claimed.
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        assert abi_bind_int64(ins, 1, 3) == ABI_OK
+        assert abi_bind_int64(ins, 2, 30) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        let held = match claim_db(db) { .Ok(h) => move h, .Err(_) => fail Error.Io }
+        let busy_rc = call_child(ins, .Reset)
+        let busy_ready_rc = call_child(sel, .Reset)
+        put_db(move held)
+        assert busy_rc == ABI_BUSY && busy_ready_rc == ABI_BUSY
+        assert call_child(ins, .Reset) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        // DONE reset on `ins` must clear a dirty parent diagnostic (GATE_DIRTY).
+        assert abi_bind_int64(ins, 1, 4) == ABI_OK
+        assert abi_bind_int64(ins, 2, 40) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        assert api_exec(db, b"SELECT abs(-9223372036854775808);") == abi_code(.IntegerOverflow)
+        assert read_diagnostic(db, mut buf, mut needed) == ABI_OK && buf[0] == 'i'
+        assert call_child(ins, .Reset) == ABI_OK
+        assert read_diagnostic(db, mut buf, mut needed) == ABI_OK && buf[0] == 'n'
+
+        // ERROR reset returns the stored error once while moving back to .Ready;
+        // a subsequent clean reset succeeds via gate and clears both diagnostics.
+        assert abi_bind_int64(bad, 1, std.i64.MIN) == ABI_OK
+        assert call_child(bad, .Step) == abi_code(.IntegerOverflow)
+        assert read_diagnostic(db, mut buf, mut needed) == ABI_OK && buf[0] == 'i'
+        assert call_child(bad, .Reset) == abi_code(.IntegerOverflow)
+        assert read_diagnostic(bad, mut buf, mut needed) == ABI_OK && buf[0] == 'i'
+        assert call_child(bad, .Reset) == ABI_OK
+        assert read_diagnostic(bad, mut buf, mut needed) == ABI_OK && buf[0] == 'n'
+        assert read_diagnostic(db, mut buf, mut needed) == ABI_OK && buf[0] == 'n'
+
+        assert call_child(sel, .Finish) == ABI_OK
+        assert call_child(ins, .Finish) == ABI_OK
+        assert call_child(bad, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "column_int64 coercion and stale reads across reset, done, and buffered rows" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let st = api_prepare(db, b"SELECT NULL, 123, -7.9, '  +58px', 'nope', x'2d3139'")?
+        assert !w9_col_ok(st, 0)
+        assert call_child(st, .Step) == ABI_ROW
+        assert w9_col_i64(st, 0)? == 0
+        assert w9_col_i64(st, 1)? == 123
+        assert w9_col_i64(st, 2)? == -7
+        assert w9_col_i64(st, 3)? == 58
+        assert w9_col_i64(st, 4)? == 0
+        assert w9_col_i64(st, 5)? == -19
+        assert call_child(st, .Step) == ABI_DONE
+        assert !w9_col_ok(st, 1)
+        assert call_child(st, .Reset) == ABI_OK
+        assert !w9_col_ok(st, 1)
+        assert call_child(st, .Finish) == ABI_OK
+
+        // Verify coercion and text-bytes on buffered FastRange rows advance cleanly.
+        assert api_exec(db, b"CREATE TABLE r(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO r VALUES(?1, ?2)")?
+        for i in 1i64..41i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert abi_bind_int64(ins, 2, i * 10) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        let sel = api_prepare(db, b"SELECT id, v FROM r WHERE id BETWEEN ?1 AND ?2")?
+        assert abi_bind_int64(sel, 1, 1) == ABI_OK
+        assert abi_bind_int64(sel, 2, 40) == ABI_OK
+        let txt: [u8; 16] = [0; 16]
+        let tlen = 0u64
+        for expected in 1i64..41i64 {
+            assert call_child(sel, .Step) == ABI_ROW
+            assert w9_col_i64(sel, 0)? == expected
+            assert w9_col_i64(sel, 1)? == expected * 10
+            if expected == 5 || expected == 20 || expected == 40 {
+                assert abi_column_bytes(sel, 1, false, mut txt, mut tlen) == ABI_OK && tlen >= 2
+            }
+        }
+        assert call_child(sel, .Step) == ABI_DONE
+        assert !w9_col_ok(sel, 0)
+        assert !w9_col_ok(sel, 1)
+        assert call_child(sel, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "FastRange buffer fills, refills past 128, handles mid-buffer reset and concurrent writer" {
+    provide { std.sys.MemFs } {
+        // 4096-byte WAL page fits >200 narrow rows on one leaf to exercise RANGE_BUF_CAP=128 refill.
+        let db = w9_open_wal("/w9_buf.db", 4096, true)?
+        assert api_exec(db, b"CREATE TABLE b(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO b VALUES(?1, ?2)")?
+        for i in 1i64..321i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert abi_bind_int64(ins, 2, i * 13 - 5) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        // Warm leaf into pool.
+        let pk = api_prepare(db, b"SELECT v FROM b WHERE id = ?1")?
+        assert abi_bind_int64(pk, 1, 1) == ABI_OK
+        assert call_child(pk, .Step) == ABI_ROW
+        assert call_child(pk, .Reset) == ABI_OK
+
+        let sel = api_prepare(db, b"SELECT id, v FROM b WHERE id BETWEEN ?1 AND ?2")?
+        // Empty, 1-row, 2-row, and full 320-row (crossing RANGE_BUF_CAP=128 + leaf boundary).
+        let (n0, _) = w9_scan_digest(sel, 900, 999)?
+        assert n0 == 0
+        let (n1, _) = w9_scan_digest(sel, 7, 7)?
+        assert n1 == 1
+        let (n2, _) = w9_scan_digest(sel, 7, 8)?
+        assert n2 == 2
+
+        assert abi_bind_int64(sel, 1, 1) == ABI_OK
+        assert abi_bind_int64(sel, 2, 320) == ABI_OK
+        // Rows 1..2 sit within 8 bytes of page end on a 4096-byte leaf, so fast_page_int8
+        // safely falls back on them; step until the interior buffer populates (<= row 6).
+        let cur_id = 0i64
+        let filled = 0u32
+        while cur_id < 6 {
+            cur_id += 1
+            assert call_child(sel, .Step) == ABI_ROW
+            assert w9_col_i64(sel, 0)? == cur_id
+            let (rp, rl) = w9_rb_state(sel)?
+            if rl != 0 {
+                assert rp == 0 && rl.to_u64() <= RANGE_BUF_CAP
+                filled = rl
+                break
+            }
+        }
+        assert filled > 10u32
+
+        // Pop 5 rows from the buffer lock-free, then interleave a PK lookup (invalidates rb_gate).
+        for _ in 0..5 {
+            cur_id += 1
+            assert call_child(sel, .Step) == ABI_ROW
+            assert w9_col_i64(sel, 0)? == cur_id
+        }
+        let (p_mid, _) = w9_rb_state(sel)?
+        assert p_mid == 5u32
+
+        assert abi_bind_int64(pk, 1, 50) == ABI_OK
+        assert call_child(pk, .Step) == ABI_ROW
+        assert w9_col_i64(pk, 0)? == 50 * 13 - 5
+        assert call_child(pk, .Reset) == ABI_OK
+
+        // Also claim_db while sel has buffered rows: step must return ABI_BUSY.
+        cur_id += 1
+        assert call_child(sel, .Step) == ABI_ROW && w9_col_i64(sel, 0)? == cur_id
+        cur_id += 1
+        assert call_child(sel, .Step) == ABI_ROW && w9_col_i64(sel, 0)? == cur_id
+        let held = match claim_db(db) { .Ok(h) => move h, .Err(_) => fail Error.Io }
+        let step_busy = call_child(sel, .Step)
+        put_db(move held)
+        assert step_busy == ABI_BUSY
+
+        // Interleave an UPDATE while sel is mid-buffer (bumps gate seq & mutates higher row).
+        assert api_exec(db, b"UPDATE b SET v = 999999 WHERE id = 25;") == ABI_OK
+
+        // Remaining rows must arrive in exact order with no skip/dup,
+        // and row 25 reflects the in-tx UPDATE because gate invalidation flushes the buffer.
+        for expected in (cur_id + 1)..321i64 {
+            assert call_child(sel, .Step) == ABI_ROW
+            assert w9_col_i64(sel, 0)? == expected
+            let want = if expected == 25 { 999999 } else { expected * 13 - 5 }
+            assert w9_col_i64(sel, 1)? == want
+        }
+        assert call_child(sel, .Step) == ABI_DONE
+        let (_, lend) = w9_rb_state(sel)?
+        assert lend == 0u32
+        assert call_child(sel, .Reset) == ABI_OK
+
+        // Mid-buffer reset must leave frame_owner == 0 and allow immediate reuse.
+        assert abi_bind_int64(sel, 1, 1) == ABI_OK
+        assert abi_bind_int64(sel, 2, 100) == ABI_OK
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Reset) == ABI_OK
+        let (_, lrst) = w9_rb_state(sel)?
+        assert lrst == 0u32
+        let chk_owner = match claim_db(db) { .Ok(h) => move h, .Err(_) => fail Error.Io }
+        let fo = chk_owner.data[0].db.session.frame_owner
+        put_db(move chk_owner)
+        assert fo == 0u64
+        let (n100, _) = w9_scan_digest(sel, 1, 100)?
+        assert n100 == 100
+
+        // Mid-buffer finalize must cleanly release buffer and active reader.
+        assert abi_bind_int64(sel, 1, 1) == ABI_OK
+        assert abi_bind_int64(sel, 2, 100) == ABI_OK
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Step) == ABI_ROW
+        assert call_child(sel, .Finish) == ABI_OK
+        assert call_child(pk, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn w9_run_parity(fast: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let db = w9_open_wal(if fast { "/w9_pf.db" } else { "/w9_ps.db" }, 512, fast)?
+    // Table with 7 stored cols (hdr_len = 8) to exercise the exact 8-byte header cache mask,
+    // and varying integer widths (0, 1, 1B, 2B, 3B, 4B, 6B, 8B) plus NULL/REAL/TEXT/BLOB.
+    assert api_exec(db, b"CREATE TABLE h8(id INTEGER PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT);") == ABI_OK
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let ins = api_prepare(db, b"INSERT INTO h8 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+    for i in 1i64..181i64 {
+        assert abi_bind_int64(ins, 1, i) == ABI_OK
+        assert abi_bind_int64(ins, 2, i % 2) == ABI_OK
+        let v2 = if i < 20 { 0 }
+            else if i < 40 { 1 }
+            else if i < 65 { i - 50 }
+            else if i < 90 { i * 300 }
+            else if i < 115 { i * 1_000 }
+            else if i < 135 { i * 100_000 }
+            else if i < 160 { i * 100_000_000_000 }
+            else { -i * 10_000_000_000_000_000 }
+        assert abi_bind_int64(ins, 3, v2) == ABI_OK
+        assert abi_bind_int64(ins, 4, -i) == ABI_OK
+        assert abi_bind_int64(ins, 5, i * 7) == ABI_OK
+        assert abi_bind_int64(ins, 6, i % 11) == ABI_OK
+        assert abi_bind_int64(ins, 7, i * 19) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        assert call_child(ins, .Reset) == ABI_OK
+    }
+    assert call_child(ins, .Finish) == ABI_OK
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+    // Inject non-integer rows to trigger mid-page buffer bailout and resume.
+    assert api_exec(db, b"UPDATE h8 SET c2 = NULL WHERE id = 25;") == ABI_OK
+    assert api_exec(db, b"UPDATE h8 SET c2 = 3.5 WHERE id = 50;") == ABI_OK
+    assert api_exec(db, b"UPDATE h8 SET c2 = 'str' WHERE id = 75;") == ABI_OK
+    assert api_exec(db, b"UPDATE h8 SET c2 = x'0102' WHERE id = 100;") == ABI_OK
+
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let acc = 0xcbf2_9ce4_8422_2325u64
+    let q1 = api_prepare(db, b"SELECT id, c2 FROM h8 WHERE id BETWEEN ?1 AND ?2")?
+    let (n1, h1) = w9_scan_digest(q1, 1, 180)?
+    assert n1 == 180
+    let q2 = api_prepare(db, b"SELECT c6, c2 FROM h8 WHERE id BETWEEN ?1 AND ?2")?
+    let (n2, h2) = w9_scan_digest(q2, 1, 180)?
+    assert n2 == 180
+    let q3 = api_prepare(db, b"SELECT id, id FROM h8 WHERE id BETWEEN ?1 AND ?2")?
+    let (n3, h3) = w9_scan_digest(q3, 1, 180)?
+    assert n3 == 180
+    acc = w9_mix(w9_mix(w9_mix(acc, h1.to_i64()), h2.to_i64()), h3.to_i64())
+    assert call_child(q1, .Finish) == ABI_OK
+    assert call_child(q2, .Finish) == ABI_OK
+    assert call_child(q3, .Finish) == ABI_OK
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+
+    // Exclusive WAL autocommit PK (try_step_resident_in + finish_single_resident + reset_row_inline).
+    assert api_exec(db, b"PRAGMA locking_mode=EXCLUSIVE;") == ABI_OK
+    let pk = api_prepare(db, b"SELECT c6 FROM h8 WHERE id = ?1")?
+    let pk_miss = api_prepare(db, b"SELECT c6 FROM h8 WHERE id = ?1")?
+    for i in 1i64..41i64 {
+        assert abi_bind_int64(pk, 1, i * 4) == ABI_OK
+        assert call_child(pk, .Step) == ABI_ROW
+        acc = w9_mix(acc, w9_col_i64(pk, 0)?)
+        if i % 2 == 0 {
+            assert call_child(pk, .Step) == ABI_DONE
+        }
+        assert call_child(pk, .Reset) == ABI_OK
+    }
+    assert abi_bind_int64(pk_miss, 1, 99999) == ABI_OK
+    assert call_child(pk_miss, .Step) == ABI_DONE
+    assert call_child(pk_miss, .Reset) == ABI_OK
+    assert call_child(pk, .Finish) == ABI_OK
+    assert call_child(pk_miss, .Finish) == ABI_OK
+
+    // Toggle fast_paths off while statement is DONE, then back on.
+    let done_st = api_prepare(db, b"INSERT INTO h8 VALUES(500, 1, 2, 3, 4, 5, 6)")?
+    assert call_child(done_st, .Step) == ABI_DONE
+    assert api_exec(db, b"PRAGMA bsqlite_fast_paths=0;") == ABI_OK
+    assert call_child(done_st, .Reset) == ABI_OK
+    assert call_child(done_st, .Finish) == ABI_OK
+
+    assert close_handle(db) == ABI_OK
+    acc
+}
+
+test "fast_paths 1 and 0 parity across header cache, bailouts, and exclusive WAL PK" {
+    provide { std.sys.MemFs } {
+        let fast = w9_run_parity(true)?
+        let slow = w9_run_parity(false)?
+        assert fast == slow
+    }
+}
+
+test "try_step_fast_dml returns Fallback when declined and Skip on active reader" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE d(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO d VALUES(?1, ?2)")?
+        let sel = api_prepare(db, b"SELECT id FROM d")?
+
+        // When fast_dml declines (returns Ok(false), here via fast_paths=false guard),
+        // try_step_fast_dml returns .Fallback without consuming the statement so
+        // step_child finishes via step_owned_in (skip_fast_dml=true) with 1 row.
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        assert abi_bind_int64(ins, 1, 1) == ABI_OK
+        assert abi_bind_int64(ins, 2, 100) == ABI_OK
+        let child = match claim_child(ins) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let parent = match claim_db(db) {
+            .Ok(c) => move c,
+            .Err(_) => { put_child(move child); fail Error.Io }
+        }
+        parent.data[0].db.session.pager.fast_paths = false
+        let o1 = try_step_fast_dml(mut parent.data[0].db, mut child.data[0].stmt)
+        parent.data[0].db.session.pager.fast_paths = true
+        put_db(move parent)
+        put_child(move child)
+        assert o1 is .Fallback
+
+        // Full step executes once via fallback path; second row succeeds via FastDml .Done.
+        assert call_child(ins, .Step) == ABI_DONE
+        assert call_child(ins, .Reset) == ABI_OK
+        assert abi_bind_int64(ins, 1, 2) == ABI_OK
+        assert abi_bind_int64(ins, 2, 200) == ABI_OK
+        let child2 = match claim_child(ins) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let parent2 = match claim_db(db) {
+            .Ok(c) => move c,
+            .Err(_) => { put_child(move child2); fail Error.Io }
+        }
+        let o2 = try_step_fast_dml(mut parent2.data[0].db, mut child2.data[0].stmt)
+        put_db(move parent2)
+        put_child(move child2)
+        assert o2 is .Done
+        assert call_child(ins, .Reset) == ABI_OK
+
+        // With an active reader parked, try_step_fast_dml returns .Skip.
+        assert call_child(sel, .Step) == ABI_ROW
+        assert abi_bind_int64(ins, 1, 3) == ABI_OK
+        assert abi_bind_int64(ins, 2, 300) == ABI_OK
+        let child3 = match claim_child(ins) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        let parent3 = match claim_db(db) {
+            .Ok(c) => move c,
+            .Err(_) => { put_child(move child3); fail Error.Io }
+        }
+        let o3 = try_step_fast_dml(mut parent3.data[0].db, mut child3.data[0].stmt)
+        put_db(move parent3)
+        put_child(move child3)
+        assert o3 is .Skip
+        assert call_child(sel, .Reset) == ABI_OK
+
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        let cnt = api_prepare(db, b"SELECT count(*) FROM d")?
+        assert call_child(cnt, .Step) == ABI_ROW
+        assert w9_col_i64(cnt, 0)? == 2
+        assert call_child(cnt, .Finish) == ABI_OK
+        assert call_child(sel, .Finish) == ABI_OK
+        assert call_child(ins, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+test "FFI invalid, stale, and poisoned handles fail cleanly without lock-free bypass" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        let st = api_prepare(db, b"SELECT 1")?
+        assert abi_bind_int64(0, 1, 5) == ABI_MISUSE
+        assert abi_bind_int64(db, 1, 5) == ABI_MISUSE
+        assert call_child(0, .Reset) == ABI_MISUSE
+        assert call_child(db, .Reset) == ABI_MISUSE
+        assert call_child(0, .Step) == ABI_MISUSE
+        assert call_child(db, .Step) == ABI_MISUSE
+
+        assert call_child(st, .Step) == ABI_ROW
+        assert call_child(st, .Step) == ABI_DONE
+        // Poison parent directly via signal_poison: gate must block lock-free reset.
+        let parent = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Io }
+        parent.data[0].db.session.pager.phase = .Poisoned
+        signal_poison(mut parent.data[0].db)
+        put_db(move parent)
+        assert call_child(st, .Reset) == abi_code(.Io)
+        assert call_child(st, .Finish) == abi_code(.Io)
+        // Stale finalized statement handle.
+        assert abi_bind_int64(st, 1, 5) == ABI_MISUSE
+        assert call_child(st, .Reset) == ABI_MISUSE
+        assert call_child(st, .Step) == ABI_MISUSE
+        assert close_handle(db) == ABI_OK
+        assert close_handle(db) == ABI_MISUSE
+    }
+}
+
+priv fn w9_busy_worker(slow: u64, stop_flag: std.sync.Atomic<u32>) -> i32 {
+    provide { std.sys.MemFs } {
+        let last = ABI_OK
+        while stop_flag.load(.Acquire) == 0u32 {
+            let sr = call_child(slow, .Step)
+            if sr == ABI_BUSY { continue }
+            last = sr
+            if sr != ABI_ROW && sr != ABI_DONE { break }
+            let rr = call_child(slow, .Reset)
+            while rr == ABI_BUSY {
+                rr = call_child(slow, .Reset)
+            }
+            if rr != ABI_OK {
+                last = rr
+                break
+            }
+        }
+        last
+    }
+}
+
+test "step_child_with_db sets GATE_BUSY concurrently and all paths clear GATE_BUSY" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE g(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO g VALUES(?1, ?2)")?
+        for i in 1i64..401i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert abi_bind_int64(ins, 2, i * 3) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert (w9_gate_word(ins)? & GATE_BUSY) == 0u64
+            assert call_child(ins, .Reset) == ABI_OK
+            assert (w9_gate_word(ins)? & GATE_BUSY) == 0u64
+        }
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert (w9_gate_word(ins)? & GATE_BUSY) == 0u64
+
+        // Prepare the slow cross-join before parking buf_st so preparing it does not advance
+        // the parent gate sequence and invalidate buf_st's saved gate.
+        let slow = api_prepare(db, b"SELECT count(*) FROM g AS x, g AS y")?
+        let done_st = api_prepare(db, b"SELECT 1")?
+        assert call_child(done_st, .Step) == ABI_ROW
+        assert call_child(done_st, .Step) == ABI_DONE
+        assert (w9_gate_word(done_st)? & GATE_BUSY) == 0u64
+
+        let buf_st = api_prepare(db, b"SELECT id, v FROM g WHERE id BETWEEN ?1 AND ?2")?
+        assert abi_bind_int64(buf_st, 1, 1) == ABI_OK
+        assert abi_bind_int64(buf_st, 2, 400) == ABI_OK
+        for _ in 0..8 {
+            assert call_child(buf_st, .Step) == ABI_ROW
+            let (_, rl) = w9_rb_state(buf_st)?
+            if rl > 20u32 { break }
+        }
+        let (_, rl0) = w9_rb_state(buf_st)?
+        assert rl0 > 20u32 && (w9_gate_word(buf_st)? & GATE_BUSY) == 0u64
+        if std.tasks.Tasks.width() >= 2u64 {
+            let stop_flag = std.sync.Atomic.new<u32>(0u32)
+            let saw_odd = 0u64
+            let saw_reset_busy = 0u64
+            let saw_step_busy = 0u64
+            let worker_rc = 0i32
+            scope {
+                let t = fork { w9_busy_worker(slow, stop_flag) }
+                for _ in 0..5_000_000u64 {
+                    let gw = match (try w9_gate_word(done_st)) { .Ok(w) => w, .Err(_) => 0u64 }
+                    if (gw & GATE_BUSY) != 0u64 {
+                        saw_odd += 1
+                        if call_child(done_st, .Reset) == ABI_BUSY { saw_reset_busy += 1 }
+                        let sr = call_child(buf_st, .Step)
+                        if sr == ABI_BUSY {
+                            saw_step_busy += 1
+                        } else if sr == ABI_DONE {
+                            break
+                        }
+                        if saw_reset_busy >= 2 && saw_step_busy >= 2 { break }
+                    }
+                }
+                stop_flag.store(1u32, .Release)
+                worker_rc = match std.tasks.Task.join(move t) {
+                    .Ok(rc) => rc,
+                    .Err(_) => -9,
+                }
+            }
+            let _ = std.sync.Atomic.into_inner<u32>(move stop_flag)
+            assert (worker_rc == ABI_ROW || worker_rc == ABI_DONE)
+            assert saw_odd > 0 && saw_reset_busy >= 2 && saw_step_busy >= 2
+        }
+        assert (w9_gate_word(done_st)? & GATE_BUSY) == 0u64
+        assert call_child(done_st, .Reset) == ABI_OK
+
+        // Verify reset_row_inline also clears GATE_BUSY on exit.
+        let pk = api_prepare(db, b"SELECT v FROM g WHERE id = ?1")?
+        assert abi_bind_int64(pk, 1, 10) == ABI_OK
+        assert call_child(pk, .Step) == ABI_ROW
+        assert (w9_gate_word(pk)? & GATE_BUSY) == 0u64
+        assert call_child(pk, .Reset) == ABI_OK
+        assert (w9_gate_word(pk)? & GATE_BUSY) == 0u64
+
+        assert call_child(pk, .Finish) == ABI_OK
+        assert call_child(slow, .Finish) == ABI_OK
+        assert call_child(buf_st, .Finish) == ABI_OK
+        assert call_child(done_st, .Finish) == ABI_OK
+        assert call_child(ins, .Finish) == ABI_OK
+        assert close_handle(db) == ABI_OK
+    }
+}

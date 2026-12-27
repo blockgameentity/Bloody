@@ -1,0 +1,389 @@
+/// Unicode case-fold detection, UTF-8 scalar decoding, and `FoldNeedle` construction.
+namespace bgrep
+
+/// The only ASCII bytes whose simple Unicode case-folding equivalence class crosses above 0x7F:
+/// `S`/`s` <-> `ſ` (U+017F) and `K`/`k` <-> `K` (U+212A).
+@inline
+priv fn is_uni_fold_ascii(b: u8) -> bool {
+    b == 115u8 || b == 83u8 || b == 107u8 || b == 75u8
+}
+
+/// Whether case-insensitive matching of `needle` can differ between ASCII and Unicode simple folding.
+pub fn needs_uni_fold(needle: [u8]) -> bool {
+    for i in 0..needle.len {
+        let b: u8 = needle[i]
+        if b >= 128u8 || is_uni_fold_ascii(b) { return true }
+    }
+    false
+}
+
+/// Whether ASCII `needle` contains `s`/`S` (can fold to `ſ`, `C5 BF`) and/or `k`/`K` (`K`, `E2 84 AA`).
+priv fn needle_sk_flags(needle: [u8]) -> (bool, bool) {
+    let has_s: bool = false
+    let has_k: bool = false
+    for i in 0..needle.len {
+        let b: u8 = needle[i]
+        if b == 115u8 || b == 83u8 { has_s = true }
+        else if b == 107u8 || b == 75u8 { has_k = true }
+    }
+    (has_s, has_k)
+}
+
+/// Next `ſ` (`C5 BF`, when `want_s`) or `K` (`E2 84 AA`, when `want_k`) in `data[from..to]`, via AVX2.
+priv fn next_ascii_fold_twin_for(data: [u8], from: u64, to: u64, want_s: bool, want_k: bool) -> u64 {
+    if (!want_s && !want_k) || to > data.len { return if to <= data.len { to } else { data.len } }
+    let at: u64 = if from < 1 { 1 } else { from }
+    while at < to {
+        let p: u64 = if want_s && want_k {
+            std.bytes.find_byte2(data, at, to, 0xBFu8, 0xAAu8)
+        } else if want_s {
+            std.bytes.find_byte(data, at, to, 0xBFu8)
+        } else {
+            std.bytes.find_byte(data, at, to, 0xAAu8)
+        }
+        if p >= to { return to }
+        if (want_s && data[p] == 0xBFu8 && data[p - 1] == 0xC5u8)
+            || (want_k && data[p] == 0xAAu8 && p >= 2 && data[p - 1] == 0x84u8 && data[p - 2] == 0xE2u8) {
+            return p
+        }
+        at = p + 1
+    }
+    to
+}
+
+priv fn next_ascii_fold_twin(data: [u8], from: u64, to: u64) -> u64 {
+    next_ascii_fold_twin_for(data, from, to, true, true)
+}
+
+/// Whether `data` holds `ſ` (U+017F, `C5 BF`) or `K` (U+212A, `E2 84 AA`), the only non-ASCII
+/// scalars whose simple Unicode case fold is ASCII.
+pub fn data_has_ascii_fold_twin(data: [u8]) -> bool {
+    next_ascii_fold_twin_for(data, 1, data.len, true, true) < data.len
+}
+
+/// Whether any needle in `needles` needs Unicode simple folding under `-i`.
+pub fn any_needs_uni_fold(needles: Vec<Vec<u8>>) -> bool {
+    for i in 0..needles.len() {
+        if needs_uni_fold(needles[i].view_of()) { return true }
+    }
+    false
+}
+
+/// Whether every needle in `needles` contains only ASCII bytes.
+pub fn all_needles_ascii(needles: Vec<Vec<u8>>) -> bool {
+    for i in 0..needles.len() {
+        if !std.bytes.is_ascii(needles[i].view_of()) { return false }
+    }
+    true
+}
+
+/// One decoded UTF-8 scalar and its byte width (`width == 0` when ill-formed).
+@derive(Copy)
+pub struct DecodedScalar { pub scalar: u32, pub width: u64 }
+
+/// Decode the valid UTF-8 scalar at `d[at..]`, returning `width == 0` on ill-formed bytes.
+@inline
+pub fn decode_utf8_at(d: [u8], at: u64) -> DecodedScalar {
+    let dec = std.bytes.decode_utf8_at(d, at) ?? return DecodedScalar { scalar: 0, width: 0 }
+    DecodedScalar { scalar: dec.c, width: dec.len }
+}
+
+/// Decode the valid UTF-8 scalar ending immediately before byte `end` (`width == 0` if ill-formed).
+@inline
+pub fn decode_utf8_before(d: [u8], end: u64) -> DecodedScalar {
+    if end == 0 { return DecodedScalar { scalar: 0u32, width: 0 } }
+    let last: u8 = d[end - 1]
+    if last < 128u8 { return DecodedScalar { scalar: last.to_u32(), width: 1 } }
+    let start: u64 = end - 1
+    let back: u64 = 0
+    while start > 0 && back < 3 && (d[start] & 192u8) == 128u8 {
+        start = start - 1
+        back = back + 1
+    }
+    let dec: DecodedScalar = decode_utf8_at(d, start)
+    if dec.width > 0 && start + dec.width == end { dec } else { DecodedScalar { scalar: 0u32, width: 0 } }
+}
+
+/// Simple Unicode case fold (`CaseFolding.txt` C/S) for a valid scalar `c`.
+@inline
+priv fn fold_u32(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 {
+        c + 32u32
+    } else if c < 128u32 {
+        c
+    } else if c < 1114112u32 && (c < 55296u32 || c > 57343u32) {
+        std.text.fold_char(std.text.Char(c))
+    } else {
+        c
+    }
+}
+
+/// Pre-folded scalar sequence for Unicode `-i` literal matching, paired with the rarest sound
+/// 1- or 2-byte UTF-8 anchor (`{anchor_b0, anchor_b1}` within `[anchor_min_off..=anchor_max_off]`)
+/// and, when every scalar has fixed UTF-8 width with at most one single-bit varying byte column,
+/// exact masked bytes `(x | exact_mask[i]) == exact_val[i]` for zero-decode verification.
+pub struct FoldNeedle {
+    pub scalars: Vec<u32>,
+    pub ascii: Vec<u8>,
+    pub exact_val: Vec<u8>,
+    pub exact_mask: Vec<u8>,
+    pub anchor_b0: u8,
+    pub anchor_b1: u8,
+    pub anchor_min_off: u64,
+    pub anchor_max_off: u64,
+    pub sec_b0: u8,
+    pub sec_b1: u8,
+    pub sec_off: u64,
+    pub min_len: u64,
+    pub pair_first: u64,
+    pub pair_second: u64,
+    pub has_pair: bool,
+    pub has_sec: bool,
+    pub has_anchor: bool,
+}
+
+priv fn anchor_byte_score(b: u8) -> u64 {
+    if b < 128u8 { return regex.BYTE_FREQ[b.to_u64()].to_u64() * 8u64 }
+    if b < 192u8 { return 1u64 }
+    if b == 194u8 || b == 195u8 || b == 226u8 { return 4u64 }
+    2u64
+}
+
+priv fn fold_class_members(fc: u32, folds: [regex.ucd.Fold]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(4)
+    out.push(fc)
+    if fc < 128u32 {
+        if fc >= 97u32 && fc <= 122u32 { out.push(fc - 32u32) }
+        if fc == 115u32 { out.push(0x017Fu32) }
+        if fc == 107u32 { out.push(0x212Au32) }
+        return out
+    }
+    let key: u64 = fc.to_u64()
+    for i in 0..folds.len {
+        let f: regex.ucd.Fold = folds[i]
+        if f.folded == key && f.plain != key {
+            let p: u32 = f.plain.to_u32()
+            let dup: bool = for k in 0..out.len() { if out[k] == p { break true } } else { false }
+            if !dup { out.push(p) }
+        }
+    }
+    out
+}
+
+/// Build a [[FoldNeedle]] from valid UTF-8 `needle`, or `None` if `needle` is empty or ill-formed.
+pub fn build_fold_needle(needle: [u8]) -> Option<FoldNeedle> {
+    if needle.len == 0 { return Option.None }
+    let scalars: Vec<u32> = Vec.with_capacity(needle.len)
+    let has_non_ascii: bool = false
+    let i: u64 = 0
+    while i < needle.len {
+        let dec: DecodedScalar = decode_utf8_at(needle, i)
+        if dec.width == 0 { return Option.None }
+        let fc: u32 = fold_u32(dec.scalar)
+        if fc >= 128u32 { has_non_ascii = true }
+        scalars.push(fc)
+        i = i + dec.width
+    }
+    let folds_buf: buf<regex.ucd.Fold> = if has_non_ascii { regex.ucd.simple_folds() } else { std.buf.new<regex.ucd.Fold>() }
+    let folds: [regex.ucd.Fold] = std.buf.slice(folds_buf, 0, folds_buf.len())
+    let exact_val: Vec<u8> = Vec.with_capacity(needle.len)
+    let exact_mask: Vec<u8> = Vec.with_capacity(needle.len)
+    let all_exact: bool = true
+    let has_anchor: bool = false
+    let anchor_b0: u8 = 0u8
+    let anchor_b1: u8 = 0u8
+    let anchor_min_off: u64 = 0
+    let anchor_max_off: u64 = 0
+    let best_score: u64 = std.u64.MAX
+    let prefix_min: u64 = 0
+    let prefix_max: u64 = 0
+    for s in 0..scalars.len() {
+        let members: Vec<u32> = fold_class_members(scalars[s], folds)
+        let min_w: u64 = 4
+        let max_w: u64 = 0
+        for m in 0..members.len() {
+            let tmp: [u8; 4] = [0u8; 4]
+            let w: u64 = std.bytes.encode_utf8_at(mut tmp, 0, members[m]) ?? return .None
+            if w < min_w { min_w = w }
+            if w > max_w { max_w = w }
+        }
+        let cols: u64 = if min_w == max_w { min_w } else { 1 }
+        if min_w != max_w { all_exact = false }
+        let varying: u64 = 0
+        for j in 0..cols {
+            let cnt: u64 = 0
+            let b0: u8 = 0u8
+            let b1: u8 = 0u8
+            for m in 0..members.len() {
+                let tmp: [u8; 4] = [0u8; 4]
+                let _w: u64 = std.bytes.encode_utf8_at(mut tmp, 0, members[m]) ?? return .None
+                let b: u8 = tmp[j]
+                if cnt == 0 { b0 = b; cnt = 1 }
+                else if b != b0 {
+                    if cnt == 1 { b1 = b; cnt = 2 }
+                    else if b != b1 { cnt = 3; break }
+                }
+            }
+            if cnt == 1 || cnt == 2 {
+                let sb1: u8 = if cnt == 1 { b0 } else { b1 }
+                let score: u64 = anchor_byte_score(b0) + (if cnt == 2 { anchor_byte_score(b1) } else { 0u64 })
+                let slack: u64 = prefix_max - prefix_min
+                let best_slack: u64 = anchor_max_off - anchor_min_off
+                if !has_anchor || score < best_score || (score == best_score && slack < best_slack) {
+                    has_anchor = true
+                    anchor_b0 = b0
+                    anchor_b1 = sb1
+                    anchor_min_off = prefix_min + j
+                    anchor_max_off = prefix_max + j
+                    best_score = score
+                }
+            }
+            if all_exact {
+                if cnt == 1 {
+                    exact_val.push(b0)
+                    exact_mask.push(0u8)
+                } else if cnt == 2 {
+                    let diff: u8 = b0 ^ b1
+                    if varying == 0 && (diff & (diff - 1u8)) == 0u8 {
+                        exact_val.push(b0 | diff)
+                        exact_mask.push(diff)
+                        varying = 1
+                    } else {
+                        all_exact = false
+                    }
+                } else {
+                    all_exact = false
+                }
+            }
+        }
+        // For width-changing folds (e.g. `ß` C3 9F <-> `ẞ` E1 BA 9E), also evaluate the trailing
+        // continuation byte `tmp[w - 1]`, which is far rarer than shared lead bytes like `0xC3`.
+        if min_w != max_w && min_w >= 2 {
+            let tcnt: u64 = 0
+            let tb0: u8 = 0u8
+            let tb1: u8 = 0u8
+            for m in 0..members.len() {
+                let tmp: [u8; 4] = [0u8; 4]
+                let w: u64 = std.bytes.encode_utf8_at(mut tmp, 0, members[m]) ?? return .None
+                let b: u8 = tmp[w - 1]
+                if tcnt == 0 { tb0 = b; tcnt = 1 }
+                else if b != tb0 {
+                    if tcnt == 1 { tb1 = b; tcnt = 2 }
+                    else if b != tb1 { tcnt = 3; break }
+                }
+            }
+            if tcnt == 1 || tcnt == 2 {
+                let sb1: u8 = if tcnt == 1 { tb0 } else { tb1 }
+                let score: u64 = anchor_byte_score(tb0) + (if tcnt == 2 { anchor_byte_score(tb1) } else { 0u64 })
+                let lo_off: u64 = prefix_min + min_w - 1
+                let hi_off: u64 = prefix_max + max_w - 1
+                let slack: u64 = hi_off - lo_off
+                let best_slack: u64 = anchor_max_off - anchor_min_off
+                if !has_anchor || score < best_score || (score == best_score && slack < best_slack) {
+                    has_anchor = true
+                    anchor_b0 = tb0
+                    anchor_b1 = sb1
+                    anchor_min_off = lo_off
+                    anchor_max_off = hi_off
+                    best_score = score
+                }
+            }
+        }
+        prefix_min = prefix_min + min_w
+        prefix_max = prefix_max + max_w
+    }
+    let min_len: u64 = prefix_min
+    let has_pair: bool = false
+    let pair_first: u64 = 0
+    let pair_second: u64 = 0
+    let has_sec: bool = false
+    let sec_b0: u8 = 0u8
+    let sec_b1: u8 = 0u8
+    let sec_off: u64 = 0
+    if !all_exact {
+        exact_val.clear(); exact_mask.clear()
+    } else if has_anchor && exact_val.len() >= 2 {
+        let p: u64 = anchor_min_off
+        let pv: u8 = exact_val[p]; let pm: u8 = exact_mask[p]
+        let other: u64 = exact_val.len()
+        let obest: u64 = std.u64.MAX
+        for q in 0..exact_val.len() {
+            if q == p || (exact_val[q] == pv && exact_mask[q] == pm) { continue }
+            let qv: u8 = exact_val[q]; let qm: u8 = exact_mask[q]
+            // Deprioritize the immediate UTF-8 lead byte of a multi-byte continuation anchor
+            // (`0xC2`/`0xC3` directly before `0xA9` is nearly correlated, e.g. `résumé` vs `café`).
+            let corr: bool = q + 1 == p && pv >= 128u8 && pv < 192u8 && (qv == 194u8 || qv == 195u8)
+            let base_s: u64 = anchor_byte_score(qv) + (if qm != 0u8 { anchor_byte_score(qv ^ qm) } else { 0u64 })
+            let sc: u64 = if corr { base_s + 100000u64 } else { base_s }
+            if sc < obest { obest = sc; other = q }
+        }
+        if other < exact_val.len() {
+            has_pair = true
+            if p < other { pair_first = p; pair_second = other } else { pair_first = other; pair_second = p }
+            has_sec = true
+            sec_off = other
+            sec_b0 = exact_val[other]
+            sec_b1 = exact_val[other] ^ exact_mask[other]
+        }
+    }
+    // Also extract a fixed-offset secondary byte column when `all_exact` is false (e.g. Greek
+    // `αθήνα`/`μόσχα` with 3-way `θ`/`μ`/`σ` fold classes whose other columns remain fixed-offset).
+    if !has_sec && has_anchor && anchor_min_off == anchor_max_off {
+        let s_min: u64 = 0
+        let s_max: u64 = 0
+        let sbest: u64 = std.u64.MAX
+        for s in 0..scalars.len() {
+            let members: Vec<u32> = fold_class_members(scalars[s], folds)
+            let min_w: u64 = 4
+            let max_w: u64 = 0
+            for m in 0..members.len() {
+                let tmp: [u8; 4] = [0u8; 4]
+                let w: u64 = std.bytes.encode_utf8_at(mut tmp, 0, members[m]) ?? return .None
+                if w < min_w { min_w = w }
+                if w > max_w { max_w = w }
+            }
+            if s_min == s_max && min_w == max_w {
+                for j in 0..min_w {
+                    let q: u64 = s_min + j
+                    if q == anchor_min_off { continue }
+                    let cnt: u64 = 0
+                    let b0: u8 = 0u8
+                    let b1: u8 = 0u8
+                    for m in 0..members.len() {
+                        let tmp: [u8; 4] = [0u8; 4]
+                        let _w: u64 = std.bytes.encode_utf8_at(mut tmp, 0, members[m]) ?? return .None
+                        let b: u8 = tmp[j]
+                        if cnt == 0 { b0 = b; cnt = 1 }
+                        else if b != b0 {
+                            if cnt == 1 { b1 = b; cnt = 2 }
+                            else if b != b1 { cnt = 3; break }
+                        }
+                    }
+                    if cnt == 1 || cnt == 2 {
+                        let sb1: u8 = if cnt == 1 { b0 } else { b1 }
+                        let same_pair: bool = (b0 == anchor_b0 && sb1 == anchor_b1) || (b0 == anchor_b1 && sb1 == anchor_b0)
+                        if same_pair { continue }
+                        let corr: bool = q + 1 == anchor_min_off && anchor_b0 >= 128u8 && anchor_b0 < 192u8
+                            && (b0 == 194u8 || b0 == 195u8 || b0 == 206u8 || b0 == 207u8)
+                        let base_s: u64 = anchor_byte_score(b0) + (if cnt == 2 { anchor_byte_score(sb1) } else { 0u64 })
+                        let sc: u64 = if corr { base_s + 100000u64 } else { base_s }
+                        if sc < sbest {
+                            sbest = sc
+                            has_sec = true
+                            sec_off = q
+                            sec_b0 = b0
+                            sec_b1 = sb1
+                        }
+                    }
+                }
+            }
+            s_min = s_min + min_w
+            s_max = s_max + max_w
+        }
+    }
+    let ascii: Vec<u8> = Vec.new()
+    if std.bytes.is_ascii(needle) && std.bytes.find_byte(needle, 0, needle.len, NL) == needle.len {
+        for k in 0..needle.len { ascii.push(needle[k]) }
+    }
+    Option.Some { value: FoldNeedle { scalars, ascii, exact_val, exact_mask, anchor_b0, anchor_b1, anchor_min_off, anchor_max_off, sec_b0, sec_b1, sec_off, min_len, pair_first, pair_second, has_pair, has_sec, has_anchor } }
+}

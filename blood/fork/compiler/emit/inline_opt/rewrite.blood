@@ -1,0 +1,448 @@
+/// BIR remapping, synthetic argument/return instruction builders, slot-state propagation,
+/// and wave splice rewriting (`il_apply_wave`) for `inline_opt.blood`.
+namespace blood.emit;
+
+priv fn il_remap_slot_kind(k: compiler.BirSlotKind) -> compiler.BirSlotKind {
+    match k {
+        .Temp => .Temp
+        .Local | .ParamValue | .ParamSink | .ParamBorrow | .ParamInout => .Local
+    }
+}
+
+/// Remap a callee terminator into the spliced block range, preserving its callee-local `origin`
+/// so direct dev trap records resolve against the callee's own [[compiler.NativeSite]].
+priv fn il_remap_term(
+    term: compiler.BirTerminator,
+    maps: compiler.BirIdMap,
+    entry_block: u32,
+) -> compiler.BirTerminator {
+    let mapped = compiler.BirIds.map_ids(term, maps)
+    match mapped {
+        .Jump { target } => .Jump { target: target + entry_block }
+        .Branch { cond, then_bb, else_bb, weights } => .Branch {
+            cond,
+            then_bb: then_bb + entry_block,
+            else_bb: else_bb + entry_block,
+            weights,
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => .Switch {
+            discr,
+            discr_ty,
+            cases: [compiler.BirSwitchCase { case: c.case, block: c.block + entry_block } for c in cases],
+            default_bb: default_bb + entry_block,
+        }
+        .Trap { kind, origin } => .Trap { kind, origin }
+        .Interrupt { origin } => .Interrupt { origin }
+        .Return { value, origin } => .Return { value, origin }
+    }
+}
+
+priv fn il_remap_callee_io(io: compiler.InstOwnership, reg_map: Vec<u32>) -> compiler.InstOwnership {
+    compiler.InstOwnership {
+        dead_uses: [reg_map[r.to_u64()] for r in io.dead_uses],
+        single_use_dead: [reg_map[r.to_u64()] for r in io.single_use_dead],
+        unused_def: match io.unused_def { .Some(r) => .Some(reg_map[r.to_u64()]), .None => .None },
+        changes: [],
+    }
+}
+
+priv fn il_ret_inst(
+    plan: IlSitePlan,
+    mapped_val: u32,
+    call_inst: compiler.BirInst,
+) -> compiler.BirInst {
+    match plan.witness.res_slot {
+        .Some(rs) => compiler.BirInst {
+            ownership: .None,
+            origin: call_inst.origin,
+            op: .StorePlace { place: compiler.BirPlace { root: rs, projections: [] }, src: mapped_val },
+            body_start: call_inst.body_start,
+            body_len: call_inst.body_len,
+        }
+        .None => compiler.BirInst {
+            ownership: .Some(.CopyReg { dst: plan.call_dst, src: .Inspect { reg: mapped_val } }),
+            origin: call_inst.origin,
+            op: .Copy { dst: plan.call_dst, src: mapped_val },
+            body_start: call_inst.body_start,
+            body_len: call_inst.body_len,
+        }
+    }
+}
+
+priv fn il_res_load_inst(plan: IlSitePlan, rs: u32, call_inst: compiler.BirInst) -> compiler.BirInst {
+    let pl = compiler.BirPlace { root: rs, projections: [] }
+    compiler.BirInst {
+        ownership: .Some(.Copy { dst: plan.call_dst, access: .Root { at: pl.clone() } }),
+        origin: call_inst.origin,
+        op: .LoadPlace { dst: plan.call_dst, place: pl },
+        body_start: call_inst.body_start,
+        body_len: call_inst.body_len,
+    }
+}
+
+priv fn il_arg_store_inst(slot: u32, reg: u32, call_inst: compiler.BirInst) -> compiler.BirInst {
+    compiler.BirInst {
+        ownership: .None,
+        origin: call_inst.origin,
+        op: .StorePlace { place: compiler.BirPlace { root: slot, projections: [] }, src: reg },
+        body_start: call_inst.body_start,
+        body_len: call_inst.body_len,
+    }
+}
+
+priv fn il_inst_slot_effect(inst: compiler.BirInst, old_ns: u64) -> (u32, u8) {
+    match inst.op {
+        .StorePlace { place, .. } if place.projections.len() == 0u64 && place.root.to_u64() >= old_ns => (place.root, QO_ST_INIT)
+        .TakeSlot { slot, .. } if slot.to_u64() >= old_ns => (slot, QO_ST_UNINIT)
+        .DropSlot { slot } if slot.to_u64() >= old_ns => (slot, QO_ST_UNINIT)
+        .LoadPlace { place, .. } if place.projections.len() == 0u64 && place.root.to_u64() >= old_ns && inst.ownership is .Some(.Take { .. }) => (place.root, QO_ST_UNINIT)
+        _ => (std.u32.MAX, QO_ST_UNINIT)
+    }
+}
+
+priv fn il_compute_new_entries(
+    f: compiler.BirFunction,
+    old_ns: u64,
+    new_count: u64,
+) -> (Vec<bool>, Vec<u8>) {
+    let nb = f.blocks.len()
+    let reached: Vec<bool> = Vec.filled(nb, false)
+    let dirty: Vec<bool> = Vec.filled(nb, false)
+    let entry_st: Vec<u8> = Vec.filled(nb * new_count, QO_ST_UNINIT)
+    if nb == 0u64 || new_count == 0u64 { return (reached, entry_st) }
+    reached[0] = true
+    dirty[0] = true
+    let cur: Vec<u8> = Vec.filled(new_count, QO_ST_UNINIT)
+    let succs: Vec<u32> = []
+    loop {
+        let any_changed = false
+        for bi in 0..nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let base = bi * new_count
+            for k in 0..new_count { cur[k] = entry_st[base + k] }
+            for inst in f.blocks[bi].insts {
+                let (es, est) = il_inst_slot_effect(inst, old_ns)
+                if es != std.u32.MAX { cur[es.to_u64() - old_ns] = est }
+            }
+            succs.clear()
+            compiler.term_push_succs(f.blocks[bi].term, mut succs)
+            for s32 in succs {
+                let ti = s32.to_u64()
+                if ti >= nb { continue }
+                let tbase = ti * new_count
+                if !reached[ti] {
+                    reached[ti] = true
+                    dirty[ti] = true
+                    any_changed = true
+                    for k in 0..new_count { entry_st[tbase + k] = cur[k] }
+                } else {
+                    for k in 0..new_count {
+                        let prev = entry_st[tbase + k]
+                        if prev != QO_ST_MAYBE && prev != cur[k] {
+                            entry_st[tbase + k] = QO_ST_MAYBE
+                            dirty[ti] = true
+                            any_changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !any_changed { break }
+    }
+    (reached, entry_st)
+}
+
+priv fn il_fill_new_slot_states(
+    f: compiler.BirFunction,
+    trap_fillers: Vec<bool>,
+    old_ns: u64,
+    new_count: u64,
+    mut own: compiler.FnOwnership,
+) {
+    if new_count == 0u64 { return }
+    let (reached, entry_st) = il_compute_new_entries(f, old_ns, new_count)
+    let nb = f.blocks.len()
+    let cur: Vec<u8> = Vec.filled(new_count, QO_ST_UNINIT)
+    for bi in 0..nb {
+        if trap_fillers[bi] {
+            for k in 0..new_count { own.blocks[bi].entry[old_ns + k] = .Maybe }
+            continue
+        }
+        let base = bi * new_count
+        for k in 0..new_count {
+            let v = if reached[bi] { entry_st[base + k] } else { QO_ST_UNINIT }
+            own.blocks[bi].entry[old_ns + k] = qo_state_from_u8(v)
+            cur[k] = v
+        }
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let (es, est) = il_inst_slot_effect(insts[ii], old_ns)
+            if es != std.u32.MAX {
+                let k = es.to_u64() - old_ns
+                if cur[k] != est {
+                    cur[k] = est
+                    own.blocks[bi].insts[ii].changes = [compiler.SlotChange { slot: es, state: qo_state_from_u8(est) }]
+                } else {
+                    own.blocks[bi].insts[ii].changes = []
+                }
+            }
+        }
+    }
+}
+
+priv fn il_apply_caller_changes(ios: Vec<compiler.InstOwnership>, ii: u64, mut st: Vec<compiler.SlotState>) {
+    let ns = st.len()
+    for ch in ios[ii].changes {
+        let su = ch.slot.to_u64()
+        if su < ns { st[su] = ch.state }
+    }
+}
+
+/// Seed wave slots, reg types, and per-entry ownership flags from the callees before splicing.
+priv fn il_build_wave_slots_and_regs(
+    before: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    layout: IlWaveLayout,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> (Vec<compiler.BirSlot>, Vec<u32>, Vec<compiler.RcFlags>, Vec<compiler.RcFlags>) {
+    let new_count = layout.end_ns - before.slots.len()
+    let slots = before.slots.clone()
+    slots.reserve(new_count)
+    let reg_types = before.reg_types.clone()
+    reg_types.reserve(layout.end_nr - before.reg_types.len())
+    let own_slots = bo.slots.clone()
+    own_slots.reserve(new_count)
+    let own_regs = bo.regs.clone()
+    own_regs.reserve(layout.end_nr - before.reg_types.len())
+
+    for plan in layout.plans {
+        let callee = leaves[plan.witness.leaf_idx.to_u64()].function
+        for si in 0..callee.slots.len() {
+            if plan.is_inout_slot[si] { continue }
+            let csl = callee.slots[si]
+            slots.push(compiler.BirSlot {
+                id: plan.slot_map[si],
+                name: "",
+                ty: csl.ty,
+                kind: il_remap_slot_kind(csl.kind),
+                ownership: .Ordinary,
+                guarded: false,
+            })
+            own_slots.push(il_plain_rc())
+        }
+        if plan.witness.res_slot is .Some(rs) {
+            slots.push(compiler.BirSlot {
+                id: rs,
+                name: "",
+                ty: callee.return_type,
+                kind: .Temp,
+                ownership: .Ordinary,
+                guarded: false,
+            })
+            own_slots.push(il_plain_rc())
+        }
+        for rt in callee.reg_types {
+            reg_types.push(rt)
+            own_regs.push(il_plain_rc())
+        }
+    }
+
+    (slots, reg_types, own_slots, own_regs)
+}
+
+/// Pre-size wave blocks and pad each old block's entry slot state with `new_count` entries.
+priv fn il_seed_padded_blocks(
+    before: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    new_nb: u64,
+    new_count: u64,
+) -> (Vec<compiler.BirBlock>, Vec<compiler.BlockOwnership>, Vec<bool>) {
+    let old_nb = before.blocks.len()
+    let blocks: Vec<compiler.BirBlock> = Vec.with_capacity(new_nb)
+    let own_blocks: Vec<compiler.BlockOwnership> = Vec.with_capacity(new_nb)
+    let trap_fillers: Vec<bool> = Vec.filled(new_nb, false)
+    for bi in 0..old_nb {
+        let bblk = before.blocks[bi]
+        let bob = bo.blocks[bi]
+        let tf = qo_is_trap_filler(bblk, bob.entry)
+        trap_fillers[bi] = tf
+        let ent = bob.entry.clone()
+        ent.reserve(new_count)
+        let pad: compiler.SlotState = if tf { .Maybe } else { .Uninit }
+        for _ in 0..new_count { ent.push(pad) }
+        blocks.push(bblk.clone())
+        own_blocks.push(compiler.BlockOwnership {
+            dead_on_entry: bob.dead_on_entry.clone(),
+            entry: ent,
+            insts: bob.insts.clone(),
+        })
+    }
+
+    (blocks, own_blocks, trap_fillers)
+}
+
+priv fn il_apply_wave(
+    before: compiler.BirFunction,
+    bo: compiler.FnOwnership,
+    layout: IlWaveLayout,
+    leaves: Vec<compiler.UnitLeaf>,
+) -> Option<compiler.BirFunction> {
+    let old_ns = before.slots.len()
+    let new_ns = layout.end_ns
+    let new_nb = layout.end_nb
+    let new_count = new_ns - old_ns
+
+    let (slots, reg_types, own_slots, own_regs) = il_build_wave_slots_and_regs(before, bo, layout, leaves)
+    let (blocks, own_blocks, trap_fillers) = il_seed_padded_blocks(before, bo, new_nb, new_count)
+
+    let np = layout.plans.len()
+    let pi: u64 = 0u64
+    while pi < np {
+        let bi = layout.plans[pi].witness.call_block.to_u64()
+        let pe = pi + 1u64
+        while pe < np && layout.plans[pe].witness.call_block.to_u64() == bi { pe += 1u64 }
+        let bblk = before.blocks[bi]
+        let bob = bo.blocks[bi]
+
+        // Rewrite `before.blocks[bi]` prefix up to the first witnessed call in `bi`.
+        let p0 = layout.plans[pi]
+        let ci0 = p0.witness.call_inst.to_u64()
+        let head_insts: Vec<compiler.BirInst> = Vec.with_capacity(ci0 + p0.arg_regs.len())
+        let head_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ci0 + p0.arg_regs.len())
+        for ii in 0..ci0 {
+            head_insts.push(bblk.insts[ii].clone())
+            head_ios.push(bob.insts[ii].clone())
+        }
+        let call0 = bblk.insts[ci0]
+        for ai in 0..p0.arg_regs.len() {
+            head_insts.push(il_arg_store_inst(p0.arg_slots[ai], p0.arg_regs[ai], call0))
+            head_ios.push(qo_empty_io())
+        }
+        blocks[bi] = compiler.BirBlock {
+            id: bblk.id,
+            label: bblk.label.clone(),
+            insts: head_insts,
+            term: .Jump { target: p0.witness.entry_block },
+            loop_origin: bblk.loop_origin,
+        }
+        own_blocks[bi].insts = head_ios
+
+        for j in pi..pe {
+            let plan = layout.plans[j]
+            let w = plan.witness
+            let call_inst = bblk.insts[w.call_inst.to_u64()]
+            let callee = leaves[w.leaf_idx.to_u64()].function
+            let .Some(cown) = callee.counted else { return .None }
+            let maps = compiler.BirIdMap { regs: plan.reg_map.clone(), slots: plan.slot_map.clone(), types: [], defs: [] }
+            let cnb = callee.blocks.len()
+            for cbi in 0..cnb {
+                let cblk = callee.blocks[cbi]
+                let cob = cown.blocks[cbi]
+                let ctf = qo_is_trap_filler(cblk, cob.entry)
+                let dst_id = w.entry_block + cbi.to_u32()
+                trap_fillers[dst_id.to_u64()] = ctf
+                let is_ret = cblk.term is .Return
+                let cni = cblk.insts.len()
+                let out_insts: Vec<compiler.BirInst> = Vec.with_capacity(cni + if is_ret { 1u64 } else { 0u64 })
+                let out_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(cni + if is_ret { 1u64 } else { 0u64 })
+                for cii in 0..cni {
+                    let ci_inst = cblk.insts[cii]
+                    out_insts.push(compiler.BirInst {
+                        ownership: compiler.BirIds.map_ids(ci_inst.ownership, maps),
+                        origin: ci_inst.origin,
+                        op: compiler.BirIds.map_ids(ci_inst.op, maps),
+                        body_start: ci_inst.body_start,
+                        body_len: ci_inst.body_len,
+                    })
+                    out_ios.push(il_remap_callee_io(cob.insts[cii], plan.reg_map))
+                }
+                let out_term = match cblk.term {
+                    .Return { value, .. } => {
+                        let mv = plan.reg_map[value.to_u64()]
+                        out_insts.push(il_ret_inst(plan, mv, call_inst))
+                        out_ios.push(qo_empty_io())
+                        compiler.BirTerminator.Jump { target: w.cont_block }
+                    }
+                    _ => il_remap_term(cblk.term, maps, w.entry_block)
+                }
+                let ent: Vec<compiler.SlotState> = if ctf {
+                    Vec.filled(new_ns, .Maybe)
+                } else {
+                    let e = plan.st_at_call.clone()
+                    e.reserve(new_count)
+                    for _ in 0..new_count { e.push(.Uninit) }
+                    e
+                }
+                let doe: Vec<u32> = [plan.reg_map[r.to_u64()] for r in cob.dead_on_entry]
+                blocks.push(compiler.BirBlock { id: dst_id, label: "", insts: out_insts, term: out_term, loop_origin: .None })
+                own_blocks.push(compiler.BlockOwnership { dead_on_entry: doe, entry: ent, insts: out_ios })
+            }
+
+            let seg_start = w.call_inst.to_u64() + 1u64
+            let has_next = j + 1u64 < pe
+            let seg_end = if has_next { layout.plans[j + 1u64].witness.call_inst.to_u64() } else { bblk.insts.len() }
+            let extra_lead: u64 = if w.res_slot is .Some { 1u64 } else { 0u64 }
+            let extra_tail: u64 = if has_next { layout.plans[j + 1u64].arg_regs.len() } else { 0u64 }
+            let cont_insts: Vec<compiler.BirInst> = Vec.with_capacity(extra_lead + (seg_end - seg_start) + extra_tail)
+            let cont_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(extra_lead + (seg_end - seg_start) + extra_tail)
+            if w.res_slot is .Some(rs) {
+                cont_insts.push(il_res_load_inst(plan, rs, call_inst))
+                cont_ios.push(qo_empty_io())
+            }
+            for ii in seg_start..seg_end {
+                cont_insts.push(bblk.insts[ii].clone())
+                cont_ios.push(bob.insts[ii].clone())
+            }
+            let cont_term = if has_next {
+                let np_plan = layout.plans[j + 1u64]
+                let ncall = bblk.insts[seg_end]
+                for ai in 0..np_plan.arg_regs.len() {
+                    cont_insts.push(il_arg_store_inst(np_plan.arg_slots[ai], np_plan.arg_regs[ai], ncall))
+                    cont_ios.push(qo_empty_io())
+                }
+                compiler.BirTerminator.Jump { target: np_plan.witness.entry_block }
+            } else {
+                bblk.term.clone()
+            }
+            let cent = plan.st_at_call.clone()
+            cent.reserve(new_count)
+            for _ in 0..new_count { cent.push(.Uninit) }
+            blocks.push(compiler.BirBlock { id: w.cont_block, label: "", insts: cont_insts, term: cont_term, loop_origin: .None })
+            own_blocks.push(compiler.BlockOwnership { dead_on_entry: [], entry: cent, insts: cont_ios })
+        }
+        pi = pe
+    }
+
+    let out_own = compiler.FnOwnership { regs: own_regs, slots: own_slots, blocks: own_blocks }
+    // List every `BirFunction` field (including defaulted fields) explicitly here because there is no `..before.clone()` spread.
+    let out_fn = compiler.BirFunction {
+        counted: .None,
+        def: before.def,
+        always_inline: before.always_inline,
+        inline_hint: before.inline_hint,
+        cold: before.cold,
+        inline_never: before.inline_never,
+        budget: before.budget,
+        overflow: before.overflow,
+        params: before.params.clone(),
+        return_type: before.return_type,
+        slots,
+        reg_types,
+        blocks,
+        uses_arena: before.uses_arena,
+        fails: before.fails.clone(),
+        wired: before.wired.clone(),
+        needs: before.needs.clone(),
+        call_caps: before.call_caps.clone(),
+        call_muts: before.call_muts.clone(),
+        export_name: before.export_name.clone(),
+        target_mask: before.target_mask,
+        signal_safe: before.signal_safe,
+        trusted_abi: before.trusted_abi,
+        target_features: before.target_features,
+    }
+    il_fill_new_slot_states(out_fn, trap_fillers, old_ns, new_count, mut out_own)
+    out_fn.counted = .Some(out_own)
+    .Some(out_fn)
+}

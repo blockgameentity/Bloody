@@ -1,0 +1,515 @@
+/// Unit tests for `compiler/ingest/checkout.blood`: streaming `CheckoutBind` tracks every
+/// sealed lineage across `include_scoped` and `include` (including unedited privates and `.Impl`
+/// rows) so `admit_added` never mints a duplicate lineage.
+namespace blood.ingest;
+
+priv fn ck_unit(path: str, text: str) -> SourceUnit {
+    SourceUnit { path: path.clone(), batch: "app", text: text.clone() }
+}
+
+priv fn ck_delta(units: Vec<SourceUnit>) -> IngestDelta {
+    IngestDelta { ops: [DeltaOp.Upsert { unit: u.clone() } for u in units] }
+}
+
+priv fn ck_added(path: str) -> Set<str> {
+    let s = Set.new<str>()
+    let _ = s.insert(path.clone())
+    s
+}
+
+test "checkout: streaming admit_added rejects lineage colliding with sealed priv or impl" {
+    let new_key = BindKey.Item { scope: .Public, ns: "col", name: "foo" }
+    let colliding_lin = BindKey.lineage(new_key, 0)
+    let priv_key = BindKey.Item { scope: .Private { unit_path: "src/sealed.blood" }, ns: "col", name: "foo" }
+    let priv_stored = vis_private_key("src/sealed.blood", "col.foo")
+    let new_delta = ck_delta([ck_unit("src/new.blood", "namespace col;\npub fn foo() -> u64 { 1 }\n")])
+    let added = ck_added("src/new.blood")
+
+    // Sealed `priv foo` (post pub->priv flip keeping `lineage(Public foo, 0)`) via `include_scoped`:
+    // streaming `admit_added` rejects, matching indexed `checkout_bind_admit_added_indexed`.
+    let .Ready(sb_priv) = checkout_bind(new_delta, 1) else { assert false; return }
+    assert sb_priv.include_scoped(priv_key, priv_stored, "src/sealed.blood", colliding_lin, false)
+    assert sb_priv.admit_added(added) is .None
+
+    let priv_entry = CheckoutEntry {
+        row: 0,
+        key: priv_key.clone(),
+        stored: priv_stored.clone(),
+        path: "src/sealed.blood",
+        lineage: colliding_lin,
+    }
+    let .Some(ix_priv) = checkout_index_build([priv_entry]) else { assert false; return }
+    let frozen_priv = checkout_index_freeze(ix_priv)
+    let .Ready(ib_priv) = checkout_bind_indexed(new_delta, frozen_priv) else { assert false; return }
+    assert checkout_bind_admit_added_indexed(mut ib_priv, added, frozen_priv) is .None
+
+    // Sealed `file_only` private companion via `include_scoped` is also tracked.
+    let .Ready(sb_fo) = checkout_bind(new_delta, 1) else { assert false; return }
+    assert sb_fo.include_scoped(priv_key, priv_stored, "src/sealed.blood", colliding_lin, true)
+    assert sb_fo.admit_added(added) is .None
+
+    // Sealed `.Impl` row via `include_scoped` is also tracked (even though `checkout_record_key` skips `.Impl`).
+    let impl_key = BindKey.Impl {
+        trait_key: ImplTypeKey.Path { ns: "col", name: "Show", args: [] },
+        head_key: ImplTypeKey.Prim { name: "u64" },
+    }
+    let .Ready(sb_impl) = checkout_bind(new_delta, 1) else { assert false; return }
+    assert sb_impl.include_scoped(impl_key, "impl col.Show for u64", "src/sealed.blood", colliding_lin, false)
+    assert sb_impl.admit_added(added) is .None
+
+    // Unscoped `include` (root-namespace private, where `include` allows unedited rows) also tracks the lineage.
+    let root_key = BindKey.Item { scope: .Public, ns: "", name: "foo" }
+    let root_lin = BindKey.lineage(root_key, 0)
+    let root_priv_key = BindKey.Item { scope: .Private { unit_path: "src/sealed.blood" }, ns: "", name: "foo" }
+    let root_priv_stored = vis_private_key("src/sealed.blood", "foo")
+    let root_delta = ck_delta([ck_unit("src/new.blood", "pub fn foo() -> u64 { 1 }\n")])
+    let .Ready(sb_inc) = checkout_bind(root_delta, 1) else { assert false; return }
+    assert sb_inc.include(root_priv_key, root_priv_stored, "src/sealed.blood", root_lin)
+    assert sb_inc.admit_added(added) is .None
+
+    // Control: a non-colliding `pub fn bar` is still admitted alongside the colliding sealed `priv foo`.
+    let ok_delta = ck_delta([ck_unit("src/bar.blood", "namespace col;\npub fn bar() -> u64 { 2 }\n")])
+    let ok_added = ck_added("src/bar.blood")
+    let .Ready(sb_ok) = checkout_bind(ok_delta, 1) else { assert false; return }
+    assert sb_ok.include_scoped(priv_key, priv_stored, "src/sealed.blood", colliding_lin, false)
+    let .Some(born) = sb_ok.admit_added(ok_added) else { assert false; return }
+    let bar_key = BindKey.Item { scope: .Public, ns: "col", name: "bar" }
+    let bar_lin = BindKey.lineage(bar_key, 0)
+    assert born.len() == 1 && born.contains(bar_lin)
+}
+
+test "checkout: streaming include_scoped and include reject duplicate sealed lineages" {
+    let delta = ck_delta([ck_unit("src/edit.blood", "namespace dup;\npub fn keep() -> u64 { 1 }\n")])
+    let k1 = BindKey.Item { scope: .Public, ns: "dup", name: "a" }
+    let k2 = BindKey.Item { scope: .Public, ns: "dup", name: "b" }
+    let shared = BindKey.lineage(k1, 0)
+
+    let .Ready(sb1) = checkout_bind(delta, 2) else { assert false; return }
+    assert sb1.include_scoped(k1, "dup.a", "src/u1.blood", shared, false)
+    assert !sb1.include_scoped(k2, "dup.b", "src/u2.blood", shared, false)
+
+    let .Ready(sb2) = checkout_bind(delta, 2) else { assert false; return }
+    assert sb2.include(k1, "dup.a", "src/u1.blood", shared)
+    assert !sb2.include(k2, "dup.b", "src/u2.blood", shared)
+}
+
+test "checkout: unmatched sealed rows fail closed until admitted via admit_synth_derives" {
+    // A file with no `@derive` claims rejects an unmatched sealed row immediately in both modes.
+    let plain_delta = ck_delta([ck_unit("src/plain.blood", "namespace app;\npub fn keep() -> u64 { 1 }\n")])
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let keep_lin = BindKey.lineage(keep_k, 0)
+    let gone_k = BindKey.Item { scope: .Public, ns: "app", name: "gone" }
+    let gone_lin = BindKey.lineage(gone_k, 0)
+    let .Some(plain_ix) = checkout_index_build([
+        CheckoutEntry { row: 0, key: keep_k.clone(), stored: "app.keep", path: "src/plain.blood", lineage: keep_lin },
+        CheckoutEntry { row: 1, key: gone_k.clone(), stored: "app.gone", path: "src/plain.blood", lineage: gone_lin },
+    ]) else { assert false; return }
+    let plain_frozen = checkout_index_freeze(plain_ix)
+    assert checkout_bind_indexed(plain_delta, plain_frozen) is .Fallback
+    let .Ready(plain_sb) = checkout_bind(plain_delta, 2) else { assert false; return }
+    assert plain_sb.include_scoped(keep_k, "app.keep", "src/plain.blood", keep_lin, false)
+    assert !plain_sb.include_scoped(gone_k, "app.gone", "src/plain.blood", gone_lin, false)
+
+    // A file with a `@derive` claim records unmatched sealed rows (such as synthetic companions)
+    // and fails closed in `finish` / `checkout_bind_finish_frozen` unless `admit_synth_derives`
+    // accounts for every single unmatched lineage.
+    let derive_src = "namespace app;\n@derive(Val)\npriv enum Mode { A }\npub fn keep() -> u64 { 1 }\n"
+    let derive_delta = ck_delta([ck_unit("src/main.blood", derive_src)])
+    let mode_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app", name: "Mode" }
+    let mode_s = vis_private_key("src/main.blood", "app.Mode")
+    let mode_lin = BindKey.lineage(mode_k, 0)
+    let claim_k = BindKey.Item { scope: .Public, ns: "app", name: "Val_for_Mode" }
+    let claim_lin = BindKey.lineage(claim_k, 0)
+    let comp_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app.Mode", name: "parse" }
+    let comp_s = vis_private_key("src/main.blood", "app.Mode.parse")
+    let comp_lin = BindKey.lineage(comp_k, 0)
+    let entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: mode_k.clone(), stored: mode_s.clone(), path: "src/main.blood", lineage: mode_lin },
+        CheckoutEntry { row: 1, key: claim_k.clone(), stored: "app.Val_for_Mode", path: "src/main.blood", lineage: claim_lin },
+        CheckoutEntry { row: 2, key: keep_k.clone(), stored: "app.keep", path: "src/main.blood", lineage: keep_lin },
+        CheckoutEntry { row: 3, key: comp_k.clone(), stored: comp_s.clone(), path: "src/main.blood", lineage: comp_lin, file_only: true },
+    ]
+    let .Some(der_ix) = checkout_index_build(entries.clone()) else { assert false; return }
+    let der_frozen = checkout_index_freeze(der_ix)
+
+    let .Ready(ib) = checkout_bind_indexed(derive_delta, der_frozen) else { assert false; return }
+    assert ib.has_unmatched_sealed()
+    let ib_u = ib.unmatched_sealed()
+    assert ib_u.len() == 1 && ib_u[0].lineage == comp_lin && ib_u[0].stored == comp_s
+    assert !ib.admit_synth_derives([], [], Set.new<Lineage>())
+    assert checkout_bind_finish_frozen(move ib, der_frozen, .WhenClean) is .Fallback
+
+    let .Ready(sb) = checkout_bind(derive_delta, 4) else { assert false; return }
+    for e in entries {
+        assert sb.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    assert sb.has_unmatched_sealed() && sb.unmatched_sealed().len() == 1
+    assert !sb.admit_synth_derives([], [], Set.new<Lineage>())
+    assert sb.finish(.WhenClean) is .Fallback
+
+    // Unscoped `include` still refuses unmatched sealed rows immediately.
+    let .Ready(ub) = checkout_bind(derive_delta, 4) else { assert false; return }
+    assert ub.include(mode_k, mode_s, "src/main.blood", mode_lin)
+    assert ub.include(claim_k, "app.Val_for_Mode", "src/main.blood", claim_lin)
+    assert ub.include(keep_k, "app.keep", "src/main.blood", keep_lin)
+    assert !ub.include(comp_k, comp_s, "src/main.blood", comp_lin)
+}
+
+priv fn ck_synth_comp(unit: u64, key: BindKey, path: str, lineage: Lineage, nominal: bool) -> CheckoutSynthCompanion {
+    CheckoutSynthCompanion {
+        unit_idx: unit,
+        key: key.clone(),
+        path: path.clone(),
+        lineage: lineage,
+        home: "app.Mode",
+        lexical: "app.Mode",
+        file_only: true,
+        is_impl: false,
+        is_nominal: nominal,
+    }
+}
+
+test "checkout: include_scoped and include clear resolved claims" {
+    let derive_src = "namespace app;\n@derive(Val)\npriv enum Mode { A }\npub fn keep() -> u64 { 1 }\n"
+    let derive_delta = ck_delta([ck_unit("src/main.blood", derive_src)])
+    let mode_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app", name: "Mode" }
+    let mode_s = vis_private_key("src/main.blood", "app.Mode")
+    let mode_lin = BindKey.lineage(mode_k, 0)
+    let claim_k = BindKey.Item { scope: .Public, ns: "app", name: "Val_for_Mode" }
+    let claim_lin = BindKey.lineage(claim_k, 0)
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let keep_lin = BindKey.lineage(keep_k, 0)
+    let comp_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app.Mode", name: "parse" }
+    let comp_s = vis_private_key("src/main.blood", "app.Mode.parse")
+    let comp_lin = BindKey.lineage(comp_k, 0)
+    let entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: mode_k, stored: mode_s, path: "src/main.blood", lineage: mode_lin },
+        CheckoutEntry { row: 1, key: claim_k, stored: "app.Val_for_Mode", path: "src/main.blood", lineage: claim_lin },
+        CheckoutEntry { row: 2, key: keep_k, stored: "app.keep", path: "src/main.blood", lineage: keep_lin },
+        CheckoutEntry { row: 3, key: comp_k, stored: comp_s, path: "src/main.blood", lineage: comp_lin, file_only: true },
+    ]
+    let sib_k = BindKey.Item { scope: .Public, ns: "app", name: "sib" }
+    let sib_lin = BindKey.lineage(sib_k, 0)
+
+    let .Ready(sb_scoped) = checkout_bind(derive_delta, 4) else { assert false; return }
+    for e in entries.clone() {
+        assert sb_scoped.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    let .Some(_) = sb_scoped.resolve_claims() else { assert false; return }
+    assert sb_scoped.claims_verified
+    assert sb_scoped.include_scoped(sib_k, "app.sib", "src/sib.blood", sib_lin, false)
+    assert !sb_scoped.claims_verified
+
+    let .Ready(sb_inc) = checkout_bind(derive_delta, 4) else { assert false; return }
+    for e in entries {
+        assert sb_inc.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    let .Some(_) = sb_inc.resolve_claims() else { assert false; return }
+    assert sb_inc.claims_verified
+    assert sb_inc.include(sib_k, "app.sib", "src/sib.blood", sib_lin)
+    assert !sb_inc.claims_verified
+}
+
+test "checkout: admit_synth_derives admits an empty bind once and rejects stray inputs" {
+    let plain_delta = ck_delta([ck_unit("src/plain.blood", "namespace app;\npub fn keep() -> u64 { 1 }\n")])
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let keep_lin = BindKey.lineage(keep_k, 0)
+    let .Ready(sb) = checkout_bind(plain_delta, 1) else { assert false; return }
+    assert !sb.has_unmatched_sealed()
+    let patch = CheckoutPrimaryPatch { unit_idx: 0, primary_lin: keep_lin, total_outputs: 1, companions: [] }
+    assert !sb.admit_synth_derives([patch], [], Set.new<Lineage>())
+    let comp = CheckoutSynthCompanion {
+        unit_idx: 0,
+        key: keep_k,
+        path: "src/plain.blood",
+        lineage: keep_lin,
+        home: "app",
+        lexical: "app",
+        file_only: false,
+        is_impl: false,
+        is_nominal: false,
+    }
+    assert !sb.admit_synth_derives([], [comp], Set.new<Lineage>())
+    assert sb.admit_synth_derives([], [], Set.new<Lineage>())
+    assert !sb.admit_synth_derives([], [], Set.new<Lineage>())
+}
+
+test "checkout: admit_synth_derives pre-validates companions and admits once" {
+    let derive_src = "namespace app;\n@derive(Val)\npriv enum Mode { A }\npub fn keep() -> u64 { 1 }\n"
+    let derive_delta = ck_delta([ck_unit("src/main.blood", derive_src)])
+    let mode_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app", name: "Mode" }
+    let mode_s = vis_private_key("src/main.blood", "app.Mode")
+    let mode_lin = BindKey.lineage(mode_k, 0)
+    let claim_k = BindKey.Item { scope: .Public, ns: "app", name: "Val_for_Mode" }
+    let claim_lin = BindKey.lineage(claim_k, 0)
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let keep_lin = BindKey.lineage(keep_k, 0)
+    let comp_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app.Mode", name: "parse" }
+    let comp_s = vis_private_key("src/main.blood", "app.Mode.parse")
+    let comp_lin = BindKey.lineage(comp_k, 0)
+    let bogus_lin = BindKey.lineage(comp_k, 1)
+    let entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: mode_k, stored: mode_s, path: "src/main.blood", lineage: mode_lin },
+        CheckoutEntry { row: 1, key: claim_k, stored: "app.Val_for_Mode", path: "src/main.blood", lineage: claim_lin },
+        CheckoutEntry { row: 2, key: keep_k, stored: "app.keep", path: "src/main.blood", lineage: keep_lin },
+        CheckoutEntry { row: 3, key: comp_k.clone(), stored: comp_s, path: "src/main.blood", lineage: comp_lin, file_only: true },
+    ]
+    let .Ready(sb) = checkout_bind(derive_delta, 4) else { assert false; return }
+    for e in entries {
+        assert sb.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    let .Some(_) = sb.resolve_claims() else { assert false; return }
+    assert sb.unmatched_sealed().len() == 1
+    let verified = Set.new<Lineage>()
+    let _ = verified.insert(comp_lin)
+    let pins_before = sb.infos[0].own_pins.len()
+    let owners_before = sb.ext_owners.len()
+
+    let oob = ck_synth_comp(99, comp_k, "src/main.blood", comp_lin, true)
+    assert !sb.admit_synth_derives([], [oob], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before
+
+    let wrong_path = ck_synth_comp(0, comp_k, "src/other.blood", comp_lin, true)
+    assert !sb.admit_synth_derives([], [wrong_path], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before
+
+    let unverified = ck_synth_comp(0, comp_k, "src/main.blood", bogus_lin, true)
+    assert !sb.admit_synth_derives([], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true), unverified], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before
+
+    let oob_patch = CheckoutPrimaryPatch { unit_idx: 99, primary_lin: claim_lin, total_outputs: 1, companions: [] }
+    assert !sb.admit_synth_derives([oob_patch], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true)], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before && !sb.synth_admitted
+
+    let dup_comp = ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true)
+    assert !sb.admit_synth_derives([], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true), dup_comp], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before && !sb.synth_admitted
+
+    let wrong_key = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app.Mode", name: "other" }
+    assert !sb.admit_synth_derives([], [ck_synth_comp(0, wrong_key, "src/main.blood", comp_lin, true)], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before && !sb.synth_admitted
+
+    let wrong_fo = CheckoutSynthCompanion { file_only: false, ..ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true) }
+    assert !sb.admit_synth_derives([], [wrong_fo], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins_before && sb.ext_owners.len() == owners_before && !sb.synth_admitted
+
+    assert sb.admit_synth_derives([], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true)], verified.clone())
+    let pins_after = sb.infos[0].own_pins.len()
+    let owners_after = sb.ext_owners.len()
+    assert pins_after > pins_before && owners_after > owners_before && sb.synth_admitted
+    assert !sb.admit_synth_derives([], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true)], verified)
+    assert sb.infos[0].own_pins.len() == pins_after && sb.ext_owners.len() == owners_after
+}
+
+test "checkout: admit_synth_derives rejects cross-unit companion lineage binding" {
+    let main_src = "namespace app;\n@derive(Val)\npriv enum Mode { A }\npub fn keep() -> u64 { 1 }\n"
+    let other_src = "namespace app;\npub fn other() -> u64 { 2 }\n"
+    let delta = ck_delta([ck_unit("src/main.blood", main_src), ck_unit("src/other.blood", other_src)])
+    let mode_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app", name: "Mode" }
+    let claim_k = BindKey.Item { scope: .Public, ns: "app", name: "Val_for_Mode" }
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let other_k = BindKey.Item { scope: .Public, ns: "app", name: "other" }
+    let comp_k = BindKey.Item { scope: .Private { unit_path: "src/main.blood" }, ns: "app.Mode", name: "parse" }
+    let comp_lin = BindKey.lineage(comp_k, 0)
+    let .Ready(sb) = checkout_bind(delta, 5) else { assert false; return }
+    assert sb.include_scoped(mode_k, vis_private_key("src/main.blood", "app.Mode"), "src/main.blood", BindKey.lineage(mode_k, 0), false)
+    assert sb.include_scoped(claim_k, "app.Val_for_Mode", "src/main.blood", BindKey.lineage(claim_k, 0), false)
+    assert sb.include_scoped(keep_k, "app.keep", "src/main.blood", BindKey.lineage(keep_k, 0), false)
+    assert sb.include_scoped(other_k, "app.other", "src/other.blood", BindKey.lineage(other_k, 0), false)
+    assert sb.include_scoped(comp_k.clone(), vis_private_key("src/main.blood", "app.Mode.parse"), "src/main.blood", comp_lin, true)
+    let .Some(_) = sb.resolve_claims() else { assert false; return }
+    assert sb.unmatched_sealed().len() == 1
+    let verified = Set.new<Lineage>()
+    let _ = verified.insert(comp_lin)
+    let pins0 = sb.infos[0].own_pins.len()
+    let pins1 = sb.infos[1].own_pins.len()
+    let owners0 = sb.ext_owners.len()
+
+    // In-bounds unit_idx 1 matching units[1].path ("src/other.blood") must still fail because
+    // the sealed unmatched row belongs to unit_idx 0 ("src/main.blood").
+    let cross_unit = ck_synth_comp(1, comp_k, "src/other.blood", comp_lin, true)
+    assert !sb.admit_synth_derives([], [cross_unit], verified.clone())
+    assert sb.infos[0].own_pins.len() == pins0 && sb.infos[1].own_pins.len() == pins1
+    assert sb.ext_owners.len() == owners0 && !sb.synth_admitted
+
+    assert sb.admit_synth_derives([], [ck_synth_comp(0, comp_k, "src/main.blood", comp_lin, true)], verified)
+    assert sb.synth_admitted
+}
+
+priv fn CheckoutBind.assert_stale_owner_guards(mut b: CheckoutBind, secret_k: BindKey, secret_lin: Lineage, outer_k: BindKey, outer_lin: Lineage) {
+    assert b.is_edited_path("src/secret.blood")
+    assert !b.is_edited_path("src/other.blood")
+    let extra_k = BindKey.Item { scope: .Public, ns: "app", name: "Extra" }
+    let extra_lin = BindKey.lineage(extra_k, 0)
+    b.add_companion_owner(secret_k, "src/secret.blood", secret_lin, "app", false)
+    b.add_companion_owner(extra_k, "src/secret.blood", extra_lin, "app", false)
+    b.add_companion_owner(outer_k, "src/other.blood", outer_lin, "app", false)
+    let zero_k = BindKey.Item { scope: .Public, ns: "app", name: "Zero" }
+    b.add_companion_owner(zero_k, "src/other.blood", zero_lineage(), "app", false)
+    assert b.ext_owners.len() == 0
+}
+
+test "checkout: companion_owner_candidates and add_companion_owner exclude same-batch edited owners" {
+    let secret_k = BindKey.Item { scope: .Private { unit_path: "src/secret.blood" }, ns: "app", name: "Secret" }
+    let secret_s = vis_private_key("src/secret.blood", "app.Secret")
+    let secret_lin = BindKey.lineage(secret_k, 0)
+    let outer_k = BindKey.Item { scope: .Public, ns: "app", name: "Outer" }
+    let outer_lin = BindKey.lineage(outer_k, 0)
+    let read_k = BindKey.Item { scope: .Private { unit_path: "src/use.blood" }, ns: "app.Secret", name: "read" }
+    let read_s = vis_private_key("src/use.blood", "app.Secret.read")
+    let read_lin = BindKey.lineage(read_k, 0)
+    let get_k = BindKey.Item { scope: .Public, ns: "app.Outer", name: "get" }
+    let get_lin = BindKey.lineage(get_k, 0)
+    let entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: secret_k.clone(), stored: secret_s, path: "src/secret.blood", lineage: secret_lin },
+        CheckoutEntry { row: 1, key: outer_k.clone(), stored: "app.Outer", path: "src/secret.blood", lineage: outer_lin },
+        CheckoutEntry { row: 2, key: read_k, stored: read_s.clone(), path: "src/use.blood", lineage: read_lin },
+        CheckoutEntry { row: 3, key: get_k, stored: "app.Outer.get", path: "src/use.blood", lineage: get_lin },
+    ]
+    let .Some(ix) = checkout_index_build(entries.clone()) else { assert false; return }
+    let frozen = checkout_index_freeze(ix)
+
+    let secret_fn_src = "namespace app;\npriv fn Secret() -> u64 { 0 }\npub fn Outer() -> u64 { 0 }\n"
+    let use_src = "namespace app;\npriv fn app.Secret.read() -> u64 { 0 }\npub fn app.Outer.get() -> u64 { 0 }\n"
+    let both_delta = ck_delta([ck_unit("src/secret.blood", secret_fn_src), ck_unit("src/use.blood", use_src)])
+
+    let .Ready(sb) = checkout_bind(both_delta, entries.len()) else { assert false; return }
+    for e in entries {
+        assert sb.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    assert sb.companion_owner_candidates().len() == 0
+    sb.assert_stale_owner_guards(secret_k, secret_lin, outer_k, outer_lin)
+    let .Ready(cand_s) = sb.finish(.WhenClean) else { assert false; return }
+    assert cand_s.projections.get_view(read_s) is .Some(pr_s) && pr_s.ns == "app.Secret" && pr_s.label == "read"
+    assert cand_s.projections.get_view("app.Outer.get") is .Some(pg_s) && pg_s.ns == "app.Outer" && pg_s.label == "get"
+
+    let .Ready(ib) = checkout_bind_indexed(both_delta, frozen) else { assert false; return }
+    assert checkout_bind_companion_owner_candidates_frozen(ib, frozen).len() == 0
+    ib.assert_stale_owner_guards(secret_k, secret_lin, outer_k, outer_lin)
+    let .Ready(cand_i) = checkout_bind_finish_frozen(move ib, frozen, .WhenClean) else { assert false; return }
+    assert cand_i.projections.get_view(read_s) is .Some(pr_i) && pr_i.ns == "app.Secret" && pr_i.label == "read"
+    assert cand_i.projections.get_view("app.Outer.get") is .Some(pg_i) && pg_i.ns == "app.Outer" && pg_i.label == "get"
+
+    let use_delta = ck_delta([ck_unit("src/use.blood", use_src)])
+    let .Ready(sb_ctrl) = checkout_bind(use_delta, entries.len()) else { assert false; return }
+    for e in entries {
+        assert sb_ctrl.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    let cands = sb_ctrl.companion_owner_candidates()
+    assert cands.len() == 2 && cands.contains(secret_lin) && cands.contains(outer_lin)
+    assert !sb_ctrl.is_edited_path("src/secret.blood")
+    sb_ctrl.add_companion_owner(secret_k, "src/secret.blood", secret_lin, "app", false)
+    sb_ctrl.add_companion_owner(outer_k, "src/secret.blood", outer_lin, "app", false)
+    assert sb_ctrl.ext_owners.len() == 2
+    let .Ready(cand_ctrl) = sb_ctrl.finish(.WhenClean) else { assert false; return }
+    assert cand_ctrl.projections.get_view(read_s) is .Some(pr_c) && pr_c.ns == "app" && pr_c.label == "Secret.read"
+    assert cand_ctrl.projections.get_view("app.Outer.get") is .Some(pg_c) && pg_c.ns == "app" && pg_c.label == "Outer.get"
+
+    let .Ready(ib_ctrl) = checkout_bind_indexed(use_delta, frozen) else { assert false; return }
+    let cands_i = checkout_bind_companion_owner_candidates_frozen(ib_ctrl, frozen)
+    assert cands_i.len() == 2 && cands_i.contains(secret_lin) && cands_i.contains(outer_lin)
+    assert !ib_ctrl.is_edited_path("src/secret.blood")
+    ib_ctrl.add_companion_owner(secret_k, "src/secret.blood", secret_lin, "app", false)
+    ib_ctrl.add_companion_owner(outer_k, "src/secret.blood", outer_lin, "app", false)
+    assert ib_ctrl.ext_owners.len() == 2
+    let .Ready(cand_ctrl_i) = checkout_bind_finish_frozen(move ib_ctrl, frozen, .WhenClean) else { assert false; return }
+    assert cand_ctrl_i.projections.get_view(read_s) is .Some(pr_ci) && pr_ci.ns == "app" && pr_ci.label == "Secret.read"
+    assert cand_ctrl_i.projections.get_view("app.Outer.get") is .Some(pg_ci) && pg_ci.ns == "app" && pg_ci.label == "Outer.get"
+}
+
+test "checkout: companion_owner_candidates and add_companion_owner skip cross-file file_only private owners" {
+    let inner_k = BindKey.Item { scope: .Private { unit_path: "src/secret.blood" }, ns: "app.Wrap", name: "Inner" }
+    let inner_s = vis_private_key("src/secret.blood", "app.Wrap.Inner")
+    let inner_lin = BindKey.lineage(inner_k, 0)
+    let ping_k = BindKey.Item { scope: .Private { unit_path: "src/use_wrap.blood" }, ns: "app.Wrap.Inner", name: "ping" }
+    let ping_s = vis_private_key("src/use_wrap.blood", "app.Wrap.Inner.ping")
+    let ping_lin = BindKey.lineage(ping_k, 0)
+    let wrap_delta = ck_delta([ck_unit("src/use_wrap.blood", "namespace app.Wrap;\npriv fn app.Wrap.Inner.ping() -> u64 { 0 }\n")])
+
+    let fo_entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: inner_k.clone(), stored: inner_s.clone(), path: "src/secret.blood", lineage: inner_lin, file_only: true },
+        CheckoutEntry { row: 1, key: ping_k.clone(), stored: ping_s.clone(), path: "src/use_wrap.blood", lineage: ping_lin },
+    ]
+    let .Ready(sb_fo) = checkout_bind(wrap_delta, fo_entries.len()) else { assert false; return }
+    for e in fo_entries {
+        assert sb_fo.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    assert sb_fo.companion_owner_candidates().len() == 0
+    sb_fo.add_companion_owner(inner_k, "src/secret.blood", inner_lin, "app", true)
+    assert sb_fo.ext_owners.len() == 0
+    let .Some(ix_fo) = checkout_index_build(fo_entries) else { assert false; return }
+    let frozen_fo = checkout_index_freeze(ix_fo)
+    let .Ready(ib_fo) = checkout_bind_indexed(wrap_delta, frozen_fo) else { assert false; return }
+    assert checkout_bind_companion_owner_candidates_frozen(ib_fo, frozen_fo).len() == 0
+    ib_fo.add_companion_owner(inner_k, "src/secret.blood", inner_lin, "app", true)
+    assert ib_fo.ext_owners.len() == 0
+
+    let sib_entries: Vec<CheckoutEntry> = [
+        CheckoutEntry { row: 0, key: inner_k.clone(), stored: inner_s, path: "src/secret.blood", lineage: inner_lin },
+        CheckoutEntry { row: 1, key: ping_k, stored: ping_s, path: "src/use_wrap.blood", lineage: ping_lin },
+    ]
+    let .Ready(sb_sib) = checkout_bind(wrap_delta, sib_entries.len()) else { assert false; return }
+    for e in sib_entries {
+        assert sb_sib.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    let cands = sb_sib.companion_owner_candidates()
+    assert cands.len() == 1 && cands[0] == inner_lin
+    sb_sib.add_companion_owner(inner_k, "src/secret.blood", inner_lin, "app", false)
+    assert sb_sib.ext_owners.len() == 1
+    let .Some(ix_sib) = checkout_index_build(sib_entries) else { assert false; return }
+    let frozen_sib = checkout_index_freeze(ix_sib)
+    let .Ready(ib_sib) = checkout_bind_indexed(wrap_delta, frozen_sib) else { assert false; return }
+    let cands_i = checkout_bind_companion_owner_candidates_frozen(ib_sib, frozen_sib)
+    assert cands_i.len() == 1 && cands_i[0] == inner_lin
+    ib_sib.add_companion_owner(inner_k, "src/secret.blood", inner_lin, "app", false)
+    assert ib_sib.ext_owners.len() == 1
+}
+
+test "checkout_bind: admitting removals before pending moves priv fn on streaming and indexed" {
+    let old_k = BindKey.Item { scope: .Private { unit_path: "src/a.blood" }, ns: "app", name: "mv" }
+    let old_s = vis_private_key("src/a.blood", "app.mv")
+    let old_lin = BindKey.lineage(old_k, 0)
+    let keep_k = BindKey.Item { scope: .Public, ns: "app", name: "keep" }
+    let keep_lin = BindKey.lineage(keep_k, 0)
+    let entries: Vec<CheckoutEntry> = [
+        CheckoutEntry {
+            row: 0, key: old_k, stored: old_s, path: "src/a.blood", lineage: old_lin,
+        },
+        CheckoutEntry {
+            row: 1, key: keep_k, stored: "app.keep", path: "src/b.blood", lineage: keep_lin,
+        },
+    ]
+    let b_src = "namespace app;\npriv fn mv() -> u64 { 1 }\npub fn keep() -> u64 { mv() }\n"
+    let delta = ck_delta([
+        ck_unit("src/a.blood", "namespace app;\n"),
+        ck_unit("src/b.blood", b_src),
+    ])
+    let rem = Set.new<Lineage>()
+    let _ = rem.insert(old_lin)
+
+    let .Ready(sb) = checkout_bind(delta, entries.len(), .CollectAll) else { assert false; return }
+    for e in entries {
+        assert sb.include_scoped(e.key, e.stored, e.path, e.lineage, e.file_only)
+    }
+    assert sb.claimless_unmatched().len() == 1
+    assert sb.admit_removed(rem)
+    let .Some(s_born) = sb.admit_pending() else { assert false; return }
+    assert s_born.len() == 1
+    let .Ready(s_cand) = (move sb).finish(.WhenClean) else { assert false; return }
+
+    let .Some(ix) = checkout_index_build(entries) else { assert false; return }
+    let frozen = checkout_index_freeze(ix)
+    let .Ready(ib) = checkout_bind_indexed(delta, frozen, .CollectAll) else { assert false; return }
+    assert ib.claimless_unmatched().len() == 1
+    assert ib.admit_removed(rem)
+    let .Some(i_born) = checkout_bind_admit_pending_indexed(mut ib, frozen) else {
+        assert false
+        return
+    }
+    assert i_born.len() == 1
+    let .Ready(i_cand) = checkout_bind_finish_frozen(move ib, frozen, .WhenClean) else {
+        assert false
+        return
+    }
+    assert sv3_stage_bytes(s_cand) == sv3_stage_bytes(i_cand)
+}

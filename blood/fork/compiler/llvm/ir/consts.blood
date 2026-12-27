@@ -1,0 +1,927 @@
+/// Compiler consts: baked `const` values as LLVM static data.
+///
+/// Every initializer was evaluated once when the module was baked,
+/// so each value is written byte for byte as its `llvm_ty` stores it and the binary runs no
+/// initializer at start. A non-empty `buf<T>` or `str` is `{ ptr, len, 0 }` over 64-byte-aligned
+/// read-only items plus a trailing guard word, and an empty one is zeroinitialized.
+namespace compiler;
+
+/// The name a trapping initializer's site prints: the trapping definition's hash.
+pub const CONST_TRAP_FN: str = "@.const_trap_fn";
+
+/// Recursion bound for [[bake_in]] and every pack helper it reaches, matching `blood.link`'s
+/// `MAX_TYPE_DEPTH` so direct callers of the public bakers cannot overflow the stack on crafted
+/// deep or cyclic `BirConstNode` graphs.
+priv const BAKE_MAX_DEPTH: u32 = 64u32
+
+/// Cumulative visit cap for a single [[bake]] or [[bake_in]] walk, matching the numeric cap of
+/// `blood.link`'s `MAX_CONST_BAKED_REVISIT_STEPS` and `blood.comptime`'s `WIRE_MAX_NODES`. Every
+/// `bake_in_depth` entry counts as 1 step, and fast-path `buf<u8>` / `Simd` walks charge their item
+/// count so shared DAGs and wide inline fan-out stay bounded in time. A flat byte array at
+/// the start of the root blob is bounded by `MAX_SEQUENCE_ITEMS` and needs no child visits.
+priv const BAKE_MAX_STEPS: u64 = 1_048_576u64
+
+/// Cumulative blob-byte cap for a single [[bake]] or [[bake_in]] call (root blob plus all newly
+/// allocated side-global blobs), matching `blood.comptime`'s `WIRE_MAX_BYTES` (64 MiB) so a small
+/// shared inline-type DAG (e.g. `Buf<T40>` with `Tn = [T(n-1); 2]`) fails closed before
+/// `zero_blob_at` or `std.buf.filled` allocates. Callers that pre-allocate a root blob for
+/// [[bake_in]] should check `size <= BAKE_MAX_BYTES` first.
+pub const BAKE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// The emitter's inline line: a function of at most this many ops plus blocks is small enough to
+/// hint inline (`emit_fn_unit_tracked`). Past it LLVM's own `-O3` cost model decides: a hint on
+/// every body up to 120 ops lifted 89% of the program over that model.
+pub const INLINE_LINE: u64 = 28;
+
+/// The immutable bytes every `str` literal and evaluated const string shares.
+pub struct StaticStrings {
+    texts: Vec<str>
+    syms: Vec<str>
+    /// Each text's row in `texts`, so `intern` and every literal push find one in a probe rather
+    /// than a scan, without copying any `str` key beside `texts`. A pool built whole starts
+    /// unindexed and `lookup` scans the unindexed tail; the first `intern` miss backfills the
+    /// existing prefix first-wins so subsequent lookups run in `O(1)`.
+    rows: TableIndex = TableIndex.new()
+}
+
+pub fn static_strings() -> StaticStrings {
+    StaticStrings { texts: Vec.new(), syms: Vec.new(), rows: TableIndex.new() }
+}
+
+/// Shared row lookup for `StaticStrings`: probes `rows`, scanning the unindexed
+/// prefix or tail when `rows` lags behind `texts` (pools built whole or pre-populated).
+priv fn str_pool_row(texts: Vec<str>, rows: TableIndex, text: str) -> Option<u64> {
+    rows.lookup<str>(texts, text)
+}
+
+/// Shared interning for `StaticStrings`: returns `text`'s row index, inserting
+/// `text` and `"$prefix$at"` on a miss. A hit never clones `text` or touches the pool.
+priv fn str_pool_intern_row(mut texts: Vec<str>, mut syms: Vec<str>, mut rows: TableIndex, prefix: str, text: str) -> u64 {
+    if rows.lookup<str>(texts, text) is .Some(found) { return found }
+    let at = rows.intern<str>(mut texts, text.clone())
+    syms.push("$prefix$at")
+    at
+}
+
+/// The symbol for `text`, interning it the first time. A symbol numbers in discovery order, while
+/// the globals themselves are written in text order, as Rust's `BTreeMap` visits them.
+pub fn intern(mut s: StaticStrings, text: str) -> str {
+    let at = str_pool_intern_row(mut s.texts, mut s.syms, mut s.rows, "@.qstr_", text)
+    s.syms[at].clone()
+}
+
+/// The row `intern` gave `text`, its symbol at `syms[at]`: one probe of `rows`, scanning
+/// only rows the index has not reached yet. A `StaticStrings` built whole carries no indexed
+/// rows, so that one is scanned, and a text interned nowhere is `Option.None`.
+pub fn string_row(s: StaticStrings, text: str) -> Option<u64> {
+    str_pool_row(s.texts, s.rows, text)
+}
+
+/// One static value's bytes, with the pointers it holds keyed by their byte offset.
+pub struct ConstBlob {
+    bytes: buf<u8>
+    ptrs: Vec<(u64, str)>
+    ptr: PtrWidth = PtrWidth.B64
+}
+
+pub fn zero_blob_at(size: u64, ptr: PtrWidth) -> ConstBlob {
+    ConstBlob { bytes: std.buf.filled<u8>(size, 0), ptrs: Vec.new(), ptr }
+}
+
+priv fn blob_fits(blob: ConstBlob, at: u64, width: u64) -> bool {
+    at <= blob.bytes.len() && width <= blob.bytes.len() - at
+}
+
+/// Writes `x` little-endian in `width` bytes at `at`.
+pub fn blob_put_le(mut blob: ConstBlob, at: u64, x: u64, width: u64) {
+    for i in 0..width {
+        blob.bytes.set(at + i, (x >> i * 8).to_u8())
+    }
+}
+
+pub fn blob_zero(mut blob: ConstBlob, at: u64, len: u64) {
+    for i in 0..len {
+        blob.bytes.set(at + i, 0u8)
+    }
+}
+
+@inline
+priv fn hex_upper_byte(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 55u8 + nib }
+}
+
+priv fn push_llvm_bytes_into(mut dst: std.bytes.Bytes, bytes: buf<u8>, from: u64, to: u64) {
+    for i in from..to {
+        let b = bytes.get(i)
+        if llvm_byte_is_plain(b) {
+            dst.push_byte(b)
+        } else {
+            dst.push_byte('\\')
+            dst.push_byte(hex_upper_byte(b >> 4u8))
+            dst.push_byte(hex_upper_byte(b & 15u8))
+        }
+    }
+}
+
+/// A byte run as an LLVM field: its type and initializer, `zeroinitializer` when every byte is
+/// zero.
+pub fn bytes_field(bytes: buf<u8>, from: u64, to: u64) -> (str, str) {
+    let span = to - from
+    let ty: str = "["
+    ty.push_u64(span)
+    ty.push(" x i8]")
+    let zero: bool = for i in from..to {
+        if bytes.get(i) != 0u8 { break false }
+    } else { true }
+    if zero {
+        (ty, "zeroinitializer")
+    } else {
+        let tmp = std.bytes.Bytes.with_capacity(span * 3u64 + 3u64)
+        tmp.push_byte('c')
+        tmp.push_byte('"')
+        push_llvm_bytes_into(mut tmp, bytes, from, to)
+        tmp.push_byte('"')
+        let n = tmp.len()
+        (ty, llvm_buf_into_str(tmp.into_buf(), n))
+    }
+}
+
+priv fn require_render_ptr(ok: bool) requires ok {}
+
+/// The blob as a packed LLVM type and its initializer: byte runs between pointers.
+pub fn render_blob(blob: ConstBlob) -> (str, str) {
+    if blob.ptrs.len() == 0 {
+        bytes_field(blob.bytes, 0, blob.bytes.len())
+    } else {
+        let ty: str = "<{ "
+        let init: str = "<{ "
+        let pw: u64 = ptr_bytes(blob.ptr)
+        let len: u64 = blob.bytes.len()
+        let start: u64 = 0
+        let first: bool = true
+        for i in 0..blob.ptrs.len() {
+            let (at, sym): (u64, str) = blob.ptrs[i]
+            require_render_ptr(at >= start && pw <= len && at <= len - pw)
+            if at > start {
+                let (t, v): (str, str) = bytes_field(blob.bytes, start, at)
+                if !first { ty.push(", "); init.push(", ") }
+                ty.push(t)
+                init.push(t)
+                init.push(" ")
+                init.push(v)
+                first = false
+            }
+            if !first { ty.push(", "); init.push(", ") }
+            ty.push("ptr")
+            init.push("ptr ")
+            init.push(sym)
+            first = false
+            start = at + pw
+        }
+        if start < len {
+            let (t, v): (str, str) = bytes_field(blob.bytes, start, len)
+            if !first { ty.push(", "); init.push(", ") }
+            ty.push(t)
+            init.push(t)
+            init.push(" ")
+            init.push(v)
+        }
+        ty.push(" }>")
+        init.push(" }>")
+        (ty, init)
+    }
+}
+
+/// Bakes values into blobs, writing the strings, buffers and cells they point at as data rows.
+pub struct ConstBaker {
+    module: BirModule
+    strings: StaticStrings
+    globals: ConstGlobals
+}
+
+/// One numbered side global a bake leaves beside the values it packs: cells are their headerless
+/// payload; buffers hold the runtime header around their items.
+pub enum ConstSide {
+    /// A headerless payload cell (no count header), aligned as its payload requires:
+    /// `align 8` on a payload the emitter loads at `align 16` is over-alignment, which LLVM may
+    /// answer with a misaligned load.
+    Cell { blob: ConstBlob, align: u64 = 1 },
+    /// A static buffer's items, aligned as a heap block's would be: the items' own alignment, at
+    /// least [[BUF_DATA_ALIGN]].
+    Hdr { len: u64, blob: ConstBlob, align: u64 = 64 },
+}
+
+/// Side globals accumulated by a single bake, as data: their symbols in numbering order,
+/// with the bytes each holds. `const_side_rows` emits them; a bake never renders text.
+pub struct ConstGlobals {
+    rows: Vec<(str, ConstSide)>
+    next: u64
+}
+
+pub fn const_baker(m: BirModule, strings: StaticStrings) -> ConstBaker {
+    ConstBaker { module: m.clone(), strings: strings.clone(), globals: ConstGlobals { rows: Vec.new(), next: 0 } }
+}
+
+pub fn baker_fresh(mut b: ConstGlobals, kind: str) -> str {
+    let sym: str = "@qconst_"
+    sym.push(kind)
+    sym.push("_")
+    sym.push_u64(b.next)
+    b.next = b.next + 1
+    sym
+}
+
+/// Validated placement record for an emitted `ConstSide.Cell` row so repeated DAG hits write their
+/// tag and pointer in O(1) without re-scanning variant or field names.
+priv struct CellEntry {
+    priv sym: str
+    priv height: u32
+    priv vidx: u64
+    priv payload_off: u64
+    priv tag_size: u8
+    priv has_tag: bool
+}
+
+/// Per-call DAG memoization and visit/byte budget for [[bake]] / [[bake_in]]. Kept outside
+/// [[ConstGlobals]] so callers that reuse and clear `ConstGlobals` across constants never retain
+/// stale side-global symbols.
+priv struct BakeState {
+    steps: u64
+    bytes: u64
+    /// `(value << 32) | ty` -> validated placement for emitted `ConstSide.Cell` rows.
+    cells: Map<u64, CellEntry>
+    /// `(value << 32) | ty` -> `(symbol, subtree_height)` for emitted `ConstSide.Hdr` rows
+    /// (non-empty `Buf`/`Slice` and empty `Slice`).
+    bufs: Map<u64, (str, u32)>
+    /// `(value << 32) | ty` -> `subtree_height` for validated zero-size composites (0 bytes,
+    /// 0 pointers, 0 side globals, 0 interned strings).
+    zsts: Map<u64, u32>
+    /// `(value << 32) | ty` -> interned symbol for already-validated `BirConstNode.Str` leaves
+    /// (including the embedded-NUL check when `ty` is `Scalar::U64`).
+    strs: Map<u64, str>
+    /// `(value << 32) | ty` -> resolved variant index for repeated inline `Enum` placements.
+    variants: Map<u64, u64>
+}
+
+priv fn bake_state() -> BakeState {
+    BakeState { steps: 0u64, bytes: 0u64, cells: Map.new(), bufs: Map.new(), zsts: Map.new(), strs: Map.new(), variants: Map.new() }
+}
+
+priv fn bake_key(value: u32, ty: u32) -> u64 { (value.to_u64() << 32u64) | ty.to_u64() }
+
+priv fn bake_height_fits(depth: u32, height: u32) -> bool {
+    height < BAKE_MAX_DEPTH && depth < BAKE_MAX_DEPTH - height
+}
+
+priv fn bake_take_steps(mut st: BakeState, n: u64) -> bool {
+    if n > BAKE_MAX_STEPS || st.steps > BAKE_MAX_STEPS - n { return false }
+    st.steps = st.steps + n
+    true
+}
+
+priv fn bake_take_bytes(mut st: BakeState, n: u64) -> bool {
+    if n > BAKE_MAX_BYTES || st.bytes > BAKE_MAX_BYTES - n { return false }
+    st.bytes = st.bytes + n
+    true
+}
+
+priv fn bake_cache_zst(mut st: BakeState, key: u64, h: u32, is_zst: bool, blob: ConstBlob, b: ConstGlobals, strings: StaticStrings, ptrs0: u64, rows0: u64, strs0: u64) -> Option<u32> {
+    if is_zst && blob.ptrs.len() == ptrs0 && b.rows.len() == rows0 && strings.texts.len() == strs0 {
+        st.zsts.insert(key, h)
+    }
+    Option<u32>.Some(h)
+}
+
+priv fn bake_emit_cached_cell(cells: Map<u64, CellEntry>, mut blob: ConstBlob, at: u64, key: u64, depth: u32) -> Option<Option<u32>> {
+    if cells.len() == 0u64 { return Option<Option<u32>>.None }
+    let Option.Some(idx) = cells.index_of_opt(key) else { return Option<Option<u32>>.None }
+    let entry = cells.values_view()[idx]
+    if !bake_height_fits(depth, entry.height) { return Option<Option<u32>>.Some(Option<u32>.None) }
+    let pb = ptr_bytes(blob.ptr)
+    let Option.Some(pdst) = checked_add(at, entry.payload_off) else { return Option<Option<u32>>.Some(Option<u32>.None) }
+    if entry.has_tag {
+        let ts = entry.tag_size.to_u64()
+        if !blob_fits(blob, at, ts) || !blob_fits(blob, pdst, pb) { return Option<Option<u32>>.Some(Option<u32>.None) }
+        blob_put_le(mut blob, at, entry.vidx, ts)
+    } else if !blob_fits(blob, pdst, pb) {
+        return Option<Option<u32>>.Some(Option<u32>.None)
+    }
+    blob.ptrs.push((pdst, entry.sym.clone()))
+    Option<Option<u32>>.Some(Option<u32>.Some(entry.height))
+}
+
+priv fn bake_lookup_sym(cache: Map<u64, (str, u32)>, key: u64, depth: u32) -> Option<Option<(str, u32)>> {
+    if cache.len() == 0u64 { return Option<Option<(str, u32)>>.None }
+    let Option.Some(idx) = cache.index_of_opt(key) else { return Option<Option<(str, u32)>>.None }
+    let entry = cache.values_view()[idx]
+    if !bake_height_fits(depth, entry.1) { return Option<Option<(str, u32)>>.Some(Option<(str, u32)>.None) }
+    Option<Option<(str, u32)>>.Some(Option<(str, u32)>.Some((entry.0.clone(), entry.1)))
+}
+
+priv fn bake_intern_str(mut st: BakeState, mut strings: StaticStrings, key: u64, s: str, forbid_nul: bool) -> Option<str> {
+    if st.strs.len() > 0u64 {
+        if st.strs.index_of_opt(key) is Option.Some(idx) { return Option<str>.Some(st.strs.values_view()[idx].clone()) }
+    }
+    if forbid_nul && (for i in 0..s.len() { if s.byte(i) == 0u8 { break true } } else { false }) {
+        return Option<str>.None
+    }
+    let sym: str = intern(mut strings, s)
+    st.strs.insert(key, sym.clone())
+    Option<str>.Some(sym)
+}
+
+priv fn bake_variant_index(mut st: BakeState, key: u64, e: BirEnumDef, variant: str) -> u64 {
+    if st.variants.len() > 0u64 {
+        if st.variants.index_of_opt(key) is Option.Some(idx) { return st.variants.values_view()[idx] }
+    }
+    let vidx: u64 = variant_index(e, variant)
+    if vidx < e.variants.len() { st.variants.insert(key, vidx) }
+    vidx
+}
+
+/// The bytes one value fills, and the side globals it points at. `Option.None` is a refusal: a
+/// value that is not the type beside it, or exceeds the bake depth, step, or byte cap.
+pub fn bake(mut b: ConstBaker, mut memo: AbiMemo, value: u32, ty: u32, size: u64) -> Option<ConstBlob> {
+    let st = bake_state()
+    if !bake_take_bytes(mut st, size) { return Option<ConstBlob>.None }
+    let blob: ConstBlob = zero_blob_at(size, memo.ptr)
+    if bake_in_depth(b.module, mut b.globals, mut b.strings, mut memo, mut st, mut blob, 0, value, ty, 0u32) is Option.Some { Option<ConstBlob>.Some(blob) } else { Option<ConstBlob>.None }
+}
+
+/// Lays `value` into `blob` at `at`, the one walk `blood-ir`'s `pack` shares with every backend.
+/// Charges `blob.bytes.len()` against [[BAKE_MAX_BYTES]] alongside newly allocated side globals.
+pub fn bake_in(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut blob: ConstBlob, at: u64, value: u32, ty: u32) -> bool {
+    let st = bake_state()
+    if !bake_take_bytes(mut st, blob.bytes.len()) { return false }
+    bake_in_depth(m, mut b, mut strings, mut memo, mut st, mut blob, at, value, ty, 0u32) is Option.Some
+}
+
+priv fn bake_in_depth(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, value: u32, ty: u32, depth: u32) -> Option<u32> {
+    if !bake_take_steps(mut st, 1u64) || depth >= BAKE_MAX_DEPTH || value.to_u64() >= m.baked.len() || ty.to_u64() >= m.types.len() { return Option<u32>.None }
+    let node: BirConstNode = m.baked[value.to_u64()]
+    let tn = m.types[ty.to_u64()]
+    let key = bake_key(value, ty)
+    if st.zsts.len() > 0u64 {
+        let is_comp = match tn { BirTypeNode.Array { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Struct { .. } | BirTypeNode.Enum { .. } => true, _ => false }
+        if is_comp {
+            if st.zsts.index_of_opt(key) is Option.Some(zi) {
+                let h = st.zsts.values_view()[zi]
+                return if blob_fits(blob, at, 0u64) && bake_height_fits(depth, h) { Option<u32>.Some(h) } else { Option<u32>.None }
+            }
+        }
+    }
+    let ptrs0 = blob.ptrs.len()
+    let rows0 = b.rows.len()
+    let strs0 = strings.texts.len()
+    match tn {
+        BirTypeNode.Unit => match node {
+            BirConstNode.Unit => if blob_fits(blob, at, 0u64) { Option<u32>.Some(0u32) } else { Option<u32>.None }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Bool => match node {
+            BirConstNode.Bool { value: v } => {
+                if !blob_fits(blob, at, 1u64) { return Option<u32>.None }
+                if v {
+                    blob.bytes.set(at, 1u8)
+                } else {
+                    blob.bytes.set(at, 0u8)
+                }
+                Option<u32>.Some(0u32)
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Scalar { scalar } => match node {
+            BirConstNode.Scalar { scalar: s, bits } => if scalar_is(s, scalar) && scalar_bits_fit(s, bits) {
+                let w = bit_width(s) / 8
+                if !blob_fits(blob, at, w) { Option<u32>.None } else {
+                    blob_put_le(mut blob, at, bits, w)
+                    Option<u32>.Some(0u32)
+                }
+            } else {
+                Option<u32>.None
+            }
+            BirConstNode.Str { value: s } => if scalar_is(scalar, BirScalar.U64) && blob_fits(blob, at, ptr_bytes(blob.ptr)) {
+                let Option.Some(sym) = bake_intern_str(mut st, mut strings, key, s, true) else { return Option<u32>.None }
+                blob.ptrs.push((at, sym))
+                Option<u32>.Some(0u32)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Array { elem, len } => match node {
+            BirConstNode.Array { items } => if items.len() == len.to_u64() {
+                let .Some(sa) = type_layout(m, mut memo, elem) else { return Option<u32>.None }
+                // A top-level byte array fills one already budgeted blob. No child can
+                // recurse or fan out, so validate and write the bytes in a single pass.
+                if depth == 0 && at == 0 && items.len() != 0 && m.types[elem.to_u64()] is .Scalar { scalar: .U8 } {
+                    if items.len() > MAX_SEQUENCE_ITEMS || !fill_bytes(m, items, mut blob.bytes) { return .None }
+                    return .Some(1)
+                }
+                let is_zst = sa.size == 0u64 || items.len() == 0u64
+                if is_zst && !blob_fits(blob, at, 0u64) { return Option<u32>.None }
+                let .Some(h) = pack_items(m, mut b, mut strings, mut memo, mut st, mut blob, at, items, elem, sa.size, depth) else { return Option<u32>.None }
+                bake_cache_zst(mut st, key, h, is_zst, blob, b, strings, ptrs0, rows0, strs0)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Tuple { items: tys } => match node {
+            BirConstNode.Tuple { items } => if items.len() == tys.len() {
+                let .Some(pidx) = ensure_tuple_plan(m, mut memo, ty) else { return Option<u32>.None }
+                let size = memo.tuple_plans.values_view()[pidx].plan.total.size
+                if !blob_fits(blob, at, size) { return Option<u32>.None }
+                blob_zero(mut blob, at, size)
+                let .Some(h) = pack_tuple_ids(m, mut b, mut strings, mut memo, mut st, mut blob, at, pidx, items, tys, depth) else { return Option<u32>.None }
+                bake_cache_zst(mut st, key, h, size == 0u64, blob, b, strings, ptrs0, rows0, strs0)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Struct { def } => match node {
+            BirConstNode.Struct { def: d, fields } => if d == def {
+                pack_struct(m, mut b, mut strings, mut memo, mut st, mut blob, at, def, fields, key, depth)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Enum { def } => match node {
+            BirConstNode.Enum { def: d, variant, fields } => if d == def {
+                pack_enum(m, mut b, mut strings, mut memo, mut st, mut blob, at, def, variant, fields, value, ty, depth)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Str => match node {
+            BirConstNode.Str { value: _ } => pointer(m, mut b, mut strings, mut memo, mut st, mut blob, at, value, ty, depth)
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Buf { elem: _ } | BirTypeNode.Slice { elem: _ } => pointer(m, mut b, mut strings, mut memo, mut st, mut blob, at, value, ty, depth)
+        BirTypeNode.Simd { lane, width } => match node {
+            BirConstNode.Array { items } => if items.len() == width.to_u64() && bake_take_steps(mut st, items.len()) && pack_lanes(m, mut blob, at, items, lane) {
+                Option<u32>.Some(0u32)
+            } else {
+                Option<u32>.None
+            }
+            _ => Option<u32>.None
+        }
+        _ => Option<u32>.None
+    }
+}
+
+priv fn scalar_bits_fit(s: BirScalar, bits: u64) -> bool {
+    let w: u64 = bit_width(s)
+    if w == 0u64 || w > 64u64 { return false }
+    bits <= (std.u64.MAX >> (64u64 - w))
+}
+
+/// A vector stores as its array: every lane at its scalar width, one after another.
+pub fn pack_lanes(m: BirModule, mut blob: ConstBlob, at: u64, items: Vec<u32>, lane: BirScalar) -> bool {
+    let step = bit_width(lane) / 8
+    for i in 0..items.len() {
+        let bi = items[i].to_u64()
+        if bi >= m.baked.len() { break false }
+        let .Some(off) = checked_mul(i, step) else { break false }
+        let .Some(dst) = checked_add(at, off) else { break false }
+        if !blob_fits(blob, dst, step) { break false }
+        match m.baked[bi] {
+            BirConstNode.Scalar { scalar: s, bits } => if scalar_is(s, lane) && scalar_bits_fit(s, bits) {
+                blob_put_le(mut blob, dst, bits, step)
+            } else {
+                break false
+            }
+            _ => break false
+        }
+    } else {
+        true
+    }
+}
+
+/// Each item at its natural stride, one after another.
+priv fn pack_items(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, items: Vec<u32>, elem: u32, stride: u64, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    let max_h: u32 = 0u32
+    for i in 0..items.len() {
+        let .Some(off) = checked_mul(i, stride) else { return Option<u32>.None }
+        let .Some(dst) = checked_add(at, off) else { return Option<u32>.None }
+        let .Some(ch) = bake_in_depth(m, mut b, mut strings, mut memo, mut st, mut blob, dst, items[i], elem, depth + 1u32) else { return Option<u32>.None }
+        let nh = ch + 1u32
+        if nh > max_h { max_h = nh }
+    }
+    Option<u32>.Some(max_h)
+}
+
+/// Which memoized `AbiMemo` plan table holds field offsets for a baked aggregate.
+@derive(Copy)
+priv enum ConstPlanTable { Tuple, Struct, Variant }
+
+/// Offset count of `table[pidx]`, or `None` when `pidx` is out of range.
+priv fn const_plan_len(memo: AbiMemo, table: ConstPlanTable, pidx: u64) -> Option<u64> {
+    match table {
+        ConstPlanTable.Tuple => if pidx < memo.tuple_plans.len() { Option<u64>.Some(memo.tuple_plans.values_view()[pidx].plan.offsets.len()) } else { Option<u64>.None }
+        ConstPlanTable.Struct => if pidx < memo.struct_plans.len() { Option<u64>.Some(memo.struct_plans.values_view()[pidx].plan.offsets.len()) } else { Option<u64>.None }
+        ConstPlanTable.Variant => if pidx < memo.variant_plans.len() { Option<u64>.Some(memo.variant_plans.values_view()[pidx].plan.offsets.len()) } else { Option<u64>.None }
+    }
+}
+
+/// Byte offset of element `i` in `table[pidx]`, re-read per iteration across `mut memo` calls.
+priv fn const_plan_offset(memo: AbiMemo, table: ConstPlanTable, pidx: u64, i: u64) -> u64 {
+    match table {
+        ConstPlanTable.Tuple => memo.tuple_plans.values_view()[pidx].plan.offsets[i]
+        ConstPlanTable.Struct => memo.struct_plans.values_view()[pidx].plan.offsets[i]
+        ConstPlanTable.Variant => memo.variant_plans.values_view()[pidx].plan.offsets[i]
+    }
+}
+
+/// Whether `table[pidx]` reorders fields relative to source order.
+priv fn const_plan_reordered(memo: AbiMemo, table: ConstPlanTable, pidx: u64) -> bool {
+    match table {
+        ConstPlanTable.Tuple => memo.tuple_plans.values_view()[pidx].reordered
+        ConstPlanTable.Struct => memo.struct_plans.values_view()[pidx].reordered
+        ConstPlanTable.Variant => memo.variant_plans.values_view()[pidx].reordered
+    }
+}
+
+/// Source field index at memory position `pos` in `table[pidx]`, re-read per iteration across `mut memo` calls.
+priv fn const_plan_order(memo: AbiMemo, table: ConstPlanTable, pidx: u64, pos: u64) -> u64 {
+    match table {
+        ConstPlanTable.Tuple => memo.tuple_plans.values_view()[pidx].plan.order[pos]
+        ConstPlanTable.Struct => memo.struct_plans.values_view()[pidx].plan.order[pos]
+        ConstPlanTable.Variant => memo.variant_plans.values_view()[pidx].plan.order[pos]
+    }
+}
+
+/// Bakes `value` of type `ty` into `blob` at `base + off`, returning `Option.None` on `u64` overflow.
+priv fn bake_offset(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, off: u64, value: u32, ty: u32, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    let .Some(dst) = checked_add(base, off) else { return Option<u32>.None }
+    bake_in_depth(m, mut b, mut strings, mut memo, mut st, mut blob, dst, value, ty, depth + 1u32)
+}
+
+/// Packs `fields` of types `tys` into `blob` at `base` using explicit non-memoized `offsets`.
+priv fn pack_fields_at(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, offsets: Vec<u64>, fields: Vec<BirConstField>, tys: Vec<BirField>, depth: u32) -> Option<u32> {
+    if fields.len() != tys.len() || fields.len() != offsets.len() { return Option<u32>.None }
+    let max_h: u32 = 0u32
+    for i in 0..fields.len() {
+        let .Some(ch) = bake_offset(m, mut b, mut strings, mut memo, mut st, mut blob, base, offsets[i], fields[i].value, tys[i].ty, depth) else { return Option<u32>.None }
+        let nh = ch + 1u32
+        if nh > max_h { max_h = nh }
+    }
+    Option<u32>.Some(max_h)
+}
+
+/// Packs `values` of types `tys` into `blob` at `base` using memoized offsets from `memo.tuple_plans[pidx]`.
+priv fn pack_tuple_ids(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, pidx: u64, values: Vec<u32>, tys: Vec<u32>, depth: u32) -> Option<u32> {
+    let .Some(n_offs) = const_plan_len(memo, ConstPlanTable.Tuple, pidx) else { return Option<u32>.None }
+    if values.len() != tys.len() || values.len() != n_offs { return Option<u32>.None }
+    let max_h: u32 = 0u32
+    for i in 0..values.len() {
+        let off = const_plan_offset(memo, ConstPlanTable.Tuple, pidx, i)
+        let .Some(ch) = bake_offset(m, mut b, mut strings, mut memo, mut st, mut blob, base, off, values[i], tys[i], depth) else { return Option<u32>.None }
+        let nh = ch + 1u32
+        if nh > max_h { max_h = nh }
+    }
+    Option<u32>.Some(max_h)
+}
+
+/// Bake handles in their ordinary Blood representation, then narrow each word
+/// just as a runtime field store does. A string relocation occupies its low half.
+priv fn bake_c_words(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, value: u32, ty: u32, depth: u32, count: u64) -> Option<u32> {
+    let size = checked_mul(count, 8) ?? return .None
+    if !blob_fits(blob, at, size / 2) || !bake_take_bytes(mut st, size) { return .None }
+    let wide = zero_blob_at(size, memo.ptr)
+    let height = bake_offset(m, mut b, mut strings, mut memo, mut st, mut wide, 0, 0, value, ty, depth) ?? return .None
+    for i in 0..count {
+        for j in 0..4u64 {
+            if wide.bytes.get(i * 8 + 4 + j) != 0 { return .None }
+            blob.bytes.set(at + i * 4 + j, wide.bytes.get(i * 8 + j))
+        }
+    }
+    for (off, sym) in wide.ptrs {
+        if off % 8 != 0 || off >= size { return .None }
+        blob.ptrs.push((at + off / 2, sym.clone()))
+    }
+    .Some(height)
+}
+
+/// Packs `fields` of types `tys` into `blob` at `base` in ascending memory order (following
+/// `plan.order` when reordered) so `ConstBlob.ptrs` stays strictly sorted by offset.
+priv fn pack_plan_fields(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, base: u64, table: ConstPlanTable, repr: BirRepr, pidx: u64, fields: Vec<BirConstField>, tys: Vec<BirField>, depth: u32) -> Option<u32> {
+    let .Some(n_offs) = const_plan_len(memo, table, pidx) else { return Option<u32>.None }
+    if fields.len() != tys.len() || fields.len() != n_offs { return Option<u32>.None }
+    let reordered = const_plan_reordered(memo, table, pidx)
+    let max_h: u32 = 0u32
+    for pos in 0..fields.len() {
+        let i = if reordered { const_plan_order(memo, table, pidx, pos) } else { pos }
+        let off = const_plan_offset(memo, table, pidx, i)
+        let ch = if table is .Struct | .Variant
+            && compact_c_words(m, memo, repr, tys[i].ty) is .Some(count)
+        {
+            let at = checked_add(base, off) ?? return .None
+            bake_c_words(m, mut b, mut strings, mut memo, mut st, mut blob, at, fields[i].value, tys[i].ty, depth, count)
+        } else {
+            bake_offset(m, mut b, mut strings, mut memo, mut st, mut blob, base, off, fields[i].value, tys[i].ty, depth)
+        } ?? return .None
+        let nh = ch + 1u32
+        if nh > max_h { max_h = nh }
+    }
+    Option<u32>.Some(max_h)
+}
+
+priv fn pack_struct(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, def: u32, fields: Vec<BirConstField>, key: u64, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    let .Some(idx) = memo_struct_row(memo, def) else { return Option<u32>.None }
+    let s: BirStructDef = m.structs[idx.to_u64()]
+    if s.repr is BirRepr.Union || s.interior_mut { return Option<u32>.None }
+    if fields.len() != s.fields.len() { return Option<u32>.None }
+    if !same_field_names(fields, s.fields) { return Option<u32>.None }
+    let .Some(pidx) = ensure_struct_plan(m, mut memo, def) else { return Option<u32>.None }
+    let size = memo.struct_plans.values_view()[pidx].plan.total.size
+    if !blob_fits(blob, at, size) { return Option<u32>.None }
+    if std_box_fields_elem(s.fields, s.field_ranges, m.types) is Option.Some(elem_ty) {
+        let fval = fields[0].value.to_u64()
+        if fval >= m.baked.len() { return Option<u32>.None }
+        let BirConstNode.Array { items } = m.baked[fval] else { return Option<u32>.None }
+        if items.len() > 1u64 { return Option<u32>.None }
+        let .Some(esa) = type_layout(m, mut memo, elem_ty) else { return .None }
+        let cell_al: u64 = if esa.align < 16 { 16 } else { esa.align }
+        blob_zero(mut blob, at, size)
+        if items.len() == 0 {
+            // Keep the empty sentinel outside `[0..16)` with bit 0 set and `raw & -2`
+            // aligned to `elem_ty` (for `view_of` on over-aligned `T`).
+            blob_put_le(mut blob, at, cell_al | 1, size)
+            return .Some(0)
+        }
+        if bake_emit_cached_cell(st.cells, mut blob, at, key, depth) is Option.Some(hit) { return hit }
+        if !blob_fits(blob, at, ptr_bytes(blob.ptr)) { return Option<u32>.None }
+        let cell_sz: u64 = if esa.size < 16u64 { 16u64 } else { esa.size }
+        if !bake_take_bytes(mut st, cell_sz) { return Option<u32>.None }
+        let block: ConstBlob = zero_blob_at(cell_sz, memo.ptr)
+        let .Some(h) = pack_items(m, mut b, mut strings, mut memo, mut st, mut block, 0u64, items, elem_ty, esa.size, depth) else { return Option<u32>.None }
+        let cell: str = baker_fresh(mut b, "cell")
+        b.rows.push((cell.clone(), ConstSide.Cell { blob: block, align: cell_al }))
+        st.cells.insert(key, CellEntry { sym: cell.clone(), height: h, vidx: 0u64, payload_off: 0u64, tag_size: 0u8, has_tag: false })
+        blob.ptrs.push((at, cell))
+        return Option<u32>.Some(h)
+    }
+    let ptrs0 = blob.ptrs.len()
+    let rows0 = b.rows.len()
+    let strs0 = strings.texts.len()
+    blob_zero(mut blob, at, size)
+    let .Some(h) = pack_plan_fields(m, mut b, mut strings, mut memo, mut st, mut blob, at, ConstPlanTable.Struct, s.repr, pidx, fields, s.fields, depth) else { return Option<u32>.None }
+    bake_cache_zst(mut st, key, h, size == 0u64, blob, b, strings, ptrs0, rows0, strs0)
+}
+
+priv fn pack_enum(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, def: u32, variant: str, fields: Vec<BirConstField>, value: u32, ty: u32, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    let key = bake_key(value, ty)
+    if bake_emit_cached_cell(st.cells, mut blob, at, key, depth) is Option.Some(hit) { return hit }
+    let .Some(layout) = enum_layout(m, mut memo, def) else { return Option<u32>.None }
+    let .Some(idx) = memo_enum_row(memo, def) else { return Option<u32>.None }
+    let e: BirEnumDef = m.enums[idx.to_u64()]
+    let vidx: u64 = bake_variant_index(mut st, key, e, variant)
+    if vidx == e.variants.len() { return Option<u32>.None }
+    let v: BirVariantDef = e.variants[vidx]
+    if fields.len() != v.fields.len() { return Option<u32>.None }
+    if !same_field_names(fields, v.fields) { return Option<u32>.None }
+    if is_cell(e, m, vidx.to_u32()) { return pointer(m, mut b, mut strings, mut memo, mut st, mut blob, at, value, ty, depth) }
+    if !blob_fits(blob, at, layout.total.size) { return Option<u32>.None }
+    let ptrs0 = blob.ptrs.len()
+    let rows0 = b.rows.len()
+    let strs0 = strings.texts.len()
+    blob_zero(mut blob, at, layout.total.size)
+    match encoded_unit(layout, vidx.to_u32()) {
+        .Some(raw) => {
+            let .Some(ndst) = checked_add(at, niche_offset(layout)) else { return Option<u32>.None }
+            if layout.tag_size > 8u64 || !blob_fits(blob, ndst, layout.tag_size) { return Option<u32>.None }
+            blob_put_le(mut blob, ndst, raw, layout.tag_size)
+        }
+        .None => if layout_is_niche(layout) {
+            ()
+        } else {
+            if layout.tag_size > 8u64 || !blob_fits(blob, at, layout.tag_size) { return Option<u32>.None }
+            blob_put_le(mut blob, at, vidx, layout.tag_size)
+        }
+    }
+    let vi = vidx.to_u32()
+    let voff = enum_variant_payload_offset(m, mut memo, def, vi) ?? return Option<u32>.None
+    let .Some(pdst) = checked_add(at, voff) else { return Option<u32>.None }
+    let is_zst = layout.total.size == 0u64 && layout.tag_size == 0u64
+    if fields.len() == 0 { return bake_cache_zst(mut st, key, 0u32, is_zst, blob, b, strings, ptrs0, rows0, strs0) }
+    let .Some(pidx) = ensure_variant_plan(m, mut memo, def, vi) else { return Option<u32>.None }
+    let vrepr = variant_layout_repr(m, e, vi)
+    let .Some(h) = pack_plan_fields(
+        m, mut b, mut strings, mut memo, mut st, mut blob, pdst, .Variant, vrepr, pidx, fields,
+        v.fields, depth,
+    ) else { return .None }
+    bake_cache_zst(mut st, key, h, is_zst, blob, b, strings, ptrs0, rows0, strs0)
+}
+
+
+/// Stores a value that is a pointer: a `str`'s bytes, a `buf`'s items, or a cell variant's payload.
+priv fn pointer(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, value: u32, ty: u32, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    if value.to_u64() >= m.baked.len() || ty.to_u64() >= m.types.len() { return Option<u32>.None }
+    let node: BirConstNode = m.baked[value.to_u64()]
+    let tn = m.types[ty.to_u64()]
+    let key = bake_key(value, ty)
+    match tn {
+        BirTypeNode.Str => match node {
+            BirConstNode.Str { value: s } => {
+                if !blob_fits(blob, at, 16u64) { return Option<u32>.None }
+                let Option.Some(sym) = bake_intern_str(mut st, mut strings, key, s, false) else { return Option<u32>.None }
+                blob.ptrs.push((at, sym))
+                blob_put_le(mut blob, at + 8, s.len(), 8)
+                Option<u32>.Some(0u32)
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Buf { elem } | BirTypeNode.Slice { elem } => match node {
+            BirConstNode.Array { items } => if !blob_fits(blob, at, 16u64) {
+                Option<u32>.None
+            } else {
+                let h: u32 = 0u32
+                if items.len() > 0 {
+                    let .Some((sym, bh)) = buf_global(m, mut b, mut strings, mut memo, mut st, items, elem, key, depth) else { return Option<u32>.None }
+                    blob.ptrs.push((at, sym))
+                    h = bh
+                } else if tn is BirTypeNode.Slice {
+                    match bake_lookup_sym(st.bufs, key, depth) {
+                        Option.Some(Option.Some((sym, bh))) => {
+                            blob.ptrs.push((at, sym))
+                            h = bh
+                        }
+                        Option.Some(Option.None) => return Option<u32>.None
+                        Option.None => {
+                            let .Some(sa) = type_layout(m, mut memo, elem) else { return Option<u32>.None }
+                            let al: u64 = if sa.align > BUF_DATA_ALIGN { sa.align } else { BUF_DATA_ALIGN }
+                            let sym = hdr_global(mut b, "buf", 0, al, zero_blob_at(0, memo.ptr))
+                            st.bufs.insert(key, (sym.clone(), 0u32))
+                            blob.ptrs.push((at, sym))
+                        }
+                    }
+                }
+                blob_put_le(mut blob, at + 8, items.len(), 8)
+                Option<u32>.Some(h)
+            }
+            _ => Option<u32>.None
+        }
+        BirTypeNode.Enum { def } => match node {
+            BirConstNode.Enum { variant, fields, def: _ } => pointer_enum(m, mut b, mut strings, mut memo, mut st, mut blob, at, def, variant, fields, key, depth),
+            _ => Option<u32>.None
+        }
+        _ => Option<u32>.None
+    }
+}
+
+priv fn pointer_enum(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, mut blob: ConstBlob, at: u64, def: u32, variant: str, fields: Vec<BirConstField>, key: u64, depth: u32) -> Option<u32> {
+    if depth >= BAKE_MAX_DEPTH { return Option<u32>.None }
+    if bake_emit_cached_cell(st.cells, mut blob, at, key, depth) is Option.Some(hit) { return hit }
+    let .Some(layout) = enum_layout(m, mut memo, def) else { return Option<u32>.None }
+    let .Some(idx) = memo_enum_row(memo, def) else { return Option<u32>.None }
+    let e: BirEnumDef = m.enums[idx.to_u64()]
+    let vidx: u64 = variant_index(e, variant)
+    if vidx == e.variants.len() { return Option<u32>.None }
+    if is_cell_niche(m, memo, def, layout) {
+        if !is_cell(e, m, vidx.to_u32()) || !blob_fits(blob, at, ptr_bytes(blob.ptr)) { return Option<u32>.None }
+        let .Some((cell, h)) = cell_global(m, mut b, mut strings, mut memo, mut st, vidx, e.variants[vidx], fields, depth) else { return Option<u32>.None }
+        st.cells.insert(key, CellEntry { sym: cell.clone(), height: h, vidx: 0u64, payload_off: 0u64, tag_size: 0u8, has_tag: false })
+        blob.ptrs.push((at, cell))
+        return Option<u32>.Some(h)
+    }
+    let voff = enum_variant_payload_offset(m, mut memo, def, vidx.to_u32()) ?? return Option<u32>.None
+    let .Some(pdst) = checked_add(at, voff) else { return Option<u32>.None }
+    if layout.tag_size > 8u64 || !blob_fits(blob, at, layout.tag_size) || !blob_fits(blob, pdst, ptr_bytes(blob.ptr)) { return Option<u32>.None }
+    let v: BirVariantDef = e.variants[vidx]
+    let .Some((cell, h)) = cell_global(m, mut b, mut strings, mut memo, mut st, vidx, v, fields, depth) else { return Option<u32>.None }
+    st.cells.insert(key, CellEntry { sym: cell.clone(), height: h, vidx, payload_off: voff, tag_size: layout.tag_size.to_u8(), has_tag: true })
+    blob_put_le(mut blob, at, vidx, layout.tag_size)
+    blob.ptrs.push((pdst, cell))
+    Option<u32>.Some(h)
+}
+
+/// The payload of a cell variant as its own headerless read-only global, named for the pointer
+/// that stands in for it. `LoadConstDef` deep-copies it onto the heap via `retained_load` /
+/// `glue_retain`, so no drop frees it. A payload that is not the variant's own layout refuses the
+/// bake instead of standing in as a zero-filled cell.
+priv fn cell_global(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, vidx: u64, v: BirVariantDef, fields: Vec<BirConstField>, depth: u32) -> Option<(str, u32)> {
+    if depth >= BAKE_MAX_DEPTH { return Option<(str, u32)>.None }
+    if fields.len() != v.fields.len() || !same_field_names(fields, v.fields) { return Option<(str, u32)>.None }
+    let .Some(plan) = plan_layout(m, mut memo, [f.ty for f in v.fields], [f.align for f in v.fields], 0) else { return Option<(str, u32)>.None }
+    let layout = plan.total
+    if !bake_take_bytes(mut st, layout.size) { return Option<(str, u32)>.None }
+    let block: ConstBlob = zero_blob_at(layout.size, memo.ptr)
+    let .Some(h) = pack_fields_at(m, mut b, mut strings, mut memo, mut st, mut block, 0, plan.offsets, fields, v.fields, depth) else { return Option<(str, u32)>.None }
+    let cell: str = baker_fresh(mut b, "cell")
+    b.rows.push((cell.clone(), ConstSide.Cell { blob: block, align: if layout.align > 1 { layout.align } else { 1 } }))
+    Option<(str, u32)>.Some((cell, h))
+}
+
+/// A static headerless buffer global (64-byte-aligned items plus trailing guard). `cap == 0` in
+/// the handle marks it constant: no drop frees it and every write copies it to the heap first.
+priv fn buf_global(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, items: Vec<u32>, elem: u32, key: u64, depth: u32) -> Option<(str, u32)> {
+    if depth >= BAKE_MAX_DEPTH { return Option<(str, u32)>.None }
+    if bake_lookup_sym(st.bufs, key, depth) is Option.Some(hit) { return hit }
+    if elem.to_u64() >= m.types.len() { return Option<(str, u32)>.None }
+    let res: Option<(str, u32)> = match m.types[elem.to_u64()] {
+        BirTypeNode.Scalar { scalar } => if scalar_is(scalar, BirScalar.U8) {
+            if items.len() > 0 && depth + 1u32 >= BAKE_MAX_DEPTH {
+                Option<(str, u32)>.None
+            } else if !bake_take_steps(mut st, items.len()) || !bake_take_bytes(mut st, items.len()) {
+                Option<(str, u32)>.None
+            } else {
+                let raw: buf<u8> = std.buf.filled<u8>(items.len(), 0)
+                if !fill_bytes(m, items, mut raw) { Option<(str, u32)>.None } else {
+                    let blob: ConstBlob = ConstBlob { bytes: raw, ptrs: Vec.new(), ptr: memo.ptr }
+                    let h = if items.len() > 0 { 1u32 } else { 0u32 }
+                    Option<(str, u32)>.Some((hdr_global(mut b, "buf", items.len(), BUF_DATA_ALIGN, move blob), h))
+                }
+            }
+        } else {
+            pack_buf_items(m, mut b, mut strings, mut memo, mut st, items, elem, depth)
+        }
+        _ => pack_buf_items(m, mut b, mut strings, mut memo, mut st, items, elem, depth)
+    }
+    if res is Option.Some((sym, h)) { st.bufs.insert(key, (sym.clone(), h)) }
+    res
+}
+
+priv fn pack_buf_items(m: BirModule, mut b: ConstGlobals, mut strings: StaticStrings, mut memo: AbiMemo, mut st: BakeState, items: Vec<u32>, elem: u32, depth: u32) -> Option<(str, u32)> {
+    if depth >= BAKE_MAX_DEPTH { return Option<(str, u32)>.None }
+    let .Some(sa) = type_layout(m, mut memo, elem) else { return Option<(str, u32)>.None }
+    let total: u64 = checked_mul(sa.size, items.len()) ?? return Option<(str, u32)>.None
+    if !bake_take_bytes(mut st, total) { return Option<(str, u32)>.None }
+    let blob: ConstBlob = zero_blob_at(total, memo.ptr)
+    let .Some(h) = pack_items(m, mut b, mut strings, mut memo, mut st, mut blob, 0, items, elem, sa.size, depth) else { return Option<(str, u32)>.None }
+    Option<(str, u32)>.Some((hdr_global(mut b, "buf", items.len(), if sa.align > BUF_DATA_ALIGN { sa.align } else { BUF_DATA_ALIGN }, move blob), h))
+}
+
+/// A byte array or buffer's bytes, or `false` when a value is not the `u8` its type promises.
+pub fn fill_bytes(m: BirModule, items: Vec<u32>, mut raw: buf<u8>) -> bool {
+    if items.len() > raw.len() { return false }
+    for i in 0..items.len() {
+        let bi: u64 = items[i].to_u64()
+        if bi >= m.baked.len() { break false }
+        match m.baked[bi] {
+            BirConstNode.Scalar { scalar: s, bits } => if scalar_is(s, BirScalar.U8) && bits <= 255u64 {
+                raw.set(i, bits.to_u8())
+            } else {
+                break false
+            }
+            _ => break false
+        }
+    } else {
+        true
+    }
+}
+
+/// `align` is the items' own, at least [[BUF_DATA_ALIGN]]: a static buffer's items are where a heap
+/// block's would be.
+pub fn hdr_global(mut b: ConstGlobals, kind: str, len: u64, align: u64, move blob: ConstBlob) -> str {
+    let sym: str = baker_fresh(mut b, kind)
+    b.rows.push((sym.clone(), ConstSide.Hdr { len, blob, align }))
+    sym
+}
+
+/// Every side global a bake named, in numbering order, at `internal` link, one record each: the
+/// one renderer for both the whole-module head and a per-const unit.
+pub fn const_side_rows(rows: Vec<(str, ConstSide)>) -> Vec<EmitRow> {
+    let out: Vec<EmitRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let (sym, side): (str, ConstSide) = rows[i]
+        let line: str = match side {
+            ConstSide.Cell { blob, align } => {
+                let (ty, init): (str, str) = render_blob(blob)
+                let row: str = str_cap_seed(sym.len() + ty.len() + init.len() + 51u64, sym)
+                row.push(" = internal constant ")
+                row.push(ty)
+                row.push(" ")
+                row.push(init)
+                row.push(", align ")
+                row.push_u64(if align > 1 { align } else { 1 })
+                row
+            }
+            ConstSide.Hdr { len: _, blob, align } => {
+                let (ity, ival): (str, str) = render_blob(blob)
+                let row: str = str_cap_seed(sym.len() + ity.len() * 2u64 + ival.len() + 100u64, sym)
+                row.push(" = internal constant <{ ")
+                row.push(ity)
+                row.push(", [8 x i8] }> <{ ")
+                row.push(ity)
+                row.push(" ")
+                row.push(ival)
+                row.push(", [8 x i8] zeroinitializer }>, align ")
+                row.push_u64(if align > BUF_DATA_ALIGN { align } else { BUF_DATA_ALIGN })
+                row
+            }
+        }
+        line.push("\n")
+        out.push(global_row(sym, line, true))
+    }
+    out
+}
+

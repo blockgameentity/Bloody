@@ -1,0 +1,148 @@
+/// Lazy per-CFG reverse adjacency index (root -> op indices, temp -> block indices) for
+/// `copy_is_consumed`, keeping exact `copy_op_consumes` / `copy_edges_consume` semantics and
+/// ascending visitation order while avoiding full-CFG scans per worklist step.
+namespace blood.lint;
+
+priv struct CopyConsumeIndex {
+    priv ready: bool = false
+    priv temp_op_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv temp_op_lists: Vec<Vec<u64>> = []
+    priv local_op_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv local_op_lists: Vec<Vec<u64>> = []
+    priv temp_blk_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv temp_blk_lists: Vec<Vec<u64>> = []
+}
+
+priv fn cc_push_id(mut slot: Map<u64, u64>, mut lists: Vec<Vec<u64>>, key: u64, id: u64) {
+    match slot.get_cloned(key) {
+        .Some(si) => {
+            let n = lists[si].len()
+            if n == 0u64 || lists[si][n - 1u64] != id { lists[si].push(id) }
+        }
+        .None => { slot.insert(key, lists.len()); lists.push([id]) }
+    }
+}
+
+priv fn cc_record_root(mut idx: CopyConsumeIndex, root: blood.cfg.Root, oi: u64) {
+    match root {
+        blood.cfg.Root.Temp { temp } => cc_push_id(mut idx.temp_op_slot, mut idx.temp_op_lists, blood.Ordinal.index(temp), oi)
+        blood.cfg.Root.Local { local } => cc_push_id(mut idx.local_op_slot, mut idx.local_op_lists, blood.Ordinal.index(local), oi)
+        blood.cfg.Root.Arena { .. } => ()
+    }
+}
+
+priv fn cc_record_site(g: blood.cfg.Cfg, uses_n: u64, places_n: u64, mut idx: CopyConsumeIndex, site: blood.cfg.UseId, oi: u64) {
+    let ui = blood.Ordinal.index(site)
+    if ui >= uses_n { return }
+    let u = g.uses.rows[ui]
+    if u.how is blood.cfg.Use.Copy { return }
+    let pi = blood.Ordinal.index(u.place)
+    if pi < places_n { cc_record_root(mut idx, g.places.rows[pi].root, oi) }
+}
+
+priv fn cc_record_args(g: blood.cfg.Cfg, uses_n: u64, places_n: u64, mut idx: CopyConsumeIndex, args: Vec<blood.cfg.Arg>, oi: u64) {
+    for a in args {
+        match a {
+            blood.cfg.Arg.Temp { temp } => cc_push_id(mut idx.temp_op_slot, mut idx.temp_op_lists, blood.Ordinal.index(temp), oi)
+            blood.cfg.Arg.Site { site } => cc_record_site(g, uses_n, places_n, mut idx, site, oi)
+        }
+    }
+}
+
+priv fn copy_consume_ensure(g: blood.cfg.Cfg, mut idx: CopyConsumeIndex) {
+    if idx.ready { return }
+    let uses_n = g.uses.rows.len()
+    let places_n = g.places.rows.len()
+    for oi: u64 in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } => cc_record_args(g, uses_n, places_n, mut idx, args, oi)
+            blood.cfg.Op.Make { parts, .. } => {
+                for p in parts { cc_push_id(mut idx.temp_op_slot, mut idx.temp_op_lists, blood.Ordinal.index(p), oi) }
+            }
+            blood.cfg.Op.Fill { dst, src } => {
+                cc_push_id(mut idx.temp_op_slot, mut idx.temp_op_lists, blood.Ordinal.index(src), oi)
+                let dpi = blood.Ordinal.index(dst)
+                if dpi < places_n && g.places.rows[dpi].steps.len() != 0 {
+                    cc_record_root(mut idx, g.places.rows[dpi].root, oi)
+                }
+            }
+            blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => cc_record_site(g, uses_n, places_n, mut idx, site, oi)
+            blood.cfg.Op.Closure { captures, .. } => {
+                for cap in captures { cc_record_site(g, uses_n, places_n, mut idx, cap, oi) }
+            }
+            blood.cfg.Op.SpliceMut { site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui < uses_n {
+                    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+                    if pi < places_n { cc_record_root(mut idx, g.places.rows[pi].root, oi) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for bi: u64 in 0..g.blocks.rows.len() {
+        let blk = g.blocks.rows[bi]
+        match blk.term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => cc_push_id(mut idx.temp_blk_slot, mut idx.temp_blk_lists, blood.Ordinal.index(value), bi)
+            blood.cfg.Term.Nonlocal { value: Option.Some { value: v }, .. } => cc_push_id(mut idx.temp_blk_slot, mut idx.temp_blk_lists, blood.Ordinal.index(v), bi)
+            _ => ()
+        }
+        for e: blood.cfg.EdgeArgs in blk.edge_args {
+            for a in e.args { cc_push_id(mut idx.temp_blk_slot, mut idx.temp_blk_lists, blood.Ordinal.index(a), bi) }
+        }
+    }
+    idx.ready = true
+}
+
+/// Whether the owned copy produced by `op` is consumed by move or `mut`, stored outside a
+/// single-write loop-local, packed into a `Make`, or returned/exited from the loop — so a single
+/// copy hoisted outside the loop and read as a view cannot satisfy every iteration.
+priv fn copy_is_consumed(g: blood.cfg.Cfg, depth: Vec<u32>, block_depth: Vec<u32>, mut w: CopyWalk, op: blood.cfg.OpId, loop_depth: u32) -> bool {
+    let oi0 = blood.Ordinal.index(op)
+    if oi0 >= g.ops.rows.len() { return false }
+    let blood.cfg.Op.Read { dst: start, .. } = g.ops.rows[oi0] else { return false }
+    copy_consume_ensure(g, mut w.consume)
+    let init = blood.cfg.Root.Temp { temp: start }
+    let work: Vec<blood.cfg.Root> = [init]
+    let seen: Vec<blood.cfg.Root> = [init]
+    let depth_n = depth.len()
+    loop (steps: u32 = 0) {
+        if work.len() == 0 { break false }
+        if steps >= 64 { break true }
+        let root = work.pop() ?? break false
+        let op_hit = match root {
+            blood.cfg.Root.Temp { temp } => match w.consume.temp_op_slot.get_cloned(blood.Ordinal.index(temp)) {
+                .Some(si) => for oi: u64 in w.consume.temp_op_lists[si] {
+                    let op_d = if oi < depth_n { depth[oi] } else { 0u32 }
+                    if copy_op_consumes(g, w, root, g.ops.rows[oi], op_d, loop_depth, mut work, mut seen) { break true }
+                } else { false }
+                .None => false
+            }
+            blood.cfg.Root.Local { local } => match w.consume.local_op_slot.get_cloned(blood.Ordinal.index(local)) {
+                .Some(si) => for oi: u64 in w.consume.local_op_lists[si] {
+                    let op_d = if oi < depth_n { depth[oi] } else { 0u32 }
+                    if copy_op_consumes(g, w, root, g.ops.rows[oi], op_d, loop_depth, mut work, mut seen) { break true }
+                } else { false }
+                .None => false
+            }
+            blood.cfg.Root.Arena { .. } => false
+        }
+        if op_hit { break true }
+        if root is blood.cfg.Root.Temp { temp } {
+            if w.consume.temp_blk_slot.get_cloned(blood.Ordinal.index(temp)) is .Some(si) {
+                let term_hit = for bi: u64 in w.consume.temp_blk_lists[si] {
+                    let blk = g.blocks.rows[bi]
+                    let by_term = match blk.term {
+                        blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => value == temp
+                        blood.cfg.Term.Nonlocal { value: Option.Some { value: v }, .. } => v == temp
+                        _ => false
+                    }
+                    if by_term { break true }
+                    if copy_edges_consume(g, block_depth, blk, temp, loop_depth, mut work, mut seen) { break true }
+                } else { false }
+                if term_hit { break true }
+            }
+        }
+        continue(steps + 1)
+    }
+}

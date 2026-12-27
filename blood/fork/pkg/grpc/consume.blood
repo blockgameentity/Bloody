@@ -1,0 +1,333 @@
+/// Typed message receivers and stream combinators over a live `grpc.Channel`.
+///
+/// A `Receiver<T, D>` wraps one raw `CallReceiver` and a zero-sized decoder marker
+/// implementing `Decoder<T>`. Operations take the channel explicitly (`mut ch` for I/O or
+/// `ch` for metadata reads) rather than storing it: Blood structs cannot hold mutable borrows,
+/// and a single-owner `Channel` multiplexes concurrent sibling calls alongside generated client
+/// wrappers. Every channel-taking operation validates the channel nonce before
+/// touching receiver state. `Receiver.close` and `Receiver.close_checked` are non-consuming: a
+/// matching channel releases the channel call once, while `close_checked` fails
+/// `FailedPrecondition` on a mismatched channel and leaves the receiver usable. Consuming
+/// combinators take the channel explicitly (`mut ch`), pull only on demand, and release the
+/// channel call exactly once on every exit path after accepting the matching channel. A
+/// mismatched consuming combinator fails `ReceiverMismatch` before touching either channel or
+/// invoking user code, carrying the raw call token and remaining take bound so the caller can
+/// release it on the owning channel or recover the receiver. `take(n)` never pulls past its
+/// limit and `take(0)` never pulls at all; a limit stop does not observe the inner final status.
+/// Closures are passed straight to `@inline` combinators and never stored in the receiver.
+namespace grpc;
+
+/// Decodes one unframed, decompressed gRPC response payload into an owned value.
+/// `data` borrows the payload bytes for the call only; `from {}` promises `T` owns its data.
+/// Typed bindings map Protobuf parse failures to `Status.internal` (or another non-Ok Status).
+pub trait Decoder<T> {
+    fn decode_message(d: Self, data: [u8], max_bytes: u64) -> T from {} fails { Status };
+}
+
+/// Pure remaining-message bound for a typed receiver: `None` is unbounded; `Some(0)` refuses
+/// the next pull without touching the channel. `take` narrows to the smaller bound and
+/// `consume` subtracts only after one decoded item, never below zero.
+@derive(Copy, Eq, Show)
+pub struct TakeLimit {
+    priv remaining: Option<u64>,
+}
+
+pub fn TakeLimit.unbounded() -> TakeLimit {
+    TakeLimit { remaining: .None }
+}
+
+pub fn TakeLimit.bounded(n: u64) -> TakeLimit {
+    TakeLimit { remaining: .Some(n) }
+}
+
+pub fn TakeLimit.take(l: TakeLimit, n: u64) -> TakeLimit {
+    match l.remaining {
+        .None => TakeLimit { remaining: .Some(n) },
+        .Some(old) => if n < old {
+            TakeLimit { remaining: .Some(n) }
+        } else {
+            TakeLimit { remaining: .Some(old) }
+        },
+    }
+}
+
+pub fn TakeLimit.allows(l: TakeLimit) -> bool {
+    match l.remaining {
+        .None => true,
+        .Some(n) => n > 0u64,
+    }
+}
+
+pub fn TakeLimit.consume(l: TakeLimit) -> TakeLimit {
+    match l.remaining {
+        .None => l,
+        .Some(0) => l,
+        .Some(n) => TakeLimit { remaining: .Some(n - 1u64) },
+    }
+}
+
+pub fn TakeLimit.remaining(l: TakeLimit) -> Option<u64> {
+    l.remaining
+}
+
+/// Typed receiver over one live `CallReceiver`. Holds a decoder marker (no closure), a bound,
+/// the sticky terminal failure status, and whether the call was released. Channel-taking
+/// terminal methods are non-consuming; consuming combinators release on every valid exit and
+/// return a `ReceiverMismatch` raw token on a mismatched channel.
+pub struct Receiver<T, D> {
+    priv call: CallReceiver,
+    priv decoder: D,
+    priv limit: TakeLimit,
+    priv failed: Option<Status>,
+    priv closed: bool,
+}
+
+/// A consuming combinator rejected a channel that did not open the receiver's call. Carries
+/// the raw call token and remaining take bound; the original channel call is still live and
+/// the previous decoder was moved into the failing combinator.
+pub struct ReceiverMismatch {
+    pub call: CallReceiver,
+    pub limit: TakeLimit,
+}
+
+pub fn ReceiverMismatch.call(e: ReceiverMismatch) -> CallReceiver {
+    e.call
+}
+
+pub fn ReceiverMismatch.limit(e: ReceiverMismatch) -> TakeLimit {
+    e.limit
+}
+
+/// Wrap an already-open raw call (server-stream, client-stream reply, or bidi receive half).
+pub fn Receiver.new<T, D>(call: CallReceiver, move decoder: D) -> Receiver<T, D> {
+    Receiver { call, decoder, limit: TakeLimit.unbounded(), failed: .None, closed: false }
+}
+
+/// Rebuild a receiver from a consuming combinator's mismatch token and remaining take bound,
+/// using a fresh decoder. The call itself was never touched, so reads resume on its owning
+/// channel; the prior decoder is already gone and the sticky failure cache starts empty.
+pub fn Receiver.recover<T, D>(e: ReceiverMismatch, move decoder: D) -> Receiver<T, D> {
+    Receiver { call: e.call, decoder, limit: e.limit, failed: .None, closed: false }
+}
+
+/// Open a server-streaming call through `Channel.server_stream` and wrap its receiver.
+/// `request` is the already-encoded request message; `opts` follows the channel call rules.
+pub fn Receiver.server_stream<T, D: Decoder<T>>(
+    mut ch: Channel,
+    path: str,
+    request: [u8],
+    move opts: CallOptions,
+    move decoder: D,
+) -> Receiver<T, D>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let call: CallReceiver = Channel.server_stream(mut ch, path, request, move opts)?
+    Receiver.new<T, D>(call, decoder)
+}
+
+/// Non-consuming close. A matching channel releases its call exactly once and marks the
+/// receiver closed; a different channel leaves both the receiver and its owning call untouched
+/// (use `Receiver.close_checked` for an explicit rejection).
+pub fn Receiver.close<T, D>(mut r: Receiver<T, D>, mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if r.closed { return }
+    if r.call.nonce != ch.nonce { return }
+    let call: CallReceiver = r.call
+    Channel.release(mut ch, call)
+    r.closed = true
+}
+
+/// Checked non-consuming close: releases a matching channel call once, or fails
+/// `FailedPrecondition` without closing the receiver when `ch` did not open its call.
+pub fn Receiver.close_checked<T, D>(mut r: Receiver<T, D>, mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    if r.closed { return }
+    if r.call.nonce != ch.nonce {
+        fail Status.failed_precondition("receiver belongs to a different channel")
+    }
+    let call: CallReceiver = r.call
+    Channel.release(mut ch, call)
+    r.closed = true
+}
+
+pub fn Receiver.stream_id<T, D>(r: Receiver<T, D>) -> u32 {
+    CallReceiver.stream_id(r.call)
+}
+
+pub fn Receiver.limit<T, D>(r: Receiver<T, D>) -> TakeLimit {
+    r.limit
+}
+
+pub fn Receiver.headers<T, D>(r: Receiver<T, D>, ch: Channel) -> Option<Metadata> {
+    if r.closed { return Option<Metadata>.None }
+    Channel.headers(ch, r.call)
+}
+
+pub fn Receiver.trailers<T, D>(r: Receiver<T, D>, ch: Channel) -> Metadata {
+    if r.closed { return Metadata.new() }
+    Channel.trailers(ch, r.call)
+}
+
+/// Cancel the live call with RST_STREAM(CANCEL) while keeping the receiver alive so a later
+/// `recv` observes `Status.cancelled`. The connection and sibling calls stay usable.
+pub fn Receiver.cancel<T, D>(mut r: Receiver<T, D>, mut ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if r.closed { return }
+    if r.call.nonce != ch.nonce { return }
+    Channel.cancel(mut ch, r.call)
+}
+
+/// Narrow the receiver's bound to the smaller of its current bound and `n` without touching
+/// the channel. At the limit the next pull returns `.None` without another channel receive.
+pub fn Receiver.take<T, D>(move r: Receiver<T, D>, n: u64) -> Receiver<T, D> {
+    let out: Receiver<T, D> = r
+    out.limit = TakeLimit.take(out.limit, n)
+    out
+}
+
+/// Pull the next decoded message. `.None` is clean Ok EOF (or a `take` limit stop, which
+/// makes no final-status claim and leaves an active call for cleanup). A different channel
+/// fails `FailedPrecondition` before touching the receiver or its sticky status. Any decode
+/// or channel failure is recorded and returned as `grpc.Status`; later pulls return the same
+/// status without pulling again.
+pub fn Receiver.recv<T, D: Decoder<T>>(mut r: Receiver<T, D>, mut ch: Channel)
+    -> Option<T> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status } {
+    if r.closed { fail Status.failed_precondition("receiver already closed") }
+    if r.call.nonce != ch.nonce {
+        fail Status.failed_precondition("receiver belongs to a different channel")
+    }
+    if r.failed is .Some(st) { fail st.clone() }
+    if !TakeLimit.allows(r.limit) { return Option<T>.None }
+    let step: Result<Option<Vec<u8>>, Status> = try {
+        .Ok(Channel.recv(mut ch, r.call)?)
+    } catch { err => .Err(err) }
+    let payload: Option<Vec<u8>> = match step {
+        .Ok(p) => p,
+        .Err(err) => {
+            r.failed = .Some(err.clone())
+            fail err
+        },
+    }
+    match payload {
+        .None => Option<T>.None,
+        .Some { value: bytes } => {
+            let decoded: Result<T, Status> = try {
+                .Ok(Decoder.decode_message(r.decoder, bytes.view_of(), ch.max_recv_bytes())?)
+            } catch { err => .Err(err) }
+            match decoded {
+                .Ok(item) => {
+                    r.limit = TakeLimit.consume(r.limit)
+                    Option<T>.Some { value: item }
+                },
+                .Err(err) => {
+                    r.failed = .Some(err.clone())
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+priv fn receiver_ready_for_combinator<T, D>(r: Receiver<T, D>, ch: Channel) -> ()
+    fails { Status, ReceiverMismatch } {
+    if r.closed { fail Status.failed_precondition("receiver already closed") }
+    if r.call.nonce != ch.nonce {
+        fail ReceiverMismatch { call: r.call, limit: r.limit }
+    }
+}
+
+/// Visit every decoded message in order, awaiting each callback before the next pull. Cleanup
+/// runs on success, callback failure, decode failure and late status failure. A mismatched
+/// channel fails `ReceiverMismatch` before any pull or callback, returning the raw call token.
+@inline
+pub fn Receiver.for_each<T, D: Decoder<T>>(
+    move r: Receiver<T, D>,
+    mut ch: Channel,
+    f: |T| -> () fails E,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status, E, ReceiverMismatch } {
+    let cur: Receiver<T, D> = r
+    receiver_ready_for_combinator<T, D>(cur, ch)?
+    defer Receiver.close<T, D>(mut cur, mut ch)
+    loop {
+        match Receiver.recv(mut cur, mut ch)? {
+            Option.None => break,
+            Option.Some { value } => {
+                f(value)?
+                continue
+            },
+        }
+    }
+}
+
+/// `for_each` with a predicate in one pass: only items whose `keep` returns `true` reach `f`.
+/// Both closures may fail with the same `E`; their errors propagate unchanged after cleanup.
+@inline
+pub fn Receiver.for_each_if<T, D: Decoder<T>>(
+    move r: Receiver<T, D>,
+    mut ch: Channel,
+    keep: |T| -> bool fails E,
+    f: |T| -> () fails E,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status, E, ReceiverMismatch } {
+    let cur: Receiver<T, D> = r
+    receiver_ready_for_combinator<T, D>(cur, ch)?
+    defer Receiver.close<T, D>(mut cur, mut ch)
+    loop {
+        match Receiver.recv(mut cur, mut ch)? {
+            Option.None => break,
+            Option.Some { value } => {
+                if keep(value)? { f(value)? }
+                continue
+            },
+        }
+    }
+}
+
+/// Fold every decoded message into `init` in pull order. Both accumulator and payload are
+/// moved into the callback, so non-Copy accumulators and payloads need no clone.
+@inline
+pub fn Receiver.fold<T, D: Decoder<T>, Acc>(
+    move r: Receiver<T, D>,
+    mut ch: Channel,
+    move init: Acc,
+    f: |move Acc, move T| -> Acc fails E,
+) -> Acc
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status, E, ReceiverMismatch } {
+    let cur: Receiver<T, D> = r
+    receiver_ready_for_combinator<T, D>(cur, ch)?
+    defer Receiver.close<T, D>(mut cur, mut ch)
+    let acc: Acc = init
+    loop {
+        match Receiver.recv(mut cur, mut ch)? {
+            Option.None => break acc,
+            Option.Some { value } => {
+                acc = f(move acc, move value)?
+                continue
+            },
+        }
+    }
+}
+
+/// Return the first item satisfying `pred`, deliberately cancelling the still-active call on a
+/// match (`.Some` makes no final-status claim). `.None` drains an unbounded receiver to Ok
+/// EOF; `take(n).find(pred)` can return `.None` at the limit without observing final status.
+@inline
+pub fn Receiver.find<T, D: Decoder<T>>(
+    move r: Receiver<T, D>,
+    mut ch: Channel,
+    pred: |T| -> bool fails E,
+) -> Option<T> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Status, E, ReceiverMismatch } {
+    let cur: Receiver<T, D> = r
+    receiver_ready_for_combinator<T, D>(cur, ch)?
+    defer Receiver.close<T, D>(mut cur, mut ch)
+    loop {
+        match Receiver.recv(mut cur, mut ch)? {
+            Option.None => break Option<T>.None,
+            Option.Some { value } => {
+                if pred(value)? { break Option<T>.Some { value: value } }
+                continue
+            },
+        }
+    }
+}

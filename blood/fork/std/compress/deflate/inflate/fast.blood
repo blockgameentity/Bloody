@@ -1,0 +1,811 @@
+/// Inflate output buffer management, match copying, and wide fast-path decoders.
+namespace std.compress.deflate
+
+/// Cursor over a caller-owned `buf<u8>` starting at `base`. Only `base..base + used` is live
+/// history for backward matches; `limit` bounds the newly appended bytes `used`.
+@derive(Copy)
+priv struct Output { priv base: u64, priv used: u64, priv limit: u64, priv adler: u32, priv adler_pos: u64, priv check_adler: bool }
+
+@inline
+priv fn flush_adler(buf: buf<u8>, mut out: Output) {
+    if out.check_adler && out.used > out.adler_pos {
+        out.adler = adler32_from(out.adler, buf.slice_u8(out.base + out.adler_pos, out.base + out.used))
+        out.adler_pos = out.used
+    }
+}
+
+priv fn grow_output(mut buf: buf<u8>, base: u64, used: u64, count: u64, limit: u64) fails { Error } {
+    if count > limit - used { fail Error.OutputTooLarge }
+    let cur = std.num.min<u64>(buf.len() - base, limit)
+    let extra = std.num.min<u64>(limit - cur, std.num.max<u64>(cur, 4_096))
+    let next = std.num.max<u64>(used + count, cur + extra)
+    if next > std.u64.MAX - base { fail Error.OutputTooLarge }
+    if base + next > buf.len() {
+        deflate_grow_u8(mut buf, base + used, base + next)
+    }
+}
+
+/// Out-of-line fixed-source doubling repeat for `1 <= distance <= 31` when at least
+/// `COPY_SLACK` (64) bytes of writable slack follow `pos + length`.
+@cold
+@overflow(wrap)
+priv fn copy_repeat_32(mut dst: [u8], pos: u64, distance: u64, length: u64) {
+    let dlen = dst.len()
+    if dlen < 328u64 || dlen > (1u64 << 60) || distance == 0u64 || distance > pos || length > 258u64 || pos > dlen - 328u64 {
+        copy_match(mut dst, pos, distance, length)
+        return
+    }
+    let end = pos + length
+    let src = pos - distance
+    let at = pos
+    if distance == 1u64 {
+        let lane = std.simd.u8x32.splat(dst[src])
+        while at < end {
+            std.simd.u8x32.store(lane, mut dst, at)
+            std.simd.u8x32.store(lane, mut dst, at + 32u64)
+            at += 64u64
+        }
+        return
+    }
+    let step = distance
+    while step <= 16u64 && at < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, src), mut dst, at)
+        at += step
+        step += step
+    }
+    while at < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, src), mut dst, at)
+        at += step
+    }
+}
+
+/// A full lane can overlap earlier *stores* but never its own source.
+/// For short periods seed enough history to read a full lane at a
+/// multiple of the period. Only the requested bytes become history.
+@overflow(wrap)
+priv fn copy_match(mut dst: [u8], pos: u64, distance: u64, length: u64) {
+    let end = pos + length
+    let at = pos
+    let stride = distance
+    if distance == 1 && length >= 16 {
+        let b = dst[pos - 1]
+        if length >= 32 {
+            let lane32 = std.simd.u8x32.splat(b)
+            while at + 32 <= end {
+                std.simd.u8x32.store(lane32, mut dst, at)
+                at += 32
+            }
+        }
+        let lane = std.simd.u8x16.splat(b)
+        while at + 16 <= end {
+            std.simd.u8x16.store(lane, mut dst, at)
+            at += 16
+        }
+    } else {
+        while stride < 16 && at < end {
+            let stop = std.num.min<u64>(end, at + stride)
+            while at < stop { dst[at] = dst[at - distance]; at += 1 }
+            stride *= 2
+        }
+        if stride >= 32 {
+            while at < end && at + 32 <= dst.len() {
+                let lane = std.simd.u8x32.load(dst, at - stride)
+                std.simd.u8x32.store(lane, mut dst, at)
+                at += 32
+            }
+        }
+        while at < end && at + 16 <= dst.len() {
+            let lane = std.simd.u8x16.load(dst, at - stride)
+            std.simd.u8x16.store(lane, mut dst, at)
+            at += 16
+        }
+    }
+    while at < end { dst[at] = dst[at - distance]; at += 1 }
+}
+
+/// Steady-state fast inner loop for `main_bits = 12` (`0..4096`) and `back_bits = 10`
+/// (`4096..5120`), packed into one combined `(totals, steps)` pair to save two pointer registers.
+/// Uses a software-pipelined 2-step loop (prefetched `t1` carried across refill) and recomputes
+/// `i1 = buffer & 4095` in-place to keep `pos`, `buffer`, `totals`, and `steps` in registers.
+/// When two consecutive fused matches (`len + dex <= 25`) leave `6..=11` live bits, re-reads
+/// `(i1, t1)` from the freshly refilled `word` (`prev_count < 12`) without a second refill site,
+/// keeping `totals` pinned in a register. Requires `max_window >= WINDOW`, `used >= FAST_STEADY_POS`
+/// (`131_072 > 2 * std.u16.MAX`), and `1_056` B slack (4 * std.u8.MAX + 32 + 4), so every backward offset
+/// and inline 64-byte `u8x32` split-match copy is discharged with zero runtime traps.
+// Kept out of line so ThinLTO does not inline all fast-width loops into `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_12_steady(
+    input: [u8], mut bits: Bits,
+    totals: [u8], steps: [Step],
+    mut used: u64, mut dst: [u8],
+) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if totals.len() < 5120u64 || steps.len() < 5120u64 { return 0u8 }
+    if used < 131_072u64 || in_len < 8u64 || in_len > (1u64 << 60) || dlen < 1_056u64 || dlen > (1u64 << 60) || bits.count > 63u64 { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 1_056u64
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = used
+    if at > in_safe || pos > dst_safe { return 0u8 }
+    if count < 12u64 {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+        at += (63u64 ^ (count & 63u64)) >> 3u64
+        count |= 56u64
+    }
+    let t1 = totals[buffer & 4095u64].to_u64()
+    // Check `pos <= dst_safe` before `at <= in_safe` so `dst_safe` stays folded in a memory
+    // operand on the backedge and ThinLTO keeps `totals` pinned in a register across the loop.
+    while pos <= dst_safe && at <= in_safe && pos >= 131_072u64 {
+        let prev_count = count
+        let word = buffer | (std.bytes.load_u64_le(input, at) << count)
+        at += (63u64 ^ count) >> 3u64
+        count |= 56u64
+        let i1 = buffer & 4095u64
+        if prev_count < 12u64 {
+            i1 = word & 4095u64
+            t1 = totals[i1].to_u64()
+        }
+        if t1 < 128u64 {
+            let w2 = word >> (t1 & 63u64)
+            let i2 = w2 & 4095u64
+            let t2 = totals[i2].to_u64()
+            let s1 = steps[i1]
+            count = count - t1
+            let c1 = s1.count.to_u64()
+            let run1 = s1.run.to_u64()
+            let low1 = s1.low.to_u64()
+            let d1 = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & low1)
+            let dp1 = pos + c1
+            let lane1 = std.simd.u8x32.load(dst, dp1 - d1)
+            std.bytes.store_u16_le_slice(mut dst, pos, low1.to_u16())
+            std.simd.u8x32.store(lane1, mut dst, dp1)
+            pos = dp1 + run1
+            if t2 < 128u64 {
+                let w3 = w2 >> (t2 & 63u64)
+                let t3 = totals[w3 & 4095u64].to_u64()
+                let s2 = steps[i2]
+                count = count - t2
+                let c2 = s2.count.to_u64()
+                let run2 = s2.run.to_u64()
+                let low2 = s2.low.to_u64()
+                let d2 = s2.base.to_u64() + ((w2 >> (s2.before.to_u64() & 63u64)) & low2)
+                let dp2 = pos + c2
+                let lane2 = std.simd.u8x32.load(dst, dp2 - d2)
+                std.bytes.store_u16_le_slice(mut dst, pos, low2.to_u16())
+                std.simd.u8x32.store(lane2, mut dst, dp2)
+                pos = dp2 + run2
+                buffer = w3
+                t1 = t3
+            } else {
+                buffer = w2
+                t1 = t2
+            }
+            continue
+        }
+        if t1 == 128u64 { buffer = word; break }
+        let dw = word >> (t1 & 63u64)
+        let bi = 4096u64 + (dw & 1023u64)
+        let bt = totals[bi].to_u64()
+        if bt >= 128u64 { buffer = word; break }
+        let tot = t1 + bt
+        let wn = word >> (tot & 63u64)
+        let s1 = steps[i1]
+        let length = (s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & s1.low.to_u64())) & 511u64
+        let bs = steps[bi]
+        let dist = bs.base.to_u64() + ((dw >> (bs.before.to_u64() & 63u64)) & bs.low.to_u64())
+        buffer = wn
+        count = count + 128u64 - tot
+        t1 = totals[wn & 4095u64].to_u64()
+        if dist >= 32u64 {
+            let end = pos + length
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                let v0 = std.simd.u8x32.load(dst, src_at)
+                std.simd.u8x32.store(v0, mut dst, dst_at)
+                let v1 = std.simd.u8x32.load(dst, src_at + 32u64)
+                std.simd.u8x32.store(v1, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+                src_at += 64u64
+            }
+        } else if dist == 1u64 {
+            let end = pos + length
+            let dst_at = pos
+            let lane = std.simd.u8x32.splat(dst[pos - 1u64])
+            while dst_at < end {
+                std.simd.u8x32.store(lane, mut dst, dst_at)
+                std.simd.u8x32.store(lane, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+            }
+        } else if dist >= 16u64 {
+            let end = pos + length
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, src_at), mut dst, dst_at)
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, src_at + 16u64), mut dst, dst_at + 16u64)
+                dst_at += 32u64
+                src_at += 32u64
+            }
+        } else {
+            copy_repeat_32(mut dst[0..dlen], pos, dist, length)
+        }
+        pos += length
+    }
+    bits = Bits { at, buffer, count }
+    used = pos
+    0u8
+}
+
+/// Shared combined-table fast inflate loop specialized into standalone `@inline(never)`
+/// 12/11/10-bit entry points via `@inline(always)` so all table masks and thresholds
+/// constant-fold.
+@inline(always)
+@overflow(wrap)
+priv fn decode_fast_wide(
+    input: [u8], mut bits: Bits, totals: [u8], steps: [Step],
+    need: u64, min_used: u64, mask: u64, boff: u64, back_mask: u64, recheck_short: bool,
+    mut used: u64, mut dst: [u8],
+) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if totals.len() < need || steps.len() < need { return 0u8 }
+    if used < min_used || in_len < 8u64 || in_len > (1u64 << 60) || dlen < 1_056u64 || dlen > (1u64 << 60) || bits.count > 63u64 { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 1_056u64
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = used
+    if at > in_safe || pos > dst_safe { return 0u8 }
+    if count < 12u64 {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+        at += (63u64 ^ (count & 63u64)) >> 3u64
+        count |= 56u64
+    }
+    let i1 = buffer & mask
+    let t1 = totals[i1].to_u64()
+    while pos <= dst_safe && at <= in_safe {
+        let prev_count = count
+        let word = buffer | (std.bytes.load_u64_le(input, at) << count)
+        at += (63u64 ^ count) >> 3u64
+        count |= 56u64
+        if recheck_short && prev_count < 12u64 {
+            i1 = word & mask
+            t1 = totals[i1].to_u64()
+        }
+        if t1 < 128u64 {
+            let w2 = word >> (t1 & 63u64)
+            let i2 = w2 & mask
+            let t2 = totals[i2].to_u64()
+            let s1 = steps[i1]
+            count = count - t1
+            let low1 = s1.low.to_u64()
+            let d1 = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & low1)
+            if d1 > pos { count = count + t1; buffer = word; break }
+            std.bytes.store_u16_le_slice(mut dst, pos, low1.to_u16())
+            let dp1 = pos + s1.count.to_u64()
+            let lane1 = std.simd.u8x32.load(dst, dp1 - d1)
+            std.simd.u8x32.store(lane1, mut dst, dp1)
+            pos = dp1 + s1.run.to_u64()
+            if t2 < 128u64 {
+                let w3 = w2 >> (t2 & 63u64)
+                let i3 = w3 & mask
+                let t3 = totals[i3].to_u64()
+                let s2 = steps[i2]
+                count = count - t2
+                let low2 = s2.low.to_u64()
+                let d2 = s2.base.to_u64() + ((w2 >> (s2.before.to_u64() & 63u64)) & low2)
+                if d2 > pos { count = count + t2; buffer = w2; break }
+                std.bytes.store_u16_le_slice(mut dst, pos, low2.to_u16())
+                let dp2 = pos + s2.count.to_u64()
+                let lane2 = std.simd.u8x32.load(dst, dp2 - d2)
+                std.simd.u8x32.store(lane2, mut dst, dp2)
+                pos = dp2 + s2.run.to_u64()
+                buffer = w3
+                i1 = i3
+                t1 = t3
+            } else {
+                buffer = w2
+                i1 = i2
+                t1 = t2
+            }
+            continue
+        }
+        if t1 == 128u64 { buffer = word; break }
+        let dw = word >> (t1 & 63u64)
+        let bi = boff + (dw & back_mask)
+        let bt = totals[bi].to_u64()
+        if bt >= 128u64 { buffer = word; break }
+        let tot = t1 + bt
+        let wn = word >> (tot & 63u64)
+        let s1 = steps[i1]
+        let length = (s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & s1.low.to_u64())) & 511u64
+        let bs = steps[bi]
+        let dist = bs.base.to_u64() + ((dw >> (bs.before.to_u64() & 63u64)) & bs.low.to_u64())
+        if dist > pos { used = pos; return 2u8 }
+        buffer = wn
+        count = count + 128u64 - tot
+        i1 = wn & mask
+        t1 = totals[i1].to_u64()
+        if dist >= 32u64 {
+            let end = pos + length
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                let v0 = std.simd.u8x32.load(dst, src_at)
+                std.simd.u8x32.store(v0, mut dst, dst_at)
+                let v1 = std.simd.u8x32.load(dst, src_at + 32u64)
+                std.simd.u8x32.store(v1, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+                src_at += 64u64
+            }
+        } else if dist == 1u64 {
+            let end = pos + length
+            let dst_at = pos
+            let lane = std.simd.u8x32.splat(dst[pos - 1u64])
+            while dst_at < end {
+                std.simd.u8x32.store(lane, mut dst, dst_at)
+                std.simd.u8x32.store(lane, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+            }
+        } else if dist >= 16u64 {
+            let end = pos + length
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, src_at), mut dst, dst_at)
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, src_at + 16u64), mut dst, dst_at + 16u64)
+                dst_at += 32u64
+                src_at += 32u64
+            }
+        } else {
+            copy_repeat_32(mut dst[0..dlen], pos, dist, length)
+        }
+        pos += length
+    }
+    bits = Bits { at, buffer, count }
+    used = pos
+    0u8
+}
+
+/// Shared combined-table tail inflate loop specialized into standalone `@inline(never)`
+/// 12/11/10-bit entry points via `@inline(always)` so all table masks and thresholds
+/// constant-fold.
+@inline(always)
+@overflow(wrap)
+priv fn decode_fast_tail_wide(
+    input: [u8], mut bits: Bits, totals: [u8], steps: [Step],
+    need: u64, min_used: u64, mask: u64, boff: u64, back_mask: u64, recheck_short: bool,
+    mut used: u64, mut dst: [u8],
+) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if totals.len() < need || steps.len() < need { return 0u8 }
+    if used < min_used || in_len < 8u64 || in_len > (1u64 << 60) || dlen < 104u64 || dlen > (1u64 << 60) || bits.count > 63u64 { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 36u64
+    let dst_safe2 = dlen - 104u64
+    let dst_safe_m = dlen - 64u64
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = used
+    if at > in_safe || pos > dst_safe { return 0u8 }
+    if count < 12u64 {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+        at += (63u64 ^ (count & 63u64)) >> 3u64
+        count |= 56u64
+    }
+    let t1 = totals[buffer & mask].to_u64()
+    while pos <= dst_safe && at <= in_safe {
+        let prev_count = count
+        let word = buffer | (std.bytes.load_u64_le(input, at) << count)
+        at += (63u64 ^ count) >> 3u64
+        count |= 56u64
+        let i1 = buffer & mask
+        if recheck_short && prev_count < 12u64 {
+            i1 = word & mask
+            t1 = totals[i1].to_u64()
+        }
+        if (t1 - 1u64) < 56u64 {
+            let w2 = word >> (t1 & 63u64)
+            let i2 = w2 & mask
+            let t2 = totals[i2].to_u64()
+            let s1 = steps[i1]
+            count = count - t1
+            let c1 = s1.count.to_u64() & 3u64
+            let run1 = s1.run.to_u64() & 63u64
+            let low1 = s1.low.to_u64()
+            let d1 = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & low1)
+            let dp1 = pos + c1
+            if d1 > dp1 { used = pos; return 2u8 }
+            let lane1 = std.simd.u8x32.load(dst, dp1 - d1)
+            std.bytes.store_u16_le_slice(mut dst, pos, low1.to_u16())
+            std.simd.u8x32.store(lane1, mut dst, dp1)
+            pos = dp1 + run1
+            if (t2 - 1u64) < count && pos <= dst_safe2 {
+                let w3 = w2 >> (t2 & 63u64)
+                let s2 = steps[i2]
+                count = count - t2
+                let c2 = s2.count.to_u64() & 3u64
+                let run2 = s2.run.to_u64() & 63u64
+                let low2 = s2.low.to_u64()
+                let d2 = s2.base.to_u64() + ((w2 >> (s2.before.to_u64() & 63u64)) & low2)
+                let dp2 = pos + c2
+                if d2 > dp2 { used = pos; return 2u8 }
+                let lane2 = std.simd.u8x32.load(dst, dp2 - d2)
+                std.bytes.store_u16_le_slice(mut dst, pos, low2.to_u16())
+                std.simd.u8x32.store(lane2, mut dst, dp2)
+                pos = dp2 + run2
+                buffer = w3
+                t1 = totals[w3 & mask].to_u64()
+            } else {
+                buffer = w2
+                t1 = t2
+            }
+            continue
+        }
+        if t1 <= 128u64 { buffer = word; break }
+        let dw = word >> (t1 & 63u64)
+        let bi = boff + (dw & back_mask)
+        let bt = totals[bi].to_u64()
+        if bt >= 128u64 { buffer = word; break }
+        let s1 = steps[i1]
+        let length = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & s1.low.to_u64())
+        let bs = steps[bi]
+        let dist = bs.base.to_u64() + ((dw >> (bs.before.to_u64() & 63u64)) & bs.low.to_u64())
+        if dist == 0u64 || dist > pos { used = pos; return 2u8 }
+        if length > 258u64 { used = pos; return 2u8 }
+        if pos > dst_safe_m || length > dst_safe_m - pos { buffer = word; break }
+        let end = pos + length
+        if end > dlen - 64u64 { buffer = word; break }
+        let tot = t1 + bt
+        if tot > count + 128u64 { buffer = word; break }
+        buffer = word >> (tot & 63u64)
+        count = count + 128u64 - tot
+        if dist >= 32u64 {
+            t1 = totals[buffer & mask].to_u64()
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                let v0 = std.simd.u8x32.load(dst, src_at)
+                std.simd.u8x32.store(v0, mut dst, dst_at)
+                let v1 = std.simd.u8x32.load(dst, src_at + 32u64)
+                std.simd.u8x32.store(v1, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+                src_at += 64u64
+            }
+        } else {
+            copy_repeat_32(mut dst[0..dlen], pos, dist, length)
+            t1 = totals[buffer & mask].to_u64()
+        }
+        pos += length
+    }
+    bits = Bits { at, buffer, count }
+    used = pos
+    0u8
+}
+
+/// Standalone 12-bit/10-bit combined-table fast inflate loop (`5120` entries, `used >= 130`,
+/// `dst.len() >= 1_056`). Marked `@inline(never)` to keep each width out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_12(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_wide(input, mut bits, totals, steps, 5120u64, 130u64, 4095u64, 4096u64, 1023u64, true, mut used, mut dst)
+}
+
+/// Standalone 12-bit/10-bit tail inflate loop for full 32 KiB windows (`5120` entries,
+/// `used >= 128`, `dst.len() >= 104`). Marked `@inline(never)` to keep it out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_12_tail(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_tail_wide(input, mut bits, totals, steps, 5120u64, 128u64, 4095u64, 4096u64, 1023u64, true, mut used, mut dst)
+}
+
+/// Standalone 11-bit/9-bit combined-table fast inflate loop (`2560` entries, `used >= 66`,
+/// `dst.len() >= 1_056`). Marked `@inline(never)` to keep each width out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_11(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_wide(input, mut bits, totals, steps, 2560u64, 66u64, 2047u64, 2048u64, 511u64, true, mut used, mut dst)
+}
+
+/// Standalone 11-bit/9-bit tail inflate loop for full 32 KiB windows (`2560` entries,
+/// `used >= 64`, `dst.len() >= 104`). Marked `@inline(never)` to keep it out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_11_tail(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_tail_wide(input, mut bits, totals, steps, 2560u64, 64u64, 2047u64, 2048u64, 511u64, true, mut used, mut dst)
+}
+
+/// Standalone 10-bit/8-bit combined-table fast inflate loop (`1280` entries, `used >= 66`,
+/// `dst.len() >= 1_056`). Marked `@inline(never)` to keep each width out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_10(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_wide(input, mut bits, totals, steps, 1280u64, 66u64, 1023u64, 1024u64, 255u64, false, mut used, mut dst)
+}
+
+/// Standalone 10-bit/8-bit tail inflate loop for full 32 KiB windows (`1280` entries,
+/// `used >= 64`, `dst.len() >= 104`). Marked `@inline(never)` to keep it out of `dispatch_fast`.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_10_tail(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    decode_fast_tail_wide(input, mut bits, totals, steps, 1280u64, 64u64, 1023u64, 1024u64, 255u64, false, mut used, mut dst)
+}
+
+/// Standalone 9-bit/7-bit combined-table fast inflate loop with constant masks
+/// (`640` entries, `used >= 66`, `dst.len() >= 1_056`). Marked `@inline(never)` so ThinLTO
+/// keeps each specialized loop out of `dispatch_fast` while non-LTO compiles without parameter spills.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast_9(input: [u8], mut bits: Bits, totals: [u8], steps: [Step], mut used: u64, mut dst: [u8]) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if totals.len() < 640u64 || steps.len() < 640u64 { return 0u8 }
+    if used < 66u64 || in_len < 8u64 || in_len > (1u64 << 60) || dlen < 1_056u64 || dlen > (1u64 << 60) || bits.count > 63u64 { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 1_056u64
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = used
+    if at > in_safe || pos > dst_safe { return 0u8 }
+    if count < 12u64 {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+        at += (63u64 ^ (count & 63u64)) >> 3u64
+        count |= 56u64
+    }
+    let t1 = totals[buffer & 511u64].to_u64()
+    while pos <= dst_safe && at <= in_safe {
+        let word = buffer | (std.bytes.load_u64_le(input, at) << count)
+        at += (63u64 ^ count) >> 3u64
+        count |= 56u64
+        let i1 = buffer & 511u64
+        if t1 < 128u64 {
+            let w2 = word >> (t1 & 63u64)
+            let i2 = w2 & 511u64
+            let t2 = totals[i2].to_u64()
+            let s1 = steps[i1]
+            count = count - t1
+            let low1 = s1.low.to_u64()
+            let d1 = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & low1)
+            if d1 > pos { count = count + t1; buffer = word; break }
+            std.bytes.store_u16_le_slice(mut dst, pos, low1.to_u16())
+            let dp1 = pos + s1.count.to_u64()
+            let lane1 = std.simd.u8x32.load(dst, dp1 - d1)
+            std.simd.u8x32.store(lane1, mut dst, dp1)
+            pos = dp1 + s1.run.to_u64()
+            if t2 < 128u64 {
+                let w3 = w2 >> (t2 & 63u64)
+                let t3 = totals[w3 & 511u64].to_u64()
+                let s2 = steps[i2]
+                count = count - t2
+                let low2 = s2.low.to_u64()
+                let d2 = s2.base.to_u64() + ((w2 >> (s2.before.to_u64() & 63u64)) & low2)
+                if d2 > pos { count = count + t2; buffer = w2; break }
+                std.bytes.store_u16_le_slice(mut dst, pos, low2.to_u16())
+                let dp2 = pos + s2.count.to_u64()
+                let lane2 = std.simd.u8x32.load(dst, dp2 - d2)
+                std.simd.u8x32.store(lane2, mut dst, dp2)
+                pos = dp2 + s2.run.to_u64()
+                buffer = w3
+                t1 = t3
+            } else {
+                buffer = w2
+                t1 = t2
+            }
+            continue
+        }
+        if t1 == 128u64 { buffer = word; break }
+        let dw = word >> (t1 & 63u64)
+        let bi = 512u64 + (dw & 127u64)
+        let bt = totals[bi].to_u64()
+        if bt >= 128u64 { buffer = word; break }
+        let tot = t1 + bt
+        let wn = word >> (tot & 63u64)
+        let s1 = steps[i1]
+        let length = (s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & s1.low.to_u64())) & 511u64
+        let bs = steps[bi]
+        let dist = bs.base.to_u64() + ((dw >> (bs.before.to_u64() & 63u64)) & bs.low.to_u64())
+        if dist > pos { used = pos; return 2u8 }
+        buffer = wn
+        count = count + 128u64 - tot
+        t1 = totals[wn & 511u64].to_u64()
+        if dist >= 32u64 {
+            let end = pos + length
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                let v0 = std.simd.u8x32.load(dst, src_at)
+                std.simd.u8x32.store(v0, mut dst, dst_at)
+                let v1 = std.simd.u8x32.load(dst, src_at + 32u64)
+                std.simd.u8x32.store(v1, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+                src_at += 64u64
+            }
+        } else {
+            copy_repeat_32(mut dst[0..dlen], pos, dist, length)
+        }
+        pos += length
+    }
+    bits = Bits { at, buffer, count }
+    used = pos
+    0u8
+}
+
+@inline
+priv fn dispatch_fast(
+    input: [u8], mut bits: Bits,
+    totals: [u8], steps: [Step], mask: u64, back_mask: u64,
+    max_window: u64, mut used: u64, mut dst: [u8],
+) -> u8 {
+    if max_window >= WINDOW && dst.len() >= 1_056u64 && used <= dst.len() - 1_056u64 {
+        let st = if mask == 4095u64 && back_mask == 1023u64 {
+            if used >= FAST_STEADY_POS {
+                decode_fast_12_steady(input, mut bits, totals, steps, mut used, mut dst)
+            } else {
+                decode_fast_12(input, mut bits, totals, steps, mut used, mut dst)
+            }
+        } else if mask == 2047u64 && back_mask == 511u64 {
+            decode_fast_11(input, mut bits, totals, steps, mut used, mut dst)
+        } else if mask == 1023u64 && back_mask == 255u64 {
+            decode_fast_10(input, mut bits, totals, steps, mut used, mut dst)
+        } else if mask == 511u64 && back_mask == 127u64 {
+            decode_fast_9(input, mut bits, totals, steps, mut used, mut dst)
+        } else {
+            return decode_fast(input, mut bits, totals, steps, mask, back_mask, max_window, mut used, mut dst)
+        }
+        if st != 0u8 || used <= dst.len() - 1_056u64 { return st }
+    }
+    if max_window >= WINDOW {
+        if mask == 4095u64 && back_mask == 1023u64 { return decode_fast_12_tail(input, mut bits, totals, steps, mut used, mut dst) }
+        if mask == 2047u64 && back_mask == 511u64 { return decode_fast_11_tail(input, mut bits, totals, steps, mut used, mut dst) }
+        if mask == 1023u64 && back_mask == 255u64 { return decode_fast_10_tail(input, mut bits, totals, steps, mut used, mut dst) }
+    }
+    decode_fast(input, mut bits, totals, steps, mask, back_mask, max_window, mut used, mut dst)
+}
+
+/// Parameterized combined-table fast inner loop for narrow zlib `CINFO` windows, tight tails,
+/// and smaller/fixed widths. Handles any `(mask, back_mask)` up to `(4095, 1023)`, with `main`
+/// in `0..=mask` and `back` in `(mask + 1)..=(mask + 1 + back_mask)`. Enforces `dist <= pos` and
+/// `dist <= max_window` for narrow zlib `CINFO` windows.
+@inline(never)
+@overflow(wrap)
+priv fn decode_fast(
+    input: [u8], mut bits: Bits,
+    totals: [u8], steps: [Step], mask: u64, back_mask: u64,
+    max_window: u64, mut used: u64, mut dst: [u8],
+) -> u8 {
+    decode_fast_body(input, mut bits, totals, steps, mask, back_mask, max_window, mut used, mut dst)
+}
+
+/// Internal parameterized fast inner loop expecting tables built by `fill_main_table` (or
+/// `build_fixed_totals_9`). On arbitrary caller-supplied tables it exits cleanly with `0u8` or
+/// `2u8` without hanging, underflowing `bits.count`, or performing out-of-bounds memory access.
+@inline(always)
+@overflow(wrap)
+priv fn decode_fast_body(
+    input: [u8], mut bits: Bits,
+    totals: [u8], steps: [Step], mask: u64, back_mask: u64,
+    max_window: u64, mut used: u64, mut dst: [u8],
+) -> u8 {
+    let in_len = input.len()
+    let dlen = dst.len()
+    if mask >= 4096u64 || back_mask >= 1024u64 { return 0u8 }
+    let boff = mask + 1u64
+    let need = boff + back_mask + 1u64
+    if totals.len() <= mask || steps.len() <= mask || totals.len() < need || steps.len() < need { return 0u8 }
+    let min_used = if mask == 4095u64 { 128u64 } else { 64u64 }
+    if used < min_used || in_len < 8u64 || in_len > (1u64 << 60) || dlen < 104u64 || dlen > (1u64 << 60) || bits.count > 63u64 { return 0u8 }
+    let in_safe = in_len - 8u64
+    let dst_safe = dlen - 36u64
+    let dst_safe2 = dlen - 104u64
+    let dst_safe_m = dlen - 64u64
+    let at = bits.at
+    let buffer = bits.buffer
+    let count = bits.count
+    let pos = used
+    let narrow = max_window < 32_768u64
+    if at > in_safe || pos > dst_safe { return 0u8 }
+    if count < 12u64 {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63u64)
+        at += (63u64 ^ (count & 63u64)) >> 3u64
+        count |= 56u64
+    }
+    let t1 = totals[buffer & mask].to_u64()
+    while pos <= dst_safe && at <= in_safe {
+        let prev_count = count
+        let word = buffer | (std.bytes.load_u64_le(input, at) << count)
+        at += (63u64 ^ count) >> 3u64
+        count |= 56u64
+        let i1 = buffer & mask
+        if mask > 1023u64 && prev_count < 12u64 {
+            i1 = word & mask
+            t1 = totals[i1].to_u64()
+        }
+        if (t1 - 1u64) < 56u64 {
+            let w2 = word >> (t1 & 63u64)
+            let i2 = w2 & mask
+            let t2 = totals[i2].to_u64()
+            let s1 = steps[i1]
+            count = count - t1
+            let c1 = s1.count.to_u64() & 3u64
+            let run1 = s1.run.to_u64() & 63u64
+            let low1 = s1.low.to_u64()
+            let d1 = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & low1)
+            let dp1 = pos + c1
+            if d1 > dp1 || (narrow && run1 != 0u64 && d1 > max_window) { used = pos; return 2u8 }
+            let lane1 = std.simd.u8x32.load(dst, dp1 - d1)
+            std.bytes.store_u16_le_slice(mut dst, pos, low1.to_u16())
+            std.simd.u8x32.store(lane1, mut dst, dp1)
+            pos = dp1 + run1
+            if (t2 - 1u64) < count && pos <= dst_safe2 {
+                let w3 = w2 >> (t2 & 63u64)
+                let s2 = steps[i2]
+                count = count - t2
+                let c2 = s2.count.to_u64() & 3u64
+                let run2 = s2.run.to_u64() & 63u64
+                let low2 = s2.low.to_u64()
+                let d2 = s2.base.to_u64() + ((w2 >> (s2.before.to_u64() & 63u64)) & low2)
+                let dp2 = pos + c2
+                if d2 > dp2 || (narrow && run2 != 0u64 && d2 > max_window) { used = pos; return 2u8 }
+                let lane2 = std.simd.u8x32.load(dst, dp2 - d2)
+                std.bytes.store_u16_le_slice(mut dst, pos, low2.to_u16())
+                std.simd.u8x32.store(lane2, mut dst, dp2)
+                pos = dp2 + run2
+                buffer = w3
+                t1 = totals[w3 & mask].to_u64()
+            } else {
+                buffer = w2
+                t1 = t2
+            }
+            continue
+        }
+        if t1 <= 128u64 { buffer = word; break }
+        let dw = word >> (t1 & 63u64)
+        let bi = boff + (dw & back_mask)
+        if bi >= totals.len() || bi >= steps.len() { return 0u8 }
+        let bt = totals[bi].to_u64()
+        if bt >= 128u64 { buffer = word; break }
+        let s1 = steps[i1]
+        let length = s1.base.to_u64() + ((word >> (s1.before.to_u64() & 63u64)) & s1.low.to_u64())
+        let bs = steps[bi]
+        let dist = bs.base.to_u64() + ((dw >> (bs.before.to_u64() & 63u64)) & bs.low.to_u64())
+        if dist == 0u64 || dist > pos { used = pos; return 2u8 }
+        if narrow && dist > max_window { used = pos; return 2u8 }
+        if length > 258u64 { used = pos; return 2u8 }
+        if pos > dst_safe_m || length > dst_safe_m - pos { buffer = word; break }
+        let end = pos + length
+        if end > dlen - 64u64 { buffer = word; break }
+        let tot = t1 + bt
+        if tot > count + 128u64 { buffer = word; break }
+        buffer = word >> (tot & 63u64)
+        count = count + 128u64 - tot
+        if dist >= 32u64 {
+            t1 = totals[buffer & mask].to_u64()
+            let dst_at = pos
+            let src_at = pos - dist
+            while dst_at < end && src_at < end {
+                let v0 = std.simd.u8x32.load(dst, src_at)
+                std.simd.u8x32.store(v0, mut dst, dst_at)
+                let v1 = std.simd.u8x32.load(dst, src_at + 32u64)
+                std.simd.u8x32.store(v1, mut dst, dst_at + 32u64)
+                dst_at += 64u64
+                src_at += 64u64
+            }
+        } else {
+            copy_repeat_32(mut dst[0..dlen], pos, dist, length)
+            t1 = totals[buffer & mask].to_u64()
+        }
+        pos += length
+    }
+    bits = Bits { at, buffer, count }
+    used = pos
+    0u8
+}

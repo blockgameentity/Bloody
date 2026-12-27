@@ -1,0 +1,602 @@
+/// Source-map indexing, single-unit `SlotForm` binding/sealing, and `@derive` claim stub synthesis.
+namespace blood.ingest;
+
+/// Cap on reused line-start and seal slot-map buffers before they are dropped on idle items.
+priv const FB_STARTS_MAX_CAP: u64 = 16384u64
+priv const FB_SLOT_OF_MAX_CAP: u64 = 4096u64
+
+/// The byte offset where each line of `text` starts: one SIMD scan per file into `out`, so every
+/// item of that file finds its line by binary search instead of rescanning from byte 0.
+@overflow(wrap)
+priv fn fb_line_starts_into(text: str, mut out: Vec<u64>) {
+    out.clear()
+    let n = text.len
+    let est = n / 32u64 + 2u64
+    if est > out.cap() { out.reserve(est) }
+    out.push(0u64)
+    let bytes: [u8] = text
+    loop (i: u64 = 0u64) {
+        let hit = std.bytes.find_byte(bytes, i, n, 10u8)
+        if hit >= n { break }
+        out.push(hit + 1u64)
+        continue(hit + 1u64)
+    }
+}
+
+/// 0-based line index of byte `offset` (clamped to `text.len()`) in `starts`
+/// (`fb_line_starts_into`), or `0` when `starts` is empty.
+priv fn fb_line_index(starts: Vec<u64>, text: str, offset: u64) -> u64 {
+    if starts.len() == 0 { return 0 }
+    let lim = if offset > text.len() { text.len() } else { offset }
+    loop (lo: u64 = 0, hi: u64 = starts.len()) {
+        if hi - lo <= 1 { break lo }
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= lim { continue(mid, hi) } else { continue(lo, mid) }
+    }
+}
+
+/// `(line, col)` of byte `offset`, both 1-based, the column in UTF-8 characters: the line by binary
+/// search of `starts` (`fb_line_starts_into`), the column by counting its line's lead bytes
+/// (`(b & 0xC0) != 0x80`) past any leading UTF-8 BOM at byte 0 up to `offset`, with a CRLF's `\r`
+/// counted for neither.
+priv fn fb_line_col(starts: Vec<u64>, text: str, offset: u64) -> (u32, u32) {
+    if starts.len() == 0 { return (1u32, 1u32) }
+    let lim = if offset > text.len { text.len } else { offset }
+    let line = fb_line_index(starts, text, lim)
+    let line_start = if line == 0 && starts[0] == 0 && blood.drive_core.has_leading_utf8_bom(text) { 3 } else { starts[line] }
+    let col = loop (n: u64 = 0, i: u64 = line_start) {
+        if i >= lim { break n }
+        let b = text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 && !(b == '\r' && i + 1 < text.len && text.byte(i + 1) == '\n') { continue(n + 1u64, i + 1u64) } else { continue(n, i + 1u64) }
+    }
+    ((line + 1u64).to_u32(), (col + 1u64).to_u32())
+}
+priv fn fb_expr_spans_into(offs: Vec<u32>, ends: Vec<u32>, doc_lo: u64, mut out: Vec<ExprSpan>) {
+    out.clear()
+    if offs.len() > out.cap() { out.reserve(offs.len()) }
+    for i in 0..offs.len() {
+        if i < ends.len() && ends[i].to_u64() > offs[i].to_u64() && offs[i].to_u64() >= doc_lo {
+            out.push(ExprSpan { rel_lo: (offs[i].to_u64() - doc_lo).to_u32(), len: (ends[i].to_u64() - offs[i].to_u64()).to_u32() })
+        } else {
+            out.push(ExprSpan { rel_lo: 0u32, len: 0u32 })
+        }
+    }
+}
+priv fn fb_ns_prefix(scope: str) -> str {
+    if scope == "" { "" } else { "namespace ${blood.print.escape_path(scope)};\n" }
+}
+
+/// Per-file reusable `Blake3` hashers, 4 KiB stamp chunk, and codec scratch for M2 item sealing.
+priv struct FbHashScratch {
+    rec: std.hash.Blake3
+    sm: std.hash.Blake3
+    stamp: SlotStampScratch
+    codec: blood.codec.CodecScratch
+    expr_spans: Vec<ExprSpan> = []
+    sf_buf: Vec<u8> = []
+    sf: SlotFormScratch = SlotFormScratch {}
+}
+
+priv fn fb_hash_scratch_new() -> FbHashScratch {
+    FbHashScratch {
+        rec: record_key_hasher_new(),
+        sm: sourcemap_hasher_new(),
+        stamp: slot_stamp_scratch_new(),
+        codec: blood.codec.CodecScratch.new(),
+    }
+}
+
+/// Per-worker reusable buffers for M2 item binding: line starts, resolve session, seal scratch,
+/// surface hand-off slot, and per-file seal slot map. Reused across a worker's files.
+priv struct FbM2Scratch {
+    starts: Vec<u64> = []
+    surf_slot: Vec<blood.Surface> = Vec.with_capacity<blood.Surface>(1)
+    slot_of: Map<blood.Hash, u16> = Map.new<blood.Hash, u16>()
+    hsc: FbHashScratch
+    sess: Option<blood.resolve.Session> = Option.None
+    /// Cloned at most once per M2 worker and shuttled across files via `Session.take_fallback`.
+    priv fallback: Option<Box<blood.resolve.FallbackNames>> = .None
+}
+
+priv fn fb_m2_scratch_new(
+    fallback: Option<view blood.resolve.FallbackNames> = .None,
+) -> FbM2Scratch {
+    let boxed: Option<Box<blood.resolve.FallbackNames>> = match fallback {
+        .Some(fb) => .Some(Box.new(fb.to_owned()))
+        .None => .None
+    }
+    FbM2Scratch { hsc: fb_hash_scratch_new(), fallback: boxed }
+}
+
+/// File-level read-only context for building one item's `SourceMap` and `ItemAnchor`.
+priv struct FbSourceMapFile {
+    priv text: view str
+    priv starts: view Vec<u64>
+    priv doc_lo: u64
+    priv span_lo: u64
+    priv prefix_bytes: u32
+    priv lin: Lineage
+    priv text_key: blood.Hash
+}
+
+/// LayerRoute.Written.member indexes the name-sorted declarations, and impl
+/// method lookup indexes the same table via `blood.sort_order` on `ops`. Keep
+/// the line relative to the item so moving it changes only its file anchor.
+priv fn fb_layer_methods(s: blood.Surface, it: blood.SurfaceItem, file: FbSourceMapFile) -> Vec<(str, u32, u32)> {
+    let .Layer { members, .. } | .Impl { members, .. } = it.kind else { return [] }
+    let base = fb_line_index(file.starts, file.text, file.doc_lo)
+    let methods: Vec<(str, u32, u32)> = []
+    for id in members {
+        let member = s.members[blood.Ordinal.index(id)]
+        let count = match member.kind {
+            .Fn { params, .. } | .Sig { params, .. } => params.len().to_u32()
+            _ => continue
+        }
+        let line = fb_line_index(file.starts, file.text, member.name_span.lo.to_u64())
+        if line >= base { methods.push((member.name.clone(), (line - base).to_u32(), count)) }
+    }
+    methods.sort()
+    methods
+}
+
+priv fn fb_item_sourcemap(file: FbSourceMapFile, d: blood.Def, move layer_methods: Vec<(str, u32, u32)>, offs: Vec<u32>, ends: Vec<u32>, move pres: blood.Presentation, mut hsc: FbHashScratch) -> (Record, ItemAnchor) {
+    let docs_len: u32 = if file.span_lo >= file.doc_lo { (file.span_lo - file.doc_lo).to_u32() } else { 0u32 }
+    let spans = std.mem.take(mut hsc.expr_spans)
+    fb_expr_spans_into(offs, ends, file.doc_lo, mut spans)
+    let scopes = if pres.locals.is_empty() { compiler.SourceScopes {} } else { blood.pres_debug_scopes(d) }
+    let sm = SourceMap { scopes, text_key: file.text_key, prefix_bytes: file.prefix_bytes, docs_len, expr_spans: move spans, locals: pres.locals, type_params: pres.type_params, layer_methods }
+    let (start_line, start_col) = fb_line_col(file.starts, file.text, file.doc_lo)
+    let rec = sourcemap_record_exact(mut hsc.sm, sm, mut hsc.sf_buf)
+    let SourceMap { expr_spans: back, .. } = move sm
+    sf_keep_vec(mut hsc.expr_spans, move back, SF_SCRATCH_MAX_ITEMS)
+    (rec, ItemAnchor { lineage: file.lin, file_byte_lo: file.doc_lo.to_u32(), start_line, start_col })
+}
+
+/// Bind every item in `s` against `packed` names and seal EVERY item (including open defs
+/// and `@derive` stubs) directly into a Store v3 `SlotForm` v2.
+priv fn fb_bound_kind(d: blood.Draft) -> BoundKind { match d.def.kind {
+    blood.DefKind.Trait { .. } | blood.DefKind.Service { .. } => BoundKind.TraitOrService
+    blood.DefKind.Impl { ops, derive_site, .. } if ops.len() == 0 && derive_site is Option.Some => BoundKind.DeriveStub
+    _ => BoundKind.Plain
+} }
+
+priv fn fb_empty_slot_form() -> SlotForm {
+    SlotForm { stem: blood.zero_hash(), iface_stem: blood.zero_hash(), canon: [], uses: [], slots: [] }
+}
+
+priv enum BindRole { Item, Derive { full: str } }
+
+priv struct BindSpec {
+    unit_idx: u64, item_idx: u32, span: blood.TextSpan, key: BindKey,
+    display_name: str, store_name: str, lineage: Lineage,
+    trec: Record, smrec: Record,
+    anchor: Option<ItemAnchor> = Option<ItemAnchor>.None,
+    kind: BoundKind, role: BindRole,
+}
+
+priv fn fb_fault(path: str, span: blood.TextSpan, move diags: Vec<blood.Diag>) -> LocatedFault {
+    LocatedFault { path: path.clone(), span, diags }
+}
+
+priv fn fb_diag_fault(path: str, span: blood.TextSpan, code: blood.Code, site: blood.Site, move text: str) -> LocatedFault {
+    fb_fault(path, span, [blood.Diag { code, site, args: [blood.DiagArg.Word { text }] }])
+}
+
+/// What an unsupported construct in the program itself says: the feature's name, or the
+/// spelling that works today for generics written on a value path. A construct the compiler
+/// has not built is `not_built_yet`, never `internal_error`: the second claims an invariant
+/// broke, and it sent real models looking for a compiler bug they could not fix.
+priv fn fb_unsup_text(feature: blood.Feature) -> str {
+    if feature is blood.Feature.Generics {
+        "type arguments written on a value path (`Type<A, B>.method()`) are not built yet: write the type where the value lands, and call the method on the type's own path (`let a: std.arena.Arena<Id, T> = std.arena.Arena.new()`)"
+    } else { blood.feature_name(feature) }
+}
+
+priv fn fb_unsup_fault(path: str, span: blood.TextSpan, role: BindRole, feature: blood.Feature, site: blood.Site) -> LocatedFault {
+    let (code, text) = match role {
+        BindRole.Item => (blood.Code.NotBuiltYet, fb_unsup_text(feature))
+        BindRole.Derive { full } => (blood.Code.DeriveAttr, full.clone())
+    }
+    fb_diag_fault(path, span, code, site, text)
+}
+
+priv fn fb_slot_lineage(own_lineages: Vec<Lineage>, slot: u64, key: BindKey) -> Lineage {
+    if slot < own_lineages.len() { own_lineages[slot] } else { BindKey.lineage(key, 0) }
+}
+
+priv fn fb_take_presented(move res: blood.resolve.ItemOut, path: str, span: blood.TextSpan, role: BindRole, mut faults: Vec<LocatedFault>) -> Option<blood.resolve.Presented> {
+    match res {
+        blood.resolve.ItemOut.Ok { pres } => Option.Some(pres)
+        blood.resolve.ItemOut.Rejected { diags } => { faults.push(fb_fault(path, span, diags)); Option.None }
+        blood.resolve.ItemOut.Unsupported { err } => { faults.push(fb_unsup_fault(path, span, role, err.feature, err.site)); Option.None }
+    }
+}
+
+/// Seal `draft` and append its `ParBoundItem` to `out`, recording any fault with `spec.span`.
+priv fn fb_bind_one(move spec: BindSpec, mut draft: blood.Draft, keep_sealed: bool, mut slot_of: Map<blood.Hash, u16>, mut hsc: FbHashScratch, mut out: ParBindOut) {
+    let has_open = draft.open.len() > 0
+    let sealed: Option<SealedDraft> = try {
+        let sd = if keep_sealed {
+            seal_bound_draft_with(mut draft, mut slot_of, mut hsc.codec)?
+        } else {
+            seal_bound_draft_into(mut draft, mut slot_of, mut hsc.codec, mut hsc.sf)?
+        }
+        Option.Some(sd)
+    } catch {
+        blood.drive_core.Corrupt { what, .. } => {
+            let code = if spec.role is BindRole.Item { blood.Code.InternalError } else { blood.Code.DeriveAttr }
+            let f = fb_diag_fault(out.path, spec.span, code, blood.Site.Text { lo: spec.span.lo, hi: spec.span.hi }, what)
+            out.faults.push(f); Option.None
+        }
+        blood.Unsupported { feature, site } => {
+            let f = fb_unsup_fault(out.path, spec.span, spec.role, feature, site)
+            out.faults.push(f); Option.None
+        }
+    }
+    let Option.Some(sd) = sealed else { return }
+    let sf_payload = slot_form_encode_exact(sd.slot_form, mut hsc.sf_buf)
+    let sf_key = record_key_view_with(mut hsc.rec, Kind.SlotForm, sf_payload.view_of())
+    let form_tag = if spec.kind is .DeriveStub { ITEM_IMPL_TAG } else { form_tag_byte(form_template_tag(sd.slot_form.canon)) }
+    let def_h = slot_def_stamp_with(mut hsc.stamp, sf_key, sd.targets)
+    let kept = if keep_sealed {
+        sd
+    } else {
+        let SealedDraft { slot_form, targets } = move sd
+        slot_form_recycle(mut hsc.sf, move slot_form)
+        SealedDraft { slot_form: fb_empty_slot_form(), targets }
+    }
+    out.items.push(ParBoundItem {
+        unit_idx: spec.unit_idx, item_idx: spec.item_idx, key: spec.key, display_name: spec.display_name,
+        store_name: spec.store_name, lineage: spec.lineage, text_key: spec.trec.key, text_payload: spec.trec.payload,
+        smap_key: spec.smrec.key, smap_payload: spec.smrec.payload, anchor: spec.anchor,
+        sealed: kept, sf_key, sf_payload, def_h, form_tag, has_open, kind: spec.kind,
+    })
+}
+
+priv fn fb_bind_surface_inline_dig(src: FbM2Unit, ctx: FbM2Ctx, move surf: blood.Surface, digest: blood.Hash, move names: blood.Names, move local_dots: Set<blood.Hash>, mut m2: FbM2Scratch) -> (ParBindOut, blood.Surface) {
+    let s = surf
+    let item_count = s.items.len()
+    if item_count == 0 {
+        let ns = s.ns.clone()
+        return (ParBindOut { path: src.u.path.clone(), batch: src.u.batch.clone(), digest, ns }, move s)
+    }
+    fb_line_starts_into(src.u.text, mut m2.starts)
+    m2.surf_slot.clear()
+    let (claims, claim_faults) = surface_derive_claims(s, src.u.path)
+    let out = ParBindOut {
+        path: src.u.path.clone(), batch: src.u.batch.clone(), digest, ns: s.ns.clone(),
+        items: Vec.with_capacity<ParBoundItem>(item_count + claims.len()),
+    }
+    for f in claim_faults { out.faults.push(f.clone()) }
+    let file_prefix = fb_ns_prefix(s.ns)
+    // M2 discards `Presentation.docs`; passing an empty map skips `doc_index`, `extra_los`, and
+    // `item_docs_direct` inside `resolve_moved_with` (`doc_lo` comes straight from `blood.print.item_doc_lo`).
+    let docs: Map<u32, Vec<u64>> = Map.new<u32, Vec<u64>>()
+    let snap = blood.resolve.DotSnapshot {
+        names: move names, path: src.u.path.clone(), trust: ctx.trust,
+        fallback: std.mem.take(mut m2.fallback), hints: ctx.hints,
+        local_dots: Option.Some(move local_dots),
+    }
+    let sess = match std.mem.replace<Option<blood.resolve.Session>>(mut m2.sess, Option.None) {
+        Option.Some(prev) => {
+            blood.resolve.resolve_session_reuse(mut prev, move docs, move snap)
+            move prev
+        }
+        Option.None => blood.resolve.resolve_session_new(move docs, move snap)
+    }
+    let claim_cur: u64 = 0
+    for k in 0..item_count {
+        let ku = k.to_u32()
+        while claim_cur < claims.len() && claims[claim_cur].item < ku { claim_cur = claim_cur + 1 }
+        let it_span = s.items[k].span
+        let (disp, store_name) = try { item_store_names(s, src.u.path, s.items[k])? } catch {
+            blood.Rejected { diags } => { out.faults.push(fb_fault(src.u.path, it_span, diags)); continue }
+        }
+        m2.surf_slot.push(move s)
+        let res = blood.resolve.resolve_session_item(mut sess, mut m2.surf_slot, ku)
+        s = m2.surf_slot.pop() ?? blood.Surface { ns: "", scopes: [], items: [], members: [], exprs: [], types: [], pats: [], docs: [] }
+        let Option.Some(pres) = fb_take_presented(move res, src.u.path, it_span, BindRole.Item, mut out.faults) else { continue }
+        let it = s.items[k]
+        let key = fb_item_key(s, src.u.path, it, store_name) ?? bind_key_of_store_name(store_name)
+        let lin = fb_slot_lineage(src.lins, k, key)
+        let doc_lo = blood.print.item_doc_lo(s, it)
+        let (trec, prefix_bytes): (Record, u32) = if it.ns == "" || it.ns == s.ns {
+            (text_record_span_with(mut m2.hsc.rec, file_prefix, src.u.text, doc_lo, it.span.hi.to_u64()), file_prefix.len.to_u32())
+        } else {
+            let pfx = fb_ns_prefix(it.ns)
+            let pb = pfx.len.to_u32()
+            (text_record_span_with(mut m2.hsc.rec, pfx, src.u.text, doc_lo, it.span.hi.to_u64()), pb)
+        }
+        let sm_file = FbSourceMapFile {
+            text: src.u.text, starts: m2.starts, doc_lo, span_lo: it.span.lo.to_u64(),
+            prefix_bytes, lin, text_key: trec.key,
+        }
+        let (smrec, anchor) = fb_item_sourcemap(sm_file, pres.draft.def, fb_layer_methods(s, it, sm_file), pres.expr_offsets, pres.expr_ends, move pres.presentation, mut m2.hsc)
+        let kind = fb_bound_kind(pres.draft)
+        let spec = BindSpec {
+            unit_idx: src.idx, item_idx: ku, span: it_span, key, display_name: disp, store_name, lineage: lin,
+            trec, smrec, anchor: Option.Some(anchor), kind, role: BindRole.Item,
+        }
+        fb_bind_one(move spec, mut pres.draft, ctx.keep_sealed, mut m2.slot_of, mut m2.hsc, mut out)
+        blood.resolve.resolve_session_recycle(mut sess, move pres.draft.def, move pres.draft.dots, move pres.expr_offsets, move pres.expr_ends, move pres.ref_sites)
+        if claim_cur < claims.len() && claims[claim_cur].item == ku {
+            let claims_ctx = FbClaimsCtx { unit: src.u, s, claims, unit_idx: src.idx, own_lineages: src.lins, reusable: ctx.reusable, keep_sealed: ctx.keep_sealed, item_anchor: anchor }
+            claim_cur = fb_bind_claims(claims_ctx, claim_cur, ku, mut sess, mut m2.slot_of, mut m2.hsc, mut out)
+        }
+    }
+    m2.fallback = sess.take_fallback()
+    m2.sess = Option.Some(move sess)
+    m2.starts.clear()
+    if m2.starts.cap() > FB_STARTS_MAX_CAP { m2.starts = [] }
+    if m2.slot_of.capacity() > FB_SLOT_OF_MAX_CAP { m2.slot_of = Map.new<blood.Hash, u16>() } else { m2.slot_of.clear() }
+    m2.surf_slot.clear()
+    (out, move s)
+}
+
+
+/// Append `<T: B>` (bounds as written) or `<T>` (names only) for a generic owner's stub, so
+/// `@derive(Eq) struct Page<T>` spells `impl<T> Eq for Page<T>` without temporary `Vec<str>` joins.
+priv fn fb_push_generics(mut out: str, text: str, gs: Vec<blood.SurfaceGeneric>, names_only: bool) {
+    if gs.len() == 0u64 { return }
+    out.push("<")
+    for i in 0..gs.len() {
+        if i != 0u64 { out.push(", ") }
+        let g = gs[i]
+        let lo = g.span.lo.to_u64()
+        let hi = g.span.hi.to_u64()
+        if names_only || hi > text.len || lo >= hi {
+            out.push(g.name)
+        } else {
+            out.push(text[lo..hi])
+        }
+    }
+    out.push(">")
+}
+
+/// A printed `@derive impl` keeps the key of its claim. A `priv impl` keeps its file-scoped
+/// marker: two packages can each write `impl Show for Row` for different private declarations.
+priv fn fb_item_key(s: blood.Surface, path: str, it: blood.SurfaceItem, store_name: str) -> Option<BindKey> {
+    let by_marker = it.kind is blood.SurfaceItemKind.DerivedImpl || (it.private_item && it.kind is blood.SurfaceItemKind.Impl)
+    if by_marker && store_name != "" {
+        return Option<BindKey>.Some(bind_key_of_store_name(store_name))
+    }
+    item_bind_key(s, path, it)
+}
+
+/// Only a public written head has a structural slot. A derive is an Impl
+/// in the checker, but owns its marker as an Item, even after a move.
+pub fn BindKey.impl_slot(key: BindKey) -> Option<Lineage> {
+    if key is .Impl { .Some(BindKey.lineage(key, 0)) } else { .None }
+}
+
+priv fn fb_push_escaped_path(mut out: str, path: str) {
+    let start: u64 = 0u64
+    for i in 0..path.len {
+        if path.byte(i) == '.' {
+            out.push("r#")
+            out.push(path[start..i])
+            out.push(".")
+            start = i + 1u64
+        }
+    }
+    out.push("r#")
+    out.push(path[start..path.len])
+}
+
+@derive(Copy)
+priv struct ClaimSpans {
+    prefix_len: u64
+    trait_lo: u64
+    trait_hi: u64
+    for_lo: u64
+    for_name_hi: u64
+    for_hi: u64
+}
+
+priv struct ClaimStub {
+    prefix_len: u64
+    stub_src: str
+    surface: Option<blood.Surface>
+}
+
+priv fn fb_format_claim(text: str, it: blood.SurfaceItem, c: DeriveClaim) -> (str, ClaimSpans) {
+    let stub_src = std.text.with_capacity(c.lex.len + c.path.len + it.name.len + 48u64)
+    if c.lex != "" {
+        stub_src.push("namespace ")
+        fb_push_escaped_path(mut stub_src, c.lex)
+        stub_src.push(";\n")
+    }
+    let prefix_len = stub_src.len
+    stub_src.push("@derive impl")
+    fb_push_generics(mut stub_src, text, it.generics, false)
+    stub_src.push(" ")
+    let trait_lo = stub_src.len
+    fb_push_escaped_path(mut stub_src, c.path)
+    let trait_hi = stub_src.len
+    stub_src.push(" for ")
+    let for_lo = stub_src.len
+    fb_push_escaped_path(mut stub_src, it.name)
+    let for_name_hi = stub_src.len
+    fb_push_generics(mut stub_src, text, it.generics, true)
+    let for_hi = stub_src.len
+    stub_src.push(";")
+    (stub_src, ClaimSpans { prefix_len, trait_lo, trait_hi, for_lo, for_name_hi, for_hi })
+}
+
+/// Whether `path` is one or more `.`-separated segments accepted by
+/// `blood.codec.nominal_ident_ok`, so each `r#<seg>` parses as an escaped identifier.
+priv fn fb_plain_ident_path(path: str) -> bool {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '.' {
+            if !blood.codec.nominal_ident_ok(path[start..i]) { return false }
+            start = i + 1
+        }
+    }
+    blood.codec.nominal_ident_ok(path[start..])
+}
+
+priv fn fb_span_eq_str(text: str, span: blood.TextSpan, name: str) -> bool {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    if lo >= hi || hi > text.len || hi - lo != name.len { return false }
+    for i in 0..name.len {
+        if text.byte(lo + i) != name.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fb_plain_generics(text: str, gs: Vec<blood.SurfaceGeneric>) -> bool {
+    for i in 0..gs.len() {
+        let g = gs[i]
+        if g.bounds.len() != 0u64 || g.relaxed.len() != 0u64 { return false }
+        if g.name == "_" || !blood.codec.nominal_ident_ok(g.name) { return false }
+        let bs: [u8] = g.name
+        if !(blood.token_word_kind(bs, 0u64, bs.len) is blood.Tok.Word) { return false }
+        if !fb_span_eq_str(text, g.span, g.name) && g.span.hi.to_u64() <= text.len && g.span.lo < g.span.hi {
+            return false
+        }
+        for j in 0..i {
+            if gs[j].name == g.name { return false }
+        }
+    }
+    true
+}
+
+/// Construct the exact `Surface` that `parse_for_unit(unit.path, unit.batch, stub_src, unit.default_ns)`
+/// produces for plain-identifier paths and unbounded plain generics, returning `.None` to fall
+/// back to the parser for bounded generics or unusual spellings.
+priv fn fb_claim_stub_surface(unit: SourceUnit, it: blood.SurfaceItem, c: DeriveClaim, sp: ClaimSpans, stub_len: u64) -> Option<blood.Surface> {
+    if stub_len > std.u32.MAX.to_u64() { return Option<blood.Surface>.None }
+    if c.lex != "" && !fb_plain_ident_path(c.lex) { return Option<blood.Surface>.None }
+    if !fb_plain_ident_path(c.path) || !fb_plain_ident_path(it.name) { return Option<blood.Surface>.None }
+    let gcount = it.generics.len()
+    if gcount != 0u64 && !fb_plain_generics(unit.text, it.generics) { return Option<blood.Surface>.None }
+    let ns: str = if c.lex != "" {
+        c.lex.clone()
+    } else {
+        blood.resolve.unit_default_ns(unit.path, unit.batch, unit.default_ns)
+    }
+    let item_lo = sp.prefix_len.to_u32()
+    let head = item_lo + 8u32
+    let types: Vec<blood.SurfaceType> = Vec.with_capacity<blood.SurfaceType>(gcount + 2u64)
+    types.push(blood.SurfaceType {
+        span: blood.TextSpan { lo: sp.trait_lo.to_u32(), hi: sp.trait_hi.to_u32() },
+        kind: blood.SurfaceTypeKind.Path { name: c.path.clone(), args: Vec.new<blood.SurfaceTyId>() },
+    })
+    let generics: Vec<blood.SurfaceGeneric> = Vec.with_capacity<blood.SurfaceGeneric>(gcount)
+    let for_args: Vec<blood.SurfaceTyId> = Vec.with_capacity<blood.SurfaceTyId>(gcount)
+    if gcount != 0u64 {
+        let gpos: u32 = head + 5u32
+        let apos: u32 = sp.for_name_hi.to_u32() + 1u32
+        for i in 0..gcount {
+            let gname = it.generics[i].name
+            let glen = gname.len.to_u32()
+            generics.push(blood.SurfaceGeneric {
+                name: gname.clone(),
+                bounds: Vec.new<blood.SurfaceTyId>(),
+                span: blood.TextSpan { lo: gpos, hi: gpos + glen },
+            })
+            let arg_id: blood.SurfaceTyId = blood.Ordinal.of<blood.SurfaceTyId>(types.len())
+            types.push(blood.SurfaceType {
+                span: blood.TextSpan { lo: apos, hi: apos + glen },
+                kind: blood.SurfaceTypeKind.Path { name: gname.clone(), args: Vec.new<blood.SurfaceTyId>() },
+            })
+            for_args.push(arg_id)
+            gpos = gpos + glen + 2u32
+            apos = apos + glen + 2u32
+        }
+    }
+    let for_ty: blood.SurfaceTyId = blood.Ordinal.of<blood.SurfaceTyId>(types.len())
+    types.push(blood.SurfaceType {
+        span: blood.TextSpan { lo: sp.for_lo.to_u32(), hi: sp.for_hi.to_u32() },
+        kind: blood.SurfaceTypeKind.Path { name: it.name.clone(), args: for_args },
+    })
+    let attrs: Vec<blood.SurfaceAttr> = [blood.SurfaceAttr {
+        path: "derive",
+        args: Vec.new<blood.SurfaceAttrArg>(),
+        span: blood.TextSpan { lo: item_lo, hi: item_lo + 7u32 },
+    }]
+    let items: Vec<blood.SurfaceItem> = [blood.SurfaceItem {
+        name: "",
+        span: blood.TextSpan { lo: item_lo, hi: stub_len.to_u32() },
+        attrs,
+        ns: ns.clone(),
+        head,
+        kind: blood.SurfaceItemKind.DerivedImpl {
+            generics,
+            trait_ty: blood.Ordinal.of<blood.SurfaceTyId>(0u64),
+            for_ty,
+        },
+    }]
+    Option<blood.Surface>.Some(blood.Surface { ns, items, exprs: Vec.new<blood.SurfaceExpr>(), types, pats: Vec.new<blood.SurfacePat>() })
+}
+
+priv fn fb_claim_stub(unit: SourceUnit, it: blood.SurfaceItem, c: DeriveClaim) -> ClaimStub {
+    let (stub_src, sp) = fb_format_claim(unit.text, it, c)
+    let surface = fb_claim_stub_surface(unit, it, c, sp, stub_src.len)
+    ClaimStub { prefix_len: sp.prefix_len, stub_src, surface }
+}
+
+/// Read-only unit context shared while binding and sealing one item's `@derive` claims.
+@derive(Copy)
+priv struct FbClaimsCtx {
+    unit: view SourceUnit
+    s: view blood.Surface
+    claims: view Vec<DeriveClaim>
+    unit_idx: u64
+    own_lineages: view Vec<Lineage>
+    reusable: view Set<Lineage>
+    keep_sealed: bool
+    /// Parent item's doc_lo anchor: lint_item_end scans greater file_byte_lo, so `it.span.lo` would truncate doc headers.
+    item_anchor: ItemAnchor
+}
+
+/// Bind and seal item `item`'s derive claims as `@derive impl` stubs, each under the lineage R1
+/// gave its claim (`ctx.own_lineages` slot `items + n`).
+priv fn fb_bind_claims(ctx: FbClaimsCtx, start: u64, item: u32, mut sess: blood.resolve.Session, mut slot_of: Map<blood.Hash, u16>, mut hsc: FbHashScratch, mut out: ParBindOut) -> u64 {
+    let it = ctx.s.items[item.to_u64()]
+    let n = start
+    while n < ctx.claims.len() && ctx.claims[n].item == item {
+        let c = ctx.claims[n]
+        let slot = ctx.s.items.len() + n
+        n += 1
+        if slot < ctx.own_lineages.len() && ctx.reusable.contains(ctx.own_lineages[slot]) { continue }
+        let full = c.full.clone()
+        let ClaimStub { prefix_len, stub_src, surface } = fb_claim_stub(ctx.unit, it, c)
+        let ds: blood.Surface = match move surface {
+            Option.Some(surf) => move surf
+            .None => try { blood.resolve.parse_for_unit(ctx.unit.path, ctx.unit.batch, stub_src, ctx.unit.default_ns)? } catch {
+                blood.Rejected { diags } => { out.faults.push(fb_fault(ctx.unit.path, it.span, diags)); continue }
+            }
+        }
+        if ds.items.len() == 0 { continue }
+        let ddocs: Map<u32, Vec<u64>> = Map.new<u32, Vec<u64>>()
+        let res = blood.resolve.resolve_session_stub(mut sess, move ds, ddocs)
+        let Option.Some(pres) = fb_take_presented(move res, ctx.unit.path, it.span, BindRole.Derive { full: full.clone() }, mut out.faults) else { continue }
+        let dkey = bind_key_of_store_name(full)
+        let dlin = fb_slot_lineage(ctx.own_lineages, slot, dkey)
+        let item_anchor = ctx.item_anchor
+        let dtrec = text_record_with(mut hsc.rec, stub_src)
+        let dspans = std.mem.take(mut hsc.expr_spans)
+        fb_expr_spans_into(pres.expr_offsets, pres.expr_ends, prefix_len, mut dspans)
+        let dsm_map = SourceMap {
+            text_key: dtrec.key, prefix_bytes: prefix_len.to_u32(), docs_len: 0u32,
+            expr_spans: move dspans,
+            locals: pres.presentation.locals, type_params: pres.presentation.type_params,
+        }
+        let dsm = sourcemap_record_exact(mut hsc.sm, dsm_map, mut hsc.sf_buf)
+        let SourceMap { expr_spans: dback, .. } = move dsm_map
+        sf_keep_vec(mut hsc.expr_spans, move dback, SF_SCRATCH_MAX_ITEMS)
+        let spec = BindSpec {
+            unit_idx: ctx.unit_idx, item_idx: slot.to_u32(), span: it.span, key: dkey.clone(), display_name: full.clone(),
+            store_name: full.clone(), lineage: dlin,
+            trec: dtrec, smrec: dsm,
+            anchor: Option.Some(ItemAnchor { lineage: dlin, ..item_anchor }),
+            kind: BoundKind.DeriveStub, role: BindRole.Derive { full },
+        }
+        fb_bind_one(move spec, mut pres.draft, ctx.keep_sealed, mut slot_of, mut hsc, mut out)
+        blood.resolve.resolve_session_recycle(mut sess, move pres.draft.def, move pres.draft.dots, move pres.expr_offsets, move pres.expr_ends, move pres.ref_sites)
+    }
+    n
+}

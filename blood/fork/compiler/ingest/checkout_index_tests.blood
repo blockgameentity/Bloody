@@ -1,0 +1,220 @@
+/// Unit tests for `compiler/ingest/checkout_index.blood`: the pooled `checkout_index_freeze`
+/// path writes the same bytes as the serial one.
+namespace blood.ingest;
+
+priv fn ckix_entry(row: u64, path: str, ns: str, name: str, hidden: bool) -> CheckoutEntry {
+    if hidden {
+        let key = BindKey.Item { scope: .Private { unit_path: path.clone() }, ns: ns.clone(), name: name.clone() }
+        let stored = vis_private_key(path, blood.declared_join(ns, name))
+        return CheckoutEntry { row, key, stored, path: path.clone(), lineage: BindKey.lineage(key, row), file_only: row % 5 == 0 }
+    }
+    let key = BindKey.Item { scope: .Public, ns: ns.clone(), name: name.clone() }
+    let stored = blood.declared_join(ns, name)
+    CheckoutEntry { row, key, stored, path: path.clone(), lineage: BindKey.lineage(key, row) }
+}
+
+/// Canonical BLAKE3 digest over the indexed entry set, independent of insertion order.
+priv fn checkout_index_digest(ix: CheckoutIndex) -> blood.Hash {
+    let file_order = checkout_file_order(ix)
+    let buf = Vec.with_capacity(128)
+    let hasher = checkout_digest_begin(file_order.len(), mut buf)
+    let file_hasher = std.hash.Blake3.derive_key(CHECKOUT_INDEX_FILE_DOMAIN)
+    let rows = ix.rows.view_of()
+    for fi in file_order {
+        buf.clear()
+        let dig = pack_file_entries(rows, ix.by_file.values.get(fi).view_of(), mut buf.items, mut file_hasher)
+        checkout_digest_push_file(mut hasher, ix.by_file.keys.get(fi), dig, mut buf)
+    }
+    blood.hash_from_bytes(hasher.finish())
+}
+
+test "checkout_index_freeze: pooled tables pack the same bytes as serial ones" {
+    // 75 files of 12 to 20 rows: private siblings shared across a namespace, public names
+    // redeclared in later files (highest row wins), dotted members, and root-namespace rows.
+    let entries: Vec<CheckoutEntry> = Vec.with_capacity(1500)
+    let row = 0u64
+    for f in 0u64..75u64 {
+        let path = "src/m${f % 7}/f$f.blood"
+        let ns = if f % 3 == 0 { "" } else { "app.m${f % 7}" }
+        for d in 0u64..(f % 9 + 12u64) {
+            if d % 4 == 0 {
+                entries.push(ckix_entry(row, path, ns, "p$d", true))
+            } else if d % 4 == 1 {
+                entries.push(ckix_entry(row, path, ns, "shared$d", false))
+            } else {
+                entries.push(ckix_entry(row, path, ns, "f${f}_$d", false))
+            }
+            row += 1
+        }
+    }
+    let n = entries.len()
+    assert n >= 1100
+    let .Some(ix) = checkout_index_build(move entries) else { assert false; return }
+    let serial = blood.codec.pack(checkout_index_freeze_with(ix, 1))
+    assert blood.codec.pack(checkout_index_freeze_with(ix, 2)) == serial
+    assert blood.codec.pack(checkout_index_freeze_with(ix, 7)) == serial
+    assert blood.codec.pack(checkout_index_freeze_with(ix, 32)) == serial
+    assert blood.codec.pack(checkout_index_freeze_with(ix, 64)) == serial
+    let frozen = checkout_index_freeze(ix)
+    assert blood.codec.pack(frozen) == serial
+    assert frozen.digest_hash == checkout_index_digest(ix)
+    assert frozen_checkout_index_len(frozen) == n && frozen_checkout_index_valid(frozen)
+    assert frozen.file_entries("src/m3/f10.blood").len() == 13
+    assert frozen.public_exact("app.m3", "f10_2") is .Hit
+}
+
+priv fn ckix_priv(row: u64, path: str, ns: str, name: str, file_only: bool) -> CheckoutEntry {
+    let key = BindKey.Item { scope: .Private { unit_path: path.clone() }, ns: ns.clone(), name: name.clone() }
+    let stored = vis_private_key(path, blood.declared_join(ns, name))
+    CheckoutEntry { row, key, stored, path: path.clone(), lineage: BindKey.lineage(key, row), file_only }
+}
+
+test "checkout_index: frozen priv gate treats first same-package owner as final matching NameIndex and streaming" {
+    let root_pkg_meta = sv3_pkg("", .Compiler)
+    let other_pkg_meta = sv3_pkg("other", .User)
+    let pkgs: Vec<blood.PkgMeta> = [root_pkg_meta.clone(), other_pkg_meta]
+    let root_pkg = root_pkg_meta.id
+    let comp = Option<blood.PackageTrust>.Some(.Compiler)
+    let ns = "blood.sec"
+    let short = "secret"
+
+    // In `pkgs`, `compiler/a.blood` (bridging) and `src/b.blood` (non-bridging) share `root_pkg`,
+    // while `other/c.blood` belongs to a separate package. `"compiler/a.blood" < "src/b.blood"`,
+    // so both `freeze_names` (path-sorted) and `checkout_index_freeze` (row-sorted) inspect
+    // `src/b.blood` first when scanning backwards after skipping `other/c.blood`.
+    let e_comp = ckix_priv(0u64, "compiler/a.blood", ns, short, false)
+    let e_src = ckix_priv(1u64, "src/b.blood", ns, short, false)
+    let e_other = ckix_priv(2u64, "other/c.blood", ns, short, false)
+
+    let .Some(ck_ix) = checkout_index_build([e_comp.clone(), e_src.clone(), e_other.clone()]) else { assert false; return }
+    let frozen_ck = checkout_index_freeze(ck_ix)
+    let fkeys: Map<BindKey, Lineage> = Map.new()
+    fkeys.insert(e_comp.key.clone(), e_comp.lineage)
+    fkeys.insert(e_src.key.clone(), e_src.lineage)
+    fkeys.insert(e_other.key.clone(), e_other.lineage)
+    let f_ix = NameIndex { pkgs: pkgs.clone(), frozen: freeze_names(fkeys, Map.new(), Set.new()) }
+    let empty_ix = NameIndex { pkgs: pkgs.clone() }
+    let ns_set = Set.new<str>()
+    let _ = ns_set.insert(ns.clone())
+    let no_rem: Set<Lineage> = Set.new()
+    let fl = FrozenCheckoutLookup {
+        names: empty_ix, index: frozen_ck, namespaces: ns_set, removed: no_rem,
+    }
+
+    // Non-kin winning same-package owner (`src/b.blood`) is final for `compiler/caller.blood`:
+    // neither `NameIndex` nor `FrozenCheckoutLookup` falls through to `compiler/a.blood`.
+    let got_ix_comp = NameLookup.lookup_priv_pkg(f_ix, "compiler/caller.blood", root_pkg, ns, short, comp)
+    let got_fl_comp = NameLookup.lookup_priv_pkg(fl, "compiler/caller.blood", root_pkg, ns, short, comp)
+    assert got_fl_comp is .Missing
+    assert got_ix_comp == got_fl_comp
+
+    // Kin caller (`src/caller.blood`) resolves the winning `src/b.blood` identically, skipping `other/c.blood`.
+    let got_ix_src = NameLookup.lookup_priv_pkg(f_ix, "src/caller.blood", root_pkg, ns, short, comp)
+    let got_fl_src = NameLookup.lookup_priv_pkg(fl, "src/caller.blood", root_pkg, ns, short, comp)
+    assert got_ix_src == .Hit { lineage: e_src.lineage }
+    assert got_fl_src == .Hit { lineage: e_src.lineage }
+
+    // Own-file lookup on `NameIndex` still hits `frozen.keys` directly.
+    assert NameLookup.lookup_priv_pkg(f_ix, "compiler/a.blood", root_pkg, ns, short, comp) == .Hit { lineage: e_comp.lineage }
+
+    // Overlay `ix.privs` denial is final and never falls through to `frozen.privs` or `index.privs`.
+    let ov_ix = NameIndex { pkgs: pkgs.clone(), frozen: f_ix.frozen.clone() }
+    ix_priv_add_pkg_vis(mut ov_ix, root_pkg, "src/b.blood", ns, short, e_src.lineage, comp, true)
+    assert NameLookup.lookup_priv_pkg(ov_ix, "compiler/caller.blood", root_pkg, ns, short, comp) is .Missing
+    assert lookup_priv_over(ov_ix, frozen_ck, ns_set, "compiler/caller.blood", root_pkg, ns, short, comp, false) is .Missing
+    assert NameLookup.lookup_priv_pkg(ov_ix, "src/caller.blood", root_pkg, ns, short, comp) is .Missing
+    assert lookup_priv_over(ov_ix, frozen_ck, ns_set, "src/caller.blood", root_pkg, ns, short, comp, false) is .Missing
+    assert lookup_priv_over(ov_ix, frozen_ck, ns_set, "src/caller.blood", root_pkg, ns, short, comp, true) == .Hit { lineage: e_src.lineage }
+
+    // A higher-row `file_only` entry in `FrozenCheckoutIndex` is final (matches streaming last-write-wins).
+    let app_pkg_meta = sv3_pkg("app", .User)
+    let app_pkgs: Vec<blood.PkgMeta> = [app_pkg_meta.clone()]
+    let user = Option<blood.PackageTrust>.Some(.User)
+    let fo_lo = ckix_priv(10u64, "app/a.blood", "dup", "hid", false)
+    let fo_hi = ckix_priv(20u64, "app/b.blood", "dup", "hid", true)
+    let fo_use = make_pub_entry(30u64, "app/use.blood", "dup", "go", 0u64)
+    let .Some(fo_ix) = checkout_index_build([fo_lo.clone(), fo_hi.clone(), fo_use.clone()]) else { assert false; return }
+    let fo_frozen = checkout_index_freeze(fo_ix)
+    let dup_ns = Set.new<str>()
+    let _ = dup_ns.insert("dup")
+    let app_empty = NameIndex { pkgs: app_pkgs.clone() }
+    assert lookup_priv_over(app_empty, fo_frozen, dup_ns, "app/use.blood", app_pkg_meta.id, "dup", "hid", user, false) is .Missing
+    assert lookup_priv_over(app_empty, fo_frozen, dup_ns, "app/b.blood", app_pkg_meta.id, "dup", "hid", user, false) == .Hit { lineage: fo_hi.lineage }
+    assert lookup_priv_over(app_empty, fo_frozen, dup_ns, "app/use.blood", app_pkg_meta.id, "dup", "hid", user, true) == .Hit { lineage: fo_hi.lineage }
+
+    let fo_delta = IngestDelta {
+        pkgs: app_pkgs,
+        ops: [.Upsert { unit: sv3_unit("app/use.blood", "namespace dup;\npub fn go() -> u64 { hid() }\n") }],
+    }
+    let fo_run = assert_checkout_parity([fo_lo, fo_hi, fo_use], fo_delta, Set.new<str>(), .WhenClean)?
+    assert fo_run.opened && fo_run.included && fo_run.bytes is .None
+}
+
+test "checkout_index: EMPTY_CHECKOUT_INDEX_DIGEST matches checkout_index_digest on empty" {
+    let empty_ix = CheckoutIndex {}
+    assert EMPTY_CHECKOUT_INDEX_DIGEST == checkout_index_digest(empty_ix)
+    let frozen_empty = checkout_index_freeze(empty_ix)
+    assert frozen_empty.digest_hash == EMPTY_CHECKOUT_INDEX_DIGEST
+    assert frozen_checkout_index_valid(frozen_empty)
+}
+
+priv fn ckix_direct_pack(f: FrozenCheckoutIndex) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(f.count, mut out.items)
+    bind.Pack.pack(f.digest_hash, mut out.items)
+    bind.Pack.pack(f.public, mut out.items)
+    bind.Pack.pack(f.privs, mut out.items)
+    bind.Pack.pack(f.dots, mut out.items)
+    bind.Pack.pack(f.by_lineage, mut out.items)
+    bind.Pack.pack(f.by_file, mut out.items)
+    out
+}
+
+priv fn ckix_collect_segments(f: FrozenCheckoutIndex) -> (u64, Vec<u8>) {
+    let hdr: Vec<u8> = [0xAAu8, 0xBBu8]
+    let out: Vec<u8> = []
+    let idx = 0u64
+    while f.owned_pack_segment(idx, mut hdr) is .Some(slab) {
+        out.push_bytes(hdr.view_of())
+        out.push_bytes(slab)
+        idx += 1u64
+    }
+    assert hdr.len() == 0u64
+    (idx, move out)
+}
+
+test "FrozenCheckoutIndex.owned_pack_segment matches direct bind.Pack and returns None when backed" {
+    let empty = checkout_index_freeze(CheckoutIndex {})
+    let (en, ebytes) = ckix_collect_segments(empty)
+    assert en == 10u64
+    assert ebytes == ckix_direct_pack(empty)
+    assert ebytes == blood.codec.pack(empty)
+
+    let entries: Vec<CheckoutEntry> = [
+        ckix_entry(0u64, "src/a.blood", "app", "pub_fn", false),
+        ckix_entry(1u64, "src/a.blood", "app", "priv_fn", true),
+        ckix_entry(2u64, "src/b.blood", "app.sub", "Box.mk", false),
+        ckix_entry(3u64, "src/c.blood", "", "root_item", false),
+    ]
+    let .Some(ix) = checkout_index_build(move entries) else { assert false; return }
+    let frozen = checkout_index_freeze(ix)
+    let (n, seg_bytes) = ckix_collect_segments(frozen)
+    let want = ckix_direct_pack(frozen)
+    assert n == 10u64
+    assert seg_bytes == want
+    assert blood.codec.pack(frozen) == want
+
+    // Externally backed index reports None at idx == 0 and clears header.
+    let .Some(parsed) = frozen_checkout_index_parse(want.view_of(), 0u64, want.len() + 64u64) else { assert false; return }
+    let backing = std.MmapTableBacking.Mem { bytes: std.bytes.Bytes.from_vec(want.clone()) }
+    let .Some(backed) = frozen_checkout_index_from_backing(move parsed, move backing) else { assert false; return }
+    let hdr: Vec<u8> = [1u8, 2u8, 3u8]
+    assert backed.owned_pack_segment(0u64, mut hdr) is .None
+    assert hdr.len() == 0u64
+    assert blood.codec.pack(backed) == want
+
+    // Exhaustive destructures: adding a field or table to either struct fails to compile until
+    // `frozen_checkout_owned_slab` and `frozen_checkout_pack_seg_header` are updated.
+    let FrozenCheckoutIndex { count: _, digest_hash: _, public, privs: _, dots: _, by_lineage: _, by_file: _, storage: _, auth: _ } = move empty
+    let FrozenLookup { slots: _, rows: _ } = move public
+}

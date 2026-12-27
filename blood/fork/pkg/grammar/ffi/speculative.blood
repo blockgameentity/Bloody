@@ -1,0 +1,390 @@
+/// Fused k-token speculative stepping and draft verification helpers.
+namespace grammar;
+
+@inline
+priv fn spec_fill_row(v: VocabIndex, g: CompiledGrammar, is_det: bool, mut m: Matcher, spec_st: MachineState, mut row: [u32]) -> i32 {
+    if is_det {
+        fill_bitmask_single_with_overrides(v, g, mut m, spec_st, mut row)
+    } else {
+        fill_matcher_bitmask_once(v, g, mut m, mut row)
+    }
+}
+
+priv fn speculative_restore(g: CompiledGrammar, mut m: Matcher, saved_cur: MachineState, saved_set: [MachineState], fmark: u64) {
+    restore_matcher_snapshot(g, mut m, saved_cur, saved_set, fmark);
+    m.spec_depth -= 1u32;
+    bump_state_gen(mut m);
+}
+
+priv fn speculative_step_once(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    accepted_token: i32,
+    draft_tokens: [i32],
+    mut out_bitmasks: [u32],
+    mut out_validated_drafts: [i32],
+) -> i32 {
+    let k: u64 = draft_tokens.len;
+    if k > (HIST_CAP - 2u64) {
+        return ERR_ARGS
+    };
+    let mw: u64 = v.mask_words.to_u64();
+    if out_bitmasks.len < (k + 1u64) * mw || out_validated_drafts.len < k {
+        return ERR_ARGS
+    };
+
+    if accepted_token < -1i32 {
+        return ERR_REJECTED
+    };
+    let total_w: u64 = (k + 1u64) * mw;
+    if accepted_token == -1i32 && m.cur.terminated {
+        for i in 0..k { out_validated_drafts[i] = -1i32; };
+        splat_done_rows(v, mut out_bitmasks, 0u64, total_w);
+        return 0i32
+    };
+
+    // Snapshot matcher state and stage every row into reusable scratch so `ERR_LIMIT` or
+    // `ERR_REJECTED` leaves caller buffers and committed rollback history completely untouched.
+    let saved_cur: MachineState = m.cur;
+    let saved_set: Vec<MachineState> = [];
+    if g.has_forks {
+        saved_set = Vec.with_capacity<MachineState>(m.cur_set.len());
+        for i in 0..m.cur_set.len() { saved_set.push(m.cur_set[i]); };
+    };
+    let fmark: u64 = m.arena.frames.len();
+    m.spec_depth += 1u32;
+
+    if accepted_token >= 0i32 {
+        let ok_acc: i32 = matcher_accept_token_no_hist(v, g, mut m, accepted_token);
+        if ok_acc != 1i32 {
+            speculative_restore(g, mut m, saved_cur, saved_set.view_of(), fmark);
+            return if ok_acc == ERR_LIMIT { ERR_LIMIT } else { ERR_REJECTED }
+        };
+    };
+
+    let stage_masks: Vec<u32> = m.speculative_mask_scratch;
+    m.speculative_mask_scratch = [];
+    ensure_u32_scratch(mut stage_masks, total_w);
+    let stage_val: Vec<i32> = Vec.with_capacity<i32>(k);
+    for _ in 0..k { stage_val.push(-1i32); };
+
+    let num_valid: u64 = 0u64;
+    let err_rc: i32 = 0i32;
+
+    if m.cur.terminated {
+        splat_done_rows(v, mut stage_masks.items.slice_mut(0u64, total_w), 0u64, total_w);
+    } else {
+        let is_det: bool = !g.has_forks;
+        let spec_st: MachineState = m.cur;
+        err_rc = spec_fill_row(v, g, is_det, mut m, spec_st, mut stage_masks.items.slice_mut(0u64, mw));
+        if err_rc == 0i32 {
+            let d: u64 = 0u64;
+            while d < k {
+                let dtok: i32 = draft_tokens[d];
+                let step_ok: bool = false;
+                if dtok >= 0i32 && dtok.to_u32() < v.n_tokens {
+                    let du: u32 = dtok.to_u32();
+                    let row_base: u64 = d * mw;
+                    let allowed: bool = ((stage_masks[row_base + (du >> 5u32).to_u64()] >> (du & 31u32)) & 1u32) != 0u32;
+                    if allowed {
+                        let accepted: bool = if is_det {
+                            let ar: VmArena = m.arena;
+                            m.arena = empty_vm_arena();
+                            ar.limit_hit = false;
+                            let next_opt: Option<MachineState> = accept_token_state_det(v, g, m, mut ar, spec_st, dtok);
+                            let hit: bool = ar.limit_hit;
+                            m.arena = move ar;
+                            if hit { err_rc = ERR_LIMIT; break };
+                            if next_opt is .Some(ns) { spec_st = ns; true } else { false }
+                        } else {
+                            let ar_rc: i32 = matcher_accept_token_no_hist(v, g, mut m, dtok);
+                            if ar_rc == ERR_LIMIT { err_rc = ERR_LIMIT; break };
+                            ar_rc == 1i32
+                        };
+                        if accepted {
+                            stage_val[d] = dtok;
+                            num_valid += 1u64;
+                            step_ok = true;
+                            let next_base: u64 = (d + 1u64) * mw;
+                            let term: bool = if is_det { spec_st.terminated } else { m.cur.terminated };
+                            if !term {
+                                let rcn: i32 = spec_fill_row(v, g, is_det, mut m, spec_st, mut stage_masks.items.slice_mut(next_base, next_base + mw));
+                                if rcn != 0i32 { err_rc = rcn; break };
+                            } else {
+                                splat_done_rows(v, mut stage_masks.items.slice_mut(0u64, total_w), next_base, total_w);
+                                break
+                            };
+                        };
+                    };
+                };
+                if !step_ok {
+                    let rem_base: u64 = (d + 1u64) * mw;
+                    splat_done_rows(v, mut stage_masks.items.slice_mut(0u64, total_w), rem_base, total_w);
+                    break
+                };
+                d += 1u64;
+            };
+        };
+    };
+
+    speculative_restore(g, mut m, saved_cur, saved_set.view_of(), fmark);
+
+    if err_rc != 0i32 {
+        m.speculative_mask_scratch = move stage_masks;
+        return err_rc
+    };
+    if accepted_token >= 0i32 {
+        let c_rc: i32 = matcher_accept_token_ex(v, g, mut m, accepted_token, true);
+        if c_rc != 1i32 {
+            m.speculative_mask_scratch = move stage_masks;
+            return if c_rc == ERR_LIMIT { ERR_LIMIT } else { ERR_REJECTED }
+        };
+    };
+    copy_words_fast(stage_masks.view_of()[0..total_w], mut out_bitmasks, total_w);
+    for i in 0..k { out_validated_drafts[i] = stage_val[i]; };
+    m.speculative_mask_scratch = move stage_masks;
+    num_valid.to_i32()
+}
+
+priv fn speculative_step_impl(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    mut m: Matcher,
+    accepted_token: i32,
+    draft_tokens: [i32],
+    mut out_bitmasks: [u32],
+    mut out_validated_drafts: [i32],
+) -> i32 {
+    let rc: i32 = speculative_step_once(v, g, mut m, accepted_token, draft_tokens, mut out_bitmasks, mut out_validated_drafts);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut m) {
+        return speculative_step_once(v, g, mut m, accepted_token, draft_tokens, mut out_bitmasks, mut out_validated_drafts)
+    };
+    rc
+}
+
+@inline priv fn speculative_step_inner(mut st: MatcherInner, accepted_token: i32, draft_tokens: [i32], mut out_bitmasks: [u32], mut out_validated_drafts: [i32]) -> i32 {
+    let k: u64 = draft_tokens.len;
+    let mw: u64 = st.mask_words.to_u64();
+    if k > (HIST_CAP - 2u64) || out_bitmasks.len < (k + 1u64) * mw || out_validated_drafts.len < k {
+        return ERR_ARGS
+    };
+    matcher_speculative_shared(st.vocab, st.grammar, mut st.matcher, accepted_token, draft_tokens, mut out_bitmasks, mut out_validated_drafts)
+}
+
+priv fn impl_matcher_speculative_step(
+    matcher_h: u64,
+    accepted_token: i32,
+    draft_tokens: [i32],
+    mut out_bitmasks: [u32],
+    mut out_validated_drafts: [i32],
+) -> i32 {
+    let _m_lease_tok: std.hot.BoxTicket<MatcherEntry> = match claim_matcher(matcher_h) { .Some(__t) => move __t, .None => { return ERR_HANDLE } };
+    let (m_lease, me) = std.hot.box_open<MatcherEntry>(move _m_lease_tok);
+    let rc: i32 = if me.inner.len() == 0u64 { ERR_HANDLE } else { speculative_step_inner(mut me.inner[0], accepted_token, draft_tokens, mut out_bitmasks, mut out_validated_drafts) };
+    std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+    rc
+}
+
+/// Fused speculative draft verification: accepts the longest valid prefix of `draft_tokens`
+/// under a single matcher lock and single `Shared<VocabIndex>` borrow, optionally fills
+/// `out_bitmask` (when `out_bitmask.len() > 0`) at the stop/rejection state, and publishes the
+/// accepted steps into the 256-entry rollback ring only after the entire operation succeeds.
+/// On `ERR_LIMIT`, matcher state, the rollback ring, `out_bitmask`, and `out_accepted_count` are
+/// all left untouched.
+priv fn verify_draft_once(
+    mut me: MatcherInner,
+    draft_tokens: [i32],
+    mut out_bitmask: [u32],
+    mut out_accepted_count: [i32],
+) -> i32 {
+    let want_fill: bool = out_bitmask.len() > 0u64;
+    let k_len: u64 = draft_tokens.len();
+
+    let sv_d: std.sync.Shared<VocabIndex> = std.sync.Shared.share<VocabIndex>(me.vocab);
+    let sg_d: std.sync.Shared<CompiledGrammar> = std.sync.Shared.share<CompiledGrammar>(me.grammar);
+    let (rc, acc): (i32, u64) = std.sync.Shared.with<VocabIndex, (i32, u64)>(sv_d, { v: VocabIndex =>
+    std.sync.Shared.with<CompiledGrammar, (i32, u64)>(sg_d, { g: CompiledGrammar =>
+
+    let has_forks: bool = g.has_forks;
+    let saved_cur: MachineState = me.matcher.cur;
+    let fmark: u64 = me.matcher.arena.frames.len();
+    if has_forks {
+        me.saved_set_scratch.clear();
+        for si in 0..me.matcher.cur_set.len() { me.saved_set_scratch.push(me.matcher.cur_set[si]); };
+        me.draft_set_scratch.clear();
+        if me.draft_set_off.len() != HIST_CAP {
+            me.draft_set_off = Vec.filled<u32>(HIST_CAP, 0u32);
+            me.draft_set_cnt = Vec.filled<u32>(HIST_CAP, 0u32);
+            me.draft_set_trig = Vec.filled<u16>(HIST_CAP, 0u16);
+            me.draft_set_term = Vec.filled<u8>(HIST_CAP, 0u8);
+        };
+    } else if me.draft_det_scratch.len() != HIST_CAP {
+        me.draft_det_scratch = Vec.with_capacity<MachineState>(HIST_CAP);
+        for _ in 0..HIST_CAP { me.draft_det_scratch.push(saved_cur); };
+    };
+
+    let acc: u64 = 0u64;
+    let rc: i32 = 0i32;
+    let draft_set_compact_at: u64 = COMPACT_WATERMARK_MIN;
+    let j: u64 = 0u64;
+    while j < k_len {
+        let slot: u64 = acc & (HIST_CAP - 1u64);
+        let pre_cur: MachineState = me.matcher.cur;
+        let pre_off: u32 = 0u32;
+        let pre_cnt: u32 = 0u32;
+        if has_forks {
+            if me.draft_set_scratch.len() > draft_set_compact_at {
+                let keep: u64 = if acc < HIST_CAP { acc } else { HIST_CAP };
+                let old_ds: Vec<MachineState> = std.mem.take(mut me.draft_set_scratch);
+                let start_k: u64 = acc - keep;
+                for kk in 0..keep {
+                    let ks: u64 = (start_k + kk) & (HIST_CAP - 1u64);
+                    let oo: u64 = me.draft_set_off[ks].to_u64();
+                    let oc: u64 = me.draft_set_cnt[ks].to_u64();
+                    let no: u32 = me.draft_set_scratch.len().to_u32();
+                    for jj in 0..oc { me.draft_set_scratch.push(old_ds[oo + jj]); };
+                    me.draft_set_off[ks] = no;
+                };
+                draft_set_compact_at = next_compact_watermark(me.draft_set_scratch.len());
+            };
+            pre_off = me.draft_set_scratch.len().to_u32();
+            pre_cnt = me.matcher.cur_set.len().to_u32();
+            for si in 0..me.matcher.cur_set.len() { me.draft_set_scratch.push(me.matcher.cur_set[si]); };
+        };
+        let acc_rc: i32 = matcher_accept_token_no_hist(v, g, mut me.matcher, draft_tokens[j]);
+        if acc_rc == 1i32 {
+            if !has_forks {
+                me.draft_det_scratch[slot] = pre_cur;
+            } else {
+                me.draft_set_off[slot] = pre_off;
+                me.draft_set_cnt[slot] = pre_cnt;
+                me.draft_set_trig[slot] = pre_cur.trig;
+                me.draft_set_term[slot] = if pre_cur.terminated { 1u8 } else { 0u8 };
+            };
+            acc += 1u64;
+        } else if acc_rc == 0i32 {
+            if has_forks {
+                while me.draft_set_scratch.len() > pre_off.to_u64() {
+                    let _ = me.draft_set_scratch.items.pop();
+                };
+            };
+            break
+        } else {
+            rc = acc_rc;
+            break
+        };
+        j += 1u64;
+    };
+
+    if rc == 0i32 && want_fill {
+        rc = fill_matcher_with_cache(v, g, me.cache, mut me.matcher, mut me.cache_key_scratch, mut me.last_l2_hash, mut me.last_l2_valid, mut out_bitmask);
+    };
+
+    if rc == 0i32 {
+        if acc > 0u64 {
+            let keep: u64 = if acc < HIST_CAP { acc } else { HIST_CAP };
+            let start_k: u64 = acc - keep;
+            if !has_forks {
+                ensure_ring_hist_det(mut me.matcher);
+                for kk in 0..keep {
+                    let src_s: u64 = (start_k + kk) & (HIST_CAP - 1u64);
+                    let dst_s: u64 = me.matcher.hist_head.to_u64();
+                    me.matcher.ring_hist[dst_s] = me.draft_det_scratch[src_s];
+                    hist_advance(mut me.matcher, dst_s);
+                };
+            } else {
+                ensure_ring_hist_multi(mut me.matcher);
+                for kk in 0..keep {
+                    let src_s: u64 = (start_k + kk) & (HIST_CAP - 1u64);
+                    let dst_s: u64 = me.matcher.hist_head.to_u64();
+                    let so: u64 = me.draft_set_off[src_s].to_u64();
+                    let sc: u64 = me.draft_set_cnt[src_s].to_u64();
+                    let off: u32 = me.matcher.ring_set_items.len().to_u32();
+                    for jj in 0..sc { me.matcher.ring_set_items.push(me.draft_set_scratch[so + jj]); };
+                    me.matcher.ring_set_off[dst_s] = off;
+                    me.matcher.ring_set_cnt[dst_s] = sc.to_u32();
+                    me.matcher.ring_set_trig[dst_s] = me.draft_set_trig[src_s];
+                    me.matcher.ring_set_term[dst_s] = me.draft_set_term[src_s];
+                    hist_advance(mut me.matcher, dst_s);
+                };
+                compact_ring_set_if_needed(mut me.matcher);
+            };
+            compact_frames_if_needed(mut me.matcher);
+        };
+    } else if acc > 0u64 {
+        abort_deferred_accept(g, mut me.matcher, saved_cur, me.saved_set_scratch.view_of(), fmark);
+    } else {
+        me.matcher.arena.limit_hit = false;
+    };
+        (rc, acc)
+    })
+    });
+    std.sync.Shared.release<CompiledGrammar>(move sg_d);
+    std.sync.Shared.release<VocabIndex>(move sv_d);
+    if rc == 0i32 {
+        out_accepted_count[0] = acc.to_i32();
+    };
+    rc
+}
+
+priv fn verify_draft_inner(
+    mut me: MatcherInner,
+    draft_tokens: [i32],
+    mut out_bitmask: [u32],
+    mut out_accepted_count: [i32],
+) -> i32 {
+    let mw: u64 = me.mask_words.to_u64();
+    let want_fill: bool = out_bitmask.len() > 0u64;
+    if want_fill && (mw == 0u64 || out_bitmask.len() < mw) {
+        return ERR_ARGS
+    };
+    if draft_tokens.len() == 0u64 {
+        if !want_fill {
+            out_accepted_count[0] = 0i32;
+            return 0i32
+        };
+        let rc0: i32 = fill_matcher_shared(me.vocab, me.grammar, me.cache, mut me.matcher, mut me.cache_key_scratch, mut me.last_l2_hash, mut me.last_l2_valid, mut out_bitmask);
+        if rc0 == 0i32 { out_accepted_count[0] = 0i32; };
+        return rc0
+    };
+    let rc: i32 = verify_draft_once(mut me, draft_tokens, mut out_bitmask, mut out_accepted_count);
+    if rc == ERR_LIMIT && reclaim_deferred_frames(mut me.matcher) {
+        return verify_draft_once(mut me, draft_tokens, mut out_bitmask, mut out_accepted_count)
+    };
+    rc
+}
+
+priv fn impl_matcher_verify_draft(
+    matcher_h: u64,
+    draft_tokens: [i32],
+    mut out_bitmask: [u32],
+    mut out_accepted_count: [i32],
+) -> i32 {
+    if out_accepted_count.len() < 1u64 || draft_tokens.len() > 0x7fff_ffffu64 {
+        return ERR_ARGS
+    };
+    let _m_lease_tok: std.hot.BoxTicket<MatcherEntry> = match claim_matcher(matcher_h) { .Some(__t) => move __t, .None => { return ERR_HANDLE } };
+    let (m_lease, me) = std.hot.box_open<MatcherEntry>(move _m_lease_tok);
+    let rc: i32 = if me.inner.len() == 0u64 { ERR_HANDLE } else { verify_draft_inner(mut me.inner[0], draft_tokens, mut out_bitmask, mut out_accepted_count) };
+    std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+    rc
+}
+
+@inline priv fn step_inner(mut st: MatcherInner, accepted_token: i32, stop_on_reject: bool, mut out_bitmask: [u32]) -> (i32, bool) { step_matcher_shared(st.vocab, st.grammar, st.cache, mut st.matcher, mut st.saved_set_scratch, mut st.cache_key_scratch, mut st.last_l2_hash, mut st.last_l2_valid, accepted_token, stop_on_reject, mut out_bitmask) }
+@inline priv fn batch_tokenless_inner(mut st: MatcherInner, mut has_prev: bool, mut prev_pk: MatcherPeek, mut out: [u32]) -> (i32, bool) { batch_tokenless_row_shared(st.vocab, st.grammar, st.cache, mut st.matcher, mut st.cache_key_scratch, mut st.last_l2_hash, mut st.last_l2_valid, mut has_prev, mut prev_pk, mut out) }
+@inline priv fn batch_step_inner(mut st: MatcherInner, tok: i32, stop_mode: u8, mut has_prev: bool, mut prev_pk: MatcherPeek, mut out: [u32]) -> (i32, bool, bool) { batch_step_row_shared(st.vocab, st.grammar, st.cache, mut st.matcher, mut st.saved_set_scratch, mut st.cache_key_scratch, mut st.last_l2_hash, mut st.last_l2_valid, tok, stop_mode, mut has_prev, mut prev_pk, mut out) }
+
+priv fn impl_matcher_step(matcher_h: u64, accepted_token: i32, mut out_bitmask: [u32]) -> i32 {
+    let _m_lease_tok: std.hot.BoxTicket<MatcherEntry> = match claim_matcher(matcher_h) { .Some(__t) => move __t, .None => { return ERR_HANDLE } };
+    let (m_lease, me) = std.hot.box_open<MatcherEntry>(move _m_lease_tok);
+    if me.inner.len() == 0u64 { std.hot.box_restore<MatcherEntry>(move m_lease, move me); return ERR_HANDLE };
+    let mw: u64 = me.inner[0].mask_words.to_u64();
+    if out_bitmask.len < mw {
+        std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+        return ERR_ARGS
+    };
+    let (rc, _): (i32, bool) = step_inner(mut me.inner[0], accepted_token, true, mut out_bitmask);
+    std.hot.box_restore<MatcherEntry>(move m_lease, move me);
+    rc
+}

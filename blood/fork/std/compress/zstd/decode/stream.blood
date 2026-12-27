@@ -1,0 +1,810 @@
+/// Resumable streaming RFC 8878 Zstandard `Decoder`.
+namespace std.compress.zstd
+
+/// The decoder's resumable position in the RFC 8878 wire stream.
+@derive(Copy)
+priv enum DecodePhase { Magic, SkipSize, SkipBody, FrameHeader, BlockHeader, BlockData, Checksum }
+
+/// Streaming RFC 8878 decoder: accepts arbitrary chunk splits (including 1-byte and empty chunks),
+/// never pre-allocates from an untrusted window or content size, bounds live window memory by
+/// `<= 2 * min(declared_window, max_window) + 128 KiB`, and bounds output by
+/// `DecodeOptions.max_out` while bounding back-references by `min(window, DecodeOptions.max_window)`.
+/// `push_bounded` stages one decoded block in the window and emits it in budget-sized pieces, so a
+/// bounded step resumes at an exact byte of that block without re-decoding or losing history.
+pub struct Decoder {
+    priv opts: DecodeOptions
+    priv phase: DecodePhase
+    priv hdr: [u8; 16]
+    priv have: u64
+    priv need: u64
+    priv body: buf<u8>
+    priv win: buf<u8>
+    priv base: u64
+    priv hist: u64
+    priv frame: FrameState
+    priv xh: std.hash.Xxh64
+    priv has_ck: bool
+    priv has_size: bool
+    priv content_size: u64
+    priv frame_out_start: u64
+    priv eff_window: u64
+    priv block_limit: u64
+    priv last_block: bool
+    priv block_kind: u64
+    priv block_size: u64
+    priv emit_from: u64
+    priv emit_to: u64
+    priv skip_rem: u64
+    priv total: u64
+    priv frames: u64
+    priv seen_any: bool
+    priv win_slides: u64
+    priv dict: Dict
+    priv has_dict: bool
+    priv dict_prefix_len: u64 = 0u64
+}
+
+priv const DICT_PREFIX_MAX: u64 = 65_536u64
+
+/// Stages a persistent copy of `d`'s dictionary content (up to 64 KiB) at `d.win[0..clen]` so
+/// reused non-linear frames can reference dictionary history directly via the contiguous sequence
+/// fast paths without per-sequence boundary checks or copying across `Decoder.reset`.
+/// Returns `clen` when staged, `0` (leaving `dict_prefix_len` unchanged) if the window is not
+/// idle, or `0` (clearing `dict_prefix_len`) when absent or oversized.
+@overflow(wrap)
+priv fn decoder_ensure_dict_prefix(mut d: Decoder, first_room: u64) -> u64 {
+    if d.emit_from != d.emit_to || d.base != 0u64 || d.hist != 0u64 { return 0u64 }
+    if !d.has_dict {
+        d.dict_prefix_len = 0u64
+        return 0u64
+    }
+    let raw: [u8] = d.dict.raw.view_of()
+    if d.dict.content_off > raw.len() {
+        d.dict_prefix_len = 0u64
+        return 0u64
+    }
+    let content: [u8] = raw[d.dict.content_off..raw.len()]
+    let clen: u64 = content.len()
+    if clen == 0u64 || clen > DICT_PREFIX_MAX {
+        d.dict_prefix_len = 0u64
+        return 0u64
+    }
+    let capped_room: u64 = min_u64(first_room, BLOCK_MAX)
+    if d.dict_prefix_len == clen && d.win.len() >= clen {
+        return clen
+    }
+    let init_want: u64 = clen + capped_room
+    let target: u64 = grow_target(init_want, init_want)
+    if d.win.len() < target { zstd_grow_u8(mut d.win, 0u64, target) }
+    if d.win.len() >= clen {
+        let dst: [u8] = d.win.slice_u8_mut(0u64, clen)
+        if dst.len() >= clen {
+            copy_slice_bytes(mut dst, 0u64, content, 0u64, clen)
+            d.dict_prefix_len = clen
+            return clen
+        }
+    }
+    d.dict_prefix_len = 0u64
+    0u64
+}
+
+@inline
+priv fn decoder_set_phase(mut d: Decoder, phase: DecodePhase, need: u64) {
+    d.phase = phase
+    d.have = 0u64
+    d.need = need
+}
+
+/// Buffers up to `need` header bytes from `chunk`, returning the advanced cursor.
+priv fn decoder_take_hdr(mut d: Decoder, chunk: [u8], at: u64, need: u64) -> u64 {
+    let n: u64 = min_u64(need - d.have, chunk.len - at)
+    for i in 0..n { d.hdr[d.have + i] = chunk[at + i] }
+    d.have = d.have + n
+    at + n
+}
+
+/// Buffers the remaining `d.need` block payload bytes in `d.body`, returning the advanced cursor.
+priv fn decoder_take_body(mut d: Decoder, chunk: [u8], at: u64) -> u64 {
+    let n: u64 = min_u64(d.need - d.have, chunk.len - at)
+    if n > 0u64 {
+        if d.body.len() < d.need { zstd_grow_u8(mut d.body, 0, d.need) }
+        d.body.copy_from_slice(d.have, chunk, at, n)
+        d.have = d.have + n
+    }
+    at + n
+}
+
+/// Remaining aggregate output budget (never a sentinel: `opts.max_out` is a hard bound).
+@inline
+priv fn decoder_remaining_out(d: Decoder) -> u64 { d.opts.max_out - d.total }
+
+@inline
+@overflow(wrap)
+priv fn decoder_slide_linear(mut win: buf<u8>, mut base: u64, hist: u64, mut win_slides: u64) {
+    if hist > 0u64 { win.copy_within(0u64, base, hist) }
+    base = 0u64
+    win_slides = win_slides + 1u64
+}
+
+/// Decodes `payload` directly into the bounded window and stages its output for `decoder_emit`,
+/// sliding the window only when needed so live memory stays bounded and linear compaction stays
+/// amortized. A block that produces nothing advances immediately; any other waits for its staged
+/// bytes to leave, then `decoder_end_block` moves on.
+@overflow(wrap)
+priv fn decoder_complete_block_slice(mut d: Decoder, payload: [u8]) fails { Error } {
+    // Zero-copy O(1) circular ring buffer (`d.base` = write cursor, `d.hist` = wrap_end):
+    // `win_cap = eff_window + 2 * block_limit` guarantees `wrap_end > eff_window + block_limit`
+    // whenever `d.base` wraps back to 0, so the unread tail `[wrap_end - (eff_window - pos) .. wrap_end)`
+    // is strictly disjoint from `[0 .. pos + block_limit + 64)` with zero `memmove` copies.
+    // Since `block_limit = min(declared_window, 128 KiB)`, normal frames use this path.
+    // When `max_window < declared_window` makes `eff_window < block_limit`, a 2x ring would cost
+    // `eff_window + 2 * block_limit`; keep one window plus one block and use linear compaction
+    // (copy the retained tail to 0, never wrapping back-references into an overlapping tail).
+    let linear: bool = d.eff_window < d.block_limit
+    let pref: u64 = if !linear && d.has_dict && d.dict_prefix_len > 0u64 && d.hist == 0u64 && d.base >= d.dict_prefix_len {
+        d.dict_prefix_len
+    } else {
+        0u64
+    }
+    if pref == 0u64 { d.dict_prefix_len = 0u64 }
+    let base_win_cap: u64 = if linear {
+        if d.eff_window > std.u64.MAX - d.block_limit { std.u64.MAX } else { d.eff_window + d.block_limit }
+    } else if d.eff_window == 0u64 {
+        d.block_limit
+    } else if d.eff_window > std.u64.MAX - 2u64 * d.block_limit {
+        std.u64.MAX
+    } else {
+        d.eff_window + 2u64 * d.block_limit
+    }
+    let win_cap: u64 = if pref > 0u64 {
+        if base_win_cap > std.u64.MAX - pref { std.u64.MAX } else { base_win_cap + pref }
+    } else {
+        base_win_cap
+    }
+    let rem_out: u64 = if d.total <= d.opts.max_out { d.opts.max_out - d.total } else { 0u64 }
+    let max_room: u64 = min_u64(d.block_limit, rem_out)
+    let room: u64 = if d.has_size {
+        let frame_rem: u64 = d.content_size - (d.total - d.frame_out_start)
+        min_u64(max_room, frame_rem)
+    } else {
+        max_room
+    }
+    let max_more: u64 = if d.has_size {
+        min_u64(rem_out, d.content_size - (d.total - d.frame_out_start))
+    } else {
+        rem_out
+    }
+    let linear_comp_defer: bool = false
+    let linear_avail: u64 = 0u64
+    if linear {
+        if d.base > 0u64 {
+            let used: u64 = d.base + d.hist
+            if d.block_kind != 2u64 {
+                let need: u64 = min_u64(room, d.block_size)
+                if used > win_cap || need > win_cap - used {
+                    decoder_slide_linear(mut d.win, mut d.base, d.hist, mut d.win_slides)
+                }
+            } else if used > win_cap {
+                decoder_slide_linear(mut d.win, mut d.base, d.hist, mut d.win_slides)
+            } else {
+                let avail: u64 = win_cap - used
+                if room > avail {
+                    linear_comp_defer = true
+                    linear_avail = avail
+                }
+            }
+        }
+    } else if d.base > 0u64 && d.block_limit <= win_cap && d.base > win_cap - d.block_limit {
+        d.hist = d.base
+        d.base = 0u64
+        d.dict_prefix_len = 0u64
+        pref = 0u64
+        d.win_slides = d.win_slides + 1u64
+    }
+    let start: u64 = if linear { d.base + d.hist } else { d.base }
+    let limit: u64 = start + room
+    let stream_reach: u64 = if start > std.u64.MAX - max_more { std.u64.MAX } else { start + max_more }
+    let alloc_cap: u64 = if linear {
+        min_u64(win_cap, stream_reach)
+    } else {
+        max_u64(d.hist, min_u64(win_cap, stream_reach))
+    }
+    if linear && d.base == 0u64 && d.hist == 0u64 {
+        // Reserve the exact capped-window capacity once at frame start (bounded by how far this
+        // stream can reach). Growing via BufGrowU8 would geometrically double past the ceiling
+        // (40,128 -> 80,256 -> 160,512) on successive 40k/42k/100k raw blocks. Reuse a larger
+        // window instead of shrinking and reallocating on every block (for example when
+        // `eff_window == 0` resets `base` and `hist` after each block while `max_more` drops),
+        // releasing it only once `rem_out == 0` exhausts the stream output budget.
+        let target_cap: u64 = grow_target(alloc_cap, alloc_cap)
+        if d.win.len() < target_cap || (rem_out == 0u64 && d.win.len() > 0u64) {
+            d.win = std.buf.new<u8>()
+            if target_cap > 0u64 { zstd_grow_u8(mut d.win, 0u64, target_cap) }
+        }
+    }
+    let out_len: u64 = start
+    let frame_before: u64 = d.total - d.frame_out_start
+    let use_prefix_in: bool = pref > 0u64 && d.eff_window <= std.u64.MAX - pref
+        && frame_before < d.eff_window
+        && room <= d.eff_window - frame_before
+        && (room < d.eff_window - frame_before || d.has_size || rem_out >= d.block_limit)
+    let use_prefix_past: bool = pref > 0u64 && frame_before >= d.eff_window
+    d.frame.start = if linear { d.base } else if pref > 0u64 && !use_prefix_in { pref } else { 0u64 }
+    d.frame.window = if use_prefix_in { pref + d.eff_window } else { d.eff_window }
+    d.frame.wrap_end = if linear || pref > 0u64 { 0u64 } else { if start >= d.eff_window { 0u64 } else { d.hist } }
+    let eff_frame_before: u64 = if use_prefix_in { pref + frame_before } else { frame_before }
+    let raw_dict: [u8] = d.dict.raw.view_of()
+    let dcontent: [u8] = if d.has_dict && !use_prefix_in && !use_prefix_past && d.dict.content_off <= raw_dict.len() { raw_dict[d.dict.content_off..raw_dict.len()] } else { raw_dict[0u64..0u64] }
+    let dhuff: [u16] = if d.has_dict && d.dict.has_tables { d.dict.huff_rows.slice(0u64, d.dict.huff_rows.len()) } else { [] }
+    let dseq: [u64] = if d.has_dict && d.dict.has_tables { d.dict.seq_rows.slice(0u64, d.dict.seq_rows.len()) } else { [] }
+    try {
+        if linear_comp_defer {
+            if d.block_size == 0u64 { fail Error.Corrupt }
+            if payload.len < d.block_size { fail Error.Truncated }
+            let blk_in: [u8] = payload[0u64..d.block_size]
+            let hdr: CompressedBlockHdr = parse_compressed_block_hdr(
+                blk_in, d.block_limit, room, dhuff, dseq, mut d.frame,
+            )?
+            let run_after_slide: bool = if hdr.lit_span.len > linear_avail || (linear_avail == 0u64 && hdr.count > 0u64) {
+                true
+            } else {
+                let sr0: u64 = d.frame.r0
+                let sr1: u64 = d.frame.r1
+                let sr2: u64 = d.frame.r2
+                let overflowed: bool = try {
+                    run_compressed_block_body(
+                        blk_in, hdr, d.block_limit, start + linear_avail, alloc_cap,
+                        dcontent, dseq, eff_frame_before, true, mut d.frame, mut d.win, mut out_len,
+                    )?
+                    false
+                } catch {
+                    Error.OutputTooLarge => true,
+                    other => fail other,
+                }
+                if overflowed {
+                    d.frame.r0 = sr0
+                    d.frame.r1 = sr1
+                    d.frame.r2 = sr2
+                }
+                overflowed
+            }
+            if run_after_slide {
+                decoder_slide_linear(mut d.win, mut d.base, d.hist, mut d.win_slides)
+                start = d.hist
+                out_len = start
+                d.frame.start = 0u64
+                let retry_reach: u64 = if start > std.u64.MAX - max_more { std.u64.MAX } else { start + max_more }
+                let retry_cap: u64 = min_u64(win_cap, retry_reach)
+                run_compressed_block_body(
+                    blk_in, hdr, d.block_limit, start + room, retry_cap,
+                    dcontent, dseq, eff_frame_before, true, mut d.frame, mut d.win, mut out_len,
+                )?
+            }
+            if out_len - start > d.block_limit { fail Error.Corrupt }
+        } else {
+            decode_block(payload, d.block_kind, d.block_size, d.block_limit, limit, alloc_cap, dcontent, dhuff, dseq, eff_frame_before, true, mut d.frame, mut d.win, mut out_len)?
+        }
+    } catch {
+        Error.OutputTooLarge => if d.has_size || rem_out >= d.block_limit { fail Error.Corrupt } else { fail Error.OutputTooLarge },
+        other => fail other,
+    }
+    let produced: u64 = out_len - start
+    if d.has_size && produced > d.content_size - (d.total - d.frame_out_start) { fail Error.Corrupt }
+    d.emit_from = start
+    d.emit_to = start + produced
+    if linear {
+        let keep: u64 = min_u64(d.eff_window, d.hist + produced)
+        d.base = start + produced - keep
+        d.hist = keep
+    } else {
+        d.base = start + produced
+    }
+    if d.eff_window == 0u64 {
+        d.base = 0u64
+        d.hist = 0u64
+        d.dict_prefix_len = 0u64
+    }
+    if produced == 0u64 { decoder_end_block(mut d)? }
+}
+
+/// Commits `n` staged output bytes: updates the frame checksum and total, advances `emit_from`,
+/// and transitions past the block once all staged bytes have been consumed.
+@inline
+priv fn advance_output(mut d: Decoder, n: u64) fails { Error } {
+    let from: u64 = d.emit_from
+    let to: u64 = from + n
+    if d.has_ck { d.xh.update(d.win.slice_u8(from, to)) }
+    d.emit_from = to
+    d.total = d.total + n
+    if to == d.emit_to { decoder_end_block(mut d)? }
+}
+
+/// Lends up to `budget` staged block bytes directly from `d.win` to `sink`, checksumming and
+/// counting them as they leave without materializing an intermediate `Vec<u8>`.
+priv fn decoder_emit_with(mut d: Decoder, budget: u64, sink: |[u8]| -> () from { sink }) -> u64 fails { Error } {
+    let n: u64 = min_u64(d.emit_to - d.emit_from, budget)
+    if n == 0u64 { return 0u64 }
+    let from: u64 = d.emit_from
+    sink(d.win.slice_u8(from, from + n))
+    advance_output(mut d, n)?
+    n
+}
+
+priv fn decoder_finish_frame(mut d: Decoder) {
+    d.frames = d.frames + 1
+    d.seen_any = true
+    d.base = 0
+    d.hist = 0
+    frame_state_reset(mut d.frame, 0, 0)
+    decoder_set_phase(mut d, .Magic, 4)
+}
+
+/// Finishes a fully emitted block: checks the declared frame size, then moves to the checksum,
+/// the next block header, or the next frame.
+priv fn decoder_end_block(mut d: Decoder) fails { Error } {
+    if d.last_block {
+        if d.has_size && (d.total - d.frame_out_start) != d.content_size { fail Error.Corrupt }
+        d.last_block = false
+        if d.has_ck { decoder_set_phase(mut d, .Checksum, 4) }
+        else { decoder_finish_frame(mut d) }
+    } else {
+        decoder_set_phase(mut d, .BlockHeader, 3)
+    }
+}
+
+/// A streaming decoder with `DecodeOptions.standard()`.
+pub fn Decoder.new() -> Decoder {
+    Decoder.with_options(DecodeOptions {})
+}
+
+/// A streaming decoder that preloads `dict` history, entropy tables and repeat offsets at the
+/// start of every matching frame, rejecting a nonzero Dictionary_ID that differs from `dict.id()`.
+pub fn Decoder.with_dict(opts: DecodeOptions, dict: Dict) -> Decoder {
+    let d: Decoder = Decoder.with_options(opts)
+    d.dict = dict_copy(dict)
+    d.has_dict = true
+    d
+}
+
+/// A streaming decoder with explicit options; no window or output buffer is allocated eagerly.
+pub fn Decoder.with_options(opts: DecodeOptions) -> Decoder {
+    let empty: [u8] = []
+    Decoder {
+        opts: opts,
+        phase: .Magic,
+        hdr: [0u8; 16],
+        have: 0,
+        need: 4,
+        body: std.buf.new<u8>(),
+        win: std.buf.new<u8>(),
+        base: 0,
+        hist: 0,
+        frame: frame_state_new(),
+        xh: std.hash.Xxh64.new(0),
+        has_ck: false,
+        has_size: false,
+        content_size: 0,
+        frame_out_start: 0,
+        eff_window: 0,
+        block_limit: 0,
+        last_block: false,
+        block_kind: 0,
+        block_size: 0,
+        emit_from: 0,
+        emit_to: 0,
+        skip_rem: 0,
+        total: 0,
+        frames: 0,
+        seen_any: false,
+        win_slides: 0,
+        dict: Dict.raw_content(empty),
+        has_dict: false,
+    }
+}
+
+/// Decodes zero or more complete single-compressed-block dictionary frames starting at `chunk[0]`
+/// directly against the persistent dictionary prefix in `d.win`, returning the number of consumed
+/// bytes. Stops before any non-matching frame (partial, multi-block, raw/RLE, skippable, linear
+/// window, reserved header bit, or oversized dictionary) so the caller resumes via `push_bounded`.
+@overflow(wrap)
+priv fn decoder_try_push_whole(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    if !(d.phase is .Magic) || d.have != 0u64 || d.emit_from != d.emit_to || !d.has_dict { return 0u64 }
+    let at: u64 = 0u64
+    try {
+        let raw: [u8] = d.dict.raw.view_of()
+        if d.dict.content_off > raw.len() { fail Error.Corrupt }
+        let dlen: u64 = raw.len() - d.dict.content_off
+        if dlen > 0u64 && dlen <= DICT_PREFIX_MAX {
+            let empty_u8: [u8] = raw[0u64..0u64]
+            let dhuff: [u16] = if d.dict.has_tables { d.dict.huff_rows.slice(0u64, d.dict.huff_rows.len()) } else { [] }
+            let dseq: [u64] = if d.dict.has_tables { d.dict.seq_rows.slice(0u64, d.dict.seq_rows.len()) } else { [] }
+            let clen: u64 = chunk.len()
+            while at <= clen && clen - at >= 10u64 {
+                if std.bytes.load_u32_le(chunk, at).to_u64() != FRAME_MAGIC { break }
+                if d.total > d.opts.max_out { break }
+                let rem_out: u64 = d.opts.max_out - d.total
+                let h_at: u64 = at + 4u64
+                let desc: u8 = chunk[h_at]
+                if (desc & 8u8) != 0u8 { break }
+                let hlen: u64 = frame_header_len(desc)?
+                if hlen > clen - h_at { break }
+                let fh: FrameHeader = parse_frame_header(chunk, mut h_at, rem_out)?
+                if h_at > clen || clen - h_at < 3u64 { break }
+                let bh_bits: u64 = std.bytes.load_u24_le(chunk, h_at).to_u64()
+                let last: bool = (bh_bits & 1u64) != 0u64
+                let bkind: u64 = (bh_bits >> 1u64) & 3u64
+                let bsize: u64 = bh_bits >> 3u64
+                if !last || bkind != 2u64 || bsize == 0u64 || bsize > fh.block_limit { break }
+                let ck_len: u64 = if fh.has_ck { 4u64 } else { 0u64 }
+                let body_at: u64 = h_at + 3u64
+                if body_at > clen || clen - body_at < bsize + ck_len { break }
+                if fh.dict_id != 0u32 && fh.dict_id != d.dict.id { fail Error.DictMismatch }
+                if d.opts.reject_large_window && fh.window > d.opts.max_window { fail Error.WindowTooLarge }
+                let eff_win: u64 = min_u64(fh.window, d.opts.max_window)
+                if eff_win == 0u64 || eff_win < fh.block_limit || eff_win > std.u64.MAX - dlen { break }
+                let room0: u64 = min_u64(fh.block_limit, rem_out)
+                let room: u64 = if fh.has_size { min_u64(room0, fh.content_size) } else { room0 }
+                if room > eff_win { break }
+                let pref: u64 = if d.dict_prefix_len == dlen && d.win.len() >= dlen + room {
+                    dlen
+                } else {
+                    decoder_ensure_dict_prefix(mut d, 0u64)
+                }
+                if pref != dlen { break }
+                frame_state_reset(mut d.frame, 0u64, pref + eff_win)
+                d.frame.r0 = d.dict.r0; d.frame.r1 = d.dict.r1; d.frame.r2 = d.dict.r2
+                if d.dict.has_tables {
+                    if d.dict.huff_log == 0u64 || d.dict.huff_log > 11u64 || dhuff.len() < 2048u64 || dseq.len() < SEQ_TABLES_LEN {
+                        fail Error.Corrupt
+                    }
+                    d.frame.huff.log = d.dict.huff_log
+                    d.frame.huff.has_rows2 = false
+                    d.frame.ll = d.dict.ll; d.frame.of = d.dict.of; d.frame.ml = d.dict.ml
+                    d.frame.dict_mask = 15u8
+                }
+                let body_end: u64 = body_at + bsize
+                let payload: [u8] = chunk[body_at..body_end]
+                let out_len: u64 = pref
+                let limit: u64 = pref + room
+                try {
+                    compressed_block(payload, fh.block_limit, limit, limit, empty_u8, dhuff, dseq, pref, true, mut d.frame, mut d.win, mut out_len)?
+                } catch {
+                    Error.OutputTooLarge => if fh.has_size || rem_out >= fh.block_limit { fail Error.Corrupt } else { fail Error.OutputTooLarge },
+                    other => fail other,
+                }
+                if out_len < pref || out_len > d.win.len() { fail Error.Corrupt }
+                let produced: u64 = out_len - pref
+                if produced > fh.block_limit || (fh.has_size && produced != fh.content_size) { fail Error.Corrupt }
+                let dec_bytes: [u8] = d.win.slice_u8(pref, out_len)
+                if fh.has_ck {
+                    if body_end > clen || clen - body_end < 4u64 { fail Error.Truncated }
+                    let want: u64 = std.bytes.load_u32_le(chunk, body_end).to_u64()
+                    if (std.hash.xxh64(dec_bytes, 0u64) & 0xffff_ffffu64) != want { fail Error.ChecksumMismatch }
+                }
+                if produced > 0u64 { out.push_bytes(dec_bytes) }
+                d.total = d.total + produced
+                d.frames = d.frames + 1u64
+                d.seen_any = true
+                at = body_end + ck_len
+            }
+        }
+    } catch {
+        err => {
+            d.base = 0u64
+            d.hist = 0u64
+            d.phase = .FrameHeader
+            d.have = 1u64
+            d.need = 1u64
+            d.hdr[0u64] = 8u8
+            frame_state_reset(mut d.frame, 0u64, 0u64)
+            fail err
+        },
+    }
+    if at > 0u64 {
+        d.base = 0u64
+        d.hist = 0u64
+        d.need = 4u64
+        frame_state_reset(mut d.frame, 0u64, 0u64)
+    }
+    at
+}
+
+/// Feeds the next chunk (any size, including empty), appending every byte that becomes decodable.
+pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) fails { Error } {
+    if d.has_dict && (d.phase is .Magic) && d.have == 0u64 && d.emit_from == d.emit_to && chunk.len() >= 10u64 {
+        let done: u64 = decoder_try_push_whole(mut d, chunk, mut out)?
+        if done >= chunk.len() { return }
+        let _ = d.push_bounded(chunk[done..chunk.len()], 0u64, mut out)?
+        return
+    }
+    let _ = d.push_bounded(chunk, 0u64, mut out)?
+}
+
+/// Feeds `chunk` while appending at most `max_step_out` decoded bytes to `out` (`0` means no step
+/// cap, unlike `max_out`) and returns `(consumed, produced)`. A step that reaches the cap stops at
+/// the exact byte of the block being emitted: drain `out`, resume with `chunk[consumed..]`, and
+/// once the chunk is spent keep calling with an empty chunk until `produced == 0`. A dense chunk
+/// therefore never expands past `max_step_out` in one call, however many blocks it holds.
+pub fn Decoder.push_bounded(mut d: Decoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>) -> (u64, u64) fails { Error } {
+    d.drain_with(chunk, max_step_out, |bytes: [u8]| -> () { out.push_bytes(bytes) })?
+}
+
+/// Feeds `chunk` while lending at most `max_step_out` decoded bytes (`0` means no step cap) in
+/// place from the bounded window to `sink`, avoiding an intermediate `Vec<u8>` copy.
+pub fn Decoder.drain_with(
+    mut d: Decoder,
+    chunk: [u8],
+    max_step_out: u64,
+    sink: |[u8]| -> () from { sink },
+) -> (u64, u64) fails { Error } {
+    let budget: u64 = if max_step_out == 0u64 { std.u64.MAX } else { max_step_out }
+    let at: u64 = 0u64
+    let produced: u64 = 0u64
+    while true {
+        if d.emit_from < d.emit_to {
+            produced = produced + decoder_emit_with(mut d, budget - produced, sink)?
+            if produced >= budget { break }
+        }
+        if at >= chunk.len { break }
+        at = at + d.step(chunk[at..chunk.len])?
+    }
+    (at, produced)
+}
+
+/// Drains up to `max_len` staged output bytes (`0` means all staged bytes) in place, updating
+/// the frame checksum and output total, advancing block/frame end state, and returning a zero-copy
+/// view directly into the decoder's sliding window (valid until the next [[Decoder.step]] call).
+pub fn Decoder.take_pending(mut d: Decoder, max_len: u64) -> [u8] from { d } fails { Error } {
+    let from: u64 = d.emit_from
+    let avail: u64 = d.emit_to - from
+    let n: u64 = if max_len == 0u64 { avail } else { min_u64(avail, max_len) }
+    if n == 0u64 { return d.win.slice_u8(0, 0) }
+    advance_output(mut d, n)?
+    d.win.slice_u8(from, from + n)
+}
+
+/// Returns up to `max_len` staged output bytes (`0` means all staged bytes) directly from the
+/// decoder's internal sliding window without copying. Call [[Decoder.consume_pending]] after the
+/// caller finishes writing or inspecting the slice.
+pub fn Decoder.pending(d: view Decoder, max_len: u64) -> [u8] from { d } {
+    let avail: u64 = d.emit_to - d.emit_from
+    let n: u64 = if max_len == 0u64 { avail } else { min_u64(avail, max_len) }
+    if n == 0u64 { return d.win.slice_u8(0, 0) }
+    d.win.slice_u8(d.emit_from, d.emit_from + n)
+}
+
+/// Marks `n` staged output bytes from [[Decoder.pending]] as consumed, updating the frame checksum
+/// and total output counter and advancing frame/block state once the staged block drains.
+pub fn Decoder.consume_pending(mut d: Decoder, n: u64) -> u64 fails { Error } {
+    let take: u64 = min_u64(d.emit_to - d.emit_from, n)
+    if take == 0u64 { return 0u64 }
+    advance_output(mut d, take)?
+    take
+}
+
+priv fn decoder_start_frame(mut d: Decoder) fails { Error } {
+    let hdr_at: u64 = 0
+    let fh: FrameHeader = parse_frame_header(d.hdr, mut hdr_at, decoder_remaining_out(d))?
+    if fh.dict_id != 0u32 {
+        if !d.has_dict { fail Error.UnsupportedDict }
+        if fh.dict_id != d.dict.id { fail Error.DictMismatch }
+    }
+    if d.opts.reject_large_window && fh.window > d.opts.max_window { fail Error.WindowTooLarge }
+    let declared_window: u64 = fh.window
+    d.eff_window = min_u64(declared_window, d.opts.max_window)
+    d.block_limit = fh.block_limit
+    d.content_size = fh.content_size
+    d.has_ck = fh.has_ck
+    d.has_size = fh.has_size
+    d.frame_out_start = d.total
+    d.base = 0
+    d.hist = 0
+    frame_state_reset(mut d.frame, 0, d.eff_window)
+    if d.has_dict {
+        let raw: [u8] = d.dict.raw.view_of()
+        if d.dict.content_off > raw.len() { fail Error.Corrupt }
+        let content: [u8] = raw[d.dict.content_off..raw.len()]
+        let dhuff: [u16] = if d.dict.has_tables { d.dict.huff_rows.slice(0u64, d.dict.huff_rows.len()) } else { [] }
+        let dseq: [u64] = if d.dict.has_tables { d.dict.seq_rows.slice(0u64, d.dict.seq_rows.len()) } else { [] }
+        let dp: DictPreload = DictPreload {
+            active: true, has_tables: d.dict.has_tables, id: d.dict.id,
+            r0: d.dict.r0, r1: d.dict.r1, r2: d.dict.r2,
+            huff_log: d.dict.huff_log, ll: d.dict.ll, of: d.dict.of, ml: d.dict.ml,
+            content: content, huff_rows: dhuff, seq_rows: dseq,
+        }
+        frame_preload_dict(dp, mut d.frame)?
+        let clen: u64 = content.len()
+        if d.eff_window >= d.block_limit && d.eff_window > 0u64 && clen > 0u64 && clen <= DICT_PREFIX_MAX && d.eff_window <= std.u64.MAX - clen {
+            let p: u64 = decoder_ensure_dict_prefix(mut d, 0u64)
+            if p > 0u64 { d.base = p; d.hist = 0u64 }
+        } else {
+            d.dict_prefix_len = 0u64
+        }
+    } else {
+        d.dict_prefix_len = 0u64
+    }
+    if fh.has_ck { d.xh = std.hash.Xxh64.new(0) }
+    decoder_set_phase(mut d, .BlockHeader, 3)
+}
+
+priv fn decoder_start_block(mut d: Decoder) fails { Error } {
+    let bh: BlockHeader = parse_block_header(d.hdr[0..3], d.block_limit)?
+    d.last_block = bh.last
+    d.block_kind = block_kind_code(bh.kind)
+    d.block_size = bh.size
+    if d.block_kind != 2u64 {
+        if d.has_size && d.block_size > d.content_size - (d.total - d.frame_out_start) { fail Error.Corrupt }
+        if d.block_size > decoder_remaining_out(d) { fail Error.OutputTooLarge }
+        decoder_set_phase(mut d, .BlockData, if d.block_kind == 1u64 { 1 } else { d.block_size })
+    } else {
+        // Compressed block: the payload size is not an output claim, so buffer it whole.
+        decoder_set_phase(mut d, .BlockData, d.block_size)
+    }
+}
+
+@inline
+priv fn decoder_step_block_data(mut d: Decoder, chunk: [u8], at: u64) -> u64 fails { Error } {
+    if d.have == 0u64 && chunk.len - at >= d.need {
+        let end: u64 = at + d.need
+        decoder_complete_block_slice(mut d, chunk[at..end])?
+        return end
+    }
+    let next: u64 = decoder_take_body(mut d, chunk, at)
+    if d.have == d.need {
+        let body: [u8] = d.body.slice_u8(0, d.need)
+        decoder_complete_block_slice(mut d, body)?
+    }
+    next
+}
+
+/// Advances the decoder over `chunk` until either staged output bytes are ready in
+/// [[Decoder.pending]] (`d.emit_from < d.emit_to`) or all of `chunk` has been consumed, returning
+/// the number of input bytes consumed from `chunk`.
+pub fn Decoder.step(mut d: Decoder, chunk: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0u64
+    while d.emit_from == d.emit_to && at < chunk.len {
+        match d.phase {
+            .Magic => {
+                at = decoder_take_hdr(mut d, chunk, at, 4)
+                if d.have == 4u64 {
+                    let magic: u64 = std.bytes.load_u32_le(d.hdr, 0).to_u64()
+                    if magic == FRAME_MAGIC { decoder_set_phase(mut d, .FrameHeader, 1) }
+                    else if is_skippable_magic(magic) { decoder_set_phase(mut d, .SkipSize, 4) }
+                    else { fail Error.BadMagic }
+                }
+            },
+            .SkipSize => {
+                at = decoder_take_hdr(mut d, chunk, at, 4)
+                if d.have == 4u64 {
+                    d.skip_rem = std.bytes.load_u32_le(d.hdr, 0).to_u64()
+                    if d.skip_rem == 0u64 { d.seen_any = true; decoder_set_phase(mut d, .Magic, 4) }
+                    else { decoder_set_phase(mut d, .SkipBody, d.need) }
+                }
+            },
+            .SkipBody => {
+                let n: u64 = min_u64(d.skip_rem, chunk.len - at)
+                d.skip_rem = d.skip_rem - n
+                at = at + n
+                if d.skip_rem == 0u64 { d.seen_any = true; decoder_set_phase(mut d, .Magic, 4) }
+            },
+            .FrameHeader => {
+                if d.have == 0u64 {
+                    d.hdr[0] = chunk[at]
+                    d.have = 1
+                    at = at + 1
+                    d.need = frame_header_len(d.hdr[0])?
+                } else {
+                    at = decoder_take_hdr(mut d, chunk, at, d.need)
+                }
+                if d.have == d.need { decoder_start_frame(mut d)? }
+            },
+            .BlockHeader => {
+                at = decoder_take_hdr(mut d, chunk, at, 3)
+                if d.have == 3u64 {
+                    decoder_start_block(mut d)?
+                    at = decoder_step_block_data(mut d, chunk, at)?
+                }
+            },
+            .BlockData => { at = decoder_step_block_data(mut d, chunk, at)? },
+            .Checksum => {
+                at = decoder_take_hdr(mut d, chunk, at, 4)
+                if d.have == 4u64 {
+                    if (d.xh.finish() & 0xffff_ffffu64) != std.bytes.load_u32_le(d.hdr, 0).to_u64() {
+                        fail Error.ChecksumMismatch
+                    }
+                    decoder_finish_frame(mut d)
+                }
+            },
+        }
+    }
+    at
+}
+
+/// Completes the stream without consuming `d` so the caller can invoke [[Decoder.reset]] and
+/// reuse its window and entropy buffers. Emits any staged output to `out` and returns the total
+/// decoded byte count.
+pub fn Decoder.finish_reuse(mut d: Decoder, mut out: Vec<u8>) -> u64 fails { Error } {
+    if d.emit_from == d.emit_to && (d.phase is .Magic) && d.have == 0u64 && d.seen_any { return d.total }
+    Decoder.finish_with_reuse(mut d, |bytes: [u8]| -> () { out.push_bytes(bytes) })?
+}
+
+/// Completes the stream without consuming `d` or materializing an intermediate `Vec<u8>`, lending
+/// any remaining staged output directly from `d.win` to `sink`. Call [[Decoder.reset]] before
+/// feeding another stream. Returns the total decoded byte count.
+pub fn Decoder.finish_with_reuse(
+    mut d: Decoder,
+    sink: |[u8]| -> () from { sink },
+) -> u64 fails { Error } {
+    if d.emit_from < d.emit_to {
+        let _ = decoder_emit_with(mut d, std.u64.MAX, sink)?
+    }
+    match d.phase {
+        .Magic => { () },
+        .SkipSize => fail Error.Truncated,
+        .SkipBody => fail Error.Truncated,
+        .FrameHeader => fail Error.Truncated,
+        .BlockHeader => fail Error.Truncated,
+        .BlockData => fail Error.Truncated,
+        .Checksum => fail Error.Truncated,
+    }
+    if d.have != 0u64 || !d.seen_any { fail Error.Truncated }
+    d.total
+}
+
+/// Completes the stream: emits any staged step output to `out`, then fails `Truncated` unless the
+/// decoder stops between frames having seen at least one. Returns the total decoded byte count.
+pub fn Decoder.finish(move d: Decoder, mut out: Vec<u8>) -> u64 fails { Error } {
+    Decoder.finish_reuse(mut d, mut out)?
+}
+
+/// Completes the stream without materializing an intermediate `Vec<u8>`, lending any remaining
+/// staged output directly from `d.win` to `sink`. Returns the total decoded byte count.
+pub fn Decoder.finish_with(
+    move d: Decoder,
+    sink: |[u8]| -> () from { sink },
+) -> u64 fails { Error } {
+    Decoder.finish_with_reuse(mut d, sink)?
+}
+
+/// Total bytes decoded so far.
+pub fn Decoder.bytes_out(d: Decoder) -> u64 {
+    d.total
+}
+
+/// Complete standard frames decoded so far.
+pub fn Decoder.frames(d: Decoder) -> u64 {
+    d.frames
+}
+
+/// Number of window-compaction slides performed so far (amortized <= 1 per `eff_window` bytes).
+pub fn Decoder.window_slides(d: Decoder) -> u64 {
+    d.win_slides
+}
+
+/// Clears stream state for a fresh stream while reusing the allocated window, header, body and
+/// frame-table buffers, keeping options and any dictionary configuration with zero reallocation.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.phase = .Magic
+    d.hdr = [0u8; 16]
+    d.have = 0u64
+    d.need = 4u64
+    d.base = 0u64
+    d.hist = 0u64
+    frame_state_reset(mut d.frame, 0u64, 0u64)
+    d.has_ck = false
+    d.has_size = false
+    d.content_size = 0u64
+    d.frame_out_start = 0u64
+    d.eff_window = 0u64
+    d.block_limit = 0u64
+    d.last_block = false
+    d.block_kind = 0u64
+    d.block_size = 0u64
+    d.emit_from = 0u64
+    d.emit_to = 0u64
+    d.skip_rem = 0u64
+    d.total = 0u64
+    d.frames = 0u64
+    d.seen_any = false
+    d.win_slides = 0u64
+}

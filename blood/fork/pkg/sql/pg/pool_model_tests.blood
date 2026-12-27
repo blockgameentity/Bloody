@@ -1,0 +1,747 @@
+/// Standalone abstract specification model of `PgPool` invariants (`verify.spec`) plus a
+/// randomized property test driving the real `PgPool` + `MockPg` over `std.sim.SimNet`.
+///
+/// The `verify.spec` state machine below is kept **standalone** here (not linked directly against
+/// `PgPool` in `pool.blood`):
+/// - bounded 2-connection occupancy and permit conservation (`permits + checked_out + tx_held == 2`);
+/// - monotonic `cache_epoch` invalidation on reuse (`CheckedOut` / `TxHeld` record `min_epoch` at
+///   acquire time so `epoch >= min_epoch` holds without a bug-only ghost flag);
+/// - `active_txs` slot lifecycle with `tx_free` recycling (`Empty -> Idle <-> InFlight -> Free -> Idle`),
+///   `BeginTx` failure returning or discarding the connection, `FinishTxKeep` outcomes including
+///   early SQL-level `COMMIT`/`ROLLBACK` and mid-tx connection close, `FinishTxCommit` failure
+///   outcomes (`ErrStayFailed`, `ErrIdle`, `ErrClosed`), and `FinishTxRollback`;
+/// - terminal `Close` consuming the pool (no post-close actions enabled) and draining idle slots.
+///
+/// Every `PmBug` mutant alters real protocol state (zero bug-only ghost fields) and is caught by
+/// an independent invariant in `pm_check`.
+namespace sql.pg
+
+priv const PM_MAX_CONNS: u8 = 2u8
+priv const PM_MAX_EPOCH: u8 = 2u8
+priv const PM_MAX_STATES: u64 = 20_000u64
+
+priv const SUT_MAX_CONNS: u64 = 2u64
+priv const SUT_STEPS: u64 = 20u64
+
+/// Modeled lifecycle phase of one pooled connection slot (`0` or `1`).
+/// `min_epoch` records the pool's `cache_epoch` at checkout so stale reuse violates `epoch >= min_epoch`.
+@derive(Copy, Eq, Ord, Hash)
+priv enum PmConn {
+    Absent,
+    Idle { epoch: u8 },
+    CheckedOut { epoch: u8, min_epoch: u8 },
+    TxHeld { epoch: u8, min_epoch: u8 },
+}
+
+/// Modeled lifecycle phase of one `active_txs` slot (`0` or `1`), including `tx_free` recycling.
+@derive(Copy, Eq, Ord, Hash)
+priv enum PmTx {
+    Empty,
+    Free,
+    Idle { conn: u8, failed: bool },
+    InFlight { conn: u8, failed: bool },
+}
+
+/// Modeled outcome of `finish_tx_step` after running a statement inside a transaction.
+@derive(Copy, Eq, Ord, Hash)
+priv enum PmTxStep {
+    InTx,
+    Failed,
+    EndedIdle,
+    ConnClosed,
+}
+
+/// Modeled outcome of `pool_commit` when sending `COMMIT` on a non-failed transaction.
+@derive(Copy, Eq, Ord, Hash)
+priv enum PmCommitOut {
+    Ok,
+    ErrStayFailed,
+    ErrIdle,
+    ErrClosed,
+}
+
+/// Injected state-transition defect used to confirm every invariant catches a real protocol bug.
+@derive(Copy, Eq)
+priv enum PmBug {
+    None,
+    LeakPermitOnDiscard,
+    SkipPermitDecrement,
+    StaleEpochServedOnAcquire,
+    DoubleBindConnToTwoTxs,
+    SkipTxRetireOnCommit,
+    LeaveTxHeldOnCommit,
+    LeaveIdleOnClose,
+}
+
+/// Abstract state of the standalone 2-connection `PgPool` specification model.
+@derive(Copy, Eq, Ord, Hash)
+priv struct PmState {
+    priv c0: PmConn,
+    priv c1: PmConn,
+    priv t0: PmTx,
+    priv t1: PmTx,
+    priv permits: u8,
+    priv epoch: u8,
+    priv closed: bool,
+}
+
+/// Transition action of the standalone `PgPool` abstract specification model.
+@derive(Copy, Eq, Ord, Hash)
+priv enum PmAct {
+    AcquireCreate { slot: u8 },
+    AcquireReuse { slot: u8, healthy: bool },
+    Release { slot: u8, healthy: bool },
+    BeginTx { conn: u8, tx: u8 },
+    BeginTxFail { conn: u8, keep_conn: bool },
+    TakeTx { tx: u8 },
+    FinishTxKeep { tx: u8, outcome: PmTxStep },
+    FinishTxCommit { tx: u8, outcome: PmCommitOut },
+    FinishTxRollback { tx: u8, drop_conn: bool },
+    ClearStmtCaches,
+    Close,
+}
+
+/// `verify.Model` driver parameterized by an optional injected `PmBug`.
+@derive(Copy)
+priv struct PmModel {
+    priv bug: PmBug,
+}
+
+priv fn pm_conn(s: PmState, idx: u8) -> PmConn {
+    if idx == 0u8 { s.c0 } else { s.c1 }
+}
+
+priv fn pm_set_conn(mut s: PmState, idx: u8, v: PmConn) {
+    if idx == 0u8 { s.c0 = v } else { s.c1 = v }
+}
+
+priv fn pm_tx(s: PmState, idx: u8) -> PmTx {
+    if idx == 0u8 { s.t0 } else { s.t1 }
+}
+
+priv fn pm_set_tx(mut s: PmState, idx: u8, v: PmTx) {
+    if idx == 0u8 { s.t0 = v } else { s.t1 = v }
+}
+
+priv fn pm_has_idle(s: PmState) -> bool {
+    (s.c0 is .Idle { .. }) || (s.c1 is .Idle { .. })
+}
+
+priv fn pm_has_checked_out(s: PmState) -> bool {
+    (s.c0 is .CheckedOut { .. }) || (s.c1 is .CheckedOut { .. })
+}
+
+priv fn pm_has_in_flight(s: PmState) -> bool {
+    (s.t0 is .InFlight { .. }) || (s.t1 is .InFlight { .. })
+}
+
+priv fn pm_has_free_tx(s: PmState) -> bool {
+    (s.t0 is .Free) || (s.t1 is .Free)
+}
+
+priv fn pm_release_discard(m: PmModel, mut n: PmState, slot: u8) {
+    pm_set_conn(mut n, slot, .Absent)
+    if !(m.bug is .LeakPermitOnDiscard) {
+        n.permits += 1u8
+    }
+}
+
+priv fn pm_step(m: PmModel, s: PmState, a: PmAct) -> Option<PmState> {
+    // `PgPool.close(move p)` consumes the pool by move, so closed is strictly terminal.
+    if s.closed { return .None }
+    let n: PmState = s
+    match a {
+        .AcquireCreate { slot } => {
+            if s.permits == 0u8 || pm_has_idle(s) || !(pm_conn(s, slot) is .Absent) {
+                return .None
+            }
+            if !(m.bug is .SkipPermitDecrement) {
+                n.permits -= 1u8
+            }
+            pm_set_conn(mut n, slot, .CheckedOut { epoch: s.epoch, min_epoch: s.epoch })
+            .Some(n)
+        }
+        .AcquireReuse { slot, healthy } => {
+            if s.permits == 0u8 { return .None }
+            let .Idle { epoch: ce } = pm_conn(s, slot) else { return .None }
+            if !healthy {
+                // Mirrors `acquire_inner` discarding an unhealthy idle connection and returning its permit.
+                pm_set_conn(mut n, slot, .Absent)
+                if m.bug is .LeakPermitOnDiscard {
+                    n.permits -= 1u8
+                }
+                return .Some(n)
+            }
+            if !(m.bug is .SkipPermitDecrement) {
+                n.permits -= 1u8
+            }
+            let next_epoch: u8 = if ce != s.epoch && !(m.bug is .StaleEpochServedOnAcquire) {
+                s.epoch
+            } else {
+                ce
+            }
+            pm_set_conn(mut n, slot, .CheckedOut { epoch: next_epoch, min_epoch: s.epoch })
+            .Some(n)
+        }
+        .Release { slot, healthy } => {
+            let .CheckedOut { epoch: ce, .. } = pm_conn(s, slot) else { return .None }
+            if healthy {
+                pm_set_conn(mut n, slot, .Idle { epoch: ce })
+                n.permits += 1u8
+            } else {
+                pm_release_discard(m, mut n, slot)
+            }
+            .Some(n)
+        }
+        .BeginTx { conn, tx } => {
+            // Mirrors `insert_tx_in_state`: recycle a `tx_free` slot before pushing into an `Empty` slot.
+            let slot_ok: bool = if pm_has_free_tx(s) {
+                pm_tx(s, tx) is .Free
+            } else {
+                let first_empty: u8 = if s.t0 is .Empty { 0u8 } else { 1u8 }
+                tx == first_empty && (pm_tx(s, tx) is .Empty)
+            }
+            if !slot_ok { return .None }
+            let (ce, me): (u8, u8) = match pm_conn(s, conn) {
+                .CheckedOut { epoch, min_epoch } => (epoch, min_epoch),
+                .TxHeld { epoch, min_epoch } => {
+                    if !(m.bug is .DoubleBindConnToTwoTxs) { return .None }
+                    (epoch, min_epoch)
+                }
+                .Absent | .Idle { .. } => return .None,
+            }
+            pm_set_conn(mut n, conn, .TxHeld { epoch: ce, min_epoch: me })
+            pm_set_tx(mut n, tx, .Idle { conn, failed: false })
+            .Some(n)
+        }
+        .BeginTxFail { conn, keep_conn } => {
+            // Mirrors `pool_begin_sql` returning an idle conn on `BEGIN` error or discarding on non-`InTx`.
+            let .CheckedOut { epoch: ce, .. } = pm_conn(s, conn) else { return .None }
+            if keep_conn {
+                pm_set_conn(mut n, conn, .Idle { epoch: ce })
+                n.permits += 1u8
+            } else {
+                pm_release_discard(m, mut n, conn)
+            }
+            .Some(n)
+        }
+        .TakeTx { tx } => {
+            let .Idle { conn, failed } = pm_tx(s, tx) else { return .None }
+            pm_set_tx(mut n, tx, .InFlight { conn, failed })
+            .Some(n)
+        }
+        .FinishTxKeep { tx, outcome } => {
+            let .InFlight { conn, .. } = pm_tx(s, tx) else { return .None }
+            match outcome {
+                .InTx => pm_set_tx(mut n, tx, .Idle { conn, failed: false }),
+                .Failed => pm_set_tx(mut n, tx, .Idle { conn, failed: true }),
+                .EndedIdle => {
+                    // Mirrors `finish_tx_step` after an explicit SQL-level `COMMIT`/`ROLLBACK`.
+                    let .TxHeld { epoch: ce, .. } = pm_conn(s, conn) else { return .None }
+                    pm_set_tx(mut n, tx, .Free)
+                    pm_set_conn(mut n, conn, .Idle { epoch: ce })
+                    n.permits += 1u8
+                }
+                .ConnClosed => {
+                    pm_set_tx(mut n, tx, .Free)
+                    pm_release_discard(m, mut n, conn)
+                }
+            }
+            .Some(n)
+        }
+        .FinishTxCommit { tx, outcome } => {
+            let .InFlight { conn, failed } = pm_tx(s, tx) else { return .None }
+            if failed {
+                // Mirrors `pool_commit` restoring a `Failed` tx slot without sending `COMMIT`.
+                if !(outcome is .Ok) { return .None }
+                pm_set_tx(mut n, tx, .Idle { conn, failed: true })
+                return .Some(n)
+            }
+            let .TxHeld { epoch: ce, .. } = pm_conn(s, conn) else { return .None }
+            match outcome {
+                .Ok => {
+                    if !(m.bug is .SkipTxRetireOnCommit) {
+                        pm_set_tx(mut n, tx, .Free)
+                    }
+                    if !(m.bug is .LeaveTxHeldOnCommit) {
+                        pm_set_conn(mut n, conn, .Idle { epoch: ce })
+                        n.permits += 1u8
+                    }
+                }
+                .ErrStayFailed => {
+                    pm_set_tx(mut n, tx, .Idle { conn, failed: true })
+                }
+                .ErrIdle => {
+                    pm_set_tx(mut n, tx, .Free)
+                    pm_set_conn(mut n, conn, .Idle { epoch: ce })
+                    n.permits += 1u8
+                }
+                .ErrClosed => {
+                    pm_set_tx(mut n, tx, .Free)
+                    pm_release_discard(m, mut n, conn)
+                }
+            }
+            .Some(n)
+        }
+        .FinishTxRollback { tx, drop_conn } => {
+            let .InFlight { conn, .. } = pm_tx(s, tx) else { return .None }
+            let .TxHeld { epoch: ce, .. } = pm_conn(s, conn) else { return .None }
+            pm_set_tx(mut n, tx, .Free)
+            if drop_conn {
+                pm_release_discard(m, mut n, conn)
+            } else {
+                pm_set_conn(mut n, conn, .Idle { epoch: ce })
+                n.permits += 1u8
+            }
+            .Some(n)
+        }
+        .ClearStmtCaches => {
+            if s.epoch >= PM_MAX_EPOCH { return .None }
+            n.epoch += 1u8
+            .Some(n)
+        }
+        .Close => {
+            // Mirrors `PgPool.close`: no external checked-out leases or in-flight tx ops;
+            // idle active transactions are rolled back/discarded and idle conns are drained.
+            if pm_has_checked_out(s) || pm_has_in_flight(s) { return .None }
+            n.closed = true
+            for tx in [0u8, 1u8] {
+                if pm_tx(n, tx) is .Idle { conn, .. } {
+                    pm_set_tx(mut n, tx, .Free)
+                    pm_set_conn(mut n, conn, .Absent)
+                    n.permits += 1u8
+                }
+            }
+            if !(m.bug is .LeaveIdleOnClose) {
+                for slot in [0u8, 1u8] {
+                    if pm_conn(n, slot) is .Idle { .. } {
+                        pm_set_conn(mut n, slot, .Absent)
+                    }
+                }
+            }
+            .Some(n)
+        }
+    }
+}
+
+priv fn pm_push_if_enabled(m: PmModel, s: PmState, act: PmAct, mut out: Vec<PmAct>) {
+    if pm_step(m, s, act) is .Some(_) {
+        out.push(act)
+    }
+}
+
+priv fn pm_collect_actions(m: PmModel, s: PmState, mut out: Vec<PmAct>) {
+    if s.closed { return }
+    for slot in [0u8, 1u8] {
+        pm_push_if_enabled(m, s, .AcquireCreate { slot }, mut out)
+        for healthy in [true, false] {
+            pm_push_if_enabled(m, s, .AcquireReuse { slot, healthy }, mut out)
+            pm_push_if_enabled(m, s, .Release { slot, healthy }, mut out)
+            pm_push_if_enabled(m, s, .BeginTxFail { conn: slot, keep_conn: healthy }, mut out)
+        }
+    }
+    for conn in [0u8, 1u8] {
+        for tx in [0u8, 1u8] {
+            pm_push_if_enabled(m, s, .BeginTx { conn, tx }, mut out)
+        }
+    }
+    for tx in [0u8, 1u8] {
+        pm_push_if_enabled(m, s, .TakeTx { tx }, mut out)
+        for outcome in [PmTxStep.InTx, PmTxStep.Failed, PmTxStep.EndedIdle, PmTxStep.ConnClosed] {
+            pm_push_if_enabled(m, s, .FinishTxKeep { tx, outcome }, mut out)
+        }
+        for outcome in [PmCommitOut.Ok, PmCommitOut.ErrStayFailed, PmCommitOut.ErrIdle, PmCommitOut.ErrClosed] {
+            pm_push_if_enabled(m, s, .FinishTxCommit { tx, outcome }, mut out)
+        }
+        for drop_conn in [false, true] {
+            pm_push_if_enabled(m, s, .FinishTxRollback { tx, drop_conn }, mut out)
+        }
+    }
+    pm_push_if_enabled(m, s, .ClearStmtCaches, mut out)
+    pm_push_if_enabled(m, s, .Close, mut out)
+}
+
+priv fn pm_check(s: PmState, mut broken: Vec<verify.FailureId>) {
+    let idle: u8 = 0u8
+    let checked_out: u8 = 0u8
+    let tx_held: u8 = 0u8
+    for slot in [0u8, 1u8] {
+        match pm_conn(s, slot) {
+            .Absent => (),
+            .Idle { epoch } => {
+                idle += 1u8
+                if epoch > s.epoch {
+                    broken.push(verify.FailureId.invariant("cache", .Custom("future-epoch")))
+                }
+            }
+            .CheckedOut { epoch, min_epoch } => {
+                checked_out += 1u8
+                if epoch > s.epoch || min_epoch > s.epoch {
+                    broken.push(verify.FailureId.invariant("cache", .Custom("future-epoch")))
+                }
+                if epoch < min_epoch {
+                    broken.push(verify.FailureId.invariant("cache", .Custom("stale-epoch")))
+                }
+            }
+            .TxHeld { epoch, min_epoch } => {
+                tx_held += 1u8
+                if epoch > s.epoch || min_epoch > s.epoch {
+                    broken.push(verify.FailureId.invariant("cache", .Custom("future-epoch")))
+                }
+                if epoch < min_epoch {
+                    broken.push(verify.FailureId.invariant("cache", .Custom("stale-epoch")))
+                }
+            }
+        }
+    }
+    if idle + checked_out + tx_held > PM_MAX_CONNS {
+        broken.push(verify.FailureId.invariant("pool", .Custom("over-cap")))
+    }
+    let total_permits: u8 = s.permits + checked_out + tx_held
+    if s.permits > PM_MAX_CONNS || total_permits > PM_MAX_CONNS {
+        broken.push(verify.FailureId.invariant("permits", .Custom("over-issued")))
+    }
+    if total_permits < PM_MAX_CONNS {
+        broken.push(verify.FailureId.invariant("permits", .Custom("leaked")))
+    }
+
+    let active_txs: u8 = 0u8
+    let c0_tx: Option<u8> = .None
+    let c1_tx: Option<u8> = .None
+    for tx in [0u8, 1u8] {
+        let owner: Option<u8> = match pm_tx(s, tx) {
+            .Idle { conn, .. } | .InFlight { conn, .. } => .Some(conn),
+            .Empty | .Free => .None,
+        }
+        if owner is .Some(conn) {
+            active_txs += 1u8
+            if conn >= PM_MAX_CONNS || !(pm_conn(s, conn) is .TxHeld { .. }) {
+                broken.push(verify.FailureId.invariant("tx", .Custom("dangling-owner")))
+            } else if conn == 0u8 {
+                if c0_tx is .Some(_) {
+                    broken.push(verify.FailureId.invariant("tx", .Custom("duplicate-owner")))
+                }
+                c0_tx = .Some(tx)
+            } else {
+                if c1_tx is .Some(_) {
+                    broken.push(verify.FailureId.invariant("tx", .Custom("duplicate-owner")))
+                }
+                c1_tx = .Some(tx)
+            }
+        }
+    }
+    if active_txs != tx_held {
+        broken.push(verify.FailureId.invariant("tx", .Custom("count-mismatch")))
+    }
+
+    if s.closed && (idle != 0u8 || checked_out != 0u8 || tx_held != 0u8 || active_txs != 0u8) {
+        broken.push(verify.FailureId.invariant("close", .Custom("not-drained")))
+    }
+}
+
+impl verify.Model<PmState, PmAct> for PmModel {
+    fn init(_m: Self, mut out: Vec<PmState>) {
+        out.push(PmState {
+            c0: .Absent,
+            c1: .Absent,
+            t0: .Empty,
+            t1: .Empty,
+            permits: PM_MAX_CONNS,
+            epoch: 0u8,
+            closed: false,
+        })
+    }
+
+    fn actions(m: Self, s: PmState, mut out: Vec<PmAct>) {
+        pm_collect_actions(m, s, mut out)
+    }
+
+    fn step(m: Self, s: PmState, a: PmAct) -> Option<PmState> {
+        pm_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: PmState, mut broken: Vec<verify.FailureId>) {
+        pm_check(s, mut broken)
+    }
+}
+
+impl verify.Named<PmAct> for PmModel {
+    fn action_name(_m: Self, a: PmAct) -> str {
+        match a {
+            .AcquireCreate { slot } => "acquire_create(${slot})",
+            .AcquireReuse { slot, healthy } => if healthy { "acquire_reuse(${slot})" } else { "acquire_discard(${slot})" },
+            .Release { slot, healthy } => if healthy { "release(${slot})" } else { "discard(${slot})" },
+            .BeginTx { conn, tx } => "begin_tx(${conn}->${tx})",
+            .BeginTxFail { conn, keep_conn } => if keep_conn { "begin_tx_fail_keep(${conn})" } else { "begin_tx_fail_drop(${conn})" },
+            .TakeTx { tx } => "take_tx(${tx})",
+            .FinishTxKeep { tx, outcome } => match outcome {
+                .InTx => "tx_keep(${tx})",
+                .Failed => "tx_keep_failed(${tx})",
+                .EndedIdle => "tx_ended_idle(${tx})",
+                .ConnClosed => "tx_conn_closed(${tx})",
+            },
+            .FinishTxCommit { tx, outcome } => match outcome {
+                .Ok => "tx_commit(${tx})",
+                .ErrStayFailed => "tx_commit_err_failed(${tx})",
+                .ErrIdle => "tx_commit_err_idle(${tx})",
+                .ErrClosed => "tx_commit_err_closed(${tx})",
+            },
+            .FinishTxRollback { tx, drop_conn } => if drop_conn { "tx_rollback_drop(${tx})" } else { "tx_rollback(${tx})" },
+            .ClearStmtCaches => "clear_stmt_caches",
+            .Close => "close",
+        }
+    }
+}
+
+priv fn pm_assert_caught(bug: PmBug, want_op: str, want_tag: str) needs { std.test.Asserts } {
+    let found: verify.Explored<PmState, PmAct, verify.Exact<PmModel, PmState>> =
+        verify.spec<PmModel, PmState, PmAct>(PmModel { bug }).try_explore(
+            verify.ExploreOptions { name: "pg_pool_spec_mutant", max_states: .Some(PM_MAX_STATES), deadlock: false },
+        )
+    match found.verdict {
+        verify.Proof.Violated { id, .. } => {
+            assert id.op == want_op
+            assert id.kind == verify.FailureKind.Custom(want_tag.clone())
+        }
+        _ => assert false,
+    }
+}
+
+test "model: standalone abstract PgPool spec invariants hold exhaustively" {
+    let sound: PmModel = PmModel { bug: .None }
+    let space: verify.Space<PmState, PmAct, verify.Exact<PmModel, PmState>> =
+        verify.spec<PmModel, PmState, PmAct>(sound).explore(
+            verify.ExploreOptions { name: "pg_pool_standalone_spec", max_states: .Some(PM_MAX_STATES), deadlock: false },
+        )
+    assert space.is_exhausted()
+    let n_states: u64 = space.states_len()
+    assert n_states > 200u64
+
+    let saw_two_txs: bool = false
+    let saw_in_flight: bool = false
+    let saw_failed_tx: bool = false
+    let saw_free_tx: bool = false
+    let saw_tx_recycle: bool = false
+    let saw_stale_idle: bool = false
+    let saw_closed: bool = false
+    let acts: Vec<PmAct> = []
+    for i in 0u64..n_states {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        acts.clear()
+        pm_collect_actions(sound, s, mut acts)
+        if s.closed {
+            assert acts.len() == 0u64
+            saw_closed = true
+        } else {
+            assert acts.len() > 0u64
+        }
+        if (s.c0 is .TxHeld { .. }) && (s.c1 is .TxHeld { .. }) { saw_two_txs = true }
+        if pm_has_in_flight(s) { saw_in_flight = true }
+        if (s.t0 is .Idle { failed: true, .. }) || (s.t1 is .Idle { failed: true, .. }) { saw_failed_tx = true }
+        if (s.t0 is .Free) || (s.t1 is .Free) { saw_free_tx = true }
+        if (s.t0 is .Free) && (pm_step(sound, s, .BeginTx { conn: 0u8, tx: 0u8 }) is .Some(_)) {
+            saw_tx_recycle = true
+        }
+        if s.c0 is .Idle { epoch } && epoch < s.epoch { saw_stale_idle = true }
+        if s.c1 is .Idle { epoch } && epoch < s.epoch { saw_stale_idle = true }
+    }
+    assert saw_two_txs && saw_in_flight && saw_failed_tx && saw_free_tx && saw_tx_recycle && saw_stale_idle && saw_closed
+}
+
+test "model: standalone abstract PgPool spec catches real state-invariant mutants" {
+    pm_assert_caught(.LeakPermitOnDiscard, "permits", "leaked")
+    pm_assert_caught(.SkipPermitDecrement, "permits", "over-issued")
+    pm_assert_caught(.StaleEpochServedOnAcquire, "cache", "stale-epoch")
+    pm_assert_caught(.DoubleBindConnToTwoTxs, "tx", "duplicate-owner")
+    pm_assert_caught(.SkipTxRetireOnCommit, "tx", "dangling-owner")
+    pm_assert_caught(.LeaveTxHeldOnCommit, "tx", "count-mismatch")
+    pm_assert_caught(.LeaveIdleOnClose, "close", "not-drained")
+}
+
+// --- Real SUT randomized command-sequence test (PgPool + MockPg over SimNet) ---
+
+/// Shadow record for one open transaction against the real `PgPool`.
+@derive(Copy, Eq)
+priv struct SutTx {
+    priv id: u64,
+    priv failed: bool,
+}
+
+priv fn sut_active_count(tx0: Option<SutTx>, tx1: Option<SutTx>) -> u64 {
+    (if tx0 is .Some(_) { 1u64 } else { 0u64 }) + (if tx1 is .Some(_) { 1u64 } else { 0u64 })
+}
+
+priv fn sut_get_slot(tx0: Option<SutTx>, tx1: Option<SutTx>, slot: u8) -> Option<SutTx> {
+    if slot == 0u8 { tx0 } else { tx1 }
+}
+
+priv fn sut_pick_slot(tx0: Option<SutTx>, tx1: Option<SutTx>) -> Option<u8> needs { Gen } {
+    let has0: bool = tx0 is .Some(_)
+    let has1: bool = tx1 is .Some(_)
+    if has0 && has1 {
+        .Some(if Gen.bool() { 0u8 } else { 1u8 })
+    } else if has0 {
+        .Some(0u8)
+    } else if has1 {
+        .Some(1u8)
+    } else {
+        .None
+    }
+}
+
+priv fn sut_contains(xs: [u64], id: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == id { return true }
+    }
+    false
+}
+
+priv fn sut_exec(tx: sql.TxScope, query: str, params: [sql.Val], stmt_id: u64) -> Result<i64, sql.Error> needs { sql.Db } {
+    try {
+        match sql.Db.run(tx, .Exec, query, params, stmt_id)? {
+            .Exec { changes } => .Ok(changes),
+            .Rows { .. } => .Err(.Internal),
+        }
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn sut_query_count(tx: sql.TxScope, query: str, params: [sql.Val], stmt_id: u64) -> Result<u64, sql.Error> needs { sql.Db } {
+    try {
+        match sql.Db.run(tx, .Query, query, params, stmt_id)? {
+            .Rows { rows } => .Ok(rows.len()),
+            .Exec { .. } => .Err(.Internal),
+        }
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn sut_run_steps() -> bool needs { sql.Db, Pg, MockPg, Gen } {
+    let tx0: Option<SutTx> = .None
+    let tx1: Option<SutTx> = .None
+    let retired: Vec<u64> = []
+
+    for _step in 0u64..SUT_STEPS {
+        let active_n: u64 = sut_active_count(tx0, tx1)
+        let op: u64 = Gen.below(10u64)
+        if op == 0u64 {
+            // exec (auto-commit)
+            let r: Result<i64, sql.Error> = sut_exec(.Auto, "INSERT INTO t VALUES(?)", [sql.int(1i64)], 11u64)
+            if active_n == SUT_MAX_CONNS {
+                if r.err() != .Some(.Busy) { return false }
+            } else if r != .Ok(1i64) {
+                return false
+            }
+        } else if op == 1u64 {
+            // query (auto-commit)
+            let r: Result<u64, sql.Error> = sut_query_count(.Auto, "SELECT a FROM t WHERE id = ?", [sql.int(1i64)], 12u64)
+            if active_n == SUT_MAX_CONNS {
+                if r.err() != .Some(.Busy) { return false }
+            } else if r != .Ok(1u64) {
+                return false
+            }
+        } else if op == 2u64 || op == 3u64 {
+            // begin_tx
+            let br: Result<u64, sql.Error> = try { .Ok(sql.Db.begin(.Deferred)?) } catch { e => .Err(e) }
+            if active_n == SUT_MAX_CONNS {
+                if br.err() != .Some(.Busy) { return false }
+            } else {
+                let .Ok(id) = br else { return false }
+                if id == 0u64 || sut_contains(retired.view_of(), id) { return false }
+                if tx0 is .Some(a) && a.id == id { return false }
+                if tx1 is .Some(b) && b.id == id { return false }
+                let entry: SutTx = SutTx { id, failed: false }
+                if tx0 is .None { tx0 = .Some(entry) } else { tx1 = .Some(entry) }
+            }
+        } else if op == 4u64 {
+            // tx_exec
+            if sut_pick_slot(tx0, tx1) is .Some(slot) {
+                let .Some(cur) = sut_get_slot(tx0, tx1, slot) else { return false }
+                let r: Result<i64, sql.Error> = sut_exec(.In(cur.id), "UPDATE t SET v = ?", [sql.int(2i64)], 13u64)
+                if cur.failed {
+                    if r.err() != .Some(.Transaction) { return false }
+                } else if r != .Ok(1i64) {
+                    return false
+                }
+            }
+        } else if op == 5u64 {
+            // tx_fail (inject server error; tx enters/stays in aborted state)
+            if sut_pick_slot(tx0, tx1) is .Some(slot) {
+                let .Some(cur) = sut_get_slot(tx0, tx1, slot) else { return false }
+                MockPg.set_next_err("23505", "dup", "", "", 0u32)
+                let r: Result<i64, sql.Error> = sut_exec(.In(cur.id), "INSERT INTO t VALUES(1)", [], 14u64)
+                if r.err() != .Some(.UniqueViolation) { return false }
+                let updated: SutTx = SutTx { id: cur.id, failed: true }
+                if slot == 0u8 { tx0 = .Some(updated) } else { tx1 = .Some(updated) }
+            }
+        } else if op == 6u64 {
+            // tx_commit (failed tx rejects with Transaction and remains open for rollback)
+            if sut_pick_slot(tx0, tx1) is .Some(slot) {
+                let .Some(cur) = sut_get_slot(tx0, tx1, slot) else { return false }
+                let err: Option<sql.Error> = (try sql.Db.commit(cur.id)).err()
+                if cur.failed {
+                    if err != .Some(.Transaction) { return false }
+                } else {
+                    if err != .None { return false }
+                    retired.push(cur.id)
+                    if slot == 0u8 { tx0 = .None } else { tx1 = .None }
+                }
+            }
+        } else if op == 7u64 {
+            // tx_rollback (always succeeds and retires the tx id)
+            if sut_pick_slot(tx0, tx1) is .Some(slot) {
+                let .Some(cur) = sut_get_slot(tx0, tx1, slot) else { return false }
+                if (try sql.Db.rollback(cur.id)).err() != .None { return false }
+                retired.push(cur.id)
+                if slot == 0u8 { tx0 = .None } else { tx1 = .None }
+            }
+        } else if op == 8u64 {
+            // stale_tx_exec (retired or zero tx id must fail with Transaction)
+            let bad_id: u64 = if retired.len() > 0u64 { retired[Gen.below(retired.len())] } else { 0u64 }
+            if sut_exec(.In(bad_id), "SELECT 1", [], 0u64).err() != .Some(.Transaction) { return false }
+        } else {
+            // clear_stmt_caches
+            Pg.clear_stmt_caches()
+        }
+
+        let st: pool.Stats = Pg.stats()
+        let live: u64 = sut_active_count(tx0, tx1)
+        let connects: u64 = MockPg.connects()
+        let closes: u64 = MockPg.closes()
+        if st.max_size != SUT_MAX_CONNS || st.in_use != live || st.idle + st.in_use > SUT_MAX_CONNS {
+            return false
+        }
+        if connects < closes || connects - closes != st.idle + st.in_use {
+            return false
+        }
+    }
+    true
+}
+
+@trials(120)
+@seed(1346830593)
+prop "prop: real PgPool matches shadow model across random command sequences" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let net_ok: bool = try {
+            provide { MockPgNet() } {
+                let port: u16 = MockPg.port()
+                let db_ok: bool = false
+                let db_res: Result<(), sql.Error> = try {
+                    provide { Open(test_pool_cfg(port, SUT_MAX_CONNS, 8u64)) } {
+                        db_ok = sut_run_steps()
+                    }
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                // Leaving `Open` runs `PgPool.close`, rolling back any open txs and draining idle conns.
+                (db_res is .Ok(_)) && db_ok && MockPg.closes() == MockPg.connects()
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert net_ok && std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}

@@ -1,0 +1,615 @@
+/// Scalar/view/atomic/cell predicates, place projection range checks, and ownership-op agreement.
+namespace blood.prove;
+
+@inline
+priv fn req_rule(ok: bool, rule: compiler.VerifyRule) fails { compiler.InvalidBir } {
+    if !ok { fail compiler.InvalidBir { rule } }
+}
+
+priv fn node_is_uint(node: compiler.BirTypeNode) -> bool {
+    match node { compiler.BirTypeNode.Scalar { scalar } => compiler.is_int(scalar) && !compiler.is_signed_int(scalar), _ => false }
+}
+
+priv fn reg_is_uint(types: Vec<compiler.BirTypeNode>, regs: Vec<u32>, reg: u32) -> bool {
+    reg.to_u64() < regs.len() && { let t = regs[reg.to_u64()].to_u64(); t < types.len() && node_is_uint(types[t]) }
+}
+
+/// The value-type index of `reg`, refusing a register the function does not declare.
+priv fn reg_ty_idx(m: compiler.BirModule, regs: Vec<u32>, reg: u32, rule: compiler.VerifyRule) -> u64 fails { compiler.InvalidBir } {
+    req_rule(reg.to_u64() < regs.len(), rule)?
+    type_idx_rule(m, regs[reg.to_u64()], rule)?
+}
+
+/// Whether `reg` holds a scalar whose tag is `want`.
+priv fn reg_scalar(m: compiler.BirModule, regs: Vec<u32>, reg: u32, want: compiler.BirScalar, rule: compiler.VerifyRule) -> bool fails { compiler.InvalidBir } {
+    compiler.node_has_scalar(m.types[reg_ty_idx(m, regs, reg, rule)?], want)
+}
+
+/// Whether `node` is a `Str`, or a view whose element is one: `view str` reads, hashes and
+/// slices exactly like the `str` it borrows, so both spellings satisfy a string operand.
+priv fn node_is_str(m: compiler.BirModule, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Str => true
+        compiler.BirTypeNode.View { elem } => elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is compiler.BirTypeNode.Str
+        _ => false
+    }
+}
+
+/// Whether `node` is enum `def`, directly or through the one view that borrows it: a `switch` or
+/// an equality over a `view enum` reads the same tag a bare enum does. Exactly one `View` unwraps,
+/// so a cyclic `View { elem: itself }` in a malformed `m.types` answers instead of recursing.
+priv fn node_is_enum(m: compiler.BirModule, node: compiler.BirTypeNode, def: u32) -> bool {
+    match node {
+        compiler.BirTypeNode.Enum { def: d } => d == def
+        compiler.BirTypeNode.View { elem } => elem.to_u64() < m.types.len() && match m.types[elem.to_u64()] {
+            compiler.BirTypeNode.Enum { def: d } => d == def
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether `reg` holds a `Str` or a `view str`: every text *read* accepts both.
+priv fn reg_str(m: compiler.BirModule, regs: Vec<u32>, reg: u32, rule: compiler.VerifyRule) -> bool fails { compiler.InvalidBir } {
+    node_is_str(m, m.types[reg_ty_idx(m, regs, reg, rule)?])
+}
+
+/// Whether `reg` holds the owned `str` an op stores 24 bytes through. A `str` is a 24-byte
+/// `%areg_` cell `{ ptr, len, cap }`; a `view str` is a 16-byte `{ ptr, i64 }` SSA value with no
+/// cell behind it, so naming one as a `str` destination (or a parts source) writes or reads the
+/// wrong bytes.
+priv fn reg_owned_str(m: compiler.BirModule, regs: Vec<u32>, reg: u32, rule: compiler.VerifyRule) -> bool fails { compiler.InvalidBir } {
+    m.types[reg_ty_idx(m, regs, reg, rule)?] is compiler.BirTypeNode.Str
+}
+
+/// Whether every register in `ids` holds an unsigned 64-bit word.
+priv fn rt_u64_regs(m: compiler.BirModule, regs: Vec<u32>, ids: Vec<u32>, rule: compiler.VerifyRule) -> () fails { compiler.InvalidBir } {
+    for r in ids { req_rule(reg_scalar(m, regs, r, compiler.BirScalar.U64, rule)?, rule)? }
+}
+
+/// Whether a node is an i64-wide word: the one register shape an op writes a raw 64-bit clock
+/// reading into.
+priv fn node_is_i64(node: compiler.BirTypeNode) -> bool {
+    match node { compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U64 || scalar is compiler.BirScalar.I64, _ => false }
+}
+
+/// Whether a node is an i64-wide word or a one-field record over one (`std.time.Timestamp`):
+/// `WallNs` writes a bare i64 into a scalar register and through a pointer into the record, and
+/// refuses every other shape.
+priv fn node_is_i64_word(m: compiler.BirModule, abi: compiler.AbiMemo, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U64 || scalar is compiler.BirScalar.I64
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => {
+                let fs = m.structs[si.to_u64()].fields
+                fs.len() == 1 && fs[0].ty.to_u64() < m.types.len() && node_is_i64(m.types[fs[0].ty.to_u64()])
+            }
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+/// Whether a node is the `(u64, u64, u64)` word triple a parts op stores 24 bytes into. LLVM writes
+/// three i64s, so a 3-tuple of anything else (three pointers, three u32s) is malformed.
+priv fn node_is_parts(m: compiler.BirModule, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Tuple { items } =>
+            items.len() == 3 && for it in items {
+                if !(it.to_u64() < m.types.len() && m.types[it.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }) { break false }
+            } else { true }
+        _ => false
+    }
+}
+
+/// Whether a node is a value a runtime cell holds. A cell stores one heap value; a `mut` place, a
+/// `fn` or a `closure` is not one, and `CellLoad`/`CellStore` would copy or move the wrong bytes.
+priv fn node_is_cell_value(node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Mut { .. } | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.Closure { .. } => false
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
+        | compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. } | compiler.BirTypeNode.Tuple { .. }
+        | compiler.BirTypeNode.Array { .. } | compiler.BirTypeNode.Slice { .. } | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. }
+        | compiler.BirTypeNode.RuntimeCell { .. } => true
+    }
+}
+
+/// Whether a node is the `{ ptr, i64 }` an unchecked UTF-8 copy reads: `[u8]`, `view [u8]` or
+/// `view str` (the view a `str` argument arrives as).
+priv fn node_is_utf8_src(m: compiler.BirModule, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Slice { elem } => elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
+        compiler.BirTypeNode.View { elem } => elem.to_u64() < m.types.len() && match m.types[elem.to_u64()] {
+            compiler.BirTypeNode.Slice { elem: e } => e.to_u64() < m.types.len() && m.types[e.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
+            compiler.BirTypeNode.Str => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether a node is the register an `AtomWidth` atomic moves: a `Bool` rides the `U8` width, and a
+/// scalar must be that width, exactly as `write_atom_width` chose the width from the value's type.
+priv fn atom_width_holds(node: compiler.BirTypeNode, width: compiler.AtomWidth) -> bool {
+    match width {
+        compiler.AtomWidth.U8 => match node {
+            compiler.BirTypeNode.Bool => true
+            compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U8 || scalar is compiler.BirScalar.I8
+            _ => false
+        }
+        compiler.AtomWidth.U16 => match node { compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U16 || scalar is compiler.BirScalar.I16, _ => false }
+        compiler.AtomWidth.U32 => match node { compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U32 || scalar is compiler.BirScalar.I32, _ => false }
+        compiler.AtomWidth.U64 => match node { compiler.BirTypeNode.Scalar { scalar } => scalar is compiler.BirScalar.U64 || scalar is compiler.BirScalar.I64, _ => false }
+    }
+}
+
+/// Whether `node` is the exact unsigned scalar matching `width`, as `write_mmio_width` chose it.
+/// Signed integers are excluded as non-raw-unsigned representations (not for bit-pattern validity);
+/// `bool`, floats, and non-scalar types are refused.
+priv fn mmio_width_holds(node: compiler.BirTypeNode, width: compiler.AtomWidth) -> bool {
+    compiler.node_has_scalar(node, width.unsigned_scalar())
+}
+
+/// Whether a node is an order operand: `std.sync.Ordering`'s five unit variants, or a scalar
+/// holding a folded tag (the emitter folds a constant order and reads an enum order's tag).
+priv fn atom_order_holds(m: compiler.BirModule, abi: compiler.AbiMemo, node: compiler.BirTypeNode) -> bool {
+    match node {
+        compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+            Option.Some { value: ei } => {
+                let vs = m.enums[ei.to_u64()].variants
+                let want: [str; 5] = ["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"]
+                vs.len() == 5 && for i: u64 in 0..5 { if vs[i].fields.len() != 0 || vs[i].name != want[i] { break false } } else { true }
+            }
+            Option.None => false
+        }
+        compiler.BirTypeNode.Scalar { .. } => node_is_uint(node)
+        _ => false
+    }
+}
+
+/// Refuse the order register of an atomic op unless it holds `std.sync.Ordering`.
+priv fn atom_order_reg(m: compiler.BirModule, abi: compiler.AbiMemo, regs: Vec<u32>, reg: u32, rule: compiler.VerifyRule) -> () fails { compiler.InvalidBir } {
+    req_rule(atom_order_holds(m, abi, m.types[reg_ty_idx(m, regs, reg, rule)?]), rule)?
+}
+
+
+priv fn type_idx_rule(m: compiler.BirModule, ty: u32, rule: compiler.VerifyRule) -> u64 fails { compiler.InvalidBir } {
+    let i = ty.to_u64()
+    req_rule(i < m.types.len(), rule)?
+    i
+}
+
+priv fn req_variant_field(m: compiler.BirModule, abi: compiler.AbiMemo, def: u32, variant: u32, field: Option<u64>) -> Option<u32> fails { compiler.InvalidBir } {
+    req_rule(def.to_u64() < m.refs.len(), compiler.VerifyRule.VariantRange)?
+    let row = compiler.memo_enum_row(abi, def)
+    if row is Option.Some { value: ei } {
+        let e = m.enums[ei.to_u64()]
+        req_rule(variant.to_u64() < e.variants.len(), compiler.VerifyRule.VariantRange)?
+        if field is Option.Some { value: fi } { req_rule(fi < e.variants[variant.to_u64()].fields.len(), compiler.VerifyRule.FieldRange)? }
+    }
+    row
+}
+
+priv fn req_struct_field(m: compiler.BirModule, abi: compiler.AbiMemo, def: u32, field: u64) -> Option<u32> fails { compiler.InvalidBir } {
+    req_rule(def.to_u64() < m.refs.len(), compiler.VerifyRule.FieldRange)?
+    let row = compiler.memo_struct_row(abi, def)
+    if row is Option.Some { value: si } {
+        req_rule(field < m.structs[si.to_u64()].fields.len(), compiler.VerifyRule.FieldRange)?
+    }
+    row
+}
+
+priv fn is_mut_ty(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Mut
+}
+
+priv fn projs_deref_view(m: compiler.BirModule, start_ty: u32, projs: Vec<compiler.BirProj>, mut_only: bool) -> (bool, u32) {
+    let ty = start_ty
+    for p in projs {
+        match p {
+            compiler.BirProj.Deref { elem_ty, mutable } => {
+                if (!mut_only || mutable) && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.View { return (true, elem_ty) }
+                ty = elem_ty
+            }
+            compiler.BirProj.Field { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } | compiler.BirProj.Variant { field_ty, .. } => ty = field_ty
+            compiler.BirProj.Index { elem_ty, .. } => ty = elem_ty
+        }
+    }
+    (false, ty)
+}
+
+priv fn place_derefs_view(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place.projections.len() == 0 || place.root.to_u64() >= f.slots.len() { return false }
+    let (hit, _) = projs_deref_view(m, f.slots[place.root.to_u64()].ty, place.projections, false)
+    hit
+}
+
+priv fn place_writes_view(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place_derefs_view(m, f, place) { return true }
+    let ty = compiler.place_ty(f, place).to_u64()
+    ty < m.types.len() && m.types[ty] is compiler.BirTypeNode.View
+}
+
+/// Whether `node` is the one-field cell an atomic moves: the field at offset 0 is the word the op
+/// loads or stores, so a record with a second field would move bytes beside it.
+priv fn atom_cell_holds(m: compiler.BirModule, abi: compiler.AbiMemo, node: compiler.BirTypeNode, width: compiler.AtomWidth) -> bool {
+    match node {
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => {
+                let fs = m.structs[si.to_u64()].fields
+                fs.len() == 1 && fs[0].ty.to_u64() < m.types.len()
+                    && atom_width_holds(m.types[fs[0].ty.to_u64()], width)
+            }
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+/// Whether `place` is `std.sync`'s thread-id sentinel: a bare slot holding exactly the one-field
+/// `blood_tls_tid: u64` record [[compiler.is_sentinel_struct]] names. `llvm_rt_glue.blood` turns
+/// that address into `@__blood_tls_tid`, so the op reads the thread's id, an `i64`, and nothing
+/// else. The verifier and the emitter ask one rule, so a record either side leaves at its own
+/// address is never accepted here as the thread's id.
+priv fn atom_tid_sentinel(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place.projections.len() != 0 || place.root.to_u64() >= f.slots.len() { return false }
+    compiler.is_sentinel_struct(m, abi, f.slots[place.root.to_u64()].ty, compiler.TLS_TID_FIELD)
+}
+
+/// Whether an atomic target can carry the op's `width`. A place is the `AtomWidth`-matching
+/// scalar/bool it names, a one-field cell over one, or the `blood_tls_tid` sentinel a `U64` load
+/// reads; a write never goes through a `view`; an `Addr` is the `u64` the emitter ptrtoints.
+priv fn ty_is_interior_mut_cell(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.RuntimeCell { .. } => true
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(abi, def) {
+            Option.Some { value: si } => m.structs[si.to_u64()].interior_mut
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+priv fn place_in_interior_mut(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place.root.to_u64() >= f.slots.len() { return false }
+    let ty = f.slots[place.root.to_u64()].ty
+    let in_im = ty_is_interior_mut_cell(m, abi, ty)
+    for p in place.projections {
+        match p {
+            compiler.BirProj.Field { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } => ty = field_ty
+            compiler.BirProj.Variant { variant_idx, field_ty, .. } => {
+                if ty.to_u64() >= m.types.len() { return false }
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
+                        Option.Some { value: ei } => {
+                            let e = m.enums[ei.to_u64()]
+                            if variant_idx.to_u64() >= e.variants.len() { return false }
+                            if compiler.is_cell(e, m, variant_idx) { in_im = false }
+                        }
+                        Option.None => in_im = false
+                    }
+                    _ => return false
+                }
+                ty = field_ty
+            }
+            compiler.BirProj.Index { elem_ty, .. } => {
+                if ty.to_u64() >= m.types.len() { return false }
+                if !(m.types[ty.to_u64()] is compiler.BirTypeNode.Array) { in_im = false }
+                ty = elem_ty
+            }
+            compiler.BirProj.Deref { elem_ty, mutable } => {
+                if !mutable || ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is compiler.BirTypeNode.Mut) { return false }
+                in_im = false
+                ty = elem_ty
+            }
+        }
+        if ty_is_interior_mut_cell(m, abi, ty) { in_im = true }
+    }
+    in_im
+}
+
+priv fn atom_target_holds(m: compiler.BirModule, f: compiler.BirFunction, regs: Vec<u32>, target: compiler.AtomTarget, width: compiler.AtomWidth, writes: bool, abi: compiler.AbiMemo, rule: compiler.VerifyRule) -> () fails { compiler.InvalidBir } {
+    match target {
+        compiler.AtomTarget.Place { place } => {
+            if writes {
+                req_rule(!place_writes_view(m, f, place), compiler.VerifyRule.WriteBase)?
+                if place.root.to_u64() < f.slots.len() && f.slots[place.root.to_u64()].kind is compiler.BirSlotKind.ParamBorrow {
+                    req_rule(place_in_interior_mut(m, abi, f, place), compiler.VerifyRule.WriteBase)?
+                }
+            }
+            if atom_tid_sentinel(m, abi, f, place) {
+                req_rule(!writes && width is compiler.AtomWidth.U64, rule)?
+            } else {
+                let pn = m.types[type_idx_rule(m, compiler.place_ty(f, place), rule)?]
+                req_rule(atom_width_holds(pn, width) || atom_cell_holds(m, abi, pn, width), rule)?
+            }
+        }
+        compiler.AtomTarget.Addr { addr } => req_rule(reg_scalar(m, regs, addr, compiler.BirScalar.U64, rule)?, rule)?
+    }
+}
+
+priv fn place_forges_view_mut(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place.projections.len() == 0 || place.root.to_u64() >= f.slots.len() { return false }
+    let (hit, _) = projs_deref_view(m, f.slots[place.root.to_u64()].ty, place.projections, true)
+    hit
+}
+
+priv fn mem_derefs_view(m: compiler.BirModule, f: compiler.BirFunction, mem: compiler.BirMem) -> bool {
+    match mem {
+        compiler.BirMem.Root { at } => place_derefs_view(m, f, at)
+        compiler.BirMem.Through { at, path, .. } => {
+            if at.root.to_u64() >= f.slots.len() { return false }
+            let (hit, mid) = projs_deref_view(m, f.slots[at.root.to_u64()].ty, at.projections, false)
+            if hit { return true }
+            let (hit2, _) = projs_deref_view(m, mid, path, false)
+            hit2
+        }
+    }
+}
+
+/// Result of walking projections for a recursive heap-cell variant (`compiler.is_cell`):
+/// `Clean` traverses none, `Cell` crosses one, and `Bad` encounters an out-of-range variant or
+/// missing enum definition (reported as `OwnRule.Dimensions` so it fails closed without masking
+/// structural dimension errors).
+@derive(Copy)
+priv enum CellWalk { Clean, Cell, Bad }
+
+priv fn projs_deref_cell(m: compiler.BirModule, abi: compiler.AbiMemo, start_ty: u32, projs: Vec<compiler.BirProj>) -> (CellWalk, u32) {
+    let ty = start_ty
+    for p in projs {
+        match p {
+            compiler.BirProj.Variant { variant_idx, field_ty, .. } => {
+                if ty.to_u64() < m.types.len() {
+                    if m.types[ty.to_u64()] is compiler.BirTypeNode.Enum { def } {
+                        match compiler.memo_enum_row(abi, def) {
+                            Option.Some { value: ei } => {
+                                let e = m.enums[ei.to_u64()]
+                                if variant_idx.to_u64() >= e.variants.len() { return (CellWalk.Bad, field_ty) }
+                                if compiler.is_cell(e, m, variant_idx) { return (CellWalk.Cell, field_ty) }
+                            }
+                            Option.None => return (CellWalk.Bad, field_ty)
+                        }
+                    }
+                }
+                ty = field_ty
+            }
+            compiler.BirProj.Field { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } => ty = field_ty
+            compiler.BirProj.Deref { elem_ty, .. } | compiler.BirProj.Index { elem_ty, .. } => ty = elem_ty
+        }
+    }
+    (CellWalk.Clean, ty)
+}
+
+priv fn place_derefs_cell(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, place: compiler.BirPlace) -> CellWalk {
+    if place.projections.len() == 0 || place.root.to_u64() >= f.slots.len() { return CellWalk.Clean }
+    let (hit, _) = projs_deref_cell(m, abi, f.slots[place.root.to_u64()].ty, place.projections)
+    hit
+}
+
+priv fn mem_derefs_cell(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, mem: compiler.BirMem) -> CellWalk {
+    match mem {
+        compiler.BirMem.Root { at } => place_derefs_cell(m, abi, f, at)
+        compiler.BirMem.Through { at, path, .. } => {
+            if at.root.to_u64() >= f.slots.len() { return CellWalk.Clean }
+            let (hit, mid) = projs_deref_cell(m, abi, f.slots[at.root.to_u64()].ty, at.projections)
+            if !(hit is CellWalk.Clean) { return hit }
+            let (hit2, _) = projs_deref_cell(m, abi, mid, path)
+            hit2
+        }
+    }
+}
+
+priv fn projs_ranges_bir(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, start_ty: u32, projs: Vec<compiler.BirProj>) -> u32 fails { compiler.InvalidBir } {
+    let ty = start_ty
+    let nt = m.types.len()
+    for proj in projs {
+        match proj {
+            compiler.BirProj.Field { field_idx, field_ty } => {
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Struct { def } => {
+                        if req_struct_field(m, abi, def, field_idx)? is Option.Some { value: si } {
+                            let st = m.structs[si.to_u64()]
+                            req_rule(!(st.repr is compiler.BirRepr.Union), compiler.VerifyRule.ProjectionBase)?
+                            req_rule(compiler.same_bir_ty(m, st.fields[field_idx].ty, field_ty), compiler.VerifyRule.ProjectionBase)?
+                        }
+                    }
+                    compiler.BirTypeNode.Tuple { items } => {
+                        req_rule(field_idx < items.len(), compiler.VerifyRule.FieldRange)?
+                        req_rule(compiler.same_bir_ty(m, items[field_idx], field_ty), compiler.VerifyRule.ProjectionBase)?
+                    }
+                    _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.FieldRange }
+                }
+                ty = field_ty
+            }
+            compiler.BirProj.UnionField { field_idx, field_ty } => {
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Struct { def } => {
+                        let Option.Some { value: si } = req_struct_field(m, abi, def, field_idx)? else { fail compiler.InvalidBir { rule: compiler.VerifyRule.ProjectionBase } }
+                        let st = m.structs[si.to_u64()]
+                        req_rule(st.repr is compiler.BirRepr.Union, compiler.VerifyRule.ProjectionBase)?
+                        req_rule(compiler.same_bir_ty(m, st.fields[field_idx].ty, field_ty), compiler.VerifyRule.ProjectionBase)?
+                    }
+                    _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.ProjectionBase }
+                }
+                ty = field_ty
+            }
+            compiler.BirProj.Variant { variant_idx, field_idx, field_ty } => {
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Enum { def } => {
+                        if req_variant_field(m, abi, def, variant_idx, Option.Some { value: field_idx })? is Option.Some { value: ei } {
+                            req_rule(compiler.same_bir_ty(m, m.enums[ei.to_u64()].variants[variant_idx.to_u64()].fields[field_idx].ty, field_ty), compiler.VerifyRule.ProjectionBase)?
+                        }
+                    }
+                    _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.VariantRange }
+                }
+                ty = field_ty
+            }
+            compiler.BirProj.Index { index, elem_ty, .. } => {
+                req_rule(index.to_u64() < f.reg_types.len(), compiler.VerifyRule.UseRange)?
+                let ity = f.reg_types[index.to_u64()].to_u64()
+                req_rule(ity < nt && node_is_uint(m.types[ity]), compiler.VerifyRule.ProjectionBase)?
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Buf { elem } =>
+                        req_rule(compiler.same_bir_ty(m, elem_ty, elem), compiler.VerifyRule.ProjectionBase)?
+                    _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.ProjectionBase }
+                }
+                ty = elem_ty
+            }
+            compiler.BirProj.Deref { elem_ty, mutable } => {
+                match m.types[ty.to_u64()] {
+                    compiler.BirTypeNode.View { elem } => {
+                        req_rule(compiler.same_bir_ty(m, elem_ty, elem), compiler.VerifyRule.DerefBase)?
+                        req_rule(!mutable, compiler.VerifyRule.WriteBase)?
+                    }
+                    compiler.BirTypeNode.Mut { elem } => {
+                        req_rule(compiler.same_bir_ty(m, elem_ty, elem), compiler.VerifyRule.DerefBase)?
+                        req_rule(!compiler.view_is_pair(m, elem), compiler.VerifyRule.DerefBase)?
+                        // Lowering stamps every `Deref` of a `mut` reference `mutable`; a shared one would
+                        // pass for a repointable view in `own_repoints_view`.
+                        req_rule(mutable, compiler.VerifyRule.WriteBase)?
+                    }
+                    _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.DerefBase }
+                }
+                ty = elem_ty
+            }
+        }
+        req_rule(ty.to_u64() < nt, compiler.VerifyRule.ProjectionBase)?
+    }
+    ty
+}
+
+/// Validate every projection hop of `place` against `m`'s nominal and type tables.
+priv fn place_ranges_bir(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, place: compiler.BirPlace) fails { compiler.InvalidBir } {
+    let ty = f.slots[place.root.to_u64()].ty
+    req_rule(ty.to_u64() < m.types.len(), compiler.VerifyRule.ProjectionBase)?
+    let _ = projs_ranges_bir(m, abi, f, ty, place.projections)?
+}
+
+priv fn lane_slice_elem_ok(tn: compiler.BirTypeNode, en: compiler.BirTypeNode, typed: bool) -> bool {
+    if !typed { return compiler.node_has_scalar(en, compiler.BirScalar.U8) }
+    match tn { compiler.BirTypeNode.Simd { lane, .. } => compiler.node_has_scalar(en, lane), _ => en is compiler.BirTypeNode.Bool }
+}
+
+/// Every bare-slot ID and `BirPlace` a closed `BirOp` names, checked against `f`'s slots and `m`'s
+/// nominal tables. Both visitors (`compiler.any_op_bare_slot` and `compiler.any_op_place`) are
+/// exhaustive over `BirOp` with no wildcard, and `LaneOp.place` is tied to its kind so a
+/// destination cannot go missing or appear where nothing writes.
+priv fn verify_op_places(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, op: compiler.BirOp) fails { compiler.InvalidBir } {
+    let ns = f.slots.len()
+    if compiler.any_op_bare_slot(op, |slot| slot.to_u64() >= ns) {
+        fail compiler.InvalidBir { rule: compiler.VerifyRule.PlaceRoot }
+    }
+    if op is compiler.BirOp.LaneOp { kind, place, .. } {
+        req_rule(kind.stores_place() == (place is Option.Some), compiler.VerifyRule.LanePlace)?
+    }
+    let any_proj = false
+    if compiler.any_op_place(op, |place, _| {
+        if place.root.to_u64() >= ns { return true }
+        if place.projections.len() != 0 { any_proj = true }
+        false
+    }) { fail compiler.InvalidBir { rule: compiler.VerifyRule.PlaceRoot } }
+    if any_proj {
+        let err: Option<compiler.VerifyRule> = Option.None
+        let _ = compiler.any_op_place(op, |place, acc| {
+            if place.projections.len() != 0 {
+                try {
+                    place_ranges_bir(m, abi, f, place)?
+                    let is_mut_arg = match acc {
+                        compiler.BirPlaceAccess.Call { convention } | compiler.BirPlaceAccess.StackCapture { convention } => !(convention is compiler.ParamConvention.Read)
+                        compiler.BirPlaceAccess.Read | compiler.BirPlaceAccess.Write | compiler.BirPlaceAccess.BufSliceWrite
+                        | compiler.BirPlaceAccess.AtomicWrite | compiler.BirPlaceAccess.Lend | compiler.BirPlaceAccess.AtomicAddr => false
+                    }
+                    if is_mut_arg {
+                        req_rule(!place_derefs_view(m, f, place), compiler.VerifyRule.WriteBase)?
+                    }
+                } catch {
+                    compiler.InvalidBir { rule } => { err = Option.Some(rule); return true }
+                }
+            }
+            false
+        })
+        if err is Option.Some(rule) { fail compiler.InvalidBir { rule } }
+    }
+}
+
+priv fn own_mem_ranges(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, mem: compiler.BirMem) fails { compiler.InvalidBir } {
+    match mem {
+        compiler.BirMem.Root { at } => { req_rule(at.root.to_u64() < f.slots.len(), compiler.VerifyRule.PlaceRoot)?; place_ranges_bir(m, abi, f, at)? }
+        compiler.BirMem.Through { at, path, .. } => {
+            req_rule(at.root.to_u64() < f.slots.len(), compiler.VerifyRule.PlaceRoot)?
+            let start_ty = f.slots[at.root.to_u64()].ty
+            req_rule(start_ty.to_u64() < m.types.len(), compiler.VerifyRule.ProjectionBase)?
+            let mid_ty = projs_ranges_bir(m, abi, f, start_ty, at.projections)?
+            let _ = projs_ranges_bir(m, abi, f, mid_ty, path)?
+        }
+    }
+}
+
+/// LLVM executes the ownership row in place of the ordinary op. SSA, type
+/// and dominance checks on that op count only if it names the same operands.
+fn vb_ownership_agrees(op: compiler.BirOp, own: compiler.OwnershipOp) -> bool {
+    match own {
+        compiler.OwnershipOp.Read { dst, access } | compiler.OwnershipOp.Copy { dst, access } =>
+            op is compiler.BirOp.LoadPlace { dst: d, place } && dst == d && vb_access_is(access, place)
+        compiler.OwnershipOp.Take { dst, access } => match access {
+            compiler.BirMem.Root { at } => match op {
+                compiler.BirOp.TakeSlot { dst: d, slot } => dst == d && slot == at.root && at.projections.len() == 0
+                compiler.BirOp.LoadPlace { dst: d, place } => dst == d && own_place_eq(at, place)
+                _ => false
+            }
+            compiler.BirMem.Through => false
+        }
+        compiler.OwnershipOp.CopyReg { dst, src } =>
+            op is compiler.BirOp.Copy { dst: d, src: r } && dst == d && compiler.operand_reg(src) == r && !(src is compiler.BirValueUse.Consume)
+        compiler.OwnershipOp.Fill { access, src } | compiler.OwnershipOp.Replace { access, src } =>
+            op is compiler.BirOp.StorePlace { place, src: r } && compiler.operand_reg(src) == r && !(src is compiler.BirValueUse.Inspect) && vb_access_is(access, place)
+        // A projected drop names just the root on DropSlot; the ownership
+        // row carries the projection and must not guard a partial drop.
+        compiler.OwnershipOp.Drop { access, flag, reuse } => match access {
+            compiler.BirMem.Root { at } | compiler.BirMem.Through { at } =>
+                op is compiler.BirOp.DropSlot { slot } && slot == at.root && reuse is Option.None && (flag is Option.None || at.projections.len() == 0)
+        }
+        compiler.OwnershipOp.DropValue { src } => op is compiler.BirOp.ContractEnd && src is compiler.BirValueUse.Consume
+        compiler.OwnershipOp.BeginEdit | compiler.OwnershipOp.CommitEdit | compiler.OwnershipOp.ScopeEnd
+        | compiler.OwnershipOp.Lend | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End => false
+    }
+}
+
+fn vb_access_is(access: compiler.BirMem, place: compiler.BirPlace) -> bool {
+    match access {
+        compiler.BirMem.Root { at } | compiler.BirMem.Through { at } => own_place_eq(at, place)
+    }
+}
+
+priv fn verify_own_ranges(m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, op: compiler.OwnershipOp) fails { compiler.InvalidBir } {
+    let nr = f.reg_types.len()
+    match op {
+        compiler.OwnershipOp.Read { dst, access, .. } | compiler.OwnershipOp.Copy { dst, access } => {
+            req_rule(dst.to_u64() < nr, compiler.VerifyRule.UseRange)?; own_mem_ranges(m, abi, f, access)?
+        }
+        compiler.OwnershipOp.Take { dst, access } | compiler.OwnershipOp.BeginEdit { dst, access, .. } => {
+            req_rule(dst.to_u64() < nr, compiler.VerifyRule.UseRange)?; own_mem_ranges(m, abi, f, access)?
+            req_rule(!mem_derefs_view(m, f, access), compiler.VerifyRule.WriteBase)?
+        }
+        compiler.OwnershipOp.CopyReg { dst, src } => {
+            req_rule(dst.to_u64() < nr && compiler.operand_reg(src).to_u64() < nr, compiler.VerifyRule.UseRange)?
+        }
+        compiler.OwnershipOp.Lend { access, kind, .. } => {
+            own_mem_ranges(m, abi, f, access)?
+            if kind is compiler.BirLoanKind.Mut { req_rule(!mem_derefs_view(m, f, access), compiler.VerifyRule.WriteBase)? }
+        }
+        compiler.OwnershipOp.Drop { access, .. } => {
+            own_mem_ranges(m, abi, f, access)?; req_rule(!mem_derefs_view(m, f, access), compiler.VerifyRule.WriteBase)?
+        }
+        compiler.OwnershipOp.LendValue { src, .. } => req_rule(src.to_u64() < nr, compiler.VerifyRule.UseRange)?
+        compiler.OwnershipOp.Fill { access, src } | compiler.OwnershipOp.Replace { access, src } | compiler.OwnershipOp.CommitEdit { access, src, .. } => {
+            own_mem_ranges(m, abi, f, access)?; req_rule(compiler.operand_reg(src).to_u64() < nr, compiler.VerifyRule.UseRange)?
+            req_rule(!mem_derefs_view(m, f, access), compiler.VerifyRule.WriteBase)?
+        }
+        compiler.OwnershipOp.DropValue { src } => req_rule(compiler.operand_reg(src).to_u64() < nr, compiler.VerifyRule.UseRange)?
+        compiler.OwnershipOp.ScopeEnd { slots } => for s in slots { req_rule(s.to_u64() < f.slots.len(), compiler.VerifyRule.PlaceRoot)? }
+        compiler.OwnershipOp.End { .. } => ()
+    }
+}

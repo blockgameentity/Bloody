@@ -1,0 +1,2783 @@
+namespace bfd
+
+pub fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// A fresh empty unique root under the host temporary directory.
+pub fn fresh(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix(name)?
+    std.r#test.TempDir.keep(move d)
+}
+
+/// A tree with a nested `.gitignore` (`*.rs` with `!main.rs`), a negated log rule, an `.ignore`
+/// that adds one, an exclude file, a hidden directory and an ignored `build/`.
+pub fn fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "src/nested"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".hid"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+    std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\n!keep.log\nbuild/\n"))?
+    std.sys.Fs.write(std.path.join(root, ".ignore"), bytes("secret.txt\n"))?
+    std.sys.Fs.write(std.path.join(root, ".git/info/exclude"), bytes("scratch.txt\n"))?
+    std.sys.Fs.write(std.path.join(root, "src/.gitignore"), bytes("*.rs\n!main.rs\n"))?
+    for leaf in ["keep.log", "a.log", "README.md", "scratch.txt", "secret.txt", "build/x.rs", ".hid/h.txt", "src/main.rs", "src/nested/deep.rs", "src/nested/a.log", "src/nested/keep.log"] {
+        std.sys.Fs.write(std.path.join(root, leaf), bytes("x"))?
+    }
+}
+
+pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, std.sys.Clock, std.sys.Process } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words { raw.push(bytes_from_slice(w)) }
+    exec_raw_words(raw)
+}
+
+/// Normalizes Windows `\\` separators to `/` in test assertions while leaving POSIX filenames untouched.
+pub fn norm_test_path(move s: str) -> str {
+    if !std.os.windows() { return s }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+/// Sorted paths relative to the search root.
+pub fn search(mut args: Vec<str>, pattern: str, root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError, std.Malformed, Fault, regex.Refused } {
+    args.push(pattern.clone())
+    args.push(root.clone())
+    let opts: Options = parse(args)?
+    let pat: Pattern = Pattern.compile(opts.pattern, opts.kind, opts.case, opts.reach)?
+    let res: ParRunOutcome = serial_search_capture(opts, pat)?
+    let text: str = res.captured.to_str()?
+    let all: Vec<str> = text.split("\n")
+    let out: Vec<str> = Vec.new()
+    for i in 0..all.len() {
+        if all[i].len > root.len { out.push(norm_test_path(all[i][root.len + 1..all[i].len].clone())) }
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    out
+}
+
+pub fn same(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+/// Whether `root` is a directory once an explicit root's symlink is followed.
+fn root_is_dir(root: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { walk.root_stat(root)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+pub fn run_chmod_bfd(mode: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn mk_symlink_bfd(target: str, link_path: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link_path)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// The parallel run's records in the order the walk emitted them (no sort), so a test can assert
+/// the depth-first queue's own order.
+fn par_capture(args: [str], pattern: str, root: str, workers: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys }
+    fails { std.sys.IoError, Malformed, Fault, regex.Refused }
+{
+    walk_test_par_run(args, pattern, root, workers)?.0
+}
+
+fn par_capture_sorted(args: [str], pattern: str, root: str, workers: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys }
+    fails { std.sys.IoError, Malformed, Fault, regex.Refused }
+{
+    let out: Vec<str> = par_capture(args, pattern, root, workers)?
+    out.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    out
+}
+
+fn bfd_win_set_hidden(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if std.os.windows() {
+        let cmd: std.sys.Command = std.sys.command("attrib")
+        std.sys.arg(mut cmd, "+h")
+        std.sys.arg(mut cmd, path)
+        try {
+            let _o: std.sys.Output = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+    } else {
+        false
+    }
+}
+
+pub fn walk_test_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for ln in text.split("\n") {
+        if ln.len > 0 { n += 1 }
+    }
+    n
+}
+
+/// One parallel run: its records (root cut off, emission order), the workers it used, and the
+/// ignore snapshots it leaked (`0` when every job was consumed).
+fn walk_test_par_run(
+    args: [str], pattern: str, root: str, workers: u64,
+) -> (Vec<str>, u64, u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys }
+    fails { std.sys.IoError, Malformed, Fault, regex.Refused }
+{
+    let words: Vec<str> = Vec.with_capacity(args.len + 2)
+    for a in args { words.push(a.clone()) }
+    words.push(pattern.clone())
+    words.push(root.clone())
+    let opts: Options = parse(words)?
+    opts.threads = workers
+    opts.color = resolve_color_mode(opts.color)
+    let pat: Pattern = compile_pattern(opts)?
+    let plan: walk.FdPlan = resolve_par_plan(opts.threads)
+    let res: ParRunOutcome = par_search_capture(opts, pat, plan)?
+    let text: str = res.captured.to_str()?
+    let all: Vec<str> = text.split("\n")
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        if all[i].len > root.len { out.push(norm_test_path(all[i][root.len + 1..all[i].len].clone())) }
+    }
+    (out, res.workers, res.dig_live)
+}
+
+fn walk_test_sorted(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = v.clone()
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    out
+}
+
+/// Whether `got` is exactly the first `got.len()` records of `all`.
+fn walk_test_prefix(got: Vec<str>, all: Vec<str>) -> bool {
+    if got.len() > all.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != all[i] { return false }
+    }
+    true
+}
+
+fn walk_test_dev(path: str) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = std.os.lstat(path)?
+        .Some(std.sys.stat_dev(st))
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+/// `text` matched as `p` sees it on `flavor`: the walk's own form, separator fold included.
+pub fn span_as(flavor: std.path.PathFlavor, p: Pattern, text: str) -> Option<Span> {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    pattern_span_in(flavor, p, text, text, mut scratch)
+}
+
+/// `mkfifo`/`mknod` for the special-file kinds `-t` must name: no `std.sys.Fs` op creates either,
+/// and a test that cannot make one cannot prove the filter reads `st_mode` at all.
+@target(os: "linux", os: "macos")
+priv extern service SpecialFileSys {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn mknod(path: std.ffi.CStr, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknod";
+}
+
+/// `S_IFSOCK` with `0o600`: the mode `mknod` needs to publish a socket node.
+priv const TEST_SOCKET_MODE: u32 = 49536u32
+
+/// Denies every access to the directory `path` (its own `chmod 000`), so listing its parent still
+/// works while `opendir` and `fstatat` on it fail: the one observable a probe leaves.
+fn probe_lock_dir(path: str) -> bool needs { std.os.Libc } {
+    let d: std.os.DirFd = try { std.os.DirFd.open_dir(path)? } catch { std.os.Errno { .. } => return false }
+    try {
+        std.os.fchmod(d.borrow().raw_fd(), 0u32)?
+        std.os.DirFd.close_quiet(move d)
+        true
+    } catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move d)
+            false
+        },
+    }
+}
+
+/// Restores `0o700` so the tree can be removed.
+fn probe_unlock_dir(path: str) needs { std.os.Libc } {
+    let d: std.os.DirFd = try { std.os.DirFd.open_dir(path)? } catch { std.os.Errno { .. } => return }
+    let _ = try { std.os.fchmod(d.borrow().raw_fd(), 448u32)?; true } catch { std.os.Errno { .. } => false }
+    std.os.DirFd.close_quiet(move d)
+}
+
+/// `text`'s lines, sorted: parallel walk order is nobody's promise.
+pub fn probe_lines_sorted(text: str) -> Vec<str> {
+    let all: Vec<str> = text.split("\n")
+    let out: Vec<str> = Vec.with_capacity(all.len())
+    for i in 0..all.len() {
+        if all[i].len > 0 { out.push(all[i].clone()) }
+    }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    out
+}
+
+/// One `bfd` run with the tape cleared: its exit code, stdout and stderr.
+pub fn probe_run(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, std.sys.Clock, std.sys.Process } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc: u8 = exec_words(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (rc, out, err)
+}
+
+/// `args` must run, print exactly `want_out` and say nothing on stderr.
+pub fn probe_expect(args: Vec<str>, want_out: str) needs { std.r#test.Asserts, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, std.sys.Clock, std.sys.Process } fails { std.Malformed } {
+    let (rc, out, err) = probe_run(args)?
+    assert rc == 0u8
+    assert err == ""
+    assert out == want_out
+}
+
+test "an explicit symlinked root is followed to the directory it names" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.windows() {
+            let dir: str = provide { std.sys.SystemEnv } { std.r#test.tmp_root()? }
+            assert root_is_dir(dir)
+            return
+        }
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_symroot")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let target: str = std.path.join(root, "target")
+        let link: str = std.path.join(root, "link")
+        std.sys.Fs.make_dir_all(target)?
+        assert mk_symlink_bfd(target, link)
+        assert root_is_dir(link)
+    }
+}
+
+test "an unreadable ignore file contributes no rules instead of ending the walk" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_badignore")? }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".gitignore"))?
+        std.sys.Fs.write(std.path.join(root, "kept.txt"), bytes("x"))?
+        assert same(search(mut ["-t", "f"], "", root)?, ["kept.txt"])
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an entry that cannot be stated is not empty, and does not end the walk" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let missing: str = std.path.join(provide { std.sys.SystemEnv } { std.r#test.tmp_root()? }, "bfd-test-missing/zz")
+        assert (try empty_entry_raw(missing, std.sys.FileKind.File, false)) is .Err
+        assert (try empty_entry_raw(missing, std.sys.FileKind.Dir, false)) is .Err
+    }
+}
+
+test "the walk applies nested, negated, .ignore and .git/info/exclude rules" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_walk")? }
+        fixture(root)?
+        assert same(search(mut ["-t", "f"], "", root)?, ["README.md", "keep.log", "src/main.rs", "src/nested/keep.log"])
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "the root's ignore files reach the walker's rule stack" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_rules")? }
+        fixture(root)?
+        // The root's ignore files reach the shared raw walk's rule stack, which is what every
+        // engine below (serial and parallel) reads its verdicts from.
+        let opts: Options = parse(["-t", "f", "", root.clone()])?
+        let wo: walk.RawOptions = walk.RawOptions.from_strs(opts.roots.clone())
+        wo.hidden = opts.hidden
+        wo.no_ignore = opts.no_ignore
+        wo.gitignore = walk.GitIgnorePolicy.RepoOnly
+        wo.tool = walk.ToolIgnore.FdIgnore
+        wo.max_depth = opts.max_depth
+        wo.excludes = opts.excludes.clone()
+        wo.enter_git = true
+        if !opts.no_ignore { wo.global_ignore = walk.resolve_global_ignore_env() }
+        let rw: walk.RawWalk = walk.RawWalk.new(wo)
+        assert rw.next() is Option.Some { value: walk.RawEntry { .. } }
+        assert rw.ig.mark().1 == 5
+        assert rw.ig.ignored("a.log", .File)
+        assert rw.ig.ignored("scratch.txt", .File)
+        assert !rw.ig.ignored("keep.log", .File)
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "-H shows hidden entries and -I drops every ignore file" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_hidden")? }
+        fixture(root)?
+        let hidden: Vec<str> = search(mut ["-H", "-t", "f"], "", root)?
+        assert hidden.len() == 9
+        assert hidden.contains(".git/info/exclude")
+        assert hidden.contains(".hid/h.txt")
+        let raw: Vec<str> = search(mut ["-I", "-t", "f"], "", root)?
+        assert raw.len() == 10
+        assert raw.contains("a.log")
+        assert raw.contains("scratch.txt")
+        assert raw.contains("build/x.rs")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "depth bounds, empty entries, extensions and results caps" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_depth")? }
+        fixture(root)?
+        assert same(search(mut ["-d", "1", "-t", "f"], "", root)?, ["README.md", "keep.log"])
+        assert same(search(mut ["--min-depth", "3", "-t", "f"], "", root)?, ["src/nested/keep.log"])
+        assert same(search(mut ["-t", "d"], "", root)?, ["src/", "src/nested/"])
+        assert same(search(mut ["-e", "md", "-t", "f"], "", root)?, ["README.md"])
+        assert same(search(mut ["-e", ".log", "-t", "f"], "", root)?, ["keep.log", "src/nested/keep.log"])
+        std.sys.Fs.write(std.path.join(root, "empty.txt"), [])?
+        assert search(mut ["-t", "e"], "", root)?.contains("empty.txt")
+        assert search(mut ["--max-results", "2", "-t", "f"], "", root)?.len() == 2
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a tree past the old 256 cap walks whole with no depth note" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        // The cap is a runaway guard now, far past any real tree: 300 levels is past the 256 this
+        // walk used to stop at, and every file below it is listed with no depth note.
+        assert walk.MAX_DEPTH == 4096
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_deep300")? }
+        let dir: str = root.clone()
+        for i in 0..300u64 {
+            dir = std.path.join(dir, "d")
+            std.sys.Fs.create_dir(dir)?
+            std.sys.Fs.write(std.path.join(dir, "f$i.txt"), bytes("x"))?
+        }
+        let opts: Options = parse(["-t", "f", "", root.clone()])?
+        let pat: Pattern = Pattern.compile(opts.pattern, opts.kind, opts.case, opts.reach)?
+        let res: ParRunOutcome = serial_search_capture(opts, pat)?
+        assert res.count == 300u64
+        assert res.diags.len() == 0
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "quiet and --max-results stop walking immediately without listing later subtrees" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_stop")? }
+        std.sys.Fs.write(std.path.join(root, "a.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "b.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "c.txt"), bytes("x"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "zzz/.gitignore"))?
+        std.sys.Fs.write(std.path.join(root, "zzz/d.txt"), bytes("x"))?
+
+        // -q stops on the first matching entry and never enters zzz/ (whose dir .gitignore sets bad).
+        let qo: Options = parse(["-q", "-t", "f", "", root.clone()])?
+        let qp: Pattern = Pattern.compile(qo.pattern, qo.kind, qo.case, qo.reach)?
+        let qres: ParRunOutcome = serial_search_capture(qo, qp)?
+        assert qres.found && qres.count == 1u64 && qres.captured.len() == 0
+        assert qres.diags.len() == 0
+
+        // --max-results 2 stops on the 2nd match without touching c.txt or zzz/.
+        let mo: Options = parse(["--max-results", "2", "-t", "f", "", root.clone()])?
+        let mp: Pattern = Pattern.compile(mo.pattern, mo.kind, mo.case, mo.reach)?
+        let mres: ParRunOutcome = serial_search_capture(mo, mp)?
+        assert mres.found && mres.count == 2u64
+        assert mres.diags.len() == 0
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an early -1 or --max-results stop leaves no descriptor behind" {
+    if !std.os.linux() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_stopleak")? }
+        // One chain 24 directories deep with the only match at the bottom: a stop there leaves
+        // every ancestor's descriptor and ignore checkpoint on the depth-first stack.
+        let dir: str = root.clone()
+        for i in 0..24u64 {
+            dir = std.path.join(dir, "d")
+            std.sys.Fs.create_dir(dir)?
+        }
+        std.sys.Fs.write(std.path.join(dir, "leaf.txt"), bytes("x"))?
+        let before: u64 = std.sys.Fs.list("/proc/self/fd")?.len()
+        let one: Options = parse(["-1", "leaf", root.clone()])?
+        let op: Pattern = Pattern.compile(one.pattern, one.kind, one.case, one.reach)?
+        let one_res: ParRunOutcome = serial_search_capture(one, op)?
+        assert one_res.found && one_res.count == 1u64
+        assert one_res.diags.len() == 0
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+        let capped: Options = parse(["--max-results", "1", "", root.clone()])?
+        let cp: Pattern = Pattern.compile(capped.pattern, capped.kind, capped.case, capped.reach)?
+        let cap_res: ParRunOutcome = serial_search_capture(capped, cp)?
+        assert cap_res.found && cap_res.count == 1u64
+        assert cap_res.diags.len() == 0
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a full descriptor table releases an ancestor frame and reopens by path" {
+    if !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_evict")? }
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/b"))?
+        let opts: Options = parse(["-t", "d", "", root.clone()])?
+        let pat: Pattern = Pattern.compile(opts.pattern, opts.kind, opts.case, opts.reach)?
+        let w: SerialWalk = SerialWalk.new(opts, pat, OutMode.Capture, "")
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len)
+        rb.push_str(root)
+        w.full.clear()
+        w.full.push_bytes(rb.view_of())
+        let before: u64 = std.sys.Fs.list("/proc/self/fd")?.len()
+        let d0: std.os.DirFd = std.os.DirFd.open_path_bytes(rb.view_of(), true)?
+        let flen: u64 = w.full.len()
+        let mark0 = walk.DirIgnore.checkpoint(w.dig)
+        w.frames.push(SerFrame {
+            fd_raw: .Some(std.os.DirFd.into_raw(move d0)), depth: 0u64, disp_len: 0u64, full_len: flen,
+            kid_start: 0u64, kid_end: 0u64, kid_at: 0u64, bytes_start: 0u64, mark: mark0, scanned: true,
+        })
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before + 1u64
+        // Releasing the frame's descriptor closes it and marks the frame path-only, so a later pop
+        // and a drained stack never close or reuse it.
+        assert w.evict_open_fd(0u64)
+        assert w.frames[0u64].fd_raw is .None
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+        assert !w.evict_open_fd(0u64)
+        w.drain_frames()
+        assert w.frames.len() == 0u64
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "-E honors leading-slash root anchors and trailing-slash directory rules end to end" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_excl")? }
+        std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/build"))?
+        std.sys.Fs.write(std.path.join(root, "build/a.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "sub/build/b.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "sub/keep.txt"), bytes("x"))?
+        assert same(search(mut ["-E", "/build", "-t", "f"], "", root)?, ["sub/build/b.txt", "sub/keep.txt"])
+        std.sys.Fs.remove_tree(std.path.join(root, "sub/build"))?
+        std.sys.Fs.write(std.path.join(root, "sub/build"), bytes("x"))?
+        assert same(search(mut ["-E", "build/", "-t", "f"], "", root)?, ["sub/build", "sub/keep.txt"])
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "global gitignore, parent .gitignore, brace/class globs, and MAX_DEPTH = 4096" {
+    assert walk.MAX_DEPTH == 4096
+    provide { std.sys.SystemFs } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_global")? }
+        let home: str = std.path.join(root, "home")
+        let xdg: str = std.path.join(root, "xdg")
+        let repo: str = std.path.join(root, "repo")
+        let sub: str = std.path.join(repo, "sub")
+        let plain: str = std.path.join(root, "plain")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".config/git"))?
+        std.sys.Fs.make_dir_all(std.path.join(xdg, "git"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(plain)?
+
+        std.sys.Fs.write(std.path.join(home, ".config/git/ignore"), bytes("*.home\n*.swp\n"))?
+        std.sys.Fs.write(std.path.join(xdg, "git/ignore"), bytes("*.swp\n"))?
+        std.sys.Fs.write(std.path.join(home, ".my_ignore"), bytes("*.swp\n*.bak\n"))?
+        std.sys.Fs.write(std.path.join(repo, ".gitignore"), bytes("parent.tmp\n*.{c,h}\n*.[oa]\n!keep.c\n!keep.swp\n"))?
+        for f in [
+            "drop.bak", "drop.home", "drop.swp", "gen.c", "gen.h",
+            "keep.c", "keep.swp", "keep.txt", "lib.a", "lib.s", "mod.o", "parent.tmp",
+        ] {
+            std.sys.Fs.write(std.path.join(sub, f), bytes("x"))?
+        }
+        std.sys.Fs.write(std.path.join(plain, "drop.swp"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(plain, "keep.txt"), bytes("x"))?
+
+        provide { walk.DarwinBulkSys, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+            // HOME fallback (~/.config/git/ignore) + ancestor .gitignore (*.{c,h}, *.[oa], negations).
+            std.sys.Env.Test.set("HOME", home.clone())
+            assert same(
+                search(mut ["-t", "f"], "", sub)?,
+                ["drop.bak", "keep.c", "keep.swp", "keep.txt", "lib.s"],
+            )
+            // XDG_CONFIG_HOME/git/ignore overrides HOME fallback.
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg.clone())
+            assert same(
+                search(mut ["-t", "f"], "", sub)?,
+                ["drop.bak", "drop.home", "keep.c", "keep.swp", "keep.txt", "lib.s"],
+            )
+            // ~/.gitconfig core.excludesFile overrides XDG_CONFIG_HOME.
+            std.sys.Fs.write(
+                std.path.join(home, ".gitconfig"),
+                bytes("[core]\n\texcludesFile = ~/.my_ignore\n"),
+            )?
+            assert same(
+                search(mut ["-t", "f"], "", sub)?,
+                ["drop.home", "keep.c", "keep.swp", "keep.txt", "lib.s"],
+            )
+            // Outside a git repository, global gitignore does not apply.
+            assert same(search(mut ["-t", "f"], "", plain)?, ["drop.swp", "keep.txt"])
+            // --no-ignore skips resolve_global_ignore entirely and exposes every file.
+            assert search(mut ["--no-ignore", "-t", "f"], "", sub)?.len() == 12
+            // -g brace and bracket class globs work end to end.
+            assert same(search(mut ["-I", "-g", "-t", "f"], "*.{c,h}", sub)?, ["gen.c", "gen.h", "keep.c"])
+            assert same(search(mut ["-I", "-g", "-t", "f"], "*.[oa]", sub)?, ["lib.a", "mod.o"])
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "fast no-ignore walk matches zero-alloc ext_ok, -p literal folded/exact, and color spans" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fast_edge")? }
+        std.sys.Fs.make_dir_all(std.path.join(root, "SubDir"))?
+        std.sys.Fs.write(std.path.join(root, "SubDir/Alpha.RS"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "SubDir/beta.rs"), bytes("x"))?
+        if !std.os.windows() {
+            std.sys.Fs.write(std.path.join(root, "trailing."), bytes("x"))?
+        }
+        std.sys.Fs.write(std.path.join(root, ".dotonly"), bytes("x"))?
+        assert same(search(mut ["-u", "-t", "f", "-e", "rs"], "", root.clone())?, ["SubDir/Alpha.RS", "SubDir/beta.rs"])
+        assert same(search(mut ["-u", "-t", "f", "-p"], "subdir/alpha", root.clone())?, ["SubDir/Alpha.RS"])
+        assert same(search(mut ["-u", "-t", "f", "-p", "-s"], "subdir/alpha", root.clone())?, [])
+        assert same(search(mut ["-u", "-t", "f", "-p", "-s"], "SubDir/Alpha", root.clone())?, ["SubDir/Alpha.RS"])
+        // Single-file root works on the fast no-ignore path too.
+        let one: str = std.path.join(root, "SubDir/beta.rs")
+        let o: Options = parse(["-u", "-t", "f", "beta", one.clone()])?
+        let pat: Pattern = Pattern.compile(o.pattern, o.kind, o.case, o.reach)?
+        let res: ParRunOutcome = serial_search_capture(o, pat)?
+        assert res.found && res.count == 1u64
+        assert res.captured.to_str()? == "$one\n"
+        assert !ext_ok(["rs"], "")
+        assert !ext_ok(["rs"], ".")
+        assert !ext_ok(["rs"], "..")
+        assert !ext_ok(["rs"], ".rs")
+        assert ext_ok([""], "trailing.")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "-d 0 / --max-depth 0 stops before descending on both default and fast paths" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_d0")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        fixture(root.clone())?
+        // Parsing distinguishes omitted (.None) from explicit 0 (.Some(0)), and honors last_wins.
+        let p_none: Options = parse([])?
+        assert p_none.max_depth is .None
+        let p_zero: Options = parse(["-d", "0"])?
+        assert p_zero.max_depth is .Some(0)
+        let p_long: Options = parse(["--max-depth=0"])?
+        assert p_long.max_depth is .Some(0)
+        let p_lw0: Options = parse(["-d", "3", "-d", "0"])?
+        assert p_lw0.max_depth is .Some(0)
+        let p_lw1: Options = parse(["-d", "0", "-d", "1"])?
+        assert p_lw1.max_depth is .Some(1)
+        // Directory root yields zero matches and does not descend on default, -I, -u, or --min-depth 0.
+        assert same(search(mut ["-d", "0"], "", root.clone())?, [])
+        assert same(search(mut ["--max-depth", "0"], "", root.clone())?, [])
+        assert same(search(mut ["-I", "-d", "0"], "", root.clone())?, [])
+        assert same(search(mut ["-u", "-d", "0"], "", root.clone())?, [])
+        assert same(search(mut ["--min-depth", "0", "-d", "0"], "", root.clone())?, [])
+        assert same(search(mut ["-d", "2", "-d", "0"], "", root.clone())?, [])
+        assert same(search(mut ["-d", "0", "-d", "1", "-t", "f"], "", root.clone())?, ["README.md", "keep.log"])
+        assert exec_words(["-d", "0", "", root.clone()]) == 0u8
+        assert exec_words(["-q", "-d", "0", "", root.clone()]) == 1u8
+        assert exec_words(["-u", "-d", "0", "", root.clone()]) == 0u8
+        // A broken .gitignore inside root is never opened when -d 0 skips listing the directory.
+        let bad_ig_dir: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_d0_nolist")? }
+        defer { let _ = try std.sys.Fs.remove_tree(bad_ig_dir) }
+        std.sys.Fs.make_dir_all(std.path.join(bad_ig_dir, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(bad_ig_dir, ".gitignore"))?
+        assert exec_words(["-d", "0", "", bad_ig_dir.clone()]) == 0u8
+        // A missing root still fails even with -d 0 (`fd` exits 1 when no root could be searched).
+        let d0_missing: str = std.path.join(provide { std.sys.SystemEnv } { std.r#test.tmp_root()? }, "bfd-test-d0-missing-root")
+        assert exec_words(["-d", "0", "", d0_missing]) == 1u8
+        // A PATH that is a file is refused even when `-d 0` would never list its parent.
+        let one: str = std.path.join(root, "README.md")
+        assert exec_words(["-d", "0", "", one.clone()]) == 1u8
+    }
+}
+
+test ".fdignore outranks .ignore, scopes rules to their own directory, and -I drops it" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "node_modules/pkg"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hid"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\n"))?
+        std.sys.Fs.write(std.path.join(root, ".ignore"), bytes("!a.log\n"))?
+        std.sys.Fs.write(
+            std.path.join(root, ".fdignore"),
+            bytes("*.log\n*.bak\n!keep.bak\nnode_modules/\n/anchored.txt\n"),
+        )?
+        std.sys.Fs.write(std.path.join(root, "sub/.fdignore"), bytes("*.tmp\n"))?
+        for f in [
+            "a.log", "keep.bak", "x.bak", "anchored.txt", "top.tmp",
+            "sub/anchored.txt", "sub/keep.txt", "sub/x.tmp", "sub/y.txt",
+            "node_modules/pkg/i.js", ".hid/h.txt",
+        ] {
+            std.sys.Fs.write(std.path.join(root, f), bytes("x"))?
+        }
+        // `.ignore` whitelists a.log but `.fdignore` outranks it and hides it again; `.fdignore`'s
+        // own `!keep.bak` keeps that one while `*.bak` drops the other; `/anchored.txt` is rooted at
+        // the directory holding the file, so `sub/anchored.txt` survives; and `sub/.fdignore`'s
+        // `*.tmp` never reaches `top.tmp`.
+        assert same(
+            search(mut ["-t", "f"], "", root.clone())?,
+            ["keep.bak", "sub/anchored.txt", "sub/keep.txt", "sub/y.txt", "top.tmp"],
+        )
+        // -I drops every ignore file, `.fdignore` included.
+        let raw: Vec<str> = search(mut ["-I", "-t", "f"], "", root.clone())?
+        assert raw.len() == 10
+        assert raw.contains("a.log") && raw.contains("x.bak") && raw.contains("sub/x.tmp")
+        // -H shows the `.fdignore` files themselves, as fd does.
+        assert search(mut ["-H", "-t", "f"], "", root.clone())?.contains("sub/.fdignore")
+    }
+}
+
+test "bfd never reads ripgrep's .rgignore (fd 10.5.2 parity)" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_rgignore")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.write(std.path.join(root, ".rgignore"), bytes("*.txt\nsub/\n"))?
+        std.sys.Fs.write(std.path.join(root, "sub/.rgignore"), bytes("*.log\n"))?
+        for f in ["hello.txt", "note.md", "sub/keep.txt", "sub/deep.log"] {
+            std.sys.Fs.write(std.path.join(root, f), bytes("x"))?
+        }
+        // `.rgignore` is ripgrep's private file: fd 10.5.2 never reads it, so `*.txt` and the
+        // `sub/`/`*.log` the root and nested files would hide stay visible to bfd too.
+        assert same(
+            search(mut ["-t", "f"], "", root.clone())?,
+            ["hello.txt", "note.md", "sub/deep.log", "sub/keep.txt"],
+        )
+    }
+}
+
+test ".fdignore ! rules revive .gitignore/.ignore hits, including a directory, and beat ancestors" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore_git")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "build"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\nbuild/\n"))?
+        std.sys.Fs.write(std.path.join(root, ".ignore"), bytes("*.tmp\n"))?
+        std.sys.Fs.write(std.path.join(root, ".fdignore"), bytes("!keep.log\n!keep.tmp\n!build/\n"))?
+        for f in ["a.log", "keep.log", "note.tmp", "keep.tmp", "build/x.rs", "sub/keep.log"] {
+            std.sys.Fs.write(std.path.join(root, f), bytes("x"))?
+        }
+        // `.fdignore` sits above `.gitignore`/`.ignore`, so its `!` rules resurrect exactly what they
+        // name (and a whitelisted directory is entered, not pruned); the rest stays hidden.
+        assert same(
+            search(mut ["-t", "f"], "", root.clone())?,
+            ["build/x.rs", "keep.log", "keep.tmp", "sub/keep.log"],
+        )
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "root and child .fdignore ! rules outrank an ancestor's and a parent scope's rules" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let outer: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore_neg")? }
+        defer { let _ = try std.sys.Fs.remove_tree(outer) }
+        let root: str = std.path.join(outer, "inner")
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.write(std.path.join(outer, ".fdignore"), bytes("*.o\n*.aa\n*.bb\n"))?
+        std.sys.Fs.write(std.path.join(root, ".fdignore"), bytes("*.log\n!keep.o\n!keep.aa\n"))?
+        std.sys.Fs.write(std.path.join(root, "sub/.fdignore"), bytes("*.tmp\n!keep.tmp\n!keep.log\n!keep.bb\n"))?
+        for f in [
+            "x.o", "keep.o", "x.aa", "keep.aa", "a.log", "keep.log", "x.bb",
+            "sub/note.tmp", "sub/keep.tmp", "sub/keep.log", "sub/keep.bb",
+            "sub/deep/keep.tmp", "sub/deep/keep.log",
+        ] {
+            std.sys.Fs.write(std.path.join(root, f), bytes("x"))?
+        }
+        // Ancestor hides every *.o/*.aa; the root's later `!` rules restore two. The root hides
+        // *.log while sub/.fdignore's later `!` rules restore its subtree only, hiding everything else.
+        assert same(
+            search(mut ["-t", "f"], "", root.clone())?,
+            ["keep.aa", "keep.o", "sub/deep/keep.log", "sub/deep/keep.tmp", "sub/keep.bb", "sub/keep.log", "sub/keep.tmp"],
+        )
+        std.sys.Fs.remove_tree(outer)?
+    }
+}
+
+test ".fdignore prunes an ignored directory before opening it, and a broken .fdignore is reported" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore_prune")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "node_modules/pkg/.gitignore"))?
+        std.sys.Fs.write(std.path.join(root, ".fdignore"), bytes("node_modules/\n"))?
+        std.sys.Fs.write(std.path.join(root, "top.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "node_modules/pkg/index.js"), bytes("x"))?
+        // A directory named .gitignore inside the pruned subtree: entering pkg would treat it as an
+        // unreadable ignore file and record a walk error, so an empty bad set proves the prune.
+        std.sys.Fs.write(std.path.join(root, "node_modules/pkg/.gitignore/nope"), bytes("x"))?
+        assert same(search(mut ["-t", "f"], "", root.clone())?, ["top.txt"])
+        let opts: Options = parse(["-t", "f", "", root.clone()])?
+        let pat: Pattern = Pattern.compile(opts.pattern, opts.kind, opts.case, opts.reach)?
+        let res: ParRunOutcome = serial_search_capture(opts, pat)?
+        assert res.diags.len() == 0
+
+        // A directory in place of .fdignore must be reported on stderr (while exiting 0 like fd).
+        let bad: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore_bad")? }
+        defer { let _ = try std.sys.Fs.remove_tree(bad) }
+        std.sys.Fs.make_dir_all(std.path.join(bad, ".fdignore"))?
+        std.sys.Fs.write(std.path.join(bad, "ok.txt"), bytes("x"))?
+        provide { std.sys.Stdio.Capture } {
+            assert exec_words(["--show-errors", "-t", "f", "", bad.clone()]) == 0u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(".fdignore could not be read")
+        }
+    }
+}
+
+test ".fdignore applies inside a non-UTF-8 directory and keeps raw paths lossless" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_fdignore_raw")? }
+        let leaf: std.bytes.Bytes = bytes_from_slice("dir_")
+        leaf.push_byte(0xfeu8)
+        defer {
+            raw_remove_child(root, leaf.view_of())
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+        let root_v: Vec<u8> = std.bytes.of_str(root)
+        let root_b: [u8] = root_v.view_of()
+        let d: std.bytes.Bytes = walk.join_path_bytes(root_b, leaf.view_of())
+        if !raw_mkdir(d.view_of()) { return }
+        let fd_file: std.bytes.Bytes = walk.join_path_bytes(d.view_of(), b".fdignore")
+        let drop_file: std.bytes.Bytes = walk.join_path_bytes(d.view_of(), b"drop.log")
+        let keep: std.bytes.Bytes = walk.join_path_bytes(d.view_of(), b"keep.txt")
+        assert raw_write_file(fd_file.view_of(), b"*.log\n")
+        assert raw_write_file(drop_file.view_of(), b"x")
+        assert raw_write_file(keep.view_of(), b"x")
+        let got: Vec<std.bytes.Bytes> = search_raw_entries([
+            bytes_from_slice("-t"), bytes_from_slice("f"),
+            bytes_from_slice(""), bytes_from_slice(root_b),
+        ])?
+        assert has_raw_item(got, keep.view_of())
+        assert !has_raw_item(got, drop_file.view_of())
+    }
+}
+
+test "an ancestor directory's .fdignore reaches a root below it" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_ancestor")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let deep: str = std.path.join(root, "inner/sub")
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.Fs.write(std.path.join(root, ".fdignore"), bytes("*.aa\n"))?
+        std.sys.Fs.write(std.path.join(root, "inner/.fdignore"), bytes("*.o\n"))?
+        std.sys.Fs.write(std.path.join(deep, "x.o"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(deep, "y.aa"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(deep, "z.txt"), bytes("x"))?
+        // Both ancestor levels apply, as in fd; -I turns them off.
+        assert same(search(mut ["-t", "f"], "", deep.clone())?, ["z.txt"])
+        assert search(mut ["-I", "-t", "f"], "", deep.clone())?.len() == 3
+    }
+}
+
+test "-t e acts as an AND modifier with -t f, -t d, and -t l" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_type_empty_and")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_d"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "full_d"))?
+        std.sys.Fs.write(std.path.join(root, "e.txt"), [])?
+        std.sys.Fs.write(std.path.join(root, "full.txt"), bytes("hi\n"))?
+        std.sys.Fs.write(std.path.join(root, "full_d/nonempty.txt"), bytes("x"))?
+        if !std.os.windows() {
+            assert mk_symlink_bfd("e.txt", std.path.join(root, "sym_e"))
+            assert same(search(mut ["-t", "l"], "", root.clone())?, ["sym_e"])
+        }
+
+        assert same(search(mut ["-t", "f", "-t", "e"], "", root.clone())?, ["e.txt"])
+        assert same(search(mut ["-t", "e", "-t", "f"], "", root.clone())?, ["e.txt"])
+        assert same(search(mut ["-t", "d", "-t", "e"], "", root.clone())?, ["empty_d/"])
+        assert same(search(mut ["-t", "f", "-t", "d", "-t", "e"], "", root.clone())?, ["e.txt", "empty_d/"])
+        // `fd 10.5.2`: `-t e` alone widens to empty files and directories, so beside `-t l` the
+        // emptiness gate still selects them (a link is never "empty" itself).
+        assert same(search(mut ["-t", "l", "-t", "e"], "", root.clone())?, ["e.txt", "empty_d/"])
+        assert same(search(mut ["-t", "e"], "", root.clone())?, ["e.txt", "empty_d/"])
+    }
+}
+
+test "-t x -t l and -t e -t l hold fd 10.5.2's probe-over-union model on both walks" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_type_probe_union")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_d"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "full_d"))?
+        std.sys.Fs.write(std.path.join(root, "full_d/hit.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "exec.sh"), bytes("#!/bin/sh\n"))?
+        std.sys.Fs.write(std.path.join(root, "plain.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "empty.txt"), [])?
+        std.sys.Fs.write(std.path.join(root, "empty_exec.sh"), [])?
+        assert run_chmod_bfd("755", std.path.join(root, "exec.sh"))
+        assert run_chmod_bfd("755", std.path.join(root, "empty_exec.sh"))
+        assert mk_symlink_bfd("exec.sh", std.path.join(root, "link_exec"))
+        assert mk_symlink_bfd("plain.txt", std.path.join(root, "link_plain"))
+        assert mk_symlink_bfd("no_such_target", std.path.join(root, "link_broken"))
+        assert mk_symlink_bfd("empty.txt", std.path.join(root, "link_empty"))
+        assert mk_symlink_bfd("empty_d", std.path.join(root, "link_dir"))
+
+        // `fd`: `-t x` is executable files, so it gates the union `-t x -t l` builds: a link to
+        // an 0644 file and a broken link never answer, while a link to an executable file and a
+        // link to a directory (whose mode is executable) do. `fd 10.5.2` prints exactly these.
+        assert same(search(mut ["-u", "-t", "x", "-t", "l"], "", root.clone())?, ["empty_exec.sh", "exec.sh", "link_dir", "link_exec"])
+        assert same(search(mut ["-u", "-t", "l", "-t", "x"], "", root.clone())?, ["empty_exec.sh", "exec.sh", "link_dir", "link_exec"])
+        assert same(par_capture_sorted(["-u", "-t", "x", "-t", "l"], "", root.clone(), 4u64)?, ["empty_exec.sh", "exec.sh", "link_dir", "link_exec"])
+
+        // `fd`: `-t e` alone widens to empty files and directories, and the emptiness gate then
+        // applies to that union beside `-t l` (a symlink is never "empty" itself).
+        assert same(search(mut ["-u", "-t", "e", "-t", "l"], "", root.clone())?, ["empty.txt", "empty_d/", "empty_exec.sh"])
+        assert same(search(mut ["-u", "-t", "l", "-t", "e"], "", root.clone())?, ["empty.txt", "empty_d/", "empty_exec.sh"])
+        assert same(par_capture_sorted(["-u", "-t", "e", "-t", "l"], "", root.clone(), 4u64)?, ["empty.txt", "empty_d/", "empty_exec.sh"])
+    }
+}
+
+test "unreadable subdir warns on stderr and exits 0 while unreadable root exits 1" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_unreadable_sub")? }
+        let sub_no: str = std.path.join(root, "no")
+        let root_no: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_unreadable_root")? }
+        defer {
+            let _ = run_chmod_bfd("755", sub_no.clone())
+            let _ = run_chmod_bfd("755", root_no.clone())
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(root_no)
+        }
+        std.sys.Fs.make_dir_all(sub_no.clone())?
+        std.sys.Fs.write(std.path.join(root, "ok.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(sub_no, "hidden_inside.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root_no, "inside_root.txt"), bytes("x"))?
+        assert run_chmod_bfd("000", sub_no.clone())
+        assert run_chmod_bfd("000", root_no.clone())
+
+        // Skip permission assertions only if running as root UID (where chmod 000 stays readable).
+        let can_bypass: bool = try { let _ = std.sys.Fs.read(std.path.join(sub_no, "hidden_inside.txt"))?; true } catch { std.sys.IoError { .. } => false }
+        if !can_bypass {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words(["--show-errors", "-t", "f", "", root.clone()]) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("ok.txt")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("could not be read")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words(["", root_no.clone()]) == 1u8
+            assert std.sys.Stdio.Capture.stderr_bytes().len() > 0u64
+        }
+    }
+}
+
+test "-E negation does not override .gitignore or hidden filtering in bfd" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_excl_neg")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hdir"))?
+        std.sys.Fs.write(std.path.join(root, ".git/HEAD"), bytes("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\n"))?
+        std.sys.Fs.write(std.path.join(root, "a.log"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, ".hidden.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, ".hdir/in.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "keep.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "drop.txt"), bytes("x"))?
+
+        // `-E '!*.log'` must NOT resurrect gitignored `a.log` (matching fd 10.5.2).
+        assert same(search(mut ["-t", "f", "-E", "!*.log"], "", root.clone())?, ["drop.txt", "keep.txt"])
+        // `-E '!.hidden*'` / `-E '!.git'` must NOT un-hide hidden files or `.git`.
+        assert same(
+            search(mut ["-t", "f", "-E", "!.hidden*", "-E", "!.hdir", "-E", "!.git", "-E", "!.git/**"], "", root.clone())?,
+            ["drop.txt", "keep.txt"],
+        )
+        // Within non-ignored visible entries, `-E '!keep.txt'` still cancels an earlier `-E '*.txt'`.
+        assert same(search(mut ["-t", "f", "-E", "*.txt", "-E", "!keep.txt"], "", root.clone())?, ["keep.txt"])
+    }
+}
+
+test "parallel walk (-j 2, -j 4, -j 8, auto) matches serial (-j 1) across ignores, .fdignore !, -E !, and types" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_par_parity")? }
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+        std.sys.Fs.write(std.path.join(root, ".git/info/exclude"), bytes("*.excl\n"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\nignored_dir/\n"))?
+        std.sys.Fs.write(std.path.join(root, ".ignore"), bytes("*.tmp\n"))?
+        std.sys.Fs.write(std.path.join(root, ".rgignore"), bytes("*.keep_rg\n"))?
+        std.sys.Fs.write(std.path.join(root, ".fdignore"), bytes("!revived.log\n!ignored_dir/\n"))?
+
+        for b in 0..8u64 {
+            let bdir: str = std.path.join(root, "branch_$b/nested")
+            std.sys.Fs.make_dir_all(bdir.clone())?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/.gitignore"), bytes("*.local_ign\n!kept_$b.local_ign\n"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/drop.local_ign"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/kept_$b.local_ign"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/drop.log"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/revived.log"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/drop.tmp"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/drop.excl"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/ok_$b.keep_rg"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/empty_$b.rs"), [])?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/nested/code_$b.RS"), bytes("fn x() {}"))?
+            std.sys.Fs.write(std.path.join(root, "branch_$b/.hid_$b"), bytes("h"))?
+        }
+        std.sys.Fs.make_dir_all(std.path.join(root, "ignored_dir/deep"))?
+        std.sys.Fs.write(std.path.join(root, "ignored_dir/deep/inside.rs"), bytes("ok"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_leaf_dir"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "shared_subrepo/.git"))?
+        std.sys.Fs.write(std.path.join(root, "shared_subrepo/.gitignore"), bytes("*.sub_ign\n!keep.sub_ign\n"))?
+        for sb in 0..16u64 {
+            let sd: str = std.path.join(root, "shared_subrepo/pkg_$sb/inner")
+            std.sys.Fs.make_dir_all(sd.clone())?
+            std.sys.Fs.write(std.path.join(sd, "drop.sub_ign"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(sd, "keep.sub_ign"), bytes("x"))?
+            std.sys.Fs.write(std.path.join(sd, "mod_$sb.rs"), bytes("x"))?
+        }
+        let _ = mk_symlink_bfd("../branch_0/nested/code_0.RS", std.path.join(root, "branch_1/sym_code.rs"))
+
+        let cases: Vec<Vec<str>> = [
+            [],
+            ["-u"],
+            ["-H"],
+            ["-I"],
+            ["-t", "f"],
+            ["-t", "d"],
+            ["-H", "-I", "-t", "l"],
+            ["-t", "e"],
+            ["-t", "f", "-t", "e"],
+            ["-e", "rs"],
+            ["-E", "*.RS", "-E", "!code_3.RS", "-E", "!*.log"],
+            ["-p"],
+            ["-a"],
+            ["-d", "2", "--min-depth", "2"],
+        ]
+        for ci in 0..cases.len() {
+            let pat_s: str = if ci == 11 { "nested/code_[0-9]" } else { "" }
+            let a1: Vec<str> = ["-j", "1"]
+            for f in cases[ci] { a1.push(f.clone()) }
+            let want_serial: Vec<str> = search(mut a1, pat_s, root)?
+            for w in [0u64, 1u64, 2u64, 4u64, 8u64] {
+                let got_par: Vec<str> = par_capture_sorted(cases[ci].view_of(), pat_s, root, w)?
+                assert same(got_par, want_serial)
+            }
+        }
+    }
+}
+
+test "parallel 8-worker >256 KiB output flushes whole lines with zero interleaving and matches -j 1" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_par_flush_64k")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        // 1,200 files with deliberately long names cross the same 256 KiB of output the old
+        // 4,000-file fixture did, while wall time drops from ~25 s to ~6 s: the fixture paid for
+        // 4,000 `open`+`write`+`close` syscalls on APFS, not for the bytes it printed.
+        for b in 0..12u64 {
+            let sub: str = std.path.join(root, "component_branch_${b}_retained_payload_segment_padded_for_a_long_path/deep_module_dir_with_an_explicitly_long_name_for_the_flush")
+            std.sys.Fs.make_dir_all(sub.clone())?
+            for k in 0..100u64 {
+                std.sys.Fs.write(std.path.join(sub, "artifact_entry_${b}_${k}_payload_generated_by_the_parallel_flush_fixture_with_extra_padding_to_cross_the_threshold.blood"), bytes("x"))?
+            }
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["-j", "1", "-t", "f", "", root.clone()]) == 0u8
+        let serial_text: str = std.sys.Stdio.Capture.stdout_text()?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["-j", "8", "-t", "f", "", root.clone()]) == 0u8
+        let par_text: str = std.sys.Stdio.Capture.stdout_text()?
+        assert par_text.len == serial_text.len && par_text.len > 262_144
+
+        let s_lines: Vec<str> = []
+        for ln in serial_text.split("\n") {
+            if ln.len > 0 { s_lines.push(ln.clone()) }
+        }
+        let p_lines: Vec<str> = []
+        let host_sep: str = if std.path.host_flavor() is std.path.PathFlavor.Windows { "\\" } else { "/" }
+        let pfx: str = "$root$host_sep"
+        for ln in par_text.split("\n") {
+            if ln.len > 0 {
+                assert ln.starts_with(pfx) && ln.ends_with("_payload_generated_by_the_parallel_flush_fixture_with_extra_padding_to_cross_the_threshold.blood")
+                p_lines.push(ln.clone())
+            }
+        }
+        assert p_lines.len() == 1200 && s_lines.len() == 1200
+        s_lines.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+        p_lines.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+        assert same(p_lines, s_lines)
+
+        if !std.os.windows() {
+            let locked: str = std.path.join(root, "component_branch_3_retained_payload_segment_padded_for_a_long_path/locked_sub")
+            std.sys.Fs.make_dir_all(locked.clone())?
+            std.sys.Fs.write(std.path.join(locked, "sec.blood"), bytes("x"))?
+            defer { let _ = run_chmod_bfd("755", locked.clone()) }
+            let locked_ok: bool = run_chmod_bfd("000", locked.clone())
+            let bypass: bool = !locked_ok || (try { let _ = std.sys.Fs.read(std.path.join(locked, "sec.blood"))?; true } catch { std.sys.IoError { .. } => false })
+            if !bypass {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert exec_words(["--show-errors", "-j", "8", "-t", "f", "", root.clone()]) == 0u8
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("could not be read")
+            }
+        }
+        assert p_lines.len() == 1200
+    }
+}
+
+test "-L / --follow traverses symlinked dirs and files, skips ancestor cycles, and keeps broken links as -t l" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_follow_links")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub_a"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub_b"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_dir"))?
+        std.sys.Fs.write(std.path.join(root, "real.txt"), bytes("hi"))?
+        std.sys.Fs.write(std.path.join(root, "empty.txt"), [])?
+        std.sys.Fs.write(std.path.join(root, "sub_a/in_a.txt"), bytes("a"))?
+        std.sys.Fs.write(std.path.join(root, "sub_b/in_b.txt"), bytes("b"))?
+
+        assert mk_symlink_bfd("real.txt", std.path.join(root, "link_file"))
+        assert mk_symlink_bfd("empty.txt", std.path.join(root, "link_empty_file"))
+        assert mk_symlink_bfd("empty_dir", std.path.join(root, "link_empty_dir"))
+        assert mk_symlink_bfd("sub_a", std.path.join(root, "sib_link"))
+        assert mk_symlink_bfd(root, std.path.join(root, "sub_a/cycle_root"))
+        assert mk_symlink_bfd("no_such_target", std.path.join(root, "broken_link"))
+
+        for w in [1u64, 4u64] {
+            let all_l: Vec<str> = par_capture_sorted(["-L"], "", root, w)?
+            assert same(all_l, [
+                "broken_link", "empty.txt", "empty_dir/", "link_empty_dir/", "link_empty_file",
+                "link_file", "real.txt", "sib_link/", "sib_link/in_a.txt",
+                "sub_a/", "sub_a/in_a.txt", "sub_b/", "sub_b/in_b.txt",
+            ])
+            assert same(
+                par_capture_sorted(["-L", "-t", "f"], "", root, w)?,
+                ["empty.txt", "link_empty_file", "link_file", "real.txt", "sib_link/in_a.txt", "sub_a/in_a.txt", "sub_b/in_b.txt"],
+            )
+            assert same(
+                par_capture_sorted(["-L", "-t", "d"], "", root, w)?,
+                ["empty_dir/", "link_empty_dir/", "sib_link/", "sub_a/", "sub_b/"],
+            )
+            assert same(
+                par_capture_sorted(["-L", "-t", "l"], "", root, w)?,
+                ["broken_link"],
+            )
+            assert same(
+                par_capture_sorted(["-L", "-t", "e"], "", root, w)?,
+                ["empty.txt", "empty_dir/", "link_empty_dir/", "link_empty_file"],
+            )
+            assert same(
+                par_capture_sorted(["-L", "-t", "f", "-t", "e"], "", root, w)?,
+                ["empty.txt", "link_empty_file"],
+            )
+        }
+        assert par_capture_sorted(["-L", "--max-results", "3", "-t", "f"], "", root, 4)?.len() == 3
+    }
+}
+
+test "the opened-dir cycle check fails closed and refuses every strict ancestor" {
+    let root_id: DevIno = DevIno { dev: 7u64, ino: 11u64 }
+    let sub_id: DevIno = DevIno { dev: 7u64, ino: 12u64 }
+    // A directory whose own stat failed may not descend (fail closed, never open).
+    assert !anc_may_descend(false, root_id, [])
+    // A directory that is one of its own strict ancestors is a cycle.
+    assert !anc_may_descend(true, root_id, [root_id, sub_id])
+    // A fresh directory under those ancestors is not.
+    assert anc_may_descend(true, sub_id, [root_id])
+}
+
+test "the opened-dir ancestor chain reuses a matching level and refuses the directory's own id deeper" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_open_anc")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        let root_dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move root_dir)
+        let sub_dir: std.os.DirFd = std.os.DirFd.open_dir(std.path.join(root, "sub"))?
+        defer std.os.DirFd.close_quiet(move sub_dir)
+        let root_id: DevIno = match dir_self_dev_ino(root_dir) {
+            .Some(id) => id,
+            .None => DevIno { dev: 0u64, ino: 0u64 },
+        }
+        assert root_id.ino != 0u64
+        let anc_mx: std.sync.Mutex<Vec<Vec<DevIno>>> = std.sync.Mutex.new([])
+        let first: Option<u32> = opened_dir_ancestor(anc_mx, [root_id], 0u32, 0u32, sub_dir)
+        let level: u32 = match first {
+            .Some(id) => id,
+            .None => 0u32,
+        }
+        assert level != 0u32
+        let reused: bool = match opened_dir_ancestor(anc_mx, [root_id], level, 0u32, sub_dir) {
+            .Some(id) => id == level,
+            .None => false,
+        }
+        assert reused
+        let refused: bool = match opened_dir_ancestor(anc_mx, [root_id], 0u32, level, sub_dir) {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert refused
+        let _tbl: Vec<Vec<DevIno>> = std.sync.Mutex.into_inner(move anc_mx)
+    }
+}
+
+test "-j 4 releases the ignore snapshot of a solely unreadable child directory" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_peel_err")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "parent/only"))?
+        // `parent`'s own ignore file publishes the snapshot its child `only` inherits.
+        std.sys.Fs.write(std.path.join(root, "parent/.ignore"), bytes("*.log\n"))?
+        std.sys.Fs.write(std.path.join(root, "parent/keep.txt"), bytes("x"))?
+        let only: str = std.path.join(root, "parent/only")
+        defer { let _ = run_chmod_bfd("755", only.clone()) }
+        assert run_chmod_bfd("000", only.clone())
+        let bypass: bool = try {
+            let _ = std.sys.Fs.read(std.path.join(only, "unreadable"))?; true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !bypass {
+            // `parent` peels inline and leaves `only` as the one seed, so the wrapper-peel loop
+            // opens it on Thread 0 and the read error must release the snapshot `parent` handed it.
+            let words: Vec<str> = ["-j", "4", "-t", "f", "", root.clone()]
+            let opts: Options = parse(words)?
+            opts.threads = 4u64
+            opts.color = resolve_color_mode(opts.color)
+            let pat: Pattern = compile_pattern(opts)?
+            let plan: walk.FdPlan = resolve_par_plan(opts.threads)
+            let res: ParRunOutcome = par_search_capture(opts, pat, plan)?
+            assert res.dig_live == 0u64
+            let keep_seen: bool = res.captured.to_str()?.contains("keep.txt")
+            assert keep_seen
+            let read_errs: u64 = 0u64
+            for d in res.diags {
+                match d {
+                    ParDiag.ReadErr(_) => read_errs += 1u64,
+                    ParDiag.DepthCap(_) => (),
+                    ParDiag.Loop(_) => (),
+                }
+            }
+            assert read_errs == 1u64
+        }
+    }
+}
+
+test "Windows global ignore falls back from HOME to USERPROFILE in both serial and parallel walks" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_win_userprofile")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let home: str = std.path.join(root, "profile")
+        let repo: str = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".config/git"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "sub"))?
+        std.sys.Fs.write(std.path.join(home, ".config/git/ignore"), bytes("*.win_ignored\n"))?
+        std.sys.Fs.write(std.path.join(repo, "keep.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(repo, "drop.win_ignored"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(repo, "sub/also_keep.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(repo, "sub/also_drop.win_ignored"), bytes("x"))?
+
+        // HOME unset, only USERPROFILE set (native Windows environment).
+        std.sys.Env.Test.set("USERPROFILE", home.clone())
+        assert same(search(mut ["-t", "f"], "", repo.clone())?, ["keep.txt", "sub/also_keep.txt"])
+        assert same(par_capture_sorted(["-t", "f"], "", repo.clone(), 4u64)?, ["keep.txt", "sub/also_keep.txt"])
+    }
+}
+
+test "Windows path helpers handle drive roots, bare C:, C:foo, backslash prefixes, UNC, verbatim paths, and literal separators" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+
+    // Dot-slash stripping: ./ everywhere, .\ only on Windows.
+    assert has_dotslash_in(posix, b"./a.txt")
+    assert !has_dotslash_in(posix, b".\\a.txt")
+    assert has_dotslash_in(win, b".\\a.txt")
+    assert has_dotslash_in(win, b"./a.txt")
+
+    // Root/absolute detection: POSIX only /, Windows handles drive-abs, UNC, verbatim, rooted;
+    // drive-relative C: and C:foo are NOT absolute/rooted!
+    assert is_abs_or_rooted_in(posix, b"/tmp/a")
+    assert !is_abs_or_rooted_in(posix, b"C:\\work")
+    assert is_abs_or_rooted_in(win, b"C:\\work")
+    assert is_abs_or_rooted_in(win, b"C:/work")
+    assert is_abs_or_rooted_in(win, b"\\\\server\\share")
+    assert is_abs_or_rooted_in(win, b"\\\\?\\C:\\work")
+    assert is_abs_or_rooted_in(win, b"\\rooted")
+    assert !is_abs_or_rooted_in(win, b"C:")
+    assert !is_abs_or_rooted_in(win, b"C:foo")
+    assert !is_abs_or_rooted_in(win, b"sub\\file.txt")
+
+    // Trailing separator preservation: Windows uses '\' consistently and never turns bare C: into C:\.
+    let e1: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:\\")
+    let e2: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:/")
+    let e3: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:\\dir\\")
+    let e4: std.bytes.Bytes = ensure_trailing_slash_in(win, b"\\\\?\\C:\\dir")
+    let e5: std.bytes.Bytes = ensure_trailing_slash_in(win, b"\\\\?\\C:\\dir\\")
+    let e6: std.bytes.Bytes = ensure_trailing_slash_in(posix, b"C:\\dir")
+    let e7: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:")
+    let e8: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:foo")
+    let e9: std.bytes.Bytes = ensure_trailing_slash_in(win, b"C:\\proj")
+    assert std.bytes.eq(e1.view_of(), b"C:\\")
+    assert std.bytes.eq(e2.view_of(), b"C:/")
+    assert std.bytes.eq(e3.view_of(), b"C:\\dir\\")
+    assert std.bytes.eq(e4.view_of(), b"\\\\?\\C:\\dir\\")
+    assert std.bytes.eq(e5.view_of(), b"\\\\?\\C:\\dir\\")
+    assert std.bytes.eq(e6.view_of(), b"C:\\dir/")
+    assert std.bytes.eq(e7.view_of(), b"C:")
+    assert std.bytes.eq(e8.view_of(), b"C:foo\\")
+    assert std.bytes.eq(e9.view_of(), b"C:\\proj\\")
+
+    // compute_shown_prefix_in on Windows: consistent '\' separators, bare C: & C:foo drive-relative handling.
+    let (_b1, s1) = compute_shown_prefix_in(win, b"C:\\proj", "D:\\cwd", false)
+    assert std.bytes.eq(s1.view_of(), b"C:\\proj\\")
+    let (_b2, s2) = compute_shown_prefix_in(win, b"C:\\", "D:\\cwd", false)
+    assert std.bytes.eq(s2.view_of(), b"C:\\")
+    let (_b3, s3) = compute_shown_prefix_in(win, b".\\", "", false)
+    assert s3.len() == 0u64
+    let (_b4, s4) = compute_shown_prefix_in(win, b".\\", "C:\\work", false)
+    assert std.bytes.eq(s4.view_of(), b"C:\\work\\")
+    let (_b5, s5) = compute_shown_prefix_in(win, b"\\\\?\\C:\\proj", "D:\\cwd", false)
+    assert std.bytes.eq(s5.view_of(), b"\\\\?\\C:\\proj\\")
+    let (b6, s6) = compute_shown_prefix_in(win, b"C:", "", false)
+    assert std.bytes.eq(b6.view_of(), b"C:") && std.bytes.eq(s6.view_of(), b"C:")
+    let (_b7, s7) = compute_shown_prefix_in(win, b"C:", "C:\\work", false)
+    assert std.bytes.eq(s7.view_of(), b"C:\\work\\")
+    let (_b8, s8) = compute_shown_prefix_in(win, b"C:foo", "C:\\work", false)
+    assert std.bytes.eq(s8.view_of(), b"C:\\work\\foo\\")
+    let (_b9, s9) = compute_shown_prefix_in(win, b"D:foo", "C:\\work", false)
+    assert std.bytes.eq(s9.view_of(), b"D:foo\\")
+
+    // resolve_abs_bytes_in for bare C:, same-drive C:foo, foreign-drive D:foo, and relative sub\a.txt.
+    let a1: std.bytes.Bytes = resolve_abs_bytes_in(win, "C:\\work", b"C:sub\\a.txt")
+    let a2: std.bytes.Bytes = resolve_abs_bytes_in(win, "C:\\work", b"C:")
+    let a3: std.bytes.Bytes = resolve_abs_bytes_in(win, "C:\\work", b"D:sub\\a.txt")
+    let a4: std.bytes.Bytes = resolve_abs_bytes_in(win, "C:\\work", b".\\sub\\a.txt")
+    assert std.bytes.eq(a1.view_of(), b"C:\\work\\sub\\a.txt")
+    assert std.bytes.eq(a2.view_of(), b"C:\\work")
+    assert std.bytes.eq(a3.view_of(), b"D:sub\\a.txt")
+    assert std.bytes.eq(a4.view_of(), b"C:\\work\\sub\\a.txt")
+
+    // pattern_has_separator_for: literal and glob \ are separators on Windows only; regex escapes like foo\.rs stay allowed!
+    let lit_bs: Options = parse(["-F", "a\\b"])?
+    assert !pattern_has_separator_for(lit_bs, .Linux)
+    assert pattern_has_separator_for(lit_bs, .Windows)
+    let glob_bs: Options = parse(["-g", "sub\\*.rs"])?
+    assert !pattern_has_separator_for(glob_bs, .Linux)
+    assert pattern_has_separator_for(glob_bs, .Windows)
+    let re_esc: Options = parse(["foo\\.rs"])?
+    assert !pattern_has_separator_for(re_esc, .Linux)
+    assert !pattern_has_separator_for(re_esc, .Windows)
+    if !std.os.windows() {
+        assert provide { std.os.Libc } { std.sys.enable_vt_out() }
+    }
+}
+
+/// A stale handle from a recycled slot must never touch the snapshot that reused it: no free, no
+/// read, no refcount bump.
+test "regression: DigBank rejects a stale generation handle on a reused slot" {
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let first: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(false), 1u64, 0u64)
+    assert first != 0u64
+    walk.release_dig(dig_mx, first)
+    let second: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(false), 1u64, 0u64)
+    assert second != first
+    // The freed slot's earlier handle is stale: it must not free, read or decrement the new one.
+    walk.release_dig(dig_mx, first)
+    walk.retain_dig(dig_mx, first, 3u64)
+    let bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    assert bank.live_slots() == 1
+    walk.bank_dec_one(mut bank, second)
+    assert bank.live_slots() == 0
+    // A second release of the last reference is a no-op, not an underflow.
+    walk.bank_dec_one(mut bank, second)
+    assert bank.live_slots() == 0
+}
+
+/// Zero, out-of-range and wrong-generation handles are all refused without an OOB read or a refcount
+/// underflow.
+test "regression: DigBank guards out-of-range, zero and double-decrement handles" {
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let id: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(false), 2u64, 0u64)
+    for bad in [0u64, id + 999_999, id + (1u64 << 32), id + (2u64 << 32)] {
+        walk.release_dig(dig_mx, bad)
+        walk.retain_dig(dig_mx, bad, 9)
+    }
+    let bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    // Exactly the two references it was published with are left.
+    walk.bank_dec_one(mut bank, id)
+    assert bank.live_slots() == 1
+    walk.bank_dec_one(mut bank, id)
+    assert bank.live_slots() == 0
+    walk.bank_dec_one(mut bank, id)
+    assert bank.live_slots() == 0
+}
+
+/// Reading a snapshot through a recycled slot's earlier handle answers a rule-less state instead of
+/// the live occupant's rules, and leaves the live snapshot's refcount alone.
+test "regression: DigBank reads a stale handle as rule-less, not the reused slot" {
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let first: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(false), 1u64, 0u64)
+    walk.release_dig(dig_mx, first)
+    let second: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(true), 1u64, 0u64)
+    let bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    let stale: walk.DirIgnore = bank.snapshot(first)
+    let live: walk.DirIgnore = bank.snapshot(second)
+    assert !stale.in_repo
+    assert !stale.has_rules()
+    assert live.in_repo
+    walk.bank_dec_one(mut bank, second)
+    assert bank.live_slots() == 0
+}
+
+/// A publish no queued job will hold must release the handle it replaces and answer `0` without
+/// parking a slot whose refcount nobody could ever drop.
+test "regression: DigBank zero init_refs releases the old handle without parking a slot" {
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let first: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(true), 1u64, 0u64)
+    assert first != 0u64
+    let none: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(false), 0u64, first)
+    assert none == 0u64
+    let bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    // The replaced snapshot is gone and the zero-ref one was never stored.
+    assert bank.live_slots() == 0
+    let fresh: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let nothing: u64 = walk.publish_and_release_dig(fresh, walk.DirIgnore.root(true), 0u64, 0u64)
+    assert nothing == 0u64
+    let empty: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move fresh)
+    assert empty.live_slots() == 0
+}
+
+/// Every cancel path hands its abandoned queue to `release_job_vec_digs`, which must drop one count
+/// per queued job and ignore the zero handle of a job that inherited no rules.
+test "regression: release_job_vec_digs frees every queued job's snapshot" {
+    let dig_mx: std.sync.Mutex<walk.DigBank> = std.sync.Mutex.new(walk.DigBank.new())
+    let dig: u64 = walk.publish_and_release_dig(dig_mx, walk.DirIgnore.root(true), 3u64, 0u64)
+    assert dig != 0u64
+    let jobs: [walk.DirJob] = [
+        walk.DirJob.root("/queued/a", 0u64, dig, false),
+        walk.DirJob.root("/queued/b", 0u64, 0u64, false),
+        walk.DirJob.root("/queued/c", 0u64, dig, false),
+    ]
+    release_job_vec_digs(dig_mx, jobs)
+    let bank: walk.DigBank = std.sync.Mutex.into_inner<walk.DigBank>(move dig_mx)
+    // The two queued jobs are gone; the publisher's own count is what is left.
+    assert bank.live_slots() == 1
+    walk.bank_dec_one(mut bank, dig)
+    assert bank.live_slots() == 0
+}
+
+/// `--max-results` stops the walk with child jobs still queued in the depth-first stack, each
+/// holding a count on the snapshot its parent published; the run must hand every one of them back.
+test "-j 4 --max-results releases the ignore snapshots of queued child jobs" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_dig_cancel")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        // The root's own rules never become a snapshot; a nested directory that adds a rule
+        // publishes one that every queued child takes a count on.
+        let pkg: str = std.path.join(root, "pkg")
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.Fs.write(std.path.join(pkg, ".ignore"), bytes("*.tmp\n"))?
+        for n in [
+            "c00", "c01", "c02", "c03", "c04", "c05",
+            "c06", "c07", "c08", "c09", "c10", "c11",
+        ] {
+            std.sys.Fs.make_dir_all(std.path.join(pkg, n))?
+            std.sys.Fs.write(std.path.join(pkg, std.path.join(n, "hit.txt")), bytes("x"))?
+        }
+        let opts: Options = parse(["-j", "4", "--max-results", "1", "hit.txt", root.clone()])?
+        opts.threads = 4u64
+        opts.color = resolve_color_mode(opts.color)
+        let pat: Pattern = compile_pattern(opts)?
+        let plan: walk.FdPlan = resolve_par_plan(opts.threads)
+        let res: ParRunOutcome = par_search_capture(opts, pat, plan)?
+        assert res.count == 1u64
+        assert res.dig_live == 0u64
+        // `--max-results 1` stays parallel now, so any worker's first match may win; what must
+        // hold is exactly one record from the tree and every queued child's snapshot handed back.
+        let shown: str = norm_test_path(std.text.trim(res.captured.to_str()?))
+        assert shown.starts_with(norm_test_path(std.path.join(root, "pkg/")))
+        assert shown.ends_with("/hit.txt")
+    }
+}
+
+test "serial (-j 1) and parallel (-j 4) agree on filtering and ANSI colour byte for byte" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_par_colour")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "src/nested"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "empty_dir"))?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), bytes("*.log\n"))?
+        std.sys.Fs.write(std.path.join(root, "alpha.rs"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "beta.RS"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "gamma.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "empty_file"), [])?
+        std.sys.Fs.write(std.path.join(root, "note.log"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, ".hidden_ms"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "src/nested/deep_entry.rs"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "src/nested/zen"), bytes("x"))?
+        let cases: Vec<Vec<str>> = [
+            ["-c", "always"],
+            ["-c", "always", "-t", "f"],
+            ["-c", "always", "-t", "d"],
+            ["-c", "always", "-t", "e"],
+            ["-c", "always", "-e", "rs"],
+            ["-c", "always", "-H"],
+            ["-c", "always", "-E", "*.txt"],
+            ["-c", "always", "-p"],
+        ]
+        for ci in 0..cases.len() {
+            // Case 1 matches leaves through a pattern, so its span is the one `-c always` colours.
+            let pat_s: str = if ci == 1 { "e" } else { "" }
+            let a1: Vec<str> = ["-j", "1"]
+            for f in cases[ci] { a1.push(f.clone()) }
+            let want: Vec<str> = search(mut a1, pat_s, root)?
+            for workers in [2u64, 4u64] {
+                let got: Vec<str> = par_capture_sorted(cases[ci].view_of(), pat_s, root, workers)?
+                assert same(got, want)
+            }
+            if ci == 1 {
+                let coloured: bool = false
+                for line in want { if line.contains("\x1b[1;32m") { coloured = true } }
+                assert coloured
+            }
+        }
+    }
+}
+
+/// The deterministic queue must visit a directory's children first-to-last: the scan pushes them so
+/// the stack's top is the first child. A double reversal still walked every entry, but it reached
+/// `z` first, which changed both the order and which file `--max-results 1` printed.
+test "-L -j 1 visits siblings a -> z at depth 2 and stops on the first for --max-results 1" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_dfs_order")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/s1"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/s2"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "b"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "c00"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "d"))?
+        std.sys.Fs.write(std.path.join(root, "a/s1/x.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "a/s2/y.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "b/b1.rs"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "c00/hit.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "d/hit.txt"), bytes("x"))?
+        // Depth 2 keeps `s1` before `s2`, and the whole run keeps `a` before `b`, `c00`, `d`.
+        let order: Vec<str> = par_capture(["-L", "-t", "f"], "", root.clone(), 1u64)?
+        assert same(order, ["a/s1/x.txt", "a/s2/y.txt", "b/b1.rs", "c00/hit.txt", "d/hit.txt"])
+        // The cap stops on the first record of that same order, not the last.
+        let first: Vec<str> = par_capture(["-L", "--max-results", "1", "-t", "f"], "", root.clone(), 1u64)?
+        assert same(first, ["a/s1/x.txt"])
+    }
+}
+
+test "Windows bfd and RawWalk hide FILE_ATTRIBUTE_HIDDEN files and dirs by default, show with -H while honoring .gitignore, and keep explicit hidden roots" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let win_ok: bool = if std.os.windows() {
+            let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_win_hidden")? }
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let hdir_p: str = std.path.join(root, "hdir")
+            let secret_p: str = std.path.join(root, "secret.txt")
+            let ign_p: str = std.path.join(root, "ign_secret.log")
+            let gi_p: str = std.path.join(root, ".gitignore")
+            std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+            std.sys.Fs.make_dir_all(hdir_p)?
+            std.sys.Fs.write(gi_p, bytes("*.log\n"))?
+            std.sys.Fs.write(std.path.join(root, "plain.txt"), bytes("x"))?
+            std.sys.Fs.write(secret_p, bytes("x"))?
+            std.sys.Fs.write(ign_p, bytes("x"))?
+            std.sys.Fs.write(std.path.join(hdir_p, "inside.txt"), bytes("x"))?
+            let (s1, s2, s3, s4): (bool, bool, bool, bool) = provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+                (
+                    bfd_win_set_hidden(secret_p),
+                    bfd_win_set_hidden(hdir_p),
+                    bfd_win_set_hidden(ign_p),
+                    bfd_win_set_hidden(gi_p),
+                )
+            }
+
+            // Default (serial & parallel): hides secret.txt, hdir, hdir/inside.txt, ign_secret.log.
+            let def1: Vec<str> = par_capture_sorted(["-t", "f"], "", root.clone(), 1u64)?
+            let def2: Vec<str> = par_capture_sorted(["-t", "f"], "", root.clone(), 2u64)?
+            // -I alone (fast no-ignore path & sorted path): STILL hides FILE_ATTRIBUTE_HIDDEN entries!
+            let noig_fast: Vec<str> = par_capture_sorted(["-I", "-t", "f"], "", root.clone(), 2u64)?
+            let noig_ser: Vec<str> = par_capture_sorted(["-I", "-t", "f"], "", root.clone(), 1u64)?
+            // -H alone: shows secret.txt, hdir/inside.txt, .gitignore, STILL honors .gitignore (*.log)!
+            let hid2: Vec<str> = par_capture_sorted(["-H", "-t", "f"], "", root.clone(), 2u64)?
+            // -H -I: shows everything including ignored hidden file.
+            let hid_noig2: Vec<str> = par_capture_sorted(["-H", "-I", "-t", "f"], "", root.clone(), 2u64)?
+            // Explicit hidden root (depth == 0): still walks its non-hidden children!
+            let explicit_root: Vec<str> = par_capture_sorted(["-t", "f"], "", hdir_p.clone(), 2u64)?
+
+            // RawWalk directly against live FILE_ATTRIBUTE_HIDDEN entries too.
+            let rw_def: walk.RawOptions = walk.RawOptions.from_strs([root.clone()])
+            rw_def.gitignore = walk.GitIgnorePolicy.RepoOnly
+            let rw_h: walk.RawOptions = walk.RawOptions.from_strs([root.clone()])
+            rw_h.hidden = true
+            rw_h.gitignore = walk.GitIgnorePolicy.RepoOnly
+            let rw_root: walk.RawOptions = walk.RawOptions.from_strs([hdir_p.clone()])
+
+            s1 && s2 && s3 && s4
+                && same(def1, ["plain.txt"])
+                && same(def2, ["plain.txt"])
+                && same(noig_fast, ["plain.txt"])
+                && same(noig_ser, ["plain.txt"])
+                && same(hid2, [".gitignore", "hdir/inside.txt", "plain.txt", "secret.txt"])
+                && same(hid_noig2, [".gitignore", "hdir/inside.txt", "ign_secret.log", "plain.txt", "secret.txt"])
+                && same(explicit_root, ["inside.txt"])
+                && same(bfd_raw_walk_files(rw_def), ["plain.txt"])
+                && same(bfd_raw_walk_files(rw_h), [".gitignore", "hdir/inside.txt", "plain.txt", "secret.txt"])
+                && same(bfd_raw_walk_files(rw_root), ["inside.txt"])
+        } else {
+            true
+        }
+        assert win_ok
+    }
+}
+
+test "-t x selects executable files only: POSIX effective access, and the Windows PATHEXT table" {
+    assert want_of("x")? is Want.Exec
+    assert want_of("executable")? is Want.Exec
+    assert parse(["-t", "x", "x"])?.wants[0] is Want.Exec
+    assert complains(["-t", "q", "x"])
+    // POSIX is the current user's effective access, not any execute bit: a file with only a
+    // group/other execute bit that this owner cannot use is not executable here (see the
+    // 0010/0001 fail-first case in v013).
+    // Windows: the extension table, case-insensitively, with `.COM;.EXE;.BAT;.CMD` when unset.
+    let exe: Vec<u8> = bytes("run.EXE")
+    let bat: Vec<u8> = bytes("run.bat")
+    let cmd: Vec<u8> = bytes("run.cmd")
+    let txt: Vec<u8> = bytes("run.txt")
+    let bare: Vec<u8> = bytes("run")
+    let suffix_only: Vec<u8> = bytes("EXE")
+    assert pathext_exec(exe.view_of(), "")
+    assert pathext_exec(bat.view_of(), "")
+    assert pathext_exec(cmd.view_of(), ".COM;.EXE;.BAT;.CMD")
+    assert !pathext_exec(txt.view_of(), "")
+    assert !pathext_exec(bare.view_of(), "")
+    assert !pathext_exec(suffix_only.view_of(), "")
+}
+
+test "-t x keeps executable files only and unions with an explicit non-file type" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test,
+        std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_exec")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "edir"))?
+        std.sys.Fs.write(std.path.join(root, "run.sh"), bytes("#!/bin/sh\\n"))?
+        std.sys.Fs.write(std.path.join(root, "plain.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "sub/inner.sh"), bytes("#!/bin/sh\\n"))?
+        std.sys.Fs.write(std.path.join(root, "empty.sh"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root, "empty644.txt"), bytes(""))?
+        assert run_chmod_bfd("755", std.path.join(root, "run.sh"))
+        assert run_chmod_bfd("644", std.path.join(root, "plain.txt"))
+        assert run_chmod_bfd("755", std.path.join(root, "sub/inner.sh"))
+        assert run_chmod_bfd("755", std.path.join(root, "empty.sh"))
+        assert run_chmod_bfd("644", std.path.join(root, "empty644.txt"))
+        // `fd 10.5.2`: `-t x` alone is executable regular files only.
+        assert same(search(mut ["-t", "x"], "", root)?, ["empty.sh", "run.sh", "sub/inner.sh"])
+        assert same(search(mut ["-t", "f"], "", root)?, ["empty.sh", "empty644.txt", "plain.txt", "run.sh", "sub/inner.sh"])
+        // `-t f -t x` is not a union: the execute bit still gates every file.
+        assert same(search(mut ["-t", "f", "-t", "x"], "", root)?, ["empty.sh", "run.sh", "sub/inner.sh"])
+        // An explicit non-file bit unions its kind with executable files.
+        assert same(search(mut ["-t", "d", "-t", "x"], "", root)?, ["edir/", "empty.sh", "run.sh", "sub/", "sub/inner.sh"])
+        // `-t x -t e` is empty *and* executable: an 0644 empty file and an empty directory never answer.
+        assert same(search(mut ["-t", "x", "-t", "e"], "", root)?, ["empty.sh"])
+        // `-t e` alone keeps the kind open, so empty files and empty directories both answer.
+        assert same(search(mut ["-t", "e"], "", root)?, ["edir/", "empty.sh", "empty644.txt"])
+        // The parallel emitter applies the same probe.
+        let par: Vec<str> = walk_test_sorted(walk_test_par_run(["-t", "x"], "", root, 8)?.0)
+        assert same(par, ["empty.sh", "run.sh", "sub/inner.sh"])
+    }
+}
+
+test "--exact-depth sets both bounds at once and refuses -d or --min-depth beside it" {
+    let o: Options = parse(["--exact-depth", "2", "x"])?
+    assert o.min_depth == 2 && (o.max_depth is .Some(2)) && o.min_depth_explicit
+    assert parse(["--exact-depth=3", "x"])?.min_depth == 3
+    assert (parse(["--exact-depth=3", "x"])?.max_depth is .Some(3))
+    assert complains(["--exact-depth", "2", "-d", "3", "x"])
+    assert complains(["--exact-depth", "2", "--min-depth", "1", "x"])
+    assert complains(["--exact-depth", "2", "--max-depth", "3", "x"])
+    assert complains(["--exact-depth"])
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemStdio, std.os.Libc } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_depth")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "a/b"))?
+        std.sys.Fs.write(std.path.join(root, "top.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "a/mid.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "a/b/low.txt"), bytes("x"))?
+        assert same(search(mut ["--exact-depth", "1", "-t", "f"], "", root)?, ["top.txt"])
+        assert same(search(mut ["--exact-depth", "2", "-t", "f"], "", root)?, ["a/mid.txt"])
+        assert same(search(mut ["--exact-depth", "3", "-t", "f"], "", root)?, ["a/b/low.txt"])
+    }
+}
+
+test "--prune prints a matched directory and never enters it" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_prune")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "match/match"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "skip"))?
+        std.sys.Fs.write(std.path.join(root, "match/inner.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "match/match/deep.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "skip/s.txt"), bytes("x"))?
+        // Both directory levels are named `match`, so only `--prune` tells them apart: the outer
+        // one is printed and never entered, leaving the inner one unseen.
+        assert same(
+            walk_test_sorted(walk_test_par_run(["-j", "1", "-t", "d"], "match", root, 1)?.0),
+            ["match/", "match/match/"],
+        )
+        for w in [1u64, 4u64, 8u64] {
+            assert same(
+                walk_test_sorted(walk_test_par_run(["--prune", "-t", "d"], "match", root, w)?.0),
+                ["match/"],
+            )
+        }
+        // An empty pattern matches every directory, so the root's own children are pruned.
+        assert same(
+            walk_test_sorted(walk_test_par_run(["--prune", "-t", "d"], "", root, 4)?.0),
+            ["match/", "skip/"],
+        )
+        // `-t f` leaves directories out of the result set, so there is nothing to prune there.
+        assert same(
+            walk_test_sorted(walk_test_par_run(["--prune", "-t", "f"], "", root, 4)?.0),
+            ["match/inner.txt", "match/match/deep.txt", "skip/s.txt"],
+        )
+    }
+}
+
+test "--one-file-system stops at a real mount boundary in the serial and parallel walkers" {
+    assert parse(["--one-file-system", "x"])?.one_file_system
+    assert !parse(["x"])?.one_file_system
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks } {
+        // A same-device child is never a boundary, wherever the test runs.
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_onefs")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.Fs.write(std.path.join(root, "sub/kept.txt"), bytes("x"))?
+        assert same(search(mut ["--one-file-system", "-t", "f"], "", root)?, ["sub/kept.txt"])
+        assert same(walk_test_sorted(walk_test_par_run(["--one-file-system", "-t", "f"], "", root, 8)?.0), ["sub/kept.txt"])
+        // A real mount boundary: on Linux `/dev/shm` is a tmpfs whose `st_dev` differs from `/dev`'s.
+        let boundary: bool = false
+        match walk_test_dev("/dev") {
+            .Some(rd) => match walk_test_dev("/dev/shm") {
+                .Some(cd) => boundary = rd != cd,
+                .None => (),
+            },
+            .None => (),
+        }
+        if boundary {
+            let probe: str = "/dev/shm/b2_bfd_w1_one_fs_probe"
+            std.sys.Fs.write(probe.clone(), bytes("x"))?
+            defer { let _ = try std.sys.Fs.remove(probe.clone()) }
+            // Plain walks reach it; each walker stops at the boundary with the flag.
+            assert search(mut ["-I"], "b2_bfd_w1_one_fs_probe", "/dev")?.len() == 1
+            assert search(mut ["-I", "--one-file-system"], "b2_bfd_w1_one_fs_probe", "/dev")?.len() == 0
+            assert walk_test_par_run(["-I", "-j", "8"], "b2_bfd_w1_one_fs_probe", "/dev", 8)?.0.len() == 1
+            assert walk_test_par_run(["-I", "-j", "8", "--one-file-system"], "b2_bfd_w1_one_fs_probe", "/dev", 8)?.0.len() == 0
+            // The zero-slab `-u` scan takes the same gate.
+            assert walk_test_par_run(["-I", "-u", "-j", "8"], "b2_bfd_w1_one_fs_probe", "/dev", 8)?.0.len() == 1
+            assert walk_test_par_run(["-I", "-u", "-j", "8", "--one-file-system"], "b2_bfd_w1_one_fs_probe", "/dev", 8)?.0.len() == 0
+        }
+    }
+}
+
+test "a bad root exits 1 alone and 0 beside a good one, as fd does" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_roots")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.write(std.path.join(root, "kept.txt"), bytes("x"))?
+        let base: str = provide { std.sys.SystemEnv } { std.r#test.tmp_root()? }
+        let missing_a: str = std.path.join(base.clone(), "bfd-w1-missing-a")
+        let missing_b: str = std.path.join(base, "bfd-w1-missing-b")
+        // No root could be searched at all: fd exits 1 and says why on stderr.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["", missing_a.clone()]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_bytes().len() > 0
+        assert exec_words(["", missing_a.clone(), missing_b]) == 1u8
+        // One good root beside a bad one: the search ran, so the exit is 0.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["-t", "f", "", root.clone(), missing_a.clone()]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("kept.txt")
+        assert exec_words(["-q", "-t", "f", "", root.clone(), missing_a.clone()]) == 0u8
+        assert exec_words(["-q", "-t", "f", "zzz_absent", root.clone(), missing_a]) == 1u8
+    }
+}
+
+test "--max-results keeps the walk parallel and caps exactly N without leaking snapshots" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w1_cap")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for b in 0..4u64 {
+            let sub: str = std.path.join(root, "branch_${b}")
+            std.sys.Fs.make_dir_all(sub.clone())?
+            for k in 0..20u64 {
+                std.sys.Fs.write(std.path.join(sub, "entry_${b}_${k}.txt"), bytes("x"))?
+            }
+        }
+        // The old code forced `eff_workers = 1` under any cap; the ticket counter keeps it parallel.
+        let (capped, workers, dig_live): (Vec<str>, u64, u64) =
+            walk_test_par_run(["--max-results", "5", "-t", "f"], "", root, 8)?
+        assert capped.len() == 5 && workers > 1u64 && dig_live == 0u64
+        // `-j 1` stays deterministic: the cap is the first N this walk would have printed.
+        let (all, one_worker, _): (Vec<str>, u64, u64) = walk_test_par_run(["-j", "1", "-t", "f"], "", root, 1)?
+        let (first_three, _, _): (Vec<str>, u64, u64) =
+            walk_test_par_run(["-j", "1", "--max-results", "3", "-t", "f"], "", root, 1)?
+        assert one_worker == 1u64
+        assert first_three.len() == 3
+        assert walk_test_prefix(first_three, all)
+        // No deadlock and no strand: the pool finishes and the bank reports nothing live.
+        let (empty, _, live2): (Vec<str>, u64, u64) =
+            walk_test_par_run(["--max-results", "1"], "zzz_absent", root, 8)?
+        assert empty.len() == 0 && live2 == 0u64
+    }
+}
+
+test "-S filters files by size end to end, keeps directories out, and holds on the parallel walk" {
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null,
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_w2_size")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        let z100: Vec<u8> = Vec.filled<u8>(100, 0u8)
+        let z1000: Vec<u8> = Vec.filled<u8>(1000, 0u8)
+        let z1024: Vec<u8> = Vec.filled<u8>(1024, 0u8)
+        let z1500: Vec<u8> = Vec.filled<u8>(1500, 0u8)
+        let z2000: Vec<u8> = Vec.filled<u8>(2000, 0u8)
+        std.sys.Fs.write(std.path.join(root, "a100"), z100)?
+        std.sys.Fs.write(std.path.join(root, "b1000"), z1000)?
+        std.sys.Fs.write(std.path.join(root, "c1024"), z1024)?
+        std.sys.Fs.write(std.path.join(root, "e2000"), z2000)?
+        std.sys.Fs.write(std.path.join(root, "sub/inner"), z1500)?
+        assert same(filter_test_search(mut ["-S", "100b"], "", root)?, ["a100"])
+        assert same(filter_test_search(mut ["-S", "+1k"], "", root)?, ["b1000", "c1024", "e2000", "sub/inner"])
+        assert same(filter_test_search(mut ["-S", "-1k"], "", root)?, ["a100", "b1000"])
+        assert same(filter_test_search(mut ["-S", "1ki"], "", root)?, ["c1024"])
+        assert same(filter_test_search(mut ["-S", "+100b", "-S", "-2k"], "", root)?, ["a100", "b1000", "c1024", "e2000", "sub/inner"])
+        // `fd` never counts a directory, so `-S` beside `-t d` answers nothing.
+        assert same(filter_test_search(mut ["-S", "+0b", "-t", "d"], "", root)?, [])
+        // The parallel workers probe the same size.
+        assert same(filter_test_par_search(mut ["-S", "+1k", "-j", "4"], "", root)?, ["b1000", "c1024", "e2000", "sub/inner"])
+    }
+}
+
+test "-t names every fd 10.5.2 type and filters by the entry's real kind" {
+    let wf: Want = want_of("f")?
+    assert wf is Want.File
+    let wfile: Want = want_of("file")?
+    assert wfile is Want.File
+    assert want_of("d")? is Want.Dir
+    assert want_of("directory")? is Want.Dir
+    assert want_of("dir")? is Want.Dir
+    assert want_of("l")? is Want.Link
+    assert want_of("symlink")? is Want.Link
+    assert want_of("x")? is Want.Exec
+    assert want_of("executable")? is Want.Exec
+    assert want_of("e")? is Want.Empty
+    assert want_of("empty")? is Want.Empty
+    assert want_of("s")? is Want.Socket
+    assert want_of("socket")? is Want.Socket
+    assert want_of("p")? is Want.Pipe
+    assert want_of("pipe")? is Want.Pipe
+    assert want_of("b")? is Want.Block
+    assert want_of("block-device")? is Want.Block
+    assert want_of("c")? is Want.Char
+    assert want_of("char-device")? is Want.Char
+    assert complains(["-t", "bogus"])
+    assert complains(["-t", "directoryy"])
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_type_names")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(std.path.join(root, "adir"))?
+        std.sys.Fs.write(std.path.join(root, "adir/inside.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "plain.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root, "empty.txt"), [])?
+        std.sys.Fs.write(std.path.join(root, "run.sh"), bytes("#!/bin/sh\n"))?
+        std.sys.Fs.write(std.path.join(root, "plain.sh"), bytes("#!/bin/sh\n"))?
+        let run_fd: std.os.Fd = std.os.open(std.path.join(root, "run.sh"), std.os.O_RDONLY, 0u32)?
+        defer std.os.close_quiet(move run_fd)
+        std.os.fchmod(run_fd.borrow().raw_fd(), 493u32)?
+        // The long spelling selects exactly what the short one does.
+        let short: Vec<str> = search(mut ["-t", "f"], "", root.clone())?
+        assert same(search(mut ["-t", "file"], "", root.clone())?, short)
+        assert same(search(mut ["-t", "directory"], "", root.clone())?, ["adir/"])
+        assert same(search(mut ["-t", "dir"], "", root.clone())?, ["adir/"])
+        assert same(search(mut ["-t", "empty"], "", root.clone())?, ["empty.txt"])
+        assert same(search(mut ["-t", "executable"], "", root.clone())?, ["run.sh"])
+        // A FIFO is an `Other` dirent: only its `st_mode` can name it.
+        if !std.os.windows() {
+            let fifo: str = std.path.join(root, "afifo")
+            let made: bool = provide { SpecialFileSys, std.mem.Arena } {
+                let path = std.ffi.CStr.from_str(fifo)?
+                try {
+                    let _: i32 = SpecialFileSys.mkfifo(path, 384u32)?
+                    true
+                } catch { std.os.Errno { .. } => false }
+            }
+            if made {
+                assert same(search(mut ["-t", "pipe"], "", root.clone())?, ["afifo"])
+                assert same(search(mut ["-t", "p"], "", root.clone())?, ["afifo"])
+            }
+        }
+        // A socket node is `S_IFSOCK`; unprivileged `mknod` refuses it on Darwin.
+        if std.os.linux() {
+            let sock: str = std.path.join(root, "asock")
+            let made: bool = provide { SpecialFileSys, std.mem.Arena } {
+                let path = std.ffi.CStr.from_str(sock)?
+                try {
+                    let _: i32 = SpecialFileSys.mknod(path, TEST_SOCKET_MODE, 0u64)?
+                    true
+                } catch { std.os.Errno { .. } => false }
+            }
+            if made {
+                assert same(search(mut ["-t", "socket"], "", root.clone())?, ["asock"])
+                assert same(search(mut ["-t", "s"], "", root.clone())?, ["asock"])
+            }
+        }
+        // `/dev/null` is a character device on both POSIX hosts.
+        if !std.os.windows() {
+            assert same(search(mut ["-d", "1", "-t", "char-device"], "^null$", "/dev")?, ["null"])
+            assert same(search(mut ["-d", "1", "-t", "c"], "^null$", "/dev")?, ["null"])
+        }
+    }
+}
+
+test "cheap filters run before the fstatat and opendir probes" {
+    // The gate is the one place that decides a probe: a name `-e` rejects, or a kind the `-t` mask
+    // rejects, is refused there and can never reach a syscall.
+    let sized: Options = parse(["-S", "+0b", "-e", "rs"])?
+    let want_sized = build_want_mask(sized.wants)
+    match filter_entry(want_sized, std.sys.FileKind.File, b"note.txt", sized) {
+        EntryGate.Drop => (),
+        EntryGate.Probe { needs } => assert false,
+        EntryGate.Emit => assert false,
+    }
+    match filter_entry(want_sized, std.sys.FileKind.File, b"note.rs", sized) {
+        EntryGate.Drop => assert false,
+        EntryGate.Probe { needs } => assert needs.size,
+        EntryGate.Emit => assert false,
+    }
+    let empty: Options = parse(["-t", "e", "-e", "txt"])?
+    let want_empty = build_want_mask(empty.wants)
+    match filter_entry(want_empty, std.sys.FileKind.File, b"note.rs", empty) {
+        EntryGate.Drop => (),
+        EntryGate.Probe { needs } => assert false,
+        EntryGate.Emit => assert false,
+    }
+    match filter_entry(want_empty, std.sys.FileKind.Dir, b"note.txt", empty) {
+        EntryGate.Drop => assert false,
+        EntryGate.Probe { needs } => assert needs.empty,
+        EntryGate.Emit => assert false,
+    }
+    let exec: Options = parse(["-t", "x", "-e", "txt"])?
+    let want_exec = build_want_mask(exec.wants)
+    match filter_entry(want_exec, std.sys.FileKind.File, b"run.rs", exec) {
+        EntryGate.Drop => (),
+        EntryGate.Probe { needs } => assert false,
+        EntryGate.Emit => assert false,
+    }
+    let timed: Options = parse(["-e", "txt"])?
+    timed.changed_within = .Some(0i64)
+    let want_timed = build_want_mask(timed.wants)
+    match filter_entry(want_timed, std.sys.FileKind.File, b"note.rs", timed) {
+        EntryGate.Drop => (),
+        EntryGate.Probe { needs } => assert false,
+        EntryGate.Emit => assert false,
+    }
+    // A probe that was asked for and cannot run is the one thing a search reports, so a locked
+    // directory the cheap filters already refused proves the probe never ran: `-t e` would
+    // otherwise open it (and fail) before the extension or the pattern ever saw its name.
+    if !std.os.windows() {
+        provide { walk.DarwinBulkSys,
+            std.sys.SystemFs, std.sys.SystemProcess,
+            std.sys.Env.Test,
+            std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+        } {
+            let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_probe_order")? }
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            std.sys.Fs.make_dir_all(std.path.join(root, "locked.rs"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "locked"))?
+            std.sys.Fs.write(std.path.join(root, "ok.txt"), [])?
+            let a: str = std.path.join(root, "locked.rs")
+            let b: str = std.path.join(root, "locked")
+            let locked: bool = probe_lock_dir(a.clone()) && probe_lock_dir(b.clone())
+            if locked {
+                // `-e txt` refuses `locked.rs` before `-t e` can open it, and the pattern refuses
+                // `locked` the same way, on the serial walk and on the parallel one.
+                probe_expect(["-j", "1", "-d", "1", "-t", "e", "-e", "txt", "", root.clone()], "$root/ok.txt\n")?
+                probe_expect(["-j", "4", "-d", "1", "-t", "e", "-e", "txt", "", root.clone()], "$root/ok.txt\n")?
+                probe_expect(["-j", "1", "-d", "1", "-t", "e", "txt", root.clone()], "$root/ok.txt\n")?
+                probe_expect(["-j", "4", "-d", "1", "-t", "e", "txt", root.clone()], "$root/ok.txt\n")?
+            }
+            probe_unlock_dir(a)
+            probe_unlock_dir(b)
+        }
+    }
+}
+
+test "an uncapped parallel worker formats into its own buffer, never a lock per result" {
+    provide { walk.DarwinBulkSys, std.sys.Stdio.Capture, std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // `--max-results` and `-q` are the only runs whose records need the walk's shared ticket
+        // counter (one mutex draw per result); every other worker owns what it prints until its
+        // own 64 KiB buffer fills.
+        assert !Sink.new_parallel(parse(["-t", "f", "x"])?).shared
+        assert Sink.new_parallel(parse(["--max-results", "2", "-t", "f", "x"])?).shared
+        assert Sink.new_parallel(parse(["-1", "-t", "f", "x"])?).shared
+        assert Sink.new_parallel(parse(["-q", "-t", "f", "x"])?).shared
+    }
+    // Four workers over 400 results: each worker publishes only when its buffer fills or when it
+    // exits, so every record has to arrive exactly once anyway (a lost final flush would drop
+    // the tail of a worker's results, and a double publish would print a name twice).
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_worker_buffer")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let want: Vec<str> = Vec.with_capacity(400u64)
+        for i in 0..400u64 {
+            let full: str = std.path.join(root, "f${i}.txt")
+            std.sys.Fs.write(full.clone(), bytes("x"))?
+            want.push(full)
+        }
+        want.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+        let (rc1, out1, err1) = probe_run(["-j", "1", "-t", "f", "", root.clone()])?
+        assert rc1 == 0u8
+        assert err1 == ""
+        assert same(probe_lines_sorted(out1), want)
+        let (rc, out, err) = probe_run(["-j", "4", "-t", "f", "", root.clone()])?
+        assert rc == 0u8
+        assert err == ""
+        assert same(probe_lines_sorted(out), want)
+    }
+}
+
+test "-j 0 asks for every CPU, up to MAX_WORKERS (8 on macOS, 32 on Linux)" {
+    provide { std.os.Libc } {
+        assert walk.MAX_WORKERS == 32u64
+        assert DARWIN_AUTO_WORKERS_CAP == 8u64
+        // macOS caps the auto count at 8 (APFS serializes metadata work); Linux keeps every core
+        // up to the walker's own bound.
+        let cap: u64 = if std.os.macos() { DARWIN_AUTO_WORKERS_CAP } else { walk.MAX_WORKERS }
+        let want16: u64 = if cap < 16u64 { cap } else { 16u64 }
+        assert auto_worker_cap() == cap
+        assert auto_workers(0u64) == 1u64
+        assert auto_workers(1u64) == 1u64
+        assert auto_workers(cap) == cap
+        assert auto_workers(cap - 1u64) == cap - 1u64
+        assert auto_workers(cap + 1u64) == cap
+        assert auto_workers(192u64) == cap
+        // The full auto table, exact on both hosts: 16 cores is 8 on Darwin, 16 on Linux.
+        assert auto_workers(16u64) == want16
+        // The plan a bare `-j 0` builds is exactly this count, capped by the same limit.
+        assert resolve_par_plan(0u64).workers == auto_workers(std.os.cpu_count())
+        // An explicit -j N is honored as written: the Darwin auto cap never lowers it, so 16
+        // workers asked for on macOS is still 16 wherever the descriptor budget allows it.
+        assert resolve_par_plan(1u64).workers == 1u64
+        if std.os.nofile_soft_limit() >= 40u64 { assert resolve_par_plan(16u64).workers == 16u64 }
+    }
+}
+
+test "--no-ignore-vcs drops .gitignore but keeps .ignore, .fdignore and hidden rules" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_v012_vcs")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), ".git"))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".git/HEAD"), bytes("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".gitignore"), bytes("*.log\n"))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".ignore"), bytes("secret.txt\n"))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".fdignore"), bytes("fd_secret.txt\n"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "a.log"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "secret.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "fd_secret.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".hidden.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "keep.txt"), bytes(""))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["-t", "f", "", root.clone()]) == 0u8
+        let ignored: std.bytes.Bytes = tape_out()
+        assert line_count_in(ignored.view_of()) == 1u64
+        assert holds_bytes(ignored.view_of(), b"keep.txt")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["-t", "f", "--no-ignore-vcs", "", root.clone()]) == 0u8
+        let vcs: std.bytes.Bytes = tape_out()
+        // The git ignore is gone, so a.log is a result; .ignore, .fdignore, and hidden rules stay active.
+        assert line_count_in(vcs.view_of()) == 2u64
+        assert holds_bytes(vcs.view_of(), b"a.log")
+        assert !holds_bytes(vcs.view_of(), b"secret.txt")
+        assert !holds_bytes(vcs.view_of(), b"fd_secret.txt")
+        assert !holds_bytes(vcs.view_of(), b".hidden.txt")
+    }
+}
+
+test "--show-errors prints an unreadable subdirectory that is silent by default" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_v012_errors")? }
+        let no: str = std.path.join(root.clone(), "no")
+        defer {
+            let _ = run_chmod_bfd("755", no.clone())
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+        std.sys.Fs.make_dir_all(no.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), "ok.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(no.clone(), "inside.txt"), bytes(""))?
+        assert run_chmod_bfd("000", no.clone())
+        let can_bypass: bool = try { let _ = std.sys.Fs.read(std.path.join(no, "inside.txt"))?; true } catch { std.sys.IoError { .. } => false }
+        if !can_bypass {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words(["", root.clone()]) == 0u8
+            let quiet: std.bytes.Bytes = tape_err()
+            assert quiet.view_of().len == 0u64
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert exec_words(["--show-errors", "", root.clone()]) == 0u8
+            let err: std.bytes.Bytes = tape_err()
+            assert holds_bytes(err.view_of(), b"could not be read")
+        }
+    }
+}
+
+test "-L skips a looping symlink and --show-errors names the loop" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_v012_loop")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "a/b"))?
+        let keep_path: str = std.path.join(root, "a/keep.txt")
+        let up_path: str = std.path.join(root, "a/b/up")
+        std.sys.Fs.write(keep_path, bytes(""))?
+        if !mk_symlink_bfd("..", up_path) { return }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["-L", "-j", "1", "", root.clone()]) == 0u8
+        let quiet: std.bytes.Bytes = tape_out()
+        assert !holds_bytes(quiet.view_of(), std.bytes.of_str(up_path))
+        assert holds_bytes(quiet.view_of(), std.bytes.of_str(keep_path))
+        let quiet_err: std.bytes.Bytes = tape_err()
+        assert quiet_err.view_of().len == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert exec_words(["-L", "-j", "1", "--show-errors", "", root.clone()]) == 0u8
+        let note: std.bytes.Bytes = tape_err()
+        assert holds_bytes(note.view_of(), b"File system loop found")
+    }
+}
+
+test "-t x asks this user's effective access, not any execute bit" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_v013_execaccess")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        // uid 0 may execute any file whose mode names an execute bit, so this owner-class split
+        // is the unprivileged answer and there is nothing to assert as root.
+        if std.os.current_euid() == .Some(0u32) { return }
+        let group_x: str = std.path.join(root.clone(), "group_x")
+        let other_x: str = std.path.join(root.clone(), "other_x")
+        let world_x: str = std.path.join(root.clone(), "world_x")
+        let normal: str = std.path.join(root.clone(), "normal")
+        let paths: Vec<str> = [group_x.clone(), other_x.clone(), world_x.clone(), normal.clone()]
+        for i in 0..paths.len() { std.sys.Fs.write(paths[i].clone(), bytes(""))? }
+        // The owner has no execute bit: only the group / other class does. This user owns the
+        // files, so POSIX access denies them even though mode & 0o111 is non-zero.
+        assert run_chmod_bfd("0010", group_x.clone())
+        assert run_chmod_bfd("0001", other_x.clone())
+        assert run_chmod_bfd("0111", world_x.clone())
+        assert run_chmod_bfd("0755", normal.clone())
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec_words(["-t", "x", "", root.clone()]) == 0u8
+        let out: std.bytes.Bytes = tape_out()
+        assert holds_bytes(out.view_of(), b"normal") && holds_bytes(out.view_of(), b"world_x")
+        assert !holds_bytes(out.view_of(), b"group_x") && !holds_bytes(out.view_of(), b"other_x")
+    }
+}
+
+test "fd 10.5.2: -C searches from the base and prints records relative to it" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_base")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let sub: str = std.path.join(root.clone(), "sub")
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.write(std.path.join(sub.clone(), "f.txt"), bytes("x"))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", sub.clone(), ""])
+        assert rc == 0u8
+        assert line_count_in(out.view_of()) == 1u64
+        assert holds_bytes(out.view_of(), b"f.txt")
+        let root_b: std.bytes.Bytes = bytes_from_slice(root.clone())
+        assert !holds_bytes(out.view_of(), root_b.view_of())
+    }
+}
+
+test "fd 10.5.2: --search-path is the alternative root set, refused beside a PATH" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_search")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/f.txt"), bytes("x"))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--search-path", "sub", ""])
+        assert rc == 0u8
+        assert line_count_in(out.view_of()) == 1u64
+        assert holds_bytes(out.view_of(), b"f.txt")
+        let (bad_rc, _o, bad_err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["--search-path", root.clone(), "", root.clone()])
+        assert bad_rc == 2u8
+        assert holds_bytes(bad_err.view_of(), b"--search-path")
+    }
+}
+
+test "fd 10.5.2: --ignore-file adds a low-precedence rule file, even under -I" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_igfile")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.write(std.path.join(root.clone(), "keep.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "skip.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "drop.log"), bytes(""))?
+        let rules: str = std.path.join(root.clone(), "rules.gitignore")
+        std.sys.Fs.write(rules.clone(), bytes("skip.txt\n*.log\n"))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--ignore-file", rules.clone(), ""])
+        assert rc == 0u8
+        assert holds_bytes(out.view_of(), b"keep.txt")
+        assert !holds_bytes(out.view_of(), b"skip.txt")
+        assert !holds_bytes(out.view_of(), b"drop.log")
+        let (_rc2, raw, _e2): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-I", "--ignore-file", rules.clone(), ""])
+        assert !holds_bytes(raw.view_of(), b"skip.txt")
+    }
+}
+
+test "fd 10.5.2: --no-ignore-parent drops an ancestor .gitignore while detection still runs" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_parent")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let child: str = std.path.join(root.clone(), "child")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), ".git"))?
+        std.sys.Fs.make_dir_all(child.clone())?
+        std.sys.Fs.write(std.path.join(root.clone(), ".gitignore"), bytes("child/keep.txt\n"))?
+        std.sys.Fs.write(std.path.join(child.clone(), "keep.txt"), bytes("x"))?
+        let (_rc, hidden, _e): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", child.clone(), ""])
+        assert line_count_in(hidden.view_of()) == 0u64
+        let (_rc2, shown, _e2): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", child.clone(), "--no-ignore-parent", ""])
+        assert line_count_in(shown.view_of()) == 1u64
+        assert holds_bytes(shown.view_of(), b"keep.txt")
+    }
+}
+
+test "fd 10.5.2: --no-require-git applies a .gitignore outside any repository" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_noreqgit")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.write(std.path.join(root.clone(), ".gitignore"), bytes("skip.txt\n"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "skip.txt"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "keep.txt"), bytes("x"))?
+        let (_rc, loose, _e): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), ""])
+        assert holds_bytes(loose.view_of(), b"skip.txt")
+        let (_rc2, strict, _e2): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--no-require-git", ""])
+        assert !holds_bytes(strict.view_of(), b"skip.txt")
+        assert holds_bytes(strict.view_of(), b"keep.txt")
+    }
+}
+
+test "fd 10.5.2: --no-hidden overrides -H, --relative-path overrides -a" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_hidden")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.write(std.path.join(root.clone(), ".hid"), bytes("x"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "plain"), bytes("x"))?
+        let (_rc, off, _e): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-H", "--no-hidden", ""])
+        assert !holds_bytes(off.view_of(), b".hid")
+        assert holds_bytes(off.view_of(), b"plain")
+        let (_rc2, on, _e2): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--no-hidden", "-H", ""])
+        assert holds_bytes(on.view_of(), b".hid")
+        let (_rc3, abs, _e3): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-a", "--relative-path", ""])
+        let root_b: std.bytes.Bytes = bytes_from_slice(root.clone())
+        assert !holds_bytes(abs.view_of(), root_b.view_of())
+        assert holds_bytes(abs.view_of(), b"plain")
+    }
+}
+
+test "fd 10.5.2: --ignore-contain skips a directory holding the named entry" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_contain")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let cache: str = std.path.join(root.clone(), "cache")
+        std.sys.Fs.make_dir_all(cache.clone())?
+        std.sys.Fs.write(std.path.join(cache.clone(), "CACHEDIR.TAG"), bytes(""))?
+        std.sys.Fs.write(std.path.join(cache.clone(), "x.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "keep.txt"), bytes(""))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--ignore-contain", "CACHEDIR.TAG", ""])
+        assert rc == 0u8
+        assert holds_bytes(out.view_of(), b"keep.txt")
+        assert !holds_bytes(out.view_of(), b"cache")
+        assert !holds_bytes(out.view_of(), b"x.txt")
+        // A root that itself holds the entry is not searched at all.
+        let (_rc2, none, _e2): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", cache.clone(), "--ignore-contain", "CACHEDIR.TAG", ""])
+        assert line_count_in(none.view_of()) == 0u64
+    }
+}
+
+test "fd 10.5.2: -o/--owner matches uid and gid with fd's ! exclusion" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_owner")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let mine_path: str = std.path.join(root.clone(), "mine.txt")
+        std.sys.Fs.write(mine_path.clone(), bytes("x"))?
+        let (euid, egid): (u32, u32) = match stat_path_raw(bytes_from_slice(mine_path.clone()), false) {
+            .Some(st) => (std.sys.stat_uid(st), std.sys.stat_gid(st)),
+            .None => (0u32, 0u32),
+        }
+        let (rc, mine, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-o", "${euid}", ""])
+        assert rc == 0u8 && holds_bytes(mine.view_of(), b"mine.txt")
+        let (grc, gmine, _gerr): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-o", ":${egid}", ""])
+        assert grc == 0u8 && holds_bytes(gmine.view_of(), b"mine.txt")
+        let (nrc, nmine, _nerr): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-o", "!${euid}", ""])
+        assert nrc == 0u8 && !holds_bytes(nmine.view_of(), b"mine.txt")
+        let (ngrc, ngmine, _ngerr): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-o", ":!${egid}", ""])
+        assert ngrc == 0u8 && !holds_bytes(ngmine.view_of(), b"mine.txt")
+        let (bad_rc, _o, bad_err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-o", "1:2:3", ""])
+        assert bad_rc == 2u8
+        assert holds_bytes(bad_err.view_of(), b"more than one ':'")
+    }
+}
+
+test "fd 10.5.2: --search-path . is an explicit root and keeps the ./ prefix" {
+    assert parse(["--search-path", "."])?.roots_given
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_spdot")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.write(std.path.join(root.clone(), "f.txt"), bytes(""))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--search-path", ".", ""])
+        assert rc == 0u8
+        assert line_count_in(out.view_of()) == 1u64
+        assert holds_bytes(out.view_of(), b"./f.txt")
+    }
+}
+
+test "ignore_anchor_in rejects Windows backslash parent traversals" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert ignore_anchor_in(win, "C:\\x", b"..\\foo") == ""
+    assert ignore_anchor_in(win, "C:\\x", b"..\\") == ""
+    assert ignore_anchor_in(win, "C:\\x", b".\\..\\foo") == ""
+    assert ignore_anchor_in(win, "C:\\x\\y", b"C:\\x\\z") == ""
+    assert ignore_anchor_in(win, "C:\\x", b"sub\\deep") == "sub/deep"
+    assert ignore_anchor_in(posix, "/tmp/x", b"..\\foo") == "..\\foo"
+    assert ignore_anchor_in(posix, "/tmp/x", b"../foo") == ""
+}
+
+test "fd 10.5.2: --ignore-file anchors /sub/... at the search cwd" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert ignore_anchor_in(posix, "/tmp/x", b"sub") == "sub"
+    assert ignore_anchor_in(posix, "/tmp/x", b"./") == ""
+    assert ignore_anchor_in(posix, "/tmp/x", b"/tmp/x/sub/deep") == "sub/deep"
+    assert ignore_anchor_in(posix, "/tmp/x", b"/elsewhere/sub") == ""
+    assert ignore_anchor_in(win, "C:\\x", b"C:\\x\\sub\\deep") == "sub/deep"
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_iganc")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/keep.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/x.txt"), bytes(""))?
+        let rules: str = std.path.join(root.clone(), "ig")
+        std.sys.Fs.write(rules.clone(), bytes("/sub/x.txt\n"))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "--ignore-file", rules.clone(), "", "sub"])
+        assert rc == 0u8
+        assert holds_bytes(out.view_of(), b"keep.txt")
+        assert !holds_bytes(out.view_of(), b"x.txt")
+    }
+}
+
+test "fd 10.5.2: -I --ignore-file keeps a ! whitelist and rules in child dirs" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_p14_ighid")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "sub/deep"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/.hid"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/deep/drop.txt"), bytes(""))?
+        std.sys.Fs.write(std.path.join(root.clone(), "sub/deep/keep.txt"), bytes(""))?
+        let rules: str = std.path.join(root.clone(), "ig")
+        std.sys.Fs.write(rules.clone(), bytes("drop.txt\n!/sub/.hid\n"))?
+        let (rc, out, _err): (u8, std.bytes.Bytes, std.bytes.Bytes) = cli_test_capture(["-C", root.clone(), "-I", "--ignore-file", rules.clone(), ""])
+        assert rc == 0u8
+        assert holds_bytes(out.view_of(), b"sub/.hid")
+        assert holds_bytes(out.view_of(), b"sub/deep/keep.txt")
+        assert !holds_bytes(out.view_of(), b"drop.txt")
+    }
+}
+
+priv fn assert_probe_parity(root: str, flags: [str]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Process } {
+    let s_args: Vec<str> = ["-C", root.clone(), "-I", "-j", "1"]
+    let p_args: Vec<str> = ["-C", root.clone(), "-I", "-j", "4"]
+    let t_args: Vec<str> = ["-C", root.clone(), "--tracked"]
+    for i in 0..flags.len {
+        let fl: str = flags[i]
+        s_args.push(fl.clone())
+        p_args.push(fl.clone())
+        t_args.push(fl.clone())
+    }
+    let (rcs, outs, _) = cli_test_capture(s_args)
+    let (rcp, outp, _) = cli_test_capture(p_args)
+    let (rct, outt, _) = cli_test_capture(t_args)
+    if rcs != 0u8 || rcp != 0u8 || rct != 0u8 { return false }
+    let ls: Vec<str> = trk_lines(std.text.from_utf8_lossy(outs.view_of()))
+    let lp: Vec<str> = trk_lines(std.text.from_utf8_lossy(outp.view_of()))
+    let lt: Vec<str> = trk_lines(std.text.from_utf8_lossy(outt.view_of()))
+    if !same(ls, lp) { return false }
+    // Git's index omits empty directories, so strip `empty_dir/` when comparing tracked.
+    same(trk_without(ls, "empty_dir/"), lt)
+}
+
+test "EntryGate.Probe gives identical results across serial, parallel, and tracked walks" {
+    if std.os.windows() { return }
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_probe_parity")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root.clone()) }
+        let _ = trk_ok(root.clone(), ["init", "-q"])?
+        trk_write(root.clone(), "empty.txt", "")?
+        trk_write(root.clone(), "nonempty.txt", "hello")?
+        trk_write(root.clone(), "big.txt", "0123456789abcdef")?
+        trk_write(root.clone(), "run.sh", "#!/bin/sh\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "empty_dir"))?
+        assert trk_run_proc(["chmod", "+x", std.path.join(root.clone(), "run.sh")])
+        assert trk_run_proc(["ln", "-s", "nonempty.txt", std.path.join(root.clone(), "link_file")])
+        assert trk_run_proc(["ln", "-s", "empty_dir", std.path.join(root.clone(), "link_dir")])
+        assert trk_run_proc(["ln", "-s", "missing", std.path.join(root.clone(), "broken_link")])
+        let _ = trk_ok(root.clone(), ["add", "-A"])?
+
+        let euid: u32 = match stat_path_raw(bytes_from_slice(std.path.join(root.clone(), "empty.txt")), false) {
+            .Some(st) => std.sys.stat_uid(st),
+            .None => 0u32,
+        }
+        let cases: Vec<Vec<str>> = [
+            ["-t", "f", "-t", "e"],
+            ["-t", "x"],
+            ["-S", "+4b", "-S", "-10b"],
+            ["-S", "+0b"],
+            ["--changed-within", "1h"],
+            ["--changed-before", "1h"],
+            ["-o", "${euid}"],
+        ]
+        for ci in 0..cases.len() {
+            assert assert_probe_parity(root, cases[ci].view_of())
+        }
+        // `-L` resolves symlinks during the walk (whereas `--tracked` reads index modes directly).
+        let (rc_ls, out_ls, _) = cli_test_capture(["-C", root.clone(), "-I", "-j", "1", "-L", "-S", "+4b"])
+        let (rc_lp, out_lp, _) = cli_test_capture(["-C", root.clone(), "-I", "-j", "4", "-L", "-S", "+4b"])
+        assert rc_ls == 0u8 && rc_lp == 0u8
+        let lls: Vec<str> = trk_lines(std.text.from_utf8_lossy(out_ls.view_of()))
+        let llp: Vec<str> = trk_lines(std.text.from_utf8_lossy(out_lp.view_of()))
+        assert same(lls, llp) && trk_has(lls, "link_file")
+
+        // Empty-directory probe parity between serial and parallel (tracked has no dirs).
+        let (rc_es, out_es, _) = cli_test_capture(["-C", root.clone(), "-I", "-j", "1", "-t", "e"])
+        let (rc_ep, out_ep, _) = cli_test_capture(["-C", root.clone(), "-I", "-j", "4", "-t", "e"])
+        assert rc_es == 0u8 && rc_ep == 0u8
+        let les: Vec<str> = trk_lines(std.text.from_utf8_lossy(out_es.view_of()))
+        let lep: Vec<str> = trk_lines(std.text.from_utf8_lossy(out_ep.view_of()))
+        assert same(les, lep) && trk_has(les, "empty_dir/") && trk_has(les, "empty.txt")
+
+        // Direct probe_entry_path ReadErr vs Reject semantics on missing paths.
+        let missing: std.bytes.Bytes = bytes_from_slice(std.path.join(root.clone(), "does_not_exist"))
+        let empty_probe: EntryProbe = EntryProbe { empty: true, exec: false, size: false, time: false, owner: false, special: 0u16 }
+        let size_probe: EntryProbe = EntryProbe { empty: false, exec: false, size: true, time: false, owner: false, special: 0u16 }
+        let opts_sz: Options = parse(["-S", "+1b"])?
+        assert probe_entry_path(missing.view_of(), empty_probe, std.sys.FileKind.File, false, opts_sz) is ProbeOutcome.ReadErr
+        assert probe_entry_path(missing.view_of(), size_probe, std.sys.FileKind.File, false, opts_sz) is ProbeOutcome.Reject
+    }
+}
+
+test "fast path filters, path hoisting, regex prefilter, and multi-chunk Linux dirent parity" {
+    if std.os.windows() { return }
+    // 1. PathDirMode hoisting on POSIX.
+    let pe: Pattern = Pattern.compile_in(.Posix, "mod_05/sub", .Literal, .Exact, .Path)?
+    assert pattern_path_dir_mode(pe, b"/a/mod_05/sub_02/") is PathDirMode.All
+    assert pattern_path_dir_mode(pe, b"/a/mod_06/") is PathDirMode.None
+    assert match pattern_path_dir_mode(pe, b"/a/mod_05/") {
+        PathDirMode.LeafPrefix { tail_off: 7u64, folded: false } => true,
+        _ => false,
+    }
+    assert matches_path_leaf_prefix(pe, b"sub_02", 7u64, false)
+    assert !matches_path_leaf_prefix(pe, b"Sub_02", 7u64, false)
+    let pf: Pattern = Pattern.compile_in(.Posix, "mod_05/sub", .Literal, .Folded, .Path)?
+    assert pattern_path_dir_mode(pf, b"/A/MOD_05/SUB/") is PathDirMode.All
+    assert pattern_path_dir_mode(pf, b"/A/MOD_05/") is PathDirMode.LeafPrefix { tail_off: 7u64, folded: true }
+    assert matches_path_leaf_prefix(pf, b"SUB_02", 7u64, true)
+    let p_trail: Pattern = Pattern.compile_in(.Posix, "mod_05/", .Literal, .Exact, .Path)?
+    assert pattern_path_dir_mode(p_trail, b"/a/mod_05/") is PathDirMode.All
+    assert pattern_path_dir_mode(p_trail, b"/a/") is PathDirMode.None
+    let p_noslash: Pattern = Pattern.compile_in(.Posix, "needle", .Literal, .Exact, .Path)?
+    assert pattern_path_dir_mode(p_noslash, b"/a/b/") is PathDirMode.Leaf
+    let p_rx: Pattern = Pattern.compile_in(.Posix, "a.*b", .Regex, .Exact, .Path)?
+    assert pattern_path_dir_mode(p_rx, b"/a/b/") is PathDirMode.Fallback
+
+    // 2. ExcludeFilter classification and matching.
+    let e_suf: ExcludeFilter = excl_filter_new([walk.Glob.parse("*.log")])
+    assert e_suf.mode == 1u8 && excl_matches(e_suf, b"app.log", false) && excl_matches(e_suf, b".log", false) && !excl_matches(e_suf, b"app.LOG", false)
+    let e_dir: ExcludeFilter = excl_filter_new([walk.Glob.parse("target/"), walk.Glob.parse("tmp_*")])
+    assert e_dir.mode == 2u8 && excl_matches(e_dir, b"target", true) && !excl_matches(e_dir, b"target", false) && excl_matches(e_dir, b"tmp_1", false)
+    let e_gen1: ExcludeFilter = excl_filter_new([walk.Glob.parse("*.log"), walk.Glob.parse("!keep.log")])
+    assert e_gen1.mode == 3u8
+    let e_gen2: ExcludeFilter = excl_filter_new([walk.Glob.parse("a*b")])
+    assert e_gen2.mode == 3u8
+
+    // 3. ExtFilter multi-extension last-byte bitmask.
+    let ef: ExtFilter = ExtFilter.new(["rs", "h1", ""], [])
+    assert ExtFilter.matches(ef, b"a.RS") && ExtFilter.matches(ef, b"b.H1") && ExtFilter.matches(ef, b"c.")
+    assert !ExtFilter.matches(ef, b"..") && !ExtFilter.matches(ef, b"d.txt") && !ExtFilter.matches(ef, b"rs")
+
+    // 4. Regex prefilter preserves Unicode simple folding for s (U+017F) and k (U+212A).
+    let prx: Pattern = Pattern.compile_in(.Posix, "^[a-z]+_test\\.(rs|blood)$", .Regex, .Folded, .Leaf)?
+    assert prx.matches_leaf(b"foo_TEST.RS") && !prx.matches_leaf(b"foo_bar.rs")
+    assert prx.matches_leaf("foo_te\u{017F}t.rs")
+    let prk: Pattern = Pattern.compile_in(.Posix, "^pkg_key[0-9]+$", .Regex, .Folded, .Leaf)?
+    assert prk.matches_leaf("pkg_\u{212A}ey1") && !prk.matches_leaf(b"other_key1")
+
+    // 5. Multi-chunk (>32 KiB) subdir overflow parity across serial and parallel with ignore & flags.
+    provide { walk.DarwinBulkSys,
+        std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Env.Test, std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live,
+    } {
+        let root: str = provide { std.sys.SystemEnv } { fresh("b2_bfd_multichunk")? }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let _ = trk_ok(root, ["init", "-q"])?
+        let big: str = std.path.join(root, "big_dir")
+        std.sys.Fs.make_dir_all(big)?
+        trk_write(root, ".gitignore", "*.log\n")?
+        trk_write(big, ".fdignore", "skip_me_*\n")?
+        for i in 0u64..1200u64 {
+            let ext: str = if i % 5u64 == 0u64 { "log" } else if i % 3u64 == 0u64 { "rs" } else { "txt" }
+            let name: str = if i == 1100u64 { "skip_me_late_entry.rs" } else { "entry_padding_name_for_chunk_overflow_${i}.${ext}" }
+            trk_write(big, name, "")?
+        }
+        let (r1, o1, _) = cli_test_capture(["-C", root.clone(), "-j", "1", "-c", "never", "-e", "rs"])
+        let (r4, o4, _) = cli_test_capture(["-C", root.clone(), "-j", "4", "-c", "never", "-e", "rs"])
+        assert r1 == 0u8 && r4 == 0u8
+        let l1: Vec<str> = trk_lines(std.text.from_utf8_lossy(o1.view_of()))
+        let l4: Vec<str> = trk_lines(std.text.from_utf8_lossy(o4.view_of()))
+        assert same(l1, l4) && !trk_has(l1, "big_dir/skip_me_late_entry.rs")
+        let (rp1, op1, _) = cli_test_capture(["-j", "1", "-c", "never", "-p", "big_dir/entry_padding_name_for_chunk_overflow_99", root.clone()])
+        let (rp4, op4, _) = cli_test_capture(["-j", "4", "-c", "never", "-p", "big_dir/entry_padding_name_for_chunk_overflow_99", root.clone()])
+        assert rp1 == 0u8 && rp4 == 0u8
+        assert same(trk_lines(std.text.from_utf8_lossy(op1.view_of())), trk_lines(std.text.from_utf8_lossy(op4.view_of())))
+        let (rc1, oc1, _) = cli_test_capture(["-C", root.clone(), "-j", "1", "-c", "never", "-E", "*.txt", "--changed-within", "1h"])
+        let (rc4, oc4, _) = cli_test_capture(["-C", root.clone(), "-j", "4", "-c", "never", "-E", "*.txt", "--changed-within", "1h"])
+        assert rc1 == 0u8 && rc4 == 0u8
+        assert same(trk_lines(std.text.from_utf8_lossy(oc1.view_of())), trk_lines(std.text.from_utf8_lossy(oc4.view_of())))
+        // 6. Explicit `/.` root preserves `/./` segment in serial `-p -F` hoisting (matching capped fallback).
+        trk_write(root, "needle", "")?
+        let dot_root: str = "${root}/."
+        let (rd1, od1, _) = cli_test_capture(["-I", "-j", "1", "-c", "never", "-p", "-F", "/./needle", dot_root.clone()])
+        let (rdc, odc, _) = cli_test_capture(["-I", "-j", "1", "--max-results", "10", "-c", "never", "-p", "-F", "/./needle", dot_root])
+        assert rd1 == 0u8 && rdc == 0u8
+        assert same(trk_lines(std.text.from_utf8_lossy(od1.view_of())), trk_lines(std.text.from_utf8_lossy(odc.view_of())))
+        assert trk_lines(std.text.from_utf8_lossy(od1.view_of())).len() == 1u64
+        // 7. Staged Linux batch matches capped fallback & -j4 across -S (with symlinks + lstat -o),
+        //    -t f -t e, --color, -E glob, -p glob/regex (folded uppercase suffix), and --path-separator.
+        if !std.os.windows() {
+            let rx: Pattern = Pattern.compile_in(.Posix, "parse[0-9]+", .Regex, .Folded, .Path)?
+            assert pattern_path_fallback_hint(rx, b"/x/pkg_01/") == (4u8, true, 0u64)
+            assert pattern_path_fallback_hint(rx, b"/x/parse/").0 == 3u8
+            let rx_sl: Pattern = Pattern.compile_in(.Posix, "dir_a/sub_[0-9]", .Regex, .Exact, .Path)?
+            assert pattern_path_fallback_hint(rx_sl, b"/x/dir_b/").0 == 7u8
+            assert pattern_path_fallback_hint(rx_sl, b"/x/dir_a/") == (8u8, false, 6u64)
+            let gl: Pattern = Pattern.compile_in(.Posix, "**/sub_1*/*.blood", .Glob, .Folded, .Path)?
+            assert pattern_path_fallback_hint(gl, b"/x/sub_10/") == (9u8, true, 11u64)
+            assert pattern_path_fallback_hint(gl, b"/x/sub_20/").0 == 7u8
+            let gl_up: Pattern = Pattern.compile_in(.Posix, "**/*.BLOOD", .Glob, .Folded, .Path)?
+            assert pattern_path_fallback_hint(gl_up, b"/x/") == (6u8, true, 4u64)
+            let gl_m5: Pattern = Pattern.compile_in(.Posix, "**/sub_1*/parse_?.blood", .Glob, .Exact, .Path)?
+            assert pattern_path_fallback_hint(gl_m5, b"/x/sub_10/") == (5u8, false, 10u64)
+            assert pattern_path_fallback_hint(gl_m5, b"/x/sub_20/").0 == 7u8
+            for raw in [
+                "**/a/{b/c,d}", "**/a/{**,x}/*.rs", "**/a/b\\/c",
+                "**/a/[]/b]", "**/a/[!]/b]", "**/a/[^]/b]", "**/a/[[:alpha:]/b]",
+                "**/a/[0-[:alpha:]/b]", "**/a/[0-[::]/b]", "**/a/[[:x]{a,b}:]]/c", "**/a/[[:{a,b}:]",
+            ] {
+                let gp: Pattern = Pattern.compile_in(.Posix, raw, .Glob, .Exact, .Path)?
+                assert pattern_path_fallback_hint(gp, b"/x/a/") == (3u8, false, 0u64)
+                assert pattern_path_fallback_hint(gp, b"/x/a/b/") == (3u8, false, 0u64)
+                assert pattern_path_fallback_hint(gp, b"/x/a/0/") == (3u8, false, 0u64)
+            }
+            for (p, exp) in [
+                ("a/b.rs", "a/b"), ("./foo.rs", "foo"), ("/foo.rs", "/foo"), ("/.rs", "/.rs"),
+                ("..dots", ""), ("dir/..dots", "dir"), ("plain", "plain"),
+            ] {
+                let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_no_ext_bytes(p, false, b"", mut nb)
+                assert std.bytes.eq(nb.view_of(), exp)
+            }
+            let so: Options = parse(["-c", "never"])?
+            let sk: Sink = Sink.new(so)
+            sk.record_plain(b"a/", b"0", false)
+            let sit: Vec<walk.RawDirItem> = [walk.RawDirItem { off: 0u32, len: 1u32, kind: .File, hidden: false }]
+            let sf: SlabBatchFlags = SlabBatchFlags { drop_hidden: false, descend_ok: false, files_pre_filtered: false }
+            let _ = write_slab_batch(sit.view_of(), b"1", 0u64, b"a/", sf, 0u16, ExtFilter.new([], []), Pattern.compile_in(.Posix, "", .Literal, .Exact, .Leaf)?, mut sk, 0u64)
+            sk.record_plain(b"a/", b"2", false)
+            assert sk.buf.to_str()? == "a/0\na/1\na/2\n" && sk.total == 3u64
+            // Dash-guard stays `./` on Windows (`host_sep = '\\'`), and follows `--path-separator` when mapped.
+            let db: buf<u8> = std.buf.filled<u8>(32u64, 0u8)
+            let dv: [u8] = std.buf.slice_u8_mut(mut db, 0u64, 32u64)
+            let dp: u64 = 0u64
+            assert try_write_plain_dst(mut dv, mut dp, 32u64, b"", true, b"-top.txt", false, false, '\\', '/', '\n') == 0u64
+            assert std.bytes.eq(dv[0u64..dp], b"./-top.txt\n")
+            dp = 0u64
+            assert try_write_plain_dst(mut dv, mut dp, 32u64, b"", true, b"-top", true, true, '\\', '/', '\n') == 0u64
+            assert std.bytes.eq(dv[0u64..dp], b"./-top\\\n")
+            dp = 0u64
+            assert try_write_plain_dst(mut dv, mut dp, 32u64, b"", true, b"-top.txt", false, false, '|', '|', '\n') == 0u64
+            assert std.bytes.eq(dv[0u64..dp], b".|-top.txt\n")
+            dp = 0u64
+            assert try_write_colored_dst(mut dv, mut dp, 32u64, b"", true, b"-top.txt", 0u64, 0u64, false, false, '\\', '\n') == 0u64
+            assert std.bytes.eq(dv[0u64..dp], b"./-top.txt\n")
+            let sr: str = std.path.join(root, "stg")
+            std.sys.Fs.make_dir_all(std.path.join(sr, "sub_10"))?
+            std.sys.Fs.make_dir_all(std.path.join(sr, "sub_20"))?
+            trk_write(sr, "sub_10/parse_a.blood", "")?
+            trk_write(sr, "sub_10/parse_b.BLOOD", "hello")?
+            trk_write(sr, "-top.txt", "y")?
+            trk_write(sr, "sub_20/other.blood", "")?
+            std.sys.Fs.make_dir_all(std.path.join(sr, "a/b"))?
+            std.sys.Fs.make_dir_all(std.path.join(sr, "a/x"))?
+            std.sys.Fs.make_dir_all(std.path.join(sr, "a/[]"))?
+            std.sys.Fs.make_dir_all(std.path.join(sr, "k"))?
+            trk_write(sr, "a/b/c", "")?
+            trk_write(sr, "a/d", "")?
+            trk_write(sr, "a/main.rs", "")?
+            trk_write(sr, "a/x/sub.rs", "")?
+            trk_write(sr, "a/[]/b]", "")?
+            trk_write(sr, "k/b", "")?
+            trk_write(sr, "k/x", "")?
+            assert trk_run_proc(["ln", "-s", "parse_b.BLOOD", std.path.join(sr, "sub_10/link_file")])
+            assert trk_run_proc(["ln", "-s", "sub_20", std.path.join(sr, "link_dir")])
+            assert trk_run_proc(["ln", "-s", "missing", std.path.join(sr, "broken_link")])
+            let euid: u32 = match stat_path_raw(bytes_from_slice(std.path.join(sr, "sub_10/parse_a.blood")), false) {
+                .Some(st) => std.sys.stat_uid(st),
+                .None => 0u32,
+            }
+            let scs: Vec<Vec<str>> = [
+                ["-I", "-c", "never", "-S", "+0b"],
+                ["-I", "-c", "never", "-S", "+2b", "-S", "-10b"],
+                ["-I", "-c", "never", "-S", "+10b", "-S", "-2b"],
+                ["-I", "-c", "never", "-S", "+0b", "-o", "${euid}", "--changed-within", "1h"],
+                ["-I", "-c", "never", "-t", "f", "-t", "e"],
+                ["-I", "-c", "never", "-o", "${euid}"],
+                ["-I", "-c", "always", "parse"],
+                ["-I", "-c", "never", "-E", "sub_2[01]"],
+                ["-I", "-c", "never", "-p", "-g", "**/sub_1*/*.blood"],
+                ["-I", "-c", "never", "-p", "-i", "-g", "**/sub_1*/*.BLOOD"],
+                ["-I", "-c", "never", "-p", "-g", "**/sub_1*/parse_?.blood"],
+                ["-I", "-c", "never", "-p", "-g", "**/a/{b/c,d}"],
+                ["-I", "-c", "never", "-p", "-g", "**/a/{**,x}/*.rs"],
+                ["-I", "-c", "never", "-p", "-g", "**/a/b\\/c"],
+                ["-I", "-c", "never", "-p", "-g", "**/a/[]/b]"],
+                ["-I", "-c", "never", "-p", "-g", "**/k/[]/b]"],
+                ["-I", "-c", "never", "-p", "-g", "**/k/[!]/b]"],
+                ["-I", "-c", "never", "-p", "-g", "**/k/[[:alpha:]/b]"],
+                ["-I", "-c", "never", "-p", "sub_1[01]/.*parse"],
+                ["-I", "-c", "never", "--path-separator", "|"],
+            ]
+            for si in 0u64..scs.len() {
+                let a1: Vec<str> = ["-C", sr.clone(), "-j", "1"]
+                let a4: Vec<str> = ["-C", sr.clone(), "-j", "4"]
+                let ac: Vec<str> = ["-C", sr.clone(), "-j", "1", "--max-results", "99"]
+                for ti in 0u64..scs[si].len() {
+                    let tok: str = scs[si][ti]
+                    a1.push(tok.clone()); a4.push(tok.clone()); ac.push(tok.clone())
+                }
+                let (r1, o1, _) = cli_test_capture(a1)
+                let (r4, o4, _) = cli_test_capture(a4)
+                let (rc, oc, _) = cli_test_capture(ac)
+                assert r1 == 0u8 && r4 == 0u8 && rc == 0u8
+                let l1: Vec<str> = trk_lines(std.text.from_utf8_lossy(o1.view_of()))
+                assert same(l1, trk_lines(std.text.from_utf8_lossy(o4.view_of())))
+                assert same(l1, trk_lines(std.text.from_utf8_lossy(oc.view_of())))
+                if si != 2u64 { assert l1.len() > 0u64 }
+                if si == 14u64 { assert !trk_has(l1, "a/[]/b]") }
+                if si == 19u64 { assert trk_has(l1, ".|-top.txt") }
+            }
+            // --show-errors parity for `-t f -t e` (readable non-searchable dir) and empty root with unreadable ancestor .gitignore.
+            let er: str = std.path.join(root, "err_r2")
+            let nx: str = std.path.join(er, "nx")
+            let emp_par: str = std.path.join(er, "ep")
+            let emp: str = std.path.join(emp_par, "empty")
+            std.sys.Fs.make_dir_all(nx)?
+            std.sys.Fs.make_dir_all(emp)?
+            trk_write(nx, "f.txt", "")?
+            std.sys.Fs.make_dir_all(std.path.join(emp_par, ".gitignore"))?
+            defer { let _ = run_chmod_bfd("755", nx) }
+            assert run_chmod_bfd("444", nx)
+            let bypass_nx: bool = stat_path_raw(bytes_from_slice(std.path.join(nx, "f.txt")), false) is .Some(_)
+            if !bypass_nx {
+                let (re1, oe1, ee1) = cli_test_capture(["-C", er.clone(), "-I", "-j", "1", "-c", "never", "--show-errors", "-t", "f", "-t", "e"])
+                let (re4, oe4, ee4) = cli_test_capture(["-C", er.clone(), "-I", "-j", "4", "-c", "never", "--show-errors", "-t", "f", "-t", "e"])
+                let (rec, oec, eec) = cli_test_capture(["-C", er.clone(), "-I", "-j", "1", "--max-results", "99", "-c", "never", "--show-errors", "-t", "f", "-t", "e"])
+                assert re1 == rec && re4 == rec
+                let le1: Vec<str> = trk_lines(std.text.from_utf8_lossy(oe1.view_of()))
+                assert same(le1, trk_lines(std.text.from_utf8_lossy(oe4.view_of())))
+                assert same(le1, trk_lines(std.text.from_utf8_lossy(oec.view_of())))
+                assert holds_bytes(ee1.view_of(), b"could not be read")
+                assert same(trk_lines(std.text.from_utf8_lossy(ee1.view_of())), trk_lines(std.text.from_utf8_lossy(eec.view_of())))
+                assert same(trk_lines(std.text.from_utf8_lossy(ee1.view_of())), trk_lines(std.text.from_utf8_lossy(ee4.view_of())))
+            }
+            let (rg1, og1, eg1) = cli_test_capture(["-j", "1", "-c", "never", "--show-errors", "", emp.clone()])
+            let (rg4, og4, eg4) = cli_test_capture(["-j", "4", "-c", "never", "--show-errors", "", emp.clone()])
+            let (rgc, ogc, egc) = cli_test_capture(["-j", "1", "--max-results", "99", "-c", "never", "--show-errors", "", emp.clone()])
+            assert rg1 == 0u8 && rg4 == 0u8 && rgc == 0u8
+            assert og1.len() == 0u64 && og4.len() == 0u64 && ogc.len() == 0u64
+            assert holds_bytes(eg1.view_of(), b"could not be read")
+            assert std.bytes.eq(eg1.view_of(), egc.view_of()) && std.bytes.eq(eg1.view_of(), eg4.view_of())
+            // Multi-root (1,200-entry dir followed by empty root) must not leak stale slab items.
+            let (rm1, om1, em1) = cli_test_capture(["-j", "1", "-c", "never", "--show-errors", "", big.clone(), emp.clone()])
+            let (rmc, omc, emc) = cli_test_capture(["-j", "1", "--max-results", "5000", "-c", "never", "--show-errors", "", big.clone(), emp.clone()])
+            assert rm1 == 0u8 && rmc == 0u8
+            assert same(trk_lines(std.text.from_utf8_lossy(om1.view_of())), trk_lines(std.text.from_utf8_lossy(omc.view_of())))
+            assert std.bytes.eq(em1.view_of(), emc.view_of())
+        }
+    }
+}

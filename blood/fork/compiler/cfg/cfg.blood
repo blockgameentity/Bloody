@@ -1,0 +1,613 @@
+/// The one flow graph of a function body: lower builds it from Core, the ownership checker
+/// plans over it, the writer turns a planned graph into units. A pure function of Core, so it
+/// has no store key.
+namespace blood.cfg;
+
+/// A temporary: every value-producing op writes exactly one, so a loan or a drop always names a place.
+@derive(Eq, Ord, std.Hash, Show, Copy)
+pub struct TempId { priv raw: u32 }
+impl blood.Ordinal for TempId {
+    @inline fn of(value: u64) -> Self { TempId { raw: blood.ordinal_word(value) } }
+    @inline fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+/// A place with its indexes erased (`xs[i]` and `xs[j]` are one path): what ownership sets range over.
+@derive(Eq, Ord, std.Hash, Show, Copy)
+pub struct PathId { priv raw: u32 }
+impl blood.Ordinal for PathId {
+    @inline fn of(value: u64) -> Self { PathId { raw: blood.ordinal_word(value) } }
+    @inline fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+/// An exit of the function as FactsSig counts them: 0 is success, then each failure row.
+@derive(Eq, Ord, std.Hash, Show, Copy)
+pub struct ExitRow { priv raw: u32 }
+impl blood.Ordinal for ExitRow {
+    @inline fn of(value: u64) -> Self { ExitRow { raw: blood.ordinal_word(value) } }
+    @inline fn index(id: Self) -> u64 { id.raw.to_u64() }
+}
+
+/// Where a place starts. A parameter is a local below Core.param_count.
+/// An arena root names the `provide { Arena }` or scoped service block its allocations die with
+/// (b1459); emission arrives with its first user.
+/// hand: `Local { local: blood.LocalId }` names its one field twice until a one-field variant can take a
+/// positional payload, `Local(blood.LocalId)` (Blood b3149); Arg and Operand wait on the same.
+@derive(Eq, std.Hash, Copy, MapIds)
+pub enum Root { Local { local: blood.LocalId }, Temp { temp: TempId }, Arena { block: BlockId } }
+
+/// One step of a concrete place. Element keeps the temp holding its index.
+/// Deref reaches through a view or mut field (stored views); emission arrives with its first user.
+@derive(Eq, std.Hash, Copy)
+pub enum Step { Field { index: u32 }, VariantField { variant: u32, index: u32 }, Element { at: TempId }, Deref, UnionField { index: u32 } }
+
+/// Interned once per graph; up is the parent place, so covering and overlapping are lookups.
+@derive(Eq)
+pub struct Place { root: Root, steps: Vec<Step>, ty: blood.TyId, path: PathId, up: Option<PlaceId> }
+
+/// Whether reaching the place indexes a buffer, so using it can fail a bounds check.
+pub fn Place.indexes(p: Place) -> bool {
+    p.steps.any(|s| s is Step.Element)
+}
+
+/// Interned once per graph, with Element standing for any index (today's ParamPath shape).
+@derive(Eq)
+pub struct Path { root: Root, steps: Vec<blood.PathStep>, up: Option<PathId> }
+
+/// How an op uses a place, as the source says. Value leaves the choice of Read, Copy or Take to
+/// the checker; Copy is a written `.copy()`.
+@derive(Eq, Copy)
+pub enum Use { View, Mut, Move, Value, Copy }
+
+/// The binder a use lends, as a callee takes it: a `mut` borrow, a move, else a view.
+pub fn Use.binder(u: Use) -> blood.Binder {
+    match u {
+        blood.cfg.Use.Mut => blood.Binder.Mut
+        blood.cfg.Use.Move => blood.Binder.Move
+        blood.cfg.Use.View | blood.cfg.Use.Value | blood.cfg.Use.Copy => blood.Binder.View
+    }
+}
+
+/// One use: its place, mode, and acquisition op. A later call may activate that same site.
+@derive(Eq, Copy)
+pub struct UseSite { place: PlaceId, how: Use, op: OpId }
+
+/// A call operand: a use site (the place held until the op runs), or a temp.
+@derive(Eq, Copy, MapIds)
+pub enum Arg { Site { site: UseId }, Temp { temp: TempId } }
+
+/// What a Make builds.
+@derive(Eq, Copy)
+pub enum Shape { Struct, Enum { variant: u32 }, Tuple, Array, Repeat }
+
+/// The bits-only work of a Pure op.
+@derive(Eq)
+pub enum Scalar { QuoteDef { slot: u16 }, Lit { bits: u64 }, Text { value: str }, Const { target: blood.Callee }, Unary { op: std.meta.UnOp }, Binary { op: std.meta.BinOp } }
+
+/// One operation. What each does to its operands is cfg_effects.blood's table, never a match elsewhere.
+@derive(Eq, MapIds)
+pub enum Op {
+    /// A place's value into a temp, as the use site says.
+    Read { dst: TempId, site: UseId }
+    /// A temp into a place. Whether the place held a value to drop first is the plan's.
+    Fill { dst: PlaceId, src: TempId }
+    /// A local starts as a view of a place: a match, `is` or `for` binder.
+    Bind { local: blood.LocalId, site: UseId }
+    /// A struct, variant, tuple or array from parts it consumes.
+    Make { dst: TempId, shape: Shape, parts: Vec<TempId> }
+    Call { dst: TempId, callee: blood.Callee, args: Vec<Arg>, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, conventions: Vec<blood.Binder> }
+    /// An intrinsic by its registry row (b1459).
+    Intrinsic { dst: TempId, row: blood.intrinsics.IntrinsicId, args: Vec<Arg>, type_args: Vec<blood.TyId> = [] }
+    /// Arithmetic, comparison, literals and constants: bits only. `traps` is the builder's
+    /// resolved per-op answer, from the first operand's type and either `OverflowMode.Trap`
+    /// inside `requires`/`ensures` contract clauses or `header.overflow` elsewhere. Both
+    /// totality and `emit_bir` read it, so contract arithmetic stays checked in `@overflow(wrap)`.
+    Pure { dst: TempId, scalar: Scalar, args: Vec<Arg>, traps: bool }
+    /// A closure value capturing places.
+    Closure { dst: TempId, closure: blood.ClosureId, captures: Vec<UseId> }
+    /// `assert cond` in a test: counts a false cond, never stops.
+    Assert { cond: TempId }
+    /// A region block's start and end: allocations inside die at Leave.
+    Enter { arena: BlockId }
+    Leave { arena: BlockId }
+    /// A lexical scope's end: `locals` stop owning storage here. It emits no code and touches no
+    /// place; the ownership pass reads it as the point a view of one of `locals` may no longer be
+    /// held (`blood.Code.ViewEscapes`), since the storage it reads is freed at this scope's exit.
+    ScopeEnd { @blood.cfg.MapIds(scope: true) locals: Vec<blood.LocalId> }
+    /// A spliced call or exclusive `for` turn still borrows this place at activation, even if its
+    /// body never reads it. Like ScopeEnd this is an ownership marker with no runtime instruction.
+    SpliceMut { site: UseId }
+}
+
+/// Whether a raise starts a new trace (`fail`) or keeps a caught one (`?`, `_ => ?`).
+@derive(Eq, Copy)
+pub enum Trace { New, PassOn }
+
+/// A failure edge of a fallible op: its error row, where control goes, and the temp the edge
+/// defines with the error. `row` is the position in the Call node's `fails` (1-based), for
+/// messages; `def` is the callee's declared row the edge raises, the slot path the builder
+/// already holds as the call's `errors` entry.
+@derive(Eq, MapIds)
+pub struct Catch { row: ExitRow, def: blood.SlotPath, to: BlockId, error: TempId }
+
+/// A switch case: the variant tag and its block.
+@derive(Eq, Copy)
+pub struct Arm { tag: u64, to: BlockId }
+
+/// How a block ends. A fallible op is its block's last op, and the block ends in Fallible.
+@derive(Eq, MapIds)
+pub enum Term {
+    Goto { to: BlockId }
+    Branch { cond: TempId, yes: BlockId, no: BlockId }
+    /// on is the scrutinee's temp, like Branch.cond; binds are Bind sites on places rooted at it.
+    Switch { on: TempId, arms: Vec<Arm>, default: Option<BlockId> }
+    Fallible { ok: BlockId, failures: Vec<Catch>, interrupt: Option<BlockId> = Option<BlockId>.None }
+    Return { value: TempId }
+    Raise { row: ExitRow, value: TempId, trace: Trace }
+    /// Nothing reaches the block's end: a bool switch's missing side, which lowering ends with a trap.
+    Unreachable
+    /// Explicit runtime trap terminator (e.g. Shape.Repeat length mismatch).
+    Trap { kind: compiler.BirTrapKind }
+    /// No terminator yet. A block has this only while it is being built; build refuses a graph
+    /// that still has one, so a builder that forgets to end a block is malformed, not "not ported".
+    Open
+    /// A `return`, `break` or `continue` in an inline block literal's body, leaving the function
+    /// that wrote the block: expand_cfg wires it to the stub of its kind (InlineBlockMeta). Only an
+    /// inline block's body holds one; every later stage refuses it.
+    Nonlocal { kind: NonlocalKind, value: Option<TempId> }
+    /// Cooperative interruption exit (no value; runs drops and publishes interrupted state).
+    Interrupt
+}
+
+/// The exits of an inline block that leave its body for the function that wrote it. Fail is only a
+/// stub's kind: a block's failure is its Term.Raise, which lands on a catch of the call that
+/// runs it when one takes its error, else on the Fail stub for that error. Interrupt, like Fail,
+/// is stub-only.
+@derive(Eq, Copy)
+pub enum NonlocalKind { Return, Break, Continue, Fail, Interrupt }
+
+/// Where an inline block's exit of one kind lands in the graph that made the block: a stub block
+/// running that graph's unwinds before ending the exit. `param` is the temp the stub reads the
+/// exit's value from; expansion defines it on every edge into the stub. A Fail stub routes
+/// `error` (its param the error value) as a failure written where the block was.
+@derive(Eq)
+pub struct NonlocalStub { kind: NonlocalKind, to: BlockId, param: Option<TempId>, error: Option<blood.SlotPath> = Option<blood.SlotPath>.None }
+
+/// A block literal (`f() { .. }`): its body may end in Term.Nonlocal, one stub per kind it uses.
+@derive(Eq)
+pub struct InlineBlockMeta { stubs: Vec<NonlocalStub> = [] }
+
+/// The callee blocks a call of a block formal leaves by. `leave` runs the callee's unwinds live at
+/// the call, entry to last, and last ends Unreachable for expansion to retarget (None: nothing to
+/// unwind). `step` is the callee loop the call runs in (InlineMode.Loop): `brk` breaks it with unit
+/// and `cont` continues it, each after the loop's inner unwinds; a missing one refuses that exit.
+/// `fail_leave` is the chain a failure the block raises leaves by when the unwinds run
+/// differently on a failure (an `errdefer`, or a `defer` that can fail, is among them); None: `leave`.
+@derive(Eq, Copy)
+pub struct UnwindChain { entry: BlockId, last: BlockId }
+@derive(Eq, Copy)
+pub struct LoopStep { brk: Option<BlockId>, cont: Option<BlockId> }
+@derive(Eq, Copy)
+pub struct BlockCall { op: OpId, leave: Option<UnwindChain> = Option<UnwindChain>.None, step: Option<LoopStep> = Option<LoopStep>.None, fail_leave: Option<UnwindChain> = Option<UnwindChain>.None }
+
+/// One argument of a spliced call as the call received it: the place or temp it named and how the
+/// callee took it.
+@derive(Eq, Copy, MapIds)
+pub struct SplicedArg {
+    binder: blood.Binder
+    place: Option<PlaceId> = Option<PlaceId>.None
+    temp: Option<TempId> = Option<TempId>.None
+}
+
+/// One place a block literal passed to a spliced call captured, as the literal stood in this
+/// graph: capture `row` of its body (`facts`) is read at `place`, extended by the paths that body
+/// reads or changes there (a capture is the closure's own first parameter). No binder is kept:
+/// `facts` carries the literal's `capture_modes`, and the body's facts say which paths it reads or
+/// writes.
+@derive(Eq, Copy)
+pub struct SplicedCapture {
+    place: PlaceId
+    facts: u32
+    row: u32
+}
+
+/// A call whose callee was `@inline`-spliced into this graph, recorded at expansion: the call frame
+/// that would have held its arguments apart is gone, so `blood.own` judges their exclusivity at it
+/// (`AliasedCallArguments`), and a block literal's captures beside them (`CallAliases`), as it does
+/// for a call that stayed. The `Op.Call` itself does not survive expansion, so the site carries its
+/// rows.
+@derive(Eq)
+pub struct SplicedCallSite {
+    /// Entry of the copied callee, where flow has the caller's loan origins at activation.
+    entry: Option<BlockId> = Option.None
+    span: Option<u32> = Option<u32>.None
+    callee: blood.Callee
+    args: Vec<SplicedArg> = []
+    captures: Vec<SplicedCapture> = []
+    forwarded_caps: u32 = 0
+    /// The evidence the removed call passed, its receiver's impl row first: the row stays in the
+    /// table, and the caller still demands the summary the worker check reads through it.
+    evidence: Vec<blood.EvidenceId> = []
+}
+
+/// A value a block receives on entry: `temp`, defined there by the matching arg of every edge
+/// into the block.
+@derive(Eq, Copy)
+pub struct BlockParam { temp: TempId }
+
+/// What one out-edge passes to its target's params, the edge numbered as term_targets lists it.
+@derive(Eq)
+pub struct EdgeArgs { edge: u32, args: Vec<TempId> }
+
+/// Ops in order, one terminator, its source span, and optional loop-head ExprId.
+/// params and edge_args are the builder's value joins; build lowers them to join slots
+/// (Builder.lower_joins), so a Planned graph has none.
+@derive(Eq)
+pub struct Block { ops: Vec<OpId>, term: Term, loop_head: Option<u32>, term_span: Option<u32> = Option<u32>.None, params: Vec<BlockParam> = [], edge_args: Vec<EdgeArgs> = [] }
+
+/// How a closure or lifted callback adapts to the unified forwarding closure ABI.
+@derive(Eq, Copy)
+pub enum CallbackAdapter { None, Infallible, Forwarding, SuppressPublish, PropagatePublish }
+
+/// Metadata a self-contained Cfg carries in place of Core's header fields.
+pub struct FnHeader {
+    hash: blood.Hash = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
+    ret: blood.TyId = blood.TY_ZERO
+    param_count: u32 = 0
+    overflow: std.meta.OverflowMode = std.meta.OverflowMode.Trap
+    always_inline: bool = false
+    inline_hint: bool = false
+    cold: bool = false
+    inline_never: bool = false
+    needs: Vec<blood.SlotPath> = []
+    fails: Vec<blood.SlotPath> = []
+    budget: Option<blood.DefBudget> = Option<blood.DefBudget>.None
+    holes: u32 = 0
+    group: Option<blood.GroupMember> = Option<blood.GroupMember>.None
+    export_name: Option<str> = Option<str>.None
+    /// `DefFn.target_mask`: the OSes an `@export`/`@c_fn` body exists on (`255` is every OS).
+    target_mask: u8 = 255
+    /// `DefFn.signal_safe`: the C entry is a bare call (`@c_fn("sym", signal_safe: true)`).
+    signal_safe: bool = false
+    /// `DefFn.trusted_abi`: trusted C/Rust caller skips slice/pointer entry validation (`noalias nonnull`).
+    trusted_abi: bool = false
+    target_features: u16 = 0u16
+    /// The body's own type parameters written `<linear T>` under no bound that lets a scope drop
+    /// one (`std.Discard`, `std.Clone`, `std.Copy`): access consumes a value of one, never drops it.
+    linear_params: Vec<u32> = []
+    /// The body's own written `from` rows, empty when it wrote none: the lenders its result is
+    /// held to and its callers read in place of what the body does (`own_hold_declared`).
+    from: Vec<blood.SigFromRow> = []
+    /// The formals a `Callee.SelfRef` call takes, when this graph is a closure body cut out of
+    /// the body it calls (`check_closure_input_ordered`): that body's parameter types. `None`
+    /// for a body's own graph, whose first `param_count` locals are its formals.
+    self_formals: Option<Vec<blood.TyId>> = Option<Vec<blood.TyId>>.None
+    /// Adapter role assigned when a closure is lifted for the forwarding closure ABI.
+    adapter: CallbackAdapter = CallbackAdapter.None
+    /// Local index of the effective `publish: bool` local for lifted adapters (`adapter != .None`).
+    publish_local: Option<u32> = Option<u32>.None
+    /// True for graphs produced by `lift_cfg`, so capturing a forwarding callback never marks a
+    /// plain lifted closure as a forwarding helper.
+    lifted: bool = false
+}
+
+pub fn FnHeader.new() -> FnHeader { FnHeader {} }
+
+@derive(Eq, Copy)
+pub struct CfgLocal { ty: blood.TyId, binder: blood.Binder, role: blood.LocalRole = blood.LocalRole.User, pres_local: Option<u32> = Option<u32>.None }
+
+/// A non-linear `()` local used to pad shorter `capture_facts` snapshots (never `header.ret`,
+/// which may be linear, `view`, or `Never`).
+pub fn CfgLocal.unit_pad(mut types: blood.Types) -> CfgLocal {
+    let ix = blood.TypeInterner.new()
+    let ty = ix.intern(mut types, .Unit)
+    CfgLocal { ty, binder: .View }
+}
+
+pub struct CfgClosure {
+    params: Vec<blood.LocalId>
+    captures: Vec<blood.LocalId>
+    capture_modes: Vec<blood.Binder> = []
+    ret: blood.TyId
+    body: Cfg
+    inline: Option<InlineBlockMeta> = Option<InlineBlockMeta>.None
+    adapter: CallbackAdapter = CallbackAdapter.None
+}
+
+/// A self-contained body. spans carries pre-seal ExprIds for source diagnostics.
+pub struct Cfg {
+    header: FnHeader = FnHeader.new()
+    types: blood.Types = blood.Types { nodes: [] }
+    locals: blood.Column<blood.LocalId, CfgLocal> = blood.Column.new<blood.LocalId, CfgLocal>()
+    evidence: Vec<blood.Evidence> = []
+    closures: blood.Column<blood.ClosureId, CfgClosure> = blood.Column.new<blood.ClosureId, CfgClosure>()
+    entry: BlockId
+    blocks: blood.Column<BlockId, Block> = blood.Column.new<BlockId, Block>()
+    ops: blood.Column<OpId, Op> = blood.Column.new<OpId, Op>()
+    spans: blood.Column<OpId, Option<u32>> = blood.Column.new<OpId, Option<u32>>()
+    temps: blood.Column<TempId, blood.TyId> = blood.Column.new<TempId, blood.TyId>()
+    places: blood.Column<PlaceId, Place> = blood.Column.new<PlaceId, Place>()
+    paths: blood.Column<PathId, Path> = blood.Column.new<PathId, Path>()
+    uses: blood.Column<UseId, UseSite> = blood.Column.new<UseId, UseSite>()
+    /// Each call of a block formal with its exits (only a block-taking callee has any).
+    block_calls: Vec<BlockCall> = []
+    /// Each `@inline` call expansion spliced in, with the places its arguments named.
+    spliced_calls: Vec<SplicedCallSite> = []
+    /// The block literal bodies a spliced call keeps so its capture rows can be summarized
+    /// (`SplicedCapture.facts`): a snapshot of a body the splice took apart, held beside
+    /// `closures` because no op makes one. Every row of `closures` is a closure value some op in
+    /// this graph or a body makes; this is not, so no pass that asks what a body holds sees it.
+    /// Each body has its own flat table of closures it makes. It contains the expanded ops
+    /// (including SpliceMut), never another table of capture facts: call frames belong to
+    /// the executable graph that checks them, not the read/write summary.
+    capture_facts: Vec<CfgClosure> = []
+    /// `Op.Call` ops emitted along a `DeferExit.Unwinding` path, which suppress callback failure
+    /// publication (`publish = false`) so the primary leaving failure wins.
+    suppressed_calls: Vec<OpId> = []
+}
+
+/// A site's acquisition op supplies its source span; held-site releases belong to activation.
+pub fn Cfg.use_consumers(g: Cfg) -> Vec<OpId> {
+    let nu = g.uses.rows.len()
+    let out: Vec<OpId> = Vec.with_capacity(nu)
+    for ui in 0..nu { out.push(g.uses.rows[ui].op) }
+    for oi in 0..g.ops.rows.len() {
+        let consumer: OpId = blood.Ordinal.of(oi)
+        match g.ops.rows[oi] {
+            Op.Call { args, .. } | Op.Intrinsic { args, .. } | Op.Pure { args, .. } => {
+                for ai in 0..args.len() {
+                    if args[ai] is Arg.Site { site } { out[blood.Ordinal.index(site)] = consumer }
+                }
+            }
+            Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Closure | Op.Assert
+            | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    out
+}
+
+/// One accessor per table: the column lookup lives here.
+pub fn Cfg.block(g: Cfg, id: BlockId) -> Block { blood.at(g.blocks, id) }
+/// Borrow the block keyed by id without cloning.
+@inline
+pub fn Cfg.block_view(g: Cfg, id: BlockId) -> view Block from { g } { blood.Column.get_view(g.blocks, id) }
+pub fn Cfg.op(g: Cfg, id: OpId) -> Op { blood.at(g.ops, id) }
+/// Borrow the op keyed by id without cloning.
+@inline
+pub fn Cfg.op_view(g: Cfg, id: OpId) -> view Op from { g } { blood.Column.get_view(g.ops, id) }
+
+/// Whether `t` is a contract's own violation trap (a false `requires` or `ensures`). It stops the
+/// program before the code after its clause, as the `Unreachable` it replaced did, so laws and the
+/// `total` fact read it as that clause's own stop, never as a trap of the body.
+pub fn term_is_contract_trap(t: Term) -> bool {
+    t is Term.Trap { kind: compiler.BirTrapKind.RequiresViolation } || t is Term.Trap { kind: compiler.BirTrapKind.EnsuresViolation }
+}
+
+/// Visits `t`'s outgoing targets in canonical edge order, stopping early on `false`.
+/// Single source of truth for read-only target walks; kept in lockstep with `term_retarget`.
+priv fn term_each_target(t: Term, visit: |BlockId| -> bool) -> bool {
+    match t {
+        Term.Goto { to } => visit(to)
+        Term.Branch { yes, no, .. } => visit(yes) && visit(no)
+        Term.Switch { arms, default, .. } => {
+            for i in 0..arms.len() { if !visit(arms[i].to) { return false } }
+            match default {
+                Option.Some(value) => visit(value)
+                Option.None => true
+            }
+        }
+        Term.Fallible { ok, failures, interrupt } => {
+            if !visit(ok) { return false }
+            for i in 0..failures.len() { if !visit(failures[i].to) { return false } }
+            match interrupt {
+                Option.Some(value) => visit(value)
+                Option.None => true
+            }
+        }
+        Term.Return | Term.Raise | Term.Unreachable | Term.Trap | Term.Open | Term.Nonlocal | Term.Interrupt => true
+    }
+}
+
+/// Where a block's end can go, in edge order.
+pub fn term_targets(t: Term) -> Vec<BlockId> {
+    let cap: u64 = 0
+    let _ = term_each_target(t, |_| { cap += 1; true })
+    if cap == 0 { return [] }
+    let out: Vec<BlockId> = Vec.with_capacity(cap)
+    term_push_targets(t, mut out)
+    out
+}
+
+priv fn term_targets_in_bounds(t: Term, n_blocks: u64) -> bool {
+    term_each_target(t, |to| blood.Ordinal.index(to) < n_blocks)
+}
+
+priv fn term_push_targets(t: Term, mut out: Vec<BlockId>) {
+    let _ = term_each_target(t, |to| { out.push(to); true })
+}
+
+priv fn term_count_preds(t: Term, bi: u64, mut preds: Vec<u64>, mut first_pred: Vec<u64>) {
+    let _ = term_each_target(t, |to| {
+        let k = blood.Ordinal.index(to)
+        if preds[k] == 0 { first_pred[k] = bi }
+        preds[k] = preds[k] + 1
+        true
+    })
+}
+
+/// Increments `preds[to]` when in range, saturating at `std.u32.MAX`.
+priv fn add_incoming_edge(mut preds: Vec<u32>, to: BlockId) {
+    let ti = blood.Ordinal.index(to)
+    if ti < preds.len() && preds[ti] < std.u32.MAX { preds[ti] += 1 }
+}
+
+/// Counts every incoming edge across all block rows, including unreachable ones (counting
+/// duplicate edges separately), plus the implicit `+1` entry predecessor on `g.entry`,
+/// saturating at `std.u32.MAX` and ignoring out-of-range block IDs (unlike `term_count_preds`,
+/// which accumulates a single caller-chosen `Term` into a caller-supplied `Vec<u64>` tracking
+/// `first_pred`, omitting the entry edge with no bounds check or saturation).
+pub fn Cfg.incoming_edge_counts(g: Cfg) -> Vec<u32> {
+    let preds = Vec.filled(g.blocks.rows.len(), 0u32)
+    for blk in g.blocks.rows {
+        let _ = term_each_target(blk.term) { to =>
+            add_incoming_edge(mut preds, to)
+            true
+        }
+    }
+    add_incoming_edge(mut preds, g.entry)
+    preds
+}
+
+/// `t` with its edge `edge` (`term_each_target` / `term_targets` order) sent to `to` instead; None for an edge it lacks.
+pub fn term_retarget(t: Term, edge: u64, to: BlockId) -> Option<Term> {
+    match t {
+        Term.Goto => if edge == 0 { Option.Some(Term.Goto { to }) } else { Option.None }
+        Term.Branch { cond, yes, no } => if edge == 0 { Option.Some(Term.Branch { cond, yes: to, no }) } else if edge == 1 { Option.Some(Term.Branch { cond, yes, no: to }) } else { Option.None }
+        Term.Switch { on, arms, default } => {
+            let moved = arms.clone()
+            if edge < moved.len() {
+                moved[edge].to = to
+                Option.Some(Term.Switch { on, arms: moved, default })
+            } else if edge == moved.len() && default is Option.Some { Option.Some { value: Term.Switch { on, arms: moved, default: Option<BlockId>.Some { value: to } } } } else { Option.None }
+        }
+        Term.Fallible { ok, failures, interrupt } => {
+            if edge == 0 {
+                Option.Some(Term.Fallible { ok: to, failures: failures.clone(), interrupt })
+            } else if edge - 1 < failures.len() {
+                let moved = failures.clone()
+                moved[edge - 1].to = to
+                Option.Some(Term.Fallible { ok, failures: moved, interrupt })
+            } else if edge == failures.len() + 1 && interrupt is Option.Some {
+                Option.Some(Term.Fallible { ok, failures: failures.clone(), interrupt: Option<BlockId>.Some(to) })
+            } else {
+                Option.None
+            }
+        }
+        Term.Return | Term.Raise | Term.Unreachable | Term.Trap | Term.Open | Term.Nonlocal | Term.Interrupt => Option.None
+    }
+}
+
+pub fn Cfg.temp_ty(g: Cfg, id: TempId) -> blood.TyId { blood.at(g.temps, id) }
+
+/// The type of `arg`, or `.None` when its temp, use-site, or place index is out of bounds.
+pub fn Cfg.arg_ty(g: Cfg, arg: Arg) -> Option<blood.TyId> {
+    match arg {
+        .Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return .None }
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi >= g.places.rows.len() { return .None }
+            .Some(g.places.rows[pi].ty)
+        }
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti >= g.temps.rows.len() { return .None }
+            .Some(g.temps.rows[ti])
+        }
+    }
+}
+/// Whether an op may bump-allocate from the arena, reading `dst`'s type from `types` rather than
+/// `g.types`: the `region_slice_new` intrinsic (`std.slice.new`), a non-empty `Shape.Array` at a
+/// slice type (`write_make_array` lowers it to `BirOp.ArenaAllocSlice`), or conservatively a
+/// non-empty `Shape.Repeat` at a slice type (`emit_bir` lowers `Shape.Repeat` to
+/// `BirOp.MakeArrayRepeat` and rejects non-`Array` types with `WriteGap.Shape`, so treating a
+/// slice-typed repeat as arena-minting over-approximates and fails closed). Callers whose working
+/// closure body stores its types in a shared table (such as `expand_cfg` before copying `g.types`
+/// back into `cl.body.types`) pass that shared table here.
+pub fn op_mints_arena_in(g: Cfg, types: blood.Types, op: Op) -> bool {
+    match op {
+        Op.Intrinsic { row, .. } => row is blood.intrinsics.IntrinsicId.RegionSliceNew
+        Op.Make { dst, shape, parts } => {
+            let t = blood.Ordinal.index(g.temp_ty(dst))
+            parts.len() > 0 && (shape is Shape.Array || shape is Shape.Repeat) && t < types.nodes.len() && types.nodes[t] is blood.TyNode.Slice
+        }
+        Op.Read | Op.Fill | Op.Bind | Op.Call | Op.Pure | Op.Closure
+        | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => false
+    }
+}
+/// Whether an op bump-allocates from the arena, reading `dst`'s type from `g.types`. `own`
+/// mints the loan for one (`flow_loans`) on settled graphs whose own type table is populated.
+pub fn op_mints_arena(g: Cfg, op: Op) -> bool { op_mints_arena_in(g, g.types, op) }
+pub fn Cfg.place(g: Cfg, id: PlaceId) -> Place { blood.at(g.places, id) }
+/// Borrow the place keyed by id without cloning.
+@inline
+pub fn Cfg.place_view(g: Cfg, id: PlaceId) -> view Place from { g } { blood.Column.get_view(g.places, id) }
+pub fn Cfg.use_site(g: Cfg, id: UseId) -> UseSite { blood.at(g.uses, id) }
+pub fn Cfg.type_node(g: Cfg, id: blood.TyId) -> Option<blood.TyNode> {
+    let i = blood.Ordinal.index(id)
+    if i < g.types.nodes.len() { Option.Some(g.types.nodes[i].clone()) } else { Option.None }
+}
+pub fn Cfg.local_of(g: Cfg, id: blood.LocalId) -> CfgLocal { blood.at(g.locals, id) }
+pub fn Cfg.local_at(g: Cfg, i: u64) -> CfgLocal { g.locals.rows[i] }
+pub fn Cfg.closure(g: Cfg, id: blood.ClosureId) -> CfgClosure { blood.at(g.closures, id) }
+/// Borrow the closure keyed by id without cloning.
+@inline
+pub fn Cfg.closure_view(g: Cfg, id: blood.ClosureId) -> view CfgClosure from { g } { blood.Column.get_view(g.closures, id) }
+pub fn Cfg.op_span(g: Cfg, id: OpId) -> Option<u32> {
+    let i = blood.Ordinal.index(id)
+    if i < g.spans.rows.len() { g.spans.rows[i] } else { Option.None }
+}
+pub fn Cfg.op_site(g: Cfg, id: OpId) -> blood.Site {
+    match g.op_span(id) { Option.Some(value) => blood.Site.Expr { id: value }, Option.None => blood.Site.Whole }
+}
+
+@derive impl bind.Pack for TempId;
+@derive impl bind.Pack for PathId;
+@derive impl bind.Pack for ExitRow;
+@derive impl bind.Pack for Root;
+@derive impl bind.Pack for Step;
+@derive impl bind.Pack for Place;
+@derive impl bind.Pack for Path;
+@derive impl bind.Pack for Use;
+@derive impl bind.Pack for UseSite;
+@derive impl bind.Pack for Arg;
+@derive impl bind.Pack for Shape;
+@derive impl bind.Pack for Scalar;
+@derive impl bind.Pack for Op;
+@derive impl bind.Pack for Trace;
+@derive impl bind.Pack for Catch;
+@derive impl bind.Pack for Arm;
+@derive impl bind.Pack for Term;
+@derive impl bind.Pack for NonlocalKind;
+@derive impl bind.Pack for NonlocalStub;
+@derive impl bind.Pack for InlineBlockMeta;
+@derive impl bind.Pack for UnwindChain;
+@derive impl bind.Pack for LoopStep;
+@derive impl bind.Pack for BlockCall;
+@derive impl bind.Pack for SplicedArg;
+@derive impl bind.Pack for SplicedCapture;
+@derive impl bind.Pack for SplicedCallSite;
+@derive impl bind.Pack for BlockParam;
+@derive impl bind.Pack for EdgeArgs;
+@derive impl bind.Pack for Block;
+@derive impl bind.Pack for CallbackAdapter;
+@derive impl bind.Pack for FnHeader;
+@derive impl bind.Pack for CfgLocal;
+@derive impl bind.Pack for CfgClosure;
+@derive impl bind.Pack for Cfg;
+
+/// Callback-typed parameters (`Closure` or `Fn`); requires `header.param_count <= locals.rows.len()`
+/// (as enforced by `Cfg.validate`).
+pub fn Cfg.callback_params(g: Cfg) -> Vec<blood.LocalId> {
+    [blood.Ordinal.of<blood.LocalId>(i) for i in 0..g.header.param_count.to_u64() if blood.Ordinal.index(g.locals.rows[i].ty) < g.types.nodes.len() && (g.types.nodes[blood.Ordinal.index(g.locals.rows[i].ty)] is blood.TyNode.Closure || g.types.nodes[blood.Ordinal.index(g.locals.rows[i].ty)] is blood.TyNode.Fn)]
+}
+
+/// The graph's content identity excludes its stored digest, borrowing `g` directly without cloning.
+pub fn Cfg.compute_hash(g: Cfg) -> blood.Hash {
+    let est: u64 = 128 + g.ops.rows.len() * 24 + g.blocks.rows.len() * 24 + g.places.rows.len() * 16 + g.types.nodes.len() * 12
+    let bytes: buf<u8> = std.bytes.Bytes.with_capacity(est).into_buf()
+    // The first wire field is the cached digest. Its words are varints: align
+    // the zero encoding at the end of that prefix so the body never moves.
+    if g.header.hash == blood.zero_hash() {
+        bind.Pack.pack(g, mut bytes)
+        return blood.digest("b2.cfg.v8", bytes.view_of())
+    }
+    bind.Pack.pack(g.header.hash, mut bytes)
+    let width = bytes.len()
+    bytes.truncate(0)
+    bind.Pack.pack(g, mut bytes)
+    let zero: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(blood.zero_hash(), mut zero)
+    let skip = width - zero.len()
+    for i in 0..zero.len() { bytes[skip + i] = zero[i] }
+    blood.digest("b2.cfg.v8", bytes.slice(skip, bytes.len()))
+}

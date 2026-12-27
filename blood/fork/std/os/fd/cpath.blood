@@ -1,0 +1,210 @@
+/// Zero-copy NUL-terminated C-path marshalling (`RawCPath`), stack/heap byte buffers,
+/// `EINTR` retry helper, and raw `FdAtSys` `*at(2)` syscall wrappers.
+namespace std;
+
+@derive(Copy)
+@repr(transparent)
+priv struct RawCPath { priv addr: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CNameStack256 { bytes: [u8; 256] }
+
+@overflow(trap) priv fn fd_bytes_hdr_addr(b: std.bytes.Bytes) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn fd_stack_cpath_addr(s: CNameStack256) -> u64 = @intrinsic("atomic_addr");
+@overflow(trap) priv fn fd_rt_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+priv fn mk_raw_cpath(addr: u64) -> RawCPath { RawCPath { addr } }
+
+/// Verifies `buf[off..off + len]` has zero embedded NULs and `buf[off + len] == 0u8`, returning a
+/// zero-copy pointer directly into `buf`'s backing allocation.
+@overflow(trap)
+priv fn cpath_in_bytes(buf: std.bytes.Bytes, off: u64, len: u64) -> RawCPath fails { std.os.Errno } {
+    let total: u64 = buf.len()
+    if off > total || len >= total - off { fail std.os.Errno { code: std.os.EINVAL } }
+    if buf.byte(off + len) != 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+    if len > 0u64 {
+        let hit: u64 = std.bytes.find_byte(buf.view_range(off, off + len), 0u64, len, 0u8)
+        if hit != len { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    let data_ptr: u64 = fd_rt_load_u64(fd_bytes_hdr_addr(buf), 0u64)
+    if data_ptr == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    RawCPath { addr: data_ptr + off }
+}
+
+priv fn fill_stack_cpath(rel: [u8], mut stk: CNameStack256) fails { std.os.Errno } {
+    if rel.len >= 32u64 {
+        if std.bytes.find_byte(rel, 0u64, rel.len, 0u8) != rel.len {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let _ = std.slice.copy_bytes(mut stk.bytes[0u64..rel.len], rel)
+    } else {
+        for i: u64 in 0..rel.len {
+            let b: u8 = rel[i]
+            if b == 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+            stk.bytes[i] = b
+        }
+    }
+    stk.bytes[rel.len] = 0u8
+}
+
+priv fn heap_cpath_buf(rel: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    let hit: u64 = std.bytes.find_byte(rel, 0u64, rel.len, 0u8)
+    if hit != rel.len { fail std.os.Errno { code: std.os.EINVAL } }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rel.len + 1u64)
+    b.push_bytes(rel)
+    b.push_byte(0u8)
+    b
+}
+
+/// Copies `rel` into a NUL-terminated stack (`< 256` bytes) or heap buffer, rejecting embedded
+/// NULs with `EINVAL`, invokes `f` at one call site (for `@inline` stack-closure expansion), and
+/// re-checks the trailing NUL after `f` returns so the backing buffer stays live through the call.
+@inline
+priv fn with_cpath_bytes<R>(rel: [u8], f: |RawCPath| -> R fails E) -> R fails { std.os.Errno, E } {
+    let on_stack: bool = rel.len < 256u64
+    let stk: CNameStack256 = CNameStack256 { bytes: [0u8; 256] }
+    let tmp: std.bytes.Bytes = if on_stack { std.bytes.Bytes.new() } else { heap_cpath_buf(rel)? }
+    let p: RawCPath = if on_stack {
+        fill_stack_cpath(rel, mut stk)?
+        mk_raw_cpath(fd_stack_cpath_addr(stk))
+    } else {
+        cpath_in_bytes(tmp, 0u64, rel.len)?
+    }
+    let out: R = f(p)?
+    let tail: u8 = if on_stack { stk.bytes[rel.len] } else { tmp.byte(rel.len) }
+    if tail != 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+    out
+}
+
+@inline
+priv fn retry_fdat_eintr<T>(op: || -> Result<T, std.os.Errno>) -> T fails { std.os.Errno } {
+    loop {
+        let got: std.os.Attempt<T> = match op() {
+            .Ok(value) => std.os.Attempt.Done { value },
+            .Err(std.os.Errno { code }) => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is std.Option.Some { value } { break value }
+    }
+}
+
+priv fn std.os.openat_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    let open_flags: i32 = flags | std.os.O_CLOEXEC
+    provide { std.os.FdAtSys } {
+        retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.openat_cpath(raw_dir, p, open_flags, mode) })?
+    }
+}
+
+priv fn std.os.mkdirat_cpath_raw(raw_dir: i32, p: RawCPath, mode: u32) fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.mkdirat_cpath(raw_dir, p, mode) })?
+    }
+}
+
+priv fn std.os.fstatat_cpath_raw(raw_dir: i32, p: RawCPath, mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.fstatat_cpath(raw_dir, p, mut st, flags) })?
+    }
+}
+
+priv fn std.os.faccessat_cpath_raw(raw_dir: i32, p: RawCPath, mode: i32, flags: i32) -> bool fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.faccessat_cpath(raw_dir, p, mode, flags) })?
+    }
+    true
+}
+
+priv fn std.os.unlinkat_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.unlinkat_cpath(raw_dir, p, flags) })?
+    }
+}
+
+priv fn std.os.linkat_cpath_raw(old_dir: i32, old_p: RawCPath, new_dir: i32, new_p: RawCPath, flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.linkat_cpath(old_dir, old_p, new_dir, new_p, flags) })?
+    }
+}
+
+priv fn std.os.renameat_cpath_raw(old_dir: i32, old_p: RawCPath, new_dir: i32, new_p: RawCPath) fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.renameat_cpath(old_dir, old_p, new_dir, new_p) })?
+    }
+}
+
+priv fn std.os.readlinkat_cpath_raw(raw_dir: i32, p: RawCPath, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        retry_fdat_eintr<i64>(|| { try std.os.FdAtSys.readlinkat_cpath(raw_dir, p, mut buf) })?.to_u64()
+    }
+}
+
+priv fn std.os.symlinkat_cpath_raw(target: RawCPath, raw_dir: i32, p: RawCPath) fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.symlinkat_cpath(target, raw_dir, p) })?
+    }
+}
+
+priv fn std.os.utimensat_cpath_raw(raw_dir: i32, p: RawCPath, times: std.os.FileTimes, flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i32>(|| { try std.os.FdAtSys.utimensat_cpath(raw_dir, p, times, flags) })?
+    }
+}
+
+priv fn std.os.statx_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32, mask: u32, mut stx: std.os.StatxBuf) fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOSYS } }
+    if !linux_statx_allowed() { fail std.os.Errno { code: std.os.ENOSYS } }
+    let (nr, dfd, fl, mk) = (nr_statx(), raw_dir.to_i64(), flags.to_i64(), mask.to_i64())
+    provide { std.os.FdAtSys } {
+        let _ = retry_fdat_eintr<i64>(|| { try std.os.FdAtSys.statx_sys(nr, dfd, p, fl, mk, mut stx) })?
+    }
+}
+
+priv fn openat_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32, mode: u32) -> i32 fails { std.os.Errno } { std.os.openat_cpath_raw(raw_dir, p, flags, mode)? }
+priv fn mkdirat_cpath_raw(raw_dir: i32, p: RawCPath, mode: u32) fails { std.os.Errno } { std.os.mkdirat_cpath_raw(raw_dir, p, mode)? }
+priv fn fstatat_cpath_raw(raw_dir: i32, p: RawCPath, mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } { std.os.fstatat_cpath_raw(raw_dir, p, mut st, flags)? }
+priv fn faccessat_cpath_raw(raw_dir: i32, p: RawCPath, mode: i32, flags: i32) -> bool fails { std.os.Errno } { std.os.faccessat_cpath_raw(raw_dir, p, mode, flags)? }
+priv fn unlinkat_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32) fails { std.os.Errno } { std.os.unlinkat_cpath_raw(raw_dir, p, flags)? }
+priv fn linkat_cpath_raw(old_dir: i32, old_p: RawCPath, new_dir: i32, new_p: RawCPath, flags: i32) fails { std.os.Errno } { std.os.linkat_cpath_raw(old_dir, old_p, new_dir, new_p, flags)? }
+priv fn renameat_cpath_raw(old_dir: i32, old_p: RawCPath, new_dir: i32, new_p: RawCPath) fails { std.os.Errno } { std.os.renameat_cpath_raw(old_dir, old_p, new_dir, new_p)? }
+priv fn readlinkat_cpath_raw(raw_dir: i32, p: RawCPath, mut buf: [u8]) -> u64 fails { std.os.Errno } { std.os.readlinkat_cpath_raw(raw_dir, p, mut buf)? }
+priv fn symlinkat_cpath_raw(target: RawCPath, raw_dir: i32, p: RawCPath) fails { std.os.Errno } { std.os.symlinkat_cpath_raw(target, raw_dir, p)? }
+priv fn utimensat_cpath_raw(raw_dir: i32, p: RawCPath, times: std.os.FileTimes, flags: i32) fails { std.os.Errno } { std.os.utimensat_cpath_raw(raw_dir, p, times, flags)? }
+priv fn statx_cpath_raw(raw_dir: i32, p: RawCPath, flags: i32, mask: u32, mut stx: std.os.StatxBuf) fails { std.os.Errno } { std.os.statx_cpath_raw(raw_dir, p, flags, mask, mut stx)? }
+
+priv fn openat_slice_raw(raw_dir: i32, rel: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return std.rt.win_open_at(raw_dir, rel, flags, mode)?
+    }
+    with_cpath_bytes<i32>(rel, |p: RawCPath| -> i32 {
+        std.os.openat_cpath_raw(raw_dir, p, flags, mode)?
+    })?
+}
+
+priv fn fstatat_slice_raw(raw_dir: i32, rel: [u8], mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_fstatat(raw_dir, rel, mut st, flags)?
+        return
+    }
+    with_cpath_bytes<()>(rel, |p: RawCPath| -> () {
+        std.os.fstatat_cpath_raw(raw_dir, p, mut st, flags)?
+    })?
+}
+
+priv fn unlinkat_slice_raw(raw_dir: i32, rel: [u8], flags: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        std.rt.win_unlink_at(raw_dir, rel, flags)?
+        return
+    }
+    with_cpath_bytes<()>(rel, |p: RawCPath| -> () {
+        std.os.unlinkat_cpath_raw(raw_dir, p, flags)?
+    })?
+}

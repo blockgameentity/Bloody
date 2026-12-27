@@ -1,0 +1,1235 @@
+/// Parallel and local M1/M2 pass drivers, unit trust packing, and item projection helpers.
+namespace blood.ingest;
+
+/// Up to 32 workers read `units` in place and return each file's `M1FileInfo` (including faults)
+/// directly. With `keep_surface`, `surfs[i]` is unit `i`'s syntax; without it `surfs` is empty and
+/// no worker holds a `Surface` past its file.
+priv fn frozen_m1_par_inner_list(units: UnitList, workers: u64, need: M1Needs, keep_surface: bool) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
+    let n = fb_unit_len(units)
+    let chunks = fb_chunks(workers, n)
+    if chunks <= 1 {
+        if keep_surface { return frozen_m1_local_keep_list(units, need) }
+        let out: Vec<M1FileInfo> = Vec.with_capacity<M1FileInfo>(n)
+        let scratch = blood.parse_scratch_new()
+        for i in 0..n { out.push(fb_m1_at_ex(units, i, need, mut scratch)) }
+        return (out, Vec.new<Option<blood.Surface>>())
+    }
+    let infos: Vec<M1FileInfo> = Vec.with_capacity<M1FileInfo>(n)
+    let surfs: Vec<Option<blood.Surface>> = Vec.with_capacity<Option<blood.Surface>>(if keep_surface { n } else { 0u64 })
+    for _ in 0..n {
+        infos.push(M1FileInfo { origin: UnitOrigin.Snippet { file: "" }, ns: "" })
+        if keep_surface { surfs.push(Option<blood.Surface>.None) }
+    }
+    let (flat_idx, idx_offs) = fb_plan_chunks_list(units, chunks)
+    let idx_view: [u64] = flat_idx.view_of()
+    let jobs: Vec<FrozenM1Job> = [FrozenM1Job { indices: idx_view[idx_offs[i]..idx_offs[i + 1]], need, keep_surface } for i in 0..chunks]
+    let job_slice: [FrozenM1Job] = jobs.view_of()
+    let parts: Vec<Vec<FbM1Row>> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(job_slice, |job: FrozenM1Job| -> Vec<FbM1Row> { fb_m1_chunk(job, units) })
+    }
+    loop {
+        let part = parts.pop() ?? break
+        loop {
+            let FbM1Row { idx, info, surface } = part.pop() ?? break
+            if idx >= n { continue }
+            infos[idx] = move info
+            if keep_surface { surfs[idx] = move surface }
+        }
+    }
+    (infos, surfs)
+}
+
+/// Local single-thread M1 pass that retains parsed `Surface`s for zero-reparse local M2.
+priv fn frozen_m1_local_keep(units: Vec<SourceUnit>, need: M1Needs) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
+    frozen_m1_local_keep_list(UnitList.Units { units: units.view_of() }, need)
+}
+
+priv fn frozen_m1_local_keep_list(units: UnitList, need: M1Needs) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
+    let n = fb_unit_len(units)
+    let infos: Vec<M1FileInfo> = Vec.with_capacity<M1FileInfo>(n)
+    let surfs: Vec<Option<blood.Surface>> = Vec.with_capacity<Option<blood.Surface>>(n)
+    let scratch = blood.parse_scratch_new()
+    for i in 0..n {
+        let (info, surf) = fb_m1_at_keep(units, i, need, mut scratch)
+        infos.push(move info)
+        surfs.push(move surf)
+    }
+    (infos, surfs)
+}
+
+/// The trust a unit's path earns: its package's when the load carries a package table. A load with
+/// none (`ingest_files`) vouches nothing but the standard library's own paths, so a `std/**`
+/// unit still binds std's intrinsics and a `src/` fixture never mints compiler trust by its path.
+pub fn unit_trust(pkgs: Vec<blood.PkgMeta>, path: str) -> blood.PackageTrust {
+    pkg_trust(pkgs, path)
+}
+
+/// One trust byte per unit, in `units` order: the shared `[u8]` an M2 worker reads, since the
+/// worker gate proves a slice read-only where it refuses a counted `Vec<PackageTrust>`. A load
+/// with no package table (`pkgs == []`) writes `3` (no table), the same `None` trust
+/// `sv3_owner_trust` seeds that stage with, so one stage never binds a `compiler/` unit
+/// `Some(User)` while its base index holds the very same file `None` (which resolves Compiler).
+priv fn pack_unit_trusts(pkgs: Vec<blood.PkgMeta>, units: Vec<SourceUnit>) -> std.bytes.Bytes {
+    pack_unit_trusts_list(pkgs, UnitList.Units { units: units.view_of() })
+}
+
+priv fn pack_unit_trusts_list(pkgs: Vec<blood.PkgMeta>, units: UnitList) -> std.bytes.Bytes {
+    let n = fb_unit_len(units)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(fb_unit_trust_byte(units, pkgs, i)) }
+    out
+}
+
+/// The trust a unit's byte names; any byte outside `PKG1`'s three is `User`, the fail-closed realm.
+priv fn fb_trust_byte(b: u8) -> blood.PackageTrust {
+    if b == 1u8 { blood.PackageTrust.Compiler } else if b == 2u8 { blood.PackageTrust.Std } else { blood.PackageTrust.User }
+}
+
+/// A unit's trust byte as M2 binds it: `3` is "no package table" (`None`), the other bytes
+/// `fb_trust_byte`'s.
+priv fn fb_owner_trust(code: u8) -> Option<blood.PackageTrust> {
+    if code == 3u8 { Option<blood.PackageTrust>.None } else { Option<blood.PackageTrust>.Some(fb_trust_byte(code)) }
+}
+
+/// True when a bound file carries an `UnboundName` whose first argument is a word. Clean
+/// files answer false after scanning only empty fault lists: zero allocations, no map or
+/// batch-table work.
+priv fn fb_file_has_unbound(bo: ParBindOut) -> bool {
+    for f in bo.faults {
+        if fb_fault_has_unbound(f) { return true }
+    }
+    false
+}
+
+priv fn fb_fault_has_unbound(f: LocatedFault) -> bool {
+    for d in f.diags {
+        if d.code is blood.Code.UnboundName && d.args.len() >= 1 {
+            match d.args[0] {
+                blood.DiagArg.Word { .. } => return true
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn fb_has_unbound_fault(bound: Vec<ParBindOut>) -> bool {
+    for bo in bound { if fb_file_has_unbound(bo) { return true } }
+    false
+}
+
+priv fn has_whole_file_fault(faults: Vec<LocatedFault>) -> bool {
+    for f in faults { if f.whole_file { return true } }
+    false
+}
+
+priv fn fb_has_whole_file_fault(bound: Vec<ParBindOut>) -> bool {
+    for bo in bound { if has_whole_file_fault(bo.faults) { return true } }
+    false
+}
+
+/// Skip near-match suggestion scans when any file in the load failed to parse as a whole: its
+/// names are missing from `NameIndex`, and downstream `UnboundName` cascades are folded by default.
+priv fn unbound_hints_for(infos: Vec<M1FileInfo>) -> blood.resolve.UnboundHints {
+    for info in infos {
+        if has_whole_file_fault(info.faults) { return .Skip }
+    }
+    .Full
+}
+
+/// True when every fault in `bo` is non-empty and carries only `UnboundName` diagnostics.
+priv fn faults_unbound_only(bo: ParBindOut) -> bool {
+    for f in bo.faults {
+        if f.diags.len() == 0 { return false }
+        for d in f.diags {
+            if !(d.code is blood.Code.UnboundName) { return false }
+        }
+    }
+    true
+}
+
+/// First surface item whose span encloses `span`, or `.None` when `span` is empty or unmatched.
+priv fn item_enclosing_linear(s: blood.Surface, span: blood.TextSpan) -> Option<u64> {
+    if span.lo == 0 && span.hi == 0 { return .None }
+    for k in 0..s.items.len() {
+        let it = s.items[k]
+        if it.span.lo <= span.lo && span.hi <= it.span.hi { return .Some(k) }
+    }
+    .None
+}
+
+/// The surface item whose resolution produced `span`: an exact item-span match first, then the
+/// first enclosing item unless the fault carries no span (fail closed).
+priv fn fb_item_for_fault(s: blood.Surface, span: blood.TextSpan) -> Option<u64> {
+    for k in 0..s.items.len() {
+        let it = s.items[k]
+        if it.span.lo == span.lo && it.span.hi == span.hi { return .Some(k) }
+    }
+    item_enclosing_linear(s, span)
+}
+
+/// Parse the faulted unit once for its realm and lexical-namespace context. User files skip
+/// parsing unless `need_lex` is true (to gate sibling `priv` filtering, or to look a name up from
+/// where it is written); failed parses, out-of-range indices and non-upserts fail closed to `None`.
+priv fn fb_parse_unit_for_realm(units: UnitList, i: u64, trust: Option<blood.PackageTrust>, need_lex: bool) -> Option<blood.Surface> {
+    if !need_lex && trust is Option.Some(blood.PackageTrust.User) { return Option<blood.Surface>.None }
+    match units {
+        .Units { units: xs } => if i < xs.len {
+            match cold_parse_unit(xs[i]) {
+                Result.Ok(s) => Option<blood.Surface>.Some(s)
+                Result.Err { .. } => Option<blood.Surface>.None
+            }
+        } else { Option<blood.Surface>.None }
+        .Ops { ops, order } => if i < order.len && order[i] < ops.len && ops[order[i]] is DeltaOp.Upsert { unit } {
+            match cold_parse_unit(unit) {
+                Result.Ok(s) => Option<blood.Surface>.Some(s)
+                Result.Err { .. } => Option<blood.Surface>.None
+            }
+        } else { Option<blood.Surface>.None }
+    }
+}
+
+/// True when `(lo, hi)` lies inside an `@derive` attribute (its span or an argument expression)
+/// of a schema item, which resolves before `self_identity` sets `bind_ns`.
+priv fn fb_in_pre_self_derive(s: blood.Surface, it: blood.SurfaceItem, lo: u32, hi: u32) -> bool {
+    let schema = it.kind is blood.SurfaceItemKind.Fn || it.kind is blood.SurfaceItemKind.Struct || it.kind is blood.SurfaceItemKind.Enum || it.kind is blood.SurfaceItemKind.Service
+    if !schema { return false }
+    for a: blood.SurfaceAttr in it.attrs {
+        if a.path != "derive" { continue }
+        if a.span.lo <= lo && hi <= a.span.hi { return true }
+        for arg: blood.SurfaceAttrArg in a.args {
+            let idx = blood.Ordinal.index(arg.value)
+            if idx < s.exprs.len() {
+                let x = s.exprs[idx]
+                if x.span.lo <= lo && hi <= x.span.hi { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Narrow a surface item index to `u32`, returning `.None` past `std.u32.MAX`.
+@inline
+priv fn item_idx_u32(k: u64) -> Option<u32> {
+    if k <= std.u32.MAX.to_u64() { .Some(k.to_u32()) } else { .None }
+}
+
+/// True when `f` indicates `fb_bind_one` failed before derive claims ran for that span.
+priv fn fault_precedes_derive_claims(f: LocatedFault) -> bool {
+    for d in f.diags {
+        if d.code is .InternalError || d.code is .NotBuiltYet { return true }
+    }
+    false
+}
+
+/// True when fault `fi` tagged with item `k`'s span came from `fb_bind_claims`'s synthetic
+/// `DerivedImpl` stub rather than item `k` itself. In `fb_bind_surface_inline_dig`, item
+/// rejection paths `continue` without pushing `bo.items` or calling `fb_bind_claims`; a sealed
+/// item `k` appears in `bo.items` with `item_idx == k`, while stubs receive `item_idx =
+/// s.items.len() + n`. A preceding `InternalError` or `NotBuiltYet` at the same span means
+/// `fb_bind_one` failed for item `k` before claims ran. Claim faults pushed from
+/// `surface_derive_claims` are `DeriveAttr`, never `InternalError` or `NotBuiltYet`.
+priv fn fb_is_derive_stub_fault(bo: ParBindOut, fi: u64, k: u64, it_span: blood.TextSpan) -> bool {
+    let .Some(ku) = item_idx_u32(k) else { return false }
+    for item in bo.items {
+        if item.item_idx == ku { return true }
+    }
+    for fj in 0..fi {
+        let prior = bo.faults[fj]
+        if prior.span.lo == it_span.lo
+            && prior.span.hi == it_span.hi
+            && fault_precedes_derive_claims(prior)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Minimum total faults and items in one file before indexing spans for `fb_diag_realm`.
+priv const REALM_INDEX_MIN_FAULTS: u64 = 9
+priv const REALM_INDEX_MIN_ITEMS: u64 = 17
+
+/// Per-file span and bound-item lookup index avoiding O(faults * items) scans in `fb_diag_realm`.
+priv struct FileRealmIndex {
+    priv item_by_span: Map<u64, u64>
+    priv sorted_disjoint: bool
+    priv bound_indices: Set<u32>
+    priv prior_error_spans: Set<u64>
+}
+
+/// Pack a `TextSpan` (`u32`, `u32`) into a collision-free `u64` key.
+@inline
+priv fn span_key(span: blood.TextSpan) -> u64 {
+    (span.lo.to_u64() << 32) | span.hi.to_u64()
+}
+
+/// Build a `FileRealmIndex` when a parsed file has enough total faults and items.
+priv fn file_realm_index_new(
+    bo: ParBindOut,
+    parsed: Option<blood.Surface>,
+) -> Option<FileRealmIndex> {
+    let .Some(s) = parsed else { return .None }
+    if bo.faults.len() < REALM_INDEX_MIN_FAULTS || s.items.len() < REALM_INDEX_MIN_ITEMS {
+        return .None
+    }
+    let item_by_span: Map<u64, u64> = Map.with_capacity(s.items.len())
+    let sorted_disjoint = true
+    let prev_hi: u32 = 0
+    for k in 0..s.items.len() {
+        let sp = s.items[k].span
+        if sp.hi < sp.lo || (k > 0 && sp.lo <= prev_hi) { sorted_disjoint = false }
+        prev_hi = sp.hi
+        let _ = item_by_span.ensure(span_key(sp), k)
+    }
+    let bound_indices: Set<u32> = Set.with_capacity(bo.items.len())
+    for item in bo.items {
+        let _ = bound_indices.insert(item.item_idx)
+    }
+    .Some(FileRealmIndex {
+        item_by_span,
+        sorted_disjoint,
+        bound_indices,
+        prior_error_spans: Set.new(),
+    })
+}
+
+/// Find the item enclosing `span` when `s.items` is strictly sorted and disjoint, else scan.
+priv fn FileRealmIndex.enclosing_item(
+    idx: FileRealmIndex,
+    s: blood.Surface,
+    span: blood.TextSpan,
+) -> Option<u64> {
+    if span.lo == 0 && span.hi == 0 { return .None }
+    if span.hi < span.lo || !idx.sorted_disjoint { return item_enclosing_linear(s, span) }
+    let from: u64 = 0
+    let to = s.items.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if s.items[mid].span.hi < span.lo {
+            from = mid + 1
+        } else if span.hi < s.items[mid].span.lo {
+            to = mid
+        } else if s.items[mid].span.lo <= span.lo && span.hi <= s.items[mid].span.hi {
+            return .Some(mid)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Indexed equivalent of `fb_item_for_fault`.
+priv fn FileRealmIndex.item_for_fault(
+    idx: FileRealmIndex,
+    s: blood.Surface,
+    span: blood.TextSpan,
+) -> Option<u64> {
+    match idx.item_by_span.get_cloned(span_key(span)) {
+        .Some(k) => .Some(k)
+        .None => idx.enclosing_item(s, span)
+    }
+}
+
+/// Indexed equivalent of `fb_is_derive_stub_fault`.
+priv fn FileRealmIndex.is_derive_stub(
+    idx: FileRealmIndex,
+    k: u64,
+    it_span: blood.TextSpan,
+) -> bool {
+    let .Some(ku) = item_idx_u32(k) else { return false }
+    idx.bound_indices.contains(ku) || idx.prior_error_spans.contains(span_key(it_span))
+}
+
+/// Record fault `f`'s span in `slot`'s `prior_error_spans` if it precedes derive claims.
+priv fn file_realm_index_record_fault(mut slot: Option<FileRealmIndex>, f: LocatedFault) {
+    if slot is .None || !fault_precedes_derive_claims(f) { return }
+    let taken = std.mem.take(mut slot)
+    if move taken is .Some(idx) {
+        let _ = idx.prior_error_spans.insert(span_key(f.span))
+        slot = .Some(move idx)
+    }
+}
+
+/// Per-diagnostic `(lex, bind_ns)` realm context. Derive-stub faults and pre-`self_identity`
+/// `@derive` lookups use the lexical namespace alone; non-stub out-of-item or non-`Text` sites
+/// and unmatched parses/items fail closed to `(None, "")` so they are never conflated with root `""`.
+priv fn fb_diag_realm(
+    bo: ParBindOut,
+    fi: u64,
+    parsed: Option<blood.Surface>,
+    realm_idx: Option<FileRealmIndex>,
+    fault_span: blood.TextSpan,
+    site: blood.Site,
+) -> (Option<str>, str) {
+    match parsed {
+        .Some(s) => {
+            let item_opt = match realm_idx {
+                .Some(idx) => idx.item_for_fault(s, fault_span)
+                .None => fb_item_for_fault(s, fault_span)
+            }
+            match item_opt {
+                .Some(k) => {
+                    let it = s.items[k]
+                    let lex = if it.ns.len() != 0 { it.ns.clone() } else { s.ns.clone() }
+                    let is_stub = match realm_idx {
+                        .Some(idx) => idx.is_derive_stub(k, it.span)
+                        .None => fb_is_derive_stub_fault(bo, fi, k, it.span)
+                    }
+                    if is_stub { return (.Some(lex), "") }
+                    match site {
+                        blood.Site.Text { lo, hi } => {
+                            if !(it.span.lo <= lo && hi <= it.span.hi) { return (Option.None, "") }
+                            if fb_in_pre_self_derive(s, it, lo, hi) { return (Option.Some(lex), "") }
+                            let bind_ns = blood.declared_key(it, lex, it.name).bind_ns
+                            (Option.Some(lex), bind_ns)
+                        }
+                        _ => (Option.None, "")
+                    }
+                }
+                Option.None => (Option.None, "")
+            }
+        }
+        Option.None => (Option.None, "")
+    }
+}
+
+/// Enrich cold `UnboundName` hints from `tbl.pub_by_name` when `ix.frozen.keys` has no rows, or
+/// collect `ix` public names lazily via `batch_collect_public_names` when frozen keys are present.
+priv fn fb_enrich_unbound_with_tbl(
+    mut bound: Vec<ParBindOut>,
+    units: UnitList,
+    ix: NameIndex,
+    tbl: BatchNameTable,
+    trusts: [u8],
+) {
+    if bound.len() == 0 || !fb_has_unbound_fault(bound) { return }
+    if frozen_lookup_has_rows(ix.frozen.keys) {
+        let pub_by_name = batch_collect_public_names(ix)
+        fb_enrich_unbound_entries(mut bound, units, ix, pub_by_name, trusts)
+        return
+    }
+    fb_enrich_unbound_entries(mut bound, units, ix, tbl.pub_by_name, trusts)
+}
+
+/// Enrich cold `UnboundName` hints from `ix` public names (`ix.entries` plus `ix.frozen.keys`
+/// when that slab validates) via `batch_collect_public_names`, without building or validating
+/// private-name tables.
+priv fn fb_enrich_unbound_from_ix(mut bound: Vec<ParBindOut>, units: UnitList, ix: NameIndex, trusts: [u8]) {
+    if bound.len() == 0 || !fb_has_unbound_fault(bound) { return }
+    let pub_by_name = batch_collect_public_names(ix)
+    fb_enrich_unbound_entries(mut bound, units, ix, pub_by_name, trusts)
+}
+
+priv fn fb_lex_matches(lex: Option<str>, ns: str) -> bool {
+    match lex {
+        Option.Some(item_ns) => item_ns == ns
+        Option.None => false
+    }
+}
+
+/// Qualified spellings of non-test `priv` declarations owned by a pathless snippet (`path == ""`),
+/// derived strictly from its own parsed `Surface` so distinct pathless units are never conflated.
+priv fn fb_snippet_own_privs(parsed: Option<blood.Surface>) -> Vec<str> {
+    let Option.Some(s) = parsed else { return [] }
+    let out: Vec<str> = []
+    for it in s.items {
+        if !it.private_item || it.name == "" || (it.kind is blood.SurfaceItemKind.Test) { continue }
+        let lex: str = if it.ns != "" { it.ns } else { s.ns }
+        let (bns, short) = blood.declared_binding(it, lex, it.name)
+        if ing_last_dot(short) != short.len || short.contains(" ") { continue }
+        out.push(blood.declared_join(bns, short))
+    }
+    out
+}
+
+/// True when `display` matches a live `test` or `prop` binding visible from `path` without a
+/// visible non-test binding of the same spelling. Own-file private bindings (and `own_privs` for
+/// pathless snippets) are always visible; sibling-file private non-tests only suppress the test hit
+/// when they match the failing item's lexical namespace `lex`.
+priv fn fb_display_is_test(ix: NameIndex, pub_by_name: Map<str, Lineage>, path: str, trust: Option<blood.PackageTrust>, lex: Option<str>, own_privs: [str], display: str) -> bool {
+    let saw_test = false
+    if pub_by_name.get_view(display) is .Some(lin) {
+        if !ix.test_lineages.contains(lin) { return false }
+        saw_test = true
+    }
+    let (ns, short) = ing_split_qualified(display)
+    if path != "" {
+        let own_key = BindKey.Item { scope: VisScope.Private { unit_path: path.clone() }, ns: ns.clone(), name: short.clone() }
+        if ix.entries.get_view(own_key) is .Some(entry) {
+            if !ix.test_lineages.contains(entry.lineage) { return false }
+            saw_test = true
+        } else if ix.frozen.keys.slots.len() > 0 && ix.frozen.keys.probe(own_key) is .Some(lineage) {
+            if !ix.test_lineages.contains(lineage) { return false }
+            saw_test = true
+        }
+    } else {
+        for sp in own_privs {
+            if sp == display { return false }
+        }
+    }
+    let pkg = pkg_id_of_path(ix.pkgs, path)
+    if path == "" {
+        if ix.privs.get_view(NsShortKey { pkg, ns: ns.clone(), short: short.clone() }) is .Some(po) {
+            if ix.test_lineages.contains(po.lineage) {
+                saw_test = true
+            } else if !po.file_only && fb_lex_matches(lex, ns) && fb_priv_gate_entry(po, false, path, ns, short, trust) {
+                return false
+            }
+        } else if ix.frozen.privs.slots.len() > 0 {
+            if NameLookup.lookup_priv_pkg(ix, path, pkg, ns, short, trust) is ProbeHit.Hit { lineage } {
+                if ix.test_lineages.contains(lineage) { saw_test = true }
+                else if fb_lex_matches(lex, ns) { return false }
+            }
+        }
+    } else if NameLookup.lookup_priv_pkg(ix, path, pkg, ns, short, trust) is ProbeHit.Hit { lineage } {
+        if ix.test_lineages.contains(lineage) {
+            saw_test = true
+        } else if fb_lex_matches(lex, ns) {
+            return false
+        }
+    }
+    saw_test
+}
+
+/// Bypass `ix_priv_gate`'s `owner_file == file` (`"" == ""`) shortcut when comparing two pathless
+/// snippets so `file_only` and `ix_priv_kin` still apply without altering `index.blood:788`.
+priv fn fb_priv_gate_entry(po: PrivOwner, is_own: bool, path: str, ns: str, short: str, trust: Option<blood.PackageTrust>) -> bool {
+    if path == "" && po.file == "" {
+        return !po.file_only && ix_priv_kin(path, po.file, blood.declared_join(ns, short), trust, po.trust)
+    }
+    ix_priv_gate(po.file, po.lineage, po.trust, po.file_only, is_own, path, ns, short, trust) is PrivProbe.Found { .. }
+}
+
+/// Re-offer visible non-test private bindings (same-file or pathless-snippet `own_privs`, plus
+/// same-package siblings in the failing item's lexical namespace `lex`) whenever a test or a local
+/// was dropped from pass-1 hints, so neither an exact or alphabetically earlier test leaf nor the
+/// local can displace a valid private suggestion.
+priv fn fb_offer_visible_privates(mut acc: blood.resolve.NearBound, ix: NameIndex, path: str, trust: Option<blood.PackageTrust>, lex: Option<str>, own_privs: [str]) {
+    if path != "" {
+        if ix.by_file.get_view(path) is .Some(file_keys) {
+            for k in file_keys.view_of() {
+                if k is BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } && unit_path == path && ing_last_dot(name) == name.len && !name.contains(" ") {
+                    if ix.entries.get_view(k) is .Some(entry) && !ix.test_lineages.contains(entry.lineage) {
+                        blood.resolve.near_bound_offer(mut acc, blood.declared_join(ns, name))
+                    }
+                }
+            }
+        }
+    } else {
+        for sp in own_privs {
+            blood.resolve.near_bound_offer(mut acc, sp)
+        }
+    }
+    if ix.privs.len() > 0 {
+        let pkg = pkg_id_of_path(ix.pkgs, path)
+        let pkeys = ix.privs.keys_view()
+        let pvals = ix.privs.values_view()
+        for pi in 0..pkeys.len {
+            let pk = pkeys[pi]
+            let po = pvals[pi]
+            if pk.pkg != pkg || ix.test_lineages.contains(po.lineage) || ing_last_dot(pk.short) != pk.short.len || pk.short.contains(" ") {
+                continue
+            }
+            let is_own = path != "" && po.file == path
+            if !is_own && (po.file_only || !fb_lex_matches(lex, pk.ns)) {
+                continue
+            }
+            if fb_priv_gate_entry(po, is_own, path, pk.ns, pk.short, trust) {
+                blood.resolve.near_bound_offer(mut acc, blood.declared_join(pk.ns, pk.short))
+            }
+        }
+    }
+}
+
+/// A companion can also occur as an unbound type or trait. Only explain
+/// provider visibility when the diagnostic spans a provider or its pinned RHS.
+priv fn fb_provider_site(parsed: Option<blood.Surface>, site: blood.Site) -> bool {
+    let .Some(s) = parsed else { return false }
+    let blood.Site.Text { lo, hi } = site else { return false }
+    for ex in s.exprs {
+        let blood.SurfaceExprKind.Provide { items, .. } = ex.kind else { continue }
+        for item in items {
+            let id = match s.exprs[item.value.index()].kind {
+                blood.SurfaceExprKind.Assign { value, .. } => value
+                _ => item.value
+            }
+            let span = s.exprs[id.index()].span
+            if span.lo == lo && span.hi == hi { return true }
+        }
+    }
+    false
+}
+
+/// When another file's namespace is absent from projected names, `gem.cutt()` falls through to
+/// `open_dot_node` and reports the receiver as bare `UnboundName("gem")`. Match only that
+/// `DotCall` path-receiver span so bare value typos like `gem` or `"$gem"` keep their local hint.
+priv fn dot_call_recv_site(parsed: Option<blood.Surface>, site: blood.Site) -> bool {
+    let .Some(s) = parsed else { return false }
+    let blood.Site.Text { lo, hi } = site else { return false }
+    for ex in s.exprs {
+        let blood.SurfaceExprKind.DotCall { recv, .. } = ex.kind else { continue }
+        let r = s.exprs[recv.index()]
+        if r.kind is blood.SurfaceExprKind.Path { .. } && r.span.lo == lo && r.span.hi == hi {
+            return true
+        }
+    }
+    false
+}
+
+/// Private companions are absent from another file's projected names. Only
+/// diagnose an exact match in this package and trust realm, never a near hit.
+/// Delegates to `ix_lookup_other_priv_owner` with `.FileOnly` (excluding test
+/// lineages, same-file owners, non-`file_only` rows, and `ix_priv_kin` misses,
+/// and skipping `ix.frozen.privs`). Only live `ix.privs` yields `file_only: true`
+/// because `freeze_names` omits `file_only` rows from `ix.frozen.privs`
+/// (`QueryStd.overlay` discards frozen-index faults and `QueryStd.mount` rejects
+/// same-package checkout files).
+priv fn fb_file_private_companion(
+    ix: NameIndex,
+    path: str,
+    pkg: blood.PackageId,
+    trust: Option<blood.PackageTrust>,
+    own_privs: [str],
+    full: str,
+) -> bool {
+    if ix.privs.len() == 0 { return false }
+    let dot = ing_last_dot(full)
+    if dot == 0 || dot >= full.len() || dot + 1 == full.len()
+        || fb_is_snippet_own_priv(path, own_privs, full)
+    {
+        return false
+    }
+    let ns = full[0..dot]
+    let short = full[dot + 1..full.len()]
+    ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust, .FileOnly) is .Some
+}
+
+priv fn fb_is_public_non_test(ix: NameIndex, pub_by_name: Map<str, Lineage>, name: str) -> bool {
+    if pub_by_name.get_view(name) is Option.Some(lin) {
+        return !ix.test_lineages.contains(lin)
+    }
+    false
+}
+
+priv fn fb_is_snippet_own_priv(path: str, own_privs: [str], qualified: str) -> bool {
+    if path != "" { return false }
+    for sp in own_privs {
+        if sp == qualified { return true }
+    }
+    false
+}
+
+priv fn fb_priv_visibility_msg(qualified: str, owner_file: str, short_use: str, can_use_short: bool, file_only: bool) -> str {
+    if file_only {
+        if owner_file != "" {
+            "`${qualified}` is `priv` to `${owner_file}`: private companions are visible only in their declaring file — make it `pub`"
+        } else {
+            "`${qualified}` is `priv`: private companions are visible only in their declaring file — make it `pub`"
+        }
+    } else if can_use_short {
+        if owner_file != "" {
+            "`${qualified}` is `priv` in `${owner_file}`: only the declaring file can use its qualified name — write `${short_use}` here, or make it `pub`"
+        } else {
+            "`${qualified}` is `priv`: only its declaring file can use its qualified name — write `${short_use}` here, or make it `pub`"
+        }
+    } else {
+        if owner_file != "" {
+            "`${qualified}` is `priv` in `${owner_file}`: visible only in its own file or same-namespace sibling files — make it `pub` to use it from another namespace"
+        } else {
+            "`${qualified}` is `priv`: visible only in its own file or same-namespace sibling files — make it `pub` to use it from another namespace"
+        }
+    }
+}
+
+/// Whether `fb_qualified_priv_msg` may report a private enclosing prefix (ordinary unresolved
+/// paths) or only the full target (unknown-layer diagnostics whose owner already resolved).
+@derive(Copy)
+priv enum PrivMatch { AnyPrefix, FullTarget }
+
+/// Explain when an unresolved qualified path (or a prefix such as a `priv enum` before a variant)
+/// names a same-package `priv` item declared in another file, instead of reporting it as simply
+/// unbound or offering an unrelated `did you mean` suggestion.
+priv fn fb_qualified_priv_msg(
+    ix: NameIndex,
+    pub_by_name: Map<str, Lineage>,
+    path: str,
+    trust: Option<blood.PackageTrust>,
+    lex: Option<str>,
+    own_privs: [str],
+    missed: str,
+    priv_match: PrivMatch,
+) -> Option<str> {
+    let Option.Some(item_ns) = lex else { return Option.None }
+    if ing_last_dot(missed) == missed.len { return Option.None }
+    let pkg = pkg_id_of_path(ix.pkgs, path)
+    let end = missed.len
+    while end > 0u64 {
+        let cand = missed[0u64..end]
+        let dot = ing_last_dot(cand)
+        if dot == cand.len { break }
+        let ns = cand[0u64..dot]
+        let short = cand[dot + 1u64..cand.len]
+        if ns.len != 0u64 && short.len != 0u64
+            && !fb_is_public_non_test(ix, pub_by_name, cand)
+            && !fb_is_snippet_own_priv(path, own_privs, cand)
+        {
+            let found = ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust, .Any)
+            if found is Option.Some(owner) {
+                if end < missed.len && owner.file != "" && ix.frozen.keys.slots.len() > 0u64 {
+                    let full_dot = ing_last_dot(missed)
+                    if full_dot < missed.len {
+                        let fk = BindKey.Item {
+                            scope: VisScope.Private { unit_path: owner.file.clone() },
+                            ns: missed[0u64..full_dot].clone(),
+                            name: missed[full_dot + 1u64..missed.len].clone(),
+                        }
+                        if ix.frozen.keys.probe(fk) is Option.Some(flin) && !ix.test_lineages.contains(flin) {
+                            return Option.Some(fb_priv_visibility_msg(missed, owner.file, "", false, true))
+                        }
+                    }
+                }
+                if priv_match is .FullTarget && end < missed.len() { break }
+                let can_use_short = !owner.file_only && item_ns == ns
+                let short_use = if can_use_short { missed[ns.len + 1u64..missed.len] } else { "" }
+                return Option.Some(fb_priv_visibility_msg(cand, owner.file, short_use, can_use_short, owner.file_only))
+            }
+        }
+        // Keep walking under `FullTarget` only when `frozen.keys` can hold a file-only companion
+        // matching the full `missed` path (since `frozen.privs` omits `file_only` entries).
+        if priv_match is .FullTarget && ix.frozen.keys.slots.is_empty() { break }
+        end = dot
+    }
+    Option.None
+}
+
+/// Whether a refusal in `bo` takes an unknown name for a misspelled local or parameter.
+priv fn file_suggests_local(bo: ParBindOut) -> bool {
+    for f in bo.faults { for d in f.diags { if blood.resolve.unbound_means_local(d) { return true } } }
+    false
+}
+
+/// Every namespace and type that one of `keys` belongs to: `app` and `app.gem` for `app.gem.cut`.
+/// Only the keys that `include(ki)` admits count.
+priv fn parent_names(keys: [str], include: u64 -> bool) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for ki in 0..keys.len() {
+        if !include(ki) { continue }
+        let key = keys[ki]
+        let end = key.len()
+        loop {
+            let dot = ing_last_dot(key[0..end])
+            if dot == end || !out.insert_str_view(key[0..dot]) { break }
+            end = dot
+        }
+    }
+    out
+}
+
+priv fn set_private_companion_diag(mut d: blood.Diag, missed: str) {
+    let tail = "provide it in the file that declares it or mark it `pub`"
+    let text = "`$missed` is a file-private companion: $tail"
+    d.code = .PrivacyViolation
+    d.args = [.Word { text }]
+}
+
+/// Preserve the `.UnboundName` -> `.PrivacyViolation` rewrite for file-private companions in
+/// `provide` when `UnboundHints.Skip` bypasses `fb_enrich_unbound_entries`. Checks the `O(1)`
+/// `ix.privs` lookup before lazily parsing a file, so ordinary missing-name cascades never reparse.
+priv fn mark_private_companions(
+    mut bound: Vec<ParBindOut>, units: UnitList, ix: NameIndex, trusts: [u8],
+) {
+    if ix.privs.len() == 0 || bound.len() == 0 { return }
+    for i in 0..bound.len() {
+        if !fb_file_has_unbound(bound[i]) { continue }
+        let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
+        let trust = fb_owner_trust(tb)
+        let path = bound[i].path.clone()
+        let pkg = pkg_id_of_path(ix.pkgs, path)
+        let parsed: Option<blood.Surface> = .None
+        let parsed_ready = false
+        let snippet_privs: Vec<str> = []
+        for fi in 0..bound[i].faults.len() {
+            for di in 0..bound[i].faults[fi].diags.len() {
+                if !(bound[i].faults[fi].diags[di].code is blood.Code.UnboundName) { continue }
+                let alen = bound[i].faults[fi].diags[di].args.len()
+                // Under .Skip, unbound_near_local returns .None, so no 3-arg local hint is emitted.
+                if alen == 0 || alen > 2 { continue }
+                let hit: Option<str> = match bound[i].faults[fi].diags[di].args[0] {
+                    blood.DiagArg.Word { text } => {
+                        if fb_file_private_companion(ix, path, pkg, trust, [], text) {
+                            .Some(text.clone())
+                        } else { .None }
+                    }
+                    _ => .None
+                }
+                let .Some(missed) = hit else { continue }
+                if !parsed_ready {
+                    parsed = fb_parse_unit_for_realm(units, i, trust, true)
+                    if path == "" { snippet_privs = fb_snippet_own_privs(parsed) }
+                    parsed_ready = true
+                }
+                if fb_is_snippet_own_priv(path, snippet_privs.view_of(), missed) { continue }
+                if fb_provider_site(parsed, bound[i].faults[fi].diags[di].site) {
+                    set_private_companion_diag(mut bound[i].faults[fi].diags[di], missed)
+                }
+            }
+        }
+    }
+}
+
+priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, ix: NameIndex, pub_by_name: Map<str, Lineage>, trusts: [u8]) {
+    let has_tests = ix.test_lineages.len() > 0
+    let has_privs = ix.privs.len() > 0 || ix.frozen.privs.slots.len() > 0
+    let need_lex = has_privs
+    let keys = pub_by_name.keys_view()
+    let vals = pub_by_name.values_view()
+    let near_cache = blood.resolve.NearBoundCache.new()
+    // The resolver knows only the names that its own file writes out, so it can't tell that `gem` in
+    // `gem.cutt` is another file's namespace and not the local `gen`.
+    let parents: Set<str> = if bound.any({ bo => file_suggests_local(bo) }) {
+        parent_names(keys, { ki => !ix.test_lineages.contains(vals[ki]) })
+    } else { [] }
+    for i in 0..bound.len() {
+        if !fb_file_has_unbound(bound[i]) { continue }
+        let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
+        let trust = fb_owner_trust(tb)
+        let path = bound[i].path.clone()
+        let pkg = pkg_id_of_path(ix.pkgs, path)
+        let need_unit_lex = need_lex || (has_tests && path == "") || file_suggests_local(bound[i])
+        let parsed = fb_parse_unit_for_realm(units, i, trust, need_unit_lex)
+        let realm_idx = file_realm_index_new(bound[i], parsed)
+        let snippet_privs = if (has_tests || has_privs) && path == "" { fb_snippet_own_privs(parsed) } else { [] }
+        for fi in 0..bound[i].faults.len() {
+            for di in 0..bound[i].faults[fi].diags.len() {
+                if !(bound[i].faults[fi].diags[di].code is blood.Code.UnboundName) { continue }
+                let alen = blood.resolve.unbound_arg_len(bound[i].faults[fi].diags[di])
+                let means_local = blood.resolve.unbound_means_local(bound[i].faults[fi].diags[di])
+                if alen == 0 || (alen > 2 && !means_local) { continue }
+                let missed = match bound[i].faults[fi].diags[di].args[0].clone() {
+                    blood.DiagArg.Word { text } => text
+                    _ => continue
+                }
+                if fb_file_private_companion(ix, path, pkg, trust, snippet_privs.view_of(), missed)
+                    && fb_provider_site(parsed, bound[i].faults[fi].diags[di].site)
+                {
+                    set_private_companion_diag(mut bound[i].faults[fi].diags[di], missed)
+                    continue
+                }
+                let .Some(parsed_hint) = blood.resolve.UnboundHint.parse(bound[i].faults[fi].diags[di]) else {
+                    continue
+                }
+                let missing_layer = parsed_hint.kind is .Layer
+                let existing = std.mem.replace(mut parsed_hint.suggestions, [])
+                let (lex, bind_ns) = fb_diag_realm(
+                    bound[i], fi, parsed, realm_idx,
+                    bound[i].faults[fi].span, bound[i].faults[fi].diags[di].site,
+                )
+                if has_privs {
+                    let priv_match: PrivMatch = if missing_layer { .FullTarget } else { .AnyPrefix }
+                    if fb_qualified_priv_msg(
+                        ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), missed,
+                        priv_match,
+                    ) is .Some(priv_msg) {
+                        parsed_hint.apply(mut bound[i].faults[fi].diags[di], priv_msg)
+                        continue
+                    }
+                }
+                if means_local {
+                    let dot = bd_next_dot(missed, 0)
+                    let head = missed[0..dot]
+                    let ns = match lex { .Some(v) => v.clone(), .None => bound[i].ns.clone() }
+                    let relative = ns != "" && head != "std" && parents.contains_str("$ns.$head")
+                    if !relative && !parents.contains_str(head) { continue }
+                    // Match near_bound.blood: a namespace is never a bare value, so only suppress
+                    // a local typo hint for dotted paths or a DotCall receiver like `gem.cutt()`.
+                    let site = bound[i].faults[fi].diags[di].site
+                    if dot == missed.len() && !dot_call_recv_site(parsed, site) { continue }
+                    existing = []
+                }
+                let is_user = trust is Option.Some(blood.PackageTrust.User)
+                let realm_ns = if is_user { "" } else { match lex { Option.Some(v) => v.clone(), Option.None => "" } }
+                let realm_bind = if is_user { "" } else { bind_ns }
+                let acc = blood.resolve.near_bound_new(missed, path, realm_ns, trust, realm_bind)
+                let dropped_existing = means_local
+                for w in existing {
+                    if has_tests && fb_display_is_test(ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), w) {
+                        dropped_existing = true
+                        continue
+                    }
+                    blood.resolve.near_bound_offer_display(mut acc, w)
+                }
+                if dropped_existing {
+                    fb_offer_visible_privates(mut acc, ix, path, trust, lex, snippet_privs.view_of())
+                }
+                near_cache.offer(keys, mut acc, { ki =>
+                    !has_tests || !ix.test_lineages.contains(vals[ki])
+                })
+                let near = blood.resolve.near_bound_finish(acc)
+                if near == "" && !(dropped_existing && missing_layer) {
+                    if dropped_existing {
+                        parsed_hint.apply(mut bound[i].faults[fi].diags[di], "")
+                    }
+                    continue
+                }
+                let raw_msg = if missing_layer { blood.resolve.unknown_layer_message(missed, near) } else { blood.resolve.near_bound_message(missed, near) }
+                parsed_hint.apply(mut bound[i].faults[fi].diags[di], raw_msg)
+            }
+            file_realm_index_record_fault(mut realm_idx, bound[i].faults[fi])
+        }
+    }
+}
+
+priv fn fb_info_pins(infos: Vec<M1FileInfo>) -> Vec<Vec<ProjectedName>> {
+    let any = for info in infos { if info.own_pins.len() != 0 { break true } } else { false }
+    if !any { return [] }
+    [info.own_pins.clone() for info in infos]
+}
+
+priv fn fb_info_digests(infos: Vec<M1FileInfo>) -> Vec<Option<blood.Hash>> {
+    let any = for info in infos { if info.origin is UnitOrigin.File { break true } } else { false }
+    if !any { return [] }
+    [match info.origin { UnitOrigin.File { digest, .. } => Option.Some(digest), UnitOrigin.Snippet { .. } => Option.None } for info in infos]
+}
+
+
+/// True when a batch is a handful of files against a large base index, where forking workers or
+/// flattening the whole index costs more than binding directly against `ix`.
+priv fn fb_is_small_batch(n: u64, ix: NameIndex) -> bool {
+    let total = ix.entries.keys.len() + ix.frozen.keys.slots.len() / 32u64 + ix.frozen.privs.slots.len() / 32u64
+    n <= 4u64 && total > n * 512u64
+}
+
+/// Minimum files in a batch before eagerly building the shared batch-dot owner/side-effect index.
+/// `populate_batch_dots` walks every bucket of `dot_ix`;
+/// tiny multi-file batches (e.g. 5–31 files against a full stdlib `dot_ix`) pay far more
+/// to build it than per-file dot projection saves.
+priv const FB_BATCH_DOTS_MIN_FILES: u64 = 32u64
+priv const FB_BATCH_DOTS_BUCKETS_PER_FILE: u64 = 256u64
+
+priv fn fb_should_build_batch_dots(n: u64, dot_ix: DotIndex) -> bool {
+    let buckets = dot_ix.by_member.len()
+    n >= FB_BATCH_DOTS_MIN_FILES && buckets != 0u64 && n >= buckets / FB_BATCH_DOTS_BUCKETS_PER_FILE
+}
+
+priv fn fb_batch_implicit_names(n: u64, ix: NameIndex, tbl: BatchNameTable, dot_ix: DotIndex) -> BatchImplicitNames {
+    if fb_should_build_batch_dots(n, dot_ix) {
+        batch_implicit_names_with_dots(BatchNameLookup { ix, tbl }, dot_ix)
+    } else {
+        batch_implicit_names(BatchNameLookup { ix, tbl })
+    }
+}
+
+priv fn fb_collect_m2_rows(mut bound: Vec<ParBindOut>, move rows: Vec<FbM2Row>, n: u64) {
+    let rest = rows
+    loop {
+        let FbM2Row { idx, out } = rest.pop() ?? break
+        if idx >= n { continue }
+        bound[idx] = move out
+    }
+}
+
+priv fn fb_m2_source_of(ix: NameIndex, tbl_opt: Option<BatchNameTable>) -> FbM2Source<NameIndex> {
+    match tbl_opt {
+        .Some(tbl) => FbM2Source<NameIndex>.Batch { ix, tbl }
+        .None => FbM2Source<NameIndex>.Plain { ix }
+    }
+}
+
+priv fn fb_m2_implicit_names(n: u64, src: FbM2Source<NameIndex>, dot_ix: DotIndex) -> BatchImplicitNames {
+    match src {
+        .Batch { ix, tbl } => fb_batch_implicit_names(n, ix, tbl, dot_ix)
+        .Plain { ix } => batch_implicit_names(ix)
+    }
+}
+
+priv fn fb_m2_enrich_unbound(
+    mut bound: Vec<ParBindOut>,
+    units: UnitList,
+    src: FbM2Source<NameIndex>,
+    trusts: [u8],
+    hints: blood.resolve.UnboundHints,
+) {
+    if hints is .Skip {
+        match src {
+            .Batch { ix, .. } => mark_private_companions(mut bound, units, ix, trusts)
+            .Plain { ix } => mark_private_companions(mut bound, units, ix, trusts)
+        }
+        return
+    }
+    // `sv3_bind_m2` derives `hints` from `unbound_hints_for(infos)`, so a `whole_file` fault in
+    // `bound` under `.Full` means M2 hit a parse error that a body-skipped M1 missed and
+    // `stage_seeded_once` will discard `bound`. Skip enrichment (and `mark_private_companions`)
+    // so the discarded pass never runs per-miss `s.exprs` scans before retrying.
+    if !fb_has_unbound_fault(bound) || fb_has_whole_file_fault(bound) { return }
+    match src {
+        .Batch { ix, tbl } => fb_enrich_unbound_with_tbl(mut bound, units, ix, tbl, trusts)
+        .Plain { ix } => fb_enrich_unbound_from_ix(mut bound, units, ix, trusts)
+    }
+}
+
+/// Parallel M2 bind + direct `SlotForm` sealing: up to 32 workers parse and bind their files,
+/// reading `units`, `ix`, `dot_ix`, `imp` and `own_lins` in place. Drops `SlotForm` inside each
+/// worker after encoding `sf_payload` + `form_tag` + `slot_def_stamp` unless `keep_sealed`.
+priv fn frozen_m2_par_inner_list(
+    units: UnitList,
+    ix: NameIndex,
+    dot_ix: DotIndex,
+    own_lins: Vec<Vec<Lineage>>,
+    own_pins: Vec<Vec<ProjectedName>>,
+    digests: [Option<blood.Hash>],
+    workers: u64,
+    keep_sealed: bool,
+    trusts: [u8],
+    hints: blood.resolve.UnboundHints = .Full,
+    fallback: Option<view blood.resolve.FallbackNames> = .None,
+) -> Vec<ParBindOut> {
+    let n = fb_unit_len(units)
+    if n == 0 { return [] }
+    let bound: Vec<ParBindOut> = Vec.with_capacity<ParBindOut>(n)
+    for _ in 0..n { bound.push(ParBindOut { path: "", digest: blood.zero_hash(), ns: "" }) }
+    let chunks = fb_chunks(workers, n)
+    let small = fb_is_small_batch(n, ix)
+    let tbl_opt = if small { Option<BatchNameTable>.None } else { batch_name_table_build(ix) }
+    let src = fb_m2_source_of(ix, tbl_opt)
+    let imp = fb_m2_implicit_names(n, src, dot_ix)
+    if chunks == 1 || small {
+        let ids: Vec<u64> = [i for i in 0..n]
+        let job = FrozenM2Job { indices: ids.view_of(), keep_sealed, trusts }
+        let rows = fb_m2_chunk_rows_list(
+            job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints, fallback,
+        )
+        fb_collect_m2_rows(mut bound, move rows, n)
+        fb_m2_enrich_unbound(mut bound, units, src, trusts, hints)
+        return bound
+    }
+    // Every worker reads `units`, `ix`, `dot_ix`, `imp` and `own_lins` in place: a `par_map`
+    // callback ends before this frame resumes, so its view captures need no packed copy and no
+    // per-worker thaw.
+    let (flat_idx, idx_offs) = fb_plan_chunks_list(units, chunks)
+    let idx_view: [u64] = flat_idx.view_of()
+    let jobs: Vec<FrozenM2Job> = [FrozenM2Job { indices: idx_view[idx_offs[i]..idx_offs[i + 1]], keep_sealed, trusts } for i in 0..chunks]
+    let job_slice: [FrozenM2Job] = jobs.view_of()
+    let parts: Vec<Vec<FbM2Row>> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(job_slice, |job: FrozenM2Job| -> Vec<FbM2Row> {
+            fb_m2_chunk_rows_list(
+                job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints, fallback,
+            )
+        })
+    }
+    loop {
+        let part = parts.pop() ?? break
+        fb_collect_m2_rows(mut bound, move part, n)
+    }
+    fb_m2_enrich_unbound(mut bound, units, src, trusts, hints)
+    bound
+}
+
+/// Parallel M2 over the `Surface`s M1 kept (`frozen_m1_par_inner_list` with `keep_surface`): each
+/// worker owns one chunk's `Surface`s outright (`FbM2Take`, so no thread mutates a shared `Vec`)
+/// and binds them against `ix`/`dot_ix` read in place, with the refs and digest M1 recorded, freeing
+/// each as its file is sealed. Workers return bind faults directly, and a file without a cached
+/// `Surface` (M1 parse failure) keeps its M1 fault via `fb_m2_failed_out` without reparsing or
+/// cloning `own_pins`. A single chunk or `fb_is_small_batch` binds here (`frozen_m2_cached_list`,
+/// skipping `BatchNameTable` for small batches). Falls back to `frozen_m2_par_inner_list` when
+/// `infos` or `surfs` differs in length from `units`.
+priv fn frozen_m2_par_cached_list(
+    units: UnitList,
+    infos: Vec<M1FileInfo>,
+    move surfs: Vec<Option<blood.Surface>>,
+    ix: NameIndex,
+    dot_ix: DotIndex,
+    own_lins: Vec<Vec<Lineage>>,
+    workers: u64,
+    trusts: [u8],
+    hints: blood.resolve.UnboundHints = .Full,
+    fallback: Option<view blood.resolve.FallbackNames> = .None,
+) -> Vec<ParBindOut> {
+    let n = fb_unit_len(units)
+    if infos.len() != n || surfs.len() != n {
+        let matched = infos.len() == n
+        let pins: Vec<Vec<ProjectedName>> = if matched { fb_info_pins(infos) } else { [] }
+        let digests: Vec<Option<blood.Hash>> = if matched { fb_info_digests(infos) } else { [] }
+        return frozen_m2_par_inner_list(
+            units, ix, dot_ix, own_lins, pins, digests.view_of(),
+            workers, false, trusts, hints, fallback,
+        )
+    }
+    if n == 0 { return [] }
+    let chunks = fb_chunks(workers, n)
+    let local = fb_is_small_batch(n, ix)
+    let tbl_opt = if local { Option<BatchNameTable>.None } else { batch_name_table_build(ix) }
+    let src = fb_m2_source_of(ix, tbl_opt)
+    let imp = fb_m2_implicit_names(n, src, dot_ix)
+    if chunks <= 1 || local {
+        let run = FbM2Run { src, dot_ix, imp, units, hints, fallback }
+        let single = frozen_m2_cached_list(run, infos, move surfs, own_lins, trusts, Set.new())
+        fb_m2_enrich_unbound(mut single, units, src, trusts, hints)
+        return single
+    }
+    let pool = surfs
+    let bound: Vec<ParBindOut> = Vec.with_capacity<ParBindOut>(n)
+    for _ in 0..n { bound.push(ParBindOut { path: "", digest: blood.zero_hash(), ns: "" }) }
+    let (flat_idx, idx_offs) = fb_plan_chunks_list(units, chunks)
+    let takes: Vec<FbM2Take> = Vec.with_capacity<FbM2Take>(chunks)
+    for c in 0..chunks {
+        let ids: Vec<u64> = flat_idx.slice(idx_offs[c], idx_offs[c + 1])
+        let count = ids.len()
+        let held: Vec<Option<blood.Surface>> = Vec.with_capacity<Option<blood.Surface>>(count)
+        for i in ids {
+            held.push(std.mem.replace<Option<blood.Surface>>(mut pool[i], .None))
+        }
+        takes.push(FbM2Take { ids, surfs: held, rows: Vec.with_capacity<FbM2Row>(count) })
+    }
+    let all: [FbM2Take] = takes.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<FbM2Take>(mut all, 1, |_c: u64, mut part: [FbM2Take]| -> () {
+            for take in mut part {
+                fb_m2_take_run(mut take, units, infos, src, dot_ix, imp, own_lins, trusts, hints, fallback)
+            }
+        })
+    }
+    loop {
+        let FbM2Take { rows, .. } = takes.pop() ?? break
+        fb_collect_m2_rows(mut bound, move rows, n)
+    }
+    fb_m2_enrich_unbound(mut bound, units, src, trusts, hints)
+    bound
+}
+
+priv fn fb_origin_digest(origin: UnitOrigin, text: str) -> blood.Hash {
+    match origin {
+        UnitOrigin.File { digest, .. } => digest
+        UnitOrigin.Snippet { .. } => source_digest(text)
+    }
+}
+
+priv fn fb_m2_failed_out(list: UnitList, infos: Vec<M1FileInfo>, idx: u64) -> ParBindOut {
+    let u: view SourceUnit = match list {
+        .Units { units } => units[idx]
+        .Ops { ops, order } => if ops[order[idx]] is DeltaOp.Upsert { unit } {
+            unit
+        } else {
+            return ParBindOut { path: "", digest: blood.zero_hash(), ns: "" }
+        }
+    }
+    let (digest, faults) = if idx < infos.len() {
+        (fb_origin_digest(infos[idx].origin, u.text), infos[idx].faults.clone())
+    } else {
+        (source_digest(u.text), Vec.new<LocatedFault>())
+    }
+    ParBindOut { path: u.path.clone(), batch: u.batch.clone(), digest, ns: "", faults }
+}
+
+/// Local M2 pass consuming pre-parsed M1 `Surface`s (taken in place so each `Surface` is freed
+/// right after its file binds, zero re-parse and zero re-digest).
+priv fn frozen_m2_cached<N: NameLookup>(
+    units: Vec<SourceUnit>,
+    infos: Vec<M1FileInfo>,
+    move surfs: Vec<Option<blood.Surface>>,
+    ix: N,
+    dot_ix: DotIndex,
+    own_lins: Vec<Vec<Lineage>>,
+    trusts: [u8],
+    reusable: Set<Lineage>,
+) -> Vec<ParBindOut> {
+    if units.len() == 0 { return [] }
+    let imp = batch_implicit_names(ix)
+    let run = FbM2Run { src: FbM2Source<N>.Plain { ix }, dot_ix, imp, units: UnitList.Units { units: units.view_of() } }
+    frozen_m2_cached_list(run, infos, move surfs, own_lins, trusts, reusable)
+}
+
+priv fn frozen_m2_cached_list<N: NameLookup>(
+    run: FbM2Run<N>,
+    infos: Vec<M1FileInfo>,
+    move surfs: Vec<Option<blood.Surface>>,
+    own_lins: Vec<Vec<Lineage>>,
+    trusts: [u8],
+    reusable: Set<Lineage>,
+) -> Vec<ParBindOut> {
+    let n = fb_unit_len(run.units)
+    let bound: Vec<ParBindOut> = Vec.with_capacity<ParBindOut>(n)
+    if n == 0 { return bound }
+    let pool = surfs
+    let m2 = fb_m2_scratch_new(run.fallback)
+    for idx in 0..n {
+        let tb: u8 = if idx < trusts.len { trusts[idx] } else { 0u8 }
+        let trust = fb_owner_trust(tb)
+        let s_opt = if idx < pool.len() {
+            std.mem.replace<Option<blood.Surface>>(mut pool[idx], Option<blood.Surface>.None)
+        } else {
+            Option<blood.Surface>.None
+        }
+        match move s_opt {
+            .Some(s) => {
+                let ctx = FbM2Ctx {
+                    dot_ix: run.dot_ix, imp: run.imp, keep_sealed: false,
+                    trust, reusable, hints: run.hints,
+                }
+                let bo = if idx < own_lins.len() {
+                    fb_m2_at_cached(run.src, ctx, run.units, idx, infos[idx], move s, own_lins[idx], mut m2)
+                } else {
+                    fb_m2_at_cached(run.src, ctx, run.units, idx, infos[idx], move s, [], mut m2)
+                }
+                bound.push(move bo)
+            }
+            .None => {
+                // Carry M1's parse fault directly (deduped in `stage_records`) for 1/N parity.
+                bound.push(fb_m2_failed_out(run.units, infos, idx))
+            }
+        }
+    }
+    bound
+}
+
+/// Keep the binding split made by the parser: in particular the dots of
+/// a quoted test name are text. Source filenames only index this capture.
+@derive(bind.Pack)
+pub struct ItemProjection {
+    ns: str
+    label: str
+    /// The namespace block the item is written in, where its body looks names up first. A
+    /// qualified (`fn other.f`) or companion (`fn Pair.new`) declaration binds outside it.
+    lexical: str
+    members: Map<str, str> = Map.new()
+    op_params: Vec<Vec<str>> = []
+}
+
+priv fn projected_item(lexical: str, ns: str, full: str) -> ItemProjection {
+    let label = if ns == "" { full.clone() } else { full[ns.len + 1..full.len].clone() }
+    ItemProjection { ns: ns.clone(), label, lexical: lexical.clone() }
+}
+
+/// Written parameter names of every op of a trait or service declaration, in declaration order.
+pub fn surface_trait_params(s: blood.Surface, item: u32) -> Vec<Vec<str>> {
+    match s.items[item.to_u64()].kind {
+        blood.SurfaceItemKind.Trait { members, .. } | blood.SurfaceItemKind.Service { members } => {
+            let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(members.len())
+            for m in members {
+                match s.members[m.index()].kind {
+                    .Sig { params, .. } | .Fn { params, .. } => out.push([p.name.clone() for p in params])
+                    _ => ()
+                }
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+fn item_projection(s: blood.Surface, src: str, k: u64, full: str) -> ItemProjection {
+    let it = s.items[k]
+    let lex: str = if it.ns != "" { it.ns } else { s.ns }
+    let record = if it.name == "" || it.kind is .Test { .. } {
+        projected_item(lex, lex, full)
+    } else {
+        let (ns, label) = blood.declared_ns_label(it, lex, it.name)
+        ItemProjection { ns, label, lexical: lex.clone() }
+    }
+    record.members = blood.item_member_docs_in(s, Option<view str>.Some(src), it)
+    record.op_params = match it.kind {
+        .Fn { params, .. } => [[p.name.clone() for p in params]]
+        _ => surface_trait_params(s, k.to_u32())
+    }
+    record
+}

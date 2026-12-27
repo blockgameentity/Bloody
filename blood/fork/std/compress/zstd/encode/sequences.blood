@@ -1,0 +1,412 @@
+/// Sequence packing, FSE stream selection, and quad-stream sequence emission.
+namespace std.compress.zstd
+
+/// Packs a raw `(ll, ml, ov)` sequence into `SeqCode` with the combined extra-bit payload in
+/// `a | (b << 32)` (LSB-first: LL, ML, OF) and `lc | (oc << 8) | (mc << 16) | (width << 24)` in `c`.
+/// Since `lb <= 16`, `mb <= 16`, and `oc <= 31`, `width <= 63` always fits in a single `u64`.
+@inline
+@overflow(wrap)
+priv fn pack_seq_extra(ll: u64, ml: u64, ov: u64) -> SeqCode {
+    let oc: u64 = (63u64 - (ov | 1u64).leading_zeros()) & 31u64
+    let oex: u64 = ov - (1u64 << oc)
+    if ll < 16u64 && ml < 35u64 {
+        return SeqCode {
+            a: oex.to_u32(),
+            b: 0u32,
+            c: (ll | (oc << 8u64) | ((ml - 3u64) << 16u64) | (oc << 24u64)).to_u32(),
+            pad: 0u32,
+        }
+    }
+    let lc: u64 = ll
+    let lex: u64 = 0u64
+    let lb: u64 = 0u64
+    if ll >= 16u64 {
+        if ll < 64u64 {
+            let e: u64 = LL_FAST[ll].to_u64()
+            lc = e & 63u64; lb = (e >> 8u64) & 31u64; lex = e >> 16u64
+        } else {
+            lc = ll_code(ll) & 63u64
+            let li: u64 = LL_INFO[lc]
+            lex = ll - (li >> 8u64); lb = li & 31u64
+        }
+    }
+    let mc: u64 = (ml - 3u64) & 63u64
+    let mex: u64 = 0u64
+    let mb: u64 = 0u64
+    if ml >= 35u64 {
+        if ml < 131u64 {
+            let e: u64 = ML_FAST[ml].to_u64()
+            mc = e & 63u64; mb = (e >> 8u64) & 31u64; mex = e >> 16u64
+        } else {
+            mc = ml_code(ml) & 63u64
+            let mi: u64 = ML_INFO[mc]
+            mex = ml - (mi >> 8u64); mb = mi & 31u64
+        }
+    }
+    let extra: u64 = lex | (mex << (lb & 63u64)) | (oex << ((lb + mb) & 63u64))
+    let width: u64 = lb + mb + oc
+    SeqCode {
+        a: extra.to_u32(),
+        b: (extra >> 32u64).to_u32(),
+        c: (lc | (oc << 8u64) | (mc << 16u64) | (width << 24u64)).to_u32(),
+        pad: 0u32,
+    }
+}
+
+/// Emits the reverse FSE sequence bitstream from [[pack_seq_extra]] records (zero length-code or
+/// base/bits lookups in the loop). Combines each sequence's three FSE bitfields and extra bits off
+/// the loop-carried `bits`/`used` chain and performs one 64-bit store whenever `width <= 30` (where
+/// `b == 0`, `used <= 7`, and RFC 8878 `onb + mnb + lnb <= 8 + 9 + 9 = 26` keep `nu <= 63`).
+/// Caller guarantees every active symbol exists in `ft.ll`, `ft.of`, and `ft.ml`.
+@overflow(wrap)
+priv fn fse_emit_sequences_quad(
+    seqv: [SeqCode], count: u64,
+    mut ft: FseTriple,
+    mut dst: Vec<u8>,
+) -> bool {
+    if count == 0u64 || seqv.len < count { return false }
+    let dbase: u64 = dst.len()
+    // Bound `count < 2^58` and `dbase < 2^62` so `dbase + count * 12 + 64 <= 7 * 2^60 + 51 < 2^63`
+    // without wrapping, and without keeping `wneed` / `dbase` in a live subtract across the
+    // hot loop under `@overflow(wrap)` (which added a stack reload per sequence).
+    if (count >> 58u64) != 0u64 || (dbase >> 62u64) != 0u64 { return false }
+    let wneed: u64 = count * 12u64 + 64u64
+    let commit: u64 = dbase
+    if dst.items.len() < dbase + wneed { zstd_grow_u8(mut dst.items, dbase, dbase + wneed) }
+    defer dst.truncate(commit)
+    let wdst: [u8] = dst.items.slice_u8_mut(dbase, dbase + wneed)
+    let wlim: u64 = wneed - 24u64
+    let idx: u64 = count - 1u64
+    let s0: SeqCode = seqv[idx]
+    let pk0: u64 = s0.c.to_u64()
+    let ls: u64 = ft.ll.occ[ft.ll.first[pk0 & 63u64].to_u64() & 511u64].to_u64()
+    let os: u64 = ft.of.occ[ft.of.first[(pk0 >> 8u64) & 31u64].to_u64() & 511u64].to_u64()
+    let ms: u64 = ft.ml.occ[ft.ml.first[(pk0 >> 16u64) & 63u64].to_u64() & 511u64].to_u64()
+    let bits: u64 = s0.a.to_u64() | (s0.b.to_u64() << 32u64)
+    let used: u64 = pk0 >> 24u64
+    std.bytes.store_u64_le_slice(mut wdst, 0u64, bits)
+    let pos: u64 = used >> 3u64
+    bits = bits >> (used & 56u64)
+    used = used & 7u64
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let s: SeqCode = seqv[idx]
+        let pk: u64 = s.c.to_u64()
+        let opk: u64 = ft.of.delta[(pk >> 8u64) & 31u64]
+        let mpk: u64 = ft.ml.delta[(pk >> 16u64) & 63u64]
+        let lpk: u64 = ft.ll.delta[pk & 63u64]
+        let onb: u64 = (os + (opk & 0xffff_ffffu64)) >> 16u64
+        let mnb: u64 = (ms + (mpk & 0xffff_ffffu64)) >> 16u64
+        let lnb: u64 = (ls + (lpk & 0xffff_ffffu64)) >> 16u64
+        let ob: u64 = os & ((1u64 << (onb & 63u64)) - 1u64)
+        let mbv: u64 = ms & ((1u64 << (mnb & 63u64)) - 1u64)
+        let lbv: u64 = ls & ((1u64 << (lnb & 63u64)) - 1u64)
+        os = ft.of.occ[((os >> (onb & 63u64)) + (opk >> 32u64)) & 511u64].to_u64()
+        ms = ft.ml.occ[((ms >> (mnb & 63u64)) + (mpk >> 32u64)) & 511u64].to_u64()
+        ls = ft.ll.occ[((ls >> (lnb & 63u64)) + (lpk >> 32u64)) & 511u64].to_u64()
+        let om_nb: u64 = onb + mnb
+        let fse_nb: u64 = om_nb + lnb
+        let fse_bits: u64 = ob | (mbv << (onb & 63u64)) | (lbv << (om_nb & 63u64))
+        let ew: u64 = pk >> 24u64
+        if pos > wlim { return false }
+        if ew <= 30u64 {
+            let all_bits: u64 = fse_bits | (s.a.to_u64() << (fse_nb & 63u64))
+            let all_nb: u64 = fse_nb + ew
+            bits = bits | (all_bits << (used & 63u64))
+            let nu: u64 = used + all_nb
+            std.bytes.store_u64_le_slice(mut wdst, pos, bits)
+            pos = pos + (nu >> 3u64)
+            bits = bits >> (nu & 56u64)
+            used = nu & 7u64
+        } else {
+            let ex: u64 = s.a.to_u64() | (s.b.to_u64() << 32u64)
+            bits = bits | (fse_bits << (used & 63u64))
+            used = used + fse_nb
+            std.bytes.store_u64_le_slice(mut wdst, pos, bits)
+            pos = pos + (used >> 3u64); bits = bits >> (used & 56u64); used = used & 7u64
+            if used + ew >= 64u64 {
+                let lo: u64 = 64u64 - used
+                std.bytes.store_u64_le_slice(mut wdst, pos, bits | (ex << (used & 63u64)))
+                pos = pos + 8u64
+                bits = ex >> (lo & 63u64)
+                used = ew - lo
+            } else {
+                bits = bits | (ex << (used & 63u64))
+                used = used + ew
+                std.bytes.store_u64_le_slice(mut wdst, pos, bits)
+                pos = pos + (used >> 3u64); bits = bits >> (used & 56u64); used = used & 7u64
+            }
+        }
+    }
+    bits = bits | ((ms - ft.ml.size) << (used & 63u64)); used = used + ft.ml.log
+    bits = bits | ((os - ft.of.size) << (used & 63u64)); used = used + ft.of.log
+    bits = bits | ((ls - ft.ll.size) << (used & 63u64)); used = used + ft.ll.log
+    bits = bits | (1u64 << (used & 63u64)); used = used + 1u64
+    if pos > wlim + 8u64 { return false }
+    std.bytes.store_u64_le_slice(mut wdst, pos, bits)
+    pos = pos + (used >> 3u64); bits = bits >> (used & 56u64); used = used & 7u64
+    if used != 0u64 { wdst[pos] = bits.to_u8(); pos = pos + 1u64 }
+    if pos == 0u64 { return false }
+    if pos > wneed { return false }
+    commit = dbase + pos
+    true
+}
+
+/// Evaluates bit cost (in Q12 bits) of `hist` against a 64-entry cost table, or `u64.MAX` if any
+/// present symbol is absent from the table.
+@overflow(wrap)
+priv fn fse_hist_cost_q12(hist: [u64; 64], max_sym: u64, log: u64, cost: [u16; 64]) -> u64 {
+    let tot: u64 = log << 12u64
+    for s: u64 in 0..(max_sym + 1u64) {
+        let c: u64 = hist[s]
+        if c > 0u64 {
+            let k: u64 = cost[s].to_u64()
+            if k == FSE_COST_ABSENT.to_u64() { return std.u64.MAX }
+            tot = tot + c * k
+        }
+    }
+    tot
+}
+
+/// Evaluates bit cost (in Q12 bits) of `hist` against a slice-backed repeat cost table.
+@overflow(wrap)
+priv fn fse_rep_cost_q12(hist: [u64; 64], max_sym: u64, log: u64, costs: [u16], base: u64) -> u64 {
+    if costs.len < base + 64u64 { return std.u64.MAX }
+    let tot: u64 = log << 12u64
+    for s: u64 in 0..(max_sym + 1u64) {
+        let c: u64 = hist[s]
+        if c > 0u64 {
+            let k: u64 = costs[base + s].to_u64()
+            if k == FSE_COST_ABSENT.to_u64() { return std.u64.MAX }
+            tot = tot + c * k
+        }
+    }
+    tot
+}
+
+/// Chooses the smallest RFC 8878 FSE mode (0 Predef, 1 RLE, 2 Custom, 3 Repeat) for one sequence
+/// stream (`kind`: 0 LL, 1 OF, 2 ML), writes its table descriptor (if RLE/Custom) to `dst`,
+/// populates `t`, and returns `(mode, ok)`.
+@overflow(wrap)
+priv fn fse_select_stream(
+    kind: u64, hist: [u64; 64], count: u64,
+    prev_ok: bool, prev_log: u64, prev_size: u64,
+    prev_delta: [u64], prev_occ: [u16], prev_cost: [u16],
+    mut t: FseTable, mut tmp: Vec<u8>, mut dst: Vec<u8>,
+) -> (u64, bool) fails { Error } {
+    let max_sym: u64 = if kind == 0u64 { 35u64 } else if kind == 1u64 { 31u64 } else { 52u64 }
+    let max_log: u64 = if kind == 1u64 { 8u64 } else { 9u64 }
+    let active: u64 = 0u64
+    let only_sym: u64 = 0u64
+    let total: u64 = 0u64
+    for s: u64 in 0..(max_sym + 1u64) {
+        let c: u64 = hist[s]
+        if c > 0u64 { active = active + 1u64; only_sym = s; total = total + c }
+    }
+    if active == 0u64 { return (0u64, false) }
+    let best_mode: u64 = 4u64
+    let best_cost: u64 = std.u64.MAX
+    // Mode 0: Predefined (0 B header)
+    let p_log: u64 = if kind == 1u64 { 5u64 } else { 6u64 }
+    let p_cost: u64 = if kind == 0u64 {
+        fse_hist_cost_q12(hist, max_sym, p_log, PREDEF_COST_LL)
+    } else if kind == 1u64 {
+        fse_hist_cost_q12(hist, max_sym, p_log, PREDEF_COST_OF)
+    } else {
+        fse_hist_cost_q12(hist, max_sym, p_log, PREDEF_COST_ML)
+    }
+    if p_cost < best_cost { best_cost = p_cost; best_mode = 0u64 }
+    // Mode 3: Repeat (0 B header)
+    let d_off: u64 = kind * 64u64
+    let o_off: u64 = kind * 576u64
+    if prev_ok {
+        let r_cost: u64 = fse_rep_cost_q12(hist, max_sym, prev_log, prev_cost, d_off)
+        if r_cost < best_cost { best_cost = r_cost; best_mode = 3u64 }
+    }
+    // Mode 1: RLE (1 B header = 32768 Q12 bits, 0 bits per sequence)
+    if active == 1u64 {
+        if 32768u64 < best_cost {
+            fse_table_rle(only_sym, mut t)
+            dst.push(only_sym.to_u8())
+            return (1u64, true)
+        }
+    } else {
+        // Mode 2: Custom — skip normalization only when no valid table at `est_acc` can satisfy
+        // `c_cost + need_gain < best_cost`. `log2_q12_any(total) - (log2_q12_any(h) + 26)` is
+        // strictly below `4096 * log2(total / h)`, and subtracting `ceil(total / 2)` Q12 units
+        // covers `LOG2_Q12` rounding up by at most 0.5 Q12 unit per symbol in `c_cost`, so by
+        // Gibbs' inequality `ent_lb <= c_cost` holds unconditionally.
+        let need_gain: u64 = if best_mode == 3u64 { 32_768u64 } else { 0u64 }
+        let try_custom: bool = best_mode == 4u64
+        if !try_custom && best_cost > need_gain {
+            let est_acc: u64 = fse_pick_acc(total, active, max_log)
+            let min_dbytes: u64 = fse_min_desc_bytes(est_acc, active)
+            let ent_lb: u64 = (est_acc << 12u64) + (min_dbytes << 15u64)
+            let tot_q12: u64 = log2_q12_any(total)
+            let sym_ent: u64 = 0u64
+            for s: u64 in 0..(max_sym + 1u64) {
+                let h: u64 = hist[s]
+                if h > 0u64 {
+                    let h_ub: u64 = log2_q12_any(h) + 26u64
+                    if tot_q12 > h_ub { sym_ent = sym_ent + h * (tot_q12 - h_ub) }
+                }
+            }
+            let round_slack: u64 = (total + 1u64) >> 1u64
+            if sym_ent > round_slack { ent_lb = ent_lb + (sym_ent - round_slack) }
+            try_custom = ent_lb < best_cost - need_gain
+        }
+        if try_custom {
+            let counts: [i64; 64] = [0i64; 64]
+            let (acc, clen): (u64, u64) = fse_normalize_ex(hist, max_sym, max_log, true, mut counts)
+            if acc > 0u64 {
+                tmp.truncate(0u64)
+                fse_write_desc(counts, clen, acc, mut tmp)
+                let dbytes: u64 = tmp.len()
+                let acc_q12: u64 = acc << 12u64
+                let c_cost: u64 = acc_q12 + (dbytes << 15u64)
+                for s: u64 in 0..clen {
+                    let h: u64 = hist[s]
+                    if h > 0u64 {
+                        let nv: i64 = counts[s]
+                        let n_u: u64 = if nv == -1i64 { 1u64 } else { nv.to_u64() }
+                        c_cost = c_cost + h * (acc_q12 - log2_q12(n_u))
+                    }
+                }
+                if best_cost == std.u64.MAX || (c_cost < best_cost && best_cost - c_cost > need_gain) {
+                    if fse_table_custom(counts, clen, acc, mut t)? {
+                        append_bytes(mut dst, tmp.view_of(), 0u64, dbytes)
+                        return (2u64, true)
+                    }
+                }
+            }
+        }
+    }
+    if best_mode == 0u64 {
+        t = if kind == 0u64 { PREDEF_ENC_LL } else if kind == 1u64 { PREDEF_ENC_OF } else { PREDEF_ENC_ML }
+        return (0u64, true)
+    }
+    if best_mode == 3u64 && prev_delta.len >= d_off + 64u64 && prev_occ.len >= o_off + 576u64 {
+        t.log = prev_log
+        t.size = prev_size
+        for s: u64 in 0..64u64 {
+            let dk: u64 = prev_delta[d_off + s]
+            t.delta[s] = dk
+            t.first[s] = prev_occ[o_off + 512u64 + s]
+            t.count[s] = if dk == FSE_EMPTY_DELTA { 0u16 } else { 1u16 }
+        }
+        for i: u64 in 0..prev_size { t.occ[i] = prev_occ[o_off + i] }
+        return (3u64, true)
+    }
+    let _ = count
+    (0u64, false)
+}
+
+@overflow(wrap)
+priv fn fse_save_prev(kind: u64, mut t: FseTable, mut sc: CompScratch) {
+    if sc.prev_fse_delta.len() < 192u64 { sc.prev_fse_delta = std.buf.filled<u64>(192u64, FSE_EMPTY_DELTA) }
+    if sc.prev_fse_occ.len() < 1728u64 { sc.prev_fse_occ = std.buf.filled<u16>(1728u64, 0u16) }
+    if sc.prev_fse_cost.len() < 192u64 { sc.prev_fse_cost = std.buf.filled<u16>(192u64, FSE_COST_ABSENT) }
+    let d_off: u64 = kind * 64u64
+    let o_off: u64 = kind * 576u64
+    let dp: [u64] = sc.prev_fse_delta.slice_mut(0u64, 192u64)
+    let op: [u16] = sc.prev_fse_occ.slice_mut(0u64, 1728u64)
+    let cp: [u16] = sc.prev_fse_cost.slice_mut(0u64, 192u64)
+    let log_q12: u64 = t.log << 12u64
+    for s: u64 in 0..64u64 {
+        dp[d_off + s] = t.delta[s]
+        op[o_off + 512u64 + s] = t.first[s]
+        let c: u64 = t.count[s].to_u64()
+        cp[d_off + s] = if c == 0u64 { FSE_COST_ABSENT } else { (log_q12 - log2_q12(c)).to_u16() }
+    }
+    for i: u64 in 0..t.size { op[o_off + i] = t.occ[i] }
+    sc.prev_fse_log[kind] = t.log
+    sc.prev_fse_size[kind] = t.size
+    sc.prev_fse_mask = sc.prev_fse_mask | (1u64 << kind)
+}
+
+@inline
+priv fn comp_reset_entropy(mut sc: CompScratch) {
+    sc.prev_huff_valid = false
+    sc.prev_fse_mask = 0u64
+}
+
+/// Emits the Sequences_Section for `count` sequences in `quads`, choosing the smallest RFC 8878
+/// mode (Predef, RLE, Custom, Repeat) independently for LL, OF and ML. Writes packed
+/// `(m_ll, m_of, m_ml)` as `m_ll | (m_of << 4) | (m_ml << 8)` plus `1 << 12` on success.
+@overflow(wrap)
+priv fn emit_sequences_quad(
+    mut dst: Vec<u8>, mut seqv: [SeqCode], count: u64,
+    prev_mask: u64, prev_log: [u64; 3], prev_size: [u64; 3],
+    prev_delta: [u64], prev_occ: [u16], prev_cost: [u16],
+    mut ft: FseTriple,
+    mut tmp: Vec<u8>,
+) -> u64 fails { Error } {
+    if count == 0u64 || seqv.len < count { return 0u64 }
+    let ll0: [u32; 64] = [0u32; 64]; let ll1: [u32; 64] = [0u32; 64]
+    let ll2: [u32; 64] = [0u32; 64]; let ll3: [u32; 64] = [0u32; 64]
+    let of0: [u32; 32] = [0u32; 32]; let of1: [u32; 32] = [0u32; 32]
+    let of2: [u32; 32] = [0u32; 32]; let of3: [u32; 32] = [0u32; 32]
+    let ml0: [u32; 64] = [0u32; 64]; let ml1: [u32; 64] = [0u32; 64]
+    let ml2: [u32; 64] = [0u32; 64]; let ml3: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    if count >= 4u64 {
+        let lim4: u64 = count - 4u64
+        while i <= lim4 {
+            let s0: SeqCode = seqv[i]; let r0: SeqCode = pack_seq_extra(s0.a.to_u64(), s0.b.to_u64(), s0.c.to_u64()); seqv[i] = r0
+            let s1: SeqCode = seqv[i + 1u64]; let r1: SeqCode = pack_seq_extra(s1.a.to_u64(), s1.b.to_u64(), s1.c.to_u64()); seqv[i + 1u64] = r1
+            let s2: SeqCode = seqv[i + 2u64]; let r2: SeqCode = pack_seq_extra(s2.a.to_u64(), s2.b.to_u64(), s2.c.to_u64()); seqv[i + 2u64] = r2
+            let s3: SeqCode = seqv[i + 3u64]; let r3: SeqCode = pack_seq_extra(s3.a.to_u64(), s3.b.to_u64(), s3.c.to_u64()); seqv[i + 3u64] = r3
+            let c0: u64 = r0.c.to_u64(); let c1: u64 = r1.c.to_u64(); let c2: u64 = r2.c.to_u64(); let c3: u64 = r3.c.to_u64()
+            let l0: u64 = c0 & 63u64; ll0[l0] = ll0[l0] + 1u32
+            let l1: u64 = c1 & 63u64; ll1[l1] = ll1[l1] + 1u32
+            let l2: u64 = c2 & 63u64; ll2[l2] = ll2[l2] + 1u32
+            let l3: u64 = c3 & 63u64; ll3[l3] = ll3[l3] + 1u32
+            let o0: u64 = (c0 >> 8u64) & 31u64; of0[o0] = of0[o0] + 1u32
+            let o1: u64 = (c1 >> 8u64) & 31u64; of1[o1] = of1[o1] + 1u32
+            let o2: u64 = (c2 >> 8u64) & 31u64; of2[o2] = of2[o2] + 1u32
+            let o3: u64 = (c3 >> 8u64) & 31u64; of3[o3] = of3[o3] + 1u32
+            let m0: u64 = (c0 >> 16u64) & 63u64; ml0[m0] = ml0[m0] + 1u32
+            let m1: u64 = (c1 >> 16u64) & 63u64; ml1[m1] = ml1[m1] + 1u32
+            let m2: u64 = (c2 >> 16u64) & 63u64; ml2[m2] = ml2[m2] + 1u32
+            let m3: u64 = (c3 >> 16u64) & 63u64; ml3[m3] = ml3[m3] + 1u32
+            i = i + 4u64
+        }
+    }
+    while i < count {
+        let s: SeqCode = seqv[i]; let r: SeqCode = pack_seq_extra(s.a.to_u64(), s.b.to_u64(), s.c.to_u64()); seqv[i] = r
+        let c: u64 = r.c.to_u64()
+        let l: u64 = c & 63u64; ll0[l] = ll0[l] + 1u32
+        let o: u64 = (c >> 8u64) & 31u64; of0[o] = of0[o] + 1u32
+        let m: u64 = (c >> 16u64) & 63u64; ml0[m] = ml0[m] + 1u32
+        i = i + 1u64
+    }
+    let llh: [u64; 64] = [0u64; 64]
+    let ofh: [u64; 64] = [0u64; 64]
+    let mlh: [u64; 64] = [0u64; 64]
+    for s: u64 in 0..36u64 { llh[s] = (ll0[s] + ll1[s] + ll2[s] + ll3[s]).to_u64() }
+    for s: u64 in 0..32u64 { ofh[s] = (of0[s] + of1[s] + of2[s] + of3[s]).to_u64() }
+    for s: u64 in 0..53u64 { mlh[s] = (ml0[s] + ml1[s] + ml2[s] + ml3[s]).to_u64() }
+    if count < 128u64 { put(mut dst, count, 1) }
+    else if count < 0x7f00u64 { put(mut dst, (count >> 8u64) + 128u64, 1); put(mut dst, count & 255u64, 1) }
+    else { dst.push(255u8); put(mut dst, count - 0x7f00u64, 2u64) }
+    let mode_at: u64 = dst.len()
+    dst.push(0u8)
+    let (m_ll, ok_ll): (u64, bool) = fse_select_stream(
+        0u64, llh, count, (prev_mask & 1u64) != 0u64, prev_log[0], prev_size[0],
+        prev_delta, prev_occ, prev_cost, mut ft.ll, mut tmp, mut dst,
+    )?
+    if !ok_ll { return 0u64 }
+    let (m_of, ok_of): (u64, bool) = fse_select_stream(
+        1u64, ofh, count, (prev_mask & 2u64) != 0u64, prev_log[1], prev_size[1],
+        prev_delta, prev_occ, prev_cost, mut ft.of, mut tmp, mut dst,
+    )?
+    if !ok_of { return 0u64 }
+    let (m_ml, ok_ml): (u64, bool) = fse_select_stream(
+        2u64, mlh, count, (prev_mask & 4u64) != 0u64, prev_log[2], prev_size[2],
+        prev_delta, prev_occ, prev_cost, mut ft.ml, mut tmp, mut dst,
+    )?
+    if !ok_ml { return 0u64 }
+    dst[mode_at] = ((m_ll << 6u64) | (m_of << 4u64) | (m_ml << 2u64)).to_u8()
+    if !fse_emit_sequences_quad(seqv, count, mut ft, mut dst) { return 0u64 }
+    (1u64 << 12u64) | m_ll | (m_of << 4u64) | (m_ml << 8u64)
+}

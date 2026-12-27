@@ -1,0 +1,92 @@
+/// Opt-in cooperative preemption safepoint LLVM IR emitters (Track C4).
+///
+/// Hoists the worker's `ST_PREEMPT` flag pointer (`TLS_PREEMPT_PTR`, word 43 = `344`) once in the
+/// function prologue (falling back to a private read-only `@blood_preempt_zero` constant when
+/// `TLS_PREEMPT_PTR == null`). Each loop-backedge safepoint then executes a single
+/// `load atomic i64 monotonic` + `icmp ne 0` + predicted-not-taken branch (`!prof !0`) to a cold
+/// `@blood_rt_preempt_poll()` call (zero writes and zero cross-core invalidations until Clotmon
+/// sets `ST_PREEMPT = 1`).
+///
+/// Skips `wasm32`, step-counted builds (`fe.steps != Off`), `signal_safe`, `@export` / `@c_fn`
+/// (`export_name is Some`), arena-using functions (`f.uses_arena`), runtime-internal scheduler/sync
+/// functions (`is_runtime_internal`), and every function in `unit_name_is_step_uncounted`.
+///
+/// Callers enabling emission must: (1) root `std.rt.pool_preempt_poll` in reachability (the LLVM
+/// declaration alone does not keep the Blood definition alive), (2) pass `is_runtime_internal = true`
+/// for `std.rt`/`std.sync`/`std.hot` (and any split/migratable continuation function until resume
+/// entries reload `TLS_PREEMPT_PTR` with dominating PHIs, because the hoisted pointer is
+/// carrier-local — functions entered before first slot-0 attachment also stay on
+/// `@blood_preempt_zero` until the next call), and (3) update successor loop-header PHIs for both
+/// predecessor edges (`done_lbl` and `call_lbl`).
+namespace compiler;
+
+/// Byte offset of `TLS_PREEMPT_PTR` inside `RtTls` (word 43; mirrors `std.rt.TLS_PREEMPT_PTR`).
+pub const PREEMPT_TLS_PTR_OFF: u64 = 344u64
+pub const PREEMPT_POLL_SYM: str = "@blood_rt_preempt_poll"
+pub const PREEMPT_DECL_POLL: str = "declare void @blood_rt_preempt_poll() cold noinline"
+pub const PREEMPT_ZERO_SYM: str = "@blood_preempt_zero"
+pub const PREEMPT_DEF_ZERO: str = "@blood_preempt_zero = internal constant i64 0, align 64"
+
+/// Returns `true` iff `f` may safely emit cooperative preemption safepoints.
+priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction, fe: FnEmitter, unit_name: str, is_runtime_internal: bool) -> bool {
+    (target_ptr_width(target) is PtrWidth.B64)
+        && !(rt_mode is RtMode.Library)
+        && (fe.steps is StepCount.Off)
+        && !f.signal_safe
+        && (f.export_name is Option.None)
+        && !f.uses_arena
+        && !is_runtime_internal
+        && !unit_name_is_step_uncounted(unit_name)
+}
+
+priv fn preempt_register_decls(mut fe: FnEmitter, c: FnCtx) {
+    let rc = rt_singleton(RtSingleton.Tls)
+    let want: Vec<EmitRow> = [
+        global_row(rc.sym, rt_cell_global_for(c.rt_mode, c.target, RtSingleton.Tls), false),
+        global_row(PREEMPT_ZERO_SYM, PREEMPT_DEF_ZERO.clone(), true),
+        c_decl("blood_rt_preempt_poll", PREEMPT_DECL_POLL),
+    ]
+    for row in move want {
+        let dup: bool = for i in 0u64..fe.traps.sites.len() {
+            if fe.traps.sites[i].key == row.key { break true }
+        } else { false }
+        if !dup { fe.traps.sites.push(move row) }
+    }
+}
+
+/// Emits the hoisted straight-line entry-block load resolving `TLS_PREEMPT_PTR` (`344`) to a
+/// guaranteed non-null `ptr` (falling back to `@blood_preempt_zero`). Returns `ptr_ssa`.
+priv fn preempt_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) -> str fails { BodyGap } {
+    if !(target_ptr_width(c.target) is PtrWidth.B64) {
+        fail BodyGap { reason: "preemption safepoint emission requires a 64-bit target" }
+    }
+    preempt_register_decls(mut fe, c)
+    let rc = rt_singleton(RtSingleton.Tls)
+    let n = fresh_tmp(mut fe)
+    let off_s = ir_id("", PREEMPT_TLS_PTR_OFF)
+    let out_ssa = "%pmp_ptr_$n"
+
+    out.push("  %pmp_tp_$n = call ptr @llvm.threadlocal.address.p0(ptr ${rc.sym})\n")
+    out.push("  %pmp_pp_$n = getelementptr inbounds i8, ptr %pmp_tp_$n, i64 $off_s\n")
+    out.push("  %pmp_raw_$n = load ptr, ptr %pmp_pp_$n, align 8\n")
+    out.push("  %pmp_nn_$n = icmp ne ptr %pmp_raw_$n, null\n")
+    out.push("  $out_ssa = select i1 %pmp_nn_$n, ptr %pmp_raw_$n, ptr $PREEMPT_ZERO_SYM\n")
+    out_ssa
+}
+
+/// Emits a 1-load predicted-not-taken safepoint checking `ptr_ssa` and calling
+/// `@blood_rt_preempt_poll()` before branching to `cont_label`. Returns the cold call-block label.
+priv fn preempt_emit_safepoint(mut out: str, mut fe: FnEmitter, ptr_ssa: str, cont_label: str) -> str fails { BodyGap } {
+    if ptr_ssa.len() == 0u64 || cont_label.len() == 0u64 {
+        fail BodyGap { reason: "empty ptr_ssa or cont_label in preempt_emit_safepoint" }
+    }
+    let n: u64 = fresh_tmp(mut fe)
+    let call_lbl: str = "pmp_call_$n"
+    out.push("  %pmp_v_"); out.push_u64(n); out.push(" = load atomic i64, ptr "); out.push(ptr_ssa); out.push(" monotonic, align 8\n")
+    out.push("  %pmp_hit_"); out.push_u64(n); out.push(" = icmp ne i64 %pmp_v_"); out.push_u64(n); out.push(", 0\n")
+    out.push("  br i1 %pmp_hit_"); out.push_u64(n); out.push(", label %"); out.push(call_lbl); out.push(", label %"); out.push(cont_label); out.push(", !prof !0\n")
+    out.push(call_lbl); out.push(":\n")
+    out.push("  call void "); out.push(PREEMPT_POLL_SYM); out.push("()\n")
+    out.push("  br label %"); out.push(cont_label); out.push("\n")
+    call_lbl
+}

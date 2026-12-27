@@ -1,0 +1,483 @@
+/// Deriver for `@derive(std.JsonSchema)`, reusing `std/meta/json/` policy and record planning so
+/// emitted schemas stay in lockstep with `@derive(std.Json)`.
+namespace std
+
+@derive(Copy)
+priv enum JsonUnknownFields {
+    Allow,
+    Deny,
+}
+
+priv fn JsonUnknownFields.from_header(header: JsonHeaderPolicy) -> JsonUnknownFields {
+    if header.deny_unknown_fields { .Deny } else { .Allow }
+}
+
+priv struct JsonSchemaContext {
+    priv op_name: str,
+    priv value_def: std.meta.Def,
+    priv number_def: std.meta.Def,
+    priv bad_def: std.meta.Def,
+    priv parse_fn: std.meta.Def,
+}
+
+priv fn json_schema_context(s: std.meta.Schema) -> JsonSchemaContext fails { std.meta.Refused } {
+    let fns = std.meta.trait_fns(s)?
+    if fns.len() != 1 || fns[0].params.len() != 0 {
+        fail std.meta.Refused {
+            field: "",
+            reason: "JsonSchema expects a single zero-argument method",
+        }
+    }
+    JsonSchemaContext {
+        op_name: fns[0].name.clone(),
+        value_def: std.meta.declared_use(s, "std.json.Value")?,
+        number_def: std.meta.declared_use(s, "std.json.Number")?,
+        bad_def: std.meta.declared_use(s, "std.json.Bad")?,
+        parse_fn: std.meta.declared_use(s, "std.json.Value.parse")?,
+    }
+}
+
+priv fn json_schema_push_fields(fields: Vec<std.meta.Field>, mut work: Vec<std.meta.Ty>) {
+    for f in fields {
+        work.push(f.ty)
+        if f.refined is .Some(r) {
+            work.push(r.base)
+        }
+    }
+}
+
+priv fn json_schema_push_def(
+    s: std.meta.Schema,
+    def: std.meta.Def,
+    mut visited_defs: buf<u8>,
+    mut work: Vec<std.meta.Ty>,
+) {
+    if def.id >= s.defs.len() || visited_defs.get(def.id) != 0u8 {
+        return
+    }
+    visited_defs.set(def.id, 1u8)
+    let info = s.defs[def.id]
+    for arg in info.type_args {
+        work.push(arg)
+    }
+    match info.shape {
+        .Struct { fields, .. } => json_schema_push_fields(fields, mut work),
+        .Enum { variants, .. } => {
+            for v in variants {
+                json_schema_push_fields(v.fields, mut work)
+            }
+        },
+        .Refined { refined } => work.push(refined.base),
+        _ => (),
+    }
+}
+
+/// Refuses types whose own fields or variants can reach `s.target` again (directly or through
+/// containers and other structs/enums). Cycles that do not return to `s.target`, such as
+/// `std.json.Value`, are allowed.
+priv fn json_schema_refuse_cycle(
+    s: std.meta.Schema,
+    target_info: std.meta.DefInfo,
+) fails { std.meta.Refused } {
+    let work: Vec<std.meta.Ty> = []
+    match target_info.shape {
+        .Struct { fields, .. } => json_schema_push_fields(fields, mut work),
+        .Enum { variants, .. } => {
+            for v in variants {
+                json_schema_push_fields(v.fields, mut work)
+            }
+        },
+        _ => return,
+    }
+    let visited_defs = std.buf.filled<u8>(s.defs.len(), 0u8)
+    let visited_types = std.buf.filled<u8>(s.types.len(), 0u8)
+    let target_id = s.target.id
+    loop {
+        let ty = try { work.pop()? } catch { NotFound => break }
+        if ty.id >= s.types.len() || visited_types.get(ty.id) != 0u8 {
+            continue
+        }
+        visited_types.set(ty.id, 1u8)
+        let reaches_target = match s.types[ty.id] {
+            .SelfType => true,
+            .Named { def, args } => {
+                if def.id == target_id {
+                    true
+                } else {
+                    for arg in args {
+                        work.push(arg)
+                    }
+                    json_schema_push_def(s, def, mut visited_defs, mut work)
+                    false
+                }
+            },
+            .Variant { target, .. } => {
+                if target.id == target_id {
+                    true
+                } else {
+                    json_schema_push_def(s, target, mut visited_defs, mut work)
+                    false
+                }
+            },
+            .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem } => {
+                work.push(elem)
+                false
+            },
+            .Tuple { items } => {
+                for item in items {
+                    work.push(item)
+                }
+                false
+            },
+            _ => false,
+        }
+        if reaches_target {
+            fail std.meta.Refused {
+                field: json_info_name(target_info),
+                reason: "recursive type cannot derive `std.JsonSchema`; write a manual `impl` with its own unique `$$id` resource (or assemble `$$defs` and `$$ref` at the root document)",
+            }
+        }
+    }
+}
+
+priv fn json_schema_refuse_alias(plan: JsonPlan) fails { std.meta.Refused } {
+    for ws in plan.slots {
+        if ws.slot is .Some(_) && ws.policy.alias.len() > 0 {
+            fail std.meta.Refused {
+                field: ws.field.name.clone(),
+                reason: "alias cannot be combined with deny_unknown_fields in `std.JsonSchema`: `additionalProperties: false` would reject alias `${ws.policy.alias}`",
+            }
+        }
+    }
+}
+
+priv fn json_schema_list_expr(mut b: std.meta.Builder, exprs: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let items: Vec<std.meta.ListItem> = [.Value { expr } for expr in exprs]
+    std.meta.push_expr(mut b, .List { items, clause: .None })
+}
+
+priv fn json_schema_val_bool(mut b: std.meta.Builder, cx: JsonSchemaContext, value: bool) -> std.meta.Expr {
+    let val_def = cx.value_def
+    let lit = std.meta.bool_lit(mut b, value)
+    quote { $val_def.Bool { value: $lit } }
+}
+
+priv fn json_schema_val_str(mut b: std.meta.Builder, cx: JsonSchemaContext, value: str) -> std.meta.Expr {
+    let val_def = cx.value_def
+    let lit = std.meta.str_lit(mut b, value)
+    quote { $val_def.Str { value: $lit } }
+}
+
+priv fn json_schema_val_number(mut b: std.meta.Builder, cx: JsonSchemaContext, text: str) -> std.meta.Expr {
+    let val_def = cx.value_def
+    let num_def = cx.number_def
+    let lit = std.meta.str_lit(mut b, text)
+    quote { $val_def.Number { value: $num_def { text: $lit } } }
+}
+
+priv fn json_schema_set_expr(
+    mut b: std.meta.Builder,
+    schema: std.meta.Expr,
+    key: str,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    let key_lit = std.meta.str_lit(mut b, key)
+    quote { json_schema_set($schema, $key_lit, $value) }
+}
+
+priv fn json_schema_const_str_expr(
+    mut b: std.meta.Builder,
+    cx: JsonSchemaContext,
+    value: str,
+) -> std.meta.Expr {
+    let base = quote { json_schema_empty() }
+    let val = json_schema_val_str(mut b, cx, value)
+    json_schema_set_expr(mut b, base, "const", val)
+}
+
+priv fn json_schema_with_doc(
+    mut b: std.meta.Builder,
+    cx: JsonSchemaContext,
+    schema: std.meta.Expr,
+    raw_doc: str,
+) -> std.meta.Expr {
+    let doc = std.text.trim(raw_doc)
+    if doc.len() == 0 {
+        return schema
+    }
+    let val = json_schema_val_str(mut b, cx, doc)
+    json_schema_set_expr(mut b, schema, "description", val)
+}
+
+priv fn json_schema_call_for_field(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonSchemaContext,
+    f: std.meta.Field,
+) -> std.meta.Expr {
+    let ty = match f.refined {
+        .Some(r) => r.base,
+        .None => f.ty,
+    }
+    let tr = s.trait_def
+    let op = cx.op_name
+    quote { $tr.$(op)::<$(ty)>() }
+}
+
+priv fn json_schema_default_expr(
+    mut b: std.meta.Builder,
+    cx: JsonSchemaContext,
+    field_ty: std.meta.Ty,
+    lit: std.meta.Literal,
+) -> Option<std.meta.Expr> {
+    match lit {
+        .Bool { value } => .Some(json_schema_val_bool(mut b, cx, value)),
+        .Str { value } => .Some(json_schema_val_str(mut b, cx, value)),
+        .U8 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .U16 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .U32 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .U64 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .I8 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .I16 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .I32 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .I64 { value } => .Some(json_schema_val_number(mut b, cx, "${value}")),
+        .Int { high, low } => {
+            if high == 0 {
+                .Some(json_schema_val_number(mut b, cx, "${low}"))
+            } else if high == -1 && low >= 0x8000_0000_0000_0000u64 {
+                let mag = (0xffff_ffff_ffff_ffffu64 - low) + 1u64
+                .Some(json_schema_val_number(mut b, cx, "-${mag}"))
+            } else {
+                .None
+            }
+        },
+        .F32 { bits } => {
+            let v = std.f32.from_bits(bits)
+            if std.f32.is_finite(v) {
+                .Some(json_schema_val_number(mut b, cx, std.json.encode(v)))
+            } else {
+                .None
+            }
+        },
+        .F64 { bits } => {
+            let v = std.f64.from_bits(bits)
+            if std.f64.is_finite(v) {
+                .Some(json_schema_val_number(mut b, cx, std.json.encode(v)))
+            } else {
+                .None
+            }
+        },
+        .Float { bits } => {
+            let is_f32 = json_b_ty_node(b, field_ty) is .Scalar { kind: .F32 }
+            if is_f32 {
+                let v = std.f64.from_bits(bits).to_f32()
+                if std.f32.is_finite(v) {
+                    .Some(json_schema_val_number(mut b, cx, std.json.encode(v)))
+                } else {
+                    .None
+                }
+            } else {
+                let v = std.f64.from_bits(bits)
+                if std.f64.is_finite(v) {
+                    .Some(json_schema_val_number(mut b, cx, std.json.encode(v)))
+                } else {
+                    .None
+                }
+            }
+        },
+        .Char { code } => .Some(json_schema_val_number(mut b, cx, "${code}")),
+        .Unit => .None,
+    }
+}
+
+priv fn json_schema_field_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonSchemaContext,
+    ws: JsonSlot,
+) -> std.meta.Expr {
+    let expr = if ws.policy.raw {
+        if ws.policy.presence is .Literal { value: .Str { value: raw_text } } {
+            let parse_fn = cx.parse_fn
+            let bad_def = cx.bad_def
+            let raw_lit = std.meta.str_lit(mut b, raw_text)
+            let key_lit = std.meta.str_lit(mut b, "default")
+            quote {
+                try {
+                    json_schema_set(json_schema_empty(), $key_lit, $parse_fn($raw_lit)?)
+                } catch {
+                    $bad_def { .. } => json_schema_empty()
+                }
+            }
+        } else {
+            quote { json_schema_empty() }
+        }
+    } else {
+        let base = json_schema_call_for_field(mut b, s, cx, ws.field)
+        let is_nullable_wrapper = json_empty_is_optional(json_empty_kind(s, b, ws.field.ty))
+        if !is_nullable_wrapper && ws.policy.presence is .Literal { value: lit } {
+            match json_schema_default_expr(mut b, cx, ws.field.ty, lit) {
+                .Some(def_val) => json_schema_set_expr(mut b, base, "default", def_val),
+                .None => base,
+            }
+        } else {
+            base
+        }
+    }
+    json_schema_with_doc(mut b, cx, expr, ws.field.doc)
+}
+
+priv fn json_schema_record_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonSchemaContext,
+    plan: JsonPlan,
+    tag_entry: Option<(str, str)>,
+    unknown: JsonUnknownFields,
+    doc: str,
+) -> std.meta.Expr {
+    let keys: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let required: Vec<std.meta.Expr> = []
+    if tag_entry is .Some((tag_key, wire_name)) {
+        keys.push(std.meta.str_lit(mut b, tag_key))
+        values.push(json_schema_const_str_expr(mut b, cx, wire_name))
+        required.push(std.meta.str_lit(mut b, tag_key))
+    }
+    for ws in plan.slots {
+        if ws.slot is .None {
+            continue
+        }
+        keys.push(std.meta.str_lit(mut b, ws.policy.name))
+        values.push(json_schema_field_expr(mut b, s, cx, ws))
+        if ws.policy.presence is .Required {
+            required.push(std.meta.str_lit(mut b, ws.policy.name))
+        }
+    }
+    let keys_expr = json_schema_list_expr(mut b, keys)
+    let values_expr = json_schema_list_expr(mut b, values)
+    let req_expr = json_schema_list_expr(mut b, required)
+    let obj = quote { json_schema_object($keys_expr, $values_expr, $req_expr) }
+    let closed = match unknown {
+        .Deny => {
+            let no = json_schema_val_bool(mut b, cx, false)
+            json_schema_set_expr(mut b, obj, "additionalProperties", no)
+        },
+        .Allow => obj,
+    }
+    json_schema_with_doc(mut b, cx, closed, doc)
+}
+
+priv fn json_schema_enum_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonSchemaContext,
+    variants: Vec<std.meta.Variant>,
+    header: JsonHeaderPolicy,
+    doc: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let enum_case = json_enum_case(s, s.target, variants)?
+    if variants.len() == 0 {
+        let base = quote { json_schema_empty() }
+        let any_val = quote { json_schema_empty() }
+        let never = json_schema_set_expr(mut b, base, "not", any_val)
+        return json_schema_with_doc(mut b, cx, never, doc)
+    }
+    let unknown = JsonUnknownFields.from_header(header)
+    let wire_names: Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
+    json_check_unique_variants(variants, wire_names)?
+    let plans: Vec<JsonPlan> = []
+    let all_unit = true
+    for v in variants {
+        let plan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, .None, header.fields_case)?
+        json_refuse_deny_flatten(plan, v.name, header.deny_unknown_fields)?
+        if unknown is .Deny {
+            json_schema_refuse_alias(plan)?
+        }
+        if json_plan_has_participating(plan) {
+            all_unit = false
+        }
+        plans.push(plan)
+    }
+    let body = if header.tag.len() > 0 {
+        let branches: Vec<std.meta.Expr> = []
+        for i in 0..variants.len() {
+            json_check_tag_collision(plans[i].slots, header.tag)?
+            let tag_pair: Option<(str, str)> = .Some((header.tag.clone(), wire_names[i].clone()))
+            branches.push(json_schema_record_expr(mut b, s, cx, plans[i], tag_pair, unknown, variants[i].doc))
+        }
+        let list = json_schema_list_expr(mut b, branches)
+        quote { json_schema_one_of($list) }
+    } else if all_unit {
+        let name_exprs: Vec<std.meta.Expr> = [std.meta.str_lit(mut b, name) for name in wire_names]
+        let list = json_schema_list_expr(mut b, name_exprs)
+        quote { json_schema_string_enum($list) }
+    } else {
+        let branches: Vec<std.meta.Expr> = []
+        for i in 0..variants.len() {
+            let wire = wire_names[i]
+            let branch = if !json_plan_has_participating(plans[i]) {
+                json_schema_const_str_expr(mut b, cx, wire)
+            } else {
+                let inner = json_schema_record_expr(mut b, s, cx, plans[i], .None, unknown, "")
+                let k = json_schema_list_expr(mut b, [std.meta.str_lit(mut b, wire)])
+                let v = json_schema_list_expr(mut b, [inner])
+                let r = json_schema_list_expr(mut b, [std.meta.str_lit(mut b, wire)])
+                let outer = quote { json_schema_object($k, $v, $r) }
+                let no = json_schema_val_bool(mut b, cx, false)
+                json_schema_set_expr(mut b, outer, "additionalProperties", no)
+            }
+            branches.push(json_schema_with_doc(mut b, cx, branch, variants[i].doc))
+        }
+        let list = json_schema_list_expr(mut b, branches)
+        quote { json_schema_one_of($list) }
+    }
+    json_schema_with_doc(mut b, cx, body, doc)
+}
+
+/// Deriver for `@derive(std.JsonSchema)`.
+@budget(max_steps: 20_000_000)
+pub fn std.meta.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let cx = json_schema_context(s)?
+    let b = std.meta.builder(s)
+    let header = json_header_policy(s, s.target)?
+    let target_info = std.meta.def_info(s, s.target)
+    json_check_header_shape(s, s.target, target_info.shape, header)?
+    let body = if header.transparent {
+        let .Struct { fields, .. } = target_info.shape else {
+            fail std.meta.Refused {
+                field: json_info_name(target_info),
+                reason: "transparent is only supported on single-field structs",
+            }
+        }
+        let (f, pol) = json_transparent_field(s, b, fields)?
+        json_schema_refuse_cycle(s, target_info)?
+        let base = if pol.raw {
+            quote { json_schema_empty() }
+        } else {
+            json_schema_call_for_field(mut b, s, cx, f)
+        }
+        json_schema_with_doc(mut b, cx, base, target_info.doc)
+    } else {
+        json_schema_refuse_cycle(s, target_info)?
+        match target_info.shape {
+            .Struct { fields, .. } => {
+                let unknown = JsonUnknownFields.from_header(header)
+                let plan = json_plan_record(mut b, s, fields, s.target.id, .Some(s.target))?
+                if unknown is .Deny {
+                    if plan.has_flatten {
+                        json_refuse_deny_flatten(plan, json_info_name(target_info), true)?
+                    }
+                    json_schema_refuse_alias(plan)?
+                }
+                json_schema_record_expr(mut b, s, cx, plan, .None, unknown, target_info.doc)
+            },
+            .Enum { variants, .. } => {
+                json_schema_enum_expr(mut b, s, cx, variants, header, target_info.doc)?
+            },
+            _ => fail std.meta.Refused { field: "", reason: "only structs and enums derive" },
+        }
+    }
+    std.meta.emit_one(b, cx.op_name, .Default, body)
+}

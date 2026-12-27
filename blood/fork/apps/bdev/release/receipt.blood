@@ -1,0 +1,589 @@
+/// `bdev receipt`: one exact-SHA receipt for one CI check, with typed modes, flags, validation,
+/// receipt schema, stdout line and exit codes. `std.crypto` digests the log, `std.json` reads
+/// receipts and reports, and the receipt is written atomically.
+///
+/// ```
+///   bdev receipt run     --out DIR --job JOB --gate GATE [--step STEP] -- COMMAND...
+///   bdev receipt write   --out DIR --job JOB --gate GATE --status STATUS
+///                        [--step STEP] [--passed N] [--failed N] [--duration S]
+///   bdev receipt measure --out DIR --job JOB --step stage2 --work DIR --driver FILE
+///                        [--driver-role stage1-dev|stage1-release] [--status STATUS]
+/// ```
+namespace bdev;
+
+/// Every `bdev receipt` flag, as given (`step` defaults to `check`), and `run`'s command words.
+pub struct ReceiptOpts {
+    mode: str,
+    out: str,
+    job: str,
+    gate: str,
+    step: str,
+    status: str,
+    passed: str,
+    failed: str,
+    duration: str,
+    work: str,
+    driver: str,
+    driver_role: str = "stage1-dev",
+    driver_role_set: bool = false,
+    cmd: Vec<str>,
+}
+
+/// What `bdev receipt`'s arguments ask for: a run, the usage text, or a usage error (`msg` empty
+/// prints the usage text itself).
+pub enum ReceiptArgs {
+    Go { opts: ReceiptOpts },
+    Help,
+    Usage { msg: str },
+}
+
+/// The identity every receipt and sidecar row carries: the checkout SHA, the requested commit,
+/// the event, the ref and the runner.
+pub struct ReceiptIdentity {
+    sha: str,
+    commit_sha: str,
+    event: str,
+    git_ref: str,
+    runner: str,
+}
+
+/// The usage synopsis for `bdev receipt`.
+pub fn receipt_usage() -> str {
+    let lines: Vec<str> = [
+        "bdev receipt - one exact-SHA receipt for one CI check.",
+        "",
+        "  bdev receipt run     --out DIR --job JOB --gate GATE [--step STEP] -- COMMAND...",
+        "  bdev receipt write   --out DIR --job JOB --gate GATE --status success|failure",
+        "                       [--step STEP] [--passed N] [--failed N] [--duration S]",
+        "  bdev receipt measure --out DIR --job JOB --step stage2 --work DIR --driver FILE",
+        "                       [--driver-role stage1-dev|stage1-release] [--status STATUS]",
+        "",
+        "`run` executes COMMAND, saves its combined output as DIR/JOB--STEP.log and echoes it, records the",
+        "wall time and every `passed=N failed=M` count it printed, writes the receipt, and exits with",
+        "COMMAND's status. `write` records a check whose status the workflow already knows, and never",
+        "fails. `measure` projects the Stage-2 self-build into one advisory `blood.perf/1` line,",
+        "DIR/JOB--stage2.perf.jsonl: a doubtful input becomes a row whose `state` says so, an",
+        "operational failure warns and exits 0 without a row, and only a usage error exits nonzero.",
+        "",
+        "The receipt includes the gate, revision and result, plus the",
+        "exact checkout SHA, the requested commit, job and step, counts, duration, runner and the log's",
+        "digest. `result` mirrors `status`: only a literal \"pass\" is a pass.",
+    ]
+    let out: str = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    out
+}
+
+/// Parses `MODE [FLAGS...] [-- COMMAND...]`. Every flag takes one non-empty value; `--` ends the
+/// flags and the rest is `run`'s command, word for word.
+pub fn receipt_parse(args: [str]) -> ReceiptArgs {
+    let mode: str = if args.len > 0u64 { args[0u64].clone() } else { "" }
+    if mode == "-h" || mode == "--help" { return .Help }
+    if mode.len == 0u64 { return .Usage { msg: "" } }
+    let o: ReceiptOpts = ReceiptOpts {
+        mode: mode.clone(), out: "", job: "", gate: "", step: "check", status: "", passed: "",
+        failed: "", duration: "", work: "", driver: "", driver_role: "stage1-dev",
+        driver_role_set: false, cmd: [],
+    }
+    let i: u64 = 1u64
+    while i < args.len {
+        let a: str = args[i].clone()
+        if a == "--" {
+            let j: u64 = i + 1u64
+            while j < args.len {
+                o.cmd.push(args[j].clone())
+                j += 1u64
+            }
+            return .Go { opts: o }
+        }
+        if a == "-h" || a == "--help" { return .Help }
+        let known: bool = a == "--out" || a == "--job" || a == "--gate" || a == "--step"
+            || a == "--status" || a == "--passed" || a == "--failed" || a == "--duration"
+            || a == "--work" || a == "--driver" || a == "--driver-role"
+        if !known { return .Usage { msg: "${mode}: unknown flag ${a}" } }
+        if i + 1u64 >= args.len || args[i + 1u64].len == 0u64 {
+            return .Usage { msg: "${mode}: ${a} needs a value" }
+        }
+        let v: str = args[i + 1u64].clone()
+        if a == "--out" {
+            o.out = v
+        } else if a == "--job" {
+            o.job = v
+        } else if a == "--gate" {
+            o.gate = v
+        } else if a == "--step" {
+            o.step = v
+        } else if a == "--status" {
+            o.status = v
+        } else if a == "--passed" {
+            o.passed = v
+        } else if a == "--failed" {
+            o.failed = v
+        } else if a == "--duration" {
+            o.duration = v
+        } else if a == "--work" {
+            o.work = v
+        } else if a == "--driver-role" {
+            o.driver_role = v
+            o.driver_role_set = true
+        } else {
+            o.driver = v
+        }
+        i += 2u64
+    }
+    .Go { opts: o }
+}
+
+priv fn rc_has_nl(s: str) -> bool { s.contains("\n") }
+
+priv fn rc_lower_digit(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+priv fn rc_name_byte(c: u8, upper: bool) -> bool {
+    rc_lower_digit(c) || (upper && c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '-'
+}
+
+/// Whether `s` is `lo..=hi` bytes long and every byte is in `[a-z0-9._-]` (plus `[A-Z]` when
+/// `upper`): the shell's `charset` check.
+pub fn receipt_charset(s: str, upper: bool, lo: u64, hi: u64) -> bool {
+    if s.len < lo || s.len > hi { return false }
+    let b: [u8] = s
+    for c in b {
+        if !rc_name_byte(c, upper) { return false }
+    }
+    true
+}
+
+/// Whether `gate` matches `^[a-z0-9][a-z0-9._-]{2,60}$`.
+pub fn receipt_gate_ok(gate: str) -> bool {
+    gate.len > 0u64 && rc_lower_digit(gate.byte(0u64)) && receipt_charset(gate, false, 3u64, 61u64)
+}
+
+/// Whether `s` is a full 40-hex lowercase commit id.
+pub fn receipt_hex40(s: str) -> bool {
+    if s.len != 40u64 { return false }
+    let b: [u8] = s
+    for c in b {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// The self-build gate a Stage-2 job proves.
+pub fn receipt_self_gate(job: str) -> Option<str> {
+    if job == "k2-stage2" { return .Some("k2.selfbuild.stage2") }
+    if job == "k2-stage2-macos" { return .Some("k2.selfbuild.stage2.macos-arm64") }
+    .None
+}
+
+/// The usage checks, in the shell's order: the first failing one's message, or `.None`. For
+/// `measure` it also settles `gate` to the job's own self-build gate.
+pub fn receipt_validate(mut o: ReceiptOpts) -> Option<str> {
+    let m: str = o.mode.clone()
+    let measure: bool = m == "measure"
+    if o.out.len == 0u64 { return .Some("${m}: --out is required") }
+    if o.job.len == 0u64 { return .Some("${m}: --job is required") }
+    if !measure && o.gate.len == 0u64 { return .Some("${m}: --gate is required") }
+    if rc_has_nl(o.gate) { return .Some("gate must be one line") }
+    if rc_has_nl(o.job) { return .Some("job must be one line") }
+    if rc_has_nl(o.step) { return .Some("step must be one line") }
+    if !(measure && o.gate.len == 0u64) && !receipt_gate_ok(o.gate) {
+        return .Some("gate ${o.gate} must match ^[a-z0-9][a-z0-9._-]{2,60}$")
+    }
+    if !receipt_charset(o.job, true, 1u64, 40u64) { return .Some("job ${o.job} has unsupported characters") }
+    if !receipt_charset(o.step, true, 1u64, 40u64) { return .Some("step ${o.step} has unsupported characters") }
+    if !measure && o.driver_role_set {
+        return .Some("${m}: --driver-role is only valid for measure")
+    }
+    if m == "run" && o.duration.len > 0u64 {
+        return .Some("run: --duration is only valid for write")
+    }
+    if measure {
+        if o.step != "stage2" { return .Some("measure: only --step stage2 has a projection") }
+        if o.work.len == 0u64 { return .Some("measure: --work is required") }
+        if o.driver.len == 0u64 { return .Some("measure: --driver is required") }
+        if o.driver_role != "stage1-dev" && o.driver_role != "stage1-release" {
+            return .Some("measure: --driver-role must be stage1-dev or stage1-release (got: ${o.driver_role})")
+        }
+        let own: str = match receipt_self_gate(o.job) {
+            .Some(g) => g,
+            .None => return .Some("measure: job ${o.job} has no self-build gate (want k2-stage2 or k2-stage2-macos)"),
+        }
+        if o.gate.len > 0u64 && o.gate != own { return .Some("measure: job ${o.job} proves ${own}, not ${o.gate}") }
+        o.gate = own
+    }
+    .None
+}
+
+/// A count as JSON accepts it: `''` or anything but digits is `0`, and leading zeros go
+/// (`008` is `8`, `00` is `0`).
+pub fn receipt_int(s: str) -> str {
+    if s.len == 0u64 { return "0" }
+    let b: [u8] = s
+    for c in b {
+        if c < '0' || c > '9' { return "0" }
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < s.len && s.byte(i) == '0' { i += 1u64 }
+    s[i..s.len].clone()
+}
+
+/// `s` with every byte outside `[A-Za-z0-9]` and `extra` dropped, then cut to `max` bytes (`0`
+/// keeps all): the shell's `tr -cd ... | cut -c1-N`.
+pub fn receipt_filter(s: str, extra: str, max: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let e: [u8] = extra
+    for c in b {
+        let keep: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let hit: bool = keep
+        for x in e { if x == c { hit = true } }
+        if hit && (max == 0u64 || out.len() < max) { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The sum of every `passed=N` and every `failed=N` in `text`, as the shell's awk tally adds them.
+pub fn receipt_tally(text: str) -> (u64, u64) {
+    (rc_sum_after(text, "passed="), rc_sum_after(text, "failed="))
+}
+
+priv fn rc_sum_after(text: str, key: str) -> u64 {
+    let b: [u8] = text
+    let sum: u64 = 0u64
+    let from: u64 = 0u64
+    while from < b.len {
+        let at: u64 = match std.text.find_sub_in(text, from, b.len, key) {
+            .Some(p) => p,
+            .None => return sum,
+        }
+        let j: u64 = at + key.len
+        let v: u64 = 0u64
+        while j < b.len && b[j] >= '0' && b[j] <= '9' {
+            let d: u64 = (b[j] - '0').to_u64()
+            v = try { v.checked_mul(10u64)?.checked_add(d)? } catch { std.Overflow {} => std.u64.MAX }
+            j += 1u64
+        }
+        sum = try { sum.checked_add(v)? } catch { std.Overflow {} => std.u64.MAX }
+        from = if j > at + key.len { j } else { at + 1u64 }
+    }
+    sum
+}
+
+/// The receipt text, field for field as the shell prints it.
+priv fn receipt_json(o: ReceiptOpts, id: ReceiptIdentity, status: str, passed: str, failed: str, duration_s: str,
+    started_at: str, finished_at: str, log_json: str, log_sha_json: str) -> str {
+    let s: str = "{\n  \"schema\": 1,\n"
+    s.push("  \"gate\": \"${o.gate}\",\n  \"rev\": \"${id.sha}\",\n  \"sha\": \"${id.sha}\",\n")
+    s.push("  \"commit_sha\": \"${id.commit_sha}\",\n  \"job\": \"${o.job}\",\n  \"step\": \"${o.step}\",\n")
+    s.push("  \"status\": \"${status}\",\n  \"result\": \"${status}\",\n")
+    s.push("  \"passed\": ${passed},\n  \"failed\": ${failed},\n  \"duration_s\": ${duration_s},\n")
+    s.push("  \"started_at\": \"${started_at}\",\n  \"finished_at\": \"${finished_at}\",\n")
+    s.push("  \"runner\": \"${id.runner}\",\n  \"event\": \"${id.event}\",\n  \"ref\": \"${id.git_ref}\",\n")
+    s.push("  \"log\": ${log_json},\n  \"log_sha256\": ${log_sha_json}\n}\n")
+    s
+}
+
+/// The lowercase hex SHA-256 of `bytes`.
+pub fn receipt_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+/// The SHA-256 of the file at `path`, or `.None` when it cannot be read.
+pub fn receipt_file_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        .Some(receipt_sha256_hex(bytes.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Wall seconds since the epoch (rounded down) and UTC `YYYY-MM-DDTHH:MM:SSZ` from one clock read.
+priv fn receipt_now() -> (i64, str) needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    (std.i64.div_floor(ns, 1_000_000_000i64), br_utc_seconds(ns))
+}
+
+priv fn rc_env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+/// The identity of this checkout and runner, or the operational failure that stops the receipt.
+pub fn receipt_identity() -> Result<ReceiptIdentity, str> needs { std.sys.Env, std.sys.Process } {
+    let head: KaizenRun = kaizen_exec("git", ["rev-parse", "HEAD"], "")
+    let sha: str = kz_trim_nl(head.stdout)
+    if !receipt_hex40(sha) { return .Err("no exact checkout SHA: git rev-parse HEAD returned '${sha}'") }
+    let gh_sha: str = rc_env("GITHUB_SHA")
+    let commit_sha: str = if gh_sha.len > 0u64 { gh_sha } else { sha.clone() }
+    if !receipt_hex40(commit_sha) { return .Err("commit_sha ${commit_sha} is not a full 40-hex commit id") }
+    let ev: str = rc_env("GITHUB_EVENT_NAME")
+    let event: str = receipt_filter(if ev.len > 0u64 { ev } else { "local" }, "._/@-", 40u64)
+    let gh_ref: str = rc_env("GITHUB_REF")
+    let raw_ref: str = if gh_ref.len > 0u64 {
+        gh_ref
+    } else {
+        let sym: KaizenRun = kaizen_exec("git", ["symbolic-ref", "-q", "HEAD"], "")
+        if sym.code == 0u64 { kz_trim_nl(sym.stdout) } else { "-" }
+    }
+    let git_ref: str = receipt_filter(raw_ref, "._/@-", 120u64)
+    let os_run: KaizenRun = kaizen_exec("uname", ["-s"], "")
+    if os_run.code != 0u64 { return .Err("required tool uname failed (exit ${os_run.code})") }
+    let arch_run: KaizenRun = kaizen_exec("uname", ["-m"], "")
+    if arch_run.code != 0u64 { return .Err("required tool uname failed (exit ${arch_run.code})") }
+    let os: str = receipt_filter(kz_trim_nl(os_run.stdout), "._-", 0u64)
+    let arch: str = receipt_filter(kz_trim_nl(arch_run.stdout), "._-", 0u64)
+    if os.len == 0u64 || arch.len == 0u64 { return .Err("uname returned empty os or arch") }
+    let runner: str = "${os}-${arch}"
+    .Ok(ReceiptIdentity { sha, commit_sha, event, git_ref, runner })
+}
+
+/// An operational failure: `run` and `write` stop with exit 2; `measure` is advisory, so it warns
+/// and exits 0 without a row.
+pub fn receipt_fatal(measure: bool, msg: str) -> u8 needs { std.sys.Stdio } {
+    if measure {
+        std.sys.Stdio.eprintln("ci-receipt: measure: ${msg} (advisory: no row written)")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("ci-receipt: ${msg}")
+    2u8
+}
+
+priv fn rc_die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ci-receipt: ${msg}")
+    2u8
+}
+
+/// Which side failed while streaming a command's output to its log file.
+@derive(Copy, std.Eq)
+pub enum ReceiptIoStage {
+    Read,
+    Log,
+}
+
+/// Readable child-output stream drained by [[receipt_stream_logged]].
+pub service ReceiptPipe {
+    /// Appends the next chunk into `into`, returning `0` at clean EOF or failing on I/O error.
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    /// Closes the stream and waits for the child to exit after clean EOF.
+    fn close() -> std.sys.Exit fails { std.sys.IoError };
+    /// Aborts the stream and reaps the child after a read error.
+    fn abort();
+}
+
+priv layer ChildReceiptPipe(handle: u64): ReceiptPipe needs { std.sys.Process } {
+    fn read_some(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let child: std.sys.ReadPipeChild = std.hot.box_take<std.sys.ReadPipeChild>(handle)
+        let got: Result<u64, std.sys.IoError> = try std.sys.ReadPipeChild.read_some(mut child, mut into)
+        std.hot.box_put<std.sys.ReadPipeChild>(handle, move child)
+        match got {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+    fn close() -> std.sys.Exit fails { std.sys.IoError } {
+        std.sys.ReadPipeChild.close(std.hot.box_into_inner<std.sys.ReadPipeChild>(handle))?
+    }
+    fn abort() {
+        std.sys.ReadPipeChild.abort(std.hot.box_into_inner<std.sys.ReadPipeChild>(handle))
+    }
+}
+
+/// Drains [[ReceiptPipe]] into `lfd` and stdout until clean EOF (`0`) or a read error, aborts the
+/// pipe on read failure (or closes it on EOF), closes `lfd`, and returns the exit code or the
+/// earliest `IoError` and which side produced it.
+pub fn receipt_stream_logged(
+    move lfd: std.os.Fd,
+) -> Result<u64, (ReceiptIoStage, std.sys.IoError)> needs { std.sys.Fs, std.sys.Stdio, ReceiptPipe } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let stdout_ok: bool = true
+    let log_err: Option<std.sys.IoError> = .None
+    let read_err: Option<std.sys.IoError> = .None
+    while true {
+        chunk.clear()
+        let got: Result<u64, std.sys.IoError> = try ReceiptPipe.read_some(mut chunk)
+        let n: u64 = match got {
+            .Ok(k) => k,
+            .Err(e) => {
+                read_err = .Some(e)
+                break
+            },
+        }
+        if n == 0u64 { break }
+        if log_err is .None {
+            try { std.sys.Fs.write_all(lfd, chunk.view_of())? } catch { e => { log_err = .Some(e) } }
+        }
+        if stdout_ok {
+            stdout_ok = std.sys.Stdio.write_out_or_broken_pipe(chunk.view_of()) catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let status: std.sys.Exit = if read_err is .Some(_) {
+        ReceiptPipe.abort()
+        std.sys.Exit.Unknown
+    } else {
+        try { ReceiptPipe.close()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    }
+    let close_err: Option<std.sys.IoError> = .None
+    try { std.sys.Fs.close(move lfd)? } catch { e => { close_err = .Some(e) } }
+    match log_err {
+        .Some(e) => .Err((ReceiptIoStage.Log, e)),
+        .None => match read_err {
+            .Some(e) => .Err((ReceiptIoStage.Read, e)),
+            .None => match close_err {
+                .Some(e) => .Err((ReceiptIoStage.Log, e)),
+                .None => .Ok(kz_exit_code(status)),
+            },
+        },
+    }
+}
+
+priv fn receipt_spawn_exit_code(kind: std.sys.IoKind) -> u64 {
+    match kind {
+        .NotFound => 127,
+        .Denied | .NotPermitted => 126,
+        _ => 1,
+    }
+}
+
+priv fn receipt_exec_logged_staged(cmd: [str], log: str) -> Result<u64, (ReceiptIoStage, std.sys.IoError)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(cmd.len)
+    for w in cmd {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(w)
+        argv.push(move b)
+    }
+    let raw: std.sys.RawCommand = std.sys.RawCommand.new(move argv)
+    let (sig_guard, reset_sigpipe): (Option<std.sys.SigpipeGuard>, bool) = try {
+        let g: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+        let owned: bool = std.sys.SigpipeGuard.owned(g)
+        (.Some(move g), owned)
+    } catch {
+        std.os.Errno { .. } => (.None, false),
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe,
+    }
+    let log_open: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(log, std.sys.OpenHow.Truncate)
+    let outcome: Result<u64, (ReceiptIoStage, std.sys.IoError)> = match log_open {
+        .Err(err) => .Err((ReceiptIoStage.Log, err)),
+        .Ok(lfd) => {
+            let spawned: Result<std.sys.ReadPipeChild, std.sys.IoError> = try std.sys.spawn_stdout_raw(raw, opts)
+            match spawned {
+                .Err(std.sys.IoError { kind, path }) => {
+                    let code: u64 = receipt_spawn_exit_code(kind)
+                    let msg: str = if code == 127u64 { "${cmd[0u64]}: not found\n" } else { "${cmd[0u64]}: ${path}: ${kind}\n" }
+                    let write_err: Option<std.sys.IoError> = .None
+                    try { std.sys.Fs.write_all(lfd, msg)? } catch { e => { write_err = .Some(e) } }
+                    let close_err: Option<std.sys.IoError> = .None
+                    try { std.sys.Fs.close(move lfd)? } catch { e => { close_err = .Some(e) } }
+                    let _ = std.sys.Stdio.write_out_or_broken_pipe(msg) catch { std.sys.IoError { .. } => false }
+                    match write_err {
+                        .Some(e) => .Err((ReceiptIoStage.Log, e)),
+                        .None => match close_err {
+                            .Some(e) => .Err((ReceiptIoStage.Log, e)),
+                            .None => .Ok(code),
+                        },
+                    }
+                },
+                .Ok(child) => match std.hot.try_box_new<std.sys.ReadPipeChild>(move child) {
+                    .Ok(handle) => provide { ChildReceiptPipe(handle) } { receipt_stream_logged(move lfd) },
+                    .Err(c) => {
+                        std.sys.ReadPipeChild.abort(move c)
+                        let close_err: Option<std.sys.IoError> = .None
+                        try { std.sys.Fs.close(move lfd)? } catch { e => { close_err = .Some(e) } }
+                        match close_err {
+                            .Some(e) => .Err((ReceiptIoStage.Log, e)),
+                            .None => .Err((ReceiptIoStage.Read, std.sys.io(std.sys.IoKind.Other { code: 12 }, cmd[0u64]))),
+                        }
+                    },
+                },
+            }
+        },
+    }
+    match sig_guard {
+        .Some(g) => std.sys.SigpipeGuard.restore(move g),
+        .None => (),
+    }
+    outcome
+}
+
+/// `bdev receipt MODE ...`.
+pub fn run_receipt(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let o: ReceiptOpts = match receipt_parse(args) {
+        .Go { opts } => opts,
+        .Help => {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(receipt_usage()) catch { std.sys.IoError { .. } => false }
+            return 0u8
+        },
+        .Usage { msg } => {
+            if msg.len == 0u64 { std.sys.Stdio.eprintln(kz_trim_nl(receipt_usage())) } else { std.sys.Stdio.eprintln("ci-receipt: ${msg}") }
+            return 2u8
+        },
+    }
+    if receipt_validate(mut o) is .Some(msg) { return rc_die(msg) }
+    let measure: bool = o.mode == "measure"
+    let id: ReceiptIdentity = match receipt_identity() {
+        .Ok(v) => v,
+        .Err(msg) => return receipt_fatal(measure, msg),
+    }
+    let made: bool = try { std.sys.Fs.make_dir_all(o.out)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return receipt_fatal(measure, "cannot create ${o.out}") }
+    if measure { return receipt_measure(o, id) }
+    receipt_finish(o, id)
+}
+
+/// `run` or `write` once the flags, identity and `--out` directory are settled: writes
+/// `OUT/JOB--STEP.json` and returns the exit code (`run`'s command status, `write`'s 0).
+pub fn receipt_finish(o: ReceiptOpts, id: ReceiptIdentity) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let receipt: str = "${o.out}/${o.job}--${o.step}.json"
+    let log: str = "${o.out}/${o.job}--${o.step}.log"
+    let (start_s, started_at): (i64, str) = receipt_now()
+    let exit_rc: u64 = 0u64
+    let status: str = ""
+    let passed: str = o.passed.clone()
+    let failed: str = o.failed.clone()
+    if o.mode == "run" {
+        if o.cmd.len() == 0u64 { return rc_die("run: no command after --") }
+        exit_rc = match receipt_exec_logged_staged(o.cmd.view_of(), log) {
+            .Ok(rc) => rc,
+            .Err((ReceiptIoStage.Read, std.sys.IoError { kind, .. })) => return rc_die("run: failed reading command output (${kind})"),
+            .Err((ReceiptIoStage.Log, std.sys.IoError { kind, .. })) => return rc_die("run: failed writing log ${log} (${kind})"),
+        }
+        status = if exit_rc == 0u64 { "pass" } else { "fail" }
+        let text: str = match kz_read(log) {
+            .Some(s) => s,
+            .None => return rc_die("run: failed reading log ${log}"),
+        }
+        let tally: (u64, u64) = receipt_tally(text)
+        passed = "${tally.0}"
+        failed = "${tally.1}"
+    } else if o.mode == "write" {
+        let s: str = o.status.clone()
+        if s.len == 0u64 { return rc_die("write: --status is required") }
+        status = if s == "success" || s == "pass" { "pass" } else { "fail" }
+    } else {
+        return rc_die("unknown mode ${o.mode}")
+    }
+    passed = receipt_int(passed)
+    failed = receipt_int(failed)
+    let (end_s, finished_at): (i64, str) = receipt_now()
+    let duration_s: str = if o.mode == "write" && o.duration.len > 0u64 { receipt_int(o.duration) } else { "${end_s - start_s}" }
+    let log_json: str = "null"
+    let log_sha_json: str = "null"
+    if o.mode == "run" && kz_is_file(log) {
+        log_json = "\"${o.job}--${o.step}.log\""
+        if receipt_file_sha256(log) is .Some(digest) { log_sha_json = "\"${digest}\"" }
+    }
+    let text: str = receipt_json(o, id, status, passed, failed, duration_s, started_at, finished_at, log_json, log_sha_json)
+    let wrote: bool = try { std.sys.Fs.write_atomic(receipt, text)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return rc_die("cannot write ${receipt}") }
+    let line: str = "ci-receipt: ${o.job}/${o.step} ${status} in ${duration_s}s (${passed} passed, ${failed} failed) -> ${receipt}\n"
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(line) catch { std.sys.IoError { .. } => false }
+    (exit_rc & 255u64).to_u8()
+}

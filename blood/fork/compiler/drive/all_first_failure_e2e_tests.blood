@@ -1,0 +1,496 @@
+/// End-to-end VM, native LLVM, and exported-unwind proofs that `all { ... }` raises the failure that
+/// came before its cancel. The programs are source text compiled by this checkout's driver, because the pinned
+/// seed that compiles this file may lower `all` differently.
+namespace blood.drive;
+
+priv fn af_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    let parent: str = if tmp != "" { tmp } else { "/tmp" }
+    std.os.temp_dir(parent, "all-first-failure-e2e")?
+}
+
+priv fn af_write(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)?
+}
+
+priv const ALL_FIRST_FAILURE_APP_SRC: str = """
+namespace all_e2e;
+
+struct NotFound { what: str }
+struct Broken { rows: Vec<str> }
+
+fn mk_long(prefix: str) -> str {
+    let s = prefix.clone()
+    for _ in 0u64..4u64 { s.push("-heap-payload") }
+    s
+}
+
+/// Fails with "Cancelled" as soon as its scope is cancelled.
+fn slow() -> u64 needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.seconds(10))?
+    1u64
+}
+
+fn missing(what: str) -> u64 fails { NotFound } { fail NotFound { what: mk_long(what) } }
+
+fn broken(what: str) -> u64 fails { Broken } { fail Broken { rows: [mk_long(what), mk_long(what)] } }
+
+fn either(rows: bool, what: str) -> u64 fails { NotFound, Broken } {
+    if rows { broken(what)? } else { missing(what)? }
+}
+
+/// Returns once another arm has cancelled the scope.
+fn overtaken() needs { std.tasks.Tasks } { let _ = slow() ?? 0u64 }
+
+// In every "all" below one arm fails first, with "m".
+
+/// The arm that fails on its own is raised wherever it stands, not the one it cancelled.
+fn beside_cancelled(n: u64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, NotFound, Broken } {
+    match n {
+        0u64 => { let _ = all { slow()?, missing("m")? }; () }
+        1u64 => { let _ = all { missing("m")?, slow()? }; () }
+        _ => { let _ = all { slow()?, broken("m")?, slow()? }; () }
+    }
+}
+
+/// A wait in a channel ends with "ChannelClosed" when its scope is cancelled.
+fn beside_receiver(first: bool, ch: std.sync.Channel<u64>) needs { std.tasks.Tasks } fails { std.sync.ChannelClosed, NotFound } {
+    if first {
+        let _ = all { missing("m")?, ch.recv()? }
+    } else {
+        let _ = all { ch.recv()?, missing("m")? }
+    }
+}
+
+fn receiver_failure(first: bool) -> str needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release<u64>(move ch)
+    try { beside_receiver(first, ch)?; "none" } catch {
+        std.sync.ChannelClosed {} => "closed"
+        NotFound { what } => what
+    }
+}
+
+/// Of two real failures the earlier one is raised, in either order and beside a cancelled arm.
+fn two_real(n: u64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, NotFound, Broken } {
+    match n {
+        0u64 => { let _ = all { { overtaken(); broken("late")? }, slow()?, missing("m")? }; () }
+        1u64 => { let _ = all { missing("m")?, slow()?, { overtaken(); broken("late")? } }; () }
+        _ => { let _ = all { { overtaken(); missing("late")? }, slow()?, broken("m")? }; () }
+    }
+}
+
+/// An arm that can fail two ways is raised with either error, and loses with either.
+fn two_types(rows: bool, wins: bool) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, NotFound, Broken } {
+    if wins {
+        let _ = all { slow()?, either(rows, "m")? }
+    } else {
+        let _ = all { { overtaken(); either(rows, "late")? }, missing("m")? }
+    }
+}
+
+/// An inner "all" raises its own first failure, which then competes in the outer one.
+fn nested(inner_fails: bool) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, NotFound, Broken } {
+    if inner_fails {
+        let _ = all { slow()?, all { slow()?, missing("m")? } }
+    } else {
+        let _ = all { all { slow()?, slow()? }, missing("m")? }
+    }
+}
+
+fn run_case(n: u64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled, NotFound, Broken } {
+    if n < 3u64 { beside_cancelled(n)? }
+    else if n < 6u64 { two_real(n - 3u64)? }
+    else if n < 10u64 { two_types(n % 2u64 == 1u64, n < 8u64)? }
+    else { nested(n == 10u64)? }
+}
+
+/// What "run_case" failed with.
+fn failure_of(n: u64) -> str needs { std.tasks.Tasks } {
+    try { run_case(n)?; "none" } catch {
+        std.tasks.Cancelled {} => "cancelled"
+        NotFound { what } => what
+        Broken { rows } => if rows.len() == 2 && rows[0] == rows[1] { rows[0].clone() } else { "bad rows" }
+    }
+}
+
+/// Two arms that watch the outer scope, which is cancelled while they wait: one fails at once with
+/// "Cancelled", the other 20 ms later for its own reason.
+fn outer_cancel(late_first: bool) -> str needs { std.tasks.Tasks } {
+    let seen = std.sync.WaitFlag.new()
+    defer seen.close()
+    scope {
+        let token = std.tasks.scope_token()
+        let canceller = fork {
+            let _ = std.tasks.CancelToken.wait_timeout(token, 5_000_000u64)
+            token.cancel()
+        }
+        let got = try {
+            if late_first {
+                let _ = all { { after(seen); broken("late")? }, { defer seen.notify_all(); slow()? } }
+            } else {
+                let _ = all { { defer seen.notify_all(); slow()? }, { after(seen); broken("late")? } }
+            }
+            "none"
+        } catch {
+            std.tasks.Cancelled {} => "cancelled"
+            Broken { .. } => "broken"
+        }
+        std.tasks.Task.join_ok(move canceller)
+        got
+    }
+}
+
+/// Returns 20 ms after "seen" is set, whether or not the scope was cancelled meanwhile.
+fn after(seen: std.sync.WaitFlag) {
+    let _ = seen.wait_timeout(5_000_000_000u64)
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(20_000_000u64)
+    never.close()
+}
+
+/// Cancels a scope as soon as one of its tasks looks, before any of them has failed.
+layer Hasty: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn is_cancelled(token: std.tasks.CancelToken) -> bool { token.cancel(); true }
+    ..
+}
+
+/// Under "Hasty" every arm fails after the cancel. One failure is raised all the same: the leftmost
+/// that is not "Cancelled", or that.
+fn hasty(n: u64) -> str needs { std.tasks.Tasks } {
+    provide { std.tasks.Tasks = Hasty } {
+        try {
+            match n {
+                0u64 => { let _ = all { slow()?, 2u64 }; () }
+                1u64 => { let _ = all { 2u64, slow()? }; () }
+                2u64 => { let _ = all { slow()?, { overtaken(); missing("m")? } }; () }
+                _ => { let _ = all { { overtaken(); missing("m")? }, slow()?, { overtaken(); missing("late")? } }; () }
+            }
+            "none"
+        } catch {
+            std.tasks.Cancelled {} => "cancelled"
+            NotFound { what } => what
+        }
+    }
+}
+
+/// Skips a cancel that is made already.
+layer Once: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn cancel(token: std.tasks.CancelToken) { if !token.is_cancelled() { token.cancel() } }
+    ..
+}
+
+/// The cancel of a failing arm gets through "Once" to a sibling that sleeps in a channel by then.
+fn through_once() -> str needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release<u64>(move ch)
+    provide { std.tasks.Tasks = Once } {
+        try {
+            let _ = all { ch.recv()?, { std.tasks.sleep(std.time.millis(20))?; missing("m")? } }
+            "none"
+        } catch {
+            std.sync.ChannelClosed {} => "closed"
+            std.tasks.Cancelled {} => "cancelled"
+            NotFound { what } => what
+        }
+    }
+}
+
+/// An "all" whose first two arms can fail, and do when "fails" is set.
+fn round(i: u64, fails: bool) -> (u64, u64, str) needs { std.tasks.Tasks } fails { NotFound, Broken } {
+    all {
+        { if fails { missing("m")? } else { i } },
+        { if fails { broken("m")? } else { i + 1u64 } },
+        mk_long("v"),
+    }
+}
+
+fn run_cases(threads: bool) -> u8 needs { std.tasks.Tasks } {
+    for n in 0u64..12u64 { if failure_of(n) != mk_long("m") { return 1u8 + n.to_u8() } }
+    for first in [false, true] { if receiver_failure(first) != mk_long("m") { return 15u8 } }
+    if through_once() != mk_long("m") { return 17u8 }
+    for late_first in [false, true] {
+        let got = outer_cancel(late_first)
+        // A thread can stand still for 20 ms between seeing the cancel and failing for it, so with
+        // threads this only shows that a failure is raised.
+        if got != "cancelled" && !(threads && got == "broken") { return 20u8 }
+    }
+    for n in 0u64..4u64 { if hasty(n) != (if n < 2u64 { "cancelled" } else { mk_long("m") }) { return 30u8 + n.to_u8() } }
+    for i in 0u64..50u64 {
+        let ok = try { round(i, false)? == (i, i + 1u64, mk_long("v")) } catch { NotFound { .. } => false, Broken { .. } => false }
+        if !ok { return 22u8 }
+        // Both arms fail together: either may be first, and it arrives whole.
+        let whole = try { let _ = round(i, true)?; false } catch {
+            NotFound { what } => what == mk_long("m")
+            Broken { rows } => rows == [mk_long("m"), mk_long("m")]
+        }
+        if !whole { return 23u8 }
+    }
+    0u8
+}
+
+test "all raises its first failure on the Tasks.Deterministic VM" {
+    let rc = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { run_cases(false) }
+    assert rc == 0u8
+}
+
+fn main() -> u8 {
+    // Native "Tasks.Deterministic" runs each arm where it is forked, one after the other.
+    if (provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { failure_of(1u64) }) != mk_long("m") { return 100u8 }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_cases(true) }
+}
+"""
+
+test "drive e2e: all raises its first failure on VM and native LLVM under RT scrub" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = af_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        af_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        af_write("$dir/package.blood", "Package {\n    name: \"all_e2e\"\n    src: \"src\"\n}\n")?
+        af_write("$dir/src/app.blood", ALL_FIRST_FAILURE_APP_SRC)?
+        let db = "$dir/db"
+        tgt_test_with_std(db, dir, "src/app.blood", .Vm, 1, mut std_lib, std_id)?
+        let llvm_bin = "$dir/app-llvm"
+        let build_rep = tgt_run_with_std(tgt_inv(db, Command.Build { entry: "all_e2e.main", out: llvm_bin.clone() }), dir, mut std_lib, std_id)?
+        if build_rep.code != 0u8 { std.os.eprint("build rep: ${build_rep.text}")? }
+        assert build_rep.code == 0u8
+        let run_cmd = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", llvm_bin.clone()] { std.sys.arg(mut run_cmd, arg) }
+        std.sys.timeout(mut run_cmd, 30_000_000_000u64)
+        let run_out = std.sys.Process.run_status(run_cmd)?
+        let rc = blood.drive_core.exit_code(run_out.status)
+        if rc != 0 {
+            std.os.eprint("native rc=$rc stdout: ${run_out.stdout}\nnative stderr: ${run_out.stderr}") ?? ()
+        }
+        assert rc == 0
+    }
+}
+
+priv const ALL_UNWIND_PROBE: str = """
+namespace std.tasks;
+
+priv struct AfText { msg: str }
+priv struct AfRows { rows: Vec<str> }
+
+priv fn af_check(ok: bool) requires ok {}
+
+/// 1024 bytes.
+priv fn af_text() -> str {
+    let s = ""
+    for _ in 0u64..32u64 { s.push("0123456789abcdef0123456789abcdef") }
+    s
+}
+
+/// Traps once every arm has been joined, while the caller still owns what the arms wrote.
+priv layer AfTrapExitTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) { blocking_scope_exit(frame); af_check(false) }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { det_task_done(scope_task_cancel_key(frame), blocking_fork_id(frame, job)) }
+    fn join(task_id: u64, cell: TaskCell) { std.rt.task_native_join(task_id, cell.addr) }
+    fn join_raw(move task: Task<(), NoError>) { native_join_raw(move task, .Blocking) }
+    fn cancel(token: CancelToken) { native_cancel(token) }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { 4u64 }
+    fn carrier_limit() -> u64 { 64u64 }
+}
+
+/// When "fails" is set the second arm fails first, with text, and the first arm fails after the
+/// cancel, with rows.
+priv fn af_run(fails: bool) -> u64 needs { Tasks } {
+    let ready = std.sync.WaitFlag.new()
+    defer ready.close()
+    try {
+        let (a, b) = all {
+            {
+                if fails {
+                    let rows: Vec<str> = [af_text(), af_text()]
+                    ready.notify_all()
+                    sleep(std.time.seconds(5)) ?? ()
+                    fail AfRows { rows }
+                }
+                af_text()
+            },
+            {
+                if fails {
+                    let _ = ready.wait_timeout(5_000_000_000u64)
+                    fail AfText { msg: af_text() }
+                }
+                af_text()
+            },
+        }
+        a.len() + b.len()
+    } catch {
+        AfText { msg } => msg.len() + 1u64
+        AfRows { rows } => rows[0].len() + 2u64
+    }
+}
+
+/// Only the first arm can fail.
+priv fn af_run_lone(fails: bool) -> u64 needs { Tasks } {
+    try {
+        let (a, b) = all { { if fails { fail AfText { msg: af_text() } }; af_text() }, af_text() }
+        a.len() + b.len()
+    } catch { AfText { msg } => msg.len() + 1u64 }
+}
+
+/// Gives out tokens with no cancel word.
+priv layer AfWordlessTasks: Tasks needs { Tasks } {
+    fn token(frame: ScopeFrame) -> CancelToken { make_cancel_token(0u64, 0u64) }
+    ..
+}
+
+priv fn af_rows() -> u64 fails { AfRows } { fail AfRows { rows: [af_text()] } }
+priv fn af_msg() -> u64 fails { AfText } { fail AfText { msg: af_text() } }
+
+/// Without a cancel word every failure counts as its arm's own, and the leftmost that is not
+/// "Cancelled" is raised.
+priv fn af_run_wordless(cancelled: bool) -> u64 needs { Tasks } {
+    provide { Tasks = AfWordlessTasks } {
+        try {
+            let (a, b) = all { { if cancelled { fail Cancelled {} }; af_rows()? }, af_msg()? }
+            a + b
+        } catch {
+            Cancelled {} => 3u64
+            AfText { msg } => msg.len() + 1u64
+            AfRows { rows } => rows[0].len() + 2u64
+        }
+    }
+}
+
+/// One arm traps and the other fails, the second of them once the first has cancelled it. The trap
+/// ends the call, whichever came first.
+priv fn af_run_trap(fails: bool, trap_first: bool) -> u64 needs { Tasks } {
+    try {
+        let (a, b) = all {
+            {
+                if trap_first { sleep(std.time.seconds(5)) ?? () }
+                if fails { fail AfText { msg: af_text() } }
+                1u64
+            },
+            {
+                if !trap_first { sleep(std.time.seconds(5)) ?? () }
+                af_check(!fails)
+                2u64
+            },
+        }
+        a + b
+    } catch { AfText { msg } => msg.len() }
+}
+
+@export("af_ok") fn af_ok() -> u64 { provide { Tasks = PoolTasks } { af_run(false) } }
+@export("af_fail") fn af_fail() -> u64 { provide { Tasks = PoolTasks } { af_run(true) } }
+@export("af_lone_ok") fn af_lone_ok() -> u64 { provide { Tasks = PoolTasks } { af_run_lone(false) } }
+@export("af_lone_fail") fn af_lone_fail() -> u64 { provide { Tasks = PoolTasks } { af_run_lone(true) } }
+@export("af_wordless") fn af_wordless() -> u64 { provide { Tasks = PoolTasks } { af_run_wordless(false) } }
+@export("af_wordless_cancelled") fn af_wordless_cancelled() -> u64 { provide { Tasks = PoolTasks } { af_run_wordless(true) } }
+@export("af_trap_ok") fn af_trap_ok() -> u64 { provide { Tasks = AfTrapExitTasks } { af_run(false) } }
+@export("af_trap_fail") fn af_trap_fail() -> u64 { provide { Tasks = AfTrapExitTasks } { af_run(true) } }
+@export("af_trap_late") fn af_trap_late() -> u64 { provide { Tasks = PoolTasks } { af_run_trap(true, false) } }
+@export("af_trap_first") fn af_trap_first() -> u64 { provide { Tasks = PoolTasks } { af_run_trap(true, true) } }
+"""
+
+/// Calls each export many times and counts live heap blocks, so a block kept or freed twice by one
+/// call shows.
+priv const ALL_UNWIND_HOST: str = """
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void *__libc_memalign(size_t, size_t);
+extern void __libc_free(void *);
+static atomic_long g_live;
+static void *took(void *p) { if (p) g_live++; return p; }
+void *malloc(size_t n) { return took(__libc_malloc(n)); }
+void *calloc(size_t a, size_t b) { return took(__libc_calloc(a, b)); }
+void *memalign(size_t a, size_t n) { return took(__libc_memalign(a, n)); }
+void *aligned_alloc(size_t a, size_t n) { return memalign(a, n); }
+int posix_memalign(void **out, size_t a, size_t n) { *out = memalign(a, n); return *out ? 0 : 12; }
+void *realloc(void *p, size_t n) { void *q = __libc_realloc(p, n); if (p && (q || !n)) g_live--; return took(q); }
+void free(void *p) { if (p) g_live--; __libc_free(p); }
+/* One block kept or freed twice per call moves the live count by CALLS; warm-up moves it by a few. */
+enum { CALLS = 64 };
+static int run(void *h, const char *name, uint64_t want, int traps) {
+  uint64_t (*f)(void) = (uint64_t (*)(void))dlsym(h, name);
+  int32_t (*code)(void) = (int32_t (*)(void))dlsym(h, "blood_last_trap_code");
+  const char *(*msg)(void) = (const char *(*)(void))dlsym(h, "blood_last_trap_msg");
+  if (!f || !code || !msg) { fprintf(stderr, "missing %s or the trap report\\n", name); return 1; }
+  for (int i = 0; i < 4; i++) f();
+  long before = g_live;
+  for (int i = 0; i < CALLS; i++) {
+    uint64_t got = f();
+    const char *said = msg() ? msg() : "";
+    int as_asked = traps ? code() != 0 && strstr(said, "requires_violation") != 0 : code() == 0;
+    if (got != want || !as_asked) {
+      fprintf(stderr, "%s: got %llu, trap %d %s\\n", name, (unsigned long long)got, code(), said);
+      return 1;
+    }
+  }
+  long drift = g_live - before;
+  fprintf(stderr, "%s: live blocks %+ld over %d calls\\n", name, drift, CALLS);
+  return drift >= CALLS || drift <= -CALLS;
+}
+int main(int argc, char **argv) {
+  alarm(25);
+  void *h = argc < 2 ? 0 : dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 2; }
+  int bad = 0;
+  bad += run(h, "af_ok", 2048, 0);
+  bad += run(h, "af_fail", 1025, 0);
+  bad += run(h, "af_lone_ok", 2048, 0);
+  bad += run(h, "af_lone_fail", 1025, 0);
+  bad += run(h, "af_wordless", 1026, 0);
+  bad += run(h, "af_wordless_cancelled", 1025, 0);
+  bad += run(h, "af_trap_ok", 0, 1);
+  bad += run(h, "af_trap_fail", 0, 1);
+  bad += run(h, "af_trap_late", 0, 1);
+  bad += run(h, "af_trap_first", 0, 1);
+  bad += run(h, "af_ok", 2048, 0);
+  return bad;
+}
+"""
+
+test "cdylib: all drops what it does not raise once, returning or unwinding" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() { return }
+        let dir = af_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        af_write("$dir/std/tasks_all_unwind_probe.blood", ALL_UNWIND_PROBE)?
+        af_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        af_write("$dir/package.blood", "Package {\n    name: \"af_unwind\"\n    src: \"src\"\n}\n")?
+        af_write("$dir/src/lib.blood", "namespace af_unwind;\nfn unused() -> u64 { 0u64 }\n")?
+        let lib_path = "$dir/libaf_unwind.so"
+        let inv = parse_args(["build", "--dev", "--cdylib", "std.tasks", "-o", lib_path.clone()], "$dir/db", blood.diag.RenderFormat.Compact)?
+        let rep = tgt_run(inv, dir)?
+        if rep.code != 0u8 { std.os.eprint("cdylib rep: ${rep.text}")? }
+        assert rep.code == 0u8
+        af_write("$dir/host.c", ALL_UNWIND_HOST)?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "-pthread", "-rdynamic", "$dir/host.c", "-o", "$dir/host", "-ldl"] { std.sys.arg(mut cc, arg) }
+        let cc_out = std.sys.Process.run_status(cc)?
+        if blood.drive_core.exit_code(cc_out.status) != 0 { std.os.eprint("cc stderr: ${cc_out.stderr}") ?? () }
+        assert blood.drive_core.exit_code(cc_out.status) == 0
+        let run = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1", "$dir/host", lib_path] { std.sys.arg(mut run, arg) }
+        std.sys.timeout(mut run, 30_000_000_000u64)
+        let out = std.sys.Process.run_status(run)?
+        if blood.drive_core.exit_code(out.status) != 0 {
+            std.os.eprint("all unwind host rc=${blood.drive_core.exit_code(out.status)} stderr=${out.stderr}") ?? ()
+        }
+        assert blood.drive_core.exit_code(out.status) == 0
+    }
+}

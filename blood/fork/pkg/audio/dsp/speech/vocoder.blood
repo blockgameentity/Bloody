@@ -1,0 +1,422 @@
+/// Pitch tracking and pitch shifting building blocks from the blood-gpu vocoder: a zero-allocation
+/// YIN fundamental estimator (`YinDetector`), time-domain PSOLA (`psola_marks`, `psola_shift`) and
+/// an STFT phase vocoder (`phase_vocoder_stretch`, `phase_vocoder_pitch_shift`) on the shared FFT in
+/// `core/fft.blood`. Every function takes mono `[f32]` at any sample rate.
+namespace audio
+
+/// Phase-vocoder frame (2048 points: 42.7 ms at 48 kHz) and synthesis hop (75% overlap).
+pub const PV_FFT_N: u64 = 2048
+pub const PV_HOP: u64 = 512
+/// YIN refuses a window whose best normalized difference stays above this (noise, not a pitch).
+priv const YIN_MAX_APERIODICITY: f32 = 0.35
+
+/// One YIN reading: the fundamental in Hz and its clarity `1 - d'(tau)` in `[0, 1]` (1 = exactly periodic).
+@derive(Copy, Show)
+pub struct PitchReading {
+    hz: f32
+    clarity: f32
+}
+
+/// YIN fundamental estimator (de Cheveigné & Kawahara 2002): squared-difference function,
+/// cumulative-mean normalization, absolute threshold and parabolic lag interpolation. `new`
+/// allocates the lag table once; `detect` allocates nothing.
+pub struct YinDetector {
+    sample_rate: u32
+    window: u64
+    tau_min: u64
+    tau_max: u64
+    threshold: f32 = 0.15
+    cmndf: Vec<f32>
+}
+
+/// A detector for fundamentals in `[min_hz, max_hz]` integrating `window` samples (at least one
+/// longest period). `sample_rate == 0` means 48 kHz.
+pub fn YinDetector.new(sample_rate: u32, min_hz: f32, max_hz: f32, window: u64) -> YinDetector {
+    let sr = if sample_rate == 0u32 { SR } else { sample_rate }
+    let srf = sr.to_f32()
+    let lo_cap = if srf * 0.125 > 20.0 { srf * 0.125 } else { 20.0 }
+    let lo = clamp_f32(min_hz, 20.0, lo_cap)
+    let hi_cap = if srf * 0.25 > lo * 1.5 { srf * 0.25 } else { lo * 1.5 }
+    let hi = clamp_f32(max_hz, lo * 1.5, hi_cap)
+    let tau_min = std.num.max(2u64, (srf / hi).to_u64())
+    let tau_max = std.num.max(tau_min + 1, (srf / lo).to_u64() + 1)
+    let win = std.num.max(window, tau_max)
+    YinDetector { sample_rate: sr, window: win, tau_min, tau_max, cmndf: Vec.filled(tau_max + 1, 1.0) }
+}
+
+/// Samples `detect` reads from the start of its slice.
+pub fn YinDetector.span(d: YinDetector) -> u64 {
+    d.window + d.tau_max
+}
+
+/// Estimates the fundamental of `x[0, span)`. `.None` when `x` is shorter than [[YinDetector.span]],
+/// silent, aperiodic, or not finite.
+pub fn YinDetector.detect(mut d: YinDetector, x: [f32]) -> Option<PitchReading> {
+    let w = d.window
+    if d.tau_min >= d.tau_max || d.cmndf.len() <= d.tau_max { return .None }
+    if x.len() < d.span() { return .None }
+    let energy: f64 = 0.0
+    for j in 0..w { energy += x[j].to_f64() * x[j].to_f64() }
+    if !std.f64.is_finite(energy) || !(energy >= w.to_f64() * 1.0e-8) { return .None }
+
+    d.cmndf[0] = 1.0
+    let running: f64 = 0.0
+    for tau in 1..(d.tau_max + 1) {
+        let sum: f64 = 0.0
+        for j in 0..w {
+            let diff = x[j].to_f64() - x[j + tau].to_f64()
+            sum += diff * diff
+        }
+        running += sum
+        if !std.f64.is_finite(running) { return .None }
+        d.cmndf[tau] = if running > 1.0e-12 { (sum * tau.to_f64() / running).to_f32() } else { 1.0 }
+    }
+
+    // The first dip under the threshold, followed down to its local minimum, else the global minimum.
+    let best = for tau in d.tau_min..d.tau_max {
+        if d.cmndf[tau] < d.threshold {
+            let t = tau
+            while t + 1 < d.tau_max && d.cmndf[t + 1] < d.cmndf[t] { t += 1 }
+            break t
+        }
+    } else {
+        let arg = d.tau_min
+        for tau in d.tau_min..d.tau_max {
+            if d.cmndf[tau] < d.cmndf[arg] { arg = tau }
+        }
+        arg
+    }
+    let best_val = d.cmndf[best]
+    if !(best_val <= YIN_MAX_APERIODICITY) { return .None }
+
+    let refined = best.to_f32()
+    if best > 1 && best < d.tau_max {
+        let y0 = d.cmndf[best - 1]
+        let y2 = d.cmndf[best + 1]
+        let denom = 2.0 * (2.0 * best_val - y0 - y2)
+        if denom < -1.0e-6 { refined += clamp_f32((y2 - y0) / denom, -0.5, 0.5) }
+    }
+    .Some(PitchReading { hz: d.sample_rate.to_f32() / refined, clarity: clamp_f32(1.0 - best_val, 0.0, 1.0) })
+}
+
+/// Hermite-interpolated read of `x` at fractional `pos`, reading zero outside `x`.
+priv fn vocoder_sample_at(x: [f32], pos: f64) -> f32 {
+    let base = std.f64.floor(pos)
+    let i = base.to_i64()
+    let n = x.len().to_i64()
+    if i < -2 || i > n { return 0.0 }
+    let taps: [f32; 4] = [0.0; 4]
+    for k in 0..4 {
+        let j = i - 1 + k.to_i64()
+        if j >= 0 && j < n { taps[k] = x[j.to_u64()] }
+    }
+    hermite4(taps[0], taps[1], taps[2], taps[3], (pos - base).to_f32())
+}
+
+/// Index of the largest sample in `x[from, to)` (`from < to <= x.len()`).
+priv fn psola_peak(x: [f32], from: u64, to: u64) -> u64 {
+    let arg = from
+    for i in from..to {
+        if x[i] > x[arg] { arg = i }
+    }
+    arg
+}
+
+/// Pitch marks one `period` (samples) apart for [[psola_shift]]: the first on the largest sample of
+/// `x[0, period)`, each next one on the largest sample within a quarter period of where the last
+/// one predicts. Empty for an empty `x` or a period under two samples.
+pub fn psola_marks(x: [f32], period: f32) -> Vec<u64> {
+    let marks: Vec<u64> = []
+    let n = x.len()
+    if n == 0 || !(period >= 2.0) || !std.f32.is_finite(period) { return marks }
+    let p = period.to_f64()
+    let first_end = std.num.min(n, std.f64.ceil(p).to_u64())
+    let last = psola_peak(x, 0, first_end)
+    marks.push(last)
+    let slack = p * 0.25
+    let pred = last.to_f64() + p
+    while pred < n.to_f64() {
+        let lo = std.f64.max(0.0, std.f64.ceil(pred - slack)).to_u64()
+        let hi = std.num.min(n, std.f64.floor(pred + slack).to_u64() + 1)
+        if lo >= hi { break }
+        last = psola_peak(x, lo, hi)
+        marks.push(last)
+        pred = last.to_f64() + p
+    }
+    marks
+}
+
+/// TD-PSOLA: shifts the pitch of `x` by `ratio` (clamped to `[0.5, 2.0]`; 1.5 = up a fifth) at
+/// constant duration and formants. Each synthesis mark, `period / ratio` after the last, overlap-adds
+/// the two-period Hann grain around the nearest analysis mark (from [[psola_marks]]) at its own
+/// playback speed. Shifting up, grains overlap and are scaled by `1 / ratio` so the windows sum to
+/// unity; shifting down, they no longer overlap at the marks and keep unit gain, so the peak never
+/// grows. Every new harmonic lands on the input's spectral envelope, so a shift up thins a bass-heavy
+/// voice. Without marks or a finite period of at least two samples, `x` comes back unshifted.
+pub fn psola_shift(x: [f32], marks: [u64], period: f32, ratio: f32) -> Vec<f32> {
+    if marks.len() == 0 || !(period >= 2.0) || !std.f32.is_finite(period) { return x.to_vec() }
+    let n = x.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let r = clamp_f32(ratio, 0.5, 2.0)
+    let p = period.to_f64()
+    let step = p / r.to_f64()
+    let gain = if r > 1.0 { 1.0 / r } else { 1.0 }
+    let inv_2p = 0.5 / p
+    let t = marks[0].to_f64()
+    let k: u64 = 0
+    while t < n.to_f64() {
+        while k + 1 < marks.len() && (marks[k + 1].to_f64() - t).abs() <= (marks[k].to_f64() - t).abs() {
+            k += 1
+        }
+        let src = marks[k].to_f64()
+        let lo = std.f64.max(0.0, std.f64.floor(t - p) + 1.0).to_u64()
+        let hi = std.num.min(n, std.f64.ceil(t + p).to_u64())
+        for dst in lo..hi {
+            let off = dst.to_f64() - t
+            // Hann over [-p, p]: `0.5 + 0.5 cos(pi off / p)`.
+            let w = 0.5 + 0.5 * fast_sin01(wrap01((off * inv_2p).to_f32() + 0.25))
+            out[dst] = out[dst] + gain * w * vocoder_sample_at(x, src + off)
+        }
+        t += step
+    }
+    out
+}
+
+/// Wraps a phase into `[-pi, pi]`.
+@inline
+priv fn vocoder_wrap_pi(ph: f32) -> f32 {
+    let t = ph / TAU_F32
+    let r = if t > -8388608.0 && t < 8388608.0 {
+        if ph == 0.0 { return 0.0 }
+        let ti = t.to_i32().to_f32()
+        let frac = t - ti
+        if frac >= 0.5 { ti + 1.0 } else if frac <= -0.5 { ti - 1.0 } else { ti }
+    } else {
+        std.f32.round(t)
+    }
+    ph - TAU_F32 * r
+}
+
+/// Locks non-peak bins `[from, to)` to `owner`'s synthesis phase offset. Expects `ph[j]` in
+/// `[-pi, pi]` (from `atan2`) so `delta + ph[j]` lies in `[-2*pi, 2*pi]`; falls back to
+/// [[vocoder_wrap_pi]] outside that range or on non-finite values.
+@inline
+priv fn vocoder_lock_run(owner: u64, from: u64, to: u64, ph: [f32], mut syn_ph: Vec<f32>) {
+    let delta = vocoder_wrap_pi(syn_ph[owner] - ph[owner])
+    for j in from..to {
+        let s = delta + ph[j]
+        if s >= -TAU_F32 && s <= TAU_F32 {
+            let s1 = if s > PI_F32 { s - TAU_F32 } else { s }
+            syn_ph[j] = if s1 < -PI_F32 { s1 + TAU_F32 } else { s1 }
+        } else {
+            syn_ph[j] = vocoder_wrap_pi(syn_ph[owner] + ph[j] - ph[owner])
+        }
+    }
+}
+
+/// Identity phase locking (Laroche & Dolson 1999): each spectral peak advances its synthesis
+/// phase at its measured instantaneous frequency (`omega_k + dev_k / da` per input sample, `hop`
+/// output samples), and every other bin keeps its analysis phase offset from the nearest peak, so a
+/// partial's main lobe stays one coherent windowed sinusoid.
+priv fn vocoder_lock_phases(mag: [f32], ph: [f32], dev: [f32], active_bins: u64, da: f32, hop: f32, mut syn_ph: Vec<f32>) {
+    let bins = std.num.min(mag.len(), active_bins)
+    let n = ((mag.len() - 1) * 2).to_f32()
+    // Pass 1: advance the peaks in place (a peak's new phase reads only its own previous one).
+    for k in 0..bins {
+        if vocoder_is_peak(mag, k) {
+            let omega = TAU_F32 * k.to_f32() / n
+            let inst = if da > 0.0 { omega + dev[k] / da } else { omega }
+            syn_ph[k] = vocoder_wrap_pi(syn_ph[k] + inst * hop)
+        }
+    }
+    // Pass 2: lock every other bin to the nearest peak, splitting halfway between peaks.
+    let prev_peak: Option<u64> = .None
+    let k: u64 = 0
+    while k < bins {
+        if vocoder_is_peak(mag, k) {
+            prev_peak = .Some(k)
+            k += 1
+            continue
+        }
+        let next_peak: Option<u64> = for j in (k + 1)..bins {
+            if vocoder_is_peak(mag, j) { break .Some(j) }
+        } else {
+            .None
+        }
+        let run_end = next_peak ?? bins
+        let split = match (prev_peak, next_peak) {
+            (.Some(p), .Some(q)) => p + (q - p) / 2 + 1
+            (.Some(_), .None) => run_end
+            (.None, .Some(_)) => k
+            (.None, .None) => k
+        }
+        let mid = if split < k { k } else if split > run_end { run_end } else { split }
+        if prev_peak is .Some(p) { vocoder_lock_run(p, k, mid, ph, mut syn_ph) }
+        if next_peak is .Some(q) {
+            vocoder_lock_run(q, mid, run_end, ph, mut syn_ph)
+        } else if prev_peak is .None {
+            for j in k..run_end { syn_ph[j] = ph[j] }
+        }
+        k = run_end
+    }
+}
+
+/// A local magnitude maximum above the noise floor.
+priv fn vocoder_is_peak(mag: [f32], k: u64) -> bool {
+    let m = mag[k]
+    if !(m > 1.0e-9) { return false }
+    let left = if k > 0 { mag[k - 1] } else { 0.0 }
+    let right = if k + 1 < mag.len() { mag[k + 1] } else { 0.0 }
+    m > left && m >= right
+}
+
+/// Converts one `(magnitude, phase)` bin to `(re, im)` using [[fast_sin01]] (`< 3e-7` error) on
+/// `[-pi, pi]` and `std.f32.cos`/`sin` outside that range or on non-finite phases.
+@inline
+priv fn vocoder_synth_bin(mg: f32, sp: f32, inv_tau: f32) -> (f32, f32) {
+    if sp >= -PI_F32 && sp <= PI_F32 {
+        let u = sp * inv_tau
+        (mg * fast_sin01(u + 0.25), mg * fast_sin01(u))
+    } else {
+        (mg * std.f32.cos(sp), mg * std.f32.sin(sp))
+    }
+}
+
+/// Hardware `sqrt(r*r + i*i)` for well-scaled finite inputs, falling back to `std.f32.hypot` near
+/// overflow, underflow, or non-finite values so `NaN`/`Inf`/subnormal semantics stay exact.
+priv fn vocoder_hypot_f32(r: f32, i: f32) -> f32 {
+    let ar = r.abs()
+    let ai = i.abs()
+    if ar < 1.0e18 && ai < 1.0e18 && (ar > 1.0e-18 || ai > 1.0e-18 || (ar == 0.0 && ai == 0.0)) {
+        std.f32.sqrt(r * r + i * i)
+    } else {
+        std.f32.hypot(r, i)
+    }
+}
+
+/// STFT phase vocoder at a fixed `PV_HOP` synthesis hop: analysis frames advance `PV_HOP / stretch`
+/// (rounded per frame, so the average is exact), phases advance under identity phase locking, and
+/// bins above `keep_bins` are dropped. Windowed overlap-add divides by the summed squared window.
+priv fn vocoder_stretch_bins(x: [f32], stretch: f64, keep_bins: u64) -> Vec<f32> {
+    let n_in = x.len()
+    let out_len = (n_in.to_f64() * stretch + 0.5).to_u64()
+    let out: Vec<f32> = Vec.filled(out_len, 0.0)
+    if n_in == 0 { return out }
+    let n = PV_FFT_N
+    let half = n / 2
+    let active_bins = if keep_bins < half { keep_bins + 1 } else { half + 1 }
+    let win = hann_window(n)
+    let win2: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { win2.push(win[i] * win[i]) }
+    let plan = fft_plan_new(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0)
+    let im: Vec<f32> = Vec.filled(n, 0.0)
+    let prev_ph: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let syn_ph: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let mag: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let dev: Vec<f32> = Vec.filled(half + 1, 0.0)
+    let acc: Vec<f32> = Vec.filled(out_len + half + n, 0.0)
+    let wacc: Vec<f32> = Vec.filled(out_len + half + n, 0.0)
+    let hop_f = PV_HOP.to_f32()
+    let inv_n = 1.0 / n.to_f32()
+    let inv_tau = 1.0 / TAU_F32
+    let prev_a: i64 = 0
+    let m: u64 = 0
+    while m * PV_HOP < out_len + half {
+        // Frame m is centred on input sample `a` and on output sample `m * PV_HOP`.
+        let a = (m.to_f64() * PV_HOP.to_f64() / stretch + 0.5).to_i64()
+        for i in 0..n {
+            let src = a + i.to_i64() - half.to_i64()
+            let v = if src >= 0 && src < n_in.to_i64() { x[src.to_u64()] } else { 0.0 }
+            re[i] = v * win[i]
+            im[i] = 0.0
+        }
+        fft_plan_forward(plan, mut re, mut im)
+        let da = (a - prev_a).to_f32()
+        let omega_step = TAU_F32 * inv_n * da
+        for k in 0..active_bins {
+            let rk = re[k]
+            let ik = im[k]
+            mag[k] = vocoder_hypot_f32(rk, ik)
+            let ph = std.f32.atan2(ik, rk)
+            if m > 0 { dev[k] = vocoder_wrap_pi(ph - prev_ph[k] - omega_step * k.to_f32()) }
+            prev_ph[k] = ph
+        }
+        if m == 0 {
+            for k in 0..active_bins { syn_ph[k] = prev_ph[k] }
+        } else {
+            vocoder_lock_phases(mag.view_of(), prev_ph.view_of(), dev.view_of(), active_bins, da, hop_f, mut syn_ph)
+        }
+        let inv_tau4 = std.simd.f32x4.splat(inv_tau)
+        let qtr4 = std.simd.f32x4.splat(0.25)
+        let k_syn: u64 = 0
+        while k_syn + 4 <= active_bins {
+            let sp0 = syn_ph[k_syn]; let sp1 = syn_ph[k_syn + 1]; let sp2 = syn_ph[k_syn + 2]; let sp3 = syn_ph[k_syn + 3]
+            if sp0 >= -PI_F32 && sp0 <= PI_F32 && sp1 >= -PI_F32 && sp1 <= PI_F32 && sp2 >= -PI_F32 && sp2 <= PI_F32 && sp3 >= -PI_F32 && sp3 <= PI_F32 {
+                let sp4 = std.simd.f32x4.from_array([sp0, sp1, sp2, sp3])
+                let mg4 = std.simd.f32x4.from_array([mag[k_syn], mag[k_syn + 1], mag[k_syn + 2], mag[k_syn + 3]])
+                let u4 = sp4 * inv_tau4
+                let c4 = (mg4 * fast_sin01_x4(u4 + qtr4)).to_array()
+                let s4 = (mg4 * fast_sin01_x4(u4)).to_array()
+                re[k_syn] = c4[0]; im[k_syn] = s4[0]
+                re[k_syn + 1] = c4[1]; im[k_syn + 1] = s4[1]
+                re[k_syn + 2] = c4[2]; im[k_syn + 2] = s4[2]
+                re[k_syn + 3] = c4[3]; im[k_syn + 3] = s4[3]
+            } else {
+                for j in k_syn..(k_syn + 4) {
+                    let (rj, ij) = vocoder_synth_bin(mag[j], syn_ph[j], inv_tau)
+                    re[j] = rj; im[j] = ij
+                }
+            }
+            k_syn += 4
+        }
+        for k in k_syn..active_bins {
+            let (rk, ik) = vocoder_synth_bin(mag[k], syn_ph[k], inv_tau)
+            re[k] = rk; im[k] = ik
+        }
+        for k in active_bins..(half + 1) {
+            re[k] = 0.0
+            im[k] = 0.0
+        }
+        for k in 1..half {
+            re[n - k] = re[k]
+            im[n - k] = -im[k]
+        }
+        fft_plan_inverse(plan, mut re, mut im)
+        let base = m * PV_HOP
+        for i in 0..n {
+            let j = base + i
+            acc[j] = acc[j] + re[i] * win[i]
+            wacc[j] = wacc[j] + win2[i]
+        }
+        prev_a = a
+        m += 1
+    }
+    for t in 0..out_len {
+        let wsum = wacc[t + half]
+        out[t] = if wsum > 1.0e-3 { acc[t + half] / wsum } else { 0.0 }
+    }
+    out
+}
+
+/// Time-stretches `x` by `stretch` (clamped to `[0.25, 4.0]`; 2.0 = twice as long) at constant
+/// pitch. The result holds `round(x.len() * stretch)` samples.
+pub fn phase_vocoder_stretch(x: [f32], stretch: f32) -> Vec<f32> {
+    vocoder_stretch_bins(x, clamp_f32(stretch, 0.25, 4.0).to_f64(), PV_FFT_N / 2)
+}
+
+/// Shifts the pitch of `x` by `semitones` (clamped to `[-24, 24]`) at constant duration: a phase
+/// vocoder stretch by the pitch ratio, read back at that ratio with Hermite interpolation. Shifting
+/// up first drops the bins that would fold past Nyquist.
+pub fn phase_vocoder_pitch_shift(x: [f32], semitones: f32) -> Vec<f32> {
+    let ratio = std.f64.exp2(clamp_f32(semitones, -24.0, 24.0).to_f64() / 12.0)
+    let half = PV_FFT_N / 2
+    let keep = if ratio > 1.0 { (half.to_f64() / ratio).to_u64() } else { half }
+    let stretched = vocoder_stretch_bins(x, ratio, keep)
+    let sv = stretched.view_of()
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for i in 0..x.len() {
+        out[i] = vocoder_sample_at(sv, i.to_f64() * ratio)
+    }
+    out
+}

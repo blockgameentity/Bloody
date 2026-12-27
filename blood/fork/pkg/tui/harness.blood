@@ -1,0 +1,563 @@
+/// Headless test harness for `pkg/tui`: `TestApp<Msg>` drives a retained `Runtime<Msg>` without a
+/// terminal, captures the painted screen and ANSI bytes, and offers layout linting and golden diffs.
+namespace tui
+
+/// Headless TUI test driver wrapping a retained `Runtime<Msg>` and a virtual nanosecond clock.
+pub struct TestApp<Msg> {
+    pub rt: Runtime<Msg>,
+    pub now_ns: u64,
+}
+
+/// Creates a truecolor, octant-capable Ghostty-like test runtime of `cols x rows`.
+pub fn TestApp.new<Msg>(cols: u16, rows: u16) -> TestApp<Msg> {
+    let theme = ui.tokens.Theme.Dark
+    let caps = terminal.caps_for_env(
+        "xterm-256color",
+        "truecolor",
+        .None,
+        .Some("ghostty"),
+        false,
+    )
+    let rt = Runtime.new<Msg>(cols, rows, theme, caps, RunConfig {})
+    TestApp<Msg> { rt, now_ns: 0u64 }
+}
+
+/// Creates a monochrome, ASCII-only `dumb`-terminal test runtime of `cols x rows`.
+pub fn TestApp.new_mono<Msg>(cols: u16, rows: u16) -> TestApp<Msg> {
+    let theme = ui.tokens.Theme.Dark
+    let caps = terminal.caps_for_env(
+        "dumb",
+        "",
+        .None,
+        .None,
+        true,
+    )
+    let rt = Runtime.new<Msg>(cols, rows, theme, caps, RunConfig {})
+    TestApp<Msg> { rt, now_ns: 0u64 }
+}
+
+/// Resizes the headless runtime viewport and invalidates the encoder for a full redraw.
+pub fn TestApp.resize<Msg>(mut a: TestApp<Msg>, cols: u16, rows: u16) {
+    a.rt.resize(cols, rows)
+}
+
+/// Advances the harness clock by `dt_ns` nanoseconds.
+pub fn TestApp.tick<Msg>(mut a: TestApp<Msg>, dt_ns: u64) {
+    a.now_ns = a.now_ns.wrapping_add(dt_ns)
+}
+
+/// Routes a key press event for `code` and `mods` into the runtime.
+pub fn TestApp.press<Msg>(mut a: TestApp<Msg>, code: u32, mods: u8) -> Option<u32> {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    a.rt.route_event(ev)
+}
+
+/// Routes a left mouse press at cell `(col, row)` into the runtime.
+pub fn TestApp.click<Msg>(mut a: TestApp<Msg>, col: u16, row: u16) -> Option<u32> {
+    let ev = terminal.Event.Mouse {
+        kind: terminal.MOUSE_PRESS,
+        button: 0,
+        col: col.to_u32(),
+        row: row.to_u32(),
+        mods: 0,
+    }
+    a.rt.route_event(ev)
+}
+
+/// Feeds raw terminal bytes through the runtime input decoder and returns decoded events.
+pub fn TestApp.feed_bytes<Msg>(mut a: TestApp<Msg>, bytes: [u8]) -> Vec<terminal.Event> {
+    let events = Vec.with_capacity<terminal.Event>(16u64)
+    a.rt.step_bytes(bytes, a.now_ns, mut events)
+    events
+}
+
+/// One captured screen row, trailing ASCII spaces trimmed.
+pub fn TestApp.row<Msg>(a: TestApp<Msg>, row: u64) -> str {
+    a.rt.capture_row(row)
+}
+
+/// Every captured screen row joined by newlines.
+pub fn TestApp.text<Msg>(a: TestApp<Msg>) -> str {
+    a.rt.capture_text()
+}
+
+/// Whether the captured screen text contains `needle`.
+pub fn TestApp.contains<Msg>(a: TestApp<Msg>, needle: str) -> bool {
+    let all = a.rt.capture_text()
+    std.text.contains(all, needle)
+}
+
+/// Byte length of the last encoded ANSI frame.
+pub fn TestApp.ansi_len<Msg>(a: TestApp<Msg>) -> u64 {
+    a.rt.out.len()
+}
+
+/// Last encoded ANSI frame as lossy UTF-8 text.
+pub fn TestApp.ansi_str<Msg>(a: TestApp<Msg>) -> str {
+    std.text.from_utf8_lossy(a.rt.out.view_of())
+}
+
+/// Builds, lays out, paints and encodes one frame using `f` directly on the runtime view.
+@inline
+pub fn TestApp.draw<Msg>(mut a: TestApp<Msg>, f: (mut View<Msg>) -> ()) -> u64 {
+    // Mirror Runtime.render's loop directly because block-formal expansion forbids forwarding `f`.
+    let settled = for _pass: u8 in 0..RENDER_PASSES {
+        begin_render(mut a.rt, a.now_ns)
+        f(mut a.rt.view)
+        if !end_pass_needs_redraw(mut a.rt) { break true }
+    } else { false }
+    paint_and_encode(mut a.rt, settled)
+}
+
+/// One structural layout defect reported by [[lint_layout]].
+pub struct LayoutIssue {
+    pub node: u32,
+    pub message: str,
+}
+
+/// Whether `node` has a `Scroll` ancestor without crossing a viewport-positioned `Overlay`
+/// (scroll content may exceed the viewport, whereas overlays are laid out against it).
+priv fn has_scroll_ancestor(d: tui.engine.Decl, node: u64) -> bool {
+    if d.kind[node] is .Overlay {
+        return false
+    }
+    let start = d.parent[node]
+    let found: bool = loop (cur: u32 = start, guard: u64 = 0u64) {
+        if cur == tui.engine.NO_NODE || guard >= tui.engine.MAX_TREE_DEPTH {
+            break false
+        }
+        let cu = cur.to_u64()
+        if cu >= d.len() {
+            break false
+        }
+        let k = d.kind[cu]
+        if k is .Overlay {
+            break false
+        }
+        if k is .Scroll {
+            break true
+        }
+        continue(d.parent[cu], guard + 1)
+    }
+    found
+}
+
+/// Whether `rect` lies completely within a `cols x rows` viewport.
+priv fn rect_in_viewport(rect: ui.tokens.Area, cols: u16, rows: u16) -> bool {
+    rect.x.to_u64() + rect.w.to_u64() <= cols.to_u64()
+        && rect.y.to_u64() + rect.h.to_u64() <= rows.to_u64()
+}
+
+/// Whether `inner` lies completely within `rect`.
+priv fn inner_in_rect(inner: ui.tokens.Area, rect: ui.tokens.Area) -> bool {
+    inner.x >= rect.x
+        && inner.y >= rect.y
+        && inner.right() <= rect.right()
+        && inner.bottom() <= rect.bottom()
+}
+
+/// Logical origin of node `i` along one axis: uses the wide `i64` coordinate when `wide` is true
+/// and `rect_c` sits at the matching `u16` clamp boundary, so scrolled siblings past `0..=65535`
+/// stay distinct while direct in-range edits to `Laid.rect` remain visible.
+priv fn node_coord(rect_c: u16, pos: Vec<i64>, i: u64, wide: bool) -> i64 {
+    if wide && i < pos.len() {
+        let p = pos[i]
+        if (p < 0i64 && rect_c == 0u16) || (p > 65535i64 && rect_c == 65535u16) {
+            return p
+        }
+    }
+    rect_c.to_i64()
+}
+
+/// Whether two non-empty rectangles in wide logical `i64` coordinates intersect.
+priv fn wide_overlap(ax: i64, ay: i64, aw: u16, ah: u16, bx: i64, by: i64, bw: u16, bh: u16) -> bool {
+    if aw == 0u16 || ah == 0u16 || bw == 0u16 || bh == 0u16 {
+        return false
+    }
+    let ar = std.i64.saturating_add(ax, aw.to_i64())
+    let ab = std.i64.saturating_add(ay, ah.to_i64())
+    let br = std.i64.saturating_add(bx, bw.to_i64())
+    let bb = std.i64.saturating_add(by, bh.to_i64())
+    ax < br && bx < ar && ay < bb && by < ab
+}
+
+priv fn nodes_overlap(l: tui.engine.Laid, a: u64, b: u64, wide: bool) -> bool {
+    let ra = l.rect[a]
+    let rb = l.rect[b]
+    let ax = node_coord(ra.x, l.pos_x, a, wide)
+    let ay = node_coord(ra.y, l.pos_y, a, wide)
+    let bx = node_coord(rb.x, l.pos_x, b, wide)
+    let by = node_coord(rb.y, l.pos_y, b, wide)
+    wide_overlap(ax, ay, ra.w, ra.h, bx, by, rb.w, rb.h)
+}
+
+@derive(Copy)
+priv enum AuditMode { Lint, Full }
+
+/// Checks a stacked container's non-overlay children (including `Scroll` siblings) for overlap:
+/// - `Lint`: cheap consecutive-sibling overlap.
+/// - `Full`: exhaustive all-pair sibling overlap (O(k^2) per container).
+/// `Overlay` children are skipped because layout positions them independently against the viewport;
+/// `Box` parents are not passed here so intentional `Box` layering stays allowed.
+priv fn check_siblings(
+    d: tui.engine.Decl,
+    l: tui.engine.Laid,
+    parent: u64,
+    n: u64,
+    mode: AuditMode,
+    wide: bool,
+    mut issues: Vec<AuditIssue>,
+) {
+    if mode is .Lint {
+        let first = d.first_child[parent]
+        loop (cur: u32 = first, prev: u32 = tui.engine.NO_NODE, steps: u64 = 0u64) {
+            if cur == tui.engine.NO_NODE || cur.to_u64() >= n || steps > n { break }
+            let cu = cur.to_u64()
+            let next = d.next_sibling[cu]
+            if d.kind[cu] is .Overlay {
+                continue(next, prev, steps + 1)
+            }
+            if prev != tui.engine.NO_NODE && cu < l.rect.len() && prev.to_u64() < l.rect.len()
+                && nodes_overlap(l, prev.to_u64(), cu, wide) {
+                issues.push(AuditIssue { rule: "sibling_overlap", node: cur, detail: "consecutive siblings overlap" })
+            }
+            continue(next, cur, steps + 1)
+        }
+        return
+    }
+    let kids = Vec.with_capacity<u32>(8u64)
+    let cur = d.first_child[parent]
+    let steps = 0u64
+    while cur != tui.engine.NO_NODE && cur.to_u64() < n && steps <= n {
+        let cu = cur.to_u64()
+        if !(d.kind[cu] is .Overlay) && cu < l.rect.len() {
+            let r = l.rect[cu]
+            if r.w > 0 && r.h > 0 {
+                let rx = node_coord(r.x, l.pos_x, cu, wide)
+                let ry = node_coord(r.y, l.pos_y, cu, wide)
+                let kn = kids.len()
+                for j in 0..kn {
+                    let prev = kids[j]
+                    let pu = prev.to_u64()
+                    let pr = l.rect[pu]
+                    let px = node_coord(pr.x, l.pos_x, pu, wide)
+                    let py = node_coord(pr.y, l.pos_y, pu, wide)
+                    if wide_overlap(px, py, pr.w, pr.h, rx, ry, r.w, r.h) {
+                        issues.push(AuditIssue {
+                            rule: "sibling_overlap",
+                            node: cur,
+                            detail: "node ${cur} (${rx},${ry},${r.w}x${r.h}) overlaps sibling ${prev} (${px},${py},${pr.w}x${pr.h})",
+                        })
+                    }
+                }
+                kids.push(cur)
+            }
+        }
+        cur = d.next_sibling[cu]
+        steps += 1
+    }
+}
+
+priv fn check_layout(d: tui.engine.Decl, l: tui.engine.Laid, mode: AuditMode, mut issues: Vec<AuditIssue>) {
+    let dn = d.len()
+    let rn = l.rect.len()
+    let in_len = l.inner.len()
+    let n = if dn < rn { dn } else { rn }
+    let full = mode is .Full
+    let vp_ok = if full { l.cols >= 20 && l.rows >= 8 } else { l.cols > 0 && l.rows > 0 }
+    for i in 0..n {
+        let rect = l.rect[i]
+        let k = d.kind[i]
+        let in_scroll = has_scroll_ancestor(d, i)
+        let is_ov = k is .Overlay
+        if !in_scroll && !rect_in_viewport(rect, l.cols, l.rows) {
+            let rule = if is_ov { "overlay_out_of_bounds" } else { "rect_outside_viewport" }
+            let detail = if full {
+                "node ${i} rect=(${rect.x},${rect.y},${rect.w}x${rect.h}) outside ${l.cols}x${l.rows}"
+            } else {
+                "rect outside viewport"
+            }
+            issues.push(AuditIssue { rule, node: i.to_u32(), detail })
+        }
+        if i < in_len && !inner_in_rect(l.inner[i], rect) {
+            issues.push(AuditIssue {
+                rule: "inner_outside_rect",
+                node: i.to_u32(),
+                detail: if full { "node ${i} inner outside rect" } else { "inner outside rect" },
+            })
+        }
+        let par = d.parent[i]
+        if full && !in_scroll && !is_ov && par != tui.engine.NO_NODE && par.to_u64() < in_len {
+            let pu = par.to_u64()
+            if !(d.kind[pu] is .Scroll) && rect.w > 0 && rect.h > 0 {
+                let pi = l.inner[pu]
+                if pi.w > 0 && pi.h > 0 {
+                    if rect.x < pi.x || rect.y < pi.y || rect.right() > pi.right() || rect.bottom() > pi.bottom() {
+                        issues.push(AuditIssue {
+                            rule: "parent_overflow",
+                            node: i.to_u32(),
+                            detail: "node ${i} (${rect.x},${rect.y},${rect.w}x${rect.h}) exceeds parent ${par} inner (${pi.x},${pi.y},${pi.w}x${pi.h})",
+                        })
+                    }
+                }
+            }
+        }
+        if k is .Row | .Col | .Scroll | .Overlay {
+            check_siblings(d, l, i, n, mode, in_scroll || (k is .Scroll), mut issues)
+        }
+        let control = k is .Button | .Input
+        let inner_empty = i < in_len && (l.inner[i].w == 0 || l.inner[i].h == 0)
+        let collapsed_ctrl = control && (if in_scroll { inner_empty } else { tui.engine.tui_node_is_collapsed(d, l, i) })
+        if l.cols == 0 || l.rows == 0 || (rect.w != 0 && rect.h != 0 && !collapsed_ctrl) { continue }
+        let ff = d.focus_flags[i]
+        let wants_focus = !d.id[i].is_none() && (ff & tui.engine.FOCUS_CAN) != 0 && (ff & tui.engine.FOCUS_DISABLED) == 0
+        if wants_focus {
+            let kind_lbl = if control { "focusable control" } else { "focusable node" }
+            issues.push(AuditIssue {
+                rule: "zero_size_interactive",
+                node: i.to_u32(),
+                detail: if full { "${kind_lbl} ${i} collapsed to ${rect.w}x${rect.h}" } else { "${kind_lbl} collapsed" },
+            })
+        } else if full && vp_ok {
+            let is_interactive = control
+                || (i < d.msg_idx.len() && d.msg_idx[i] >= 0)
+                || (i < d.hover_msg_idx.len() && d.hover_msg_idx[i] >= 0)
+            let parent_collapsed = par != tui.engine.NO_NODE && par.to_u64() < rn && (l.rect[par.to_u64()].w == 0 || l.rect[par.to_u64()].h == 0)
+            if !in_scroll && is_interactive && !parent_collapsed {
+                issues.push(AuditIssue {
+                    rule: "zero_size_interactive",
+                    node: i.to_u32(),
+                    detail: "interactive node ${i} collapsed to ${rect.w}x${rect.h}",
+                })
+            }
+        }
+    }
+}
+
+/// Checks a laid-out frame for out-of-viewport rects, invalid inner areas, consecutive overlapping
+/// siblings and collapsed focusable targets (cheap subset of `audit_frame`).
+pub fn lint_layout(d: tui.engine.Decl, l: tui.engine.Laid) -> Vec<LayoutIssue> {
+    let raw = Vec.with_capacity<AuditIssue>(8u64)
+    check_layout(d, l, AuditMode.Lint, mut raw)
+    let issues = Vec.with_capacity<LayoutIssue>(raw.len())
+    for i in 0..raw.len() {
+        issues.push(LayoutIssue { node: raw[i].node, message: raw[i].detail.clone() })
+    }
+    issues
+}
+
+/// Compares two golden strings line by line; `None` when equal, else the first differing
+/// 1-based line number with both lines.
+pub fn golden_diff(want: str, got: str) -> Option<str> {
+    if want == got {
+        return .None
+    }
+    let wl = std.text.split(want, "\n")
+    let gl = std.text.split(got, "\n")
+    let wn = wl.len()
+    let gn = gl.len()
+    let min_n = if wn < gn { wn } else { gn }
+    let diff_at = loop (i: u64 = 0u64) {
+        if i >= min_n {
+            break min_n
+        }
+        if wl[i] != gl[i] {
+            break i
+        }
+        continue(i + 1)
+    }
+    if diff_at >= min_n && wn == gn {
+        return .None
+    }
+    let wline = if diff_at < wn { wl[diff_at].clone() } else { "<missing>" }
+    let gline = if diff_at < gn { gl[diff_at].clone() } else { "<missing>" }
+    let msg = std.text.with_capacity(96u64)
+    msg.push("line ")
+    msg.push_u64(diff_at + 1)
+    msg.push("\n  want: ")
+    msg.push(wline)
+    msg.push("\n   got: ")
+    msg.push(gline)
+    .Some(msg)
+}
+
+/// Cell span of a `width == 2` leading cell: `terminal.Grid` packs width in 2 bits (`2` for every
+/// cluster of width `>= 2`), so multi-scalar pooled clusters wider than 2 resolve via `g.pool`.
+priv fn wide_span(g: terminal.Grid, gl: u32) -> u64 {
+    if terminal.is_pooled_glyph(gl) {
+        let s = terminal.pool_str(g.pool, terminal.pooled_glyph_index(gl))
+        if s.len() > 0 {
+            let cw = ui.tokens.cluster_width_with(s, 0u64, s.len(), g.width_method)
+            if cw > 2 { return cw }
+        }
+    }
+    2u64
+}
+
+/// One structural, layout, or cell-grid defect reported by [[audit_frame]].
+pub struct AuditIssue {
+    pub rule: str,
+    pub node: u32,
+    pub detail: str,
+}
+
+/// Programmatic frame audit across layout, identity uniqueness, interactive hit targets,
+/// overlay bounds, and painted terminal grid cells (zero-alloc on the normal render path;
+/// intended for headless tests and `--audit` / `--capture` verification; exhaustive sibling overlap
+/// is O(k^2) per container).
+pub fn audit_frame(d: tui.engine.Decl, l: tui.engine.Laid, g: terminal.Grid) -> Vec<AuditIssue> {
+    let issues = Vec.with_capacity<AuditIssue>(8u64)
+    let n = if d.len() < l.rect.len() { d.len() } else { l.rect.len() }
+    check_layout(d, l, AuditMode.Full, mut issues)
+
+    // Duplicate non-zero node IDs break hover chains and click targeting; focusable nodes require a key.
+    let seen = std.Map.new<u64, u32>()
+    for i in 0..n {
+        let bits = d.id[i].bits
+        if bits == 0 {
+            if i < d.focus_flags.len() && (d.focus_flags[i] & tui.engine.FOCUS_CAN) != 0 {
+                issues.push(AuditIssue {
+                    rule: "unkeyed_focusable",
+                    node: i.to_u32(),
+                    detail: "node ${i} is focusable without an Id",
+                })
+            }
+            continue
+        }
+        match seen.get_cloned(bits) {
+            .Some(first) => {
+                issues.push(AuditIssue {
+                    rule: "duplicate_id",
+                    node: i.to_u32(),
+                    detail: "node ${i} duplicates Id bits ${bits} from node ${first}",
+                })
+            },
+            .None => {
+                let _ = seen.insert(bits, i.to_u32())
+            },
+        }
+    }
+
+    // Grid cell integrity: no invalid sentinel width (3), no invisible printable ASCII (fg == bg).
+    let total = g.cols * g.rows
+    let g_len = if g.next_a.len() < total { g.next_a.len() } else { total }
+    let b_len = if g.next_b.len() < g_len { g.next_b.len() } else { g_len }
+    let grid_warns = 0u64
+    let rem_cont = 0u64
+    for idx in 0..b_len {
+        if grid_warns >= 8 { break }
+        let a = g.next_a[idx]
+        let b = g.next_b[idx]
+        let w = terminal.unpack_width(a)
+        let col = if g.cols > 0 { idx % g.cols } else { 0u64 }
+        let row = if g.cols > 0 { idx / g.cols } else { 0u64 }
+        if col == 0 { rem_cont = 0 }
+        if w == 3 {
+            issues.push(AuditIssue {
+                rule: "grid_invalid_sentinel",
+                node: tui.engine.NO_NODE,
+                detail: "cell (${col},${row}) has invalid width sentinel 3",
+            })
+            grid_warns += 1
+        }
+        if w == 0 {
+            let bad_cont = rem_cont == 0 || terminal.unpack_glyph(a) != 0
+            if bad_cont {
+                issues.push(AuditIssue {
+                    rule: "grid_orphan_cont",
+                    node: tui.engine.NO_NODE,
+                    detail: "cell (${col},${row}) is an orphan continuation cell (width 0 without leading wide cell)",
+                })
+                grid_warns += 1
+                rem_cont = 0
+            } else {
+                rem_cont -= 1
+            }
+        } else if w == 2 {
+            let span = wide_span(g, terminal.unpack_glyph(a))
+            rem_cont = span - 1
+            let bad_lead = span > g.cols - col || span > b_len - idx
+            if !bad_lead {
+                for k in 1..span {
+                    let ca = g.next_a[idx + k]
+                    if terminal.unpack_width(ca) != 0 || terminal.unpack_glyph(ca) != 0 {
+                        bad_lead = true
+                        break
+                    }
+                }
+            }
+            if bad_lead {
+                issues.push(AuditIssue {
+                    rule: "grid_split_wide",
+                    node: tui.engine.NO_NODE,
+                    detail: "cell (${col},${row}) is a split wide cell (width ${span} missing trailing continuation cell)",
+                })
+                grid_warns += 1
+            }
+        } else {
+            rem_cont = 0
+        }
+        let cp = terminal.unpack_glyph(a)
+        if w == 1 && cp >= 0x21 && cp <= 0x7e {
+            let fg = terminal.unpack_fg_raw(b)
+            let bg = terminal.unpack_bg_raw(b)
+            if fg != 0 && fg == bg {
+                issues.push(AuditIssue {
+                    rule: "grid_invisible_ascii",
+                    node: tui.engine.NO_NODE,
+                    detail: "cell (${col},${row}) cp=${cp} has fg == bg == ${fg}",
+                })
+                grid_warns += 1
+            }
+        }
+    }
+    issues
+}
+/// Checks that runtime focus (when non-empty) points to a currently mounted, enabled node, and
+/// that `hover_chain` contains neither `Id.none()` nor duplicate IDs.
+pub fn audit_focus<Msg>(rt: Runtime<Msg>) -> Vec<AuditIssue> {
+    let issues = Vec.with_capacity<AuditIssue>(2u64)
+    let f = rt.focus.current
+    if !f.is_none() {
+        let idx = rt.view.decl.find(f)
+        if idx == tui.engine.NO_NODE {
+            issues.push(AuditIssue {
+                rule: "focus_orphan",
+                node: tui.engine.NO_NODE,
+                detail: "focus Id ${f.bits} does not exist in current frame Decl",
+            })
+        } else {
+            let iu = idx.to_u64()
+            if (rt.view.decl.focus_flags[iu] & tui.engine.FOCUS_DISABLED) != 0 {
+                issues.push(AuditIssue {
+                    rule: "focus_disabled",
+                    node: idx,
+                    detail: "focus points to disabled node ${idx}",
+                })
+            }
+        }
+    }
+    let hn = rt.hover_chain.len()
+    for i in 0..hn {
+        let id = rt.hover_chain[i]
+        if id.is_none() {
+            issues.push(AuditIssue {
+                rule: "hover_none_id",
+                node: tui.engine.NO_NODE,
+                detail: "hover_chain[${i}] is Id.none()",
+            })
+            break
+        }
+        for j in 0..i {
+            if rt.hover_chain[j] == id {
+                issues.push(AuditIssue {
+                    rule: "hover_duplicate_id",
+                    node: tui.engine.NO_NODE,
+                    detail: "hover_chain duplicates Id ${id.bits}",
+                })
+                break
+            }
+        }
+    }
+    issues
+}

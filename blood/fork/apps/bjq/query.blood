@@ -1,0 +1,714 @@
+namespace bjq;
+
+/// The kinds of failure bjq can report.
+@derive(Copy)
+priv enum FaultKind { Usage, Compile { count: u64 }, Runtime, Parse, Io, Output, Halt, Cut { counter: u64 } }
+
+/// What bjq refuses: a usage mistake (exit 2), a query it cannot compile (3), a runtime error
+/// such as indexing a number (5), input that is not JSON (5), or a file it cannot read (2). The
+/// message is written to stderr; only the code is part of jq's contract.
+pub struct Fault {
+    kind: FaultKind,
+    msg: str,
+    path: str,
+}
+
+priv fn usage() -> Fault { Fault { kind: FaultKind.Usage, msg: "", path: "" } }
+
+/// A usage error that names what was wrong (`unknown flag '--foo'`), so the line says what to fix.
+priv fn usage_detail(msg: str) -> Fault { Fault { kind: FaultKind.Usage, msg: msg.clone(), path: "" } }
+
+priv fn compile(msg: str) -> Fault { Fault { kind: FaultKind.Compile { count: 1 }, msg: msg.clone(), path: "" } }
+
+priv fn runtime(msg: str) -> Fault { Fault { kind: FaultKind.Runtime, msg: msg.clone(), path: "" } }
+
+priv fn parse_fault(msg: str) -> Fault { Fault { kind: FaultKind.Parse, msg: msg.clone(), path: "" } }
+
+priv fn io(path: str, kind: str) -> Fault { Fault { kind: FaultKind.Io, msg: kind.clone(), path: path.clone() } }
+
+priv fn cut(counter: u64) -> Fault { Fault { kind: .Cut { counter }, msg: "", path: "" } }
+
+/// The exit code jq answers for each kind of failure.
+pub fn Fault.code(f: Fault) -> u8 {
+    match f.kind {
+        FaultKind.Usage => 2u8,
+        FaultKind.Compile => 3u8,
+        FaultKind.Runtime | .Cut { .. } => 5u8,
+        FaultKind.Parse => 5u8,
+        FaultKind.Io | .Output => 2u8,
+        // `halt` and `halt_error(code)` carry their exit status in `msg` (see `halt_fault`).
+        FaultKind.Halt => halt_code_of(f.msg),
+    }
+}
+
+/// The exit status a `FaultKind.Halt` fault carries: jq's `halt` is 0 and `halt_error` is 5
+/// unless the query named another.
+priv fn halt_code_of(text: str) -> u8 {
+    let v: u64 = 0u64
+    if text.len == 0u64 { return 0u8 }
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return 0u8 }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+/// The fault `halt`/`halt_error` raises: not a runtime error, so `try`/`?` never catch it.
+priv fn halt_fault(code: str) -> Fault {
+    Fault { kind: FaultKind.Halt, msg: code.clone(), path: "" }
+}
+
+/// The line bjq writes to stderr for `f`.
+pub fn Fault.text(f: Fault) -> str {
+    match f.kind {
+        FaultKind.Usage => if f.msg.len == 0u64 {
+            "bjq: usage error, try --help"
+        } else {
+            "bjq: ${f.msg}; try --help"
+        },
+        FaultKind.Compile { count } => {
+            let unit = if count == 1 { "error" } else { "errors" }
+            "jq: error: ${f.msg}${f.path}\njq: ${count} compile ${unit}"
+        },
+        FaultKind.Runtime => "bjq: error: ".concat(f.msg),
+        FaultKind.Parse => "jq: parse error: ".concat(f.msg),
+        FaultKind.Io => "jq: error: Could not open file ${f.path}: ${f.msg}",
+        FaultKind.Output => "jq: error: writing output failed: ${f.msg}",
+        FaultKind.Halt | .Cut { .. } => "",
+    }
+}
+
+/// A compiled query: its nodes in one vector, children named by `NodeId`, the `--arg`
+/// bindings its `$name`s read, the user functions its `def`s declare, and the lexical frame
+/// chain `as`/`reduce`/`foreach` and user-function calls build at run time.
+priv struct Ast {
+    priv root: NodeId,
+    priv flow: Vec<Flow>,
+    priv origins: Vec<ReadOrigin>,
+    /// Conservative per-node table: true when evaluating node i can read its input dot.
+    priv reads_dot: Vec<bool>,
+    /// For each Binary node i, whether it compares two reads of the same location (Eq/Ne).
+    priv same_read_eq: Vec<bool>,
+    priv effects: bool,
+    priv nodes: Vec<Node>,
+    priv vars: Vec<Var>,
+    priv funcs: Vec<Func>,
+    priv frames: Vec<Frame>,
+    priv binds: Vec<Value>,
+    /// One `Fold` per in-flight streamed `foreach` accumulator: the state it carries between
+    /// items. They live here rather than in `binds` so a step moves the state out and back in
+    /// place instead of copying the accumulator every item.
+    priv folds: Vec<Fold>,
+    /// The `Value` each in-flight `error(v)` threw, innermost last: `catch` pops the one its
+    /// `try` caught so the handler sees jq's typed payload, not a stringified message.
+    priv error_values: Vec<Value>,
+    /// Monotonic token for active `try`/`?` boundaries in `eval_stage_limited`, so a fault from a
+    /// downstream pipe stage (`(1)? | error("boom")`) passes through `try` untouched.
+    priv try_seq: u64,
+    priv label_seq: u64,
+    priv try_escape: Option<u64>,
+    /// Per-level truthy latch for streamed `a // b` in `eval_stage_limited`.
+    priv alt_seen: Vec<bool>,
+    /// One counter per in-flight streamed `skip(n; f)`: how many outputs it has seen, so the
+    /// step that drops the first `n` keeps no state of its own.
+    priv counters: Vec<u64>,
+    /// How deep user calls may nest before a typed fault: the process stack's real budget.
+    priv max_depth: u64,
+    /// Branching operands consume stack separately from function calls.
+    priv products: u64 = 0,
+    /// Monotone upper bound on the nesting depth of live values in this query.
+    priv max_depth_ub: u64 = FAST_WALK_DEPTH,
+    priv cur: u64,
+    priv depth: u64,
+    priv path_borrows: u64,
+    /// Only a recording host retains diagnostics.
+    priv diag: Vec<str>,
+    priv site: InputSite,
+    priv feeds: Vec<InputFeed>,
+    priv events: Vec<EventState>,
+    priv path_targets: Vec<PathTarget> = [],
+    priv path_ops: Vec<PathOpFrame> = [],
+    priv pat_keys: Vec<PatKeyFrame> = [],
+    priv bind_memo: Vec<BindMemo> = [],
+    priv regex_cache: buf<buf<RegexCacheEntry>> = std.buf.new<buf<RegexCacheEntry>>(),
+    priv program_origin: str,
+    priv libraries: Vec<LibraryEntry>,
+}
+
+priv struct BindMemo { priv frame: u64, priv op: Builtin, priv value: Value }
+
+/// One user `def`: its parameters and the body they scope.
+priv struct Func { priv name: str, priv params: Vec<Param>, priv body: NodeId, priv has_call_param: bool = false }
+
+/// Every formal is a filter. A `$x` formal additionally binds each value
+/// of that filter before the function body runs.
+@derive(Eq, Copy)
+priv enum ParamKind { Val { slot: u64 }, Filter }
+
+priv struct Param { priv name: str, priv kind: ParamKind }
+
+/// One runtime environment frame: the lexically enclosing frame, the values this frame binds,
+/// and the argument filters it holds, one per formal parameter.
+priv struct Frame {
+    priv parent: u64,
+    priv vars: Vec<Value>,
+    priv funcs: Vec<FuncVal>,
+}
+
+/// A closure: a body node and the frame it was written in.
+@derive(Copy)
+priv struct FuncVal { priv body: NodeId, priv env: u64 }
+
+/// A lexical scope. Only `Def` is erased after name resolution.
+priv enum Scope {
+    Label { name: str },
+    Bind { names: Vec<Binding> },
+    Call { func: u64 },
+    Def { func: u64 },
+}
+
+@derive(Copy)
+priv struct NodeId { priv raw: u64 }
+
+/// One `--arg`/`--argjson` binding, in command-line order.
+priv struct Var { priv name: str, priv value: Value }
+
+/// One member of an object constructor (`{name}` shorthand lowers to `Node.Field`).
+priv struct Entry { priv key: Key, priv value: NodeId }
+
+priv enum Key { Name { text: str }, Expr { node: NodeId } }
+
+/// One name a pattern binds and the slot it takes inside its frame.
+priv struct Binding { priv name: str, priv slot: u64 }
+
+/// A destructuring pattern after `as`, `reduce` or `foreach`: `$x`, `[$a, $b]`, or
+/// `{key: $v, $b}` (whose shorthand reads the member named like the variable).
+priv enum Pattern {
+    Var { slot: u64 },
+    Array { parts: Vec<Pattern> },
+    Object { fields: Vec<PatField> },
+    Choice { arms: Vec<Pattern>, width: u64 },
+}
+
+priv struct PatField { priv key: Key, priv pat: Pattern }
+
+/// The assignment forms of jq: `=` replaces every path with each right-hand value, `|=` updates
+/// each path with the first value of its filter (deleting it on `empty`), and the rest combine
+/// the path's value with a right-hand value.
+@derive(Copy)
+priv enum AssignOp { Set, Update, Add, Sub, Mul, Div, Mod, Alt }
+
+/// The `@name` formatters.
+@derive(Copy)
+priv enum Formatter { Text, Json, Html, Uri, Csv, Tsv, Sh, Base64, Base64d }
+
+@derive(Copy)
+priv enum BinOp { Add, Sub, Mul, Div, Mod, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Alt }
+
+priv enum Node {
+    FreshLabel,
+    Identity,
+    Recurse,
+    Field { name: str, optional: bool },
+    Index { index: i64, optional: bool },
+    Slice { from: Option<SliceBound>, to: Option<SliceBound>, optional: bool },
+    DynIndex { target: NodeId, key: NodeId, optional: bool },
+    DynSlice { target: NodeId, from: Option<NodeId>, to: Option<NodeId>, optional: bool },
+    Iterate { optional: bool },
+    Pipe { left: NodeId, right: NodeId },
+    Comma { left: NodeId, right: NodeId },
+    Literal { value: Value },
+    Array { body: Option<NodeId> },
+    Object { entries: Vec<Entry> },
+    Regex { call: RegexCall },
+    Call { op: Builtin, arg: Option<NodeId> },
+    Call2 { op: Builtin, a: NodeId, b: NodeId },
+    Call3 { op: Builtin, a: NodeId, b: NodeId, c: NodeId },
+    Call4 { op: Builtin, a: NodeId, b: NodeId, c: NodeId, d: NodeId },
+    Binary { op: BinOp, left: NodeId, right: NodeId },
+    Negate { operand: NodeId },
+    If { cond: NodeId, then: NodeId, els: NodeId },
+    Var { index: u64 },
+    EnvVar { levels: u64, slot: u64 },
+    CallUser { func: u64, holder: u64, args: Vec<NodeId> },
+    CallParam { func: u64, holder: u64, slot: u64 },
+    Try { body: NodeId, handler: Option<NodeId> },
+    Bind { expr: NodeId, pattern: Pattern, body: NodeId },
+    Reduce { expr: NodeId, pattern: Pattern, init: NodeId, update: NodeId },
+    Foreach { expr: NodeId, pattern: Pattern, init: NodeId, update: NodeId, extract: Option<NodeId> },
+    Assign { path: NodeId, op: AssignOp, rhs: NodeId },
+    Del { path: NodeId },
+}
+
+/// How many parens, brackets, braces, calls, `if`s, `try`s, interpolations, and unary minuses
+/// may nest: deeper queries are refused (exit 3) rather than overflowing the stack. Flat chains
+/// (commas, pipes, binary operators, field steps, `elif` branches) evaluate iteratively and do
+/// not spend this budget.
+priv const MAX_QUERY_DEPTH: u64 = 64;
+
+/// How many container-constructor steps (`[...]`/`{...}`) may be compiled in one query, matching
+/// jq 1.7's program complexity protection so `1 | [.] | [.] | ...` cannot build a stack-blowing
+/// nested `Value` tree.
+priv const MAX_WRAP_NODES: u64 = 512;
+
+/// Builtin dispatch tags. `Spec` supplies the arities and declaration order.
+@derive(Eq, std.Name, Copy)
+pub enum Builtin {
+    Input,
+    Inputs,
+    InputFilename,
+    InputLineNumber,
+    Env,
+    GetJqOrigin,
+    GetProgOrigin,
+    GetSearchList,
+    Modulemeta,
+    Localtime,
+    Strflocaltime,
+    Format,
+    Path,
+    Select,
+    Map,
+    MapValues,
+    Has,
+    In,
+    Contains,
+    Inside,
+    Startswith,
+    Endswith,
+    Split,
+    Join,
+    GroupBy,
+    SortBy,
+    UniqueBy,
+    MinBy,
+    MaxBy,
+    First,
+    Last,
+    Length,
+    Utf8bytelength,
+    Keys,
+    Values,
+    Type,
+    Not,
+    Empty,
+    Sort,
+    Unique,
+    Reverse,
+    Min,
+    Max,
+    Add,
+    Tostring,
+    Tonumber,
+    Tojson,
+    Fromjson,
+    KeysUnsorted,
+    AsciiDowncase,
+    AsciiUpcase,
+    ToEntries,
+    FromEntries,
+    Walk,
+    Transpose,
+    Combinations,
+    Bsearch,
+    Indices,
+    Index,
+    Rindex,
+    Ltrimstr,
+    Rtrimstr,
+    Fromdate,
+    Fromdateiso8601,
+    Todate,
+    Todateiso8601,
+    Nth,
+    Limit,
+    Isempty,
+    Until,
+    While,
+    Repeat,
+    Range,
+    Error,
+    Test,
+    Match,
+    Capture,
+    Sub,
+    Gsub,
+    Scan,
+    Splits,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+    Explode,
+    Implode,
+    Trim,
+    Ltrim,
+    Rtrim,
+    Any,
+    All,
+    Flatten,
+    WithEntries,
+    Arrays,
+    Objects,
+    Iterables,
+    Booleans,
+    Numbers,
+    Normals,
+    Finites,
+    Strings,
+    Nulls,
+    Scalars,
+    @std.Name(text: "IN") InStream,
+    @std.Name(text: "INDEX") IndexStream,
+    @std.Name(text: "JOIN") JoinIndex,
+    Pick,
+    Recurse,
+    RecurseDown,
+    Getpath,
+    Setpath,
+    Delpaths,
+    LeafPaths,
+    Paths,
+    Builtins,
+    Skip,
+    Nan,
+    Infinite,
+    Isnan,
+    Isinfinite,
+    Isfinite,
+    Isnormal,
+    Fabs,
+    Trunc,
+    Sqrt,
+    Cbrt,
+    Pow,
+    Log,
+    Log2,
+    Log10,
+    Exp,
+    Exp2,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Hypot,
+    Fmax,
+    Fmin,
+    Fmod,
+    Debug,
+    Stderr,
+    Halt,
+    HaltError,
+    Now,
+    Gmtime,
+    Mktime,
+    Strftime,
+    Strptime,
+    LgammaR,
+    Modf,
+    Frexp,
+    Ldexp,
+    Significand,
+    Scalbln,
+    Scalb,
+    Rint,
+    Nexttoward,
+    Nextafter,
+    Nearbyint,
+    Logb,
+    Log1p,
+    Lgamma,
+    Gamma,
+    Fma,
+    Fdim,
+    Expm1,
+    Exp10,
+    Erfc,
+    Erf,
+    Drem,
+    Copysign,
+    Yn,
+    Jn,
+    Y1,
+    Y0,
+    Tgamma,
+    Tanh,
+    Sinh,
+    Remainder,
+    J1,
+    J0,
+    Cosh,
+    Atanh,
+    Asinh,
+    Acosh,
+    Del,
+    TruncateStream,
+    Fromstream,
+    Tostream,
+    HaveDecnum,
+    HaveLiteralNumbers,
+    Toboolean,
+    Trimstr,
+}
+
+@derive(Copy)
+priv struct Spec { priv kind: Builtin, priv arity: u64 }
+
+/// Public signatures, in jq 1.8.1/1.8.2 definition order. Keep the legacy aliases // kaizen:allow-compat
+/// callable without advertising them in `builtins`.
+priv const BUILTINS: [Spec; 226] = [
+    Spec { kind: .HaveLiteralNumbers, arity: 0 },
+    Spec { kind: .HaveDecnum, arity: 0 },
+    Spec { kind: .InputLineNumber, arity: 0 },
+    Spec { kind: .InputFilename, arity: 0 },
+    Spec { kind: .Now, arity: 0 },
+    Spec { kind: .Localtime, arity: 0 },
+    Spec { kind: .Gmtime, arity: 0 },
+    Spec { kind: .Mktime, arity: 0 },
+    Spec { kind: .Strflocaltime, arity: 1 },
+    Spec { kind: .Strftime, arity: 1 },
+    Spec { kind: .Strptime, arity: 1 },
+    Spec { kind: .Stderr, arity: 0 },
+    Spec { kind: .Debug, arity: 0 },
+    Spec { kind: .Input, arity: 0 },
+    Spec { kind: .Modulemeta, arity: 0 },
+    Spec { kind: .GetJqOrigin, arity: 0 },
+    Spec { kind: .GetProgOrigin, arity: 0 },
+    Spec { kind: .GetSearchList, arity: 0 },
+    Spec { kind: .HaltError, arity: 1 },
+    Spec { kind: .Halt, arity: 0 },
+    Spec { kind: .Env, arity: 0 },
+    Spec { kind: .Format, arity: 1 },
+    Spec { kind: .Error, arity: 0 },
+    Spec { kind: .Max, arity: 0 },
+    Spec { kind: .Min, arity: 0 },
+    Spec { kind: .Bsearch, arity: 1 },
+    Spec { kind: .Unique, arity: 0 },
+    Spec { kind: .Sort, arity: 0 },
+    Spec { kind: .Nan, arity: 0 },
+    Spec { kind: .Infinite, arity: 0 },
+    Spec { kind: .Isnormal, arity: 0 },
+    Spec { kind: .Isnan, arity: 0 },
+    Spec { kind: .Isinfinite, arity: 0 },
+    Spec { kind: .Type, arity: 0 },
+    Spec { kind: .Utf8bytelength, arity: 0 },
+    Spec { kind: .Length, arity: 0 },
+    Spec { kind: .Contains, arity: 1 },
+    Spec { kind: .Has, arity: 1 },
+    Spec { kind: .Delpaths, arity: 1 },
+    Spec { kind: .Getpath, arity: 1 },
+    Spec { kind: .Setpath, arity: 2 },
+    Spec { kind: .Rtrim, arity: 0 },
+    Spec { kind: .Ltrim, arity: 0 },
+    Spec { kind: .Trim, arity: 0 },
+    Spec { kind: .Implode, arity: 0 },
+    Spec { kind: .Explode, arity: 0 },
+    Spec { kind: .Split, arity: 1 },
+    Spec { kind: .Endswith, arity: 1 },
+    Spec { kind: .Startswith, arity: 1 },
+    Spec { kind: .KeysUnsorted, arity: 0 },
+    Spec { kind: .Keys, arity: 0 },
+    Spec { kind: .Tostring, arity: 0 },
+    Spec { kind: .Toboolean, arity: 0 },
+    Spec { kind: .Tonumber, arity: 0 },
+    Spec { kind: .Fromjson, arity: 0 },
+    Spec { kind: .Tojson, arity: 0 },
+    Spec { kind: .LgammaR, arity: 0 },
+    Spec { kind: .Frexp, arity: 0 },
+    Spec { kind: .Modf, arity: 0 },
+    Spec { kind: .Ldexp, arity: 2 },
+    Spec { kind: .Trunc, arity: 0 },
+    Spec { kind: .Significand, arity: 0 },
+    Spec { kind: .Scalbln, arity: 2 },
+    Spec { kind: .Scalb, arity: 2 },
+    Spec { kind: .Round, arity: 0 },
+    Spec { kind: .Rint, arity: 0 },
+    Spec { kind: .Nexttoward, arity: 2 },
+    Spec { kind: .Nextafter, arity: 2 },
+    Spec { kind: .Nearbyint, arity: 0 },
+    Spec { kind: .Logb, arity: 0 },
+    Spec { kind: .Log1p, arity: 0 },
+    Spec { kind: .Lgamma, arity: 0 },
+    Spec { kind: .Gamma, arity: 0 },
+    Spec { kind: .Fmod, arity: 2 },
+    Spec { kind: .Fmin, arity: 2 },
+    Spec { kind: .Fmax, arity: 2 },
+    Spec { kind: .Fma, arity: 3 },
+    Spec { kind: .Fdim, arity: 2 },
+    Spec { kind: .Fabs, arity: 0 },
+    Spec { kind: .Expm1, arity: 0 },
+    Spec { kind: .Exp10, arity: 0 },
+    Spec { kind: .Erfc, arity: 0 },
+    Spec { kind: .Erf, arity: 0 },
+    Spec { kind: .Drem, arity: 2 },
+    Spec { kind: .Copysign, arity: 2 },
+    Spec { kind: .Ceil, arity: 0 },
+    Spec { kind: .Yn, arity: 2 },
+    Spec { kind: .Jn, arity: 2 },
+    Spec { kind: .Y1, arity: 0 },
+    Spec { kind: .Y0, arity: 0 },
+    Spec { kind: .Tgamma, arity: 0 },
+    Spec { kind: .Tanh, arity: 0 },
+    Spec { kind: .Tan, arity: 0 },
+    Spec { kind: .Sqrt, arity: 0 },
+    Spec { kind: .Sinh, arity: 0 },
+    Spec { kind: .Sin, arity: 0 },
+    Spec { kind: .Remainder, arity: 2 },
+    Spec { kind: .Pow, arity: 2 },
+    Spec { kind: .Log2, arity: 0 },
+    Spec { kind: .Log10, arity: 0 },
+    Spec { kind: .Log, arity: 0 },
+    Spec { kind: .J1, arity: 0 },
+    Spec { kind: .J0, arity: 0 },
+    Spec { kind: .Hypot, arity: 2 },
+    Spec { kind: .Floor, arity: 0 },
+    Spec { kind: .Exp2, arity: 0 },
+    Spec { kind: .Exp, arity: 0 },
+    Spec { kind: .Cosh, arity: 0 },
+    Spec { kind: .Cos, arity: 0 },
+    Spec { kind: .Cbrt, arity: 0 },
+    Spec { kind: .Atanh, arity: 0 },
+    Spec { kind: .Atan2, arity: 2 },
+    Spec { kind: .Atan, arity: 0 },
+    Spec { kind: .Asinh, arity: 0 },
+    Spec { kind: .Asin, arity: 0 },
+    Spec { kind: .Acosh, arity: 0 },
+    Spec { kind: .Acos, arity: 0 },
+    Spec { kind: .Empty, arity: 0 },
+    Spec { kind: .Not, arity: 0 },
+    Spec { kind: .Path, arity: 1 },
+    Spec { kind: .Last, arity: 1 },
+    Spec { kind: .Range, arity: 2 },
+    Spec { kind: .HaltError, arity: 0 },
+    Spec { kind: .Error, arity: 1 },
+    Spec { kind: .Map, arity: 1 },
+    Spec { kind: .Select, arity: 1 },
+    Spec { kind: .SortBy, arity: 1 },
+    Spec { kind: .GroupBy, arity: 1 },
+    Spec { kind: .UniqueBy, arity: 1 },
+    Spec { kind: .MaxBy, arity: 1 },
+    Spec { kind: .MinBy, arity: 1 },
+    Spec { kind: .Add, arity: 1 },
+    Spec { kind: .Add, arity: 0 },
+    Spec { kind: .Del, arity: 1 },
+    Spec { kind: .Abs, arity: 0 },
+    Spec { kind: .MapValues, arity: 1 },
+    Spec { kind: .Recurse, arity: 1 },
+    Spec { kind: .Recurse, arity: 2 },
+    Spec { kind: .Recurse, arity: 0 },
+    Spec { kind: .ToEntries, arity: 0 },
+    Spec { kind: .FromEntries, arity: 0 },
+    Spec { kind: .WithEntries, arity: 1 },
+    Spec { kind: .Reverse, arity: 0 },
+    Spec { kind: .Indices, arity: 1 },
+    Spec { kind: .Index, arity: 1 },
+    Spec { kind: .Rindex, arity: 1 },
+    Spec { kind: .Paths, arity: 0 },
+    Spec { kind: .Paths, arity: 1 },
+    Spec { kind: .Isfinite, arity: 0 },
+    Spec { kind: .Arrays, arity: 0 },
+    Spec { kind: .Objects, arity: 0 },
+    Spec { kind: .Iterables, arity: 0 },
+    Spec { kind: .Booleans, arity: 0 },
+    Spec { kind: .Numbers, arity: 0 },
+    Spec { kind: .Normals, arity: 0 },
+    Spec { kind: .Finites, arity: 0 },
+    Spec { kind: .Strings, arity: 0 },
+    Spec { kind: .Nulls, arity: 0 },
+    Spec { kind: .Values, arity: 0 },
+    Spec { kind: .Scalars, arity: 0 },
+    Spec { kind: .Join, arity: 1 },
+    Spec { kind: .Flatten, arity: 1 },
+    Spec { kind: .Flatten, arity: 0 },
+    Spec { kind: .Range, arity: 1 },
+    Spec { kind: .Fromdateiso8601, arity: 0 },
+    Spec { kind: .Todateiso8601, arity: 0 },
+    Spec { kind: .Fromdate, arity: 0 },
+    Spec { kind: .Todate, arity: 0 },
+    Spec { kind: .Ltrimstr, arity: 1 },
+    Spec { kind: .Rtrimstr, arity: 1 },
+    Spec { kind: .Trimstr, arity: 1 },
+    Spec { kind: .Match, arity: 2 },
+    Spec { kind: .Match, arity: 1 },
+    Spec { kind: .Test, arity: 2 },
+    Spec { kind: .Test, arity: 1 },
+    Spec { kind: .Capture, arity: 2 },
+    Spec { kind: .Capture, arity: 1 },
+    Spec { kind: .Scan, arity: 2 },
+    Spec { kind: .Scan, arity: 1 },
+    Spec { kind: .Splits, arity: 2 },
+    Spec { kind: .Splits, arity: 1 },
+    Spec { kind: .Split, arity: 2 },
+    Spec { kind: .Sub, arity: 3 },
+    Spec { kind: .Sub, arity: 2 },
+    Spec { kind: .Gsub, arity: 3 },
+    Spec { kind: .Gsub, arity: 2 },
+    Spec { kind: .While, arity: 2 },
+    Spec { kind: .Until, arity: 2 },
+    Spec { kind: .Limit, arity: 2 },
+    Spec { kind: .Skip, arity: 2 },
+    Spec { kind: .Range, arity: 3 },
+    Spec { kind: .First, arity: 1 },
+    Spec { kind: .Isempty, arity: 1 },
+    Spec { kind: .All, arity: 2 },
+    Spec { kind: .Any, arity: 2 },
+    Spec { kind: .All, arity: 1 },
+    Spec { kind: .Any, arity: 1 },
+    Spec { kind: .All, arity: 0 },
+    Spec { kind: .Any, arity: 0 },
+    Spec { kind: .Nth, arity: 2 },
+    Spec { kind: .First, arity: 0 },
+    Spec { kind: .Last, arity: 0 },
+    Spec { kind: .Nth, arity: 1 },
+    Spec { kind: .Combinations, arity: 0 },
+    Spec { kind: .Combinations, arity: 1 },
+    Spec { kind: .Transpose, arity: 0 },
+    Spec { kind: .In, arity: 1 },
+    Spec { kind: .Inside, arity: 1 },
+    Spec { kind: .Repeat, arity: 1 },
+    Spec { kind: .Inputs, arity: 0 },
+    Spec { kind: .AsciiDowncase, arity: 0 },
+    Spec { kind: .AsciiUpcase, arity: 0 },
+    Spec { kind: .TruncateStream, arity: 1 },
+    Spec { kind: .Fromstream, arity: 1 },
+    Spec { kind: .Tostream, arity: 0 },
+    Spec { kind: .Walk, arity: 1 },
+    Spec { kind: .Pick, arity: 1 },
+    Spec { kind: .Debug, arity: 1 },
+    Spec { kind: .IndexStream, arity: 2 },
+    Spec { kind: .IndexStream, arity: 1 },
+    Spec { kind: .JoinIndex, arity: 2 },
+    Spec { kind: .JoinIndex, arity: 3 },
+    Spec { kind: .JoinIndex, arity: 4 },
+    Spec { kind: .InStream, arity: 1 },
+    Spec { kind: .InStream, arity: 2 },
+    Spec { kind: .Builtins, arity: 0 },
+]
+
+priv const EXTENSIONS: [Spec; 2] = [
+    Spec { kind: .LeafPaths, arity: 0 },
+    Spec { kind: .RecurseDown, arity: 0 },
+]
+
+priv fn find_builtin(name: str, count: u64) -> Option<Builtin> {
+    for spec in BUILTINS {
+        if spec.arity == count && builtin_name(spec.kind) == name { return .Some(spec.kind) }
+    }
+    for spec in EXTENSIONS {
+        if spec.arity == count && builtin_name(spec.kind) == name { return .Some(spec.kind) }
+    }
+    .None
+}
+
+/// The source spelling of a builtin. `std.Name` derives snake_case, which cannot say jq's
+/// upper-case SQL-ish names, so this one table states those three.
+priv fn builtin_name(kind: Builtin) -> str {
+    if kind is Builtin.InStream { "IN" }
+    else if kind is Builtin.IndexStream { "INDEX" }
+    else if kind is Builtin.JoinIndex { "JOIN" }
+    else { kind.name() }
+}

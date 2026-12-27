@@ -1,0 +1,393 @@
+/// Zero-copy GGUF v2/v3 typed KV metadata reader (`caps: []`, zero `unsafe`, zero FFI).
+///
+/// Every lookup and iterator step except [[KvEntry.to_str]] and [[get_str]] performs zero heap
+/// allocations and no intermediate map or string construction.
+namespace gguf
+
+/// Located GGUF KV metadata entry: its key byte span, decoded wire type, and starting byte
+/// offset of the value payload in `buf`.
+@derive(Copy, Eq, Show)
+pub struct KvEntry {
+    pub key: Span,
+    pub value_type: ValueType,
+    pub value_offset: u64,
+}
+
+/// Header of a GGUF `Array` KV entry. `data_offset` points to the first element in `buf`;
+/// `data_offset <= buf.len()`, and element payloads are not eagerly scanned.
+@derive(Copy, Eq, Show)
+pub struct ArrayInfo {
+    pub elem_type: ValueType,
+    pub count: u64,
+    pub data_offset: u64,
+}
+
+/// Result of reading a length-prefixed GGUF string at a byte offset.
+@derive(Copy, Eq, Show)
+pub struct StrRead {
+    pub span: Span,
+    pub next: u64,
+}
+
+/// Zero-allocation forward cursor over a GGUF file's KV metadata entries.
+///
+/// Constructed with [[KvIter.new]]; each call to [[KvIter.next]] borrows the GGUF buffer slice
+/// and yields the next [[KvEntry]] in wire order in a single `O(header)` pass. The previous
+/// entry's value payload is skipped lazily on the next call so stopping early on a match (such as
+/// in [[find_kv_bytes]]) does not scan a large matched array.
+@derive(Copy, Eq, Show)
+pub struct KvIter {
+    priv pos: u64,
+    priv remaining: u64,
+    priv pending_skip: Option<ValueType>,
+}
+
+priv fn KvIter.from_count(n_kv: u64) -> KvIter {
+    KvIter { pos: HEADER_SIZE, remaining: n_kv, pending_skip: .None }
+}
+
+/// Creates a [[KvIter]] positioned at the first KV entry (byte offset 24).
+///
+/// Returns an empty iterator if `info.status != Status.Ok` or `info.kv_count > MAX_KV`.
+pub fn KvIter.new(info: Info) -> KvIter {
+    if !info.is_ok() || info.kv_count > MAX_KV {
+        return KvIter.from_count(0)
+    }
+    KvIter.from_count(info.kv_count)
+}
+
+/// Returns how many KV entries remain unread (drops to `0` on exhaustion or error).
+pub fn KvIter.remaining(it: KvIter) -> u64 {
+    it.remaining
+}
+
+/// Advances to and returns the next KV entry header from `buf`.
+///
+/// Skips the previous entry's value payload lazily before decoding the next key and value tag.
+/// Returns `None` and fuses `it` to empty when exhausted or if `buf` is truncated or malformed
+/// before the next entry.
+pub fn KvIter.next(mut it: KvIter, buf: [u8]) -> Option<KvEntry> {
+    if it.remaining == 0 {
+        return .None
+    }
+    let .Some(r) = reader_at(buf, it.pos) else {
+        it.remaining = 0
+        it.pending_skip = .None
+        return .None
+    }
+    if it.pending_skip is .Some(prev_ty) {
+        if skip_value_checked(mut r, prev_ty, 0) != .Ok {
+            it.remaining = 0
+            it.pending_skip = .None
+            return .None
+        }
+        it.pending_skip = .None
+    }
+    match read_kv_head(mut r) {
+        .Ok { entry } => {
+            it.pos = entry.value_offset
+            it.remaining = it.remaining - 1
+            it.pending_skip = .Some(entry.value_type)
+            .Some(entry)
+        },
+        .Err { .. } => {
+            it.remaining = 0
+            it.pending_skip = .None
+            .None
+        },
+    }
+}
+
+/// Reads a GGUF `u64`-length-prefixed string starting at `pos` in `buf`, enforcing `max_len`.
+/// Returns `None` if `pos` is out of bounds, the prefix is truncated, or `len > max_len`.
+pub fn read_str_span(buf: [u8], pos: u64, max_len: u64) -> Option<StrRead> {
+    let .Some(r) = reader_at(buf, pos) else { return .None }
+    match read_str_checked(mut r, max_len) {
+        .Ok { span } => .Some(StrRead { span, next: r.pos() }),
+        .LimitExceeded | .NeedMoreBytes => .None,
+    }
+}
+
+/// Validates and skips one GGUF KV value of type `ty` starting at `pos` in `buf` without allocating.
+/// Returns the byte offset immediately after the value, or `None` on malformed/truncated input.
+pub fn skip_value(buf: [u8], pos: u64, ty: ValueType) -> Option<u64> {
+    let .Some(r) = reader_at(buf, pos) else { return .None }
+    if skip_value_checked(mut r, ty, 0) != .Ok {
+        return .None
+    }
+    .Some(r.pos())
+}
+
+/// Locates a GGUF KV entry by exact key bytes without allocating, stopping as soon as the key
+/// matches (without scanning a large matched array payload).
+pub fn find_kv_bytes(buf: [u8], key: [u8]) -> Option<KvEntry> {
+    if key.len() > MAX_KEY_LEN {
+        return .None
+    }
+    let .Some(n_kv) = read_kv_count(buf) else { return .None }
+    let it = KvIter.from_count(n_kv)
+    while it.next(buf) is .Some(entry) {
+        if span_eq_bytes(buf, entry.key, key) {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+/// Locates a GGUF KV entry by exact UTF-8 key name without allocating.
+pub fn find_kv(buf: [u8], key: str) -> Option<KvEntry> {
+    find_kv_bytes(buf, key)
+}
+
+/// Decodes a `u8` value from `entry` (accepting `Uint8`, or `Int8` when non-negative).
+pub fn KvEntry.as_u8(entry: KvEntry, buf: [u8]) -> Option<u8> {
+    match entry.value_type {
+        .Uint8 => read_u8(buf, entry.value_offset),
+        .Int8 => {
+            let .Some(raw) = read_u8(buf, entry.value_offset) else { return .None }
+            if (raw & 0x80) != 0 { .None } else { .Some(raw) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes an `i8` value from `entry` (accepting `Int8`, or `Uint8` when `<= 0x7F`).
+pub fn KvEntry.as_i8(entry: KvEntry, buf: [u8]) -> Option<i8> {
+    match entry.value_type {
+        .Int8 => {
+            let .Some(raw) = read_u8(buf, entry.value_offset) else { return .None }
+            .Some(raw.to_i8())
+        },
+        .Uint8 => {
+            let .Some(raw) = read_u8(buf, entry.value_offset) else { return .None }
+            if raw > 0x7F { .None } else { .Some(raw.to_i8()) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a `u16` value from `entry` (accepting `Uint16`, or `Int16` when non-negative).
+pub fn KvEntry.as_u16(entry: KvEntry, buf: [u8]) -> Option<u16> {
+    match entry.value_type {
+        .Uint16 => read_u16_le(buf, entry.value_offset),
+        .Int16 => {
+            let .Some(raw) = read_u16_le(buf, entry.value_offset) else { return .None }
+            if (raw & 0x8000) != 0 { .None } else { .Some(raw) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes an `i16` value from `entry` (accepting `Int16`, or `Uint16` when `<= 0x7FFF`).
+pub fn KvEntry.as_i16(entry: KvEntry, buf: [u8]) -> Option<i16> {
+    match entry.value_type {
+        .Int16 => {
+            let .Some(raw) = read_u16_le(buf, entry.value_offset) else { return .None }
+            .Some(raw.to_i16())
+        },
+        .Uint16 => {
+            let .Some(raw) = read_u16_le(buf, entry.value_offset) else { return .None }
+            if raw > 0x7FFF { .None } else { .Some(raw.to_i16()) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a `u32` value from `entry` (accepting `Uint32`, or `Int32` when non-negative).
+pub fn KvEntry.as_u32(entry: KvEntry, buf: [u8]) -> Option<u32> {
+    match entry.value_type {
+        .Uint32 => read_u32_le(buf, entry.value_offset),
+        .Int32 => {
+            let .Some(raw) = read_u32_le(buf, entry.value_offset) else { return .None }
+            if (raw & 0x8000_0000) != 0 { .None } else { .Some(raw) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes an `i32` value from `entry` (accepting `Int32`, or `Uint32` when `<= 0x7FFF_FFFF`).
+pub fn KvEntry.as_i32(entry: KvEntry, buf: [u8]) -> Option<i32> {
+    match entry.value_type {
+        .Int32 => {
+            let .Some(raw) = read_u32_le(buf, entry.value_offset) else { return .None }
+            .Some(raw.to_i32())
+        },
+        .Uint32 => {
+            let .Some(raw) = read_u32_le(buf, entry.value_offset) else { return .None }
+            if raw > 0x7FFF_FFFF { .None } else { .Some(raw.to_i32()) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a `u64` value from `entry` (accepting `Uint64`, or `Int64` when non-negative).
+pub fn KvEntry.as_u64(entry: KvEntry, buf: [u8]) -> Option<u64> {
+    match entry.value_type {
+        .Uint64 => read_u64_le(buf, entry.value_offset),
+        .Int64 => {
+            let .Some(raw) = read_u64_le(buf, entry.value_offset) else { return .None }
+            if (raw & 0x8000_0000_0000_0000) != 0 { .None } else { .Some(raw) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes an `i64` value from `entry` (accepting `Int64`, or `Uint64` when `<= 0x7FFF_FFFF_FFFF_FFFF`).
+pub fn KvEntry.as_i64(entry: KvEntry, buf: [u8]) -> Option<i64> {
+    match entry.value_type {
+        .Int64 => {
+            let .Some(raw) = read_u64_le(buf, entry.value_offset) else { return .None }
+            .Some(raw.to_i64())
+        },
+        .Uint64 => {
+            let .Some(raw) = read_u64_le(buf, entry.value_offset) else { return .None }
+            if raw > 0x7FFF_FFFF_FFFF_FFFF { .None } else { .Some(raw.to_i64()) }
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a `Float32` value from `entry` as an IEEE-754 `f32` (preserving bit patterns).
+pub fn KvEntry.as_f32(entry: KvEntry, buf: [u8]) -> Option<f32> {
+    if entry.value_type != .Float32 {
+        return .None
+    }
+    let .Some(bits) = read_u32_le(buf, entry.value_offset) else { return .None }
+    .Some(std.f32.from_bits(bits))
+}
+
+/// Decodes a `Float64` value from `entry` as an IEEE-754 `f64` (preserving bit patterns).
+pub fn KvEntry.as_f64(entry: KvEntry, buf: [u8]) -> Option<f64> {
+    if entry.value_type != .Float64 {
+        return .None
+    }
+    let .Some(bits) = read_u64_le(buf, entry.value_offset) else { return .None }
+    .Some(std.f64.from_bits(bits))
+}
+
+/// Decodes a `Bool` value from `entry` (`0` = `false`, `1` = `true`; any other byte returns `None`).
+pub fn KvEntry.as_bool(entry: KvEntry, buf: [u8]) -> Option<bool> {
+    if entry.value_type != .Bool {
+        return .None
+    }
+    let .Some(b) = read_u8(buf, entry.value_offset) else { return .None }
+    if b > 1 { .None } else { .Some(b == 1) }
+}
+
+/// Returns the byte `Span` of a `String` entry without allocating or validating UTF-8.
+pub fn KvEntry.as_str_span(entry: KvEntry, buf: [u8]) -> Option<Span> {
+    if entry.value_type != .String {
+        return .None
+    }
+    let .Some(sr) = read_str_span(buf, entry.value_offset, MAX_STR_LEN) else { return .None }
+    .Some(sr.span)
+}
+
+/// Reads and UTF-8-validates a `String` entry into an owned `str`.
+pub fn KvEntry.to_str(entry: KvEntry, buf: [u8]) -> Option<str> {
+    let .Some(span) = entry.as_str_span(buf) else { return .None }
+    span.to_str(buf)
+}
+
+/// Reads the header of an `Array` entry in O(1), returning `None` if wrong type,
+/// truncated, unknown element type, or `count > MAX_ARRAY_LEN`.
+pub fn KvEntry.as_array_info(entry: KvEntry, buf: [u8]) -> Option<ArrayInfo> {
+    if entry.value_type != .Array {
+        return .None
+    }
+    let .Some(r) = reader_at(buf, entry.value_offset) else { return .None }
+    let elem_type = match read_kv_value_type(mut r) {
+        .Ok { value_type } => value_type,
+        .Err { .. } => return .None,
+    }
+    let .Some(count) = r.u64_le() else { return .None }
+    if count > MAX_ARRAY_LEN {
+        return .None
+    }
+    .Some(ArrayInfo { elem_type, count, data_offset: r.pos() })
+}
+
+/// Reads a `u8` KV entry (accepting `Uint8`, or `Int8` when non-negative).
+pub fn get_u8(buf: [u8], key: str) -> Option<u8> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_u8(buf)
+}
+
+/// Reads an `i8` KV entry (accepting `Int8`, or `Uint8` when `<= 0x7F`).
+pub fn get_i8(buf: [u8], key: str) -> Option<i8> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_i8(buf)
+}
+
+/// Reads a `u16` KV entry (accepting `Uint16`, or `Int16` when non-negative).
+pub fn get_u16(buf: [u8], key: str) -> Option<u16> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_u16(buf)
+}
+
+/// Reads an `i16` KV entry (accepting `Int16`, or `Uint16` when `<= 0x7FFF`).
+pub fn get_i16(buf: [u8], key: str) -> Option<i16> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_i16(buf)
+}
+
+/// Reads a `u32` KV entry (accepting `Uint32`, or `Int32` when non-negative).
+pub fn get_u32(buf: [u8], key: str) -> Option<u32> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_u32(buf)
+}
+
+/// Reads an `i32` KV entry (accepting `Int32`, or `Uint32` when `<= 0x7FFF_FFFF`).
+pub fn get_i32(buf: [u8], key: str) -> Option<i32> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_i32(buf)
+}
+
+/// Reads a `u64` KV entry (accepting `Uint64`, or `Int64` when non-negative).
+pub fn get_u64(buf: [u8], key: str) -> Option<u64> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_u64(buf)
+}
+
+/// Reads an `i64` KV entry (accepting `Int64`, or `Uint64` when `<= 0x7FFF_FFFF_FFFF_FFFF`).
+pub fn get_i64(buf: [u8], key: str) -> Option<i64> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_i64(buf)
+}
+
+/// Reads a `Float32` KV entry as an IEEE-754 `f32` (preserving bit patterns).
+pub fn get_f32(buf: [u8], key: str) -> Option<f32> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_f32(buf)
+}
+
+/// Reads a `Float64` KV entry as an IEEE-754 `f64` (preserving bit patterns).
+pub fn get_f64(buf: [u8], key: str) -> Option<f64> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_f64(buf)
+}
+
+/// Reads a `Bool` KV entry (`0` = `false`, `1` = `true`; any other byte returns `None`).
+pub fn get_bool(buf: [u8], key: str) -> Option<bool> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_bool(buf)
+}
+
+/// Returns the byte `Span` of a `String` KV entry without allocating or validating UTF-8.
+pub fn get_str_span(buf: [u8], key: str) -> Option<Span> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_str_span(buf)
+}
+
+/// Reads and UTF-8-validates a `String` KV entry into an owned `str`.
+pub fn get_str(buf: [u8], key: str) -> Option<str> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.to_str(buf)
+}
+
+/// Reads the header of an `Array` KV entry in O(1), returning `None` if absent, wrong type,
+/// truncated, unknown element type, or `count > MAX_ARRAY_LEN`.
+pub fn get_array_info(buf: [u8], key: str) -> Option<ArrayInfo> {
+    let .Some(entry) = find_kv(buf, key) else { return .None }
+    entry.as_array_info(buf)
+}

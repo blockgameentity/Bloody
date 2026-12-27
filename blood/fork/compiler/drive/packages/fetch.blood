@@ -1,0 +1,668 @@
+namespace blood.drive;
+
+/// Parsed operands for `blood pkg add`.
+pub struct PkgAddRequest {
+    spec: str
+    name: Option<str> = Option.None
+    test_only: bool = false
+    path: Option<str> = Option.None
+    tag: Option<str> = Option.None
+    branch: Option<str> = Option.None
+    rev: Option<str> = Option.None
+    hash: Option<str> = Option.None
+    caps: Vec<blood.drive_core.Cap> = []
+    allow_ffi: bool = false
+    allow_callbacks: Vec<str> = []
+    dry_run: bool = false
+}
+
+/// Parsed operands for `blood pkg remove`.
+pub struct PkgRemoveRequest {
+    name: str
+    test_only: bool = false
+    dry_run: bool = false
+}
+
+/// Parsed operands for `blood pkg update`.
+pub struct PkgUpdateRequest {
+    name: Option<str> = Option.None
+    dry_run: bool = false
+}
+
+pub enum PkgRequest {
+    Lock
+    Fetch
+    Add { req: PkgAddRequest }
+    Remove { req: PkgRemoveRequest }
+    Update { req: PkgUpdateRequest }
+    Why { name: str }
+    Info { name: str }
+    Search { query: str }
+}
+
+/// Ordered absolute `git.exe` candidates on Windows: an explicit absolute `BLOOD_GIT` override
+/// when set (rejecting relative overrides), else each absolute `PATH` directory (skipping empty,
+/// `.`, and relative CWD entries so `CreateProcessW` can never be hijacked by a repo's `./git.exe`).
+priv fn pkg_win_git_candidates(override_path: str, path_env: str) -> Vec<str> {
+    let ov = override_path.trim()
+    if ov != "" {
+        return if blood.drive_core.path_is_abs(ov) { [ov.clone()] } else { [] }
+    }
+    let out: Vec<str> = []
+    for raw_entry in path_env.split(";") {
+        let dir = raw_entry.trim()
+        if dir.len() >= 2 && dir.byte(0) == '"' && dir.byte(dir.len() - 1) == '"' {
+            dir = dir[1u64..dir.len() - 1].trim()
+        }
+        if !blood.drive_core.path_is_abs(dir) { continue }
+        let sep = if dir.len() > 0 && blood.drive_core.path_is_sep(dir.byte(dir.len() - 1)) { "" } else { "\\" }
+        out.push("${dir}${sep}git.exe")
+    }
+    out
+}
+
+/// Run `git` through the hardened bare-cache runner (`pkg_git_exe`, isolated environment, HTTPS
+/// transport only, no hooks/submodules/symlinks).
+priv fn pkg_git(args: Vec<str>) -> str needs { std.os.Libc } fails { PkgFault } { pkg_cache_git(args, PkgGitProto.Https)? }
+
+/// Whether `target` is exactly the join of `root` and `path` under `flavor`: `Fs.resolve`
+/// spells separators the host's way (a Windows target reads `\\` where the lexical join reads
+/// `/`), so the join is normalized under the same flavor before the two are compared.
+pub fn pkg_subtree_at(flavor: std.path.PathFlavor, root: str, path: str, target: str) -> bool {
+    target == std.path.normalize_in(flavor, "$root/$path")
+}
+
+/// Map mirror-export subpath faults to the subdirectory error wording without leaking temp paths.
+/// Returns `Option.None` for any other fault so callers can apply override redaction.
+priv fn pkg_export_subpath_fault(path: str, why: str) -> Option<PkgFault> {
+    if path != "" {
+        if why.starts_with("Git subpath '$path' does not exist") {
+            return Option.Some(PkgFault { why: "package subdirectory $path in the fetched repository: NotFound" })
+        }
+        if why.starts_with("Git subpath '$path' is not a directory") {
+            return Option.Some(PkgFault { why: "package subdirectory is not a directory: $path" })
+        }
+        if why.starts_with("unsafe Git export subpath:") {
+            return Option.Some(PkgFault { why: "unsafe package subdirectory: $path" })
+        }
+    }
+    Option.None
+}
+
+/// One fetch pass's resolved Git mirror revisions, one per `(url, rev, exact_ref, file access)`:
+/// backed by the persistent `flock`-guarded bare blobless mirrors under `$cache/git/<64hex>.git`.
+/// Any per-pass workspace manifest skeletons live under `scratch` (inside the host temp directory
+/// when `access` is `.ReadOnly`, which callers pair with `offline: true`) and are removed whole by
+/// `pkg_checkouts_drop` when the pass ends.
+pub struct PkgCheckouts {
+    priv scratch: str = ""
+    priv held: Vec<PkgCheckout> = []
+    priv next: u64 = 0
+    priv offline: bool = false
+    priv access: blood.host.CacheAccess = .ReadWrite
+}
+
+/// Create a temporary directory inside `cache` for writable passes, or inside the host temp
+/// directory for `.ReadOnly` passes so a read-only cache is never mutated.
+priv fn pkg_pass_temp_dir(
+    cache: str,
+    access: blood.host.CacheAccess,
+    prefix: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    match access {
+        .ReadOnly => std.os.temp_dir(blood.drive_core.host_temp_dir(), prefix)?
+        .ReadWrite => std.os.temp_dir(cache, prefix)?
+    }
+}
+
+/// Refusal when a `.ReadOnly` pass would need to publish, restage, or write a receipt in `cache`.
+priv fn pkg_readonly_pass_fault(cache: str, dep_name: str) -> PkgFault needs { std.os.Libc } {
+    if !blood.drive_core.is_cache_dir_usable(cache, [], .ReadWrite) {
+        return pkg_readonly_cache_fault(cache)
+    }
+    PkgFault {
+        why: "package '$dep_name' is not fully cached in '$cache'; re-run without --dry-run",
+    }
+}
+
+/// One resolved revision of a pass: the persistent bare mirror path at `repo`, its canonical
+/// checkout specifier (`rev`, plus `exact_ref` when resolved as an exact `tag`/`branch` ref rather
+/// than an arbitrary revision spec), its resolved 40-char commit SHA, and an optional lazily
+/// exported workspace-manifest skeleton directory (`ws_root`) when `ws_checked` is true.
+pub struct PkgCheckout { url: str, rev: str, allow_file: bool, repo: str, commit: str = "", exact_ref: bool = false, ws_checked: bool = false, ws_root: str = "" }
+
+priv fn pkg_normalize_github_dep_list(deps: Vec<blood.drive_core.DepSpec>) -> Vec<blood.drive_core.DepSpec> fails { PkgFault } {
+    let out: Vec<blood.drive_core.DepSpec> = []
+    for d in deps {
+        match d.source {
+            blood.drive_core.DepSource.Git { url, rev, tag, branch, version, hash, path } if url.starts_with("github:") => {
+                let selectors: u64 = (if rev != "" { 1u64 } else { 0u64 }) + (if tag != "" { 1u64 } else { 0u64 }) + (if branch != "" { 1u64 } else { 0u64 })
+                if selectors > 1u64 { fail PkgFault { why: "dependency '${d.name}' may set at most one of rev, tag, or branch" } }
+                let (g_url, g_rev, g_tag, g_branch) = pkg_normalize_github_git_source(url, rev, tag, branch)?
+                out.push(blood.drive_core.DepSpec {
+                    source: blood.drive_core.DepSource.Git { url: g_url, rev: g_rev, tag: g_tag, branch: g_branch, version: version.clone(), hash: hash.clone(), path: path.clone() },
+                    ..d.clone()
+                })
+            }
+            _ => out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Remove a pass's scratch directory (keeping persistent bare mirrors under `$cache/git/`).
+pub fn pkg_checkouts_drop(pass: PkgCheckouts) needs { std.os.Libc } {
+    pkg_git_remove_tree(pass.scratch)
+}
+
+/// Resolve `d` into `(rev_spec, exact_ref)`. A recorded 40-char `d.commit` pins the checkout
+/// directly unless `d` is an unresolved `tag`/`branch` selector; explicit `tag`/`branch` selectors
+/// resolve as exact full refs (`refs/tags/<t>`, `refs/heads/<b>`) in the bare mirror with
+/// `branch: "HEAD"` refused so Git never follows the remote's default-branch symref or re-prefixes.
+priv fn pkg_checkout_spec(d: blood.drive_core.LockedDep) -> (str, bool) fails { PkgFault } {
+    let unresolved_ref = d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev)
+    if !unresolved_ref && blood.drive_core.pkg_commit_sha_ok(d.commit) {
+        return (d.commit.clone(), false)
+    }
+    if unresolved_ref {
+        if d.rev == d.ref && d.rev.starts_with("refs/heads/") {
+            let branch = d.rev[11u64..d.rev.len()]
+            if branch == "HEAD" || !blood.drive_core.pkg_git_ref_name_ok(branch) {
+                fail PkgFault { why: "unsafe or invalid Git branch: $branch" }
+            }
+            return (d.rev.clone(), true)
+        }
+        if d.rev == d.ref && d.rev.starts_with("refs/tags/") {
+            let tag = d.rev[10u64..d.rev.len()]
+            if !blood.drive_core.pkg_git_ref_name_ok(tag) {
+                fail PkgFault { why: "unsafe or invalid Git tag: $tag" }
+            }
+            return (d.rev.clone(), true)
+        }
+        fail PkgFault { why: "unsafe or invalid Git ref: ${d.ref}" }
+    }
+    (d.rev.clone(), false)
+}
+
+priv const PKG_OFFICIAL_OVERRIDE_LABEL: str = "configured official repository override"
+
+/// Whether `fetch_url` redirects the canonical official repository `canonical_url` to a
+/// different endpoint (via `BLOOD_PKG_OFFICIAL_REPO` or `BLOOD_TOOLCHAIN_REPO`).
+priv fn pkg_is_official_override(canonical_url: str, fetch_url: str) -> bool {
+    pkg_is_official_url(canonical_url) && !pkg_is_official_url(fetch_url)
+}
+
+/// Map a raw Git/export `PkgFault` for `canonical_url` -> `fetch_url`: when `canonical_url` is
+/// overridden to a non-official endpoint, replace arbitrary Git/libcurl stderr with the fixed
+/// operation-specific `override_why` (preventing leaks of credentials, credential-stripped URLs,
+/// bare hostnames, or `file://` local paths). Otherwise preserve `why` unchanged.
+priv fn pkg_override_fault(canonical_url: str, fetch_url: str, why: str, override_why: str) -> PkgFault {
+    if pkg_is_official_override(canonical_url, fetch_url) {
+        return PkgFault { why: override_why.clone() }
+    }
+    PkgFault { why: why.clone() }
+}
+
+/// Unwrap an untrusted Git/mirror `Result`, mapping `PkgFault` through `pkg_override_fault`
+/// so official-source overrides never leak raw stderr, credentials, hostnames, or local paths.
+/// Keep trusted validation and mismatch faults outside `outcome`.
+priv fn pkg_git_redacted<T>(canonical_url: str, fetch_url: str, override_why: str, move outcome: Result<T, PkgFault>) -> T fails { PkgFault } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(PkgFault { why }) => fail pkg_override_fault(canonical_url, fetch_url, why, override_why)
+    }
+}
+
+/// Ensure `d.url`'s persistent bare mirror exists and resolve `d`'s commit once per
+/// `(url, spec, exact_ref, file access)` (or share an existing entry matching an explicit 40-char
+/// SHA), returning the index into `pass.held`.
+priv fn pkg_checkout_index(mut pass: PkgCheckouts, cache: str, d: blood.drive_core.LockedDep, allow_file: bool) -> u64 needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let (rev_spec, exact_ref) = pkg_checkout_spec(d)?
+    let want_is_sha = !exact_ref && blood.drive_core.pkg_commit_sha_ok(rev_spec)
+    for i in 0..pass.held.len() {
+        let c = pass.held[i]
+        if c.url == d.url && c.allow_file == allow_file && ((c.exact_ref == exact_ref && c.rev == rev_spec) || (want_is_sha && c.commit == rev_spec)) {
+            return i
+        }
+    }
+    let fetch_url = pkg_fetch_url(d.url)
+    let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
+    let mirror_why = if pass.offline {
+        "Git mirror unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to fetch ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    }
+    let mirror = pkg_git_redacted(d.url, fetch_url, mirror_why, try pkg_git_ensure_mirror(cache, fetch_url, pass.offline, local))?
+    if exact_ref {
+        let is_sym = try {
+            let _ = pkg_cache_git(["--git-dir", mirror.clone(), "symbolic-ref", "--quiet", "--", rev_spec.clone()], PkgGitProto.None)?
+            true
+        } catch {
+            PkgFault { .. } => false
+        }
+        if is_sym {
+            fail PkgFault { why: "Git ref must not be a symbolic ref: ${d.ref}" }
+        }
+    }
+    let rev_why = if pass.offline {
+        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to resolve Git revision '${rev_spec}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    }
+    let commit = pkg_git_redacted(
+        d.url, fetch_url, rev_why,
+        try pkg_git_resolve_rev(cache, fetch_url, rev_spec, pass.offline, local, pass.access),
+    )?
+    if !blood.drive_core.pkg_commit_sha_ok(commit) {
+        fail PkgFault { why: "invalid Git commit SHA for ${d.name}: $commit" }
+    }
+    if pass.scratch == "" { pass.scratch = pkg_pass_temp_dir(cache, pass.access, "fetch")? }
+    let idx = pass.held.len()
+    pass.held.push(PkgCheckout { url: d.url.clone(), rev: rev_spec, allow_file, repo: mirror, commit, exact_ref })
+    idx
+}
+
+/// Resolve `d.url` through its persistent bare mirror, returning `(mirror_dir, commit_sha)`.
+priv fn pkg_checkout(mut pass: PkgCheckouts, cache: str, d: blood.drive_core.LockedDep, allow_file: bool) -> (str, str) needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    let idx = pkg_checkout_index(mut pass, cache, d, allow_file)?
+    (pass.held[idx].repo.clone(), pass.held[idx].commit.clone())
+}
+
+/// Fetch one locked dependency. `is_direct` is the caller's word that this edge is a root
+/// declaration (the only edge allowed to name a local checkout).
+priv fn pkg_fetch_one(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
+    let pass = PkgCheckouts {}
+    defer { pkg_checkouts_drop(pass) }
+    pkg_fetch_in(cache, dep, is_direct, mut pass)?
+}
+
+/// `pkg_fetch_one` inside a fetch pass: a dependency whose `(url, rev)` an earlier one of `pass`
+/// already checked out selects its subtree from that checkout rather than cloning again.
+pub fn pkg_fetch_in(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, mut pass: PkgCheckouts) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
+    pkg_fetch_in_with(cache, dep, is_direct, false, "", mut pass)?
+}
+
+/// Persist a verified `.tag-*` receipt. On a read-only or write-denied cache, fails with an
+/// explicit `PkgFault` naming the package, receipt path, and cache so `pkg_fetch_in` and
+/// `pkg_resolve_graph` agree with `pkg_verify_receipt` instead of succeeding and failing later
+/// with a self-referential missing-receipt error.
+priv fn pkg_official_tag_receipt_backfill(cache: str, dep_name: str, url: str, tag_ref: str, commit: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    try {
+        pkg_official_tag_receipt_write(cache, url, tag_ref, commit)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !pkg_git_lock_write_denied(kind) { fail std.sys.IoError { kind, path } }
+            fail PkgFault { why: "cannot write release tag receipt '$path' for '$dep_name' in read-only cache '$cache'; make the cache writable or run blood pkg fetch with a writable BLOOD_PKG_CACHE" }
+        }
+    }
+}
+
+/// A package locked to a release tag must match the commit that tag resolves to.
+/// Hosts may serve fork or pull-request commits under the upstream repository URL, so without this
+/// check a `package.lock` entry could keep a `refs/tags/*` label while pinning a different commit.
+/// Under `.ReadOnly`, a missing `.tag-*` receipt fails up front instead of backfilling so fetch
+/// and resolve stay aligned with `pkg_verify_receipt`.
+priv fn pkg_official_tag_check(
+    cache: str,
+    d: blood.drive_core.LockedDep,
+    offline: bool,
+    allow_file: bool,
+    access: blood.host.CacheAccess,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    if !pkg_official_tag_needs_check(d) { return }
+    if d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
+        fail PkgFault { why: "unsafe or invalid Git revision: ${d.ref}" }
+    }
+    if pkg_official_tag_receipt_matches(cache, d) { return }
+    let fetch_url = pkg_fetch_url(d.url)
+    let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
+    let override_why = if offline {
+        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    }
+    let mirror_hit: PkgGitMirrorLookup = if !offline && cache != "" {
+        pkg_git_redacted(d.url, fetch_url, override_why, try {
+            pkg_git_lookup_mirror_shared(cache, fetch_url, .Ref(d.ref.clone()), access)?
+        })?
+    } else { .Absent }
+    let tagged = if mirror_hit is .Hit(sha) && sha == d.rev {
+        d.rev.clone()
+    } else {
+        if !offline && cache != ""
+            && blood.drive_core.is_cache_dir_usable(cache, ["git"], .ReadOnly)
+            && !blood.drive_core.is_cache_dir_usable(cache, ["git"], .ReadWrite) {
+            fail pkg_readonly_cache_fault(cache)
+        }
+        pkg_git_redacted(d.url, fetch_url, override_why, try {
+            pkg_git_resolve_rev(cache, fetch_url, d.ref, offline, local, access)?
+        })?
+    }
+    if tagged != d.rev {
+        fail PkgFault { why: "package.lock says '${d.name}' is from ${d.ref[10u64..d.ref.len()]}, but its commit ${d.rev[0..12]} is not that release (${tagged[0..12]}); run blood pkg lock" }
+    }
+    match access {
+        .ReadOnly => fail pkg_readonly_pass_fault(cache, d.name)
+        .ReadWrite => pkg_official_tag_receipt_backfill(cache, d.name, d.url, d.ref, d.rev)?
+    }
+}
+
+priv fn pkg_cache_legacy_nested(why: str) -> bool {
+    why.starts_with("nested package directory in staged package: ")
+}
+
+priv fn pkg_cache_restage_fault(dest: str, code: i32) -> PkgFault {
+    PkgFault { why: "cannot restage legacy nested package cache '$dest' (errno $code); remove it and run blood pkg fetch again" }
+}
+
+priv fn pkg_cache_conflict_fault(path: str) -> PkgFault {
+    PkgFault { why: "package cache tree does not match its expected source pin; conflicting tree preserved at $path" }
+}
+
+/// Source-mode verification includes only entries that belong to the original package pin.
+priv fn pkg_cache_source_pin_matches(path: str, hash: str) -> bool needs { std.os.Libc } {
+    let got = try { pkg_tree_at(path)? } catch { PkgFault { .. } => return false }
+    "blake3:${got.hex()}" == hash
+}
+
+priv struct PkgCachePrevious { dir: str, tree: str }
+
+/// Publish after the old tree has moved to `previous`. Any failure that leaves the old tree in
+/// its backup preserves that backup and names it in the error.
+priv fn pkg_cache_publish_previous(staged: str, dest: str, previous: PkgCachePrevious, mut preserve_previous: bool) needs { std.os.Libc } fails { PkgFault } {
+    // Displacement has already happened: preservation is the default until an outcome proves
+    // that the backup was restored or its replacement was published and verified.
+    preserve_previous = true
+    let publish_code = try { std.os.rename(staged, dest)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if publish_code == 0 { return }
+    let occupied = std.os.exists(dest) catch {
+        std.os.Errno { code } => fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code, probe errno $code); previous cache tree preserved at ${previous.tree}" }
+    }
+    if !occupied {
+        let rollback_code = try { std.os.rename(previous.tree, dest)?; 0 } catch {
+            std.os.Errno { code } => code
+        }
+        if rollback_code == 0 {
+            preserve_previous = false
+            fail pkg_cache_restage_fault(dest, publish_code)
+        }
+        preserve_previous = true
+        fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code, rollback errno $rollback_code); previous cache tree preserved at ${previous.tree}" }
+    }
+    preserve_previous = true
+    fail PkgFault { why: "cannot restage legacy nested package cache '$dest' (publish errno $publish_code); previous cache tree preserved at ${previous.tree}" }
+}
+
+/// Replace a legacy nested cache entry only after its staged, pinned replacement is complete.
+/// Revalidate the displaced source-mode tree before deleting it, and preserve every conflict.
+priv fn pkg_cache_restage_nested(cache: str, staged: str, hash: str, mut cleanup_staged: bool) needs { std.os.Libc } fails { PkgFault } {
+    let dest = "$cache/${hash[7..hash.len()]}"
+    if !pkg_cache_source_pin_matches(dest, hash) { fail pkg_cache_conflict_fault(dest) }
+    pkg_seal_dir_mode(staged)?
+    if !(std.os.target() is .Windows | .Wasm) {
+        try { std.os.exchange(staged, dest)? } catch {
+            std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+        }
+        if !pkg_cache_source_pin_matches(staged, hash) {
+            cleanup_staged = false
+            fail pkg_cache_conflict_fault(staged)
+        }
+        pkg_git_remove_tree(staged)
+        return
+    }
+
+    // Windows has no directory exchange. Keep the previous entry until the staged rename
+    // succeeds, and restore it if publication fails without a competing entry taking its place.
+    let previous_dir = try { std.os.temp_dir(cache, "legacy")? } catch {
+        std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+    }
+    let previous = PkgCachePrevious { dir: previous_dir.clone(), tree: "$previous_dir/tree" }
+    let preserve_previous = false
+    defer { if !preserve_previous { pkg_git_remove_tree(previous.dir) } }
+    try { std.os.rename(dest, previous.tree)? } catch {
+        std.os.Errno { code } => fail pkg_cache_restage_fault(dest, code)
+    }
+    preserve_previous = true
+    pkg_cache_publish_previous(staged, dest, previous, mut preserve_previous)?
+    if !pkg_cache_source_pin_matches(previous.tree, hash) {
+        fail pkg_cache_conflict_fault(previous.tree)
+    }
+    preserve_previous = false
+}
+
+/// Reuse a valid cache entry, or replace only the legacy nested-directory shape from a complete
+/// staged export. Every other cache verification failure remains a refusal.
+priv fn pkg_cache_accept_or_restage(cache: str, staged: str, hash: str, mut cleanup_staged: bool) needs { std.os.Libc } fails { PkgFault } {
+    match (try pkg_cached(cache, hash)) {
+        Result.Ok(path) => { let _ = pkg_seal(path)? }
+        Result.Err(PkgFault { why }) => {
+            if !pkg_cache_legacy_nested(why) { fail PkgFault { why } }
+            pkg_cache_restage_nested(cache, staged, hash, mut cleanup_staged)?
+        }
+    }
+}
+
+/// `pkg_fetch_in` with `require_commit` and optional `parent_name` for transitive diagnostics:
+/// when `require_commit` is true and `dep` carries a symbolic `rev` with no recorded 40-char
+/// `commit`, skip the warm-cache fast path so `pkg_checkout` resolves the exact commit, verifies
+/// any inline `hash`, and writes the commit-keyed receipt.
+priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, require_commit: bool, parent_name: str, mut pass: PkgCheckouts) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
+    provide { std.sys.SystemFs } { try {
+        let d = dep.clone()
+        if d.url.starts_with("github:") {
+            let existing_rev = if d.rev != "" { d.rev } else { d.ref }
+            let (norm_url, norm_rev, norm_tag, _) = pkg_normalize_github_git_source(d.url, existing_rev, "", "")?
+            if norm_tag != "" {
+                d.ref = "refs/tags/$norm_tag"
+                d.rev = d.ref.clone()
+            } else if norm_rev != "" && d.rev == "" && d.ref == "" {
+                d.rev = norm_rev
+            }
+            d.url = norm_url
+        }
+        pkg_source_check(d)?
+        let export_path = d.path.clone()
+        if d.ref == "refs/heads/HEAD" {
+            fail PkgFault { why: "unsafe or invalid Git branch: HEAD" }
+        }
+        pkg_commit_pin_check(d)?
+        let allow_file = pkg_checkout_allow_file(d, is_direct, parent_name)?
+        pkg_official_tag_check(cache, d, pass.offline, allow_file, pass.access)?
+        let unresolved_ref = d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev)
+        let need_commit = require_commit && d.commit == "" && !blood.drive_core.pkg_commit_sha_ok(d.rev)
+        // Recheck policy even for a known checkout: a direct edge's local access never
+        // carries over to a transitive one. An unproven tree, an unresolved tag/branch selector,
+        // a symbolic rev whose exact commit is required, or a symbolic rev whose recorded commit
+        // lacks a matching receipt needs a fresh check.
+        if !unresolved_ref && !need_commit && d.hash != "" && std.sys.Fs.exists("$cache/${d.hash[7..d.hash.len]}")? {
+            let (path, receipt) = pkg_fetch_git_receipt(cache, d)
+            let git_hit = pkg_receipt_matches(path, receipt) && pkg_commit_receipt_matches(cache, d, d.commit)
+            if git_hit {
+                match (try pkg_cached(cache, d.hash)) {
+                    Result.Ok(_path) => { return d }
+                    Result.Err(PkgFault { why }) => {
+                        if !pkg_cache_legacy_nested(why) { fail PkgFault { why } }
+                        // A legacy nested entry is rebuilt from a fresh export below.
+                    }
+                }
+            }
+        }
+        let read_only = pass.access is .ReadOnly
+        if !read_only { ensure_writable_pkg_cache(cache)? }
+        let (mirror, commit) = pkg_checkout(mut pass, cache, d, allow_file)?
+        let tree = if read_only {
+            std.os.temp_dir(pass.scratch, "tree")?
+        } else {
+            std.os.temp_dir(cache, "tree")?
+        }
+        defer { pkg_git_remove_tree(tree) }
+        let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
+        let exported = try pkg_git_export_tree_with(
+            mirror, commit, export_path, tree, pass.offline, local, pass.access,
+        )
+        if exported is .Err(PkgFault { why }) {
+            if pkg_export_subpath_fault(export_path, why) is Option.Some(fault) { fail fault }
+        }
+        pkg_git_redacted(d.url, pkg_fetch_url(d.url), "failed to export '${d.name}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}", move exported)?
+        if export_path != "" && !std.sys.Fs.exists("$tree/package.blood")? {
+            fail PkgFault { why: "package subdirectory has no package.blood: ${export_path}" }
+        }
+        // Stage the pinned tree without nested package directories. The same pass hashes the
+        // source tree and seals the files the cache will publish; read-only passes only hash.
+        let staged = if read_only { "" } else { std.os.temp_dir(cache, "stage")? }
+        let cleanup_staged = !read_only
+        defer { if cleanup_staged { let _ = try std.os.remove_all(staged) } }
+        let stage_opt: Option<str> = if read_only { .None } else { .Some(staged.clone()) }
+        let scans: u64 = 0
+        let (tree_pin, _): (blood.Hash, bool) = pkg_tree_scan_into(tree, stage_opt, mut scans)?
+        let hash = "blake3:${tree_pin.hex()}"
+        if d.hash != "" && d.hash != hash { fail PkgFault { why: "package hash mismatch before parse: ${d.name}" } }
+        d.hash = hash.clone()
+        if d.commit != "" && d.commit != commit { fail PkgFault { why: "package commit mismatch before parse: ${d.name}" } }
+        d.commit = commit.clone()
+        if d.ref != "" { d.rev = commit.clone() }
+        let dest = "$cache/${hash[7..hash.len]}"
+        if read_only {
+            if !std.sys.Fs.exists(dest)? { fail pkg_readonly_pass_fault(cache, d.name) }
+            match (try pkg_cached(cache, hash)) {
+                .Ok => ()
+                .Err(PkgFault { why }) => {
+                    if pkg_cache_legacy_nested(why) {
+                        fail pkg_readonly_pass_fault(cache, d.name)
+                    }
+                    fail PkgFault { why }
+                }
+            }
+            let (rpath, rval) = pkg_fetch_git_receipt(cache, d)
+            let receipts_ok = pkg_receipt_matches(rpath, rval)
+                && pkg_commit_receipt_matches(cache, d, commit)
+                && pkg_official_tag_receipt_matches(cache, d)
+            if !receipts_ok { fail pkg_readonly_pass_fault(cache, d.name) }
+            return d
+        }
+        if std.sys.Fs.exists(dest)? {
+            pkg_cache_accept_or_restage(cache, staged, hash, mut cleanup_staged)?
+        } else {
+            // Widen the staged root before renaming so `dest` appears already sealed; its
+            // subdirectories and files were sealed by the staging walk.
+            pkg_seal_dir_mode(staged)?
+            // A sibling fetch of the same pin may have placed `dest` between the probe and here:
+            // losing that race is a cache hit once `dest` verifies, never a build failure.
+            // A rename that failed with no `dest` beside it lost no race, so its own error is the answer.
+            let moved: bool = try { std.sys.Fs.rename(staged, dest)?; true } catch { err => if std.sys.Fs.exists(dest)? { false } else { fail err } }
+            if !moved { pkg_cache_accept_or_restage(cache, staged, hash, mut cleanup_staged)? }
+        }
+        // Write missing receipts atomically after verifying both the tree and any competing entry.
+        let (path, receipt) = pkg_fetch_git_receipt(cache, d)
+        if !pkg_receipt_matches(path, receipt) {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(receipt))?
+        }
+        if pkg_fetch_git_commit_receipt(cache, d, commit) is .Some((cpath, creceipt)) {
+            if !pkg_receipt_matches(cpath, creceipt) {
+                std.sys.Fs.write_atomic(cpath, std.bytes.of_str(creceipt))?
+            }
+        }
+        if d.ref.starts_with("refs/tags/") && d.ref.len() > 10u64 && blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
+            pkg_official_tag_receipt_write(cache, d.url, d.ref, commit)?
+        }
+        d
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.sys.IoError { kind, path } => fail PkgFault { why: "package filesystem $path: $kind" }
+        std.os.Errno { code } => fail PkgFault { why: "package errno $code" }
+    } }
+}
+
+priv fn pkg_workspace_fault(err: blood.drive_core.WorkspaceFault) -> PkgFault {
+    match err {
+        blood.drive_core.WorkspaceFault.Missing { path } => PkgFault { why: "manifest missing: $path" }
+        blood.drive_core.WorkspaceFault.Unreadable { path } => PkgFault { why: "cannot read manifest: $path" }
+        blood.drive_core.WorkspaceFault.Malformed { path, at } => PkgFault { why: "$path: $at" }
+    }
+}
+
+pub fn pkg_read(path: str) -> blood.drive_core.PackageManifest needs { std.os.Libc } fails { PkgFault } {
+    let disk = blood.drive_core.system_disk()
+    try { blood.drive_core.pkg_read_package(mut disk, path)? } catch { err => fail pkg_workspace_fault(err) }
+}
+
+priv fn pkg_manifest_text(path: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    let disk = blood.drive_core.system_disk()
+    try { blood.drive_core.pkg_file_text(mut disk, path)? } catch { err => fail pkg_workspace_fault(err) }
+}
+
+/// Independently resolve the expected repository-relative path for workspace dependency `dep_name`
+/// of fetched monorepo member `(url, rev, commit, parent_path)` without consulting any locked
+/// child's `path` and without touching the network.
+///
+/// Fails closed whenever independent membership evidence is unavailable (empty cache, missing or
+/// unreadable bare mirror, missing commit or manifest blobs, or `workspace.blood` absent/omitting
+/// `dep_name`). Never falls back to adjacent subdirectories: repositories without a root
+/// `workspace.blood` are root-only.
+pub fn pkg_expected_workspace_sibling(
+    cache: str,
+    parent: blood.drive_core.LockedDep,
+    dep_name: str,
+) -> Option<str> needs { std.os.Libc } {
+    let url = parent.url
+    let rev = parent.rev
+    let commit = parent.commit
+    let parent_path = parent.path
+    if cache == "" || url == "" || parent_path == "" { return .None }
+    if dep_name.contains("/") || !blood.drive_core.pkg_git_path_confined(dep_name) { return .None }
+    let eff_sha = pkg_ws_effective_sha(rev, commit)
+    if eff_sha != "" {
+        match pkg_ws_receipt_read(cache, url, eff_sha, dep_name) {
+            .Member { path } => return .Some(path)
+            .Absent => return .None
+            .Unknown => ()
+        }
+    }
+    let fetch_url = pkg_fetch_url(url)
+    let mirror = pkg_git_mirror_dir(cache, fetch_url)
+    provide { std.sys.SystemFs } {
+        let ready = try { pkg_git_mirror_ready(mirror)? } catch {
+            PkgFault { .. } => return .None
+        }
+        if !ready { return .None }
+        let target_sha: str = if eff_sha != "" {
+            match pkg_git_local_commit(mirror, eff_sha) {
+                .Some(s) => s
+                .None => return .None
+            }
+        } else {
+            match pkg_git_local_resolve_ref(mirror, rev) {
+                .Some(s) => s
+                .None => return .None
+            }
+        }
+        if eff_sha == "" {
+            match pkg_ws_receipt_read(cache, url, target_sha, dep_name) {
+                .Member { path } => return .Some(path)
+                .Absent => return .None
+                .Unknown => ()
+            }
+        }
+        let tmp = (try std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-ws-chk")).ok() ?? return .None
+        defer pkg_git_remove_tree(tmp)
+        let ws_dir = "$tmp/ws"
+        let has_ws = (try pkg_git_export_workspace_manifests(mirror, target_sha, ws_dir, true, .Deny)).ok() ?? return .None
+        if !has_ws {
+            // Proven absence of `workspace.blood` at the verified repo root: root-only policy.
+            let _ = (try pkg_ws_absent_receipt_write(cache, url, target_sha)).is_ok()
+            return .None
+        }
+        let resolved = (try pkg_resolve_monorepo_member(ws_dir, dep_name)).ok() ?? return .None
+        match resolved {
+            .Some(rel) => if pkg_ws_member_path_ok(rel) {
+                let _ = (try pkg_ws_member_receipt_write(cache, url, target_sha, dep_name, rel)).is_ok()
+                .Some(rel)
+            } else {
+                .None
+            }
+            .None => .None
+        }
+    }
+}

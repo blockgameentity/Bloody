@@ -1,0 +1,539 @@
+/// `SynthPlan` and bundle-expansion types, transitive `expand_derives` validation,
+/// and synthetic-key claim/drop helpers for `derive_claims`.
+namespace blood.ingest;
+
+// ---------------------------------------------- R1 companion & forward plan
+
+priv struct PlannedCompanion {
+    unit_idx: u64
+    kind: blood.OutKind
+    out_idx: u64
+    /// Whether this companion is a dotted, non-self-namespace generated output awaiting post-R1 owner folding.
+    fold_companion: bool
+    key: BindKey
+    display_name: str
+    store_name: str
+    projection: ItemProjection
+    lineage: Lineage
+    primary_lin: Lineage
+    parent_lin: Lineage
+    /// For `OutKind.Impl` companions: resolved trait and self-type lineages.
+    impl_trait_lin: Lineage
+    impl_self_lin: Lineage
+}
+
+priv struct PlannedForward {
+    unit_idx: u64
+    key: BindKey
+    display_name: str
+    store_name: str
+    projection: ItemProjection
+    lineage: Lineage
+    trait_lin: Lineage
+    comp_lin: Lineage
+    lex: str
+    primary_lin: Lineage
+}
+
+priv struct PlannedPrimary {
+    unit_idx: u64
+    primary_lin: Lineage
+    total_outputs: u64
+    companions: Vec<(u64, Lineage)>
+}
+
+priv const MAX_EXPAND_DERIVES_DEPTH: u64 = 8
+priv const MAX_EXPAND_DERIVES_LEAVES: u64 = 256
+
+priv struct PlannedExpanded {
+    unit_idx: u64
+    source_lin: Lineage
+    key: BindKey
+    display_name: str
+    store_name: str
+    projection: ItemProjection
+    lineage: Lineage
+    trait_lin: Lineage
+}
+
+struct SynthPlan {
+    priv expanded: Vec<PlannedExpanded> = []
+    priv dropped: Vec<(u64, Lineage)> = []
+    priv dropped_keys: Vec<BindKey> = []
+    priv primaries: Vec<PlannedPrimary> = []
+    priv companions: Vec<PlannedCompanion> = []
+    priv forwards: Vec<PlannedForward> = []
+}
+
+fn synth_plan_is_empty(p: SynthPlan) -> bool {
+    p.expanded.len() == 0 && p.dropped.len() == 0 && p.primaries.len() == 0 && p.companions.len() == 0 && p.forwards.len() == 0
+}
+
+priv struct ValidatedOut {
+    kind: blood.OutKind
+    out_idx: u64
+    pattern: str
+    expanded: str
+    trait_path: str
+    impl_trait_lin: Lineage
+}
+
+priv struct DraftCompanion {
+    kind: blood.OutKind
+    out_idx: u64
+    expanded: str
+    impl_trait_lin: Lineage
+    key: BindKey
+    display_name: str
+    store_name: str
+    projection: ItemProjection
+    lineage: Lineage
+}
+
+priv fn dc_has_named_output(outputs: Vec<M1DeriveOut>) -> bool {
+    for spec in outputs { if spec is M1DeriveOut.Named { .. } { return true } }
+    false
+}
+
+priv fn dc_lookup_public_lin(ix: NameIndex, ns: str, name: str) -> Option<Lineage> {
+    match lookup_key(ix, BindKey.Item { scope: VisScope.Public, ns: ns.clone(), name: name.clone() }) {
+        ProbeHit.Hit { lineage } => .Some(lineage)
+        ProbeHit.Missing => .None
+    }
+}
+
+priv fn dc_forwardable_name(
+    lin: Lineage,
+    std_json: Option<Lineage>,
+    std_json_enc: Option<Lineage>,
+    std_json_dec: Option<Lineage>,
+    std_eq: Option<Lineage>,
+    std_show: Option<Lineage>,
+) -> Option<str> {
+    if std_json is .Some(h) && h == lin { return .Some("Json") }
+    if std_json_enc is .Some(h) && h == lin { return .Some("Encode") }
+    if std_json_dec is .Some(h) && h == lin { return .Some("Decode") }
+    if std_eq is .Some(h) && h == lin { return .Some("Eq") }
+    if std_show is .Some(h) && h == lin { return .Some("Show") }
+    .None
+}
+
+priv enum ExpandErr {
+    Cycle { path: str }
+    TooDeep { path: str }
+    TooMany { path: str }
+    Unresolved
+}
+
+priv enum BundleMemo {
+    Ok { leaves: Vec<(Lineage, str)>, max_depth: u64, deepest_path: str }
+    Err { err: ExpandErr }
+}
+
+struct ExpandMemo {
+    priv entries: Map<Lineage, BundleMemo> = Map.new()
+}
+
+priv struct ExpandFrame {
+    lin: Lineage
+    file: str
+    lex: str
+    trust: Option<blood.PackageTrust>
+    targets: Vec<str>
+    idx: u64 = 0
+    seen: Set<Lineage> = Set.new()
+    out: Vec<(Lineage, str)> = []
+    max_depth: u64 = 0
+    deepest_path: str = ""
+    waiting_ep: str = ""
+}
+
+priv fn dc_derive_attr_fault(path: str, span: blood.TextSpan, move text: str) -> LocatedFault {
+    LocatedFault {
+        path: path.clone(),
+        span,
+        diags: [blood.Diag {
+            code: blood.Code.DeriveAttr,
+            site: blood.Site.Text { lo: span.lo, hi: span.hi },
+            args: [blood.DiagArg.Word { text }],
+        }],
+    }
+}
+
+priv fn dc_expand_frame(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, lin: Lineage) -> ExpandFrame {
+    match ix.trait_outputs.get_view(lin) {
+        .Some(tout) => ExpandFrame {
+            lin,
+            file: tout.file.clone(),
+            lex: tout.lex.clone(),
+            trust: sv3_owner_trust(pkgs, tout.file),
+            targets: tout.expand_derives.clone(),
+        }
+        .None => ExpandFrame { lin, file: "", lex: "", trust: .None, targets: [] }
+    }
+}
+
+priv fn dc_expand_pop(
+    mut stack: Vec<ExpandFrame>,
+    mut active: Set<Lineage>,
+    mut memo: Map<Lineage, BundleMemo>,
+    move res: BundleMemo,
+) -> BundleMemo {
+    let frame = stack.pop() ?? return res
+    let _ = active.remove(frame.lin)
+    memo.insert(frame.lin, res.clone())
+    res
+}
+
+/// Expand `root_lin` iteratively with per-bundle memoization in `memo` (relative depth, so each
+/// bundle in a DAG is expanded once across all roots and callers still reject paths deeper than
+/// `MAX_EXPAND_DERIVES_DEPTH` or exceeding `MAX_EXPAND_DERIVES_LEAVES` unique leaves).
+priv fn dc_expand_trait(
+    ix: NameIndex,
+    imp: BatchImplicitNames,
+    pkgs: Vec<blood.PkgMeta>,
+    root_lin: Lineage,
+    mut memo: Map<Lineage, BundleMemo>,
+) -> BundleMemo {
+    if memo.get_cloned(root_lin) is .Some(cached) { return cached }
+    let stack: Vec<ExpandFrame> = [dc_expand_frame(ix, pkgs, root_lin)]
+    let active: Set<Lineage> = Set.new()
+    let _ = active.insert(root_lin)
+    let pending: Option<BundleMemo> = .None
+    loop {
+        if stack.len() == 0 {
+            return pending ?? BundleMemo.Err { err: ExpandErr.Unresolved }
+        }
+        let top = stack.len() - 1
+        match std.mem.replace<Option<BundleMemo>>(mut pending, .None) {
+            .Some(BundleMemo.Err { err }) => {
+                let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err })
+                if stack.len() == 0 { return done }
+                pending = .Some(move done)
+                continue
+            }
+            .Some(BundleMemo.Ok { leaves, max_depth: sub_depth, deepest_path: sub_deepest }) => {
+                let cand_depth = sub_depth + 1
+                let edge_path: str = if sub_deepest != "" { sub_deepest } else { stack[top].waiting_ep.clone() }
+                if cand_depth > MAX_EXPAND_DERIVES_DEPTH {
+                    let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err: ExpandErr.TooDeep { path: edge_path } })
+                    if stack.len() == 0 { return done }
+                    pending = .Some(move done)
+                    continue
+                }
+                if cand_depth > stack[top].max_depth {
+                    stack[top].max_depth = cand_depth
+                    stack[top].deepest_path = edge_path
+                }
+                let overflow: Option<str> = .None
+                for leaf in move leaves {
+                    if stack[top].seen.insert(leaf.0) {
+                        if stack[top].out.len() >= MAX_EXPAND_DERIVES_LEAVES {
+                            overflow = .Some(leaf.1)
+                            break
+                        }
+                        stack[top].out.push(move leaf)
+                    }
+                }
+                match move overflow {
+                    .Some(path) => {
+                        let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err: ExpandErr.TooMany { path } })
+                        if stack.len() == 0 { return done }
+                        pending = .Some(move done)
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        if stack[top].idx >= stack[top].targets.len() {
+            let frame = stack.pop() ?? break
+            let _ = active.remove(frame.lin)
+            let res = BundleMemo.Ok { leaves: move frame.out, max_depth: frame.max_depth, deepest_path: move frame.deepest_path }
+            memo.insert(frame.lin, res.clone())
+            if stack.len() == 0 { return res }
+            pending = .Some(move res)
+            continue
+        }
+        let ti = stack[top].idx
+        stack[top].idx = ti + 1
+        let ep = stack[top].targets[ti].clone()
+        let ep_lin = dc_resolve_trait_edge(ix, imp, stack[top].file, stack[top].trust, stack[top].lex, ep)
+        if ep_lin == zero_lineage() {
+            let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err: ExpandErr.Unresolved })
+            if stack.len() == 0 { return done }
+            pending = .Some(move done)
+            continue
+        }
+        if active.contains(ep_lin) {
+            let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err: ExpandErr.Cycle { path: ep } })
+            if stack.len() == 0 { return done }
+            pending = .Some(move done)
+            continue
+        }
+        let is_bundle = ix.trait_outputs.get_view(ep_lin) is .Some(sub) && sub.expand_derives.len() > 0
+        if is_bundle {
+            stack[top].waiting_ep = ep
+            if memo.get_cloned(ep_lin) is .Some(cached) {
+                pending = .Some(move cached)
+            } else {
+                let _ = active.insert(ep_lin)
+                stack.push(dc_expand_frame(ix, pkgs, ep_lin))
+            }
+            continue
+        }
+        if stack[top].seen.insert(ep_lin) {
+            if stack[top].out.len() >= MAX_EXPAND_DERIVES_LEAVES {
+                let done = dc_expand_pop(mut stack, mut active, mut memo, BundleMemo.Err { err: ExpandErr.TooMany { path: ep } })
+                if stack.len() == 0 { return done }
+                pending = .Some(move done)
+                continue
+            }
+            stack[top].out.push((ep_lin, ep))
+        }
+        continue
+    }
+    BundleMemo.Err { err: ExpandErr.Unresolved }
+}
+
+/// Whether at least one expanded leaf of `bundle_lin` declares `attr_owner` resolving to
+/// `bundle_lin`. Fails closed on unresolved `attr_owner` paths (M2 also reports the bad path).
+priv fn bundle_has_attr_owner_leaf(
+    ix: NameIndex,
+    imp: BatchImplicitNames,
+    pkgs: Vec<blood.PkgMeta>,
+    bundle_lin: Lineage,
+    leaves: Vec<(Lineage, str)>,
+) -> bool {
+    for (leaf_lin, _) in leaves {
+        let .Some(.OwnedBy { file, lex, path }) = ix.trait_attr_roles.get_view(leaf_lin) else { continue }
+        if dc_resolve_trait_edge(ix, imp, file, sv3_owner_trust(pkgs, file), lex, path) == bundle_lin {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate every derive-bundle trait's transitive `expand_derives` graph for cycles, depth,
+/// leaf count, and `attrs` ownership, returning both the invalid/unresolved set and the completed expansion memo so
+/// `plan_derive_companions` reuses it without re-walking any bundle.
+priv fn validate_trait_expansions(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut faults: Vec<LocatedFault>,
+) -> (Set<Lineage>, ExpandMemo) {
+    let bad: Set<Lineage> = Set.new()
+    let memo: Map<Lineage, BundleMemo> = Map.new()
+    let any_expand = for i in 0..ix.trait_outputs.len() {
+        if ix.trait_outputs.values.get(i).expand_derives.len() > 0 { break true }
+    } else { false }
+    if !any_expand { return (bad, ExpandMemo { entries: move memo }) }
+    let spans: Map<Lineage, (str, blood.TextSpan)> = Map.new()
+    for i in 0..infos.len() {
+        if !infos[i].extras.any(|ex| ex.expand_derives.len() > 0) { continue }
+        let file = UnitOrigin.path(infos[i].origin)
+        for d in infos[i].decls {
+            let .Some(ei) = d.extra else { continue }
+            if infos[i].extras[ei.to_u64()].expand_derives.len() == 0 { continue }
+            let pos = d.item_idx.to_u64()
+            if pos < own_lins[i].len() && own_lins[i][pos] != zero_lineage() {
+                spans.insert(own_lins[i][pos], (file.clone(), d.span))
+            }
+        }
+    }
+    let imp = batch_implicit_names(ix)
+    for i in 0..ix.trait_outputs.len() {
+        let root_lin = ix.trait_outputs.keys.get(i)
+        if ix.trait_outputs.values.get(i).expand_derives.len() == 0 { continue }
+        match dc_expand_trait(ix, imp, pkgs, root_lin, mut memo) {
+            .Ok { leaves, .. } => {
+                if ix.trait_attr_roles.get_view(root_lin) is .Some(.BundleAttrs)
+                    && !bundle_has_attr_owner_leaf(ix, imp, pkgs, root_lin, leaves)
+                {
+                    let (file, span) = spans.get_cloned(root_lin)
+                        ?? (ix.trait_outputs.values.get(i).file.clone(), blood.TextSpan { lo: 0, hi: 0 })
+                    let msg = "@deriver `expand_derives` with `attrs` requires at least one expanded leaf trait to declare `attr_owner` naming this trait"
+                    faults.push(dc_derive_attr_fault(file, span, move msg))
+                    let _ = bad.insert(root_lin)
+                }
+            }
+            BundleMemo.Err { err: ExpandErr.Unresolved } => { let _ = bad.insert(root_lin) }
+            BundleMemo.Err { err } => {
+                let (file, span) = spans.get_cloned(root_lin) ?? (ix.trait_outputs.values.get(i).file.clone(), blood.TextSpan { lo: 0, hi: 0 })
+                let msg = match err {
+                    ExpandErr.Cycle { path } => "cyclic @deriver `expand_derives` involving `${path}`"
+                    ExpandErr.TooDeep { path } => "@deriver `expand_derives` exceeded maximum depth ${MAX_EXPAND_DERIVES_DEPTH} at `${path}`"
+                    ExpandErr.TooMany { path } => "@deriver `expand_derives` exceeded maximum expanded traits ${MAX_EXPAND_DERIVES_LEAVES} at `${path}`"
+                    ExpandErr.Unresolved => ""
+                }
+                if msg != "" { faults.push(dc_derive_attr_fault(file, span, move msg)) }
+                let _ = bad.insert(root_lin)
+            }
+        }
+    }
+    (bad, ExpandMemo { entries: move memo })
+}
+
+/// Whether `children` contains a projected detached derive for a multi-output or bundle `@deriver`
+/// trait whose target lineage is absent from live `ix.entries` while `ix.frozen` is populated.
+/// Callers fail back to full staging via `sv3_fail_partial` so `type_owners` folding, `file_only`
+/// privacy, and same-package duplicate checks run against live metadata (and malformed frozen
+/// tables fail closed) instead of silently skipping companion planning.
+priv fn dc_has_frozen_projected_target(
+    infos: Vec<M1FileInfo>,
+    children: Vec<ResolvedChild>,
+    own_lins: Vec<Vec<Lineage>>,
+    ix: NameIndex,
+    bad_bundles: Set<Lineage>,
+) -> bool {
+    let has_frozen = ix.frozen.keys.slots.len() > 0
+        || ix.frozen.keys.rows.len() > 0
+        || ix.frozen.privs.slots.len() > 0
+        || ix.frozen.privs.rows.len() > 0
+        || ix.frozen.ordinals.slots.len() > 0
+        || ix.frozen.ordinals.rows.len() > 0
+    if !has_frozen { return false }
+    let live_built = false
+    let live_items: Set<Lineage> = Set.new()
+    for c in children {
+        if !(c.key.slot is SynthSlot.PrimaryImpl) { continue }
+        let parent_lin = c.key.parent_lin
+        if parent_lin == zero_lineage() { continue }
+        let .Some(tl) = c.key.trait_lin else { continue }
+        let .Some(tout) = ix.trait_outputs.get_view(tl) else { continue }
+        if !dc_has_named_output(tout.outputs) && (tout.expand_derives.len() == 0 || bad_bundles.contains(tl)) { continue }
+        let .Some(ci) = infos[c.unit_idx].decls[c.decl_idx].claim else { continue }
+        if !(infos[c.unit_idx].claims[ci.to_u64()].owner is ClaimOwner.Projected { .. }) { continue }
+        let pos = infos[c.unit_idx].decls[c.decl_idx].item_idx.to_u64()
+        if pos >= own_lins[c.unit_idx].len() || own_lins[c.unit_idx][pos] == zero_lineage() { continue }
+        if !live_built {
+            live_built = true
+            for i in 0..ix.entries.len() {
+                if ix.entries.keys.get(i) is BindKey.Item { .. } {
+                    let _ = live_items.insert(ix.entries.values.get(i).lineage)
+                }
+            }
+        }
+        if !live_items.contains(parent_lin) { return true }
+    }
+    false
+}
+
+/// Callers with a non-empty `ix.frozen` must guard `plan_derive_companions` with
+/// `dc_has_frozen_projected_target` + `sv3_fail_partial` so frozen-only projected targets fall
+/// back to full staging rather than returning `.None` here.
+priv fn dc_target_item_info(
+    infos: Vec<M1FileInfo>,
+    c: ResolvedChild,
+    head: ClaimHead,
+    rev: Map<Lineage, BindKey>,
+) -> Option<(VisScope, str, str)> {
+    let key: Option<BindKey> = match head.owner {
+        ClaimOwner.Inline { item } => {
+            for row in infos[c.unit_idx].decls {
+                if row.item_idx == item { break .Some(row.key.clone()) }
+            } else { .None }
+        }
+        ClaimOwner.Projected { .. } => rev.get_cloned(c.key.parent_lin)
+    }
+    match key {
+        .Some(BindKey.Item { scope, ns, name }) => .Some((scope, ns, name))
+        _ => .None
+    }
+}
+
+/// Owned declaration table, staged-file set, and changed-key set mutated by `dc_claim_synth`.
+priv struct DcClaimState {
+    claims: Declarations
+    staged: Set<str>
+    changed_seen: Set<BindKey>
+}
+
+/// Declaring-site metadata and child lineage key passed to `dc_claim_synth`.
+/// `file`, `key`, and `store_name` stay direct borrowed parameters so callers avoid `view`
+/// escapes into callees taking `str` and `key.clone()` yields owned `BindKey` values.
+@derive(Copy)
+priv struct DcClaimMeta {
+    file_pkg: blood.PackageId
+    unit_origin: view UnitOrigin
+    child_key: view ChildKey
+    span: blood.TextSpan
+    trust: Option<blood.PackageTrust>
+    is_non_fn: bool = false
+}
+
+priv fn dc_claim_synth(
+    mut ix: NameIndex,
+    mut claim_state: DcClaimState,
+    mut diff: IndexDiff,
+    mut faults: Vec<LocatedFault>,
+    meta: DcClaimMeta,
+    file: str,
+    key: BindKey,
+    store_name: str,
+) -> Option<Lineage> {
+    if is_spoofed_private_key(key, store_name) {
+        faults.push(LocatedFault { path: file.clone(), span: meta.span, diags: [reserved_priv_prefix_diag(meta.span)] })
+        return .None
+    }
+    if pkgs_any_external(ix.pkgs) {
+        if external_pkg_name(ix.pkgs, file) is .Some(pkg_name) {
+            if external_foreign_ns_diag(pkg_name, key, store_name, meta.span) is .Some(diag) {
+                faults.push(LocatedFault { path: file.clone(), span: meta.span, diags: [diag] })
+                return .None
+            }
+        } else if local_taken_ns_diag(ix.pkgs, key, store_name, meta.span) is .Some(diag) {
+            faults.push(LocatedFault { path: file.clone(), span: meta.span, diags: [diag] })
+            return .None
+        }
+        if meta.is_non_fn {
+            if external_head_clash_diag(ix.pkgs, dir_pkg_slot(ix.pkgs, file), key, meta.span) is .Some(diag) {
+                faults.push(LocatedFault { path: file.clone(), span: meta.span, diags: [diag] })
+                return .None
+            }
+        }
+    }
+    let scope_file = synth_scope_file(ix.pkgs, meta.file_pkg, file, key)
+    if claim_declaration_for(mut claim_state.claims, meta.file_pkg, file, scope_file, store_name, Option<Lineage>.None) is .Some((label, first)) {
+        faults.push(duplicate_declaration(file, meta.span, label, first))
+        return .None
+    }
+    if ix.frozen.exports.probe(store_name) is .Some(_) || ix.frozen.keys.probe(key) is .Some(_) {
+        faults.push(duplicate_declaration(file, meta.span, vis_label(store_name), "std"))
+        return .None
+    }
+    // `claims` already accepted `key`, so any entry still left in `ix.entries` owned by a staged
+    // file (for instance an explicit `@derive(Encode)` replaced by a bundle on `Upsert`) is stale;
+    // vacate it before `child_mint` so lineage continuity and `by_file` stay intact.
+    let stale_owner: Option<str> = if ix.entries.get_view(key) is .Some(existing) {
+        let op = UnitOrigin.path(existing.owner)
+        if claim_state.staged.contains(op) { .Some(move op) } else { .None }
+    } else { .None }
+    if stale_owner is .Some(op) {
+        ix_remove_key_for_file(mut ix, key, op, mut diff, mut claim_state.changed_seen)
+    }
+    let lin = child_mint(ix.used_lineages, meta.child_key)
+    let file_slot: Option<u64> = if file != "" {
+        .Some(ix.by_file.ensure_str<Vec<BindKey>>(file, Vec.new<BindKey>()))
+    } else { .None }
+    seed_binding_cached(mut ix, key.clone(), lin, meta.unit_origin, meta.trust, meta.file_pkg, file_slot)
+    if file != "" {
+        let si = ix.synth_by_file.ensure_str<Vec<BindKey>>(file, Vec.new<BindKey>())
+        ix.synth_by_file.push_at<str, BindKey>(si, key.clone())
+    }
+    if claim_state.changed_seen.insert(key.clone()) { diff.changed.push(key.clone()) }
+    .Some(lin)
+}
+
+/// Drop prior synthetic companion/forward keys recorded for `file` before re-staging it.
+priv fn drop_file_synth_keys(mut ix: NameIndex, file: str, mut diff: IndexDiff, mut seen: Set<BindKey>) {
+    let .Some(keys) = ix.synth_by_file.remove(file) else { return }
+    if keys.len() == 1u64 {
+        ix_remove_key_for_file(mut ix, keys[0], file, mut diff, mut seen)
+        return
+    }
+    index_drop_file_keys(mut ix, file, keys, mut diff, mut seen)
+}

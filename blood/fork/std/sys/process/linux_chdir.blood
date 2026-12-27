@@ -1,0 +1,638 @@
+/// Linux glibc 2.27–2.28 (and static musl) support for child working directories without a strong
+/// link-time reference to `posix_spawn_file_actions_addchdir_np` (added in glibc 2.29).
+///
+/// On Linux, `std.sys.actions_dir` looks up `posix_spawn_file_actions_addchdir_np` through
+/// `dlsym(RTLD_DEFAULT, ...)` and returns `ENOSYS` when absent. `spawn_child` stays on the
+/// `posix_spawnp` fast path whenever the symbol exists (glibc 2.29+ and dynamic musl 1.2.4+) or
+/// `cmd.cwd` is empty, and falls back to `linux_prepare_fork_fds` + `linux_fork_exec_prepared`
+/// otherwise. The child branch (`linux_fork_child_exec`) runs strictly async-signal-safe calls
+/// over buffers and pointer tables built before `fork`, reporting `errno` back through a
+/// close-on-exec status pipe.
+namespace std;
+
+@derive(Copy)
+priv enum SpawnCwdMode {
+    PosixSpawn,
+    LinuxFork,
+}
+
+@derive(Copy)
+priv enum ForkStderr {
+    Separate,
+    MergeStdout,
+}
+
+priv linear struct LinuxForkFds {
+    priv null_in: i32,
+    priv null_out: i32,
+    priv null_err: i32,
+    priv error_pipe: std.sys.PipePair,
+    priv in_fd: i32,
+    priv out_fd: i32,
+    priv err_fd: i32,
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct ForkPtr {
+    priv addr: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct ForkErrnoBuf {
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+}
+
+priv struct ForkChildPlan {
+    err_read: i32,
+    err_write: i32,
+    in_fd: i32,
+    out_fd: i32,
+    err_fd: i32,
+    cwd_addr: u64,
+    argv_addr: u64,
+    envp_addr: u64,
+    cand_addr: u64,
+    cand_count: u64,
+    search_path: bool,
+    setsid: bool,
+    setpgid: bool,
+    sigdef_bits: u64,
+    final_mask: std.sys.SigSet,
+}
+
+@overflow(wrap)
+priv fn fork_u8_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(wrap)
+priv fn fork_u64_slice_ptr(s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(wrap)
+priv fn fork_errno_buf_addr(b: ForkErrnoBuf) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(wrap)
+priv fn fork_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+@overflow(wrap)
+priv fn fork_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+
+/// `shareable`: `dlsym` on `RTLD_DEFAULT` is MT-safe and `addchdir` mutates only the caller-owned
+/// `SpawnActions`.
+@target(os: "linux")
+priv shareable extern service LinuxChdirSys {
+    fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+    @indirect fn addchdir(fp: u64, mut actions: std.sys.SpawnActions, path: str) -> i32;
+}
+
+/// Async-signal-safe POSIX primitives used around the `fork` + `chdir` + `execve` fallback.
+/// Signatures match `compiler/llvm/runtime/sigs.blood` for `k = 1` declaration deduplication.
+/// `shareable`: every call touches only this run's descriptors, signal mask, or forked child.
+@target(os: "linux")
+priv shareable extern service LinuxForkSys {
+    fn fork() -> i32 = "fork";
+    fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    fn close(fd: i32) -> i32 = "close";
+    fn chdir(path: ForkPtr) -> i32 = "chdir";
+    fn setsid() -> i32 = "setsid";
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
+    fn sigprocmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask";
+    fn execve(path: ForkPtr, argv: ForkPtr, envp: ForkPtr) -> i32 = "execve";
+    fn write(fd: i32, buf: ForkPtr, count: u64) -> i64 = "write";
+    fn read(fd: i32, buf: ForkPtr, count: u64) -> i64 = "read";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn errno_location() -> Option<ForkPtr> = "__errno_location";
+    fn exit_now(code: i32) = "_exit";
+}
+
+// Linux-specific errno constants used to match glibc `execvpe` PATH fallback semantics.
+priv const LINUX_ENODEV: i32 = 19i32;
+priv const LINUX_ESTALE: i32 = 116i32;
+// Linux `PATH_MAX`: skip oversized PATH segments before allocating during PATH search.
+priv const LINUX_PATH_MAX: u64 = 4096u64;
+
+priv fn linux_addchdir_fp() -> u64 {
+    if std.os.target() is .Linux {
+        return provide { LinuxChdirSys } {
+            LinuxChdirSys.dlsym(0u64, "posix_spawn_file_actions_addchdir_np")
+        }
+    }
+    0u64
+}
+
+priv fn linux_has_addchdir() -> bool {
+    linux_addchdir_fp() != 0u64
+}
+
+/// Adds a child working-directory change (`posix_spawn_file_actions_addchdir_np`) to `actions`.
+/// On Linux the symbol is resolved via `dlsym` so binaries remain linkable against glibc 2.27–2.28
+/// (which lack it), returning `ENOSYS` when absent. Returns `EINVAL` when `path` contains an
+/// embedded NUL byte on Linux (before symbol lookup) or macOS.
+pub fn std.sys.actions_dir(mut actions: std.sys.SpawnActions, path: str) -> i32 needs { std.sys.ProcSys } {
+    if std.os.target() is .Linux {
+        if has_nul(path) { return std.os.EINVAL }
+        let fp: u64 = linux_addchdir_fp();
+        if fp == 0u64 { return std.os.ENOSYS }
+        return provide { LinuxChdirSys } { LinuxChdirSys.addchdir(fp, mut actions, path) }
+    }
+    if std.os.target() is .MacOs {
+        return try { std.sys.ProcSys.actions_dir(mut actions, path)? } catch { std.os.Errno { code } => code }
+    }
+    std.os.ENOSYS
+}
+
+/// Appends `s` followed by a NUL byte into `buf`, returning its starting byte offset.
+priv fn fork_push_cstr(mut buf: std.bytes.Bytes, s: str) -> u64 {
+    let off: u64 = buf.len();
+    buf.reserve(s.len + 1u64);
+    for i in 0u64..s.len {
+        buf.push_byte(s.byte(i));
+    }
+    buf.push_byte(0u8);
+    off
+}
+
+/// Appends NUL-terminated candidate executable paths for `program` to `buf` and their offsets to
+/// `offs`, matching `posix_spawnp` `PATH` splitting (`/` disables search; unset `PATH` defaults to
+/// `/bin:/usr/bin`; empty segments resolve `program` against the child's working directory).
+/// Returns whether `PATH` search applies (true when `program` contains no `/`).
+priv fn linux_append_path_candidates(
+    mut buf: std.bytes.Bytes,
+    mut offs: Vec<u64>,
+    program: str,
+    path_env: Option<[u8]>,
+) -> bool {
+    if std.text.find_byte_in(program, 0u64, program.len, 47u8) < program.len {
+        offs.push(fork_push_cstr(mut buf, program));
+        return false
+    }
+    let fallback: [u8; 13] = [47u8, 98u8, 105u8, 110u8, 58u8, 47u8, 117u8, 115u8, 114u8, 47u8, 98u8, 105u8, 110u8];
+    let raw: [u8] = match path_env {
+        Option.Some(bytes) => bytes,
+        Option.None => fallback,
+    };
+    let n: u64 = raw.len;
+    let start: u64 = 0u64;
+    loop {
+        let end: u64 = start;
+        while end < n && raw[end] != 58u8 {
+            end += 1u64;
+        }
+        let seg_len: u64 = end - start;
+        let need_slash: bool = seg_len > 0u64 && raw[end - 1u64] != 47u8;
+        let slash_len: u64 = if need_slash { 1u64 } else { 0u64 };
+        if seg_len + slash_len + program.len < LINUX_PATH_MAX {
+            let off: u64 = buf.len();
+            buf.reserve(seg_len + slash_len + program.len + 1u64);
+            for i in start..end {
+                buf.push_byte(raw[i]);
+            }
+            if need_slash {
+                buf.push_byte(47u8);
+            }
+            for i in 0u64..program.len {
+                buf.push_byte(program.byte(i));
+            }
+            buf.push_byte(0u8);
+            offs.push(off);
+        }
+        if end >= n { break }
+        start = end + 1u64;
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fork_raw_errno(fallback: i32) -> i32 needs { LinuxForkSys } {
+    if std.os.target() is .Linux {
+        match LinuxForkSys.errno_location() {
+            Option.Some(p) => {
+                if p.addr == 0u64 { return fallback }
+                let b0: u32 = fork_load_u8(p.addr, 0u64).to_u32();
+                let b1: u32 = fork_load_u8(p.addr, 1u64).to_u32();
+                let b2: u32 = fork_load_u8(p.addr, 2u64).to_u32();
+                let b3: u32 = fork_load_u8(p.addr, 3u64).to_u32();
+                let code: i32 = (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32();
+                if code > 0i32 { return code }
+            },
+            Option.None => (),
+        }
+    }
+    fallback
+}
+
+@overflow(wrap)
+priv fn fork_send_errno(fd: i32, code: i32) needs { LinuxForkSys } {
+    if !(std.os.target() is .Linux) { return }
+    let u: u32 = code.to_u32();
+    let msg: ForkErrnoBuf = ForkErrnoBuf {
+        b0: (u & 255u32).to_u8(),
+        b1: ((u >> 8u32) & 255u32).to_u8(),
+        b2: ((u >> 16u32) & 255u32).to_u8(),
+        b3: ((u >> 24u32) & 255u32).to_u8(),
+    };
+    let base: u64 = fork_errno_buf_addr(msg);
+    let sent: u64 = 0u64;
+    while sent < 4u64 {
+        let n: i64 = LinuxForkSys.write(fd, ForkPtr { addr: base + sent }, 4u64 - sent);
+        if n > 0i64 {
+            sent = sent + n.to_u64();
+        } else if n < 0i64 && fork_raw_errno(std.os.EIO) == std.os.EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fork_wire_fd(src: i32, dst: i32) -> i32 needs { LinuxForkSys } {
+    if !(std.os.target() is .Linux) { return std.os.ENOSYS }
+    if src == -1i32 { return 0i32 }
+    if src == dst {
+        loop {
+            if LinuxForkSys.fcntl(dst, std.os.F_SETFD, 0i32) >= 0i32 { return 0i32 }
+            let e: i32 = fork_raw_errno(std.os.EBADF);
+            if e != std.os.EINTR { return e }
+        }
+    }
+    loop {
+        if LinuxForkSys.dup2(src, dst) >= 0i32 { return 0i32 }
+        let e: i32 = fork_raw_errno(std.os.EBADF);
+        if e != std.os.EINTR { return e }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn linux_fork_child_exec(plan: ForkChildPlan) needs { LinuxForkSys } {
+    if !(std.os.target() is .Linux) { return }
+    let _ = LinuxForkSys.close(plan.err_read);
+    let r0: i32 = fork_wire_fd(plan.in_fd, 0i32);
+    if r0 != 0i32 { fork_send_errno(plan.err_write, r0); LinuxForkSys.exit_now(127i32) }
+    let r1: i32 = fork_wire_fd(plan.out_fd, 1i32);
+    if r1 != 0i32 { fork_send_errno(plan.err_write, r1); LinuxForkSys.exit_now(127i32) }
+    let err_src: i32 = if plan.err_fd == -2i32 { 1i32 } else { plan.err_fd };
+    let r2: i32 = fork_wire_fd(err_src, 2i32);
+    if r2 != 0i32 { fork_send_errno(plan.err_write, r2); LinuxForkSys.exit_now(127i32) }
+    if LinuxForkSys.chdir(ForkPtr { addr: plan.cwd_addr }) < 0i32 {
+        fork_send_errno(plan.err_write, fork_raw_errno(std.os.ENOENT));
+        LinuxForkSys.exit_now(127i32);
+    }
+    if plan.setsid {
+        if LinuxForkSys.setsid() < 0i32 {
+            fork_send_errno(plan.err_write, fork_raw_errno(std.os.EPERM));
+            LinuxForkSys.exit_now(127i32);
+        }
+    } else if plan.setpgid {
+        if LinuxForkSys.setpgid(0i32, 0i32) < 0i32 {
+            fork_send_errno(plan.err_write, fork_raw_errno(std.os.EPERM));
+            LinuxForkSys.exit_now(127i32);
+        }
+    }
+    // Reset every caught signal handler to SIG_DFL while all signals remain blocked so no parent
+    // handler can run between restoring `final_mask` and `execve` (deadlocking on inherited locks).
+    // Preserve unrequested SIG_IGN dispositions; skip SIGKILL (9), SIGSTOP (19), and glibc's
+    // internal NPTL signals (32, 33).
+    let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction {
+        handler: std.os.SIG_DFL,
+        mask: [0u64; 16],
+        flags: 0i32,
+        pad: 0i32,
+        restorer: 0u64,
+    };
+    let old_act: std.os.LinuxSigaction = dfl;
+    let bit: u64 = 0u64;
+    while bit < 64u64 {
+        let sig: i32 = (bit + 1u64).to_i32();
+        if sig != 9i32 && sig != 19i32 && sig != 32i32 && sig != 33i32 {
+            let force_dfl: bool = (plan.sigdef_bits & (1u64 << bit)) != 0u64;
+            if force_dfl {
+                if fork_sigaction(sig, .Some(dfl), mut old_act) < 0 {
+                    let e: i32 = fork_raw_errno(std.os.EINVAL);
+                    if e != std.os.EINVAL {
+                        fork_send_errno(plan.err_write, e);
+                        LinuxForkSys.exit_now(127i32);
+                    }
+                }
+            } else if fork_sigaction(sig, .None, mut old_act) == 0 {
+                if old_act.handler != std.os.SIG_DFL && old_act.handler != std.os.SIG_IGN {
+                    if fork_sigaction(sig, .Some(dfl), mut old_act) < 0 {
+                        fork_send_errno(plan.err_write, fork_raw_errno(std.os.EINVAL));
+                        LinuxForkSys.exit_now(127i32);
+                    }
+                }
+            }
+        }
+        bit = bit + 1u64;
+    }
+    let dummy_mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
+    if LinuxForkSys.sigprocmask(std.sys.SIG_SETMASK, plan.final_mask, mut dummy_mask) < 0i32 {
+        fork_send_errno(plan.err_write, fork_raw_errno(std.os.EINVAL));
+        LinuxForkSys.exit_now(127i32);
+    }
+    let argv: ForkPtr = ForkPtr { addr: plan.argv_addr };
+    let envp: ForkPtr = ForkPtr { addr: plan.envp_addr };
+    let saw_eacces: bool = false;
+    let fatal: i32 = 0i32;
+    let last_err: i32 = std.os.ENOENT;
+    let i: u64 = 0u64;
+    while i < plan.cand_count {
+        let p: u64 = fork_load_u64(plan.cand_addr, i * 8u64);
+        let _ = LinuxForkSys.execve(ForkPtr { addr: p }, argv, envp);
+        let e: i32 = fork_raw_errno(std.os.ENOENT);
+        last_err = e;
+        if !plan.search_path {
+            fatal = e;
+            break
+        }
+        if e == std.os.EACCES {
+            saw_eacces = true;
+        } else if e != std.os.ENOENT
+            && e != std.os.ENOTDIR
+            && e != LINUX_ESTALE
+            && e != LINUX_ENODEV
+            && e != std.os.ETIMEDOUT
+            && e != std.os.ENAMETOOLONG {
+            fatal = e;
+            break
+        }
+        i = i + 1u64;
+    }
+    let code: i32 = if fatal != 0i32 {
+        fatal
+    } else if saw_eacces {
+        std.os.EACCES
+    } else {
+        last_err
+    };
+    fork_send_errno(plan.err_write, code);
+    LinuxForkSys.exit_now(127i32);
+}
+
+priv fn fork_read_caller_path() -> Option<std.bytes.Bytes> needs { std.sys.ProcSys } {
+    std.rt.env_live_var_bytes("PATH")
+}
+
+priv fn fork_open_devnull(flags: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let opened: std.os.Fd = std.os.open("/dev/null", flags | std.os.O_CLOEXEC, 0u32)?;
+    let raw: i32 = std.os.into_raw(move opened);
+    try {
+        lift_above_stdio(raw)?
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.close_raw(raw);
+            fail std.os.Errno { code }
+        },
+    }
+}
+
+priv fn fork_read_child_errno(err_read: i32, child_pid: i32) -> i32 needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return std.os.ENOSYS }
+    let eb: [u8; 4] = [0u8; 4];
+    let got: u64 = 0u64;
+    let read_err: bool = false;
+    while got < 4u64 {
+        let base: u64 = fork_u8_slice_ptr(eb);
+        let n: i64 = provide { LinuxForkSys } {
+            LinuxForkSys.read(err_read, ForkPtr { addr: base + got }, 4u64 - got)
+        };
+        if n == 0i64 { break }
+        if n > 0i64 {
+            got += n.to_u64();
+        } else {
+            let e: i32 = provide { LinuxForkSys } { fork_raw_errno(std.os.EIO) };
+            if e != std.os.EINTR {
+                read_err = true;
+                break
+            }
+        }
+    }
+    std.sys.close_raw(err_read);
+    if !read_err && got == 0u64 { return 0i32 }
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 };
+    provide { LinuxForkSys } {
+        if read_err || got != 4u64 {
+            let _ = LinuxForkSys.kill(child_pid, std.sys.SIGKILL);
+        }
+        loop {
+            if LinuxForkSys.waitpid(child_pid, mut st, 0i32) >= 0i32 { break }
+            if fork_raw_errno(std.os.EIO) != std.os.EINTR { break }
+        }
+    }
+    if read_err || got != 4u64 { return std.os.EIO }
+    let code: i32 = (eb[0].to_u32() | (eb[1].to_u32() << 8u32) | (eb[2].to_u32() << 16u32) | (eb[3].to_u32() << 24u32)).to_i32();
+    if code > 0i32 { code } else { std.os.EIO }
+}
+
+/// Returns a `LinuxForkFds` holding no open descriptors.
+priv fn linux_fork_fds_closed() -> LinuxForkFds {
+    LinuxForkFds {
+        null_in: -1,
+        null_out: -1,
+        null_err: -1,
+        error_pipe: std.sys.PipePair { read: -1, write: -1 },
+        in_fd: -1,
+        out_fd: -1,
+        err_fd: -1,
+    }
+}
+
+/// Closes every open descriptor owned by `fds` and resets each slot to `-1` (idempotent).
+priv fn linux_fork_fds_reset(mut fds: LinuxForkFds) needs { std.os.Libc } {
+    if fds.null_in >= 0 {
+        std.sys.close_raw(fds.null_in)
+        fds.null_in = -1
+    }
+    if fds.null_out >= 0 {
+        std.sys.close_raw(fds.null_out)
+        fds.null_out = -1
+    }
+    if fds.null_err >= 0 {
+        std.sys.close_raw(fds.null_err)
+        fds.null_err = -1
+    }
+    if fds.error_pipe.read >= 0 {
+        std.sys.close_raw(fds.error_pipe.read)
+        fds.error_pipe.read = -1
+    }
+    if fds.error_pipe.write >= 0 {
+        std.sys.close_raw(fds.error_pipe.write)
+        fds.error_pipe.write = -1
+    }
+    fds.in_fd = -1
+    fds.out_fd = -1
+    fds.err_fd = -1
+}
+
+/// Closes every open descriptor owned by `fds` and consumes the handle.
+priv fn linux_fork_fds_close(move fds: LinuxForkFds) needs { std.os.Libc } {
+    linux_fork_fds_reset(mut fds)
+    let LinuxForkFds {
+        null_in: _,
+        null_out: _,
+        null_err: _,
+        error_pipe: _,
+        in_fd: _,
+        out_fd: _,
+        err_fd: _,
+    } = move fds
+}
+
+/// Opens and lifts above stdio every descriptor needed by the Linux `fork` + `chdir` + `execve`
+/// fallback (`/dev/null` stubs and the close-on-exec error pipe) before any `Stream.File` target is
+/// truncated. On failure, closes every descriptor it opened and resets `fds`.
+priv fn linux_prepare_fork_fds(
+    mut fds: LinuxForkFds,
+    child: std.sys.Child,
+    cmd: std.sys.Command,
+    stdin_mode: SpawnStdin,
+    stderr_mode: ForkStderr,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if cmd.program.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    if cmd.stdout is .MergeStdout { fail std.os.Errno { code: std.os.EINVAL } }
+    errdefer linux_fork_fds_reset(mut fds)
+    let merge_err = stderr_mode is .MergeStdout
+    if stdin_mode is .Null {
+        fds.null_in = fork_open_devnull(std.os.O_RDONLY)?
+    }
+    if cmd.stdout is .Null {
+        fds.null_out = fork_open_devnull(std.os.O_WRONLY)?
+    }
+    if !merge_err && (cmd.stderr is .Null) {
+        fds.null_err = fork_open_devnull(std.os.O_WRONLY)?
+    }
+    fds.in_fd = match stdin_mode {
+        .Inherit => -1,
+        .Null => fds.null_in,
+        .Pipe { raw } => raw,
+    }
+    fds.out_fd = match cmd.stdout {
+        .Inherit => -1,
+        .Null => fds.null_out,
+        .Capture | .File => raw_of(child.out.write),
+        .MergeStdout => fail std.os.Errno { code: std.os.EINVAL },
+    }
+    fds.err_fd = if merge_err {
+        -2
+    } else {
+        match cmd.stderr {
+            .Inherit => -1,
+            .Null => fds.null_err,
+            .Capture | .File => raw_of(child.err.write),
+            .MergeStdout => -2,
+        }
+    }
+    let _ = std.sys.ProcSys.pipe2(mut fds.error_pipe, std.os.O_CLOEXEC)?
+    fds.error_pipe.read = lift_above_stdio(fds.error_pipe.read)?
+    fds.error_pipe.write = lift_above_stdio(fds.error_pipe.write)?
+}
+
+/// Runs the Linux `fork` + `chdir` + `execve` fallback with descriptors prepared by
+/// [[linux_prepare_fork_fds]]. Consumes `fds.error_pipe` once `fork` succeeds; the caller closes
+/// remaining descriptors via [[linux_fork_fds_close]]. Returns `0` (writing `pid`) or an errno.
+priv fn linux_fork_exec_prepared(
+    mut pid: std.sys.SpawnPid,
+    mut fds: LinuxForkFds,
+    cmd: std.sys.Command,
+    group: SpawnGroup,
+    argv: Vec<str>,
+    envp: Vec<str>,
+) -> i32 needs { std.os.Libc, std.sys.ProcSys } {
+    if !(std.os.target() is .Linux) { return std.os.ENOSYS }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cmd.cwd.len + 1u64);
+    let cwd_off: u64 = fork_push_cstr(mut buf, cmd.cwd);
+    let argv_offs: Vec<u64> = Vec.with_capacity(argv.len());
+    for i in 0u64..argv.len() {
+        argv_offs.push(fork_push_cstr(mut buf, argv[i]));
+    }
+    let envp_offs: Vec<u64> = Vec.with_capacity(envp.len());
+    for i in 0u64..envp.len() {
+        envp_offs.push(fork_push_cstr(mut buf, envp[i]));
+    }
+    let cand_offs: Vec<u64> = Vec.new();
+    let path_env_owned: Option<std.bytes.Bytes> = if std.text.find_byte_in(cmd.program, 0u64, cmd.program.len, 47u8) < cmd.program.len {
+        Option.None
+    } else {
+        fork_read_caller_path()
+    };
+    let search_path: bool = match path_env_owned {
+        Option.Some(pb) => linux_append_path_candidates(mut buf, mut cand_offs, cmd.program, Option.Some(pb.view_of())),
+        Option.None => linux_append_path_candidates(mut buf, mut cand_offs, cmd.program, Option.None),
+    };
+    let base: u64 = fork_u8_slice_ptr(buf.view_of());
+    let argv_ptrs: Vec<u64> = Vec.with_capacity(argv_offs.len() + 1u64);
+    for i in 0u64..argv_offs.len() { argv_ptrs.push(base + argv_offs[i]) }
+    argv_ptrs.push(0u64);
+    let envp_ptrs: Vec<u64> = Vec.with_capacity(envp_offs.len() + 1u64);
+    for i in 0u64..envp_offs.len() { envp_ptrs.push(base + envp_offs[i]) }
+    envp_ptrs.push(0u64);
+    let cand_ptrs: Vec<u64> = Vec.with_capacity(cand_offs.len() + 1u64);
+    for i in 0u64..cand_offs.len() { cand_ptrs.push(base + cand_offs[i]) }
+    cand_ptrs.push(0u64);
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold();
+    let extra_sigdef: u64 = if spawn_group_reset_sigpipe(group) { 1u64 << (std.sys.SIGPIPE - 1i32).to_u64() } else { 0u64 };
+    let sigdef_bits: u64 = held.sigdef | extra_sigdef;
+    let setsid: bool = spawn_group_is_detached(group);
+    let setpgid: bool = !setsid && spawn_group_is_grouped(group);
+    let all_sigs: std.sys.SigSet = std.sys.SigSet { words: [std.u64.MAX; 16] };
+    let saved_mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
+    let plan: ForkChildPlan = ForkChildPlan {
+        err_read: fds.error_pipe.read,
+        err_write: fds.error_pipe.write,
+        in_fd: fds.in_fd,
+        out_fd: fds.out_fd,
+        err_fd: fds.err_fd,
+        cwd_addr: base + cwd_off,
+        argv_addr: fork_u64_slice_ptr(argv_ptrs[0u64..argv_ptrs.len()]),
+        envp_addr: fork_u64_slice_ptr(envp_ptrs[0u64..envp_ptrs.len()]),
+        cand_addr: fork_u64_slice_ptr(cand_ptrs[0u64..cand_ptrs.len()]),
+        cand_count: cand_offs.len(),
+        search_path,
+        setsid,
+        setpgid,
+        sigdef_bits,
+        final_mask: saved_mask,
+    };
+    let forked: i32 = -1i32;
+    let fork_err: i32 = 0i32;
+    provide { LinuxForkSys } {
+        if LinuxForkSys.sigprocmask(std.sys.SIG_SETMASK, all_sigs, mut saved_mask) < 0i32 {
+            fork_err = fork_raw_errno(std.os.EPERM);
+        } else {
+            let final_mask: std.sys.SigSet = if group is SpawnGroup.Masked { mask } { mask } else { saved_mask };
+            if held.unblock != 0u64 {
+                final_mask.words[0] = final_mask.words[0] & (~held.unblock);
+            }
+            plan.final_mask = final_mask;
+            forked = LinuxForkSys.fork();
+            if forked == 0i32 {
+                linux_fork_child_exec(plan);
+            }
+            if forked < 0i32 {
+                fork_err = fork_raw_errno(std.os.ENOMEM);
+            }
+            let dummy: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
+            let _ = LinuxForkSys.sigprocmask(std.sys.SIG_SETMASK, saved_mask, mut dummy);
+        }
+    }
+    std.sys.WatchedSpawn.release(move held);
+    // Keep pre-fork C buffers and pointer arrays live past `fork`.
+    let _keep: u64 = buf.len() + argv_ptrs.len() + envp_ptrs.len() + cand_ptrs.len();
+    if forked < 0i32 { return fork_err }
+    std.sys.close_raw(fds.error_pipe.write)
+    fds.error_pipe.write = -1
+    let err_read = fds.error_pipe.read
+    fds.error_pipe.read = -1
+    let child_rc: i32 = fork_read_child_errno(err_read, forked);
+    if child_rc != 0i32 { return child_rc }
+    pid = std.sys.SpawnPid { value: forked };
+    0i32
+}

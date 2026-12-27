@@ -1,0 +1,889 @@
+/// HashDoS-resistant keyed map (`std.SecureMap<K, V>`) backed by SipHash-1-3 (`std.crypto.SipKey`).
+///
+/// Keys implement `std.SipHash`, feeding their full raw bytes directly into `key.hash13` rather
+/// than hashing an unseeded `std.Hash.hash` digest. Storage holds dense `keys`, `values`, and
+/// cached 64-bit `hashes`. Tiny maps (`<= 4` entries created without pre-sized capacity) stay in
+/// `keys`/`values` alone with bounded `O(1)` linear scan; once promoted (or pre-sized), entries
+/// are indexed by a power-of-two linear-probe table packing a 24-bit hash tag beside each 40-bit
+/// `idx + 1` entry pointer, using backward-shift deletion (no tombstones). One control byte per
+/// slot (`ctrl`) shadows the table so a probe compares 8 slots at once (one SWAR `u64` word) and
+/// answers most hits and misses from a single window at the key's home slot.
+namespace std;
+
+/// Low 40 bits hold `entry_idx + 1` (`0` = empty slot); top 24 bits hold the key's SipHash tag.
+priv const SM_IDX_MASK: u64 = 0x0000_00ff_ffff_ffff
+priv const SM_TAG_MASK: u64 = 0xffff_ff00_0000_0000
+/// Largest valid power-of-two slot table (`2^40` slots) so `entry_idx + 1 <= SM_IDX_MASK`.
+priv const SM_MAX_SLOTS: u64 = 0x0000_0100_0000_0000
+priv const SM_MAX_ENTRIES: u64 = 0x0000_00c0_0000_0000
+/// Sentinel returned by probe helpers when a key is absent (always `>= m.keys.len()`).
+priv const SM_NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Max entries kept in unindexed linear mode before allocating `hashes` and `slots`.
+priv const SM_SMALL_MAX: u64 = 4
+/// Control byte of an empty slot; an occupied slot holds its key's 7-bit [[sm_h2]] (`0x00..0x7F`).
+priv const SM_EMPTY: u8 = 0x80
+/// Slots one control window covers: the 8 bytes of a `u64`. `ctrl` repeats its first `SM_GROUP`
+/// bytes past the table end, so a window starting at any slot reads on without wrapping.
+priv const SM_GROUP: u64 = 8
+priv const SM_LO: u64 = 0x0101_0101_0101_0101
+priv const SM_HI: u64 = 0x8080_8080_8080_8080
+/// Bit 7 of lane 0, which [[sm_match]] sets when the window's own first slot may hold the key.
+priv const SM_HOME: u64 = 0x80
+
+/// The 7 control-byte bits of hash `h`: its top bits, disjoint from the low bits that pick the slot.
+@inline
+priv fn sm_h2(h: u64) -> u64 { h >> 57 }
+
+/// The control window starting at slot `s`, lane `i` (bits `8i..8i + 8`) for slot `s + i`.
+@inline
+priv fn sm_window(ctrl: buf<u8>, s: u64) -> u64 {
+    std.bytes.load_u64_le(ctrl.view_of(), s)
+}
+
+/// Bit 7 of each lane of window `w` that may hold a key whose [[sm_h2]] is `h2`: lanes equal to
+/// `h2` before the window's first empty lane, since a key never sits past an empty slot on its
+/// probe path. A lane right above a match can be flagged too; the slot's tag and key decide.
+@inline @overflow(wrap)
+priv fn sm_match(w: u64, h2: u64) -> u64 {
+    let x: u64 = w ^ (h2 * SM_LO)
+    let free: u64 = w & SM_HI
+    (x - SM_LO) & ~x & SM_HI & (free - 1) & ~free
+}
+
+/// The slot of the lowest lane flagged in `bits` (bit 7 of a lane) of the window starting at `s`.
+@inline @overflow(wrap)
+priv fn sm_lane_slot(s: u64, bits: u64, mask: u64) -> u64 {
+    (s + (bits.trailing_zeros() >> 3)) & mask
+}
+
+/// Keyed hash feeding a value's full raw bytes directly into `std.crypto.SipKey.hash13`.
+pub trait SipHash {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64;
+}
+
+@inline
+priv fn sm_hash_le(v: u64, n: u64, key: std.crypto.SipKey) -> u64 requires n <= 8 {
+    key.hash13_le(v, n)
+}
+
+@inline @overflow(wrap)
+priv fn sm_hash_bytes(data: [u8], key: std.crypto.SipKey) -> u64 {
+    let n: u64 = data.len
+    if n <= 8 {
+        let w: u64 = if n == 8 {
+            std.bytes.load_u64_le(data, 0)
+        } else if n >= 4 {
+            let lo: u64 = std.bytes.load_u32_le(data, 0).to_u64()
+            let hi: u64 = std.bytes.load_u32_le(data, n - 4).to_u64()
+            lo | (hi << ((n - 4) << 3))
+        } else if n == 0 {
+            0
+        } else {
+            let mid: u64 = n >> 1
+            let last: u64 = n - 1
+            data[0].to_u64()
+                | (data[mid].to_u64() << (mid << 3))
+                | (data[last].to_u64() << (last << 3))
+        }
+        return key.hash13_le(w, n)
+    }
+    key.hash13(data)
+}
+
+impl SipHash for str { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_bytes(x, key) } }
+impl SipHash for [u8] { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_bytes(x, key) } }
+impl SipHash for std.bytes.Bytes { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_bytes(x.view_of(), key) } }
+impl SipHash for Vec<u8> { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_bytes(x.view_of(), key) } }
+impl SipHash for bool { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(if x { 1 } else { 0 }, 1, key) } }
+impl SipHash for u8 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u64(), 1, key) } }
+impl SipHash for u16 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u64(), 2, key) } }
+impl SipHash for u32 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u64(), 4, key) } }
+impl SipHash for u64 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x, 8, key) } }
+impl SipHash for i8 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u8().to_u64(), 1, key) } }
+impl SipHash for i16 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u16().to_u64(), 2, key) } }
+impl SipHash for i32 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u32().to_u64(), 4, key) } }
+impl SipHash for i64 { @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { sm_hash_le(x.to_u64(), 8, key) } }
+
+/// Keyed hash map defending untrusted-key workloads against algorithmic hash-flooding (HashDoS).
+pub struct SecureMap<K, V> {
+    priv key: std.crypto.SipKey,
+    priv keys: Vec<K>,
+    priv values: Vec<V>,
+    priv hashes: Vec<u64>,
+    /// Power-of-two linear-probe table (`0` = empty, `(hash & SM_TAG_MASK) | (idx + 1)`).
+    priv slots: Vec<u64>,
+    /// One byte per slot, in step with `slots`: `SM_EMPTY`, or the occupant's [[sm_h2]]. The
+    /// first `SM_GROUP` bytes repeat past the end (`slots.len() + SM_GROUP` bytes in all).
+    priv ctrl: Vec<u8>,
+}
+
+/// Create an empty `SecureMap` seeded with a fresh 128-bit key from `std.sys.Random`.
+pub fn SecureMap.new<K, V>() -> SecureMap<K, V> needs { std.sys.Random } fails { std.sys.IoError } {
+    let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    SecureMap.with_key(key)
+}
+
+/// Create an empty `SecureMap` with an explicit `SipKey` (deterministic; `const`-VM safe).
+@inline
+pub fn SecureMap.with_key<K, V>(key: std.crypto.SipKey) -> SecureMap<K, V> {
+    SecureMap { key, keys: Vec.new(), values: Vec.new(), hashes: Vec.new(), slots: Vec.new(), ctrl: Vec.new() }
+}
+
+/// Create a `SecureMap` with room for at least `cap` entries and a fresh OS random `SipKey`.
+pub fn SecureMap.with_capacity<K, V>(cap: u64) -> SecureMap<K, V> needs { std.sys.Random } fails { std.sys.IoError } {
+    let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    SecureMap.with_key_and_capacity(key, cap)
+}
+
+/// Create a `SecureMap` with an explicit `SipKey` and room for at least `cap` entries.
+pub fn SecureMap.with_key_and_capacity<K, V>(key: std.crypto.SipKey, cap: u64) -> SecureMap<K, V> {
+    if cap == 0 { return SecureMap.with_key(key) }
+    let slot_cap: u64 = sm_capacity_for(cap)
+    SecureMap {
+        key,
+        keys: Vec.with_capacity(cap),
+        // Reserve one spare slot so overwriting in a full pre-sized map does not reallocate.
+        values: Vec.with_capacity(cap + 1),
+        hashes: Vec.with_capacity(cap),
+        slots: Vec.filled(slot_cap, 0),
+        ctrl: Vec.filled(slot_cap + SM_GROUP, SM_EMPTY),
+    }
+}
+
+/// Returns the logical backing-buffer payload bytes requested by
+/// [[SecureMap.with_key_and_capacity]] and [[SecureMap.with_capacity]]: `cap` `keys`, `cap + 1`
+/// `values` (one spare overwrite slot), `cap` `u64` `hashes`, `u64` `slots` (power of two, at
+/// least 8, at most 75% load), and `ctrl` (one byte per slot plus its 8-byte mirror). Returns
+/// `.Some(0)` for `cap == 0` (`with_key_and_capacity` allocates nothing), and `.None` when `cap`
+/// exceeds the maximum entry count (`0xc0_0000_0000`) or the `u64` byte sum overflows. Excludes
+/// `std.mem.size_of<SecureMap<K, V>>()`, heap payloads owned by `K` or `V`, host allocator
+/// headers and overhead, per-buffer 8-byte trailing guard bytes, and `Vec`/`buf` size-class
+/// capacity or block rounding.
+pub fn SecureMap.capacity_bytes<K, V>(cap: u64) -> Option<u64> {
+    if cap == 0 { return .Some(0) }
+    if cap > SM_MAX_ENTRIES { return .None }
+    let slot_cap = sm_capacity_for(cap)
+    let word = std.mem.size_of<u64>()
+    try {
+        let keys = cap.checked_mul(std.mem.size_of<K>())?
+        let values = cap.checked_add(1)?.checked_mul(std.mem.size_of<V>())?
+        let hashes = cap.checked_mul(word)?
+        let slots = slot_cap.checked_mul(word)?
+        let ctrl = slot_cap.checked_add(SM_GROUP)?
+        let entries = keys.checked_add(values)?.checked_add(hashes)?
+        let index = slots.checked_add(ctrl)?
+        .Some(entries.checked_add(index)?)
+    } catch {
+        Overflow {} => .None
+    }
+}
+
+@inline
+pub fn SecureMap.len<K, V>(m: SecureMap<K, V>) -> u64 { m.keys.len() }
+@inline
+pub fn SecureMap.is_empty<K, V>(m: SecureMap<K, V>) -> bool { m.keys.len() == 0 }
+@inline(always)
+pub fn SecureMap.contains<K: Eq + SipHash, V>(m: SecureMap<K, V>, k: K) -> bool { sm_seek(m, k) != SM_NONE }
+pub fn SecureMap.keys<K: Clone, V>(m: SecureMap<K, V>) -> Vec<K> { m.keys.clone() }
+pub fn SecureMap.values<K, V: Clone>(m: SecureMap<K, V>) -> Vec<V> { m.values.clone() }
+
+/// The keys in entry order as a borrowed slice without copying or allocating. A later write to
+/// `m` that inserts, removes, or moves entries ends the view's life.
+@inline
+pub fn SecureMap.keys_view<K, V>(m: SecureMap<K, V>) -> [K] { m.keys.view_of() }
+
+/// The values in entry order as a borrowed slice without copying or allocating.
+@inline
+pub fn SecureMap.values_view<K, V>(m: SecureMap<K, V>) -> [V] { m.values.view_of() }
+
+/// The values in entry order as a mutable borrowed slice without copying or allocating. Keys
+/// stay sealed, so cached hashes, slots, and control bytes cannot go stale through this view.
+@inline
+pub fn SecureMap.values_view_mut<K, V>(mut m: SecureMap<K, V>) -> [V] { m.values.view_of_mut() }
+
+/// Return a clone of the value for `k`, or fail with `std.NotFound`.
+@inline(always)
+pub fn SecureMap.get<K: Eq + SipHash, V: Clone>(m: SecureMap<K, V>, k: K) -> V fails { NotFound } {
+    let e: u64 = sm_seek(m, k)
+    if e < m.values.items.len() { m.values.items.get(e).clone() } else { fail NotFound {} }
+}
+
+/// An owned clone of the value for `k`, or `.None` when absent. The clone is explicit and names
+/// its cost; [[SecureMap.get_view]] borrows the value instead and copies nothing.
+@inline(always)
+pub fn SecureMap.get_cloned<K: Eq + SipHash, V: Clone>(m: SecureMap<K, V>, k: K) -> Option<V> {
+    let e: u64 = sm_seek(m, k)
+    if e < m.values.items.len() { .Some(m.values.items.get(e).clone()) } else { .None }
+}
+
+/// Borrows the value at `k` in place as `view V` without copying, or `.None` when absent.
+@inline(always)
+pub fn SecureMap.get_view<K: Eq + SipHash, V>(m: SecureMap<K, V>, k: K) -> Option<view V> {
+    let e: u64 = sm_seek(m, k)
+    if e != SM_NONE { .Some(m.values.items.get(e)) } else { .None }
+}
+
+/// An owned clone of the value at `key` in a `SecureMap<str, V>`, probed by borrowed `view str`
+/// without cloning `key`, or `.None` when absent; [[SecureMap.get_view_str]] borrows instead.
+@inline
+pub fn SecureMap.get_cloned_str<V: Clone>(m: SecureMap<str, V>, key: str) -> Option<V> {
+    let e: u64 = sm_seek<str, V>(m, key)
+    if e < m.values.items.len() { .Some(m.values.items.get(e).clone()) } else { .None }
+}
+
+
+/// Borrows the value at `key` in a `SecureMap<str, V>` as `view V` by borrowed `view str` with
+/// zero copies, or `.None` when absent.
+@inline
+pub fn SecureMap.get_view_str<V>(m: SecureMap<str, V>, key: str) -> Option<view V> {
+    let e: u64 = sm_seek<str, V>(m, key)
+    if e != SM_NONE { .Some(m.values.items.get(e)) } else { .None }
+}
+
+/// Whether `m` contains `key`, probed by borrowed `view str` with zero allocations.
+@inline
+pub fn SecureMap.contains_str<V>(m: SecureMap<str, V>, key: str) -> bool {
+    sm_seek<str, V>(m, key) != SM_NONE
+}
+
+/// The entry index of `key` in a `SecureMap<str, V>` by borrowed `view str`, or `.None`.
+@inline
+pub fn SecureMap.index_of_str_opt<V>(m: SecureMap<str, V>, key: str) -> Option<u64> {
+    let e: u64 = sm_seek<str, V>(m, key)
+    if e != SM_NONE { .Some(e) } else { .None }
+}
+
+/// The entry index of the `Vec<u8>` key matching borrowed `k`, or `std.NotFound`, hashed with
+/// `m`'s `SipKey` without copying or allocating `k`.
+@inline
+pub fn SecureMap.index_of_slice<V>(m: SecureMap<Vec<u8>, V>, k: [u8]) -> u64 fails { NotFound } {
+    let e: u64 = sm_seek_slice<V>(m, k)
+    if e != SM_NONE { e } else { fail NotFound {} }
+}
+
+/// The entry index of the `Vec<u8>` key matching borrowed `k`, or `.None`, hashed with `m`'s
+/// `SipKey` without copying or allocating `k`.
+@inline
+pub fn SecureMap.index_of_slice_opt<V>(m: SecureMap<Vec<u8>, V>, k: [u8]) -> Option<u64> {
+    let e: u64 = sm_seek_slice<V>(m, k)
+    if e != SM_NONE { .Some(e) } else { .None }
+}
+
+/// Appends `item` to the `Vec<T>` at entry index `i` without touching keys or table slots.
+/// Traps `bounds_check` past the end.
+@inline
+pub fn SecureMap.push_at<K, T>(mut m: SecureMap<K, Vec<T>>, i: u64, move item: T) {
+    m.values.items[i].push(move item)
+}
+
+/// Runs `f` on the value at entry index `i` lent as `mut`, in place and without copying the
+/// entry or touching keys or table slots. Traps `bounds_check` past the end.
+pub fn SecureMap.with_value_mut<K, V>(mut m: SecureMap<K, V>, i: u64, f: |mut V| -> ()) {
+    f(mut m.values.items[i])
+}
+
+/// Sets `k` to `v`: a new key goes last and an existing one keeps its place, the same split
+/// `std.Map.insert` makes.
+@inline(always) @overflow(wrap)
+pub fn SecureMap.insert<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, move k: K, move v: V) {
+    let _ = SecureMap.put<K, V>(mut m, move k, move v)
+}
+
+/// Sets `k` to `v` and returns its entry index, like `std.Map.put`: a new key goes last, an
+/// existing one keeps its place, so one probe both writes and addresses the entry. One control
+/// window at the home slot settles an overwrite of its first match and a new key with a free slot
+/// in reach; collisions, longer runs and growth go out of line. A match in the home lane reads
+/// slot `home` itself, as [[sm_seek]] does.
+@inline(always) @overflow(wrap)
+pub fn SecureMap.put<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, move k: K, move v: V) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 {
+        return sm_insert_small(mut m, move k, move v)
+    }
+    let key: std.crypto.SipKey = m.key
+    let h: u64 = SipHash.sip_hash(k, key)
+    let mask: u64 = cap - 1
+    let home: u64 = h & mask
+    let n: u64 = m.keys.items.len()
+    let w: u64 = sm_window(m.ctrl.items, home)
+    let ms: u64 = sm_match(w, sm_h2(h))
+    if ms == 0 {
+        let free: u64 = w & SM_HI
+        if free != 0 && n < cap - (cap >> 2) {
+            m.keys.items.push(move k)
+            m.values.items.push(move v)
+            m.hashes.items.push(h)
+            sm_fill_slot(mut m.slots.items, mut m.ctrl.items, sm_lane_slot(home, free, mask), h, n)
+            return n
+        }
+    } else if (ms & SM_HOME) != 0 {
+        let e: u64 = sm_slot_entry<K, V>(m, home, h, k)
+        if e != SM_NONE {
+            m.values.items.set(e, move v)
+            return e
+        }
+    } else {
+        let e: u64 = sm_slot_entry<K, V>(m, sm_lane_slot(home, ms, mask), h, k)
+        if e != SM_NONE {
+            m.values.items.set(e, move v)
+            return e
+        }
+    }
+    sm_insert_slow(mut m, move k, move v, h)
+}
+
+/// Out-of-line continuation for [[SecureMap.put]]: a full probe for `k`, then growth and placement.
+@cold @overflow(wrap)
+priv fn sm_insert_slow<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, move k: K, move v: V, h: u64) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 {
+        return sm_insert_small(mut m, move k, move v)
+    }
+    let found: u64 = sm_find_slot<K, V>(m, k, h)
+    if found != SM_NONE {
+        let e: u64 = (m.slots.items.get(found) & SM_IDX_MASK) - 1
+        let _ = sm_replace_val(mut m.values.items, e, move v)
+        return e
+    }
+    let n: u64 = m.keys.items.len()
+    if n >= cap - (cap >> 2) {
+        sm_rehash(mut m, sm_next_cap(cap))
+    }
+    let slot: u64 = sm_find_empty(m.ctrl.items, h)
+    m.keys.items.push(move k)
+    m.values.items.push(move v)
+    m.hashes.items.push(h)
+    sm_fill_slot(mut m.slots.items, mut m.ctrl.items, slot, h, n)
+    n
+}
+
+/// Ensures `key` is present in a `SecureMap<str, V>` by borrowed `view str` in a single probe:
+/// zero string clone, zero heap allocations, and no value overwrite on hit; allocates an owned
+/// `str` key and inserts `val` only on a miss. Returns the entry index.
+@overflow(wrap)
+pub fn SecureMap.ensure_str<V>(mut m: SecureMap<str, V>, key: view str, move val: V) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 {
+        let hit: u64 = sm_seek_small<str>(m.keys.items, key)
+        if hit != SM_NONE { return hit }
+        let n: u64 = m.keys.items.len()
+        let owned: str = key.to_owned()
+        if n < SM_SMALL_MAX {
+            m.keys.items.push(move owned)
+            m.values.items.push(move val)
+            return n
+        }
+        sm_promote<str, V>(mut m, move owned, move val)
+        return n
+    }
+    let h: u64 = sm_hash_bytes(key, m.key)
+    let mask: u64 = cap - 1
+    let home: u64 = h & mask
+    let n: u64 = m.keys.items.len()
+    let w: u64 = sm_window(m.ctrl.items, home)
+    let ms: u64 = sm_match(w, sm_h2(h))
+    if ms == 0 {
+        let free: u64 = w & SM_HI
+        if free != 0 && n < cap - (cap >> 2) {
+            let owned: str = key.to_owned()
+            m.keys.items.push(move owned)
+            m.values.items.push(move val)
+            m.hashes.items.push(h)
+            sm_fill_slot(mut m.slots.items, mut m.ctrl.items, sm_lane_slot(home, free, mask), h, n)
+            return n
+        }
+    } else if (ms & SM_HOME) != 0 {
+        let e: u64 = sm_slot_entry<str, V>(m, home, h, key)
+        if e != SM_NONE { return e }
+    } else {
+        let e: u64 = sm_slot_entry<str, V>(m, sm_lane_slot(home, ms, mask), h, key)
+        if e != SM_NONE { return e }
+    }
+    sm_ensure_str_slow<V>(mut m, key, move val, h)
+}
+
+/// Out-of-line continuation for [[SecureMap.ensure_str]]: full probe, then growth and placement.
+@cold @overflow(wrap)
+priv fn sm_ensure_str_slow<V>(mut m: SecureMap<str, V>, key: view str, move val: V, h: u64) -> u64 {
+    let found: u64 = sm_find_slot<str, V>(m, key, h)
+    if found != SM_NONE {
+        return (m.slots.items.get(found) & SM_IDX_MASK) - 1
+    }
+    let cap: u64 = m.slots.items.len()
+    let n: u64 = m.keys.items.len()
+    if n >= cap - (cap >> 2) {
+        sm_rehash(mut m, sm_next_cap(cap))
+    }
+    let slot: u64 = sm_find_empty(m.ctrl.items, h)
+    let owned: str = key.to_owned()
+    m.keys.items.push(move owned)
+    m.values.items.push(move val)
+    m.hashes.items.push(h)
+    sm_fill_slot(mut m.slots.items, mut m.ctrl.items, slot, h, n)
+    n
+}
+
+/// Marks slot `s` as holding entry `entry`, whose hash is `h`, in both `slots` and `ctrl`.
+@inline(always) @overflow(wrap)
+priv fn sm_fill_slot(mut slots: buf<u64>, mut ctrl: buf<u8>, s: u64, h: u64, entry: u64) {
+    slots.set(s, (h & SM_TAG_MASK) | (entry + 1))
+    sm_set_ctrl(mut ctrl, s, sm_h2(h).to_u8())
+}
+
+/// Stores control byte `b` for slot `s`, and again past the table end when `s < SM_GROUP` (any
+/// other slot stores to itself twice, sparing a branch).
+@inline(always) @overflow(wrap)
+priv fn sm_set_ctrl(mut ctrl: buf<u8>, s: u64, b: u8) {
+    let mask: u64 = ctrl.len() - SM_GROUP - 1
+    ctrl.set(s, b)
+    ctrl.set(((s - SM_GROUP) & mask) + SM_GROUP, b)
+}
+
+/// Remove `k` via backward-shift deletion and return its value, or `.None` when absent. The last
+/// entry moves into the gap, so the order changes.
+@overflow(wrap)
+pub fn SecureMap.remove<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, k: K) -> Option<V> {
+    if m.slots.items.len() == 0 {
+        return sm_remove_small(mut m, k)
+    }
+    let key: std.crypto.SipKey = m.key
+    let hole: u64 = sm_find_slot<K, V>(m, k, SipHash.sip_hash(k, key))
+    if hole == SM_NONE { return .None }
+    let entry: u64 = (m.slots.items.get(hole) & SM_IDX_MASK) - 1
+    .Some(sm_delete_at<K, V>(mut m, hole, entry))
+}
+
+/// Deletes the entry at `entry`, whose slot probe found at `hole`, and returns its value: the
+/// backward-shift repair keeps every later probe chain intact, and the last entry reseats into
+/// the hole. Shared by [[SecureMap.remove]] and [[SecureMap.retain]].
+@overflow(wrap)
+priv fn sm_delete_at<K, V>(mut m: SecureMap<K, V>, found: u64, entry: u64) -> V {
+    let cap: u64 = m.slots.items.len()
+    let n: u64 = m.keys.items.len()
+    let last: u64 = n - 1
+    if cap == 0 {
+        if entry < last {
+            m.keys.items.swap(entry, last)
+            m.values.items.swap(entry, last)
+        }
+        let _ = m.keys.items.pop()
+        return m.values.items.pop()
+    }
+    let hole: u64 = found & (cap - 1)
+    {
+        let hs: [u64] = m.hashes.items.view_of()
+        let sl: [u64] = std.buf.slice_mut<u64>(mut m.slots.items, 0, cap)
+        if sl.len != 0 {
+            let smask: u64 = sl.len - 1
+            hole = hole & smask
+            let cur: u64 = (hole + 1) & smask
+            loop {
+                let raw: u64 = sl[cur]
+                if raw == 0 { break }
+                let ce: u64 = (raw & SM_IDX_MASK) - 1
+                let ch: u64 = hs[ce]
+                if ((hole - ch) & smask) < ((cur - ch) & smask) {
+                    sl[hole] = raw
+                    sm_set_ctrl(mut m.ctrl.items, hole, sm_h2(ch).to_u8())
+                    hole = cur
+                }
+                cur = (cur + 1) & smask
+            }
+            sl[hole] = 0
+            sm_set_ctrl(mut m.ctrl.items, hole, SM_EMPTY)
+            if entry < last {
+                let last_h: u64 = hs[last]
+                let last_tag: u64 = last_h & SM_TAG_MASK
+                let target: u64 = last_tag | (last + 1)
+                let p: u64 = last_h & smask
+                while sl[p] != target { p = (p + 1) & smask }
+                sl[p] = last_tag | (entry + 1)
+            }
+        }
+    }
+    if entry < last {
+        m.keys.items.swap(entry, last)
+        m.values.items.swap(entry, last)
+        m.hashes.items.swap(entry, last)
+    }
+    let _ = m.keys.items.pop()
+    let _ = m.hashes.items.pop()
+    m.values.items.pop()
+}
+
+/// The slot holding entry `e`, probed from its cached hash: the table's own invariant makes the
+/// probe end on `e`.
+@overflow(wrap)
+priv fn sm_slot_of_entry<K, V>(m: SecureMap<K, V>, e: u64) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 { return SM_NONE }
+    let mask: u64 = cap - 1
+    let s: u64 = m.hashes.items.get(e) & mask
+    loop {
+        let raw: u64 = m.slots.items.get(s)
+        if raw == 0 { return SM_NONE }
+        if (raw & SM_IDX_MASK) == e + 1 { return s }
+        s = (s + 1) & mask
+    }
+}
+
+priv fn sm_clear_tables<K, V>(mut m: SecureMap<K, V>, cap: u64) {
+    let sl: [u64] = std.buf.slice_mut<u64>(mut m.slots.items, 0, cap)
+    for item in mut sl { item = 0 }
+    let cb: [u8] = std.buf.slice_mut<u8>(mut m.ctrl.items, 0, cap + SM_GROUP)
+    for item in mut cb { item = SM_EMPTY }
+}
+
+/// Remove every entry while preserving the map's `SipKey` and allocated slot capacity.
+pub fn SecureMap.clear<K, V>(mut m: SecureMap<K, V>) {
+    if m.keys.items.len() == 0 { return }
+    m.keys.items.truncate(0)
+    m.values.items.truncate(0)
+    m.hashes.items.truncate(0)
+    let cap: u64 = m.slots.items.len()
+    if cap != 0 { sm_clear_tables(mut m, cap) }
+}
+
+/// Runs `f` on every `(key, value)` entry in entry order, borrowing each without copying.
+@inline
+pub fn SecureMap.for_each<K, V>(m: SecureMap<K, V>, f: |K, V| -> () fails E) fails E {
+    let n: u64 = m.keys.items.len()
+    for i in 0..n {
+        f(m.keys.items.get(i), m.values.items.get(i))?
+    }
+}
+
+/// Keeps the entries `keep` accepts and drops the rest, in place. Every verdict is recorded
+/// before anything moves, so a `keep` that fails leaves `m` exactly as it was. The kept entries can
+/// change order.
+@inline
+pub fn SecureMap.retain<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, keep: |K, V| -> bool fails E) fails E {
+    let n: u64 = m.keys.items.len()
+    if n == 0 { return }
+    let kept: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let keep_count: u64 = 0u64
+    for i in 0..n {
+        if keep(m.keys.items.get(i), m.values.items.get(i))? {
+            kept.set(i, 1u8)
+            keep_count += 1u64
+        }
+    }
+    if keep_count == n { return }
+    let removed: u64 = n - keep_count
+    let cap: u64 = m.slots.items.len()
+    if keep_count == 0u64 && (cap == 0 || n >= (cap >> 3)) { m.clear(); return }
+    if cap != 0 && removed >= (n >> 2) && removed >= (cap >> 3) {
+        let write: u64 = 0u64
+        for read in 0..n {
+            if kept.get(read) != 0u8 {
+                if write != read {
+                    m.keys.items.swap(write, read)
+                    m.values.items.swap(write, read)
+                    m.hashes.items.swap(write, read)
+                }
+                write += 1u64
+            }
+        }
+        m.keys.items.truncate(write)
+        m.values.items.truncate(write)
+        m.hashes.items.truncate(write)
+        sm_clear_tables(mut m, cap)
+        for e in 0..write {
+            let h: u64 = m.hashes.items.get(e)
+            let slot: u64 = sm_find_empty(m.ctrl.items, h)
+            sm_fill_slot(mut m.slots.items, mut m.ctrl.items, slot, h, e)
+        }
+        return
+    }
+    // Drop from the tail forward so swap-with-last only moves entries >= i, never perturbing 0..i.
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if kept.get(i) == 0u8 { let _ = sm_delete_at<K, V>(mut m, sm_slot_of_entry<K, V>(m, i), i) }
+    }
+}
+@inline
+priv fn sm_replace_val<V>(mut vals: buf<V>, e: u64, move v: V) -> V {
+    let last: u64 = vals.len()
+    vals.push(move v)
+    vals.swap(e, last)
+    vals.pop()
+}
+
+@inline @overflow(wrap)
+priv fn sm_seek_small<K: Eq>(keys: buf<K>, k: K) -> u64 {
+    let n: u64 = keys.len()
+    for i in 0..n {
+        if Eq.eq(keys.get(i), k) { return i }
+    }
+    SM_NONE
+}
+
+@overflow(wrap)
+priv fn sm_insert_small<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, move k: K, move v: V) -> u64 {
+    let n: u64 = m.keys.items.len()
+    for i in 0..n {
+        if Eq.eq(m.keys.items.get(i), k) {
+            let _ = sm_replace_val(mut m.values.items, i, move v)
+            return i
+        }
+    }
+    if n < SM_SMALL_MAX {
+        m.keys.items.push(move k)
+        m.values.items.push(move v)
+        return n
+    }
+    sm_promote(mut m, move k, move v)
+    n
+}
+
+@overflow(wrap)
+priv fn sm_promote<K: Eq + SipHash, V>(mut m: SecureMap<K, V>, move k: K, move v: V) {
+    let n: u64 = m.keys.items.len()
+    let key: std.crypto.SipKey = m.key
+    let hashes: buf<u64> = std.buf.new<u64>()
+    hashes.reserve(8)
+    let slots: buf<u64> = std.buf.filled<u64>(8, 0)
+    let ctrl: buf<u8> = std.buf.filled<u8>(8 + SM_GROUP, SM_EMPTY)
+    for i in 0..n {
+        let eh: u64 = SipHash.sip_hash(m.keys.items.get(i), key)
+        hashes.push(eh)
+        sm_fill_slot(mut slots, mut ctrl, sm_find_empty(ctrl, eh), eh, i)
+    }
+    let h: u64 = SipHash.sip_hash(k, key)
+    m.keys.items.push(move k)
+    m.values.items.push(move v)
+    hashes.push(h)
+    sm_fill_slot(mut slots, mut ctrl, sm_find_empty(ctrl, h), h, n)
+    m.hashes = Vec { items: move hashes }
+    m.slots = Vec { items: move slots }
+    m.ctrl = Vec { items: move ctrl }
+}
+
+@overflow(wrap)
+priv fn sm_remove_small<K: Eq, V>(mut m: SecureMap<K, V>, k: K) -> Option<V> {
+    let n: u64 = m.keys.items.len()
+    for i in 0..n {
+        if Eq.eq(m.keys.items.get(i), k) {
+            let last: u64 = n - 1
+            if i < last {
+                m.keys.items.swap(i, last)
+                m.values.items.swap(i, last)
+            }
+            let _ = m.keys.items.pop()
+            return .Some(m.values.items.pop())
+        }
+    }
+    .None
+}
+
+/// The entry index of `k`, or `SM_NONE`. One control window at the home slot answers a hit on
+/// its first match and a miss with no match before an empty slot without looping; anything else
+/// continues in [[sm_find_slot]] inline rather than via a `@cold` call, since at high load (up to
+/// 75%) or on `h2` tag collisions that continuation stays warm. A match in the home lane is its own
+/// branch because that slot's
+/// address is known before the control word arrives: for a key sitting at its home slot the
+/// control and slot cache misses overlap instead of queueing one behind the other.
+@inline(always) @overflow(wrap)
+priv fn sm_seek<K: Eq + SipHash, V>(m: SecureMap<K, V>, k: K) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 {
+        return sm_seek_small(m.keys.items, k)
+    }
+    let key: std.crypto.SipKey = m.key
+    let h: u64 = SipHash.sip_hash(k, key)
+    let mask: u64 = cap - 1
+    let home: u64 = h & mask
+    let w: u64 = sm_window(m.ctrl.items, home)
+    let ms: u64 = sm_match(w, sm_h2(h))
+    if ms == 0 {
+        if (w & SM_HI) != 0 { return SM_NONE }
+    } else if (ms & SM_HOME) != 0 {
+        let e: u64 = sm_slot_entry<K, V>(m, home, h, k)
+        if e != SM_NONE { return e }
+    } else {
+        let e: u64 = sm_slot_entry<K, V>(m, sm_lane_slot(home, ms, mask), h, k)
+        if e != SM_NONE { return e }
+    }
+    let s: u64 = sm_find_slot<K, V>(m, k, h)
+    if s == SM_NONE { return SM_NONE }
+    (m.slots.items.get(s) & SM_IDX_MASK) - 1
+}
+
+/// The entry in slot `s` when that entry's key is `k` (whose hash is `h`), else `SM_NONE`.
+@inline(always) @overflow(wrap)
+priv fn sm_slot_entry<K: Eq, V>(m: SecureMap<K, V>, s: u64, h: u64, k: K) -> u64 {
+    let e: u64 = (m.slots.items.get(s) ^ (h & SM_TAG_MASK)) - 1
+    if e < m.keys.items.len() && Eq.eq(m.keys.items.get(e), k) { e } else { SM_NONE }
+}
+
+/// The slot holding `k` (whose hash is `h`), or `SM_NONE`: linear probing from the home slot, one
+/// control window per step, ending at the first window with an empty lane.
+@inline @overflow(wrap)
+priv fn sm_find_slot<K: Eq + SipHash, V>(m: SecureMap<K, V>, k: K, h: u64) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    if cap == 0 { return SM_NONE }
+    let mask: u64 = cap - 1
+    let tag: u64 = h & SM_TAG_MASK
+    let h2: u64 = sm_h2(h)
+    let n: u64 = m.keys.items.len()
+    let s: u64 = h & mask
+    loop {
+        let w: u64 = sm_window(m.ctrl.items, s)
+        let ms: u64 = sm_match(w, h2)
+        while ms != 0 {
+            let c: u64 = sm_lane_slot(s, ms, mask)
+            let e: u64 = (m.slots.items.get(c) ^ tag) - 1
+            if e < n && Eq.eq(m.keys.items.get(e), k) { return c }
+            ms = ms & (ms - 1)
+        }
+        if (w & SM_HI) != 0 { return SM_NONE }
+        s = (s + SM_GROUP) & mask
+    }
+}
+
+/// The entry index of the `Vec<u8>` key matching borrowed `k`, or `SM_NONE`. Hashes `k` via
+/// [[sm_hash_bytes]] with `m.key` (bit-exact with `SipHash` for `Vec<u8>`) and covers both small
+/// linear mode (`slots.len() == 0`) and promoted probe-table mode without allocating.
+@overflow(wrap)
+priv fn sm_seek_slice<V>(m: SecureMap<Vec<u8>, V>, k: [u8]) -> u64 {
+    let cap: u64 = m.slots.items.len()
+    let n: u64 = m.keys.items.len()
+    if cap == 0 {
+        for i in 0..n {
+            if std.bytes.eq(m.keys.items.get(i).view_of(), k) { return i }
+        }
+        return SM_NONE
+    }
+    let h: u64 = sm_hash_bytes(k, m.key)
+    let mask: u64 = cap - 1
+    let tag: u64 = h & SM_TAG_MASK
+    let h2: u64 = sm_h2(h)
+    let s: u64 = h & mask
+    loop {
+        let w: u64 = sm_window(m.ctrl.items, s)
+        let ms: u64 = sm_match(w, h2)
+        while ms != 0 {
+            let c: u64 = sm_lane_slot(s, ms, mask)
+            let e: u64 = (m.slots.items.get(c) ^ tag) - 1
+            if e < n && std.bytes.eq(m.keys.items.get(e).view_of(), k) { return e }
+            ms = ms & (ms - 1)
+        }
+        if (w & SM_HI) != 0 { return SM_NONE }
+        s = (s + SM_GROUP) & mask
+    }
+}
+
+/// The first empty slot on the probe path of hash `h`, read from the control bytes alone.
+@inline @overflow(wrap)
+priv fn sm_find_empty(ctrl: buf<u8>, h: u64) -> u64 {
+    let len: u64 = ctrl.len()
+    if len <= SM_GROUP { return 0 }
+    let mask: u64 = len - SM_GROUP - 1
+    let s: u64 = h & mask
+    loop {
+        let free: u64 = sm_window(ctrl, s) & SM_HI
+        if free != 0 { return sm_lane_slot(s, free, mask) }
+        s = (s + SM_GROUP) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn sm_rehash<K, V>(mut m: SecureMap<K, V>, new_cap: u64) {
+    let n: u64 = m.hashes.items.len()
+    let target: u64 = if new_cap <= 32768 { new_cap - (new_cap >> 2) } else { new_cap >> 1 }
+    if target > n {
+        let spare: u64 = target - n
+        m.keys.items.reserve(spare)
+        m.values.items.reserve(spare)
+        m.hashes.items.reserve(spare)
+    }
+    let next: buf<u64> = std.buf.filled<u64>(new_cap, 0)
+    let next_ctrl: buf<u8> = std.buf.filled<u8>(new_cap + SM_GROUP, SM_EMPTY)
+    let hs: [u64] = m.hashes.items.view_of()
+    // Only the control bytes are read to find a free slot: they stay cache-resident where the
+    // 8-byte slots of a large table do not.
+    for e in 0..hs.len {
+        let h: u64 = hs[e]
+        sm_fill_slot(mut next, mut next_ctrl, sm_find_empty(next_ctrl, h), h, e)
+    }
+    m.slots = Vec { items: move next }
+    m.ctrl = Vec { items: move next_ctrl }
+}
+
+@overflow(trap)
+priv fn sm_capacity_for(need: u64) -> u64 {
+    if need > SM_MAX_ENTRIES {
+        let _: u64 = 0xffff_ffff_ffff_ffffu64 + 1
+    }
+    let c: u64 = 8
+    while c - (c >> 2) < need { c *= 2 }
+    c
+}
+
+@overflow(trap)
+priv fn sm_next_cap(cap: u64) -> u64 {
+    let next: u64 = if cap < 65536 { cap * 4 } else { cap * 2 }
+    if next > SM_MAX_SLOTS {
+        let _: u64 = 0xffff_ffff_ffff_ffffu64 + 1
+    }
+    next
+}
+
+/// `m` as JSON object text in entry order, with the same 256-byte zeroed stack scratch, heap
+/// fallback, saturation guard, and UTF-8 repair as [[std.json.encode]] against a hostile
+/// `T: std.Json` writer. Output is treated as UTF-8 by construction only when `T` is
+/// [[std.json.Value]] (keys are valid `str` and punctuation is ASCII).
+pub fn std.json.encode_secure_map<T: std.Json>(m: std.SecureMap<str, T>) -> str {
+    json_encode_object_views<T>(m.keys_view(), m.values_view())
+}
+
+/// Reads one JSON object from `bytes` into `m` (last-key-wins on duplicates), rejecting trailing
+/// non-whitespace.
+priv fn json_decode_secure_map_into<T: std.Json>(bytes: [u8], mut m: std.SecureMap<str, T>) fails { std.json.Bad } {
+    let at: u64 = 0
+    let reader: JsonObjectReader = json_object_enter(bytes, mut at, 0)?
+    loop {
+        match json_object_next_key(bytes, mut reader)? {
+            .Some(key) => {
+                let vat: u64 = reader.at
+                let val: T = std.Json.from_json_at<T>(bytes, mut vat, reader.next_depth)?
+                reader.at = vat
+                m.insert(move key, move val)
+                if json_object_after_value(bytes, mut reader)? { continue }
+                break
+            }
+            .None => break,
+        }
+    }
+    at = reader.at
+    json_check_end(bytes, at)?
+}
+
+/// Reads one JSON object from `bytes` into a new `SecureMap<str, T>` keyed by `key`, with
+/// duplicate keys keeping the last value and only trailing JSON whitespace allowed. Deterministic:
+/// for tests, wasm32, or reproducible callers only. Never pass a fixed key for untrusted input;
+/// use [[std.json.decode_secure_map]] or [[std.json.decode_secure_map_bytes]] instead.
+pub fn std.json.decode_secure_map_bytes_with_key<T: std.Json>(bytes: [u8], key: std.crypto.SipKey) -> std.SecureMap<str, T> fails { std.json.Bad } {
+    let m: std.SecureMap<str, T> = std.SecureMap.with_key(key)
+    json_decode_secure_map_into<T>(bytes, mut m)?
+    m
+}
+
+/// Reads one JSON object from `bytes` into a new `SecureMap<str, T>` seeded with a fresh
+/// `std.sys.Random` `SipKey`: the HashDoS-safe counterpart of `std.json.decode<Map<str, T>>`.
+/// The fresh key protects only this outer object's keys; an ordinary `Map` nested inside `T`
+/// still uses deterministic hashing.
+pub fn std.json.decode_secure_map_bytes<T: std.Json>(bytes: [u8]) -> std.SecureMap<str, T> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    let m: std.SecureMap<str, T> = std.SecureMap.new<str, T>()?
+    json_decode_secure_map_into<T>(bytes, mut m)?
+    m
+}
+
+/// The `SecureMap<str, T>` that `text` holds, with nothing but whitespace after it, seeded with
+/// a fresh `std.sys.Random` `SipKey`: the HashDoS-safe counterpart of `std.json.decode<Map<str, T>>`.
+/// The fresh key protects only this outer object's keys; an ordinary `Map` nested inside `T`
+/// still uses deterministic hashing.
+pub fn std.json.decode_secure_map<T: std.Json>(text: str) -> std.SecureMap<str, T> needs { std.sys.Random } fails { std.json.Bad, std.sys.IoError } {
+    std.json.decode_secure_map_bytes<T>(text)?
+}

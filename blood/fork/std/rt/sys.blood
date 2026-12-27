@@ -1,0 +1,154 @@
+/// std.rt: the operating-system half of the native runtime, written in Blood.
+///
+/// `RtSys` is the private seam to libc: every call the runtime makes outside its own memory (a
+/// clock, the environment, a write) is declared here once, with the symbol C knows it by, and
+/// nothing but this namespace calls it. Clock and argument ops lower into calls to the functions
+/// below before native emission, so one Blood body serves every target.
+namespace std.rt;
+
+/// `CLOCK_REALTIME`, whose reading is wall-clock nanoseconds since the Unix epoch.
+pub const std.rt.CLOCK_REALTIME: i32 = 0;
+
+/// `CLOCK_MONOTONIC`, whose reading only moves forward and never jumps when the host's clock is
+/// set.
+pub const std.rt.CLOCK_MONOTONIC: i32 = std.os.CLOCK_MONOTONIC;
+
+/// Nanoseconds since the Unix epoch, at wall-clock resolution, or `0` on WASM.
+@overflow(trap)
+pub fn std.rt.wall_ns() -> i64 {
+    if std.os.target_os() == 2u8 {
+        let ft: WinFileTime = WinFileTime { lo: 0u32, hi: 0u32 }
+        provide { std.rt.WinRtSys } { std.rt.WinRtSys.get_system_time_precise_as_file_time(mut ft) }
+        let ticks: u64 = ft.lo.to_u64() | (ft.hi.to_u64() << 32u64)
+        if ticks >= WIN_FILETIME_UNIX_EPOCH_TICKS {
+            (ticks - WIN_FILETIME_UNIX_EPOCH_TICKS).wrapping_mul(100u64).to_i64()
+        } else {
+            0i64 - (WIN_FILETIME_UNIX_EPOCH_TICKS - ticks).wrapping_mul(100u64).to_i64()
+        }
+    } else {
+        rt_clock_ns(std.rt.CLOCK_REALTIME)
+    }
+}
+
+/// Nanoseconds from an arbitrary fixed point, for measuring elapsed time. Pauses while the system
+/// is asleep on Linux (`CLOCK_MONOTONIC`) and macOS (`CLOCK_UPTIME_RAW` via
+/// `clock_gettime_nsec_np`), uses `QueryPerformanceCounter` on Windows, and returns `0` on WASM so
+/// the runtime links without a clock; `std.sys.Clock.Live` calls WASI there instead.
+@overflow(trap)
+pub fn std.rt.monotonic_ns() -> u64 {
+    if std.os.target_os() == 2u8 {
+        let freq: u64 = rt_atomic_load_u64(root_at(ROOT_QPF_FREQ), 0u64)
+        if freq == 0u64 {
+            let raw_freq: i64 = 0i64
+            let ok_f: i32 = provide { std.rt.WinRtSys } { std.rt.WinRtSys.query_performance_frequency(mut raw_freq) }
+            if ok_f == 0i32 || raw_freq <= 0i64 { return 0u64 }
+            freq = raw_freq.to_u64()
+            rt_atomic_store_u64(root_at(ROOT_QPF_FREQ), 0u64, freq)
+        }
+        let raw_ticks: i64 = 0i64
+        let ok_c: i32 = provide { std.rt.WinRtSys } { std.rt.WinRtSys.query_performance_counter(mut raw_ticks) }
+        if ok_c == 0i32 || raw_ticks <= 0i64 { return 0u64 }
+        let ticks: u64 = raw_ticks.to_u64();
+        (ticks / freq).wrapping_mul(1_000_000_000u64).wrapping_add(((ticks % freq).wrapping_mul(1_000_000_000u64)) / freq)
+    } else if std.os.target_os() == 1u8 {
+        provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime_nsec_np(std.os.CLOCK_UPTIME_RAW) }
+    } else {
+        rt_clock_ns(std.rt.CLOCK_MONOTONIC).to_u64()
+    }
+}
+
+priv const CLOCK_PROCESS_CPUTIME_LINUX: i32 = 2
+priv const CLOCK_PROCESS_CPUTIME_DARWIN: i32 = 12
+priv const CLOCK_THREAD_CPUTIME_LINUX: i32 = 3
+priv const CLOCK_THREAD_CPUTIME_DARWIN: i32 = 16
+
+/// Reads a POSIX CPU-time `clock` via `clock_gettime`, saturating at `u64.MAX` and returning
+/// `.None` when the call fails or yields a negative `Timespec`.
+@overflow(trap)
+priv fn rt_cputime_ns(clock: i32) -> Option<u64> {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    let rc = provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime(clock, mut ts) }
+    if rc != 0 || ts.sec < 0 || ts.nsec < 0 { return .None }
+    let sec = ts.sec.to_u64()
+    if sec > std.u64.MAX / 1_000_000_000 { return .Some(std.u64.MAX) }
+    let base = sec * 1_000_000_000
+    let nsec = ts.nsec.to_u64()
+    .Some(if base > std.u64.MAX - nsec { std.u64.MAX } else { base + nsec })
+}
+
+/// Cumulative user + system CPU time (ns) of this process via `CLOCK_PROCESS_CPUTIME_ID`, or `0`
+/// where unsupported or unreadable. Performs no procfs/cgroupfs opens and no heap allocations.
+@overflow(trap)
+pub fn std.rt.proc_cpu_ns() -> u64 {
+    if std.os.target_os() == 2 || std.os.target_os() == 3 { return 0 }
+    let clock = if std.os.linux() {
+        CLOCK_PROCESS_CPUTIME_LINUX
+    } else {
+        CLOCK_PROCESS_CPUTIME_DARWIN
+    }
+    rt_cputime_ns(clock) ?? 0
+}
+
+/// Cumulative user + system CPU time (ns) of the calling thread via `CLOCK_THREAD_CPUTIME_ID`
+/// (`clock_gettime` on Linux, `clock_gettime_nsec_np` on macOS), or `.None` on unsupported targets
+/// (Windows, Wasm, unknown) or when the clock cannot be read. Never falls back to `monotonic_ns`
+/// and performs no heap allocations.
+@overflow(trap)
+pub fn std.rt.thread_cpu_ns() -> Option<u64> {
+    match std.os.target_os() {
+        0u8 => rt_cputime_ns(CLOCK_THREAD_CPUTIME_LINUX)
+        1u8 => {
+            let ns = provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_DARWIN) }
+            if ns == 0 { .None } else { .Some(ns) }
+        }
+        _ => .None
+    }
+}
+
+/// Page protection flags for `RtSys.mmap`/`mprotect`: no access, read-only, read-write.
+/// Both platforms take the same three bits.
+pub const std.rt.PROT_NONE: i32 = 0;
+pub const std.rt.PROT_READ: i32 = 1;
+pub const std.rt.PROT_WRITE: i32 = 2;
+
+/// A private copy-on-write mapping, identical on both platforms.
+pub const std.rt.MAP_PRIVATE: i32 = 2;
+
+/// A shared mapping whose pages all processes mapping the same file see, identical on both
+/// platforms.
+pub const std.rt.MAP_SHARED: i32 = 1;
+
+/// The anonymous-memory flag, the one page constant the platforms spell differently:
+/// Linux `0x20`, Darwin `0x1000`.
+pub const std.rt.MAP_ANON: i32 = if std.os.linux() { 0x20 } else { 0x1000 };
+
+/// `MAP_FIXED`: map at exactly this address, replacing what is there. Both platforms spell it
+/// `0x10`. The page-guarded heap passes it with `PROT_NONE` to drop a freed span back to no
+/// access in one syscall.
+pub const std.rt.MAP_FIXED: i32 = 0x10;
+
+/// `MAP_NORESERVE`: reserve address space without swap backing (Linux `0x4000`, Darwin `0x0040`),
+/// so a large no-access reservation costs no commitment.
+pub const std.rt.MAP_NORESERVE: i32 = if std.os.linux() { 0x4000 } else { 0x0040 };
+
+/// What `mmap` answers when the host refuses: every address bit set, C's `(void *) -1`.
+pub const std.rt.MAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// `clock`'s reading in nanoseconds, or 0 when the host refuses: the reading the Rust emitter
+/// wrote inline, now one body for both targets.
+@overflow(trap)
+priv fn rt_clock_ns(clock: i32) -> i64 {
+    if std.os.target_os() == 2u8 { return 0i64 }
+    if std.os.target_os() == 3u8 { return 0i64 }
+    provide { std.rt.RtSys } {
+        let ts: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+        let rc: i32 = std.rt.RtSys.clock_gettime(clock, mut ts)
+        if rc != 0 {
+            0
+        } else {
+            ts.sec.wrapping_mul(1000000000).wrapping_add(ts.nsec)
+        }
+    }
+}
+
+namespace std;

@@ -1,0 +1,778 @@
+/// Span lifecycle, `Tracer`, bounded FIFO `BatchProcessor`, concurrent `SharedBatchProcessor`,
+/// and `MemoryExporter`.
+namespace otel;
+
+/// Default bounded batch queue size (OTel SDK spec default: 2048).
+pub const DEFAULT_MAX_QUEUE_SIZE: u64 = 2048u64;
+
+/// Default maximum spans per export batch (OTel SDK spec default: 512).
+pub const DEFAULT_MAX_EXPORT_BATCH_SIZE: u64 = 512u64;
+
+/// Default scheduled batch flush interval in milliseconds (OTel SDK spec default: 5000 ms).
+pub const DEFAULT_SCHEDULED_DELAY_MS: u64 = 5000u64;
+
+/// Default export timeout in milliseconds (OTel SDK spec default: 30000 ms).
+pub const DEFAULT_EXPORT_TIMEOUT_MS: u64 = 30_000u64;
+
+/// Immutable completed span record ready for batching and OTLP export.
+@derive(std.Eq, std.Show)
+pub struct SpanData {
+    pub context: TraceContext,
+    pub parent_span_id: Option<std.log.SpanId> = .None,
+    pub parent_is_remote: bool = false,
+    pub name: str = "",
+    pub kind: SpanKind = .Internal,
+    pub start_time_unix_nano: u64 = 0u64,
+    pub end_time_unix_nano: u64 = 0u64,
+    pub attributes: Vec<Attribute> = [],
+    pub dropped_attributes_count: u32 = 0u32,
+    pub events: Vec<Event> = [],
+    pub dropped_events_count: u32 = 0u32,
+    pub links: Vec<Link> = [],
+    pub dropped_links_count: u32 = 0u32,
+    pub status: SpanStatus = SpanStatus.unset(),
+    pub scope: Scope = Scope {},
+}
+
+/// Encodes the OTLP v1.3+ `Span.flags` 32-bit word for `s`.
+@inline(always)
+pub fn SpanData.otlp_flags(s: SpanData) -> u32 {
+    encode_otlp_flags(s.context.span.flags, s.parent_is_remote)
+}
+
+/// Elapsed duration of `s` in nanoseconds (clamped to `0` if end < start).
+@inline(always)
+pub fn SpanData.duration_ns(s: SpanData) -> u64 {
+    if s.end_time_unix_nano >= s.start_time_unix_nano {
+        s.end_time_unix_nano - s.start_time_unix_nano
+    } else {
+        0u64
+    }
+}
+
+/// Active in-flight span handle. When `is_recording == false` (unsampled / dropped), every
+/// recording mutation is an inline no-op with zero heap allocations.
+@derive(std.Eq, std.Show)
+pub struct Span {
+    pub context: TraceContext,
+    pub parent_span_id: Option<std.log.SpanId> = .None,
+    pub parent_is_remote: bool = false,
+    pub name: str = "",
+    pub kind: SpanKind = .Internal,
+    pub start_time_unix_nano: u64 = 0u64,
+    pub attributes: Vec<Attribute> = [],
+    pub dropped_attributes_count: u32 = 0u32,
+    pub events: Vec<Event> = [],
+    pub dropped_events_count: u32 = 0u32,
+    pub links: Vec<Link> = [],
+    pub dropped_links_count: u32 = 0u32,
+    pub status: SpanStatus = SpanStatus.unset(),
+    pub scope: Scope = Scope {},
+    pub limits: SpanLimits = SpanLimits.default(),
+    pub is_recording: bool = false,
+}
+
+/// Constructs a lightweight non-recording `Span` wrapping `context` (zero heap allocations).
+@inline(always)
+pub fn Span.non_recording(move context: TraceContext) -> Span {
+    Span {
+        context: move context,
+        is_recording: false,
+    }
+}
+
+/// Whether this span is actively recording telemetry.
+@inline(always)
+pub fn Span.is_recording(s: Span) -> bool {
+    s.is_recording
+}
+
+/// Updates the span name when recording.
+@inline(always)
+pub fn Span.update_name(mut s: Span, name: str) {
+    if !s.is_recording { return }
+    s.name = name.clone()
+}
+
+/// Sets or updates an arbitrary `Attribute` value, enforcing `SpanLimits`.
+@inline
+pub fn Span.set_attribute(mut s: Span, key: str, move value: AttrValue) {
+    if !s.is_recording { return }
+    if !upsert_attribute(mut s.attributes, key, move value, s.limits.max_attributes, s.limits.max_attribute_value_len) {
+        if key.len() > 0u64 {
+            s.dropped_attributes_count = s.dropped_attributes_count.saturating_add(1u32)
+        }
+    }
+}
+
+/// Sets or updates a string attribute.
+@inline(always)
+pub fn Span.set_str(mut s: Span, key: str, value: str) {
+    if !s.is_recording { return }
+    s.set_attribute(key, .Str(value.clone()))
+}
+
+/// Sets or updates an `i64` attribute.
+@inline(always)
+pub fn Span.set_int(mut s: Span, key: str, value: i64) {
+    if !s.is_recording { return }
+    s.set_attribute(key, .Int(value))
+}
+
+/// Sets or updates an `f64` attribute.
+@inline(always)
+pub fn Span.set_float(mut s: Span, key: str, value: f64) {
+    if !s.is_recording { return }
+    s.set_attribute(key, .Float(value))
+}
+
+/// Sets or updates a `bool` attribute.
+@inline(always)
+pub fn Span.set_bool(mut s: Span, key: str, value: bool) {
+    if !s.is_recording { return }
+    s.set_attribute(key, .Bool(value))
+}
+
+/// Sets the span status following OTel precedence (`Ok` locks status; `Unset` is ignored).
+@inline(always)
+pub fn Span.set_status(mut s: Span, code: StatusCode, message: str = "") {
+    if !s.is_recording { return }
+    s.status.update(code, message)
+}
+
+/// Moves `attributes` into a bounded, deduplicated attribute list, moving attribute values without cloning while `upsert_attribute` clones kept keys.
+priv fn collect_bounded_attributes(
+    move attributes: Vec<Attribute>,
+    max_attrs: u32,
+    max_val_len: u32,
+) -> (Vec<Attribute>, u32) {
+    let src_len: u64 = attributes.len()
+    if src_len == 0u64 {
+        return ([], 0u32)
+    }
+    let cap: u64 = std.num.min<u64>(src_len, max_attrs.to_u64())
+    let kept: Vec<Attribute> = if cap > 0u64 { Vec.with_capacity<Attribute>(cap) } else { [] }
+    let dropped: u32 = 0u32
+    for attr in move attributes {
+        let Attribute { key, value } = move attr
+        let non_empty: bool = key.len() > 0u64
+        if !upsert_attribute(mut kept, key, move value, max_attrs, max_val_len) && non_empty {
+            dropped = dropped.saturating_add(1u32)
+        }
+    }
+    (move kept, dropped)
+}
+
+/// Adds a timed event to the span, enforcing `max_events` and `max_attributes_per_event`.
+pub fn Span.add_event(mut s: Span, name: str, time_unix_nano: u64, move attributes: Vec<Attribute>) {
+    if !s.is_recording { return }
+    if s.events.len() >= s.limits.max_events.to_u64() {
+        s.dropped_events_count = s.dropped_events_count.saturating_add(1u32)
+        return
+    }
+    let (kept, dropped): (Vec<Attribute>, u32) = collect_bounded_attributes(
+        move attributes,
+        s.limits.max_attributes_per_event,
+        s.limits.max_attribute_value_len,
+    )
+    s.events.push(Event {
+        name: name.clone(),
+        time_unix_nano,
+        attributes: move kept,
+        dropped_attributes_count: dropped,
+    })
+}
+
+/// Records a semantic `"exception"` event with `exception.type` and `exception.message`.
+pub fn Span.record_error(mut s: Span, err_type: str, err_message: str, time_unix_nano: u64) {
+    if !s.is_recording { return }
+    let attrs: Vec<Attribute> = Vec.with_capacity<Attribute>(2u64)
+    attrs.push(Attribute.str("exception.type", err_type))
+    attrs.push(Attribute.str("exception.message", err_message))
+    s.add_event("exception", time_unix_nano, move attrs)
+}
+
+/// Adds a causal link to the span, enforcing `max_links` and `max_attributes_per_link`.
+pub fn Span.add_link(mut s: Span, move context: TraceContext, move attributes: Vec<Attribute>) {
+    if !s.is_recording { return }
+    if s.links.len() >= s.limits.max_links.to_u64() {
+        s.dropped_links_count = s.dropped_links_count.saturating_add(1u32)
+        return
+    }
+    let (kept, dropped): (Vec<Attribute>, u32) = collect_bounded_attributes(
+        move attributes,
+        s.limits.max_attributes_per_link,
+        s.limits.max_attribute_value_len,
+    )
+    s.links.push(Link {
+        context: move context,
+        attributes: move kept,
+        dropped_attributes_count: dropped,
+    })
+}
+
+/// Ends `s` at `end_time_unix_nano`, moving its recorded payload into `SpanData` with zero clones.
+/// Returns `None` for non-recording spans.
+@inline
+pub fn Span.finish(move s: Span, end_time_unix_nano: u64) -> Option<SpanData> {
+    if !s.is_recording {
+        return .None
+    }
+    let Span {
+        context,
+        parent_span_id,
+        parent_is_remote,
+        name,
+        kind,
+        start_time_unix_nano,
+        attributes,
+        dropped_attributes_count,
+        events,
+        dropped_events_count,
+        links,
+        dropped_links_count,
+        status,
+        scope,
+        limits: _,
+        is_recording: _,
+    } = move s
+    .Some(SpanData {
+        context,
+        parent_span_id,
+        parent_is_remote,
+        name,
+        kind,
+        start_time_unix_nano,
+        end_time_unix_nano,
+        attributes,
+        dropped_attributes_count,
+        events,
+        dropped_events_count,
+        links,
+        dropped_links_count,
+        status,
+        scope,
+    })
+}
+
+/// Ends `s` using `std.sys.Clock.wall()`, clamping `end_time_unix_nano` to at least
+/// `s.start_time_unix_nano` so backward wall-clock jumps never emit negative durations.
+@inline
+pub fn Span.finish_now(move s: Span) -> Option<SpanData> needs { std.sys.Clock } {
+    if !s.is_recording {
+        return .None
+    }
+    let ts: i64 = std.sys.Clock.wall().ns
+    let raw_ns: u64 = if ts > 0i64 { ts.to_u64() } else { 0u64 }
+    let end_ns: u64 = if raw_ns >= s.start_time_unix_nano { raw_ns } else { s.start_time_unix_nano }
+    s.finish(end_ns)
+}
+
+/// Configuration for a `Tracer`.
+@derive(std.Eq, std.Show)
+pub struct TracerConfig {
+    pub scope: Scope = Scope {},
+    pub sampler: Sampler = Sampler.parent_based(SampleRule.always_on()),
+    pub limits: SpanLimits = SpanLimits.default(),
+}
+
+/// Tracer that creates sampled or non-recording `Span` instances with an owned `IdGenerator`.
+@derive(std.Eq, std.Show)
+pub struct Tracer {
+    pub scope: Scope,
+    pub sampler: Sampler,
+    pub limits: SpanLimits,
+    priv ids: IdGenerator,
+}
+
+/// Constructs a `Tracer` with a deterministic PRNG seed (for reproducible tests and benchmarks).
+pub fn Tracer.seeded(move config: TracerConfig, seed: u64) -> Tracer {
+    Tracer {
+        scope: move config.scope,
+        sampler: config.sampler,
+        limits: config.limits,
+        ids: IdGenerator.seeded(seed),
+    }
+}
+
+/// Constructs a `Tracer` seeded from `std.sys.Random`.
+pub fn Tracer.new(move config: TracerConfig) -> Tracer needs { std.sys.Random } fails { std.os.Errno } {
+    let ids: IdGenerator = IdGenerator.from_random()?
+    Tracer {
+        scope: move config.scope,
+        sampler: config.sampler,
+        limits: config.limits,
+        ids,
+    }
+}
+
+/// Computes child W3C `trace-flags` from the sampling decision and parent random bit.
+@inline(always)
+priv fn derive_trace_flags(parent: Option<std.log.SpanContext>, decision: SamplingDecision) -> u8 {
+    let sampled: u8 = if decision.is_sampled() { TRACE_FLAG_SAMPLED } else { 0u8 }
+    match parent {
+        .Some(p) => sampled | (p.flags & TRACE_FLAG_RANDOM),
+        .None => sampled | TRACE_FLAG_RANDOM,
+    }
+}
+
+/// Starts a span at explicit `start_time_unix_nano` with optional `parent` context.
+/// When the sampler decides `Drop`, returns a zero-allocation non-recording `Span` carrying
+/// the propagated (unsampled) `TraceContext` (cloning `parent.trace_state` only when non-empty).
+@inline
+pub fn Tracer.start_span(
+    mut t: Tracer,
+    name: str,
+    kind: SpanKind,
+    parent: Option<TraceContext>,
+    start_time_unix_nano: u64,
+) -> Span {
+    let (parent_span, trace_state): (Option<std.log.SpanContext>, TraceState) = match parent {
+        .Some(p) => (
+            .Some(p.span),
+            if p.trace_state.is_empty() { TraceState.empty() } else { p.trace_state.clone() },
+        ),
+        .None => (.None, TraceState.empty()),
+    }
+    let trace_id: std.log.TraceId = match parent_span {
+        .Some(p) => p.trace_id,
+        .None => t.ids.next_trace_id(),
+    }
+    let span_id: std.log.SpanId = t.ids.next_span_id()
+    let decision: SamplingDecision = t.sampler.decide(parent, trace_id)
+    let flags: u8 = derive_trace_flags(parent_span, decision)
+    let ctx: TraceContext = TraceContext {
+        span: std.log.SpanContext { trace_id, span_id, flags, is_remote: false },
+        trace_state,
+    }
+    if !decision.is_recording() {
+        return Span.non_recording(move ctx)
+    }
+    let (parent_span_id, parent_is_remote): (Option<std.log.SpanId>, bool) = match parent_span {
+        .Some(p) => (.Some(p.span_id), p.is_remote),
+        .None => (.None, false),
+    }
+    Span {
+        context: move ctx,
+        parent_span_id,
+        parent_is_remote,
+        name: name.clone(),
+        kind,
+        start_time_unix_nano,
+        attributes: [],
+        dropped_attributes_count: 0u32,
+        events: [],
+        dropped_events_count: 0u32,
+        links: [],
+        dropped_links_count: 0u32,
+        status: SpanStatus.unset(),
+        scope: t.scope.clone(),
+        limits: t.limits,
+        is_recording: true,
+    }
+}
+
+/// Starts a root span at `start_time_unix_nano` with `SpanKind.Internal`.
+@inline(always)
+pub fn Tracer.start_root(mut t: Tracer, name: str, start_time_unix_nano: u64) -> Span {
+    t.start_span(name, .Internal, .None, start_time_unix_nano)
+}
+
+/// Starts a span using `std.sys.Clock.wall()` for its start timestamp.
+/// Evaluates the sampler first so dropped spans skip the wall-clock read.
+@inline
+pub fn Tracer.start_now(
+    mut t: Tracer,
+    name: str,
+    kind: SpanKind,
+    parent: Option<TraceContext> = .None,
+) -> Span needs { std.sys.Clock } {
+    let sp: Span = t.start_span(name, kind, parent, 0u64)
+    if sp.is_recording {
+        let ts: i64 = std.sys.Clock.wall().ns
+        sp.start_time_unix_nano = if ts > 0i64 { ts.to_u64() } else { 0u64 }
+    }
+    sp
+}
+
+/// Bounded batching parameters matching OTel `BatchSpanProcessor` defaults.
+@derive(std.Eq, std.Show, Copy)
+pub struct BatchConfig {
+    pub max_queue_size: u64 = DEFAULT_MAX_QUEUE_SIZE,
+    pub max_export_batch_size: u64 = DEFAULT_MAX_EXPORT_BATCH_SIZE,
+    pub scheduled_delay_ms: u64 = DEFAULT_SCHEDULED_DELAY_MS,
+    pub export_timeout_ms: u64 = DEFAULT_EXPORT_TIMEOUT_MS,
+}
+
+/// Default bounded batching configuration (2048 queue, 512 batch, 5000 ms delay).
+@inline(always)
+pub fn BatchConfig.default() -> BatchConfig {
+    BatchConfig {}
+}
+
+/// Accounting snapshot reported by `BatchProcessor` and `SharedBatchProcessor`.
+@derive(std.Eq, std.Show, Copy)
+pub struct BatchStats {
+    pub enqueued: u64 = 0u64,
+    pub dropped: u64 = 0u64,
+    pub exported: u64 = 0u64,
+    pub rejected: u64 = 0u64,
+    pub export_errors: u64 = 0u64,
+    pub queued: u64 = 0u64,
+}
+
+/// Bounded FIFO span batch processor (single-owner, zero lock overhead).
+/// Drops incoming spans when the queue reaches `max_queue_size` (never blocks callers)
+/// and ignores unsampled (`!context.span.is_sampled()`) spans per OTel SDK specification.
+pub struct BatchProcessor {
+    pub resource: Resource,
+    pub config: BatchConfig,
+    priv queue: std.VecDeque<SpanData>,
+    priv last_flush_ms: u64,
+    priv enqueued: u64,
+    priv dropped: u64,
+    priv exported: u64,
+    priv rejected: u64,
+    priv export_errors: u64,
+    priv is_shutdown: bool,
+}
+
+/// Creates a bounded `BatchProcessor` for `resource` with `config`.
+pub fn BatchProcessor.new(move resource: Resource, config: BatchConfig = BatchConfig.default()) -> BatchProcessor {
+    let max_q: u64 = if config.max_queue_size == 0u64 { 1u64 } else { config.max_queue_size }
+    let max_b: u64 = if config.max_export_batch_size == 0u64 {
+        1u64
+    } else if config.max_export_batch_size > max_q {
+        max_q
+    } else {
+        config.max_export_batch_size
+    }
+    let clean_cfg: BatchConfig = BatchConfig {
+        max_queue_size: max_q,
+        max_export_batch_size: max_b,
+        scheduled_delay_ms: config.scheduled_delay_ms,
+        export_timeout_ms: config.export_timeout_ms,
+    }
+    let init_cap: u64 = std.num.min<u64>(max_q, max_b)
+    BatchProcessor {
+        resource: move resource,
+        config: clean_cfg,
+        queue: std.VecDeque.with_capacity<SpanData>(init_cap),
+        last_flush_ms: 0u64,
+        enqueued: 0u64,
+        dropped: 0u64,
+        exported: 0u64,
+        rejected: 0u64,
+        export_errors: 0u64,
+        is_shutdown: false,
+    }
+}
+
+/// Number of spans currently buffered in the bounded queue.
+@inline(always)
+pub fn BatchProcessor.len(bp: BatchProcessor) -> u64 {
+    bp.queue.len()
+}
+
+/// Whether the bounded queue holds zero spans.
+@inline(always)
+pub fn BatchProcessor.is_empty(bp: BatchProcessor) -> bool {
+    bp.queue.is_empty()
+}
+
+/// Whether `shutdown` has been invoked.
+@inline(always)
+pub fn BatchProcessor.is_shutdown(bp: BatchProcessor) -> bool {
+    bp.is_shutdown
+}
+
+/// Current accounting snapshot.
+@inline
+pub fn BatchProcessor.stats(bp: BatchProcessor) -> BatchStats {
+    BatchStats {
+        enqueued: bp.enqueued,
+        dropped: bp.dropped,
+        exported: bp.exported,
+        rejected: bp.rejected,
+        export_errors: bp.export_errors,
+        queued: bp.queue.len(),
+    }
+}
+
+/// Enqueues a completed sampled span into the bounded FIFO queue.
+/// Returns `true` when enqueued; returns `false` (without incrementing `dropped`) for unsampled
+/// spans, or returns `false` and increments `dropped` when the queue is full or shut down.
+@inline
+pub fn BatchProcessor.on_end(mut bp: BatchProcessor, move span: SpanData) -> bool {
+    if !span.context.span.is_sampled() {
+        return false
+    }
+    if bp.is_shutdown || bp.queue.len() >= bp.config.max_queue_size {
+        bp.dropped = bp.dropped.saturating_add(1u64)
+        return false
+    }
+    bp.queue.push_back(move span)
+    bp.enqueued = bp.enqueued.saturating_add(1u64)
+    true
+}
+
+/// Finishes `span` at `end_time_unix_nano` and enqueues it if recording and sampled.
+@inline
+pub fn BatchProcessor.end_span(mut bp: BatchProcessor, move span: Span, end_time_unix_nano: u64) -> bool {
+    match span.finish(end_time_unix_nano) {
+        .Some(data) => bp.on_end(move data),
+        .None => false,
+    }
+}
+
+/// Whether the queue has reached `max_export_batch_size` or `scheduled_delay_ms` has elapsed
+/// since the last flush with at least one buffered span.
+@inline
+pub fn BatchProcessor.should_flush(bp: BatchProcessor, now_ms: u64) -> bool {
+    let qlen: u64 = bp.queue.len()
+    if qlen == 0u64 { return false }
+    if qlen >= bp.config.max_export_batch_size { return true }
+    now_ms >= bp.last_flush_ms.saturating_add(bp.config.scheduled_delay_ms)
+}
+
+/// Drains up to `min(max_spans, max_export_batch_size)` spans in FIFO order into `out`
+/// (appending to `out`) and returns the number of spans drained.
+pub fn BatchProcessor.take_batch_up_to_into(
+    mut bp: BatchProcessor,
+    now_ms: u64,
+    max_spans: u64,
+    mut out: Vec<SpanData>,
+) -> u64 {
+    let cap: u64 = std.num.min<u64>(bp.config.max_export_batch_size, max_spans)
+    let count: u64 = std.num.min<u64>(bp.queue.len(), cap)
+    if count == 0u64 { return 0u64 }
+    out.reserve(count)
+    let taken: u64 = 0u64
+    while taken < count {
+        match bp.queue.pop_front() {
+            .Some(s) => {
+                out.push(move s)
+                taken += 1u64
+            },
+            .None => break,
+        }
+    }
+    bp.last_flush_ms = now_ms
+    taken
+}
+
+/// Drains up to `max_export_batch_size` spans in FIFO order into `out` (appending to `out`)
+/// and returns the number of spans drained.
+pub fn BatchProcessor.take_batch_into(mut bp: BatchProcessor, now_ms: u64, mut out: Vec<SpanData>) -> u64 {
+    bp.take_batch_up_to_into(now_ms, bp.config.max_export_batch_size, mut out)
+}
+
+/// Drains up to `max_export_batch_size` spans in FIFO order into a newly allocated `Vec`.
+pub fn BatchProcessor.take_batch(mut bp: BatchProcessor, now_ms: u64) -> Vec<SpanData> {
+    let count: u64 = std.num.min<u64>(bp.queue.len(), bp.config.max_export_batch_size)
+    let out: Vec<SpanData> = Vec.with_capacity<SpanData>(count)
+    let _ = bp.take_batch_into(now_ms, mut out)
+    out
+}
+
+/// Drains every span currently queued into a `Vec` in FIFO order.
+pub fn BatchProcessor.drain_all(mut bp: BatchProcessor) -> Vec<SpanData> {
+    let out: Vec<SpanData> = Vec.with_capacity<SpanData>(bp.queue.len())
+    while bp.queue.pop_front() is .Some(s) {
+        out.push(move s)
+    }
+    out
+}
+
+/// Marks `bp` shut down (rejecting subsequent `on_end` calls) and drains all remaining spans.
+pub fn BatchProcessor.shutdown(mut bp: BatchProcessor) -> Vec<SpanData> {
+    bp.is_shutdown = true
+    bp.drain_all()
+}
+
+/// Records export outcome accounting on `bp`, clamping `rejected` to `sent` and saturating totals
+/// at `std.u64.MAX` so `accepted + rejected == sent` per batch without overflowing even if a
+/// collector over-reports `rejected_spans`.
+pub fn BatchProcessor.record_export_ok(mut bp: BatchProcessor, sent: u64, rejected: u64) {
+    let clamped_rej: u64 = std.num.min<u64>(rejected, sent)
+    let accepted: u64 = sent - clamped_rej
+    bp.exported = bp.exported.saturating_add(accepted)
+    bp.rejected = bp.rejected.saturating_add(clamped_rej)
+}
+
+/// Records an export transport failure on `bp`, saturating `export_errors` and `dropped` at `std.u64.MAX`.
+pub fn BatchProcessor.record_export_error(mut bp: BatchProcessor, failed_spans: u64) {
+    bp.export_errors = bp.export_errors.saturating_add(1u64)
+    bp.dropped = bp.dropped.saturating_add(failed_spans)
+}
+
+/// Thread-safe, `Shareable + Portable` handle to a `BatchProcessor` guarded by `std.sync.Mutex`.
+/// Clone handles via `share` and release every handle via `release`.
+pub struct SharedBatchProcessor {
+    priv inner: std.sync.Shared<std.sync.Mutex<BatchProcessor>>,
+}
+
+/// Creates a new `SharedBatchProcessor`.
+pub fn SharedBatchProcessor.new(move resource: Resource, config: BatchConfig = BatchConfig.default()) -> SharedBatchProcessor {
+    SharedBatchProcessor {
+        inner: std.sync.Shared.new_mutex<BatchProcessor>(BatchProcessor.new(move resource, config)),
+    }
+}
+
+/// Increments the reference count and returns a sibling handle.
+@inline
+pub fn SharedBatchProcessor.share(s: SharedBatchProcessor) -> SharedBatchProcessor {
+    SharedBatchProcessor { inner: std.sync.Shared.share<std.sync.Mutex<BatchProcessor>>(s.inner) }
+}
+
+/// Releases one handle; destroys the processor when the last handle drops.
+@inline
+pub fn SharedBatchProcessor.release(move s: SharedBatchProcessor) {
+    let SharedBatchProcessor { inner } = move s
+    std.sync.Shared.release_mutex<BatchProcessor>(move inner)
+}
+
+/// Thread-safe `on_end` into the shared bounded queue.
+pub fn SharedBatchProcessor.on_end(s: SharedBatchProcessor, move span: SpanData) -> bool {
+    std.sync.Shared.with_mutex<BatchProcessor, bool>(s.inner) { mut bp =>
+        bp.on_end(move span)
+    }
+}
+
+/// Thread-safe `end_span` into the shared bounded queue.
+pub fn SharedBatchProcessor.end_span(s: SharedBatchProcessor, move span: Span, end_time_unix_nano: u64) -> bool {
+    match span.finish(end_time_unix_nano) {
+        .Some(data) => s.on_end(move data),
+        .None => false,
+    }
+}
+
+/// Thread-safe `take_batch`.
+pub fn SharedBatchProcessor.take_batch(s: SharedBatchProcessor, now_ms: u64) -> Vec<SpanData> {
+    std.sync.Shared.with_mutex<BatchProcessor, Vec<SpanData>>(s.inner) { mut bp =>
+        bp.take_batch(now_ms)
+    }
+}
+
+/// Thread-safe `drain_all`.
+pub fn SharedBatchProcessor.drain_all(s: SharedBatchProcessor) -> Vec<SpanData> {
+    std.sync.Shared.with_mutex<BatchProcessor, Vec<SpanData>>(s.inner) { mut bp =>
+        bp.drain_all()
+    }
+}
+
+/// Thread-safe `shutdown` returning all remaining buffered spans.
+pub fn SharedBatchProcessor.shutdown(s: SharedBatchProcessor) -> Vec<SpanData> {
+    std.sync.Shared.with_mutex<BatchProcessor, Vec<SpanData>>(s.inner) { mut bp =>
+        bp.shutdown()
+    }
+}
+
+/// Thread-safe `stats` snapshot.
+pub fn SharedBatchProcessor.stats(s: SharedBatchProcessor) -> BatchStats {
+    std.sync.Shared.with_mutex<BatchProcessor, BatchStats>(s.inner) { mut bp =>
+        bp.stats()
+    }
+}
+
+/// Thread-safe `resource` clone.
+pub fn SharedBatchProcessor.resource(s: SharedBatchProcessor) -> Resource {
+    std.sync.Shared.with_mutex<BatchProcessor, Resource>(s.inner) { mut bp =>
+        bp.resource.clone()
+    }
+}
+
+/// Thread-safe `len`.
+pub fn SharedBatchProcessor.len(s: SharedBatchProcessor) -> u64 {
+    std.sync.Shared.with_mutex<BatchProcessor, u64>(s.inner) { mut bp =>
+        bp.len()
+    }
+}
+
+/// Thread-safe `is_empty`.
+pub fn SharedBatchProcessor.is_empty(s: SharedBatchProcessor) -> bool {
+    std.sync.Shared.with_mutex<BatchProcessor, bool>(s.inner) { mut bp =>
+        bp.is_empty()
+    }
+}
+
+/// Thread-safe `is_shutdown`.
+pub fn SharedBatchProcessor.is_shutdown(s: SharedBatchProcessor) -> bool {
+    std.sync.Shared.with_mutex<BatchProcessor, bool>(s.inner) { mut bp =>
+        bp.is_shutdown()
+    }
+}
+
+/// Thread-safe `should_flush`.
+pub fn SharedBatchProcessor.should_flush(s: SharedBatchProcessor, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex<BatchProcessor, bool>(s.inner) { mut bp =>
+        bp.should_flush(now_ms)
+    }
+}
+
+/// Thread-safe `take_batch_up_to_into` reusing caller-provided storage.
+pub fn SharedBatchProcessor.take_batch_up_to_into(
+    s: SharedBatchProcessor,
+    now_ms: u64,
+    max_spans: u64,
+    mut out: Vec<SpanData>,
+) -> u64 {
+    std.sync.Shared.with_mutex<BatchProcessor, u64>(s.inner) { mut bp =>
+        bp.take_batch_up_to_into(now_ms, max_spans, mut out)
+    }
+}
+
+/// Thread-safe `take_batch_into` reusing caller-provided storage.
+pub fn SharedBatchProcessor.take_batch_into(s: SharedBatchProcessor, now_ms: u64, mut out: Vec<SpanData>) -> u64 {
+    std.sync.Shared.with_mutex<BatchProcessor, u64>(s.inner) { mut bp =>
+        bp.take_batch_into(now_ms, mut out)
+    }
+}
+
+/// Thread-safe `record_export_ok`.
+pub fn SharedBatchProcessor.record_export_ok(s: SharedBatchProcessor, sent: u64, rejected: u64) {
+    std.sync.Shared.with_mutex<BatchProcessor, ()>(s.inner) { mut bp =>
+        bp.record_export_ok(sent, rejected)
+    }
+}
+
+/// Thread-safe `record_export_error`.
+pub fn SharedBatchProcessor.record_export_error(s: SharedBatchProcessor, failed_spans: u64) {
+    std.sync.Shared.with_mutex<BatchProcessor, ()>(s.inner) { mut bp =>
+        bp.record_export_error(failed_spans)
+    }
+}
+
+/// Simple in-memory span collector for deterministic tests and local inspection.
+@derive(std.Eq, std.Show)
+pub struct MemoryExporter {
+    priv spans: Vec<SpanData> = [],
+}
+
+/// Creates an empty `MemoryExporter`.
+pub fn MemoryExporter.new() -> MemoryExporter {
+    MemoryExporter { spans: [] }
+}
+
+/// Appends a batch of spans to `e`.
+pub fn MemoryExporter.export(mut e: MemoryExporter, move batch: Vec<SpanData>) {
+    e.spans.reserve(batch.len())
+    for s in move batch {
+        e.spans.push(move s)
+    }
+}
+
+/// Borrowed slice of all exported spans.
+pub fn MemoryExporter.spans(e: MemoryExporter) -> [SpanData] {
+    e.spans.view_of()
+}
+
+/// Number of exported spans stored.
+pub fn MemoryExporter.len(e: MemoryExporter) -> u64 {
+    e.spans.len()
+}
+
+/// Empties collected spans while keeping buffer capacity.
+pub fn MemoryExporter.clear(mut e: MemoryExporter) {
+    e.spans.clear()
+}

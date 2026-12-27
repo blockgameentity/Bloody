@@ -1,0 +1,286 @@
+/// Reusable typed server helpers: a per-call context, bounded typed response sink, end reason,
+/// and the single completion path mapping handler outcomes/metadata/payloads onto the runtime's
+/// queue while keeping per-call cleanup in generated dispatchers.
+namespace grpc;
+
+/// Default maximum number of typed messages a single handler synchronous sink may buffer.
+pub const SERVER_SINK_DEFAULT_MAX_MESSAGES: u64 = 64;
+
+/// Per-call handler context copied from `ServerCall` at hook entry. Metadata and finish
+/// requests recorded here are committed to the real call by [[grpc.internal.typed_server_complete]],
+/// [[grpc.internal.typed_server_step]], [[grpc.internal.typed_server_complete_sink]] or [[grpc.internal.typed_server_step_sink]] after
+/// the handler returns, including on failure paths.
+pub struct ServerContext {
+    priv call_id: u32
+    priv path: str
+    priv request_metadata: Metadata
+    priv encoding: Compression
+    priv deadline: Option<u64>
+    priv headers_sent: bool
+    priv initial_metadata: Option<Metadata> = .None
+    priv trailing_metadata: Option<Metadata> = .None
+    priv finish_status: Option<Status> = .None
+}
+
+priv fn new_server_context(c: ServerCall) -> ServerContext {
+    ServerContext {
+        call_id: c.id(),
+        path: c.path(),
+        request_metadata: c.metadata(),
+        encoding: c.encoding(),
+        deadline: c.deadline_ns(),
+        headers_sent: c.has_sent_headers(),
+    }
+}
+
+/// Internal codegen helper; not public API.
+@inline
+pub fn grpc.internal.server_context_from_call(c: ServerCall) -> ServerContext { new_server_context(c) }
+
+pub fn ServerContext.id(c: ServerContext) -> u32 { c.call_id }
+pub fn ServerContext.path(c: ServerContext) -> str { c.path.clone() }
+pub fn ServerContext.metadata(c: ServerContext) -> Metadata { c.request_metadata.clone() }
+pub fn ServerContext.encoding(c: ServerContext) -> Compression { c.encoding }
+pub fn ServerContext.deadline_ns(c: ServerContext) -> Option<u64> { c.deadline }
+pub fn ServerContext.has_sent_headers(c: ServerContext) -> bool { c.headers_sent }
+pub fn ServerContext.is_finished(c: ServerContext) -> bool { c.finish_status is .Some(_) }
+
+/// Queues initial response metadata once for this handler invocation. Fails if headers were
+/// already sent on an earlier hook or metadata was already queued.
+pub fn ServerContext.send_initial_metadata(mut c: ServerContext, move metadata: Metadata) fails { Status } {
+    if c.headers_sent || c.initial_metadata is .Some(_) {
+        fail Status.internal("initial metadata already sent")
+    }
+    c.initial_metadata = .Some(move metadata)
+}
+
+/// Queues trailing metadata sent with the final status.
+pub fn ServerContext.set_trailing_metadata(mut c: ServerContext, move metadata: Metadata) {
+    c.trailing_metadata = .Some(move metadata)
+}
+
+/// Requests an early finish status. The first call wins; later calls are ignored so an error
+/// status cannot be overwritten by `Ok`.
+pub fn ServerContext.finish(mut c: ServerContext, status: Status) {
+    if c.finish_status is .None { c.finish_status = .Some(status.clone()) }
+}
+
+/// Fails `DeadlineExceeded` when the request's absolute monotonic deadline has passed.
+pub fn ServerContext.check_deadline(c: ServerContext, now_ns: u64) fails { Status } {
+    match c.deadline {
+        .Some(at) => if now_ns >= at { fail Status.deadline_exceeded("deadline exceeded") },
+        .None => (),
+    }
+}
+
+/// Why the typed dispatcher is dropping its per-call state. `Finished` is a server-requested
+/// finish, `Failed` is a handler/request-decode/protocol failure, and `Cancelled` carries the
+/// runtime reset, deadline or connection loss cause.
+@derive(Copy, Eq, Show)
+pub enum ServerEnd {
+    Finished,
+    Failed,
+    Cancelled { cause: CancelCause }
+}
+
+/// Typed response sink collected during one handler invocation. The sender is bounded by
+/// `limit` messages; generated dispatchers encode and flush each message in order. Terminal
+/// status is requested on [[ServerContext.finish]] or by failing `grpc.Status`.
+pub struct ServerSink<T> {
+    priv messages: Vec<T> = []
+    priv limit: u64 = SERVER_SINK_DEFAULT_MAX_MESSAGES
+}
+
+pub fn ServerSink.new<T>() -> ServerSink<T> {
+    ServerSink { messages: [], limit: SERVER_SINK_DEFAULT_MAX_MESSAGES }
+}
+
+pub fn ServerSink.new_bounded<T>(max_messages: u64) -> ServerSink<T> {
+    ServerSink { messages: [], limit: max_messages }
+}
+
+/// Buffers one typed message for flushing after the hook returns. Fails `FailedPrecondition`
+/// once [[ServerContext.finish]] has been called on `ctx`, or `ResourceExhausted` when the sink
+/// reaches its message limit.
+pub fn ServerSink.send<T>(mut s: ServerSink<T>, ctx: ServerContext, move msg: T) fails { Status } {
+    if ctx.is_finished() {
+        fail Status.failed_precondition("call already finished")
+    }
+    if s.messages.len() >= s.limit {
+        fail Status.resource_exhausted("server sink message limit exceeded")
+    }
+    s.messages.push(move msg)
+}
+
+pub fn ServerSink.take_messages<T>(move s: ServerSink<T>) -> Vec<T> {
+    let ServerSink { messages, .. } = move s
+    messages
+}
+
+priv fn typed_server_apply_meta(
+    mut call: ServerCall,
+    move initial_metadata: Option<Metadata>,
+    move trailing_metadata: Option<Metadata>,
+    mut failure: Option<Status>,
+) {
+    match move initial_metadata {
+        .Some(m) => {
+            if call.has_sent_headers() {
+                if failure is .None { failure = .Some(Status.internal("initial metadata already sent")) }
+            } else {
+                let sent: Result<(), Status> = try {
+                    .Ok(call.send_initial_metadata(move m)?)
+                } catch { st => .Err(st) }
+                match sent {
+                    .Ok(()) => (),
+                    .Err(st) => if failure is .None { failure = .Some(st) },
+                }
+            }
+        },
+        .None => (),
+    }
+    match move trailing_metadata {
+        .Some(m) => call.set_trailing_metadata(move m),
+        .None => (),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StepFinish {
+    KeepOpen,
+    Auto,
+}
+
+priv fn typed_server_finalize(
+    mut call: ServerCall,
+    move failure: Option<Status>,
+    move finish_status: Option<Status>,
+    finish: StepFinish,
+) -> bool fails { Status } {
+    match move failure {
+        .Some(st) => fail st,
+        .None => (),
+    }
+    if finish is .Auto || finish_status is .Some(_) {
+        let status: Status = finish_status ?? Status.ok()
+        server_call_finish_move(mut call, move status)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn typed_server_core(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move payloads: Vec<Vec<u8>>,
+    move outcome: Result<(), Status>,
+    finish: StepFinish,
+) -> bool fails { Status } {
+    let ServerContext { initial_metadata, trailing_metadata, finish_status, .. } = move ctx
+    let failure: Option<Status> = match move outcome {
+        .Ok(()) => .None,
+        .Err(st) => .Some(st),
+    }
+    typed_server_apply_meta(mut call, move initial_metadata, move trailing_metadata, mut failure)
+    for payload in move payloads {
+        let sent: Result<(), Status> = try {
+            .Ok(call.send_message(move payload)?)
+        } catch { st => .Err(st) }
+        match sent {
+            .Ok(()) => (),
+            .Err(st) => {
+                if failure is .None { failure = .Some(st) }
+                break
+            },
+        }
+    }
+    typed_server_finalize(mut call, move failure, move finish_status, finish)?
+}
+
+/// Encodes and flushes bounded sink messages one at a time, applying context metadata/trailing
+/// metadata, propagating handler failures after any prefix payloads, and finishing only when
+/// `finish` is `.Auto` or the handler requested it on `ctx`.
+priv fn typed_server_core_sink<T>(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move sink: ServerSink<T>,
+    encode: |T| -> Vec<u8> from {},
+    move outcome: Result<(), Status>,
+    finish: StepFinish,
+) -> bool fails { Status } {
+    let messages: Vec<T> = ServerSink.take_messages(move sink)
+    let ServerContext { initial_metadata, trailing_metadata, finish_status, .. } = move ctx
+    let failure: Option<Status> = match move outcome {
+        .Ok(()) => .None,
+        .Err(st) => .Some(st),
+    }
+    typed_server_apply_meta(mut call, move initial_metadata, move trailing_metadata, mut failure)
+    for msg in move messages {
+        let payload: Vec<u8> = encode(msg)
+        let sent: Result<(), Status> = try {
+            .Ok(call.send_message(move payload)?)
+        } catch { st => .Err(st) }
+        match sent {
+            .Ok(()) => (),
+            .Err(st) => {
+                if failure is .None { failure = .Some(st) }
+                break
+            },
+        }
+    }
+    typed_server_finalize(mut call, move failure, move finish_status, finish)?
+}
+
+/// Applies context metadata, flushes already queued payloads (even when the handler failed after
+/// producing a prefix), propagates handler failures, and finishes with the context-requested
+/// status or `Ok`.
+/// Internal codegen helper; not public API.
+pub fn grpc.internal.typed_server_complete(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move payloads: Vec<Vec<u8>>,
+    move outcome: Result<(), Status>,
+) -> () fails { Status } {
+    let _finished: bool = typed_server_core(mut call, move ctx, move payloads, move outcome, .Auto)?
+}
+
+/// One streaming step: commits metadata and flushes payloads; finishes only when the handler
+/// requested a finish status on `ctx`. Returns whether the call was finished.
+/// Internal codegen helper; not public API.
+pub fn grpc.internal.typed_server_step(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move payloads: Vec<Vec<u8>>,
+    move outcome: Result<(), Status>,
+) -> bool fails { Status } {
+    let finished: bool = typed_server_core(mut call, move ctx, move payloads, move outcome, .KeepOpen)?
+    finished
+}
+
+/// Encodes and flushes typed sink messages incrementally, then finishes with the requested
+/// status or `Ok`.
+/// Internal codegen helper; not public API.
+pub fn grpc.internal.typed_server_complete_sink<T>(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move sink: ServerSink<T>,
+    encode: |T| -> Vec<u8> from {},
+    move outcome: Result<(), Status>,
+) -> () fails { Status } {
+    let _finished: bool = typed_server_core_sink<T>(mut call, move ctx, move sink, encode, move outcome, .Auto)?
+}
+
+/// Encodes and flushes typed sink messages incrementally for one streaming hook. Finishes only
+/// when the handler requested it on `ctx` and returns whether the call closed.
+/// Internal codegen helper; not public API.
+pub fn grpc.internal.typed_server_step_sink<T>(
+    mut call: ServerCall,
+    move ctx: ServerContext,
+    move sink: ServerSink<T>,
+    encode: |T| -> Vec<u8> from {},
+    move outcome: Result<(), Status>,
+) -> bool fails { Status } {
+    let finished: bool = typed_server_core_sink<T>(mut call, move ctx, move sink, encode, move outcome, .KeepOpen)?
+    finished
+}

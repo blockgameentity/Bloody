@@ -1,0 +1,1422 @@
+/// Layer 4 unit tests for `apps/bawk2/record.blood`.
+namespace bawk2;
+
+priv struct RecChunkState {
+    priv data: std.bytes.Bytes,
+    priv ends: Vec<u64>,
+    priv pos: u64,
+    priv idx: u64,
+    priv reads: u64,
+    priv fail_at: u64,
+}
+
+priv shareable service RecChunkTape {
+    fn push_chunk(bytes: [u8]);
+    fn push_split(bytes: [u8], chunk_size: u64);
+    fn fail_on_read(n: u64);
+    fn reads() -> u64;
+    fn next_chunk(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+}
+
+priv layer RecChunkTapeMem: RecChunkTape {
+    let state: std.sync.Shared<std.sync.Mutex<RecChunkState>> =
+        std.sync.Shared.new_mutex<RecChunkState>(RecChunkState {
+            data: std.bytes.Bytes.new(),
+            ends: Vec.new<u64>(),
+            pos: 0u64,
+            idx: 0u64,
+            reads: 0u64,
+            fail_at: std.u64.MAX,
+        })
+
+    fn push_chunk(bytes: [u8]) {
+        std.sync.Shared.with_mutex<RecChunkState, ()>(state, |mut st: RecChunkState| {
+            st.data.push_bytes(bytes)
+            st.ends.push(st.data.len())
+        })
+    }
+
+    fn push_split(bytes: [u8], chunk_size: u64) {
+        let step: u64 = if chunk_size == 0 { 1u64 } else { chunk_size }
+        std.sync.Shared.with_mutex<RecChunkState, ()>(state, |mut st: RecChunkState| {
+            let at: u64 = 0u64
+            while at < bytes.len {
+                let rem: u64 = bytes.len - at
+                let take: u64 = if rem < step { rem } else { step }
+                st.data.push_bytes(bytes[at..at + take])
+                st.ends.push(st.data.len())
+                at += take
+            }
+        })
+    }
+
+    fn fail_on_read(n: u64) {
+        std.sync.Shared.with_mutex<RecChunkState, ()>(state, |mut st: RecChunkState| {
+            st.fail_at = n
+        })
+    }
+
+    fn reads() -> u64 {
+        std.sync.Shared.with_mutex<RecChunkState, u64>(state, |mut st: RecChunkState| -> u64 {
+            st.reads
+        })
+    }
+
+    fn next_chunk(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let should_fail: bool = std.sync.Shared.with_mutex<RecChunkState, bool>(state, |mut st: RecChunkState| -> bool {
+            let cur_read: u64 = st.reads
+            st.reads += 1
+            if cur_read == st.fail_at {
+                true
+            } else {
+                if st.idx < st.ends.len() {
+                    let end: u64 = st.ends[st.idx]
+                    if end > st.pos {
+                        out.push_bytes(st.data.view_range(st.pos, end))
+                    }
+                    st.pos = end
+                    st.idx += 1
+                }
+                false
+            }
+        })
+        if should_fail {
+            fail std.sys.io_of(std.os.EIO, "<stdin>")
+        }
+        let n: u64 = out.len()
+        if n > 0 {
+            into.push_bytes(out.view_of())
+        }
+        n
+    }
+}
+priv layer RecChunkStdio: std.sys.Stdio needs { RecChunkTape } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        RecChunkTape.next_chunk(mut into)?
+    }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn rt_bytes(xs: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    b
+}
+
+priv fn rt_rec_bytes(rec: RecordState, rbuf: [u8]) -> std.bytes.Bytes {
+    if rec.is_owned {
+        rt_bytes(rec.owned_rec.view_of())
+    } else {
+        rt_bytes(rbuf[rec.borrow_lo..rec.borrow_hi])
+    }
+}
+
+priv fn rt_field_eq(rec: RecordState, rbuf: [u8], idx0: u64, want: [u8]) -> bool {
+    let b: std.bytes.Bytes = rt_field_bytes(rec, rbuf, idx0)
+    std.bytes.eq(b.view_of(), want)
+}
+
+priv fn rt_field_len(rec: RecordState, rbuf: [u8], idx0: u64) -> u64 {
+    let b: std.bytes.Bytes = rt_field_bytes(rec, rbuf, idx0)
+    b.len()
+}
+
+priv fn rt_field_bytes(rec: RecordState, rbuf: [u8], idx0: u64) -> std.bytes.Bytes {
+    let base: std.bytes.Bytes = rt_rec_bytes(rec, rbuf)
+    let fr: FieldRef = rec.fields[idx0]
+    if fr.is_modified() { rt_bytes("<MOD>") } else { rt_bytes(base.view_range(fr.lo, fr.hi())) }
+}
+
+priv fn rt_assert_balanced(pool: StrPool) fails { RuntimeError } {
+    let zeros: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+priv fn rt_collect_mem(data: [u8], rs: [u8], crlf: bool) -> Vec<std.bytes.Bytes> fails { RuntimeError } {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null, std.sys.Process.Test } {
+        let r: InputReader = InputReader.from_mem(1u32, rt_bytes(data))
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let out: Vec<std.bytes.Bytes> = []
+        while next_record_with_opts(mut r, mut rec, mut pool, rs, FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8, crlf, MAX_REGEX_RS_BYTES)? {
+            if !rec.rec0_strnum { fail RuntimeError { msg: "expected rec0_strnum" } }
+            out.push(rt_rec_bytes(rec, r.buf.view_of()))
+        }
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+        out
+    }
+}
+
+priv fn rt_collect_chunked(data: [u8], chunk_size: u64, rs: [u8], crlf: bool) -> Vec<std.bytes.Bytes> fails { RuntimeError } {
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        RecChunkTape.push_split(data, chunk_size)
+        let r: InputReader = InputReader.from_stdin(2u32)
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let out: Vec<std.bytes.Bytes> = []
+        while next_record_with_opts(mut r, mut rec, mut pool, rs, FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8, crlf, MAX_REGEX_RS_BYTES)? {
+            out.push(rt_rec_bytes(rec, r.buf.view_of()))
+        }
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+        out
+    }
+}
+
+priv fn rt_compile_longest(pat: str) -> regex.Matcher fails { regex.Refused } {
+    let parsed: regex.Parsed = regex.parse_unicode(pat)?
+    regex.Matcher.from_parsed(parsed, budget: .Runtime, longest: true)?
+}
+
+test "single-byte RS: newline, pipe, NUL, missing trailing newline, embedded NUL, CRLF" {
+    // Empty input -> 0 records.
+    assert rt_collect_mem("", "\n", false)?.len() == 0
+    assert rt_collect_mem("", "|", false)?.len() == 0
+
+    // Single and double newline.
+    let n1: Vec<std.bytes.Bytes> = rt_collect_mem("\n", "\n", false)?
+    assert n1.len() == 1 && n1[0].len() == 0
+    let n2: Vec<std.bytes.Bytes> = rt_collect_mem("\n\n", "\n", false)?
+    assert n2.len() == 2 && n2[0].len() == 0 && n2[1].len() == 0
+
+    // Missing trailing newline.
+    let m1: Vec<std.bytes.Bytes> = rt_collect_mem("alpha\nbeta\ngamma", "\n", false)?
+    assert m1.len() == 3
+    assert std.bytes.eq(m1[0].view_of(), "alpha")
+    assert std.bytes.eq(m1[1].view_of(), "beta")
+    assert std.bytes.eq(m1[2].view_of(), "gamma")
+
+    // Pipe delimiter preserves newlines.
+    let p1: Vec<std.bytes.Bytes> = rt_collect_mem("a\nb|c||d", "|", false)?
+    assert p1.len() == 4
+    assert std.bytes.eq(p1[0].view_of(), "a\nb")
+    assert std.bytes.eq(p1[1].view_of(), "c")
+    assert p1[2].len() == 0
+    assert std.bytes.eq(p1[3].view_of(), "d")
+
+    // NUL delimiter and embedded NUL bytes inside newline-delimited record.
+    let nul_rs: std.bytes.Bytes = rt_bytes([0u8])
+    let nul_data: std.bytes.Bytes = rt_bytes(['a', 0u8, '\n', 'b', 0u8])
+    let z1: Vec<std.bytes.Bytes> = rt_collect_mem(nul_data.view_of(), nul_rs.view_of(), false)?
+    assert z1.len() == 2
+    assert std.bytes.eq(z1[0].view_of(), "a")
+    assert std.bytes.eq(z1[1].view_of(), "\nb")
+
+    let emb_nul: std.bytes.Bytes = rt_bytes(['x', 0u8, 'y', '\n', 'z'])
+    let z2: Vec<std.bytes.Bytes> = rt_collect_mem(emb_nul.view_of(), "\n", false)?
+    assert z2.len() == 2
+    assert std.bytes.eq(z2[0].view_of(), ['x', 0u8, 'y'])
+    assert std.bytes.eq(z2[1].view_of(), "z")
+
+    // POSIX (crlf=false) preserves \r; Windows (crlf=true) strips \r only before \n.
+    let pos_cr: Vec<std.bytes.Bytes> = rt_collect_mem("a\r\nb\r\r\nc\r", "\n", false)?
+    assert pos_cr.len() == 3
+    assert std.bytes.eq(pos_cr[0].view_of(), "a\r")
+    assert std.bytes.eq(pos_cr[1].view_of(), "b\r\r")
+    assert std.bytes.eq(pos_cr[2].view_of(), "c\r")
+
+    let win_cr: Vec<std.bytes.Bytes> = rt_collect_mem("a\r\nb\r\r\nc\r", "\n", true)?
+    assert win_cr.len() == 3
+    assert std.bytes.eq(win_cr[0].view_of(), "a")
+    assert std.bytes.eq(win_cr[1].view_of(), "b\r")
+    assert std.bytes.eq(win_cr[2].view_of(), "c\r")
+
+    // Custom RS and RS="\0" never strip \r even when crlf=true.
+    let win_pipe: Vec<std.bytes.Bytes> = rt_collect_mem("a\r|b\r|", "|", true)?
+    assert win_pipe.len() == 2 && std.bytes.eq(win_pipe[0].view_of(), "a\r")
+}
+
+test "RS empty paragraph mode: LF, CRLF, chunked boundaries, and FS promotion" {
+    assert rt_collect_mem("", "", false)?.len() == 0
+    assert rt_collect_mem("\n\n\n\n", "", false)?.len() == 0
+
+    let para: Vec<std.bytes.Bytes> = rt_collect_mem("\n\na\nb\n\n\nc\nd\n\n", "", false)?
+    assert para.len() == 2
+    assert std.bytes.eq(para[0].view_of(), "a\nb")
+    assert std.bytes.eq(para[1].view_of(), "c\nd")
+
+    // Missing trailing newline and single trailing newline.
+    let para2: Vec<std.bytes.Bytes> = rt_collect_mem("only\nline", "", false)?
+    assert para2.len() == 1 && std.bytes.eq(para2[0].view_of(), "only\nline")
+    let para3: Vec<std.bytes.Bytes> = rt_collect_mem("only\nline\n", "", false)?
+    assert para3.len() == 1 && std.bytes.eq(para3[0].view_of(), "only\nline")
+
+    // 1-byte and 2-byte chunked paragraph mode crossing \n|\n.
+    for cs in 1..4 {
+        let ch: Vec<std.bytes.Bytes> = rt_collect_chunked("\n\nfirst\n1\n\n\nsecond\n2\n", cs, "", false)?
+        assert ch.len() == 2
+        assert std.bytes.eq(ch[0].view_of(), "first\n1")
+        assert std.bytes.eq(ch[1].view_of(), "second\n2")
+    }
+
+    // CRLF paragraph mode across 1-byte chunks (split \r|\n, \n|\r\n, \n\r|\n) + lone \r preserved.
+    let crlf_in: str = "\r\n\nline1\r\nline2\rx\r\n\r\n\np2a\r\np2b\r\n"
+    for cs in 1..4 {
+        let ch: Vec<std.bytes.Bytes> = rt_collect_chunked(crlf_in, cs, "", true)?
+        assert ch.len() == 2
+        assert std.bytes.eq(ch[0].view_of(), "line1\nline2\rx")
+        assert std.bytes.eq(ch[1].view_of(), "p2a\np2b")
+    }
+    assert rt_collect_chunked("\r\n\r\n\n", 1u64, "", true)?.len() == 0
+
+    // Paragraph mode promotes SingleByte(',') -> ParagraphByte(',') and Regex -> ParagraphRegex.
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null, std.sys.Process.Test } {
+        let r: InputReader = InputReader.from_mem(3u32, rt_bytes("a,b\nc,d\n\ne,f"))
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        assert r.next_record(mut rec, mut pool, "", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        assert rec.saved_fs == FsSnap.ParagraphByte { sep: ',' }
+        rec.ensure_field(std.u32.MAX, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 4
+        assert rt_field_eq(rec, r.buf.view_of(), 0, "a")
+        assert rt_field_eq(rec, r.buf.view_of(), 1, "b")
+        assert rt_field_eq(rec, r.buf.view_of(), 2, "c")
+        assert rt_field_eq(rec, r.buf.view_of(), 3, "d")
+
+        let h: RegexHandle = re_cache.get_or_compile("[,;]+", Encoding.Utf8, false, false)?
+        assert r.next_record(mut rec, mut pool, "", FsSnap.Regex { handle: h }, mut re_cache, Encoding.Utf8)?
+        assert rec.saved_fs == FsSnap.ParagraphRegex { handle: h }
+
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "streaming literal multi-char RS crosses refill and compaction boundaries" {
+    // RS = "\r\n" split across exact chunk boundary "abc\r" | "\ndef\r\n\r\nghi".
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        RecChunkTape.push_chunk("abc\r")
+        RecChunkTape.push_chunk("\ndef\r")
+        RecChunkTape.push_chunk("\n\r")
+        RecChunkTape.push_chunk("\nghi")
+        let r: InputReader = InputReader.from_stdin(4u32)
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let got: Vec<std.bytes.Bytes> = []
+        while r.next_record(mut rec, mut pool, "\r\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)? {
+            got.push(rt_rec_bytes(rec, r.buf.view_of()))
+        }
+        assert got.len() == 4
+        assert std.bytes.eq(got[0].view_of(), "abc")
+        assert std.bytes.eq(got[1].view_of(), "def")
+        assert got[2].len() == 0
+        assert std.bytes.eq(got[3].view_of(), "ghi")
+        // Verify EOF-less streaming didn't buffer as regex (no RegexCache entry added).
+        assert re_cache.entries.len() == 0
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+
+    // Overlapping prefix RS = "aaab" across 1-byte chunks.
+    let ov: Vec<std.bytes.Bytes> = rt_collect_chunked("baaaabaaabc", 1u64, "aaab", false)?
+    assert ov.len() == 3
+    assert std.bytes.eq(ov[0].view_of(), "ba")
+    assert ov[1].len() == 0
+    assert std.bytes.eq(ov[2].view_of(), "c")
+
+    // Valid UTF-8 multi-byte literal RS = "§" ([0xc2, 0xa7]) across 1-byte chunks.
+    let sec_rs: std.bytes.Bytes = rt_bytes([0xc2u8, 0xa7u8])
+    let sec_in: std.bytes.Bytes = rt_bytes(['1', 0xc2u8, 0xa7u8, '2', 0xc2u8, 0xa7u8, '3'])
+    let uv: Vec<std.bytes.Bytes> = rt_collect_chunked(sec_in.view_of(), 1u64, sec_rs.view_of(), false)?
+    assert uv.len() == 3
+    assert std.bytes.eq(uv[0].view_of(), "1")
+    assert std.bytes.eq(uv[1].view_of(), "2")
+    assert std.bytes.eq(uv[2].view_of(), "3")
+
+    // Large stream (> 96 KiB) with RS = "\r\n" split across compaction boundary; buffer stays bounded.
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        let row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(102)
+        for _ in 0..100 { row.push_byte('x') }
+        row.push_str("\r\n")
+        let total_rows: u64 = 1000u64
+        for _ in 0..total_rows {
+            // Split each row awkwardly so "\r" and "\n" cross refill boundaries.
+            RecChunkTape.push_chunk(row.view_range(0, 101))
+            RecChunkTape.push_chunk(row.view_range(101, 102))
+        }
+        let r: InputReader = InputReader.from_stdin(5u32)
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let count: u64 = 0u64
+        let max_buf: u64 = 0u64
+        while r.next_record(mut rec, mut pool, "\r\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)? {
+            let cur_len: u64 = rec.borrow_hi - rec.borrow_lo
+            assert cur_len == 100
+            if r.buf.len() > max_buf { max_buf = r.buf.len() }
+            count += 1
+        }
+        assert count == total_rows
+        assert max_buf < 70_000u64
+        assert r.buf_gen > 0
+        rec.reset(mut pool)
+    }
+}
+
+test "regex RS classification, EOF buffering, leftmost-longest, anchors, and cap" {
+    assert is_streaming_literal_rs("\r\n", Encoding.Utf8)
+    assert is_streaming_literal_rs([0xc2u8, 0xa7u8], Encoding.Utf8)
+    assert !is_streaming_literal_rs([0xa7u8, 0xa7u8], Encoding.Utf8)
+    assert is_streaming_literal_rs([0xa7u8, 0xa7u8], Encoding.Single)
+    assert !is_streaming_literal_rs("[,;]+", Encoding.Utf8)
+    assert !is_streaming_literal_rs("a.*z|b", Encoding.Utf8)
+    assert !is_streaming_literal_rs("a\\.b", Encoding.Utf8)
+
+    // 1. Live `next_record` integration with `RegexCache`: always compiles & buffers to EOF.
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        RecChunkTape.push_chunk("abx")
+        RecChunkTape.push_chunk("z")
+        let r: InputReader = InputReader.from_stdin(6u32)
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let probe_h: RegexHandle = re_cache.get_or_compile("[,;]+", Encoding.Utf8, false, false)?
+        let backend_live: bool = re_cache.find_from(probe_h, "a,b", 0, 0) is .Some(_)
+        assert backend_live
+
+        let got1: bool = r.next_record(mut rec, mut pool, "a.*z|b", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert got1
+        // Must have buffered all chunks through EOF before committing any match!
+        assert r.eof
+        assert re_cache.entries.len() >= 2
+        assert rec.borrow_hi == rec.borrow_lo
+        assert !r.next_record(mut rec, mut pool, "a.*z|b", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        let r2: InputReader = InputReader.from_mem(7u32, rt_bytes("a,b;c,,d"))
+        defer InputReader.close(move r2)
+        let parts: Vec<std.bytes.Bytes> = []
+        while r2.next_record(mut rec, mut pool, "[,;]+", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)? {
+            parts.push(rt_rec_bytes(rec, r2.buf.view_of()))
+        }
+        assert parts.len() == 4
+        assert std.bytes.eq(parts[0].view_of(), "a")
+        assert std.bytes.eq(parts[1].view_of(), "b")
+        assert std.bytes.eq(parts[2].view_of(), "c")
+        assert std.bytes.eq(parts[3].view_of(), "d")
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+
+    // 2. Exact leftmost-longest regex RS framing through `scan_regex_rs_cached` and `RegexCache`.
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        let re_cache = RegexCache.new()
+        // "[,;]+" on "a,b;c,,d" and trailing ";;".
+        let r1: InputReader = InputReader.from_mem(8u32, rt_bytes("a,b;c,,d;;"))
+        defer InputReader.close(move r1)
+        let p1: Vec<std.bytes.Bytes> = []
+        loop {
+            match scan_regex_rs_cached(
+                mut r1, "[,;]+", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+            )? {
+                .Some((lo, hi)) => p1.push(rt_bytes(r1.buf.view_range(lo, hi))),
+                .None => break,
+            }
+        }
+        assert p1.len() == 4
+        assert std.bytes.eq(p1[0].view_of(), "a")
+        assert std.bytes.eq(p1[1].view_of(), "b")
+        assert std.bytes.eq(p1[2].view_of(), "c")
+        assert std.bytes.eq(p1[3].view_of(), "d")
+
+        // "a.*z|b" across chunked "abx" + "z": must NOT prematurely match "b"!
+        RecChunkTape.push_chunk("abx")
+        RecChunkTape.push_chunk("z")
+        let r2: InputReader = InputReader.from_stdin(9u32)
+        defer InputReader.close(move r2)
+        let p2: Vec<std.bytes.Bytes> = []
+        loop {
+            match scan_regex_rs_cached(
+                mut r2, "a.*z|b", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+            )? {
+                .Some((lo, hi)) => p2.push(rt_bytes(r2.buf.view_range(lo, hi))),
+                .None => break,
+            }
+        }
+        assert p2.len() == 1 && p2[0].len() == 0
+
+        // "xabxz" -> ["x"]; "xabxy" -> ["xa", "xy"].
+        let r3: InputReader = InputReader.from_mem(10u32, rt_bytes("xabxz"))
+        defer InputReader.close(move r3)
+        let p3 = scan_regex_rs_cached(
+            mut r3, "a.*z|b", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert p3 is .Some((0u64, 1u64))
+        assert scan_regex_rs_cached(
+            mut r3, "a.*z|b", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )? is .None
+
+        // Anchor "^a" matches only at byte 0, not at pos >= 1.
+        let r4: InputReader = InputReader.from_mem(11u32, rt_bytes("aabaa"))
+        defer InputReader.close(move r4)
+        let a1 = scan_regex_rs_cached(
+            mut r4, "^a", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert a1 is .Some((0u64, 0u64))
+        let a2 = scan_regex_rs_cached(
+            mut r4, "^a", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert a2 is .Some((1u64, 5u64))
+
+        // Nullable "a*" on "aba" skips zero-length match at 'b' -> ["", "b"].
+        let r5: InputReader = InputReader.from_mem(12u32, rt_bytes("aba"))
+        defer InputReader.close(move r5)
+        let pn: Vec<std.bytes.Bytes> = []
+        loop {
+            match scan_regex_rs_cached(
+                mut r5, "a*", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+            )? {
+                .Some((lo, hi)) => pn.push(rt_bytes(r5.buf.view_range(lo, hi))),
+                .None => break,
+            }
+        }
+        assert pn.len() == 2 && pn[0].len() == 0 && std.bytes.eq(pn[1].view_of(), "b")
+    }
+
+    // 3. Bounded regex RS cap: exact limit passes, limit + 1 fails and preserves `rec`.
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        let rec: RecordState = RecordState.new()
+        rec.owned_rec = rt_bytes("keep-me")
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+
+        let r_ok: InputReader = InputReader.from_mem(13u32, rt_bytes("0123456789abcdef"))
+        defer InputReader.close(move r_ok)
+        assert next_record_with_opts(mut r_ok, mut rec, mut pool, "[,;]+", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8, false, 16u64)?
+        rec.detach_rec0(r_ok.buf.view_of())
+
+        RecChunkTape.push_chunk("0123456789")
+        RecChunkTape.push_chunk("abcdef!")
+        let r_big: InputReader = InputReader.from_stdin(14u32)
+        defer InputReader.close(move r_big)
+        let failed: bool = try {
+            let _ = next_record_with_opts(mut r_big, mut rec, mut pool, "[,;]+", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8, false, 16u64)?
+            false
+        } catch {
+            RuntimeError { .. } => true,
+        }
+        assert failed
+        assert std.bytes.eq(rec.owned_rec.view_of(), "0123456789abcdef")
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "FS modes: DefaultSpace SIMD, SingleByte trailing sep, ParagraphByte, EmptyChars UTF-8, lazy split" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null, std.sys.Process.Test } {
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let rec: RecordState = RecordState.new()
+
+        // Lazy split on DefaultSpace: only splits up to requested field!
+        let r1: InputReader = InputReader.from_mem(20u32, rt_bytes("  one\ttwo\nthree   four five  |"))
+        defer InputReader.close(move r1)
+        assert r1.next_record(mut rec, mut pool, "|", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(0u32, r1.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 0 && !rec.split_done
+        rec.ensure_field(2u32, r1.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && !rec.split_done
+        assert rt_field_eq(rec, r1.buf.view_of(), 0, "one")
+        assert rt_field_eq(rec, r1.buf.view_of(), 1, "two")
+        rec.ensure_field(2u32, r1.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && !rec.split_done
+        rec.ensure_field(5u32, r1.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 5 && !rec.split_done
+        assert rt_field_eq(rec, r1.buf.view_of(), 2, "three")
+        assert rt_field_eq(rec, r1.buf.view_of(), 3, "four")
+        assert rt_field_eq(rec, r1.buf.view_of(), 4, "five")
+        rec.ensure_field(6u32, r1.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 5 && rec.split_done
+
+        // All-whitespace DefaultSpace record -> 0 fields.
+        let r_ws: InputReader = InputReader.from_mem(19u32, rt_bytes("   \t\n  |"))
+        defer InputReader.close(move r_ws)
+        assert r_ws.next_record(mut rec, mut pool, "|", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(std.u32.MAX, r_ws.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 0 && rec.split_done
+
+        // Long (> 192 B) DefaultSpace record exercising mask64_3, all-ws 64B chunk, cross-boundary token, pause/resume.
+        let big: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..70 { big.push_byte(' ') }
+        big.push_str("tok1")
+        for _ in 0..50 { big.push_byte('\t') }
+        // Cross byte 128 boundary.
+        big.push_str("crossboundarytoken")
+        big.push_byte(' ')
+        big.push_str("tok3")
+        for _ in 0..70 { big.push_byte(' ') }
+        let r_big: InputReader = InputReader.from_mem(21u32, move big)
+        defer InputReader.close(move r_big)
+        assert r_big.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(1u32, r_big.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 1 && !rec.split_done
+        assert rt_field_eq(rec, r_big.buf.view_of(), 0, "tok1")
+        rec.ensure_field(std.u32.MAX, r_big.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 3 && rec.split_done
+        assert rt_field_eq(rec, r_big.buf.view_of(), 1, "crossboundarytoken")
+        assert rt_field_eq(rec, r_big.buf.view_of(), 2, "tok3")
+
+        // SingleByte trailing separator with lazy pause right at `n` (incl. 64-byte SIMD boundary).
+        let r_sb: InputReader = InputReader.from_mem(22u32, rt_bytes("a,b,"))
+        defer InputReader.close(move r_sb)
+        assert r_sb.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(2u32, r_sb.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && !rec.split_done
+        rec.ensure_field(3u32, r_sb.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 3 && rec.split_done
+        assert rt_field_len(rec, r_sb.buf.view_of(), 2) == 0
+
+        let sb64: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..63 { sb64.push_byte('a') }
+        sb64.push_byte(',')
+        let r_sb64: InputReader = InputReader.from_mem(23u32, move sb64)
+        defer InputReader.close(move r_sb64)
+        assert r_sb64.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(1u32, r_sb64.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 1 && !rec.split_done
+        rec.ensure_field(2u32, r_sb64.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && rec.split_done
+        assert rt_field_len(rec, r_sb64.buf.view_of(), 0) == 63
+        assert rt_field_len(rec, r_sb64.buf.view_of(), 1) == 0
+
+        // Long SingleByte (> 150 B) with no separator -> 1 field.
+        let sb_long: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..150 { sb_long.push_byte('z') }
+        let r_sbl: InputReader = InputReader.from_mem(24u32, move sb_long)
+        defer InputReader.close(move r_sbl)
+        assert r_sbl.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(std.u32.MAX, r_sbl.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 1 && rt_field_len(rec, r_sbl.buf.view_of(), 0) == 150
+
+        // Lone comma -> 2 empty fields; empty record -> 0 fields.
+        let r_c: InputReader = InputReader.from_mem(25u32, rt_bytes(","))
+        defer InputReader.close(move r_c)
+        assert r_c.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(std.u32.MAX, r_c.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2
+
+        let r_e: InputReader = InputReader.from_mem(26u32, rt_bytes("\n"))
+        defer InputReader.close(move r_e)
+        assert r_e.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        assert rec.split_done && rec.fields.len() == 0
+
+        // ParagraphByte (> 70 B) with both sep and \n and trailing \n.
+        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..66 { pb.push_byte('k') }
+        pb.push_str(",m\nn\n")
+        rec.reset(mut pool)
+        rec.owned_rec = move pb
+        rec.is_owned = true
+        rec.saved_fs = FsSnap.ParagraphByte { sep: ',' }
+        rec.split_done = false
+        rec.ensure_field(3u32, "", mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 3 && !rec.split_done
+        rec.ensure_field(4u32, "", mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 4 && rec.split_done
+        assert rec.owned_rec.len() == 71
+        assert rt_field_eq(rec, "", 1, "m")
+        assert rt_field_eq(rec, "", 2, "n")
+        assert rt_field_len(rec, "", 3) == 0
+
+        // FS = "" on UTF-8 "café" (+ malformed 0xff) and Single encoding.
+        let cafe: std.bytes.Bytes = rt_bytes(['c', 'a', 'f', 0xc3u8, 0xa9u8])
+        let r_u8: InputReader = InputReader.from_mem(27u32, rt_bytes(cafe.view_of()))
+        defer InputReader.close(move r_u8)
+        assert r_u8.next_record(mut rec, mut pool, "\n", FsSnap.EmptyChars, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(2u32, r_u8.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && !rec.split_done
+        rec.ensure_field(std.u32.MAX, r_u8.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 4 && rec.split_done
+        assert rt_field_eq(rec, r_u8.buf.view_of(), 0, "c")
+        assert rt_field_eq(rec, r_u8.buf.view_of(), 1, "a")
+        assert rt_field_eq(rec, r_u8.buf.view_of(), 2, "f")
+        assert rt_field_eq(rec, r_u8.buf.view_of(), 3, [0xc3u8, 0xa9u8])
+
+        let r_s1: InputReader = InputReader.from_mem(28u32, move cafe)
+        defer InputReader.close(move r_s1)
+        assert r_s1.next_record(mut rec, mut pool, "\n", FsSnap.EmptyChars, mut re_cache, Encoding.Single)?
+        rec.ensure_field(std.u32.MAX, r_s1.buf.view_of(), mut re_cache, Encoding.Single)
+        assert rec.fields.len() == 5
+
+        let bad_u8: std.bytes.Bytes = rt_bytes(['a', 0xffu8, 0xc3u8, 0xa9u8])
+        let r_bu: InputReader = InputReader.from_mem(29u32, move bad_u8)
+        defer InputReader.close(move r_bu)
+        assert r_bu.next_record(mut rec, mut pool, "\n", FsSnap.EmptyChars, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(std.u32.MAX, r_bu.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 3
+        assert rt_field_eq(rec, r_bu.buf.view_of(), 1, [0xffu8])
+
+        // Regex FS & ParagraphRegex & single-char multi-byte UTF-8 FS via real `pkg/regex` matcher.
+        let m_fs: regex.Matcher = rt_compile_longest("[,;]+")?
+        let fields: Vec<FieldRef> = []
+        let cur: u64 = 0u64
+        let done: bool = false
+        split_regex_with("a,,b;c;", false, Encoding.Utf8, 2u64, mut fields, mut cur, mut done, |hay: [u8], from: u64| -> Option<MatchSpan> {
+            match m_fs.find_bytes_at(hay, from) {
+                .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }),
+                .None => .None,
+            }
+        })
+        assert fields.len() == 2 && !done
+        split_regex_with("a,,b;c;", false, Encoding.Utf8, 3u64, mut fields, mut cur, mut done, |hay: [u8], from: u64| -> Option<MatchSpan> {
+            match m_fs.find_bytes_at(hay, from) {
+                .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }),
+                .None => .None,
+            }
+        })
+        assert fields.len() == 3 && !done
+        split_regex_with("a,,b;c;", false, Encoding.Utf8, 10u64, mut fields, mut cur, mut done, |hay: [u8], from: u64| -> Option<MatchSpan> {
+            match m_fs.find_bytes_at(hay, from) {
+                .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }),
+                .None => .None,
+            }
+        })
+        assert fields.len() == 4 && done
+        assert fields[0] == FieldRef.span(0, 1)
+        assert fields[1] == FieldRef.span(3, 4)
+        assert fields[2] == FieldRef.span(5, 6)
+        assert fields[3] == FieldRef.span(7, 7)
+
+        // ParagraphRegex splits on both `[,;]+` and `\n`, and resolves tie-break `[\n,]+` > `\n`.
+        let pfields: Vec<FieldRef> = []
+        let pcur: u64 = 0u64
+        let pdone: bool = false
+        let m_nlc: regex.Matcher = rt_compile_longest("[\\n,]+")?
+        split_regex_with("a\n,b\nc", true, Encoding.Utf8, 10u64, mut pfields, mut pcur, mut pdone, |hay: [u8], from: u64| -> Option<MatchSpan> {
+            match m_nlc.find_bytes_at(hay, from) {
+                .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }),
+                .None => .None,
+            }
+        })
+        assert pfields.len() == 3 && pdone
+        assert pfields[0] == FieldRef.span(0, 1)
+        assert pfields[1] == FieldRef.span(3, 4)
+        assert pfields[2] == FieldRef.span(5, 6)
+
+        // Single-char multi-byte UTF-8 FS "é" on "aébéc".
+        let e_bytes: std.bytes.Bytes = rt_bytes([0xc3u8, 0xa9u8])
+        let e_str: str = e_bytes.to_str()?
+        let m_utf: regex.Matcher = rt_compile_longest(e_str)?
+        let utf_hay: std.bytes.Bytes = rt_bytes(['a', 0xc3u8, 0xa9u8, 'b', 0xc3u8, 0xa9u8, 'c'])
+        let ufields: Vec<FieldRef> = []
+        let ucur: u64 = 0u64
+        let udone: bool = false
+        split_regex_with(utf_hay.view_of(), false, Encoding.Utf8, 10u64, mut ufields, mut ucur, mut udone, |hay: [u8], from: u64| -> Option<MatchSpan> {
+            match m_utf.find_bytes_at(hay, from) {
+                .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }),
+                .None => .None,
+            }
+        })
+        assert ufields.len() == 3 && udone
+        assert ufields[0] == FieldRef.span(0, 1)
+        assert ufields[1] == FieldRef.span(3, 4)
+        assert ufields[2] == FieldRef.span(6, 7)
+
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "detach_rec0, ensure_rec0 rebuild, savefs, reset_source, and I/O errors" {
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let rec: RecordState = RecordState.new()
+        let consts: std.bytes.Bytes = rt_bytes("")
+        let spans: Vec<ByteSpan> = [ByteSpan { off: 0u32, len: 0u32 }]
+
+        // Borrowed record at borrow_lo > 0: detach_rec0 preserves 0-based spans after buffer clear.
+        let r: InputReader = InputReader.from_mem(30u32, rt_bytes("first\n10 20 30 40\n"))
+        defer InputReader.close(move r)
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        let cur_fs: FsSnap = FsSnap.SingleByte { sep: ' ' }
+        assert r.next_record(mut rec, mut pool, "\n", cur_fs, mut re_cache, Encoding.Utf8)?
+        cur_fs = FsSnap.SingleByte { sep: ',' }
+        assert rec.saved_fs == FsSnap.SingleByte { sep: ' ' }
+        assert !rec.is_owned && rec.borrow_lo == 6 && rec.borrow_hi == 17
+        rec.ensure_field(2u32, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        assert rec.fields.len() == 2 && !rec.split_done
+        rec.detach_rec0(r.buf.view_of())
+        assert rec.is_owned && rec.borrow_lo == 0 && rec.borrow_hi == 0
+        r.buf.clear()
+        // Existing spans still valid & lazy split resumes cleanly on owned_rec.
+        assert rt_field_eq(rec, "", 0, "10")
+        assert rt_field_eq(rec, "", 1, "20")
+
+        // Modify $2 = 99 (Int) while tail ($3, $4) is still unsplit; ensure_rec0 finishes splitting & rebuilds.
+        rec.mod_fields.push(Val.int(99))
+        rec.mod_count = 1
+        rec.fields[1] = FieldRef.modified(0u32)
+        rec.rec0_dirty = true
+        assert rec.rec0_strnum
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), "", "|", "%.6g", Encoding.Utf8)
+        assert !rec.rec0_dirty && !rec.rec0_strnum && rec.split_done && rec.is_owned
+        assert std.bytes.eq(rec.owned_rec.view_of(), "10|99|30|40")
+        assert rec.fields[0] == FieldRef.span(0, 2)
+        assert rec.fields[1] == FieldRef.modified(0u32)
+        assert rec.fields[2] == FieldRef.span(6, 8)
+        assert rec.fields[3] == FieldRef.span(9, 11)
+
+        // Second rebuild with modified string field and NF = 0.
+        let s_id: StrId = pool.alloc_bytes("hello")?
+        rec.mod_fields.push(Val.str_val(s_id))
+        rec.mod_count = 2
+        rec.fields[0] = FieldRef.modified(1u32)
+        rec.rec0_dirty = true
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), "", "::", "%.6g", Encoding.Utf8)
+        assert std.bytes.eq(rec.owned_rec.view_of(), "hello::99::30::40")
+        assert rt_field_eq(rec, "", 2, "30")
+
+        rec.fields.clear()
+        rec.rec0_dirty = true
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), "", ",", "%.6g", Encoding.Utf8)
+        assert rec.owned_rec.len() == 0 && !rec.rec0_strnum
+
+        // Closed reader returns false and preserves rec.
+        rec.owned_rec = rt_bytes("stay")
+        let rc: InputReader = InputReader.closed(31u32)
+        defer InputReader.close(move rc)
+        assert !rc.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert std.bytes.eq(rec.owned_rec.view_of(), "stay")
+
+        // reset_source increments buf_gen and Closed returns false preserving rec.
+        let prev_gen: u64 = r.buf_gen
+        r.reset_source(ReaderSource.Closed)
+        assert r.buf_gen == prev_gen + 1
+        assert !r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert std.bytes.eq(rec.owned_rec.view_of(), "stay")
+
+        // Stdio I/O error fails RuntimeError and preserves rec.
+        RecChunkTape.fail_on_read(0u64)
+        r.reset_source(ReaderSource.Stdin)
+        let io_err: bool = try {
+            let _ = r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+            false
+        } catch {
+            RuntimeError { .. } => true,
+        }
+        assert io_err
+        assert std.bytes.eq(rec.owned_rec.view_of(), "stay")
+
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "pin_slot preserves Str vs Strnum, offsets, rec_gen check, and balanced StrPool" {
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null, std.sys.Process.Test } {
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let rec: RecordState = RecordState.new()
+        let consts: std.bytes.Bytes = rt_bytes("")
+        let spans: Vec<ByteSpan> = [ByteSpan { off: 0u32, len: 0u32 }]
+
+        let r: InputReader = InputReader.from_mem(40u32, rt_bytes("00\n10 abc\n"))
+        defer InputReader.close(move r)
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        let g1: u64 = rec.gen
+
+        // Non-RecSpan returns false untouched.
+        let v_int: Val = Val.int(7)
+        assert !pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut v_int)?
+        assert v_int.is_int() && v_int.as_i64() == 7
+
+        // Fresh input "00" -> Strnum(0.0) preserving exact spelling "00".
+        let s0: Val = Val.rec_span(0u32, g1)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut s0)?
+        assert s0.is_strnum() && s0.as_f64() == 0.0
+        assert std.bytes.eq(pool.dyn_slice(s0.str_id()), "00")
+
+        // Explicit string assignment "00" (rec0_strnum = false) -> Str, NOT Strnum; $1 is Strnum.
+        rec.rec0_strnum = false
+        let s0_str: Val = Val.rec_span(0u32, g1)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut s0_str)?
+        assert s0_str.is_str() && std.bytes.eq(pool.dyn_slice(s0_str.str_id()), "00")
+        rec.ensure_field(1u32, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        let s1_sn: Val = Val.rec_span(1u32, g1)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut s1_sn)?
+        assert s1_sn.is_strnum() && s1_sn.as_f64() == 0.0
+
+        // Advance to 2nd record at borrow_lo > 0 ("10 abc"): stale g1 must fail!
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        let g2: u64 = rec.gen
+        assert g2 != g1
+        let stale: Val = Val.rec_span(0u32, g1)
+        let stale_failed: bool = try {
+            let _ = pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut stale)?
+            false
+        } catch {
+            RuntimeError { .. } => true,
+        }
+        assert stale_failed
+
+        // Borrowed $1 ("10") and $2 ("abc") at borrow_lo == 3.
+        rec.ensure_field(2u32, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        let f1: Val = Val.rec_span(1u32, g2)
+        let f2: Val = Val.rec_span(2u32, g2)
+        let f9: Val = Val.rec_span(9u32, g2)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut f1)?
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut f2)?
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut f9)?
+        assert f1.is_strnum() && f1.as_f64() == 10.0 && std.bytes.eq(pool.dyn_slice(f1.str_id()), "10")
+        assert f2.is_str() && std.bytes.eq(pool.dyn_slice(f2.str_id()), "abc")
+        assert f9.is_str() && f9.str_id() == STR_EMPTY
+
+        // Modified dynamic string field retains refcount cleanly; dirty $0 rebuild yields Str.
+        let mod_id: StrId = pool.alloc_bytes("mod")?
+        rec.mod_fields.push(Val.str_val(mod_id))
+        rec.mod_count = 1
+        rec.fields[1] = FieldRef.modified(0u32)
+        rec.rec0_dirty = true
+        let fm: Val = Val.rec_span(2u32, g2)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut fm)?
+        assert pool.refs[mod_id.index()] == 2u32
+        assert fm.is_str() && std.bytes.eq(pool.dyn_slice(fm.str_id()), "mod")
+
+        let d0: Val = Val.rec_span(0u32, g2)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut d0)?
+        assert !rec.rec0_dirty && !rec.rec0_strnum
+        assert d0.is_str() && std.bytes.eq(pool.dyn_slice(d0.str_id()), "10 mod")
+
+        // Drop every slot and reset record -> StrPool strictly balanced with zero immortals.
+        drop_slot(mut pool, mut s0)
+        drop_slot(mut pool, mut s0_str)
+        drop_slot(mut pool, mut s1_sn)
+        drop_slot(mut pool, mut f1)
+        drop_slot(mut pool, mut f2)
+        drop_slot(mut pool, mut f9)
+        drop_slot(mut pool, mut fm)
+        drop_slot(mut pool, mut d0)
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "File fd source, chunked CRLF, sentinel anchor after compaction, nullable regex, and ensure_rec0 variants" {
+    // 1. ReaderSource.File { fd } backed by MemFs (zero raw-fd conversions).
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Process.Test } {
+        std.sys.write_text("/sample.txt", "row1\nrow2\nrow3")?
+        let fd: std.os.Fd = std.sys.Fs.open("/sample.txt", std.sys.OpenHow.Read)?
+        let r: InputReader = InputReader.closed(50u32)
+        defer InputReader.close(move r)
+        r.reset_source(ReaderSource.File { fd: move fd })
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let rows: Vec<std.bytes.Bytes> = []
+        while r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)? {
+            rows.push(rt_rec_bytes(rec, r.buf.view_of()))
+        }
+        assert rows.len() == 3
+        assert std.bytes.eq(rows[0].view_of(), "row1")
+        assert std.bytes.eq(rows[1].view_of(), "row2")
+        assert std.bytes.eq(rows[2].view_of(), "row3")
+        // Re-reading after EOF preserves previous rec once detached.
+        rec.detach_rec0(r.buf.view_of())
+        assert !r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert std.bytes.eq(rec.owned_rec.view_of(), "row3")
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+
+    // 2. Chunked CRLF single-byte RS split right between `\r` and `\n`.
+    let ch_cr: Vec<std.bytes.Bytes> = rt_collect_chunked("a\r\nb\r\nc", 2u64, "\n", true)?
+    assert ch_cr.len() == 3
+    assert std.bytes.eq(ch_cr[0].view_of(), "a")
+    assert std.bytes.eq(ch_cr[1].view_of(), "b")
+    assert std.bytes.eq(ch_cr[2].view_of(), "c")
+
+    // 3. Compaction retains 1 sentinel byte so `^a` does not match after consuming > 40 KiB.
+    let m_astar: regex.Matcher = rt_compile_longest("a*")?
+    provide { std.sys.Fs.Empty, RecChunkTapeMem, RecChunkStdio, std.sys.Process.Test } {
+        let pad: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..40_000 { pad.push_byte('p') }
+        pad.push_byte('\n')
+        RecChunkTape.push_chunk(pad.view_of())
+        RecChunkTape.push_chunk("after")
+        let r: InputReader = InputReader.from_stdin(51u32)
+        defer InputReader.close(move r)
+        let rec: RecordState = RecordState.new()
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert !r.at_stream_start
+        // Now switch to regex RS = "^a": compaction keeps 1 sentinel byte (pos == 1), so `^a` MUST NOT match "after"!
+        let sp_opt = scan_regex_rs_cached(
+            mut r, "^a", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert sp_opt is .Some((lo, hi)) && std.bytes.eq(r.buf.view_range(lo, hi), "after")
+
+        // "xabxy" with "a.*z|b" -> ["xa", "xy"].
+        let r2: InputReader = InputReader.from_mem(52u32, rt_bytes("xabxy"))
+        defer InputReader.close(move r2)
+        let s1 = scan_regex_rs_cached(
+            mut r2, "a.*z|b", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        let s2 = scan_regex_rs_cached(
+            mut r2, "a.*z|b", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert s1 is .Some((0u64, 2u64)) && s2 is .Some((3u64, 5u64))
+
+        // Nullable "x*" on "abc" -> ["abc"].
+        let r3: InputReader = InputReader.from_mem(53u32, rt_bytes("abc"))
+        defer InputReader.close(move r3)
+        let sx = scan_regex_rs_cached(
+            mut r3, "x*", mut re_cache, .Utf8, MAX_REGEX_RS_BYTES,
+        )?
+        assert sx is .Some((0u64, 3u64))
+
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+
+    // 4. ParagraphRegex with nullable `a*` and `x*`.
+    let af: Vec<FieldRef> = []
+    let ac: u64 = 0u64
+    let ad: bool = false
+    split_regex_with("b\nc", true, Encoding.Utf8, 10u64, mut af, mut ac, mut ad, |hay: [u8], from: u64| -> Option<MatchSpan> {
+        match m_astar.find_bytes_at(hay, from) { .Some(sp) => .Some(MatchSpan { lo: sp.lo, hi: sp.hi }), .None => .None }
+    })
+    assert af.len() == 2 && ad && af[0] == FieldRef.span(0, 1) && af[1] == FieldRef.span(2, 3)
+
+    // 5. ensure_rec0 directly on borrowed record (borrow_lo > 0) with trailing sep, Float/Uninit/ConstS,
+    //    clean `!rec0_dirty` no-op, and dirty rebuild of "00" -> Str (not Strnum).
+    provide { std.sys.Fs.Empty, std.sys.Stdio.Null, std.sys.Process.Test } {
+        let pool: StrPool = StrPool.new()
+        let re_cache: RegexCache = RegexCache.new()
+        let rec: RecordState = RecordState.new()
+        let consts: std.bytes.Bytes = rt_bytes("K")
+        let spans: Vec<ByteSpan> = [ByteSpan { off: 0u32, len: 0u32 }, ByteSpan { off: 0u32, len: 1u32 }]
+        let r: InputReader = InputReader.from_mem(54u32, rt_bytes("skip\na,b,\n00\n\n"))
+        defer InputReader.close(move r)
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.SingleByte { sep: ',' }, mut re_cache, Encoding.Utf8)?
+        // Clean ensure_rec0 is a no-op and preserves rec0_strnum + borrow.
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), r.buf.view_of(), "-", "%.6g", Encoding.Utf8)
+        assert !rec.is_owned && rec.rec0_strnum
+        // Split only 1 field (leaving "b" and trailing empty field pending), modify $1 = ConstS("K"), rebuild directly while borrowed.
+        rec.ensure_field(1u32, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        rec.mod_fields.push(Val.str_val(StrId.from_const(1u32)))
+        rec.mod_fields.push(Val.float(1.5))
+        rec.mod_fields.push(Val.uninit())
+        rec.mod_count = 3
+        rec.fields[0] = FieldRef.modified(0u32)
+        rec.rec0_dirty = true
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), r.buf.view_of(), "-", "%.6g", Encoding.Utf8)
+        assert std.bytes.eq(rec.owned_rec.view_of(), "K-b-")
+        assert rec.fields.len() == 3 && !rec.rec0_strnum && rec.is_owned
+        // Replace $2 with float 1.5 and $3 with uninit.
+        rec.fields[1] = FieldRef.modified(1u32)
+        rec.fields[2] = FieldRef.modified(2u32)
+        rec.rec0_dirty = true
+        rec.ensure_rec0(pool, consts.view_of(), spans.view_of(), r.buf.view_of(), "|", "%.6g", Encoding.Utf8)
+        assert std.bytes.eq(rec.owned_rec.view_of(), "K|1.5|")
+
+        // Fresh "00" marked dirty -> pin_slot($0) rebuilds and yields Str (NOT Strnum!).
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        rec.ensure_field(1u32, r.buf.view_of(), mut re_cache, Encoding.Utf8)
+        rec.rec0_dirty = true
+        let v00: Val = Val.rec_span(0u32, rec.gen)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut v00)?
+        assert v00.is_str() && !v00.is_strnum() && std.bytes.eq(pool.dyn_slice(v00.str_id()), "00")
+        drop_slot(mut pool, mut v00)
+
+        // Fresh empty record "" -> pin_slot($0) yields Str(STR_EMPTY).
+        assert r.next_record(mut rec, mut pool, "\n", FsSnap.DefaultSpace, mut re_cache, Encoding.Utf8)?
+        let ve: Val = Val.rec_span(0u32, rec.gen)
+        assert pin_slot(mut pool, mut rec, r.buf.view_of(), consts.view_of(), spans.view_of(), " ", "%.6g", Encoding.Utf8, mut ve)?
+        assert ve.is_str() && ve.str_id() == STR_EMPTY
+
+        rec.reset(mut pool)
+        rt_assert_balanced(pool)?
+    }
+}
+
+test "record: FieldRef is 16 bytes and round-trips span/modified; ByteSet & find_all FS" {
+    assert std.mem.size_of<FieldRef>() == 16
+    let s: FieldRef = FieldRef.span(12, 345)
+    assert !s.is_modified() && s.lo == 12 && s.hi() == 345
+    let m: FieldRef = FieldRef.modified(7u32)
+    assert m.is_modified() && m.mod_idx() == 7u32
+
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let pool: StrPool = StrPool.new()
+        let rc: RegexCache = RegexCache.new()
+        let rec: RecordState = RecordState.new()
+
+        // ByteSet+ FS: [,; \t]+
+        let h_bs: RegexHandle = rc.get_or_compile("[,; \t]+", Encoding.Utf8, false, false)?
+        let f_bs: FsSnap = FsSnap.Regex { handle: h_bs }
+        let r1: InputReader = InputReader.from_mem(1u32, rt_bytes("a,  b;\tc\n"))
+        defer InputReader.close(move r1)
+        assert r1.next_record(mut rec, mut pool, "\n", f_bs, mut rc, Encoding.Utf8)?
+        rec.ensure_field(16u32, r1.buf.view_of(), mut rc, Encoding.Utf8)
+        assert rec.fields.len() == 3
+        assert rt_field_eq(rec, r1.buf.view_of(), 0, "a")
+        assert rt_field_eq(rec, r1.buf.view_of(), 1, "b")
+        assert rt_field_eq(rec, r1.buf.view_of(), 2, "c")
+        rec.reset(mut pool)
+
+        // Single-byte class FS with trailing empty field: [:|/]
+        let h_alt: RegexHandle = rc.get_or_compile("[:|/]", Encoding.Single, false, false)?
+        let f_alt: FsSnap = FsSnap.Regex { handle: h_alt }
+        let r2: InputReader = InputReader.from_mem(2u32, rt_bytes("x:y|z/\n"))
+        defer InputReader.close(move r2)
+        assert r2.next_record(mut rec, mut pool, "\n", f_alt, mut rc, Encoding.Single)?
+        rec.ensure_field(16u32, r2.buf.view_of(), mut rc, Encoding.Single)
+        assert rec.fields.len() == 4
+        assert rec.fields[3].lo == rec.fields[3].hi()
+        rec.reset(mut pool)
+
+        // Multi-byte / quantified regex FS hitting fill_all_spans_idx
+        let h_fa: RegexHandle = rc.get_or_compile("[:=]{2}", Encoding.Utf8, false, false)?
+        let f_fa: FsSnap = FsSnap.Regex { handle: h_fa }
+        let r3: InputReader = InputReader.from_mem(3u32, rt_bytes("one==two::three==\n"))
+        defer InputReader.close(move r3)
+        assert r3.next_record(mut rec, mut pool, "\n", f_fa, mut rc, Encoding.Utf8)?
+        rec.ensure_field(16u32, r3.buf.view_of(), mut rc, Encoding.Utf8)
+        assert rec.fields.len() == 4
+        assert rt_field_eq(rec, r3.buf.view_of(), 0, "one")
+        assert rt_field_eq(rec, r3.buf.view_of(), 1, "two")
+        assert rt_field_eq(rec, r3.buf.view_of(), 2, "three")
+        assert rec.fields[3].lo == rec.fields[3].hi()
+        rec.reset(mut pool)
+
+        // Partial want on ByteSet+ does not over-split past want.
+        let r4: InputReader = InputReader.from_mem(4u32, rt_bytes("p,q,r,s\n"))
+        defer InputReader.close(move r4)
+        assert r4.next_record(mut rec, mut pool, "\n", f_bs, mut rc, Encoding.Utf8)?
+        rec.ensure_field(2u32, r4.buf.view_of(), mut rc, Encoding.Utf8)
+        assert rec.fields.len() >= 2 && rt_field_eq(rec, r4.buf.view_of(), 1, "q")
+        rec.ensure_field(16u32, r4.buf.view_of(), mut rc, Encoding.Utf8)
+        assert rec.fields.len() == 4 && rt_field_eq(rec, r4.buf.view_of(), 3, "s")
+        rec.reset(mut pool)
+
+        rt_assert_balanced(pool)?
+    }
+}
+
+priv fn rt_ref_nth_ws(rec: [u8], k: u64) -> (u64, u64) {
+    if k == 0 { return (0, 0) }
+    let i: u64 = 0; let seen: u64 = 0; let n: u64 = rec.len
+    while i < n {
+        while i < n && (rec[i] == ' ' || rec[i] == '\t' || rec[i] == '\n') { i += 1 }
+        if i >= n { break }
+        let lo: u64 = i
+        while i < n && rec[i] != ' ' && rec[i] != '\t' && rec[i] != '\n' { i += 1 }
+        seen += 1
+        if seen == k { return (lo, i) }
+    }
+    (0, 0)
+}
+
+test "find_nth_field_ws and find_bytes_from_pair SIMD boundaries" {
+    let lens: [u64] = [0, 1, 15, 16, 17, 31, 32, 33, 42, 63, 64, 65, 128]
+    for li in 0..lens.len {
+        let len: u64 = lens[li]
+        for pat in 0..5 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+            for i in 0..len {
+                let ch: u8 = if pat == 0 { if (i % 2) == 0 { ' ' } else { '\t' } }
+                    else if pat == 1 { 'a' + (i % 26).to_u8() }
+                    else if pat == 2 { if (i % 7) == 0 { ' ' } else if (i % 11) == 0 { '\t' } else { 'x' } }
+                    else if pat == 3 { if i < 2 || i + 2 >= len { ' ' } else if (i % 5) == 0 { '\t' } else { '9' } }
+                    else { if i == 15 || i == 16 || i == 31 || i == 32 || i == 63 || i == 64 { 'z' } else if (i % 9) == 0 { ' ' } else { 'k' } }
+                b.push_byte(ch)
+            }
+            let s: [u8] = b.view_of()
+            assert find_nth_field_ws(s, 0) == (0, 0)
+            for k in 1..20 {
+                assert find_nth_field_ws(s, k) == rt_ref_nth_ws(s, k)
+            }
+            if len >= 64 {
+                let (nl_m, ws_m) = ws_line_masks64(s, 0)
+                assert nl_m == 0u64
+                for bit in 0..64 {
+                    let is_w: bool = s[bit] == ' ' || s[bit] == '\t' || s[bit] == '\n'
+                    assert (((ws_m >> bit) & 1u64) != 0u64) == is_w
+                }
+            }
+        }
+    }
+    // Dual-byte SIMD find_bytes_from_pair across short, 32/64, and >=256B haystacks.
+    let hay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320)
+    for _ in 0..32 { hay.push_str("/api/users") }
+    let hs: [u8] = hay.view_of()
+    let needles: [str] = ["", "u", "us", "api", "user", "/api/users", "users/api/users", "missing_needle", "aa"]
+    for ni in 0..needles.len {
+        let nd: [u8] = needles[ni]
+        let p0: u64 = 0
+        let p1: u64 = if nd.len >= 2 { nd.len - 1 } else { 0 }
+        let b0: u8 = if nd.len > 0 { nd[p0] } else { 0u8 }
+        let b1: u8 = if nd.len > 0 { nd[p1] } else { 0u8 }
+        let h_lens: [u64] = [0, 1, 15, 16, 31, 32, 63, 64, 65, 255, 256, 320]
+        for hi in 0..h_lens.len {
+            let sub: [u8] = hs[0..h_lens[hi]]
+            let got: Option<u64> = find_bytes_from_pair(sub, 0, nd, p0, p1, b0, b1)
+            let want: Option<u64> = find_bytes_from(sub, 0, nd)
+            assert got == want
+            if nd.len >= 2 {
+                assert find_bytes_from_pair(sub, 0, nd, 0, 0, b0, b0) == want
+            }
+        }
+    }
+    // Non-zero nl_m and non-zero `at` offset for ws_line_masks64 (lane 0/1 edges).
+    let nl_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72)
+    for i in 0..72 {
+        let ch: u8 = if i == 5 || i == 36 || i == 37 || i == 68 { '\n' }
+            else if i == 6 || i == 38 { ' ' }
+            else if i == 7 || i == 67 { '\t' }
+            else { 'x' }
+        nl_buf.push_byte(ch)
+    }
+    let (nl_m5, ws_m5) = ws_line_masks64(nl_buf.view_of(), 5)
+    let want_nl: u64 = 1u64 | (1u64 << 31) | (1u64 << 32) | (1u64 << 63)
+    let want_ws: u64 = want_nl | (1u64 << 1) | (1u64 << 2) | (1u64 << 33) | (1u64 << 62)
+    assert nl_m5 == want_nl
+    assert ws_m5 == want_ws
+
+    // find_bytes_from_pair with from > 0, from == hay.len, and from > hay.len.
+    let froms: [u64] = [1, 4, 15, 31, 64, 127, 255, 309, 319, 320, 321, 1000]
+    for fi in 0..froms.len {
+        let fr: u64 = froms[fi]
+        let want_u: Option<u64> = if fr <= 315 { .Some(((fr + 4) / 10) * 10 + 5) } else { .None }
+        let want_us: Option<u64> = if fr <= 310 { .Some(((fr + 9) / 10) * 10) } else { .None }
+        assert find_bytes_from_pair(hs, fr, "users", 0, 4, 'u', 's') == want_u
+        assert find_bytes_from_pair(hs, fr, "/api/users", 0, 9, '/', 's') == want_us
+        assert find_bytes_from_pair(hs, fr, "", 0, 0, 0u8, 0u8) == (if fr <= hs.len { .Some(fr) } else { .None })
+    }
+    assert find_bytes_from_pair(hs[0..10], 1, "u", 0, 0, 'u', 'u') is .Some(5)
+    assert find_bytes_from_pair(hs[0..10], 6, "u", 0, 0, 'u', 'u') is .None
+    assert find_bytes_from_pair(hs[0..10], 10, "u", 0, 0, 'u', 'u') is .None
+    assert find_bytes_from_pair(hs[0..10], 11, "u", 0, 0, 'u', 'u') is .None
+}
+
+priv fn scalar_fields_into(src: [u8], sep: u8, sep2: u8, mut out: Vec<FieldRef>) {
+    out.clear()
+    let n: u64 = src.len()
+    if n == 0 { return }
+    let cur: u64 = 0
+    for i in 0..n {
+        let b: u8 = src[i]
+        if b == sep || b == sep2 {
+            out.push(FieldRef.span(cur, i))
+            cur = i + 1
+        }
+    }
+    out.push(FieldRef.span(cur, n))
+}
+
+test "single-byte and paragraph splits match scalar fields across SIMD boundaries" {
+    let pool: StrPool = StrPool.new()
+    let re_cache: RegexCache = RegexCache.new()
+    let rec: RecordState = RecordState.new()
+    let expected: Vec<FieldRef> = []
+
+    let lens: [u64] = [0, 1, 15, 31, 32, 33, 47, 63, 64, 65, 95, 96, 97, 127, 128, 129, 160]
+    for n in lens {
+        for layout in 0..7 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let tail_sep: u64 = if n >= 64 { 63 } else if n >= 32 { 31 } else { 0 }
+            for i in 0..n {
+                let boundary: bool = i == 0 || i == 30 || i == 31 || i == 32 || i == 33
+                    || i == 62 || i == 63 || i == 64 || i == 65 || i == 95 || i == 96
+                    || (n > 0 && i == n - 1) || (n > 1 && i == n - 2)
+                    || (n >= 33 && (i == n - 32 || i == n - 33))
+                let ch: u8 = if layout == 0 { 'a' }
+                    else if layout == 1 { ',' }
+                    else if layout == 2 { if boundary { ',' } else { 'a' } }
+                    else if layout == 3 { if (i % 7) == 0 || (i % 7) == 1 { ',' } else { 'a' } }
+                    else if layout == 4 { if n > 0 && i == n - 1 { ',' } else { 'a' } }
+                    else if layout == 5 { if n > 10 && i == 10 { ',' } else { 'a' } }
+                    else { if i == tail_sep { ',' } else { 'a' } }
+                b.push_byte(ch)
+            }
+            let data: [u8] = b.view_of()
+            scalar_fields_into(data, ',', ',', mut expected)
+
+            accept_borrowed_record_fast(mut rec, mut pool, 0, n, .SingleByte { sep: ',' })
+            rec.ensure_field(std.u32.MAX, data, mut re_cache, .Single)
+            assert rec.split_done
+            assert rec.fields.len() == expected.len()
+            for j in 0..expected.len() { assert rec.fields[j] == expected[j] }
+
+            let kmax: u64 = expected.len() + 1
+            let sparse_steps: bool = layout == 1 && n > 65
+            accept_borrowed_record_fast(mut rec, mut pool, 0, n, .SingleByte { sep: ',' })
+            for k in 1..=kmax {
+                let keep: bool = !sparse_steps || k == 1 || k == 2 || k == 31 || k == 32 || k == 33
+                    || k == 63 || k == 64 || k == 65 || k == kmax - 2 || k == kmax - 1 || k == kmax
+                if keep {
+                    rec.ensure_field(k.to_u32(), data, mut re_cache, .Single)
+                    let want_len: u64 = if k < expected.len() { k } else { expected.len() }
+                    assert rec.fields.len() == want_len
+                    for j in 0..rec.fields.len() { assert rec.fields[j] == expected[j] }
+                    assert rec.split_done == (k >= expected.len())
+                }
+            }
+
+            assert find_nth_field_byte(data, ',', 0) == (0, 0)
+            assert find_nth_field_byte_opt(data, ',', 0) is .None
+            for k in 1..=kmax {
+                let got: (u64, u64) = find_nth_field_byte(data, ',', k)
+                let got_opt: Option<(u64, u64)> = find_nth_field_byte_opt(data, ',', k)
+                if k <= expected.len() {
+                    let want: FieldRef = expected[k - 1]
+                    assert got == (want.lo, want.hi())
+                    assert got_opt == .Some((want.lo, want.hi()))
+                } else {
+                    assert got == (0, 0)
+                    assert got_opt is .None
+                }
+            }
+            assert find_nth_field_byte(data, ',', kmax + 7) == (0, 0)
+            assert find_nth_field_byte_opt(data, ',', kmax + 7) is .None
+        }
+    }
+
+    let p_lens: [u64] = [0, 1, 31, 32, 63, 64, 65, 96, 128, 129]
+    for n in p_lens {
+        for layout in 0..3 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            for i in 0..n {
+                let boundary: bool = i == 0 || i == 31 || i == 62 || i == 63 || i == 64 || (n > 0 && i == n - 1)
+                let ch: u8 = if layout == 0 {
+                    if !boundary { 'a' } else if i == 0 || i == 62 || i == 64 { ',' } else { '\n' }
+                } else if layout == 1 {
+                    if n > 10 && i == 10 { ',' } else { 'a' }
+                } else {
+                    if n > 0 && i == n - 1 { '\n' } else { 'a' }
+                }
+                b.push_byte(ch)
+            }
+            let data: [u8] = b.view_of()
+            scalar_fields_into(data, ',', '\n', mut expected)
+
+            accept_borrowed_record_fast(mut rec, mut pool, 0, n, .ParagraphByte { sep: ',' })
+            if layout == 0 && (n == 64 || n == 65) {
+                rec.detach_rec0(data)
+                assert rec.is_owned
+            }
+            rec.ensure_field(std.u32.MAX, if rec.is_owned { "" } else { data }, mut re_cache, .Single)
+            assert rec.split_done
+            assert rec.fields.len() == expected.len()
+            for j in 0..expected.len() { assert rec.fields[j] == expected[j] }
+
+            let kmax: u64 = expected.len() + 1
+            accept_borrowed_record_fast(mut rec, mut pool, 0, n, .ParagraphByte { sep: ',' })
+            for k in 1..=kmax {
+                rec.ensure_field(k.to_u32(), data, mut re_cache, .Single)
+                let want_len: u64 = if k < expected.len() { k } else { expected.len() }
+                assert rec.fields.len() == want_len
+                for j in 0..rec.fields.len() { assert rec.fields[j] == expected[j] }
+                assert rec.split_done == (k >= expected.len())
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_record_zero_alloc(
+    mut interior_reader: InputReader,
+    mut start_reader: InputReader,
+    mut zero_reader: InputReader,
+    mut crlf_buffer: std.bytes.Bytes,
+    mut plain_buffer: std.bytes.Bytes,
+) -> (u64, u64) {
+    assert skip_crlf_blank_tail("\r\n\n\r\nx", 0, 6) == 5
+    assert skip_crlf_blank_tail("\n\r", 0, 2) == 1
+    assert skip_crlf_blank_tail("\r\n\rx", 0, 4) == 2
+    assert skip_crlf_blank_tail("ab", 2, 2) == 2
+    assert skip_crlf_blank_tail("\n\r\n", 0, 3) == 3
+
+    let metacharacters = "^$.*+?()[]{}|\\"
+    assert is_pure_literal_ere("plain123_-")
+    assert is_pure_literal_ere("")
+    assert !is_pure_literal_ere("a.b")
+    for index in 0..metacharacters.len() {
+        assert !is_pure_literal_ere(metacharacters[index..index + 1])
+    }
+
+    assert promote_paragraph_fs(.SingleByte { sep: ',' }) == .ParagraphByte { sep: ',' }
+    assert promote_paragraph_fs(.SingleByte { sep: '\n' }) == .SingleByte { sep: '\n' }
+    let regex_handle = RegexHandle { id: 3, gen: 2 }
+    let promoted_regex = promote_paragraph_fs(.Regex { handle: regex_handle })
+    assert promoted_regex == .ParagraphRegex { handle: regex_handle }
+    assert promote_paragraph_fs(.DefaultSpace) == .DefaultSpace
+
+    let early_span = MatchSpan { lo: 2, hi: 4 }
+    let late_span = MatchSpan { lo: 8, hi: 9 }
+    let same_span = MatchSpan { lo: 5, hi: 7 }
+    let zero_span = MatchSpan { lo: 5, hi: 5 }
+    assert select_regex_sep(.None, 3, 10, false) is .None
+    assert select_regex_sep(.Some(late_span), 5, 10, false) == .Some(late_span)
+    assert select_regex_sep(.None, 5, 5, true) is .None
+    assert select_regex_sep(.Some(late_span), 5, 5, true) == .Some(late_span)
+    assert select_regex_sep(.None, 3, 10, true) == .Some(MatchSpan { lo: 3, hi: 4 })
+    assert select_regex_sep(.Some(early_span), 5, 10, true) == .Some(early_span)
+    assert select_regex_sep(.Some(late_span), 5, 10, true) == .Some(MatchSpan { lo: 5, hi: 6 })
+    assert select_regex_sep(.Some(same_span), 5, 10, true) == .Some(same_span)
+    assert select_regex_sep(.Some(zero_span), 5, 10, true) == .Some(MatchSpan { lo: 5, hi: 6 })
+
+    compact_reader_buf(mut interior_reader)
+    compact_reader_buf(mut start_reader)
+    compact_reader_buf(mut zero_reader)
+    let crlf_length = crlf_buffer.len()
+    let crlf_end = compact_crlf_in_place(mut crlf_buffer, 0, crlf_length)
+    let plain_length = plain_buffer.len()
+    let plain_end = compact_crlf_in_place(mut plain_buffer, 0, plain_length)
+    (crlf_end, plain_end)
+}
+
+test "bawk2.record: entry points perform zero heap allocations" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test } {
+        let interior_reader = InputReader.from_mem(1, rt_bytes("HEADrest"))
+        interior_reader.pos = 5
+        interior_reader.at_stream_start = false
+        let start_reader = InputReader.from_mem(2, rt_bytes("skiprest"))
+        start_reader.pos = 4
+        start_reader.at_stream_start = true
+        let zero_reader = InputReader.from_mem(3, rt_bytes("keep"))
+        let crlf_buffer = rt_bytes("a\r\nb\rc\n\r\n\r")
+        let plain_buffer = rt_bytes("plain\ntext")
+        let (crlf_end, plain_end) = exercise_record_zero_alloc(
+            mut interior_reader, mut start_reader, mut zero_reader,
+            mut crlf_buffer, mut plain_buffer,
+        )
+        assert crlf_end == 8
+        assert crlf_buffer.len() == 10
+        assert std.bytes.eq(crlf_buffer.view_range(0, crlf_end), "a\nb\rc\n\n\r")
+        assert plain_end == 10
+        assert plain_buffer.len() == 10
+        assert std.bytes.eq(plain_buffer.view_range(0, plain_end), "plain\ntext")
+        assert interior_reader.pos == 1
+        assert interior_reader.buf_gen == 1
+        assert interior_reader.buf.len() == 4
+        assert std.bytes.eq(interior_reader.buf.view_range(0, 4), "rest")
+        assert start_reader.pos == 0
+        assert start_reader.buf_gen == 1
+        assert start_reader.buf.len() == 4
+        assert std.bytes.eq(start_reader.buf.view_range(0, 4), "rest")
+        assert zero_reader.pos == 0
+        assert zero_reader.buf_gen == 0
+        assert zero_reader.buf.len() == 4
+        assert std.bytes.eq(zero_reader.buf.view_range(0, 4), "keep")
+        InputReader.close(move interior_reader)
+        InputReader.close(move start_reader)
+        InputReader.close(move zero_reader)
+    }
+}

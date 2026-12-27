@@ -1,0 +1,258 @@
+/// `redundant_overflow_wrap`: a non-`@inline` function, `impl` method, or `layer` operation marked
+/// `@overflow(wrap)` whose body has no integer or SIMD arithmetic affected by `@overflow(wrap)`
+/// (`+`, `-`, `*`, signed unary `-`, `<<`, `>>`) and calls no `@inline` callee that may require a
+/// matching overflow mode.
+///
+/// `@inline` and trailing-block `blood.splice_eligible` bodies are skipped because `expand_cfg`
+/// keeps a `@overflow(wrap)` callee out of line for checked callers and
+/// `checked_arith_in_wrap_helper` expects `@inline` helpers called from `@overflow(wrap)` callers
+/// to carry `@overflow(wrap)`. Floats, `/`, and `%` ignore `@overflow(wrap)`.
+///
+/// Fail-closed on uncertainty: skips test files, definitions missing `subject.sig`, derived
+/// `impl`s, generics, intrinsics, bodies with closures (closures inherit the enclosing function's
+/// overflow mode and are not lowered into the outer `BirFunction`), calls with unresolved,
+/// `@inline`, or `blood.splice_eligible` callees (overflow mode is not stored in `blood.Sigs`,
+/// and calling an unmarked checked `@inline` helper is owned by `checked_arith_in_wrap_helper`),
+/// and any leaf body where `cfg_plan_bir` returns `None`.
+///
+/// A fast CFG scan skips bodies that already contain an integer/SIMD `+`, `-`, `*`, signed unary
+/// `-`, or shift op, a closure, or an `@inline`/unresolved callee. Leaf candidates (no `Callee.Slot`
+/// or `Callee.SelfRef` calls) are then confirmed through `cfg_plan_bir` so the proof-inferred
+/// BIR also holds no wrap/overflow op (including lane ops and lowering-introduced ops). Candidates
+/// whose calls are all resolved non-`@inline` `Callee.Slot`/`Callee.SelfRef` calls rely on the
+/// checked CFG scan directly, since `LintSubject` does not carry callee ownership `FactsSig`s for
+/// `body_run_own_input`. Tightening the rule to also flag `@overflow(wrap)` when every op is proved
+/// no-wrap/in-range is left to a follow-up.
+namespace blood.lint;
+
+/// Whether `ty` is an integer or integer-SIMD type, and whether it is signed.
+/// Fails closed `(true, true)` on unresolved, generic, or inference types.
+priv fn rw_ty_int_signed(types: blood.Types, ty: blood.TyId) -> (bool, bool) {
+    let Option.Some(idx) = peel_sig_ty_idx(types, ty) else { return (true, true) }
+    match types.nodes[idx] {
+        blood.TyNode.Int { signed, .. } => (true, signed)
+        blood.TyNode.Simd { lane, .. } => {
+            let Option.Some(li) = peel_sig_ty_idx(types, lane) else { return (true, true) }
+            match types.nodes[li] {
+                blood.TyNode.Int { signed, .. } => (true, signed)
+                blood.TyNode.Float { .. } | blood.TyNode.Bool => (false, false)
+                _ => (true, true)
+            }
+        }
+        blood.TyNode.Float { .. } | blood.TyNode.Bool | blood.TyNode.Str
+        | blood.TyNode.Unit | blood.TyNode.Never => (false, false)
+        _ => (true, true)
+    }
+}
+
+/// Whether a CFG `Op.Pure` is affected by `OverflowMode.Wrap` (mirrors `blood.cfg.pure_traps`
+/// minus `/` and `%`, which ignore `@overflow(wrap)`).
+priv fn rw_pure_affected_by_wrap(g: blood.cfg.Cfg, dst: blood.cfg.TempId, scalar: blood.cfg.Scalar) -> bool {
+    let di = blood.Ordinal.index(dst)
+    match scalar {
+        blood.cfg.Scalar.Binary { op } => match op {
+            std.meta.BinOp.Add | std.meta.BinOp.Sub | std.meta.BinOp.Mul
+            | std.meta.BinOp.Shl | std.meta.BinOp.Shr => {
+                if di >= g.temps.rows.len() { return true }
+                let (is_int, _) = rw_ty_int_signed(g.types, g.temps.rows[di])
+                is_int
+            }
+            _ => false
+        }
+        blood.cfg.Scalar.Unary { op } => match op {
+            std.meta.UnOp.Neg => {
+                if di >= g.temps.rows.len() { return true }
+                let (is_int, signed) = rw_ty_int_signed(g.types, g.temps.rows[di])
+                is_int && signed
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether a call may require the caller to keep `@overflow(wrap)`: an `@inline @overflow(wrap)`
+/// callee, an unmarked checked `@inline` callee (owned by `checked_arith_in_wrap_helper`), or any
+/// `@inline`, `blood.splice_eligible`, or unresolved callee whose overflow mode cannot be ruled
+/// out from `subject.env`.
+priv fn rw_call_needs_wrap(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    callee: blood.Callee,
+    evidence: Vec<blood.EvidenceId>,
+) -> bool {
+    match callee {
+        blood.Callee.SelfRef | blood.Callee.Local { .. } => false
+        blood.Callee.Member { .. } => true
+        blood.Callee.Slot { slot } => {
+            for c in subject.callees {
+                if c.slot == slot && c.inline_marked && (c.overflow_wrap || c.checked_arith) {
+                    return true
+                }
+            }
+            let Option.Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
+                return true
+            }
+            let ru = row.to_u64()
+            if ru >= subject.env.sig_count() { return true }
+            let sig = subject.env.sig_view(ru)
+            match sig.node {
+                blood.SigNode.Fn { inline, intrinsic, .. } =>
+                    intrinsic is Option.None && (inline || blood.splice_eligible(blood.Callee.Slot { slot }, sig, true, subject.def.kind))
+                _ => false
+            }
+        }
+        blood.Callee.Op { slot, op } => {
+            if evidence.len() == 0u64 { return true }
+            let ei = blood.Ordinal.index(evidence[0])
+            if ei >= g.evidence.len() { return true }
+            match g.evidence[ei] {
+                blood.Evidence.Impl { .. } => {
+                    let Option.Some(target) = blood.cfg.select_method(subject.env, g.evidence, evidence[0], slot, op) else {
+                        return true
+                    }
+                    let ru = target.row.to_u64()
+                    if ru >= subject.env.sig_count() { return true }
+                    blood.splice_eligible(blood.Callee.Op { slot: 0u16, op: target.flat }, subject.env.sig_view(ru), true, subject.def.kind)
+                }
+                blood.Evidence.Bound { .. } => false
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RwCfgScan { Skip, LeafClean, CleanWithCalls }
+
+priv fn rw_cfg_scan(subject: LintSubject, g: blood.cfg.Cfg) -> RwCfgScan {
+    if g.closures.rows.len() != 0u64 { return RwCfgScan.Skip }
+    let has_body_call = false
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Pure { dst, scalar, .. } => if rw_pure_affected_by_wrap(g, dst, scalar) { return RwCfgScan.Skip }
+            blood.cfg.Op.Call { callee, evidence, .. } => {
+                if rw_call_needs_wrap(subject, g, callee, evidence) { return RwCfgScan.Skip }
+                if callee is blood.Callee.Slot || callee is blood.Callee.SelfRef { has_body_call = true }
+            }
+            blood.cfg.Op.Closure { .. } => return RwCfgScan.Skip
+            _ => ()
+        }
+    }
+    if has_body_call { RwCfgScan.CleanWithCalls } else { RwCfgScan.LeafClean }
+}
+
+/// Whether proof-inferred BIR holds any integer or SIMD `+`, `-`, `*`, shift, or signed unary `-`
+/// op (wrapping, checked, or proved no-wrap/in-range).
+priv fn rw_bir_has_wrap_op(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                compiler.BirOp.Binary { op, .. } | compiler.BirOp.LaneBinary { op, .. } => match op {
+                    compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntSubWrap
+                    | compiler.BirBinOp.IntMulWrap | compiler.BirBinOp.ShlWrap
+                    | compiler.BirBinOp.ShrWrap
+                    | compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked
+                    | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.ShlChecked
+                    | compiler.BirBinOp.ShrChecked
+                    | compiler.BirBinOp.IntAddNoWrap | compiler.BirBinOp.IntSubNoWrap
+                    | compiler.BirBinOp.IntMulNoWrap | compiler.BirBinOp.ShlInRange
+                    | compiler.BirBinOp.ShrInRange => return true
+                    _ => ()
+                }
+                compiler.BirOp.Unary { op, .. } => match op {
+                    compiler.BirUnaryOp.IntNegWrap | compiler.BirUnaryOp.IntNegChecked
+                    | compiler.BirUnaryOp.IntNegNoWrap => return true
+                    _ => ()
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn check_redundant_wrap_body(
+    subject: LintSubject,
+    sig: blood.Sig,
+    func: blood.DefFn,
+    cfg: blood.cfg.Cfg,
+    callee: blood.Callee,
+    site: blood.Site,
+    kind: str,
+    op_name: str,
+    mut out: LintReport,
+) {
+    if !(func.overflow is std.meta.OverflowMode.Wrap) { return }
+    if !(cfg.header.overflow is std.meta.OverflowMode.Wrap) { return }
+    if func.always_inline || func.inline_hint || func.intrinsic is Option.Some
+        || func.type_params.len() != 0u64 { return }
+    if blood.splice_eligible(callee, sig, true, subject.def.kind) { return }
+    if cfg.blocks.rows.len() == 0u64 { return }
+    match rw_cfg_scan(subject, cfg) {
+        RwCfgScan.Skip => return
+        RwCfgScan.LeafClean => {
+            let Option.Some(bir_fn) = cfg_plan_bir(cfg, subject.env) else { return }
+            if rw_bir_has_wrap_op(bir_fn) { return }
+        }
+        RwCfgScan.CleanWithCalls => ()
+    }
+    let who = if op_name == "" { kind.clone() } else { "$kind `$op_name`" }
+    let why = "marked `@overflow(wrap)` has no integer/SIMD wrapping arithmetic"
+    let msg = "$who $why; remove `@overflow(wrap)`"
+    let fix = if op_name == "" {
+        "remove `@overflow(wrap)` from this $kind"
+    } else {
+        "remove `@overflow(wrap)` from `$op_name`"
+    }
+    flag_finding(mut out, RuleId.RedundantOverflowWrap, subject.def_name, site, msg, fix)
+}
+
+priv fn check_redundant_overflow_wrap(
+    subject: LintSubject,
+    checked: blood.Checked,
+    mut out: LintReport,
+) {
+    if uw_is_test_file(subject.path) { return }
+    let Option.Some(sig) = subject.sig else { return }
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => check_redundant_wrap_body(
+            subject, sig, func, checked.cfg, blood.Callee.Slot { slot: 0u16 },
+            blood.Site.Whole, "function", "", mut out,
+        )
+        blood.DefKind.Impl { type_params, ops, derive_site, .. } => {
+            if derive_site is Option.Some || type_params.len() != 0u64 { return }
+            let blood.SigNode.Impl { ops: mapped, .. } = sig.node else { return }
+            if mapped.len() != ops.len() { return }
+            for k in 0..ops.len() {
+                let trait_op = mapped[k]
+                let Option.Some(dense) = blood.impl_dense_op(mapped, trait_op) else { continue }
+                let di = dense.to_u64()
+                if di >= checked.ops.len() { continue }
+                check_redundant_wrap_body(
+                    subject, sig, ops[k].func, checked.ops[di],
+                    blood.Callee.Op { slot: 0u16, op: trait_op },
+                    blood.Site.Decl { part: blood.DeclSitePart.Op { index: k } },
+                    "method", ops[k].name, mut out,
+                )
+            }
+        }
+        blood.DefKind.Layer { ops, .. } => {
+            if sig.generics.len() != 0u64 { return }
+            let blood.SigNode.Layer { routes, .. } = sig.node else { return }
+            for ri in 0..routes.len() {
+                if ri > std.u32.MAX_U64 { continue }
+                let blood.LayerRoute.Written { member, body, .. } = routes[ri] else { continue }
+                let mi = member.to_u64()
+                let bi = blood.Ordinal.index(body)
+                if mi >= ops.len() || bi >= checked.ops.len() { continue }
+                check_redundant_wrap_body(
+                    subject, sig, ops[mi].func, checked.ops[bi],
+                    blood.Callee.Op { slot: 0u16, op: ri.to_u32() },
+                    blood.Site.Decl { part: blood.DeclSitePart.Op { index: mi } },
+                    "operation", ops[mi].name, mut out,
+                )
+            }
+        }
+        _ => ()
+    }
+}

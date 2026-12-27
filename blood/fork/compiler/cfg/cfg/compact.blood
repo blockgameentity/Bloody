@@ -1,0 +1,612 @@
+/// Graph compaction, sealing, and closure table maintenance for `cfg.blood`.
+/// Covers `IdMap`, `compact`, `seal`, `seal_owned`, `Cfg.prune_closures`, and `cfg_*_closures`.
+namespace blood.cfg;
+
+/// Where a renumbering moved each block, op, use site and place (None: dropped).
+pub struct IdMap { blocks: Vec<Option<BlockId>>, ops: Vec<Option<OpId>> = [], uses: Vec<Option<UseId>> = [], places: Vec<Option<PlaceId>> = [] }
+
+pub fn IdMap.block(m: IdMap, b: BlockId) -> BlockId fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(b)
+    if i >= m.blocks.len() { fail cfg_malformed() }
+    m.blocks[i] ?? fail cfg_malformed()
+}
+pub fn IdMap.opt_block(m: IdMap, b: Option<BlockId>) -> Option<BlockId> fails { blood.Unsupported } {
+    match b { Option.Some(value) => Option.Some(m.block(value)?), Option.None => Option.None }
+}
+pub fn IdMap.place(m: IdMap, p: PlaceId) -> PlaceId fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(p)
+    if i >= m.places.len() { return p }
+    m.places[i] ?? fail cfg_malformed()
+}
+/// `place` at its new index, None when the renumbering dropped it with the arena block it was
+/// rooted at: a row that may name dead storage reads this, never `place`.
+pub fn IdMap.opt_place(m: IdMap, p: PlaceId) -> Option<PlaceId> {
+    let i = blood.Ordinal.index(p)
+    if i >= m.places.len() { return Option.Some(p) }
+    m.places[i]
+}
+/// This renumbering as a MapIds policy: blocks and ops it drops are refused; a site or place past
+/// its rows is a surrounding graph's and stays; temps, locals, types and callees stay.
+pub fn IdMap.renames(m: IdMap) -> Renames {
+    Renames {
+        blocks: .Required(m.blocks.view_of()), ops: .Required(m.ops.view_of()),
+        places: .Sparse(m.places.view_of()), sites: .Sparse(m.uses.view_of()),
+        temps: .Same, locals: .Same, types: .Same, evidence: .Same, closures: .Same,
+        scopes: .MapAll, callees: .Keep
+    }
+}
+
+/// Remaps a path/place root, returning `None` when a `Root.Arena` block was dropped or is out of range.
+pub fn IdMap.root(m: IdMap, root: Root) -> Option<Root> {
+    match root {
+        Root.Arena { block } => match (try m.block(block)).ok() { Option.Some(value) => Option.Some(Root.Arena { block: value }), Option.None => Option.None }
+        other => Option.Some(other)
+    }
+}
+
+/// The block `i` folds into, following `into` to the end of its chain and flattening every hop
+/// it passes, so no chain is walked twice.
+priv fn cfg_fold_root(mut into: Vec<Option<u64>>, i: u64) -> u64 {
+    let root = i
+    while into[root] is Option.Some(p) { root = p }
+    let at = i
+    while at != root {
+        match into[at] {
+            Option.Some(p) => {
+                into[at] = Option.Some(root)
+                at = p
+            }
+            Option.None => break
+        }
+    }
+    root
+}
+
+/// Push the closures `ops` makes into `out`.
+priv fn cfg_push_made(ops: Vec<Op>, mut out: Vec<blood.ClosureId>) {
+    for i in 0..ops.len() {
+        if ops[i] is Op.Closure { closure, .. } { out.push(closure) }
+    }
+}
+
+/// Records the first mapped op that names each use site via `Cfg.each_role`.
+priv struct FirstSiteSink { priv mapped: Option<OpId>, priv first: Vec<Option<OpId>> }
+
+impl RoleSink for FirstSiteSink {
+    fn role(mut s: Self, _g: Cfg, r: Role) {
+        let Role.AsWritten { site } = r else { return }
+        let si = blood.Ordinal.index(site)
+        if si < s.first.len() {
+            if s.first[si] is Option.None { s.first[si] = s.mapped }
+        }
+    }
+}
+
+priv struct CompactReach { priv live: Vec<bool>, priv held: Vec<bool>, priv live_n: u64 }
+
+priv fn cfg_push_held(id: BlockId, n: u64, has_folds: bool, mut work: Vec<BlockId>, mut held: Vec<bool>) fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(id)
+    if i >= n { fail cfg_malformed() }
+    work.push(id)
+    if has_folds { held[i] = true }
+}
+
+/// Reach: entry, each live block's targets, live block-call exits, and stubs of live block literals.
+/// Also bounds-checks each `Some` `g.spliced_calls` entry (failing `cfg_malformed` if out of range)
+/// and marks it `held` when `has_folds` so it is never folded away; it is not added as a
+/// reachability root (a spliced call whose entry is unreachable is dropped during remap).
+priv fn compact_reach(g: Cfg, blocks: Vec<Block>, dead: Set<OpId>, has_folds: bool, table: blood.Column<blood.ClosureId, CfgClosure>) -> CompactReach fails { blood.Unsupported } {
+    let n = blocks.len()
+    let nops = g.ops.rows.len()
+    let has_dead = dead.len() != 0
+    let has_bc = g.block_calls.len() != 0
+    let entry_i = blood.Ordinal.index(g.entry)
+    if entry_i >= n { fail cfg_malformed() }
+    let live = Vec.filled(n, false)
+    let held = if has_folds { Vec.filled(n, false) } else { Vec.new<bool>() }
+    let work: Vec<BlockId> = Vec.with_capacity(if n > 8 { n } else { 8 })
+    work.push(g.entry)
+    if has_folds { held[entry_i] = true }
+    for sc in g.spliced_calls {
+        if sc.entry is Option.Some(value) {
+            let i = blood.Ordinal.index(value)
+            if i >= n { fail cfg_malformed() }
+            if has_folds { held[i] = true }
+        }
+    }
+    let live_n: u64 = 0
+    while work.len() != 0 {
+        let at = work.pop() ?? break
+        let i = blood.Ordinal.index(at)
+        if i >= n { fail cfg_malformed() }
+        if live[i] { continue }
+        live[i] = true
+        live_n += 1
+        term_push_targets(blocks[i].term, mut work)
+        let bops_n = blocks[i].ops.len()
+        for k in 0..bops_n {
+            let id = blocks[i].ops[k]
+            if has_dead && dead.contains(id) { continue }
+            if blood.Ordinal.index(id) >= nops { fail cfg_malformed() }
+            match g.op_view(id) {
+                Op.Closure { closure, .. } => {
+                    let ci = blood.Ordinal.index(closure)
+                    if ci < table.rows.len() {
+                        if table.rows[ci].inline is Option.Some(meta) {
+                            for si in 0..meta.stubs.len() {
+                                cfg_push_held(meta.stubs[si].to, n, has_folds, mut work, mut held)?
+                            }
+                        }
+                    }
+                }
+                Op.Call if has_bc => {
+                    for bci in 0..g.block_calls.len() {
+                        let bc = g.block_calls[bci]
+                        if bc.op != id { continue }
+                        if bc.leave is Option.Some(c) {
+                            cfg_push_held(c.entry, n, has_folds, mut work, mut held)?
+                            cfg_push_held(c.last, n, has_folds, mut work, mut held)?
+                        }
+                        if bc.fail_leave is Option.Some(c) {
+                            cfg_push_held(c.entry, n, has_folds, mut work, mut held)?
+                            cfg_push_held(c.last, n, has_folds, mut work, mut held)?
+                        }
+                        if bc.step is Option.Some(s) {
+                            if s.brk is Option.Some(value) { cfg_push_held(value, n, has_folds, mut work, mut held)? }
+                            if s.cont is Option.Some(value) { cfg_push_held(value, n, has_folds, mut work, mut held)? }
+                        }
+                    }
+                }
+                Op.Call | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Pure
+                | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+            }
+        }
+    }
+    CompactReach { live, held, live_n }
+}
+
+/// Fold: each unheld seam with one predecessor (a plain Goto) joins the block jumping to it.
+priv fn compact_fold_blocks(g: Cfg, mut blocks: Vec<Block>, live: Vec<bool>, held: Vec<bool>, folds: Vec<BlockId>) -> (Vec<Option<u64>>, bool) {
+    let n = blocks.len()
+    let preds = Vec.filled<u64>(n, 0)
+    let first_pred = Vec.filled<u64>(n, 0)
+    for i in 0..n { if live[i] { term_count_preds(blocks[i].term, i, mut preds, mut first_pred) } }
+    let arena_blk = Vec.filled(n, false)
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is Op.Enter { arena } {
+            let ai = blood.Ordinal.index(arena)
+            if ai < n { arena_blk[ai] = true }
+        }
+    }
+    let into = Vec.filled(n, Option<u64>.None)
+    let any_fold = false
+    for fi in 0..folds.len() {
+        let y = folds[fi]
+        let yi = blood.Ordinal.index(y)
+        if yi >= n || !live[yi] || held[yi] || preds[yi] != 1 || blocks[yi].params.len() != 0 || arena_blk[yi] { continue }
+        if blocks[yi].loop_head is Option.Some { continue }
+        let x = cfg_fold_root(mut into, first_pred[yi])
+        if x == yi || !live[x] || blocks[x].edge_args.len() != 0 { continue }
+        let Term.Goto { to } = blocks[x].term else { continue }
+        if to != y { continue }
+        let moved = blocks[yi].clone()
+        blocks[x].ops.append_cloned(moved.ops)
+        blocks[x].term = moved.term
+        blocks[x].term_span = moved.term_span
+        blocks[x].edge_args = moved.edge_args
+        into[yi] = Option.Some(x)
+        any_fold = true
+    }
+    (into, any_fold)
+}
+
+/// Given `compact`'s identity preconditions (`live_n == n`, no folds, no dead ops,
+/// `kept_ops == nops`, and `g.spans.rows.len() == nops`), checks the table references required to
+/// stay at their exact indices: `uses[u].op < nops`, path/place `Root.Arena` blocks (`< n`),
+/// `place.path < n_paths`, strictly backward `up` links (`< pi`), `Op.Enter`/`Op.Leave` arenas
+/// (`< n`), `Op.Closure` ids and inline stub targets, and `block_calls` (`bc.op < nops` plus
+/// `leave`/`fail_leave`/`step` block targets). Returning `false` falls through to the full remap,
+/// which drops paths and places whose `Root.Arena` block is gone or out of range (`IdMap.root`
+/// returns `None`, plus any dependent `up`/place rows); kept use sites and ops naming them then
+/// fail `cfg_malformed`, while spliced calls naming them are dropped. Does not check
+/// `uses[u].place`, `suppressed_calls`, or operand IDs inside ops, which remain for `validate` or
+/// the full remap path.
+priv fn compact_is_identity(g: Cfg, n: u64, uses: Vec<UseSite>, table: blood.Column<blood.ClosureId, CfgClosure>) -> bool {
+    let nops = g.ops.rows.len()
+    for u in 0..uses.len() {
+        if blood.Ordinal.index(uses[u].op) >= nops { return false }
+    }
+    let n_paths = g.paths.rows.len()
+    for pi in 0..n_paths {
+        if g.paths.rows[pi].root is Root.Arena { block } {
+            if blood.Ordinal.index(block) >= n { return false }
+        }
+        if g.paths.rows[pi].up is Option.Some(up) {
+            if blood.Ordinal.index(up) >= pi { return false }
+        }
+    }
+    for pi in 0..g.places.rows.len() {
+        if g.places.rows[pi].root is Root.Arena { block } {
+            if blood.Ordinal.index(block) >= n { return false }
+        }
+        if blood.Ordinal.index(g.places.rows[pi].path) >= n_paths { return false }
+        if g.places.rows[pi].up is Option.Some(up) {
+            if blood.Ordinal.index(up) >= pi { return false }
+        }
+    }
+    for oi in 0..nops {
+        match g.ops.rows[oi] {
+            Op.Enter { arena } | Op.Leave { arena } => if blood.Ordinal.index(arena) >= n { return false }
+            Op.Closure { closure, .. } => {
+                let ci = blood.Ordinal.index(closure)
+                if ci >= table.rows.len() { return false }
+                if table.rows[ci].inline is Option.Some(meta) {
+                    for si in 0..meta.stubs.len() {
+                        if blood.Ordinal.index(meta.stubs[si].to) >= n { return false }
+                    }
+                }
+            }
+            Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Call | Op.Intrinsic
+            | Op.Pure | Op.Assert | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+    for bci in 0..g.block_calls.len() {
+        let bc = g.block_calls[bci]
+        if blood.Ordinal.index(bc.op) >= nops { return false }
+        if bc.leave is Option.Some(c) {
+            if blood.Ordinal.index(c.entry) >= n || blood.Ordinal.index(c.last) >= n { return false }
+        }
+        if bc.fail_leave is Option.Some(c) {
+            if blood.Ordinal.index(c.entry) >= n || blood.Ordinal.index(c.last) >= n { return false }
+        }
+        if bc.step is Option.Some(s) {
+            if s.brk is Option.Some(b) { if blood.Ordinal.index(b) >= n { return false } }
+            if s.cont is Option.Some(b) { if blood.Ordinal.index(b) >= n { return false } }
+        }
+    }
+    true
+}
+
+/// Use sites: alive while their op is or a kept op names them, acquired at the first such.
+priv fn compact_remap_uses(g: Cfg, uses: Vec<UseSite>, keep_op: Vec<bool>, omap: Vec<Option<OpId>>) -> (Vec<Option<UseId>>, Vec<UseSite>) fails { blood.Unsupported } {
+    let n_uses = uses.len()
+    if n_uses == 0 { return ([], []) }
+    let nops = g.ops.rows.len()
+    let sink = FirstSiteSink { mapped: Option<OpId>.None, first: Vec.filled(n_uses, Option<OpId>.None) }
+    for i in 0..nops {
+        if !keep_op[i] { continue }
+        // `Cfg.each_role` indexes `conventions[i]` per arg; `compact` runs before `validate`.
+        if g.ops.rows[i] is Op.Call { args, conventions, .. } {
+            if conventions.len() < args.len() { fail cfg_malformed() }
+        }
+        sink.mapped = omap[i]
+        Cfg.each_role<FirstSiteSink>(g, g.ops.rows[i], mut sink)
+    }
+    let FirstSiteSink { first, .. } = move sink
+    let umap: Vec<Option<UseId>> = Vec.filled(n_uses, Option<UseId>.None)
+    let sites: Vec<UseSite> = Vec.with_capacity(n_uses)
+    for u in 0..n_uses {
+        let oi = blood.Ordinal.index(uses[u].op)
+        let at: Option<OpId> = if oi < nops && keep_op[oi] { omap[oi] } else { first[u] }
+        let Option.Some(op) = at else { continue }
+        umap[u] = Option.Some(blood.Ordinal.of(sites.len()))
+        sites.push(UseSite { place: uses[u].place, how: uses[u].how, op })
+    }
+    (umap, sites)
+}
+
+/// Places and paths rooted at an arena whose block went are dropped with it.
+priv fn compact_remap_places(g: Cfg, mut m: IdMap, mut sites: Vec<UseSite>) -> (blood.Column<PathId, Path>, blood.Column<PlaceId, Place>) fails { blood.Unsupported } {
+    let n_paths = g.paths.rows.len()
+    let paths = blood.Column.new<PathId, Path>()
+    let pmap: Vec<Option<PathId>> = Vec.with_capacity(n_paths)
+    for pi in 0..n_paths {
+        let up: Option<Option<PathId>> = match g.paths.rows[pi].up {
+            Option.Some(value) => {
+                let ui = blood.Ordinal.index(value)
+                if ui >= pmap.len() { fail cfg_malformed() }
+                match pmap[ui] { Option.Some(q) => Option.Some(Option.Some(q)), Option.None => Option.None }
+            }
+            Option.None => Option.Some(Option<PathId>.None)
+        }
+        match (m.root(g.paths.rows[pi].root), up) {
+            (Option.Some(root), Option.Some(up)) => pmap.push(Option.Some(blood.push_id(mut paths, Path { root, steps: g.paths.rows[pi].steps.clone(), up })))
+            _ => pmap.push(Option<PathId>.None)
+        }
+    }
+    let n_places = g.places.rows.len()
+    let places = blood.Column.new<PlaceId, Place>()
+    let plmap: Vec<Option<PlaceId>> = Vec.with_capacity(n_places)
+    for pi in 0..n_places {
+        let up: Option<Option<PlaceId>> = match g.places.rows[pi].up {
+            Option.Some(value) => {
+                let ui = blood.Ordinal.index(value)
+                if ui >= plmap.len() { fail cfg_malformed() }
+                match plmap[ui] { Option.Some(q) => Option.Some(Option.Some(q)), Option.None => Option.None }
+            }
+            Option.None => Option.Some(Option<PlaceId>.None)
+        }
+        let path_i = blood.Ordinal.index(g.places.rows[pi].path)
+        if path_i >= pmap.len() { fail cfg_malformed() }
+        match (m.root(g.places.rows[pi].root), up, pmap[path_i]) {
+            (Option.Some(root), Option.Some(up), Option.Some(path)) => plmap.push(Option.Some(blood.push_id(mut places, Place { root, steps: g.places.rows[pi].steps.clone(), ty: g.places.rows[pi].ty, path, up })))
+            _ => plmap.push(Option<PlaceId>.None)
+        }
+    }
+    m.places = plmap
+    for site in mut sites { site.place = m.place(site.place)? }
+    (paths, places)
+}
+
+/// Remap block calls, inline closure stubs in `table`, spliced calls, and suppressed calls.
+priv fn compact_remap_refs(g: Cfg, ops: blood.Column<OpId, Op>, m: IdMap, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> (Vec<BlockCall>, Vec<SplicedCallSite>, Vec<OpId>) fails { blood.Unsupported } {
+    let calls: Vec<BlockCall> = Vec.with_capacity(g.block_calls.len())
+    for bci in 0..g.block_calls.len() {
+        let bc = g.block_calls[bci]
+        let idx = blood.Ordinal.index(bc.op)
+        if idx >= m.ops.len() { fail cfg_malformed() }
+        let Option.Some(op) = m.ops[idx] else { continue }
+        let leave: Option<UnwindChain> = match bc.leave { Option.Some(c) => Option.Some(UnwindChain { entry: m.block(c.entry)?, last: m.block(c.last)? }), Option.None => Option.None }
+        let fail_leave: Option<UnwindChain> = match bc.fail_leave { Option.Some(c) => Option.Some(UnwindChain { entry: m.block(c.entry)?, last: m.block(c.last)? }), Option.None => Option.None }
+        let step: Option<LoopStep> = match bc.step { Option.Some(s) => Option.Some(LoopStep { brk: m.opt_block(s.brk)?, cont: m.opt_block(s.cont)? }), Option.None => Option.None }
+        calls.push(BlockCall { op, leave, step, fail_leave })
+    }
+    // The stubs of the block literals this graph makes name its blocks.
+    for oi in 0..ops.rows.len() {
+        let Op.Closure { closure, .. } = ops.rows[oi] else { continue }
+        let ci = blood.Ordinal.index(closure)
+        if ci >= table.rows.len() { fail cfg_malformed() }
+        if table.rows[ci].inline is Option.Some(meta) {
+            let cl = table.rows[ci].clone()
+            let stubs: Vec<NonlocalStub> = Vec.with_capacity(meta.stubs.len())
+            for si in 0..meta.stubs.len() {
+                stubs.push(NonlocalStub { kind: meta.stubs[si].kind, to: m.block(meta.stubs[si].to)?, param: meta.stubs[si].param, error: meta.stubs[si].error.clone() })
+            }
+            cl.inline = Option.Some(InlineBlockMeta { stubs })
+            blood.put(mut table, closure, move cl) ?? fail cfg_malformed()
+        }
+    }
+    // A spliced call whose argument or capture names storage rooted at a dropped arena block goes with it.
+    let spliced: Vec<SplicedCallSite> = Vec.with_capacity(g.spliced_calls.len())
+    for sci in 0..g.spliced_calls.len() {
+        let sc = g.spliced_calls[sci].clone()
+        let entry: Option<BlockId> = match sc.entry {
+            Option.Some(value) => {
+                let ei = blood.Ordinal.index(value)
+                if ei >= m.blocks.len() { fail cfg_malformed() }
+                Option.Some(m.blocks[ei] ?? continue)
+            }
+            Option.None => Option.None
+        }
+        let sargs: Vec<SplicedArg> = Vec.with_capacity(sc.args.len())
+        let gone = false
+        for a in sc.args {
+            let place: Option<PlaceId> = match a.place {
+                Option.Some(p) => match m.opt_place(p) {
+                    Option.Some(q) => Option.Some(q),
+                    Option.None => { gone = true; Option.None }
+                },
+                Option.None => Option.None,
+            }
+            sargs.push(SplicedArg { binder: a.binder, place, temp: a.temp })
+        }
+        let scaps: Vec<SplicedCapture> = Vec.with_capacity(sc.captures.len())
+        for c in sc.captures {
+            match m.opt_place(c.place) {
+                Option.Some(q) => scaps.push(SplicedCapture { place: q, facts: c.facts, row: c.row }),
+                Option.None => gone = true,
+            }
+        }
+        if gone { continue }
+        spliced.push(SplicedCallSite { entry, args: sargs, captures: scaps, ..sc })
+    }
+    let suppressed: Vec<OpId> = if g.suppressed_calls.len() == 0 {
+        Vec.new<OpId>()
+    } else {
+        let kept_sup: Vec<OpId> = Vec.with_capacity(g.suppressed_calls.len())
+        for sop in g.suppressed_calls {
+            let si = blood.Ordinal.index(sop)
+            if si < m.ops.len() {
+                if m.ops[si] is Option.Some(new_op) {
+                    if !kept_sup.contains(new_op) { kept_sup.push(new_op) }
+                }
+            }
+        }
+        kept_sup
+    }
+    (calls, spliced, suppressed)
+}
+
+/// Settles an open graph (its blocks and use sites held beside `g`): drops the ops in `dead` and
+/// every block nothing reaches from its entry, a live block call's exits or the stub of a block
+/// literal it makes (code after a jump is checked, never run); folds each unheld block in `folds`
+/// whose one way in is a plain Goto into the block jumping to it (entry, live block-call exits,
+/// live literal stubs, and bounds-checked `spliced_calls` entry blocks are held; spliced calls
+/// whose entry is unreachable are dropped); then renumbers blocks, ops, use sites,
+/// places and paths densely, each in its first order. A use site lives while its op does or a live
+/// op names it, then acquired at the first such. `table` is the closure table the graph's Op.Closure
+/// ids index: the stubs of the closures this graph makes are renamed with its blocks.
+/// Returns where each op went (None: dropped).
+pub fn compact(mut g: Cfg, mut blocks: Vec<Block>, mut uses: Vec<UseSite>, dead: Set<OpId>, folds: Vec<BlockId>, mut table: blood.Column<blood.ClosureId, CfgClosure>) -> Vec<Option<OpId>> fails { blood.Unsupported } {
+    let n = blocks.len()
+    let nops = g.ops.rows.len()
+    let has_dead = dead.len() != 0
+    let has_folds = folds.len() != 0
+    let reach = compact_reach(g, blocks, dead, has_folds, table)?
+    let (into, any_fold) = if has_folds { compact_fold_blocks(g, mut blocks, reach.live, reach.held, folds) } else { (Vec.new<Option<u64>>(), false) }
+    let keep_op = Vec.filled(nops, false)
+    let kept_ops: u64 = 0
+    for i in 0..n {
+        if !reach.live[i] { continue }
+        if any_fold {
+            if into[i] is Option.Some { continue }
+        }
+        let bops_n = blocks[i].ops.len()
+        for k in 0..bops_n {
+            let id = blocks[i].ops[k]
+            if has_dead && dead.contains(id) { continue }
+            let oi = blood.Ordinal.index(id)
+            if oi >= nops { fail cfg_malformed() }
+            if !keep_op[oi] { keep_op[oi] = true; kept_ops += 1 }
+        }
+    }
+    if reach.live_n == n && !any_fold && !has_dead && kept_ops == nops && g.spans.rows.len() == nops {
+        if compact_is_identity(g, n, uses, table) {
+            let ident: Vec<Option<OpId>> = Vec.with_capacity(nops)
+            for i in 0..nops { ident.push(Option.Some(blood.Ordinal.of(i))) }
+            return ident
+        }
+    }
+    let bmap: Vec<Option<BlockId>> = Vec.filled(n, Option<BlockId>.None)
+    let kept: u64 = 0
+    for i in 0..n {
+        if !reach.live[i] { continue }
+        if any_fold {
+            if into[i] is Option.Some { continue }
+        }
+        bmap[i] = Option.Some(blood.Ordinal.of(kept))
+        kept += 1
+    }
+    if any_fold {
+        for i in 0..n {
+            if reach.live[i] {
+                if into[i] is Option.Some { bmap[i] = bmap[cfg_fold_root(mut into, i)] }
+            }
+        }
+    }
+    let omap: Vec<Option<OpId>> = Vec.filled(nops, Option<OpId>.None)
+    let next: u64 = 0
+    for i in 0..nops { if keep_op[i] { omap[i] = Option.Some(blood.Ordinal.of(next)); next += 1 } }
+    let (umap, sites) = compact_remap_uses(g, uses, keep_op, omap)?
+    let m = IdMap { blocks: bmap, ops: omap, uses: umap }
+    let (paths, places) = compact_remap_places(g, mut m, mut sites)?
+    let ops = blood.Column.new<OpId, Op>()
+    let spans = blood.Column.new<OpId, Option<u32>>()
+    let renames = m.renames()
+    for i in 0..nops {
+        if !keep_op[i] { continue }
+        blood.Column.append(mut ops, MapIds.map_ids(g.ops.rows[i], renames)?)
+        blood.Column.append(mut spans, g.op_span(blood.Ordinal.of(i)))
+    }
+    let out: Vec<Block> = Vec.with_capacity(kept)
+    for i in 0..n {
+        if !reach.live[i] { continue }
+        if any_fold {
+            if into[i] is Option.Some { continue }
+        }
+        let bops_n = blocks[i].ops.len()
+        let new_ops: Vec<OpId> = Vec.with_capacity(bops_n)
+        for k in 0..bops_n {
+            let id = blocks[i].ops[k]
+            if has_dead && dead.contains(id) { continue }
+            let oi = blood.Ordinal.index(id)
+            if oi >= m.ops.len() { fail cfg_malformed() }
+            new_ops.push(m.ops[oi] ?? fail cfg_malformed())
+        }
+        out.push(Block {
+            ops: new_ops,
+            term: MapIds.map_ids(blocks[i].term, renames)?, loop_head: blocks[i].loop_head, term_span: blocks[i].term_span,
+            params: blocks[i].params.clone(), edge_args: blocks[i].edge_args.clone(),
+        })
+    }
+    let (calls, spliced, suppressed) = compact_remap_refs(g, ops, m, mut table)?
+    g.spliced_calls = spliced
+    g.entry = m.block(g.entry)?
+    g.ops = ops
+    g.spans = spans
+    g.places = places
+    g.paths = paths
+    if g.suppressed_calls.len() != 0 { g.suppressed_calls = suppressed }
+    g.block_calls = calls
+    blocks = out
+    uses = sites
+    m.ops
+}
+
+/// Moves an open graph's blocks and use sites into `g` (replacing `g.blocks` and `g.uses`).
+pub fn seal(mut g: Cfg, move blocks: Vec<Block>, move uses: Vec<UseSite>) {
+    g.blocks = blood.Column.from_rows(move blocks)
+    g.uses = blood.Column.from_rows(move uses)
+}
+
+/// `seal` for an internal caller that owns `blocks` and borrows `uses`: moves each block in and copies `uses`.
+priv fn seal_owned(mut g: Cfg, move blocks: Vec<Block>, uses: Vec<UseSite>) {
+    g.blocks = blood.Column.from_rows(move blocks)
+    g.uses = blood.Column.new<UseId, UseSite>()
+    for i in 0..uses.len() { blood.Column.append(mut g.uses, uses[i]) }
+}
+
+/// Shares `src`'s function-wide type, local and evidence tables with closure `cl`'s body.
+priv fn cfg_share_closure_tables(src: Cfg, mut cl: CfgClosure) {
+    cl.body.types = src.types.clone()
+    cl.body.locals = src.locals.clone()
+    cl.body.evidence = src.evidence.clone()
+    cfg_sync_local_places(mut cl.body)
+}
+
+/// Drops the closures no live graph makes (reached from `g`'s ops through each made closure's
+/// body), renumbering every Op.Closure that remains, and makes every closure body share `g`'s
+/// types, locals and evidence, as all bodies of one function do.
+pub fn Cfg.prune_closures(mut g: Cfg) fails { blood.Unsupported } {
+    let (table, ids) = cfg_project_closures(g, g.closures)?
+    g.closures = table
+    if ids.len() != 0 { cfg_renumber_closures(mut g, ids)? }
+}
+
+/// Copy just the reachable part of a borrowed table. An empty map means every id stayed put.
+pub fn cfg_project_closures(g: Cfg, source: blood.Column<blood.ClosureId, CfgClosure>) -> (blood.Column<blood.ClosureId, CfgClosure>, Vec<Option<blood.ClosureId>>) fails { blood.Unsupported } {
+    let table = blood.Column.new<blood.ClosureId, CfgClosure>()
+    let n = source.rows.len()
+    let work: Vec<blood.ClosureId> = []
+    cfg_push_made(g.ops.rows, mut work)
+    if work.len() == 0 { return (table, []) }
+    let live = Vec.filled(n, false)
+    // A spliced call's `capture_facts` snapshot is not a row here: no op makes one, so the reach
+    // this walks never enters it. Each holds its own table of the closures its body makes.
+    while work.len() != 0 {
+        let c = work.pop() ?? break
+        let ci = blood.Ordinal.index(c)
+        if ci >= n { fail cfg_malformed() }
+        if live[ci] { continue }
+        live[ci] = true
+        cfg_push_made(source.rows[ci].body.ops.rows, mut work)
+    }
+    let ids: Vec<Option<blood.ClosureId>> = Vec.filled(n, Option<blood.ClosureId>.None)
+    let kept: u64 = 0
+    for i in 0..n { if live[i] { ids[i] = Option.Some(blood.Ordinal.of(kept)); kept += 1 } }
+    let renumber = kept != n
+    for i in 0..n {
+        if !live[i] { continue }
+        let cl = blood.at(source, blood.Ordinal.of<blood.ClosureId>(i))
+        if renumber { cfg_renumber_closures(mut cl.body, ids)? }
+        cfg_share_closure_tables(g, mut cl)
+        blood.Column.append(mut table, move cl)
+    }
+    (table, if renumber { ids } else { [] })
+}
+
+pub fn cfg_renumber_closures(mut g: Cfg, ids: Vec<Option<blood.ClosureId>>) fails { blood.Unsupported } {
+    for i in 0..g.ops.rows.len() {
+        let Op.Closure { dst, closure, captures } = g.ops.rows[i] else { continue }
+        let ci = blood.Ordinal.index(closure)
+        if ci >= ids.len() { fail cfg_malformed() }
+        let id = ids[ci] ?? fail cfg_malformed()
+        if id == closure { continue }
+        blood.put(mut g.ops, blood.Ordinal.of<OpId>(i), Op.Closure { dst, closure: id, captures: captures.clone() }) ?? fail cfg_malformed()
+    }
+}
+
+/// Every local's root place takes its local's type.
+pub fn cfg_sync_local_places(mut g: Cfg) {
+    let n_locals = g.locals.rows.len()
+    for i in 0..g.places.rows.len() {
+        let Root.Local { local } = g.places.rows[i].root else { continue }
+        let li = blood.Ordinal.index(local)
+        if g.places.rows[i].steps.len() != 0 || li >= n_locals { continue }
+        let ty = g.locals.rows[li].ty
+        if g.places.rows[i].ty == ty { continue }
+        let fixed = g.places.rows[i].clone()
+        fixed.ty = ty
+        let _ = try blood.put(mut g.places, blood.Ordinal.of<PlaceId>(i), move fixed)
+    }
+}

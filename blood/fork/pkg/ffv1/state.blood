@@ -1,0 +1,427 @@
+/// Stateful per-slice entropy-coder context persistence for FFV1 version 3
+/// non-intra streams (`intra = 0`, RFC 9043 §§4.5–4.8).
+///
+/// Kept out-of-line so `intra = 1` streams keep their exact stateless codegen
+/// and perform zero persistent-state allocations. On `intra = 0` streams,
+/// allocations happen lazily only after full packet validation
+/// (`slice_offsets_into` + `prepare_slices_into`), and aggregate retained state
+/// is capped at `MAX_INTER_STATE_BYTES` (64 MiB) before allocating output pixels
+/// or slice buffers. For range coding (32 B/context), 64 MiB fits all
+/// 1..=256-slice streams using FFmpeg's standard 666-context table (~15.6 MiB
+/// with alpha, ~10.4 MiB YUV/RGB), up to 92 alpha / 138 YUV or RGB / 256 gray
+/// slices with FFmpeg's 8-bit 5-gradient table (`-context 1`, 7,563 contexts;
+/// 138 alpha / 207 YUV or RGB at >8 bits, 5,063 contexts), and up to 21 alpha /
+/// 32 YUV or RGB / 64 gray slices at the `MAX_CONTEXTS` (32,768) worst case.
+/// Golomb-Rice uses 16 B per `VlcState` (half the footprint per context).
+/// Keyframes drop mismatched slot buffers before allocating growing ones so
+/// rotating large tables across slice indices cannot bypass the cap.
+namespace ffv1
+
+/// Cap on aggregate retained per-slice entropy-coder state for `intra = 0`
+/// streams (64 MiB), checked during header validation before allocation.
+priv const MAX_INTER_STATE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Nominal byte footprint of one `VlcState` (`4 * i32`) for budget accounting.
+priv const VLC_STATE_BYTES: u64 = 16
+
+priv struct SliceState {
+    r0: Vec<u8> = []
+    r1: Vec<u8> = []
+    r2: Vec<u8> = []
+    v0: Vec<VlcState> = []
+    v1: Vec<VlcState> = []
+    v2: Vec<VlcState> = []
+    ctx: [u64; 3] = [0; 3]
+    rect: u64 = 0
+    shrunk: bool = false
+}
+
+priv struct DecoderState {
+    keyframe_seen: bool = false
+    slice_count: u64 = 0
+    slices: Vec<SliceState> = []
+}
+
+priv fn pack_slice_rect(x: u16, y: u16, w: u16, h: u16) -> u64 {
+    x.to_u64() | (y.to_u64() << 16) | (w.to_u64() << 32) | (h.to_u64() << 48)
+}
+
+priv fn clear_decoder_state(mut st: DecoderState) {
+    st.keyframe_seen = false
+    st.slice_count = 0
+    st.slices.clear()
+}
+
+/// Byte cost of one slice's active plane-group entropy states.
+priv fn slice_state_bytes(
+    is_rice: bool,
+    has_chroma: bool,
+    has_alpha: bool,
+    luma_ctx: u64,
+    chroma_ctx: u64,
+    alpha_ctx: u64,
+) -> u64 {
+    let unit = if is_rice { VLC_STATE_BYTES } else { STATE_SIZE }
+    let total_ctx = luma_ctx
+        + (if has_chroma { chroma_ctx } else { 0u64 })
+        + (if has_alpha { alpha_ctx } else { 0u64 })
+    total_ctx * unit
+}
+
+/// Validate a non-keyframe slice against the previous frame:
+/// - Its `(x, y, w, h)` rectangle must appear in the previous frame's slice set
+///   (RFC 9043 §5; since both frames form exact disjoint covers of equal size,
+///   per-slice membership implies identical rectangle sets).
+/// - None of its active plane groups may request more contexts than slice `i`
+///   initialized on the previous frame (entropy states follow packet order `i`,
+///   matching FFmpeg `ffv1dec.c`).
+priv fn check_inter_slice(
+    st: DecoderState,
+    slice_idx: u64,
+    rect: u64,
+    has_chroma: bool,
+    has_alpha: bool,
+    luma_ctx: u64,
+    chroma_ctx: u64,
+    alpha_ctx: u64,
+) fails { Error } {
+    if slice_idx >= st.slices.len() || st.slice_count > st.slices.len() { fail .Malformed }
+    let .Some(prev) = st.slices.get_view(slice_idx) else { fail .Malformed }
+    if luma_ctx > prev.ctx[0] { fail .Malformed }
+    if has_chroma && chroma_ctx > prev.ctx[1] { fail .Malformed }
+    if has_alpha && alpha_ctx > prev.ctx[2] { fail .Malformed }
+    if prev.rect != rect {
+        let found = for j in 0..st.slice_count {
+            if st.slices[j].rect == rect { break true }
+        } else { false }
+        if !found { fail .Malformed }
+    }
+}
+
+priv fn ensure_slice_slots(mut slices: Vec<SliceState>, count: u64) {
+    if slices.len() > count {
+        slices.truncate(count)
+    } else if slices.len() < count {
+        slices.reserve(count - slices.len())
+        while slices.len() < count {
+            slices.push(SliceState {})
+        }
+    }
+}
+
+priv fn drop_mismatched_u8(mut buf: Vec<u8>, need: u64, force: bool) {
+    if force || buf.cap() != need { buf = [] }
+}
+
+priv fn drop_mismatched_vlc(mut buf: Vec<VlcState>, need: u64, force: bool) {
+    if force || buf.cap() != need { buf = [] }
+}
+
+priv fn release_mismatched_slots(
+    d: Decoder,
+    mut slices: Vec<SliceState>,
+    headers: SliceHeaders,
+    count: u64,
+    is_rice: bool,
+    has_chroma: bool,
+    has_alpha: bool,
+) fails { Error } {
+    for i in 0..count {
+        let h = headers.items[i]
+        let .Some(q0) = d.tables.get_view(h.luma.to_u64()) else { fail .Malformed }
+        let .Some(q1) = d.tables.get_view(h.chroma.to_u64()) else { fail .Malformed }
+        let .Some(q2) = d.tables.get_view(if has_alpha { h.alpha.to_u64() } else { h.luma.to_u64() }) else { fail .Malformed }
+        let n0 = q0.contexts
+        let n1 = if has_chroma { q1.contexts } else { 0u64 }
+        let n2 = if has_alpha { q2.contexts } else { 0u64 }
+        let slot = try { slices.replace(i, SliceState {})? } catch { _ => fail .Malformed }
+        let force = slot.shrunk
+        slot.shrunk = false
+        if is_rice {
+            drop_mismatched_vlc(mut slot.v0, n0, force)
+            drop_mismatched_vlc(mut slot.v1, n1, force)
+            drop_mismatched_vlc(mut slot.v2, n2, force)
+        } else {
+            drop_mismatched_u8(mut slot.r0, STATE_SIZE * n0, force)
+            drop_mismatched_u8(mut slot.r1, STATE_SIZE * n1, force)
+            drop_mismatched_u8(mut slot.r2, STATE_SIZE * n2, force)
+        }
+        let _ = try { slices.replace(i, move slot)? } catch { _ => fail .Malformed }
+    }
+}
+
+priv fn prep_range_slot(mut buf: Vec<u8>, q: Quant, reset: bool, mut shrunk: bool) fails { Error } {
+    if q.contexts == 0 || q.contexts > MAX_CONTEXTS { fail .Malformed }
+    let need = STATE_SIZE * q.contexts
+    if reset {
+        if buf.cap() != need {
+            // Allocate exact backing capacity (even for 1 context = 32 B) so
+            // repeated keyframes reuse the slot without retaining excess memory.
+            buf = Vec.filled(need, 128u8)
+            if !q.initial.is_empty() { reset_states(mut buf, q)? }
+        } else {
+            reset_states(mut buf, q)?
+        }
+    } else if buf.len() < need {
+        fail .Malformed
+    } else if buf.len() > need {
+        // Shrinking to a smaller quant table mid-GOP keeps the valid prefix
+        // (matching FFmpeg ffv1dec.c, where p->context_count narrows without reset).
+        buf.truncate(need)
+        shrunk = true
+    }
+}
+
+priv fn prep_vlc_slot(mut buf: Vec<VlcState>, q: Quant, reset: bool, mut shrunk: bool) fails { Error } {
+    if q.contexts == 0 || q.contexts > MAX_CONTEXTS { fail .Malformed }
+    if reset {
+        if buf.cap() != q.contexts { buf = [] }
+        reset_vlc(mut buf, q)?
+        if buf.len() > q.contexts { buf.truncate(q.contexts) }
+    } else if buf.len() < q.contexts {
+        fail .Malformed
+    } else if buf.len() > q.contexts {
+        buf.truncate(q.contexts)
+        shrunk = true
+    }
+}
+
+@inline(never)
+priv fn decode_slices_inter(
+    d: Decoder,
+    mut st: DecoderState,
+    keyframe: bool,
+    packet: [u8],
+    offsets: SliceOffsets,
+    headers: SliceHeaders,
+    mut pixels: [u8],
+) fails { Error } {
+    if pixels.len() != d.frame_bytes { fail .InvalidBuffer }
+    // A mid-payload error invalidates retained state until the next keyframe;
+    // on a failing keyframe also drop slice buffers immediately so a bad
+    // keyframe cannot retain freshly allocated state.
+    errdefer {
+        if keyframe {
+            clear_decoder_state(mut st)
+        } else {
+            st.keyframe_seen = false
+        }
+    }
+    let footer_len = slice_footer_len(d.crc)
+    let has_chroma = fmt_has_chroma(d.format)
+    let has_alpha = fmt_has_alpha(d.format)
+    let is_rgb = fmt_is_rgb(d.format)
+    let bits = fmt_bits(d.format)
+    let is_rice = d.coder is .Rice
+    let planes = fmt_planes(d.format)
+
+    if keyframe {
+        st.keyframe_seen = false
+        st.slice_count = offsets.count
+        ensure_slice_slots(mut st.slices, offsets.count)
+        release_mismatched_slots(d, mut st.slices, headers, offsets.count, is_rice, has_chroma, has_alpha)?
+    } else if !st.keyframe_seen || offsets.count != st.slice_count || st.slices.len() != offsets.count {
+        fail .Malformed
+    }
+
+    let ring16: Vec<i16> = []
+    let ring32: Vec<i32> = []
+
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let .Some(q0) = d.tables.get_view(h.luma.to_u64()) else { fail .Malformed }
+        let .Some(q1) = d.tables.get_view(h.chroma.to_u64()) else { fail .Malformed }
+        let .Some(q2) = d.tables.get_view(if has_alpha { h.alpha.to_u64() } else { h.luma.to_u64() }) else { fail .Malformed }
+        let r = h.reader
+
+        let slot = try { st.slices.replace(i, SliceState {})? } catch { _ => fail .Malformed }
+        if is_rice {
+            prep_vlc_slot(mut slot.v0, q0, keyframe, mut slot.shrunk)?
+            if has_chroma { prep_vlc_slot(mut slot.v1, q1, keyframe, mut slot.shrunk)? }
+            if has_alpha { prep_vlc_slot(mut slot.v2, q2, keyframe, mut slot.shrunk)? }
+        } else {
+            prep_range_slot(mut slot.r0, q0, keyframe, mut slot.shrunk)?
+            if has_chroma { prep_range_slot(mut slot.r1, q1, keyframe, mut slot.shrunk)? }
+            if has_alpha { prep_range_slot(mut slot.r2, q2, keyframe, mut slot.shrunk)? }
+        }
+
+        if is_rgb {
+            let bounds = luma_slice_bounds(
+                d.size, d.cols, d.rows, h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(),
+            )
+            if bits > 8 {
+                decode_rct_slice_wide(
+                    d.size.width, d.coder, bits, has_alpha, bounds, data, r, q0, q1, q2,
+                    mut slot.r0, mut slot.r1, mut slot.r2, mut ring32, mut pixels,
+                )?
+            } else if is_rice {
+                let v2_len = if has_alpha { q2.contexts } else { 0u64 }
+                decode_rct_slice_rice(
+                    d.size.width, has_alpha, bounds, data, r, q0, q1, q2,
+                    mut slot.v0.slice_mut(0, q0.contexts), mut slot.v1.slice_mut(0, q1.contexts), mut slot.v2.slice_mut(0, v2_len),
+                    mut ring16, mut pixels,
+                )?
+            } else {
+                decode_rct_slice_range(
+                    d.size.width, d.coder, has_alpha, bounds, data, r, q0, q1, q2,
+                    mut slot.r0, mut slot.r1, mut slot.r2, mut ring16, mut pixels,
+                )?
+            }
+        } else if is_rice {
+            let br = start_rice_slice(mut r, data)?
+            for plane in 0..planes {
+                let area = slice_region_fmt(
+                    d.size, d.format, d.cols, d.rows,
+                    h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+                )
+                if plane == 0 {
+                    read_plane_rice(mut br, data, q0, mut slot.v0.slice_mut(0, q0.contexts), area, mut pixels)?
+                } else if has_chroma && (plane == 1 || plane == 2) {
+                    read_plane_rice(mut br, data, q1, mut slot.v1.slice_mut(0, q1.contexts), area, mut pixels)?
+                } else {
+                    read_plane_rice(mut br, data, q2, mut slot.v2.slice_mut(0, q2.contexts), area, mut pixels)?
+                }
+            }
+            finish_rice_slice(mut br, data)?
+        } else if bits > 8 {
+            for plane in 0..planes {
+                let area = slice_region_fmt(
+                    d.size, d.format, d.cols, d.rows,
+                    h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+                )
+                reset_wide_ring(mut ring32, area.width)
+                if plane == 0 {
+                    decode_wide_plane_range(mut r, data, d.coder, q0, bits, mut slot.r0, mut ring32, area, mut pixels)?
+                } else if has_chroma && (plane == 1 || plane == 2) {
+                    decode_wide_plane_range(mut r, data, d.coder, q1, bits, mut slot.r1, mut ring32, area, mut pixels)?
+                } else {
+                    decode_wide_plane_range(mut r, data, d.coder, q2, bits, mut slot.r2, mut ring32, area, mut pixels)?
+                }
+            }
+            finish_slice(mut r, data)?
+        } else {
+            for plane in 0..planes {
+                let area = slice_region_fmt(
+                    d.size, d.format, d.cols, d.rows,
+                    h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+                )
+                match d.coder {
+                    .RangeCustom(tab) => {
+                        if plane == 0 {
+                            read_plane_tab(mut r, data, tab.view_of(), q0, mut slot.r0, area, mut pixels)?
+                        } else if has_chroma && (plane == 1 || plane == 2) {
+                            read_plane_tab(mut r, data, tab.view_of(), q1, mut slot.r1, area, mut pixels)?
+                        } else {
+                            read_plane_tab(mut r, data, tab.view_of(), q2, mut slot.r2, area, mut pixels)?
+                        }
+                    }
+                    _ => {
+                        if plane == 0 {
+                            read_plane(mut r, data, q0, mut slot.r0, area, mut pixels)?
+                        } else if has_chroma && (plane == 1 || plane == 2) {
+                            read_plane(mut r, data, q1, mut slot.r1, area, mut pixels)?
+                        } else {
+                            read_plane(mut r, data, q2, mut slot.r2, area, mut pixels)?
+                        }
+                    }
+                }
+            }
+            finish_slice(mut r, data)?
+        }
+
+        slot.ctx = [q0.contexts, if has_chroma { q1.contexts } else { 0u64 }, if has_alpha { q2.contexts } else { 0u64 }]
+        slot.rect = pack_slice_rect(h.x, h.y, h.w, h.h)
+        let _ = try { st.slices.replace(i, move slot)? } catch { _ => fail .Malformed }
+    }
+    st.keyframe_seen = true
+}
+
+/// Number of independent entropy-coder state groups per slice (`Y`, shared `Cb`/`Cr`, `A`).
+priv fn slice_state_groups(format: PixelFormat) -> u64 {
+    1u64
+        + (if fmt_has_chroma(format) { 1u64 } else { 0u64 })
+        + (if fmt_has_alpha(format) { 1u64 } else { 0u64 })
+}
+
+/// Encode one frame of a stateful multi-frame (`intra = 0`, `gop != 1`) stream
+/// using a flat caller-owned buffer of `cols * rows * slice_state_groups(format)`
+/// range-coder state arrays (`STATE_SIZE * q.contexts` bytes each). On keyframes,
+/// all slice states reset to `128`; on non-keyframes they carry forward in place.
+/// Kept out-of-line so `gop == 1` keeps its exact stateless encoder codegen.
+@inline(never)
+priv fn encode_slices_inter_into(
+    size: Size,
+    format: PixelFormat,
+    cols: u64,
+    rows: u64,
+    crc_enabled: bool,
+    q: Quant,
+    keyframe: bool,
+    pixels: [u8],
+    mut states: [u8],
+    mut rct_ring: Vec<i16>,
+    mut wide_ring: Vec<i32>,
+    mut bytes: Vec<u8>,
+) fails { Error } {
+    let has_chroma = fmt_has_chroma(format)
+    let has_alpha = fmt_has_alpha(format)
+    let is_rgb = fmt_is_rgb(format)
+    let bits = fmt_bits(format)
+    let planes = fmt_planes(format)
+    let qti_count = if has_alpha { 3u64 } else { 2u64 }
+    let groups = slice_state_groups(format)
+    let alpha_group = if has_chroma { 2u64 } else { 1u64 }
+    let st_stride = STATE_SIZE * q.contexts
+    let slice_stride = st_stride * groups
+    let need = slice_stride * cols * rows
+    if states.len() != need { fail .InvalidBuffer }
+    if keyframe { std.slice.fill(mut states, 128u8) }
+    let tables = q.values.view_of()
+    for sy in 0..rows {
+        for sx in 0..cols {
+            let slice_off = (sy * cols + sx) * slice_stride
+            let start = bytes.len()
+            let w = RangeWriter { bytes }
+            let res: Result<u8, Error> = try {
+                write_slice_header(mut w, sx, sy, qti_count, keyframe)
+                if is_rgb {
+                    let b = luma_slice_bounds(size, cols, rows, sx, sy, 1, 1)
+                    if bits > 8 {
+                        encode_rct_wide_slice_body(
+                            mut w, tables, q.contexts, bits, has_alpha, size.width, b,
+                            pixels, mut states[slice_off..slice_off + slice_stride], st_stride, mut wide_ring,
+                        )?
+                    } else {
+                        encode_rct_slice_body(
+                            mut w, tables, q.contexts, has_alpha, size.width, b,
+                            pixels, mut states[slice_off..slice_off + slice_stride], st_stride, mut rct_ring,
+                        )?
+                    }
+                } else {
+                    for plane in 0..planes {
+                        let g = if plane == 0 {
+                            0u64
+                        } else if has_chroma && (plane == 1 || plane == 2) {
+                            1u64
+                        } else {
+                            alpha_group
+                        }
+                        let goff = slice_off + g * st_stride
+                        let area = slice_region_fmt(size, format, cols, rows, sx, sy, 1, 1, plane)
+                        if bits > 8 {
+                            reset_wide_ring(mut wide_ring, area.width)
+                            encode_wide_plane(mut w, q, bits, mut states[goff..goff + st_stride], mut wide_ring, area, pixels)?
+                        } else {
+                            write_plane(mut w, q, mut states[goff..goff + st_stride], area, pixels)?
+                        }
+                    }
+                }
+                finish_range(mut w, .Slice)
+                .Ok(0u8)
+            } catch { err => .Err(err) }
+            bytes = w.bytes
+            finish_slice_footer(mut bytes, start, crc_enabled, res)?
+        }
+    }
+}

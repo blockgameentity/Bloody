@@ -1,0 +1,484 @@
+/// Bit accumulators, FSE encoding tables, normalization, and descriptor writing.
+namespace std.compress.zstd
+
+priv fn put(mut out: Vec<u8>, value: u64, count: u64) {
+    for i: u64 in 0..count { out.push(((value >> (i * 8)) & 255).to_u8()) }
+}
+
+@inline
+priv fn append_bytes(mut out: Vec<u8>, src: [u8], from: u64, count: u64) {
+    if count == 0u64 { return }
+    out.push_bytes(src[from..(from + count)])
+}
+
+@derive(Copy)
+priv struct BitAcc { priv bits: u64, priv used: u64, priv pos: u64 }
+
+/// Store the word, commit its complete bytes and carry the remaining bits.
+@inline
+@overflow(wrap)
+priv fn bits_flush_word(mut dst: [u8], wlim: u64, mut bits: u64, mut used: u64, mut pos: u64) {
+    if pos <= wlim {
+        let nb: u64 = used >> 3u64
+        std.bytes.store_u64_le_slice(mut dst, pos, bits)
+        pos = pos + nb; bits = bits >> (nb << 3u64); used = used & 7u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bits_flush(mut dst: [u8], mut acc: BitAcc) {
+    if acc.used >= 8 && dst.len() >= 8 {
+        let wlim = dst.len() - 8
+        bits_flush_word(mut dst, wlim, mut acc.bits, mut acc.used, mut acc.pos)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bits_put(mut dst: [u8], mut acc: BitAcc, value: u64, count: u64) {
+    acc.bits = acc.bits | (value << (acc.used & 63u64))
+    acc.used = acc.used + count
+    if acc.used >= 32u64 { bits_flush(mut dst, mut acc) }
+}
+
+/// Forward (LSB-first) bit writer for FSE table descriptions, the exact mirror of `forward`.
+@derive(Copy)
+priv struct FwdBits { priv bits: u64, priv used: u64 }
+
+@overflow(wrap)
+priv fn fwd_put(mut dst: Vec<u8>, mut fb: FwdBits, value: u64, count: u64) {
+    if count == 0u64 { return }
+    fb.bits = fb.bits | ((value & ((1u64 << (count & 63u64)) - 1u64)) << (fb.used & 63u64))
+    fb.used = fb.used + count
+    while fb.used >= 8u64 {
+        dst.push((fb.bits & 255u64).to_u8())
+        fb.bits = fb.bits >> 8u64
+        fb.used = fb.used - 8u64
+    }
+}
+
+@overflow(wrap)
+priv fn fwd_flush(mut dst: Vec<u8>, mut fb: FwdBits) {
+    if fb.used > 0u64 { dst.push((fb.bits & 255u64).to_u8()) }
+}
+
+priv const FSE_NONE: u64 = 0xffffu64
+/// Sentinel in `FseTable.delta` marking an absent symbol (valid entries fit below `10 << 16`).
+priv const FSE_EMPTY_DELTA: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// One FSE compression table in the encoder's O(1) form. For every symbol `occ[first[s]..]` holds
+/// its states biased by `+size` (`[size, 2 * size)`) in the order `fse_spread` places them (a symbol's k-th state is occurrence
+/// `count + k`, the numbering `sequence_table` uses). `delta` packs
+/// `(delta_nb as u64) | ((delta_find as u64) << 32)` for a single-load branchless inverse of the
+/// decoder's `next_state = base + bits`.
+priv struct FseTable {
+    priv log: u64
+    priv size: u64
+    priv first: [u16; 64]
+    priv count: [u16; 64]
+    priv delta: [u64; 64]
+    priv occ: [u16; 512]
+}
+
+priv struct FseTriple {
+    priv ll: FseTable
+    priv of: FseTable
+    priv ml: FseTable
+}
+
+priv fn fse_table_new() -> FseTable {
+    FseTable {
+        log: 0u64,
+        size: 0u64,
+        first: [0u16; 64],
+        count: [0u16; 64],
+        delta: [FSE_EMPTY_DELTA; 64],
+        occ: [0u16; 512],
+    }
+}
+
+/// Populates the per-symbol packed branchless transition deltas from `t.count` and `t.first`.
+@inline
+@overflow(wrap)
+priv fn fse_finish_deltas(mut t: FseTable, log: u64, size: u64) {
+    for s: u64 in 0..64u64 {
+        let c: u64 = t.count[s].to_u64()
+        if c == 0u64 {
+            t.delta[s] = FSE_EMPTY_DELTA
+        } else {
+            let max_bits_out: u64 = log - (63u64 - c.leading_zeros())
+            let dnb: u64 = if max_bits_out == 0u64 { 0u64 } else { (max_bits_out << 16u64) - (c << (max_bits_out & 63u64)) }
+            let dfind: u64 = (t.first[s].to_u64() + 512u64 - c) & 511u64
+            t.delta[s] = dnb | (dfind << 32u64)
+        }
+    }
+}
+
+/// The state a symbol starts at (occurrence 1), or `FSE_NONE` when the table has no such symbol.
+@inline
+priv fn fse_head(t: FseTable, symbol: u64) -> u64 {
+    let s: u64 = symbol & 63u64
+    if t.count[s] == 0u16 { return FSE_NONE }
+    t.occ[t.first[s].to_u64() & 511u64].to_u64()
+}
+
+/// One reverse FSE transition: picks the state of `symbol` whose bit range contains `target`,
+/// writes `target - base` in that state's bit count and returns the biased state (`state + size`).
+@inline
+@overflow(wrap)
+priv fn fse_step(t: FseTable, symbol: u64, target: u64, mut dst: [u8], mut acc: BitAcc) -> u64 {
+    let s: u64 = symbol & 63u64
+    let pk: u64 = t.delta[s]
+    if pk == FSE_EMPTY_DELTA { return FSE_NONE }
+    let nb: u64 = (target + (pk & 0xffff_ffffu64)) >> 16u64
+    let shift: u64 = nb & 63u64
+    let bits_val: u64 = target & ((1u64 << shift) - 1u64)
+    let st: u64 = t.occ[((target >> shift) + (pk >> 32u64)) & 511u64].to_u64()
+    bits_put(mut dst, mut acc, bits_val, nb)
+    st
+}
+
+/// Builds predefined table `kind` (0 LL, 1 OF, 2 ML) from the packed RFC 8878 constants: each
+/// state's symbol is read back out of the same entry the decoder unpacks, so there is no second
+/// table to drift from.
+@overflow(wrap)
+priv fn fse_table_predef(kind: u64, mut t: FseTable) -> bool {
+    let size: u64 = if kind == 1u64 { 32u64 } else { 64u64 }
+    let log: u64 = if kind == 1u64 { 5u64 } else { 6u64 }
+    let sym_at: [u8; 64] = [0u8; 64]
+    for s: u64 in 0..64u64 { t.first[s] = 0u16; t.count[s] = 0u16 }
+    for i: u64 in 0..size {
+        let e: u64 = if kind == 0u64 { PREDEF_LL[i] } else if kind == 1u64 { PREDEF_OF[i] } else { PREDEF_ML[i] }
+        let sym: u64 = if kind == 0u64 { ll_code(e & 0xffff_ffffu64) } else if kind == 1u64 { (e >> 32u64) & 0xffu64 } else { ml_code(e & 0xffff_ffffu64) }
+        sym_at[i] = sym.to_u8()
+        t.count[sym & 63u64] = t.count[sym & 63u64] + 1u16
+    }
+    let at: u64 = 0u64
+    for s: u64 in 0..64u64 {
+        t.first[s] = at.to_u16()
+        at = at + t.count[s].to_u64()
+    }
+    if at != size { return false }
+    let occ: [u64; 64] = [0u64; 64]
+    for i: u64 in 0..size {
+        let sym: u64 = sym_at[i].to_u64() & 63u64
+        let q: u64 = occ[sym]
+        occ[sym] = q + 1u64
+        t.occ[(t.first[sym].to_u64() + q) & 511u64] = (i + size).to_u16()
+    }
+    fse_finish_deltas(mut t, log, size)
+    t.log = log
+    t.size = size
+    true
+}
+
+/// Builds a custom table from normalized counts, spreading symbols with the decoder's own
+/// `fse_spread`, so the encoder's state assignment *is* the decoder's by construction.
+@overflow(wrap)
+priv fn fse_table_custom(counts: [i64; 64], count_len: u64, acc: u64, mut t: FseTable) -> bool fails { Error } {
+    let syms: [u8; 512] = [0u8; 512]
+    let next: [u64; 64] = [0u64; 64]
+    fse_spread(counts, count_len, acc, 9u64, mut syms, mut next)?
+    let size: u64 = 1u64 << (acc & 63u64)
+    for s: u64 in 0..64u64 { t.first[s] = 0u16; t.count[s] = 0u16 }
+    for i: u64 in 0..size {
+        let s: u64 = syms[i & 511u64].to_u64() & 63u64
+        t.count[s] = t.count[s] + 1u16
+    }
+    let at: u64 = 0u64
+    for s: u64 in 0..64u64 {
+        t.first[s] = at.to_u16()
+        at = at + t.count[s].to_u64()
+    }
+    for s: u64 in 0..64u64 { next[s] = 0u64 }
+    for i: u64 in 0..size {
+        let s: u64 = syms[i & 511u64].to_u64() & 63u64
+        let q: u64 = next[s]
+        next[s] = q + 1u64
+        t.occ[(t.first[s].to_u64() + q) & 511u64] = (i + size).to_u16()
+    }
+    fse_finish_deltas(mut t, acc, size)
+    t.log = acc
+    t.size = size
+    true
+}
+
+/// Sets `t` to a single-symbol RLE encoder table (`log = 0, size = 1`).
+@inline
+@overflow(wrap)
+priv fn fse_table_rle(symbol: u64, mut t: FseTable) {
+    let s: u64 = symbol & 63u64
+    for i: u64 in 0..64u64 { t.first[i] = 0u16; t.count[i] = 0u16; t.delta[i] = FSE_EMPTY_DELTA }
+    t.count[s] = 1u16
+    t.occ[0] = 1u16
+    t.delta[s] = 511u64 << 32u64
+    t.log = 0u64
+    t.size = 1u64
+}
+
+/// Rounded `log2(c) * 4096` for `0 <= c <= 512` (<= 1/8192 bit error for FSE cost estimation).
+priv const LOG2_Q12: [u16; 513] = [
+    0u16, 0u16, 4096u16, 6492u16, 8192u16, 9511u16, 10588u16, 11499u16, 12288u16, 12984u16, 13607u16, 14170u16, 14684u16, 15157u16, 15595u16, 16003u16,
+    16384u16, 16742u16, 17080u16, 17400u16, 17703u16, 17991u16, 18266u16, 18529u16, 18780u16, 19021u16, 19253u16, 19476u16, 19691u16, 19898u16, 20099u16, 20292u16,
+    20480u16, 20662u16, 20838u16, 21010u16, 21176u16, 21338u16, 21496u16, 21649u16, 21799u16, 21945u16, 22087u16, 22226u16, 22362u16, 22495u16, 22625u16, 22752u16,
+    22876u16, 22998u16, 23117u16, 23234u16, 23349u16, 23462u16, 23572u16, 23680u16, 23787u16, 23892u16, 23994u16, 24095u16, 24195u16, 24292u16, 24388u16, 24483u16,
+    24576u16, 24668u16, 24758u16, 24847u16, 24934u16, 25021u16, 25106u16, 25189u16, 25272u16, 25354u16, 25434u16, 25513u16, 25592u16, 25669u16, 25745u16, 25820u16,
+    25895u16, 25968u16, 26041u16, 26112u16, 26183u16, 26253u16, 26322u16, 26390u16, 26458u16, 26525u16, 26591u16, 26656u16, 26721u16, 26784u16, 26848u16, 26910u16,
+    26972u16, 27033u16, 27094u16, 27154u16, 27213u16, 27272u16, 27330u16, 27388u16, 27445u16, 27502u16, 27558u16, 27613u16, 27668u16, 27722u16, 27776u16, 27830u16,
+    27883u16, 27935u16, 27988u16, 28039u16, 28090u16, 28141u16, 28191u16, 28241u16, 28291u16, 28340u16, 28388u16, 28437u16, 28484u16, 28532u16, 28579u16, 28626u16,
+    28672u16, 28718u16, 28764u16, 28809u16, 28854u16, 28898u16, 28943u16, 28987u16, 29030u16, 29074u16, 29117u16, 29159u16, 29202u16, 29244u16, 29285u16, 29327u16,
+    29368u16, 29409u16, 29450u16, 29490u16, 29530u16, 29570u16, 29609u16, 29649u16, 29688u16, 29726u16, 29765u16, 29803u16, 29841u16, 29879u16, 29916u16, 29954u16,
+    29991u16, 30027u16, 30064u16, 30100u16, 30137u16, 30172u16, 30208u16, 30244u16, 30279u16, 30314u16, 30349u16, 30384u16, 30418u16, 30452u16, 30486u16, 30520u16,
+    30554u16, 30587u16, 30621u16, 30654u16, 30687u16, 30719u16, 30752u16, 30784u16, 30817u16, 30849u16, 30880u16, 30912u16, 30944u16, 30975u16, 31006u16, 31037u16,
+    31068u16, 31099u16, 31129u16, 31160u16, 31190u16, 31220u16, 31250u16, 31280u16, 31309u16, 31339u16, 31368u16, 31397u16, 31426u16, 31455u16, 31484u16, 31513u16,
+    31541u16, 31569u16, 31598u16, 31626u16, 31654u16, 31681u16, 31709u16, 31737u16, 31764u16, 31791u16, 31818u16, 31846u16, 31872u16, 31899u16, 31926u16, 31952u16,
+    31979u16, 32005u16, 32031u16, 32058u16, 32084u16, 32109u16, 32135u16, 32161u16, 32186u16, 32212u16, 32237u16, 32262u16, 32287u16, 32312u16, 32337u16, 32362u16,
+    32387u16, 32411u16, 32436u16, 32460u16, 32484u16, 32508u16, 32533u16, 32557u16, 32580u16, 32604u16, 32628u16, 32651u16, 32675u16, 32698u16, 32722u16, 32745u16,
+    32768u16, 32791u16, 32814u16, 32837u16, 32860u16, 32882u16, 32905u16, 32927u16, 32950u16, 32972u16, 32994u16, 33017u16, 33039u16, 33061u16, 33083u16, 33104u16,
+    33126u16, 33148u16, 33170u16, 33191u16, 33213u16, 33234u16, 33255u16, 33276u16, 33298u16, 33319u16, 33340u16, 33361u16, 33381u16, 33402u16, 33423u16, 33443u16,
+    33464u16, 33484u16, 33505u16, 33525u16, 33546u16, 33566u16, 33586u16, 33606u16, 33626u16, 33646u16, 33666u16, 33686u16, 33705u16, 33725u16, 33745u16, 33764u16,
+    33784u16, 33803u16, 33822u16, 33842u16, 33861u16, 33880u16, 33899u16, 33918u16, 33937u16, 33956u16, 33975u16, 33994u16, 34012u16, 34031u16, 34050u16, 34068u16,
+    34087u16, 34105u16, 34123u16, 34142u16, 34160u16, 34178u16, 34196u16, 34214u16, 34233u16, 34251u16, 34268u16, 34286u16, 34304u16, 34322u16, 34340u16, 34357u16,
+    34375u16, 34392u16, 34410u16, 34427u16, 34445u16, 34462u16, 34480u16, 34497u16, 34514u16, 34531u16, 34548u16, 34565u16, 34582u16, 34599u16, 34616u16, 34633u16,
+    34650u16, 34667u16, 34683u16, 34700u16, 34717u16, 34733u16, 34750u16, 34766u16, 34783u16, 34799u16, 34815u16, 34832u16, 34848u16, 34864u16, 34880u16, 34896u16,
+    34913u16, 34929u16, 34945u16, 34960u16, 34976u16, 34992u16, 35008u16, 35024u16, 35040u16, 35055u16, 35071u16, 35087u16, 35102u16, 35118u16, 35133u16, 35149u16,
+    35164u16, 35179u16, 35195u16, 35210u16, 35225u16, 35240u16, 35256u16, 35271u16, 35286u16, 35301u16, 35316u16, 35331u16, 35346u16, 35361u16, 35376u16, 35390u16,
+    35405u16, 35420u16, 35435u16, 35449u16, 35464u16, 35479u16, 35493u16, 35508u16, 35522u16, 35537u16, 35551u16, 35566u16, 35580u16, 35594u16, 35609u16, 35623u16,
+    35637u16, 35651u16, 35665u16, 35679u16, 35694u16, 35708u16, 35722u16, 35736u16, 35750u16, 35763u16, 35777u16, 35791u16, 35805u16, 35819u16, 35833u16, 35846u16,
+    35860u16, 35874u16, 35887u16, 35901u16, 35914u16, 35928u16, 35942u16, 35955u16, 35968u16, 35982u16, 35995u16, 36009u16, 36022u16, 36035u16, 36048u16, 36062u16,
+    36075u16, 36088u16, 36101u16, 36114u16, 36127u16, 36141u16, 36154u16, 36167u16, 36180u16, 36192u16, 36205u16, 36218u16, 36231u16, 36244u16, 36257u16, 36270u16,
+    36282u16, 36295u16, 36308u16, 36320u16, 36333u16, 36346u16, 36358u16, 36371u16, 36383u16, 36396u16, 36408u16, 36421u16, 36433u16, 36446u16, 36458u16, 36470u16,
+    36483u16, 36495u16, 36507u16, 36519u16, 36532u16, 36544u16, 36556u16, 36568u16, 36580u16, 36592u16, 36604u16, 36617u16, 36629u16, 36641u16, 36653u16, 36664u16,
+    36676u16, 36688u16, 36700u16, 36712u16, 36724u16, 36736u16, 36747u16, 36759u16, 36771u16, 36783u16, 36794u16, 36806u16, 36818u16, 36829u16, 36841u16, 36852u16,
+    36864u16,
+]
+
+@inline
+priv fn log2_q12(c: u64) -> u64 {
+    if c <= 512u64 { LOG2_Q12[c].to_u64() } else { 9u64 << 12u64 }
+}
+
+/// Approximate `log2(c) * 4096` for any positive `c`; accurate to within 26 Q12 units (~0.0063 bits).
+@inline
+@overflow(wrap)
+priv fn log2_q12_any(c: u64) -> u64 {
+    if c <= 512u64 { return LOG2_Q12[c].to_u64() }
+    let sh: u64 = 55u64 - c.leading_zeros()
+    (sh << 12u64) + LOG2_Q12[(c >> (sh & 63u64)) & 511u64].to_u64()
+}
+
+priv const FSE_COST_ABSENT: u16 = 0xffffu16
+
+priv fn make_len_info(base: [u64], bits: [u64]) -> [u64; 64] {
+    let out = [0u64; 64]
+    for i in 0..base.len() { out[i] = (base[i] << 8u64) | bits[i] }
+    out
+}
+
+priv const LL_INFO: [u64; 64] = make_len_info(LL_BASE, LL_BITS)
+priv const ML_INFO: [u64; 64] = make_len_info(ML_BASE, ML_BITS)
+
+priv fn make_ll_fast() -> [u32; 64] {
+    let out: [u32; 64] = [0u32; 64]
+    for v: u64 in 0..64u64 {
+        let c: u64 = LL_CODE_LUT[v].to_u64()
+        let b: u64 = LL_BITS[c]
+        let ex: u64 = v - LL_BASE[c]
+        out[v] = (c | (b << 8u64) | (ex << 16u64)).to_u32()
+    }
+    out
+}
+
+priv fn make_ml_fast() -> [u32; 131] {
+    let out: [u32; 131] = [0u32; 131]
+    for v: u64 in 3..131u64 {
+        let c: u64 = ML_CODE_LUT[v].to_u64()
+        let b: u64 = ML_BITS[c]
+        let ex: u64 = v - ML_BASE[c]
+        out[v] = (c | (b << 8u64) | (ex << 16u64)).to_u32()
+    }
+    out
+}
+
+priv const LL_FAST: [u32; 64] = make_ll_fast()
+priv const ML_FAST: [u32; 131] = make_ml_fast()
+
+priv fn make_predef_enc(kind: u64) -> FseTable {
+    let t: FseTable = fse_table_new()
+    let _ = fse_table_predef(kind, mut t)
+    t
+}
+
+priv fn make_table_cost(t: FseTable) -> [u16; 64] {
+    let out = [FSE_COST_ABSENT; 64]
+    let log_q12: u64 = t.log << 12u64
+    for s in 0..64u64 {
+        let c: u64 = t.count[s].to_u64()
+        if c > 0u64 { out[s] = (log_q12 - log2_q12(c)).to_u16() }
+    }
+    out
+}
+
+priv const PREDEF_ENC_LL: FseTable = make_predef_enc(0u64)
+priv const PREDEF_ENC_OF: FseTable = make_predef_enc(1u64)
+priv const PREDEF_ENC_ML: FseTable = make_predef_enc(2u64)
+priv const PREDEF_COST_LL: [u16; 64] = make_table_cost(PREDEF_ENC_LL)
+priv const PREDEF_COST_OF: [u16; 64] = make_table_cost(PREDEF_ENC_OF)
+priv const PREDEF_COST_ML: [u16; 64] = make_table_cost(PREDEF_ENC_ML)
+
+/// Chooses the RFC 8878 FSE accuracy log used by [[fse_normalize]] (`5 <= acc <= max_log`),
+/// raising `acc` until `1 << acc >= active` whenever `max_log` allows it.
+@inline
+priv fn fse_pick_acc(total: u64, active: u64, max_log: u64) -> u64 {
+    let la: u64 = log2(total)
+    let acc0: u64 = if la > 2u64 { la - 2u64 } else { 0u64 }
+    let acc: u64 = if acc0 < 5u64 { 5u64 } else if acc0 > max_log { max_log } else { acc0 }
+    while (1u64 << (acc & 63u64)) < active && acc < max_log { acc = acc + 1u64 }
+    acc
+}
+
+/// Cumulative lower bound `sum_{k=1}^{active-1} floor(log2(k + 1))` on the last `active - 1`
+/// nonzero symbol counts emitted by [[fse_write_desc]]. With `k` nonzero symbols left, each
+/// consumes `|count| >= 1`, so `remaining >= k + 1` and the cutoff coder emits at least
+/// `floor(log2(remaining)) >= floor(log2(k + 1))` bits (holds for both `+c` and `-1` counts).
+priv fn make_fse_min_tail_bits() -> [u8; 54] {
+    let out: [u8; 54] = [0u8; 54]
+    let sum: u64 = 0u64
+    for a: u64 in 2..54u64 {
+        sum = sum + log2(a)
+        out[a] = sum.to_u8()
+    }
+    out
+}
+
+priv const FSE_MIN_TAIL_BITS: [u8; 54] = make_fse_min_tail_bits()
+
+/// Proven byte-length lower bound for [[fse_write_desc]] at accuracy log `acc >= 5` with
+/// `active` nonzero symbols (`2 <= active <= 53`): 4-bit accuracy field, at least `acc` bits for
+/// the first nonzero symbol (`remaining = 2^acc + 1`), and `FSE_MIN_TAIL_BITS[active]`. Zero
+/// symbols only add extra bits (`>= floor(log2(remaining)) + 2`) without reducing `remaining`.
+@inline
+priv fn fse_min_desc_bytes(acc: u64, active: u64) -> u64 {
+    let tail: u64 = if active < 54u64 { FSE_MIN_TAIL_BITS[active].to_u64() } else { 208u64 }
+    (4u64 + acc + tail + 7u64) >> 3u64
+}
+
+/// Normalizes a histogram to RFC 8878 FSE counts summing to `1 << acc` (largest-remainder
+/// apportionment, every present symbol at least once). Returns `(accuracy, described_symbols)`,
+/// or `(0, 0)` when fewer than two symbols are present or the table cannot fit `max_log`.
+priv fn fse_normalize(hist: [u64; 64], max_sym: u64, max_log: u64, mut counts: [i64; 64]) -> (u64, u64) {
+    fse_normalize_ex(hist, max_sym, max_log, false, mut counts)
+}
+
+@overflow(wrap)
+priv fn fse_normalize_ex(hist: [u64; 64], max_sym: u64, max_log: u64, allow_low: bool, mut counts: [i64; 64]) -> (u64, u64) {
+    for s: u64 in 0..64u64 { counts[s] = 0i64 }
+    let active: u64 = 0u64
+    let highest: u64 = 0u64
+    let total: u64 = 0u64
+    for s: u64 in 0..(max_sym + 1u64) {
+        let c: u64 = hist[s & 63u64]
+        if c > 0u64 {
+            active = active + 1u64
+            total = total + c
+            highest = s
+        }
+    }
+    if active < 2u64 || total == 0u64 { return (0u64, 0u64) }
+    let acc: u64 = fse_pick_acc(total, active, max_log)
+    let size: u64 = 1u64 << (acc & 63u64)
+    if size < active { return (0u64, 0u64) }
+    let rem: [u64; 64] = [0u64; 64]
+    let sum: u64 = 0u64
+    for s: u64 in 0..(highest + 1u64) {
+        let c: u64 = hist[s & 63u64]
+        if c > 0u64 {
+            let scaled: u64 = c * size
+            let q: u64 = scaled / total
+            rem[s & 63u64] = scaled % total
+            if allow_low && q == 0u64 && (scaled << 1u64) < total {
+                counts[s & 63u64] = -1i64
+                rem[s & 63u64] = 0u64
+                sum = sum + 1u64
+            } else {
+                let v: u64 = if q == 0u64 { 1u64 } else { q }
+                counts[s & 63u64] = v.to_i64()
+                sum = sum + v
+            }
+        }
+    }
+    while sum > size {
+        let victim: u64 = FSE_NONE
+        let most: u64 = 1u64
+        for s: u64 in 0..(highest + 1u64) {
+            let cv: i64 = counts[s & 63u64]
+            if cv > 1i64 && cv.to_u64() > most { most = cv.to_u64(); victim = s }
+        }
+        if victim == FSE_NONE { return (0u64, 0u64) }
+        counts[victim & 63u64] = counts[victim & 63u64] - 1i64
+        sum = sum - 1u64
+    }
+    while sum < size {
+        let found: bool = false
+        let pick: u64 = 0u64
+        let bestr: u64 = 0u64
+        let besth: u64 = 0u64
+        for s: u64 in 0..(highest + 1u64) {
+            if counts[s & 63u64] > 0i64 {
+                let r: u64 = rem[s & 63u64]
+                let h: u64 = hist[s & 63u64]
+                if !found || r > bestr || (r == bestr && h > besth) {
+                    found = true
+                    pick = s
+                    bestr = r
+                    besth = h
+                }
+            }
+        }
+        if !found { return (0u64, 0u64) }
+        counts[pick & 63u64] = counts[pick & 63u64] + 1i64
+        rem[pick & 63u64] = 0u64
+        sum = sum + 1u64
+    }
+    (acc, highest + 1u64)
+}
+
+/// Writes one RFC 8878 FSE table description (accuracy log, then per-symbol counts with the zero
+/// run encoding) in the forward bit order `fse_read_counts_i16` reads.
+@overflow(wrap)
+priv fn fse_write_desc(counts: [i64; 64], count_len: u64, acc: u64, mut dst: Vec<u8>) {
+    let fb: FwdBits = FwdBits { bits: 0u64, used: 0u64 }
+    fwd_put(mut dst, mut fb, acc - 5u64, 4u64)
+    let remaining: u64 = (1u64 << (acc & 63u64)) + 1u64
+    let s: u64 = 0u64
+    while remaining > 1u64 && s < count_len {
+        let count: i64 = counts[s & 63u64]
+        let value: u64 = (count + 1i64).to_u64()
+        let n: u64 = log2(remaining) + 1u64
+        let cutoff: u64 = (1u64 << (n & 63u64)) - 1u64 - remaining
+        if value < cutoff {
+            fwd_put(mut dst, mut fb, value, n - 1u64)
+        } else if value < (1u64 << ((n - 1u64) & 63u64)) {
+            fwd_put(mut dst, mut fb, value, n - 1u64)
+            fwd_put(mut dst, mut fb, 0u64, 1u64)
+        } else {
+            fwd_put(mut dst, mut fb, value - (1u64 << ((n - 1u64) & 63u64)) + cutoff, n - 1u64)
+            fwd_put(mut dst, mut fb, 1u64, 1u64)
+        }
+        if count == -1i64 { remaining = remaining - 1u64 } else { remaining = remaining - count.to_u64() }
+        s = s + 1u64
+        if count == 0i64 {
+            let z: u64 = 0u64
+            while s + z < count_len && counts[(s + z) & 63u64] == 0i64 { z = z + 1u64 }
+            let left: u64 = z
+            while left >= 3u64 { fwd_put(mut dst, mut fb, 3u64, 2u64); left = left - 3u64 }
+            fwd_put(mut dst, mut fb, left, 2u64)
+            s = s + z
+        }
+    }
+    fwd_flush(mut dst, mut fb)
+}
+
+/// RFC 8878 caps Huffman codes at 11 bits; the tree description's implied last weight relies on it.
+priv const HUF_MAX_BITS: u64 = 11u64

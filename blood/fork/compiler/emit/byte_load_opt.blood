@@ -1,0 +1,501 @@
+/// Contiguous 4-byte (`u32`) and 8-byte (`u64`) little-endian byte-load merge (`LoadLe`) and its
+/// witness validator for `blood.emit`'s quick dev-backend optimizer (`quick_opt`).
+///
+/// Matches single-block `BitOr` shift-or trees of 4 (`u32`) or 8 (`u64`) proved byte loads
+/// (either `StrByte` on `str`/`view str`/`[u8]`/`view [u8]`, or K2-style `LoadPlace` with a
+/// proved `Index` on `[u8]`) widened via `IntExtendUnsigned`, shifted by
+/// `lane * 8`, and combined in any parenthesization or lane order. Replaces the root `BitOr`
+/// with `LoadLe { bounds: .Proved }` (preceded by a fresh `LoadPlace` of the slice slot when
+/// merging indexed `LoadPlace` lanes) and elides single-use pure DAG nodes while leaving `Add`,
+/// `Const`, and index `LoadPlace` instructions intact so no checked-add trap can be dropped.
+namespace blood.emit;
+
+priv const BL_FALLBACK_MAX_PLANS: u64 = 32u64
+
+/// Fast zero-allocation pre-filter for [[qo_unit_has_candidate]]: returns `true` only when some
+/// block has at least 14 instructions containing at least 3 `u32`/`u64` `BitOr` ops and 4 proved
+/// byte loads (`StrByte` or trailing-`Index` `LoadPlace`).
+priv fn qo_has_byte_load_candidate(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
+    for blk in f.blocks {
+        if blk.insts.len() < 14u64 { continue }
+        let ors: u64 = 0u64
+        let loads: u64 = 0u64
+        for inst in blk.insts {
+            match inst.op {
+                .Binary { op: .BitOr, operand_ty, .. } if bl_is_word_scalar(types, operand_ty) => {
+                    ors += 1u64
+                }
+                .StrByte { bounds: .Proved, .. } => { loads += 1u64 }
+                .LoadPlace { place, .. } => {
+                    if place.projections.len() == 1u64 && place.projections[0] is .Index { bounds: .Proved, .. } {
+                        loads += 1u64
+                    }
+                }
+                _ => ()
+            }
+            if ors >= 3u64 && loads >= 4u64 { return true }
+        }
+    }
+    false
+}
+
+/// Precondition: `plans` is sorted by non-decreasing `block` (guaranteed by
+/// [[quick_opt_byte_load_merge_vm]] and [[bl_validate_plans]], which collect matches in ascending
+/// block order and preserve order in single-plan and `kept_plans` retries).
+priv fn bl_apply_plans(
+    before: compiler.BirFunction,
+    mut f: compiler.BirFunction,
+    plans: Vec<BlMatch>,
+) -> Option<Vec<RewriteWitness>> {
+    let nb = before.blocks.len()
+    let new_own = match std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let np = plans.len()
+    let witnesses: Vec<RewriteWitness> = Vec.with_capacity(np)
+    let pi: u64 = 0u64
+    for bi in 0..nb {
+        if pi >= np || plans[pi].block.to_u64() != bi { continue }
+        let old_insts = std.mem.replace<Vec<compiler.BirInst>>(mut f.blocks[bi].insts, [])
+        let old_ios = std.mem.replace<Vec<compiler.InstOwnership>>(mut new_own.blocks[bi].insts, [])
+        let ni = old_insts.len()
+        let elided: Vec<bool> = Vec.filled(ni, false)
+        let root_to_p: Vec<u32> = Vec.filled(ni, std.u32.MAX)
+        while pi < np && plans[pi].block.to_u64() == bi {
+            root_to_p[plans[pi].root_ii] = pi.to_u32()
+            for ei in plans[pi].elided { elided[ei] = true }
+            pi += 1u64
+        }
+        let out_insts: Vec<compiler.BirInst> = Vec.with_capacity(ni)
+        let out_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ni)
+        for ii in 0..ni {
+            if elided[ii] { continue }
+            let pi32 = root_to_p[ii]
+            if pi32 == std.u32.MAX {
+                out_insts.push(old_insts[ii].clone())
+                out_ios.push(old_ios[ii].clone())
+                continue
+            }
+            let p = plans[pi32.to_u64()]
+            let orig = old_insts[ii]
+            let emit_src = p.src_reg
+            if p.needs_src_load {
+                emit_src = f.reg_types.len().to_u32()
+                f.reg_types.push(before.slots[p.src_slot.to_u64()].ty)
+                new_own.regs.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+                let pl = compiler.BirPlace { root: p.src_slot, projections: [] }
+                let own_op: Option<compiler.OwnershipOp> = if p.copy_own {
+                    .Some(.Copy { dst: emit_src, access: .Root { at: pl.clone() } })
+                } else { .None }
+                out_insts.push(compiler.BirInst {
+                    ownership: own_op,
+                    origin: orig.origin,
+                    op: .LoadPlace { dst: emit_src, place: pl },
+                    body_start: orig.body_start,
+                    body_len: orig.body_len,
+                })
+                out_ios.push(compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+            }
+            out_insts.push(compiler.BirInst {
+                ownership: .None,
+                origin: orig.origin,
+                op: .LoadLe { dst: p.root_dst, is_u64: p.is_u64, src: emit_src, index: p.index_reg, bounds: .Proved },
+                body_start: orig.body_start,
+                body_len: orig.body_len,
+            })
+            out_ios.push(compiler.InstOwnership {
+                dead_uses: p.root_dead.clone(),
+                single_use_dead: p.root_sud.clone(),
+                unused_def: .None,
+                changes: [],
+            })
+            witnesses.push(.ByteLoadMerge(ByteLoadMergeWitness {
+                block: p.block,
+                root_inst: p.root_ii.to_u32(),
+                is_u64: p.is_u64,
+                src_reg: emit_src,
+                index_reg: p.index_reg,
+            }))
+        }
+        f.blocks[bi].insts = out_insts
+        new_own.blocks[bi].insts = out_ios
+    }
+    f.counted = .Some(new_own)
+    .Some(witnesses)
+}
+
+/// Collect all byte-load merge plans for `f`, returning an empty list on any early exit.
+priv fn bl_collect_plans(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<BlMatch> {
+    let .Some(bo) = f.counted else { return [] }
+    if !compiler.counted_bounds_ok(bo, f) || !qo_has_byte_load_candidate(f, m.types) {
+        return []
+    }
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(f, mut loc)
+    let nr = f.reg_types.len()
+    let deaths = bl_new_block_deaths(nr)
+    let own_mentions = bl_count_own_mentions(bo, nr)
+    let sc = CbrPackScratch {}
+    let plans: Vec<BlMatch> = []
+    let nb = f.blocks.len()
+    for bi in 0..nb {
+        let ni = f.blocks[bi].insts.len()
+        if ni < 14u64 { continue }
+        let deaths_loaded = false
+        let claimed_root: Vec<bool> = Vec.filled(ni, false)
+        let claimed_elide: Vec<bool> = Vec.filled(ni, false)
+        let claimed_keep: Vec<bool> = Vec.filled(ni, false)
+        for back in 0..ni {
+            let ii = ni - 1u64 - back
+            if claimed_root[ii] || claimed_elide[ii] || claimed_keep[ii] { continue }
+            if !(f.blocks[bi].insts[ii].op is .Binary { op: .BitOr, .. }) { continue }
+            if !deaths_loaded {
+                bl_load_block_deaths(mut deaths, bo.blocks[bi])
+                deaths_loaded = true
+            }
+            let .Some(pm) = bl_match_root(m.types, f, bo, stats, deaths, own_mentions, bi, ii, mut sc) else { continue }
+            let ok = for ei in pm.elided {
+                if claimed_root[ei] || claimed_elide[ei] || claimed_keep[ei] { break false }
+            } else { true }
+            if !ok { continue }
+            for ki in pm.kept {
+                if claimed_elide[ki] { ok = false; break }
+            }
+            if !ok { continue }
+            claimed_root[ii] = true
+            for ei in pm.elided { claimed_elide[ei] = true }
+            for ki in pm.kept { claimed_keep[ki] = true }
+            plans.push(pm)
+        }
+    }
+    plans
+}
+
+/// Validate applied byte-load merge `plans` against `before`, filtering individually unprovable
+/// witnesses when a block has multiple merges and the combined prover check rejects one.
+priv fn bl_validate_plans(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    move before: compiler.BirFunction,
+    mut f: compiler.BirFunction,
+    plans: Vec<BlMatch>,
+    move witnesses: Vec<RewriteWitness>,
+) -> QuickOptResult {
+    let res = check_bir_rewrite_vm(m, mut vm, before, f, witnesses)
+    if res is .None {
+        return QuickOptResult { changed: true, witnesses }
+    }
+    if res == .Some(.VerifierFailed) && plans.len() > 1u64 && plans.len() <= BL_FALLBACK_MAX_PLANS {
+        let kept_plans: Vec<BlMatch> = []
+        for pi in 0..plans.len() {
+            let cand = before.clone()
+            let single: Vec<BlMatch> = [plans[pi].clone()]
+            if bl_apply_plans(before, mut cand, single) is .Some(sw)
+                && check_bir_rewrite_vm(m, mut vm, before, cand, sw) is .None
+            {
+                kept_plans.push(plans[pi].clone())
+            }
+        }
+        if kept_plans.len() > 0u64 && kept_plans.len() < plans.len() {
+            f = before.clone()
+            if bl_apply_plans(before, mut f, kept_plans) is .Some(kw)
+                && check_bir_rewrite_vm(m, mut vm, before, f, kw) is .None
+            {
+                return QuickOptResult { changed: true, witnesses: kw }
+            }
+        }
+    }
+    f = before
+    QuickOptResult { changed: false, witnesses: [] }
+}
+
+/// Merge contiguous 4-byte (`u32`) and 8-byte (`u64`) little-endian byte-load `BitOr` trees into
+/// `LoadLe { bounds: .Proved }`. Validates rewrites through [[check_bir_rewrite_vm]] and retains
+/// only validated rewrites (on `.VerifierFailed` with `2..=BL_FALLBACK_MAX_PLANS` plans,
+/// [[bl_validate_plans]] retries plans individually and keeps the re-validated subset), restoring
+/// the original function if validation ultimately fails.
+priv fn quick_opt_byte_load_merge_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    mut f: compiler.BirFunction,
+) -> QuickOptResult {
+    let plans = bl_collect_plans(m, f)
+    if plans.len() == 0u64 { return QuickOptResult { changed: false, witnesses: [] } }
+    let before = f.clone()
+    let .Some(witnesses) = bl_apply_plans(before, mut f, plans) else {
+        f = before
+        return QuickOptResult { changed: false, witnesses: [] }
+    }
+    bl_validate_plans(m, mut vm, move before, mut f, plans, move witnesses)
+}
+
+@derive(Copy)
+priv struct CbrBlPair {
+    priv before: view compiler.BirFunction
+    priv after: view compiler.BirFunction
+    priv bo: view compiler.FnOwnership
+    priv ao: view compiler.FnOwnership
+}
+
+priv fn cbr_bl_check_slots_and_entries(pair: CbrBlPair, nt: u64, mut sc: CbrPackScratch) -> Option<RewriteRefusal> {
+    let ns = pair.before.slots.len()
+    for s in 0..ns {
+        if pair.before.slots[s].id.to_u64() != s || pair.before.slots[s].ty.to_u64() >= nt { return .Some(.SlotMismatch) }
+        if !cbr_pack_eq(pair.before.slots[s], pair.after.slots[s], mut sc) { return .Some(.SlotMismatch) }
+        if !cbr_rc_eq(pair.bo.slots[s], pair.ao.slots[s]) { return .Some(.OwnershipMismatch) }
+    }
+    for bi in 0..pair.before.blocks.len() {
+        if pair.before.blocks[bi].id.to_u64() != bi { return .Some(.TerminatorMismatch) }
+        let bblk = pair.bo.blocks[bi]
+        let ablk = pair.ao.blocks[bi]
+        if !cbr_u32_vec_eq(bblk.dead_on_entry, ablk.dead_on_entry) { return .Some(.OwnershipMismatch) }
+        for s in 0..ns {
+            if !cbr_slot_state_eq(bblk.entry[s], ablk.entry[s]) { return .Some(.OwnershipMismatch) }
+        }
+    }
+    .None
+}
+
+priv fn cbr_bl_match_witnesses(
+    m: compiler.BirModule,
+    pair: CbrBlPair,
+    witnesses: Vec<RewriteWitness>,
+    mut sc: CbrPackScratch,
+) -> Result<(Vec<BlMatch>, Vec<u32>), RewriteRefusal> {
+    let nb = pair.before.blocks.len()
+    let old_nr = pair.before.reg_types.len()
+    let new_nr = pair.after.reg_types.len()
+    let new_claimed: Vec<bool> = Vec.filled(new_nr - old_nr, false)
+    let claimed_new: u64 = 0u64
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(pair.before, mut loc)
+    let deaths = bl_new_block_deaths(old_nr)
+    let own_mentions = bl_count_own_mentions(pair.bo, old_nr)
+    let nw = witnesses.len()
+    if nw > std.u32.MAX.to_u64() { return .Err(.InvalidWitness) }
+    let head: Vec<u32> = Vec.filled(nb, std.u32.MAX)
+    let next: Vec<u32> = Vec.filled(nw, std.u32.MAX)
+    for wi in 0..nw {
+        let .ByteLoadMerge(w) = witnesses[wi] else { return .Err(.InvalidWitness) }
+        let bi = w.block.to_u64()
+        let ri = w.root_inst.to_u64()
+        if bi >= nb || ri >= pair.before.blocks[bi].insts.len() { return .Err(.InvalidWitness) }
+        next[wi] = head[bi]
+        head[bi] = wi.to_u32()
+    }
+    let matches: Vec<BlMatch> = Vec.with_capacity(nw)
+    let match_w: Vec<u32> = Vec.with_capacity(nw)
+    for bi in 0..nb {
+        if head[bi] == std.u32.MAX { continue }
+        bl_load_block_deaths(mut deaths, pair.bo.blocks[bi])
+        let cur = head[bi]
+        while cur != std.u32.MAX {
+            let wi = cur.to_u64()
+            cur = next[wi]
+            let .ByteLoadMerge(w) = witnesses[wi] else { return .Err(.InvalidWitness) }
+            let ri = w.root_inst.to_u64()
+            let .Some(pm) = bl_match_root(m.types, pair.before, pair.bo, stats, deaths, own_mentions, bi, ri, mut sc) else {
+                return .Err(.InvalidWitness)
+            }
+            if w.is_u64 != pm.is_u64 || w.index_reg != pm.index_reg { return .Err(.InvalidWitness) }
+            if pm.needs_src_load {
+                let sr = w.src_reg.to_u64()
+                if sr < old_nr || sr >= new_nr || new_claimed[sr - old_nr] { return .Err(.InvalidWitness) }
+                new_claimed[sr - old_nr] = true
+                claimed_new += 1u64
+                if pair.after.reg_types[sr] != pair.before.slots[pm.src_slot.to_u64()].ty { return .Err(.SlotMismatch) }
+                if pair.ao.regs[sr].borrowed || pair.ao.regs[sr].needs_zero { return .Err(.OwnershipMismatch) }
+            } else if w.src_reg != pm.src_reg {
+                return .Err(.InvalidWitness)
+            }
+            matches.push(pm)
+            match_w.push(wi.to_u32())
+        }
+    }
+    if claimed_new != new_nr - old_nr { return .Err(.InvalidWitness) }
+    .Ok((matches, match_w))
+}
+
+priv fn cbr_bl_build_block_map(matches: Vec<BlMatch>, lo: u64, hi: u64, b_len: u64) -> Option<(Vec<u32>, Vec<bool>)> {
+    let root_to_w: Vec<u32> = Vec.filled(b_len, std.u32.MAX)
+    let elided: Vec<bool> = Vec.filled(b_len, false)
+    let used_keep: Vec<bool> = Vec.filled(b_len, false)
+    for wi in lo..hi {
+        let ri = matches[wi].root_ii
+        if root_to_w[ri] != std.u32.MAX || elided[ri] || used_keep[ri] { return .None }
+        for ei in matches[wi].elided {
+            if root_to_w[ei] != std.u32.MAX || elided[ei] || used_keep[ei] { return .None }
+        }
+        for ki in matches[wi].kept {
+            if elided[ki] { return .None }
+        }
+        root_to_w[ri] = wi.to_u32()
+        for ei in matches[wi].elided { elided[ei] = true }
+        for ki in matches[wi].kept { used_keep[ki] = true }
+    }
+    .Some((root_to_w, elided))
+}
+
+priv fn cbr_bl_check_root_emit(
+    b_root: compiler.BirInst,
+    pm: BlMatch,
+    w: ByteLoadMergeWitness,
+    a_insts: Vec<compiler.BirInst>,
+    ao_io: Vec<compiler.InstOwnership>,
+    mut ai: u64,
+) -> Option<RewriteRefusal> {
+    let a_len = a_insts.len()
+    if pm.needs_src_load {
+        if ai + 2u64 > a_len { return .Some(.SideEffectMismatch) }
+        let li_inst = a_insts[ai]
+        let .LoadPlace { dst, place } = li_inst.op else { return .Some(.SideEffectMismatch) }
+        let own_ok = if pm.copy_own {
+            match li_inst.ownership {
+                .Some(.Copy { dst: d, access: .Root { at } }) =>
+                    d == w.src_reg && at.root == pm.src_slot && at.projections.len() == 0u64
+                _ => false
+            }
+        } else {
+            li_inst.ownership is .None
+        }
+        if !own_ok
+            || !cbr_inst_meta_eq(b_root, li_inst)
+            || dst != w.src_reg
+            || place.root != pm.src_slot
+            || place.projections.len() != 0u64
+        {
+            return .Some(.SideEffectMismatch)
+        }
+        if !cbr_io_empty(ao_io[ai]) { return .Some(.OwnershipMismatch) }
+        ai += 1u64
+    } else if ai >= a_len {
+        return .Some(.SideEffectMismatch)
+    }
+    let a_root = a_insts[ai]
+    let .LoadLe { dst, is_u64, src, index, bounds: .Proved } = a_root.op else {
+        return .Some(.SideEffectMismatch)
+    }
+    if !(a_root.ownership is .None)
+        || !cbr_inst_meta_eq(b_root, a_root)
+        || dst != pm.root_dst
+        || is_u64 != pm.is_u64
+        || src != w.src_reg
+        || index != pm.index_reg
+    {
+        return .Some(.SideEffectMismatch)
+    }
+    let rio = ao_io[ai]
+    if !cbr_u32_vec_eq(rio.dead_uses, pm.root_dead)
+        || !cbr_u32_vec_eq(rio.single_use_dead, pm.root_sud)
+        || !(rio.unused_def is .None)
+        || rio.changes.len() != 0u64
+    {
+        return .Some(.OwnershipMismatch)
+    }
+    ai += 1u64
+    .None
+}
+
+priv fn cbr_bl_check_rewritten_block(
+    pair: CbrBlPair,
+    bi: u64,
+    witnesses: Vec<RewriteWitness>,
+    matches: Vec<BlMatch>,
+    match_w: Vec<u32>,
+    lo: u64,
+    hi: u64,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let b_insts = pair.before.blocks[bi].insts
+    let a_insts = pair.after.blocks[bi].insts
+    let bo_io = pair.bo.blocks[bi].insts
+    let ao_io = pair.ao.blocks[bi].insts
+    let b_len = b_insts.len()
+    let a_len = a_insts.len()
+    let .Some((root_to_w, elided)) = cbr_bl_build_block_map(matches, lo, hi, b_len) else {
+        return .Some(.InvalidWitness)
+    }
+    let ai: u64 = 0u64
+    for ii in 0..b_len {
+        if elided[ii] { continue }
+        let wi32 = root_to_w[ii]
+        if wi32 == std.u32.MAX {
+            if ai >= a_len || !cbr_pack_eq(b_insts[ii], a_insts[ai], mut sc) { return .Some(.SideEffectMismatch) }
+            if !cbr_pack_eq(bo_io[ii], ao_io[ai], mut sc) { return .Some(.OwnershipMismatch) }
+            ai += 1u64
+            continue
+        }
+        let mi = wi32.to_u64()
+        let .ByteLoadMerge(w) = witnesses[match_w[mi].to_u64()] else { return .Some(.InvalidWitness) }
+        if cbr_bl_check_root_emit(b_insts[ii], matches[mi], w, a_insts, ao_io, mut ai) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+    if ai != a_len { return .Some(.SideEffectMismatch) }
+    .None
+}
+
+priv fn cbr_bl_check_body(
+    m: compiler.BirModule,
+    pair: CbrBlPair,
+    witnesses: Vec<RewriteWitness>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    if cbr_bl_check_slots_and_entries(pair, m.types.len(), mut sc) is .Some(refusal) {
+        return .Some(refusal)
+    }
+    let (matches, match_w) = match cbr_bl_match_witnesses(m, pair, witnesses, mut sc) {
+        .Ok(v) => v
+        .Err(refusal) => return .Some(refusal)
+    }
+    let nm = matches.len()
+    let wi: u64 = 0u64
+    for bi in 0..pair.before.blocks.len() {
+        if wi >= nm || matches[wi].block.to_u64() != bi {
+            let b_insts = pair.before.blocks[bi].insts
+            let a_insts = pair.after.blocks[bi].insts
+            let bo_io = pair.bo.blocks[bi].insts
+            let ao_io = pair.ao.blocks[bi].insts
+            if b_insts.len() != a_insts.len() { return .Some(.SideEffectMismatch) }
+            for ii in 0..b_insts.len() {
+                if !cbr_pack_eq(b_insts[ii], a_insts[ii], mut sc) { return .Some(.SideEffectMismatch) }
+                if !cbr_pack_eq(bo_io[ii], ao_io[ii], mut sc) { return .Some(.OwnershipMismatch) }
+            }
+            continue
+        }
+        let lo = wi
+        while wi < nm && matches[wi].block.to_u64() == bi {
+            wi += 1u64
+        }
+        if cbr_bl_check_rewritten_block(pair, bi, witnesses, matches, match_w, lo, wi, mut sc) is .Some(refusal) {
+            return .Some(refusal)
+        }
+    }
+    .None
+}
+
+/// Independently validate a `ByteLoadMerge`-only rewrite pair `(before, after)` against
+/// `witnesses`, followed by full [[blood.prove.VerifiedModule.check_unit]].
+priv fn cbr_check_byte_load_merge_vm(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+    mut sc: CbrPackScratch,
+) -> Option<RewriteRefusal> {
+    let .Some(bo) = before.counted else { return .Some(.VerifierFailed) }
+    let .Some(ao) = after.counted else { return .Some(.OwnershipMismatch) }
+    if cbr_check_all_terms_eq(before, after, mut sc) is .Some(refusal) { return .Some(refusal) }
+    if after.slots.len() != before.slots.len() { return .Some(.SlotMismatch) }
+    let pair = CbrBlPair { before, after, bo, ao }
+    if cbr_bl_check_body(m, pair, witnesses, mut sc) is .Some(refusal) { return .Some(refusal) }
+
+    try {
+        vm.check_unit(after)?
+    } catch {
+        blood.prove.BirFault { .. } => return .Some(.VerifierFailed)
+    }
+    .None
+}

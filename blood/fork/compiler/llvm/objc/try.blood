@@ -1,0 +1,208 @@
+/// The Objective-C `@try / @catch` guards `pkg/objc` binds (`blood_objc_try` and its three selector
+/// helpers), plus the per-frame `@__blood_export_personality` forwarding routine for embedded Darwin
+/// `@export` / `@c_fn` wrappers, written straight into a Darwin unit instead of compiled from an
+/// Objective-C source file.
+namespace compiler;
+
+/// The symbols this file defines. Each is Darwin-only, and a signature binding any of them makes its
+/// program link an Objective-C unwinder (`apple_objc`).
+pub fn is_objc_try_symbol(symbol: str) -> bool {
+    symbol == "blood_objc_try" || symbol == "blood_objc_try_msg0_ptr" || symbol == "blood_objc_try_msg1_bool" || symbol == "blood_objc_try_release" || symbol == "blood_objc_try_pool_pop"
+}
+
+/// Whether `mode` maintains live `@__blood_export_frame` / `TLS_HELD_MUTEX` records that must be
+/// unwound when a foreign exception crosses an `@export` or `@c_fn` wrapper.
+pub fn objc_try_embeds(mode: RtMode) -> bool {
+    mode is RtMode.Library || mode is RtMode.HostExport || mode is RtMode.Shared
+}
+
+/// Whether `mode` shares an enclosing host `jmp_buf` across calls (no per-entry `--cdylib` firewall),
+/// so a trap inside `blood_objc_try`'s `objc_retain` could `_longjmp` past `objc_end_catch()`.
+priv fn objc_try_shares_jmp(mode: RtMode) -> bool {
+    mode is RtMode.HostExport || mode is RtMode.Shared
+}
+
+/// Forwarding personality attached to embedded Darwin `@export` / `@c_fn` wrappers when
+/// `apple_objc` is enabled ([[emit_export_wrapper_plan_at]]). Each wrapper has a single `invoke`
+/// covering its Blood body with a `cleanup` landing pad that resumes unwinding. When libunwind
+/// enters phase 2 (`_UA_CLEANUP_PHASE = 2`) and `@__objc_personality_v0` matches that cleanup
+/// (`_URC_INSTALL_CONTEXT = 7`), this runs `@__blood_export_unwind_frame` while all callee stack
+/// frames below the wrapper are still live — before libunwind rewinds `sp` and before any enclosing
+/// C++ destructor or `@finally` block can clobber `MutexUnwindNode`, scope or callback-context
+/// records. Because cleanup runs per wrapper rather than only on `blood_objc_try`, it also covers
+/// reentrant calls inside `objc_retain` / `objc_release` and throws caught by a host `@try`.
+priv fn export_unwind_personality(link: str) -> str {
+    "define ${link}i32 @__blood_export_personality(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %uctx) noinline nounwind #0 {\nentry:\n  %res = call i32 (i32, i32, i64, ptr, ptr) @__objc_personality_v0(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %uctx)\n  %cleanup_bit = and i32 %act, 2\n  %is_cleanup = icmp ne i32 %cleanup_bit, 0\n  %install = icmp eq i32 %res, 7\n  %should = and i1 %is_cleanup, %install\n  br i1 %should, label %unwind, label %done\nunwind:\n  call void @__blood_export_unwind_frame()\n  br label %done\ndone:\n  ret i32 %res\n}\n\n"
+}
+
+/// Libobjc-free cleanup-only personality emitted for a Darwin `RtMode.HostExport` host built with
+/// `apple_objc == false`. Every full-frame wrapper in that host has only a single cleanup `invoke`
+/// covering its Blood body, so phase-1 search returns `_URC_CONTINUE_UNWIND` (8), and phase-2
+/// cleanup (`_UA_CLEANUP_PHASE = 2`) invokes `@__blood_export_unwind_frame` before `sp` rewinds and
+/// returns `_URC_CONTINUE_UNWIND` (8) without introducing any link-time `libobjc` dependency.
+/// Objective-C block helpers are refused on Darwin whenever `!apple_objc` so no frame
+/// sharing this personality carries `cb_eh_cleanup` work beyond frame teardown.
+priv fn export_unwind_personality_plain(link: str) -> str {
+    "define ${link}i32 @__blood_export_personality(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %uctx) noinline nounwind #0 {\nentry:\n  %bad_ver = icmp ne i32 %ver, 1\n  br i1 %bad_ver, label %bad, label %check\nbad:\n  ret i32 3\ncheck:\n  %cleanup_bit = and i32 %act, 2\n  %is_cleanup = icmp ne i32 %cleanup_bit, 0\n  br i1 %is_cleanup, label %unwind, label %done\nunwind:\n  call void @__blood_export_unwind_frame()\n  br label %done\ndone:\n  ret i32 8\n}\n\n"
+}
+
+/// `int32_t blood_objc_try(void (*body)(void *), void *ctx, const void **out_exc)`: clears
+/// `*out_exc`, returns `1` for a null `body`, `0` when `body(ctx)` returns, and `1` when it throws.
+/// A thrown Objective-C object (`@catch (id)`) is retained into `*out_exc` (left `nil` if that
+/// retain throws); a foreign (C++) exception is caught and ended without reaching `objc_retain`.
+/// `body` is a user `@c_fn` (`objc.try_c_fn`) whose Blood frames the unwinder walks through their
+/// `uwtable` rows ([[UnitUnwind]]); under an embedding runtime each unwound `@export` / `@c_fn`
+/// wrapper unwinds its own export frame, held mutexes, task scopes, callback contexts and arena via
+/// `@__blood_export_personality` before libunwind leaves it. Under `RtMode.HostExport` /
+/// `RtMode.Shared` (where no per-entry firewall exists), `keep_obj` also arms a local `_setjmp`
+/// around `objc_retain` so a custom `-retain` that reenters Blood and traps balances
+/// `objc_end_catch()` before forwarding the `_longjmp` to the host boundary. The guard itself never
+/// unwinds and is never inlined.
+priv fn objc_try_thunk(link: str, mode: RtMode, target: LlvmTarget) -> str {
+    let shared_jmp = objc_try_shares_jmp(mode)
+    let jmp_call = rt_tls_addr_call(mode, target, "@__blood_export_jmp")
+    let allocas: str = if shared_jmp {
+        let sj = target_setjmp_abi(target)
+        "  %kjb = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %kjp_save = alloca ptr, align 8\n  %kit_save = alloca i8, align 1\n"
+    } else { "" }
+    // Under `HostExport` / `Shared`, save the enclosing jump buffer and `@__blood_in_trap` on
+    // landing-pad entry and hold `in_trap = 1, jmp = null` across every `objc_begin_catch` and
+    // `objc_end_catch` (ordinary final catch, `keep_fail` secondary catch, and `keep_trap`) so a
+    // reentrant trap inside `-release` exits 101 directly instead of `_longjmp`ing out of libobjc
+    // exception destruction. During `objc_retain` itself (`keep_obj`), restore the saved `in_trap`
+    // and arm `%kjb` so a trap inside `-retain` balances `objc_end_catch` before `_longjmp`ing to
+    // the host; restore `%kjp_save` and `%kit_save` strictly after the final `objc_end_catch()`.
+    let lp_guard: str = if shared_jmp {
+        "  %ljpa = $jmp_call\n  %ljp_old = load ptr, ptr %ljpa, align 8\n  store volatile ptr %ljp_old, ptr %kjp_save, align 8\n  %lit_old = call i8 @__blood_export_in_trap_swap(i8 1)\n  store volatile i8 %lit_old, ptr %kit_save, align 1\n  store ptr null, ptr %ljpa, align 8\n"
+    } else { "" }
+    let end_pre: str = if shared_jmp { "  call void @__blood_export_trap_reenter()\n" } else { "" }
+    let end_post: str = if shared_jmp {
+        "  %ejp = load volatile ptr, ptr %kjp_save, align 8\n  %ejpa = $jmp_call\n  store ptr %ejp, ptr %ejpa, align 8\n  %eit = load volatile i8, ptr %kit_save, align 1\n  %eit_ign = call i8 @__blood_export_in_trap_swap(i8 %eit)\n"
+    } else { "" }
+    let uw_sv = embed_unwind_save_ir(mode, target, "run")
+    let uw_rl = embed_unwind_restore_ir(mode, target, "l")
+    let uw_re = embed_unwind_restore_ir(mode, target, "e")
+    let keep_ir: str = if shared_jmp {
+        "keep_obj:\n  %kit_r = load volatile i8, ptr %kit_save, align 1\n  %kit_ign = call i8 @__blood_export_in_trap_swap(i8 %kit_r)\n  %kjp_old = load volatile ptr, ptr %kjp_save, align 8\n  %khas_jp = icmp ne ptr %kjp_old, null\n  br i1 %khas_jp, label %keep_arm, label %keep_call\nkeep_arm:\n  %ksj = call i32 @_setjmp(ptr %kjb) returns_twice\n  %ktrap = icmp ne i32 %ksj, 0\n  br i1 %ktrap, label %keep_trap, label %keep_pub\nkeep_pub:\n  %kjpa = $jmp_call\n  store ptr %kjb, ptr %kjpa, align 8\n  br label %keep_call\nkeep_trap:\n  %kjp_b = load volatile ptr, ptr %kjp_save, align 8\n  call void @__blood_export_trap_reenter()\n  call void @objc_end_catch()\n  call void @__blood_export_unwind(ptr %kjp_b)\n  call void @_longjmp(ptr %kjp_b, i32 1)\n  unreachable\nkeep_call:\n  %kept = invoke ptr @objc_retain(ptr %obj)\n          to label %keep_ok unwind label %keep_fail\nkeep_ok:\n  store ptr %kept, ptr %out, align 8\n  br label %end\nkeep_fail:\n  %klp = landingpad { ptr, i32 }\n          catch ptr null\n  call void @__blood_export_trap_reenter()\n  %kexn = extractvalue { ptr, i32 } %klp, 0\n  %kcaught = call ptr @objc_begin_catch(ptr %kexn)\n  call void @objc_end_catch()\n  br label %end\n"
+    } else {
+        "keep_obj:\n  %kept = invoke ptr @objc_retain(ptr %obj)\n          to label %keep_ok unwind label %keep_fail\nkeep_ok:\n  store ptr %kept, ptr %out, align 8\n  br label %end\nkeep_fail:\n  %klp = landingpad { ptr, i32 }\n          catch ptr null\n  %kexn = extractvalue { ptr, i32 } %klp, 0\n  %kcaught = call ptr @objc_begin_catch(ptr %kexn)\n  call void @objc_end_catch()\n  br label %end\n"
+    }
+    "define ${link}i32 @blood_objc_try(ptr %body, ptr %ctx, ptr %out) noinline nounwind #0 personality ptr @__objc_personality_v0 {\nentry:\n  %uw_save = alloca i64, align 8\n${allocas}  %has_out = icmp ne ptr %out, null\n  br i1 %has_out, label %clear, label %check\nclear:\n  store ptr null, ptr %out, align 8\n  br label %check\ncheck:\n  %no_body = icmp eq ptr %body, null\n  br i1 %no_body, label %done, label %uw_sv\nuw_sv:\n${uw_sv}run:\n  invoke void %body(ptr %ctx)\n          to label %done unwind label %lp\nlp:\n  %lpad = landingpad { ptr, i32 }\n          catch ptr @OBJC_EHTYPE_id\n          catch ptr null\n  %exn = extractvalue { ptr, i32 } %lpad, 0\n  %sel = extractvalue { ptr, i32 } %lpad, 1\n  %id_sel = call i32 @llvm.eh.typeid.for.p0(ptr @OBJC_EHTYPE_id)\n  %is_objc = icmp eq i32 %sel, %id_sel\n${lp_guard}${uw_rl}  %obj = call ptr @objc_begin_catch(ptr %exn)\n  br i1 %is_objc, label %objc, label %end\nobjc:\n  %has_obj = icmp ne ptr %obj, null\n  %keep = and i1 %has_out, %has_obj\n  br i1 %keep, label %keep_obj, label %end\n${keep_ir}end:\n${end_pre}  call void @objc_end_catch()\n${end_post}${uw_re}  br label %done\ndone:\n  %rc = phi i32 [ 1, %check ], [ 0, %run ], [ 1, %end ]\n  ret i32 %rc\n}\n\n"
+}
+
+/// The catch-everything landing pad each selector helper ends in: whatever was thrown is begun and
+/// ended in place, never retained, and the helper returns its empty answer. When `shared_jmp` is
+/// set, `in_trap = 1` is held (with `@__blood_export_jmp` already cleared in `run:`) across
+/// `objc_begin_catch`/`objc_end_catch` and both are restored only after `objc_end_catch` returns.
+priv fn objc_try_swallow(shared_jmp: bool, mode: RtMode, target: LlvmTarget) -> str {
+    let uw_rl = embed_unwind_restore_ir(mode, target, "l")
+    let jmp_call = rt_tls_addr_call(mode, target, "@__blood_export_jmp")
+    if shared_jmp {
+        "lp:\n  %lpad = landingpad { ptr, i32 }\n          catch ptr null\n  %exn = extractvalue { ptr, i32 } %lpad, 0\n  %sit = call i8 @__blood_export_in_trap_swap(i8 1)\n${uw_rl}  %caught = call ptr @objc_begin_catch(ptr %exn)\n  call void @objc_end_catch()\n  %hjpa_lp = $jmp_call\n  store ptr %hjp, ptr %hjpa_lp, align 8\n  %sit_ign = call i8 @__blood_export_in_trap_swap(i8 %sit)\n  br label %done\n"
+    } else {
+        "lp:\n  %lpad = landingpad { ptr, i32 }\n          catch ptr null\n  %exn = extractvalue { ptr, i32 } %lpad, 0\n${uw_rl}  %caught = call ptr @objc_begin_catch(ptr %exn)\n  call void @objc_end_catch()\n  br label %done\n"
+    }
+}
+
+/// `id blood_objc_try_msg0_ptr(id obj, SEL sel)`: `[obj sel]` for a selector taking nothing and
+/// returning an object, or `nil` for a `nil` receiver or selector or when the send throws.
+/// `int32_t blood_objc_try_msg1_bool(id obj, SEL sel, void *arg)`: `[obj sel:arg] ? 1 : 0` for a
+/// `BOOL` selector, `0` when it cannot be sent or throws. Only the low 8 bits of a `BOOL` return are
+/// defined on both arm64 and x86_64, so the send reads an `i8` and widens it to a clean `0` or `1`.
+/// `void blood_objc_try_release(id obj)`: `objc_release(obj)`, swallowing a throwing `-dealloc`.
+/// `void blood_objc_try_pool_pop(void *tok)`: calls `objc_autoreleasePoolPop(tok)` once inside
+/// `@catch (...)` so a throwing `-release` cannot unwind across `nounwind` callers or phase-2
+/// cleanup. Intentionally does not retry after a throw: Apple `objc4` `popPage` removes
+/// `POOL_BOUNDARY` before its final TLS drain, so retrying `objc_autoreleasePoolPop(tok)` after an
+/// exception in that final drain aborts with fatal `badPop` (`objc_autoreleasePoolInvalid`), and
+/// libobjc provides no public predicate for whether `tok` is still on the pool stack. Matching
+/// Apple's `@autoreleasepool` contract (and the former `objc_try.m`), any remaining objects from
+/// an earlier interrupted drain stay on the thread's pool stack until an enclosing pool pops.
+/// Each sends from inside its own landing pad: no Blood frame sits between the send and the catch.
+/// When `shared_jmp` is set (`HostExport` / `Shared`), each helper saves and clears
+/// `@__blood_export_jmp` around the send (and across all pool-pop retries) and restores it only on
+/// normal return (or after `objc_end_catch`), so a reentrant trapping callback inside
+/// `-description`/`-name`/`-reason`/`-copy`/`-dealloc` exits 101 instead of `_longjmp`ing past
+/// `pkg/objc`'s autorelease-pool/release defers or block phase-2 unwind.
+priv fn objc_try_helpers_for(link: str, mode: RtMode, target: LlvmTarget) -> str {
+    let shared_jmp = objc_try_shares_jmp(mode)
+    let jmp_call = rt_tls_addr_call(mode, target, "@__blood_export_jmp")
+    let swallow = objc_try_swallow(shared_jmp, mode, target)
+    let uw_sv = embed_unwind_save_ir(mode, target, "run")
+    let save_jp: str = if shared_jmp {
+        "  %hjpa = $jmp_call\n  %hjp = load ptr, ptr %hjpa, align 8\n  store ptr null, ptr %hjpa, align 8\n"
+    } else { "" }
+    let rest_ok: str = if shared_jmp {
+        "  %hjpa_ok = $jmp_call\n  store ptr %hjp, ptr %hjpa_ok, align 8\n"
+    } else { "" }
+    let ok_lbl: str = if shared_jmp { "ok" } else { "done" }
+    let ok_pred: str = if shared_jmp { "ok" } else { "run" }
+    let ok_blk: str = if shared_jmp { "ok:\n${rest_ok}  br label %done\n" } else { "" }
+    let out: str = "define ${link}ptr @blood_objc_try_msg0_ptr(ptr %obj, ptr %sel) noinline nounwind #0 personality ptr @__objc_personality_v0 {\nentry:\n  %uw_save = alloca i64, align 8\n  %no_obj = icmp eq ptr %obj, null\n  %no_sel = icmp eq ptr %sel, null\n  %skip = or i1 %no_obj, %no_sel\n  br i1 %skip, label %done, label %uw_sv\nuw_sv:\n${uw_sv}run:\n${save_jp}  %res = invoke ptr @objc_msgSend(ptr %obj, ptr %sel)\n          to label %${ok_lbl} unwind label %lp\n${ok_blk}"
+    out.push(swallow)
+    out.push("done:\n  %r = phi ptr [ null, %entry ], [ %res, %${ok_pred} ], [ null, %lp ]\n  ret ptr %r\n}\n\n")
+    out.push("define ${link}i32 @blood_objc_try_msg1_bool(ptr %obj, ptr %sel, ptr %arg) noinline nounwind #0 personality ptr @__objc_personality_v0 {\nentry:\n  %uw_save = alloca i64, align 8\n  %no_obj = icmp eq ptr %obj, null\n  %no_sel = icmp eq ptr %sel, null\n  %skip = or i1 %no_obj, %no_sel\n  br i1 %skip, label %done, label %uw_sv\nuw_sv:\n${uw_sv}run:\n${save_jp}  %b = invoke i8 @objc_msgSend(ptr %obj, ptr %sel, ptr %arg)\n          to label %sent unwind label %lp\nsent:\n${rest_ok}  %yes = icmp ne i8 %b, 0\n  %bit = zext i1 %yes to i32\n  br label %done\n")
+    out.push(swallow)
+    out.push("done:\n  %r = phi i32 [ 0, %entry ], [ %bit, %sent ], [ 0, %lp ]\n  ret i32 %r\n}\n\n")
+    out.push("define ${link}void @blood_objc_try_release(ptr %obj) noinline nounwind #0 personality ptr @__objc_personality_v0 {\nentry:\n  %uw_save = alloca i64, align 8\n  %no_obj = icmp eq ptr %obj, null\n  br i1 %no_obj, label %done, label %uw_sv\nuw_sv:\n${uw_sv}run:\n${save_jp}  invoke void @objc_release(ptr %obj)\n          to label %${ok_lbl} unwind label %lp\n${ok_blk}")
+    out.push(swallow)
+    out.push("done:\n  ret void\n}\n\n")
+    out.push("define ${link}void @blood_objc_try_pool_pop(ptr %tok) noinline nounwind #0 personality ptr @__objc_personality_v0 {\nentry:\n  %uw_save = alloca i64, align 8\n  %no_tok = icmp eq ptr %tok, null\n  br i1 %no_tok, label %done, label %uw_sv\nuw_sv:\n${uw_sv}run:\n${save_jp}  invoke void @objc_autoreleasePoolPop(ptr %tok)\n          to label %${ok_lbl} unwind label %lp\n${ok_blk}")
+    out.push(swallow)
+    out.push("done:\n  ret void\n}\n\n")
+    out
+}
+
+/// Clang's Objective-C module flags: the image's `__DATA,__objc_imageinfo` section, without which
+/// libobjc never fixes up the image's selector and class references. Numbered far above anything a
+/// runtime or library-metadata unit writes; neither writes an `!llvm.module.flags` of its own.
+pub const OBJC_IMAGE_INFO_FLAGS: str = "!llvm.module.flags = !{!90100, !90101, !90102, !90103, !90104}\n!90100 = !{i32 1, !\"Objective-C Version\", i32 2}\n!90101 = !{i32 1, !\"Objective-C Image Info Version\", i32 0}\n!90102 = !{i32 1, !\"Objective-C Image Info Section\", !\"__DATA,__objc_imageinfo,regular,no_dead_strip\"}\n!90103 = !{i32 1, !\"Objective-C Garbage Collection\", i8 0}\n!90104 = !{i32 1, !\"Objective-C Class Properties\", i32 64}\n"
+
+/// Writes the guards, the embedded per-frame `@__blood_export_personality`, and the image's
+/// Objective-C module flags into a Darwin unit whose program links an Objective-C unwinder
+/// (`apple_objc`); every other unit declares none of libobjc's symbols. A program's or `--cdylib`'s
+/// runtime keeps them `hidden`; a host-export runtime exports them at default visibility like the
+/// rest of its runtime. A `--dylib` (`RtMode.Shared`) has no runtime unit, so its library-metadata
+/// unit carries its own `hidden` copies (and image info) whether or not its host binds Objective-C,
+/// and declares the host runtime's `@__blood_export_unwind_frame`, `@__blood_export_unwind`,
+/// `@__blood_export_trap_reenter`, `@__blood_export_in_trap_swap`, and TLS accessors
+/// `@__blood_tls_addr_rt_tls` / `@__blood_tls_addr_export_jmp`.
+pub fn push_objc_try_thunk(mut out: str, target: LlvmTarget, apple_objc: bool, mode: RtMode) {
+    if !target_is_darwin(target) { return () }
+    if !apple_objc {
+        if mode is RtMode.HostExport { out.push(export_unwind_personality_plain("")) }
+        return ()
+    }
+    let link: str = if mode is RtMode.HostExport { "" } else { "hidden " }
+    ensure_rt_decl(mut out, "@__objc_personality_v0", DECL_OBJC_PERSONALITY)
+    out.push("@OBJC_EHTYPE_id = external global { ptr, ptr, ptr }\n")
+    ensure_rt_decl(mut out, "@objc_begin_catch", "declare ptr @objc_begin_catch(ptr)")
+    ensure_rt_decl(mut out, "@objc_end_catch", "declare void @objc_end_catch()")
+    ensure_rt_decl(mut out, "@objc_retain", "declare ptr @objc_retain(ptr)")
+    ensure_rt_decl(mut out, "@objc_release", "declare void @objc_release(ptr)")
+    ensure_rt_decl(mut out, "@objc_autoreleasePoolPop", "declare void @objc_autoreleasePoolPop(ptr)")
+    ensure_rt_decl(mut out, "@objc_msgSend", "declare ptr @objc_msgSend(ptr, ptr, ...)")
+    ensure_rt_decl(mut out, "@llvm.eh.typeid.for.p0", "declare i32 @llvm.eh.typeid.for.p0(ptr) nounwind memory(none)")
+    if rt_tls_uses_accessor(mode, target) {
+        ensure_rt_decl(mut out, rt_tls_accessor_sym("@__blood_rt_tls"), rt_tls_accessor_decl("@__blood_rt_tls"))
+    } else {
+        ensure_rt_decl(mut out, "@llvm.threadlocal.address.p0", DECL_TLS_ADDR)
+        if !out.contains("@__blood_rt_tls =") { out.push(rt_cell_global_for(mode, target, .Tls)) }
+    }
+    if objc_try_shares_jmp(mode) {
+        let sj = target_setjmp_abi(target)
+        ensure_rt_decl(mut out, "@${sj.setjmp_sym}", sj.setjmp_decl)
+        ensure_rt_decl(mut out, "@${sj.longjmp_sym}", sj.longjmp_decl)
+    }
+    if mode is RtMode.Shared {
+        ensure_rt_decl(mut out, rt_tls_accessor_sym("@__blood_export_jmp"), rt_tls_accessor_decl("@__blood_export_jmp"))
+        ensure_rt_decl(mut out, "@__blood_export_unwind_frame", "declare void @__blood_export_unwind_frame() cold noinline nounwind")
+        ensure_rt_decl(mut out, "@__blood_export_unwind", "declare void @__blood_export_unwind(ptr) cold noinline nounwind")
+        ensure_rt_decl(mut out, "@__blood_export_trap_reenter", "declare void @__blood_export_trap_reenter() cold noinline nounwind")
+        ensure_rt_decl(mut out, "@__blood_export_in_trap_swap", "declare i8 @__blood_export_in_trap_swap(i8) cold noinline nounwind")
+    }
+    if objc_try_embeds(mode) { out.push(export_unwind_personality(link)) }
+    out.push(objc_try_thunk(link, mode, target))
+    out.push(objc_try_helpers_for(link, mode, target))
+    out.push(OBJC_IMAGE_INFO_FLAGS)
+}

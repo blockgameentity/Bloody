@@ -1,0 +1,254 @@
+namespace bdiff
+
+@derive(Copy)
+priv struct Parents { priv left: Identity, priv right: Identity }
+
+/// DirCursor exposes the original name bytes, including names Fs.list
+/// cannot represent. Close the descriptor before descending into children.
+priv fn names(f: File) -> Option<Vec<std.path.OsPath>> needs { std.os.Libc, std.sys.Stdio } {
+    if f.source == .Missing { return .Some([]) }
+    let result: Vec<std.path.OsPath> = []
+    try {
+        let dir = std.os.DirFd.open_path_bytes(f.path.view_of(), true)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let cur = std.os.DirCursor.new()
+        let block = std.bytes.Bytes.new()
+        while cur.next(dir, mut block, 32768)? is .Some(e) {
+            result.push(std.path.OsPath.from_bytes(block.view_range(e.name_off, e.name_off + e.name_len)))
+        }
+    } catch {
+        std.os.Errno { code } => {
+            diagnostic("", f.path.view_of(), ": ${(std.os.Errno { code }).message()}")
+            return .None
+        },
+    }
+    result.sort()
+    .Some(result)
+}
+
+priv fn only_in(parent: File, name: std.path.OsPath) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit_pair_line("Only in ", parent.path.view_of(), ": ", name.view_of(), "\n")?
+    1
+}
+
+priv fn input_error(f: File) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    let reason = match f.source {
+        .Failed { code } => (std.os.Errno { code }).message(),
+        _ => "No such file or directory",
+    }
+    diagnostic("", f.path.view_of(), ": $reason")
+    2
+}
+
+/// Preserve the supplied directory for "Only in", but use exactly one
+/// separator before an entry in a file header.
+priv fn entry_in(dir_path: std.path.OsPath, leaf: [u8], flavor: std.path.PathFlavor) -> std.path.OsPath {
+    let bytes = dir_path.view_of()
+    let n = bytes.len
+    while n >= 2 && std.path.is_sep_in(flavor, bytes[n - 1]) && std.path.is_sep_in(flavor, bytes[n - 2]) {
+        n -= 1
+    }
+    if n == bytes.len { return dir_path.join_in(flavor, leaf) }
+    std.path.OsPath.from_bytes(bytes[0..n]).join_in(flavor, leaf)
+}
+
+priv fn entry(dir: File, leaf: [u8]) -> std.path.OsPath {
+    entry_in(dir.path, leaf, std.path.host_flavor())
+}
+
+priv fn kind_name(f: File) -> str {
+    match f.kind {
+        .Dir => "directory",
+        .Symlink => "symbolic link",
+        .File => if f.len == 0 { "regular empty file" } else { "regular file" },
+        .Other => match f.mode & 61440 {
+            4096 => "fifo",
+            8192 => "character special file",
+            24576 => "block special file",
+            49152 => "socket",
+            _ => "unknown file type",
+        },
+    }
+}
+
+priv const MAX_LINK_BYTES: u64 = 1048576u64
+
+/// Read a symbolic link's raw target bytes without UTF-8 lossy decoding so non-UTF-8
+/// symlink targets (e.g. `target_\xff` vs `target_\xfe`) never alias, and non-UTF-8
+/// link paths fail closed rather than aliasing via `U+FFFD`.
+priv fn read_link_bytes(path: std.path.OsPath) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let link_str: str = try { std.bytes.to_str(path.view_of())? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path.display_safe()),
+    }
+    if std.os.target_os() == 2u8 {
+        let s = std.sys.Fs.read_link(link_str)?
+        let out = std.bytes.Bytes.with_capacity(s.len)
+        out.push_str(s)
+        return out
+    }
+    loop (cap: u64 = 256u64) {
+        let res: Option<std.bytes.Bytes> = provide { std.mem.Arena, std.sys.FsSys } {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let rc: i64 = try { std.sys.FsSys.readlink(link_str, mut buf)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+            }
+            let n: u64 = rc.to_u64()
+            if n >= cap {
+                .None
+            } else {
+                let out = std.bytes.Bytes.with_capacity(n)
+                out.push_bytes(buf[0..n])
+                .Some(out)
+            }
+        }
+        match res {
+            .Some(out) => break out,
+            .None => {
+                if cap >= MAX_LINK_BYTES { fail std.sys.io(.Invalid, path.display_safe()) }
+                continue(cap * 2u64)
+            },
+        }
+    }
+}
+
+priv fn links(o: Options, pair: Pair) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let left = read_link_bytes(pair.a.path)?
+    let right = read_link_bytes(pair.b.path)?
+    if std.bytes.eq(left.view_of(), right.view_of()) { return identical(o, pair)? }
+    emit_pair_line("Symbolic links ", pair.a.path.view_of(), " and ", pair.b.path.view_of(), " differ\n")?
+    1
+}
+
+/// A name returned by the directory iterator exists. If following that
+/// entry fails (e.g. a dangling symlink), -N must not invent an empty file.
+priv fn lookup(dir: File, name: std.path.OsPath, absent: bool, o: Options) -> File
+    needs { std.os.Libc, std.sys.Clock }
+{
+    let path = entry(dir, name.view_of())
+    if absent { return File { path, source: .Missing } }
+    let f = inspect(move path, o.no_dereference)
+    if f.source == .Missing { f.source = .Failed(std.os.ENOENT) }
+    f
+}
+
+/// Two-way merge in byte order. Absences are known before stat, so a
+/// dangling link on just one side can still be reported as "Only in".
+priv fn child(o: Options, pair: Pair, name: std.path.OsPath, side: Ordering, mut ancestors: Vec<Parents>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    if !o.new_file {
+        if side is .Less { return only_in(pair.a, name)? }
+        if side is .Greater { return only_in(pair.b, name)? }
+    }
+    let a = lookup(pair.a, name, side is .Greater, o)
+    let b = lookup(pair.b, name, side is .Less, o)
+    if side is .Less && a.kind == .Other { return only_in(pair.a, name)? }
+    if side is .Greater && b.kind == .Other { return only_in(pair.b, name)? }
+    dispatch(o, Pair { a, b, child: true }, mut ancestors)?
+}
+
+priv fn directory(o: Options, pair: Pair, mut ancestors: Vec<Parents>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    if pair.child && !o.recursive {
+        emit_pair_line("Common subdirectories: ", pair.a.path.view_of(), " and ", pair.b.path.view_of(), "\n")?
+        return 0
+    }
+    if pair.a.id == pair.b.id && pair.a.source == .Disk && pair.b.source == .Disk { return 0 }
+    let loop_a = pair.a.source == .Missing
+    let loop_b = pair.b.source == .Missing
+    for parent in ancestors {
+        if parent.left == pair.a.id { loop_a = true }
+        if parent.right == pair.b.id { loop_b = true }
+    }
+    if loop_a && loop_b {
+        if pair.a.source == .Missing { diagnostic("", pair.b.path.view_of(), ": recursive directory loop") }
+        else { diagnostic("", pair.a.path.view_of(), ": recursive directory loop") }
+        return 2
+    }
+    let a = names(pair.a)
+    let b = names(pair.b)
+    let .Some(left) = a else { return 2 }
+    let .Some(right) = b else { return 2 }
+    ancestors.push(Parents { left: pair.a.id, right: pair.b.id })
+    defer { ancestors.truncate(ancestors.len() - 1) }
+    let status: u8 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() || j < right.len() {
+        let side = if i == left.len() { Ordering.Greater } else if j == right.len() { Ordering.Less }
+                   else { std.Ord.cmp(left[i], right[j]) }
+        let code = try {
+            if side is .Greater { child(o, pair, right[j], side, mut ancestors)? }
+            else { child(o, pair, left[i], side, mut ancestors)? }
+        } catch {
+            err => {
+                // Keep walking on an input error, but stop writing to a failed pipe.
+                if err.path == "<stdout>" || err.path.len() == 0 { fail err }
+                std.sys.Stdio.eprintln("bdiff: $err")
+                2u8
+            },
+        }
+        status = std.num.max(status, code)
+        if !(side is .Greater) { i += 1 }
+        if !(side is .Less) { j += 1 }
+    }
+    status
+}
+
+priv fn dispatch(o: Options, pair: Pair, mut ancestors: Vec<Parents>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let missing_a = pair.a.source == .Missing
+    let missing_b = pair.b.source == .Missing
+    if pair.a.source is .Failed || pair.b.source is .Failed {
+        if pair.a.source is .Failed || (!pair.child && missing_a) { let _ = input_error(pair.a) }
+        if pair.b.source is .Failed || (!pair.child && missing_b) { let _ = input_error(pair.b) }
+        return 2
+    }
+    if (missing_a || missing_b) && (!o.new_file || (missing_a && missing_b)
+        || pair.a.kind == .Symlink || pair.b.kind == .Symlink) {
+        if missing_a { let _ = input_error(pair.a) }
+        if missing_b { let _ = input_error(pair.b) }
+        return 2
+    }
+    if (pair.a.kind == .Dir || missing_a) && (pair.b.kind == .Dir || missing_b) {
+        return directory(o, pair, mut ancestors)?
+    }
+    if pair.a.kind == .Symlink && pair.b.kind == .Symlink { return links(o, pair)? }
+    if (pair.child && (pair.a.kind != .File || pair.b.kind != .File))
+        || pair.a.kind == .Dir || pair.b.kind == .Dir || pair.a.kind == .Symlink || pair.b.kind == .Symlink {
+        message(o, pair, "File ", " is a ${kind_name(pair.a)} while file ", " is a ${kind_name(pair.b)}\n")?
+        return 1
+    }
+    files_run(o, pair)?
+}
+
+priv fn under(dir: File, file: File, no_dereference: bool) -> File
+    needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Some(name) = file.path.file_name() else { fail std.sys.io(.NotFound, file.path.to_str_lossy()) }
+    inspect(entry(dir, name), no_dereference)
+}
+
+pub fn diff_run(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let a = inspect(o.operands[0].clone(), o.no_dereference)
+    let b = inspect(o.operands[1].clone(), o.no_dereference)
+    if (a.source is .Disk | .Stdin) && (b.source is .Disk | .Stdin) && (a.kind == .Dir) != (b.kind == .Dir) {
+        if a.source == .Stdin || b.source == .Stdin {
+            std.sys.Stdio.eprintln("bdiff: cannot compare '-' to a directory")
+            return 2
+        }
+        if a.kind == .Dir {
+            a = under(a, b, o.no_dereference)?
+            if a.source == .Missing { return input_error(a) }
+        } else {
+            b = under(b, a, o.no_dereference)?
+            if b.source == .Missing { return input_error(b) }
+        }
+    }
+    let ancestors: Vec<Parents> = []
+    dispatch(o, Pair { a, b }, mut ancestors)?
+}

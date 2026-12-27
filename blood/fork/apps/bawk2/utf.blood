@@ -1,0 +1,720 @@
+/// Layer 1 (`std`, `defs`): locale/encoding detection, UTF-8 isolated-byte decoding,
+/// ASCII SIMD fast paths, true linear-time substring search, and AWK escape unescaping.
+namespace bawk2;
+
+@derive(Copy, std.Eq)
+pub struct CharUnit {
+    pub cp: u32,
+    pub byte_len: u64,
+    pub valid: bool,
+}
+
+priv fn env_ctype_or_lang() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LC_CTYPE") {
+        .Some(v) => if v.len > 0 { v } else { std.sys.Env.var("LANG") ?? "" },
+        .None => std.sys.Env.var("LANG") ?? "",
+    }
+}
+
+priv fn contains_utf8_tag(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 4 { return false }
+    let i: u64 = 0
+    while i + 4 <= b.len {
+        let c0: u8 = b[i] | 32
+        let c1: u8 = b[i + 1] | 32
+        let c2: u8 = b[i + 2] | 32
+        if c0 == 'u' && c1 == 't' && c2 == 'f' {
+            if b[i + 3] == '8' { return true }
+            if i + 5 <= b.len && (b[i + 3] == '-' || b[i + 3] == '_') && b[i + 4] == '8' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Detects active encoding from `LC_ALL`, `LC_CTYPE`, and `LANG`.
+/// When all three are unset/empty, returns `Encoding.Single` under `--posix` and `Encoding.Utf8` otherwise.
+pub fn detect_encoding(posix_mode: bool) -> Encoding needs { std.sys.Env } {
+    let raw: str = match std.sys.Env.var("LC_ALL") {
+        .Some(v) => if v.len > 0 { v } else { env_ctype_or_lang() },
+        .None => env_ctype_or_lang(),
+    }
+    if raw.len == 0 {
+        return if posix_mode { Encoding.Single } else { Encoding.Utf8 }
+    }
+    if raw == "C" || raw == "POSIX" {
+        return Encoding.Single
+    }
+    if contains_utf8_tag(raw) {
+        return Encoding.Utf8
+    }
+    Encoding.Single
+}
+
+/// Decodes one character unit at `bytes[at]`. Ill-formed UTF-8 bytes yield `0xdc00 + b0` with `byte_len = 1`.
+@inline
+@overflow(wrap)
+pub fn decode_unit(bytes: [u8], at: u64, enc: Encoding) -> CharUnit
+    requires at < bytes.len
+{
+    let b0: u8 = bytes[at]
+    if enc is Encoding.Single || b0 < 0x80 {
+        return CharUnit { cp: b0.to_u32(), byte_len: 1, valid: true }
+    }
+    let step: u64 = try { std.bytes.utf8_step(bytes, at)? } catch {
+        std.Malformed { .. } => return CharUnit { cp: 0xdc00u32 + b0.to_u32(), byte_len: 1, valid: false },
+    }
+    let lead: u32 = b0.to_u32()
+    let init: u32 = if step == 2 { lead & 0x1fu32 } else if step == 3 { lead & 0x0fu32 } else { lead & 0x07u32 }
+    let cp: u32 = loop (i: u64 = 1, v: u32 = init) {
+        if i >= step { break v } else { continue(i + 1, (v << 6) | (bytes[at + i].to_u32() & 0x3fu32)) }
+    }
+    CharUnit { cp, byte_len: step, valid: true }
+}
+
+/// Character count under `enc`. O(1) for `Encoding.Single` and pure-ASCII slices.
+@cold
+@overflow(wrap)
+priv fn utf_char_len_slow(bytes: [u8], enc: Encoding) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        at += decode_unit(bytes, at, enc).byte_len
+        count += 1
+    }
+    count
+}
+
+@inline(always)
+pub fn utf_char_len(bytes: [u8], enc: Encoding) -> u64 {
+    if enc is Encoding.Single || std.bytes.is_ascii(bytes) {
+        return bytes.len
+    }
+    utf_char_len_slow(bytes, enc)
+}
+
+/// Converts a byte offset `byte_off` (`0..=bytes.len`) into a 0-based character index.
+@inline
+@overflow(wrap)
+pub fn byte_off_to_char_idx(bytes: [u8], byte_off: u64, enc: Encoding) -> u64
+    requires byte_off <= bytes.len
+{
+    if enc is Encoding.Single || std.bytes.is_ascii(bytes[0..byte_off]) {
+        return byte_off
+    }
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < byte_off {
+        at += decode_unit(bytes, at, enc).byte_len
+        count += 1
+    }
+    count
+}
+
+/// UTF-8 slow path for [[utf_substr_range]] using 0-based scalar start `pos0` and count `want`.
+@overflow(wrap)
+priv fn utf_substr_range_utf8(bytes: [u8], pos0: u64, want: u64, enc: Encoding) -> (u64, u64) {
+    if pos0 >= bytes.len { return (bytes.len, bytes.len) }
+    let avail: u64 = bytes.len - pos0
+    let take: u64 = if want < avail { want } else { avail }
+    if std.bytes.is_ascii(bytes[0..pos0 + take]) { return (pos0, pos0 + take) }
+    let at: u64 = 0
+    let idx: u64 = 0
+    while at < bytes.len && idx < pos0 {
+        at += decode_unit(bytes, at, enc).byte_len
+        idx += 1
+    }
+    if at >= bytes.len { return (bytes.len, bytes.len) }
+    let byte_start: u64 = at
+    let taken: u64 = 0
+    while at < bytes.len && taken < want {
+        at += decode_unit(bytes, at, enc).byte_len
+        taken += 1
+    }
+    (byte_start, at)
+}
+
+/// Computes `(byte_start, byte_end)` for AWK `substr(s, start_pos, max_chars)` (1-based start).
+@inline(always)
+@overflow(wrap)
+pub fn utf_substr_range(bytes: [u8], start_pos: i64, max_chars: i64, enc: Encoding) -> (u64, u64) {
+    if max_chars <= 0 || bytes.len == 0 { return (0, 0) }
+    let pos0: u64 = if start_pos <= 1 { 0 } else { (start_pos - 1).to_u64() }; let want: u64 = max_chars.to_u64()
+    if enc is Encoding.Single {
+        if pos0 >= bytes.len { return (bytes.len, bytes.len) }
+        let avail: u64 = bytes.len - pos0
+        return (pos0, pos0 + (if want < avail { want } else { avail }))
+    }
+    utf_substr_range_utf8(bytes, pos0, want, enc)
+}
+
+priv fn kmp_build_lps(needle: [u8]) -> Vec<u64> {
+    let m: u64 = needle.len
+    let lps: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let len: u64 = 0
+    let i: u64 = 1
+    while i < m {
+        if needle[i] == needle[len] {
+            len += 1
+            lps[i] = len
+            i += 1
+        } else if len != 0 {
+            len = lps[len - 1]
+        } else {
+            lps[i] = 0
+            i += 1
+        }
+    }
+    lps
+}
+
+priv fn kmp_find_from(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let n: u64 = haystack.len
+    let m: u64 = needle.len
+    if m == 0 { return .Some(from) }
+    if from > n || m > n - from { return .None }
+    let lps: Vec<u64> = kmp_build_lps(needle)
+    let i: u64 = from
+    let j: u64 = 0
+    while i < n {
+        if haystack[i] == needle[j] {
+            i += 1
+            j += 1
+            if j == m {
+                return .Some(i - m)
+            }
+        } else if j != 0 {
+            j = lps[j - 1]
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Verifies `haystack[cand..cand + needle.len]` against `needle` under `budget` comparisons.
+/// Returns `0` on mismatch, `1` on match, or `2` when comparison budget expired.
+@cold
+@overflow(wrap)
+priv fn find_pair_verify_slow(haystack: [u8], cand: u64, needle: [u8], mut budget: u64) -> u8 {
+    let m: u64 = needle.len
+    let k: u64 = 0
+    while k < m {
+        if haystack[cand + k] != needle[k] {
+            if budget == 0 { return 2u8 }
+            budget -= 1
+            return 0u8
+        }
+        k += 1
+        if budget == 0 { return 2u8 }
+        budget -= 1
+    }
+    1u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_pair_check_mask(haystack: [u8], base: u64, mask_in: u64, needle: [u8], m: u64, p0: u64, p1: u64, mut budget: u64) -> Option<Option<u64>> {
+    let mask: u64 = mask_in
+    while mask != 0 {
+        let cand: u64 = base + mask.trailing_zeros()
+        if m == 2 && p0 != p1 { return .Some(.Some(cand)) }
+        if m == 3 && p0 != p1 {
+            let p2: u64 = 3 - p0 - p1
+            if haystack[cand + p2] == needle[p2] { return .Some(.Some(cand)) }
+        } else if m == 4 {
+            if std.bytes.load_u32_le(haystack, cand) == std.bytes.load_u32_le(needle, 0) { return .Some(.Some(cand)) }
+        } else if m > 4 && m <= 8 {
+            let t: u64 = m - 4; if std.bytes.load_u32_le(haystack, cand) == std.bytes.load_u32_le(needle, 0) && std.bytes.load_u32_le(haystack, cand + t) == std.bytes.load_u32_le(needle, t) { return .Some(.Some(cand)) }
+        } else if m > 8 && m <= 16 {
+            let t: u64 = m - 8; if std.bytes.load_u64_le(haystack, cand) == std.bytes.load_u64_le(needle, 0) && std.bytes.load_u64_le(haystack, cand + t) == std.bytes.load_u64_le(needle, t) { return .Some(.Some(cand)) }
+        } else {
+            let st: u8 = find_pair_verify_slow(haystack, cand, needle, mut budget)
+            if st == 1u8 { return .Some(.Some(cand)) }
+            if st == 2u8 { return .Some(kmp_find_from(haystack, cand, needle)) }
+        }
+        mask = mask & (mask - 1)
+    }
+    .None
+}
+
+/// Linear-time byte substring search starting at `from` using caller-cached pair offsets
+/// `(p0, p1)` and bytes `(b0, b1)` (`needle[p0] == b0`, `needle[p1] == b1` when `needle.len >= 2`).
+/// Uses `std.bytes.find_byte` for single-byte needles and a dual-byte SIMD pair-filter for longer
+/// needles, switching to KMP after `2 * needle.len` interior comparisons so periodic inputs stay `O(N + M)`.
+@overflow(wrap)
+pub fn find_bytes_from_pair(
+    haystack: [u8],
+    from: u64,
+    needle: [u8],
+    p0: u64,
+    p1: u64,
+    b0: u8,
+    b1: u8,
+) -> Option<u64> {
+    let n: u64 = haystack.len
+    let m: u64 = needle.len
+    if m == 0 {
+        return if from <= n { .Some(from) } else { .None }
+    }
+    if from > n || m > n - from || p0 >= m || p1 >= m {
+        return .None
+    }
+    if m == 1 {
+        let hit: u64 = std.bytes.find_byte(haystack, from, n, b0)
+        return if hit < n { .Some(hit) } else { .None }
+    }
+    let last_start: u64 = n - m
+    let scan_end: u64 = last_start + 1
+    let pos: u64 = from
+    let budget: u64 = m * 2
+    if scan_end - pos >= 32 {
+        let vb0: simd<u8, 32> = std.simd.u8x32.splat(b0)
+        let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+        if scan_end >= 64 {
+            let lim64: u64 = scan_end - 64
+            while pos <= lim64 {
+                let m0: u32 = ((std.simd.u8x32.load(haystack, pos + p0) == vb0)
+                    & (std.simd.u8x32.load(haystack, pos + p1) == vb1)).bitmask()
+                let m1: u32 = ((std.simd.u8x32.load(haystack, pos + 32 + p0) == vb0)
+                    & (std.simd.u8x32.load(haystack, pos + 32 + p1) == vb1)).bitmask()
+                let mask: u64 = m0.to_u64() | (m1.to_u64() << 32)
+                if mask != 0 {
+                    if find_pair_check_mask(haystack, pos, mask, needle, m, p0, p1, mut budget) is .Some(res) { return res }
+                }
+                pos += 64
+            }
+        }
+        let lim32: u64 = scan_end - 32
+        if pos <= lim32 {
+            let mask: u64 = ((std.simd.u8x32.load(haystack, pos + p0) == vb0)
+                & (std.simd.u8x32.load(haystack, pos + p1) == vb1)).bitmask().to_u64()
+            if mask != 0 {
+                if find_pair_check_mask(haystack, pos, mask, needle, m, p0, p1, mut budget) is .Some(res) { return res }
+            }
+            pos += 32
+        }
+        if pos < scan_end {
+            let shift: u64 = pos - lim32
+            let mask: u64 = (((std.simd.u8x32.load(haystack, lim32 + p0) == vb0)
+                & (std.simd.u8x32.load(haystack, lim32 + p1) == vb1)).bitmask().to_u64()) >> shift
+            if mask != 0 {
+                if find_pair_check_mask(haystack, pos, mask, needle, m, p0, p1, mut budget) is .Some(res) { return res }
+            }
+        }
+        return .None
+    }
+    if scan_end - pos >= 16 {
+        let vb0: simd<u8, 16> = std.simd.u8x16.splat(b0)
+        let vb1: simd<u8, 16> = std.simd.u8x16.splat(b1)
+        let m0: u64 = ((std.simd.u8x16.load(haystack, pos + p0) == vb0)
+            & (std.simd.u8x16.load(haystack, pos + p1) == vb1)).bitmask().to_u64()
+        if m0 != 0 {
+            if find_pair_check_mask(haystack, pos, m0, needle, m, p0, p1, mut budget) is .Some(res) { return res }
+        }
+        pos += 16
+        if pos < scan_end {
+            let lim16: u64 = scan_end - 16
+            let shift: u64 = pos - lim16
+            let m1: u64 = (((std.simd.u8x16.load(haystack, lim16 + p0) == vb0)
+                & (std.simd.u8x16.load(haystack, lim16 + p1) == vb1)).bitmask().to_u64()) >> shift
+            if m1 != 0 {
+                if find_pair_check_mask(haystack, pos, m1, needle, m, p0, p1, mut budget) is .Some(res) { return res }
+            }
+        }
+        return .None
+    }
+    while pos <= last_start {
+        if haystack[pos + p0] == b0 && haystack[pos + p1] == b1 {
+            if m == 2 && p0 != p1 { return .Some(pos) }
+            let st: u8 = find_pair_verify_slow(haystack, pos, needle, mut budget)
+            if st == 1u8 { return .Some(pos) }
+            if st == 2u8 { return kmp_find_from(haystack, pos, needle) }
+        }
+        pos += 1
+    }
+    .None
+}
+
+pub fn find_bytes_from(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let n: u64 = haystack.len
+    let m: u64 = needle.len
+    if m == 0 {
+        return if from <= n { .Some(from) } else { .None }
+    }
+    if from > n || m > n - from {
+        return .None
+    }
+    if m == 1 {
+        let hit: u64 = std.bytes.find_byte(haystack, from, n, needle[0])
+        return if hit < n { .Some(hit) } else { .None }
+    }
+    let (p0, p1) = std.bytes.find_pair_offsets(needle)
+    find_bytes_from_pair(haystack, from, needle, p0, p1, needle[p0], needle[p1])
+}
+
+/// True worst-case `O(N + M)` byte substring search.
+@inline
+pub fn find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    find_bytes_from(haystack, 0, needle)
+}
+
+/// Returns the offset of a trailing non-ASCII UTF-8 lead byte within the last 3 bytes of `needle`,
+/// or `needle.len` if no match ending at `start + needle.len` can split a valid multi-byte scalar.
+priv fn utf_trail_lead(needle: [u8]) -> u64 {
+    let m: u64 = needle.len
+    if m == 0 || needle[m - 1] < 0x80u8 {
+        return m
+    }
+    let lo: u64 = if m > 3 { m - 3 } else { 0 }
+    let k: u64 = m - 1
+    loop {
+        let b: u8 = needle[k]
+        if (b & 0xc0u8) != 0x80u8 {
+            return if b < 0x80u8 { m } else { k }
+        }
+        if k == lo {
+            return m
+        }
+        k -= 1
+    }
+}
+
+/// Checks in O(1) that `hay[start..start + m]` does not end inside a valid multi-byte UTF-8 scalar.
+@inline
+priv fn utf_end_aligned(hay: [u8], start: u64, m: u64, trail_lead: u64) -> bool {
+    let end: u64 = start + m
+    if trail_lead >= m || end >= hay.len || (hay[end] & 0xc0u8) != 0x80u8 {
+        return true
+    }
+    let step: u64 = try {
+        std.bytes.utf8_step(hay, start + trail_lead)?
+    } catch {
+        std.Malformed { .. } => return true,
+    }
+    trail_lead + step <= m
+}
+
+/// Single-pass KMP search in UTF-8 mode that checks character-boundary alignment monotonically.
+priv fn utf_kmp_index(
+    hay: [u8],
+    needle: [u8],
+    enc: Encoding,
+    init_byte: u64,
+    init_char: u64,
+    trail_lead: u64,
+) -> u64 {
+    let n: u64 = hay.len
+    let m: u64 = needle.len
+    let lps: Vec<u64> = kmp_build_lps(needle)
+    let i: u64 = init_byte
+    let j: u64 = 0
+    let scan_byte: u64 = init_byte
+    let scan_char: u64 = init_char
+    while i < n {
+        if hay[i] == needle[j] {
+            i += 1
+            j += 1
+            if j == m {
+                let start: u64 = i - m
+                while scan_byte < start {
+                    scan_byte += decode_unit(hay, scan_byte, enc).byte_len
+                    scan_char += 1
+                }
+                if scan_byte == start && utf_end_aligned(hay, start, m, trail_lead) {
+                    return scan_char
+                }
+                j = lps[j - 1]
+            }
+        } else if j != 0 {
+            j = lps[j - 1]
+        } else {
+            i += 1
+        }
+    }
+    0
+}
+
+/// Single-byte helper for [[utf_index]] when `2 <= needle.len <= hay.len`.
+@overflow(wrap)
+priv fn utf_index_single_short(hay: [u8], needle: [u8]) -> u64 {
+    let m: u64 = needle.len
+    if m == 2 || m == 3 {
+        let lim: u64 = hay.len - m + 1; let b0: u8 = needle[0]; let b1: u8 = needle[1]; let pos: u64 = 0
+        while pos < lim {
+            let hit: u64 = std.bytes.find_byte(hay, pos, lim, b0)
+            if hit >= lim { return 0 }
+            if hay[hit + 1] == b1 && (m == 2 || hay[hit + 2] == needle[2]) { return hit + 1 }
+            pos = hit + 1
+        }
+        return 0
+    }
+    match find_bytes(hay, needle) {
+        .Some(pos) => pos + 1,
+        .None => 0,
+    }
+}
+
+priv fn utf_index_utf8(hay: [u8], needle: [u8], enc: Encoding) -> u64 {
+    let first_hit: u64 = match find_bytes(hay, needle) {
+        .Some(p) => p,
+        .None => return 0,
+    }
+    let trail_lead: u64 = utf_trail_lead(needle)
+    let scan_byte: u64 = 0
+    let scan_char: u64 = 1
+    let search_from: u64 = 0
+    let probes: u64 = 0
+    while search_from <= hay.len - needle.len {
+        let hit: u64 = if probes == 0 {
+            probes = 1
+            first_hit
+        } else {
+            if probes >= 4 {
+                return utf_kmp_index(hay, needle, enc, scan_byte, scan_char, trail_lead)
+            }
+            probes += 1
+            match find_bytes_from(hay, search_from, needle) {
+                .Some(p) => p,
+                .None => return 0,
+            }
+        }
+        while scan_byte < hit {
+            if hay[scan_byte] < 0x80u8 {
+                scan_byte += 1
+                scan_char += 1
+            } else {
+                scan_byte += decode_unit(hay, scan_byte, enc).byte_len
+                scan_char += 1
+            }
+        }
+        if scan_byte == hit {
+            if utf_end_aligned(hay, hit, needle.len, trail_lead) {
+                return scan_char
+            }
+            search_from = hit + 1
+            continue
+        }
+        search_from = scan_byte
+    }
+    0
+}
+
+/// AWK `index(hay, needle)`: 1-based character index, or `0` if absent.
+/// Returns `1` when `needle` is empty (including `index("", "") == 1`).
+/// Guaranteed linear-time `O(N + M)` under both `Encoding.Single` and `Encoding.Utf8`,
+/// matching malformed UTF-8 bytes as isolated 1-byte units.
+@inline(always)
+pub fn utf_index(hay: [u8], needle: [u8], enc: Encoding) -> u64 {
+    let m: u64 = needle.len
+    if m == 0 { return 1 }
+    if m > hay.len { return 0 }
+    if enc is Encoding.Single {
+        if m == 1 {
+            let hit: u64 = std.bytes.find_byte(hay, 0, hay.len, needle[0])
+            return if hit < hay.len { hit + 1 } else { 0 }
+        }
+        return utf_index_single_short(hay, needle)
+    }
+    utf_index_utf8(hay, needle, enc)
+}
+
+@inline
+pub fn unicode_to_lower(cp: u32) -> u32 {
+    if cp < 0xd800u32 || (cp > 0xdfffu32 && cp <= 0x10ffffu32) {
+        std.text.lower_char(std.text.Char(cp))
+    } else {
+        cp
+    }
+}
+
+@inline
+pub fn unicode_to_upper(cp: u32) -> u32 {
+    if cp < 0xd800u32 || (cp > 0xdfffu32 && cp <= 0x10ffffu32) {
+        std.text.upper_char(std.text.Char(cp))
+    } else {
+        cp
+    }
+}
+
+/// Maps ASCII letters in `dst` in place (`to_upper == false` -> `A..=Z` to `a..=z`, else `a..=z` to `A..=Z`).
+@inline(always)
+@overflow(wrap)
+pub fn utf_ascii_case_inplace(mut dst: [u8], to_upper: bool) {
+    let n: u64 = dst.len; let lo: u8 = if to_upper { 97u8 } else { 65u8 }; let hi: u8 = lo + 25u8
+    if n >= 32 {
+        let lim: u64 = n - 32; let at: u64 = 0
+        let vlo: simd<u8, 32> = std.simd.u8x32.splat(lo)
+        while at <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(dst, at)
+            std.simd.u8x32.store(v ^ std.simd.boolx32.select_u8((v - vlo) <= 25u8, 32u8, 0u8), mut dst, at)
+            at += 32
+        }
+        if at < n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(dst, lim)
+            std.simd.u8x32.store(v ^ std.simd.boolx32.select_u8((v - vlo) <= 25u8, 32u8, 0u8), mut dst, lim)
+        }
+    } else if n >= 16 {
+        let lim: u64 = n - 16
+        let vlo: simd<u8, 16> = std.simd.u8x16.splat(lo)
+        let a: simd<u8, 16> = std.simd.u8x16.load(dst, 0)
+        std.simd.u8x16.store(a ^ std.simd.boolx16.select_u8((a - vlo) <= 25u8, 32u8, 0u8), mut dst, 0)
+        if lim > 0 {
+            let b: simd<u8, 16> = std.simd.u8x16.load(dst, lim)
+            std.simd.u8x16.store(b ^ std.simd.boolx16.select_u8((b - vlo) <= 25u8, 32u8, 0u8), mut dst, lim)
+        }
+    } else {
+        let i: u64 = 0
+        while i < n { let c: u8 = dst[i]; if c >= lo && c <= hi { dst[i] = c ^ 32u8 }; i += 1 }
+    }
+}
+
+@derive(Copy)
+priv enum LetterCase {
+    Lower,
+    Upper,
+}
+
+priv fn map_case_into(src: [u8], enc: Encoding, target: LetterCase, mut out: std.bytes.Bytes) {
+    let n = src.len()
+    out.clear()
+    if n == 0 { return }
+    if enc is .Single || std.bytes.is_ascii(src) {
+        out.push_bytes(src)
+        let dst = out.slice_mut(0, n)
+        utf_ascii_case_inplace(mut dst, target is .Upper)
+        return
+    }
+    out.reserve(n)
+    let (lo, hi): (u8, u8) = match target {
+        .Lower => ('A', 'Z'),
+        .Upper => ('a', 'z'),
+    }
+    let at = 0
+    let run = 0
+    while at < n {
+        let c = src[at]
+        if c < 0x80 {
+            if c >= lo && c <= hi {
+                if at > run { out.push_bytes(src[run..at]) }
+                out.push_byte(c ^ 32)
+                at += 1
+                run = at
+            } else {
+                at += 1
+            }
+        } else {
+            if at > run { out.push_bytes(src[run..at]) }
+            let u = decode_unit(src, at, enc)
+            if u.valid {
+                let mapped = match target {
+                    .Lower => unicode_to_lower(u.cp),
+                    .Upper => unicode_to_upper(u.cp),
+                }
+                let _ = out.push_scalar(mapped)
+            } else {
+                out.push_byte(c)
+            }
+            at += u.byte_len
+            run = at
+        }
+    }
+    if run < n { out.push_bytes(src[run..n]) }
+}
+
+pub fn utf_tolower_into(src: [u8], enc: Encoding, mut out: std.bytes.Bytes) {
+    map_case_into(src, enc, .Lower, mut out)
+}
+
+pub fn utf_toupper_into(src: [u8], enc: Encoding, mut out: std.bytes.Bytes) {
+    map_case_into(src, enc, .Upper, mut out)
+}
+
+@inline
+pub fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    let lo: u8 = b | 32
+    if lo >= 'a' && lo <= 'f' { return (lo - 'a' + 10).to_u32() }
+    255u32
+}
+
+/// Unescapes AWK string / `-v` / `var=val` escape sequences into raw bytes.
+pub fn unescape_awk_bytes(src: [u8], keep_unknown_backslash: bool) -> std.bytes.Bytes {
+    let first_bs: u64 = std.bytes.find_byte(src, 0, src.len, '\\')
+    if first_bs >= src.len {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+        out.push_bytes(src)
+        return out
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    out.push_bytes(src[0..first_bs])
+    let i: u64 = first_bs
+    while i < src.len {
+        let b: u8 = src[i]
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if i + 1 >= src.len {
+            out.push_byte('\\')
+            break
+        }
+        let c: u8 = src[i + 1]
+        i += 2
+        if c == 'a' { out.push_byte(7) }
+        else if c == 'b' { out.push_byte(8) }
+        else if c == 'f' { out.push_byte(12) }
+        else if c == 'n' { out.push_byte('\n') }
+        else if c == 'r' { out.push_byte('\r') }
+        else if c == 't' { out.push_byte('\t') }
+        else if c == 'v' { out.push_byte(11) }
+        else if c == '\\' { out.push_byte('\\') }
+        else if c == '"' { out.push_byte('"') }
+        else if c == '/' { out.push_byte('/') }
+        else if c >= '0' && c <= '7' {
+            let oct: u32 = (c - '0').to_u32()
+            let digits: u64 = 1
+            while digits < 3 && i < src.len && src[i] >= '0' && src[i] <= '7' {
+                oct = (oct << 3) | (src[i] - '0').to_u32()
+                i += 1
+                digits += 1
+            }
+            out.push_byte((oct & 0xffu32).to_u8())
+        } else if c == 'x' {
+            if i < src.len && hex_val(src[i]) < 16u32 {
+                let hx: u32 = hex_val(src[i])
+                i += 1
+                if i < src.len && hex_val(src[i]) < 16u32 {
+                    hx = (hx << 4) | hex_val(src[i])
+                    i += 1
+                }
+                out.push_byte((hx & 0xffu32).to_u8())
+            } else {
+                out.push_byte('x')
+            }
+        } else if c == 'u' {
+            if i < src.len && hex_val(src[i]) < 16u32 {
+                let ux: u32 = 0
+                let digits: u64 = 0
+                while digits < 8 && i < src.len && hex_val(src[i]) < 16u32 {
+                    ux = (ux << 4) | hex_val(src[i])
+                    i += 1
+                    digits += 1
+                }
+                let _ = out.push_scalar(ux)
+            } else {
+                out.push_byte('u')
+            }
+        } else {
+            if keep_unknown_backslash {
+                out.push_byte('\\')
+            }
+            out.push_byte(c)
+        }
+    }
+    out
+}

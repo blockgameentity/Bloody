@@ -1,0 +1,1780 @@
+/// Low-level RFC 8259 lexing, scanning, escape decoding, and zero-alloc value skipping.
+///
+/// Most callers should prefer `std.json.decode`, `std.json.Cursor`, `std.json.Doc`, or
+/// `std.json.Pull` (see the overview in `std/json.blood`); these primitives back `@derive(std.Json)`
+/// and custom JSON scanners.
+namespace std;
+
+/// Whether `c` is RFC 8259 §2 whitespace: space (`0x20`), tab (`0x09`), LF (`0x0A`), or CR (`0x0D`).
+@inline(always)
+pub fn std.json.is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Whether `c` is a single-letter RFC 8259 string escape after `\` (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`).
+@inline(always)
+pub fn std.json.is_simple_escape(c: u8) -> bool {
+    c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't'
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_ascii_digit_fast(c: u8) -> bool {
+    (c - '0') <= 9
+}
+
+@inline(always)
+priv fn needs_json_escape(c: u8) -> bool {
+    c < ' ' || c == '"' || c == '\\'
+}
+
+/// Whether `i` sits at a legal container delimiter after a number or literal token (`depth > 0`).
+@inline(always)
+priv fn json_at_value_end(bytes: [u8], i: u64) -> bool {
+    if i >= bytes.len { return true }
+    let c: u8 = bytes[i]
+    c == ',' || c == ']' || c == '}' || std.json.is_ws(c)
+}
+
+/// Whether `i` sits at EOF or RFC 8259 whitespace after a top-level scalar value (`depth == 0`).
+@inline(always)
+priv fn json_at_top_end(bytes: [u8], i: u64) -> bool {
+    if i >= bytes.len { return true }
+    std.json.is_ws(bytes[i])
+}
+
+/// Whether `i` sits at a legal top-level concatenated-JSON boundary after a scalar: EOF, RFC 8259
+/// whitespace, or the start of a self-delimiting document (`{`, `[`, `"`). Rejects container
+/// delimiters (`,`, `]`, `}`) and fused scalar tokens (`123true`, `truefalse`, `null0`).
+@inline(always)
+priv fn json_at_doc_end(bytes: [u8], i: u64) -> bool {
+    if i >= bytes.len { return true }
+    let c: u8 = bytes[i]
+    std.json.is_ws(c) || c == '{' || c == '[' || c == '"'
+}
+
+/// Scalar termination context: top-level document / concatenated stream (`depth == 0`) versus
+/// enclosed inside an array or object (`depth > 0`).
+@derive(Copy)
+priv enum ScalarDelim {
+    TopDoc,
+    InContainer,
+}
+
+@inline(always)
+priv fn delim_for_depth(depth: u64) -> ScalarDelim {
+    if depth == 0 { .TopDoc } else { .InContainer }
+}
+
+@inline(always)
+priv fn json_at_scalar_end(bytes: [u8], i: u64, delim: ScalarDelim) -> bool {
+    match delim {
+        .TopDoc => json_at_doc_end(bytes, i),
+        .InContainer => json_at_value_end(bytes, i),
+    }
+}
+
+/// Little-endian 4-byte patterns shared by full literal matching and EOF-prefix checks.
+priv const TRUE_WORD: u32 = 0x6575_7274
+priv const FALSE_TAIL_WORD: u32 = 0x6573_6c61
+priv const NULL_WORD: u32 = 0x6c6c_756e
+
+/// Whether `bytes[i..]` (`bytes.len() - i < 4`) is a prefix of little-endian `word`.
+@cold @overflow(wrap)
+priv fn matches_u32_prefix(bytes: [u8], i: u64, word: u32) -> bool {
+    let rem = bytes.len() - i
+    for j in 0..rem {
+        if bytes[i + j] != ((word >> (j.to_u32() * 8)) & 0xff).to_u8() { return false }
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_true_raw(bytes: [u8], i: u64) -> bool {
+    i <= bytes.len() && bytes.len() - i >= 4
+        && std.bytes.load_u32_le(bytes, i) == TRUE_WORD
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_false_raw(bytes: [u8], i: u64) -> bool {
+    i <= bytes.len() && bytes.len() - i >= 5 && bytes[i] == 'f'
+        && std.bytes.load_u32_le(bytes, i + 1) == FALSE_TAIL_WORD
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_null_raw(bytes: [u8], i: u64) -> bool {
+    i <= bytes.len() && bytes.len() - i >= 4
+        && std.bytes.load_u32_le(bytes, i) == NULL_WORD
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_true(bytes: [u8], i: u64) -> bool {
+    match_true_raw(bytes, i) && json_at_value_end(bytes, i + 4)
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_false(bytes: [u8], i: u64) -> bool {
+    match_false_raw(bytes, i) && json_at_value_end(bytes, i + 5)
+}
+
+@inline(always) @overflow(wrap)
+priv fn match_null(bytes: [u8], i: u64) -> bool {
+    match_null_raw(bytes, i) && json_at_value_end(bytes, i + 4)
+}
+
+/// SWAR stop mask (`"`, `\`, `< 0x20`, `>= 0x80`); bit 7 is set at the first stop lane.
+@inline @overflow(wrap)
+priv fn swar_stop(w: u64) -> u64 {
+    (((w ^ 0x2222_2222_2222_2222) - 0x0101_0101_0101_0101)
+        | ((w ^ 0x5c5c_5c5c_5c5c_5c5c) - 0x0101_0101_0101_0101)
+        | (w - 0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080
+}
+
+/// SWAR non-digit mask: bit 7 is set at the first lane outside `'0'..='9'`.
+@inline @overflow(wrap)
+priv fn swar_non_digits(w: u64) -> u64 {
+    ((w + 0x4646_4646_4646_4646) | (w - 0x3030_3030_3030_3030)) & 0x8080_8080_8080_8080
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_all_digits_u32(w: u32) -> bool {
+    (((w + 0x4646_4646) | (w - 0x3030_3030)) & 0x8080_8080) == 0
+}
+
+/// True iff all `len` bytes (`1 <= len <= 16`) at `bytes[from..from + len]` are ASCII digits.
+@inline(always) @overflow(wrap)
+priv fn is_all_digits_1_16(bytes: [u8], from: u64, len: u64) -> bool {
+    if len >= 8 {
+        (swar_non_digits(std.bytes.load_u64_le(bytes, from))
+            | swar_non_digits(std.bytes.load_u64_le(bytes, from + len - 8))) == 0
+    } else if len >= 4 {
+        swar_all_digits_u32(std.bytes.load_u32_le(bytes, from))
+            && swar_all_digits_u32(std.bytes.load_u32_le(bytes, from + len - 4))
+    } else {
+        let mid: u64 = len >> 1
+        let last: u64 = len - 1
+        is_ascii_digit_fast(bytes[from])
+            && is_ascii_digit_fast(bytes[from + mid])
+            && is_ascii_digit_fast(bytes[from + last])
+    }
+}
+
+/// Fast validator for plain RFC 8259 numbers without exponents (delegating 3-byte non-integers,
+/// exponents, and long fractions to [[scan_number_end]]).
+@inline @overflow(wrap)
+priv fn is_valid_plain_number_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    if n == 0 { return false }
+    let c0: u8 = bytes[0]
+    if n <= 3 {
+        if is_ascii_digit_fast(c0) {
+            if n == 1 || (c0 != '0' && is_ascii_digit_fast(bytes[1]) && (n == 2 || is_ascii_digit_fast(bytes[2]))) {
+                return true
+            }
+            return n == 3 && scan_number_end(bytes, 0) == 3
+        }
+        if c0 == '-' && n >= 2 {
+            let c1: u8 = bytes[1]
+            return is_ascii_digit_fast(c1) && (n == 2 || (c1 != '0' && is_ascii_digit_fast(bytes[2])))
+        }
+        return false
+    } else if n <= 8 && (c0 - '1') <= 8 {
+        let lo: u32 = std.bytes.load_u32_le(bytes, 0)
+        let hi: u32 = std.bytes.load_u32_le(bytes, n - 4)
+        if swar_all_digits_u32(lo) && swar_all_digits_u32(hi) { return true }
+    }
+    let i: u64 = if c0 == '-' { 1 } else { 0 }
+    if i >= n { return false }
+    let d0: u8 = bytes[i]
+    if !is_ascii_digit_fast(d0) { return false }
+    i += 1
+    if d0 != '0' {
+        i = std.json.digit_run_end(bytes, i)
+    }
+    if i == n { return true }
+    if bytes[i] == '.' {
+        let fs: u64 = i + 1
+        let rem: u64 = n - fs
+        if rem >= 1 && rem <= 16 && is_all_digits_1_16(bytes, fs, rem) { return true }
+    }
+    scan_number_end(bytes, 0) == n
+}
+
+@cold @overflow(wrap)
+priv fn skip_ws_slow(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = at
+    if i >= n { return i }
+    if n >= 32 && i <= n - 32 {
+        let lim: u64 = n - 32
+        let vsp: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vtab: simd<u8, 32> = std.simd.u8x32.splat(9u8)
+        let vnl: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let vcr: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let non0: u32 = ((v0 == vsp) | (v0 == vtab) | (v0 == vnl) | (v0 == vcr)).bitmask() ^ 0xffff_ffffu32
+        if non0 != 0u32 { return i + non0.trailing_zeros().to_u64() }
+        i += 32
+        if n >= 64 {
+            let lim64: u64 = n - 64
+            while i <= lim64 {
+                let a: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+                let b: simd<u8, 32> = std.simd.u8x32.load(bytes, i + 32)
+                let wa: simd<bool, 32> = (a == vsp) | (a == vtab) | (a == vnl) | (a == vcr)
+                let wb: simd<bool, 32> = (b == vsp) | (b == vtab) | (b == vnl) | (b == vcr)
+                if (wa & wb).bitmask() != 0xffff_ffffu32 {
+                    let ma: u32 = wa.bitmask() ^ 0xffff_ffffu32
+                    if ma != 0u32 { return i + ma.trailing_zeros().to_u64() }
+                    return i + 32 + (wb.bitmask() ^ 0xffff_ffffu32).trailing_zeros().to_u64()
+                }
+                i += 64
+            }
+        }
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+            let nonws: u32 = ((v == vsp) | (v == vtab) | (v == vnl) | (v == vcr)).bitmask() ^ 0xffff_ffffu32
+            if nonws != 0u32 { return i + nonws.trailing_zeros().to_u64() }
+            i += 32
+        }
+    }
+    while i < n && std.json.is_ws(bytes[i]) { i += 1 }
+    i
+}
+
+/// Scan one block of space indentation after a newline. Tabs, a mixed line
+/// ending, longer runs or short tails continue with the full RFC whitespace set.
+@inline(always) @overflow(wrap)
+priv fn skip_indent(bytes: [u8], p: u64) -> u64 {
+    let n: u64 = bytes.len
+    if n >= 32 && p <= n - 32 {
+        let non0 = (std.simd.u8x32.load(bytes, p) == std.simd.u8x32.splat(' ')).bitmask() ^ 0xffff_ffffu32
+        if non0 != 0u32 {
+            let j: u64 = p + non0.trailing_zeros().to_u64()
+            if bytes[j] > ' ' { return j }
+            return skip_ws_slow(bytes, j)
+        }
+        return skip_ws_slow(bytes, p + 32)
+    }
+    skip_ws_slow(bytes, p)
+}
+
+@inline(always) @overflow(wrap)
+pub fn std.json.skip_ws(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = bytes.len
+    if at >= n { return at }
+    let c: u8 = bytes[at]
+    if c > ' ' { return at }
+    if c == ' ' {
+        let p: u64 = at + 1
+        if p >= n || bytes[p] > ' ' { return p }
+        return skip_ws_slow(bytes, p)
+    }
+    if c == '\n' { return skip_indent(bytes, at + 1) }
+    skip_ws_slow(bytes, at)
+}
+
+/// First byte at or after `from` that ends a plain ASCII run of JSON string text (`"`, `\`,
+/// `< 0x20`, or `>= 0x80`), or `bytes.len` when none does.
+@overflow(wrap)
+priv fn stop_at_slow(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let at: u64 = from
+    if at >= n { return n }
+    if n >= 32 && at <= n - 32 {
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+        let v128: simd<u8, 32> = std.simd.u8x32.splat(128u8)
+        let x0: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+        let m0: u32 = ((x0 < v32) | (x0 == vq) | (x0 == vb) | (x0 >= v128)).bitmask()
+        if m0 != 0u32 { return at + m0.trailing_zeros().to_u64() }
+        at += 32
+        if n >= 64 {
+            let lim64: u64 = n - 64
+            while at <= lim64 {
+                let x0: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+                let x1: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 32)
+                let h0: simd<bool, 32> = (x0 < v32) | (x0 == vq) | (x0 == vb) | (x0 >= v128)
+                let h1: simd<bool, 32> = (x1 < v32) | (x1 == vq) | (x1 == vb) | (x1 >= v128)
+                if (h0 | h1).bitmask() != 0u32 {
+                    let m0: u32 = h0.bitmask()
+                    if m0 != 0u32 { return at + m0.trailing_zeros().to_u64() }
+                    return at + 32 + h1.bitmask().trailing_zeros().to_u64()
+                }
+                at += 64
+            }
+        }
+        let lim32: u64 = n - 32
+        while at <= lim32 {
+            let x: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+            let pm: u32 = ((x < v32) | (x == vq) | (x == vb) | (x >= v128)).bitmask()
+            if pm != 0u32 { return at + pm.trailing_zeros().to_u64() }
+            at += 32
+        }
+    }
+    if n >= 16 && at <= n - 16 {
+        let v: simd<i8, 16> = std.simd.i8x16.load(bytes, at)
+        let m16: u32 = ((v < std.simd.i8x16.splat(32i8))
+            | (v == std.simd.i8x16.splat(34i8))
+            | (v == std.simd.i8x16.splat(92i8))).bitmask()
+        if m16 != 0u32 { return at + m16.trailing_zeros().to_u64() }
+        at += 16
+    }
+    if n >= 8 && at <= n - 8 {
+        let hits: u64 = swar_stop(std.bytes.load_u64_le(bytes, at))
+        if hits != 0 { return at + (hits.trailing_zeros() >> 3) }
+        at += 8
+    }
+    while at < n {
+        let c: u8 = bytes[at]
+        if needs_json_escape(c) || c >= 128 { return at }
+        at += 1
+    }
+    n
+}
+
+@inline(always) @overflow(wrap)
+pub fn std.json.stop_at(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    if n >= 16 && from <= n - 16 {
+        let v: simd<i8, 16> = std.simd.i8x16.load(bytes, from)
+        let m16: u32 = ((v < std.simd.i8x16.splat(32i8))
+            | (v == std.simd.i8x16.splat(34i8))
+            | (v == std.simd.i8x16.splat(92i8))).bitmask()
+        if m16 != 0u32 { return from + m16.trailing_zeros().to_u64() }
+        return stop_at_slow(bytes, from + 16)
+    }
+    stop_at_slow(bytes, from)
+}
+
+priv const UNESCAPE_BAD: u32 = 0xffff_ffff;
+
+/// How scanners report a valid RFC 8259 token prefix interrupted by end of input.
+@derive(Copy)
+priv enum TruncMode {
+    /// Treat both malformed and incomplete tokens as invalid (public `std.json.lex` contract).
+    Raw,
+    /// Distinguish valid truncated prefixes from malformed input for value/key error reporting.
+    AsEnd,
+}
+
+/// Outcome of scanning one JSON string or number token.
+@derive(Copy)
+priv enum ScanOutcome {
+    /// Byte offset immediately past the token.
+    Complete(u64),
+    /// Valid token prefix interrupted by end of input.
+    Incomplete,
+    /// Malformed token syntax, invalid UTF-8, or disallowed surrogate escape.
+    Invalid,
+}
+
+/// Outcome of decoding one JSON backslash escape.
+@derive(Copy)
+priv enum EscapeOutcome {
+    /// Decoded Unicode scalar value.
+    Scalar(u32),
+    /// Valid escape prefix interrupted by end of input.
+    Incomplete,
+    /// Malformed escape or disallowed unpaired surrogate.
+    Invalid,
+}
+
+/// Expected UTF-16 range when validating a short (0..=3 hex digit) `\u` prefix at EOF.
+@derive(Copy)
+priv enum Hex4Role { Any, RejectLow, RequireLow }
+
+/// Classifies a partial (`end - at < 4`) `\uXXXX` hex payload at EOF.
+/// Returns `.Incomplete` if appending hex digits can satisfy `role`, else `.Invalid`.
+@cold @overflow(wrap)
+priv fn hex4_prefix_status(bytes: [u8], at: u64, end: u64, role: Hex4Role) -> EscapeOutcome {
+    let rem = end - at
+    let d0: u8 = 0
+    for j in 0..rem {
+        let d = std.enc.HEX_VALUES[bytes[at + j].to_u64()]
+        if d >= 16 { return .Invalid }
+        if j == 0 {
+            d0 = d
+            if (role is .RequireLow) && d != 13 { return .Invalid }
+        } else if j == 1 {
+            match role {
+                .Any => (),
+                .RejectLow => if d0 == 13 && d >= 12 { return .Invalid },
+                .RequireLow => if d < 12 { return .Invalid },
+            }
+        }
+    }
+    .Incomplete
+}
+
+/// The 16-bit value of the four ASCII hex digits at `at` (`\u`'s payload), or
+/// [[UNESCAPE_BAD]] when any of them is not one. One load per digit from
+/// [[std.enc.HEX_VALUES]], the one hex table (`0..=15` for either case, `255` otherwise).
+@inline(always) @overflow(wrap)
+priv fn decode_hex4_raw(bytes: [u8], at: u64) -> u32 {
+    let w: u32 = std.bytes.load_u32_le(bytes, at)
+    let d0: u8 = std.enc.HEX_VALUES[(w & 0xffu32).to_u64()]
+    let d1: u8 = std.enc.HEX_VALUES[((w >> 8u32) & 0xffu32).to_u64()]
+    let d2: u8 = std.enc.HEX_VALUES[((w >> 16u32) & 0xffu32).to_u64()]
+    let d3: u8 = std.enc.HEX_VALUES[(w >> 24u32).to_u64()]
+    if (d0 | d1 | d2 | d3) >= 16 { return UNESCAPE_BAD }
+    (d0.to_u32() << 12) | (d1.to_u32() << 8) | (d2.to_u32() << 4) | d3.to_u32()
+}
+
+/// Decodes four ASCII hex digits starting at `bytes[at]` as a 16-bit value (`0..=0xffff`),
+/// returning `None` when fewer than four bytes remain or any byte is not a hex digit.
+@inline @overflow(wrap)
+pub fn std.json.decode_hex4(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len || bytes.len - at < 4 { return .None }
+    let v: u32 = decode_hex4_raw(bytes, at)
+    if v == UNESCAPE_BAD { .None } else { .Some(v) }
+}
+
+/// How JSON escape decoding handles an unpaired UTF-16 surrogate (`\uD800..\uDFFF`).
+@derive(std.Eq, std.Show, Copy)
+pub enum std.json.Surrogates {
+    /// Replace each unpaired high or low surrogate with `U+FFFD` (RFC 8259 / `std.json.decode`).
+    Replace,
+    /// Refuse any unpaired high or low surrogate as invalid.
+    Reject,
+}
+
+/// One decoded JSON backslash escape: its Unicode scalar `cp` and the byte offset `next` past it.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.json.DecodedEscape {
+    pub cp: u32,
+    pub next: u64,
+}
+
+/// Decodes one JSON backslash escape in `bytes[i..end]`, where `end` is `raw_end` clamped to
+/// `bytes.len()`, moving `i` past it (including a paired low surrogate). Returns `.Scalar(cp)`,
+/// `.Incomplete` on a valid prefix at `end` when `mode` is `.AsEnd`, or `.Invalid` when malformed.
+/// Under `Surrogates.Replace` with `.AsEnd`, a trailing high surrogate returns `.Scalar(0xfffd)`
+/// after the first 6 bytes; only `Surrogates.Reject` returns `.Incomplete` while waiting on the
+/// low surrogate.
+@inline(always) @overflow(wrap)
+priv fn decode_escape_scan(
+    bytes: [u8],
+    mut i: u64,
+    raw_end: u64,
+    surrogates: std.json.Surrogates,
+    mode: TruncMode,
+) -> EscapeOutcome {
+    let end = if raw_end < bytes.len() { raw_end } else { bytes.len() }
+    if i >= end { return .Invalid }
+    if end - i < 2 {
+        return if mode is .AsEnd { .Incomplete } else { .Invalid }
+    }
+    let c = bytes[i + 1]
+    if c != 'u' {
+        i += 2
+        return if c == '"' || c == '\\' || c == '/' { .Scalar(c.to_u32()) }
+            else if c == 'n' { .Scalar(10) }
+            else if c == 't' { .Scalar(9) }
+            else if c == 'r' { .Scalar(13) }
+            else if c == 'b' { .Scalar(8) }
+            else if c == 'f' { .Scalar(12) }
+            else { .Invalid }
+    }
+    if end - i < 6 {
+        if mode is .Raw { return .Invalid }
+        let role: Hex4Role = if surrogates is .Reject { .RejectLow } else { .Any }
+        return hex4_prefix_status(bytes, i + 2, end, role)
+    }
+    let hi = decode_hex4_raw(bytes, i + 2)
+    if hi == UNESCAPE_BAD { return .Invalid }
+    i += 6
+    if hi < 0xd800 || hi >= 0xe000 { return .Scalar(hi) }
+    let lone: EscapeOutcome = if surrogates is .Reject { .Invalid } else { .Scalar(0xfffd) }
+    if hi >= 0xdc00 { return lone }
+    if end - i < 6 {
+        if (mode is .AsEnd) && (surrogates is .Reject) {
+            if i == end { return .Incomplete }
+            if bytes[i] != '\\' { return .Invalid }
+            if end - i == 1 { return .Incomplete }
+            if bytes[i + 1] != 'u' { return .Invalid }
+            return hex4_prefix_status(bytes, i + 2, end, .RequireLow)
+        }
+        return lone
+    }
+    if bytes[i] != '\\' || bytes[i + 1] != 'u' { return lone }
+    let lo = decode_hex4_raw(bytes, i + 2)
+    if lo < 0xdc00 || lo >= 0xe000 { return lone }
+    i += 6
+    .Scalar(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+}
+
+@inline @overflow(wrap)
+priv fn decode_escape_with(
+    bytes: [u8],
+    mut i: u64,
+    raw_end: u64,
+    surrogates: std.json.Surrogates,
+) -> u32 {
+    match decode_escape_scan(bytes, mut i, raw_end, surrogates, .Raw) {
+        .Scalar(cp) => cp,
+        .Incomplete | .Invalid => UNESCAPE_BAD,
+    }
+}
+
+/// The Unicode scalar a `\` escape at `i` stands for, moving `i` past it (`\u` surrogate pairs
+/// whole), or [[UNESCAPE_BAD]] when malformed or truncated. Unpaired surrogates become `U+FFFD`.
+@inline @overflow(wrap)
+priv fn decode_escape(bytes: [u8], mut i: u64, end: u64) -> u32 {
+    decode_escape_with(bytes, mut i, end, .Replace)
+}
+
+/// Decodes one JSON backslash escape starting at `bytes[at]`, returning `None` when `at` is out
+/// of bounds, `bytes[at]` is not `\`, the escape is unknown/truncated/non-hex, or an unpaired
+/// surrogate is rejected under `surrogates`.
+@inline @overflow(wrap)
+pub fn std.json.decode_escape_at(
+    bytes: [u8],
+    at: u64,
+    surrogates: std.json.Surrogates,
+) -> Option<std.json.DecodedEscape> {
+    if at >= bytes.len || bytes[at] != '\\' { return .None }
+    let next: u64 = at
+    let cp: u32 = decode_escape_with(bytes, mut next, bytes.len, surrogates)
+    if cp == UNESCAPE_BAD { .None } else { .Some(std.json.DecodedEscape { cp, next }) }
+}
+
+/// Where the string whose `"` is at `at` ends, past its closing `"`; `at` itself when it
+/// doesn't close or holds a raw control byte.
+@overflow(wrap)
+priv fn string_end_from(bytes: [u8], at: u64, from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = from
+    loop {
+        let j: u64 = std.json.find_escape(bytes, i)
+        if j >= n { break at }
+        let c: u8 = bytes[j]
+        if c == '"' { break j + 1 }
+        if c < ' ' || j + 1 >= n || bytes[j + 1] < ' ' { break at }
+        i = j + 2
+        while i < n && bytes[i] == '\\' {
+            if i + 1 >= n || bytes[i + 1] < ' ' { return at }
+            i += 2
+        }
+    }
+}
+
+/// Result of validating one quoted JSON string: `end` is the byte offset past its closing `"`,
+/// and `has_escape` is true when the body contains at least one backslash escape.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.json.StringSpan {
+    pub end: u64,
+    pub has_escape: bool,
+}
+
+/// Shared string validator from `first_stop` to the closing `"`. Distinguishes `.Incomplete`
+/// from `.Invalid` when `mode` is `.AsEnd` (constant-folded away for `.Raw` callers).
+@inline(always) @overflow(wrap)
+priv fn scan_string_core(
+    bytes: [u8],
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+    mode: TruncMode,
+    mut has_escape: bool,
+) -> ScanOutcome {
+    let n = bytes.len()
+    let i = first_stop
+    while i < n {
+        let c = bytes[i]
+        if c == '"' { return .Complete(i + 1) }
+        if c < ' ' { return .Invalid }
+        if c == '\\' {
+            has_escape = true
+            while i < n && bytes[i] == '\\' {
+                if n - i < 2 {
+                    return if mode is .AsEnd { .Incomplete } else { .Invalid }
+                }
+                let e = bytes[i + 1]
+                if e != 'u' {
+                    if !std.json.is_simple_escape(e) { return .Invalid }
+                    i += 2
+                } else if (surrogates is .Replace) && (mode is .Raw) {
+                    if n - i < 6 || decode_hex4_raw(bytes, i + 2) == UNESCAPE_BAD {
+                        return .Invalid
+                    }
+                    i += 6
+                } else {
+                    match decode_escape_scan(bytes, mut i, n, surrogates, mode) {
+                        .Scalar => (),
+                        .Incomplete => return .Incomplete,
+                        .Invalid => return .Invalid,
+                    }
+                }
+            }
+            if i < n && bytes[i] != '"' { i = std.json.stop_at(bytes, i) }
+        } else {
+            let j = std.json.find_escape(bytes, i)
+            if j >= n {
+                if mode is .Raw { return .Invalid }
+                let tail = bytes[i..n]
+                let safe = std.bytes.utf8_safe_prefix_len(tail, tail.len())
+                return if json_is_valid_utf8(tail[0..safe]) { .Incomplete } else { .Invalid }
+            }
+            if bytes[j] < ' ' || !json_is_valid_utf8(bytes[i..j]) { return .Invalid }
+            if bytes[j] == '"' { return .Complete(j + 1) }
+            i = j
+        }
+    }
+    if mode is .AsEnd { .Incomplete } else { .Invalid }
+}
+
+/// Validates escapes (including surrogate pairs) and UTF-8 from `first_stop` to the closing `"`,
+/// returning the byte offset past `"` or `at` when unclosed or invalid per RFC 8259.
+@overflow(wrap)
+priv fn valid_string_end_from(
+    bytes: [u8],
+    at: u64,
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+    mut has_escape: bool,
+) -> u64 {
+    match scan_string_core(bytes, first_stop, surrogates, .Raw, mut has_escape) {
+        .Complete(end) => end,
+        .Incomplete | .Invalid => at,
+    }
+}
+
+@overflow(wrap)
+priv fn scan_string_slow_as_end(
+    bytes: [u8],
+    first_stop: u64,
+    surrogates: std.json.Surrogates,
+) -> ScanOutcome {
+    let _has = false
+    scan_string_core(bytes, first_stop, surrogates, .AsEnd, mut _has)
+}
+
+/// Scans one quoted JSON string at `bytes[at..]`, distinguishing complete, truncated, and invalid.
+@inline @overflow(wrap)
+priv fn scan_string_status(
+    bytes: [u8],
+    at: u64,
+    surrogates: std.json.Surrogates,
+) -> ScanOutcome {
+    let n = bytes.len()
+    if at >= n || bytes[at] != '"' { return .Invalid }
+    let stop = std.json.stop_at(bytes, at + 1)
+    if stop >= n { return .Incomplete }
+    if bytes[stop] == '"' { return .Complete(stop + 1) }
+    scan_string_slow_as_end(bytes, stop, surrogates)
+}
+
+/// Validates one quoted JSON string opening at `bytes[at]` without allocating: rejects raw
+/// control bytes (`< 0x20`), invalid or truncated escapes, invalid UTF-8, unclosed quotes, and
+/// unpaired surrogate escapes when `surrogates` is `Surrogates.Reject`.
+@inline @overflow(wrap)
+pub fn std.json.scan_string_span(
+    bytes: [u8],
+    at: u64,
+    surrogates: std.json.Surrogates,
+) -> Option<std.json.StringSpan> {
+    let n: u64 = bytes.len
+    if at >= n || bytes[at] != '"' { return .None }
+    let stop: u64 = std.json.stop_at(bytes, at + 1)
+    if stop < n && bytes[stop] == '"' {
+        return .Some(std.json.StringSpan { end: stop + 1, has_escape: false })
+    }
+    let has_escape: bool = false
+    let end: u64 = valid_string_end_from(bytes, at, stop, surrogates, mut has_escape)
+    if end == at { .None } else { .Some(std.json.StringSpan { end, has_escape }) }
+}
+
+/// Offset past the closing `"` of a validated JSON string at `at`, or `at` on invalid/unclosed input.
+@inline(always) @overflow(wrap)
+priv fn lex_str_end_with(bytes: [u8], at: u64, surrogates: std.json.Surrogates) -> u64 {
+    let stop: u64 = std.json.stop_at(bytes, at + 1)
+    if stop < bytes.len && bytes[stop] == '"' {
+        stop + 1
+    } else {
+        let _has: bool = false
+        valid_string_end_from(bytes, at, stop, surrogates, mut _has)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lex_str_end(bytes: [u8], at: u64) -> u64 {
+    lex_str_end_with(bytes, at, .Replace)
+}
+
+@cold @overflow(wrap)
+priv fn digit_run_end_slow(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = from
+    while n >= 8 && i <= n - 8 {
+        let bad: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, i))
+        if bad != 0 { return i + (bad.trailing_zeros() >> 3) }
+        i += 8
+    }
+    while i < n && is_ascii_digit_fast(bytes[i]) { i += 1 }
+    i
+}
+
+/// End of the run of ASCII digits at `start`: peels up to two 8-byte SWAR words inline and sends
+/// runs past 16 digits or within 15 bytes of EOF to `digit_run_end_slow`.
+@inline @overflow(wrap)
+priv fn std.json.digit_run_end(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len
+    if start <= n && n - start >= 16 {
+        let bad0: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, start))
+        if bad0 != 0 { return start + (bad0.trailing_zeros() >> 3) }
+        let bad1: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, start + 8))
+        if bad1 != 0 { return start + 8 + (bad1.trailing_zeros() >> 3) }
+        return digit_run_end_slow(bytes, start + 16)
+    } else if start <= n && n - start >= 8 {
+        let bad0: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, start))
+        if bad0 != 0 { return start + (bad0.trailing_zeros() >> 3) }
+        return digit_run_end_slow(bytes, start + 8)
+    }
+    digit_run_end_slow(bytes, start)
+}
+
+/// Whether a fractional-digit scan must consume at least one digit.
+@derive(Copy)
+priv enum FractionDigits { Required, Optional }
+
+@cold @overflow(wrap)
+priv fn scan_number_exp(bytes: [u8], at: u64) -> ScanOutcome {
+    let n = bytes.len()
+    let i = at + 1
+    if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+    let es = i
+    i = std.json.digit_run_end(bytes, es)
+    if i == es {
+        if i == n { .Incomplete } else { .Invalid }
+    } else { .Complete(i) }
+}
+
+@cold @overflow(wrap)
+priv fn scan_number_frac_slow(bytes: [u8], fs: u64, digits: FractionDigits) -> ScanOutcome {
+    let n = bytes.len()
+    let i = std.json.digit_run_end(bytes, fs)
+    if (digits is .Required) && i == fs {
+        return if i == n { .Incomplete } else { .Invalid }
+    }
+    if i < n && (bytes[i] | 32) == 'e' { return scan_number_exp(bytes, i) }
+    .Complete(i)
+}
+
+@cold @overflow(wrap)
+priv fn scan_number_int_slow(bytes: [u8], from: u64) -> ScanOutcome {
+    let n = bytes.len()
+    let i = std.json.digit_run_end(bytes, from)
+    if i < n && bytes[i] == '.' {
+        return scan_number_frac_slow(bytes, i + 1, .Required)
+    }
+    if i < n && (bytes[i] | 32) == 'e' { return scan_number_exp(bytes, i) }
+    .Complete(i)
+}
+
+/// Shared RFC 8259 number scanner returning `.Complete(end)` (`end > at`), `.Incomplete` when a
+/// required digit is cut off at EOF, or `.Invalid` when malformed (including `at >= bytes.len()`).
+@inline(always) @overflow(wrap)
+priv fn scan_number_core(bytes: [u8], at: u64) -> ScanOutcome {
+    let n = bytes.len()
+    if at >= n { return .Invalid }
+    let i = if bytes[at] == '-' { at + 1 } else { at }
+    if i >= n { return .Incomplete }
+    let d0 = bytes[i]
+    if !is_ascii_digit_fast(d0) { return .Invalid }
+    i += 1
+    let v0: simd<u8, 16> = std.simd.u8x16.splat(48)
+    let v10: simd<u8, 16> = std.simd.u8x16.splat(10)
+    if d0 != '0' {
+        if n - i < 16 { return scan_number_int_slow(bytes, i) }
+        let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
+        let non = ((v - v0) >= v10).bitmask()
+        if non != 0 {
+            i += non.trailing_zeros().to_u64()
+        } else {
+            i += 16
+            if i < n && is_ascii_digit_fast(bytes[i]) { i += 1 }
+            if i < n && is_ascii_digit_fast(bytes[i]) { i += 1 }
+            if i < n && is_ascii_digit_fast(bytes[i]) {
+                return scan_number_int_slow(bytes, i + 1)
+            }
+        }
+    }
+    if i < n && bytes[i] == '.' {
+        let fs = i + 1
+        if n - fs < 16 { return scan_number_frac_slow(bytes, fs, .Required) }
+        let v: simd<u8, 16> = std.simd.u8x16.load(bytes, fs)
+        let non = ((v - v0) >= v10).bitmask()
+        if non == 0 { return scan_number_frac_slow(bytes, fs + 16, .Optional) }
+        if (non & 1) != 0 { return .Invalid }
+        i = fs + non.trailing_zeros().to_u64()
+    }
+    if i < n && (bytes[i] | 32) == 'e' { return scan_number_exp(bytes, i) }
+    .Complete(i)
+}
+
+/// Scans `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?` at `at`, returning the end offset
+/// (`> at`) or `0` when the prefix is not a valid RFC 8259 number grammar.
+/// Scans up to 16 digits per integer/fraction via `u8x16` and calls `@cold` helpers on
+/// `>= 20`-digit integers, `>= 16`-digit fractions, exponents, or `< 16`-byte EOF tails to keep
+/// the hot path compact without `vzeroupper`.
+@inline @overflow(wrap)
+priv fn scan_number_end(bytes: [u8], at: u64) -> u64 {
+    match scan_number_core(bytes, at) {
+        .Complete(end) => end,
+        .Incomplete | .Invalid => 0,
+    }
+}
+
+/// Shared tokenizer for `bytes[at..]` after whitespace. Leaves `at` at the token start on
+/// `Other` or `End` (at EOF when no token starts). Under `TruncMode.AsEnd`, a valid unfinished
+/// prefix under `surrogates` reports `End`, while a closed string remains `Str` even if it holds
+/// an unpaired surrogate.
+@inline(always) @overflow(wrap)
+priv fn lex_token_with(
+    bytes: [u8],
+    mut at: u64,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+    mode: TruncMode,
+) -> std.json.Token {
+    let i = std.json.skip_ws(bytes, at)
+    at = i
+    let n = bytes.len()
+    if i >= n { return .End }
+    let c = bytes[i]
+    if c == '{' { at = i + 1; .Open }
+    else if c == '}' { at = i + 1; .Close }
+    else if c == '[' { at = i + 1; .OpenList }
+    else if c == ']' { at = i + 1; .CloseList }
+    else if c == ',' { at = i + 1; .Comma }
+    else if c == ':' { at = i + 1; .Colon }
+    else if c == '"' {
+        match mode {
+            .Raw => {
+                let end = lex_str_end(bytes, i)
+                if end == i { .Other } else { at = end; .Str }
+            },
+            .AsEnd => match scan_string_status(bytes, i, surrogates) {
+                .Complete(end) => { at = end; .Str },
+                .Incomplete => .End,
+                .Invalid => if surrogates is .Reject {
+                    let end = lex_str_end(bytes, i)
+                    if end != i { at = end; .Str } else { .Other }
+                } else { .Other },
+            },
+        }
+    } else if c == '-' || is_ascii_digit_fast(c) {
+        match scan_number_core(bytes, i) {
+            .Complete(end) => if json_at_scalar_end(bytes, end, delim) {
+                at = end
+                .Number
+            } else { .Other },
+            .Incomplete => if mode is .AsEnd { .End } else { .Other },
+            .Invalid => .Other,
+        }
+    } else if c == 't' {
+        if match_true_raw(bytes, i) && json_at_scalar_end(bytes, i + 4, delim) {
+            at = i + 4; .True
+        } else if (mode is .AsEnd) && n - i < 4 && matches_u32_prefix(bytes, i, TRUE_WORD) {
+            .End
+        } else { .Other }
+    } else if c == 'f' {
+        if match_false_raw(bytes, i) && json_at_scalar_end(bytes, i + 5, delim) {
+            at = i + 5; .False
+        } else if (mode is .AsEnd) && n - i < 5
+            && matches_u32_prefix(bytes, i + 1, FALSE_TAIL_WORD)
+        {
+            .End
+        } else { .Other }
+    } else if c == 'n' {
+        if match_null_raw(bytes, i) && json_at_scalar_end(bytes, i + 4, delim) {
+            at = i + 4; .Null
+        } else if (mode is .AsEnd) && n - i < 4 && matches_u32_prefix(bytes, i, NULL_WORD) {
+            .End
+        } else { .Other }
+    } else {
+        .Other
+    }
+}
+
+/// The token at `at`, after whitespace, moving `at` past it under `delim`'s scalar boundary rule
+/// (to the token on `Other`, to the end on `End`).
+@overflow(wrap)
+priv fn lex_with_delim(bytes: [u8], mut at: u64, delim: ScalarDelim) -> std.json.Token {
+    lex_token_with(bytes, mut at, delim, .Replace, .Raw)
+}
+
+/// The token at `at`, after whitespace, moving `at` past it (to the token on `Other`, to the
+/// end on `End`).
+pub fn std.json.lex(bytes: [u8], mut at: u64) -> std.json.Token {
+    lex_with_delim(bytes, mut at, .InContainer)
+}
+
+/// Tokenizes a value-position error for `std.json` sub-modules, mapping EOF prefixes to `End`.
+@cold
+priv fn std.json.lex_value_token(bytes: [u8], mut at: u64) -> std.json.Token {
+    lex_token_with(bytes, mut at, .InContainer, .Replace, .AsEnd)
+}
+
+/// Returns `End` if `bytes[pos..]` is a valid truncated string under `surrogates`, else `fallback`.
+@cold
+priv fn std.json.bad_str_token(
+    bytes: [u8], pos: u64, surrogates: std.json.Surrogates, fallback: std.json.Token,
+) -> std.json.Token {
+    match scan_string_status(bytes, pos, surrogates) {
+        .Incomplete => .End,
+        .Complete(_) | .Invalid => fallback,
+    }
+}
+
+@cold
+priv fn json_bad_str_at(
+    bytes: [u8], pos: u64, expected: str, surrogates: std.json.Surrogates,
+) -> std.json.Bad {
+    let found = std.json.bad_str_token(bytes, pos, surrogates, .Other)
+    std.json.Bad { at: pos, field: .None, expected: expected.clone(), found }
+}
+
+@cold
+priv fn json_bad_punct_at_delim(
+    bytes: [u8], mut at: u64, pos: u64, expected: str, delim: ScalarDelim,
+) -> std.json.Bad {
+    at = pos
+    std.json.Bad {
+        at: pos,
+        field: .None,
+        expected: expected.clone(),
+        found: lex_with_delim(bytes, mut at, delim),
+    }
+}
+
+@cold
+priv fn json_bad_punct_at(bytes: [u8], mut at: u64, pos: u64, expected: str) -> std.json.Bad {
+    json_bad_punct_at_delim(bytes, mut at, pos, expected, .InContainer)
+}
+
+@cold
+priv fn json_bad_at_delim_with(
+    bytes: [u8], mut at: u64, pos: u64, expected: str,
+    delim: ScalarDelim, surrogates: std.json.Surrogates,
+) -> std.json.Bad {
+    at = pos
+    let found = lex_token_with(bytes, mut at, delim, surrogates, .AsEnd)
+    std.json.Bad { at: pos, field: .None, expected: expected.clone(), found }
+}
+
+@cold
+priv fn json_bad_at_delim(
+    bytes: [u8], mut at: u64, pos: u64, expected: str, delim: ScalarDelim,
+) -> std.json.Bad {
+    json_bad_at_delim_with(bytes, mut at, pos, expected, delim, .Replace)
+}
+
+@cold
+priv fn json_bad_at(bytes: [u8], mut at: u64, pos: u64, expected: str) -> std.json.Bad {
+    json_bad_at_delim_with(bytes, mut at, pos, expected, .InContainer, .Replace)
+}
+
+@cold
+priv fn json_bad_depth(pos: u64, is_obj: bool) -> std.json.Bad {
+    json_bad_depth_at(pos, is_obj, std.json.MAX_DEPTH)
+}
+
+/// The same refusal for a reader given its own nesting ceiling: the message names the ceiling it
+/// enforced, so a limit and the sentence about it can never disagree.
+@cold
+priv fn json_bad_depth_at(pos: u64, is_obj: bool, cap: u64) -> std.json.Bad {
+    std.json.Bad {
+        at: pos,
+        field: .None,
+        expected: "at most ${cap} levels of nesting",
+        found: if is_obj { .Open } else { .OpenList },
+    }
+}
+
+/// Minimum slice length for delegating JSON UTF-8 validation to `std.bytes.is_valid_utf8`,
+/// matching `validate_utf8_nonascii`'s 35-byte SIMD entry threshold in `std/bytes.blood`
+/// (a 32-byte Keiser-Lemire block plus 3-byte lookback; its guard also requires `n - at >= 16`).
+priv const JSON_UTF8_SIMD_MIN: u64 = 35u64;
+
+/// Validates RFC 3629 UTF-8 for short slices without the per-character `find_non_ascii`
+/// and `utf8_step` `Result` overhead of `std.bytes.validate_utf8` on dense non-ASCII text;
+/// delegates slices of at least `JSON_UTF8_SIMD_MIN` bytes to `std.bytes.is_valid_utf8`.
+@overflow(wrap)
+priv fn json_is_valid_utf8(s: [u8]) -> bool {
+    let n: u64 = s.len
+    if n >= JSON_UTF8_SIMD_MIN { return std.bytes.is_valid_utf8(s) }
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s[i]
+        if c < 0x80u8 {
+            i += 1
+            while n - i >= 8 {
+                let hi: u64 = std.bytes.load_u64_le(s, i) & 0x8080_8080_8080_8080u64
+                if hi != 0 { i += hi.trailing_zeros() >> 3; break }
+                i += 8
+            }
+        } else if (c - 0xe1u8) <= 11u8 {
+            while n - i >= 3 && (s[i] - 0xe1u8) <= 11u8 {
+                if s[i + 1].to_i8() >= -64i8 || s[i + 2].to_i8() >= -64i8 { return false }
+                i += 3
+            }
+            if i < n && (s[i] - 0xe1u8) <= 11u8 { return false }
+        } else if c < 0xe0u8 {
+            if c < 0xc2u8 { return false }
+            while n - i >= 2 && (s[i] - 0xc2u8) <= 29u8 {
+                if s[i + 1].to_i8() >= -64i8 { return false }
+                i += 2
+            }
+            if i < n && (s[i] - 0xc2u8) <= 29u8 { return false }
+        } else if c < 0xf0u8 {
+            if n - i < 3 { return false }
+            let c1: u8 = s[i + 1]
+            if c1.to_i8() >= -64i8 || s[i + 2].to_i8() >= -64i8 { return false }
+            if (c == 0xe0u8 && c1 < 0xa0u8) || (c == 0xedu8 && c1 >= 0xa0u8) { return false }
+            i += 3
+        } else {
+            if c > 0xf4u8 || n - i < 4 { return false }
+            let c1: u8 = s[i + 1]
+            if c1.to_i8() >= -64i8 || s[i + 2].to_i8() >= -64i8 || s[i + 3].to_i8() >= -64i8 { return false }
+            if (c == 0xf0u8 && c1 < 0x90u8) || (c == 0xf4u8 && c1 >= 0x90u8) { return false }
+            i += 4
+        }
+    }
+    true
+}
+
+/// SWAR non-decimal mask for lanes already XORed with `0x30`: a non-zero high nibble at the first
+/// lane outside `0..=9`, forwarded from `std/parse.blood` for `std.json` sub-modules.
+@inline(always)
+priv fn std.json.swar8_non_dec(d: u64) -> u64 { swar8_non_dec(d) }
+
+/// Converts eight little-endian digit lanes in `0..=9`, already XORed with `0x30`, into a `u64`,
+/// forwarded from `std/parse.blood` for `std.json` sub-modules.
+@inline(always)
+priv fn std.json.swar8_dec(d: u64) -> u64 { swar8_dec(d) }
+
+priv const JSON_POW10_U64: [u64; 9] = [
+    1u64, 10u64, 100u64, 1000u64, 10000u64,
+    100000u64, 1000000u64, 10000000u64, 100000000u64,
+]
+
+/// Strictly lower (`nextDown(10^-k)`) and upper (`nextUp(10^-k)`) IEEE-754 `f64` bit patterns
+/// bounding `10^-k` for `k in 0..=8` (exact `1.0` at `k == 0`).
+priv const JSON_INV_POW10_LO: [u64; 9] = [
+    0x3ff0000000000000u64, 0x3fb9999999999999u64, 0x3f847ae147ae147au64,
+    0x3f50624dd2f1a9fbu64, 0x3f1a36e2eb1c432cu64, 0x3ee4f8b588e368f0u64,
+    0x3eb0c6f7a0b5ed8cu64, 0x3e7ad7f29abcaf47u64, 0x3e45798ee2308c39u64,
+]
+
+priv const JSON_INV_POW10_HI: [u64; 9] = [
+    0x3ff0000000000000u64, 0x3fb999999999999bu64, 0x3f847ae147ae147cu64,
+    0x3f50624dd2f1a9fdu64, 0x3f1a36e2eb1c432eu64, 0x3ee4f8b588e368f2u64,
+    0x3eb0c6f7a0b5ed8eu64, 0x3e7ad7f29abcaf49u64, 0x3e45798ee2308c3bu64,
+]
+
+/// Scans an optional `.` plus fractional digits at `i0` with accumulated integer significand
+/// `w0`, returning `(next_i, w, frac_used, truncated)` where `truncated` marks a fraction with
+/// more than 8 digits (so `w + 1` bounds the upper endpoint). Returns `(0, 0, 0, false)` on a
+/// trailing dot, a non-digit after `.`, or fewer than 8 bytes remaining so the caller falls back
+/// to `std.num.parse_f32_bytes`. Callers pass `i0 >= start + 1 >= 1` (the leading integer digit
+/// was already consumed), so `next_i == 0` is disjoint from every valid post-digit offset.
+@inline(always) @overflow(wrap)
+priv fn try_parse_f32_frac(bytes: [u8], n: u64, i0: u64, w0: u64) -> (u64, u64, u64, bool) {
+    let i: u64 = i0
+    let w: u64 = w0
+    let frac_used: u64 = 0
+    let truncated: bool = false
+    if i < n && bytes[i] == '.' {
+        i += 1
+        if i >= n || !is_ascii_digit_fast(bytes[i]) || n - i < 8 { return (0u64, 0u64, 0u64, false) }
+        let raw: u64 = std.bytes.load_u64_le(bytes, i)
+        let bad: u64 = swar_non_digits(raw)
+        if bad == 0 {
+            w = w * 100_000_000 + swar8_dec(raw ^ 0x3030_3030_3030_3030)
+            i += 8
+            frac_used = 8
+            if n - i >= 8 {
+                let bad2: u64 = swar_non_digits(std.bytes.load_u64_le(bytes, i))
+                if bad2 != 0 {
+                    let k2: u64 = bad2.trailing_zeros() >> 3
+                    if k2 != 0 { truncated = true; i += k2 }
+                } else {
+                    truncated = true
+                    i = std.json.digit_run_end(bytes, i + 8)
+                }
+            } else {
+                let j: u64 = std.json.digit_run_end(bytes, i)
+                if j > i { truncated = true; i = j }
+            }
+        } else {
+            let k: u64 = bad.trailing_zeros() >> 3
+            let df: u64 = (raw ^ 0x3030_3030_3030_3030u64) << (((8 - k) << 3) & 63)
+            w = w * JSON_POW10_U64[k] + swar8_dec(df)
+            i += k
+            frac_used = k
+        }
+    }
+    (i, w, frac_used, truncated)
+}
+
+/// Single-pass, provably single-rounded RFC 8259 `f32` parser for plain decimals at `start`
+/// (no leading whitespace, 1..=7 integer digits, optional fraction, no exponent). Uses directed
+/// `f64` interval bounds and accepts only when both endpoints round to the identical `f32` bit
+/// pattern; returns `next_at >= 1` on success or `0` to fall back to `std.num.parse_f32_bytes`.
+@inline(always) @overflow(wrap)
+priv fn try_parse_f32_in(bytes: [u8], start: u64, mut out: f32) -> u64 {
+    let n: u64 = bytes.len
+    if start >= n { return 0 }
+    let neg: bool = bytes[start] == '-'
+    let i: u64 = if neg { start + 1 } else { start }
+    if i >= n { return 0 }
+    let c0: u8 = bytes[i] - '0'
+    if c0 > 9 { return 0 }
+    let w: u64 = c0.to_u64()
+    i += 1
+    if c0 != 0 {
+        let int_lim: u64 = if n - i >= 6 { i + 6 } else { n }
+        while i < int_lim {
+            let d: u8 = bytes[i] - '0'
+            if d > 9 { break }
+            w = w * 10 + d.to_u64()
+            i += 1
+        }
+    }
+    let (i2, w2, frac_used, truncated) = try_parse_f32_frac(bytes, n, i, w)
+    if i2 == 0 { return 0 }
+    i = i2
+    w = w2
+    if w == 0 || !json_at_value_end(bytes, i) { return 0 }
+    let w_hi: u64 = if truncated { w + 1u64 } else { w }
+    let m_lo: f64 = w.to_i64().to_f64() * std.f64.from_bits(JSON_INV_POW10_LO[frac_used])
+    let m_hi: f64 = w_hi.to_i64().to_f64() * std.f64.from_bits(JSON_INV_POW10_HI[frac_used])
+    let lo_b: u32 = std.f64.from_bits(m_lo.to_bits() - 1u64).to_f32().to_bits()
+    let hi_b: u32 = std.f64.from_bits(m_hi.to_bits() + 1u64).to_f32().to_bits()
+    if lo_b == hi_b {
+        let sign_bit: u32 = if neg { 0x8000_0000u32 } else { 0u32 }
+        out = std.f32.from_bits(lo_b | sign_bit)
+        return i
+    }
+    0
+}
+
+/// Accumulates contiguous ASCII decimal digits in `bytes` starting after `int_start` into `v`
+/// up to 19 total digits from `int_start`. Peels two scalar digits for 1..=3-digit numbers, then
+/// scans 8-byte SWAR chunks while at least 8 bytes and 8 digit slots remain, finishing with a
+/// scalar tail. Callers ensure `bytes[int_start]` is `'1'..='9'` (already in `v`), so `v` stays
+/// strictly below `10^19 < 2^64`. Returns the first non-digit index or
+/// `min(bytes.len, int_start + 19)`.
+@inline(always) @overflow(wrap)
+priv fn json_scan_digits_swar(bytes: [u8], int_start: u64, mut v: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = int_start + 1
+    if i >= n { return i }
+    let d1: u8 = bytes[i] - '0'
+    if d1 > 9 { return i }
+    v = v * 10 + d1.to_u64()
+    i += 1
+    if i >= n { return i }
+    let d2: u8 = bytes[i] - '0'
+    if d2 > 9 { return i }
+    v = v * 10 + d2.to_u64()
+    i += 1
+    if i >= n || !is_ascii_digit_fast(bytes[i]) { return i }
+    while n >= 8 && i <= n - 8 && i - int_start <= 11 {
+        let d: u64 = std.bytes.load_u64_le(bytes, i) ^ 0x3030_3030_3030_3030u64
+        let bad = swar8_non_dec(d)
+        if bad != 0 {
+            let k: u64 = (bad.trailing_zeros() >> 3) & 7
+            if k != 0 {
+                let df: u64 = d << (((8 - k) << 3) & 63)
+                v = v * JSON_POW10_U64[k] + swar8_dec(df)
+                i += k
+            }
+            return i
+        }
+        v = v * 100_000_000 + swar8_dec(d)
+        i += 8
+    }
+    while i < n && i - int_start < 19 {
+        let d: u8 = bytes[i] - '0'
+        if d > 9 { break }
+        v = v * 10 + d.to_u64()
+        i += 1
+    }
+    i
+}
+
+/// Append decimal digits at `from` to the `nd` digits already in `w`.
+/// Returns (digits consumed, exact significand). Zero consumed means there
+/// were no digits or the combined run exceeded 19 digits. 10^19 - 1 fits in u64.
+@inline(always) @overflow(wrap)
+fn json_digits(bytes: [u8], from: u64, nd: u64, w: u64) -> (u64, u64) {
+    let n = bytes.len()
+    if from >= n || n - from < 16 { return json_digits_tail(bytes, from, nd, w) }
+    let digits = std.simd.u8x16.load(bytes, from) - std.simd.u8x16.splat('0')
+    let bad = (digits >= std.simd.u8x16.splat(10)).bitmask()
+    let k = (bad | 0x1_0000u32).trailing_zeros().to_u64()
+    if k == 0 || nd + k > 19 { return (0, 0) }
+    // The decimal parser's shuffle drops everything past the first non-digit
+    // and fills the leading lanes with zeroes. k == 16 gives the identity.
+    let aligned = digits.swizzle(std.simd.u8x16.load(SIMD_DEC_SHUF[0..32], k))
+    let value = w * DEC_POW10[k] + simd16_dec(aligned)
+    if k == 16 && from + 16 < n && is_ascii_digit_fast(bytes[from + 16]) {
+        let (tail, full) = json_digits_tail(bytes, from + 16, nd + 16, value)
+        if tail == 0 { return (0, 0) }
+        return (16 + tail, full)
+    }
+    (k, value)
+}
+
+/// Less than a vector left in the buffer, or extra digits after a full vector.
+@cold @overflow(wrap)
+priv fn json_digits_tail(bytes: [u8], from: u64, nd: u64, w0: u64) -> (u64, u64) {
+    let n = bytes.len()
+    let i = from
+    let w = w0
+    if i < n && n - i >= 8 {
+        let d = std.bytes.load_u64_le(bytes, i) ^ 0x3030_3030_3030_3030u64
+        let k = swar8_non_dec(d).trailing_zeros() >> 3
+        if k == 0 || nd + k > 19 { return (0, 0) }
+        w = w * JSON_POW10_U64[k] + swar8_dec(d << (((8 - k) << 3) & 63))
+        if k < 8 { return (k, w) }
+        i += 8
+    }
+    while i < n {
+        let d = bytes[i] - '0'
+        if d > 9 { break }
+        if nd + (i - from) >= 19 { return (0, 0) }
+        w = w * 10 + d.to_u64()
+        i += 1
+    }
+    (i - from, w)
+}
+
+/// Single-pass RFC 8259 `f64` parser at `start` (no leading whitespace, up to 19 decimal digits,
+/// 8-digit SWAR integer chunks and a 16-byte SIMD fraction, optional `1..=4`-digit exponent,
+/// and valid `delim`). Uses direct IEEE-754 integer-to-`f64` conversion whenever `exp == 0` (exact
+/// round-to-nearest-even for all `w < 10^19 < 2^64`, using signed `to_f64` up to `i64.MAX` and
+/// preserving `-0.0` via `sign_bit`), and `std.f64_from_parts` otherwise. Returns the end and writes a
+/// finite `out` on success. The slow parser handles errors, overflow and longer numbers.
+@inline(always) @overflow(wrap)
+priv fn try_parse_f64_in(bytes: [u8], start: u64, delim: ScalarDelim, mut out: f64) -> u64 {
+    let n: u64 = bytes.len
+    if start >= n { return 0 }
+    let neg: bool = bytes[start] == '-'
+    let i: u64 = if neg { start + 1 } else { start }
+    if i >= n { return 0 }
+    let c0: u8 = bytes[i] - '0'
+    if c0 > 9 { return 0 }
+    let int_start: u64 = i
+    let w: u64 = c0.to_u64()
+    // A digit after a lone zero or the 19th integer digit fails the final delimiter check.
+    if c0 != 0 {
+        i = json_scan_digits_swar(bytes, int_start, mut w)
+    } else {
+        i += 1
+    }
+    let exp: i64 = 0
+    if i < n && bytes[i] == '.' {
+        let (k, digits) = json_digits(bytes, i + 1, i - int_start, w)
+        if k == 0 { return 0 }
+        w = digits
+        i += 1 + k
+        exp = 0 - k.to_i64()
+    }
+    if i < n && (bytes[i] | 32u8) == 'e' {
+        let j: u64 = i + 1
+        if j >= n { return 0 }
+        let eb: u8 = bytes[j]
+        let eneg: bool = eb == '-'
+        if eneg || eb == '+' { j += 1 }
+        let es: u64 = j
+        let ev: i64 = 0
+        while j < n {
+            let d: u8 = bytes[j] - '0'
+            if d > 9 { break }
+            if j - es >= 4 { return 0 }
+            ev = ev * 10 + d.to_i64()
+            j += 1
+        }
+        if j == es { return 0 }
+        exp = exp + (if eneg { 0 - ev } else { ev })
+        i = j
+    }
+    if !json_at_scalar_end(bytes, i, delim) { return 0 }
+    let sign_bit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0u64 }
+    if exp == 0 {
+        let mag: f64 = if w <= std.i64.MAX.to_u64() { w.to_i64().to_f64() } else { w.to_f64() }
+        out = std.f64.from_bits(mag.to_bits() | sign_bit)
+        return i
+    }
+    let fv: f64 = try { std.f64_from_parts(bytes[start..i], w, exp, sign_bit)? } catch {
+        std.Malformed { .. } => return 0
+    }
+    if !std.f64.is_finite(fv) { return 0 }
+    out = fv
+    i
+}
+
+/// Infallible unsigned RFC 8259 integer parser at `start` (no leading whitespace), enforcing
+/// `<= max` and a container delimiter (`json_at_value_end`). Returns `next_at >= 1` and writes
+/// `out` on success, or `0` on failure (avoids 72 B `Result<_, Bad>` `sret` and drop traffic).
+@inline(always) @overflow(wrap)
+priv fn try_parse_uint_in(bytes: [u8], start: u64, max: u64, mut out: u64) -> u64 {
+    let n: u64 = bytes.len
+    if start >= n { return 0 }
+    let d0: u8 = bytes[start] - '0'
+    if d0 > 9 { return 0 }
+    let i: u64 = start + 1
+    if d0 == 0 {
+        if json_at_value_end(bytes, i) { out = 0; return i }
+        return 0
+    }
+    let v: u64 = d0.to_u64()
+    i = json_scan_digits_swar(bytes, start, mut v)
+    if i == start + 19 && i < n && is_ascii_digit_fast(bytes[i]) {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if d <= max && v <= (max - d) / 10 && json_at_value_end(bytes, i + 1) {
+            out = v * 10 + d
+            return i + 1
+        }
+        return 0
+    }
+    if v <= max && json_at_value_end(bytes, i) {
+        out = v
+        return i
+    }
+    0
+}
+
+/// Infallible signed RFC 8259 integer parser at `start` (no leading whitespace), enforcing
+/// `min..=max` and `json_at_value_end`. Returns `next_at >= 1` on success or `0` on failure.
+@inline(always) @overflow(wrap)
+priv fn try_parse_signed_in(bytes: [u8], start: u64, min: i64, max: i64, mut out: i64) -> u64 {
+    let n: u64 = bytes.len
+    if start >= n { return 0 }
+    let is_neg: bool = bytes[start] == '-'
+    let from: u64 = if is_neg { start + 1 } else { start }
+    let limit: u64 = if is_neg { std.u64.wrapping_sub(0, min.to_u64()) } else { max.to_u64() }
+    let mag: u64 = 0
+    let next: u64 = try_parse_uint_in(bytes, from, limit, mut mag)
+    if next != 0 {
+        out = if is_neg && mag > 0 { -1 - (mag - 1).to_i64() } else { mag.to_i64() }
+        return next
+    }
+    0
+}
+
+@derive(Copy)
+priv enum SignMode { Unsigned, Signed }
+
+/// Parses an integer token of type `ty` at `at` with magnitude at most `max` (`neg_max` when
+/// negative and `sign` is `.Signed`), enforcing `delim` after the last digit. Any RFC 8259
+/// integer fitting in `u64` has at most 20 digits.
+@overflow(wrap)
+priv fn get_int_delim(
+    bytes: [u8],
+    mut at: u64,
+    ty: str,
+    max: u64,
+    neg_max: u64,
+    sign: SignMode,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+    mut neg: bool,
+) -> u64 fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start < n {
+        let is_neg: bool = bytes[start] == '-'
+        if !is_neg || (sign is .Signed) {
+            let from: u64 = if is_neg { start + 1 } else { start }
+            if from < n && is_ascii_digit_fast(bytes[from]) {
+                let d0: u8 = bytes[from] - '0'
+                let i: u64 = from + 1
+                let v: u64 = d0.to_u64()
+                if d0 != 0 {
+                    i = json_scan_digits_swar(bytes, from, mut v)
+                }
+                let limit: u64 = if is_neg { neg_max } else { max }
+                if i == from + 19 && i < n && is_ascii_digit_fast(bytes[i]) {
+                    let d: u64 = (bytes[i] - '0').to_u64()
+                    if d <= limit && v <= (limit - d) / 10 && json_at_scalar_end(bytes, i + 1, delim) {
+                        neg = is_neg; at = i + 1; return v * 10 + d
+                    }
+                } else if json_at_scalar_end(bytes, i, delim) && v <= limit {
+                    neg = is_neg; at = i; return v
+                }
+            }
+        }
+    }
+    fail json_bad_at_delim_with(bytes, mut at, start, ty, delim, surrogates)
+}
+
+@inline @overflow(wrap)
+priv fn json_get_uint_delim(
+    bytes: [u8],
+    mut at: u64,
+    ty: str,
+    max: u64,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) -> u64 fails { std.json.Bad } {
+    let neg = false
+    get_int_delim(bytes, mut at, ty, max, 0, .Unsigned, delim, surrogates, mut neg)?
+}
+
+@inline @overflow(wrap)
+priv fn json_get_signed_delim(
+    bytes: [u8],
+    mut at: u64,
+    ty: str,
+    min: i64,
+    max: i64,
+    delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) -> i64 fails { std.json.Bad } {
+    let neg_max = std.u64.wrapping_sub(0, min.to_u64())
+    let neg = false
+    let mag = get_int_delim(
+        bytes, mut at, ty, max.to_u64(), neg_max, .Signed, delim, surrogates, mut neg,
+    )?
+    if neg && mag > 0 { -1 - (mag - 1).to_i64() } else { mag.to_i64() }
+}
+
+
+@derive(Copy)
+priv enum SkipExpect { Val, Key, AfterVal }
+
+@inline @overflow(wrap)
+priv fn skip_stack_set(mut lo: u64, mut hi: u64, depth: u64, is_obj: bool) {
+    if depth < 64 {
+        let bit: u64 = 1u64 << depth
+        lo = if is_obj { lo | bit } else { lo & ~bit }
+    } else {
+        let bit: u64 = 1u64 << (depth - 64)
+        hi = if is_obj { hi | bit } else { hi & ~bit }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn skip_stack_is_obj(lo: u64, hi: u64, depth: u64) -> bool {
+    if depth < 64 { ((lo >> depth) & 1) != 0 } else { ((hi >> (depth - 64)) & 1) != 0 }
+}
+
+/// Infallible zero-alloc JSON value skipper: returns `next_at >= 1` on success or `0` on failure
+/// so callers avoid 72 B `Result<(), Bad>` SRET and happy-path drop traffic.
+@overflow(wrap)
+priv fn skip_value_ok(bytes: [u8], at_in: u64, base_depth: u64, root_delim: ScalarDelim) -> u64 {
+    skip_value_ok_with(bytes, at_in, base_depth, root_delim, .Replace)
+}
+
+@overflow(wrap)
+priv fn skip_value_ok_with(
+    bytes: [u8],
+    at_in: u64,
+    base_depth: u64,
+    root_delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) -> u64 {
+    let n: u64 = bytes.len
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let depth: u64 = base_depth
+    let at: u64 = at_in
+    let mode: SkipExpect = .Val
+    loop {
+        match mode {
+            .Val => {
+                let start: u64 = std.json.skip_ws(bytes, at)
+                if start >= n { return 0 }
+                let val_delim: ScalarDelim = if depth == 0 { root_delim } else { .InContainer }
+                let c: u8 = bytes[start]
+                if c == '"' {
+                    let end: u64 = lex_str_end_with(bytes, start, surrogates)
+                    if end == start { return 0 }
+                    at = end; mode = .AfterVal
+                } else if c == '-' || is_ascii_digit_fast(c) {
+                    let end: u64 = scan_number_end(bytes, start)
+                    if end == 0 || !json_at_scalar_end(bytes, end, val_delim) { return 0 }
+                    at = end; mode = .AfterVal
+                } else if c == '{' || c == '[' {
+                    let is_obj: bool = c == '{'
+                    if depth >= std.json.MAX_DEPTH { return 0 }
+                    let close: u8 = if is_obj { '}' } else { ']' }
+                    let p: u64 = std.json.skip_ws(bytes, start + 1)
+                    if p < n && bytes[p] == close {
+                        at = p + 1; mode = .AfterVal
+                    } else {
+                        skip_stack_set(mut lo, mut hi, depth, is_obj)
+                        depth += 1
+                        at = p; mode = if is_obj { .Key } else { .Val }
+                    }
+                } else if c == 't' && match_true_raw(bytes, start) && json_at_scalar_end(bytes, start + 4, val_delim) {
+                    at = start + 4; mode = .AfterVal
+                } else if c == 'f' && match_false_raw(bytes, start) && json_at_scalar_end(bytes, start + 5, val_delim) {
+                    at = start + 5; mode = .AfterVal
+                } else if c == 'n' && match_null_raw(bytes, start) && json_at_scalar_end(bytes, start + 4, val_delim) {
+                    at = start + 4; mode = .AfterVal
+                } else {
+                    return 0
+                }
+            }
+            .Key => {
+                let ks: u64 = std.json.skip_ws(bytes, at)
+                if ks >= n || bytes[ks] != '"' { return 0 }
+                let end: u64 = lex_str_end_with(bytes, ks, surrogates)
+                if end == ks { return 0 }
+                let cs: u64 = std.json.skip_ws(bytes, end)
+                if cs >= n || bytes[cs] != ':' { return 0 }
+                at = cs + 1
+                mode = .Val
+            }
+            .AfterVal => {
+                if depth == base_depth { return at }
+                let p: u64 = std.json.skip_ws(bytes, at)
+                let is_obj: bool = skip_stack_is_obj(lo, hi, depth - 1)
+                if p < n && bytes[p] == ',' {
+                    at = p + 1
+                    mode = if is_obj { .Key } else { .Val }
+                } else if p < n && bytes[p] == (if is_obj { '}' } else { ']' }) {
+                    at = p + 1
+                    depth -= 1
+                } else {
+                    return 0
+                }
+            }
+        }
+    }
+}
+
+/// Core zero-alloc JSON value skipper shared by `skip_value_at` (`.InContainer`),
+/// `std.json.Cursor`, and `std.json.Pull` (`.TopDoc` at `depth == 0`, `.InContainer` inside
+/// containers), validating escaped surrogates under `surrogates`.
+@inline @overflow(wrap)
+priv fn skip_value_core_with(
+    bytes: [u8],
+    mut at: u64,
+    base_depth: u64,
+    root_delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) fails { std.json.Bad } {
+    let end: u64 = skip_value_ok_with(bytes, at, base_depth, root_delim, surrogates)
+    if end != 0 { at = end; return }
+    skip_value_err_with(bytes, mut at, base_depth, root_delim, surrogates)?
+}
+
+@inline @overflow(wrap)
+priv fn skip_value_core(bytes: [u8], mut at: u64, base_depth: u64, root_delim: ScalarDelim) fails { std.json.Bad } {
+    skip_value_core_with(bytes, mut at, base_depth, root_delim, .Replace)?
+}
+
+@cold @overflow(wrap)
+priv fn skip_value_err(bytes: [u8], mut at: u64, base_depth: u64, root_delim: ScalarDelim) fails { std.json.Bad } {
+    skip_value_err_with(bytes, mut at, base_depth, root_delim, .Replace)?
+}
+
+@cold @overflow(wrap)
+priv fn skip_value_err_with(
+    bytes: [u8],
+    mut at: u64,
+    base_depth: u64,
+    root_delim: ScalarDelim,
+    surrogates: std.json.Surrogates,
+) fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let depth: u64 = base_depth
+    let mode: SkipExpect = .Val
+    loop {
+        match mode {
+            .Val => {
+                let start: u64 = std.json.skip_ws(bytes, at)
+                at = start
+                if start >= n {
+                    fail std.json.Bad { at: start, field: .None, expected: "a JSON value", found: .End }
+                }
+                let val_delim: ScalarDelim = if depth == 0 { root_delim } else { .InContainer }
+                let c: u8 = bytes[start]
+                if c == '"' {
+                    match scan_string_status(bytes, start, surrogates) {
+                        .Complete(end) => { at = end; mode = .AfterVal },
+                        .Incomplete => fail std.json.Bad {
+                            at: start, field: .None, expected: "a JSON value", found: .End,
+                        },
+                        .Invalid => fail std.json.Bad {
+                            at: start, field: .None, expected: "a JSON value", found: .Other,
+                        },
+                    }
+                } else if c == '-' || is_ascii_digit_fast(c) {
+                    match scan_number_core(bytes, start) {
+                        .Complete(end) => if json_at_scalar_end(bytes, end, val_delim) {
+                            at = end
+                            mode = .AfterVal
+                        } else {
+                            fail std.json.Bad {
+                                at: start, field: .None, expected: "a JSON value", found: .Other,
+                            }
+                        },
+                        .Incomplete => fail std.json.Bad {
+                            at: start, field: .None, expected: "a JSON value", found: .End,
+                        },
+                        .Invalid => fail std.json.Bad {
+                            at: start, field: .None, expected: "a JSON value", found: .Other,
+                        },
+                    }
+                } else if c == '{' || c == '[' {
+                    let is_obj: bool = c == '{'
+                    at = start + 1
+                    if depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, is_obj) }
+                    let close: u8 = if is_obj { '}' } else { ']' }
+                    let p: u64 = std.json.skip_ws(bytes, at)
+                    if p < n && bytes[p] == close {
+                        at = p + 1; mode = .AfterVal
+                    } else {
+                        skip_stack_set(mut lo, mut hi, depth, is_obj)
+                        depth += 1
+                        at = p; mode = if is_obj { .Key } else { .Val }
+                    }
+                } else if c == 't' && match_true_raw(bytes, start) && json_at_scalar_end(bytes, start + 4, val_delim) {
+                    at = start + 4; mode = .AfterVal
+                } else if c == 'f' && match_false_raw(bytes, start) && json_at_scalar_end(bytes, start + 5, val_delim) {
+                    at = start + 5; mode = .AfterVal
+                } else if c == 'n' && match_null_raw(bytes, start) && json_at_scalar_end(bytes, start + 4, val_delim) {
+                    at = start + 4; mode = .AfterVal
+                } else {
+                    fail json_bad_at_delim(bytes, mut at, start, "a JSON value", val_delim)
+                }
+            }
+            .Key => {
+                let ks: u64 = std.json.skip_ws(bytes, at)
+                if ks < n && bytes[ks] == '"' {
+                    match scan_string_status(bytes, ks, surrogates) {
+                        .Complete(end) => { at = end },
+                        .Incomplete => {
+                            at = ks
+                            fail std.json.Bad { at: ks, field: .None, expected: "str", found: .End }
+                        },
+                        .Invalid => {
+                            at = ks
+                            fail std.json.Bad {
+                                at: ks, field: .None, expected: "str", found: .Other,
+                            }
+                        },
+                    }
+                } else {
+                    fail json_bad_punct_at(bytes, mut at, ks, "str")
+                }
+                let cs: u64 = std.json.skip_ws(bytes, at)
+                if cs < n && bytes[cs] == ':' { at = cs + 1 }
+                else { fail json_bad_punct_at(bytes, mut at, cs, "`:`") }
+                mode = .Val
+            }
+            .AfterVal => {
+                if depth == base_depth { break }
+                let p: u64 = std.json.skip_ws(bytes, at)
+                let is_obj: bool = skip_stack_is_obj(lo, hi, depth - 1)
+                if p < n && bytes[p] == ',' {
+                    at = p + 1
+                    mode = if is_obj { .Key } else { .Val }
+                } else if p < n && bytes[p] == (if is_obj { '}' } else { ']' }) {
+                    at = p + 1
+                    depth -= 1
+                } else {
+                    let exp = if is_obj { "`,` or `}`" } else { "`,` or `]`" }
+                    fail json_bad_punct_at(bytes, mut at, p, exp)
+                }
+            }
+        }
+    }
+}
+
+/// Skips one complete RFC 8259 JSON value at `at` assuming `base_depth` enclosing containers,
+/// validating container matching (`[` vs `{`), object `key : value` structure, comma separators,
+/// token grammar, and `std.json.MAX_DEPTH` (128) with zero heap allocations.
+pub fn std.json.skip_value_at(bytes: [u8], mut at: u64, base_depth: u64) fails { std.json.Bad } {
+    skip_value_core(bytes, mut at, base_depth, .InContainer)?
+}
+
+/// Skips one complete RFC 8259 JSON value at `at`, strictly validating structure and `std.json.MAX_DEPTH`.
+pub fn std.json.skip_value(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    std.json.skip_value_at(bytes, mut at, 0)?
+}
+
+/// The exact source text of one complete JSON value at `at`, moving `at` past it: what
+/// `@std.Json(raw: true)` reads into a `str` field. The value is validated as JSON at
+/// `depth` enclosing containers (`skip_value_at`) and its bytes must be valid UTF-8, so the
+/// returned text is a JSON value a writer can put back unquoted. Whitespace around the value
+/// is not part of it; whitespace inside it is kept verbatim.
+pub fn std.json.raw_value_at(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    let end: u64 = start
+    std.json.skip_value_at(bytes, mut end, depth)?
+    if !std.bytes.is_valid_utf8(bytes[start..end]) {
+        fail std.json.Bad { at: start, field: .None, expected: "a raw JSON value in UTF-8", found: .Str }
+    }
+    at = end
+    json_raw_str(bytes[start..end])
+}
+
+/// Scans from `from` to the next `"`, `[`, `{`, `]`, or `}` eight bytes at a step.
+@inline @overflow(wrap)
+priv fn struct_stop_at(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    loop (i: u64 = from) {
+        if n >= 8 && i <= n - 8 {
+            let w: u64 = std.bytes.load_u64_le(bytes, i)
+            let q: u64 = w ^ 0x2222_2222_2222_2222
+            let b: u64 = w & 0xdfdf_dfdf_dfdf_dfdf
+            let o: u64 = b ^ 0x5b5b_5b5b_5b5b_5b5b
+            let cl: u64 = b ^ 0x5d5d_5d5d_5d5d_5d5d
+            let hits: u64 = ((q - 0x0101_0101_0101_0101) & ~q
+                | (o - 0x0101_0101_0101_0101) & ~o
+                | (cl - 0x0101_0101_0101_0101) & ~cl) & 0x8080_8080_8080_8080
+            if hits != 0 { break i + (hits.trailing_zeros() >> 3) } else { continue(i + 8) }
+        } else if i < n {
+            let c: u8 = bytes[i]
+            if c == '"' || (c & 0xdf) == 0x5b || (c & 0xdf) == 0x5d { break i } else { continue(i + 1) }
+        } else {
+            break n
+        }
+    }
+}
+
+/// Single-pass SWAR guard ensuring the JSON container at `start` (`[` or `{`) does not nest past
+/// `std.json.MAX_DEPTH` assuming `base_depth` enclosing containers. Exits quietly on unclosed or
+/// control strings or mismatched brackets so `T.from_json` reports its own syntax or field error.
+@overflow(wrap)
+pub fn std.json.check_depth_at(bytes: [u8], start: u64, base_depth: u64) fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let i: u64 = start
+    let depth: u64 = base_depth
+    while i < n {
+        i = struct_stop_at(bytes, i)
+        if i >= n { return }
+        let c: u8 = bytes[i]
+        if c == '"' {
+            let stop: u64 = std.json.stop_at(bytes, i + 1)
+            if stop < n && bytes[stop] == '"' {
+                i = stop + 1
+            } else {
+                let end: u64 = string_end_from(bytes, i, stop)
+                if end == i { return }
+                i = end
+            }
+        } else if c == '[' || c == '{' {
+            if depth >= std.json.MAX_DEPTH { fail json_bad_depth(i, c == '{') }
+            skip_stack_set(mut lo, mut hi, depth, c == '{')
+            depth += 1
+            i += 1
+        } else {
+            if depth <= base_depth || (c == '}') != skip_stack_is_obj(lo, hi, depth - 1) { return }
+            depth -= 1
+            i += 1
+            if depth == base_depth { return }
+        }
+    }
+}

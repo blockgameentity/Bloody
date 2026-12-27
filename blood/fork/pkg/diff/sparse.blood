@@ -1,0 +1,442 @@
+namespace diff
+
+/// The furthest x at distance d with p deletions lives at d*(d+1)/2+p.
+/// Bound this triangular trace: a miss commits nothing, so the linear-space
+/// search can take over without inheriting any guesses about the alignment.
+priv const TRACE_LIMIT: u64 = 640
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_row(d: u64) -> u64 { d * (d + 1) / 2 }
+
+/// Before the next edit, come from the previous row at p (insert) or p-1
+/// (delete). Recompute this decision on traceback rather than storing links.
+@inline(always)
+@overflow(wrap)
+priv fn from_delete(trace: [u32], row: u64, d: u64, p: u64) -> bool {
+    p > 0 && (p == d || trace[row + p - 1] >= trace[row + p])
+}
+
+/// Largest start index whose byte offset is at most `end`.
+/// Exponentially probes from `first` first so sparse local snakes stay in L1 cache.
+@inline(always)
+@overflow(wrap)
+priv fn through(starts: [u64], first: u64, last: u64, end: u64) -> u64 {
+    if first >= last || last >= starts.len { return first }
+    let lo = first
+    let hi = last
+    let step: u64 = 8
+    while step < hi - lo {
+        let probe = lo + step
+        if starts[probe] <= end {
+            lo = probe
+            step <<= 1
+        } else {
+            hi = probe - 1
+            break
+        }
+    }
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1
+        if starts[mid] <= end { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Fast scalar pre-filter for equal-length lines in Myers frontier probes: rejects >95% of
+/// mismatched diagonals without leaving the register file or emitting `vzeroupper`. Exact for
+/// `len <= 24`; returns a conservative `true` above 24 so [[snake_continue]] verifies all bytes.
+@inline(always)
+@overflow(wrap)
+priv fn line_eq_probe(a: [u8], pa0: u64, pa1: u64, b: [u8], pb0: u64, pb1: u64, len: u64) -> bool {
+    let la = a[pa0..pa1]
+    let lb = b[pb0..pb1]
+    if la.len == len && lb.len == len {
+        if len >= 8 {
+            let tail = len - 8
+            let d0 = std.bytes.load_u64_le(la, 0) ^ std.bytes.load_u64_le(lb, 0)
+            let d1 = std.bytes.load_u64_le(la, tail) ^ std.bytes.load_u64_le(lb, tail)
+            if (d0 | d1) != 0 { return false }
+            if len > 16 {
+                let mid = tail >> 1
+                if std.bytes.load_u64_le(la, mid) != std.bytes.load_u64_le(lb, mid) { return false }
+            }
+            return true
+        }
+        if len >= 4 {
+            return ((std.bytes.load_u32_le(la, 0) ^ std.bytes.load_u32_le(lb, 0))
+                | (std.bytes.load_u32_le(la, len - 4) ^ std.bytes.load_u32_le(lb, len - 4))) == 0u32
+        }
+        if len > 0 {
+            return ((la[0] ^ lb[0]) | (la[len >> 1] ^ lb[len >> 1]) | (la[len - 1] ^ lb[len - 1])) == 0
+        }
+    }
+    true
+}
+
+/// Full continuation once line `(x, y)` passed [[line_eq_probe]]. Confirms line `x` when longer
+/// than 24 bytes, checks the second line, then jumps across longer equal runs via SIMD prefix scan.
+/// The last byte-equal row may be unterminated only on one side.
+@cold
+@overflow(wrap)
+priv fn snake_continue(a: [u8], sa: [u64], x: u64, b: [u8], sb: [u64], y: u64) -> u64 {
+    let n = sa.len - 1
+    let m = sb.len - 1
+    let stop = std.num.min(n - x, m - y)
+    let pa0 = sa[x]
+    let pa1 = sa[x + 1]
+    let pb0 = sb[y]
+    let pb1 = sb[y + 1]
+    let len0 = pa1 - pa0
+    if len0 > 24 && !bytes_eq_inline(a[pa0..pa1], b[pb0..pb1]) { return x }
+    if stop == 1 { return x + 1 }
+    let pa2 = sa[x + 2]
+    let pb2 = sb[y + 2]
+    if pa2 - pa1 != pb2 - pb1 || !bytes_eq_inline(a[pa1..pa2], b[pb1..pb2]) { return x + 1 }
+    if stop == 2 { return x + 2 }
+    let matched = std.bytes.common_prefix_len(a[pa2..sa[n]], b[pb2..sb[m]])
+    let end = through(sa, x + 2, x + stop, pa2 + matched)
+    if end == n && sa[end] - pa2 != sb[y + end - x] - pb2 { return end - 1 }
+    end
+}
+
+/// Short snakes need only a line comparison. Reject obvious first-line mismatches inline, then
+/// delegate matching diagonals to [[snake_continue]].
+@inline(always)
+@overflow(wrap)
+priv fn snake(a: [u8], sa: [u64], x: u64, b: [u8], sb: [u64], y: u64) -> u64 {
+    let n = sa.len - 1
+    let m = sb.len - 1
+    if x >= n || y >= m { return x }
+    if sa.len != n + 1 || sb.len != m + 1 { return x }
+    let pa0 = sa[x]
+    let pa1 = sa[x + 1]
+    let pb0 = sb[y]
+    let pb1 = sb[y + 1]
+    let len_a = pa1 - pa0
+    if len_a != pb1 - pb0 || !line_eq_probe(a, pa0, pa1, b, pb0, pb1, len_a) { return x }
+    snake_continue(a, sa, x, b, sb, y)
+}
+
+/// We walk backwards. Emit each changed gap in reverse order, combining
+/// adjacent single edits into one replacement before reversing the script.
+@cold
+priv fn reverse_gap(mut out: Vec<Edit>, x: u64, y: u64, end_a: u64, end_b: u64) {
+    if y < end_b { emit(mut out, .Insert, end_a, 0, y, end_b - y) }
+    if x < end_a { emit(mut out, .Delete, x, end_a - x, y, 0) }
+}
+
+@cold
+@overflow(wrap)
+priv fn traceback(trace: [u32], distance: u64, deletes: u64, n: u64, m: u64, mut out: Vec<Edit>) {
+    let end_a = n
+    let end_b = m
+    let x = n
+    let y = m
+    let p = deletes
+    let d = distance
+    while d > 0 {
+        let row = trace_row(d - 1)
+        let del = from_delete(trace, row, d, p)
+        if del { p -= 1 }
+        d -= 1
+        let px = trace[row + p].to_u64()
+        let py = px + d - 2 * p
+        let start = if del { px + 1 } else { px }
+        let count = x - start
+        if count > 0 {
+            reverse_gap(mut out, x, y, end_a, end_b)
+            end_a = start
+            end_b = y - count
+            emit(mut out, .Equal, end_a, count, end_b, count)
+        }
+        x = px
+        y = py
+    }
+    reverse_gap(mut out, x, y, end_a, end_b)
+    if x > 0 { emit(mut out, .Equal, 0, x, 0, x) }
+    out.reverse()
+}
+
+@inline(always)
+priv fn trace_limit(rows: u64) -> u64 {
+    std.num.min(TRACE_LIMIT, std.num.max(16u64, 4 * root_scale(rows)))
+}
+
+/// O(1)-per-line 32-bit fingerprint (length + head/mid/tail sample) into reusable `tags`;
+/// every tag hit calls [[snake_exact]] so collisions never change the result.
+@overflow(wrap)
+priv fn build_line_tags_into(d: [u8], s: [u64], mut tags: Vec<u32>) {
+    if s.len == 0 { return }
+    let n = s.len - 1
+    if tags.len() < n { tags = Vec.filled(n, 0u32) }
+    let out = tags.slice_mut(0, n)
+    if out.len != n { return }
+    let prev = s[0]
+    for i in 0..n {
+        let cur = s[i + 1]
+        let ln = cur - prev
+        let h: u64 = FNV_OFFSET ^ ln
+        if ln >= 8 && cur <= d.len {
+            let w0 = std.bytes.load_u64_le(d, prev)
+            let w1 = std.bytes.load_u64_le(d, cur - 8)
+            h = (h ^ w0 ^ w1.rotate_left(29)).wrapping_mul(HASH_MIX)
+            if ln > 16 { h = (h ^ std.bytes.load_u64_le(d, prev + ((ln - 8) >> 1))).wrapping_mul(HASH_MIX) }
+        } else if ln >= 4 && cur <= d.len {
+            let w = std.bytes.load_u32_le(d, prev).to_u64() | (std.bytes.load_u32_le(d, cur - 4).to_u64() << 32)
+            h = (h ^ w).wrapping_mul(HASH_MIX)
+        } else if ln > 0 && cur <= d.len {
+            h = (h ^ (d[prev].to_u64() | (d[prev + (ln >> 1)].to_u64() << 8) | (d[cur - 1].to_u64() << 16))).wrapping_mul(HASH_MIX)
+        }
+        out[i] = (h >> 32).to_u32()
+        prev = cur
+    }
+}
+
+@cold
+priv fn snake_exact(a: [u8], sa: [u64], x: u64, b: [u8], sb: [u64], y: u64) -> u64 { snake(a, sa, x, b, sb, y) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sparse_probe(a: [u8], sa: [u64], x: u64, b: [u8], sb: [u64], y: u64, n: u64, m: u64, ta: [u32], tb: [u32]) -> u64 {
+    if ta.len == n && tb.len == m {
+        return if x < n && y < m && ta[x] == tb[y] { snake_exact(a, sa, x, b, sb, y) } else { x }
+    }
+    if x < n && y < m {
+        let pa0 = sa[x]; let pa1 = sa[x + 1]; let pb0 = sb[y]; let pb1 = sb[y + 1]
+        if pa1 - pa0 == pb1 - pb0 && line_eq_probe(a, pa0, pa1, b, pb0, pb1, pa1 - pa0) {
+            return snake_continue(a, sa, x, b, sb, y)
+        }
+    }
+    x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sparse_deep_row(a: [u8], sa: [u64], b: [u8], sb: [u64], ta: [u32], tb: [u32],
+                        n: u64, m: u64, d: u64, p_lo: u64, p_hi: u64, mut row: [u32]) -> u64 {
+    if row.len != d + 1 || sa.len != n + 1 || sb.len != m + 1 || n >= SLOT_LIMIT || m >= SLOT_LIMIT { return std.u64.MAX }
+    let left: u32 = if p_lo == 0 { row[0] } else { row[p_lo - 1] }
+    let start_p: u64 = p_lo
+    if p_lo == 0 {
+        let x0 = left.to_u64()
+        let end0 = sparse_probe(a, sa, x0, b, sb, x0 + d, n, m, ta, tb)
+        if end0 == n && end0 + d == m { return 0 }
+        row[0] = end0.to_u32()
+        start_p = 1
+    }
+    let inner_end = if p_hi < d { p_hi + 1 } else { d }
+    let k = d - (start_p << 1)
+    let p = start_p
+    while p < inner_end {
+        let up = row[p]
+        let del_x = left + 1u32
+        let x = (if del_x > up { del_x } else { up }).to_u64()
+        left = up
+        let end = sparse_probe(a, sa, x, b, sb, x + k, n, m, ta, tb)
+        if end == n && end + k == m { return p }
+        row[p] = end.to_u32()
+        k -= 2
+        p += 1
+    }
+    if p_hi == d {
+        let xd = left.to_u64() + 1
+        let end_d = sparse_probe(a, sa, xd, b, sb, xd - d, n, m, ta, tb)
+        if end_d == n && end_d - d == m { return d }
+        row[d] = end_d.to_u32()
+    }
+    std.u64.MAX
+}
+
+/// Exact Myers on line boundaries without a step budget, specializing away `budget`/`steps`
+/// tracking and using exact diamond bounds `p <= (limit + n - m) / 2`, `d - p <= (limit + m - n) / 2`
+/// past `d = 32`. Lazily indexes 32-bit line fingerprints at `raw_d` in `96..=240`
+/// (`clamp((n + m) / 96, 96, 240)`) when `raw_d + 128 <= limit && (limit - raw_d) * 512 >= n + m`,
+/// avoiding random byte probes on mismatched diagonals.
+@cold
+@overflow(wrap)
+priv fn sparse_unbounded_deep(a: [u8], sa: [u64], n: u64, b: [u8], sb: [u64], m: u64,
+                              limit: u64, mut trace: Vec<u32>, mut cur: Vec<u32>,
+                              mut ta_v: Vec<u32>, mut tb_v: Vec<u32>, mut out: Vec<Edit>) -> bool {
+    let max_p = ((limit + n) - m) >> 1; let max_q = ((limit + m) - n) >> 1
+    cur.clear(); cur.reserve(limit + 1)
+    let r32 = trace_row(32)
+    for k in 0..33u64 { cur.push(trace[r32 + k]) }
+    let raw_d = std.num.min(240u64, std.num.max(96u64, (n + m) / 96))
+    let use_tags = raw_d + 128 <= limit && (limit - raw_d) * 512 >= n + m
+    let split = if use_tags { raw_d } else { limit + 1 }
+    let empty: [u32; 0] = []
+    for d in 33..split {
+        let p_lo = if d > max_q { d - max_q } else { 0u64 }; let p_hi = if d < max_p { d } else { max_p }
+        if p_lo > p_hi { return false }
+        cur.push(0u32); let row = cur.slice_mut(0, d + 1)
+        let hit = sparse_deep_row(a, sa, b, sb, empty, empty, n, m, d, p_lo, p_hi, mut row)
+        if hit != std.u64.MAX { traceback(trace, d, hit, n, m, mut out); return true }
+        trace.append_copy(cur)
+    }
+    if !use_tags { return false }
+    build_line_tags_into(a, sa, mut ta_v); build_line_tags_into(b, sb, mut tb_v)
+    let ta = ta_v.view_of()[0..n]; let tb = tb_v.view_of()[0..m]
+    for d in split..limit + 1 {
+        let p_lo = if d > max_q { d - max_q } else { 0u64 }; let p_hi = if d < max_p { d } else { max_p }
+        if p_lo > p_hi { return false }
+        cur.push(0u32); let row = cur.slice_mut(0, d + 1)
+        let hit = sparse_deep_row(a, sa, b, sb, ta, tb, n, m, d, p_lo, p_hi, mut row)
+        if hit != std.u64.MAX { traceback(trace, d, hit, n, m, mut out); return true }
+        trace.append_copy(cur)
+    }
+    false
+}
+
+/// Exact Myers on line boundaries, with no dictionary or per-line marks.
+/// The first path to the opposite corner has minimum insertion/deletion cost.
+@inline(always)
+@overflow(wrap)
+priv fn sparse_script(a: [u8], sa: [u64], b: [u8], sb: [u64], mut trace: Vec<u32>, mut scratch_row: Vec<u32>, mut out: Vec<Edit>) -> bool {
+    let ta: Vec<u32> = []; let tb: Vec<u32> = []
+    sparse_script_into(a, sa, b, sb, mut trace, mut scratch_row, mut ta, mut tb, mut out)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sparse_script_into(a: [u8], sa: [u64], b: [u8], sb: [u64], mut trace: Vec<u32>, mut scratch_row: Vec<u32>,
+                           mut ta: Vec<u32>, mut tb: Vec<u32>, mut out: Vec<Edit>) -> bool {
+    let n = sa.len - 1
+    let m = sb.len - 1
+    if n == 0 || m == 0 {
+        reverse_gap(mut out, 0, 0, n, m)
+        return true
+    }
+    let limit = trace_limit(n + m)
+    if n >= SLOT_LIMIT || m >= SLOT_LIMIT || n > m + limit || m > n + limit { return false }
+    if sa.len != n + 1 || sb.len != m + 1 { return false }
+    trace.clear()
+    let first = snake(a, sa, 0, b, sb, 0)
+    if first == n && first == m {
+        emit(mut out, .Equal, 0, n, 0, n)
+        return true
+    }
+    trace.push(first.to_u32())
+    let shallow = if limit < 32u64 { limit } else { 32u64 }
+    for d in 1..shallow + 1 {
+        let row = trace_row(d - 1)
+        trace.reserve(d + 1)
+        let left: u32 = trace[row]
+        let x0 = left.to_u64()
+        let end0 = snake(a, sa, x0, b, sb, x0 + d)
+        if end0 == n && d + end0 == m {
+            traceback(trace, d, 0, n, m, mut out)
+            return true
+        }
+        trace.push(end0.to_u32())
+        let k = d - 2
+        for p in 1..d {
+            let up = trace[row + p]
+            let del_x = left + 1u32
+            let x = (if del_x > up { del_x } else { up }).to_u64()
+            left = up
+            let end = snake(a, sa, x, b, sb, x + k)
+            if end == n && end + k == m {
+                traceback(trace, d, p, n, m, mut out)
+                return true
+            }
+            trace.push(end.to_u32())
+            k -= 2
+        }
+        let xd = left.to_u64() + 1
+        let end_d = snake(a, sa, xd, b, sb, xd - d)
+        if end_d == n && end_d - d == m {
+            traceback(trace, d, d, n, m, mut out)
+            return true
+        }
+        trace.push(end_d.to_u32())
+    }
+    if limit <= 32u64 { return false }
+    let best = first
+    for k in trace_row(32)..trace.len() { best = std.num.max(best, trace[k].to_u64()) }
+    if best <= first + 32 { return false }
+    sparse_unbounded_deep(a, sa, n, b, sb, m, limit, mut trace, mut scratch_row, mut ta, mut tb, mut out)
+}
+
+/// Count the unpruned wave as an upper bound on jsdiff's live cells.
+/// If the bound is inconclusive, the caller runs its pruned search.
+@inline(always)
+@overflow(wrap)
+priv fn sparse_within(a: [u8], sa: [u64], b: [u8], sb: [u64], mut trace: Vec<u32>, mut out: Vec<Edit>, budget: u64) -> bool {
+    let steps: u64 = 0
+    let n = sa.len - 1
+    let m = sb.len - 1
+    if n == 0 || m == 0 {
+        reverse_gap(mut out, 0, 0, n, m)
+        return true
+    }
+    let limit = trace_limit(n + m)
+    if n >= SLOT_LIMIT || m >= SLOT_LIMIT || n > m + limit || m > n + limit { return false }
+    trace.clear()
+    let first = snake(a, sa, 0, b, sb, 0)
+    if first == n && first == m {
+        emit(mut out, .Equal, 0, n, 0, n)
+        return true
+    }
+    trace.push(first.to_u32())
+    for d in 1..limit + 1 {
+        let row = trace_row(d - 1)
+        trace.reserve(d + 1)
+        let left: u32 = trace[row]
+        // p = 0: always comes from insert at (row + 0).
+        let x0 = left.to_u64()
+        let end0 = snake(a, sa, x0, b, sb, x0 + d)
+        if end0 == n && d + end0 == m {
+            traceback(trace, d, 0, n, m, mut out)
+            return true
+        }
+        if budget != std.u64.MAX { steps += 2 + end0 - x0 }
+        trace.push(end0.to_u32())
+        for p in 1..d {
+            let up = trace[row + p]
+            let del_x = left + 1u32
+            let x = (if del_x > up { del_x } else { up }).to_u64()
+            left = up
+            let y = x + d - 2 * p
+            let end = snake(a, sa, x, b, sb, y)
+            if end == n && y + end - x == m {
+                traceback(trace, d, p, n, m, mut out)
+                return true
+            }
+            if budget != std.u64.MAX { steps += 2 + end - x }
+            trace.push(end.to_u32())
+        }
+        // p = d: always comes from delete at (row + d - 1), still held in `left`.
+        let xd = left.to_u64() + 1
+        let yd = xd - d
+        let end_d = snake(a, sa, xd, b, sb, yd)
+        if end_d == n && yd + end_d - xd == m {
+            traceback(trace, d, d, n, m, mut out)
+            return true
+        }
+        if budget != std.u64.MAX { steps += 2 + end_d - xd }
+        trace.push(end_d.to_u32())
+        if budget != std.u64.MAX && steps > budget { return false }
+        // A dense rewrite should not pay for a full triangular trace.
+        // No diagonal gained even a row beyond a pure deletion run.
+        if d == 32 {
+            let best = first
+            for k in trace_row(d)..trace.len() { best = std.num.max(best, trace[k].to_u64()) }
+            if best <= first + d { return false }
+        }
+    }
+    false
+}
+
+/// Keep the caller's prefix and suffix immovable even for ambiguous runs
+/// crossing the context horizon in a pretrimmed report.
+priv fn append_sparse(a: [u8], sa: [u64], b: [u8], sb: [u64], a0: u64, b0: u64, mut out: Vec<Edit>) -> bool {
+    let trace: Vec<u32> = []
+    let row: Vec<u32> = []
+    let edits: Vec<Edit> = []
+    if !sparse_script(a, sa, b, sb, mut trace, mut row, mut edits) { return false }
+    for e in edits {
+        emit(mut out, e.op, a0 + e.a_start, e.a_len, b0 + e.b_start, e.b_len)
+    }
+    true
+}

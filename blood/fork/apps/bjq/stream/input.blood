@@ -1,0 +1,370 @@
+namespace bjq;
+
+/// Query effects must follow the running filter, including through limit/first's
+/// buffered sinks. The command layer owns the host capabilities; a test supplies a
+/// deterministic source, clock and diagnostic tape instead.
+priv service QueryHost {
+    fn refill(source: Input, mut fd: Option<i32>, mut data: std.bytes.Bytes) -> bool fails { Fault };
+    fn release(mut fd: Option<i32>);
+    fn diagnostic(mut tape: Vec<str>, text: str);
+    fn now_ns() -> i64;
+    fn zone_offset(seconds: i64) -> Option<i64>;
+    fn zone_name(offset: i64) -> str;
+    fn no_color() -> bool;
+    fn environment() -> Value;
+    fn program_name() -> str;
+    fn origin() -> str;
+    fn directory() -> str;
+    fn home() -> str;
+    fn module_file(path: std.path.OsPath) -> Option<ModuleFile>;
+}
+
+priv fn refill_host_source(
+    source: Input,
+    mut fd: Option<i32>,
+    mut data: std.bytes.Bytes,
+) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    match source {
+        .Stdin => try {
+            std.sys.Stdio.read_in(mut data)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => fail io("<stdin>", kind.message()),
+        },
+        .File { path } => try {
+            // The evaluator's Vec cannot own a linear Fd. Only this
+            // helper parks it between pulls. run_pulling installs a
+            // release on entry, including early halt and failure.
+            let handle = match fd {
+                .None => std.sys.Fs.open_os(path, .Read)?,
+                .Some(raw) => std.os.from_raw(raw),
+            }
+            defer { fd = .Some(std.os.into_raw(move handle)) }
+            std.sys.Fs.read_some(handle, mut data)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => fail io(path.display_safe(), kind.message()),
+        },
+    }
+}
+
+priv fn release_host_fd(mut fd: Option<i32>) needs { std.sys.Fs } {
+    let open = move fd
+    fd = .None
+    if open is .Some(f) { let _ = try std.sys.Fs.close(std.os.from_raw(f)) }
+}
+
+priv layer CommandHost: QueryHost needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    fn refill(source: Input, mut fd: Option<i32>, mut data: std.bytes.Bytes) -> bool fails { Fault } {
+        refill_host_source(source, mut fd, mut data)?
+    }
+    fn release(mut fd: Option<i32>) { release_host_fd(mut fd) }
+    fn diagnostic(mut _tape: Vec<str>, text: str) {
+        let _ = try std.os.write_raw_all(2, text)
+    }
+    fn now_ns() -> i64 { std.sys.Clock.wall().ns }
+    fn zone_offset(seconds: i64) -> Option<i64> { host_offset(seconds) }
+    fn zone_name(offset: i64) -> str { host_zone_name(offset) }
+    fn no_color() -> bool { std.sys.Env.var("NO_COLOR") is .Some(text) && text.len != 0 }
+    fn environment() -> Value {
+        let obj = ObjAccum.new()
+        for entry in std.sys.Env.vars_bytes() {
+            let key = std.text.from_utf8_lossy(entry.key.view_of())
+            let text = std.text.from_utf8_lossy(entry.value.view_of())
+            obj.set(key, .Str(move text))
+        }
+        obj.into_value()
+    }
+    fn program_name() -> str { argv_zero() }
+    fn origin() -> str { std.path.parent_in(std.path.host_flavor(), argv_zero()) ?? "." }
+    fn directory() -> str { std.sys.Fs.resolve(".") ?? "." }
+    fn home() -> str {
+        match std.sys.Env.var("HOME") {
+            .Some(dir) => move dir,
+            .None => if std.os.target() is .Windows {
+                std.sys.Env.var("USERPROFILE") ?? ""
+            } else {
+                ""
+            },
+        }
+    }
+    fn module_file(path: std.path.OsPath) -> Option<ModuleFile> {
+        // Open non-blocking and require a regular file (following symlinks) so a FIFO or device
+        // at `~/.jq` or a module path never hangs or reads unboundedly.
+        let fd = std.sys.Fs.open_os(path, .ReadNonBlock) ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = std.sys.Fs.read_regular_bounded_fd(fd, std.sys.MAX_FILE_LEN) ?? return .None
+        let text = raw.to_str() ?? return .None
+        .Some(ModuleFile { path: module_path(path), text })
+    }
+}
+
+/// Sandboxed `QueryHost` for in-process callers (such as `bsh`): reads only through the caller's
+/// `std.sys.Fs` / `std.sys.Stdio` capabilities, with deterministic clock/UTC/empty environment and
+/// no host module loading or raw fd 2 writes.
+priv layer SandboxHost: QueryHost needs { std.sys.Stdio, std.sys.Fs } {
+    fn refill(source: Input, mut fd: Option<i32>, mut data: std.bytes.Bytes) -> bool fails { Fault } {
+        refill_host_source(source, mut fd, mut data)?
+    }
+    fn release(mut fd: Option<i32>) { release_host_fd(mut fd) }
+    fn diagnostic(mut _tape: Vec<str>, text: str) { std.sys.Stdio.eprintln(std.text.trim_end(text)) }
+    fn now_ns() -> i64 { 0 }
+    fn zone_offset(_seconds: i64) -> Option<i64> { .Some(0) }
+    fn zone_name(_offset: i64) -> str { "UTC" }
+    fn no_color() -> bool { true }
+    fn environment() -> Value { ObjAccum.new().into_value() }
+    fn program_name() -> str { "jq" }
+    fn origin() -> str { "." }
+    fn directory() -> str { "." }
+    fn home() -> str { "." }
+    fn module_file(_path: std.path.OsPath) -> Option<ModuleFile> { .None }
+}
+
+priv fn module_path(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
+    let name = path.to_str() ?? return path.clone()
+    let full = std.sys.Fs.resolve(name) ?? return path.clone()
+    std.path.OsPath.from_str(full)
+}
+
+priv fn argv_zero() -> str needs { std.sys.Env } {
+    let .Some(name) = std.os.argv0_bytes() else { return "bjq" }
+    std.text.from_utf8_lossy(name.view_of())
+}
+
+priv struct InputSite {
+    priv name: str = "",
+    priv line: u64 = 0,
+    priv had_io: bool = false,
+}
+
+priv fn source_name(source: Input) -> str {
+    match source {
+        .File { path } => path.display_safe(),
+        .Stdin => "<stdin>",
+    }
+}
+
+/// A pull cursor is needed only when the program itself reads input. Command
+/// iteration and input/inputs share the same cursor, so consuming the next value
+/// in a subexpression also advances the command's outer loop.
+priv struct InputFeed {
+    priv sources: Vec<Input>,
+    priv index: u64 = 0,
+    priv fd: Option<i32> = .None,
+    priv raw: bool,
+    priv slurp: bool,
+    priv data: std.bytes.Bytes,
+    priv rest: std.bytes.Bytes,
+    priv at: u64 = 0,
+    priv next_nl_plus1: u64 = 0,
+    priv bom: u64 = 0,
+    priv lines: u64 = 0,
+    priv eof: bool = false,
+    priv started: bool = false,
+    priv done: bool = false,
+    priv reader: JsonReader,
+}
+
+priv fn reads_source(ast: Ast) -> bool {
+    for node in ast.nodes {
+        if node is .Call { op: .Input | .Inputs | .InputFilename | .InputLineNumber, .. } { return true }
+    }
+    false
+}
+
+priv fn input_feed(files: Vec<Input>, raw: bool, slurp: bool, mode: JsonMode, seq: bool, cap: u64) -> InputFeed {
+    let sources: Vec<Input> = if files.len() == 0 { [Input.Stdin] } else { files.clone() }
+    InputFeed {
+        sources, raw, slurp,
+        data: std.bytes.Bytes.with_capacity(IN_CHUNK),
+        rest: std.bytes.Bytes.new(),
+        reader: json_reader(mode, seq, cap),
+    }
+}
+
+/// jq reports the number of newline-terminated lines it has read, so a last line
+/// without a newline keeps the previous count. Caches the next newline position per chunk
+/// so `--stream` over a long single-line JSON document stays O(N) instead of O(N^2).
+priv fn feed_line(mut next_nl_plus1: u64, data: [u8], end: u64, lines: u64) -> u64 {
+    if next_nl_plus1 == 0u64 || end > next_nl_plus1 - 1u64 {
+        next_nl_plus1 = std.bytes.find_byte(data, end, data.len, '\n') + 1u64
+    }
+    if next_nl_plus1 - 1u64 < data.len { lines + 1 } else { lines }
+}
+
+priv fn read_part(mut feed: InputFeed, mut site: InputSite) needs { QueryHost } fails { Fault } {
+    feed.data.clear()
+    feed.at = 0
+    feed.next_nl_plus1 = 0
+    if !feed.started {
+        site.name = source_name(feed.sources[feed.index])
+        site.line = 0
+        feed.lines = 0
+        feed.bom = 0
+    }
+    feed.eof = try {
+        QueryHost.refill(feed.sources[feed.index], mut feed.fd, mut feed.data)?
+    } catch {
+        err => {
+            if !(err.kind is .Io) { fail err }
+            let tape: Vec<str> = []
+            QueryHost.diagnostic(mut tape, err.text().concat("\n"))
+            site.had_io = true
+            true
+        },
+    }
+    if feed.eof { QueryHost.release(mut feed.fd) }
+    else if site.name.len == 0 { site.name = source_name(feed.sources[feed.index]) }
+    feed.started = true
+    if !feed.raw {
+        let data = feed.data.view_of()
+        let prev_at = feed.at
+        try { let _ = bom_step(data, mut feed.at, mut feed.bom, feed.eof)? } catch {
+            err => {
+                if feed.reader.seq {
+                    feed.bom = BOM_DONE
+                } else {
+                    site.line = feed_line(mut feed.next_nl_plus1, data, feed.at, 0)
+                    fail err
+                }
+            },
+        }
+        if feed.reader.seq && feed.at > prev_at { feed.reader.abandoned = true }
+    }
+}
+
+priv fn pull_raw(mut feed: InputFeed, mut site: InputSite) -> Option<Value> {
+    let data = feed.data.view_of()
+    let end = std.bytes.find_byte(data, feed.at, data.len, '\n')
+    let tail = data[feed.at..end]
+    if end < data.len {
+        feed.at = end + 1
+        feed.lines += 1
+        site.line = feed.lines
+        return .Some(take_line(mut feed.rest, tail))
+    }
+    feed.at = end
+    feed.rest.push_bytes(tail);
+    .None
+}
+
+/// The command loop can skip a malformed sequence record. An explicit
+/// `input` hands the parse error to the filter, where `try` can catch it.
+@derive(Copy)
+priv enum Demand { Command, Explicit }
+
+priv fn pull_json(mut feed: InputFeed, mut site: InputSite, demand: Demand) -> Option<Value> needs { QueryHost } fails { Fault } {
+    let data = feed.data.view_of()
+    loop {
+        let result = try {
+            read_json(mut feed.reader, data, mut feed.at, feed.eof)?
+        } catch {
+            err => {
+                let rs = feed.at > 0 && data[feed.at - 1] == 30
+                let nl = feed.at > 0 && data[feed.at - 1] == '\n'
+                site.line = feed_line(mut feed.next_nl_plus1, data, feed.at, feed.reader.line - 1)
+                if nl { site.line = feed.reader.line - 1 }
+                let state = if feed.reader.seq {
+                    if rs { LexState.Normal } else { LexState.Resync }
+                } else if nl { LexState.Normal } else { LexState.SkipLine }
+                let msg = if feed.reader.seq && !rs && !feed.reader.ended {
+                    err.msg.concat(" (need RS to resync)")
+                } else { move err.msg }
+                if feed.reader.mode is .Errors {
+                    let path = reader_path(feed.reader)
+                    reset_reader(mut feed.reader, state)
+                    return .Some(event_pair(.Str(move msg), move path))
+                }
+                reset_reader(mut feed.reader, state)
+                if !feed.reader.seq || demand is .Explicit { fail parse_fault(msg) }
+                let tape: Vec<str> = []
+                QueryHost.diagnostic(mut tape, "jq: ignoring parse error: ${msg}\n")
+                continue
+            },
+        }
+        if feed.at > 0 && data[feed.at - 1] == '\n' {
+            site.line = feed.reader.line - 1
+        } else {
+            site.line = feed_line(mut feed.next_nl_plus1, data, feed.at, feed.reader.line - 1)
+        }
+        return move result
+    }
+}
+
+priv fn next_document(mut feed: InputFeed, mut site: InputSite, demand: Demand) -> Option<Value> needs { QueryHost } fails { Fault } {
+    while feed.index < feed.sources.len() {
+        if !feed.raw && feed.bom == BOM_BAD { fail parse_fault("Malformed BOM") }
+        if feed.at == feed.data.len() && !feed.eof && feed.reader.ready.len() == 0 {
+            read_part(mut feed, mut site)?
+            if !feed.raw && feed.bom < BOM_DONE && !feed.eof { continue }
+        }
+        let item = if feed.raw { pull_raw(mut feed, mut site) } else { pull_json(mut feed, mut site, demand)? }
+        // Keep the active source for queued --stream close markers instead of
+        // clearing it at a chunk boundary or blocking on another read (jq 1.8.2).
+        if item is .Some(_) { return move item }
+        if feed.eof {
+            feed.index += 1
+            feed.started = false
+            feed.bom = 0
+            feed.eof = false
+            feed.reader = json_reader(feed.reader.mode, feed.reader.seq, feed.reader.cap)
+        }
+    }
+    if feed.raw && feed.rest.len() != 0 { return .Some(take_line(mut feed.rest, b"")) }
+    .None
+}
+
+priv fn pull_input(mut feed: InputFeed, mut site: InputSite, demand: Demand) -> Option<Value> needs { QueryHost } fails { Fault } {
+    // jq 1.8 retains the last opened source name and line once all inputs are exhausted.
+    if feed.done || feed.index == feed.sources.len() { return .None }
+    if !feed.slurp { return next_document(mut feed, mut site, demand)? }
+    feed.done = true
+    if feed.raw {
+        let all = std.bytes.Bytes.new()
+        while feed.index < feed.sources.len() {
+            read_part(mut feed, mut site)?
+            all.push_bytes(feed.data.view_of())
+            feed.lines += std.bytes.count_byte(feed.data.view_of(), '\n')
+            site.line = feed.lines
+            if feed.eof { feed.started = false; feed.index += 1 }
+        }
+        return .Some(Value.Str(jq_text(all.view_of())))
+    }
+    let items = std.buf.new<Value>()
+    while next_document(mut feed, mut site, demand)? is .Some(value) { items.push(move value) }
+    // Each document already passed its parser limit. Slurp constructs a new value.
+    .Some(check_owned_depth(list_of(move items), MAX_TREE_DEPTH)?)
+}
+
+priv fn read_input(mut ast: Ast) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if ast.feeds.len() == 0 { return .None }
+    let got = try {
+        pull_input(mut ast.feeds[0], mut ast.site, .Explicit)?
+    } catch {
+        Fault { kind: .Parse, msg, .. } => fail runtime(msg),
+        err => fail err,
+    }
+    if got is .Some(v) { observe_value_depth(mut ast, v) }
+    move got
+}
+
+priv fn inputs_limited(
+    mut ast: Ast, conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { QueryHost, std.sys.Stdio } fails { Fault } {
+    while !sink_reached(sink, stop) {
+        let .Some(value) = read_input(mut ast)? else { return }
+        eval_pipe_owned_limited(mut ast, conts, at, move value, stop, mut sink)?
+    }
+}
+
+priv fn run_pulling(mut ctx: Ctx, files: Vec<Input>, raw: bool, null_input_flag: bool, mode: JsonMode) needs { QueryHost, std.sys.Stdio } fails { Fault } {
+    ctx.ast.feeds.push(input_feed(files, raw, ctx.slurp, mode, ctx.fmt.seq, ctx.depth_cap))
+    defer { QueryHost.release(mut ctx.ast.feeds[0].fd) }
+    if null_input_flag {
+        run_value(mut ctx, Value.Null)?
+        return
+    }
+    while pull_input(mut ctx.ast.feeds[0], mut ctx.ast.site, .Command)? is .Some(value) {
+        let shallow = !(mode is .Values) && ctx.ast.feeds[0].reader.levels.len() + 2 < FAST_WALK_DEPTH
+        deliver_checked(mut ctx, move value, shallow)?
+        if ctx.ast.site.had_io { break }
+    }
+}

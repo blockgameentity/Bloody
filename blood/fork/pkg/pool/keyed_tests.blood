@@ -1,0 +1,472 @@
+/// Unit tests for `KeyedPool<K, T>`: config validation, per-key vs global caps, `max_keys`, LIFO
+/// reuse per key, empty-bucket pruning under distinct-key churn, lazy cross-bucket expiration,
+/// linear resources, release/discard after `close` without underflow, and concurrent
+/// `Shared<Mutex<KeyedPool<K, T>>>` usage.
+namespace pool
+
+priv linear struct KeyedConn {
+    priv id: u64,
+}
+
+priv fn close_kconn(move c: KeyedConn, mut closed: Vec<u64>) {
+    let KeyedConn { id } = move c
+    closed.push(id)
+}
+
+priv fn close_kconn_vec(move cs: Vec<KeyedConn>, mut closed: Vec<u64>) {
+    for c in move cs {
+        close_kconn(move c, mut closed)
+    }
+}
+
+priv fn close_kconn_opt(move opt: Option<KeyedConn>, mut closed: Vec<u64>) {
+    match move opt {
+        .Some(c) => close_kconn(move c, mut closed),
+        .None => (),
+    }
+}
+
+priv fn must_kpool<K: Eq + Hash, T: ?Discard>(config: Config, max_per_key: u64) -> KeyedPool<K, T> {
+    must_ok<KeyedPool<K, T>, Error>(try KeyedPool.new<K, T>(config, max_per_key))
+}
+
+priv fn must_kacquire<K: Eq + Hash + Clone, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    key: K,
+    now_ns: u64,
+) -> KeyedAcquireOutcome<T> {
+    must_ok<KeyedAcquireOutcome<T>, Error>(try p.acquire(key, now_ns))
+}
+
+priv fn must_kcreate<K: Eq + Hash + Clone>(
+    mut p: KeyedPool<K, u64>,
+    key: K,
+    now_ns: u64,
+) -> KeyedTicket {
+    match move must_kacquire<K, u64>(mut p, key, now_ns) {
+        .Create { ticket } => move ticket,
+        .Reused { ticket, .. } => { p.discard(move ticket); trap_value<KeyedTicket>() },
+    }
+}
+
+priv fn must_kreused<K: Eq + Hash + Clone>(
+    mut p: KeyedPool<K, u64>,
+    key: K,
+    now_ns: u64,
+) -> (u64, KeyedTicket) {
+    match move must_kacquire<K, u64>(mut p, key, now_ns) {
+        .Reused { value, ticket } => (value, move ticket),
+        .Create { ticket } => { p.discard(move ticket); trap_value<(u64, KeyedTicket)>() },
+    }
+}
+
+priv fn must_kcreate_conn(
+    mut p: KeyedPool<str, KeyedConn>,
+    key: str,
+    now_ns: u64,
+    mut closed: Vec<u64>,
+) -> KeyedTicket {
+    match move must_kacquire<str, KeyedConn>(mut p, key, now_ns) {
+        .Create { ticket } => move ticket,
+        .Reused { value, ticket } => { close_kconn(move value, mut closed); p.discard(move ticket); trap_value<KeyedTicket>() },
+    }
+}
+
+priv fn expect_kerr(move res: Result<KeyedAcquireOutcome<u64>, Error>, mut kp: KeyedPool<str, u64>) -> Error {
+    match move res {
+        .Err(e) => e,
+        .Ok(out) => {
+            match move out {
+                .Create { ticket } => kp.discard(move ticket),
+                .Reused { ticket, .. } => kp.discard(move ticket),
+            }
+            Error.InvalidConfig
+        },
+    }
+}
+
+priv fn keyed_worker(
+    sh: std.sync.Shared<std.sync.Mutex<KeyedPool<u64, u64>>>,
+    worker_id: u64,
+    iters: u64,
+) -> u64 {
+    let done: u64 = 0
+    for i in 0..iters {
+        let key: u64 = (worker_id + i) % 3
+        let got: Result<KeyedAcquireOutcome<u64>, Error> =
+            std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Result<KeyedAcquireOutcome<u64>, Error>>(
+                sh,
+                |mut p: KeyedPool<u64, u64>| -> Result<KeyedAcquireOutcome<u64>, Error> {
+                    try p.acquire(key, i)
+                },
+            )
+        match move got {
+            .Ok(outcome) => {
+                done += 1
+                match move outcome {
+                    .Reused { value, ticket } => {
+                        let _ = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Option<u64>>(
+                            sh,
+                            |mut p: KeyedPool<u64, u64>| -> Option<u64> {
+                                p.release(move ticket, value + 1, i + 1)
+                            },
+                        )
+                    },
+                    .Create { ticket } => {
+                        if i % 5 == 0 {
+                            std.sync.Shared.with_mutex<KeyedPool<u64, u64>, ()>(
+                                sh,
+                                |mut p: KeyedPool<u64, u64>| { p.discard(move ticket) },
+                            )
+                        } else {
+                            let _ = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Option<u64>>(
+                                sh,
+                                |mut p: KeyedPool<u64, u64>| -> Option<u64> {
+                                    p.release(move ticket, key * 1000 + i, i + 1)
+                                },
+                            )
+                        }
+                    },
+                }
+            },
+            .Err(err) => {
+                assert err == Error.Full
+            },
+        }
+    }
+    done
+}
+
+test "KeyedPool validates config and enforces per-key, global, and max_keys caps" {
+    assert_portable<KeyedPool<str, u64>>()
+    assert_portable<KeyedPool<str, KeyedConn>>()
+
+    assert (try KeyedPool.new<str, u64>(Config { max_size: 0 }, 1)).is_err()
+    assert (try KeyedPool.new<str, u64>(Config { max_size: 4 }, 0)).is_err()
+    assert (try KeyedPool.new<str, u64>(Config { max_size: 4 }, 5)).is_err()
+    assert (try KeyedPool.new<str, u64>(Config { max_size: 4, min_idle: 3 }, 2)).is_err()
+
+    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: 3, max_keys: 2 },
+        2,
+    )
+    assert kp.max_per_key() == 2 && kp.config().max_size == 3 && kp.key_count() == 0
+
+    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
+    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 1)
+    assert kp.key_in_use("a") == 2 && kp.key_idle("a") == 0
+
+    // Per-key cap hit on "a" even though global has 1 slot left.
+    assert expect_kerr(move (try kp.acquire("a", 2)), mut kp) == Error.Full
+    assert kp.stats().rejected_full == 1
+
+    // Second key "b" consumes the 3rd and final global slot.
+    let b1: KeyedTicket = must_kcreate<str>(mut kp, "b", 3)
+    assert kp.key_count() == 2 && kp.stats().in_use == 3
+
+    // Global cap hit on existing key "b" (even though "b" only has 1/2).
+    assert expect_kerr(move (try kp.acquire("b", 4)), mut kp) == Error.Full
+    assert kp.stats().rejected_full == 2
+
+    // max_keys cap hit on new key "c" (does not inflate rejected_full).
+    assert expect_kerr(move (try kp.acquire("c", 5)), mut kp) == Error.KeyLimitReached
+    assert kp.stats().rejected_full == 2
+
+    // LIFO reuse per key.
+    assert kp.release(move a1, 10, 6).is_none()
+    assert kp.release(move a2, 20, 7).is_none()
+    assert kp.key_idle("a") == 2 && kp.key_in_use("a") == 0
+    let (v1, a3): (u64, KeyedTicket) = must_kreused<str>(mut kp, "a", 8)
+    assert v1 == 20 && a3.created_at_ns() == 1 && a3.pool_id() == kp.id()
+
+    kp.discard(move a3)
+    kp.discard(move b1)
+    // "b" is now empty and pruned, so "c" is allowed.
+    assert kp.key_count() == 1 && kp.key_in_use("b") == 0 && kp.key_idle("b") == 0
+    let c1: KeyedTicket = must_kcreate<str>(mut kp, "c", 9)
+    assert kp.release(move c1, 30, 10).is_none()
+    assert kp.key_count() == 2 && kp.stats().idle == 2 && kp.stats().in_use == 0
+}
+
+test "KeyedPool prunes empty buckets on discard, unhealthy release, and evict under distinct-key churn" {
+    let kp: KeyedPool<u64, u64> = must_kpool<u64, u64>(
+        Config { max_size: 4, idle_ttl_ns: 100, max_lifetime_ns: 500, max_keys: 4 },
+        2,
+    )
+    // Churn 500 distinct keys sequentially: slots and map entries stay bounded.
+    for k in 0..500 {
+        let t: KeyedTicket = must_kcreate<u64>(mut kp, k, k * 10)
+        assert kp.key_count() == 1
+        if k % 3 == 0 {
+            kp.discard(move t)
+        } else if k % 3 == 1 {
+            assert kp.release_if_healthy(move t, k, false, k * 10 + 1) is .Some(_)
+        } else {
+            // Release past max_lifetime_ns so it is rejected and bucket is pruned.
+            assert kp.release(move t, k, k * 10 + 500) is .Some(_)
+        }
+        assert kp.key_count() == 0
+    }
+    assert kp.stats().in_use == 0 && kp.stats().idle == 0
+
+    // Fill 2 idle keys and let them expire; evict_expired prunes both buckets.
+    let t1: KeyedTicket = must_kcreate<u64>(mut kp, 1000, 0)
+    let t2: KeyedTicket = must_kcreate<u64>(mut kp, 1001, 0)
+    assert kp.release(move t1, 1, 10).is_none()
+    assert kp.release(move t2, 2, 20).is_none()
+    assert kp.key_count() == 2
+    let ev: Vec<u64> = kp.evict_expired(200)
+    assert ev.len() == 2 && kp.key_count() == 0 && kp.stats().idle == 0 && kp.stats().evicted_idle == 2
+}
+
+test "KeyedPool lazily evicts expired buckets when hitting global or max_keys cap" {
+    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: 1, idle_ttl_ns: 50, max_keys: 1 },
+        1,
+    )
+    let ta: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
+    assert kp.release(move ta, 1, 10).is_none()
+    // At t=100, "a" is expired; acquiring "b" evicts and prunes "a" automatically.
+    let tb: KeyedTicket = must_kcreate<str>(mut kp, "b", 100)
+    assert kp.key_count() == 1 && kp.key_in_use("b") == 1 && kp.retired_len() == 1
+    let retired: Vec<u64> = kp.drain_retired()
+    assert retired.len() == 1 && retired[0] == 1 && kp.retired_len() == 0
+    assert kp.release(move tb, 2, 105).is_none()
+    assert kp.stats().evicted_idle == 1
+}
+
+test "KeyedPool handles linear KeyedConn and returning tickets after close without underflow" {
+    let closed: Vec<u64> = []
+    let kp: KeyedPool<str, KeyedConn> = must_kpool<str, KeyedConn>(
+        Config { max_size: 4 },
+        2,
+    )
+    let t1: KeyedTicket = must_kcreate_conn(mut kp, "a", 0, mut closed)
+    let t2: KeyedTicket = must_kcreate_conn(mut kp, "a", 1, mut closed)
+    let t3: KeyedTicket = must_kcreate_conn(mut kp, "b", 2, mut closed)
+    close_kconn_opt(move kp.release(move t1, KeyedConn { id: 1 }, 5), mut closed)
+    assert closed.is_empty() && kp.stats().idle == 1 && kp.stats().in_use == 2
+
+    // Close prunes all buckets and returns idle KeyedConn(1); t2 and t3 remain checked out.
+    close_kconn_vec(move kp.close(), mut closed)
+    assert kp.is_closed() && kp.key_count() == 0 && kp.stats().idle == 0 && kp.stats().in_use == 2
+    assert closed.len() == 1
+
+    // Idempotent second close returns empty vec.
+    close_kconn_vec(move kp.close(), mut closed)
+    assert closed.len() == 1
+
+    // Acquire after close fails Closed.
+    let closed_err: Error = match move (try kp.acquire("c", 10)) {
+        .Err(e) => e,
+        .Ok(out) => {
+            match move out {
+                .Create { ticket } => kp.discard(move ticket),
+                .Reused { value, ticket } => { close_kconn(move value, mut closed); kp.discard(move ticket) },
+            }
+            Error.Full
+        },
+    }
+    assert closed_err == Error.Closed
+
+    // Release t2 and discard t3 after close/prune: no underflow, in_use drains cleanly to 0.
+    close_kconn_opt(move kp.release(move t2, KeyedConn { id: 2 }, 11), mut closed)
+    assert kp.stats().in_use == 1 && closed.len() == 2
+    kp.discard(move t3)
+    assert kp.stats().in_use == 0 && kp.stats().invalidated == 1
+
+    close_kconn_vec(move kp.into_idle(), mut closed)
+    assert closed.len() == 2
+}
+
+test "KeyedPool stamps distinct monotonic pool_ids on KeyedTickets and handles pinned eviction" {
+    let p1: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 2 }, 2)
+    let p2: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 2 }, 2)
+    assert p1.id() != 0 && p2.id() != 0 && p1.id() != p2.id()
+    let t1: KeyedTicket = must_kcreate<str>(mut p1, "k", 10)
+    let t2: KeyedTicket = must_kcreate<str>(mut p2, "k", 20)
+    assert t1.pool_id() == p1.id() && t2.pool_id() == p2.id() && t1.pool_id() != t2.pool_id()
+    p1.discard(move t1)
+    p2.discard(move t2)
+
+    // Pinned-slot global sweep: "a" has 1 in-use, "b" has 1 expired idle, max_total = 2.
+    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: 2, idle_ttl_ns: 50 },
+        2,
+    )
+    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
+    let b1: KeyedTicket = must_kcreate<str>(mut kp, "b", 0)
+    assert kp.release(move b1, 77, 10).is_none()
+    // Acquiring second slot for "a" at t=100 evicts "b" (and prunes it) while keeping "a".
+    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 100)
+    assert kp.key_count() == 1 && kp.key_in_use("a") == 2 && kp.retired_len() == 1
+    assert kp.release_if_healthy(move a1, 1, true, 101).is_none()
+    assert kp.release_if_healthy(move a2, 2, true, 102).is_none()
+
+    // When "a" has only an expired idle item and global cap is full with live in-use "c",
+    // acquiring "a" fails Full and prunes the now-empty "a" bucket.
+    let kp2: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: 2, idle_ttl_ns: 50 },
+        2,
+    )
+    let x1: KeyedTicket = must_kcreate<str>(mut kp2, "a", 0)
+    assert kp2.release(move x1, 10, 10).is_none()
+    let c1: KeyedTicket = must_kcreate<str>(mut kp2, "c", 80)
+    let c2: KeyedTicket = must_kcreate<str>(mut kp2, "c", 80)
+    assert expect_kerr(move (try kp2.acquire("a", 90)), mut kp2) == Error.Full
+    assert kp2.key_count() == 1
+    kp2.discard(move c1)
+    kp2.discard(move c2)
+}
+
+test "KeyedPool works inside Shared<Mutex<KeyedPool<u64, u64>>> across concurrent worker threads" {
+    let kp: KeyedPool<u64, u64> = must_kpool<u64, u64>(Config { max_size: 3 }, 2)
+    let sh: std.sync.Shared<std.sync.Mutex<KeyedPool<u64, u64>>> =
+        std.sync.Shared.new_mutex<KeyedPool<u64, u64>>(move kp)
+
+    let total_done: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { keyed_worker(sh, 0, 200) }
+            let f2 = fork { keyed_worker(sh, 1, 200) }
+            let f3 = fork { keyed_worker(sh, 2, 200) }
+            let f4 = fork { keyed_worker(sh, 3, 200) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+
+    let st: Stats = std.sync.Shared.with_mutex<KeyedPool<u64, u64>, Stats>(
+        sh,
+        |mut inner: KeyedPool<u64, u64>| -> Stats { inner.stats() },
+    )
+    assert st.in_use == 0
+    assert st.idle <= 3
+    assert st.hits + st.misses == total_done
+    assert total_done + st.rejected_full == 800
+    assert total_done > 0
+
+    std.sync.Shared.release_mutex<KeyedPool<u64, u64>>(move sh)
+}
+test "KeyedPool enforces per-key min_idle, lifetime expiry, and works with linear Shared<Mutex>" {
+    let kp: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: 4, min_idle: 1, idle_ttl_ns: 50, max_lifetime_ns: 200 },
+        3,
+    )
+    let a1: KeyedTicket = must_kcreate<str>(mut kp, "a", 0)
+    let a2: KeyedTicket = must_kcreate<str>(mut kp, "a", 100)
+    assert kp.release(move a1, 1, 100).is_none()
+    assert kp.release(move a2, 2, 110).is_none()
+    // At t=180, both past idle_ttl_ns (50), neither past max_lifetime_ns (200); min_idle=1 keeps warmest (2).
+    let ev1: Vec<u64> = kp.evict_expired(180)
+    assert ev1.len() == 1 && ev1[0] == 1 && kp.key_idle("a") == 1 && kp.key_count() == 1
+    // At t=300, item 2 (created at 100) is past max_lifetime_ns (200); evicted and bucket pruned.
+    let ev2: Vec<u64> = kp.evict_expired(300)
+    assert ev2.len() == 1 && ev2[0] == 2 && kp.key_count() == 0 && kp.stats().evicted_lifetime == 1
+
+    // Linear KeyedPool<str, KeyedConn> inside Shared<Mutex<...>> unwrapped cleanly.
+    let closed: Vec<u64> = []
+    let lkp: KeyedPool<str, KeyedConn> = must_kpool<str, KeyedConn>(Config { max_size: 2 }, 2)
+    let lsh: std.sync.Shared<std.sync.Mutex<KeyedPool<str, KeyedConn>>> =
+        std.sync.Shared.new_mutex<KeyedPool<str, KeyedConn>>(move lkp)
+    let out: KeyedAcquireOutcome<KeyedConn> = must_ok<KeyedAcquireOutcome<KeyedConn>, Error>(
+        std.sync.Shared.with_mutex<KeyedPool<str, KeyedConn>, Result<KeyedAcquireOutcome<KeyedConn>, Error>>(
+            lsh,
+            |mut inner: KeyedPool<str, KeyedConn>| -> Result<KeyedAcquireOutcome<KeyedConn>, Error> {
+                try inner.acquire("db", 0)
+            },
+        ),
+    )
+    let lt: KeyedTicket = match move out {
+        .Create { ticket } => move ticket,
+        .Reused { value, ticket } => { close_kconn(move value, mut closed); assert false; move ticket },
+    }
+    let ret: Option<KeyedConn> = std.sync.Shared.with_mutex<KeyedPool<str, KeyedConn>, Option<KeyedConn>>(
+        lsh,
+        |mut inner: KeyedPool<str, KeyedConn>| -> Option<KeyedConn> {
+            inner.release(move lt, KeyedConn { id: 88 }, 1)
+        },
+    )
+    close_kconn_opt(move ret, mut closed)
+    let unwrapped: KeyedPool<str, KeyedConn> =
+        match move std.sync.Shared.try_unwrap_mutex<KeyedPool<str, KeyedConn>>(move lsh) {
+            .Ok(inner) => move inner,
+            .Err(rem) => {
+                std.sync.Shared.release_mutex_with<KeyedPool<str, KeyedConn>>(
+                    move rem,
+                    |move rem_p: KeyedPool<str, KeyedConn>| {
+                        close_kconn_vec(move rem_p.into_idle(), mut closed)
+                    },
+                )
+                assert false
+                must_kpool<str, KeyedConn>(Config { max_size: 1 }, 1)
+            },
+        }
+    close_kconn_vec(move unwrapped.into_idle(), mut closed)
+    assert closed.len() == 1 && closed[0] == 88
+}
+
+test "KeyedPool release does not overflow when max_size, max_per_key, and min_idle are u64.MAX" {
+    let p0: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: std.u64.MAX, min_idle: std.u64.MAX, idle_ttl_ns: 0 },
+        std.u64.MAX,
+    )
+    match (try p0.acquire("k", 10)) {
+        .Ok(.Create { ticket }) => assert p0.release(move ticket, 1, 20) is .None,
+        .Ok(.Reused { ticket, value }) => { let _ = p0.release(move ticket, value, 20); assert false },
+        .Err(_) => assert false,
+    }
+    assert p0.stats().idle == 1
+
+    let p1: KeyedPool<str, u64> = must_kpool<str, u64>(
+        Config { max_size: std.u64.MAX, min_idle: std.u64.MAX, idle_ttl_ns: 100, max_lifetime_ns: 500 },
+        std.u64.MAX,
+    )
+    match (try p1.acquire("k", 10)) {
+        .Ok(.Create { ticket }) => assert p1.release(move ticket, 2, 20) is .None,
+        .Ok(.Reused { ticket, value }) => { let _ = p1.release(move ticket, value, 20); assert false },
+        .Err(_) => assert false,
+    }
+    assert p1.evict_expired(200).len() == 0
+    let expired: Vec<u64> = p1.evict_expired(600)
+    assert expired.len() == 1 && expired[0] == 2
+}
+
+test "w24pool: min_returned_ns preserves earliest expiry across non-monotonic releases and drains" {
+    let cfg = Config { max_size: 4, min_idle: 2, idle_ttl_ns: 100, max_lifetime_ns: 0, max_keys: 0 }
+    let p: KeyedPool<str, u64> = must_kpool<str, u64>(cfg, 4)
+    let t1 = must_kcreate<str>(mut p, "k", 0)
+    let t2 = must_kcreate<str>(mut p, "k", 0)
+    let t3 = must_kcreate<str>(mut p, "k", 0)
+    assert p.release(move t1, 1, 100) is .None
+    assert p.release(move t2, 2, 10) is .None
+    let (v2, t2b) = must_kreused<str>(mut p, "k", 50)
+    assert v2 == 2
+    assert p.release(move t2b, 2, 100) is .None
+    assert p.release(move t3, 3, 200) is .None
+    assert p.evict_expired(110).len() == 0
+    assert p.slots[0].min_returned_ns == 100
+    assert p.evict_expired(200).len() == 1
+    let _ = p.close()
+}
+
+test "KeyedPool.acquire resets earliest_expiry_ns when total_idle drops to zero" {
+    let p: KeyedPool<str, u64> = must_kpool<str, u64>(Config { max_size: 4, idle_ttl_ns: 100 }, 2)
+    let t1 = must_kcreate<str>(mut p, "a", 10)
+    assert p.release(move t1, 1, 10) is .None
+    assert p.earliest_expiry_ns == 110
+    // Reusing the sole idle entry drops total_idle to 0 -> reset earliest_expiry_ns to MAX.
+    let (_, t1b) = must_kreused<str>(mut p, "a", 50)
+    assert p.total_idle == 0 && p.earliest_expiry_ns == std.u64.MAX
+    // Releasing fresh at 500 sets earliest_expiry_ns to 600 (not stale 110).
+    assert p.release(move t1b, 1, 500) is .None
+    assert p.earliest_expiry_ns == 600
+    // Evicting the sole expired entry during acquire also resets earliest_expiry_ns to MAX.
+    let t2 = must_kcreate<str>(mut p, "a", 700)
+    assert p.total_idle == 0 && p.earliest_expiry_ns == std.u64.MAX
+    assert p.release(move t2, 2, 700) is .None
+    assert p.earliest_expiry_ns == 800
+    let _ = p.close()
+}

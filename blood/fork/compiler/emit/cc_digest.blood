@@ -1,0 +1,956 @@
+/// Shared, live toolchain-digest and object-CAS helpers in `blood.emit`, extracted verbatim from
+/// legacy `shard_ask.blood` and `patch.blood` so those V1 modules can be retired independently.
+namespace blood.emit;
+
+/// Content-addressed C compiler identity folded into `blood.conduct.Key.ShardObj.cc_digest`.
+@derive(Eq, bind.Pack)
+pub struct CcDigestInfo {
+    cc_path: str
+    target: str
+    flags: Vec<str>
+    digest: blood.Hash
+    backend: CcBackend = CcBackend.Clang
+    /// Whether the compiler's default configuration files were verified for caching.
+    pub trust: CcTrust = CcTrust.Verified
+}
+
+priv fn emit_cc_digest_from_identity(cc_path: str, cc: CcIdentity) -> CcDigestInfo {
+    CcDigestInfo { cc_path: cc_path.clone(), target: cc.target.clone(), flags: cc.flags.clone(), digest: cc_identity_digest(cc), backend: cc.backend, trust: cc.trust }
+}
+
+/// The backend follows `purpose`, `BLOOD_DEV_CC`, `BLOOD_TEST_CC` and `BLOOD_RELEASE_CC` alone, so
+/// an object key always names the compiler that wrote it, whatever the batch size. Native Release compiles in
+/// this process with the parallel `PoolTasks` libLLVM backend whenever `libLLVM >= 18` is installed
+/// and no compiler is pinned; `BLOOD_RELEASE_CC=clang` or `BLOOD_CC` keep the parallel `clang`
+/// children (an explicit `BLOOD_RELEASE_CC=libllvm` wins over a pinned `BLOOD_CC`), any
+/// `BLOOD_LTO` (thin or full) or PGO knob (`BLOOD_PGO_GENERATE`, `BLOOD_PGO_USE`) keeps them
+/// whatever else is set, and a missing library falls back to them. WebAssembly Release stays
+/// on clang children: its `-flto=thin` bitcode feeds `wasm-ld --lto-O3`, and libLLVM emits
+/// objects, never bitcode, so switching it would silently drop ThinLTO. On Linux hosts, Native Dev
+/// targeting non-COFF/non-Wasm/non-Android follows the same default (`BLOOD_DEV_CC=clang` or a
+/// pinned `BLOOD_CC` keep clang children; `BLOOD_DEV_CC=libllvm` opts in on eligible POSIX targets
+/// even when `BLOOD_CC` is pinned; macOS, Windows, other non-Linux hosts, Wasm targets, Android
+/// targets, Linux musl x86_64 `--cdylib`, and missing libraries stay on clang).
+/// On Linux hosts, Test builds
+/// targeting non-COFF/non-Wasm/non-Android follow the same default (`BLOOD_TEST_CC=clang` or a
+/// pinned `BLOOD_CC` keep clang children; `BLOOD_TEST_CC=libllvm` opts in on eligible POSIX targets
+/// even when `BLOOD_CC` is pinned; macOS, Windows, other non-Linux hosts, Wasm targets, Android
+/// targets and missing libraries stay on clang by default). Every knob resolves through [[std.sys.env_knob]].
+pub fn emit_cc_digest(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_digest_for(cc_path, target, purpose, blood.drive_core.LinkKind.Executable)?
+}
+
+/// `emit_cc_digest` for a `kind` build: the kind selects the LTO policy
+/// (`cc_lto_policy_for`, so a Release `CDylib` on ELF/Mach-O defaults to clang ThinLTO bitcode
+/// rather than in-process libLLVM objects) and a `StaticLib` archive compiles with PGO `Use`
+/// only, per object (`cc_pgo_mode_for`).
+pub fn emit_cc_digest_for(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_digest_with_knobs(cc_path, target, purpose, kind, blood.drive_core.BuildKnobs {})?
+}
+
+/// `emit_cc_digest_for` with explicit CLI `--lto`, `--pgo`, and `--opt` overrides.
+pub fn emit_cc_digest_with_knobs(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    cc_validate_build_knobs(target, purpose, knobs)?
+    // In-process libLLVM has no TLS-dialect option; a Linux musl cdylib named gnu2 must take the
+    // clang child path that carries the flag in its identity and argv.
+    if !cc_tls_gnu2_needed(kind, target) && emit_cc_in_process_with_knobs(purpose, target, kind, knobs) && emit_cc_digest_libllvm_with(cc_path, target, purpose, knobs.opt) is .Some(info) {
+        return info
+    }
+    emit_cc_digest_clang_with(cc_path, target, purpose, kind, knobs)?
+}
+
+/// Whether a build of `purpose` and `kind` for `target` compiles in this process with libLLVM.
+priv fn emit_cc_in_process_with_knobs(purpose: blood.drive_core.EmitPurpose, target: str, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> bool needs { std.os.Libc } {
+    match purpose {
+        blood.drive_core.EmitPurpose.Test => test_build_in_process_for(target)
+        blood.drive_core.EmitPurpose.Release => {
+            let .Some(pt) = cc_target_resolved(target) else { return false }
+            release_build_in_process_with(
+                target,
+                blood.drive_core.lto_mode_for_override(knobs.lto, blood.drive_core.EmitPurpose.Release, kind, pt),
+                blood.drive_core.pgo_mode_or_env(knobs.pgo),
+            )
+        }
+        blood.drive_core.EmitPurpose.Dev => dev_build_in_process_for(target)
+    }
+}
+
+/// Shared Dev/Test in-process libLLVM policy for `target`, keyed by the `std.sys.env_knob` suffix
+/// (such as `"DEV_CC"` or `"TEST_CC"`).
+priv fn build_in_process_for(target: str, knob_suffix: str) -> bool needs { std.os.Libc } {
+    let .Some(pt) = cc_target_resolved(target) else { return false }
+    if std.os.windows() || pt.is_coff() || pt.is_wasm() || pt.is_android() { return false }
+    let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
+    if knob == "libllvm" { return true }
+    if !std.os.linux() { return false }
+    if blood.drive_core.env_text("BLOOD_CC") != "" { return false }
+    if knob == "clang" { return false }
+    knob == ""
+}
+
+/// Whether a Dev build compiles in this process with libLLVM: defaults on for Linux hosts
+/// targeting non-COFF/non-Wasm/non-Android when `libLLVM` is installed and `BLOOD_CC` is not
+/// pinned; `BLOOD_DEV_CC=clang` opts out, and `BLOOD_DEV_CC=libllvm` wins over a pinned
+/// `BLOOD_CC` on eligible non-COFF/non-Wasm/non-Android POSIX targets. macOS stays on parallel
+/// Apple `clang` unless opted in via `BLOOD_DEV_CC=libllvm` (matching
+/// `test_build_in_process_for`), and Android targets stay on the NDK `clang`.
+pub fn dev_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
+    build_in_process_for(target, "DEV_CC")
+}
+
+/// Whether a Test build compiles in this process with libLLVM: defaults on for Linux hosts
+/// targeting non-COFF/non-Wasm/non-Android when `libLLVM` is installed and `BLOOD_CC` is not
+/// pinned; `BLOOD_TEST_CC=clang` opts out, and `BLOOD_TEST_CC=libllvm` wins over a pinned
+/// `BLOOD_CC` on eligible non-COFF/non-Wasm/non-Android targets (matching
+/// `release_build_in_process_with`). macOS stays on parallel Apple `clang` unless opted in via
+/// `BLOOD_TEST_CC=libllvm`, and Android targets stay on the NDK `clang`.
+pub fn test_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
+    build_in_process_for(target, "TEST_CC")
+}
+
+/// `release_build_in_process` with the LTO and PGO knobs supplied, so a test pins both without
+/// writing the environment.
+priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode) -> bool needs { std.os.Libc } {
+    // A target naming no supported machine has no measured in-process path: keep clang.
+    let .Some(pt) = cc_target_resolved(target) else { return false }
+    // COFF targets link through lld-link and this path is unmeasured there: keep clang.
+    if std.os.windows() || pt.is_coff() { return false }
+    // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
+    // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
+    if pt.is_wasm() || pt.is_android() { return false }
+    // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
+    if !(lto is blood.drive_core.LtoMode.Off) { return false }
+    // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.
+    if !(pgo is blood.drive_core.PgoMode.Off) { return false }
+    let knob = provide { std.sys.SystemEnv } { std.sys.env_knob("RELEASE_CC") } ?? ""
+    // An explicit `BLOOD_RELEASE_CC=libllvm` names the in-process backend even when a linker or a
+    // harness pinned `BLOOD_CC` to a clang, so asking for libLLVM never needs the driver unset.
+    if knob == "libllvm" { return true }
+    if blood.drive_core.env_text("BLOOD_CC") != "" { return false }
+    if knob == "clang" { return false }
+    knob == ""
+}
+
+/// The library's bytes and the in-process optimization recipe identify this backend.
+priv fn libllvm_identity_version(content: blood.Hash) -> str {
+    "libLLVM blake3:${content.hex()} r$LIBLLVM_RECIPE"
+}
+
+/// The in-process libLLVM identity for `purpose` at `opt`. An explicit `--opt` level is kept
+/// verbatim in `CcIdentity.flags`; without one a Release build defaults to `-O3` (matching clang
+/// builds and sharing keys with `--opt 3`), and `Test`/`Dev` keep `-O0`.
+priv fn emit_cc_digest_libllvm_resolved(cc_path: str, target: str, content: blood.Hash, resolved: ResolvedCpu, purpose: blood.drive_core.EmitPurpose, opt: Option<blood.drive_core.OptLevel>) -> CcDigestInfo needs { std.os.Libc } {
+    let t = cc_target_normalized(target)
+    let flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, t, resolved, blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off, blood.drive_core.LinkKind.Executable, false), opt)
+    emit_cc_digest_from_identity(
+        cc_path,
+        CcIdentity {
+            version: libllvm_identity_version(content),
+            target: t,
+            flags,
+            backend: CcBackend.LibLlvm,
+        },
+    )
+}
+
+/// The identity of the in-process libLLVM a build of `purpose` compiles with, or None without it.
+/// Uses `libllvm_locate` only (never loads the shared library on warm cache hits).
+priv fn emit_cc_digest_libllvm(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose) -> Option<CcDigestInfo> needs { std.os.Libc } {
+    emit_cc_digest_libllvm_with(cc_path, target, purpose, Option<blood.drive_core.OptLevel>.None)
+}
+
+priv fn emit_cc_digest_libllvm_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, opt: Option<blood.drive_core.OptLevel>) -> Option<CcDigestInfo> needs { std.os.Libc } {
+    let .Some(loc) = libllvm_locate() else { return Option<CcDigestInfo>.None }
+    let .Some(content) = tool_content(emit_toolchain_cache_dir(), loc.path, "libllvm") else { return .None }
+    let norm = cc_target_normalized(target)
+    let raw_cpu = cc_cpu_override()
+    let host = blood.drive_core.physical_host_target()
+    let cpu_cc = if cc_is_native_cpu_override(raw_cpu) && cc_target_matches_host(norm, host) { cc_resolve_path(cc_path) ?? "" } else { cc_path.clone() }
+    let resolved = cc_resolve_cpu_override_for_host(cpu_cc, norm, raw_cpu, host)
+    Option.Some(emit_cc_digest_libllvm_resolved(cc_path, target, content, resolved, purpose, opt))
+}
+
+pub fn emit_toolchain_cache_dir() -> str needs { std.os.Libc } {
+    blood.drive_core.toolchain_cache_dir()
+}
+
+/// The clang identity for an executable's `purpose` and `target`. See `emit_cc_digest_clang_for`.
+priv fn emit_cc_digest_clang(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_digest_clang_for(cc_path, target, purpose, blood.drive_core.LinkKind.Executable)?
+}
+
+/// The clang identity for a `kind` build's `purpose` and `target`: the probed compiler and its
+/// LTO and PGO flags. Under `BLOOD_PGO_USE` the flag names the profile's content-addressed
+/// snapshot (`cc_pgo_snapshot`), so rewriting the `.profdata` in place moves every object and
+/// receipt key built against the old one, and clang never reads bytes the key does not name.
+priv fn emit_cc_digest_clang_for(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_digest_clang_with(cc_path, target, purpose, kind, blood.drive_core.BuildKnobs {})?
+}
+
+/// Whether `flags` specifies a non-empty `--sysroot <dir>` or `--sysroot=<dir>` in option
+/// position, skipping operands of two-argument driver flags.
+priv fn cc_flags_have_sysroot(flags: Vec<str>) -> bool {
+    blood.drive_core.cc_flags_have_sysroot(flags)
+}
+
+/// Delegates to `blood.drive_core.cc_flags_with_android_sysroot`: strips blank or dangling
+/// `--sysroot` tokens in option position and prepends `--sysroot=<trimmed>` when `sysroot` is
+/// non-blank and no explicit `--sysroot` is already set.
+priv fn cc_flags_with_android_sysroot(move flags: Vec<str>, sysroot: Option<str>) -> Vec<str> {
+    blood.drive_core.cc_flags_with_android_sysroot(move flags, sysroot)
+}
+
+/// Raw probed Clang `CcIdentity` for `(cc_path, target, purpose, kind, knobs)` before hashing.
+/// Shared by `emit_cc_digest_clang_with` and `emit_cc_digest_for_build` so sanitizer flags fold
+/// into the single-hashed identity without duplicating the probe/flag pipeline or double-hashing.
+priv fn emit_cc_clang_identity_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_clang_identity_for_host(cc_path, target, purpose, kind, knobs, blood.drive_core.physical_host_target())?
+}
+
+priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs, host: blood.drive_core.Target) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    let cache_dir = emit_toolchain_cache_dir()
+    let norm = cc_target_normalized(target)
+    let target_info = cc_target_resolved(norm)
+    let eff_cc = if target_info is .Some(pt) && pt.is_android() {
+        blood.drive_core.cc_resolve_for_target(cc_path, pt)
+    } else { cc_path.clone() }
+    let target_flag = cc_compile_target_flag_with(norm, blood.drive_core.env_text(MACOS_DEPLOYMENT_TARGET_ENV))
+    let (path, version, trust) = probe_cc_version(cache_dir, eff_cc, target_flag, target_info, .Some(host.arch()))?
+    if purpose is .Release && !blood.drive_core.link_cc_is_clang(path) {
+        let req_lto = knobs.lto ?? blood.drive_core.lto_mode()
+        let req_pgo = blood.drive_core.pgo_mode_or_env(knobs.pgo)
+        let lto_dropped = !(req_lto is .Off) && target_info is .Some(_)
+        let pgo_dropped = !(cc_pgo_mode_for("clang", norm, purpose, kind, req_pgo) is .Off)
+        if lto_dropped || pgo_dropped {
+            let item = if lto_dropped {
+                if knobs.lto is .Some(_) { "--lto" } else { "BLOOD_LTO" }
+            } else if knobs.pgo is .Some(_) {
+                "--pgo"
+            } else if req_pgo is .Use { .. } {
+                "BLOOD_PGO_USE"
+            } else {
+                "BLOOD_PGO_GENERATE"
+            }
+            let what = if lto_dropped && pgo_dropped { "LTO and PGO" } else if lto_dropped { "LTO" } else { "PGO" }
+            let hint = if blood.drive_core.clang_version_major(version) is .Some(maj) {
+                " (its --version reports Clang ${maj}; rename or symlink the wrapper to a name such as clang-${maj} or my-clang, with no .sh suffix, so compile and link both recognize it)"
+            } else {
+                " (use a Clang driver via BLOOD_CC, or disable ${what})"
+            }
+            fail EmitFault.BodyGap {
+                item,
+                reason: "${what} requires a compiler driver with a Clang basename (such as clang, clang-*, or *-clang), but '${path}' does not${hint}",
+            }
+        }
+    }
+    let pgo = cc_pgo_snapshot(cache_dir, cc_pgo_policy_with(path, norm, purpose, kind, knobs.pgo))?
+    let resolved = cc_resolve_cpu_override_for_host(path, norm, cc_cpu_override(), host)
+    let gnu2 = cc_tls_gnu2_supported_version(version)
+    let base_flags = emit_cc_flags_with_opt(cc_target_flags_for_kind_resolved(purpose, norm, resolved, cc_lto_policy_with_raw(cc_path, path, norm, purpose, kind, knobs.lto), pgo, kind, gnu2), knobs.opt)
+    let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
+        blood.drive_core.android_ndk_sysroot_for(path)
+    } else {
+        Option.None
+    }
+    let flags = cc_flags_with_android_sysroot(move base_flags, sysroot)
+    if target_info is .Some(pt) && pt.os() is compiler.TargetOsKind.MacOs {
+        flags = blood.drive_core.cc_flags_with_apple_sysroot(move flags, blood.drive_core.macos_link_sdk_for(eff_cc))
+    }
+    CcIdentity { version, target: norm, flags, trust }
+}
+
+priv fn emit_cc_digest_clang_with(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    emit_cc_digest_from_identity(cc_path, emit_cc_clang_identity_with(cc_path, target, purpose, kind, knobs)?)
+}
+
+priv fn emit_shard_obj_name(cc: CcIdentity, bytes_hex: str) -> str {
+    blob_name(BlobKind.Obj, blood.Hash.of_def(emit_obj_key(cc, bytes_hex)))
+}
+
+/// BLAKE3 derive-key context for portable prebuilt backing objects (such as `<std-store>/objs`).
+/// Distinct from `blood.unit.obj.v6` (`emit_obj_key`), which folds the local host compiler's
+/// `CcIdentity.version` (version string + executable/library BLAKE3), `CcBackend`, and `CcTrust`.
+priv const EMIT_BACKING_OBJ_DOMAIN: str = "blood.emit.backing-obj/v1"
+
+/// Canonical portable compile-configuration slice folded into [[emit_backing_key]].
+/// Captures every flag and setting that affects target ABI, ISA, and codegen semantics while
+/// excluding `CcIdentity.version`, `cc_path`, `CcBackend`, and input/output file paths.
+@derive(bind.Pack)
+pub struct BackingObjSpec {
+    target: str
+    cpu: str
+    features: str
+    raw_native_cpu: bool
+    has_unsupported_flag: bool
+    purpose: u8
+    opt_level: i32
+    reloc_model: str
+    code_model: str
+    tls_model: str
+    debug_info: str
+    overflow_mode: str
+    sanitizer: u8
+    lto: u8
+    pgo: u8
+    profile: bool
+    remarks: bool
+    /// Ordered, non-path driver flags from `cc.flags` (with `--target=`/`-target` Darwin kernel
+    /// suffixes normalized via `cc_target_normalized`), encoded length-prefixed by `bind.Pack`
+    /// alongside the resolved fields above so flag order, repetition, and omitted-vs-explicit
+    /// flags (such as `-O2 -Os` vs `-Os -O2` or omitted `-march` vs `-march=x86-64`) never
+    /// collide.
+    ordered_flags: Vec<str>
+}
+
+priv const EMIT_BACKING_CPU_EQ_PREFIXES: [str; 11] = [
+    "-march=",
+    "--march=",
+    "-mcpu=",
+    "--mcpu=",
+    "-mtune=",
+    "--mtune=",
+    "--tune=",
+    "-tune-cpu=",
+    "--tune-cpu=",
+    "-target-cpu=",
+    "--target-cpu=",
+]
+
+priv const EMIT_BACKING_CPU_SEP_FLAGS: [str; 11] = [
+    "-march",
+    "--march",
+    "-mcpu",
+    "--mcpu",
+    "-mtune",
+    "--mtune",
+    "--tune",
+    "-tune-cpu",
+    "--tune-cpu",
+    "-target-cpu",
+    "--target-cpu",
+]
+
+priv fn emit_backing_is_native_cpu_val(raw: str) -> bool {
+    let low = std.text.lower(std.text.trim(raw))
+    low == "native" || low.starts_with("native+") || low.starts_with("native-")
+}
+
+priv fn emit_backing_cpu_eq_value(f: str) -> Option<str> {
+    for p in EMIT_BACKING_CPU_EQ_PREFIXES {
+        if f.starts_with(p) {
+            return Option.Some { value: f[p.len()..f.len()].clone() }
+        }
+    }
+    Option.None
+}
+
+priv fn emit_backing_is_cpu_sep_flag(f: str) -> bool {
+    for s in EMIT_BACKING_CPU_SEP_FLAGS {
+        if f == s { return true }
+    }
+    false
+}
+
+/// Whether `f` is a forwarded cc1/backend/offload/config or plugin flag that can carry arbitrary
+/// options (such as `-fsanitize=address` or `-flto=thin`) past top-level driver flag checks.
+/// Default Blood `clang` and `libLLVM` builds emit none of these.
+priv fn emit_backing_flag_is_forwarded(f: str) -> bool {
+    if f == "-Xclang" || f.starts_with("-Xclang=") { return true }
+    if f == "-Xclangas" || f.starts_with("-Xclangas=") { return true }
+    if f == "-Xcc" || f.starts_with("-Xcc=") { return true }
+    if f == "-mllvm" || f.starts_with("-mllvm=") { return true }
+    if f == "-mmlir" || f.starts_with("-mmlir=") { return true }
+    if f == "-cc1" || f == "-cc1as" { return true }
+    if f == "-Xassembler" || f.starts_with("-Xassembler=") || f.starts_with("-Wa,") { return true }
+    if f == "-Xpreprocessor" || f.starts_with("-Xpreprocessor=") || f.starts_with("-Wp,") { return true }
+    if f == "-Xanalyzer" || f.starts_with("-Xanalyzer=") { return true }
+    if f == "-Xlinker" || f.starts_with("-Xlinker=") || f.starts_with("-Wl,") { return true }
+    if f.starts_with("-Xarch_") || f == "-Xopenmp-target" || f.starts_with("-Xopenmp-target=") { return true }
+    if f == "-Xcuda-ptxas" || f == "-Xcuda-fatbinary" || f == "-Xoffload-linker" || f.starts_with("-Xoffload-linker-") { return true }
+    if f == "--config" || f.starts_with("--config=") || f == "-specs" || f.starts_with("-specs=") || f == "--specs" || f.starts_with("--specs=") { return true }
+    f == "-fpass-plugin" || f.starts_with("-fpass-plugin=") || f == "-fplugin" || f.starts_with("-fplugin=") || f == "-load"
+}
+
+/// Whether `f` is a single-argument output-path flag (`-o<path>` or `--output=<path>`), excluding
+/// distinct `-objcmt-*` and `-object-file-name` options that also begin with `-o`.
+priv fn emit_backing_flag_is_output_joined(f: str) -> bool {
+    if f.starts_with("--output=") { return true }
+    f.starts_with("-o")
+        && f.len() > 2u64
+        && !f.starts_with("-objcmt-")
+        && f != "-object-file-name"
+        && !f.starts_with("-object-file-name=")
+}
+
+priv fn emit_backing_flag_reloc_model(f: str) -> Option<str> {
+    if f == "-fPIC" { return Option.Some { value: "pic" } }
+    if f == "-fpic" { return Option.Some { value: "pic-small" } }
+    if f == "-fPIE" { return Option.Some { value: "pie" } }
+    if f == "-fpie" { return Option.Some { value: "pie-small" } }
+    if f == "-fno-pic" || f == "-fno-PIC" || f == "-static" { return Option.Some { value: "static" } }
+    if f == "-fno-pie" || f == "-fno-PIE" { return Option.Some { value: "no-pie" } }
+    if f == "-mdynamic-no-pic" { return Option.Some { value: "dynamic-no-pic" } }
+    if f == "-fropi" { return Option.Some { value: "ropi" } }
+    if f == "-frwpi" { return Option.Some { value: "rwpi" } }
+    Option.None
+}
+
+priv fn emit_backing_flag_is_debug(f: str) -> bool {
+    if f == "-g" || f == "-g0" || f == "-g1" || f == "-g2" || f == "-g3" { return true }
+    if f == "-gline-tables-only" || f == "-gline-directives-only" || f == "-gfull" || f == "-gused" || f == "-gmodules" { return true }
+    if f == "-ggdb" || f == "-ggdb0" || f == "-ggdb1" || f == "-ggdb2" || f == "-ggdb3" { return true }
+    if f == "-gcolumn-info" || f == "-gno-column-info" { return true }
+    f.starts_with("-gdwarf") || f.starts_with("-gsplit-dwarf") || f.starts_with("-fdebug-")
+}
+
+priv fn emit_backing_flag_is_overflow(f: str) -> bool {
+    if f == "-fwrapv" || f == "-fno-wrapv" || f == "-ftrapv" || f == "-fno-trapv" { return true }
+    if f == "-fstrict-overflow" || f == "-fno-strict-overflow" { return true }
+    f.starts_with("-fwrapv-pointer") || f.starts_with("-ftrapv-handler=")
+}
+
+priv fn emit_backing_sanitizer_tag(s: compiler.Sanitizer) -> u8 {
+    match s {
+        compiler.Sanitizer.None => 0u8
+        compiler.Sanitizer.Address => 1u8
+        compiler.Sanitizer.Thread => 2u8
+        compiler.Sanitizer.Undefined => 3u8
+    }
+}
+
+/// Mutable accumulator threaded through `emit_backing_spec_from_cc`'s linear flag scan.
+priv struct BackingSpecScan {
+    priv raw_native_cpu: bool = false
+    priv has_unsupported_flag: bool = false
+    priv reloc_model: str = "default"
+    priv code_model: str = "default"
+    priv tls_kind: str = "default"
+    priv tls_dialect: str = "default"
+    priv debug_flags: Vec<str> = []
+    priv overflow_flags: Vec<str> = []
+    priv sanitizer: u8 = 0u8
+    priv lto: u8 = 0u8
+    priv pgo: u8 = 0u8
+    priv has_remarks: bool = false
+    priv ordered_flags: Vec<str> = []
+}
+
+/// Record a forwarded driver/backend/plugin flag at `flags[i]` and return how many argv entries
+/// (`1` or `2`) were consumed.
+priv fn emit_backing_scan_forwarded(mut scan: BackingSpecScan, flags: [str], i: u64, f: str) -> u64 {
+    let n = flags.len()
+    scan.has_unsupported_flag = true
+    if f == "-Xclang"
+        && i + 3u64 < n
+        && (flags[i + 1u64] == "-target-cpu" || flags[i + 1u64] == "-tune-cpu")
+        && flags[i + 2u64] == "-Xclang"
+        && emit_backing_is_native_cpu_val(flags[i + 3u64])
+    {
+        scan.raw_native_cpu = true
+    }
+    scan.ordered_flags.push(f.clone())
+    if (np_flag_takes_next_arg(f) || f == "-Xcc" || f == "-load") && i + 1u64 < n {
+        scan.ordered_flags.push(flags[i + 1u64].clone())
+        return 2u64
+    }
+    1u64
+}
+
+/// Handle output-path flags (separate or joined) and two-argument driver flags at `flags[i]`.
+/// Returns `Some(consumed)` when `f` matched one of those families, or `None` to fall through.
+priv fn emit_backing_scan_output_or_pair(mut scan: BackingSpecScan, flags: [str], i: u64, f: str) -> Option<u64> {
+    let n = flags.len()
+    if f == "-o" || f == "--output" {
+        if i + 1u64 < n {
+            let out_path = flags[i + 1u64]
+            if out_path.starts_with("@") || out_path.starts_with("-") {
+                scan.has_unsupported_flag = true
+                scan.ordered_flags.push(f.clone())
+                scan.ordered_flags.push(out_path.clone())
+            }
+            return Option.Some(2u64)
+        }
+        scan.has_unsupported_flag = true
+        scan.ordered_flags.push(f.clone())
+        return Option.Some(1u64)
+    }
+    if emit_backing_flag_is_output_joined(f) {
+        return Option.Some(1u64)
+    }
+    if f == "-target" || f == "--target" {
+        scan.ordered_flags.push(f.clone())
+        if i + 1u64 < n {
+            scan.ordered_flags.push(cc_target_normalized(flags[i + 1u64]))
+            return Option.Some(2u64)
+        }
+        scan.has_unsupported_flag = true
+        return Option.Some(1u64)
+    }
+    if f == "-ftrapv-handler" {
+        scan.ordered_flags.push(f.clone())
+        if i + 1u64 < n {
+            let handler = flags[i + 1u64]
+            scan.overflow_flags.push("-ftrapv-handler:$handler")
+            scan.ordered_flags.push(handler.clone())
+            return Option.Some(2u64)
+        }
+        scan.has_unsupported_flag = true
+        return Option.Some(1u64)
+    }
+    if f == "-target-feature" {
+        scan.has_unsupported_flag = true
+        scan.ordered_flags.push(f.clone())
+        if i + 1u64 < n && flags[i + 1u64].starts_with("+") {
+            scan.ordered_flags.push(flags[i + 1u64].clone())
+            return Option.Some(2u64)
+        }
+        return Option.Some(1u64)
+    }
+    if emit_backing_is_cpu_sep_flag(f) {
+        scan.ordered_flags.push(f.clone())
+        if i + 1u64 < n {
+            let val = flags[i + 1u64]
+            if emit_backing_is_native_cpu_val(val) { scan.raw_native_cpu = true }
+            if !val.starts_with("-") && !val.starts_with("@") {
+                scan.ordered_flags.push(val.clone())
+                return Option.Some(2u64)
+            }
+        }
+        scan.has_unsupported_flag = true
+        return Option.Some(1u64)
+    }
+    if np_flag_takes_next_arg(f) {
+        scan.ordered_flags.push(f.clone())
+        if i + 1u64 < n {
+            let val = flags[i + 1u64]
+            if emit_backing_flag_is_debug(f) { scan.debug_flags.push("$f:$val") }
+            scan.ordered_flags.push(val.clone())
+            return Option.Some(2u64)
+        }
+        scan.has_unsupported_flag = true
+        return Option.Some(1u64)
+    }
+    Option.None
+}
+
+/// Classify one single-token driver flag already appended to `scan.ordered_flags`.
+priv fn emit_backing_classify_flag(mut scan: BackingSpecScan, f: str) {
+    if emit_backing_cpu_eq_value(f) is Option.Some { value: cpu_val } {
+        if emit_backing_is_native_cpu_val(cpu_val) { scan.raw_native_cpu = true }
+    } else if emit_backing_flag_reloc_model(f) is Option.Some { value: rm } {
+        scan.reloc_model = rm
+    } else if f.starts_with("-mcmodel=") {
+        scan.code_model = f[9u64..f.len()].clone()
+    } else if f.starts_with("-ftls-model=") {
+        scan.tls_kind = f[12u64..f.len()].clone()
+    } else if f.starts_with("-mtls-dialect=") {
+        scan.tls_dialect = f[14u64..f.len()].clone()
+    } else if emit_backing_flag_is_debug(f) {
+        scan.debug_flags.push(f.clone())
+    } else if emit_backing_flag_is_overflow(f) {
+        scan.overflow_flags.push(f.clone())
+    } else if compiler.Sanitizer.from_clang_flag(f) is Option.Some(s) {
+        let tag = emit_backing_sanitizer_tag(s)
+        scan.sanitizer = if tag == 0u8 { 255u8 } else { tag }
+    } else if f.starts_with("-fsanitize") || f.starts_with("-fno-sanitize") {
+        if scan.sanitizer == 0u8 { scan.sanitizer = 255u8 }
+    } else if f == "-flto=thin" {
+        scan.lto = 1u8
+    } else if f == "-flto=full" || f == "-flto" {
+        scan.lto = 2u8
+    } else if f == "-flto=off" || f == "-fno-lto" {
+        if scan.lto != 0u8 { scan.lto = 3u8 }
+    } else if f.starts_with("-flto") || f.starts_with("-fthinlto-") || f == "-fembed-bitcode" || f.starts_with("-fembed-bitcode=") {
+        scan.lto = 3u8
+    } else if f.starts_with("-fprofile-generate") || f.starts_with("-fprofile-instr-generate") || f.starts_with("-fcs-profile-generate") {
+        scan.pgo = 1u8
+    } else if f.starts_with("-fprofile-use") || f.starts_with("-fprofile-instr-use") || f.starts_with("-fprofile-sample-use") {
+        scan.pgo = 2u8
+    } else if f.starts_with("-fsave-optimization-record") || f.starts_with("-foptimization-record-") {
+        scan.has_remarks = true
+    }
+}
+
+pub fn emit_backing_spec_from_cc(cc: CcIdentity, purpose: blood.drive_core.EmitPurpose, remarks: bool) -> BackingObjSpec {
+    let o = emit_llvm_options(cc)
+    let target = cc_target_normalized(o.triple)
+    let scan = BackingSpecScan { has_remarks: remarks }
+    let flags = cc.flags.view_of()
+    let n = flags.len()
+    // Clang expands `@<file>` response files on every argv element before option parsing, so
+    // any `@` token (even as the operand of a two-argument flag or after `--`) fails closed.
+    for raw in flags {
+        if raw.starts_with("@") { scan.has_unsupported_flag = true }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let f = flags[i]
+        if f.starts_with("@") {
+            scan.has_unsupported_flag = true
+            scan.ordered_flags.push(f.clone())
+            i += 1u64
+        } else if f == "--" {
+            // `emit_cc_argv` appends `-o <obj> -- <ll>` after `cc.flags`, so an embedded `--` is
+            // unsupported; exclude trailing positional input paths from `ordered_flags`.
+            scan.has_unsupported_flag = true
+            break
+        } else if emit_backing_flag_is_forwarded(f) {
+            i += emit_backing_scan_forwarded(mut scan, flags, i, f)
+        } else if emit_backing_scan_output_or_pair(mut scan, flags, i, f) is Option.Some(step) {
+            i += step
+        } else if !f.starts_with("-") {
+            // Positional input path: exclude from `ordered_flags` and fail closed for eligibility,
+            // since Blood passes only driver flags in `CcIdentity.flags`.
+            scan.has_unsupported_flag = true
+            i += 1u64
+        } else if f.starts_with("--target=") {
+            scan.ordered_flags.push("--target=${cc_target_normalized(f[9u64..f.len()])}")
+            i += 1u64
+        } else {
+            scan.ordered_flags.push(f.clone())
+            emit_backing_classify_flag(mut scan, f)
+            i += 1u64
+        }
+    }
+    BackingObjSpec {
+        target,
+        cpu: o.cpu,
+        features: o.features,
+        raw_native_cpu: scan.raw_native_cpu,
+        has_unsupported_flag: scan.has_unsupported_flag,
+        purpose: obj_receipt_purpose_tag(purpose),
+        opt_level: o.level,
+        reloc_model: scan.reloc_model,
+        code_model: scan.code_model,
+        tls_model: "${scan.tls_kind}:${scan.tls_dialect}",
+        debug_info: std.text.join(scan.debug_flags, ","),
+        overflow_mode: std.text.join(scan.overflow_flags, ","),
+        sanitizer: scan.sanitizer,
+        lto: scan.lto,
+        pgo: scan.pgo,
+        profile: cc_is_profile(cc),
+        remarks: scan.has_remarks,
+        ordered_flags: scan.ordered_flags,
+    }
+}
+
+pub fn emit_backing_spec_eligible(spec: BackingObjSpec) -> bool {
+    spec.target != ""
+        && !spec.raw_native_cpu
+        && !spec.has_unsupported_flag
+        && !spec.remarks
+        && !spec.profile
+        && spec.sanitizer == 0u8
+        && spec.lto == 0u8
+        && spec.pgo == 0u8
+}
+
+/// Portable compile-configuration slice for a precompiled `std` static archive: mirrors
+/// [[emit_backing_spec_from_cc]] while normalizing `Dev` and `Test` to `0u8` and `Release` to
+/// `1u8`, keeping `opt_level` and `ordered_flags` exact and excluding compiler version, `cc_path`,
+/// `CcBackend`, and transient file paths.
+pub fn emit_backing_spec_for_std_archive(cc: CcIdentity, purpose: blood.drive_core.EmitPurpose, remarks: bool) -> BackingObjSpec {
+    let spec = emit_backing_spec_from_cc(cc, purpose, remarks)
+    spec.purpose = if std_archive_is_release(purpose) { 1u8 } else { 0u8 }
+    spec
+}
+
+/// Whether `(cc, remarks)` may consult portable prebuilt backing objects (for example
+/// `<std-store>/objs`). Rejects remarks/profile builds, PGO, LTO, any sanitizer flag,
+/// unresolved literal `native` CPU/tuning flags, forwarded cc1/backend/config/plugin flags,
+/// `@<file>` response files, embedded positional inputs or `--`, dangling two-argument flags,
+/// unverified compiler default-config trust, and blank targets.
+priv fn emit_cc_backing_eligible(cc: CcIdentity, remarks: bool) -> bool {
+    cc.trust is .Verified
+        && emit_backing_spec_eligible(emit_backing_spec_from_cc(cc, blood.drive_core.EmitPurpose.Release, remarks))
+}
+
+priv fn emit_backing_key_with_spec(spec: BackingObjSpec, emitter: compiler.UnitEmitterId, bytes_hex: str) -> compiler.DefHash {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(spec, mut buf.items)
+    bind.Pack.pack(emitter, mut buf.items)
+    bind.Pack.pack(bytes_hex, mut buf.items)
+    blood.Hash.def(blood.digest(EMIT_BACKING_OBJ_DOMAIN, buf.view_of()))
+}
+
+priv fn backing_obj_name_with_spec(spec: BackingObjSpec, emitter: compiler.UnitEmitterId, bytes_hex: str) -> str {
+    "b${blood.Hash.hex(blood.Hash.of_def(emit_backing_key_with_spec(spec, emitter, bytes_hex)))}.o"
+}
+
+/// Portable backing-object key for `(cc, purpose, emitter, remarks, bytes_hex)` under
+/// [[EMIT_BACKING_OBJ_DOMAIN]]. Excludes `CcIdentity.version` (host compiler BLAKE3/version),
+/// `cc_path`, `CcBackend`, and output/input file paths while folding target, resolved
+/// CPU/features, purpose, optimization level, reloc/code/TLS models, debug/overflow flags,
+/// sanitizer/LTO/PGO/profile/remarks, the exact ordered (length-prefixed) non-path driver flags,
+/// `emitter`, and the exact IR digest `bytes_hex`.
+priv fn emit_backing_key(
+    cc: CcIdentity,
+    purpose: blood.drive_core.EmitPurpose,
+    emitter: compiler.UnitEmitterId,
+    remarks: bool,
+    bytes_hex: str,
+) -> compiler.DefHash {
+    emit_backing_key_with_spec(emit_backing_spec_from_cc(cc, purpose, remarks), emitter, bytes_hex)
+}
+
+/// Canonical file name (`b<64 lowercase hex>.o`) of the portable backing object for
+/// `(cc, purpose, emitter, remarks, bytes_hex)`. Uses a `b` prefix so backing objects never
+/// occupy a local `CcIdentity`-keyed `o<hex>.o` cache slot.
+priv fn backing_obj_name(
+    cc: CcIdentity,
+    purpose: blood.drive_core.EmitPurpose,
+    emitter: compiler.UnitEmitterId,
+    remarks: bool,
+    bytes_hex: str,
+) -> str {
+    backing_obj_name_with_spec(emit_backing_spec_from_cc(cc, purpose, remarks), emitter, bytes_hex)
+}
+
+/// Full path `<backing_dir>/b<64 lowercase hex>.o` for a portable backing object.
+priv fn emit_backing_obj_path(
+    backing_dir: str,
+    cc: CcIdentity,
+    purpose: blood.drive_core.EmitPurpose,
+    emitter: compiler.UnitEmitterId,
+    remarks: bool,
+    bytes_hex: str,
+) -> str {
+    std.path.join_in(std.path.host_flavor(), backing_dir, backing_obj_name(cc, purpose, emitter, remarks, bytes_hex))
+}
+
+/// Shared 64 MiB hard ceiling for emitted and prebuilt native object files.
+pub const EMIT_MAX_OBJ_BYTES: u64 = 67108864
+
+priv fn emit_obj_cas_digest(raw: [u8]) -> blood.Hash {
+    blood.digest("blood.forge.cas.v1", raw)
+}
+
+priv fn emit_obj_cas_digest_vec(raw: Vec<u8>) -> blood.Hash {
+    emit_obj_cas_digest(raw.view_of())
+}
+
+priv fn emit_obj_cas_digests_par(raws: [Vec<u8>]) -> Vec<blood.Hash> {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(raws, emit_obj_cas_digest_vec) }
+}
+
+priv fn emit_open_regular_file(path: str) -> Option<(std.os.Fd, std.sys.CStat, u64)> needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = try { std.os.open(path, flags, 0u32)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    let st: std.sys.CStat = try { fd.fstat()? } catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return .None
+        }
+    }
+    let held = std.sys.stat_meta(st)
+    if !(held.kind is std.sys.FileKind.File) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    Option.Some((move fd, st, held.len))
+}
+
+priv fn emit_regular_file_present(path: str, non_empty: bool) -> bool needs { std.os.Libc } {
+    match emit_open_regular_file(path) {
+        Option.Some { value: (fd, _, len) } => {
+            std.os.close_quiet(move fd)
+            !non_empty || len > 0u64
+        }
+        Option.None => false
+    }
+}
+
+/// Whether `path` is a regular, non-symlink file with length in `1..=EMIT_MAX_OBJ_BYTES`.
+priv fn emit_regular_obj_present(path: str) -> bool needs { std.os.Libc } {
+    match emit_open_regular_file(path) {
+        Option.Some { value: (fd, _, len) } => {
+            std.os.close_quiet(move fd)
+            len > 0u64 && len <= EMIT_MAX_OBJ_BYTES
+        }
+        Option.None => false
+    }
+}
+
+/// The length of the object at `path` when `emit_read_regular_obj` would accept it (a regular,
+/// non-symlink file, non-empty and at most `EMIT_MAX_OBJ_BYTES`) and the inode has a single POSIX
+/// link, read from one `fstat` without reading its bytes. Refusing `nlink != 1` (and Windows)
+/// prevents renaming an inode shared with `BLOOD_OBJ_CACHE` into `$db/k2-objects`, where an
+/// in-place corruption of the published file would also poison the host cache.
+priv fn emit_unshared_obj_len(path: str) -> Option<u64> needs { std.os.Libc } {
+    if std.os.windows() { return .None }
+    match emit_open_regular_file(path) {
+        Option.Some { value: (fd, st, len) } => {
+            defer { std.os.close_quiet(move fd) }
+            if len == 0u64 || len > EMIT_MAX_OBJ_BYTES || std.sys.stat_nlink(st) != 1u64 {
+                return .None
+            }
+            Option.Some(len)
+        }
+        Option.None => .None
+    }
+}
+
+priv fn emit_read_regular_obj(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match emit_open_regular_file(path) {
+        Option.None => .None
+        Option.Some { value: (fd, _, len) } => {
+            let raw_fd: i32 = fd.raw
+            defer { std.os.close_quiet(move fd) }
+            if len == 0u64 || len > EMIT_MAX_OBJ_BYTES {
+                return .None
+            }
+            emit_read_fd_exact(raw_fd, len)
+        }
+    }
+}
+
+/// Rebuild `spec` with `spec_digest` replaced, cloning `spec.members` once.
+priv fn emit_shard_spec_with_digest(spec: ShardSpec, spec_digest: blood.Hash) -> ShardSpec {
+    ShardSpec { kind: spec.kind, spec_digest, members: spec.members.clone() }
+}
+
+/// Pack `base` followed by `entries` (deduplicated last-write-wins, sorted ascending by name)
+/// without cloning names into a temporary map.
+priv fn emit_shard_spec_pack_named_hashes(base: blood.Hash, entries: Vec<(str, blood.Hash)>) -> Vec<u8> {
+    let n = entries.len()
+    let buf: Vec<u8> = []
+    bind.Pack.pack(base, mut buf.items)
+    if n == 0u64 { return buf }
+    let strictly_sorted = for i in 1u64..n {
+        if !(entries[i - 1u64].0.cmp(entries[i].0) is Ordering.Less) { break false }
+    } else { true }
+    if strictly_sorted {
+        for i in 0u64..n {
+            bind.Pack.pack(entries[i].0, mut buf.items)
+            bind.Pack.pack(entries[i].1, mut buf.items)
+        }
+        return buf
+    }
+    let idxs: Vec<u64> = [i for i in 0u64..n]
+    idxs.sort_unstable_by(|a: u64, b: u64| -> Ordering { entries[a].0.cmp(entries[b].0).then(a.cmp(b)) })
+    for k in 0u64..n {
+        let idx = idxs[k]
+        if k + 1u64 < n && entries[idx].0 == entries[idxs[k + 1u64]].0 { continue }
+        bind.Pack.pack(entries[idx].0, mut buf.items)
+        bind.Pack.pack(entries[idx].1, mut buf.items)
+    }
+    buf
+}
+
+/// Pack `private_syms` (sorted ascending, keeping duplicates) after the `"b2.shard.private.v1"`
+/// tag without cloning strings.
+priv fn emit_pack_sorted_private_syms(private_syms: Vec<str>, mut buf: Vec<u8>) {
+    let n = private_syms.len()
+    if n == 0u64 { return }
+    bind.Pack.pack("b2.shard.private.v1", mut buf.items)
+    let sorted = for i in 1u64..n {
+        if private_syms[i - 1u64].cmp(private_syms[i]) is Ordering.Greater { break false }
+    } else { true }
+    if sorted {
+        bind.Pack.pack(private_syms, mut buf.items)
+        return
+    }
+    let idxs: Vec<u64> = [i for i in 0u64..n]
+    idxs.sort_unstable_by(|a: u64, b: u64| -> Ordering { private_syms[a].cmp(private_syms[b]) })
+    bind.Pack.pack(n, mut buf.items)
+    for i in idxs { bind.Pack.pack(private_syms[i], mut buf.items) }
+}
+
+/// Pack the `Internal` unit names of `private_units` (sorted ascending, keeping duplicates) after
+/// the `"b2.shard.private.v1"` tag without cloning strings.
+priv fn emit_pack_sorted_private_units(private_units: Vec<ShardPrivateUnit>, mut buf: Vec<u8>) {
+    let idxs: Vec<u64> = [i for i in 0u64..private_units.len() if private_units[i].linkage is OwnedLinkage.Internal]
+    let n = idxs.len()
+    if n == 0u64 { return }
+    bind.Pack.pack("b2.shard.private.v1", mut buf.items)
+    let sorted = for i in 1u64..n {
+        if private_units[idxs[i - 1u64]].fname.cmp(private_units[idxs[i]].fname) is Ordering.Greater { break false }
+    } else { true }
+    if !sorted {
+        idxs.sort_unstable_by(|a: u64, b: u64| -> Ordering { private_units[a].fname.cmp(private_units[b].fname) })
+    }
+    bind.Pack.pack(n, mut buf.items)
+    for i in idxs { bind.Pack.pack(private_units[i].fname, mut buf.items) }
+}
+
+/// Fold cross-unit leaf identities, their content digests, and the shard's own private symbols
+/// into `spec_digest`: an inlined leaf edit or a linkage change (a unit moving between `hidden`
+/// and `internal`, or a unit joining or leaving the shard) rewrites the emitted text, so
+/// `Key.ShardObj` receipts invalidate whenever either changes and hit when unchanged.
+priv fn emit_shard_digest_with_leaves(spec_digest: blood.Hash, leaf_digests: Vec<(str, blood.Hash)>, private_syms: Vec<str>) -> blood.Hash {
+    let buf = emit_shard_spec_pack_named_hashes(spec_digest, leaf_digests)
+    emit_pack_sorted_private_syms(private_syms, mut buf)
+    blood.digest("b2.shard.leaves.v1", buf.view_of())
+}
+
+/// Fold cross-unit leaf digests and the `Internal` unit names of `private_units` into
+/// `spec_digest` without cloning unit names or `ShardSpec.members`.
+priv fn emit_shard_digest_with_private_units(spec_digest: blood.Hash, leaf_digests: Vec<(str, blood.Hash)>, private_units: Vec<ShardPrivateUnit>) -> blood.Hash {
+    let buf = emit_shard_spec_pack_named_hashes(spec_digest, leaf_digests)
+    emit_pack_sorted_private_units(private_units, mut buf)
+    blood.digest("b2.shard.leaves.v1", buf.view_of())
+}
+
+/// Fold cross-unit leaf identities, their content digests, and the shard's own private symbols
+/// into a `FnShard`'s `spec_digest`.
+priv fn emit_shard_spec_with_leaves(spec: ShardSpec, leaf_digests: Vec<(str, blood.Hash)>, private_syms: Vec<str>) -> ShardSpec {
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_leaves(spec.spec_digest, leaf_digests, private_syms))
+}
+
+/// Fold the closed-world release `ParamInout` buffer masks consumed by one `FnShard` into
+/// `spec_digest` so any cross-shard caller or callee change that alters a consumed `clean` or
+/// `never_static` bit invalidates both V1 `Key.ShardObj` and K2 `ObjectReceipts` hits.
+priv fn emit_shard_digest_with_buf_facts(
+    spec_digest: blood.Hash,
+    clean: Vec<(blood.link.UnitId, u64)>,
+    never_static: Vec<(blood.link.UnitId, u64)>,
+) -> blood.Hash {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(spec_digest, mut buf.items)
+    // Release leaf planning hands masks already canonical (`emit_direct_bucket_buf_masks`): pack
+    // them as they are, and canonicalize only a hand-built list.
+    if emit_buf_masks_canonical(clean) { bind.Pack.pack(clean, mut buf.items) } else { bind.Pack.pack(emit_sort_buf_masks(clean), mut buf.items) }
+    if emit_buf_masks_canonical(never_static) { bind.Pack.pack(never_static, mut buf.items) } else { bind.Pack.pack(emit_sort_buf_masks(never_static), mut buf.items) }
+    blood.digest("b2.shard.buf-facts.v1", buf.view_of())
+}
+
+/// Fold the closed-world release `ParamInout` buffer masks consumed by one `FnShard` into its
+/// `spec_digest`.
+priv fn emit_shard_spec_with_buf_facts(
+    spec: ShardSpec,
+    clean: Vec<(blood.link.UnitId, u64)>,
+    never_static: Vec<(blood.link.UnitId, u64)>,
+) -> ShardSpec {
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_buf_facts(spec.spec_digest, clean, never_static))
+}
+
+/// Fold the small pure constants mirrored into one `FnShard` (`@qconst_val_*` symbols and their
+/// `const_input_key` digests) into `spec_digest`: one const edit invalidates only the shards that
+/// carry it, and unchanged mirrors keep their receipt.
+priv fn emit_shard_digest_with_consts(spec_digest: blood.Hash, consts: Vec<(str, blood.Hash)>) -> blood.Hash {
+    let buf = emit_shard_spec_pack_named_hashes(spec_digest, consts)
+    blood.digest("b2.shard.consts.v1", buf.view_of())
+}
+
+/// Fold the small pure constants mirrored into one `FnShard` (`@qconst_val_*` symbols and their
+/// `const_input_key` digests) into its `spec_digest`.
+priv fn emit_shard_spec_with_consts(spec: ShardSpec, consts: Vec<(str, blood.Hash)>) -> ShardSpec {
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_consts(spec.spec_digest, consts))
+}
+
+/// Whether `items` already is what `emit_sort_buf_masks` makes of it: every mask nonzero and the
+/// ids strictly ascending under `emit_unit_id_cmp` (so no id repeats).
+priv fn emit_buf_masks_canonical(items: Vec<(blood.link.UnitId, u64)>) -> bool {
+    for i in 0..items.len() {
+        if items[i].1 == 0u64 { return false }
+        if i > 0u64 && !(emit_unit_id_cmp(items[i - 1u64].0, items[i].0) is Ordering.Less) { return false }
+    }
+    true
+}
+
+/// Local objects use `/`; sealed objects can use the host separator. Keep only the leaf in both.
+pub fn link_obj_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+}

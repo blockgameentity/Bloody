@@ -1,0 +1,742 @@
+namespace blood.query;
+
+priv const CLOSE_CACHE_VERSION: u32 = 6
+priv const CLOSE_BUCKETS: u64 = 64u64
+priv const CLOSE_PAR_BUCKETS_MIN: u64 = 4u64
+priv const CLOSE_PAR_UNITS_MIN: u64 = 64u64
+/// At most this many pool threads encode the tail and the buckets, each on one zstd scratch
+/// (match tables, 128 KiB literal/block buffers, plus `seq_buf`/`wbuf`/`sbuf` and entropy buffers,
+/// typically a few MiB per active worker) and one raw buffer, bounded so a 32-way pool splits 64
+/// buckets into runs of two or three while keeping transient scratch modest.
+priv const CLOSE_ENCODE_WORKERS_MAX: u64 = 24u64
+priv const CLOSE_DECODE_BATCH: u64 = 512u64
+priv const CLOSE_MEMO_MAX_UNITS: u64 = 4096u64
+priv const CLOSE_MEMO_MAX_ENTRIES: u64 = 8u64
+priv const CLOSE_FRAME_HEADER: u64 = 9u64
+priv const CLOSE_FRAME_TRAILER: u64 = 32u64
+priv const CLOSE_FRAME_COMPRESS_MIN: u64 = 1024u64
+priv const CLOSE_READ_PREALLOC_CAP: u64 = 16_777_216u64
+priv const CLOSE_MANIFEST_TAG: str = "b2.query.close-manifest.v1"
+priv const CLOSE_TAIL_TAG: str = "blood.query.close-tail.v2"
+priv const CLOSE_BUCKET_TAG: str = "blood.query.close-bucket.v2"
+priv const CLOSE_KEY_TAG: str = "b2.query.close-key.v2"
+priv const CLOSE_BATCH_KEY_TAG: str = "b2.query.close-batch-key.v1"
+priv const CLOSE_CONST_REFS_TAG: str = "b2.query.close-const-refs.v1"
+priv const CLOSE_NOM_KEYS_TAG: str = "b2.query.close-nom-keys.v1"
+priv const CLOSE_NON_UNIT_REFS_TAG: str = "b2.query.close-non-unit-refs.v1"
+
+priv fn close_cache_env_bypass() -> bool {
+    let verify: str = provide { std.sys.SystemEnv } { std.sys.env_knob("VERIFY") } ?? ""
+    if verify == "1" || verify == "full" { return true }
+    let cold: str = provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_V2_COLD") } ?? ""
+    cold == "1"
+}
+
+@derive(Eq, bind.Pack, Copy)
+priv struct CloseBucketRef {
+    priv digest: blood_core.ContentDigest
+    priv count: u32
+}
+
+@derive(bind.Pack)
+priv struct CloseUnitMeta {
+    priv key: DevKey
+    priv row_id: blood.link.UnitId
+    priv name: blood_core.DefName
+    priv unit_index: u64
+    priv bucket: u8
+    priv id: blood.link.UnitId
+    priv content: blood.Hash
+    priv content_digest: blood.Hash
+    priv checked_digest: blood_core.ContentDigest
+    priv calls_digest: blood_core.ContentDigest
+    priv binding_digest: blood_core.ContentDigest
+    priv const_refs_digest: blood_core.ContentDigest
+    priv nominal_keys_digest: blood_core.ContentDigest
+    priv non_unit_sig_refs_digest: blood_core.ContentDigest
+}
+
+@derive(bind.Pack)
+priv struct CloseContractMeta {
+    priv id: blood_core.DefId
+    priv sig_digest: blood_core.ContentDigest
+    priv fields_digest: Option<blood_core.ContentDigest>
+}
+
+/// Exact identity of a published cache seal used to prove unchanged slices of a `CloseManifest`
+/// without relying on file timestamps.
+@derive(Eq, bind.Pack)
+priv struct CloseSealRef {
+    priv pin: CacheStamp
+    priv domains: StageDomains
+    priv opened: BanFence
+    priv coverage: blood_core.ContentDigest
+    priv root: Span
+    priv intern_digest: blood_core.ContentDigest
+    priv library: u32
+}
+
+priv fn close_seal_ref(seal: QueryIndex) -> CloseSealRef {
+    CloseSealRef {
+        pin: seal.pin, domains: seal.domains, opened: seal.opened
+        coverage: seal.coverage, root: seal.image.root
+        intern_digest: seal.intern_digest, library: seal.library
+    }
+}
+
+@derive(bind.Pack)
+priv struct CloseManifest {
+    priv version: u32
+    priv seal: CloseSealRef
+    priv target_digest: blood_core.ContentDigest
+    priv std_meta_seen: Option<blood_core.ContentDigest>
+    priv request: LinkRequest
+    priv entry: BundleEntry
+    priv total_units: u64
+    priv dispatch_hash: Option<blood.Hash>
+    priv tail_digest: blood_core.ContentDigest
+    priv buckets: Vec<CloseBucketRef>
+    priv units: Vec<CloseUnitMeta>
+    priv bindings: Vec<(blood_core.DefId, blood_core.ContentDigest)>
+    priv contracts: Vec<CloseContractMeta>
+    priv bakes: Vec<(blood_core.DefId, blood_core.ContentDigest)>
+}
+
+@derive(bind.Pack)
+priv struct FinalUnitWire {
+    priv id: blood.link.UnitId
+    priv content: blood.Hash
+    priv content_digest: blood.Hash
+    priv unit: blood.Unit
+    priv refs: Vec<Option<blood.Hash>>
+    priv symbol: Option<compiler.SymbolName>
+    priv origin: InstOriginWire
+    priv inst_digest: Option<blood.Hash> = .None
+}
+
+@derive(bind.Pack)
+priv struct CloseBucketItem {
+    priv unit_index: u64
+    priv unit: FinalUnitWire
+}
+
+@derive(bind.Pack)
+priv struct FinalConstWire {
+    priv id: blood.link.UnitId
+    priv row: u64
+    priv baked: BakedWire
+    priv symbol: Option<compiler.SymbolName>
+    priv slice: blood.link.UnitConstSlice
+}
+
+@derive(bind.Pack)
+priv struct FinalRuntimeWire {
+    priv name: str
+    priv id: blood.link.UnitId
+    priv unit_index: u64
+}
+
+@derive(bind.Pack)
+priv struct SigsWire {
+    priv lineages: Vec<blood.DefSubject>
+    priv slot: Vec<u32>
+    priv defs: Vec<blood.Hash>
+    priv sigs: Vec<blood.Sig>
+    priv edges: Vec<Vec<Option<u32>>>
+    priv names: Vec<str>
+    priv edge_lens: Vec<u32>
+    priv slot_index: Vec<u32>
+    priv shells: Vec<Option<(u16, u8)>>
+}
+
+@derive(bind.Pack)
+priv struct CloseTailWire {
+    priv dispatch_unit: Option<(u64, FinalUnitWire)>
+    priv consts: Vec<FinalConstWire>
+    priv nominal_order: Vec<blood.link.LayoutId>
+    priv nominals: Vec<blood.link.NominalLayout>
+    priv nominal_keys: Vec<blood.link.CanonInstKey>
+    priv runtime: Vec<FinalRuntimeWire>
+    priv sigs: SigsWire
+    priv def_rows: Vec<(blood.Hash, u32)>
+}
+
+priv struct CloseLiveGuard {
+    expected_owner: blood_core.PublishFence
+    pin: CacheStamp
+}
+
+priv struct PendingCloseWrite {
+    priv disk_dir: str
+    priv index_kind: IndexKind
+    priv key: str
+    priv cur_seal: QueryIndex
+    priv force_rewrite: bool
+    priv is_delta: bool
+    priv buckets: Vec<(u64, Vec<u8>, blood_core.ContentDigest)>
+    priv tail: Option<(Vec<u8>, blood_core.ContentDigest)>
+    priv manifest: CloseManifest
+    priv prior: Option<CloseManifest.Head> = .None
+}
+
+/// Commit-time header of a verified `CloseManifest` frame, keyed by its BLAKE3 frame trailer digest
+/// and optional same-process `stat_fd` snapshot so `close_commit_pending_write` skips re-reading,
+/// re-inflating, and re-unpacking the full manifest when the file on disk is unchanged. Construct
+/// only from a verified decode of the frame whose trailer is `digest`; `stat` is never persisted.
+@derive(Eq)
+priv struct CloseManifest.Head {
+    priv digest: blood_core.ContentDigest
+    priv seal: CloseSealRef
+    priv tail_digest: blood_core.ContentDigest
+    priv buckets: Vec<CloseBucketRef>
+    priv stat: Option<std.sys.Stat> = .None
+}
+
+priv struct RawLazyChecked {
+    priv slot: u64
+    priv key: DevKey
+    priv bytes: Vec<u8>
+}
+
+priv struct LazyCheckedJob {
+    priv block: u32
+    priv start: u32
+    priv len: u32
+    priv digest: blood_core.ContentDigest
+    priv slot: u64
+    priv key: DevKey
+    priv product: blood_core.Product
+}
+
+priv struct ClosePredecodedReads {
+    priv checked: Vec<blood_core.ContentDigest> = []
+    priv calls: Vec<blood_core.ContentDigest> = []
+}
+
+priv struct CloseBucketDecodeJob {
+    priv bucket: u64
+    priv expected: blood_core.ContentDigest
+    priv raw: Vec<u8>
+}
+
+/// One close-cache bucket: indices into the borrowed `ClosedBundle.units`, in the order its frame
+/// lists them. Encoding packs each unit straight from the bundle, so no `FinalUnitWire` is cloned.
+priv struct CloseBucketPlan {
+    priv bucket: u64
+    priv units: Vec<u64>
+}
+
+@overflow(wrap)
+priv fn close_unit_bucket(key: DevKey) -> u64 {
+    let h = key.id.hi ^ (key.id.lo * 0x9e3779b97f4a7c15u64)
+    let h2 = match key.specialization {
+        .Some(d) => h ^ d.a ^ (d.b * 0x517cc1b727220a95u64)
+        .None => h
+    }
+    (h2 ^ (h2 >> 32)) % CLOSE_BUCKETS
+}
+
+priv fn close_digest_hex(d: blood_core.ContentDigest) -> str {
+    blood.Hash.hex(inst_hash_word(d))
+}
+
+priv fn close_cache_key(link: blood_core.Product, req: LinkRequest, target_digest: blood_core.ContentDigest, std_meta_seen: Option<blood_core.ContentDigest>, seal: QueryIndex, index_kind: IndexKind) -> str {
+    let buf: Vec<u8> = []
+    bind.Pack.pack(link, mut buf.items)
+    bind.Pack.pack(req, mut buf.items)
+    bind.Pack.pack(target_digest, mut buf.items)
+    bind.Pack.pack(std_meta_seen, mut buf.items)
+    bind.Pack.pack(seal.domains, mut buf.items)
+    bind.Pack.pack(seal.opened, mut buf.items)
+    bind.Pack.pack(seal.coverage, mut buf.items)
+    let kind_tag: u8 = if index_kind is .Selection { 1u8 } else { 0u8 }
+    bind.Pack.pack(kind_tag, mut buf.items)
+    close_digest_hex(blood_core.digest(CLOSE_KEY_TAG, buf.view_of()))
+}
+
+priv fn close_manifest_path(dir: str, key: str) -> str { "$dir/close-cache/m-$key.bin" }
+priv fn close_tail_path(dir: str, key: str, digest: blood_core.ContentDigest) -> str {
+    "$dir/close-cache/t-$key-${close_digest_hex(digest)}.bin"
+}
+priv fn close_bucket_path(dir: str, key: str, bucket: u64, digest: blood_core.ContentDigest) -> str {
+    "$dir/close-cache/u-$key-$bucket-${close_digest_hex(digest)}.bin"
+}
+
+priv fn close_dir_is_dir(cdir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(cdir)).ok() is .Some(st) && st.kind is .Dir
+}
+
+priv fn close_live_fence_holds(owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) -> bool needs { std.sys.Fs } {
+    let live = (try owner.current_on_disk()).ok() ?? false
+    live && owner.owner() == guard.expected_owner && CacheStamp.of(owner) == guard.pin && cache_pin == guard.pin
+}
+
+priv fn close_frame_encode(tag: str, raw: [u8]) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    let scratch = std.compress.zstd.CompressScratch.new()
+    close_frame_encode_with(tag, raw, mut scratch)
+}
+
+/// `close_frame_encode` on a caller's reusable `scratch`: `compress_with_scratch_into` appends the
+/// same bytes as `compress` straight after the frame header, so the frame and its digest do not
+/// depend on which scratch encoded it and avoid copying through an intermediate buffer. Frames
+/// whose capacity exceeds 4 KiB and twice their final length are copied to an exact buffer so
+/// queued writes do not retain pre-compression slack.
+priv fn close_frame_encode_with(tag: str, raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    if raw.len > QUERY_UNPACK_LIMIT { return .None }
+    let try_compress = raw.len >= CLOSE_FRAME_COMPRESS_MIN
+    let cap = if try_compress {
+        CLOSE_FRAME_HEADER + std.num.min<u64>(raw.len, 4_194_304u64) + std.num.min<u64>(raw.len >> 12u64, 1024u64) + 64u64 + CLOSE_FRAME_TRAILER
+    } else {
+        CLOSE_FRAME_HEADER + raw.len + CLOSE_FRAME_TRAILER
+    }
+    if !try_compress && cap > QUERY_UNPACK_LIMIT { return .None }
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    out.push(if try_compress { 1u8 } else { 0u8 })
+    out.push_u64_le(raw.len)
+    if try_compress {
+        let comp_len = std.compress.zstd.compress_with_scratch_into(raw, mut scratch, mut out)
+        if comp_len >= raw.len {
+            if CLOSE_FRAME_HEADER + raw.len + CLOSE_FRAME_TRAILER > QUERY_UNPACK_LIMIT { return .None }
+            out.truncate(CLOSE_FRAME_HEADER)
+            out[0] = 0u8
+            out.reserve(raw.len + CLOSE_FRAME_TRAILER)
+            out.push_bytes(raw)
+        } else if CLOSE_FRAME_HEADER + comp_len + CLOSE_FRAME_TRAILER > QUERY_UNPACK_LIMIT {
+            return .None
+        }
+    } else {
+        out.push_bytes(raw)
+    }
+    let digest = blood_core.digest(tag, out.view_of())
+    // Match `ContentDigest.append_le` in place on `Vec<u8>` so `Bytes.from_vec` + `grow` cannot
+    // double `out` when appending the 32-byte trailer past `out.len()`.
+    out.reserve(CLOSE_FRAME_TRAILER)
+    out.push_u64_le(digest.a)
+    out.push_u64_le(digest.b)
+    out.push_u64_le(digest.c)
+    out.push_u64_le(digest.d)
+    if out.cap() > 4096u64 && out.cap() > out.len() * 2u64 {
+        let exact: Vec<u8> = Vec.with_capacity(out.len())
+        exact.push_bytes(out.view_of())
+        out = move exact
+    }
+    .Some((move out, digest))
+}
+
+/// Verify frame length bounds, optional expected trailer, and tagged BLAKE3 digest, returning the
+/// payload end offset (excluding the trailer) and the verified trailer digest.
+priv fn close_frame_verify(
+    tag: str,
+    bytes: [u8],
+    expected: Option<blood_core.ContentDigest>,
+) -> Option<(u64, blood_core.ContentDigest)> {
+    let min_len = CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER
+    if bytes.len() < min_len || bytes.len() > QUERY_UNPACK_LIMIT { return .None }
+    let end = bytes.len() - CLOSE_FRAME_TRAILER
+    let stored = blood_core.ContentDigest.load_le(bytes, end) ?? return .None
+    if expected is .Some(want) && stored != want { return .None }
+    if blood_core.digest(tag, bytes[0..end]) != stored { return .None }
+    .Some((end, stored))
+}
+
+priv fn close_frame_decode(
+    tag: str,
+    bytes: [u8],
+    expected: Option<blood_core.ContentDigest>,
+) -> Option<Vec<u8>> {
+    let (end, _) = close_frame_verify(tag, bytes, expected) ?? return .None
+    close_frame_decode_verified(bytes, end)
+}
+
+/// Decode a frame whose bounds and trailer digest were already checked by `close_frame_verify`.
+priv fn close_frame_decode_verified(bytes: [u8], end: u64) -> Option<Vec<u8>> {
+    let flags = bytes[0]
+    let plain_len = std.bytes.load_u64_le(bytes, 1)
+    if plain_len > QUERY_UNPACK_LIMIT { return .None }
+    let body = bytes[CLOSE_FRAME_HEADER..end]
+    if flags == 0u8 {
+        if body.len != plain_len { return .None }
+        return .Some(body.to_vec())
+    }
+    if flags == 1u8 {
+        let plain = (try std.compress.zstd.decompress(body, plain_len)).ok() ?? return .None
+        if plain.len() != plain_len { return .None }
+        return .Some(move plain)
+    }
+    .None
+}
+
+priv fn close_frame_stat_in_bounds(st: std.sys.Stat) -> bool {
+    st.kind is .File && st.len >= CLOSE_FRAME_HEADER + CLOSE_FRAME_TRAILER && st.len <= QUERY_UNPACK_LIMIT
+}
+
+priv fn close_manifest_stat_ok(st: std.sys.Stat) -> bool {
+    close_frame_stat_in_bounds(st) && st.nlink == 1u64 && st.file_id() is .Some(_)
+}
+
+priv fn close_manifest_stat_matches(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    close_manifest_stat_ok(a) && close_manifest_stat_ok(b) &&
+        a.file_id() == b.file_id() && a.len == b.len &&
+        a.modified == b.modified && a.changed == b.changed && a.mode == b.mode
+}
+
+priv fn close_stable_manifest_stat(fd: std.os.Fd, before: std.sys.Stat) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !close_manifest_stat_ok(before) { return .None }
+    let .Some(after) = (try std.sys.Fs.stat_fd(fd)).ok() else { return .None }
+    if close_manifest_stat_matches(before, after) { .Some(before) } else { .None }
+}
+
+/// Reads strictly `st.len` bytes from an already-opened descriptor (probing one extra byte to
+/// reject concurrent growth and checking EOF on shrink).
+priv fn close_read_fd_exact(fd: std.os.Fd, st: std.sys.Stat) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !close_frame_stat_in_bounds(st) { return .None }
+    let want = st.len
+    let limit = want + 1u64
+    let init_cap = std.num.min<u64>(limit, CLOSE_READ_PREALLOC_CAP)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    while out.len() < limit {
+        let at = out.len()
+        let step = std.num.min<u64>(limit - at, CLOSE_READ_PREALLOC_CAP)
+        let got = (try std.sys.Fs.read_at(fd, at, step, mut out)).ok() ?? return .None
+        if got == 0u64 { break }
+    }
+    if out.len() != want { return .None }
+    .Some(out.into_vec())
+}
+
+/// Reads only the trailing 32-byte frame digest (plus one probe byte for concurrent growth) and
+/// confirms `stat_fd` still matches `st` after the read.
+priv fn close_trailer_matches_fd(fd: std.os.Fd, st: std.sys.Stat, want: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+    if !close_manifest_stat_ok(st) { return false }
+    let start = st.len - CLOSE_FRAME_TRAILER
+    let limit = CLOSE_FRAME_TRAILER + 1u64
+    let out = std.bytes.Bytes.with_capacity(limit)
+    while out.len() < limit {
+        let at = start + out.len()
+        let got = (try std.sys.Fs.read_at(fd, at, limit - out.len(), mut out)).ok() ?? return false
+        if got == 0u64 { break }
+    }
+    if out.len() != CLOSE_FRAME_TRAILER { return false }
+    if blood_core.ContentDigest.load_le(out.view_of(), 0u64) != .Some(want) { return false }
+    close_stable_manifest_stat(fd, st) is .Some(_)
+}
+
+/// Opens `path` once without following a final-component symlink, verifies via `stat_fd` that it
+/// is a regular file within the frame size bounds, and reads strictly `st.len` bytes from that
+/// same descriptor (probing one extra byte to reject concurrent growth and checking EOF on shrink).
+priv fn close_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    close_read_fd_exact(fd, st)
+}
+
+/// Verify that `path` holds a frame matching `tag` and `expected` without inflating the payload.
+/// Callers pass a digest from a frame already encoded or decoded in this process.
+priv fn close_file_matches_frame(
+    path: str,
+    tag: str,
+    expected: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } {
+    let raw = close_read_file(path) ?? return false
+    close_frame_verify(tag, raw.view_of(), .Some(expected)) is .Some(_)
+}
+
+priv fn close_manifest_head(
+    digest: blood_core.ContentDigest,
+    manifest: CloseManifest,
+    stat: Option<std.sys.Stat>,
+) -> CloseManifest.Head {
+    CloseManifest.Head {
+        digest,
+        seal: manifest.seal.clone(),
+        tail_digest: manifest.tail_digest,
+        buckets: manifest.buckets.clone(),
+        stat,
+    }
+}
+
+priv fn close_decode_manifest_verified(bytes: [u8], end: u64) -> Option<CloseManifest> {
+    let plain = close_frame_decode_verified(bytes, end) ?? return .None
+    let manifest = (try blood_core.unpacked_within<CloseManifest>(
+        plain.view_of(), QUERY_UNPACK_LIMIT,
+    )).ok() ?? return .None
+    if manifest.version != CLOSE_CACHE_VERSION || manifest.buckets.len() != CLOSE_BUCKETS {
+        return .None
+    }
+    .Some(move manifest)
+}
+
+priv fn close_read_manifest_with_digest(
+    path: str,
+) -> Option<(CloseManifest, blood_core.ContentDigest, Option<std.sys.Stat>)> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    let raw = close_read_fd_exact(fd, st) ?? return .None
+    let pinned = close_stable_manifest_stat(fd, st)
+    let bytes = raw.view_of()
+    let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
+    let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
+    .Some((move manifest, digest, pinned))
+}
+
+/// Read the commit-time header of `path` from one no-follow descriptor.
+///
+/// When `prior` carries a same-process `stat` matching `stat_fd` (regular file, `nlink == 1`,
+/// non-zero `file_id`, equal `len`, `modified`, `changed`, and `mode`) and the trailing 32-byte
+/// digest still equals `prior.digest`, reuse `prior` without re-reading the payload. This relies on
+/// `close_write_manifest_atomic` replacing `m-*.bin` via `write_atomic` (a fresh inode); an
+/// in-place same-length edit preserving the trailer within one timestamp tick is not detected, and
+/// `close_cache_env_bypass` (`BLOOD_VERIFY=1|full`, `BLOOD_QUERY_V2_COLD=1`) forces a full read.
+/// Otherwise read and verify the full frame, reusing `prior` when the verified digest matches or
+/// decoding the new manifest.
+priv fn close_read_manifest_head(
+    path: str,
+    move prior: Option<CloseManifest.Head>,
+) -> Option<CloseManifest.Head> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return .None
+    defer std.sys.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    if !close_frame_stat_in_bounds(st) { return .None }
+    let fast = if prior is .Some(head) && head.stat is .Some(want_st) &&
+        !close_cache_env_bypass() && close_manifest_stat_matches(want_st, st) {
+        close_trailer_matches_fd(fd, st, head.digest)
+    } else { false }
+    if fast { return move prior }
+    let raw = close_read_fd_exact(fd, st) ?? return .None
+    let pinned = close_stable_manifest_stat(fd, st)
+    let bytes = raw.view_of()
+    let (end, digest) = close_frame_verify(CLOSE_MANIFEST_TAG, bytes, .None) ?? return .None
+    if move prior is .Some(head) {
+        if head.digest == digest {
+            head.stat = pinned
+            return .Some(move head)
+        }
+    }
+    let manifest = close_decode_manifest_verified(bytes, end) ?? return .None
+    .Some(CloseManifest.Head {
+        digest,
+        seal: move manifest.seal,
+        tail_digest: manifest.tail_digest,
+        buckets: move manifest.buckets,
+        stat: pinned,
+    })
+}
+
+/// `blood_core.packed(close_origin_wire_owned(move o))` without cloning an instance key: the derived
+/// `InstOriginWire` tag (its variant index as a `u64`), then the variant's fields in order.
+priv fn close_pack_origin(o: blood.link.LinkOrigin, mut out: Vec<u8>) {
+    match o {
+        .Plain => bind.Pack.pack(0u64, mut out.items)
+        .Instance { key } => {
+            bind.Pack.pack(1u64, mut out.items)
+            bind.Pack.pack(key, mut out.items)
+        }
+        .Lifted { parent, ordinal } => {
+            bind.Pack.pack(2u64, mut out.items)
+            bind.Pack.pack(parent, mut out.items)
+            bind.Pack.pack(ordinal, mut out.items)
+        }
+    }
+}
+
+/// The `FinalUnitWire` bytes of `fu`, written field by field in declaration order from the
+/// borrowed unit, so the frame is the one a cloned wire would pack and `close_unit_from_wire`
+/// decodes.
+priv fn close_pack_unit(fu: FinalUnit, mut out: Vec<u8>) {
+    bind.Pack.pack(fu.id, mut out.items)
+    bind.Pack.pack(fu.content, mut out.items)
+    bind.Pack.pack(fu.content_digest, mut out.items)
+    bind.Pack.pack(fu.unit.unit, mut out.items)
+    bind.Pack.pack(fu.unit.refs, mut out.items)
+    bind.Pack.pack(fu.unit.symbol, mut out.items)
+    close_pack_origin(fu.unit.origin, mut out)
+    bind.Pack.pack(fu.unit.inst_digest, mut out.items)
+}
+
+/// The `Vec<CloseBucketItem>` bytes of `units[idxs]`: the item count, then each `unit_index` and
+/// its `FinalUnitWire`.
+priv fn close_pack_bucket(units: [FinalUnit], idxs: [u64], mut out: Vec<u8>) {
+    bind.Pack.pack(idxs.len(), mut out.items)
+    for uidx in idxs {
+        bind.Pack.pack(uidx, mut out.items)
+        close_pack_unit(units[uidx], mut out)
+    }
+}
+
+/// The `CloseTailWire` bytes of `program`, written in declaration order from the borrowed bundle
+/// (`FinalConstWire`, `FinalRuntimeWire` and `SigsWire` field by field) instead of cloning it into
+/// wire rows. False when `nominal_order` names a layout `nominals` lacks.
+priv fn close_pack_tail(program: ClosedBundle, dispatch_idx: Option<u64>, mut out: Vec<u8>) -> bool {
+    match dispatch_idx {
+        .Some(di) => {
+            out.push(1u8)
+            bind.Pack.pack(di, mut out.items)
+            close_pack_unit(program.units[di], mut out)
+        }
+        .None => out.push(0u8)
+    }
+    bind.Pack.pack(program.consts.len(), mut out.items)
+    for fc in program.consts {
+        bind.Pack.pack(fc.id, mut out.items)
+        bind.Pack.pack(fc.row, mut out.items)
+        bind.Pack.pack(fc.baked.def, mut out.items)
+        bind.Pack.pack(fc.baked.ty, mut out.items)
+        bind.Pack.pack(fc.baked.refs, mut out.items)
+        bind.Pack.pack(fc.baked.nodes, mut out.items)
+        bind.Pack.pack(fc.baked.root, mut out.items)
+        bind.Pack.pack(fc.baked.symbol, mut out.items)
+        bind.Pack.pack(fc.slice, mut out.items)
+    }
+    bind.Pack.pack(program.nominal_order, mut out.items)
+    bind.Pack.pack(program.nominal_order.len(), mut out.items)
+    for lh in program.nominal_order {
+        let nom = program.nominals.get_view(lh) ?? return false
+        bind.Pack.pack(nom, mut out.items)
+    }
+    bind.Pack.pack(program.nominal_keys, mut out.items)
+    bind.Pack.pack(program.runtime.len(), mut out.items)
+    for r in program.runtime {
+        bind.Pack.pack(r.name, mut out.items)
+        bind.Pack.pack(r.id, mut out.items)
+        bind.Pack.pack(r.unit_index, mut out.items)
+    }
+    bind.Pack.pack(program.sigs.lineages, mut out.items)
+    bind.Pack.pack(program.sigs.slot, mut out.items)
+    bind.Pack.pack(program.sigs.defs, mut out.items)
+    bind.Pack.pack(program.sigs.sig_table(), mut out.items)
+    bind.Pack.pack(program.sigs.edges, mut out.items)
+    bind.Pack.pack(program.sigs.names, mut out.items)
+    bind.Pack.pack(program.sigs.edge_lens, mut out.items)
+    bind.Pack.pack(program.sigs.slot_index, mut out.items)
+    bind.Pack.pack(program.sigs.shells.len(), mut out.items)
+    for s in program.sigs.shells {
+        match s {
+            .Some(sv) => {
+                out.push(1u8)
+                bind.Pack.pack(sv.flags, mut out.items)
+                bind.Pack.pack(sv.packet, mut out.items)
+            }
+            .None => out.push(0u8)
+        }
+    }
+    let n_rows = program.def_rows.len()
+    bind.Pack.pack(n_rows, mut out.items)
+    {
+        let ks: [blood.Hash] = program.def_rows.keys_view()
+        let vs: [u32] = program.def_rows.values_view()
+        for i in 0..n_rows {
+            bind.Pack.pack(ks[i], mut out.items)
+            bind.Pack.pack(vs[i], mut out.items)
+        }
+    }
+    true
+}
+
+priv fn close_unit_from_wire(move w: FinalUnitWire) -> FinalUnit {
+    FinalUnit {
+        id: w.id, content: w.content, content_digest: w.content_digest
+        unit: blood.link.LinkUnit {
+            id: w.content, unit: move w.unit, refs: move w.refs
+            nominals: [], symbol: move w.symbol
+            origin: close_origin(w.origin), inst_digest: w.inst_digest
+        }
+    }
+}
+
+/// `buf` is the caller's scratch, cleared first, so a loop over every unit reuses one allocation.
+priv fn close_const_refs_digest(refs: [Option<blood.Hash>], urefs: [blood.UnitRef], mut buf: Vec<u8>) -> blood_core.ContentDigest {
+    buf.clear()
+    for i in 0..refs.len() {
+        let .Some(h) = refs[i] else { continue }
+        if i < urefs.len() && (urefs[i] is .QuoteDef { .. } || urefs[i] is .CallbackResult { .. }) { continue }
+        if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+            bind.Pack.pack(as_id(lin), mut buf.items)
+        }
+    }
+    blood_core.digest(CLOSE_CONST_REFS_TAG, buf.view_of())
+}
+
+priv fn close_nominal_keys_digest(nominals: [blood.link.CanonInstKey], mut buf: Vec<u8>) -> blood_core.ContentDigest {
+    buf.clear()
+    for nk in nominals { bind.Pack.pack(nk, mut buf.items) }
+    blood_core.digest(CLOSE_NOM_KEYS_TAG, buf.view_of())
+}
+
+priv fn close_non_unit_refs_digest(refs: [Option<blood.Hash>], unit_hashes: Set<blood.Hash>, mut buf: Vec<u8>) -> blood_core.ContentDigest {
+    buf.clear()
+    for r in refs {
+        if r is .Some(h) && !unit_hashes.contains(h) {
+            bind.Pack.pack(h, mut buf.items)
+        }
+    }
+    blood_core.digest(CLOSE_NON_UNIT_REFS_TAG, buf.view_of())
+}
+
+priv struct CloseUnitDigests {
+    priv const_refs: blood_core.ContentDigest
+    priv non_unit_sig_refs: blood_core.ContentDigest
+}
+
+/// Computes the two ref-based per-unit snapshot digests for `unit_indices[slice]` in order on one
+/// reusable scratch buffer, reading only the borrowed `units` and `unit_hashes` (each unit's
+/// nominal-key digest is captured earlier by `finish_collect_nominals` before clearing).
+priv fn close_unit_digests_slice(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, slice: WorkSlice) -> Vec<CloseUnitDigests> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let out: Vec<CloseUnitDigests> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let fu = units[unit_indices[i]]
+        out.push(CloseUnitDigests {
+            const_refs: close_const_refs_digest(fu.unit.refs.view_of(), fu.unit.unit.refs.view_of(), mut buf)
+            non_unit_sig_refs: close_non_unit_refs_digest(fu.unit.refs.view_of(), unit_hashes, mut buf)
+        })
+    }
+    out
+}
+
+/// Every unit's two ref-based snapshot digests in `unit_indices` order: one slice and scratch
+/// buffer per worker across `PoolTasks` from `CLOSE_PAR_UNITS_MIN` units (up to `max_workers`
+/// threads), or on this thread when smaller or `max_workers <= 1`.
+priv fn close_unit_digests_all(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, max_workers: u64) -> Vec<CloseUnitDigests> {
+    if max_workers <= 1u64 || unit_indices.len() < CLOSE_PAR_UNITS_MIN {
+        return close_unit_digests_slice(units, unit_indices, unit_hashes, WorkSlice { lo: 0, hi: unit_indices.len() })
+    }
+    let parts: Vec<Vec<CloseUnitDigests>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slices = work_slices(unit_indices.len(), std.num.min<u64>(std.tasks.Tasks.width(), max_workers))
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<CloseUnitDigests> { close_unit_digests_slice(units, unit_indices, unit_hashes, s) })
+    }
+    join_slices(move parts, unit_indices.len())
+}
+
+/// Mirror `finish_bind_runtime`'s unmet-runtime check solely across delta-updated units; clean
+/// units already passed when the manifest was sealed.
+priv fn close_check_dirty_runtime(units: [FinalUnit], dirty_indices: [u64], runtime: [FinalRuntime], nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> bool {
+    let bound = Set.with_capacity<str>(runtime.len())
+    for r in runtime { let _ = bound.insert(r.name.clone()) }
+    let active = blood.link.rt_unmet_active_mask(bound)
+    if active == 0u64 { return true }
+    let type_mask = blood.link.rt_type_mask()
+    let type_want = active & type_mask
+    let op_want = active & (active ^ type_mask)
+    let found = 0u64
+    if type_want != 0u64 {
+        let bad = 0u64
+        let .Some(scanned) = finish_scan_unit_types(units, dirty_indices, nominals, type_want, mut bad) else { return false }
+        found = found | scanned
+    }
+    for idx in dirty_indices {
+        let cu = units[idx]
+        if op_want != 0u64 && (found & op_want) != op_want {
+            let .Some(f) = (try blood.link.decode_unit_body(cu.unit)).ok() else { return false }
+            for b in f.blocks {
+                for inst in b.insts {
+                    found = found | blood.link.rt_op_bits(inst.op)
+                    let .Some(utf8_bits) = (try finish_op_utf8_bits(op_want & ~found, units, nominals, cu, f, inst.op)).ok() else { return false }
+                    found = found | utf8_bits
+                }
+            }
+        }
+    }
+    blood.link.rt_missing_for_bits(bound, found).len() == 0
+}

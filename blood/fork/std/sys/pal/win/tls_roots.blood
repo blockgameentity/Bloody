@@ -1,0 +1,1110 @@
+/// Native Windows CryptoAPI system root certificate loader for `pkg/tls` (`TrustStore.system`).
+///
+/// Lives in `std.sys` under Blood's Law S1 capability model so user packages (`pkg/tls`, `caps: [.Fs]`, no own FFI)
+/// never declare or provide their own `extern service`. Dynamically loads `crypt32.dll` from
+/// `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) via `LoadLibraryExW` + `GetProcAddress` and invokes
+/// CryptoAPI through `@indirect` calls, so unrelated Windows executables do not link `crypt32.lib`
+/// and `crypt32.dll` is only loaded when a program actually queries system trust roots.
+///
+/// Security filtering (fail-closed):
+/// - Opens the Windows `"ROOT"` system store read-only via `CertOpenStore`
+///   (`CERT_STORE_PROV_SYSTEM_W`, `CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG`),
+///   failing closed if it cannot be opened and capping
+///   enumeration at `WIN_MAX_ROOT_CERTS` (4096) certificates so a corrupted or cyclic store cannot
+///   loop unboundedly while comfortably accommodating large enterprise PKI deployments.
+/// - Skips certificates carrying any distrust/restriction property — or whose property query fails
+///   with an unexpected Win32 error:
+///   - `CERT_DISALLOWED_FILETIME_PROP_ID (104)` (explicitly distrusted roots)
+///   - `CERT_ARCHIVED_PROP_ID (19)` (archived roots)
+///   - `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID (122)`: decoded as a strict DER `SEQUENCE OF OID`
+///     (including ITU-T X.690 §8.19.2 OID content-octet checks) and rejected only when
+///     `id-kp-serverAuth` (`1.3.6.1.5.5.7.3.1`) or `anyExtendedKeyUsage` (`2.5.29.37.0`) is
+///     listed (or when empty, malformed, oversized, or unreadable, fail-closed). Non-TLS
+///     restrictions such as OCSP Signing (`1.3.6.1.5.5.7.3.9`) do not disqualify TLS roots.
+///   - `CERT_NOT_BEFORE_FILETIME_PROP_ID (126)`: paired with a single probe of
+///     `CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID (127)`; rejected fail-closed when prop 127 is absent,
+///     empty, malformed, oversized, unreadable, or lists `serverAuth` / `anyExtendedKeyUsage`.
+///     Non-TLS cutoffs such as Code Signing (`1.3.6.1.5.5.7.3.3`) keep the root trusted for TLS.
+///   - `CERT_ROOT_PROGRAM_NAME_CONSTRAINTS_PROP_ID (84)` (root-program name constraints, which
+///     the exported DER would otherwise drop)
+///   - `CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID (127)`: usages cut off after a date; probed once and
+///     decoded with the same strict DER `SEQUENCE OF OID` rules as prop 122 — accepted only when
+///     absent or restricted solely to non-TLS usages (rejected fail-closed otherwise).
+///   - `CERT_DISALLOWED_CA_FILETIME_PROP_ID (128)` (distrusted as a CA after a date)
+/// - Queries `CertGetEnhancedKeyUsage(..., CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG (4), ...)`:
+///   - Fails with `CRYPT_E_NOT_FOUND (0x80092004)`: no property restriction -> accepted.
+///   - Succeeds: validates that all OS-returned pointers stay within the caller's EKU buffer,
+///     extracts the OID list, and classifies it through `win_classify_eku_oids`:
+///     - `cUsageIdentifier == 0`: explicitly disabled for all usages -> rejected.
+///     - One or more OIDs: accepted only if `szOID_PKIX_KP_SERVER_AUTH` (`"1.3.6.1.5.5.7.3.1"`)
+///       or `szOID_ANY_ENHANCED_KEY_USAGE` (`"2.5.29.37.0"`) is present.
+///   - Any other error or out-of-bounds OS pointer -> rejected (fail-closed).
+/// - Requires `X509_ASN_ENCODING (1)` and non-empty DER payload, copies DER bytes before advancing
+///   `CertEnumCertificatesInStore` (accepting only `CRYPT_E_NOT_FOUND` or `ERROR_NO_MORE_FILES` as
+///   normal end-of-store; `0` and all other codes fail closed), cross-checks the separate
+///   `"Disallowed"` system store (`CURRENT_USER` and `LOCAL_MACHINE`, opened read-only via the
+///   exact same `CertOpenStore(CERT_STORE_PROV_SYSTEM_W, ...)` helper with
+///   `CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG` after `"ROOT"` has succeeded so
+///   the provider is proven present and `ERROR_FILE_NOT_FOUND` cannot mask a missing provider;
+///   reading every X.509 entry without skipping on timestamps/properties/EKU, treating only
+///   `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` as empty once `"ROOT"` succeeded, and failing
+///   closed on all other open/enumeration errors or malformed/oversized X.509 contexts), and
+///   returns the surviving DER blobs in canonical lexicographic order so `TrustStore.fingerprint`
+///   is deterministic across runs. The `"Disallowed"` certificates are returned too, as
+///   `RootSource.Der.denied`, so `pkg/tls` refuses them as intermediates and leaves as well.
+///
+/// Tests: `std/sys/pal/win/tls_roots_tests.blood`.
+namespace std.sys;
+
+@overflow(trap)
+priv fn win_tls_u16_slice_ptr(s: [u16]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn win_tls_u64_slice_ptr(s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// Win32 CryptoAPI constants verified against `<wincrypt.h>` (x86_64-pc-windows-msvc).
+priv const WIN_X509_ASN_ENCODING: u32 = 0x0000_0001u32;
+priv const WIN_CERT_ARCHIVED_PROP_ID: u32 = 19u32;
+priv const WIN_CERT_DISALLOWED_FILETIME_PROP_ID: u32 = 104u32;
+priv const WIN_CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID: u32 = 122u32;
+priv const WIN_CERT_NOT_BEFORE_FILETIME_PROP_ID: u32 = 126u32;
+priv const WIN_CERT_ROOT_PROGRAM_NAME_CONSTRAINTS_PROP_ID: u32 = 84u32;
+priv const WIN_CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID: u32 = 127u32;
+priv const WIN_CERT_DISALLOWED_CA_FILETIME_PROP_ID: u32 = 128u32;
+priv const WIN_CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG: u32 = 4u32;
+priv const WIN_CRYPT_E_NOT_FOUND: u32 = 0x8009_2004u32;
+priv const WIN_ERROR_FILE_NOT_FOUND: u32 = 2u32;
+priv const WIN_ERROR_PATH_NOT_FOUND: u32 = 3u32;
+priv const WIN_ERROR_NO_MORE_FILES: u32 = 18u32;
+/// Retained for `std/os/sys_abi_tests.blood` ABI constant verification (not an enum-end code).
+priv const WIN_ERROR_NO_MORE_ITEMS: u32 = 259u32;
+priv const WIN_CERT_STORE_PROV_SYSTEM_W: u64 = 10u64;
+priv const WIN_CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000u32;
+priv const WIN_CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000u32;
+priv const WIN_CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000u32;
+priv const WIN_CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000u32;
+
+/// Win64 `CERT_CONTEXT` layout (`wincrypt.h`, 40 bytes):
+/// `dwCertEncodingType` (+0), `pbCertEncoded` (+8), `cbCertEncoded` (+16), `pCertInfo` (+24),
+/// `hCertStore` (+32).
+priv const WIN_CERT_CTX_SIZE: u64 = 40u64;
+priv const WIN_CERT_CTX_OFF_ENCODING: u64 = 0u64;
+priv const WIN_CERT_CTX_OFF_PB_ENCODED: u64 = 8u64;
+priv const WIN_CERT_CTX_OFF_CB_ENCODED: u64 = 16u64;
+
+/// Win64 `CERT_ENHKEY_USAGE` layout (`wincrypt.h`, 16 bytes):
+/// `cUsageIdentifier` (+0), `rgpszUsageIdentifier` (+8).
+priv const WIN_EKU_HDR_SIZE: u64 = 16u64;
+priv const WIN_EKU_OFF_COUNT: u64 = 0u64;
+priv const WIN_EKU_OFF_OIDS_PTR: u64 = 8u64;
+
+/// Bounded copy & sanity limits guarding against corrupted store entries.
+priv const WIN_COPY_CHUNK_BYTES: u64 = 4096u64;
+priv const WIN_OID_MAX_LEN: u64 = 128u64;
+priv const WIN_MAX_EKU_BUF_BYTES: u32 = 65536u32;
+priv const WIN_MAX_EKU_COUNT: u32 = 4096u32;
+priv const WIN_MAX_CERT_DER_BYTES: u32 = 1_048_576u32;
+/// Hard ceiling on certificates visited in one `"ROOT"` enumeration: typical Windows stores hold
+/// ~50–400 roots, so 4096 accommodates large enterprise PKIs while bounding corrupted/cyclic stores.
+priv const WIN_MAX_ROOT_CERTS: u64 = 4096u64;
+
+/// TLS server authentication EKU OID (`szOID_PKIX_KP_SERVER_AUTH`) and wildcard EKU OID
+/// (`szOID_ANY_ENHANCED_KEY_USAGE`).
+priv const WIN_OID_SERVER_AUTH: str = "1.3.6.1.5.5.7.3.1";
+priv const WIN_OID_ANY_EKU: str = "2.5.29.37.0";
+
+/// DER-encoded OID TLVs for `id-kp-serverAuth` (`1.3.6.1.5.5.7.3.1`) and
+/// `anyExtendedKeyUsage` (`2.5.29.37.0`).
+priv const WIN_DER_OID_SERVER_AUTH: [u8; 10] = [0x06u8, 0x08u8, 0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x01u8];
+priv const WIN_DER_OID_ANY_EKU: [u8; 6] = [0x06u8, 0x04u8, 0x55u8, 0x1du8, 0x25u8, 0x00u8];
+
+/// NUL-terminated UTF-16 buffer for `"ROOT"` (4 chars + NUL).
+@derive(Copy)
+@repr(C)
+priv struct WinRootStoreName {
+    units: [u16; 5],
+}
+
+/// NUL-terminated UTF-16 buffer for `"Disallowed"` (10 chars + NUL).
+@derive(Copy)
+@repr(C)
+priv struct WinDisallowedStoreName {
+    units: [u16; 11],
+}
+
+/// Stack staging buffer for C89 `memcpy` out of CryptoAPI-owned memory.
+@derive(Copy)
+@repr(C)
+priv struct WinCopyChunk {
+    bytes: [u8; 4096],
+}
+
+/// Resolved `crypt32.dll` function addresses for one store enumeration.
+@derive(Copy)
+priv struct WinCryptApi {
+    open_store: u64,
+    enum_certs: u64,
+    free_cert_ctx: u64,
+    close_store: u64,
+    get_cert_prop: u64,
+    get_eku: u64,
+}
+
+/// Decoded header fields of a Win64 `CERT_CONTEXT`.
+@derive(std.Eq, std.Show, Copy)
+priv struct WinCertHeader {
+    encoding_type: u32,
+    pb_cert_encoded: u64,
+    cb_cert_encoded: u32,
+}
+
+/// Decoded header fields of a Win64 `CERT_ENHKEY_USAGE`.
+@derive(std.Eq, std.Show, Copy)
+priv struct WinEkuHeader {
+    count: u32,
+    oids_ptr: u64,
+}
+
+/// Outcome of querying a certificate context property (`104`, `19`, `122`, `126`, `84`, `127`,
+/// or `128`).
+@derive(std.Eq, std.Show, Copy)
+priv enum WinPropState {
+    /// Property is not set on this certificate (`FALSE` + `CRYPT_E_NOT_FOUND`).
+    Absent,
+    /// Property is set on this certificate (`TRUE`).
+    Present,
+    /// Query failed with an unexpected Win32 error (treated fail-closed).
+    Error,
+}
+
+/// Outcome of reading and validating a DER-encoded `CTL_USAGE` EKU property (`122` or `127`).
+@derive(std.Eq, std.Show, Copy)
+priv enum WinEkuQuery {
+    /// Property is not set on this certificate (`FALSE` + `CRYPT_E_NOT_FOUND`).
+    Absent,
+    /// Property is a valid, non-empty strict DER `SEQUENCE OF OID` listing only non-TLS usages.
+    NonTlsOnly,
+    /// Property covers TLS `serverAuth` / `anyExtendedKeyUsage`, or is empty, malformed, oversized,
+    /// or failed/changed on the payload read (treated fail-closed).
+    BlocksTls,
+    /// Initial size probe failed with an unexpected Win32 error (treated fail-closed).
+    Error,
+}
+
+/// Outcome of querying `CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG` on a root certificate.
+@derive(std.Eq, std.Show, Copy)
+priv enum WinEkuProp {
+    /// No EKU property restriction (`FALSE` + `CRYPT_E_NOT_FOUND`).
+    Unrestricted,
+    /// EKU property exists with `cUsageIdentifier == 0`: explicitly disabled for all usages.
+    DisabledAll,
+    /// EKU property exists with one or more OIDs; `server_auth` is whether TLS server auth or any
+    /// EKU was listed.
+    Restricted { server_auth: bool },
+    /// EKU query or decode failed unexpectedly (treated fail-closed).
+    Error,
+}
+
+/// Security classification of a candidate root certificate from the Windows `"ROOT"` store.
+@derive(std.Eq, std.Show, Copy)
+priv enum WinRootTrustState {
+    Trusted,
+    Disallowed,
+    Archived,
+    DisallowedEnhKeyUsage,
+    NotBeforeRestricted,
+    NameConstrained,
+    NotBeforeEkuRestricted,
+    DisallowedCa,
+    NotX509,
+    EkuRejected,
+}
+
+/// Classification of a decoded `CERT_CONTEXT` header from the Windows `"Disallowed"` store.
+@derive(std.Eq, std.Show, Copy)
+priv enum WinDisallowedHeaderState {
+    /// Valid, bounded X.509 ASN.1 DER payload to add to the deny list.
+    Valid,
+    /// Non-X.509 entry (cannot match any X.509 root returned by `win_enum_root_store`).
+    SkipNonX509,
+    /// Malformed or oversized X.509 entry (`pbCertEncoded == 0`, `cbCertEncoded == 0`, or
+    /// `cbCertEncoded > WIN_MAX_CERT_DER_BYTES`); must be freed and fail closed.
+    InvalidX509,
+}
+
+/// Indirect calls into dynamically loaded `crypt32.dll` routines (`CAbi.Win64`).
+@target(os: "windows")
+priv shareable extern service WinCryptCalls {
+    @indirect fn open_store(
+        fp: u64,
+        provider: u64,
+        encoding: u32,
+        prov: u64,
+        flags: u32,
+        name_ptr: u64,
+    ) -> u64;
+    @indirect fn enum_certs(fp: u64, store: u64, prev: u64) -> u64;
+    @indirect fn free_cert_ctx(fp: u64, ctx: u64) -> i32;
+    @indirect fn close_store(fp: u64, store: u64, flags: u32) -> i32;
+    @indirect fn get_cert_prop(fp: u64, ctx: u64, prop_id: u32, out_ptr: u64, mut cb: u32) -> i32;
+    @indirect fn get_eku(fp: u64, ctx: u64, flags: u32, out_ptr: u64, mut cb: u32) -> i32;
+}
+
+/// Standard C / UCRT memory reads for copying out of CryptoAPI-owned pointers without raw pointer
+/// dereference intrinsics.
+@target(os: "windows")
+priv shareable extern service WinCryptMem {
+    fn memcpy_chunk(mut dst: WinCopyChunk, src: Option<std.rt.WinPtr>, n: std.ffi.CSize) -> Option<std.rt.WinPtr> = "memcpy";
+    fn strnlen_raw(src: Option<std.rt.WinPtr>, max_len: std.ffi.CSize) -> std.ffi.CSize = "strnlen";
+}
+
+/// Reads a little-endian `u32` from `buf[off..off + 4]`.
+priv fn win_le_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian `u64` from `buf[off..off + 8]`.
+priv fn win_le_u64(buf: [u8], off: u64) -> u64 {
+    win_le_u32(buf, off).to_u64() | (win_le_u32(buf, off + 4u64).to_u64() << 32u64)
+}
+
+/// Decodes a 40-byte Win64 `CERT_CONTEXT` snapshot into `WinCertHeader`.
+priv fn win_parse_cert_header(raw: [u8]) -> Option<WinCertHeader> {
+    if raw.len < WIN_CERT_CTX_SIZE {
+        return Option.None
+    };
+    Option.Some {
+        value: WinCertHeader {
+            encoding_type: win_le_u32(raw, WIN_CERT_CTX_OFF_ENCODING),
+            pb_cert_encoded: win_le_u64(raw, WIN_CERT_CTX_OFF_PB_ENCODED),
+            cb_cert_encoded: win_le_u32(raw, WIN_CERT_CTX_OFF_CB_ENCODED),
+        },
+    }
+}
+
+/// Decodes a 16-byte Win64 `CERT_ENHKEY_USAGE` header into `WinEkuHeader`.
+priv fn win_parse_eku_header(raw: [u8]) -> Option<WinEkuHeader> {
+    if raw.len < WIN_EKU_HDR_SIZE {
+        return Option.None
+    };
+    Option.Some {
+        value: WinEkuHeader {
+            count: win_le_u32(raw, WIN_EKU_OFF_COUNT),
+            oids_ptr: win_le_u64(raw, WIN_EKU_OFF_OIDS_PTR),
+        },
+    }
+}
+
+/// Validates that the `rgpszUsageIdentifier` pointer array `[oids_ptr, oids_ptr + count * 8)` lies
+/// completely inside our caller-owned EKU buffer `[buf_ptr, buf_end)` without integer overflow.
+priv fn win_eku_ptr_table_in_bounds(buf_ptr: u64, buf_end: u64, oids_ptr: u64, count: u32) -> bool {
+    if buf_end < buf_ptr || count == 0u32 || count > WIN_MAX_EKU_COUNT {
+        return false
+    };
+    if oids_ptr < buf_ptr || oids_ptr > buf_end {
+        return false
+    };
+    let table_bytes: u64 = count.to_u64() * 8u64;
+    table_bytes <= buf_end - oids_ptr
+}
+
+/// Validates that an OID string pointer `oid_ptr` lies inside `[buf_ptr, buf_end)` and returns the
+/// maximum safe `strnlen` scan bound (clamped to `min(buf_end - oid_ptr, WIN_OID_MAX_LEN)`).
+priv fn win_eku_oid_max_scan(buf_ptr: u64, buf_end: u64, oid_ptr: u64) -> Option<u64> {
+    if buf_end <= buf_ptr || oid_ptr < buf_ptr || oid_ptr >= buf_end {
+        return Option.None
+    };
+    let rem: u64 = buf_end - oid_ptr;
+    let bound: u64 = if rem < WIN_OID_MAX_LEN { rem } else { WIN_OID_MAX_LEN };
+    Option.Some(bound)
+}
+
+/// Whether `oid` matches `szOID_PKIX_KP_SERVER_AUTH` (`"1.3.6.1.5.5.7.3.1"`) or
+/// `szOID_ANY_ENHANCED_KEY_USAGE` (`"2.5.29.37.0"`).
+priv fn win_tls_oid_allowed(oid: [u8]) -> bool {
+    std.bytes.eq(oid, WIN_OID_SERVER_AUTH) || std.bytes.eq(oid, WIN_OID_ANY_EKU)
+}
+
+/// Returns `true` (fail-closed) when `der` is not a valid, minimal-length, non-empty DER
+/// `SEQUENCE OF OBJECT IDENTIFIER` (including ITU-T X.690 §8.19.2 OID content-octet validation),
+/// or when any element is `id-kp-serverAuth` or `anyExtendedKeyUsage`.
+priv fn win_der_eku_blocks_server_auth(der: [u8]) -> bool {
+    if der.len < 2u64 || der[0u64] != 0x30u8 {
+        return true
+    };
+    let b1: u8 = der[1u64];
+    let (seq_len, off): (u64, u64) = if (b1 & 0x80u8) == 0u8 {
+        (b1.to_u64(), 2u64)
+    } else if b1 == 0x81u8 && der.len >= 3u64 && der[2u64] >= 0x80u8 {
+        (der[2u64].to_u64(), 3u64)
+    } else if b1 == 0x82u8 && der.len >= 4u64 && der[2u64] != 0u8 {
+        ((der[2u64].to_u64() << 8u64) | der[3u64].to_u64(), 4u64)
+    } else {
+        return true
+    };
+    if seq_len == 0u64 || seq_len > der.len - off || off + seq_len != der.len {
+        return true
+    };
+    let pos: u64 = off;
+    let end: u64 = off + seq_len;
+    while pos < end {
+        if end - pos < 2u64 || der[pos] != 0x06u8 {
+            return true
+        };
+        let lb: u8 = der[pos + 1u64];
+        if (lb & 0x80u8) != 0u8 || lb == 0u8 {
+            return true
+        };
+        let item_len: u64 = 2u64 + lb.to_u64();
+        if item_len > end - pos {
+            return true
+        };
+        // Inline ITU-T X.690 §8.19.2 check (mirrors `pkg/tls/der.blood` `der_oid`; `std` cannot
+        // depend on `pkg`): reject leading 0x80 padding and unterminated final subidentifiers.
+        let body: [u8] = der[pos + 2u64..pos + item_len];
+        for i in 0u64..body.len {
+            let b: u8 = body[i];
+            if (i == 0u64 || (body[i - 1u64] & 0x80u8) == 0u8) && b == 0x80u8 {
+                return true
+            };
+            if i + 1u64 == body.len && (b & 0x80u8) != 0u8 {
+                return true
+            }
+        };
+        if item_len == 10u64 && std.bytes.eq(der[pos..pos + 10u64], WIN_DER_OID_SERVER_AUTH) {
+            return true
+        };
+        if item_len == 6u64 && std.bytes.eq(der[pos..pos + 6u64], WIN_DER_OID_ANY_EKU) {
+            return true
+        };
+        pos = pos + item_len;
+    };
+    false
+}
+
+/// Maps a `CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID (122)` or
+/// `CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID (127)` query result into a `WinPropState`.
+priv fn win_eku_state(q: WinEkuQuery) -> WinPropState {
+    match q {
+        WinEkuQuery.Absent | WinEkuQuery.NonTlsOnly => WinPropState.Absent,
+        WinEkuQuery.BlocksTls => WinPropState.Present,
+        WinEkuQuery.Error => WinPropState.Error,
+    }
+}
+
+/// Combines `CERT_NOT_BEFORE_FILETIME_PROP_ID (126)` with the single-probe result of
+/// `CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID (127)`. A cutoff date applies to TLS unless prop 127 is
+/// explicitly present with valid strict DER listing only non-TLS usages.
+priv fn win_not_before_state(raw_not_before: WinPropState, not_before_eku: WinEkuQuery) -> WinPropState {
+    match raw_not_before {
+        WinPropState.Absent => WinPropState.Absent,
+        WinPropState.Error => WinPropState.Error,
+        WinPropState.Present => match not_before_eku {
+            WinEkuQuery.NonTlsOnly => WinPropState.Absent,
+            WinEkuQuery.Absent | WinEkuQuery.BlocksTls => WinPropState.Present,
+            WinEkuQuery.Error => WinPropState.Error,
+        },
+    }
+}
+
+/// Classifies the result of `CertGetCertificateContextProperty(ctx, prop_id, NULL, &cb)`.
+priv fn win_classify_prop_query(ok: i32, last_err: u32) -> WinPropState {
+    if ok != 0i32 {
+        WinPropState.Present
+    } else if last_err == WIN_CRYPT_E_NOT_FOUND {
+        WinPropState.Absent
+    } else {
+        WinPropState.Error
+    }
+}
+
+/// Single live classifier for an explicit EKU OID list returned by `CertGetEnhancedKeyUsage`.
+/// An empty list (`cUsageIdentifier == 0`) means the root is explicitly disabled for all usages.
+priv fn win_classify_eku_oids(oids: [str]) -> WinEkuProp {
+    if oids.len == 0u64 {
+        return WinEkuProp.DisabledAll
+    };
+    for oid in oids {
+        if win_tls_oid_allowed(oid) {
+            return WinEkuProp.Restricted { server_auth: true }
+        }
+    };
+    WinEkuProp.Restricted { server_auth: false }
+}
+
+/// Whether a decoded `WinCertHeader` carries a valid, bounded X.509 ASN.1 DER payload.
+priv fn win_cert_header_valid(hdr: WinCertHeader) -> bool {
+    (hdr.encoding_type & WIN_X509_ASN_ENCODING) != 0u32
+        && hdr.pb_cert_encoded != 0u64
+        && hdr.cb_cert_encoded > 0u32
+        && hdr.cb_cert_encoded <= WIN_MAX_CERT_DER_BYTES
+}
+
+/// Whether a classified `WinEkuProp` permits TLS server authentication.
+priv fn win_eku_allows_server_auth(eku: WinEkuProp) -> bool {
+    match eku {
+        WinEkuProp.Unrestricted => true,
+        WinEkuProp.Restricted { server_auth } => server_auth,
+        WinEkuProp.DisabledAll | WinEkuProp.Error => false,
+    }
+}
+
+/// Applies the fail-closed Windows `"ROOT"` trust policy to one certificate's property states,
+/// header, and EKU classification. Any distrust or restriction property that is set, or whose
+/// query failed, drops the root: the exported DER cannot carry the restriction.
+priv fn win_classify_root(
+    disallowed: WinPropState,
+    archived: WinPropState,
+    disallowed_eku: WinPropState,
+    not_before: WinPropState,
+    name_constraints: WinPropState,
+    not_before_eku: WinPropState,
+    disallowed_ca: WinPropState,
+    hdr: WinCertHeader,
+    eku: WinEkuProp,
+) -> WinRootTrustState {
+    if !(disallowed is WinPropState.Absent) {
+        return WinRootTrustState.Disallowed
+    };
+    if !(archived is WinPropState.Absent) {
+        return WinRootTrustState.Archived
+    };
+    if !(disallowed_eku is WinPropState.Absent) {
+        return WinRootTrustState.DisallowedEnhKeyUsage
+    };
+    if !(not_before is WinPropState.Absent) {
+        return WinRootTrustState.NotBeforeRestricted
+    };
+    if !(name_constraints is WinPropState.Absent) {
+        return WinRootTrustState.NameConstrained
+    };
+    if !(not_before_eku is WinPropState.Absent) {
+        return WinRootTrustState.NotBeforeEkuRestricted
+    };
+    if !(disallowed_ca is WinPropState.Absent) {
+        return WinRootTrustState.DisallowedCa
+    };
+    if !win_cert_header_valid(hdr) {
+        return WinRootTrustState.NotX509
+    };
+    if win_eku_allows_server_auth(eku) {
+        WinRootTrustState.Trusted
+    } else {
+        WinRootTrustState.EkuRejected
+    }
+}
+
+/// Whether `GetLastError()` after `CertEnumCertificatesInStore` returns `NULL` indicates normal
+/// end-of-enumeration rather than a real store failure. CryptoAPI documents only
+/// `CRYPT_E_NOT_FOUND` (`0x80092004`) and `ERROR_NO_MORE_FILES` (`18`, external stores) as
+/// normal exhaustion; `0` and all other codes fail closed so an unexpected `NULL` that leaves
+/// `SetLastError(0)` untouched cannot silently truncate `"ROOT"` or `"Disallowed"`.
+priv fn win_is_enum_end_error(err: u32) -> bool {
+    err == WIN_CRYPT_E_NOT_FOUND || err == WIN_ERROR_NO_MORE_FILES
+}
+
+/// Whether `GetLastError()` after `CertOpenStore(CERT_STORE_PROV_SYSTEM_W, ...)` with
+/// `CERT_STORE_OPEN_EXISTING_FLAG` returns `NULL` indicates that the optional `"Disallowed"`
+/// store does not exist yet rather than a real open failure (such as `ERROR_ACCESS_DENIED`).
+///
+/// `CertOpenStore` returns `ERROR_FILE_NOT_FOUND` (2) both when the requested store provider is
+/// missing and (propagated from `RegOpenKeyExW`, alongside `ERROR_PATH_NOT_FOUND` = 3) when a
+/// registry store key does not exist; it does not return `CRYPT_E_NOT_FOUND` for missing keys.
+/// Callers must pass `provider_verified = true` only after `"ROOT"` has already been opened
+/// successfully in the same call via the exact same `CERT_STORE_PROV_SYSTEM_W` helper; when
+/// `false`, this returns `false` so a missing provider fails closed.
+priv fn win_is_missing_store_error(err: u32, provider_verified: bool) -> bool {
+    provider_verified && (err == WIN_ERROR_FILE_NOT_FOUND || err == WIN_ERROR_PATH_NOT_FOUND)
+}
+
+/// Builds `CertOpenStore` flags for opening the current user's logical `"ROOT"` system store
+/// read-only (merging user, machine, enterprise, and AuthRoot roots without requiring write
+/// access).
+priv fn win_root_open_flags() -> u32 {
+    WIN_CERT_SYSTEM_STORE_CURRENT_USER | WIN_CERT_STORE_READONLY_FLAG
+}
+
+/// Builds `CertOpenStore` flags for opening an existing `"Disallowed"` system store read-only at
+/// `location` without creating a missing registry key.
+priv fn win_disallowed_open_flags(location: u32) -> u32 {
+    location | WIN_CERT_STORE_READONLY_FLAG | WIN_CERT_STORE_OPEN_EXISTING_FLAG
+}
+
+/// Classifies a decoded `WinCertHeader` enumerated from `"Disallowed"`. Unlike `"ROOT"` (where
+/// skipping an invalid or oversized certificate in `win_classify_root` is fail-closed because
+/// the certificate is excluded from trust), silently skipping a malformed or oversized X.509
+/// entry in `"Disallowed"` would be fail-open, so every X.509-flagged entry with a null pointer,
+/// zero length, or `cbCertEncoded > WIN_MAX_CERT_DER_BYTES` returns `InvalidX509`.
+priv fn win_classify_disallowed_header(hdr: WinCertHeader) -> WinDisallowedHeaderState {
+    if win_cert_header_valid(hdr) {
+        WinDisallowedHeaderState.Valid
+    } else if (hdr.encoding_type & WIN_X509_ASN_ENCODING) != 0u32 {
+        WinDisallowedHeaderState.InvalidX509
+    } else {
+        WinDisallowedHeaderState.SkipNonX509
+    }
+}
+
+/// Lexicographic byte-order comparison for canonicalizing DER trust anchors.
+priv fn win_cmp_der_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len };
+    for i in 0u64..min_len {
+        if a[i] < b[i] { return Ordering.Less };
+        if a[i] > b[i] { return Ordering.Greater };
+    };
+    if a.len < b.len {
+        Ordering.Less
+    } else if a.len > b.len {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Sorts DER-encoded root certificates into canonical lexicographic byte order so
+/// `TrustStore.fingerprint` is deterministic across runs regardless of CryptoAPI store order.
+priv fn win_canonicalize_der_roots(mut roots: Vec<Vec<u8>>) {
+    roots.sort_by(|a: Vec<u8>, b: Vec<u8>| -> Ordering {
+        win_cmp_der_bytes(a.view_of(), b.view_of())
+    })
+}
+
+/// Returns `true` when `needle` matches an element of `sorted` (sorted ascending by
+/// `win_cmp_der_bytes`).
+priv fn win_der_in_sorted(needle: [u8], sorted: Vec<Vec<u8>>) -> bool {
+    loop (lo: u64 = 0u64, hi: u64 = sorted.len()) {
+        if lo == hi {
+            break false
+        } else {
+            let mid: u64 = lo + ((hi - lo) >> 1u64);
+            match win_cmp_der_bytes(sorted[mid].view_of(), needle) {
+                Ordering.Less => continue(mid + 1u64, hi),
+                Ordering.Greater => continue(lo, mid),
+                Ordering.Equal => break true,
+            }
+        }
+    }
+}
+
+/// Removes every certificate in `roots` whose exact DER bytes appear in `disallowed`, preserving
+/// the order of all remaining entries without cloning certificates. `disallowed` may be unsorted
+/// and may contain duplicates.
+priv fn win_filter_disallowed_der(
+    move roots: Vec<Vec<u8>>,
+    move disallowed: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let kept: Vec<Vec<u8>> = move roots;
+    let denied: Vec<Vec<u8>> = move disallowed;
+    if kept.len() == 0u64 || denied.len() == 0u64 {
+        return kept
+    };
+    win_canonicalize_der_roots(mut denied);
+    let n: u64 = kept.len();
+    let write_idx: u64 = 0u64;
+    for i in 0u64..n {
+        let is_denied: bool = win_der_in_sorted(kept[i].view_of(), denied);
+        if !is_denied {
+            if write_idx < i {
+                kept.swap(write_idx, i);
+            };
+            write_idx = write_idx + 1u64;
+        }
+    };
+    if write_idx < n {
+        kept.truncate(write_idx);
+    };
+    kept
+}
+
+/// Widens an ASCII byte literal to a UTF-16 code unit.
+priv fn win_ascii_u16(b: u8) -> u16 { b.to_u16() }
+
+/// Packs `"ROOT"` as a NUL-terminated UTF-16 `WinRootStoreName`.
+priv fn win_root_store_name() -> WinRootStoreName {
+    WinRootStoreName {
+        units: [
+            win_ascii_u16('R'), win_ascii_u16('O'), win_ascii_u16('O'), win_ascii_u16('T'), 0u16,
+        ],
+    }
+}
+
+/// Packs `"Disallowed"` as a NUL-terminated UTF-16 `WinDisallowedStoreName`.
+priv fn win_disallowed_store_name() -> WinDisallowedStoreName {
+    WinDisallowedStoreName {
+        units: [
+            win_ascii_u16('D'),
+            win_ascii_u16('i'),
+            win_ascii_u16('s'),
+            win_ascii_u16('a'),
+            win_ascii_u16('l'),
+            win_ascii_u16('l'),
+            win_ascii_u16('o'),
+            win_ascii_u16('w'),
+            win_ascii_u16('e'),
+            win_ascii_u16('d'),
+            0u16,
+        ],
+    }
+}
+
+/// Resolves all six CryptoAPI entry points from loaded `crypt32.dll` handle `hmod`.
+priv fn win_resolve_crypt_api(hmod: u64) -> Option<WinCryptApi> {
+    if !(std.os.target() is .Windows) {
+        return Option.None
+    };
+    provide { std.rt.WinKernelSys } {
+        let open_store: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertOpenStore"));
+        let enum_certs: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertEnumCertificatesInStore"));
+        let free_cert_ctx: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertFreeCertificateContext"));
+        let close_store: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertCloseStore"));
+        let get_cert_prop: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertGetCertificateContextProperty"));
+        let get_eku: u64 = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(hmod, "CertGetEnhancedKeyUsage"));
+        if open_store == 0u64
+            || enum_certs == 0u64
+            || free_cert_ctx == 0u64
+            || close_store == 0u64
+            || get_cert_prop == 0u64
+            || get_eku == 0u64
+        {
+            Option.None
+        } else {
+            Option.Some {
+                value: WinCryptApi {
+                    open_store,
+                    enum_certs,
+                    free_cert_ctx,
+                    close_store,
+                    get_cert_prop,
+                    get_eku,
+                },
+            }
+        }
+    }
+}
+
+/// Queries whether `prop_id` is present on CryptoAPI certificate context `ctx`.
+priv fn win_query_cert_prop(api: WinCryptApi, ctx: u64, prop_id: u32) -> WinPropState {
+    if !(std.os.target() is .Windows) {
+        return WinPropState.Error
+    };
+    let cb: u32 = 0u32;
+    let (ok, err): (i32, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+        std.rt.WinKernelSys.set_last_error(0u32);
+        let r: i32 = WinCryptCalls.get_cert_prop(api.get_cert_prop, ctx, prop_id, 0u64, mut cb);
+        let e: u32 = if r == 0i32 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+        (r, e)
+    };
+    win_classify_prop_query(ok, err)
+}
+
+/// Reads an ASN.1 DER `CTL_USAGE` EKU property (`122` or `127`) with one size probe and one
+/// payload read, returning `Absent` when unset, `NonTlsOnly` when it restricts only non-TLS
+/// usages, `BlocksTls` when it covers TLS `serverAuth` (or is empty, malformed, oversized, or
+/// fails/changes on read), and `Error` on unexpected Win32 probe failure.
+priv fn win_query_eku_prop(api: WinCryptApi, ctx: u64, prop_id: u32, mut chunk: WinCopyChunk) -> WinEkuQuery {
+    if !(std.os.target() is .Windows) {
+        return WinEkuQuery.Error
+    };
+    let cb: u32 = 0u32;
+    let (ok1, err1): (i32, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+        std.rt.WinKernelSys.set_last_error(0u32);
+        let r: i32 = WinCryptCalls.get_cert_prop(api.get_cert_prop, ctx, prop_id, 0u64, mut cb);
+        let e: u32 = if r == 0i32 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+        (r, e)
+    };
+    if ok1 == 0i32 {
+        return if err1 == WIN_CRYPT_E_NOT_FOUND { WinEkuQuery.Absent } else { WinEkuQuery.Error }
+    };
+    if cb == 0u32 || cb.to_u64() > WIN_COPY_CHUNK_BYTES {
+        return WinEkuQuery.BlocksTls
+    };
+    let word_count: u64 = (cb.to_u64() + 7u64) / 8u64;
+    let words: Vec<u64> = Vec.with_capacity<u64>(word_count);
+    for _i in 0u64..word_count {
+        words.push(0u64)
+    };
+    // Keep `words` live across `get_cert_prop` and `memcpy_chunk` on all exit paths.
+    defer {
+        let _ = words.len();
+    };
+    let ptr: u64 = win_tls_u64_slice_ptr(words.view_of());
+    let cb2: u32 = cb;
+    let ok2: i32 = provide { WinCryptCalls } {
+        WinCryptCalls.get_cert_prop(api.get_cert_prop, ctx, prop_id, ptr, mut cb2)
+    };
+    if ok2 == 0i32 || cb2 != cb {
+        return WinEkuQuery.BlocksTls
+    };
+    let n: u64 = cb2.to_u64();
+    provide { WinCryptMem } {
+        let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(ptr), std.ffi.CSize.from_u64(n));
+    };
+    if win_der_eku_blocks_server_auth(chunk.bytes[0u64..n]) {
+        WinEkuQuery.BlocksTls
+    } else {
+        WinEkuQuery.NonTlsOnly
+    }
+}
+
+/// Queries `CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG` on `ctx`, validates all OS-returned pointers
+/// against our 8-byte-aligned buffer bounds `[buf_ptr, buf_end)`, extracts the OID list, and
+/// delegates classification to `win_classify_eku_oids`.
+priv fn win_query_cert_eku(api: WinCryptApi, ctx: u64, mut chunk: WinCopyChunk) -> WinEkuProp {
+    if !(std.os.target() is .Windows) {
+        return WinEkuProp.Error
+    };
+    let cb: u32 = 0u32;
+    let (ok1, err1): (i32, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+        std.rt.WinKernelSys.set_last_error(0u32);
+        let r: i32 = WinCryptCalls.get_eku(
+            api.get_eku,
+            ctx,
+            WIN_CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG,
+            0u64,
+            mut cb,
+        );
+        let e: u32 = if r == 0i32 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+        (r, e)
+    };
+    if ok1 == 0i32 {
+        return if err1 == WIN_CRYPT_E_NOT_FOUND { WinEkuProp.Unrestricted } else { WinEkuProp.Error }
+    };
+    if cb < WIN_EKU_HDR_SIZE.to_u32() || cb > WIN_MAX_EKU_BUF_BYTES {
+        return WinEkuProp.Error
+    };
+    let word_count: u64 = (cb.to_u64() + 7u64) / 8u64;
+    let words: Vec<u64> = Vec.with_capacity<u64>(word_count);
+    for _i in 0u64..word_count {
+        words.push(0u64)
+    };
+    // Keep `words` live across every raw read into `[buf_ptr, buf_end)` on all exit paths.
+    defer {
+        let _ = words.len();
+    };
+    let buf_ptr: u64 = win_tls_u64_slice_ptr(words.view_of());
+    let cb2: u32 = cb;
+    let ok2: i32 = provide { WinCryptCalls } {
+        WinCryptCalls.get_eku(
+            api.get_eku,
+            ctx,
+            WIN_CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG,
+            buf_ptr,
+            mut cb2,
+        )
+    };
+    if ok2 == 0i32 {
+        return WinEkuProp.Error
+    };
+    if cb2 < WIN_EKU_HDR_SIZE.to_u32() || cb2 > cb {
+        return WinEkuProp.Error
+    };
+    let buf_end: u64 = buf_ptr + cb2.to_u64();
+    provide { WinCryptMem } {
+        let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(buf_ptr), std.ffi.CSize.from_u64(WIN_EKU_HDR_SIZE));
+    };
+    let Option.Some(hdr) = win_parse_eku_header(chunk.bytes[0u64..WIN_EKU_HDR_SIZE]) else {
+        return WinEkuProp.Error
+    };
+    if hdr.count == 0u32 {
+        let empty: [str; 0] = [];
+        return win_classify_eku_oids(empty)
+    };
+    if !win_eku_ptr_table_in_bounds(buf_ptr, buf_end, hdr.oids_ptr, hdr.count) {
+        return WinEkuProp.Error
+    };
+    let oids: Vec<str> = Vec.with_capacity<str>(hdr.count.to_u64());
+    let malformed: bool = false;
+    provide { WinCryptMem } {
+        for i in 0u64..hdr.count.to_u64() {
+            let _ = WinCryptMem.memcpy_chunk(
+                mut chunk,
+                std.rt.win_opt_ptr(hdr.oids_ptr + i * 8u64),
+                std.ffi.CSize.from_u64(8u64),
+            );
+            let oid_ptr: u64 = win_le_u64(chunk.bytes[0u64..8u64], 0u64);
+            let Option.Some(max_scan) = win_eku_oid_max_scan(buf_ptr, buf_end, oid_ptr) else {
+                malformed = true;
+                break ()
+            };
+            let oid_len: u64 = WinCryptMem.strnlen_raw(std.rt.win_opt_ptr(oid_ptr), std.ffi.CSize.from_u64(max_scan)).to_u64();
+            // A string reaching `buf_end` without a NUL terminator inside the buffer is malformed.
+            if oid_len == buf_end - oid_ptr {
+                malformed = true;
+                break ()
+            };
+            if oid_len == 0u64 || oid_len >= WIN_OID_MAX_LEN {
+                continue
+            };
+            let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(oid_ptr), std.ffi.CSize.from_u64(oid_len));
+            let decoded: Option<str> = try {
+                Option.Some { value: std.text.from_utf8_slice(chunk.bytes[0u64..oid_len])? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+            };
+            if decoded is Option.Some(oid_str) {
+                oids.push(move oid_str)
+            }
+        }
+    };
+    if malformed {
+        return WinEkuProp.Error
+    };
+    win_classify_eku_oids(oids.view_of())
+}
+
+/// Copies `len` DER bytes from CryptoAPI-owned pointer `src` into an owned `std.Vec<u8>` via
+/// bounded 4 KiB `memcpy` chunks before the certificate context is advanced and freed.
+priv fn win_copy_der_bytes(src: u64, len: u64, mut chunk: WinCopyChunk) -> Vec<u8> {
+    if !(std.os.target() is .Windows) {
+        return Vec.new()
+    };
+    let out: Vec<u8> = Vec.with_capacity<u8>(len);
+    provide { WinCryptMem } {
+        let off: u64 = 0u64;
+        while off < len {
+            let rem: u64 = len - off;
+            let take: u64 = if rem < WIN_COPY_CHUNK_BYTES { rem } else { WIN_COPY_CHUNK_BYTES };
+            let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(src + off), std.ffi.CSize.from_u64(take));
+            out.push_bytes(chunk.bytes[0u64..take]);
+            off = off + take;
+        }
+    };
+    out
+}
+
+/// Enumerates and filters all certificates in open Windows store handle `store`.
+/// Routes every trust decision through `win_classify_root` (pre-gating before the EKU query so
+/// disallowed or invalid roots skip allocating an EKU buffer); preserves CryptoAPI ownership
+/// (`CertEnumCertificatesInStore` frees `prev` automatically; `CertFreeCertificateContext` is
+/// called only on early exit before enumeration reaches `NULL`).
+priv fn win_enum_root_store(api: WinCryptApi, store: u64) -> Vec<Vec<u8>> fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "win32:ROOT")
+    };
+    let out: Vec<Vec<u8>> = Vec.new();
+    let chunk: WinCopyChunk = WinCopyChunk { bytes: [0u8; 4096] };
+    let prev: u64 = 0u64;
+    let seen: u64 = 0u64;
+    loop {
+        let (cur, enum_err): (u64, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+            std.rt.WinKernelSys.set_last_error(0u32);
+            let next: u64 = WinCryptCalls.enum_certs(api.enum_certs, store, prev);
+            let err: u32 = if next == 0u64 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+            (next, err)
+        };
+        if cur == 0u64 {
+            if !win_is_enum_end_error(enum_err) {
+                fail std.sys.io_of(std.sys.win32_error_to_errno(enum_err), "win32:ROOT")
+            };
+            break ()
+        };
+        seen = seen + 1u64;
+        if seen > WIN_MAX_ROOT_CERTS {
+            provide { WinCryptCalls } {
+                let _ = WinCryptCalls.free_cert_ctx(api.free_cert_ctx, cur);
+            };
+            fail std.sys.io(std.sys.IoKind.Invalid, "win32:ROOT")
+        };
+        prev = cur;
+
+        let disallowed: WinPropState = win_query_cert_prop(api, cur, WIN_CERT_DISALLOWED_FILETIME_PROP_ID);
+        let archived: WinPropState = win_query_cert_prop(api, cur, WIN_CERT_ARCHIVED_PROP_ID);
+        let disallowed_eku: WinPropState = win_eku_state(win_query_eku_prop(api, cur, WIN_CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, mut chunk));
+        let not_before_raw: WinPropState = win_query_cert_prop(api, cur, WIN_CERT_NOT_BEFORE_FILETIME_PROP_ID);
+        let name_constraints: WinPropState = win_query_cert_prop(api, cur, WIN_CERT_ROOT_PROGRAM_NAME_CONSTRAINTS_PROP_ID);
+        let not_before_eku_q: WinEkuQuery = win_query_eku_prop(api, cur, WIN_CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, mut chunk);
+        let not_before: WinPropState = win_not_before_state(not_before_raw, not_before_eku_q);
+        let not_before_eku: WinPropState = win_eku_state(not_before_eku_q);
+        let disallowed_ca: WinPropState = win_query_cert_prop(api, cur, WIN_CERT_DISALLOWED_CA_FILETIME_PROP_ID);
+
+        provide { WinCryptMem } {
+            let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(cur), std.ffi.CSize.from_u64(WIN_CERT_CTX_SIZE));
+        };
+        let Option.Some(hdr) = win_parse_cert_header(chunk.bytes[0u64..WIN_CERT_CTX_SIZE]) else {
+            continue
+        };
+
+        if !(win_classify_root(disallowed, archived, disallowed_eku, not_before, name_constraints, not_before_eku, disallowed_ca, hdr, WinEkuProp.Unrestricted) is WinRootTrustState.Trusted) {
+            continue
+        };
+        let eku: WinEkuProp = win_query_cert_eku(api, cur, mut chunk);
+        if !(win_classify_root(disallowed, archived, disallowed_eku, not_before, name_constraints, not_before_eku, disallowed_ca, hdr, eku) is WinRootTrustState.Trusted) {
+            continue
+        };
+
+        let der: Vec<u8> = win_copy_der_bytes(hdr.pb_cert_encoded, hdr.cb_cert_encoded.to_u64(), mut chunk);
+        out.push(move der);
+    };
+    win_canonicalize_der_roots(mut out);
+    out
+}
+
+/// Opens a Windows `CERT_STORE_PROV_SYSTEM_W` system store whose NUL-terminated UTF-16 name is
+/// `name_w` using `flags`, returning `(handle, 0)` on success or `(0, GetLastError())` on failure.
+/// Shared by `"ROOT"` and `"Disallowed"` so both call the exact same `CertOpenStore` entry point
+/// and provider constant.
+priv fn win_open_system_store(api: WinCryptApi, flags: u32, name_w: [u16]) -> (u64, u32) {
+    if !(std.os.target() is .Windows) {
+        return (0u64, 0u32)
+    };
+    let name_ptr: u64 = win_tls_u16_slice_ptr(name_w);
+    let res: (u64, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+        std.rt.WinKernelSys.set_last_error(0u32);
+        let s: u64 = WinCryptCalls.open_store(
+            api.open_store,
+            WIN_CERT_STORE_PROV_SYSTEM_W,
+            0u32,
+            0u64,
+            flags,
+            name_ptr,
+        );
+        let e: u32 = if s == 0u64 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+        (s, e)
+    };
+    let _keep: u64 = name_w.len;
+    res
+}
+
+/// Opens the Windows `"Disallowed"` system store at `location` read-only without creating a
+/// missing registry key, appending every X.509 certificate's raw DER bytes to `out` (capped at
+/// `WIN_MAX_ROOT_CERTS = 4096` certificates per store). Does not skip certificates on property,
+/// timestamp, or EKU checks: any certificate placed in `"Disallowed"` is treated as untrusted.
+/// Treats `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` as an empty store only when
+/// `provider_verified` is `true` (after `"ROOT"` succeeded via `CERT_STORE_PROV_SYSTEM_W`);
+/// fails closed on any other open/enumeration error or malformed/oversized X.509 context.
+priv fn win_load_disallowed_store(
+    api: WinCryptApi,
+    location: u32,
+    provider_verified: bool,
+    mut out: Vec<Vec<u8>>,
+) fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "win32:Disallowed")
+    };
+    let store_name: WinDisallowedStoreName = win_disallowed_store_name();
+    let flags: u32 = win_disallowed_open_flags(location);
+    let (store, open_err): (u64, u32) = win_open_system_store(api, flags, store_name.units[0u64..11u64]);
+    let _keep_name: u16 = store_name.units[10];
+    if store == 0u64 {
+        if win_is_missing_store_error(open_err, provider_verified) {
+            return
+        };
+        fail std.sys.io_of(std.sys.win32_error_to_errno(open_err), "win32:Disallowed")
+    };
+    defer {
+        provide { WinCryptCalls } {
+            let _ = WinCryptCalls.close_store(api.close_store, store, 0u32);
+        }
+    };
+
+    let chunk: WinCopyChunk = WinCopyChunk { bytes: [0u8; 4096] };
+    let prev: u64 = 0u64;
+    let seen: u64 = 0u64;
+    loop {
+        let (cur, enum_err): (u64, u32) = provide { std.rt.WinKernelSys, WinCryptCalls } {
+            std.rt.WinKernelSys.set_last_error(0u32);
+            let next: u64 = WinCryptCalls.enum_certs(api.enum_certs, store, prev);
+            let err: u32 = if next == 0u64 { std.rt.WinKernelSys.get_last_error() } else { 0u32 };
+            (next, err)
+        };
+        if cur == 0u64 {
+            if !win_is_enum_end_error(enum_err) {
+                fail std.sys.io_of(std.sys.win32_error_to_errno(enum_err), "win32:Disallowed")
+            };
+            break ()
+        };
+        seen = seen + 1u64;
+        if seen > WIN_MAX_ROOT_CERTS {
+            provide { WinCryptCalls } {
+                let _ = WinCryptCalls.free_cert_ctx(api.free_cert_ctx, cur);
+            };
+            fail std.sys.io(std.sys.IoKind.Invalid, "win32:Disallowed")
+        };
+        prev = cur;
+
+        provide { WinCryptMem } {
+            let _ = WinCryptMem.memcpy_chunk(mut chunk, std.rt.win_opt_ptr(cur), std.ffi.CSize.from_u64(WIN_CERT_CTX_SIZE));
+        };
+        let Option.Some(hdr) = win_parse_cert_header(chunk.bytes[0u64..WIN_CERT_CTX_SIZE]) else {
+            provide { WinCryptCalls } {
+                let _ = WinCryptCalls.free_cert_ctx(api.free_cert_ctx, cur);
+            };
+            fail std.sys.io(std.sys.IoKind.Invalid, "win32:Disallowed")
+        };
+        match win_classify_disallowed_header(hdr) {
+            WinDisallowedHeaderState.Valid => (),
+            WinDisallowedHeaderState.SkipNonX509 => continue,
+            WinDisallowedHeaderState.InvalidX509 => {
+                provide { WinCryptCalls } {
+                    let _ = WinCryptCalls.free_cert_ctx(api.free_cert_ctx, cur);
+                };
+                fail std.sys.io(std.sys.IoKind.Invalid, "win32:Disallowed")
+            },
+        };
+
+        let der: Vec<u8> = win_copy_der_bytes(hdr.pb_cert_encoded, hdr.cb_cert_encoded.to_u64(), mut chunk);
+        out.push(move der);
+    }
+}
+
+/// Loads filtered, canonically ordered DER-encoded X.509 trust roots from the Windows `"ROOT"`
+/// CryptoAPI certificate store (capped at `WIN_MAX_ROOT_CERTS = 4096` certificates), excluding any
+/// certificate whose DER bytes appear in the `"Disallowed"` system store (`CURRENT_USER` or
+/// `LOCAL_MACHINE`), as `RootSource.Der { ca_only: true }`. Every `"Disallowed"` certificate is
+/// also returned, canonically ordered, in `denied`, so a distrusted intermediate or leaf is refused
+/// on any path and not only as a root. Requires `std.sys.Fs` capability; fails `std.sys.IoError` on non-Windows
+/// targets or if `crypt32.dll`, `"ROOT"`, or an existing `"Disallowed"` store cannot be opened or
+/// enumerated.
+pub fn std.sys.win_system_trust_roots() -> std.sys.RootSource needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "win32:ROOT")
+    };
+    let hmod: u64 = match std.rt.win_load_system_dll("crypt32.dll") {
+        Result.Ok(h) => h,
+        Result.Err(load_err) => {
+            fail std.sys.io_of(std.sys.win32_error_to_errno(load_err), "crypt32.dll")
+        },
+    };
+    defer {
+        provide { std.rt.WinKernelSys } {
+            let _ = std.rt.WinKernelSys.free_library(hmod);
+        }
+    };
+
+    let Option.Some(api) = win_resolve_crypt_api(hmod) else {
+        let sym_err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() };
+        fail std.sys.io_of(std.sys.win32_error_to_errno(sym_err), "crypt32.dll")
+    };
+
+    // Open "ROOT" first via the exact same `CERT_STORE_PROV_SYSTEM_W` helper used for
+    // "Disallowed" (failing closed on every error, including `ERROR_FILE_NOT_FOUND`). Keeping
+    // `store` open across the "Disallowed" reads proves `CERT_STORE_PROV_SYSTEM_W` is available,
+    // so a subsequent `ERROR_FILE_NOT_FOUND` unambiguously means the optional store key is absent.
+    let store_name: WinRootStoreName = win_root_store_name();
+    let (store, open_err): (u64, u32) = win_open_system_store(
+        api,
+        win_root_open_flags(),
+        store_name.units[0u64..5u64],
+    );
+    let _keep_root: u16 = store_name.units[4];
+    if store == 0u64 {
+        fail std.sys.io_of(std.sys.win32_error_to_errno(open_err), "win32:ROOT")
+    };
+    defer {
+        provide { WinCryptCalls } {
+            let _ = WinCryptCalls.close_store(api.close_store, store, 0u32);
+        }
+    };
+
+    let roots: Vec<Vec<u8>> = win_enum_root_store(api, store)?;
+    let disallowed: Vec<Vec<u8>> = Vec.new();
+    win_load_disallowed_store(api, WIN_CERT_SYSTEM_STORE_CURRENT_USER, true, mut disallowed)?;
+    win_load_disallowed_store(api, WIN_CERT_SYSTEM_STORE_LOCAL_MACHINE, true, mut disallowed)?;
+    let denied: Vec<Vec<u8>> = disallowed.clone();
+    win_canonicalize_der_roots(mut denied);
+    let certs: Vec<Vec<u8>> = win_filter_disallowed_der(move roots, move disallowed);
+    std.sys.RootSource.Der { certs, ca_only: true, denied }
+}

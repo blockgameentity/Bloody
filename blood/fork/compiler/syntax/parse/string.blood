@@ -1,0 +1,160 @@
+namespace blood;
+
+/// Lexing works on substrings. Shift both successes and failures once at
+/// that boundary; expression parsing, including recursive holes, uses absolute spans.
+priv fn string_shift_error(err: Rejected, base: u32) -> Rejected {
+    let diags: Vec<Diag> = Vec.new()
+    for d in err.diags {
+        let site = match d.site { Site.Text { lo, hi } => Site.Text { lo: std.u32.saturating_add(base, lo), hi: std.u32.saturating_add(base, hi) }, other => other }
+        diags.push(Diag { code: d.code, site, args: d.args.clone() })
+    }
+    Rejected { diags }
+}
+
+/// The hole parses in the enclosing cursor's quote and pattern context, so a template's `"${$x}"`
+/// splices `x` exactly as `$x` does outside the string.
+priv fn string_braced_expr(src: str, base: u32, mut tree: Surface, depth: u32, quote_depth: u32, pattern: bool) -> SurfaceExprId fails { Rejected } {
+    let ts = try { parse_lex_hole(src)? } catch { err => fail string_shift_error(err, base) }
+    for item in mut ts {
+        let span = item.span
+        item.span = TextSpan { lo: std.u32.saturating_add(base, span.lo), hi: std.u32.saturating_add(base, span.hi) }
+    }
+    let c = ParseCursor { tokens: ts, pos: 0, depth, quote_depth, pattern }
+    if peek_kind(c) is Tok.End { fail parse_gap(if base >= 2u32 { base - 2u32 } else { 0u32 }, "empty interpolation hole") }
+    let expr = parse_expr(mut c, mut tree)?
+    if !(peek_kind(c) is Tok.End) { fail parse_gap(peek_lo(c), "expected one expression in interpolation hole") }
+    expr
+}
+
+priv fn string_token_frame(t: LexToken) -> StringFrame fails { Rejected } {
+    if !(t.kind is Tok.Quoted) || !is_string_literal(t.text) || t.span.hi < t.span.lo || t.text.len != (t.span.hi - t.span.lo).to_u64() {
+        fail parse_gap(t.span.lo, "expected a quoted string token")
+    }
+    let frame = try { string_frame(t.text, 0)? } catch { err => fail string_shift_error(err, t.span.lo) }
+    if frame.end != t.text.len { fail parse_gap(t.span.lo + frame.end.to_u32(), "extra input after string literal") }
+    frame
+}
+
+/// Parse the components once for both plain-literal consumers and expressions.
+/// Format parts alternate Text/Hole and include the initial and final text even
+/// when empty, matching Blood's initial buffer and the text following each Show.
+/// hand: interpolated `$name` identifiers outlive the token view and are cloned into `Path` (b1683).
+pub fn string_parts(token: LexToken, mut tree: Surface) -> Vec<SurfaceStringPart> fails { Rejected } {
+    string_parts_at(token, mut tree, 0, 0, false)?
+}
+
+/// Whether `kind` is accepted as a bare `$name` interpolation hole (`self` maps to `"self"`,
+/// while `_` and other reserved keywords are refused).
+@inline
+priv fn string_name_kind_ok(kind: Tok) -> bool {
+    match kind {
+        .Word | .Context { .. } | .ExprHead { .. } | .TypeHead { .. }
+        | .Keyword { k: .View | .SelfValue } => true,
+        .Keyword { .. } | .Punct { .. } | .Number | .Quoted | .Bytes | .CStr
+        | .Char | .Doc | .Pin | .End => false,
+    }
+}
+
+/// A bare `$name` is an identifier like any other, so it is classified and held to the rules
+/// `parse_ident` applies, without building a cursor: words such as `$scope`, `$in`, `$view`,
+/// `$self` and `$_x` name their binding (a `$self` hole is the `self` path, exactly like
+/// `${self}`), while a bare `$_`, a reserved keyword and a name past [[blood.codec.IDENT_MAX]]
+/// bytes refuse there instead of reaching the checker as a `Path` no source could write. The
+/// token's own bytes are classified before anything is copied, so an admitted name is the one
+/// clone and a refusal costs none. Every
+/// refusal names the hole that works: `${expr}` for an expression, `${r#if}` for an escaped
+/// binding, never the bare `r#if`, because a bare name stops at `#` and that spelling is `$r`
+/// and the text `#if`. Only `true` and `false` are keywords an interpolation may also read as
+/// an expression, so only they name `${<kw>}`; every other keyword names a keyword, never a
+/// variable, and nothing suggests an invalid `${let}`. Each refusal also points to `$$` (or an
+/// untagged raw string `r"..."`) for a literal `$`.
+@overflow(wrap)
+priv fn string_name_at(token: LexToken, lo: u64, hi: u64) -> str fails { Rejected } {
+    let bytes: [u8] = token.text
+    let len = hi - (lo + 1u64)
+    let at = token.span.lo + (lo + 1u64).to_u32()
+    if len <= blood.codec.IDENT_MAX {
+        let kind = token_word_kind(bytes, lo + 1, len)
+        if kind is .Keyword { k: .SelfValue } { return "self" }
+        if string_name_kind_ok(kind) { return token.text[lo + 1..hi].clone() }
+        let lit = r#"for a literal `$`, write `$$` (or an untagged raw string `r"..."`)"#
+        match kind {
+            Tok.Keyword { k: Keyword.Wild } => fail parse_gap(at, "bare `$$_` is a wildcard, not a binding: write `$${expr}` for an expression or `$$_x` for a name; ${lit}"),
+            Tok.Keyword { k: Keyword.True | Keyword.False } => {
+                let name = token.text[lo + 1u64..hi]
+                fail parse_gap(at, "`$$${name}` is a keyword: write `$${r#${name}}` to interpolate an escaped binding, or `$${${name}}` for a keyword expression; ${lit}")
+            }
+            Tok.Keyword { .. } => {
+                let name = token.text[lo + 1u64..hi]
+                fail parse_gap(at, "bare `$$${name}` is a keyword, not a variable name: write `$${r#${name}}` to interpolate an escaped binding; ${lit}")
+            }
+            _ => (),
+        }
+    }
+    fail parse_gap(at, "expected an unescaped identifier (1 to 128 bytes)")
+}
+
+priv fn string_parts_at(token: LexToken, mut tree: Surface, depth: u32, quote_depth: u32, pattern: bool) -> Vec<SurfaceStringPart> fails { Rejected } {
+    let frame = string_token_frame(token)?
+    let parts: Vec<SurfaceStringPart> = Vec.new()
+    let text: str = ""
+    for p in frame.pieces {
+        match p {
+            StringPiece.Raw { lo, hi } => text.push(token.text[lo..hi]),
+            StringPiece.Scalar { value } => text.push(std.text.from_scalar(value)),
+            StringPiece.Name { lo, hi } => {
+                parts.push(SurfaceStringPart.Text { decoded: text }); text = ""
+                let span = TextSpan { lo: token.span.lo + lo.to_u32(), hi: token.span.lo + hi.to_u32() }
+                let name = string_name_at(token, lo, hi)?
+                let expr = emit_expr(mut tree, span, move SurfaceExprKind.Path { name })
+                parts.push(SurfaceStringPart.Hole { expr })
+            },
+            StringPiece.Expr { lo, hi } => {
+                parts.push(SurfaceStringPart.Text { decoded: text }); text = ""
+                let expr = string_braced_expr(token.text[lo..hi], token.span.lo + lo.to_u32(), mut tree, depth, quote_depth, pattern)?
+                parts.push(SurfaceStringPart.Hole { expr })
+            },
+        }
+    }
+    parts.push(SurfaceStringPart.Text { decoded: text })
+    parts
+}
+
+/// `b"..."` is the list of its bytes, each a `NNu8` literal over the token's span, so every later
+/// stage sees the `[65u8, 66u8]` it would have been written as.
+pub fn parse_bytes_expr(token: LexToken, mut tree: Surface) -> SurfaceExprId fails { Rejected } {
+    let frame = try { bytes_frame(token.text, 0)? } catch { err => fail string_shift_error(err, token.span.lo) }
+    if frame.end != token.text.len { fail parse_gap(std.u32.saturating_add(token.span.lo, frame.end.to_u32()), "extra input after byte string literal") }
+    let items: Vec<SurfaceExprId> = Vec.with_capacity<SurfaceExprId>(frame.values.len())
+    for v in frame.values { items.push(emit_expr(mut tree, token.span, move SurfaceExprKind.Lit { spelling: "${v}u8" })) }
+    emit_expr(mut tree, token.span, move SurfaceExprKind.List { items })
+}
+
+/// A string without holes stays a Lit with the exact source spelling, like other
+/// literals. A Format retains both spelling and decoded parts, with arena ids for holes.
+@overflow(wrap)
+pub fn parse_string_expr(move token: LexToken, mut tree: Surface, depth: u32, quote_depth: u32, pattern: bool) -> SurfaceExprId fails { Rejected } {
+    let span = token.span
+    let bytes: [u8] = token.text
+    let n = bytes.len
+    if token.kind is Tok.Quoted && span.hi >= span.lo && n == (span.hi - span.lo).to_u64()
+        && n >= 2u64 && bytes[0u64] == '"' && bytes[n - 1u64] == '"'
+        && !(n >= 3u64 && bytes[1u64] == '"' && bytes[2u64] == '"') {
+        let plain = try { string_ordinary_no_holes(token.text, bytes)? } catch { err => fail string_shift_error(err, span.lo) }
+        if plain {
+            return emit_expr(mut tree, span, move SurfaceExprKind.Lit { spelling: token.text })
+        }
+    }
+    let parts = string_parts_at(token, mut tree, depth, quote_depth, pattern)?
+    let kind = if parts.len() == 1 { SurfaceExprKind.Lit { spelling: token.text } }
+        else { SurfaceExprKind.Format { spelling: token.text, parts } }
+    emit_expr(mut tree, span, move kind)
+}
+
+/// A tagged string (`tag"..."` or `tag"""..."""`) always stays a `TaggedFormat`, even with zero
+/// interpolation holes, so the tag's `begin(0, static_bytes)` / `lit` / `finish` protocol runs.
+pub fn parse_tagged_string_expr(tag: SurfaceExprId, tag_lo: u32, move token: LexToken, mut tree: Surface, depth: u32, quote_depth: u32, pattern: bool) -> SurfaceExprId fails { Rejected } {
+    let span = token.span
+    let parts = string_parts_at(token, mut tree, depth, quote_depth, pattern)?
+    emit_expr(mut tree, TextSpan { lo: tag_lo, hi: span.hi }, move SurfaceExprKind.TaggedFormat { tag, spelling: token.text, parts })
+}

@@ -1,0 +1,571 @@
+/// LLVM-specific unit symbol builders, `RtInput` / `ConstUnitInput`, canonical keys,
+/// `EmitSyms` construction, and checked validator (`verify_unit_input`).
+/// The shared `UnitInput` schema and pure-BIR module builders live in `codegen/unit_input.blood`.
+namespace compiler;
+
+/// All emitted linker symbols for one function: readable `@blood$<label>$<32hex>` when labeled,
+/// keeping `unit_name` and helper symbols purely `SymbolHash`-derived so shard buckets stay fixed.
+pub fn symbol_fn_syms_labeled(sym: SymbolHash, fallibility: FnFallibility, label: Option<str>) -> UnitFnSyms fails { BodyGap } {
+    let hex = symbol_hex(sym, FN_HEX_DIGITS)
+    let blame_hex = if INTERNAL_HEX_DIGITS == FN_HEX_DIGITS { hex.clone() } else if INTERNAL_HEX_DIGITS < FN_HEX_DIGITS { hex[0..INTERNAL_HEX_DIGITS].clone() } else { symbol_hex(sym, INTERNAL_HEX_DIGITS) }
+    let fe: Option<UnitSym> = match fallibility {
+        FnFallibility.Fallible => Option<UnitSym>.Some(unit_sym_owned("@__blood_fail_exit_$hex")?)
+        FnFallibility.Infallible => Option<UnitSym>.None
+    }
+    UnitFnSyms {
+        fn_sym: unit_sym_owned(fn_symbol_labeled(sym, label))?, unit_name: "fn_$hex",
+        closure_thunk_sym: unit_sym_owned("@qfnthunk_$hex")?, closure_dispose_sym: unit_sym_owned("@__blood_fn_dispose_$hex")?,
+        cbenc_sym: unit_sym_owned("@__blood_cbenc_$hex")?, blame_sym: unit_sym_owned("@.fn_$blame_hex")?, fail_exit_sym: fe,
+    }
+}
+
+/// The `@.fn_<hex>` blame symbol for a unit's blame identity hash ([[symbol_blame_hash]]).
+pub fn symbol_blame_sym(sym: SymbolHash) -> UnitSym fails { BodyGap } {
+    unit_sym_owned(fn_name_sym(sym))?
+}
+
+/// All emitted linker symbols for one function derived purely from its `SymbolHash`.
+pub fn symbol_fn_syms(sym: SymbolHash, fallibility: FnFallibility) -> UnitFnSyms fails { BodyGap } {
+    symbol_fn_syms_labeled(sym, fallibility, Option<str>.None)?
+}
+
+priv fn const_sym_text(sym: SymbolHash) -> str { prefixed_hash32_hex("@qconst_val_", sym.a, sym.b, sym.c, sym.d, FN_HEX_DIGITS) }
+
+pub fn symbol_const_sym(sym: SymbolHash) -> UnitSym fails { BodyGap } { unit_sym_owned(const_sym_text(sym))? }
+
+/// Whether `ty` in a unit type table names a non-union, non-interior-mutable, non-`std.Box`
+/// struct definition in `structs` (shared by shard-plan backing assignment and unit verification).
+priv fn unit_struct_stageable(structs: Vec<UnitStructDef>, types: Vec<BirTypeNode>, ty: u32) -> bool {
+    if ty.to_u64() >= types.len() { return false }
+    let BirTypeNode.Struct { def: sdef } = types[ty.to_u64()] else { return false }
+    for si in 0..structs.len() {
+        let s = structs[si]
+        if s.def == sdef {
+            break !(s.repr is BirRepr.Union) && !s.interior_mut && !is_std_box_struct(s.fields, s.field_ranges, types)
+        }
+    } else { false }
+}
+
+/// Whether `input` is a non-zeroed baked struct whose layout admits direct `.rodata` staging.
+pub fn const_unit_is_baked_struct(input: ConstUnitInput) -> bool {
+    !input.zeroed && unit_struct_stageable(input.structs, input.types, input.ty)
+}
+
+@derive(bind.Pack)
+pub struct UnitEmitterId { priv binary_hash: DefHash, priv tool_flags: str }
+
+pub fn def_hash_is_zero(h: DefHash) -> bool { h.a == 0 && h.b == 0 && h.c == 0 && h.d == 0 }
+
+pub fn unit_emitter_id(binary_hash: DefHash, tool_flags: str) -> UnitEmitterId fails { BodyGap } {
+    if def_hash_is_zero(binary_hash) { fail BodyGap { reason: "unit emitter identity requires a non-zero executing-binary hash" } }
+    UnitEmitterId { binary_hash, tool_flags: tool_flags.clone() }
+}
+/// Isolate `LocateMode.Profile` shard/unit keys from clean `EmitPurpose.Release` keys.
+pub fn unit_emitter_id_profile(base: UnitEmitterId) -> UnitEmitterId {
+    let flags: str = if base.tool_flags.len() == 0 { "locate=profile" }
+        else if base.tool_flags.contains("locate=profile") { base.tool_flags.clone() }
+        else { "${base.tool_flags};locate=profile" }
+    UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
+}
+
+/// Isolate sanitized shard/unit keys from unsanitized builds and across sanitizers.
+/// Returns `base` unchanged for `Sanitizer.None`, replaces any prior `;`-delimited
+/// `sanitizer=...` segment when switching modes, and is idempotent.
+pub fn unit_emitter_id_sanitizer(base: UnitEmitterId, sanitizer: Sanitizer) -> UnitEmitterId {
+    if !sanitizer.is_enabled() { return base.clone() }
+    let kept: Vec<str> = []
+    if base.tool_flags.len() > 0 {
+        for part in base.tool_flags.split(";") {
+            if part.len() == 0 || part.starts_with("sanitizer=") { continue }
+            kept.push(part.clone())
+        }
+    }
+    kept.push("sanitizer=${sanitizer.tag()}")
+    let flags: str = std.text.join(kept, ";")
+    UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
+}
+
+pub fn unit_emitter_id_from_bytes(binary_bytes: [u8], tool_flags: str) -> UnitEmitterId fails { BodyGap } {
+    if binary_bytes.len() == 0 { fail BodyGap { reason: "unit emitter binary is empty" } }
+    let d: [u8; 32] = std.hash.blake3_derive_key("b2.emitter-bin.v1", binary_bytes)
+    unit_emitter_id(DefHash { a: u64_from_le(d, 0), b: u64_from_le(d, 8), c: u64_from_le(d, 16), d: u64_from_le(d, 24) }, tool_flags)?
+}
+
+pub fn unit_blob_key(domain: str, emitter: UnitEmitterId, text: str) -> DefHash { derive_key(domain, emitter, text) }
+
+/// `ignore_site`: `@__blood_rt_trap` reports every trap at `@.rt_site` and never reads its `site`
+/// word, for a native comptime library whose sites are folded VM integers, not record addresses.
+@derive(bind.Pack)
+pub struct RtInput { target: str, arena_capacity_bytes: u64, unchecked_bounds: bool, apple_objc: bool = false, mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, buf_flush_sym: Option<UnitSym> = Option<UnitSym>.None, ignore_site: bool = false, arena_release_sym: Option<UnitSym> = Option<UnitSym>.None }
+
+pub fn rt_input_target(rt: RtInput) -> LlvmTarget fails { BodyGap } {
+    target_from_triple(rt.target) ?? fail BodyGap { reason: "unknown target triple in RtInput: ${rt.target}" }
+}
+
+pub fn rt_input_key(rt: RtInput, emitter: UnitEmitterId) -> DefHash { derive_key("b2.rt-input.v9", emitter, rt) }
+
+@derive(bind.Pack)
+pub struct ConstPtr { at: u64, sym: str }
+@derive(bind.Pack)
+pub struct ConstSideRow { sym: str, hdr: bool, len: u64, bytes: Vec<u8>, ptrs: Vec<ConstPtr>, align: u64 = 8 }
+@derive(bind.Pack)
+pub struct ConstStr { sym: str, text: str }
+@derive(bind.Pack)
+pub struct ConstUnitInput {
+    target: str, sym: UnitSym, zeroed: bool, ty: u32, types: Vec<BirTypeNode>,
+    structs: Vec<UnitStructDef>, enums: Vec<UnitEnumDef>, align: u64,
+    bytes: Vec<u8>, ptrs: Vec<ConstPtr>, side: Vec<ConstSideRow>, strings: Vec<ConstStr>,
+}
+
+priv fn check_const_ptrs(ptrs: Vec<ConstPtr>, bytes_len: u64, pw: u64, kind: str) fails { BodyGap } {
+    let prev_end: u64 = 0u64
+    for p in ptrs {
+        if !unit_sym_ok(p.sym) { fail BodyGap { reason: "invalid $kind pointer symbol at offset ${p.at}: ${p.sym}" } }
+        if p.at < prev_end || pw > bytes_len || p.at > bytes_len - pw {
+            fail BodyGap { reason: "invalid $kind pointer offset ${p.at} for ${bytes_len}-byte blob" }
+        }
+        prev_end = p.at + pw
+    }
+}
+
+pub fn check_const_unit_input(move input: ConstUnitInput) -> ConstUnitInput fails { BodyGap } {
+    check_const_parts(input, input.types.len())?
+    input
+}
+
+/// Matches Blood's `@align(N)` ceiling of 2^29 (`compiler/resolve/items.blood`).
+priv const CONST_MAX_ALIGN: u64 = 1u64 << 29u64
+
+priv fn check_const_align(align: u64, kind: str) fails { BodyGap } {
+    if align == 0u64 || align > CONST_MAX_ALIGN || (align & (align - 1u64)) != 0u64 {
+        fail BodyGap { reason: "invalid $kind alignment: $align (expected a power of two from 1 to $CONST_MAX_ALIGN)" }
+    }
+}
+
+/// `check_const_unit_input` for a const whose type indexes a table of `n_tys` types.
+priv fn check_const_parts(input: ConstUnitInput, n_tys: u64) fails { BodyGap } {
+    if !unit_sym_ok(input.sym.raw) { fail BodyGap { reason: "invalid const symbol: ${input.sym.raw}" } }
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "unknown target triple in ConstUnitInput: ${input.target}" }
+    let pw: u64 = ptr_bytes(target_ptr_width(target))
+    if input.ty.to_u64() >= n_tys { fail BodyGap { reason: "type index out of bounds in ConstUnitInput" } }
+    if input.zeroed && input.ptrs.len() > 0u64 { fail BodyGap { reason: "zeroed ConstUnitInput cannot carry pointer relocations" } }
+    check_const_align(input.align, "const")?
+    check_const_ptrs(input.ptrs, input.bytes.len(), pw, "const")?
+    if input.side.len() > 0u64 || input.strings.len() > 0u64 {
+        let seen: Set<str> = Set.with_capacity(1u64 + input.side.len() + input.strings.len())
+        let _ = seen.insert_str_view(input.sym.raw)
+        for s in input.side {
+            if !unit_sym_ok(s.sym) { fail BodyGap { reason: "invalid side-global symbol: ${s.sym}" } }
+            if !seen.insert_str_view(s.sym) { fail BodyGap { reason: "duplicate side-global symbol: ${s.sym}" } }
+            check_const_align(s.align, "side-global")?
+            check_const_ptrs(s.ptrs, s.bytes.len(), pw, "side-global")?
+        }
+        for s in input.strings {
+            if !unit_sym_ok(s.sym) { fail BodyGap { reason: "invalid const string symbol: ${s.sym}" } }
+            if !seen.insert_str_view(s.sym) { fail BodyGap { reason: "duplicate const string symbol: ${s.sym}" } }
+        }
+    }
+}
+
+pub fn const_input_key(input: ConstUnitInput, emitter: UnitEmitterId) -> DefHash { derive_key("b2.const-input.v4", emitter, input) }
+
+@derive(Copy)
+pub struct EntryConstTrap { kind: BirTrapKind, def: SymbolHash, expr: i32 }
+
+pub fn is_reserved_glue_sym(raw: str) -> bool {
+    raw.starts_with("@__blood_retain_t_") || raw.starts_with("@__blood_drop_t_")
+        || raw.starts_with("@__blood_drop_slice_t_") || raw.starts_with("@__blood_dispose_t_")
+        || raw.starts_with("@__blood_dispose_cell_t_") || raw.starts_with("@__blood_buf_cow_t_")
+        || raw.starts_with("@__blood_rehome_t_")
+}
+
+pub fn is_reserved_global_sym(raw: str) -> bool {
+    if raw.len() <= 1 || raw.byte(0) != 64 { return false }
+    let b1 = raw.byte(1)
+    if b1 == 98 && raw.starts_with("@blood$$") { return false }
+    if b1 == 113 && (raw.starts_with("@qfn_") || raw.starts_with("@qfnthunk_") || raw.starts_with("@qconst_")) { return false }
+    if b1 == 95 && raw.starts_with("@__blood_") { return false }
+    if b1 == 46 {
+        if raw.starts_with("@.fn_") { return false }
+        return raw.starts_with("@.str_") || raw.starts_with("@.fmt_") || raw.starts_with("@.chk_")
+            || raw.starts_with("@.blame_") || raw.starts_with("@.arg_") || raw.starts_with("@.fail_head")
+    }
+    if (b1 == 101 && raw == "@environ") || (b1 == 109 && raw == "@main") || (b1 == 108 && raw.starts_with("@llvm.")) { return true }
+    c_rt_first_byte_ok(b1) && is_c_runtime_sym(raw[1..raw.len()])
+}
+
+/// Validates `input` in place without copying it.
+pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
+    let n_tys = input.types.len()
+    let n_callees = input.callees.len()
+    let n_consts = input.consts.len()
+    let seen_syms: Set<str> = Set.with_capacity((1u64 + n_callees) * 5u64 + n_consts + 2u64)
+    let seen_blame: Set<str> = Set.with_capacity(1u64 + n_callees)
+    let seen_names: Set<str> = Set.with_capacity(1u64 + n_callees)
+    let fail_by_def: Map<u32, str> = Map.new()
+    let fail_by_sym: Map<str, u32> = Map.new()
+    let enum_rows: Map<u32, u64> = Map.new()
+    let has_derived: bool = false
+    claim_fn_syms_set(
+        mut seen_syms, mut seen_blame, mut seen_names, mut has_derived, input.self_sym,
+    )?
+    check_unit_body_invariants(input, n_tys)?
+    if input.function.export_name is Option.Some(c_name) {
+        try { check_export_signature(nominal_unit_module(input.types, input.structs, input.enums, 1), input.function, c_name)? } catch {
+            ExportFault { reason } => fail BodyGap { reason }
+        }
+        claim_raw_sym_set(mut seen_syms, mut has_derived, "@$c_name", "export")?
+    }
+    if input.function.fails is Option.Some(fen) {
+        let fe = input.self_sym.fail_exit_sym ?? fail BodyGap { reason: "missing self fail_exit symbol in UnitInput" }
+        claim_fail_exit_sym_set(mut seen_syms, mut fail_by_def, mut fail_by_sym, mut has_derived, fen.def, fe)?
+        check_result_enum(input.enums, mut enum_rows, fen)?; check_variant_tys(fen.variants, n_tys, "function.fails")?
+    }
+    check_unit_nominals(input, n_tys, EnumNameCheck.Check)?
+    let self_def = input.function.def
+    let max_c: u64 = 0u64
+    for i: u64 in 0..n_callees { bump_max_def(mut max_c, input.callees[i].def) }
+    let seen_c = def_id_set_new(max_c)
+    for i: u64 in 0..n_callees {
+        let cdef = input.callees[i].def
+        if cdef == self_def || !seen_c.insert(cdef) { fail BodyGap { reason: "duplicate callee record in UnitInput" } }
+        claim_fn_syms_set(
+            mut seen_syms, mut seen_blame, mut seen_names, mut has_derived, input.callees[i].syms,
+        )?
+        check_ty_idx(input.callees[i].return_type, n_tys, "callee.return_type")?
+        for pi: u64 in 0..input.callees[i].params.len() { check_ty_idx(input.callees[i].params[pi].ty, n_tys, "callee.param")? }
+        if input.callees[i].fails is Option.Some { value: fen } {
+            let fe = input.callees[i].syms.fail_exit_sym ?? fail BodyGap { reason: "missing callee fail_exit symbol in UnitInput" }
+            claim_fail_exit_sym_set(mut seen_syms, mut fail_by_def, mut fail_by_sym, mut has_derived, fen.def, fe)?
+            check_result_enum(input.enums, mut enum_rows, fen)?; check_variant_tys(fen.variants, n_tys, "callee.fails")?
+        }
+    }
+    let seen_k = check_unit_consts(input, n_tys, fail_by_sym, mut seen_syms, mut has_derived)?
+    let seen_q = check_unit_quotes(input, Option.Some(self_def), n_callees, seen_c, seen_k)?
+    let alt_emit = check_unit_rt_decls_set(input, seen_syms, mut has_derived)?
+    // Because `sym_ident` is injective on valid `@`-prefixed `fn_sym`s and all 5 derived prefixes
+    // are disjoint, a derived symbol can only collide when some claimed/fail/rt symbol carries one
+    // of those prefixes; check the full derived set whenever that occurs.
+    if has_derived {
+        insert_rt_decl_syms_into(input.rt_decls, move alt_emit, mut seen_syms)
+        claim_fn_derived_syms(mut seen_syms, input.self_sym.fn_sym.raw)?
+        for i: u64 in 0..n_callees { claim_fn_derived_syms(mut seen_syms, input.callees[i].syms.fn_sym.raw)? }
+    }
+    for i: u64 in 0..input.runtime.len() {
+        let rdef = input.runtime[i].def
+        if rdef != self_def && !seen_c.contains(rdef) { fail BodyGap { reason: "missing runtime helper record in UnitInput" } }
+    }
+    let const_bufs = build_const_buf_index(input.consts)
+    check_unit_ops(input, input.function, self_def, n_tys, seen_c, seen_k, seen_q, const_bufs)?
+    check_unit_leaves(input, self_def, n_tys, seen_c, seen_k, seen_q, mut enum_rows, const_bufs)?
+}
+
+/// Validates `layout_fault` across every `@repr(C, nopad)` struct reachable from `input.function`
+/// (and `input.consts`) under `input.target`. Returns without building a `BirModule` when no struct
+/// in `input.structs` is `@repr(C, nopad)`.
+pub fn check_unit_input_nopad_layouts(input: UnitInput) fails { BodyGap } {
+    let any = for s in input.structs {
+        if s.repr is .C { nopad: true } { break true }
+    } else { false }
+    if !any { return }
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
+    let m = nominal_unit_module(input.types, input.structs, input.enums, 1)
+    let memo = abi_memo_for(m, target)
+    memo.checked_struct_repr = .Yes
+    memo.nopad_struct_repr = .Yes
+    let roots: Vec<u32> = []
+    let scratch: Vec<OpOperand> = []
+    collect_fn_root_types_into(input.function, mut scratch, mut roots)
+    for c in input.consts { roots.push(c.ty) }
+    check_reachable_struct_layouts(m, mut memo, roots, [], .NopadOnly)?
+}
+
+priv fn insert_fail_exit_emit_sym(mut es: EmitSyms, fen_def: u32, fs: UnitFnSyms) {
+    if fs.fail_exit_sym is Option.Some(fe) && !es.fail_exit_syms.contains(fen_def) {
+        es.fail_exit_syms.insert(fen_def, fe.raw.clone())
+    }
+}
+
+priv fn upsert_fail_exit_emit_sym(mut es: EmitSyms, fen_def: u32, raw: str) -> bool {
+    if es.fail_exit_syms.index_of_opt(fen_def) is Option.Some(fi) && es.fail_exit_syms.values_view()[fi] == raw {
+        return false
+    }
+    es.fail_exit_syms.insert(fen_def, raw.clone())
+    true
+}
+
+priv fn insert_unit_fn_syms(mut es: EmitSyms, def: u32, fs: UnitFnSyms, fails: Option<BirEnumDef>) {
+    insert_fn_emit_syms(mut es, def, fs)
+    if fails is Option.Some(fen) && fs.fail_exit_sym is Option.Some(fe) {
+        if upsert_fail_exit_emit_sym(mut es, fen.def, fe.raw) || !es.result_enum_tags.contains(fen.def) {
+            es.result_enum_tags.insert(fen.def, "R_${sym_ident(fe.raw)}")
+        }
+    }
+}
+
+/// Build the role-indexed `EmitSyms` tables once from `m`'s typed `BirRef` rows, functions and
+/// constants. Whole-module and per-unit emission share the same role maps, deriving fail-exit
+/// symbols from each fallible function's real `FnFallibility`.
+pub fn build_module_emit_syms(m: BirModule) -> EmitSyms {
+    let n_refs = m.refs.len()
+    if n_refs == 0 { return empty_emit_syms("") }
+    let es = emit_syms_with_capacity("", n_refs, m.consts.len())
+    let struct_defs: Set<u32> = Set.with_capacity(m.structs.len())
+    for i in 0..m.structs.len() { struct_defs.insert(m.structs[i].def); () }
+    let enum_defs: Set<u32> = Set.with_capacity(m.enums.len())
+    for i in 0..m.enums.len() { enum_defs.insert(m.enums[i].def); () }
+    let const_defs: Set<u32> = Set.with_capacity(m.consts.len())
+    for i in 0..m.consts.len() {
+        let cdef = m.consts[i].def
+        if !const_defs.insert(cdef) { continue }
+        if struct_defs.contains(cdef) || enum_defs.contains(cdef) { continue }
+        let idx = cdef.to_u64()
+        if idx < n_refs && m.refs[idx] is BirRef.Callee { sym } {
+            let raw = const_sym_text(sym)
+            if unit_sym_ok(raw) { es.const_syms.insert(cdef, raw) }
+        }
+    }
+    let fn_defs: Set<u32> = Set.with_capacity(m.functions.len())
+    for i in 0..m.functions.len() {
+        let fdef = m.functions[i].def
+        if !fn_defs.insert(fdef) { continue }
+        if struct_defs.contains(fdef) || enum_defs.contains(fdef) || const_defs.contains(fdef) { continue }
+        let idx = fdef.to_u64()
+        if idx >= n_refs { continue }
+        let Option.Some(sh) = bir_ref_symbol(m.refs[idx]) else { continue }
+        let fallible_enum: Option<u32> = match m.functions[i].function.fails {
+            Option.Some(fen) => Option<u32>.Some(fen.def)
+            Option.None => Option<u32>.None
+        }
+        let fallibility: FnFallibility = if fallible_enum is Option.Some { FnFallibility.Fallible } else { FnFallibility.Infallible }
+        let Option.Some(fs) = (try symbol_fn_syms(sh, fallibility)).ok() else { continue }
+        insert_fn_emit_syms(mut es, fdef, fs)
+        if fallible_enum is Option.Some(fen_def) {
+            let eidx = fen_def.to_u64()
+            if eidx < n_refs && m.refs[eidx] is BirRef.Layout { .. } && !struct_defs.contains(fen_def) && !const_defs.contains(fen_def) {
+                insert_fail_exit_emit_sym(mut es, fen_def, fs)
+            }
+        }
+    }
+    for idx in 0..n_refs {
+        let def = idx.to_u32()
+        if fn_defs.contains(def) || const_defs.contains(def) || struct_defs.contains(def) || enum_defs.contains(def) { continue }
+        let Option.Some(sh) = bir_ref_symbol(m.refs[idx]) else { continue }
+        if (try symbol_fn_syms(sh, FnFallibility.Infallible)).ok() is Option.Some(fs) {
+            insert_fn_emit_syms(mut es, def, fs)
+        }
+    }
+    es
+}
+
+pub fn build_emit_syms(input: UnitInput) -> EmitSyms {
+    let es = emit_syms_with_capacity(input.self_sym.unit_name, 1u64 + input.callees.len(), input.consts.len())
+    insert_unit_fn_syms(mut es, input.function.def, input.self_sym, input.function.fails)
+    for ci in 0..input.callees.len() { insert_unit_fn_syms(mut es, input.callees[ci].def, input.callees[ci].syms, input.callees[ci].fails) }
+    push_unit_table_syms(mut es, input)
+    if input.nominal_hashes_verified { seed_verified_nominal_layouts(mut es, input) }
+    es
+}
+
+@derive(Copy)
+priv enum GlueCycleStep {
+    EnterTy { ty: u32 },
+    ExitTy { ty: u32 },
+    ExitEnum { def: u32 },
+}
+
+priv fn push_result_enum_cycle_fields(e: UnitEnumDef, mut stack: Vec<GlueCycleStep>) {
+    for vi in 0..e.variants.len() {
+        let fs = e.variants[vi].fields
+        for fi in 0..fs.len() {
+            stack.push(GlueCycleStep.EnterTy { ty: fs[fi].ty })
+        }
+    }
+}
+
+/// Whether any `Option.None` result enum can reach a cycle, an out-of-range type id, or a missing
+/// result-enum row along `push_glue_key`'s expansion of compound types and result-enum variants
+/// (stopping at structs, non-result enums, and leaves). On a back-edge `push_glue_key` hashes
+/// `BirTypeNode.Enum` directly via `glue_nominal_hex`, so an omitted `Option.None` digest would
+/// read the zero placeholder ref instead of `compute_nominal_layouts`'s digest.
+priv fn none_result_enum_can_cycle(input: UnitInput, result_enum_tags: Map<u32, str>, seen_none: Set<u32>) -> bool {
+    let n_e = input.enums.len()
+    let n_tys = input.types.len()
+    let ty_state: Map<u32, u8> = Map.new()
+    let enum_state: Map<u32, u8> = Map.new()
+    let res_enum_idx: Map<u32, u64> = Map.new()
+    let res_idx_ready = false
+    let stack: Vec<GlueCycleStep> = Vec.new()
+    for root_ei in 0..n_e {
+        let root_def = input.enums[root_ei].def
+        if !seen_none.contains(root_def) || enum_state.contains(root_def) { continue }
+        enum_state.insert(root_def, 1u8)
+        stack.push(GlueCycleStep.ExitEnum { def: root_def })
+        push_result_enum_cycle_fields(input.enums[root_ei], mut stack)
+        while stack.len() > 0 {
+            let step = stack.pop() ?? break
+            match step {
+                GlueCycleStep.ExitTy { ty } => ty_state.insert(ty, 2u8)
+                GlueCycleStep.ExitEnum { def } => enum_state.insert(def, 2u8)
+                GlueCycleStep.EnterTy { ty } => match ty_state.get_cloned(ty) {
+                    Option.Some(st) => if st == 1u8 { return true }
+                    Option.None => {
+                        if ty.to_u64() >= n_tys { return true }
+                        match input.types[ty.to_u64()] {
+                            BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Str
+                            | BirTypeNode.Simd { .. } | BirTypeNode.Struct { .. } => ()
+                            BirTypeNode.Enum { def } => if result_enum_tags.contains(def) {
+                                match enum_state.get_cloned(def) {
+                                    Option.Some(st) => if st == 1u8 { return true }
+                                    Option.None => {
+                                        if !res_idx_ready {
+                                            for ei in 0..n_e {
+                                                let ed = input.enums[ei].def
+                                                if result_enum_tags.contains(ed) { res_enum_idx.insert(ed, ei) }
+                                            }
+                                            res_idx_ready = true
+                                        }
+                                        let Option.Some(ei) = res_enum_idx.get_cloned(def) else { return true }
+                                        enum_state.insert(def, 1u8)
+                                        stack.push(GlueCycleStep.ExitEnum { def })
+                                        push_result_enum_cycle_fields(input.enums[ei], mut stack)
+                                    }
+                                }
+                            }
+                            BirTypeNode.Buf { elem } | BirTypeNode.Slice { elem } | BirTypeNode.View { elem }
+                            | BirTypeNode.Mut { elem } | BirTypeNode.Array { elem, .. } | BirTypeNode.RuntimeCell { elem, .. } => {
+                                ty_state.insert(ty, 1u8)
+                                stack.push(GlueCycleStep.ExitTy { ty })
+                                stack.push(GlueCycleStep.EnterTy { ty: elem })
+                            }
+                            BirTypeNode.Tuple { items } => {
+                                ty_state.insert(ty, 1u8)
+                                stack.push(GlueCycleStep.ExitTy { ty })
+                                for i in 0..items.len() { stack.push(GlueCycleStep.EnterTy { ty: items[i] }) }
+                            }
+                            BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret, .. } => {
+                                ty_state.insert(ty, 1u8)
+                                stack.push(GlueCycleStep.ExitTy { ty })
+                                for i in 0..params.len() { stack.push(GlueCycleStep.EnterTy { ty: params[i].ty }) }
+                                stack.push(GlueCycleStep.EnterTy { ty: ret })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reuse `input`'s verified structural `LayoutHash` rows when every struct and enum carries a
+/// distinct `def` and every `Option.None` enum is a label-free, group-free result enum already in
+/// `es.result_enum_tags` (unreferenced by any result enum's `group`, and unable to reach a cycle
+/// through compound types or result-enum variants). Leaves `es.nominal_layouts` empty and
+/// `es.nominal_layouts_ready` false on any mismatch so `populate_nominal_layouts` falls back to
+/// `compute_nominal_layouts`.
+priv fn seed_verified_nominal_layouts(mut es: EmitSyms, input: UnitInput) {
+    let n_s = input.structs.len()
+    let n_e = input.enums.len()
+    let total = n_s + n_e
+    if total == 0 {
+        es.nominal_layouts_ready = true
+        return
+    }
+    let layouts: Map<u32, LayoutHash> = Map.with_capacity(total)
+    for si in 0..n_s {
+        let s = input.structs[si]
+        if layouts.replace(s.def, s.hash) is Option.Some { return }
+    }
+    let seen_none: Set<u32> = Set.new()
+    let has_result_group = false
+    for ei in 0..n_e {
+        let e = input.enums[ei]
+        match e.hash {
+            Option.Some(h) => {
+                if (seen_none.len() > 0 && seen_none.contains(e.def)) || layouts.replace(e.def, h) is Option.Some { return }
+                if e.group.len() > 0 && es.result_enum_tags.contains(e.def) { has_result_group = true }
+            }
+            Option.None => {
+                if e.label.len() > 0 || e.group.len() > 0 || !es.result_enum_tags.contains(e.def) { return }
+                if layouts.contains(e.def) || !seen_none.insert(e.def) { return }
+            }
+        }
+    }
+    if seen_none.len() > 0 {
+        if has_result_group {
+            for ei in 0..n_e {
+                let e = input.enums[ei]
+                if e.group.len() > 0 && es.result_enum_tags.contains(e.def) {
+                    for gd in e.group {
+                        if gd != e.def && seen_none.contains(gd) { return }
+                    }
+                }
+            }
+        }
+        if none_result_enum_can_cycle(input, es.result_enum_tags, seen_none) { return }
+    }
+    es.nominal_layouts = move layouts
+    es.nominal_layouts_ready = true
+}
+
+/// The consts' symbols, texts, literals and baked buffers, and the nominals' labels.
+priv fn push_unit_table_syms(mut es: EmitSyms, input: UnitInput) {
+    for (id, name) in input.debug_labels { es.debug_labels.insert(id, name.clone()) }
+    for ki in 0..input.consts.len() {
+        let cr = input.consts[ki]
+        es.const_syms.insert(cr.def, cr.const_sym.raw.clone())
+        match cr.backing {
+            ConstBacking.BakedArray { .. } => { let _ = es.baked_arrays.insert(cr.def) }
+            ConstBacking.BakedStruct => { let _ = es.baked_structs.insert(cr.def) }
+            ConstBacking.Unknown | ConstBacking.ZeroedTrap => ()
+        }
+        if cr.static_text is Option.Some(value) && cr.ty.to_u64() < input.types.len() && input.types[cr.ty.to_u64()] is BirTypeNode.Str { es.const_texts.insert(cr.def, value.clone()) }
+        if cr.static_scalar is Option.Some(bits) {
+            if static_scalar_literal(bits, input.types[cr.ty.to_u64()]) is Option.Some(lit) { es.const_literals.insert(cr.def, lit) }
+        }
+        for bb in cr.baked_bufs { es.const_bufs.insert(buf_proj_key(cr.def, bb.fields), bb.len) }
+    }
+    for si in 0..input.structs.len() {
+        let s = input.structs[si]
+        if s.label.len() > 0 { record_unit_nominal_label(mut es, s.def, Option<LayoutHash>.Some(s.hash), s.label) }
+    }
+    for ei in 0..input.enums.len() {
+        let e = input.enums[ei]
+        if e.label.len() > 0 { record_unit_nominal_label(mut es, e.def, e.hash, e.label) }
+    }
+}
+
+/// Pack a baked constant blob, its side rows, and its static strings into a `ConstUnitInput`.
+pub fn pack_baked_const_unit(
+    move target: str, sym: UnitSym, ty: u32, types: Vec<BirTypeNode>,
+    structs: Vec<UnitStructDef>, enums: Vec<UnitEnumDef>, align: u64,
+    baker: ConstBaker, packed: ConstBlob,
+) -> ConstUnitInput {
+    let (bytes, ptrs): (Vec<u8>, Vec<ConstPtr>) = copy_const_blob(packed)
+    let side: Vec<ConstSideRow> = Vec.new()
+    for row in baker.globals.rows {
+        let (ssym, srow): (str, ConstSide) = row
+        side.push(match srow {
+            ConstSide.Cell { blob, align: row_align } => const_side_row(ssym, ConstSideKind.Cell, 0, blob, row_align)
+            ConstSide.Hdr { len, blob, align: row_align } => const_side_row(ssym, ConstSideKind.Hdr, len, blob, row_align)
+        })
+    }
+    let strs = [ConstStr { sym: baker.strings.syms[i].clone(), text: baker.strings.texts[i].clone() } for i in 0..baker.strings.texts.len()]
+    ConstUnitInput { target, sym: sym.clone(), zeroed: false, ty, types: types.clone(), structs: structs.clone(), enums: enums.clone(), align, bytes, ptrs, side, strings: strs }
+}
+
+priv fn copy_const_blob(blob: ConstBlob) -> (Vec<u8>, Vec<ConstPtr>) {
+    let bytes: Vec<u8> = Vec { items: blob.bytes.clone() }
+    let ptrs: Vec<ConstPtr> = Vec.new()
+    for p in blob.ptrs { let (at, sym): (u64, str) = p; ptrs.push(ConstPtr { at, sym: sym.clone() }) }
+    (bytes, ptrs)
+}
+
+@derive(Copy)
+priv enum ConstSideKind { Cell, Hdr }
+
+priv fn const_side_row(sym: str, kind: ConstSideKind, len: u64, blob: ConstBlob, align: u64) -> ConstSideRow {
+    let (bytes, ptrs): (Vec<u8>, Vec<ConstPtr>) = copy_const_blob(blob)
+    ConstSideRow { sym: sym.clone(), hdr: kind is ConstSideKind.Hdr, len, bytes, ptrs, align }
+}

@@ -1,0 +1,557 @@
+/// Cross-platform discovery for external profiling and LLVM CLI tools, plus 1-line install hints.
+/// Reuses `link_first_in_dirs_style`, `windows_llvm_dirs`, and `apple_xcrun_find_opt` with no V1
+/// store reads; every returned path is checked as a regular executable file (following symlinks).
+namespace blood.drive_core;
+
+/// Highest versioned `<tool>-NN` major suffix scanned on `PATH` for LLVM tools.
+pub const HOST_LLVM_MAX_MAJOR: u64 = 23u64
+
+/// Descending LLVM major versions probed in standard Linux directories.
+const HOST_LINUX_LLVM_VERSIONS: [u64; 5] = [23u64, 22u64, 21u64, 20u64, 19u64]
+
+/// How `find_host_tool` searches for an external tool.
+@derive(std.Eq, std.Show, Copy)
+pub enum ToolKind {
+    /// Ordinary CLI tool searched on `PATH` (with `xcrun --find` fallback on macOS).
+    Plain,
+    /// LLVM CLI tool (`llvm-objdump`, `llvm-mca`, `llvm-symbolizer`, `llvm-nm`, ...).
+    Llvm,
+    /// LLVM tool whose data format must match the active Apple Clang (`llvm-profdata`):
+    /// on macOS when `cc` resolves to Apple Clang, check `xcrun --find` before sibling/PATH/kegs.
+    LlvmMatchCc,
+    /// Linux `perf`: `PATH`, then the newest `/usr/lib/linux-tools-*/perf`.
+    LinuxPerf,
+}
+
+/// How `find_host_tool_with` invokes macOS `xcrun --find` (allows deterministic cross-OS tests).
+@derive(std.Eq, std.Show)
+pub enum XcrunProbe {
+    Live,
+    Disabled,
+    Fixed { path: str },
+}
+
+/// Explicit host environment snapshot for `find_host_tool_with`.
+pub struct HostToolProbe {
+    os: u8,
+    path_env: str = "",
+    llvm_bin: str = "",
+    cc_path: str = "",
+    userprofile: str = "",
+    proc_arch: str = "",
+    extra_llvm_dirs: Option<Vec<str>> = Option.None,
+    linux_usr_bin: str = "/usr/bin",
+    linux_tools_root: str = "/usr/lib",
+    xcrun_mode: XcrunProbe = XcrunProbe.Disabled,
+}
+
+@derive(Eq, Ord)
+struct HostVerKey {
+    parts: Vec<u64>,
+    name: str,
+}
+
+/// Whether `name` is a single bare executable name (non-empty, not `.` or `..`, does not start
+/// with `-`, and contains no `/`, `\`, `:`, or NUL byte).
+pub fn host_tool_name_valid(name: str) -> bool {
+    if name == "" || name == "." || name == ".." { return false }
+    if name.byte(0u64) == '-' { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 { return false }
+    }
+    true
+}
+
+/// `PATH` separator for `target_os` (`0` Linux, `1` macOS, `2` Windows, `3` Wasm).
+pub fn host_path_sep_for(target_os: u8) -> str {
+    if target_os == 2u8 { ";" } else { ":" }
+}
+
+/// `PathStyle` for `target_os` (`2u8` Windows, everything else POSIX).
+fn host_style_for(target_os: u8) -> PathStyle {
+    if target_os == 2u8 { PathStyle.Windows } else { PathStyle.Posix }
+}
+
+/// Parses `NN` from `<base>-NN` (ASCII digits only after the dash).
+pub fn host_tool_major(name: str, base: str) -> Option<u64> {
+    let prefix = "$base-"
+    if !name.starts_with(prefix) || name.len() <= prefix.len() { return .None }
+    for i in prefix.len()..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let r: Option<u64> = try std.num.parse_u64(name[prefix.len()..name.len()])
+    r
+}
+
+/// Whether directory entry `entry` matches unversioned `base` on `target_os` (case-insensitive
+/// with optional `.exe` on Windows).
+pub fn host_tool_is_plain_for(target_os: u8, entry: str, base: str) -> bool {
+    if target_os == 2u8 {
+        ascii_eq_ignore_case(strip_exe_suffix(entry), base)
+    } else {
+        entry == base
+    }
+}
+
+/// Parses `NN` from a versioned directory entry `<base>-NN` on `target_os` (case-insensitive with
+/// optional `.exe` on Windows).
+pub fn host_tool_major_for(target_os: u8, entry: str, base: str) -> Option<u64> {
+    if target_os == 2u8 {
+        host_tool_major(ascii_lower(strip_exe_suffix(entry)), ascii_lower(base))
+    } else {
+        host_tool_major(entry, base)
+    }
+}
+
+/// Standard keg/system LLVM bin directories for `target_os`.
+pub fn host_tool_default_llvm_dirs(target_os: u8, proc_arch: str, userprofile: str) -> Vec<str> {
+    if target_os == 1u8 {
+        return ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+    }
+    if target_os == 0u8 {
+        let out: Vec<str> = []
+        for ver in HOST_LINUX_LLVM_VERSIONS { out.push("/usr/lib/llvm-$ver/bin") }
+        return out
+    }
+    if target_os == 2u8 {
+        return windows_llvm_dirs_with(proc_arch, userprofile)
+    }
+    []
+}
+
+/// Whether POSIX execute bits (`0o111`) are meaningless for `style` and the host target: Windows
+/// path style, or a Windows/Wasm host whose `st.mode` carries no execute bits.
+priv fn host_tool_skips_exec_bits(style: PathStyle) -> bool {
+    style is PathStyle.Windows || (std.os.target() is .Windows | .Wasm)
+}
+
+/// Whether `cand` resolves (following symlinks) to a regular file executable under `style`.
+/// POSIX execute-bit checks (`0o111`) are skipped where [[host_tool_skips_exec_bits]] holds.
+pub fn host_tool_is_executable(cand: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    let .Some(st) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))).ok()
+    } else { return false }
+    st.kind is .File && (host_tool_skips_exec_bits(style) || (st.mode & 73) != 0)
+}
+
+/// Whether `cand` (following symlinks) is an executable regular file under `style`:
+/// on Windows, a regular file with a native `.exe`/`.com` extension (matching
+/// `winp_resolve_program`); on POSIX, a regular file with `0o111` mode bits and effective `X_OK`
+/// so directories and non-executable files are skipped just as `posix_spawnp` skips them.
+pub fn host_tool_candidate_executable(cand: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    if cand == "" { return false }
+    if style is PathStyle.Windows && !std.sys.win_is_native_binary_extension(cand) { return false }
+    if !host_tool_is_executable(cand, style) { return false }
+    if host_tool_skips_exec_bits(style) { return true }
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    let raw = std.bytes.of_str(cand)
+    cwd.access_bytes(raw.view_of(), std.os.X_OK)
+}
+
+priv fn host_tool_has_nul(s: str) -> bool {
+    for i: u64 in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Whether the final path component of `path` contains `.` under Windows path separators.
+priv fn host_tool_win_leaf_has_dot(path: str) -> bool {
+    let start: u64 = 0u64
+    for i: u64 in 0u64..path.len() {
+        if path_is_sep(path.byte(i)) { start = i + 1u64 }
+    }
+    for i: u64 in start..path.len() {
+        if path.byte(i) == '.' { return true }
+    }
+    false
+}
+
+/// Ordered Windows candidate paths for `base` matching `win_probe_base` in
+/// `std/sys/win_process/argv_env.blood`: exact `base` first when its leaf contains `.` and carries
+/// a native `.exe`/`.com` extension, then each allowed `std.sys.win_parse_pathext(pathext_env)`
+/// entry (lowercase before raw case when different). Batch extensions (`.bat`/`.cmd`) and an
+/// empty `base` yield no candidates.
+priv fn host_tool_win_pathext_candidates(base: str, pathext_env: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if base == "" || std.sys.win_is_batch_extension(base) { return out }
+    if host_tool_win_leaf_has_dot(base) && std.sys.win_is_native_binary_extension(base) {
+        out.push(base.clone())
+    }
+    for raw_ext in std.sys.win_parse_pathext(pathext_env) {
+        let lo_ext = ascii_lower(raw_ext)
+        let cand_lo = "$base$lo_ext"
+        if std.sys.win_is_native_binary_extension(cand_lo) { out.push(cand_lo) }
+        if lo_ext != raw_ext {
+            let cand_raw = "$base$raw_ext"
+            if std.sys.win_is_native_binary_extension(cand_raw) { out.push(cand_raw) }
+        }
+    }
+    out
+}
+
+/// Probes `base` in the exact order of `win_probe_base` (`std/sys/win_process/argv_env.blood`):
+/// each candidate from [[host_tool_win_pathext_candidates]] in order, first executable wins.
+priv fn host_tool_win_probe_base(base: str, pathext_env: str) -> Option<str> needs { std.os.Libc } {
+    for cand in host_tool_win_pathext_candidates(base, pathext_env) {
+        if host_tool_candidate_executable(cand, PathStyle.Windows) {
+            return Option<str>.Some { value: cand.clone() }
+        }
+    }
+    Option<str>.None
+}
+
+/// Splits a Windows `PATH` like `std.sys.win_parse_path_dirs` (splitting on unquoted `;`, stripping
+/// quotes, and keeping only fully-qualified directories so relative/`.` and bare-rooted entries are
+/// skipped). On non-Windows hosts, also accepts leading `/` so cross-OS tests using POSIX scratch
+/// directories continue to exercise `PathStyle.Windows`.
+pub fn host_tool_win_path_dirs(path_env: str) -> Vec<str> {
+    if std.os.target() is .Windows {
+        return std.sys.win_parse_path_dirs(path_env)
+    }
+    let out: Vec<str> = []
+    for dir: str in std.path.split_paths_in(std.path.PathFlavor.Windows, path_env) {
+        if std.path.is_fully_qualified_win(dir) || dir.starts_with("/") {
+            out.push(dir.clone())
+        }
+    }
+    out
+}
+
+/// Resolve `name` on `path_env` (and `extra_dirs` when a bare name is absent from `path_env`) under
+/// `style`, honoring Windows `pathext_env`, skipping non-fully-qualified Windows `PATH` entries,
+/// and treating drive-relative `X:...` paths as explicit on Windows so they never search `PATH`
+/// or `extra_dirs`. Returns `None` when empty, rejected, or absent.
+pub fn host_tool_find_in_path_with(
+    name: str,
+    path_env: str,
+    pathext_env: str,
+    extra_dirs: Vec<str>,
+    style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    if name == "" || host_tool_has_nul(name) { return Option<str>.None }
+    if style is PathStyle.Windows {
+        if std.sys.win_is_batch_extension(name) { return Option<str>.None }
+        if path_has_sep_or_drive(name) {
+            return host_tool_win_probe_base(name, pathext_env)
+        }
+        for dir: str in host_tool_win_path_dirs(path_env) {
+            let base = path_join_sep(dir, name)
+            if host_tool_win_probe_base(base, pathext_env) is Option.Some { value: found } {
+                return Option<str>.Some { value: found }
+            }
+        }
+        for dir: str in extra_dirs {
+            let base = path_join_sep(dir, name)
+            if host_tool_win_probe_base(base, pathext_env) is Option.Some { value: found } {
+                return Option<str>.Some { value: found }
+            }
+        }
+        return Option<str>.None
+    }
+    if name.contains("/") {
+        return if host_tool_candidate_executable(name, style) { Option<str>.Some { value: name.clone() } } else { Option<str>.None }
+    }
+    for dir: str in split_path_list(path_env, style) {
+        let cand = std.path.join(dir, name)
+        if host_tool_candidate_executable(cand, style) { return Option<str>.Some { value: cand } }
+    }
+    for dir: str in extra_dirs {
+        let cand = std.path.join(dir, name)
+        if host_tool_candidate_executable(cand, style) { return Option<str>.Some { value: cand } }
+    }
+    Option<str>.None
+}
+
+/// Join sibling tool `name` (appending `.exe` under `.Windows`) onto `dir`, keeping `path_join_sep`
+/// on Windows so slash-separated paths match `cc_find_path_in` while backslash paths keep `\`.
+priv fn host_tool_sibling_path(dir: str, name: str, style: PathStyle) -> str {
+    let leaf = if style is .Windows { "$name.exe" } else { name.clone() }
+    if style is .Windows {
+        path_join_sep(trim_trailing_seps_for(dir, style), leaf)
+    } else {
+        host_path_join(dir, leaf, style)
+    }
+}
+
+/// Resolve `cc_path` via [[host_tool_find_in_path_with]] (ignoring `extra_win_dirs` on POSIX) and
+/// canonicalize it, returning `(found, canon)` so callers can inspect the uncanonicalized leaf.
+priv fn host_tool_resolve_pair_in_path_with(
+    cc_path: str, path_env: str, pathext_env: str, extra_win_dirs: Vec<str>, style: PathStyle,
+) -> Option<(str, str)> needs { std.os.Libc } {
+    let extra = if style is .Windows { extra_win_dirs } else { [] }
+    let .Some(found) = host_tool_find_in_path_with(cc_path, path_env, pathext_env, extra, style) else {
+        return .None
+    }
+    let .Some(canon) = host_path_try_canonicalize(found) else { return .None }
+    .Some((found, canon))
+}
+
+fn host_exec_in_dir(dir: str, name: str, style: PathStyle) -> Option<str> needs { std.os.Libc } {
+    link_first_in_dirs_style([dir.clone()], name, style)
+}
+
+fn host_is_apple_system_cc(raw_cc: str, resolved_cc: str) -> bool {
+    let c = if resolved_cc != "" { resolved_cc } else { raw_cc }
+    c == "/usr/bin/clang"
+        || c == "/usr/bin/cc"
+        || c.starts_with("/Library/Developer/")
+        || c.starts_with("/Applications/Xcode")
+}
+
+fn host_probe_xcrun(base: str, os: u8, mode: XcrunProbe) -> Option<str> needs { std.os.Libc } {
+    if os != 1u8 || base == "" { return .None }
+    match mode {
+        XcrunProbe.Disabled => Option.None
+        XcrunProbe.Fixed { path } => if path != "" { Option.Some(path.clone()) } else { Option.None }
+        XcrunProbe.Live => {
+            if !(std.os.target() is .MacOs) { return .None }
+            match apple_xcrun_find_opt(base) {
+                .Some(value) => if host_tool_is_executable(value, PathStyle.Posix) { Option.Some(value) } else { Option.None }
+                .None => Option.None
+            }
+        }
+    }
+}
+
+/// Scans `dirs` for an LLVM tool: highest executable `<base>-NN` with `NN` in
+/// `MIN_CLANG_MAJOR..=HOST_LLVM_MAX_MAJOR` (16..=23), else first executable plain `<base>`.
+fn host_find_llvm_on_dirs(dirs: Vec<str>, base: str, os: u8, style: PathStyle) -> Option<str> needs { std.os.Libc } {
+    let best_ver: u64 = 0u64
+    let best_path = ""
+    let plain_path = ""
+    for dir in dirs {
+        if dir == "" { continue }
+        let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(dir)? } catch { std.os.Errno { .. } => [] }
+        for e in entries {
+            let ename = e.name
+            if host_tool_major_for(os, ename, base) is .Some(m) && m >= MIN_CLANG_MAJOR && m <= HOST_LLVM_MAX_MAJOR && m > best_ver {
+                let cand = path_join_sep(dir, ename)
+                if host_tool_is_executable(cand, style) {
+                    best_ver = m
+                    best_path = cand
+                }
+            } else if plain_path == "" && host_tool_is_plain_for(os, ename, base) {
+                let cand = path_join_sep(dir, ename)
+                if host_tool_is_executable(cand, style) {
+                    plain_path = cand
+                }
+            }
+        }
+    }
+    if best_ver > 0u64 { return .Some(best_path) }
+    if plain_path != "" { return .Some(plain_path) }
+    Option.None
+}
+
+fn host_ver_key_of(name: str, skip: u64) -> HostVerKey {
+    let parts: Vec<u64> = []
+    let i = skip
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { i = i + 1u64; continue }
+        let start = i
+        while i < name.len() && name.byte(i) >= '0' && name.byte(i) <= '9' { i = i + 1u64 }
+        let v = std.num.parse_u64(name[start..i]) ?? 0u64
+        parts.push(v)
+    }
+    HostVerKey { parts, name: name.clone() }
+}
+
+/// Finds the newest executable `<root>/linux-tools-*/perf` (for Ubuntu kernel-version mismatches).
+fn host_find_linux_tools_perf(root: str) -> Option<str> needs { std.os.Libc } {
+    if root == "" { return .None }
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(root)? } catch { std.os.Errno { .. } => [] }
+    let keys: Vec<HostVerKey> = []
+    for e in entries {
+        let ename = e.name
+        if ename.starts_with("linux-tools-") && ename.len() > 12u64 {
+            keys.push(host_ver_key_of(ename, 12u64))
+        }
+    }
+    if keys.len() == 0u64 { return .None }
+    let ord = blood.sort_order<HostVerKey>(keys)
+    let idx = ord.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let dir = path_join_sep(root, keys[ord[idx]].name)
+        if host_exec_in_dir(dir, "perf", PathStyle.Posix) is .Some(value) {
+            return .Some(value)
+        }
+    }
+    Option.None
+}
+
+/// Locate external tool `base` under explicit environment snapshot `probe`.
+///
+/// Precedence:
+/// 1. `BLOOD_LLVM_BIN` (LLVM tools only).
+/// 2. macOS `xcrun --find` first for `ToolKind.LlvmMatchCc` when `cc` resolves to Apple Clang.
+/// 3. Sibling directory of resolved `cc_path` (`<base>-<major>`, then `<base>`) for LLVM tools.
+/// 4. `PATH` (for LLVM tools: highest `<base>-NN` for `NN` in `23..=16`, else plain `<base>`).
+/// 5. Platform keg/standard directories (macOS Homebrew kegs then `xcrun --find`; Linux
+///    `/usr/lib/llvm-{23..19}/bin` and `/usr/bin/<base>-{23..19}`; Windows LLVM install dirs).
+/// 6. For `ToolKind.LinuxPerf` on Linux: newest `/usr/lib/linux-tools-*/perf`.
+pub fn find_host_tool_with(base: str, kind: ToolKind, probe: HostToolProbe) -> Option<str> needs { std.os.Libc } {
+    if !host_tool_name_valid(base) { return .None }
+    let os = probe.os
+    let style = host_style_for(os)
+    let path_dirs = split_path_list(probe.path_env, style)
+    let is_llvm = match kind { ToolKind.Llvm | ToolKind.LlvmMatchCc => true, _ => false }
+    let tried_xcrun = false
+
+    if is_llvm {
+        let llvm_bin = probe.llvm_bin.trim()
+        if llvm_bin != "" {
+            if host_find_llvm_on_dirs([llvm_bin], base, os, style) is .Some(value) {
+                return .Some(value)
+            }
+        }
+    }
+
+    let cc_raw = probe.cc_path.trim()
+    let extra_opt = probe.extra_llvm_dirs
+    let cc_extra: Vec<str> = if os == 2u8 {
+        match extra_opt {
+            .Some(value) => value
+            .None => windows_llvm_dirs_with(probe.proc_arch, probe.userprofile)
+        }
+    } else { [] }
+    let cc_resolved: str = if is_llvm && cc_raw != "" {
+        link_resolve_cc_path_in(cc_raw, probe.path_env, cc_extra, style) ?? ""
+    } else { "" }
+
+    if kind is ToolKind.LlvmMatchCc && os == 1u8 && host_is_apple_system_cc(cc_raw, cc_resolved) {
+        tried_xcrun = true
+        if host_probe_xcrun(base, os, probe.xcrun_mode) is .Some(value) {
+            return .Some(value)
+        }
+    }
+
+    if is_llvm && cc_resolved != "" {
+        let cc_dir = path_parent_dir(cc_resolved)
+        if cc_dir != "" {
+            if clang_major(path_basename(cc_resolved)) is .Some(maj) {
+                if host_exec_in_dir(cc_dir, "$base-$maj", style) is .Some(value) {
+                    return .Some(value)
+                }
+            }
+            if host_exec_in_dir(cc_dir, base, style) is .Some(value) {
+                return .Some(value)
+            }
+        }
+    }
+
+    if is_llvm {
+        if host_find_llvm_on_dirs(path_dirs, base, os, style) is .Some(value) {
+            return .Some(value)
+        }
+        let extra = match extra_opt {
+            .Some(value) => value
+            .None => host_tool_default_llvm_dirs(os, probe.proc_arch, probe.userprofile)
+        }
+        if link_first_in_dirs_style(extra, base, style) is .Some(value) {
+            return .Some(value)
+        }
+        if os == 0u8 && probe.linux_usr_bin != "" {
+            for ver in HOST_LINUX_LLVM_VERSIONS {
+                if host_exec_in_dir(probe.linux_usr_bin, "$base-$ver", style) is .Some(value) {
+                    return .Some(value)
+                }
+            }
+            if host_exec_in_dir(probe.linux_usr_bin, base, style) is .Some(value) {
+                return .Some(value)
+            }
+        }
+        if os == 1u8 && !tried_xcrun {
+            if host_probe_xcrun(base, os, probe.xcrun_mode) is .Some(value) {
+                return .Some(value)
+            }
+        }
+        return .None
+    }
+
+    if link_first_in_dirs_style(path_dirs, base, style) is .Some(value) {
+        return .Some(value)
+    }
+    if kind is ToolKind.LinuxPerf && os == 0u8 {
+        return host_find_linux_tools_perf(probe.linux_tools_root)
+    }
+    if kind is ToolKind.Plain && os == 1u8 {
+        return host_probe_xcrun(base, os, probe.xcrun_mode)
+    }
+    Option.None
+}
+
+/// Locate external tool `base` on the live host, pairing LLVM tools with `cc_path`.
+pub fn find_host_tool_for_cc(base: str, kind: ToolKind, cc_path: str) -> Option<str> needs { std.os.Libc } {
+    let os = std.os.target_os()
+    let win_dirs: Option<Vec<str>> = if os == 2u8 { Option.Some(windows_llvm_dirs()) } else { Option.None }
+    let probe = HostToolProbe {
+        os,
+        path_env: env_text("PATH"),
+        llvm_bin: env_text("BLOOD_LLVM_BIN").trim(),
+        cc_path: cc_path.clone(),
+        extra_llvm_dirs: win_dirs,
+        xcrun_mode: if os == 1u8 { XcrunProbe.Live } else { XcrunProbe.Disabled },
+    }
+    find_host_tool_with(base, kind, probe)
+}
+
+/// Locate external tool `base` on the live host (uses `cc_program()` for LLVM tool kinds).
+pub fn find_host_tool(base: str, kind: ToolKind) -> Option<str> needs { std.os.Libc } {
+    let cc = match kind {
+        ToolKind.Llvm | ToolKind.LlvmMatchCc => cc_program()
+        ToolKind.Plain | ToolKind.LinuxPerf => ""
+    }
+    find_host_tool_for_cc(base, kind, cc)
+}
+
+/// One-line OS-specific install hint for a missing external tool `base`.
+pub fn host_tool_install_hint_for(target_os: u8, base: str) -> str {
+    if target_os == 1u8 {
+        if base == "llvm-objdump" || base == "llvm-profdata" || base == "llvm-cov" {
+            return "install Xcode Command Line Tools (`xcode-select --install`) or `brew install llvm` (or set BLOOD_LLVM_BIN)"
+        }
+        if base.starts_with("llvm-") {
+            return "install with `brew install llvm` (or set BLOOD_LLVM_BIN=/opt/homebrew/opt/llvm/bin)"
+        }
+        if base == "samply" { return "install with `brew install samply` (or `cargo install samply`)" }
+        if base == "xctrace" { return "install Xcode and select it with `xcode-select --switch /Applications/Xcode.app`" }
+        if base == "sample" || base == "atos" || base == "otool" || base == "dsymutil" {
+            return "install Xcode Command Line Tools (`xcode-select --install`)"
+        }
+        if base == "perf" { return "`perf` is Linux-only; macOS uses `/usr/bin/sample` or `xctrace`" }
+        return "install `$base` and ensure it is on PATH"
+    }
+    if target_os == 0u8 {
+        if base.starts_with("llvm-") {
+            return "install with your package manager (e.g. `apt install llvm` or `dnf install llvm`) or set BLOOD_LLVM_BIN"
+        }
+        if base == "perf" {
+            let hint = "install with `apt install linux-tools-common linux-tools-$(uname -r)`"
+            hint.push(" (or `dnf install perf`; on WSL 2, use `linux-tools-generic`")
+            hint.push(" or build `perf` from the WSL 2 kernel)")
+            return hint
+        }
+        if base == "samply" { return "install with `cargo install samply`" }
+        if base == "addr2line" { return "install with `apt install binutils` (or `dnf install binutils`)" }
+        return "install `$base` and ensure it is on PATH"
+    }
+    if target_os == 2u8 {
+        if base.starts_with("llvm-") {
+            return "install with `winget install LLVM.LLVM` (or `scoop install llvm`) or set BLOOD_LLVM_BIN"
+        }
+        if base == "samply" { return "install with `cargo install samply`" }
+        return "install `$base` and ensure it is on PATH"
+    }
+    "tool `$base` is unavailable on this host target"
+}
+
+/// One-line install hint for missing tool `base` on the running host OS.
+pub fn host_tool_install_hint(base: str) -> str {
+    host_tool_install_hint_for(std.os.target_os(), base)
+}

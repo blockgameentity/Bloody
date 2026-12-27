@@ -1,0 +1,999 @@
+/// Temp-read queries, per-site release resolution (`plan_releases`), unwind ordering
+/// (`plan_unwind_order`), and drop/restore action planning (`plan_actions`) for `plan.blood`.
+namespace blood.own;
+
+/// Operand scan mode shared by `plan_used_temps`, `plan_op_reads_temp`, and `plan_op_names_slot`.
+/// - `MarkUsed`: sets `used[temp] = true` for every read temp (including place roots and
+///   `Step.Element` indices) and returns `false`.
+/// - `ReadsTemp`: returns `true` on the first read temp equal to `want`.
+/// - `NamesSlot`: returns `true` on the first read or defined operand (`dst` temps, `Bind.local`,
+///   `Callee.Local` call targets, and place roots only, never `Step.Element` indices) mapped to `slot` via `env`.
+@derive(Copy, Eq)
+priv enum PlanOpQuery {
+    MarkUsed
+    ReadsTemp { want: blood.cfg.TempId }
+    NamesSlot { slot: u64 }
+}
+
+@inline
+priv fn plan_place_scan_temps(g: blood.cfg.Cfg, place: blood.cfg.PlaceId, want: Option<blood.cfg.TempId>, mut used: Vec<bool>) -> bool {
+    let pi = blood.Ordinal.index(place)
+    if g.places.rows[pi].root is blood.cfg.Root.Temp { temp } {
+        match want {
+            .Some(w) => if temp == w { return true }
+            .None => used[blood.Ordinal.index(temp)] = true
+        }
+    }
+    let slen = g.places.rows[pi].steps.len()
+    for si in 0..slen {
+        if g.places.rows[pi].steps[si] is blood.cfg.Step.Element { at } {
+            match want {
+                .Some(w) => if at == w { return true }
+                .None => used[blood.Ordinal.index(at)] = true
+            }
+        }
+    }
+    false
+}
+
+@inline
+priv fn plan_place_reads_temp(g: blood.cfg.Cfg, place: blood.cfg.PlaceId, want: blood.cfg.TempId) -> bool {
+    let empty: Vec<bool> = []
+    plan_place_scan_temps(g, place, Option.Some(want), mut empty)
+}
+
+@inline
+priv fn plan_scan_temp(env: Option<view blood.cfg.WriteEnv>, temp: blood.cfg.TempId, query: PlanOpQuery, mut used: Vec<bool>) -> bool {
+    match query {
+        PlanOpQuery.MarkUsed => { used[blood.Ordinal.index(temp)] = true; false }
+        PlanOpQuery.ReadsTemp { want } => temp == want
+        PlanOpQuery.NamesSlot { slot } => env is .Some(e) && e.temp_slots.len() > 0 && plan_temp_is_slot(e, temp, slot)
+    }
+}
+
+@inline
+priv fn plan_scan_place(g: blood.cfg.Cfg, env: Option<view blood.cfg.WriteEnv>, place: blood.cfg.PlaceId, query: PlanOpQuery, mut used: Vec<bool>) -> bool {
+    match query {
+        PlanOpQuery.MarkUsed => plan_place_scan_temps(g, place, Option.None, mut used)
+        PlanOpQuery.ReadsTemp { want } => plan_place_scan_temps(g, place, Option.Some(want), mut used)
+        PlanOpQuery.NamesSlot { slot } => env is .Some(e) && plan_place_slot(g, e, place) is .Some(value) && value == slot
+    }
+}
+
+@inline
+priv fn plan_scan_args(g: blood.cfg.Cfg, env: Option<view blood.cfg.WriteEnv>, args: Vec<blood.cfg.Arg>, query: PlanOpQuery, mut used: Vec<bool>) -> bool {
+    for ai in 0..args.len() {
+        let hit = match args[ai] {
+            blood.cfg.Arg.Site { site } => plan_scan_place(g, env, g.use_site(site).place, query, mut used)
+            blood.cfg.Arg.Temp { temp } => plan_scan_temp(env, temp, query, mut used)
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Single exhaustive `Op` operand scan backing `plan_used_temps`, `plan_op_reads_temp`, and
+/// `plan_op_names_slot` with zero heap allocation.
+@inline
+priv fn plan_op_scan(g: blood.cfg.Cfg, env: Option<view blood.cfg.WriteEnv>, oi: u64, query: PlanOpQuery, mut used: Vec<bool>) -> bool {
+    let include_defs = query is PlanOpQuery.NamesSlot
+    match g.ops.rows[oi] {
+        blood.cfg.Op.SpliceMut { site } => plan_scan_place(g, env, g.use_site(site).place, query, mut used)
+        blood.cfg.Op.Read { dst, site, .. } => plan_scan_place(g, env, g.use_site(site).place, query, mut used) || (include_defs && plan_scan_temp(env, dst, query, mut used))
+        blood.cfg.Op.Fill { dst, src, .. } => plan_scan_place(g, env, dst, query, mut used) || plan_scan_temp(env, src, query, mut used)
+        blood.cfg.Op.Bind { local, site, .. } => {
+            let hits_local = match query { PlanOpQuery.NamesSlot { slot } => blood.Ordinal.index(local) == slot, _ => false }
+            hits_local || plan_scan_place(g, env, g.use_site(site).place, query, mut used)
+        }
+        blood.cfg.Op.Make { dst, parts, .. } => {
+            if include_defs {
+                match env {
+                    .Some(e) => if e.temp_slots.len() == 0 { return false }
+                    .None => return false
+                }
+            }
+            if include_defs && plan_scan_temp(env, dst, query, mut used) { return true }
+            for pi in 0..parts.len() { if plan_scan_temp(env, parts[pi], query, mut used) { return true } }
+            false
+        }
+        blood.cfg.Op.Call { dst, callee, args, .. } => {
+            if include_defs {
+                if plan_scan_temp(env, dst, query, mut used) { return true }
+                if callee is blood.Callee.Local { local } && query is PlanOpQuery.NamesSlot { slot } && local.to_u64() == slot { return true }
+            }
+            plan_scan_args(g, env, args, query, mut used)
+        }
+        blood.cfg.Op.Intrinsic { dst, args, .. } | blood.cfg.Op.Pure { dst, args, .. } => {
+            if include_defs && plan_scan_temp(env, dst, query, mut used) { return true }
+            plan_scan_args(g, env, args, query, mut used)
+        }
+        blood.cfg.Op.Closure { dst, captures, .. } => {
+            if include_defs && plan_scan_temp(env, dst, query, mut used) { return true }
+            for ci in 0..captures.len() { if plan_scan_place(g, env, g.use_site(captures[ci]).place, query, mut used) { return true } }
+            false
+        }
+        blood.cfg.Op.Assert { cond, .. } => plan_scan_temp(env, cond, query, mut used)
+        blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd => false
+    }
+}
+
+priv fn plan_used_temps(g: blood.cfg.Cfg) -> Vec<bool> {
+    let used = Vec.filled(g.temps.rows.len(), false)
+    for oi in 0..g.ops.rows.len() {
+        let _ = plan_op_scan(g, Option.None, oi, PlanOpQuery.MarkUsed, mut used)
+    }
+    for bi in 0..g.blocks.rows.len() {
+        if blood.cfg.temp_term(g.blocks.rows[bi].term) is .Some(value) { used[blood.Ordinal.index(value)] = true }
+    }
+    used
+}
+
+priv fn plan_op_reads_temp(g: blood.cfg.Cfg, oi: u64, want: blood.cfg.TempId) -> bool {
+    let empty: Vec<bool> = []
+    plan_op_scan(g, Option.None, oi, PlanOpQuery.ReadsTemp { want }, mut empty)
+}
+
+priv fn plan_returned_temps(g: blood.cfg.Cfg) -> Vec<bool> {
+    let ret = Vec.filled(g.temps.rows.len(), false)
+    for bi in 0..g.blocks.rows.len() {
+        if g.blocks.rows[bi].term is blood.cfg.Term.Return { value } { ret[blood.Ordinal.index(value)] = true }
+    }
+    ret
+}
+
+priv fn plan_local_loans_table(g: blood.cfg.Cfg, p: blood.cfg.Plan) -> Vec<u32> {
+    let nl = g.locals.rows.len()
+    let out = Vec.filled(nl, std.u32.MAX)
+    for i in 0..p.loans.rows.len() {
+        if p.loans.rows[i].kind is blood.LoanKind.View && p.loans.rows[i].holder is .Some(value) {
+            if g.place_view(value).root is blood.cfg.Root.Local { local } {
+                let li = blood.Ordinal.index(local)
+                if li < nl && out[li] == std.u32.MAX { out[li] = i.to_u32() }
+            }
+        }
+    }
+    out
+}
+
+/// One release per use site. A `DropAfter` becomes the take, copy or read its consumer needs.
+/// A take of an indexed element by a plain read (Probe B's `let r = rows[i]`) reads it under
+/// the mut loan flow minted for that site, and the refill replaces it in place: a slot can
+/// hold no hole through an index, so the element is never moved out. When the read value is
+/// returned it is copied instead, since a body never returns a borrowed register. A windowed
+/// `BufGet` buffer site is read for the same reason.
+priv fn plan_releases(g: blood.cfg.Cfg, mode: ModeResult, flow: FlowResult, facts: blood.Facts, windowed: Vec<bool>, ret_temps: Vec<bool>, mut p: blood.cfg.Plan) -> Map<blood.cfg.Point, Vec<blood.cfg.PlaceId>> {
+    let has_drop_after = false
+    for i in 0..facts.release.rows.len() {
+        if facts.release.rows[i] is blood.Release.DropAfter { has_drop_after = true; break }
+    }
+    let used: Vec<bool> = if has_drop_after { plan_used_temps(g) } else { [] }
+    let has_take_elem = flow.take_elem_ops.len() > 0
+    let transferred = Map.new<blood.cfg.Point, Vec<blood.cfg.PlaceId>>()
+    for i in 0..g.uses.rows.len() {
+        let release = if i < facts.release.rows.len() { facts.release.rows[i] } else if g.uses.rows[i].how is blood.cfg.Use.Copy { blood.Release.Copy } else { blood.Release.Take }
+        let use_op = g.uses.rows[i].op
+        let use_place = g.uses.rows[i].place
+        if release is blood.Release.DropAfter {
+            let consumer = if i < mode.rpo.use_consumer.len() { mode.rpo.use_consumer[i] } else { use_op }
+            let retained = match g.op_view(consumer) {
+                blood.cfg.Op.Read { dst, .. } => used[blood.Ordinal.index(dst)]
+                blood.cfg.Op.Bind => true
+                _ => false
+            }
+            release = if retained { if g.place_view(use_place).steps.len() == 0 { blood.Release.Take } else { blood.Release.Copy } } else { blood.Release.Read }
+            if release is blood.Release.Take {
+                transferred.push_entry<blood.cfg.Point, blood.cfg.PlaceId>(blood.cfg.Point.AfterOp { op: consumer }, use_place)
+            }
+        }
+        let uoi = blood.Ordinal.index(use_op)
+        let elem_read = has_take_elem && flow.take_elem_ops.contains(use_op) && g.ops.rows[uoi] is blood.cfg.Op.Read
+        let window = i < windowed.len() && windowed[i]
+        let lowered = if !(release is blood.Release.Take) || !(elem_read || window) { release }
+            else if elem_read && g.ops.rows[uoi] is blood.cfg.Op.Read { dst, .. } && ret_temps[blood.Ordinal.index(dst)] { blood.Release.Copy }
+            else { blood.Release.Read }
+        p.release.append(lowered)
+    }
+    transferred
+}
+
+/// Drops and arena restores, which `plan_slots` publishes after every loan end in this order.
+/// `unknown[i]` is `drops[i]`'s first enum step whose variant is not known where it drops, and
+/// whether dropping that enum whole there would kill a live loan (`plan_drop_unknown`).
+priv struct PlanActs {
+    priv drops: Vec<blood.cfg.Drop>
+    priv restores: Vec<blood.cfg.ArenaRestore>
+    priv unknown: Vec<Option<(u64, bool)>> = []
+    /// Parallel to drops when nonempty: these drops must be checked by S2 or deferred.
+    priv requires_s2: Vec<bool> = []
+}
+
+@inline
+priv fn plan_temp_is_slot(env: blood.cfg.WriteEnv, temp: blood.cfg.TempId, slot: u64) -> bool {
+    match env.temp_slots.get_cloned(temp) {
+        .Some(value) => value.to_u64() == slot
+        .None => false
+    }
+}
+
+@inline
+priv fn plan_site_is_slot(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, site: blood.cfg.UseId, slot: u64) -> bool {
+    plan_place_slot(g, env, g.use_site(site).place) is .Some(value) && value == slot
+}
+
+/// Which slot op `oi` names in any operand: a site, a place, a local, or a join temp's slot.
+priv fn plan_op_names_slot(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: u64, slot: u64) -> bool {
+    let empty: Vec<bool> = []
+    plan_op_scan(g, Option.Some(env), oi, PlanOpQuery.NamesSlot { slot }, mut empty)
+}
+
+/// Whether a store later in the drop's block overwrites the dropped place with nothing naming
+/// the slot in between. That store finds the old value in place and replaces it, so
+/// the drop would free it a second time. A slot a closure captures can change at any call.
+priv fn plan_store_overwrites(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: PlanOrder, captured: Vec<bool>, slot: u64, steps: Vec<blood.cfg.Step>, at: blood.cfg.Point) -> bool {
+    if slot < captured.len() && captured[slot] { return false }
+    let (bi, from): (u64, u64) = match at {
+        blood.cfg.Point.BlockEntry { block } => (blood.Ordinal.index(block), 0u64)
+        blood.cfg.Point.BeforeOp { op } => if blood.Ordinal.index(op) < ix.op_block.len() && ix.op_block[blood.Ordinal.index(op)] is .Some(value) { (value, ix.op_pos[blood.Ordinal.index(op)]) } else { return false }
+        blood.cfg.Point.AfterOp { op } => if blood.Ordinal.index(op) < ix.op_block.len() && ix.op_block[blood.Ordinal.index(op)] is .Some(value) { (value, ix.op_pos[blood.Ordinal.index(op)] + 1) } else { return false }
+        blood.cfg.Point.BeforeTerm => return false
+    }
+    if bi >= g.blocks.rows.len() { return false }
+    let olen = g.blocks.rows[bi].ops.len()
+    for k in from..olen {
+        let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, .. } => {
+                if plan_place_slot(g, env, dst) is .Some(value) && value == slot {
+                    let tsteps = g.place_view(dst).steps
+                    return plan_direct(tsteps) && plan_steps_prefix(tsteps, steps)
+                }
+            }
+            blood.cfg.Op.Bind { local, site, .. } => if blood.Ordinal.index(local) == slot {
+                return !plan_site_is_slot(g, env, site, slot)
+            }
+            _ => ()
+        }
+        if plan_op_names_slot(g, env, oi, slot) { return false }
+    }
+    false
+}
+
+/// The owner drops live chose, on the planned graph's slots and blocks, less those a move
+/// already ended and those a later store overwrites; then each `Return`/`Raise`/`Interrupt`
+/// (`mode_is_exit_term`) block's arena restores, innermost first.
+/// Drops sharing a point run as a scope unwinds: a slot holding a loan before a slot it
+/// borrows, otherwise the later slot first (Rust's reverse declaration order). `verify_bir_own`
+/// reads a lender's drop while a holder's slot still holds its loan as `LenderKilled`
+/// (`inst_hit_answers`'s `jobs` viewing `w_buf`, both dead after the same op).
+@inline
+priv fn plan_pt_key(at: blood.cfg.Point, nb: u64, no: u64) -> u64 {
+    match at {
+        blood.cfg.Point.BlockEntry { block } => blood.Ordinal.index(block)
+        blood.cfg.Point.BeforeTerm { block } => nb + blood.Ordinal.index(block)
+        blood.cfg.Point.BeforeOp { op } => 2u64 * nb + blood.Ordinal.index(op)
+        blood.cfg.Point.AfterOp { op } => 2u64 * nb + no + blood.Ordinal.index(op)
+    }
+}
+
+priv fn plan_heap_push(mut h: Vec<u32>, val: u32) {
+    let i = h.len()
+    h.push(val)
+    while i > 0 {
+        let p = (i - 1) >> 1
+        if h[p] >= h[i] { break }
+        let tmp = h[p]; h[p] = h[i]; h[i] = tmp
+        i = p
+    }
+}
+
+priv fn plan_heap_pop(mut h: Vec<u32>) -> u32 {
+    let top = h[0]
+    let last_idx = h.len() - 1
+    let last = h[last_idx]
+    h.truncate(last_idx)
+    if last_idx > 0 {
+        h[0] = last
+        let i: u64 = 0
+        loop {
+            let l = (i << 1) + 1
+            if l >= last_idx { break }
+            let r = l + 1
+            let best = if r < last_idx && h[r] > h[l] { r } else { l }
+            if h[i] >= h[best] { break }
+            let tmp = h[i]; h[i] = h[best]; h[best] = tmp
+            i = best
+        }
+    }
+    top
+}
+
+priv fn plan_sort_desc_u32(mut xs: Vec<u32>) {
+    let n = xs.len()
+    if n <= 1 { return }
+    if n <= 32 {
+        for i in 1..n {
+            let key = xs[i]
+            let j = i
+            while j > 0 && xs[j - 1] < key { xs[j] = xs[j - 1]; j -= 1 }
+            xs[j] = key
+        }
+        return
+    }
+    xs.sort()
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo < hi { let t = xs[lo]; xs[lo] = xs[hi]; xs[hi] = t; lo += 1; hi -= 1 }
+}
+
+priv const UNWIND_EDGE_SET_THRESHOLD: u64 = 16
+
+/// Point-grouped drops stored as intrusive singly linked lists in first-appearance order.
+priv struct PlanDropGroups {
+    priv head: Vec<u32>
+    priv tail: Vec<u32>
+    priv len: Vec<u32>
+    priv next: Vec<u32>
+    priv max_len: u32
+}
+
+/// Appends drop `idx` to group `gid` (`None` starts a new singleton group), returning the
+/// group index.
+@inline
+priv fn plan_drop_group_add(mut groups: PlanDropGroups, gid: Option<u64>, idx: u64) -> u32 {
+    let i32 = idx.to_u32()
+    if gid is .Some(existing) {
+        groups.next[groups.tail[existing].to_u64()] = i32
+        groups.tail[existing] = i32
+        let nl = groups.len[existing] + 1u32
+        groups.len[existing] = nl
+        if nl > groups.max_len { groups.max_len = nl }
+        return existing.to_u32()
+    }
+    let new_gid = groups.head.len().to_u32()
+    groups.head.push(i32)
+    groups.tail.push(i32)
+    groups.len.push(1u32)
+    new_gid
+}
+
+/// Groups `drops` by `plan_pt_key`, using a linear scan on the sparse fast path
+/// (`nd <= 16 && npts > 64`) to avoid allocating an `O(npts)` table. Out-of-range keys
+/// (`pk >= npts`) are never merged and stay in singleton groups.
+priv fn plan_group_drops(drops: Vec<blood.cfg.Drop>, nb: u64, no: u64) -> PlanDropGroups {
+    let nd = drops.len()
+    let npts = 2u64 * nb + 2u64 * no
+    let groups = PlanDropGroups {
+        head: Vec.with_capacity(nd),
+        tail: Vec.with_capacity(nd),
+        len: Vec.with_capacity(nd),
+        next: Vec.filled(nd, std.u32.MAX),
+        max_len: 1u32,
+    }
+    if nd <= 16 && npts > 64 {
+        let g_pt: Vec<u64> = Vec.with_capacity(nd)
+        for i in 0..nd {
+            let pk = plan_pt_key(drops[i].at, nb, no)
+            let found: Option<u64> = if pk < npts {
+                for j in 0..g_pt.len() { if g_pt[j] == pk { break .Some(j) } } else { .None }
+            } else { .None }
+            let _ = plan_drop_group_add(mut groups, found, i)
+            if found is .None { g_pt.push(pk) }
+        }
+    } else {
+        let pt_group: Vec<u32> = Vec.filled(npts, std.u32.MAX)
+        for i in 0..nd {
+            let pk = plan_pt_key(drops[i].at, nb, no)
+            let found: Option<u64> = if pk < npts && pt_group[pk] != std.u32.MAX { .Some(pt_group[pk].to_u64()) } else { .None }
+            let gid = plan_drop_group_add(mut groups, found, i)
+            if found is .None && pk < npts { pt_group[pk] = gid }
+        }
+    }
+    groups
+}
+
+/// Inserts directed edge `hs -> ls` if absent, promoting from per-slot linear deduplication to
+/// `seen_edges` once `lenders_of[hs]` reaches `UNWIND_EDGE_SET_THRESHOLD`.
+priv fn plan_unwind_add_edge(mut lenders_of: Vec<Vec<u32>>, mut seen_edges: Set<u64>, mut use_set: bool, hs: u64, ls: u64) {
+    let ls32 = ls.to_u32()
+    let is_new = if use_set {
+        seen_edges.insert((hs << 32) | ls)
+    } else if lenders_of[hs].len() >= UNWIND_EDGE_SET_THRESHOLD {
+        use_set = true
+        for s_i in 0..lenders_of.len() {
+            for e_i in 0..lenders_of[s_i].len() {
+                let _ = seen_edges.insert((s_i << 32) | lenders_of[s_i][e_i].to_u64())
+            }
+        }
+        seen_edges.insert((hs << 32) | ls)
+    } else {
+        for e_i in 0..lenders_of[hs].len() {
+            if lenders_of[hs][e_i] == ls32 { break false }
+        } else { true }
+    }
+    if is_new { lenders_of[hs].push(ls32) }
+}
+
+/// Builds deduplicated `holder -> lender` adjacency lists restricted to slots participating in at
+/// least one multi-drop group. Returns `[]` when no loan adds an ordering edge.
+priv fn plan_unwind_lenders(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, facts: blood.Facts, drops: Vec<blood.cfg.Drop>, groups: PlanDropGroups, ns_lim: u64) -> Vec<Vec<u32>> {
+    let nloans = facts.loans.rows.len()
+    if nloans == 0 { return [] }
+    let in_multi: Vec<bool> = Vec.filled(ns_lim, false)
+    for gid in 0..groups.head.len() {
+        if groups.len[gid] < 2u32 { continue }
+        let cur = groups.head[gid]
+        while cur != std.u32.MAX {
+            in_multi[drops[cur.to_u64()].slot.to_u64()] = true
+            cur = groups.next[cur.to_u64()]
+        }
+    }
+    let lenders_of: Vec<Vec<u32>> = []
+    let seen_edges = Set.new<u64>()
+    let use_set = false
+    for li in 0..nloans {
+        let .Some(h) = facts.loans.rows[li].holder else { continue }
+        let .Some(hs) = plan_place_slot(g, env, h) else { continue }
+        if hs >= ns_lim || !in_multi[hs] { continue }
+        let lenders_len = facts.loans.rows[li].lenders.len()
+        for lj in 0..lenders_len {
+            let l = facts.loans.rows[li].lenders[lj]
+            if plan_place_slot(g, env, l) is .Some(ls) && ls != hs && ls < ns_lim && in_multi[ls] {
+                if lenders_of.len() == 0 { lenders_of = Vec.filled(ns_lim, Vec.new<u32>()) }
+                plan_unwind_add_edge(mut lenders_of, mut seen_edges, mut use_set, hs, ls)
+            }
+        }
+    }
+    lenders_of
+}
+
+/// Emits a two-drop, edge-free point group starting at `a`: larger slot first, preserving original
+/// drop order on equal slots.
+@inline
+priv fn plan_push_two_drops(drops: Vec<blood.cfg.Drop>, next: Vec<u32>, a: u64, mut out: Vec<u64>) {
+    let b = next[a].to_u64()
+    if drops[a].slot >= drops[b].slot { out.push(a); out.push(b) }
+    else { out.push(b); out.push(a) }
+}
+
+/// Appends every drop index chained on `slot` in original appearance order.
+@inline
+priv fn plan_push_slot_drops(slot_head: Vec<u32>, s_next: Vec<u32>, slot: u64, mut out: Vec<u64>) {
+    let d = slot_head[slot]
+    while d != std.u32.MAX { out.push(d.to_u64()); d = s_next[d.to_u64()] }
+}
+
+/// Exact O(D + L + sum(K log K + E_group)) topological unwind ordering:
+/// preserves first-appearance point-group order, prefers unheld drops with largest `slot`
+/// (breaking ties by smallest original drop index), and falls back to largest `slot` (smallest
+/// drop index) on hold cycles.
+priv fn plan_unwind_order(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, facts: blood.Facts, drops: Vec<blood.cfg.Drop>) -> Vec<u64> {
+    let nd = drops.len()
+    if nd == 0 { return [] }
+    if nd == 1 { return [0u64] }
+    let groups = plan_group_drops(drops, g.blocks.rows.len(), g.ops.rows.len())
+    let out: Vec<u64> = Vec.with_capacity(nd)
+    if groups.max_len < 2u32 {
+        for i in 0..nd { out.push(i) }
+        return out
+    }
+    let ns_lim = env.header.slots.len()
+    for gid in 0..groups.head.len() {
+        if groups.len[gid] < 2u32 { continue }
+        let cur = groups.head[gid]
+        while cur != std.u32.MAX {
+            let s = drops[cur.to_u64()].slot.to_u64()
+            if s + 1 > ns_lim { ns_lim = s + 1 }
+            cur = groups.next[cur.to_u64()]
+        }
+    }
+    let lenders_of = plan_unwind_lenders(g, env, facts, drops, groups, ns_lim)
+    let has_any_edge = lenders_of.len() > 0
+    if !has_any_edge && groups.max_len == 2u32 {
+        for gid in 0..groups.head.len() {
+            let a = groups.head[gid].to_u64()
+            if groups.len[gid] == 1u32 { out.push(a) }
+            else { plan_push_two_drops(drops, groups.next, a, mut out) }
+        }
+        return out
+    }
+    let stamp: Vec<u32> = Vec.filled(ns_lim, 0u32)
+    let slot_head: Vec<u32> = Vec.filled(ns_lim, std.u32.MAX)
+    let slot_tail: Vec<u32> = Vec.filled(ns_lim, std.u32.MAX)
+    let s_next: Vec<u32> = Vec.filled(nd, std.u32.MAX)
+    let in_deg: Vec<u32> = if has_any_edge { Vec.filled(ns_lim, 0u32) } else { [] }
+    let emitted: Vec<bool> = if has_any_edge { Vec.filled(ns_lim, false) } else { [] }
+    let uniq_slots: Vec<u32> = []
+    let ready_heap: Vec<u32> = []
+    let all_heap: Vec<u32> = []
+    let epoch: u32 = 0
+    for gid in 0..groups.head.len() {
+        let gl = groups.len[gid]
+        if gl == 1u32 {
+            out.push(groups.head[gid].to_u64())
+            continue
+        }
+        if !has_any_edge && gl == 2u32 {
+            plan_push_two_drops(drops, groups.next, groups.head[gid].to_u64(), mut out)
+            continue
+        }
+        epoch = epoch + 1u32
+        uniq_slots.truncate(0)
+        let cur = groups.head[gid]
+        while cur != std.u32.MAX {
+            let di = cur.to_u64()
+            let s = drops[di].slot.to_u64()
+            if stamp[s] != epoch {
+                stamp[s] = epoch
+                slot_head[s] = cur
+                slot_tail[s] = cur
+                uniq_slots.push(s.to_u32())
+                if has_any_edge { in_deg[s] = 0u32; emitted[s] = false }
+            } else {
+                s_next[slot_tail[s].to_u64()] = cur
+                slot_tail[s] = cur
+            }
+            s_next[di] = std.u32.MAX
+            cur = groups.next[di]
+        }
+        let group_has_edge = false
+        if has_any_edge {
+            for ui in 0..uniq_slots.len() {
+                let hs = uniq_slots[ui].to_u64()
+                for lj in 0..lenders_of[hs].len() {
+                    let ls = lenders_of[hs][lj].to_u64()
+                    if stamp[ls] == epoch {
+                        in_deg[ls] = in_deg[ls] + 1u32
+                        group_has_edge = true
+                    }
+                }
+            }
+        }
+        if !group_has_edge {
+            plan_sort_desc_u32(mut uniq_slots)
+            for ui in 0..uniq_slots.len() {
+                plan_push_slot_drops(slot_head, s_next, uniq_slots[ui].to_u64(), mut out)
+            }
+        } else {
+            ready_heap.truncate(0)
+            all_heap.truncate(0)
+            for ui in 0..uniq_slots.len() {
+                let s = uniq_slots[ui]
+                plan_heap_push(mut all_heap, s)
+                if in_deg[s.to_u64()] == 0u32 { plan_heap_push(mut ready_heap, s) }
+            }
+            let rem = uniq_slots.len()
+            while rem > 0 {
+                let chosen: u32 = 0u32
+                if ready_heap.len() > 0 {
+                    chosen = plan_heap_pop(mut ready_heap)
+                    if emitted[chosen.to_u64()] { continue }
+                } else {
+                    loop {
+                        let cand = plan_heap_pop(mut all_heap)
+                        if !emitted[cand.to_u64()] { chosen = cand; break }
+                    }
+                }
+                let cs = chosen.to_u64()
+                emitted[cs] = true
+                rem -= 1
+                plan_push_slot_drops(slot_head, s_next, cs, mut out)
+                for lj in 0..lenders_of[cs].len() {
+                    let ls = lenders_of[cs][lj].to_u64()
+                    if stamp[ls] == epoch && !emitted[ls] {
+                        in_deg[ls] = in_deg[ls] - 1u32
+                        if in_deg[ls] == 0u32 { plan_heap_push(mut ready_heap, ls.to_u32()) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Each place's path in `domains.tree`: the graph's own places, then the leaf places the plan
+/// materializes (`plan_leaf_places`), as `plan_facts` names them.
+priv fn plan_place_paths(g: blood.cfg.Cfg, domains: BodyDomains) -> Vec<u32> {
+    let leaves = plan_leaf_places(g, domains)
+    let cap = g.places.rows.len()
+    for lp in leaves {
+        let li = blood.Ordinal.index(lp)
+        if li + 1 > cap { cap = li + 1 }
+    }
+    let out: Vec<u32> = Vec.filled(cap, std.u32.MAX)
+    for i in 0..g.places.rows.len() {
+        let pi = blood.Ordinal.index(g.places.rows[i].path)
+        if pi < domains.tree.cfg_to_own.len() { out[i] = blood.Ordinal.index(domains.tree.cfg_to_own[pi]).to_u32() }
+    }
+    for i in 0..domains.leaves.len() {
+        out[blood.Ordinal.index(leaves[i])] = blood.Ordinal.index(domains.leaves[i].path).to_u32()
+    }
+    out
+}
+
+/// A drop of `path` at `at` through an enum whose variant is not known there (`variant_known`):
+/// its first such step, and whether a drop of that enum whole would kill a live loan. Live frees
+/// a lending local leaf by leaf (`mode_lending_locals`); when the plan keeps the slot owning, such
+/// a leaf drop would project a variant it may not hold, so `plan_slots` drops the
+/// enum whole by its tag instead.
+priv fn plan_drop_unknown(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flow: FlowResult, live: LiveResult, path: Option<OwnPathId>, steps: u64, at: blood.cfg.Point) -> Option<(u64, bool)> {
+    if steps == 0 { return .None }
+    let .Some(own) = path else { return .None }
+    let p_idx = blood.Ordinal.index(own)
+    if domains.tree.paths[p_idx].steps.len() != steps { return .None }
+    let has_vf = false
+    for k in 0..steps { if domains.tree.paths[p_idx].steps[k] is blood.PathStep.VariantField { has_vf = true; break } }
+    if !has_vf { return .None }
+    let p = domains.tree.paths[p_idx]
+    let (block, count): (blood.cfg.BlockId, u64) = match at {
+        blood.cfg.Point.BlockEntry { block } => (block, 0u64)
+        blood.cfg.Point.BeforeTerm { block } => (block, g.block_view(block).ops.len())
+        blood.cfg.Point.BeforeOp { op } => (mode.rpo.op_block[blood.Ordinal.index(op)], plan_op_pos(g, mode, op))
+        blood.cfg.Point.AfterOp { op } => (mode.rpo.op_block[blood.Ordinal.index(op)], plan_op_pos(g, mode, op) + 1)
+    }
+    for k in 0..p.steps.len() {
+        if !(p.steps[k] is blood.PathStep.VariantField) || variant_known(g, domains, mode, block, count, own, k) { continue }
+        let prefix = own
+        for _ in k..p.steps.len() { prefix = domains.tree.paths[blood.Ordinal.index(prefix)].up ?? return .None }
+        return .Some((k, plan_drop_kills_loan(g, domains, flow, live, prefix, at)))
+    }
+    Option.None
+}
+priv fn plan_op_pos(g: blood.cfg.Cfg, mode: ModeResult, op: blood.cfg.OpId) -> u64 {
+    let ops = g.block_view(mode.rpo.op_block[blood.Ordinal.index(op)]).ops
+    for i in 0..ops.len() { if ops[i] == op { return i } }
+    ops.len()
+}
+
+/// Whether `op` is a synthetic payload-unwrap `Op.Read` prepended by `lower_fallible`
+/// (`lower_payload`) onto a `Term.Fallible` successor block, extracting `dst` or `c.error` from
+/// the lowered `Result` temp `w` (`>= source.temps.rows.len()`). `write_place_needs_stage` is
+/// `false` for `[Step.VariantField]`, so it never stages or touches any slot.
+priv fn plan_is_fallible_unwrap(source: blood.cfg.Cfg, g: blood.cfg.Cfg, op: blood.cfg.OpId) -> bool {
+    let oi = blood.Ordinal.index(op)
+    if oi < source.ops.rows.len() || oi >= g.ops.rows.len() { return false }
+    let blood.cfg.Op.Read { site, .. } = g.ops.rows[oi] else { return false }
+    let si = blood.Ordinal.index(site)
+    if si >= g.uses.rows.len() { return false }
+    let pi = blood.Ordinal.index(g.uses.rows[si].place)
+    if pi >= g.places.rows.len() { return false }
+    g.places.rows[pi].root is blood.cfg.Root.Temp { temp }
+        && blood.Ordinal.index(temp) >= source.temps.rows.len()
+        && g.places.rows[pi].steps.len() == 1
+        && g.places.rows[pi].steps[0] is blood.cfg.Step.VariantField
+}
+
+/// Advances past leading `lower_payload` unwrap reads on `block`, returning
+/// `AfterOp { op: ops[k - 1] }` when at least one was skipped, else `BlockEntry { block }`.
+priv fn plan_entry_after_unwrap(source: blood.cfg.Cfg, g: blood.cfg.Cfg, block: blood.cfg.BlockId) -> blood.cfg.Point {
+    let bi = blood.Ordinal.index(block)
+    if bi >= g.blocks.rows.len() { return blood.cfg.Point.BlockEntry { block } }
+    let ops = g.blocks.rows[bi].ops
+    let k: u64 = 0
+    while k < ops.len() && plan_is_fallible_unwrap(source, g, ops[k]) { k += 1 }
+    if k > 0 { blood.cfg.Point.AfterOp { op: ops[k - 1] } } else { blood.cfg.Point.BlockEntry { block } }
+}
+
+@inline
+priv fn is_empty_unreachable(blk: blood.cfg.Block) -> bool { blk.ops.len() == 0 && blk.term is blood.cfg.Term.Unreachable }
+
+/// The lowered shape of a `Term.Fallible` with an `interrupt` edge: the call block ends in
+/// `InterruptTake` plus `Branch { yes: irq_bb, no: dispatch_bb }`, where `dispatch_bb` switches
+/// the lifted `Result` temp onto the `ok` and `catch` arms. Returns
+/// `(call_block, irq_bb, dispatch_bb, cond)` when `op` lowered to that call, else `.None`.
+priv fn fallible_interrupt_branch(source: blood.cfg.Cfg, g: blood.cfg.Cfg, ix: PlanOrder, op: blood.cfg.OpId) -> Option<(u64, blood.cfg.BlockId, blood.cfg.BlockId, blood.cfg.TempId)> {
+    let oi = blood.Ordinal.index(op)
+    if oi >= source.ops.rows.len() || oi >= g.ops.rows.len() || oi >= ix.op_block.len() || oi >= ix.op_pos.len() { return .None }
+    if !(source.ops.rows[oi] is blood.cfg.Op.Call) { return .None }
+    let blood.cfg.Op.Call { dst, .. } = g.ops.rows[oi] else { return .None }
+    if blood.Ordinal.index(dst) < source.temps.rows.len() { return .None }
+    let .Some(bi) = ix.op_block[oi] else { return .None }
+    let pos = ix.op_pos[oi]
+    let ops = g.blocks.rows[bi].ops
+    if pos + 2 != ops.len() { return .None }
+    let irq_op = ops[pos + 1]
+    let i_oi = blood.Ordinal.index(irq_op)
+    if i_oi < source.ops.rows.len() || i_oi >= g.ops.rows.len() { return .None }
+    let blood.cfg.Op.Intrinsic { dst: cond, row, .. } = g.ops.rows[i_oi] else { return .None }
+    if !(row is blood.intrinsics.IntrinsicId.InterruptTake) { return .None }
+    if blood.Ordinal.index(cond) < source.temps.rows.len() { return .None }
+    let blood.cfg.Term.Branch { cond: bcond, yes: irq_bb, no: dispatch_bb } = g.blocks.rows[bi].term else { return .None }
+    if bcond != cond { return .None }
+    let di = blood.Ordinal.index(dispatch_bb)
+    if di < source.blocks.rows.len() || di >= g.blocks.rows.len() { return .None }
+    if g.blocks.rows[di].ops.len() != 0 { return .None }
+    let blood.cfg.Term.Switch { on, .. } = g.blocks.rows[di].term else { return .None }
+    if on != dst { return .None }
+    .Some((bi, irq_bb, dispatch_bb, cond))
+}
+
+/// Maps an `AfterOp(call)` drop or loan end from `source` into the lowered CFG `g`: a fallible
+/// call that lowered to a synthetic `Result` unwrap fans out to every live dispatch arm's
+/// `plan_entry_after_unwrap` point — a direct `Switch` with one or more errors, or
+/// `InterruptTake` + `Branch` around the dispatch `Switch` when `Term.Fallible.interrupt`
+/// wrapped it, in which case it also fans out onto `BlockEntry { block: irq_bb }` (through the
+/// split bridge after `plan_split_fallible_irq_edges`). Advancing past the prepended
+/// `lower_payload` read keeps the lowered `Result` wrapper temp dead before the entry drop
+/// runs (`verify_bir_own` does not narrow `rloans` by variant on `Switch`, so dropping an
+/// `Ok`-variant lender before the `Err` payload unwrap trips `LenderKilled`). Returns `.None`
+/// when no live target starts with a `lower_payload` unwrap.
+priv fn plan_split_call_exits(source: blood.cfg.Cfg, g: blood.cfg.Cfg, ix: PlanOrder, op: blood.cfg.OpId) -> Option<Vec<blood.cfg.Point>> {
+    let oi = blood.Ordinal.index(op)
+    if oi >= source.ops.rows.len() || oi >= g.ops.rows.len() || oi >= ix.op_block.len() || oi >= ix.op_pos.len() { return .None }
+    if !(source.ops.rows[oi] is blood.cfg.Op.Call) { return .None }
+    let blood.cfg.Op.Call { dst, .. } = g.ops.rows[oi] else { return .None }
+    if blood.Ordinal.index(dst) < source.temps.rows.len() { return .None }
+    let .Some(bi) = ix.op_block[oi] else { return .None }
+    let pos = ix.op_pos[oi]
+    let sw_bi: u64 = 0
+    let irq_opt: Option<blood.cfg.BlockId> = Option.None
+    if fallible_interrupt_branch(source, g, ix, op) is .Some((_, irq_bb, dispatch_bb, _)) {
+        sw_bi = blood.Ordinal.index(dispatch_bb)
+        irq_opt = Option.Some(irq_bb)
+    } else {
+        let ops = g.blocks.rows[bi].ops
+        if pos + 1 != ops.len() { return .None }
+        let blood.cfg.Term.Switch { on, .. } = g.blocks.rows[bi].term else { return .None }
+        if on != dst { return .None }
+        sw_bi = bi
+    }
+    let blood.cfg.Term.Switch { arms, default, .. } = g.blocks.rows[sw_bi].term else { return .None }
+    let exits: Vec<blood.cfg.Point> = []
+    let has_unwrap = false
+    for ai in 0..arms.len() {
+        let to = arms[ai].to
+        let ti = blood.Ordinal.index(to)
+        if ti >= g.blocks.rows.len() || is_empty_unreachable(g.blocks.rows[ti]) { continue }
+        let pt = plan_entry_after_unwrap(source, g, to)
+        if pt is blood.cfg.Point.AfterOp { has_unwrap = true }
+        if !exits.contains(pt) { exits.push(pt) }
+    }
+    if default is .Some(def_bb) {
+        let ti = blood.Ordinal.index(def_bb)
+        if ti < g.blocks.rows.len() && !is_empty_unreachable(g.blocks.rows[ti]) {
+            let pt = plan_entry_after_unwrap(source, g, def_bb)
+            if pt is blood.cfg.Point.AfterOp { has_unwrap = true }
+            if !exits.contains(pt) { exits.push(pt) }
+        }
+    }
+    if !has_unwrap { return .None }
+    if irq_opt is .Some(irq_bb) {
+        let ii = blood.Ordinal.index(irq_bb)
+        if ii < g.blocks.rows.len() && !is_empty_unreachable(g.blocks.rows[ii]) {
+            let pt = blood.cfg.Point.BlockEntry { block: irq_bb }
+            if !exits.contains(pt) { exits.push(pt) }
+        }
+    }
+    if exits.len() > 0 { .Some(exits) } else { .None }
+}
+
+/// Whether the `Term.Switch` at `sw_bi` has any live arm or default target whose
+/// `plan_entry_after_unwrap` point is `AfterOp` (a prepended `lower_payload` unwrap).
+priv fn plan_switch_has_unwrap(source: blood.cfg.Cfg, g: blood.cfg.Cfg, sw_bi: u64) -> bool {
+    if sw_bi >= g.blocks.rows.len() { return false }
+    let blood.cfg.Term.Switch { arms, default, .. } = g.blocks.rows[sw_bi].term else { return false }
+    for ai in 0..arms.len() {
+        let to = arms[ai].to
+        let ti = blood.Ordinal.index(to)
+        if ti >= g.blocks.rows.len() || is_empty_unreachable(g.blocks.rows[ti]) { continue }
+        if plan_entry_after_unwrap(source, g, to) is blood.cfg.Point.AfterOp { return true }
+    }
+    if default is .Some(def_bb) {
+        let ti = blood.Ordinal.index(def_bb)
+        if ti < g.blocks.rows.len() && !is_empty_unreachable(g.blocks.rows[ti]) {
+            if plan_entry_after_unwrap(source, g, def_bb) is blood.cfg.Point.AfterOp { return true }
+        }
+    }
+    false
+}
+
+priv fn plan_split_irq_edge(source: blood.cfg.Cfg, ix: PlanOrder, mut g: blood.cfg.Cfg, mut preds: Vec<u32>, has_preds: bool, op: blood.cfg.OpId) -> bool fails { blood.Unsupported } {
+    let .Some((bi, irq_bb, dispatch_bb, cond)) = fallible_interrupt_branch(source, g, ix, op) else { return has_preds }
+    if !plan_switch_has_unwrap(source, g, blood.Ordinal.index(dispatch_bb)) { return has_preds }
+    let ii = blood.Ordinal.index(irq_bb)
+    if ii >= g.blocks.rows.len() || is_empty_unreachable(g.blocks.rows[ii]) { return has_preds }
+    let ready = has_preds
+    if !ready {
+        preds = g.incoming_edge_counts()
+        ready = true
+    }
+    if ii < preds.len() && preds[ii] > 1u32 {
+        let blk = g.blocks.rows[bi].clone()
+        let edges = blk.edge_args.clone()
+        let yes_args: Vec<blood.cfg.EdgeArgs> = []
+        let kept_args: Vec<blood.cfg.EdgeArgs> = []
+        if edges.len() > 0 {
+            for ei in 0..edges.len() {
+                if edges[ei].edge == 0u32 { yes_args.push(blood.cfg.EdgeArgs { edge: 0u32, args: edges[ei].args.clone() }) }
+                else { kept_args.push(edges[ei].clone()) }
+            }
+        }
+        let bridge: blood.cfg.BlockId = blood.Ordinal.of(g.blocks.rows.len())
+        g.blocks.append(blood.cfg.Block { ops: [], term: blood.cfg.Term.Goto { to: irq_bb }, loop_head: Option<u32>.None, term_span: blk.term_span, params: [], edge_args: yes_args })
+        let updated = blood.cfg.Block {
+            ops: blk.ops.clone(),
+            term: blood.cfg.Term.Branch { cond, yes: bridge, no: dispatch_bb },
+            loop_head: blk.loop_head,
+            term_span: blk.term_span,
+            params: blk.params.clone(),
+            edge_args: kept_args,
+        }
+        try { blood.put(mut g.blocks, blood.Ordinal.of<blood.cfg.BlockId>(bi), updated)? } catch { NotFound {} => fail blood.cfg.cfg_malformed() }
+        preds.push(1u32)
+    }
+    ready
+}
+
+/// Splits a shared `irq_bb` target of a lowered `Term.Fallible.interrupt` `Branch` edge into a
+/// fresh bridge block so a fanned-out drop at `BlockEntry { block: irq_bb }` runs only on the
+/// call path, not on paths that already moved or dropped the value before reaching `irq_bb`.
+priv fn plan_split_fallible_irq_edges(source: blood.cfg.Cfg, facts: blood.Facts, live: LiveResult, tails: Vec<blood.cfg.BlockId>, ix: PlanOrder, mut g: blood.cfg.Cfg) fails { blood.Unsupported } {
+    let preds: Vec<u32> = []
+    let has_preds = false
+    for li in 0..facts.loans.rows.len() {
+        for ei in 0..facts.loans.rows[li].ends.len() {
+            let mapped = plan_point_tail(facts.loans.rows[li].ends[ei], tails)
+            if mapped is blood.cfg.Point.AfterOp { op } {
+                has_preds = plan_split_irq_edge(source, ix, mut g, mut preds, has_preds, op)?
+            }
+        }
+    }
+    for di in 0..facts.drops.len() {
+        let mapped = plan_point_tail(facts.drops[di].at, tails)
+        if mapped is blood.cfg.Point.AfterOp { op } {
+            has_preds = plan_split_irq_edge(source, ix, mut g, mut preds, has_preds, op)?
+        }
+    }
+    for si in 0..live.shell_ends.len() {
+        let (_, end) = live.shell_ends[si]
+        let mapped = plan_point_tail(end, tails)
+        if mapped is blood.cfg.Point.AfterOp { op } {
+            has_preds = plan_split_irq_edge(source, ix, mut g, mut preds, has_preds, op)?
+        }
+    }
+}
+/// Read-only analysis and earlier-phase planning inputs for `plan_actions`.
+@derive(Copy)
+priv struct PlanActionCtx {
+    priv domains: view BodyDomains
+    priv mode: view ModeResult
+    priv flow: view FlowResult
+    priv live: view LiveResult
+    priv facts: view blood.Facts
+    priv tails: view Vec<blood.cfg.BlockId>
+    priv transferred: view Map<blood.cfg.Point, Vec<blood.cfg.PlaceId>>
+}
+
+priv fn plan_push_action_drop(
+    source: blood.cfg.Cfg, g: blood.cfg.Cfg, ctx: PlanActionCtx, drop: blood.cfg.OwnerDrop,
+    dpi: u64, slot: u64, slen: u64, at: blood.cfg.Point, requires_s2: bool, mut out: PlanActs,
+    mut unknown: Vec<Option<(u64, bool)>>, mut own_of: Vec<u32>, mut own_of_ready: bool,
+) {
+    out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: if slen == 0 { [] } else { g.places.rows[dpi].steps.clone() }, at, kind: blood.cfg.DropKind.Value })
+    if requires_s2 {
+        compiler.grow_to(mut out.requires_s2, out.drops.len(), false)
+        out.requires_s2[out.drops.len() - 1] = true
+    }
+    if slen == 0 {
+        unknown.push(Option<(u64, bool)>.None)
+    } else {
+        if !own_of_ready { own_of = plan_place_paths(source, ctx.domains); own_of_ready = true }
+        let own_opt: Option<OwnPathId> = if dpi < own_of.len() && own_of[dpi] != std.u32.MAX { Option.Some(blood.Ordinal.of(own_of[dpi].to_u64())) } else { Option.None }
+        unknown.push(plan_drop_unknown(source, ctx.domains, ctx.mode, ctx.flow, ctx.live, own_opt, slen, drop.at))
+    }
+}
+
+priv fn plan_actions(g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ctx: PlanActionCtx, ix: PlanOrder, s2_lenders: Vec<bool>) -> PlanActs {
+    let out = PlanActs { drops: [], restores: [] }
+    let ns = env.header.slots.len()
+    let own_of: Vec<u32> = []
+    let own_of_ready = false
+    let unknown: Vec<Option<(u64, bool)>> = []
+    let captured: Vec<bool> = []
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Closure { captures, .. } = g.ops.rows[oi] else { continue }
+        compiler.ensure_vec(mut captured, ns, false)
+        for ci in 0..captures.len() {
+            if plan_place_slot(g, env, g.use_site(captures[ci]).place) is .Some(value) && value < ns { captured[value] = true }
+        }
+    }
+    let has_trans = ctx.transferred.len() > 0
+    for di in 0..ctx.facts.drops.len() {
+        let drop = ctx.facts.drops[di]
+        if has_trans && plan_transferred(g, ctx.transferred, drop) { continue }
+        let dpi = blood.Ordinal.index(drop.place)
+        let .Some(slot) = plan_root_slot_fast(env, g.places.rows[dpi].root) else { continue }
+        let slen = g.places.rows[dpi].steps.len()
+        if slot >= ns { continue }
+        let requires_s2 = slen == 0 && flow_root(ctx.domains, g.places.rows[dpi].root) is .Some(path)
+            && plan_drop_uses_s2(source, ctx.domains, ctx.mode, path)
+            && plan_drop_kills_loan(source, ctx.domains, ctx.flow, ctx.live, path, drop.at)
+        let mapped = plan_point_tail(drop.at, ctx.tails)
+        let split: Option<Vec<blood.cfg.Point>> = match mapped {
+            blood.cfg.Point.AfterOp { op } => plan_split_call_exits(source, g, ix, op)
+            _ => Option.None
+        }
+        if split is .Some(exits) {
+            for ei in 0..exits.len() {
+                let at = exits[ei]
+                if plan_store_overwrites(g, env, ix, captured, slot, g.places.rows[dpi].steps, at) { continue }
+                plan_push_action_drop(source, g, ctx, drop, dpi, slot, slen, at, requires_s2, mut out, mut unknown, mut own_of, mut own_of_ready)
+            }
+        } else {
+            let at = match mapped {
+                blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
+                _ => mapped
+            }
+            if plan_store_overwrites(g, env, ix, captured, slot, g.places.rows[dpi].steps, at) { continue }
+            plan_push_action_drop(source, g, ctx, drop, dpi, slot, slen, at, requires_s2, mut out, mut unknown, mut own_of, mut own_of_ready)
+        }
+    }
+    // A destructured shell's end (`LiveResult.shell_ends`) frees nothing: its drop only states
+    // the slot spent, and `plan_drops_at` runs it where the slot's type owns no storage.
+    for si in 0..ctx.live.shell_ends.len() {
+        let (local, end) = ctx.live.shell_ends[si]
+        let slot = blood.Ordinal.index(local)
+        if slot >= ns { continue }
+        let mapped = plan_point_tail(end, ctx.tails)
+        let split: Option<Vec<blood.cfg.Point>> = match mapped {
+            blood.cfg.Point.AfterOp { op } => plan_split_call_exits(source, g, ix, op)
+            _ => Option.None
+        }
+        if split is .Some(exits) {
+            for ei in 0..exits.len() {
+                out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at: exits[ei], kind: blood.cfg.DropKind.Shell })
+                unknown.push(Option<(u64, bool)>.None)
+            }
+        } else {
+            let at = match mapped {
+                blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
+                _ => mapped
+            }
+            out.drops.push(blood.cfg.Drop { slot: slot.to_u32(), steps: [], at, kind: blood.cfg.DropKind.Shell })
+            unknown.push(Option<(u64, bool)>.None)
+        }
+    }
+    // S2: a non-owning frame lender's lexical end (`Op.ScopeEnd`) frees nothing at runtime, but its
+    // scheduled no-free `DropSlot` states where the slot's storage dies before `emit_bir` erases the op.
+    // Conflicting markers under `verify_bir_own`'s summary-less call/closure attribution are pruned
+    // once `plan_borrowed_binds`, staging, and register ownership settle (`plan_s2_prune_scope_ends`).
+    if s2_lenders.any(|b| b) {
+        for oi in 0..g.ops.rows.len() {
+            if oi >= ix.op_block.len() || ix.op_block[oi] is .None { continue }
+            let blood.cfg.Op.ScopeEnd { locals } = g.ops.rows[oi] else { continue }
+            let id: blood.cfg.OpId = blood.Ordinal.of(oi)
+            let at = blood.cfg.Point.BeforeOp { op: id }
+            let seen_slots: Vec<u32> = []
+            for local in locals {
+                let slot = blood.Ordinal.index(local)
+                if slot >= ns || slot >= s2_lenders.len() || !s2_lenders[slot] { continue }
+                let s32 = slot.to_u32()
+                if seen_slots.contains(s32) { continue }
+                seen_slots.push(s32)
+                out.drops.push(blood.cfg.Drop { slot: s32, steps: [], at, kind: blood.cfg.DropKind.ScopeEnd })
+                unknown.push(Option<(u64, bool)>.None)
+            }
+        }
+    }
+    if out.requires_s2.len() > 0 { compiler.grow_to(mut out.requires_s2, out.drops.len(), false) }
+    let order = plan_unwind_order(g, env, ctx.facts, out.drops)
+    let is_ident = true
+    for oi in 0..order.len() { if order[oi] != oi { is_ident = false; break } }
+    if is_ident {
+        out.unknown = unknown
+    } else {
+        out.drops = [out.drops[i].clone() for i in order]
+        out.unknown = [unknown[i] for i in order]
+        if out.requires_s2.len() > 0 { out.requires_s2 = [out.requires_s2[i] for i in order] }
+    }
+    if ctx.mode.term_arena_stack.len() > 0 {
+        for bi in 0..source.blocks.rows.len() {
+            if mode_is_exit_term(source.blocks.rows[bi].term) {
+                let stack = ctx.mode.term_arena_stack[bi]
+                for rev in 0..stack.len() {
+                    out.restores.push(blood.cfg.ArenaRestore { arena: stack[stack.len() - rev - 1], at: blood.cfg.Point.BeforeTerm { block: ctx.tails[bi] } })
+                }
+            }
+        }
+    }
+    out
+}

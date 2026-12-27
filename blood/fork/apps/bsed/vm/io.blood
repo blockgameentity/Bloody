@@ -1,0 +1,236 @@
+/// Record reading, output flushing, and file command helpers for the `bsed` bytecode VM.
+namespace bsed
+
+// ============================================================================
+// Input
+// ============================================================================
+
+/// Marks every range state unstarted, as `-s` does when a new file begins.
+priv fn vm_reset_ranges(mut ranges: Vec<RangeState>) {
+    let n: u64 = ranges.len()
+    for i in 0..n {
+        ranges[i] = RangeState {}
+    }
+}
+
+/// Rewinds the `R` cursors, as `-s` does when a new file begins.
+priv fn vm_rewind_rfiles(mut st: VmState) {
+    let n: u64 = st.rpos.len()
+    for i in 0..n {
+        st.rpos[i] = 0u64
+    }
+}
+
+/// Copies the current input file's name for `F`, falling back to `-` for standard input.
+priv fn vm_set_cur_name(mut st: VmState, file_idx: u64) {
+    st.cur_name.clear()
+    if file_idx < st.reader.files.len() {
+        let path: str = st.reader.files[file_idx]
+        st.cur_name.push_str(path)
+        return
+    }
+    st.cur_name.push_str("-")
+}
+
+/// Writes any staged stdout bytes to `out`, latching `st.broken_pipe` on a closed pipe.
+/// Answers `false` once stdout's pipe is broken so callers stop without reading further input.
+priv fn vm_flush_out(mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if st.out.len() == 0u64 { return !st.broken_pipe }
+    let status: WriteStatus = out.write_bytes(st.out.view_of())?
+    st.out.clear()
+    if status is .BrokenPipe {
+        st.broken_pipe = true
+        return false
+    }
+    true
+}
+
+/// Flushes staged output whenever `-u` is active or `st.out` reaches `VM_FLUSH_MARK` (before a
+/// potentially blocking read, at cycle end, or on backward jumps / `D` restarts), stopping on
+/// `BrokenPipe`.
+priv fn vm_flush_if_due(mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if st.broken_pipe { return false }
+    if st.out.len() == 0u64 { return true }
+    if !st.unbuffered && st.out.len() < VM_FLUSH_MARK { return true }
+    vm_flush_out(mut st, mut out)?
+}
+
+/// Transfers control to `target`, flushing staged output on backward jumps so loops without reads
+/// honour `-u`, `VM_FLUSH_MARK`, and `BrokenPipe`.
+priv fn vm_take_branch(target: u32, cur_pc: u64, mut pc: u64, mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let next_pc: u64 = target.to_u64()
+    pc = next_pc
+    if next_pc <= cur_pc {
+        return vm_flush_if_due(mut st, mut out)?
+    }
+    true
+}
+
+priv fn vm_read_record_raw(mut st: VmState, mut out: OutWriter) -> LineReadResult needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if !vm_flush_if_due(mut st, mut out)? {
+        return LineReadResult { has_line: false }
+    }
+    st.scratch.clear()
+    st.reader.next_line(mut st.scratch)?
+}
+
+/// Reports whether the current record is the last line of the stream (or of the current file under
+/// `-s`), probing the reader only when the answer is not already known without I/O. Flushes due
+/// output before any read or file open; callers must check `st.broken_pipe` before continuing.
+priv fn vm_is_last_line(
+    mut st: VmState, mut out: OutWriter,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if line_reader_known_end(st.reader) is .Some(at_end) { return at_end }
+    if !vm_flush_if_due(mut st, mut out)? { return false }
+    line_reader_at_end(mut st.reader)?
+}
+
+priv fn vm_apply_read_meta(mut st: VmState, res: LineReadResult) {
+    let changed_file: bool = match st.cur_file_idx {
+        .Some(idx) => res.file_idx != idx,
+        .None => true,
+    }
+    if changed_file {
+        st.cur_file_idx = .Some(res.file_idx)
+        vm_set_cur_name(mut st, res.file_idx)
+        if st.separate {
+            st.line_num = 0u64
+            st.hs.clear()
+            st.hs_start = 0u64
+            st.hs_chomped = false
+            vm_reset_ranges(mut st.range_states)
+            vm_rewind_rfiles(mut st)
+        }
+    }
+    st.line_num += 1u64
+    st.ps_chomped = res.chomped
+    st.subst_flag = false
+}
+
+/// Reads the next record into `scratch`, flushing queued `a`/`r`/`R` output first, and updates the
+/// line number, the chomped flag, the substitution flag and any `-s` reset.
+priv fn vm_read_record(prog: Program, mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    vm_flush_appends(prog, mut st)
+    let res: LineReadResult = vm_read_record_raw(mut st, mut out)?
+    if !res.has_line { return false }
+    vm_apply_read_meta(mut st, res)
+    true
+}
+
+/// Moves `scratch` into the pattern space and hands the old buffer back to `scratch`, cleared.
+priv fn vm_swap_scratch_into_ps(mut st: VmState) {
+    let old: std.bytes.Bytes = move st.ps
+    st.ps = move st.scratch
+    st.ps_start = 0u64
+    st.scratch = move old
+    st.scratch.clear()
+}
+
+/// Reads the first record of a cycle into the pattern space.
+priv fn vm_read_cycle_line(prog: Program, mut st: VmState, mut out: OutWriter) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if !vm_read_record(prog, mut st, mut out)? { return false }
+    vm_swap_scratch_into_ps(mut st)
+    true
+}
+
+// ============================================================================
+// Queued `a` / `r` / `R` output
+// ============================================================================
+
+/// Loads an `R` file's text once, silently treating a missing file as empty.
+priv fn vm_ensure_rfile(prog: Program, mut st: VmState, rfile_id: ReadLineFileId) needs { std.sys.Fs } {
+    let i: u64 = rfile_id.raw.to_u64()
+    if i >= st.rloaded.len() || st.rloaded[i] { return }
+    st.rloaded[i] = true
+    let _ok = read_file_bytes(prog.read_line_files[i], mut st.rbufs[i])
+}
+
+/// Writes the next line of an `R` file, verbatim: its separator only when the file had one there.
+priv fn vm_emit_r_line(mut st: VmState, rfile_id: ReadLineFileId) {
+    let i: u64 = rfile_id.raw.to_u64()
+    if i >= st.rbufs.len() { return }
+    let total: u64 = st.rbufs[i].len()
+    let pos: u64 = st.rpos[i]
+    if pos >= total { return }
+    vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+    let at: u64 = std.bytes.find_byte(st.rbufs[i].view_of(), pos, total, st.sep)
+    if at < total {
+        st.out.push_bytes(st.rbufs[i].view_range(pos, at))
+        st.out.push_byte(st.sep)
+        st.rpos[i] = at + 1u64
+    } else {
+        st.out.push_bytes(st.rbufs[i].view_range(pos, total))
+        st.rpos[i] = total
+    }
+}
+
+/// Writes and releases the append queue. `a` and `r` settle any owed separator unconditionally
+/// (even when `r` reads an empty or missing file), while `R` settles it only when a line is read,
+/// matching GNU sed 4.9.
+priv fn vm_flush_appends(prog: Program, mut st: VmState) needs { std.sys.Fs } {
+    if st.append_queue.len() == 0u64 { return }
+    let n: u64 = st.append_queue.len()
+    for i in 0..n {
+        let item: AppendItem = st.append_queue[i]
+        match item {
+            .Text { text_id } => {
+                vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+                st.out.push_bytes(prog.texts[text_id.raw.to_u64()].view_of())
+                // GNU sed keeps the script newline on queued append text even under -z.
+                st.out.push_byte('\n')
+            },
+            .ReadFile { path_id } => {
+                vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+                let rbuf = std.bytes.Bytes.new()
+                let _ok = read_file_bytes(prog.read_files[path_id.raw.to_u64()], mut rbuf)
+                st.out.push_bytes(rbuf.view_of())
+            },
+            .ReadLine { rfile_id } => { vm_emit_r_line(mut st, rfile_id) },
+        }
+    }
+    st.append_queue.clear()
+}
+
+// ============================================================================
+// `w` / `W` files
+// ============================================================================
+
+/// Pays a `w` file's owed separator, if its last record was chomped.
+priv fn vm_flush_wpending(mut st: VmState, mut wfiles: WriteFileTable, wfile_id: WriteFileId) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let i: u64 = wfile_id.raw.to_u64()
+    if st.wpend[i] {
+        st.wpend[i] = false
+        wfiles.write_line(wfile_id, b"", .Some(st.sep))?
+    }
+}
+
+/// `w`: writes the pattern space to a `w` file with its separator when the record had one.
+priv fn vm_write_ps_file(mut st: VmState, mut wfiles: WriteFileTable, wfile_id: WriteFileId) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    if st.out_is_stdout && wfiles.is_stdout(wfile_id) {
+        vm_emit_ps(mut st)
+        return
+    }
+    let add_sep: bool = !st.ps_chomped
+    vm_flush_wpending(mut st, mut wfiles, wfile_id)?
+    let sep: Option<u8> = if add_sep { .Some(st.sep) } else { .None }
+    wfiles.write_line(wfile_id, vm_ps_view(st.ps, st.ps_start), sep)?
+    if !add_sep { st.wpend[wfile_id.raw.to_u64()] = true }
+}
+
+/// `W`: writes the first line of the pattern space to a `w` file.
+priv fn vm_write_first_file(mut st: VmState, mut wfiles: WriteFileTable, wfile_id: WriteFileId) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    if st.out_is_stdout && wfiles.is_stdout(wfile_id) {
+        vm_emit_first_line(mut st)
+        return
+    }
+    let start: u64 = st.ps_start
+    let total: u64 = st.ps.len()
+    let at: u64 = std.bytes.find_byte(st.ps.view_of(), start, total, st.sep)
+    let found: bool = at < total
+    let end: u64 = if found { at } else { total }
+    let add_sep: bool = found || !st.ps_chomped
+    vm_flush_wpending(mut st, mut wfiles, wfile_id)?
+    let sep: Option<u8> = if add_sep { .Some(st.sep) } else { .None }
+    wfiles.write_line(wfile_id, st.ps.view_range(start, end), sep)?
+    if !add_sep { st.wpend[wfile_id.raw.to_u64()] = true }
+}

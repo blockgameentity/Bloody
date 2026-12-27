@@ -1,0 +1,945 @@
+/// Release leaf and mirrored-constant plan assembly (`ReleaseLeafPrep`, `emit_direct_plan_release_leaves*`),
+/// foreign-unit merging, and per-bucket `GlobalBufFacts` mask projection for
+/// `compiler/emit/direct/leaves.blood`.
+namespace blood.emit;
+
+priv fn emit_direct_record_clean_refs(fu: DirectFnUnit, clean: Map<blood.link.UnitId, u64>, mut seen: Set<blood.link.UnitId>, mut out: Vec<(blood.link.UnitId, u64)>) {
+    if seen.insert(fu.id) && clean.get_cloned(fu.id) is .Some(m) && m != 0u64 { out.push((fu.id, m)) }
+    for r in fu.refs {
+        if r is .Some(blood.link.DefRef.Unit { id }) && seen.insert(id) && clean.get_cloned(id) is .Some(m) && m != 0u64 {
+            out.push((id, m))
+        }
+    }
+}
+
+priv fn emit_direct_bucket_buf_masks(
+    list: Vec<u64>, all: [DirectFnUnit], leaf_idxs: Vec<u32>, leaf_pool: Vec<DirectFnUnit>,
+    rt_clean_ids: Vec<blood.link.UnitId>, gbf: GlobalBufFacts,
+) -> (Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>) {
+    let seen = Set.with_capacity<blood.link.UnitId>(list.len() + leaf_idxs.len() + rt_clean_ids.len())
+    let raw_clean: Vec<(blood.link.UnitId, u64)> = Vec.with_capacity(list.len())
+    let raw_ns: Vec<(blood.link.UnitId, u64)> = Vec.with_capacity(list.len())
+    for li in 0..list.len() {
+        let fu = all[list[li]]
+        emit_direct_record_clean_refs(fu, gbf.clean, mut seen, mut raw_clean)
+        if gbf.never_static.get_cloned(fu.id) is .Some(m) && m != 0u64 { raw_ns.push((fu.id, m)) }
+    }
+    for pi in leaf_idxs {
+        if pi.to_u64() < leaf_pool.len() {
+            emit_direct_record_clean_refs(leaf_pool[pi.to_u64()], gbf.clean, mut seen, mut raw_clean)
+        }
+    }
+    for rid in rt_clean_ids {
+        if seen.insert(rid) && gbf.clean.get_cloned(rid) is .Some(m) && m != 0u64 { raw_clean.push((rid, m)) }
+    }
+    // `raw_clean` is already deduped (via `seen`) and nonzero; `raw_ns` is nonzero with identical
+    // masks for any duplicate `UnitId` from `gbf.never_static`.
+    if raw_clean.len() > 1u64 {
+        raw_clean.sort_unstable_by(|x: (blood.link.UnitId, u64), y: (blood.link.UnitId, u64)| -> std.Ordering { emit_unit_id_cmp(x.0, y.0) })
+    }
+    if raw_ns.len() > 1u64 {
+        raw_ns.sort_unstable_by(|x: (blood.link.UnitId, u64), y: (blood.link.UnitId, u64)| -> std.Ordering { emit_unit_id_cmp(x.0, y.0) })
+        let has_dup = false
+        for i in 1u64..raw_ns.len() {
+            if raw_ns[i].0 == raw_ns[i - 1u64].0 { has_dup = true; break }
+        }
+        if has_dup {
+            let dedup: Vec<(blood.link.UnitId, u64)> = Vec.with_capacity(raw_ns.len())
+            for i in 0u64..raw_ns.len() {
+                if i == 0u64 || raw_ns[i].0 != raw_ns[i - 1u64].0 { dedup.push(raw_ns[i]) }
+            }
+            raw_ns = move dedup
+        }
+    }
+    (raw_clean, raw_ns)
+}
+
+priv fn emit_direct_bucket_buf_masks_range(
+    fn_buckets: Vec<ShardBucket>, span: ChunkSpan, bucket_units: Map<ShardBucket, Vec<u64>>, all: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>, leaf_pool: Vec<DirectFnUnit>, rt_clean_ids: Vec<blood.link.UnitId>, gbf: GlobalBufFacts,
+) -> Vec<(Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>)> {
+    let out: Vec<(Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>)> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    for k in span.start.to_u64()..span.end.to_u64() {
+        let b = fn_buckets[k]
+        match bucket_units.get_view(b) {
+            .Some(list) => out.push(emit_direct_bucket_buf_masks_of(list, b, all, leaf_idxs_by_bucket, leaf_pool, rt_clean_ids, gbf))
+            .None => { let none: Vec<u64> = []; out.push(emit_direct_bucket_buf_masks_of(none, b, all, leaf_idxs_by_bucket, leaf_pool, rt_clean_ids, gbf)) }
+        }
+    }
+    out
+}
+
+/// [[emit_direct_bucket_buf_masks]] for `list` and bucket `b`'s leaf indices, read in place.
+priv fn emit_direct_bucket_buf_masks_of(
+    list: Vec<u64>, b: ShardBucket, all: [DirectFnUnit], leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>,
+    leaf_pool: Vec<DirectFnUnit>, rt_clean_ids: Vec<blood.link.UnitId>, gbf: GlobalBufFacts,
+) -> (Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>) {
+    match leaf_idxs_by_bucket.get_view(b) {
+        .Some(lidxs) => emit_direct_bucket_buf_masks(list, all, lidxs, leaf_pool, rt_clean_ids, gbf)
+        .None => { let none: Vec<u32> = []; emit_direct_bucket_buf_masks(list, all, none, leaf_pool, rt_clean_ids, gbf) }
+    }
+}
+
+/// [[emit_direct_bucket_buf_masks]] for every bucket, in `fn_buckets` order. Each bucket reads only
+/// the settled `gbf`, so buckets run across `PoolTasks` from two buckets and two workers.
+priv fn emit_direct_all_bucket_buf_masks(
+    fn_buckets: Vec<ShardBucket>, bucket_units: Map<ShardBucket, Vec<u64>>, all: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>, leaf_pool: Vec<DirectFnUnit>, rt_clean_ids: Vec<blood.link.UnitId>, gbf: GlobalBufFacts,
+    workers: u64,
+) -> Vec<(Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>)> {
+    let nb = fn_buckets.len()
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if nb <= 1u64 || w_n <= 1u64 {
+        return emit_direct_bucket_buf_masks_range(fn_buckets, ChunkSpan { worker: 0u32, start: 0u32, end: nb.to_u32() }, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, rt_clean_ids, gbf)
+    }
+    let weights: Vec<u64> = Vec.with_capacity(nb)
+    for b in fn_buckets {
+        let units_n: u64 = match bucket_units.get_view(b) { .Some(list) => list.len(), .None => 0u64 }
+        weights.push(units_n + 1u64)
+    }
+    let spans = balance_spans(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>)> {
+            emit_direct_bucket_buf_masks_range(fn_buckets, span, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, rt_clean_ids, gbf)
+        })
+    }
+    let out: Vec<(Vec<(blood.link.UnitId, u64)>, Vec<(blood.link.UnitId, u64)>)> = Vec.with_capacity(nb)
+    for part in move parts {
+        for pair in move part { out.push(pair) }
+    }
+    out
+}
+
+priv struct ReleaseLeafPrep {
+    priv bucket_of_id: Map<blood.link.UnitId, ShardBucket>
+    priv bucket_units: Map<ShardBucket, Vec<u64>>
+    priv fn_buckets: Vec<ShardBucket>
+    priv rt_by_name: Map<str, blood.link.UnitId>
+    /// `emit_direct_plan_walks_all` for this plan, answered once for private linkage and buffer facts.
+    priv walks_all: bool
+    priv leaf_pool: Vec<DirectFnUnit>
+    priv leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>
+    priv digests_by_bucket: Map<ShardBucket, Vec<(str, blood.Hash)>>
+    priv private_by_bucket: Map<ShardBucket, Vec<ShardPrivateUnit>>
+    priv unit_by_id: Map<blood.link.UnitId, u64>
+    priv unique_all: bool
+    priv by_def: Map<blood.ingest.Lineage, blood.link.UnitId>
+    priv by_memo: Map<blood.Hash, blood.link.UnitId>
+}
+
+priv fn emit_direct_empty_release_leaves() -> ReleaseLeafPlan {
+    ReleaseLeafPlan { leaf_pool: [], leaf_idxs_by_bucket: Map.new(), digests_by_bucket: Map.new(), private_by_bucket: Map.new() }
+}
+
+/// Ephemeral, never-persisted key for temporarily mounting a foreign unit at the tail of
+/// `inp.fn_units`. Disjointness against existing keys and shard members is enforced by probing.
+priv fn emit_foreign_slot_key(salt: u64) -> blood.query.CloseNode {
+    blood.query.CloseNode.Inst {
+        memo: blood.Hash {
+            a: salt,
+            b: 0x9e37_79b9_7f4a_7c15u64 ^ salt,
+            c: 0xbf58_476d_1ce4_e5b9u64,
+            d: 0x94d0_49bb_1331_11ebu64,
+        },
+    }
+}
+
+/// Bookkeeping needed to move temporarily mounted foreign units (and any skipped duplicate-id
+/// entries) back into `inp.foreign_leaf_units` in their exact original order without cloning.
+priv struct MountedForeignUnits {
+    priv kept_n: u64
+    priv inserted_keys: Vec<blood.query.CloseNode>
+    priv was_inserted: Vec<bool>
+    priv dups: Vec<DirectFnUnit>
+}
+
+/// Temporarily move distinct-id `inp.foreign_leaf_units` onto the tail of `inp.fn_units` so
+/// `inp.fn_units.values_view()` presents kept (`0..kept_n`) followed by foreign (`kept_n..`)
+/// without deep-cloning any `DirectFnUnit`. Because `std.Map` preserves insertion order,
+/// `0..kept_n` keeps its exact `index_of` slots; synthetic keys avoid both existing `fn_units`
+/// keys and any `FnShard` members missing from `fn_units`.
+@overflow(wrap)
+priv fn emit_direct_mount_foreign_units(plan: ShardPlan, mut inp: DirectEmitInput) -> MountedForeignUnits {
+    let kept_n = inp.fn_units.len()
+    let foreign = std.mem.replace<Vec<DirectFnUnit>>(mut inp.foreign_leaf_units, [])
+    let seen = Set.with_capacity<blood.link.UnitId>(kept_n + foreign.len())
+    for fu in inp.fn_units.values_view() {
+        let _ = seen.insert(fu.id)
+    }
+    let was_inserted: Vec<bool> = Vec.with_capacity(foreign.len())
+    let distinct_n: u64 = 0u64
+    for fu in foreign {
+        let fresh = seen.insert(fu.id)
+        was_inserted.push(fresh)
+        if fresh { distinct_n += 1u64 }
+    }
+    if distinct_n == 0u64 {
+        inp.foreign_leaf_units = move foreign
+        return MountedForeignUnits { kept_n, inserted_keys: [], was_inserted: [], dups: [] }
+    }
+    let blocked = Set.new<blood.query.CloseNode>()
+    for spec in plan.shards {
+        if spec.kind is ShardKind.FnShard { .. } {
+            for m in spec.members {
+                if !inp.fn_units.contains(m) { let _ = blocked.insert(m) }
+            }
+        }
+    }
+    inp.fn_units.reserve(distinct_n)
+    let inserted_keys: Vec<blood.query.CloseNode> = Vec.with_capacity(distinct_n)
+    let dups: Vec<DirectFnUnit> = Vec.with_capacity(foreign.len() - distinct_n)
+    let salt: u64 = 0u64
+    let fi: u64 = 0u64
+    for fu in move foreign {
+        if was_inserted[fi] {
+            let key = emit_foreign_slot_key(salt)
+            while inp.fn_units.contains(key) || blocked.contains(key) {
+                salt += 1u64
+                key = emit_foreign_slot_key(salt)
+            }
+            salt += 1u64
+            inp.fn_units.insert(key, move fu)
+            inserted_keys.push(key)
+        } else {
+            dups.push(move fu)
+        }
+        fi += 1u64
+    }
+    MountedForeignUnits { kept_n, inserted_keys, was_inserted, dups }
+}
+
+/// Remove the keys mounted by [[emit_direct_mount_foreign_units]] in strict reverse insertion
+/// order (popping the tail of `std.Map` in O(1) without swapping `0..kept_n`) and restore
+/// `inp.foreign_leaf_units` in its exact original order by move.
+priv fn emit_direct_unmount_foreign_units(mut inp: DirectEmitInput, move m: MountedForeignUnits) {
+    let MountedForeignUnits { inserted_keys, was_inserted, dups, .. } = move m
+    if was_inserted.len() == 0u64 { return }
+    let n_ins = inserted_keys.len()
+    let popped_rev: Vec<DirectFnUnit> = Vec.with_capacity(n_ins)
+    let k = n_ins
+    while k > 0u64 {
+        k -= 1u64
+        if inp.fn_units.remove(inserted_keys[k]) is Option.Some(fu) {
+            popped_rev.push(move fu)
+        }
+    }
+    if dups.len() == 0u64 {
+        popped_rev.reverse()
+        inp.foreign_leaf_units = move popped_rev
+        return
+    }
+    dups.reverse()
+    let restored: Vec<DirectFnUnit> = Vec.with_capacity(was_inserted.len())
+    for kept_slot in was_inserted {
+        if kept_slot {
+            match (try popped_rev.pop()) {
+                .Ok(fu) => restored.push(move fu)
+                .Err(_) => ()
+            }
+        } else {
+            match (try dups.pop()) {
+                .Ok(d) => restored.push(move d)
+                .Err(_) => ()
+            }
+        }
+    }
+    inp.foreign_leaf_units = move restored
+}
+
+priv fn emit_direct_plan_release_leaves_on(plan: ShardPlan, inp: DirectEmitInput, all: [DirectFnUnit], kept_n: u64) -> ReleaseLeafPlan fails { EmitFault } {
+    let .Some(prep) = emit_direct_plan_release_leaves_prep_on(plan, inp, all, kept_n)? else { return emit_direct_empty_release_leaves() }
+    let unkept: Vec<blood.link.DecodedClosed> = []
+    let gbf = if prep.unique_all {
+        emit_direct_global_buf_facts_walked_keep_with(
+            BufFactsGraph { plan, all, bucket_of_id: prep.bucket_of_id, rt_by_name: prep.rt_by_name },
+            inp, prep.walks_all,
+            BufFactsNodeMaps { idx_of_id: prep.unit_by_id, by_def: prep.by_def, by_memo: prep.by_memo, has_maps: true },
+            0u64, mut unkept,
+        )?
+    } else {
+        emit_direct_global_buf_facts_walked(plan, inp, all, prep.bucket_of_id, prep.rt_by_name, prep.walks_all)?
+    }
+    emit_direct_plan_release_leaves_finish(inp, all, move prep, move gbf)
+}
+
+priv fn emit_direct_plan_release_leaves_cached_on(plan: ShardPlan, inp: DirectEmitInput, all: [DirectFnUnit], kept_n: u64) -> ReleaseLeafPlan needs { std.os.Libc } fails { EmitFault } {
+    let .Some(prep) = emit_direct_plan_release_leaves_prep_on(plan, inp, all, kept_n)? else { return emit_direct_empty_release_leaves() }
+    let kept: Vec<blood.link.DecodedClosed> = []
+    let gbf = if prep.unique_all {
+        emit_direct_global_buf_facts_cached_in(
+            BufFactsGraph { plan, all, bucket_of_id: prep.bucket_of_id, rt_by_name: prep.rt_by_name },
+            inp, prep.walks_all,
+            BufFactsNodeMaps { idx_of_id: prep.unit_by_id, by_def: prep.by_def, by_memo: prep.by_memo, has_maps: true },
+            kept_n, mut kept,
+        )?
+    } else {
+        emit_direct_global_buf_facts_cached(plan, inp, all, prep.bucket_of_id, prep.rt_by_name, prep.walks_all, kept_n, mut kept)?
+    }
+    let rlp = emit_direct_plan_release_leaves_finish(inp, all, move prep, move gbf)
+    emit_direct_attach_predecoded(mut rlp, all, move kept)
+    rlp
+}
+
+/// Park `kept` (the walk's bodies for `all[0..kept.len()]`, the `fn_units` prefix) on `rlp` as
+/// one claimable slot per unit, each named by its unit's id.
+priv fn emit_direct_attach_predecoded(mut rlp: ReleaseLeafPlan, all: [DirectFnUnit], move kept: Vec<blood.link.DecodedClosed>) {
+    let n = kept.len()
+    if n == 0u64 { return }
+    rlp.predecoded_ids = [all[i].id for i in 0..n]
+    let slots: Vec<Option<blood.link.DecodedClosed>> = Vec.with_capacity(n)
+    for d in move kept { slots.push(Option.Some(move d)) }
+    rlp.predecoded = move slots
+}
+
+@derive(Copy)
+priv enum ReleaseLeafCache { Off, On }
+
+priv fn emit_direct_plan_release_leaves_with(plan: ShardPlan, mut inp: DirectEmitInput, cache: ReleaseLeafCache) -> ReleaseLeafPlan needs { std.os.Libc } fails { EmitFault } {
+    if inp.foreign_leaf_units.len() == 0u64 {
+        let kept: [DirectFnUnit] = inp.fn_units.values_view()
+        return match cache {
+            .Off => emit_direct_plan_release_leaves_on(plan, inp, kept, kept.len())?
+            .On => emit_direct_plan_release_leaves_cached_on(plan, inp, kept, kept.len())?
+        }
+    }
+    let mounted = emit_direct_mount_foreign_units(plan, mut inp)
+    let kept_n = mounted.kept_n
+    let res: Result<ReleaseLeafPlan, EmitFault> = try {
+        let all: [DirectFnUnit] = inp.fn_units.values_view()
+        Result.Ok { value: match cache {
+            .Off => emit_direct_plan_release_leaves_on(plan, inp, all, kept_n)?
+            .On => emit_direct_plan_release_leaves_cached_on(plan, inp, all, kept_n)?
+        } }
+    } catch {
+        err => Result.Err { error: err }
+    }
+    emit_direct_unmount_foreign_units(mut inp, move mounted)
+    match move res {
+        Result.Ok { value } => value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Select cycle-safe, bounded cross-shard leaves for each `FnShard` bucket in `EmitPurpose.Release`,
+/// and record the selection as the plan's `LeafRecipe`.
+priv fn emit_direct_plan_release_leaves(plan: ShardPlan, mut inp: DirectEmitInput) -> ReleaseLeafPlan fails { EmitFault } {
+    // `.Off` never invokes `std.os.Libc`; provided here solely to share the mount/unmount wrapper.
+    provide { std.os.Libc } { emit_direct_plan_release_leaves_with(plan, mut inp, .Off)? }
+}
+
+/// Same as `emit_direct_plan_release_leaves`, caching the closed-world buffer fixed point in
+/// `inp.objs_dir` so warm and non-fact-changing incremental release builds skip re-decoding.
+/// When `inp.foreign_leaf_units` is non-empty, foreign units enter `all` with `bucket_of_id == None`,
+/// so `emit_buf_facts_graph_key` distinguishes them from both omitted and emitted units.
+priv fn emit_direct_plan_release_leaves_cached(plan: ShardPlan, mut inp: DirectEmitInput) -> ReleaseLeafPlan needs { std.os.Libc } fails { EmitFault } {
+    emit_direct_plan_release_leaves_with(plan, mut inp, .On)?
+}
+
+/// Mark `all[ri]` seen in `state` (`1` skipped by `emit_direct_leaf_prefilter`, `2` a candidate),
+/// appending `ri` to `order` only when it is a first-seen candidate; true only then.
+priv fn emit_direct_leaf_mark(mut state: Vec<u8>, mut order: Vec<u64>, all: [DirectFnUnit], ri: u64) -> bool {
+    if state[ri] != 0u8 { return false }
+    let ok = emit_direct_leaf_prefilter(all[ri]); state[ri] = if ok { 2u8 } else { 1u8 }
+    if ok { order.push(ri) }
+    ok
+}
+
+/// The unit indices `fn_buckets[span]`'s uncounted members reference outside their own bucket, in
+/// scan order with repeats kept (`emit_direct_leaf_mark` drops them).
+priv fn emit_direct_leaf_seed_range(
+    fn_buckets: Vec<ShardBucket>, span: ChunkSpan, bucket_units: Map<ShardBucket, Vec<u64>>, all: [DirectFnUnit],
+    unit_by_id: Map<blood.link.UnitId, u64>, bucket_of_at: Vec<u16>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in span.start.to_u64()..span.end.to_u64() {
+        let b = fn_buckets[k]
+        let .Some(list) = bucket_units.get_view(b) else { continue }
+        for li in 0..list.len() {
+            let fu = all[list[li]]
+            if fu.counted { continue }
+            for r in fu.refs {
+                if r is .Some(blood.link.DefRef.Unit { id: rid }) && rid != fu.id && unit_by_id.get_cloned(rid) is .Some(ri) && bucket_of_at[ri] != b.to_u16() { out.push(ri) }
+            }
+        }
+    }
+    out
+}
+
+/// [[emit_direct_leaf_seed_range]] per span in `fn_buckets` order, across `PoolTasks` from
+/// `DIRECT_LEAF_PAR_MIN_BUCKETS` buckets and two workers.
+priv fn emit_direct_leaf_seeds(
+    fn_buckets: Vec<ShardBucket>, bucket_units: Map<ShardBucket, Vec<u64>>, all: [DirectFnUnit],
+    unit_by_id: Map<blood.link.UnitId, u64>, bucket_of_at: Vec<u16>, w_n: u64,
+) -> Vec<Vec<u64>> {
+    let nb = fn_buckets.len()
+    if nb < DIRECT_LEAF_PAR_MIN_BUCKETS || w_n <= 1u64 {
+        return [emit_direct_leaf_seed_range(fn_buckets, ChunkSpan { worker: 0u32, start: 0u32, end: nb.to_u32() }, bucket_units, all, unit_by_id, bucket_of_at)]
+    }
+    let weights: Vec<u64> = Vec.with_capacity(nb)
+    for b in fn_buckets { weights.push(match bucket_units.get_view(b) { .Some(list) => list.len() + 1u64, .None => 1u64 }) }
+    let spans = balance_spans(weights, w_n)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u64> {
+            emit_direct_leaf_seed_range(fn_buckets, span, bucket_units, all, unit_by_id, bucket_of_at)
+        })
+    }
+}
+
+/// The unit indices `frontier[span]`'s units reference (self-references aside), in scan order.
+priv fn emit_direct_leaf_next_range(frontier: Vec<u64>, span: ChunkSpan, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in span.start.to_u64()..span.end.to_u64() {
+        let ci = frontier[k]
+        let cid = all[ci].id
+        for r in all[ci].refs {
+            if r is .Some(blood.link.DefRef.Unit { id: rid }) && rid != cid && unit_by_id.get_cloned(rid) is .Some(ri) { out.push(ri) }
+        }
+    }
+    out
+}
+
+/// [[emit_direct_leaf_next_range]] per span in `frontier` order, across `PoolTasks` from 256 units.
+priv fn emit_direct_leaf_next(frontier: Vec<u64>, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>, w_n: u64) -> Vec<Vec<u64>> {
+    let n = frontier.len()
+    if n < 256u64 || w_n <= 1u64 { return [emit_direct_leaf_next_range(frontier, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, all, unit_by_id)] }
+    let spans = partition_chunks(n, w_n)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<u64> { emit_direct_leaf_next_range(frontier, span, all, unit_by_id) })
+    }
+}
+
+/// Each `pre[lo..hi]` summary of a looked-at candidate (`state` `2`) as
+/// `(unit index, (facts, tier0, array))`, in `pre` order, using dense packed `abi_at` slots.
+priv fn emit_direct_leaf_sum_at_range(
+    pre: Vec<LeafCandSummary>, lo: u64, hi: u64, unit_by_id: Map<blood.link.UnitId, u64>,
+    state: Vec<u8>, abi_at: Vec<u64>, table: EmitFrozenTable,
+) -> Vec<(u64, (LeafFacts, bool, bool))> {
+    let out: Vec<(u64, (LeafFacts, bool, bool))> = []
+    for j in lo..hi {
+        let sm = pre[j]
+        if unit_by_id.get_cloned(sm.id) is .Some(ri) && state[ri] == 2u8 {
+            out.push((ri, (emit_direct_leaf_facts_packed(sm, abi_at[ri], table), sm.tier0, sm.array_leaf)))
+        }
+    }
+    out
+}
+
+/// [[emit_direct_leaf_sum_at_range]] per span in `pre` order across `PoolTasks` from
+/// `DIRECT_LEAF_PAR_MIN_ITEMS` summaries.
+priv fn emit_direct_leaf_sums_at(
+    pre: Vec<LeafCandSummary>, unit_by_id: Map<blood.link.UnitId, u64>, state: Vec<u8>,
+    abi_at: Vec<u64>, table: EmitFrozenTable, w_n: u64,
+) -> Vec<Vec<(u64, (LeafFacts, bool, bool))>> {
+    let n = pre.len()
+    if !emit_direct_should_par(n, DIRECT_LEAF_PAR_MIN_ITEMS, w_n) {
+        return [emit_direct_leaf_sum_at_range(pre, 0u64, n, unit_by_id, state, abi_at, table)]
+    }
+    let spans = partition_chunks(n, w_n)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<(u64, (LeafFacts, bool, bool))> {
+            emit_direct_leaf_sum_at_range(pre, span.start.to_u64(), span.end.to_u64(), unit_by_id, state, abi_at, table)
+        })
+    }
+}
+
+/// [[emit_direct_leaf_sums_at]] adapting a [[LeafAbis]] map for test callers.
+priv fn emit_direct_leaf_sums(
+    pre: Vec<LeafCandSummary>, unit_by_id: Map<blood.link.UnitId, u64>, state: Vec<u8>,
+    abis: LeafAbis, table: EmitFrozenTable, w_n: u64,
+) -> Vec<Vec<(u64, (LeafFacts, bool, bool))>> {
+    let abi_at: Vec<u64> = Vec.filled(state.len(), LEAF_ABI_NONE)
+    let rkeys = abis.rows.keys_view(); let rvals = abis.rows.values_view()
+    for i in 0..rkeys.len {
+        let id = rkeys[i]
+        let (is_rt, at) = rvals[i]
+        if unit_by_id.get_cloned(id) is .Some(ri) && ri < state.len() && state[ri] == 2u8 && at < LEAF_ABI_IDX_MASK {
+            abi_at[ri] = at | (if is_rt { LEAF_ABI_RT_BIT } else { 0u64 }) | (if abis.failing.contains(id) { LEAF_ABI_FAIL_BIT } else { 0u64 })
+        }
+    }
+    emit_direct_leaf_sums_at(pre, unit_by_id, state, abi_at, table, w_n)
+}
+
+priv fn emit_direct_seed_flag(
+    mut unit_flags: Vec<u8>, mut front: Vec<u64>, bit: u8,
+    unit_by_id: Map<blood.link.UnitId, u64>, id: blood.link.UnitId,
+) {
+    if unit_by_id.get_cloned(id) is .Some(ci) && (unit_flags[ci] & bit) == 0u8 {
+        unit_flags[ci] = unit_flags[ci] | bit; front.push(ci)
+    }
+}
+
+/// Mark the transitive `refs` closure of `init` with `bit` in `unit_flags`, expanding large
+/// frontiers across `PoolTasks` via [[emit_direct_leaf_next]].
+priv fn emit_direct_mark_closure_at(
+    move init: Vec<u64>, mut unit_flags: Vec<u8>, bit: u8,
+    all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>, w_n: u64,
+) {
+    let cur = move init
+    while cur.len() > 0u64 {
+        let next_f: Vec<u64> = []
+        for part in emit_direct_leaf_next(cur, all, unit_by_id, w_n) {
+            for ri in part {
+                if (unit_flags[ri] & bit) == 0u8 { unit_flags[ri] = unit_flags[ri] | bit; next_f.push(ri) }
+            }
+        }
+        cur = move next_f
+    }
+}
+
+/// Buckets in `fn_buckets` that hold a unit in `export_units`, in `fn_buckets` order.
+priv fn emit_direct_export_buckets(
+    fn_buckets: Vec<ShardBucket>, bucket_of_at: Vec<u16>, unit_by_id: Map<blood.link.UnitId, u64>,
+    export_units: Vec<blood.link.UnitId>,
+) -> Vec<ShardBucket> {
+    if export_units.len() == 0u64 { return [] }
+    let keep = Set.new<ShardBucket>()
+    for uid in export_units {
+        if unit_by_id.get_cloned(uid) is Option.Some(at) && at < bucket_of_at.len() {
+            let b = bucket_of_at[at]
+            if ShardBucket.from_u16(b) is Option.Some(sb) { let _ = keep.insert(sb) }
+        }
+    }
+    if keep.len() == 0u64 { return [] }
+    let out: Vec<ShardBucket> = []
+    for b in fn_buckets { if keep.contains(b) { out.push(b) } }
+    out
+}
+
+/// Select cycle-safe, bounded cross-shard leaves for `seed_buckets`' units and their transitive
+/// callees, returning the shared leaf pool with each seed bucket's indices and digests.
+priv fn emit_direct_select_release_leaves(
+    inp: DirectEmitInput, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>,
+    bucket_units: Map<ShardBucket, Vec<u64>>, bucket_of_at: Vec<u16>, seed_buckets: Vec<ShardBucket>,
+    rt_by_name: Map<str, blood.link.UnitId>, w_n: u64,
+) -> (Vec<DirectFnUnit>, Map<ShardBucket, Vec<u32>>, Map<ShardBucket, Vec<(str, blood.Hash)>>) fails { EmitFault } {
+    // Each `all` index's look (`0` unseen, `1` skipped, `2` candidate); `looked_order` records only
+    // candidates (`2`) in first-seen order, avoiding `UnitId`-keyed probes.
+    let looked_state: Vec<u8> = Vec.filled(all.len(), 0u8); let looked_order: Vec<u64> = Vec.with_capacity(all.len() / 2u64 + 16u64)
+    let rt_leaf_ids: Vec<blood.link.UnitId> = []; let rt_leaf_set = Set.new<blood.link.UnitId>()
+    for rb in inp.table.rt_bindings { for h in DIRECT_RT_INLINE_HELPERS { if rb.name == h.name && rt_leaf_set.insert(rb.id) { rt_leaf_ids.push(rb.id) } } }
+    // References resolve across `PoolTasks`; marking stays serial in scan order, so discovery order is fixed.
+    let frontier: Vec<u64> = []
+    for part in emit_direct_leaf_seeds(seed_buckets, bucket_units, all, unit_by_id, bucket_of_at, w_n) {
+        for ri in part { if emit_direct_leaf_mark(mut looked_state, mut looked_order, all, ri) { frontier.push(ri) } }
+    }
+    for rid in rt_leaf_ids { if unit_by_id.get_cloned(rid) is .Some(ri) && emit_direct_leaf_mark(mut looked_state, mut looked_order, all, ri) { frontier.push(ri) } }
+    let depth: u64 = 1
+    while depth < blood.link.DIRECT_LEAF_MAX_DEPTH && frontier.len() > 0 {
+        let next_f: Vec<u64> = []
+        for part in emit_direct_leaf_next(frontier, all, unit_by_id, w_n) {
+            for ri in part { if emit_direct_leaf_mark(mut looked_state, mut looked_order, all, ri) { next_f.push(ri) } }
+        }
+        frontier = next_f; depth = depth + 1u64
+    }
+    // Pre-scanned summaries land at their unit's index; a repeated id keeps its last, as an insert would.
+    let all_wops = Map.with_capacity<blood.link.UnitId, u64>(all.len())
+    let n_looked = looked_order.len()
+    let abi_at: Vec<u64> = if n_looked > 0u64 { emit_direct_leaf_abi_at(inp.table, unit_by_id, looked_state, w_n) } else { [] }
+    let sum_at: Vec<Option<(LeafFacts, bool, bool)>> = []
+    let has_pre = false
+    if inp.leaf_cands is .Some(pre) {
+        has_pre = true
+        for sm in pre { all_wops.insert(sm.id, sm.ops) }
+        if n_looked > 0u64 {
+            sum_at = Vec.filled(all.len(), Option<(LeafFacts, bool, bool)>.None)
+            let sums = emit_direct_leaf_sums_at(pre, unit_by_id, looked_state, abi_at, inp.table, w_n)
+            for part in move sums {
+                for row in move part {
+                    let (ri, sum) = move row
+                    let _ = std.mem.replace<Option<(LeafFacts, bool, bool)>>(mut sum_at[ri], Option.Some(move sum))
+                }
+            }
+        }
+    }
+    let elig_ids: Vec<blood.link.UnitId> = Vec.with_capacity(n_looked)
+    let elig_of_at: Vec<u32> = Vec.filled(all.len(), std.u32.MAX)
+    let elig_meta = Map.with_capacity<blood.link.UnitId, LeafMeta>(n_looked)
+    let elig_calls = Map.with_capacity<blood.link.UnitId, Vec<blood.link.UnitId>>(n_looked)
+    for ci in looked_order {
+        let cid = all[ci].id
+        let (fact, is_t0, is_arr): (LeafFacts, bool, bool) = if has_pre {
+            std.mem.replace<Option<(LeafFacts, bool, bool)>>(mut sum_at[ci], Option<(LeafFacts, bool, bool)>.None) ?? (LeafFacts.Ineligible, false, false)
+        } else {
+            emit_direct_leaf_info_of(all[ci], abi_at[ci], inp.table, rt_by_name)?
+        }
+        match move fact {
+            LeafFacts.Leaf { ops, always_inline, inline_hint, calls } => {
+                let flags: u8 = (if always_inline { LEAF_ALWAYS } else { 0u8 }) | (if inline_hint { LEAF_HINT } else { 0u8 }) | (if is_t0 { LEAF_TIER0 } else { 0u8 }) | (if is_arr { LEAF_ARRAY } else { 0u8 })
+                elig_of_at[ci] = elig_ids.len().to_u32()
+                elig_ids.push(cid)
+                elig_meta.insert(cid, LeafMeta { ops, flags })
+                elig_calls.insert(cid, move calls)
+                if !has_pre { all_wops.insert(cid, ops) }
+            }
+            LeafFacts.Skipped | LeafFacts.Ineligible | LeafFacts.AbiMismatch => ()
+        }
+    }
+    let acyclic = emit_direct_acyclic_from_calls(elig_ids, elig_calls, unit_by_id, elig_of_at, w_n)
+    let sel = LeafSelect {
+        acyclic, meta: elig_meta, calls: elig_calls, all_wops, rt_leaf_ids, rt_leaf_set,
+        policy: inp.leaf_policy,
+    }
+    // The planner's index is borrowed, never cloned; only a hand-built input builds its own.
+    let (leaf_pool, leaf_idxs_by_bucket, digests_by_bucket) = match inp.dep_index {
+        .Some(dep) => emit_direct_leaf_pools(inp, all, unit_by_id, bucket_units, seed_buckets, sel, dep, rt_by_name)?
+        .None => emit_direct_leaf_pools(inp, all, unit_by_id, bucket_units, seed_buckets, sel, emit_shard_dep_index(inp.table), rt_by_name)?
+    }
+    (leaf_pool, leaf_idxs_by_bucket, digests_by_bucket)
+}
+
+priv fn emit_direct_plan_release_leaves_prep_on(plan: ShardPlan, inp: DirectEmitInput, all: [DirectFnUnit], kept_n: u64) -> Option<ReleaseLeafPrep> fails { EmitFault } {
+    let unit_by_id = Map.with_capacity<blood.link.UnitId, u64>(all.len()); let bucket_of_id = Map.with_capacity<blood.link.UnitId, ShardBucket>(kept_n)
+    let bucket_units = Map.with_capacity<ShardBucket, Vec<u64>>(plan.shards.len()); let fn_buckets: Vec<ShardBucket> = Vec.with_capacity(plan.shards.len())
+    // Each unit's bucket by index (`SHARD_BUCKET_NONE` = foreign or unplaced), read where `bucket_of_id` would be probed.
+    let bucket_of_at: Vec<u16> = Vec.filled(all.len(), SHARD_BUCKET_NONE)
+    let total_members: u64 = 0u64
+    for spec in plan.shards {
+        if spec.kind is ShardKind.FnShard { bucket } {
+            let list: Vec<u64> = Vec.with_capacity(spec.members.len())
+            total_members += spec.members.len()
+            for m in spec.members {
+                let at = inp.fn_units.index_of(m) ?? fail EmitFault.BodyGap { item: "shard_leaves", reason: "partial fn_units in release mode" }
+                unit_by_id.insert(all[at].id, at); bucket_of_id.insert(all[at].id, bucket); bucket_of_at[at] = bucket.to_u16(); list.push(at)
+            }
+            bucket_units.insert(bucket, list); fn_buckets.push(bucket)
+        }
+    }
+    let kept_ids_n = unit_by_id.len()
+    if kept_ids_n == 0 { return .None }
+    // Register read-only foreign units only in `unit_by_id` (never in `bucket_of_id`, `bucket_units`,
+    // or `fn_buckets`) so every emitted bucket treats them as a distinct foreign bucket and never
+    // emits canonical definitions or seeds `never_static` on them.
+    for fi in kept_n..all.len() { let _ = unit_by_id.ensure(all[fi].id, fi) }
+    // When `unit_by_id` bijects `all` with distinct buckets covering `0..kept_n`, outside/export/rt/
+    // walked/private sets collapse into one dense `unit_flags` byte per `all` index.
+    let unique_all = bucket_units.len() == fn_buckets.len() && total_members == kept_n && kept_ids_n == kept_n && unit_by_id.len() == all.len()
+    let (by_def, by_memo) = emit_direct_node_maps(plan)
+    let w_n: u64 = if inp.workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { inp.workers }
+    let unit_flags: Vec<u8> = if unique_all { Vec.filled(all.len(), 0u8) } else { [] }
+    let outside = if unique_all {
+        emit_direct_mark_outside_at(plan, all, kept_n, unit_by_id, bucket_of_at, by_def, by_memo, mut unit_flags, w_n)
+        Set.new<blood.link.UnitId>()
+    } else {
+        let out = emit_direct_outside_callers(plan, all, bucket_units, bucket_of_id, by_def, by_memo, inp.workers)
+        for fi in kept_n..all.len() {
+            for r in all[fi].refs { if r is .Some(blood.link.DefRef.Unit { id: rid }) { let _ = out.insert(rid) } }
+        }
+        out
+    }
+    if compiler.target_from_triple(inp.table.target) is .None { fail EmitFault.InvalidTarget { target: inp.table.target.clone() } }
+    let rt_by_name = emit_direct_rt_names(inp.table)
+    let is_lto = emit_is_release_lto(inp.purpose, inp.cc)
+    let (leaf_pool, leaf_idxs_by_bucket, digests_by_bucket) = if is_lto {
+        let export_buckets = emit_direct_export_buckets(fn_buckets, bucket_of_at, unit_by_id, inp.export_units)
+        if export_buckets.len() == 0u64 {
+            (Vec.new<DirectFnUnit>(), Map.new<ShardBucket, Vec<u32>>(), Map.new<ShardBucket, Vec<(str, blood.Hash)>>())
+        } else {
+            emit_direct_select_release_leaves(inp, all, unit_by_id, bucket_units, bucket_of_at, export_buckets, rt_by_name, w_n)?
+        }
+    } else {
+        emit_direct_select_release_leaves(inp, all, unit_by_id, bucket_units, bucket_of_at, fn_buckets, rt_by_name, w_n)?
+    }
+    let (walks_all, private_by_bucket): (bool, Map<ShardBucket, Vec<ShardPrivateUnit>>) = if unique_all {
+        let leaf_front: Vec<u64> = Vec.with_capacity(leaf_pool.len())
+        for u in leaf_pool { emit_direct_seed_flag(mut unit_flags, mut leaf_front, LEAF_UNIT_EXPORT, unit_by_id, u.id) }
+        emit_direct_mark_closure_at(move leaf_front, mut unit_flags, LEAF_UNIT_EXPORT, all, unit_by_id, w_n)
+        let rt_front: Vec<u64> = []
+        for uid in emit_direct_rt_seeds(inp.table) { emit_direct_seed_flag(mut unit_flags, mut rt_front, LEAF_UNIT_RT, unit_by_id, uid) }
+        emit_direct_mark_closure_at(move rt_front, mut unit_flags, LEAF_UNIT_RT, all, unit_by_id, w_n)
+        let ok_all = emit_direct_plan_walks_all_at(plan, kept_n, all.len(), by_def, by_memo, unit_flags, inp.purpose)
+        let priv_map = if ok_all {
+            emit_direct_private_by_bucket_at(inp, all[0u64..kept_n], bucket_units, unit_by_id, rt_by_name, mut unit_flags)?
+        } else {
+            Map.new<ShardBucket, Vec<ShardPrivateUnit>>()
+        }
+        (ok_all, priv_map)
+    } else {
+        let leaf_exports = emit_direct_export_closure_ids([u.id for u in leaf_pool], all, unit_by_id)
+        // Every kept shard member and foreign unit has a distinct id when `unit_by_id` covers `all`.
+        let rt_ids = if unit_by_id.len() == all.len() {
+            emit_direct_runtime_ids_with(inp.table, all, unit_by_id)
+        } else {
+            emit_direct_runtime_ids_all(inp.table, all)
+        }
+        let ok_all = emit_direct_plan_walks_all_with(plan, inp.fn_units, all, kept_n, rt_ids, inp.purpose)
+        let priv_map = emit_direct_private_by_bucket_with_rt(inp, all[0u64..kept_n], bucket_units, leaf_exports, outside, rt_ids, ok_all)?
+        (ok_all, priv_map)
+    }
+    Option.Some { value: ReleaseLeafPrep {
+        bucket_of_id, bucket_units, fn_buckets, rt_by_name, walks_all,
+        leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket,
+        unit_by_id, unique_all, by_def, by_memo,
+    } }
+}
+
+priv fn emit_direct_leaf_consts_range(
+    leaf_pool: Vec<DirectFnUnit>, elig: Map<blood.link.UnitId, (u8, u64)>, lo: u64, hi: u64,
+) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(hi - lo)
+    for k in lo..hi {
+        let hit: Vec<u32> = []
+        for r in leaf_pool[k].refs {
+            if r is .Some(blood.link.DefRef.Unit { id: rid }) && elig.index_of_opt(rid) is .Some(ei) {
+                hit.push(ei.to_u32())
+            }
+        }
+        out.push(hit)
+    }
+    out
+}
+
+priv fn emit_direct_const_refs_range(
+    fn_buckets: Vec<ShardBucket>, lo: u64, hi: u64, bucket_units: Map<ShardBucket, Vec<u64>>, all: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>, leaf_consts: Vec<Vec<u32>>,
+    elig: Map<blood.link.UnitId, (u8, u64)>, ne: u64,
+) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.with_capacity(hi - lo)
+    let stamp: Vec<u64> = Vec.filled(ne, 0u64)
+    let gen: u64 = 0u64
+    for pos in lo..hi {
+        gen += 1u64
+        let b = fn_buckets[pos]
+        let ids: Vec<u32> = []
+        if bucket_units.get_view(b) is Option.Some(list) {
+            for li in 0..list.len() {
+                for r in all[list[li]].refs {
+                    if r is .Some(blood.link.DefRef.Unit { id: rid }) && elig.index_of_opt(rid) is .Some(ei) && stamp[ei] != gen {
+                        stamp[ei] = gen; ids.push(ei.to_u32())
+                    }
+                }
+            }
+        }
+        if leaf_idxs_by_bucket.get_view(b) is Option.Some(lidxs) {
+            for j in 0..lidxs.len() {
+                let k = lidxs[j].to_u64()
+                if k >= leaf_consts.len() { continue }
+                let lcs = leaf_consts[k]
+                for ci in 0..lcs.len() {
+                    let ei = lcs[ci].to_u64()
+                    if stamp[ei] != gen { stamp[ei] = gen; ids.push(lcs[ci]) }
+                }
+            }
+        }
+        out.push(ids)
+    }
+    out
+}
+
+priv fn emit_direct_render_consts_range(
+    need: Vec<u32>, lo: u64, hi: u64, elig_vals: [(u8, u64)], consts: Map<u8, Vec<ConstShardRow>>,
+) -> Vec<Option<(str, str, blood.Hash)>> {
+    let out: Vec<Option<(str, str, blood.Hash)>> = Vec.with_capacity(hi - lo)
+    for j in lo..hi {
+        let pos = elig_vals[need[j].to_u64()]
+        let rendered: Option<(str, str, blood.Hash)> = match consts.get_view(pos.0) {
+            Option.Some(rows) => if pos.1 < rows.len() {
+                let row = rows[pos.1]
+                let line_opt = compiler.unit_const_mirror_line(row.input)
+                match move line_opt {
+                    Option.Some(line) => Option.Some((row.input.sym.raw.clone(), move line, blood.Hash.of_def(row.key)))
+                    Option.None => Option.None
+                }
+            } else {
+                Option.None
+            }
+            Option.None => Option.None
+        }
+        out.push(move rendered)
+    }
+    out
+}
+
+/// Small pure baked constants each release bucket references directly or through an attached
+/// leaf: eligible rows are rendered lazily the first time a bucket references them into one
+/// shared pool, and each bucket's indices and digests are sorted strictly by symbol.
+priv fn emit_direct_plan_release_consts(
+    fn_buckets: Vec<ShardBucket>,
+    bucket_units: Map<ShardBucket, Vec<u64>>,
+    all: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>,
+    leaf_pool: Vec<DirectFnUnit>,
+    pending: Option<PendingShards>,
+) -> (Vec<MirroredConst>, Map<ShardBucket, Vec<u32>>, Map<ShardBucket, Vec<(str, blood.Hash)>>) {
+    emit_direct_plan_release_consts_w(fn_buckets, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, pending, 1u64)
+}
+
+/// [[emit_direct_plan_release_consts]] scanning leaf/bucket refs and rendering first-seen mirror
+/// lines across `PoolTasks`; pool assignment and bucket maps still merge in exact `fn_buckets` order.
+priv fn emit_direct_plan_release_consts_w(
+    fn_buckets: Vec<ShardBucket>,
+    bucket_units: Map<ShardBucket, Vec<u64>>,
+    all: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>,
+    leaf_pool: Vec<DirectFnUnit>,
+    pending: Option<PendingShards>,
+    workers: u64,
+) -> (Vec<MirroredConst>, Map<ShardBucket, Vec<u32>>, Map<ShardBucket, Vec<(str, blood.Hash)>>) {
+    let pool: Vec<MirroredConst> = []
+    let pool_keys: Vec<blood.Hash> = []
+    let idxs_by_bucket = Map.new<ShardBucket, Vec<u32>>()
+    let digests_by_bucket = Map.new<ShardBucket, Vec<(str, blood.Hash)>>()
+    let Option.Some(p) = pending else { return (pool, idxs_by_bucket, digests_by_bucket) }
+    if p.consts.len() == 0u64 || fn_buckets.len() == 0u64 { return (pool, idxs_by_bucket, digests_by_bucket) }
+    let raw_n: u64 = 0u64
+    let ckeys = p.consts.keys_view()
+    let cvals = p.consts.values_view()
+    for ci in 0..ckeys.len { raw_n += cvals[ci].len() }
+    let elig = Map.with_capacity<blood.link.UnitId, (u8, u64)>(raw_n)
+    for ci in 0..ckeys.len {
+        let kb = ckeys[ci]
+        let rows = cvals[ci]
+        for ri in 0..rows.len() {
+            let row = rows[ri]
+            let Option.Some(cid) = row.id else { continue }
+            if row.input.zeroed || row.input.bytes.len() == 0u64 || row.input.bytes.len() > compiler.CONST_MIRROR_MAX_BYTES { continue }
+            if row.input.ptrs.len() > 0u64 || row.input.side.len() > 0u64 || row.input.strings.len() > 0u64 { continue }
+            elig.insert(cid, (kb, ri))
+        }
+    }
+    let ne = elig.len()
+    if ne == 0u64 { return (pool, idxs_by_bucket, digests_by_bucket) }
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    let lp_n = leaf_pool.len()
+    let leaf_consts: Vec<Vec<u32>> = if emit_direct_should_par(lp_n, DIRECT_LEAF_PAR_MIN_LEAVES, w_n) {
+        let spans = partition_chunks(lp_n, w_n)
+        let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<Vec<u32>> {
+                emit_direct_leaf_consts_range(leaf_pool, elig, span.start.to_u64(), span.end.to_u64())
+            })
+        }
+        let flat: Vec<Vec<u32>> = Vec.with_capacity(lp_n)
+        for part in move parts { for row in move part { flat.push(move row) } }
+        flat
+    } else {
+        emit_direct_leaf_consts_range(leaf_pool, elig, 0u64, lp_n)
+    }
+    let nb = fn_buckets.len()
+    let refs_parts: Vec<Vec<Vec<u32>>> = if !emit_direct_should_par(nb, 2u64, w_n) {
+        [emit_direct_const_refs_range(fn_buckets, 0u64, nb, bucket_units, all, leaf_idxs_by_bucket, leaf_consts, elig, ne)]
+    } else {
+        let weights: Vec<u64> = Vec.with_capacity(nb)
+        for b in fn_buckets {
+            let un: u64 = match bucket_units.get_view(b) { .Some(list) => list.len(), .None => 0u64 }
+            let ln: u64 = match leaf_idxs_by_bucket.get_view(b) { .Some(lidxs) => lidxs.len(), .None => 0u64 }
+            weights.push(un + ln + 1u64)
+        }
+        let spans = balance_spans(weights, w_n)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<Vec<u32>> {
+                emit_direct_const_refs_range(fn_buckets, span.start.to_u64(), span.end.to_u64(), bucket_units, all, leaf_idxs_by_bucket, leaf_consts, elig, ne)
+            })
+        }
+    }
+    let elig_state: Vec<u8> = Vec.filled(ne, 0u8)
+    let need: Vec<u32> = []
+    for part in refs_parts {
+        for ids in part {
+            for ei in ids {
+                let eu = ei.to_u64()
+                if elig_state[eu] == 0u8 { elig_state[eu] = 1u8; need.push(ei) }
+            }
+        }
+    }
+    let nn = need.len()
+    if nn == 0u64 { return (pool, idxs_by_bucket, digests_by_bucket) }
+    let elig_vals: [(u8, u64)] = elig.values_view()
+    let rendered_parts: Vec<Vec<Option<(str, str, blood.Hash)>>> = if emit_buf_worker_count(nn, w_n) <= 1u64 || nn > std.u32.MAX.to_u64() {
+        [emit_direct_render_consts_range(need, 0u64, nn, elig_vals, p.consts)]
+    } else {
+        let spans = partition_chunks(nn, w_n)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<Option<(str, str, blood.Hash)>> {
+                emit_direct_render_consts_range(need, span.start.to_u64(), span.end.to_u64(), elig_vals, p.consts)
+            })
+        }
+    }
+    let pool_idx_at: Vec<u32> = Vec.filled(ne, std.u32.MAX)
+    let ni: u64 = 0u64
+    for rpart in move rendered_parts {
+        for item in move rpart {
+            let eu = need[ni].to_u64()
+            ni += 1u64
+            match move item {
+                Option.Some(triple) => {
+                    let (sym, line, key_h) = move triple
+                    let pi = pool.len().to_u32()
+                    pool.push(MirroredConst { sym: move sym, line: move line })
+                    pool_keys.push(key_h)
+                    pool_idx_at[eu] = pi
+                }
+                Option.None => ()
+            }
+        }
+    }
+    let bpos: u64 = 0u64
+    for part in refs_parts {
+        for ids in part {
+            let b = fn_buckets[bpos]
+            bpos += 1u64
+            if ids.len() == 0u64 { continue }
+            let idx_list: Vec<u32> = Vec.with_capacity(ids.len())
+            for ei in ids {
+                let pi = pool_idx_at[ei.to_u64()]
+                if pi != std.u32.MAX { idx_list.push(pi) }
+            }
+            if idx_list.len() == 0u64 { continue }
+            if idx_list.len() > 1u64 {
+                idx_list.sort_unstable_by(|x: u32, y: u32| -> std.Ordering { pool[x.to_u64()].sym.cmp(pool[y.to_u64()].sym) })
+            }
+            let digs: Vec<(str, blood.Hash)> = [(pool[idx_list[j].to_u64()].sym.clone(), pool_keys[idx_list[j].to_u64()]) for j in 0..idx_list.len()]
+            idxs_by_bucket.insert(b, idx_list)
+            digests_by_bucket.insert(b, digs)
+        }
+    }
+    (pool, idxs_by_bucket, digests_by_bucket)
+}
+
+priv fn emit_direct_plan_release_leaves_finish(inp: DirectEmitInput, all: [DirectFnUnit], move prep: ReleaseLeafPrep, move gbf_opt: Option<GlobalBufFacts>) -> ReleaseLeafPlan {
+    let ReleaseLeafPrep {
+        bucket_units, fn_buckets, leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket, ..
+    } = move prep
+    let buf_facts_global = false
+    let buf_clean_by_bucket = Map.new<ShardBucket, Vec<(blood.link.UnitId, u64)>>()
+    let buf_ns_by_bucket = Map.new<ShardBucket, Vec<(blood.link.UnitId, u64)>>()
+    match move gbf_opt {
+        .Some(g) => {
+            let gbf = move g
+            buf_facts_global = true
+            let rt_clean_ids: Vec<blood.link.UnitId> = []
+            for rt in inp.table.rt_by_name { rt_clean_ids.push(rt.id) }
+            for rb in inp.table.rt_bindings { rt_clean_ids.push(rb.id) }
+            for rc in inp.table.rt_callees { rt_clean_ids.push(rc.id) }
+            let masks = emit_direct_all_bucket_buf_masks(fn_buckets, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, rt_clean_ids, gbf, inp.workers)
+            let k: u64 = 0
+            for pair in move masks {
+                let (bc, bns) = move pair
+                buf_clean_by_bucket.insert(fn_buckets[k], bc)
+                buf_ns_by_bucket.insert(fn_buckets[k], bns)
+                k += 1u64
+            }
+        }
+        .None => ()
+    }
+    // Picks and owned units are read in place; per-bucket buffer masks stay on `ReleaseLeafPlan`.
+    let shards: Vec<LeafShard> = Vec.with_capacity(fn_buckets.len())
+    for b in fn_buckets {
+        let picks: Vec<blood.Hash> = match leaf_idxs_by_bucket.get_view(b) {
+            .Some(idxs) => [leaf_pool[idxs[j].to_u64()].content for j in 0..idxs.len()]
+            .None => []
+        }
+        let owned: Vec<LeafOwned> = match private_by_bucket.get_view(b) {
+            .Some(ps) => [LeafOwned { memo: ps[j].memo, linkage: ps[j].linkage } for j in 0..ps.len()]
+            .None => []
+        }
+        shards.push(LeafShard { bucket: b, picks, owned })
+    }
+    let (const_pool, const_idxs_by_bucket, const_digests_by_bucket) = emit_direct_plan_release_consts_w(
+        fn_buckets, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, inp.pending, inp.workers,
+    )
+    ReleaseLeafPlan {
+        leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket,
+        buf_facts_global, buf_clean_by_bucket, buf_ns_by_bucket,
+        const_pool, const_idxs_by_bucket, const_digests_by_bucket,
+        recipe: LeafRecipe { shards },
+    }
+}

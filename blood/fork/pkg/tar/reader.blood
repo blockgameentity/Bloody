@@ -1,0 +1,1011 @@
+namespace tar
+
+/// One step of [[Reader.next]] over the archive byte stream. `Entry` always opens an entry and is
+/// followed by its `Data` steps and exactly one `EntryEnd`; `Data` names `[at, at + len)` inside
+/// [[Reader.buffer]]; `NeedMore` asks for another [[Reader.push]] or [[Reader.finish]]; `End` is
+/// the clean end of the archive: every byte buffered after the zero marker is all-zero padding.
+/// A caller that keeps pushing after `End` (a concatenated `cat a.tar b.tar`) gets
+/// [[Error.WrongState]] from the next [[Reader.next]], and [[Reader.expect_end]] always fails
+/// closed on any trailing non-zero byte.
+pub enum Step {
+    Entry { header: Header }
+    Data { at: u64, len: u64 }
+    EntryEnd
+    End
+    NeedMore
+}
+
+/// What [[Reader.next]] is waiting for: a block header, entry data, block padding, a bounded
+/// PAX/GNU metadata body, or the end of the archive.
+@derive(Copy)
+priv enum ReaderPhase {
+    Header
+    Data { remaining: u64, pad: u64 }
+    Padding { remaining: u64 }
+    Meta { ext: Extension, remaining: u64, pad: u64, header_at: u64 }
+    EofZero
+    End
+    Poisoned
+}
+
+@derive(Copy)
+priv enum Extension { Local, Global, Name, Link }
+
+/// Bounded-memory streaming USTAR/PAX/GNU reader over arbitrary chunk boundaries. Push bytes with
+/// [[Reader.push]] and pull one [[Step]] at a time with [[Reader.next]]: header, data and metadata
+/// bodies are consumed in 512-byte units as they arrive, so only the consumed cursor, one bounded
+/// metadata body, and cross-entry path-tracking keys capped at `Options.max_tracked_path_bytes`
+/// are ever held. Every entry opens with `Entry` and closes with `EntryEnd` even when size is 0.
+///
+/// The end-of-archive marker is checked against everything pushed, not just what was buffered when
+/// the marker arrived: after `Step.End`, each further [[Reader.next]] validates the newly pushed
+/// bytes and fails [[Error.WrongState]] on any non-zero block or byte, so `cat a.tar b.tar` fed
+/// in chunks is refused instead of silently reading only the first archive.
+pub struct Reader {
+    priv opts: Options
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv base_offset: u64
+    priv eof: bool
+    priv phase: ReaderPhase
+    priv meta_buf: Vec<u8>
+    priv pending_pax: PaxAttrs
+    priv has_pending_pax: bool
+    priv pending_long_name: Option<str>
+    priv pending_long_link: Option<str>
+    priv globals: PaxAttrs
+    priv has_globals: bool = false
+    priv root_seen: bool = false
+    priv global_bytes_seen: u64
+    priv last_uname: str = ""
+    priv last_gname: str = ""
+    priv paths: PathIndex
+}
+
+/// A reader with the fail-closed defaults of [[Options.standard]].
+pub fn Reader.new() -> Reader {
+    Reader.with_options(Options.standard())
+}
+
+/// A reader with explicit [[Options]].
+pub fn Reader.with_options(opts: Options) -> Reader {
+    Reader {
+        opts,
+        buf: std.bytes.Bytes.new(),
+        pos: 0,
+        base_offset: 0,
+        eof: false,
+        phase: .Header,
+        meta_buf: [],
+        pending_pax: pax_attrs_empty(),
+        has_pending_pax: false,
+        pending_long_name: .None,
+        pending_long_link: .None,
+        globals: pax_attrs_empty(),
+        global_bytes_seen: 0,
+        paths: path_index_new(),
+    }
+}
+
+priv const READER_COMPACT_MIN: u64 = 4096
+
+priv fn compact(mut r: Reader) {
+    if r.pos > 0 {
+        r.buf.consume(r.pos)
+        r.base_offset += r.pos
+        r.pos = 0
+    }
+}
+
+/// Compacts consumed bytes when the carry buffer is drained (`pos >= n`) or at least half (and
+/// >= 4 KiB) has been consumed, keeping compaction across interleaved `push` + `next` calls
+/// amortized `O(n)` while keeping the retained consumed prefix below `max(4 KiB, unread)` at each
+/// `push`. [[Reader.fill]] stays on eager [[compact]] so its callback always sees `buf.len()`
+/// equal to the unread length.
+priv fn compact_amortized(mut r: Reader) {
+    let pos = r.pos
+    if pos == 0 { return }
+    let n = r.buf.len()
+    if pos >= n || (pos >= READER_COMPACT_MIN && pos >= n - pos) {
+        compact(mut r)
+    }
+}
+
+/// Let a streaming source append directly to the reader's carry buffer. The
+/// closure must preserve the unread prefix and return the number appended.
+/// Like `push`, this invalidates any `Data` offsets handed out previously.
+@inline
+pub fn Reader.fill(mut r: Reader, append: |mut std.bytes.Bytes| -> u64 from { append } fails E) -> u64 fails E {
+    compact(mut r)
+    append(mut r.buf)?
+}
+
+/// Appends `chunk` to the carry buffer, compacting the consumed prefix once drained or once at
+/// least half the buffer (and at least 4 KiB) has been consumed. Any `Data { at, .. }` taken from
+/// [[Reader.buffer]] before this call no longer indexes it.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    compact_amortized(mut r)
+    r.buf.push_bytes(chunk)
+}
+
+/// Marks end of input so a trailing partial block or entry fails instead of waiting forever.
+pub fn Reader.finish(mut r: Reader) {
+    r.eof = true
+}
+
+/// The bytes currently buffered from the stream. A `Data { at, len }` step indexes this slice
+/// until the next [[Reader.push]] or [[Reader.next]].
+@inline
+pub fn Reader.buffer(r: Reader) -> [u8] {
+    r.buf.view_of()
+}
+
+/// Absolute byte offset of the next unconsumed byte.
+@inline
+pub fn Reader.offset(r: Reader) -> u64 {
+    r.base_offset + r.pos
+}
+
+/// Unconsumed bytes currently in the carry buffer.
+@inline
+priv fn reader_avail(r: Reader) -> u64 {
+    r.buf.len() - r.pos
+}
+
+/// Buffers up to `want` available bytes into `r.meta_buf`, returning how many are still missing.
+priv fn take_into_meta(mut r: Reader, want: u64) -> u64 {
+    let avail = reader_avail(r)
+    if avail == 0 { return want }
+    let take = if avail < want { avail } else { want }
+    let chunk: [u8] = r.buf.view_range(r.pos, r.pos + take)
+    r.meta_buf.push_bytes(chunk)
+    r.pos += take
+    want - take
+}
+
+/// Advances past up to `want` buffered bytes without keeping them, returning how many are missing.
+priv fn skip_pad(mut r: Reader, want: u64) -> u64 {
+    let avail = reader_avail(r)
+    if avail == 0 { return want }
+    let take = if avail < want { avail } else { want }
+    r.pos += take
+    want - take
+}
+
+/// True when per-entry PAX or GNU metadata is waiting for the header it belongs to. Hitting end
+/// of archive with pending per-entry metadata means the record's header never arrived. A PAX `g`
+/// header is not pending: POSIX.1-2017 applies it to zero or more following files.
+@inline
+priv fn reader_has_pending(r: Reader) -> bool {
+    r.has_pending_pax || r.pending_long_name is .Some(_) || r.pending_long_link is .Some(_)
+}
+
+/// Pulls the next [[Step]], consuming headers, entry data, padding and metadata blocks in order.
+/// Errors are terminal: once [[Reader.next]] fails, the reader enters a poisoned state and any
+/// subsequent call fails with [[Error.WrongState]] so rejected payload bytes can never be
+/// reinterpreted as archive headers.
+pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
+    match r.phase {
+        .Data { remaining, pad } => {
+            let avail: u64 = reader_avail(r)
+            if remaining == 0u64 {
+                if pad == 0u64 {
+                    r.phase = .Header
+                    return Step.EntryEnd
+                }
+                if avail >= pad {
+                    r.pos += pad
+                    r.phase = .Header
+                    return Step.EntryEnd
+                }
+                r.pos += avail
+                if r.eof {
+                    r.phase = .Poisoned
+                    fail Error.Truncated { at: r.offset() }
+                }
+                r.phase = .Padding { remaining: pad - avail }
+                return Step.NeedMore
+            }
+            if avail == 0u64 {
+                if r.eof {
+                    r.phase = .Poisoned
+                    fail Error.Truncated { at: r.offset() }
+                }
+                return Step.NeedMore
+            }
+            let take: u64 = if avail < remaining { avail } else { remaining }
+            let at: u64 = r.pos
+            r.pos += take
+            r.phase = .Data { remaining: remaining - take, pad }
+            return Step.Data { at, len: take }
+        },
+        .Header => {
+            let avail: u64 = reader_avail(r)
+            if avail < BLOCK_SIZE {
+                if !r.eof { return Step.NeedMore }
+                r.phase = .Poisoned
+                fail Error.Truncated { at: r.offset() }
+            }
+            let pos: u64 = r.pos
+            let bv: [u8] = r.buf.view_of()
+            let b0: u8 = bv[pos]
+            let kf: u8 = bv[pos + 156u64]
+            if b0 != 0u8 && !r.has_globals && !reader_has_pending(r) {
+                if kf != 'x' && kf != 'g' && kf != 'L' && kf != 'K' {
+                    return reader_next_plain(mut r)?
+                }
+                if (kf == 'x' || kf == 'L') && avail >= 1536u64 {
+                    return reader_next_ext_fast(mut r, kf, avail)?
+                }
+            }
+        },
+        .Poisoned => fail Error.WrongState { at: r.offset() },
+        _ => (),
+    }
+    reader_next_slow(mut r)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn join_ustar_into(block: [u8], name_stop: u64, mut buf: [u8]) -> u64
+    requires block.len == BLOCK_SIZE && name_stop <= 100u64 && buf.len >= 256u64 {
+    let pstop: u64 = find_nul_prefix(block)
+    let plen: u64 = pstop - 345u64
+    if plen > 0u64 { copy_bytes_fast(mut buf, 0u64, block[345..pstop], plen) }
+    buf[plen] = '/'
+    if name_stop > 0u64 { copy_bytes_fast(mut buf, plen + 1u64, block[0..name_stop], name_stop) }
+    plen + 1u64 + name_stop
+}
+
+/// Joins a NUL-terminated USTAR prefix (bytes `345..500`) with `block[0..name_stop]` using `'/'`
+/// and decodes the combined path as UTF-8, failing `PaxMalformed` on invalid UTF-8.
+priv fn join_ustar_path(block: [u8], name_stop: u64, at: u64) -> str fails { Error }
+    requires block.len == BLOCK_SIZE && name_stop <= 100u64 {
+    let buf: [u8; 256] = [0u8; 256]
+    let total: u64 = join_ustar_into(block, name_stop, mut buf)
+    decode_ustar_text(buf[0..total], at)?
+}
+
+@cold
+priv fn poison_fail(mut r: Reader, err: Error) -> Error {
+    r.phase = .Poisoned
+    err
+}
+
+@cold
+priv fn reader_entry_or_slow(mut r: Reader, raw: RawHeader, hdr_at: u64) -> Step fails { Error } {
+    try {
+        match reader_entry(mut r, raw, hdr_at)? {
+            .Some(step) => step,
+            .None => reader_next_slow(mut r)?,
+        }
+    } catch { err => fail poison_fail(mut r, err) }
+}
+
+@cold
+priv fn read_owner_miss(mut cache: str, block: [u8], off: u64, cap: u64) -> Option<str> {
+    if block.len != BLOCK_SIZE || off > 480u64 { return .None }
+    let n: u64 = scan_block_ascii32(block, off)
+    if n > 32u64 || n > cap { return .None }
+    let .Ok(s) = (try { std.bytes.to_str_ascii(block[off..off + n])? }) else { return .None }
+    cache = s.clone()
+    .Some(s)
+}
+
+/// Read an ASCII owner field at `block[off..off + 32]` through a single-entry cache.
+@inline(always)
+@overflow(wrap)
+priv fn read_owner_cached(mut cache: str, block: [u8], off: u64, cap: u64) -> Option<str> {
+    if block[off] == 0u8 { return .Some("") }
+    let cb: [u8] = cache
+    let clen: u64 = cb.len
+    if clen > 0u64 && clen <= 32u64 && (clen == 32u64 || block[off + clen] == 0u8) && pi_eq_exact(cb, block[off..off + clen]) {
+        return .Some(cache.clone())
+    }
+    read_owner_miss(mut cache, block, off, cap)
+}
+
+/// Fast path for a single plain (non-PAX, non-GNU-LongLink, non-zero-first-byte) header with
+/// optional cached ASCII `uname`/`gname` and single leading `./` or directory trailing `/` trim.
+@overflow(wrap)
+priv fn reader_next_plain(mut r: Reader) -> Step fails { Error } {
+    let pos: u64 = r.pos
+    let hdr_at: u64 = r.base_offset + pos
+    let block: [u8] = r.buf.view_range(pos, pos + BLOCK_SIZE)
+    let raw: RawHeader = try { decode_raw_header(block, hdr_at, r.opts)? } catch { err => fail poison_fail(mut r, err) }
+    r.pos = pos + BLOCK_SIZE
+    let kf: u8 = block[156]
+    if block[157] == 0u8 && (kf == '0' || (kf == '5' && raw.size == 0u64)) {
+        let has_own: bool = (block[265] | block[297]) != 0u8 && !(raw.layout is .V7)
+        let kind: Kind = if kf == '0' { .Regular } else { .Directory }
+        if !((raw.layout is .Ustar) && block[345] != 0u8) {
+            let v0 = std.simd.u8x32.load(block, 0u64)
+            let m0: u32 = (v0 == std.simd.u8x32.splat(0u8)).bitmask()
+            let n: u64 = if m0 != 0u32 { m0.trailing_zeros().to_u64() } else { find_nul_100(block) }
+            let no_trail: bool = kf == '5' || (n > 0u64 && block[n - 1u64] != '/' && !(r.opts.allow_backslash && block[n - 1u64] == '\\'))
+            if no_trail && n > 0u64 && n <= r.opts.max_path_bytes {
+                let uname: str = ""
+                let gname: str = ""
+                if has_own {
+                    let .Some(u) = read_owner_cached(mut r.last_uname, block, 265u64, r.opts.max_metadata_bytes) else { return reader_entry_or_slow(mut r, raw, hdr_at)? }
+                    let .Some(g) = read_owner_cached(mut r.last_gname, block, 297u64, r.opts.max_metadata_bytes) else { return reader_entry_or_slow(mut r, raw, hdr_at)? }
+                    uname = u; gname = g
+                }
+                if r.opts.validate_paths {
+                    let pn: u64 = if kf == '5' && n > 1u64 && block[n - 1u64] == '/' && block[n - 2u64] != '/' { n - 1u64 } else { n }
+                    let ps: u64 = if pn > 2u64 && block[0] == '.' && block[1] == '/' { 2u64 } else { 0u64 }
+                    let pnb: [u8] = block[ps..pn]
+                    let scan: u64 = if m0 != 0u32 {
+                        let sv = if ps == 0u64 { v0 } else { std.simd.u8x32.load(block, 2u64) }
+                        scan_canonical_loaded_32(sv, pnb, pn - ps, r.opts.max_path_bytes)
+                    } else {
+                        scan_canonical_path_bytes(pnb, r.opts.max_path_bytes)
+                    }
+                    if (scan & 6u64) == 0u64 {
+                        try {
+                            check_entry_offset_bound(hdr_at, BLOCK_SIZE, raw.size, r.opts.max_entry_bytes, .Entry)?
+                            admit_simple_scanned(mut r.paths, pnb, scan, kind, r.opts, hdr_at)?
+                        } catch { err => fail poison_fail(mut r, err) }
+                        let path: str = try { decode_ascii_text(pnb, hdr_at)? } catch { err => fail poison_fail(mut r, err) }
+                        r.phase = .Data { remaining: raw.size, pad: pad_size(raw.size) }
+                        return Step.Entry { header: Header { path, kind, size: raw.size, mode: raw.mode, uid: raw.uid, gid: raw.gid, mtime: raw.mtime, uname, gname } }
+                    }
+                } else {
+                    let path: str = try {
+                        let decoded: str = decode_ustar_text(block[0..n], hdr_at)?
+                        check_entry_offset_bound(hdr_at, BLOCK_SIZE, raw.size, r.opts.max_entry_bytes, .Entry)?
+                        decoded
+                    } catch { err => fail poison_fail(mut r, err) }
+                    r.phase = .Data { remaining: raw.size, pad: pad_size(raw.size) }
+                    return Step.Entry { header: Header { path, kind, size: raw.size, mode: raw.mode, uid: raw.uid, gid: raw.gid, mtime: raw.mtime, uname, gname } }
+                }
+            }
+            return reader_entry_or_slow(mut r, raw, hdr_at)?
+        }
+        if !has_own {
+            let buf: [u8; 256] = [0u8; 256]
+            let total: u64 = join_ustar_into(block, find_nul_100(block), mut buf)
+            let no_trail: bool = kf == '5' || (buf[total - 1u64] != '/' && !(r.opts.allow_backslash && buf[total - 1u64] == '\\'))
+            if no_trail && r.opts.validate_paths && total <= r.opts.max_path_bytes {
+                let pn: u64 = if kf == '5' && total > 1u64 && buf[total - 1u64] == '/' && buf[total - 2u64] != '/' { total - 1u64 } else { total }
+                let ps: u64 = if pn > 2u64 && buf[0] == '.' && buf[1] == '/' { 2u64 } else { 0u64 }
+                let pnb: [u8] = buf[ps..pn]
+                let scan: u64 = scan_canonical_path_bytes(pnb, r.opts.max_path_bytes)
+                if (scan & 6u64) == 0u64 {
+                    try {
+                        check_entry_offset_bound(hdr_at, BLOCK_SIZE, raw.size, r.opts.max_entry_bytes, .Entry)?
+                        admit_simple_scanned(mut r.paths, pnb, scan, kind, r.opts, hdr_at)?
+                    } catch { err => fail poison_fail(mut r, err) }
+                    let path: str = try { decode_ascii_text(pnb, hdr_at)? } catch { err => fail poison_fail(mut r, err) }
+                    r.phase = .Data { remaining: raw.size, pad: pad_size(raw.size) }
+                    return Step.Entry { header: Header { path, kind, size: raw.size, mode: raw.mode, uid: raw.uid, gid: raw.gid, mtime: raw.mtime } }
+                }
+            }
+        }
+    }
+    reader_entry_or_slow(mut r, raw, hdr_at)?
+}
+
+/// If `body` is strictly one `<len> path=<non-empty>\n` PAX record, returns `val_start`; else `0`.
+@inline(always)
+@overflow(wrap)
+priv fn single_pax_path_start(body: [u8]) -> u64 {
+    let n: u64 = body.len
+    if n < 9u64 || body[n - 1u64] != '\n' { return 0u64 }
+    let p: u64 = 0u64
+    let len: u64 = 0u64
+    while p < n && p < 19u64 {
+        let d: u8 = body[p] - 48u8
+        if d > 9u8 { break }
+        len = len * 10u64 + d.to_u64()
+        p += 1u64
+    }
+    if p == 0u64 || len != n || p + 7u64 >= n || body[p] != ' ' || body[p + 5u64] != '=' { return 0u64 }
+    if std.bytes.load_u32_le(body, p + 1u64) != 0x6874_6170u32 { return 0u64 }
+    p + 6u64
+}
+
+/// Allocation-free parsed subset of a per-entry PAX `'x'` body (canonical ASCII `path`, numeric
+/// overrides, and GNU/POSIX `atime`/`ctime` timestamps).
+priv struct PaxFast {
+    priv ok: bool = false
+    priv p_start: u64 = 0u64
+    priv p_end: u64 = 0u64
+    priv p_scan: u64 = 4u64
+    priv mask: u32 = 0u32
+    priv size: u64 = 0u64
+    priv uid: u64 = 0u64
+    priv gid: u64 = 0u64
+    priv mtime: i64 = 0i64
+    priv nsec: u32 = 0u32
+}
+
+priv fn parse_pax_fast(body: [u8], at: u64, opts: Options) -> PaxFast fails { Error } {
+    let pf = PaxFast { ok: true }
+    let cur = PaxCursor {}
+    while pax_next(body, at, opts, mut cur)? is .Some(rec) {
+        let val: [u8] = body[rec.val_start..rec.val_end]
+        let key: [u8] = body[rec.key_start..rec.key_end]
+        match pax_key(key) {
+            .Path => {
+                if val.len == 0u64 || (pf.mask & 1u32) != 0u32 { return PaxFast {} }
+                if val.len > opts.max_path_bytes { fail Error.TooLarge { at, what: .Path, len: val.len, cap: opts.max_path_bytes } }
+                let sc: u64 = scan_canonical_path_bytes(val, opts.max_path_bytes)
+                if (sc & 6u64) != 0u64 { return PaxFast {} }
+                pf.p_start = rec.val_start; pf.p_end = rec.val_end; pf.p_scan = sc; pf.mask |= 1u32
+            },
+            .Size => { if val.len == 0u64 { return PaxFast {} }; pf.size = parse_decimal_u64(val, at, .Size)?; pf.mask |= 2u32 },
+            .Uid => { if val.len == 0u64 { return PaxFast {} }; pf.uid = parse_decimal_u64(val, at, .Uid)?; pf.mask |= 4u32 },
+            .Gid => { if val.len == 0u64 { return PaxFast {} }; pf.gid = parse_decimal_u64(val, at, .Gid)?; pf.mask |= 8u32 },
+            .Mtime => {
+                if val.len == 0u64 { return PaxFast {} }
+                let ts: Timestamp = parse_pax_mtime(val, at)?
+                pf.mtime = ts.sec; pf.nsec = ts.nsec; pf.mask |= 16u32
+            },
+            .Other => {
+                let kw: u32 = if key.len == 5u64 && key[4] == 'e' { std.bytes.load_u32_le(key, 0u64) } else { 0u32 }
+                if kw != 0x6d69_7461u32 && kw != 0x6d69_7463u32 { return PaxFast {} }
+            },
+            .Linkpath | .Uname | .Gname => return PaxFast {},
+        }
+    }
+    pf
+}
+
+/// Only the fixed size of a type `'5'` directory can be an allocation limit.
+/// Preserve a PAX size so the reader can reject a nonzero payload.
+@inline
+priv fn RawHeader.payload_size(raw: RawHeader, pax_size: Option<u64>) -> u64 {
+    pax_size ?? (if raw.kind_flag == '5' { 0 } else { raw.size })
+}
+
+/// Fast path when a standalone buffered PAX `'x'` or GNU `'L'` header + body + following plain header
+/// are all present in `r.buf`. Bypasses `ReaderPhase.Meta`, `is_zero_block`, and 200B `PaxAttrs` copies
+/// for single-record `path=` and GNU `L` entries, and handles multi-record `'x'` without loop dispatch.
+@overflow(wrap)
+priv fn reader_next_ext_fast(mut r: Reader, kf: u8, avail: u64) -> Step fails { Error } {
+    let pos0: u64 = r.pos
+    let hdr1_at: u64 = r.base_offset + pos0
+    let blk1: [u8] = r.buf.view_range(pos0, pos0 + BLOCK_SIZE)
+    let raw1: RawHeader = try { decode_raw_header(blk1, hdr1_at, r.opts)? } catch {
+        err => fail poison_fail(mut r, err),
+    }
+    let size: u64 = raw1.size
+    let is_pax: bool = kf == 'x'
+    let (what, cap): (Blob, u64) = if is_pax { (Blob.Pax, r.opts.max_pax_bytes) } else { (Blob.LongName, r.opts.max_longlink_bytes) }
+    if size == 0u64 {
+        r.pos = pos0 + BLOCK_SIZE
+        fail poison_fail(mut r, Error.PaxMalformed { at: hdr1_at })
+    }
+    try { check_entry_offset_bound(hdr1_at, BLOCK_SIZE, size, cap, what)? } catch {
+        err => { r.pos = pos0 + BLOCK_SIZE; fail poison_fail(mut r, err) },
+    }
+    let pad: u64 = pad_size(size)
+    let rest: u64 = avail - BLOCK_SIZE
+    if size > rest || pad > rest - size || rest - size - pad < BLOCK_SIZE {
+        return reader_next_slow(mut r)?
+    }
+    let body_pos: u64 = pos0 + BLOCK_SIZE
+    let hdr2_pos: u64 = body_pos + size + pad
+    if r.buf.byte(hdr2_pos) == 0u8 { return reader_next_slow(mut r)? }
+    let kf2: u8 = r.buf.byte(hdr2_pos + 156u64)
+    if kf2 == 'x' || kf2 == 'g' || kf2 == 'L' || kf2 == 'K' { return reader_next_slow(mut r)? }
+    let body: [u8] = r.buf.view_range(body_pos, body_pos + size)
+    r.pos = hdr2_pos
+    let hdr2_at: u64 = r.base_offset + hdr2_pos
+    let blk2: [u8] = r.buf.view_range(hdr2_pos, hdr2_pos + BLOCK_SIZE)
+    let pf = PaxFast {}
+    if is_pax {
+        let vs: u64 = single_pax_path_start(body)
+        if vs != 0u64 && r.opts.max_pax_records >= 1u64 {
+            pf.ok = true; pf.p_start = vs; pf.p_end = size - 1u64; pf.mask = 1u32
+            if pf.p_end - pf.p_start > r.opts.max_path_bytes {
+                fail poison_fail(mut r, Error.TooLarge { at: hdr1_at, what: .Path, len: pf.p_end - pf.p_start, cap: r.opts.max_path_bytes })
+            }
+        } else {
+            if r.opts.validate_paths && blk2[157] == 0u8 && (kf2 == '0' || kf2 == '5') {
+                pf = try { parse_pax_fast(body, hdr1_at, r.opts)? } catch { err => fail poison_fail(mut r, err) }
+            }
+            if !pf.ok {
+                try { parse_pax_into(body, hdr1_at, r.opts, mut r.pending_pax)? } catch {
+                    err => fail poison_fail(mut r, err),
+                }
+                r.has_pending_pax = true
+                let raw2: RawHeader = try { decode_raw_header(blk2, hdr2_at, r.opts)? } catch {
+                    err => fail poison_fail(mut r, err),
+                }
+                r.pos = hdr2_pos + BLOCK_SIZE
+                return reader_entry_or_slow(mut r, raw2, hdr2_at)?
+            }
+        }
+    } else {
+        let end: u64 = size
+        while end > 0u64 && body[end - 1u64] == 0u8 { end -= 1u64 }
+        if end == 0u64 { fail poison_fail(mut r, Error.PaxMalformed { at: hdr1_at }) }
+        pf.ok = true; pf.p_end = end; pf.mask = 1u32
+    }
+    let has_path: bool = (pf.mask & 1u32) != 0u32
+    let pb: [u8] = if has_path { body[pf.p_start..pf.p_end] } else { blk2[0..find_nul_100(blk2)] }
+    if r.opts.validate_paths && blk2[157] == 0u8 && (kf2 == '0' || kf2 == '5') && pb.len > 0u64 && pb.len <= r.opts.max_path_bytes {
+        let pn: u64 = if kf2 == '5' && pb.len > 1u64 && pb[pb.len - 1u64] == '/' && pb[pb.len - 2u64] != '/' { pb.len - 1u64 } else { pb.len }
+        let ps: u64 = if pn > 2u64 && pb[0] == '.' && pb[1] == '/' { 2u64 } else { 0u64 }
+        let pnb: [u8] = pb[ps..pn]
+        let scan: u64 = if (pf.p_scan & 6u64) == 0u64 { pf.p_scan } else { scan_canonical_path_bytes(pnb, r.opts.max_path_bytes) }
+        if (scan & 6u64) == 0u64 && !(kf2 == '0' && pb[pb.len - 1u64] == '/') {
+            let raw2: RawHeader = try { decode_raw_header(blk2, hdr2_at, r.opts)? } catch {
+                err => fail poison_fail(mut r, err),
+            }
+            if has_path || !((raw2.layout is .Ustar) && blk2[345] != 0u8) {
+                let uname: str = ""
+                let gname: str = ""
+                let own_ok: bool = true
+                if (blk2[265] | blk2[297]) != 0u8 && !(raw2.layout is .V7) {
+                    if read_owner_cached(mut r.last_uname, blk2, 265u64, r.opts.max_metadata_bytes) is .Some(u)
+                        && read_owner_cached(mut r.last_gname, blk2, 297u64, r.opts.max_metadata_bytes) is .Some(g) {
+                        uname = u; gname = g
+                    } else { own_ok = false }
+                }
+                if own_ok {
+                    r.pos = hdr2_pos + BLOCK_SIZE
+                    let kind: Kind = if kf2 == '0' { .Regular } else { .Directory }
+                    let eff_size = RawHeader.payload_size(raw2, if (pf.mask & 2) != 0 { .Some(pf.size) } else { .None })
+                    if !(kind is .Regular) && eff_size != 0 {
+                        fail poison_fail(mut r, .UnsupportedType { at: hdr2_at, flag: kf2 })
+                    }
+                    try {
+                        check_entry_offset_bound(hdr2_at, BLOCK_SIZE, eff_size, r.opts.max_entry_bytes, .Entry)?
+                        admit_simple_scanned(mut r.paths, pnb, scan, kind, r.opts, hdr2_at)?
+                    } catch { err => fail poison_fail(mut r, err) }
+                    let path: str = try { decode_ascii_text(pnb, hdr1_at)? } catch { err => fail poison_fail(mut r, err) }
+                    r.phase = .Data { remaining: eff_size, pad: pad_size(eff_size) }
+                    return Step.Entry { header: Header {
+                        path, kind, size: eff_size, mode: raw2.mode,
+                        uid: if (pf.mask & 4u32) != 0u32 { pf.uid } else { raw2.uid },
+                        gid: if (pf.mask & 8u32) != 0u32 { pf.gid } else { raw2.gid },
+                        mtime: if (pf.mask & 16u32) != 0u32 { pf.mtime } else { raw2.mtime },
+                        mtime_nsec: if (pf.mask & 16u32) != 0u32 { pf.nsec } else { 0u32 },
+                        uname, gname,
+                    } }
+                }
+            }
+        }
+    }
+    if is_pax && pf.mask != 1u32 {
+        try { parse_pax_into(body, hdr1_at, r.opts, mut r.pending_pax)? } catch {
+            err => fail poison_fail(mut r, err),
+        }
+        r.has_pending_pax = true
+    } else {
+        let path: str = try {
+            if std.bytes.find_byte(pb, 0u64, pb.len, 0u8) < pb.len { fail Error.PaxMalformed { at: hdr1_at } }
+            if !is_pax && pb.len > r.opts.max_path_bytes { fail Error.TooLarge { at: hdr1_at, what: .LongName, len: pb.len, cap: r.opts.max_path_bytes } }
+            decode_ustar_text(pb, hdr1_at)?
+        } catch { err => fail poison_fail(mut r, err) }
+        if is_pax { r.pending_pax.path = .Set(path); r.has_pending_pax = true } else { r.pending_long_name = .Some(path) }
+    }
+    let raw2: RawHeader = try { decode_raw_header(blk2, hdr2_at, r.opts)? } catch {
+        err => fail poison_fail(mut r, err),
+    }
+    r.pos = hdr2_pos + BLOCK_SIZE
+    reader_entry_or_slow(mut r, raw2, hdr2_at)?
+}
+
+priv fn reader_next_slow(mut r: Reader) -> Step fails { Error } {
+    if r.phase is .Poisoned {
+        fail Error.WrongState { at: r.offset() }
+    }
+    try {
+        loop {
+            let phase: ReaderPhase = r.phase
+            let advanced: Option<Step> = match phase {
+                .Header => reader_header(mut r)?,
+                .Data { remaining, pad } => reader_data(mut r, remaining, pad)?,
+                .Padding { remaining } => reader_padding(mut r, remaining)?,
+                .Meta { ext, remaining, pad, header_at } => reader_metadata(mut r, ext, remaining, pad, header_at)?,
+                .EofZero => reader_eof_zero(mut r)?,
+                .End => reader_end(mut r)?,
+                .Poisoned => fail Error.WrongState { at: r.offset() },
+            }
+            if advanced is .Some(step) { return step }
+        }
+    } catch {
+        err => {
+            r.phase = .Poisoned
+            fail err
+        },
+    }
+}
+
+/// Reads one 512-byte block: the archive end, a metadata record, or an entry header.
+priv fn reader_header(mut r: Reader) -> Option<Step> fails { Error } {
+    let avail = reader_avail(r)
+    if avail < BLOCK_SIZE {
+        if !r.eof { return .Some(Step.NeedMore) }
+        fail Error.Truncated { at: r.offset() }
+    }
+    let hdr_at = r.offset()
+    let block: [u8] = r.buf.view_range(r.pos, r.pos + BLOCK_SIZE)
+    if is_zero_block(block) {
+        if reader_has_pending(r) {
+            fail Error.Truncated { at: hdr_at }
+        }
+        r.pos += BLOCK_SIZE
+        r.phase = .EofZero
+        return .None
+    }
+    let raw: RawHeader = decode_raw_header(block, hdr_at, r.opts)?
+    r.pos += BLOCK_SIZE
+    let ext: Extension = match raw.kind_flag {
+        'x' => .Local,
+        'g' => .Global,
+        'L' => .Name,
+        'K' => .Link,
+        _ => return reader_entry(mut r, raw, hdr_at)?,
+    }
+    let size = raw.size
+    if size == 0 || (ext is .Local && r.has_pending_pax) ||
+       (ext is .Name && r.pending_long_name is .Some(_)) ||
+       (ext is .Link && r.pending_long_link is .Some(_)) {
+        fail Error.PaxMalformed { at: hdr_at }
+    }
+    // A global record between a per-entry extension and its header would let 'x', 'L' or 'K'
+    // apply across the 'g' boundary; only a standalone 'g' is legal.
+    if ext is .Global && reader_has_pending(r) {
+        fail Error.PaxMalformed { at: hdr_at }
+    }
+    let (what, cap): (Blob, u64) = match ext {
+        .Local | .Global => (Blob.Pax, r.opts.max_pax_bytes),
+        .Name => (Blob.LongName, r.opts.max_longlink_bytes),
+        .Link => (Blob.LongLink, r.opts.max_longlink_bytes),
+    }
+    check_entry_offset_bound(hdr_at, BLOCK_SIZE, size, cap, what)?
+    if ext is .Global {
+        let total = r.opts.max_global_bytes
+        if size > total || r.global_bytes_seen > total - size {
+            fail Error.TooLarge { at: hdr_at, what: .Global, len: size, cap: total }
+        }
+        r.global_bytes_seen += size
+    }
+    r.meta_buf.clear()
+    r.phase = .Meta { ext, remaining: size, pad: pad_size(size), header_at: hdr_at }
+    .None
+}
+
+/// A zero-length PAX value cancels inheritance for just this key. Moves `local` without cloning.
+@inline(always)
+priv fn take_choose<T: std.Clone>(move local: PaxAttr<T>, global: PaxAttr<T>, has_globals: bool) -> Option<T> {
+    match local {
+        .Set(v) => .Some(v),
+        .Clear => .None,
+        .Unset => if has_globals {
+            match global { .Set(v) => .Some(v.clone()), .Clear | .Unset => .None }
+        } else { .None },
+    }
+}
+
+priv fn block_text(block: [u8], start: u64, end: u64, at: u64) -> str fails { Error } {
+    if block[start] == 0 { return "" }
+    let stop = std.bytes.find_byte(block, start, end, 0)
+    decode_ustar_text(block[start..stop], at)?
+}
+
+/// Resolve one per-entry path or link override against its per-entry GNU `L`/`K` record and
+/// archive-wide `'g'` defaults, moving per-entry `str` values instead of cloning them.
+@inline(always)
+priv fn take_override(move x: PaxAttr<str>, move long: Option<str>, global: PaxAttr<str>, has_globals: bool, at: u64) -> Option<str> fails { Error } {
+    match long {
+        .Some(l) => {
+            match x {
+                .Set(v) => if l != v { fail Error.PaxMalformed { at } },
+                .Clear => fail Error.PaxMalformed { at },
+                .Unset => if has_globals && (global is .Set(g)) && l != g { fail Error.PaxMalformed { at } },
+            }
+            .Some(l)
+        },
+        .None => take_choose(move x, global, has_globals),
+    }
+}
+
+priv fn take_pax_fields(block: [u8], raw: RawHeader, move x: PaxAttrs, g: PaxAttrs, has_globals: bool, move long_name: Option<str>, move long_link: Option<str>, opts: Options, at: u64) -> Header fails { Error }
+    requires block.len == BLOCK_SIZE {
+    let PaxAttrs { path: xp, linkpath: xl, size: xs, mtime: xm, uid: xu, gid: xg, uname: xun, gname: xgn } = x
+    let path: str = match take_override(move xp, move long_name, g.path, has_globals, at)? {
+        .Some(s) => s,
+        .None => {
+            let name_stop: u64 = find_nul_100(block)
+            if (raw.layout is .Ustar) && block[345] != 0u8 {
+                join_ustar_path(block, name_stop, at)?
+            } else {
+                decode_ustar_text(block[0..name_stop], at)?
+            }
+        },
+    }
+    let kind: Kind = resolve_entry_kind(raw.kind_flag, path, raw.layout, opts, at)?
+    let time: Timestamp = take_choose(move xm, g.mtime, has_globals) ?? Timestamp { sec: raw.mtime }
+    let link: str = match take_override(move xl, move long_link, g.linkpath, has_globals, at)? {
+        .Some(s) => s,
+        .None => block_text(block, 157u64, 257u64, at)?,
+    }
+    let uname: str = match take_choose(move xun, g.uname, has_globals) {
+        .Some(s) => s,
+        .None => if raw.layout is .V7 { "" } else { block_text(block, 265u64, 297u64, at)? },
+    }
+    let gname: str = match take_choose(move xgn, g.gname, has_globals) {
+        .Some(s) => s,
+        .None => if raw.layout is .V7 { "" } else { block_text(block, 297u64, 329u64, at)? },
+    }
+    Header {
+        path,
+        kind,
+        link,
+        size: RawHeader.payload_size(raw, take_choose(move xs, g.size, has_globals)),
+        mode: raw.mode,
+        uid: take_choose(move xu, g.uid, has_globals) ?? raw.uid,
+        gid: take_choose(move xg, g.gid, has_globals) ?? raw.gid,
+        mtime: time.sec,
+        mtime_nsec: time.nsec,
+        uname,
+        gname,
+    }
+}
+
+/// Resolve GNU and PAX attributes exactly once, then admit the effective path,
+/// link and size. A skipped root consumes its metadata just like any other entry.
+priv fn reader_entry(mut r: Reader, raw: RawHeader, hdr_at: u64) -> Option<Step> fails { Error } {
+    let block: [u8] = r.buf.view_range(r.pos - BLOCK_SIZE, r.pos)
+    if block.len != BLOCK_SIZE { fail Error.Truncated { at: hdr_at } }
+    let local_pax: PaxAttrs = if r.has_pending_pax {
+        r.has_pending_pax = false
+        std.mem.replace(mut r.pending_pax, pax_attrs_empty())
+    } else {
+        pax_attrs_empty()
+    }
+    let local_name: Option<str> = std.mem.replace(mut r.pending_long_name, .None)
+    let local_link: Option<str> = std.mem.replace(mut r.pending_long_link, .None)
+    let h = take_pax_fields(block, raw, move local_pax, r.globals, r.has_globals, move local_name, move local_link, r.opts, hdr_at)?
+    if !(h.kind is .Regular) && h.size != 0 {
+        fail Error.UnsupportedType { at: hdr_at, flag: raw.kind_flag }
+    }
+    check_entry_offset_bound(hdr_at, BLOCK_SIZE, h.size, r.opts.max_entry_bytes, .Entry)?
+    let owner = std.num.max(h.uname.len(), h.gname.len())
+    if owner > r.opts.max_metadata_bytes {
+        fail Error.TooLarge { at: hdr_at, what: .Owner, len: owner, cap: r.opts.max_metadata_bytes }
+    }
+    if h.link.len() > r.opts.max_link_bytes && (!r.opts.validate_paths || !(h.kind is .Symlink | .Hardlink)) {
+        fail Error.TooLarge { at: hdr_at, what: .Link, len: h.link.len(), cap: r.opts.max_link_bytes }
+    }
+    if r.opts.validate_paths {
+        let scan: u64 = scan_canonical_path_bytes(h.path, r.opts.max_path_bytes)
+        if (scan & 4u64) != 0u64 {
+            let norm = try { normalize_path_slow(h.path, r.opts)? } catch {
+                Error.PathRejected { fault: .Root, .. } => {
+                    if !(h.kind is .Directory) || !r.opts.skip_root_entry {
+                        fail Error.PathRejected { at: hdr_at, fault: .Root }
+                    }
+                    if r.root_seen && !(r.opts.members is .Stream) {
+                        fail Error.PathRejected { at: hdr_at, fault: .Duplicate }
+                    }
+                    r.root_seen = true
+                    r.phase = .Header
+                    return .None
+                },
+                other => fail stamp_error_at(other, hdr_at),
+            }
+            h.path = norm
+            if h.kind is .Regular | .Directory {
+                let nb: [u8] = h.path
+                let ls: u64 = std.bytes.rfind_byte(nb, '/') ?? 0u64
+                admit_simple_bytes(mut r.paths, nb, ls, needs_fold(h.path, r.opts), h.kind, r.opts, hdr_at)?
+            } else {
+                h.link = path_index_admit(mut r.paths, h.path, h.kind, h.link, r.opts, hdr_at)?
+            }
+        } else if h.kind is .Regular | .Directory {
+            admit_simple_scanned(mut r.paths, h.path, scan, h.kind, r.opts, hdr_at)?
+        } else {
+            h.link = admit_scanned(mut r.paths, h.path, scan, h.kind, h.link, r.opts, hdr_at)?
+        }
+    } else {
+        if h.path.len() > r.opts.max_path_bytes {
+            fail Error.TooLarge { at: hdr_at, what: .Path, len: h.path.len(), cap: r.opts.max_path_bytes }
+        }
+    }
+    r.phase = .Data { remaining: h.size, pad: pad_size(h.size) }
+    .Some(.Entry(h))
+}
+
+/// For seekable sources only: on `NeedMore` with no buffered data, transfer
+/// responsibility for the unread payload to the caller. Seek forward by the
+/// returned count before the next push. The reader still consumes padding and
+/// requires both complete end blocks, so a seek past EOF fails at finish.
+pub fn Reader.skip_data(mut r: Reader) -> u64 {
+    if r.eof || reader_avail(r) != 0 { return 0 }
+    if r.phase is .Data { remaining, pad } {
+        r.base_offset += remaining
+        r.phase = .Data { remaining: 0, pad }
+        return remaining
+    }
+    0
+}
+
+/// Hands out one chunk of the open entry's data, bounded by what is buffered.
+priv fn reader_data(mut r: Reader, remaining: u64, pad: u64) -> Option<Step> fails { Error } {
+    if remaining == 0 {
+        if pad > 0 {
+            r.phase = .Padding { remaining: pad }
+            return .None
+        }
+        r.phase = .Header
+        return .Some(Step.EntryEnd)
+    }
+    let avail = reader_avail(r)
+    if avail == 0 {
+        if r.eof {
+            fail Error.Truncated { at: r.offset() }
+        }
+        return .Some(Step.NeedMore)
+    }
+    let take = if avail < remaining { avail } else { remaining }
+    let at = r.pos
+    r.pos += take
+    r.phase = .Data { remaining: remaining - take, pad }
+    Option.Some(Step.Data { at, len: take })
+}
+
+/// Consumes block padding, then closes the entry.
+priv fn reader_padding(mut r: Reader, remaining: u64) -> Option<Step> fails { Error } {
+    let left = skip_pad(mut r, remaining)
+    if left > 0 {
+        r.phase = .Padding { remaining: left }
+        if r.eof {
+            fail Error.Truncated { at: r.offset() }
+        }
+        return .Some(Step.NeedMore)
+    }
+    r.phase = .Header
+    Option.Some(Step.EntryEnd)
+}
+
+priv fn apply_metadata(mut r: Reader, ext: Extension, body: [u8], header_at: u64) fails { Error } {
+    match ext {
+        .Global => {
+            parse_pax_into(body, header_at, r.opts, mut r.globals)?
+            r.has_globals = true
+        },
+        .Local => {
+            parse_pax_into(body, header_at, r.opts, mut r.pending_pax)?
+            r.has_pending_pax = true
+        },
+        .Name => r.pending_long_name = .Some(long_text(body, header_at, .LongName, r.opts.max_path_bytes)?),
+        .Link => r.pending_long_link = .Some(long_text(body, header_at, .LongLink, r.opts.max_link_bytes)?),
+    }
+}
+
+/// Every extension consumes a bounded body and its own alignment, independent
+/// of any pending size override. A split inside padding never reparses the body.
+priv fn reader_metadata(mut r: Reader, ext: Extension, remaining: u64, pad: u64, header_at: u64) -> Option<Step> fails { Error } {
+    let avail: u64 = reader_avail(r)
+    if r.meta_buf.len() == 0u64 && avail >= remaining && avail - remaining >= pad {
+        let body: [u8] = r.buf.view_range(r.pos, r.pos + remaining)
+        r.pos += remaining + pad
+        apply_metadata(mut r, ext, body, header_at)?
+        r.phase = .Header
+        return .None
+    }
+    let left = take_into_meta(mut r, remaining)
+    let wait = if left == 0 { skip_pad(mut r, pad) } else { pad }
+    if left > 0 || wait > 0 {
+        r.phase = .Meta { ext, remaining: left, pad: wait, header_at }
+        if r.eof { fail Error.Truncated { at: r.offset() } }
+        return .Some(.NeedMore)
+    }
+    apply_metadata(mut r, ext, r.meta_buf.view_of(), header_at)?
+    r.meta_buf.clear()
+    r.phase = .Header
+    .None
+}
+
+priv fn long_text(body: [u8], at: u64, what: Blob, cap: u64) -> str fails { Error } {
+    let end = body.len()
+    while end > 0 && body[end - 1] == 0 { end -= 1 }
+    if end == 0 || std.bytes.find_byte(body, 0, end, 0) < end { fail Error.PaxMalformed { at } }
+    if end > cap { fail Error.TooLarge { at, what, len: end, cap } }
+    decode_ustar_text(body[0..end], at)?
+}
+
+/// Refuse EOF in either zero block, even when a cut is exactly block-aligned.
+/// A nonzero tail is trailing data rather than an incomplete marker.
+priv fn reader_eof_zero(mut r: Reader) -> Option<Step> fails { Error } {
+    let avail = reader_avail(r)
+    if avail < BLOCK_SIZE {
+        if !r.eof { return .Some(.NeedMore) }
+        for b in r.buf.view_range(r.pos, r.pos + avail) {
+            if b != 0 { fail Error.WrongState { at: r.offset() } }
+        }
+        fail Error.Truncated { at: r.offset() }
+    }
+    let block: [u8] = r.buf.view_range(r.pos, r.pos + BLOCK_SIZE)
+    if !is_zero_block(block) {
+        fail Error.WrongState { at: r.offset() }
+    }
+    r.pos += BLOCK_SIZE
+    r.phase = .End
+    Option.None
+}
+
+/// Advances past `len` validated trailing zero bytes without overflowing `u64` stream offsets.
+@inline
+priv fn advance_end_pad(mut r: Reader, len: u64) fails { Error } {
+    let off: u64 = r.offset()
+    let room: u64 = std.u64.MAX - off
+    if len > room {
+        fail Error.TooLarge { at: off, what: .Entry, len, cap: room }
+    }
+    r.pos += len
+}
+
+/// Validates every byte buffered after the end-of-archive marker: consumes whole 512-byte zero
+/// padding blocks and a short all-zero tail, fails [[Error.WrongState]] on any non-zero trailing
+/// block or byte (a concatenated second archive, smuggled entry or junk), and fails
+/// [[Error.TooLarge]] if advancing past trailing zero padding would overflow `u64`. A short tail
+/// before [[Reader.finish]] asks for more bytes instead of guessing at a chunk boundary.
+priv fn reader_end(mut r: Reader) -> Option<Step> fails { Error } {
+    let avail = reader_avail(r)
+    if avail >= BLOCK_SIZE {
+        let block: [u8] = r.buf.view_range(r.pos, r.pos + BLOCK_SIZE)
+        if !is_zero_block(block) {
+            fail Error.WrongState { at: r.offset() }
+        }
+        advance_end_pad(mut r, BLOCK_SIZE)?
+        return .None
+    }
+    if avail == 0 {
+        return .Some(Step.End)
+    }
+    if !r.eof {
+        return .Some(Step.NeedMore)
+    }
+    let tail: [u8] = r.buf.view_range(r.pos, r.pos + avail)
+    for i in 0..avail {
+        if tail[i] != 0u8 {
+            fail Error.WrongState { at: r.offset() }
+        }
+    }
+    advance_end_pad(mut r, avail)?
+    Option.Some(Step.End)
+}
+
+/// Reads to end of input and verifies the archive ends cleanly: only whole 512-byte zero padding
+/// blocks (and a short all-zero tail) may follow the end-of-archive marker; any extra entry,
+/// non-zero trailing byte or non-zero block fails closed with [[Error.WrongState]].
+pub fn Reader.expect_end(mut r: Reader) fails { Error } {
+    if r.phase is .Poisoned {
+        fail Error.WrongState { at: r.offset() }
+    }
+    r.finish()
+    loop {
+        match r.next()? {
+            .End => break,
+            .Entry { .. } => {
+                r.phase = .Poisoned
+                fail Error.WrongState { at: r.offset() }
+            },
+            .Data { .. } => {
+                r.phase = .Poisoned
+                fail Error.WrongState { at: r.offset() }
+            },
+            .EntryEnd => {
+                r.phase = .Poisoned
+                fail Error.WrongState { at: r.offset() }
+            },
+            .NeedMore => {
+                r.phase = .Poisoned
+                fail Error.WrongState { at: r.offset() }
+            },
+        }
+    }
+    // next() already consumed every tolerated zero byte; anything left is data after the archive.
+    if reader_avail(r) > 0 {
+        r.phase = .Poisoned
+        fail Error.WrongState { at: r.offset() }
+    }
+}

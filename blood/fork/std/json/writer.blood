@@ -1,0 +1,750 @@
+/// Compact, streaming RFC 8259 JSON builder (`std.json.Writer`) over an owned `std.bytes.Bytes`.
+///
+/// Tracks container nesting (array vs object) with zero heap allocations up to 128 levels via two
+/// inline `u64` bitmasks (spilling to a `Vec<u64>` beyond 128), tracks up to 16 active closure
+/// rollback marks inline (spilling to a `Vec` beyond 16), inserts `,` and `:` automatically, and
+/// delegates all escaping and number formatting to `std.json` and `std.bytes`.
+///
+/// Pre-allocate with [[Writer.with_capacity]] and reuse with [[Writer.clear]] (or wrap an existing
+/// buffer with [[Writer.from_bytes]]) for zero-allocation encoding on hot paths.
+namespace std.json;
+
+@inline
+priv fn writer_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
+
+priv const SCOPE_INLINE_CAP: u64 = 16;
+
+// `kind_lo`/`kind_hi` and lower `kind_extra` bits below `depth` cannot be mutated while this mark
+// is active because `scope_depth` forbids closing past `depth + 1`, so they are not stored here.
+@derive(Copy)
+priv struct WriterMark {
+    len: u64,
+    min_len: u64,
+    depth: u64,
+    needs_comma: bool,
+    after_key: bool,
+    is_object: bool,
+}
+
+@inline
+priv fn empty_mark() -> WriterMark {
+    WriterMark {
+        len: 0,
+        min_len: 0,
+        depth: 0,
+        needs_comma: false,
+        after_key: false,
+        is_object: false,
+    }
+}
+
+/// Incremental RFC 8259 JSON writer backed by `std.bytes.Bytes`.
+pub struct Writer {
+    priv out: std.bytes.Bytes,
+    priv depth: u64,
+    priv kind_lo: u64,
+    priv kind_hi: u64,
+    priv kind_extra: Vec<u64>,
+    priv needs_comma: bool,
+    priv after_key: bool,
+    priv scope_depth: u64,
+    priv inline_marks: [WriterMark; 16],
+    priv mark_len: u64,
+    priv spill_marks: Vec<WriterMark>,
+}
+
+/// Creates an empty writer with no initial allocation.
+@inline
+pub fn Writer.new() -> Writer {
+    Writer.from_bytes(move std.bytes.Bytes.new())
+}
+
+/// Creates an empty writer with capacity reserved for at least `cap` bytes.
+@inline
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer.from_bytes(move std.bytes.Bytes.with_capacity(cap))
+}
+
+/// Creates a writer that appends JSON to the end of `out` without clearing existing bytes.
+@inline
+pub fn Writer.from_bytes(move out: std.bytes.Bytes) -> Writer {
+    Writer {
+        out,
+        depth: 0,
+        kind_lo: 0,
+        kind_hi: 0,
+        kind_extra: [],
+        needs_comma: false,
+        after_key: false,
+        scope_depth: 0,
+        inline_marks: [empty_mark(); 16],
+        mark_len: 0,
+        spill_marks: [],
+    }
+}
+
+/// Number of bytes currently in the underlying buffer.
+@inline
+pub fn Writer.len(w: Writer) -> u64 {
+    w.out.len()
+}
+
+/// True iff the underlying buffer holds zero bytes.
+@inline
+pub fn Writer.is_empty(w: Writer) -> bool {
+    w.out.is_empty()
+}
+
+/// Current container nesting depth (`0` at top level).
+@inline
+pub fn Writer.depth(w: Writer) -> u64 {
+    w.depth
+}
+
+/// Borrowed view of all bytes written so far.
+@inline
+pub fn Writer.view_of(w: Writer) -> [u8] {
+    w.out.view_of()
+}
+
+/// Ensures space for at least `spare` additional bytes without reallocating.
+@inline
+pub fn Writer.reserve(mut w: Writer, spare: u64) {
+    w.out.reserve(spare)
+}
+
+/// Empties the buffer and resets writer state while retaining allocated capacity.
+/// Requires no active enclosing scope helper ([[Writer.object]], [[Writer.array]],
+/// [[Writer.field_object]], or [[Writer.field_array]]).
+pub fn Writer.clear(mut w: Writer)
+    requires w.scope_depth == 0
+{
+    w.out.clear()
+    w.depth = 0
+    w.kind_lo = 0
+    w.kind_hi = 0
+    w.kind_extra.clear()
+    w.needs_comma = false
+    w.after_key = false
+}
+
+/// Consumes `w` and returns the underlying `std.bytes.Bytes` without copying.
+/// Requires every opened object and array to have been closed (`depth() == 0`).
+pub fn Writer.finish_bytes(move w: Writer) -> std.bytes.Bytes
+    requires w.depth == 0
+{
+    let Writer { out, .. } = move w
+    out
+}
+
+/// Consumes `w` and returns its bytes as an owned `str` without copying when valid UTF-8
+/// (replacing any invalid UTF-8 written by a custom `std.Json` impl or pre-seeded buffer with
+/// U+FFFD). Requires every opened object and array to have been closed (`depth() == 0`).
+pub fn Writer.finish(move w: Writer) -> str
+    requires w.depth == 0
+{
+    let Writer { out, .. } = move w
+    let len: u64 = out.len()
+    if len == 0 { return "" }
+    if !std.bytes.is_valid_utf8(out.view_of()) {
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    writer_into_str(move out.into_buf(), len)
+}
+
+@inline(always) @overflow(wrap)
+priv fn Writer.in_object(w: Writer) -> bool {
+    if w.depth == 0 { return false }
+    let d: u64 = w.depth - 1
+    if d < 64 {
+        ((w.kind_lo >> d) & 1) != 0
+    } else if d < 128 {
+        ((w.kind_hi >> (d - 64)) & 1) != 0
+    } else {
+        let idx: u64 = (d - 128) >> 6
+        let bit: u64 = (d - 128) & 63
+        ((w.kind_extra[idx] >> bit) & 1) != 0
+    }
+}
+
+@cold @overflow(wrap)
+priv fn Writer.push_frame_spill(mut w: Writer, d: u64, is_obj: bool) {
+    let idx: u64 = (d - 128) >> 6
+    let bit: u64 = 1u64 << ((d - 128) & 63)
+    while w.kind_extra.len() <= idx { w.kind_extra.push(0u64) }
+    w.kind_extra[idx] = if is_obj { w.kind_extra[idx] | bit } else { w.kind_extra[idx] & ~bit }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Writer.push_frame(mut w: Writer, is_obj: bool) {
+    let d: u64 = w.depth
+    if d < 64 {
+        let bit: u64 = 1u64 << d
+        w.kind_lo = if is_obj { w.kind_lo | bit } else { w.kind_lo & ~bit }
+    } else if d < 128 {
+        let bit: u64 = 1u64 << (d - 64)
+        w.kind_hi = if is_obj { w.kind_hi | bit } else { w.kind_hi & ~bit }
+    } else {
+        w.push_frame_spill(d, is_obj)
+    }
+    w.depth = d + 1
+    w.needs_comma = false
+    w.after_key = false
+}
+
+@inline(always)
+priv fn Writer.pop_frame(mut w: Writer) {
+    w.depth -= 1
+    w.needs_comma = w.depth > 0
+    w.after_key = false
+}
+
+@inline
+priv fn Writer.mark(w: Writer, is_object: bool) -> WriterMark {
+    WriterMark {
+        len: w.out.len(),
+        min_len: 0,
+        depth: w.depth,
+        needs_comma: w.needs_comma,
+        after_key: w.after_key,
+        is_object,
+    }
+}
+
+@inline
+priv fn Writer.mark_at(w: Writer, idx: u64) -> WriterMark
+    requires idx < w.mark_len
+{
+    if idx < SCOPE_INLINE_CAP {
+        w.inline_marks[idx]
+    } else {
+        w.spill_marks[idx - SCOPE_INLINE_CAP]
+    }
+}
+
+@cold
+priv fn Writer.push_mark_spill(mut w: Writer, m: WriterMark) {
+    w.spill_marks.push(m)
+}
+
+@inline
+priv fn Writer.enter_scope(mut w: Writer, saved: WriterMark) {
+    let m: WriterMark = WriterMark {
+        len: saved.len,
+        min_len: w.out.len(),
+        depth: saved.depth,
+        needs_comma: saved.needs_comma,
+        after_key: saved.after_key,
+        is_object: saved.is_object,
+    }
+    let idx: u64 = w.mark_len
+    if idx < SCOPE_INLINE_CAP {
+        w.inline_marks[idx] = m
+    } else {
+        w.push_mark_spill(m)
+    }
+    w.mark_len = idx + 1
+    w.scope_depth = saved.depth + 1
+}
+
+@cold
+priv fn Writer.pop_mark_spill(mut w: Writer, idx: u64) -> WriterMark {
+    let ei: u64 = idx - SCOPE_INLINE_CAP
+    let m: WriterMark = w.spill_marks[ei]
+    w.spill_marks.truncate(ei)
+    m
+}
+
+@inline
+priv fn Writer.pop_mark(mut w: Writer) -> WriterMark
+    requires w.mark_len > 0
+{
+    let idx: u64 = w.mark_len - 1
+    let m: WriterMark = if idx < SCOPE_INLINE_CAP {
+        w.inline_marks[idx]
+    } else {
+        w.pop_mark_spill(idx)
+    }
+    w.mark_len = idx
+    w.scope_depth = if idx == 0 { 0 } else { w.mark_at(idx - 1).depth + 1 }
+    m
+}
+
+@inline
+priv fn Writer.has_matching_scope(w: Writer, want_object: bool, exact_depth: bool) -> bool {
+    if w.mark_len == 0 || w.scope_depth == 0 { return false }
+    let m: WriterMark = w.mark_at(w.mark_len - 1)
+    let scope: u64 = w.scope_depth
+    if m.depth != scope - 1 || m.is_object != want_object || w.out.len() < m.min_len {
+        return false
+    }
+    if exact_depth { w.depth == scope } else { w.depth >= scope }
+}
+
+@inline
+priv fn Writer.restore_scoped(mut w: Writer, want_object: bool)
+    requires w.has_matching_scope(want_object, false)
+{
+    let m: WriterMark = w.pop_mark()
+    w.out.truncate(m.len)
+    w.depth = m.depth
+    let keep_extra: u64 = if m.depth <= 128 { 0 } else { (m.depth - 65) >> 6 }
+    if w.kind_extra.len() > keep_extra {
+        w.kind_extra.truncate(keep_extra)
+    }
+    w.needs_comma = m.needs_comma
+    w.after_key = m.after_key
+}
+
+@inline(always)
+priv fn Writer.take_comma(mut w: Writer) -> bool
+    requires w.depth == 0 || !w.in_object() || w.after_key
+{
+    if w.after_key {
+        w.after_key = false
+        false
+    } else {
+        w.needs_comma
+    }
+}
+
+@inline(always)
+priv fn Writer.before_value(mut w: Writer)
+    requires w.depth == 0 || !w.in_object() || w.after_key
+{
+    if w.take_comma() {
+        w.out.push_byte(',')
+    }
+}
+
+@inline(always)
+priv fn Writer.after_value(mut w: Writer) {
+    w.needs_comma = w.depth > 0
+}
+
+@inline(always)
+priv fn Writer.close_object(mut w: Writer)
+    requires w.depth > 0 && w.in_object() && !w.after_key
+{
+    w.out.push_byte('}')
+    w.pop_frame()
+}
+
+@inline(always)
+priv fn Writer.close_array(mut w: Writer)
+    requires w.depth > 0 && !w.in_object()
+{
+    w.out.push_byte(']')
+    w.pop_frame()
+}
+
+@inline(always)
+priv fn Writer.close_scoped_object(mut w: Writer)
+    requires w.has_matching_scope(true, true) && w.in_object() && !w.after_key
+{
+    w.close_object()
+    let _: WriterMark = w.pop_mark()
+}
+
+@inline(always)
+priv fn Writer.close_scoped_array(mut w: Writer)
+    requires w.has_matching_scope(false, true) && !w.in_object()
+{
+    w.close_array()
+    let _: WriterMark = w.pop_mark()
+}
+
+@inline
+priv fn Writer.write_key(mut w: Writer, name: str)
+    requires w.depth > 0 && w.in_object() && !w.after_key
+{
+    let comma: bool = w.needs_comma
+    let n: u64 = name.len
+    let plain: bool = if n <= 16 { is_plain_json_short(name, n) } else { std.json.find_escape(name, 0) == n }
+    if plain {
+        if comma && n == 4 {
+            let v: u32 = std.bytes.load_u32_le(name, 0)
+            w.out.push_u64_le(0x3a22_0000_0000_222cu64 | (v.to_u64() << 16u64))
+        } else if !comma && n == 5 {
+            let v: u32 = std.bytes.load_u32_le(name, 0)
+            let b4: u64 = name.byte(4).to_u64()
+            w.out.push_u64_le(0x3a22_0000_0000_0022u64 | (v.to_u64() << 8u64) | (b4 << 40u64))
+        } else {
+            let extra: u64 = if comma { 4u64 } else { 3u64 }
+            let _ = w.out.write_spare(n + extra, { mut sw =>
+                if comma { sw.push(',') }
+                sw.push('"')
+                if n > 0 { sw.push_bytes(name) }
+                sw.push('"')
+                sw.push(':')
+            })
+        }
+    } else {
+        if comma { w.out.push_byte(',') }
+        std.json.push_str(mut w.out, name)
+        w.out.push_byte(':')
+    }
+    w.needs_comma = false
+    w.after_key = true
+}
+
+priv fn validate_raw_json(json: str) fails { Bad } {
+    let empty: [u8; 0] = []
+    let at: u64 = 0
+    std.json.put_raw(mut empty, mut at, json)?
+}
+
+/// Opens a JSON object (`{`).
+@inline
+pub fn Writer.begin_object(mut w: Writer) {
+    if w.take_comma() { w.out.push_u16_le(0x7b2cu16) } else { w.out.push_byte('{') }
+    w.push_frame(true)
+}
+
+/// Closes the innermost JSON object (`}`).
+/// Cannot close a container opened by an active enclosing scope helper ([[Writer.object]] or
+/// [[Writer.field_object]]).
+@inline
+pub fn Writer.end_object(mut w: Writer)
+    requires w.depth > w.scope_depth
+{
+    w.close_object()
+}
+
+/// Opens a JSON array (`[`).
+@inline
+pub fn Writer.begin_array(mut w: Writer) {
+    if w.take_comma() { w.out.push_u16_le(0x5b2cu16) } else { w.out.push_byte('[') }
+    w.push_frame(false)
+}
+
+/// Closes the innermost JSON array (`]`).
+/// Cannot close a container opened by an active enclosing scope helper ([[Writer.array]] or
+/// [[Writer.field_array]]).
+@inline
+pub fn Writer.end_array(mut w: Writer)
+    requires w.depth > w.scope_depth
+{
+    w.close_array()
+}
+
+/// Writes an object member key `"name":` (RFC 8259 escaped). Must be followed by a value.
+@inline
+pub fn Writer.key(mut w: Writer, name: str) {
+    w.write_key(name)
+}
+
+/// Writes a JSON object whose members are emitted by `body`, rolling back on failure.
+/// `body` may not call [[Writer.clear]], close this or an enclosing container, leave a nested
+/// container or key open on return, or leave `w` without an active object scope.
+@inline
+pub fn Writer.object(mut w: Writer, body: (mut Writer) -> () fails E) fails E {
+    let saved: WriterMark = w.mark(true)
+    w.begin_object()
+    w.enter_scope(saved)
+    let ok: bool = false
+    defer {
+        if !ok {
+            w.restore_scoped(true)
+        }
+    }
+    body(mut w)?
+    w.close_scoped_object()
+    ok = true
+}
+
+/// Writes a JSON array whose elements are emitted by `body`, rolling back on failure.
+/// `body` may not call [[Writer.clear]], close this or an enclosing container, leave a nested
+/// container open on return, or leave `w` without an active array scope.
+@inline
+pub fn Writer.array(mut w: Writer, body: (mut Writer) -> () fails E) fails E {
+    let saved: WriterMark = w.mark(false)
+    w.begin_array()
+    w.enter_scope(saved)
+    let ok: bool = false
+    defer {
+        if !ok {
+            w.restore_scoped(false)
+        }
+    }
+    body(mut w)?
+    w.close_scoped_array()
+    ok = true
+}
+
+/// Writes an LF byte (`\n`) at top level (`depth() == 0`) to separate NDJSON records. Without it,
+/// top-level values run together.
+@inline
+pub fn Writer.newline(mut w: Writer)
+    requires w.depth == 0
+{
+    w.out.push_byte('\n')
+}
+
+/// Writes `null`.
+@inline
+pub fn Writer.null(mut w: Writer) {
+    if w.take_comma() { w.out.push_byte(',') }
+    w.out.push_u32_le(0x6c6c_756eu32)
+    w.after_value()
+}
+
+/// Writes `true` or `false`.
+@inline
+pub fn Writer.bool(mut w: Writer, v: bool) {
+    if w.take_comma() {
+        if v {
+            w.out.push_byte(',')
+            w.out.push_u32_le(0x6575_7274u32)
+        } else {
+            w.out.push_u16_le(0x662cu16)
+            w.out.push_u32_le(0x6573_6c61u32)
+        }
+    } else if v {
+        w.out.push_u32_le(0x6575_7274u32)
+    } else {
+        w.out.push_u32_le(0x736c_6166u32)
+        w.out.push_byte('e')
+    }
+    w.after_value()
+}
+
+/// Writes a signed 64-bit integer in decimal.
+@inline
+pub fn Writer.i64(mut w: Writer, v: i64) {
+    w.before_value()
+    w.out.push_i64(v)
+    w.after_value()
+}
+
+/// Writes an unsigned 64-bit integer in decimal.
+@inline
+pub fn Writer.u64(mut w: Writer, v: u64) {
+    w.before_value()
+    w.out.push_u64(v)
+    w.after_value()
+}
+
+/// Writes an `f64` using [[std.json.put_f64]] (`null` for NaN or infinity).
+@inline
+pub fn Writer.f64(mut w: Writer, v: f64) {
+    let comma: bool = w.take_comma()
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, v)
+    let need: u64 = at + (if comma { 1u64 } else { 0u64 })
+    let _ = w.out.write_spare(need, { mut sw =>
+        if comma { sw.push(',') }
+        sw.push_bytes(scratch[0..at])
+    })
+    w.after_value()
+}
+
+/// Writes an `f32` using [[std.json.put_f32]] (`null` for NaN or infinity).
+@inline
+pub fn Writer.f32(mut w: Writer, v: f32) {
+    let comma: bool = w.take_comma()
+    let scratch: [u8; 24] = [0u8; 24]
+    let at: u64 = 0
+    std.json.put_f32(mut scratch, mut at, v)
+    let need: u64 = at + (if comma { 1u64 } else { 0u64 })
+    let _ = w.out.write_spare(need, { mut sw =>
+        if comma { sw.push(',') }
+        sw.push_bytes(scratch[0..at])
+    })
+    w.after_value()
+}
+
+/// Writes `v` as a quoted RFC 8259 JSON string (escaping `0x00..=0x1f`, `"`, and `\`).
+@inline
+pub fn Writer.str(mut w: Writer, v: str) {
+    let comma: bool = w.take_comma()
+    if comma {
+        let n: u64 = v.len
+        let plain: bool = if n <= 16 { is_plain_json_short(v, n) } else { std.json.find_escape(v, 0) == n }
+        if plain {
+            let _ = w.out.write_spare(n + 3u64, { mut sw =>
+                sw.push(',')
+                sw.push('"')
+                if n > 0 { sw.push_bytes(v) }
+                sw.push('"')
+            })
+            w.after_value()
+            return
+        }
+        w.out.push_byte(',')
+    }
+    std.json.push_str(mut w.out, v)
+    w.after_value()
+}
+
+/// Writes `v` as a quoted JSON string honoring `options`.
+@inline
+pub fn Writer.str_with(mut w: Writer, v: str, options: PutStrOptions) {
+    w.before_value()
+    std.json.push_str_with(mut w.out, v, options)
+    w.after_value()
+}
+
+/// Writes any value implementing `std.Json` directly into the writer without an intermediate `str`
+/// allocation (uses a 256-byte zeroed stack scratch for small values, else two-pass directly into
+/// the zeroed tail of `w`).
+pub fn Writer.value<T: std.Json>(mut w: Writer, v: T) {
+    w.before_value()
+    let scratch: [u8; 256] = [0u8; 256]
+    let need: u64 = 0
+    std.Json.to_json(v, mut scratch, mut need)
+    if need <= 256 {
+        if need > 0 { w.out.push_bytes(scratch[0..need]) }
+    } else {
+        let base: u64 = w.out.len()
+        w.out.resize(base + need, 0u8)
+        let at: u64 = 0
+        {
+            let dst: [u8] = w.out.slice_mut(base, base + need)
+            std.Json.to_json(v, mut dst, mut at)
+        }
+        let wrote: u64 = if at < need { at } else { need }
+        w.out.truncate(base + wrote)
+    }
+    w.after_value()
+}
+
+/// Validates that `json` is one complete RFC 8259 UTF-8 JSON value (via [[std.json.put_raw]]) and
+/// appends it unquoted. Leaves `w` untouched on failure.
+pub fn Writer.raw(mut w: Writer, json: str) fails { Bad } {
+    validate_raw_json(json)?
+    w.before_value()
+    w.out.push_str(json)
+    w.after_value()
+}
+
+/// Writes `"name":null`.
+@inline
+pub fn Writer.field_null(mut w: Writer, name: str) {
+    w.write_key(name)
+    w.null()
+}
+
+/// Writes `"name":true` or `"name":false`.
+@inline
+pub fn Writer.field_bool(mut w: Writer, name: str, v: bool) {
+    w.write_key(name)
+    w.bool(v)
+}
+
+/// Writes `"name":<i64>`.
+@inline
+pub fn Writer.field_i64(mut w: Writer, name: str, v: i64) {
+    w.write_key(name)
+    w.i64(v)
+}
+
+/// Writes `"name":<u64>`.
+@inline
+pub fn Writer.field_u64(mut w: Writer, name: str, v: u64) {
+    w.write_key(name)
+    w.u64(v)
+}
+
+/// Writes `"name":<f64>` (`null` for NaN or infinity).
+@inline
+pub fn Writer.field_f64(mut w: Writer, name: str, v: f64) {
+    w.write_key(name)
+    w.f64(v)
+}
+
+/// Writes `"name":<f32>` (`null` for NaN or infinity).
+@inline
+pub fn Writer.field_f32(mut w: Writer, name: str, v: f32) {
+    w.write_key(name)
+    w.f32(v)
+}
+
+/// Writes `"name":"<escaped>"`.
+@inline
+pub fn Writer.field_str(mut w: Writer, name: str, v: str) {
+    w.write_key(name)
+    w.str(v)
+}
+
+/// Writes `"name":<v>` for any `T: std.Json`.
+@inline
+pub fn Writer.field<T: std.Json>(mut w: Writer, name: str, v: T) {
+    w.write_key(name)
+    w.value(v)
+}
+
+/// Writes `"name":<v>` when `v` is `.Some(x)`, and omits the member completely when `.None`.
+@inline
+pub fn Writer.field_opt<T: std.Json>(mut w: Writer, name: str, v: Option<T>)
+    requires w.depth > 0 && w.in_object() && !w.after_key
+{
+    match v {
+        .Some(x) => w.field(name, x),
+        .None => (),
+    }
+}
+
+/// Writes `"name":null` for `.Clear`, `"name":<x>` for `.Set(x)`, and omits the member for
+/// `.Unchanged`.
+@inline
+pub fn Writer.field_patch<T: std.Json>(mut w: Writer, name: str, v: std.FieldPatch<T>)
+    requires w.depth > 0 && w.in_object() && !w.after_key
+{
+    match v {
+        .Unchanged => (),
+        .Clear => w.field_null(name),
+        .Set(x) => w.field(name, x),
+    }
+}
+
+/// Validates `json` as one complete RFC 8259 UTF-8 JSON value and writes `"name":<json>`.
+/// Leaves `w` untouched on failure (no key or comma is emitted).
+pub fn Writer.field_raw(mut w: Writer, name: str, json: str) fails { Bad } {
+    validate_raw_json(json)?
+    w.write_key(name)
+    w.before_value()
+    w.out.push_str(json)
+    w.after_value()
+}
+
+/// Writes `"name":{...}` using `body`, rolling back the key and object on failure.
+/// `body` may not call [[Writer.clear]], close this or an enclosing container, leave a nested
+/// container or key open on return, or leave `w` without an active object scope.
+@inline
+pub fn Writer.field_object(mut w: Writer, name: str, body: (mut Writer) -> () fails E) fails E {
+    let saved: WriterMark = w.mark(true)
+    w.write_key(name)
+    w.begin_object()
+    w.enter_scope(saved)
+    let ok: bool = false
+    defer {
+        if !ok {
+            w.restore_scoped(true)
+        }
+    }
+    body(mut w)?
+    w.close_scoped_object()
+    ok = true
+}
+
+/// Writes `"name":[...]` using `body`, rolling back the key and array on failure.
+/// `body` may not call [[Writer.clear]], close this or an enclosing container, leave a nested
+/// container open on return, or leave `w` without an active array scope.
+@inline
+pub fn Writer.field_array(mut w: Writer, name: str, body: (mut Writer) -> () fails E) fails E {
+    let saved: WriterMark = w.mark(false)
+    w.write_key(name)
+    w.begin_array()
+    w.enter_scope(saved)
+    let ok: bool = false
+    defer {
+        if !ok {
+            w.restore_scoped(false)
+        }
+    }
+    body(mut w)?
+    w.close_scoped_array()
+    ok = true
+}

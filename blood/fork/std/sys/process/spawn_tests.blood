@@ -1,0 +1,263 @@
+/// Regression tests verifying that POSIX raw process launchers defer `Stream.File` truncation
+/// until sibling stream, pipe, and spawn-action setup succeeds, matching `spawn_child`.
+namespace std
+
+/// Sets the current process soft `RLIMIT_NOFILE` to `cur` while preserving `rlim_max`.
+/// Lives in `std.os` so it shares the declaring home of `std.os.FdAtSys`'s private rlimit ops.
+priv fn std.os.set_nofile_soft_limit(cur: u64) -> bool {
+    if std.os.target() is .Windows | .Wasm { return false }
+    let res_id: i32 = if std.os.linux() { 7 } else { 8 }
+    let rl = RlimitBuf { cur: 0, max: 0 }
+    try {
+        provide { std.os.FdAtSys } {
+            let _ = std.os.FdAtSys.getrlimit(res_id, mut rl)?
+            let next = RlimitBuf { cur, max: rl.max }
+            let _ = std.os.FdAtSys.setrlimit(res_id, next)?
+        }
+        true
+    } catch {
+        std.os.Errno => false,
+    }
+}
+
+/// Shared `std-tests` wrapper around `std.os.set_nofile_soft_limit`.
+priv fn set_nofile_soft_limit(cur: u64) -> bool {
+    std.os.set_nofile_soft_limit(cur)
+}
+
+/// Returns a non-append `Stream.File` targeting `path`.
+priv fn spawn_test_file(path: str) -> std.sys.Stream {
+    .File { path: path.clone(), append: false }
+}
+
+/// Builds `SpawnOptions` for raw-launcher stream tests.
+priv fn spawn_test_options(
+    stdin: std.sys.StdinMode,
+    move stdout: std.sys.Stream,
+    move stderr: std.sys.Stream,
+) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin, stdout, stderr, own_group: false, reset_sigpipe: true }
+}
+
+/// Writes `bytes` to `pc` and waits for its exit status, aborting `pc` if the write fails.
+priv fn write_and_close_pipe(
+    move pc: std.sys.PipeChild,
+    bytes: [u8],
+) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let write_error: Option<std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut pc, bytes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    match write_error {
+        .Some(value) => {
+            std.sys.PipeChild.abort(move pc)
+            fail value
+        },
+        .None => std.sys.PipeChild.close_exit(move pc)?,
+    }
+}
+
+/// Runs `spawn_stdout_raw` and `spawn_stdin_raw` inside a forked child with exactly one free
+/// descriptor slot (`>= 3`) so opening a single `Stream.File` succeeds while creating a pipe fails
+/// with `EMFILE`. Returns an exit code (`0` on success).
+priv fn raw_stream_emfile_child(out_file: str, err_file: str) -> i32 {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(15) }
+    let slot: i32 = -1
+    loop {
+        let raw = open_devnull_raw()
+        if raw < 0 { break }
+        if raw >= 3 {
+            slot = raw
+            break
+        }
+    }
+    if slot < 3 { return 10 }
+    if !set_nofile_soft_limit((slot + 1).to_u64()) { return 11 }
+    // Release `slot` so it is the sole free descriptor below `rlim_cur`.
+    provide { std.os.Libc } { std.sys.close_raw(slot) }
+
+    let stdout_emfile = provide { std.sys.SystemProcess } {
+        let opts = spawn_test_options(.Null, move .Inherit, move spawn_test_file(err_file))
+        try {
+            let rc = std.sys.spawn_stdout_raw(raw_cmd(["/bin/sh", "-c", "exit 0"]), opts)?
+            std.sys.ReadPipeChild.abort(move rc)
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind == .Other { code: std.os.EMFILE } && path == "/bin/sh",
+        }
+    }
+    if !stdout_emfile { return 12 }
+    // Confirm `spawn_stdout_raw` released the opened stderr descriptor on pipe failure.
+    if (provide { std.os.Libc } { probe_lowest_open_fd() ?? -1 }) != slot { return 13 }
+
+    let stdin_emfile = provide { std.sys.SystemProcess } {
+        let opts = spawn_test_options(.Pipe, move spawn_test_file(out_file), move .Null)
+        try {
+            let pc = std.sys.spawn_stdin_raw(raw_cmd(["/bin/sh", "-c", "exit 0"]), opts)?
+            std.sys.PipeChild.abort(move pc)
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind == .Other { code: std.os.EMFILE } && path == "/bin/sh",
+        }
+    }
+    if !stdin_emfile { return 14 }
+    if (provide { std.os.Libc } { probe_lowest_open_fd() ?? -1 }) != slot { return 15 }
+    0
+}
+
+test "raw launchers preserve Stream.File when a sibling open fails" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before = io_test_fd_count()?
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_raw_trunc_sib")? }
+        defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
+        let sentinel = "IMPORTANT_DATA_LONG"
+        let existing_out = std.path.join(root, "existing.out")
+        let missing_err = std.path.join(root, "no_such_subdir/err.txt")
+
+        // stdout is opened before stderr, so a failing stderr open must leave stdout intact.
+        std.sys.write_text(existing_out, sentinel)?
+        let run_opts = spawn_test_options(
+            .Null,
+            move spawn_test_file(existing_out),
+            move spawn_test_file(missing_err),
+        )
+        let run_bad_stderr: Option<std.sys.IoError> = try {
+            let _ = std.sys.run_raw_inherit(raw_cmd(["/bin/sh", "-c", "printf 'hi'"]), run_opts)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert run_bad_stderr is .Some(std.sys.IoError { kind: .NotFound, path })
+            && path == missing_err
+        assert std.sys.Fs.read_text(existing_out)? == sentinel
+
+        let in_opts = spawn_test_options(
+            .Pipe,
+            move spawn_test_file(existing_out),
+            move spawn_test_file(missing_err),
+        )
+        let in_bad_stderr: Option<std.sys.IoError> = try {
+            let pc = std.sys.spawn_stdin_raw(raw_cmd(["/bin/sh", "-c", "cat"]), in_opts)?
+            std.sys.PipeChild.abort(move pc)
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert in_bad_stderr is .Some(std.sys.IoError { kind: .NotFound, path })
+            && path == missing_err
+        assert std.sys.Fs.read_text(existing_out)? == sentinel
+    }
+    assert io_test_fd_count()? == fds_before
+}
+
+test "spawn_stdout_raw and spawn_stdin_raw preserve Stream.File when pipe creation hits EMFILE" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_raw_trunc_emfile")? }
+    defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
+    let sentinel = "IMPORTANT_DATA_LONG"
+    let out_file = std.path.join(root, "stdin_out.txt")
+    let err_file = std.path.join(root, "stdout_err.txt")
+    provide { std.sys.SystemFs } {
+        std.sys.write_text(out_file, sentinel)?
+        std.sys.write_text(err_file, sentinel)?
+    }
+    let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    assert pid >= 0
+    if pid == 0 {
+        let code = raw_stream_emfile_child(out_file, err_file)
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    }
+    let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+    assert reaped == pid
+    assert raw_status == 0
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text(err_file)? == sentinel
+        assert std.sys.Fs.read_text(out_file)? == sentinel
+    }
+}
+
+test "raw launchers truncate on success, share one file, and accept /dev/null" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before = io_test_fd_count()?
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_raw_trunc_ok")? }
+        defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
+        let sentinel = "IMPORTANT_DATA_LONG"
+        let target = std.path.join(root, "target.txt")
+        let devnull = "/dev/null"
+
+        // run_raw_inherit: truncate, shared stdout+stderr, and /dev/null.
+        std.sys.write_text(target, sentinel)?
+        let run_ok = spawn_test_options(.Null, move spawn_test_file(target), move .Null)
+        assert std.sys.run_raw_inherit(raw_cmd(["/bin/sh", "-c", "printf 'hi'"]), run_ok)?
+            == .Code { code: 0 }
+        assert std.sys.Fs.read_text(target)? == "hi"
+
+        std.sys.write_text(target, sentinel)?
+        let run_shared =
+            spawn_test_options(.Null, move spawn_test_file(target), move spawn_test_file(target))
+        let run_shared_cmd = raw_cmd(["/bin/sh", "-c", "printf '1234'; printf '56' >&2"])
+        assert std.sys.run_raw_inherit(run_shared_cmd, run_shared)? == .Code { code: 0 }
+        assert std.sys.Fs.read_text(target)? == "123456"
+
+        let run_null =
+            spawn_test_options(.Null, move spawn_test_file(devnull), move spawn_test_file(devnull))
+        assert std.sys.run_raw_inherit(raw_cmd(["/bin/sh", "-c", "printf 'discard'"]), run_null)?
+            == .Code { code: 0 }
+
+        // spawn_stdin_raw: truncate, shared stdout+stderr, and /dev/null.
+        std.sys.write_text(target, sentinel)?
+        let in_ok = spawn_test_options(.Pipe, move spawn_test_file(target), move .Null)
+        let pc_short = std.sys.spawn_stdin_raw(raw_cmd(["/bin/sh", "-c", "cat"]), in_ok)?
+        assert write_and_close_pipe(move pc_short, b"hi")? == .Code { code: 0 }
+        assert std.sys.Fs.read_text(target)? == "hi"
+
+        std.sys.write_text(target, sentinel)?
+        let in_shared =
+            spawn_test_options(.Pipe, move spawn_test_file(target), move spawn_test_file(target))
+        let in_shared_cmd = raw_cmd(["/bin/sh", "-c", "cat; printf ':err' >&2"])
+        let pc_shared = std.sys.spawn_stdin_raw(in_shared_cmd, in_shared)?
+        assert write_and_close_pipe(move pc_shared, b"1234")? == .Code { code: 0 }
+        assert std.sys.Fs.read_text(target)? == "1234:err"
+
+        let in_null = spawn_test_options(.Pipe, move spawn_test_file(devnull), move .Null)
+        let pc_null =
+            std.sys.spawn_stdin_raw(raw_cmd(["/bin/sh", "-c", "printf 'discard'"]), in_null)?
+        assert std.sys.PipeChild.close_exit(move pc_null)? == .Code { code: 0 }
+
+        // spawn_stdout_raw: truncate stderr and accept /dev/null.
+        std.sys.write_text(target, sentinel)?
+        let out_ok = spawn_test_options(.Null, move .Inherit, move spawn_test_file(target))
+        let out_cmd = raw_cmd(["/bin/sh", "-c", "printf 'ok'; printf 'hi' >&2"])
+        let rc_short = std.sys.spawn_stdout_raw(out_cmd, out_ok)?
+        let read_result: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            .Ok(drain_read_pipe(mut rc_short)?)
+        } catch {
+            e => .Err(e),
+        }
+        let captured = match read_result {
+            .Ok(bytes) => {
+                assert std.sys.ReadPipeChild.close(move rc_short)? == .Code { code: 0 }
+                bytes
+            },
+            .Err(value) => {
+                std.sys.ReadPipeChild.abort(move rc_short)
+                fail value
+            },
+        }
+        assert captured.to_str()? == "ok"
+        assert std.sys.Fs.read_text(target)? == "hi"
+
+        let out_null = spawn_test_options(.Null, move .Inherit, move spawn_test_file(devnull))
+        let rc_null =
+            std.sys.spawn_stdout_raw(raw_cmd(["/bin/sh", "-c", "printf 'discard' >&2"]), out_null)?
+        assert std.sys.ReadPipeChild.close(move rc_null)? == .Code { code: 0 }
+    }
+    assert io_test_fd_count()? == fds_before
+}

@@ -1,0 +1,823 @@
+/// Arithmetic, bitwise, cast, sub-slice, and loop-accumulator transfer helpers for the BIR domain.
+namespace blood.prove;
+
+priv fn vb_clamp_aff_u_hi(mut sc: DiffScratch, mut env: BirEnv, aff: Aff, bits: u8, lim: u64) {
+    let idx = aff.root.to_u64()
+    if idx >= env.facts.spans.len() || aff.scale < 1 { return }
+    let .Some(Span.Unsigned { bits: wb, lo, hi }) = env.facts.spans[idx] else { return }
+    if wb != bits { return }
+    let max_u = unsigned_max(bits)
+    let rl_opt: Option<u64> = if aff.offset >= 0 {
+        let off = aff.offset.to_u64(); if lim >= off { .Some(lim - off) } else { .None }
+    } else {
+        let mag = (aff.offset ^ -1i64).to_u64() + 1; if mag <= max_u && lim <= max_u - mag { .Some(lim + mag) } else { .None }
+    }
+    if rl_opt is .Some(rl) {
+        let cap = rl / aff.scale.to_u64()
+        if cap >= lo && cap < hi {
+            FlowFacts.set_span(mut env.facts, idx, Option.Some(Span.Unsigned { bits: wb, lo, hi: cap }))
+            let _ = FlowFacts.propagate_edges_with(mut env.facts, mut sc)
+        }
+    }
+}
+
+/// Exact `offset - amount` clamped to `std.i64.MIN` on underflow, staying monotone as `amount` grows.
+priv fn sub_i64_u64_floor(offset: i64, amount: u64) -> i64 {
+    let biased = bias_i64(offset)
+    if amount >= biased { std.i64.MIN } else { unbias_i64(biased - amount) }
+}
+
+/// Narrow `rhs.root` from the trap guard of a surviving runtime-checked div, rem, or shift.
+/// Runs only on `*Checked` ops (post-upgrade) so already-proved sites skip work and
+/// `Mode.Infer` / `Mode.Check` apply identical updates. Signed operands are narrowed only when
+/// `rhs.scale == 1`, and always-trapping conflicts leave `rhs.root` unchanged because
+/// `vb_transfer_bin` does not mark blocks unreachable.
+priv fn BirEnv.seed_checked_rhs(mut env: BirEnv, types: Vec<compiler.BirTypeNode>, mut scratch: DiffScratch, operand_ty: u32, op: compiler.BirBinOp, rhs: Aff) {
+    if vb_safe_claimed(op) { return }
+    let .Some((site, _)) = vb_bin_safe(op, .Infer) else { return }
+    let idx = rhs.root.to_u64()
+    if idx >= env.facts.spans.len() || rhs.scale < 1 { return }
+    let .Some(op_span) = vb_ty_span(types, operand_ty) else { return }
+    if site is .ShiftRange && op_span is .Unsigned { bits, .. } {
+        vb_clamp_aff_u_hi(mut scratch, mut env, rhs, bits, bits.to_u64() - 1u64)
+        return
+    }
+    let .Some(cur) = env.facts.spans[idx] else { return }
+    let next: Option<Span> = match (site, op_span, cur) {
+        (.DivByZero, .Unsigned { bits, .. }, .Unsigned { bits: wb, .. }) if wb == bits => {
+            let one: Span = .Unsigned { bits, lo: 1u64, hi: 1u64 }
+            let res = if rhs.scale == 1 {
+                tighten_spans(one, 0, cur, rhs.offset, .Inclusive)
+            } else {
+                tighten_scaled(one, 1, cur, rhs.scale, rhs.offset)
+            }
+            match res { .Narrowed { b, .. } => b, .Same | .Conflict => .None }
+        }
+        (.DivByZero, .Signed { bits, .. }, .Signed { bits: wb, .. }) if wb == bits && rhs.scale == 1 => {
+            if sub_i64(0, rhs.offset) is .Some(forbidden) && forbidden >= signed_min(bits) && forbidden <= signed_max(bits) {
+                match tighten_ne_const(cur, .Signed { bits, lo: forbidden, hi: forbidden }) {
+                    .Narrowed { span } => .Some(span)
+                    .Same | .Conflict => .None
+                }
+            } else { .None }
+        }
+        (.ShiftRange, .Signed { bits, .. }, .Signed { bits: wb, .. }) if wb == bits && rhs.scale == 1 => {
+            let zero: Span = .Signed { bits, lo: 0, hi: 0 }
+            let limit = bits.to_i64() - 1
+            let top: Span = .Signed { bits, lo: limit, hi: limit }
+            let lower: Option<Span> = match tighten_spans(zero, 0, cur, rhs.offset, .Inclusive) {
+                .Narrowed { b: .Some(nb), .. } => .Some(nb)
+                .Conflict => .None
+                .Same | .Narrowed { b: .None, .. } => .Some(cur)
+            }
+            match lower {
+                .Some(lo_span) => match tighten_spans(lo_span, rhs.offset, top, 0, .Inclusive) {
+                    .Narrowed { a: .Some(na), .. } => .Some(na)
+                    .Conflict => .None
+                    .Same | .Narrowed { a: .None, .. } => if lo_span == cur { .None } else { .Some(lo_span) }
+                }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    if next is .Some(narrowed) {
+        FlowFacts.set_span(mut env.facts, idx, .Some(narrowed))
+        let _ = FlowFacts.propagate_edges_with(mut env.facts, mut scratch)
+    }
+}
+
+priv fn vb_point(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, dst: u32, k: Option<i64>) -> Option<Span> {
+    let .Some(c) = k else { return .None }
+    match vb_ty_span(types, f.reg_types[dst.to_u64()]) {
+        .Some(Span.Unsigned { bits, .. }) => {
+            if c >= 0 && c.to_u64() <= unsigned_max(bits) { .Some(Span.Unsigned { bits, lo: c.to_u64(), hi: c.to_u64() }) } else { .None }
+        }
+        .Some(Span.Signed { bits, .. }) if c >= signed_min(bits) && c <= signed_max(bits) => .Some(Span.Signed { bits, lo: c, hi: c })
+        _ => .None
+    }
+}
+priv fn vb_bind_span(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, span: Option<Span>) {
+    match span {
+        .Some(r) => { let id = vb_mint(mut pool, mut env, Option.Some(r)); vb_set_reg(mut env, dst, Aff { root: id, offset: 0 }) }
+        .None => vb_fresh_reg(types, f, mut pool, mut env, dst)
+    }
+}
+priv fn vb_set_const_len_for(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, k: u64) {
+    let v = vb_mint(mut pool, mut env, Option.None)
+    if vb_dst_len_root(types, f, mut pool, mut env, dst, v) is .Some(lr) {
+        let cv = vb_const_u64(mut pool, mut env, k)
+        vb_pool_set(mut pool.len_of, lr.to_u64(), move Aff { root: cv, offset: 0 })
+    }
+    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+}
+priv fn vb_set_opt_len_for(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, lo: Option<Aff>) {
+    let v = vb_mint(mut pool, mut env, Option.None)
+    if lo is .Some(la) && vb_aff_unsigned(env.facts, la) {
+        if vb_dst_len_root(types, f, mut pool, mut env, dst, v) is .Some(lr) {
+            vb_pool_set(mut pool.len_of, lr.to_u64(), move la)
+        }
+    }
+    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+}
+
+priv fn vb_transfer_bool_bin(mut pool: BirPool, mut env: BirEnv, dst: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) {
+    let lb = if lhs.to_u64() < env.reg_bool.len() { env.reg_bool[lhs.to_u64()] } else { Option<u32>.None }
+    let rb = if rhs.to_u64() < env.reg_bool.len() { env.reg_bool[rhs.to_u64()] } else { Option<u32>.None }
+    let out: Option<u32> = match op {
+        compiler.BirBinOp.BitAnd => if BoolArena.is_const(pool.bools, lb, false) || BoolArena.is_const(pool.bools, rb, false) {
+            .Some(BoolArena.push(mut pool.bools, BoolNode.Const { value: false }))
+        } else { BoolArena.join_when_true(mut pool.bools, lb, rb) }
+        compiler.BirBinOp.BitOr => if BoolArena.is_const(pool.bools, lb, true) || BoolArena.is_const(pool.bools, rb, true) {
+            .Some(BoolArena.push(mut pool.bools, BoolNode.Const { value: true }))
+        } else { bool_combine_sense(mut pool.bools, lb, rb, false) }
+        compiler.BirBinOp.Eq | compiler.BirBinOp.Ne => {
+            let eq = op is compiler.BirBinOp.Eq
+            let (other, flip): (Option<u32>, bool) = if BoolArena.is_const(pool.bools, rb, true) { (lb, !eq) }
+                else if BoolArena.is_const(pool.bools, rb, false) { (lb, eq) }
+                else if BoolArena.is_const(pool.bools, lb, true) { (rb, !eq) }
+                else if BoolArena.is_const(pool.bools, lb, false) { (rb, eq) }
+                else { (Option.None, false) }
+            match other { .Some(a) => .Some(if flip { BoolArena.neg(mut pool.bools, a) } else { a }), .None => .None }
+        }
+        _ => .None
+    }
+    vb_set_reg_bool(mut env, dst, out)
+}
+
+priv fn vb_transfer_mul_scale(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, oa: Aff, ka: Aff, k: i64) {
+    if k == 0 { vb_bind_span(types, f, mut pool, mut env, dst, vb_point(types, f, dst, Option.Some(0))); return }
+    if k == 1 { vb_set_reg(mut env, dst, oa); return }
+    if k >= 2 {
+        let ubits_o: Option<u8> = match vb_ty_span(types, f.reg_types[dst.to_u64()]) {
+            .Some(Span.Unsigned { bits, .. }) => {
+                vb_clamp_aff_u_hi(mut pool.sc, mut env, oa, bits, unsigned_max(bits) / k.to_u64())
+                Option.Some(bits)
+            }
+            _ => Option.None
+        }
+        match (mul_i64(oa.scale, k), mul_i64(oa.offset, k)) {
+            (.Some(ns), .Some(no)) => {
+                if ubits_o is .Some(bits) && (env.mul_of.len() > 0 || env.div_mul_ub.len() > 0) && ns >= 2 {
+                    vb_stamp(mut pool, mut env)
+                    vb_grid_mul_scale_edges(mut pool.sc, mut env, bits, oa, ka, k, ns, no)
+                }
+                vb_set_reg(mut env, dst, Aff { root: oa.root, offset: no, scale: ns })
+                return
+            }
+            _ => ()
+        }
+    }
+    vb_fresh_reg(types, f, mut pool, mut env, dst)
+}
+
+/// Exact unsigned division `floor((s * root + off) / d)` when `d >= 2` divides `s` (`la.scale`):
+/// returns `(s / d) * root + floor(off / d)` provided its span remains exact unsigned `bits`.
+priv fn vb_div_scaled_aff(f: FlowFacts, bits: u8, la: Aff, d: i64) -> Option<Aff> {
+    if d < 2 || la.scale < 2 || la.scale % d != 0 { return Option.None }
+    let ns = la.scale / d
+    let noff = if la.offset >= 0 { la.offset / d } else { let r = la.offset % d; if r == 0 { la.offset / d } else { la.offset / d - 1 } }
+    let res = Aff { root: la.root, offset: noff, scale: ns }
+    if FlowFacts.aff_span(f, res) is .Some(Span.Unsigned { bits: rb, .. }) && rb == bits { Option.Some(res) } else { Option.None }
+}
+
+priv fn vb_transfer_bitand_mask_down(mut pool: BirPool, mut env: BirEnv, dst: u32, bits: u8, oa: Aff, ol: u64, oh: u64, mask: u64) -> bool {
+    let max_u = unsigned_max(bits)
+    if oa.scale != 1 || mask >= max_u || max_u - mask == std.u64.MAX { return false }
+    let step_u = (max_u - mask) + 1
+    if step_u < 2 || step_u > std.i64.MAX.to_u64() || !is_pow2_i64(step_u.to_i64()) { return false }
+    let step = step_u.to_i64()
+    let q = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: ol / step_u, hi: oh / step_u }))
+    FlowFacts.add_scaled_edge(mut env.facts, q, step, oa.root, oa.offset)
+    vb_set_reg(mut env, dst, Aff { root: q, offset: 0, scale: step }); true
+}
+
+/// Exact `oa | k == oa + k` for an unsigned affine term `oa = scale * root + offset` (`scale >= 2`)
+/// when `k` sits strictly below the greatest power of two dividing both `scale` and `offset`, so every
+/// bit set in `k` is guaranteed zero in `oa`.
+priv fn vb_transfer_bitor_disjoint(mut env: BirEnv, dst: u32, bits: u8, oa: Aff, k: u64) -> bool {
+    if oa.scale < 2 { return false }
+    let u = oa.scale.to_u64() | oa.offset.to_u64()
+    let align = u & 0u64.wrapping_sub(u)
+    if k >= align { return false }
+    let .Some(off) = add_i64(oa.offset, k.to_i64()) else { return false }
+    let next = Aff { root: oa.root, offset: off, scale: oa.scale }
+    if !(FlowFacts.aff_span(env.facts, next) is .Some(Span.Unsigned { bits: nb, .. }) && nb == bits) { return false }
+    vb_set_reg(mut env, dst, next); true
+}
+
+priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, operand_ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) {
+    if operand_ty.to_u64() < types.len() && types[operand_ty.to_u64()] is compiler.BirTypeNode.Bool
+        && (op is compiler.BirBinOp.BitAnd || op is compiler.BirBinOp.BitOr || op is compiler.BirBinOp.Eq || op is compiler.BirBinOp.Ne) {
+        vb_fresh_reg(types, f, mut pool, mut env, dst); vb_transfer_bool_bin(mut pool, mut env, dst, op, lhs, rhs); return
+    }
+    let la_o = vb_reg(env, lhs); let ra_o = vb_reg(env, rhs)
+    if vb_cmp_op(op) is .Some(cop) {
+        vb_fresh_reg(types, f, mut pool, mut env, dst)
+        if vb_ty_span(types, operand_ty) is Option.Some {
+            match (la_o, ra_o) {
+                (.Some(la), .Some(ra)) if dst.to_u64() < env.reg_val.len() =>
+                    vb_set_reg_bool(mut env, dst, Option.Some { value: BoolArena.push(mut pool.bools, BoolNode.Cmp { cmp: CmpGuard { op: cop, lhs: la, rhs: ra } }) })
+                _ => ()
+            }
+        }
+        return
+    }
+    if vb_is_wrap_binop(op) && vb_nowrap(op, Mode.Infer) is Option.Some { value: (law, _, proved) } {
+        if env.facts.sub_rels.len() > 0 || env.mul_of.len() > 0 || env.div_mul_ub.len() > 0 { vb_stamp(mut pool, mut env) }
+        if vb_proves_nowrap(types, f, mut pool.sc, env, law, dst, lhs, rhs) { vb_transfer_bin(types, f, mut pool, mut env, dst, operand_ty, proved, lhs, rhs) }
+        else {
+            let wtag: u8 = match law { WrapOp.Add => 0u8, WrapOp.Sub => 1u8, WrapOp.Mul => 2u8 }
+            if wtag < 2u8 && dst.to_u64() < f.reg_types.len() && f.reg_types[dst.to_u64()] == operand_ty {
+                if vb_ty_span(types, operand_ty) is .Some(Span.Unsigned { bits, .. }) {
+                    if la_o is .Some(la) && ra_o is .Some(ra)
+                        && FlowFacts.aff_span(env.facts, la) is .Some(Span.Unsigned { bits: ba, .. }) && ba == bits
+                        && FlowFacts.aff_span(env.facts, ra) is .Some(Span.Unsigned { bits: bb, .. }) && bb == bits {
+                        if vb_wrap_gvn_find(env, wtag, bits, la, ra) is .Some(prev) {
+                            vb_set_reg(mut env, dst, Aff { root: prev, offset: 0 })
+                            return
+                        }
+                        vb_fresh_reg(types, f, mut pool, mut env, dst)
+                        if env.wrap_gvn.len() < MAX_GVN_RELS && vb_reg(env, dst) is .Some(dv) && dv.scale == 1 && dv.offset == 0 {
+                            env.wrap_gvn.push((dv.root, wtag, bits, la, ra))
+                        }
+                        return
+                    }
+                }
+            }
+            vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        return
+    }
+    // `ShlWrap` and `ShrWrap` mask their count by `bits - 1` instead of trapping, so they match the in-range shifts only in `0..bits`.
+    if op is compiler.BirBinOp.ShlWrap || op is compiler.BirBinOp.ShrWrap {
+        let proved = if op is compiler.BirBinOp.ShlWrap { compiler.BirBinOp.ShlInRange } else { compiler.BirBinOp.ShrInRange }
+        if vb_proves_safe(types, env, operand_ty, ProofSite.ShiftRange, rhs) { vb_transfer_bin(types, f, mut pool, mut env, dst, operand_ty, proved, lhs, rhs) }
+        else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+        return
+    }
+    if ra_o is .Some(ra) { env.seed_checked_rhs(types, mut pool.sc, operand_ty, op, ra) }
+    let (.Some(la), .Some(ra)) = (la_o, ra_o) else { vb_fresh_reg(types, f, mut pool, mut env, dst); return }
+    let dt = vb_ty_span(types, f.reg_types[dst.to_u64()])
+    let ls = FlowFacts.aff_span(env.facts, la); let rs = FlowFacts.aff_span(env.facts, ra)
+    match op {
+        compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap => {
+            let kl_o = match ls { .Some(value) => span_point(value), .None => Option<i64>.None }
+            let kr_o = match rs { .Some(value) => span_point(value), .None => Option<i64>.None }
+            match (kl_o, kr_o) {
+                (.Some(kl), .Some(kr)) => vb_bind_span(types, f, mut pool, mut env, dst, vb_point(types, f, dst, add_i64(kl, kr)))
+                (.None, .Some(k)) => {
+                    if k >= 0 && dt is .Some(Span.Unsigned { bits, .. }) && k.to_u64() <= unsigned_max(bits) { vb_clamp_aff_u_hi(mut pool.sc, mut env, la, bits, unsigned_max(bits) - k.to_u64()) }
+                    match add_i64(la.offset, k) { .Some(off) => vb_set_reg(mut env, dst, Aff { root: la.root, offset: off, scale: la.scale }), .None => vb_fresh_reg(types, f, mut pool, mut env, dst) }
+                }
+                (.Some(k), .None) => {
+                    if k >= 0 && dt is .Some(Span.Unsigned { bits, .. }) && k.to_u64() <= unsigned_max(bits) { vb_clamp_aff_u_hi(mut pool.sc, mut env, ra, bits, unsigned_max(bits) - k.to_u64()) }
+                    match add_i64(ra.offset, k) { .Some(off) => vb_set_reg(mut env, dst, Aff { root: ra.root, offset: off, scale: ra.scale }), .None => vb_fresh_reg(types, f, mut pool, mut env, dst) }
+                }
+                _ => match (dt, ls, rs) {
+                    (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        let mu = unsigned_max(bits)
+                        if vb_add_gvn_find(env, bits, la, ra) is .Some(prev) {
+                            vb_set_reg(mut env, dst, Aff { root: prev, offset: 0 })
+                        } else if uspan_arith(UnsignedArithOp.Add, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, mu, UnsignedArithPolicy.Saturating) is .Some(out) {
+                            let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                            if rl <= std.i64.MAX.to_u64() { if add_i64(la.offset, rl.to_i64()) is .Some(o) { if la.scale == 1 { FlowFacts.add_edge(mut env.facts, la.root, v, 0, o, BoundKind.Inclusive) } else if la.scale >= 2 { if sub_i64(0, o) is .Some(no) { FlowFacts.add_scaled_rel(mut env.facts, la.root, la.scale, v, 1, no) } } } }
+                            if ll <= std.i64.MAX.to_u64() { if add_i64(ra.offset, ll.to_i64()) is .Some(o) { if ra.scale == 1 { FlowFacts.add_edge(mut env.facts, ra.root, v, 0, o, BoundKind.Inclusive) } else if ra.scale >= 2 { if sub_i64(0, o) is .Some(no) { FlowFacts.add_scaled_rel(mut env.facts, ra.root, ra.scale, v, 1, no) } } } }
+                            if rh < mu && rh <= std.i64.MAX.to_u64() { if add_i64(la.offset, rh.to_i64()) is .Some(o) { if la.scale == 1 { FlowFacts.add_edge(mut env.facts, v, la.root, o, 0, BoundKind.Inclusive) } else if la.scale >= 2 { FlowFacts.add_scaled_rel(mut env.facts, v, 1, la.root, la.scale, o) } } }
+                            if lh < mu && lh <= std.i64.MAX.to_u64() { if add_i64(ra.offset, lh.to_i64()) is .Some(o) { if ra.scale == 1 { FlowFacts.add_edge(mut env.facts, v, ra.root, o, 0, BoundKind.Inclusive) } else if ra.scale >= 2 { FlowFacts.add_scaled_rel(mut env.facts, v, 1, ra.root, ra.scale, o) } } }
+                            if la.scale >= 1 && ra.scale >= 1 { vb_pool_set(mut pool.add_of, v.to_u64(), move (la, ra)) }
+                            if la.scale >= 1 && ra.scale >= 1 {
+                                if vb_add_monotone_bound(mut pool.sc, env, bits, la, ra) is .Some((s, strict)) {
+                                    let bnd = if strict { BoundKind.Strict } else { BoundKind.Inclusive }
+                                    FlowFacts.add_edge(mut env.facts, v, s, 0, 0, bnd)
+                                }
+                                if env.add_gvn.len() < MAX_GVN_RELS { env.add_gvn.push((v, bits, la, ra)) }
+                            }
+                            if env.mul_of.len() + env.div_mul_ub.len() > 0 && la.scale >= 1 && ra.scale >= 1 {
+                                vb_stamp(mut pool, mut env)
+                                vb_grid_add_edges(mut pool.sc, mut env, v, bits, la, ra)
+                                if env.mul_of.len() > 0 && env.mul_of.len() < MAX_MUL_RELS {
+                                    let nmo = env.mul_of.len()
+                                    for (pa, sa) in [(la, ra), (ra, la)] {
+                                        if pa.scale == 1 && pa.offset == 0 && env.mul_of.len() < MAX_MUL_RELS {
+                                            for mi: u64 in 0..nmo {
+                                                let (mr, mb, r0, r1) = env.mul_of[mi]
+                                                if mr != pa.root || mb != bits { continue }
+                                                let promoted = false
+                                                for (a, m) in [(r0, r1), (r1, r0)] {
+                                                    if a.scale >= 1 && vb_aff_scale_div(sa, m) is .Some((k, r_rem)) && r_rem == 0i64 {
+                                                        if add_i64(a.offset, k) is .Some(o1) {
+                                                            let a1 = Aff { root: a.root, offset: o1, scale: a.scale }
+                                                            if env.mul_of.len() < MAX_MUL_RELS
+                                                                && vb_u_span_bits(env.facts, a, bits) is Option.Some
+                                                                && vb_u_span_bits(env.facts, m, bits) is Option.Some
+                                                                && vb_u_span_bits(env.facts, a1, bits) is Option.Some {
+                                                                env.mul_of.push((v, bits, a1, m))
+                                                                promoted = true
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if promoted { break }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if env.facts.sub_rels.len() > 0 {
+                            vb_stamp(mut pool, mut env)
+                            if vb_sub_rel_add_bound(mut pool.sc, env.facts, bits, la, ra) is .Some((ub, slack)) {
+                                let off = add_i64(ub.offset, slack) ?? std.i64.MIN
+                                FlowFacts.add_edge(mut env.facts, v, ub.root, off, 0, .Inclusive)
+                                if FlowFacts.aff_span(env.facts, ub) is .Some(Span.Unsigned { hi: ub_hi, .. }) {
+                                    let mag = if slack < 0 { (slack ^ -1i64).to_u64() + 1u64 } else { 0u64 }
+                                    if mag <= ub_hi {
+                                        let cap = ub_hi - mag
+                                        let cur_hi = match env.facts.spans[v.to_u64()] { .Some(Span.Unsigned { hi, .. }) => hi, _ => out.hi }
+                                        if cap >= out.lo && cap < cur_hi {
+                                            FlowFacts.set_span(mut env.facts, v.to_u64(), Option.Some(Span.Unsigned { bits, lo: out.lo, hi: cap }))
+                                        }
+                                    }
+                                }
+                            }
+                            }
+                            if env.facts.scaled_edges.len() > 0 {
+                                for (x, xh, y, yl) in [(la, lh, ra, rl), (ra, rh, la, ll)] {
+                                    if y.scale == 1 && vb_u_diff_to_unit_le0(mut pool.sc, env.facts, x, xh, y, yl) is .Some(d) {
+                                        if add_i64(y.offset, y.offset) is .Some(o2) {
+                                            if add_i64(o2, d) is .Some(c) { FlowFacts.add_scaled_rel(mut env.facts, v, 1, y.root, 2, c) }
+                                        }
+                                    }
+                                }
+                            }
+                            vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                        } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+                    }
+                    (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        let lo = match add_i64(ll, rl) { .Some(s) if s >= signed_min(bits) => s, _ => signed_min(bits) }
+                        let hi = match add_i64(lh, rh) { .Some(s) if s <= signed_max(bits) => s, _ => signed_max(bits) }
+                        vb_bind_span(types, f, mut pool, mut env, dst, if lo <= hi { Option.Some(Span.Signed { bits, lo, hi }) } else { Option<Span>.None })
+                    }
+                    _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+                }
+            }
+        }
+        compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap => {
+            let sub_ls = ls; let sub_rs = rs
+            if dt is .Some(Span.Unsigned) {
+                let _ = FlowFacts.apply_guard_with(mut env.facts, CmpGuard { op: CmpOp.Le, lhs: ra, rhs: la }, true, mut pool.sc)
+                sub_ls = FlowFacts.aff_span(env.facts, la); sub_rs = FlowFacts.aff_span(env.facts, ra)
+            }
+            if ra.scale == 1 && ra.offset == 0 && ra.root.to_u64() < pool.rem_of.len()
+                && pool.rem_of[ra.root.to_u64()] is .Some((rb, k)) && rb == la && la.scale == 1 && k >= 2 {
+                match (dt, sub_ls) {
+                    (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: lb, lo: xl, hi: xh })) if bits == lb => {
+                        let q = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: xl / k.to_u64(), hi: xh / k.to_u64() }))
+                        FlowFacts.add_scaled_edge(mut env.facts, q, k, la.root, la.offset)
+                        vb_set_reg(mut env, dst, Aff { root: q, offset: 0, scale: k }); return
+                    }
+                    _ => ()
+                }
+            }
+            let kl_o = match sub_ls { .Some(value) => span_point(value), .None => Option<i64>.None }
+            let kr_o = match sub_rs { .Some(value) => span_point(value), .None => Option<i64>.None }
+            match (kl_o, kr_o) {
+                (.Some(kl), .Some(kr)) => vb_bind_span(types, f, mut pool, mut env, dst, vb_point(types, f, dst, sub_i64(kl, kr)))
+                (_, .Some(k)) => match sub_i64(la.offset, k) {
+                    .Some(off) => vb_set_reg(mut env, dst, Aff { root: la.root, offset: off, scale: la.scale })
+                    .None => vb_fresh_reg(types, f, mut pool, mut env, dst)
+                }
+                (.Some(kl), .None) => {
+                    let refl: Option<Span> = match (dt, sub_rs) {
+                        (.Some(Span.Unsigned { bits: bw, .. }), .Some(Span.Unsigned { bits: br, lo, hi })) if bw == br => reflect_span(kl, Span.Unsigned { bits: br, lo, hi })
+                        (.Some(Span.Signed { bits: bw, .. }), .Some(Span.Signed { bits: br, lo, hi })) if bw == br => reflect_span(kl, Span.Signed { bits: br, lo, hi })
+                        _ => .None
+                    }
+                    vb_bind_span(types, f, mut pool, mut env, dst, refl)
+                    if refl is Option.Some(Span.Unsigned) && la.scale == 1 && ra.scale >= 1 {
+                        match (dt, sub_ls, sub_rs) {
+                            (.Some(Span.Unsigned { bits: bw, .. }), .Some(Span.Unsigned { bits: bl, .. }), .Some(Span.Unsigned { bits: br, .. })) if bl == bw && br == bw => {
+                                if vb_reg(env, dst) is .Some(d) { let _ = facts_try_add_sub_rel(mut env.facts, SubRel { dst: d.root, lhs: la, rhs: ra }) }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                _ => match (dt, sub_ls, sub_rs) {
+                    (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        if uspan_arith(UnsignedArithOp.Sub, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, unsigned_max(bits), UnsignedArithPolicy.Saturating) is .Some(out) {
+                            let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                            let ob = sub_i64_u64_floor(la.offset, rl)
+                            if la.scale == 1 {
+                                FlowFacts.add_edge(mut env.facts, v, la.root, ob, 0, BoundKind.Inclusive)
+                                if ra.scale >= 1 { let _ = facts_try_add_sub_rel(mut env.facts, SubRel { dst: v, lhs: la, rhs: ra }) }
+                            } else if la.scale >= 2 {
+                                FlowFacts.add_scaled_rel(mut env.facts, v, 1, la.root, la.scale, ob)
+                            }
+                            vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                        } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+                    }
+                    (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        let lo = match sub_i64(ll, rh) { .Some(d) if d >= signed_min(bits) => d, _ => signed_min(bits) }
+                        let hi = match sub_i64(lh, rl) { .Some(d) if d <= signed_max(bits) => d, _ => signed_max(bits) }
+                        vb_bind_span(types, f, mut pool, mut env, dst, if lo <= hi { Option.Some(Span.Signed { bits, lo, hi }) } else { Option<Span>.None })
+                    }
+                    _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+                }
+            }
+        }
+        compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulNoWrap => {
+            let kl_o = match ls { .Some(value) => span_point(value), .None => Option<i64>.None }
+            let kr_o = match rs { .Some(value) => span_point(value), .None => Option<i64>.None }
+            match (kl_o, kr_o) {
+                (.Some(kl), .Some(kr)) => vb_bind_span(types, f, mut pool, mut env, dst, vb_point(types, f, dst, mul_i64(kl, kr)))
+                (.None, .Some(k)) => vb_transfer_mul_scale(types, f, mut pool, mut env, dst, la, ra, k)
+                (.Some(k), .None) => vb_transfer_mul_scale(types, f, mut pool, mut env, dst, ra, la, k)
+                _ => match (dt, ls, rs) {
+                    (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        if uspan_arith(UnsignedArithOp.Mul, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, unsigned_max(bits), UnsignedArithPolicy.Saturating) is .Some(out) {
+                            let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                            if la.scale == 1 && rl >= 1 { FlowFacts.add_edge(mut env.facts, la.root, v, 0, la.offset, BoundKind.Inclusive) }
+                            if ra.scale == 1 && ll >= 1 { FlowFacts.add_edge(mut env.facts, ra.root, v, 0, ra.offset, BoundKind.Inclusive) }
+                            if la.scale >= 1 && ra.scale >= 1 {
+                                if env.mul_of.len() > 0 || env.div_mul_ub.len() > 0 {
+                                    vb_stamp(mut pool, mut env)
+                                    vb_grid_mul_add_edges(mut pool.sc, mut env, v, bits, la, ra)
+                                }
+                                if env.mul_of.len() < MAX_MUL_RELS { env.mul_of.push((v, bits, la, ra)) }
+                            }
+                            vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                        } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+                    }
+                    (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                        match signed_mul_span(bits, ll, lh, rl, rh) {
+                            .Some((lo, hi)) => vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Signed { bits, lo, hi }))
+                            .None => vb_fresh_reg(types, f, mut pool, mut env, dst)
+                        }
+                    }
+                    _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+                }
+            }
+        }
+        compiler.BirBinOp.BitAnd => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                if ll == lh && rl == rh { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll & rl, hi: ll & rl })) }
+                else if rl == rh && vb_transfer_bitand_mask_down(mut pool, mut env, dst, bits, la, ll, lh, rl) { () }
+                else if ll == lh && vb_transfer_bitand_mask_down(mut pool, mut env, dst, bits, ra, rl, rh, ll) { () }
+                else {
+                    let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: 0, hi: if lh < rh { lh } else { rh } }))
+                    if la.scale == 1 {
+                        FlowFacts.add_edge(mut env.facts, v, la.root, la.offset, 0, BoundKind.Inclusive)
+                        if rl == rh && rl >= 1 && rl < std.i64.MAX.to_u64() && ((rl + 1u64) & rl) == 0u64 {
+                            vb_pool_set(mut pool.rem_of, v.to_u64(), move (la, (rl + 1u64).to_i64()))
+                        }
+                    }
+                    if ra.scale == 1 {
+                        FlowFacts.add_edge(mut env.facts, v, ra.root, ra.offset, 0, BoundKind.Inclusive)
+                        if ll == lh && ll >= 1 && ll < std.i64.MAX.to_u64() && ((ll + 1u64) & ll) == 0u64 {
+                            vb_pool_set(mut pool.rem_of, v.to_u64(), move (ra, (ll + 1u64).to_i64()))
+                        }
+                    }
+                    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                }
+            }
+            (.Some(.Signed { bits, .. }), .Some(.Signed { bits: ba, lo: ll, hi: lh }), .Some(.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && (ll >= 0 || rl >= 0) => {
+                let hi = if ll >= 0 && rl >= 0 { if lh < rh { lh } else { rh } } else if ll >= 0 { lh } else { rh }
+                let v = vb_mint(mut pool, mut env, .Some(.Signed { bits, lo: 0, hi }))
+                if ll >= 0 && la.scale == 1 { FlowFacts.add_edge(mut env.facts, v, la.root, la.offset, 0, .Inclusive) }
+                if rl >= 0 && ra.scale == 1 { FlowFacts.add_edge(mut env.facts, v, ra.root, ra.offset, 0, .Inclusive) }
+                vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+            }
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.BitOr => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                if ll == lh && rl == rh { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll | rl, hi: ll | rl })) }
+                else if rl == 0 && rh == 0 { vb_set_reg(mut env, dst, la) }
+                else if ll == 0 && lh == 0 { vb_set_reg(mut env, dst, ra) }
+                else if rl == rh && vb_transfer_bitor_disjoint(mut env, dst, bits, la, rl) { () }
+                else if ll == lh && vb_transfer_bitor_disjoint(mut env, dst, bits, ra, ll) { () }
+                else {
+                    let lo = if ll > rl { ll } else { rl }
+                    let hi = vb_u_bit_ceil_mask(if lh > rh { lh } else { rh })
+                    let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo, hi }))
+                    if la.scale == 1 { FlowFacts.add_edge(mut env.facts, la.root, v, 0, la.offset, BoundKind.Inclusive) }
+                    if ra.scale == 1 { FlowFacts.add_edge(mut env.facts, ra.root, v, 0, ra.offset, BoundKind.Inclusive) }
+                    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                }
+            }
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.BitXor => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                if ll == lh && rl == rh { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll ^ rl, hi: ll ^ rl })) }
+                else if rl == 0 && rh == 0 { vb_set_reg(mut env, dst, la) }
+                else if ll == 0 && lh == 0 { vb_set_reg(mut env, dst, ra) }
+                else if la.root == ra.root && la.offset == ra.offset && la.scale == ra.scale { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: 0, hi: 0 })) }
+                else { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: 0, hi: vb_u_bit_ceil_mask(if lh > rh { lh } else { rh }) })) }
+            }
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.IntRemNonZero => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && rh >= 1 => {
+                if ll == lh && rl == rh { vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll % rl, hi: ll % rl })) }
+                else if uspan_div_rem(UnsignedDivOp.Rem, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, UnsignedArithPolicy.Saturating) is .Some(out) {
+                    let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                    if la.scale == 1 { FlowFacts.add_edge(mut env.facts, v, la.root, la.offset, 0, BoundKind.Inclusive) }
+                    if ra.scale == 1 { FlowFacts.add_edge(mut env.facts, v, ra.root, ra.offset, 0, BoundKind.Strict) }
+                    if la.scale == 1 && rl == rh && rl >= 2 && rl <= std.i64.MAX.to_u64() { vb_pool_set(mut pool.rem_of, v.to_u64(), move (la, rl.to_i64())) }
+                    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+            }
+            (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && ll >= 0 && rl >= 1 =>
+                vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Signed { bits, lo: 0, hi: if lh < rh - 1 { lh } else { rh - 1 } }))
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntDivNonZero => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
+                if rl == rh && rl >= 2 && rl <= std.i64.MAX.to_u64() && vb_div_scaled_aff(env.facts, bits, la, rl.to_i64()) is .Some(res) {
+                    vb_set_reg(mut env, dst, res)
+                } else if uspan_div_rem(UnsignedDivOp.Div, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, UnsignedArithPolicy.Saturating) is .Some(out) {
+                    let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                    if la.scale == 1 {
+                        let strict_div = rl >= 2u64 && ll >= 1u64
+                        FlowFacts.add_edge(mut env.facts, v, la.root, la.offset, 0, if strict_div { BoundKind.Strict } else { BoundKind.Inclusive })
+                        if rl >= 2u64 && !strict_div && la.offset <= 0i64 && la.offset > std.i64.MIN && env.nz_bounds.len() < MAX_NZ_BOUNDS {
+                            env.nz_bounds.push(DiffEdge { a: v, b: la.root, c: la.offset - 1i64 })
+                        }
+                        if rl >= 2 && rl <= std.i64.MAX.to_u64() { FlowFacts.add_scaled_edge(mut env.facts, v, rl.to_i64(), la.root, la.offset) }
+                        if rh >= 2 && rh <= std.i64.MAX.to_u64() {
+                            if sub_i64((rh - 1u64).to_i64(), la.offset) is .Some(ub) {
+                                FlowFacts.add_scaled_rel(mut env.facts, la.root, 1, v, rh.to_i64(), ub)
+                            }
+                        }
+                        if rl != rh && ra.scale >= 1 && env.div_mul_ub.len() < MAX_MUL_RELS {
+                            env.div_mul_ub.push((la, bits, Aff { root: v, offset: 0 }, ra))
+                        }
+                    }
+                    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+            }
+            (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && ll >= 0 && rl >= 1 =>
+                vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Signed { bits, lo: ll / rh, hi: lh / rl }))
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.ShrChecked | compiler.BirBinOp.ShrInRange => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && rl < bits.to_u64() => {
+                let er = if rh >= bits.to_u64() { bits.to_u64() - 1 } else { rh }
+                if rl == er && rl == 0 { vb_set_reg(mut env, dst, la); return }
+                if rl == er && rl <= 62 && vb_div_scaled_aff(env.facts, bits, la, (1u64 << rl).to_i64()) is .Some(res) {
+                    vb_set_reg(mut env, dst, res); return
+                }
+                let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: ll >> er, hi: lh >> rl }))
+                if la.scale == 1 {
+                    let strict_shr = rl >= 1u64 && ll >= 1u64
+                    FlowFacts.add_edge(mut env.facts, v, la.root, la.offset, 0, if strict_shr { BoundKind.Strict } else { BoundKind.Inclusive })
+                    if rl >= 1u64 && !strict_shr && la.offset <= 0i64 && la.offset > std.i64.MIN && env.nz_bounds.len() < MAX_NZ_BOUNDS {
+                        env.nz_bounds.push(DiffEdge { a: v, b: la.root, c: la.offset - 1i64 })
+                    }
+                    if rl >= 1 && rl <= 62 { FlowFacts.add_scaled_edge(mut env.facts, v, (1u64 << rl).to_i64(), la.root, la.offset) }
+                    if la.offset != 0 && er >= 1 && er <= 62 {
+                        let su = 1u64 << er
+                        if sub_i64((su - 1u64).to_i64(), la.offset) is .Some(ub) {
+                            FlowFacts.add_scaled_rel(mut env.facts, la.root, 1, v, su.to_i64(), ub)
+                        }
+                    }
+                }
+                vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+            }
+            (.Some(Span.Signed { bits, .. }), .Some(Span.Signed { bits: ba, lo: ll, hi: lh }), .Some(Span.Signed { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && rl >= 0 && rl < bits.to_i64() => {
+                let rlu = rl.to_u64()
+                let er = if rh >= bits.to_i64() { bits.to_u64() - 1 } else { rh.to_u64() }
+                let lo = if ll < 0 { ll >> rlu.to_i64() } else { (ll.to_u64() >> er).to_i64() }
+                let hi = if lh < 0 { lh >> er.to_i64() } else { (lh.to_u64() >> rlu).to_i64() }
+                vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Signed { bits, lo, hi }))
+            }
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShlInRange => match (dt, ls, rs) {
+            (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits && rl < bits.to_u64() => {
+                let er = if rh >= bits.to_u64() { bits.to_u64() - 1 } else { rh }
+                if rl == er && rl == 0 { vb_set_reg(mut env, dst, la) }
+                else if rl == er && rl <= 62 && lh <= (unsigned_max(bits) >> rl) {
+                    let mult = (1u64 << rl).to_i64()
+                    match (mul_i64(la.scale, mult), mul_i64(la.offset, mult)) {
+                        (.Some(ns), .Some(no)) => vb_set_reg(mut env, dst, Aff { root: la.root, offset: no, scale: ns })
+                        _ => vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll << rl, hi: lh << rl }))
+                    }
+                } else if er <= 63 && lh <= (unsigned_max(bits) >> er) {
+                    vb_bind_span(types, f, mut pool, mut env, dst, Option.Some(Span.Unsigned { bits, lo: ll << rl, hi: lh << er }))
+                } else { vb_fresh_reg(types, f, mut pool, mut env, dst) }
+            }
+            _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+        }
+        _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
+    }
+}
+
+priv fn vb_transfer_cast(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, src_ty: u32, dst_ty: u32, kind: compiler.BirCastKind, src: u32) {
+    let .Some(sa) = vb_reg(env, src) else { vb_fresh_reg(types, f, mut pool, mut env, dst); return }
+    if kind is compiler.BirCastKind.Bitcast && src_ty == dst_ty { vb_set_reg(mut env, dst, sa); return }
+    let .Some(sp) = FlowFacts.aff_span(env.facts, sa) else { vb_fresh_reg(types, f, mut pool, mut env, dst); return }
+    let dst_sp = vb_ty_span(types, dst_ty)
+    let narrowed: Option<Span> = match (kind, sp, dst_sp) {
+        (compiler.BirCastKind.IntExtendUnsigned, Span.Unsigned { bits: sb, lo, hi }, .Some(Span.Unsigned { bits: db, .. })) if db >= sb => .Some(Span.Unsigned { bits: db, lo, hi })
+        (compiler.BirCastKind.IntExtendUnsigned, Span.Unsigned { bits: sb, lo, hi }, .Some(Span.Signed { bits: db, .. })) if db > sb => .Some(Span.Signed { bits: db, lo: lo.to_i64(), hi: hi.to_i64() })
+        (compiler.BirCastKind.IntExtendSigned, Span.Signed { bits: sb, lo, hi }, .Some(Span.Signed { bits: db, .. })) if db >= sb => .Some(Span.Signed { bits: db, lo, hi })
+        (compiler.BirCastKind.IntExtendSigned, Span.Signed { bits: sb, lo, hi }, .Some(Span.Unsigned { bits: db, .. })) if db > sb && lo >= 0 => .Some(Span.Unsigned { bits: db, lo: lo.to_u64(), hi: hi.to_u64() })
+        (compiler.BirCastKind.IntTrunc, Span.Unsigned { lo, hi, .. }, .Some(Span.Unsigned { bits: db, .. })) if hi <= unsigned_max(db) => .Some(Span.Unsigned { bits: db, lo, hi })
+        (compiler.BirCastKind.IntTrunc, Span.Unsigned { lo, hi, .. }, .Some(Span.Signed { bits: db, .. })) => if hi <= signed_max(db).to_u64() { .Some(Span.Signed { bits: db, lo: lo.to_i64(), hi: hi.to_i64() }) } else { .None }
+        (compiler.BirCastKind.IntTrunc, Span.Signed { lo, hi, .. }, .Some(Span.Signed { bits: db, .. })) if lo >= signed_min(db) && hi <= signed_max(db) => .Some(Span.Signed { bits: db, lo, hi })
+        (compiler.BirCastKind.IntTrunc, Span.Signed { lo, hi, .. }, .Some(Span.Unsigned { bits: db, .. })) if lo >= 0 => if hi.to_u64() <= unsigned_max(db) { .Some(Span.Unsigned { bits: db, lo: lo.to_u64(), hi: hi.to_u64() }) } else { .None }
+        (compiler.BirCastKind.Bitcast, Span.Unsigned { bits: sb, lo, hi }, .Some(Span.Signed { bits: db, .. })) if sb == db => {
+            if hi <= signed_max(db).to_u64() { .Some(Span.Signed { bits: db, lo: lo.to_i64(), hi: hi.to_i64() }) } else { .None }
+        }
+        (compiler.BirCastKind.Bitcast, Span.Signed { bits: sb, lo, hi }, .Some(Span.Unsigned { bits: db, .. })) if sb == db && lo >= 0 => .Some(Span.Unsigned { bits: db, lo: lo.to_u64(), hi: hi.to_u64() })
+        _ => .None
+    }
+    let same_sign = (sp is Span.Unsigned && dst_sp is .Some(Span.Unsigned)) || (sp is Span.Signed && dst_sp is .Some(Span.Signed))
+    let same = narrowed is Option.Some && same_sign && !(kind is compiler.BirCastKind.Bitcast) && sa.scale == 1
+    let cast_tag: u8 = if !same && (sp is Span.Unsigned | Span.Signed) && (dst_sp is .Some(Span.Unsigned | Span.Signed)) {
+        match kind {
+            compiler.BirCastKind.IntExtendUnsigned => 1u8
+            compiler.BirCastKind.IntExtendSigned => 2u8
+            compiler.BirCastKind.IntTrunc => 3u8
+            compiler.BirCastKind.Bitcast => 4u8
+            _ => 0u8
+        }
+    } else { 0u8 }
+    if cast_tag != 0u8 {
+        if vb_cast_gvn_find(env, cast_tag, src_ty, dst_ty, sa) is .Some(prev) {
+            vb_set_reg(mut env, dst, Aff { root: prev, offset: 0 })
+            if narrowed is .Some(ns) && prev.to_u64() < env.facts.spans.len() {
+                if env.facts.spans[prev.to_u64()] is .Some(cur_sp) {
+                    if tighten_spans(cur_sp, 0, ns, 0, BoundKind.Inclusive) is TightenResult.Narrowed { a: Option.Some(na), .. } {
+                        FlowFacts.set_span(mut env.facts, prev.to_u64(), Option.Some(na))
+                    }
+                    if env.facts.spans[prev.to_u64()] is .Some(cur2) {
+                        if tighten_spans(ns, 0, cur2, 0, BoundKind.Inclusive) is TightenResult.Narrowed { b: Option.Some(nb), .. } {
+                            FlowFacts.set_span(mut env.facts, prev.to_u64(), Option.Some(nb))
+                        }
+                    }
+                }
+            }
+            return
+        }
+    }
+    vb_bind_span(types, f, mut pool, mut env, dst, narrowed)
+    if vb_reg(env, dst) is .Some(d) {
+        if same {
+            FlowFacts.add_edge(mut env.facts, sa.root, d.root, d.offset, sa.offset, BoundKind.Inclusive)
+            FlowFacts.add_edge(mut env.facts, d.root, sa.root, sa.offset, d.offset, BoundKind.Inclusive)
+        } else if cast_tag != 0u8 && env.cast_gvn.len() < MAX_GVN_RELS {
+            env.cast_gvn.push((d.root, cast_tag, src_ty, dst_ty, sa))
+        }
+    }
+}
+
+/// `end - start` when `end` is the minted result of a non-wrapping unsigned `start + n`: the slice
+/// a caller builds with it has length exactly `n`, so `d[base .. base + n].len == n` (including
+/// scaled terms such as `d[base .. base + ng * 16]`). Matches `start` via `vb_aff_eq` (including
+/// `scale`) so `(x + n) - 8x` never matches, and checks the shifted span stays valid `u64`.
+priv fn vb_slice_sub_exact(pool: BirPool, f: FlowFacts, ea: Aff, sa: Aff) -> Option<Aff> {
+    if ea.scale != 1 || sa.scale < 1 { return .None }
+    let ei = ea.root.to_u64()
+    if ei >= pool.add_of.len() { return .None }
+    let .Some((l, r)) = pool.add_of[ei] else { return .None }
+    let other: Aff = if vb_aff_eq(l, sa) { r }
+        else if vb_aff_eq(r, sa) { l } else { return .None }
+    if other.scale < 1 { return .None }
+    let .Some(off) = add_i64(other.offset, ea.offset) else { return .None }
+    let res = Aff { root: other.root, offset: off, scale: other.scale }
+    if FlowFacts.aff_span(f, res) is .Some(Span.Unsigned { bits: 64, .. }) { .Some(res) } else { .None }
+}
+
+priv fn vb_transfer_slice_sub(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, start: u32, end: u32, parent_len: Option<Aff>) {
+    let sa_o = vb_reg(env, start); let ea_o = vb_reg(env, end)
+    let len_aff: Option<Aff> = match (sa_o, ea_o) { (.Some(sa), .Some(ea)) if vb_aff_unsigned(env.facts, sa) && vb_aff_unsigned(env.facts, ea) => {
+        let _ = FlowFacts.apply_guard_with(mut env.facts, CmpGuard { op: CmpOp.Le, lhs: sa, rhs: ea }, true, mut pool.sc)
+        if parent_len is .Some(pl) { let _ = FlowFacts.apply_guard_with(mut env.facts, CmpGuard { op: CmpOp.Le, lhs: ea, rhs: pl }, true, mut pool.sc) }
+        let exact: Option<Aff> = vb_slice_sub_exact(pool, env.facts, ea, sa)
+        if exact is Option.Some { exact }
+        else if FlowFacts.const_i64(env.facts, sa) is .Some(0) { .Some(ea) }
+        else if sa.root == ea.root && sa.scale == ea.scale {
+            match sub_i64(ea.offset, sa.offset) { .Some(d) if d >= 0 => .Some(Aff { root: vb_const_u64(mut pool, mut env, d.to_u64()), offset: 0 }), _ => .None }
+        } else {
+            let direct: Option<Aff> = if FlowFacts.const_i64(env.facts, sa) is .Some(k) && k > 0 && sub_i64(ea.offset, k) is .Some(off) {
+                let c = Aff { root: ea.root, offset: off, scale: ea.scale }
+                if FlowFacts.aff_span(env.facts, c) is Option.Some { .Some(c) } else { .None }
+            } else { .None }
+            match direct {
+                Option.Some => direct
+                .None => match (FlowFacts.aff_span(env.facts, ea), FlowFacts.aff_span(env.facts, sa)) {
+                    (.Some(Span.Unsigned { bits: 64, lo: el, hi: eh }), .Some(Span.Unsigned { bits: 64, lo: sl, hi: sh })) => {
+                        let lo = sat_sub_u(el, sh); let hi = sat_sub_u(eh, sl)
+                        if lo <= hi {
+                            let lv = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits: 64, lo, hi }))
+                            if ea.scale == 1 {
+                                let ob = sub_i64_u64_floor(ea.offset, sl)
+                                FlowFacts.add_edge(mut env.facts, lv, ea.root, ob, 0, BoundKind.Inclusive)
+                                if sa.scale == 1 { let _ = facts_try_add_sub_rel(mut env.facts, SubRel { dst: lv, lhs: ea, rhs: sa }) }
+                            }
+                            .Some(Aff { root: lv, offset: 0 })
+                        } else { .None }
+                    }
+                    _ => .None
+                }
+            }
+        }
+    }, _ => .None }
+    vb_set_opt_len_for(types, f, mut pool, mut env, dst, len_aff)
+}
+
+priv fn vb_is_elem_write(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    if place.projections.len() == 0 || !(place.projections[0] is compiler.BirProj.Index) || place.root.to_u64() >= f.slots.len() { return false }
+    let c = vb_unwrap_borrow(types, f.slots[place.root.to_u64()].ty).to_u64()
+    c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Array)
+}
+
+priv fn vb_u_bit_ceil_mask(x: u64) -> u64 {
+    if x == 0u64 { 0u64 } else { std.u64.MAX >> x.leading_zeros() }
+}
+priv fn vb_len_at_least(f: FlowFacts, len_opt: Option<Aff>, min_len: u64) -> bool {
+    match len_opt {
+        .Some(la) => FlowFacts.aff_span(f, la) is .Some(Span.Unsigned { lo, .. }) && lo >= min_len
+        .None => false
+    }
+}
+priv fn vb_reg_is_scalar(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, reg: u32, want: compiler.BirScalar) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let tu = f.reg_types[ru].to_u64()
+    tu < types.len() && compiler.node_has_scalar(types[tu], want)
+}
+priv fn vb_proves_u_const(mut pool: BirPool, mut env: BirEnv, lhs: Aff, bound: u64, kind: BoundKind) -> bool {
+    let fast = match kind {
+        BoundKind.Strict => FlowFacts.proves_lt_const(env.facts, lhs, bound)
+        BoundKind.Inclusive => bound < std.u64.MAX && FlowFacts.proves_lt_const(env.facts, lhs, bound + 1u64)
+    }
+    if fast { return true }
+    if bound > SMALL_CONST_MAX && bound != compiler.CAP_LIMIT && bound != compiler.CAP_LIMIT - 1u64 { return false }
+    let c = vb_const_u64(mut pool, mut env, bound)
+    vb_proves_u_le(mut pool.sc, env.facts, lhs, Aff { root: c, offset: 0 }, kind)
+}
+
+/// Link a newly minted unsigned loop accumulator `s = scale * v` (incremented by at most `m` per
+/// iteration) to a non-wrapping monotonic-step counter `c = cur_c` that increments by at least
+/// `cstep` on every backedge (`latch_ok && counts`), given their pre-loop entry spans and values.
+priv fn vb_accum_link_counter(mut sc: DiffScratch, init_facts: FlowFacts, mut f: FlowFacts, v: u32, scale: i64, bits: u8, s_lo: u64, s_hi: u64, s_init: Option<Aff>, m: u64, cstep: i64, c_bits: u8, c_lo: u64, c_hi: u64, c_init: Option<Aff>, cur_c_opt: Option<Aff>) -> bool {
+    if bits != c_bits || cstep < 1 || scale < 1 || m > cstep.to_u64() { return false }
+    let Option.Some { value: cur_c } = cur_c_opt else { return false }
+    let linked = false
+    if scale == 1 && cur_c.scale == 1 {
+        let d0_o: Option<i64> = if s_hi <= c_lo {
+            let gap = c_lo - s_hi
+            if gap <= std.i64.MAX.to_u64() { Option.Some { value: -gap.to_i64() } } else { Option.Some { value: -std.i64.MAX } }
+        } else if s_lo == s_hi && c_lo == c_hi && s_hi - c_lo <= std.i64.MAX.to_u64() {
+            Option.Some { value: (s_hi - c_lo).to_i64() }
+        } else {
+            Option.None
+        }
+        if s_init is Option.Some { value: ia } && c_init is Option.Some { value: ica } && ia.scale == 1 && ica.scale == 1 {
+            if facts_diff_bound(init_facts, ia.root, ica.root, mut sc) is Option.Some { value: d } {
+                if add_i64(d, ia.offset) is Option.Some { value: t0 } {
+                    if sub_i64(t0, ica.offset) is Option.Some { value: sym } {
+                        d0_o = match d0_o {
+                            Option.Some { value: cur } if cur <= sym => d0_o
+                            _ => Option.Some { value: sym }
+                        }
+                    }
+                }
+            }
+        }
+        if d0_o is Option.Some { value: d0 } && add_i64(d0, cur_c.offset) is Option.Some { value: cc } {
+            FlowFacts.add_edge(mut f, v, cur_c.root, cc, 0, BoundKind.Inclusive)
+            linked = true
+        }
+        if s_hi == 0 && c_hi == 0 && m <= 1 && cstep >= 2 && cur_c.offset == 0 {
+            FlowFacts.add_scaled_edge(mut f, v, cstep, cur_c.root, 0)
+            linked = true
+        }
+    } else if scale == 1 && cur_c.scale == cstep && cur_c.scale >= 2 && cur_c.offset == 0 && s_hi == 0 && c_hi == 0 {
+        if m <= 1 {
+            FlowFacts.add_edge(mut f, v, cur_c.root, 0, 0, BoundKind.Inclusive)
+            linked = true
+        } else if m <= std.i64.MAX.to_u64() {
+            FlowFacts.add_scaled_rel(mut f, v, 1, cur_c.root, m.to_i64(), 0)
+            linked = true
+        }
+    } else if scale >= 2 && cur_c.scale == 1 && cur_c.offset == 0 && s_hi == 0 && c_hi == 0 {
+        FlowFacts.add_scaled_edge(mut f, v, scale, cur_c.root, 0)
+        linked = true
+    } else if scale >= 2 && cur_c.scale == cstep && cur_c.offset == 0 && s_hi == 0 && c_hi == 0 {
+        // `facts_add_scaled_rel_hit` rejects `sa == sb`; divide `scale * v <= scale * root` by `scale`.
+        if scale == cstep {
+            FlowFacts.add_edge(mut f, v, cur_c.root, 0, 0, .Inclusive)
+        } else {
+            FlowFacts.add_scaled_rel(mut f, v, scale, cur_c.root, cstep, 0)
+        }
+        linked = true
+    }
+    linked
+}

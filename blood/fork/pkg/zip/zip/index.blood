@@ -1,0 +1,385 @@
+/// SWAR byte helpers, entry-name hashing, and open-addressed `NameIndex`.
+namespace zip
+
+@inline(always)
+@overflow(wrap)
+priv fn has_zero_u64(w: u64) -> u64 {
+    (w - 0x0101_0101_0101_0101u64) & (w ^ 0xffff_ffff_ffff_ffffu64) & 0x8080_8080_8080_8080u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn has_nul_fast(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n >= 8u64 && n <= 48u64 {
+        let m: u64 = has_zero_u64(std.bytes.load_u64_le(b, 0u64)) | has_zero_u64(std.bytes.load_u64_le(b, n - 8u64))
+        if n > 16u64 {
+            m |= has_zero_u64(std.bytes.load_u64_le(b, 8u64)) | has_zero_u64(std.bytes.load_u64_le(b, n - 16u64))
+            if n > 32u64 {
+                m |= has_zero_u64(std.bytes.load_u64_le(b, 16u64)) | has_zero_u64(std.bytes.load_u64_le(b, n - 24u64))
+            }
+        }
+        return m != 0u64
+    }
+    std.bytes.find_byte(b, 0u64, n, 0u8) < n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eq_bytes_fast(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    if n >= 8u64 && n <= 48u64 {
+        let d: u64 = (std.bytes.load_u64_le(a, 0u64) ^ std.bytes.load_u64_le(b, 0u64))
+            | (std.bytes.load_u64_le(a, n - 8u64) ^ std.bytes.load_u64_le(b, n - 8u64))
+        if n > 16u64 {
+            d |= (std.bytes.load_u64_le(a, 8u64) ^ std.bytes.load_u64_le(b, 8u64))
+                | (std.bytes.load_u64_le(a, n - 16u64) ^ std.bytes.load_u64_le(b, n - 16u64))
+            if n > 32u64 {
+                d |= (std.bytes.load_u64_le(a, 16u64) ^ std.bytes.load_u64_le(b, 16u64))
+                    | (std.bytes.load_u64_le(a, n - 24u64) ^ std.bytes.load_u64_le(b, n - 24u64))
+            }
+        }
+        return d == 0u64
+    }
+    std.bytes.eq(a, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_name(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    if n >= 8u64 && n <= 48u64 {
+        if n <= 16u64 {
+            return std.hash.wymix(std.bytes.load_u64_le(b, 0u64) ^ IDX_WYP0, std.bytes.load_u64_le(b, n - 8u64) ^ n ^ IDX_WYP1)
+        }
+        let s0: u64 = std.hash.wymix(std.bytes.load_u64_le(b, 0u64) ^ IDX_WYP0, std.bytes.load_u64_le(b, 8u64) ^ IDX_WYP1)
+        let s1: u64 = std.hash.wymix(std.bytes.load_u64_le(b, n - 16u64) ^ IDX_WYP1, std.bytes.load_u64_le(b, n - 8u64) ^ IDX_WYP2)
+        if n <= 32u64 { return std.hash.wymix(s0 ^ s1, n ^ IDX_WYP0) }
+        let s2: u64 = std.hash.wymix(std.bytes.load_u64_le(b, 16u64) ^ IDX_WYP2, std.bytes.load_u64_le(b, n - 24u64) ^ IDX_WYP0)
+        return std.hash.wymix(s0 ^ s1 ^ s2, n ^ IDX_WYP1)
+    }
+    if n > 48u64 { return std.hash.wyhash(b, IDX_WYP0) }
+    if n >= 4u64 {
+        return std.hash.wymix(std.bytes.load_u32_le(b, 0u64).to_u64() ^ IDX_WYP0, std.bytes.load_u32_le(b, n - 4u64).to_u64() ^ n ^ IDX_WYP1)
+    }
+    if n > 0u64 {
+        let v: u64 = (b[0u64].to_u64() << 16u64) | (b[n >> 1u64].to_u64() << 8u64) | b[n - 1u64].to_u64()
+        return std.hash.wymix(v ^ IDX_WYP0, n ^ IDX_WYP1)
+    }
+    0u64
+}
+
+/// Intrusive 16-way SIMD SwissTable indexing `Archive.items` without cloning entry names.
+/// `ctrl.len()` is `0` or a power of two `>= 16`; bytes `0x00..=0x7f` hold 7-bit tags,
+/// `IDX_EMPTY` marks never-used slots, and `IDX_TOMB` marks removed slots.
+priv struct NameIndex {
+    priv ctrl: buf<u8>,
+    priv idx: buf<u32>,
+    priv live: u64,
+    priv growth_left: u64,
+}
+
+@inline
+priv fn name_index_new() -> NameIndex {
+    NameIndex { ctrl: std.buf.new<u8>(), idx: std.buf.new<u32>(), live: 0u64, growth_left: 0u64 }
+}
+
+priv fn name_index_with_capacity(n: u64) -> NameIndex {
+    if n == 0u64 { return name_index_new() }
+    let cap: u64 = 16u64
+    while (cap >> 2u64) * 3u64 < n {
+        cap = cap << 1u64
+    }
+    NameIndex {
+        ctrl: std.buf.filled<u8>(cap, IDX_EMPTY),
+        idx: std.buf.filled<u32>(cap, 0u32),
+        live: 0u64,
+        growth_left: (cap >> 2u64) * 3u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn name_index_find_slot(ix: NameIndex, items: [Entry], key: [u8], h: u64) -> Option<(u64, u64)> {
+    let cap: u64 = ix.ctrl.len()
+    if ix.live == 0u64 || cap < 16u64 { return .None }
+    let g_mask: u64 = (cap >> 4u64) - 1u64
+    let cs: [u8] = ix.ctrl.slice_u8(0u64, cap)
+    let h2: u8 = (h >> 57u64).to_u8()
+    loop (g: u64 = h & g_mask, step: u64 = 0u64) {
+        let base: u64 = g << 4u64
+        let v: simd<u8, 16> = std.simd.u8x16.load(cs, base)
+        let ms: u32 = (v == h2).bitmask()
+        while ms != 0u32 {
+            let slot: u64 = base + ms.trailing_zeros().to_u64()
+            let e: u64 = ix.idx.get(slot).to_u64()
+            if eq_bytes_fast(items[e].path, key) { return .Some((slot, e)) }
+            ms = ms & (ms - 1u32)
+        }
+        if (v == IDX_EMPTY).bitmask() != 0u32 { return .None }
+        let ns: u64 = step + 1u64
+        continue((g + ns) & g_mask, ns)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn name_index_insert_unique_slow(mut ix: NameIndex, items: [Entry], key: [u8], h: u64, entry_idx: u64) -> bool {
+    let cap: u64 = ix.ctrl.len()
+    let g_mask: u64 = (cap >> 4u64) - 1u64
+    let h2: u8 = (h >> 57u64).to_u8()
+    loop (g: u64 = h & g_mask, step: u64 = 0u64) {
+        let base: u64 = g << 4u64
+        let v: simd<u8, 16> = std.simd.u8x16.load(ix.ctrl.slice_u8(0u64, cap), base)
+        let ms: u32 = (v == h2).bitmask()
+        while ms != 0u32 {
+            let e: u64 = ix.idx.get(base + ms.trailing_zeros().to_u64()).to_u64()
+            if eq_bytes_fast(items[e].path, key) { return false }
+            ms = ms & (ms - 1u32)
+        }
+        let em: u32 = (v == IDX_EMPTY).bitmask()
+        if em != 0u32 {
+            let slot: u64 = base + em.trailing_zeros().to_u64()
+            ix.ctrl.set(slot, h2)
+            ix.idx.set(slot, entry_idx.to_u32())
+            ix.live += 1u64
+            ix.growth_left -= 1u64
+            return true
+        }
+        let ns: u64 = step + 1u64
+        continue((g + ns) & g_mask, ns)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn name_index_insert_unique(mut ix: NameIndex, items: [Entry], key: [u8], h: u64, entry_idx: u64) -> bool {
+    let cap: u64 = ix.ctrl.len()
+    let base: u64 = (h & ((cap >> 4u64) - 1u64)) << 4u64
+    let h2: u8 = (h >> 57u64).to_u8()
+    let v: simd<u8, 16> = std.simd.u8x16.load(ix.ctrl.slice_u8(0u64, cap), base)
+    if (v == h2).bitmask() == 0u32 {
+        let em: u32 = (v == IDX_EMPTY).bitmask()
+        if em != 0u32 {
+            let slot: u64 = base + em.trailing_zeros().to_u64()
+            ix.ctrl.set(slot, h2)
+            ix.idx.set(slot, entry_idx.to_u32())
+            ix.live += 1u64
+            ix.growth_left -= 1u64
+            return true
+        }
+    }
+    name_index_insert_unique_slow(mut ix, items, key, h, entry_idx)
+}
+
+@cold
+@overflow(wrap)
+priv fn name_index_rehash(mut ix: NameIndex, items: [Entry]) {
+    let old_cap: u64 = ix.ctrl.len()
+    let new_cap: u64 = if old_cap < 16u64 {
+        16u64
+    } else if ix.live < (old_cap >> 1u64) {
+        old_cap
+    } else {
+        old_cap << 1u64
+    }
+    let old_ctrl: buf<u8> = std.mem.replace<buf<u8>>(mut ix.ctrl, std.buf.filled<u8>(new_cap, IDX_EMPTY))
+    let old_idx: buf<u32> = std.mem.replace<buf<u32>>(mut ix.idx, std.buf.filled<u32>(new_cap, 0u32))
+    let g_mask: u64 = (new_cap >> 4u64) - 1u64
+    let placed: u64 = 0u64
+    for s in 0u64..old_cap {
+        if (old_ctrl.get(s) & 0x80u8) == 0u8 {
+            let e: u32 = old_idx.get(s)
+            let h: u64 = hash_name(items[e.to_u64()].path)
+            let h2: u8 = (h >> 57u64).to_u8()
+            loop (g: u64 = h & g_mask, step: u64 = 0u64) {
+                let base: u64 = g << 4u64
+                let em: u32 = (std.simd.u8x16.load(ix.ctrl.slice_u8(0u64, new_cap), base) == IDX_EMPTY).bitmask()
+                if em != 0u32 {
+                    let slot: u64 = base + em.trailing_zeros().to_u64()
+                    ix.ctrl.set(slot, h2)
+                    ix.idx.set(slot, e)
+                    break
+                }
+                let ns: u64 = step + 1u64
+                continue((g + ns) & g_mask, ns)
+            }
+            placed += 1u64
+        }
+    }
+    ix.live = placed
+    ix.growth_left = (new_cap >> 2u64) * 3u64 - placed
+}
+
+@inline
+@overflow(wrap)
+priv fn name_index_upsert(mut ix: NameIndex, items: [Entry], key: [u8], next_idx: u64) -> Option<u64> {
+    let h: u64 = hash_name(key)
+    let h2: u8 = (h >> 57u64).to_u8()
+    let cap: u64 = ix.ctrl.len()
+    if cap >= 16u64 {
+        let g_mask: u64 = (cap >> 4u64) - 1u64
+        let tomb: u64 = 0xffff_ffff_ffff_ffffu64
+        loop (g: u64 = h & g_mask, step: u64 = 0u64) {
+            let base: u64 = g << 4u64
+            let v: simd<u8, 16> = std.simd.u8x16.load(ix.ctrl.slice_u8(0u64, cap), base)
+            let ms: u32 = (v == h2).bitmask()
+            while ms != 0u32 {
+                let e: u64 = ix.idx.get(base + ms.trailing_zeros().to_u64()).to_u64()
+                if eq_bytes_fast(items[e].path, key) { return .Some(e) }
+                ms = ms & (ms - 1u32)
+            }
+            if tomb == 0xffff_ffff_ffff_ffffu64 {
+                let tm: u32 = (v == IDX_TOMB).bitmask()
+                if tm != 0u32 { tomb = base + tm.trailing_zeros().to_u64() }
+            }
+            let em: u32 = (v == IDX_EMPTY).bitmask()
+            if em != 0u32 {
+                if tomb != 0xffff_ffff_ffff_ffffu64 {
+                    ix.ctrl.set(tomb, h2)
+                    ix.idx.set(tomb, next_idx.to_u32())
+                    ix.live += 1u64
+                    return .None
+                }
+                if ix.growth_left > 0u64 {
+                    let slot: u64 = base + em.trailing_zeros().to_u64()
+                    ix.ctrl.set(slot, h2)
+                    ix.idx.set(slot, next_idx.to_u32())
+                    ix.live += 1u64
+                    ix.growth_left -= 1u64
+                    return .None
+                }
+                break
+            }
+            let ns: u64 = step + 1u64
+            continue((g + ns) & g_mask, ns)
+        }
+    }
+    name_index_rehash(mut ix, items)
+    let _ = name_index_insert_unique(mut ix, items, key, h, next_idx)
+    .None
+}
+
+/// Maximum shifted suffix length repaired directly via pre-move index lookups.
+priv const REMOVE_SUFFIX_CAP: u64 = 64
+/// Prefer direct suffix lookups only when `suffix_len <= cap >> 5` (at most 1/32 of capacity).
+priv const REMOVE_SUFFIX_SHIFT: u64 = 5
+/// Cap cumulative group probes and tag-matched candidates at `cap >> 3` (1/8 of capacity).
+priv const REMOVE_PROBE_SHIFT: u64 = 3
+
+/// Decrement every live slot whose entry index lies strictly above `cut`.
+priv fn name_index_shift_above(mut ix: NameIndex, cut: u32) {
+    let cap = ix.ctrl.len()
+    for k in 0..cap {
+        if (ix.ctrl.get(k) & 0x80) == 0 {
+            let cur = ix.idx.get(k)
+            if cur > cut { ix.idx.set(k, cur - 1) }
+        }
+    }
+}
+
+/// Whether `suffix_len` shifted entries qualify for pre-move direct slot repair.
+@inline
+priv fn name_index_use_short_suffix(ix: NameIndex, old_len: u64, suffix_len: u64) -> bool {
+    let cap = ix.ctrl.len()
+    suffix_len > 0
+        && suffix_len <= REMOVE_SUFFIX_CAP
+        && suffix_len <= (cap >> REMOVE_SUFFIX_SHIFT)
+        && ix.live == old_len
+}
+
+/// Bounded probe for the live slot holding entry index `target` under hash `h`.
+/// Charges `rem_steps` for every probed group and `h2`-matching candidate, returning `.None`
+/// on miss or budget exhaustion.
+@inline
+@overflow(wrap)
+priv fn name_index_find_slot_bounded(
+    ix: NameIndex,
+    h: u64,
+    target: u64,
+    mut rem_steps: u64,
+) -> Option<u64> {
+    let cap = ix.ctrl.len()
+    if ix.live == 0 || cap < 16 { return .None }
+    let g_mask = (cap >> 4) - 1
+    let cs = ix.ctrl.slice_u8(0, cap)
+    let h2 = (h >> 57).to_u8()
+    loop (g: u64 = h & g_mask, step: u64 = 0) {
+        if rem_steps == 0 { return .None }
+        rem_steps -= 1
+        let base = g << 4
+        let v = std.simd.u8x16.load(cs, base)
+        let ms = (v == h2).bitmask()
+        while ms != 0 {
+            if rem_steps == 0 { return .None }
+            rem_steps -= 1
+            let slot = base + ms.trailing_zeros().to_u64()
+            if ix.idx.get(slot).to_u64() == target { return .Some(slot) }
+            ms = ms & (ms - 1)
+        }
+        if (v == IDX_EMPTY).bitmask() != 0 { return .None }
+        let ns = step + 1
+        continue((g + ns) & g_mask, ns)
+    }
+}
+
+/// Locate the index slot of every entry in `items[start..start + count]` before `items` shifts,
+/// storing the slots into `slots[0..count]`. Returns `false` if bounds fail, any entry is
+/// missing, or cumulative hash-byte or probe-step budgets run out.
+priv fn name_index_collect_suffix_slots(
+    ix: NameIndex,
+    items: [Entry],
+    start: u64,
+    count: u64,
+    mut slots: [u64],
+) -> bool {
+    let cap = ix.ctrl.len()
+    if cap < 16 || count > slots.len() || start > items.len() || count > items.len() - start {
+        return false
+    }
+    let rem_steps = cap >> REMOVE_PROBE_SHIFT
+    let rem_bytes = cap << 2
+    for t in 0..count {
+        let j = start + t
+        let key: [u8] = items[j].path
+        let nlen = key.len()
+        if nlen > rem_bytes { return false }
+        rem_bytes -= nlen
+        let h = hash_name(key)
+        let .Some(s) = name_index_find_slot_bounded(ix, h, j, mut rem_steps) else {
+            return false
+        }
+        slots[t] = s
+    }
+    true
+}
+
+/// Shift pre-collected suffix slots down by one after removing `items[cut]`.
+@inline
+priv fn name_index_apply_suffix_slots(mut ix: NameIndex, slots: [u64], cut: u64, count: u64) {
+    for t in 0..count {
+        ix.idx.set(slots[t], (cut + t).to_u32())
+    }
+}
+
+/// Tombstone live `slot` for `items[i]` and decrement every live entry index above `i` before
+/// `items` shifts. Caller guarantees `slot` is a live slot for `items[i]` with `i < items.len()`.
+priv fn name_index_remove(mut ix: NameIndex, items: [Entry], slot: u64, i: u64) {
+    let old_len = items.len()
+    if i >= old_len { return }
+    let suffix_len = old_len - 1 - i
+    let use_short = name_index_use_short_suffix(ix, old_len, suffix_len)
+    ix.ctrl.set(slot, IDX_TOMB)
+    ix.live -= 1
+    if suffix_len == 0 { return }
+    if use_short {
+        let slots: [u64; 64] = [0; 64]
+        assert slots.len() == REMOVE_SUFFIX_CAP
+        if name_index_collect_suffix_slots(ix, items, i + 1, suffix_len, mut slots) {
+            name_index_apply_suffix_slots(mut ix, slots, i, suffix_len)
+            return
+        }
+    }
+    name_index_shift_above(mut ix, i.to_u32())
+}

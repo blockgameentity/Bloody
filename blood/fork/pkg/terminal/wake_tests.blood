@@ -1,0 +1,399 @@
+/// Native tests for `WakeChannel` and `Waker`: timeout negative control, single-owner
+/// lifecycle, inert/stale generation isolation, coalesced burst, and cross-thread wake delivery.
+namespace terminal
+
+test "twk_lifecycle_generation_and_negative_timeout" {
+    if std.os.target() == .Wasm { return }
+    provide { TermWakeCtlSys, TermWakeSys, std.os.Libc } {
+        let ch: WakeChannel = WakeChannel.open()
+        assert ch.is_open() && ch.status() == 0
+
+        // Second concurrent open fails cleanly and yields an inert waker.
+        let dup: WakeChannel = WakeChannel.open()
+        assert !dup.is_open() && dup.status() < 0
+        let dup_w: Waker = dup.waker()
+        assert dup_w.wake() == 0
+        assert ch.wait(-1, -1, 0i64) == 0
+        WakeChannel.close(move dup)
+
+        // Negative control: with no wake sent, wait blocks for the 40 ms timeout.
+        let t0: u64 = std.perf.now_ns()
+        let got: i32 = ch.wait(-1, -1, 40_000_000i64)
+        let elapsed: u64 = std.perf.now_ns() - t0
+        assert got == 0 && elapsed >= 30_000_000u64
+
+        // Same-thread wake before wait sets WAIT_WAKE immediately and clears pending.
+        let w: Waker = ch.waker()
+        assert w.wake() == 0 && w.wake() == 0
+        let r1: i32 = ch.wait(-1, -1, 0i64)
+        assert (r1 & WAIT_WAKE) != 0
+        assert ch.wait(-1, -1, 0i64) == 0
+
+        WakeChannel.close(move ch)
+
+        // Late wake after close is a harmless no-op and must NOT wake a newly opened channel.
+        assert w.wake() == 0
+        let ch2: WakeChannel = WakeChannel.open()
+        assert ch2.is_open()
+        assert w.wake() == 0
+        assert ch2.wait(-1, -1, 0i64) == 0
+        let w2: Waker = ch2.waker()
+        assert w2.wake() == 0
+        assert (ch2.wait(-1, -1, 0i64) & WAIT_WAKE) != 0
+        WakeChannel.close(move ch2)
+    }
+}
+
+test "twk_cross_thread_wake_required_and_rearmed" {
+    if std.os.target() == .Wasm { return }
+    provide { TermWakeCtlSys, TermWakeSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let wch: WakeChannel = WakeChannel.open()
+        assert wch.is_open()
+        let waker: Waker = wch.waker()
+        let q = std.sync.Channel.new<u64>(512u64)
+        let sink = q.sink()
+        let gate = std.sync.Channel.new<u64>(4u64)
+        let gate_sink = gate.sink()
+
+        scope {
+            let producer = fork {
+                // Wave 1: publish 100 items + burst wakes, then wait for consumer ack.
+                for i in 0..100u64 {
+                    let _ = sink.send(i)
+                    let _ = waker.wake()
+                }
+                for _k in 0..1000u64 {
+                    let _ = waker.wake()
+                }
+                let _ = try { gate.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                // Wave 2: publish 100 more after pending was cleared and drained.
+                for i in 100..200u64 {
+                    let _ = sink.send(i)
+                    let _ = waker.wake()
+                }
+                sink.close()
+                let _ = waker.wake()
+                200u64
+            }
+
+            let batch: Vec<u64> = []
+            // Wait until WAIT_WAKE arrives before draining Wave 1 (catches broken wake delivery).
+            let w1: i32 = wch.wait(-1, -1, 2_000_000_000i64)
+            assert w1 > 0 && (w1 & WAIT_WAKE) != 0
+
+            let seen: u64 = 0u64
+            while seen < 100u64 {
+                batch.clear()
+                let n: u64 = q.drain(mut batch)
+                for j in 0..n {
+                    assert batch[j] == seen
+                    seen += 1u64
+                }
+                if seen < 100u64 {
+                    let r: i32 = wch.wait(-1, -1, 2_000_000_000i64)
+                    assert r > 0 && (r & WAIT_WAKE) != 0
+                }
+            }
+
+            // Confirm pending is clear, then release Wave 2 and require a fresh WAIT_WAKE.
+            let _ = wch.wait(-1, -1, 0i64)
+            assert gate_sink.send(1u64).is_ok()
+            let w2: i32 = wch.wait(-1, -1, 2_000_000_000i64)
+            assert w2 > 0 && (w2 & WAIT_WAKE) != 0
+
+            while seen < 200u64 {
+                batch.clear()
+                let n: u64 = q.drain(mut batch)
+                for j in 0..n {
+                    assert batch[j] == seen
+                    seen += 1u64
+                }
+                if seen < 200u64 {
+                    let r: i32 = wch.wait(-1, -1, 2_000_000_000i64)
+                    assert r > 0 && (r & WAIT_WAKE) != 0
+                }
+            }
+
+            let _ = std.tasks.Task.join(move producer)
+            assert seen == 200u64
+        }
+
+        let c0: u64 = std.perf.now_ns()
+        WakeChannel.close(move wch)
+        assert std.perf.now_ns() - c0 < 50_000_000u64
+        std.sync.Sink.release<u64>(move sink)
+        std.sync.Sink.release<u64>(move gate_sink)
+        q.close()
+        gate.close()
+        let _ = std.sync.Channel.into_vec<u64>(move q)
+        let _ = std.sync.Channel.into_vec<u64>(move gate)
+    }
+}
+
+priv fn twk_close_fd(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let _ = (try std.os.close(move std.os.from_raw(fd))).ok()
+    }
+}
+
+test "twk_ev_delete_closed_fd_does_not_leak_extra_fd_and_wait_host_clears_pending_resize" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { TermWakeCtlSys, TermWakeSys, HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        let wch: WakeChannel = WakeChannel.open()
+        assert wch.is_open()
+
+        let pa: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let pb: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let pc: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        assert (try std.sys.ProcSys.pipe(mut pa)).is_ok()
+        assert (try std.sys.ProcSys.pipe(mut pb)).is_ok()
+        assert (try std.sys.ProcSys.pipe(mut pc)).is_ok()
+
+        // Register a and b, close a (so its EV_DELETE gets ENOENT), make b readable,
+        // then wait on c alone: b must still have been deleted so we do not spin at 0 ms.
+        assert wch.wait(pa.read, pb.read, 0i64) == 0
+        twk_close_fd(pa.read)
+        pa.read = -1i32
+        let one: [u8; 1] = [65u8; 1]
+        let _ = (try std.os.Libc.write(pb.write, one)).ok()
+        let t0: u64 = std.perf.now_ns()
+        let got: i32 = wch.wait(pc.read, -1i32, 40_000_000i64)
+        let elapsed: u64 = std.perf.now_ns() - t0
+        assert got == 0 && elapsed >= 25_000_000u64
+
+        // wait_host delivers a deferred pending_resize exactly once when active, then sees a wake.
+        let h_act: Host = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: true, status: 0i32, opts: HostOptions {}, pending_resize: true }
+        assert wch.wait_host(mut h_act, -1i32, 0i64) == WAIT_RESIZE
+        assert !h_act.pending_resize
+        let waker: Waker = wch.waker()
+        assert waker.wake() == 0
+        assert (wch.wait_host(mut h_act, -1i32, 0i64) & WAIT_WAKE) != 0
+        host_stop(mut h_act, 0i32)
+        let _ = Host.close(move h_act)
+
+        // Inactive host with pending_resize does not return WAIT_RESIZE.
+        let h_off: Host = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: false, status: 0i32, opts: HostOptions {}, pending_resize: true }
+        assert wch.wait_host(mut h_off, -1i32, 0i64) == 0
+        let _ = Host.close(move h_off)
+
+        twk_close_fd(pa.write)
+        twk_close_fd(pb.read)
+        twk_close_fd(pb.write)
+        twk_close_fd(pc.read)
+        twk_close_fd(pc.write)
+        WakeChannel.close(move wch)
+    }
+}
+
+test "r10 wait_host preserves WAIT_RESUMED, combines ready bits, and respects host_defer_report" {
+    if std.os.target() == .Wasm {
+        provide { TermWakeCtlSys, HostSys, std.os.Libc, std.os.ExitCleanup } {
+            let ch: WakeChannel = WakeChannel.open()
+            assert !ch.is_open() && ch.status() == -std.os.ENOSYS
+            assert ch.wait(-1i32, -1i32, 0i64) == -std.os.ENOSYS
+            let h: Host = Host.from_fds(-1i32, -1i32)
+            assert ch.wait_host(mut h, -1i32, 0i64) == -std.os.ENOSYS
+            let _ = Host.close(move h)
+            WakeChannel.close(move ch)
+        }
+        return
+    }
+    provide { TermWakeCtlSys, TermWakeSys, HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let wch: WakeChannel = WakeChannel.open()
+        assert wch.is_open()
+        let waker: Waker = wch.waker()
+        let h: Host = Host { guard: HostGuard {}, in_fd: -1i32, out_fd: -1i32, active: true, status: 0i32, opts: HostOptions {}, pending_resume: true }
+        assert wch.wait_host(mut h, -1i32, 0i64) == (WAIT_RESIZE | WAIT_RESUMED)
+        assert !h.pending_resume && !h.pending_resize
+
+        // Pending resume must not mask an already-ready wake bit.
+        h.pending_resume = true
+        assert waker.wake() == 0i32
+        assert wch.wait_host(mut h, -1i32, 0i64) == (WAIT_RESIZE | WAIT_RESUMED | WAIT_WAKE)
+        assert !h.pending_resume && !h.pending_resize
+
+        // Buffered resume must stay unconsumed while a control string is open (host_defer_report).
+        let now: u64 = std.perf.now_ns() + 10_000_000_000u64
+        host_note_input_bytes_at(mut h, b"\x1b]0;title", now, false)
+        assert host_defer_report(h)
+        h.pending_resume = true
+        assert wch.wait_host(mut h, -1i32, 0i64) == 0i32
+        assert h.pending_resume
+
+        // Closing the OSC releases WAIT_RESIZE | WAIT_RESUMED on the next wait_host.
+        host_note_input_bytes_at(mut h, b"\x07", now + 1u64, false)
+        assert !host_defer_report(h)
+        assert wch.wait_host(mut h, -1i32, 0i64) == (WAIT_RESIZE | WAIT_RESUMED)
+        assert !h.pending_resume && !h.pending_resize
+
+        // Infinite wait_host must cap at the framing deadline and release pending resume when
+        // an incomplete ESC expires (never stranding pending_resume forever without new input).
+        let t_esc: u64 = std.perf.now_ns()
+        host_note_input_bytes_at(mut h, b"\x1b", t_esc, false)
+        assert host_defer_report(h)
+        h.pending_resume = true
+        let got_inf: i32 = wch.wait_host(mut h, -1i32, -1i64)
+        let dt_inf: u64 = std.perf.now_ns() - t_esc
+        assert got_inf == (WAIT_RESIZE | WAIT_RESUMED) && !h.pending_resume && dt_inf < 2_000_000_000u64
+
+        // Fresh WAIT_RESIZE|WAIT_RESUMED during an open OSC is buffered on h instead of returned early,
+        // while preserving any concurrent WAIT_WAKE bit, and releases once the OSC closes.
+        let t_osc: u64 = std.perf.now_ns() + 10_000_000_000u64
+        host_note_input_bytes_at(mut h, b"\x1b]0;mid", t_osc, false)
+        assert host_filter_wait_ready(mut h, WAIT_RESIZE | WAIT_RESUMED) == 0i32
+        assert h.pending_resize && h.pending_resume
+        assert host_filter_wait_ready(mut h, WAIT_RESIZE | WAIT_WAKE) == WAIT_WAKE
+        assert h.pending_resize && h.pending_resume
+        host_note_input_bytes_at(mut h, b"\x07", t_osc + 1u64, false)
+        assert wch.wait_host(mut h, -1i32, 0i64) == (WAIT_RESIZE | WAIT_RESUMED)
+        assert !h.pending_resize && !h.pending_resume
+
+        // Overdue uncommitted ESC with readable continuation bytes must return WAIT_INPUT without
+        // expiring the prefix or releasing pending_resume (matching Host.read_from).
+        if std.os.target() is .Linux | .MacOs {
+            provide { std.sys.ProcSys } {
+                let pp = std.sys.PipePair { read: -1i32, write: -1i32 }
+                assert (try std.sys.ProcSys.pipe(mut pp)).is_ok()
+                assert (try std.os.Libc.write(pp.write, b"a")).is_ok()
+                let hi: Host = Host { guard: HostGuard {}, in_fd: pp.read, out_fd: -1i32, active: true, status: 0i32, opts: HostOptions {} }
+                let old_t: u64 = 1u64
+                host_note_input_bytes_at(mut hi, b"\x1b", old_t, false)
+                assert host_defer_report(hi)
+                hi.pending_resume = true
+                let got_in: i32 = wch.wait_host(mut hi, -1i32, 0i64)
+                assert got_in == WAIT_INPUT && hi.pending_resume && host_defer_report(hi)
+                host_stop(mut hi, 0i32)
+                let _ = Host.close(move hi)
+                ht_close_fd(pp.read)
+                ht_close_fd(pp.write)
+            }
+        }
+
+        host_stop(mut h, 0i32)
+        let _ = Host.close(move h)
+        WakeChannel.close(move wch)
+    }
+}
+
+test "twk_concurrent_post_close_safety_and_win_console_wait_host" {
+    if std.os.target() == .Wasm { return }
+    provide { TermWakeCtlSys, TermWakeSys, WinTestConsoleSys, HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. Concurrent post-close safety & generation isolation across rapid close/reopen cycles.
+        for _round in 0u64..16u64 {
+            let ch1: WakeChannel = WakeChannel.open()
+            assert ch1.is_open() && ch1.status() == 0i32
+            let stale_w: Waker = ch1.waker()
+            let stop_flag = std.sync.Atomic.new<u32>(0u32)
+            let ch2_clean: bool = false
+            let ch2_woke: bool = false
+            scope {
+                let r1 = fork {
+                    while stop_flag.load(std.sync.Ordering.Relaxed) == 0u32 {
+                        let _ = stale_w.wake()
+                    }
+                    0u32
+                }
+                let r2 = fork {
+                    while stop_flag.load(std.sync.Ordering.Relaxed) == 0u32 {
+                        let _ = stale_w.wake()
+                    }
+                    0u32
+                }
+                let _ = stale_w.wake()
+                WakeChannel.close(move ch1)
+                let ch2: WakeChannel = WakeChannel.open()
+                let fresh_w: Waker = ch2.waker()
+                let poll_stale: i32 = ch2.wait(-1i32, -1i32, 0i64)
+                let _ = fresh_w.wake()
+                let poll_fresh: i32 = ch2.wait(-1i32, -1i32, 0i64)
+                ch2_clean = ch2.is_open() && ch2.status() == 0i32 && fresh_w != stale_w && poll_stale == 0i32
+                ch2_woke = (poll_fresh & WAIT_WAKE) != 0i32 && ch2.wait(-1i32, -1i32, 0i64) == 0i32
+                stop_flag.store(1u32, std.sync.Ordering.Relaxed)
+                let _ = std.tasks.Task.join(move r1)
+                let _ = std.tasks.Task.join(move r2)
+                WakeChannel.close(move ch2)
+            }
+            assert ch2_clean && ch2_woke && stale_w.wake() == 0i32
+        }
+
+        // 2. On Windows, exercise live console WaitForMultipleObjects (timeout, key-up filtering,
+        //    resize record, cross-thread wake, cross-thread key input, and combined input + wake).
+        if std.os.target() == .Windows {
+            let in_before = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_INPUT_HANDLE))
+            let out_before = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_OUTPUT_HANDLE))
+            let err_before = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_ERROR_HANDLE))
+            let non_con_ok = true
+            if !win_wake_is_console(in_before) {
+                let nch = WakeChannel.open()
+                non_con_ok = nch.is_open() && nch.wait(0, -1, 0) == -std.os.ENOSYS
+                WakeChannel.close(move nch)
+            }
+            let tc: WinTestConsole = WinTestConsole.open()
+            let tc_ok: bool = tc.is_open()
+            let tc_in: WinTestInput = tc.input()
+            let h: Host = provide { std.sys.Env.Empty } { Host.open_options(HostOptions { mouse: false, kitty: false, probes: false, inline: 0u16 }) }
+            let wch: WakeChannel = WakeChannel.open()
+            let waker: Waker = wch.waker()
+            let ok_win: bool = if tc_ok && h.is_tty() && wch.is_open() {
+                // Drain any initial WINDOW_BUFFER_SIZE_EVENT queued by conhost on alt-screen entry.
+                let r_init: i32 = wch.wait_host(mut h, -1i32, 0i64)
+                let init_ok: bool = r_init == 0i32 || r_init == WAIT_RESIZE
+                // Bounded timeout when idle.
+                let t0: u64 = std.perf.now_ns()
+                let r_to: i32 = wch.wait_host(mut h, -1i32, 25_000_000i64)
+                let dt_to: u64 = std.perf.now_ns() - t0
+                // Ignored key-up event drains cleanly without spurious WAIT_INPUT.
+                let ku_ok: bool = tc_in.write_key_up()
+                let r_ku: i32 = wch.wait_host(mut h, -1i32, 15_000_000i64)
+                // WINDOW_BUFFER_SIZE_EVENT delivers WAIT_RESIZE.
+                let rz_ok: bool = tc_in.write_resize(100i16, 30i16)
+                let r_rz: i32 = wch.wait_host(mut h, -1i32, 500_000_000i64)
+                // Cross-thread wake interrupts WaitForMultipleObjects.
+                let r_wk: i32 = 0i32
+                scope {
+                    let wk_task = fork {
+                        let _ = waker.wake()
+                        0u32
+                    }
+                    r_wk = wch.wait_host(mut h, -1i32, 2_000_000_000i64)
+                    let _ = std.tasks.Task.join(move wk_task)
+                }
+                // Cross-thread console key input interrupts WaitForMultipleObjects and feeds Host.read.
+                let r_in: i32 = 0i32
+                let wrote_k: bool = false
+                scope {
+                    let in_task = fork {
+                        if tc_in.write_ascii(b"k") { 1u32 } else { 0u32 }
+                    }
+                    r_in = wch.wait_host(mut h, -1i32, 2_000_000_000i64)
+                    wrote_k = match std.tasks.Task.join(move in_task) { .Ok(v) => v == 1u32, .Err(_) => false }
+                }
+                let rx_buf: [u8; 64] = [0u8; 64]
+                let n_read: i64 = h.read(h.now() + 1u64, mut rx_buf)
+                let b0: u8 = rx_buf[0u64]
+                // Simultaneous wake + console input combines WAIT_INPUT | WAIT_WAKE.
+                let _ = waker.wake()
+                let wrote_z: bool = tc_in.write_ascii(b"z")
+                let r_both: i32 = wch.wait_host(mut h, -1i32, 500_000_000i64)
+                let n_read2: i64 = h.read(h.now() + 1u64, mut rx_buf)
+                let b1: u8 = rx_buf[0u64]
+                init_ok && r_to == 0i32 && dt_to >= 20_000_000u64
+                    && ku_ok && r_ku == 0i32
+                    && rz_ok && r_rz == WAIT_RESIZE
+                    && r_wk == WAIT_WAKE
+                    && wrote_k && r_in == WAIT_INPUT && n_read == 1i64 && b0 == 'k'
+                    && wrote_z && r_both == (WAIT_INPUT | WAIT_WAKE) && n_read2 == 1i64 && b1 == 'z'
+            } else {
+                false
+            }
+            WakeChannel.close(move wch)
+            let hc: i32 = Host.close(move h)
+            WinTestConsole.close(move tc)
+            let in_after = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_INPUT_HANDLE))
+            let out_after = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_OUTPUT_HANDLE))
+            let err_after = term_win_handle_raw(HostSys.win_get_std_handle(WIN_STD_ERROR_HANDLE))
+            assert non_con_ok && tc_ok && ok_win && hc == 0
+            assert in_after == in_before && out_after == out_before && err_after == err_before
+        }
+    }
+}

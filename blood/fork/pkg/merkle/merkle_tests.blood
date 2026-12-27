@@ -1,0 +1,1278 @@
+/// Comprehensive tests for `merkle`:
+/// - Official RFC 6962 / Google Certificate Transparency / Trillian SHA-256 test vectors
+/// - RFC 9162 §2.1.3 7-leaf diagram roots and audit paths
+/// - BLAKE3 domain-separated vectors
+/// - Leaf-size fast-path vs streaming parity across all chunk/stack boundaries (0..=2048 B)
+/// - Independent recursive RFC 6962 oracle cross-checked against `Tree`, `RootHasher`,
+///   `root_from_leaf_hashes`, `Proof.verify_at`, `Proof.verify_leaf_hash_at`, and wire codec
+/// - Domain separation, second-preimage resistance, and duplicate-leaf non-malleability
+/// - Proof metadata pinning (`TreeHead`, `TreeSizeMismatch`, `LeafIndexMismatch`, duplicate leaves)
+/// - Exhaustive malformed proof, wire decoding, and error-path tests
+/// - `@budget(max_heap_allocs: 0)` and single-allocation regression tests
+namespace merkle
+
+// --- Test helpers & independent recursive RFC 6962 oracle ---
+
+priv fn flip_bit(d: Digest, byte_idx: u64, mask: u8) -> Digest {
+    let b: [u8; 32] = d.bytes
+    b[byte_idx] = b[byte_idx] ^ mask
+    Digest { bytes: b }
+}
+
+priv fn is_err(r: Result<(), Error>, want: Error) -> bool {
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+/// Largest power of two strictly less than `n` (`n >= 2`).
+priv fn oracle_largest_pow2_lt(n: u64) -> u64 requires n >= 2 {
+    let k: u64 = 1
+    while (k << 1) < n {
+        k <<= 1
+    }
+    k
+}
+
+/// Direct recursive translation of RFC 6962 §2.1 `MTH(D[from..to])` over pre-hashed leaves.
+priv fn oracle_mth(alg: HashAlg, leaves: [Digest], from: u64, to: u64) -> Digest {
+    let n: u64 = to - from
+    if n == 0 {
+        return alg.empty_root()
+    }
+    if n == 1 {
+        return leaves[from]
+    }
+    let k: u64 = oracle_largest_pow2_lt(n)
+    let left: Digest = oracle_mth(alg, leaves, from, from + k)
+    let right: Digest = oracle_mth(alg, leaves, from + k, to)
+    alg.hash_node(left, right)
+}
+
+/// Direct recursive translation of RFC 6962 §2.1.1 `PATH(m, D[from..to])`.
+priv fn oracle_path_into(alg: HashAlg, leaves: [Digest], from: u64, to: u64, m: u64, mut out: Vec<Digest>) {
+    let n: u64 = to - from
+    if n <= 1 {
+        return
+    }
+    let k: u64 = oracle_largest_pow2_lt(n)
+    if m < k {
+        oracle_path_into(alg, leaves, from, from + k, m, mut out)
+        out.push(oracle_mth(alg, leaves, from + k, to))
+    } else {
+        oracle_path_into(alg, leaves, from + k, to, m - k, mut out)
+        out.push(oracle_mth(alg, leaves, from, from + k))
+    }
+}
+
+priv fn oracle_path(alg: HashAlg, leaves: [Digest], index: u64) -> Vec<Digest> {
+    let out: Vec<Digest> = []
+    oracle_path_into(alg, leaves, 0, leaves.len(), index, mut out)
+    out
+}
+
+/// Builds the 8-leaf canonical Google CT / Trillian RFC 6962 input set (prefix of length `n`).
+priv fn ct_leaf_bytes(i: u64) -> Vec<u8> {
+    match i {
+        0 => [],
+        1 => [0x00u8],
+        2 => [0x10u8],
+        3 => [0x20u8, 0x21u8],
+        4 => [0x30u8, 0x31u8],
+        5 => [0x40u8, 0x41u8, 0x42u8, 0x43u8],
+        6 => [0x50u8, 0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8],
+        _ => [
+            0x60u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8,
+            0x68u8, 0x69u8, 0x6au8, 0x6bu8, 0x6cu8, 0x6du8, 0x6eu8, 0x6fu8,
+        ],
+    }
+}
+
+priv fn build_ct_tree(alg: HashAlg, n: u64) -> Tree {
+    let b: Builder = Builder.with_capacity(alg, n)
+    for i in 0..n {
+        let leaf: Vec<u8> = ct_leaf_bytes(i)
+        b.push_leaf(leaf.view_of())
+    }
+    b.finish()
+}
+
+// --- Known RFC 6962 / Google CT / Trillian SHA-256 test vectors ---
+
+test "RFC 6962 / Trillian known SHA-256 single-item and empty vectors" {
+    let alg: HashAlg = .Sha256
+
+    // Empty tree root = SHA-256("")
+    let empty_tree: Tree = Tree.new(alg)
+    assert empty_tree.is_empty()
+    assert empty_tree.len() == 0
+    assert empty_tree.alg() == alg
+    assert empty_tree.root().to_hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert RootHasher.new(alg).root() == empty_tree.root()
+    assert RootHasher.new(alg).head() == empty_tree.head()
+
+    // Single empty leaf = SHA-256(0x00)
+    let empty_leaf_bytes: [u8; 0] = []
+    let h_empty: Digest = alg.hash_leaf(empty_leaf_bytes)
+    assert h_empty.to_hex() == "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+    assert !(h_empty == empty_tree.root())
+
+    // Trillian rfc6962_test.go vector: HashLeaf("L123456")
+    let l123456: [u8] = "L123456"
+    assert alg.hash_leaf(l123456).to_hex() == "395aa064aa4c29f7010acfe3f25db9485bbd4b91897b6ad7ad547639252b4d56"
+}
+
+test "RFC 6962 / Google CT known SHA-256 roots for tree sizes 0..=8" {
+    let expected_roots: [str; 9] = [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        "fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+        "aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+        "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+        "4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+        "76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+        "ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c",
+        "5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+    ]
+
+    let streaming: RootHasher = RootHasher.new(.Sha256)
+    for n in 0..9 {
+        let want: Digest = Digest.from_hex(expected_roots[n])?
+        let tree: Tree = build_ct_tree(.Sha256, n)
+        assert tree.len() == n
+        assert tree.root() == want
+        assert streaming.len() == n
+        assert streaming.root() == want
+        assert streaming.head() == tree.head()
+        if n < 8 {
+            let leaf: Vec<u8> = ct_leaf_bytes(n)
+            streaming.push_leaf(leaf.view_of())
+        }
+    }
+}
+
+test "RFC 6962 / Google CT known SHA-256 inclusion proof sibling vectors" {
+    let t7: Tree = build_ct_tree(.Sha256, 7)
+    let r7: Digest = Digest.from_hex("ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c")?
+    assert t7.root() == r7
+    let h7: TreeHead = t7.head()
+
+    // Tree size 7, leaf 0 -> 3 siblings
+    let p7_0: Proof = t7.proof(0)?
+    assert p7_0.depth() == 3
+    assert p7_0.siblings[0].to_hex() == "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7"
+    assert p7_0.siblings[1].to_hex() == "5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e"
+    assert p7_0.siblings[2].to_hex() == "837dbb152e9b079010717e84e865da4ebc0fa198a806d59d31bf15accef22d0e"
+    let l0: Vec<u8> = ct_leaf_bytes(0)
+    assert (try { p7_0.verify_at(h7, 0, l0.view_of())? }) is .Ok(_)
+
+    // Tree size 7, leaf 4 -> 3 siblings
+    let p7_4: Proof = t7.proof(4)?
+    assert p7_4.depth() == 3
+    assert p7_4.siblings[0].to_hex() == "4271a26be0d8a84f0bd54c8c302e7cb3a3b5d1fa6780a40bcce2873477dab658"
+    assert p7_4.siblings[1].to_hex() == "b08693ec2e721597130641e8211e7eedccb4c26413963eee6c1e2ed16ffb1a5f"
+    assert p7_4.siblings[2].to_hex() == "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+    let l4: Vec<u8> = ct_leaf_bytes(4)
+    assert (try { p7_4.verify_at(h7, 4, l4.view_of())? }) is .Ok(_)
+
+    // Tree size 7, leaf 6 (promoted rightmost leaf) -> 2 siblings
+    let p7_6: Proof = t7.proof(6)?
+    assert p7_6.depth() == 2
+    assert p7_6.siblings[0].to_hex() == "0ebc5d3437fbe2db158b9f126a1d118e308181031d0a949f8dededebc558ef6a"
+    assert p7_6.siblings[1].to_hex() == "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+    let l6: Vec<u8> = ct_leaf_bytes(6)
+    assert (try { p7_6.verify_at(h7, 6, l6.view_of())? }) is .Ok(_)
+
+    // Tree size 8, leaf 5 -> 3 siblings
+    let t8: Tree = build_ct_tree(.Sha256, 8)
+    let r8: Digest = Digest.from_hex("5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328")?
+    assert t8.root() == r8
+    let p8_5: Proof = t8.proof(5)?
+    assert p8_5.depth() == 3
+    assert p8_5.siblings[0].to_hex() == "bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b"
+    assert p8_5.siblings[1].to_hex() == "ca854ea128ed050b41b35ffc1b87b8eb2bde461e9e3b5596ece6b9d5975a0ae0"
+    assert p8_5.siblings[2].to_hex() == "d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7"
+    let l5: Vec<u8> = ct_leaf_bytes(5)
+    assert (try { p8_5.verify_at(t8.head(), 5, l5.view_of())? }) is .Ok(_)
+}
+
+test "RFC 9162 section 2.1.3 7-leaf diagram audit paths match exact subtrees" {
+    let leaves: [str; 7] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6"]
+    let tree: Tree = Tree.from_strs(.Sha256, leaves)
+    let want_root: Digest = Digest.from_hex("73a590fb266b81557040b146b9d479e2a1b5849b125167642f5b64866f1d5c7d")?
+    assert tree.root() == want_root
+    assert root_from_strs(.Sha256, leaves) == want_root
+
+    // Check explicit sibling digests for d0 ([b, h, l]), d3 ([c, g, l]), d4 ([f, j, k]), d6 ([i, k])
+    let p0: Proof = tree.proof(0)?
+    assert p0.depth() == 3
+    assert p0.siblings[0].to_hex() == "49b717e4d6ecdd82f6f6648cf8f86fdf4a912600a4557398e1733186fa952c1d"
+    assert p0.siblings[1].to_hex() == "c59e9a6d9575777ba3bdbd3e3086516196cf87ec9760861362aba5cd0f78df1d"
+    assert p0.siblings[2].to_hex() == "3cf05ff16d26c024828e93b3a14c5656e5abcbc5e6f0bce2cf8a169720599674"
+
+    let p3: Proof = tree.proof(3)?
+    assert p3.depth() == 3
+    assert p3.siblings[0].to_hex() == "f366df4718ef75064317794ff5300e0963e96dd93fe24203118055fa5a00be13"
+    assert p3.siblings[1].to_hex() == "46c78708413a23175f51faf1c22604bccb44482d553b45943b189130ea8221c8"
+    assert p3.siblings[2].to_hex() == "3cf05ff16d26c024828e93b3a14c5656e5abcbc5e6f0bce2cf8a169720599674"
+
+    let p4: Proof = tree.proof(4)?
+    assert p4.depth() == 3
+    assert p4.siblings[0].to_hex() == "6d1bb6bbb111af4a1e9ec0b9fb2613cc2bcb394141cee8c2cd462b5ad3803d78"
+    assert p4.siblings[1].to_hex() == "d750ca922fabc5422eec469d4370779b61d5488186cb871eeea299d8113d20bc"
+    assert p4.siblings[2].to_hex() == "8df3870b33fae650e81938994f98eb4551b143b86c95d3dae4e6444e00715016"
+
+    let p6: Proof = tree.proof(6)?
+    assert p6.depth() == 2
+    assert p6.siblings[0].to_hex() == "a4f2a847cce0dce0519b1d6b83e4ca15166193dbb0c8f864e736665edbde1994"
+    assert p6.siblings[1].to_hex() == "8df3870b33fae650e81938994f98eb4551b143b86c95d3dae4e6444e00715016"
+}
+
+// --- BLAKE3 domain-separated vectors & leaf-size fast-path parity ---
+
+test "BLAKE3 domain-separated empty root, leaf hash, node hash, and tree proofs" {
+    let alg: HashAlg = .Blake3
+    let empty_tree: Tree = Tree.new(alg)
+    // Official BLAKE3("") test vector
+    assert empty_tree.root().to_hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+    let empty_bytes: [u8; 0] = []
+    let one_zero: [u8; 1] = [0x00u8]
+    assert alg.hash_leaf(empty_bytes) == Digest { bytes: std.hash.blake3(one_zero) }
+    assert !(alg.hash_leaf(empty_bytes) == empty_tree.root())
+
+    let left_h: Digest = alg.hash_leaf("left")
+    let right_h: Digest = alg.hash_leaf("right")
+    let node_preimage: [u8; 65] = [0u8; 65]
+    node_preimage[0] = NODE_PREFIX
+    for i in 0..DIGEST_LEN {
+        node_preimage[1 + i] = left_h.bytes[i]
+        node_preimage[33 + i] = right_h.bytes[i]
+    }
+    let node_want: Digest = Digest { bytes: std.hash.blake3(node_preimage) }
+    assert alg.hash_node(left_h, right_h) == node_want
+    assert alg.hash_node(left_h, right_h) != alg.hash_node(right_h, left_h)
+    assert alg.hash_node(left_h, right_h) != alg.hash_leaf(node_preimage[1..65])
+    assert root_from_strs(alg, ["left", "right"]) == node_want
+
+    let leaves: [str; 5] = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    let tree: Tree = Tree.from_strs(alg, leaves)
+    assert tree.root() == root_from_strs(alg, leaves)
+    for i in 0..5 {
+        let p: Proof = tree.proof(i)?
+        let leaf_bytes: [u8] = leaves[i]
+        assert (try { p.verify_at(tree.head(), i, leaf_bytes)? }) is .Ok(_)
+    }
+}
+
+test "hash_leaf stack fast paths match streaming reference across all size boundaries" {
+    let lengths: [u64; 13] = [0, 1, 63, 64, 65, 126, 127, 128, 129, 1022, 1023, 1024, 2048]
+    let payload: Vec<u8> = Vec.with_capacity(2048)
+    for i in 0..2048 {
+        payload.push(((i * 37 + 13) & 0xff).to_u8())
+    }
+    let all_bytes: [u8] = payload.view_of()
+    let prefix: [u8; 1] = [LEAF_PREFIX]
+
+    for k in 0..13 {
+        let len: u64 = lengths[k]
+        let slice: [u8] = all_bytes[0..len]
+
+        // SHA-256 parity
+        let hs: std.crypto.Sha256 = std.crypto.Sha256.new()
+        hs.update(prefix)
+        hs.update(slice)
+        let want_sha: Digest = Digest { bytes: hs.finish() }
+        assert HashAlg.Sha256.hash_leaf(slice) == want_sha
+
+        // BLAKE3 parity
+        let hb: std.hash.Blake3 = std.hash.Blake3.new()
+        hb.update(prefix)
+        hb.update(slice)
+        let want_b3: Digest = Digest { bytes: hb.finish() }
+        assert HashAlg.Blake3.hash_leaf(slice) == want_b3
+    }
+}
+
+// --- Exhaustive oracle equivalence across tree sizes & shapes ---
+
+priv fn verify_exhaustive_for_alg(alg: HashAlg, max_n: u64) fails { Error } {
+    let streaming: RootHasher = RootHasher.new(alg)
+    let all_hashes: Vec<Digest> = Vec.with_capacity(max_n)
+    let all_payloads: Vec<[u8; 4]> = Vec.with_capacity(max_n)
+
+    for n in 0..(max_n + 1) {
+        let hashes_view: [Digest] = all_hashes.view_of()
+        let want_root: Digest = oracle_mth(alg, hashes_view, 0, n)
+        let tree: Tree = Tree.from_leaf_hashes(alg, hashes_view)
+        let head: TreeHead = tree.head()
+        assert tree.len() == n
+        assert tree.is_empty() == (n == 0)
+        assert tree.root() == want_root
+        assert head == TreeHead { alg, tree_size: n, root: want_root }
+        assert streaming.len() == n
+        assert streaming.root() == want_root
+        assert streaming.head() == head
+        assert root_from_leaf_hashes(alg, hashes_view) == want_root
+
+        for m in 0..n {
+            let lh: Digest = tree.leaf_hash(m)?
+            assert lh == hashes_view[m]
+            let p: Proof = tree.proof(m)?
+            let want_sibs: Vec<Digest> = oracle_path(alg, hashes_view, m)
+            let want_depth: u64 = expected_proof_len(m, n)?
+            assert p.depth() == want_depth
+            assert p.siblings.len() == want_sibs.len()
+            for k in 0..want_sibs.len() {
+                assert p.siblings[k] == want_sibs[k]
+            }
+            let payload: [u8; 4] = all_payloads[m]
+            assert (try { p.verify(head, payload)? }) is .Ok(_)
+            assert (try { p.verify_at(head, m, payload)? }) is .Ok(_)
+            assert (try { p.verify_leaf_hash(head, lh)? }) is .Ok(_)
+            assert (try { p.verify_leaf_hash_at(head, m, lh)? }) is .Ok(_)
+
+            // Wire round-trip preserves proof identically
+            let enc: Vec<u8> = p.encode()?
+            let dec: Proof = Proof.decode(enc.view_of())?
+            assert dec == p
+        }
+
+        if n < max_n {
+            let p4: [u8; 4] = [
+                (n & 0xff).to_u8(),
+                ((n * 31 + 7) & 0xff).to_u8(),
+                ((n >> 8) & 0xff).to_u8(),
+                0xa5u8,
+            ]
+            all_payloads.push(p4)
+            all_hashes.push(alg.hash_leaf(p4))
+            streaming.push_leaf(p4)
+        }
+    }
+}
+
+test "exhaustive oracle equivalence for SHA-256 across tree sizes 0..=33" {
+    verify_exhaustive_for_alg(.Sha256, 33)?
+}
+
+test "exhaustive oracle equivalence for BLAKE3 across tree sizes 0..=33" {
+    verify_exhaustive_for_alg(.Blake3, 33)?
+}
+
+test "larger boundary tree sizes (63, 64, 65, 129, 257) verify cleanly" {
+    let sizes: [u64; 5] = [63, 64, 65, 129, 257]
+    for s_idx in 0..5 {
+        let n: u64 = sizes[s_idx]
+        let b: Builder = Builder.with_capacity(.Sha256, n)
+        let rh: RootHasher = RootHasher.new(.Sha256)
+        for i in 0..n {
+            let item: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_be_slice(mut item, 0, i)
+            b.push_leaf(item)
+            rh.push_leaf(item)
+        }
+        let tree: Tree = b.finish()
+        assert tree.root() == rh.root()
+
+        // Spot-check first, middle, boundary power-of-two, and last leaves
+        let probes: [u64; 5] = [0, 1, n >> 1, n - 2, n - 1]
+        for k in 0..5 {
+            let idx: u64 = probes[k]
+            let item: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_be_slice(mut item, 0, idx)
+            let p: Proof = tree.proof(idx)?
+            assert (try { p.verify_at(tree.head(), idx, item)? }) is .Ok(_)
+        }
+    }
+}
+
+test "RootHasher reset reuses stack state cleanly" {
+    let rh: RootHasher = RootHasher.new(.Sha256)
+    let a: [u8] = "first"
+    let b: [u8] = "second"
+    rh.push_leaf(a)
+    rh.push_leaf(b)
+    let r1: Digest = rh.root()
+    rh.reset()
+    assert rh.is_empty()
+    assert rh.len() == 0
+    assert rh.root() == HashAlg.Sha256.empty_root()
+    rh.push_leaf(a)
+    rh.push_leaf(b)
+    assert rh.root() == r1
+}
+
+test "expected_proof_len handles u64 boundary tree sizes without overflow" {
+    assert (try { expected_proof_len(0, 1)? }) == .Ok(0u64)
+    let pow63: u64 = 1u64 << 63
+    assert (try { expected_proof_len(0, pow63)? }) == .Ok(63u64)
+    assert (try { expected_proof_len(pow63 - 1, pow63)? }) == .Ok(63u64)
+    assert (try { expected_proof_len(0, pow63 + 1)? }) == .Ok(64u64)
+    assert (try { expected_proof_len(pow63, pow63 + 1)? }) == .Ok(1u64)
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    assert (try { expected_proof_len(0, max_u64)? }) == .Ok(64u64)
+    assert (try { expected_proof_len(max_u64 - 1, max_u64)? }) == .Ok(63u64)
+}
+
+// --- Security: domain separation, second-preimage & non-malleability ---
+
+test "domain separation defeats leaf/node second-preimage forgery" {
+    let alg: HashAlg = .Sha256
+    let a: [u8] = "leaf-a"
+    let b: [u8] = "leaf-b"
+    let la: Digest = alg.hash_leaf(a)
+    let lb: Digest = alg.hash_leaf(b)
+    let pair_tree: Tree = Tree.from_strs(alg, ["leaf-a", "leaf-b"])
+    let pair_root: Digest = pair_tree.root()
+    assert pair_root == alg.hash_node(la, lb)
+
+    // Attack 1: submit raw 64-byte concatenation `la || lb` as a single leaf
+    let forged64: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        forged64[i] = la.bytes[i]
+        forged64[32 + i] = lb.bytes[i]
+    }
+    let single64: Builder = Builder.new(alg)
+    single64.push_leaf(forged64)
+    let t64: Tree = single64.finish()
+    assert !(t64.root() == pair_root)
+
+    // Attack 2: submit 65-byte `0x01 || la || lb` as a single leaf
+    let forged65: [u8; 65] = [0u8; 65]
+    forged65[0] = NODE_PREFIX
+    for i in 0..32 {
+        forged65[1 + i] = la.bytes[i]
+        forged65[33 + i] = lb.bytes[i]
+    }
+    let single65: Builder = Builder.new(alg)
+    single65.push_leaf(forged65)
+    let t65: Tree = single65.finish()
+    assert !(t65.root() == pair_root)
+
+    // Forged single-leaf proofs against pair_root MUST fail (even against a synthetic 1-leaf head)
+    let fake_head1: TreeHead = TreeHead { alg, tree_size: 1, root: pair_root }
+    let p_forge: Proof = Proof.new(alg, 0, 1, [])
+    assert is_err(try { p_forge.verify(fake_head1, forged64)? }, Error.RootMismatch)
+    assert is_err(try { p_forge.verify(fake_head1, forged65)? }, Error.RootMismatch)
+    // Against the real 2-leaf tree head, tree_size mismatch rejects before hashing
+    assert is_err(try { p_forge.verify(pair_tree.head(), forged64)? }, Error.TreeSizeMismatch { expected: 2, actual: 1 })
+
+    // Attack 3: leaf `0x00 || "leaf-a"` must not collide with `"leaf-a"`
+    let prefixed: [u8; 7] = [0x00u8, 'l', 'e', 'a', 'f', '-', 'a']
+    assert !(alg.hash_leaf(prefixed) == la)
+}
+
+test "RFC 6962 construction has no duplicate-leaf malleability (CVE-2012-2459)" {
+    let t3: Tree = Tree.from_strs(.Sha256, ["A", "B", "C"])
+    let t4: Tree = Tree.from_strs(.Sha256, ["A", "B", "C", "C"])
+    assert !(t3.root() == t4.root())
+
+    // Proof from [A, B, C] for leaf 2 ("C") is rejected by t4.head() via TreeSizeMismatch
+    let p3_2: Proof = t3.proof(2)?
+    let leaf_c: [u8] = "C"
+    assert is_err(try { p3_2.verify(t4.head(), leaf_c)? }, Error.TreeSizeMismatch { expected: 4, actual: 3 })
+    assert is_err(try { p3_2.verify_at(t4.head(), 2, leaf_c)? }, Error.TreeSizeMismatch { expected: 4, actual: 3 })
+
+    // Rewriting p3_2.tree_size = 4 fails canonical depth check (depth 1 vs expected 2)
+    let forged: Proof = p3_2.clone()
+    forged.tree_size = 4
+    assert is_err(try { forged.verify(t4.head(), leaf_c)? }, Error.InvalidProofLength { expected: 2, actual: 1 })
+}
+
+test "proof metadata pinning prevents duplicate-leaf index confusion and left-subtree size spoofing" {
+    // 1. Duplicate leaves: proof for index 1 verifies under verify() (reporting index 1),
+    //    but verify_at(head, 0, ...) rejects it with LeafIndexMismatch.
+    let dup_tree: Tree = Tree.from_strs(.Sha256, ["same", "same"])
+    let p1: Proof = dup_tree.proof(1)?
+    let same: [u8] = "same"
+    assert (try { p1.verify(dup_tree.head(), same)? }) is .Ok(_)
+    assert (try { p1.verify_at(dup_tree.head(), 1, same)? }) is .Ok(_)
+    assert is_err(try { p1.verify_at(dup_tree.head(), 0, same)? }, Error.LeafIndexMismatch { expected: 0, actual: 1 })
+
+    // 2. Left-subtree tree_size spoofing: in a 7-leaf tree, leaf 3 has identical left/right
+    //    directions as in an 8-leaf tree (compute_root produces the same digest if tree_size is
+    //    mutated to 8), yet verify() against the committed 7-leaf head strictly rejects it.
+    let t7: Tree = Tree.from_strs(.Sha256, ["d0", "d1", "d2", "d3", "d4", "d5", "d6"])
+    let p3: Proof = t7.proof(3)?
+    let d3: [u8] = "d3"
+    let spoofed: Proof = p3.clone()
+    spoofed.tree_size = 8
+    // Direct verify against committed 7-leaf head rejects the spoofed tree_size
+    assert is_err(try { spoofed.verify(t7.head(), d3)? }, Error.TreeSizeMismatch { expected: 7, actual: 8 })
+    // And verifying the original 7-leaf proof against an 8-leaf head also rejects
+    let head8: TreeHead = TreeHead { alg: .Sha256, tree_size: 8, root: t7.root() }
+    assert is_err(try { p3.verify(head8, d3)? }, Error.TreeSizeMismatch { expected: 8, actual: 7 })
+}
+
+// --- Malformed proof & strict verification tests ---
+
+test "empty tree and out-of-range indices fail cleanly" {
+    let empty: Tree = Tree.new(.Sha256)
+    assert (try { empty.leaf_hash(0)? }) == .Err(Error.EmptyTree)
+    assert (try { empty.proof(0)? }) == .Err(Error.EmptyTree)
+    assert (try { expected_proof_len(0, 0)? }) == .Err(Error.EmptyTree)
+
+    let p_empty: Proof = Proof.new(.Sha256, 0, 0, [])
+    let data: [u8] = "x"
+    assert is_err(try { p_empty.validate_shape()? }, Error.EmptyTree)
+    assert is_err(try { p_empty.verify(empty.head(), data)? }, Error.EmptyTree)
+    assert (try { p_empty.encode()? }) == .Err(Error.EmptyTree)
+
+    // Non-empty proof verified against an empty committed TreeHead fails EmptyTree
+    let p_nonempty: Proof = Proof.new(.Sha256, 0, 1, [])
+    assert is_err(try { p_nonempty.verify(empty.head(), data)? }, Error.EmptyTree)
+    assert is_err(try { p_nonempty.verify_at(empty.head(), 0, data)? }, Error.EmptyTree)
+
+    let tree: Tree = Tree.from_strs(.Sha256, ["a", "b", "c"])
+    assert (try { tree.leaf_hash(3)? }) == .Err(Error.IndexOutOfRange { index: 3, tree_size: 3 })
+    assert (try { tree.proof(3)? }) == .Err(Error.IndexOutOfRange { index: 3, tree_size: 3 })
+    assert (try { tree.proof(0xffff_ffff_ffff_ffffu64)? }) == .Err(Error.IndexOutOfRange {
+        index: 0xffff_ffff_ffff_ffffu64,
+        tree_size: 3,
+    })
+
+    let p_oob: Proof = Proof.new(.Sha256, 3, 3, [])
+    assert is_err(try { p_oob.verify(tree.head(), data)? }, Error.IndexOutOfRange { index: 3, tree_size: 3 })
+    assert is_err(try { p_oob.verify_at(tree.head(), 3, data)? }, Error.IndexOutOfRange { index: 3, tree_size: 3 })
+}
+
+test "truncated and overlong proofs are rejected strictly" {
+    // 1-leaf tree requires 0 siblings; appending 1 extra sibling must fail
+    let t1: Tree = Tree.from_strs(.Sha256, ["solo"])
+    let p1: Proof = t1.proof(0)?
+    let solo: [u8] = "solo"
+    assert p1.depth() == 0
+    assert (try { p1.verify_at(t1.head(), 0, solo)? }) is .Ok(_)
+
+    let p1_extra: Proof = p1.clone()
+    p1_extra.siblings.push(Digest.zero())
+    assert is_err(try { p1_extra.verify(t1.head(), solo)? }, Error.InvalidProofLength { expected: 0, actual: 1 })
+    assert (try { p1_extra.encode()? }) == .Err(Error.InvalidProofLength { expected: 0, actual: 1 })
+
+    // 7-leaf tree: leaf 0 requires 3 siblings, leaf 6 requires 2 siblings
+    let t7: Tree = Tree.from_strs(.Sha256, ["d0", "d1", "d2", "d3", "d4", "d5", "d6"])
+    let p0: Proof = t7.proof(0)?
+    let d0: [u8] = "d0"
+
+    // Truncated by 1
+    let p0_short: Proof = p0.clone()
+    let _ = p0_short.siblings.try_pop()
+    assert is_err(try { p0_short.verify(t7.head(), d0)? }, Error.InvalidProofLength { expected: 3, actual: 2 })
+
+    // Empty siblings on non-trivial tree
+    let p0_none: Proof = Proof.new(.Sha256, 0, 7, [])
+    assert is_err(try { p0_none.verify(t7.head(), d0)? }, Error.InvalidProofLength { expected: 3, actual: 0 })
+
+    // Trailing extra sibling on leaf 0
+    let p0_long: Proof = p0.clone()
+    p0_long.siblings.push(t7.root())
+    assert is_err(try { p0_long.verify(t7.head(), d0)? }, Error.InvalidProofLength { expected: 3, actual: 4 })
+
+    // Leaf 6 in 7-leaf tree has depth 2; supplying 3 siblings must fail
+    let p6: Proof = t7.proof(6)?
+    let d6: [u8] = "d6"
+    let p6_long: Proof = p6.clone()
+    p6_long.siblings.push(Digest.zero())
+    assert is_err(try { p6_long.verify(t7.head(), d6)? }, Error.InvalidProofLength { expected: 2, actual: 3 })
+}
+
+test "tampered siblings, leaf payload, index, tree size, root, and algorithm are rejected" {
+    let leaves: [str; 7] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6"]
+    let tree: Tree = Tree.from_strs(.Sha256, leaves)
+    let head: TreeHead = tree.head()
+    let root: Digest = tree.root()
+    let p3: Proof = tree.proof(3)?
+    let d3: [u8] = "d3"
+
+    // 1. Single-bit flip in every sibling (first, middle, last byte)
+    for s in 0..p3.siblings.len() {
+        let byte_positions: [u64; 3] = [0, 15, 31]
+        for bp in 0..3 {
+            let bad: Proof = p3.clone()
+            let cur: Digest = bad.siblings[s]
+            let _ = try { bad.siblings.set(s, flip_bit(cur, byte_positions[bp], 0x01u8))? }
+            assert is_err(try { bad.verify(head, d3)? }, Error.RootMismatch)
+        }
+    }
+
+    // 2. Swapped adjacent siblings
+    let swapped: Proof = p3.clone()
+    swapped.siblings.swap(0, 1)
+    assert is_err(try { swapped.verify(head, d3)? }, Error.RootMismatch)
+
+    // 3. Reversed sibling order
+    let rev: Proof = p3.clone()
+    rev.siblings.reverse()
+    assert is_err(try { rev.verify(head, d3)? }, Error.RootMismatch)
+
+    // 4. Wrong leaf payload (bit flip, length extension, empty)
+    let d3_bad: [u8] = "d4"
+    let d3_ext: [u8] = "d3 "
+    let empty_b: [u8; 0] = []
+    assert is_err(try { p3.verify(head, d3_bad)? }, Error.RootMismatch)
+    assert is_err(try { p3.verify(head, d3_ext)? }, Error.RootMismatch)
+    assert is_err(try { p3.verify(head, empty_b)? }, Error.RootMismatch)
+
+    // 5. Wrong leaf_index
+    let bad_idx: Proof = p3.clone()
+    bad_idx.leaf_index = 2
+    assert is_err(try { bad_idx.verify(head, d3)? }, Error.RootMismatch)
+    assert is_err(try { p3.verify_at(head, 2, d3)? }, Error.LeafIndexMismatch { expected: 2, actual: 3 })
+
+    // 6. Wrong tree_size
+    let bad_sz4: Proof = p3.clone()
+    bad_sz4.tree_size = 4
+    assert is_err(try { bad_sz4.verify(head, d3)? }, Error.TreeSizeMismatch { expected: 7, actual: 4 })
+    let head4: TreeHead = TreeHead { alg: .Sha256, tree_size: 4, root }
+    assert is_err(try { bad_sz4.verify(head4, d3)? }, Error.InvalidProofLength { expected: 2, actual: 3 })
+
+    // 7. Wrong expected root (1-bit flip in first and last bytes, empty tree root)
+    assert is_err(try { p3.verify(TreeHead { root: flip_bit(root, 0, 0x80u8), ..head }, d3)? }, Error.RootMismatch)
+    assert is_err(try { p3.verify(TreeHead { root: flip_bit(root, 31, 0x01u8), ..head }, d3)? }, Error.RootMismatch)
+    assert is_err(try { p3.verify(TreeHead { root: HashAlg.Sha256.empty_root(), ..head }, d3)? }, Error.RootMismatch)
+
+    // 8. Algorithm mismatch (pinned head vs proof)
+    let b3_head: TreeHead = TreeHead { alg: .Blake3, tree_size: 7, root }
+    assert is_err(try { p3.verify(b3_head, d3)? }, Error.AlgorithmMismatch { expected: .Blake3, actual: .Sha256 })
+    assert is_err(try { p3.verify_at(b3_head, 3, d3)? }, Error.AlgorithmMismatch { expected: .Blake3, actual: .Sha256 })
+    assert is_err(
+        try { p3.verify_leaf_hash_at(b3_head, 3, HashAlg.Sha256.hash_leaf(d3))? },
+        Error.AlgorithmMismatch { expected: .Blake3, actual: .Sha256 },
+    )
+    let wrong_alg: Proof = p3.clone()
+    wrong_alg.alg = .Blake3
+    assert is_err(try { wrong_alg.verify(b3_head, d3)? }, Error.RootMismatch)
+}
+
+test "Digest.from_bytes and Digest.from_hex reject malformed inputs" {
+    let empty: [u8; 0] = []
+    let short31: [u8; 31] = [0u8; 31]
+    let long33: [u8; 33] = [0u8; 33]
+    assert (try { Digest.from_bytes(empty)? }) == .Err(Error.InvalidDigestLength { actual: 0 })
+    assert (try { Digest.from_bytes(short31)? }) == .Err(Error.InvalidDigestLength { actual: 31 })
+    assert (try { Digest.from_bytes(long33)? }) == .Err(Error.InvalidDigestLength { actual: 33 })
+
+    let ok32: [u8; 32] = [0xabu8; 32]
+    let d: Digest = Digest.from_bytes(ok32)?
+    assert d.bytes[0] == 0xabu8 && d.bytes[31] == 0xabu8
+
+    assert (try { Digest.from_hex("")? }) == .Err(Error.InvalidHex { at: 0 })
+    assert (try { Digest.from_hex("abcd")? }) == .Err(Error.InvalidHex { at: 4 })
+    assert (try { Digest.from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85")? }) == .Err(Error.InvalidHex { at: 63 })
+    assert (try { Digest.from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8550")? }) == .Err(Error.InvalidHex { at: 65 })
+    assert (try { Digest.from_hex("g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")? }) == .Err(Error.InvalidHex { at: 0 })
+    assert (try { Digest.from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85z")? }) == .Err(Error.InvalidHex { at: 63 })
+
+    let upper: Digest = Digest.from_hex("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")?
+    assert upper == HashAlg.Sha256.empty_root()
+    assert upper.to_hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "Proof.decode strictly rejects malformed binary wire encodings" {
+    let tree: Tree = Tree.from_strs(.Sha256, ["d0", "d1", "d2", "d3", "d4", "d5", "d6"])
+    let p: Proof = tree.proof(4)?
+    let valid: Vec<u8> = p.encode()?
+    assert valid.len() == 116
+    let decoded: Proof = Proof.decode(valid.view_of())?
+    assert decoded == p
+
+    // 1. Empty and truncated headers
+    let empty: [u8; 0] = []
+    assert (try { Proof.decode(empty)? }) == .Err(Error.MalformedEncoding { at: 0 })
+    assert (try { Proof.decode(valid.view_of()[0..19])? }) == .Err(Error.MalformedEncoding { at: 19 })
+
+    // 2. Bad version tag
+    let bad_ver: Vec<u8> = valid.clone()
+    let _ = try { bad_ver.set(0, 0x02u8)? }
+    assert (try { Proof.decode(bad_ver.view_of())? }) == .Err(Error.MalformedEncoding { at: 0 })
+
+    // 3. Unknown algorithm tag
+    let bad_alg: Vec<u8> = valid.clone()
+    let _ = try { bad_alg.set(1, 0x99u8)? }
+    assert (try { Proof.decode(bad_alg.view_of())? }) == .Err(Error.MalformedEncoding { at: 1 })
+
+    // 4. tree_size == 0 in wire header
+    let bad_empty: Vec<u8> = valid.clone()
+    for i in 10..18 { let _ = try { bad_empty.set(i, 0u8)? } }
+    assert (try { Proof.decode(bad_empty.view_of())? }) == .Err(Error.EmptyTree)
+
+    // 5. leaf_index >= tree_size in wire header (leaf_index = 7, tree_size = 7)
+    let bad_oob: Vec<u8> = valid.clone()
+    let _ = try { bad_oob.set(9, 7u8)? }
+    assert (try { Proof.decode(bad_oob.view_of())? }) == .Err(Error.IndexOutOfRange { index: 7, tree_size: 7 })
+
+    // 6. sibling_count > MAX_PROOF_DEPTH (65 and 65535)
+    let bad_huge: Vec<u8> = valid.clone()
+    let _ = try { bad_huge.set(18, 0u8)? }
+    let _ = try { bad_huge.set(19, 65u8)? }
+    assert (try { Proof.decode(bad_huge.view_of())? }) == .Err(Error.MalformedEncoding { at: 18 })
+
+    let bad_u16max: Vec<u8> = valid.clone()
+    let _ = try { bad_u16max.set(18, 0xffu8)? }
+    let _ = try { bad_u16max.set(19, 0xffu8)? }
+    assert (try { Proof.decode(bad_u16max.view_of())? }) == .Err(Error.MalformedEncoding { at: 18 })
+
+    // 7. Declared sibling_count disagrees with expected_proof_len(4, 7) == 3
+    let bad_cnt: Vec<u8> = valid.clone()
+    let _ = try { bad_cnt.set(19, 2u8)? }
+    assert (try { Proof.decode(bad_cnt.view_of())? }) == .Err(Error.InvalidProofLength { expected: 3, actual: 2 })
+
+    // 8. Truncated sibling body (1 byte short and 32 bytes short)
+    assert (try { Proof.decode(valid.view_of()[0..115])? }) == .Err(Error.MalformedEncoding { at: 115 })
+    assert (try { Proof.decode(valid.view_of()[0..84])? }) == .Err(Error.MalformedEncoding { at: 84 })
+
+    // 9. Trailing garbage bytes (1 extra byte and 32 extra bytes)
+    let trailing1: Vec<u8> = valid.clone()
+    trailing1.push(0x00u8)
+    assert (try { Proof.decode(trailing1.view_of())? }) == .Err(Error.MalformedEncoding { at: 116 })
+
+    let trailing32: Vec<u8> = valid.clone()
+    for _ in 0..32 { trailing32.push(0x42u8) }
+    assert (try { Proof.decode(trailing32.view_of())? }) == .Err(Error.MalformedEncoding { at: 116 })
+}
+
+// --- Zero-allocation and single-allocation regression tests ---
+
+@budget(max_heap_allocs: 0)
+priv fn hash_and_root_zero_alloc(alg: HashAlg, a: [u8], b: [u8], c: [u8]) -> Digest {
+    let rh: RootHasher = RootHasher.new(alg)
+    rh.push_leaf(a)
+    rh.push_leaf(b)
+    rh.push_leaf(c)
+    rh.root()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_zero_alloc(p: Proof, head: TreeHead, idx: u64, leaf: [u8]) -> bool {
+    (try { p.verify_at(head, idx, leaf)? }) is .Ok(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_presized_zero_alloc(move b: Builder) -> Tree {
+    b.finish()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_leaf_zero_alloc(alg: HashAlg, data: [u8]) -> Digest {
+    alg.hash_leaf(data)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_from_leaf_hashes_zero_alloc(alg: HashAlg, leaves: [Digest]) -> Digest {
+    root_from_leaf_hashes(alg, leaves)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_from_strs_zero_alloc(alg: HashAlg, leaves: [str]) -> Digest {
+    root_from_strs(alg, leaves)
+}
+
+test "hashing, RootHasher, Proof.verify_at, and presized Builder.finish perform zero heap allocations" {
+    let a: [u8] = "alpha"
+    let b: [u8] = "beta"
+    let c: [u8] = "gamma"
+
+    let r_sha: Digest = hash_and_root_zero_alloc(.Sha256, a, b, c)
+    let t_sha: Tree = Tree.from_strs(.Sha256, ["alpha", "beta", "gamma"])
+    assert r_sha == t_sha.root()
+
+    let r_b3: Digest = hash_and_root_zero_alloc(.Blake3, a, b, c)
+    let t_b3: Tree = Tree.from_strs(.Blake3, ["alpha", "beta", "gamma"])
+    assert r_b3 == t_b3.root()
+
+    let p_sha: Proof = t_sha.proof(1)?
+    assert verify_zero_alloc(p_sha, t_sha.head(), 1, b)
+
+    let p_b3: Proof = t_b3.proof(2)?
+    assert verify_zero_alloc(p_b3, t_b3.head(), 2, c)
+
+    // Pre-sized Builder.with_capacity + push_leaf + finish does 1 allocation total (0 in finish)
+    let before: u64 = std.perf.heap_allocs()
+    let bld: Builder = Builder.with_capacity(.Sha256, 17)
+    for i in 0..17 {
+        let leaf: [u8; 4] = [i.to_u8(), 1u8, 2u8, 3u8]
+        bld.push_leaf(leaf)
+    }
+    let after_push: u64 = std.perf.heap_allocs()
+    let built: Tree = finish_presized_zero_alloc(move bld)
+    let after_finish: u64 = std.perf.heap_allocs()
+    assert after_push - before == 1
+    assert after_finish - after_push == 0
+    assert built.len() == 17
+
+    // Tree.from_leaf_hashes builds the entire tree in exactly 1 allocation
+    let hashes: [Digest; 7] = [
+        HashAlg.Sha256.hash_leaf(a),
+        HashAlg.Sha256.hash_leaf(b),
+        HashAlg.Sha256.hash_leaf(c),
+        HashAlg.Sha256.hash_leaf(a),
+        HashAlg.Sha256.hash_leaf(b),
+        HashAlg.Sha256.hash_leaf(c),
+        HashAlg.Sha256.hash_leaf(a),
+    ]
+    let h_before: u64 = std.perf.heap_allocs()
+    let from_h: Tree = Tree.from_leaf_hashes(.Sha256, hashes)
+    let h_after: u64 = std.perf.heap_allocs()
+    assert h_after - h_before == 1
+    assert from_h.len() == 7
+
+    // hash_leaf zero-alloc across stack-fast-path and streaming boundaries (127, 128, 1023, 1024)
+    let big: Vec<u8> = Vec.with_capacity(1024)
+    for i in 0..1024u64 {
+        big.push(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+    }
+    let algs: [HashAlg; 2] = [.Sha256, .Blake3]
+    let lens: [u64; 4] = [127u64, 128u64, 1023u64, 1024u64]
+    let strs: [str; 5] = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    let big_str_buf: str = std.text.repeat("x", 200u64)
+    let long_strs: [str; 2] = [big_str_buf, "tail"]
+    for ai in 0..2u64 {
+        let alg: HashAlg = algs[ai]
+        for li in 0..4u64 {
+            let slice: [u8] = big.view_of()[0..lens[li]]
+            assert hash_leaf_zero_alloc(alg, slice) == alg.hash_leaf(slice)
+        }
+        let alg_hashes: [Digest; 5] = [
+            alg.hash_leaf("alpha"),
+            alg.hash_leaf("beta"),
+            alg.hash_leaf("gamma"),
+            alg.hash_leaf("delta"),
+            alg.hash_leaf("epsilon"),
+        ]
+        let t_alg: Tree = Tree.from_leaf_hashes(alg, alg_hashes)
+        assert root_from_leaf_hashes_zero_alloc(alg, alg_hashes) == t_alg.root()
+        assert root_from_strs_zero_alloc(alg, strs) == t_alg.root()
+        assert root_from_strs_zero_alloc(alg, long_strs) == Tree.from_strs(alg, long_strs).root()
+    }
+}
+
+test "remaining public API surface: Show, empty constructors, Builder, compute_root, single-leaf & BLAKE3 wire codec" {
+    // Digest Show matches to_hex
+    let r0: Digest = HashAlg.Sha256.empty_root()
+    let shown: str = ""
+    std.Show.show(r0, mut shown)
+    assert shown == r0.to_hex()
+
+    // Empty constructors
+    let empty_hashes: [Digest; 0] = []
+    let empty_strs: [str; 0] = []
+    assert Tree.from_leaf_hashes(.Sha256, empty_hashes).is_empty()
+    assert Tree.from_strs(.Blake3, empty_strs).is_empty()
+    assert root_from_leaf_hashes(.Sha256, empty_hashes) == r0
+    assert Builder.with_capacity(.Sha256, 0).finish().is_empty()
+
+    // Builder getters and push_leaf_hash
+    let b: Builder = Builder.new(.Blake3)
+    assert b.alg() == .Blake3
+    assert b.is_empty()
+    assert b.len() == 0
+    let leaf0: [u8] = "only-leaf"
+    let h0: Digest = HashAlg.Blake3.hash_leaf(leaf0)
+    b.push_leaf_hash(h0)
+    assert !b.is_empty()
+    assert b.len() == 1
+    let tree: Tree = b.finish()
+    assert tree.root() == h0
+
+    // RootHasher.alg
+    let rh: RootHasher = RootHasher.new(.Blake3)
+    assert rh.alg() == .Blake3
+    rh.push_leaf_hash(h0)
+    assert rh.root() == h0
+
+    // Single-leaf BLAKE3 proof compute_root & wire round-trip (20 bytes, 0 siblings)
+    let p: Proof = tree.proof(0)?
+    let computed: Digest = p.compute_root(leaf0)?
+    assert computed == h0
+    let wire: Vec<u8> = p.encode()?
+    assert wire.len() == 20
+    let decoded: Proof = Proof.decode(wire.view_of())?
+    assert decoded == p
+    assert (try { decoded.verify_at(tree.head(), 0, leaf0)? }) is .Ok(_)
+
+    // README example check (str -> [u8] coercion on push_leaf and verify_at)
+    let ex: Builder = Builder.new(.Sha256)
+    ex.push_leaf("record-0")
+    ex.push_leaf("record-1")
+    ex.push_leaf("record-2")
+    let ex_tree: Tree = ex.finish()
+    let ex_head: TreeHead = ex_tree.head()
+    let ex_proof: Proof = ex_tree.proof(1)?
+    let ex_wire: Vec<u8> = ex_proof.encode()?
+    let ex_dec: Proof = Proof.decode(ex_wire.view_of())?
+    assert (try { ex_dec.verify_at(ex_head, 1, "record-1")? }) is .Ok(_)
+}
+
+priv fn make_synth_digest(seed: u64) -> Digest {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = (seed & 0xffu64).to_u8()
+    b[15] = ((seed * 17u64 + 3u64) & 0xffu64).to_u8()
+    b[31] = ((seed ^ 0xa5u64) & 0xffu64).to_u8()
+    Digest { bytes: b }
+}
+
+priv fn make_synth_siblings(count: u64, base: u64) -> Vec<Digest> {
+    let out: Vec<Digest> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(make_synth_digest(base + i))
+    }
+    out
+}
+
+@budget(max_steps: 256)
+priv fn compute_root_step_bounded(p: Proof, leaf_data: [u8]) -> Result<Digest, Error> {
+    try { p.compute_root(leaf_data)? }
+}
+
+test "Proof.eq covers every field and compute_root validates shape before hashing" {
+    let base: Proof = Proof.new(.Sha256, 3u64, 7u64, make_synth_siblings(3u64, 1u64))
+    let same: Proof = Proof.new(.Sha256, 3u64, 7u64, make_synth_siblings(3u64, 1u64))
+    assert base == same
+    assert !(base != same)
+
+    assert base != Proof.new(.Blake3, 3u64, 7u64, make_synth_siblings(3u64, 1u64))
+    assert base != Proof.new(.Sha256, 2u64, 7u64, make_synth_siblings(3u64, 1u64))
+    assert base != Proof.new(.Sha256, 3u64, 8u64, make_synth_siblings(3u64, 1u64))
+    assert base != Proof.new(.Sha256, 3u64, 7u64, make_synth_siblings(2u64, 1u64))
+    assert base != Proof.new(.Sha256, 3u64, 7u64, make_synth_siblings(4u64, 1u64))
+
+    let diff_first: Vec<Digest> = make_synth_siblings(3u64, 1u64)
+    diff_first[0] = make_synth_digest(99u64)
+    assert base != Proof.new(.Sha256, 3u64, 7u64, move diff_first)
+
+    let diff_bit: Vec<Digest> = make_synth_siblings(3u64, 1u64)
+    let last_b: [u8; 32] = make_synth_digest(3u64).bytes
+    last_b[31] = last_b[31] ^ 0x01u8
+    diff_bit[2] = Digest { bytes: last_b }
+    assert base != Proof.new(.Sha256, 3u64, 7u64, move diff_bit)
+
+    // compute_root rejects malformed shapes before hashing: a 4096-byte leaf exceeds the
+    // 256-step budget if either SHA-256 or BLAKE3 leaf hashing runs.
+    let large_leaf: Vec<u8> = Vec.filled(4096u64, 0x42u8)
+    let large: [u8] = large_leaf.view_of()
+    for alg in [HashAlg.Sha256, HashAlg.Blake3] {
+        assert compute_root_step_bounded(Proof.new(alg, 0u64, 0u64, []), large) == .Err(Error.EmptyTree)
+        assert compute_root_step_bounded(Proof.new(alg, 7u64, 7u64, []), large) == .Err(Error.IndexOutOfRange { index: 7u64, tree_size: 7u64 })
+        assert compute_root_step_bounded(Proof.new(alg, 0u64, 4u64, make_synth_siblings(1u64, 0u64)), large) == .Err(Error.InvalidProofLength { expected: 2u64, actual: 1u64 })
+    }
+}
+
+test "Proof wire codec and compute_root handle MAX_PROOF_DEPTH (64), depth 63, and multi-byte headers" {
+    let lh: Digest = make_synth_digest(200u64)
+
+    // depth == 64: leaf_index = 0, tree_size = u64.MAX (every sibling is on the right).
+    assert (try { expected_proof_len(0u64, std.u64.MAX)? }) == .Ok(MAX_PROOF_DEPTH)
+    let sib64: Vec<Digest> = make_synth_siblings(64u64, 10u64)
+    let want64: Digest = lh
+    for i in 0..64u64 { want64 = HashAlg.Sha256.hash_node(want64, sib64[i]) }
+    let p64: Proof = Proof.new(.Sha256, 0u64, std.u64.MAX, move sib64)
+    let w64: Vec<u8> = p64.encode()?
+    assert w64.len() == 20u64 + 64u64 * 32u64
+    let hdr64: [u8; 20] = [
+        0x01u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0x00u8, 0x40u8,
+    ]
+    assert std.bytes.eq(w64.view_of()[0..20], hdr64)
+    let dec64: Proof = Proof.decode(w64.view_of())?
+    assert dec64 == p64
+    assert (try { p64.compute_root_from_leaf_hash(lh)? }) == .Ok(want64)
+    let bad64: Vec<u8> = w64.clone()
+    bad64[18] = 0u8
+    bad64[19] = 0x41u8
+    assert (try { Proof.decode(bad64.view_of())? }) == .Err(Error.MalformedEncoding { at: 18 })
+
+    // depth == 63: leaf_index = u64.MAX - 1, tree_size = u64.MAX (every sibling is on the left).
+    assert (try { expected_proof_len(std.u64.MAX - 1u64, std.u64.MAX)? }) == .Ok(63u64)
+    let sib63: Vec<Digest> = make_synth_siblings(63u64, 80u64)
+    let want63: Digest = lh
+    for i in 0..63u64 { want63 = HashAlg.Blake3.hash_node(sib63[i], want63) }
+    let p63: Proof = Proof.new(.Blake3, std.u64.MAX - 1u64, std.u64.MAX, move sib63)
+    let w63: Vec<u8> = p63.encode()?
+    assert w63.len() == 20u64 + 63u64 * 32u64
+    let hdr63: [u8; 20] = [
+        0x01u8, 0x02u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xfeu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0x00u8, 0x3fu8,
+    ]
+    assert std.bytes.eq(w63.view_of()[0..20], hdr63)
+    let dec63: Proof = Proof.decode(w63.view_of())?
+    assert dec63 == p63
+    assert (try { p63.compute_root_from_leaf_hash(lh)? }) == .Ok(want63)
+
+    // Multi-byte non-uniform big-endian header values.
+    let idx_mb: u64 = 0x0102_0304_0506_0708u64
+    let sz_mb: u64 = 0x1122_3344_5566_7788u64
+    let d_mb: u64 = expected_proof_len(idx_mb, sz_mb)?
+    assert d_mb == 61u64
+    assert d_mb > 0u64 && d_mb <= MAX_PROOF_DEPTH
+    let p_mb: Proof = Proof.new(.Sha256, idx_mb, sz_mb, make_synth_siblings(d_mb, 150u64))
+    let w_mb: Vec<u8> = p_mb.encode()?
+    assert w_mb.len() == 20u64 + d_mb * 32u64
+    let hdr_mb: [u8; 20] = [
+        0x01u8, 0x01u8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        (d_mb >> 8u64).to_u8(), (d_mb & 0xffu64).to_u8(),
+    ]
+    assert std.bytes.eq(w_mb.view_of()[0..20], hdr_mb)
+    let dec_mb: Proof = Proof.decode(w_mb.view_of())?
+    assert dec_mb == p_mb
+    let dec_mb_root: Digest = dec_mb.compute_root_from_leaf_hash(lh)?
+    let p_mb_root: Digest = p_mb.compute_root_from_leaf_hash(lh)?
+    assert dec_mb_root == p_mb_root
+}
+
+// --- Independent external vectors (blake3 1.8.7 + Python hashlib.sha256) & multi-chunk parity ---
+
+test "independent external BLAKE3 and SHA-256 vectors: leaves, nodes, CT roots 0..=8, and proofs" {
+    // Explicit 65-byte interior node vectors (0x01 || 0x00..0x1f || 0x20..0x3f) verified against
+    // Python hashlib.sha256 and Rust sha2 0.10.9 / blake3 1.8.7.
+    let d0_b: [u8; 32] = [0u8; 32]
+    let d1_b: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        d0_b[i] = i.to_u8()
+        d1_b[i] = (32u64 + i).to_u8()
+    }
+    let d0: Digest = Digest { bytes: d0_b }
+    let d1: Digest = Digest { bytes: d1_b }
+    assert HashAlg.Sha256.hash_node(d0, d1).to_hex() == "1a378704c17da31e2d05b6d121c2bb2c7d76f6ee6fa8f983e596c2d034963c57"
+    assert HashAlg.Blake3.hash_node(d0, d1).to_hex() == "0d4b63e647bc83dd9ec61dd4ecfc1cf8e2dbbd785f92680e0540928ab78ee1f0"
+
+    // Independent BLAKE3 leaf vectors (official blake3 1.8.7 crate)
+    let empty_b: [u8; 0] = []
+    assert HashAlg.Blake3.hash_leaf(empty_b).to_hex() == "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+    let l123456: [u8] = "L123456"
+    assert HashAlg.Blake3.hash_leaf(l123456).to_hex() == "ee360c0eefc24240e0d193ce14adb90ae356f0c7ed6f69792d0d4dcaac4afee6"
+
+    // Independent BLAKE3 roots for the Google CT 8-leaf input set across sizes 0..=8
+    let want_roots: [str; 9] = [
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+        "d35bd1e16b877c48d056182ad83ae459a44ae2a0c42497d73048b521b661d966",
+        "5969a72267bd42acf0b2f4d0749032d41a434c8c2d3d7969d4c5a22a1f78304d",
+        "d74b65d2a8d18d4e9c7e46d6b40e1844705cf36532ac15d205bd3fca5d2bfa58",
+        "4cb64056def39595286034a932fbb340cffda1338e639f6eaec0d9f875ef59a7",
+        "e70d89e0403cf28bab02212d5efeefa7cbeb146a4211198ec326314a6ade37d1",
+        "502bedc8e0155fea3cff11d2d479550eceb9365ec7cc0fb893a048534b4ab9b5",
+        "eed80dc82a14685b1a6607764e4c253418c4279033e89c0c6ddd7fd1717bede7",
+    ]
+    let rh: RootHasher = RootHasher.new(.Blake3)
+    for n in 0..9u64 {
+        let want: Digest = Digest.from_hex(want_roots[n])?
+        let tree: Tree = build_ct_tree(.Blake3, n)
+        assert tree.root() == want
+        assert rh.root() == want
+        assert rh.head() == tree.head()
+        if n < 8 {
+            let leaf: Vec<u8> = ct_leaf_bytes(n)
+            rh.push_leaf(leaf.view_of())
+        }
+    }
+
+    // Independent BLAKE3 inclusion proof sibling vectors for size 7 (leaves 0, 4, 6) and size 8 (leaf 5)
+    let t7: Tree = build_ct_tree(.Blake3, 7)
+    let p7_0: Proof = t7.proof(0)?
+    assert p7_0.depth() == 3
+    assert p7_0.siblings[0].to_hex() == "1ad48f49627079d806b802c74f40c39d55fe1d78b3faf0f8017aec62cec42122"
+    assert p7_0.siblings[1].to_hex() == "3bf12e606ef99ba29f992340935d9be9dad8dcb35c575e8c7ff00e14a1e94d02"
+    assert p7_0.siblings[2].to_hex() == "28ee5abcae78ac69a88340daf96bb39683430f56cb777736179d257ffeded6e3"
+
+    let p7_4: Proof = t7.proof(4)?
+    assert p7_4.depth() == 3
+    assert p7_4.siblings[0].to_hex() == "71a9755101d8629c9b950ae1672fe09db57b1f31f75a13a4e4fcab3bc54c640f"
+    assert p7_4.siblings[1].to_hex() == "17c0e84418604415b07cb60f56e202e54f03ae9bf4cb5ff94a7d2c945bb373c8"
+    assert p7_4.siblings[2].to_hex() == "d74b65d2a8d18d4e9c7e46d6b40e1844705cf36532ac15d205bd3fca5d2bfa58"
+
+    let p7_6: Proof = t7.proof(6)?
+    assert p7_6.depth() == 2
+    assert p7_6.siblings[0].to_hex() == "c05914b4ec41520d13a9b0194bd817289caf7c56f30eb20d9dbdaf425520629b"
+    assert p7_6.siblings[1].to_hex() == "d74b65d2a8d18d4e9c7e46d6b40e1844705cf36532ac15d205bd3fca5d2bfa58"
+
+    let t8: Tree = build_ct_tree(.Blake3, 8)
+    let p8_5: Proof = t8.proof(5)?
+    assert p8_5.depth() == 3
+    assert p8_5.siblings[0].to_hex() == "88880e8209cb0b3de4bc379905ceec53eb64c42e7bcbe26bac685549eb397624"
+    assert p8_5.siblings[1].to_hex() == "d607abd5bfd93555b252d5c3a967aed96db31c2f6b4c9cc223ccf8b3e43a619b"
+    assert p8_5.siblings[2].to_hex() == "d74b65d2a8d18d4e9c7e46d6b40e1844705cf36532ac15d205bd3fca5d2bfa58"
+}
+
+test "BLAKE3 multi-chunk hash_leaf matches official vectors, streaming reference, and zero-alloc across all chunk/SIMD boundaries" {
+    let payload: Vec<u8> = Vec.with_capacity(32769)
+    for i in 0..32769u64 {
+        payload.push(((i * 37u64 + 13u64) & 0xffu64).to_u8())
+    }
+    let all: [u8] = payload.view_of()
+
+    // Independent literal hex vectors computed by official blake3 1.8.7 crate
+    let pinned_lens: [u64; 17] = [
+        1023, 1024, 2047, 2048, 3071, 3072, 4094, 4095, 4096,
+        5119, 5120, 8191, 8192, 12287, 16383, 16384, 32768,
+    ]
+    let pinned_hex: [str; 17] = [
+        "c4d963970362fd985a6964b0bb2a3849a446552d43b39e97f925a95970793a23",
+        "bc3a5693b5dadc1dde0be6641a20d10a95f814605bc100f917a08b4261a75306",
+        "ceef280ead1400eb47a22c3b4375f739d719309372c3898ebf2ebc77c20fb920",
+        "f70cf2efc412068b8cfd175fd6e5931de798e8545a789a51084a9ea4a6cbb60e",
+        "9ca930a6009d020455c98f0b13ce7e02beaa4c1a3056f749fedbfac653cd4eea",
+        "25329bdbfeebaeefb68065680b832999efb443c9f564739b569e738f13241046",
+        "5dba2115a9726a0118158fb6610607bd2a1f4eb9ead1cc201537ef3a73d16694",
+        "fe687fb6240b54125ecb289442a00d5d6205e61555ec71a4d71e4ec773912f07",
+        "da208f3fb8fdfd0fa9e5ef77fd75b3283a06b431cab03544351ede023fb9a564",
+        "0f5ec9e00848963b0a1306d0168971e37071bff3215dd9ee25ecc25aed955b38",
+        "59a6cc7764cf988ee900b602dd9d406ef0323c3967839222eb061fcaa00ac236",
+        "aa3e460dbdb3649f909c5e1575ebcc354947b4d8d245698360ec80db044ede80",
+        "d5c1a9bb990713e16465ff0a438314c2cb9dbd22dbf52df5cd9aa69ac57be3f5",
+        "a6b814d3e4a1da8c2a1530dbbceca9ebd942212c00d238b877118cd002859183",
+        "20c7707ec849275f36de8eac8b3338ffdfd712b064be3aab316a82b407c9f275",
+        "1018c0dc958f7227801cb4076a3356052e5396d9c5a638b908a3e5cb929301d4",
+        "c8046454dd70ebb489e0cba6157e85bc29ff3c7d23a422d1bd067eb7ec9c2de5",
+    ]
+    for i in 0..17u64 {
+        let slice: [u8] = all[0..pinned_lens[i]]
+        let got: Digest = hash_leaf_zero_alloc(.Blake3, slice)
+        assert got.to_hex() == pinned_hex[i]
+    }
+
+    // Streaming reference parity across all +/-1 boundaries around 1/2/3/4/5/6/7/8/12/16/24/32 chunks
+    let boundaries: [u64; 32] = [
+        1022, 1023, 1024, 1025, 2046, 2047, 2048, 2049,
+        3070, 3071, 3072, 3073, 4094, 4095, 4096, 4097,
+        5118, 5119, 5120, 5121, 6143, 6144, 7167, 7168,
+        8191, 8192, 8193, 12287, 12288, 16383, 16384, 32769,
+    ]
+    let prefix: [u8; 1] = [LEAF_PREFIX]
+    for i in 0..32u64 {
+        let slice: [u8] = all[0..boundaries[i]]
+        let hb: std.hash.Blake3 = std.hash.Blake3.new()
+        hb.update(prefix)
+        hb.update(slice)
+        let want: Digest = Digest { bytes: hb.finish() }
+        assert hash_leaf_zero_alloc(.Blake3, slice) == want
+    }
+}
+
+priv fn oracle_expected_proof_len(leaf_index: u64, tree_size: u64) -> u64 {
+    let fn_idx: u64 = leaf_index
+    let sn: u64 = tree_size - 1
+    let depth: u64 = 0
+    while sn != 0 {
+        depth += 1
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            while fn_idx != 0 && (fn_idx & 1) == 0 {
+                fn_idx >>= 1
+                sn >>= 1
+            }
+        }
+        fn_idx >>= 1
+        sn >>= 1
+    }
+    depth
+}
+
+test "O(1) expected_proof_len matches RFC 9162 bit-loop reference exhaustively" {
+    for n in 1..66u64 {
+        for m in 0..n {
+            let want: u64 = oracle_expected_proof_len(m, n)
+            assert (try { expected_proof_len(m, n)? }) == .Ok(want)
+        }
+    }
+    let big_sizes: [u64; 6] = [127, 128, 129, 255, 256, 257]
+    for si in 0..6u64 {
+        let n: u64 = big_sizes[si]
+        for m in 0..n {
+            let want: u64 = oracle_expected_proof_len(m, n)
+            assert (try { expected_proof_len(m, n)? }) == .Ok(want)
+        }
+    }
+    let extreme_pairs: [(u64, u64); 10] = [
+        (0u64, 1u64 << 62),
+        ((1u64 << 62) - 1u64, 1u64 << 62),
+        (1u64 << 62, (1u64 << 62) + 1u64),
+        (0u64, 1u64 << 63),
+        ((1u64 << 63) - 1u64, 1u64 << 63),
+        (1u64 << 63, (1u64 << 63) + 1u64),
+        (0u64, std.u64.MAX),
+        (std.u64.MAX - 1u64, std.u64.MAX),
+        (0x5555_5555_5555_5555u64, 0xaaaa_aaaa_aaaa_aaaau64),
+        (0x0102_0304_0506_0708u64, 0x1122_3344_5566_7788u64),
+    ]
+    for i in 0..10u64 {
+        let (m, n) = extreme_pairs[i]
+        let want: u64 = oracle_expected_proof_len(m, n)
+        assert (try { expected_proof_len(m, n)? }) == .Ok(want)
+    }
+}
+
+test "odd-size, empty-tree, reset, and 6-way streaming parity across SHA-256 and BLAKE3" {
+    let algs: [HashAlg; 2] = [.Sha256, .Blake3]
+    let reset_sizes: [u64; 7] = [0, 7, 1, 3, 5, 9, 0]
+    let parity_sizes: [u64; 14] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33]
+
+    for ai in 0..2u64 {
+        let alg: HashAlg = algs[ai]
+
+        // Reset across odd -> singleton -> odd -> odd -> empty transitions with distinct payloads
+        let rh: RootHasher = RootHasher.new(alg)
+        for ri in 0..7u64 {
+            let n: u64 = reset_sizes[ri]
+            rh.reset()
+            assert rh.is_empty()
+            assert rh.len() == 0
+            assert rh.root() == alg.empty_root()
+            let b: Builder = Builder.new(alg)
+            for j in 0..n {
+                let item: [u8; 4] = [ri.to_u8(), j.to_u8(), (j * 13u64).to_u8(), 0x5au8]
+                // Interleave push_leaf and push_leaf_hash
+                if (j & 1) == 0 {
+                    rh.push_leaf(item)
+                    b.push_leaf(item)
+                } else {
+                    let h: Digest = alg.hash_leaf(item)
+                    rh.push_leaf_hash(h)
+                    b.push_leaf_hash(h)
+                }
+            }
+            let tree: Tree = b.finish()
+            assert rh.len() == n
+            assert rh.is_empty() == (n == 0)
+            assert rh.root() == tree.root()
+            assert rh.head() == tree.head()
+        }
+
+        // Full 6-way parity across empty, singleton, pair, odd, and power-of-two sizes
+        for si in 0..14u64 {
+            let n: u64 = parity_sizes[si]
+            let strs: Vec<str> = Vec.with_capacity(n)
+            let hashes: Vec<Digest> = Vec.with_capacity(n)
+            let b_uncap: Builder = Builder.new(alg)
+            let b_cap: Builder = Builder.with_capacity(alg, n)
+            let stream: RootHasher = RootHasher.new(alg)
+            for j in 0..n {
+                let s: str = "leaf-$j"
+                hashes.push(alg.hash_leaf(s))
+                b_uncap.push_leaf(s)
+                b_cap.push_leaf(s)
+                stream.push_leaf(s)
+                strs.push(move s)
+            }
+            let t_hashes: Tree = Tree.from_leaf_hashes(alg, hashes.view_of())
+            let t_strs: Tree = Tree.from_strs(alg, strs.view_of())
+            let t_uncap: Tree = b_uncap.finish()
+            let t_cap: Tree = b_cap.finish()
+            let r_hashes: Digest = root_from_leaf_hashes(alg, hashes.view_of())
+            let r_strs: Digest = root_from_strs(alg, strs.view_of())
+
+            assert t_hashes.head() == t_strs.head()
+            assert t_hashes.head() == t_uncap.head()
+            assert t_hashes.head() == t_cap.head()
+            assert t_hashes.head() == stream.head()
+            assert t_hashes.root() == r_hashes
+            assert t_hashes.root() == r_strs
+        }
+    }
+}

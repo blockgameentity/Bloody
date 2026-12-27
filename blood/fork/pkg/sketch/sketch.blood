@@ -1,0 +1,169 @@
+/// `sketch`: probabilistic data structures and streaming sketches in pure Blood.
+///
+/// Provides five deterministic, zero-`unsafe`, capability-free (`caps: []`) structures:
+/// - [[Bloom]]: 512-bit cache-line blocked Bloom filter (split-block fast path + general `k`-probe block)
+/// - [[Cuckoo]]: SWAR-accelerated Cuckoo filter supporting deletion (`Bits8` / `Bits12` / `Bits16`)
+/// - [[HyperLogLog]]: HyperLogLog with O(1) HIP estimation, Ertl unbiased tau/sigma merged estimation, and SIMD merge
+/// - [[CountMin]]: Count-Min Sketch with single-hash Lemire range reduction and conservative update
+/// - [[Kll]]: KLL quantile sketch with contiguous level storage, exact `(2/3)^d` capacities, and streaming merge
+namespace sketch
+
+/// Typed failure modes shared across all `sketch` data structures and wire codecs.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Parameter value is outside its valid domain (e.g. `fpr <= 0.0 || fpr >= 1.0`, `k < 8`, `precision < 4 || precision > 18`).
+    InvalidParameter,
+    /// Two sketches cannot be combined because their dimensions, seeds, or parameters differ.
+    IncompatibleSketch,
+    /// Cuckoo filter could not relocate fingerprints within the kick limit; state is unchanged.
+    FilterFull,
+    /// Query requires at least one inserted item (e.g. `Kll.quantile` on an empty sketch).
+    EmptySketch,
+    /// Quantile rank is outside `[0.0, 1.0]` or is NaN.
+    InvalidQuantile,
+    /// Split points passed to `cdf` / `pmf` are non-monotonic or contain NaN.
+    InvalidSplitPoints,
+    /// Serialized byte buffer has an invalid magic/version, truncated payload, trailing bytes, or corrupted header.
+    MalformedEncoding { at: u64 },
+    /// Operation would overflow the sketch's 64-bit observation counter (`u64.MAX`); state is unchanged.
+    CountOverflow,
+}
+
+// --- Shared fast deterministic hashing (128-bit multiply-xor-fold, zero-alloc) ---
+
+priv const HASH_C0: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const HASH_C1: u64 = 0xbf58_476d_1ce4_e5b9u64
+priv const HASH_C2: u64 = 0x94d0_49bb_1331_11ebu64
+priv const HASH_C3: u64 = 0xd6e8_feb8_6659_fd93u64
+priv const HASH_C4: u64 = 0xa24b_aed4_963e_e407u64
+priv const HASH_C5: u64 = 0x9fb2_1c65_1e98_df25u64
+
+/// 128-bit multiply-and-XOR-fold (`lo ^ hi`), single `mul` + `umulh` on arm64/x86-64.
+@inline(always)
+@overflow(wrap)
+priv fn mum(a: u64, b: u64) -> u64 {
+    let w: std.u64.Wide = a.mul_wide(b)
+    w.lo ^ w.hi
+}
+
+/// Fast, deterministic 64-bit hash of a `u64` key under `seed` with full avalanche.
+@inline(always)
+@overflow(wrap)
+pub fn hash64_u64(key: u64, seed: u64) -> u64 {
+    let a: u64 = mum(key ^ (seed ^ HASH_C0), HASH_C1)
+    mum(a ^ HASH_C2, a ^ HASH_C3)
+}
+
+/// Fast, deterministic 128-bit hash `(h1, h2)` of a `u64` key under `seed`.
+@inline(always)
+@overflow(wrap)
+pub fn hash128_u64(key: u64, seed: u64) -> (u64, u64) {
+    let s: u64 = seed ^ HASH_C0
+    let w1: std.u64.Wide = (key ^ s).mul_wide(HASH_C1)
+    let m1: u64 = w1.lo ^ w1.hi
+    let w2: std.u64.Wide = (m1 ^ HASH_C2).mul_wide(w1.lo ^ HASH_C3)
+    let h1: u64 = w2.lo ^ w2.hi
+    let h2: u64 = mum(m1 ^ HASH_C4, w2.hi ^ HASH_C5)
+    (h1, h2)
+}
+
+/// Core wyhash-style byte sponge returning `(a, b, seed_state)` before finalization.
+@inline(always)
+@overflow(wrap)
+priv fn hash_bytes_core(data: [u8], seed_in: u64) -> (u64, u64, u64) {
+    let n: u64 = data.len
+    let s: u64 = seed_in ^ mum(seed_in ^ HASH_C0, HASH_C1)
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    if n <= 16u64 {
+        if n >= 4u64 {
+            if n <= 8u64 {
+                a = std.bytes.load_u32_le(data, 0u64).to_u64()
+                b = std.bytes.load_u32_le(data, n - 4u64).to_u64()
+            } else {
+                a = std.bytes.load_u64_le(data, 0u64)
+                b = std.bytes.load_u64_le(data, n - 8u64)
+            }
+        } else if n > 0u64 {
+            a = (data[0u64].to_u64() << 16u64)
+                | (data[n >> 1u64].to_u64() << 8u64)
+                | data[n - 1u64].to_u64()
+        }
+        return (a, b, s)
+    }
+    let i: u64 = 0u64
+    if n > 48u64 {
+        let s1: u64 = s
+        let s2: u64 = s
+        while i + 48u64 < n {
+            s = mum(std.bytes.load_u64_le(data, i) ^ HASH_C1, std.bytes.load_u64_le(data, i + 8u64) ^ s)
+            s1 = mum(std.bytes.load_u64_le(data, i + 16u64) ^ HASH_C2, std.bytes.load_u64_le(data, i + 24u64) ^ s1)
+            s2 = mum(std.bytes.load_u64_le(data, i + 32u64) ^ HASH_C3, std.bytes.load_u64_le(data, i + 40u64) ^ s2)
+            i += 48u64
+        }
+        s = s ^ s1 ^ s2
+    }
+    while i + 16u64 < n {
+        s = mum(std.bytes.load_u64_le(data, i) ^ HASH_C1, std.bytes.load_u64_le(data, i + 8u64) ^ s)
+        i += 16u64
+    }
+    a = std.bytes.load_u64_le(data, n - 16u64)
+    b = std.bytes.load_u64_le(data, n - 8u64)
+    (a, b, s)
+}
+
+/// Fast, deterministic 64-bit hash of a byte slice under `seed`.
+@inline
+@overflow(wrap)
+pub fn hash64_bytes(data: [u8], seed: u64) -> u64 {
+    let (a, b, s): (u64, u64, u64) = hash_bytes_core(data, seed)
+    let x: u64 = mum(a ^ HASH_C1, b ^ s)
+    mum(x ^ HASH_C0, data.len ^ HASH_C2)
+}
+
+/// Fast, deterministic 128-bit hash `(h1, h2)` of a byte slice under `seed`.
+@inline
+@overflow(wrap)
+pub fn hash128_bytes(data: [u8], seed: u64) -> (u64, u64) {
+    let (a, b, s): (u64, u64, u64) = hash_bytes_core(data, seed)
+    let w1: std.u64.Wide = (a ^ HASH_C1).mul_wide(b ^ s)
+    let m1: u64 = w1.lo ^ w1.hi
+    let h1: u64 = mum(m1 ^ HASH_C0, data.len ^ HASH_C2)
+    let h2: u64 = mum(w1.lo ^ HASH_C3, (w1.hi ^ data.len) ^ HASH_C4)
+    (h1, h2)
+}
+
+// --- Shared little-endian wire encoding helpers ---
+
+priv fn wire_push_f64(mut out: Vec<u8>, v: f64) {
+    out.push_u64_le(v.to_bits())
+}
+
+priv fn wire_read_u16(bytes: [u8], at: u64) -> u16 fails { Error } {
+    if at + 2u64 > bytes.len { fail Error.MalformedEncoding { at } }
+    std.bytes.load_u16_le(bytes, at)
+}
+
+priv fn wire_read_u32(bytes: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4u64 > bytes.len { fail Error.MalformedEncoding { at } }
+    std.bytes.load_u32_le(bytes, at)
+}
+
+priv fn wire_read_u64(bytes: [u8], at: u64) -> u64 fails { Error } {
+    if at + 8u64 > bytes.len { fail Error.MalformedEncoding { at } }
+    std.bytes.load_u64_le(bytes, at)
+}
+
+priv fn wire_read_f64(bytes: [u8], at: u64) -> f64 fails { Error } {
+    std.f64.from_bits(wire_read_u64(bytes, at)?)
+}
+
+priv fn wire_check_magic(bytes: [u8], m0: u8, m1: u8, m2: u8, m3: u8, version: u8) fails { Error } {
+    if bytes.len < 5u64 { fail Error.MalformedEncoding { at: 0u64 } }
+    if bytes[0u64] != m0 || bytes[1u64] != m1 || bytes[2u64] != m2 || bytes[3u64] != m3 {
+        fail Error.MalformedEncoding { at: 0u64 }
+    }
+    if bytes[4u64] != version {
+        fail Error.MalformedEncoding { at: 4u64 }
+    }
+}

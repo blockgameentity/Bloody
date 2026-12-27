@@ -1,0 +1,195 @@
+/// jq keeps the identity of a value read through `as`. In Blood a binding
+/// owns a copy, so recover only identities proved by the selector syntax.
+namespace bjq;
+
+@derive(Copy)
+priv enum ReadOrigin {
+    Frame,              // No proof beyond the value in the lexical frame.
+    Input,              // The bound value is the current `.`.
+    Selected,           // It is the tracked path value, even after a detached result.
+    Selector(NodeId),   // Repeating this static selector reads the binding.
+}
+
+priv fn read_origin(ast: Ast, id: NodeId) -> ReadOrigin {
+    if id.raw < ast.origins.len() { ast.origins[id.raw] } else { .Frame }
+}
+
+@derive(Copy)
+priv struct ReadSite {
+    priv id: NodeId,
+    priv levels: u64,
+    // Matched prefix length in the binding's static selector.
+    priv dot: Option<u64>,
+    priv tracked: Option<u64>,
+}
+
+priv fn ReadSite.for_node(site: ReadSite, id: NodeId) -> ReadSite {
+    ReadSite { id, levels: site.levels, dot: site.dot, tracked: site.tracked }
+}
+
+priv fn ReadSite.value(site: ReadSite, id: NodeId) -> ReadSite {
+    ReadSite { id, levels: site.levels, dot: site.dot, tracked: .None }
+}
+
+priv fn ReadSite.path(site: ReadSite, id: NodeId) -> ReadSite {
+    ReadSite { id, levels: site.levels, dot: site.dot, tracked: site.dot }
+}
+
+/// Pipes pass values forward. Only a path step advances the tracked
+/// selection. Detached value steps change `.` without moving that selection.
+priv fn advance_read(ast: Ast, steps: Vec<NodeId>, id: NodeId, mut site: ReadSite) {
+    let step = infallible_read(ast, id)
+    match ast.nodes[step.raw] {
+        .Identity | .Call { op: .Debug | .Stderr | .Select, .. } => (),
+        .Field { .. } | .Index { .. } => {
+            let matched: Option<u64> = if site.dot is .Some(n) && n < steps.len() &&
+                same_read_step(ast.nodes[step.raw], ast.nodes[steps[steps.len() - n - 1].raw]) {
+                .Some(n + 1)
+            } else { .None }
+            site.dot = matched
+            if site.tracked is .Some { site.tracked = matched }
+        },
+        .EnvVar { levels, slot } => {
+            site.dot = if levels == site.levels && slot == 0 { .Some(steps.len()) } else { .None }
+        },
+        .Literal { .. } | .Var { .. } | .Object { .. } | .Array { .. }
+            | .Assign { op: .Set, .. } | .Del { .. } | .FreshLabel => site.dot = .None,
+        .Negate { operand } => {
+            site.dot = .None
+            if !(ast.nodes[operand.raw] is .Literal) { site.tracked = .None }
+        },
+        .Regex { call } if call.op is .Test => site.dot = .None,
+        .Binary { op, .. } if !(op is .Alt | .And | .Or) => site.dot = .None,
+        _ => { site.dot = .None; site.tracked = .None },
+    }
+}
+
+priv fn same_input_unary(op: Builtin) -> bool {
+    match op {
+        .Select | .Isempty | .Getpath | .Has | .In | .Contains | .Inside
+        | .Startswith | .Endswith | .Split | .Join | .Delpaths
+        | .Index | .Rindex | .Indices | .Ltrimstr | .Rtrimstr
+        | .Bsearch | .Error | .Debug | .Range => true,
+        _ => false,
+    }
+}
+
+priv fn trace_binding(ast: Ast, expr: NodeId, body: NodeId, mut plan: Vec<ReadOrigin>) {
+    let steps = flatten_pipe(ast, expr)
+    for step in steps {
+        if !(ast.nodes[step.raw] is .Field | .Index) { return }
+    }
+    let work: Vec<ReadSite> = [ReadSite { id: body, levels: 0, dot: .Some(0), tracked: .None }]
+    while work.len() > 0 {
+        let here: ReadSite = work.items.pop()
+        match ast.nodes[here.id.raw] {
+            .EnvVar { levels, slot } => {
+                if levels != here.levels || slot != 0 { continue }
+                let origin: ReadOrigin = if here.dot == .Some(steps.len()) { .Input }
+                    else if here.tracked == .Some(steps.len()) { .Selected }
+                    else if here.dot == .Some(0) { .Selector(expr) }
+                    else { .Frame }
+                if plan.len() == 0 { plan = Vec.filled(ast.nodes.len(), ReadOrigin.Frame) }
+                plan[here.id.raw] = origin
+            },
+            .Pipe { .. } => {
+                let rest = flatten_pipe(ast, here.id)
+                while rest.len() > 0 {
+                    let step = rest.items.pop()
+                    work.push(here.for_node(step))
+                    advance_read(ast, steps, step, mut here)
+                }
+            },
+            .Comma { left, right } => {
+                work.push(here.for_node(left))
+                work.push(here.for_node(right))
+            },
+            .Binary { op, left, right } => {
+                if op is .Alt {
+                    work.push(here.for_node(left))
+                    work.push(here.for_node(right))
+                } else {
+                    work.push(here.value(left))
+                    work.push(here.value(right))
+                }
+            },
+            .Negate { operand } => work.push(here.value(operand)),
+            .Array { body: .Some(inner) } => work.push(here.value(inner)),
+            .Try { body: inner, .. } => work.push(here.for_node(inner)),
+            .Object { entries } => {
+                for entry in entries {
+                    if entry.key is .Expr { node } { work.push(here.value(node)) }
+                    work.push(here.value(entry.value))
+                }
+            },
+            .If { cond, then, els } => {
+                work.push(here.value(cond))
+                work.push(here.for_node(then))
+                work.push(here.for_node(els))
+            },
+            .Bind { expr: rhs, body: inner, .. } => {
+                work.push(here.value(rhs))
+                here.levels += 1
+                work.push(here.for_node(inner))
+            },
+            .Reduce { expr: gen, init, .. } | .Foreach { expr: gen, init, .. } => {
+                work.push(here.value(gen))
+                work.push(here.value(init))
+            },
+            .Call { op: .Path | .Pick, arg: .Some(inner) } => work.push(here.path(inner)),
+            .Assign { path, op, rhs } => {
+                work.push(here.path(path))
+                if !(op is .Update) { work.push(here.value(rhs)) }
+            },
+            .Del { path } => work.push(here.path(path)),
+            .DynIndex { target, key, .. } => {
+                work.push(here.for_node(target))
+                work.push(here.value(key))
+            },
+            .DynSlice { target, from, to, .. } => {
+                work.push(here.for_node(target))
+                if from is .Some(f) { work.push(here.value(f)) }
+                if to is .Some(t) { work.push(here.value(t)) }
+            },
+            .Call { op: .First | .Last, arg: .Some(inner) } => work.push(here.for_node(inner)),
+            .Call { op, arg: .Some(inner) } => if same_input_unary(op) { work.push(here.value(inner)) },
+            .Call2 { op: .Limit | .Skip | .Nth, a, b } => {
+                work.push(here.value(a))
+                work.push(here.for_node(b))
+            },
+            .Call2 { op: .Any | .All, a, b } => {
+                work.push(here.value(a))
+                if ast.nodes[a.raw] is .Identity { work.push(here.value(b)) }
+            },
+            .Call2 { op: .Range | .Setpath, a, b } => {
+                work.push(here.value(a))
+                work.push(here.value(b))
+            },
+            .Call3 { op: .Range, a, b, c } => {
+                work.push(here.value(a))
+                work.push(here.value(b))
+                work.push(here.value(c))
+            },
+            // A function argument, fold update or element map can run on a different input.
+            _ => (),
+        }
+    }
+}
+
+priv fn plan_reads(ast: Ast) -> Vec<ReadOrigin> {
+    let plan: Vec<ReadOrigin> = []
+    for node in ast.nodes {
+        if node is .Bind { expr, pattern: .Var { slot }, body } && slot == 0 {
+            trace_binding(ast, expr, body, mut plan)
+        }
+    }
+    plan
+}
+
+/// Protecting a direct read with `try` does not change its value. A
+/// selector can still fail and run the handler, so keep its wrapper.
+priv fn infallible_read(ast: Ast, id: NodeId) -> NodeId {
+    let node = id
+    while ast.nodes[node.raw] is .Try { body, .. } { node = body }
+    if ast.nodes[node.raw] is .Identity | .EnvVar | .Var { node } else { id }
+}

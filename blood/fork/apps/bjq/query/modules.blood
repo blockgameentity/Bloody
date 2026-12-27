@@ -1,0 +1,424 @@
+namespace bjq;
+
+/// The search path exposed by get_search_list is also the one used for
+/// import, include, and modulemeta. Expansion is deferred until lookup.
+priv const DEFAULT_LIBRARIES: [str; 3] = ["~/.jq", "$$ORIGIN/../lib/jq", "$$ORIGIN/../lib"]
+
+priv struct ModuleFile { priv path: std.path.OsPath, priv text: str }
+priv struct Import {
+    priv path: str,
+    priv alias: str,
+    priv data: bool,
+    priv options: Value,
+}
+priv struct Header { priv meta: Value, priv dependencies: Vec<Import> }
+
+priv fn qualified_name(mut p: Parser) -> str fails { Fault } {
+    let start = p.at
+    let _ = p.word()
+    while p.peek() == ':' && p.peek_at(1) == ':' {
+        p.at += 2
+        if !is_word_start(p.peek()) { fail unexpected(p, ", expecting IDENT") }
+        let _ = p.word()
+    }
+    p.src[start..p.at].clone()
+}
+
+/// Metadata is data. Never run a filter (or read input) to obtain it.
+priv fn metadata_value(p: Parser, id: NodeId, start: u64) -> Value fails { Fault } {
+    match p.nodes[id.raw] {
+        .Literal { value } => value.clone(),
+        .Negate { operand } => {
+            let v = metadata_value(p, operand, start)?
+            let .Number(n) = v else { fail compile_at(p, start, "Module metadata must be constant") }
+            negated_number(n.text)
+        },
+        .Object { entries } => {
+            let obj = ObjAccum.new()
+            for e in entries {
+                let .Name { text } = e.key else { fail compile_at(p, start, "Module metadata must be constant") }
+                obj.set(text, metadata_value(p, e.value, start)?)
+            }
+            obj.into_value()
+        },
+        .Array { body } => {
+            let items = std.buf.new<Value>()
+            let todo: Vec<NodeId> = []
+            if body is .Some(expr) { todo.push(expr) }
+            while todo.len() != 0 {
+                let item = todo.items.pop()
+                if p.nodes[item.raw] is .Comma { left, right } {
+                    todo.push(right)
+                    todo.push(left)
+                } else { items.push(metadata_value(p, item, start)?) }
+            }
+            list_of(move items)
+        },
+        _ => fail compile_at(p, start, "Module metadata must be constant"),
+    }
+}
+
+priv fn module_options(mut p: Parser, start: u64) -> Value fails { Fault } {
+    p.skip()
+    if p.eat(';') { return ObjAccum.new().into_value() }
+    let saved = p.nodes.len()
+    let id = parse_primary(mut p)?
+    let options = metadata_value(p, id, start)?
+    p.nodes.truncate(saved)
+    if !(options is .Object) { fail compile_at(p, start, "Module metadata must be an object") }
+    p.skip()
+    p.expect(';')?
+    move options
+}
+
+priv fn module_header(mut p: Parser) -> Header fails { Fault } {
+    p.skip()
+    let first = p.at
+    let meta = if p.eat_word("module") { module_options(mut p, first)? } else { ObjAccum.new().into_value() }
+    let dependencies: Vec<Import> = []
+    loop {
+        p.skip()
+        let start = p.at
+        let named = p.eat_word("import")
+        if !named && !p.eat_word("include") { break }
+        p.skip()
+        let quote = p.at
+        if p.peek() != '"' { fail unexpected(p, ", expecting FORMAT or QQSTRING_START") }
+        let purpose = p.purpose
+        p.purpose = .Inspect
+        let .Plain { text } = p.parse_string(.None)? else {
+            fail compile_at(p, quote, "Import path must be constant")
+        }
+        p.purpose = purpose
+        p.skip()
+        let data = false
+        let alias = if named {
+            if !p.eat_word("as") { fail unexpected(p, ", expecting as") }
+            p.skip()
+            data = p.eat('$')
+            let ident = p.word().clone()
+            if ident.len == 0 { fail unexpected(p, ", expecting IDENT") }
+            move ident
+        } else { "" }
+        let options = module_options(mut p, start)?
+        dependencies.push(Import { path: move text, alias, data, options })
+    }
+    Header { meta, dependencies }
+}
+
+priv fn search_paths(libraries: Vec<LibraryEntry>, options: Value) -> Vec<std.path.OsPath> {
+    let paths: Vec<std.path.OsPath> = []
+    if object_find(options, "search") is .Some(value) {
+        if value is .Str(path) { paths.push(std.path.OsPath.from_str(path)) }
+        if value is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i) is .Str(path) { paths.push(std.path.OsPath.from_str(path)) }
+            }
+        }
+        return paths
+    }
+    if libraries.len() != 0 {
+        for entry in libraries { paths.push(entry.path()) }
+        return paths
+    }
+    for path in DEFAULT_LIBRARIES { paths.push(std.path.OsPath.from_str(path)) }
+    paths
+}
+
+/// One `-L` search entry: `Anchored` entries existed at CLI parse time and stay rooted at the
+/// process cwd even when `Fs.resolve` cannot return an absolute path (such as `MemFs` or a
+/// non-UTF-8 cwd); `Deferred` entries expand and join `from_dir` at lookup time.
+priv enum LibraryEntry {
+    Anchored(std.path.OsPath),
+    Deferred(std.path.OsPath),
+}
+
+/// Returns a cloned copy of the entry's underlying path.
+priv fn LibraryEntry.path(entry: LibraryEntry) -> std.path.OsPath {
+    match entry {
+        .Anchored(p) | .Deferred(p) => p.clone(),
+    }
+}
+
+/// Whether a lookup without an explicit `search` option checks `.` before the library list.
+/// `import` and `include` do; `modulemeta` searches only the library list.
+@derive(Copy)
+priv enum SearchScope { WithCwd, LibrariesOnly }
+
+/// Returns the parent directory of `path`, or `.None` when it has no parent component.
+priv fn file_parent(path: std.path.OsPath) -> Option<std.path.OsPath> {
+    let .Some(bytes) = path.parent() else { return .None }
+    if bytes.len() == 0 { return .None }
+    .Some(std.path.OsPath.from_bytes(bytes))
+}
+
+/// Strips leading path separators under `flavor` and appends `rest` under `base`, returning `.None`
+/// if a Windows suffix still carries a drive or non-relative prefix (e.g. `~//C:\mods`).
+priv fn join_prefix_suffix(
+    flavor: std.path.PathFlavor, base: str, rest: [u8],
+) -> Option<std.path.OsPath> {
+    let i = 0
+    while i < rest.len() && std.path.is_sep_in(flavor, rest[i]) { i += 1 }
+    let tail = rest[i..rest.len()]
+    if flavor is .Windows && !(std.path.parse_win_prefix(tail).kind is .Relative) {
+        return .None
+    }
+    .Some(std.path.OsPath.from_str(base).join_in(flavor, tail))
+}
+
+/// Resolves one search directory against `from_dir` when relative, matching jq 1.8.2:
+/// literal `.` stays anchored to cwd, `$ORIGIN/` and `~/` expand first (returning `.None` for `~/`
+/// when no home directory is set), absolute paths stay anchored to root, and all other relative
+/// entries (including `""`, `./`, `..`, `sub`, and a relative expanded `HOME`) join `from_dir`.
+priv fn resolve_search_dir(
+    dir: std.path.OsPath, from_dir: Option<std.path.OsPath>,
+) -> Option<std.path.OsPath> needs { QueryHost } {
+    if dir.eq_bytes(b".") { return .Some(dir.clone()) }
+    let flavor = std.path.host_flavor()
+    let raw = dir.view_of()
+    if raw.len() >= 8 && std.bytes.eq(raw[0..8], "$$ORIGIN/") {
+        return join_prefix_suffix(flavor, QueryHost.origin(), raw[8..raw.len()])
+    }
+    let expanded = if raw.len() >= 2 && raw[0] == '~' && raw[1] == '/' {
+        let home = QueryHost.home()
+        if home.len() == 0 { return .None }
+        let .Some(joined) = join_prefix_suffix(flavor, home, raw[2..raw.len()]) else {
+            return .None
+        }
+        move joined
+    } else {
+        dir.clone()
+    }
+    if expanded.is_absolute() { return .Some(move expanded) }
+    match from_dir {
+        .Some(base) => .Some(base.join_path(expanded)),
+        .None => .Some(move expanded),
+    }
+}
+
+/// Tries jq 1.8.2's three candidate file paths under `root`: `name<ext>`, `name/jq/main<ext>`,
+/// then `name/<child><ext>`.
+priv fn probe_module_root(
+    root: std.path.OsPath, name: str, child: str, ext: str,
+) -> Option<ModuleFile> needs { QueryHost } {
+    if QueryHost.module_file(root.join_str(name.concat(ext))) is .Some(file) {
+        return .Some(move file)
+    }
+    let base = root.join_str(name)
+    if QueryHost.module_file(base.join_str("jq").join_str("main".concat(ext))) is .Some(file) {
+        return .Some(move file)
+    }
+    QueryHost.module_file(base.join_str(child.concat(ext)))
+}
+
+priv fn lookup_module(
+    libraries: Vec<LibraryEntry>,
+    from_dir: Option<std.path.OsPath>,
+    scope: SearchScope,
+    name: str,
+    data: bool,
+    options: Value,
+) -> Option<ModuleFile> needs { QueryHost } fails { Fault } {
+    let prev = ""
+    let i = 0
+    while i < name.len() {
+        let end = std.bytes.find_byte(name, i, name.len(), '/')
+        let part = name[i..end]
+        if part == ".." {
+            fail runtime(
+                "Relative paths to modules may not traverse to parent directories (${name})",
+            )
+        }
+        if part.len() != 0 && part == prev {
+            fail runtime("module names must not have equal consecutive components: ${name}")
+        }
+        prev = part.clone()
+        i = end + 1
+    }
+    let ext = if data { ".json" } else { ".jq" }
+    let flavor = std.path.host_flavor()
+    let child = std.path.file_name_in(flavor, name) ?? name.clone()
+    if scope is .WithCwd && object_find(options, "search") is .None {
+        if probe_module_root(std.path.OsPath.from_str("."), name, child, ext) is .Some(file) {
+            return .Some(move file)
+        }
+    }
+    if object_find(options, "search") is .Some || libraries.len() == 0 {
+        for dir in search_paths([], options) {
+            let .Some(root) = resolve_search_dir(dir, from_dir) else { continue }
+            if probe_module_root(root, name, child, ext) is .Some(file) { return .Some(move file) }
+        }
+    } else {
+        for entry in libraries {
+            let root_opt: Option<std.path.OsPath> = match entry {
+                .Anchored(dir) => .Some(dir.clone()),
+                .Deferred(dir) => resolve_search_dir(dir, from_dir),
+            }
+            let .Some(root) = root_opt else { continue }
+            if probe_module_root(root, name, child, ext) is .Some(file) { return .Some(move file) }
+        }
+    }
+    if object_find(options, "optional") is .Some(.Bool(true)) { return .None }
+    fail runtime("module not found: ${name}")
+}
+
+/// Parses and links one `.jq` library file into `p`, keeping its own imports private and
+/// optionally qualifying its exported definitions with `alias::`.
+priv fn load_module_file(
+    mut p: Parser,
+    move file: ModuleFile,
+    alias: str,
+    libraries: Vec<LibraryEntry>,
+    mut stack: Vec<std.path.OsPath>,
+    cap: u64,
+) needs { QueryHost } fails { Fault } {
+    if stack.len() >= MAX_QUERY_DEPTH { fail compile("module import depth exceeded") }
+    for name in stack {
+        if std.bytes.eq(name.view_of(), file.path.view_of()) {
+            fail compile("cyclic module import: ${name.display_safe()}")
+        }
+    }
+    let dir = file_parent(file.path)
+    stack.push(file.path.clone())
+    let saved_src = move p.src
+    let saved_file = move p.file
+    let saved_at = p.at
+    let saved_last = p.last
+    p.last = .None
+    let saved_scope = p.first_scope
+    let base = p.scopes.len()
+    let vars = p.vars.len()
+    p.src = move file.text
+    p.file = move file.path
+    p.at = 0
+    p.first_scope = base
+    let child = module_header(mut p)?
+    link_header(mut p, child, libraries, dir, mut stack, cap)?
+    let exports = p.scopes.len()
+    parse_declarations(mut p)?
+    if p.at != p.src.len() {
+        fail compile_at(
+            p, p.at, "Library should only have function definitions, not a main expression",
+        )
+    }
+    // Imported helpers remain in their lexical frames but are private to the importing module.
+    for j in base..p.scopes.len() {
+        if p.scopes[j] is .Def { func } {
+            if j < exports { p.funcs[func].name = "" }
+            else if alias.len() != 0 { p.funcs[func].name = "${alias}::${p.funcs[func].name}" }
+        }
+    }
+    for j in vars..p.vars.len() { p.vars[j].name = "" }
+    p.src = move saved_src
+    p.file = move saved_file
+    p.at = saved_at
+    p.last = saved_last
+    p.first_scope = saved_scope
+    stack.truncate(stack.len() - 1)
+}
+
+/// Link declarations into the current node arena. Bodies already refer to
+/// lexical slots when we qualify exported names; no textual substitution
+/// can alter a comment, a quoted string or a shadowed name.
+priv fn link_header(
+    mut p: Parser,
+    h: Header,
+    libraries: Vec<LibraryEntry>,
+    from_dir: Option<std.path.OsPath>,
+    mut stack: Vec<std.path.OsPath>,
+    cap: u64,
+) needs { QueryHost } fails { Fault } {
+    let sources: Vec<Option<ModuleFile>> = []
+    let i = h.dependencies.len()
+    while i > 0 {
+        i -= 1
+        let dep = h.dependencies[i]
+        let source = try {
+            lookup_module(libraries, from_dir, .WithCwd, dep.path, dep.data, dep.options)?
+        } catch {
+            Fault { msg, .. } => fail compile(msg.concat("\n")),
+        }
+        sources.push(move source)
+    }
+    for dep in h.dependencies {
+        let .Some(file) = sources.items.pop() else { continue }
+        if dep.data {
+            let value = try { json_file_values(strip_utf8_bom(file.text), cap)? } catch {
+                Fault { msg, .. } => {
+                    fail compile("Bad JSON in ${file.path.display_safe()}: ${msg}\n")
+                },
+            }
+            p.vars.push(Var { name: dep.alias.clone(), value })
+            continue
+        }
+        load_module_file(mut p, move file, dep.alias, libraries, mut stack, cap)?
+    }
+}
+
+/// Compiles a CLI program, loading `~/.jq` first when it exists as a readable file and resolving
+/// relative search entries against `origin` when the filter was loaded via `-f`.
+priv fn command_program(
+    move text: str,
+    move vars: Vec<Var>,
+    move libraries: Vec<LibraryEntry>,
+    origin: Option<std.path.OsPath>,
+    stack_bytes: u64,
+) -> Ast needs { QueryHost } fails { Fault } {
+    let p = parser(move text, move vars)
+    let stack: Vec<std.path.OsPath> = []
+    let home = QueryHost.home()
+    if home.len() != 0 {
+        let dot_jq = std.path.OsPath.from_str(home).join_str(".jq")
+        if QueryHost.module_file(dot_jq) is .Some(file) {
+            load_module_file(mut p, move file, "", libraries, mut stack, MAX_DOCUMENT_DEPTH)?
+        }
+    }
+    p.skip()
+    if p.at_word("module") || p.at_word("import") || p.at_word("include") {
+        let header = module_header(mut p)?
+        link_header(mut p, header, libraries, origin, mut stack, MAX_DOCUMENT_DEPTH)?
+    }
+    finish_program(move p, stack_bytes, move libraries)?
+}
+
+priv fn metadata_fields(value: Value) -> ObjAccum {
+    let obj = ObjAccum.new()
+    if value is .Object(JsonObj { keys, values, .. }) {
+        for i in 0..keys.len() { obj.set(keys.get(i), values.get(i).clone()) }
+    }
+    obj
+}
+
+/// Inspect the declared interface without loading dependencies or running
+/// a function. Only declarations at the module scope are exports.
+priv fn module_meta(
+    libraries: Vec<LibraryEntry>, name: str,
+) -> Value needs { QueryHost } fails { Fault } {
+    let .Some(file) = lookup_module(libraries, .None, .LibrariesOnly, name, false, .Null)? else {
+        fail runtime("module not found: ${name}")
+    }
+    let p = parser(move file.text, [])
+    p.file = move file.path
+    p.purpose = .Inspect
+    let header = module_header(mut p)?
+    parse_declarations(mut p)?
+    let obj = metadata_fields(header.meta)
+    let deps = std.buf.new<Value>()
+    for dep in header.dependencies {
+        let entry = metadata_fields(dep.options)
+        if dep.alias.len != 0 { entry.set("as", .Str(dep.alias.clone())) }
+        entry.set("is_data", .Bool(dep.data))
+        entry.set("relpath", .Str(dep.path.clone()))
+        deps.push(entry.into_value())
+    }
+    let defs = std.buf.new<Value>()
+    for scope in p.scopes {
+        if scope is .Def { func } {
+            let f = p.funcs[func]
+            defs.push(.Str("${f.name}/${f.params.len()}"))
+        }
+    }
+    obj.set("deps", list_of(move deps))
+    obj.set("defs", list_of(move defs))
+    obj.into_value()
+}

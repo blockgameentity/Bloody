@@ -1,0 +1,1851 @@
+/// Full-featured bounded generic cache (`Cache<K, V>`) supporting exact LRU and Window-TinyLFU
+/// eviction policies, entry-count and weighted capacity bounds, uniform TTL and TTI expiration,
+/// and per-entry custom TTL overrides.
+///
+/// Built over a single-cache-line flat entry arena (`CacheSlot<K, V>`) and a direct-tagged
+/// open-addressed hash table (`table: buf<u64>`) with Knuth Algorithm R backward-shift deletion
+/// (zero tombstones, zero steady-state rehashes), with pay-for-what-you-use auxiliary columns:
+/// - `weights` is allocated only when `config.max_weight > 0`.
+/// - `written_at` / `write_links` / `in_write_list` (FIFO O(1) write queue) are allocated only
+///   when `config.ttl_ns > 0`.
+/// - `accessed_at` is allocated only when `config.tti_ns > 0`.
+/// - `exp_heap` / `heap_pos` / `custom_expiry` (indexed binary min-heap for O(1) deadline peek
+///   and O(log k) removal) are allocated lazily only when a per-entry custom TTL or
+///   backwards-clock write is inserted.
+/// - `sketch` (`TinyLfuSketch`) is allocated only when `config.policy == Policy.TinyLfu`.
+///
+/// Pure Blood (`caps: []`): all time-aware operations accept explicit monotonic `now_ns: u64`,
+/// staying deterministic, zero-syscall, and `std.Portable` (for `K: Portable, V: Portable`).
+namespace cache
+
+/// Segment indices inside [[Cache]]'s 3-segment array (`Policy.Lru` uses only `SEG_WINDOW` as
+/// its single LRU list; `Policy.TinyLfu` uses Window=0, Probation=1, Protected=2).
+priv const SEG_WINDOW: u8 = 0u8
+priv const SEG_PROBATION: u8 = 1u8
+priv const SEG_PROTECTED: u8 = 2u8
+
+/// One packed slot in [[Cache]]'s dense entry arena.
+@derive(Copy)
+priv struct CacheSlot<K, V> {
+    priv prev: u32,
+    priv next: u32,
+    priv hash_lo: u32,
+    priv seg: u8,
+    priv key: K,
+    priv val: V,
+}
+
+/// One node in the indexed binary min-heap tracking per-entry custom TTL deadlines.
+@derive(Copy)
+priv struct ExpHeapNode {
+    priv deadline_ns: u64,
+    priv slot: u32,
+}
+
+/// Bounded generic cache supporting [[Policy.Lru]] and [[Policy.TinyLfu]], entry-count and
+/// weighted eviction, and TTL / TTI / per-entry custom TTL expiration.
+pub struct Cache<K, V> {
+    priv config: Config,
+    // Dense entry arena (0..slots.len() are always live).
+    priv slots: buf<CacheSlot<K, V>>,
+    // Optional dense per-entry columns (empty unless feature is enabled/used).
+    priv weights: buf<u64>,
+    priv written_at: buf<u64>,
+    priv write_links: buf<u64>,
+    priv in_write_list: buf<u8>,
+    priv accessed_at: buf<u64>,
+    priv access_links: buf<u64>,
+    priv custom_expiry: buf<u64>,
+    priv heap_pos: buf<u32>,
+    priv exp_heap: buf<ExpHeapNode>,
+    // Direct tagged open-addressed table (`(mixed32 << 32) | (slot + 1)`, `0` = empty).
+    priv table: buf<u64>,
+    priv max_load: u64,
+    // Per-segment LRU heads/tails/counts/weights ([0]=Window/Main, [1]=Probation, [2]=Protected).
+    priv seg_head: [u32; 3],
+    priv seg_tail: [u32; 3],
+    priv seg_count: [u64; 3],
+    priv seg_weight: [u64; 3],
+    // Target budgets for TinyLFU segments.
+    priv win_max_entries: u64,
+    priv prot_max_entries: u64,
+    priv win_max_weight: u64,
+    priv prot_max_weight: u64,
+    // FIFO write-order list for O(1) uniform TTL expiration.
+    priv write_head: u32,
+    priv write_tail: u32,
+    priv last_write_ns: u64,
+    // Global access-order list for O(1) exact TTI expiration under Policy.TinyLfu.
+    priv access_head: u32,
+    priv access_tail: u32,
+    priv last_access_ns: u64,
+    // Feature flags & totals.
+    priv has_custom_ttl: bool,
+    priv tti_disordered: bool,
+    priv total_weight: u64,
+    priv sketch: TinyLfuSketch,
+    // Lifetime counters.
+    priv hits: u64,
+    priv misses: u64,
+    priv inserts: u64,
+    priv updates: u64,
+    priv evicted_capacity: u64,
+    priv evicted_expired: u64,
+    priv rejected_oversized: u64,
+    priv rejected_admission: u64,
+    priv removed: u64,
+}
+
+/// Computes `(window_cap, protected_cap)` for TinyLFU given a total `cap` (entries or weight):
+/// 1% admission window (min 1 when `cap >= 4`, else `cap` so tiny caches degrade cleanly),
+/// and 80% of the remaining main space protected.
+priv fn tinylfu_budgets(cap: u64) -> (u64, u64) {
+    if cap == 0u64 {
+        return (0u64, 0u64)
+    }
+    if cap < 4u64 {
+        return (cap, 0u64)
+    }
+    let win: u64 = cap / 100u64
+    let win_clamped: u64 = if win == 0u64 { 1u64 } else { win }
+    let main_cap: u64 = cap - win_clamped
+    let prot: u64 = (main_cap / 5u64) * 4u64 + ((main_cap % 5u64) * 4u64) / 5u64
+    (win_clamped, prot)
+}
+
+/// Creates a new bounded [[Cache]] with `config`.
+///
+/// Fails with [[Error.InvalidConfig]] if `config.validate()` fails.
+pub fn Cache.new<K: Eq + Hash, V>(config: Config) -> Cache<K, V> fails { Error } {
+    config.validate()?
+    let (win_e, prot_e): (u64, u64) = if config.policy is Policy.TinyLfu {
+        tinylfu_budgets(config.max_entries)
+    } else {
+        (0u64, 0u64)
+    }
+    let (win_w, prot_w): (u64, u64) = if config.policy is Policy.TinyLfu {
+        tinylfu_budgets(config.max_weight)
+    } else {
+        (0u64, 0u64)
+    }
+    let sketch: TinyLfuSketch = if config.policy is Policy.TinyLfu {
+        let init_cap: u64 = if config.max_entries > 0u64 {
+            config.max_entries
+        } else {
+            64u64
+        }
+        sketch_new(init_cap)
+    } else {
+        sketch_empty()
+    }
+    Cache<K, V> {
+        config,
+        slots: std.buf.new<CacheSlot<K, V>>(),
+        weights: std.buf.new<u64>(),
+        written_at: std.buf.new<u64>(),
+        write_links: std.buf.new<u64>(),
+        in_write_list: std.buf.new<u8>(),
+        accessed_at: std.buf.new<u64>(),
+        access_links: std.buf.new<u64>(),
+        custom_expiry: std.buf.new<u64>(),
+        heap_pos: std.buf.new<u32>(),
+        exp_heap: std.buf.new<ExpHeapNode>(),
+        table: std.buf.new<u64>(),
+        max_load: 0u64,
+        seg_head: [NO_SLOT, NO_SLOT, NO_SLOT],
+        seg_tail: [NO_SLOT, NO_SLOT, NO_SLOT],
+        seg_count: [0u64, 0u64, 0u64],
+        seg_weight: [0u64, 0u64, 0u64],
+        win_max_entries: win_e,
+        prot_max_entries: prot_e,
+        win_max_weight: win_w,
+        prot_max_weight: prot_w,
+        write_head: NO_SLOT,
+        write_tail: NO_SLOT,
+        last_write_ns: 0u64,
+        access_head: NO_SLOT,
+        access_tail: NO_SLOT,
+        last_access_ns: 0u64,
+        has_custom_ttl: false,
+        tti_disordered: false,
+        total_weight: 0u64,
+        sketch,
+        hits: 0u64,
+        misses: 0u64,
+        inserts: 0u64,
+        updates: 0u64,
+        evicted_capacity: 0u64,
+        evicted_expired: 0u64,
+        rejected_oversized: 0u64,
+        rejected_admission: 0u64,
+        removed: 0u64,
+    }
+}
+
+/// Number of currently stored entries (including any lazily expired entries not yet purged).
+@inline
+pub fn Cache.len<K, V>(c: Cache<K, V>) -> u64 {
+    c.slots.len()
+}
+
+/// Returns `true` when `c` holds zero stored entries.
+@inline
+pub fn Cache.is_empty<K, V>(c: Cache<K, V>) -> bool {
+    c.slots.len() == 0u64
+}
+
+/// Current sum of stored entry weights (equals `len` when `max_weight == 0`).
+@inline
+pub fn Cache.weight<K, V>(c: Cache<K, V>) -> u64 {
+    if c.config.max_weight > 0u64 { c.total_weight } else { c.slots.len() }
+}
+
+/// Returns the [[Config]] this cache was created with.
+@inline
+pub fn Cache.config<K, V>(c: Cache<K, V>) -> Config {
+    c.config
+}
+
+/// Returns point-in-time occupancy and lifetime counters for `c`.
+pub fn Cache.stats<K, V>(c: Cache<K, V>) -> Stats {
+    let n: u64 = c.slots.len()
+    Stats {
+        entries: n,
+        weight: if c.config.max_weight > 0u64 { c.total_weight } else { n },
+        hits: c.hits,
+        misses: c.misses,
+        inserts: c.inserts,
+        updates: c.updates,
+        evicted_capacity: c.evicted_capacity,
+        evicted_expired: c.evicted_expired,
+        rejected_oversized: c.rejected_oversized,
+        rejected_admission: c.rejected_admission,
+        removed: c.removed,
+    }
+}
+
+/// Resets cumulative statistics counters to zero without modifying stored entries.
+pub fn Cache.reset_stats<K, V>(mut c: Cache<K, V>) {
+    c.hits = 0u64
+    c.misses = 0u64
+    c.inserts = 0u64
+    c.updates = 0u64
+    c.evicted_capacity = 0u64
+    c.evicted_expired = 0u64
+    c.rejected_oversized = 0u64
+    c.rejected_admission = 0u64
+    c.removed = 0u64
+}
+
+/// Removes all entries from `c`, retaining allocated buffers for reuse.
+pub fn Cache.clear<K, V>(mut c: Cache<K, V>) {
+    c.slots.clear()
+    c.weights.clear()
+    c.written_at.clear()
+    c.write_links.clear()
+    c.in_write_list.clear()
+    c.accessed_at.clear()
+    c.access_links.clear()
+    c.custom_expiry.clear()
+    c.heap_pos.clear()
+    c.exp_heap.clear()
+    if c.table.len() > 0u64 {
+        c.table.fill(0u64)
+    }
+    c.seg_head = [NO_SLOT, NO_SLOT, NO_SLOT]
+    c.seg_tail = [NO_SLOT, NO_SLOT, NO_SLOT]
+    c.seg_count = [0u64, 0u64, 0u64]
+    c.seg_weight = [0u64, 0u64, 0u64]
+    c.write_head = NO_SLOT
+    c.write_tail = NO_SLOT
+    c.last_write_ns = 0u64
+    c.access_head = NO_SLOT
+    c.access_tail = NO_SLOT
+    c.last_access_ns = 0u64
+    c.has_custom_ttl = false
+    c.tti_disordered = false
+    c.total_weight = 0u64
+    if c.config.policy is Policy.TinyLfu {
+        sketch_clear(mut c.sketch)
+    }
+}
+
+// ---- Internal direct-tagged table helpers ----
+
+priv impl<K: Eq, V> SlotKey<K> for CacheSlot<K, V> {
+    @inline(always)
+    fn key_eq(s: CacheSlot<K, V>, k: K) -> bool { std.Eq.eq(s.key, k) }
+}
+
+@inline(always)
+priv fn cache_probe<K: Eq + Hash, V>(c: Cache<K, V>, k: K, m32: u64) -> u32 {
+    tagged_table_probe<K, CacheSlot<K, V>>(c.table, c.slots, k, m32)
+}
+
+@inline
+priv fn cache_replace_val<K, V>(mut slots: buf<CacheSlot<K, V>>, si: u64, move v: V) -> V {
+    let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut slots, 0u64, slots.len())
+    replace_field<V>(mut s[si].val, move v)
+}
+
+// ---- Internal segment list helpers ----
+
+@inline
+priv fn entry_weight<K, V>(c: Cache<K, V>, si: u64) -> u64 {
+    if c.config.max_weight > 0u64 { c.weights.get(si) } else { 1u64 }
+}
+
+@inline
+priv fn seg_push_head<K, V>(mut c: Cache<K, V>, seg_id: u8, slot: u32, w: u64) {
+    let idx: u64 = seg_id.to_u64()
+    let old_head: u32 = c.seg_head[idx]
+    let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let si: u64 = slot.to_u64()
+    s[si].seg = seg_id
+    s[si].prev = NO_SLOT
+    s[si].next = old_head
+    if old_head != NO_SLOT {
+        s[old_head.to_u64()].prev = slot
+    } else {
+        c.seg_tail[idx] = slot
+    }
+    c.seg_head[idx] = slot
+    c.seg_count[idx] = c.seg_count[idx] + 1u64
+    c.seg_weight[idx] = c.seg_weight[idx] + w
+}
+
+@inline
+priv fn seg_unlink<K, V>(mut c: Cache<K, V>, seg_id: u8, slot: u32, w: u64) {
+    let idx: u64 = seg_id.to_u64()
+    let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let si: u64 = slot.to_u64()
+    let p: u32 = s[si].prev
+    let n: u32 = s[si].next
+    if p != NO_SLOT {
+        s[p.to_u64()].next = n
+    } else {
+        c.seg_head[idx] = n
+    }
+    if n != NO_SLOT {
+        s[n.to_u64()].prev = p
+    } else {
+        c.seg_tail[idx] = p
+    }
+    c.seg_count[idx] = c.seg_count[idx] - 1u64
+    c.seg_weight[idx] = c.seg_weight[idx] - w
+}
+
+@inline(always)
+priv fn seg_move_to_head<K, V>(mut c: Cache<K, V>, seg_id: u8, slot: u32) {
+    let idx: u64 = seg_id.to_u64()
+    let old_head: u32 = c.seg_head[idx]
+    if slot == old_head {
+        return
+    }
+    let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+    let si: u64 = slot.to_u64()
+    let p: u32 = s[si].prev
+    let n: u32 = s[si].next
+    s[p.to_u64()].next = n
+    if n != NO_SLOT {
+        s[n.to_u64()].prev = p
+    } else {
+        c.seg_tail[idx] = p
+    }
+    s[old_head.to_u64()].prev = slot
+    s[si].prev = NO_SLOT
+    s[si].next = old_head
+    c.seg_head[idx] = slot
+}
+
+// ---- Internal FIFO write-order list helpers (uniform TTL) ----
+
+@inline
+priv fn write_list_push_head<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let si: u64 = slot.to_u64()
+    let old_head: u32 = c.write_head
+    let wl: [u64] = std.buf.slice_mut<u64>(mut c.write_links, 0u64, c.write_links.len())
+    wl[si] = pack_links(NO_SLOT, old_head)
+    c.in_write_list.set(si, 1u8)
+    if old_head != NO_SLOT {
+        let hi: u64 = old_head.to_u64()
+        wl[hi] = link_with_prev(wl[hi], slot)
+    } else {
+        c.write_tail = slot
+    }
+    c.write_head = slot
+}
+
+@inline
+priv fn write_list_unlink<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let si: u64 = slot.to_u64()
+    if c.in_write_list.get(si) == 0u8 {
+        return
+    }
+    let wl: [u64] = std.buf.slice_mut<u64>(mut c.write_links, 0u64, c.write_links.len())
+    let link: u64 = wl[si]
+    let p: u32 = link_prev(link)
+    let n: u32 = link_next(link)
+    if p != NO_SLOT {
+        let pi: u64 = p.to_u64()
+        wl[pi] = link_with_next(wl[pi], n)
+    } else {
+        c.write_head = n
+    }
+    if n != NO_SLOT {
+        let ni: u64 = n.to_u64()
+        wl[ni] = link_with_prev(wl[ni], p)
+    } else {
+        c.write_tail = p
+    }
+    wl[si] = pack_links(NO_SLOT, NO_SLOT)
+    c.in_write_list.set(si, 0u8)
+}
+
+// ---- Internal global access-order list (Policy.TinyLfu + tti_ns > 0) ----
+
+@inline(always)
+priv fn cache_uses_access_list<K, V>(c: Cache<K, V>) -> bool {
+    c.config.tti_ns > 0u64 && (c.config.policy is Policy.TinyLfu)
+}
+
+@inline
+priv fn access_list_push_head<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let si: u64 = slot.to_u64()
+    let old_head: u32 = c.access_head
+    let al: [u64] = std.buf.slice_mut<u64>(mut c.access_links, 0u64, c.access_links.len())
+    al[si] = pack_links(NO_SLOT, old_head)
+    if old_head != NO_SLOT {
+        let hi: u64 = old_head.to_u64()
+        al[hi] = link_with_prev(al[hi], slot)
+    } else {
+        c.access_tail = slot
+    }
+    c.access_head = slot
+}
+
+@inline
+priv fn access_list_unlink<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let si: u64 = slot.to_u64()
+    let al: [u64] = std.buf.slice_mut<u64>(mut c.access_links, 0u64, c.access_links.len())
+    let link: u64 = al[si]
+    let p: u32 = link_prev(link)
+    let n: u32 = link_next(link)
+    if p != NO_SLOT {
+        let pi: u64 = p.to_u64()
+        al[pi] = link_with_next(al[pi], n)
+    } else {
+        c.access_head = n
+    }
+    if n != NO_SLOT {
+        let ni: u64 = n.to_u64()
+        al[ni] = link_with_prev(al[ni], p)
+    } else {
+        c.access_tail = p
+    }
+}
+
+@inline
+priv fn access_list_move_to_head<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let old_head: u32 = c.access_head
+    if slot == old_head {
+        return
+    }
+    let si: u64 = slot.to_u64()
+    let al: [u64] = std.buf.slice_mut<u64>(mut c.access_links, 0u64, c.access_links.len())
+    let link: u64 = al[si]
+    let p: u32 = link_prev(link)
+    let n: u32 = link_next(link)
+    let pi: u64 = p.to_u64()
+    al[pi] = link_with_next(al[pi], n)
+    if n != NO_SLOT {
+        let ni: u64 = n.to_u64()
+        al[ni] = link_with_prev(al[ni], p)
+    } else {
+        c.access_tail = p
+    }
+    let hi: u64 = old_head.to_u64()
+    al[hi] = link_with_prev(al[hi], slot)
+    al[si] = pack_links(NO_SLOT, old_head)
+    c.access_head = slot
+}
+
+// ---- Internal indexed min-heap for per-entry custom TTL deadlines ----
+
+@cold
+priv fn cache_enable_custom_ttl<K, V>(mut c: Cache<K, V>) {
+    if c.has_custom_ttl {
+        return
+    }
+    let n: u64 = c.slots.len()
+    c.custom_expiry = std.buf.filled<u64>(n, 0u64)
+    c.heap_pos = std.buf.filled<u32>(n, NO_SLOT)
+    c.has_custom_ttl = true
+}
+
+@inline
+priv fn heap_swap<K, V>(mut c: Cache<K, V>, a: u64, b: u64) {
+    let eh: [ExpHeapNode] = std.buf.slice_mut<ExpHeapNode>(mut c.exp_heap, 0u64, c.exp_heap.len())
+    let hp: [u32] = std.buf.slice_mut<u32>(mut c.heap_pos, 0u64, c.heap_pos.len())
+    let na: ExpHeapNode = eh[a]
+    let nb: ExpHeapNode = eh[b]
+    eh[a] = nb
+    eh[b] = na
+    hp[nb.slot.to_u64()] = a.to_u32()
+    hp[na.slot.to_u64()] = b.to_u32()
+}
+
+priv fn heap_sift_up<K, V>(mut c: Cache<K, V>, start: u64) {
+    let i: u64 = start
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) >> 1
+        if c.exp_heap.get(i).deadline_ns < c.exp_heap.get(parent).deadline_ns {
+            heap_swap<K, V>(mut c, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down<K, V>(mut c: Cache<K, V>, start: u64) {
+    let n: u64 = c.exp_heap.len()
+    let i: u64 = start
+    loop {
+        let left: u64 = (i << 1) + 1u64
+        if left >= n {
+            break
+        }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && c.exp_heap.get(right).deadline_ns < c.exp_heap.get(left).deadline_ns {
+            best = right
+        }
+        if c.exp_heap.get(best).deadline_ns < c.exp_heap.get(i).deadline_ns {
+            heap_swap<K, V>(mut c, i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_set_deadline<K, V>(mut c: Cache<K, V>, slot: u32, deadline_ns: u64) {
+    let si: u64 = slot.to_u64()
+    c.custom_expiry.set(si, deadline_ns)
+    let pos: u32 = c.heap_pos.get(si)
+    if pos == NO_SLOT {
+        let idx: u64 = c.exp_heap.len()
+        c.exp_heap.push(ExpHeapNode { deadline_ns, slot })
+        c.heap_pos.set(si, idx.to_u32())
+        heap_sift_up<K, V>(mut c, idx)
+    } else {
+        let pi: u64 = pos.to_u64()
+        let old_d: u64 = c.exp_heap.get(pi).deadline_ns
+        c.exp_heap.set(pi, ExpHeapNode { deadline_ns, slot })
+        if deadline_ns < old_d {
+            heap_sift_up<K, V>(mut c, pi)
+        } else if deadline_ns > old_d {
+            heap_sift_down<K, V>(mut c, pi)
+        }
+    }
+}
+
+priv fn heap_remove_slot<K, V>(mut c: Cache<K, V>, slot: u32) {
+    let si: u64 = slot.to_u64()
+    let pos: u32 = c.heap_pos.get(si)
+    if pos == NO_SLOT {
+        return
+    }
+    let pi: u64 = pos.to_u64()
+    let last: u64 = c.exp_heap.len() - 1u64
+    c.heap_pos.set(si, NO_SLOT)
+    c.custom_expiry.set(si, 0u64)
+    if pi == last {
+        let _ = c.exp_heap.pop()
+        return
+    }
+    let moved: ExpHeapNode = c.exp_heap.pop()
+    c.exp_heap.set(pi, moved)
+    c.heap_pos.set(moved.slot.to_u64(), pos)
+    heap_sift_up<K, V>(mut c, pi)
+    heap_sift_down<K, V>(mut c, c.heap_pos.get(moved.slot.to_u64()).to_u64())
+}
+
+// ---- Expiration checks and removal ----
+
+@inline(always)
+priv fn cache_has_any_expiry<K, V>(c: Cache<K, V>) -> bool {
+    c.config.ttl_ns > 0u64 || c.config.tti_ns > 0u64 || c.has_custom_ttl
+}
+
+@inline
+priv fn cache_slot_expired<K, V>(c: Cache<K, V>, si: u64, now_ns: u64) -> bool {
+    if c.has_custom_ttl && c.heap_pos.get(si) != NO_SLOT {
+        if now_ns >= c.custom_expiry.get(si) {
+            return true
+        }
+    } else if c.config.ttl_ns > 0u64 && c.in_write_list.get(si) != 0u8 {
+        if std.u64.saturating_sub(now_ns, c.written_at.get(si)) >= c.config.ttl_ns {
+            return true
+        }
+    }
+    if c.config.tti_ns > 0u64 {
+        if std.u64.saturating_sub(now_ns, c.accessed_at.get(si)) >= c.config.tti_ns {
+            return true
+        }
+    }
+    false
+}
+
+/// Updates the expiration deadline of live slot `target` (`target.to_u64() < c.slots.len()`) in
+/// place without touching recency, TinyLFU sketch counts, `tti_ns` access tracking, or
+/// `c.updates`.
+///
+/// `.Some(ttl_ns)` sets (or clears, on `now_ns + ttl_ns` overflow) a per-entry custom deadline,
+/// unlinking `target` from the default write list when `c.config.ttl_ns > 0`. `.None` clears any
+/// custom deadline and, when `c.config.ttl_ns > 0`, re-arms the default write-list TTL from
+/// `now_ns`.
+priv fn cache_set_ttl_in_place<K, V>(
+    mut c: Cache<K, V>,
+    target: u32,
+    now_ns: u64,
+    custom_ttl: Option<u64>,
+) {
+    let ei: u64 = target.to_u64()
+    match custom_ttl {
+        .Some(custom_ttl_ns) => {
+            if c.config.ttl_ns > 0u64 {
+                write_list_unlink<K, V>(mut c, target)
+                c.written_at.set(ei, now_ns)
+            }
+            if custom_ttl_ns <= std.u64.MAX - now_ns {
+                cache_enable_custom_ttl<K, V>(mut c)
+                heap_set_deadline<K, V>(mut c, target, now_ns + custom_ttl_ns)
+            } else if c.has_custom_ttl {
+                heap_remove_slot<K, V>(mut c, target)
+            }
+        },
+        .None => {
+            if c.has_custom_ttl {
+                heap_remove_slot<K, V>(mut c, target)
+            }
+            if c.config.ttl_ns > 0u64 {
+                write_list_unlink<K, V>(mut c, target)
+                c.written_at.set(ei, now_ns)
+                if now_ns < c.last_write_ns {
+                    if c.config.ttl_ns <= std.u64.MAX - now_ns {
+                        cache_enable_custom_ttl<K, V>(mut c)
+                        heap_set_deadline<K, V>(mut c, target, now_ns + c.config.ttl_ns)
+                    }
+                } else {
+                    c.last_write_ns = now_ns
+                    write_list_push_head<K, V>(mut c, target)
+                }
+            }
+        },
+    }
+}
+
+/// Removes dense slot `slot` via O(1) swap-remove, updating segment links, write-list links,
+/// tagged table via backward-shift/reseat, and custom-TTL heap backpointer, returning `(key, val)`.
+priv fn cache_remove_slot<K, V>(mut c: Cache<K, V>, slot: u32) -> (K, V) {
+    let si: u64 = slot.to_u64()
+    let victim_hash: u32 = c.slots.get(si).hash_lo
+    let s_id: u8 = c.slots.get(si).seg
+    let w: u64 = entry_weight<K, V>(c, si)
+    let last_idx: u64 = c.slots.len() - 1u64
+    let last_slot: u32 = last_idx.to_u32()
+
+    {
+        let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+        tagged_table_erase_in(mut tbl, victim_hash, slot)
+        if slot != last_slot {
+            let moved_hash: u32 = c.slots.get(last_idx).hash_lo
+            tagged_table_reseat_in(mut tbl, moved_hash, last_slot, slot)
+        }
+    }
+    seg_unlink<K, V>(mut c, s_id, slot, w)
+    if c.config.max_weight > 0u64 {
+        c.total_weight = c.total_weight - w
+    }
+    if c.config.ttl_ns > 0u64 {
+        write_list_unlink<K, V>(mut c, slot)
+    }
+    if cache_uses_access_list<K, V>(c) {
+        access_list_unlink<K, V>(mut c, slot)
+    }
+    if c.has_custom_ttl {
+        heap_remove_slot<K, V>(mut c, slot)
+    }
+
+    if slot != last_slot {
+        c.slots.swap(si, last_idx)
+        if c.config.max_weight > 0u64 {
+            c.weights.swap(si, last_idx)
+        }
+        if c.config.ttl_ns > 0u64 {
+            c.written_at.swap(si, last_idx)
+            c.write_links.swap(si, last_idx)
+            c.in_write_list.swap(si, last_idx)
+            if c.in_write_list.get(si) != 0u8 {
+                let wl: [u64] = std.buf.slice_mut<u64>(mut c.write_links, 0u64, c.write_links.len())
+                let link: u64 = wl[si]
+                let wp: u32 = link_prev(link)
+                let wn: u32 = link_next(link)
+                if wp != NO_SLOT {
+                    let wpi: u64 = wp.to_u64()
+                    wl[wpi] = link_with_next(wl[wpi], slot)
+                } else {
+                    c.write_head = slot
+                }
+                if wn != NO_SLOT {
+                    let wni: u64 = wn.to_u64()
+                    wl[wni] = link_with_prev(wl[wni], slot)
+                } else {
+                    c.write_tail = slot
+                }
+            }
+        }
+        if c.config.tti_ns > 0u64 {
+            c.accessed_at.swap(si, last_idx)
+            if cache_uses_access_list<K, V>(c) {
+                c.access_links.swap(si, last_idx)
+                let al: [u64] = std.buf.slice_mut<u64>(mut c.access_links, 0u64, c.access_links.len())
+                let link: u64 = al[si]
+                let ap: u32 = link_prev(link)
+                let an: u32 = link_next(link)
+                if ap != NO_SLOT {
+                    let api: u64 = ap.to_u64()
+                    al[api] = link_with_next(al[api], slot)
+                } else {
+                    c.access_head = slot
+                }
+                if an != NO_SLOT {
+                    let ani: u64 = an.to_u64()
+                    al[ani] = link_with_prev(al[ani], slot)
+                } else {
+                    c.access_tail = slot
+                }
+            }
+        }
+        if c.has_custom_ttl {
+            c.custom_expiry.swap(si, last_idx)
+            c.heap_pos.swap(si, last_idx)
+            let hp: u32 = c.heap_pos.get(si)
+            if hp != NO_SLOT {
+                let hpi: u64 = hp.to_u64()
+                let node: ExpHeapNode = c.exp_heap.get(hpi)
+                c.exp_heap.set(hpi, ExpHeapNode { deadline_ns: node.deadline_ns, slot })
+            }
+        }
+        let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0u64, c.slots.len())
+        let m_seg: u64 = s[si].seg.to_u64()
+        let p: u32 = s[si].prev
+        let n: u32 = s[si].next
+        if p != NO_SLOT {
+            s[p.to_u64()].next = slot
+        } else {
+            c.seg_head[m_seg] = slot
+        }
+        if n != NO_SLOT {
+            s[n.to_u64()].prev = slot
+        } else {
+            c.seg_tail[m_seg] = slot
+        }
+    }
+
+    let CacheSlot { key, val, .. } = c.slots.pop()
+    if c.config.max_weight > 0u64 {
+        let _ = c.weights.pop()
+    }
+    if c.config.ttl_ns > 0u64 {
+        let _ = c.written_at.pop()
+        let _ = c.write_links.pop()
+        let _ = c.in_write_list.pop()
+    }
+    if c.config.tti_ns > 0u64 {
+        let _ = c.accessed_at.pop()
+        if cache_uses_access_list<K, V>(c) {
+            let _ = c.access_links.pop()
+        }
+    }
+    if c.has_custom_ttl {
+        let _ = c.custom_expiry.pop()
+        let _ = c.heap_pos.pop()
+    }
+    if c.slots.len() == 0u64 {
+        c.tti_disordered = false
+    }
+    (move key, move val)
+}
+
+@inline
+priv fn cache_remove_slot_collect<K, V>(mut c: Cache<K, V>, slot: u32, collect: bool, mut evicted: Vec<V>) {
+    let (_, v): (K, V) = cache_remove_slot<K, V>(mut c, slot)
+    if collect {
+        evicted.push(move v)
+    }
+}
+
+priv fn cache_purge_expired_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: bool, mut evicted: Vec<V>) -> u64 {
+    let dropped: u64 = 0u64
+    if c.config.ttl_ns > 0u64 {
+        while c.write_tail != NO_SLOT {
+            let ti: u64 = c.write_tail.to_u64()
+            if std.u64.saturating_sub(now_ns, c.written_at.get(ti)) >= c.config.ttl_ns {
+                cache_remove_slot_collect<K, V>(mut c, c.write_tail, collect, mut evicted)
+                dropped = dropped + 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if c.config.tti_ns > 0u64 {
+        if c.tti_disordered {
+            let i: u64 = c.slots.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if std.u64.saturating_sub(now_ns, c.accessed_at.get(i)) >= c.config.tti_ns {
+                    cache_remove_slot_collect<K, V>(mut c, i.to_u32(), collect, mut evicted)
+                    dropped = dropped + 1u64
+                }
+            }
+        } else if cache_uses_access_list<K, V>(c) {
+            while c.access_tail != NO_SLOT {
+                let ti: u64 = c.access_tail.to_u64()
+                if std.u64.saturating_sub(now_ns, c.accessed_at.get(ti)) >= c.config.tti_ns {
+                    cache_remove_slot_collect<K, V>(mut c, c.access_tail, collect, mut evicted)
+                    dropped = dropped + 1u64
+                } else {
+                    break
+                }
+            }
+        } else {
+            while c.seg_tail[0] != NO_SLOT {
+                let ti: u64 = c.seg_tail[0].to_u64()
+                if std.u64.saturating_sub(now_ns, c.accessed_at.get(ti)) >= c.config.tti_ns {
+                    cache_remove_slot_collect<K, V>(mut c, c.seg_tail[0], collect, mut evicted)
+                    dropped = dropped + 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if c.has_custom_ttl {
+        while c.exp_heap.len() > 0u64 && c.exp_heap.get(0u64).deadline_ns <= now_ns {
+            let slot: u32 = c.exp_heap.get(0u64).slot
+            cache_remove_slot_collect<K, V>(mut c, slot, collect, mut evicted)
+            dropped = dropped + 1u64
+        }
+    }
+    c.evicted_expired = c.evicted_expired + dropped
+    dropped
+}
+
+/// Eagerly removes all entries whose TTL, TTI, or per-entry custom deadline has elapsed at
+/// `now_ns`, returning the number of expired entries removed.
+pub fn Cache.purge_expired<K, V>(mut c: Cache<K, V>, now_ns: u64) -> u64 {
+    let dummy: Vec<V> = Vec.new<V>()
+    cache_purge_expired_into<K, V>(mut c, now_ns, false, mut dummy)
+}
+
+/// Returns the earliest known expiration timestamp (in nanoseconds) across all currently
+/// stored entries, or `None` if no entry has an expiration deadline.
+pub fn Cache.next_expiry_ns<K, V>(c: Cache<K, V>) -> Option<u64> {
+    let best: u64 = std.u64.MAX
+    let found: bool = false
+    if c.config.ttl_ns > 0u64 && c.write_tail != NO_SLOT {
+        let w_ns: u64 = c.written_at.get(c.write_tail.to_u64())
+        if c.config.ttl_ns <= std.u64.MAX - w_ns {
+            let d: u64 = w_ns + c.config.ttl_ns
+            if !found || d < best {
+                best = d
+                found = true
+            }
+        }
+    }
+    if c.config.tti_ns > 0u64 {
+        if c.tti_disordered {
+            let n: u64 = c.slots.len()
+            for i in 0u64..n {
+                let a_ns: u64 = c.accessed_at.get(i)
+                if c.config.tti_ns <= std.u64.MAX - a_ns {
+                    let d: u64 = a_ns + c.config.tti_ns
+                    if !found || d < best {
+                        best = d
+                        found = true
+                    }
+                }
+            }
+        } else if cache_uses_access_list<K, V>(c) {
+            if c.access_tail != NO_SLOT {
+                let a_ns: u64 = c.accessed_at.get(c.access_tail.to_u64())
+                if c.config.tti_ns <= std.u64.MAX - a_ns {
+                    let d: u64 = a_ns + c.config.tti_ns
+                    if !found || d < best {
+                        best = d
+                        found = true
+                    }
+                }
+            }
+        } else if c.seg_tail[0] != NO_SLOT {
+            let a_ns: u64 = c.accessed_at.get(c.seg_tail[0].to_u64())
+            if c.config.tti_ns <= std.u64.MAX - a_ns {
+                let d: u64 = a_ns + c.config.tti_ns
+                if !found || d < best {
+                    best = d
+                    found = true
+                }
+            }
+        }
+    }
+    if c.has_custom_ttl && c.exp_heap.len() > 0u64 {
+        let d: u64 = c.exp_heap.get(0u64).deadline_ns
+        if !found || d < best {
+            best = d
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+// ---- TinyLFU promotion & capacity eviction ----
+
+@inline
+priv fn cache_entries_over_cap(n: u64, max_entries: u64) -> bool {
+    n > MAX_ENTRIES || (max_entries > 0u64 && n > max_entries)
+}
+
+@inline
+priv fn cache_over_capacity<K, V>(c: Cache<K, V>) -> bool {
+    cache_entries_over_cap(c.slots.len(), c.config.max_entries)
+        || (c.config.max_weight > 0u64 && c.total_weight > c.config.max_weight)
+}
+
+@inline
+priv fn cache_window_over_budget<K, V>(c: Cache<K, V>) -> bool {
+    (c.win_max_entries > 0u64 && c.seg_count[0] > c.win_max_entries)
+        || (c.win_max_weight > 0u64 && c.seg_weight[0] > c.win_max_weight)
+}
+
+@inline
+priv fn cache_protected_allowed<K, V>(c: Cache<K, V>) -> bool {
+    (c.config.max_entries == 0u64 || c.prot_max_entries > 0u64)
+        && (c.config.max_weight == 0u64 || c.prot_max_weight > 0u64)
+}
+
+@inline
+priv fn cache_protected_over_budget<K, V>(c: Cache<K, V>) -> bool {
+    if !cache_protected_allowed<K, V>(c) {
+        return c.seg_count[2] > 0u64
+    }
+    (c.config.max_entries > 0u64 && c.seg_count[2] > c.prot_max_entries)
+        || (c.config.max_weight > 0u64 && c.seg_weight[2] > c.prot_max_weight)
+}
+
+priv fn cache_drain_window<K, V>(mut c: Cache<K, V>) {
+    while c.seg_tail[0] != NO_SLOT && cache_window_over_budget<K, V>(c) {
+        let cand: u32 = c.seg_tail[0]
+        let w: u64 = entry_weight<K, V>(c, cand.to_u64())
+        seg_unlink<K, V>(mut c, SEG_WINDOW, cand, w)
+        seg_push_head<K, V>(mut c, SEG_PROBATION, cand, w)
+    }
+}
+
+priv fn cache_demote_protected<K, V>(mut c: Cache<K, V>) {
+    while c.seg_tail[2] != NO_SLOT && cache_protected_over_budget<K, V>(c) {
+        let tail: u32 = c.seg_tail[2]
+        let w: u64 = entry_weight<K, V>(c, tail.to_u64())
+        seg_unlink<K, V>(mut c, SEG_PROTECTED, tail, w)
+        seg_push_head<K, V>(mut c, SEG_PROBATION, tail, w)
+    }
+}
+
+@inline
+priv fn cache_touch_hit<K, V>(mut c: Cache<K, V>, slot: u32, mixed32: u32, now_ns: u64) {
+    let si: u64 = slot.to_u64()
+    if c.config.tti_ns > 0u64 {
+        let cur_a: u64 = c.accessed_at.get(si)
+        if now_ns > cur_a {
+            c.accessed_at.set(si, now_ns)
+        }
+        if now_ns < c.last_access_ns {
+            c.tti_disordered = true
+        } else {
+            c.last_access_ns = now_ns
+        }
+        if cache_uses_access_list<K, V>(c) {
+            access_list_move_to_head<K, V>(mut c, slot)
+        }
+    }
+    if c.config.policy is Policy.Lru {
+        seg_move_to_head<K, V>(mut c, SEG_WINDOW, slot)
+        return
+    }
+    sketch_increment(mut c.sketch, mixed32.to_u64())
+    let cur_seg: u8 = c.slots.get(si).seg
+    if cur_seg == SEG_PROTECTED {
+        seg_move_to_head<K, V>(mut c, SEG_PROTECTED, slot)
+    } else if cur_seg == SEG_PROBATION {
+        if cache_protected_allowed<K, V>(c) {
+            let w: u64 = entry_weight<K, V>(c, si)
+            seg_unlink<K, V>(mut c, SEG_PROBATION, slot, w)
+            seg_push_head<K, V>(mut c, SEG_PROTECTED, slot, w)
+            cache_demote_protected<K, V>(mut c)
+        } else {
+            seg_move_to_head<K, V>(mut c, SEG_PROBATION, slot)
+        }
+    } else {
+        seg_move_to_head<K, V>(mut c, SEG_WINDOW, slot)
+    }
+}
+
+/// Controls whether a `Policy.TinyLfu` victim selection pits `SEG_WINDOW`'s tail against Main
+/// (`.Window`) or scans Main before falling back to Window without admission (`.MainFirst`).
+@derive(Copy)
+priv enum Cache.Admit {
+    Window,
+    MainFirst,
+}
+
+/// Picks the next capacity-eviction victim slot index, or `NO_SLOT` when `c` is empty.
+///
+/// Under `Policy.Lru`, always returns `seg_tail[0]`. Under `Policy.TinyLfu`:
+/// - `.Window`: when both Window and Main are non-empty, compares `SEG_WINDOW`'s tail against the
+///   coldest Main tail (`SEG_PROBATION`, else `SEG_PROTECTED`); if the window candidate has
+///   strictly higher sketch frequency it is promoted to `SEG_PROBATION` and the Main tail is
+///   returned, otherwise `rejected_admission` is incremented and the window candidate is returned.
+///   When Window is non-empty and Main is empty, returns the Window tail without incrementing
+///   `rejected_admission`; when Window is empty, falls through to `SEG_PROBATION`, then
+///   `SEG_PROTECTED`.
+/// - `.MainFirst`: returns the `SEG_PROBATION` tail, else `SEG_PROTECTED`, else `SEG_WINDOW`, with
+///   no promotion and no `rejected_admission` increment.
+@inline
+priv fn cache_pick_eviction_victim<K, V>(mut c: Cache<K, V>, admit: Cache.Admit) -> u32 {
+    if c.config.policy is .Lru {
+        return c.seg_tail[0]
+    }
+    if admit is .Window && c.seg_tail[0] != NO_SLOT {
+        let cand = c.seg_tail[0]
+        let victim = if c.seg_tail[1] != NO_SLOT {
+            c.seg_tail[1]
+        } else {
+            c.seg_tail[2]
+        }
+        if victim == NO_SLOT {
+            return cand
+        }
+        let cand_freq = sketch_estimate(c.sketch, c.slots.get(cand.to_u64()).hash_lo.to_u64())
+        let vic_freq = sketch_estimate(c.sketch, c.slots.get(victim.to_u64()).hash_lo.to_u64())
+        if cand_freq > vic_freq {
+            let cw = entry_weight<K, V>(c, cand.to_u64())
+            seg_unlink<K, V>(mut c, SEG_WINDOW, cand, cw)
+            seg_push_head<K, V>(mut c, SEG_PROBATION, cand, cw)
+            return victim
+        }
+        c.rejected_admission += 1
+        return cand
+    }
+    if c.seg_tail[1] != NO_SLOT {
+        c.seg_tail[1]
+    } else if c.seg_tail[2] != NO_SLOT {
+        c.seg_tail[2]
+    } else {
+        c.seg_tail[0]
+    }
+}
+
+/// Sets the stored weight of live slot `ei` to `new_w` and updates `total_weight` and
+/// `seg_weight` in place without overflow. Caller must ensure `c.config.max_weight > 0`
+/// and `c.total_weight - c.weights.get(ei) <= std.u64.MAX - new_w`.
+@inline
+priv fn cache_set_slot_weight<K, V>(mut c: Cache<K, V>, ei: u64, new_w: u64) {
+    let old_w = c.weights.get(ei)
+    if old_w == new_w {
+        return
+    }
+    let seg_idx = c.slots.get(ei).seg.to_u64()
+    c.weights.set(ei, new_w)
+    c.total_weight = (c.total_weight - old_w) + new_w
+    c.seg_weight[seg_idx] = (c.seg_weight[seg_idx] - old_w) + new_w
+}
+
+priv fn cache_evict_to_fit_into<K, V>(mut c: Cache<K, V>, now_ns: u64, collect: bool, mut evicted: Vec<V>) {
+    if !cache_over_capacity<K, V>(c) {
+        if c.config.policy is .TinyLfu {
+            cache_drain_window<K, V>(mut c)
+        }
+        return
+    }
+    if cache_has_any_expiry<K, V>(c) {
+        let _ = cache_purge_expired_into<K, V>(mut c, now_ns, collect, mut evicted)
+    }
+    // Keep the TinyLFU admission filter active while Window is non-empty on weight overflow or
+    // the weight-only MAX_ENTRIES hard limit -- otherwise heavy or zero-weight cold entries in a
+    // below-budget Window would evict Main entries unconditionally.
+    while cache_over_capacity<K, V>(c) {
+        let admit: Cache.Admit = if c.config.policy is .TinyLfu
+            && (cache_window_over_budget<K, V>(c)
+                || (c.config.max_weight > 0 && c.total_weight > c.config.max_weight)
+                || (c.config.max_entries == 0 && c.slots.len() > MAX_ENTRIES))
+        {
+            .Window
+        } else {
+            .MainFirst
+        }
+        let victim = cache_pick_eviction_victim<K, V>(mut c, admit)
+        if victim == NO_SLOT {
+            break
+        }
+        cache_remove_slot_collect<K, V>(mut c, victim, collect, mut evicted)
+        c.evicted_capacity += 1
+    }
+    if c.config.policy is .TinyLfu {
+        cache_drain_window<K, V>(mut c)
+        cache_demote_protected<K, V>(mut c)
+    }
+}
+
+@inline
+priv fn cache_evict_to_fit<K, V>(mut c: Cache<K, V>, now_ns: u64) {
+    let dummy: Vec<V> = Vec.new<V>()
+    cache_evict_to_fit_into<K, V>(mut c, now_ns, false, mut dummy)
+}
+
+@inline
+priv fn seg_tail_excluding<K, V>(c: Cache<K, V>, seg_id: u8, excl: u32) -> u32 {
+    let t: u32 = c.seg_tail[seg_id.to_u64()]
+    if t == NO_SLOT {
+        return NO_SLOT
+    }
+    if t != excl {
+        return t
+    }
+    c.slots.get(t.to_u64()).prev
+}
+
+/// Evicts cold entries until `c.total_weight <= limit`, preventing `u64` weight wraparound
+/// when `max_weight` approaches `std.u64.MAX`. The caller must purge expired entries first so
+/// `exclude` cannot be relocated by a purge before eviction starts; `exclude` is skipped by both
+/// TinyLFU admission and the eviction loop. Under `Policy.TinyLfu` with `admit == true`
+/// (including when the Window is empty), drains Window first and checks the incoming candidate
+/// `cand_hash` against every Main victim that must be evicted; returns `(false, exclude)`
+/// without evicting any slot when a required Main victim wins admission. Returns
+/// `(admitted, updated_exclude)` where `updated_exclude` tracks swap-remove slot relocation.
+@cold
+priv fn cache_evict_to_weight_limit<K, V>(
+    mut c: Cache<K, V>,
+    limit: u64,
+    exclude: u32,
+    admit: bool,
+    cand_hash: u64,
+    collect: bool,
+    mut evicted: Vec<V>,
+) -> (bool, u32) {
+    if c.total_weight <= limit {
+        return (true, exclude)
+    }
+    if c.config.policy is Policy.TinyLfu && admit {
+        let excl_win_w: u64 = if exclude != NO_SLOT && c.slots.get(exclude.to_u64()).seg == SEG_WINDOW {
+            entry_weight<K, V>(c, exclude.to_u64())
+        } else {
+            0u64
+        }
+        let win_avail: u64 = c.seg_weight[0] - excl_win_w
+        let deficit: u64 = c.total_weight - limit
+        if deficit > win_avail {
+            let need: u64 = deficit - win_avail
+            let cand_est: u8 = sketch_estimate(c.sketch, cand_hash)
+            let seg_idx: u64 = 1u64
+            while seg_idx <= 2u64 && need > 0u64 {
+                let node: u32 = seg_tail_excluding<K, V>(c, seg_idx.to_u8(), exclude)
+                while node != NO_SLOT && need > 0u64 {
+                    let vic_est: u8 = sketch_estimate(c.sketch, c.slots.get(node.to_u64()).hash_lo.to_u64())
+                    if cand_est <= vic_est {
+                        return (false, exclude)
+                    }
+                    let vw: u64 = entry_weight<K, V>(c, node.to_u64())
+                    need = if vw >= need { 0u64 } else { need - vw }
+                    node = c.slots.get(node.to_u64()).prev
+                    if node != NO_SLOT && node == exclude {
+                        node = c.slots.get(node.to_u64()).prev
+                    }
+                }
+                seg_idx = seg_idx + 1u64
+            }
+            if need > 0u64 {
+                return (false, exclude)
+            }
+        }
+    }
+    let excl: u32 = exclude
+    while c.total_weight > limit {
+        let victim: u32 = if c.config.policy is Policy.Lru {
+            seg_tail_excluding<K, V>(c, SEG_WINDOW, excl)
+        } else {
+            let win_v: u32 = seg_tail_excluding<K, V>(c, SEG_WINDOW, excl)
+            if win_v != NO_SLOT {
+                win_v
+            } else {
+                let prob_v: u32 = seg_tail_excluding<K, V>(c, SEG_PROBATION, excl)
+                if prob_v != NO_SLOT {
+                    prob_v
+                } else {
+                    seg_tail_excluding<K, V>(c, SEG_PROTECTED, excl)
+                }
+            }
+        }
+        if victim == NO_SLOT {
+            break
+        }
+        let last_slot: u32 = (c.slots.len() - 1u64).to_u32()
+        if excl != NO_SLOT && victim != last_slot && excl == last_slot {
+            excl = victim
+        }
+        cache_remove_slot_collect<K, V>(mut c, victim, collect, mut evicted)
+        c.evicted_capacity = c.evicted_capacity + 1u64
+    }
+    (c.total_weight <= limit, excl)
+}
+
+@overflow(wrap)
+priv fn cache_put_hashed_into<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    m32: u64,
+    weight_in: u64,
+    use_custom_ttl: bool,
+    custom_ttl_ns: u64,
+    now_ns: u64,
+    collect: bool,
+    mut evicted: Vec<V>,
+) -> Option<V> {
+    let w: u64 = if c.config.max_weight > 0u64 { weight_in } else { 1u64 }
+    let mixed32: u32 = m32.to_u32()
+    let existing: u32 = cache_probe<K, V>(c, k, m32)
+
+    let oversized: bool = c.config.max_weight > 0u64 && w > c.config.max_weight
+    if oversized || (use_custom_ttl && custom_ttl_ns == 0u64) {
+        if oversized {
+            c.rejected_oversized = c.rejected_oversized + 1u64
+        }
+        if collect {
+            evicted.push(move v)
+        }
+        if existing != NO_SLOT {
+            let was_exp: bool = cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, existing.to_u64(), now_ns)
+            let (_, old_v): (K, V) = cache_remove_slot<K, V>(mut c, existing)
+            if was_exp {
+                c.evicted_expired = c.evicted_expired + 1u64
+            }
+            if collect {
+                evicted.push(move old_v)
+            } else if !was_exp {
+                return .Some(move old_v)
+            }
+        }
+        return .None
+    }
+
+    if existing != NO_SLOT {
+        let was_exp: bool = cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, existing.to_u64(), now_ns)
+        if was_exp {
+            cache_remove_slot_collect<K, V>(mut c, existing, collect, mut evicted)
+            let _ = cache_put_hashed_into<K, V>(mut c, move k, move v, m32, weight_in, use_custom_ttl, custom_ttl_ns, now_ns, collect, mut evicted)
+            c.evicted_expired = c.evicted_expired + 1u64
+            return .None
+        }
+        let old_w0: u64 = if c.config.max_weight > 0u64 { c.weights.get(existing.to_u64()) } else { 1u64 }
+        // Live overwrites stay in place and evict other entries (never themselves) until
+        // replacing old_w0 with w fits in u64; expired entries were removed and reinserted
+        // fresh above, so only live entries reach this path.
+        let target: u32 = if c.config.max_weight > 0u64 && c.total_weight - old_w0 > std.u64.MAX - w {
+            let cur: u32 = if cache_has_any_expiry<K, V>(c) {
+                if cache_purge_expired_into<K, V>(mut c, now_ns, collect, mut evicted) > 0u64 {
+                    cache_probe<K, V>(c, k, m32)
+                } else {
+                    existing
+                }
+            } else {
+                existing
+            }
+            let cur_w: u64 = c.weights.get(cur.to_u64())
+            if c.total_weight - cur_w > c.config.max_weight - w {
+                let limit: u64 = (c.config.max_weight - w) + cur_w
+                let (_, reloc): (bool, u32) = cache_evict_to_weight_limit<K, V>(mut c, limit, cur, false, mixed32.to_u64(), collect, mut evicted)
+                reloc
+            } else {
+                cur
+            }
+        } else {
+            existing
+        }
+        let ei: u64 = target.to_u64()
+        if c.config.max_weight > 0 {
+            cache_set_slot_weight<K, V>(mut c, ei, w)
+        }
+        let prev_v: V = cache_replace_val<K, V>(mut c.slots, ei, move v)
+        let next_ttl: Option<u64> = if use_custom_ttl { .Some(custom_ttl_ns) } else { .None }
+        cache_set_ttl_in_place<K, V>(mut c, target, now_ns, next_ttl)
+        cache_touch_hit<K, V>(mut c, target, mixed32, now_ns)
+        c.updates = c.updates + 1u64
+        cache_evict_to_fit_into<K, V>(mut c, now_ns, collect, mut evicted)
+        if collect {
+            evicted.push(move prev_v)
+            return .None
+        }
+        return .Some(move prev_v)
+    }
+
+    // Fast in-place recycle path for unweighted Policy.Lru without expiration when full.
+    let n: u64 = c.slots.len()
+    if (c.config.policy is Policy.Lru)
+        && c.config.max_weight == 0u64
+        && c.config.max_entries > 0u64
+        && n >= c.config.max_entries
+        && !use_custom_ttl
+        && !c.has_custom_ttl
+        && c.config.ttl_ns == 0u64
+        && c.config.tti_ns == 0u64
+    {
+        let victim: u32 = c.seg_tail[0]
+        let vi: u64 = victim.to_u64()
+        let old_hash: u32 = c.slots.get(vi).hash_lo
+        {
+            let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+            tagged_table_erase_in(mut tbl, old_hash, victim)
+            tagged_table_insert_in(mut tbl, mixed32, victim)
+        }
+        let old_v: V = {
+            let s: [CacheSlot<K, V>] = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0u64, n)
+            s[vi].key = move k
+            let prev: V = replace_field<V>(mut s[vi].val, move v)
+            s[vi].hash_lo = mixed32
+            move prev
+        }
+        if collect {
+            evicted.push(move old_v)
+        }
+        seg_move_to_head<K, V>(mut c, SEG_WINDOW, victim)
+        c.evicted_capacity = c.evicted_capacity + 1u64
+        c.inserts = c.inserts + 1u64
+        return .None
+    }
+
+    let sketch_recorded: bool = false
+    if c.config.max_weight > 0u64 && c.total_weight > std.u64.MAX - w {
+        if cache_has_any_expiry<K, V>(c) {
+            let _ = cache_purge_expired_into<K, V>(mut c, now_ns, collect, mut evicted)
+        }
+        if c.total_weight > c.config.max_weight - w {
+            if c.config.policy is Policy.TinyLfu {
+                if c.config.max_entries == 0u64 {
+                    sketch_maybe_grow(mut c.sketch, c.slots.len())
+                }
+                sketch_increment(mut c.sketch, mixed32.to_u64())
+                sketch_recorded = true
+            }
+            let limit: u64 = c.config.max_weight - w
+            let (admitted, _): (bool, u32) = cache_evict_to_weight_limit<K, V>(mut c, limit, NO_SLOT, true, mixed32.to_u64(), collect, mut evicted)
+            if !admitted {
+                c.rejected_admission = c.rejected_admission + 1u64
+                if collect {
+                    evicted.push(move v)
+                }
+                return .None
+            }
+        }
+    }
+    let cur_n: u64 = c.slots.len()
+    if cur_n >= c.max_load {
+        c.max_load = tagged_table_ensure_space(mut c.table, c.config.max_entries)
+    }
+    if use_custom_ttl && custom_ttl_ns <= std.u64.MAX - now_ns {
+        cache_enable_custom_ttl<K, V>(mut c)
+    }
+    let backwards_ttl: bool = !use_custom_ttl && c.config.ttl_ns > 0u64 && now_ns < c.last_write_ns
+    if backwards_ttl && c.config.ttl_ns <= std.u64.MAX - now_ns {
+        cache_enable_custom_ttl<K, V>(mut c)
+    }
+
+    let slot: u32 = cur_n.to_u32()
+    c.slots.push(CacheSlot<K, V> {
+        prev: NO_SLOT,
+        next: NO_SLOT,
+        hash_lo: mixed32,
+        seg: SEG_WINDOW,
+        key: move k,
+        val: move v,
+    })
+    if c.config.max_weight > 0u64 {
+        c.weights.push(w)
+        c.total_weight = c.total_weight + w
+    }
+    if c.config.ttl_ns > 0u64 {
+        c.written_at.push(now_ns)
+        c.write_links.push(pack_links(NO_SLOT, NO_SLOT))
+        c.in_write_list.push(0u8)
+    }
+    if c.config.tti_ns > 0u64 {
+        c.accessed_at.push(now_ns)
+        if now_ns < c.last_access_ns {
+            c.tti_disordered = true
+        } else {
+            c.last_access_ns = now_ns
+        }
+        if cache_uses_access_list<K, V>(c) {
+            c.access_links.push(pack_links(NO_SLOT, NO_SLOT))
+            access_list_push_head<K, V>(mut c, slot)
+        }
+    }
+    if c.has_custom_ttl {
+        c.custom_expiry.push(0u64)
+        c.heap_pos.push(NO_SLOT)
+    }
+
+    {
+        let tbl: [u64] = std.buf.slice_mut<u64>(mut c.table, 0u64, c.table.len())
+        tagged_table_insert_in(mut tbl, mixed32, slot)
+    }
+    seg_push_head<K, V>(mut c, SEG_WINDOW, slot, w)
+
+    if use_custom_ttl {
+        if custom_ttl_ns <= std.u64.MAX - now_ns {
+            heap_set_deadline<K, V>(mut c, slot, now_ns + custom_ttl_ns)
+        }
+    } else if c.config.ttl_ns > 0u64 {
+        if backwards_ttl {
+            if c.config.ttl_ns <= std.u64.MAX - now_ns {
+                heap_set_deadline<K, V>(mut c, slot, now_ns + c.config.ttl_ns)
+            }
+        } else {
+            c.last_write_ns = now_ns
+            write_list_push_head<K, V>(mut c, slot)
+        }
+    }
+
+    if c.config.policy is Policy.TinyLfu && !sketch_recorded {
+        if c.config.max_entries == 0u64 {
+            sketch_maybe_grow(mut c.sketch, c.slots.len())
+        }
+        sketch_increment(mut c.sketch, mixed32.to_u64())
+    }
+
+    c.inserts = c.inserts + 1u64
+    cache_evict_to_fit_into<K, V>(mut c, now_ns, collect, mut evicted)
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn cache_put_hashed<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    m32: u64,
+    weight_in: u64,
+    use_custom_ttl: bool,
+    custom_ttl_ns: u64,
+    now_ns: u64,
+) -> Option<V> {
+    let dummy: Vec<V> = Vec.new<V>()
+    cache_put_hashed_into<K, V>(
+        mut c, move k, move v, m32, weight_in, use_custom_ttl, custom_ttl_ns, now_ns, false, mut dummy,
+    )
+}
+
+/// Inserts or updates `(k, v)` with explicit weight and optional per-entry TTL, appending every
+/// displaced, expired, capacity-evicted, or rejected value (including `v` itself if oversized,
+/// zero-TTL, or rejected by TinyLFU admission) into `evicted`.
+@inline
+@overflow(wrap)
+priv fn cache_put_evicting<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    weight: u64,
+    use_custom_ttl: bool,
+    custom_ttl_ns: u64,
+    now_ns: u64,
+    mut evicted: Vec<V>,
+) {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let _ = cache_put_hashed_into<K, V>(
+        mut c, move k, move v, m32, weight, use_custom_ttl, custom_ttl_ns, now_ns, true, mut evicted,
+    )
+}
+
+/// Result of [[cache_lookup_slot_at]]: the live dense slot index after recording a hit,
+/// the lazily removed value of an expired entry, or a miss.
+@derive(Copy)
+priv enum Cache.Lookup<V> {
+    Hit(u32),
+    Expired(V),
+    Miss,
+}
+
+/// Looks up `k` at `now_ns`, lazily removing it if expired and updating recency/frequency,
+/// TTI, and hit/miss/expiry stats.
+@inline
+@overflow(wrap)
+priv fn cache_lookup_slot_at<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    k: K,
+    now_ns: u64,
+) -> Cache.Lookup<V> {
+    let m32 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot = cache_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        c.misses += 1
+        return .Miss
+    }
+    let si = slot.to_u64()
+    if cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, si, now_ns) {
+        let (_, v) = cache_remove_slot<K, V>(mut c, slot)
+        c.evicted_expired += 1
+        c.misses += 1
+        return .Expired(move v)
+    }
+    cache_touch_hit<K, V>(mut c, slot, m32.to_u32(), now_ns)
+    c.hits += 1
+    .Hit(slot)
+}
+
+/// Looks up `k` at `now_ns`; if present and expired, removes it and pushes its value into
+/// `evicted` before returning `.None`.
+@inline
+priv fn cache_get_evicting<K: Eq + Hash, V: Clone>(
+    mut c: Cache<K, V>,
+    k: K,
+    now_ns: u64,
+    mut evicted: Vec<V>,
+) -> Option<V> {
+    match cache_lookup_slot_at<K, V>(mut c, k, now_ns) {
+        .Hit(slot) => .Some(c.slots.get(slot.to_u64()).val.clone()),
+        .Expired(v) => {
+            evicted.push(move v)
+            .None
+        },
+        .Miss => .None,
+    }
+}
+
+/// Removes `k` from `c` regardless of expiration, returning its stored value if present.
+@inline
+@overflow(wrap)
+priv fn cache_remove_any<K: Eq + Hash, V>(mut c: Cache<K, V>, k: K) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = cache_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return .None
+    }
+    let (_, v): (K, V) = cache_remove_slot<K, V>(mut c, slot)
+    c.removed = c.removed + 1u64
+    .Some(move v)
+}
+
+// ---- Public lookup, insert, and removal API ----
+
+/// Looks up `k` at timestamp `now_ns`. If present and unexpired, updates recency/frequency
+/// (and TTI timestamp) and returns a cloned/copied value; if expired, removes it lazily and
+/// returns `None`.
+@inline
+pub fn Cache.get_at<K: Eq + Hash, V: Clone>(mut c: Cache<K, V>, k: K, now_ns: u64) -> Option<V> {
+    match cache_lookup_slot_at<K, V>(mut c, k, now_ns) {
+        .Hit(slot) => .Some(c.slots.get(slot.to_u64()).val.clone()),
+        .Expired(_) | .Miss => .None,
+    }
+}
+
+/// Convenience [[Cache.get_at]] at `now_ns = 0` for caches without TTL/TTI expiration.
+@inline
+pub fn Cache.get<K: Eq + Hash, V: Clone>(mut c: Cache<K, V>, k: K) -> Option<V> {
+    c.get_at(k, 0u64)
+}
+
+/// Looks up `k` at `now_ns`, promotes/records access on hit, and runs `f` on the stored value
+/// in place without cloning `V`.
+pub fn Cache.with_get_mut_at<K: Eq + Hash, V, R>(
+    mut c: Cache<K, V>,
+    k: K,
+    now_ns: u64,
+    f: |mut V| -> R,
+) -> Option<R> {
+    match cache_lookup_slot_at<K, V>(mut c, k, now_ns) {
+        .Hit(slot) => {
+            let s = std.buf.slice_mut<CacheSlot<K, V>>(mut c.slots, 0, c.slots.len())
+            .Some(f(mut s[slot.to_u64()].val))
+        },
+        .Expired(_) | .Miss => .None,
+    }
+}
+
+/// Returns the dense slot index of live (non-expired) key `k` at `now_ns`, or `NO_SLOT`.
+@inline
+@overflow(wrap)
+priv fn cache_peek_slot_at<K: Eq + Hash, V>(c: Cache<K, V>, k: K, now_ns: u64) -> u32 {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = cache_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return NO_SLOT
+    }
+    if cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, slot.to_u64(), now_ns) {
+        return NO_SLOT
+    }
+    slot
+}
+
+/// Looks up `k` at `now_ns` without modifying recency, frequency, TTI, or stats.
+/// Returns `None` if absent or expired at `now_ns`.
+@inline
+pub fn Cache.peek_at<K: Eq + Hash, V: Clone>(c: Cache<K, V>, k: K, now_ns: u64) -> Option<V> {
+    let slot: u32 = cache_peek_slot_at<K, V>(c, k, now_ns)
+    if slot == NO_SLOT {
+        return .None
+    }
+    .Some(c.slots.get(slot.to_u64()).val.clone())
+}
+
+/// Convenience [[Cache.peek_at]] at `now_ns = 0`.
+@inline
+pub fn Cache.peek<K: Eq + Hash, V: Clone>(c: Cache<K, V>, k: K) -> Option<V> {
+    c.peek_at(k, 0u64)
+}
+
+/// Borrows the value at `k` at `now_ns` without cloning or updating recency/TTI.
+@inline
+pub fn Cache.peek_view_at<K: Eq + Hash, V>(c: Cache<K, V>, k: K, now_ns: u64) -> Option<view V> {
+    let slot = cache_peek_slot_at<K, V>(c, k, now_ns)
+    if slot == NO_SLOT {
+        return .None
+    }
+    .Some(c.slots.get(slot.to_u64()).val)
+}
+
+/// Returns `true` if `k` is present and unexpired at `now_ns`, without mutating `c`.
+@inline
+pub fn Cache.contains_at<K: Eq + Hash, V>(c: Cache<K, V>, k: K, now_ns: u64) -> bool {
+    cache_peek_slot_at<K, V>(c, k, now_ns) != NO_SLOT
+}
+
+/// Convenience [[Cache.contains_at]] at `now_ns = 0`.
+@inline
+pub fn Cache.contains<K: Eq + Hash, V>(c: Cache<K, V>, k: K) -> bool {
+    c.contains_at(k, 0u64)
+}
+
+/// Inserts or updates `(k, v)` with weight `1` at `now_ns`, returning the prior live value if
+/// `k` was already present and unexpired.
+@inline
+pub fn Cache.put_at<K: Eq + Hash, V>(mut c: Cache<K, V>, move k: K, move v: V, now_ns: u64) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, 1u64, false, 0u64, now_ns)
+}
+
+/// Convenience [[Cache.put_at]] at `now_ns = 0` with weight `1`.
+@inline
+pub fn Cache.put<K: Eq + Hash, V>(mut c: Cache<K, V>, move k: K, move v: V) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, 1u64, false, 0u64, 0u64)
+}
+
+/// Inserts or updates `(k, v)` with explicit `weight` at `now_ns`.
+///
+/// If `c.config.max_weight > 0` and `weight > c.config.max_weight`, any prior entry for `k` is
+/// removed and returned while the oversized new entry is rejected (`stats.rejected_oversized`).
+@inline
+pub fn Cache.put_weighted_at<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    weight: u64,
+    now_ns: u64,
+) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, weight, false, 0u64, now_ns)
+}
+
+/// Convenience [[Cache.put_weighted_at]] at `now_ns = 0`.
+@inline
+pub fn Cache.put_weighted<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    weight: u64,
+) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, weight, false, 0u64, 0u64)
+}
+
+/// Inserts or updates `(k, v)` with a per-entry TTL `ttl_ns` (overriding `config.ttl_ns` for
+/// this entry; `config.tti_ns`, if set, still applies).
+/// A `ttl_ns` of `0` does not store the entry and removes any existing key without counting
+/// the unstored entry toward `evicted_expired`.
+@inline
+pub fn Cache.put_with_ttl<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, 1u64, true, ttl_ns, now_ns)
+}
+
+/// Inserts or updates `(k, v)` with explicit `weight` and a per-entry TTL `ttl_ns` (see
+/// [[Cache.put_with_ttl]] for `ttl_ns == 0` semantics).
+@inline
+pub fn Cache.put_weighted_with_ttl<K: Eq + Hash, V>(
+    mut c: Cache<K, V>,
+    move k: K,
+    move v: V,
+    weight: u64,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    cache_put_hashed<K, V>(mut c, move k, move v, m32, weight, true, ttl_ns, now_ns)
+}
+
+/// Removes `k` from `c` at `now_ns`, returning its value if it was present and unexpired.
+@overflow(wrap)
+pub fn Cache.remove_at<K: Eq + Hash, V>(mut c: Cache<K, V>, k: K, now_ns: u64) -> Option<V> {
+    let m32: u64 = mix_hash(std.Hash.hash(k)).to_u32().to_u64()
+    let slot: u32 = cache_probe<K, V>(c, k, m32)
+    if slot == NO_SLOT {
+        return .None
+    }
+    let was_exp: bool = cache_has_any_expiry<K, V>(c) && cache_slot_expired<K, V>(c, slot.to_u64(), now_ns)
+    let (_, v): (K, V) = cache_remove_slot<K, V>(mut c, slot)
+    if was_exp {
+        c.evicted_expired = c.evicted_expired + 1u64
+        return .None
+    }
+    c.removed = c.removed + 1u64
+    .Some(move v)
+}
+
+/// Convenience [[Cache.remove_at]] at `now_ns = 0`.
+@inline
+pub fn Cache.remove<K: Eq + Hash, V>(mut c: Cache<K, V>, k: K) -> Option<V> {
+    c.remove_at(k, 0u64)
+}
+
+/// Creates a new bounded [[Cache]] and pre-allocates its arena and hash table for
+/// `initial_entries` entries so initial population performs zero reallocations.
+pub fn Cache.with_capacity<K: Eq + Hash, V>(
+    config: Config,
+    initial_entries: u64,
+) -> Cache<K, V> fails { Error } {
+    let c: Cache<K, V> = Cache.new<K, V>(config)?
+    if initial_entries > 0u64 {
+        let cap: u64 = if config.max_entries > 0u64 && initial_entries > config.max_entries {
+            config.max_entries
+        } else if initial_entries > MAX_ENTRIES {
+            MAX_ENTRIES
+        } else {
+            initial_entries
+        }
+        let tcap: u64 = tagged_table_cap_for(cap)
+        c.slots.reserve(cap + 1u64)
+        c.table = std.buf.filled<u64>(tcap, 0u64)
+        c.max_load = tagged_table_max_load(tcap)
+        if config.max_weight > 0u64 { c.weights.reserve(cap + 1u64) }
+        if config.ttl_ns > 0u64 {
+            c.written_at.reserve(cap + 1u64)
+            c.write_links.reserve(cap + 1u64)
+            c.in_write_list.reserve(cap + 1u64)
+        }
+        if config.tti_ns > 0u64 {
+            c.accessed_at.reserve(cap + 1u64)
+            if config.policy is Policy.TinyLfu {
+                c.access_links.reserve(cap + 1u64)
+            }
+        }
+    }
+    move c
+}
+
+/// Removes and returns the next capacity-eviction victim `(K, V)` (LRU tail for `Policy.Lru`,
+/// or coldest Probation/Protected/Window tail for `Policy.TinyLfu`), or `None` if empty.
+pub fn Cache.pop_victim<K, V>(mut c: Cache<K, V>) -> Option<(K, V)> {
+    let victim = cache_pick_eviction_victim<K, V>(mut c, .MainFirst)
+    if victim == NO_SLOT {
+        return .None
+    }
+    let entry: (K, V) = cache_remove_slot<K, V>(mut c, victim)
+    c.removed = c.removed + 1u64
+    .Some(move entry)
+}
+
+/// Updates `max_entries` and `max_weight` bounds on `c`, purging expired entries at `now_ns`
+/// and evicting until the new bounds are satisfied. Returns the total entries removed.
+///
+/// Fails with [[Error.InvalidConfig]] if the resulting bounds are invalid.
+pub fn Cache.resize<K, V>(
+    mut c: Cache<K, V>,
+    new_max_entries: u64,
+    new_max_weight: u64,
+    now_ns: u64,
+) -> u64 fails { Error } {
+    let next_cfg: Config = Config {
+        max_entries: new_max_entries,
+        max_weight: new_max_weight,
+        ttl_ns: c.config.ttl_ns,
+        tti_ns: c.config.tti_ns,
+        policy: c.config.policy,
+    }
+    next_cfg.validate()?
+    if new_max_weight > 0u64 && c.config.max_weight == 0u64 {
+        let n: u64 = c.slots.len()
+        c.weights = std.buf.filled<u64>(n, 1u64)
+        c.total_weight = n
+    } else if new_max_weight == 0u64 && c.config.max_weight > 0u64 {
+        c.weights.clear()
+        c.total_weight = 0u64
+        c.seg_weight = [c.seg_count[0], c.seg_count[1], c.seg_count[2]]
+    }
+    c.config = next_cfg
+    if c.config.policy is Policy.TinyLfu {
+        let (we, pe): (u64, u64) = tinylfu_budgets(new_max_entries)
+        let (ww, pw): (u64, u64) = tinylfu_budgets(new_max_weight)
+        c.win_max_entries = we
+        c.prot_max_entries = pe
+        c.win_max_weight = ww
+        c.prot_max_weight = pw
+    }
+    let before: u64 = c.slots.len()
+    if cache_has_any_expiry<K, V>(c) && !cache_over_capacity<K, V>(c) {
+        let _ = c.purge_expired(now_ns)
+    }
+    cache_evict_to_fit<K, V>(mut c, now_ns)
+    if c.config.policy is .TinyLfu {
+        cache_demote_protected<K, V>(mut c)
+        let sk_target: u64 = if new_max_entries > 0u64 { new_max_entries } else { c.slots.len() }
+        sketch_resize(mut c.sketch, sk_target)
+    }
+    before - c.slots.len()
+}
+
+/// Looks up `k` at `now_ns`; on miss, invokes `make()`, inserts the result at `now_ns`, and
+/// returns a clone. If `make` fails, `c` is left unchanged aside from the recorded miss.
+pub fn Cache.get_or_insert_at<K: Eq + Hash, V: Clone>(
+    mut c: Cache<K, V>,
+    move k: K,
+    now_ns: u64,
+    make: || -> V fails E,
+) -> V fails E {
+    match c.get_at(k, now_ns) {
+        .Some(v) => move v,
+        .None => {
+            let created: V = make()?
+            let out: V = created.clone()
+            let _ = c.put_at(move k, move created, now_ns)
+            move out
+        },
+    }
+}

@@ -1,0 +1,2927 @@
+/// Stage 1A verification suite for `pkg/kv` (`B2SST01`, split-block Bloom, Clock cache, `TableIter`).
+namespace kv
+
+priv fn discard_owned(move v: Vec<u8>) -> u64 { v.len() }
+
+priv fn sst_iter_fails_closed(move clean: Vec<u8>, row1_off: u64) -> bool {
+    provide { std.sys.Fs.Empty } {
+        let opened: Result<SstReader, Error> = try {
+            Result.Ok { value: SstReader.open_mem(move flipped_at(clean, row1_off + 2u64), VerifyMode.Fast)? }
+        } catch { e => Result.Err { error: e } }
+        match opened {
+            Result.Err { .. } => false,
+            Result.Ok { value: r_bad } => {
+                let it: TableIter = TableIter.new(100u64)
+                let scan: Result<bool, Error> = try {
+                    it.seek_first(r_bad)?
+                    while it.valid() { it.next(r_bad)? }
+                    Result.Ok { value: true }
+                } catch { e => Result.Err { error: e } }
+                close_quiet(move r_bad)
+                match scan {
+                    Result.Err { error: Error.Corrupt } => !it.valid(),
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+priv fn sst_builder_rejects_bits(bpk: u32) -> bool {
+    let r: Result<SstBuilder, Error> = try {
+        Result.Ok { value: SstBuilder.new(SstOptions { bits_per_key: bpk })? }
+    } catch { e => Result.Err { error: e } }
+    match r {
+        Result.Err { error } => error is Error.InvalidOption,
+        Result.Ok { value } => {
+            let _ = discard_owned(SstBuilder.finish_vec(move value))
+            false
+        }
+    }
+}
+
+priv fn make_key_16(i: u64, mut dst: std.bytes.Bytes) {
+    dst.clear(); dst.push_str("key_"); dst.push_hex(i, 12u64, std.enc.Case.Lower)
+}
+
+priv fn make_spread_key(i: u64, mut dst: std.bytes.Bytes) {
+    dst.clear(); dst.push_hex(i * 0x0010_0001_0001u64, 16u64, std.enc.Case.Lower)
+}
+
+priv fn make_miss_key_16(i: u64, mut dst: std.bytes.Bytes) {
+    dst.clear(); dst.push_str("mis_"); dst.push_hex(i, 12u64, std.enc.Case.Lower)
+}
+
+priv fn make_val_100(i: u64, mut dst: std.bytes.Bytes) {
+    dst.clear(); dst.push_str("val_"); dst.push_hex(i, 12u64, std.enc.Case.Lower)
+    for j in 0u64..84u64 { dst.push_byte((65u64 + ((i + j) % 26u64)).to_u8()) }
+}
+
+priv fn build_10k(opts: SstOptions) -> Vec<u8> fails { Error } {
+    let b: SstBuilder = SstBuilder.new(opts)?
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    for i in 0u64..10000u64 {
+        make_key_16(i, mut k); make_val_100(i, mut v)
+        b.add(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())?
+    }
+    SstBuilder.finish_vec(move b)
+}
+
+priv fn dup_vec(src: Vec<u8>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    assign_bytes(mut out, src.view_of())
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+priv fn flipped_at(src: Vec<u8>, at: u64) -> Vec<u8> {
+    let v: Vec<u8> = dup_vec(src); v[at] = v[at] ^ 0x01u8; v
+}
+
+priv fn close_quiet(move r: SstReader) needs { std.sys.Fs } { let _ = (try SstReader.close(move r)).ok() }
+priv fn close_mem(move r: SstReader) { provide { std.sys.Fs.Empty } { close_quiet(move r) } }
+priv fn unwrap_ok(res: Result<bool, Error>) -> bool fails { Error } {
+    match res { Result.Ok { value } => value, Result.Err { error } => fail error }
+}
+
+priv fn assert_corrupt_open(move bytes: Vec<u8>, mode: VerifyMode) needs { std.r#test.Asserts } {
+    let res: Result<SstReader, Error> = try { Result.Ok { value: SstReader.open_mem(move bytes, mode)? } } catch { e => Result.Err { error: e } }
+    match res {
+        Result.Err { error } => assert error == Error.Corrupt
+        Result.Ok { value: r } => { close_mem(move r); assert false }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_zero_alloc(r: SstReader, key: [u8], snap_seq: u64, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) -> LookupHit needs { std.sys.Fs } fails { Error } {
+    r.get_into(key, snap_seq, mut scratch, mut out)?
+}
+
+test "xxh64 matches published empty and short RFC 8878 vectors" {
+    assert xxh64("") == 0xef46db3751d8e999u64 && xxh64("a") == 0xd24ec4f1a98c6e5bu64 && xxh64("abc") == 0x44bc2cf5ad770999u64
+    assert block_checksum(ChecksumKind.Blake3, "abc") != block_checksum(ChecksumKind.Blake3, "abd")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_bloom_10k_zero_alloc(buf: [u8], blocks: u32, mut k: std.bytes.Bytes) -> u64 needs { std.r#test.Asserts } fails { Error } {
+    for i in 0u64..10000u64 {
+        make_key_16(i, mut k)
+        assert bloom_may_contain_slice_hashed(buf, 0u64, blocks, key_hash(k.view_of()))?
+    }
+    let fps: u64 = 0u64
+    for i in 0u64..10000u64 {
+        make_miss_key_16(i, mut k)
+        if bloom_may_contain_slice_hashed(buf, 0u64, blocks, key_hash(k.view_of()))? { fps = fps + 1u64 }
+    }
+    fps
+}
+
+test "split-block bloom has zero false negatives and <= 1.5% FP at 10 bits/key" {
+    let fb: BloomBuilder = bloom_builder_with_capacity(10u32, 0u64)
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..10000u64 { make_key_16(i, mut k); bloom_builder_add(mut fb, k.view_of()) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let blocks: u32 = bloom_builder_finish_into(fb, mut buf)
+    assert blocks > 0u32 && buf.len() == blocks.to_u64() * 64u64
+    let fps: u64 = check_bloom_10k_zero_alloc(buf.view_of(), blocks, mut k)?
+    assert fps <= 150u64
+}
+
+priv fn check_10k_pair(r: SstReader, rz: SstReader) -> bool needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    let cache: BlockCache = block_cache_new(64u64)
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let want: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..10000u64 {
+        make_key_16(i, mut k); make_val_100(i, mut want)
+        let h1: LookupHit = r.get_into(k.view_of(), 20000u64, mut scratch, mut out)?
+        assert h1 == LookupHit.Put { seq: i + 1u64 } && std.bytes.eq(out.view_of(), want.view_of())
+        if (i % 10u64) == 0u64 {
+            let h2: LookupHit = sst_reader_get_cached_into(rz, mut cache, 1u64, k.view_of(), 20000u64, mut scratch, mut out)?
+            assert h2 == LookupHit.Put { seq: i + 1u64 } && std.bytes.eq(out.view_of(), want.view_of())
+        }
+    }
+    make_key_16(9990u64, mut k)
+    let _ = sst_reader_get_cached_into(rz, mut cache, 1u64, k.view_of(), 20000u64, mut scratch, mut out)?
+    cache.stats.hits > 0u64 && cache.stats.evictions > 0u64
+}
+
+test "round-trip 10000 sorted keys uncompressed and zstd compressed" {
+    let raw_bytes: Vec<u8> = build_10k(SstOptions {})?
+    let z_bytes: Vec<u8> = build_10k(SstOptions { compression: CompressionKind.Zstd })?
+    assert z_bytes.len() < raw_bytes.len()
+    let r: SstReader = SstReader.open_mem(move raw_bytes, VerifyMode.Full)?
+    let rz_res: Result<SstReader, Error> = try { Result.Ok { value: SstReader.open_mem(move z_bytes, VerifyMode.Full)? } } catch { e => Result.Err { error: e } }
+    match rz_res {
+        Result.Err { error } => { close_mem(move r); fail error }
+        Result.Ok { value: rz } => {
+            let ok: Result<bool, Error> = provide { std.sys.Fs.Empty } { try { Result.Ok { value: check_10k_pair(r, rz)? } } catch { e => Result.Err { error: e } } }
+            close_mem(move r); close_mem(move rz); assert unwrap_ok(ok)?
+        }
+    }
+}
+
+test "Zstd block seal reuses its compression scratch and matches a fresh encode byte for byte" {
+    let bb: BlockBuilder = block_builder_new(4096u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let first: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let v: Vec<u8> = Vec.filled<u8>(256u64, 0x41u8)
+    for i in 0u64..32u64 {
+        k.clear(); k.push_str("k"); k.push_hex(i, 4u64, std.enc.Case.Lower)
+        block_builder_add_with_shared(mut bb, k.view_of(), 0u64, pack_trailer(i + 1u64, ValueKind.Put), v.view_of())?
+    }
+    let f1: BlockFinish = block_builder_finish_into(mut bb, CompressionKind.Zstd, ChecksumKind.Xxh64, mut out)
+    assert f1.compressed
+    assign_bytes(mut first, out.view_of())
+    out.clear()
+    for i in 0u64..32u64 {
+        k.clear(); k.push_str("k"); k.push_hex(i, 4u64, std.enc.Case.Lower)
+        block_builder_add_with_shared(mut bb, k.view_of(), 0u64, pack_trailer(i + 1u64, ValueKind.Put), v.view_of())?
+    }
+    let a0: u64 = std.perf.heap_allocs()
+    let f2: BlockFinish = block_builder_finish_into(mut bb, CompressionKind.Zstd, ChecksumKind.Xxh64, mut out)
+    let a1: u64 = std.perf.heap_allocs()
+    assert f2.compressed && f2.frame_len == f1.frame_len
+    assert std.bytes.eq(out.view_of(), first.view_of())
+    assert a1 == a0
+}
+
+test "cached Zstd misses reuse decode scratch and clear out while plain lookups clear stale output" {
+    provide { std.sys.Fs.Empty } {
+        let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64, compression: CompressionKind.Zstd })?
+        let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let v: Vec<u8> = Vec.filled<u8>(512u64, 0x41u8)
+        for i in 0u64..48u64 {
+            k.clear(); k.push_str("z"); k.push_hex(i, 4u64, std.enc.Case.Lower)
+            b.add(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())?
+        }
+        let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+        let r: SstReader = SstReader.open_mem(move bytes, VerifyMode.Full)?
+        let ok: Result<bool, Error> = try {
+            let cache: BlockCache = block_cache_new(16u64)
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+            k.clear(); k.push_str("z0000")
+            let h1: LookupHit = sst_reader_get_cached_into(r, mut cache, 1u64, k.view_of(), MAX_SEQ, mut scratch, mut out)?
+            assert h1 == LookupHit.Put { seq: 1u64 } && std.bytes.eq(out.view_of(), v.view_of())
+
+            out.clear(); out.push_str("stale")
+            let miss1: LookupHit = sst_get_cached_into_hashed(
+                r.backing, r.meta, mut cache, 1u64, b"absent", key_hash(b"absent"), key_prefix_be(b"absent"),
+                MAX_SEQ, mut scratch, mut out,
+            )?
+            assert miss1 is LookupHit.Missing && out.is_empty()
+            out.clear(); out.push_str("stale")
+            let miss2: LookupHit = sst_get_into_hashed(
+                r.backing, r.meta, b"absent", key_hash(b"absent"), key_prefix_be(b"absent"), MAX_SEQ, mut scratch, mut out,
+            )?
+            assert miss2 is LookupHit.Missing && out.is_empty()
+
+            block_cache_clear(mut cache)
+            let a0: u64 = std.perf.heap_allocs()
+            let h2: LookupHit = sst_reader_get_cached_into(r, mut cache, 1u64, k.view_of(), MAX_SEQ, mut scratch, mut out)?
+            let a1: u64 = std.perf.heap_allocs()
+            assert h2 == h1 && std.bytes.eq(out.view_of(), v.view_of()) && a1 == a0
+            Result.Ok { value: true }
+        } catch { e => Result.Err { error: e } }
+        close_mem(move r)
+        assert unwrap_ok(ok)?
+    }
+}
+
+test "TableIter Zstd scan reuses decode scratch and output buffer across blocks" {
+    provide { std.sys.Fs.Empty } {
+        let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64, compression: CompressionKind.Zstd })?
+        let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        for i in 0u64..48u64 {
+            k.clear(); k.push_str("t"); k.push_hex(i, 4u64, std.enc.Case.Lower)
+            v.clear(); v.push_byte((i & 255u64).to_u8())
+            for _j in 0u64..511u64 { v.push_byte((0x41u64 + (i % 19u64)).to_u8()) }
+            b.add(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())?
+        }
+        let z_bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+        assert z_bytes.len() < 48u64 * 512u64
+        let r: SstReader = SstReader.open_mem(move z_bytes, VerifyMode.Full)?
+        let ok: Result<bool, Error> = try {
+            assert r.meta().block_count >= 16u32
+            let it: TableIter = TableIter.new(MAX_SEQ)
+            it.seek_first(r)?
+            let seen: u64 = 0u64
+            while it.valid() {
+                k.clear(); k.push_str("t"); k.push_hex(seen, 4u64, std.enc.Case.Lower)
+                v.clear(); v.push_byte((seen & 255u64).to_u8())
+                for _j in 0u64..511u64 { v.push_byte((0x41u64 + (seen % 19u64)).to_u8()) }
+                assert std.bytes.eq(it.key_view(), k.view_of()) && std.bytes.eq(it.val_view(), v.view_of())
+                seen = seen + 1u64
+                it.next(r)?
+            }
+            assert seen == 48u64
+
+            k.clear(); k.push_str("t0020")
+            it.seek(r, k.view_of())?
+            assert it.valid() && std.bytes.eq(it.key_view(), k.view_of())
+
+            let a0: u64 = std.perf.heap_allocs()
+            let b0: u64 = std.perf.heap_bytes()
+            it.seek_first(r)?
+            let seen2: u64 = 0u64
+            while it.valid() {
+                k.clear(); k.push_str("t"); k.push_hex(seen2, 4u64, std.enc.Case.Lower)
+                v.clear(); v.push_byte((seen2 & 255u64).to_u8())
+                for _j in 0u64..511u64 { v.push_byte((0x41u64 + (seen2 % 19u64)).to_u8()) }
+                assert std.bytes.eq(it.key_view(), k.view_of()) && std.bytes.eq(it.val_view(), v.view_of())
+                seen2 = seen2 + 1u64
+                it.next(r)?
+            }
+            assert seen2 == 48u64 && std.perf.heap_allocs() == a0 && std.perf.heap_bytes() == b0
+
+            k.clear(); k.push_str("t0020")
+            it.seek(r, k.view_of())?
+            assert it.valid() && std.bytes.eq(it.key_view(), k.view_of())
+            assert std.perf.heap_allocs() == a0 && std.perf.heap_bytes() == b0
+            Result.Ok { value: true }
+        } catch { e => Result.Err { error: e } }
+        close_mem(move r)
+        assert unwrap_ok(ok)?
+    }
+}
+
+priv fn check_edges(r: SstReader, want_ptr: BlobPtr, ff_key: Vec<u8>) -> bool needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    assert r.meta().has_split_key
+    let s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    assert r.get_into("", 100u64, mut s, mut out)? == LookupHit.Put { seq: 10u64 } && out.len() == 0u64
+    assert r.get_into("\x00", 100u64, mut s, mut out)? == LookupHit.Put { seq: 12u64 }
+    assert r.get_into("prefix00", 5u64, mut s, mut out)? == LookupHit.Missing
+    assert r.get_into("prefix00", 15u64, mut s, mut out)? == LookupHit.Put { seq: 10u64 } && std.bytes.eq(out.view_of(), "v10")
+    assert r.get_into("prefix00", 25u64, mut s, mut out)? == LookupHit.Put { seq: 20u64 }
+    assert r.get_into("prefix00", 30u64, mut s, mut out)? == LookupHit.Deleted { seq: 30u64 }
+    assert r.get_into("prefix00\x00", 100u64, mut s, mut out)? == LookupHit.Put { seq: 15u64 }
+    assert r.get_into("prefix00\x01", 100u64, mut s, mut out)? == LookupHit.BlobRef { seq: 25u64, ptr: want_ptr }
+    assert r.get_into("rchain", 1u64, mut s, mut out)? == LookupHit.Put { seq: 1u64 }
+    assert r.get_into("splitkey", 81u64, mut s, mut out)? == LookupHit.Put { seq: 81u64 }
+    assert r.get_into(ff_key.view_of(), 100u64, mut s, mut out)? == LookupHit.Put { seq: 5u64 }
+    let it: TableIter = TableIter.new(100u64); it.seek_first(r)?
+    let live: u64 = 0u64
+    while it.valid() { live = live + 1u64; it.next(r)? }
+    assert live == 7u64
+    let it2: TableIter = TableIter.new(25u64)
+    it2.seek(r, "prefix00")?; assert it2.valid() && it2.seq() == 20u64
+    it2.seek(r, "prefix00\x01")?; it2.valid() && it2.blob_ptr()? == want_ptr
+}
+
+test "edge keys, binary nulls/0xff, prefix ties, MVCC, tombstones, BlobRef, and split key" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64, checksum: ChecksumKind.Blake3 })?
+    let bp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let want_ptr: BlobPtr = BlobPtr { file_id: 7u32, len: 4096u32, off: 81920u64 }
+    want_ptr.encode_into(mut bp)
+    b.add("", 10u64, ValueKind.Put, "")?; b.add("\x00", 12u64, ValueKind.Put, "zero")?
+    b.add("prefix00", 30u64, ValueKind.Delete, "")?; b.add("prefix00", 20u64, ValueKind.Put, "v20")?
+    b.add("prefix00", 10u64, ValueKind.Put, "v10")?; b.add("prefix00\x00", 15u64, ValueKind.Put, "nulltail")?
+    b.add("prefix00\x01", 25u64, ValueKind.BlobRef, bp.view_of())?
+    for rev in 0u64..10u64 { b.add("rchain", 10u64 - rev, ValueKind.Put, "x")? }
+    let bigv: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+    for j in 0u64..120u64 { bigv.push_byte((97u64 + (j % 26u64)).to_u8()) }
+    for rev in 0u64..20u64 { b.add("splitkey", 100u64 - rev, ValueKind.Put, bigv.view_of())? }
+    let ff_key: Vec<u8> = [0xffu8, 0xffu8, 0x00u8, 0xffu8]
+    b.add(ff_key.view_of(), 5u64, ValueKind.Put, "hi")?
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    let r: SstReader = SstReader.open_mem(move bytes, VerifyMode.Full)?
+    let ok: Result<bool, Error> = provide { std.sys.Fs.Empty } { try { Result.Ok { value: check_edges(r, want_ptr, ff_key)? } } catch { e => Result.Err { error: e } } }
+    close_mem(move r); assert unwrap_ok(ok)?
+}
+
+test "TableIter dedups versions that straddle restarts and block boundaries" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?;
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        make_key_16(i, mut k)
+        for ver in 0u64..4u64 {
+            let seq: u64 = 40u64 - ver * 10u64
+            v.clear(); v.push_str("v"); v.push_u64(seq)
+            b.add(k.view_of(), seq, ValueKind.Put, v.view_of())?
+        }
+    }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    let r: SstReader = SstReader.open_mem(move bytes, VerifyMode.Full)?
+    let ok: Result<bool, Error> = provide { std.sys.Fs.Empty } { try { Result.Ok { value: check_straddled_versions(r)? } } catch { e => Result.Err { error: e } } }
+    close_mem(move r); assert unwrap_ok(ok)?
+}
+
+/// A 4-restart, multi-block table must still yield exactly one live row per user key: the decode
+/// side duplicate state has to agree with a full key compare wherever versions straddle a restart
+/// or a block boundary.
+priv fn check_straddled_versions(r: SstReader) -> bool needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    assert r.meta().block_count > 2u32
+    let it: TableIter = TableIter.new(25u64)
+    it.seek_first(r)?
+    let seen: u64 = 0u64
+    while it.valid() {
+        assert it.seq() == 20u64 && std.bytes.eq(it.val_view(), "v20")
+        seen = seen + 1u64
+        it.next(r)?
+    }
+    assert seen == 8u64
+    true
+}
+
+test "corruption in data block, bloom, index, footer, and blake3 seal fails Error.Corrupt" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..80u64 { make_spread_key(i, mut k); b.add(k.view_of(), i + 1u64, ValueKind.Put, "payload_bytes_here")? }
+    let clean: Vec<u8> = SstBuilder.finish_vec(move b)
+    let r0: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Full)?
+    let m: TableMeta = r0.meta(); close_mem(move r0)
+    assert_corrupt_open(move flipped_at(clean, 12u64), VerifyMode.Full)
+    assert_corrupt_open(move flipped_at(clean, m.filter_off + 3u64), VerifyMode.Full)
+    assert_corrupt_open(move flipped_at(clean, m.filter_off + 3u64), VerifyMode.Fast)
+    assert_corrupt_open(move flipped_at(clean, m.index_off + 16u64), VerifyMode.Full)
+    assert_corrupt_open(move flipped_at(clean, m.index_off + 16u64), VerifyMode.Fast)
+    assert_corrupt_open(move flipped_at(clean, m.index_off + FANOUT_BYTES + 4u64), VerifyMode.Fast)
+    assert_corrupt_open(move flipped_at(clean, m.file_len - SST_FOOTER_LEN - 1u64), VerifyMode.Fast)
+    assert_corrupt_open(move flipped_at(clean, m.file_len - SST_FOOTER_LEN + 20u64), VerifyMode.Fast)
+    assert_corrupt_open(move flipped_at(clean, m.file_len - 5u64), VerifyMode.Full)
+    let short: Vec<u8> = [1u8, 2u8, 3u8]; assert_corrupt_open(move short, VerifyMode.Fast)
+    let r_bad: SstReader = SstReader.open_mem(move flipped_at(clean, 12u64), VerifyMode.Fast)?
+    let s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    make_spread_key(0u64, mut k)
+    let got_err: bool = provide { std.sys.Fs.Empty } {
+        let hit: Result<LookupHit, Error> = try { Result.Ok { value: r_bad.get_into(k.view_of(), 1000u64, mut s, mut o)? } } catch { e => Result.Err { error: e } }
+        let vf: Result<bool, Error> = try { r_bad.verify_file()?; Result.Ok { value: true } } catch { e => Result.Err { error: e } }
+        close_quiet(move r_bad)
+        hit == Result<LookupHit, Error>.Err { error: Error.Corrupt } && vf is Result.Err { error: Error.Corrupt }
+    }
+    assert got_err
+}
+
+priv fn check_mem_pread_backings(r_mem: SstReader, r_pre: SstReader) -> bool needs { std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let s1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let o1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let o2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..400u64 {
+        make_spread_key(i, mut k)
+        let h1: LookupHit = r_mem.get_into(k.view_of(), 999u64, mut s1, mut o1)?
+        let h2: LookupHit = r_pre.get_into(k.view_of(), 999u64, mut s1, mut o2)?
+        assert h1 == h2 && std.bytes.eq(o1.view_of(), o2.view_of())
+    }
+    let i1: TableIter = TableIter.new(999u64); let i2: TableIter = TableIter.new(999u64)
+    i1.seek_first(r_mem)?; i2.seek_first(r_pre)?
+    let count: u64 = 0u64
+    while i1.valid() {
+        assert i2.valid()
+        assert std.bytes.eq(i1.key_view(), i2.key_view()) && std.bytes.eq(i1.val_view(), i2.val_view())
+        i1.next(r_mem)?; i2.next(r_pre)?; count = count + 1u64
+    }
+    assert count == 400u64 && !i2.valid()
+    make_spread_key(123u64, mut k)
+    let km: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64); make_miss_key_16(777u64, mut km)
+    let _ = probe_zero_alloc(r_mem, k.view_of(), 999u64, mut s1, mut o1)?
+    let a0: u64 = std.perf.heap_allocs(); let b0: u64 = std.perf.heap_bytes()
+    for _t in 0u64..100u64 {
+        assert probe_zero_alloc(r_mem, k.view_of(), 999u64, mut s1, mut o1)? == LookupHit.Put { seq: 124u64 }
+        assert probe_zero_alloc(r_mem, km.view_of(), 999u64, mut s1, mut o2)? == LookupHit.Missing
+    }
+    std.perf.heap_allocs() == a0 && std.perf.heap_bytes() == b0
+}
+
+test "Mem and Pread TableBacking match on lookups, TableIter, and 0-alloc warm probe" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 512u64 })?
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    for i in 0u64..400u64 { make_spread_key(i, mut k); make_val_100(i, mut v); b.add(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())? }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kv_sst")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "stage1a-backing.sst")?
+        std.sys.Fs.write(path, dup_vec(bytes))?
+        let r_mem: SstReader = SstReader.open_mem(move bytes, VerifyMode.Full)?
+        let r_pre: Result<SstReader, Error> = try { Result.Ok { value: SstReader.open_pread(path, VerifyMode.Full)? } } catch { e => Result.Err { error: e } }
+        let ok: bool = match r_pre {
+            Result.Err { .. } => false
+            Result.Ok { value: rp } => {
+                let res: Result<bool, Error> = try { Result.Ok { value: check_mem_pread_backings(r_mem, rp)? } } catch { e => Result.Err { error: e } }
+                close_quiet(move rp)
+                match res { Result.Ok { value } => value, Result.Err { .. } => false }
+            }
+        }
+        close_quiet(move r_mem); std.sys.Fs.remove(path)?; assert ok
+    }
+}
+
+test "out-of-order key, duplicate seq, and empty table behave cleanly" {
+    let b: SstBuilder = SstBuilder.new(SstOptions {})?
+    b.add("bbb", 10u64, ValueKind.Put, "x")?
+    let e1: Result<bool, Error> = try { b.add("aaa", 10u64, ValueKind.Put, "y")?; Result.Ok { value: true } } catch { e => Result.Err { error: e } }
+    let e2: Result<bool, Error> = try { b.add("bbb", 10u64, ValueKind.Put, "y")?; Result.Ok { value: true } } catch { e => Result.Err { error: e } }
+    let e3: Result<bool, Error> = try { b.add("bbb", 11u64, ValueKind.Put, "y")?; Result.Ok { value: true } } catch { e => Result.Err { error: e } }
+    assert e1 is Result.Err { error: Error.KeyOutOfOrder } && e2 is Result.Err { error: Error.KeyOutOfOrder } && e3 is Result.Err { error: Error.KeyOutOfOrder }
+    let eb_bld: SstBuilder = SstBuilder.new(SstOptions {})?
+    let eb: Vec<u8> = SstBuilder.finish_vec(move eb_bld); let er: SstReader = SstReader.open_mem(move eb, VerifyMode.Full)?
+    let ok: Result<bool, Error> = provide { std.sys.Fs.Empty } {
+        try {
+            let s: std.bytes.Bytes = std.bytes.Bytes.new(); let o: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert er.get_into("any", 100u64, mut s, mut o)? == LookupHit.Missing
+            let it: TableIter = TableIter.new(100u64); it.seek_first(er)?; Result.Ok { value: !it.valid() }
+        } catch { e => Result.Err { error: e } }
+    }
+    close_mem(move er); assert unwrap_ok(ok)?
+}
+
+test "xxh64_two matches xxh64 across boundary splits and 4 KiB blob payloads" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4224u64)
+    for i in 0u64..4224u64 {
+        buf.push_byte((((i * 131u64) ^ (i >> 3u64)) & 255u64).to_u8())
+    }
+    let lens: [u64; 18] = [0u64, 1u64, 3u64, 4u64, 7u64, 8u64, 15u64, 16u64, 24u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 96u64, 127u64, 128u64]
+    {
+        let all: [u8] = buf.view_of()
+        for a_i in 0u64..18u64 {
+            let fl: u64 = lens[a_i]
+            for b_i in 0u64..18u64 {
+                let sl: u64 = lens[b_i]
+                let full: [u8] = all[0u64..fl + sl]
+                assert xxh64_two(all[0u64..fl], all[fl..fl + sl]) == xxh64(full)
+            }
+        }
+        let blob_splits: [u64; 6] = [0u64, 16u64, 24u64, 32u64, 36u64, 48u64]
+        for s_i in 0u64..6u64 {
+            let fl: u64 = blob_splits[s_i]
+            let total: u64 = fl + 4096u64
+            assert xxh64_two(all[0u64..fl], all[fl..total]) == xxh64(all[0u64..total])
+        }
+    }
+}
+
+test "xxh64, xxh64_two and chunked std.hash.Xxh64 are bit-identical to std.hash.xxh64 for every length 0..=4096" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        buf.push_byte((((i * 37u64) ^ (i >> 5u64)) & 255u64).to_u8())
+    }
+    let all: [u8] = buf.view_of()
+    for n in 0u64..=4096u64 {
+        let src: [u8] = all[0u64..n]
+        let want: u64 = std.hash.xxh64(src, 0u64)
+        assert xxh64(src) == want
+        assert xxh64_two(src, b"") == want
+        assert xxh64_two(all[0u64..n / 2u64], all[n / 2u64..n]) == want
+        let h: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+        let at: u64 = 0u64
+        while at < n {
+            let take: u64 = if n - at < 64u64 { n - at } else { 64u64 }
+            h.update(all[at..at + take])
+            at = at + take
+        }
+        assert h.finish() == want
+    }
+}
+
+priv fn check_backing_xxh64_and_le(
+    raw: [u8],
+    b_mem: TableBacking,
+    b_pre: TableBacking,
+    b_map: TableBacking,
+    b_vmap: TableBacking,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let total: u64 = raw.len
+    let offs: [u64; 10] = [0u64, 0u64, 7u64, 11u64, 23u64, 13u64, 3u64, 19u64, 5u64, 17u64]
+    let lens: [u64; 10] = [0u64, total, 31u64, 32u64, 64u64, 65_536u64, 65_537u64, 131_072u64, 196_608u64, 196_643u64]
+    for i in 0u64..10u64 {
+        let off: u64 = offs[i]
+        let len: u64 = lens[i]
+        let want: u64 = std.hash.xxh64(raw[off..off + len], 0u64)
+        if backing_xxh64_range(b_mem, off, len)? != want { return false }
+        if backing_xxh64_range(b_pre, off, len)? != want { return false }
+        if backing_xxh64_range(b_map, off, len)? != want { return false }
+        if backing_xxh64_range(b_vmap, off, len)? != want { return false }
+    }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    for w in 1u64..9u64 {
+        let spots: [u64; 3] = [0u64, 5u64, total - w]
+        for s_i in 0u64..3u64 {
+            let off: u64 = spots[s_i]
+            let want_le: u64 = 0u64
+            for j in 0u64..w {
+                want_le = want_le | (raw[off + j].to_u64() << (j * 8u64))
+            }
+            if backing_read_le(b_mem, off, w, mut scratch)? != want_le { return false }
+            if backing_read_le(b_pre, off, w, mut scratch)? != want_le { return false }
+            if backing_read_le(b_map, off, w, mut scratch)? != want_le { return false }
+            if backing_read_le(b_vmap, off, w, mut scratch)? != want_le { return false }
+        }
+    }
+    let bad0: bool = match (try backing_read_le(b_map, 0u64, 0u64, mut scratch)) {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false
+    }
+    let bad9: bool = match (try backing_read_le(b_map, 0u64, 9u64, mut scratch)) {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false
+    }
+    let bad_oob: bool = match (try backing_read_le(b_map, total - 3u64, 4u64, mut scratch)) {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false
+    }
+    bad0 && bad9 && bad_oob
+}
+
+test "backing_xxh64_range and backing_read_le are bit-identical across Mem, Mapped, and multi-chunk Pread SST (>192 KiB)" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096u64 })?
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    for i in 0u64..2000u64 {
+        make_key_16(i, mut k); make_val_100(i, mut v)
+        b.add(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())?
+    }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    assert bytes.len() > 196_660u64
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("kv_xxh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "large.sst")?
+        std.sys.Fs.write(path, dup_vec(bytes))?
+        let ok: bool = {
+            let r_mem: SstReader = SstReader.open_mem(dup_vec(bytes), VerifyMode.Full)?
+            defer close_quiet(move r_mem)
+            let r_pre: SstReader = SstReader.open_pread(path, VerifyMode.Full)?
+            defer close_quiet(move r_pre)
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+            let rm: std.ReadMap = std.sys.Fs.mmap_ro_fd(fd)?
+            let b_map: TableBacking = backing_from_map(move rm)
+            defer { let _ = (try backing_close(move b_map)).ok() }
+            let b_vmap: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(bytes)))
+            defer { let _ = (try backing_close(move b_vmap)).ok() }
+            check_backing_xxh64_and_le(bytes.view_of(), r_mem.backing, r_pre.backing, b_map, b_vmap)?
+        }
+        std.sys.Fs.remove(path)?
+        assert ok
+    }
+}
+
+test "adversarial SST footer entries, seq bounds, oversized delta key, and bloom_block_count overflow" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    b.add(b"alpha", 2u64, ValueKind.Put, b"one")?
+    let base: Vec<u8> = SstBuilder.finish_vec(move b)
+    // Re-sealed footer claiming u64::MAX entries in a tiny SST must fail Error.Corrupt.
+    let bad_ent: Vec<u8> = dup_vec(base)
+    let f_start: u64 = bad_ent.len() - SST_FOOTER_LEN
+    std.bytes.store_u64_le(mut bad_ent.items, f_start + 24u64, 0xffff_ffff_ffff_ffffu64)
+    let crc1: u64 = xxh64(bad_ent.items.slice_u8(f_start, f_start + 64u64))
+    std.bytes.store_u64_le(mut bad_ent.items, f_start + 64u64, crc1)
+    let seal1: [u8; 32] = blake3_seal_slice(bad_ent.items.slice_u8(0u64, bad_ent.len() - SST_SEAL_LEN))
+    for i in 0u64..32u64 { bad_ent[bad_ent.len() - SST_SEAL_LEN + i] = seal1[i] }
+    assert_corrupt_open(move bad_ent, VerifyMode.Full)
+    // Re-sealed footer with min_seq > max_seq must fail Error.Corrupt.
+    let bad_seq: Vec<u8> = dup_vec(base)
+    std.bytes.store_u64_le(mut bad_seq.items, f_start + 32u64, 99u64)
+    std.bytes.store_u64_le(mut bad_seq.items, f_start + 40u64, 5u64)
+    let crc2: u64 = xxh64(bad_seq.items.slice_u8(f_start, f_start + 64u64))
+    std.bytes.store_u64_le(mut bad_seq.items, f_start + 64u64, crc2)
+    let seal2: [u8; 32] = blake3_seal_slice(bad_seq.items.slice_u8(0u64, bad_seq.len() - SST_SEAL_LEN))
+    for i in 0u64..32u64 { bad_seq[bad_seq.len() - SST_SEAL_LEN + i] = seal2[i] }
+    assert_corrupt_open(move bad_seq, VerifyMode.Full)
+    // Data block with shared + unshared > MAX_KEY_LEN (80000 > 65535) must fail Error.Corrupt.
+    let blk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80100u64)
+    blk.push_u16_le(0u16); blk.push_u16_le(40000u16); blk.push_u32_le(1u32)
+    for _i in 0u64..40000u64 { blk.push_byte(65u8) }
+    blk.push_u64_le(pack_trailer(2u64, ValueKind.Put)); blk.push_byte(49u8)
+    blk.push_u16_le(40000u16); blk.push_u16_le(40000u16); blk.push_u32_le(1u32)
+    for _i in 0u64..40000u64 { blk.push_byte(65u8) }
+    blk.push_u64_le(pack_trailer(1u64, ValueKind.Put)); blk.push_byte(50u8)
+    blk.push_u32_le(0u32); blk.push_u32_le(1u32)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let br: Result<LookupHit, Error> = try { Result.Ok { value: block_get_into(blk.view_of(), b"B", MAX_SEQ, mut out)? } }
+    catch { e => Result.Err { error: e } }
+    assert br is Result.Err { error: Error.Corrupt }
+    // Extreme block_size rejected cleanly; bloom_block_count saturates without overflow.
+    assert (try { let _ = SstBuilder.new(SstOptions { block_size: 0xffff_ffff_ffff_ffffu64 })?; false } catch { e => e is Error.InvalidOption })
+    assert bloom_block_count(0x2_0000_0000u64, 0xffff_ffffu32) == 0xffff_ffffu32
+}
+
+test "Zstd block exceeding MAX_DECOMPRESS_BYTES stores uncompressed instead of self-corrupting" {
+    let big_val: Vec<u8> = Vec.filled<u8>(MAX_DECOMPRESS_BYTES + 128u64, 0u8)
+    let bb: BlockBuilder = block_builder_new(4096u64)
+    block_builder_add_with_shared(mut bb, b"huge", 0u64, pack_trailer(1u64, ValueKind.Put), big_val.view_of())?
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fin: BlockFinish = block_builder_finish_into(mut bb, CompressionKind.Zstd, ChecksumKind.Xxh64, mut framed)
+    assert !fin.compressed
+    let plen: u64 = verify_and_decode_block(mut framed, fin.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hit: LookupHit = block_get_into(framed.view_range(0u64, plen), b"huge", 10u64, mut out)?
+    assert hit == LookupHit.Put { seq: 1u64 } && out.len() == MAX_DECOMPRESS_BYTES + 128u64
+}
+
+test "SST rejects huge bits_per_key, padded empty footer, mismatched slice length, and truncations; TableIter fails closed" {
+    assert sst_builder_rejects_bits(0xffff_ffffu32)
+    assert sst_builder_rejects_bits(MAX_BITS_PER_KEY + 1u32)
+
+    let padded: Vec<u8> = Vec.filled<u8>(64u64 + SST_FOOTER_LEN, 0u8)
+    std.bytes.store_u64_le(mut padded.items, 64u64, SST_MAGIC)
+    std.bytes.store_u32_le(mut padded.items, 72u64, SST_VERSION)
+    std.bytes.store_u64_le(mut padded.items, 80u64, 64u64)
+    std.bytes.store_u64_le(mut padded.items, 120u64, xxh64(b""))
+    let fcrc: u64 = xxh64(padded.items.slice_u8(64u64, 128u64))
+    std.bytes.store_u64_le(mut padded.items, 128u64, fcrc)
+    assert_corrupt_open(move padded, VerifyMode.Fast)
+
+    // Exhaustive truncation sweep across a real multi-block SST.
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..20u64 {
+        make_spread_key(i, mut k)
+        b.add(k.view_of(), i + 1u64, ValueKind.Put, b"value-payload-123456")?
+    }
+    let clean: Vec<u8> = SstBuilder.finish_vec(move b)
+    let cut: u64 = 0u64
+    while cut < clean.len() {
+        let trunc: Vec<u8> = owned_vec(clean.view_of()[0u64..cut])
+        assert_corrupt_open(move trunc, VerifyMode.Fast)
+        cut = if cut < 128u64 { cut + 7u64 } else { cut + 63u64 }
+    }
+    let zeroed: Vec<u8> = Vec.filled<u8>(clean.len(), 0u8)
+    assert_corrupt_open(move zeroed, VerifyMode.Fast)
+    assert clean.len() > 0u64
+
+    // Corrupt second block so seek_first succeeds, then stepping into block 1 fails and clears valid().
+    let r_probe: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Fast)?
+    let rscratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let row1: Result<BlockIndexRow, Error> = provide { std.sys.Fs.Empty } {
+        try { Result.Ok { value: sst_read_row_parts(r_probe.backing, r_probe.meta, 1u32, mut rscratch)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    close_mem(move r_probe)
+    let iter_closed: bool = match row1 {
+        Result.Err { .. } => false,
+        Result.Ok { value: r1 } => sst_iter_fails_closed(move clean, r1.block_off),
+    }
+    assert iter_closed
+}
+
+test "verified-block bits skip a repeat block checksum while a clear bit still refuses a flipped payload" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?;
+    let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..40u64 { make_spread_key(i, mut k); b.add(k.view_of(), i + 1u64, ValueKind.Put, "payload_bytes_here")? }
+    let clean: Vec<u8> = SstBuilder.finish_vec(move b)
+    let r0: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Fast)?
+    let m: TableMeta = r0.meta(); close_mem(move r0)
+    let row: BlockIndexRow = decode_row_at(clean.view_of(), m.index_off + FANOUT_BYTES, m.filter_off)?
+    let block_off: u64 = row.block_off
+    let frame_len: u64 = row.block_len.to_u64()
+    let frame: [u8] = clean.view_of()[block_off..block_off + frame_len]
+    let bad: Vec<u8> = flipped_at(clean, block_off + 4u64)
+    let frame_bad: [u8] = bad.view_of()[block_off..block_off + frame_len]
+
+    // 1. A clear bit re-hashes the frame, so the flipped payload byte is caught.
+    let bits: Vec<u64> = [0u64]
+    let first: Result<u64, Error> = try {
+        Result.Ok { value: sst_frame_check(frame_bad, 0u64, mut bits, ChecksumKind.Xxh64)?.0 }
+    } catch { e => Result.Err { error: e } }
+    let refused: bool = match first {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false,
+    }
+    assert refused && !bit_test(bits.view_of(), 0u64)
+
+    // 2. Once the bit is set the same corrupt frame returns its payload without re-hashing: that
+    //    is the verified-block skip, and it is only safe because the mapping is immutable.
+    bit_set(mut bits, 0u64)
+    assert bit_test(bits.view_of(), 0u64)
+    let (plen, tag) = sst_frame_check(frame_bad, 0u64, mut bits, ChecksumKind.Xxh64)?
+    assert plen == frame_len - BLOCK_TRAILER_LEN && block_tag_is_plain(tag)
+
+    // 3. A clean frame with a clear bit verifies and records its own bit.
+    let bits2: Vec<u64> = [0u64]
+    let (plen2, tag2) = sst_frame_check(frame, 3u64, mut bits2, ChecksumKind.Xxh64)?
+    assert plen2 == plen && block_tag_is_plain(tag2) && bit_test(bits2.view_of(), 3u64)
+}
+
+test "in-place verified reads return exactly the scratch-path hits for every key" {
+    provide { std.sys.Fs.Empty } {
+        let clean: Vec<u8> = build_10k(SstOptions {})?
+        let r: SstReader = SstReader.open_mem(move clean, VerifyMode.Full)?
+        let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let s1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let s2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let o1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let o2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let bits: Vec<u64> = Vec.filled<u64>(bitset_words(r.meta.block_count), 0u64)
+        let checked: u64 = 0u64
+        let scanned: Result<(), Error> = try {
+            for i in 0u64..10000u64 {
+                make_key_16(i, mut k)
+                let kh: u64 = key_hash(k.view_of())
+                let tbe: u64 = key_prefix_be(k.view_of())
+                let plain: LookupHit = sst_get_into_hashed(r.backing, r.meta, k.view_of(), kh, tbe, MAX_SEQ, mut s1, mut o1)?
+                let wired: LookupHit = sst_get_into_verified_hashed(r.backing, r.meta, 0u64, mut bits, k.view_of(), kh, tbe, MAX_SEQ, mut s2, mut o2)?
+                assert plain == wired && std.bytes.eq(o1.view_of(), o2.view_of())
+                checked = checked + 1u64
+            }
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        close_quiet(move r)
+        match scanned {
+            Result.Ok { .. } => ()
+            Result.Err { error } => fail error,
+        }
+        assert checked == 10000u64 && bit_test(bits.view_of(), 0u64)
+    }
+}
+
+/// Feeds the same entries to an in-memory builder and to a bound-limited file sink. `case` picks
+/// the shape: 0 small, 1 multi-block, 2 zstd, 3 Blake3 blocks, 4 blob refs, 5 split keys.
+priv fn stream_fill(mut mem: SstBuilder, mut out: SstSink, case: u64, n: u64) needs { std.sys.Fs } fails { Error } {
+    let key: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let val: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..n {
+        key.clear()
+        val.clear()
+        let seq: u64 = i + 1u64
+        let kind: ValueKind = ValueKind.Put
+        if case == 5u64 {
+            key.push_str("split-key")
+            seq = n - i
+            for j in 0u64..200u64 { val.push_byte((65u64 + ((i + j) % 26u64)).to_u8()) }
+        } else if case == 4u64 {
+            key.push_str("blob:")
+            key.push_hex(i, 8u64, std.enc.Case.Lower)
+            kind = ValueKind.BlobRef
+            BlobPtr { file_id: 7u32, len: 64u32, off: i * 64u64 }.encode_into(mut val)
+        } else {
+            key.push_str("key:")
+            key.push_hex(i * 7u64, 8u64, std.enc.Case.Lower)
+            for j in 0u64..100u64 { val.push_byte((97u64 + ((i + j) % 3u64)).to_u8()) }
+        }
+        mem.add(key.view_of(), seq, kind, val.view_of())?
+        out.add(key.view_of(), seq, kind, val.view_of())?
+    }
+}
+
+priv fn expect_memory_bytes(move b: BuiltSst) -> Vec<u8> {
+    match BuiltSst.into_memory_bytes(move b) {
+        Option.Some { value } => value
+        Option.None => { assert false; Vec.new<u8>() }
+    }
+}
+
+/// Answers (memory bytes, streamed file bytes, memory seal, streamed file size and seal).
+priv fn stream_pair(
+    root: str, id: u32, opts: SstOptions, case: u64, n: u64, bound: u64,
+) -> (Vec<u8>, Vec<u8>, [u8; 32], u64, [u8; 32], u64) needs { std.sys.Fs } fails { Error } {
+    let mem: SstBuilder = SstBuilder.new(opts)?
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(root)?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+    match made {
+        Result.Ok { .. } => ()
+        Result.Err { .. } => fail Error.Io
+    }
+    let out: SstSink = SstSink.new()
+    let pair: Result<(Vec<u8>, Vec<u8>, [u8; 32], u64, [u8; 32], u64), Error> = try {
+        SstSink.open(mut out, root, id, opts, 0u64, 0u64, bound)?
+        stream_fill(mut mem, mut out, case, n)?
+        let flushed: u64 = out.flushed_bytes()
+        let mem_built: BuiltSst = SstBuilder.finish_built(move mem)
+        let mem_seal: [u8; 32] = mem_built.seal
+        let mem_bytes: Vec<u8> = expect_memory_bytes(move mem_built)
+        let (fm, ot) = out.install(root, id, 0u8)?
+        let OpenTable { backing, idx_prefixes: _p, idx_pfx: _x, .. } = ot
+        let _ = (try backing_close(move backing)).ok()
+        let disk: Vec<u8> = try { std.sys.Fs.read(sst_file_path(root, id))? } catch { _ => fail Error.Io }
+        Result.Ok { value: (mem_bytes, disk, mem_seal, fm.file_size, fm.seal, flushed) }
+    } catch { e => Result.Err { error: e } }
+    match pair {
+        Result.Ok { value } => { out.close(); value }
+        Result.Err { error } => { out.close(); fail error }
+    }
+}
+
+/// True when the streamed table is byte-identical to the in-memory one, carries the same seal, and
+/// still validates (with its seal re-derived from the file) as a `B2SST01` table.
+priv fn stream_pair_matches(
+    root: str, id: u32, opts: SstOptions, case: u64, n: u64, bound: u64,
+) -> (bool, u64) needs { std.sys.Fs } fails { Error } {
+    let (mem, disk, mem_seal, file_size, file_seal, flushed) = stream_pair(root, id, opts, case, n, bound)?
+    let same_bytes: bool = std.bytes.eq(mem.view_of(), disk.view_of())
+    let same_len: bool = file_size == mem.len()
+    let same_seal: bool = std.crypto.ct_eq(mem_seal, file_seal)
+    let reader: SstReader = SstReader.open_mem(move disk, VerifyMode.Full)?
+    close_quiet(move reader)
+    (same_bytes && same_len && same_seal, flushed)
+}
+
+test "streamed SST output is byte-identical to the in-memory builder's" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let plain: SstOptions = SstOptions { block_size: 256u64 }
+        let zstd: SstOptions = SstOptions { block_size: 1024u64, compression: CompressionKind.Zstd }
+        let blake: SstOptions = SstOptions { block_size: 256u64, checksum: ChecksumKind.Blake3 }
+        let tiny: SstOptions = SstOptions { block_size: 128u64 }
+        // A 4 KiB bound forces the streamed builder to hand blocks to its file many times even for
+        // the small shapes; every byte, block offset and the seal must still match exactly.
+        let (small_ok, small_flushed) = stream_pair_matches("/sst-stream-small", 11u32, plain, 0u64, 7u64, 4096u64)?
+        assert small_ok
+        assert small_flushed == 0u64
+        let (multi_ok, multi_flushed) = stream_pair_matches("/sst-stream-multi", 12u32, plain, 1u64, 4000u64, 4096u64)?
+        assert multi_ok
+        assert multi_flushed > 0u64
+        let (zstd_ok, zstd_flushed) = stream_pair_matches("/sst-stream-zstd", 13u32, zstd, 2u64, 3000u64, 4096u64)?
+        assert zstd_ok
+        assert zstd_flushed > 0u64
+        let (blake_ok, blake_flushed) = stream_pair_matches("/sst-stream-blake", 14u32, blake, 3u64, 400u64, 4096u64)?
+        assert blake_ok
+        assert blake_flushed > 0u64
+        let (blob_ok, _blob_flushed) = stream_pair_matches("/sst-stream-blob", 15u32, plain, 4u64, 50u64, 4096u64)?
+        assert blob_ok
+        let (split_ok, split_flushed) = stream_pair_matches("/sst-stream-split", 16u32, tiny, 5u64, 400u64, 4096u64)?
+        assert split_ok
+        assert split_flushed > 0u64
+        // In-memory BuiltSst answers .Some (equal to finish_vec); a file-backed BuiltSst answers
+        // .None and leaves its already-sealed .tmp on disk.
+        let sb_some: SstBuilder = SstBuilder.new(plain)?
+        sb_some.add(b"k", 1u64, ValueKind.Put, b"v")?
+        let some_built: BuiltSst = SstBuilder.finish_built(move sb_some)
+        let some_bytes: Vec<u8> = expect_memory_bytes(move some_built)
+        let sb_vec: SstBuilder = SstBuilder.new(plain)?
+        sb_vec.add(b"k", 1u64, ValueKind.Put, b"v")?
+        let vec_bytes: Vec<u8> = SstBuilder.finish_vec(move sb_vec)
+        assert std.bytes.eq(some_bytes.view_of(), vec_bytes.view_of())
+        std.sys.Fs.make_dir_all("/sst-file-none")?
+        let out: SstSink = SstSink.new()
+        let opened: Result<BuiltSst, Error> = try {
+            SstSink.open(mut out, "/sst-file-none", 17u32, plain, 64u64, 1u64, 4096u64)?
+            out.add(b"k", 1u64, ValueKind.Put, b"v")?
+            Result.Ok { value: sst_sink_finish_built(mut out)? }
+        } catch { e => Result.Err { error: e } }
+        let file_built: BuiltSst = match opened {
+            Result.Ok { value } => { out.close(); value }
+            Result.Err { error } => { out.close(); fail error }
+        }
+        let tmp_path: str = match file_built.output {
+            SstOutput.File { file } => file.tmp_path.clone(),
+            SstOutput.Bytes { .. } => { assert false; "" }
+        }
+        assert tmp_path == "${sst_file_path("/sst-file-none", 17u32)}.tmp"
+        let before_tmp: Vec<u8> = std.sys.Fs.read(tmp_path)?
+        assert before_tmp.len() > 0u64
+        assert std.bytes.eq(before_tmp.view_of(), vec_bytes.view_of())
+        let file_none: Option<Vec<u8>> = BuiltSst.into_memory_bytes(move file_built)
+        assert file_none is Option.None
+        let kept_tmp: Vec<u8> = std.sys.Fs.read(tmp_path)?
+        assert std.bytes.eq(kept_tmp.view_of(), before_tmp.view_of())
+    }
+}
+
+
+// ---- Restart-scan and interpolation-index equivalence tests (locate/lookup refactor) ----
+
+@derive(Copy)
+priv struct RefSlot { priv key_off: u64, priv key_len: u64, priv seq: u64, priv del: bool }
+
+priv fn ref_push(mut flat: std.bytes.Bytes, mut slots: Vec<RefSlot>, key: [u8], seq: u64, del: bool) {
+    let off: u64 = flat.len()
+    flat.push_bytes(key)
+    slots.push(RefSlot { key_off: off, key_len: key.len, seq, del })
+}
+
+/// Reference scan over a block's logical entries in block order: only an equal key can hit, and
+/// the first version with `seq <= snap` shadows older versions.
+priv fn ref_block_lookup(flat: std.bytes.Bytes, slots: Vec<RefSlot>, target: [u8], snap: u64) -> LookupHit {
+    for i in 0u64..slots.len() {
+        let s: RefSlot = slots[i]
+        let k: [u8] = flat.view_of()[s.key_off..s.key_off + s.key_len]
+        match std.bytes.cmp(k, target) {
+            std.Ordering.Less => ()
+            std.Ordering.Greater => return LookupHit.Missing
+            std.Ordering.Equal => {
+                if s.seq <= snap {
+                    if s.del { return LookupHit.Deleted { seq: s.seq } }
+                    return LookupHit.Put { seq: s.seq }
+                }
+            }
+        }
+    }
+    LookupHit.Missing
+}
+
+priv fn ref_build_block(flat: std.bytes.Bytes, slots: Vec<RefSlot>, restart: u32, mut framed: std.bytes.Bytes) -> u64 fails { Error } {
+    let bb: BlockBuilder = block_builder_new(4096u64)
+    let prev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let since: u32 = 0u32
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    for i in 0u64..slots.len() {
+        let s: RefSlot = slots[i]
+        let key: [u8] = flat.view_of()[s.key_off..s.key_off + s.key_len]
+        let shared: u64 = if i == 0u64 || since >= restart { 0u64 } else { std.bytes.common_prefix_len(prev.view_of(), key) }
+        vb.clear()
+        vb.push_byte((i & 255u64).to_u8())
+        vb.push_byte(((i >> 8u64) & 255u64).to_u8())
+        let kind: ValueKind = if s.del { ValueKind.Delete } else { ValueKind.Put }
+        block_builder_add_with_shared(mut bb, key, shared, pack_trailer(s.seq, kind), vb.view_of())?
+        assign_bytes(mut prev, key)
+        since = if since >= restart { 1u32 } else { since + 1u32 }
+    }
+    let fin: BlockFinish = block_builder_finish_into(mut bb, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    verify_and_decode_block(mut framed, fin.frame_len.to_u64(), ChecksumKind.Xxh64)?
+}
+
+test "block_get_into matches an entry-order reference across restarts, prefix keys, and MVCC versions" {
+    let flat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let slots: Vec<RefSlot> = Vec.with_capacity<RefSlot>(128u64)
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    kb.clear(); kb.push_str("p"); ref_push(mut flat, mut slots, kb.view_of(), 1u64, false)
+    kb.clear(); kb.push_str("p:"); ref_push(mut flat, mut slots, kb.view_of(), 2u64, false)
+    for i in 0u64..64u64 {
+        kb.clear(); kb.push_str("p:"); kb.push_hex(i, 4u64, std.enc.Case.Lower)
+        if i % 5u64 == 0u64 {
+            ref_push(mut flat, mut slots, kb.view_of(), 11u64, false)
+            ref_push(mut flat, mut slots, kb.view_of(), 7u64, false)
+            ref_push(mut flat, mut slots, kb.view_of(), 3u64, true)
+        } else {
+            ref_push(mut flat, mut slots, kb.view_of(), 4u64, false)
+        }
+    }
+    kb.clear(); kb.push_str("p:zzzz"); ref_push(mut flat, mut slots, kb.view_of(), 9u64, true)
+    ref_push(mut flat, mut slots, kb.view_of(), 2u64, false)
+    kb.clear(); kb.push_str("pzz"); ref_push(mut flat, mut slots, kb.view_of(), 1u64, false)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for inter in 0u64..4u64 {
+        let ri: u32 = match inter { 0u64 => 1u32, 1u64 => 2u32, 2u64 => 4u32, _ => 16u32 }
+        let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let plen: u64 = ref_build_block(flat, slots, ri, mut framed)?
+        let payload: [u8] = framed.view_range(0u64, plen)
+        for si in 0u64..slots.len() {
+            let s: RefSlot = slots[si]
+            let key: [u8] = flat.view_of()[s.key_off..s.key_off + s.key_len]
+            for snap in [0u64, 5u64, 8u64, MAX_SEQ] {
+                out.clear()
+                let got: LookupHit = block_get_into(payload, key, snap, mut out)?
+                assert got == ref_block_lookup(flat, slots, key, snap)
+                match got {
+                    LookupHit.Put { seq } => { if seq == s.seq { assert std.bytes.eq(out.view_of(), [((si & 255u64).to_u8()), (((si >> 8u64) & 255u64).to_u8())]) } }
+                    _ => ()
+                }
+            }
+        }
+        kb.clear(); kb.push_str("p:00"); assert block_get_into(payload, kb.view_of(), MAX_SEQ, mut out)? == ref_block_lookup(flat, slots, kb.view_of(), MAX_SEQ)
+        kb.clear(); kb.push_str("p:00000"); assert block_get_into(payload, kb.view_of(), MAX_SEQ, mut out)? == ref_block_lookup(flat, slots, kb.view_of(), MAX_SEQ)
+        kb.clear(); kb.push_str("p:zzzz0"); assert block_get_into(payload, kb.view_of(), MAX_SEQ, mut out)? == ref_block_lookup(flat, slots, kb.view_of(), MAX_SEQ)
+        kb.clear(); kb.push_str("q"); assert block_get_into(payload, kb.view_of(), MAX_SEQ, mut out)? == LookupHit.Missing
+        kb.clear(); assert block_get_into(payload, kb.view_of(), MAX_SEQ, mut out)? == LookupHit.Missing
+    }
+}
+
+/// First key of block `i` from the verified fixture; an unreadable row yields an empty slice so the
+/// caller's comparison fails loudly without an early return out of the provided layer.
+priv fn test_block_first_key(s: [u8], m: TableMeta, i: u64) -> [u8] {
+    let rows_base: u64 = m.index_off + FANOUT_BYTES
+    let decoded: Result<BlockIndexRow, Error> = try {
+        Result.Ok { value: decode_row_at(s, rows_base + i * BLOCK_INDEX_ROW_LEN, m.filter_off)? }
+    } catch { e => Result.Err { error: e } }
+    match decoded {
+        Result.Err { .. } => s[0u64..0u64]
+        Result.Ok { value: row } => {
+            let fence_base: u64 = rows_base + m.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+            let at: u64 = fence_base + row.fence_off.to_u64()
+            let flen: u64 = std.bytes.load_u32_le(s, at).to_u64()
+            s[at + 4u64..at + 4u64 + flen]
+        }
+    }
+}
+
+/// Linear first-key scan: the expected block for `target` and whether its first key equals it.
+priv fn brute_first_block(s: [u8], m: TableMeta, target: [u8]) -> (u64, bool) {
+    let i: u64 = 0u64
+    let found: bool = false
+    while i < m.block_count.to_u64() {
+        match std.bytes.cmp(test_block_first_key(s, m, i), target) {
+            std.Ordering.Less => i = i + 1u64
+            std.Ordering.Equal => { found = true; break }
+            std.Ordering.Greater => break
+        }
+    }
+    (i, found)
+}
+
+test "find_lower_slice matches a linear scan when every block shares one 8-byte prefix" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let nk: u64 = 0u64
+    kb.clear(); kb.push_str("a"); b.add(kb.view_of(), 1u64, ValueKind.Put, b"v")?; nk = nk + 1u64
+    for i in 0u64..512u64 {
+        kb.clear(); kb.push_str("b:"); kb.push_hex(i, 8u64, std.enc.Case.Lower)
+        b.add(kb.view_of(), 1u64, ValueKind.Put, b"v")?; nk = nk + 1u64
+    }
+    for i in 0u64..3000u64 {
+        kb.clear(); kb.push_str("cccccccc"); kb.push_hex(i, 4u64, std.enc.Case.Lower)
+        b.add(kb.view_of(), 1u64, ValueKind.Put, b"v")?; nk = nk + 1u64
+    }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    let r: SstReader = SstReader.open_mem(move bytes, VerifyMode.Fast)?
+    assert r.backing.kind is TableBackingKind.Mem
+    let s: [u8] = r.backing.bytes.view_of()
+    let m: TableMeta = r.meta()
+    assert m.block_count > 8u32
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let probes: u64 = 0u64
+    let bad: bool = false
+    let first_p: u64 = 0u64
+    let prefix_p: u64 = 0u64
+    provide { std.sys.Fs.Empty } {
+        for i in 0u64..nk {
+            let probe: bool = i < 40u64 || i % 7u64 == 0u64 || i + 3u64 >= nk
+            if probe {
+                kb.clear()
+                if i == 0u64 { kb.push_str("a") }
+                else if i < 513u64 { kb.push_str("b:"); kb.push_hex(i - 1u64, 8u64, std.enc.Case.Lower) }
+                else { kb.push_str("cccccccc"); kb.push_hex(i - 513u64, 4u64, std.enc.Case.Lower) }
+                let target: [u8] = kb.view_of()
+                let ep: u64 = 0u64
+                let eeq: bool = false
+                while ep < m.block_count.to_u64() {
+                    match std.bytes.cmp(test_block_first_key(s, m, ep), target) {
+                        std.Ordering.Less => ep = ep + 1u64
+                        std.Ordering.Equal => { eeq = true; break }
+                        std.Ordering.Greater => break
+                    }
+                }
+                let found: Result<(u32, bool), Error> = try {
+                    Result.Ok { value: sst_find_block_lower_eq(r.backing, m, target, key_prefix_be(target), mut scratch)? }
+                } catch { e => Result.Err { error: e } }
+                match found {
+                    Result.Ok { value } => { if value.0.to_u64() != ep || value.1 != eeq { bad = true } }
+                    Result.Err { .. } => bad = true
+                }
+                probes = probes + 1u64
+            }
+        }
+        kb.clear(); kb.push_str("c")
+        let miss1: Result<u32, Error> = try { Result.Ok { value: sst_find_block_lower_eq(r.backing, m, kb.view_of(), key_prefix_be(kb.view_of()), mut scratch)?.0 } } catch { e => Result.Err { error: e } }
+        kb.clear(); kb.push_str("cccccccc")
+        let miss2: Result<u32, Error> = try { Result.Ok { value: sst_find_block_lower_eq(r.backing, m, kb.view_of(), key_prefix_be(kb.view_of()), mut scratch)?.0 } } catch { e => Result.Err { error: e } }
+        match miss1 { Result.Ok { value } => first_p = value.to_u64(), Result.Err { .. } => bad = true }
+        match miss2 { Result.Ok { value } => prefix_p = value.to_u64(), Result.Err { .. } => bad = true }
+    }
+    // Both miss targets resolve against the same brute-force first-key scan as the real keys.
+    let (e_c, _e_c_eq) = brute_first_block(s, m, b"c")
+    let (e_cc, _e_cc_eq) = brute_first_block(s, m, b"cccccccc")
+    assert first_p == e_c && prefix_p == e_cc
+    assert !bad && probes >= 450u64 && nk == 3513u64
+    close_mem(move r)
+}
+
+// ---- Columnar v3 block, compact index, corruption, cache eviction, and 12k-op differential tests ----
+
+priv fn block_parse_is_corrupt(payload: [u8]) -> bool {
+    let r: Result<BlockView, Error> = try { Result.Ok { value: block_parse(payload)? } }
+    catch { e => Result.Err { error: e } }
+    match r {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false
+    }
+}
+
+priv fn block_get_is_corrupt(payload: [u8], key: [u8]) -> bool {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<LookupHit, Error> = try { Result.Ok { value: block_get_into(payload, key, MAX_SEQ, mut out)? } }
+    catch { e => Result.Err { error: e } }
+    match r {
+        Result.Err { error: Error.Corrupt } => true
+        _ => false
+    }
+}
+
+priv fn make_hdr_bytes(count: u32, flags: u16, cpfx: u16, fkrem: u16, res: u16, fvlen: u32) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(count)
+    b.push_u16_le(flags)
+    b.push_u16_le(cpfx)
+    b.push_u16_le(fkrem)
+    b.push_u16_le(res)
+    b.push_u32_le(fvlen)
+    b
+}
+
+test "columnar v3 block modes: fixed/var, NUL tag ties, empty key/val, >64 KiB wide offsets, and SIMD boundaries" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // 1. Empty key and empty value (fixed krem=0, vlen=0, no_dup).
+    let b0: BlockBuilder = block_builder_new(4096u64)
+    block_builder_add_with_shared(mut b0, b"", 0u64, pack_trailer(5u64, ValueKind.Put), b"")?
+    let f0: BlockFinish = block_builder_finish_into(mut b0, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    let p0: u64 = verify_and_decode_block(mut framed, f0.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let bv0: BlockView = block_parse(framed.view_range(0u64, p0))?
+    assert bv0.flags == (BLK_FLAG_FIXED_BOTH | BLK_FLAG_NO_DUP)
+    assert bv0.common_len == 0u64 && bv0.fixed_krem == 0u64 && bv0.fixed_vlen == 0u64
+    out.push_str("stale")
+    assert block_get_into(framed.view_range(0u64, p0), b"", 5u64, mut out)? == LookupHit.Put { seq: 5u64 }
+    assert out.len() == 0u64
+    assert block_get_into(framed.view_range(0u64, p0), b"", 4u64, mut out)? is LookupHit.Missing
+    assert block_get_into(framed.view_range(0u64, p0), b"a", 10u64, mut out)? is LookupHit.Missing
+
+    // 2. NUL-byte tag ties (all keys with same 4-byte zero-padded tag after "pfx:") + MVCC.
+    let nul_keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    nul_keys.push(owned_vec(b"pfx:"))
+    nul_keys.push(owned_vec(b"pfx:\x00"))
+    nul_keys.push(owned_vec(b"pfx:\x00\x00"))
+    nul_keys.push(owned_vec(b"pfx:ab"))
+    nul_keys.push(owned_vec(b"pfx:ab\x00"))
+    nul_keys.push(owned_vec(b"pfx:ab\x00\x00"))
+    nul_keys.push(owned_vec(b"pfx:ab\x00\x00\x00"))
+    nul_keys.push(owned_vec(b"pfx:ab\x00\x00a"))
+    nul_keys.push(owned_vec(b"pfx:abc"))
+    let bn: BlockBuilder = block_builder_new(4096u64)
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u64..nul_keys.len() {
+        vb.clear(); vb.push_u64_le(i * 10u64 + 1u64)
+        let k: [u8] = nul_keys[i].view_of()
+        block_builder_add_with_shared(mut bn, k, 0u64, pack_trailer(20u64 + i, ValueKind.Put), vb.view_of())?
+        if i == 3u64 {
+            vb.clear(); vb.push_u64_le(999u64)
+            block_builder_add_with_shared(mut bn, k, k.len, pack_trailer(10u64, ValueKind.Put), vb.view_of())?
+        }
+    }
+    framed.clear()
+    let fn0: BlockFinish = block_builder_finish_into(mut bn, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    let pn: u64 = verify_and_decode_block(mut framed, fn0.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let payn: [u8] = framed.view_range(0u64, pn)
+    let bvn: BlockView = block_parse(payn)?
+    assert bvn.common_len == 4u64 && (bvn.flags & BLK_FLAG_FIXED_KREM) == 0u64
+    assert (bvn.flags & BLK_FLAG_FIXED_VLEN) != 0u64 && (bvn.flags & BLK_FLAG_NO_DUP) == 0u64
+    for i in 0u64..nul_keys.len() {
+        let k: [u8] = nul_keys[i].view_of()
+        let h: LookupHit = block_get_into(payn, k, 100u64, mut out)?
+        assert h == LookupHit.Put { seq: 20u64 + i }
+        assert std.bytes.load_u64_le(out.view_of(), 0u64) == i * 10u64 + 1u64
+        let lb: u64 = block_lower_bound(payn, bvn, k)?
+        let expect_lb: u64 = if i <= 3u64 { i } else { i + 1u64 }
+        assert lb == expect_lb
+    }
+    assert block_get_into(payn, b"pfx:ab", 15u64, mut out)? == LookupHit.Put { seq: 10u64 }
+    assert std.bytes.load_u64_le(out.view_of(), 0u64) == 999u64
+    assert block_get_into(payn, b"pfx", 100u64, mut out)? is LookupHit.Missing
+    assert block_get_into(payn, b"pfx:a", 100u64, mut out)? is LookupHit.Missing
+    assert block_lower_bound(payn, bvn, b"pfw")? == 0u64
+    assert block_lower_bound(payn, bvn, b"pfz")? == bvn.count
+
+    // 3. Large values (> 64 KiB) with variable lengths -> BLK_FLAG_WIDE_OFF + fixed krem.
+    let big: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+    let bw: BlockBuilder = block_builder_new(4096u64)
+    block_builder_add_with_shared(mut bw, b"wk01", 0u64, pack_trailer(1u64, ValueKind.Put), big.view_of())?
+    block_builder_add_with_shared(mut bw, b"wk02", 2u64, pack_trailer(2u64, ValueKind.Put), b"tiny")?
+    block_builder_add_with_shared(mut bw, b"wk03", 2u64, pack_trailer(3u64, ValueKind.Put), b"")?
+    framed.clear()
+    let fw: BlockFinish = block_builder_finish_into(mut bw, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    let pw: u64 = verify_and_decode_block(mut framed, fw.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let payw: [u8] = framed.view_range(0u64, pw)
+    let bvw: BlockView = block_parse(payw)?
+    assert (bvw.flags & BLK_FLAG_WIDE_OFF) != 0u64 && (bvw.flags & BLK_FLAG_FIXED_KREM) != 0u64
+    assert (bvw.flags & BLK_FLAG_FIXED_VLEN) == 0u64
+    assert block_get_into(payw, b"wk01", 10u64, mut out)? == LookupHit.Put { seq: 1u64 }
+    assert out.len() == 70_000u64 && out.view_of()[0u64] == 0x5au8 && out.view_of()[69_999u64] == 0x5au8
+    assert block_get_into(payw, b"wk02", 10u64, mut out)? == LookupHit.Put { seq: 2u64 }
+    assert std.bytes.eq(out.view_of(), b"tiny")
+    assert block_get_into(payw, b"wk03", 10u64, mut out)? == LookupHit.Put { seq: 3u64 }
+    assert out.len() == 0u64
+
+    // 4. SIMD lane boundaries (1, 7, 8, 9, 127, 128) and scalar binary search (> 128: 129, 200).
+    let counts: [u64; 8] = [1u64, 7u64, 8u64, 9u64, 127u64, 128u64, 129u64, 200u64]
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for ci in 0u64..8u64 {
+        let cnt: u64 = counts[ci]
+        let bs: BlockBuilder = block_builder_new(4096u64)
+        for i in 0u64..cnt {
+            kb.clear(); kb.push_str("s:"); kb.push_hex(i * 2u64, 6u64, std.enc.Case.Lower)
+            vb.clear(); vb.push_u64_le(i)
+            block_builder_add_with_shared(mut bs, kb.view_of(), 0u64, pack_trailer(i + 1u64, ValueKind.Put), vb.view_of())?
+        }
+        framed.clear()
+        let fs: BlockFinish = block_builder_finish_into(mut bs, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+        let ps: u64 = verify_and_decode_block(mut framed, fs.frame_len.to_u64(), ChecksumKind.Xxh64)?
+        let pays: [u8] = framed.view_range(0u64, ps)
+        let bvs: BlockView = block_parse(pays)?
+        assert bvs.count == cnt
+        for i in 0u64..cnt {
+            kb.clear(); kb.push_str("s:"); kb.push_hex(i * 2u64, 6u64, std.enc.Case.Lower)
+            assert block_get_into(pays, kb.view_of(), 1000u64, mut out)? == LookupHit.Put { seq: i + 1u64 }
+            assert std.bytes.load_u64_le(out.view_of(), 0u64) == i
+            assert block_lower_bound(pays, bvs, kb.view_of())? == i
+            kb.clear(); kb.push_str("s:"); kb.push_hex(i * 2u64 + 1u64, 6u64, std.enc.Case.Lower)
+            assert block_get_into(pays, kb.view_of(), 1000u64, mut out)? is LookupHit.Missing
+            assert block_lower_bound(pays, bvs, kb.view_of())? == i + 1u64
+        }
+    }
+}
+
+test "columnar v3 rejects corrupt headers, bad offsets, bad plain tags, and SST_VERSION 2" {
+    assert block_parse_is_corrupt(b"short")
+    let h0 = make_hdr_bytes(0u32, 3u16, 0u16, 0u16, 0u16, 0u32); assert block_parse_is_corrupt(h0.view_of())
+    let h1 = make_hdr_bytes(1u32, 16u16, 0u16, 0u16, 0u16, 0u32); assert block_parse_is_corrupt(h1.view_of())
+    let h2 = make_hdr_bytes(1u32, 3u16, 0u16, 0u16, 1u16, 0u32); assert block_parse_is_corrupt(h2.view_of())
+    let h3 = make_hdr_bytes(1u32, 0u16, 0u16, 4u16, 0u16, 0u32); assert block_parse_is_corrupt(h3.view_of())
+    let h4 = make_hdr_bytes(1u32, 0u16, 0u16, 0u16, 0u16, 4u32); assert block_parse_is_corrupt(h4.view_of())
+    let h5 = make_hdr_bytes(1u32, 11u16, 0u16, 0u16, 0u16, 0u32); assert block_parse_is_corrupt(h5.view_of())
+    let h6 = make_hdr_bytes(1u32, 3u16, 40000u16, 30000u16, 0u16, 0u32); assert block_parse_is_corrupt(h6.view_of())
+    // Fixed-both with wrong payload length (missing record bytes).
+    let b_short: std.bytes.Bytes = make_hdr_bytes(1u32, 3u16, 0u16, 1u16, 0u16, 4u32)
+    b_short.push_u32_le(0x6100_0000u32)
+    b_short.push_u64_le(pack_trailer(1u64, ValueKind.Put))
+    assert block_parse_is_corrupt(b_short.view_of())
+    // Variable block with non-monotonic rec_ends (12, 10) where last matches recs_len=10.
+    let b_nm: std.bytes.Bytes = make_hdr_bytes(2u32, 0u16, 0u16, 0u16, 0u16, 0u32)
+    b_nm.push_u32_le(0x6100_0000u32); b_nm.push_u32_le(0x6200_0000u32)
+    b_nm.push_u16_le(12u16); b_nm.push_u16_le(10u16)
+    for _i in 0u64..10u64 { b_nm.push_byte(0u8) }
+    assert block_get_is_corrupt(b_nm.view_of(), b"b")
+    // Variable block with r_len < 10.
+    let b_r: std.bytes.Bytes = make_hdr_bytes(1u32, 0u16, 0u16, 0u16, 0u16, 0u32)
+    b_r.push_u32_le(0x6100_0000u32); b_r.push_u16_le(8u16); b_r.push_u64_le(0u64)
+    assert block_get_is_corrupt(b_r.view_of(), b"a")
+    // Variable block with mismatched fixed_krem flag.
+    let b_fk: std.bytes.Bytes = make_hdr_bytes(1u32, 1u16, 0u16, 2u16, 0u16, 0u32)
+    b_fk.push_u32_le(0x6162_0000u32); b_fk.push_u16_le(10u16)
+    b_fk.push_u16_le(1u16); b_fk.push_u64_le(pack_trailer(1u64, ValueKind.Put))
+    assert block_get_is_corrupt(b_fk.view_of(), b"ab")
+    // sst_check_plain_frame refuses a valid-checksum frame with non-plain tag (1 = Zstd) without setting bit.
+    let zf: std.bytes.Bytes = make_hdr_bytes(1u32, 3u16, 0u16, 0u16, 0u16, 0u32)
+    zf.push_u32_le(0u32); zf.push_u64_le(pack_trailer(1u64, ValueKind.Put))
+    zf.push_byte(1u8)
+    let zcrc: u64 = xxh64(zf.view_of())
+    zf.push_u64_le(zcrc)
+    let bits: Vec<u64> = [0u64]
+    let zres: Result<u64, Error> = try {
+        Result.Ok { value: sst_check_plain_frame(zf.view_of(), 0u64, mut bits, ChecksumKind.Xxh64)? }
+    } catch { e => Result.Err { error: e } }
+    assert (zres is Result.Err { error: Error.Corrupt }) && !bit_test(bits.view_of(), 0u64)
+
+    // SST_VERSION == 2 is rejected as Corrupt even with a matching footer CRC.
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    sb.add(b"k", 1u64, ValueKind.Put, b"v")?
+    let v2: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let foff: u64 = v2.len() - SST_FOOTER_LEN
+    std.bytes.store_u32_le(mut v2.items, foff + 8u64, 2u32)
+    let fcrc: u64 = xxh64(v2.items.slice_u8(foff, foff + 64u64))
+    std.bytes.store_u64_le(mut v2.items, foff + 64u64, fcrc)
+    assert_corrupt_open(move v2, VerifyMode.Fast)
+}
+
+test "compact OpenTable index and packed spans match brute-force fence scan and handle unsorted fences" {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    for i in 0u64..1200u64 {
+        kb.clear(); kb.push_str("shared_pfx:"); kb.push_hex(i / 40u64, 2u64, std.enc.Case.Lower)
+        kb.push_byte(58u8); kb.push_hex(i % 40u64, 4u64, std.enc.Case.Lower)
+        sb.add(kb.view_of(), i + 1u64, ValueKind.Put, b"val_0123")?
+    }
+    let bytes: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r: SstReader = SstReader.open_mem(move dup_vec(bytes), VerifyMode.Fast)?
+    let m: TableMeta = r.meta()
+    close_mem(move r)
+    let bc: u64 = m.block_count.to_u64()
+    assert bc >= 10u64
+    let s: [u8] = bytes.view_of()
+    let (pfx, idx_tbl) = build_index_from_slice(s, m)
+    let want_len: u64 = if bc > 16u64 { bc * 2u64 + IDX_FANOUT_WORDS } else { bc * 2u64 }
+    assert pfx.len() >= 11u64 && idx_tbl.len() == want_len
+    for bi in 0u64..bc {
+        let (off, flen) = idx_block_span(s, m, idx_tbl.view_of(), bc, bi)?
+        let row: BlockIndexRow = decode_row_at(s, m.index_off + FANOUT_BYTES + bi * BLOCK_INDEX_ROW_LEN, m.filter_off)?
+        assert off == row.block_off && flen == row.block_len.to_u64()
+    }
+    // Check targets before, equal to, and after pfx plus every 3rd key.
+    let probes: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    probes.push(owned_vec(b""))
+    probes.push(owned_vec(b"shared_pfw"))
+    probes.push(owned_vec(b"shared_pfx"))
+    probes.push(owned_vec(b"shared_pfx:"))
+    probes.push(owned_vec(b"shared_pfz"))
+    for i in 0u64..400u64 {
+        kb.clear(); kb.push_str("shared_pfx:"); kb.push_hex((i * 3u64) / 40u64, 2u64, std.enc.Case.Lower)
+        kb.push_byte(58u8); kb.push_hex((i * 3u64) % 40u64, 4u64, std.enc.Case.Lower)
+        probes.push(owned_vec(kb.view_of()))
+    }
+    for i in 0u64..probes.len() {
+        let t: [u8] = probes[i].view_of()
+        let (ep, eeq) = brute_first_block(s, m, t)
+        let (gp, geq) = find_lower_indexed(s, m, pfx.view_of(), idx_tbl.view_of(), bc, t)?
+        assert gp.to_u64() == ep && geq == eeq
+    }
+
+    // Tampered fence prefix causes build_index_from_slice to decline cleanly (empty Vec).
+    let sb2: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    for i in 0u64..200u64 {
+        kb.clear(); kb.push_str("same:"); kb.push_hex(i, 4u64, std.enc.Case.Lower)
+        sb2.add(kb.view_of(), i + 1u64, ValueKind.Put, b"payload")?
+    }
+    let b2: Vec<u8> = SstBuilder.finish_vec(move sb2)
+    let r2: SstReader = SstReader.open_mem(move dup_vec(b2), VerifyMode.Fast)?
+    let m2: TableMeta = r2.meta(); close_mem(move r2)
+    let rows_base: u64 = m2.index_off + FANOUT_BYTES
+    let fence_base: u64 = rows_base + m2.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+    let f1: u64 = fence_base + std.bytes.load_u32_le(b2.view_of(), rows_base + BLOCK_INDEX_ROW_LEN + 20u64).to_u64()
+    std.bytes.store_u32_le(mut b2.items, f1 + 4u64, 0x7a7a_7a7au32)
+    let (_p2, t2) = build_index_from_slice(b2.view_of(), m2)
+    assert t2.len() == 0u64
+}
+
+priv fn run_diff_epoch(
+    dir: str, opts: Config, epoch: u64, mut rng: u64,
+    mut present: Vec<bool>, mut model: Vec<u64>, mut vlen_m: Vec<u64>,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let db: KvDb = KvDb.open_with(dir, opts)?
+    let snap: Snapshot = db.snapshot()
+    let snap_present: Vec<bool> = Vec.filled<bool>(128u64, false)
+    let snap_model: Vec<u64> = Vec.filled<u64>(128u64, 0u64)
+    for j in 0u64..128u64 { snap_present[j] = present[j]; snap_model[j] = model[j] }
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let ok: bool = true
+    let err: Option<Error> = try {
+        for s in 0u64..1000u64 {
+            let step: u64 = epoch * 1000u64 + s
+            rng = std.hash.mix64(rng ^ step)
+            let k_idx: u64 = rng & 127u64
+            let op: u64 = (rng >> 8u64) % 10u64
+            kb.clear(); kb.push_str("d:"); kb.push_hex(k_idx / 16u64, 1u64, std.enc.Case.Lower)
+            kb.push_byte(58u8); kb.push_hex(k_idx % 16u64, 2u64, std.enc.Case.Lower)
+            if op < 4u64 {
+                let vl: u64 = 8u64 + ((rng >> 16u64) % 33u64)
+                let val: u64 = rng ^ (step << 17u64)
+                vb.clear(); vb.push_u64_le(val)
+                while vb.len() < vl { vb.push_byte(((val + vb.len()) & 255u64).to_u8()) }
+                db.put(kb.view_of(), vb.view_of())?
+                present[k_idx] = true; model[k_idx] = val; vlen_m[k_idx] = vl
+            } else if op == 4u64 {
+                db.delete(kb.view_of())?
+                present[k_idx] = false; model[k_idx] = 0u64; vlen_m[k_idx] = 0u64
+            } else if op < 8u64 {
+                out.clear(); out.push_str("DIRTY_SENTINEL_1234567890")
+                let got: bool = db.get_into(kb.view_of(), mut out)?
+                if got != present[k_idx] { ok = false; break }
+                if got {
+                    if out.len() != vlen_m[k_idx] || std.bytes.load_u64_le(out.view_of(), 0u64) != model[k_idx] {
+                        ok = false; break
+                    }
+                } else if out.len() != 0u64 {
+                    ok = false; break
+                }
+            } else if op == 8u64 {
+                let grp: u64 = k_idx / 16u64
+                let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+                pb.push_str("d:"); pb.push_hex(grp, 1u64, std.enc.Case.Lower); pb.push_byte(58u8)
+                let sum: u64 = 0u64
+                let rows: u64 = db.scan_prefix_each(pb.view_of(), |_k: [u8], v: [u8]| {
+                    sum = sum.wrapping_add(std.bytes.load_u64_le(v, 0u64))
+                })?.rows
+                let erows: u64 = 0u64; let esum: u64 = 0u64
+                for j in 0u64..16u64 {
+                    if present[grp * 16u64 + j] { erows = erows + 1u64; esum = esum.wrapping_add(model[grp * 16u64 + j]) }
+                }
+                if rows != erows || sum != esum { ok = false; break }
+            } else {
+                let sub: u64 = (rng >> 24u64) % 3u64
+                if sub == 0u64 { db.flush()? }
+                else if sub == 1u64 { db.compact()? }
+                else {
+                    let sg: Option<Vec<u8>> = db.get_at(kb.view_of(), snap)?
+                    match sg {
+                        Option.None => { if snap_present[k_idx] { ok = false; break } }
+                        Option.Some { value } => {
+                            if !snap_present[k_idx] || std.bytes.load_u64_le(value.view_of(), 0u64) != snap_model[k_idx] {
+                                ok = false; break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    match db.release_snapshot(move snap) {
+        Result.Ok { .. } => ()
+        Result.Err { error: back } => {
+            let _ = snapshot_unpin(move back)
+            ok = false
+        }
+    }
+    if err is Option.Some(e) { KvDb.close_quiet(move db); fail e }
+    db.close()?
+    ok
+}
+
+test "streaming scan bounds, >256B keys/prefixes, small cache eviction, and 12k-op differential check" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/kv-v3-diff"
+        let opts: Config = Config {
+            memtable_bytes: 8192u64,
+            blob_threshold: 0u64,
+            block_size: 256u64,
+            block_cache_slots: 4u64,
+            durability: Durability.Async,
+            auto_compact: true,
+        }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let bounds_ok: bool = true
+        let err: Option<Error> = try {
+            let long_pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+            for _i in 0u64..270u64 { long_pfx.push_byte(120u8) }
+            let lk1: std.bytes.Bytes = std.bytes.Bytes.new()
+            lk1.push_bytes(long_pfx.view_of()); lk1.push_str("1")
+            let lk2: std.bytes.Bytes = std.bytes.Bytes.new()
+            lk2.push_bytes(long_pfx.view_of()); lk2.push_str("2")
+            db.put(lk1.view_of(), b"L1")?
+            db.put(lk2.view_of(), b"L2")?
+            db.put(b"\xff\xffa", b"F1")?
+            db.flush()?
+            let lcnt: u64 = 0u64
+            let lr: u64 = db.scan_prefix_each(long_pfx.view_of(), |_k: [u8], _v: [u8]| { lcnt = lcnt + 1u64 })?.rows
+            let fr: u64 = db.scan_prefix_each(b"\xff\xff", |_k: [u8], _v: [u8]| { () })?.rows
+            let er1: u64 = db.scan_each(.Some(b"z"), .Some(b"a"), |_k: [u8], _v: [u8]| { () })?.rows
+            let er2: u64 = db.scan_each(.None, .Some(b"!"), |_k: [u8], _v: [u8]| { () })?.rows
+            if lr != 2u64 || lcnt != 2u64 || fr != 1u64 || er1 != 0u64 || er2 != 0u64 { bounds_ok = false }
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        if err is Option.Some(e) { KvDb.close_quiet(move db); fail e }
+        db.close()?
+        assert bounds_ok
+
+        let d2: str = "/kv-v3-diff-12k"
+        let present: Vec<bool> = Vec.filled<bool>(128u64, false)
+        let model: Vec<u64> = Vec.filled<u64>(128u64, 0u64)
+        let vlen_m: Vec<u64> = Vec.filled<u64>(128u64, 0u64)
+        let rng: u64 = 0x1234_5678_9abc_def0u64
+        for epoch in 0u64..12u64 {
+            assert run_diff_epoch(d2, opts, epoch, mut rng, mut present, mut model, mut vlen_m)?
+        }
+    }
+}
+
+priv fn reseal_sst(mut v: Vec<u8>) {
+    let f_start: u64 = v.len() - SST_FOOTER_LEN
+    let filter_off: u64 = std.bytes.load_u64_le(v.view_of(), f_start + SST_FOOTER_FILTER_OFF_AT)
+    let mcrc: u64 = xxh64(v.view_of()[filter_off..f_start])
+    std.bytes.store_u64_le(mut v.items, f_start + SST_FOOTER_META_CRC_AT, mcrc)
+    let fcrc: u64 = xxh64(v.view_of()[f_start..f_start + SST_FOOTER_CRC_SPAN])
+    std.bytes.store_u64_le(mut v.items, f_start + SST_FOOTER_CRC_AT, fcrc)
+    let seal: [u8; 32] = blake3_seal_slice(v.view_of()[0u64..v.len() - SST_SEAL_LEN])
+    for i in 0u64..SST_SEAL_LEN { v[v.len() - SST_SEAL_LEN + i] = seal[i] }
+}
+
+test "Zstd table with plain-fallback block over MAX_DECOMPRESS_BYTES reopens while entry cap holds" {
+    let n: u64 = 1_400_000u64
+    let opts: SstOptions = SstOptions { block_size: 5_242_880u64, compression: CompressionKind.Zstd }
+    let sb: SstBuilder = SstBuilder.with_capacity(opts, 17_000_000u64, 1u64)?
+    for i in 0u64..n {
+        sb.add(b"k", n - i, ValueKind.Put, b"")?
+    }
+    let raw: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r: SstReader = SstReader.open_mem(move dup_vec(raw), VerifyMode.Fast)?
+    let m: TableMeta = r.meta()
+    assert m.block_count == 1u32 && m.entries == n && (m.compression is CompressionKind.Zstd)
+    assert m.filter_off > MAX_DECOMPRESS_BYTES
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hit_res: Result<bool, Error> = provide { std.sys.Fs.Empty } {
+        try {
+            let h_hi: LookupHit = r.get_into(b"k", n, mut scratch, mut out)?
+            let h_lo: LookupHit = r.get_into(b"k", 1u64, mut scratch, mut out)?
+            Result.Ok { value: h_hi == LookupHit.Put { seq: n } && h_lo == LookupHit.Put { seq: 1u64 } }
+        } catch { e => Result.Err { error: e } }
+    }
+    close_mem(move r)
+    assert unwrap_ok(hit_res)?
+
+    // Exceeding the plain-fallback-adjusted entry cap by 1 still fails Corrupt.
+    let cap: u64 = (MAX_DECOMPRESS_BYTES / 12u64) + (m.filter_off - MAX_DECOMPRESS_BYTES) / 12u64
+    let f_start: u64 = raw.len() - SST_FOOTER_LEN
+    std.bytes.store_u64_le(mut raw.items, f_start + SST_FOOTER_ENTRIES_AT, cap + 1u64)
+    let fcrc: u64 = xxh64(raw.view_of()[f_start..f_start + SST_FOOTER_CRC_SPAN])
+    std.bytes.store_u64_le(mut raw.items, f_start + SST_FOOTER_CRC_AT, fcrc)
+    assert_corrupt_open(move raw, VerifyMode.Fast)
+
+    // Small Zstd tables (filter_off <= MAX_DECOMPRESS_BYTES) keep the tight zstd_cap.
+    let small_b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64, compression: CompressionKind.Zstd })?
+    small_b.add(b"a", 1u64, ValueKind.Put, b"v")?
+    let small: Vec<u8> = SstBuilder.finish_vec(move small_b)
+    let sf: u64 = small.len() - SST_FOOTER_LEN
+    std.bytes.store_u64_le(mut small.items, sf + SST_FOOTER_ENTRIES_AT, (MAX_DECOMPRESS_BYTES / 12u64) + 1u64)
+    reseal_sst(mut small)
+    assert_corrupt_open(move small, VerifyMode.Full)
+
+    // Mixed Zstd + plain-fallback 2-block table (both rows use minimal disjoint spans and share the
+    // empty fence, so set FLAG_SPLIT_KEY): accepts cap, rejects cap + 1.
+    let mix_foff: u64 = 20_000_064u64
+    let mix_meta_len: u64 = FANOUT_BYTES + 2u64 * BLOCK_INDEX_ROW_LEN + 4u64
+    let mix_cap: u64 = 2u64 * (MAX_DECOMPRESS_BYTES / 12u64) + (mix_foff - MAX_DECOMPRESS_BYTES) / 12u64
+    let mix: Vec<u8> = Vec.filled<u8>(mix_foff + mix_meta_len + SST_FOOTER_LEN, 0u8)
+    for bi in 0u64..FANOUT_LEN { std.bytes.store_u32_le(mut mix.items, mix_foff + bi * 4u64, 2u32) }
+    let mix_rows: u64 = mix_foff + FANOUT_BYTES
+    let min_span: u32 = (BLOCK_TRAILER_LEN + BLK_HDR_LEN).to_u32()
+    std.bytes.store_u64_le(mut mix.items, mix_rows + 8u64, 0u64)
+    std.bytes.store_u32_le(mut mix.items, mix_rows + 16u64, min_span)
+    std.bytes.store_u64_le(mut mix.items, mix_rows + BLOCK_INDEX_ROW_LEN + 8u64, BLOCK_TRAILER_LEN + BLK_HDR_LEN)
+    std.bytes.store_u32_le(mut mix.items, mix_rows + BLOCK_INDEX_ROW_LEN + 16u64, min_span)
+    let mix_f_at: u64 = mix_foff + mix_meta_len
+    let mcrc_mix: u64 = xxh64(mix.view_of()[mix_foff..mix_f_at])
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SST_FOOTER_CRC_SPAN)
+    sst_footer_encode_body_into(SstFooter {
+        magic: SST_MAGIC, version: SST_VERSION, flags: FLAG_COMP_ZSTD | FLAG_SPLIT_KEY, filter_off: mix_foff,
+        entries: mix_cap, min_seq: 1u64, max_seq: mix_cap, filter_blocks: 0u32, block_count: 2u32, meta_crc: mcrc_mix,
+    }, mut body)
+    for i in 0u64..SST_FOOTER_CRC_SPAN { mix[mix_f_at + i] = body.byte(i) }
+    let mix_crc: u64 = xxh64(body.view_of())
+    std.bytes.store_u64_le(mut mix.items, mix_f_at + SST_FOOTER_CRC_AT, mix_crc)
+    let r_mix: SstReader = SstReader.open_mem(move dup_vec(mix), VerifyMode.Fast)?
+    assert r_mix.meta().entries == mix_cap && r_mix.meta().block_count == 2u32
+    close_mem(move r_mix)
+    std.bytes.store_u64_le(mut mix.items, mix_f_at + SST_FOOTER_ENTRIES_AT, mix_cap + 1u64)
+    let mix_crc2: u64 = xxh64(mix.view_of()[mix_f_at..mix_f_at + SST_FOOTER_CRC_SPAN])
+    std.bytes.store_u64_le(mut mix.items, mix_f_at + SST_FOOTER_CRC_AT, mix_crc2)
+    assert_corrupt_open(move mix, VerifyMode.Fast)
+}
+
+test "block_builder_add_with_shared validates LCP hints and block_builder_estimated_size bounds staged keys" {
+    // Under-estimated positive hint on identical keys still preserves duplicate tracking.
+    let bb: BlockBuilder = block_builder_new(4096u64)
+    block_builder_add_with_shared(mut bb, b"ab", 0u64, pack_trailer(9u64, ValueKind.Put), b"v9")?
+    block_builder_add_with_shared(mut bb, b"ab", 1u64, pack_trailer(4u64, ValueKind.Put), b"v4")?
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fin: BlockFinish = block_builder_finish_into(mut bb, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    let plen: u64 = verify_and_decode_block(mut framed, fin.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let pay: [u8] = framed.view_range(0u64, plen)
+    let bv: BlockView = block_parse(pay)?
+    assert bv.common_len == 2u64 && (bv.flags & BLK_FLAG_NO_DUP) == 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert block_get_into(pay, b"ab", 4u64, mut out)? == LookupHit.Put { seq: 4u64 } && std.bytes.eq(out.view_of(), b"v4")
+    assert block_get_into(pay, b"ab", 9u64, mut out)? == LookupHit.Put { seq: 9u64 } && std.bytes.eq(out.view_of(), b"v9")
+
+    // Over-stated hints (non-zero on an empty block, differing bytes, or past prev_len) fail Usage
+    // without mutating the block.
+    let bb2: BlockBuilder = block_builder_new(4096u64)
+    assert (try { block_builder_add_with_shared(mut bb2, b"ab", 1u64, pack_trailer(6u64, ValueKind.Put), b"bad")?; false } catch { e => e is Error.Usage })
+    assert (try { block_builder_add_with_shared(mut bb2, b"ab", 2u64, pack_trailer(6u64, ValueKind.Put), b"bad")?; false } catch { e => e is Error.Usage })
+    assert bb2.entries == 0u32
+    block_builder_add_with_shared(mut bb2, b"a", 0u64, pack_trailer(5u64, ValueKind.Put), b"v1")?
+    assert (try { block_builder_add_with_shared(mut bb2, b"ab", 2u64, pack_trailer(4u64, ValueKind.Put), b"v2")?; false } catch { e => e is Error.Usage })
+    block_builder_add_with_shared(mut bb2, b"ab", 1u64, pack_trailer(4u64, ValueKind.Put), b"v2")?
+    assert (try { block_builder_add_with_shared(mut bb2, b"ac", 2u64, pack_trailer(3u64, ValueKind.Put), b"bad")?; false } catch { e => e is Error.Usage })
+    block_builder_add_with_shared(mut bb2, b"ac", 1u64, pack_trailer(3u64, ValueKind.Put), b"v3")?
+    framed.clear()
+    let fin2: BlockFinish = block_builder_finish_into(mut bb2, CompressionKind.None, ChecksumKind.Xxh64, mut framed)
+    let plen2: u64 = verify_and_decode_block(mut framed, fin2.frame_len.to_u64(), ChecksumKind.Xxh64)?
+    let pay2: [u8] = framed.view_range(0u64, plen2)
+    assert block_parse(pay2)?.count == 3u64
+    assert block_get_into(pay2, b"ab", 10u64, mut out)? == LookupHit.Put { seq: 4u64 } && std.bytes.eq(out.view_of(), b"v2")
+    assert block_get_into(pay2, b"ac", 10u64, mut out)? == LookupHit.Put { seq: 3u64 } && std.bytes.eq(out.view_of(), b"v3")
+
+    // Staged full-key bytes count toward block_builder_estimated_size so large shared-prefix runs flush cleanly.
+    let k1: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN, 0x41u8)
+    let k2: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN, 0x42u8)
+    let bb3: BlockBuilder = block_builder_new(262_144u64)
+    for i in 0u64..10u64 {
+        block_builder_add_with_shared(mut bb3, k1.view_of(), if i == 0u64 { 0u64 } else { MAX_KEY_LEN }, pack_trailer(20u64 - i, ValueKind.Put), b"")?
+    }
+    assert block_builder_estimated_size(bb3) >= 10u64 * MAX_KEY_LEN
+
+    // SstBuilder flushes long duplicate-key runs at split_limit (preserving has_split_key).
+    let bsz: u64 = 262_144u64
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: bsz })?
+    for i in 0u64..40u64 { sb.add(k1.view_of(), 100u64 - i, ValueKind.Put, b"")? }
+    sb.add(k2.view_of(), 50u64, ValueKind.Put, b"")?
+    let raw: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r: SstReader = SstReader.open_mem(move dup_vec(raw), VerifyMode.Fast)?
+    let m: TableMeta = r.meta()
+    let sc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok_split: Result<bool, Error> = provide { std.sys.Fs.Empty } {
+        try {
+            let h1: LookupHit = r.get_into(k1.view_of(), 100u64, mut sc, mut out)?
+            let h2: LookupHit = r.get_into(k1.view_of(), 61u64, mut sc, mut out)?
+            let h3: LookupHit = r.get_into(k2.view_of(), 100u64, mut sc, mut out)?
+            Result.Ok { value: h1 == LookupHit.Put { seq: 100u64 } && h2 == LookupHit.Put { seq: 61u64 } && h3 == LookupHit.Put { seq: 50u64 } }
+        } catch { e => Result.Err { error: e } }
+    }
+    close_mem(move r)
+    assert m.has_split_key && m.block_count >= 3u32 && unwrap_ok(ok_split)?
+    for bi in 0u64..m.block_count.to_u64() {
+        let row: BlockIndexRow = decode_row_at(raw.view_of(), m.index_off + FANOUT_BYTES + bi * BLOCK_INDEX_ROW_LEN, m.filter_off)?
+        assert row.block_len.to_u64() <= bsz * 5u64
+    }
+
+    // Prefix-shrink flush: a differing key arriving past block_size starts its own compact block.
+    let sb2: SstBuilder = SstBuilder.new(SstOptions { block_size: bsz })?
+    for i in 0u64..6u64 { sb2.add(k1.view_of(), 10u64 - i, ValueKind.Put, b"")? }
+    sb2.add(k2.view_of(), 1u64, ValueKind.Put, b"")?
+    let raw2: Vec<u8> = SstBuilder.finish_vec(move sb2)
+    let r2: SstReader = SstReader.open_mem(move dup_vec(raw2), VerifyMode.Fast)?
+    let m2: TableMeta = r2.meta()
+    close_mem(move r2)
+    assert m2.block_count == 2u32
+    for bi in 0u64..2u64 {
+        let row: BlockIndexRow = decode_row_at(raw2.view_of(), m2.index_off + FANOUT_BYTES + bi * BLOCK_INDEX_ROW_LEN, m2.filter_off)?
+        assert row.block_len.to_u64() < 70_000u64
+    }
+}
+
+test "zero-common-prefix index rejects bad interior fence offset, length, and stale row prefix" {
+    let pad: Vec<u8> = Vec.filled<u8>(160u64, 0x30u8)
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    sb.add(b"a", 1u64, ValueKind.Put, pad.view_of())?
+    sb.add(b"b", 2u64, ValueKind.Put, pad.view_of())?
+    sb.add(b"c", 3u64, ValueKind.Put, pad.view_of())?
+    let clean: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r0: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Full)?
+    let m: TableMeta = r0.meta()
+    close_mem(move r0)
+    assert m.block_count == 3u32
+    let (pfx, idx_ok) = build_index_from_slice(clean.view_of(), m)
+    assert pfx.len() == 0u64 && idx_ok.len() == 6u64
+    let rows_base: u64 = m.index_off + FANOUT_BYTES
+    let fence_base: u64 = rows_base + 3u64 * BLOCK_INDEX_ROW_LEN
+    let row1: u64 = rows_base + BLOCK_INDEX_ROW_LEN
+
+    // 1. Out-of-bounds middle fence_off.
+    let bad_off: Vec<u8> = dup_vec(clean)
+    std.bytes.store_u32_le(mut bad_off.items, row1 + 20u64, 0xffff_ffffu32)
+    let (_p1, t1) = build_index_from_slice(bad_off.view_of(), m)
+    assert t1.len() == 0u64
+    reseal_sst(mut bad_off)
+    assert_corrupt_open(move bad_off, VerifyMode.Full)
+
+    // 2. Out-of-bounds middle fence length.
+    let bad_len: Vec<u8> = dup_vec(clean)
+    let f1: u64 = fence_base + std.bytes.load_u32_le(bad_len.view_of(), row1 + 20u64).to_u64()
+    std.bytes.store_u32_le(mut bad_len.items, f1, 0xffff_ffffu32)
+    let (_p2, t2) = build_index_from_slice(bad_len.view_of(), m)
+    assert t2.len() == 0u64
+    reseal_sst(mut bad_len)
+    assert_corrupt_open(move bad_len, VerifyMode.Full)
+
+    // 3. Stale monotone middle row prefix ("b1" when fence is "b", so "a" < "b1" < "c").
+    let bad_pfx: Vec<u8> = dup_vec(clean)
+    std.bytes.store_u64_le(mut bad_pfx.items, row1, key_prefix_be(b"b1"))
+    let (_p3, t3) = build_index_from_slice(bad_pfx.view_of(), m)
+    assert t3.len() == 0u64
+    reseal_sst(mut bad_pfx)
+    assert_corrupt_open(move bad_pfx, VerifyMode.Full)
+}
+
+priv fn assert_corrupt_pread(path: str, raw: Vec<u8>, mode: VerifyMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, dup_vec(raw))?
+    let res: Result<SstReader, Error> = try {
+        Result.Ok { value: SstReader.open_pread(path, mode)? }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        Result.Err { error } => assert error == Error.Corrupt
+        Result.Ok { value: r } => { close_quiet(move r); assert false }
+    }
+}
+
+priv fn assert_corrupt_all_backings(path: str, raw: Vec<u8>) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let modes: [VerifyMode; 2] = [VerifyMode.Fast, VerifyMode.Full]
+    for mi in 0u64..2u64 {
+        let mode: VerifyMode = modes[mi]
+        assert_corrupt_open(move dup_vec(raw), mode)
+        let b_map: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(raw)))
+        let r_map: Result<TableMeta, Error> = try {
+            Result.Ok { value: sst_validate_backing(b_map, mode)? }
+        } catch { e => Result.Err { error: e } }
+        let _ = (try backing_close(move b_map)).ok()
+        assert match r_map {
+            Result.Err { error } => error == Error.Corrupt
+            Result.Ok { .. } => false
+        }
+        assert_corrupt_pread(path, raw, mode)?
+    }
+}
+
+priv fn assert_valid_pread(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    std.sys.Fs.write(path, dup_vec(raw))?
+    let r_fast: SstReader = SstReader.open_pread(path, VerifyMode.Fast)?
+    close_quiet(move r_fast)
+    let r_full: SstReader = SstReader.open_pread(path, VerifyMode.Full)?
+    close_quiet(move r_full)
+}
+
+test "Pread open validates structural index identically to Mem and Mapped" {
+    let pad: Vec<u8> = Vec.filled<u8>(160u64, 0x30u8)
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+    sb.add(b"a", 1u64, ValueKind.Put, pad.view_of())?
+    sb.add(b"b", 2u64, ValueKind.Put, pad.view_of())?
+    sb.add(b"c", 3u64, ValueKind.Put, pad.view_of())?
+    let clean: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r0: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Full)?
+    let m: TableMeta = r0.meta()
+    close_mem(move r0)
+    assert m.block_count == 3u32
+
+    let rows_base: u64 = m.index_off + FANOUT_BYTES
+    let fence_base: u64 = rows_base + 3u64 * BLOCK_INDEX_ROW_LEN
+    let row1: u64 = rows_base + BLOCK_INDEX_ROW_LEN
+    let row2: u64 = rows_base + 2u64 * BLOCK_INDEX_ROW_LEN
+
+    // Empty, zero-filter, and multi-chunk-filter (> 64 KiB) valid tables.
+    let empty_sst: Vec<u8> = SstBuilder.finish_vec(move SstBuilder.new(SstOptions {})?)
+    let sb_nf: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb_nf.add(b"a", 1u64, ValueKind.Put, pad.view_of())?
+    sb_nf.add(b"b", 2u64, ValueKind.Put, pad.view_of())?
+    let no_filter: Vec<u8> = SstBuilder.finish_vec(move sb_nf)
+    let sb_bf: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096u64, bits_per_key: 1024u32 })?
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..600u64 {
+        make_key_16(i, mut kb)
+        sb_bf.add(kb.view_of(), i + 1u64, ValueKind.Put, b"v")?
+    }
+    let big_filter: Vec<u8> = SstBuilder.finish_vec(move sb_bf)
+    let r_bf: SstReader = SstReader.open_mem(move dup_vec(big_filter), VerifyMode.Fast)?
+    let m_bf: TableMeta = r_bf.meta()
+    close_mem(move r_bf)
+    assert m_bf.index_off - m_bf.filter_off > 65536u64
+
+    provide { std.sys.MemFs } {
+        let path: str = "/pread_idx.sst"
+        assert_valid_pread(path, clean)?
+        assert_valid_pread(path, empty_sst)?
+        assert_valid_pread(path, no_filter)?
+        assert_valid_pread(path, big_filter)?
+
+        // Unresealed 1-byte flips in index and past-64 KiB filter chunk fail meta_crc.
+        assert_corrupt_all_backings(path, flipped_at(clean, row1 + 1u64))?
+        assert_corrupt_pread(path, flipped_at(big_filter, m_bf.filter_off + 70_000u64), VerifyMode.Fast)?
+
+        // 1. Out-of-bounds block span (block_len extends past filter_off), resealed.
+        let bad_span: Vec<u8> = dup_vec(clean)
+        std.bytes.store_u32_le(mut bad_span.items, row1 + 16u64, 0xffff_ffffu32)
+        reseal_sst(mut bad_span)
+        assert_corrupt_all_backings(path, bad_span)?
+
+        // 2. Out-of-bounds fence_off, resealed.
+        let bad_off: Vec<u8> = dup_vec(clean)
+        std.bytes.store_u32_le(mut bad_off.items, row1 + 20u64, 0xffff_ffffu32)
+        reseal_sst(mut bad_off)
+        assert_corrupt_all_backings(path, bad_off)?
+
+        // 3. Out-of-bounds fence length, resealed.
+        let bad_len: Vec<u8> = dup_vec(clean)
+        let f1: u64 = fence_base + std.bytes.load_u32_le(bad_len.view_of(), row1 + 20u64).to_u64()
+        std.bytes.store_u32_le(mut bad_len.items, f1, 0xffff_ffffu32)
+        reseal_sst(mut bad_len)
+        assert_corrupt_all_backings(path, bad_len)?
+
+        // 4. Stale monotone row prefix ("b1" when fence is "b"), resealed.
+        let bad_pfx: Vec<u8> = dup_vec(clean)
+        std.bytes.store_u64_le(mut bad_pfx.items, row1, key_prefix_be(b"b1"))
+        reseal_sst(mut bad_pfx)
+        assert_corrupt_all_backings(path, bad_pfx)?
+
+        // 5. Out-of-order rows (swap row 1 "b" and row 2 "c" with valid matching fences), resealed.
+        let bad_ord: Vec<u8> = dup_vec(clean)
+        for bi in 0u64..BLOCK_INDEX_ROW_LEN {
+            let tmp: u8 = bad_ord[row1 + bi]
+            bad_ord[row1 + bi] = bad_ord[row2 + bi]
+            bad_ord[row2 + bi] = tmp
+        }
+        reseal_sst(mut bad_ord)
+        assert_corrupt_all_backings(path, bad_ord)?
+
+        // 6. Non-monotone fanout, resealed.
+        let bad_fan: Vec<u8> = dup_vec(clean)
+        std.bytes.store_u32_le(mut bad_fan.items, m.index_off, 2u32)
+        reseal_sst(mut bad_fan)
+        assert_corrupt_all_backings(path, bad_fan)?
+
+        // 7. Oversized index (> SST_STREAM_BOUND): valid opens, bad CRC and resealed bad fence fail.
+        let orig_footer: u64 = clean.len() - SST_FOOTER_LEN
+        let orig_idx_len: u64 = orig_footer - m.index_off
+        let extra: u64 = SST_STREAM_BOUND + 64u64 - orig_idx_len
+        let huge_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clean.len() + extra)
+        huge_buf.push_bytes(clean.view_of()[0u64..orig_footer])
+        let zeros: Vec<u8> = Vec.filled<u8>(extra, 0u8)
+        huge_buf.push_bytes(zeros.view_of())
+        huge_buf.push_bytes(clean.view_of()[orig_footer..clean.len()])
+        let huge_ok: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move huge_buf) }
+        reseal_sst(mut huge_ok)
+        std.sys.Fs.write(path, dup_vec(huge_ok))?
+        let r_huge: SstReader = SstReader.open_pread(path, VerifyMode.Fast)?
+        close_quiet(move r_huge)
+        assert_corrupt_pread(path, flipped_at(huge_ok, row1 + 1u64), VerifyMode.Fast)?
+        std.bytes.store_u32_le(mut huge_ok.items, row1 + 20u64, 0xffff_ffffu32)
+        reseal_sst(mut huge_ok)
+        assert_corrupt_pread(path, huge_ok, VerifyMode.Fast)?
+    }
+}
+
+priv fn assert_mem_scan_eq(
+    st: ManifestState, tables: [OpenTable], blobs: [OpenBlob],
+    lo: [u8], hi: [u8], bounds: ScanBounds, snap: u64, verified: [u64],
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let want: Vec<Entry> = merge_scan_vec(MemTable.new(), st, tables, blobs, lo, hi, bounds, snap)?
+    let got: Vec<Entry> = Vec.with_capacity<Entry>(want.len())
+    let (rows, bytes) = merge_scan_each_verified(
+        MemTable.new(), st, tables, blobs, verified, lo, hi, bounds, snap,
+        |k: [u8], v: [u8]| { got.push(Entry { key: owned_vec(k), value: owned_vec(v) }) },
+    )?
+    rows == want.len()
+        && mh_entries_eq(got.view_of(), want.view_of())
+        && bytes == mt_each_bytes(want)
+}
+
+priv fn make_diff_blobs(dir: str, lk2: [u8]) -> (BlobPtr, BlobPtr, BlobPtr, BlobPtr, OpenBlob) needs { std.sys.Fs } fails { Error } {
+    let bw: BlobFileWriter = BlobFileWriter.open(dir, 7u32)?
+    let ptrs: Result<(BlobPtr, BlobPtr, BlobPtr, BlobPtr), Error> = try {
+        let p1: BlobPtr = bw.add(b"fx:000000005", 6u64, b"blob-fixed-payload-1")?
+        let p2: BlobPtr = bw.add(b"mid", 195u64, b"blob-split-newest")?
+        let p3: BlobPtr = bw.add(b"mid", 141u64, b"blob-split-oldest")?
+        let p4: BlobPtr = bw.add(lk2, 35u64, b"blob-long-key")?
+        Result.Ok { value: (p1, p2, p3, p4) }
+    } catch { e => Result.Err { error: e } }
+    match ptrs {
+        Result.Err { error } => { BlobFileWriter.abort(move bw); fail error }
+        Result.Ok { value: (p1, p2, p3, p4) } => {
+            let (_bm, ob) = BlobFileWriter.finish(move bw)?
+            (p1, p2, p3, p4, ob)
+        }
+    }
+}
+
+priv fn check_mem_table_ranges(
+    move built: BuiltSst, blobs: [OpenBlob], snaps: [u64],
+    los: [Vec<u8>], his: [Vec<u8>], bnds: [ScanBounds],
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let BuiltSst { output, meta, entries, min_seq, max_seq, min_key, max_key, seal } = move built
+    let raw: Vec<u8> = match output {
+        SstOutput.Bytes { bytes } => bytes
+        SstOutput.File { .. } => { assert false; Vec.new<u8>() }
+    }
+    let st: ManifestState = ManifestState.empty()
+    st.levels[0u64].push(SstFileMeta {
+        id: 1u32, level: 0u8, file_size: raw.len(), entries, min_seq, max_seq, min_key, max_key, seal,
+    })
+    let fences: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if meta.block_count >= 2u32 {
+        let rb: u64 = meta.index_off + FANOUT_BYTES
+        let fb: u64 = rb + meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+        for fi in 0u64..meta.block_count.to_u64() {
+            let fa: u64 = fb + std.bytes.load_u32_le(raw.view_of(), rb + fi * BLOCK_INDEX_ROW_LEN + 20u64).to_u64()
+            let fl: u64 = std.bytes.load_u32_le(raw.view_of(), fa).to_u64()
+            fences.push(owned_vec(raw.view_of()[fa + 4u64..fa + 4u64 + fl]))
+        }
+    }
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    tables.push_linear(OpenTable { id: 1u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
+    populate_table_index(mut tables[0u64])
+    let indexed: bool = idx_has_prefixes(tables[0u64].idx_prefixes.view_of(), meta.block_count.to_u64())
+    let empty_v: Vec<u64> = Vec.new<u64>()
+    let full_v: Vec<u64> = Vec.new<u64>()
+    let _ = bitset_append(mut full_v, meta.block_count)
+    for bi in 0u64..meta.block_count.to_u64() { bit_set(mut full_v, bi) }
+    let ok_res: Result<bool, Error> = try {
+        let ok: bool = indexed
+        for si in 0u64..snaps.len {
+            if !ok { break }
+            let snap: u64 = snaps[si]
+            for ri in 0u64..bnds.len {
+                let lv: [u8] = los[ri].view_of()
+                let hv: [u8] = his[ri].view_of()
+                let bd: ScanBounds = bnds[ri]
+                if !assert_mem_scan_eq(st, tables.view_linear(), blobs, lv, hv, bd, snap, empty_v.view_of())? { ok = false; break }
+                if !assert_mem_scan_eq(st, tables.view_linear(), blobs, lv, hv, bd, snap, full_v.view_of())? { ok = false; break }
+            }
+            if ok && fences.len() >= 2u64 {
+                let mid_f: [u8] = fences[fences.len() / 2u64].view_of()
+                let last_f: [u8] = fences[fences.len() - 1u64].view_of()
+                if !assert_mem_scan_eq(st, tables.view_linear(), blobs, b"", mid_f, ScanBounds.To, snap, full_v.view_of())? { ok = false }
+                if ok && !assert_mem_scan_eq(st, tables.view_linear(), blobs, mid_f, last_f, ScanBounds.Range, snap, empty_v.view_of())? { ok = false }
+            }
+        }
+        Result.Ok { value: ok }
+    } catch { e => Result.Err { error: e } }
+    close_all_tables(move tables)
+    unwrap_ok(ok_res)?
+}
+
+test "indexed Mem backing single_sst_each_slice matches merge_scan_vec across modes and SIMD 0xff tags" {
+    provide { std.sys.MemFs } {
+        let made: bool = match (try std.sys.Fs.make_dir_all("/kv-mem-diff")) {
+            Result.Ok { .. } => true
+            Result.Err { .. } => false
+        }
+        assert made
+        let long_pfx: Vec<u8> = Vec.filled<u8>(270u64, 0x78u8)
+        let lk2: std.bytes.Bytes = std.bytes.Bytes.new()
+        lk2.push_bytes(long_pfx.view_of()); lk2.push_str("2")
+        let (bp1, bp2, bp3, bp4, ob) = make_diff_blobs("/kv-mem-diff", lk2.view_of())?
+        let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+        blobs.push_linear(move ob)
+
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_PTR_LEN)
+        let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+        let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+
+        let run: Result<bool, Error> = try {
+            let bv: [OpenBlob] = blobs.view_linear()
+
+            // 1. Fixed-width 16B values with BlobRef and multi-block stop_b boundary pruning.
+            let sb1: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+            for i in 0u64..48u64 {
+                kb.clear(); kb.push_str("fx:"); kb.push_hex(i, 9u64, std.enc.Case.Lower)
+                if i == 5u64 {
+                    pbuf.clear(); BlobPtr.encode_into(bp1, mut pbuf)
+                    sb1.add(kb.view_of(), i + 1u64, ValueKind.BlobRef, pbuf.view_of())?
+                } else {
+                    vb.clear(); vb.push_str("val_"); vb.push_hex(i, 12u64, std.enc.Case.Lower)
+                    sb1.add(kb.view_of(), i + 1u64, ValueKind.Put, vb.view_of())?
+                }
+            }
+            let b1: BuiltSst = SstBuilder.finish_built(move sb1)
+            let b1_ok: bool = b1.meta.block_count >= 4u32 && !b1.meta.has_split_key
+            let s1: [u64; 3] = [0u64, 20u64, MAX_SEQ]
+            let l1: [Vec<u8>; 7] = [
+                owned_vec(b""), owned_vec(b"fx:000000008"), owned_vec(b"fx:000000005"),
+                owned_vec(b"fx:00000000a"), owned_vec(b"fx:00000000a"), owned_vec(b"fx:000000020"),
+                owned_vec(b""),
+            ]
+            let h1: [Vec<u8>; 7] = [
+                owned_vec(b""), owned_vec(b""), owned_vec(b"fx:000000018"),
+                owned_vec(b"fx:00000000a"), owned_vec(b"fx:00000000b"), owned_vec(b"fx:000000004"),
+                owned_vec(b"fx:000000000"),
+            ]
+            let bd1: [ScanBounds; 7] = [
+                ScanBounds.All, ScanBounds.From, ScanBounds.Range,
+                ScanBounds.Range, ScanBounds.Range, ScanBounds.Range,
+                ScanBounds.To,
+            ]
+            let ok1: bool = b1_ok && check_mem_table_ranges(move b1, bv, s1, l1, h1, bd1)?
+
+            // 2. Fixed-width 0B values with tombstones and count >= 8 SIMD across 0x7f/0x80/0xff tags.
+            let sb2: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096u64 })?
+            let hi_bytes: [u8; 16] = [
+                0x00u8, 0x01u8, 0x40u8, 0x7eu8, 0x7fu8, 0x80u8, 0x81u8, 0xbfu8,
+                0xc0u8, 0xfdu8, 0xfeu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+            ]
+            let hi_sub: [u8; 16] = [
+                0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+                0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x7fu8, 0x80u8, 0xfeu8, 0xffu8,
+            ]
+            for i in 0u64..16u64 {
+                kb.clear(); kb.push_str("t:"); kb.push_byte(hi_bytes[i]); kb.push_byte(hi_sub[i])
+                let kind: ValueKind = if i % 4u64 == 2u64 { ValueKind.Delete } else { ValueKind.Put }
+                sb2.add(kb.view_of(), i + 1u64, kind, b"")?
+            }
+            let b2: BuiltSst = SstBuilder.finish_built(move sb2)
+            let b2_ok: bool = b2.meta.block_count == 1u32
+            let s2: [u64; 2] = [8u64, MAX_SEQ]
+            let l2: [Vec<u8>; 6] = [
+                owned_vec(b""), owned_vec(b"t:\x7f\x00"), owned_vec(b"t:\x80\x00"),
+                owned_vec(b"t:\xff\x00"), owned_vec(b"t:\xff\x80"), owned_vec(b"t:\xff\xff"),
+            ]
+            let h2: [Vec<u8>; 6] = [
+                owned_vec(b""), owned_vec(b"t:\x81\x00"), owned_vec(b"t:\xff\x7f"),
+                owned_vec(b"t:\xff\xff"), owned_vec(b""), owned_vec(b""),
+            ]
+            let bd2: [ScanBounds; 6] = [
+                ScanBounds.All, ScanBounds.Range, ScanBounds.Range,
+                ScanBounds.Range, ScanBounds.From, ScanBounds.From,
+            ]
+            let ok2: bool = b2_ok && check_mem_table_ranges(move b2, bv, s2, l2, h2, bd2)?
+
+            // 3. Split-key MVCC, duplicates, tombstones, BlobRef, and > 256 B variable keys.
+            let sb3: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64 })?
+            sb3.add(b"a0", 5u64, ValueKind.Put, b"a5")?
+            sb3.add(b"a0", 2u64, ValueKind.Put, b"a2")?
+            sb3.add(b"gone", 90u64, ValueKind.Delete, b"")?
+            sb3.add(b"gone", 10u64, ValueKind.Put, b"was")?
+            for i in 0u64..60u64 {
+                let seq: u64 = 200u64 - i
+                if seq == 195u64 {
+                    pbuf.clear(); BlobPtr.encode_into(bp2, mut pbuf)
+                    sb3.add(b"mid", seq, ValueKind.BlobRef, pbuf.view_of())?
+                } else if seq == 180u64 || seq == 150u64 {
+                    sb3.add(b"mid", seq, ValueKind.Delete, b"")?
+                } else if seq == 141u64 {
+                    pbuf.clear(); BlobPtr.encode_into(bp3, mut pbuf)
+                    sb3.add(b"mid", seq, ValueKind.BlobRef, pbuf.view_of())?
+                } else {
+                    vb.clear(); vb.push_str("m_"); vb.push_hex(seq, 4u64, std.enc.Case.Lower)
+                    sb3.add(b"mid", seq, ValueKind.Put, vb.view_of())?
+                }
+            }
+            kb.clear(); kb.push_bytes(long_pfx.view_of()); kb.push_str("1")
+            let lk1_v: Vec<u8> = owned_vec(kb.view_of())
+            sb3.add(lk1_v.view_of(), 30u64, ValueKind.Put, b"L1")?
+            pbuf.clear(); BlobPtr.encode_into(bp4, mut pbuf)
+            sb3.add(lk2.view_of(), 35u64, ValueKind.BlobRef, pbuf.view_of())?
+            sb3.add(lk2.view_of(), 20u64, ValueKind.Put, b"L2_old")?
+            kb.clear(); kb.push_bytes(long_pfx.view_of()); kb.push_str("3")
+            let lk3_v: Vec<u8> = owned_vec(kb.view_of())
+            sb3.add(lk3_v.view_of(), 40u64, ValueKind.Delete, b"")?
+            sb3.add(lk3_v.view_of(), 15u64, ValueKind.Put, b"L3_old")?
+            sb3.add(b"\xff\xff\x01", 7u64, ValueKind.Put, b"ff1")?
+            let b3: BuiltSst = SstBuilder.finish_built(move sb3)
+            let b3_ok: bool = b3.meta.has_split_key && b3.meta.block_count >= 4u32
+            let s3: [u64; 10] = [0u64, 10u64, 15u64, 25u64, 35u64, 141u64, 150u64, 180u64, 195u64, MAX_SEQ]
+            let l3: [Vec<u8>; 6] = [
+                owned_vec(b""), owned_vec(b"mid"), owned_vec(b"gone"),
+                dup_vec(lk1_v), owned_vec(lk2.view_of()), owned_vec(b"z"),
+            ]
+            let h3: [Vec<u8>; 6] = [
+                owned_vec(b""), owned_vec(b"mid\x00"), owned_vec(lk2.view_of()),
+                dup_vec(lk3_v), owned_vec(b""), owned_vec(b"mid"),
+            ]
+            let bd3: [ScanBounds; 6] = [
+                ScanBounds.All, ScanBounds.Range, ScanBounds.Range,
+                ScanBounds.Range, ScanBounds.From, ScanBounds.Range,
+            ]
+            let ok3: bool = b3_ok && check_mem_table_ranges(move b3, bv, s3, l3, h3, bd3)?
+
+            // 4. Fixed-width > 256 B keys (no_dup, all_visible) exit stack_key fast path cleanly.
+            let sb4: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096u64 })?
+            for i in 0u64..4u64 {
+                kb.clear(); kb.push_bytes(long_pfx.view_of()); kb.push_byte((48u64 + i).to_u8())
+                sb4.add(kb.view_of(), i + 1u64, ValueKind.Put, b"fval")?
+            }
+            let b4: BuiltSst = SstBuilder.finish_built(move sb4)
+            let s4: [u64; 1] = [MAX_SEQ]
+            let l4: [Vec<u8>; 2] = [owned_vec(b""), owned_vec(long_pfx.view_of())]
+            let h4: [Vec<u8>; 2] = [owned_vec(b""), owned_vec(lk2.view_of())]
+            let bd4: [ScanBounds; 2] = [ScanBounds.All, ScanBounds.Range]
+            let ok4: bool = check_mem_table_ranges(move b4, bv, s4, l4, h4, bd4)?
+
+            Result.Ok { value: ok1 && ok2 && ok3 && ok4 }
+        } catch { e => Result.Err { error: e } }
+        close_all_blobs(move blobs)
+        assert unwrap_ok(run)?
+    }
+}
+priv fn validate_pread_stream_res(path: str, mode: VerifyMode, bound: u64, chunk: u64) -> Result<TableMeta, Error> needs { std.sys.Fs } {
+    let tb: TableBacking = match (try open_pread_backing(path)) {
+        .Ok(v) => v
+        .Err(e) => return Result.Err { error: e }
+    }
+    let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res: Result<TableMeta, Error> = try {
+        .Ok(sst_validate_pread_into(tb, mode, bound, chunk, .Drop, mut unused)?)
+    } catch { e => .Err(e) }
+    let _ = (try backing_close(move tb)).ok()
+    res
+}
+
+priv fn assert_corrupt_all_and_stream(path: str, raw: Vec<u8>) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    assert_corrupt_all_backings(path, raw)?
+    std.sys.Fs.write(path, dup_vec(raw))?
+    let chunks: [u64; 3] = [1u64, 7u64, 64u64]
+    let modes: [VerifyMode; 2] = [VerifyMode.Fast, VerifyMode.Full]
+    for mi in 0u64..2u64 {
+        for ci in 0u64..3u64 {
+            let r = validate_pread_stream_res(path, modes[mi], 0u64, chunks[ci])
+            assert match r {
+                Result.Err { error } => error == Error.Corrupt
+                Result.Ok { .. } => false
+            }
+        }
+    }
+}
+
+priv fn assert_valid_all_and_stream(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let rm: SstReader = SstReader.open_mem(move dup_vec(raw), VerifyMode.Full)?
+    close_mem(move rm)
+    let bm: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(raw)))
+    let m_res: Result<TableMeta, Error> = try {
+        Result.Ok { value: sst_validate_backing(bm, VerifyMode.Full)? }
+    } catch { e => Result.Err { error: e } }
+    let _ = (try backing_close(move bm)).ok()
+    match m_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => fail error
+    }
+    assert_valid_pread(path, raw)?
+    let chunks: [u64; 3] = [1u64, 7u64, 64u64]
+    for ci in 0u64..3u64 {
+        assert validate_pread_stream_res(path, VerifyMode.Fast, 0u64, chunks[ci]).is_ok()
+        assert validate_pread_stream_res(path, VerifyMode.Full, 0u64, chunks[ci]).is_ok()
+    }
+}
+
+priv fn verify_parts_corrupt(b: TableBacking, meta: TableMeta) -> bool needs { std.sys.Fs } {
+    let res: Result<(), Error> = try {
+        sst_verify_parts(b, meta)?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        Result.Err { error } => error == Error.Corrupt
+        Result.Ok { .. } => false
+    }
+}
+
+priv fn swap_index_rows(mut v: Vec<u8>, rows_base: u64, a: u64, b: u64) {
+    let ra: u64 = rows_base + a * BLOCK_INDEX_ROW_LEN
+    let rb: u64 = rows_base + b * BLOCK_INDEX_ROW_LEN
+    for k in 0u64..BLOCK_INDEX_ROW_LEN {
+        let t: u8 = v[ra + k]
+        v[ra + k] = v[rb + k]
+        v[rb + k] = t
+    }
+}
+
+priv fn build_oversized_tie_sst(base: Vec<u8>, m: TableMeta, last0: u8, last1: u8) -> Vec<u8> {
+    let big_len: u64 = PREAD_META_CHUNK + 16u64
+    let rb: u64 = m.index_off + FANOUT_BYTES
+    let fb: u64 = rb + 2u64 * BLOCK_INDEX_ROW_LEN
+    let foff: u64 = base.len() - SST_FOOTER_LEN
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fb + 2u64 * (4u64 + big_len) + SST_FOOTER_LEN)
+    out.push_bytes(base.view_of()[0u64..fb])
+    let mid: Vec<u8> = Vec.filled<u8>(big_len - 9u64, 0x6du8)
+    out.push_u32_le(big_len.to_u32())
+    out.push_bytes(b"prefix01")
+    out.push_bytes(mid.view_of())
+    out.push_byte(last0)
+    out.push_u32_le(big_len.to_u32())
+    out.push_bytes(b"prefix01")
+    out.push_bytes(mid.view_of())
+    out.push_byte(last1)
+    out.push_bytes(base.view_of()[foff..base.len()])
+    let v: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+    std.bytes.store_u32_le(mut v.items, rb + 20u64, 0u32)
+    std.bytes.store_u32_le(mut v.items, rb + BLOCK_INDEX_ROW_LEN + 20u64, (4u64 + big_len).to_u32())
+    reseal_sst(mut v)
+    v
+}
+
+priv fn read_row_parts_corrupt(b: TableBacking, meta: TableMeta, idx: u32) -> bool needs { std.sys.Fs } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rr: Result<BlockIndexRow, Error> = try {
+        Result.Ok { value: sst_read_row_parts(b, meta, idx, mut scratch)? }
+    } catch { e => Result.Err { error: e } }
+    match rr {
+        Result.Err { error } => error == Error.Corrupt
+        Result.Ok { .. } => false
+    }
+}
+
+test "SST rejects out-of-order equal-prefix fences and unflagged equal fences across all paths" {
+    let pad: Vec<u8> = Vec.filled<u8>(160u64, 0x42u8)
+
+    // 1. Two-block table whose fences share the 8-byte prefix "prefix01" (at the tail of the index).
+    let sb2: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb2.add(b"prefix01_a", 2u64, ValueKind.Put, pad.view_of())?
+    sb2.add(b"prefix01_z", 1u64, ValueKind.Put, pad.view_of())?
+    let ok2: Vec<u8> = SstBuilder.finish_vec(move sb2)
+    let m2: TableMeta = sst_validate_slice(ok2.view_of(), VerifyMode.Full)?
+    assert m2.block_count == 2u32 && !m2.has_split_key
+    let rb2: u64 = m2.index_off + FANOUT_BYTES
+    let fb2: u64 = rb2 + 2u64 * BLOCK_INDEX_ROW_LEN
+
+    // Canonical fence-pool order swapped in place ("prefix01_z" then "prefix01_a").
+    let bad2_canon: Vec<u8> = dup_vec(ok2)
+    let f2_0: u64 = fb2 + std.bytes.load_u32_le(ok2.view_of(), rb2 + 20u64).to_u64()
+    let f2_1: u64 = fb2 + std.bytes.load_u32_le(ok2.view_of(), rb2 + BLOCK_INDEX_ROW_LEN + 20u64).to_u64()
+    bad2_canon[f2_0 + 4u64 + 9u64] = 0x7au8
+    bad2_canon[f2_1 + 4u64 + 9u64] = 0x61u8
+    reseal_sst(mut bad2_canon)
+
+    // Canonical shorter-after-longer fence ("prefix01_a" then "prefix01_"; trailing byte ignored).
+    let bad2_short: Vec<u8> = dup_vec(ok2)
+    std.bytes.store_u32_le(mut bad2_short.items, f2_1, 9u32)
+    reseal_sst(mut bad2_short)
+
+    // Non-canonical swapped rows pointing to the original fence entries ("prefix01_z" then "prefix01_a").
+    let bad2_swap: Vec<u8> = dup_vec(ok2)
+    swap_index_rows(mut bad2_swap, rb2, 0u64, 1u64)
+    reseal_sst(mut bad2_swap)
+
+    // Same bad canonical table padded past SST_STREAM_BOUND to hit SstReader.open_pread streaming.
+    let foff2: u64 = bad2_canon.len() - SST_FOOTER_LEN
+    let extra2: u64 = SST_STREAM_BOUND + 64u64 - (foff2 - m2.index_off)
+    let hb2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bad2_canon.len() + extra2)
+    hb2.push_bytes(bad2_canon.view_of()[0u64..foff2])
+    let zeros2: Vec<u8> = Vec.filled<u8>(extra2, 0u8)
+    hb2.push_bytes(zeros2.view_of())
+    hb2.push_bytes(bad2_canon.view_of()[foff2..bad2_canon.len()])
+    let bad2_huge: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move hb2) }
+    reseal_sst(mut bad2_huge)
+
+    // Canonical tie fences past PREAD_META_CHUNK (differing only at the final byte) to hit the
+    // oversized-fence `canon_ok = false` fallback in sst_validate_pread_index_stream.
+    let ok2_over: Vec<u8> = build_oversized_tie_sst(ok2, m2, 0x61u8, 0x7au8)
+    let bad2_over: Vec<u8> = build_oversized_tie_sst(ok2, m2, 0x7au8, 0x61u8)
+
+    // 2. Three-block table with pfx_len == 0 and interior equal-8-byte-prefix tie (tests build_index_from_slice).
+    let sb3: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb3.add(b"a", 3u64, ValueKind.Put, pad.view_of())?
+    sb3.add(b"prefix01_a", 2u64, ValueKind.Put, pad.view_of())?
+    sb3.add(b"prefix01_z", 1u64, ValueKind.Put, pad.view_of())?
+    let ok3: Vec<u8> = SstBuilder.finish_vec(move sb3)
+    let m3: TableMeta = sst_validate_slice(ok3.view_of(), VerifyMode.Full)?
+    assert m3.block_count == 3u32
+    let rb3: u64 = m3.index_off + FANOUT_BYTES
+    let bad3: Vec<u8> = dup_vec(ok3)
+    swap_index_rows(mut bad3, rb3, 1u64, 2u64)
+    let (_p3, t3) = build_index_from_slice(bad3.view_of(), m3)
+    assert t3.len() == 0u64
+    reseal_sst(mut bad3)
+
+    // 3. Four-block table with non-zero common prefix ("aaaa_") and equal 8-byte suffix prefix ("1111_111").
+    let sb4: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb4.add(b"aaaa_0000_0000_0", 4u64, ValueKind.Put, pad.view_of())?
+    sb4.add(b"aaaa_1111_1111_a", 3u64, ValueKind.Put, pad.view_of())?
+    sb4.add(b"aaaa_1111_1111_z", 2u64, ValueKind.Put, pad.view_of())?
+    sb4.add(b"aaaa_9999_9999_9", 1u64, ValueKind.Put, pad.view_of())?
+    let ok4: Vec<u8> = SstBuilder.finish_vec(move sb4)
+    let m4: TableMeta = sst_validate_slice(ok4.view_of(), VerifyMode.Full)?
+    assert m4.block_count == 4u32
+    let rb4: u64 = m4.index_off + FANOUT_BYTES
+    let bad4: Vec<u8> = dup_vec(ok4)
+    swap_index_rows(mut bad4, rb4, 1u64, 2u64)
+    let (_p4, t4) = build_index_from_slice(bad4.view_of(), m4)
+    assert t4.len() == 0u64
+    reseal_sst(mut bad4)
+
+    // 4. Short-key trailing NUL tie ("ab" vs "ab\0" share identical zero-padded 8-byte prefix).
+    let sbn: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sbn.add(b"ab", 2u64, ValueKind.Put, pad.view_of())?
+    sbn.add(b"ab\x00", 1u64, ValueKind.Put, pad.view_of())?
+    let okn: Vec<u8> = SstBuilder.finish_vec(move sbn)
+    let mn: TableMeta = sst_validate_slice(okn.view_of(), VerifyMode.Full)?
+    assert mn.block_count == 2u32
+    let rbn: u64 = mn.index_off + FANOUT_BYTES
+    let badn: Vec<u8> = dup_vec(okn)
+    swap_index_rows(mut badn, rbn, 0u64, 1u64)
+    reseal_sst(mut badn)
+
+    // 5. Equal consecutive fences: allowed when has_split_key is true, rejected when false.
+    let big_pad: Vec<u8> = Vec.filled<u8>(600u64, 0x43u8)
+    let sbs: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sbs.add(b"prefix01_same", 2u64, ValueKind.Put, big_pad.view_of())?
+    sbs.add(b"prefix01_same", 1u64, ValueKind.Put, big_pad.view_of())?
+    let oks: Vec<u8> = SstBuilder.finish_vec(move sbs)
+    let ms: TableMeta = sst_validate_slice(oks.view_of(), VerifyMode.Full)?
+    assert ms.block_count == 2u32 && ms.has_split_key
+    let (_ps_ok, ts_ok) = build_index_from_slice(oks.view_of(), ms)
+    assert ts_ok.len() > 0u64
+
+    let bads_no_flag: Vec<u8> = dup_vec(oks)
+    let flags_at: u64 = bads_no_flag.len() - SST_FOOTER_LEN + SST_FOOTER_FLAGS_AT
+    let flags: u32 = std.bytes.load_u32_le(bads_no_flag.view_of(), flags_at)
+    std.bytes.store_u32_le(mut bads_no_flag.items, flags_at, flags & (0u32.wrapping_sub(FLAG_SPLIT_KEY + 1u32)))
+    reseal_sst(mut bads_no_flag)
+    let ms_no_flag: TableMeta = TableMeta {
+        entries: ms.entries, min_seq: ms.min_seq, max_seq: ms.max_seq,
+        block_count: ms.block_count, filter_blocks: ms.filter_blocks,
+        filter_off: ms.filter_off, index_off: ms.index_off, file_len: ms.file_len,
+        checksum: ms.checksum, compression: ms.compression,
+        has_split_key: false, meta_crc: ms.meta_crc, seal: ms.seal,
+    }
+    let (_ps_bad, ts_bad) = build_index_from_slice(bads_no_flag.view_of(), ms_no_flag)
+    assert ts_bad.len() == 0u64
+
+    provide { std.sys.MemFs } {
+        let path: str = "/fence_ord.sst"
+        assert_valid_all_and_stream(path, ok2)?
+        assert_valid_all_and_stream(path, ok3)?
+        assert_valid_all_and_stream(path, ok4)?
+        assert_valid_all_and_stream(path, okn)?
+        assert_valid_all_and_stream(path, oks)?
+
+        assert_corrupt_all_and_stream(path, bad2_canon)?
+        assert_corrupt_all_and_stream(path, bad2_short)?
+        assert_corrupt_all_and_stream(path, bad2_swap)?
+        assert_corrupt_pread(path, bad2_huge, VerifyMode.Fast)?
+        assert_corrupt_pread(path, bad2_huge, VerifyMode.Full)?
+        assert_corrupt_all_and_stream(path, bad3)?
+        assert_corrupt_all_and_stream(path, bad4)?
+        assert_corrupt_all_and_stream(path, badn)?
+        assert_corrupt_all_and_stream(path, bads_no_flag)?
+
+        let rm_over: SstReader = SstReader.open_mem(move dup_vec(ok2_over), VerifyMode.Full)?
+        close_mem(move rm_over)
+        let bm_over: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(ok2_over)))
+        let _ = {
+            defer { let _ = (try backing_close(move bm_over)).ok() }
+            sst_validate_backing(bm_over, VerifyMode.Full)?
+        }
+        assert_valid_pread(path, ok2_over)?
+        assert_corrupt_all_backings(path, bad2_over)?
+        let over_chunks: [u64; 2] = [4097u64, PREAD_META_CHUNK]
+        std.sys.Fs.write(path, dup_vec(ok2_over))?
+        for ci in 0u64..2u64 {
+            assert validate_pread_stream_res(path, VerifyMode.Fast, 0u64, over_chunks[ci]).is_ok()
+            assert validate_pread_stream_res(path, VerifyMode.Full, 0u64, over_chunks[ci]).is_ok()
+        }
+        std.sys.Fs.write(path, dup_vec(bad2_over))?
+        for ci in 0u64..2u64 {
+            assert match validate_pread_stream_res(path, VerifyMode.Fast, 0u64, over_chunks[ci]) {
+                Result.Err { error } => error == Error.Corrupt
+                Result.Ok { .. } => false
+            }
+            assert match validate_pread_stream_res(path, VerifyMode.Full, 0u64, over_chunks[ci]) {
+                Result.Err { error } => error == Error.Corrupt
+                Result.Ok { .. } => false
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_fence_cmp_unused_zero_alloc() -> StreamFenceCmp needs { std.r#test.Asserts } {
+    let fc: StreamFenceCmp = stream_fence_cmp_new()
+    assert fc.buf.cap() == 0u64
+    assert stream_fence_cmp_begin(mut fc, 0u64, 0u64, b"", false)
+    assert fc.buf.cap() == 0u64
+    fc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_stream_fence_cmp_reuse_zero_alloc(mut fc: StreamFenceCmp, fp: u64, f2: [u8], fmax: [u8], pfx: [u8]) needs { std.r#test.Asserts } {
+    assert stream_fence_cmp_begin(mut fc, fp, f2.len, f2[0u64..8u64], false)
+    assert stream_fence_cmp_feed(mut fc, f2[8u64..40_000u64], false)
+    assert stream_fence_cmp_feed(mut fc, f2[40_000u64..f2.len], false)
+    assert !fc.active && fc.buf.cap() == PREAD_META_CHUNK
+
+    assert stream_fence_cmp_begin(mut fc, fp, fmax.len, fmax[0u64..8u64], false)
+    assert stream_fence_cmp_feed(mut fc, fmax[8u64..fmax.len], false)
+    assert !fc.active && fc.buf.cap() == PREAD_META_CHUNK
+    assert !stream_fence_cmp_begin(mut fc, fp, PREAD_META_CHUNK + 1u64, pfx, false)
+    assert fc.buf.cap() == PREAD_META_CHUNK
+}
+
+test "StreamFenceCmp stays zero-alloc while unused and caps buf at PREAD_META_CHUNK" {
+    let fc: StreamFenceCmp = stream_fence_cmp_unused_zero_alloc()
+
+    let pfx: [u8] = b"prefix01"
+    let fp: u64 = key_prefix_be(pfx)
+    let f1: Vec<u8> = Vec.filled<u8>(40_000u64, 0x61u8)
+    let f2: Vec<u8> = Vec.filled<u8>(40_001u64, 0x61u8)
+    for i in 0u64..8u64 {
+        f1[i] = pfx[i]
+        f2[i] = pfx[i]
+    }
+    let f2_lt: Vec<u8> = dup_vec(f2)
+    f2_lt[39_999u64] = 0x60u8
+    let fmax: Vec<u8> = Vec.filled<u8>(PREAD_META_CHUNK, 0x62u8)
+    for i in 0u64..8u64 { fmax[i] = pfx[i] }
+
+    assert stream_fence_cmp_begin(mut fc, fp, f1.len(), f1.view_of()[0u64..8u64], false)
+    assert stream_fence_cmp_feed(mut fc, f1.view_of()[8u64..20_000u64], false)
+    assert stream_fence_cmp_feed(mut fc, f1.view_of()[20_000u64..f1.len()], false)
+    assert !fc.active && fc.buf.cap() == PREAD_META_CHUNK
+
+    check_stream_fence_cmp_reuse_zero_alloc(mut fc, fp, f2.view_of(), fmax.view_of(), pfx)
+
+    let fc_bad: StreamFenceCmp = stream_fence_cmp_new()
+    assert stream_fence_cmp_begin(mut fc_bad, fp, f1.len(), f1.view_of()[0u64..8u64], false)
+    assert stream_fence_cmp_feed(mut fc_bad, f1.view_of()[8u64..f1.len()], false)
+    assert fc_bad.buf.cap() <= PREAD_META_CHUNK
+    assert stream_fence_cmp_begin(mut fc_bad, fp, f2_lt.len(), f2_lt.view_of()[0u64..8u64], false)
+    assert !stream_fence_cmp_feed(mut fc_bad, f2_lt.view_of()[8u64..f2_lt.len()], false)
+    assert fc_bad.buf.cap() <= PREAD_META_CHUNK
+}
+
+test "sst_verify_parts and sst_read_row_parts reject length mismatch and offset wrap" {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb.add(b"k1", 1u64, ValueKind.Put, b"v1")?
+    let clean: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let m: TableMeta = sst_validate_slice(clean.view_of(), VerifyMode.Full)?
+
+    provide { std.sys.MemFs } {
+        let b_ok: TableBacking = backing_from_mem(dup_vec(clean))
+        let b_t16: TableBacking = backing_from_mem(owned_vec(clean.view_of()[0u64..clean.len() - 16u64]))
+        let b_t32: TableBacking = backing_from_mem(owned_vec(clean.view_of()[0u64..clean.len() - SST_SEAL_LEN]))
+        let ext: Vec<u8> = dup_vec(clean)
+        for _ in 0u64..8u64 { ext.push(0u8) }
+        let b_ext: TableBacking = backing_from_mem(move ext)
+        defer {
+            let _ = (try backing_close(move b_ok)).ok()
+            let _ = (try backing_close(move b_t16)).ok()
+            let _ = (try backing_close(move b_t32)).ok()
+            let _ = (try backing_close(move b_ext)).ok()
+        }
+        sst_verify_parts(b_ok, m)?
+
+        // Truncated within trailing 32-byte seal and extended past file_len must fail Corrupt.
+        assert verify_parts_corrupt(b_t16, m)
+        assert verify_parts_corrupt(b_t32, m)
+        assert verify_parts_corrupt(b_ext, m)
+
+        // Non-vacuous wrap regression: bytes at offset 0..24 decode as a valid BlockIndexRow, so
+        // wrapping index_off + FANOUT_BYTES + idx * BLOCK_INDEX_ROW_LEN to 0 returns Ok without
+        // the overflow guard.
+        let valid_row: Vec<u8> = Vec.filled<u8>(BLOCK_INDEX_ROW_LEN, 0u8)
+        let row0: BlockIndexRow = decode_row_at(valid_row.view_of(), 0u64, m.filter_off)?
+        assert row0.block_off == 0u64 && row0.block_len == 0u32
+        let wrap_path: str = "/wrap_row.sst"
+        std.sys.Fs.write(wrap_path, dup_vec(valid_row))?
+        let b_wp: TableBacking = open_pread_backing(wrap_path)?
+        let b_wm: TableBacking = backing_from_mem(dup_vec(valid_row))
+        let b_wmap: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(valid_row)))
+        defer {
+            let _ = (try backing_close(move b_wm)).ok()
+            let _ = (try backing_close(move b_wmap)).ok()
+            let _ = (try backing_close(move b_wp)).ok()
+        }
+        let m_wrap0: TableMeta = TableMeta {
+            entries: m.entries, min_seq: m.min_seq, max_seq: m.max_seq,
+            block_count: 1u32, filter_blocks: m.filter_blocks,
+            filter_off: m.filter_off, index_off: 0u64.wrapping_sub(FANOUT_BYTES),
+            file_len: BLOCK_INDEX_ROW_LEN, checksum: m.checksum, compression: m.compression,
+            has_split_key: m.has_split_key, meta_crc: m.meta_crc, seal: m.seal,
+        }
+        let m_wrap1: TableMeta = TableMeta {
+            entries: m.entries, min_seq: m.min_seq, max_seq: m.max_seq,
+            block_count: 2u32, filter_blocks: m.filter_blocks,
+            filter_off: m.filter_off, index_off: 0u64.wrapping_sub(FANOUT_BYTES + BLOCK_INDEX_ROW_LEN),
+            file_len: BLOCK_INDEX_ROW_LEN, checksum: m.checksum, compression: m.compression,
+            has_split_key: m.has_split_key, meta_crc: m.meta_crc, seal: m.seal,
+        }
+        assert read_row_parts_corrupt(b_wm, m_wrap0, 0u32)
+        assert read_row_parts_corrupt(b_wmap, m_wrap0, 0u32)
+        assert read_row_parts_corrupt(b_wp, m_wrap0, 0u32)
+        assert read_row_parts_corrupt(b_wm, m_wrap1, 1u32)
+        assert read_row_parts_corrupt(b_wmap, m_wrap1, 1u32)
+        assert read_row_parts_corrupt(b_wp, m_wrap1, 1u32)
+
+        // file_len below SST_FOOTER_LEN (including below SST_SEAL_LEN) fails Corrupt without underflow.
+        let short_lens: [u64; 3] = [SST_FOOTER_LEN - 1u64, SST_SEAL_LEN - 1u64, 0u64]
+        for i in 0u64..3u64 {
+            let sl: u64 = short_lens[i]
+            let b_s: TableBacking = backing_from_mem(Vec.filled<u8>(sl, 0u8))
+            let m_s: TableMeta = TableMeta {
+                entries: 0u64, min_seq: 0u64, max_seq: 0u64,
+                block_count: 0u32, filter_blocks: 0u32,
+                filter_off: 0u64, index_off: 0u64, file_len: sl,
+                checksum: m.checksum, compression: m.compression,
+                has_split_key: false, meta_crc: 0u64, seal: m.seal,
+            }
+            let ok_c: bool = verify_parts_corrupt(b_s, m_s)
+            let _ = (try backing_close(move b_s)).ok()
+            assert ok_c
+        }
+    }
+}
+
+priv fn find_lower_eq_corrupt(b: TableBacking, meta: TableMeta, target: [u8]) -> bool needs { std.sys.Fs } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rr: Result<(u32, bool), Error> = try {
+        Result.Ok { value: sst_find_block_lower_eq(b, meta, target, key_prefix_be(target), mut scratch)? }
+    } catch { e => Result.Err { error: e } }
+    match rr {
+        Result.Err { error } => error == Error.Corrupt
+        Result.Ok { .. } => false
+    }
+}
+
+priv fn find_lower_indexed_corrupt(
+    s: [u8], meta: TableMeta, pfx: [u8], idx_table: [u64], bc: u64, target: [u8],
+) -> bool {
+    let rr: Result<(u32, bool), Error> = try {
+        Result.Ok { value: find_lower_indexed(s, meta, pfx, idx_table, bc, target)? }
+    } catch { e => Result.Err { error: e } }
+    match rr {
+        Result.Err { error } => error == Error.Corrupt
+        Result.Ok { .. } => false
+    }
+}
+
+priv fn synth_meta(filter_off: u64, index_off: u64, block_count: u32, file_len: u64) -> TableMeta {
+    TableMeta {
+        entries: block_count.to_u64(), min_seq: 1u64, max_seq: 1u64,
+        block_count, filter_blocks: 0u32, filter_off, index_off, file_len,
+        checksum: ChecksumKind.Xxh64, compression: CompressionKind.None,
+        has_split_key: false, meta_crc: 0u64, seal: [0u8; 32],
+    }
+}
+
+test "sst_find_block_lower_eq and find_lower_indexed reject unvalidated TableMeta with Corrupt" {
+    // 1,200-byte backing, index_off = 64, block_count = 1, fanout[0] = 1:
+    // fence_base = 1112 > footer_off = 1096 must fail Corrupt rather than trap on requires.
+    let raw: Vec<u8> = Vec.filled<u8>(1200u64, 0u8)
+    std.bytes.store_u32_le(mut raw.items, 64u64, 1u32)
+    let m_trunc: TableMeta = synth_meta(0u64, 64u64, 1u32, 1200u64)
+    let m_fan_spill: TableMeta = synth_meta(0u64, 100u64, 1u32, 1200u64)
+    let m_wrap: TableMeta = synth_meta(0u64, 0u64.wrapping_sub(FANOUT_BYTES), 1u32, 1200u64)
+
+    let fit_raw: Vec<u8> = Vec.filled<u8>(1216u64, 0u8)
+    std.bytes.store_u32_le(mut fit_raw.items, 64u64, 1u32)
+    let m_bad_filter: TableMeta = synth_meta(65u64, 64u64, 1u32, 1216u64)
+
+    let short_raw: Vec<u8> = Vec.filled<u8>(SST_FOOTER_LEN - 1u64, 0u8)
+    let m_short: TableMeta = synth_meta(0u64, 0u64, 1u32, SST_FOOTER_LEN - 1u64)
+
+    provide { std.sys.Fs.Empty } {
+        let bm: TableBacking = backing_from_mem(dup_vec(raw))
+        let bmap: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(raw)))
+        let bfit: TableBacking = backing_from_mem(dup_vec(fit_raw))
+        let bshort: TableBacking = backing_from_mem(dup_vec(short_raw))
+        defer {
+            let _ = (try backing_close(move bm)).ok()
+            let _ = (try backing_close(move bmap)).ok()
+            let _ = (try backing_close(move bfit)).ok()
+            let _ = (try backing_close(move bshort)).ok()
+        }
+        assert find_lower_eq_corrupt(bm, m_trunc, b"")
+        assert find_lower_eq_corrupt(bmap, m_trunc, b"")
+        assert find_lower_eq_corrupt(bm, m_fan_spill, b"")
+        assert find_lower_eq_corrupt(bm, m_wrap, b"")
+        assert find_lower_eq_corrupt(bfit, m_bad_filter, b"")
+        assert find_lower_eq_corrupt(bshort, m_short, b"")
+    }
+
+    let s: [u8] = raw.view_of()
+    // Indexed fanout fallback (pfx_len == 0, bc > 16) with truncated/wrapping meta.
+    let idx17: Vec<u64> = Vec.filled<u64>(17u64, 0u64)
+    assert find_lower_indexed_corrupt(s, synth_meta(0u64, 64u64, 17u32, 1200u64), b"", idx17.view_of(), 17u64, b"")
+    assert find_lower_indexed_corrupt(s, synth_meta(0u64, 100u64, 17u32, 1200u64), b"", idx17.view_of(), 17u64, b"")
+    assert find_lower_indexed_corrupt(s, m_wrap, b"", idx17.view_of(), 17u64, b"")
+
+    // Indexed tie path (arr[pos] == tp == 0) with truncated meta or mismatched file_len.
+    let idx1: Vec<u64> = Vec.filled<u64>(1u64, 0u64)
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", idx1.view_of(), 1u64, b"")
+    assert find_lower_indexed_corrupt(s, synth_meta(0u64, 64u64, 1u32, 2000u64), b"", idx1.view_of(), 1u64, b"")
+    assert find_lower_indexed_corrupt(fit_raw.view_of(), m_bad_filter, b"", idx1.view_of(), 1u64, b"")
+    assert find_lower_indexed_corrupt(short_raw.view_of(), m_short, b"", idx1.view_of(), 1u64, b"")
+
+    // Out-of-range or wrapping `bc` and short `idx_table`.
+    let empty_idx: Vec<u64> = Vec.new<u64>()
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", empty_idx.view_of(), 0x7fff_ffff_ffff_ffc0u64, b"")
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", idx1.view_of(), 0x1_0000_0000u64, b"")
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", idx1.view_of(), 5u64, b"")
+
+    // Embedded fanout leading into the tie path on truncated meta.
+    let idx_fan_tie: Vec<u64> = Vec.filled<u64>(2u64 + IDX_FANOUT_WORDS, 0u64)
+    idx_fan_tie[2u64] = 1u64
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", idx_fan_tie.view_of(), 1u64, b"")
+
+    // Embedded fanout with `hi > bc` or `lo > hi`.
+    let bad_hi: Vec<u64> = Vec.filled<u64>(2u64 + IDX_FANOUT_WORDS, 0u64)
+    bad_hi[2u64] = 2u64
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", bad_hi.view_of(), 1u64, b"")
+    let bad_order: Vec<u64> = Vec.filled<u64>(2u64 + IDX_FANOUT_WORDS, 0u64)
+    bad_order[2u64] = 2u64 | (1u64 << 32u64)
+    let k1: [u8; 1] = [1u8]
+    assert find_lower_indexed_corrupt(s, m_trunc, b"", bad_order.view_of(), 1u64, k1)
+}
+
+test "SstBuilder.add rejects equal (user_key, seq) across increasing ValueKind" {
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    b.add(b"k", 5u64, ValueKind.Put, b"v")?
+    let ptr: [u8; 16] = [0u8; 16]
+    assert (try b.add(b"k", 5u64, ValueKind.Put, b"v2")) is .Err(Error.KeyOutOfOrder)
+    assert (try b.add(b"k", 5u64, ValueKind.Delete, b"")) is .Err(Error.KeyOutOfOrder)
+    assert (try b.add(b"k", 5u64, ValueKind.BlobRef, ptr)) is .Err(Error.KeyOutOfOrder)
+    assert (try b.add(b"k", 6u64, ValueKind.Put, b"hi")) is .Err(Error.KeyOutOfOrder)
+    b.add(b"k", 4u64, ValueKind.Delete, b"")?
+    b.add(b"k", 3u64, ValueKind.BlobRef, ptr)?
+    assert b.entries() == 3u64
+    let _ = discard_owned(SstBuilder.finish_vec(move b))
+}
+
+test "sst_builder_streaming rejects bound 0, tracks flushed bytes, and allows finish when written == 0" {
+    // pkg/kv declares no .Ffi, so TrapChild cannot fork here; finish_built/finish_vec enforce
+    // assert b.written == 0u64 and sst_builder_streaming/sst_builder_note_written stay package-private.
+    assert (try { let _ = sst_builder_streaming(SstOptions {}, 0u64, 0u64, 0u64)?; false } catch { err => err is Error.InvalidOption })
+    let s: SstBuilder = sst_builder_streaming(SstOptions { block_size: 128u64 }, 0u64, 4u64, 16u64)?
+    let payload: Vec<u8> = Vec.filled<u8>(64u64, 0x78u8)
+    s.add(b"k1", 3u64, ValueKind.Put, payload.view_of())?
+    s.add(b"k2", 2u64, ValueKind.Put, payload.view_of())?
+    s.add(b"k3", 1u64, ValueKind.Put, payload.view_of())?
+    let n: u64 = s.out_view().len
+    assert n > 0u64
+    sst_builder_note_written(mut s, n)
+    assert s.flushed_bytes() == n && s.out_view().len == 0u64
+    let clean: SstBuilder = SstBuilder.new(SstOptions {})?
+    assert SstBuilder.finish_vec(move clean).len() == SST_FOOTER_LEN
+    let unflushed: SstBuilder = sst_builder_streaming(SstOptions {}, 0u64, 1u64, 1024u64)?
+    assert SstBuilder.finish_built(move unflushed).meta.file_len == SST_FOOTER_LEN
+}
+
+test "sst_find_block_lower_eq and has_next_split reject unvalidated TableMeta on Pread" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let raw: Vec<u8> = Vec.filled<u8>(1200u64, 0u8)
+        std.bytes.store_u32_le(mut raw.items, 64u64, 1u32)
+        let fit_raw: Vec<u8> = Vec.filled<u8>(1216u64, 0u8)
+        std.bytes.store_u32_le(mut fit_raw.items, 64u64, 1u32)
+        let short_raw: Vec<u8> = Vec.filled<u8>(SST_FOOTER_LEN - 1u64, 0u8)
+        std.sys.Fs.write("/pread_raw", raw)?
+        std.sys.Fs.write("/pread_fit", fit_raw)?
+        std.sys.Fs.write("/pread_short", short_raw)?
+        let bp: TableBacking = open_pread_backing("/pread_raw")?
+        defer { let _ = (try backing_close(move bp)).ok() }
+        let bfit: TableBacking = open_pread_backing("/pread_fit")?
+        defer { let _ = (try backing_close(move bfit)).ok() }
+        let bshort: TableBacking = open_pread_backing("/pread_short")?
+        defer { let _ = (try backing_close(move bshort)).ok() }
+        assert find_lower_eq_corrupt(bp, synth_meta(0u64, 64u64, 1u32, 1200u64), b"")
+        assert find_lower_eq_corrupt(bp, synth_meta(0u64, 100u64, 1u32, 1200u64), b"")
+        assert find_lower_eq_corrupt(bp, synth_meta(0u64, 0u64.wrapping_sub(FANOUT_BYTES), 1u32, 1200u64), b"")
+        assert find_lower_eq_corrupt(bfit, synth_meta(65u64, 64u64, 1u32, 1216u64), b"")
+        assert find_lower_eq_corrupt(bshort, synth_meta(0u64, 0u64, 1u32, SST_FOOTER_LEN - 1u64), b"")
+        assert find_lower_eq_corrupt(bp, synth_meta(0u64, 0u64, 0u32, 1201u64), b"")
+        assert find_lower_eq_corrupt(bp, synth_meta(0u64, 64u64, 1u32, 1199u64), b"")
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let split_short: TableMeta = TableMeta {
+            entries: 2u64, min_seq: 1u64, max_seq: 1u64,
+            block_count: 2u32, filter_blocks: 0u32, filter_off: 0u64, index_off: 0u64,
+            file_len: SST_FOOTER_LEN - 1u64, checksum: ChecksumKind.Xxh64,
+            compression: CompressionKind.None, has_split_key: true, meta_crc: 0u64, seal: [0u8; 32],
+        }
+        assert (try has_next_split(bshort, split_short, 0u32, b"", 0u64, mut scratch)) is .Err(Error.Corrupt)
+    }
+}
+
+test "block_decode_tag_bufs rejects payload_len past scratch.len and sst_footer_seal copies seal bytes" {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain.push_bytes(b"abcd")
+    let dscratch = std.compress.zstd.DecompressScratch.new()
+    let decoded: Vec<u8> = []
+    assert (try block_decode_tag_bufs(mut plain, 5u64, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, std.u64.MAX, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, 5u64, COMP_TAG_ZSTD, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, std.u64.MAX, COMP_TAG_ZSTD, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    let ok_len: u64 = block_decode_tag_bufs(mut plain, 4u64, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)?
+    assert ok_len == 4u64
+    let footer: Vec<u8> = Vec.filled<u8>(SST_FOOTER_LEN, 0u8)
+    for i: u64 in 0u64..SST_SEAL_LEN { footer[SST_FOOTER_SEAL_AT + i] = (i + 1u64).to_u8() }
+    let seal: [u8; 32] = sst_footer_seal(footer.view_of())
+    assert seal[0u64] == 1u8 && seal[31u64] == 32u8
+    // Short slices are rejected by requires src.len == SST_FOOTER_LEN (sst_footer_seal is priv fn).
+}
+
+test "MergeIter.step stops at hi without reading a corrupt following SST block" {
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 160u64, compression: CompressionKind.None })?
+    let val: Vec<u8> = Vec.filled<u8>(80u64, 'v')
+    sb.add(b"k0", 1u64, ValueKind.Put, val.view_of())?
+    sb.add(b"k1", 2u64, ValueKind.Put, val.view_of())?
+    sb.add(b"k2", 3u64, ValueKind.Put, val.view_of())?
+    let built: BuiltSst = SstBuilder.finish_built(move sb)
+    let meta: TableMeta = built.meta
+    let seal: [u8; 32] = built.seal
+    assert meta.block_count == 2u32
+    // Flip the first byte of block 1 (from index row 1's block_off) while leaving block 0 intact.
+    let raw: Vec<u8> = match BuiltSst.into_memory_bytes(move built) {
+        Option.Some { value } => value
+        Option.None => { assert false; Vec.new<u8>() }
+    }
+    let row1_off: u64 = meta.index_off + FANOUT_BYTES + BLOCK_INDEX_ROW_LEN
+    let b1_off: u64 = std.bytes.load_u64_le(raw.view_of(), row1_off + 8u64)
+    assert b1_off > 0u64 && b1_off < meta.filter_off
+    raw[b1_off] = raw[b1_off] ^ 0xffu8
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    tables.push_linear(OpenTable { id: 1u32, backing: backing_from_mem(move raw), meta, bit_off: 0u64 })
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let sm: ManifestState = ManifestState.empty()
+    sm.levels[0u64].push(SstFileMeta {
+        id: 1u32, level: 0u8, file_size: meta.file_len, entries: 3u64, min_seq: 1u64, max_seq: 3u64,
+        min_key: owned_vec(b"k0"), max_key: owned_vec(b"k2"), seal,
+    })
+    // Non-empty MemTable (with a key past hi) forces MergeIter rather than single_sst_collect.
+    let mem: MemTable = MemTable.new()
+    mem.put(b"k9", 4u64, ValueKind.Put, b"x")
+    let ok_scan: Result<u64, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try {
+            let rows: Vec<Entry> = merge_scan_vec(mem, sm, tables.view_linear(), blobs.view_linear(), b"k0", b"k1", ScanBounds.Range, MAX_SEQ)?
+            Result.Ok { value: rows.len() }
+        } catch { e => Result.Err { error: e } }
+    }
+    let bad_scan: Result<u64, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try {
+            let rows: Vec<Entry> = merge_scan_vec(mem, sm, tables.view_linear(), blobs.view_linear(), b"k0", b"k3", ScanBounds.Range, MAX_SEQ)?
+            Result.Ok { value: rows.len() }
+        } catch { e => Result.Err { error: e } }
+    }
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+    assert ok_scan is Result.Ok { value: 1u64 }
+    assert bad_scan is Result.Err { error: Error.Corrupt }
+}
+
+test "VerifyMode.Full rejects resealed SST whose fanout disagrees with index row first bytes" {
+    let pad: Vec<u8> = Vec.filled<u8>(160u64, 0x42u8)
+    let sb_a: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb_a.add(b"a", 2u64, ValueKind.Put, pad.view_of())?
+    sb_a.add(b"z", 1u64, ValueKind.Put, pad.view_of())?
+    let clean_a: Vec<u8> = SstBuilder.finish_vec(move sb_a)
+    let r_a: SstReader = SstReader.open_mem(move dup_vec(clean_a), VerifyMode.Full)?
+    let m_a: TableMeta = r_a.meta()
+    close_mem(move r_a)
+    assert m_a.block_count == 2u32
+    // Zero every bucket except the last (= 2): monotonicity and final count hold, only prefix
+    // agreement with row bucket counts rejects.
+    let bad_zero: Vec<u8> = dup_vec(clean_a)
+    for b in 0u64..FANOUT_LEN {
+        std.bytes.store_u32_le(mut bad_zero.items, m_a.index_off + (b << 2u64), 0u32)
+    }
+    std.bytes.store_u32_le(mut bad_zero.items, m_a.index_off + ((FANOUT_LEN - 1u64) << 2u64), 2u32)
+    reseal_sst(mut bad_zero)
+
+    let sb_b: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb_b.add(b"b", 2u64, ValueKind.Put, pad.view_of())?
+    sb_b.add(b"z", 1u64, ValueKind.Put, pad.view_of())?
+    let clean_b: Vec<u8> = SstBuilder.finish_vec(move sb_b)
+    let r_b: SstReader = SstReader.open_mem(move dup_vec(clean_b), VerifyMode.Full)?
+    let m_b: TableMeta = r_b.meta()
+    close_mem(move r_b)
+    assert m_b.block_count == 2u32
+    // Every bucket = 2: monotonicity and final count still hold on a two-block table.
+    let bad_all: Vec<u8> = dup_vec(clean_b)
+    for b in 0u64..FANOUT_LEN {
+        std.bytes.store_u32_le(mut bad_all.items, m_b.index_off + (b << 2u64), 2u32)
+    }
+    reseal_sst(mut bad_all)
+
+    provide { std.sys.MemFs } {
+        let pa: str = "/fanout_rows_a.sst"
+        assert_valid_all_and_stream(pa, clean_a)?
+        assert_corrupt_all_and_stream(pa, bad_zero)?
+        let pb: str = "/fanout_rows_b.sst"
+        assert_valid_all_and_stream(pb, clean_b)?
+        assert_corrupt_all_and_stream(pb, bad_all)?
+    }
+}
+
+test "VerifyMode.Full rejects overlapping or undersized block rows and Clock cache keys on block_len" {
+    let pad: Vec<u8> = Vec.filled<u8>(160u64, 0x42u8)
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 128u64, bits_per_key: 0u32 })?
+    sb.add(b"a", 2u64, ValueKind.Put, pad.view_of())?
+    sb.add(b"z", 1u64, ValueKind.Put, pad.view_of())?
+    let clean: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let r0: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Full)?
+    let m: TableMeta = r0.meta()
+    close_mem(move r0)
+    assert m.block_count == 2u32
+    let rb: u64 = m.index_off + FANOUT_BYTES
+    let row1: u64 = rb + BLOCK_INDEX_ROW_LEN
+    let row0_len: u64 = std.bytes.load_u32_le(clean.view_of(), rb + 16u64).to_u64()
+
+    // (i) row 1 aliased to an empty zero-byte block at offset 0.
+    let bad_alias: Vec<u8> = dup_vec(clean)
+    std.bytes.store_u64_le(mut bad_alias.items, row1 + 8u64, 0u64)
+    std.bytes.store_u32_le(mut bad_alias.items, row1 + 16u64, 0u32)
+    reseal_sst(mut bad_alias)
+
+    // (ii) row 1 overlapping row 0's block span.
+    let bad_overlap: Vec<u8> = dup_vec(clean)
+    std.bytes.store_u64_le(mut bad_overlap.items, row1 + 8u64, 0u64)
+    std.bytes.store_u32_le(mut bad_overlap.items, row1 + 16u64, row0_len.to_u32())
+    reseal_sst(mut bad_overlap)
+
+    // (ii-b) row 1 strictly inside row 0's block span (0 < boff < prev_end), exercising the exact
+    // `boff < prev_end` boundary rather than an identical start offset. Its block length stays
+    // valid and inside the data section, so only the overlap check rejects it.
+    let bad_partial: Vec<u8> = dup_vec(clean)
+    assert row0_len > 1u64
+    std.bytes.store_u64_le(mut bad_partial.items, row1 + 8u64, row0_len - 1u64)
+    reseal_sst(mut bad_partial)
+
+    // (iii) row 0 undersized by one byte (minimum block frame is trailer + header).
+    let bad_short: Vec<u8> = dup_vec(clean)
+    let min_frame: u64 = BLOCK_TRAILER_LEN + BLK_HDR_LEN
+    std.bytes.store_u32_le(mut bad_short.items, rb + 16u64, (min_frame - 1u64).to_u32())
+    reseal_sst(mut bad_short)
+
+    provide { std.sys.MemFs } {
+        let path: str = "/bounds_rows.sst"
+        assert_valid_all_and_stream(path, clean)?
+        assert_corrupt_all_and_stream(path, bad_alias)?
+        assert_corrupt_all_and_stream(path, bad_overlap)?
+        assert_corrupt_all_and_stream(path, bad_partial)?
+        assert_corrupt_all_and_stream(path, bad_short)?
+    }
+
+    let c: BlockCache = block_cache_new(64)
+    block_cache_put(mut c, 1, 0, 64, b"full")
+    assert cache_slot_eq(mut c, 1, 0, 64, b"full")
+    assert block_cache_find_slot(mut c, 1, 0, 0) is .None
+    block_cache_put(mut c, 1, 0, 32, b"half")
+    assert cache_slot_eq(mut c, 1, 0, 64, b"full")
+    assert cache_slot_eq(mut c, 1, 0, 32, b"half")
+}
+
+priv fn cache_slot_eq(mut c: BlockCache, table_id: u64, off: u64, len: u32, want: [u8]) -> bool {
+    let .Some((si, i)) = block_cache_find_slot(mut c, table_id, off, len) else { return false }
+    std.bytes.eq(c.stripes[si].slots[i].data.view_of(), want)
+}
+
+priv fn verify_and_decode_block(
+    mut scratch: std.bytes.Bytes, frame_len: u64, csum: ChecksumKind,
+) -> u64 fails { Error } {
+    let dscratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    let decoded: Vec<u8> = Vec.new<u8>()
+    verify_and_decode_block_bufs(mut scratch, frame_len, csum, .Zstd, mut dscratch, mut decoded)?
+}
+
+test "CompressionKind.None rejects valid-checksum COMP_TAG_ZSTD block on Pread, Mapped, and Mem" {
+    provide { std.sys.MemFs } {
+        let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096, compression: .Zstd })?
+        let va: Vec<u8> = Vec.filled<u8>(1024, 0x61)
+        let vb: Vec<u8> = Vec.filled<u8>(1024, 0x62)
+        sb.add(b"alpha_key_01", 1, .Put, va.view_of())?
+        sb.add(b"beta_key_002", 2, .Put, vb.view_of())?
+        let raw: Vec<u8> = SstBuilder.finish_vec(move sb)
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        // Confirm block 0 is a real, decodable COMP_TAG_ZSTD frame before clearing the footer flag.
+        let r_ok: SstReader = SstReader.open_mem(dup_vec(raw), .Full)?
+        let m_ok: TableMeta = r_ok.meta()
+        let ok_hit = try r_ok.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        SstReader.close(move r_ok)?
+        assert m_ok.block_count == 1
+        assert ok_hit is .Ok(LookupHit.Put { seq: 1 })
+        let row0: BlockIndexRow = decode_row_at(
+            raw.view_of(), m_ok.index_off + FANOUT_BYTES, m_ok.filter_off,
+        )?
+        let tag_at: u64 = row0.block_off + row0.block_len.to_u64() - BLOCK_TRAILER_LEN
+        assert raw[tag_at] == COMP_TAG_ZSTD
+
+        let f_at: u64 = raw.len() - SST_FOOTER_LEN
+        let flags: u32 = std.bytes.load_u32_le(raw.view_of(), f_at + SST_FOOTER_FLAGS_AT)
+        assert (flags & FLAG_COMP_ZSTD) != 0
+        std.bytes.store_u32_le(mut raw.items, f_at + SST_FOOTER_FLAGS_AT, flags ^ FLAG_COMP_ZSTD)
+        reseal_sst(mut raw)
+
+        let path: str = "/plain_zstd.sst"
+        std.sys.Fs.write(path, dup_vec(raw))?
+
+        let r_mem: SstReader = SstReader.open_mem(dup_vec(raw), .Full)?
+        let mem_none: bool = r_mem.meta().compression is .None
+        let mem_get = try r_mem.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        let it_mem: TableIter = TableIter.new_raw()
+        let mem_iter = try sst_reader_seek_first(r_mem, mut it_mem)
+        SstReader.close(move r_mem)?
+        assert mem_none
+        assert mem_get is .Err(.Corrupt)
+        assert mem_iter is .Err(.Corrupt)
+
+        let r_map: SstReader = SstReader.open_mapped(path, .Full)?
+        let map_get = try r_map.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        SstReader.close(move r_map)?
+        assert map_get is .Err(.Corrupt)
+
+        let r_pre: SstReader = SstReader.open_pread(path, .Full)?
+        let pre_none: bool = r_pre.meta().compression is .None
+        // Covers sst_load_block_verified_bufs, sst_load_block_parts, and sst_probe_block_into.
+        let pre_get = try r_pre.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        let it_pre: TableIter = TableIter.new_raw()
+        let pre_iter = try sst_reader_seek_first(r_pre, mut it_pre)
+        let cache: BlockCache = block_cache_new(16)
+        let pre_cached = try sst_reader_get_cached_into(
+            r_pre, mut cache, 1, b"alpha_key_01", 10, mut scratch, mut out,
+        )
+        let pre_bypass = try sst_probe_block_into(
+            r_pre.backing, r_pre.meta, mut cache, .Bypass, 1,
+            row0.block_off, row0.block_len, b"alpha_key_01", 10, mut scratch, mut out,
+        )
+        SstReader.close(move r_pre)?
+        assert pre_none
+        assert pre_get is .Err(.Corrupt)
+        assert pre_iter is .Err(.Corrupt)
+        assert pre_cached is .Err(.Corrupt)
+        assert pre_bypass is .Err(.Corrupt)
+        assert block_cache_find_slot(mut cache, 1, row0.block_off, row0.block_len) is .None
+    }
+}

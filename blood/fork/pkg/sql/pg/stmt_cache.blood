@@ -1,0 +1,80 @@
+/// Per-connection LRU prepared-statement cache policy delegating to `pg.Conn`'s built-in cache.
+///
+/// `pkg/pg.Conn` already maintains a bounded per-connection LRU prepared-statement cache keyed by
+/// `stmt_id: u64` paired with exact SQL text and parameter OIDs:
+/// - Cache hits require identical translated SQL and parameter OIDs; collisions execute unnamed
+///   without modifying or evicting the cached entry, so the wrong statement never runs.
+/// - When full, eviction emits a wire-level `Close('S', name)` frame for the LRU entry before
+///   reusing the slot.
+/// - `0A000` and `26000` errors, `DISCARD ALL` / `DISCARD PLANS`, `DEALLOCATE`, and
+///   `Conn.clear_stmt_cache` invalidate entries cleanly.
+/// - Setting `PoolConfig.stmt_cache = .Off` (or passing a `pg.Config` with `prepare = .None`
+///   or `max_cached_stmts = 0`) disables named
+///   prepared statements pool-wide (every call runs unnamed), which is required behind
+///   transaction-pooling proxies such as PgBouncer unless the proxy multiplexes prepared
+///   statements.
+///
+/// Both `TxScope.Auto` and `TxScope.In(tx_id)` (including `sql.InTx`, `Tx.*`, and
+/// `Batch.run_in`) honor `stmt_id` through the same cache while respecting the pool's resolved
+/// `StmtCache` policy (`StmtCache.Off` / `stmt_id == 0` always run unnamed).
+namespace sql.pg
+
+/// Default maximum number of cached prepared statements retained per PostgreSQL connection
+/// (matching `sql.sqlite.DEFAULT_STMT_CACHE_CAP`). Pass `sql.StmtCache.Off` for PgBouncer
+/// transaction pooling.
+pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
+
+/// Resolve `pg.PrepareMode` for `stmt_id`, honoring the pool's resolved `pg.Config.prepare`.
+/// `stmt_id == 0` or a pool-wide `None` override always forces unnamed extended queries.
+priv fn effective_prepare(stmt_id: u64, pool_mode: pg.PrepareMode) -> pg.PrepareMode {
+    if stmt_id == 0u64 || pool_mode is .None {
+        return .None
+    }
+    .Auto
+}
+
+/// Return `true` when `cfg` itself disables prepared-statement caching (`prepare: .None` or
+/// `max_cached_stmts: 0`), shared by `PoolConfig.from_pg` and `apply_stmt_cache_config` so both
+/// fail closed identically behind transaction-pooling proxies.
+priv fn pg_stmt_cache_disabled(cfg: pg.Config) -> bool {
+    cfg.prepare is .None || cfg.max_cached_stmts == 0u64
+}
+
+/// Return a clone of `cfg` with `max_cached_stmts` and `prepare` configured from `pool_cache`.
+/// Fails closed to unnamed statements when `cfg` itself disabled caching (`prepare: .None` or
+/// `max_cached_stmts: 0`) so constructing `PoolConfig { pg: cfg }` directly never silently
+/// re-enables named statements behind PgBouncer. Fails `sql.Error.Usage` on `Lru { cap: 0 }`.
+priv fn apply_stmt_cache_config(cfg: pg.Config, pool_cache: sql.StmtCache) -> pg.Config fails { sql.Error } {
+    let cap: u64 = pool_cache.cap()?
+    let out: pg.Config = cfg.clone()
+    if cap == 0u64 || pg_stmt_cache_disabled(cfg) {
+        out.max_cached_stmts = 0u64
+        out.prepare = .None
+    } else {
+        out.max_cached_stmts = cap
+        out.prepare = .Auto
+    }
+    out
+}
+
+/// Validate and convert `params` to `pg.Param` values and translate SQL placeholders before
+/// acquiring a connection.
+priv fn prepare_stmt_inputs(query: str, params: [sql.Val]) -> (str, Vec<pg.Param>) fails { sql.Error } {
+    let pg_params: Vec<pg.Param> = vals_to_pg_params(params)?
+    let pg_sql: str = prepare_sql_for_pg(query, pg_params.len())?
+    (move pg_sql, move pg_params)
+}
+
+/// Translate and enqueue one `sql.BatchOp` into `pipeline`, respecting `pool_mode`.
+priv fn push_batch_op(
+    mut pipeline: pg.Pipeline,
+    op: sql.BatchOp,
+    pool_mode: pg.PrepareMode,
+) fails { sql.Error } {
+    let (pg_sql, pg_params): (str, Vec<pg.Param>) = prepare_stmt_inputs(op.sql, op.params.view_of())?
+    let pg_prep: pg.PrepareMode = effective_prepare(op.stmt_id, pool_mode)
+    match op.kind {
+        .Exec => pipeline.add_exec_stmt(pg_sql, move pg_params, op.stmt_id, pg_prep),
+        .Query | .Returning => pipeline.add_query_stmt(pg_sql, move pg_params, op.stmt_id, pg_prep),
+    }
+}

@@ -1,0 +1,238 @@
+/// Band-limited oscillators: PolyBLEP Saw / Pulse / Tri / Sine, 8-voice stereo unison supersaw
+/// vectorized across two `simd<f32, 4>` banks, and phase-locked warm harmonic sub-bass generator
+/// (`WarmSubOsc`) for chest weight + laptop translation.
+namespace audio
+
+@derive(Eq, Show, Copy)
+pub enum OscShape {
+    Sine
+    Saw
+    Pulse
+    Tri
+}
+
+/// Quadratic PolyBLEP residual suppressing discontinuity aliasing on Saw & Pulse edges.
+pub fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 1.0e-7 { return 0.0 }
+    if t < dt {
+        let u = t / dt
+        u + u - u * u - 1.0
+    } else if t > 1.0 - dt {
+        let u = (t - 1.0) / dt
+        u * u + u + u + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// 4-wide SIMD PolyBLEP residual across 4 parallel unison oscillator phases.
+pub fn poly_blep_x4(t: simd<f32, 4>, dt: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let two = std.simd.f32x4.splat(2.0)
+    let eps = std.simd.f32x4.splat(1.0e-7)
+    let safe_dt = std.simd.f32x4.max(dt, eps)
+
+    let u_lo = t / safe_dt
+    let res_lo = std.simd.f32x4.fma(u_lo, two - u_lo, std.simd.f32x4.splat(-1.0))
+
+    let u_hi = (t - one) / safe_dt
+    let res_hi = std.simd.f32x4.fma(u_hi, two + u_hi, one)
+
+    let m_lo = t < safe_dt
+    let m_hi = t > (one - safe_dt)
+    let res = std.simd.f32x4.select(m_lo, res_lo, std.simd.f32x4.select(m_hi, res_hi, zero))
+    std.simd.f32x4.select(dt > eps, res, zero)
+}
+
+/// Single band-limited oscillator state.
+@derive(Copy)
+pub struct PolyBlepOsc {
+    phase: f32 = 0.0
+    tri_state: f32 = 0.0
+}
+
+pub fn PolyBlepOsc.new(init_phase: f32) -> PolyBlepOsc {
+    PolyBlepOsc { phase: wrap01(init_phase), tri_state: 0.0 }
+}
+
+pub fn PolyBlepOsc.step(mut osc: PolyBlepOsc, shape: OscShape, freq_hz: f32, pw: f32) -> f32 {
+    let dt = clamp_f32(freq_hz / SR_F32, 0.00001, 0.45)
+    let t = osc.phase
+    osc.phase = wrap01(t + dt)
+    match shape {
+        OscShape.Sine => fast_sin01(t)
+        OscShape.Saw => {
+            let naive = 2.0 * t - 1.0
+            naive - poly_blep(t, dt)
+        }
+        OscShape.Pulse => {
+            let width = clamp_f32(pw, 0.05, 0.95)
+            let naive = if t < width { 1.0 } else { -1.0 }
+            let t2 = if t < width { t - width + 1.0 } else { t - width }
+            naive + poly_blep(t, dt) - poly_blep(t2, dt)
+        }
+        OscShape.Tri => {
+            let naive_sq = if t < 0.5 { 1.0 } else { -1.0 }
+            let t2 = if t < 0.5 { t + 0.5 } else { t - 0.5 }
+            let sq = naive_sq + poly_blep(t, dt) - poly_blep(t2, dt)
+            // Leaky integrator scaled by 4*dt for constant amplitude across pitch.
+            let leak = 1.0 - clamp_f32(dt * 0.5, 0.0002, 0.05)
+            osc.tri_state = denorm_guard(leak * osc.tri_state + 4.0 * dt * sq)
+            clamp_f32(osc.tri_state, -1.2, 1.2)
+        }
+    }
+}
+
+/// 8-voice stereo unison supersaw vectorized across two `simd<f32, 4>` registers (`^1.7` detune).
+@derive(Copy)
+pub struct UnisonSupersaw {
+    ph_a: simd<f32, 4>
+    ph_b: simd<f32, 4>
+}
+
+pub fn UnisonSupersaw.new(seed: u64) -> UnisonSupersaw {
+    let s = seed
+    let p0 = rng_u01(mut s)
+    let p1 = rng_u01(mut s)
+    let p2 = rng_u01(mut s)
+    let p3 = rng_u01(mut s)
+    let p4 = rng_u01(mut s)
+    let p5 = rng_u01(mut s)
+    let p6 = rng_u01(mut s)
+    let p7 = rng_u01(mut s)
+    UnisonSupersaw {
+        ph_a: std.simd.f32x4.from_array([p0, p1, p2, p3])
+        ph_b: std.simd.f32x4.from_array([p4, p5, p6, p7])
+    }
+}
+
+/// Steps 8 band-limited detuned saws in parallel and folds them into stereo `(L, R)`.
+pub fn UnisonSupersaw.step(mut u: UnisonSupersaw, freq_hz: f32, detune_cents: f32, width: f32) -> (f32, f32) {
+    let base_dt = clamp_f32(freq_hz / SR_F32, 0.00002, 0.42)
+    // Symmetric ^1.7 detune spread in semitones -> linear ratio approximation.
+    let spread = clamp_f32(detune_cents, 0.0, 60.0) * (1.0 / 1200.0) * 0.6931472
+    let off_a = std.simd.f32x4.from_array([-1.0, -0.58, -0.26, -0.07])
+    let off_b = std.simd.f32x4.from_array([0.07, 0.26, 0.58, 1.0])
+    let one = std.simd.f32x4.splat(1.0)
+    let sp_v = std.simd.f32x4.splat(spread)
+    let dt_v = std.simd.f32x4.splat(base_dt)
+
+    let dt_a = dt_v * std.simd.f32x4.fma(off_a, sp_v, one)
+    let dt_b = dt_v * std.simd.f32x4.fma(off_b, sp_v, one)
+
+    let ta = u.ph_a
+    let tb = u.ph_b
+    u.ph_a = wrap01_x4(ta + dt_a)
+    u.ph_b = wrap01_x4(tb + dt_b)
+
+    let two = std.simd.f32x4.splat(2.0)
+    let neg1 = std.simd.f32x4.splat(-1.0)
+    let saw_a = std.simd.f32x4.fma(ta, two, neg1) - poly_blep_x4(ta, dt_a)
+    let saw_b = std.simd.f32x4.fma(tb, two, neg1) - poly_blep_x4(tb, dt_b)
+
+    let w = clamp_f32(width, 0.0, 1.0)
+    let wl_a = std.simd.f32x4.from_array([0.5 + 0.42 * w, 0.5 - 0.30 * w, 0.5 + 0.20 * w, 0.5 + 0.02 * w])
+    let wr_a = std.simd.f32x4.from_array([0.5 - 0.42 * w, 0.5 + 0.30 * w, 0.5 - 0.20 * w, 0.5 - 0.02 * w])
+    let wl_b = std.simd.f32x4.from_array([0.5 - 0.02 * w, 0.5 - 0.20 * w, 0.5 + 0.30 * w, 0.5 - 0.42 * w])
+    let wr_b = std.simd.f32x4.from_array([0.5 + 0.02 * w, 0.5 + 0.20 * w, 0.5 - 0.30 * w, 0.5 + 0.42 * w])
+
+    let sum_l = std.simd.f32x4.reduce_add(saw_a * wl_a + saw_b * wl_b) * 0.36
+    let sum_r = std.simd.f32x4.reduce_add(saw_a * wr_a + saw_b * wr_b) * 0.36
+    (sum_l, sum_r)
+}
+
+/// Exact `f32` release coefficient matching `WarmSubOsc.set_tight(0.75)` (`78 ms` at `48 kHz`).
+const WARM_SUB_DEFAULT_REL_C: f32 = 0.000267028809
+
+/// Phase-locked warm sub-bass oscillator: fundamental sine + 2nd & 3rd upper harmonics + subtle
+/// PolyBLEP saw edge + fast pitch-punch envelope so D1 (36.7 Hz) translates on laptop speakers.
+@derive(Copy)
+pub struct WarmSubOsc {
+    priv phase: f32 = 0.0
+    priv cur_hz: f32 = 55.0
+    priv target_hz: f32 = 55.0
+    priv glide_c: f32 = 0.005
+    priv punch_env: f32 = 0.0
+    priv amp_env: f32 = 0.0
+    priv gate: bool = false
+    priv vel: f32 = 0.8
+    priv rem_frames: u64 = 0
+    /// Release coefficient for the current `tight` macro, recomputed only when `tight` moves
+    /// (`38..678 ms`) instead of every sample.
+    priv rel_c: f32 = WARM_SUB_DEFAULT_REL_C
+}
+
+pub fn WarmSubOsc.new() -> WarmSubOsc {
+    let sub = WarmSubOsc {}
+    sub.set_tight(0.75)
+    sub
+}
+
+/// Precomputes the release coefficient for the `tight` macro (a control-quantum constant).
+pub fn WarmSubOsc.set_tight(mut sub: WarmSubOsc, tight: f32) {
+    let tg = clamp_f32(tight, 0.0, 1.0)
+    let rel_ms = 38.0 + (1.0 - tg) * (1.0 - tg) * 640.0
+    sub.rel_c = 1.0 - fast_exp(-1.0 / (rel_ms * 0.001 * SR_F32))
+}
+
+pub fn WarmSubOsc.trigger(mut sub: WarmSubOsc, target_hz_in: f32, vel: f32, dur_frames: u64, glide_ms: f32, punch: f32) {
+    if dur_frames == 0 { return }
+    // A sub lives in 16..400 Hz; a 0 Hz or runaway note would freeze or alias the phase accumulator.
+    let target_hz = clamp_f32(target_hz_in, 16.0, 400.0)
+    if !sub.gate || glide_ms <= 0.5 {
+        sub.cur_hz = target_hz
+        // Reset phase only when quiet to avoid clicks on legato slides.
+        if sub.amp_env < 0.02 { sub.phase = 0.0 }
+    }
+    sub.target_hz = target_hz
+    let glide_samps = clamp_f32(glide_ms * 0.001 * SR_F32, 1.0, 24000.0)
+    sub.glide_c = 1.0 - fast_exp(-1.0 / glide_samps)
+    sub.punch_env = clamp_f32(punch, 0.0, 1.0)
+    sub.vel = clamp_f32(vel, 0.0, 1.0)
+    sub.gate = true
+    sub.rem_frames = dur_frames
+}
+
+pub fn WarmSubOsc.step(mut sub: WarmSubOsc, warm: f32) -> f32 {
+    if !sub.gate && sub.amp_env < 1.0e-5 {
+        sub.amp_env = 0.0
+        return 0.0
+    }
+    // Smooth 3.5 ms attack, gentle analog sustain droop, and the musical release from `set_tight`.
+    let att_c: f32 = 0.012
+    if sub.gate {
+        let target = if sub.punch_env > 0.08 { 1.0 } else { 0.78 }
+        let c = if target > sub.amp_env { att_c } else { 0.00008 }
+        sub.amp_env = sub.amp_env + c * (target - sub.amp_env)
+    } else {
+        sub.amp_env = denorm_guard(sub.amp_env * (1.0 - sub.rel_c))
+    }
+    if sub.rem_frames > 0 {
+        sub.rem_frames -= 1
+        if sub.rem_frames == 0 { sub.gate = false }
+    }
+
+    sub.cur_hz = sub.cur_hz + sub.glide_c * (sub.target_hz - sub.cur_hz)
+    // Fast ~14 ms exponential pitch knock (+14 semitones max) on note attack.
+    sub.punch_env = denorm_guard(sub.punch_env * 0.9982)
+    let inst_hz = sub.cur_hz * (1.0 + sub.punch_env * 0.95)
+    let dt = clamp_f32(inst_hz / SR_F32, 0.0002, 0.20)
+    let t = sub.phase
+    sub.phase = wrap01(t + dt)
+
+    // Fundamental, 2nd and 3rd harmonics in one SIMD sine. The 2nd sits at `+0.25` (a cosine), the
+    // same offset as `ReeseBass` and `BraamHorn`, so stacked subs reinforce at 2f instead of rubbing.
+    let w = clamp_f32(warm, 0.0, 1.0)
+    let ph = std.simd.f32x4.from_array([t, wrap01(t * 2.0 + 0.25), wrap01(t * 3.0), 0.0])
+    let amps = std.simd.f32x4.from_array([0.62, 0.20 + 0.22 * w, 0.10 + 0.15 * w, 0.0])
+    let partials = std.simd.f32x4.reduce_add(fast_sin01_x4(ph) * amps)
+    let saw = (2.0 * t - 1.0) - poly_blep(t, dt)
+    let raw = partials + saw * (0.08 + 0.15 * w)
+    raw * sub.amp_env * sub.vel
+}
+
+/// Pitch the phase accumulator is advancing at right now (glide and punch knock included).
+pub fn WarmSubOsc.current_hz(sub: WarmSubOsc) -> f32 {
+    sub.cur_hz * (1.0 + sub.punch_env * 0.95)
+}

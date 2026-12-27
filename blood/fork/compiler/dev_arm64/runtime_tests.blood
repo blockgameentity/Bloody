@@ -1,0 +1,656 @@
+/// Exercise the same Program-mode runtime bytes as provisioning, including
+/// its constructor, without requiring a compiler store inside this test.
+namespace blood.dev_arm64;
+
+/// The one Darwin triple the arm64 development image targets.
+priv const DEV_TARGET: str = "aarch64-apple-darwin"
+
+pub fn test_module_key(src: blood.dev.RuntimeSource, clang: str, identity: str, index: u64) -> str fails { blood.dev.BackendFault } {
+    let key = std.bytes.of_str(identity)
+    let plan = runtime_plan(move src.clone(), clang, key, key)?
+    module_key(plan, plan.modules[index])
+}
+
+priv fn fixture_runtime_source() -> blood.dev.RuntimeSource {
+    blood.dev.RuntimeSource {
+        rt: compiler.RtInput { target: DEV_TARGET, arena_capacity_bytes: 1048576, unchecked_bounds: false },
+        helpers: [], dependencies: [], bridges: []
+    }
+}
+
+priv fn check_provider_links(path: str, lib: str) -> str needs { std.sys.Process } fails { blood.dev.BackendFault } {
+    verify_signature(path)?
+    let info = run_tool("/usr/bin/otool", ["-l", path.clone()])?
+    for value in [SYSTEM_PATH, RUNTIME_PATH, "LC_RPATH", lib.clone()] {
+        if !info.contains(value) { fail invalid("missing load command $value") }
+    }
+    let names = run_tool("/usr/bin/nm", ["-nm", path.clone()])?
+    for line in names.split("\n") {
+        if line.contains("(__TEXT,__text)") && line.ends_with(" _sum") { return line.clone() }
+    }
+    fail invalid("missing body symbol")
+}
+
+test "provider identity includes runtime configuration, helper closure and compiler" {
+    let key_a = std.bytes.of_str("a")
+    let key_b = std.bytes.of_str("b")
+    let baseline = runtime_plan(
+        fixture_runtime_source(), "cc", key_a, key_a,
+    ) ?? return assert false
+    let other = runtime_plan(
+        fixture_runtime_source(), "cc", key_b, key_a,
+    ) ?? return assert false
+    assert baseline.hash != other.hash
+    let src = fixture_runtime_source()
+    src.dependencies = [1]
+    let changed = runtime_plan(move src, "cc", key_a, key_a) ?? return assert false
+    assert baseline.hash != changed.hash
+    let rt = fixture_runtime_source()
+    rt.rt.arena_capacity_bytes *= 2
+    let config = runtime_plan(move rt, "cc", key_a, key_a) ?? return assert false
+    assert baseline.hash != config.hash
+}
+
+/// Force both crossings. LLVM's main enters the exported veneer and its
+/// internal target returns through a second veneer and immutable entry 1.
+/// Check register and stack arguments and displace the body by patching.
+fn verify_linked_program(dir: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.os.FdAtSys, std.os.Libc, std.sys.Stdio } fails { blood.dev.BackendFault } {
+    let src = fixture_runtime_source()
+    let args: Vec<str> = []
+    let vals: Vec<str> = []
+    for i in 0..16 { args.push("i64"); vals.push("i64 $i") }
+    let types = std.text.join(args, ", ")
+    let values = std.text.join(vals, ", ")
+    let ir = "declare hidden fastcc i64 @sum($types)\ndeclare fastcc i64 @blood_dev_forward()\n"
+    ir.push("define hidden fastcc i64 @forward() {\n  %x = call fastcc i64 @sum($values)\n  ret i64 %x\n}\n")
+    ir.push("define i32 @main(i32 %ac, ptr %av, ptr %envp) {\n  %y = call fastcc i64 @blood_dev_forward()\n  %n = trunc i64 %y to i32\n  %r = add i32 %n, %ac\n  ret i32 %r\n}\n")
+    src.helpers.push(ir)
+    src.edges = [blood.dev.UnitEdge { symbol: "_sum", target: .Body(1) }, blood.dev.UnitEdge { symbol: "_forward", target: .Import("blood_dev_forward") }]
+    let test_key = std.bytes.of_str("test")
+    let plan = runtime_plan(move src, "/usr/bin/clang", test_key, test_key)?
+    let lib = provision_runtime("$dir/cache", plan, 3)?
+    let cold: Vec<compiler.ObjImage> = [sum_object("spare", 0)?, sum_object("sum", 0)?]
+    let image = emit_image(cold, Provisioned { dir: lib.clone(), exports: plan.exports.clone() }, "$dir/linked")?
+    // Neither native object called forward when the image was written.
+    let _ = import_stub(image.imports, .Runtime, "blood_dev_forward")?
+    let before_name = check_provider_links(image.path, lib)?
+    for i in 0..2 {
+        if i != 0 {
+            let stats = patch_objects(mut image, [sum_object("sum", 3060)?])?
+            if stats.functions_compiled != 1 || stats.bytes_compiled <= 16384 || !stats.overflowed_slot { fail invalid("expected a relocated body") }
+            if before_name == check_provider_links(image.path, lib)? { fail invalid("unchanged body symbol") }
+        }
+        let cmd = std.sys.command(image.path)
+        cmd.args = ["one", "two"]
+        let out = std.sys.Process.run_status(cmd) ?? fail io_fault("run linked entry")
+        let want: u8 = if i == 0 { 123 } else { 246 }
+        if out.status != .Code(want) || out.stdout != "" || out.stderr != "" { fail invalid("linked ${out.status}: ${out.stderr}") }
+        verify_signature(image.path)?
+    }
+    let obj = "$dir/cache/objects/${module_key(plan, plan.modules[0])}.o"
+    let before = (std.sys.Fs.stat(obj) ?? fail io_fault("stat $obj")).inode
+    let next = plan.clone()
+    next.hash = "second"
+    let _ = provision_runtime("$dir/cache", next, 1)?
+    let after = (std.sys.Fs.stat(obj) ?? fail io_fault("stat $obj")).inode
+    if before != after { fail invalid("recompiled unchanged provider module") }
+    say("linked: argv, two-way fastcc, sixteen arguments and relocated body; module cache hit")
+}
+
+test "Program entry preserves register and stack words across provider boundaries" { assert linked_suite() }
+
+/// Shared BIR and the ordinary lowerer; even these fixture objects go through
+/// exactly the assembler and relocations used by the executable emitter.
+priv fn sum_object(name: str, extra: u64) -> compiler.ObjImage fails { blood.dev.BackendFault } {
+    let m = compiler.empty_module()
+    m.types = [.Unit, .Scalar(.U64)]
+    let params: Vec<compiler.BirParam> = []
+    let slots: Vec<compiler.BirSlot> = []
+    let insts: Vec<compiler.BirInst> = []
+    for i in 0..16 {
+        let id = i.to_u32()
+        slots.push(compiler.BirSlot { id, name: "p$i", ty: 1, kind: .ParamValue })
+        params.push(compiler.BirParam { name: "p$i", slot: id, ty: 1, convention: .Read })
+        insts.push(sum_inst(.LoadPlace { dst: id, place: compiler.BirPlace { root: id, projections: [] } }))
+        if i != 0 { insts.push(sum_inst(.Binary { dst: 0, operand_ty: 1, op: .IntAddWrap, lhs: 0, rhs: id })) }
+    }
+    for i in 0..extra { insts.push(sum_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: i } })) }
+    let block = compiler.BirBlock { id: 0, label: "", insts, term: .Return { value: 0, origin: .None }, loop_origin: .None }
+    let function = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, params, slots, return_type: 1,
+        reg_types: Vec.filled(16, 1u32), blocks: [block], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], export_name: .None
+    }
+    m.functions.push(compiler.BirFunctionEntry { def: 0, function })
+    let syms: Vec<compiler.AsmSymbol> = [compiler.AsmSymbol { def: 0, symbol: name.clone() }]
+    try { compiler.lower_dev_arm64(m, 0, syms, move compiler.NativeProgram { owner: name.clone() })? } catch { _ => fail invalid("sum lower") }
+}
+
+priv fn sum_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0, body_len: 0 }
+}
+
+@target(os: "linux", os: "macos")
+priv extern service DevArm64TestLinkSys {
+    fn symlink(target: str, link: str) -> i32 fails { std.os.Errno } = "symlink";
+}
+
+fn arm64_fixture_provider(dir: str) -> Provisioned {
+    Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] }
+}
+
+fn arm64_ret_obj(imm: u8) -> compiler.ObjImage {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u32_le(0xd280_0000u32 | (imm.to_u32() << 5u32))
+    b.push_u32_le(0xd65f_03c0u32)
+    compiler.ObjImage {
+        target: .Aarch64,
+        text: b.into_vec(),
+        rodata: [],
+        symbols: [compiler.ObjSymDef { name: "_f", kind: .Global, section: .Text, at: 0 }],
+        relocs: [],
+    }
+}
+
+fn arm64_suffix_count(dir: str, suffix: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let n: u64 = 0
+    for e in entries {
+        if e.name.ends_with(suffix) { n += 1 }
+    }
+    n
+}
+
+fn arm64_tmp_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    arm64_suffix_count(dir, ".tmp")?
+}
+
+fn arm64_wait_count(counter: std.sync.Atomic<u32>, want: u32, extra_ms: u64) {
+    let g = std.sync.WaitFlag.new()
+    for _ in 0..2000u64 {
+        if counter.load(std.sync.Ordering.Acquire) >= want { break }
+        let _ = g.wait_timeout(1_000_000u64)
+    }
+    if extra_ms > 0 { let _ = g.wait_timeout(extra_ms * 1_000_000u64) }
+    std.sync.WaitFlag.close(move g)
+}
+
+fn arm64_run_patch_pkt(pkt: str, imm: u8, started: std.sync.Atomic<u32>, status: std.sync.Atomic<u32>) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    let loaded = try { read_packet<Image>(pkt)? } catch {
+        _ => {
+            let _ = started.fetch_add(1u32, std.sync.Ordering.AcqRel)
+            status.store(4u32, std.sync.Ordering.Release)
+            return 0u64
+        }
+    }
+    let _ = started.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    match (try patch_objects(mut loaded, [arm64_ret_obj(imm)])) {
+        .Ok(_) => { status.store(1u32, std.sync.Ordering.Release); loaded.inode }
+        .Err(.Io(_)) => { status.store(2u32, std.sync.Ordering.Release); 0u64 }
+        .Err(.InvalidIr(_) | .Unsupported(_) | .LayoutOverflow(_)) => { status.store(3u32, std.sync.Ordering.Release); 0u64 }
+    }
+}
+
+fn arm64_run_cold(dir: str, path: str, imm: u8, started: std.sync.Atomic<u32>, status: std.sync.Atomic<u32>) -> u64 needs { std.os.Libc } {
+    let _ = started.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    match (try publish_objects([arm64_ret_obj(imm)], arm64_fixture_provider(dir), path)) {
+        .Ok(built) => { status.store(1u32, std.sync.Ordering.Release); built.inode }
+        .Err(.Io(_)) => { status.store(2u32, std.sync.Ordering.Release); 0u64 }
+        .Err(.InvalidIr(_) | .Unsupported(_) | .LayoutOverflow(_)) => { status.store(3u32, std.sync.Ordering.Release); 0u64 }
+    }
+}
+
+test "refuses stale images before rename, unlinks temp clones, and rejects symlink locks" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-stale")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/img"
+        let path_lock = image_lock_path(path)?
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(path_lock) ?? () } }
+        let img = publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), path)?
+        assert std.sys.Fs.stat(path)?.inode == img.inode
+        assert !(std.sys.Fs.exists("$path.patch.lock")?)
+
+        // Matching identity renames temp into place.
+        let temp1 = "$dir/stage1.tmp"
+        std.sys.Fs.write(temp1, [1u8, 2u8])?
+        publish_checked(temp1, img)?
+        assert !(std.sys.Fs.exists(temp1)?)
+        assert std.sys.Fs.read(path)? == [1u8, 2u8]
+
+        // Stale identity refuses rename, unlinks temp, and leaves path untouched.
+        let temp2 = "$dir/stage2.tmp"
+        std.sys.Fs.write(temp2, [9u8, 9u8, 9u8])?
+        assert (try publish_checked(temp2, img)) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists(temp2)?)
+        assert std.sys.Fs.read(path)? == [1u8, 2u8]
+
+        // patch_objects rejects a stale snapshot after a newer cold emit.
+        let img0 = publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), path)?
+        let stale = img0.clone()
+        let img1 = publish_objects([arm64_ret_obj(1u8)], arm64_fixture_provider(dir), path)?
+        assert img1.inode != img0.inode
+        let before = std.sys.Fs.read(path)?
+        assert (try patch_objects(mut stale, [arm64_ret_obj(2u8)])) is .Err(.Io(_))
+        assert stale.inode == img0.inode
+        assert std.sys.Fs.stat(path)?.inode == img1.inode
+        assert std.sys.Fs.read(path)? == before
+        assert arm64_tmp_count(dir)? == 0
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+
+        // The writer lock file refuses symlinks (.ReadWriteCreateNoFollow).
+        // Exercise `acquire_image_lock_at` in `dir` on all POSIX hosts so macOS
+        // never plants a symlink at the shared per-UID `image.patch.lock`.
+        let decoy = "$dir/decoy"
+        std.sys.Fs.write(decoy, [42u8])?
+        let tmp_sym_lock = "$dir/sym.lock"
+        let _ = DevArm64TestLinkSys.symlink(decoy, tmp_sym_lock)?
+        let sym_rejected = try {
+            let fd = acquire_image_lock_at(tmp_sym_lock)?
+            blood.host.Lock.release(move fd)
+            false
+        } catch {
+            e => e is .Io(_)
+        }
+        assert sym_rejected
+        assert std.sys.Fs.read(decoy)? == [42u8]
+
+        let sym_path = "$dir/sym-img"
+        let sym_lock = image_lock_path(sym_path)?
+        assert sym_lock != "$sym_path.patch.lock"
+        assert sym_lock.starts_with("/tmp/blood-dev-arm64-${blood.dev.worker_uid()}/")
+        if std.os.target_os() != 1u8 {
+            defer { std.sys.Fs.remove(sym_lock) ?? () }
+            let _ = DevArm64TestLinkSys.symlink(decoy, sym_lock)?
+            assert (try publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), sym_path)) is .Err(.Io(_))
+            assert !(std.sys.Fs.exists(sym_path)?)
+            assert !(std.sys.Fs.exists("$sym_path.patch.lock")?)
+            assert std.sys.Fs.read(decoy)? == [42u8]
+        }
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+    }
+}
+
+test "image_lock_path uses a private 0700 directory and honors per-OS lock scoping" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-lockpath")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let real_dir = "$dir/real"
+        let alias_dir = "$dir/alias"
+        std.sys.Fs.make_dir_all("$real_dir/sub")?
+        let _ = DevArm64TestLinkSys.symlink(real_dir, alias_dir)?
+
+        let uid = blood.dev.worker_uid()
+        let lock_dir = "/tmp/blood-dev-arm64-$uid"
+        let a = image_lock_path("$real_dir/app")?
+        assert a == image_lock_path("$real_dir/./app")?
+        assert a == image_lock_path("$real_dir//app/")?
+        assert a == image_lock_path("$alias_dir/app")?
+        assert a == image_lock_path("$real_dir/sub/../app")?
+        assert a == image_lock_path("$alias_dir/sub/../app")?
+        assert image_lock_path("$real_dir/missing/app")? == image_lock_path("$alias_dir/missing/app")?
+        assert image_lock_path("$real_dir/missing/./app")? == image_lock_path("$alias_dir/missing/app")?
+
+        let rel = image_lock_path("app")?
+        assert rel == image_lock_path("./app")?
+        let cwd_real = std.sys.Fs.resolve(".")?
+        assert rel == image_lock_path(std.path.join(cwd_real, "app"))?
+
+        let tmp_real = std.sys.Fs.resolve("/tmp")?
+        assert image_lock_path("/tmp/blood-arm64-canon-check")? == image_lock_path("$tmp_real/blood-arm64-canon-check")?
+
+        let target = "$real_dir/target"
+        let leaf_link = "$real_dir/leaf-link"
+        std.sys.Fs.write(target, [1u8])?
+        let _ = DevArm64TestLinkSys.symlink(target, leaf_link)?
+        let target_lock = image_lock_path(target)?
+        if std.os.target_os() == 1u8 {
+            assert a == "$lock_dir/image.patch.lock"
+            assert image_lock_path("$real_dir/App")? == a
+            assert target_lock == a
+            assert image_lock_path(leaf_link)? == a
+        } else {
+            assert a.starts_with("$lock_dir/")
+            assert a.ends_with(".patch.lock")
+            assert a != "$lock_dir/image.patch.lock"
+            assert image_lock_path("$real_dir/App")? != a
+            assert image_lock_path(leaf_link)? != target_lock
+            assert target_lock != a
+        }
+        assert !a.starts_with("$dir/")
+        let st = std.os.lstat(lock_dir)?
+        assert std.sys.stat_mode(st).to_u32() == blood.dev.PRIVATE_DIR_MODE
+        assert std.sys.stat_uid(st) == uid
+
+        assert (try image_lock_path("")) is .Err(.Io(_))
+        assert (try image_lock_path("/")) is .Err(.Io(_))
+        assert (try image_lock_path(".")) is .Err(.Io(_))
+        assert (try image_lock_path("$real_dir/bad\0name")) is .Err(.Io(_))
+        assert (try image_lock_path("$real_dir/missing/../app")) is .Err(.Io(_))
+        assert (try image_lock_path("$real_dir/missing/sub/../app")) is .Err(.Io(_))
+        assert (try image_lock_path("$target/../app")) is .Err(.Io(_))
+
+        let acquired = acquire_image_lock("$real_dir/app")?
+        blood.host.Lock.release(move acquired)
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(a) ?? () } }
+        assert std.sys.Fs.exists(a)?
+        assert !(std.sys.Fs.exists("$real_dir/app.patch.lock")?)
+        assert arm64_suffix_count(real_dir, ".patch.lock")? == 0
+    }
+}
+
+test "image_lock_canonical_key, image_lock_file_name, and windows_lock_base_in handle per-OS rules" {
+    assert image_lock_canonical_key("/out/App", true) == "/out/app"
+    assert image_lock_canonical_key("/Out/App", true) == image_lock_canonical_key("/out/app", true)
+    assert image_lock_canonical_key("/out/App", false) == "/out/App"
+    assert image_lock_canonical_key("/out/App", false) != image_lock_canonical_key("/out/app", false)
+    assert image_lock_canonical_key("/out/ÄBC", true) == "/out/äbc"
+    assert image_lock_canonical_key("C:\\Out\\App", true) == "c:\\out\\app"
+
+    assert image_lock_file_name("/out/app", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/App", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/caf\u{00E9}", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/cafe\u{0301}", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/ss", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/\u{00DF}", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/k", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/\u{212A}", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/s", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/\u{017F}", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/a\u{200B}b", 1u8) == "image.patch.lock"
+    assert image_lock_file_name("/out/app", 0u8) != image_lock_file_name("/out/App", 0u8)
+    assert image_lock_file_name("/out/app", 0u8) != "image.patch.lock"
+    assert image_lock_file_name("C:\\Out\\App", 2u8) == image_lock_file_name("c:\\out\\app", 2u8)
+    assert image_lock_file_name("C:\\Out\\App", 2u8) != image_lock_file_name("C:\\Out\\Other", 2u8)
+
+    assert windows_lock_base_in("C:\\Users\\dev\\Temp\\", "D:\\tmp", "E:\\tmpdir")? == "C:\\Users\\dev\\Temp"
+    assert windows_lock_base_in("  ", "D:\\tmp/", "E:\\tmpdir")? == "D:\\tmp"
+    assert windows_lock_base_in("", "", "E:\\tmpdir\\")? == "E:\\tmpdir"
+    assert windows_lock_base_in("C:\\", "", "")? == "C:\\"
+    assert windows_lock_base_in("/tmp", "", "E:\\tmpdir")? == "E:\\tmpdir"
+    assert (try windows_lock_base_in("", "", "")) is .Err(.Io(_))
+    assert (try windows_lock_base_in("   ", "/tmp", "")) is .Err(.Io(_))
+}
+
+test "lstat_regular_sized checks regular file kind and exact length without following symlinks" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
+        let dir = std.os.temp_dir("/tmp", "blood-arm64-lstat")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let regular = "$dir/regular"
+        std.sys.Fs.write(regular, [1u8, 2u8, 3u8])?
+        let st = lstat_regular_sized(regular, 3u64, "test file")?
+        assert st.kind is std.sys.FileKind.File && st.len == 3u64
+        assert (try lstat_regular_sized(regular, 4u64, "test file")) is .Err(.Io(_))
+        let link = "$dir/link"
+        let _ = DevArm64TestLinkSys.symlink(regular, link)?
+        assert (try lstat_regular_sized(link, 3u64, "test file")) is .Err(.Io(_))
+    }
+}
+
+test "windows_private_dir_path scopes by SID and rejects relative or dot-segment bases" {
+    assert blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "S-1-5-21-1")? == "C:\\Temp\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("  C:\\Users\\dev\\Temp\\  ", "blood-dev-arm64", "S-1-5-21-1")? == "C:\\Users\\dev\\Temp\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("C:\\", "blood-dev-arm64", "S-1-5-21-1")? == "C:\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("C:/Users/dev/Temp", "blood-dev-arm64", "S-1-5-21-1")? == "C:/Users/dev/Temp\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("\\\\server\\share\\tmp", "blood-dev-arm64", "S-1-5-21-1")? == "\\\\server\\share\\tmp\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("\\\\?\\C:\\Temp", "blood-dev-arm64", "S-1-5-21-1")? == "\\\\?\\C:\\Temp\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("\\\\?\\C:\\", "blood-dev-arm64", "S-1-5-21-1")? == "\\\\?\\C:\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path("\\\\?\\UNC\\server\\share\\tmp", "blood-dev-arm64", "S-1-5-21-1")? == "\\\\?\\UNC\\server\\share\\tmp\\blood-dev-arm64-S-1-5-21-1"
+
+    let one = blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "S-1-5-21-1")?
+    let two = blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "S-1-5-21-2")?
+    assert one != two
+    assert one == "C:\\Temp\\blood-dev-arm64-S-1-5-21-1"
+
+    assert (try blood.dev.windows_private_dir_path("", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("   ", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("tmp", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:rel", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\tmp", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("/tmp", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\a\\..\\b", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\a\\.\\b", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:/a/../b", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp\0bad", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp\\.", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp\\..", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?\\C:\\Temp\\..", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?\\C:", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?\\C:\\Temp/sub", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?\\C:\\Temp/", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?/C:/Temp", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("//?/C:", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\.\\C:\\Temp", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("\\\\?\\UNC", "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "C:\\other", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "a/b", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "   ")) is .Err(blood.dev.Fallback { .. })
+    assert (try blood.dev.windows_private_dir_path("C:\\Temp", "blood-dev-arm64", "S-1/2")) is .Err(blood.dev.Fallback { .. })
+}
+
+test "windows_lock_base_in follows TEMP, TMP, TMPDIR precedence" {
+    assert windows_lock_base_in("C:\\Temp", "D:\\tmp", "E:\\tmpdir")? == "C:\\Temp"
+    assert windows_lock_base_in("  ", "D:\\tmp", "E:\\tmpdir")? == "D:\\tmp"
+    assert windows_lock_base_in("", "", "E:\\tmpdir")? == "E:\\tmpdir"
+    assert windows_lock_base_in("C:\\", "", "")? == "C:\\"
+    assert windows_lock_base_in("\\\\server\\share", "", "")? == "\\\\server\\share"
+    assert windows_lock_base_in("\\\\?\\C:\\", "", "")? == "\\\\?\\C:\\"
+    assert blood.dev.windows_private_dir_path(windows_lock_base_in("C:\\", "", "")?, "blood-dev-arm64", "S-1-5-21-1")? == "C:\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path(windows_lock_base_in("\\\\server\\share", "", "")?, "blood-dev-arm64", "S-1-5-21-1")? == "\\\\server\\share\\blood-dev-arm64-S-1-5-21-1"
+    assert blood.dev.windows_private_dir_path(windows_lock_base_in("\\\\?\\C:\\", "", "")?, "blood-dev-arm64", "S-1-5-21-1")? == "\\\\?\\C:\\blood-dev-arm64-S-1-5-21-1"
+    let bare = windows_lock_base_in("\\\\?\\C:", "", "")?
+    assert bare == "\\\\?\\C:"
+    assert (try blood.dev.windows_private_dir_path(bare, "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    let dot = windows_lock_base_in("C:\\Temp\\..", "", "")?
+    assert dot == "C:\\Temp\\.."
+    assert (try blood.dev.windows_private_dir_path(dot, "blood-dev-arm64", "S-1-5-21-1")) is .Err(blood.dev.Fallback { .. })
+    assert (try windows_lock_base_in("", "", "")) is .Err(.Io(_))
+}
+
+test "ensure_windows_private_dir validates base before OS or SID lookup" {
+    provide { std.os.Libc } {
+        match (try blood.dev.ensure_windows_private_dir("tmp", "blood-dev-arm64")) {
+            .Err(blood.dev.Fallback { reason }) => assert reason.contains("absolute path"),
+            _ => assert false,
+        }
+    }
+}
+
+test "serializes case-variant and Unicode-alias output paths on macOS" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-alias")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // Probe each alias pair via `file_id()` so we test blocking whenever the
+        // volume collapses both spellings (default case- and normalization-insensitive
+        // APFS); never unlink the shared macOS `image.patch.lock`.
+        let a_names: Vec<str> = ["App", "caf\u{00E9}", "ss"]
+        let b_names: Vec<str> = ["app", "cafe\u{0301}", "\u{00DF}"]
+        for idx in 0..3u64 {
+            let a_name = a_names[idx].clone()
+            let b_name = b_names[idx].clone()
+            let probe_a = "$dir/probe-$idx-$a_name"
+            let probe_b = "$dir/probe-$idx-$b_name"
+            std.sys.Fs.write(probe_a, [1u8])?
+            let a_id = std.sys.Fs.stat(probe_a)?.file_id()
+            let b_id: Option<std.sys.FileId> = try { std.sys.Fs.stat(probe_b)?.file_id() } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let aliased = a_id is .Some && a_id == b_id
+
+            let held = "$dir/$a_name"
+            let waiter = "$dir/$b_name"
+            assert image_lock_path(held)? == image_lock_path(waiter)?
+            if aliased {
+                let lock = acquire_image_lock(held)?
+                let dir_c = dir.clone()
+                let path_c = waiter.clone()
+                let blocked = false
+                let out_ino: u64 = 0u64
+                let started = std.sync.Atomic.new<u32>(0u32)
+                let status = std.sync.Atomic.new<u32>(0u32)
+                scope {
+                    let tc = fork {
+                        provide { std.os.Libc } { arm64_run_cold(dir_c, path_c, 1u8, started, status) }
+                    }
+                    arm64_wait_count(started, 1u32, 10u64)
+                    blocked = started.load(std.sync.Ordering.Acquire) == 1u32 && status.load(std.sync.Ordering.Acquire) == 0u32
+                    blood.host.Lock.release(move lock)
+                    out_ino = match std.tasks.Task.join(move tc) { .Ok(v) => v, .Err(_) => 0u64 }
+                }
+                let _ = std.sync.Atomic.into_inner<u32>(move started)
+                let st = std.sync.Atomic.into_inner<u32>(move status)
+                assert blocked && st == 1u32
+                assert out_ino != 0
+                assert std.sys.Fs.stat(waiter)?.inode == out_ino
+            }
+        }
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+    }
+}
+
+test "serializes patch_objects and publish_objects on the shared writer lock" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-lock")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/img"
+        let lock_path = image_lock_path(path)?
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(lock_path) ?? () } }
+        let img0 = publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), path)?
+        let pkt0 = "$dir/img0.pkt"
+        write_packet(pkt0, img0)?
+
+        let lock_c = acquire_image_lock(path)?
+        let side_exists = try std.sys.Fs.exists("$path.patch.lock")
+
+        // Holding the shared lock blocks a cold publish until released.
+        let dir_c = dir.clone()
+        let path_c = path.clone()
+        let cold_blocked = false
+        let cold_ino: u64 = 0u64
+        let started_c = std.sync.Atomic.new<u32>(0u32)
+        let status_c = std.sync.Atomic.new<u32>(0u32)
+        scope {
+            let tc = fork {
+                provide { std.os.Libc } { arm64_run_cold(dir_c, path_c, 1u8, started_c, status_c) }
+            }
+            arm64_wait_count(started_c, 1u32, 10u64)
+            cold_blocked = started_c.load(std.sync.Ordering.Acquire) == 1u32 && status_c.load(std.sync.Ordering.Acquire) == 0u32
+            blood.host.Lock.release(move lock_c)
+            cold_ino = match std.tasks.Task.join(move tc) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+        let _ = std.sync.Atomic.into_inner<u32>(move started_c)
+        let st_c = std.sync.Atomic.into_inner<u32>(move status_c)
+        assert side_exists is .Ok(false)
+        assert cold_blocked && st_c == 1u32
+        assert cold_ino != 0 && cold_ino != img0.inode
+        assert std.sys.Fs.stat(path)?.inode == cold_ino
+
+        // Holding the shared lock also blocks patch_objects until released; once
+        // unlocked, the stale img0 snapshot observes cold_ino and fails.
+        let lock_p = acquire_image_lock(path)?
+        let pkt_p = pkt0.clone()
+        let patch_blocked = false
+        let started_p = std.sync.Atomic.new<u32>(0u32)
+        let status_p = std.sync.Atomic.new<u32>(0u32)
+        scope {
+            let tp = fork {
+                provide { std.os.Libc, std.sys.SystemFs } { arm64_run_patch_pkt(pkt_p, 2u8, started_p, status_p) }
+            }
+            arm64_wait_count(started_p, 1u32, 10u64)
+            patch_blocked = started_p.load(std.sync.Ordering.Acquire) == 1u32 && status_p.load(std.sync.Ordering.Acquire) == 0u32
+            blood.host.Lock.release(move lock_p)
+            let _ = std.tasks.Task.join(move tp)
+        }
+        let _ = std.sync.Atomic.into_inner<u32>(move started_p)
+        let st_p = std.sync.Atomic.into_inner<u32>(move status_p)
+        assert patch_blocked && st_p == 2u32
+        assert std.sys.Fs.stat(path)?.inode == cold_ino
+        assert arm64_tmp_count(dir)? == 0
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+
+        if !std.os.macos() { return }
+
+        // Two concurrent patches on the same snapshot serialize: one wins, one fails stale.
+        let img_r = publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), path)?
+        let pkt_r = "$dir/race.pkt"
+        write_packet(pkt_r, img_r)?
+        let lock_r = acquire_image_lock(path)?
+        let pkt_r1 = pkt_r.clone()
+        let pkt_r2 = pkt_r.clone()
+        let r_ino1: u64 = 0u64
+        let r_ino2: u64 = 0u64
+        let started_r = std.sync.Atomic.new<u32>(0u32)
+        let status_r1 = std.sync.Atomic.new<u32>(0u32)
+        let status_r2 = std.sync.Atomic.new<u32>(0u32)
+        scope {
+            let t1 = fork {
+                provide { std.os.Libc, std.sys.SystemFs } { arm64_run_patch_pkt(pkt_r1, 3u8, started_r, status_r1) }
+            }
+            let t2 = fork {
+                provide { std.os.Libc, std.sys.SystemFs } { arm64_run_patch_pkt(pkt_r2, 4u8, started_r, status_r2) }
+            }
+            arm64_wait_count(started_r, 2u32, 0u64)
+            blood.host.Lock.release(move lock_r)
+            r_ino1 = match std.tasks.Task.join(move t1) { .Ok(v) => v, .Err(_) => 0u64 }
+            r_ino2 = match std.tasks.Task.join(move t2) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+        let _ = std.sync.Atomic.into_inner<u32>(move started_r)
+        let s1 = std.sync.Atomic.into_inner<u32>(move status_r1)
+        let s2 = std.sync.Atomic.into_inner<u32>(move status_r2)
+        assert (s1 == 1u32 && s2 == 2u32) || (s1 == 2u32 && s2 == 1u32)
+        let win_ino = if s1 == 1u32 { r_ino1 } else { r_ino2 }
+        assert win_ino != 0 && win_ino != img_r.inode
+        assert std.sys.Fs.stat(path)?.inode == win_ino
+        assert arm64_tmp_count(dir)? == 0
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+
+        // Cold rebuild racing an incremental patch: patch either lands first or fails stale;
+        // the cold rebuild always succeeds and matches the final inode on disk.
+        let img_m = publish_objects([arm64_ret_obj(0u8)], arm64_fixture_provider(dir), path)?
+        let pkt_m = "$dir/mix.pkt"
+        write_packet(pkt_m, img_m)?
+        let lock_m = acquire_image_lock(path)?
+        let pkt_mp = pkt_m.clone()
+        let dir_mc = dir.clone()
+        let path_mc = path.clone()
+        let mix_patch_ino: u64 = 0u64
+        let mix_cold_ino: u64 = 0u64
+        let started_m = std.sync.Atomic.new<u32>(0u32)
+        let status_mp = std.sync.Atomic.new<u32>(0u32)
+        let status_mc = std.sync.Atomic.new<u32>(0u32)
+        scope {
+            let tp = fork {
+                provide { std.os.Libc, std.sys.SystemFs } { arm64_run_patch_pkt(pkt_mp, 5u8, started_m, status_mp) }
+            }
+            let tc = fork {
+                provide { std.os.Libc } { arm64_run_cold(dir_mc, path_mc, 6u8, started_m, status_mc) }
+            }
+            arm64_wait_count(started_m, 2u32, 0u64)
+            blood.host.Lock.release(move lock_m)
+            mix_patch_ino = match std.tasks.Task.join(move tp) { .Ok(v) => v, .Err(_) => 0u64 }
+            mix_cold_ino = match std.tasks.Task.join(move tc) { .Ok(v) => v, .Err(_) => 0u64 }
+        }
+        let _ = std.sync.Atomic.into_inner<u32>(move started_m)
+        let smp = std.sync.Atomic.into_inner<u32>(move status_mp)
+        let smc = std.sync.Atomic.into_inner<u32>(move status_mc)
+        assert smc == 1u32
+        assert smp == 1u32 || smp == 2u32
+        assert mix_cold_ino != 0
+        if smp == 1u32 { assert mix_cold_ino != mix_patch_ino }
+        assert std.sys.Fs.stat(path)?.inode == mix_cold_ino
+        assert arm64_tmp_count(dir)? == 0
+        assert arm64_suffix_count(dir, ".patch.lock")? == 0
+    }
+}

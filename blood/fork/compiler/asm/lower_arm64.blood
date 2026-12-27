@@ -1,0 +1,264 @@
+/// Apple arm64 and AAPCS64 adapter for the shared native lowering pass.
+namespace compiler
+
+// ---------------------------------------------------------------------------
+// Targets and symbols
+// ---------------------------------------------------------------------------
+
+/// The two arm64 conventions this backend emits: Apple's (`_`-prefixed symbols, naturally packed
+/// overflow arguments) and AAPCS64 (Linux, 8-byte stack slots). Both leave `x18` untouched.
+@derive(Eq, Hash, Show, bind.Pack, Copy)
+pub enum Arm64Target { AppleArm64, Aapcs64 }
+
+pub const ARM64_CONST_GETTER: str = "_blood_dev_constant$$_"
+pub const ARM64_C_IMPORT: str = "_blood_dev_foreign$$_"
+
+/// `name` as the target's object spells a C symbol.
+priv fn arm64_symbol(target: Arm64Target, name: str) -> str {
+    match target {
+        Arm64Target.AppleArm64 => "_${name}",
+        Arm64Target.Aapcs64 => name.clone(),
+    }
+}
+
+priv fn arm64_xreg(n: u32) -> XReg {
+    match n {
+        0 => XReg.X0, 1 => XReg.X1, 2 => XReg.X2, 3 => XReg.X3,
+        4 => XReg.X4, 5 => XReg.X5, 6 => XReg.X6, 7 => XReg.X7,
+        8 => XReg.X8, 9 => XReg.X9, 10 => XReg.X10, 11 => XReg.X11,
+        12 => XReg.X12, 13 => XReg.X13, 14 => XReg.X14, 15 => XReg.X15,
+        16 => XReg.X16, 17 => XReg.X17, 18 => XReg.X18, 19 => XReg.X19,
+        20 => XReg.X20, 21 => XReg.X21, 22 => XReg.X22, 23 => XReg.X23,
+        24 => XReg.X24, 25 => XReg.X25, 26 => XReg.X26, 27 => XReg.X27,
+        28 => XReg.X28, 29 => XReg.X29, 30 => XReg.X30,
+        _ => XReg.Xzr,
+    }
+}
+
+priv fn arm64_dreg(n: u32) -> DReg {
+    match n {
+        0 => DReg.D0, 1 => DReg.D1, 2 => DReg.D2, 3 => DReg.D3,
+        4 => DReg.D4, 5 => DReg.D5, 6 => DReg.D6, 7 => DReg.D7,
+        8 => DReg.D8, 9 => DReg.D9, 10 => DReg.D10, 11 => DReg.D11,
+        12 => DReg.D12, 13 => DReg.D13, 14 => DReg.D14, 15 => DReg.D15,
+        16 => DReg.D16, 17 => DReg.D17, 18 => DReg.D18, 19 => DReg.D19,
+        20 => DReg.D20, 21 => DReg.D21, 22 => DReg.D22, 23 => DReg.D23,
+        24 => DReg.D24, 25 => DReg.D25, 26 => DReg.D26, 27 => DReg.D27,
+        28 => DReg.D28, 29 => DReg.D29, 30 => DReg.D30,
+        _ => DReg.D31,
+    }
+}
+
+fn G.arm(g: G) -> XReg {
+    match g {
+        .Acc => .X9, .Tmp => .X10, .Ptr => .X11, .Fp => .X29, .Sp => .Sp
+        .A0 => .X0, .A1 => .X1, .A2 => .X2, .A3 => .X3, .A4 => .X4, .A5 => .X5
+    }
+}
+
+fn When.arm(cond: When) -> ACond {
+    match cond {
+        .Eq => .Eq, .Ne => .Ne, .Lt => .Lt, .Le => .Le, .Gt => .Gt, .Ge => .Ge
+        .Lo => .Cc, .Ls => .Ls, .Hi => .Hi, .Hs | .Carry => .Cs, .Overflow => .Vs
+    }
+}
+
+/// Re-canonicalizes `xr` to `scalar`'s width after arithmetic: `and` for unsigned, `sxt` for
+/// signed, bit 0 for `bool`. Every later op reads the canonical form, so narrowing happens once.
+priv fn a64l_norm(mut a: Arm64Asm, xr: XReg, scalar: BirScalar) {
+    match scalar {
+        BirScalar.U8 => { let _ = and_imm(mut a, xr, xr, 0xFF) }
+        BirScalar.I8 => a64_sxtb(mut a, xr, xr),
+        BirScalar.U16 => { let _ = and_imm(mut a, xr, xr, 0xFFFF) }
+        BirScalar.I16 => a64_sxth(mut a, xr, xr),
+        BirScalar.U32 => { let _ = and_imm(mut a, xr, xr, 0xFFFF_FFFF) }
+        BirScalar.I32 => a64_sxtw(mut a, xr, xr),
+        BirScalar.U64 | BirScalar.I64 | BirScalar.F32 | BirScalar.F64 | BirScalar.F16 => (),
+    }
+}
+
+
+/// The immutable body owns the literal. No pointer relocation is needed
+/// when a body outgrows its slot or a worker maps it at a different base.
+priv fn a64l_cstring(mut a: Arm64Asm, rd: XReg, value: str) {
+    let done = a64_label(mut a)
+    require_arm64_fit(adr_offset(mut a, rd, 8))
+    b(mut a, done)
+    let raw = std.bytes.of_str(value)
+    a.bytes.push_bytes(raw.view_of())
+    a.bytes.push_u8(0)
+    let _ = a.bytes.align(4, 0)
+    let _ = a64_bind(mut a, done)
+}
+
+/// The shared export plan has already proved flatness. Check only lane shapes the native
+/// lowerer cannot carry, including those nested inside records or fixed arrays.
+priv fn a64l_export_lanes(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar: .F16 } | .Simd { .. } => false
+        .Enum { def } => enum_abi_kind(m, mut memo, def) is .Some(.Fieldless { .. })
+        .Array { elem, .. } => self(m, mut memo, elem)
+        .Struct { def } => {
+            let at = memo_struct_row(memo, def) ?? return false
+            for field in m.structs[at.to_u64()].fields {
+                if !self(m, mut memo, field.ty) { break false }
+            } else { true }
+        }
+        _ => true
+    }
+}
+
+/// Effective alignment for AAPCS64 C.8 (`CPass.Wide`) on `on`: Darwin and Windows honor the
+/// record's declared alignment; Linux uses its unadjusted member alignment, clamped to `layout.align`.
+priv fn a64l_wide_align(m: BirModule, mut memo: AbiMemo, ty: u32, layout: TypeLayout, on: LlvmTarget) -> u64 {
+    if ty.to_u64() >= m.types.len() { return layout.align }
+    match aapcs_align_for(on) {
+        AapcsAlign.Declared => layout.align
+        AapcsAlign.Unadjusted => match m.types[ty.to_u64()] {
+            BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => {
+                let unadj = aapcs_unadjusted_align(m, mut memo, def)
+                if unadj < layout.align { unadj } else { layout.align }
+            }
+            _ => layout.align
+        }
+    }
+}
+
+/// Walk arrays and named C records through the shared leaf plan for target `on`.
+priv fn a64l_export_pass(m: BirModule, mut memo: AbiMemo, ty: u32, layout: TypeLayout, on: LlvmTarget) -> CPass {
+    let leaves = Leaves {}
+    leaves_field(m, mut memo, ty, 0, mut leaves)
+    let wide_align = a64l_wide_align(m, mut memo, ty, layout, on)
+    aapcs_pass_aligned(layout, leaves, AapcsHfa.Allow, wide_align)
+}
+
+/// Only by-value inputs can enter without the wrapper's null, span, alias
+/// and tag checks. Outgoing fieldless tags already have their C width.
+priv fn a64l_export_gate(m: BirModule, mut memo: AbiMemo, f: BirFunction, name: str, target: Arm64Target) fails { NativeGap } {
+    // Its traps must be the bare `llvm.trap()` and its entry `hidden`, which only LLVM emits.
+    if f.signal_safe { fail NativeGap.Call(.ExportGate("a signal_safe @c_fn lowers through LLVM")) }
+    let on: LlvmTarget = if target is .AppleArm64 { .Aarch64MacOs } else { .Aarch64Linux }
+    let plan = try { classify_export_signature(m, f, name)? } catch {
+        ExportFault { reason } => fail NativeGap.Call(.ExportGate(reason))
+    }
+    for i in 0..plan.params.len() {
+        let p = f.params[i]
+        match plan.params[i] {
+            .Scalar { scalar } => {
+                if scalar is .F16 { fail NativeGap.Layout(p.ty) }
+                continue
+            }
+            .Bool => continue
+            .StructVal { tag: .None, .. } => {
+                if p.convention is .Read { fail NativeGap.Call(.ExportReadAggregateParam) }
+                if has_foreign_tags(m, mut memo, p.ty, 0) || !a64l_export_lanes(m, mut memo, p.ty) { fail NativeGap.Layout(p.ty) }
+            }
+            .ScalarPtr | .StructPtr | .Slice | .BoolPtr | .EnumTag | .EnumTagPtr | .Handle | .TargetInt | .StructVal => fail NativeGap.Layout(p.ty)
+        }
+        let pl = type_layout(m, mut memo, p.ty) ?? fail NativeGap.Layout(p.ty)
+        let pass = a64l_export_pass(m, mut memo, p.ty, pl, on)
+        if pass is .Wide || (target == .Aapcs64 && pl.align >= 16) {
+            fail NativeGap.Call(.ExportAlign16Param)
+        }
+        if target == .Aapcs64 && pass is .Hfa { fail NativeGap.Call(.ExportHfaParam) }
+    }
+    let ty = f.return_type
+    match plan.ret {
+        .Scalar { scalar: .F16 } | .Handle { .. } | .TargetInt { .. } => fail NativeGap.Layout(ty)
+        .Void | .Bool | .Scalar { .. } | .EnumTag { .. } => return
+        .StructVal { .. } => if !a64l_export_lanes(m, mut memo, ty) { fail NativeGap.Layout(ty) }
+    }
+    let rl = type_layout(m, mut memo, ty) ?? fail NativeGap.Layout(ty)
+    let pass = a64l_export_pass(m, mut memo, ty, rl, on)
+    if pass is .Wide || (target == .Aapcs64 && rl.align >= 16) {
+        fail NativeGap.Call(.ExportAlign16Return)
+    }
+    if target == .Aapcs64 && pass is .Hfa { fail NativeGap.Call(.ExportHfaReturn) }
+}
+
+/// Same lowerer, with executable runtime bindings for cold paths.
+pub fn lower_dev_arm64(m: BirModule, def: u32, syms: Vec<AsmSymbol>, move sites: NativeProgram) -> ObjImage fails { NativeGap } {
+    a64l_objects(m, [def], .AppleArm64, syms, .Some(sites))?
+}
+
+/// Stores `size` bytes (1, 2, 4 or 8) of `s` at `[base + at]`. Any other width is a contract
+/// violation, never an eight-byte store that would clobber the neighboring cell.
+priv fn arm_store_sized(mut a: Arm64Asm, base: XReg, at: i32, s: XReg, size: u64) requires size == 1 || size == 2 || size == 4 || size == 8 {
+    match size {
+        1 => strb(mut a, s, base, at)
+        2 => a64_strh(mut a, s, base, at)
+        4 => str_w(mut a, s, base, at)
+        8 => str_x(mut a, s, base, at)
+        _ => () // unreachable: the contract above rejects every other width
+    }
+}
+priv fn arm_record(m: BirModule, mut memo: AbiMemo, ty: u32, on: LlvmTarget) -> NativeShape fails { NativeGap } {
+    let l = type_layout(m, mut memo, ty) ?? fail NativeGap.Layout(ty)
+    let s = Leaves {}
+    leaves_field(m, mut memo, ty, 0, mut s)
+    let wide_align = a64l_wide_align(m, mut memo, ty, l, on)
+    match aapcs_pass_aligned(l, s, .Allow, wide_align) {
+        .ZeroSized => NativeShape {}
+        .Hfa => {
+            if s.width != 0 || (s.size != 4 && s.size != 8) { fail NativeGap.Layout(ty) }
+            // Off Darwin a member-aligned HFA spills 16-aligned, which `NativeSig.place` cannot do.
+            NativeShape { n: s.count, size: l.size, width: s.size, fp: 15, wide: wide_align >= 16 && !(on is .Aarch64MacOs) }
+        }
+        .Word => native_int(l.size)
+        .Wide => NativeShape { n: 2, size: l.size, wide: true }
+        .Pair => NativeShape { n: 2, size: l.size }
+        .Memory => NativeShape { sret: true, size: l.size }
+        _ => fail NativeGap.Layout(ty)
+    }
+}
+priv fn a64l_objects(m: BirModule, defs: Vec<u32>, target: Arm64Target, syms: Vec<AsmSymbol>, program: Option<NativeProgram>) -> ObjImage fails { NativeGap } {
+    let on: LlvmTarget = if target is .AppleArm64 { .Aarch64MacOs } else { .Aarch64Linux }
+    native_image(m, defs, syms, on, program)?
+}
+
+/// Strong compare-exchange. Compare the zero-extended bits, not a
+/// sign-extended narrow integer; only an unequal value reports failure.
+priv fn arm_compare(mut a: Arm64Asm, n: u64) {
+    let retry = a64_label(mut a)
+    let mismatch = a64_label(mut a)
+    let done = a64_label(mut a)
+    let _ = a64_bind(mut a, retry)
+    a64_atomic(mut a, .LoadExclusive, n, .X9, .X11)
+    cmp_reg(mut a, .X9, .X3)
+    b_cond(mut a, .Ne, mismatch)
+    a64_atomic(mut a, .StoreExclusive(.X10), n, .X2, .X11)
+    cbnz(mut a, .X10, retry)
+    mov_imm64(mut a, .X3, 1)
+    b(mut a, done)
+    let _ = a64_bind(mut a, mismatch)
+    a64_clrex(mut a)
+    mov_imm64(mut a, .X3, 0)
+    let _ = a64_bind(mut a, done)
+}
+priv fn arm_rmw(mut a: Arm64Asm, op: AtomRmwOp, n: u64) {
+    let retry = a64_label(mut a)
+    let _ = a64_bind(mut a, retry)
+    a64_atomic(mut a, .LoadExclusive, n, .X9, .X11)
+    match op {
+        .Xchg => mov_reg(mut a, .X3, .X2)
+        .Add => add_reg(mut a, .X3, .X9, .X2, 0)
+        .Sub => sub_reg(mut a, .X3, .X9, .X2, 0)
+        .And => and_reg(mut a, .X3, .X9, .X2)
+        .Or => orr_reg(mut a, .X3, .X9, .X2)
+        .Xor => eor_reg(mut a, .X3, .X9, .X2)
+    }
+    a64_atomic(mut a, .StoreExclusive(.X10), n, .X3, .X11)
+    cbnz(mut a, .X10, retry)
+}
+
+/// The condition code a float comparison's NZCV flags answer for `op`.
+priv fn a64l_float_cond(op: BirBinOp) -> ACond {
+    match op {
+        BirBinOp.Eq => ACond.Eq,
+        BirBinOp.Ne => ACond.Ne,
+        BirBinOp.Lt => ACond.Mi,
+        BirBinOp.Le => ACond.Ls,
+        BirBinOp.Gt => ACond.Gt,
+        _ => ACond.Ge,
+    }
+}

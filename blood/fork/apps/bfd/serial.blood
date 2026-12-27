@@ -1,0 +1,978 @@
+/// `-j 1`'s engine: one depth-first pass over open directory descriptors. Every child opens with
+/// `openat(parent_fd, leaf)` off the directory already open, every entry is read straight out of
+/// the kernel's dirent chunk (or the one reused listing slab), the ignore stack extends and
+/// rewinds in place instead of being cloned per queued job, and records go straight to one 64 KiB
+/// `Sink`. No threads, no mutexes, no atomics, and no per-entry path allocation.
+namespace bfd
+
+/// One subdirectory still to visit, as a slice of the walk's shared `all_kid_bytes` buffer.
+@derive(Copy)
+priv struct SerKid {
+    off: u64,
+    len: u32,
+}
+
+/// One open directory on the depth-first stack: its raw descriptor, the display and full path
+/// lengths to cut back to on the way out, the child leaves still to visit in `all_kid_bytes`, and the
+/// ignore checkpoint its own ignore files extended.
+@derive(Copy)
+priv struct SerFrame {
+    fd_raw: Option<i32>,
+    depth: u64,
+    disp_len: u64,
+    full_len: u64,
+    kid_start: u64,
+    kid_end: u64,
+    kid_at: u64,
+    bytes_start: u64,
+    mark: walk.DirIgnoreMark,
+    scanned: bool,
+}
+
+/// The whole serial run's state: the flags, one reused listing/scratch set, the display and full
+/// path of the directory being scanned, and the output sink.
+pub struct SerialWalk {
+    opts: Options,
+    pat: Pattern,
+    ext: ExtFilter,
+    excl: ExcludeFilter,
+    want_mask: u16,
+    mode: OutMode,
+    sink: Sink,
+    captured: std.bytes.Bytes,
+    epipe: bool,
+    stopped: bool,
+    io_err: Option<std.sys.IoError>,
+    diags: Vec<ParDiag>,
+    root_ig: walk.RootIgnore,
+    dig: walk.DirIgnore,
+    /// What entries are printed in front of: `<shown root>/<rel>/`, ending with a separator.
+    disp: std.bytes.Bytes,
+    /// The open directory's path as the command line named it, for `openat` fallbacks and errors.
+    full: std.bytes.Bytes,
+    /// `disp`'s length up to the walked root: everything past it is the root-relative path.
+    sp_len: u64,
+    /// The cwd `-a` resolves against (`""` when absolute paths are not asked for).
+    cwd: str,
+    /// Whether a relative result keeps the `./` fd prints (see `keeps_cwd_prefix`).
+    keep_cwd_pfx: bool,
+    /// The global gitignore, read once per run.
+    global_ignore: Option<str>,
+    path_buf: std.bytes.Bytes,
+    match_buf: std.bytes.Bytes,
+    /// `-p`'s subject prefix for the current root, plus per-dir/entry buffer.
+    abs_prefix: std.bytes.Bytes,
+    abs_buf: std.bytes.Bytes,
+    empty_buf: std.bytes.Bytes,
+    dent: std.bytes.Bytes,
+    dent_eof: std.bytes.Bytes,
+    dir_spans: Vec<u64>,
+    names: std.bytes.Bytes,
+    items: Vec<walk.RawDirItem>,
+    kept: Vec<walk.RawDirItem>,
+    ig_scratch: walk.EntryScratch,
+    st: std.sys.CStat,
+    frames: Vec<SerFrame>,
+    all_kids: Vec<SerKid>,
+    all_kid_bytes: std.bytes.Bytes,
+}
+
+pub fn SerialWalk.new(opts: Options, pat: Pattern, mode: OutMode, cwd: str) -> SerialWalk needs { std.sys.Env, std.sys.Fs } {
+    let want_mask: u16 = build_want_mask(opts.wants)
+    let ext: ExtFilter = ExtFilter.new(opts.exts, opts.raw_exts)
+    let excl: ExcludeFilter = excl_filter_new(opts.excludes)
+    let global_ignore: Option<str> = if reads_global_ignore(opts) { walk.resolve_global_ignore_env() } else { .None }
+    SerialWalk {
+        opts: opts.clone(),
+        pat: pat.clone(),
+        ext,
+        excl,
+        want_mask,
+        mode,
+        sink: Sink.new(opts),
+        captured: std.bytes.Bytes.new(),
+        epipe: false,
+        stopped: false,
+        io_err: .None,
+        diags: [],
+        root_ig: walk.RootIgnore.empty(),
+        dig: walk.DirIgnore.root(false),
+        disp: std.bytes.Bytes.with_capacity(256),
+        full: std.bytes.Bytes.with_capacity(256),
+        sp_len: 0u64,
+        cwd: cwd.clone(),
+        keep_cwd_pfx: false,
+        global_ignore,
+        path_buf: std.bytes.Bytes.new(),
+        match_buf: std.bytes.Bytes.new(),
+        abs_prefix: std.bytes.Bytes.new(),
+        abs_buf: std.bytes.Bytes.new(),
+        empty_buf: std.bytes.Bytes.new(),
+        dent: std.bytes.Bytes.new(),
+        dent_eof: std.bytes.Bytes.new(),
+        dir_spans: [],
+        names: std.bytes.Bytes.new(),
+        items: [],
+        kept: [],
+        ig_scratch: walk.EntryScratch.new(),
+        st: std.sys.zero_stat(),
+        frames: [],
+        all_kids: [],
+        all_kid_bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn SerialWalk.write_chunk(mut w: SerialWalk, view: [u8]) -> bool needs { std.sys.Stdio } {
+    match w.mode {
+        OutMode.Capture => { w.captured.push_bytes(view); true },
+        OutMode.Stdout => try {
+            let ok: bool = std.sys.Stdio.write_out_or_broken_pipe(view)?
+            if !ok { w.epipe = true }
+            ok
+        } catch {
+            std.sys.IoError { kind, path } => {
+                w.io_err = .Some(std.sys.IoError { kind, path }.with_path("<stdout>"))
+                false
+            },
+        },
+    }
+}
+
+/// Sends what the sink holds to stdout (or to the captured batch of `-x`/`-X`), `false` once a
+/// closed stdout or a write error has stopped the run.
+pub fn SerialWalk.flush(mut w: SerialWalk) -> bool needs { std.sys.Stdio } {
+    if !sink_has_pending(w.sink) { return w.io_err is .None && !w.epipe }
+    let keep: bool = true
+    if w.sink.buf.len() > 0u64 {
+        let bv: [u8] = w.sink.buf.view_of()
+        keep = w.write_chunk(bv)
+        w.sink.buf.clear()
+    }
+    if keep && w.sink.stage_len > 0u64 {
+        let sv: [u8] = w.sink.stage.slice_u8(0u64, w.sink.stage_len)
+        keep = w.write_chunk(sv)
+    }
+    w.sink.stage_len = 0u64
+    if !keep { w.stopped = true }
+    keep
+}
+
+/// Joins a directory's own path and one child leaf into the path an error names.
+priv fn join_child_display(full: [u8], leaf: [u8]) -> str {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let need_sep: bool = full.len > 0u64 && !std.path.is_sep_in(flavor, full[full.len - 1u64])
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full.len + if need_sep { 1u64 } else { 0u64 } + leaf.len)
+    b.push_bytes(full)
+    if need_sep { b.push_byte(sep_byte_in(flavor)) }
+    b.push_bytes(leaf)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// One entry inside the open directory `dir`: the one filter, then the pattern, then the probes it
+/// asked for, then the one emitter. Every cheap test (the kind, `-e`, the pattern) runs before the
+/// first `fstatat`/`opendir`, so an entry that can never match is never probed. `-p` matches the
+/// entry's absolute path (the printed record resolved against `cwd`) and the found span is mapped
+/// back onto that record. `false` when no result printed it.
+pub fn SerialWalk.consider(
+    mut w: SerialWalk,
+    dir: std.os.DirFd,
+    disp: [u8],
+    leaf: [u8],
+    kind: std.sys.FileKind,
+    will_descend: bool,
+    meta: walk.BulkMeta,
+) -> bool needs { std.os.Libc } {
+    let gate: EntryGate = filter_entry(w.want_mask, kind, leaf, w.opts)
+    if gate is EntryGate.Drop { return false }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_dir: bool = kind is std.sys.FileKind.Dir
+    // A stripped relative root's first entry beginning with a dash keeps its "./" so the printed
+    // path never reads as a flag, exactly as fd's stripped_path does.
+    let dash_guard: bool = disp.len == 0u64 && leaf.len > 0u64 && leaf[0] == '-'
+    let prefix: [u8] = disp
+    let body: [u8] = leaf
+    let span: Span = Span { lo: 0, hi: 0 }
+    if w.pat.reach is .Path && !w.pat.is_empty() {
+        w.path_buf.clear()
+        if dash_guard { w.path_buf.push_str("./") }
+        w.path_buf.push_bytes(disp)
+        w.path_buf.push_bytes(leaf)
+        let full_body: [u8] = w.path_buf.view_of()
+        fill_abs_subject_in(flavor, w.cwd, full_body, mut w.abs_buf)
+        let subject: [u8] = w.abs_buf.view_of()
+        match pattern_span_in(flavor, w.pat, subject, leaf, mut w.match_buf) {
+            .Some(sp) => {
+                prefix = b""
+                body = full_body
+                span = span_in_printed(sp, subject.len, full_body)
+            },
+            .None => return false,
+        }
+    } else {
+        if !w.pat.is_empty() {
+            match pattern_span_in(flavor, w.pat, leaf, leaf, mut w.match_buf) {
+                .Some(sp) => span = sp,
+                .None => return false,
+            }
+        }
+        if dash_guard { prefix = b"./" }
+    }
+    if gate is EntryGate.Probe { needs } {
+        match probe_entry_in_dir(dir, leaf, needs, kind, false, meta, w.opts, mut w.empty_buf) {
+            .Pass => (),
+            .Reject => return false,
+            .ReadErr => {
+                if !will_descend {
+                    let p: str = join_child_display(w.full.view_of(), leaf)
+                    w.diags.push(ParDiag.ReadErr(p))
+                }
+                return false
+            },
+        }
+    }
+    w.sink.record(prefix, body, span.lo, span.hi, is_dir)
+    true
+}
+
+/// Saves one child directory's NUL-terminated leaf on the flat DFS stack so it is visited after
+/// every entry of the parent has printed and the parent's descriptor is still open to `openat` it.
+@inline
+pub fn SerialWalk.push_kid(mut w: SerialWalk, top: u64, leaf: [u8]) {
+    let off: u64 = w.all_kid_bytes.len()
+    w.all_kid_bytes.reserve(leaf.len + 1u64)
+    w.all_kid_bytes.push_bytes(leaf)
+    w.all_kid_bytes.push_byte(0u8)
+    w.all_kids.push(SerKid { off, len: leaf.len.to_u32() })
+    w.frames[top].kid_end += 1u64
+}
+
+/// Releases the descriptor of the shallowest open frame at or below `top` so one more child can
+/// open; `false` when every frame already reads its children by full path.
+pub fn SerialWalk.evict_open_fd(mut w: SerialWalk, top: u64) -> bool needs { std.os.Libc } {
+    let i: u64 = 0u64
+    while i < top {
+        if w.frames[i].fd_raw is .Some(raw) {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+            w.frames[i].fd_raw = .None
+            return true
+        }
+        i = i + 1u64
+    }
+    if w.frames[top].fd_raw is .Some(raw) {
+        std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+        w.frames[top].fd_raw = .None
+        return true
+    }
+    false
+}
+
+/// Closes every descriptor and rewinds the ignore stack through every mark an early stop (`-q`,
+/// `-1`, `--max-results`, `EPIPE`, a write error) left on the stack, so the run exits in the same
+/// state a complete walk would leave.
+pub fn SerialWalk.drain_frames(mut w: SerialWalk) needs { std.os.Libc } {
+    while w.frames.len() > 0u64 {
+        let popped: SerFrame = match (try w.frames.pop()) {
+            .Ok(f) => f,
+            .Err(NotFound {}) => break,
+        }
+        if popped.fd_raw is .Some(raw) { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw)) }
+        walk.DirIgnore.rollback(mut w.dig, popped.mark)
+    }
+    w.all_kids.truncate(0u64)
+    w.all_kid_bytes.truncate(0u64)
+    w.disp.truncate(w.sp_len)
+    w.full.truncate(0u64)
+}
+
+/// The root-relative directory path a frame's entries are matched against: what `disp` gained over
+/// the walked root's own prefix, without the trailing separator.
+@inline
+pub fn SerialWalk.dir_rel(disp: [u8], sp_len: u64) -> [u8] {
+    if disp.len > sp_len { disp[sp_len..disp.len - 1u64] } else { b"" }
+}
+
+priv fn SerialWalk.drain_linux_chunk(
+    mut w: SerialWalk, dir: std.os.DirFd, top: u64, filled: u64, disp_len: u64, cfg: DentBatchCfg, scfg: DentStatCfg,
+) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let at: u64 = 0u64
+    let need_big: u64 = 0u64
+    let ok: bool = true
+    w.dir_spans.clear()
+    while at < filled {
+        if w.stopped || w.sink.stop { break }
+        if (w.sink.due() || need_big > 0u64) && sink_has_pending(w.sink) && !w.flush() { break }
+        let dent_v: [u8] = w.dent.view_range(0u64, filled)
+        let disp: [u8] = w.disp.view_range(0u64, disp_len)
+        let dir_rel: [u8] = SerialWalk.dir_rel(disp, w.sp_len)
+        let (next_at, next_need, batch_ok) = write_linux_dent_batch(
+            dir, w.dent, dent_v, at, filled, disp, dir_rel, cfg, scfg,
+            w.ext, w.excl, w.opts.excludes.view_of(), w.pat, w.root_ig, w.dig, mut w.abs_buf,
+            mut w.ig_scratch, mut w.st, mut w.sink, mut w.dir_spans, need_big,
+        )
+        at = next_at
+        need_big = next_need
+        if !batch_ok { ok = false; break }
+    }
+    if ok && !w.stopped && !w.sink.stop {
+        let dent_v: [u8] = w.dent.view_of()
+        for i in 0u64..w.dir_spans.len() {
+            let sp: u64 = w.dir_spans[i]
+            let off: u64 = sp >> 32u64
+            let len: u64 = sp & 0xffff_ffffu64
+            w.push_kid(top, dent_v[off..off + len])
+        }
+        if w.sink.due() { let _ = w.flush() }
+    }
+    ok
+}
+
+/// Scans the open directory `dir` whose frame is `top`, streaming straight from the kernel's dirent
+/// chunks because `-I`/`-u` leave nothing to read before the entries may print.
+pub fn SerialWalk.stream_dir(mut w: SerialWalk, dir: std.os.DirFd, top: u64) needs { std.os.Libc, std.sys.Stdio } {
+    let depth: u64 = w.frames[top].depth
+    let disp_len: u64 = w.frames[top].disp_len
+    let disp: [u8] = w.disp.view_range(0u64, disp_len)
+    let dir_rel: [u8] = SerialWalk.dir_rel(disp, w.sp_len)
+    let entry_depth: u64 = depth + 1u64
+    let descend_ok: bool = depth_lt(entry_depth, w.opts.max_depth)
+    let emit_ok: bool = entry_depth >= w.opts.min_depth && depth_le(entry_depth, w.opts.max_depth)
+    let has_excl: bool = w.opts.excludes.len() > 0u64
+    let show_hidden: bool = w.opts.hidden
+    let fast_leaf: bool = !has_excl
+        && w.opts.ignore_contain.len() == 0u64
+        && !w.opts.one_file_system
+        && !w.opts.prune
+        && !wants_bulk_meta(w.want_mask, w.opts)
+        && !(w.pat.reach is .Path)
+        && (w.sink.plain || w.sink.color_only)
+        && entry_depth < walk.MAX_DEPTH
+    let lcfg_opt: Option<(DentBatchCfg, DentStatCfg)> = try_linux_cfg(
+        w.opts, w.want_mask, w.pat, w.sink, entry_depth, emit_ok, descend_ok,
+        w.opts.base is .None, w.abs_prefix.view_of(), dir_rel, mut w.abs_buf,
+    )
+    let parent_dev: Option<u64> = if (lcfg_opt is .None) && w.opts.one_file_system { dir_dev_of(dir) } else { .None }
+    let list_ok: bool = try {
+        let cur: std.os.DirCursor = std.os.DirCursor.new()
+        if lcfg_opt is .Some((cfg, scfg)) {
+            let chunk_sz: u64 = if depth == 0u64 { 131_072u64 } else { PAR_DENT_CHUNK }
+            while cur.read_chunk(dir, mut w.dent, chunk_sz)? {
+                if !w.drain_linux_chunk(dir, top, cur.chunk_bytes(), disp_len, cfg, scfg) { fail std.os.Errno { code: std.os.EINVAL } }
+                if w.stopped || w.sink.stop { break }
+            }
+        } else if fast_leaf {
+            while cur.read_chunk(dir, mut w.dent, PAR_DENT_CHUNK)? {
+                let dent_v: [u8] = w.dent.view_of()
+                let pend: (bool, u64, u64, u16) = (false, 0u64, 0u64, 0u16)
+                let need_big: u64 = 0u64; let done: bool = false
+                w.dir_spans.clear()
+                while !done {
+                    if (w.sink.due() || need_big > 0u64) && sink_has_pending(w.sink) && !w.flush() { break }
+                    let (d, nb, ok) = write_cursor_dent_batch(
+                        dir, mut cur, w.dent, dent_v, disp, show_hidden, emit_ok, descend_ok,
+                        w.want_mask, w.ext, w.pat, mut w.st, mut w.sink, mut w.dir_spans, mut pend, need_big,
+                    )
+                    done = d; need_big = nb
+                    if !ok { fail std.os.Errno { code: std.os.EINVAL } }
+                }
+                for i in 0u64..w.dir_spans.len() {
+                    let sp: u64 = w.dir_spans[i]; let off: u64 = sp >> 32u64
+                    w.push_kid(top, dent_v[off..off + (sp & 0xffff_ffffu64)])
+                }
+                if w.sink.due() && !w.flush() { break }
+                if w.stopped || w.sink.stop { break }
+            }
+        } else {
+            while cur.read_chunk(dir, mut w.dent, PAR_DENT_CHUNK)? {
+                let dent_v: [u8] = w.dent.view_of()
+                while cur.next_in_chunk(w.dent)? is .Some(ent) {
+                    if w.stopped || w.sink.stop { break }
+                    if w.sink.due() && !w.flush() { break }
+                    if !show_hidden && (ent.hidden || dent_v[ent.name_off] == '.') { continue }
+                    let kind: std.sys.FileKind = walk.resolve_dirent_kind(dir, w.dent, ent, mut w.st)
+                    let is_dir: bool = kind is std.sys.FileKind.Dir
+                    let leaf: [u8] = dent_v[ent.name_off..ent.name_off + ent.name_len]
+                    if is_dir && w.opts.ignore_contain.len() > 0 {
+                        if child_contains(dir, leaf, w.opts.ignore_contain) { continue }
+                    }
+                    if has_excl {
+                        w.ig_scratch.reset()
+                        if walk.exclude_verdict_entry(w.opts.excludes.view_of(), dir_rel, leaf, if is_dir { .Dir } else { .File }, mut w.ig_scratch) is .Some(true) { continue }
+                    }
+                    let will_descend: bool = false
+                    if is_dir && descend_ok {
+                        if entry_depth < walk.MAX_DEPTH {
+                            will_descend = true
+                        } else {
+                            let p: str = join_child_display(w.full.view_of(), leaf)
+                            w.diags.push(ParDiag.DepthCap(p))
+                        }
+                    }
+                    let emitted: bool = false
+                    if emit_ok {
+                        emitted = w.consider(dir, disp, leaf, kind, will_descend, walk.BulkMeta.none())
+                    }
+                    if will_descend && !(w.opts.prune && emitted) {
+                        let crosses: bool = match parent_dev {
+                            .Some(pd) => child_crosses_mount(dir, w.dent, ent.name_off, ent.name_len, false, pd),
+                            .None => false,
+                        }
+                        if !crosses {
+                            w.push_kid(top, leaf)
+                        }
+                    }
+                }
+                if w.stopped || w.sink.stop { break }
+            }
+        }
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !list_ok {
+        w.all_kids.truncate(w.frames[top].kid_start)
+        w.all_kid_bytes.truncate(w.frames[top].bytes_start)
+        w.frames[top].kid_end = w.frames[top].kid_start
+        let p: str = std.text.from_utf8_lossy(w.full.view_of())
+        w.diags.push(ParDiag.ReadErr(p))
+    }
+}
+
+priv fn list_slab_filtered(
+    dir: std.os.DirFd,
+    lcfg: walk.RawListConfig,
+    drop_files: bool,
+    ext: ExtFilter,
+    can_pre_pat: bool,
+    pat: Pattern,
+    mut dent: std.bytes.Bytes,
+    mut names: std.bytes.Bytes,
+    mut items: Vec<walk.RawDirItem>,
+) -> Result<walk.DirMeta, i32> needs { std.os.Libc, walk.DarwinBulkSys } {
+    try {
+        .Ok(walk.list_dir_raw(dir, lcfg, |leaf: [u8]| -> bool {
+            if drop_files { return false }
+            if ext.active && !ExtFilter.matches(ext, leaf) { return false }
+            if can_pre_pat && !pat.matches_leaf(leaf) { return false }
+            true
+        }, mut dent, mut names, mut items)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+priv fn SerialWalk.apply_dir_ignore(
+    mut w: SerialWalk, depth: u64, dir: std.os.DirFd, full_len: u64, dir_rel: [u8], dm: walk.DirMeta,
+) needs { std.sys.Fs, std.os.Libc } {
+    if depth == 0u64 {
+        let ig_errs: Vec<str> = []
+        let rig: walk.RootIgnore = root_ignore_for(w.opts, w.full.view_range(0u64, full_len), w.cwd, dir, dm, w.global_ignore, mut ig_errs)
+        drain_str_diags(mut ig_errs, mut w.diags)
+        w.dig = walk.DirIgnore.root(rig.in_repo)
+        w.root_ig = rig
+    } else if !w.opts.no_ignore && ((dm.local_git is .Some(_)) || dm.has_gitignore || dm.has_ignore || dm.has_fdignore) {
+        let ig_errs: Vec<str> = []
+        let _ = walk.extend_dir_ignore_with_tool(mut w.dig, dir, w.full.view_range(0u64, full_len), dir_rel, dm, ignore_policy(w.opts), walk.ToolIgnore.FdIgnore, mut ig_errs)
+        drain_str_diags(mut ig_errs, mut w.diags)
+    }
+}
+
+/// Scans the open directory `dir` whose frame is `top` through the one listing pass: the directory
+/// is read once into a reused slab, its own ignore files extend the inherited stack, and only then
+/// are entries filtered and printed.
+pub fn SerialWalk.slab_dir(mut w: SerialWalk, dir: std.os.DirFd, top: u64) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let depth: u64 = w.frames[top].depth
+    let disp_len: u64 = w.frames[top].disp_len
+    let full_len: u64 = w.frames[top].full_len
+    let entry_depth: u64 = depth + 1u64
+    let descend_ok: bool = depth_lt(entry_depth, w.opts.max_depth)
+    let emit_ok: bool = entry_depth >= w.opts.min_depth && depth_le(entry_depth, w.opts.max_depth)
+    let drop_files: bool = !emit_ok || (w.want_mask != 0u16 && (w.want_mask & (WANT_FILE | WANT_EXEC | WANT_EMPTY)) == 0u16)
+    let can_pre_pat: bool = !w.pat.is_empty() && !(w.pat.reach is .Path) && !w.sink.color_only
+    let files_pre_filtered: bool = drop_files || w.ext.active || can_pre_pat
+    let lcfg: walk.RawListConfig = walk.RawListConfig {
+        scan_ignore_dots: true,
+        sort_entries: false,
+        files_and_dirs_only: false,
+        drop_hidden: false,
+        drop_hidden_dirs: false,
+        nul_terminate: w.opts.one_file_system,
+        filter_files: files_pre_filtered,
+        follow: false,
+        want_meta: wants_bulk_meta(w.want_mask, w.opts),
+    }
+    let dm: walk.DirMeta = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let loaded_slab: bool = false
+    let dr0: [u8] = SerialWalk.dir_rel(w.disp.view_range(0u64, disp_len), w.sp_len)
+    if try_linux_cfg(w.opts, w.want_mask, w.pat, w.sink, entry_depth, emit_ok, descend_ok, w.opts.base is .None, w.abs_prefix.view_of(), dr0, mut w.abs_buf) is .Some((cfg, scfg)) {
+        let first_sz: u64 = if depth == 0u64 { 131_072u64 } else { PAR_DENT_CHUNK }
+        let (rok, status, filled1) = linux_read_dir_or_slab(
+            dir, first_sz, !w.opts.no_ignore, drop_files || !cfg.emit_ok, w.ext, can_pre_pat, w.pat,
+            mut w.dent, mut w.dent_eof, mut dm, mut w.st, mut w.names, mut w.items,
+        )
+        if !rok { w.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(w.full.view_range(0u64, full_len)))); return }
+        if status == 0u8 {
+            if depth == 0u64 && w.opts.show_errors { w.apply_dir_ignore(depth, dir, full_len, dr0, dm) }
+            return
+        }
+        if status == 1u8 || status == 2u8 {
+            w.apply_dir_ignore(depth, dir, full_len, dr0, dm)
+            let has_dir: bool = status == 2u8
+            let cfg_ig: DentBatchCfg = cfg
+            if !has_dir { cfg_ig.descend_ok = false }
+            if (!cfg_ig.emit_ok && !has_dir) || (!has_dir && cfg_ig.kinds == WANT_DIR) { return }
+            cfg_ig.has_ig = w.root_ig.has_any_rules() || w.dig.has_rules()
+            if !w.drain_linux_chunk(dir, top, filled1, disp_len, cfg_ig, scfg) {
+                w.diags.push(ParDiag.ReadErr(std.text.from_utf8_lossy(w.full.view_range(0u64, full_len))))
+            }
+            return
+        }
+        loaded_slab = true
+    }
+    if !loaded_slab {
+        let dm_res: Result<walk.DirMeta, i32> = list_slab_filtered(
+            dir, lcfg, drop_files, w.ext, can_pre_pat, w.pat, mut w.dent, mut w.names, mut w.items,
+        )
+        dm = match dm_res {
+            .Ok(d) => d,
+            .Err(_) => {
+                let p: str = std.text.from_utf8_lossy(w.full.view_range(0u64, full_len))
+                w.diags.push(ParDiag.ReadErr(p))
+                return
+            },
+        }
+    }
+    w.apply_dir_ignore(depth, dir, full_len, dr0, dm)
+    if !emit_ok && !descend_ok { return }
+    let use_kept: bool = w.opts.excludes.len() > 0u64 || w.root_ig.has_any_rules() || w.dig.has_rules()
+    if use_kept {
+        let disp: [u8] = w.disp.view_range(0u64, disp_len)
+        let dir_rel: [u8] = SerialWalk.dir_rel(disp, w.sp_len)
+        filter_ignored_items(
+            w.items.view_of(), w.names.view_of(), dir_rel, w.opts.excludes.view_of(), w.excl,
+            w.root_ig, w.dig, w.opts.hidden,
+            mut w.ig_scratch, mut w.kept,
+        )
+    }
+    let drop_hidden: bool = !use_kept && !w.opts.hidden
+    let fast_leaf: bool = w.opts.ignore_contain.len() == 0u64
+        && !w.opts.one_file_system
+        && !w.opts.prune
+        && !wants_bulk_meta(w.want_mask, w.opts)
+        && !(w.pat.reach is .Path)
+        && entry_depth < walk.MAX_DEPTH
+        && (w.sink.plain || w.sink.color_only)
+    if fast_leaf {
+        let names_v: [u8] = w.names.view_of()
+        let n_items: u64 = if use_kept { w.kept.len() } else { w.items.len() }
+        if !emit_ok {
+            for i in 0u64..n_items {
+                let it: walk.RawDirItem = if use_kept { w.kept[i] } else { w.items[i] }
+                if !(it.kind is std.sys.FileKind.Dir) { continue }
+                let off: u64 = it.off.to_u64()
+                let len: u64 = it.len.to_u64()
+                if drop_hidden && (it.hidden || (len > 0u64 && names_v[off] == '.')) { continue }
+                w.push_kid(top, names_v[off..off + len])
+            }
+            return
+        }
+        let disp_v: [u8] = w.disp.view_range(0u64, disp_len)
+        let idx: u64 = 0u64
+        let need_big: u64 = 0u64
+        while idx < n_items {
+            if w.stopped || w.sink.stop { break }
+            if (w.sink.due() || need_big > 0u64) && sink_has_pending(w.sink) && !w.flush() { break }
+            let batch_start: u64 = idx
+            let bflags: SlabBatchFlags = SlabBatchFlags { drop_hidden, descend_ok, files_pre_filtered }
+            let (next_idx, next_need, saw_dir) = if use_kept {
+                write_slab_batch(
+                    w.kept.view_of(), names_v, idx, disp_v, bflags,
+                    w.want_mask, w.ext, w.pat, mut w.sink, need_big,
+                )
+            } else {
+                write_slab_batch(
+                    w.items.view_of(), names_v, idx, disp_v, bflags,
+                    w.want_mask, w.ext, w.pat, mut w.sink, need_big,
+                )
+            }
+            if saw_dir {
+                for k in batch_start..next_idx {
+                    let it: walk.RawDirItem = if use_kept { w.kept[k] } else { w.items[k] }
+                    if !(it.kind is std.sys.FileKind.Dir) { continue }
+                    let off: u64 = it.off.to_u64()
+                    let len: u64 = it.len.to_u64()
+                    if drop_hidden && (it.hidden || (len > 0u64 && names_v[off] == '.')) { continue }
+                    w.push_kid(top, names_v[off..off + len])
+                }
+            }
+            idx = next_idx
+            need_big = next_need
+        }
+        if !w.stopped && !w.sink.stop && w.sink.due() { let _ = w.flush() }
+        return
+    }
+    let parent_dev: Option<u64> = if w.opts.one_file_system { dir_dev_of(dir) } else { .None }
+    let n_kept: u64 = if use_kept { w.kept.len() } else { w.items.len() }
+    for i in 0..n_kept {
+        if w.stopped || w.sink.stop { break }
+        if w.sink.due() && !w.flush() { break }
+        let it: walk.RawDirItem = if use_kept { w.kept[i] } else { w.items[i] }
+        let off: u64 = it.off.to_u64()
+        let len: u64 = it.len.to_u64()
+        if drop_hidden && (it.hidden || (len > 0u64 && w.names.byte(off) == '.')) { continue }
+        let is_dir: bool = it.kind is std.sys.FileKind.Dir
+        if is_dir && w.opts.ignore_contain.len() > 0 {
+            let leaf_c: [u8] = w.names.view_range(off, off + len)
+            if child_contains(dir, leaf_c, w.opts.ignore_contain) { continue }
+        }
+        let will_descend: bool = false
+        if is_dir && descend_ok {
+            if entry_depth < walk.MAX_DEPTH {
+                will_descend = true
+            } else {
+                let leaf_d: [u8] = w.names.view_range(off, off + len)
+                let p: str = join_child_display(w.full.view_range(0u64, full_len), leaf_d)
+                w.diags.push(ParDiag.DepthCap(p))
+            }
+        }
+        let emitted: bool = false
+        if emit_ok {
+            let disp: [u8] = w.disp.view_range(0u64, disp_len)
+            let leaf_e: [u8] = w.names.view_range(off, off + len)
+            emitted = w.consider(dir, disp, leaf_e, it.kind, will_descend, it.meta)
+        }
+        if will_descend && !(w.opts.prune && emitted) {
+            let crosses: bool = match parent_dev {
+                .Some(pd) => child_crosses_mount(dir, w.names, off, len, false, pd),
+                .None => false,
+            }
+            if !crosses {
+                let leaf_j: [u8] = w.names.view_range(off, off + len)
+                w.push_kid(top, leaf_j)
+            }
+        }
+    }
+}
+
+/// Walks one opened root: seeds its frame, then runs the depth-first loop until every queued
+/// directory below it is done.
+pub fn SerialWalk.walk_root(mut w: SerialWalk, move root_dir: std.os.DirFd, raw_root: [u8]) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    // `-a` is what prints an absolute record; `-p` only matches one, so its search keeps the
+    // prefix the walk itself carries.
+    let print_cwd: str = if w.opts.absolute { w.cwd } else { "" }
+    let (base_sep, shown_prefix): (std.bytes.Bytes, std.bytes.Bytes) = shown_prefix_for(w.opts, raw_root, print_cwd, w.keep_cwd_pfx)
+    let _ = base_sep
+    w.disp.clear()
+    w.disp.push_bytes(shown_prefix.view_of())
+    w.sp_len = shown_prefix.len()
+    w.full.clear()
+    w.full.push_bytes(raw_root)
+    if (w.pat.reach is .Path) && (w.opts.base is .None) {
+        let spv: [u8] = shown_prefix.view_of()
+        let ap: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spv.len + w.cwd.len + 2u64)
+        fill_abs_subject_in(std.path.host_flavor(), w.cwd, spv, mut ap)
+        w.abs_prefix = ensure_trailing_slash_in(std.path.host_flavor(), ap.view_of())
+    }
+    if w.opts.no_ignore {
+        w.root_ig = walk.RootIgnore.empty()
+        w.dig = walk.DirIgnore.root(false)
+    }
+    let k0: u64 = w.all_kids.len()
+    let b0: u64 = w.all_kid_bytes.len()
+    let root_frame: SerFrame = SerFrame {
+        fd_raw: .None,
+        depth: 0u64,
+        disp_len: w.disp.len(),
+        full_len: w.full.len(),
+        kid_start: k0,
+        kid_end: k0,
+        kid_at: k0,
+        bytes_start: b0,
+        mark: walk.DirIgnore.checkpoint(w.dig),
+        scanned: false,
+    }
+    w.frames.push(root_frame)
+    w.frames[0u64].fd_raw = .Some(std.os.DirFd.into_raw(move root_dir))
+    w.frames[0u64].mark = walk.DirIgnore.checkpoint(w.dig)
+    while w.frames.len() > 0u64 {
+        if w.stopped || w.sink.stop {
+            w.drain_frames()
+            break
+        }
+        let top: u64 = w.frames.len() - 1u64
+        if !w.frames[top].scanned {
+            w.frames[top].scanned = true
+            if w.frames[top].fd_raw is .Some(raw) {
+                let dir: std.os.DirFd = std.os.DirFd.from_raw(raw)
+                defer { let _: i32 = std.os.DirFd.into_raw(move dir) }
+                if w.opts.no_ignore && w.opts.custom_ignores.len() == 0 {
+                    w.stream_dir(dir, top)
+                } else {
+                    w.slab_dir(dir, top)
+                }
+            }
+            continue
+        }
+        if w.frames[top].kid_at < w.frames[top].kid_end {
+            let kid: SerKid = w.all_kids[w.frames[top].kid_at]
+            w.frames[top].kid_at += 1u64
+            let koff: u64 = kid.off
+            let klen: u64 = kid.len.to_u64()
+            let parent_depth: u64 = w.frames[top].depth
+            let need_full_sep: bool = w.full.len() > 0u64 && !std.path.is_sep_in(std.path.host_flavor(), w.full.byte(w.full.len() - 1u64))
+            let child_raw: Option<i32> = .None
+            let tries: u64 = w.frames.len() + 2u64
+            let n: u64 = 0u64
+            // The parent's own descriptor (or `.None` after `EMFILE` evicted it) decides whether
+            // this child opens by `openat` or by its recorded full path.
+            while child_raw is .None && n < tries {
+                n = n + 1u64
+                if w.frames[top].fd_raw is .Some(parent_raw) {
+                    let opened: Result<std.os.DirFd, i32> = {
+                        let pdir: std.os.DirFd = std.os.DirFd.from_raw(parent_raw)
+                        let r: Result<std.os.DirFd, i32> = try {
+                            .Ok(pdir.open_dir_at_nofollow_in(w.all_kid_bytes, koff, klen)?)
+                        } catch {
+                            std.os.Errno { code } => .Err(code),
+                        }
+                        let _: i32 = std.os.DirFd.into_raw(move pdir)
+                        r
+                    }
+                    match opened {
+                        .Ok(cd) => child_raw = .Some(std.os.DirFd.into_raw(move cd)),
+                        .Err(code) => {
+                            if code != std.os.EMFILE && code != std.os.ENFILE { break }
+                            // A full descriptor table is walkable: release an open frame, then retry.
+                            if !w.evict_open_fd(top) { break }
+                        },
+                    }
+                    continue
+                }
+                let by_path: Result<std.os.DirFd, i32> = {
+                    let lv: [u8] = w.all_kid_bytes.view_range(koff, koff + klen)
+                    w.path_buf.clear()
+                    if need_full_sep { w.path_buf.push_bytes(w.full.view_of()); w.path_buf.push_byte(sep_byte_in(std.path.host_flavor())) } else { w.path_buf.push_bytes(w.full.view_of()) }
+                    w.path_buf.push_bytes(lv)
+                    try {
+                        .Ok(open_walk_dir_bytes(w.path_buf.view_of(), w.cwd, false)?)
+                    } catch {
+                        std.os.Errno { code: c2 } => .Err(c2),
+                    }
+                }
+                match by_path {
+                    .Ok(cd) => child_raw = .Some(std.os.DirFd.into_raw(move cd)),
+                    .Err(code) => {
+                        if code != std.os.EMFILE && code != std.os.ENFILE { break }
+                        if !w.evict_open_fd(top) { break }
+                    },
+                }
+            }
+            if child_raw is .None {
+                let p: str = join_child_display(w.full.view_of(), w.all_kid_bytes.view_range(koff, koff + klen))
+                w.diags.push(ParDiag.ReadErr(p))
+                continue
+            }
+            let sep: u8 = sep_byte_in(std.path.host_flavor())
+            let lv_ok: [u8] = w.all_kid_bytes.view_range(koff, koff + klen)
+            w.disp.push_bytes(lv_ok)
+            w.disp.push_byte(sep)
+            if need_full_sep { w.full.push_byte(sep) }
+            w.full.push_bytes(lv_ok)
+            let ck: u64 = w.all_kids.len()
+            let cb: u64 = w.all_kid_bytes.len()
+            w.frames.push(SerFrame {
+                fd_raw: child_raw,
+                depth: parent_depth + 1u64,
+                disp_len: w.disp.len(),
+                full_len: w.full.len(),
+                kid_start: ck,
+                kid_end: ck,
+                kid_at: ck,
+                bytes_start: cb,
+                mark: walk.DirIgnore.checkpoint(w.dig),
+                scanned: false,
+            })
+            continue
+        }
+        let popped: SerFrame = match (try w.frames.pop()) {
+            .Ok(f) => f,
+            .Err(NotFound {}) => break,
+        }
+        w.all_kids.truncate(popped.kid_start)
+        w.all_kid_bytes.truncate(popped.bytes_start)
+        if popped.fd_raw is .Some(raw) { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw)) }
+        walk.DirIgnore.rollback(mut w.dig, popped.mark)
+        if w.frames.len() > 0u64 {
+            let ptop: u64 = w.frames.len() - 1u64
+            w.disp.truncate(w.frames[ptop].disp_len)
+            w.full.truncate(w.frames[ptop].full_len)
+        }
+    }
+    let _ = w.flush()
+}
+
+/// One explicit root: a directory is walked, a file (or link) root is considered on its own.
+pub fn SerialWalk.walk_root_path(mut w: SerialWalk, raw_root: [u8]) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, walk.DarwinBulkSys } {
+    let st_res: Option<std.sys.Stat> = try {
+        .Some(stat_walk_root_bytes(raw_root, w.cwd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st_res {
+        .None => {
+            let p: str = std.text.from_utf8_lossy(raw_root)
+            w.diags.push(ParDiag.ReadErr(p))
+        },
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Dir {
+                if !(w.opts.max_depth == .Some(0)) {
+                    let dir_res: Result<std.os.DirFd, i32> = try {
+                        .Ok(open_walk_dir_bytes(raw_root, w.cwd, true)?)
+                    } catch {
+                        std.os.Errno { code } => .Err(code),
+                    }
+                    match dir_res {
+                        .Ok(d) => {
+                            // `--ignore-contain`: a root holding the named entry is not searched.
+                            if w.opts.ignore_contain.len() > 0 && dir_contains(d, w.opts.ignore_contain) {
+                                std.os.DirFd.close_quiet(move d)
+                            } else {
+                                w.walk_root(move d, raw_root)
+                            }
+                        },
+                        .Err(_) => {
+                            let p: str = std.text.from_utf8_lossy(raw_root)
+                            w.diags.push(ParDiag.ReadErr(p))
+                        },
+                    }
+                }
+            } else if !(st.kind is std.sys.FileKind.Other) {
+                w.consider_file_root(raw_root, st.kind)
+            }
+        },
+    }
+}
+
+/// A root named on the command line that is a file or link, printed when the filters accept it.
+pub fn SerialWalk.consider_file_root(mut w: SerialWalk, raw_root: [u8], kind: std.sys.FileKind) needs { std.os.Libc } {
+    if !root_depth_ok(w.opts) { return }
+    let leaf: [u8] = walk.leaf_of_bytes(raw_root)
+    let gate: EntryGate = filter_entry(w.want_mask, kind, leaf, w.opts)
+    if gate is EntryGate.Drop { return }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let is_dir: bool = kind is std.sys.FileKind.Dir
+    // `-a` prints an absolute record; `-p` only matches one, so its record keeps the prefix the
+    // command line named.
+    let body: [u8] = raw_root
+    w.path_buf.clear()
+    if w.opts.absolute {
+        fill_abs_bytes_in(flavor, w.cwd, raw_root, mut w.path_buf)
+    } else if !(w.keep_cwd_pfx || !has_dotslash(raw_root)) {
+        w.path_buf.push_bytes(strip_cwd_display(raw_root))
+    } else {
+        w.path_buf.push_bytes(raw_root)
+    }
+    body = w.path_buf.view_of()
+    let span: Span = Span { lo: 0, hi: 0 }
+    if w.pat.reach is .Path && !w.pat.is_empty() {
+        fill_abs_subject_in(flavor, w.cwd, raw_root, mut w.abs_buf)
+        let subject: [u8] = w.abs_buf.view_of()
+        match pattern_span_in(flavor, w.pat, subject, leaf, mut w.match_buf) {
+            .Some(sp) => span = span_in_printed(sp, subject.len, body),
+            .None => return,
+        }
+    } else {
+        match pattern_span_in(flavor, w.pat, body, leaf, mut w.match_buf) {
+            .Some(sp) => span = sp,
+            .None => return,
+        }
+    }
+    if gate is EntryGate.Probe { needs } {
+        match probe_entry_path(raw_root, needs, kind, true, w.opts) {
+            .Pass => (),
+            .Reject => return,
+            .ReadErr => {
+                let p: str = std.text.from_utf8_lossy(raw_root)
+                w.diags.push(ParDiag.ReadErr(p))
+                return
+            },
+        }
+    }
+    w.sink.record(b"", body, span.lo, span.hi, is_dir)
+}
+
+priv fn close_raw_fds(mut fds: Vec<i32>) needs { std.os.Libc } {
+    for i in 0..fds.len() {
+        let fd: i32 = fds[i]
+        if fd >= 0i32 {
+            fds[i] = -1i32
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(fd))
+        }
+    }
+}
+
+priv fn serial_search_run_fds(
+    opts: Options,
+    pat: Pattern,
+    mode: OutMode,
+    mut pre_fds: Vec<i32>,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    defer close_raw_fds(mut pre_fds)
+    // `-a` prints, `-p` matches an absolute path, and Windows needs `cwd` to resolve relative
+    // paths past `MAX_PATH`; one resolution of `.` serves all three.
+    let cwd: str = if opts.absolute || opts.reach is .Path || std.os.windows() {
+        std.sys.Fs.resolve(".")?
+    } else {
+        ""
+    }
+    let w: SerialWalk = SerialWalk.new(opts, pat, mode, cwd)
+    w.keep_cwd_pfx = keeps_cwd_prefix(opts)
+    let raw_roots: Vec<std.bytes.Bytes> = []
+    if opts.raw_roots.len() > 0 {
+        for r in opts.raw_roots { raw_roots.push(r.clone()) }
+    } else {
+        for s in opts.roots { raw_roots.push(bytes_from_slice(s)) }
+    }
+    for i in 0..raw_roots.len() {
+        if w.stopped || w.sink.stop { break }
+        let rv: [u8] = raw_roots[i].view_of()
+        let pfd: i32 = if i < pre_fds.len() { pre_fds[i] } else { -1i32 }
+        if pfd >= 0i32 {
+            pre_fds[i] = -1i32
+            let d: std.os.DirFd = std.os.DirFd.from_raw(pfd)
+            if w.opts.max_depth == .Some(0) || (w.opts.ignore_contain.len() > 0 && dir_contains(d, w.opts.ignore_contain)) {
+                std.os.DirFd.close_quiet(move d)
+            } else {
+                w.walk_root(move d, rv)
+            }
+        } else {
+            w.walk_root_path(rv)
+        }
+    }
+    let _ = w.flush()
+    if w.io_err is .Some(err) { fail err }
+    ParRunOutcome {
+        captured: w.captured,
+        diags: w.diags,
+        found: w.sink.found,
+        count: w.sink.total,
+        epipe: w.epipe,
+        workers: 1u64,
+        dig_live: 0u64,
+    }
+}
+
+priv fn serial_search_run(
+    opts: Options,
+    pat: Pattern,
+    mode: OutMode,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    let empty: Vec<i32> = []
+    serial_search_run_fds(opts, pat, mode, mut empty)?
+}
+
+priv fn serial_search_capture(
+    opts: Options,
+    pat: Pattern,
+) -> ParRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys } fails { std.sys.IoError } {
+    serial_search_run(opts, pat, OutMode.Capture)?
+}

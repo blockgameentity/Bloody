@@ -1,0 +1,603 @@
+namespace flac
+
+/// RFC 9639 section 9.2.5. Used by the decoder over wide i64 samples.
+@inline(always)
+priv fn fixed_prediction(samples: [i64], i: u64, order: u64) -> i64 {
+    if order == 0 { return 0 }
+    let a = samples[i - 1]
+    if order == 1 { return a }
+    let b = samples[i - 2]
+    if order == 2 { return 2 * a - b }
+    let c = samples[i - 3]
+    if order == 3 { return 3 * (a - b) + c }
+    4 * (a + c) - 6 * b - samples[i - 4]
+}
+
+/// Same fixed predictors over encoder i32 samples. Even a 25-bit side
+/// channel has a fourth difference within 29 signed bits.
+@inline(always)
+priv fn fixed_prediction_i32(samples: [i32], i: u64, order: u64) -> i32 {
+    if order == 0 { return 0 }
+    let a = samples[i - 1]
+    if order == 1 { return a }
+    let b = samples[i - 2]
+    if order == 2 { return 2 * a - b }
+    let c = samples[i - 3]
+    if order == 3 { return 3 * (a - b) + c }
+    4 * (a + c) - 6 * b - samples[i - 4]
+}
+
+@inline(always)
+priv fn fold_residual(r: i64) -> u64 {
+    (r.to_u64() << 1) ^ (r >> 63).to_u64()
+}
+
+@inline(always)
+priv fn fold_i32(r: i32) -> u32 {
+    (r.to_u32() << 1) ^ (r >> 31).to_u32()
+}
+
+/// Sum at most BLOCK_SAMPLES 32-bit folded residuals. Even all u32::MAX
+/// entries sum below 2^44, so wrapping addition matches exact integers.
+@inline(always)
+@overflow(wrap)
+priv fn sum_u32_slice(xs: [u32]) -> u64 {
+    let sum = 0u64
+    for r in xs { sum += r.to_u64() }
+    sum
+}
+
+@derive(Copy)
+priv enum Prediction {
+    Verbatim,
+    Fixed(u64),
+    Linear(Filter),
+}
+
+priv struct Plan {
+    prediction: Prediction = .Verbatim
+    bits: u64
+    partition_order: u64 = 0
+    parameter_bits: u64 = 4
+    rice: [u8; 32] = [0; 32]
+}
+
+/// Largest power-of-two partition count through 32 that divides a nonempty
+/// block and leaves at least 16 samples per partition, or 1. Sixteen samples
+/// leave room for predictor warm-ups even at order 12.
+priv fn partition_count(n: u64) -> u64 {
+    if n == BLOCK_SAMPLES { return 32 }
+    let parts = 32u64
+    while parts > 1 && (n % parts != 0 || n / parts < 16) { parts /= 2 }
+    parts
+}
+
+/// The finest partitions of a full block contain 128 samples each.
+/// Merging adjacent sums scores coarser partitions without rereading PCM.
+priv fn consider(mut best: Plan, prediction: Prediction, n: u64, depth: u64, mut sums: [u64]) {
+    let (order, extra) = match prediction {
+        .Verbatim => return,
+        .Fixed(p) => (p, 0u64),
+        .Linear(f) => (f.order, 4 + 5 + LPC_PRECISION * f.order),
+    }
+    let level = partition_count(n).trailing_zeros()
+    let size = n >> level
+    loop {
+        let parts = 1u64 << level
+        let cost = order * depth + extra + 6
+        let parameter_bits = 4u64
+        let rice: [u8; 32] = [0; 32]
+        for part in 0..parts {
+            let count = if part == 0 { size - order } else { size }
+            let sum = sums[part]
+            let mean = sum / count
+            // Parameter 31 is the escape code in Rice2.
+            let k = std.num.min<u64>(30, 63 - (mean | 1).leading_zeros())
+            rice[part] = k.to_u8()
+            if k >= 15 { parameter_bits = 5 }
+            // The sum of unary quotients is at most sum >> k.
+            cost += count * (k + 1) + (sum >> k)
+        }
+        cost += parts * parameter_bits
+        if cost < best.bits {
+            best = Plan { prediction, bits: cost, partition_order: level, parameter_bits, rice }
+        }
+        if level == 0 { break }
+        level -= 1
+        size *= 2
+        for i in 0..(parts / 2) {
+            sums[i] = sums[2 * i] + sums[2 * i + 1]
+        }
+    }
+}
+
+/// Exact payload bits before the common subframe tag and wasted-bit prefix.
+/// The estimate charges each partition sum >> k, so subtract the carry from
+/// the low k bits of the residuals in that partition.
+priv fn exact_bits(plan: Plan, folded: [u32]) -> u64 {
+    let order = match plan.prediction {
+        .Verbatim => return plan.bits,
+        .Fixed(p) => p,
+        .Linear(f) => f.order,
+    }
+    let parts = 1u64 << plan.partition_order
+    let size = folded.len() / parts
+    let bits = plan.bits
+    for part in 0..parts {
+        let k = plan.rice[part].to_u64()
+        if k == 0 { continue }
+        let mask = ((1u64 << k) - 1).to_u32()
+        let start = if part == 0 { order } else { part * size }
+        let end = (part + 1) * size
+        let low = 0u64
+        // Even a full block of 4,096 twenty-bit remainders sums to
+        // less than 2^32. Wider codes need the 64-bit accumulator.
+        if k <= 20 {
+            let masks = std.simd.u32x8.splat(mask)
+            let sums = std.simd.u32x8.splat(0)
+            while start + 8 <= end {
+                let codes = std.simd.u32x8.load_slice(folded, start)
+                sums = std.simd.u32x8.wrapping_add(sums, codes & masks)
+                start += 8
+            }
+            low = std.simd.u32x8.reduce_add(sums).to_u64()
+        }
+        for code in folded[start..end] { low += (code & mask).to_u64() }
+        bits -= low >> k
+    }
+    bits
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn clear_gain_loop(samples: [i32], folded: [u32], shift: i32, lp_bits: u64) -> bool {
+    let stride = 16u64
+    let groups = BLOCK_SAMPLES / stride
+    let f0 = 0u64
+    let f1 = 0u64
+    let f2 = 0u64
+    let f3 = 0u64
+    let f4 = 0u64
+    let linear = 0u64
+    let nonzero = 0u64
+    // Visit one sample in each group of 16 after the warm-up. Rotate
+    // the phase between groups and again every 16 groups.
+    for group in 1..groups {
+        let offset = (group + (group >> 4)) & 15
+        let i = (group << 4) + offset
+        let s0 = samples[i - 4]
+        let s1 = samples[i - 3]
+        let s2 = samples[i - 2]
+        let s3 = samples[i - 1]
+        let s4 = samples[i]
+        let v1 = s4 - s3
+        let u1 = s3 - s2
+        let t1 = s2 - s1
+        let q1 = s1 - s0
+        let v2 = v1 - u1
+        let u2 = u1 - t1
+        let t2 = t1 - q1
+        let v3 = v2 - u2
+        let u3 = u2 - t2
+        let v4 = v3 - u3
+        let r0 = if shift == 0 { s4 } else { s4 >> shift }
+        let r1 = if shift == 0 { v1 } else { v1 >> shift }
+        let r2 = if shift == 0 { v2 } else { v2 >> shift }
+        let r3 = if shift == 0 { v3 } else { v3 >> shift }
+        let r4 = if shift == 0 { v4 } else { v4 >> shift }
+        f0 += 32 - fold_i32(r0).leading_zeros().to_u64()
+        f1 += 32 - fold_i32(r1).leading_zeros().to_u64()
+        f2 += 32 - fold_i32(r2).leading_zeros().to_u64()
+        f3 += 32 - fold_i32(r3).leading_zeros().to_u64()
+        f4 += 32 - fold_i32(r4).leading_zeros().to_u64()
+        let code = folded[i]
+        linear += 32 - code.leading_zeros().to_u64()
+        if code != 0 { nonzero += 1 }
+    }
+    // A large residual can raise the Rice parameter for its entire partition;
+    // allow one stop bit per sample and two estimated quotient bits per
+    // nonzero residual, so long runs of zeros cannot mask this cost.
+    if lp_bits > (linear + (groups - 1) + 2 * nonzero) * stride { return false }
+    // Require at least a quarter bit per sampled residual.
+    let limit = linear + (groups - 1) / 4
+    f0 > limit && f1 > limit && f2 > limit && f3 > limit && f4 > limit
+}
+
+/// A loud transient can dominate absolute error without dominating
+/// file size. Compare the widths of actual error codes across the block.
+/// For small differences the full fixed search still decides.
+priv fn clear_gain(samples: [i32], folded: [u32], wasted: u64, lp_bits: u64) -> bool {
+    if samples.len() != BLOCK_SAMPLES { return false }
+    assert folded.len() >= BLOCK_SAMPLES && wasted < 32
+    if wasted == 0 { clear_gain_loop(samples, folded, 0, lp_bits) }
+    else { clear_gain_loop(samples, folded, wasted.to_i32(), lp_bits) }
+}
+
+priv fn consider_linear_depth(mut best: Plan, filter: Filter, samples: [i32], depth: u64, raw_depth: u64, wasted: u64, mut folded: [u32]) {
+    if !filter_block_depth(filter, samples, raw_depth, wasted, mut folded) { return }
+    let n = samples.len()
+    assert n <= BLOCK_SAMPLES && folded.len() >= n
+    let parts = partition_count(n)
+    let size = n / parts
+    let sums: [u64; 32] = [0; 32]
+    for part in 0..parts {
+        let start = if part == 0 { filter.order } else { part * size }
+        sums[part] = sum_u32_slice(folded[start..(part + 1) * size])
+    }
+    consider(mut best, .Linear(filter), n, depth, mut sums)
+}
+
+/// Each difference uses the preceding sample's difference of one lower order.
+/// Inlining makes the highest valid order a constant after the warm-up.
+@inline(always)
+@overflow(wrap)
+priv fn fixed_step(v: i32, highest: u64, mut previous: [i32; 4], mut sum: [u64; 5]) {
+    let d1 = v - previous[0]
+    let d2 = d1 - previous[1]
+    let d3 = d2 - previous[2]
+    sum[0] += fold_i32(v).to_u64()
+    if highest >= 1 { sum[1] += fold_i32(d1).to_u64() }
+    if highest >= 2 { sum[2] += fold_i32(d2).to_u64() }
+    if highest >= 3 { sum[3] += fold_i32(d3).to_u64() }
+    if highest >= 4 { sum[4] += fold_i32(d3 - previous[3]).to_u64() }
+    previous = [v, d1, d2, d3]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fixed_sums_loop(samples: [i32], shift: i32, mut fixed: [[u64; 5]]) {
+    let size = samples.len() / fixed.len()
+    let previous: [i32; 4] = [0; 4]
+    for part in 0..fixed.len() {
+        let sum: [u64; 5] = [0; 5]
+        let start = part * size
+        if part == 0 {
+            start = std.num.min<u64>(4, size)
+            for i in 0..start {
+                let s = if shift == 0 { samples[i] } else { samples[i] >> shift }
+                fixed_step(s, i, mut previous, mut sum)
+            }
+        }
+        for v in samples[start..(part + 1) * size] {
+            let s = if shift == 0 { v } else { v >> shift }
+            fixed_step(s, 4, mut previous, mut sum)
+        }
+        fixed[part] = sum
+    }
+}
+
+/// Only the start of the block needs warm-up samples. Later Rice partitions
+/// reset the sums but keep the difference history.
+/// Caller guarantees 25-bit signed samples and fixed.len() divides samples.len().
+priv fn fixed_sums(samples: [i32], wasted: u64, mut fixed: [[u64; 5]]) {
+    assert fixed.len() >= 1 && samples.len() <= BLOCK_SAMPLES && samples.len() % fixed.len() == 0 && wasted < 32
+    if wasted == 0 { fixed_sums_loop(samples, 0, mut fixed) }
+    else { fixed_sums_loop(samples, wasted.to_i32(), mut fixed) }
+}
+
+priv fn initial_plan_depth(samples: [i32], depth: u64, raw_depth: u64, wasted: u64, short: Option<Filter>, mut folded: [u32]) -> Plan {
+    let n = samples.len()
+    let best = Plan { bits: n * depth }
+    if short is .Some(filter) {
+        consider_linear_depth(mut best, filter, samples, depth, raw_depth, wasted, mut folded)
+        if best.prediction is .Linear(_) && clear_gain(samples, folded, wasted, best.bits) { return best }
+    }
+
+    // For short blocks and weak fits, one pass over successive differences
+    // estimates the Rice sizes for all five fixed predictors.
+    let parts = partition_count(n)
+    let sums: [u64; 32] = [0; 32]
+    let fixed: [[u64; 5]; 32] = [[0; 5]; 32]
+    fixed_sums(samples, wasted, mut fixed[..parts])
+
+    for order in 0..std.num.min<u64>(5, n) {
+        for part in 0..parts { sums[part] = fixed[part][order] }
+        consider(mut best, .Fixed(order), n, depth, mut sums)
+    }
+    if best.prediction is .Fixed(order) {
+        let shift = wasted.to_i32()
+        for i in order..n {
+            let r = samples[i] - fixed_prediction_i32(samples, i, order)
+            folded[i] = fold_i32(r >> shift)
+        }
+    }
+    best
+}
+
+priv fn choose_plan_into(samples: [i32], depth: u64, raw_depth: u64, wasted: u64, mut folded: [u32], mut alt: [u32]) -> (Plan, bool) {
+    let filters = fit(samples)
+    let best = initial_plan_depth(samples, depth, raw_depth, wasted, filters.short, mut folded)
+    if filters.long is .Some(filter) {
+        let n = samples.len()
+        // Summing before shifting adds less than one bit per residual on
+        // average. Estimates n bits apart decide the winner immediately.
+        let other = Plan { bits: best.bits + n }
+        consider_linear_depth(mut other, filter, samples, depth, raw_depth, wasted, mut alt)
+        if other.prediction is .Linear(_) {
+            if other.bits + n <= best.bits || exact_bits(other, alt[0..n]) < exact_bits(best, folded[0..n]) {
+                return (other, true)
+            }
+        }
+    }
+    (best, false)
+}
+
+priv fn write_subframe_into(mut w: Writer, samples: [i32], depth: u64, mut errors: [u32], mut alt: [u32], mut out: [u8]) {
+    let first = samples[0]
+    let all_bits = first.to_u32()
+    let constant = true
+    for i in 1..samples.len() {
+        let s = samples[i]
+        all_bits |= s.to_u32()
+        if s != first { constant = false }
+        if !constant && (all_bits & 1) != 0 { break }
+    }
+    if constant {
+        write_bits(mut w, 8, 0)
+        write_bits(mut w, depth, first.to_i64().to_u64())
+        return
+    }
+
+    let wasted = all_bits.trailing_zeros().to_u64()
+    let width = depth - wasted
+    let (plan, use_alt) = choose_plan_into(samples, width, depth, wasted, mut errors, mut alt)
+    let codes = if use_alt { alt[..samples.len()] } else { errors[..samples.len()] }
+    let (kind, order) = match plan.prediction {
+        .Verbatim => (1u64, samples.len()),
+        .Fixed(p) => (8 + p, p),
+        .Linear(f) => (31 + f.order, f.order),
+    }
+    write_bits(mut w, 8, (kind << 1) | (if wasted == 0 { 0u64 } else { 1u64 }))
+    if wasted != 0 { write_unary(mut w, wasted - 1) }
+    for i in 0..order {
+        write_bits(mut w, width, (samples[i] >> wasted.to_i32()).to_i64().to_u64())
+    }
+    if plan.prediction is .Verbatim { return }
+    if plan.prediction is .Linear(filter) {
+        write_bits(mut w, 4, LPC_PRECISION - 1)
+        write_bits(mut w, 5, filter.shift.to_u64())
+        for c in filter.coeffs[0..filter.order] { write_bits(mut w, LPC_PRECISION, c.to_i64().to_u64()) }
+    }
+
+    write_bits(mut w, 2, plan.parameter_bits - 4)
+    write_bits(mut w, 4, plan.partition_order)
+    let count = samples.len() >> plan.partition_order
+    assert out.len() == RICE_STAGE_LEN
+    for part in 0..(1u64 << plan.partition_order) {
+        let k = plan.rice[part].to_u64()
+        write_bits(mut w, plan.parameter_bits, k)
+        let start = if part == 0 { order } else { part * count }
+        assert k <= 30 && w.used < 8
+        write_partition_into(mut w, codes[start..(part + 1) * count], k, mut out)
+    }
+}
+
+@cold
+priv fn write_long_rice(mut w: Writer, buf: [u8], pos: u64, used: u64, word: u64, q: u64, k: u64, tail: u64) -> (u64, u64) {
+    if pos != 0 { w.bytes.push_bytes(buf[..pos]) }
+    write_bits(mut w, used, word)
+    write_unary(mut w, q)
+    write_bits(mut w, k, tail)
+    let held = w.held
+    let rem = w.used
+    w.held = 0
+    w.used = 0
+    (held, rem)
+}
+
+@derive(Copy)
+priv struct RiceScan {
+    done: u64
+    pos: u64
+    word: u64
+    used: u64
+}
+
+priv const RICE_STAGE_LEN: u64 = BLOCK_SAMPLES * 4
+priv const RICE_STAGE_MAX_POS: u64 = RICE_STAGE_LEN - 8
+priv const RICE_MAX_BITS: u64 = 56
+// Chosen to leave 12 unary quotient bits for quads (4 * 11 = 44) and 8 for
+// triples (3 * 16 = 48) inside `RICE_MAX_BITS` (56).
+priv const RICE_QUAD_MAX_K: u64 = 10
+priv const RICE_TRIPLE_MAX_K: u64 = 15
+
+/// Append `bits` (`1..=RICE_MAX_BITS`) from `packed` (`packed < 1 << bits`) to
+/// `(word, used)` and flush whole bytes into `buf[pos..pos + 8]` with a
+/// big-endian store. Since `used < 8` on entry and `bits <= 56`, `used + bits`
+/// stays in `1..=63` so `64 - used` is always in `1..=63` and shifts out any
+/// stale high bits left in `word` above `used`. Only `used >> 3` (`0..=7`)
+/// bytes are committed; remaining bytes are overwritten on the next flush or
+/// ignored past `buf[..pos]`. Caller guarantees `buf.len() == RICE_STAGE_LEN`,
+/// `pos <= RICE_STAGE_MAX_POS`, `used < 8`, and `1 <= bits <= RICE_MAX_BITS`.
+@inline(always)
+@overflow(wrap)
+priv fn stage_rice_bits(mut word: u64, mut used: u64, mut pos: u64, mut buf: [u8], bits: u64, packed: u64) {
+    word = (word << bits) | packed
+    used += bits
+    std.bytes.store_u64_be_slice(mut buf, pos, word << (64 - used))
+    pos += used >> 3
+    used &= 7
+}
+
+/// Emit one folded 32-bit Rice code if `(folded.to_u64() >> k) + prefix <= RICE_MAX_BITS`.
+/// Returns `false` without modifying `(word, used, pos, buf)` when wider.
+/// Caller guarantees `k <= 30`, `stop == 1 << k`, `mask == stop - 1`,
+/// `prefix == k + 1`, `buf.len() == RICE_STAGE_LEN`, `pos <= RICE_STAGE_MAX_POS`,
+/// and `used < 8`.
+@inline(always)
+@overflow(wrap)
+priv fn stage_rice_one(
+    mut word: u64, mut used: u64, mut pos: u64, mut buf: [u8],
+    folded: u32, k: u64, stop: u64, mask: u64, prefix: u64,
+) -> bool {
+    let f = folded.to_u64()
+    let bits = (f >> k) + prefix
+    if bits > RICE_MAX_BITS { return false }
+    stage_rice_bits(mut word, mut used, mut pos, mut buf, bits, stop | (f & mask))
+    true
+}
+
+/// Quad-packing scanner for `k <= RICE_QUAD_MAX_K`. Packs four
+/// codes per `u64` store whenever their combined width is at most `RICE_MAX_BITS`,
+/// breaking the serial shift dependency on `word`. On a wider quad or the final
+/// `1..=3` codes, emits one code up to `RICE_MAX_BITS` and resumes quad packing.
+/// Exits only at end-of-partition, when `pos > RICE_STAGE_MAX_POS`, or on a
+/// single code wider than `RICE_MAX_BITS`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_scan_4(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= RICE_QUAD_MAX_K && used0 < 8
+    let stop = 1u64 << k
+    let mask = stop - 1
+    let prefix = k + 1
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 4 { n - 3 } else { 0 }
+    // `BLOCK_SAMPLES * (RICE_MAX_BITS / 8)` exceeds `RICE_STAGE_LEN` (and `scan_3`/
+    // `scan_2` share this limit), so guard `buf[pos..pos + 8]` in both loops.
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let f2 = codes[i + 2].to_u64()
+            let f3 = codes[i + 3].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let b2 = (f2 >> k) + prefix
+            let b3 = (f3 >> k) + prefix
+            let b23 = b2 + b3
+            let all = b0 + b1 + b23
+            if all > RICE_MAX_BITS { break }
+            let p01 = ((stop | (f0 & mask)) << b1) | stop | (f1 & mask)
+            let p23 = ((stop | (f2 & mask)) << b3) | stop | (f3 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, all, (p01 << b23) | p23)
+            i += 4
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Triple-packing scanner for `k <= RICE_TRIPLE_MAX_K` (dispatched for
+/// `RICE_QUAD_MAX_K + 1..=RICE_TRIPLE_MAX_K`). Packs three codes per `u64`
+/// store whenever their combined width is at most `RICE_MAX_BITS`. On a wider
+/// triple or the final `1..=2` codes, emits one code up to `RICE_MAX_BITS` and
+/// resumes triple packing. Exits only at end-of-partition, when
+/// `pos > RICE_STAGE_MAX_POS`, or on a single code wider than `RICE_MAX_BITS`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_scan_3(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= RICE_TRIPLE_MAX_K && used0 < 8
+    let stop = 1u64 << k
+    let mask = stop - 1
+    let prefix = k + 1
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 3 { n - 2 } else { 0 }
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let f2 = codes[i + 2].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let b2 = (f2 >> k) + prefix
+            let all = b0 + b1 + b2
+            if all > RICE_MAX_BITS { break }
+            let p01 = ((stop | (f0 & mask)) << b1) | stop | (f1 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, all, (p01 << b2) | stop | (f2 & mask))
+            i += 3
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Pair-packing scanner for `k <= 30` (dispatched for
+/// `RICE_TRIPLE_MAX_K + 1..=30`). Packs two codes per `u64` store whenever
+/// their combined width is at most `RICE_MAX_BITS` (covering `k <= 27`; `k` in
+/// `28..=30` has `2 * (k + 1) >= 58` and emits one code per step). On a wider
+/// pair or the final code, emits one code up to `RICE_MAX_BITS` and resumes
+/// pair packing. Exits only at end-of-partition, when
+/// `pos > RICE_STAGE_MAX_POS`, or on a single code wider than `RICE_MAX_BITS`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_scan_2(codes: [u32], k: u64, mut buf: [u8], word0: u64, used0: u64) -> RiceScan {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= 30 && used0 < 8
+    let stop = 1u64 << k
+    let mask = stop - 1
+    let prefix = k + 1
+    let word = word0
+    let used = used0
+    let pos = 0u64
+    let n = codes.len()
+    let i = 0u64
+    let lim = if n >= 2 { n - 1 } else { 0 }
+    while i < n && pos <= RICE_STAGE_MAX_POS {
+        while i < lim && pos <= RICE_STAGE_MAX_POS {
+            let f0 = codes[i].to_u64()
+            let f1 = codes[i + 1].to_u64()
+            let b0 = (f0 >> k) + prefix
+            let b1 = (f1 >> k) + prefix
+            let both = b0 + b1
+            if both > RICE_MAX_BITS { break }
+            let c0 = stop | (f0 & mask)
+            let c1 = stop | (f1 & mask)
+            stage_rice_bits(mut word, mut used, mut pos, mut buf, both, (c0 << b1) | c1)
+            i += 2
+        }
+        if i >= n || pos > RICE_STAGE_MAX_POS { break }
+        if !stage_rice_one(mut word, mut used, mut pos, mut buf, codes[i], k, stop, mask, prefix) { break }
+        i += 1
+    }
+    RiceScan { done: i, pos, word: word & ((1u64 << used) - 1), used }
+}
+
+/// Write a single Rice partition into a caller-owned staging slice to avoid
+/// per-word Vec append calls inside the tight sample loop. Caller guarantees
+/// `k <= 30`, `codes.len() <= BLOCK_SAMPLES`, `buf.len() == RICE_STAGE_LEN`
+/// (`BLOCK_SAMPLES * 4`), and `w.used < 8`.
+@inline(never)
+@overflow(wrap)
+priv fn write_partition_into(mut w: Writer, codes: [u32], k: u64, mut buf: [u8]) {
+    assert codes.len() <= BLOCK_SAMPLES && buf.len() == RICE_STAGE_LEN && k <= 30 && w.used < 8
+    let mask = (1u64 << k) - 1
+    let word = w.held
+    let used = w.used
+    w.held = 0
+    w.used = 0
+    let i = 0u64
+    let n = codes.len()
+    while i < n {
+        let s = if k <= RICE_QUAD_MAX_K {
+            write_partition_scan_4(codes[i..n], k, mut buf, word, used)
+        } else if k <= RICE_TRIPLE_MAX_K {
+            write_partition_scan_3(codes[i..n], k, mut buf, word, used)
+        } else {
+            write_partition_scan_2(codes[i..n], k, mut buf, word, used)
+        }
+        word = s.word
+        used = s.used
+        i += s.done
+        if i == n {
+            if s.pos != 0 { w.bytes.push_bytes(buf[..s.pos]) }
+            break
+        }
+        let folded = codes[i].to_u64()
+        let (next_word, next_used) = write_long_rice(mut w, buf, s.pos, used, word, folded >> k, k, folded & mask)
+        word = next_word
+        used = next_used
+        i += 1
+    }
+    write_bits(mut w, used, word)
+}

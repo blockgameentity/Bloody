@@ -1,0 +1,1191 @@
+namespace blood.drive;
+
+// ---- CLI boundary. Admit the entire Test verb or explicitly refuse here. -------------------
+
+fn k2_test_request(inv: CliInvocation) -> TestRequest needs { std.os.Libc } fails { HostRefusal } {
+    let .Test { req } = inv.cmd else { fail HostRefusal { text: "expected a test request" } }
+    if inv.branch_explicit { fail HostRefusal { text: "--store-branch requires a stored test snapshot; K2 tests a captured checkout" } }
+    if !(blood.drive_core.VerifyMode.from_env() is .Remember) {
+        fail HostRefusal { text: "K2 cannot file or lift cross-route contradictions for BLOOD_VERIFY" }
+    }
+    if blood.runner.test_required_streak() > 1 {
+        fail HostRefusal { text: "K2 runs a single fresh dispatch; BLOOD_TEST_STREAK requires repeated execution" }
+    }
+    // Every output-producing cone is host-effectful, and the VM refuses those outright, so this
+    // pair could only ever print nothing. Refuse it instead of accepting a meaningless flag.
+    if inv.frozen && req.update { fail HostRefusal { text: "`blood test --update` cannot modify source files with --frozen" } }
+    if req.engine is .Vm && req.update { fail HostRefusal { text: "--engine vm cannot run --update; located sites require native execution" } }
+    if req.engine is .Vm && req.show_output { fail HostRefusal { text: "--engine vm cannot capture output; host effects require native execution" } }
+    if blood.runner.bare_sanitizer_env() is .Some(key) { fail HostRefusal { text: blood.runner.bare_sanitizer_notice(key) } }
+    let all_reaching = req.all_reaching || (req.cases is .Default && blood.drive_core.env_is_one(TEST_ALL_REACHING_ENV))
+    let engine = if req.update && req.engine is .Auto { blood.runner.TestEngine.Native } else { req.engine }
+    TestRequest { all_reaching, engine, ..req.clone() }
+}
+
+fn k2_trusted_tape(program: blood.drive_core.PkgProgram, decls: Vec<V2Decl>) -> bool {
+    let tape = [d.name.pkg.clone() for d in decls if d.name.ns == "std" && d.name.label == "Tape"]
+    if tape.len() != 1 { return false }
+    for p in program.pkgs {
+        if p.trust is .Std && program.names.get_view(p.id) is .Some(name) && name == tape[0] { break true }
+    } else { false }
+}
+
+fn k2_is_cwd_anchored(raw: str) -> bool {
+    raw == "." || raw == ".." || raw.starts_with("./") || raw.starts_with(".\\") || raw.starts_with("../") || raw.starts_with("..\\")
+}
+
+@derive(Copy)
+priv enum K2PrefixCheck { Posix, WinRaw, WinFolded, WinVerbatim }
+
+/// Strip a clean, fully qualified Win32 verbatim drive (`\\?\C:\...`) or UNC (`\\?\UNC\srv\sh\...`)
+/// prefix to its ordinary equivalent via [[blood.drive_core.strip_win_verbatim]], passing through
+/// ordinary drive-absolute, rooted, relative, and complete UNC paths. Rejects `\\.\` device paths,
+/// drive-relative `C:foo`, incomplete UNC shares, bare `\\?\C:`, verbatim paths containing `/`,
+/// `.` or `..`, and `\\?\Volume{...}`.
+fn k2_win_strip_verbatim(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel { return .None }
+    if pp.kind is .Unc {
+        return if std.path.win_prefix_is_complete(path, pp) { .Some(path.clone()) } else { .None }
+    }
+    if !std.path.win_kind_seps_literal(pp.kind) { return .Some(path.clone()) }
+    blood.drive_core.strip_win_verbatim(path)
+}
+
+/// Apply Win32 ordinary-path lexical `.`/`..` folding before reparse-point resolution while keeping
+/// clean verbatim drive/UNC paths uncollapsed and rejecting unsupported namespaces (`\\.\...`,
+/// `\\?\Volume{...}`, bare `\\?\C:`, `C:rel`, incomplete UNC, and verbatim `/`/`.`/`..`).
+fn k2_win_effective_path(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc && !std.path.win_prefix_is_complete(path, pp) { return .None }
+    if pp.kind is .VerbatimDrive | .VerbatimUnc {
+        if !std.path.win_prefix_is_complete(path, pp) ||
+            blood.drive_core.win_verbatim_has_dots_or_slash(path) {
+            return .None
+        }
+        return .Some(path.clone())
+    }
+    .Some(std.path.normalize_in(.Windows, path))
+}
+
+/// Anchor a Windows logical path `path` against `base_cwd` without resolving reparse points first.
+/// Rejects drive-relative (`C:sub`), device (`\\.\...`), incomplete UNC, and unsupported verbatim namespaces.
+fn k2_win_anchor_logical(base_cwd: str, path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc {
+        return if std.path.win_prefix_is_complete(path, pp) { .Some(path.clone()) } else { .None }
+    }
+    if std.path.win_kind_seps_literal(pp.kind) { return k2_win_strip_verbatim(path) }
+    if pp.kind is .DriveAbs { return .Some(path.clone()) }
+    let cwd_ord = k2_win_strip_verbatim(base_cwd) ?? return .None
+    let bp = std.path.parse_win_prefix(cwd_ord)
+    let cwd_rooted = bp.kind is .DriveAbs ||
+        (bp.kind is .Unc && std.path.win_prefix_is_complete(cwd_ord, bp))
+    if !cwd_rooted { return .None }
+    if pp.kind is .Rooted {
+        return .Some("${cwd_ord[0u64..bp.prefix_end]}$path")
+    }
+    .Some(blood.drive_core.path_join_sep(cwd_ord, path))
+}
+
+/// Resolve `cwd` to a rooted, non-verbatim logical Windows path without resolving reparse points.
+fn k2_win_logical_cwd(cwd: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(cwd)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc {
+        return if std.path.win_prefix_is_complete(cwd, pp) { .Some(cwd.clone()) } else { .None }
+    }
+    if std.path.win_kind_seps_literal(pp.kind) { return k2_win_strip_verbatim(cwd) }
+    if pp.kind is .DriveAbs { return .Some(cwd.clone()) }
+    let proc_cwd = blood.drive_core.call_cwd() ?? return .None
+    k2_win_anchor_logical(proc_cwd, cwd)
+}
+
+fn k2_dir_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        match st_res {
+            .Ok(st) if st.kind is .Dir => std.sys.Stat.file_id(st),
+            _ => .None,
+        }
+    }
+}
+
+/// Pure spelling relativization under `root_abs`, preserving exact directory and file casing
+/// (stripping clean Win32 verbatim drive/UNC prefixes first).
+fn k2_under_root_exact(flavor: std.path.PathFlavor, root_abs: str, resolved: str) -> Option<str> {
+    if !(flavor is .Windows) { return qv2_rel_under(flavor, root_abs, resolved, ".") }
+    let root_ord = k2_win_strip_verbatim(root_abs) ?? return .None
+    let res_ord = k2_win_strip_verbatim(resolved) ?? return .None
+    let root_key = qv2_path_key(std.path.normalize_in(.Windows, root_ord))
+    let abs = qv2_path_key(std.path.normalize_in(.Windows, res_ord))
+    if !blood.drive_core.path_is_abs(root_key) || !blood.drive_core.path_is_abs(abs) { return .None }
+    if abs == root_key { return .Some(".") }
+    let pref = if root_key.ends_with("/") { root_key.clone() } else { "$root_key/" }
+    if abs.starts_with(pref) {
+        return .Some(cli_path_key(abs[pref.len()..abs.len()].clone()))
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum K2CwdScope { Inside, Outside, Unknown }
+
+priv fn k2_win_match_root(root_abs: str, target: str, fail_closed: bool) -> (K2CwdScope, str) needs { std.os.Libc } {
+    let root_ord = k2_win_strip_verbatim(root_abs) ?? return (.Unknown, "")
+    let tgt_ord = k2_win_strip_verbatim(target) ?? return (.Unknown, "")
+    let root_id = k2_dir_file_id(root_ord) ?? return (.Unknown, "")
+    let norm = std.path.normalize_in(.Windows, tgt_ord)
+    let np = std.path.parse_win_prefix(norm)
+    if !(np.kind is .DriveAbs || (np.kind is .Unc && std.path.win_prefix_is_complete(norm, np))) {
+        return (.Unknown, "")
+    }
+    match k2_dir_file_id(norm) {
+        .Some(id) => if id == root_id { return (.Inside, ".") }
+        .None => if fail_closed { return (.Unknown, "") }
+    }
+    // Walk ancestors from deepest to volume root so the closest matching root prefix wins
+    // (when `!fail_closed`, still handles deleted trailing subdirs like `gone/` whose parent matches).
+    let tail: Option<u64> = .None
+    let i = norm.len()
+    while i > np.root_end {
+        i -= 1
+        if norm.byte(i) == '\\' {
+            match k2_dir_file_id(norm[0u64..i]) {
+                .Some(id) => if id == root_id { tail = .Some(i + 1u64); break }
+                .None => if fail_closed { return (.Unknown, "") }
+            }
+        }
+    }
+    if tail is .None && np.root_end > 0u64 && np.root_end <= norm.len() {
+        match k2_dir_file_id(norm[0u64..np.root_end]) {
+            .Some(id) => if id == root_id { tail = .Some(np.root_end) }
+            .None => if fail_closed { return (.Unknown, "") }
+        }
+    }
+    if tail is .Some(at) { return (.Inside, if fail_closed { "" } else { cli_path_key(norm[at..norm.len()].clone()) }) }
+    (.Outside, "")
+}
+
+/// Classify `resolved_cwd` relative to `root_abs` on Windows using OS `FileId` on `resolved_cwd`
+/// and EVERY ancestor up to the volume root. Any missing/unreadable `FileId` returns `.Unknown`
+/// (fail-closed) rather than `.Outside`.
+fn k2_win_cwd_scope(root_abs: str, resolved_cwd: str) -> K2CwdScope needs { std.os.Libc } {
+    k2_win_match_root(root_abs, resolved_cwd, true).0
+}
+
+/// System-disk relativization under `root_abs`. On POSIX uses exact canonical prefix matching; on
+/// Windows always verifies the matched prefix of `resolved` against `root_abs`'s OS `FileId`
+/// (`dev` + 128-bit file number) — requiring both identities to exist and match — so exact spellings,
+/// Unicode case differences (`C:\ÉCOLE` vs `C:\école`), and 8.3 short aliases resolve via true OS
+/// directory identity without ever conflating distinct case-sensitive directories or losing exact
+/// relative file casing inside the repo.
+fn k2_under_root_system(flavor: std.path.PathFlavor, root_abs: str, resolved: str) -> Option<str> needs { std.os.Libc } {
+    if !(flavor is .Windows) { return k2_under_root_exact(flavor, root_abs, resolved) }
+    let (scope, rel) = k2_win_match_root(root_abs, resolved, false)
+    if scope is .Inside { .Some(rel) } else { .None }
+}
+
+fn k2_system_check_prefixes(path: str, root_end: u64, mode: K2PrefixCheck) -> bool needs { std.sys.Fs } {
+    let win = !(mode is .Posix)
+    let verbatim = mode is .WinVerbatim
+    let check_tail = !(mode is .WinRaw)
+    let i = root_end
+    while i < path.len() {
+        let b = path.byte(i)
+        let is_sep = if verbatim { b == '\\' } else { b == '/' || (win && b == '\\') }
+        if is_sep && i > 0 {
+            let pref = path[0..i].clone()
+            let r = i + 1
+            while r < path.len() {
+                let rb = path.byte(r)
+                let r_sep = if verbatim { rb == '\\' } else { rb == '/' || (win && rb == '\\') }
+                if !r_sep { break }
+                r += 1
+            }
+            let rest = path[r..path.len()].clone()
+            let dot_next = rest == "." || rest == ".." || rest.starts_with("./") || rest.starts_with("../") ||
+                (win && !verbatim && (rest.starts_with(".\\") || rest.starts_with("..\\")))
+            let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(pref))
+            match st_res {
+                .Ok(st) => if !(st.kind is .Dir) { return false }
+                .Err(err) => {
+                    if dot_next || !(err.kind is .NotFound) { return false }
+                    if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(pref))).is_ok() { return false }
+                }
+            }
+        }
+        i += 1
+    }
+    if check_tail {
+        let tail_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if tail_res is .Err(err) {
+            if !(err.kind is .NotFound) { return false }
+            if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))).is_ok() { return false }
+        }
+    }
+    true
+}
+
+/// Resolve `path` on `SystemFs` without falling back to lexical `..` folding on OS errors
+/// (`ELOOP`, `ENOTDIR`, `EACCES`), matching POSIX symlink-before-`..` on Unix and Win32
+/// lexical-`..`-before-reparse-point on ordinary Windows paths while keeping verbatim paths strict.
+fn k2_system_resolve(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        if flavor is .Windows {
+            let pp = std.path.parse_win_prefix(path)
+            let verbatim = std.path.win_kind_seps_literal(pp.kind)
+            let effective = k2_win_effective_path(path) ?? return .None
+            let raw_mode = if verbatim { K2PrefixCheck.WinVerbatim } else { K2PrefixCheck.WinRaw }
+            if !k2_system_check_prefixes(path, pp.root_end, raw_mode) { return .None }
+            let resolved = (try std.sys.Fs.resolve(effective)).ok() ?? return .None
+            if !verbatim {
+                let ep = std.path.parse_win_prefix(effective)
+                if !k2_system_check_prefixes(effective, ep.root_end, .WinFolded) { return .None }
+            }
+            return .Some(resolved)
+        }
+        let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return .None
+        if !k2_system_check_prefixes(path, 0u64, .Posix) { return .None }
+        .Some(resolved)
+    }
+}
+
+fn k2_is_existing_dir(path: str) -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        match st_res {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Resolve an existing directory path under Windows Win32 lexical-`..`-before-reparse semantics,
+/// anchored against logical `base_cwd`, returning its canonical slash key when it is a directory.
+fn k2_win_resolve_existing_dir(base_cwd: str, dir: str) -> Option<str> needs { std.os.Libc } {
+    let anchored = k2_win_anchor_logical(base_cwd, dir) ?? return .None
+    let resolved = k2_system_resolve(.Windows, anchored) ?? return .None
+    let ord = k2_win_strip_verbatim(resolved) ?? return .None
+    if k2_is_existing_dir(ord) { .Some(cli_path_key(ord)) } else { .None }
+}
+
+/// Canonical checkout root base key anchored against `cwd` on Windows so relative roots such as
+/// `..` discovered from a junction `cwd` fold lexically before following reparse points.
+fn k2_checkout_root_base(disk: blood.drive_core.Disk, root: str, cwd: str) -> Option<str> needs { std.os.Libc } {
+    if disk.is_system() && std.path.host_flavor() is .Windows {
+        let pp = std.path.parse_win_prefix(root)
+        if pp.kind is .DriveAbs || pp.kind is .Unc || std.path.win_kind_seps_literal(pp.kind) {
+            let resolved = k2_system_resolve(.Windows, root) ?? return .None
+            let ord = k2_win_strip_verbatim(resolved) ?? return .None
+            return if k2_is_existing_dir(ord) { .Some(cli_path_key(ord)) } else { .None }
+        }
+        let cwd_logical = k2_win_logical_cwd(cwd) ?? return .None
+        return k2_win_resolve_existing_dir(cwd_logical, root)
+    }
+    checkout_dir_key(disk, root)
+}
+
+fn k2_rel_under_root(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str, raw: str) -> Option<str> needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    if base is .Some(root_abs) {
+        if disk.is_system() {
+            if flavor is .Windows {
+                let cwd_logical = k2_win_logical_cwd(cwd) ?? return .None
+                if k2_win_resolve_existing_dir(cwd_logical, ".") is .None { return .None }
+                let joined = blood.drive_core.path_join_sep(cwd_logical, raw)
+                let resolved = k2_system_resolve(flavor, joined) ?? return .None
+                return k2_under_root_system(flavor, root_abs, resolved)
+            }
+            if !k2_is_existing_dir(cwd) { return .None }
+            let cwd_abs = checkout_dir_key(disk, cwd) ?? return .None
+            let joined = std.path.join_in(flavor, cwd_abs, raw)
+            let resolved = k2_system_resolve(flavor, joined) ?? return .None
+            return k2_under_root_system(flavor, root_abs, resolved)
+        }
+        let cwd_abs = checkout_dir_key(disk, cwd) ?? cwd.clone()
+        let joined_key = cli_path_key(blood.drive_core.path_join_sep(cwd_abs, raw))
+        let raw_key = cli_path_key(raw)
+        if blood.host.has_blood_source_ext(raw_key) {
+            let parent_opt: Option<str> = (try std.path.parent_in(std.path.PathFlavor.Windows, joined_key)).ok()
+            let leaf_opt: Option<str> = (try std.path.file_name_in(std.path.PathFlavor.Windows, joined_key)).ok()
+            if parent_opt is .Some(parent) && leaf_opt is .Some(leaf) && checkout_dir_key(disk, parent) is .Some(parent_abs) {
+                return qv2_rel_under_mem(root_abs, parent_abs, leaf)
+            }
+        } else if checkout_dir_key(disk, joined_key) is .Some(dir_abs) {
+            return qv2_rel_under_mem(root_abs, dir_abs, ".")
+        }
+        return qv2_rel_under_mem(root_abs, cwd_abs, raw_key)
+    }
+    if disk.is_system() { return .None }
+    qv2_rel_under_mem(root, cwd, raw)
+}
+
+/// True only when `cwd` resolves cleanly to an existing directory that is proven NOT inside `root`.
+/// Any unresolvable, unsupported-namespace, or in-root `cwd` returns `false` so unanchored operands
+/// fail closed instead of falling back to checkout-relative matching.
+fn k2_cwd_proven_outside(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str) -> bool needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    if !disk.is_system() {
+        return !(k2_rel_under_root(disk, root, base, cwd, ".") is .Some(_))
+    }
+    let .Some(root_abs) = base else { return false }
+    if flavor is .Windows {
+        let cwd_logical = k2_win_logical_cwd(cwd) ?? return false
+        let cwd_resolved = k2_win_resolve_existing_dir(cwd_logical, ".") ?? return false
+        return k2_win_cwd_scope(root_abs, cwd_resolved) is .Outside
+    }
+    if !k2_is_existing_dir(cwd) { return false }
+    let cwd_abs = checkout_dir_key(disk, cwd) ?? return false
+    k2_under_root_system(flavor, root_abs, cwd_abs) is .None
+}
+
+fn k2_abs_under_root(disk: blood.drive_core.Disk, root: str, base: Option<str>, raw: str) -> str needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let outside = "/outside/${cli_path_key(raw)}"
+    if base is .Some(root_abs) {
+        if disk.is_system() {
+            let resolved = k2_system_resolve(flavor, raw) ?? return outside
+            if k2_under_root_system(flavor, root_abs, resolved) is .Some(rel) { return rel }
+            return outside
+        }
+        let raw_key = cli_path_key(raw)
+        let parent_opt: Option<str> = (try std.path.parent_in(std.path.PathFlavor.Windows, raw_key)).ok()
+        let leaf_opt: Option<str> = (try std.path.file_name_in(std.path.PathFlavor.Windows, raw_key)).ok()
+        if parent_opt is .Some(parent) && leaf_opt is .Some(leaf) && checkout_dir_key(disk, parent) is .Some(parent_abs) {
+            if qv2_rel_under_mem(root_abs, parent_abs, leaf) is .Some(rel) { return rel }
+            return outside
+        }
+        if qv2_rel_under_mem(root_abs, raw_key, ".") is .Some(rel) { return rel }
+        return outside
+    }
+    if !disk.is_system() && qv2_rel_under_mem(root, raw, ".") is .Some(rel) { return rel }
+    outside
+}
+
+/// Resolve file and directory operands from the invocation's working directory under `root`.
+/// Explicitly `cwd`-anchored spellings (`.`, `..`, `./`, `../`) and paths from an in-root or
+/// unresolvable `cwd` never fall back to checkout-relative matching.
+fn k2_checkout_key(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str, raw: str) -> str needs { std.os.Libc } {
+    if raw == "" { return "" }
+    let is_abs = blood.drive_core.path_is_abs(raw) || blood.drive_core.path_is_drive_prefix(raw)
+    if is_abs { return k2_abs_under_root(disk, root, base, raw) }
+    if k2_rel_under_root(disk, root, base, cwd, raw) is .Some(rel) { return rel }
+    let outside = "/outside/${cli_path_key(raw)}"
+    if k2_is_cwd_anchored(raw) || !k2_cwd_proven_outside(disk, root, base, cwd) { return outside }
+    let fallback_cwd = if disk.is_system() && std.path.host_flavor() is .Windows {
+        let .Some(b) = base else { return outside }
+        b.clone()
+    } else {
+        root.clone()
+    }
+    if k2_rel_under_root(disk, root, base, fallback_cwd, raw) is .Some(rel) { return rel }
+    if !disk.is_system() && base is .None && !raw.contains("..") { return lint_rel_key(root, raw) }
+    outside
+}
+
+fn k2_prepared_decls(mut owner: blood.store_v2.Session, cache_dir: str, move decls: Vec<V2Decl>, sites: ImportSites) -> Vec<V2Decl> needs { std.sys.Fs } {
+    if decls.len() == 0 && sites.reuse is .Some((cat_key, _)) {
+        if checkout_directory_in(cache_dir, sites.reuse_slot, cat_key) is .Some(cat) { return move cat.declarations }
+    } else if sites.library.records() != 0 {
+        if (try qv2_entries(mut owner)).ok() is .Some(entries) && decls.len() + sites.library.records() == entries.len() {
+            let raw = sites.library.pack(decls.clone(), [])
+            let parsed = try blood.codec.unpack_bytes<CheckoutCatalog>(raw.view_of())
+            if parsed.ok() is .Some(cat) { return move cat.declarations }
+        }
+    }
+    decls
+}
+
+/// Full verification (`BLOOD_VERIFY=1|full`) disables `$db/k2-reach` so selection neither reads
+/// nor writes cached reachability edges. `Dirty` retains reuse because it only re-runs picked
+/// tests rather than re-deriving the whole store.
+fn k2_reach_cache_mode(frozen: bool, move reach_dir: str, verify: blood.drive_core.VerifyMode) -> K2ReachCache {
+    if verify is .Verify { return .Off }
+    if frozen { K2ReachCache.Read(reach_dir) } else { K2ReachCache.Update(reach_dir) }
+}
+
+/// Whether `pin` is an unaccepted cold-staged head (`k2-staged-checkout` written by
+/// `load --stage-only` or a cold incremental `blood test`) with no matching
+/// `BranchGreen` seal. Missing, unreadable, non-regular, corrupt, or mismatched
+/// markers return `false` without probing `HEAD`, so callers fail closed to treating
+/// `pin` as an accepted prior.
+priv fn k2_head_is_staged_only(db: str, pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
+    if db == "" || pin.fence.generation.value == 0 { return false }
+    let raw = staged_checkout_file(db).read() ?? return false
+    if staged_checkout_held(raw.view_of(), pin) is .None { return false }
+    // Check `BranchGreen` after reading `k2-staged-checkout` so a concurrent acceptance that
+    // wrote the seal right before clearing the marker is observed as accepted, without
+    // duplicating the `HEAD` probe when no matching seal exists.
+    qv2_read_matching_seal(k2_cache_dir(db), pin) is .None
+}
+
+/// Whether every subcache `k2_execute` can open under `cache_dir` already carries a sealed
+/// `HEAD` (`$cache_dir/HEAD` when `cohort_enabled` is false, and both `$cache_dir/HEAD` and
+/// `$cache_dir/cohort/HEAD` when `cohort_enabled` is true, since cohort execution may still fall
+/// back to singleton picks), so opening it installs `cache.parent` and `seed_std` returns early
+/// without consulting `request.proofs`.
+priv fn k2_cache_has_head(cache_dir: str, cohort_enabled: bool) -> bool needs { std.sys.Fs } {
+    if cache_dir == "" { return false }
+    if !(std.sys.Fs.exists("$cache_dir/HEAD") ?? false) { return false }
+    !cohort_enabled || (std.sys.Fs.exists("$cache_dir/cohort/HEAD") ?? false)
+}
+
+/// Whether a `test` admission wants `std` proofs for execution and cold reach. `reach_want`
+/// mirrors `qv2_wants_std_proofs` over the same admission sites and staged-edit predicate as
+/// `check`, including marker-free `.Staged` reuse. `exec_want` also attaches proofs when the
+/// execution cache is not fully sealed: `frozen` always sets it conservatively, even when
+/// `k2_execute` inspects an existing workspace or cohort seal, because `seed_std` returns early
+/// only when `cache.parent` comes from `HEAD`. `k2_cache_has_head` checks every subcache
+/// `k2_execute` can open (`$cache_dir/HEAD`, plus `$cache_dir/cohort/HEAD` when
+/// `cohort_enabled`), so a warm `k2-tests` cache skips the proof disk probe altogether.
+priv fn k2_test_wants_std_proofs(
+    inv_db: str, frozen: bool, pre_edit_pin: blood.query.CacheStamp, q: blood.query.QueryRequest,
+    sites: ImportSites, staged_only: bool, exec_cache_dir: str, cohort_enabled: bool
+) -> (bool, bool) needs { std.sys.Fs } {
+    if q.mode is .Cold || q.upstream is .None { return (false, false) }
+    let staged_edit = staged_only || q.staged_genesis is .Some(_) || qv2_edited_from_staged(inv_db, pre_edit_pin, q, sites)
+    let reach_want = qv2_wants_std_proofs(sites, true, staged_edit)
+    let exec_cache_empty = frozen || !k2_cache_has_head(exec_cache_dir, cohort_enabled)
+    let exec_want = reach_want || exec_cache_empty
+    (exec_want, reach_want)
+}
+
+priv struct K2TestStdProofs {
+    exec: Option<blood.query.StdSource>
+    cold_reach: Option<blood.query.StdSource>
+}
+
+/// Resolve the execution and cold-reach `std` proofs for a `test` admission using
+/// `k2_test_wants_std_proofs`. The execution probe targets scratch `dir` under `--frozen` or
+/// the store's `k2-tests` cache otherwise; cold reach always probes scratch `dir`.
+priv fn k2_test_resolve_std_proofs(
+    disk: blood.drive_core.Disk, lib: QueryStd, sites: ImportSites, q: blood.query.QueryRequest,
+    dir: str, frozen: bool, inv_db: str, pre_edit_pin: blood.query.CacheStamp,
+    staged_only: bool, direct: bool, prior_none: bool, unaccepted_reach: bool, generation: u64
+) -> K2TestStdProofs needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let exec_cache_dir = if frozen { k2_exec_cache_dir(dir, direct) } else if inv_db == "" { "" } else { k2_exec_cache_dir(inv_db, direct) }
+    let (exec_want, reach_want) = k2_test_wants_std_proofs(inv_db, frozen, pre_edit_pin, q, sites, staged_only, exec_cache_dir, k2_test_cohort_enabled())
+    let exec_proofs: Option<blood.query.StdSource> = if exec_want {
+        let probe = blood.query.QueryRequest {
+            scope: .Roots([]), index: .BranchGreen, copy_answers: false,
+            cache_dir: if frozen { dir.clone() } else { exec_cache_dir }, ..q.clone()
+        }
+        lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
+        move probe.proofs
+    } else { .None }
+    let cold_reach: Option<blood.query.StdSource> = if prior_none && (unaccepted_reach || generation == 0) && reach_want {
+        let probe = blood.query.QueryRequest {
+            scope: .Roots([]), index: .BranchGreen, copy_answers: false,
+            cache_dir: dir.clone(), ..k2_reach_request(q)
+        }
+        lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
+        move probe.proofs
+    } else { .None }
+    K2TestStdProofs { exec: move exec_proofs, cold_reach: move cold_reach }
+}
+
+/// Retry at most 4 times after the initial attempt (5 total attempts) when an external writer
+/// advances `$db/k2/HEAD` monotonically past this attempt's observed/published fence.
+priv const K2_TEST_SUPERSEDED_MAX_RETRIES: u64 = 4
+priv const K2_WRONG_BRANCH_MESSAGE: str = "this K2 store belongs to another branch"
+
+/// Observe the current on-disk `PublishFence` of `store_dir`, returning `.None` when `HEAD` is
+/// absent or unreadable so retries never mask disk faults.
+priv fn k2_observe_disk_fence(store_dir: str) -> Option<blood_core.PublishFence> needs { std.sys.Fs } {
+    let anchor: Option<blood.store_v2.Anchor> = try blood.store_v2.disk_anchor(store_dir)
+    if anchor is .Some(a) { .Some(a.fence) } else { .None }
+}
+
+/// True when `$store_dir/HEAD` strictly advanced in lexicographic
+/// `(format, generation)` order within the same scope, reading `HEAD` once so
+/// cross-incarnation rollbacks (higher generation at an older format),
+/// same-generation replacements, scope changes, and unreadable states fail
+/// closed.
+priv fn k2_external_head_advanced(
+    store_dir: str,
+    observed: Option<blood.store_v2.Anchor>,
+) -> bool needs { std.sys.Fs } {
+    let .Some(before) = observed else { return false }
+    let now_opt: Option<blood.store_v2.Anchor> = try blood.store_v2.disk_anchor(store_dir)
+    let .Some(now) = now_opt else { return false }
+    now.fence.scope == before.fence.scope
+        && (now.format > before.format
+            || (now.format == before.format
+                && now.fence.generation.value > before.fence.generation.value))
+}
+
+/// Whether `why` is a retryable superseded or stale-cache refusal produced by a concurrent writer
+/// advancing `$db/k2/HEAD` mid-checkout. Reuses the shared producer constants, `cli_is_superseded_line`
+/// (rejecting multi-line/annotated text), and `qv2_query_fault_text(.Cache(.Stale))`.
+priv fn k2_is_retryable_superseded_refusal(why: str) -> bool {
+    why == K2_SUPERSEDED_SELECTION_MSG
+        || why == K2_SUPERSEDED_RUN_MSG
+        || why == K2_SUPERSEDED_EXEC_MSG
+        || why == K2_SUPERSEDED_NATIVE_MSG
+        || cli_is_superseded_line(why)
+        || why == qv2_query_fault_text(.Cache(.Stale))
+}
+
+priv fn k2_choice_executed_unreplayable_effects(c: K2Choice) -> bool {
+    if c.executed_unreplayable { return true }
+    if c.cached || c.observation is .None { return false }
+    !k2_choice_cacheable(c)
+}
+
+/// True when `r` has zero test failures, no sticky `retry_vetoed` bit (from an evicted initial
+/// batch failure), zero freshly executed non-cacheable (host-effectful, run-dependent, or fiber)
+/// picks whose observable side effects must not be repeated, at least one refusal, and every
+/// refusal on `r.refusals` and `r.choices` is a retryable superseded/stale-cache refusal.
+/// `r.exclusions` holds non-refusal filter/skip notices and is intentionally not treated as a refusal.
+priv fn k2_receipt_was_superseded(r: K2Receipt) -> bool {
+    if r.failed != 0 || r.retry_vetoed { return false }
+    let saw_superseded = false
+    for n in r.refusals {
+        if !k2_is_retryable_superseded_refusal(n.why) { return false }
+        saw_superseded = true
+    }
+    for c in r.choices {
+        if k2_choice_executed_unreplayable_effects(c) { return false }
+        if c.refusal is .Some(why) {
+            if !k2_is_retryable_superseded_refusal(why) { return false }
+            saw_superseded = true
+        }
+    }
+    saw_superseded
+}
+
+priv struct K2TestLockFailed { priv path: str, priv code: i32 }
+
+/// Always capture the bytes and rebind. A file stamp or green check is not proof
+/// of the absence of a new candidate, or of a test execution. Keep the durable
+/// owner and the private prepared view separate until the very last fence check.
+priv fn k2_test_checkout_with_trusted_head(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, move partial: Option<K2PartialReplay>, system_fs: bool, move failed_replays: Map<str, K2FailedReplay>, trusted_head: str) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    K2TestLockFailed, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    let backing: K2TestFsBacking = if system_fs { .System } else { .Virtual }
+    let acquired = try { k2_acquire_test_lock_scope(disk, inv.db, inv.read_only_store, backing)? }
+        catch { blood.drive_core.IoFailed { path, code } => fail K2TestLockFailed { path, code } }
+    defer k2_close_acquired_lock(move acquired)
+    let eff_inv = k2_inv_with_lock_scope(inv, acquired.scope)
+    provide { K2TestLockGuardFs(acquired.scope.held_lock_ids.clone()) } {
+        k2_test_checkout_in_scope(
+            mut disk, eff_inv, req, root, cwd, mut lib, identity, mut prof,
+            move partial, system_fs, move failed_replays, acquired.scope, trusted_head,
+        )?
+    }
+}
+
+/// Re-key decoded `--failed` replay witnesses from `id:` to `name:` in `targets` order,
+/// keeping the first entry per non-empty name (matching `test_run_log_failed_replays_with`).
+priv fn k2_rekey_failed_replays_by_name(
+    targets: Vec<K2ExactTarget>,
+    move replays: Map<str, K2FailedReplay>,
+) -> Map<str, K2FailedReplay> {
+    let out = Map.new<str, K2FailedReplay>()
+    if replays.len() == 0u64 { return out }
+    for et in targets {
+        if et.name == "" { continue }
+        let dst = test_run_log_failure_key("", et.name)
+        if out.contains(dst) { continue }
+        let src = test_run_log_failure_key(et.id, et.name)
+        if replays.remove(src) is .Some(entry) {
+            out.insert(move dst, move entry)
+        }
+    }
+    out
+}
+
+/// Re-check saved `DefId` trust against the opened and post-admission store anchors so resets
+/// before open, during admission, or across superseded retries downgrade to exact-name lookup.
+priv fn k2_exact_target_trust(
+    trusted_head: str,
+    owner_reset: AdmitBackingReset,
+    open_anchor: blood.store_v2.Anchor,
+    cur_anchor: blood.store_v2.Anchor,
+    was_cold: bool,
+) -> TestRunIdTrust {
+    if !(owner_reset is .Unchanged) || was_cold || cur_anchor != open_anchor {
+        return .NameOnly
+    }
+    if test_run_log_fence_matches_head(cur_anchor.fence, trusted_head) { .Keep } else { .NameOnly }
+}
+
+/// Downgrade `exact_targets` and `failed_replays` together when `trust` is `.NameOnly`.
+priv fn k2_apply_exact_target_trust(
+    req: TestRequest,
+    move failed_replays: Map<str, K2FailedReplay>,
+    trust: TestRunIdTrust,
+) -> (TestRequest, Map<str, K2FailedReplay>) {
+    if req.exact_targets.len() == 0u64 || trust is .Keep {
+        return (req.clone(), move failed_replays)
+    }
+    let rekeyed = k2_rekey_failed_replays_by_name(req.exact_targets, move failed_replays)
+    let stripped = TestRequest { exact_targets: test_run_log_strip_target_ids(req.exact_targets), ..req.clone() }
+    (stripped, rekeyed)
+}
+
+/// Run a test checkout under an active `K2TestLockScope` (and `K2TestLockGuardFs`), retrying
+/// superseded outcomes while an external writer monotonically advances `$db/k2/HEAD`.
+priv fn k2_test_checkout_in_scope(
+    mut disk: blood.drive_core.Disk,
+    run_inv: CliInvocation,
+    req: TestRequest,
+    root: str,
+    cwd: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+    move partial: Option<K2PartialReplay>,
+    system_fs: bool,
+    move failed_replays: Map<str, K2FailedReplay>,
+    lock_scope: K2TestLockScope,
+    trusted_head: str,
+) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    let can_retry = system_fs && !run_inv.read_only_store && run_inv.db != "" && disk.is_system()
+    if !can_retry {
+        let unused_anchor: Option<blood.store_v2.Anchor> = .None
+        let unused_accepted: Option<u64> = .None
+        return k2_test_checkout_once(
+            mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
+            move partial, system_fs, move failed_replays, lock_scope, trusted_head,
+            .Allow, mut unused_anchor, mut unused_accepted,
+        )?
+    }
+    let store = k2_store_dir(run_inv.db)
+    let held_partial: Option<K2PartialReplay> = move partial
+    let has_replays = failed_replays.len() != 0
+    let accepted_prior_format: Option<u64> = .None
+    loop (attempt: u64 = 0) {
+        // Populated right after `admit_open_store` succeeds (open errors do not retry).
+        let observed_anchor: Option<blood.store_v2.Anchor> = .None
+        let reset_policy = if attempt == 0 {
+            BackingResetPolicy.Allow
+        } else {
+            BackingResetPolicy.Skip
+        }
+        // A partial replay belongs to the prior fence only; failed-replay witnesses are input-only
+        // tokens cloned for retries and consumed on the final attempt.
+        let cur_partial = std.mem.replace<Option<K2PartialReplay>>(mut held_partial, .None)
+        let cur_replays: Map<str, K2FailedReplay> = if !has_replays {
+            Map.new()
+        } else if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES {
+            failed_replays.clone()
+        } else {
+            std.mem.replace<Map<str, K2FailedReplay>>(mut failed_replays, Map.new())
+        }
+        let outcome: Result<K2Receipt, HostRefusal> = try {
+            .Ok(k2_test_checkout_once(
+                mut disk, run_inv, req, root, cwd, mut lib, identity, mut prof,
+                move cur_partial, system_fs, move cur_replays, lock_scope, trusted_head,
+                reset_policy, mut observed_anchor, mut accepted_prior_format,
+            )?)
+        } catch {
+            HostRefusal { text, reason } => .Err(HostRefusal { text, reason })
+            _ => ?
+        }
+        match move outcome {
+            .Ok(r) => {
+                if !r.ok && attempt < K2_TEST_SUPERSEDED_MAX_RETRIES
+                    && k2_receipt_was_superseded(r)
+                    && k2_external_head_advanced(store, observed_anchor)
+                {
+                    continue(attempt + 1)
+                }
+                break move r
+            }
+            .Err(refusal) => {
+                if attempt < K2_TEST_SUPERSEDED_MAX_RETRIES
+                    && k2_is_retryable_superseded_refusal(refusal.text)
+                    && k2_external_head_advanced(store, observed_anchor)
+                {
+                    continue(attempt + 1)
+                }
+                fail refusal
+            }
+        }
+    }
+}
+
+/// Append `extra` notices into `dst`, sort canonically, and deduplicate exact
+/// duplicates (matching `k2_plan`'s notice ordering).
+priv fn k2_merge_notices(mut dst: Vec<K2Notice>, extra: [K2Notice]) {
+    for n in extra { dst.push(n.clone()) }
+    dst.sort_by({ a: K2Notice, b: K2Notice => a.cmp(b) })
+    let out: Vec<K2Notice> = []
+    for n in dst {
+        let dup = if out.len() != 0 { out[out.len() - 1] == n } else { false }
+        if !dup { out.push(n.clone()) }
+    }
+    dst = move out
+}
+
+/// Finalize a targeted selection widened after resetting an accepted baseline:
+/// mark scope `.Reaching`, preserve live ambiguous-target refusals and any live
+/// requested dependency (e.g. `std`) test targets, and enforce
+/// `WIDE_TEST_RUN_CAP` unless `--all-reaching` is set.
+priv fn k2_apply_reset_widening(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    q: blood.query.QueryRequest,
+    req: TestRequest,
+    args: Vec<K2TargetArg>,
+    dir: str,
+    test_paths: Set<str>,
+    mut selection: K2Selection,
+) needs { std.sys.Fs } fails { HostRefusal } {
+    selection.plan.scope = .Reaching
+    let requested = k2_targets(selection.roots, req, args, K2Change {}, .PathsOrNames)
+    let live_ambiguous: Vec<K2Notice> = []
+    for n in requested.refused {
+        // Keep live ambiguity refusals from `k2_name` / `k2_by_name`; omit
+        // `unknown test target` refusals since they may name retired targets.
+        if n.why.starts_with("ambiguous: ") { live_ambiguous.push(n.clone()) }
+    }
+    if live_ambiguous.len() != 0 {
+        k2_merge_notices(mut selection.plan.refused, live_ambiguous.view_of())
+    }
+    let dep_ids = Set.new<blood_core.DefId>()
+    let dep_id_list: Vec<blood_core.DefId> = []
+    for r in selection.roots {
+        if r.dependency && !(r.kind is .Definition) && requested.direct.contains(r.id) {
+            if dep_ids.insert(r.id) { dep_id_list.push(r.id) }
+        }
+    }
+    let dep_targets: Vec<str> = []
+    let dep_args: Vec<K2TargetArg> = []
+    if dep_id_list.len() != 0 {
+        for idx in 0u64..args.len() {
+            let one_req = TestRequest { targets: [req.targets[idx].clone()], ..req.clone() }
+            let one_ask = k2_targets(
+                selection.roots, one_req, [args[idx].clone()], K2Change {}, .PathsOrNames,
+            )
+            let hits_dep = for id in dep_id_list {
+                if one_ask.direct.contains(id) { break true }
+            } else { false }
+            if hits_dep {
+                dep_targets.push(req.targets[idx].clone())
+                dep_args.push(args[idx].clone())
+            }
+        }
+    }
+    let has_dep_targets = dep_targets.len() != 0
+    if has_dep_targets {
+        let dep_req = TestRequest { targets: dep_targets, ..req.clone() }
+        let dep_sel = k2_select(
+            mut owner, .None, decls, q, dep_req, dep_args, dir, true, .Complete, test_paths,
+        )?
+        let have = Set.new<blood_core.DefId>()
+        for p in selection.plan.picks { let _ = have.insert(p.id) }
+        for p in dep_sel.plan.picks {
+            if dep_ids.contains(p.id) && have.insert(p.id) {
+                selection.plan.picks.push(p.clone())
+            }
+        }
+        let dep_roots = Map.new<blood_core.DefId, K2TestRoot>()
+        for dr in dep_sel.roots {
+            if dep_ids.contains(dr.id) { dep_roots.insert(dr.id, dr.clone()) }
+        }
+        for s_idx in 0u64..selection.roots.len() {
+            if dep_roots.get_cloned(selection.roots[s_idx].id) is .Some(dr) {
+                selection.roots[s_idx] = dr
+            }
+        }
+        selection.plan.picks.sort_by({ a: K2Pick, b: K2Pick => k2_pick_order(a, b) })
+        k2_merge_notices(mut selection.plan.skipped, dep_sel.plan.skipped.view_of())
+        k2_merge_notices(mut selection.plan.refused, dep_sel.plan.refused.view_of())
+        if dep_sel.plan.wide { selection.plan.wide = true }
+    }
+    if has_dep_targets || live_ambiguous.len() != 0 {
+        let has_real = selection.plan.picks.len() != 0
+            || selection.plan.skipped.len() != 0
+            || (for n in selection.plan.refused {
+                if n.why != "no matching tests" { break true }
+            } else { false })
+        if has_real {
+            let kept: Vec<K2Notice> = []
+            for n in selection.plan.refused {
+                if n.why != "no matching tests" { kept.push(n.clone()) }
+            }
+            selection.plan.refused = kept
+        }
+    }
+    if !req.all_reaching && !selection.plan.wide
+        && selection.plan.picks.len() > WIDE_TEST_RUN_CAP
+    {
+        selection.plan.wide = true
+        let wide: Vec<K2Notice> = [k2_wide_refusal()]
+        k2_merge_notices(mut selection.plan.refused, wide.view_of())
+    }
+}
+
+priv fn k2_test_checkout_once(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    req: TestRequest,
+    root: str,
+    cwd: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+    move partial: Option<K2PartialReplay>,
+    system_fs: bool,
+    move failed_replays: Map<str, K2FailedReplay>,
+    lock_scope: K2TestLockScope,
+    trusted_head: str,
+    reset_policy: BackingResetPolicy,
+    mut observed_anchor: Option<blood.store_v2.Anchor>,
+    mut accepted_prior_format: Option<u64>,
+) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    if inv.read_only_store { lib.frozen = true }
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let store = k2_store_dir(inv.db)
+    let q = qv2_request(inv.db, inv.cmd, identity)
+    let admit_policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(q.mode)) }
+    let opened = admit_open_store(
+        mut disk, admit_policy, if inv.read_only_store { Option<str>.None } else { Option<str>.Some(inv.db.clone()) },
+        store, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb,
+        query_std_backing(lib), .Defer,
+    )
+    let owner = match opened {
+        .Ok(value) => value
+        .Err(.MissingHead) => fail HostRefusal { text: FROZEN_MISSING_HEAD_MESSAGE }
+        .Err(.WrongBranch) => fail HostRefusal { text: K2_WRONG_BRANCH_MESSAGE }
+        .Err(.StaleBacking) => fail HostRefusal { text: STALE_BACKING_MESSAGE }
+        .Err(.Superseded) => fail HostRefusal { text: SUPERSEDED_MSG }
+        .Err(.OpenFailed { message }) => fail HostRefusal { text: "cannot open $store: $message" }
+    }
+    let open_anchor = owner.anchor()
+    observed_anchor = .Some(open_anchor)
+    // A cold-staged head (`k2-staged-checkout` without `BranchGreen`) accelerates `checkout_edit` only and is not an accepted reachability baseline, so fixing an initial typo cannot trap subsequent runs on `prior incomplete reach`.
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
+    let admitted_seal = k2_sealed_checkout_digests(inv.db, owner.owner())
+    let prior: Option<blood.store_v2.Session> = if req.cases is .Default && req.targets.len() != 0 && owner.owner().generation.value != 0 && !staged_only {
+        .Some(owner.clone())
+    } else { .None }
+    let prev_accepted_format = accepted_prior_format
+    if prior is .Some(_) { accepted_prior_format = .Some(open_anchor.format) }
+    let target = blood.drive_core.host_target_triple()
+    let stage_target = blood.query.CloseTarget { triple: target.clone(), dev_image: false }
+    let base = k2_checkout_root_base(disk, root, cwd)
+    let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
+    let reset_uncertain = false
+    let K2PreparedCheckout {
+        projection, program, decls: raw_decls, sites, sources: admitted,
+        checkout_policy, checkout_digests, changed_paths,
+        staged_genesis, was_cold, pre_edit_pin: admitted_pin, reloaded_prior, owner_reset,
+        staged_pub_uncertain, ..
+    } = {
+        errdefer {
+            if reset_uncertain || owner.anchor() != open_anchor { observed_anchor = .None }
+        }
+        qv2_admit_and_stage_checkout_tracked(
+            mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase,
+            move stage_target, args.view_of(), reset_policy, mut reset_uncertain, .Some(identity.image),
+        )?
+    }
+    for i in 0..args.len() {
+        let key = args[i].path_key
+        if blood.host.has_blood_source_ext(key) && (for f in program.files.view_of() {
+            if f.path == key { break true }
+        } else { false }) {
+            args[i].captured_file = true
+        }
+    }
+    let widened_after_reset = false
+    if owner_reset is .Changed {
+        if admitted_pin is .Some(next_pin) { pre_edit_pin = next_pin }
+        staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
+        admitted_seal = if was_cold {
+            .None
+        } else {
+            k2_sealed_checkout_digests(inv.db, pre_edit_pin.fence)
+        }
+        prior = if req.cases is .Default && req.targets.len() != 0 && !was_cold && !staged_only {
+            move reloaded_prior
+        } else { .None }
+    }
+    // A warm staged-only advance moves `owner.owner()` past `pre_edit_pin.fence` only after
+    // `publish_staged_checkout` verified `staged_only_digest` under `k2-staged-checkout.lock`,
+    // so `pre_edit_pin` was unaccepted even if a lock-free `k2_head_is_staged_only` read missed
+    // the marker (rename straddle at open, or concurrent seal/advance after lock release).
+    if !was_cold && owner.owner() != pre_edit_pin.fence {
+        staged_only = true
+        admitted_seal = .None
+        prior = .None
+        if !(owner_reset is .Changed) { accepted_prior_format = prev_accepted_format }
+    }
+    // If staged publication or reset hit an uncertain I/O fault, HEAD on disk
+    // may have moved without updating `owner`. Mark `observed_anchor` unreadable
+    // before any early refusal so it is never mistaken for an external advance.
+    let cur_anchor = owner.anchor()
+    observed_anchor = if staged_pub_uncertain { .None } else { .Some(cur_anchor) }
+    // Derive baseline loss from the previously observed accepted prior format
+    // and the actual reopened/post-reset state so a rotation between retry
+    // classification and reopen (when `reset_policy` is `.Skip`) still widens.
+    let lost_accepted_prior = match accepted_prior_format {
+        .Some(prev_fmt) => cur_anchor.format > prev_fmt && (was_cold || staged_only)
+        .None => false
+    }
+    if prior is .Some(_) { accepted_prior_format = .Some(cur_anchor.format) }
+    if staged_genesis is .Some(_) { q.staged_genesis = move staged_genesis }
+    let sealed_files: Option<Map<str, blood_core.ContentDigest>> = if projection is .Complete {
+        k2_sealed_checkout_map(admitted_seal, program)
+    } else { .None }
+    let lazy_seed: Option<(
+        blood_core.ContentDigest, blood_core.ContentDigest, Map<str, blood_core.ContentDigest>,
+    )> = if checkout_policy is .Some(pol) && sites.reuse is .Some((cat_key, _)) &&
+        checkout_digests.len() == program.files.len() {
+        let map = qv2_source_map(program, checkout_digests)
+        if map.len() == program.files.len() { .Some((pol, cat_key, move map)) } else { .None }
+    } else { .None }
+    let captured_files: Option<Map<str, blood_core.ContentDigest>> = if req.update {
+        k2_sealed_checkout_map(.Some(checkout_digests), program)
+    } else { .None }
+    let decls = k2_prepared_decls(mut owner, q.cache_dir, move raw_decls, sites)
+    let test_paths = Set.new<str>()
+    if req.targets.len() != 0 {
+        for f in program.files.view_of() {
+            if f.is_test { let _ = test_paths.insert_str_view(f.path) }
+        }
+    }
+    let reset_roots: Option<Vec<K2TestRoot>> = if lost_accepted_prior && req.cases is .Default
+        && req.targets.len() != 0 && req.exact_targets.len() == 0
+    {
+        let roots = k2_roots(mut owner, decls, req.cases, test_paths)?
+        let ask = k2_targets(roots, req, args, K2Change {}, .PathsOrNames)
+        if ask.needs_prior || k2_needs_callers(ask) {
+            if projection is .Projected(text) { fail HostRefusal { text: text.clone() } }
+            if req.update {
+                let msg = "cannot run `--update` on targeted tests while resetting a stale stdlib store"
+                fail HostRefusal { text: "$msg; run `blood check` first or re-run without targets" }
+            }
+            widened_after_reset = true
+        }
+        .Some(move roots)
+    } else { .None }
+    // The direct closure must be part of the target *before* the runtime roots extend it:
+    // the close and stage_unit read one target value, and the second assignment below used
+    // to drop this bit. A VM-only test is still resolved per case and keeps the VM.
+    let direct = k2_direct_enabled(req)
+    let target_base = blood.query.CloseTarget { triple: target.clone(), dev_image: direct }
+    let runtime = if sites.reuse is .Some((_, saved_rt)) { blood.query.CloseTarget { runtime: saved_rt.clone(), ..target_base } }
+        else if sites.library.catalog is .Some(c) { blood.query.CloseTarget { runtime: c.runtime.clone(), ..target_base } }
+        else { qv2_runtime(mut owner, decls, target_base) }
+    q.parameters.insert(blood.query.close_target_key(), blood_core.packed(runtime))
+    lib.attach_proof_dir(lib.pack_path(q.mode), mut q)
+    if blood.drive_core.env_jobs() is .Some(n) { q.workers = if n > INGEST_MAX_WORKERS { INGEST_MAX_WORKERS } else { n } }
+    let dir = blood.drive_core.scratch_work_dir("k2-plan")?
+    defer { std.os.remove_all(dir) ?? () }
+    let unaccepted_reach = was_cold || staged_only
+    let K2TestStdProofs { exec: exec_proofs, cold_reach: cold_std_proofs } = k2_test_resolve_std_proofs(
+        disk, lib, sites, q, dir, inv.read_only_store, inv.db, pre_edit_pin, staged_only,
+        direct, prior is .None, unaccepted_reach, owner.owner().generation.value,
+    )
+    blood.drive_core.advance_span(mut prof, mut phase, .Select)
+    let reach_dir = "${inv.db}/k2-reach"
+    let cache_mode = k2_reach_cache_mode(inv.read_only_store, move reach_dir, blood.drive_core.VerifyMode.from_env())
+    let run_workers = q.workers
+    let run_mode = q.mode
+    // Resetting an accepted baseline discards the prior call graph and retired
+    // targets, so widen a targeted run to all non-dependency workspace tests
+    // (preserving filters/tags) rather than silently omitting former callers.
+    let (sel_req, run_replays) = if widened_after_reset {
+        (TestRequest { targets: [], ..req.clone() }, move failed_replays)
+    } else {
+        let trust = k2_exact_target_trust(trusted_head, owner_reset, open_anchor, cur_anchor, was_cold)
+        k2_apply_exact_target_trust(req, move failed_replays, trust)
+    }
+    let sel_args: Vec<K2TargetArg> = if widened_after_reset { [] } else { args.clone() }
+    let selection = if move reset_roots is .Some(roots) {
+        // Neither a widened workspace run (`targets: []`) nor a direct target without
+        // callers walks the reach graph, so reuse the roots built for the reset gate.
+        k2_select_with_roots(
+            mut owner, move prior, move roots, q, sel_req, sel_args, dir, unaccepted_reach, projection,
+        )?
+    } else if projection is .Projected(_) {
+        k2_select(
+            mut owner, move prior, decls, q, sel_req, sel_args, dir, unaccepted_reach, projection,
+            test_paths,
+        )?
+    } else {
+        k2_select_cached(
+            mut owner, move prior, decls, q, sel_req, sel_args, dir,
+            move cache_mode, move cold_std_proofs, unaccepted_reach, test_paths,
+        )?
+    }
+    if widened_after_reset {
+        k2_apply_reset_widening(mut owner, decls, q, req, args, dir, test_paths, mut selection)?
+    }
+    if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
+        let info = match selection.reach {
+            .Direct => "graphs=0 replay=0"
+            .Replayed => "graphs=0 replay=1"
+            .Incremental(checks) => "graphs=1 replay=1 checks=$checks"
+            .Computed(n) => "graphs=$n replay=0"
+        }
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("reach $info")
+            for (step, ns) in selection.times { std.sys.Stdio.eprintln("select $step +${ns / 1000} us") }
+        }
+    }
+    selection.query.proofs = move exec_proofs
+    selection.query.profile = blood.drive_core.RunProfile.record_file_sub_stages(prof)
+    let trusted = k2_trusted_tape(program, decls)
+    let store_env: Option<blood.runner.TestStoreEnv> = if system_fs && !req.list {
+        let locked_stores: Vec<str> = if lock_scope.locked_store is .Some(s) { [s.clone()] } else { [] }
+        let locked_ids: Vec<str> = [k2_encode_file_id(fid) for fid in lock_scope.held_lock_ids]
+        .Some(blood.runner.TestStoreEnv {
+            db: inv.db.clone(),
+            branch: inv.branch.clone(),
+            compiler: blood.drive_core.self_image_path() ?? "",
+            locked_stores,
+            locked_ids,
+        })
+    } else { .None }
+    let policy = blood.runner.TestPolicy.with_env(blood.runner.TestPolicy {
+        trusted_tape: trusted, shrink_probes: SIM_SHRINK_MAX_PROBES,
+        release: req.effective_release(), guard: req.effective_guard(), sanitizer: req.sanitizer,
+        store_env,
+    })
+    let limits = blood.runner.TimeoutConfig.from_env()
+    let verdicts = k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
+    let lazy_sites = match move lazy_seed {
+        .Some((pol, cat_key, files)) => if decls.len() != 0 {
+            qv2_lazy_sites_seeded(
+                move q.cache_dir, sites.reuse_slot, pol, cat_key, move changed_paths, lib,
+                move decls, move files,
+            )
+        } else { Qv2LazySites {} }
+        .None => Qv2LazySites {}
+    }
+    let h = K2TestHost {
+        db: inv.db.clone(), root: root.clone(), dir: dir.clone(), target, direct,
+        identity: identity.clone(), policy, limits, sites, lazy_sites,
+        program: .Some(program), lib: .Some(lib.clone()), sealed_files,
+        workers: run_workers, mode: run_mode, frozen: inv.read_only_store, verdicts, partial, system_fs, failed_replays: run_replays,
+        branch: inv.branch.clone(), witness_mode: test_witness_build_mode(req), held_lock_ids: lock_scope.held_lock_ids.clone()
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+    let r = k2_run_selected_with(mut disk, owner, selection, move h, mut prof, mut phase)
+    if widened_after_reset {
+        let wide_note = k2_wide_refusal()
+        let hit_wide = !r.ok && (for n in r.refusals {
+            if n == wide_note { break true }
+        } else { false })
+        if hit_wide {
+            let a = "warning: reset stale stdlib store; widened targeted selection exceeded"
+            let b = "$WIDE_TEST_RUN_CAP tests; run `blood test` without targets or `--all-reaching`"
+            r.warnings.push("$a $b")
+        } else {
+            let note = "warning: reset stale stdlib store; widened targeted selection to workspace"
+            r.warnings.push("$note tests for this run")
+        }
+    }
+    // Never cache a widened receipt under the caller's targeted request slot.
+    r.admitted = if widened_after_reset { .None } else { .Some(admitted) }
+    if req.update { r.sealed_files = captured_files }
+    r
+}
+
+fn k2_rejected(inv: CliInvocation, why: str) -> K2Receipt {
+    let listing = inv.cmd is .Test { req: TestRequest { list: true, .. } }
+    k2_reduce(K2Receipt { listing, refusals: [K2Notice { name: "request", why: why.clone() }] })
+}
+
+/// Sanitizes a finished test receipt, annotates any superseded refusal from the store's foreign
+/// owner, and records the annotated receipt in the last-run log.
+priv fn k2_finalize_and_record_receipt(mut receipt: K2Receipt, disk: blood.drive_core.Disk, db: str, frozen: bool, listing: bool, failed_only: bool, filter: str) needs { std.os.Libc } {
+    expect_sanitize_receipt(mut receipt)
+    if db != "" {
+        cli_annotate_k2_receipt(mut receipt, disk, db, k2_store_dir(db))
+    }
+    test_run_log_maybe_record(db, frozen, listing, failed_only, filter, receipt)
+}
+
+priv fn k2_render_and_replay_warnings(receipt: K2Receipt, fmt: blood.diag.RenderFormat, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    build_product_replay_warnings(receipt.warnings.view_of())
+    let render = blood.drive_core.start_span(mut prof, .Render)
+    let rendered = k2_render(receipt, fmt)
+    let _ = blood.drive_core.finish_span(mut prof, render)
+    rendered
+}
+
+pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    if inv.cmd is .Test { req: TestRequest { last: true, .. } } {
+        return exec_test_last(inv.db, inv.format)
+    }
+    let disk = blood.drive_core.system_disk()
+    let base_req = try { k2_test_request(inv)? } catch {
+        HostRefusal { text, .. } => return k2_render(k2_rejected(inv, text), inv.format)
+    }
+    let failed_only = base_req.failed
+    let run_req = base_req.clone()
+    let failed_replays = Map.new<str, K2FailedReplay>()
+    let trusted_head = ""
+    if failed_only {
+        match resolve_test_failed_targets(inv.db, inv.format) {
+            FailedTargetsOutcome.Done { rendered } => return rendered
+            FailedTargetsOutcome.Targets { targets, replays, head } => {
+                if base_req.cases is .Default && !base_req.list && !base_req.update && !base_req.trace {
+                    failed_replays = k2_decode_failed_replays(targets, replays)
+                }
+                trusted_head = head
+                run_req = TestRequest { targets: [], exact_targets: targets, failed: false, ..base_req.clone() }
+            }
+        }
+    }
+    // Admission needs the exact targets from --failed to disable path-based retries.
+    let run_inv = CliInvocation { cmd: .Test { req: run_req.clone() }, ..inv.clone() }
+    let skip_record = false
+    let receipt = try {
+        let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            let cwd = blood.drive_core.call_cwd() ?? "."
+            if base_req.update && !run_inv.frozen {
+                let acquired = try { k2_acquire_test_lock_scope(disk, run_inv.db, run_inv.read_only_store, .System)? }
+                    catch { blood.drive_core.IoFailed { path, code } => fail K2TestLockFailed { path, code } }
+                defer k2_close_acquired_lock(move acquired)
+                let eff_inv = k2_inv_with_lock_scope(run_inv, acquired.scope)
+                provide { K2TestLockGuardFs(acquired.scope.held_lock_ids.clone()) } {
+                    let r = k2_test_checkout_in_scope(
+                        mut disk, eff_inv, run_req, root, cwd, mut lib, identity, mut prof,
+                        .None, true, move failed_replays, acquired.scope, trusted_head,
+                    )?
+                    k2_apply_expect_updates(mut disk, root, eff_inv, mut lib, identity, mut r, base_req.show_output)
+                    r
+                }
+            } else if failed_only || failed_replays.len() != 0 {
+                // Non-empty `exact_targets` bypasses whole-run/list caches (`k2_run_request` /
+                // `k2_list_request`), so enter checkout directly to preserve `trusted_head`.
+                k2_test_checkout_with_trusted_head(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, .None, true, move failed_replays, trusted_head)?
+            } else {
+                k2_test_remembered_tracked(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, true)?
+            }
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")
+        K2TestLockFailed { path, code } => { skip_record = true; k2_rejected(inv, blood.drive_core.io_code_text(path, code)) }
+        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, blood.drive_core.io_code_text(path, code))
+        HostRefusal { text, .. } => {
+            if text == K2_WRONG_BRANCH_MESSAGE || text == STALE_BACKING_MESSAGE {
+                skip_record = true
+            }
+            k2_rejected(inv, text)
+        }
+    }
+    if base_req.slowest > 0u64 && receipt.replayed && receipt.slowest is .None {
+        receipt.slowest = .Some([])
+    }
+    k2_finalize_and_record_receipt(mut receipt, disk, inv.db, inv.read_only_store || skip_record, base_req.list, failed_only, k2_request_filter_label(base_req))
+    k2_render_and_replay_warnings(receipt, inv.format, mut prof)
+}

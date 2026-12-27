@@ -1,0 +1,703 @@
+namespace blood.drive;
+
+// K2 build targets: library roots (`--cdylib`/`--staticlib`), `--state-type` ABI, `--emit-header`,
+// `--emit-ir`, WASM and Apple app targets. The host resolves names, export symbols and parameter
+// names against the admitted K2 catalog and the session's own forms; every object still comes from
+// `blood.emit.emit_with_sources_for_build_archived` and its `ObjectReceipts`, never a V1 `ReceiptBank` or
+// V1 `View`.
+
+/// What a build target needs resolved before the query is asked. A library link carries its
+/// ordered `@export` roots; a `--state-type` build carries the member whose layout ABI it will
+/// publish. Both travel inside the packed `CloseTarget` environment input, so the link cone and the
+/// seal answer the exact roots and state contract the host resolved.
+pub struct V2BuildShape {
+    kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.Executable
+    priv canonical_name: str = ""
+    exports: Vec<blood_core.DefId> = []
+    /// Source path of `exports[0]`, recorded during export selection so `qv2_host_roots` does not
+    /// linearly re-query K2 over the full workspace catalog to rediscover the anchor file.
+    anchor_path: Option<str> = Option<str>.None
+    /// The library's `@export` consts in the export scope, which `--emit-header` publishes.
+    consts: Vec<blood_core.DefId> = []
+    state: Option<blood_core.DefId> = Option<blood_core.DefId>.None
+}
+
+/// The stored form of one prepared member, decoded through the same sidecar the binder wrote,
+/// preserving fetch, absence, unpack, and decode failures for callers that must not erase them.
+fn qv2_member_form_result(mut owner: blood.store_v2.Session, name: blood_core.DefName, id: blood_core.DefId) -> Result<blood.query.MemberInput, str> needs { std.sys.Fs } {
+    let fence = owner.view().fence()
+    let value = try { owner.fetch_input(fence, blood.store_v2.member(id, .Form))? } catch {
+        std.sys.IoError { kind, .. } => return .Err("fetch form: ${kind.message()}")
+        blood.store_v2.DiskFault.Corrupt => return .Err("fetch form: store ${k2_disk_fault_label(.Corrupt)}")
+        blood.store_v2.DiskFault.Superseded => return .Err("fetch form: store ${k2_disk_fault_label(.Superseded)}")
+        blood.store_v2.DiskFault.Interrupted => return .Err("fetch form: store ${k2_disk_fault_label(.Interrupted)}")
+        blood.store_v2.DiskFault.Limit => return .Err("fetch form: store ${k2_disk_fault_label(.Limit)}")
+        blood.store_v2.DiskFault.Unavailable => return .Err("fetch form: store ${k2_disk_fault_label(.Unavailable)}")
+        f => return .Err("fetch form: source ${qv2_source_fault_text(f)}")
+    }
+    let .Some(bytes) = value.bytes else { return .Err("missing form") }
+    let content = try { blood_core.unpacked<blood_core.DefContent>(bytes)? } catch {
+        Malformed { .. } => return Result<blood.query.MemberInput, str>.Err("corrupt form payload")
+    }
+    try { .Ok(blood.query.decode_form(name.clone(), content)?) } catch {
+        f => .Err("decode form: ${qv2_query_fault_text(.Read(f))}")
+    }
+}
+
+/// The stored form of one prepared member, decoded through the same sidecar the binder wrote.
+fn qv2_member_form(mut owner: blood.store_v2.Session, name: blood_core.DefName, id: blood_core.DefId) -> Option<blood.query.MemberInput> needs { std.sys.Fs } {
+    qv2_member_form_result(mut owner, name, id).ok()
+}
+
+priv fn qv2_member_def(mut owner: blood.store_v2.Session, name: blood_core.DefName, id: blood_core.DefId) -> Option<blood.Def> needs { std.sys.Fs } {
+    let member = qv2_member_form(mut owner, name, id) ?? return .None
+    let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(member.form, member.targets)
+    def
+}
+
+/// A public `@export` function's C symbol; `@c_fn(..., signal_safe: true)` callbacks stay hidden
+/// symbols rooted only by `blood.query.close_c_symbol_roots`.
+priv fn qv2_export_name(def: blood.Def, os_bit: u8 = 255) -> Option<str> {
+    let .Fn { func } = def.kind else { return .None }
+    if func.signal_safe || (func.target_mask & os_bit) == 0 { .None } else { func.export_name }
+}
+
+fn qv2_target_decl_key(d: V2Decl) -> str { "${d.name.pkg}:${d.name.ns}:${d.name.label}" }
+
+/// Whether `blood.declared_join(ns, leaf) == want` without allocating the joined string.
+priv fn qv2_declared_eq(ns: str, leaf: str, want: str) -> bool {
+    if ns == "" { return leaf == want }
+    let n = ns.len()
+    want.len() > n && want.len() - n - 1u64 == leaf.len() &&
+        want.starts_with(ns) && want.byte(n) == '.' && want.ends_with(leaf)
+}
+
+/// Whether `blood.declared_join(ns, leaf)` starts with `"$target."` without allocating in the
+/// common non-matching case.
+priv fn qv2_declared_in_scope(ns: str, leaf: str, target: str) -> bool {
+    let t = target.len()
+    if ns == "" { return leaf.len() > t && leaf.starts_with(target) && leaf.byte(t) == '.' }
+    let n = ns.len()
+    if n >= t { return ns.starts_with(target) && (n == t || ns.byte(t) == '.') }
+    target.starts_with(ns) && target.byte(n) == '.' && blood.declared_join(ns, leaf).starts_with("$target.")
+}
+
+/// Match the exact verbatim stored binding without raw-identifier normalization.
+priv fn qv2_exact_verbatim(decls: Vec<V2Decl>, target: str) -> Option<u64> {
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if d.store_name == target || qv2_declared_eq(d.name.ns, d.name.label, target) { return .Some(i) }
+    }
+    .None
+}
+
+/// Match the stored binding, not the leaf of an unrelated qualified name.
+priv fn qv2_exact(decls: Vec<V2Decl>, target: str) -> Option<u64> {
+    if qv2_exact_verbatim(decls, target) is .Some(i) { return .Some(i) }
+    let norm = normalize_raw_ident_path(target)
+    if norm != target { return qv2_exact_verbatim(decls, norm) }
+    .None
+}
+
+/// Package name or manifest directory takes precedence over a namespace of the same name.
+/// A package can put its Blood files under a separate `src` directory.
+fn qv2_target_package(program: blood.drive_core.PkgProgram, target: str) -> Option<str> {
+    if target == "." && program.root is .Some(pkg) { return .Some(pkg.name.clone()) }
+    if qv2_target_package_by_name(program, target) is .Some(name) { return .Some(name) }
+    let dir = qv2_path_key(target)
+    for member in program.member_dirs {
+        if qv2_path_key(member) != dir { continue }
+        for pkg in program.pkgs {
+            if pkg.root == member || pkg.root.starts_with("$member/") {
+                if !(for other in program.member_dirs {
+                    if other.len() > member.len() && (pkg.root == other || pkg.root.starts_with("$other/")) { break true }
+                } else { false }) { return program.names.get_cloned(pkg.id) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn qv2_target_package_by_name(program: blood.drive_core.PkgProgram, want: str) -> Option<str> {
+    for name in program.names.values_view() { if name == want { return .Some(name.clone()) } }
+    .None
+}
+
+/// Normalized package-name fallback, called only after verbatim symbol and directory lookups miss.
+priv fn qv2_target_package_norm(program: blood.drive_core.PkgProgram, target: str) -> Option<str> {
+    let norm = normalize_raw_ident_path(target)
+    if norm == target { return .None }
+    qv2_target_package_by_name(program, norm)
+}
+
+struct LibraryScope {
+    package: bool
+    found: bool
+    priv canonical_name: str = ""
+    exports: Vec<blood_core.DefId> = []
+    priv anchor_path: Option<str> = .None
+    consts: Vec<blood_core.DefId> = []
+}
+
+priv fn qv2_scope_exports_for(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, pkg: Option<str>, target: str, os_bit: u8) -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
+    let canon = match pkg { .Some(name) => name.clone(), .None => target.clone() }
+    let scope = LibraryScope { package: pkg is .Some(_), found: pkg is .Some(_), canonical_name: canon }
+    let keyed = Map.new<str, (blood_core.DefId, str)>()
+    let const_keyed = Map.new<str, blood_core.DefId>()
+    for d in decls {
+        let matches = match pkg {
+            .Some(name) => d.name.pkg == name
+            .None => qv2_declared_in_scope(d.name.ns, d.name.label, target)
+        }
+        if !matches { continue }
+        scope.found = true
+        if d.is_test || blood.emit.cdylib_is_test_file(d.path) { continue }
+        let id = qv2_id(mut owner, d.name)?
+        if qv2_member_def(mut owner, d.name, id) is .Some(def) {
+            if qv2_export_name(def, os_bit) is .Some(_) { keyed.insert(qv2_target_decl_key(d), (id, d.path.clone())) }
+            else if def.kind is .Const { export_name: .Some(_), .. } { const_keyed.insert(qv2_target_decl_key(d), id) }
+        }
+    }
+    // A signal-safe callback is no root here: the K2 `@c_symbol` closure keeps it in the image when
+    // a public export takes its address, and a scope of nothing else exports nothing (V1's
+    // `CdylibRoots.Empty`).
+    for key in compiler.sorted_text(keyed.keys_view()) {
+        if keyed.get_cloned(key) is .Some((id, path)) {
+            if scope.anchor_path is .None { scope.anchor_path = .Some(move path) }
+            scope.exports.push(id)
+        }
+    }
+    for key in compiler.sorted_text(const_keyed.keys_view()) {
+        if const_keyed.get_cloned(key) is .Some(id) { scope.consts.push(id) }
+    }
+    scope
+}
+
+priv fn qv2_scope_exports(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, target: str, os_bit: u8) -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
+    let verbatim = qv2_scope_exports_for(mut owner, decls, qv2_target_package(program, target), target, os_bit)?
+    if verbatim.found { return verbatim }
+    let norm = normalize_raw_ident_path(target)
+    if norm == target { return verbatim }
+    qv2_scope_exports_for(mut owner, decls, qv2_target_package_by_name(program, norm), norm, os_bit)?
+}
+
+priv fn qv2_library_exact_scope(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, i: u64, lookup: str, raw_target: str, emit_ir: bool, triple: str, os_bit: u8) -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
+    if !emit_ir {
+        for parent in cdylib_parent_scopes(lookup) {
+            if qv2_target_package(program, parent) is .None && qv2_exact(decls, parent) is .Some {
+                continue
+            }
+            let scope = qv2_scope_exports(mut owner, decls, program, parent, os_bit)?
+            if scope.exports.len() != 0 { return scope }
+        }
+    }
+    let id = qv2_id(mut owner, decls[i].name)?
+    let member = match qv2_member_form_result(mut owner, decls[i].name, id) {
+        .Ok(m) => m
+        .Err(why) => fail HostRefusal { text: "cannot read `$raw_target`: $why" }
+    }
+    let def = try { blood.ingest.hydrate_slot_def(member.form, member.targets)? } catch {
+        blood.drive_core.Corrupt { what, at } => {
+            fail HostRefusal { text: "corrupt form for `$raw_target`: $what at $at" }
+        }
+        blood.Unsupported => fail HostRefusal { text: "unsupported form for `$raw_target`" }
+    }
+    // A signal-safe callback is a `hidden` symbol, never a library's public entry.
+    let exported = qv2_export_name(def, os_bit) is .Some
+    if def.kind is .Fn { func } {
+        if (func.target_mask & os_bit) == 0 {
+            fail HostRefusal { text: "`$raw_target` has no C entry on $triple" }
+        }
+        if !emit_ir && func.signal_safe {
+            let cb = "@c_fn(.., signal_safe: true) callback, a hidden symbol"
+            let why = "no @export function to build --cdylib/--staticlib from"
+            fail HostRefusal { text: "`$raw_target` is a $cb: $why" }
+        }
+    }
+    let exports: Vec<blood_core.DefId> = if emit_ir || exported { [id] } else { [] }
+    let canonical_name = blood.declared_join(decls[i].name.ns, decls[i].name.label)
+    qv2_finish_library_scope(LibraryScope {
+        package: false,
+        found: true,
+        canonical_name,
+        exports,
+        anchor_path: .Some(decls[i].path.clone()),
+    }, raw_target)?
+}
+
+priv fn qv2_finish_library_scope(move scope: LibraryScope, target: str) -> LibraryScope fails { HostRefusal } {
+    if scope.exports.len() != 0 { return scope }
+    let kind_word = if scope.package { "package " } else { "" }
+    fail HostRefusal { text: "no @export functions found in ${kind_word}'$target' for --cdylib/--staticlib" }
+}
+
+/// Like resolve_build_entry, a function selects the nearest enclosing export set. Only the
+/// dirty-file gate in V1 also needs the explicit row; the actual link closes the scope alone.
+/// emit_ir_close instead resolves an explicit entry directly.
+fn qv2_library_exports(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, target: str, emit_ir: bool, triple: str) -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
+    let llvm = compiler.target_from_triple(triple) ?? fail HostRefusal { text: "invalid target: $triple" }
+    let os_bit = blood.target_os_bit(compiler.target_os_tag(llvm))
+    // Complete verbatim resolution (package/member dir, exact def, namespace) before normalized
+    // fallback so a normalized symbol can never shadow a verbatim member directory or quoted def.
+    let verbatim_pkg = qv2_target_package(program, target)
+    if qv2_library_exports_in(
+        mut owner, decls, program, verbatim_pkg, target, target, emit_ir, triple, os_bit,
+    )? is .Some(scope) {
+        return scope
+    }
+    let norm = normalize_raw_ident_path(target)
+    if norm != target {
+        let norm_pkg = qv2_target_package_by_name(program, norm)
+        if qv2_library_exports_in(
+            mut owner, decls, program, norm_pkg, norm, target, emit_ir, triple, os_bit,
+        )? is .Some(scope) {
+            return scope
+        }
+    }
+    fail HostRefusal { text: "not found: definition `$target`" }
+}
+
+/// Resolve `lookup` in one pass: package or member directory, then exact definition, then
+/// namespace scope. `raw_target` is preserved for diagnostics.
+priv fn qv2_library_exports_in(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    program: blood.drive_core.PkgProgram,
+    pkg: Option<str>,
+    lookup: str,
+    raw_target: str,
+    emit_ir: bool,
+    triple: str,
+    os_bit: u8,
+) -> Option<LibraryScope> needs { std.sys.Fs } fails { HostRefusal } {
+    if pkg is .Some {
+        let scope = qv2_scope_exports_for(mut owner, decls, pkg, lookup, os_bit)?
+        return .Some(qv2_finish_library_scope(move scope, raw_target)?)
+    }
+    if qv2_exact_verbatim(decls, lookup) is .Some(i) {
+        return .Some(qv2_library_exact_scope(
+            mut owner, decls, program, i, lookup, raw_target, emit_ir, triple, os_bit,
+        )?)
+    }
+    let scope = qv2_scope_exports_for(mut owner, decls, .None, lookup, os_bit)?
+    if scope.found { return .Some(qv2_finish_library_scope(move scope, raw_target)?) }
+    .None
+}
+
+/// Everything a K2 `build` needs resolved before its query is asked.
+pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, cmd: Command) -> V2BuildShape needs { std.sys.Fs } fails { HostRefusal } {
+    let .Build { entry, kind, state_type, emit_ir, .. } = cmd else { return V2BuildShape {} }
+    let shape = V2BuildShape { kind }
+    if blood.drive_core.link_is_library(kind) {
+        let scope = qv2_library_exports(mut owner, decls, program, entry, emit_ir, qv2_target_triple(cmd))?
+        shape.canonical_name = move scope.canonical_name
+        shape.exports = move scope.exports
+        shape.anchor_path = move scope.anchor_path
+        shape.consts = move scope.consts
+    } else if emit_ir {
+        shape.kind = .Executable
+    }
+    if !emit_ir && state_type is .Some(name) {
+        let i = qv2_exact(decls, name) ?? fail HostRefusal { text: "state type does not exist: $name" }
+        shape.state = .Some(qv2_id(mut owner, decls[i].name)?)
+    }
+    shape
+}
+
+/// The target rules a link answers before touching the store: a header needs a library kind, an
+/// Apple app target builds one static archive, WebAssembly targets reject `--emit dylib` and
+/// `--export-rt`, and `--staticlib` ships arm64 Apple slices and Linux ELF targets.
+pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_header: Option<str>) -> Option<str> {
+    if emit_header is Option.Some { .. } && !blood.drive_core.link_is_library(kind) {
+        return .Some("--emit-header requires --cdylib or --staticlib")
+    }
+    if blood.drive_core.apple_target_refusal(target) is .Some(why) {
+        return .Some(why)
+    }
+    let parsed_opt = (try blood.drive_core.Target.parse_or_host(target)).ok()
+    if parsed_opt is .Some(pt) && blood.drive_core.link_is_apple_app(pt) && !blood.drive_core.link_is_archive(kind) {
+        return .Some("Apple app targets build static archives only: pass --staticlib")
+    }
+    if parsed_opt is .Some(pt) && blood.drive_core.link_is_wasm(pt)
+        && kind is .Dylib | .HostExport
+    {
+        let shown = if target != "" {
+            target.clone()
+        } else {
+            blood.drive_core.host_target_triple()
+        }
+        if kind is .Dylib {
+            return .Some(
+                "--emit dylib is not supported for WebAssembly target '$shown'; pass --emit cdylib"
+            )
+        }
+        return .Some("--export-rt is not supported for WebAssembly target '$shown'")
+    }
+    if kind is blood.drive_core.LinkKind.StaticLib {
+        let archive_shown = if target != "" { target.clone() } else { blood.drive_core.host_target_triple() }
+        match parsed_opt {
+            .Some(at) => {
+                if blood.drive_core.link_is_linux_elf(at) {
+                    return .None
+                }
+                if !blood.drive_core.link_is_apple(at) {
+                    return .Some("--staticlib is supported for arm64 Apple and Linux ELF targets only; '$archive_shown' is not supported")
+                }
+                if !blood.drive_core.link_is_apple_arm64(at) {
+                    return .Some("--staticlib supports Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); '$archive_shown' is not one of them")
+                }
+            }
+            .None => {
+                return .Some(blood.drive_core.unrecognized_target_message(archive_shown))
+            }
+        }
+    }
+    .None
+}
+
+/// A closed library image's runtime and entry ABI: a C-callable library bundles the hidden
+/// runtime, `--export-rt` keeps the host's process, and `--dylib` publishes a shared image.
+pub fn qv2_target_program(move prog: blood.query.ClosedBundle, kind: blood.drive_core.LinkKind) -> blood.query.ClosedBundle {
+    prog.rt_mode = match kind {
+        blood.drive_core.LinkKind.Executable => compiler.RtMode.Program
+        blood.drive_core.LinkKind.HostExport => compiler.RtMode.HostExport
+        blood.drive_core.LinkKind.Dylib => compiler.RtMode.Shared
+        blood.drive_core.LinkKind.CDylib | blood.drive_core.LinkKind.StaticLib => compiler.RtMode.Library
+    }
+    prog.entry_abi = if blood.drive_core.link_is_embedded_library(kind) { compiler.EntryAbi.Library } else { compiler.EntryAbi.Program }
+    prog
+}
+
+priv fn qv2_decode_session_member(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> (blood.query.MemberInput, blood.Def) needs { std.sys.Fs } fails { HostRefusal } {
+    let name = cs.binding(id) ?? fail HostRefusal { text: "missing binding for an export root" }
+    let content = cs.form(id) ?? fail HostRefusal { text: "missing form for export ${name.label}" }
+    let member = try { blood.query.decode_form(name.clone(), content)? } catch {
+        _ => fail HostRefusal { text: "unreadable form for export ${name.label}" }
+    }
+    let def = try { blood.ingest.hydrate_slot_def(member.form, member.targets)? } catch {
+        blood.drive_core.Corrupt { what, at } => fail HostRefusal { text: "corrupt form for export ${name.label}: $what at $at" }
+        blood.Unsupported { .. } => fail HostRefusal { text: "unsupported form for export ${name.label}" }
+    }
+    (member, def)
+}
+
+/// One export's C symbol and the source parameter names a `--emit-header` build prints.
+pub fn qv2_export_params(mut cs: blood.query.QuerySession, exports: Vec<blood_core.DefId>) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let out = Map.new<str, Vec<str>>()
+    for id in exports {
+        let .Some((member, def)) = (try qv2_decode_session_member(mut cs, id)).ok() else { continue }
+        if qv2_export_name(def) is .Some(c_name) { out.insert(c_name, member.sidecar.op_params.get_cloned(0) ?? []) }
+    }
+    out
+}
+
+/// The exact `@export` C symbol names a K2 library link allowlists, sorted and unique. A
+/// successfully decoded non-export (no `export_name`) is skipped cleanly, returning `[]` when given
+/// only non-export roots (library resolution refuses those unless `--emit-ir`); a missing
+/// binding/form or unreadable export form still refuses the build instead of silently collapsing
+/// to an empty allowlist.
+pub fn qv2_export_symbols(mut cs: blood.query.QuerySession, exports: Vec<blood_core.DefId>) -> Vec<str> needs { std.sys.Fs } fails { HostRefusal } {
+    let seen = Set.new<str>()
+    for id in exports {
+        let (_, def) = qv2_decode_session_member(mut cs, id)?
+        let .Some(c_name) = qv2_export_name(def) else { continue }
+        if c_name != "" { let _ = seen.insert(c_name) }
+    }
+    blood.sorted<str>(seen.items_view())
+}
+
+@derive(std.Json)
+struct V2EmitIr { route: str, ok: bool, out_dir: str, shards: u64 }
+
+/// A K2 `--emit-ir` answer: the default driver's text, and under `--json` the same route
+/// field every other V2 answer carries.
+pub fn qv2_emit_ir(report: blood.emit.EmitIrReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if !(fmt is .Json) { return render_emit_ir(report, fmt) }
+    blood.diag.Rendered.json(V2EmitIr { route: "query-v2", ok: true, out_dir: report.out_dir.clone(), shards: report.shards }, 0u8)
+}
+
+/// The C11 header text for a library image's ordered exports and its `@export` consts.
+pub fn qv2_header_text(mut cs: blood.query.QuerySession, prog: blood.query.ClosedBundle, exports: Vec<blood_core.DefId>, consts: Vec<blood_core.DefId>, path: str, rt_prefix: str) -> str needs { std.sys.Fs } fails { blood.emit.EmitFault } {
+    let names = qv2_export_params(mut cs, exports)
+    let lineages: Vec<blood.ingest.Lineage> = [blood.query.as_lineage(id) for id in exports]
+    let rows: Vec<blood.emit.HeaderConst> = []
+    for id in consts {
+        let .Some((_, def)) = (try qv2_decode_session_member(mut cs, id)).ok() else { continue }
+        if blood.emit.cdylib_header_const(def)? is .Some(row) { rows.push(row) }
+    }
+    blood.emit.cdylib_emit_header_with(prog, path, names, lineages, rows, rt_prefix)?
+}
+
+priv fn qv2_resolve_cwd(mut cache: Option<Option<str>>) -> Option<str> needs { std.sys.Fs } {
+    match cache {
+        .Some(cached) => return cached.clone()
+        .None => ()
+    }
+    let cwd = (try std.path.resolve(".")).ok()
+    cache = .Some(cwd.clone())
+    cwd
+}
+
+priv fn qv2_anchor_output_path(flavor: std.path.PathFlavor, path: str, mut cwd_cache: Option<Option<str>>) -> str needs { std.sys.Fs } {
+    match flavor {
+        .Posix => {
+            if std.path.is_abs_in(.Posix, path) { return path.clone() }
+            let .Some(cwd) = qv2_resolve_cwd(mut cwd_cache) else { return path.clone() }
+            if cwd == "" { path.clone() } else { std.path.join_in(.Posix, cwd, path) }
+        }
+        .Windows => {
+            let pp = std.path.parse_win_prefix(path)
+            if pp.kind is .DriveRel {
+                let .Some(cwd) = qv2_resolve_cwd(mut cwd_cache) else { return path.clone() }
+                let cwd_ord = k2_win_strip_verbatim(cwd) ?? cwd
+                let bp = std.path.parse_win_prefix(cwd_ord)
+                if (bp.kind is .DriveAbs || bp.kind is .DriveRel) && bp.drive == pp.drive {
+                    let rest = path[pp.root_end..path.len()].clone()
+                    return if rest == "" { cwd_ord } else { std.path.join_in(.Windows, cwd_ord, rest) }
+                }
+                return path.clone()
+            }
+            if pp.kind is .Rooted || pp.kind is .Relative {
+                let .Some(cwd) = qv2_resolve_cwd(mut cwd_cache) else { return path.clone() }
+                return if cwd == "" { path.clone() } else { std.path.join_in(.Windows, cwd, path) }
+            }
+            path.clone()
+        }
+    }
+}
+
+/// Split `path` (after trimming trailing separators) into `(parent, leaf)`, keeping `.` and `..`
+/// as `leaf` segments so ancestor walks can re-append and fold them.
+priv fn qv2_split_last_segment(flavor: std.path.PathFlavor, path: str) -> Option<(str, str)> {
+    let trimmed = std.path.trim_dir_in(flavor, path)
+    let n = trimmed.len()
+    if n == 0u64 { return .None }
+    match flavor {
+        .Posix => {
+            let sep = n
+            while sep > 0u64 && trimmed.byte(sep - 1u64) != '/' { sep -= 1u64 }
+            if sep == 0u64 || sep == n { return .None }
+            let parent = std.path.trim_dir_in(.Posix, trimmed[0u64..sep].clone())
+            .Some((parent, trimmed[sep..n].clone()))
+        }
+        .Windows => {
+            let wp = std.path.parse_win_prefix(trimmed)
+            if n <= wp.root_end { return .None }
+            let verb = std.path.win_kind_seps_literal(wp.kind)
+            let sep = n
+            while sep > wp.root_end {
+                let b = trimmed.byte(sep - 1u64)
+                if b == '\\' || (!verb && b == '/') { break }
+                sep -= 1u64
+            }
+            if sep == wp.root_end {
+                if wp.root_end == 0u64 { return .None }
+                return .Some((trimmed[0u64..wp.root_end].clone(), trimmed[wp.root_end..n].clone()))
+            }
+            let parent = std.path.trim_dir_in(.Windows, trimmed[0u64..sep].clone())
+            .Some((parent, trimmed[sep..n].clone()))
+        }
+    }
+}
+
+priv fn qv2_canonical_output_key(flavor: std.path.PathFlavor, path: str) -> str {
+    if flavor is .Windows {
+        let stripped = k2_win_strip_verbatim(path) ?? std.path.trim_dir_in(.Windows, path)
+        return std.path.normalize_in(.Windows, stripped)
+    }
+    std.path.normalize_in(.Posix, path)
+}
+
+/// Whether `path` is a Windows `\\?\` verbatim path carrying literal `.`, `..`, or `/`
+/// components that `std.path.normalize_in` keeps untouched and `std.path.resolve` must not fold.
+priv fn qv2_win_is_unfolded_verbatim(flavor: std.path.PathFlavor, path: str) -> bool {
+    if !(flavor is .Windows) { return false }
+    std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind) &&
+        blood.drive_core.win_verbatim_has_dots_or_slash(path)
+}
+
+/// Resolve `raw` via `std.path.resolve` (bypassing it for Windows `\\?\` verbatim paths that
+/// contain literal `.`, `..`, or `/` components). When resolution fails (for example a missing
+/// component before `..`, a symlink loop, or an unreadable parent), anchor `raw` against the
+/// resolved working directory, walk up to the deepest resolvable ancestor, and fold the remaining
+/// tail one segment at a time so symlinks are resolved before a following `..` is applied.
+priv fn qv2_resolve_output_path(flavor: std.path.PathFlavor, raw: str, mut cwd_cache: Option<Option<str>>) -> str needs { std.sys.Fs } {
+    if qv2_win_is_unfolded_verbatim(flavor, raw) {
+        return qv2_canonical_output_key(flavor, raw)
+    }
+    let input = if flavor is .Windows {
+        let pre = if std.path.parse_win_prefix(raw).kind is .DriveRel {
+            qv2_anchor_output_path(.Windows, raw, mut cwd_cache)
+        } else {
+            raw.clone()
+        }
+        k2_win_effective_path(pre) ?? pre
+    } else {
+        raw.clone()
+    }
+    if (try std.path.resolve(input)).ok() is .Some(resolved) {
+        return qv2_canonical_output_key(flavor, resolved)
+    }
+    let anchored = qv2_anchor_output_path(flavor, input, mut cwd_cache)
+    if anchored != input {
+        if (try std.path.resolve(anchored)).ok() is .Some(resolved) {
+            return qv2_canonical_output_key(flavor, resolved)
+        }
+    }
+    let cur = anchored.clone()
+    let tail: Vec<str> = []
+    let base: Option<str> = .None
+    loop {
+        let .Some((parent, leaf)) = qv2_split_last_segment(flavor, cur) else { break }
+        tail.push(leaf)
+        cur = parent
+        if (try std.path.resolve(cur)).ok() is .Some(resolved) {
+            base = .Some(resolved)
+            break
+        }
+    }
+    let joined = match base {
+        .Some(prefix) => {
+            let acc = qv2_canonical_output_key(flavor, prefix)
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                let next = std.path.normalize_in(flavor, std.path.join_in(flavor, acc, tail[i]))
+                if next == acc || qv2_win_is_unfolded_verbatim(flavor, next) {
+                    acc = next
+                } else if (try std.path.resolve(next)).ok() is .Some(resolved) {
+                    acc = qv2_canonical_output_key(flavor, resolved)
+                } else {
+                    acc = next
+                }
+            }
+            acc
+        }
+        .None => std.path.normalize_in(flavor, anchored)
+    }
+    qv2_canonical_output_key(flavor, joined)
+}
+
+priv fn qv2_output_path_eq(flavor: std.path.PathFlavor, case_insensitive: bool, a: str, b: str) -> bool {
+    if case_insensitive || flavor is .Windows {
+        std.text.eq_fold(a, b)
+    } else {
+        a == b
+    }
+}
+
+priv fn qv2_output_file_id(path: str, require_dir: bool) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() ?? return .None
+    if require_dir && !(st.kind is std.sys.FileKind.Dir) { return .None }
+    st.file_id()
+}
+
+priv fn qv2_same_file_or_ancestor(flavor: std.path.PathFlavor, case_insensitive: bool, out: str, header: str) -> bool needs { std.sys.Fs } {
+    let cur_out = out.clone()
+    let cur_header = header.clone()
+    let require_dir = false
+    loop {
+        if qv2_output_file_id(cur_out, require_dir) is .Some(id_out)
+            && qv2_output_file_id(cur_header, require_dir) is .Some(id_header)
+        {
+            return id_out == id_header
+        }
+        let .Some((po, lo)) = qv2_split_last_segment(flavor, cur_out) else { return false }
+        let .Some((ph, lh)) = qv2_split_last_segment(flavor, cur_header) else { return false }
+        if !qv2_output_path_eq(flavor, case_insensitive, lo, lh) { return false }
+        cur_out = po
+        cur_header = ph
+        require_dir = true
+    }
+}
+
+priv fn qv2_header_output_collision_in(flavor: std.path.PathFlavor, case_insensitive: bool, out: str, header: str) -> bool needs { std.sys.Fs } {
+    if out == "" || header == "" { return false }
+    let cwd_cache: Option<Option<str>> = .None
+    let resolved_out = qv2_resolve_output_path(flavor, out, mut cwd_cache)
+    let resolved_header = qv2_resolve_output_path(flavor, header, mut cwd_cache)
+    if qv2_output_path_eq(flavor, case_insensitive, resolved_out, resolved_header) {
+        return true
+    }
+    if flavor == std.path.host_flavor() {
+        return qv2_same_file_or_ancestor(flavor, case_insensitive, resolved_out, resolved_header)
+    }
+    false
+}
+
+/// Refusal message shared by preflight and post-link header/output collision checks.
+pub const QV2_HEADER_OUTPUT_COLLISION_MSG: str = "--emit-header path must differ from the -o output path"
+
+/// Whether `--emit-header` names the same file as the `-o` library output. Both spellings are
+/// resolved against the working directory with `.`/`..` folded and symlinks followed (falling back
+/// to the deepest resolvable ancestor with per-segment resolution rather than an un-anchored
+/// lexical path), compared with Unicode simple case folding on macOS/Windows, and checked by
+/// `FileId` across matching suffixes when host files or parent directories already exist.
+/// Called before linking to reject known aliases early, and again after linking so aliases only
+/// revealed by filesystem identity (such as NFC/NFD spellings on normalization-insensitive APFS)
+/// cannot overwrite the newly written library.
+pub fn qv2_header_output_collision(out: str, header: str) -> bool needs { std.sys.Fs } {
+    qv2_header_output_collision_in(
+        std.path.host_flavor(),
+        std.os.macos() || std.os.windows(),
+        out,
+        header,
+    )
+}
+
+/// Write a C header at `path`, creating its directory. The bytes are a build's own artifact, so
+/// they land atomically and never through a V1 store. A link or directory standing at `path`
+/// itself is refused, never replaced.
+pub fn qv2_write_header(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let leaf: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    if leaf is .Some(st) && !(st.kind is .File) { return false }
+    let dir = blood.drive_core.path_parent_dir(path)
+    if dir != "" {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return false }
+    }
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// The `--state-type` ABI: the member's layout root, walked over the closed bundle's own nominals.
+/// The close normalizes every non-const definition to its subject, even if no unit names it.
+pub fn qv2_state_abi(prog: blood.query.ClosedBundle, state: Option<blood_core.DefId>) -> Option<compiler.StateAbiHash> fails { blood.emit.EmitFault } {
+    let .Some(id) = state else { return .None }
+    let want = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    let root = blood.link.layout_id_content(blood.DefSubject.id(want))
+    if prog.nominal_order.contains(root) {
+        return .Some(blood.emit.state_abi_from_nominals(root, prog.nominals)?)
+    }
+    let all = prog.sigs.clone()
+    let rows = prog.def_rows.clone()
+    let laid = try { blood.link.nominal_closure_mut([root], [], mut all, mut rows, blood.link.LinearPolicy.AllowWithProof)? } catch {
+        blood.Unsupported { .. } => fail blood.emit.EmitFault.BodyGap { item: "state abi", reason: "cannot lay out the checked state type" }
+    }
+    let nominals = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
+    for layout in move laid {
+        let lid = blood.link.nominal_layout_id(layout)
+        nominals.insert(lid, move layout)
+    }
+    .Some(blood.emit.state_abi_from_nominals(root, nominals)?)
+}
+
+/// Package metadata names Blood source roots, not the manifest directories that own C files.
+pub fn qv2_wasm_filter_native(mut disk: blood.drive_core.Disk, root: str, reached: Set<str>, spec: blood.emit.NativeLinkSpec, target: str) -> blood.emit.NativeLinkSpec needs { std.os.Libc } {
+    let is_wasm = (try blood.drive_core.Target.parse_or_host(target)).ok() is .Some(pt) && pt.is_wasm()
+    if spec.c_sources.len() == 0 || !is_wasm { return spec.clone() }
+    blood.emit.wasm_filter_sources(mut disk, root, reached, spec.clone())
+}
+
+/// The package roots a selected link reaches, for [[qv2_wasm_filter_native]].
+pub fn qv2_reached_packages(link: blood.query.LinkInputs, pkgs: Vec<blood.PkgMeta>, names: Map<blood.PackageId, str>) -> Set<str> {
+    let out = Set.new<str>()
+    let used = Set.new<str>()
+    for row in link.units {
+        if !used.contains_str(row.name.pkg) { let _ = used.insert(row.name.pkg.clone()) }
+    }
+    for pkg in pkgs {
+        if names.get_view(pkg.id) is .Some(name) && used.contains(name) { let _ = out.insert(pkg.root.clone()) }
+    }
+    out
+}

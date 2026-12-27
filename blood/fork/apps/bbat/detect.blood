@@ -1,0 +1,454 @@
+/// Language detection, `--list-languages` output, binary probing, and git-diff gutter parsing for
+/// `bbat`: the 24-language registry (canonical name/alias lookup, basename specials, extension,
+/// shebang and first-line heuristics), the `bat`-style binary check (SIMD NUL scan plus UTF-16
+/// BOM), and `git diff -U0` hunk headers turned into per-line `ChangeKind`s.
+namespace bbat
+
+/// Ceiling on the bytes captured from `git diff`; a larger reply is dropped whole rather than
+/// half-parsed, so a gutter never shows a hunk list the diff did not have.
+pub const GIT_DIFF_LIMIT: u64 = 4_194_304
+
+/// Bound the dense gutter independently of diff size: even a tiny hunk can name a distant line.
+pub const GIT_LINE_LIMIT: u64 = 4_194_304
+
+/// Extensions are also language names. `extra_exts` are recognized but omitted by `-L`;
+/// aliases like `python3` are names only. Interpreters are whole executable names.
+pub struct LangSpec {
+    lang: Lang,
+    name: str,
+    extensions: str,
+    extra_exts: str = "",
+    aliases: str = "",
+    fence_alias: str = "",
+    files: str = "",
+    variants: bool = false,
+    interpreters: str = "",
+}
+
+const SHELL_NAMES: str = "sh,bash,zsh,ksh,dash,fish"
+
+/// Declaration order is the display order of `--list-languages`.
+pub const LANGS: [LangSpec; 24] = [
+    LangSpec { lang: .Plaintext, name: "Plain Text", extensions: "txt,text,log", extra_exts: "plain,plaintext", files: "go.sum,cmakelists.txt" },
+    LangSpec { lang: .Rust, name: "Rust", extensions: "rs" },
+    LangSpec { lang: .Blood, name: "Blood", extensions: "blood,b2", files: "package.blood,workspace.blood" },
+    LangSpec { lang: .TypeScript, name: "TypeScript", extensions: "ts,tsx,mts,cts", interpreters: "ts-node,tsx" },
+    LangSpec { lang: .JavaScript, name: "JavaScript", extensions: "js,jsx,mjs,cjs", interpreters: "node,nodejs,deno,bun" },
+    LangSpec { lang: .Python, name: "Python", extensions: "py,pyi,pyw", aliases: "python3", interpreters: "python" },
+    LangSpec { lang: .Go, name: "Go", extensions: "go", aliases: "golang", files: "go.mod" },
+    LangSpec { lang: .C, name: "C", extensions: "c,h" },
+    LangSpec { lang: .Cpp, name: "C++", extensions: "cpp,c++,cxx,cc,hpp,hxx,hh" },
+    LangSpec { lang: .Json, name: "JSON", extensions: "json,jsonc,jsonl,ndjson" },
+    LangSpec { lang: .Yaml, name: "YAML", extensions: "yaml,yml" },
+    LangSpec { lang: .Toml, name: "TOML", extensions: "toml", files: "cargo.lock" },
+    LangSpec { lang: .Markdown, name: "Markdown", extensions: "md,markdown,mkd,mdx" },
+    LangSpec { lang: .Shell, name: "Shell Script", extensions: SHELL_NAMES, aliases: "shell,bourne again shell (bash)", fence_alias: "console", files: ".bashrc,.zshrc,.profile,.bash_profile,.zprofile", interpreters: SHELL_NAMES },
+    LangSpec { lang: .Sql, name: "SQL", extensions: "sql,sqlite,postgres,psql,mysql" },
+    LangSpec { lang: .Html, name: "HTML", extensions: "html,htm,xhtml,svelte,vue" },
+    LangSpec { lang: .Xml, name: "XML", extensions: "xml,svg,plist,xsl,xsd,csproj" },
+    LangSpec { lang: .Css, name: "CSS", extensions: "css,scss,sass,less" },
+    LangSpec { lang: .Dockerfile, name: "Dockerfile", extensions: "dockerfile,docker,containerfile", files: "dockerfile,containerfile", variants: true },
+    LangSpec { lang: .Diff, name: "Diff", extensions: "diff,patch,udiff" },
+    LangSpec { lang: .Makefile, name: "Makefile", extensions: "makefile,make,mk,gnumakefile", files: "makefile,gnumakefile" },
+    LangSpec { lang: .Zig, name: "Zig", extensions: "zig,zon" },
+    LangSpec { lang: .Java, name: "Java", extensions: "java" },
+    LangSpec { lang: .Ini, name: "INI", extensions: "ini,conf,cfg,config,properties,dotenv,env", files: ".gitignore,.gitattributes,.gitconfig,.editorconfig,.env" },
+]
+
+@derive(Copy, std.Eq)
+pub enum LangLookup { Extension, Name, Fence }
+
+pub fn lookup_lang(key: [u8], lookup: LangLookup) -> Option<Lang> {
+    if key.len() == 0 { return .None }
+    for spec in LANGS {
+        if list_has_ci(spec.extensions, key) || list_has_ci(spec.extra_exts, key) {
+            return .Some(spec.lang)
+        }
+        if lookup != .Extension && (slice_eq_ci(key, 0, key.len(), spec.name) || list_has_ci(spec.aliases, key)) {
+            return .Some(spec.lang)
+        }
+        if lookup == .Fence && slice_eq_ci(key, 0, key.len(), spec.fence_alias) {
+            return .Some(spec.lang)
+        }
+    }
+    .None
+}
+
+pub fn parse_lang_name(name: str) -> Lang fails { Fault } {
+    lookup_lang(name.trim(), .Name) ?? fail Fault.UnknownLang { name: name.clone() }
+}
+
+pub fn format_language_list() -> str {
+    let out: str = std.text.with_capacity(1024)
+    for spec in LANGS {
+        out.push(spec.name)
+        out.push(":")
+        out.push(spec.extensions)
+        out.push("\n")
+    }
+    out
+}
+
+/// Detect the language from `path` alone (special filename or extension), without reading bytes.
+priv fn detect_lang_by_name(path: str) -> Option<Lang> {
+    let start: u64 = basename_start(path)
+    let base: str = path[start..path.len()]
+    let special: Option<Lang> = special_basename(base)
+    if special is .Some(_) { return special }
+    let base_bytes: [u8] = base
+    let dot: u64 = std.bytes.rfind_byte(base_bytes, '.') ?? base.len()
+    if dot + 1 < base.len() {
+        return lookup_lang(base[dot + 1..base.len()], .Extension)
+    }
+    .None
+}
+
+/// Detect the language of `path` from its name, falling back to `first_line` (the file's first
+/// line, empty for stdin) for shebangs and content heuristics.
+pub fn detect_lang(path: str, first_line: [u8]) -> Lang {
+    if detect_lang_by_name(path) is .Some(found) { return found }
+    if first_line.len() >= 2 && first_line[0] == '#' && first_line[1] == '!' {
+        return lang_from_shebang(first_line)
+    }
+    detect_first_line(first_line)
+}
+
+/// Offset just past the last `/` or `\` in `path`, i.e. the first byte of the leaf name.
+priv fn basename_start(path: str) -> u64 {
+    let n: u64 = path.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+        i += 1
+    }
+    start
+}
+
+/// Whole filenames win over extensions, including `Dockerfile.<variant>`.
+fn special_basename(base: str) -> Option<Lang> {
+    for spec in LANGS {
+        if spec.files.len() == 0 { continue }
+        let end: u64 = if spec.variants { std.text.find_byte_in(base, 0, base.len(), '.') } else { base.len() }
+        if list_has_ci(spec.files, base[0..end]) { return .Some(spec.lang) }
+    }
+    .None
+}
+
+@derive(Copy)
+enum ShebangState { Exec, EnvArg, EnvFlagValue }
+
+/// Strip only a complete suffix of decimal components, as in python3.12.
+fn interpreter_stem_end(name: [u8]) -> u64 {
+    let i = name.len()
+    while i > 0 {
+        if !is_digit(name[i - 1]) { return name.len() }
+        while i > 0 && is_digit(name[i - 1]) { i -= 1 }
+        if i == 0 || name[i - 1] != '.' { return i }
+        i -= 1
+    }
+    name.len()
+}
+
+/// Only the executable determines the language. For env, skip its options and assignments
+/// before taking the command's basename; arguments to that command are never inspected.
+fn lang_from_shebang(line: [u8]) -> Lang {
+    let at = web_space_end(line, 2)
+    let state: ShebangState = .Exec
+    while at < line.len() {
+        let start = at
+        let base = at
+        while at < line.len() && !is_space(line[at]) {
+            if line[at] == '/' { base = at + 1 }
+            at += 1
+        }
+        let end = at
+        while at < line.len() && is_space(line[at]) { at += 1 }
+        match state {
+            .Exec => if slice_eq_str(line, base, end, "env") {
+                state = .EnvArg
+                continue
+            },
+            .EnvFlagValue => {
+                state = .EnvArg
+                continue
+            },
+            .EnvArg => {
+                if line[start] == '-' {
+                    if slice_eq_str(line, start, end, "-u") || slice_eq_str(line, start, end, "-C")
+                        || slice_eq_str(line, start, end, "-a") || slice_eq_str(line, start, end, "--unset")
+                        || slice_eq_str(line, start, end, "--chdir") || slice_eq_str(line, start, end, "--argv0") {
+                        state = .EnvFlagValue
+                    }
+                    continue
+                }
+                if line.find_byte(start, end, '=') < end { continue }
+            },
+        }
+        let name = line[base..end]
+        let stem = interpreter_stem_end(name)
+        for spec in LANGS {
+            if list_has_ci(spec.interpreters, name)
+                || (stem < name.len() && list_has_ci(spec.interpreters, name[0..stem])) {
+                return spec.lang
+            }
+        }
+        return .Plaintext
+    }
+    .Plaintext
+}
+
+/// Content heuristics for a nameless/no-extension input (stdin, pipes).
+priv fn detect_first_line(line: [u8]) -> Lang {
+    let at: u64 = web_space_end(line, 0)
+    if slice_starts_with(line, at, "<?xml") { return Lang.Xml }
+    if bytes_starts_ci(line, at, "<!doctype html") || bytes_starts_ci(line, at, "<html") {
+        return Lang.Html
+    }
+    if slice_starts_with(line, at, "diff --git ") { return Lang.Diff }
+    if slice_starts_with(line, at, "Index: ") { return Lang.Diff }
+    // The `+++ ` half of a file header sits on the next line, so only an unmistakable git/unified
+    // `--- ` prefix counts here: a bare `--- ` is also YAML's document marker.
+    if slice_starts_with(line, at, "--- a/") || slice_starts_with(line, at, "--- b/")
+        || slice_starts_with(line, at, "--- /dev/null") || slice_starts_with(line, at, "--- @") {
+        return Lang.Diff
+    }
+    if at < line.len() {
+        let b: u8 = line[at]
+        if b == '{' && json_object_head(line, at) { return Lang.Json }
+        if b == '[' && json_array_head(line, at) { return Lang.Json }
+    }
+    Lang.Plaintext
+}
+
+/// `{` opening a JSON object: `{` alone, `{"`, `{}` or a brace followed by a newline.
+priv fn json_object_head(line: [u8], at: u64) -> bool {
+    let i: u64 = web_space_end(line, at + 1)
+    if i >= line.len() { return true }
+    let b: u8 = line[i]
+    b == '"' || b == '}' || b == '\r' || b == '\n'
+}
+
+/// `[` opening a JSON array: `[` alone, or an array whose first element can only be a JSON
+/// value (so a TOML table header like `[dependencies]` stays plain).
+priv fn json_array_head(line: [u8], at: u64) -> bool {
+    let i: u64 = web_space_end(line, at + 1)
+    if i >= line.len() { return true }
+    let b: u8 = line[i]
+    if b == '{' || b == '[' || b == '"' || b == ']' || b == '-' || (b >= '0' && b <= '9') {
+        return true
+    }
+    slice_starts_with(line, i, "true") || slice_starts_with(line, i, "false")
+        || slice_starts_with(line, i, "null")
+}
+
+/// Case-insensitive ASCII prefix test of `line` at `at`, delegated so the comparison is the one
+/// `std.bytes` already owns.
+@inline
+priv fn bytes_starts_ci(line: [u8], at: u64, lit: str) -> bool {
+    at + lit.len() <= line.len() && std.bytes.eq_ignore_ascii_case(line, at, at + lit.len(), lit)
+}
+
+/// `true` when a chunk carries a UTF-16 byte-order mark, which `bat` treats as binary.
+pub fn is_utf16_bom(chunk: [u8]) -> bool {
+    if chunk.len() < 2 { return false }
+    (chunk[0] == 0xFF && chunk[1] == 0xFE) || (chunk[0] == 0xFE && chunk[1] == 0xFF)
+}
+
+/// `true` when the binary probe window of `chunk` holds a NUL byte (SIMD `find_byte`) or the chunk
+/// starts with a UTF-16 BOM — exactly the test `bat 0.26.1` applies to a file head.
+pub fn is_binary_chunk(chunk: [u8]) -> bool {
+    if is_utf16_bom(chunk) { return true }
+    let probe_len: u64 = if chunk.len() < BINARY_PROBE_LEN { chunk.len() } else { BINARY_PROBE_LEN }
+    std.bytes.find_byte(chunk, 0, probe_len, 0u8) < probe_len
+}
+
+/// One parsed `@@ -old[,count] +new[,count] @@` header.
+@derive(Copy)
+pub struct HunkSpan {
+    old_count: u64,
+    new_start: u64,
+    new_count: u64,
+}
+
+/// Walk parent directories of `start_dir` looking for `.git`, avoiding spawning `git` on files
+/// outside any repository.
+priv fn dir_in_git_repo(start_dir: str) -> bool needs { std.sys.Fs } {
+    let cur: str = try {
+        std.sys.Fs.resolve(start_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let steps: u64 = 0
+    while steps < 64 {
+        let probe: str = std.path.join(cur, ".git")
+        let found: bool = try {
+            std.sys.Fs.exists(probe)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found {
+            return true
+        }
+        let parent: str = try {
+            std.path.parent(cur)?
+        } catch {
+            NotFound { .. } => return false,
+        }
+        if parent == cur {
+            return false
+        }
+        cur = parent
+        steps += 1
+    }
+    false
+}
+
+/// Git global pathspec variables incompatible with `--literal-pathspecs`.
+const GIT_CONFLICT_PATHSPEC_VARS: [str; 3] = [
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+]
+
+fn is_git_conflict_pathspec_key(key: str, is_win: bool) -> bool {
+    for name in GIT_CONFLICT_PATHSPEC_VARS {
+        let matched: bool = if is_win { std.text.eq_ignore_ascii_case(key, name) } else { key == name }
+        if matched { return true }
+    }
+    false
+}
+
+fn has_git_conflict_pathspec_env() -> bool needs { std.sys.Env } {
+    for name in GIT_CONFLICT_PATHSPEC_VARS {
+        if std.sys.Env.var_bytes(name) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Drop conflicting `GIT_*_PATHSPECS` entries from `envp`, returning `None` when none were present
+/// so the child retains default inherited-environment handling.
+fn git_diff_child_env(envp: Vec<str>, is_win: bool) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(envp.len())
+    let stripped: bool = false
+    for entry in envp {
+        let eq: u64 = std.text.find_byte_in(entry, 0, entry.len(), '=')
+        if eq == 0 || eq >= entry.len() { continue }
+        if is_git_conflict_pathspec_key(entry[0..eq], is_win) {
+            stripped = true
+            continue
+        }
+        out.push(entry.clone())
+    }
+    if stripped { .Some(out) } else { .None }
+}
+
+/// Run `git --literal-pathspecs diff --no-color --no-ext-diff -U0` in the file's own directory,
+/// stripping inherited `GIT_{GLOB,NOGLOB,ICASE}_PATHSPECS` variables so Git does not abort on
+/// incompatible global pathspec settings. A missing `git`, a path outside a repository, or an
+/// unreadable index all yield an empty list.
+pub fn compute_git_changes(path: str) -> Vec<ChangeKind> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let leaf: u64 = basename_start(path)
+    let check_dir: str = if leaf > 0 { path[0..leaf].clone() } else { "." }
+    if !dir_in_git_repo(check_dir) {
+        return []
+    }
+    let name: str = path[leaf..path.len()].clone()
+    let cmd: std.sys.Command = std.sys.command("git")
+    cmd.stderr = std.sys.Stream.Null
+    if has_git_conflict_pathspec_env() {
+        let inherited: Vec<str> = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+        cmd.env = git_diff_child_env(inherited, std.os.windows())
+    }
+    if leaf > 0 {
+        let dir: str = path[0..leaf].clone()
+        std.sys.in_dir(mut cmd, dir)
+    }
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--no-color")
+    std.sys.arg(mut cmd, "--no-ext-diff")
+    std.sys.arg(mut cmd, "-U0")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, name)
+    let out: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, GIT_DIFF_LIMIT)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    if out.truncated || !(out.status is .Code(0)) { return [] }
+    parse_git_changes(out.stdout.view_of())
+}
+
+/// Build a one-based gutter from unified-diff headers. Drop the whole diff if a hunk won't fit.
+pub fn parse_git_changes(diff: [u8]) -> Vec<ChangeKind> {
+    let changes: Vec<ChangeKind> = []
+    let n: u64 = diff.len()
+    let at: u64 = 0
+    while at < n {
+        let eol: u64 = std.bytes.find_byte(diff, at, n, '\n')
+        if eol - at >= 3 && diff[at] == '@' && diff[at + 1] == '@' && diff[at + 2] == ' ' {
+            let end = if diff[eol - 1] == '\r' { eol - 1 } else { eol }
+            if !apply_hunk(diff[at + 3..end], mut changes) { return [] }
+        }
+        at = if eol < n { eol + 1 } else { n }
+    }
+    changes
+}
+
+/// Fold a hunk into the gutter. Ignore malformed headers, but reject the diff on overflow.
+priv fn apply_hunk(header: [u8], mut changes: Vec<ChangeKind>) -> bool {
+    let h: HunkSpan = try {
+        parse_hunk_span(header)?
+    } catch {
+        std.Malformed { .. } => return true,
+        std.Overflow {} => return false,
+    }
+    if h.new_count > 0 {
+        let kind: ChangeKind = if h.old_count == 0 { .Added } else { .Modified }
+        return mark_lines(mut changes, h.new_start, h.new_count, kind)
+    }
+    if h.old_count == 0 { return h.new_start <= GIT_LINE_LIMIT }
+    if h.new_start == 0 {
+        return mark_lines(mut changes, 1, 1, .RemovedAbove)
+    }
+    mark_lines(mut changes, h.new_start, 1, .RemovedBelow)
+}
+
+/// Check the entire interval before computing its end or growing the one-based table.
+priv fn mark_lines(mut changes: Vec<ChangeKind>, start: u64, count: u64, kind: ChangeKind) -> bool {
+    if start == 0 || start > GIT_LINE_LIMIT || count == 0 { return false }
+    if count > GIT_LINE_LIMIT - start + 1 { return false }
+    let end = start + count
+    if changes.len() < end { changes.reserve(end - changes.len()) }
+    while changes.len() < end { changes.push(ChangeKind.None) }
+    for line in start..end { changes[line] = kind }
+    true
+}
+
+/// After `@@ `, require `-old[,count] +new[,count] @@` before any optional context.
+priv fn parse_hunk_span(d: [u8]) -> HunkSpan fails { std.Malformed, std.Overflow } {
+    let n = d.len()
+    if n == 0 || d[0] != '-' { fail std.Malformed { at: 0 } }
+    let at: u64 = 1
+    let _ = std.bytes.parse_u64(d, 10, mut at)?
+    let old_count: u64 = 1
+    if at < n && d[at] == ',' {
+        at += 1
+        old_count = std.bytes.parse_u64(d, 10, mut at)?
+    }
+    if at + 1 >= n || d[at] != ' ' || d[at + 1] != '+' { fail std.Malformed { at } }
+    at += 2
+    let new_start = std.bytes.parse_u64(d, 10, mut at)?
+    let new_count: u64 = 1
+    if at < n && d[at] == ',' {
+        at += 1
+        new_count = std.bytes.parse_u64(d, 10, mut at)?
+    }
+    if n - at < 3 || d[at] != ' ' || d[at + 1] != '@' || d[at + 2] != '@' {
+        fail std.Malformed { at }
+    }
+    if at + 3 < n && d[at + 3] != ' ' { fail std.Malformed { at: at + 3 } }
+    HunkSpan { old_count, new_start, new_count }
+}

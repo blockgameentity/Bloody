@@ -1,0 +1,308 @@
+namespace blood.own
+
+priv const CALLBACK_HELPERS: str = """
+priv enum Opt<T> { None, Some { value: T } }
+priv fn any_str(names: [str], pred: str -> bool) -> bool { pred(names[0]) }
+priv fn call_cb(read: str -> u64) -> u64 { read("b") }
+priv fn once(f: () -> u64) -> u64 { f() }
+priv fn each(xs: [u64], f: u64 -> ()) { for x in xs { f(x) } }
+priv fn asks(ask: u64 -> u64) -> u64 { ask(1) }
+"""
+
+priv struct CallbackTrace {
+    priv saw_capture: bool
+    priv saw_branch_before_post: bool
+    priv post_direct: Vec<u32>
+    priv post_forwarded: Vec<u32>
+}
+
+/// Map each register loaded (or copied) from a bare incoming callable parameter to its slot index.
+priv fn collect_callable_param_regs(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+) -> Vec<Option<u32>> {
+    let regs = Vec.filled(f.reg_types.len(), Option<u32>.None)
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .LoadPlace { dst, place } if place.projections.len() == 0 => {
+                    let root = place.root.to_u64()
+                    let di = dst.to_u64()
+                    if root < f.slots.len()
+                        && di < regs.len()
+                        && blood.prove.is_bare_callable_param(types, f.slots[root]) {
+                        regs[di] = .Some(place.root)
+                    }
+                }
+                .Copy { dst, src } => {
+                    let si = src.to_u64()
+                    let di = dst.to_u64()
+                    if si < regs.len() && di < regs.len() { regs[di] = regs[si] }
+                }
+                _ => ()
+            }
+        }
+    }
+    regs
+}
+
+/// Return the callback parameter slot carried by `arg`, if any (ignoring local `MakeStackFn`s).
+priv fn callable_param_slot_of_arg(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    param_regs: Vec<Option<u32>>,
+    arg: compiler.BirCallArg,
+) -> Option<u32> {
+    match arg {
+        .ByValue { reg, .. } => {
+            let idx = reg.to_u64()
+            if idx < param_regs.len() { param_regs[idx] } else { .None }
+        }
+        .ByPlace { place, .. } if place.projections.len() == 0 => {
+            let root = place.root.to_u64()
+            if root < f.slots.len() && blood.prove.is_bare_callable_param(types, f.slots[root]) {
+                .Some(place.root)
+            } else {
+                .None
+            }
+        }
+        .ByPlace { .. } => .None
+    }
+}
+
+/// Run the full check/plan/emit gate and `infer_and_verify_unit` (which uses
+/// `build_bir_cfg_structural`), recording callback parameter uses strictly after `MakeStackFn`.
+priv fn run_callback_gate(src: str, want: str) -> CallbackTrace fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.BirFault,
+} {
+    let full = "${GATE_STD}${GATE_LINEAR}${GATE_S2_STD}${CALLBACK_HELPERS}\n${src}"
+    let probe = compile_probe_closed(full, want)?
+    assert probe.verdict == "accepted"
+    let checked = check_body_full(probe.cfg, probe.env, probe.callees, .None)?
+    let env = gate_env(checked.cfg, probe.env)?
+    let planned = plan_cfg(
+        checked.cfg, probe.env, checked.domains, checked.mode, checked.flow,
+        checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env,
+    )?
+    let f = blood.cfg.emit_bir(env, planned)?
+    compiler.verify_fn(env.module, f)?
+    let verified = blood.prove.infer_and_verify_unit(env.module, move f)?
+    let param_regs = collect_callable_param_regs(env.module.types, verified)
+    let saw_capture = false
+    let saw_branch = false
+    let saw_branch_before_post = false
+    let post_direct: Vec<u32> = []
+    let post_forwarded: Vec<u32> = []
+    for block in verified.blocks {
+        for inst in block.insts {
+            if inst.op is .MakeStackFn { captures, .. } {
+                for arg in captures {
+                    if arg is .ByPlace { saw_capture = true }
+                }
+            }
+            if !saw_capture { continue }
+            match inst.op {
+                .CallFn { callee, .. } => {
+                    let idx = callee.to_u64()
+                    if idx < param_regs.len() && param_regs[idx] is .Some(slot) {
+                        if saw_branch { saw_branch_before_post = true }
+                        post_direct.push(slot)
+                    }
+                }
+                .Call { args, .. } => {
+                    for arg in args {
+                        let found = callable_param_slot_of_arg(
+                            env.module.types, verified, param_regs, arg,
+                        )
+                        if found is .Some(slot) {
+                            if saw_branch { saw_branch_before_post = true }
+                            post_forwarded.push(slot)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if block.term is .Branch { saw_branch = true }
+    }
+    CallbackTrace { saw_capture, saw_branch_before_post, post_direct, post_forwarded }
+}
+
+/// Assert `probe` keeps a stack capture and directly invokes callback slot `slot` afterward.
+priv fn assert_post_direct(src: str, slot: u32) fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.BirFault,
+} {
+    let trace = run_callback_gate(src, ".probe")?
+    assert trace.saw_capture
+    assert trace.post_direct.contains(slot)
+}
+
+test "callback after if is: the payload captured by any_str goes out of scope" {
+    for ty in ["str -> u64", "fn(str) -> u64"] {
+        assert_post_direct("""
+        priv fn probe(whole: Opt<str>, names: [str], read: ${ty}) -> u64 {
+            if whole is Opt.Some { value: name } {
+                let _ = any_str(names, { x => std.text.len(x) == std.text.len(name) })
+            }
+            read("a")
+        }
+        """, 2)?
+    }
+}
+
+test "callback after if is: scalar payloads and branch locals" {
+    assert_post_direct("""
+    priv fn probe(whole: Opt<u64>, read: str -> u64) -> u64 {
+        if whole is Opt.Some { value: n } { let _ = apply_cl({ x => x + n }, 1) }
+        read("a")
+    }
+    """, 1)?
+    assert_post_direct("""
+    priv fn probe(cond: bool, read: str -> u64) -> u64 {
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1) }
+        read("a")
+    }
+    """, 1)?
+}
+
+test "callback after inner-block closure capture without is or Option" {
+    assert_post_direct("""
+    priv fn probe(cond: bool, look: u64 -> u64) -> u64 {
+        if cond {
+            let n: u64 = 1
+            let _ = once({ => n })
+        }
+        look(1)
+    }
+    """, 1)?
+    assert_post_direct("""
+    priv fn probe(xs: [u64], look: u64 -> u64) -> u64 {
+        for x in xs {
+            let _ = once({ => x })
+        }
+        look(1)
+    }
+    """, 1)?
+    assert_post_direct("""
+    priv fn probe(xs: [u64], look: u64 -> u64) -> u64 {
+        for x in xs {
+            let y = x + 1
+            let _ = once({ => y })
+        }
+        look(1)
+    }
+    """, 1)?
+    assert_post_direct("""
+    priv fn probe(limit: u64, look: u64 -> u64) -> u64 {
+        let i: u64 = 0
+        while i < limit {
+            let cur = i
+            let _ = once({ => cur })
+            i += 1
+        }
+        look(1)
+    }
+    """, 1)?
+}
+
+test "callback after closure writes an Option checked with is Some" {
+    let forwarded = run_callback_gate("""
+    priv fn probe(ask: u64 -> u64) -> u64 {
+        let problem: Opt<str> = .None
+        each([1, 2], { x => if x > 5 { problem = Opt.Some { value: "too large" } } })
+        if problem is Opt.Some { value: p } { return std.text.len(p) }
+        asks(ask)
+    }
+    """, ".probe")?
+    assert forwarded.saw_capture
+    assert forwarded.post_forwarded.contains(0)
+    assert forwarded.post_direct.len() == 0
+
+    assert_post_direct("""
+    priv fn probe(ask: u64 -> u64) -> u64 {
+        let problem: Opt<str> = .None
+        each([1, 2], { x => if x > 5 { problem = Opt.Some { value: "too large" } } })
+        if problem is Opt.Some { value: p } { return std.text.len(p) }
+        ask(1)
+    }
+    """, 0)?
+}
+
+test "callback after a captured string is dropped or moved" {
+    let capture = """
+    let owned = std.text.concat("a", "b")
+    let _ = apply_cl({ x => x + std.text.len(owned) }, 1)
+    """
+    for consume in ["", "let _ = take_str(move owned)"] {
+        assert_post_direct("""
+        priv fn probe(cond: bool, read: str -> u64) -> u64 {
+            if cond {
+                ${capture}
+                ${consume}
+            }
+            read("a")
+        }
+        """, 1)?
+    }
+    assert_post_direct("""
+    priv fn probe(read: str -> u64) -> u64 {
+        ${capture}
+        let _ = take_str(move owned)
+        read("a")
+    }
+    """, 0)?
+}
+
+test "callback after a captured linear handle is consumed" {
+    assert_post_direct("""
+    priv fn probe(cond: bool, ext: u64 -> u64) -> u64 {
+        if cond {
+            let fd = open(7)
+            let _ = apply_cl({ x => x + fd.n }, 1)
+            let _ = shut(move fd)
+        }
+        ext(3)
+    }
+    """, 1)?
+}
+
+test "calling and forwarding the same callback across a branch" {
+    let trace = run_callback_gate("""
+    priv fn probe(cond: bool, read: str -> u64) -> u64 {
+        let first = read("before")
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1) }
+        first + call_cb(read) + read("a")
+    }
+    """, ".probe")?
+    assert trace.saw_capture
+    assert trace.saw_branch_before_post
+    assert trace.post_forwarded.contains(1)
+    assert trace.post_direct.contains(1)
+}
+
+test "callback after a closure mutates a local counter" {
+    assert_post_direct("""
+    priv fn probe(cond: bool, read: str -> u64) -> u64 {
+        if cond {
+            let count: u64 = 0
+            let _ = apply_cl({ x => count += x; count }, 1)
+        }
+        read("a")
+    }
+    """, 1)?
+}
+
+test "two callbacks remain isolated after the same capture" {
+    let trace = run_callback_gate("""
+    priv fn probe(cond: bool, read: str -> u64, other: str -> u64) -> u64 {
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1) }
+        read("a") + other("b")
+    }
+    """, ".probe")?
+    assert trace.saw_capture
+    assert trace.saw_branch_before_post
+    assert trace.post_direct.contains(1)
+    assert trace.post_direct.contains(2)
+}

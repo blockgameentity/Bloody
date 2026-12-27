@@ -1,0 +1,1160 @@
+/// Internal allocation-free multi-limb arithmetic, division, shift, byte-codec, and text-codec
+/// helpers shared by `U128`, `U256`, and `U512`.
+///
+/// Every limb array uses least-significant `u64` limb first (`limbs[0]` holds bits `0..64`).
+/// All routines operate strictly on registers and caller-provided stack arrays with zero heap
+/// allocation (verified via `@budget(max_heap_allocs: 0)` wrappers in `uint_tests.blood`).
+namespace uint
+
+/// `10^19` is already normalized (`>= 2^63`, `sh == 0`) for shift-free Granlund-Moller 2-by-1
+/// decimal formatting (`floor((2^128 - 1) / 10^19) - 2^64 = 0xd83c_94fb_6d2a_c34a`).
+priv const DEC_CHUNK_1E19: u64 = 10_000_000_000_000_000_000u64
+priv const DEC_CHUNK_1E19_INV: u64 = 0xd83c_94fb_6d2a_c34au64
+
+/// Powers of ten `10^0 ..= 10^19` for decimal parse chunks.
+priv const POW10: [u64; 20] = [
+    1u64,
+    10u64,
+    100u64,
+    1_000u64,
+    10_000u64,
+    100_000u64,
+    1_000_000u64,
+    10_000_000u64,
+    100_000_000u64,
+    1_000_000_000u64,
+    10_000_000_000u64,
+    100_000_000_000u64,
+    1_000_000_000_000u64,
+    10_000_000_000_000u64,
+    100_000_000_000_000u64,
+    1_000_000_000_000_000u64,
+    10_000_000_000_000_000u64,
+    100_000_000_000_000_000u64,
+    1_000_000_000_000_000_000u64,
+    10_000_000_000_000_000_000u64,
+]
+
+/// Maximum digits per `u64` parse chunk for each radix `0..=36` (`radix^len < 2^64`).
+priv const RADIX_CHUNK_LEN: [u64; 37] = [
+    0u64, 0u64, 63u64, 40u64, 31u64, 27u64, 24u64, 22u64, 21u64, 20u64,
+    19u64, 18u64, 17u64, 17u64, 16u64, 16u64, 15u64, 15u64, 15u64, 15u64,
+    14u64, 14u64, 14u64, 14u64, 13u64, 13u64, 13u64, 13u64, 13u64, 13u64,
+    13u64, 12u64, 12u64, 12u64, 12u64, 12u64, 12u64,
+]
+
+/// Full-chunk multiplier `radix^(RADIX_CHUNK_LEN[radix])` for each radix `0..=36`.
+priv const RADIX_CHUNK_POW: [u64; 37] = [
+    0u64, 0u64, 9223372036854775808u64, 12157665459056928801u64,
+    4611686018427387904u64, 7450580596923828125u64, 4738381338321616896u64, 3909821048582988049u64,
+    9223372036854775808u64, 12157665459056928801u64, 10000000000000000000u64, 5559917313492231481u64,
+    2218611106740436992u64, 8650415919381337933u64, 2177953337809371136u64, 6568408355712890625u64,
+    1152921504606846976u64, 2862423051509815793u64, 6746640616477458432u64, 15181127029874798299u64,
+    1638400000000000000u64, 3243919932521508681u64, 6221821273427820544u64, 11592836324538749809u64,
+    876488338465357824u64, 1490116119384765625u64, 2481152873203736576u64, 4052555153018976267u64,
+    6502111422497947648u64, 10260628712958602189u64, 15943230000000000000u64, 787662783788549761u64,
+    1152921504606846976u64, 1667889514952984961u64, 2386420683693101056u64, 3379220508056640625u64,
+    4738381338321616896u64,
+]
+
+/// Multiply-accumulate `a * b + acc + carry`, returning `(low_64, high_64)`.
+/// Since `(2^64 - 1)^2 + 2 * (2^64 - 1) = 2^128 - 1`, `high_64` never overflows `u64`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_mac(a: u64, b: u64, acc: u64, carry: u64) -> (u64, u64) {
+    let p: std.u64.Wide = std.u64.mul_wide(a, b)
+    let (s0, c0): (u64, u64) = std.u64.add_carry(p.lo, acc, 0u64)
+    let (s1, c1): (u64, u64) = std.u64.add_carry(s0, carry, 0u64);
+    (s1, p.hi + c0 + c1)
+}
+
+/// Number of significant limbs in `limbs[0..len]` (`0` when all limbs are zero).
+@inline(always)
+@overflow(wrap)
+priv fn limb_active_len(limbs: [u64], len: u64) -> u64
+    requires len <= limbs.len()
+{
+    let n: u64 = len
+    while n > 0u64 {
+        let idx: u64 = n - 1u64
+        if limbs[idx] != 0u64 { break }
+        n = idx
+    }
+    n
+}
+
+/// Multiplies `src[0..n]` by `m` plus incoming `carry`, writing into `dst[0..n]` and returning
+/// the outgoing `u64` carry.
+@inline
+@overflow(wrap)
+priv fn limb_carrying_mul_u64(src: [u64], mut dst: [u64], n: u64, m: u64, carry: u64) -> u64
+    requires n <= src.len() && n <= dst.len()
+{
+    let c: u64 = carry
+    for i in 0u64..n {
+        let (lo, hi): (u64, u64) = limb_mac(src[i], m, 0u64, c)
+        dst[i] = lo
+        c = hi
+    }
+    c
+}
+
+/// Logical left shift of `src` by `word_sh * 64 + bit_sh` into zero-initialized `dst` of equal length.
+@inline(always)
+@overflow(wrap)
+priv fn limb_shl(src: [u64], mut dst: [u64], word_sh: u64, bit_sh: u64)
+    requires dst.len() == src.len()
+    requires word_sh < src.len() && bit_sh < 64u64
+{
+    let n: u64 = src.len()
+    let count: u64 = n - word_sh
+    if bit_sh == 0u64 {
+        for j in 0u64..count {
+            dst[j + word_sh] = src[j]
+        }
+    } else {
+        let rsh: u64 = 64u64 - bit_sh
+        dst[word_sh] = src[0u64] << bit_sh
+        for j in 1u64..count {
+            dst[j + word_sh] = (src[j] << bit_sh) | (src[j - 1u64] >> rsh)
+        }
+    }
+}
+
+/// Logical right shift of `src` by `word_sh * 64 + bit_sh` into zero-initialized `dst` of equal length.
+@inline(always)
+@overflow(wrap)
+priv fn limb_shr(src: [u64], mut dst: [u64], word_sh: u64, bit_sh: u64)
+    requires dst.len() == src.len()
+    requires word_sh < src.len() && bit_sh < 64u64
+{
+    let n: u64 = src.len()
+    let count: u64 = n - word_sh
+    if bit_sh == 0u64 {
+        for i in 0u64..count {
+            dst[i] = src[i + word_sh]
+        }
+    } else {
+        let lsh: u64 = 64u64 - bit_sh
+        let last: u64 = count - 1u64
+        assert last < count && last < n && last + word_sh < n
+        for i in 0u64..last {
+            assert i + word_sh + 1u64 < n
+            dst[i] = (src[i + word_sh] >> bit_sh) | (src[i + word_sh + 1u64] << lsh)
+        }
+        dst[last] = src[n - 1u64] >> bit_sh
+    }
+}
+
+/// Exact `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63`:
+/// one 64/32-bit initial quotient `v2 = floor((2^64 - 1) / ((d >> 32) + 1))` refined by one
+/// exact 32->64-bit Newton-Raphson step (`v3 = (v2 << 32) + mul_hi(v2, r)`) and a branchless
+/// 1-multiply exactness check (1 div, 3 muls, 0 table loads).
+@inline
+@overflow(wrap)
+priv fn limb_inv_norm(d: u64) -> u64 requires d >= 0x8000_0000_0000_0000u64 {
+    if d == 0x8000_0000_0000_0000u64 { return std.u64.MAX }
+    let d32: u64 = (d >> 32u64) + 1u64
+    let v2: u64 = std.u64.MAX / d32
+    let p: std.u64.Wide = std.u64.mul_wide(v2, d)
+    let (r_lo, bw0): (u64, bool) = std.u64.borrowing_sub(0u64, p.lo, false)
+    let r_hi: u64 = 0x1_0000_0000u64 - p.hi - (if bw0 { 1u64 } else { 0u64 })
+    while r_hi > 0u64 || r_lo >= d {
+        v2 += 1u64
+        let (nr, bw): (u64, bool) = std.u64.borrowing_sub(r_lo, d, false)
+        r_lo = nr
+        if bw { r_hi -= 1u64 }
+    }
+    let v3: u64 = (v2 << 32u64) + v2.mul_hi(r_lo)
+    let (v_next, ov): (u64, bool) = std.u64.carrying_add(v3, 1u64, false)
+    let (_, carry): (u64, bool) = std.u64.carrying_add(v_next.mul_hi(d), d, false)
+    if ov || carry { v3 } else { v_next }
+}
+
+/// One Granlund-Moller Algorithm 4 2-by-1 normalized `u64` division step for `dn >= 2^63`,
+/// `u1 < dn`, and `inv = limb_inv_norm(dn)`, returning `(q, r)` with `u1 * 2^64 + u0 = q * dn + r`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_div_2by1(u1: u64, u0: u64, dn: u64, inv: u64) -> (u64, u64) {
+    let p: std.u64.Wide = std.u64.mul_wide(u1, inv)
+    let (q0, c0): (u64, u64) = std.u64.add_carry(p.lo, u0, 0u64)
+    let q1: u64 = p.hi + u1 + c0 + 1u64
+    let r: u64 = u0 - q1 * dn
+    if r > q0 { q1 -= 1u64; r += dn }
+    if r >= dn { q1 += 1u64; r -= dn }
+    (q1, r)
+}
+
+/// Register-only 3-by-2 normalized division: given `v1 >= 2^63`, `inv = limb_inv_norm(v1)`, and
+/// `(u2, u1) < (v1, v0)`, returns `(q, r1, r0)` satisfying
+/// `u2 * 2^128 + u1 * 2^64 + u0 = q * (v1 * 2^64 + v0) + (r1 * 2^64 + r0)` with `(r1, r0) < (v1, v0)`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_div_3by2(u2: u64, u1: u64, u0: u64, v1: u64, v0: u64, inv: u64) -> (u64, u64, u64)
+    requires v1 >= 0x8000_0000_0000_0000u64
+{
+    if u2 == v1 {
+        let q: u64 = std.u64.MAX
+        let (r0, c0): (u64, bool) = std.u64.carrying_add(u0, v0, false)
+        let (t1, c1): (u64, bool) = std.u64.carrying_add(u1, v1, c0)
+        let (r1, b1): (u64, bool) = std.u64.borrowing_sub(t1, v0, false)
+        if !c1 && b1 {
+            q -= 1u64
+            let (nr0, c2): (u64, bool) = std.u64.carrying_add(r0, v0, false)
+            let (nr1, _): (u64, bool) = std.u64.carrying_add(r1, v1, c2)
+            return (q, nr1, nr0)
+        }
+        return (q, r1, r0)
+    }
+    let (q, r1_init): (u64, u64) = limb_div_2by1(u2, u1, v1, inv)
+    let p: std.u64.Wide = std.u64.mul_wide(q, v0)
+    let (r0, b0): (u64, bool) = std.u64.borrowing_sub(u0, p.lo, false)
+    let (r1, b1): (u64, bool) = std.u64.borrowing_sub(r1_init, p.hi, b0)
+    if b1 {
+        q -= 1u64
+        let (r0a, c0): (u64, bool) = std.u64.carrying_add(r0, v0, false)
+        let (r1a, c1): (u64, bool) = std.u64.carrying_add(r1, v1, c0)
+        r0 = r0a
+        r1 = r1a
+        if !c1 {
+            q -= 1u64
+            let (r0b, c2): (u64, bool) = std.u64.carrying_add(r0, v0, false)
+            let (r1b, _): (u64, bool) = std.u64.carrying_add(r1, v1, c2)
+            r0 = r0b
+            r1 = r1b
+        }
+    }
+    (q, r1, r0)
+}
+
+/// Divides `a` by single-limb `d > 0`, writing the quotient into caller-zeroed `q[0..a.len()]`
+/// and returning the remainder.
+@overflow(wrap)
+priv fn limb_div_rem_u64(a: [u64], d: u64, mut q: [u64]) -> u64
+    requires d > 0u64 && a.len() <= q.len()
+{
+    let n: u64 = a.len()
+    let active: u64 = limb_active_len(a, n)
+    assert active <= n
+    if active == 0u64 { return 0u64 }
+    if d == 1u64 {
+        for k in 0u64..active { q[k] = a[k] }
+        return 0u64
+    }
+    if active == 1u64 {
+        let top: u64 = a[0u64]
+        if top < d { return top }
+        let qv: u64 = top / d
+        q[0u64] = qv
+        return top - qv * d
+    }
+    let i: u64 = active - 1u64
+    let top: u64 = a[i]
+    // Unconditional top/d runs in parallel with limb_inv_norm on out-of-order CPUs.
+    let q0: u64 = top / d
+    q[i] = q0
+    let rem: u64 = top - q0 * d
+    let sh: u64 = d.leading_zeros()
+    let dn: u64 = d << sh
+    let inv: u64 = limb_inv_norm(dn)
+    if sh == 0u64 {
+        while i > 0u64 {
+            i -= 1u64
+            let (qv, nr): (u64, u64) = limb_div_2by1(rem, a[i], dn, inv)
+            q[i] = qv
+            rem = nr
+        }
+        rem
+    } else {
+        let rsh: u64 = 64u64 - sh
+        let rem_n: u64 = rem << sh
+        while i > 0u64 {
+            i -= 1u64
+            let limb: u64 = a[i]
+            let (qv, nr): (u64, u64) = limb_div_2by1(rem_n | (limb >> rsh), limb << sh, dn, inv)
+            q[i] = qv
+            rem_n = nr
+        }
+        rem_n >> sh
+    }
+}
+
+/// Fast 2-limb divisor division (`b` has active length `2`, `b[1] != 0`) using register-only
+/// `limb_div_3by2`. Writes `q[0..m - 1]` and `r[0..2]` into caller-zeroed slices.
+@inline
+@overflow(wrap)
+priv fn limb_div_rem_2limb(
+    a: [u64],
+    m: u64,
+    b0: u64,
+    b1: u64,
+    mut q: [u64],
+    mut r: [u64],
+)
+    requires m >= 2u64 && m <= a.len() && m - 2u64 < q.len() && r.len() >= 2u64 && b1 != 0u64
+{
+    let sh: u64 = b1.leading_zeros()
+    let v1: u64 = b1
+    let v0: u64 = b0
+    let r2: u64 = 0u64
+    let r1: u64 = 0u64
+    let r0: u64 = 0u64
+    if sh == 0u64 {
+        let inv: u64 = limb_inv_norm(v1)
+        r1 = a[m - 1u64]
+        r0 = a[m - 2u64]
+        if r1 > v1 || (r1 == v1 && r0 >= v0) {
+            q[m - 2u64] = 1u64
+            let (d0, bw): (u64, bool) = std.u64.borrowing_sub(r0, v0, false)
+            let (d1, _): (u64, bool) = std.u64.borrowing_sub(r1, v1, bw)
+            r0 = d0
+            r1 = d1
+        }
+        let j: u64 = m - 2u64
+        while j > 0u64 {
+            j -= 1u64
+            let (qv, nr1, nr0): (u64, u64, u64) = limb_div_3by2(r1, r0, a[j], v1, v0, inv)
+            q[j] = qv
+            r1 = nr1
+            r0 = nr0
+        }
+        r[0u64] = r0
+        r[1u64] = r1
+    } else {
+        let rsh: u64 = 64u64 - sh
+        v1 = (b1 << sh) | (b0 >> rsh)
+        v0 = b0 << sh
+        let inv: u64 = limb_inv_norm(v1)
+        r2 = a[m - 1u64] >> rsh
+        r1 = (a[m - 1u64] << sh) | (a[m - 2u64] >> rsh)
+        let prev: u64 = a[m - 2u64]
+        let j: u64 = m - 2u64
+        if j == 0u64 {
+            let (qv, nr1, nr0): (u64, u64, u64) = limb_div_3by2(r2, r1, prev << sh, v1, v0, inv)
+            q[0u64] = qv
+            r[0u64] = (nr0 >> sh) | (nr1 << rsh)
+            r[1u64] = nr1 >> sh
+            return
+        }
+        let cur: u64 = a[j - 1u64]
+        let (qtop, nr1, nr0): (u64, u64, u64) = limb_div_3by2(r2, r1, (prev << sh) | (cur >> rsh), v1, v0, inv)
+        q[j] = qtop
+        r1 = nr1
+        r0 = nr0
+        prev = cur
+        while j > 1u64 {
+            j -= 1u64
+            let nxt: u64 = a[j - 1u64]
+            let (qv, rr1, rr0): (u64, u64, u64) = limb_div_3by2(r1, r0, (prev << sh) | (nxt >> rsh), v1, v0, inv)
+            q[j] = qv
+            r1 = rr1
+            r0 = rr0
+            prev = nxt
+        }
+        let (qlast, fr1, fr0): (u64, u64, u64) = limb_div_3by2(r1, r0, prev << sh, v1, v0, inv)
+        q[0u64] = qlast
+        r[0u64] = (fr0 >> sh) | (fr1 << rsh)
+        r[1u64] = fr1 >> sh
+    }
+}
+
+/// Knuth Algorithm D multi-limb division on caller-provided stack scratch arrays.
+///
+/// Requires `b[n - 1]` to be non-zero (normalized active length `n`). Writes only quotient limbs
+/// into `q[0..m - n + 1]` and remainder limbs into `r[0..n]`; callers must zero-initialize
+/// `q[m - n + 1..]` and `r[n..]`.
+@overflow(wrap)
+priv fn limb_div_rem_knuth(
+    a: [u64],
+    m: u64,
+    b: [u64],
+    n: u64,
+    mut u: [u64],
+    mut v: [u64],
+    mut q: [u64],
+    mut r: [u64],
+)
+    requires n >= 2u64 && m >= n
+    requires m <= a.len() && n <= b.len()
+    requires m < u.len() && n <= v.len() && n <= r.len()
+    requires m - n < q.len()
+    requires b[n - 1u64] != 0u64
+{
+    let sh: u64 = b[n - 1u64].leading_zeros()
+    if sh == 0u64 {
+        for i in 0u64..n { v[i] = b[i] }
+        for i in 0u64..m { u[i] = a[i] }
+        u[m] = 0u64
+    } else {
+        let rsh: u64 = 64u64 - sh
+        let vi: u64 = n - 1u64
+        while vi > 0u64 {
+            v[vi] = (b[vi] << sh) | (b[vi - 1u64] >> rsh)
+            vi -= 1u64
+        }
+        v[0u64] = b[0u64] << sh
+
+        u[m] = a[m - 1u64] >> rsh
+        let ui: u64 = m - 1u64
+        while ui > 0u64 {
+            u[ui] = (a[ui] << sh) | (a[ui - 1u64] >> rsh)
+            ui -= 1u64
+        }
+        u[0u64] = a[0u64] << sh
+    }
+
+    let vn1: u64 = v[n - 1u64]
+    let vn2: u64 = v[n - 2u64]
+    let inv: u64 = limb_inv_norm(vn1)
+
+    let j: u64 = (m - n) + 1u64
+    while j > 0u64 {
+        j -= 1u64
+        let u2: u64 = u[j + n]
+        let u1: u64 = u[j + n - 1u64]
+        let u0: u64 = u[j + n - 2u64]
+
+        let qhat: u64 = 0u64
+        let rhat: u64 = 0u64
+        let rhat_ov: bool = false
+        if u2 >= vn1 {
+            qhat = std.u64.MAX
+            let (rs, ov): (u64, bool) = std.u64.carrying_add(u1, vn1, false)
+            rhat = rs
+            rhat_ov = ov
+        } else {
+            let (qh, rh): (u64, u64) = limb_div_2by1(u2, u1, vn1, inv)
+            qhat = qh
+            rhat = rh
+            rhat_ov = false
+        }
+
+        while !rhat_ov {
+            let p: std.u64.Wide = std.u64.mul_wide(qhat, vn2)
+            if p.hi > rhat || (p.hi == rhat && p.lo > u0) {
+                qhat -= 1u64
+                let (nr, ov): (u64, bool) = std.u64.carrying_add(rhat, vn1, false)
+                rhat = nr
+                rhat_ov = ov
+            } else {
+                break
+            }
+        }
+
+        // Multiply and subtract: `u[j..j + n + 1] -= qhat * v[0..n]`.
+        if qhat != 0u64 {
+            let carry: u64 = 0u64
+            let borrow: bool = false
+            for i in 0u64..n {
+                let p: std.u64.Wide = std.u64.mul_wide(qhat, v[i])
+                let (prod_lo, c0): (u64, bool) = std.u64.carrying_add(p.lo, carry, false)
+                let prod_hi: u64 = p.hi + (if c0 { 1u64 } else { 0u64 })
+                let (diff, b1): (u64, bool) = std.u64.borrowing_sub(u[j + i], prod_lo, borrow)
+                u[j + i] = diff
+                carry = prod_hi
+                borrow = b1
+            }
+            let (top_diff, underflow): (u64, bool) = std.u64.borrowing_sub(u[j + n], carry, borrow)
+            u[j + n] = top_diff
+
+            if underflow {
+                qhat -= 1u64
+                let c: bool = false
+                for i in 0u64..n {
+                    let (s, c1): (u64, bool) = std.u64.carrying_add(u[j + i], v[i], c)
+                    u[j + i] = s
+                    c = c1
+                }
+                u[j + n] = u[j + n] + (if c { 1u64 } else { 0u64 })
+            }
+        }
+        q[j] = qhat
+    }
+
+    // Unnormalize remainder `u[0..n] >> sh -> r[0..n]`.
+    if sh == 0u64 {
+        for i in 0u64..n { r[i] = u[i] }
+    } else {
+        let rsh: u64 = 64u64 - sh
+        let last: u64 = n - 1u64
+        for i in 0u64..last {
+            r[i] = (u[i] >> sh) | (u[i + 1u64] << rsh)
+        }
+        r[last] = u[last] >> sh
+    }
+}
+
+/// Non-failing multi-limb division for `a > b > 0` across `n` total limbs; writes quotient into
+/// caller-zeroed `q[0..n]` and remainder into caller-zeroed `r[0..n]` using scratch `u[0..n+1]`
+/// and `v[0..n]`.
+@inline
+priv fn limb_div_rem_nonzero(
+    a: [u64],
+    b: [u64],
+    n: u64,
+    mut u: [u64],
+    mut v: [u64],
+    mut q: [u64],
+    mut r: [u64],
+)
+    requires n >= 2u64 && n <= a.len() && n <= b.len()
+    requires n < u.len() && n <= v.len() && n <= q.len() && n <= r.len()
+{
+    let bn: u64 = limb_active_len(b, n)
+    assert bn >= 1u64
+    if bn == 1u64 {
+        let d: u64 = b[0u64]
+        assert d > 0u64 && r.len() >= 1u64
+        r[0u64] = limb_div_rem_u64(a[0u64..n], d, mut q)
+        return
+    }
+    let an: u64 = limb_active_len(a, n)
+    assert bn >= 2u64 && bn <= n && an >= bn && an <= n
+    assert b[bn - 1u64] != 0u64
+    if bn == 2u64 {
+        limb_div_rem_2limb(a, an, b[0u64], b[1u64], mut q, mut r)
+        return
+    }
+    limb_div_rem_knuth(a, an, b, bn, mut u, mut v, mut q, mut r)
+}
+
+/// Verifies `bytes.len() == expected`, failing `std.Malformed` at `min(bytes.len(), expected)`
+/// (the first byte offset that does not fit).
+@inline
+priv fn limb_check_exact_len(bytes: [u8], expected: u64) fails { std.Malformed } {
+    let blen: u64 = bytes.len()
+    if blen != expected {
+        fail std.Malformed { at: if blen > expected { expected } else { blen } }
+    }
+}
+
+/// Decodes exactly `n * 8` big-endian bytes into `limbs[0..n]`.
+@inline
+priv fn limb_from_be_exact(bytes: [u8], mut limbs: [u64], n: u64) fails { std.Malformed }
+    requires n <= limbs.len() && n <= 8u64
+{
+    limb_check_exact_len(bytes, n * 8u64)?
+    for i in 0u64..n {
+        limbs[n - 1u64 - i] = std.bytes.load_u64_be(bytes, i * 8u64)
+    }
+}
+
+/// Decodes exactly `n * 8` little-endian bytes into `limbs[0..n]`.
+@inline
+priv fn limb_from_le_exact(bytes: [u8], mut limbs: [u64], n: u64) fails { std.Malformed }
+    requires n <= limbs.len() && n <= 8u64
+{
+    let need: u64 = n * 8u64
+    limb_check_exact_len(bytes, need)?
+    assert bytes.len() == need
+    for i in 0u64..n {
+        let off: u64 = i * 8u64
+        assert off + 8u64 <= bytes.len()
+        limbs[i] = std.bytes.load_u64_le(bytes, off)
+    }
+}
+
+/// Writes `limbs[0..n]` as `n * 8` big-endian bytes into `out[0..n*8]`.
+@inline
+priv fn limb_to_be_bytes(limbs: [u64], n: u64, mut out: [u8])
+    requires n <= limbs.len() && n <= 8u64 && n * 8u64 <= out.len()
+{
+    for i in 0u64..n {
+        std.bytes.store_u64_be_slice(mut out, i * 8u64, limbs[n - 1u64 - i])
+    }
+}
+
+/// Writes `limbs[0..n]` as `n * 8` little-endian bytes into `out[0..n*8]`.
+@inline
+priv fn limb_to_le_bytes(limbs: [u64], n: u64, mut out: [u8])
+    requires n <= limbs.len() && n <= 8u64 && n * 8u64 <= out.len()
+{
+    for i in 0u64..n {
+        std.bytes.store_u64_le_slice(mut out, i * 8u64, limbs[i])
+    }
+}
+
+/// Writes `limbs[0..n]` as `n * 8` big-endian bytes into `out`, returning `n * 8`.
+/// Fails `std.Overflow` without writing if `out.len() < n * 8`.
+@inline
+priv fn limb_write_be_into(limbs: [u64], n: u64, mut out: [u8]) -> u64 fails { std.Overflow }
+    requires n <= limbs.len() && n <= 8u64
+{
+    let need: u64 = n * 8u64
+    if out.len() < need { fail std.Overflow {} }
+    limb_to_be_bytes(limbs, n, mut out)
+    need
+}
+
+/// Writes `limbs[0..n]` as `n * 8` little-endian bytes into `out`, returning `n * 8`.
+/// Fails `std.Overflow` without writing if `out.len() < n * 8`.
+@inline
+priv fn limb_write_le_into(limbs: [u64], n: u64, mut out: [u8]) -> u64 fails { std.Overflow }
+    requires n <= limbs.len() && n <= 8u64
+{
+    let need: u64 = n * 8u64
+    if out.len() < need { fail std.Overflow {} }
+    limb_to_le_bytes(limbs, n, mut out)
+    need
+}
+
+/// Decodes `0..=n*8` big-endian bytes into `limbs[0..n]` without an intermediate byte copy.
+@overflow(wrap)
+priv fn limb_from_be_slice(bytes: [u8], mut limbs: [u64], n: u64) fails { std.Overflow }
+    requires n <= limbs.len() && n <= 8u64
+{
+    let blen: u64 = bytes.len()
+    if blen > n * 8u64 { fail std.Overflow {} }
+    for k in 0u64..n { limbs[k] = 0u64 }
+    let pos: u64 = blen
+    let li: u64 = 0u64
+    while pos >= 8u64 {
+        assert li < n
+        pos -= 8u64
+        limbs[li] = std.bytes.load_u64_be(bytes, pos)
+        li += 1u64
+    }
+    if pos > 0u64 {
+        assert li < n
+        let w: u64 = 0u64
+        for i in 0u64..pos {
+            w = (w << 8u64) | bytes[i].to_u64()
+        }
+        limbs[li] = w
+    }
+}
+
+/// Decodes `0..=n*8` little-endian bytes into `limbs[0..n]` without an intermediate byte copy.
+@overflow(wrap)
+priv fn limb_from_le_slice(bytes: [u8], mut limbs: [u64], n: u64) fails { std.Overflow }
+    requires n <= limbs.len() && n <= 8u64
+{
+    let blen: u64 = bytes.len()
+    if blen > n * 8u64 { fail std.Overflow {} }
+    for k in 0u64..n { limbs[k] = 0u64 }
+    let full: u64 = blen >> 3u64
+    assert full <= n
+    for li in 0u64..full {
+        limbs[li] = std.bytes.load_u64_le(bytes, li * 8u64)
+    }
+    let rem: u64 = blen & 7u64
+    if rem > 0u64 {
+        assert full < n
+        let base: u64 = full * 8u64
+        assert base + rem == blen
+        let w: u64 = 0u64
+        for i in 0u64..rem {
+            assert base + i < blen
+            w |= bytes[base + i].to_u64() << (i * 8u64)
+        }
+        limbs[full] = w
+    }
+}
+
+// --- Decimal & hex SWAR helpers ---
+
+/// Packs 8 zero-padded ASCII decimal digits of `v` (`v < 100_000_000`) into a little-endian `u64`
+/// using pure SWAR (0 memory loads, 0 branches).
+@inline(always)
+@overflow(wrap)
+priv fn limb_swar_pack_8_dec(v: u32) -> u64 {
+    let hi: u32 = v / 10000u32
+    let lo: u32 = v - hi * 10000u32
+    let q: u64 = hi.to_u64() | (lo.to_u64() << 32u64)
+    let c: u64 = ((q * 5243u64) >> 19u64) & 0x007f_0000_007fu64
+    let p: u64 = (q << 16u64) - c * 6553599u64
+    let t: u64 = ((p * 103u64) >> 10u64) & 0x000f_000f_000f_000fu64
+    ((p << 8u64) - t * 2559u64) + 0x3030_3030_3030_3030u64
+}
+
+/// Writes exact 19 zero-padded ASCII decimal digits of `v` (`v < 10^19`) into `out[at..at + 19]`,
+/// returning `at + 19`. Branchless SWAR with two 8-byte stores and 3 leading bytes.
+@inline(always)
+@overflow(wrap)
+priv fn limb_write_dec_19(mut out: [u8], at: u64, v: u64) -> u64
+    requires at + 19u64 <= out.len()
+{
+    let hi3: u64 = v / 10_000_000_000_000_000u64
+    let lo16: u64 = v - hi3 * 10_000_000_000_000_000u64
+    let d0: u64 = (hi3 * 41u64) >> 12u64
+    let rem2: u64 = hi3 - d0 * 100u64
+    let d1: u64 = (rem2 * 205u64) >> 11u64
+    let d2: u64 = rem2 - d1 * 10u64
+    out[at] = (d0 + 48u64).to_u8()
+    out[at + 1u64] = (d1 + 48u64).to_u8()
+    out[at + 2u64] = (d2 + 48u64).to_u8()
+    let mid8: u32 = (lo16 / 100_000_000u64).to_u32()
+    let lo8: u32 = (lo16 - mid8.to_u64() * 100_000_000u64).to_u32()
+    std.bytes.store_u64_le_slice(mut out, at + 3u64, limb_swar_pack_8_dec(mid8))
+    std.bytes.store_u64_le_slice(mut out, at + 11u64, limb_swar_pack_8_dec(lo8))
+    at + 19u64
+}
+
+/// Divides `w[0..len]` by `10^19` in place using shift-free Granlund-Moller 2-by-1 division
+/// (`10^19 >= 2^63` is already normalized, and `top / 10^19` is at most 1). Returns
+/// `(new_active_len, remainder)`.
+@inline
+@overflow(wrap)
+priv fn limb_div_1e19(mut w: [u64], len: u64) -> (u64, u64)
+    requires len >= 1u64 && len <= w.len()
+{
+    let top_idx: u64 = len - 1u64
+    let top: u64 = w[top_idx]
+    let rem: u64 = top
+    let new_len: u64 = len
+    if top >= DEC_CHUNK_1E19 {
+        w[top_idx] = 1u64
+        rem = top - DEC_CHUNK_1E19
+    } else {
+        w[top_idx] = 0u64
+        new_len = top_idx
+    }
+    let i: u64 = top_idx
+    while i > 0u64 {
+        i -= 1u64
+        let (qv, nr): (u64, u64) = limb_div_2by1(rem, w[i], DEC_CHUNK_1E19, DEC_CHUNK_1E19_INV)
+        w[i] = qv
+        rem = nr
+    }
+    (limb_active_len(w, new_len), rem)
+}
+
+/// Returns non-zero if any of the 8 ASCII bytes in little-endian `w` is not in `'0'..='9'`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_swar8_non_dec(d: u64) -> u64 {
+    (d | (d + 0x0606_0606_0606_0606u64)) & 0xf0f0_f0f0_f0f0_f0f0u64
+}
+
+/// Converts 8 validated ASCII decimal digits (`d = w - 0x3030...3030`) into `0..=99_999_999`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_swar8_dec(d: u64) -> u64 {
+    let a1: u64 = ((d * 2561u64) >> 8u64) & 0x00ff_00ff_00ff_00ffu64
+    let a2: u64 = (a1 * 6553601u64) >> 16u64
+    (a2 & 0xffffu64) * 10000u64 + (a2 >> 32u64)
+}
+
+/// Returns non-zero if any of the 8 ASCII bytes in little-endian `w` is not a hex digit.
+@inline(always)
+@overflow(wrap)
+priv fn limb_swar8_non_hex(w: u64) -> u64 {
+    let w7: u64 = w & 0x7f7f_7f7f_7f7f_7f7fu64
+    let lo7: u64 = w7 | 0x2020_2020_2020_2020u64
+    let ok: u64 = ((w7 + 0x5050_5050_5050_5050u64) & ~(w7 + 0x4646_4646_4646_4646u64)
+        | (lo7 + 0x1f1f_1f1f_1f1f_1f1fu64) & ~(lo7 + 0x1919_1919_1919_1919u64)) & ~w
+    (ok & 0x8080_8080_8080_8080u64) ^ 0x8080_8080_8080_8080u64
+}
+
+/// Converts 8 validated ASCII hex digits (MSB first in string order) into a `u32` (in low 32 bits).
+@inline(always)
+@overflow(wrap)
+priv fn limb_swar8_hex(w: u64) -> u64 {
+    let v: u64 = (w & 0x0f0f_0f0f_0f0f_0f0fu64) + ((w & 0x4040_4040_4040_4040u64) >> 6u64) * 9u64
+    let v1: u64 = ((v << 4u64) + (v >> 8u64)) & 0x00ff_00ff_00ff_00ffu64
+    let v2: u64 = ((v1 << 8u64) + (v1 >> 16u64)) & 0x0000_ffff_0000_ffffu64
+    ((v2 << 16u64) | (v2 >> 32u64)) & 0xffff_ffffu64
+}
+
+/// Multiplies `limbs[0..active]` by `mul` and adds `add`, extending `active` up to `n`.
+/// Returns `(new_active, overflowed)`.
+@inline(always)
+@overflow(wrap)
+priv fn limb_mul_add_active(mut limbs: [u64], active: u64, n: u64, mul: u64, add: u64) -> (u64, bool)
+    requires active <= n && n <= limbs.len()
+{
+    if active == 0u64 {
+        if add == 0u64 { return (0u64, false) }
+        assert n >= 1u64
+        limbs[0u64] = add
+        return (1u64, false)
+    }
+    let carry: u64 = add
+    for i in 0u64..active {
+        let p: std.u64.Wide = std.u64.mul_wide(limbs[i], mul)
+        let (lo, c0): (u64, u64) = std.u64.add_carry(p.lo, carry, 0u64)
+        limbs[i] = lo
+        carry = p.hi + c0
+    }
+    if carry == 0u64 { return (active, false) }
+    if active < n {
+        limbs[active] = carry
+        (active + 1u64, false)
+    } else {
+        (active, true)
+    }
+}
+
+/// Validates that every byte in `src[from..]` is an ASCII decimal digit, failing `std.Malformed`
+/// at the exact first non-digit offset.
+@overflow(wrap)
+priv fn limb_validate_dec_tail(src: [u8], from: u64) fails { std.Malformed } {
+    let slen: u64 = src.len()
+    let i: u64 = from
+    while slen >= 8u64 && i <= slen - 8u64 {
+        let d: u64 = std.bytes.load_u64_le(src, i) - 0x3030_3030_3030_3030u64
+        if limb_swar8_non_dec(d) != 0u64 { break }
+        i += 8u64
+    }
+    while i < slen {
+        let b: u8 = src[i]
+        if b < '0' || b > '9' { fail std.Malformed { at: i } }
+        i += 1u64
+    }
+}
+
+/// Validates that every byte in `src[from..]` is an ASCII hex digit, failing `std.Malformed`
+/// at the exact first non-hex offset.
+@overflow(wrap)
+priv fn limb_validate_hex_tail(src: [u8], from: u64) fails { std.Malformed } {
+    let slen: u64 = src.len()
+    let i: u64 = from
+    while slen >= 8u64 && i <= slen - 8u64 {
+        if limb_swar8_non_hex(std.bytes.load_u64_le(src, i)) != 0u64 { break }
+        i += 8u64
+    }
+    while i < slen {
+        if std.enc.HEX_VALUES[src[i].to_u64()] >= 16u8 { fail std.Malformed { at: i } }
+        i += 1u64
+    }
+}
+
+/// Decodes one ASCII digit in `2..=36`, returning `255` when `b` is not a valid digit in `radix`.
+@inline
+priv fn limb_digit_value(b: u8, radix: u32) -> u8 {
+    let v: u8 = std.num.digit_value(b)
+    if v.to_u32() < radix { v } else { 255u8 }
+}
+
+/// Strips an optional `0x`/`0X` prefix, returning the digit start offset (`2` or `0`).
+@inline
+priv fn limb_strip_hex_prefix(src: [u8]) -> u64 {
+    if src.len() >= 2u64 && src[0u64] == '0' && (src[1u64] == 'x' || src[1u64] == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+/// Detects an optional `0x`/`0X`, `0b`/`0B`, or `0o`/`0O` radix prefix on `src`, returning
+/// `(start_offset, radix)` (defaulting to `(0, 10)`).
+@inline
+priv fn limb_detect_prefix(src: [u8]) -> (u64, u32) {
+    let slen: u64 = src.len()
+    if slen >= 2u64 && src[0u64] == '0' {
+        let p: u8 = src[1u64]
+        if p == 'x' || p == 'X' { return (2u64, 16u32) }
+        if p == 'b' || p == 'B' { return (2u64, 2u32) }
+        if p == 'o' || p == 'O' { return (2u64, 8u32) }
+    }
+    (0u64, 10u32)
+}
+
+/// Parses unsigned digits from `src[start..]` in `radix` into `limbs[0..n]` (zeroed first).
+/// Validates every byte so malformed syntax always fails `std.Malformed { at }`; valid digits
+/// whose value exceeds `2^(64*n) - 1` fail `std.Overflow {}`.
+/// Uses 8-byte SWAR chunks for decimal and hex, and full `u64` chunks for radices `2..=36`.
+@overflow(wrap)
+priv fn limb_parse_bytes(src: [u8], start: u64, radix: u32, mut limbs: [u64], n: u64) fails { std.Malformed, std.Overflow }
+    requires radix >= 2u32 && radix <= 36u32
+    requires n >= 1u64 && n <= limbs.len() && n <= 8u64
+{
+    let slen: u64 = src.len()
+    if start >= slen { fail std.Malformed { at: start } }
+    for k in 0u64..n { limbs[k] = 0u64 }
+
+    // Skip leading ASCII `'0'`s quickly (valid in every radix 2..=36).
+    let i: u64 = start
+    while slen >= 8u64 && i <= slen - 8u64 && std.bytes.load_u64_le(src, i) == 0x3030_3030_3030_3030u64 {
+        i += 8u64
+    }
+    while i < slen && src[i] == '0' { i += 1u64 }
+    if i == slen { return }
+
+    if radix == 10u32 {
+        let active: u64 = 0u64
+        if slen >= 16u64 {
+            let lim16: u64 = slen - 16u64
+            while i <= lim16 {
+                let d0: u64 = std.bytes.load_u64_le(src, i) - 0x3030_3030_3030_3030u64
+                if limb_swar8_non_dec(d0) != 0u64 { break }
+                let d1: u64 = std.bytes.load_u64_le(src, i + 8u64) - 0x3030_3030_3030_3030u64
+                if limb_swar8_non_dec(d1) != 0u64 { break }
+                let chunk16: u64 = limb_swar8_dec(d0) * 100_000_000u64 + limb_swar8_dec(d1)
+                let (na, ov): (u64, bool) = limb_mul_add_active(mut limbs, active, n, 10_000_000_000_000_000u64, chunk16)
+                active = na
+                i += 16u64
+                if ov {
+                    limb_validate_dec_tail(src, i)?
+                    fail std.Overflow {}
+                }
+            }
+        }
+        if slen >= 8u64 && i <= slen - 8u64 {
+            let d0: u64 = std.bytes.load_u64_le(src, i) - 0x3030_3030_3030_3030u64
+            if limb_swar8_non_dec(d0) == 0u64 {
+                let (na, ov): (u64, bool) = limb_mul_add_active(mut limbs, active, n, 100_000_000u64, limb_swar8_dec(d0))
+                active = na
+                i += 8u64
+                if ov {
+                    limb_validate_dec_tail(src, i)?
+                    fail std.Overflow {}
+                }
+            }
+        }
+        // Remaining tail (<= 7 digits, or stops at the exact first malformed byte).
+        let tail: u64 = 0u64
+        let cnt: u64 = 0u64
+        while i < slen {
+            let b: u8 = src[i]
+            if b < '0' || b > '9' { fail std.Malformed { at: i } }
+            tail = tail * 10u64 + (b - '0').to_u64()
+            cnt += 1u64
+            i += 1u64
+        }
+        if cnt > 0u64 {
+            assert cnt < 8u64
+            let (_, ov): (u64, bool) = limb_mul_add_active(mut limbs, active, n, POW10[cnt], tail)
+            if ov { fail std.Overflow {} }
+        }
+        return
+    }
+
+    if radix == 16u32 {
+        let first: u64 = i
+        let sig_digits: u64 = slen - first
+        if sig_digits > n * 16u64 {
+            limb_validate_hex_tail(src, first)?
+            fail std.Overflow {}
+        }
+        // Parse left-to-right into limbs from most-significant to least-significant using 8-byte SWAR.
+        let nlimbs: u64 = (sig_digits + 15u64) >> 4u64
+        assert nlimbs >= 1u64 && nlimbs <= n
+        let wi: u64 = nlimbs
+        let rem: u64 = sig_digits & 15u64
+        if rem != 0u64 {
+            let w: u64 = 0u64
+            if rem >= 8u64 {
+                assert i + 8u64 <= slen
+                let raw: u64 = std.bytes.load_u64_le(src, i)
+                if limb_swar8_non_hex(raw) == 0u64 {
+                    w = limb_swar8_hex(raw)
+                    i += 8u64
+                    rem -= 8u64
+                }
+            }
+            let end_r: u64 = i + rem
+            assert end_r <= slen
+            while i < end_r {
+                let d: u8 = std.enc.HEX_VALUES[src[i].to_u64()]
+                if d >= 16u8 { fail std.Malformed { at: i } }
+                w = (w << 4u64) | d.to_u64()
+                i += 1u64
+            }
+            wi -= 1u64
+            limbs[wi] = w
+        }
+        while wi > 0u64 {
+            assert i <= slen && slen - i >= 16u64 && wi <= n
+            let r0: u64 = std.bytes.load_u64_le(src, i)
+            let r1: u64 = std.bytes.load_u64_le(src, i + 8u64)
+            if (limb_swar8_non_hex(r0) | limb_swar8_non_hex(r1)) != 0u64 {
+                let end16: u64 = i + 16u64
+                assert end16 <= slen
+                for k in i..end16 {
+                    if std.enc.HEX_VALUES[src[k].to_u64()] >= 16u8 { fail std.Malformed { at: k } }
+                }
+                assert false
+            }
+            wi -= 1u64
+            assert wi < n
+            limbs[wi] = (limb_swar8_hex(r0) << 32u64) | limb_swar8_hex(r1)
+            i += 16u64
+        }
+        return
+    }
+
+    let r64: u64 = radix.to_u64()
+    let max_chunk: u64 = RADIX_CHUNK_LEN[r64]
+    let full_pow: u64 = RADIX_CHUNK_POW[r64]
+    let active: u64 = 0u64
+    let overflowed: bool = false
+    while i < slen {
+        let chunk: u64 = 0u64
+        let cnt: u64 = 0u64
+        let mul: u64 = 1u64
+        while i < slen && cnt < max_chunk {
+            let d: u8 = limb_digit_value(src[i], radix)
+            if d == 255u8 { fail std.Malformed { at: i } }
+            chunk = chunk * r64 + d.to_u64()
+            mul = mul * r64
+            cnt += 1u64
+            i += 1u64
+        }
+        if !overflowed {
+            let m: u64 = if cnt == max_chunk { full_pow } else { mul }
+            let (na, ov): (u64, bool) = limb_mul_add_active(mut limbs, active, n, m, chunk)
+            active = na
+            if ov { overflowed = true }
+        }
+    }
+    if overflowed { fail std.Overflow {} }
+}
+
+/// Formats `w[0..len]` (consumed in place) in decimal into `out`, returning the byte count written.
+/// Fails `std.Overflow` if `out.len()` is smaller than the formatted length without partially
+/// writing `out`. `parts` must hold at least `ceil(max_dec_digits / 19)` slots (`3` for `U128`,
+/// `5` for `U256`, `9` for `U512`).
+@overflow(wrap)
+priv fn limb_format_dec_into(mut w: [u64], len: u64, mut parts: [u64], mut out: [u8]) -> u64 fails { std.Overflow }
+    requires len <= w.len() && parts.len() >= 1u64
+{
+    let active: u64 = limb_active_len(w, len)
+    if active == 0u64 {
+        if out.len() < 1u64 { fail std.Overflow {} }
+        out[0u64] = '0'
+        return 1u64
+    }
+    if active == 1u64 {
+        let v: u64 = w[0u64]
+        let dlen: u64 = std.text.decimal_len(v)
+        if dlen > out.len() { fail std.Overflow {} }
+        return std.text.write_decimal(mut out, 0u64, v)
+    }
+    let pcount: u64 = 0u64
+    let pmax: u64 = parts.len()
+    while active > 1u64 {
+        assert active <= len && pcount < pmax
+        let (next_n, rem): (u64, u64) = limb_div_1e19(mut w, active)
+        parts[pcount] = rem
+        pcount += 1u64
+        active = next_n
+    }
+    if active == 1u64 {
+        let last: u64 = w[0u64]
+        if last >= DEC_CHUNK_1E19 {
+            assert pcount + 1u64 < pmax
+            parts[pcount] = last - DEC_CHUNK_1E19
+            parts[pcount + 1u64] = 1u64
+            pcount += 2u64
+        } else {
+            assert pcount < pmax
+            parts[pcount] = last
+            pcount += 1u64
+        }
+    }
+    assert pcount > 0u64 && pcount <= pmax
+    let top: u64 = pcount - 1u64
+    let total: u64 = std.text.decimal_len(parts[top]) + top * 19u64
+    if total > out.len() { fail std.Overflow {} }
+    let at: u64 = std.text.write_decimal(mut out, 0u64, parts[top])
+    let k: u64 = top
+    while k > 0u64 {
+        k -= 1u64
+        assert at + 19u64 <= out.len()
+        at = limb_write_dec_19(mut out, at, parts[k])
+    }
+    at
+}
+
+// Mirrors `std/bigint.blood` (kept local until `std` exports these helpers).
+/// Branchless SWAR encoding of 8 hex digits of `x` packed in little-endian byte order for
+/// `std.bytes.store_u64_le_slice` (writing MSB nibble first).
+@inline(always)
+@overflow(wrap)
+priv fn limb_fmt_hex_u32_le(x: u32, upper: bool) -> u64 {
+    let t: u64 = x.swap_bytes().to_u64()
+    let p0: u64 = (t | (t << 16u64)) & 0x0000_ffff_0000_ffffu64
+    let p1: u64 = (p0 | (p0 << 8u64)) & 0x00ff_00ff_00ff_00ffu64
+    let nib: u64 = ((p1 >> 4u64) | (p1 << 8u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    let gt9: u64 = ((nib + 0x0606_0606_0606_0606u64) & 0x1010_1010_1010_1010u64) >> 4u64
+    let alpha_off: u64 = if upper { 7u64 } else { 39u64 }
+    nib + 0x3030_3030_3030_3030u64 + gt9 * alpha_off
+}
+
+/// Formats `limbs[0..n]` in minimal hex (no leading zeros; `"0"` for zero) into `out`, returning
+/// the byte count written. Fails `std.Overflow` if `out.len()` is too small.
+@overflow(wrap)
+priv fn limb_format_hex_into(limbs: [u64], n: u64, upper: bool, mut out: [u8]) -> u64 fails { std.Overflow }
+    requires n <= limbs.len()
+{
+    let active: u64 = limb_active_len(limbs, n)
+    if active == 0u64 {
+        if out.len() < 1u64 { fail std.Overflow {} }
+        out[0u64] = '0'
+        return 1u64
+    }
+    assert active <= n
+    let top: u64 = limbs[active - 1u64]
+    let top_nibbles: u64 = ((64u64 - top.leading_zeros()) + 3u64) >> 2u64
+    let total: u64 = top_nibbles + (active - 1u64) * 16u64
+    if total > out.len() { fail std.Overflow {} }
+    let at: u64 = 0u64
+    let sh: u64 = top_nibbles * 4u64
+    while sh > 0u64 {
+        sh -= 4u64
+        let nib: u64 = (top >> sh) & 15u64
+        assert at < out.len()
+        out[at] = if upper { std.enc.hex_digit_upper(nib) } else { std.enc.hex_digit_lower(nib) }
+        at += 1u64
+    }
+    let wi: u64 = active - 1u64
+    while wi > 0u64 {
+        wi -= 1u64
+        let lv: u64 = limbs[wi]
+        assert at <= out.len() && out.len() - at >= 16u64
+        std.bytes.store_u64_le_slice(mut out, at, limb_fmt_hex_u32_le((lv >> 32u64).to_u32(), upper))
+        std.bytes.store_u64_le_slice(mut out, at + 8u64, limb_fmt_hex_u32_le(lv.to_u32(), upper))
+        at += 16u64
+    }
+    at
+}
+
+/// Formats `limbs[0..n]` into `out[0..n*16]` as zero-padded fixed-width ASCII hex.
+@overflow(wrap)
+priv fn limb_write_hex_padded(limbs: [u64], n: u64, upper: bool, mut out: [u8])
+    requires n <= limbs.len() && n * 16u64 <= out.len()
+{
+    let at: u64 = 0u64
+    let wi: u64 = n
+    let olen: u64 = out.len()
+    while wi > 0u64 {
+        wi -= 1u64
+        let lv: u64 = limbs[wi]
+        assert at <= olen && olen - at >= 16u64
+        std.bytes.store_u64_le_slice(mut out, at, limb_fmt_hex_u32_le((lv >> 32u64).to_u32(), upper))
+        std.bytes.store_u64_le_slice(mut out, at + 8u64, limb_fmt_hex_u32_le(lv.to_u32(), upper))
+        at += 16u64
+    }
+}
+
+/// Formats `limbs[0..n]` in decimal and pushes the ASCII digits onto `mut s` (shared by
+/// `U128`, `U256`, and `U512` `impl std.Show`).
+priv fn limb_show_dec(limbs: [u64], n: u64, mut s: str)
+    requires n <= limbs.len() && n <= 8u64
+{
+    let w: [u64; 8] = [0u64; 8]
+    for i in 0u64..n { w[i] = limbs[i] }
+    let parts: [u64; 10] = [0u64; 10]
+    let buf: [u8; 160] = [0u8; 160]
+    let .Ok(len) = try limb_format_dec_into(mut w, n, mut parts, mut buf) else { assert false; return }
+    assert len <= 160u64
+    push_ascii_slice(mut s, buf, len)
+}
+
+/// Pushes `buf[0..len]` ASCII bytes onto `mut s: str` (used by `impl std.Show`), reserving exact
+/// capacity once and appending inline `<= 23`-byte SSO chunks to avoid intermediate reallocations.
+priv fn push_ascii_slice(mut s: str, bytes: [u8], len: u64)
+    requires len <= bytes.len()
+{
+    if len == 0u64 { return }
+    std.text.reserve(mut s, len)
+    let at: u64 = 0u64
+    while at < len {
+        let rem: u64 = len - at
+        let end: u64 = if rem > 23u64 { at + 23u64 } else { len }
+        let .Ok(chunk) = try std.text.from_utf8_slice(bytes[at..end]) else { assert false; return }
+        s.push(chunk)
+        at = end
+    }
+}

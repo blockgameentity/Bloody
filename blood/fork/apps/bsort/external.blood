@@ -1,0 +1,917 @@
+/// External runs and `-m` use one merge tournament. Each input owns a small
+/// refill window and a cached primary word. There is no shared growing byte
+/// pool, and advancing one input never moves any other input's records.
+namespace bsort
+
+priv const EXT_SIG_POLL_MASK: u64 = 65535
+priv const EXT_WINDOW: u64 = 65_536
+priv const EXT_WINDOW_MERGE: u64 = 262_144u64
+priv const EXT_DEAD: u64 = std.u64.MAX
+/// Default single-run budget ceiling (512 MiB), also used before probing and when RAM is unknown.
+priv const EXT_BASE_CHUNK: u64 = 536_870_912
+/// Hard ceiling on a single mapped indexed run (4 GiB - 64 KiB): 64 KiB-aligned and strictly below
+/// `std.u32.MAX` so `LineRec.off` and `LineRec.len` never overflow `u32`.
+priv const EXT_MAX_CHUNK: u64 = 0xFFFF_0000
+/// Hard ceiling on a buffered streaming run (2 GiB): keeps `RunWindow.buf`'s 2x growth from
+/// `EXT_WINDOW` (64 KiB) strictly below `std/rt/buf`'s 4 GiB `realloc` cutoff.
+priv const EXT_MAX_BUF_CHUNK: u64 = 0x8000_0000
+
+/// Largest power of two `<= min(cap, EXT_MAX_BUF_CHUNK)` (or `cap` when `<= EXT_WINDOW`) so
+/// `RunWindow.buf` doubling never overshoots the probed RAM cap or triggers a 4 GiB copy-alloc.
+priv fn ext_buf_chunk_cap(cap: u64) -> u64 {
+    let lim = rdx_min(cap, EXT_MAX_BUF_CHUNK)
+    if lim <= EXT_WINDOW { return lim }
+    let p: u64 = EXT_WINDOW
+    while p <= lim / 2 { p *= 2 }
+    p
+}
+
+/// One merge input. Standard input is the process's own descriptor; a file this run
+/// opened is a linear `Fd` that exactly one path spends, so no `-1` stands in for stdin
+/// and no closed reader can look open.
+priv enum ExtIn {
+    Stdin,
+    File { fd: std.os.Fd },
+}
+
+priv struct RunReader {
+    priv src: ExtIn,
+    priv bytes: std.bytes.Bytes,
+    priv lo: u64 = 0,
+    priv hi: u64 = 0,
+    priv next: u64 = 0,
+    priv eof: bool = false,
+}
+
+/// Only these words go up the tree (16 bytes, power-of-two stride). The slot is
+/// the input rank (stability tie-breaker); `EXT_DEAD` marks an exhausted input.
+@derive(Copy)
+priv struct RunHead {
+    priv key: u64,
+    priv slot: u64,
+}
+
+@inline(always)
+priv fn ext_head_dead() -> RunHead {
+    RunHead { key: std.u64.MAX, slot: EXT_DEAD }
+}
+
+/// Polls the active signal watcher (if any) without blocking, failing with
+/// `SortFault.Interrupted` when a watched signal has arrived so every caller's `defer` removes
+/// temp files before termination.
+priv fn sig_check(watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } fails { SortFault } {
+    if watch is .Some(w) {
+        let got: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if got is .Some(sig) {
+            fail SortFault.Interrupted { sig }
+        }
+    }
+}
+
+/// Opens path read-only, or answers standard input, which the process owns.
+priv fn ext_open_input(path: std.path.OsPath) -> ExtIn needs { std.sys.Fs } fails { SortFault } {
+    if path.is_dash() {
+        return ExtIn.Stdin
+    }
+    let shown: str = path.display_safe()
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot read: $shown: $kind" }
+    }
+    ExtIn.File { fd }
+}
+
+/// Spends one input: a descriptor this run opened is closed, standard input is left alone.
+priv fn ext_close_input(move src: ExtIn) needs { std.sys.Fs } {
+    match move src {
+        ExtIn.File { fd } => std.sys.close_quiet(move fd),
+        ExtIn.Stdin => (),
+    }
+}
+
+/// Spends one reader's descriptor.
+priv fn ext_close_reader(move r: RunReader) needs { std.sys.Fs } {
+    let RunReader { src, .. } = r
+    ext_close_input(move src)
+}
+
+/// Spends every descriptor still owned by readers.
+priv fn ext_close_readers(move readers: Vec<RunReader>) needs { std.sys.Fs } {
+    Vec.drain_with<RunReader>(move readers, |move r: RunReader| {
+        ext_close_reader(move r)
+    })
+}
+
+/// Appends one read of an owned file descriptor onto into; 0 means end of file. The
+/// descriptor stays with the reader, so this only borrows it.
+priv fn ext_read_fd(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { SortFault } {
+    let got: u64 = try {
+        std.sys.Fs.read_some(fd, mut into)?
+    } catch {
+        _ => fail SortFault.Io { msg: "bsort: read failed" }
+    }
+    got
+}
+
+/// Appends one read of an input onto into; 0 means end of input.
+priv fn ext_read_input(src: ExtIn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    match src {
+        ExtIn.Stdin => ext_read_stdin(mut into)?,
+        ExtIn.File { fd } => ext_read_fd(fd, mut into)?,
+    }
+}
+
+/// Appends one read of standard input onto into; 0 means end of input.
+priv fn ext_read_stdin(mut into: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { SortFault } {
+    let got: u64 = try {
+        std.sys.Stdio.read_in(mut into)?
+    } catch {
+        _ => fail SortFault.Io { msg: "bsort: read failed on standard input" }
+    }
+    got
+}
+
+/// Reuse the existing window until it runs dry. Move only a partial final
+/// record, at most once per refill, resuming the scan at the first new byte.
+/// A record wider than the window grows its own reader, not the whole tree.
+priv fn ext_advance(mut r: RunReader, slot: u64, delim: u8, plan: Primary, window: u64, watch: Option<std.sys.SignalWatcher>, mut filter_buf: std.bytes.Bytes) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+    r.lo = r.next
+    let start = r.lo
+    loop {
+        let end = r.bytes.len()
+        let at = std.bytes.find_byte(r.bytes.view_of(), start, end, delim)
+        if at < end || (r.eof && r.lo < end) {
+            r.hi = at
+            r.next = if at < end { at + 1 } else { at }
+            let key = rdx_key(r.bytes.view_range(r.lo, at), plan, mut filter_buf)
+            return RunHead { key, slot }
+        }
+        if r.eof { return ext_head_dead() }
+        sig_check(watch)?
+        if r.lo > 0 {
+            if r.bytes.cap() > window * 2 && end - r.lo < window {
+                let fresh = std.bytes.Bytes.with_capacity(window)
+                fresh.push_bytes(r.bytes.view_range(r.lo, end))
+                r.bytes = move fresh
+            } else {
+                r.bytes.consume(r.lo)
+            }
+            r.lo = 0
+        }
+        start = r.bytes.len()
+        let got = ext_read_input(r.src, mut r.bytes)?
+        if got == 0 { r.eof = true }
+    }
+}
+
+@inline
+priv fn ext_line(r: RunReader) -> [u8] {
+    r.bytes.view_range(r.lo, r.hi)
+}
+
+/// O(1) in the common case. No reparsing or re-extracting keys for
+/// different words. Stable ranks never reverse, even with global -r.
+@inline
+priv fn ext_winner(a: RunHead, b: RunHead, readers: [RunReader], opts: Options) -> RunHead {
+    if a.slot == EXT_DEAD { return b }
+    if b.slot == EXT_DEAD { return a }
+    if a.key < b.key { return a }
+    if a.key > b.key { return b }
+    let ord = cmp_slices_full(ext_line(readers[a.slot]), ext_line(readers[b.slot]), opts)
+    if ord is .Less || (ord is .Equal && a.slot < b.slot) { a } else { b }
+}
+
+/// Cold tie-breaker for `ext_plain_loses` when `a.key == b.key` (including `EXT_DEAD`).
+@cold
+priv fn ext_plain_loses_tie(a: RunHead, b: RunHead, readers: [RunReader], reverse: bool) -> bool {
+    if a.slot == EXT_DEAD { return true }
+    if b.slot == EXT_DEAD { return false }
+    let rn: u64 = readers.len()
+    if a.slot >= rn || b.slot >= rn { return a.slot > b.slot }
+    if readers[a.slot].lo > readers[a.slot].hi || readers[a.slot].hi > readers[a.slot].bytes.len() { return a.slot > b.slot }
+    if readers[b.slot].lo > readers[b.slot].hi || readers[b.slot].hi > readers[b.slot].bytes.len() { return a.slot > b.slot }
+    let ord: std.Ordering = cmp_bytes_fast(ext_line(readers[a.slot]), ext_line(readers[b.slot]))
+    let eff: std.Ordering = if reverse { ord.reverse() } else { ord }
+    eff is .Greater || (eff is .Equal && a.slot > b.slot)
+}
+
+/// Returns `true` when `b` beats `a` in plain-byte merge order (smaller slot wins ties).
+@inline(always)
+priv fn ext_plain_loses(a: RunHead, b: RunHead, readers: [RunReader], reverse: bool) -> bool {
+    if a.key != b.key { return a.key > b.key }
+    ext_plain_loses_tie(a, b, readers, reverse)
+}
+
+/// Cold refill path for plain-byte merge when no delimiter remains in `r.bytes[r.next..]`.
+@cold
+@overflow(wrap)
+priv fn ext_advance_plain_slow(mut r: RunReader, slot: u64, delim: u8, rev_mask: u64, window: u64, watch: Option<std.sys.SignalWatcher>) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+    let init_end: u64 = r.bytes.len()
+    if r.next > init_end { r.next = init_end }
+    r.lo = r.next
+    let start: u64 = r.lo
+    loop {
+        let end: u64 = r.bytes.len()
+        let at: u64 = if start < end { std.bytes.find_byte(r.bytes.view_of(), start, end, delim) } else { end }
+        if at < end || (r.eof && r.lo < end) {
+            r.hi = at
+            r.next = if at < end { at + 1u64 } else { at }
+            let key: u64 = rdx_bytes_in(r.bytes.view_of(), r.lo, at - r.lo) ^ rev_mask
+            return RunHead { key, slot }
+        }
+        if r.eof { return ext_head_dead() }
+        sig_check(watch)?
+        if r.lo > 0u64 {
+            if window > 0u64 && window <= std.u64.MAX / 2u64 && r.bytes.cap() > window * 2u64 && end - r.lo < window {
+                let fresh = std.bytes.Bytes.with_capacity(window)
+                fresh.push_bytes(r.bytes.view_range(r.lo, end))
+                r.bytes = move fresh
+            } else {
+                r.bytes.consume(r.lo)
+            }
+            r.lo = 0u64
+        }
+        start = r.bytes.len()
+        let got: u64 = ext_read_input(r.src, mut r.bytes)?
+        if got == 0u64 { r.eof = true }
+    }
+}
+
+/// Power-of-two loser-tree merge for `2..=64` pre-primed plain-byte inputs with inline SIMD
+/// scanning and 32-byte wild-copy output buffering.
+@overflow(wrap)
+priv fn ext_merge_plain_loop(mut readers: Vec<RunReader>, heads: [RunHead], k: u64, opts: Options, window: u64, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+    if k < 2u64 || k > 64u64 || k > readers.len_linear() || heads.len() < k { return }
+    let delim: u8 = types_delim(opts)
+    let reverse: bool = opts.global.reverse
+    let rev_mask: u64 = if reverse { std.u64.MAX } else { 0u64 }
+    let unique: bool = opts.unique
+    let dead: RunHead = ext_head_dead()
+    let p: u64 = 2u64
+    while p < k { p <<= 1u64 }
+    let win: [RunHead; 128] = [dead; 128]
+    let losers: [RunHead; 64] = [dead; 64]
+    for i in 0u64..k {
+        let h: RunHead = heads[i]
+        if h.slot == i && readers[i].lo <= readers[i].hi && readers[i].hi <= readers[i].bytes.len() {
+            win[p + i] = h
+        }
+    }
+    let build_t: u64 = p
+    while build_t > 1u64 {
+        build_t -= 1u64
+        let a: RunHead = win[build_t << 1u64]
+        let b: RunHead = win[(build_t << 1u64) + 1u64]
+        if ext_plain_loses(a, b, readers.view_linear(), reverse) {
+            win[build_t] = b
+            losers[build_t] = a
+        } else {
+            win[build_t] = a
+            losers[build_t] = b
+        }
+    }
+    let champ: RunHead = win[1u64]
+    let out_cap: u64 = io_OUT_CAP
+    let out_total: u64 = out_cap + 128u64
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_total)
+    let out_pos: u64 = 0u64
+    let prev: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_prev: bool = false
+    let prev_key: u64 = 0u64
+    let steps: u64 = 0u64
+    while champ.slot != EXT_DEAD {
+        if (steps & EXT_SIG_POLL_MASK) == 0u64 { sig_check(watch)? }
+        if !unique && out_cap >= 64u64 && out_pos <= out_cap - 64u64 {
+            let sig_rem: u64 = (EXT_SIG_POLL_MASK + 1u64) - (steps & EXT_SIG_POLL_MASK)
+            let out_lim: u64 = out_cap - 64u64
+            let batch_lim: u64 = steps + sig_rem
+            {
+                let dst: [u8] = out_buf.slice_mut(0u64, out_total)
+                while steps < batch_lim && out_pos <= out_lim && champ.slot != EXT_DEAD {
+                    let slot: u64 = champ.slot
+                    let src: [u8] = readers[slot].bytes.view_of()
+                    let lo: u64 = readers[slot].lo
+                    let hi: u64 = readers[slot].hi
+                    let src_n: u64 = src.len()
+                    let next_at: u64 = readers[slot].next
+                    if lo > hi || hi >= src_n || next_at != hi + 1u64 || hi - lo > 63u64 || src_n < 128u64 || lo > src_n - 64u64 || next_at > src_n - 64u64 {
+                        break
+                    }
+                    let len: u64 = hi - lo
+                    let v0: simd<u8, 32> = std.simd.u8x32.load(src, lo)
+                    if len < 31u64 {
+                        std.simd.u8x32.store(v0, mut dst, out_pos)
+                    } else {
+                        let extra: u64 = len - 31u64
+                        let v1: simd<u8, 32> = std.simd.u8x32.load(src, lo + extra)
+                        std.simd.u8x32.store(v0, mut dst, out_pos)
+                        std.simd.u8x32.store(v1, mut dst, out_pos + extra)
+                    }
+                    let m0: u32 = (std.simd.u8x32.load(src, next_at) == delim).bitmask()
+                    let found: u64 = if m0 != 0u32 {
+                        next_at + m0.trailing_zeros().to_u64()
+                    } else {
+                        let m1: u32 = (std.simd.u8x32.load(src, next_at + 32u64) == delim).bitmask()
+                        if m1 != 0u32 { next_at + 32u64 + m1.trailing_zeros().to_u64() } else { break }
+                    }
+                    out_pos += len + 1u64
+                    steps += 1u64
+                    let nlen: u64 = found - next_at
+                    let nraw: u64 = if nlen == 0u64 {
+                        0u64
+                    } else {
+                        let nw: u64 = std.bytes.load_u64_be(src, next_at)
+                        if nlen >= 8u64 { nw } else { nw & (std.u64.MAX << ((8u64 - nlen) * 8u64)) }
+                    }
+                    readers[slot].lo = next_at
+                    readers[slot].hi = found
+                    readers[slot].next = found + 1u64
+                    let cur: RunHead = RunHead { key: nraw ^ rev_mask, slot }
+                    let rv: [RunReader] = readers.view_linear()
+                    let t: u64 = (p + slot) >> 1u64
+                    while t > 0u64 {
+                        let opp: RunHead = losers[t]
+                        if cur.key != opp.key {
+                            let lose: bool = cur.key > opp.key
+                            let wk: u64 = if lose { opp.key } else { cur.key }
+                            let ws: u64 = if lose { opp.slot } else { cur.slot }
+                            let lk: u64 = if lose { cur.key } else { opp.key }
+                            let ls: u64 = if lose { cur.slot } else { opp.slot }
+                            losers[t] = RunHead { key: lk, slot: ls }
+                            cur = RunHead { key: wk, slot: ws }
+                        } else if ext_plain_loses_tie(cur, opp, rv, reverse) {
+                            losers[t] = cur
+                            cur = opp
+                        }
+                        t >>= 1u64
+                    }
+                    champ = cur
+                }
+            }
+            if champ.slot == EXT_DEAD { break }
+            if out_pos > out_lim {
+                io_sink_write_direct(mut sink, out_buf.view_range(0u64, out_pos))?
+                out_pos = 0u64
+                continue
+            }
+            if steps == batch_lim { continue }
+        }
+        steps += 1u64
+        let slot: u64 = champ.slot
+        let ckey: u64 = champ.key
+        let need_slow_write: bool = false
+        let need_flush: bool = false
+        let emit_lo: u64 = 0u64
+        let emit_len: u64 = 0u64
+        {
+            let r = readers[slot]
+            let src: [u8] = r.bytes.view_of()
+            let lo: u64 = r.lo
+            let hi: u64 = r.hi
+            let len: u64 = hi - lo
+            let same: bool = false
+            if unique && has_prev && prev_key == ckey {
+                same = std.bytes.eq(prev.view_of(), src[lo..hi])
+            }
+            if !same {
+                let total: u64 = len + 1u64
+                if len <= 63u64 && hi < src.len() && src.len() >= 64u64 && lo <= src.len() - 64u64 {
+                    if out_pos + total > out_cap {
+                        need_flush = true
+                        emit_lo = lo
+                        emit_len = len
+                    } else {
+                        let dst: [u8] = out_buf.slice_mut(0u64, out_total)
+                        if len < 31u64 {
+                            let v0: simd<u8, 32> = std.simd.u8x32.load(src, lo)
+                            std.simd.u8x32.store(v0, mut dst, out_pos)
+                        } else {
+                            let extra: u64 = len - 31u64
+                            let v0: simd<u8, 32> = std.simd.u8x32.load(src, lo)
+                            let v1: simd<u8, 32> = std.simd.u8x32.load(src, lo + extra)
+                            std.simd.u8x32.store(v0, mut dst, out_pos)
+                            std.simd.u8x32.store(v1, mut dst, out_pos + extra)
+                        }
+                        out_pos += total
+                    }
+                } else {
+                    need_slow_write = true
+                    emit_lo = lo
+                    emit_len = len
+                }
+                if unique {
+                    prev.clear()
+                    prev.push_bytes(src[lo..hi])
+                    has_prev = true
+                    prev_key = ckey
+                }
+            }
+        }
+        if need_flush {
+            io_sink_write_direct(mut sink, out_buf.view_range(0u64, out_pos))?
+            out_pos = 0u64
+            let r = readers[slot]
+            let src: [u8] = r.bytes.view_of()
+            let dst: [u8] = out_buf.slice_mut(0u64, out_total)
+            if emit_len < 31u64 {
+                let v0: simd<u8, 32> = std.simd.u8x32.load(src, emit_lo)
+                std.simd.u8x32.store(v0, mut dst, 0u64)
+            } else {
+                let extra: u64 = emit_len - 31u64
+                let v0: simd<u8, 32> = std.simd.u8x32.load(src, emit_lo)
+                let v1: simd<u8, 32> = std.simd.u8x32.load(src, emit_lo + extra)
+                std.simd.u8x32.store(v0, mut dst, 0u64)
+                std.simd.u8x32.store(v1, mut dst, extra)
+            }
+            out_pos = emit_len + 1u64
+        } else if need_slow_write {
+            if out_pos > 0u64 {
+                io_sink_write_direct(mut sink, out_buf.view_range(0u64, out_pos))?
+                out_pos = 0u64
+            }
+            let r = readers[slot]
+            io_sink_write_line(mut sink, r.bytes.view_of(), emit_lo, emit_len, delim)?
+        }
+        let next_at: u64 = readers[slot].next
+        let buf_end: u64 = readers[slot].bytes.len()
+        let cur: RunHead = if next_at < buf_end {
+            let view: [u8] = readers[slot].bytes.view_of()
+            let rem: u64 = buf_end - next_at
+            let found: u64 = if rem >= 64u64 {
+                let m0: u32 = (std.simd.u8x32.load(view, next_at) == delim).bitmask()
+                if m0 != 0u32 {
+                    next_at + m0.trailing_zeros().to_u64()
+                } else {
+                    let m1: u32 = (std.simd.u8x32.load(view, next_at + 32u64) == delim).bitmask()
+                    if m1 != 0u32 {
+                        next_at + 32u64 + m1.trailing_zeros().to_u64()
+                    } else if rem == 64u64 {
+                        buf_end
+                    } else {
+                        std.bytes.find_byte(view, next_at + 64u64, buf_end, delim)
+                    }
+                }
+            } else {
+                key_find_sep(view, next_at, buf_end, delim)
+            }
+            if found < buf_end {
+                let nkey: u64 = rdx_bytes_in(view, next_at, found - next_at) ^ rev_mask
+                readers[slot].lo = next_at
+                readers[slot].hi = found
+                readers[slot].next = found + 1u64
+                RunHead { key: nkey, slot }
+            } else {
+                ext_advance_plain_slow(mut readers[slot], slot, delim, rev_mask, window, watch)?
+            }
+        } else {
+            ext_advance_plain_slow(mut readers[slot], slot, delim, rev_mask, window, watch)?
+        }
+        let rv: [RunReader] = readers.view_linear()
+        let t: u64 = (p + slot) >> 1u64
+        while t > 0u64 {
+            let opp: RunHead = losers[t]
+            if ext_plain_loses(cur, opp, rv, reverse) {
+                losers[t] = cur
+                cur = opp
+            }
+            t >>= 1u64
+        }
+        champ = cur
+    }
+    if out_pos > 0u64 {
+        io_sink_write_direct(mut sink, out_buf.view_range(0u64, out_pos))?
+    }
+}
+
+priv fn ext_read_window(opts: Options, k: u64) -> u64 {
+    if opts.buffer_size == 0 { return EXT_WINDOW_MERGE }
+    let size = opts.buffer_size / k / 2
+    if size < std.sys.READ_SPARE { std.sys.READ_SPARE } else { rdx_min(size, EXT_WINDOW_MERGE) }
+}
+
+/// Leaves are `k..2*k`; each internal node caches the winner of its
+/// children. Replaying only the winner's path needs one comparison per
+/// level and handles non-power-of-two batches without padding.
+priv fn ext_merge_paths(paths: [std.path.OsPath], opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+    let k = paths.len
+    if k == 0 { return }
+    let plan = rdx_primary(opts)
+    let delim = types_delim(opts)
+    let window = ext_read_window(opts, k)
+    let readers: Vec<RunReader> = Vec.with_capacity<RunReader>(k)
+    defer { ext_close_readers(move readers) }
+    if plan.plain && k >= 2u64 && k <= 64u64 {
+        let rev_mask: u64 = if opts.global.reverse { std.u64.MAX } else { 0u64 }
+        let dead: RunHead = ext_head_dead()
+        let heads: [RunHead; 64] = [dead; 64]
+        let seen_stdin: bool = false
+        for i in 0..k {
+            sig_check(watch)?
+            if paths[i].is_dash() {
+                if seen_stdin {
+                    readers.push_linear(RunReader { src: ExtIn.Stdin, bytes: std.bytes.Bytes.new(), eof: true })
+                    continue
+                }
+                seen_stdin = true
+            }
+            readers.push_linear(RunReader { src: ext_open_input(paths[i])?, bytes: std.bytes.Bytes.with_capacity(window) })
+            heads[i] = ext_advance_plain_slow(mut readers[i], i, delim, rev_mask, window, watch)?
+        }
+        ext_merge_plain_loop(mut readers, heads, k, opts, window, mut sink, watch)?
+        return
+    }
+    let tree = Vec.filled(2 * k, ext_head_dead())
+    let filter_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seen_stdin = false
+    for i in 0..k {
+        sig_check(watch)?
+        if paths[i].is_dash() {
+            if seen_stdin {
+                readers.push_linear(RunReader { src: ExtIn.Stdin, bytes: std.bytes.Bytes.new(), eof: true })
+                continue
+            }
+            seen_stdin = true
+        }
+        readers.push_linear(RunReader { src: ext_open_input(paths[i])?, bytes: std.bytes.Bytes.with_capacity(window) })
+        tree[k + i] = ext_advance(mut readers[i], i, delim, plan, window, watch, mut filter_buf)?
+    }
+    let parent = k
+    while parent > 1 {
+        parent -= 1
+        tree[parent] = ext_winner(tree[parent * 2], tree[parent * 2 + 1], readers.view_linear(), opts)
+    }
+    let prev = std.bytes.Bytes.new()
+    let last: Option<u64> = .None
+    let steps: u64 = 0
+    while tree[1].slot != EXT_DEAD {
+        if (steps & EXT_SIG_POLL_MASK) == 0 { sig_check(watch)? }
+        steps += 1
+        let head = tree[1]
+        let i = head.slot;
+        {
+            let r = readers[i]
+            let same = false
+            if opts.unique && last == .Some(head.key) {
+                same = cmp_slices_keys_only(prev.view_of(), ext_line(r), opts) is .Equal
+            }
+            if !same {
+                io_sink_write_line(mut sink, r.bytes.view_of(), r.lo, r.hi - r.lo, delim)?
+                if opts.unique {
+                    prev.clear()
+                    prev.push_bytes(ext_line(r))
+                    last = .Some(head.key)
+                }
+            }
+        }
+        let at = k + i
+        tree[at] = ext_advance(mut readers[i], i, delim, plan, window, watch, mut filter_buf)?
+        while at > 1 {
+            at /= 2
+            tree[at] = ext_winner(tree[at * 2], tree[at * 2 + 1], readers.view_linear(), opts)
+        }
+    }
+}
+
+/// Only successfully created files belong to this cleanup set.
+priv struct TempSet {
+    priv fallback: std.path.OsPath,
+    priv pid: i32,
+    priv nonce: u64,
+    priv names: Vec<std.path.OsPath>,
+    priv levels: Vec<u64>,
+    priv next_dir: u64 = 0,
+}
+
+priv fn ext_temp_set(opts: Options) -> TempSet needs { std.sys.Env, std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bsort")
+    let fallback: std.path.OsPath = if opts.temp_dirs.len() == 0 {
+        std.path.OsPath.from_str(std.sys.temp_dir())
+    } else {
+        std.path.OsPath.new()
+    }
+    TempSet { fallback, pid, nonce, names: [], levels: [] }
+}
+
+priv fn ext_remove_files(temps: TempSet) needs { std.sys.Fs } {
+    for name in temps.names {
+        let _ = try { std.sys.Fs.remove_os(name)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Use private, exclusive files for every run and for overlapping output.
+/// A second -T adds a directory to the round robin, as in GNU sort.
+@overflow(wrap)
+priv fn ext_temp(opts: Options, mut temps: TempSet) -> (std.path.OsPath, OutSink) needs { std.sys.Fs } fails { SortFault } {
+    let d = opts.temp_dirs.len()
+    let name: std.path.OsPath = if d == 0 {
+        std.os.temp_name_bytes_in(std.path.host_flavor(), temps.fallback.view_of(), b"bsort", temps.pid, temps.nonce)
+    } else {
+        std.os.temp_name_bytes_in(std.path.host_flavor(), opts.temp_dirs[temps.next_dir].view_of(), b"bsort", temps.pid, temps.nonce)
+    }
+    temps.nonce += 1
+    if d > 0 { temps.next_dir = (temps.next_dir + 1) % d }
+    let out = io_sink_temp(name)?
+    temps.names.push(name.clone())
+    (name, out)
+}
+
+/// Active `work_cap` passed to `rdx_sort` for skip-count gating. Before host memory has been
+/// probed, cap at `EXT_PAR_SPILL_MIN` so unprobed inputs above `EXT_PAR_SPILL_MIN / 33` use exact
+/// pre-counting instead of assuming the 512 MiB default ceiling.
+@inline
+priv fn ext_sort_work_cap(limits: RunLimits, probed: bool) -> u64 {
+    if probed { limits.work } else { rdx_min(limits.work, EXT_PAR_SPILL_MIN) }
+}
+
+priv fn ext_emit_chunk(data: [u8], opts: Options, workers: u64, work_cap: u64, mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    if data.len > EXT_MAX_CHUNK {
+        // Only a single giant record may exceed the byte window. It is
+        // already terminated and sorted. Never narrow its length to u32.
+        io_sink_write(mut sink, data)?
+        return
+    }
+    let run = rdx_sort(data, opts, workers, work_cap)
+    eng_emit_sorted(data, run, opts, mut sink)?
+}
+
+priv fn ext_write_run(data: [u8], opts: Options, workers: u64, work_cap: u64, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    sig_check(watch)?
+    let (_, out) = ext_temp(opts, mut temps)?
+    {
+        errdefer io_sink_close_quiet(move out)
+        ext_emit_chunk(data, opts, workers, work_cap, mut out)?
+    }
+    io_sink_finish(move out)?
+    sig_check(watch)?
+    ext_compact(opts, mut temps, watch)?
+}
+
+/// Keep only a bounded tail of paths for very long streams. Once the
+/// ordinary queue is full, carry adjacent equal-height groups like digits
+/// in base `batch`. A run is copied at most once per level and cannot
+/// overtake an older run with the same key.
+priv fn ext_compact(opts: Options, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+    let batch = opts.batch_size
+    let height: u64 = 0
+    temps.levels.push(height)
+    if temps.names.len() < 256 { return }
+    while temps.names.len() >= batch {
+        let n = temps.names.len()
+        let start = n - batch
+        for i in start..n {
+            if temps.levels[i] != height { return }
+        }
+        sig_check(watch)?
+        let (path, out) = ext_temp(opts, mut temps)?
+        {
+            errdefer io_sink_close_quiet(move out)
+            ext_merge_paths(temps.names.view_of()[start..n], opts, mut out, watch)?
+        }
+        io_sink_finish(move out)?
+        for i in start..n {
+            try {
+                std.sys.Fs.remove_os(temps.names[i])?
+            } catch {
+                std.sys.IoError { kind, path } => fail SortFault.Io { msg: "bsort: cannot remove: $path: $kind" },
+            }
+        }
+        temps.names.truncate(start)
+        temps.names.push(path)
+        temps.levels.truncate(start)
+        height += 1
+        temps.levels.push(height)
+    }
+}
+
+/// Reduce only enough inputs to fit the final batch. With 17 runs and a
+/// fan-in of 16, merge the first two once, not all 17 twice. All batches
+/// consume contiguous inputs, preserving original order across equal keys.
+/// Only the prefix `owned` contains our own temporaries; `-m` files never do.
+priv fn ext_merge_queue(move queue: Vec<std.path.OsPath>, opts: Options, mut temps: TempSet, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+    let batch = opts.batch_size
+    let list = move queue
+    let owned: u64 = if opts.merge { 0 } else { list.len() }
+    while list.len() > batch {
+        let total = list.len()
+        let next: Vec<std.path.OsPath> = Vec.with_capacity<std.path.OsPath>(total)
+        let prev_owned = owned
+        owned = 0
+        {
+            let paths = list.view_of()
+            let at: u64 = 0
+            while at + 1 < total && next.len() + total - at > batch {
+                sig_check(watch)?
+                let need = next.len() + total - at - batch
+                let take = rdx_min(total - at, rdx_min(batch, need + 1))
+                let (path, out) = ext_temp(opts, mut temps)?
+                {
+                    errdefer io_sink_close_quiet(move out)
+                    ext_merge_paths(paths[at..at + take], opts, mut out, watch)?
+                }
+                io_sink_finish(move out)?
+                next.push(path)
+                owned += 1
+                for i in at..at + take {
+                    if i < prev_owned {
+                        let _ = try { std.sys.Fs.remove_os(paths[i])?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+                at += take
+            }
+            while at < total {
+                if at < prev_owned { owned += 1 }
+                next.push(paths[at].clone())
+                at += 1
+            }
+        }
+        list = move next
+    }
+    sig_check(watch)?
+    ext_merge_paths(list.view_of(), opts, mut sink, watch)?
+}
+
+priv fn ext_merge_files(opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+    let temps = ext_temp_set(opts)
+    defer { ext_remove_files(temps) }
+    let queue: Vec<std.path.OsPath> = if opts.files.len() == 0 { [std.path.OsPath.from_str("-")] } else { opts.files.clone() }
+    ext_merge_queue(move queue, opts, mut temps, mut sink, watch)?
+}
+
+/// Small spills below 8 MiB do not amortize pool dispatch or worker-local caches.
+priv const EXT_PAR_SPILL_MIN: u64 = 8_388_608
+
+/// `work` accounts for both source bytes and the two compact `LineRec` planes (32 B/line;
+/// `rdx_transpose_balance` drops the source stripe before re-transposing so peak index storage
+/// stays within two planes at every worker count). This also determines when `-T` is needed.
+/// `ext_limits` always maintains `per_line + 1 <= work <= EXT_MAX_CHUNK < std.u32.MAX`.
+@derive(Copy)
+priv struct RunLimits {
+    priv work: u64,
+    priv per_line: u64,
+    priv delim: u8,
+}
+
+/// Computes the run byte budget and per-line charge capped by `min(max_chunk, EXT_MAX_CHUNK)`.
+/// Independent of worker count, so small inputs with explicit `-S` also defer `Tasks.width()`.
+priv fn ext_limits(opts: Options, max_chunk: u64) -> RunLimits {
+    let per_line = 2 * std.mem.size_of<LineRec>()
+    let cap = std.num.max(per_line + 1, rdx_min(max_chunk, EXT_MAX_CHUNK))
+    let work = cap
+    if opts.buffer_size != 0 {
+        // Round to the next 32-byte boundary and reserve room to discover EOF.
+        // A too-small buffer must still hold at least one record.
+        let request = rdx_min(opts.buffer_size, cap)
+        let floor_cap = cap + per_line + 2
+        let floor = if opts.batch_size > floor_cap / 34 { floor_cap } else { 34 * opts.batch_size }
+        let bytes = if request < floor { floor } else { request }
+        let aligned = bytes + 32 - bytes % 32
+        if aligned <= 2 * per_line + 2 { work = per_line + 1 }
+        else { work = rdx_min(aligned - per_line - 2, cap) }
+    }
+    RunLimits { work, per_line, delim: types_delim(opts) }
+}
+
+/// Resolves the worker count for a `data_len`-byte run or mapped scan under `limits`.
+priv fn ext_run_workers(
+    opts: Options,
+    limits: RunLimits,
+    data_len: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if limits.work < EXT_PAR_SPILL_MIN { return 1 }
+    eng_sort_workers(opts, data_len)
+}
+
+priv struct RunWindow {
+    priv buf: std.bytes.Bytes,
+    priv used: u64 = 0,
+}
+
+/// Fit as many bytes of src as possible into `left`. A whole SIMD
+/// block usually fits; only the block at a run boundary needs a walk.
+@overflow(wrap)
+priv fn ext_fit(src: [u8], left: u64, limits: RunLimits) -> (u64, u64) {
+    let at: u64 = 0
+    let cost: u64 = 0
+    while src.len - at >= 64 {
+        let lines = std.bytes.mask64(src, at, limits.delim).popcount()
+        let next = cost + 64 + lines * limits.per_line
+        if next > left { break }
+        cost = next
+        at += 64
+    }
+    while at < src.len {
+        let next = cost + 1 + (if src[at] == limits.delim { limits.per_line } else { 0 })
+        if next > left { break }
+        cost = next
+        at += 1
+    }
+    (at, cost)
+}
+
+/// Only complete records are eligible to spill. If the entire window
+/// holds one unfinished record, scan only new bytes until its terminator;
+/// never repeatedly rescan a long line, and release its excess capacity.
+priv fn ext_feed(src: [u8], opts: Options, limits: RunLimits, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let at: u64 = 0
+    while at < src.len {
+        if chunk.used < limits.work {
+            let (take, cost) = ext_fit(src[at..src.len], limits.work - chunk.used, limits)
+            chunk.buf.push_bytes(src[at..at + take])
+            chunk.used += cost
+            at += take
+            if at == src.len { return }
+        }
+        if chunk.used > chunk.buf.len() {
+            // A nonzero line charge proves at least one delimiter exists.
+            let cut = chunk.buf.len()
+            while chunk.buf.byte(cut - 1) != limits.delim { cut -= 1 }
+            let workers = ext_run_workers(opts, limits, cut)
+            ext_write_run(chunk.buf.view_range(0, cut), opts, workers, limits.work, mut temps, watch)?
+            chunk.buf.consume(cut)
+            if chunk.buf.len() == 0 && chunk.buf.cap() > limits.work * 2 {
+                chunk.buf = std.bytes.Bytes.with_capacity(rdx_min(limits.work, EXT_WINDOW))
+            }
+            chunk.used = chunk.buf.len()
+        } else {
+            let hit = std.bytes.find_byte(src, at, src.len, limits.delim)
+            if hit == src.len {
+                chunk.buf.push_bytes(src[at..hit])
+                chunk.used = chunk.buf.len()
+                return
+            }
+            chunk.buf.push_bytes(src[at..hit + 1])
+            chunk.used = chunk.buf.len() + limits.per_line
+            at = hit + 1
+        }
+    }
+}
+
+/// File boundaries terminate a pending record independently of the next
+/// input. Read into a separate fixed-size buffer: `Fs.read_some` can fill
+/// *all* spare capacity, even in a buffer grown for a previous long line.
+/// The buffer is owned by the caller so every input file reuses one allocation.
+priv fn ext_stream_file(move src: ExtIn, opts: Options, mut limits: RunLimits, mut probed: bool, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>, mut read_buf: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+    defer ext_close_input(move src)
+    let terminated = true
+    loop {
+        sig_check(watch)?
+        read_buf.clear()
+        let got = ext_read_input(src, mut read_buf)?
+        if got == 0 { break }
+        terminated = read_buf.byte(got - 1) == limits.delim
+        let worst_add = got.saturating_add(1).saturating_mul(limits.per_line + 1)
+        if !probed && chunk.used.saturating_add(worst_add) > EXT_PAR_SPILL_MIN {
+            limits = ext_limits(opts, ext_buf_chunk_cap(main_probe_chunk_cap(opts)))
+            probed = true
+        }
+        ext_feed(read_buf.view_of(), opts, limits, mut chunk, mut temps, watch)?
+    }
+    if !terminated {
+        let tail: [u8; 1] = [limits.delim]
+        ext_feed(tail, opts, limits, mut chunk, mut temps, watch)?
+    }
+}
+
+/// Finish a single run directly. Otherwise release the byte window before
+/// opening the tournament's input readers. When `cap_hint` is `.None`, host
+/// memory is probed lazily before a run's worst-case charged work exceeds
+/// `EXT_PAR_SPILL_MIN` so short streams skip `/proc/meminfo` and `sysctl`.
+priv fn ext_sort_external(opts: Options, cap_hint: Option<u64>, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+    sig_check(watch)?
+    let limits = ext_limits(opts, ext_buf_chunk_cap(cap_hint ?? EXT_BASE_CHUNK))
+    let probed = cap_hint is .Some(_) || limits.work <= EXT_PAR_SPILL_MIN
+    let temps = ext_temp_set(opts)
+    defer { ext_remove_files(temps) }
+    {
+        let initial = if limits.work <= EXT_PAR_SPILL_MIN { limits.work } else { EXT_WINDOW }
+        let chunk = RunWindow { buf: std.bytes.Bytes.with_capacity(initial) }
+        let count: u64 = if opts.files.len() == 0 { 1 } else { opts.files.len() }
+        let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EXT_WINDOW)
+        for i in 0..count {
+            let src: ExtIn = if opts.files.len() == 0 {
+                ext_open_input(std.path.OsPath.from_str("-"))?
+            } else {
+                ext_open_input(opts.files[i])?
+            }
+            ext_stream_file(move src, opts, mut limits, mut probed, mut chunk, mut temps, watch, mut read_buf)?
+        }
+        sig_check(watch)?
+        if chunk.buf.len() != 0 {
+            let data = chunk.buf.view_of()
+            let workers = ext_run_workers(opts, limits, data.len())
+            let work_cap = ext_sort_work_cap(limits, probed)
+            if temps.names.len() == 0 {
+                ext_emit_chunk(data, opts, workers, work_cap, mut sink)?
+                return
+            }
+            ext_write_run(data, opts, workers, work_cap, mut temps, watch)?
+        }
+    }
+    let queue = temps.names.clone()
+    ext_merge_queue(move queue, opts, mut temps, mut sink, watch)?
+}

@@ -1,0 +1,284 @@
+namespace bbat
+
+/// Which keyword table the shared JS core uses: `Ts` adds the TypeScript-only declarations,
+/// modifiers and primitive type names on top of the JavaScript set.
+@derive(Copy)
+pub enum JsDialect { Ts, Js }
+
+/// HTML and XML differ in only a few places here (CDATA is a bogus comment in HTML).
+@derive(Copy)
+pub enum MarkupDialect { Html, Xml }
+
+/// The template-literal delimiter.
+pub const WEB_TICK: u8 = '`'
+/// The escape lead byte inside JS/TS strings and template literals.
+pub const WEB_BSLASH: u8 = '\\'
+/// The interpolation lead byte inside template literals.
+pub const WEB_DOLLAR: u8 = '$'
+/// Deepest template interpolation whose brace depth is saved across a line boundary.
+pub const WEB_NEST_MAX: u64 = 4
+/// Maximum failed regex-probe lookahead bytes shared across a JS/TS line.
+priv const WEB_REGEX_PROBE_CAP: u64 = 1024
+/// Sticky overflow sentinel for active template interpolation brace depth (`std.u16.MAX`).
+/// Once saturated, closing braces do not decrement the counter so an interpolation cannot
+/// unwind early.
+priv const WEB_BRACE_OVERFLOW: u16 = 0xFFFF
+/// Sticky byte marker in `LexState.extra` for packed brace depths `>= 255`; unpacking it
+/// restores `WEB_BRACE_OVERFLOW`.
+priv const WEB_NEST_OVERFLOW: u32 = 255
+
+/// End of the run of horizontal whitespace and carriage returns starting at `at`.
+@inline
+priv fn web_space_end(line: [u8], at: u64) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+/// Scan the tail of a comment that ends at the two-byte close sequence led by an asterisk
+/// (JS, TS and CSS block comments). Resume the enclosing interpolation or declaration block.
+priv fn web_comment_star(line: [u8], at: u64, mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n {
+        let hit: u64 = std.bytes.find_byte(line, i, n, '*')
+        if hit >= n {
+            emit_span(mut spans, n, .Comment, emit)
+            return n
+        }
+        if hit + 1 < n && line[hit + 1] == '/' {
+            emit_span(mut spans, hit + 2, .Comment, emit)
+            state.mode = state.resume
+            state.resume = .Normal
+            return hit + 2
+        }
+        i = hit + 1
+    }
+    emit_span(mut spans, n, .Comment, emit)
+    n
+}
+
+/// Save `depth` in the four-slot byte stack carried by `extra` (one byte per template level).
+/// Depths of `WEB_NEST_OVERFLOW` (255) or more pack as `WEB_NEST_OVERFLOW` so unpacking restores
+/// the sticky `WEB_BRACE_OVERFLOW` sentinel instead of clamping to 255.
+@inline
+priv fn web_nest_pack(extra: u32, slot: u64, depth: u16) -> u32 {
+    let sh: u32 = slot.to_u32() * 8
+    let d32: u32 = depth.to_u32()
+    let d: u32 = if d32 >= WEB_NEST_OVERFLOW { WEB_NEST_OVERFLOW } else { d32 }
+    (extra & ~(255u32 << sh)) | (d << sh)
+}
+
+/// Read back the brace depth saved for template level `slot`, restoring `WEB_BRACE_OVERFLOW`
+/// when that slot saturated.
+@inline
+priv fn web_nest_unpack(extra: u32, slot: u64) -> u16 {
+    let sh: u32 = slot.to_u32() * 8
+    let raw: u32 = (extra >> sh) & 255u32
+    if raw == WEB_NEST_OVERFLOW { WEB_BRACE_OVERFLOW } else { raw.to_u16() }
+}
+
+/// End of a CSS identifier: identifier bytes plus the hyphen of vendor prefixes and custom properties.
+@inline(always)
+@overflow(wrap)
+priv fn webcss_ident_end(line: [u8], at: u64) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at
+    while i < n && (is_ident_cont(line[i]) || line[i] == '-') {
+        i += 1
+    }
+    i
+}
+
+/// Whether a hex run of this length spells a CSS color (3, 4, 6 or 8 digits).
+@inline
+priv fn webcss_color_len(d: u64) -> bool {
+    d == 3 || d == 4 || d == 6 || d == 8
+}
+
+/// End of a CSS number: the shared numeric scan plus a trailing percent sign. Units are already
+/// swallowed by the identifier-continuation tail of `scan_number`.
+@inline
+priv fn webcss_number_end(line: [u8], at: u64) -> u64 {
+    let end: u64 = scan_number(line, at)
+    if end < line.len() && line[end] == '%' { end + 1 } else { end }
+}
+
+/// Lex a hash run: a color constant inside a declaration block, otherwise an id selector.
+priv fn webcss_hash(line: [u8], at: u64, mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at + 1
+    while i < n && is_hex(line[i]) {
+        i += 1
+    }
+    let bounded: bool = i >= n || (!is_ident_cont(line[i]) && line[i] != '-')
+    if state.mode == LexMode.CssBlock && bounded && webcss_color_len(i - at - 1) {
+        emit_span(mut spans, i, .Constant, emit)
+        return i
+    }
+    let end: u64 = webcss_ident_end(line, at + 1)
+    emit_span(mut spans, end, .Tag, emit)
+    end
+}
+
+/// Lex one line of a CSS rule outside a comment. Normal is selector context, CssBlock a declaration
+/// block (brace depth in `depth`, value context in `css_value`).
+@overflow(wrap)
+priv fn webcss_line(line: [u8], at: u64, mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at
+    let paren: u32 = 0
+    while i < n {
+        let c: u8 = line[i]
+        if c == '/' && i + 1 < n && line[i + 1] == '*' {
+            emit_span(mut spans, i, .Plain, emit)
+            state.resume = state.mode
+            state.mode = LexMode.BlockComment
+            return web_comment_star(line, i + 2, mut state, mut spans, emit)
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            let ws: u64 = web_space_end(line, i)
+            emit_span(mut spans, ws, .Plain, emit)
+            i = ws
+            continue
+        }
+        if c == '{' {
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            if state.depth < std.u16.MAX { state.depth = state.depth + 1 }
+            state.mode = LexMode.CssBlock
+            state.css_value = false
+            i += 1
+            continue
+        }
+        if c == '}' {
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            if state.depth > 0 { state.depth = state.depth - 1 }
+            if state.depth == 0 { state.mode = LexMode.Normal }
+            state.css_value = false
+            i += 1
+            continue
+        }
+        if c == ';' {
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            state.css_value = false
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            emit_span(mut spans, i + 1, .StringLit, emit)
+            i = lex_quoted_string(line, i, c, mut spans, emit)
+            continue
+        }
+        if c == '!' {
+            if slice_starts_b(line, i, b"!important") {
+                emit_span(mut spans, i + 10, .Keyword, emit)
+                i += 10
+            } else {
+                emit_span(mut spans, i + 1, .Operator, emit)
+                i += 1
+            }
+            continue
+        }
+        if c == '@' && i + 1 < n && is_ident_start(line[i + 1]) {
+            let end: u64 = webcss_ident_end(line, i + 1)
+            emit_span(mut spans, end, .Attribute, emit)
+            i = end
+            continue
+        }
+        if c == '-' && i + 1 < n && line[i + 1] == '-' {
+            let end: u64 = webcss_ident_end(line, i)
+            emit_span(mut spans, end, .Variable, emit)
+            i = end
+            continue
+        }
+        if c == '#' {
+            i = webcss_hash(line, i, mut state, mut spans, emit)
+            continue
+        }
+        if c == '.' && i + 1 < n && is_digit(line[i + 1]) {
+            let end: u64 = webcss_number_end(line, i)
+            emit_span(mut spans, end, .Number, emit)
+            i = end
+            continue
+        }
+        if c == '.' && i + 1 < n && is_ident_start(line[i + 1]) && paren == 0 {
+            let end: u64 = webcss_ident_end(line, i + 1)
+            emit_span(mut spans, end, .Function, emit)
+            i = end
+            continue
+        }
+        if c == ':' {
+            if state.mode == LexMode.Normal {
+                let colon_end: u64 = i + 1
+                if colon_end < n && line[colon_end] == ':' { colon_end += 1 }
+                let name_end: u64 = if colon_end < n && is_ident_start(line[colon_end]) { webcss_ident_end(line, colon_end) } else { colon_end }
+                let kind: TokenKind = if slice_eq_b(line, colon_end, name_end, b"root") { .Variable } else { .Attribute }
+                emit_span(mut spans, name_end, kind, emit)
+                i = name_end
+            } else {
+                emit_span(mut spans, i + 1, .Punctuation, emit)
+                state.css_value = true
+                i += 1
+            }
+            continue
+        }
+        if is_digit(c) {
+            let end: u64 = webcss_number_end(line, i)
+            emit_span(mut spans, end, .Number, emit)
+            i = end
+            continue
+        }
+        if is_ident_start(c) {
+            let end: u64 = webcss_ident_end(line, i)
+            let after: u64 = scan_hspace(line, end)
+            let kind: TokenKind = if after < n && line[after] == '(' {
+                .Function
+            } else if paren > 0 || state.mode == LexMode.CssBlock {
+                if after < n && line[after] == ':' {
+                    .Property
+                } else if state.css_value {
+                    .Constant
+                } else {
+                    .Tag
+                }
+            } else {
+                .Tag
+            }
+            emit_span(mut spans, end, kind, emit)
+            i = end
+            continue
+        }
+        if c == '(' {
+            paren += 1
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if paren > 0 { paren -= 1 }
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            i += 1
+            continue
+        }
+        emit_span(mut spans, i + 1, .Punctuation, emit)
+        i += 1
+    }
+    n
+}
+
+/// Driver for CSS lines.
+pub fn webcss_core(line: [u8], mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    while i < n {
+        if state.mode == LexMode.BlockComment {
+            i = web_comment_star(line, i, mut state, mut spans, emit)
+        } else {
+            i = webcss_line(line, i, mut state, mut spans, emit)
+        }
+    }
+    emit_span(mut spans, n, .Plain, emit)
+}

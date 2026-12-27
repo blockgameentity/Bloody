@@ -1,0 +1,299 @@
+/// Kernel-backed POSIX child-exit waiter for budgeted reaps and `IoChild.wait_within`.
+///
+/// Uses Darwin `kqueue` (`EVFILT_PROC` + `NOTE_EXIT` with `EV_ONESHOT`) and Linux
+/// `pidfd_open(2)` + `poll(2)` so waiting for a child with a timeout wakes as soon as the child
+/// exits instead of sleeping fixed `10 ms` poll intervals. On Android Bionic, raw `syscall(434)`
+/// is gated behind `libc.so`'s own `pidfd_open` export so releases whose app seccomp filter omits
+/// it (Android 9-10, API 28-29) do not trap with `SIGSYS`. `ENOSYS` and `EPERM` are latched in
+/// the same process-wide state. Falls back to bounded exponential backoff
+/// (`IO_EXIT_POLL_INIT_NS` .. `RUN_EXIT_POLL_NS`) when unavailable or if a notification arrives
+/// slightly before `waitpid(WNOHANG)` sees the zombie.
+namespace std
+
+/// Darwin `<sys/event.h>` process filter (`EVFILT_PROC = -5`) and exit event (`NOTE_EXIT`).
+priv const DARWIN_EVFILT_PROC: i16 = -5
+priv const DARWIN_NOTE_EXIT: u32 = 2147483648
+
+/// Linux `SYS_pidfd_open` syscall number (`434` on both `x86_64` and `aarch64`, Linux >= 5.3).
+/// Invoked through `syscall(2)` so Darwin `-O0` links carry no undefined `_pidfd_open` symbol,
+/// glibc 2.28/2.34 binaries need no `pidfd_open@GLIBC_2.36` import, and musl (which omits the
+/// wrapper) stays supported.
+priv const LINUX_SYS_PIDFD_OPEN: i64 = 434
+
+/// Private libc seam for Linux `pidfd_open(2)` via `syscall(2)` (MT-Safe kernel descriptor op).
+@target(os: "linux")
+priv shareable extern service PidfdSys {
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+/// Active state of a per-wait POSIX child-exit watcher.
+@derive(Copy)
+priv enum ProcExitWaitState {
+    Unopened,
+    Kqueue(i32),
+    Pidfd(i32),
+    Fallback(u64),
+}
+
+/// Outcome of opening a [[ProcExitWaitState]] for a child pid.
+@derive(Copy)
+priv enum ProcExitOpen {
+    /// Kernel watch registered (or `ESRCH` reported the child already exited); caller must
+    /// re-probe `waitpid(WNOHANG)` once before blocking.
+    ProbeFirst(ProcExitWaitState),
+    /// Kernel watch unavailable; caller can proceed directly to the fallback sleep step.
+    Ready(ProcExitWaitState),
+}
+
+/// Outcome of one blocking wait step on a kernel child-exit descriptor.
+@derive(Copy)
+priv enum ProcExitStep {
+    Ready,
+    Timeout,
+    Interrupted,
+    Failed,
+}
+
+priv fn proc_exit_fallback_state() -> ProcExitWaitState {
+    .Fallback(IO_EXIT_POLL_INIT_NS)
+}
+
+priv fn proc_exit_fallback_open() -> ProcExitOpen {
+    .Ready(proc_exit_fallback_state())
+}
+
+/// Whether raw `SYS_pidfd_open` may be probed given global and `libc.so` symbol lookups.
+priv fn linux_pidfd_probeable(
+    global_lookup: str -> u64,
+    libc_lookup: str -> Option<u64>,
+) -> bool {
+    linux_syscall_probeable("pidfd_open", global_lookup, libc_lookup)
+}
+
+/// Whether this process may invoke raw `SYS_pidfd_open`, cached once in `RtRoot` and latched off
+/// after `ENOSYS` or `EPERM` (always `false` off Linux).
+priv fn linux_pidfd_allowed() -> bool {
+    if !std.os.linux() {
+        return false
+    }
+    let tag = linux_pidfd_cached({ =>
+        if linux_syscall_probeable_live("pidfd_open") {
+            LINUX_PIDFD_ALLOWED
+        } else {
+            LINUX_PIDFD_UNAVAILABLE
+        }
+    })
+    tag == LINUX_PIDFD_ALLOWED
+}
+
+/// Opens a close-on-exec Darwin `kqueue` watching `pid` for `EVFILT_PROC` / `NOTE_EXIT`.
+priv fn proc_exit_open_darwin(pid: i32) -> ProcExitOpen needs { std.os.KqueueSys, std.os.Libc } {
+    if !(std.os.target() is .MacOs) {
+        return proc_exit_fallback_open()
+    }
+    let raw_kq: i32 = loop {
+        let got: Option<i32> = try {
+            .Some(std.os.KqueueSys.kqueue()?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { .None } else { .Some(-1) },
+        }
+        if got is .Some(raw) {
+            break raw
+        }
+    }
+    if raw_kq < 0 {
+        return proc_exit_fallback_open()
+    }
+    let kq: i32 = try {
+        keep_out_of_child(raw_kq)?
+    } catch {
+        std.os.Errno { .. } => return proc_exit_fallback_open(),
+    }
+    let change = std.os.Kevent64 {
+        ident: pid.to_u64(),
+        filter: DARWIN_EVFILT_PROC,
+        flags: std.os.EV_ADD | std.os.EV_ONESHOT,
+        fflags: DARWIN_NOTE_EXIT,
+        udata: 0,
+    }
+    loop {
+        let err = darwin_kevent_one(kq, change)
+        if err == 0 {
+            break .ProbeFirst(.Kqueue(kq))
+        } else if err == std.os.EINTR {
+            continue
+        }
+        std.sys.close_raw(kq)
+        if err == std.os.ESRCH {
+            break .ProbeFirst(proc_exit_fallback_state())
+        }
+        break proc_exit_fallback_open()
+    }
+}
+
+/// Opens a Linux `pidfd` using injected gate, syscall, and unsupported-latch callbacks.
+priv fn proc_exit_open_linux_with(
+    pid: i32,
+    allowed: bool,
+    open_raw: i32 -> Result<i64, i32>,
+    disable: () -> (),
+) -> ProcExitOpen {
+    if !allowed {
+        return proc_exit_fallback_open()
+    }
+    loop {
+        match open_raw(pid) {
+            .Ok(raw) => if raw >= 0 {
+                break .ProbeFirst(.Pidfd(raw.to_i32()))
+            } else {
+                break proc_exit_fallback_open()
+            },
+            .Err(code) => if code == std.os.EINTR {
+                continue
+            } else if code == std.os.ESRCH {
+                break .ProbeFirst(proc_exit_fallback_state())
+            } else {
+                if is_linux_syscall_unsupported(code) {
+                    disable()
+                }
+                break proc_exit_fallback_open()
+            },
+        }
+    }
+}
+
+/// Invokes raw `SYS_pidfd_open` directly under a Linux target guard so non-Linux codegen drops
+/// the `syscall` symbol even when referenced from a lifted closure.
+priv fn proc_exit_pidfd_open_raw(pid: i32) -> Result<i64, i32> needs { PidfdSys } {
+    if !(std.os.target() is .Linux) {
+        return .Err(std.os.ENOSYS)
+    }
+    try {
+        .Ok(PidfdSys.pidfd_open(LINUX_SYS_PIDFD_OPEN, pid.to_i64(), 0)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+}
+
+/// Opens a Linux `pidfd` for `pid` via `pidfd_open(2)` (close-on-exec by kernel contract).
+priv fn proc_exit_open_linux(pid: i32) -> ProcExitOpen needs { PidfdSys } {
+    if !(std.os.target() is .Linux) {
+        return proc_exit_fallback_open()
+    }
+    proc_exit_open_linux_with(
+        pid,
+        linux_pidfd_allowed(),
+        { target => proc_exit_pidfd_open_raw(target) },
+        { => linux_pidfd_disable() },
+    )
+}
+
+/// Opens the best available exit waiter for unreaped child `pid`.
+priv fn proc_exit_waiter_open(pid: i32) -> ProcExitOpen needs { std.os.Libc } {
+    if pid <= 0 {
+        return proc_exit_fallback_open()
+    }
+    if std.os.target() is .MacOs {
+        return provide { std.os.KqueueSys } { proc_exit_open_darwin(pid) }
+    }
+    if std.os.target() is .Linux {
+        return provide { PidfdSys } { proc_exit_open_linux(pid) }
+    }
+    proc_exit_fallback_open()
+}
+
+/// Waits up to `wait_ns` on Darwin `kqueue` `kq`, slicing by `pool_host_wait_slice_ns`.
+priv fn proc_exit_wait_darwin(kq: i32, wait_ns: u64) -> ProcExitStep needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) {
+        return .Failed
+    }
+    let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
+    let sliced: bool = pool_slice != 0 && pool_slice < wait_ns
+    let step_ns: u64 = if sliced { pool_slice } else { wait_ns }
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let ev = std.os.Kevent64.zero()
+    let step: ProcExitStep = try {
+        let rc: i32 = std.os.KqueueSys.kevent64_one(
+            kq,
+            std.os.Kevent64.zero(),
+            0,
+            mut ev,
+            1,
+            0,
+            std.sys.poll_timespec(.Some(step_ns)),
+        )?
+        if rc > 0 { .Ready } else { .Timeout }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { .Interrupted } else { .Failed },
+    }
+    if sliced && (step is .Timeout) {
+        std.rt.pool_block_hint()
+    }
+    step
+}
+
+/// Waits up to `wait_ns` on Linux `pidfd` `fd`, slicing by `pool_host_wait_slice_ns`.
+priv fn proc_exit_wait_linux(fd: i32, wait_ns: u64) -> ProcExitStep needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) {
+        return .Failed
+    }
+    let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
+    let sliced: bool = pool_slice != 0 && pool_slice < wait_ns
+    let step_ns: u64 = if sliced { pool_slice } else { wait_ns }
+    let ms: i32 = std.sys.poll_timeout_ms(.Some(step_ns))
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    let step: ProcExitStep = try {
+        let rc: i32 = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms)?
+        if rc > 0 { .Ready } else { .Timeout }
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { .Interrupted } else { .Failed },
+    }
+    if sliced && (step is .Timeout) {
+        std.rt.pool_block_hint()
+    }
+    step
+}
+
+/// Waits at most `wait_ns` for the watched child to exit. Once a kernel wait reports readiness
+/// (consuming Darwin's `EV_ONESHOT` knote or signalling a level-triggered Linux `pidfd`) or fails,
+/// closes the descriptor and transitions to `Fallback` so a subsequent `waitpid` miss never hangs
+/// on an empty `kqueue` or busy-spins on a ready `pidfd`.
+priv fn proc_exit_waiter_step(mut state: ProcExitWaitState, wait_ns: u64) needs { std.os.Libc } {
+    if wait_ns == 0 {
+        return
+    }
+    match state {
+        .Kqueue(fd) => {
+            let step = provide { std.os.KqueueSys } { proc_exit_wait_darwin(fd, wait_ns) }
+            if step is .Ready | .Failed {
+                std.sys.close_raw(fd)
+                state = proc_exit_fallback_state()
+            }
+        },
+        .Pidfd(fd) => {
+            let step = proc_exit_wait_linux(fd, wait_ns)
+            if step is .Ready | .Failed {
+                std.sys.close_raw(fd)
+                state = proc_exit_fallback_state()
+            }
+        },
+        .Fallback(nap_ns) => {
+            let (sleep_ns, next_nap) = io_exit_poll_step(wait_ns, nap_ns)
+            state = .Fallback(next_nap)
+            io_sleep_step(sleep_ns)
+        },
+        .Unopened => (),
+    }
+}
+
+/// Closes any open kernel descriptor held by `state` and resets it to `Unopened`.
+priv fn proc_exit_waiter_close(mut state: ProcExitWaitState) needs { std.os.Libc } {
+    match state {
+        .Kqueue(fd) | .Pidfd(fd) => std.sys.close_raw(fd),
+        .Unopened | .Fallback(_) => (),
+    }
+    state = .Unopened
+}

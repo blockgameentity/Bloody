@@ -1,0 +1,715 @@
+/// `bdev bench-run --compare`: the `compare.jq` program of `bench/run` in Blood. It pairs the
+/// baseline and candidate suites by id and compares cli-suite workloads (blood `median_ms`),
+/// `compress` TSV rows (`crc32`, `coded`, `retired_insns` or `ns`), bsqlite families and digests,
+/// `blood-test` rows, and `ui` layout pins, digests, sinks and timings against the manifest's gates,
+/// then prints the fixed-width table and summary.
+namespace bdev;
+
+/// The printed comparison and whether `--fail-on-regression` makes it fail.
+pub struct BrCompare {
+    text: str,
+    failed: bool,
+}
+
+/// One comparison row: `base`, `cand` and `limit` already in `tostring` form.
+pub struct BrRow {
+    suite: str,
+    item: str,
+    metric: str,
+    base: str,
+    cand: str,
+    delta: Option<f64>,
+    limit: Option<str>,
+    verdict: str,
+}
+
+/// The `compare failed` stop jq's runtime errors become.
+priv fn br_cmp_failed() -> BrDie {
+    br_die("compare failed")
+}
+
+/// A row without a delta or limit.
+priv fn br_flag_row(suite: str, item: str, metric: str, base: std.json.Value, cand: std.json.Value, verdict: str) -> BrRow {
+    BrRow { suite: suite.clone(), item: item.clone(), metric: metric.clone(), base: br_tostring(base), cand: br_tostring(cand), delta: .None, limit: .None, verdict: verdict.clone() }
+}
+
+/// The `{suite, item, metric: "presence", ..., verdict: "MISSING"}` row.
+priv fn br_missing_row(suite: str, item: str) -> BrRow {
+    BrRow { suite: suite.clone(), item: item.clone(), metric: "presence", base: "present", cand: "missing", delta: .None, limit: .None, verdict: "MISSING" }
+}
+
+/// A gated metric the candidate lacks: `cand: "missing"` with the gate as its limit.
+priv fn br_absent_row(suite: str, item: str, metric: str, base: std.json.Value, limit: std.json.Value) -> BrRow {
+    BrRow { suite: suite.clone(), item: item.clone(), metric: metric.clone(), base: br_tostring(base), cand: "missing", delta: .None, limit: .Some(br_tostring(limit)), verdict: "MISSING" }
+}
+
+/// `((cand - base) / base) * 100` for numbers, or the jq error stop.
+priv fn br_pct(base: std.json.Value, cand: std.json.Value) -> f64 fails { BrDie } {
+    let Some(b) = jnum(base) else { fail br_cmp_failed() }
+    let Some(c) = jnum(cand) else { fail br_cmp_failed() }
+    ((c - b) / b) * 100.0
+}
+
+/// A gated delta row: `REGRESSION` above `limit`, `FASTER` below `-limit` when `faster`, else `OK`.
+priv fn br_delta_row(suite: str, item: str, metric: str, base: std.json.Value, cand: std.json.Value, limit: std.json.Value, faster: bool) -> BrRow fails { BrDie } {
+    let dp: f64 = br_pct(base, cand)?
+    let Some(lim) = jnum(limit) else { fail br_cmp_failed() }
+    let verdict: str = if dp > lim { "REGRESSION" } else if faster && dp < 0.0 - lim { "FASTER" } else { "OK" }
+    BrRow { suite: suite.clone(), item: item.clone(), metric: metric.clone(), base: br_tostring(base), cand: br_tostring(cand), delta: .Some(std.f64.round(dp * 100.0) / 100.0), limit: .Some(br_tostring(limit)), verdict }
+}
+
+/// `[ items[] | {key: K, value: .} ] | from_entries` keyed by `field` (`.name`, `.workload`, ...).
+priv fn br_index_by(items: [std.json.Value], field: str) -> (Vec<str>, Vec<std.json.Value>) {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    for v in items {
+        let k: str = br_tostring(jget(v, field))
+        let at: u64 = 0u64
+        let found: bool = false
+        while at < keys.len() {
+            if keys[at] == k {
+                found = true
+                break
+            }
+            at += 1u64
+        }
+        if found { vals[at] = v.clone() } else {
+            keys.push(k)
+            vals.push(v.clone())
+        }
+    }
+    (keys, vals)
+}
+
+/// The entry for `key` in an index from [[br_index_by]].
+priv fn br_lookup(idx: (Vec<str>, Vec<std.json.Value>), key: str) -> Option<std.json.Value> {
+    let (keys, vals) = idx
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(vals[i].clone()) }
+    }
+    .None
+}
+
+/// `[.candidates[]? | select(.role == "blood")][0].median_ms // null`.
+priv fn br_blood_ms(w: std.json.Value) -> std.json.Value {
+    for c in jitems(jget(w, "candidates")) {
+        if jstr_is(jget(c, "role"), "blood") { return jalt(jget(c, "median_ms"), std.json.Value.Null) }
+    }
+    std.json.Value.Null
+}
+
+/// Whether `v` is an object whose `field` is an array.
+priv fn br_obj_arr(v: std.json.Value, field: str) -> bool {
+    jtype(v) == "object" && jtype(jget(v, field)) == "array"
+}
+
+/// The rows of one cli-suite suite pair.
+priv fn br_cli_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall: std.json.Value, mut rows: Vec<BrRow>) fails { BrDie } {
+    let cw_items: Vec<std.json.Value> = []
+    let cw_keys: Vec<str> = []
+    if br_obj_arr(c, "tools") {
+        for t in jitems(jget(c, "tools")) {
+            for w in jitems(jalt(jget(t, "workloads"), br_empty_list())) {
+                cw_keys.push("${br_tostring(jget(t, "tool"))}/${br_tostring(jget(w, "id"))}")
+                cw_items.push(w.clone())
+            }
+        }
+    }
+    for t in jitems(jget(b, "tools")) {
+        for bw in jitems(jalt(jget(t, "workloads"), br_empty_list())) {
+            let wk: str = "${br_tostring(jget(t, "tool"))}/${br_tostring(jget(bw, "id"))}"
+            let hit: Option<std.json.Value> = .None
+            for i in 0..cw_keys.len() {
+                if cw_keys[i] == wk { hit = .Some(cw_items[i].clone()) }
+            }
+            let Some(cw) = hit else {
+                rows.push(br_missing_row(id, wk))
+                continue
+            }
+            if !br_is_true(jget(jget(cw, "parity"), "ok")) || jstr_is(jget(cw, "status"), "parity_failed") {
+                rows.push(br_flag_row(id, wk, "parity", jalt(jget(jget(bw, "parity"), "ok"), std.json.Value.Bool { value: false }), jalt(jget(jget(cw, "parity"), "ok"), std.json.Value.Bool { value: false }), "PARITY_FAIL"))
+                continue
+            }
+            let bms: std.json.Value = br_blood_ms(bw)
+            let cms: std.json.Value = br_blood_ms(cw)
+            let zero: std.json.Value = br_num_value("0")
+            if jtype(bms) != "null" && jtype(cms) != "null" && br_gt(bms, zero) {
+                rows.push(br_delta_row(id, wk, "median_ms", bms, cms, max_wall, true)?)
+            } else if jtype(bms) != "null" && jtype(cms) == "null" {
+                rows.push(br_absent_row(id, wk, "median_ms", bms, max_wall))
+            }
+        }
+    }
+}
+
+/// The rows of one `compress` TSV suite pair.
+priv fn br_tsv_rows(id: str, b: std.json.Value, c: std.json.Value, g: BrGates, mut rows: Vec<BrRow>) fails { BrDie } {
+    let empty: Vec<std.json.Value> = []
+    let cands: Vec<std.json.Value> = if jtype(c) == "object" && jstr_is(jget(c, "output_format"), "tsv") && jtype(jget(c, "rows")) == "array" { jitems(jget(c, "rows")) } else { empty }
+    let idx: (Vec<str>, Vec<std.json.Value>) = br_index_by(cands.view_of(), "name")
+    let zero: std.json.Value = br_num_value("0")
+    for br in jitems(jget(b, "rows")) {
+        let rn: str = br_tostring(jget(br, "name"))
+        let Some(cr) = br_lookup(idx, rn) else {
+            rows.push(br_missing_row(id, rn))
+            continue
+        }
+        let bcrc: std.json.Value = jget(br, "crc32")
+        if jtype(bcrc) != "null" && !br_eq(bcrc, jget(cr, "crc32")) {
+            rows.push(br_flag_row(id, rn, "crc32", bcrc, jget(cr, "crc32"), "PARITY_FAIL"))
+        }
+        let bc: std.json.Value = jget(br, "coded")
+        let cc: std.json.Value = jget(cr, "coded")
+        if jtype(bc) != "null" && jtype(cc) != "null" && br_gt(bc, zero) {
+            rows.push(br_delta_row(id, rn, "coded", bc, cc, g.max_size, false)?)
+        }
+        let bi: std.json.Value = jalt(jget(br, "retired_insns"), zero)
+        let ci: std.json.Value = jalt(jget(cr, "retired_insns"), zero)
+        let bn: std.json.Value = jalt(jget(br, "ns"), zero)
+        let cn: std.json.Value = jalt(jget(cr, "ns"), zero)
+        if br_gt(bi, zero) && br_gt(ci, zero) {
+            rows.push(br_delta_row(id, rn, "retired_insns", bi, ci, g.max_insn, true)?)
+        } else if br_gt(bn, zero) && br_gt(cn, zero) {
+            rows.push(br_delta_row(id, rn, "ns", bn, cn, g.max_wall, true)?)
+        }
+    }
+}
+
+/// The rows of one bsqlite suite pair: `sqlite.mutex`, row digests, then family geomeans.
+priv fn br_bsq_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall: std.json.Value, mut rows: Vec<BrRow>) fails { BrDie } {
+    let empty: Vec<std.json.Value> = []
+    let cf_items: Vec<std.json.Value> = if br_obj_arr(c, "families") { jitems(jget(c, "families")) } else { empty.clone() }
+    let cr_items: Vec<std.json.Value> = if br_obj_arr(c, "rows") { jitems(jget(c, "rows")) } else { empty }
+    let cf: (Vec<str>, Vec<std.json.Value>) = br_index_by(cf_items.view_of(), "family")
+    let cr: (Vec<str>, Vec<std.json.Value>) = br_index_by(cr_items.view_of(), "workload")
+    let bm: std.json.Value = jalt(jget(jget(b, "sqlite"), "mutex"), std.json.Value.Null)
+    let cm: std.json.Value = jalt(jget(jget(c, "sqlite"), "mutex"), std.json.Value.Null)
+    if (jtype(bm) != "null" || jtype(cm) != "null") && !br_eq(bm, cm) {
+        let nul: std.json.Value = std.json.Value.Str { value: "null" }
+        rows.push(br_flag_row(id, "(suite)", "sqlite.mutex", jalt(bm, nul), jalt(cm, nul), "PARITY_FAIL"))
+    }
+    for r in jitems(jget(b, "rows")) {
+        if jstr_is(jget(r, "role"), "marker") || jtype(jget(r, "digest")) == "null" { continue }
+        let wn: str = br_tostring(jget(r, "workload"))
+        let bd: std.json.Value = jget(r, "digest")
+        let Some(crow) = br_lookup(cr, wn) else {
+            rows.push(br_missing_row(id, wn))
+            continue
+        }
+        let cd: std.json.Value = jget(crow, "digest")
+        if jtype(cd) == "null" {
+            rows.push(br_flag_row(id, wn, "digest", bd, std.json.Value.Str { value: "null" }, "PARITY_FAIL"))
+        } else if !br_eq(cd, bd) {
+            rows.push(br_flag_row(id, wn, "digest", bd, cd, "PARITY_FAIL"))
+        }
+    }
+    let zero: std.json.Value = br_num_value("0")
+    for fam in jitems(jget(b, "families")) {
+        let fname: str = br_tostring(jget(fam, "family"))
+        let Some(cfam) = br_lookup(cf, fname) else {
+            rows.push(br_missing_row(id, fname))
+            continue
+        }
+        let bns: std.json.Value = jalt(jget(fam, "bsqlite_geomean_ns"), std.json.Value.Null)
+        let cns: std.json.Value = jalt(jget(cfam, "bsqlite_geomean_ns"), std.json.Value.Null)
+        if jtype(bns) != "null" && jtype(cns) != "null" && br_gt(bns, zero) {
+            rows.push(br_delta_row(id, fname, "geomean_ns", bns, cns, max_wall, true)?)
+        } else if jtype(bns) != "null" && jtype(cns) == "null" {
+            rows.push(br_absent_row(id, fname, "geomean_ns", bns, max_wall))
+        }
+    }
+}
+
+/// Validated `counts` triple of one `blood-test` row (`failed == 0`, `refused == 0`, `executed + cached == passed`).
+@derive(Copy)
+priv struct BrBtCounts {
+    priv passed: f64,
+    priv executed: f64,
+    priv cached: f64,
+}
+
+/// Whether `d` has the `blood-test` schema (`{suite: "blood-test", rows: [{name: nonempty, ...}]}`).
+priv fn br_bt_data_ok(d: std.json.Value) -> bool {
+    if jtype(d) != "object" || !jstr_is(jget(d, "suite"), "blood-test") || jtype(jget(d, "rows")) != "array" { return false }
+    for r in jitems(jget(d, "rows")) {
+        if jtype(r) != "object" || !jnonempty(jget(r, "name")) { return false }
+    }
+    true
+}
+
+/// Whether `items` contains two rows with the same string `field` (jq's `length != (unique | length)`).
+priv fn br_has_dup(items: [std.json.Value], field: str) -> bool {
+    let seen: Vec<str> = []
+    for r in items {
+        let name: str = jstr(jget(r, field)) ?? ""
+        if seen.contains(name) { return true }
+        seen.push(name)
+    }
+    false
+}
+
+/// jq's `is_nnint`: finite non-negative integer JSON number.
+priv fn br_bt_nnint(v: std.json.Value) -> Option<f64> {
+    let Some(x) = jnum(v) else { return .None }
+    if x >= 0.0 && x - x == 0.0 && std.f64.floor(x) == x { .Some(x) } else { .None }
+}
+
+/// Validates a `blood-test` row's `counts` object.
+priv fn br_bt_counts(c: std.json.Value) -> Option<BrBtCounts> {
+    if jtype(c) != "object" { return .None }
+    let Some(passed) = br_bt_nnint(jget(c, "passed")) else { return .None }
+    let Some(executed) = br_bt_nnint(jget(c, "executed")) else { return .None }
+    let Some(cached) = br_bt_nnint(jget(c, "cached")) else { return .None }
+    let Some(failed) = br_bt_nnint(jget(c, "failed")) else { return .None }
+    let Some(refused) = br_bt_nnint(jget(c, "refused")) else { return .None }
+    if failed == 0.0 && refused == 0.0 && executed + cached == passed {
+        .Some(BrBtCounts { passed, executed, cached })
+    } else {
+        .None
+    }
+}
+
+/// Whether `c` is a `blood-test` `counts` object with all five keys explicitly present as `null`
+/// (emitted by `bench/blood-test/run.sh`'s `run_self_edit_build_case`).
+priv fn br_bt_counts_all_null(c: std.json.Value) -> bool {
+    if jtype(c) != "object" { return false }
+    for key in ["passed", "executed", "cached", "failed", "refused"] {
+        if !(c.get_view(key) is .Some(std.json.Value.Null)) { return false }
+    }
+    true
+}
+
+/// Minimum expected `passed` count for `blood-test` row `n` (mirrors `min_passed_for` in `bench/blood-test/run.sh`).
+priv fn br_bt_min_passed(n: str) -> f64 {
+    if n.starts_with("toml-") { 60.0 }
+    else if n.starts_with("bwc-") { 50.0 }
+    else if n.starts_with("bsed-") { 400.0 }
+    else if n.starts_with("bjq-") { 500.0 }
+    else if n.starts_with("batch-12-") { 12.0 }
+    else if n.starts_with("rival-") { 51.0 }
+    else { 1.0 }
+}
+
+/// Whether `c` satisfies the execution/cache contract for `blood-test` row `(n, k)` (mirrors `check_blood_counts` in `bench/blood-test/run.sh`; `self-edit-build` uses all-`null` counts and is checked in `br_bt_pfail`).
+priv fn br_bt_kind_ok(n: str, k: str, c: BrBtCounts) -> bool {
+    let mp: f64 = br_bt_min_passed(n)
+    if k == "cold-noload" || k == "cold-load" {
+        c.passed >= mp && c.executed == c.passed && c.cached == 0.0
+    } else if k == "warm-load" {
+        c.passed >= mp && ((n != "toml-warm" && n != "batch-12-warm") || c.executed == 0.0)
+    } else if k == "warm-noload" {
+        c.passed >= mp
+    } else if k == "rival-cold" {
+        c.passed == 51.0 && c.executed == 51.0 && c.cached == 0.0
+    } else if k == "rival-warm" {
+        c.passed == 51.0 && c.executed == 0.0 && c.cached == 51.0
+    } else if k == "edit-1" || k == "rival-edit" {
+        c.passed == 1.0 && c.executed == 1.0 && c.cached == 0.0
+    } else if k == "edit-ws" {
+        c.passed == 1.0 && c.executed == 0.0 && c.cached == 1.0
+    } else {
+        false
+    }
+}
+
+/// Parity failure tag for one matched `blood-test` row pair, or empty when contracts hold.
+priv fn br_bt_pfail(rn: str, brv: std.json.Value, crv: std.json.Value) -> str {
+    let Some(bk) = jstr(jget(brv, "kind")) else { return "identity" }
+    let Some(ck) = jstr(jget(crv, "kind")) else { return "identity" }
+    if !jstr_is(jget(crv, "tool"), "blood") || ck != bk { return "identity" }
+    if !jstr_is(jget(crv, "status"), "ok") { return "status" }
+    if bk == "self-edit-build" {
+        return if br_bt_counts_all_null(jget(brv, "counts")) && br_bt_counts_all_null(jget(crv, "counts")) {
+            ""
+        } else {
+            "counts_invalid"
+        }
+    }
+    let Some(bc) = br_bt_counts(jget(brv, "counts")) else { return "counts_invalid" }
+    let Some(cc) = br_bt_counts(jget(crv, "counts")) else { return "counts_invalid" }
+    if !br_bt_kind_ok(rn, bk, bc) || !br_bt_kind_ok(rn, ck, cc) { return "contract_violation" }
+    if (bk == "warm-load" || bk == "warm-noload") && bc.executed == 0.0 && cc.executed != 0.0 { return "cache_regression" }
+    ""
+}
+
+/// A `blood-test` `median_ms` comparison row carrying `limit` (`max_wall`) and optional `delta`.
+priv fn br_bt_median_row(suite: str, item: str, base: std.json.Value, cand: std.json.Value, delta: Option<f64>, limit: std.json.Value, verdict: str) -> BrRow {
+    BrRow { suite: suite.clone(), item: item.clone(), metric: "median_ms", base: br_tostring(base), cand: br_tostring(cand), delta, limit: .Some(br_tostring(limit)), verdict: verdict.clone() }
+}
+
+/// The rows of one `blood-test` suite pair (gating only Blood rows with a 5 ms noise floor).
+priv fn br_bt_rows(id: str, b: std.json.Value, c: std.json.Value, max_wall: std.json.Value, mut rows: Vec<BrRow>) fails { BrDie } {
+    if jstr_is(jget(b, "status"), "skipped") { return }
+    if jstr_is(jget(c, "status"), "skipped") {
+        let base_st: std.json.Value = jalt(jget(b, "status"), std.json.Value.Str { value: "ok" })
+        rows.push(br_flag_row(id, "(suite)", "status", base_st, std.json.Value.Str { value: "skipped" }, "MISSING"))
+        return
+    }
+    let bd: std.json.Value = jget(b, "data")
+    let cd: std.json.Value = jget(c, "data")
+    if !br_bt_data_ok(bd) || !br_bt_data_ok(cd) {
+        rows.push(br_flag_row(id, "(suite)", "schema", std.json.Value.Str { value: "blood-test" }, std.json.Value.Str { value: "invalid" }, "PARITY_FAIL"))
+        return
+    }
+    let b_rows: Vec<std.json.Value> = jitems(jget(bd, "rows"))
+    let c_rows: Vec<std.json.Value> = jitems(jget(cd, "rows"))
+    let b_dup: bool = br_has_dup(b_rows.view_of(), "name")
+    let c_dup: bool = br_has_dup(c_rows.view_of(), "name")
+    if b_dup || c_dup {
+        let bs: std.json.Value = std.json.Value.Str { value: if b_dup { "dup" } else { "ok" } }
+        let cs: std.json.Value = std.json.Value.Str { value: if c_dup { "dup" } else { "ok" } }
+        rows.push(br_flag_row(id, "(suite)", "unique_names", bs, cs, "PARITY_FAIL"))
+        return
+    }
+    let elig: Vec<std.json.Value> = []
+    for r in b_rows.view_of() {
+        if jstr_is(jget(r, "status"), "ok") && jstr_is(jget(r, "tool"), "blood") { elig.push(r.clone()) }
+    }
+    if elig.len() == 0u64 {
+        rows.push(br_flag_row(id, "(suite)", "eligible_rows", std.json.Value.Str { value: "empty" }, std.json.Value.Str { value: "none" }, "PARITY_FAIL"))
+        return
+    }
+    let cr: (Vec<str>, Vec<std.json.Value>) = br_index_by(c_rows.view_of(), "name")
+    let nul: std.json.Value = std.json.Value.Str { value: "null" }
+    let zero: std.json.Value = br_num_value("0")
+    for brv in elig.view_of() {
+        let rn: str = jstr(jget(brv, "name")) ?? ""
+        let Some(crv) = br_lookup(cr, rn) else {
+            rows.push(br_missing_row(id, rn))
+            continue
+        }
+        let pfail: str = br_bt_pfail(rn, brv, crv)
+        if pfail.len() > 0u64 {
+            rows.push(br_flag_row(id, rn, "parity", std.json.Value.Str { value: "ok" }, std.json.Value.Str { value: pfail }, "PARITY_FAIL"))
+            continue
+        }
+        let bms: std.json.Value = jget(brv, "median_ms")
+        let cms: std.json.Value = jget(crv, "median_ms")
+        let (Some(bv), Some(cv)) = (jnum(bms), jnum(cms)) else {
+            rows.push(br_bt_median_row(id, rn, jalt(bms, nul), jalt(cms, nul), .None, max_wall, "PARITY_FAIL"))
+            continue
+        }
+        if bv <= 0.0 || cv <= 0.0 || bv - bv != 0.0 || cv - cv != 0.0 {
+            rows.push(br_bt_median_row(id, rn, jalt(bms, nul), jalt(cms, nul), .None, max_wall, "PARITY_FAIL"))
+            continue
+        }
+        let bp: std.json.Value = jget(jget(brv, "counts"), "passed")
+        let cp: std.json.Value = jget(jget(crv, "counts"), "passed")
+        if !br_eq(bp, cp) {
+            rows.push(br_flag_row(id, rn, "passed", jalt(bp, zero), jalt(cp, zero), "COUNT_CHANGED"))
+        }
+        let Some(lim) = jnum(max_wall) else { fail br_cmp_failed() }
+        let dp: f64 = ((cv - bv) / bv) * 100.0
+        let abs_d: f64 = cv - bv
+        let verdict: str = if dp > lim && abs_d > 5.0 { "REGRESSION" } else if dp < 0.0 - lim && abs_d < -5.0 { "FASTER" } else { "OK" }
+        rows.push(br_bt_median_row(id, rn, bms, cms, .Some(std.f64.round(dp * 100.0) / 100.0), max_wall, verdict))
+    }
+}
+
+/// jq's `is_u64_str`: a canonical decimal `u64` string (no sign, leading zero, trailing LF or
+/// value above `u64::MAX`).
+priv fn br_ui_u64_str(v: std.json.Value) -> bool {
+    let Some(s) = jstr(v) else { return false }
+    let n: u64 = s.len()
+    if n == 0u64 || n > 20u64 || (n > 1u64 && s.byte(0u64) == '0') { return false }
+    for i in 0..n {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    n < 20u64 || s.cmp("18446744073709551615") != std.Ordering.Greater
+}
+
+/// jq's `is_pos_num`: a finite number above zero.
+priv fn br_ui_pos_num(v: std.json.Value) -> bool {
+    let Some(x) = jnum(v) else { return false }
+    x - x == 0.0 && x > 0.0
+}
+
+/// jq's `is_pos_int`: a finite integer of at least one.
+priv fn br_ui_pos_int(v: std.json.Value) -> bool {
+    let Some(x) = jnum(v) else { return false }
+    x - x == 0.0 && x >= 1.0 && std.f64.floor(x) == x
+}
+
+/// Whether `d` has the `ui` schema: `sizes` objects with a non-empty `name` and numeric
+/// `actual_bytes`/`actual_align`, and `rows` objects with a non-empty `workload`.
+priv fn br_ui_data_ok(d: std.json.Value) -> bool {
+    if jtype(d) != "object" || jtype(jget(d, "sizes")) != "array" || jtype(jget(d, "rows")) != "array" { return false }
+    for s in jitems(jget(d, "sizes")) {
+        if jtype(s) != "object" || !jnonempty(jget(s, "name")) { return false }
+        if jtype(jget(s, "actual_bytes")) != "number" || jtype(jget(s, "actual_align")) != "number" { return false }
+    }
+    for r in jitems(jget(d, "rows")) {
+        if jtype(r) != "object" || !jnonempty(jget(r, "workload")) { return false }
+    }
+    true
+}
+
+/// A `PARITY_FAIL` row whose `base` and `cand` are already text.
+priv fn br_ui_fail(suite: str, item: str, metric: str, base: str, cand: str) -> BrRow {
+    BrRow { suite: suite.clone(), item: item.clone(), metric: metric.clone(), base: base.clone(), cand: cand.clone(), delta: .None, limit: .None, verdict: "PARITY_FAIL" }
+}
+
+/// A gated metric without a comparable pair: `PARITY_FAIL` carrying `limit`, `null` for absent sides.
+priv fn br_ui_gated_fail(suite: str, item: str, metric: str, base: std.json.Value, cand: std.json.Value, limit: std.json.Value) -> BrRow {
+    let nul: std.json.Value = std.json.Value.Str { value: "null" }
+    BrRow { suite: suite.clone(), item: item.clone(), metric: metric.clone(), base: br_tostring(jalt(base, nul)), cand: br_tostring(jalt(cand, nul)), delta: .None, limit: .Some(br_tostring(limit)), verdict: "PARITY_FAIL" }
+}
+
+/// The `fields` of object `v` joined by `/`, each as jq's string interpolation renders it.
+priv fn br_ui_join(v: std.json.Value, fields: [str]) -> str {
+    let out: str = ""
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(br_tostring(jget(v, fields[i])))
+    }
+    out
+}
+
+/// The suite-level `sizes_ok`, `all_ok` and `projection_allocs` rows of a `ui` pair.
+priv fn br_ui_suite_rows(id: str, bd: std.json.Value, cd: std.json.Value, mut rows: Vec<BrRow>) {
+    let no: std.json.Value = std.json.Value.Bool { value: false }
+    for flag in ["sizes_ok", "all_ok"] {
+        if !br_is_true(jget(cd, flag)) || !br_is_true(jget(bd, flag)) {
+            rows.push(br_flag_row(id, "(suite)", flag, jalt(jget(bd, flag), no), jalt(jget(cd, flag), no), "PARITY_FAIL"))
+        }
+    }
+    let zero: std.json.Value = br_num_value("0")
+    let bpa: std.json.Value = jalt(jget(bd, "projection_allocs"), zero)
+    let cpa: std.json.Value = jalt(jget(cd, "projection_allocs"), zero)
+    if br_gt(cpa, bpa) { rows.push(br_flag_row(id, "(suite)", "proj_allocs", bpa, cpa, "PARITY_FAIL")) }
+}
+
+/// The `sink` and `shape` rows of one matched `ui` row pair: both sinks must be non-zero canonical
+/// `u64` strings, `iters`/`batch` positive integers, and equal shapes must give equal sinks.
+priv fn br_ui_sink_rows(id: str, wn: str, brv: std.json.Value, crv: std.json.Value, mut rows: Vec<BrRow>) {
+    let nul: std.json.Value = std.json.Value.Str { value: "null" }
+    let bs: std.json.Value = jget(brv, "sink")
+    let cs: std.json.Value = jget(crv, "sink")
+    if !br_ui_u64_str(bs) || jstr_is(bs, "0") || !br_ui_u64_str(cs) || jstr_is(cs, "0") {
+        rows.push(br_flag_row(id, wn, "sink", jalt(bs, nul), jalt(cs, nul), "PARITY_FAIL"))
+        return
+    }
+    let bi: std.json.Value = jget(brv, "iters")
+    let ci: std.json.Value = jget(crv, "iters")
+    let bb: std.json.Value = jget(brv, "batch")
+    let cb: std.json.Value = jget(crv, "batch")
+    if !br_ui_pos_int(bi) || !br_ui_pos_int(ci) || !br_ui_pos_int(bb) || !br_ui_pos_int(cb) {
+        let base: str = "${br_tostring(jalt(bi, nul))}/${br_tostring(jalt(bb, nul))}"
+        let cand: str = "${br_tostring(jalt(ci, nul))}/${br_tostring(jalt(cb, nul))}"
+        rows.push(br_ui_fail(id, wn, "shape", base, cand))
+    } else if br_eq(bi, ci) && br_eq(bb, cb) && !br_eq(bs, cs) {
+        rows.push(br_flag_row(id, wn, "sink", bs, cs, "PARITY_FAIL"))
+    }
+}
+
+/// The rows of one matched `ui` row pair: `ok`, counts, digest, sink, warm allocations, then
+/// `insts_per_iter` (when the baseline counted them) or `median_ns`.
+priv fn br_ui_row(id: str, wn: str, brv: std.json.Value, crv: std.json.Value, g: BrGates, mut rows: Vec<BrRow>) fails { BrDie } {
+    let no: std.json.Value = std.json.Value.Bool { value: false }
+    let nul: std.json.Value = std.json.Value.Str { value: "null" }
+    let zero: std.json.Value = br_num_value("0")
+    if !br_is_true(jget(brv, "ok")) || !br_is_true(jget(crv, "ok")) {
+        rows.push(br_flag_row(id, wn, "ok", jalt(jget(brv, "ok"), no), jalt(jget(crv, "ok"), no), "PARITY_FAIL"))
+    }
+    let counts_bad: bool = false
+    for k in ["nodes", "quads", "runs"] {
+        if jtype(jget(brv, k)) == "number" && !br_eq(jget(brv, k), jget(crv, k)) { counts_bad = true }
+    }
+    if counts_bad {
+        rows.push(br_ui_fail(id, wn, "counts", br_ui_join(brv, ["nodes", "quads", "runs"]), br_ui_join(crv, ["nodes", "quads", "runs"])))
+    }
+    let bd: std.json.Value = jget(brv, "digest")
+    let cd: std.json.Value = jget(crv, "digest")
+    if !br_ui_u64_str(bd) || !br_ui_u64_str(cd) || !br_eq(bd, cd) {
+        rows.push(br_flag_row(id, wn, "digest", jalt(bd, nul), jalt(cd, nul), "PARITY_FAIL"))
+    }
+    br_ui_sink_rows(id, wn, brv, crv, mut rows)
+    let bwa: std.json.Value = jalt(jget(brv, "warm_allocs"), zero)
+    let cwa: std.json.Value = jalt(jget(crv, "warm_allocs"), zero)
+    if br_gt(cwa, bwa) { rows.push(br_flag_row(id, wn, "warm_allocs", bwa, cwa, "PARITY_FAIL")) }
+    let bip: std.json.Value = jget(brv, "insts_per_iter")
+    let cip: std.json.Value = jget(crv, "insts_per_iter")
+    let bns: std.json.Value = jget(brv, "median_ns")
+    let cns: std.json.Value = jget(crv, "median_ns")
+    if br_ui_pos_num(bip) {
+        if br_ui_pos_num(cip) {
+            rows.push(br_delta_row(id, wn, "insts", bip, cip, g.max_insn, true)?)
+        } else {
+            rows.push(br_ui_gated_fail(id, wn, "insts", bip, cip, g.max_insn))
+        }
+    } else if br_ui_pos_num(bns) && br_ui_pos_num(cns) {
+        rows.push(br_delta_row(id, wn, "median_ns", bns, cns, g.max_wall, true)?)
+    } else {
+        rows.push(br_ui_gated_fail(id, wn, "median_ns", bns, cns, g.max_wall))
+    }
+}
+
+/// The rows of one `ui` suite pair: schema and uniqueness gates, suite flags, layout pins, then
+/// every baseline row.
+priv fn br_ui_rows(id: str, b: std.json.Value, c: std.json.Value, g: BrGates, mut rows: Vec<BrRow>) fails { BrDie } {
+    if jstr_is(jget(b, "status"), "skipped") { return }
+    if jstr_is(jget(c, "status"), "skipped") {
+        let base_st: std.json.Value = jalt(jget(b, "status"), std.json.Value.Str { value: "ok" })
+        rows.push(br_flag_row(id, "(suite)", "status", base_st, std.json.Value.Str { value: "skipped" }, "MISSING"))
+        return
+    }
+    let bd: std.json.Value = jget(b, "data")
+    let cd: std.json.Value = jget(c, "data")
+    if !br_ui_data_ok(bd) || !br_ui_data_ok(cd) {
+        rows.push(br_ui_fail(id, "(suite)", "schema", "ui", "invalid"))
+        return
+    }
+    let b_sizes: Vec<std.json.Value> = jitems(jget(bd, "sizes"))
+    let c_sizes: Vec<std.json.Value> = jitems(jget(cd, "sizes"))
+    let b_rows: Vec<std.json.Value> = jitems(jget(bd, "rows"))
+    let c_rows: Vec<std.json.Value> = jitems(jget(cd, "rows"))
+    let bsz_dup: bool = br_has_dup(b_sizes.view_of(), "name")
+    let csz_dup: bool = br_has_dup(c_sizes.view_of(), "name")
+    let b_dup: bool = br_has_dup(b_rows.view_of(), "workload")
+    let c_dup: bool = br_has_dup(c_rows.view_of(), "workload")
+    if bsz_dup || csz_dup {
+        rows.push(br_ui_fail(id, "(suite)", "unique_sizes", if bsz_dup { "dup" } else { "ok" }, if csz_dup { "dup" } else { "ok" }))
+        return
+    }
+    if b_dup || c_dup {
+        rows.push(br_ui_fail(id, "(suite)", "unique_names", if b_dup { "dup" } else { "ok" }, if c_dup { "dup" } else { "ok" }))
+        return
+    }
+    if b_rows.len() == 0u64 {
+        rows.push(br_ui_fail(id, "(suite)", "eligible_rows", "empty", "none"))
+        return
+    }
+    br_ui_suite_rows(id, bd, cd, mut rows)
+    let csz: (Vec<str>, Vec<std.json.Value>) = br_index_by(c_sizes.view_of(), "name")
+    for bsv in b_sizes.view_of() {
+        let sn: str = jstr(jget(bsv, "name")) ?? ""
+        let item: str = "size:${sn}"
+        let Some(csv) = br_lookup(csz, sn) else {
+            rows.push(br_missing_row(id, item))
+            continue
+        }
+        let same: bool = br_eq(jget(bsv, "actual_bytes"), jget(csv, "actual_bytes")) && br_eq(jget(bsv, "actual_align"), jget(csv, "actual_align"))
+        if !same || !br_is_true(jget(bsv, "ok")) || !br_is_true(jget(csv, "ok")) {
+            rows.push(br_ui_fail(id, item, "layout", br_ui_join(bsv, ["actual_bytes", "actual_align"]), br_ui_join(csv, ["actual_bytes", "actual_align"])))
+        }
+    }
+    let cr: (Vec<str>, Vec<std.json.Value>) = br_index_by(c_rows.view_of(), "workload")
+    for brv in b_rows.view_of() {
+        let wn: str = jstr(jget(brv, "workload")) ?? ""
+        let Some(crv) = br_lookup(cr, wn) else {
+            rows.push(br_missing_row(id, wn))
+            continue
+        }
+        br_ui_row(id, wn, brv, crv, g, mut rows)?
+    }
+}
+
+/// A suite's gates with `compare.jq`'s defaults.
+pub struct BrGates {
+    max_wall: std.json.Value,
+    max_size: std.json.Value,
+    max_insn: std.json.Value,
+}
+
+/// The gates of suite `id` (the last manifest entry with that id), defaults filled in.
+priv fn br_gates(manifest: std.json.Value, id: str) -> BrGates {
+    let g: std.json.Value = std.json.Value.Null
+    for s in jitems(jget(manifest, "suites")) {
+        if br_tostring(jget(s, "id")) == id { g = jalt(jget(s, "gates"), std.json.Value.Null) }
+    }
+    BrGates {
+        max_wall: jalt(jget(g, "max_wall_regression_pct"), br_num_value("5.0")),
+        max_size: jalt(jget(g, "max_size_delta_pct"), br_num_value("1.0")),
+        max_insn: jalt(jget(g, "max_insn_regression_pct"), br_num_value("3.0")),
+    }
+}
+
+/// Whether one side of a pair fails `compare.jq`'s suite-level parity test.
+priv fn br_suite_parity_bad(b: std.json.Value, c: std.json.Value) -> bool {
+    let bs: std.json.Value = jget(b, "status")
+    let cs: std.json.Value = jget(c, "status")
+    let base_bad: bool = !jstr_is(bs, "skipped") && (!br_is_true(jget(b, "parity_ok")) || !jstr_is(bs, "ok"))
+    let cand_bad: bool = !jstr_is(cs, "skipped") && (!br_is_true(jget(c, "parity_ok")) || jstr_is(cs, "parity_failed") || jstr_is(cs, "error"))
+    base_bad || cand_bad
+}
+
+/// The comparison rows of every baseline suite that the candidate also ran.
+pub fn br_compare_rows(manifest: std.json.Value, base: std.json.Value, cand: std.json.Value) -> Vec<BrRow> fails { BrDie } {
+    if jtype(jget(manifest, "suites")) != "array" { fail br_cmp_failed() }
+    let cand_suites: Vec<std.json.Value> = jitems(jget(cand, "suites"))
+    let cs: (Vec<str>, Vec<std.json.Value>) = br_index_by(cand_suites.view_of(), "id")
+    let rows: Vec<BrRow> = []
+    for b in jitems(jget(base, "suites")) {
+        let id: str = br_tostring(jget(b, "id"))
+        let Some(c) = br_lookup(cs, id) else { continue }
+        let g: BrGates = br_gates(manifest, id)
+        let bd: std.json.Value = jget(b, "data")
+        if br_suite_parity_bad(b, c) {
+            rows.push(br_flag_row(id, "(suite)", "parity", jalt(jget(b, "parity_ok"), std.json.Value.Bool { value: false }), jalt(jget(c, "parity_ok"), std.json.Value.Bool { value: false }), "PARITY_FAIL"))
+        } else if br_obj_arr(bd, "tools") {
+            br_cli_rows(id, bd, jget(c, "data"), g.max_wall, mut rows)?
+        } else if jtype(bd) == "object" && jstr_is(jget(bd, "output_format"), "tsv") && jtype(jget(bd, "rows")) == "array" {
+            br_tsv_rows(id, bd, jget(c, "data"), g, mut rows)?
+        } else if br_obj_arr(bd, "families") && jtype(jget(bd, "rows")) == "array" {
+            br_bsq_rows(id, bd, jget(c, "data"), g.max_wall, mut rows)?
+        } else if id == "blood-test" || (jtype(bd) == "object" && jstr_is(jget(bd, "suite"), "blood-test")) {
+            br_bt_rows(id, b, c, g.max_wall, mut rows)?
+        } else if id == "ui" || (br_obj_arr(bd, "sizes") && jtype(jget(bd, "rows")) == "array") {
+            br_ui_rows(id, b, c, g, mut rows)?
+        }
+    }
+    rows
+}
+
+/// The table, summary and verdict of `rows`.
+pub fn br_compare_render(rows: [BrRow], fail_on_reg: bool) -> BrCompare {
+    let text: str = br_compare_line(["SUITE", "ITEM", "METRIC", "BASE", "CAND", "DELTA%", "LIMIT%", "VERDICT"])
+    let regs: u64 = 0u64
+    let pfail: u64 = 0u64
+    let miss: u64 = 0u64
+    for r in rows {
+        let delta: str = match r.delta {
+            .Some(d) => if d >= 0.0 { "+${br_num_fmt(d)}" } else { br_num_fmt(d) },
+            .None => "-",
+        }
+        let limit: str = match r.limit {
+            .Some(l) => "<=${l}",
+            .None => "-",
+        }
+        text.push(br_compare_line([br_tsv_escape(r.suite), br_tsv_escape(r.item), br_tsv_escape(r.metric), br_tsv_escape(r.base), br_tsv_escape(r.cand), br_tsv_escape(delta), br_tsv_escape(limit), br_tsv_escape(r.verdict)]))
+        if r.verdict == "REGRESSION" { regs += 1u64 } else if r.verdict == "PARITY_FAIL" { pfail += 1u64 } else if r.verdict == "MISSING" { miss += 1u64 }
+    }
+    text.push("compare: ${rows.len()} item(s), ${regs} regression(s), ${pfail} parity failure(s), ${miss} missing\n")
+    if rows.len() == 0u64 { text.push("compare: no overlapping comparable items found\n") }
+    let failed: bool = fail_on_reg && (rows.len() == 0u64 || regs > 0u64 || pfail > 0u64 || miss > 0u64)
+    BrCompare { text, failed }
+}
+
+/// One table line in `awk`'s `%-12s %-24s %-13s %12s %12s %9s %8s %s` layout.
+priv fn br_compare_line(c: [str]) -> str {
+    "${br_pad_right(c[0], 12u64)} ${br_pad_right(c[1], 24u64)} ${br_pad_right(c[2], 13u64)} ${br_pad_left(c[3], 12u64)} ${br_pad_left(c[4], 12u64)} ${br_pad_left(c[5], 9u64)} ${br_pad_left(c[6], 8u64)} ${c[7]}\n"
+}
+
+/// A report's documents after `run_compare`'s three checks, naming it `label` (`baseline` or
+/// `candidate`).
+pub fn br_report_docs(path: str, label: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { BrDie } {
+    if !bench_is_file(path) { fail br_die("${label} report not found: ${path}") }
+    let Some(docs) = br_read_docs(path) else { fail br_die("${label} report is not valid JSON: ${path}") }
+    if docs.len() != 1u64 { fail br_die("${label} report must hold exactly one JSON document: ${path}") }
+    if !br_has_suites(docs.view_of()) {
+        fail br_die("${label} report missing .suites array (expected bench/run schema 1 JSON): ${path}")
+    }
+    docs
+}
+
+/// `run_compare BASE CAND`: validates both reports and the manifest, then compares them.
+pub fn br_compare(o: BrOpts, base_path: str, cand_path: str) -> BrCompare needs { std.sys.Fs } fails { BrDie } {
+    let base: Vec<std.json.Value> = br_report_docs(base_path, "baseline")?
+    let cand: Vec<std.json.Value> = br_report_docs(cand_path, "candidate")?
+    if !bench_is_file(o.manifest) { fail br_die("manifest not found: ${o.manifest}") }
+    let Some(mdocs) = br_read_docs(o.manifest) else { fail br_die("manifest must hold exactly one JSON document: ${o.manifest}") }
+    if mdocs.len() != 1u64 { fail br_die("manifest must hold exactly one JSON document: ${o.manifest}") }
+    let manifest: std.json.Value = mdocs[0].clone()
+    let rows: Vec<BrRow> = br_compare_rows(manifest, base[0], cand[0])?
+    br_compare_render(rows.view_of(), o.fail_on_reg)
+}

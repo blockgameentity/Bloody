@@ -1,0 +1,758 @@
+/// Synthetic controls and invariants for `Ring`, `declick`, `vad_probs_to_segments`,
+/// `LiveVadEndpoint`, `SpeechFrames`, `SpeechFramer`, and `PauseSegmenter`.
+namespace audio
+
+priv const SDSP_SAMPLE_RATE: u64 = 16_000
+
+priv fn sdsp_push_noise(mut dst: Vec<f32>, duration_ms: u64, target_db: f32, mut seed: u32) {
+    let amp = std.f32.pow(10.0, target_db / 20.0) * std.f32.sqrt(3.0)
+    let count = duration_ms * SDSP_SAMPLE_RATE / 1_000
+    for _ in 0..count {
+        let next = ((seed.to_u64() * 1_664_525) + 1_013_904_223) & 0xffff_ffff
+        seed = next.to_u32()
+        let unit = (seed >> 8).to_f32() / 16_777_216.0 * 2.0 - 1.0
+        dst.push(amp * unit)
+    }
+}
+
+@overflow(wrap)
+priv fn sdsp_lcg_next(s: u64) -> u64 {
+    (s * 6_364_136_223_846_793_005) + 1_442_695_040_888_963_407
+}
+
+priv fn sdsp_click_carrier(i: u64, rate: u32) -> f32 {
+    let phase = std.f32.TAU * 137.0 * i.to_f32() / rate.to_f32()
+    0.16 * std.f32.sin(phase) + 0.04 * std.f32.sin(3.0 * phase)
+}
+
+/// Error against known clean audio, including interpolation shoulders, not just attenuation
+/// of the loudest sample.
+priv fn sdsp_click_error(rate: u32, strength: DeclickStrength) -> f32 {
+    let ms = rate.to_u64() / 1000
+    let x: Vec<f32> = Vec.filled(100 * ms, 0.0)
+    let dry: f32 = 0.0
+    for i in 0..x.len() {
+        let t = i.to_f32() / ms.to_f32() - 50.31
+        let env = std.f32.max(0.0, 1.0 - std.f32.abs(t) / 1.2)
+        let tick = 0.085 * env * std.f32.sin(std.f32.TAU * 5.1 * t)
+        x[i] = sdsp_click_carrier(i, rate) + tick
+        dry += tick * tick
+    }
+    let xs: [f32] = x.view_of_mut()
+    let .Some(count) = declick(mut xs, rate, strength) else { return 1.0 }
+    if count != 1 { return 1.0 }
+    let wet: f32 = 0.0
+    for i in 0..x.len() {
+        let err = x[i] - sdsp_click_carrier(i, rate)
+        if (i < 45 * ms || i > 55 * ms) && err != 0.0 { return 1.0 }
+        wet += err * err
+    }
+    wet / dry
+}
+
+test "ring rounds capacity up to power of two and preserves FIFO order across wrap" {
+    let r0 = Ring.new(0)
+    assert r0.capacity() == 1 && r0.is_empty() && r0.available() == 1
+
+    let r = Ring.new(5)
+    assert r.capacity() == 8
+    assert r.is_empty()
+
+    let a: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert r.push_bounded(a) == 6
+    assert r.len() == 6
+    assert r.available() == 2
+
+    let out1: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    assert r.drain_into(mut out1) == 4
+    assert out1[0] == 1.0 && out1[3] == 4.0
+    assert r.len() == 2
+
+    // Wrap around end of backing array and overflow by 1.
+    let b: [f32; 7] = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0]
+    assert r.push_bounded(b) == 6
+    assert r.dropped == 1
+    assert r.len() == 8
+
+    let tail: [f32; 3] = [0.0, 0.0, 0.0]
+    assert r.snapshot_tail(3, mut tail) == 3
+    assert tail[0] == 10.0 && tail[1] == 11.0 && tail[2] == 12.0
+    assert r.len() == 8
+
+    r.clear()
+    assert r.is_empty() && r.dropped == 0 && r.available() == 8
+}
+
+test "ring push_overwrite keeps the newest pre-roll window" {
+    let r = Ring.new(4)
+    let a: [f32; 3] = [1.0, 2.0, 3.0]
+    let b: [f32; 3] = [4.0, 5.0, 6.0]
+    r.push_overwrite(a)
+    r.push_overwrite(b)
+    assert r.len() == 4
+    assert r.dropped == 2
+
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    assert r.drain_into(mut out) == 4
+    assert out[0] == 3.0 && out[1] == 4.0 && out[2] == 5.0 && out[3] == 6.0
+
+    // Overwriting with a chunk larger than capacity keeps only its final `cap` samples.
+    let big: [f32; 6] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+    r.push_overwrite(big)
+    assert r.len() == 4
+    assert r.dropped == 4
+    assert r.drain_into(mut out) == 4
+    assert out[0] == 12.0 && out[3] == 15.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_ring_zero_alloc(mut ring: Ring, input: [f32], mut output: [f32]) {
+    assert ring_next_pow2(0) == 1
+    assert ring_next_pow2(1) == 1
+    assert ring_next_pow2(5) == 8
+    assert ring_next_pow2(9) == 16
+    ring_write_split(mut ring, 6, input, 4)
+    ring_read_split(ring, 6, mut output, 4)
+    assert output[0] == input[0]
+    assert output[1] == input[1]
+    assert output[2] == input[2]
+    assert output[3] == input[3]
+    ring.clear()
+    assert ring.capacity() == 8
+    assert ring.len() == 0
+    assert ring.available() == 8
+    assert ring.is_empty()
+    let pushed = ring.push_bounded(input)
+    let overflowed = ring.push_bounded(input[0..2])
+    assert pushed == 8
+    assert overflowed == 0
+    assert ring.len() == 8
+    assert ring.available() == 0
+    assert !ring.is_empty()
+    let drained = ring.drain_into(mut output)
+    assert drained == 8
+    assert output[0] == input[0]
+    assert output[7] == input[7]
+    assert ring.is_empty()
+    assert ring.len() == 0
+    ring.push_overwrite(input)
+    assert ring.len() == 8
+    assert !ring.is_empty()
+    ring.push_overwrite(input[0..2])
+    let tail = ring.snapshot_tail(3, mut output)
+    assert tail == 3
+    assert output[0] == input[7]
+    assert output[1] == input[0]
+    assert output[2] == input[1]
+    assert ring.len() == 8
+    ring.clear()
+    assert ring.len() == 0
+    assert ring.is_empty()
+    assert ring.available() == 8
+}
+
+test "ring entry points perform zero heap allocations" {
+    let ring = Ring.new(8)
+    let input: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let output: [f32; 8] = [0.0; 8]
+    exercise_ring_zero_alloc(mut ring, input, mut output)
+}
+
+test "declick removes a wet tick over voicing in order of strength at both rates" {
+    let rates: [u32; 2] = [16_000, 48_000]
+    for rate in rates {
+        let gentle = sdsp_click_error(rate, .Gentle)
+        let balanced = sdsp_click_error(rate, .Balanced)
+        let strong = sdsp_click_error(rate, .Strong)
+        assert gentle < 0.16
+        assert balanced < 0.025
+        assert strong < 0.01
+        assert gentle > balanced && balanced > strong
+    }
+}
+
+test "declick leaves periodic glottal pulses, sibilants and aspirated stops bit exact" {
+    let rates: [u32; 2] = [16_000, 48_000]
+    for rate in rates {
+        let ms = rate.to_u64() / 1000
+        let x: Vec<f32> = Vec.filled(400 * ms, 0.0)
+        let seed: u64 = 17
+        for i in 0..x.len() {
+            let t = i / ms
+            seed = (seed * 48271) % 2147483647
+            let noise = seed.to_f32() / 1073741824.0 - 1.0
+            if t >= 20 && t < 100 {
+                // Voiced pulse train with an abrupt, bright closure.
+                x[i] = sdsp_click_carrier(i, rate)
+                if i % (8 * ms) == 0 { x[i] += 0.08 }
+            } else if t >= 130 && t < 210 {
+                x[i] = noise * 0.12
+            } else if t >= 240 && t < 270 {
+                // /t/-like bright release and a quieter aspiration tail.
+                x[i] = noise * (if t < 242 { 0.21 } else { 0.035 })
+            } else if t >= 320 && t < 334 {
+                // /k/-like longer, lower-frequency release.
+                x[i] = 0.08 * std.f32.sin(std.f32.TAU * 2.4 * i.to_f32() / ms.to_f32()) + noise * 0.01
+            }
+        }
+        let before = x.clone()
+        let xs: [f32] = x.view_of_mut()
+        let .Some(count) = declick(mut xs, rate, .Strong) else { assert false; return }
+        assert count == 0
+        for i in 0..x.len() { assert x[i] == before[i] }
+    }
+}
+
+test "declick handles empty, short, silent, non-finite and unsupported input without mutation" {
+    let x: Vec<f32> = Vec.filled(1600, 0.0)
+    let xs: [f32] = x.view_of_mut()
+    assert declick(mut xs[0..0], 16_000, .Gentle) is .Some(0)
+    assert declick(mut xs, 16_000, .Strong) is .Some(0)
+    x[160] = 0.4
+    let xs2: [f32] = x.view_of_mut()
+    assert declick(mut xs2[0..320], 16_000, .Strong) is .Some(0)
+    assert declick(mut xs2, 44_100, .Strong) is .None
+    assert x[160] == 0.4
+
+    // A NaN peak or flank sample must never trigger a false patch.
+    x[160] = 0.0
+    x[800] = std.f32.NAN
+    let xs3: [f32] = x.view_of_mut()
+    assert declick(mut xs3, 16_000, .Strong) is .Some(0)
+}
+
+test "declick attenuates a hollow mid-band pop across bin alignments and preserves room tone" {
+    let rates: [u32; 2] = [16_000, 48_000]
+    for rate in rates {
+        let ms = rate.to_u64() / 1000
+        let x: Vec<f32> = Vec.filled(60 * ms, 0.0)
+        for phase in 0..(ms / 2) {
+            let dry: f32 = 0.0
+            for i in 0..x.len() {
+                let t = (i.to_f32() - phase.to_f32()) / ms.to_f32() - 30.0
+                let env = std.f32.max(0.0, 1.0 - std.f32.abs(t) / 1.3)
+                let pop = 0.035 * env * std.f32.sin(std.f32.TAU * 1.9 * t)
+                x[i] = 0.001 + pop
+                dry += pop * pop
+            }
+            let xs: [f32] = x.view_of_mut()
+            assert declick(mut xs, rate, .Balanced) is .Some(1)
+            let wet: f32 = 0.0
+            for i in 0..x.len() {
+                if i < 25 * ms || i > 35 * ms { assert x[i] == 0.001 }
+                let err = x[i] - 0.001
+                wet += err * err
+            }
+            assert wet < dry * 0.05
+        }
+    }
+}
+
+test "speech frames tracks adaptive noise floor and ignores DC offset" {
+    let sf = SpeechFrames.new()
+    let seed: u32 = 42
+    let room: Vec<f32> = []
+    sdsp_push_noise(mut room, 20, -60.0, mut seed)
+    // Add a large +0.35 DC bias — must still read as quiet room floor.
+    for v in mut room { v = v + 0.35 }
+    let r1 = sf.classify(room.view_of())
+    assert r1.quiet
+    assert !r1.speech
+
+    let speech: Vec<f32> = []
+    sdsp_push_noise(mut speech, 20, -20.0, mut seed)
+    let r2 = sf.classify(speech.view_of())
+    assert r2.speech
+    assert !r2.quiet
+    // Floor only creeps up by +0.06 dB per frame, never jumps to -20 dB.
+    assert sf.floor_db < -55.0
+}
+
+test "pause segmenter cuts in the middle of a qualifying pause" {
+    let seg = PauseSegmenter.default()
+    let seed: u32 = 7
+    let pcm: Vec<f32> = []
+    // 3200 ms speech at -20 dBFS, then 800 ms room at -60 dBFS (default: >=3000 ms piece, >=600 ms pause).
+    sdsp_push_noise(mut pcm, 100, -60.0, mut seed)
+    sdsp_push_noise(mut pcm, 3_200, -20.0, mut seed)
+    sdsp_push_noise(mut pcm, 800, -60.0, mut seed)
+
+    let cut = seg.push(pcm.view_of())
+    let .Some(cut_sample) = cut else { assert false; return }
+    let cut_ms = cut_sample * 1_000 / SDSP_SAMPLE_RATE
+    // Pause starts at 3300 ms, triggers after 600 ms (3900 ms) -> midpoint ~3600 ms.
+    assert cut_ms >= 3_500 && cut_ms <= 3_700
+}
+
+test "dictation segmenter leaves short clips uncut" {
+    let seg = PauseSegmenter.for_dictation()
+    let seed: u32 = 9
+    let pcm: Vec<f32> = []
+    sdsp_push_noise(mut pcm, 4_000, -20.0, mut seed)
+    sdsp_push_noise(mut pcm, 1_000, -60.0, mut seed)
+    assert seg.push(pcm.view_of()) == .None
+}
+
+test "speech framer, pause segmenter push_cuts and set_piece_start bounds safety" {
+    let fr = SpeechFramer.new()
+    let seed: u32 = 101
+    let room: Vec<f32> = []
+    sdsp_push_noise(mut room, 40, -65.0, mut seed)
+    // Feed in irregular 85-sample chunks; only 2 complete 320-sample frames update the floor.
+    let off: u64 = 0
+    while off < room.len() {
+        let rem = room.len() - off
+        let take = if rem < 85 { rem } else { 85 }
+        assert !fr.push(room.view_of()[off..(off + take)])
+        off += take
+    }
+    fr.reset()
+    assert fr.frame_len == 0 && !fr.last_speech
+
+    // pause_ms > 2 * minimum_piece_ms must never underflow u64 or cut before piece_start.
+    let weird = PauseThresholds {
+        minimum_piece_ms: 100
+        pause_ms: 500
+        long_piece_ms: 200
+        long_piece_pause_ms: 500
+    }
+    let seg = PauseSegmenter.new(weird)
+    let buf: Vec<f32> = []
+    sdsp_push_noise(mut buf, 60, -70.0, mut seed)
+    sdsp_push_noise(mut buf, 140, -20.0, mut seed)
+    sdsp_push_noise(mut buf, 600, -70.0, mut seed)
+    seg.set_piece_start(0)
+    let out: [u64; 4] = [0, 0, 0, 0]
+    let cuts_found = seg.push_cuts(buf.view_of(), mut out)
+    for i in 0..cuts_found { assert out[i] <= seg.position }
+    assert cuts_found >= 1
+}
+
+test "pause cuts stop at capacity before advancing the next frame" {
+    let seg = PauseSegmenter.new(PauseThresholds {
+        minimum_piece_ms: 20
+        pause_ms: 20
+        long_piece_ms: 20
+        long_piece_pause_ms: 20
+    })
+    // Establish silence, then two speech/quiet pairs with a cut in each quiet frame.
+    let pcm: Vec<f32> = Vec.filled(5 * PAUSE_FRAME_SAMPLES, 0.0)
+    for i in 0..PAUSE_FRAME_SAMPLES {
+        let x: f32 = if (i & 1) == 0 { 0.5 } else { -0.5 }
+        pcm[PAUSE_FRAME_SAMPLES + i] = x
+        pcm[3 * PAUSE_FRAME_SAMPLES + i] = x
+    }
+    let out: Vec<u64> = Vec.filled(1, 0)
+    let os: [u64] = out.view_of_mut()
+    assert seg.push_cuts(pcm.view_of(), mut os[0..0]) == 0
+    assert seg.position == 0 && seg.frame_len == 0
+    assert seg.push_cuts(pcm.view_of(), mut os) == 1
+    assert out[0] == 800 && seg.position == 960 && seg.frame_len == 0
+    let os2: [u64] = out.view_of_mut()
+    assert seg.push_cuts(pcm.view_of()[960..1600], mut os2) == 1
+    assert out[0] == 1440 && seg.position == 1600
+}
+
+test "LiveVadEndpoint hysteresis, NaN guard and tail_settled grace timer" {
+    let ep = LiveVadEndpoint.new(0.5, -1.0, 0)
+    assert ep.frame_ms == 32
+    assert (ep.neg_threshold - 0.35).abs() < 0.0001
+    assert !ep.tail_settled(120)
+    assert ep.step(std.f32.NAN) == 0
+    assert ep.step(0.42) == 0
+    assert ep.step(0.80) == 1
+    assert ep.step(std.f32.NAN) == 1
+    assert ep.step(0.40) == 1
+    assert ep.step(0.10) == 0
+    assert !ep.tail_settled(120)
+    for _ in 0..3 { let _ = ep.step(0.05) }
+    assert ep.tail_settled(120)
+}
+
+test "vad_probs_to_segments validates parameters and pads tight gaps" {
+    let p = VadParams.silero_default()
+    let probs: [f32; 4] = [0.9, 0.9, 0.0, 0.9]
+    let s: [i64; 4] = [0, 0, 0, 0]
+    let e: [i64; 4] = [0, 0, 0, 0]
+    assert vad_probs_to_segments(probs, 2048, 0, p, mut s, mut e) == -3
+    assert vad_probs_to_segments(probs, -1, 512, p, mut s, mut e) == -3
+    let bad_thr = p
+    bad_thr.threshold = 1.5
+    assert vad_probs_to_segments(probs, 2048, 512, bad_thr, mut s, mut e) == -3
+    let bad_neg = p
+    bad_neg.neg_threshold = 0.8
+    assert vad_probs_to_segments(probs, 2048, 512, bad_neg, mut s, mut e) == -3
+
+    // Two segments separated by 512 samples with 30 ms (480 samples) pad each side -> midpoint split.
+    let tight = VadParams {
+        threshold: 0.5
+        neg_threshold: 0.35
+        min_speech_ms: 10
+        min_silence_ms: 0
+        speech_pad_ms: 30
+        max_speech_ms: 0
+        min_silence_at_max_speech_ms: 0
+        use_max_possible_silence: 1
+    }
+    let n = vad_probs_to_segments(probs, 2048, 512, tight, mut s, mut e)
+    assert n == 2
+    assert s[0] == 0 && e[0] == s[1] && e[1] == 2048
+}
+
+test "sim: vad_probs_to_segments produces ordered, non-overlapping, in-bounds segments" (seed: u64) {
+    let st = sdsp_lcg_next(seed ^ 0xd1b5_4a32_d192_ed03)
+    let n_probs = 1 + ((st >> 48) % 120)
+    let probs: Vec<f32> = Vec.with_capacity(n_probs)
+    for _ in 0..n_probs {
+        st = sdsp_lcg_next(st)
+        probs.push(((st >> 40) & 255).to_f32() / 255.0)
+    }
+    let frame_samples: i64 = 512
+    let n_samples = n_probs.to_i64() * frame_samples
+    let p = VadParams.silero_default()
+    p.min_speech_ms = ((seed % 5) * 64).to_u32()
+    p.min_silence_ms = ((seed % 4) * 64).to_u32()
+    p.speech_pad_ms = ((seed % 4) * 30).to_u32()
+    if (seed & 1) == 1 { p.max_speech_ms = 600 }
+    if (seed & 2) == 2 { p.use_max_possible_silence = 0 }
+    let s: Vec<i64> = Vec.filled(64, 0)
+    let e: Vec<i64> = Vec.filled(64, 0)
+    let ss: [i64] = s.view_of_mut()
+    let es: [i64] = e.view_of_mut()
+    let n = vad_probs_to_segments(probs.view_of(), n_samples, frame_samples, p, mut ss, mut es)
+    assert n >= 0
+    for i in 0..n.to_u64() {
+        assert s[i] >= 0 && e[i] <= n_samples && s[i] <= e[i]
+        if i > 0 { assert s[i] >= e[i - 1] }
+    }
+}
+
+test "vad_probs_to_segments guards overflow and extreme i64.MAX padding" {
+    let probs: Vec<f32> = [0.9]
+    let p = VadParams.silero_default()
+    let s: Vec<i64> = Vec.filled(4, 0)
+    let e: Vec<i64> = Vec.filled(4, 0)
+    let ss: [i64] = s.view_of_mut()
+    let es: [i64] = e.view_of_mut()
+    let n = vad_probs_to_segments(probs.view_of(), std.i64.MAX, std.i64.MAX, p, mut ss, mut es)
+    assert n == 1 && ss[0] == 0 && es[0] == std.i64.MAX
+
+    // Frame count inconsistent with n_samples (or overflowing frame_samples * last_i) is rejected.
+    let two: Vec<f32> = [0.9, 0.9]
+    assert vad_probs_to_segments(two.view_of(), std.i64.MAX, std.i64.MAX, p, mut ss, mut es) == -3
+    assert vad_probs_to_segments(two.view_of(), 100, 512, p, mut ss, mut es) == -3
+}
+
+test "LiveVadEndpoint clamps derived negative threshold to stay <= threshold" {
+    let ep = LiveVadEndpoint.new(0.005, -1.0, 32)
+    assert ep.neg_threshold <= ep.threshold
+    // Constant prob above threshold (0.007) must remain continuously in speech without oscillation.
+    for _ in 0..8 {
+        assert ep.step(0.007) == 1u32
+        assert ep.silence_ms == 0
+    }
+    // Non-finite inputs stay ordered and finite.
+    let ep_nan = LiveVadEndpoint.new(std.f32.NAN, std.f32.NAN, 0)
+    assert ep_nan.threshold == 0.5 && ep_nan.neg_threshold == 0.5 && ep_nan.frame_ms == 32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_declick_zero_alloc(
+    bright_bands: [ClickBand],
+    mid_bands: [ClickBand],
+    hollow_bands: [ClickBand],
+    flank_bands: [ClickBand],
+    constant_signal: [f32],
+    low_pass_kernel: [f32],
+) {
+    assert click_smooth(0.0) == 0.0
+    assert click_smooth(0.5) == 0.5
+    assert click_smooth(0.25) < click_smooth(0.5)
+    assert (click_smooth(0.25) + click_smooth(0.75) - 1.0).abs() < 1.0e-6
+    let gentle = click_settings(.Gentle)
+    let balanced = click_settings(.Balanced)
+    let strong = click_settings(.Strong)
+    assert gentle.floor_ratio > balanced.floor_ratio && balanced.floor_ratio > strong.floor_ratio
+    assert gentle.peak_ratio > balanced.peak_ratio && balanced.peak_ratio > strong.peak_ratio
+    assert gentle.mix > 0.5 && balanced.mix > gentle.mix && strong.mix > balanced.mix
+    assert bright_bands.len() > 62 && mid_bands.len() > 62
+    assert hollow_bands.len() > 62 && flank_bands.len() > 62
+    let bright_gap = click_gap(bright_bands, 32, strong)
+    assert bright_gap is .Some(gap) && gap.first == 30 && gap.end == 35 && gap.cutoff == 2_500.0
+    let mid_gap = click_gap(mid_bands, 32, strong)
+    assert mid_gap is .Some(gap) && gap.first == 30 && gap.end == 35 && gap.cutoff == 1_550.0
+    let hollow_gap = click_gap(hollow_bands, 32, strong)
+    assert hollow_gap is .Some(gap) && gap.first == 30 && gap.end == 35 && gap.cutoff == 850.0
+    assert click_gap(flank_bands, 32, strong) is .None
+    assert low_pass_kernel.len() >= 1 && low_pass_kernel.len() <= 33
+    assert constant_signal.len() > 32 + low_pass_kernel.len()
+    let filtered = click_low(constant_signal, 32, low_pass_kernel)
+    assert filtered.is_finite()
+    assert (filtered - 1.0).abs() < 1.0e-4
+}
+
+test "declick entry points perform zero heap allocations" {
+    let bright_bands: Vec<ClickBand> = Vec.with_capacity(64)
+    let mid_bands: Vec<ClickBand> = Vec.with_capacity(64)
+    let hollow_bands: Vec<ClickBand> = Vec.with_capacity(64)
+    let flank_bands: Vec<ClickBand> = Vec.with_capacity(64)
+    for index in 0..64 {
+        let high = if index == 32 { 1_000.0 } else { 0.1 }
+        bright_bands.push(ClickBand { high, slope: 100.0, full: 0.001 })
+        mid_bands.push(ClickBand { high, slope: 200.0, full: 0.001 })
+        hollow_bands.push(ClickBand { high, slope: 400.0, full: 0.001 })
+        let flank_high = if index == 32 {
+            1_000.0
+        } else if index == 31 {
+            1_500.0
+        } else {
+            0.1
+        }
+        flank_bands.push(ClickBand { high: flank_high, slope: 100.0, full: 0.001 })
+    }
+    let constant_signal: Vec<f32> = Vec.filled(64, 1.0)
+    let low_pass_kernel = click_kernel(2_500.0, 16_000)
+    exercise_declick_zero_alloc(
+        bright_bands.view_of(),
+        mid_bands.view_of(),
+        hollow_bands.view_of(),
+        flank_bands.view_of(),
+        constant_signal.view_of(),
+        low_pass_kernel.view_of(),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_pause_zero_alloc(
+    quiet_frame: [f32],
+    mid_frame: [f32],
+    loud_frame: [f32],
+    silent_frame: [f32],
+    speech_pcm: [f32],
+    mut cut_slots: [u64],
+    mut framer: SpeechFramer,
+    mut cut_segmenter: PauseSegmenter,
+    mut push_segmenter: PauseSegmenter,
+    mut dictation_segmenter: PauseSegmenter,
+    mut short_piece_segmenter: PauseSegmenter,
+    mut long_piece_segmenter: PauseSegmenter,
+) {
+    assert quiet_frame.len() >= PAUSE_FRAME_SAMPLES
+    assert mid_frame.len() >= PAUSE_FRAME_SAMPLES
+    assert loud_frame.len() >= PAUSE_FRAME_SAMPLES
+    assert silent_frame.len() >= PAUSE_FRAME_SAMPLES
+    assert short_piece_segmenter.frame.len() >= PAUSE_FRAME_SAMPLES
+    assert long_piece_segmenter.frame.len() >= PAUSE_FRAME_SAMPLES
+    assert pause_ms_to_samples(1_000) == PAUSE_SAMPLE_RATE
+    assert pause_ms_to_samples(20) == PAUSE_FRAME_SAMPLES
+    assert pause_ms_to_samples(0) == 0
+    let default_thresholds = PauseThresholds.default()
+    let dictation_thresholds = PauseThresholds.dictation()
+    let meeting_thresholds = PauseThresholds.meeting()
+    assert default_thresholds.minimum_piece_ms < default_thresholds.long_piece_ms
+    assert default_thresholds.long_piece_pause_ms < default_thresholds.pause_ms
+    assert dictation_thresholds.minimum_piece_ms > default_thresholds.minimum_piece_ms
+    assert dictation_thresholds.pause_ms > default_thresholds.pause_ms
+    assert dictation_thresholds.long_piece_ms > default_thresholds.long_piece_ms
+    assert meeting_thresholds.minimum_piece_ms == default_thresholds.minimum_piece_ms
+    assert meeting_thresholds.pause_ms == default_thresholds.pause_ms
+    assert meeting_thresholds.long_piece_ms == default_thresholds.long_piece_ms
+    assert meeting_thresholds.long_piece_pause_ms > default_thresholds.long_piece_pause_ms
+    assert SpeechFrames.quiet_at(-58.0, -60.0)
+    assert !SpeechFrames.quiet_at(-55.0, -60.0)
+    assert SpeechFrames.quiet_at(-72.0, -95.0)
+    assert !SpeechFrames.quiet_at(-69.0, -95.0)
+    let measured = SpeechFrames.new()
+    let (quiet_level, seeded_floor) = measured.measure(quiet_frame)
+    assert measured.has_floor == 1
+    assert (seeded_floor - quiet_level).abs() < 1.0e-5
+    assert measured.floor_db == seeded_floor
+    let (loud_level, rising_floor) = measured.measure(loud_frame)
+    assert loud_level > quiet_level
+    assert (rising_floor - seeded_floor - PAUSE_FLOOR_RISE_DB_PER_FRAME).abs() < 1.0e-4
+    assert measured.floor_db == rising_floor
+    let (silent_level, clamped_floor) = measured.measure(silent_frame)
+    assert silent_level < quiet_level
+    assert (clamped_floor - PAUSE_LOWEST_FLOOR_DB).abs() < 1.0e-6
+    assert measured.floor_db == clamped_floor
+    let classifier = SpeechFrames.new()
+    let quiet_levels = classifier.classify(quiet_frame)
+    assert quiet_levels.quiet && !quiet_levels.speech
+    let mid_levels = classifier.classify(mid_frame)
+    assert !mid_levels.quiet && !mid_levels.speech
+    let loud_levels = classifier.classify(loud_frame)
+    assert loud_levels.speech && !loud_levels.quiet
+    let speech_detector = SpeechFrames.new()
+    assert !speech_detector.is_speech(quiet_frame)
+    assert speech_detector.is_speech(loud_frame)
+    let half_frame = PAUSE_FRAME_SAMPLES / 2
+    let quarter_frame = PAUSE_FRAME_SAMPLES / 4
+    assert !framer.push(quiet_frame[0..half_frame])
+    assert framer.frame_len == half_frame
+    assert !framer.push(quiet_frame[half_frame..PAUSE_FRAME_SAMPLES])
+    assert framer.frame_len == 0 && !framer.last_speech
+    assert !framer.push(loud_frame[0..half_frame])
+    assert framer.frame_len == half_frame
+    assert framer.push(loud_frame[half_frame..PAUSE_FRAME_SAMPLES])
+    assert framer.frame_len == 0 && framer.last_speech
+    assert framer.push(quiet_frame[0..half_frame])
+    assert framer.frame_len == half_frame
+    assert !framer.push(quiet_frame[half_frame..PAUSE_FRAME_SAMPLES])
+    assert framer.frame_len == 0 && !framer.last_speech
+    assert framer.push(loud_frame)
+    assert framer.frame_len == 0 && framer.last_speech
+    assert framer.push(quiet_frame[0..quarter_frame])
+    assert framer.frame_len == quarter_frame && framer.last_speech
+    let retained_floor = framer.speech.floor_db
+    assert retained_floor > PAUSE_LOWEST_FLOOR_DB && retained_floor < 0.0
+    framer.reset()
+    assert framer.frame_len == 0 && !framer.last_speech
+    assert framer.speech.floor_db == retained_floor
+    let written = cut_segmenter.push_cuts(speech_pcm, mut cut_slots)
+    assert written == 1
+    assert written <= cut_slots.len()
+    let first_cut = cut_slots[0]
+    assert first_cut >= pause_ms_to_samples(3_500)
+    assert first_cut <= pause_ms_to_samples(3_700)
+    assert cut_segmenter.position == speech_pcm.len()
+    cut_segmenter.set_piece_start(cut_segmenter.position + PAUSE_FRAME_SAMPLES)
+    assert cut_segmenter.piece_start == cut_segmenter.position
+    assert cut_segmenter.silent_frames == 0 && !cut_segmenter.heard_speech
+    cut_segmenter.silent_frames = 3
+    cut_segmenter.heard_speech = true
+    cut_segmenter.set_piece_start(PAUSE_FRAME_SAMPLES)
+    assert cut_segmenter.piece_start == PAUSE_FRAME_SAMPLES
+    assert cut_segmenter.silent_frames == 0 && !cut_segmenter.heard_speech
+    let push_cut = push_segmenter.push(speech_pcm)
+    assert push_cut is .Some(cut_sample)
+        && cut_sample >= pause_ms_to_samples(3_500)
+        && cut_sample <= pause_ms_to_samples(3_700)
+    assert push_segmenter.position == speech_pcm.len()
+    assert dictation_segmenter.push(speech_pcm) is .None
+    let third_frame_midpoint = 2 * PAUSE_FRAME_SAMPLES + PAUSE_FRAME_SAMPLES / 2
+    let _ = std.slice.copy_from(mut short_piece_segmenter.frame.view_of_mut(), quiet_frame)
+    assert pause_complete_frame(mut short_piece_segmenter) is .None
+    assert short_piece_segmenter.position == PAUSE_FRAME_SAMPLES
+    assert !short_piece_segmenter.heard_speech
+    let _ = std.slice.copy_from(mut short_piece_segmenter.frame.view_of_mut(), loud_frame)
+    assert pause_complete_frame(mut short_piece_segmenter) is .None
+    assert short_piece_segmenter.position == 2 * PAUSE_FRAME_SAMPLES
+    assert short_piece_segmenter.heard_speech
+    let _ = std.slice.copy_from(mut short_piece_segmenter.frame.view_of_mut(), quiet_frame)
+    assert pause_complete_frame(mut short_piece_segmenter) is .Some(short_cut) && short_cut == third_frame_midpoint
+    assert short_piece_segmenter.position == 3 * PAUSE_FRAME_SAMPLES
+    assert short_piece_segmenter.piece_start == third_frame_midpoint
+    assert short_piece_segmenter.silent_frames == 0
+    assert !short_piece_segmenter.heard_speech
+    let _ = std.slice.copy_from(mut long_piece_segmenter.frame.view_of_mut(), quiet_frame)
+    assert pause_complete_frame(mut long_piece_segmenter) is .None
+    let _ = std.slice.copy_from(mut long_piece_segmenter.frame.view_of_mut(), loud_frame)
+    assert pause_complete_frame(mut long_piece_segmenter) is .None
+    let _ = std.slice.copy_from(mut long_piece_segmenter.frame.view_of_mut(), quiet_frame)
+    assert pause_complete_frame(mut long_piece_segmenter) is .Some(long_cut) && long_cut == third_frame_midpoint
+    assert long_piece_segmenter.position == 3 * PAUSE_FRAME_SAMPLES
+    assert long_piece_segmenter.piece_start == third_frame_midpoint
+}
+
+test "pause entry points perform zero heap allocations" {
+    let seed: u32 = 53
+    let quiet_frame: Vec<f32> = []
+    sdsp_push_noise(mut quiet_frame, 20, -60.0, mut seed)
+    let mid_frame: Vec<f32> = []
+    sdsp_push_noise(mut mid_frame, 20, -52.0, mut seed)
+    let loud_frame: Vec<f32> = []
+    sdsp_push_noise(mut loud_frame, 20, -20.0, mut seed)
+    let silent_frame: Vec<f32> = Vec.filled(PAUSE_FRAME_SAMPLES, 0.0)
+    let speech_pcm: Vec<f32> = []
+    sdsp_push_noise(mut speech_pcm, 100, -60.0, mut seed)
+    sdsp_push_noise(mut speech_pcm, 3_200, -20.0, mut seed)
+    sdsp_push_noise(mut speech_pcm, 800, -60.0, mut seed)
+    let cut_slots: [u64; 4] = [0; 4]
+    let framer = SpeechFramer.new()
+    let cut_segmenter = PauseSegmenter.default()
+    let push_segmenter = PauseSegmenter.default()
+    let dictation_segmenter = PauseSegmenter.for_dictation()
+    let short_piece_segmenter = PauseSegmenter.new(PauseThresholds {
+        minimum_piece_ms: 20
+        pause_ms: 20
+        long_piece_ms: 100
+        long_piece_pause_ms: 40
+    })
+    let long_piece_segmenter = PauseSegmenter.new(PauseThresholds {
+        minimum_piece_ms: 20
+        pause_ms: 40
+        long_piece_ms: 20
+        long_piece_pause_ms: 20
+    })
+    exercise_pause_zero_alloc(
+        quiet_frame.view_of(),
+        mid_frame.view_of(),
+        loud_frame.view_of(),
+        silent_frame.view_of(),
+        speech_pcm.view_of(),
+        mut cut_slots,
+        mut framer,
+        mut cut_segmenter,
+        mut push_segmenter,
+        mut dictation_segmenter,
+        mut short_piece_segmenter,
+        mut long_piece_segmenter,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_vad_zero_alloc() {
+    let defaults = VadParams.silero_default()
+    assert defaults.threshold > 0.0 && defaults.threshold < 1.0
+    assert defaults.neg_threshold < 0.0
+    assert defaults.min_speech_ms > defaults.min_silence_ms
+    assert defaults.speech_pad_ms > 0
+    assert defaults.max_speech_ms == 0
+    assert defaults.min_silence_at_max_speech_ms > 0
+    assert defaults.use_max_possible_silence != 0
+    assert vad_floor_div2(0) == 0
+    assert vad_floor_div2(5) == 2
+    assert vad_floor_div2(4) == 2
+    assert vad_floor_div2(-1) == -1
+    assert vad_floor_div2(-4) == -2
+    assert vad_floor_div2(-5) == -3
+    let derived = LiveVadEndpoint.new(0.5, -1.0, 0)
+    assert derived.frame_ms == 32
+    assert derived.threshold == 0.5
+    assert (derived.neg_threshold - 0.35).abs() < 1.0e-4
+    assert derived.in_speech == 0 && derived.saw_speech == 0
+    let clamped = LiveVadEndpoint.new(0.005, -1.0, 16)
+    assert clamped.frame_ms == 16
+    assert clamped.neg_threshold <= clamped.threshold
+    assert clamped.neg_threshold >= 0.0
+    let high_threshold = LiveVadEndpoint.new(1.5, 0.2, 16)
+    assert high_threshold.threshold == 1.0
+    assert high_threshold.neg_threshold == 0.2
+    let clamped_negative = LiveVadEndpoint.new(0.5, 0.9, 16)
+    assert clamped_negative.neg_threshold == clamped_negative.threshold
+    let non_finite = LiveVadEndpoint.new(std.f32.NAN, std.f32.NAN, 0)
+    assert non_finite.threshold == 0.5
+    assert non_finite.neg_threshold == non_finite.threshold
+    assert non_finite.frame_ms == 32
+    let endpoint = LiveVadEndpoint.new(0.5, -1.0, 32)
+    assert endpoint.step(std.f32.NAN) == 0
+    assert endpoint.silence_ms == 0
+    assert endpoint.step(0.2) == 0
+    assert endpoint.silence_ms == 32
+    assert !endpoint.tail_settled(32)
+    assert endpoint.step(0.8) == 1
+    assert endpoint.saw_speech != 0 && endpoint.speech_ms == 32 && endpoint.silence_ms == 0
+    assert !endpoint.tail_settled(0)
+    assert endpoint.step(0.4) == 1
+    assert endpoint.speech_ms == 64 && endpoint.silence_ms == 0
+    assert endpoint.step(0.1) == 0
+    assert endpoint.silence_ms == 32
+    assert !endpoint.tail_settled(64)
+    assert endpoint.step(0.05) == 0
+    assert endpoint.silence_ms == 64
+    assert endpoint.tail_settled(64)
+}
+
+test "vad entry points perform zero heap allocations" {
+    exercise_vad_zero_alloc()
+}

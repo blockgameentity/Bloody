@@ -1,0 +1,2091 @@
+/// Concurrent loading cache (`Loading<K, V, E>`) with single-flight miss coalescing,
+/// opt-in stale-while-revalidate (SWR), and negative-cache failure backoff.
+///
+/// Built over [[Cache]] (`Cache<K, u32>`) paired with a linear-safe `Vec` slot arena so
+/// zero-copy `std.sync.Shared<V>` handles can be evicted without requiring `V: Clone` or
+/// `V: Copy`. A single capacity-1 `std.sync.Channel` paired with an uncancellable 1-permit
+/// `std.sync.Semaphore` (`try_recv`/`try_send` under the permit) guards both the index and
+/// the in-flight table by transferring exclusive ownership of the state token, so
+/// transitioning from a cache miss to claiming a flight has no race window, lock operations
+/// never fail on task-scope cancellation, and generic `Eq`/`Hash`/`Clone` bounds work
+/// without closure-lifting limits (in `v0.0.19`, closure expansion rejects generic `Eq` + `Hash`
+/// calls inside `Mutex.with` / `Semaphore.with_permit` callbacks).
+/// Load closures, `now` callbacks, `WaitFlag.wait_cancel` waits, and all `Shared<V>` and
+/// call-state releases run strictly outside the state critical section; `K.Eq` and `K.Hash`
+/// execute while holding the state permit (see **Security & Limitations** below).
+///
+/// Pure Blood (`caps: []`): all timestamps are supplied explicitly by the caller (`now_ns`
+/// or `now: () -> u64`).
+///
+/// ## Error Handling
+///
+/// Because `fails { ... }` accepts only non-generic nominal definitions, [[Loading.get]] and
+/// [[Loading.get_weighted]] return `std.Result<std.sync.Shared<V>, E>` for loader and cached
+/// negative errors (matching `load: K -> std.Result<V, E>`) and declare
+/// `fails { std.tasks.Cancelled }` so cancellation is never collapsed into `E` or cached.
+///
+/// ## Timestamp Contract
+///
+/// - Foreground [[Loading.get]] and [[Loading.get_weighted]] evaluate lookup freshness,
+///   `ttl_ns`, `stale_ns`, and `retry_ns` against the single caller-supplied `now_ns` snapshot
+///   (not wall-clock completion time).
+/// - Background [[Loading.run_refresher]] and [[Loading.run_refresher_weighted]] invoke
+///   `now()` after `load` returns and measure `ttl_ns`, `stale_ns`, and `retry_ns` from that
+///   completion timestamp.
+///
+/// ## Security & Limitations
+///
+/// - **Not HashDoS-resistant:** Like `std.Map` and [[Cache]], `Loading` uses unseeded
+///   hashing. Do not expose untrusted internet-controlled keys without an outer seeded hash
+///   or key-domain boundary.
+/// - **Traps skip `defer`:** `load`, `now`, `K.Eq`, and `K.Hash` must all return normally
+///   (report loader failures via `std.Result.Err`, not trap). A trap inside `load` or `now`
+///   leaves the in-flight slot unreleased and any coalesced waiters parked (and skips worker
+///   teardown). Because `Loading` acquires a raw uncancellable `Semaphore` permit (required in
+///   `v0.0.19` since `Mutex.with` / `Semaphore.with_permit` reject generic `Eq` + `Hash` calls
+///   inside their closures) and executes `K.Eq` and `K.Hash` while holding it, a trap escaping
+///   user-defined `K.Eq` or `K.Hash` across a recoverable `@export` boundary leaves the permit
+///   unreleased and wedges subsequent calls on that `Loading` instance. (`std.Clone` is
+///   compiler-derived in Blood and cannot execute user code.)
+/// - **Key & callback contracts:** `K.Eq` and `K.Hash` must be deterministic, consistent,
+///   non-reentrant, and non-trapping (matching [[Cache]] and `std.Map`). Neither `load` nor
+///   `now` may directly or indirectly wait on a flight whose completion depends on that callback
+///   returning (including same-key lookups from `load` or `now` and cyclic dependencies across
+///   keys).
+namespace cache
+
+/// Configuration for [[Loading]].
+///
+/// At least one of `max_entries` or `max_weight` must be non-zero, and `max_entries` must
+/// not exceed [[MAX_ENTRIES]] (matching [[Config.validate]]).
+@derive(Eq, Show, Copy)
+pub struct Loading.Config {
+    /// Maximum number of live cached entries (`0` = no explicit count limit when
+    /// `max_weight > 0`, still capped at [[MAX_ENTRIES]]).
+    pub max_entries: u64 = 0,
+    /// Maximum sum of live entry weights (`0` = disabled). In weight-only mode
+    /// (`max_entries == 0`), a returned weight of `0` is charged as `1` so retained entries
+    /// remain strictly bounded by `max_weight`. Negative-cache failure entries carry weight `1`
+    /// when weighted capacity is enabled.
+    pub max_weight: u64 = 0,
+    /// Eviction and admission policy ([[Policy.Lru]] by default).
+    pub policy: Policy = Policy.Lru,
+    /// Freshness duration in nanoseconds measured from the commit timestamp (`now_ns` for
+    /// foreground loads, `now()` after `load` for background refreshes). `0` marks stored
+    /// values immediately stale even under backwards clocks (or uncached when `stale_ns == 0`).
+    pub ttl_ns: u64,
+    /// Additional duration in nanoseconds past `ttl_ns` during which a stale value may still
+    /// be served while refreshing (`0` = opt-out, hard TTL expiry).
+    pub stale_ns: u64 = 0,
+    /// Negative-cache duration for failed loads and retry backoff for failed stale refreshes
+    /// in nanoseconds (`0` = disabled). If a failed stale refresh's backoff extends past the
+    /// stale window, the stale value is still served until it expires and the failure is served
+    /// as a cached negative error for the remainder of `retry_ns`. Due stale-to-negative
+    /// transitions run eagerly before subsequent inserts (and lazily on read of that key): a
+    /// retained failure is charged weight `1` without recording an extra cache hit (preserving
+    /// LRU recency and TinyLFU frequency on eager flush; weight growth from `0` to `1` may still
+    /// trigger ordinary segment rebalancing or capacity eviction) and the expired value is detached
+    /// for release outside the state lock; if retry backoff has also elapsed, the entry is removed
+    /// instead.
+    pub retry_ns: u64 = 0,
+    /// Capacity of the bounded background refresh queue drained by [[Loading.run_refresher]]
+    /// (`0` disables the background queue so stale entries refresh inline even when `stale_ns > 0`).
+    pub refresh_queue: u64 = 256,
+}
+
+/// Cumulative operation counters for [[Loading]].
+///
+/// Each non-cancelled [[Loading.get]] / [[Loading.get_weighted]] increments exactly one of
+/// `hits_fresh`, `hits_stale`, `hits_negative`, `misses`, or `coalesced`. A pre-cancelled
+/// lookup fails immediately without mutating cache state, counters, or refresh queues; a
+/// waiter that joins a running flight and is cancelled while parked still counts toward
+/// `coalesced`.
+@derive(Eq, Show)
+pub struct Loading.Stats {
+    /// Lookups answered directly from a fresh cached value.
+    pub hits_fresh: u64,
+    /// Lookups that hit a stale cached value (including the caller that performs an inline
+    /// refresh when no background refresher is running).
+    pub hits_stale: u64,
+    /// Lookups answered from a cached negative failure within `retry_ns`.
+    pub hits_negative: u64,
+    /// Cache misses (or expired entries) that initiated a new leader load.
+    pub misses: u64,
+    /// Cache misses (or expired entries) that joined an already-running in-flight load.
+    pub coalesced: u64,
+    /// Total loader invocations that returned `Result.Ok` (including background refreshes).
+    pub loads_ok: u64,
+    /// Total loader invocations that returned `Result.Err` (including background refreshes).
+    pub loads_err: u64,
+    /// Stale refreshes successfully enqueued onto the background refresh channel.
+    pub refreshes_queued: u64,
+    /// Stale refreshes skipped because the background refresh queue was full.
+    pub refreshes_dropped: u64,
+}
+
+/// One stored arena slot in [[LoadingState]].
+///
+/// Deadlines use `Option<u64>` where `.None` represents a sum that overflowed `u64` (never
+/// expires), matching [[Cache]]'s custom-TTL heap and keeping `now_ns = std.u64.MAX` exact.
+priv enum LoadingEntry<V, E> {
+    Value {
+        value: std.sync.Shared<V>,
+        fresh_until: Option<u64>,
+        stale_until: Option<u64>,
+        next_refresh_ns: Option<u64>,
+        weight: u64,
+        last_err: Option<E>,
+        seq: u64,
+    },
+    Failure {
+        err: E,
+        until: Option<u64>,
+        seq: u64,
+    },
+}
+
+/// Shared rendezvous block for one actively running load.
+///
+/// Under the raw uncancellable 1-permit `sem`, the leader writes the single
+/// `Result<Shared<V>, E>` token into the capacity-1 channel via `try_send` strictly before
+/// notifying `done`. Each waiter awaits `done`, acquires `sem`, borrows the token via
+/// `try_recv`, clones/shares the outcome, returns the token via `try_send`, and releases `sem`.
+/// Only `Shared.share`, compiler-derived `E.clone()` (which cannot run user code in Blood), and
+/// channel `try_recv`/`try_send` run under `sem` (no `K.Eq` or `K.Hash`); a trap across a
+/// recoverable `@export` boundary while holding `sem` would still leave the permit stranded.
+/// The last handle to release `owner` drains and disposes the token.
+priv struct LoadingCall<V, E> {
+    priv done: std.sync.Shared<std.sync.WaitFlag>,
+    priv sem: std.sync.Shared<std.sync.Semaphore>,
+    priv rx: std.sync.Receiver<std.Result<std.sync.Shared<V>, E>>,
+    priv tx: std.sync.Sink<std.Result<std.sync.Shared<V>, E>>,
+    priv owner: std.sync.Shared<std.sync.Channel<std.Result<std.sync.Shared<V>, E>>>,
+}
+
+/// One entry in the in-flight table.
+///
+/// Only `Running` flights own a [[LoadingCall]] that callers may wait on. A `Queued` refresh
+/// sitting in `refresh_ch` never holds a waiter; a caller arriving past `stale_until` replaces
+/// `Queued` with a fresh `Running` flight and runs the load itself, and the refresher later
+/// skips the stale `gen`.
+priv enum LoadingFlight<V, E> {
+    Queued {
+        gen: u64,
+    },
+    Running {
+        gen: u64,
+        seq: u64,
+        call: LoadingCall<V, E>,
+    },
+}
+
+/// Queued stale refresh sent to [[Loading.run_refresher]].
+@derive(Copy)
+priv struct LoadingRefreshItem<K> {
+    priv key: K,
+    priv gen: u64,
+}
+
+/// Min-heap node scheduling an eager stale-`Value` to weight-1 `Failure` transition (or removal
+/// once `next_refresh_ns` has also passed) when `stale_until` is reached before an insert.
+/// Lazily invalidated via `(slot, seq, stale_until)` and compacted inside `loading_pending_push`.
+@derive(Copy)
+priv struct PendingNegative<K> {
+    priv stale_until: u64,
+    priv slot: u32,
+    priv seq: u64,
+    priv key: K,
+}
+
+priv struct LoadingState<K, V, E> {
+    priv index: Cache<K, u32>,
+    priv entries: Vec<Option<LoadingEntry<V, E>>>,
+    priv free_entries: Vec<u32>,
+    priv pending_negatives: Vec<PendingNegative<K>>,
+    priv flight_index: Map<K, u32>,
+    priv flights: Vec<Option<LoadingFlight<V, E>>>,
+    priv flight_keys: Vec<Option<K>>,
+    priv free_flights: Vec<u32>,
+    priv next_gen: u64,
+    priv next_seq: u64,
+    priv refresher_count: u64,
+    priv closed: bool,
+    priv hits_fresh: u64,
+    priv hits_stale: u64,
+    priv hits_negative: u64,
+    priv misses: u64,
+    priv coalesced: u64,
+    priv loads_ok: u64,
+    priv loads_err: u64,
+    priv refreshes_queued: u64,
+    priv refreshes_dropped: u64,
+}
+
+/// Owns the underlying channels until the last [[Loading]] handle is released.
+priv struct LoadingChannels<K, V, E> {
+    priv state_ch: std.sync.Channel<LoadingState<K, V, E>>,
+    priv refresh_ch: Option<std.sync.Channel<LoadingRefreshItem<K>>>,
+}
+
+/// Reference-counted, thread-safe loading cache.
+///
+/// Structurally linear: clone handles with [[Loading.share]] and consume every handle with
+/// [[Loading.release]]. The last release frees all cached values, in-flight call states, and
+/// any buffered refresh items.
+///
+/// `K.Eq` and `K.Hash` run while holding the internal raw `Semaphore` permit (required in
+/// `v0.0.19` because `Mutex.with` / `Semaphore.with_permit` reject generic `Eq` + `Hash` calls
+/// inside their closures; `std.Clone` is compiler-derived and cannot run user code). They must
+/// be deterministic, consistent, non-reentrant, and non-trapping: a trap escaping `K.Eq` or
+/// `K.Hash` across a recoverable `@export` boundary leaves the permit stranded and wedges
+/// subsequent calls on this cache.
+pub struct Loading<K, V, E> {
+    priv config: Loading.Config,
+    priv state_sem: std.sync.Shared<std.sync.Semaphore>,
+    priv state_rx: std.sync.Receiver<LoadingState<K, V, E>>,
+    priv state_tx: std.sync.Sink<LoadingState<K, V, E>>,
+    priv refresh_rx: Option<std.sync.Receiver<LoadingRefreshItem<K>>>,
+    priv refresh_tx: Option<std.sync.Sink<LoadingRefreshItem<K>>>,
+    priv owner: std.sync.Shared<LoadingChannels<K, V, E>>,
+}
+
+/// Outcome of the locked planning step for [[Loading.get]] / [[Loading.get_weighted]].
+priv enum LoadingPlan<V, E> {
+    Hit { value: std.sync.Shared<V> },
+    Fail { err: E },
+    Cancelled,
+    Wait { call: LoadingCall<V, E> },
+    Lead {
+        call: LoadingCall<V, E>,
+        gen: u64,
+        seq: u64,
+        stale: Option<std.sync.Shared<V>>,
+    },
+}
+
+/// Outcome of inspecting a queued refresh item inside [[Loading.run_refresher]].
+priv enum LoadingRefreshStart<V, E> {
+    Stop,
+    Skip,
+    Run {
+        call: LoadingCall<V, E>,
+        seq: u64,
+    },
+}
+
+/// Result of inspecting a single stored [[LoadingEntry]] during planning.
+priv enum LoadingLookup<V, E> {
+    Empty,
+    Expired,
+    Fresh { value: std.sync.Shared<V> },
+    Stale { value: std.sync.Shared<V>, can_refresh: bool },
+    Negative { err: E },
+}
+
+// ---- Timestamp, sequence, and channel-token helpers ----
+
+@inline
+priv fn loading_deadline_add(base: u64, span: u64) -> Option<u64> {
+    if span > std.u64.MAX - base {
+        .None
+    } else {
+        .Some(base + span)
+    }
+}
+
+@inline
+priv fn loading_deadline_add_opt(base: Option<u64>, span: u64) -> Option<u64> {
+    match base {
+        .None => .None,
+        .Some(t) => loading_deadline_add(t, span),
+    }
+}
+
+@inline
+priv fn loading_deadline_passed(now_ns: u64, deadline: Option<u64>) -> bool {
+    match deadline {
+        .None => false,
+        .Some(t) => now_ns >= t,
+    }
+}
+
+@inline
+priv fn loading_deadline_after(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .None => b is .Some(_),
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => x > y,
+        },
+    }
+}
+
+@inline
+priv fn loading_custom_ttl(now_ns: u64, deadline: Option<u64>) -> (bool, u64) {
+    match deadline {
+        .None => (false, 0u64),
+        .Some(t) => (true, t - now_ns),
+    }
+}
+
+@inline
+priv fn loading_next_nonzero(mut counter: u64) -> u64 {
+    let cur: u64 = counter
+    counter = if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+    cur
+}
+
+@inline
+@overflow(wrap)
+priv fn loading_key_m32<K: Eq + Hash>(key: K) -> u64 {
+    mix_hash(std.Hash.hash(key)).to_u32().to_u64()
+}
+
+priv fn loading_clone_receiver<T: ?Discard + std.Portable>(
+    ch: std.sync.Channel<T>,
+) -> std.sync.Receiver<T> {
+    std.sync.Channel.with_receiver<T, std.sync.Receiver<T>>(ch, |r: std.sync.Receiver<T>| -> std.sync.Receiver<T> {
+        std.sync.Receiver.share<T>(r)
+    })
+}
+
+priv fn loading_trap(ok: bool) requires ok {}
+
+priv fn loading_flag_notify(done: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(done, |f: std.sync.WaitFlag| {
+        f.notify_all()
+    })
+}
+
+priv fn loading_flag_wait_cancel(done: std.sync.Shared<std.sync.WaitFlag>) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(done, |f: std.sync.WaitFlag| -> bool {
+        f.wait_cancel(.None)
+    })
+}
+
+/// Acquires the raw uncancellable 1-permit semaphore. Callers must never let a user callback
+/// trap before calling `loading_sem_release`: inside a recoverable `@export` boundary a trap
+/// bypasses `defer` and leaves the permit stranded.
+priv fn loading_sem_acquire(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(sem, |s: std.sync.Semaphore| {
+        s.acquire(1u64)
+    })
+}
+
+priv fn loading_sem_release(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(sem, |s: std.sync.Semaphore| {
+        s.release(1u64)
+    })
+}
+
+// ---- Linear disposal helpers (always called outside the state token) ----
+
+priv fn loading_release_res<V: std.Portable + std.Shareable, E: std.Portable>(
+    move res: std.Result<std.sync.Shared<V>, E>,
+) {
+    match move res {
+        .Ok(sv) => std.sync.Shared.release<V>(move sv),
+        .Err(_) => (),
+    }
+}
+
+priv fn loading_dispose_call_ch<V: std.Portable + std.Shareable, E: std.Portable>(
+    move ch: std.sync.Channel<std.Result<std.sync.Shared<V>, E>>,
+) {
+    std.sync.Channel.close_drain<std.Result<std.sync.Shared<V>, E>>(
+        move ch,
+        |move item: std.Result<std.sync.Shared<V>, E>| {
+            loading_release_res<V, E>(move item)
+        },
+    )
+}
+
+priv fn loading_new_call<V: std.Portable + std.Shareable, E: std.Portable>() -> LoadingCall<V, E> {
+    let ch = std.sync.Channel.new<std.Result<std.sync.Shared<V>, E>>(1u64)
+    let rx = loading_clone_receiver<std.Result<std.sync.Shared<V>, E>>(ch)
+    let tx = std.sync.Channel.sink<std.Result<std.sync.Shared<V>, E>>(ch)
+    LoadingCall<V, E> {
+        done: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        sem: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)),
+        rx: move rx,
+        tx: move tx,
+        owner: std.sync.Shared.new<std.sync.Channel<std.Result<std.sync.Shared<V>, E>>>(move ch),
+    }
+}
+
+priv fn loading_share_call<V: std.Portable + std.Shareable, E: std.Portable>(
+    call: LoadingCall<V, E>,
+) -> LoadingCall<V, E> {
+    LoadingCall<V, E> {
+        done: std.sync.Shared.share<std.sync.WaitFlag>(call.done),
+        sem: std.sync.Shared.share<std.sync.Semaphore>(call.sem),
+        rx: std.sync.Receiver.share<std.Result<std.sync.Shared<V>, E>>(call.rx),
+        tx: std.sync.Sink.share<std.Result<std.sync.Shared<V>, E>>(call.tx),
+        owner: std.sync.Shared.share<std.sync.Channel<std.Result<std.sync.Shared<V>, E>>>(call.owner),
+    }
+}
+
+/// Releases `done`, `sem`, `rx`, and `tx` strictly before `owner`, so when `owner`'s
+/// reference count drops from 1 to 0, zero sibling `Receiver` or `Sink` handles remain alive.
+priv fn loading_release_call<V: std.Portable + std.Shareable, E: std.Portable>(
+    move call: LoadingCall<V, E>,
+) {
+    let LoadingCall { done, sem, rx, tx, owner } = move call
+    std.sync.Shared.release<std.sync.WaitFlag>(move done)
+    std.sync.Shared.release<std.sync.Semaphore>(move sem)
+    std.sync.Receiver.release<std.Result<std.sync.Shared<V>, E>>(move rx)
+    std.sync.Sink.release<std.Result<std.sync.Shared<V>, E>>(move tx)
+    std.sync.Shared.release_with<std.sync.Channel<std.Result<std.sync.Shared<V>, E>>>(
+        move owner,
+        |move ch: std.sync.Channel<std.Result<std.sync.Shared<V>, E>>| {
+            loading_dispose_call_ch<V, E>(move ch)
+        },
+    )
+}
+
+priv fn loading_release_vals<V: std.Portable + std.Shareable>(move vals: Vec<std.sync.Shared<V>>) {
+    for sv in move vals {
+        std.sync.Shared.release<V>(move sv)
+    }
+}
+
+priv fn loading_release_calls<V: std.Portable + std.Shareable, E: std.Portable>(
+    move calls: Vec<LoadingCall<V, E>>,
+) {
+    for call in move calls {
+        loading_release_call<V, E>(move call)
+    }
+}
+
+priv fn loading_release_entry_opt<V: std.Portable + std.Shareable, E: std.Portable>(
+    move opt: Option<LoadingEntry<V, E>>,
+) {
+    match move opt {
+        .Some(entry) => match move entry {
+            .Value { value, .. } => std.sync.Shared.release<V>(move value),
+            .Failure { .. } => (),
+        },
+        .None => (),
+    }
+}
+
+priv fn loading_release_flight_opt<V: std.Portable + std.Shareable, E: std.Portable>(
+    move opt: Option<LoadingFlight<V, E>>,
+) {
+    match move opt {
+        .Some(flight) => match move flight {
+            .Queued { .. } => (),
+            .Running { call, .. } => loading_release_call<V, E>(move call),
+        },
+        .None => (),
+    }
+}
+
+priv fn loading_release_opt_val<V: std.Portable + std.Shareable>(move opt: Option<std.sync.Shared<V>>) {
+    match move opt {
+        .Some(sv) => std.sync.Shared.release<V>(move sv),
+        .None => (),
+    }
+}
+
+priv fn loading_dispose_state<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    move st: LoadingState<K, V, E>,
+) {
+    let LoadingState { entries, flights, .. } = move st
+    for entry_opt in move entries {
+        loading_release_entry_opt<V, E>(move entry_opt)
+    }
+    for flight_opt in move flights {
+        loading_release_flight_opt<V, E>(move flight_opt)
+    }
+}
+
+priv fn loading_dispose_channels<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    move chs: LoadingChannels<K, V, E>,
+) {
+    let LoadingChannels { state_ch, refresh_ch } = move chs
+    std.sync.Channel.close_drain<LoadingState<K, V, E>>(
+        move state_ch,
+        |move st: LoadingState<K, V, E>| {
+            loading_dispose_state<K, V, E>(move st)
+        },
+    )
+    match move refresh_ch {
+        .Some(rch) => std.sync.Channel.release<LoadingRefreshItem<K>>(move rch),
+        .None => (),
+    }
+}
+
+priv fn loading_send_res<V: std.Portable + std.Shareable, E: std.Portable>(
+    sem: std.sync.Shared<std.sync.Semaphore>,
+    tx: std.sync.Sink<std.Result<std.sync.Shared<V>, E>>,
+    move item: std.Result<std.sync.Shared<V>, E>,
+) {
+    match move tx.try_send(move item) {
+        .Ok(_) => loading_sem_release(sem),
+        .Err(err) => {
+            match move err {
+                std.sync.SendError.Full { item: back } => loading_release_res<V, E>(move back),
+                std.sync.SendError.Closed { item: back } => loading_release_res<V, E>(move back),
+            }
+            loading_sem_release(sem)
+            loading_trap(false)
+        },
+    }
+}
+
+/// Acquires `c.state_sem` and takes exclusive ownership of the `LoadingState` token.
+/// Raw `Semaphore.acquire` / `release` is used instead of `Mutex.with` / `Semaphore.with_permit`
+/// because `v0.0.19` closure expansion rejects generic `Eq` + `Hash` calls inside closure bodies.
+/// Keep `load`, `now`, and `Shared.release` outside the lock; `K.Eq` and `K.Hash` run while
+/// locked and must not trap (a trap escaping them inside a recoverable `@export` boundary leaves
+/// `state_sem` unreleased and wedges the cache; `std.Clone` is compiler-derived and cannot run
+/// user code).
+priv fn loading_lock<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> LoadingState<K, V, E> {
+    loading_sem_acquire(c.state_sem)
+    match move c.state_rx.try_recv() {
+        .Ok(st) => move st,
+        .Err(_) => {
+            loading_sem_release(c.state_sem)
+            loading_trap(false)
+            loading_lock<K, V, E>(c)
+        },
+    }
+}
+
+priv fn loading_unlock<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    move st: LoadingState<K, V, E>,
+) {
+    match move c.state_tx.try_send(move st) {
+        .Ok(_) => loading_sem_release(c.state_sem),
+        .Err(err) => {
+            match move err {
+                std.sync.SendError.Full { item: back } => loading_dispose_state<K, V, E>(move back),
+                std.sync.SendError.Closed { item: back } => loading_dispose_state<K, V, E>(move back),
+            }
+            loading_sem_release(c.state_sem)
+            loading_trap(false)
+        },
+    }
+}
+
+priv fn loading_set_entry<V: std.Portable + std.Shareable, E: std.Portable>(
+    mut slot: Option<LoadingEntry<V, E>>,
+    move next: Option<LoadingEntry<V, E>>,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    let prev: Option<LoadingEntry<V, E>> = move slot
+    slot = move next
+    match move prev {
+        .Some(.Value { value, .. }) => trash_vals.push_linear(move value),
+        .Some(.Failure) | .None => (),
+    }
+}
+
+priv fn loading_stash_flight_opt<V: std.Portable + std.Shareable, E: std.Portable>(
+    move opt: Option<LoadingFlight<V, E>>,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) {
+    match move opt {
+        .Some(flight) => match move flight {
+            .Queued { .. } => (),
+            .Running { call, .. } => trash_calls.push_linear(move call),
+        },
+        .None => (),
+    }
+}
+
+// ---- Arena & flight helpers (called while holding LoadingState; zero Shared.release) ----
+
+priv fn loading_alloc_entry<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    move entry: LoadingEntry<V, E>,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) -> u32 {
+    if !st.free_entries.is_empty() {
+        if (try st.free_entries.pop()) is .Ok(slot) {
+            loading_set_entry<V, E>(
+                mut st.entries[slot.to_u64()], .Some(move entry), mut trash_vals,
+            )
+            return slot
+        }
+    }
+    let idx: u64 = st.entries.len_linear()
+    loading_trap(idx < NO_SLOT.to_u64())
+    st.entries.push_linear(.Some(move entry))
+    idx.to_u32()
+}
+
+priv fn loading_free_entry_slot<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    slot: u32,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    loading_set_entry<V, E>(mut st.entries[slot.to_u64()], .None, mut trash_vals)
+    st.free_entries.push(slot)
+}
+
+priv fn loading_drain_evicted_slots<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    evicted: Vec<u32>,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    for i in 0u64..evicted.len() {
+        loading_free_entry_slot<K, V, E>(mut st, evicted[i], mut trash_vals)
+    }
+}
+
+priv fn loading_pending_is_live<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    st: LoadingState<K, V, E>,
+    slot: u32,
+    seq: u64,
+    stale_until: u64,
+) -> bool {
+    let si: u64 = slot.to_u64()
+    if si >= st.entries.len_linear() {
+        return false
+    }
+    if st.entries[si] is .Some(.Value { seq: cur_seq, stale_until: .Some(cur_stale), last_err: .Some(_), .. }) {
+        cur_seq == seq && cur_stale == stale_until
+    } else {
+        false
+    }
+}
+
+priv fn loading_pending_sift_up<K>(mut heap: Vec<PendingNegative<K>>, start: u64) {
+    let i: u64 = start
+    while i > 0u64 {
+        let parent: u64 = (i - 1u64) >> 1
+        if heap[i].stale_until < heap[parent].stale_until {
+            heap.swap(i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn loading_pending_sift_down<K>(mut heap: Vec<PendingNegative<K>>, start: u64) {
+    let n: u64 = heap.len()
+    let i: u64 = start
+    loop {
+        let left: u64 = (i << 1) + 1u64
+        if left >= n {
+            break
+        }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n && heap[right].stale_until < heap[left].stale_until {
+            best = right
+        }
+        if heap[best].stale_until < heap[i].stale_until {
+            heap.swap(i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+/// Drops dead `pending_negatives` nodes in place and restores the min-heap with Floyd bottom-up
+/// heapify so repeated invalidation or eviction cannot cause unbounded heap growth.
+priv fn loading_pending_compact<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+) {
+    let n: u64 = st.pending_negatives.len()
+    let write: u64 = 0u64
+    for read in 0u64..n {
+        let slot: u32 = st.pending_negatives[read].slot
+        let seq: u64 = st.pending_negatives[read].seq
+        let stale_until: u64 = st.pending_negatives[read].stale_until
+        if loading_pending_is_live<K, V, E>(st, slot, seq, stale_until) {
+            if write != read {
+                st.pending_negatives.swap(write, read)
+            }
+            write = write + 1u64
+        }
+    }
+    st.pending_negatives.truncate(write)
+    if write > 1u64 {
+        let i: u64 = write >> 1
+        while i > 0u64 {
+            i = i - 1u64
+            loading_pending_sift_down<K>(mut st.pending_negatives, i)
+        }
+    }
+}
+
+priv fn loading_pending_push<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    move item: PendingNegative<K>,
+) {
+    let limit: u64 = st.entries.len_linear() * 2u64 + 16u64
+    if st.pending_negatives.len() >= limit {
+        loading_pending_compact<K, V, E>(mut st)
+    }
+    let idx: u64 = st.pending_negatives.len()
+    st.pending_negatives.push(move item)
+    loading_pending_sift_up<K>(mut st.pending_negatives, idx)
+}
+
+priv fn loading_pending_pop<K>(mut heap: Vec<PendingNegative<K>>) -> Option<PendingNegative<K>> {
+    let n: u64 = heap.len()
+    if n == 0u64 {
+        return .None
+    }
+    if n > 1u64 {
+        heap.swap(0u64, n - 1u64)
+    }
+    let popped: Option<PendingNegative<K>> = heap.try_pop()
+    if heap.len() > 1u64 {
+        loading_pending_sift_down<K>(mut heap, 0u64)
+    }
+    move popped
+}
+
+/// Inserts a weight-1 `Failure` entry without flushing other due stale transitions first.
+/// Because `cache_put_evicting` passes `collect = true`, overwriting a live `key` always pushes
+/// its replaced slot index into `evicted` for `loading_drain_evicted_slots` to recycle.
+priv fn loading_store_failure_raw<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    move key: K,
+    now_ns: u64,
+    until: Option<u64>,
+    seq: u64,
+    move err: E,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    let (use_custom, custom_ttl): (bool, u64) = loading_custom_ttl(now_ns, until)
+    let entry = LoadingEntry<V, E>.Failure {
+        err: move err,
+        until,
+        seq,
+    }
+    let slot: u32 = loading_alloc_entry<K, V, E>(mut st, move entry, mut trash_vals)
+    let evicted: Vec<u32> = Vec.new<u32>()
+    cache_put_evicting<K, u32>(mut st.index, move key, slot, 1u64, use_custom, custom_ttl, now_ns, mut evicted)
+    loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+}
+
+priv fn loading_pending_needs_grow<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    st: LoadingState<K, V, E>,
+    slot: u32,
+    now_ns: u64,
+) -> bool {
+    let si: u64 = slot.to_u64()
+    if si >= st.entries.len_linear() {
+        return false
+    }
+    if st.entries[si] is .Some(.Value { next_refresh_ns, weight, .. }) {
+        weight == 0u64 && !loading_deadline_passed(now_ns, next_refresh_ns)
+    } else {
+        false
+    }
+}
+
+/// Normalizes TinyLFU segment weight/count budgets after a purge or `u64.MAX` pre-eviction.
+/// `cache_evict_to_fit_into` drains Window on both branches, so callers that already ran it only
+/// need `cache_demote_protected` directly.
+priv fn loading_normalize_segments<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    now_ns: u64,
+    mut evicted: Vec<u32>,
+) {
+    if st.index.config.policy is .TinyLfu {
+        cache_evict_to_fit_into<K, u32>(mut st.index, now_ns, true, mut evicted)
+        cache_demote_protected<K, u32>(mut st.index)
+    }
+}
+
+/// Frees at least 1 unit of weight (or evicts `target` itself) when `total_weight == std.u64.MAX`
+/// before charging a zero-weight `target` entry its prospective `+1` weight, following the exact
+/// LRU or TinyLFU victim-selection rules without pinning `target`. Returns `.Some(new_target)`
+/// when `target` survived with `total_weight < std.u64.MAX`, or `.None` when `target` was evicted
+/// (or no victim remained).
+priv fn loading_evict_for_u64_max_grow<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    initial_target: u32,
+    mut evicted: Vec<u32>,
+) -> Option<u32> {
+    let target = initial_target
+    while st.index.total_weight == std.u64.MAX {
+        let victim = cache_pick_eviction_victim<K, u32>(mut st.index, .Window)
+        if victim == NO_SLOT {
+            return .None
+        }
+        let last_slot = (st.index.slots.len() - 1).to_u32()
+        let hit_target = victim == target
+        cache_remove_slot_collect<K, u32>(mut st.index, victim, true, mut evicted)
+        st.index.evicted_capacity += 1
+        if hit_target {
+            return .None
+        }
+        if victim != last_slot && target == last_slot {
+            target = victim
+        }
+    }
+    .Some(target)
+}
+
+/// Adjusts a resident `st.index` entry's weight to `1` in place without calling `cache_touch_hit`
+/// (preserving LRU recency, TinyLFU sketch counts, and `updates`). The entry's existing custom
+/// expiry in `st.index` already matches `next_refresh_ns` from `loading_record_err`.
+/// Caller must ensure `st.index.config.max_weight > 0`.
+priv fn loading_reweight_entry_to_one<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    slot: u32,
+    now_ns: u64,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    let m32: u64 = loading_key_m32<K>(key)
+    let target: u32 = cache_probe<K, u32>(st.index, key, m32)
+    if target == NO_SLOT || st.index.slots.get(target.to_u64()).val != slot {
+        return
+    }
+    let ei0: u64 = target.to_u64()
+    let old_w: u64 = st.index.weights.get(ei0)
+    if old_w == 1u64 {
+        return
+    }
+    if old_w > 1 {
+        cache_set_slot_weight<K, u32>(mut st.index, ei0, 1)
+        return
+    }
+    // old_w == 0: growing to 1 may overflow u64 at std.u64.MAX or exceed max_weight / segment budgets.
+    let evicted: Vec<u32> = Vec.new<u32>()
+    if st.index.total_weight == std.u64.MAX {
+        if cache_has_any_expiry<K, u32>(st.index) {
+            if cache_purge_expired_into<K, u32>(mut st.index, now_ns, true, mut evicted) > 0u64 {
+                target = cache_probe<K, u32>(st.index, key, m32)
+                if target == NO_SLOT || st.index.slots.get(target.to_u64()).val != slot {
+                    loading_normalize_segments<K, V, E>(mut st, now_ns, mut evicted)
+                    loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+                    return
+                }
+            }
+        }
+        if st.index.total_weight == std.u64.MAX {
+            let .Some(reloc) = loading_evict_for_u64_max_grow<K, V, E>(mut st, target, mut evicted) else {
+                loading_normalize_segments<K, V, E>(mut st, now_ns, mut evicted)
+                loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+                return
+            }
+            target = reloc
+        }
+    }
+    cache_set_slot_weight<K, u32>(mut st.index, target.to_u64(), 1)
+    cache_evict_to_fit_into<K, u32>(mut st.index, now_ns, true, mut evicted)
+    if st.index.config.policy is .TinyLfu {
+        cache_demote_protected<K, u32>(mut st.index)
+    }
+    loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+}
+
+priv fn loading_apply_pending_negative<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    move pt: PendingNegative<K>,
+    now_ns: u64,
+    weighted: bool,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    let PendingNegative { stale_until: want_stale, slot, seq: want_seq, key } = move pt
+    if !loading_pending_is_live<K, V, E>(st, slot, want_seq, want_stale) {
+        return
+    }
+    let si: u64 = slot.to_u64()
+    let taken: Option<LoadingEntry<V, E>> = replace_field<Option<LoadingEntry<V, E>>>(
+        mut st.entries[si],
+        .None,
+    )
+    match move taken {
+        .Some(entry) => match move entry {
+            .Value { value, fresh_until, stale_until, next_refresh_ns, weight, last_err, seq } => {
+                match move last_err {
+                    .Some(err) => {
+                        trash_vals.push_linear(move value)
+                        if !loading_deadline_passed(now_ns, next_refresh_ns) {
+                            loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                                err: move err, until: next_refresh_ns, seq,
+                            }), mut trash_vals)
+                            if weighted && weight != 1u64 {
+                                loading_reweight_entry_to_one<K, V, E>(mut st, key, slot, now_ns, mut trash_vals)
+                            }
+                        } else if cache_remove_any<K, u32>(mut st.index, key) is .Some(rem_slot) {
+                            loading_free_entry_slot<K, V, E>(mut st, rem_slot, mut trash_vals)
+                            if rem_slot != slot {
+                                loading_free_entry_slot<K, V, E>(mut st, slot, mut trash_vals)
+                            }
+                        } else {
+                            loading_free_entry_slot<K, V, E>(mut st, slot, mut trash_vals)
+                        }
+                    },
+                    .None => {
+                        loading_set_entry<V, E>(mut st.entries[si], .Some(.Value {
+                            value: move value,
+                            fresh_until,
+                            stale_until,
+                            next_refresh_ns,
+                            weight,
+                            last_err: .None,
+                            seq,
+                        }), mut trash_vals)
+                    },
+                }
+            },
+            .Failure { err, until, seq } => {
+                loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                    err: move err, until, seq,
+                }), mut trash_vals)
+            },
+        },
+        .None => (),
+    }
+}
+
+/// Processes all due stale-to-negative transitions (`stale_until <= now_ns`) before an insert or
+/// a lazy `weight == 0 -> 1` conversion. Entries whose `next_refresh_ns` has also passed are
+/// removed; entries still inside retry backoff are converted in place to `Failure` (detaching the
+/// expired `Shared<V>` into `trash_vals` for release outside the lock) and reweighted to `1`
+/// without calling `cache_touch_hit`. This preserves LRU recency and TinyLFU frequency; weight
+/// growth from `0` to `1` may still perform ordinary segment rebalancing or capacity eviction.
+/// Any `weight == 0 -> 1` transitions (possible when both `max_entries > 0` and `max_weight > 0`)
+/// remain untouched in `st.entries` during pass 1 and are revalidated in pass 2 after all removals
+/// and non-increasing transitions finish, so they neither evict another due entry before its weight
+/// is released nor resurrect an entry evicted by an earlier growth step.
+priv fn loading_flush_stale_transitions<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    now_ns: u64,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) {
+    let weighted: bool = st.index.config().max_weight > 0u64
+    let grow: Vec<PendingNegative<K>> = Vec.new<PendingNegative<K>>()
+    while !st.pending_negatives.is_empty() && st.pending_negatives[0u64].stale_until <= now_ns {
+        let .Some(pt) = loading_pending_pop<K>(mut st.pending_negatives) else {
+            break
+        }
+        if !loading_pending_is_live<K, V, E>(st, pt.slot, pt.seq, pt.stale_until) {
+            continue
+        }
+        if weighted && loading_pending_needs_grow<K, V, E>(st, pt.slot, now_ns) {
+            grow.push(move pt)
+            continue
+        }
+        loading_apply_pending_negative<K, V, E>(mut st, move pt, now_ns, weighted, mut trash_vals)
+    }
+    for pt in move grow {
+        loading_apply_pending_negative<K, V, E>(mut st, move pt, now_ns, weighted, mut trash_vals)
+    }
+}
+
+priv fn loading_alloc_flight<K, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    move flight: LoadingFlight<V, E>,
+    move key: K,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) -> u32 {
+    if !st.free_flights.is_empty() {
+        if (try st.free_flights.pop()) is .Ok(slot) {
+            let si: u64 = slot.to_u64()
+            let prev: Option<LoadingFlight<V, E>> = replace_field<Option<LoadingFlight<V, E>>>(
+                mut st.flights[si],
+                .Some(move flight),
+            )
+            loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+            st.flight_keys[si] = .Some(move key)
+            return slot
+        }
+    }
+    let idx: u64 = st.flights.len_linear()
+    loading_trap(idx < NO_SLOT.to_u64())
+    st.flights.push_linear(.Some(move flight))
+    st.flight_keys.push(.Some(move key))
+    idx.to_u32()
+}
+
+priv fn loading_insert_queued_flight<K: Eq + Hash + Clone, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    gen: u64,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) {
+    let slot: u32 = loading_alloc_flight<K, V, E>(mut st, LoadingFlight.Queued { gen }, key.clone(), mut trash_calls)
+    st.flight_index.insert(key.clone(), slot)
+}
+
+priv fn loading_insert_running_flight<K: Eq + Hash + Clone, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    gen: u64,
+    seq: u64,
+    move call: LoadingCall<V, E>,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) {
+    let slot: u32 = loading_alloc_flight<K, V, E>(
+        mut st,
+        LoadingFlight.Running { gen, seq, call: move call },
+        key.clone(),
+        mut trash_calls,
+    )
+    st.flight_index.insert(key.clone(), slot)
+}
+
+priv fn loading_remove_flight<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) {
+    if st.flight_index.remove(key) is .Some(slot) {
+        let si: u64 = slot.to_u64()
+        let prev: Option<LoadingFlight<V, E>> = replace_field<Option<LoadingFlight<V, E>>>(
+            mut st.flights[si],
+            .None,
+        )
+        loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+        st.flight_keys[si] = .None
+        st.free_flights.push(slot)
+    }
+}
+
+priv fn loading_inspect_entry<K: Eq + Hash + Clone, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    slot: u32,
+    now_ns: u64,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) -> LoadingLookup<V, E> {
+    let si: u64 = slot.to_u64()
+    let taken: Option<LoadingEntry<V, E>> = replace_field<Option<LoadingEntry<V, E>>>(
+        mut st.entries[si],
+        .None,
+    )
+    match move taken {
+        .None => LoadingLookup.Empty,
+        .Some(entry) => match move entry {
+            .Value { value, fresh_until, stale_until, next_refresh_ns, weight, last_err, seq } => {
+                if loading_deadline_passed(now_ns, stale_until) {
+                    if !loading_deadline_passed(now_ns, next_refresh_ns) {
+                        if move last_err is .Some(err) {
+                            trash_vals.push_linear(move value)
+                            let ec: E = err.clone()
+                            // Convert in place without a second cache_touch_hit (cache_get_evicting
+                            // already recorded the hit). Keep st.entries[si] populated across any
+                            // flush and revalidate before reweighting so an evicted zero-weight
+                            // entry is never resurrected.
+                            loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                                err: move err, until: next_refresh_ns, seq,
+                            }), mut trash_vals)
+                            if st.index.config().max_weight > 0u64 && weight != 1u64 {
+                                if weight == 0u64 {
+                                    loading_flush_stale_transitions<K, V, E>(mut st, now_ns, mut trash_vals)
+                                }
+                                if st.entries[si] is .Some(.Failure { seq: cur_seq, .. }) && cur_seq == seq {
+                                    loading_reweight_entry_to_one<K, V, E>(mut st, key, slot, now_ns, mut trash_vals)
+                                }
+                            }
+                            return LoadingLookup.Negative { err: move ec }
+                        }
+                    }
+                    loading_set_entry<V, E>(mut st.entries[si], .Some(.Value {
+                        value: move value,
+                        fresh_until,
+                        stale_until,
+                        next_refresh_ns,
+                        weight,
+                        last_err: .None,
+                        seq,
+                    }), mut trash_vals)
+                    return LoadingLookup.Expired
+                }
+                let shared: std.sync.Shared<V> = std.sync.Shared.share<V>(value)
+                let is_stale: bool = loading_deadline_passed(now_ns, fresh_until)
+                let can_refresh: bool = loading_deadline_passed(now_ns, next_refresh_ns)
+                loading_set_entry<V, E>(mut st.entries[si], .Some(.Value {
+                    value: move value,
+                    fresh_until,
+                    stale_until,
+                    next_refresh_ns,
+                    weight,
+                    last_err: move last_err,
+                    seq,
+                }), mut trash_vals)
+                if is_stale {
+                    LoadingLookup.Stale { value: move shared, can_refresh }
+                } else {
+                    LoadingLookup.Fresh { value: move shared }
+                }
+            },
+            .Failure { err, until, seq } => {
+                if loading_deadline_passed(now_ns, until) {
+                    loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                        err: move err, until, seq,
+                    }), mut trash_vals)
+                    return LoadingLookup.Expired
+                }
+                let ec: E = err.clone()
+                loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                    err: move err, until, seq,
+                }), mut trash_vals)
+                LoadingLookup.Negative { err: move ec }
+            },
+        },
+    }
+}
+
+/// Checks whether `key` has an active flight. When `st.closed` is true, any leftover `Queued`
+/// flight is pruned immediately and treated as absent.
+priv fn loading_has_active_flight<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) -> bool {
+    let .Some(slot) = st.flight_index.get_cloned(key) else {
+        return false
+    }
+    let si: u64 = slot.to_u64()
+    if st.flights[si] is .Some(.Queued { .. }) && st.closed {
+        let _ = st.flight_index.remove(key)
+        let prev = replace_field<Option<LoadingFlight<V, E>>>(mut st.flights[si], .None)
+        loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+        st.flight_keys[si] = .None
+        st.free_flights.push(slot)
+        return false
+    }
+    true
+}
+
+/// If `key` has a `Running` flight, returns a shared handle to its [[LoadingCall]].
+/// If `key` has a `Queued` flight, removes it so the caller can take over immediately.
+priv fn loading_join_or_take_over<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) -> Option<LoadingCall<V, E>> {
+    let .Some(slot) = st.flight_index.get_cloned(key) else {
+        return .None
+    }
+    let si: u64 = slot.to_u64()
+    let taken: Option<LoadingFlight<V, E>> = replace_field<Option<LoadingFlight<V, E>>>(
+        mut st.flights[si],
+        .None,
+    )
+    match move taken {
+        .None => {
+            let _ = st.flight_index.remove(key)
+            st.flight_keys[si] = .None
+            st.free_flights.push(slot)
+            .None
+        },
+        .Some(flight) => match move flight {
+            .Queued { .. } => {
+                let _ = st.flight_index.remove(key)
+                st.flight_keys[si] = .None
+                st.free_flights.push(slot)
+                .None
+            },
+            .Running { gen, seq, call } => {
+                let shared: LoadingCall<V, E> = loading_share_call<V, E>(call)
+                let prev = replace_field<Option<LoadingFlight<V, E>>>(
+                    mut st.flights[si],
+                    .Some(LoadingFlight.Running { gen, seq, call: move call }),
+                )
+                loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+                .Some(move shared)
+            },
+        },
+    }
+}
+
+priv fn loading_try_enqueue<K: Clone + std.Portable, V, E>(
+    c: Loading<K, V, E>,
+    key: K,
+    gen: u64,
+) -> bool {
+    match c.refresh_tx {
+        .Some(tx) => tx.try_send(LoadingRefreshItem<K> { key: key.clone(), gen }).is_ok(),
+        .None => false,
+    }
+}
+
+priv fn loading_drain_rx<K: std.Portable>(rx: std.sync.Receiver<LoadingRefreshItem<K>>) {
+    loop {
+        match rx.try_recv() {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn loading_detach_matching_flight<K: Eq + Hash, V: std.Portable + std.Shareable, E: std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    gen: u64,
+    mut trash_calls: Vec<LoadingCall<V, E>>,
+) -> bool {
+    let .Some(slot) = st.flight_index.get_cloned(key) else {
+        return false
+    }
+    let si: u64 = slot.to_u64()
+    let matches: bool = if st.flights[si] is .Some(.Running { gen: fg, .. }) { fg == gen } else { false }
+    if !matches {
+        return false
+    }
+    let _ = st.flight_index.remove(key)
+    let prev = replace_field<Option<LoadingFlight<V, E>>>(mut st.flights[si], .None)
+    loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+    st.flight_keys[si] = .None
+    st.free_flights.push(slot)
+    true
+}
+
+/// Records a failed load for `key` while holding `st`. Returns `true` if a still-valid stale
+/// value was retained (extending its index TTL in place without touching recency, TinyLFU sketch
+/// counts, or `updates`, and saving `last_err` when `retry_ns` outlives `stale_until`), or `false`
+/// after storing a negative `Failure` entry (or removing `key` when `retry_ns == 0`).
+priv fn loading_record_err<K: Eq + Hash + Clone, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    mut st: LoadingState<K, V, E>,
+    key: K,
+    store_now_ns: u64,
+    retry_ns: u64,
+    fail_seq: u64,
+    err: E,
+    mut trash_vals: Vec<std.sync.Shared<V>>,
+) -> bool {
+    loading_flush_stale_transitions<K, V, E>(mut st, store_now_ns, mut trash_vals)
+    let idx_slot: u32 = cache_peek_slot_at<K, u32>(st.index, key, store_now_ns)
+    if idx_slot != NO_SLOT {
+        let slot: u32 = st.index.slots.get(idx_slot.to_u64()).val
+        let si: u64 = slot.to_u64()
+        let taken = replace_field<Option<LoadingEntry<V, E>>>(mut st.entries[si], .None)
+        if move taken is .Some(entry) {
+            match move entry {
+                .Value { value, fresh_until, stale_until, next_refresh_ns, weight, last_err, seq } => {
+                    if !loading_deadline_passed(store_now_ns, stale_until) {
+                        let next_r: Option<u64> = if retry_ns == 0u64 {
+                            .Some(0u64)
+                        } else {
+                            loading_deadline_add(store_now_ns, retry_ns)
+                        }
+                        let extends_past_stale: bool = retry_ns > 0u64 && loading_deadline_after(next_r, stale_until)
+                        let (next_seq, next_last_err): (u64, Option<E>) = if extends_past_stale {
+                            let new_seq: u64 = loading_next_nonzero(mut st.next_seq)
+                            let (use_custom, custom_ttl): (bool, u64) = loading_custom_ttl(store_now_ns, next_r)
+                            let next_ttl: Option<u64> = if use_custom { .Some(custom_ttl) } else { .None }
+                            cache_set_ttl_in_place<K, u32>(mut st.index, idx_slot, store_now_ns, next_ttl)
+                            (new_seq, .Some(err.clone()))
+                        } else {
+                            (seq, .None)
+                        }
+                        loading_set_entry<V, E>(mut st.entries[si], .Some(.Value {
+                            value: move value,
+                            fresh_until,
+                            stale_until,
+                            next_refresh_ns: next_r,
+                            weight,
+                            last_err: move next_last_err,
+                            seq: next_seq,
+                        }), mut trash_vals)
+                        if extends_past_stale && stale_until is .Some(st_ts) {
+                            loading_pending_push<K, V, E>(mut st, PendingNegative<K> {
+                                stale_until: st_ts,
+                                slot,
+                                seq: next_seq,
+                                key: key.clone(),
+                            })
+                        }
+                        return true
+                    }
+                    loading_set_entry<V, E>(mut st.entries[si], .Some(.Value {
+                        value: move value,
+                        fresh_until,
+                        stale_until,
+                        next_refresh_ns,
+                        weight,
+                        last_err: move last_err,
+                        seq,
+                    }), mut trash_vals)
+                },
+                .Failure { err: old_err, until, seq: old_seq } => {
+                    loading_set_entry<V, E>(mut st.entries[si], .Some(.Failure {
+                        err: move old_err, until, seq: old_seq,
+                    }), mut trash_vals)
+                },
+            }
+        }
+    }
+    if retry_ns > 0u64 {
+        let until: Option<u64> = loading_deadline_add(store_now_ns, retry_ns)
+        loading_store_failure_raw<K, V, E>(mut st, key.clone(), store_now_ns, until, fail_seq, err.clone(), mut trash_vals)
+    } else if cache_remove_any<K, u32>(mut st.index, key) is .Some(old_slot) {
+        loading_free_entry_slot<K, V, E>(mut st, old_slot, mut trash_vals)
+    }
+    false
+}
+
+// ---- State-machine steps ----
+
+priv fn loading_plan_get<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    now_ns: u64,
+) -> LoadingPlan<V, E> {
+    if std.tasks.scope_cancelled() {
+        return LoadingPlan.Cancelled
+    }
+    let has_queue: bool = c.refresh_tx is .Some(_)
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    if std.tasks.scope_cancelled() {
+        loading_unlock<K, V, E>(c, move st)
+        return LoadingPlan.Cancelled
+    }
+    let evicted: Vec<u32> = Vec.new<u32>()
+    let trash_vals: Vec<std.sync.Shared<V>> = Vec.new_linear<std.sync.Shared<V>>()
+    let trash_calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    let plan: Option<LoadingPlan<V, E>> = if cache_get_evicting<K, u32>(mut st.index, key, now_ns, mut evicted) is .Some(slot) {
+        loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+        match move loading_inspect_entry<K, V, E>(mut st, key, slot, now_ns, mut trash_vals) {
+            .Fresh { value } => {
+                st.hits_fresh = st.hits_fresh + 1u64
+                .Some(LoadingPlan.Hit { value: move value })
+            },
+            .Stale { value, can_refresh } => {
+                st.hits_stale = st.hits_stale + 1u64
+                let started_inline: bool = false
+                if can_refresh && !std.tasks.scope_cancelled() && !loading_has_active_flight<K, V, E>(mut st, key, mut trash_calls) {
+                    if has_queue && st.refresher_count > 0u64 && !st.closed {
+                        let gen: u64 = loading_next_nonzero(mut st.next_gen)
+                        if loading_try_enqueue<K, V, E>(c, key, gen) {
+                            loading_insert_queued_flight<K, V, E>(mut st, key, gen, mut trash_calls)
+                            st.refreshes_queued = st.refreshes_queued + 1u64
+                        } else {
+                            st.refreshes_dropped = st.refreshes_dropped + 1u64
+                        }
+                    } else {
+                        started_inline = true
+                    }
+                }
+                if started_inline {
+                    let gen: u64 = loading_next_nonzero(mut st.next_gen)
+                    let seq: u64 = loading_next_nonzero(mut st.next_seq)
+                    let call: LoadingCall<V, E> = loading_new_call<V, E>()
+                    let stored_call: LoadingCall<V, E> = loading_share_call<V, E>(call)
+                    loading_insert_running_flight<K, V, E>(mut st, key, gen, seq, move stored_call, mut trash_calls)
+                    .Some(LoadingPlan.Lead {
+                        call: move call,
+                        gen,
+                        seq,
+                        stale: .Some(move value),
+                    })
+                } else {
+                    .Some(LoadingPlan.Hit { value: move value })
+                }
+            },
+            .Negative { err } => {
+                st.hits_negative = st.hits_negative + 1u64
+                .Some(LoadingPlan.Fail { err: move err })
+            },
+            .Expired | .Empty => {
+                if cache_remove_any<K, u32>(mut st.index, key) is .Some(rem_slot) {
+                    loading_free_entry_slot<K, V, E>(mut st, rem_slot, mut trash_vals)
+                }
+                .None
+            },
+        }
+    } else {
+        if !evicted.is_empty() {
+            loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+        }
+        .None
+    }
+
+    let final_plan: LoadingPlan<V, E> = match move plan {
+        .Some(p) => move p,
+        .None => {
+            if std.tasks.scope_cancelled() {
+                LoadingPlan.Cancelled
+            } else if move loading_join_or_take_over<K, V, E>(mut st, key, mut trash_calls) is .Some(call) {
+                st.coalesced = st.coalesced + 1u64
+                LoadingPlan.Wait { call: move call }
+            } else {
+                st.misses = st.misses + 1u64
+                let gen: u64 = loading_next_nonzero(mut st.next_gen)
+                let seq: u64 = loading_next_nonzero(mut st.next_seq)
+                let call: LoadingCall<V, E> = loading_new_call<V, E>()
+                let stored_call: LoadingCall<V, E> = loading_share_call<V, E>(call)
+                loading_insert_running_flight<K, V, E>(mut st, key, gen, seq, move stored_call, mut trash_calls)
+                LoadingPlan.Lead {
+                    call: move call,
+                    gen,
+                    seq,
+                    stale: .None,
+                }
+            }
+        },
+    }
+
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_vals<V>(move trash_vals)
+    loading_release_calls<V, E>(move trash_calls)
+    move final_plan
+}
+
+priv fn loading_commit_ok<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    store_now_ns: u64,
+    gen: u64,
+    seq: u64,
+    weight: u64,
+    sv: std.sync.Shared<V>,
+) {
+    let config: Loading.Config = c.config
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let trash_vals: Vec<std.sync.Shared<V>> = Vec.new_linear<std.sync.Shared<V>>()
+    let trash_calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    st.loads_ok = st.loads_ok + 1u64
+    if loading_detach_matching_flight<K, V, E>(mut st, key, gen, mut trash_calls) {
+        let raw_fresh: Option<u64> = loading_deadline_add(store_now_ns, config.ttl_ns)
+        let fresh_until: Option<u64> = if config.ttl_ns == 0u64 { .Some(0u64) } else { raw_fresh }
+        let stale_until: Option<u64> = loading_deadline_add_opt(raw_fresh, config.stale_ns)
+        if !loading_deadline_passed(store_now_ns, stale_until) {
+            loading_flush_stale_transitions<K, V, E>(mut st, store_now_ns, mut trash_vals)
+            let effective_weight: u64 = if config.max_entries == 0u64 && config.max_weight > 0u64 && weight == 0u64 {
+                1u64
+            } else {
+                weight
+            }
+            let (use_custom, custom_ttl): (bool, u64) = loading_custom_ttl(store_now_ns, stale_until)
+            let entry = LoadingEntry<V, E>.Value {
+                value: std.sync.Shared.share<V>(sv),
+                fresh_until,
+                stale_until,
+                next_refresh_ns: .Some(0u64),
+                weight: effective_weight,
+                last_err: .None,
+                seq,
+            }
+            let slot: u32 = loading_alloc_entry<K, V, E>(mut st, move entry, mut trash_vals)
+            let evicted: Vec<u32> = Vec.new<u32>()
+            cache_put_evicting<K, u32>(mut st.index, key.clone(), slot, effective_weight, use_custom, custom_ttl, store_now_ns, mut evicted)
+            loading_drain_evicted_slots<K, V, E>(mut st, evicted, mut trash_vals)
+        } else if cache_remove_any<K, u32>(mut st.index, key) is .Some(old_slot) {
+            loading_free_entry_slot<K, V, E>(mut st, old_slot, mut trash_vals)
+        }
+    }
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_vals<V>(move trash_vals)
+    loading_release_calls<V, E>(move trash_calls)
+}
+
+priv fn loading_commit_err<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    store_now_ns: u64,
+    gen: u64,
+    seq: u64,
+    err: E,
+) -> bool {
+    let config: Loading.Config = c.config
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let trash_vals: Vec<std.sync.Shared<V>> = Vec.new_linear<std.sync.Shared<V>>()
+    let trash_calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    st.loads_err = st.loads_err + 1u64
+    let kept_stale: bool = false
+    if loading_detach_matching_flight<K, V, E>(mut st, key, gen, mut trash_calls) {
+        kept_stale = loading_record_err<K, V, E>(mut st, key, store_now_ns, config.retry_ns, seq, err, mut trash_vals)
+    }
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_vals<V>(move trash_vals)
+    loading_release_calls<V, E>(move trash_calls)
+    kept_stale
+}
+
+priv fn loading_publish_ok<V: std.Portable + std.Shareable, E: std.Portable>(
+    call: LoadingCall<V, E>,
+    sv: std.sync.Shared<V>,
+) {
+    loading_sem_acquire(call.sem)
+    loading_send_res<V, E>(call.sem, call.tx, .Ok(std.sync.Shared.share<V>(sv)))
+    loading_flag_notify(call.done)
+}
+
+priv fn loading_publish_err<V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    call: LoadingCall<V, E>,
+    err: E,
+) {
+    loading_sem_acquire(call.sem)
+    loading_send_res<V, E>(call.sem, call.tx, .Err(err.clone()))
+    loading_flag_notify(call.done)
+}
+
+priv fn loading_finish_get_weighted<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    now_ns: u64,
+    gen: u64,
+    seq: u64,
+    move call: LoadingCall<V, E>,
+    move stale: Option<std.sync.Shared<V>>,
+    move res: std.Result<(V, u64), E>,
+) -> std.Result<std.sync.Shared<V>, E> {
+    match move res {
+        .Ok(pair) => {
+            let (val, weight): (V, u64) = move pair
+            let sv: std.sync.Shared<V> = std.sync.Shared.new<V>(move val)
+            loading_commit_ok<K, V, E>(c, key, now_ns, gen, seq, weight, sv)
+            loading_publish_ok<V, E>(call, sv)
+            loading_release_call<V, E>(move call)
+            loading_release_opt_val<V>(move stale)
+            .Ok(move sv)
+        },
+        .Err(err) => {
+            let kept_stale: bool = loading_commit_err<K, V, E>(c, key, now_ns, gen, seq, err)
+            loading_publish_err<V, E>(call, err)
+            loading_release_call<V, E>(move call)
+            match move stale {
+                .Some(stale_sv) => {
+                    if kept_stale {
+                        .Ok(move stale_sv)
+                    } else {
+                        std.sync.Shared.release<V>(move stale_sv)
+                        .Err(move err)
+                    }
+                },
+                .None => .Err(move err),
+            }
+        },
+    }
+}
+
+priv fn loading_finish_refresh_weighted<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    store_now_ns: u64,
+    gen: u64,
+    seq: u64,
+    move call: LoadingCall<V, E>,
+    move res: std.Result<(V, u64), E>,
+) {
+    match move res {
+        .Ok(pair) => {
+            let (val, weight): (V, u64) = move pair
+            let sv: std.sync.Shared<V> = std.sync.Shared.new<V>(move val)
+            loading_commit_ok<K, V, E>(c, key, store_now_ns, gen, seq, weight, sv)
+            loading_publish_ok<V, E>(call, sv)
+            std.sync.Shared.release<V>(move sv)
+            loading_release_call<V, E>(move call)
+        },
+        .Err(err) => {
+            let _ = loading_commit_err<K, V, E>(c, key, store_now_ns, gen, seq, err)
+            loading_publish_err<V, E>(call, err)
+            loading_release_call<V, E>(move call)
+        },
+    }
+}
+
+priv fn loading_wait_call<V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    move call: LoadingCall<V, E>,
+) -> std.Result<std.sync.Shared<V>, E> fails { std.tasks.Cancelled } {
+    if !loading_flag_wait_cancel(call.done) {
+        loading_release_call<V, E>(move call)
+        fail std.tasks.Cancelled {}
+    }
+    loading_sem_acquire(call.sem)
+    match move call.rx.try_recv() {
+        .Err(_) => {
+            loading_sem_release(call.sem)
+            loading_release_call<V, E>(move call)
+            loading_trap(false)
+            fail std.tasks.Cancelled {}
+        },
+        .Ok(res) => match move res {
+            .Ok(sv) => {
+                let shared: std.sync.Shared<V> = std.sync.Shared.share<V>(sv)
+                loading_send_res<V, E>(call.sem, call.tx, .Ok(move sv))
+                loading_release_call<V, E>(move call)
+                .Ok(move shared)
+            },
+            .Err(err) => {
+                let ec: E = err.clone()
+                loading_send_res<V, E>(call.sem, call.tx, .Err(move err))
+                loading_release_call<V, E>(move call)
+                .Err(move ec)
+            },
+        },
+    }
+}
+
+priv fn loading_claim_refresher<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> bool {
+    if c.refresh_rx is .None || std.tasks.scope_cancelled() {
+        return false
+    }
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let ok: bool = if st.closed || std.tasks.scope_cancelled() {
+        false
+    } else {
+        st.refresher_count = st.refresher_count + 1u64
+        true
+    }
+    loading_unlock<K, V, E>(c, move st)
+    ok
+}
+
+priv fn loading_end_refresher<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let trash_calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    if st.refresher_count > 0u64 {
+        st.refresher_count = st.refresher_count - 1u64
+    }
+    if st.refresher_count == 0u64 {
+        if c.refresh_rx is .Some(rx) {
+            loading_drain_rx<K>(rx)
+        }
+        let flen: u64 = st.flights.len_linear()
+        for si in 0u64..flen {
+            if st.flights[si] is .Some(.Queued { .. }) {
+                let kopt: Option<K> = replace_field<Option<K>>(mut st.flight_keys[si], .None)
+                if move kopt is .Some(key) {
+                    let _ = st.flight_index.remove(key)
+                }
+                let prev = replace_field<Option<LoadingFlight<V, E>>>(mut st.flights[si], .None)
+                loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+                st.free_flights.push(si.to_u32())
+            }
+        }
+    }
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_calls<V, E>(move trash_calls)
+}
+
+priv fn loading_next_refresh<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> Option<LoadingRefreshItem<K>> {
+    match c.refresh_rx {
+        .None => .None,
+        .Some(rx) => try {
+            .Some(rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        },
+    }
+}
+
+priv fn loading_begin_refresh<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    gen: u64,
+) -> LoadingRefreshStart<V, E> {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let trash_calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    let stop: bool = st.closed || std.tasks.scope_cancelled()
+    let start: LoadingRefreshStart<V, E> = match st.flight_index.get_cloned(key) {
+        .None => if stop { LoadingRefreshStart<V, E>.Stop } else { LoadingRefreshStart<V, E>.Skip },
+        .Some(slot) => {
+            let si: u64 = slot.to_u64()
+            let matches_queued: bool = if st.flights[si] is .Some(.Queued { gen: fg }) { fg == gen } else { false }
+            if !matches_queued {
+                if stop { LoadingRefreshStart<V, E>.Stop } else { LoadingRefreshStart<V, E>.Skip }
+            } else if stop {
+                let _ = st.flight_index.remove(key)
+                let prev = replace_field<Option<LoadingFlight<V, E>>>(mut st.flights[si], .None)
+                loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+                st.flight_keys[si] = .None
+                st.free_flights.push(slot)
+                LoadingRefreshStart<V, E>.Stop
+            } else if cache_probe<K, u32>(st.index, key, loading_key_m32<K>(key)) == NO_SLOT {
+                let _ = st.flight_index.remove(key)
+                let prev = replace_field<Option<LoadingFlight<V, E>>>(mut st.flights[si], .None)
+                loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+                st.flight_keys[si] = .None
+                st.free_flights.push(slot)
+                LoadingRefreshStart<V, E>.Skip
+            } else {
+                let seq: u64 = loading_next_nonzero(mut st.next_seq)
+                let call: LoadingCall<V, E> = loading_new_call<V, E>()
+                let stored_call: LoadingCall<V, E> = loading_share_call<V, E>(call)
+                let prev = replace_field<Option<LoadingFlight<V, E>>>(
+                    mut st.flights[si],
+                    .Some(LoadingFlight.Running { gen, seq, call: move stored_call }),
+                )
+                loading_stash_flight_opt<V, E>(move prev, mut trash_calls)
+                LoadingRefreshStart<V, E>.Run { call: move call, seq }
+            }
+        },
+    }
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_calls<V, E>(move trash_calls)
+    move start
+}
+
+/// Internal diagnostic helper returning `(index_len, active_entry_slots, flight_index_len, active_flight_slots)`.
+priv fn loading_slot_counts<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> (u64, u64, u64, u64) {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let res: (u64, u64, u64, u64) = (
+        st.index.len(),
+        st.entries.len_linear() - st.free_entries.len(),
+        st.flight_index.len(),
+        st.flights.len_linear() - st.free_flights.len(),
+    )
+    loading_unlock<K, V, E>(c, move st)
+    res
+}
+
+/// Internal diagnostic helper returning the number of active [[Loading.run_refresher]] workers.
+priv fn loading_refresher_count<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> u64 {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let n: u64 = st.refresher_count
+    loading_unlock<K, V, E>(c, move st)
+    n
+}
+
+/// Internal diagnostic helper returning the number of queued nodes in the pending
+/// stale-to-negative transition min-heap.
+priv fn loading_pending_len<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> u64 {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let n: u64 = st.pending_negatives.len()
+    loading_unlock<K, V, E>(c, move st)
+    n
+}
+
+// ---- Public API ----
+
+/// Creates a new bounded [[Loading]] cache with `config`.
+///
+/// Fails with [[Error.InvalidConfig]] if `max_entries == 0 && max_weight == 0` or
+/// `max_entries > MAX_ENTRIES`. When `stale_ns == 0` or `refresh_queue == 0`, no background
+/// refresh channel is allocated and stale entries refresh inline.
+pub fn Loading.new<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    config: Loading.Config,
+) -> Loading<K, V, E> fails { Error } {
+    let base_config = Config {
+        max_entries: config.max_entries,
+        max_weight: config.max_weight,
+        ttl_ns: 0u64,
+        tti_ns: 0u64,
+        policy: config.policy,
+    }
+    let index: Cache<K, u32> = Cache.new<K, u32>(base_config)?
+    let init_state = LoadingState<K, V, E> {
+        index: move index,
+        entries: Vec.new_linear<Option<LoadingEntry<V, E>>>(),
+        free_entries: Vec.new<u32>(),
+        pending_negatives: Vec.new<PendingNegative<K>>(),
+        flight_index: Map.new<K, u32>(),
+        flights: Vec.new_linear<Option<LoadingFlight<V, E>>>(),
+        flight_keys: Vec.new<Option<K>>(),
+        free_flights: Vec.new<u32>(),
+        next_gen: 1u64,
+        next_seq: 1u64,
+        refresher_count: 0u64,
+        closed: false,
+        hits_fresh: 0u64,
+        hits_stale: 0u64,
+        hits_negative: 0u64,
+        misses: 0u64,
+        coalesced: 0u64,
+        loads_ok: 0u64,
+        loads_err: 0u64,
+        refreshes_queued: 0u64,
+        refreshes_dropped: 0u64,
+    }
+    let state_ch = std.sync.Channel.new<LoadingState<K, V, E>>(1u64)
+    match move state_ch.try_send(move init_state) {
+        .Ok(_) => (),
+        .Err(err) => {
+            match move err {
+                std.sync.SendError.Full { item: back } => loading_dispose_state<K, V, E>(move back),
+                std.sync.SendError.Closed { item: back } => loading_dispose_state<K, V, E>(move back),
+            }
+            loading_trap(false)
+        },
+    }
+    let state_rx = loading_clone_receiver<LoadingState<K, V, E>>(state_ch)
+    let state_tx = std.sync.Channel.sink<LoadingState<K, V, E>>(state_ch)
+    let (refresh_ch, refresh_rx, refresh_tx): (
+        Option<std.sync.Channel<LoadingRefreshItem<K>>>,
+        Option<std.sync.Receiver<LoadingRefreshItem<K>>>,
+        Option<std.sync.Sink<LoadingRefreshItem<K>>>,
+    ) = if config.stale_ns > 0u64 && config.refresh_queue > 0u64 {
+        let rch = std.sync.Channel.new<LoadingRefreshItem<K>>(config.refresh_queue)
+        let rrx = loading_clone_receiver<LoadingRefreshItem<K>>(rch)
+        let rtx = std.sync.Channel.sink<LoadingRefreshItem<K>>(rch)
+        (.Some(move rch), .Some(move rrx), .Some(move rtx))
+    } else {
+        (.None, .None, .None)
+    }
+    let owner = std.sync.Shared.new<LoadingChannels<K, V, E>>(LoadingChannels<K, V, E> {
+        state_ch: move state_ch,
+        refresh_ch: move refresh_ch,
+    })
+    Loading<K, V, E> {
+        config,
+        state_sem: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)),
+        state_rx: move state_rx,
+        state_tx: move state_tx,
+        refresh_rx: move refresh_rx,
+        refresh_tx: move refresh_tx,
+        owner: move owner,
+    }
+}
+
+/// Returns another handle to the same [[Loading]] cache. Release every handle with
+/// [[Loading.release]].
+pub fn Loading.share<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> Loading<K, V, E> {
+    let refresh_rx: Option<std.sync.Receiver<LoadingRefreshItem<K>>> = match c.refresh_rx {
+        .Some(r) => .Some(std.sync.Receiver.share<LoadingRefreshItem<K>>(r)),
+        .None => .None,
+    }
+    let refresh_tx: Option<std.sync.Sink<LoadingRefreshItem<K>>> = match c.refresh_tx {
+        .Some(s) => .Some(std.sync.Sink.share<LoadingRefreshItem<K>>(s)),
+        .None => .None,
+    }
+    Loading<K, V, E> {
+        config: c.config,
+        state_sem: std.sync.Shared.share<std.sync.Semaphore>(c.state_sem),
+        state_rx: std.sync.Receiver.share<LoadingState<K, V, E>>(c.state_rx),
+        state_tx: std.sync.Sink.share<LoadingState<K, V, E>>(c.state_tx),
+        refresh_rx: move refresh_rx,
+        refresh_tx: move refresh_tx,
+        owner: std.sync.Shared.share<LoadingChannels<K, V, E>>(c.owner),
+    }
+}
+
+/// Signals all [[Loading.run_refresher]] workers to exit after any in-progress load finishes
+/// and drains buffered refresh items. Idempotent. Subsequent stale hits prune any stale
+/// queued marker and refresh inline while concurrent callers receive the stale value; any
+/// remaining queued-flight metadata is swept once the last refresher exits (keeping `close`
+/// free of `Eq + Hash` bounds).
+///
+/// Workers also exit when their enclosing task scope is cancelled (after any already-started
+/// `load` completes, leaving the cache open); inside a `defer`, where scope cancellation is
+/// suppressed, call `close` explicitly.
+pub fn Loading.close<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    st.closed = true
+    if c.refresh_tx is .Some(tx) {
+        tx.close()
+    }
+    if c.refresh_rx is .Some(rx) {
+        loading_drain_rx<K>(rx)
+    }
+    loading_unlock<K, V, E>(c, move st)
+}
+
+/// Releases one handle to `c`. The last handle disposes every cached `Shared<V>`, in-flight
+/// call state, and buffered refresh item.
+pub fn Loading.release<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    move c: Loading<K, V, E>,
+) {
+    let Loading { config: _, state_sem, state_rx, state_tx, refresh_rx, refresh_tx, owner } = move c
+    std.sync.Shared.release<std.sync.Semaphore>(move state_sem)
+    std.sync.Receiver.release<LoadingState<K, V, E>>(move state_rx)
+    std.sync.Sink.release<LoadingState<K, V, E>>(move state_tx)
+    if move refresh_rx is .Some(r) {
+        std.sync.Receiver.release<LoadingRefreshItem<K>>(move r)
+    }
+    if move refresh_tx is .Some(s) {
+        std.sync.Sink.release<LoadingRefreshItem<K>>(move s)
+    }
+    std.sync.Shared.release_with<LoadingChannels<K, V, E>>(
+        move owner,
+        |move chs: LoadingChannels<K, V, E>| {
+            loading_dispose_channels<K, V, E>(move chs)
+        },
+    )
+}
+
+/// Removes `key` from the cache and detaches any in-flight load for `key` so a load started
+/// before this call cannot write its result back. Displaced values and call states are
+/// released outside the state lock.
+pub fn Loading.invalidate<K: Eq + Hash + std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+) {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let vals: Vec<std.sync.Shared<V>> = Vec.new_linear<std.sync.Shared<V>>()
+    let calls: Vec<LoadingCall<V, E>> = Vec.new_linear<LoadingCall<V, E>>()
+    if cache_remove_any<K, u32>(mut st.index, key) is .Some(slot) {
+        loading_free_entry_slot<K, V, E>(mut st, slot, mut vals)
+    }
+    loading_remove_flight<K, V, E>(mut st, key, mut calls)
+    loading_unlock<K, V, E>(c, move st)
+    loading_release_vals<V>(move vals)
+    loading_release_calls<V, E>(move calls)
+}
+
+/// Returns a point-in-time snapshot of cumulative counters for `c`.
+pub fn Loading.stats<K: std.Portable, V: std.Portable + std.Shareable, E: std.Portable>(
+    c: Loading<K, V, E>,
+) -> Loading.Stats {
+    let st: LoadingState<K, V, E> = loading_lock<K, V, E>(c)
+    let out = Loading.Stats {
+        hits_fresh: st.hits_fresh,
+        hits_stale: st.hits_stale,
+        hits_negative: st.hits_negative,
+        misses: st.misses,
+        coalesced: st.coalesced,
+        loads_ok: st.loads_ok,
+        loads_err: st.loads_err,
+        refreshes_queued: st.refreshes_queued,
+        refreshes_dropped: st.refreshes_dropped,
+    }
+    loading_unlock<K, V, E>(c, move st)
+    out
+}
+
+/// Returns the cached `Shared<V>` for `key` at `now_ns`, or invokes `load(key)` with weight
+/// `1` on a miss (coalescing concurrent callers on the same key).
+///
+/// The caller must release any returned `Ok(Shared<V>)`. Loader failures and cached negative
+/// errors are returned as `Result.Err(E)`; pre-cancelled callers fail immediately with
+/// `std.tasks.Cancelled` without mutating cache state, counters, or enqueueing refreshes, and
+/// cancelled waiters fail with `std.tasks.Cancelled` without aborting the leader or caching
+/// `Cancelled`.
+@inline
+pub fn Loading.get<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    now_ns: u64,
+    load: K -> std.Result<V, E>,
+) -> std.Result<std.sync.Shared<V>, E> fails { std.tasks.Cancelled } {
+    match move loading_plan_get<K, V, E>(c, key, now_ns) {
+        .Hit { value } => .Ok(move value),
+        .Fail { err } => .Err(move err),
+        .Cancelled => fail std.tasks.Cancelled {},
+        .Wait { call } => loading_wait_call<V, E>(move call)?,
+        .Lead { call, gen, seq, stale } => {
+            let weighted: std.Result<(V, u64), E> = match move load(key) {
+                .Ok(v) => .Ok((move v, 1u64)),
+                .Err(e) => .Err(move e),
+            }
+            loading_finish_get_weighted<K, V, E>(c, key, now_ns, gen, seq, move call, move stale, move weighted)
+        },
+    }
+}
+
+/// Returns the cached `Shared<V>` for `key` at `now_ns`, or invokes `load(key)` returning
+/// `(value, weight)` on a miss (coalescing concurrent callers on the same key).
+///
+/// In weight-only mode (`max_entries == 0`), a returned `weight` of `0` is charged as `1` so
+/// retained entries remain strictly bounded by `max_weight`. If `max_weight > 0` and
+/// `weight > max_weight`, or if `Policy.TinyLfu` rejects admission, the loaded `Shared<V>` is
+/// still returned to the leader and waiters without being retained.
+@inline
+pub fn Loading.get_weighted<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    key: K,
+    now_ns: u64,
+    load: K -> std.Result<(V, u64), E>,
+) -> std.Result<std.sync.Shared<V>, E> fails { std.tasks.Cancelled } {
+    match move loading_plan_get<K, V, E>(c, key, now_ns) {
+        .Hit { value } => .Ok(move value),
+        .Fail { err } => .Err(move err),
+        .Cancelled => fail std.tasks.Cancelled {},
+        .Wait { call } => loading_wait_call<V, E>(move call)?,
+        .Lead { call, gen, seq, stale } => {
+            let res: std.Result<(V, u64), E> = load(key)
+            loading_finish_get_weighted<K, V, E>(c, key, now_ns, gen, seq, move call, move stale, move res)
+        },
+    }
+}
+
+/// Drains queued stale refreshes until [[Loading.close]] or cancellation of the enclosing
+/// task scope (matching `std.sync.Channel.recv`), storing each refreshed value with weight
+/// `1` at the timestamp returned by `now()`.
+///
+/// Returns immediately if `stale_ns == 0`, `refresh_queue == 0`, `c` is already closed, or
+/// the enclosing scope is already cancelled; if cancellation arrives mid-refresh, the
+/// already-started `load` finishes before the worker exits. When the last worker exits, remaining queued
+/// refresh items and claims are drained so subsequent stale lookups refresh inline (leaving
+/// `c` open if the exit was caused by scope cancellation rather than `close`). Inside a
+/// `defer`, where scope cancellation is suppressed, call [[Loading.close]] explicitly.
+/// Multiple workers may run concurrently over the same cache.
+@inline
+pub fn Loading.run_refresher<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    now: () -> u64,
+    load: K -> std.Result<V, E>,
+) {
+    let guard: Loading<K, V, E> = Loading.share<K, V, E>(c)
+    defer Loading.release<K, V, E>(move guard)
+    if !loading_claim_refresher<K, V, E>(guard) {
+        return
+    }
+    defer loading_end_refresher<K, V, E>(guard)
+    loop {
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let .Some(item) = loading_next_refresh<K, V, E>(guard) else {
+            break
+        }
+        match move loading_begin_refresh<K, V, E>(guard, item.key, item.gen) {
+            .Stop => break,
+            .Skip => (),
+            .Run { call, seq } => {
+                let weighted: std.Result<(V, u64), E> = match move load(item.key) {
+                    .Ok(v) => .Ok((move v, 1u64)),
+                    .Err(e) => .Err(move e),
+                }
+                let store_now_ns: u64 = now()
+                loading_finish_refresh_weighted<K, V, E>(guard, item.key, store_now_ns, item.gen, seq, move call, move weighted)
+            },
+        }
+    }
+}
+
+/// Weighted variant of [[Loading.run_refresher]] where `load(key)` returns `(value, weight)`.
+///
+/// In weight-only mode (`max_entries == 0`), a returned `weight` of `0` is charged as `1` so
+/// retained entries remain strictly bounded by `max_weight`. Exits on either [[Loading.close]]
+/// or cancellation of the enclosing task scope once any already-started `load` finishes
+/// (draining queued refresh
+/// claims when the last worker exits so subsequent callers refresh inline; inside a `defer`,
+/// where scope cancellation is suppressed, call [[Loading.close]] explicitly).
+@inline
+pub fn Loading.run_refresher_weighted<K: Eq + Hash + Clone + std.Portable, V: std.Portable + std.Shareable, E: Clone + std.Portable>(
+    c: Loading<K, V, E>,
+    now: () -> u64,
+    load: K -> std.Result<(V, u64), E>,
+) {
+    let guard: Loading<K, V, E> = Loading.share<K, V, E>(c)
+    defer Loading.release<K, V, E>(move guard)
+    if !loading_claim_refresher<K, V, E>(guard) {
+        return
+    }
+    defer loading_end_refresher<K, V, E>(guard)
+    loop {
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let .Some(item) = loading_next_refresh<K, V, E>(guard) else {
+            break
+        }
+        match move loading_begin_refresh<K, V, E>(guard, item.key, item.gen) {
+            .Stop => break,
+            .Skip => (),
+            .Run { call, seq } => {
+                let res: std.Result<(V, u64), E> = load(item.key)
+                let store_now_ns: u64 = now()
+                loading_finish_refresh_weighted<K, V, E>(guard, item.key, store_now_ns, item.gen, seq, move call, move res)
+            },
+        }
+    }
+}

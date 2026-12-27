@@ -1,0 +1,1582 @@
+/// Stage each link under unique names, then serialize publication of the image and its
+/// sidecars on the resolved output path. Clean up every scratch path even on failure.
+namespace blood.drive_core;
+
+/// Link inputs and unpublished binary/metadata, unique to this `(pid, nonce)`. When
+/// `scratch_dir` is set, that directory was created exclusively (`mkdir 0700`) for this attempt,
+/// so cleanup removes `scratch_dir` whole rather than probing sibling names in the parent dir.
+pub struct LinkScratch {
+    rsp: str
+    tmp: str
+    state: str
+    ver: str
+    pe_stage: Option<WindowsPeStage> = Option.None
+    dsym_stage: Option<str> = Option.None
+    scratch_dir: Option<str> = Option.None
+}
+
+priv fn link_hex_u64(v: u64) -> str {
+    let hex = ""
+    hex.push_hex_u64(v, 16u64)
+    hex
+}
+
+/// Bounded scratch prefix `.blood-link-<16hex-basename>-<pid>-<16hex-nonce>` inside `out_path`'s
+/// parent directory (or bare when `out_path` has none). Independent of the output basename length
+/// and fixed-width hex for the nonce so derived scratch leaf names stay well under `NAME_MAX`
+/// even for a 255-byte output basename and `nonce = std.u64.MAX`.
+priv fn link_scratch_stem(out_path: str, pid: i32, nonce: u64) -> str {
+    let base = path_basename(out_path)
+    let base_hex = link_hex_u64(std.hash.fnv1a(base[0..base.len()]))
+    let nonce_hex = link_hex_u64(nonce)
+    let leaf = "${link_stage_prefix(.Scratch)}$base_hex-${pid.to_i64()}-$nonce_hex"
+    let parent = path_parent_dir(out_path)
+    if parent == "" { leaf } else { path_join_sep(parent, leaf) }
+}
+
+pub fn LinkScratch.of(out_path: str, pid: i32, nonce: u64) -> LinkScratch {
+    let stem = link_scratch_stem(out_path, pid, nonce)
+    let rsp = "${stem}.rsp"
+    let ver = "${rsp}.ver"
+    LinkScratch {
+        rsp
+        tmp: "${stem}.tmp"
+        state: "${stem}.state-abi.json"
+        ver
+    }
+}
+
+priv fn write_file_bytes_flags(path: str, bytes: [u8], flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, flags, 438u32)?
+    let write_err: Option<i32> = try { std.os.write_all(fd, bytes)?; Option<i32>.None } catch {
+        std.os.Errno { code } => Option<i32>.Some(code)
+    }
+    match write_err {
+        .Some(code) => {
+            std.os.close_quiet(move fd)
+            std.os.unlink_quiet(path)
+            fail std.os.Errno { code }
+        }
+        .None => try { std.os.close(move fd)? } catch {
+            std.os.Errno { code } => { std.os.unlink_quiet(path); fail std.os.Errno { code } }
+        }
+    }
+}
+
+/// Create a new file at `path` (`O_CREAT | O_EXCL | O_NOFOLLOW`) and write `bytes` directly in
+/// one create+write+close (no extra temp file + rename churn, avoiding double AV/Defender
+/// scanning on Windows). Unlinks partial output only after creation succeeds and a write or
+/// close fails; an existing file or symlink fails with `EEXIST` untouched.
+pub fn write_file_bytes(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes_flags(path, bytes, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow())?
+}
+
+/// Create a fresh scratch or response file without overwriting an existing entry or following a
+/// symlink (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+priv fn write_rsp_exclusive(rsp: str, lines: str) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes(rsp, lines)?
+}
+
+/// Write `lines` to `rsp`, truncating an existing regular file while refusing a trailing symlink
+/// (`O_NOFOLLOW`). Use [[write_rsp_exclusive]] when creating a fresh scratch file; use this when
+/// intentionally replacing a file already created for the current build or test (such as the
+/// Apple prelink filelist in [[link_static_archive]]).
+pub fn write_rsp(rsp: str, lines: str) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes_flags(rsp, lines, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.o_nofollow())?
+}
+
+priv fn link_unlink_if_present(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.unlink(path)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } }
+    }
+}
+
+/// One staged sidecar paired with its published destination. `present: None` probes `tmp` on
+/// disk; `Some(flag)` uses the caller's already-stamped result.
+pub struct StagedSidecar {
+    tmp: str
+    out: str
+    present: Option<bool> = Option<bool>.None
+}
+
+/// Sidecar options for [[link_publish_staged]].
+pub struct PublishSidecars {
+    state_stage: Option<str> = Option<str>.None
+    pdb: Option<StagedSidecar> = Option<StagedSidecar>.None
+    implib: Option<StagedSidecar> = Option<StagedSidecar>.None
+    dsym_stage: Option<str> = Option<str>.None
+    keep_syms: bool = false
+    retire_dsym: bool = false
+}
+
+/// Whether a staged sidecar exists on disk. `Some(flag)` uses the caller's already-stamped
+/// result; otherwise probes `tmp`, where `std.os.exists` already maps `ENOENT`/`ENOTDIR` to
+/// `Ok(false)`. Any other probe failure returns `Err(code)` so publication reports it instead
+/// of silently retiring the stale destination as if the sidecar had been absent.
+priv fn sidecar_is_present(sc: StagedSidecar) -> std.Result<bool, i32> needs { std.os.Libc } {
+    match sc.present {
+        .Some(flag) => .Ok(flag),
+        .None => try {
+            .Ok(std.os.exists(sc.tmp)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+    }
+}
+
+/// Rename staged `src` onto `dst` when present, or retire `dst` when absent. Never fails: a
+/// failed staged rename best-effort unlinks any stale `dst` beside the new binary and returns
+/// the errno so the caller can keep attempting the remaining sidecars.
+priv fn link_replace_or_retire_file(src: Option<str>, dst: str) -> Option<i32> needs { std.os.Libc } {
+    if src is .Some(tmp) {
+        let renamed: Option<i32> = try {
+            std.os.rename(tmp, dst)?
+            Option.None
+        } catch { std.os.Errno { code } => Option.Some(code) }
+        if renamed is .Some(code) {
+            let _ = try { link_unlink_if_present(dst)?; true } catch { std.os.Errno { .. } => false }
+            Option.Some(code)
+        } else {
+            Option.None
+        }
+    } else {
+        let retired: Option<i32> = try {
+            link_unlink_if_present(dst)?
+            Option.None
+        } catch { std.os.Errno { code } => Option.Some(code) }
+        retired
+    }
+}
+
+/// Publish or retire one staged sidecar file, applying the failed-probe rule: a probe failure
+/// (for example EACCES or EIO) is reported rather than mistaken for absence, still retiring a
+/// stale destination beside the new binary best-effort and returning the probe errno.
+priv fn link_publish_sidecar_file(sc: StagedSidecar) -> Option<i32> needs { std.os.Libc } {
+    match sidecar_is_present(sc) {
+        .Ok(true) => link_replace_or_retire_file(Option.Some(sc.tmp.clone()), sc.out)
+        .Ok(false) => link_replace_or_retire_file(Option<str>.None, sc.out)
+        .Err(code) => {
+            let _ = link_replace_or_retire_file(Option<str>.None, sc.out)
+            Option.Some(code)
+        }
+    }
+}
+
+/// The stable lock inode serializes binary and sidecar publication, including metadata removal.
+/// It lives in the user's temp directory ([[link_acquire_publish_lock]]), so the output directory
+/// receives the binary and its sidecars and nothing else. Under the lock, renames the staged
+/// binary onto `out_path` first, so a failed binary rename leaves the existing binary and every
+/// sidecar intact. It then publishes or retires each sidecar in order without short-circuiting:
+/// `.state-abi.json` first (minimizing the window where unlocked readers observe the new binary
+/// with an old hot-state ABI hash), then the managed Windows `.pdb` (published when `keep_syms`
+/// and its stage is present, otherwise unlinked), then a DLL `.lib` (published when present,
+/// otherwise unlinked), and last the Apple `.dSYM` bundle (a staged bundle replaces any existing
+/// one and a `retire_dsym` build removes any existing bundle). A failed staged sidecar rename
+/// or a sidecar presence probe failing for any errno other than `ENOENT`/`ENOTDIR` best-effort
+/// unlinks any stale destination file, and the first `Errno` is returned after every sidecar is
+/// attempted and the lock is released.
+pub fn link_publish_staged(out_path: str, staged_tmp: str, sidecars: PublishSidecars) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_publish_staged_wait(out_path, staged_tmp, sidecars, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+/// `.dSYM` destination probe seam for [[link_publish_staged_wait_with]], returning `0` on
+/// success or an `errno`.
+priv service DsymProbe {
+    fn lstat_code(path: str, mut st: std.sys.CStat) -> i32;
+}
+
+priv layer HostDsymProbe: DsymProbe needs { std.os.Libc } {
+    fn lstat_code(path: str, mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_code(path, mut st)
+    }
+}
+
+priv fn link_publish_staged_wait(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    provide { HostDsymProbe } { link_publish_staged_wait_with(out_path, staged_tmp, sidecars, wait_ms)? }
+}
+
+priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, DsymProbe } fails { std.os.Errno } {
+    let lock = link_acquire_publish_lock_wait(out_path, wait_ms)?
+    let error: Option<i32> = try {
+        std.os.rename(staged_tmp, out_path)?
+        let first_err: Option<i32> = Option.None
+        let state_err = link_replace_or_retire_file(sidecars.state_stage, "${out_path}.state-abi.json")
+        if state_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        if sidecars.pdb is .Some(pdb) {
+            let pdb_err: Option<i32> = if !sidecars.keep_syms {
+                link_replace_or_retire_file(Option<str>.None, pdb.out)
+            } else {
+                link_publish_sidecar_file(pdb)
+            }
+            if pdb_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        }
+        if sidecars.implib is .Some(imp) {
+            let imp_err: Option<i32> = link_publish_sidecar_file(imp)
+            if imp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        }
+        if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
+            let dsym = "${out_path}.dSYM"
+            let st = std.sys.zero_stat()
+            let can_rename = true
+            let probe = DsymProbe.lstat_code(dsym, mut st)
+            if probe == 0 {
+                let rm_err: Option<i32> = try {
+                    std.os.remove_all(dsym)?
+                    Option.None
+                } catch { std.os.Errno { code } => Option.Some(code) }
+                if rm_err is .Some(code) {
+                    can_rename = false
+                    if first_err is .None { first_err = Option.Some(code) }
+                }
+            } else if probe != std.os.ENOENT && probe != std.os.ENOTDIR {
+                // A failed probe (for example EACCES or EIO) is reported, not mistaken for
+                // absence; do not rename a staged bundle over an unknown destination.
+                can_rename = false
+                if first_err is .None { first_err = Option.Some(probe) }
+            }
+            if can_rename && sidecars.dsym_stage is .Some(dsym_src) {
+                let mv_err: Option<i32> = try {
+                    std.os.rename(dsym_src, dsym)?
+                    Option.None
+                } catch { std.os.Errno { code } => Option.Some(code) }
+                if mv_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+            }
+        }
+        first_err
+    } catch { std.os.Errno { code } => Option.Some(code) }
+    link_release_publish_lock(move lock, error)?
+}
+
+priv fn link_release_publish_lock(move lock: std.os.Fd, primary_err: Option<i32>) needs { std.os.Libc } fails { std.os.Errno } {
+    match primary_err {
+        .Some(code) => {
+            std.os.close_quiet(move lock)
+            fail std.os.Errno { code }
+        }
+        .None => std.os.close(move lock)?
+    }
+}
+
+/// The `.state-abi.json` sidecar written next to a published binary naming the state ABI it
+/// was compiled against.
+@derive(std.Json)
+priv struct HotStateAbiV3 { schema: str, hash: str }
+
+/// Write the planned state-abi claim (when any) and publish via [[link_publish_staged]].
+/// Retires any stale Apple `.dSYM` bundle when `keep_syms` is off (matching `link_proof`) or when
+/// `plan.debug_symbols` is set (so a missing/failed `dsymutil` never leaves a stale bundle behind),
+/// and publishes any staged `scratch.dsym_stage` beside `plan.out_path`.
+/// For a staged Windows PE, `.res`/`.exp` stay in `stage_dir` for cleanup.
+pub fn link_publish(plan: LinkPlan, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_publish_wait(plan, scratch, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let keep_syms = link_effective_keep_syms(plan, plan.knobs, false)
+    let retire_dsym = plan.target.is_apple() && (!keep_syms || plan.debug_symbols)
+    let sidecars = PublishSidecars {
+        keep_syms,
+        retire_dsym,
+        dsym_stage: scratch.dsym_stage.clone(),
+    }
+    if plan.state_abi is .Some(hash) {
+        let claim = HotStateAbiV3 { schema: "blood.hot_state_abi.v3", hash: compiler.state_abi_hex(hash, 32) }
+        write_rsp_exclusive(scratch.state, "${std.json.encode(claim)}\n")?
+        sidecars.state_stage = .Some(scratch.state.clone())
+    }
+    if scratch.pe_stage is .Some(st) {
+        if st.pdb_mode is WinPdbMode.Managed {
+            sidecars.pdb = .Some(StagedSidecar { tmp: st.pdb_tmp.clone(), out: st.pdb_out.clone() })
+        }
+        if st.implib_tmp is .Some(tmp) && st.implib_out is .Some(out) {
+            sidecars.implib = .Some(StagedSidecar { tmp: tmp.clone(), out: out.clone() })
+        }
+    }
+    if plan.output_mode is .StripGroupOtherWrite {
+        link_strip_group_other_write(scratch.tmp)?
+    }
+    link_publish_staged_wait(plan.out_path, scratch.tmp, sidecars, wait_ms)?
+}
+
+/// Clear group/other write and special bits (`raw & 0o755`) on a freshly staged regular file owned
+/// by the caller without following symlinks or widening restrictive umask bits; no-op off POSIX.
+priv fn link_strip_group_other_write(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { return }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.borrow().fstat()?
+    if !(std.sys.stat_meta(st).kind is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.sys.stat_uid(st) != host_geteuid() { fail std.os.Errno { code: std.os.EPERM } }
+    let raw = std.sys.stat_mode(st).to_u32() & 0o7777
+    let tight = raw & 0o755
+    if tight != raw { std.os.fchmod(fd.borrow().raw_fd(), tight)? }
+}
+
+/// Open the `0700` directory the effective uid's publish locks live in under `base`, or `None`
+/// when it cannot be opened without following symlinks and proven owned by `uid`: a directory
+/// another local user pre-created is not one to lock inside, and a lock never lands directly in
+/// a world-writable sticky `/tmp`.
+priv fn link_open_publish_lock_dir(base: str, uid: u32) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let dir = path_join_sep(base, "blood-publish-${uid.to_u64()}")
+    try {
+        std.os.mkdir(dir, 448u32)?
+    } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { return .None }
+    }
+    let opened = try std.os.DirFd.open_dir_nofollow(dir)
+    let d: std.os.DirFd = match move opened {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if std.os.target() is .Windows {
+        return .Some(move d)
+    }
+    let owned: bool = try {
+        let st = d.fstatat_bytes(".", 0)?
+        if std.sys.stat_uid(st) != uid {
+            false
+        } else {
+            std.os.fchmod(d.raw_fd(), 448u32)?
+            true
+        }
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if owned {
+        .Some(move d)
+    } else {
+        std.os.DirFd.close_quiet(move d)
+        .None
+    }
+}
+
+priv fn normalize_lock_slashes(path: str) -> str {
+    path_to_slashes(path)
+}
+
+priv fn normalize_lock_case_for(path: str, os: std.os.Os) -> str {
+    let is_drive = path.len() >= 2u64 && ascii_is_alpha(path.byte(0)) && path.byte(1) == ':'
+    if os is .Windows | .MacOs || is_drive {
+        ascii_lower(path)
+    } else {
+        path.clone()
+    }
+}
+
+priv fn link_publish_lock_is_abs(normalized: str) -> bool {
+    std.path.is_abs(normalized)
+        || (normalized.len() >= 3u64
+            && ascii_is_alpha(normalized.byte(0))
+            && normalized.byte(1) == ':'
+            && normalized.byte(2) == '/')
+}
+
+priv fn link_publish_lock_key_for(normalized: str, cwd: Option<str>) -> str {
+    let abs: str = if link_publish_lock_is_abs(normalized) {
+        normalized.clone()
+    } else {
+        match cwd {
+            .Some(cur) => {
+                let slash_cwd = normalize_lock_slashes(cur)
+                std.path.normalize("$slash_cwd/$normalized")
+            }
+            .None => normalized.clone(),
+        }
+    }
+    normalize_lock_case_for(abs, std.os.target())
+}
+
+priv fn link_lock_key_leaf(key: str) -> str {
+    "lock.${link_hex_u64(std.hash.fnv1a(key[0u64..key.len()]))}"
+}
+
+priv fn link_publish_lock_base() -> str needs { std.os.Libc } {
+    let dir: str = host_temp_dir()
+    if dir != "/tmp" && dir != "." {
+        let _ = try { std.os.mkdir_all(dir)?; true } catch { std.os.Errno { .. } => false }
+    }
+    dir
+}
+
+priv fn link_publish_lock_key(out_path: str) -> str needs { std.os.Libc } {
+    let normalized = std.path.normalize(normalize_lock_slashes(out_path))
+    let cwd: Option<str> = if link_publish_lock_is_abs(normalized) {
+        Option<str>.None
+    } else {
+        // A process with no readable cwd still hashes its lexical path inside `host_temp_dir()`
+        // so one build runner meets one lock without ever locking `out_path` itself.
+        (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok()
+    }
+    link_publish_lock_key_for(normalized, cwd)
+}
+
+/// Open and exclusively lock `out_path`'s publish lock inside the pinned, uid-owned `0700`
+/// directory descriptor ([[link_open_publish_lock_dir]]) with `O_NOFOLLOW`.
+///
+/// The lock is `lock.<fnv1a64>` of the normalized absolute output path in the user's temp
+/// directory rather than beside the binary (a holder never removes a shared lock, since removal
+/// races the next process onto a new inode), so two spellings of one `-o` (`app`, `./app`, an
+/// absolute path) meet the same inode, two users sharing `/tmp` never meet, and another local
+/// user cannot pre-create the name. Verifies via `fstat` that the lock entry is a regular file
+/// (rejecting directories with `EISDIR` and other non-regular entries with `EINVAL`), retries
+/// transient `EAGAIN` contention with capped exponential backoff up to [[PUBLISH_LOCK_WAIT_MS]]
+/// (`std.os.flock` retries `EINTR` internally), revalidates after `flock` via `fstatat`
+/// (`AT_SYMLINK_NOFOLLOW`) that the directory entry still matches the locked inode's identity
+/// (reopening on vanish or replacement under the same budget), and fails `EAGAIN` once expired.
+/// Fails with `EACCES` instead of falling back to a predictable lock file in a shared temp directory.
+pub fn link_acquire_publish_lock(out_path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_acquire_publish_lock_wait(out_path, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+priv const PUBLISH_LOCK_WAIT_MS: u64 = 1_000
+priv const LOCK_WAIT_MS_CAP: u64 = 1000000000
+priv const LOCK_BACKOFF_MIN_NS: u64 = 1_000_000
+priv const LOCK_BACKOFF_MAX_NS: u64 = 50_000_000
+
+priv fn lock_next_backoff_ns(current_ns: u64) -> u64 {
+    if current_ns >= LOCK_BACKOFF_MAX_NS { return LOCK_BACKOFF_MAX_NS }
+    let doubled: u64 = current_ns * 2
+    if doubled > LOCK_BACKOFF_MAX_NS { LOCK_BACKOFF_MAX_NS } else { doubled }
+}
+
+@derive(Copy)
+priv struct LinkLockBudget {
+    wait_ms: u64
+    budget_ns: u64
+    max_tries: u64
+    started: bool = false
+    t_start: u64 = 0u64
+    slept_ns: u64 = 0u64
+    tries: u64 = 0u64
+    backoff_ns: u64 = LOCK_BACKOFF_MIN_NS
+}
+
+priv fn link_lock_budget_sleep(mut b: LinkLockBudget) -> bool needs { std.sys.Clock } {
+    if b.wait_ms == 0u64 { return false }
+    let now: u64 = std.sys.Clock.now()
+    if !b.started {
+        b.started = true
+        b.t_start = now
+    }
+    let clock_elapsed_ns: u64 = if now >= b.t_start { now - b.t_start } else { 0u64 }
+    // Lower-bound elapsed time by cumulative requested sleep so a stalled monotonic clock stays bounded.
+    let elapsed_ns: u64 = if clock_elapsed_ns > b.slept_ns { clock_elapsed_ns } else { b.slept_ns }
+    if b.tries >= b.max_tries || elapsed_ns >= b.budget_ns { return false }
+    let remaining_ns: u64 = b.budget_ns - elapsed_ns
+    let sleep_ns: u64 = if b.backoff_ns < remaining_ns { b.backoff_ns } else { remaining_ns }
+    std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+    b.slept_ns = std.u64.saturating_add(b.slept_ns, sleep_ns)
+    b.tries += 1u64
+    b.backoff_ns = lock_next_backoff_ns(b.backoff_ns)
+    true
+}
+
+priv fn link_lock_regular_id(fd: std.os.Fd) -> std.sys.FileId needs { std.os.Libc } fails { std.os.Errno } {
+    let meta = std.sys.stat_meta(fd.fstat()?)
+    if meta.kind is std.sys.FileKind.File {
+        match meta.file_id() {
+            .Some(id) => id
+            .None => fail std.os.Errno { code: std.os.ENOSYS }
+        }
+    } else if meta.kind is std.sys.FileKind.Dir {
+        fail std.os.Errno { code: std.os.EISDIR }
+    } else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+priv fn link_lock_matches_entry(dir: std.os.DirFd, leaf: str, want_id: std.sys.FileId) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let st_path = try {
+        dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return false } else { fail std.os.Errno { code } }
+    }
+    let meta_path = std.sys.stat_meta(st_path)
+    meta_path.kind is std.sys.FileKind.File && meta_path.file_id() is .Some(got_id) && got_id == want_id
+}
+
+priv fn link_try_lock_once(fd: std.os.Fd) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+}
+
+priv fn link_acquire_publish_lock_wait(out_path: str, wait_ms: u64) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let leaf = link_lock_key_leaf(link_publish_lock_key(out_path))
+    let dir: std.os.DirFd = match move link_open_publish_lock_dir(link_publish_lock_base(), host_geteuid()) {
+        .Some(d) => d
+        .None => fail std.os.Errno { code: std.os.EACCES }
+    }
+    defer { std.os.DirFd.close_quiet(move dir) }
+    let flags = std.os.O_RDONLY | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let capped: u64 = if wait_ms > LOCK_WAIT_MS_CAP { LOCK_WAIT_MS_CAP } else { wait_ms }
+    let budget = LinkLockBudget {
+        wait_ms: capped,
+        budget_ns: capped * 1_000_000u64,
+        max_tries: capped * 4u64,
+    }
+    loop {
+        let fd = dir.open_at_bytes(leaf, flags, 384u32)?
+        let id_res: std.Result<std.sys.FileId, i32> = try {
+            .Ok(link_lock_regular_id(fd)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        let want_id = match id_res {
+            .Ok(id) => id
+            .Err(code) => {
+                std.os.close_quiet(move fd)
+                fail std.os.Errno { code }
+            }
+        }
+        let lock_err: i32 = loop {
+            let code = link_try_lock_once(fd)
+            if code != std.os.EAGAIN { break code }
+            if !link_lock_budget_sleep(mut budget) { break std.os.EAGAIN }
+        }
+        if lock_err != 0 {
+            std.os.close_quiet(move fd)
+            fail std.os.Errno { code: lock_err }
+        }
+        // Verify the directory entry still refers to the exact locked regular file
+        // (guards against unlink/replacement during backoff, matching jobserver.blood).
+        let match_res: std.Result<bool, i32> = try {
+            .Ok(link_lock_matches_entry(dir, leaf, want_id)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match match_res {
+            .Ok(true) => return fd
+            .Err(code) => {
+                std.os.close_quiet(move fd)
+                fail std.os.Errno { code }
+            }
+            .Ok(false) => {
+                std.os.close_quiet(move fd)
+                if !link_lock_budget_sleep(mut budget) {
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort removal of `out_path`'s publish lock inside the pinned, uid-owned `0700`
+/// directory descriptor ([[link_open_publish_lock_dir]]), never following symlinks. Call only for
+/// private, single-use staged outputs (never for a shared `-o` path, where unlinking races the
+/// next publisher onto a new inode).
+pub fn link_unlink_publish_lock(out_path: str) needs { std.os.Libc } {
+    let leaf = link_lock_key_leaf(link_publish_lock_key(out_path))
+    let dir: std.os.DirFd = match move link_open_publish_lock_dir(link_publish_lock_base(), host_geteuid()) {
+        .Some(d) => d
+        .None => return
+    }
+    defer { std.os.DirFd.close_quiet(move dir) }
+    let _ = try dir.unlink_at(leaf, 0)
+}
+
+/// Public staging directory kinds accepted by [[link_open_stage_dir]].
+@derive(Eq, Copy)
+pub enum LinkStageDirKind {
+    Proof,
+    Dsym,
+}
+
+/// Internal grammar table covering all four Blood sibling staging directory shapes.
+@derive(Eq, Copy)
+priv enum LinkStageKind {
+    Proof,
+    Dsym,
+    WinPe,
+    Scratch,
+}
+
+/// Sub-grammar of `<prefix><pid>-<nonce>` stage names (excludes `.Scratch`).
+@derive(Eq, Copy)
+priv enum LinkPidNonceKind {
+    Proof,
+    Dsym,
+    WinPe,
+}
+
+@derive(Eq, Copy)
+priv enum LinkStageOwnership {
+    Owned,
+    SyntheticMount,
+}
+
+priv fn link_stage_kind_from_dir_kind(kind: LinkStageDirKind) -> LinkStageKind {
+    match kind {
+        .Proof => .Proof
+        .Dsym => .Dsym
+    }
+}
+
+priv fn link_pid_nonce_from_dir_kind(kind: LinkStageDirKind) -> LinkPidNonceKind {
+    match kind {
+        .Proof => .Proof
+        .Dsym => .Dsym
+    }
+}
+
+priv fn link_stage_kind_from_pid_nonce(kind: LinkPidNonceKind) -> LinkStageKind {
+    match kind {
+        .Proof => .Proof
+        .Dsym => .Dsym
+        .WinPe => .WinPe
+    }
+}
+
+/// Single canonical pinned private staging directory shared by proof, dSYM, scratch, and Windows
+/// PE staging. Retains `parent_fd`, `dir_fd`, `FileId`, and the best-effort `.blood-stage-owner`
+/// exclusive lease so teardown always clears through `dir_fd` and re-verifies `parent_fd`/`leaf`.
+priv linear struct PinnedStageDir {
+    priv path: str
+    priv leaf: str
+    priv parent_fd: Option<std.os.DirFd>
+    priv dir_fd: std.os.DirFd
+    priv file_id: std.sys.FileId
+    priv owner_lock: Option<std.os.Fd>
+}
+
+/// Owned private `0700` sibling staging directory pinned by [[PinnedStageDir]]. Staged outputs
+/// live in a dedicated `out/` subdirectory ([[LinkStageDir.payload_path]]) so no user output
+/// basename (including `.blood-stage-owner`) can collide with the metadata file. Release via
+/// [[LinkStageDir.cleanup]].
+pub linear struct LinkStageDir {
+    pub path: str
+    priv payload_dir: str
+    priv pinned: PinnedStageDir
+}
+
+/// Path for staged output `base` inside this stage directory's dedicated `out/` payload subdir.
+pub fn LinkStageDir.payload_path(stage: view LinkStageDir, base: str) -> str {
+    path_join_sep(stage.payload_dir, base)
+}
+
+priv fn link_close_stage_lock(move opt: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move opt {
+        .Some(fd) => std.os.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+priv fn link_close_opt_dir_fd(move opt: Option<std.os.DirFd>) needs { std.os.Libc } {
+    match move opt {
+        .Some(d) => std.os.DirFd.close_quiet(move d)
+        .None => ()
+    }
+}
+
+/// Positive `FileId` equality: two absent (`.None`) identities never prove sameness.
+priv fn link_file_id_eq(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    a is .Some(ia) && b is .Some(ib) && ia == ib
+}
+
+priv fn link_dir_matches_id(st: std.sys.CStat, want_id: std.sys.FileId) -> bool {
+    let meta = std.sys.stat_meta(st)
+    meta.kind is .Dir && link_file_id_eq(meta.file_id(), .Some(want_id))
+}
+
+priv struct LinkBufferedEntry {
+    priv name: Vec<u8>
+    priv is_dir: bool
+}
+
+/// Buffer non-owner entry names first (never mutating a directory while reading its `getdents`
+/// cursor), remove every buffered entry descriptor-relatively, then confirm via a fresh `"."`
+/// cursor that at most `.blood-stage-owner` remains (catching NFS `.nfs*` silly-rename files or
+/// concurrent child writes before unlinking the marker).
+priv fn link_clear_non_owner_entries(dir_fd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let entries: Vec<LinkBufferedEntry> = []
+    {
+        let scan_res = try dir_fd.open_dir_at(".")
+        let scan_fd: std.os.DirFd = match move scan_res {
+            .Ok(d) => d
+            .Err(_) => return false
+        }
+        defer std.os.DirFd.close_quiet(move scan_fd)
+        let cur = std.os.DirCursor.new()
+        let buf = std.bytes.Bytes.zeroed(8192)
+        loop {
+            let dent = match (try cur.next(scan_fd, mut buf, 8192)) {
+                .Ok(.Some(d)) => d
+                .Ok(.None) => break
+                .Err(_) => return false
+            }
+            let raw = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+            if std.bytes.eq(raw, LINK_STAGE_OWNER_FILE) { continue }
+            let name: Vec<u8> = Vec.with_capacity(raw.len())
+            name.push_bytes(raw)
+            entries.push(LinkBufferedEntry { name, is_dir: dent.dtype == 4 })
+        }
+    }
+    let all_ok = true
+    for item in entries {
+        let name = item.name.view_of()
+        let removed = if item.is_dir {
+            try {
+                dir_fd.remove_tree_at_bytes(name)?
+                true
+            } catch {
+                std.os.Errno { code } => code == std.os.ENOENT
+            }
+        } else {
+            try {
+                dir_fd.unlink_at_bytes(name, 0)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.ENOENT {
+                    true
+                } else if code == std.os.EISDIR || code == std.os.EPERM || code == std.os.EACCES {
+                    try {
+                        dir_fd.remove_tree_at_bytes(name)?
+                        true
+                    } catch {
+                        std.os.Errno { code: code2 } => code2 == std.os.ENOENT
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        if !removed { all_ok = false }
+    }
+    all_ok && link_dir_only_has_owner(dir_fd)
+}
+
+/// Confirm via a fresh `"."` cursor that `dir_fd` contains at most `.blood-stage-owner`.
+priv fn link_dir_only_has_owner(dir_fd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let scan_res = try dir_fd.open_dir_at(".")
+    let scan_fd: std.os.DirFd = match move scan_res {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    defer std.os.DirFd.close_quiet(move scan_fd)
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.zeroed(4096)
+    loop {
+        let dent = match (try cur.next(scan_fd, mut buf, 4096)) {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => return true
+            .Err(_) => return false
+        }
+        let name = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+        if !std.bytes.eq(name, LINK_STAGE_OWNER_FILE) { return false }
+    }
+}
+
+/// Shared owner-last drain step for both creator cleanup and stale sweeping: clears all non-owner
+/// entries while `owner_lock` stays held, releases `owner_lock`, and unlinks `.blood-stage-owner`
+/// only when zero non-owner entries remain.
+priv fn link_drain_and_unlink_owner(
+    dir_fd: std.os.DirFd,
+    move owner_lock: Option<std.os.Fd>,
+) -> bool needs { std.os.Libc } {
+    let payload_ok = link_clear_non_owner_entries(dir_fd)
+    link_close_stage_lock(move owner_lock)
+    if !payload_ok { return false }
+    try {
+        dir_fd.unlink_at(LINK_STAGE_OWNER_FILE, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.ENOENT
+    }
+}
+
+priv fn link_pinned_stage_cleanup(move pinned: PinnedStageDir) needs { std.os.Libc } {
+    let PinnedStageDir { path, leaf, parent_fd, dir_fd, file_id, owner_lock } = pinned
+    let cleared: bool = {
+        defer std.os.DirFd.close_quiet(move dir_fd)
+        let id_ok: bool = match (try dir_fd.borrow_dir().as_fd().fstat()) {
+            .Ok(st_fd) => link_dir_matches_id(st_fd, file_id)
+            .Err(_) => false
+        }
+        if !id_ok {
+            link_close_stage_lock(move owner_lock)
+            false
+        } else {
+            link_drain_and_unlink_owner(dir_fd, move owner_lock)
+        }
+    }
+    if !cleared {
+        link_close_opt_dir_fd(move parent_fd)
+        return
+    }
+    match move parent_fd {
+        .Some(pfd) => {
+            defer std.os.DirFd.close_quiet(move pfd)
+            let st_after = match (try pfd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+                .Ok(st) => st
+                .Err(_) => return
+            }
+            if !link_dir_matches_id(st_after, file_id) { return }
+            pfd.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? ()
+        }
+        .None => {
+            let st_after = match (try std.os.lstat(path)) {
+                .Ok(st) => st
+                .Err(_) => return
+            }
+            if !link_dir_matches_id(st_after, file_id) { return }
+            std.os.rmdir(path) ?? ()
+        }
+    }
+}
+
+pub fn LinkStageDir.cleanup(move stage: LinkStageDir) needs { std.os.Libc } {
+    let LinkStageDir { path: _, payload_dir: _, pinned } = stage
+    link_pinned_stage_cleanup(move pinned)
+}
+
+priv const LINK_STAGE_OWNER_FILE: str = ".blood-stage-owner"
+priv const LINK_STAGE_OWNER_MAGIC: str = "blood-link-stage.v1"
+priv const LINK_STAGE_MODE_PRIVATE: u16 = 448
+priv const LINK_STAGE_MODE_MASK: u16 = 511
+priv const LINK_STICKY_BIT: u16 = 512
+priv const LINK_SWEEP_MAX_ENTRIES: u64 = 4096
+priv const LINK_SWEEP_MAX_REMOVED: u64 = 64
+
+priv fn link_stage_prefix(kind: LinkStageKind) -> str {
+    match kind {
+        .Proof => ".b2-link-"
+        .Dsym => ".blood-dsym-"
+        .WinPe => ".blood-stage-"
+        .Scratch => ".blood-link-"
+    }
+}
+
+priv fn link_stage_kind_name(kind: LinkStageKind) -> str {
+    match kind {
+        .Proof => "proof"
+        .Dsym => "dsym"
+        .WinPe => "winpe"
+        .Scratch => "scratch"
+    }
+}
+
+priv fn link_stage_nonce_tag(kind: LinkStageDirKind) -> str {
+    match kind {
+        .Proof => "lprf"
+        .Dsym => "bpdsym"
+    }
+}
+
+/// Canonical leaf name `<prefix><pid>-<nonce>` for `.Proof`, `.Dsym`, and `.WinPe` stages.
+priv fn link_stage_dir_leaf(kind: LinkPidNonceKind, pid: i32, nonce: u64) -> str {
+    "${link_stage_prefix(link_stage_kind_from_pid_nonce(kind))}${pid.to_i64()}-${nonce}"
+}
+
+priv fn link_trim_win_trailing_dots_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '.' || s.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn link_parse_canonical_u64_bytes(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start { return .None }
+    let n = end - start
+    if n > 20 || (bytes[start] == '0' && n > 1) { return .None }
+    let at: u64 = 0
+    let span = bytes[start..end]
+    let val_opt: Option<u64> = try std.bytes.parse_u64(span, 10, mut at)
+    let .Some(val) = val_opt else { return .None }
+    if at != n { .None } else { .Some(val) }
+}
+
+priv fn link_parse_canonical_pid_bytes(bytes: [u8], start: u64, end: u64) -> Option<u32> {
+    let .Some(v) = link_parse_canonical_u64_bytes(bytes, start, end) else { return .None }
+    if v == 0 || v > std.sys.PID_MAX { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn link_is_lower_hex16_bytes(bytes: [u8], start: u64) -> bool {
+    if bytes.len() < start + 16 { return false }
+    for i in start..(start + 16) {
+        let b = bytes[i]
+        if !std.text.is_ascii_hexdigit(b) || (b >= 'A' && b <= 'F') { return false }
+    }
+    true
+}
+
+priv fn link_parse_pid_nonce_bytes(bytes: [u8], start: u64) -> Option<u32> {
+    let dash = std.bytes.find_byte(bytes, start, bytes.len(), '-')
+    if dash >= bytes.len() { return .None }
+    let .Some(pid) = link_parse_canonical_pid_bytes(bytes, start, dash) else { return .None }
+    if link_parse_canonical_u64_bytes(bytes, dash + 1, bytes.len()) is .None { return .None }
+    .Some(pid)
+}
+
+/// Parse `(LinkStageKind, pid)` from raw directory-entry bytes, or `None` for any unrelated name.
+priv fn link_parse_stage_dir_bytes(leaf: [u8]) -> Option<(LinkStageKind, u32)> {
+    let kinds: [LinkStageKind; 3] = [.Proof, .Dsym, .WinPe]
+    for kind in kinds {
+        let pfx = link_stage_prefix(kind)
+        if std.bytes.starts_with(leaf, pfx) {
+            let .Some(pid) = link_parse_pid_nonce_bytes(leaf, pfx.len()) else { return .None }
+            return .Some((kind, pid))
+        }
+    }
+    let scratch_pfx = link_stage_prefix(.Scratch)
+    if std.bytes.starts_with(leaf, scratch_pfx) {
+        let p = scratch_pfx.len()
+        let n = leaf.len()
+        // `<prefix>` + 16hex + `-` + <pid> + `-` + 16hex.
+        if n < p + 35 { return .None }
+        if !link_is_lower_hex16_bytes(leaf, p) { return .None }
+        if leaf[p + 16] != '-' { return .None }
+        let tail_dash = n - 17
+        let pid_start = p + 17
+        if tail_dash <= pid_start || leaf[tail_dash] != '-' { return .None }
+        if !link_is_lower_hex16_bytes(leaf, tail_dash + 1) { return .None }
+        let .Some(pid) = link_parse_canonical_pid_bytes(leaf, pid_start, tail_dash) else { return .None }
+        return .Some((.Scratch, pid))
+    }
+    .None
+}
+
+priv fn link_parse_stage_dir_leaf(leaf: str) -> Option<(LinkStageKind, u32)> {
+    link_parse_stage_dir_bytes(leaf)
+}
+
+priv fn link_scope_token_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 256 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '|' || b == 0 { return false }
+    }
+    true
+}
+
+priv fn link_linux_pid_ns() -> Option<str> needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_dir("/proc/self/ns")
+    let ns_dir: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return .None
+    }
+    defer std.os.DirFd.close_quiet(move ns_dir)
+    let buf = std.bytes.Bytes.zeroed(128)
+    let n = {
+        let slice = buf.slice_mut(0, 128)
+        match (try std.os.readlinkat(ns_dir, "pid", mut slice)) {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+    }
+    if n == 0 || n >= 128 { return .None }
+    let text = (try std.bytes.to_str_ascii(buf.view_of()[0..n])).ok() ?? return .None
+    if !link_scope_token_ok(text) { return .None }
+    .Some(text)
+}
+
+priv fn link_read_trimmed_ascii_file(path: str) -> Option<str> needs { std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.os.read_file(path, mut raw)).is_err() { return .None }
+    let n = raw.len()
+    while n > 0 && (raw.byte(n - 1) == '\n' || raw.byte(n - 1) == '\r' || raw.byte(n - 1) == ' ') {
+        n -= 1
+    }
+    if n == 0 || n > 128 { return .None }
+    let text = (try std.bytes.to_str_ascii(raw.view_of()[0..n])).ok() ?? return .None
+    if !link_scope_token_ok(text) { return .None }
+    .Some(text)
+}
+
+/// Derived application-specific Linux host-instance token (32-hex BLAKE3-derived key of
+/// `/etc/machine-id`, `/var/lib/dbus/machine-id`, or `/proc/sys/kernel/random/boot_id`) so raw
+/// machine IDs are never written verbatim while distinct hosts with identical hostnames isolate.
+priv fn link_linux_host_id() -> Option<str> needs { std.os.Libc } {
+    let raw: Option<str> = if link_read_trimmed_ascii_file("/etc/machine-id") is .Some(id) {
+        .Some(id)
+    } else if link_read_trimmed_ascii_file("/var/lib/dbus/machine-id") is .Some(id) {
+        .Some(id)
+    } else {
+        link_read_trimmed_ascii_file("/proc/sys/kernel/random/boot_id")
+    }
+    let .Some(id_text) = raw else { return .None }
+    let digest = std.hash.blake3_derive_key("blood.link.stage.host.v1", id_text)
+    let lo = std.bytes.load_u64_le(digest, 0)
+    let hi = std.bytes.load_u64_le(digest, 8)
+    .Some("${link_hex_u64(lo)}${link_hex_u64(hi)}")
+}
+
+/// Host + PID-namespace scope binding a Blood staging directory to the local host and PID space.
+/// On Linux combines hostname, BLAKE3-derived host-instance token, and `/proc/self/ns/pid`,
+/// failing closed (`None`) if any component is unavailable. On macOS/Windows combines hostname
+/// with `"host"` (paired with the exclusive `flock` lease).
+priv fn link_stage_scope_with() -> Option<str> needs { std.os.Libc, std.sys.Env } {
+    if std.os.target() is .Wasm { return .None }
+    let host = (try std.sys.Env.hostname()).ok() ?? return .None
+    if !link_scope_token_ok(host) { return .None }
+    if std.os.linux() {
+        let host_id = link_linux_host_id() ?? return .None
+        let ns = link_linux_pid_ns() ?? return .None
+        return .Some("${host}|${host_id}|${ns}")
+    }
+    .Some("${host}|host")
+}
+
+priv fn link_stage_owner_payload(kind: LinkStageKind, pid: u32, scope: str) -> str {
+    "${LINK_STAGE_OWNER_MAGIC}\nkind=${link_stage_kind_name(kind)}\npid=${pid.to_u64()}\nscope=${scope}\n"
+}
+
+priv fn link_ensure_private_dir_mode(dir_fd: std.os.DirFd, st_fd: std.sys.CStat) needs { std.os.Libc } {
+    if !(std.os.target() is .Windows | .Wasm)
+        && (std.sys.stat_mode(st_fd) & LINK_STAGE_MODE_MASK) != LINK_STAGE_MODE_PRIVATE
+    {
+        std.os.fchmod(dir_fd.raw_fd(), LINK_STAGE_MODE_PRIVATE.to_u32()) ?? ()
+    }
+}
+
+/// Verify via a fresh `"."` cursor that `dir_fd` contains zero entries (ignoring `.` and `..`).
+/// Propagates OS inspection errors (e.g. `EMFILE`) so callers stop immediately rather than
+/// mistaking them for `EEXIST` collisions.
+priv fn link_dir_is_empty(dir_fd: std.os.DirFd) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let scan_fd = dir_fd.open_dir_at(".")?
+    defer std.os.DirFd.close_quiet(move scan_fd)
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.zeroed(4096)
+    cur.next(scan_fd, mut buf, 4096)? is .None
+}
+
+/// Linux `fstatfs(2)` filesystem magics known to synthesize or squash UIDs on newly created
+/// directories (`NFS`, `MSDOS`/vfat, `exFAT`, `CIFS`, `SMB2`, `DrvFs`, `9P`, `FUSE`).
+priv fn link_is_synthetic_uid_fs_magic(magic: u64) -> bool {
+    magic == 0x6969
+        || magic == 0x4d44
+        || magic == 0x2011_bab0
+        || magic == 0xff53_4d42
+        || magic == 0xfe53_4d42
+        || magic == 0x5346_4846
+        || magic == 0x0102_1997
+        || magic == 0x6573_5546
+}
+
+/// Classify POSIX ownership of a freshly created empty stage dir. Returns `.Some(.Owned)` when
+/// UID matches `my_uid` (or non-POSIX); returns `.Some(.SyntheticMount)` only when positive
+/// Linux `fstatfs` magic identifies a synthetic/squashed-UID mount on a non-sticky parent with
+/// matching UID; fails closed (`.None`) on local filesystems so foreign-owned dirs are rejected.
+priv fn link_classify_stage_ownership(
+    is_posix: bool,
+    my_uid: u32,
+    st_fd: std.sys.CStat,
+    parent_opt: Option<std.os.DirFd>,
+    fs_magic: u64,
+) -> Option<LinkStageOwnership> needs { std.os.Libc } {
+    if !is_posix { return .Some(.Owned) }
+    let fd_uid = std.sys.stat_uid(st_fd)
+    if fd_uid == my_uid { return .Some(.Owned) }
+    if !link_is_synthetic_uid_fs_magic(fs_magic) { return .None }
+    if parent_opt is .Some(p) {
+        match (try p.borrow_dir().as_fd().fstat()) {
+            .Ok(st_p) if (std.sys.stat_mode(st_p) & LINK_STICKY_BIT) == 0 && std.sys.stat_uid(st_p) == fd_uid => {
+                .Some(.SyntheticMount)
+            }
+            .Ok(_) | .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Whether POSIX `S_ISVTX` on `st_p` guarantees owner-only unlinking for `my_uid`: false for
+/// root (`my_uid == 0`) and the parent directory's own owner (`stat_uid(st_p) == my_uid`), both
+/// of whom bypass the sticky-bit restriction.
+priv fn link_sticky_unlink_safe(is_posix: bool, my_uid: u32, st_p: std.sys.CStat) -> bool {
+    is_posix && my_uid != 0 && (std.sys.stat_mode(st_p) & LINK_STICKY_BIT) != 0 && std.sys.stat_uid(st_p) != my_uid
+}
+
+/// Stamp `.blood-stage-owner` inside an already-pinned empty `dir_fd`, acquiring the exclusive
+/// non-blocking `flock` lease before writing the payload bytes.
+priv fn link_stage_stamp_owner_fd(dir_fd: std.os.DirFd, payload: str) -> Option<std.os.Fd> needs { std.os.Libc } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd_res = try dir_fd.open_at_bytes(LINK_STAGE_OWNER_FILE, flags, 384)
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let ok = link_try_lock_once(fd) == 0 && (try { std.os.write_all(fd, payload)?; true } catch { std.os.Errno { .. } => false })
+    if !ok {
+        std.os.close_quiet(move fd)
+        dir_fd.unlink_at(LINK_STAGE_OWNER_FILE, 0) ?? ()
+        return .None
+    }
+    .Some(move fd)
+}
+
+/// Create `<parent>/<leaf>` through an already-open `parent_fd` (`mkdir_at_bytes`, falling back
+/// to `std.os.mkdir` only if `parent` is not readable), open `dir_fd` with `O_DIRECTORY |
+/// O_NOFOLLOW`, verify it is empty and matches `fstatat(parent, leaf, NOFOLLOW)`, classify
+/// ownership via [[link_classify_stage_ownership]], normalize `0700` and stamp `.blood-stage-owner`
+/// when owned, and return a [[PinnedStageDir]].
+priv fn link_create_pinned_stage_dir_with(
+    parent: str,
+    leaf: str,
+    full_path: str,
+    payload_opt: Option<str>,
+    my_uid: u32,
+    fs_magic_override: Option<u64>,
+) -> PinnedStageDir needs { std.os.Libc } fails { std.os.Errno } {
+    let dir_path = if parent == "" { "." } else { parent }
+    let parent_opt: Option<std.os.DirFd> = match (try std.os.DirFd.open_dir(dir_path)) {
+        .Ok(d) => .Some(move d)
+        .Err(_) => .None
+    }
+    let mk_err: Option<i32> = if parent_opt is .Some(p) {
+        try {
+            p.mkdir_at_bytes(leaf, LINK_STAGE_MODE_PRIVATE.to_u32())?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+    } else {
+        try {
+            std.os.mkdir(full_path, LINK_STAGE_MODE_PRIVATE.to_u32())?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+    }
+    if mk_err is .Some(code) {
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code }
+    }
+    let dir_res = if parent_opt is .Some(p) {
+        try p.open_dir_at_nofollow(leaf)
+    } else {
+        try std.os.DirFd.open_dir_nofollow(full_path)
+    }
+    let dir_fd: std.os.DirFd = match move dir_res {
+        .Ok(d) => d
+        .Err(e) => {
+            link_close_opt_dir_fd(move parent_opt)
+            fail e
+        }
+    }
+    let is_posix = !(std.os.target() is .Windows | .Wasm)
+    let st_fd = match (try dir_fd.borrow_dir().as_fd().fstat()) {
+        .Ok(st) => st
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            link_close_opt_dir_fd(move parent_opt)
+            fail e
+        }
+    }
+    let meta_fd = std.sys.stat_meta(st_fd)
+    if !(meta_fd.kind is .Dir) {
+        std.os.DirFd.close_quiet(move dir_fd)
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+    let is_empty: bool = match (try link_dir_is_empty(dir_fd)) {
+        .Ok(v) => v
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move dir_fd)
+            link_close_opt_dir_fd(move parent_opt)
+            fail e
+        }
+    }
+    if !is_empty {
+        std.os.DirFd.close_quiet(move dir_fd)
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+    let .Some(want_id) = meta_fd.file_id() else {
+        std.os.DirFd.close_quiet(move dir_fd)
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    let id_consistent: bool = if parent_opt is .Some(p) {
+        match (try p.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+            .Ok(st_at) => link_dir_matches_id(st_at, want_id)
+            .Err(_) => false
+        }
+    } else {
+        true
+    }
+    if !id_consistent {
+        std.os.DirFd.close_quiet(move dir_fd)
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    let fs_magic: u64 = if is_posix && std.sys.stat_uid(st_fd) != my_uid {
+        match fs_magic_override {
+            .Some(m) => m
+            .None => (try dir_fd.linux_fs_magic()).ok() ?? 0
+        }
+    } else {
+        0
+    }
+    let .Some(ownership) = link_classify_stage_ownership(is_posix, my_uid, st_fd, parent_opt, fs_magic) else {
+        std.os.DirFd.close_quiet(move dir_fd)
+        // Unlink on a sticky parent only when `S_ISVTX` strictly enforces owner-only removal
+        // (neither root nor the parent directory's own owner).
+        if parent_opt is .Some(p) {
+            let safe_sticky: bool = match (try p.borrow_dir().as_fd().fstat()) {
+                .Ok(st_p) => link_sticky_unlink_safe(is_posix, my_uid, st_p)
+                .Err(_) => false
+            }
+            if safe_sticky {
+                if (try p.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() is .Some(st_chk)
+                    && link_dir_matches_id(st_chk, want_id)
+                {
+                    p.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? ()
+                }
+            }
+        }
+        link_close_opt_dir_fd(move parent_opt)
+        fail std.os.Errno { code: std.os.EPERM }
+    }
+    let owner_lock: Option<std.os.Fd> = match ownership {
+        .Owned => {
+            link_ensure_private_dir_mode(dir_fd, st_fd)
+            match payload_opt {
+                .Some(payload) => link_stage_stamp_owner_fd(dir_fd, payload)
+                .None => .None
+            }
+        }
+        .SyntheticMount => .None
+    }
+    PinnedStageDir {
+        path: full_path.clone(),
+        leaf: leaf.clone(),
+        parent_fd: move parent_opt,
+        dir_fd: move dir_fd,
+        file_id: want_id,
+        owner_lock,
+    }
+}
+
+priv fn link_create_pinned_stage_dir(
+    parent: str,
+    leaf: str,
+    full_path: str,
+    payload_opt: Option<str>,
+) -> PinnedStageDir needs { std.os.Libc } fails { std.os.Errno } {
+    let my_uid: u32 = if !(std.os.target() is .Windows | .Wasm) { host_geteuid() } else { 0 }
+    link_create_pinned_stage_dir_with(parent, leaf, full_path, payload_opt, my_uid, .None)?
+}
+
+priv fn link_stage_prepare_payload(kind: LinkStageKind, pid: u32) -> Option<str> needs { std.os.Libc } {
+    let scope = provide { std.sys.SystemEnv } { link_stage_scope_with() } ?? return .None
+    .Some(link_stage_owner_payload(kind, pid, scope))
+}
+
+priv fn link_pid_is_dead(pid: u32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH
+    }
+}
+
+/// Fail-closed sweeper directory check: requires `FileKind.Dir`, exact `want_id`, and on POSIX
+/// effective-UID ownership plus `0700` access-permission bits (`mode & 0o777 == 0o700`, tolerating
+/// inherited directory setgid on group-shared parents).
+priv fn link_dir_stat_ok(st: std.sys.CStat, is_posix: bool, my_uid: u32, want_id: std.sys.FileId) -> bool {
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is .Dir) { return false }
+    if is_posix {
+        if std.sys.stat_uid(st) != my_uid { return false }
+        if (std.sys.stat_mode(st) & LINK_STAGE_MODE_MASK) != LINK_STAGE_MODE_PRIVATE { return false }
+    }
+    link_file_id_eq(meta.file_id(), .Some(want_id))
+}
+
+priv fn link_read_exact_fd(fd: std.os.Fd, want: [u8]) -> bool needs { std.os.Libc } {
+    if want.len() == 0 || want.len() > 512 { return false }
+    let cap = want.len() + 1
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let got: u64 = 0
+    while got < cap {
+        let chunk = buf.slice_mut(got, cap)
+        let n = match (try std.os.read(fd, mut chunk)) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        if n == 0 { break }
+        got += n
+    }
+    got == want.len() && std.bytes.eq(buf.view_of()[0..got], want)
+}
+
+priv fn link_owner_stat_ok(st: std.sys.CStat, is_posix: bool, my_uid: u32, want_len: u64) -> bool {
+    (std.sys.stat_meta(st).kind is .File)
+        && (!is_posix || std.sys.stat_uid(st) == my_uid)
+        && std.sys.stat_size(st) >= 0
+        && std.sys.stat_size(st).to_u64() == want_len
+}
+
+/// Verify Blood provenance, host/PID-namespace scope, exclusive `flock` lease (`O_RDWR` so Linux
+/// NFSv4 `fcntl`-emulated exclusive locks work), and confirmed dead PID (`ESRCH`). Returns the
+/// held exclusive lease `Fd` so competing sweepers stay serialized across payload removal.
+priv fn link_stage_acquire_verified_owner(
+    child: std.os.DirFd,
+    kind: LinkStageKind,
+    pid: u32,
+    is_posix: bool,
+    my_uid: u32,
+    cur_scope: str,
+) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Process } {
+    let want_payload = link_stage_owner_payload(kind, pid, cur_scope)
+    let flags = std.os.O_RDWR | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let opened = try child.open_at_bytes(LINK_STAGE_OWNER_FILE, flags, 0)
+    let owner_fd: std.os.Fd = match move opened {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    let verified: bool = {
+        let st = match (try owner_fd.fstat()) {
+            .Ok(s) => s
+            .Err(_) => {
+                std.os.close_quiet(move owner_fd)
+                return .None
+            }
+        }
+        link_owner_stat_ok(st, is_posix, my_uid, want_payload.len())
+            && link_try_lock_once(owner_fd) == 0
+            && link_read_exact_fd(owner_fd, want_payload)
+            && link_pid_is_dead(pid)
+    }
+    if verified {
+        .Some(move owner_fd)
+    } else {
+        std.os.close_quiet(move owner_fd)
+        .None
+    }
+}
+
+priv fn link_remove_verified_stage_dir(
+    parent_fd: std.os.DirFd,
+    leaf: str,
+    kind: LinkStageKind,
+    pid: u32,
+    is_posix: bool,
+    my_uid: u32,
+    want_id: std.sys.FileId,
+    cur_scope: str,
+) -> bool needs { std.os.Libc, std.sys.Process } {
+    let opened = try parent_fd.open_dir_at_nofollow(leaf)
+    let child: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    let cleared: bool = {
+        defer std.os.DirFd.close_quiet(move child)
+        match (try child.borrow_dir().as_fd().fstat()) {
+            .Ok(st_fd) if link_dir_stat_ok(st_fd, is_posix, my_uid, want_id) => {
+                match move link_stage_acquire_verified_owner(child, kind, pid, is_posix, my_uid, cur_scope) {
+                    .Some(owner_fd) => link_drain_and_unlink_owner(child, .Some(move owner_fd))
+                    .None => false
+                }
+            }
+            .Ok(_) | .Err(_) => false
+        }
+    }
+    if !cleared { return false }
+    let st_after = match (try parent_fd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(st) => st
+        .Err(_) => return false
+    }
+    if !link_dir_stat_ok(st_after, is_posix, my_uid, want_id) { return false }
+    try {
+        parent_fd.unlink_at(leaf, std.os.AT_REMOVEDIR)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+priv fn link_is_inside_stage_dir(parent: str) -> bool {
+    let base = path_basename(parent)
+    if link_parse_stage_dir_leaf(base) is .Some(_) { return true }
+    base == "out" && link_parse_stage_dir_leaf(path_basename(path_parent_dir(parent))) is .Some(_)
+}
+
+/// Read-only eligibility pre-check used during directory scanning so live, unmarked, non-`0700`,
+/// or foreign-host directories do not consume the 64-entry removal budget and starve dead stages
+/// behind them. Every selected candidate is still re-verified under an exclusive `flock` lease
+/// before removal.
+priv fn link_stage_candidate_eligible(
+    parent_fd: std.os.DirFd,
+    leaf: str,
+    kind: LinkStageKind,
+    pid: u32,
+    is_posix: bool,
+    my_uid: u32,
+    want_id: std.sys.FileId,
+    cur_scope: str,
+) -> bool needs { std.os.Libc } {
+    let opened = try parent_fd.open_dir_at_nofollow(leaf)
+    let child: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    defer std.os.DirFd.close_quiet(move child)
+    let st_fd = match (try child.borrow_dir().as_fd().fstat()) {
+        .Ok(st) => st
+        .Err(_) => return false
+    }
+    if !link_dir_stat_ok(st_fd, is_posix, my_uid, want_id) { return false }
+    let want_payload = link_stage_owner_payload(kind, pid, cur_scope)
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let owner_fd: std.os.Fd = match (try child.open_at_bytes(LINK_STAGE_OWNER_FILE, flags, 0)) {
+        .Ok(f) => f
+        .Err(_) => return false
+    }
+    defer std.os.close_quiet(move owner_fd)
+    let st = match (try owner_fd.fstat()) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    link_owner_stat_ok(st, is_posix, my_uid, want_payload.len())
+        && link_read_exact_fd(owner_fd, want_payload)
+}
+
+/// Bounded, streaming sweep of verified stale Blood link staging directories in `parent`.
+/// Filters candidates via read-only eligibility checks before counting toward the 64-entry
+/// removal cap (preventing live/unmarked/foreign dirs from starving dead stages behind them)
+/// and lazily loads host/PID-namespace scope only when at least one dead `0700` candidate exists.
+priv fn link_sweep_stale_stage_dirs_with(parent: str) needs { std.os.Libc, std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Wasm || link_is_inside_stage_dir(parent) { return }
+    let dir_path = if parent == "" { "." } else { parent }
+    let opened = try std.os.DirFd.open_dir(dir_path)
+    let parent_fd: std.os.DirFd = match move opened {
+        .Ok(d) => d
+        .Err(_) => return
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+
+    let self_pid = std.sys.Process.pid()
+    let is_posix = !(std.os.target() is .Windows | .Wasm)
+    let my_uid: u32 = if is_posix { host_geteuid() } else { 0 }
+    let cur_scope_opt: Option<str> = .None
+    let candidates: Vec<(str, LinkStageKind, u32, std.sys.FileId)> = []
+    {
+        let scan_res = try parent_fd.open_dir_at(".")
+        let scan_fd: std.os.DirFd = match move scan_res {
+            .Ok(d) => d
+            .Err(_) => return
+        }
+        defer std.os.DirFd.close_quiet(move scan_fd)
+        let cur = std.os.DirCursor.new()
+        let buf = std.bytes.Bytes.zeroed(8192)
+        let scanned: u64 = 0
+        while scanned < LINK_SWEEP_MAX_ENTRIES && candidates.len() < LINK_SWEEP_MAX_REMOVED {
+            let dent = match (try cur.next(scan_fd, mut buf, 8192)) {
+                .Ok(.Some(d)) => d
+                .Ok(.None) | .Err(_) => break
+            }
+            scanned += 1
+            // `dtype` 4 is `DT_DIR`, 0 is `DT_UNKNOWN`; skip files/symlinks without allocating.
+            if dent.dtype != 4 && dent.dtype != 0 { continue }
+            if dent.name_len < 12 || buf.byte(dent.name_off) != '.' { continue }
+            let name_bytes = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+            let .Some((kind, pid)) = link_parse_stage_dir_bytes(name_bytes) else { continue }
+            if pid == self_pid || !link_pid_is_dead(pid) { continue }
+            let leaf = (try std.bytes.to_str_ascii(name_bytes)).ok() ?? continue
+            let st_at = match (try parent_fd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)) {
+                .Ok(st) => st
+                .Err(_) => continue
+            }
+            let .Some(want_id) = std.sys.stat_meta(st_at).file_id() else { continue }
+            if !link_dir_stat_ok(st_at, is_posix, my_uid, want_id) { continue }
+            let cur_scope = match cur_scope_opt {
+                .Some(s) => s
+                .None => match link_stage_scope_with() {
+                    .Some(s) => {
+                        cur_scope_opt = .Some(s.clone())
+                        s
+                    }
+                    .None => return
+                }
+            }
+            if link_stage_candidate_eligible(parent_fd, leaf, kind, pid, is_posix, my_uid, want_id, cur_scope) {
+                candidates.push((leaf, kind, pid, want_id))
+            }
+        }
+    }
+    let .Some(cur_scope) = cur_scope_opt else { return }
+    for (leaf, kind, pid, want_id) in candidates {
+        let _ = link_remove_verified_stage_dir(parent_fd, leaf, kind, pid, is_posix, my_uid, want_id, cur_scope)
+    }
+}
+
+priv fn link_sweep_stale_in_parent(parent: str) needs { std.os.Libc } {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        link_sweep_stale_stage_dirs_with(parent)
+    }
+}
+
+/// Best-effort sweep of verified stale Blood link staging directories beside `out_path`.
+/// Skips nested staging directories, preserves live/same-PID/foreign-host/unmarked/non-`0700`/
+/// symlink/missing-`FileId` entries, and never fails the caller.
+pub fn link_sweep_stale_for_output(out_path: str) needs { std.os.Libc } {
+    link_sweep_stale_in_parent(path_parent_dir(out_path))
+}
+
+priv fn link_open_stage_dir_with(
+    flavor: std.path.PathFlavor,
+    parent: str,
+    dir_kind: LinkStageDirKind,
+    my_uid: u32,
+    fs_magic_override: Option<u64>,
+) -> LinkStageDir needs { std.os.Libc } fails { std.os.Errno } {
+    if parent != "" {
+        std.os.mkdir_all(parent)?
+    }
+    link_sweep_stale_in_parent(parent)
+    let kind = link_stage_kind_from_dir_kind(dir_kind)
+    let leaf_kind = link_pid_nonce_from_dir_kind(dir_kind)
+    let pid = std.os.current_pid().to_i32()
+    let payload_opt: Option<str> = if pid > 0 { link_stage_prepare_payload(kind, pid.to_u32()) } else { .None }
+    let seed = std.rt.temp_nonce(pid, link_stage_nonce_tag(dir_kind))
+    let limit: u64 = 64
+    for attempt in 0..limit {
+        let leaf = link_stage_dir_leaf(leaf_kind, pid, std.u64.wrapping_add(seed, attempt))
+        let cand = std.path.join_in(flavor, parent, leaf)
+        let created = try link_create_pinned_stage_dir_with(parent, leaf, cand, payload_opt, my_uid, fs_magic_override)
+        match move created {
+            .Ok(pinned) => {
+                let payload_dir = std.path.join_in(flavor, cand, "out")
+                let mk_out_err: Option<i32> = try {
+                    pinned.dir_fd.mkdir_at_bytes("out", LINK_STAGE_MODE_PRIVATE.to_u32())?
+                    .None
+                } catch {
+                    std.os.Errno { code } => .Some(code)
+                }
+                if mk_out_err is .Some(code) {
+                    link_pinned_stage_cleanup(move pinned)
+                    fail std.os.Errno { code }
+                }
+                return LinkStageDir { path: cand, payload_dir, pinned }
+            }
+            .Err(std.os.Errno { code }) => if code != std.os.EEXIST { fail std.os.Errno { code } }
+        }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn link_open_stage_dir_in(
+    flavor: std.path.PathFlavor,
+    parent: str,
+    dir_kind: LinkStageDirKind,
+) -> LinkStageDir needs { std.os.Libc } fails { std.os.Errno } {
+    let my_uid: u32 = if !(std.os.target() is .Windows | .Wasm) { host_geteuid() } else { 0 }
+    link_open_stage_dir_with(flavor, parent, dir_kind, my_uid, .None)?
+}
+
+/// Create a private `0700` sibling staging directory for `kind` inside `parent`, sweeping
+/// verified stale Blood staging directories in `parent` first, pinning the empty created
+/// directory via [[PinnedStageDir]], creating its dedicated `out/` payload subdir through
+/// `dir_fd`, and best-effort stamping an exclusively locked `.blood-stage-owner` lease (if
+/// stamping fails on an unsupported or synthetic-UID filesystem, the build proceeds and future
+/// sweepers fail closed).
+pub fn link_open_stage_dir(parent: str, kind: LinkStageDirKind) -> LinkStageDir needs { std.os.Libc } fails { std.os.Errno } {
+    link_open_stage_dir_in(std.path.host_flavor(), parent, kind)?
+}

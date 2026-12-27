@@ -1,0 +1,1054 @@
+namespace blood.drive;
+
+pub fn pkg_process(exe: str, args: Vec<str>) -> str needs { std.os.Libc } fails { PkgFault } {
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 120000000000
+    let out = provide { std.sys.SystemProcess } { try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail PkgFault { why: "$exe: ${output.stderr.trim()}" }
+        _ => fail PkgFault { why: "$exe failed" }
+    } }
+    out.stdout.trim().clone()
+}
+
+priv fn pkg_cache_root() -> str needs { std.os.Libc } {
+    blood.drive_core.env_text("BLOOD_PKG_CACHE")
+}
+
+priv fn pm_test_mode(path: str) -> u32 needs { std.os.Libc, std.test.Asserts } {
+    let st = std.sys.zero_stat()
+    assert std.os.lstat_code(path, mut st) == 0
+    std.sys.stat_mode(st).to_u32() & 4095u32
+}
+
+priv fn pm_test_chmod_file(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let f = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow(), 0u32)?
+    defer std.os.close_quiet(move f)
+    std.os.fchmod(f.borrow().raw_fd(), mode)?
+}
+
+priv fn pm_test_chmod_dir(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.open_dir_nofollow(path)?
+    defer std.os.DirFd.close_quiet(move d)
+    std.os.fchmod(d.raw_fd(), mode)?
+}
+
+priv fn pm_test_symlink(parent: str, target: str, name: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let d = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move d)
+    std.os.symlinkat(target, d, name)?
+}
+
+/// POSIX `mkfifo`, to plant a special-file root a package walk must refuse without blocking.
+priv extern service PkgMountFifo {
+    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+}
+
+priv fn pm_test_rejects(path: str, needle: str) -> bool needs { std.os.Libc } {
+    try {
+        pkg_seal(path)?
+        false
+    } catch {
+        PkgFault { why } => why.contains(needle)
+    }
+}
+
+test "pkg_seal sets exact fd-bound file and directory modes including restricted subtrees" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-seal-modes")?
+        let locked_dir = "$root/tree/locked"
+        defer {
+            let _ = try pm_test_chmod_dir(locked_dir, 448u32)
+            let _ = try std.os.remove_all(root)
+        }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/sub")?
+        std.sys.Fs.make_dir_all("$tree/wide")?
+        std.sys.Fs.make_dir_all("$tree/legacy")?
+        std.sys.Fs.make_dir_all(locked_dir)?
+        std.sys.Fs.write("$tree/plain.txt", std.bytes.of_str("plain"))?
+        std.sys.Fs.write("$tree/sub/tool.sh", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write("$tree/sub/other_exec", std.bytes.of_str("x"))?
+        std.sys.Fs.write("$locked_dir/hidden.txt", std.bytes.of_str("h"))?
+        pm_test_chmod_file("$tree/plain.txt", 384u32)? // 0o600
+        pm_test_chmod_file("$tree/sub/tool.sh", 448u32)? // 0o700
+        pm_test_chmod_file("$tree/sub/other_exec", 417u32)? // 0o641
+        pm_test_chmod_file("$locked_dir/hidden.txt", 384u32)? // 0o600
+        pm_test_chmod_dir(tree, 448u32)? // 0o700
+        pm_test_chmod_dir("$tree/sub", 448u32)? // 0o700
+        pm_test_chmod_dir("$tree/wide", 511u32)? // 0o777
+        pm_test_chmod_dir("$tree/legacy", 365u32)? // 0o555
+        pm_test_chmod_dir(locked_dir, 256u32)? // 0o400 (no owner x)
+
+        pkg_seal(tree)?
+
+        assert pm_test_mode(tree) == 0o700
+        assert pm_test_mode("$tree/sub") == 0o700
+        assert pm_test_mode("$tree/wide") == 0o700
+        assert pm_test_mode("$tree/legacy") == 0o700
+        assert pm_test_mode(locked_dir) == 0o700
+        assert pm_test_mode("$tree/plain.txt") == 0o400
+        assert pm_test_mode("$tree/sub/tool.sh") == 0o500
+        assert pm_test_mode("$tree/sub/other_exec") == 0o500
+        assert pm_test_mode("$locked_dir/hidden.txt") == 0o400
+
+        // Second seal is idempotent.
+        pkg_seal(tree)?
+        assert pm_test_mode("$tree/plain.txt") == 0o400
+        assert pm_test_mode(tree) == 0o700
+    }
+}
+
+test "pkg_seal refuses root and nested symlinks, trailing-slash symlinks, and non-directories without touching targets" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-seal-sym")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        let outside = "$root/outside"
+        std.sys.Fs.make_dir_all(outside)?
+        let outside_file = "$outside/target.txt"
+        std.sys.Fs.write(outside_file, std.bytes.of_str("keep"))?
+        pm_test_chmod_dir(outside, 448u32)? // 0o700
+        pm_test_chmod_file(outside_file, 420u32)? // 0o644
+
+        // Root symlink (with and without trailing slash).
+        pm_test_symlink(root, outside, "root_link")?
+        assert pm_test_rejects("$root/root_link", "symbolic link")
+        assert pm_test_rejects("$root/root_link/", "symbolic link")
+        assert pm_test_mode(outside) == 448u32
+        assert pm_test_mode(outside_file) == 420u32
+
+        // Root non-directory and missing path.
+        assert pm_test_rejects(outside_file, "cannot seal")
+        assert pm_test_rejects("$root/missing", "cannot seal")
+
+        // Nested file symlink leaves parent at 0700 (post-order) and target untouched.
+        let file_tree = "$root/file_tree"
+        std.sys.Fs.make_dir_all(file_tree)?
+        pm_test_symlink(file_tree, outside_file, "link.txt")?
+        pm_test_chmod_dir(file_tree, 448u32)? // 0o700
+        assert pm_test_rejects(file_tree, "symbolic link")
+        assert pm_test_mode(file_tree) == 448u32
+        assert pm_test_mode(outside_file) == 420u32
+
+        // Nested directory symlink leaves target directory and its file untouched.
+        let dir_tree = "$root/dir_tree"
+        std.sys.Fs.make_dir_all(dir_tree)?
+        pm_test_symlink(dir_tree, outside, "sub_link")?
+        assert pm_test_rejects(dir_tree, "symbolic link")
+        assert pm_test_mode(outside) == 448u32
+        assert pm_test_mode(outside_file) == 420u32
+
+        // Dangling symlink is refused.
+        let dangle_tree = "$root/dangle_tree"
+        std.sys.Fs.make_dir_all(dangle_tree)?
+        pm_test_symlink(dangle_tree, "$root/does_not_exist", "dangling")?
+        assert pm_test_rejects(dangle_tree, "symbolic link")
+    }
+}
+
+priv fn pm_test_pattern_bytes(len: u64) -> std.Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(((i * 131u64 + 17u64) & 255u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pm_test_seed_tree(dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all("$dir/sub/deep")?
+    std.sys.Fs.make_dir_all("$dir/empty_dir")?
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    std.sys.Fs.make_dir_all("$dir/sub/π")?
+    std.sys.Fs.write("$dir/package.blood", std.bytes.of_str("Package { name: \"demo\" }\n"))?
+    std.sys.Fs.write("$dir/empty.txt", std.bytes.of_str(""))?
+    std.sys.Fs.write("$dir/sub/z.txt", std.bytes.of_str("zeta"))?
+    std.sys.Fs.write("$dir/sub/a.txt", std.bytes.of_str("alpha"))?
+    std.sys.Fs.write("$dir/sub/deep/leaf.txt", std.bytes.of_str("leaf"))?
+    std.sys.Fs.write("$dir/sub/café.txt", std.bytes.of_str("coffee"))?
+    std.sys.Fs.write("$dir/sub/π/note.txt", std.bytes.of_str("3.14"))?
+    std.sys.Fs.write("$dir/exact64k.bin", pm_test_pattern_bytes(65536u64))?
+    std.sys.Fs.write("$dir/over64k.bin", pm_test_pattern_bytes(65537u64))?
+    std.sys.Fs.write("$dir/bin/run.sh", std.bytes.of_str("#!/bin/sh\necho hi\n"))?
+    std.sys.Fs.write("$dir/bin/other", std.bytes.of_str("x"))?
+    if !(std.os.target() is .Windows) {
+        pm_test_chmod_file("$dir/package.blood", 384u32)?
+        pm_test_chmod_file("$dir/bin/run.sh", 448u32)?
+        pm_test_chmod_file("$dir/bin/other", 417u32)?
+    }
+}
+
+test "pkg_tree_scan_into stages exact 64 KiB and 64 KiB+1 payloads and hides scratch paths on error" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-scan-stage")?
+        defer { let _ = try std.os.remove_all(root) }
+        let src = "$root/src"
+        let dst = "$root/dst"
+        pm_test_seed_tree(src)?
+        std.sys.Fs.make_dir_all(dst)?
+        let scans: u64 = 0
+        let (digest, _) = pkg_tree_scan_into(src, .Some(dst.clone()), mut scans)?
+        assert scans == 1
+        assert pkg_tree_at(dst)?.hex() == digest.hex()
+        assert std.sys.Fs.stat("$dst/empty.txt")?.len == 0
+        let exact_got = std.sys.Fs.read("$dst/exact64k.bin")?
+        let exact_want = pm_test_pattern_bytes(65536)
+        assert std.bytes.eq(exact_got.view_of(), exact_want.view_of())
+        let over_got = std.sys.Fs.read("$dst/over64k.bin")?
+        let over_want = pm_test_pattern_bytes(65537)
+        assert std.bytes.eq(over_got.view_of(), over_want.view_of())
+        assert std.sys.Fs.stat("$dst/empty_dir")?.kind is .Dir
+        if !(std.os.target() is .Windows) {
+            assert pm_test_mode("$dst/sub") == 0o700
+            assert pm_test_mode("$dst/package.blood") == 0o400
+            assert pm_test_mode("$dst/bin/run.sh") == 0o500
+        }
+
+        // Subdirectory collision reports staging error without leaking the scratch directory name.
+        let src_dir = "$root/src-dir"
+        std.sys.Fs.make_dir_all("$src_dir/sub")?
+        std.sys.Fs.write("$src_dir/sub/a.txt", std.bytes.of_str("a"))?
+        let stage_dir = "$root/.stage.blood-tmp-dir"
+        std.sys.Fs.make_dir_all(stage_dir)?
+        std.sys.Fs.write("$stage_dir/sub", std.bytes.of_str("collide"))?
+        let s1: u64 = 0
+        let dir_err: str = try {
+            let _ = pkg_tree_scan_into(src_dir, .Some(stage_dir.clone()), mut s1)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert dir_err.contains("cannot stage package directory:") && !dir_err.contains(".stage.blood-tmp-dir")
+
+        // File collision preserves errno without leaking the scratch directory name.
+        let src_file = "$root/src-file"
+        std.sys.Fs.make_dir_all(src_file)?
+        std.sys.Fs.write("$src_file/a.txt", std.bytes.of_str("a"))?
+        let stage_file = "$root/.stage.blood-tmp-file"
+        std.sys.Fs.make_dir_all(stage_file)?
+        std.sys.Fs.write("$stage_file/a.txt", std.bytes.of_str("collide"))?
+        let s2: u64 = 0
+        let file_err: str = try {
+            let _ = pkg_tree_scan_into(src_file, .Some(stage_file.clone()), mut s2)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert file_err.contains("cannot stage package tree: errno ") && !file_err.contains(".stage.blood-tmp-file")
+    }
+}
+
+test "b1006: pkg_tree_at and pkg_tree_scan_into skip nested package directories" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-mount-nested")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ui = "$root/pkg/ui"
+        let doc = "$ui/doc"
+        std.sys.Fs.make_dir_all(doc)?
+        let manifest_bytes = std.bytes.of_str("Package { name: \"ui\" }\n")
+        let lib_bytes = std.bytes.of_str("namespace ui;\n")
+        std.sys.Fs.write("$ui/package.blood", manifest_bytes)?
+        std.sys.Fs.write("$ui/lib.blood", lib_bytes)?
+        std.sys.Fs.write("$doc/package.blood", std.bytes.of_str("Package { name: \"ui.doc\" }\n"))?
+        std.sys.Fs.write("$doc/doc.blood", std.bytes.of_str("namespace ui.doc; // v1\n"))?
+
+        let h1 = pkg_tree_at(ui)?.hex()
+        // The source pin remains exactly the digest of the parent's own sorted files.
+        let expected = blood.drive_core.PkgTreeHasher.new()
+        expected.begin_entry("lib.blood", lib_bytes.len())?
+        expected.write(lib_bytes.view_of())
+        expected.begin_entry("package.blood", manifest_bytes.len())?
+        expected.write(manifest_bytes.view_of())
+        assert h1 == expected.finish().hex()
+
+        std.sys.Fs.write("$doc/doc.blood", std.bytes.of_str("namespace ui.doc; // v2\n"))?
+        std.sys.Fs.write("$doc/extra.blood", std.bytes.of_str("namespace ui.doc; // extra\n"))?
+        assert pkg_tree_at(ui)?.hex() == h1
+
+        let stage = "$root/stage"
+        std.sys.Fs.make_dir_all(stage)?
+        let scans: u64 = 0u64
+        let (staged_hash, _) = pkg_tree_scan_into(ui, Option<str>.Some(stage.clone()), mut scans)?
+        assert staged_hash.hex() == h1 && scans == 1u64
+        assert std.sys.Fs.exists("$stage/package.blood")?
+        assert std.sys.Fs.exists("$stage/lib.blood")?
+        assert !(std.sys.Fs.exists("$stage/doc")?)
+
+        pm_test_chmod_dir(ui, 0o700)?
+        pm_test_chmod_file("$ui/package.blood", 0o400)?
+        pm_test_chmod_file("$ui/lib.blood", 0o400)?
+        pm_test_chmod_dir(doc, 448u32)?
+        let s0: u64 = 0u64
+        let (_, unsealed) = pkg_tree_scan_into(ui, Option<str>.None, mut s0)?
+        assert !unsealed
+
+        let link_dir = "$ui/linkpkg"
+        std.sys.Fs.make_dir_all(link_dir)?
+        pm_test_symlink(link_dir, "$doc/package.blood", "package.blood")?
+        let link_err: str = try {
+            let _ = pkg_tree_at(ui)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert link_err.contains("symlink or special file in package: linkpkg/package.blood")
+    }
+}
+
+test "cached package trees refuse nested package directories" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-staged-nested")?
+        defer { let _ = try std.os.remove_all(root) }
+        let src = "$root/src"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write("$src/package.blood", std.bytes.of_str("Package { name: \"parent\" }\n"))?
+        std.sys.Fs.write("$src/lib.blood", std.bytes.of_str("namespace parent;\n"))?
+        let hash = "blake3:${pkg_tree_at(src)?.hex()}"
+        let hex = hash[7u64..hash.len()]
+        let cache = "$root/cache"
+        let cached = "$cache/$hex"
+        std.sys.Fs.make_dir_all(cached)?
+        let stage_scans: u64 = 0u64
+        let (cached_pin, _) = pkg_tree_scan_into(src, Option<str>.Some(cached.clone()), mut stage_scans)?
+        assert "blake3:${cached_pin.hex()}" == hash
+        assert pkg_cached(cache, hash)? == cached
+
+        // A nested package directory is not valid in a staged cache tree.
+        std.sys.Fs.make_dir_all("$cached/sub")?
+        std.sys.Fs.write("$cached/sub/package.blood", std.bytes.of_str("Package { name: \"nested\" }\n"))?
+        std.sys.Fs.write("$cached/sub/ignored.blood", std.bytes.of_str("ignored"))?
+        let path_why: str = try {
+            let _ = pkg_tree_scan_into_path_with_caps(cached, Option<str>.None, 64u64, 64u64, false)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert path_why == "nested package directory in staged package: sub"
+        let dirfd_why: str = try {
+            let _ = pkg_tree_scan_into_dirfd_with_caps(cached, Option<str>.None, 64u64, 64u64, false)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert dirfd_why == path_why
+
+        let cache_why: str = try { let _ = pkg_cached(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert cache_why.starts_with(path_why) && cache_why.contains("run blood pkg fetch")
+    }
+}
+
+test "pkg_url_ok rejects disallowed URLs even with local access enabled" {
+    let disallowed = [
+        "http://example.invalid",
+        "http://example.invalid/f",
+        "http://203.0.113.5/f",
+        "http://127.0.0.1.evil.invalid/f",
+        "http://localhost.example.invalid/f",
+        "http://localhost.:8080/f",
+        "http://127.0.0.2/f",
+        "http://[::1]:8080/f",
+        "http://user@example.invalid/f",
+        "http://localhost@203.0.113.5:8080/f",
+        "http://127.0.0.1@203.0.113.5/f",
+        "http://user@127.0.0.1:8080/f",
+        "http:///f",
+        "http://",
+        "HTTP://localhost:8080/f",
+        "HTTPS://example.invalid/f",
+        "git://example.invalid/repo",
+        "git://localhost/repo",
+        "ssh://example.invalid/repo",
+        "ftp://example.invalid/f",
+        "ext::sh -c true",
+        "ext::helper",
+        "file://srv/share",
+        "file://[::1]/tmp/forge",
+        "file:///tmp/forge?q=1",
+        "file:///tmp/forge#frag",
+        "//srv/share",
+        "\\\\srv\\share",
+        "relative/forge",
+        "../forge",
+        "",
+        "-bad",
+        "https://exa mple/f",
+    ]
+    for bad in disallowed {
+        assert !pkg_url_ok(bad, false)
+        assert !pkg_url_ok(bad, true)
+    }
+}
+
+test "pkg_tree_at matches full-path sort order across dash, dot, slash, zero, underscore" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-order")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/foo")?
+        let dash = std.bytes.of_str("dash")
+        let dot = std.bytes.of_str("dot")
+        let slash = std.bytes.of_str("slash")
+        let zero = std.bytes.of_str("zero")
+        let under = std.bytes.of_str("under")
+        std.sys.Fs.write("$tree/foo-a.blood", dash)?
+        std.sys.Fs.write("$tree/foo.blood", dot)?
+        std.sys.Fs.write("$tree/foo/bar.blood", slash)?
+        std.sys.Fs.write("$tree/foo0.blood", zero)?
+        std.sys.Fs.write("$tree/foo_z.blood", under)?
+        let h = blood.drive_core.PkgTreeHasher.new()
+        h.begin_entry("foo-a.blood", dash.len())?
+        h.write(dash.view_of())
+        h.begin_entry("foo.blood", dot.len())?
+        h.write(dot.view_of())
+        h.begin_entry("foo/bar.blood", slash.len())?
+        h.write(slash.view_of())
+        h.begin_entry("foo0.blood", zero.len())?
+        h.write(zero.view_of())
+        h.begin_entry("foo_z.blood", under.len())?
+        h.write(under.view_of())
+        let want = h.finish().hex()
+        assert pkg_tree_at(tree)?.hex() == want
+        let staged = "$root/staged"
+        std.sys.Fs.make_dir_all(staged)?
+        let scans: u64 = 0
+        let (staged_h, _) = pkg_tree_scan_into(tree, .Some(staged.clone()), mut scans)?
+        assert staged_h.hex() == want && pkg_tree_at(staged)?.hex() == want
+    }
+}
+
+test "pkg_tree_at skips nested package markers without unsealing the parent and refuses symlinked markers" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-nested")?
+        defer { let _ = try std.os.remove_all(root) }
+        let pkg = "$root/pkg"
+        let nested = "$pkg/nested"
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.write("$pkg/top.blood", std.bytes.of_str("top"))?
+        std.sys.Fs.write("$nested/package.blood", std.bytes.of_str("Package { name: \"nested\" }\n"))?
+        std.sys.Fs.write("$nested/extra.blood", std.bytes.of_str("one"))?
+        pm_test_chmod_dir(pkg, 0o700)?
+        pm_test_chmod_file("$pkg/top.blood", 0o400)?
+        pm_test_chmod_dir(nested, 511u32)? // 0o777: unsealed if the walk descended
+        let h1 = pkg_tree_at(pkg)?.hex()
+        std.sys.Fs.write("$nested/extra.blood", std.bytes.of_str("two"))?
+        std.sys.Fs.write("$nested/package.blood", std.bytes.of_str("Package { name: \"changed\" }\n"))?
+        assert pkg_tree_at(pkg)?.hex() == h1
+        let scans: u64 = 0u64
+        let (_, unsealed) = pkg_tree_scan_into(pkg, Option<str>.None, mut scans)?
+        assert scans == 1u64 && !unsealed
+        let linkpkg = "$pkg/linkpkg"
+        std.sys.Fs.make_dir_all(linkpkg)?
+        std.sys.Fs.write("$root/outside_marker", std.bytes.of_str("marker"))?
+        pm_test_symlink(linkpkg, "$root/outside_marker", "package.blood")?
+        let link_err: str = try {
+            let _ = pkg_tree_at(pkg)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert link_err.contains("symlink or special file in package: linkpkg/package.blood")
+    }
+}
+
+test "pkg_tree_at refuses a regular file or symlink root as not a directory" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-root")?
+        defer { let _ = try std.os.remove_all(root) }
+        let plain = "$root/plain.txt"
+        std.sys.Fs.write(plain, std.bytes.of_str("x"))?
+        let file_err: str = try {
+            let _ = pkg_tree_at(plain)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert file_err == "package cache is not a directory"
+        let real = "$root/real"
+        std.sys.Fs.make_dir_all(real)?
+        pm_test_symlink(root, real, "link")?
+        let link_err: str = try {
+            let _ = pkg_tree_at("$root/link")?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert link_err == "package cache is not a directory"
+        let slash_err: str = try {
+            let _ = pkg_tree_at("$root/link/")?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert slash_err == "package cache is not a directory"
+        let double_slash_err: str = try {
+            let _ = pkg_tree_at("$root/link//")?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert double_slash_err == "package cache is not a directory"
+    }
+}
+
+test "pkg_is_official_url accepts only the exact official URL" {
+    let url = PKG_OFFICIAL_REPO_URL
+    assert pkg_is_official_url(url)
+    assert !pkg_is_official_url("")
+    assert !pkg_is_official_url("https://")
+    assert !pkg_is_official_url(url[0u64..url.len() - 1u64])
+    assert !pkg_is_official_url("${url}x")
+    assert !pkg_is_official_url("httpz://${url[8u64..url.len()]}")
+    assert !pkg_is_official_url("${url[0u64..url.len() - 1u64]}X")
+    assert pkg_is_official_url("https://${url[8u64..url.len()]}")
+    assert !pkg_is_official_url("https:/x${url[8u64..url.len()]}")
+    assert !pkg_is_official_url("https://x${url[9u64..url.len()]}")
+    assert !pkg_is_official_url("${url[0u64..url.len() - 9u64]}blooD.git")
+}
+
+test "pkg_sealed_dir_mode and pkg_sealed_file_mode match the sealed permission contract" {
+    assert pkg_sealed_dir_mode(0o40700)
+    assert !pkg_sealed_dir_mode(0o40755)
+    assert !pkg_sealed_dir_mode(0o40775)
+    assert !pkg_sealed_dir_mode(0o40555)
+    assert !pkg_sealed_dir_mode(0o40500)
+    assert pkg_sealed_file_mode(0o100400)
+    assert pkg_sealed_file_mode(0o100500)
+    assert !pkg_sealed_file_mode(0o100444)
+    assert !pkg_sealed_file_mode(0o100555)
+    assert !pkg_sealed_file_mode(0o100644)
+    assert !pkg_sealed_file_mode(0o100600)
+    assert !pkg_sealed_file_mode(0o100464)
+    assert !pkg_sealed_file_mode(0o100446)
+}
+
+test "pkg_git_commit_receipt emits only a distinct non-empty commit receipt" {
+    let d = blood.drive_core.LockedDep {
+        name: "dep",
+        url: "https://example.invalid/dep.git",
+        rev: "v1.0.0",
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        hash: "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }
+    assert pkg_git_commit_receipt("/cache", d, "") is .None
+    assert pkg_git_commit_receipt("/cache", d, "v1.0.0") is .None
+    let commit = "fedcba9876543210fedcba9876543210fedcba98"
+    let .Some((cpath, cid)) = pkg_git_commit_receipt("/cache", d, commit) else { assert false; return }
+    let (expected_path, expected_id) = pkg_git_receipt("/cache", blood.drive_core.LockedDep { rev: commit, ..d })
+    assert cpath == expected_path && cid == expected_id
+}
+
+priv fn pm_test_scan_fault(root: str, max_entries: u64, max_depth: u64) -> str needs { std.os.Libc } {
+    let scans: u64 = 0u64
+    try {
+        let _ = pkg_tree_scan_into_with_caps(root, Option<str>.None, mut scans, max_entries, max_depth)?
+        ""
+    } catch {
+        PkgFault { why } => why
+    }
+}
+
+priv fn pm_test_scan_staged_fault(root: str, stage: str, max_entries: u64, max_depth: u64) -> str needs { std.os.Libc } {
+    let scans: u64 = 0u64
+    try {
+        let _ = pkg_tree_scan_into_with_caps(root, Option<str>.Some(stage.clone()), mut scans, max_entries, max_depth)?
+        ""
+    } catch {
+        PkgFault { why } => why
+    }
+}
+
+priv fn pm_test_dirfd_scan_fault(root: str, stage: Option<str>, max_entries: u64, max_depth: u64) -> str needs { std.os.Libc } {
+    try {
+        let _ = pkg_tree_scan_into_dirfd_with_caps(root, stage, max_entries, max_depth)?
+        ""
+    } catch {
+        PkgFault { why } => why
+    }
+}
+
+priv fn pm_test_path_scan_fault(root: str, stage: Option<str>, max_entries: u64, max_depth: u64) -> str needs { std.os.Libc } {
+    try {
+        let _ = pkg_tree_scan_into_path_with_caps(root, stage, max_entries, max_depth)?
+        ""
+    } catch {
+        PkgFault { why } => why
+    }
+}
+
+test "pkg_git_ref_ok rejects bare @ and accepts HEAD and branch names" {
+    assert !pkg_git_ref_ok("@")
+    assert pkg_git_ref_ok("HEAD")
+    assert pkg_git_ref_ok("main")
+}
+
+test "pkg_tree_scan_into caps file_count across sibling directories" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-file-cap")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/a")?
+        std.sys.Fs.make_dir_all("$tree/b")?
+        std.sys.Fs.write("$tree/a/one.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("$tree/a/two.txt", std.bytes.of_str("2"))?
+        std.sys.Fs.write("$tree/b/three.txt", std.bytes.of_str("3"))?
+        let ok_scans: u64 = 0u64
+        let _ = pkg_tree_scan_into_with_caps(tree, Option<str>.None, mut ok_scans, 3u64, 64u64)?
+        assert ok_scans == 1u64
+        std.sys.Fs.write("$tree/b/four.txt", std.bytes.of_str("4"))?
+        assert pm_test_scan_fault(tree, 4u64, 64u64) == ""
+        assert pm_test_scan_fault(tree, 3u64, 64u64) == "package tree limit"
+    }
+}
+
+test "pkg_tree_scan_into caps dir_count across frames and skips nested packages without starving siblings" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-dir-cap")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/a/a1")?
+        std.sys.Fs.make_dir_all("$tree/b/b1")?
+        // root + a + a1 + b + b1 = 5 directories.
+        assert pm_test_scan_fault(tree, 4u64, 64u64) == "package tree limit"
+        assert pm_test_scan_fault(tree, 5u64, 64u64) == ""
+        std.sys.Fs.remove_tree("$tree/b/b1")?
+        // root + a + a1 + b = 4 directories.
+        assert pm_test_scan_fault(tree, 3u64, 64u64) == "package tree limit"
+        assert pm_test_scan_fault(tree, 4u64, 64u64) == ""
+
+        let nested = "$root/nested-tree"
+        std.sys.Fs.make_dir_all("$nested/a")?
+        std.sys.Fs.write("$nested/a/package.blood", std.bytes.of_str("Package { name: \"a\" }\n"))?
+        std.sys.Fs.write("$nested/a/ignored.blood", std.bytes.of_str("ignored"))?
+        std.sys.Fs.make_dir_all("$nested/b/c")?
+        std.sys.Fs.write("$nested/b/c/leaf.txt", std.bytes.of_str("leaf"))?
+        std.sys.Fs.make_dir_all("$nested/z")?
+        std.sys.Fs.write("$nested/z/package.blood", std.bytes.of_str("Package { name: \"z\" }\n"))?
+        std.sys.Fs.write("$nested/z/ignored.blood", std.bytes.of_str("ignored"))?
+        // Skipped a/ and z/ consume no slot: root + b + c = 3 directories.
+        assert pm_test_scan_fault(nested, 3u64, 64u64) == ""
+        assert pm_test_scan_fault(nested, 2u64, 64u64) == "package tree limit"
+
+        let toctou = "$root/toctou"
+        std.sys.Fs.make_dir_all("$toctou/child")?
+        std.sys.Fs.write("$toctou/child/package.blood", std.bytes.of_str("Package { name: \"child\" }\n"))?
+        std.sys.Fs.write("$toctou/child/ignored.blood", std.bytes.of_str("ignored"))?
+        let parent = std.os.DirFd.open_dir_nofollow(toctou)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let unsealed = false
+        let dir_count = 2u64
+        let file_count = 0u64
+        let total = 0u64
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let dent_buf = std.bytes.Bytes.zeroed(8192u64)
+        let hasher = blood.drive_core.PkgTreeHasher.new()
+        pkg_tree_visit_dir(parent.borrow_dir(), "child", "child", 0u64, Option<str>.None, mut unsealed, mut dir_count, mut file_count, mut total, mut chunk, mut dent_buf, mut hasher, 64u64, 64u64, true)?
+        assert dir_count == 2u64 && file_count == 0u64 && total == 0u64
+    }
+}
+
+test "pkg_tree_scan_into depth cap allows max_depth - 1 and refuses max_depth" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-depth")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all(tree)?
+        let cur = tree.clone()
+        for _ in 0..63u64 {
+            cur = "$cur/d"
+            std.sys.Fs.make_dir_all(cur)?
+        }
+        let ok_scans: u64 = 0u64
+        let _ = pkg_tree_scan_into_with_caps(tree, Option<str>.None, mut ok_scans, 65536u64, 64u64)?
+        assert ok_scans == 1u64
+        std.sys.Fs.make_dir_all("$cur/d")?
+        assert pm_test_scan_fault(tree, 65536u64, 64u64) == "package directory nesting too deep"
+
+        let tiny = "$root/tiny"
+        std.sys.Fs.make_dir_all("$tiny/a/b")?
+        assert pm_test_scan_fault(tiny, 65536u64, 3u64) == ""
+        std.sys.Fs.make_dir_all("$tiny/a/b/c")?
+        assert pm_test_scan_fault(tiny, 65536u64, 3u64) == "package directory nesting too deep"
+        let stage = "$root/stage"
+        std.sys.Fs.make_dir_all(stage)?
+        assert pm_test_scan_staged_fault(tiny, stage, 65536u64, 3u64) == "refusing to seal package directory (nesting too deep)"
+    }
+}
+
+test "pkg_tree_scan_into depth cap matches between dirfd and path walks, unstaged and staged" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-depth-parity")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/a/b")?
+        std.sys.Fs.write("$tree/a/leaf.txt", std.bytes.of_str("leaf"))?
+
+        // Deepest child is max_depth - 1: both walks succeed with matching digest and seal state.
+        let (hp_ok, up_ok) = pkg_tree_scan_into_path_with_caps(tree, Option<str>.None, 65536u64, 3u64)?
+        let stage_path_ok = "$root/stage-path-ok"
+        std.sys.Fs.make_dir_all(stage_path_ok)?
+        let (shp_ok, sup_ok) = pkg_tree_scan_into_path_with_caps(tree, Option<str>.Some(stage_path_ok.clone()), 65536u64, 3u64)?
+        assert shp_ok == hp_ok && sup_ok == up_ok
+        if !(std.os.target() is .Windows) {
+            let (hd_ok, ud_ok) = pkg_tree_scan_into_dirfd_with_caps(tree, Option<str>.None, 65536u64, 3u64)?
+            assert hd_ok == hp_ok && ud_ok == up_ok
+            let stage_dir_ok = "$root/stage-dir-ok"
+            std.sys.Fs.make_dir_all(stage_dir_ok)?
+            let (shd_ok, sud_ok) = pkg_tree_scan_into_dirfd_with_caps(tree, Option<str>.Some(stage_dir_ok.clone()), 65536u64, 3u64)?
+            assert shd_ok == shp_ok && sud_ok == sup_ok
+        }
+
+        // One level deeper hits child_depth >= max_depth at max_depth 3.
+        std.sys.Fs.make_dir_all("$tree/a/b/c")?
+        let path_why = pm_test_path_scan_fault(tree, Option<str>.None, 65536u64, 3u64)
+        assert path_why == "package directory nesting too deep"
+        let stage_path_cap = "$root/stage-path-cap"
+        std.sys.Fs.make_dir_all(stage_path_cap)?
+        let path_staged_why = pm_test_path_scan_fault(tree, Option<str>.Some(stage_path_cap.clone()), 65536u64, 3u64)
+        assert path_staged_why == "refusing to seal package directory (nesting too deep)"
+        if !(std.os.target() is .Windows) {
+            let dirfd_why = pm_test_dirfd_scan_fault(tree, Option<str>.None, 65536u64, 3u64)
+            assert dirfd_why == path_why
+            let stage_dir_cap = "$root/stage-dir-cap"
+            std.sys.Fs.make_dir_all(stage_dir_cap)?
+            let dirfd_staged_why = pm_test_dirfd_scan_fault(tree, Option<str>.Some(stage_dir_cap.clone()), 65536u64, 3u64)
+            assert dirfd_staged_why == path_staged_why
+        }
+    }
+}
+
+test "pkg_tree_at refuses dangling symlink and FIFO roots as not a directory" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-special-root")?
+        defer { let _ = try std.os.remove_all(root) }
+        pm_test_symlink(root, "$root/missing-target", "dangling_root")?
+        let dangle_err: str = try { let _ = pkg_tree_at("$root/dangling_root")?; "" } catch { PkgFault { why } => why }
+        assert dangle_err == "package cache is not a directory"
+        provide { PkgMountFifo } { let _ = PkgMountFifo.mkfifo("$root/fifo_root", 438u32)? }
+        let fifo_err: str = try { let _ = pkg_tree_at("$root/fifo_root")?; "" } catch { PkgFault { why } => why }
+        assert fifo_err == "package cache is not a directory"
+        let path_err: str = try { let _ = pkg_tree_scan_into_path("$root/fifo_root", Option<str>.None)?; "" } catch { PkgFault { why } => why }
+        assert path_err == "package cache is not a directory"
+    }
+}
+
+test "pkg_tree_scan_into_dirfd and pkg_tree_scan_into_path agree on digest, unsealed, and staged output" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-parity")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/sub/deep")?
+        std.sys.Fs.make_dir_all("$tree/nested")?
+        std.sys.Fs.make_dir_all("$tree/.dotdir")?
+        std.sys.Fs.write("$tree/plain.txt", std.bytes.of_str("plain"))?
+        std.sys.Fs.write("$tree/empty.bin", std.bytes.of_str(""))?
+        std.sys.Fs.write("$tree/exec.sh", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write("$tree/.hidden", std.bytes.of_str("dot"))?
+        std.sys.Fs.write("$tree/.dotdir/inner.txt", std.bytes.of_str("inner"))?
+        std.sys.Fs.write("$tree/sub/a.txt", std.bytes.of_str("alpha"))?
+        std.sys.Fs.write("$tree/sub/deep/leaf.txt", std.bytes.of_str("leaf"))?
+        std.sys.Fs.write("$tree/nested/package.blood", std.bytes.of_str("Package { name: \"nested\" }\n"))?
+        std.sys.Fs.write("$tree/nested/ignored.blood", std.bytes.of_str("ignored"))?
+
+        pm_test_chmod_dir(tree, 0o700)?
+        pm_test_chmod_dir("$tree/sub", 0o700)?
+        pm_test_chmod_dir("$tree/sub/deep", 0o700)?
+        pm_test_chmod_dir("$tree/nested", 0o700)?
+        pm_test_chmod_dir("$tree/.dotdir", 0o700)?
+        pm_test_chmod_file("$tree/plain.txt", 0o400)?
+        pm_test_chmod_file("$tree/empty.bin", 0o400)?
+        pm_test_chmod_file("$tree/exec.sh", 0o500)?
+        pm_test_chmod_file("$tree/.hidden", 0o400)?
+        pm_test_chmod_file("$tree/.dotdir/inner.txt", 0o400)?
+        pm_test_chmod_file("$tree/sub/a.txt", 0o400)?
+        pm_test_chmod_file("$tree/sub/deep/leaf.txt", 0o400)?
+
+        let (h_dir, u_dir) = pkg_tree_scan_into_dirfd(tree, Option<str>.None)?
+        let (h_path, u_path) = pkg_tree_scan_into_path(tree, Option<str>.None)?
+        assert h_dir == h_path && u_dir == u_path && !u_dir
+
+        pm_test_chmod_file("$tree/plain.txt", 420u32)? // 0o644
+        let (h_dir2, u_dir2) = pkg_tree_scan_into_dirfd(tree, Option<str>.None)?
+        let (h_path2, u_path2) = pkg_tree_scan_into_path(tree, Option<str>.None)?
+        assert h_dir2 == h_path2 && u_dir2 == u_path2 && u_dir2
+
+        let stage_dir = "$root/stage-dir"
+        let stage_path = "$root/stage-path"
+        std.sys.Fs.make_dir_all(stage_dir)?
+        std.sys.Fs.make_dir_all(stage_path)?
+        let (sh_dir, su_dir) = pkg_tree_scan_into_dirfd(tree, Option<str>.Some(stage_dir.clone()))?
+        let (sh_path, su_path) = pkg_tree_scan_into_path(tree, Option<str>.Some(stage_path.clone()))?
+        assert sh_dir == sh_path && su_dir == su_path
+        assert pkg_tree_at(stage_dir)?.hex() == pkg_tree_at(stage_path)?.hex()
+        assert !(std.sys.Fs.exists("$stage_dir/nested")?)
+        assert !(std.sys.Fs.exists("$stage_path/nested")?)
+        assert std.sys.Fs.exists("$stage_dir/.hidden")? && std.sys.Fs.exists("$stage_path/.hidden")?
+        assert std.sys.Fs.exists("$stage_dir/.dotdir/inner.txt")? && std.sys.Fs.exists("$stage_path/.dotdir/inner.txt")?
+        assert pm_test_mode("$stage_dir/exec.sh") == 0o500 && pm_test_mode("$stage_path/exec.sh") == 0o500
+        assert pm_test_mode("$stage_dir/sub/a.txt") == 0o400 && pm_test_mode("$stage_path/sub/a.txt") == 0o400
+    }
+}
+
+test "pkg_tree_scan_into_path streams DirCursor with hash parity and enforces file cap" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-path-stream")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/sub/deep")?
+        std.sys.Fs.make_dir_all("$tree/nested")?
+        std.sys.Fs.write("$tree/zeta.txt", std.bytes.of_str("zeta"))?
+        std.sys.Fs.write("$tree/alpha.txt", std.bytes.of_str("alpha"))?
+        std.sys.Fs.write("$tree/mid.txt", std.bytes.of_str("mid"))?
+        std.sys.Fs.write("$tree/sub/b.txt", std.bytes.of_str("b"))?
+        std.sys.Fs.write("$tree/sub/deep/c.txt", std.bytes.of_str("c"))?
+        std.sys.Fs.write("$tree/nested/package.blood", std.bytes.of_str("Package { name: \"nested\" }\n"))?
+        std.sys.Fs.write("$tree/nested/ignored.blood", std.bytes.of_str("ignored"))?
+
+        let (h_path, u_path) = pkg_tree_scan_into_path_with_caps(tree, Option<str>.None, 64u64, 64u64)?
+        if !(std.os.target() is .Windows) {
+            let (h_dir, u_dir) = pkg_tree_scan_into_dirfd_with_caps(tree, Option<str>.None, 64u64, 64u64)?
+            assert h_path == h_dir && u_path == u_dir
+        }
+
+        let two = "$root/two"
+        std.sys.Fs.make_dir_all(two)?
+        std.sys.Fs.write("$two/one.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("$two/two.txt", std.bytes.of_str("2"))?
+        let _ = pkg_tree_scan_into_path_with_caps(two, Option<str>.None, 2u64, 64u64)?
+        std.sys.Fs.write("$two/three.txt", std.bytes.of_str("3"))?
+        assert pm_test_path_scan_fault(two, Option<str>.None, 2u64, 64u64) == "package tree limit"
+    }
+}
+
+test "pkg_tree_scan_into_path enforces dir cap during enumeration and skips nested package dirs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-tree-path-dir-cap")?
+        defer { let _ = try std.os.remove_all(root) }
+        let tree = "$root/tree"
+        std.sys.Fs.make_dir_all("$tree/a")?
+        std.sys.Fs.make_dir_all("$tree/nested")?
+        std.sys.Fs.write("$tree/nested/package.blood", std.bytes.of_str("Package { name: \"nested\" }\n"))?
+        std.sys.Fs.write("$tree/nested/ignored.blood", std.bytes.of_str("ignored"))?
+        // root + a = 2 directories; the nested package consumes no slot.
+        assert pm_test_path_scan_fault(tree, Option<str>.None, 2u64, 64u64) == ""
+        std.sys.Fs.make_dir_all("$tree/b")?
+        // root + a + b = 3 directories exceeds the cap of 2.
+        assert pm_test_path_scan_fault(tree, Option<str>.None, 2u64, 64u64) == "package tree limit"
+    }
+}
+
+test "pkg_copy_tree_with_caps streams during enumeration and enforces file and dir caps" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-copy-tree-cap")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        let src = "$root/src"
+        std.sys.Fs.make_dir_all("$src/a")?
+        std.sys.Fs.write("$src/one.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("$src/two.txt", std.bytes.of_str("2"))?
+        let ok_dst = "$root/ok"
+        std.sys.Fs.make_dir_all(ok_dst)?
+        pkg_copy_tree_with_caps(src, ok_dst, 2u64)?
+        assert std.sys.Fs.exists("$ok_dst/a")?
+        assert std.sys.Fs.exists("$ok_dst/one.txt")? && std.sys.Fs.exists("$ok_dst/two.txt")?
+
+        let files_src = "$root/files-src"
+        std.sys.Fs.make_dir_all(files_src)?
+        std.sys.Fs.write("$files_src/f1.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("$files_src/f2.txt", std.bytes.of_str("2"))?
+        let fail_files_dst = "$root/fail-files"
+        std.sys.Fs.make_dir_all(fail_files_dst)?
+        std.sys.Fs.write("$files_src/f3.txt", std.bytes.of_str("3"))?
+        let files_why: str = try {
+            pkg_copy_tree_with_caps(files_src, fail_files_dst, 2u64)?
+            ""
+        } catch {
+            PkgFault { why } => why
+            _ => ?
+        }
+        assert files_why == "package tree limit"
+        assert std.sys.Fs.list(fail_files_dst)?.len() == 2u64
+
+        let dirs_src = "$root/dirs-src"
+        std.sys.Fs.make_dir_all("$dirs_src/a")?
+        std.sys.Fs.make_dir_all("$dirs_src/b")?
+        let fail_dirs_dst = "$root/fail-dirs"
+        std.sys.Fs.make_dir_all(fail_dirs_dst)?
+        let dirs_why: str = try {
+            pkg_copy_tree_with_caps(dirs_src, fail_dirs_dst, 2u64)?
+            ""
+        } catch {
+            PkgFault { why } => why
+            _ => ?
+        }
+        assert dirs_why == "package tree limit"
+        assert std.sys.Fs.list(fail_dirs_dst)?.len() == 1u64
+    }
+}
+
+priv fn pm_test_copy_tree_libc_only(src: str, dst_capped: str, dst_full: str) needs { std.os.Libc } fails { PkgFault, std.sys.IoError } {
+    pkg_copy_tree_with_caps(src, dst_capped, 64u64)?
+    pkg_copy_tree(src, dst_full)?
+}
+
+priv fn pm_test_copy_tree_seed(root: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        let src = "$root/src"
+        std.sys.Fs.make_dir_all("$src/nested")?
+        std.sys.Fs.write("$src/one.txt", std.bytes.of_str("1"))?
+        std.sys.Fs.write("$src/nested/two.txt", std.bytes.of_str("2"))?
+        std.sys.Fs.make_dir_all("$root/capped")?
+        std.sys.Fs.make_dir_all("$root/full")?
+    }
+}
+
+priv fn pm_test_copy_tree_copied(root: str) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } {
+        return std.sys.Fs.exists("$root/capped/one.txt")? && std.sys.Fs.exists("$root/capped/nested/two.txt")? && std.sys.Fs.exists("$root/full/one.txt")? && std.sys.Fs.exists("$root/full/nested/two.txt")?
+    }
+}
+
+test "pkg_copy_tree binds SystemFs without a std.sys.Fs effect" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "pkg-copy-tree-libc")?
+        defer { let _ = try std.os.remove_all(root) }
+        pm_test_copy_tree_seed(root)?
+        pm_test_copy_tree_libc_only("$root/src", "$root/capped", "$root/full")?
+        assert pm_test_copy_tree_copied(root)?
+    }
+}
+
+test "pkg_tree_at and pkg_tree_scan_into hash executable and non-executable file modes identically across Windows and POSIX (#633)" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-exec-mode-neutral")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        let posix_tree = "$root/posix_tree"
+        let win_tree = "$root/win_tree"
+        for dir in [posix_tree.clone(), win_tree.clone()] {
+            std.sys.Fs.make_dir_all("$dir/refusals")?
+            std.sys.Fs.make_dir_all("$dir/src")?
+            std.sys.Fs.write("$dir/package.blood", std.bytes.of_str("Package { name: \"http\" }\n"))?
+            std.sys.Fs.write("$dir/src/lib.blood", std.bytes.of_str("namespace http;\npub fn ok() -> u64 { 1 }\n"))?
+            std.sys.Fs.write("$dir/refusals/check.sh", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        }
+        if !(std.os.target() is .Windows) {
+            pm_test_chmod_file("$posix_tree/refusals/check.sh", 493u32)? // 0o755 (+x on Linux/macOS)
+            pm_test_chmod_file("$win_tree/refusals/check.sh", 420u32)? // 0o644 (-x as on Windows/NTFS)
+        }
+
+        let posix_hex = pkg_tree_at(posix_tree)?.hex()
+        let win_hex = pkg_tree_at(win_tree)?.hex()
+        assert posix_hex == win_hex
+
+        if !(std.os.target() is .Windows) {
+            let (dirfd_h, _) = pkg_tree_scan_into_dirfd(posix_tree, Option<str>.None)?
+            let (path_h, _) = pkg_tree_scan_into_path(win_tree, Option<str>.None)?
+            assert dirfd_h.hex() == win_hex && path_h.hex() == win_hex
+        }
+
+        let staged = "$root/staged"
+        std.sys.Fs.make_dir_all(staged)?
+        let scans: u64 = 0
+        let (staged_h, _) = pkg_tree_scan_into(posix_tree, .Some(staged.clone()), mut scans)?
+        assert staged_h.hex() == win_hex && pkg_tree_at(staged)?.hex() == win_hex
+        if !(std.os.target() is .Windows) {
+            // POSIX staging preserves 0o500 on executable files while keeping the hash neutral.
+            assert pm_test_mode("$staged/refusals/check.sh") == 0o500
+            assert pm_test_mode("$staged/src/lib.blood") == 0o400
+        }
+    }
+}
+
+test "pkg_cached_status returns Missing only on initial absent root and keeps faults" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("pkg-cached-status")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src"
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write("$src/package.blood", std.bytes.of_str("Package { name: \"demo\" }\n"))?
+        std.sys.Fs.write("$src/lib.blood", std.bytes.of_str("namespace demo\npub fn ok() -> u64 { 1 }\n"))?
+        let hash = "blake3:${pkg_tree_at(src)?.hex()}"
+        let hex = hash[7u64..hash.len()].clone()
+        let cache = "$root/cache"
+        let cached = "$cache/$hex"
+
+        // Empty cache and invalid hash fail instead of reporting Missing.
+        assert (try pkg_cached_status("", hash)) is .Err(_)
+        assert (try pkg_cached_status(cache, "blake3:bad")) is .Err(_)
+
+        // Strictly absent entry reports Missing, and pkg_cached turns it into PkgFault.
+        let miss_why = match pkg_cached_status(cache, hash)? {
+            .Missing { why } => why
+            .Ready { .. } => ""
+        }
+        assert miss_why != ""
+        let cached_miss = try { let _ = pkg_cached(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert cached_miss == miss_why
+
+        // Valid staged entry reports Ready.
+        std.sys.Fs.make_dir_all(cached)?
+        let scans: u64 = 0u64
+        let _ = pkg_tree_scan_into(src, Option<str>.Some(cached.clone()), mut scans)?
+        assert pkg_cached_status(cache, hash)? == PkgCacheEntry.Ready { path: cached.clone() }
+
+        // Hash mismatch fails with PkgFault.
+        std.sys.Fs.write("$cached/extra.txt", std.bytes.of_str("x"))?
+        let mm_why = try { let _ = pkg_cached_status(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert mm_why.contains("package hash mismatch")
+
+        // Nested package directory fails with the restage hint.
+        std.sys.Fs.make_dir_all("$cached/sub")?
+        std.sys.Fs.write("$cached/sub/package.blood", std.bytes.of_str("Package { name: \"sub\" }\n"))?
+        let nested_why = try { let _ = pkg_cached_status(cache, hash)?; "" } catch { PkgFault { why } => why }
+        assert nested_why.contains("run blood pkg fetch")
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            // Scanning an already-opened root descriptor still reports the fault even after the
+            // original cache path is moved away (so lstat on `cached` returns ENOENT).
+            let moved = "$root/moved"
+            let root_fd = pkg_tree_open_root(cached)?
+            let renamed = try std.sys.Fs.rename(cached, moved)
+            let st = std.sys.zero_stat()
+            let after_code = std.os.lstat_code(cached, mut st)
+            let open_why = try {
+                let _ = pkg_tree_scan_open_dirfd(cached, move root_fd, Option<str>.None, 64u64, 64u64, false)?
+                ""
+            } catch { PkgFault { why } => why }
+            assert renamed is .Ok(_)
+            assert after_code == std.os.ENOENT
+            assert open_why == "nested package directory in staged package: sub"
+
+            // Symlinks (valid and dangling) and a file-valued cache root fail with PkgFault.
+            std.sys.Fs.symlink(moved, cached)?
+            assert (try pkg_cached_status(cache, hash)) is .Err(_)
+            std.sys.Fs.remove(cached)?
+            std.sys.Fs.symlink("$root/does-not-exist", cached)?
+            assert (try pkg_cached_status(cache, hash)) is .Err(_)
+            std.sys.Fs.remove(cached)?
+            let file_cache = "$root/file-cache"
+            std.sys.Fs.write(file_cache, std.bytes.of_str("not a dir"))?
+            assert (try pkg_cached_status(file_cache, hash)) is .Err(_)
+        } else {
+            std.os.remove_all(cached)?
+        }
+
+        // Regular file at the cached entry path fails with PkgFault.
+        std.sys.Fs.write(cached, std.bytes.of_str("not a dir"))?
+        assert (try pkg_cached_status(cache, hash)) is .Err(_)
+    }
+}

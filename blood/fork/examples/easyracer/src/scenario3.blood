@@ -1,0 +1,153 @@
+namespace scenario3
+
+/// Race 10,000 concurrent GET /3 requests on one OS thread using `http.ClientReactorCore`.
+/// One connection errors and is ignored; the first 200 wins and shutdown closes every other socket.
+pub fn run(base: str, cfg: http.ClientReactorConfig) -> str
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.ClientError, http.BadUrl, std.sys.IoError }
+{
+    run_count(base, cfg, 10_000)?
+}
+
+/// Runs `count` simultaneous GET /3 requests on one reactor (parameterized for fast unit tests).
+pub fn run_count(base: str, cfg: http.ClientReactorConfig, count: u64) -> str
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.ClientError, http.BadUrl, std.sys.IoError }
+{
+    let target = easyracer.url(base, 3, "")
+    let parsed = http.parse_url(target)?
+    let addrs: Vec<str> = http.HostLookup.resolve(parsed.host) catch {
+        _ => fail http.ClientError.Request {
+            method: http.Method.Get,
+            url: target.clone(),
+            kind: http.RequestError.Connect { detail: "host lookup failed" },
+        }
+    }
+    let reactor = http.ClientReactorCore.open(cfg)?
+    defer http.ClientReactorCore.shutdown(move reactor)
+
+    let submitted = 0u64
+    let remaining = count
+    let winner: Option<str> = .None
+    let active_body: Option<http.BodyHandle> = .None
+    let poll_err: Option<std.sys.IoError> = .None
+    let prep_err: Option<http.ClientError> = .None
+    let active_slot = 0u32
+    let active_gen = 0u32
+    let active_buf = std.bytes.Bytes.new()
+
+    let timeout = http.ClientTimeout {
+        connect_ms: 30_000,
+        headers_ms: 60_000,
+        total_ms: 60_000,
+        idle_ms: 30_000,
+    }
+
+    while winner is .None && remaining > 0 {
+        // Submit in 256-request batches so connects drain instead of overflowing the SYN backlog.
+        let batch_end = std.num.min<u64>(submitted + 256, count)
+        while submitted < batch_end && winner is .None {
+            let req = http.ClientRequest.get(target).with_timeout(timeout)
+            match (try cfg.prepare_request(move req, .None, addrs)) {
+                .Ok(prep) => {
+                    let _ = reactor.submit_open(move prep, std.sys.Clock.now())
+                    submitted += 1
+                }
+                .Err(e) => {
+                    prep_err = .Some(e)
+                    remaining = 0
+                    break
+                }
+            }
+        }
+
+        let evs = reactor.take_events()
+        let had = evs.len_linear() > 0
+        Vec.drain_with<http.ReactorEvent>(move evs) { move ev =>
+            let now = std.sys.Clock.now()
+            match ev {
+                http.ReactorEvent.Opened { slot, gen, response } => {
+                    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+                    if status == 200u16 && winner is .None && active_body is .None {
+                        active_slot = slot
+                        active_gen = gen
+                        active_buf.clear()
+                        match reactor.submit_read(body, 4096, now) {
+                            .Ok(_) => {
+                                let prev = std.mem.replace<Option<http.BodyHandle>>(mut active_body, .Some(move body))
+                                if move prev is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                            }
+                            .Err(_) => {
+                                let _ = reactor.submit_close(move body, true, now)
+                                if remaining > 0 { remaining -= 1 }
+                            }
+                        }
+                    } else {
+                        let _ = reactor.submit_close(move body, true, now)
+                        if remaining > 0 { remaining -= 1 }
+                    }
+                }
+                http.ReactorEvent.OpenFailed { .. } => {
+                    if remaining > 0 { remaining -= 1 }
+                }
+                http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                    if slot == active_slot && gen == active_gen {
+                        active_buf.push_bytes(chunk.data.view_of())
+                        if chunk.done {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut active_body, .None)
+                            if move prev is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                            let decoded: Option<str> = try { active_buf.to_str()? }
+                            if decoded is .Some(text) {
+                                winner = .Some(text)
+                            }
+                            if remaining > 0 { remaining -= 1 }
+                        } else {
+                            let prev = std.mem.replace<Option<http.BodyHandle>>(mut active_body, .None)
+                            if move prev is .Some(body) {
+                                match reactor.submit_read(body, 4096, now) {
+                                    .Ok(_) => {
+                                        let replaced = std.mem.replace<Option<http.BodyHandle>>(mut active_body, .Some(move body))
+                                        if move replaced is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                                    }
+                                    .Err(_) => {
+                                        let _ = reactor.submit_close(move body, true, now)
+                                        if remaining > 0 { remaining -= 1 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                http.ReactorEvent.ReadFailed { slot, gen, err: _ } => {
+                    if slot == active_slot && gen == active_gen {
+                        let prev = std.mem.replace<Option<http.BodyHandle>>(mut active_body, .None)
+                        if move prev is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                        if remaining > 0 { remaining -= 1 }
+                    }
+                }
+                http.ReactorEvent.Closed { .. } => ()
+            }
+        }
+        if winner is .None && remaining > 0 {
+            let wait_ns = if submitted < count || had { 0u64 } else { 50_000_000u64 }
+            if (try reactor.poll_once(.Some(wait_ns))) is .Err(e) {
+                poll_err = .Some(e)
+                break
+            }
+        }
+    }
+
+    if move active_body is .Some(old) {
+        let _ = reactor.submit_close(move old, true, std.sys.Clock.now())
+    }
+    if prep_err is .Some(e) { fail e }
+    if poll_err is .Some(e) { fail e }
+    match winner {
+        .Some(text) => text,
+        .None => fail http.ClientError.Request {
+            method: http.Method.Get,
+            url: target,
+            kind: http.RequestError.Transport { detail: "all concurrent requests failed" },
+        },
+    }
+}

@@ -1,0 +1,2755 @@
+/// Tests for `pkg/tar`: streaming writer and reader over USTAR, PAX (`x`/`g`) and GNU
+/// `@LongLink` (`L`/`K`) blocks, base-256 numeric fields, checksums, chunk splits, fail-closed
+/// path/link/anti-bomb caps, live host `tar` interop, `zstd` streaming, fast-path scanners,
+/// offset-bound exhaustion, and seeded round-trip, corruption and link-ordering models.
+namespace tar
+
+// Fixture types, enums and raw archive builder
+priv struct Got {
+    priv path: str
+    priv link: str
+    priv kind: Kind
+    priv size: u64
+    priv data: Vec<u8>
+}
+
+priv fn Got.file(path: str, data: [u8]) -> Got {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(data)
+    Got { path: path.clone(), link: "", kind: .Regular, size: data.len(), data: bytes }
+}
+
+priv fn Got.dir(path: str) -> Got { Got { path: path.clone(), link: "", kind: .Directory, size: 0, data: [] } }
+
+priv fn Got.symlink(path: str, target: str) -> Got { Got { path: path.clone(), link: target.clone(), kind: .Symlink, size: 0, data: [] } }
+
+priv fn Got.hardlink(path: str, target: str) -> Got { Got { path: path.clone(), link: target.clone(), kind: .Hardlink, size: 0, data: [] } }
+
+priv struct EntrySpec {
+    priv header: Header
+    priv data: str
+}
+
+priv fn EntrySpec.file(path: str, data: str) -> EntrySpec { EntrySpec { header: Header.file(path, data.len()), data: data.clone() } }
+
+priv fn EntrySpec.dir(path: str) -> EntrySpec { EntrySpec { header: Header.dir(path), data: "" } }
+
+priv fn EntrySpec.sym(path: str, target: str) -> EntrySpec { EntrySpec { header: Header.symlink(path, target), data: "" } }
+
+priv fn EntrySpec.hard(path: str, target: str) -> EntrySpec { EntrySpec { header: Header.hardlink(path, target), data: "" } }
+
+@derive(Copy)
+priv enum ChecksumMode { Unsigned, Signed }
+
+@derive(Copy)
+priv enum PaxScope { Entry, Global }
+
+@derive(Copy)
+priv enum FoldMode { Exact, Fold }
+
+@derive(Copy)
+priv enum DualField { Path, Link }
+
+@derive(Copy)
+priv enum DualOrder { PaxFirst, GnuFirst }
+
+priv fn pattern_slice(at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push(((at + i) * 31u64 % 251u64).to_u8()) }
+    out
+}
+
+priv fn u64_decimal(value: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+priv fn pax_rec(key: str, value: str) -> str {
+    let body = key.len() + value.len() + 3
+    let digits = 1u64
+    let total = body + digits
+    while std.text.decimal_len(total) != digits {
+        digits = std.text.decimal_len(total)
+        total = body + digits
+    }
+    "${u64_decimal(total)} ${key}=${value}\n"
+}
+
+priv fn pax_pairs(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for (k, v) in pairs { out.push(pax_rec(k, v)) }
+    out
+}
+
+priv fn text_into(at: u64, width: u64, s: str, mut b: [u8]) {
+    let sb: [u8] = s
+    let n = std.num.min(sb.len(), width)
+    for i in 0..n { b[at + i] = sb[i] }
+}
+
+priv fn octal_into(at: u64, width: u64, v: u64, mut b: [u8]) {
+    let digits = width - 1
+    let rest = v
+    for i in 0..digits {
+        b[at + digits - 1 - i] = 48 + (rest % 8).to_u8()
+        rest = rest / 8
+    }
+    b[at + width - 1] = 0
+}
+
+priv fn base256_fill(mut b: [u8], at: u64, width: u64, pad: u8, marker: u8, raw: u64) {
+    for i in 0..width { b[at + i] = pad }
+    b[at] = marker
+    let j = 0u64
+    while j < 8 && j + 1 < width {
+        b[at + width - 1 - j] = ((raw >> (8 * j)) & 255).to_u8()
+        j += 1
+    }
+}
+
+priv fn seal_with(mut b: [u8], mode: ChecksumMode) {
+    for i in 148..156 { b[i] = ' ' }
+    let sum = 0i64
+    for i in 0..512 {
+        let v = b[i].to_i64()
+        sum += if (mode is .Signed) && v >= 128 { v - 256 } else { v }
+    }
+    octal_into(148, 7, sum.to_u64(), mut b)
+    b[155] = ' '
+}
+
+priv fn seal(mut b: [u8]) { seal_with(mut b, .Unsigned) }
+
+priv fn ustar_block(h: Header, flag: u8, size_field: u64) -> [u8; 512] {
+    let b: [u8; 512] = [0; 512]
+    text_into(0, 100, h.path, mut b)
+    text_into(157, 100, h.link, mut b)
+    b[156] = flag
+    octal_into(100, 8, h.mode.to_u64(), mut b)
+    octal_into(108, 8, h.uid, mut b)
+    octal_into(116, 8, h.gid, mut b)
+    octal_into(124, 12, size_field, mut b)
+    octal_into(136, 12, h.mtime.to_u64(), mut b)
+    text_into(257, 5, "ustar", mut b)
+    b[262] = 0
+    b[263] = '0'
+    b[264] = '0'
+    text_into(265, 32, h.uname, mut b)
+    text_into(297, 32, h.gname, mut b)
+    seal(mut b)
+    b
+}
+
+priv struct Archive {
+    priv bytes: Vec<u8>
+}
+
+priv fn Archive.new() -> Archive { Archive { bytes: [] } }
+
+priv fn Archive.view(a: Archive) -> [u8] { a.bytes.view_of() }
+
+priv fn Archive.len(a: Archive) -> u64 { a.bytes.len() }
+
+priv fn Archive.push_raw(mut a: Archive, data: [u8]) { a.bytes.push_bytes(data) }
+
+priv fn Archive.push_fill(mut a: Archive, count: u64, byte: u8) { for _i in 0..count { a.bytes.push(byte) } }
+
+priv fn Archive.push_end(mut a: Archive) { push_zero_bytes(mut a.bytes, 1_024) }
+
+priv fn Archive.push_ustar(mut a: Archive, h: Header, flag: u8, size_field: u64) { a.bytes.push_bytes(ustar_block(h, flag, size_field)) }
+
+priv fn Archive.push_payload(mut a: Archive, data: [u8]) {
+    a.bytes.push_bytes(data)
+    push_zero_bytes(mut a.bytes, pad_size(data.len()))
+}
+
+priv fn Archive.push_meta(mut a: Archive, name: str, flag: u8, body: [u8]) {
+    a.push_ustar(Header.file(name, body.len()), flag, body.len())
+    a.push_payload(body)
+}
+
+priv fn Archive.push_pax(mut a: Archive, scope: PaxScope, body: [u8]) { match scope { .Entry => a.push_meta("PaxHeaders.0/entry", 'x', body), .Global => a.push_meta("PaxHeaders.0/global", 'g', body) } }
+
+priv fn Archive.push_gnu_long(mut a: Archive, flag: u8, text: str) {
+    let body: Vec<u8> = []
+    body.push_bytes(text)
+    body.push(0)
+    a.push_meta("././@LongLink", flag, body.view_of())
+}
+
+priv fn single_block_archive(b: [u8]) -> Vec<u8> {
+    let a = Archive.new()
+    a.push_raw(b)
+    a.push_end()
+    a.bytes
+}
+
+priv fn block_err(b: [u8], opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let a = single_block_archive(b)
+    read_error(a.view_of(), opts)
+}
+
+priv fn block_hdr(b: [u8], opts: Options) -> Header needs { std.r#test.Asserts } fails { Error } {
+    let a = single_block_archive(b)
+    first_entry(a.view_of(), opts)?
+}
+
+priv fn with_tail(base: [u8], count: u64, byte: u8) -> Vec<u8> {
+    let a = Archive.new()
+    a.push_raw(base)
+    a.push_fill(count, byte)
+    a.bytes
+}
+
+priv fn pax_entry(scope: PaxScope, body: [u8], blk: [u8]) -> Vec<u8> {
+    let a = Archive.new()
+    a.push_pax(scope, body)
+    a.push_raw(blk)
+    a.push_end()
+    a.bytes
+}
+
+priv fn dual_entry(scope: PaxScope, pax_body: [u8], gflag: u8, gnu_text: str, blk: [u8], order: DualOrder) -> Vec<u8> {
+    let a = Archive.new()
+    match order {
+        .PaxFirst => {
+            a.push_pax(scope, pax_body)
+            a.push_gnu_long(gflag, gnu_text)
+        },
+        .GnuFirst => {
+            a.push_gnu_long(gflag, gnu_text)
+            a.push_pax(scope, pax_body)
+        },
+    }
+    a.push_raw(blk)
+    a.push_end()
+    a.bytes
+}
+
+priv fn one_entry(h: Header, data: [u8], opts: Options) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let w = Writer.with_options(opts)
+    w.write_entry(h, data, mut out)?
+    w.finish(mut out)?
+    out
+}
+
+priv fn one_entry_hdr(h: Header, data: [u8], opts: Options) -> Header needs { std.r#test.Asserts } fails { Error } {
+    let arch = one_entry(h, data, opts)?
+    first_entry(arch.view_of(), opts)?
+}
+
+priv fn write_archive(opts: Options, items: [EntrySpec]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let w = Writer.with_options(opts)
+    for item in items { w.write_entry(item.header, item.data, mut out)? }
+    w.finish(mut out)?
+    out
+}
+
+priv fn raw_archive(items: [EntrySpec]) -> Vec<u8> fails { Error } { write_archive(Options.raw(), items)? }
+
+priv fn raw_read_err(items: [EntrySpec], opts: Options) -> Option<Error> needs { std.r#test.Asserts } fails { Error } {
+    let arch = raw_archive(items)?
+    read_error(arch.view_of(), opts)
+}
+
+priv fn write_seq_err(opts: Options, items: [EntrySpec]) -> Option<Error> {
+    match (try write_archive(opts, items)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+// Reading, error capture, budgets and assertions
+priv fn read_all_with(archive: [u8], chunk: u64, opts: Options) -> Vec<Got> needs { std.r#test.Asserts } fails { Error } {
+    let r = Reader.with_options(opts)
+    let out: Vec<Got> = []
+    let path: str = ""
+    let link: str = ""
+    let kind: Kind = .Regular
+    let size = 0u64
+    let data: Vec<u8> = []
+    let cursor = 0u64
+    let done = false
+    while cursor < archive.len() {
+        let stop = std.num.min(cursor + chunk, archive.len())
+        r.push(archive[cursor..stop])
+        cursor = stop
+        while !done {
+            match r.next()? {
+                .Entry(header) => {
+                    path = header.path.clone()
+                    link = header.link.clone()
+                    kind = header.kind
+                    size = header.size
+                    data.clear()
+                },
+                .Data { at, len } => data.push_bytes(r.buffer()[at..at + len]),
+                .EntryEnd => out.push(Got { path: path.clone(), link: link.clone(), kind, size, data: data.clone() }),
+                .End => done = true,
+                .NeedMore => break,
+            }
+        }
+    }
+    r.finish()
+    while !done {
+        match r.next()? {
+            .Entry(_) | .Data { .. } | .EntryEnd => (),
+            .End => done = true,
+            .NeedMore => {
+                std.r#test.fail_msg("unexpected NeedMore after finish")
+                return out
+            },
+        }
+    }
+    r.expect_end()?
+    out
+}
+
+priv fn read_all(archive: [u8], chunk: u64) -> Vec<Got> needs { std.r#test.Asserts } fails { Error } { read_all_with(archive, chunk, Options.standard())? }
+
+priv fn read_headers(archive: [u8], opts: Options) -> Vec<Header> needs { std.r#test.Asserts } fails { Error } {
+    let r = Reader.with_options(opts)
+    r.push(archive)
+    r.finish()
+    let headers: Vec<Header> = []
+    loop {
+        match r.next()? {
+            .Entry(header) => headers.push(header),
+            .Data { .. } | .EntryEnd => (),
+            .End => break,
+            .NeedMore => {
+                std.r#test.fail_msg("unexpected NeedMore after finish")
+                break
+            },
+        }
+    }
+    headers
+}
+
+priv fn read_after_end(archive: [u8], chunk: u64) -> (u64, Option<Error>) {
+    let r = Reader.new()
+    let cursor = 0u64
+    let entries = 0u64
+    let err: Option<Error> = .None
+    while cursor < archive.len() {
+        let stop = std.num.min(cursor + chunk, archive.len())
+        r.push(archive[cursor..stop])
+        cursor = stop
+        let draining = true
+        while draining && err is .None {
+            match (try r.next()) {
+                .Ok(.Entry(_)) => entries += 1,
+                .Ok(.Data { .. } | .EntryEnd) => (),
+                .Ok(.End | .NeedMore) => draining = false,
+                .Err(e) => {
+                    err = .Some(e)
+                    draining = false
+                },
+            }
+        }
+    }
+    (entries, err)
+}
+
+priv fn first_entry(archive: [u8], opts: Options) -> Header needs { std.r#test.Asserts } fails { Error } {
+    let r = Reader.with_options(opts)
+    r.push(archive)
+    r.finish()
+    loop {
+        match r.next()? {
+            .Entry(header) => break header,
+            .Data { .. } | .EntryEnd => (),
+            .End => fail .Truncated(r.offset()),
+            .NeedMore => {
+                std.r#test.fail_msg("unexpected NeedMore after finish")
+                fail .Truncated(r.offset())
+            },
+        }
+    }
+}
+
+priv fn read_error(archive: [u8], opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let r = Reader.with_options(opts)
+    r.push(archive)
+    r.finish()
+    try {
+        loop {
+            match r.next()? {
+                .Entry(_) | .Data { .. } | .EntryEnd => (),
+                .End => break,
+                .NeedMore => {
+                    std.r#test.fail_msg("unexpected NeedMore after finish")
+                    break
+                },
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn pax_body_error(scope: PaxScope, body: [u8], opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let a = Archive.new()
+    a.push_pax(scope, body)
+    if scope is .Global { a.push_end() }
+    read_error(a.view(), opts)
+}
+
+priv fn begin_err(mut w: Writer, h: Header, mut out: Vec<u8>) -> Option<Error> { match (try w.begin_entry(h, mut out)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn write_err(mut w: Writer, h: Header, data: [u8], mut out: Vec<u8>) -> Option<Error> { match (try w.write_entry(h, data, mut out)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn next_err(mut r: Reader) -> Option<Error> { match (try r.next()) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn end_err(mut r: Reader) -> Option<Error> { match (try r.expect_end()) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn admit_err(mut idx: PathIndex, name: str, kind: Kind, link: str, opts: Options, at: u64) -> Option<Error> { match (try path_index_admit(mut idx, name, kind, link, opts, at)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn offset_bound_err(at: u64, hdr: u64, size: u64, max: u64) -> Option<Error> { match (try check_entry_offset_bound(at, hdr, size, max, .Entry)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+priv fn writer_bound_err(at: u64, h: Header, fmt: Format, g_len: u64, l_len: u64, opts: Options) -> Option<Error> { match (try check_writer_entry_bound(at, h, fmt, g_len, l_len, opts)) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+@budget(max_heap_allocs: 0) priv fn folded_key_zero_alloc(path: str, opts: Options) -> str { folded_key(path, opts) }
+
+@budget(max_heap_allocs: 0) priv fn skip_data_zero_alloc(mut r: Reader) -> u64 { r.skip_data() }
+
+@budget(max_heap_allocs: 64) priv fn first_entry_bounded(archive: [u8], opts: Options) -> Header needs { std.r#test.Asserts } fails { Error } { first_entry(archive, opts)? }
+
+@budget(max_heap_allocs: 64) priv fn read_error_bounded(archive: [u8], opts: Options) -> Option<Error> needs { std.r#test.Asserts } { read_error(archive, opts) }
+
+@budget(max_heap_allocs: 64) priv fn begin_err_bounded(mut w: Writer, h: Header, mut out: Vec<u8>) -> Option<Error> { begin_err(mut w, h, mut out) }
+
+priv fn fmt_err(e: Option<Error>) -> str { match e { .Some(err) => std.text.show(err), .None => "none" } }
+
+priv fn assert_err(label: str, got: Option<Error>, want: Option<Error>) needs { std.r#test.Asserts } {
+    if got != want { std.r#test.assert_eq_str(label, fmt_err(got), fmt_err(want)) }
+    assert got == want
+}
+
+priv fn assert_fail(label: str, got: Option<Error>, want: Error) needs { std.r#test.Asserts } { assert_err(label, got, .Some(want)) }
+
+priv fn assert_rw_err(label: str, items: [EntrySpec], opts: Options, want: Option<Error>) needs { std.r#test.Asserts } fails { Error } {
+    assert_err("${label} reader", raw_read_err(items, opts)?, want)
+    assert_err("${label} writer", write_seq_err(opts, items), want)
+}
+
+priv fn assert_entries(got: [Got], want: [Got]) needs { std.r#test.Asserts } {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        std.r#test.assert_eq_str("entry path ${i}", got[i].path, want[i].path)
+        std.r#test.assert_eq_str("entry link ${i}", got[i].link, want[i].link)
+        assert got[i].kind == want[i].kind
+        assert got[i].size == want[i].size
+        assert std.bytes.eq(got[i].data.view_of(), want[i].data.view_of())
+    }
+}
+
+priv fn assert_entry_set(got: [Got], want: [Got]) needs { std.r#test.Asserts } {
+    assert got.len() == want.len()
+    for w in want {
+        let found = false
+        for g in got {
+            if g.path == w.path {
+                found = true
+                assert g.link == w.link
+                assert g.kind == w.kind
+                assert g.size == w.size
+                assert std.bytes.eq(g.data.view_of(), w.data.view_of())
+            }
+        }
+        std.r#test.assert_msg(found, "missing entry ${w.path}")
+    }
+}
+
+priv fn assert_hdr_meta(h: Header, path: str, uid: u64, gid: u64, mtime: i64, uname: str, gname: str) needs { std.r#test.Asserts } {
+    assert h.path == path
+    assert h.uid == uid
+    assert h.gid == gid
+    assert h.mtime == mtime
+    assert h.uname == uname
+    assert h.gname == gname
+}
+
+priv fn assert_path_fault(name: str, opts: Options, fault: PathFault) needs { std.r#test.Asserts } {
+    assert_fail("path ${name}", match (try normalize_path(name, opts)) { .Ok(_) => .None, .Err(e) => .Some(e) }, .PathRejected { at: 0, fault })
+}
+
+priv fn assert_path_ok(name: str, opts: Options, want: str) needs { std.r#test.Asserts } {
+    match (try normalize_path(name, opts)) { .Ok(got) => std.r#test.assert_eq_str("path ok ${name}", got, want), .Err(e) => std.r#test.fail_msg("path ok ${name}: ${std.text.show(e)}") }
+}
+
+priv fn assert_link_fault(entry: str, target: str, kind: Kind, opts: Options, fault: PathFault) needs { std.r#test.Asserts } {
+    assert_fail("link ${entry}", match (try validate_link_target(entry, target, kind, opts)) { .Ok(_) => .None, .Err(e) => .Some(e) }, .LinkRejected { at: 0, fault })
+}
+
+priv fn assert_link_ok(entry: str, target: str, kind: Kind, opts: Options) needs { std.r#test.Asserts } {
+    assert_err("link ok ${entry}", match (try validate_link_target(entry, target, kind, opts)) { .Ok(_) => .None, .Err(e) => .Some(e) }, .None)
+}
+
+priv fn reader_at_offset(hdr: [u8], want_path: str, skip_len: u64, pad_bytes: [u8], opts: Options) -> Reader needs { std.r#test.Asserts } fails { Error } {
+    let r = Reader.with_options(opts)
+    r.push(hdr)
+    match r.next()? {
+        .Entry(header) => {
+            assert header.path == want_path
+            assert header.size == skip_len
+        },
+        _ => std.r#test.fail_msg("expected tar entry header"),
+    }
+    assert r.next()? is .NeedMore
+    assert skip_data_zero_alloc(mut r) == skip_len
+    if pad_bytes.len() > 0 { r.push(pad_bytes) }
+    assert r.next()? is .EntryEnd
+    r
+}
+
+priv fn ustar_b256(name: str, off: u64, width: u64, v: i64) -> [u8; 512] {
+    let b = ustar_block(Header.file(name, 0), '0', 0)
+    let (pad, marker): (u8, u8) = if v < 0 { (255, 255) } else { (0, 128) }
+    base256_fill(mut b, off, width, pad, marker, v.to_u64())
+    seal(mut b)
+    b
+}
+
+priv fn dual_hdr(scope: PaxScope, pax_body: [u8], gflag: u8, gnu_text: str, blk: [u8]) -> Header needs { std.r#test.Asserts } fails { Error } {
+    let arch = dual_entry(scope, pax_body, gflag, gnu_text, blk, .PaxFirst)
+    first_entry(arch.view_of(), Options.standard())?
+}
+
+priv fn hdr_bytes(h: Header, fmt: Format) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_header_into(h, fmt, '0', mut out)
+    out
+}
+
+priv fn begin_bytes(fmt: Format, opts: Options, h: Header) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let w = Writer.for_format(fmt, opts)
+    w.begin_entry(h, mut out)?
+    out
+}
+
+priv fn cut_err(name: str, flag: u8, declared: u64, actual: u64, opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let a = Archive.new()
+    let data = pattern_slice(0, actual)
+    a.push_ustar(Header.file(name, declared), flag, declared)
+    a.push_raw(data.view_of())
+    read_error(a.view(), opts)
+}
+
+priv fn assert_read_entries(arch: [u8], chunk: u64, opts: Options, want: [Got]) needs { std.r#test.Asserts } fails { Error } {
+    let got = read_all_with(arch, chunk, opts)?
+    assert_entries(got.view_of(), want)
+}
+
+priv fn assert_one_got(h: Header, data: [u8], opts: Options, path: str, kind: Kind, want: [u8]) needs { std.r#test.Asserts } fails { Error } {
+    let arch = one_entry(h, data, opts)?
+    let got = read_all_with(arch.view_of(), 512, opts)?
+    assert got.len() == 1
+    assert got[0].path == path
+    assert got[0].kind == kind
+    assert std.bytes.eq(got[0].data.view_of(), want)
+}
+
+priv fn ext_arch(ext_name: str, flag: u8, fmt: Format, body: [u8], inner: Header, inner_data: [u8]) -> Vec<u8> {
+    let a = Archive.new()
+    write_header_into(Header.file(ext_name, body.len()), fmt, flag, mut a.bytes)
+    a.push_payload(body)
+    write_header_into(inner, fmt, '0', mut a.bytes)
+    if inner_data.len() > 0 { a.push_payload(inner_data) }
+    a.push_end()
+    a.bytes
+}
+
+priv fn ext_hdr(ext_name: str, flag: u8, fmt: Format, body: [u8], inner: Header, inner_data: [u8], opts: Options) -> Header needs { std.r#test.Asserts } fails { Error } {
+    let a = ext_arch(ext_name, flag, fmt, body, inner, inner_data)
+    first_entry(a.view_of(), opts)?
+}
+
+priv fn ext_err(ext_name: str, flag: u8, fmt: Format, body: [u8], inner: Header, opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
+    let a = ext_arch(ext_name, flag, fmt, body, inner, b"")
+    read_error(a.view_of(), opts)
+}
+
+priv fn one_raw_err(h: Header, opts: Options) -> Option<Error> needs { std.r#test.Asserts } fails { Error } {
+    let a = one_entry(h, b"", Options.raw())?
+    read_error(a.view_of(), opts)
+}
+
+priv fn marked_bytes(n: u64, at: u64, ch: u8) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for k in 0..n { buf.push_byte(if k == at { ch } else { 'a' }) }
+    buf
+}
+
+// Data-driven tables
+priv const CHUNK_SIZES: [u64; 7] = [1, 3, 7, 511, 512, 513, 4_096]
+
+priv const ASCII_UPPER_LENS: [u64; 10] = [1, 7, 15, 16, 17, 31, 32, 33, 63, 65]
+
+priv const ADMIT_NONCANON: [str; 3] = ["./a/b/link", "a//b", "a/b/"]
+
+priv const DOTFILE_OK: [str; 6] = ["dir/.env", "dir/.git", "src/.gitignore", "abcdefg/.x", "a/.b/c/.d", "1234567/.a"]
+
+priv const DOTFILE_BAD: [str; 4] = ["dir//env", "dir/./a", "dir/../a", "abcdefg//x"]
+
+priv const PATH_OK_CASES: [(str, str); 2] = [("a//b/./c/", "a/b/c"), ("./a", "a")]
+
+priv const PAX_BAD_FRAMING: [str; 6] = ["99 path=x\n", "9 path=x", "8 pathx\n", "6 =ab\n", "3 a\n", "xx=1\n"]
+
+priv const UNSUPPORTED_FLAGS: [(str, u8); 2] = [("dev", '3'), ("sparse", 'S')]
+
+priv const PAX_MTIME_BAD: [(str, u64); 7] = [("+", 0), ("+.5", 0), ("++1", 0), ("+-1", 0), ("-", 7), (".5", 7), ("12.", 7)]
+
+priv const PAX_MTIME_OVERFLOW: [(str, u64); 3] = [("+9223372036854775808", 0), ("9223372036854775808", 7), ("99999999999999999999.1", 7)]
+
+priv const SWAR_OCTAL_CASES: [(u64, u64); 4] = [
+    (0x3030_3030_3030_3030, 0), (0x3736_3534_3332_3130, 0x0005_3977),
+    (0x3037_3635_3433_3231, 0x0029_cbb8), (0x3737_3737_3737_3737, 0x00ff_ffff),
+]
+
+priv const PATH_FAULT_CASES: [(str, PathFault); 18] = [
+    ("", .Empty), ("..", .ParentEscape), ("../etc/passwd", .ParentEscape), ("a/../b", .ParentEscape),
+    ("a/b/../../c", .ParentEscape), ("/etc/passwd", .Absolute), ("//server/share", .Absolute), ("/C:foo", .Absolute),
+    ("C:foo", .DrivePrefix), ("c:/bar", .DrivePrefix), ("./C:foo", .DrivePrefix), ("./c:/bar", .DrivePrefix),
+    ("././D:baz/qux", .DrivePrefix), ("a/C:/nested", .DrivePrefix), ("a\\b", .Backslash), ("a\0b", .NulByte),
+    ("./", .Root), (".", .Root),
+]
+
+priv const READER_PATH_FAULTS: [(str, PathFault); 11] = [
+    ("../etc/passwd", .ParentEscape), ("a/../b", .ParentEscape), ("a/b/../../c", .ParentEscape),
+    ("/etc/passwd", .Absolute), ("//server/share", .Absolute), ("C:foo", .DrivePrefix),
+    ("c:/bar", .DrivePrefix), ("./C:foo", .DrivePrefix), ("./", .Root), (".//", .Root), ("././", .Root),
+]
+
+priv const LINK_FAULT_CASES: [(str, str, Kind, PathFault); 41] = [
+    ("a/b/link", "/etc/passwd", .Symlink, .Absolute), ("link", "../escape", .Symlink, .ParentEscape),
+    ("a/b", "../../escape", .Symlink, .ParentEscape), ("a/b/link", "C:foo", .Symlink, .DrivePrefix),
+    ("a/b/link", "a\\b", .Symlink, .Backslash), ("a/b/link", "", .Symlink, .Empty),
+    ("a/b", "../escape", .Hardlink, .ParentEscape), ("a/b", "/abs", .Hardlink, .Absolute),
+    ("a/b", "dir/../secret", .Hardlink, .ParentEscape), ("a/b", "dir/..", .Hardlink, .ParentEscape),
+    ("a/b", ".", .Hardlink, .Root), ("a/b", "./", .Hardlink, .Root),
+    ("a", "./C:foo", .Hardlink, .DrivePrefix), ("a", "./C:foo", .Symlink, .DrivePrefix),
+    ("a/e", "d/../x", .Symlink, .ParentEscape), ("a/e", "d/../../evil", .Symlink, .ParentEscape),
+    ("a/x", "../C:foo", .Symlink, .DrivePrefix), ("a/b/x", "../../C:/bar", .Symlink, .DrivePrefix),
+    ("entry", "", .Hardlink, .Empty), ("entry", ".", .Hardlink, .Root),
+    ("entry", "..", .Hardlink, .ParentEscape), ("entry", "a/../b", .Hardlink, .ParentEscape),
+    ("entry", "/abs", .Hardlink, .Absolute), ("entry", "C:foo", .Hardlink, .DrivePrefix),
+    ("entry", "a\\b", .Hardlink, .Backslash), ("entry", "a\0b", .Hardlink, .NulByte),
+    ("a/b/link", "../../..", .Symlink, .ParentEscape), ("a/link", "../..", .Symlink, .ParentEscape),
+    ("link", "..", .Symlink, .ParentEscape), ("a/b/link", "dir/..", .Symlink, .ParentEscape),
+    ("a/b/link", "../../dir/../../x", .Symlink, .ParentEscape), ("a/link", "/C:foo", .Symlink, .Absolute),
+    ("a/link", "", .Symlink, .Empty), ("a/link", "/abs", .Symlink, .Absolute),
+    ("a/link", "C:foo", .Symlink, .DrivePrefix), ("a/link", "a\\b", .Symlink, .Backslash),
+    ("a/link", "a\0b", .Symlink, .NulByte), ("./a/b/link", "../../../outside", .Symlink, .ParentEscape),
+    ("a//b/link", "../../../outside", .Symlink, .ParentEscape), ("a/b/", "../../outside", .Symlink, .ParentEscape),
+    ("", "../outside", .Symlink, .ParentEscape),
+]
+
+priv const LINK_OK_CASES: [(str, str, Kind); 11] = [
+    ("a/b/link", "../sibling.txt", .Symlink), ("a/b", "c/d", .Hardlink), ("a/b/link", "../../dir/file", .Symlink),
+    ("a/b/link", "../..", .Symlink), ("a/b/link", "../../sib", .Symlink), ("a/link", "..", .Symlink),
+    ("link", "sib", .Symlink), ("./a/b/link", "../../ok", .Symlink), ("a//b/link", "../../ok", .Symlink),
+    ("a/b/", "../ok", .Symlink), ("", "sibling", .Symlink),
+]
+
+priv const READER_LINK_FAULTS: [(str, str, Kind, PathFault); 7] = [
+    ("link", "../escape", .Symlink, .ParentEscape), ("link", "/etc/passwd", .Symlink, .Absolute),
+    ("link", "C:foo", .Symlink, .DrivePrefix), ("link", "", .Symlink, .Empty),
+    ("a/b", "dir/../secret", .Hardlink, .ParentEscape), ("a/b", ".", .Hardlink, .Root),
+    ("a/x", "../C:foo", .Symlink, .DrivePrefix),
+]
+
+priv const PAX_TIME_ROUNDTRIP: [(str, i64, u32); 8] = [
+    ("0.000000001", 0, 1), ("-0.000000001", -1, 999_999_999),
+    ("-1.25", -2, 750_000_000), ("101.003600000", 101, 3_600_000),
+    ("1700000000.1234567899", 1_700_000_000, 123_456_789), ("-0.9999999999", -1, 0),
+    ("9223372036854775807.99", std.i64.MAX, 990_000_000), ("-9223372036854775808", std.i64.MIN, 0),
+]
+
+priv const PAX_MTIME_DIRECT_OK: [(str, i64, u32); 8] = [
+    ("+0", 0, 0), ("+1700000000", 1_700_000_000, 0),
+    ("+1700000000.25", 1_700_000_000, 250_000_000), ("+9223372036854775807", std.i64.MAX, 0),
+    ("1700000000.123456789", 1_700_000_000, 123_456_789), ("-0.5", -1, 500_000_000),
+    ("000000000000000000001.25", 1, 250_000_000), ("-9223372036854775808", std.i64.MIN, 0),
+]
+
+@derive(Copy) priv enum MetaCapOpts { Standard, Override { max_pax: u64, max_global: u64 } }
+
+priv const META_CAP_CASES: [(u8, str, u64, MetaCapOpts, Blob, u64); 4] = [
+    ('x', "PaxHeaders.0/entry", 1_000_000_000, .Standard, .Pax, 65_536),
+    ('g', "PaxHeaders.0/global", 4_096, .Override { max_pax: 1_000_000, max_global: 1_024 }, .Global, 1_024),
+    ('L', "././@LongLink", 1_000_000_000, .Standard, .LongName, 65_536),
+    ('K', "././@LongLink", 1_000_000_000, .Standard, .LongLink, 65_536),
+]
+
+priv const DUAL_CONFLICTS: [(PaxScope, DualField, DualOrder, u8, str, str, str, str); 12] = [
+    (.Global, .Path, .PaxFirst, '0', "fallback.txt", "", "safe.txt", "../escape.txt"),
+    (.Global, .Path, .PaxFirst, '0', "fallback.txt", "", "../escape.txt", "safe.txt"),
+    (.Global, .Path, .PaxFirst, '2', "link", "../..", "root_link", "a/b/deep"),
+    (.Global, .Link, .PaxFirst, '2', "link", "fallback", "safe", "../escape"),
+    (.Global, .Link, .PaxFirst, '2', "link", "fallback", "../escape", "safe"),
+    (.Entry, .Path, .PaxFirst, '0', "fallback.txt", "", "safe.txt", "../escape.txt"),
+    (.Entry, .Path, .PaxFirst, '0', "fallback.txt", "", "../escape.txt", "safe.txt"),
+    (.Entry, .Path, .GnuFirst, '0', "fallback.txt", "", "safe.txt", "../escape.txt"),
+    (.Entry, .Link, .PaxFirst, '2', "link", "fallback", "safe", "../escape"),
+    (.Entry, .Link, .PaxFirst, '2', "link", "fallback", "../escape", "safe"),
+    (.Entry, .Path, .PaxFirst, '0', "fallback.txt", "", "", "dir/clear.txt"),
+    (.Entry, .Link, .PaxFirst, '2', "link", "fallback", "", "dir/target"),
+]
+
+priv const SCAN_SWAR_BAD: [str; 4] = ["abcd\\efgh", "abcd/../e", "abcdef//g", "abc\0defgh"]
+
+priv const SCAN_PATH_CASES: [(str, u64); 16] = [
+    ("src/dir0/f01.txt", 72), ("Src/Dir0/f01.txt", 73), ("src/dir000/file0000.txt", 88),
+    ("abcdefghijklmno/pqrstuvwxyz0123", 128), ("abcdefghijklmno/pqrstuvwxyz012/", 4),
+    ("src/dir0//f1.txt", 4), ("src/dir0\\f01.txt", 4), ("src/dir0/../.txt", 4),
+    ("src/dir0/C:1.txt", 4), ("src/dir0/.hidden", 72), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/..", 4),
+    ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/C:x", 4), ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/B", 265),
+    ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\b", 4), ("src/Dir0/aaaaaaaaaaaaaaaaaaaaaaaa/b", 273),
+    ("src/dir0\\aaaaaaaaaaaaaaaaaaaaaaaa/b", 4),
+]
+
+priv const PI_EQ_CASES: [(str, str, FoldMode, bool); 12] = [
+    ("", "", .Exact, true), ("a", "a", .Exact, true), ("a", "b", .Exact, false),
+    ("root", "root", .Exact, true), ("staff", "staff", .Exact, true), ("staff", "stafg", .Exact, false),
+    ("src/dir0", "src/dir0", .Exact, true), ("0123456789abcdef", "0123456789abcdef", .Exact, true),
+    ("src/dir0", "Src/Dir0", .Fold, true), ("src/dir0", "Src/Dir1", .Fold, false),
+    ("0123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdef0", .Exact, true),
+    ("0123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdef1", .Exact, false),
+]
+
+// Round-trips, format selection, PAX, GNU, base-256 and checksums
+test "fixed directory sizes leave the next header and file data intact" {
+    let a = Archive.new()
+    a.push_ustar(Header.dir("src/"), '5', 4_096)
+    a.push_pax(.Entry, pax_rec("path", "src/lib"))
+    a.push_ustar(Header.dir("lib"), '5', 513)
+    a.push_raw(one_entry(Header.file("src/lib/f", 2), b"ok", Options.standard())?)
+    let want: [Got; 3] = [Got.dir("src"), Got.dir("src/lib"), Got.file("src/lib/f", b"ok")]
+    let opts = Options { max_entry_bytes: 2 }
+    for chunk in [BLOCK_SIZE, 137, a.len()] {
+        assert_entries(read_all_with(a.view(), chunk, opts)?, want)
+    }
+}
+
+test "directories reject nonzero per-entry and global PAX sizes" {
+    for scope in [PaxScope.Entry, .Global] {
+        let a = Archive.new()
+        a.push_pax(scope, pax_rec("size", "513"))
+        a.push_ustar(Header.dir("lib"), '5', 0)
+        for chunk in [a.len(), 137] {
+            assert (try read_all(a.view(), chunk)) is .Err(.UnsupportedType { at: 1_024, flag: '5' })
+        }
+    }
+}
+
+test "directories reject malformed fixed sizes" {
+    let block = ustar_block(Header.dir("lib"), '5', 0)
+    block[124] = '8'
+    seal(mut block)
+    assert read_error(block, Options.standard()) == .Some(.BadNumber { at: 0, field: .Size })
+}
+
+test "a PAX size on a link or an inferred directory is still rejected" {
+    let cases: [(u8, Header); 4] = [
+        ('1', Header.hardlink("item", "target")),
+        ('2', Header.symlink("item", "target")),
+        ('0', Header.file("item/", 0)),
+        (0, Header.file("item/", 0)),
+    ]
+    for (flag, header) in cases {
+        let a = Archive.new()
+        a.push_pax(.Entry, pax_rec("size", "1"))
+        a.push_ustar(header, flag, 0)
+        assert read_error(a.view(), Options.standard()) == .Some(.UnsupportedType { at: 1_024, flag })
+    }
+}
+
+test "writer and reader roundtrip entries, USTAR metadata and prefix splits" {
+    assert Options.standard().validate_paths
+    let std_opts = Options.standard()
+    let out: Vec<u8> = []
+    let w = Writer.new()
+    let hello: [u8] = "hello, tar\n"
+    let payload = pattern_slice(0, 515)
+    w.write_entry(Header.dir("dir"), b"", mut out)?
+    w.write_entry(Header.file("dir/empty.bin", 0), b"", mut out)?
+    w.write_entry(Header.file("dir/hello.txt", hello.len()), hello, mut out)?
+    w.write_entry(Header.symlink("dir/link", "hello.txt"), b"", mut out)?
+    w.write_entry(Header.hardlink("dir/hard", "dir/hello.txt"), b"", mut out)?
+    w.write_entry(Header.dir("dir/sub"), b"", mut out)?
+    w.write_entry(Header.file("dir/sub/x.bin", payload.len()), payload.view_of(), mut out)?
+    let blocks = w.bytes_written()
+    w.finish(mut out)?
+    assert out.len() == blocks + 1_024
+    assert_read_entries(out.view_of(), 512, std_opts, [
+        Got.dir("dir"), Got.file("dir/empty.bin", b""), Got.file("dir/hello.txt", hello),
+        Got.symlink("dir/link", "hello.txt"), Got.hardlink("dir/hard", "dir/hello.txt"),
+        Got.dir("dir/sub"), Got.file("dir/sub/x.bin", payload.view_of()),
+    ])?
+    let archive = one_entry(Header { path: "meta.txt", size: 3, mode: 416, uid: 1_000, gid: 1_001, mtime: 1_700_000_000, uname: "alice", gname: "staff" }, b"abc", std_opts)?
+    assert archive[156] == '0'
+    let h = first_entry(archive.view_of(), std_opts)?
+    assert_hdr_meta(h, "meta.txt", 1_000, 1_001, 1_700_000_000, "alice", "staff")
+    assert h.mode == 416
+    assert h.size == 3
+    assert h.kind == .Regular
+    let name100 = "${std.text.repeat("n", 96)}.bin"
+    let exact = one_entry(Header.file(name100, 0), b"", std_opts)?
+    assert name100.len() == 100
+    assert exact[156] == '0'
+    assert exact.len() == 1_536
+    assert first_entry(exact.view_of(), std_opts)?.path == name100
+    let split = "${std.text.repeat("p", 60)}/${std.text.repeat("q", 55)}.txt"
+    let split_out = one_entry(Header.file(split, 0), b"", std_opts)?
+    assert split.len() == 120
+    assert split_out[156] == '0'
+    assert split_out[0] == 'q'
+    assert split_out[345] == 'p'
+    assert first_entry(split_out.view_of(), std_opts)?.path == split
+    let widest = "${std.text.repeat("u", 154)}/${std.text.repeat("v", 100)}"
+    let wide_out = one_entry(Header.file(widest, 0), b"", std_opts)?
+    assert widest.len() == 255
+    assert wide_out[156] == '0'
+    assert wide_out[0] == 'v'
+    assert wide_out[345] == 'u'
+    assert first_entry(wide_out.view_of(), std_opts)?.path == widest
+}
+
+test "format selection chooses USTAR prefix, GNU LongLink, PAX extensions and base-256" {
+    let std_opts = Options.standard()
+    let long = "${std.text.repeat("l", 120)}/${std.text.repeat("m", 120)}/${std.text.repeat("z", 30)}.txt"
+    let flat = std.text.repeat("k", 140)
+    let utf8 = "données/日本語/файл.txt"
+    let target = "${std.text.repeat("t", 120)}/target.txt"
+    assert long.len() > 260
+    assert target.len() > 110
+    let out = write_archive(std_opts, [EntrySpec.file(long, "one"), EntrySpec.file(flat, "two"), EntrySpec.file(utf8, "tri"), EntrySpec.sym("dir/links/long", target)])?
+    assert out[156] == 'x'
+    assert first_entry(out.view_of(), std_opts)?.path == long
+    assert_read_entries(out.view_of(), 512, std_opts, [Got.file(long, b"one"), Got.file(flat, b"two"), Got.file(utf8, b"tri"), Got.symlink("dir/links/long", target)])?
+    let long_user = std.text.repeat("u", 40)
+    let long_group = std.text.repeat("g", 40)
+    let old = one_entry(Header { path: "old.txt", size: 3, mtime: -86_400 }, b"old", std_opts)?
+    assert old[156] == 'x'
+    let old_h = first_entry(old.view_of(), std_opts)?
+    assert old_h.mtime == -86_400
+    assert old_h.path == "old.txt"
+    let ids_h = one_entry_hdr(Header { path: "ids.txt", size: 3, uid: 10_000_000, gid: 10_000_000 }, b"ids", std_opts)?
+    assert ids_h.uid == 10_000_000
+    assert ids_h.gid == 10_000_000
+    let owner_h = one_entry_hdr(Header { path: "owner.txt", size: 3, uname: long_user.clone(), gname: long_group.clone() }, b"own", std_opts)?
+    assert owner_h.uname == long_user
+    assert owner_h.gname == long_group
+    let prefix = std.text.repeat("p", 155)
+    let leaf = std.text.repeat("n", 100)
+    let full = "${prefix}/${leaf}"
+    let link = "${std.text.repeat("z", 99)}界"
+    out.clear()
+    let u = Writer.for_format(.Ustar, std_opts)
+    u.write_entry(Header.file(full, 0), b"", mut out)?
+    assert out.len() == 512
+    assert out.view_of()[0..100].eq(leaf)
+    assert out.view_of()[345..500].eq(prefix)
+    assert begin_err(mut u, Header.file("${prefix}p/${leaf}", 0), mut out) is .Some(.TooLarge { what: .Path, .. })
+    assert begin_err(mut u, Header.dir(leaf), mut out) is .Some(.TooLarge { what: .Path, .. })
+    assert begin_err(mut u, Header.symlink("ref", link), mut out) is .Some(.TooLarge { what: .Link, .. })
+    assert out.len() == 512
+    u.finish(mut out)?
+    assert first_entry(out.view_of(), std_opts)?.path == full
+    out.clear()
+    let g = Writer.for_format(.Gnu, std_opts)
+    g.write_entry(Header.symlink(full, link), b"", mut out)?
+    g.finish(mut out)?
+    assert out[156] == 'K'
+    assert out[1_024 + 156] == 'L'
+    assert out[2_048 + 156] == '2'
+    assert out.view_of()[0..13].eq(b"././@LongLink")
+    assert out.view_of()[257..265].eq(b"ustar  \0")
+    assert out[512 + link.len()] == 0
+    assert out[1_536 + full.len()] == 0
+    assert out[2_048 + 345] == 0
+    let got_gnu = read_all(out.view_of(), 1)?
+    assert got_gnu.len() == 1
+    assert got_gnu[0].path == full
+    assert got_gnu[0].link == link
+    let p = one_entry(Header.symlink(full, link), b"", std_opts)?
+    assert p[156] == 'x'
+    assert first_entry(p.view_of(), std_opts)?.link == link
+    out.clear()
+    let h = Header { path: "huge", size: MAX_OCTAL_SIZE + 1, uid: MAX_OCTAL_UID + 1, gid: 4_000_002, mtime: -1 }
+    let u2 = Writer.for_format(.Ustar, std_opts)
+    assert begin_err(mut u2, h, mut out) is .Some(.NumberOverflow { field: .Uid, .. })
+    assert begin_err(mut u2, Header.file("big", h.size), mut out) is .Some(.NumberOverflow { field: .Size, .. })
+    assert begin_err(mut u2, Header { path: "early", mtime: -1 }, mut out) is .Some(.NumberOverflow { field: .Mtime, .. })
+    assert begin_err(mut u2, Header { path: "ms", mtime_nsec: 42 }, mut out) is .Some(.BadNumber { field: .Mtime, .. })
+    assert out.len() == 0
+    for format in [Format.Gnu, .Pax] {
+        out.clear()
+        let wf = Writer.for_format(format, std_opts)
+        wf.begin_entry(h, mut out)?
+        if format is .Gnu {
+            assert out.len() == 512
+            assert out[108] == 128
+            assert out[116] == 128
+            assert out[124] == 128
+            assert out[136] == 255
+        } else {
+            assert out.len() == 1_536
+            assert out[156] == 'x'
+            assert out.view_of()[1_132..1_140].eq(b"0000000\0")
+            assert out.view_of()[1_148..1_160].eq(b"00000000000\0")
+            assert out.view_of()[1_160..1_172].eq(b"00000000000\0")
+        }
+        let got_h = first_entry_bounded(out.view_of(), std_opts)?
+        assert got_h.size == h.size
+        assert got_h.uid == h.uid
+        assert got_h.gid == h.gid
+        assert got_h.mtime == h.mtime
+    }
+    out.clear()
+    let too_big = Header { path: "id", uid: std.u64.MAX }
+    let g2 = Writer.for_format(.Gnu, std_opts)
+    assert begin_err(mut g2, too_big, mut out) is .Some(.NumberOverflow { field: .Uid, .. })
+    assert one_entry_hdr(too_big, b"", std_opts)?.uid == std.u64.MAX
+
+    // GNU longlink overflow reports llen + 1 (including the NUL terminator).
+    let long_target = std.text.repeat("x", 105)
+    let gnu_opts = Options { max_longlink_bytes: 105 }
+    assert (try check_non_pax_format(Header.symlink("a", long_target), true, gnu_opts, 0)) is .Err(.TooLarge { what: .LongLink, len: 106, cap: 105, .. })
+}
+
+test "PAX size claims report multi-gigabyte entries without buffering payloads" {
+    let std_opts = Options.standard()
+    let ext = Options.extract()
+    let nine = pax_entry(.Entry, pax_rec("size", "9000000000"), ustar_block(Header.file("huge.bin", 0), '0', 0))
+    assert nine.len() < 4_096
+    let h = first_entry_bounded(nine.view_of(), std_opts)?
+    assert h.size == 9_000_000_000
+    assert h.path == "huge.bin"
+    assert h.kind == .Regular
+    assert_fail("empty", read_error(b"", ext), .Truncated(0))
+    assert pax_body_error(.Entry, pax_rec("GNU.sparse.major", "1"), std_opts) is .Some(.UnsupportedType { flag: 'S', .. })
+    let huge = Archive.new()
+    huge.push_meta("pax", 'x', pax_rec("size", "18446744073709551615"))
+    huge.push_ustar(Header.file("huge", 0), '0', 0)
+    assert read_error_bounded(huge.view(), ext) is .Some(.TooLarge { what: .Entry, .. })
+    assert (try one_entry(Header { path: "café", mtime_nsec: 100 }, b"", Options { max_pax_records: 1 })) is .Err(.PaxMalformed(_))
+    let seek = Archive.new()
+    seek.push_meta("pax", 'x', pax_rec("size", "9663676417"))
+    seek.push_ustar(Header.file("nine", 9_663_676_417), '0', 0)
+    seek.push_raw(b"abc")
+    let r = Reader.new()
+    r.push(seek.view())
+    assert r.next()? is .Entry(_)
+    assert skip_data_zero_alloc(mut r) == 0
+    assert r.next()? is .Data { len: 3, .. }
+    assert r.next()? is .NeedMore
+    assert skip_data_zero_alloc(mut r) == 9_663_676_414
+    assert skip_data_zero_alloc(mut r) == 0
+    let tail: [u8; 1_535] = [0; 1_535]
+    r.push(tail)
+    assert r.next()? is .EntryEnd
+    r.expect_end()?
+    assert r.offset() == 9_663_679_488
+}
+
+test "PAX records apply global defaults, clears, overrides and normalized global paths" {
+    let std_opts = Options.standard()
+    let frac = pax_entry(.Entry, pax_pairs([("mtime", "1700000000.123456"), ("LIBARCHIVE.xattr.user.foo", "bar"), ("SCHILY.xattr.x", "1")]), ustar_block(Header.file("frac.txt", 0), '0', 0))
+    let fh = first_entry(frac.view_of(), std_opts)?
+    assert fh.path == "frac.txt"
+    assert fh.mtime == 1_700_000_000
+    assert fh.mtime_nsec == 123_456_000
+    assert fh.size == 0
+    let globals = Globals { uid: .Some(7), gid: .Some(9), uname: .Some("global-user"), gname: .Some("global-group"), mtime: .Some(1_234) }
+    let out: Vec<u8> = []
+    let w = Writer.with_globals(move globals, std_opts)
+    w.write_entry(Header { path: "a.txt", size: 2, uid: 7, gid: 9, uname: "global-user", gname: "global-group", mtime: 1_234 }, b"aa", mut out)?
+    w.write_entry(Header { path: "b.txt", size: 2, uid: 0, gid: 9, uname: "global-user", gname: "global-group", mtime: 99 }, b"bb", mut out)?
+    w.finish(mut out)?
+    assert out[156] == 'g'
+    assert out[1_024 + 156] == '0'
+    assert_read_entries(out.view_of(), 512, std_opts, [Got.file("a.txt", b"aa"), Got.file("b.txt", b"bb")])?
+    let hdrs = read_headers(out.view_of(), std_opts)?
+    assert hdrs.len() == 2
+    assert_hdr_meta(hdrs[0], "a.txt", 7, 9, 1_234, "global-user", "global-group")
+    assert_hdr_meta(hdrs[1], "b.txt", 0, 9, 99, "global-user", "global-group")
+    let g_base = pax_pairs([("uid", "7"), ("gid", "9"), ("mtime", "1234"), ("uname", "guser"), ("gname", "ggroup")])
+    let ov = Archive.new()
+    ov.push_pax(.Global, g_base)
+    ov.push_ustar(Header { path: "from_g.txt", uid: 500, gid: 600, mtime: 999, uname: "uuser", gname: "ugroup" }, '0', 0)
+    ov.push_pax(.Entry, pax_pairs([("mtime", "42"), ("uname", "xuser")]))
+    ov.push_ustar(Header { path: "from_x.txt", uid: 500, gid: 600, mtime: 999, uname: "uuser", gname: "ugroup" }, '0', 0)
+    ov.push_end()
+    let ov_h = read_headers(ov.view(), std_opts)?
+    assert ov_h.len() == 2
+    assert_hdr_meta(ov_h[0], "from_g.txt", 7, 9, 1_234, "guser", "ggroup")
+    assert_hdr_meta(ov_h[1], "from_x.txt", 7, 9, 42, "xuser", "ggroup")
+    let del = Archive.new()
+    del.push_meta("PaxHeaders.0/g1", 'g', g_base)
+    del.push_meta("PaxHeaders.0/g2", 'g', pax_pairs([("uid", ""), ("mtime", ""), ("uname", "")]))
+    del.push_meta("PaxHeaders.0/x1", 'x', pax_pairs([("path", "overridden.txt"), ("path", ""), ("size", "999"), ("size", "")]))
+    del.push_ustar(Header { path: "ustar.txt", uid: 42, gid: 55, mtime: 777, uname: "alice", gname: "staff" }, '0', 0)
+    del.push_end()
+    let dh = first_entry(del.view(), std_opts)?
+    assert_hdr_meta(dh, "ustar.txt", 42, 9, 777, "alice", "ggroup")
+    assert dh.size == 0
+    let by = Archive.new()
+    by.push_meta("PaxHeaders.0/g1", 'g', g_base)
+    by.push_ustar(Header { path: "e1.txt", uid: 11, gid: 22, mtime: 333, uname: "u1", gname: "g1" }, '0', 0)
+    by.push_meta("PaxHeaders.0/x2", 'x', pax_pairs([("uid", ""), ("gid", ""), ("mtime", ""), ("uname", ""), ("gname", "")]))
+    by.push_ustar(Header { path: "e2.txt", uid: 42, gid: 55, mtime: 777, uname: "alice", gname: "staff" }, '0', 0)
+    by.push_ustar(Header { path: "e3.txt", uid: 88, gid: 99, mtime: 444, uname: "u3", gname: "g3" }, '0', 0)
+    by.push_meta("PaxHeaders.0/x4", 'x', pax_pairs([("uname", "temp"), ("uname", "")]))
+    by.push_ustar(Header { path: "e4.txt", uid: 66, gid: 77, mtime: 555, uname: "bob", gname: "wheel" }, '0', 0)
+    by.push_end()
+    let bh = read_headers(by.view(), std_opts)?
+    assert bh.len() == 4
+    assert_hdr_meta(bh[0], "e1.txt", 7, 9, 1_234, "guser", "ggroup")
+    assert_hdr_meta(bh[1], "e2.txt", 42, 55, 777, "alice", "staff")
+    assert_hdr_meta(bh[2], "e3.txt", 7, 9, 1_234, "guser", "ggroup")
+    assert_hdr_meta(bh[3], "e4.txt", 7, 9, 1_234, "bob", "ggroup")
+    let g_all = Globals { path: .Some("alias"), linkpath: .Some("a"), size: .Some(0), uid: .Some(17), gid: .Some(42), uname: .Some("u"), gname: .Some("g"), mtime: .Some(5) }
+    let wg = Writer.with_globals(move g_all, Options.extract())
+    let gout: Vec<u8> = []
+    wg.write_entry(Header { path: "alias", kind: .Symlink, link: "a", uid: 17, gid: 42, uname: "u", gname: "g", mtime: 5 }, b"", mut gout)?
+    assert gout[156] == 'g'
+    assert gout[1_024 + 156] == '2'
+    wg.write_entry(Header.file("a", 3), b"abc", mut gout)?
+    wg.finish(mut gout)?
+    let g_ent = read_all_with(gout.view_of(), 3, Options.extract())?
+    assert g_ent.len() == 2
+    assert g_ent[0].path == "alias"
+    assert g_ent[0].link == "a"
+    assert g_ent[1].path == "a"
+    assert g_ent[1].data.view_of().eq(b"abc")
+    let empty_g = Archive.new()
+    empty_g.push_pax(.Global, pax_rec("uid", "7"))
+    empty_g.push_end()
+    assert read_all(empty_g.view(), 512)?.len() == 0
+    assert read_error(empty_g.view(), std_opts) is .None
+    let x_bg = Archive.new()
+    x_bg.push_pax(.Entry, pax_rec("path", "x.txt"))
+    x_bg.push_pax(.Global, pax_rec("uid", "7"))
+    x_bg.push_ustar(Header.file("fallback.txt", 0), '0', 0)
+    x_bg.push_end()
+    assert_fail("x before g", read_error(x_bg.view(), std_opts), .PaxMalformed(1_024))
+    let nout: Vec<u8> = []
+    let wn = Writer.with_globals(Globals { path: .Some("./a//b") }, std_opts)
+    wn.write_entry(Header.file("a/b", 2), b"hi", mut nout)?
+    wn.write_entry(Header.file("./c//d", 2), b"yo", mut nout)?
+    wn.finish(mut nout)?
+    let gb = std.text.from_utf8_lossy(nout.view_of()[512..1_024])
+    assert nout[156] == 'g'
+    assert nout[1_024 + 156] == '0'
+    assert nout[2_048 + 156] == 'x'
+    assert gb.contains("path=a/b\n")
+    assert !gb.contains("path=./a//b\n")
+    assert std.text.from_utf8_lossy(nout.view_of()[2_560..3_072]).contains("path=c/d\n")
+    let rout: Vec<u8> = []
+    let wr = Writer.with_globals(Globals { path: .Some("./a//b") }, Options { validate_paths: false })
+    wr.write_entry(Header.file("./a//b", 1), b"x", mut rout)?
+    wr.finish(mut rout)?
+    assert std.text.from_utf8_lossy(rout.view_of()[512..1_024]).contains("path=./a//b\n")
+    assert rout[1_024 + 156] == '0'
+}
+
+test "PAX decimal mtime floors pre-epoch seconds and global fractions restore" {
+    let std_opts = Options.standard()
+    let clock = ustar_block(Header.file("clock", 0), '0', 0)
+    for (text, sec, nsec) in PAX_TIME_ROUNDTRIP {
+        let raw = pax_entry(.Entry, pax_rec("mtime", text), clock)
+        let h = first_entry(raw.view_of(), std_opts)?
+        assert h.mtime == sec
+        assert h.mtime_nsec == nsec
+        let round = one_entry_hdr(h, b"", std_opts)?
+        assert round.mtime == sec
+        assert round.mtime_nsec == nsec
+    }
+    assert pax_body_error(.Entry, pax_rec("mtime", "-9223372036854775808.1"), std_opts) is .Some(.NumberOverflow { field: .Mtime, .. })
+    assert pax_body_error(.Entry, pax_rec("mtime", "999."), std_opts) is .Some(.BadNumber { field: .Mtime, .. })
+    assert (try one_entry(Header { path: "bad", mtime_nsec: 1_000_000_000 }, b"", std_opts)) is .Err(.BadNumber { field: .Mtime, .. })
+    let w = Writer.with_globals(Globals { mtime: .Some(104), mtime_nsec: 999 }, std_opts)
+    let bytes: Vec<u8> = []
+    w.write_entry(Header { path: "a", mtime: 104, mtime_nsec: 999 }, b"", mut bytes)?
+    w.write_entry(Header { path: "b", mtime: 104 }, b"", mut bytes)?
+    w.write_entry(Header { path: "c", mtime: 104, mtime_nsec: 999 }, b"", mut bytes)?
+    w.finish(mut bytes)?
+    let hs = read_headers(bytes.view_of(), std_opts)?
+    assert hs.len() == 3
+    assert hs[0].mtime_nsec == 999
+    assert hs[1].mtime_nsec == 0
+    assert hs[2].mtime_nsec == 999
+    assert (try check_format(Header { path: "f", mtime_nsec: NANOS }, .Pax, std_opts, 512)) is .Err(.BadNumber { at: 512, field: .Mtime })
+    check_format(Header { path: "f", mtime_nsec: NANOS - 1 }, .Pax, std_opts, 0)?
+    assert (try validate_globals(Globals { mtime: .Some(10), mtime_nsec: NANOS }, std_opts, 1_024)) is .Err(.BadNumber { at: 1_024, field: .Mtime })
+    assert (try validate_globals(Globals { mtime: .None, mtime_nsec: 1 }, std_opts, 0)) is .Err(.BadNumber { at: 0, field: .Mtime })
+    validate_globals(Globals { mtime: .Some(10), mtime_nsec: NANOS - 1 }, std_opts, 0)?
+    for (raw, sec, nsec) in PAX_MTIME_DIRECT_OK {
+        let ts = parse_pax_mtime(raw, 0)?
+        assert ts.sec == sec
+        assert ts.nsec == nsec
+    }
+    for (raw, at) in PAX_MTIME_BAD { assert_fail("mtime bad ${raw}", match (try parse_pax_mtime(raw, at)) { .Ok(_) => .None, .Err(e) => .Some(e) }, .BadNumber { at, field: .Mtime }) }
+    for (raw, at) in PAX_MTIME_OVERFLOW { assert_fail("mtime ov ${raw}", match (try parse_pax_mtime(raw, at)) { .Ok(_) => .None, .Err(e) => .Some(e) }, .NumberOverflow { at, field: .Mtime }) }
+}
+
+test "PAX parser validates framing, rejects invalid globals and enforces record caps" {
+    let std_opts = Options.standard()
+    for (flag, name, size, cap_opts, what, cap) in META_CAP_CASES {
+        let a = Archive.new()
+        a.push_ustar(Header.file(name, size), flag, size)
+        assert a.len() == 512
+        let opts = match cap_opts {
+            .Standard => std_opts,
+            .Override { max_pax, max_global } => Options { max_pax_bytes: max_pax, max_global_bytes: max_global },
+        }
+        assert_fail("meta cap ${name}", read_error_bounded(a.view(), opts), .TooLarge { at: 0, what, len: size, cap })
+    }
+    let many: str = ""
+    for i in 0..200 { many.push(pax_rec("k${i}", "v")) }
+    assert_fail("entry cap", pax_body_error(.Entry, many, std_opts), .PaxMalformed(0))
+    assert_fail("global cap", pax_body_error(.Global, many, std_opts), .PaxMalformed(0))
+    for bad in PAX_BAD_FRAMING { assert_fail("bad pax", pax_body_error(.Entry, bad, std_opts), .PaxMalformed(0)) }
+    assert_fail("g bad frame", pax_body_error(.Global, b"99 path=x\n", std_opts), .PaxMalformed(0))
+    let nul_body: [u8; 12] = [49, 50, 32, 112, 97, 116, 104, 61, 97, 0, 98, 10]
+    assert_fail("entry nul", pax_body_error(.Entry, nul_body, std_opts), .PaxMalformed(0))
+    assert_fail("global nul", pax_body_error(.Global, nul_body, std_opts), .PaxMalformed(0))
+    let stacked = Archive.new()
+    stacked.push_meta("PaxHeaders.0/one", 'x', pax_rec("path", "first.txt"))
+    stacked.push_meta("PaxHeaders.0/two", 'x', pax_rec("path", "second.txt"))
+    stacked.push_ustar(Header.file("fallback.txt", 0), '0', 0)
+    stacked.push_end()
+    assert_fail("stacked x", read_error(stacked.view(), std_opts), .PaxMalformed(1_024))
+    let all_keys = pax_pairs([
+        ("path", "ignored/path.txt"), ("linkpath", "ignored-target"), ("size", "1000"),
+        ("mtime", "1234"), ("uid", "7"), ("gid", "9"), ("uname", "guser"), ("gname", "ggroup"),
+        ("SCHILY.xattr.user.ignored", "value"),
+    ])
+    for scope in [PaxScope.Global, .Entry] {
+        let a = Archive.new()
+        a.push_pax(scope, all_keys)
+        a.push_ustar(Header { path: "real.txt", size: 3, uid: 1, gid: 2, mtime: 3, uname: "u", gname: "g" }, '0', 3)
+        if scope is .Global { a.push_payload(b"abc") }
+        a.push_end()
+        let h = first_entry(a.view(), std_opts)?
+        assert_hdr_meta(h, "ignored/path.txt", 7, 9, 1_234, "guser", "ggroup")
+        assert h.link == "ignored-target"
+        assert h.size == 1_000
+    }
+    let narrow = Options { max_path_bytes: 8, max_link_bytes: 8, max_metadata_bytes: 8 }
+    assert_fail("g size", pax_body_error(.Global, pax_rec("size", "12x"), std_opts), .BadNumber { at: 0, field: .Size })
+    assert_fail("g mtime", pax_body_error(.Global, pax_rec("mtime", "999."), std_opts), .BadNumber { at: 0, field: .Mtime })
+    assert_fail("g path", pax_body_error(.Global, pax_rec("path", "123456789"), narrow), .TooLarge { at: 0, what: .Path, len: 9, cap: 8 })
+    assert_fail("g link", pax_body_error(.Global, pax_rec("linkpath", "123456789"), narrow), .TooLarge { at: 0, what: .Link, len: 9, cap: 8 })
+    assert_fail("g owner", pax_body_error(.Global, pax_rec("uname", "123456789"), narrow), .TooLarge { at: 0, what: .Pax, len: 9, cap: 8 })
+    assert_fail("g utf8 v", pax_body_error(.Global, [57u8, 32, 112, 97, 116, 104, 61, 255, 10], std_opts), .PaxMalformed(0))
+    assert_fail("g utf8 k", pax_body_error(.Global, [57u8, 32, 255, 97, 116, 104, 61, 120, 10], std_opts), .PaxMalformed(0))
+    assert_fail("g sparse", pax_body_error(.Global, pax_rec("GNU.sparse.major", "1"), std_opts), .UnsupportedType { at: 0, flag: 'S' })
+}
+
+test "GNU LongName and LongLink match dual PAX and reject conflicting overrides" {
+    let std_opts = Options.standard()
+    let long_name = "${std.text.repeat("G", 200)}/file.txt"
+    let long_target = "${std.text.repeat("T", 130)}.txt"
+    let gnu = Archive.new()
+    gnu.push_gnu_long('L', long_name)
+    gnu.push_gnu_long('K', long_target)
+    gnu.push_ustar(Header.symlink("short", "tinylink"), '2', 0)
+    gnu.push_end()
+    assert_read_entries(gnu.view(), 7, std_opts, [Got.symlink(long_name, long_target)])?
+    let filler = std.text.repeat("L", 511)
+    let twice = Archive.new()
+    twice.push_gnu_long('L', filler)
+    twice.push_gnu_long('L', filler)
+    twice.push_ustar(Header.file("short.txt", 0), '0', 0)
+    twice.push_end()
+    assert_fail("dup L", read_error(twice.view(), std_opts), .PaxMalformed(1_024))
+    let only = Archive.new()
+    only.push_gnu_long('L', filler)
+    assert_fail("eof L", read_error(only.view(), std_opts), .Truncated(1_024))
+    only.push_end()
+    assert_fail("end L", read_error(only.view(), std_opts), .Truncated(1_024))
+    let blk = ustar_block(Header.file("fallback.txt", 0), '0', 0)
+    let sym_blk = ustar_block(Header.symlink("link", "fallback"), '2', 0)
+    let uh = dual_hdr(.Global, pax_pairs([("uid", "7"), ("mtime", "123")]), 'L', "dir/real.txt", blk)?
+    assert uh.path == "dir/real.txt"
+    assert uh.uid == 7
+    assert uh.mtime == 123
+    assert dual_hdr(.Global, pax_rec("path", ""), 'L', "dir/clear.txt", blk)?.path == "dir/clear.txt"
+    let ckh = dual_hdr(.Global, pax_rec("linkpath", ""), 'K', "dir/target", sym_blk)?
+    assert ckh.path == "link"
+    assert ckh.link == "dir/target"
+    for scope in [PaxScope.Global, .Entry] {
+        assert dual_hdr(scope, pax_rec("path", "same.txt"), 'L', "same.txt", blk)?.path == "same.txt"
+        assert dual_hdr(scope, pax_rec("linkpath", "same-link"), 'K', "same-link", sym_blk)?.link == "same-link"
+    }
+    let g_only = pax_entry(.Global, pax_rec("path", "safe.txt"), blk)
+    assert first_entry(g_only.view_of(), std_opts)?.path == "safe.txt"
+    let cl_fix = Archive.new()
+    cl_fix.push_pax(.Global, pax_rec("path", "safe.txt"))
+    cl_fix.push_pax(.Entry, pax_rec("path", ""))
+    cl_fix.push_raw(blk)
+    cl_fix.push_end()
+    assert first_entry(cl_fix.view(), std_opts)?.path == "fallback.txt"
+    let both_bad = dual_entry(.Entry, pax_rec("path", "../escape.txt"), 'L', "../escape.txt", blk, .PaxFirst)
+    assert_fail("identical trav", read_error(both_bad.view_of(), std_opts), .PathRejected { at: 2_048, fault: .ParentEscape })
+    for (scope, field, order, flag, epath, elink, pval, gval) in DUAL_CONFLICTS {
+        let key = match field { .Path => "path", .Link => "linkpath" }
+        let gflag = match field { .Path => 'L', .Link => 'K' }
+        let eb = if flag == '2' { ustar_block(Header.symlink(epath, elink), '2', 0) } else { ustar_block(Header.file(epath, 0), '0', 0) }
+        let arch = dual_entry(scope, pax_rec(key, pval), gflag, gval, eb, order)
+        assert_fail("dual ${pval}/${gval}", read_error(arch.view_of(), std_opts), .PaxMalformed(2_048))
+    }
+}
+
+test "headers decode base-256, enforce octal NUL rules, typeflags and UTF-8 owner fallback" {
+    let std_opts = Options.standard()
+    let payload = pattern_slice(0, 5_000)
+    let sa = Archive.new()
+    sa.push_raw(ustar_b256("big.bin", 124, 12, 5_000))
+    sa.push_payload(payload.view_of())
+    sa.push_end()
+    assert_read_entries(sa.view(), 511, std_opts, [Got.file("big.bin", payload.view_of())])?
+    assert block_hdr(ustar_b256("uid.txt", 108, 8, 3_000_000), std_opts)?.uid == 3_000_000
+    assert block_hdr(ustar_b256("neg.txt", 136, 12, -1_234), std_opts)?.mtime == -1_234
+    let max_a = single_block_archive(ustar_block(Header.file("max.bin", 0), '0', MAX_OCTAL_SIZE))
+    assert first_entry_bounded(max_a.view_of(), std_opts)?.size == MAX_OCTAL_SIZE
+    assert_fail("b256 neg sz", block_err(ustar_b256("bad.bin", 124, 12, -5), std_opts), .BadNumber { at: 0, field: .Size })
+    assert_fail("b256 neg uid", block_err(ustar_b256("bad.bin", 108, 8, -5), std_opts), .BadNumber { at: 0, field: .Uid })
+    let bad_mk = ustar_block(Header.file("bad.bin", 0), '0', 0)
+    bad_mk[124] = 129
+    seal(mut bad_mk)
+    assert_fail("b256 marker", block_err(bad_mk, std_opts), .BadNumber { at: 0, field: .Size })
+    let wide = ustar_b256("wide.bin", 124, 12, 5_000)
+    wide[125] = 1
+    seal(mut wide)
+    assert_fail("b256 pos ov", block_err(wide, std_opts), .NumberOverflow { at: 0, field: .Size })
+    let wide_neg = ustar_b256("wide.bin", 136, 12, -1_234)
+    wide_neg[138] = 0
+    seal(mut wide_neg)
+    assert_fail("b256 neg ov", block_err(wide_neg, std_opts), .NumberOverflow { at: 0, field: .Mtime })
+    assert_fail("pax size ov", pax_body_error(.Entry, pax_rec("size", "99999999999999999999"), std_opts), .NumberOverflow { at: 0, field: .Size })
+    let smuggled = ustar_block(Header.file("smuggle.bin", 0), '0', 0)
+    smuggled[124] = 0
+    text_into(125, 11, "00000001000", mut smuggled)
+    seal(mut smuggled)
+    assert_fail("octal nul", block_err(smuggled, std_opts), .BadNumber { at: 0, field: .Size })
+    let all_nul = ustar_block(Header.file("empty.bin", 0), '0', 0)
+    for i in 124..136 { all_nul[i] = 0u8 }
+    seal(mut all_nul)
+    assert block_hdr(all_nul, std_opts)?.size == 0
+    for (name, flag) in UNSUPPORTED_FLAGS { assert_fail("flag ${name}", block_err(ustar_block(Header.file(name, 0), flag, 0), std_opts), .UnsupportedType { at: 0, flag }) }
+    let long_u = "${std.text.repeat("u", 30)}日本"
+    let long_g = "${std.text.repeat("g", 31)}é!"
+    let own_arch = one_entry(Header { path: "utf8-owner.txt", uname: long_u.clone(), gname: long_g.clone() }, b"", std_opts)?
+    let raw = own_arch.view_of()
+    let u_end = 1_289u64
+    while u_end < 1_321 && raw[u_end] != 0 { u_end += 1 }
+    let g_end = 1_321u64
+    while g_end < 1_353 && raw[g_end] != 0u8 { g_end += 1 }
+    assert std.text.from_utf8_slice(raw[1_289..u_end])?.len() == 30
+    assert std.text.from_utf8_slice(raw[1_321..g_end])?.len() == 31
+    let rt = first_entry(raw, std_opts)?
+    assert rt.uname == long_u
+    assert rt.gname == long_g
+    let inv = ustar_block(Header.file("x", 0), '0', 0)
+    inv[0] = 0xe6
+    inv[1] = 0x97
+    inv[2] = 0
+    inv[265] = 0xc3
+    inv[266] = 0
+    inv[297] = 0xe6
+    inv[298] = 0
+    seal(mut inv)
+    let sup = pax_entry(.Entry, pax_pairs([("path", "clean.txt"), ("uname", "alice"), ("gname", "staff")]), inv)
+    let sh = first_entry(sup.view_of(), std_opts)?
+    assert sh.path == "clean.txt"
+    assert sh.uname == "alice"
+    assert sh.gname == "staff"
+    assert_fail("bad utf8", block_err(inv, std_opts), .PaxMalformed(0))
+
+    // Trailing NUL/space is accepted in octal; trailing non-delimiter fails BadNumber.
+    assert parse_octal_u64(['0', '0', '1', '2', '3', 0u8], 0, .Mode)? == 83
+    assert parse_octal_u64(['0', '0', '1', '2', '3', ' '], 0, .Mode)? == 83
+    assert (try parse_octal_u64(['0', '0', '1', '2', '3', 0u8, 'x'], 0, .Mode)) is .Err(.BadNumber { .. })
+
+    // 12-byte base-256 rejects a non-pad byte at the last extra prefix index raw[3].
+    let p_over: [u8; 12] = [0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try parse_base256_u64(p_over, 0, .Size)) is .Err(.NumberOverflow { .. })
+
+    // 2-byte, 8-byte (payload=7), and 9-byte (payload=8) negative base-256 decode and encode width.
+    let neg2: [u8; 2] = [0xFF, 0xFE]
+    assert parse_base256_i64(neg2, 0, .Mtime)? == -2
+    let neg8: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]
+    assert parse_base256_i64(neg8, 0, .Mtime)? == -2
+    let neg9: [u8; 9] = [0xFF, 0x80, 0, 0, 0, 0, 0, 0, 0]
+    assert parse_base256_i64(neg9, 0, .Mtime)? == std.i64.MIN
+    let enc8: [u8; 8] = [0; 8]
+    let min56: i64 = -0x0080_0000_0000_0000
+    put_base256_i64(mut enc8, 0, 8, min56)
+    assert enc8[1] == 0x80
+    assert parse_base256_i64(enc8, 0, .Mtime)? == min56
+}
+
+test "checksums accept unsigned and positive signed and refuse negative CJK or bit flips" {
+    let std_opts = Options.standard()
+    let no_signed = Options { allow_signed_checksum: false }
+    assert block_hdr(ustar_block(Header { path: "check.txt", uname: "user", gname: "group" }, '0', 0), std_opts)?.path == "check.txt"
+    let signed = ustar_block(Header { path: "ünïcode.txt", uname: "usér" }, '0', 0)
+    seal_with(mut signed, .Signed)
+    assert block_hdr(signed, std_opts)?.path == "ünïcode.txt"
+    assert_fail("signed off", block_err(signed, no_signed), .Checksum(0))
+    let flipped = ustar_block(Header.file("flip.txt", 0), '0', 0)
+    flipped[0] = 'F'
+    assert_fail("flipped", block_err(flipped, std_opts), .Checksum(0))
+    let cjk = "${std.text.repeat("日", 21)}a"
+    let neg = ustar_block(Header.file(cjk, 0), '0', 0)
+    seal_with(mut neg, .Signed)
+    assert cjk.len() == 64
+    assert_fail("cjk std", block_err(neg, std_opts), .Checksum(0))
+    assert_fail("cjk off", block_err(neg, no_signed), .Checksum(0))
+}
+
+// Framing, compaction, writer state, raw classification, offset bounds and paths
+priv fn assert_cap_boundary(label: str, fmt: Format, opts: Options, name: str, cap: u64, blocks: u64) needs { std.r#test.Asserts } fails { Error } {
+    let out: Vec<u8> = []
+    let w = Writer.for_format(fmt, opts)
+    assert_fail("${label} max", begin_err(mut w, Header.file(name, std.u64.MAX), mut out), .TooLarge { at: 0, what: .Entry, len: std.u64.MAX, cap })
+    assert_fail("${label} +1", begin_err(mut w, Header.file(name, cap + 1), mut out), .TooLarge { at: 0, what: .Entry, len: cap + 1, cap })
+    assert out.len() == 0
+    assert w.bytes_written() == 0
+    w.begin_entry(Header.file(name, cap), mut out)?
+    assert out.len() == blocks * BLOCK_SIZE
+    assert w.bytes_written() == blocks * BLOCK_SIZE
+    let got = first_entry_bounded(out.view_of(), opts)?
+    assert got.path == name
+    assert got.size == cap
+}
+
+test "reader handles chunk splits, truncation, end markers, trailing data and concatenation" {
+    let std_opts = Options.standard()
+    let long = "${std.text.repeat("c", 300)}.txt"
+    let out = write_archive(std_opts, [EntrySpec.dir("dir"), EntrySpec.file("dir/a.txt", "aaaaa"), EntrySpec.file(long, "longish"), EntrySpec.file("dir/日本語.txt", "utf"), EntrySpec.sym("dir/link", "a.txt")])?
+    let want = read_all(out.view_of(), 512)?
+    assert want.len() == 5
+    for size in CHUNK_SIZES { assert_read_entries(out.view_of(), size, std_opts, want.view_of())? }
+    let whole = one_entry(Header.file("t.txt", 4), b"data", std_opts)?
+    assert_fail("trunc hdr", read_error(whole.view_of()[0..200], std_opts), .Truncated(0))
+    assert_fail("trunc payload", cut_err("cut.bin", '0', 1_000, 512, std_opts), .Truncated(1_024))
+    assert_fail("trunc pad", cut_err("pad.bin", '0', 500, 500, std_opts), .Truncated(1_012))
+    assert_fail("trunc pax", cut_err("PaxHeaders.0/entry", 'x', 100, 20, std_opts), .Truncated(532))
+    let blk = ustar_block(Header.file("ok.txt", 0), '0', 0)
+    let one_z = with_tail(blk, 512, 0)
+    let part_z = with_tail(one_z.view_of(), 100, 0)
+    let junk_z = with_tail(one_z.view_of(), 17, 88)
+    let four_z = with_tail(blk, 2_048, 0)
+    assert_fail("no zeros", read_error(blk, std_opts), .Truncated(512))
+    assert_fail("one zero", read_error(one_z.view_of(), std_opts), .Truncated(1_024))
+    assert_fail("one zero part", read_error(part_z.view_of(), std_opts), .Truncated(1_024))
+    assert_fail("one zero junk", read_error(junk_z.view_of(), std_opts), .WrongState(1_024))
+    assert read_all(four_z.view_of(), 512)?.len() == 1
+    let garb = Archive.new()
+    garb.push_raw(one_z.view_of())
+    garb.push_raw(blk)
+    assert_fail("one zero blk", read_error(garb.view(), std_opts), .WrongState(1_024))
+    let smug = Archive.new()
+    smug.push_raw(blk)
+    smug.push_end()
+    smug.push_raw(blk)
+    let r1 = Reader.new()
+    r1.push(smug.view())
+    assert r1.next()? is .Entry(_)
+    assert r1.next()? is .EntryEnd
+    assert_fail("smuggled", next_err(mut r1), .WrongState(1_536))
+    let tail64 = with_tail(blk, 1_088, 0)
+    let r2 = Reader.new()
+    r2.push(tail64.view_of())
+    assert r2.next()? is .Entry(_)
+    assert r2.next()? is .EntryEnd
+    assert r2.next()? is .NeedMore
+    r2.finish()
+    assert r2.next()? is .End
+    r2.expect_end()?
+    assert r2.offset() == tail64.len()
+    let a = write_archive(std_opts, [EntrySpec.file("a.txt", "aaa"), EntrySpec.dir("d")])?
+    let b = one_entry(Header.file("b.txt", 3), b"bbb", std_opts)?
+    assert a.len() % 512 == 0
+    assert b.len() % 512 == 0
+    let both = Archive.new()
+    both.push_raw(a.view_of())
+    both.push_raw(b.view_of())
+    let (e512, err512) = read_after_end(both.view(), 512)
+    let (e1, err1) = read_after_end(both.view(), 1)
+    assert e512 == 2
+    assert e1 == 2
+    assert_fail("concat 512", err512, .WrongState(a.len()))
+    assert_fail("concat 1", err1, .WrongState(a.len()))
+    let rc = Reader.new()
+    rc.push(a.view_of())
+    loop { match rc.next()? { .Entry(_) | .Data { .. } | .EntryEnd => (), .End => break, .NeedMore => fail Error.Truncated(rc.offset()) } }
+    rc.push(b.view_of())
+    assert_fail("concat end", end_err(mut rc), .WrongState(a.len()))
+    let base = one_entry(Header.file("x.txt", 1), b"x", std_opts)?
+    let j17 = with_tail(base.view_of(), 17, 65)
+    let z17 = with_tail(base.view_of(), 17, 0)
+    let z5k = with_tail(base.view_of(), 5_120, 0)
+    assert_fail("junk 17", read_error(j17.view_of(), std_opts), .WrongState(base.len()))
+    assert_read_entries(z17.view_of(), 7, std_opts, [Got.file("x.txt", b"x")])?
+    assert read_all(z5k.view_of(), 511)?.len() == 1
+}
+
+test "reader amortizes compaction and compacts eagerly during buffer fills" {
+    let archive: Vec<u8> = []
+    let w = Writer.new()
+    let body = Vec.filled<u8>(64, 0)
+    for i in 0..64u64 {
+        body[0] = (i & 255).to_u8()
+        body[63] = ((i * 7 + 3) & 255).to_u8()
+        w.write_entry(Header.file("f_${i}.bin", 64), body.view_of(), mut archive)?
+    }
+    w.finish(mut archive)?
+    let raw = archive.view_of()
+    let r = Reader.new()
+    let fed = 24_576u64
+    r.push(raw[0..fed])
+    let got_entries = 0u64
+    let got_bytes = 0u64
+    let saw_deferred = false
+    let saw_nonempty = false
+    let cur_len = 0u64
+    let last_byte = 0u8
+    loop {
+        match r.next()? {
+            .Entry(_) => {
+                got_entries += 1
+                cur_len = 0
+            },
+            .Data { at, len } => {
+                let sl = r.buffer()[at..at + len]
+                if len > 0 {
+                    if cur_len == 0 { assert sl[0] == ((got_entries - 1) & 255).to_u8() }
+                    last_byte = sl[len - 1]
+                }
+                cur_len += len
+                got_bytes += len
+                if fed < raw.len() {
+                    let take = std.num.min(raw.len() - fed, 313)
+                    let before = r.buffer().len()
+                    let unread = before - r.pos
+                    let off = r.offset()
+                    r.push(raw[fed..fed + take])
+                    fed += take
+                    assert r.offset() == off
+                    assert r.buffer().len() - r.pos == unread + take
+                    if r.pos > 0 { saw_deferred = true }
+                    if r.buffer().len() < before + take && unread > 0 { saw_nonempty = true }
+                }
+            },
+            .EntryEnd => {
+                assert cur_len == 64
+                assert last_byte == (((got_entries - 1) * 7 + 3) & 255).to_u8()
+            },
+            .NeedMore => {
+                if fed < raw.len() {
+                    let take = std.num.min(raw.len() - fed, 313)
+                    r.push(raw[fed..fed + take])
+                    fed += take
+                } else {
+                    r.finish()
+                }
+            },
+            .End => break,
+        }
+    }
+    assert saw_deferred
+    assert saw_nonempty
+    assert got_entries == 64
+    assert got_bytes == 4_096
+    assert r.offset() == raw.len()
+    r.push(b"")
+    assert r.buffer().len() == 0
+    let short_r = Reader.new()
+    short_r.push(ustar_block(Header.file("one.txt", 0), '0', 0))
+    assert short_r.next()? is .Entry(_)
+    assert short_r.next()? is .EntryEnd
+    assert short_r.buffer().len() == BLOCK_SIZE
+    short_r.push(b"")
+    assert short_r.buffer().len() == 0
+    let zeros = Vec.filled<u8>(1_024, 0)
+    let rf = Reader.new()
+    let n1 = rf.fill({ (mut buf: std.bytes.Bytes) -> u64 =>
+        buf.push_bytes(zeros.view_of()[0..768])
+        768u64
+    })
+    assert n1 == 768
+    assert rf.next()? is .NeedMore
+    assert rf.offset() == 512
+    let saw_len = 0u64
+    let n2 = rf.fill({ (mut buf: std.bytes.Bytes) -> u64 =>
+        saw_len = buf.len()
+        let room = 768 - buf.len()
+        let take = std.num.min(room, 256)
+        buf.push_bytes(zeros.view_of()[768..768 + take])
+        take
+    })
+    assert saw_len == 256
+    assert n2 == 256
+    assert rf.next()? is .End
+}
+
+test "writer enforces state transitions, validates metadata, rejects interior NULs and honors raw caps" {
+    let out: Vec<u8> = []
+    let w = Writer.new()
+    w.begin_entry(Header.file("a.txt", 4), mut out)?
+    assert out.len() == 512
+    assert (try w.write_data(b"toolong", mut out)) is .Err(.EntryOverrun { declared: 4, written: 7 })
+    assert out.len() == 512
+    assert_fail("double begin", begin_err(mut w, Header.file("b.txt", 1), mut out), .WrongState(512))
+    w.write_data(b"abcd", mut out)?
+    w.end_entry(mut out)?
+    assert out.len() == 1_024
+    assert (try w.write_data(b"x", mut out)) is .Err(.WrongState(1_024))
+    let so: Vec<u8> = []
+    let sw = Writer.new()
+    sw.begin_entry(Header.file("c.txt", 4), mut so)?
+    sw.write_data(b"ab", mut so)?
+    assert (try sw.end_entry(mut so)) is .Err(.EntryUnderrun { declared: 4, written: 2 })
+    so.clear()
+    let fw = Writer.new()
+    fw.begin_entry(Header.file("d.txt", 4), mut so)?
+    fw.write_data(b"ab", mut so)?
+    assert (try fw.finish(mut so)) is .Err(.EntryUnderrun { declared: 4, written: 2 })
+    let io: Vec<u8> = []
+    let iw = Writer.new()
+    assert (try iw.write_data(b"x", mut io)) is .Err(.WrongState(0))
+    assert_fail("sized dir", begin_err(mut iw, Header { path: "d", kind: .Directory, size: 10 }, mut io), .UnsupportedType { at: 0, flag: '5' })
+    assert_fail("sized sym", begin_err(mut iw, Header { path: "l", kind: .Symlink, link: "t", size: 3 }, mut io), .UnsupportedType { at: 0, flag: '2' })
+    assert_fail("sized hard", begin_err(mut iw, Header { path: "h", kind: .Hardlink, link: "t", size: 3 }, mut io), .UnsupportedType { at: 0, flag: '1' })
+    assert_fail("bad path", begin_err(mut iw, Header.file("../escape.txt", 0), mut io), .PathRejected { at: 0, fault: .ParentEscape })
+    assert_fail("bad link", begin_err(mut iw, Header.symlink("ok", "/abs"), mut io), .LinkRejected { at: 0, fault: .Absolute })
+    assert_fail("nul uname", write_err(mut iw, Header { path: "a.txt", uname: "al\0ice" }, b"", mut io), .PaxMalformed(0))
+    assert_fail("huge gname", write_err(mut iw, Header { path: "a.txt", gname: std.text.repeat("g", 5_000) }, b"", mut io), .TooLarge { at: 0, what: .Pax, len: 5_000, cap: 4_096 })
+    assert_fail("nonlink nul", write_err(mut iw, Header { path: "a.txt", link: "x\0y" }, b"", mut io), .PaxMalformed(0))
+    let wg = Writer.with_globals(Globals { uname: .Some("root\0") }, Options.standard())
+    assert_fail("global nul", write_err(mut wg, Header.file("a.txt", 0), b"", mut io), .PaxMalformed(0))
+    let wp = Writer.with_options(Options { max_pax_bytes: 32 })
+    assert write_err(mut wp, Header.file(std.text.repeat("x", 120), 0), b"", mut io) is .Some(.TooLarge { at: 0, what: .Pax, .. })
+    let wr = Writer.with_options(Options.raw())
+    assert_fail("raw path", write_err(mut wr, Header.file(std.text.repeat("p", 4_100), 0), b"", mut io), .TooLarge { at: 0, what: .Path, len: 4_100, cap: 4_096 })
+    assert_fail("raw link", write_err(mut wr, Header.symlink("l", std.text.repeat("t", 4_100)), b"", mut io), .TooLarge { at: 0, what: .Link, len: 4_100, cap: 4_096 })
+    assert_fail("raw nul p", write_err(mut wr, Header.file("x\0y", 0), b"", mut io), .PaxMalformed(0))
+    assert_fail("raw nul l", write_err(mut wr, Header { path: "l", link: "x\0y" }, b"", mut io), .PaxMalformed(0))
+    assert io.len() == 0
+    let gw = Writer.with_globals(Globals { path: .Some("") }, Options.standard())
+    gw.write_entry(Header.file("a.txt", 0), b"", mut io)?
+    gw.finish(mut io)?
+    assert_read_entries(io.view_of(), 512, Options.standard(), [Got.file("a.txt", b"")])?
+    let p_opts = Options { max_pax_bytes: 8, ..Options.extract() }
+    let we = Writer.with_options(p_opts)
+    let eo: Vec<u8> = []
+    assert begin_err_bounded(mut we, Header { path: "a", mtime_nsec: 12 }, mut eo) is .Some(.TooLarge { what: .Pax, .. })
+    assert eo.len() == 0
+    we.write_entry(Header.file("a", 3), b"one", mut eo)?
+    we.finish(mut eo)?
+    assert read_all_with(eo.view_of(), 7, p_opts)?.len() == 1
+}
+
+priv fn assert_raw_slash_err(mut w: Writer, mut out: Vec<u8>, path: str, at: u64) needs { std.r#test.Asserts } {
+    assert_fail("raw ${path} 0", begin_err(mut w, Header.file(path, 0), mut out), .UnsupportedType { at, flag: '0' })
+    assert_fail("raw ${path} 1", begin_err(mut w, Header.file(path, 1), mut out), .UnsupportedType { at, flag: '0' })
+}
+
+test "reader classifies raw trailing separators, directory fast paths and v7 root spellings" {
+    let std_opts = Options.standard()
+    let raw = Options.raw()
+    let v7 = ustar_block(Header.dir("./"), 0, 0)
+    for i in 257..265 { v7[i] = 0u8 }
+    seal(mut v7)
+    let v7_a = single_block_archive(v7)
+    assert read_all(v7_a.view_of(), 512)?.len() == 0
+    assert_fail("v7 off", read_error(v7_a.view_of(), Options { allow_v7: false }), .BadMagic(0))
+    assert_fail("areg root", block_err(ustar_block(Header.file("./", 0), 0, 0), std_opts), .PathRejected { at: 0, fault: .Root })
+    assert_fail("bs root", block_err(ustar_block(Header.file(".\\/", 0), '0', 0), Options { allow_backslash: true }), .PathRejected { at: 0, fault: .Root })
+    let long_name = "${std.text.repeat("a", 100)}/"
+    let out: Vec<u8> = []
+    let w = Writer.with_options(raw)
+    for p in ["a/", "a/./", "café/", long_name] { assert_raw_slash_err(mut w, mut out, p, 0) }
+    assert_fail("raw pax 0", begin_err(mut w, Header { path: "a/", mtime_nsec: 1 }, mut out), .UnsupportedType { at: 0, flag: '0' })
+    assert_fail("raw pax 1", begin_err(mut w, Header { path: "a/", size: 1, mtime_nsec: 1 }, mut out), .UnsupportedType { at: 0, flag: '0' })
+    assert_fail("raw we 0", write_err(mut w, Header.file("a/", 0), b"", mut out), .UnsupportedType { at: 0, flag: '0' })
+    assert_fail("raw we 1", write_err(mut w, Header.file("a/", 1), b"x", mut out), .UnsupportedType { at: 0, flag: '0' })
+    assert out.len() == 0
+    assert w.bytes_written() == 0
+    w.write_entry(Header.file("ok", 1), b"z", mut out)?
+    assert_raw_slash_err(mut w, mut out, "b/", 1_024)
+    assert_fail("raw pax b/", begin_err(mut w, Header { path: "b/", size: 1, mtime_nsec: 1 }, mut out), .UnsupportedType { at: 1_024, flag: '0' })
+    assert out.len() == 1_024
+    assert w.bytes_written() == 1_024
+    w.finish(mut out)?
+    assert_read_entries(out.view_of(), 512, raw, [Got.file("ok", b"z")])?
+    let go: Vec<u8> = []
+    let gw = Writer.with_globals(Globals { uid: .Some(7) }, raw)
+    assert_raw_slash_err(mut gw, mut go, "a/", 0)
+    assert go.len() == 0
+    assert gw.bytes_written() == 0
+    gw.write_entry(Header { path: "ok", size: 1, uid: 7 }, b"z", mut go)?
+    gw.finish(mut go)?
+    let gh = first_entry(go.view_of(), raw)?
+    assert go[156] == 'g'
+    assert gh.path == "ok"
+    assert gh.uid == 7
+    for fmt in [Format.Ustar, .Gnu] {
+        let fo: Vec<u8> = []
+        let fw = Writer.for_format(fmt, raw)
+        assert_raw_slash_err(mut fw, mut fo, "a/", 0)
+        assert fo.len() == 0
+        assert fw.bytes_written() == 0
+    }
+    let bs_ok = one_entry(Header.file("a\\", 1), b"x", raw)?
+    assert_read_entries(bs_ok.view_of(), 512, raw, [Got.file("a\\", b"x")])?
+    let raw_bs = Options { allow_backslash: true, ..raw }
+    assert_fail("raw bs r", read_error(bs_ok.view_of(), raw_bs), .UnsupportedType { at: 0, flag: '0' })
+    let bo: Vec<u8> = []
+    let bw = Writer.with_options(raw_bs)
+    assert_raw_slash_err(mut bw, mut bo, "a\\", 0)
+    assert_fail("raw bs utf8", begin_err(mut bw, Header.file("café\\", 1), mut bo), .UnsupportedType { at: 0, flag: '0' })
+    assert bo.len() == 0
+    assert_one_got(Header.file("./", 1), b"r", raw, "./", .Regular, b"r")?
+    assert_one_got(Header { path: "./", mtime_nsec: 1 }, b"", raw, "./", .Regular, b"")?
+    assert_one_got(Header.file("a/", 1), b"s", std_opts, "a", .Regular, b"s")?
+    let p0 = single_block_archive(ustar_block(Header.file("a/", 0), '0', 0))
+    assert_read_entries(p0.view_of(), 512, raw, [Got.dir("a/")])?
+    let p1 = Archive.new()
+    p1.push_ustar(Header.file("a/", 1), '0', 1)
+    p1.push_payload(b"x")
+    p1.push_end()
+    assert_fail("raw p1", read_error(p1.view(), raw), .UnsupportedType { at: 0, flag: '0' })
+    let x0 = pax_entry(.Entry, pax_rec("path", "a/"), ustar_block(Header.file("a", 0), '0', 0))
+    assert_read_entries(x0.view_of(), 512, raw, [Got.dir("a/")])?
+    let x1 = Archive.new()
+    x1.push_pax(.Entry, pax_rec("path", "a/"))
+    x1.push_ustar(Header.file("a", 1), '0', 1)
+    x1.push_payload(b"x")
+    x1.push_end()
+    assert_fail("raw x1", read_error(x1.view(), raw), .UnsupportedType { at: 1_024, flag: '0' })
+    let dir_a = one_entry(Header.dir("Src/Foo"), b"", std_opts)?
+    assert read_error(dir_a.view_of(), Options { max_path_bytes: 7 }) is .Some(.PathRejected { fault: .TooLong, .. })
+    assert first_entry(dir_a.view_of(), Options { max_path_bytes: 8, fold_ascii_case: true })?.path == "Src/Foo"
+    for fmt in [Format.Pax, .Ustar, .Gnu] {
+        let wf = Writer.for_format(fmt, std_opts)
+        let ws = Writer.for_format(fmt, std_opts)
+        let of: Vec<u8> = []
+        let os: Vec<u8> = []
+        wf.begin_entry(Header.dir("pkg/sub/dir_a"), mut of)?
+        begin_entry_slow(mut ws, Header.dir("pkg/sub/dir_a"), mut os)?
+        assert of.len() == 512
+        assert std.bytes.eq(of.view_of(), os.view_of())
+    }
+    let n99 = std.text.repeat("a", 99)
+    assert_fail("dir 99", write_seq_err(Options { max_path_bytes: 99 }, [EntrySpec.dir(n99)]), .TooLarge { at: 0, what: .Path, len: 100, cap: 99 })
+    let o100 = begin_bytes(.Pax, Options { max_path_bytes: 100 }, Header.dir(n99))?
+    assert o100.len() == 512
+    assert o100[99] == '/'
+    assert o100[156] == '5'
+    assert write_seq_err(Options.extract(), [EntrySpec.dir("Pkg/Dir"), EntrySpec.dir("pkg/dir")]) is .Some(.PathRejected { fault: .Duplicate, .. })
+}
+
+test "offset bounds and max_entry_bytes prevent wrapping before writing or reserving" {
+    let opts = Options { max_entry_bytes: std.u64.MAX, ..Options.extract() }
+    let gnu_cap = std.u64.MAX - 4 * BLOCK_SIZE
+    let second_cap = std.u64.MAX - 5 * BLOCK_SIZE
+    let pax_cap = std.u64.MAX - 6 * BLOCK_SIZE
+    let global_cap = std.u64.MAX - 8 * BLOCK_SIZE
+    let exhausted = std.u64.MAX - 3 * BLOCK_SIZE + 1
+    let near_end = std.u64.MAX - 2 * BLOCK_SIZE + 1
+    let trailer_end = std.u64.MAX - BLOCK_SIZE + 1
+    let last_empty = std.u64.MAX - 4 * BLOCK_SIZE + 1
+    let last_ok = std.u64.MAX - 5 * BLOCK_SIZE + 1
+    assert_cap_boundary("gnu", .Gnu, opts, "same", gnu_cap, 1)?
+    assert_cap_boundary("gnu long", .Gnu, opts, std.text.repeat("a", 101), pax_cap, 3)?
+    assert_cap_boundary("pax", .Pax, opts, "same", pax_cap, 3)?
+    let gso: Vec<u8> = []
+    let gsw = Writer.for_format(.Gnu, opts)
+    assert_fail("gnu slow", begin_err(mut gsw, Header.file("./same", gnu_cap + 1), mut gso), .TooLarge { at: 0, what: .Entry, len: gnu_cap + 1, cap: gnu_cap })
+    assert gso.len() == 0
+    assert gsw.bytes_written() == 0
+    gsw.begin_entry(Header.file("same", gnu_cap), mut gso)?
+    assert gso.len() == BLOCK_SIZE
+    assert gsw.bytes_written() == BLOCK_SIZE
+    let gno: Vec<u8> = []
+    let gnw = Writer.for_format(.Gnu, opts)
+    gnw.write_entry(Header.file("lead", 0), b"", mut gno)?
+    assert gno.len() == BLOCK_SIZE
+    assert gnw.bytes_written() == BLOCK_SIZE
+    assert_fail("gnu 2nd", begin_err(mut gnw, Header.file("same", second_cap + 1), mut gno), .TooLarge { at: BLOCK_SIZE, what: .Entry, len: second_cap + 1, cap: second_cap })
+    assert gno.len() == BLOCK_SIZE
+    assert gnw.bytes_written() == BLOCK_SIZE
+    gnw.begin_entry(Header.file("same", second_cap), mut gno)?
+    assert gno.len() == 2 * BLOCK_SIZE
+    assert gnw.bytes_written() == 2 * BLOCK_SIZE
+    let pgo: Vec<u8> = []
+    let pgw = Writer.with_globals(Globals { size: .Some(global_cap) }, opts)
+    assert_fail("glob +1", begin_err(mut pgw, Header.file("same", global_cap + 1), mut pgo), .TooLarge { at: 0, what: .Entry, len: global_cap + 1, cap: global_cap })
+    assert pgo.len() == 0
+    assert pgw.bytes_written() == 0
+    pgw.begin_entry(Header.file("same", global_cap), mut pgo)?
+    assert pgo.len() == 5 * BLOCK_SIZE
+    assert pgw.bytes_written() == 5 * BLOCK_SIZE
+    assert pgo[156] == 'g'
+    assert pgo[1_024 + 156] == 'x'
+    assert pgo[2_048 + 156] == '0'
+    let glob_got = first_entry(pgo.view_of(), opts)?
+    assert glob_got.path == "same"
+    assert glob_got.size == global_cap
+    let pgo2: Vec<u8> = []
+    let pgw2 = Writer.with_globals(Globals { size: .Some(global_cap + 1) }, opts)
+    assert_fail("glob m+1", begin_err(mut pgw2, Header.file("same", global_cap + 1), mut pgo2), .TooLarge { at: 0, what: .Entry, len: global_cap + 1, cap: global_cap })
+    assert pgo2.len() == 0
+    assert pgw2.bytes_written() == 0
+    let g_over = hdr_bytes(Header.file("over", gnu_cap + 1), .Gnu)
+    assert_fail("r gnu +1", read_error(g_over.view_of(), opts), .TooLarge { at: 0, what: .Entry, len: gnu_cap + 1, cap: gnu_cap })
+    let p_over = Archive.new()
+    p_over.push_pax(.Entry, pax_rec("size", u64_decimal(pax_cap + 1)))
+    write_header_into(Header.file("over", 0), .Pax, '0', mut p_over.bytes)
+    assert_fail("r pax +1", read_error(p_over.view(), opts), .TooLarge { at: 1_024, what: .Entry, len: pax_cap + 1, cap: pax_cap })
+    let gd = u64_decimal(global_cap + 1)
+    let glob_over = Archive.new()
+    glob_over.push_pax(.Global, pax_rec("size", gd))
+    glob_over.push_pax(.Entry, pax_rec("size", gd))
+    write_header_into(Header.file("over", 0), .Pax, '0', mut glob_over.bytes)
+    assert_fail("r glob +1", read_error(glob_over.view(), opts), .TooLarge { at: 2_048, what: .Entry, len: global_cap + 1, cap: global_cap })
+    let max_gnu = begin_bytes(.Gnu, opts, Header.file("max", gnu_cap))?
+    let aligned_gnu = begin_bytes(.Gnu, opts, Header.file("aligned", last_ok))?
+    let empty_hdr = hdr_bytes(Header.file("empty", 0), .Ustar)
+    let pad1: [u8; 1] = [0; 1]
+    let pad_end: [u8; 1_025] = [0; 1_025]
+    let r_end = reader_at_offset(max_gnu.view_of(), "max", gnu_cap, pad_end, opts)?
+    r_end.expect_end()?
+    assert r_end.offset() == trailer_end
+    let r_over = reader_at_offset(max_gnu.view_of(), "max", gnu_cap, pad_end, opts)?
+    r_over.push([0u8; 512])
+    assert_fail("end over", end_err(mut r_over), .TooLarge { at: trailer_end, what: .Entry, len: BLOCK_SIZE, cap: 511 })
+    assert r_over.offset() == trailer_end
+    r_over.push(pad1)
+    assert r_over.offset() == trailer_end
+    assert_fail("end poison", end_err(mut r_over), .WrongState(trailer_end))
+    let r_fit = reader_at_offset(max_gnu.view_of(), "max", gnu_cap, pad_end, opts)?
+    r_fit.push([0u8; 511])
+    r_fit.expect_end()?
+    assert r_fit.offset() == std.u64.MAX
+    r_fit.push(pad1)
+    assert r_fit.offset() == std.u64.MAX
+    assert_fail("fit +1", end_err(mut r_fit), .TooLarge { at: std.u64.MAX, what: .Entry, len: 1, cap: 0 })
+    assert r_fit.offset() == std.u64.MAX
+    let r_emp = reader_at_offset(aligned_gnu.view_of(), "aligned", last_ok, [], opts)?
+    assert r_emp.offset() == last_empty
+    r_emp.push(empty_hdr.view_of())
+    match r_emp.next()? {
+        .Entry(header) => {
+            assert header.size == 0
+            assert header.path == "empty"
+        },
+        _ => std.r#test.fail_msg("expected empty tar entry header"),
+    }
+    assert r_emp.next()? is .EntryEnd
+    assert r_emp.offset() == exhausted
+    r_emp.push([0u8; 1_024])
+    r_emp.expect_end()?
+    assert r_emp.offset() == trailer_end
+    let r_eo = reader_at_offset(aligned_gnu.view_of(), "aligned", last_ok, [], opts)?
+    r_eo.push(empty_hdr.view_of())
+    assert r_eo.next()? is .Entry(_)
+    assert r_eo.next()? is .EntryEnd
+    let empty_hdr2 = hdr_bytes(Header.file("empty2", 0), .Ustar)
+    r_eo.push(empty_hdr2.view_of())
+    assert_fail("empty2", next_err(mut r_eo), .TooLarge { at: exhausted, what: .Entry, len: 0, cap: 0 })
+    let r_pl = reader_at_offset(max_gnu.view_of(), "max", gnu_cap, pad1, opts)?
+    assert r_pl.offset() == exhausted
+    r_pl.push(empty_hdr.view_of())
+    assert_fail("plain exh", next_err(mut r_pl), .TooLarge { at: exhausted, what: .Entry, len: 0, cap: 0 })
+    assert_fail("plain pois", next_err(mut r_pl), .WrongState(near_end))
+    let max_glob: Vec<u8> = []
+    let mgw2 = Writer.with_globals(Globals { uid: .Some(7) }, opts)
+    mgw2.begin_entry(Header { path: "max", size: global_cap, uid: 7 }, mut max_glob)?
+    assert max_glob.len() == 5 * BLOCK_SIZE
+    let r_sl = reader_at_offset(max_glob.view_of(), "max", global_cap, pad1, opts)?
+    assert r_sl.offset() == exhausted
+    r_sl.push(empty_hdr.view_of())
+    assert_fail("slow exh", next_err(mut r_sl), .TooLarge { at: exhausted, what: .Entry, len: 0, cap: 0 })
+    let uid_rec = pax_rec("uid", "1")
+    let ext_h = Archive.new()
+    ext_h.push_pax(.Entry, uid_rec)
+    let r_ext = reader_at_offset(max_gnu.view_of(), "max", gnu_cap, pad1, opts)?
+    r_ext.push(ext_h.view())
+    assert_fail("ext exh", next_err(mut r_ext), .TooLarge { at: exhausted, what: .Pax, len: uid_rec.len(), cap: 0 })
+    assert offset_bound_err(last_ok, BLOCK_SIZE, 511, std.u64.MAX) is .None
+    assert offset_bound_err(last_empty, BLOCK_SIZE, 0, std.u64.MAX) is .None
+    let ob_cases: [(u64, u64, u64, u64); 5] = [(last_ok, BLOCK_SIZE, 512, 511), (last_empty, BLOCK_SIZE, 1, 0), (exhausted, BLOCK_SIZE, 0, 0), (exhausted, 3 * BLOCK_SIZE, 0, 0), (std.u64.MAX, std.u64.MAX, 0, 0)]
+    for (at, hdr, sz, cap) in ob_cases { assert_fail("ob ${at}", offset_bound_err(at, hdr, sz, std.u64.MAX), .TooLarge { at, what: .Entry, len: sz, cap }) }
+    assert writer_bound_err(last_ok, Header.file("e", 511), .Gnu, 0, 0, opts) is .None
+    assert writer_bound_err(last_empty, Header.file("e", 0), .Gnu, 0, 0, opts) is .None
+    let wb_cases: [(u64, u64, Format, u64, u64); 7] = [
+        (last_empty, 1, .Gnu, 0, 0), (last_empty, 0, .Pax, 0, 29), (exhausted, 0, .Gnu, 0, 0),
+        (exhausted, 0, .Pax, 0, 29), (near_end, 0, .Ustar, 0, 0), (0, 0, .Pax, 0, std.u64.MAX),
+        (0, 0, .Pax, std.u64.MAX - 1_024, 2_048),
+    ]
+    for (at, sz, fmt, gl, ll) in wb_cases { assert_fail("wb ${at}", writer_bound_err(at, Header.file("e", sz), fmt, gl, ll, opts), .TooLarge { at, what: .Entry, len: sz, cap: 0 }) }
+    let tight = Options { max_entry_bytes: 10, ..Options.extract() }
+    let over = MAX_OCTAL_SIZE + 1
+    let to: Vec<u8> = []
+    let uw = Writer.for_format(.Ustar, tight)
+    for p in ["big", "./big", "../bad"] { assert_fail("tight ${p}", begin_err(mut uw, Header.file(p, over), mut to), .TooLarge { at: 0, what: .Entry, len: over, cap: 10 }) }
+    assert_fail("tight 11", begin_err(mut uw, Header { path: "big", size: 11, uname: std.text.repeat("u", 5_000), uid: MAX_OCTAL_UID + 1 }, mut to), .TooLarge { at: 0, what: .Entry, len: 11, cap: 10 })
+    assert to.len() == 0
+    assert uw.bytes_written() == 0
+    let tgw = Writer.for_format(.Gnu, tight)
+    assert_fail("tight gnu", begin_err(mut tgw, Header { path: "big", size: over, uname: std.text.repeat("u", 5_000) }, mut to), .TooLarge { at: 0, what: .Entry, len: over, cap: 10 })
+    assert to.len() == 0
+    assert tgw.bytes_written() == 0
+    let tpw = Writer.with_globals(Globals { uname: .Some(std.text.repeat("g", 5_000)) }, tight)
+    assert_fail("tight glob", begin_err(mut tpw, Header.file("big", over), mut to), .TooLarge { at: 0, what: .Entry, len: over, cap: 10 })
+    assert to.len() == 0
+    assert tpw.bytes_written() == 0
+}
+
+test "path normalization preserves lexical refusal order and validates link targets" {
+    let std_opts = Options.standard()
+    let raw = Options.raw()
+    for (name, fault) in PATH_FAULT_CASES { assert_path_fault(name, std_opts, fault) }
+    assert_path_fault("a/C:/nested", Options.extract(), .DrivePrefix)
+    assert_path_fault(std.text.repeat("w", 20), Options { max_path_bytes: 8 }, .TooLong)
+    for (name, want) in PATH_OK_CASES { assert_path_ok(name, std_opts, want) }
+    for (name, fault) in READER_PATH_FAULTS { assert_fail("r path ${name}", one_raw_err(Header.file(name, 0), std_opts)?, .PathRejected { at: 0, fault }) }
+    let slash_b = ustar_block(Header.file("axb", 0), '0', 0)
+    slash_b[1] = 92
+    seal(mut slash_b)
+    assert_fail("r bs", block_err(slash_b, std_opts), .PathRejected { at: 0, fault: .Backslash })
+    assert_fail("r long", one_raw_err(Header.file(std.text.repeat("w", 20), 0), Options { max_path_bytes: 8 })?, .PathRejected { at: 0, fault: .TooLong })
+    let skip_a = raw_archive([EntrySpec.dir("./"), EntrySpec.file("ok.txt", "ok")])?
+    assert_read_entries(skip_a.view_of(), 512, std_opts, [Got.file("ok.txt", b"ok")])?
+    assert_fail("keep root", one_raw_err(Header.dir("./"), Options { skip_root_entry: false })?, .PathRejected { at: 0, fault: .Root })
+    for (entry, target, kind, fault) in LINK_FAULT_CASES { assert_link_fault(entry, target, kind, std_opts, fault) }
+    for (entry, target, kind) in LINK_OK_CASES { assert_link_ok(entry, target, kind, std_opts) }
+    assert_link_fault("entry", std.text.repeat("w", 20), .Hardlink, Options { max_link_bytes: 8 }, .TooLong)
+    let narrow = Options { max_path_bytes: 4, max_link_bytes: 4 }
+    assert_path_fault("abcde", narrow, .TooLong)
+    assert_link_fault("a/link", "abcde", .Symlink, narrow, .TooLong)
+    assert_link_ok("a", "abcd", .Symlink, narrow)
+    for (entry, target, kind, fault) in READER_LINK_FAULTS {
+        let h = if kind is .Symlink { Header.symlink(entry, target) } else { Header.hardlink(entry, target) }
+        assert_fail("r link ${entry}", one_raw_err(h, std_opts)?, .LinkRejected { at: 0, fault })
+    }
+    let sym_ok = one_entry(Header.symlink("a/b/link", "../sibling.txt"), b"", std_opts)?
+    assert_read_entries(sym_ok.view_of(), 512, std_opts, [Got.symlink("a/b/link", "../sibling.txt")])?
+    let hl_ok = one_entry(Header.hardlink("a/b", "c/d"), b"", std_opts)?
+    assert_read_entries(hl_ok.view_of(), 512, std_opts, [Got.hardlink("a/b", "c/d")])?
+    let split_cap = Options { max_path_bytes: 8, max_link_bytes: 16 }
+    assert_path_ok("12345678", split_cap, "12345678")
+    assert_path_fault("123456789", split_cap, .TooLong)
+    assert_link_ok("a", "0123456789abcdef", .Hardlink, split_cap)
+    assert_link_fault("a", "0123456789abcdefg", .Hardlink, split_cap, .TooLong)
+    let hl17 = std.text.repeat("t", 17)
+    assert_fail("hl 17 r", one_raw_err(Header.hardlink("a", hl17), split_cap)?, .LinkRejected { at: 0, fault: .TooLong })
+    let hl_out: Vec<u8> = []
+    let hl_w = Writer.with_options(split_cap)
+    assert_fail("hl 17 w", write_err(mut hl_w, Header.hardlink("a", hl17), b"", mut hl_out), .LinkRejected { at: 0, fault: .TooLong })
+    assert hl_out.len() == 0
+    let fits16 = std.text.repeat("t", 16)
+    let f16_a = one_entry(Header.hardlink("a", fits16), b"", raw)?
+    assert_read_entries(f16_a.view_of(), 512, split_cap, [Got.hardlink("a", fits16)])?
+    assert_rw_err("hl off", [EntrySpec.file("lead.txt", ""), EntrySpec.hard("bad", "")], std_opts, .Some(.LinkRejected { at: 512, fault: .Empty }))?
+    let idx = path_index_new()
+    assert_fail("admit 4096", admit_err(mut idx, "entry", .Hardlink, "", std_opts, 4_096), .LinkRejected { at: 4_096, fault: .Empty })
+    assert_fail("admit 512", admit_err(mut idx, "entry", .Hardlink, "C:foo", std_opts, 512), .LinkRejected { at: 512, fault: .DrivePrefix })
+    assert_fail("admit 1024", admit_err(mut idx, "entry", .Hardlink, std.text.repeat("t", 65), Options { max_path_bytes: 4, max_link_bytes: 64 }, 1_024), .LinkRejected { at: 1_024, fault: .TooLong })
+    let bs_cfg = Options { allow_backslash: true }
+    assert_link_ok("a\\b\\link", "../../ok", .Symlink, bs_cfg)
+    assert_link_fault("a\\b\\link", "../../../outside", .Symlink, bs_cfg, .ParentEscape)
+    assert (try validate_link_target("a\\b\\link", "ok", .Symlink, std_opts)) is .Err(.PathRejected { at: 0, fault: .Backslash })
+    assert (try validate_link_target("a/../link", "ok", .Symlink, std_opts)) is .Err(.PathRejected { at: 0, fault: .ParentEscape })
+    let idx2 = path_index_new()
+    for bad in ADMIT_NONCANON { assert_fail("noncanon", admit_err(mut idx2, bad, .Regular, "", std_opts, 512), .PathRejected { at: 512, fault: .Conflict }) }
+    assert_fail("admit bs f", admit_err(mut idx2, "a\\b\\link", .Regular, "", bs_cfg, 1_024), .PathRejected { at: 1_024, fault: .Conflict })
+    assert_fail("admit bs r", admit_err(mut idx2, "a\\b\\link", .Regular, "", std_opts, 1_024), .PathRejected { at: 1_024, fault: .Backslash })
+    assert_fail("admit emp", admit_err(mut idx2, "", .Regular, "", std_opts, 0), .PathRejected { at: 0, fault: .Empty })
+    assert_fail("admit par", admit_err(mut idx2, "../x", .Regular, "", std_opts, 0), .PathRejected { at: 0, fault: .ParentEscape })
+    let _ = path_index_admit(mut idx2, "a/b", .Regular, "", std_opts, 0)?
+}
+
+test "extract checks reject symlink ladders, poisoning and unsafe forward link ordering" {
+    let std_opts = Options.standard()
+    assert_rw_err("ladder", [EntrySpec.sym("a/d", ".."), EntrySpec.sym("a/e", "d/../../evil")], std_opts, .Some(.LinkRejected { at: 512, fault: .ParentEscape }))?
+    assert_rw_err("through", [EntrySpec.sym("a/d", ".."), EntrySpec.file("a/d/pwned", "bad")], std_opts, .Some(.PathRejected { at: 512, fault: .ParentEscape }))?
+    assert_fail("chained", raw_read_err([EntrySpec.sym("a/d", ".."), EntrySpec.sym("a/e", "d"), EntrySpec.file("a/e/pwned", "bad")], std_opts)?, .PathRejected { at: 1_024, fault: .ParentEscape })
+    assert_rw_err("hl sym", [EntrySpec.sym("a/b/sym", "../.."), EntrySpec.hard("top", "a/b/sym"), EntrySpec.file("top/pwn", "bad")], std_opts, .Some(.LinkRejected { at: 512, fault: .ParentEscape }))?
+    assert_fail("sym ov", raw_read_err([EntrySpec.sym("a/b/sym", "../.."), EntrySpec.file("a/b/sym", "bad")], std_opts)?, .PathRejected { at: 512, fault: .ParentEscape })
+    assert_rw_err("sym dir", [EntrySpec.file("a/d/foo", "ok"), EntrySpec.sym("a/d", "..")], std_opts, .Some(.PathRejected { at: 1_024, fault: .ParentEscape }))?
+    assert_rw_err("fwd lad", [EntrySpec.sym("a/e", "d/../../evil"), EntrySpec.sym("a/d", "..")], std_opts, .Some(.LinkRejected { at: 0, fault: .ParentEscape }))?
+    assert_rw_err("fwd hl", [EntrySpec.hard("top", "a/b/sym"), EntrySpec.sym("a/b/sym", "../.."), EntrySpec.file("top/pwn", "bad")], std_opts, .Some(.PathRejected { at: 512, fault: .ParentEscape }))?
+    assert_rw_err("file sym", [EntrySpec.file("a/d", "ok"), EntrySpec.sym("a/d", "..")], std_opts, .Some(.PathRejected { at: 1_024, fault: .ParentEscape }))?
+    assert_rw_err("dual", [EntrySpec.file("a/d", "ok"), EntrySpec.sym("a/d", "/etc/passwd")], std_opts, .Some(.PathRejected { at: 1_024, fault: .ParentEscape }))?
+    let evil = one_entry(Header.file("../escape", 512), ustar_block(Header.file("smuggled.txt", 0), '0', 0), Options.raw())?
+    let r = Reader.new()
+    r.push(evil.view_of())
+    r.finish()
+    assert_fail("poison 1", next_err(mut r), .PathRejected { at: 0, fault: .ParentEscape })
+    assert_fail("poison 2", next_err(mut r), .WrongState(512))
+    assert_fail("poison end", end_err(mut r), .WrongState(512))
+}
+
+test "extract mode enforces target-dir upgrades, trailing slash or dot guards and hardlink rules" {
+    let std_opts = Options.standard()
+    let ext = Options.extract()
+    let valid = raw_archive([EntrySpec.file("sub/f", ""), EntrySpec.dir("sub"), EntrySpec.hard("alias", "./sub//f")])?
+    let got = read_all_with(valid.view_of(), 1, ext)?
+    assert got.len() == 3
+    assert got[2].link == "sub/f"
+    assert one_raw_err(Header.hardlink("a", "later"), ext)? is .Some(.LinkRejected { fault: .NotPriorFile, .. })
+    assert read_error(valid.view_of(), Options { max_tracked_paths: 1, ..ext }) is .Some(.TooLarge { what: .Keys, .. })
+    assert raw_read_err([EntrySpec.file("a", ""), EntrySpec.file("a/child", "")], ext)? is .Some(.PathRejected { fault: .Conflict, .. })
+    let blk = ustar_block(Header.file("a", 0), '0', 0)
+    let dup = Archive.new()
+    dup.push_raw(blk)
+    dup.push_meta("extended", 'x', pax_rec("path", "./a"))
+    dup.push_raw(blk)
+    dup.push_end()
+    assert read_error(dup.view(), ext) is .Some(.PathRejected { fault: .Duplicate, .. })
+    let cg = dual_entry(.Global, pax_rec("path", "../bad"), 'L', "safe", blk, .PaxFirst)
+    assert_fail("ext g L", read_error(cg.view_of(), ext), .PaxMalformed(2_048))
+    let ga = pax_entry(.Global, pax_rec("path", "../bad"), blk)
+    assert read_error(ga.view_of(), ext) is .Some(.PathRejected { fault: .ParentEscape, .. })
+    assert_fail("fwd td", raw_read_err([EntrySpec.sym("a/e", "d/x"), EntrySpec.sym("a/d", "..")], ext)?, .PathRejected { at: 512, fault: .ParentEscape })
+    let td_a = raw_archive([EntrySpec.sym("a/e", "d/x"), EntrySpec.dir("a/d"), EntrySpec.file("a/d/x", "z")])?
+    let td_ok = read_all_with(td_a.view_of(), 512, ext)?
+    assert td_ok.len() == 3
+    assert td_ok[0].kind is .Symlink
+    assert td_ok[1].path == "a/d"
+    assert td_ok[1].kind is .Directory
+    assert td_ok[2].path == "a/d/x"
+    assert td_ok[2].kind is .Regular
+    let dang = raw_archive([EntrySpec.sym("a/bar", "foo/baz"), EntrySpec.file("a/foo", "hi")])?
+    let d_ext = read_all_with(dang.view_of(), 512, ext)?
+    let d_idx = read_all_with(dang.view_of(), 512, Options { members: .DirectoryIndex })?
+    assert d_ext.len() == 2
+    assert d_ext[0].path == "a/bar"
+    assert d_ext[0].kind is .Symlink
+    assert d_ext[0].link == "foo/baz"
+    assert d_ext[1].path == "a/foo"
+    assert d_ext[1].kind is .Regular
+    assert d_idx.len() == 2
+    assert d_idx[1].path == "a/foo"
+    assert d_idx[1].kind is .Regular
+    let hl_seq = [EntrySpec.sym("a/bar", "foo/baz"), EntrySpec.hard("a/alias", "a/foo"), EntrySpec.file("a/foo", "hi")]
+    let hl_a = raw_archive(hl_seq)?
+    let hs = read_all_with(hl_a.view_of(), 512, std_opts)?
+    assert hs.len() == 3
+    assert hs[1].path == "a/alias"
+    assert hs[1].link == "a/foo"
+    assert hs[1].kind is .Hardlink
+    assert hs[2].path == "a/foo"
+    assert hs[2].kind is .Regular
+    let wout = write_archive(std_opts, hl_seq)?
+    let got_w = read_all(wout.view_of(), 512)?
+    assert got_w.len() == 3
+    assert got_w[2].path == "a/foo"
+    assert got_w[2].kind is .Regular
+    assert_fail("ext td hl", raw_read_err([EntrySpec.sym("a/bar", "foo/baz"), EntrySpec.hard("a/alias", "a/foo")], ext)?, .LinkRejected { at: 512, fault: .NotPriorFile })
+    assert_fail("bwd d/", raw_read_err([EntrySpec.sym("a/d", ".."), EntrySpec.sym("a/e", "d/")], std_opts)?, .LinkRejected { at: 512, fault: .ParentEscape })
+    assert_fail("bwd d/.", raw_read_err([EntrySpec.sym("a/d", ".."), EntrySpec.sym("a/e", "d/.")], std_opts)?, .LinkRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fwd d/", raw_read_err([EntrySpec.sym("a/e", "d/"), EntrySpec.sym("a/d", "..")], std_opts)?, .PathRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fwd d/.", raw_read_err([EntrySpec.sym("a/e", "d/."), EntrySpec.sym("a/d", "..")], std_opts)?, .PathRejected { at: 512, fault: .ParentEscape })
+    assert_rw_err("child res", [EntrySpec.hard("alias", "d"), EntrySpec.file("d/x", "")], std_opts, .Some(.PathRejected { at: 512, fault: .Conflict }))?
+    assert_rw_err("stream upd", [EntrySpec.file("d", "ok"), EntrySpec.file("d/x", "")], std_opts, .None)?
+    let no = write_archive(std_opts, [EntrySpec.file("notes/today", "hi"), EntrySpec.hard("alias", "./notes/today/")])?
+    let gn = read_all(no.view_of(), 512)?
+    assert gn.len() == 2
+    assert gn[1].path == "alias"
+    assert gn[1].link == "notes/today"
+    assert gn[1].kind is .Hardlink
+    assert_rw_err("dir hl", [EntrySpec.dir("d"), EntrySpec.hard("alias", "d")], std_opts, .Some(.LinkRejected { at: 512, fault: .NotPriorFile }))?
+    assert_rw_err("hl dir", [EntrySpec.hard("alias", "d"), EntrySpec.dir("d")], std_opts, .Some(.PathRejected { at: 512, fault: .Conflict }))?
+}
+
+// Case folding, rollback, directory index, fast paths, host tar and zstd
+priv fn check_rb(label: str, opts: Options, before: [Header], cases: [(Header, Error)], after: [Header]) -> (Writer, Vec<u8>) needs { std.r#test.Asserts } fails { Error } {
+    let w = Writer.with_options(opts)
+    let out: Vec<u8> = []
+    for e in before { w.write_entry(e, b"", mut out)? }
+    let base_len = BLOCK_SIZE * before.len()
+    assert out.len() == base_len
+    for (h, e) in cases { assert_fail("${label} bad ${h.path}", begin_err(mut w, h, mut out), e) }
+    assert out.len() == base_len
+    for e in after { w.write_entry(e, b"", mut out)? }
+    (w, out)
+}
+
+test "extract index folds ASCII case and rolls back tombstones and admissions on failure" {
+    let ext = Options.extract()
+    let unfolded = Options { fold_ascii_case: false, ..ext }
+    let ladder = [EntrySpec.sym("x/A", ".."), EntrySpec.sym("x/a/B", ".."), EntrySpec.file("x/a/b/evil", "bad")]
+    let ladder_a = raw_archive(ladder)?
+    assert_fail("fold ext", read_error(ladder_a.view_of(), ext), .PathRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fold std", read_error(ladder_a.view_of(), Options.standard()), .PathRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fold w", write_seq_err(ext, ladder), .PathRejected { at: 512, fault: .ParentEscape })
+    assert read_all_with(ladder_a.view_of(), 512, unfolded)?.len() == 3
+    assert_fail("fold par", raw_read_err([EntrySpec.sym("x/A", ".."), EntrySpec.file("x/a/file", "ok")], ext)?, .PathRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fold lo", raw_read_err([EntrySpec.sym("d/L", ".."), EntrySpec.sym("d/m", "l/x")], ext)?, .LinkRejected { at: 512, fault: .ParentEscape })
+    assert_fail("fold up", raw_read_err([EntrySpec.sym("d/l", ".."), EntrySpec.sym("d/m", "L/x")], ext)?, .LinkRejected { at: 512, fault: .ParentEscape })
+    let dup_a = raw_archive([EntrySpec.file("Foo", "1"), EntrySpec.file("foo", "2")])?
+    assert_fail("fold dup", read_error(dup_a.view_of(), ext), .PathRejected { at: 1_024, fault: .Duplicate })
+    assert_read_entries(dup_a.view_of(), 512, unfolded, [Got.file("Foo", b"1"), Got.file("foo", b"2")])?
+    assert_fail("hl c1", raw_read_err([EntrySpec.file("Dir/Src", "s"), EntrySpec.hard("dir/link", "DIR/src")], ext)?, .LinkRejected { at: 1_024, fault: .NotPriorFile })
+    assert_fail("hl c2", raw_read_err([EntrySpec.file("Dir/Src", "s"), EntrySpec.hard("dir/link", "dir/src")], ext)?, .LinkRejected { at: 1_024, fault: .NotPriorFile })
+    let hl_a = raw_archive([EntrySpec.file("Dir/Src", "s"), EntrySpec.hard("dir/link", "Dir/Src")])?
+    assert_read_entries(hl_a.view_of(), 512, ext, [Got.file("Dir/Src", b"s"), Got.hardlink("dir/link", "Dir/Src")])?
+    let w = Writer.with_options(ext)
+    let out: Vec<u8> = []
+    assert_fail("rb d/l", begin_err(mut w, Header.symlink("d/l", "/abs"), mut out), .LinkRejected { at: 0, fault: .Absolute })
+    assert out.len() == 0
+    w.write_entry(Header.file("d", 2), b"ok", mut out)?
+    assert_fail("rb e/sub", begin_err(mut w, Header.symlink("e/sub/l", "../../../escape"), mut out), .LinkRejected { at: 1_024, fault: .ParentEscape })
+    assert out.len() == 1_024
+    w.write_entry(Header.file("e", 1), b"x", mut out)?
+    assert_fail("rb F/L", begin_err(mut w, Header.symlink("F/L", "/abs"), mut out), .LinkRejected { at: 2_048, fault: .Absolute })
+    w.write_entry(Header.file("f", 0), b"", mut out)?
+    w.write_entry(Header.symlink("guard", "g"), b"", mut out)?
+    assert begin_err(mut w, Header.symlink("p/l", "../guard/x"), mut out) is .Some(.LinkRejected { fault: .ParentEscape, .. })
+    w.write_entry(Header.file("p", 0), b"", mut out)?
+    assert begin_err(mut w, Header.hardlink("a/b", "c/d"), mut out) is .Some(.LinkRejected { fault: .NotPriorFile, .. })
+    w.write_entry(Header.file("a", 0), b"", mut out)?
+    w.write_entry(Header.file("c", 0), b"", mut out)?
+    w.finish(mut out)?
+    let rg = read_all_with(out.view_of(), 512, ext)?
+    assert rg.len() == 7
+    assert rg[0].path == "d"
+    assert rg[1].path == "e"
+    assert rg[2].path == "f"
+    assert rg[4].path == "p"
+    assert rg[5].path == "a"
+    assert rg[6].path == "c"
+    for i in [0u64, 1, 2, 4, 5, 6] { assert rg[i].kind is .Regular }
+    let _ = check_rb("rb 1/1", Options { max_tracked_paths: 1, max_tracked_path_bytes: 1, ..ext }, [], [(Header.symlink("d/l", "/abs"), .LinkRejected { at: 0, fault: .Absolute })], [Header.file("d", 0)])?
+    let (wrk, ork) = check_rb("rb k", Options { max_tracked_paths: 1, ..ext }, [], [(Header.symlink("d/l", "/abs"), .LinkRejected { at: 0, fault: .Absolute }), (Header.file("q/a", 0), .TooLarge { at: 0, what: .Keys, len: 2, cap: 1 })], [Header.file("q", 0)])?
+    assert_fail("rb k tail", begin_err(mut wrk, Header.file("d", 0), mut ork), .TooLarge { at: 512, what: .Keys, len: 2, cap: 1 })
+    let (wrb, orb) = check_rb("rb b", Options { max_tracked_path_bytes: 1, ..ext }, [], [(Header.symlink("d/l", "/abs"), .LinkRejected { at: 0, fault: .Absolute }), (Header.file("q/a", 0), .TooLarge { at: 0, what: .Path, len: 4, cap: 1 })], [Header.file("q", 0)])?
+    assert_fail("rb b tail", begin_err(mut wrb, Header.file("d", 0), mut orb), .TooLarge { at: 512, what: .Path, len: 2, cap: 1 })
+    let (wtdk, otdk) = check_rb("rb td k", Options { max_tracked_paths: 2, ..ext }, [], [(Header.symlink("p/l", "../td/x"), .TooLarge { at: 0, what: .Keys, len: 3, cap: 2 })], [Header.symlink("td", "other"), Header.file("p", 0)])?
+    assert_fail("rb td k tail", begin_err(mut wtdk, Header.file("z", 0), mut otdk), .TooLarge { at: 1_024, what: .Keys, len: 3, cap: 2 })
+    let _ = check_rb("rb td mid", Options { max_tracked_paths: 2, ..ext }, [], [(Header.symlink("p/l", "../td/sub/x"), .TooLarge { at: 0, what: .Keys, len: 3, cap: 2 })], [Header.symlink("td", "other"), Header.file("p", 0)])?
+    let _ = check_rb("rb td b", Options { max_tracked_path_bytes: 5, ..ext }, [], [(Header.symlink("p/l", "../td/x"), .TooLarge { at: 0, what: .Path, len: 6, cap: 5 })], [Header.symlink("td", "other"), Header.file("p", 0)])?
+    assert_fail("rb td ok3", write_seq_err(Options { max_tracked_paths: 3, ..ext }, [EntrySpec.sym("p/l", "../td/x"), EntrySpec.file("z", "")]), .TooLarge { at: 512, what: .Keys, len: 4, cap: 3 })
+    assert_fail("rb td ok4", write_seq_err(Options { max_tracked_paths: 4, ..ext }, [EntrySpec.sym("p/l", "../td/x"), EntrySpec.sym("td", "other")]), .PathRejected { at: 512, fault: .ParentEscape })
+    let (wtd, otd) = check_rb("pre td", ext, [Header.symlink("ref", "t/x")], [(Header.symlink("t/l", "/abs"), .LinkRejected { at: 512, fault: .Absolute }), (Header.symlink("t", "ref"), .PathRejected { at: 512, fault: .ParentEscape })], [])?
+    wtd.write_entry(Header.file("t", 1), b"y", mut otd)?
+    let (wd, od) = check_rb("pre dir", ext, [Header.dir("d")], [(Header.symlink("d/new/l", "../../../escape"), .LinkRejected { at: 512, fault: .ParentEscape }), (Header.file("d", 0), .PathRejected { at: 512, fault: .Duplicate })], [])?
+    wd.write_entry(Header.file("d/new", 1), b"z", mut od)?
+    let _ = check_rb("pre imp", ext, [Header.file("m/keep", 0)], [(Header.symlink("m/l", "/abs"), .LinkRejected { at: 512, fault: .Absolute }), (Header.file("m", 0), .PathRejected { at: 512, fault: .Conflict })], [])?
+    let idx = path_index_new()
+    for i in 0..20u64 { let _ = path_index_admit(mut idx, "Dir_${i / 5}/File_${i}.txt", .Regular, "", ext, i * 512)? }
+    for i in 0..40u64 { assert admit_err(mut idx, "Bad_${i}/Sub/Link", .Symlink, "../../../../evil", ext, 0) is .Some(.LinkRejected { fault: .ParentEscape, .. }) }
+    let _ = path_index_admit(mut idx, "Bad_0", .Regular, "", ext, 0)?
+    assert admit_err(mut idx, "dir_0/file_0.txt", .Regular, "", ext, 0) is .Some(.PathRejected { fault: .Duplicate, .. })
+    let _ = path_index_admit(mut idx, "Dir_0/HL_ok", .Hardlink, "Dir_0/File_0.txt", ext, 0)?
+    assert admit_err(mut idx, "Dir_0/HL_bad", .Hardlink, "dir_0/file_0.txt", ext, 0) is .Some(.LinkRejected { fault: .NotPriorFile, .. })
+}
+
+test "directory index tracks counts, rejects self-ancestor hardlinks and enforces path budgets" {
+    let deep: str = "d0"
+    for i in 1..30 { deep.push("/d${i}") }
+    let tight = Options { max_tracked_path_bytes: 256 }
+    assert one_raw_err(Header.file(deep, 0), tight)? is .Some(.TooLarge { at: 0, what: .Path, .. })
+    let do0: Vec<u8> = []
+    let dw0 = Writer.with_options(tight)
+    assert write_err(mut dw0, Header.file(deep, 0), b"", mut do0) is .Some(.TooLarge { at: 0, what: .Path, .. })
+    assert do0.len() == 0
+    let o3: Vec<u8> = []
+    let w3 = Writer.with_options(Options { members: .DirectoryIndex, max_tracked_paths: 3 })
+    w3.write_entry(Header.file("d/a", 0), b"", mut o3)?
+    w3.write_entry(Header.symlink("d/ref", "a"), b"", mut o3)?
+    assert begin_err(mut w3, Header.file("d/ref/c", 0), mut o3) is .Some(.PathRejected { fault: .ParentEscape, .. })
+    assert begin_err(mut w3, Header.file("d/other", 0), mut o3) is .Some(.TooLarge { what: .Keys, .. })
+    assert o3.len() == 1_024
+    let di = Options { members: .DirectoryIndex }
+    let out: Vec<u8> = []
+    let w = Writer.with_options(di)
+    w.write_entry(Header.hardlink("alias", "x"), b"", mut out)?
+    w.write_entry(Header.file("x", 2), b"hi", mut out)?
+    w.write_entry(Header.hardlink("alias2", "y"), b"", mut out)?
+    w.write_entry(Header.file("y", 0), b"", mut out)?
+    w.write_entry(Header.hardlink("sub_alias", "sub/leaf"), b"", mut out)?
+    assert begin_err(mut w, Header.file("sub", 0), mut out) is .Some(.PathRejected { fault: .Conflict, .. })
+    w.write_entry(Header.file("sub/leaf", 0), b"", mut out)?
+    w.write_entry(Header.dir("dir"), b"", mut out)?
+    assert begin_err(mut w, Header.hardlink("bad_dir", "dir"), mut out) is .Some(.LinkRejected { fault: .NotPriorFile, .. })
+    w.write_entry(Header.symlink("sym", "x"), b"", mut out)?
+    assert begin_err(mut w, Header.hardlink("bad_sym", "sym"), mut out) is .Some(.LinkRejected { fault: .ParentEscape, .. })
+    w.finish(mut out)?
+    let got = read_all_with(out.view_of(), 512, di)?
+    assert got.len() == 8
+    assert got[0].path == "alias"
+    assert got[0].kind is .Hardlink
+    assert got[0].link == "x"
+    assert got[1].path == "x"
+    assert got[1].kind is .Regular
+    let otd: Vec<u8> = []
+    let wtd = Writer.with_options(di)
+    wtd.write_entry(Header.symlink("a/bar", "foo/baz"), b"", mut otd)?
+    wtd.write_entry(Header.hardlink("a/alias", "a/foo"), b"", mut otd)?
+    assert begin_err(mut wtd, Header.symlink("a/foo", "bar"), mut otd) is .Some(.PathRejected { fault: .ParentEscape, .. })
+    wtd.write_entry(Header.file("a/foo", 1), b"f", mut otd)?
+    let _ = check_rb("stream res", Options.standard(), [Header.hardlink("alias", "d")], [(Header.dir("d"), .PathRejected { at: 512, fault: .Conflict })], [])?
+    assert_fail("di k2", write_seq_err(Options { members: .DirectoryIndex, max_tracked_paths: 2 }, [EntrySpec.hard("a", "x"), EntrySpec.file("x", "")]), .TooLarge { at: 512, what: .Keys, len: 3, cap: 2 })
+    assert write_seq_err(Options { members: .DirectoryIndex, max_tracked_paths: 3 }, [EntrySpec.hard("a", "x"), EntrySpec.file("x", ""), EntrySpec.file("z", "")]) is .Some(.TooLarge { what: .Keys, len: 4, cap: 3, .. })
+    let (wd_src, od_src) = check_rb("di src", Options { members: .DirectoryIndex, max_tracked_paths: 1 }, [], [(Header.hardlink("p/a", "xy"), .TooLarge { at: 0, what: .Keys, len: 2, cap: 1 })], [Header.file("p", 0)])?
+    assert_fail("di src tail", begin_err(mut wd_src, Header.file("z", 0), mut od_src), .TooLarge { at: 512, what: .Keys, len: 2, cap: 1 })
+    let (wd_ent, od_ent) = check_rb("di ent", Options { members: .DirectoryIndex, max_tracked_paths: 2 }, [], [(Header.hardlink("p/a", "xy"), .TooLarge { at: 0, what: .Keys, len: 3, cap: 2 })], [Header.file("p", 0), Header.file("z", 0)])?
+    assert_fail("di ent tail", begin_err(mut wd_ent, Header.file("w", 0), mut od_ent), .TooLarge { at: 1_024, what: .Keys, len: 3, cap: 2 })
+    let (wd_kp, od_kp) = check_rb("di kp", Options { members: .DirectoryIndex, max_tracked_paths: 3, max_tracked_path_bytes: 4 }, [], [(Header.hardlink("p/a", "xy"), .TooLarge { at: 0, what: .Path, len: 6, cap: 4 })], [Header.file("p", 0), Header.file("q", 0), Header.file("r", 0)])?
+    assert_fail("di kp tail", begin_err(mut wd_kp, Header.file("s", 0), mut od_kp), .TooLarge { at: 1_536, what: .Keys, len: 4, cap: 3 })
+    let (wd_kps, od_kps) = check_rb("di kps", Options { members: .DirectoryIndex, max_tracked_paths: 3, max_tracked_path_bytes: 5 }, [], [(Header.hardlink("p/a", "toolong"), .TooLarge { at: 0, what: .Path, len: 8, cap: 5 })], [Header.file("p", 0), Header.file("q", 0), Header.file("r", 0)])?
+    assert_fail("di kps tail", begin_err(mut wd_kps, Header.file("s", 0), mut od_kps), .TooLarge { at: 1_536, what: .Keys, len: 4, cap: 3 })
+    let (wd_b5, od_b5) = check_rb("di b5", Options { members: .DirectoryIndex, max_tracked_path_bytes: 5 }, [], [(Header.hardlink("p/a", "toolong"), .TooLarge { at: 0, what: .Path, len: 8, cap: 5 })], [Header.file("p", 0), Header.file("abcd", 0)])?
+    assert_fail("di b5 tail", begin_err(mut wd_b5, Header.file("q", 0), mut od_b5), .TooLarge { at: 1_024, what: .Path, len: 6, cap: 5 })
+    let _ = check_rb("di b4", Options { members: .DirectoryIndex, max_tracked_path_bytes: 4 }, [], [(Header.hardlink("p/a", "xy"), .TooLarge { at: 0, what: .Path, len: 6, cap: 4 })], [Header.file("p", 0), Header.file("qrs", 0)])?
+    assert_fail("di b6", write_seq_err(Options { members: .DirectoryIndex, max_tracked_path_bytes: 6 }, [EntrySpec.hard("p/a", "xy"), EntrySpec.file("z", "")]), .TooLarge { at: 512, what: .Path, len: 7, cap: 6 })
+    let (wkd, okd) = check_rb("di dup", Options { members: .DirectoryIndex, max_tracked_paths: 2 }, [Header.dir("d")], [(Header.hardlink("d", "xy"), .PathRejected { at: 512, fault: .Duplicate }), (Header.hardlink("p/a", "d"), .LinkRejected { at: 512, fault: .NotPriorFile })], [])?
+    wkd.write_entry(Header.file("p", 0), b"", mut okd)?
+    assert begin_err(mut wkd, Header.file("z", 0), mut okd) is .Some(.TooLarge { what: .Keys, len: 3, cap: 2, .. })
+    let ext = Options.extract()
+    assert_fail("fold 11", write_seq_err(Options { max_tracked_path_bytes: 11, ..ext }, [EntrySpec.file("ABCDEF", "")]), .TooLarge { at: 0, what: .Path, len: 12, cap: 11 })
+    assert write_seq_err(Options { max_tracked_path_bytes: 12, ..ext }, [EntrySpec.file("ABCDEF", ""), EntrySpec.file("g", "")]) is .Some(.TooLarge { what: .Path, len: 13, cap: 12, .. })
+    assert write_seq_err(Options { max_tracked_path_bytes: 6, ..ext }, [EntrySpec.file("abcdef", "")]) is .None
+    let ot9: Vec<u8> = []
+    let wt9 = Writer.with_options(Options { max_tracked_paths: 3, max_tracked_path_bytes: 9, ..ext })
+    wt9.write_entry(Header.symlink("p/l", "../tgt"), b"", mut ot9)?
+    assert begin_err(mut wt9, Header.file("TGT", 0), mut ot9) is .Some(.TooLarge { what: .Path, len: 10, cap: 9, .. })
+    wt9.write_entry(Header.file("tgt", 0), b"", mut ot9)?
+    let ot10: Vec<u8> = []
+    let wt10 = Writer.with_options(Options { max_tracked_paths: 3, max_tracked_path_bytes: 10, ..ext })
+    for item in [EntrySpec.sym("p/l", "../tgt"), EntrySpec.file("TGT", "")] { wt10.write_entry(item.header, item.data, mut ot10)? }
+    assert wt10.paths.arena_len == 10
+    assert wt10.paths.charged == 10
+    assert wt10.paths.names == 3
+    assert write_seq_err(di, [EntrySpec.hard("a", "a/b")]) is .Some(.PathRejected { fault: .Conflict, .. })
+    assert write_seq_err(di, [EntrySpec.sym("x", "a/z"), EntrySpec.hard("a", "a/b")]) is .Some(.PathRejected { fault: .Conflict, .. })
+}
+
+test "default max_tracked_path_bytes accepts past 16 MiB while explicit caps refuse" {
+    assert Options.standard().max_tracked_path_bytes == 67_108_864
+    let pad = std.text.repeat("x", 120)
+    let arch: Vec<u8> = []
+    let w = Writer.new()
+    for entry in 0..330 {
+        let path: str = ""
+        for seg in 0..30 {
+            if seg > 0 { path.push("/") }
+            path.push("d${entry}_${pad}")
+        }
+        w.write_entry(Header.file(path, 0), b"", mut arch)?
+    }
+    w.finish(mut arch)?
+    assert read_all(arch.view_of(), 4_096)?.len() == 330
+    assert read_error(arch.view_of(), Options { max_tracked_path_bytes: 16_777_216 }) is .Some(.TooLarge { what: .Path, .. })
+    assert read_error(arch.view_of(), Options { max_tracked_path_bytes: 4_096 }) is .Some(.TooLarge { what: .Path, .. })
+}
+
+test "fast path PAX and GNU extension reader and inline PAX writer match references" {
+    let std_opts = Options.standard()
+    assert ext_hdr("PaxHeaders.0/e", 'x', .Pax, b"8 path=\n", Header.file("fallback.txt", 2), b"hi", std_opts)?.path == "fallback.txt"
+    assert ext_hdr("PaxHeaders.0/e", 'x', .Pax, b"7 uid=\n", Header { path: "uid.txt", uid: 42 }, b"", std_opts)?.uid == 42
+    assert_fail("fast pax nul", ext_err("PaxHeaders.0/e", 'x', .Pax, b"12 path=a\x00b\n", Header.file("ok.txt", 0), std_opts), .PaxMalformed(0))
+    let gname = std.text.repeat("a", 120)
+    assert ext_hdr("././@LongLink", 'L', .Gnu, "${gname}\0\0", Header.file("trunc", 0), b"", std_opts)?.path == gname
+    assert ext_err("././@LongLink", 'L', .Gnu, b"a/../evil\0", Header.file("trunc", 0), std_opts) is .Some(.PathRejected { fault: .ParentEscape, .. })
+    let wp = Writer.new()
+    let op: Vec<u8> = []
+    let long600 = "${std.text.repeat("x", 300)}/${std.text.repeat("y", 300)}"
+    wp.write_entry(Header { path: "t1", mtime: -1, mtime_nsec: 1, uid: MAX_OCTAL_UID + 5 }, [], mut op)?
+    wp.write_entry(Header { path: "t2", mtime: -10, mtime_nsec: 500_000_000, gid: MAX_OCTAL_UID + 9 }, [], mut op)?
+    wp.write_entry(Header { path: "t3", mtime: 0, mtime_nsec: 123_456_789 }, [], mut op)?
+    wp.write_entry(Header { path: long600.clone(), mtime: 0, mtime_nsec: 500_000_000 }, [], mut op)?
+    wp.finish(mut op)?
+    let hs = read_headers(op.view_of(), std_opts)?
+    assert hs.len() == 4
+    assert hs[0].mtime == -1
+    assert hs[0].mtime_nsec == 1
+    assert hs[0].uid == MAX_OCTAL_UID + 5
+    assert hs[1].mtime == -10
+    assert hs[1].mtime_nsec == 500_000_000
+    assert hs[1].gid == MAX_OCTAL_UID + 9
+    assert hs[2].mtime == 0
+    assert hs[2].mtime_nsec == 123_456_789
+    assert hs[3].path == long600
+    assert hs[3].mtime_nsec == 500_000_000
+    assert (try one_entry(Header { path: "t", uid: MAX_OCTAL_UID + 1, gid: MAX_OCTAL_UID + 1 }, [], Options { max_pax_records: 1 })) is .Err(.PaxMalformed(_))
+    let raw_hdr = ustar_block(Header.file("x", 11), '0', 11)
+    raw_hdr[0] = 0xff
+    seal(mut raw_hdr)
+    let rr = Reader.with_options(Options { max_entry_bytes: 10, ..Options.raw() })
+    rr.push(raw_hdr)
+    assert_fail("raw utf8", next_err(mut rr), .PaxMalformed(0))
+    let ext_out: Vec<u8> = []
+    emit_extension(mut ext_out, "e", 'x', [], .Pax)
+    assert ext_out.len() == 512
+    let raw_pax: [u8; 22] = ['1', '2', ' ', 'p', 'a', 't', 'h', '=', 'a', 0, 'b', '\n', '1', '0', ' ', 's', 'i', 'z', 'e', '=', 'x', '\n']
+    assert !parse_pax_fast(raw_pax, 0, std_opts)?.ok
+
+    // PAX header without `path` preserves the USTAR prefix on the following header.
+    let pblk: [u8; 512] = ustar_block(Header.file("file.txt", 0), '0', 0)
+    text_into(345, 155, "dir", mut pblk)
+    seal(mut pblk)
+    let parch = pax_entry(.Entry, pax_rec("uid", "9999999"), pblk)
+    let pgot = read_all(parch.view_of(), parch.len())?
+    assert pgot.len() == 1
+    assert pgot[0].path == "dir/file.txt"
+    assert pgot[0].kind is .Regular
+}
+
+test "SIMD and SWAR byte scans, octal decoding and ASCII case folding match references" {
+    let std_opts = Options.standard()
+    let sw_ok = scan_canonical_path_bytes(b"ab/@AZ[/cd", 64)
+    assert (sw_ok & 7) == 1
+    assert (sw_ok >> 3) == 8
+    assert (scan_canonical_path_bytes(b"ab/@`{[/cd", 64) & 7) == 0
+    assert (scan_canonical_path_bytes(b"abcdefghijklmno", 64) & 7) == 0
+    for bad in SCAN_SWAR_BAD { assert (scan_canonical_path_bytes(bad, 64) & 4) == 4 }
+    for (p, want) in SCAN_PATH_CASES { assert scan_canonical_path_bytes(p, 64) == want }
+    let nul20: [u8; 20] = ['s', 'r', 'c', '/', 'd', 'i', 'r', '0', '/', 'a', 'b', 0, 'c', 'd', 'e', 'f', '.', 't', 'x', 't']
+    let nul34: [u8; 34] = ['a'; 34]
+    nul34[8] = 0
+    assert scan_canonical_path_bytes(nul20, 64) == 4
+    assert scan_canonical_path_bytes(nul34, 64) == 4
+    for name in DOTFILE_OK {
+        assert (scan_canonical_path_bytes(name, name.len()) & 4) == 0
+        assert one_entry(Header.file(name, 1), b"x", std_opts)?.len() == 2_048
+    }
+    for bad in DOTFILE_BAD { assert (scan_canonical_path_bytes(bad, bad.len()) & 4) != 0 }
+    assert !has_ascii_upper("")
+    for n in ASCII_UPPER_LENS {
+        let plain = marked_bytes(n, n, 'a')
+        let b_lo = marked_bytes(n, n - 1, '@')
+        let b_hi = marked_bytes(n, n - 1, '[')
+        assert !has_ascii_upper(plain.view_of())
+        assert !has_ascii_upper(b_lo.view_of())
+        assert !has_ascii_upper(b_hi.view_of())
+        for pos in [0u64, n / 2, n - 1] {
+            let upper: [u8; 2] = ['A', 'Z']
+            for ch in upper {
+                let bu = marked_bytes(n, pos, ch)
+                assert has_ascii_upper(bu.view_of())
+            }
+        }
+    }
+    let fold_opts = Options { fold_ascii_case: true }
+    assert folded_key_zero_alloc("Src/Main.Blood", fold_opts) == "src/main.blood"
+    assert folded_key("Src/Main.Blood", Options { fold_ascii_case: false }) == "Src/Main.Blood"
+    assert folded_key("cafÉ/dir", fold_opts) == "cafÉ/dir"
+    assert !has_ascii_upper("ééééééééé")
+    assert !has_ascii_upper("ééééééééééééééééé")
+    assert has_ascii_upper("ééééééééééééééééZ")
+    let kb = std.bytes.Bytes.new()
+    push_key_bytes(mut kb, "all/lower/path_01234567890123456789", fold_opts)
+    push_key_bytes(mut kb, "/MixEd", fold_opts)
+    assert (kb.to_str()?) == "all/lower/path_01234567890123456789/mixed"
+    for (word, want) in SWAR_OCTAL_CASES { assert swar_octal_8(word) == want }
+    let blk: [u8; 512] = [0; 512]
+    assert scan_block_ascii32(blk, 265) == 0
+    text_into(265, 4, "root", mut blk)
+    blk[270] = 0xff
+    assert scan_block_ascii32(blk, 265) == 4
+    blk[269] = 0x80
+    assert scan_block_ascii32(blk, 265) == std.u64.MAX
+    for k in 0..32 { blk[297 + k] = 'a' }
+    blk[329] = 0xff
+    assert scan_block_ascii32(blk, 297) == 32
+    blk[328] = 0x80
+    assert scan_block_ascii32(blk, 297) == std.u64.MAX
+    for (left, right, mode, want) in PI_EQ_CASES { assert pi_eq(left, right, mode is .Fold) == want }
+    let dst: [u8; 32] = [0; 32]
+    let src: [u8] = b"0123456789abcde"
+    for len in 0..16 {
+        let got_sum = put_text_sum(mut dst, 0, 32, src[0..len])
+        let want_sum = 0u64
+        for j in 0..len {
+            assert dst[j] == src[j]
+            want_sum += src[j].to_u64()
+        }
+        assert got_sum == want_sum
+    }
+    let ob: [u8; 512] = [0; 512]
+    text_into(0, 11, "./src/a.txt", mut ob)
+    assert scan_canonical_loaded_32(std.simd.u8x32.load(ob, 2), ob[2..11], 9, 64) == 32
+
+    // 16..31-byte SIMD path scan detects an uppercase byte solely in the leading v0 lane.
+    assert scan_canonical_path_bytes("Abcdefghijklmnopqrst", 256) == 1
+    assert scan_canonical_path_bytes("abcdefghijklmnopqrst", 256) == 0
+}
+
+test "cached USTAR owner lookup hits ASCII names and rejects oversized or non-ASCII bytes" {
+    let ob: [u8; 512] = [0; 512]
+    let cache: str = ""
+    let c2: str = ""
+    assert read_owner_cached(mut cache, ob, 265, 32) == .Some("")
+    text_into(265, 4, "root", mut ob)
+    assert read_owner_cached(mut cache, ob, 265, 32) == .Some("root")
+    assert read_owner_cached(mut cache, ob, 265, 32) == .Some("root")
+    assert read_owner_cached(mut cache, ob, 265, 3) is .Some(_)
+    assert read_owner_cached(mut c2, ob, 265, 3) is .None
+    ob[269] = 'x'
+    assert read_owner_cached(mut cache, ob, 265, 32) == .Some("rootx")
+    for k in 0..32 { ob[297 + k] = 'z' }
+    ob[329] = 0xff
+    let g1 = read_owner_cached(mut c2, ob, 297, 32)
+    assert g1 == .Some(std.text.repeat("z", 32))
+    assert g1 == read_owner_cached(mut c2, ob, 297, 32)
+    ob[328] = 0x80
+    assert read_owner_cached(mut c2, ob, 297, 32) is .None
+}
+
+// Host system tar interop and bounded-memory zstd streaming
+priv fn tar_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target_os() != 2 { return "/usr/bin/tar" }
+    let sysroot = std.sys.Env.var("SystemRoot") ?? (std.sys.Env.var("SYSTEMROOT") ?? "")
+    if std.path.is_fully_qualified_win(sysroot) {
+        return std.path.join_in(.Windows, std.path.trim_dir_in(.Windows, sysroot), "System32\\tar.exe")
+    }
+    std.sys.which("tar", .BinaryOnly) ?? "tar.exe"
+}
+
+priv fn tar_cmd(words: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(tar_program())
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn assert_tar_ok(out: std.sys.Output) needs { std.sys.Stdio, std.r#test.Asserts } {
+    let code: Option<u8> = match out.status { .Code(code) => .Some(code), .Signal(_) | .Unknown => .None }
+    if code != .Some(0) { std.sys.Stdio.eprintln("tar failed: ${out.stderr}") }
+    assert code == .Some(0)
+}
+
+priv fn tar_create_words(fmt: Format, out_path: str, src: str) -> Vec<str> {
+    let os = std.os.target_os()
+    let words: Vec<str> = []
+    if os == 1 { words.push("--no-mac-metadata") }
+    let flag = match fmt { .Pax => if os == 0 { "--format=posix" } else if os == 1 { "" } else { "--format=pax" }, .Gnu => if os == 0 { "--format=gnu" } else { "--format=gnutar" }, .Ustar => "--format=ustar" }
+    if flag.len() > 0 { words.push(flag) }
+    words.push("-cf")
+    words.push(out_path.clone())
+    words.push("-C")
+    words.push(src.clone())
+    words.push(".")
+    words
+}
+
+priv fn write_ustar_fixture(src: str) -> Vec<Got> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let long_dir = std.text.repeat("a", 60)
+    let split_path = "sub/${long_dir}/${std.text.repeat("b", 55)}.txt"
+    std.sys.Fs.make_dir_all(std.path.join(src, "sub/${long_dir}"))?
+    let empty: Vec<u8> = []
+    std.sys.Fs.write(std.path.join(src, "empty.bin"), empty)?
+    std.sys.Fs.write(std.path.join(src, "sub/nested.txt"), std.bytes.of_str("nested\n"))?
+    std.sys.Fs.write(std.path.join(src, split_path), std.bytes.of_str("split\n"))?
+    let big = pattern_slice(0, 204_800)
+    std.sys.Fs.write(std.path.join(src, "big.bin"), big)?
+    [Got.dir("sub"), Got.dir("sub/${long_dir}"), Got.file("empty.bin", b""), Got.file("sub/nested.txt", b"nested\n"), Got.file(split_path, b"split\n"), Got.file("big.bin", big.view_of())]
+}
+
+priv fn assert_disk_eq(dir: str, rel: str, want: [u8]) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let got = std.sys.Fs.read(std.path.join(dir, rel))?
+    std.r#test.assert_msg(std.bytes.eq(got.view_of(), want), "disk ${rel}")
+}
+
+priv fn read_host_tar(td: std.r#test.TempDir, fmt: Format, name: str, src: str, want: [Got]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.r#test.Asserts } fails { std.sys.IoError, Error } {
+    let out_path = td.join(name)?
+    assert_tar_ok(tar_cmd(tar_create_words(fmt, out_path, src))?)
+    let bytes = std.sys.Fs.read(out_path)?
+    let got = read_all(bytes.view_of(), 317)?
+    assert_entry_set(got.view_of(), want)
+    bytes
+}
+
+test "pkg/tar archive extracts cleanly with host system tar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("tar-write")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dest = td.join("extract")?
+        std.sys.Fs.make_dir_all(dest)?
+        let probe = td.join("sym-probe")?
+        let can_sym = std.r#test.try_make_file_link(probe, "hello.txt")?
+        if can_sym { std.sys.Fs.remove(probe)? }
+        let is_posix = std.os.target_os() < 2
+        let long_dir = std.text.repeat("a", 60)
+        let long_path = "dir/sub/${long_dir}/${std.text.repeat("b", 55)}.txt"
+        let deep_dir = std.text.repeat("w", 210)
+        let deep_sub = std.text.repeat("x", 40)
+        let win_leaf = "${std.text.repeat("w", 115)}.txt"
+        let deep_path = if is_posix { "dir/sub/${deep_dir}/${deep_sub}/file.txt" } else { "dir/${win_leaf}" }
+        assert long_path.len() == 128
+        assert (if is_posix { deep_path.len() == 268 } else { win_leaf.len() == 119 })
+        let hello: [u8] = "hello from pkg/tar\n"
+        let utf8_data: [u8] = "café!"
+        let big = pattern_slice(0, 204_800)
+        let out: Vec<u8> = []
+        let w = Writer.new()
+        for d in ["dir", "dir/sub", "dir/sub/${long_dir}"] { w.write_entry(Header.dir(d), b"", mut out)? }
+        if is_posix {
+            w.write_entry(Header.dir("dir/sub/${deep_dir}"), b"", mut out)?
+            w.write_entry(Header.dir("dir/sub/${deep_dir}/${deep_sub}"), b"", mut out)?
+        }
+        w.write_entry(Header.file("dir/empty.bin", 0), b"", mut out)?
+        w.write_entry(Header.file("dir/sub/hello.txt", hello.len()), hello, mut out)?
+        w.write_entry(Header.file(long_path, 3), b"spl", mut out)?
+        w.write_entry(Header.file(deep_path, 4), b"deep", mut out)?
+        // Windows bsdtar 3.8.9 segfaults on non-ASCII UTF-8 disk names; in-memory PAX covers UTF-8.
+        if is_posix { w.write_entry(Header.file("dir/café-日本語.txt", utf8_data.len()), utf8_data, mut out)? }
+        if can_sym { w.write_entry(Header.symlink("dir/sub/link.txt", "hello.txt"), b"", mut out)? }
+        w.write_entry(Header.file("dir/big.bin", big.len()), big.view_of(), mut out)?
+        w.finish(mut out)?
+        let archive_path = td.join("out.tar")?
+        std.sys.Fs.write(archive_path, out)?
+        assert_tar_ok(tar_cmd(["-xf", archive_path, "-C", dest.clone()])?)
+        assert_disk_eq(dest, "dir/sub/hello.txt", hello)?
+        assert_disk_eq(dest, "dir/empty.bin", b"")?
+        assert std.sys.Fs.stat(std.path.join(dest, "dir"))?.kind == .Dir
+        if is_posix {
+            assert std.sys.Fs.stat(std.path.join(dest, "dir/sub/${deep_dir}/${deep_sub}"))?.kind == .Dir
+            assert_disk_eq(dest, "dir/café-日本語.txt", utf8_data)?
+        }
+        if can_sym {
+            assert std.sys.Fs.read_link(std.path.join(dest, "dir/sub/link.txt"))? == "hello.txt"
+            assert_disk_eq(dest, "dir/sub/link.txt", hello)?
+        }
+        assert_disk_eq(dest, "dir/big.bin", big.view_of())?
+        assert_disk_eq(dest, long_path, b"spl")?
+        assert_disk_eq(dest, deep_path, b"deep")?
+    }
+}
+
+test "host system tar PAX, GNU and USTAR archives read back through streaming reader" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("tar-read")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_posix = std.os.target_os() < 2
+        let src = td.join("src")?
+        let want = write_ustar_fixture(src)?
+        let deep_dir = std.text.repeat("w", 210)
+        let deep_sub = std.text.repeat("x", 40)
+        let deep_path = if is_posix { "sub/${deep_dir}/${deep_sub}/file.txt" } else { "sub/${std.text.repeat("w", 115)}.txt" }
+        let long_target = "${std.text.repeat("t", 120)}.txt"
+        if is_posix { std.sys.Fs.make_dir_all(std.path.join(src, "sub/${deep_dir}/${deep_sub}"))? }
+        std.sys.Fs.write(std.path.join(src, deep_path), std.bytes.of_str("deep\n"))?
+        want.push(Got.file(deep_path, b"deep\n"))
+        if is_posix {
+            std.sys.Fs.write(std.path.join(src, "café-日本語.txt"), std.bytes.of_str("utf8\n"))?
+            want.push(Got.dir("sub/${deep_dir}"))
+            want.push(Got.dir("sub/${deep_dir}/${deep_sub}"))
+            want.push(Got.file("café-日本語.txt", b"utf8\n"))
+        }
+        if std.r#test.try_make_file_link(std.path.join(src, "sub/link.txt"), "nested.txt")? { want.push(Got.symlink("sub/link.txt", "nested.txt")) }
+        if std.r#test.try_make_file_link(std.path.join(src, "sub/longlink.txt"), long_target)? { want.push(Got.symlink("sub/longlink.txt", long_target)) }
+        let _ = read_host_tar(td, .Pax, "out_pax.tar", src, want.view_of())?
+        let gnu_bytes = read_host_tar(td, .Gnu, "out_gnu.tar", src, want.view_of())?
+        let raw = gnu_bytes.view_of()
+        let saw_long = false
+        let block = 0u64
+        while block + BLOCK_SIZE <= raw.len() {
+            let hdr_blk = raw[block..block + BLOCK_SIZE]
+            if is_zero_block(hdr_blk) { break }
+            let rh = decode_raw_header(hdr_blk, block, Options.standard())?
+            if rh.kind_flag == 'L' || rh.kind_flag == 'K' { saw_long = true }
+            let payload = if rh.kind_flag == '5' { 0 } else { rh.size }
+            block += BLOCK_SIZE + payload + pad_size(payload)
+        }
+        assert saw_long
+        let usrc = td.join("usrc")?
+        let want_u = write_ustar_fixture(usrc)?
+        let _ = read_host_tar(td, .Ustar, "out_ustar.tar", usrc, want_u.view_of())?
+    }
+}
+
+priv fn flush_zstd(mut enc: std.compress.zstd.Encoder, mut chunk: Vec<u8>, mut zst: Vec<u8>, mut max_tar: u64) {
+    if chunk.len() > max_tar { max_tar = chunk.len() }
+    enc.push(chunk.view_of(), mut zst)
+    chunk.clear()
+}
+
+priv fn write_flush(mut w: Writer, mut enc: std.compress.zstd.Encoder, h: Header, data: [u8], mut chunk: Vec<u8>, mut zst: Vec<u8>, mut max_tar: u64) fails { Error } {
+    w.write_entry(h, data, mut chunk)?
+    flush_zstd(mut enc, mut chunk, mut zst, mut max_tar)
+}
+
+priv struct ZstdState {
+    priv entries: u64 = 0
+    priv total: u64 = 0
+    priv path: str = ""
+    priv kind: Kind = .Regular
+    priv size: u64 = 0
+    priv saw_note: bool = false
+    priv saw_link: bool = false
+    priv done: bool = false
+}
+
+priv fn drain_zstd(mut r: Reader, mut st: ZstdState, mut hash: std.hash.Xxh64) fails { Error } {
+    while !st.done {
+        match r.next()? {
+            .Entry(header) => {
+                st.entries += 1
+                st.path = header.path.clone()
+                st.kind = header.kind
+                st.size = header.size
+                if st.path == "dir/日本語-note.txt" { st.saw_note = true }
+                if st.path == "dir/note-link" && (st.kind is .Symlink) && header.link == "日本語-note.txt" { st.saw_link = true }
+            },
+            .Data { at, len } => {
+                if st.path == "dir/big.bin" { hash.update(r.buffer()[at..at + len]) }
+                st.total += len
+            },
+            .EntryEnd => (),
+            .End => st.done = true,
+            .NeedMore => break,
+        }
+    }
+}
+
+priv fn push_dec_chunk(mut r: Reader, mut dec_chunk: Vec<u8>, mut max_dec: u64) {
+    if dec_chunk.len() > max_dec { max_dec = dec_chunk.len() }
+    r.push(dec_chunk.view_of())
+    dec_chunk.clear()
+}
+
+test "tar and zstd stream a multi-entry archive through bounded chunk buffers" {
+    let big = 524_288u64
+    let slice = 4_096u64
+    let want_hash = std.hash.Xxh64.new(0)
+    let cursor = 0u64
+    while cursor < big {
+        let n = std.num.min(big - cursor, slice)
+        let piece = pattern_slice(cursor, n)
+        want_hash.update(piece.view_of())
+        cursor += n
+    }
+    let expected = want_hash.finish()
+    let zst: Vec<u8> = []
+    let tar_chunk: Vec<u8> = []
+    let max_tar = 0u64
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 10, checksum: true })
+    let w = Writer.new()
+    write_flush(mut w, mut enc, Header.dir("dir"), b"", mut tar_chunk, mut zst, mut max_tar)?
+    write_flush(mut w, mut enc, Header.file("dir/日本語-note.txt", 7), "héllo\n", mut tar_chunk, mut zst, mut max_tar)?
+    write_flush(mut w, mut enc, Header.symlink("dir/note-link", "日本語-note.txt"), b"", mut tar_chunk, mut zst, mut max_tar)?
+    w.begin_entry(Header.file("dir/big.bin", big), mut tar_chunk)?
+    cursor = 0
+    while cursor < big {
+        let n = std.num.min(big - cursor, slice)
+        let piece = pattern_slice(cursor, n)
+        w.write_data(piece.view_of(), mut tar_chunk)?
+        flush_zstd(mut enc, mut tar_chunk, mut zst, mut max_tar)
+        cursor += n
+    }
+    w.end_entry(mut tar_chunk)?
+    flush_zstd(mut enc, mut tar_chunk, mut zst, mut max_tar)
+    w.finish(mut tar_chunk)?
+    flush_zstd(mut enc, mut tar_chunk, mut zst, mut max_tar)
+    enc.finish(mut zst)?
+    assert zst.len() > 0
+    assert max_tar <= 16_384
+    let dec = std.compress.zstd.Decoder.new()
+    let dec_chunk: Vec<u8> = []
+    let max_dec = 0u64
+    let r = Reader.new()
+    let st = ZstdState {}
+    let got_hash = std.hash.Xxh64.new(0)
+    let zst_view = zst.view_of()
+    let pos = 0u64
+    loop {
+        let stop = std.num.min(pos + 517, zst.len())
+        let chunk = if pos < zst.len() { zst_view[pos..stop] } else { zst_view[0..0] }
+        let (used, made) = dec.push_bounded(chunk, 65_536, mut dec_chunk)?
+        pos += used
+        push_dec_chunk(mut r, mut dec_chunk, mut max_dec)
+        drain_zstd(mut r, mut st, mut got_hash)?
+        if pos >= zst.len() && made == 0 { break }
+    }
+    let decoded = dec.finish(mut dec_chunk)?
+    if dec_chunk.len() > 0 { push_dec_chunk(mut r, mut dec_chunk, mut max_dec) }
+    r.finish()
+    drain_zstd(mut r, mut st, mut got_hash)?
+    assert st.done
+    r.expect_end()?
+    assert decoded > st.total
+    assert decoded - st.total < 16_384
+    assert st.entries == 4
+    assert st.path == "dir/big.bin"
+    assert st.kind is .Regular
+    assert st.size == big
+    assert st.total == big + 7
+    assert st.saw_note
+    assert st.saw_link
+    assert got_hash.finish() == expected
+    assert max_dec <= 65_536
+    assert max_dec < big
+}
+
+// Seeded round-trip, corruption and link-ordering models
+priv const SEED_FORMATS: [Format; 3] = [.Pax, .Gnu, .Ustar]
+
+priv const SEED_MODES: [u32; 6] = [292, 384, 416, 420, 493, 511]
+
+priv fn seed_owner(fmt: Format, idx: u64) -> str {
+    if fmt is .Pax { match idx { 0 => "", 1 => "alice", 2 => "usér", _ => "very_long_owner_name_exceeding_32_bytes" } } else { match idx { 0 => "", 1 => "root", 2 => "alice", _ => "staff" } }
+}
+
+priv const SEED_PATHS: [str; 11] = ["a", "b", "c", "A", "B", "a/x", "a/y", "A/x", "b/x", "b/y", "a/x/z"]
+
+priv const SEED_TARGETS: [str; 9] = ["x", "y", "a", "b", "a/x", "b/x", "A/x", "x/", "x/."]
+
+priv fn is_strict_prefix(prefix: str, path: str) -> bool {
+    let a: [u8] = prefix
+    let b: [u8] = path
+    a.len() < b.len() && std.bytes.eq(a, b[0..a.len()]) && b[a.len()] == '/'
+}
+
+test "seeded PAX, GNU and USTAR roundtrip across arbitrary chunk splits" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let std_opts = Options.standard()
+    let ext_opts = Options.extract()
+    let p50 = std.text.repeat("p", 50)
+    let g110 = std.text.repeat("g", 110)
+    let x110 = std.text.repeat("x", 110)
+    let t110 = std.text.repeat("t", 110)
+    for trial in 0..32u64 {
+        let fmt = SEED_FORMATS[t.pick(SEED_FORMATS.len())]
+        let count = 1 + t.pick(5)
+        let out: Vec<u8> = []
+        let w = Writer.for_format(fmt, ext_opts)
+        let want_got: Vec<Got> = []
+        let want_hdr: Vec<Header> = []
+        let files: Vec<str> = []
+        for i in 0..count {
+            let kind: Kind = match (if files.len() > 0 { t.pick(4) } else { t.pick(3) }) { 0 => .Regular, 1 => .Directory, 2 => .Symlink, _ => .Hardlink }
+            let mode = SEED_MODES[t.pick(SEED_MODES.len())]
+            let uid = match fmt { .Ustar => t.uint_span(0, MAX_OCTAL_UID), .Gnu => t.uint_span(0, MAX_GNU_ID), .Pax => if t.pick(5) == 0 { std.u64.MAX } else { t.uint_span(0, 10_000_000_000) } }
+            let gid = match fmt { .Ustar => t.uint_span(0, MAX_OCTAL_UID), .Gnu => t.uint_span(0, MAX_GNU_ID), .Pax => t.uint_span(0, 10_000_000_000) }
+            let mtime = match fmt { .Ustar => t.int_span(0, MAX_OCTAL_SIZE.to_i64()), .Gnu => t.int_span(-10_000_000_000, 10_000_000_000), .Pax => if t.pick(6) == 0 { std.i64.MIN } else { t.int_span(-10_000_000_000, 10_000_000_000) } }
+            let mtime_nsec = if (fmt is .Pax) && mtime != std.i64.MIN { t.pick(NANOS.to_u64()).to_u32() } else { 0 }
+            let uname = seed_owner(fmt, t.pick(4))
+            let gname = seed_owner(fmt, t.pick(4))
+            let path = match fmt { .Ustar => if t.pick(3) == 0 { "${p50}/e${i}_${t.pick(99)}" } else { "e${i}/item" }, .Gnu => if t.pick(3) == 0 { "${g110}/e${i}" } else { "e${i}/item" }, .Pax => if t.pick(3) == 0 { "e${i}/café_${x110}" } else { "e${i}/item" } }
+            let link = match kind { .Symlink => if !(fmt is .Ustar) && t.pick(3) == 0 { "${t110}_${i}" } else { "target_${i}" }, .Hardlink => files[t.pick(files.len())].clone(), .Regular | .Directory => "" }
+            let data: Vec<u8> = if kind is .Regular { pattern_slice(trial * 37 + i * 13, t.pick(1_100)) } else { [] }
+            let data_len = data.len()
+            let h = Header { path: path.clone(), link: link.clone(), kind, size: data_len, mode, uid, gid, mtime, mtime_nsec, uname, gname }
+            w.write_entry(h, data.view_of(), mut out)?
+            want_got.push(Got { path: path.clone(), link, kind, size: data_len, data })
+            want_hdr.push(h)
+            if kind is .Regular { files.push(path) }
+        }
+        w.finish(mut out)?
+        assert out.len() % 512 == 0
+        let c1 = t.uint_span(1, 600)
+        let c2 = CHUNK_SIZES[t.pick(CHUNK_SIZES.len())]
+        assert_read_entries(out.view_of(), c1, ext_opts, want_got.view_of())?
+        assert_read_entries(out.view_of(), c2, std_opts, want_got.view_of())?
+        let got_hdr = read_headers(out.view_of(), ext_opts)?
+        assert got_hdr.len() == want_hdr.len()
+        for i in 0..want_hdr.len() {
+            assert got_hdr[i].mode == want_hdr[i].mode
+            assert got_hdr[i].uid == want_hdr[i].uid
+            assert got_hdr[i].gid == want_hdr[i].gid
+            assert got_hdr[i].mtime == want_hdr[i].mtime
+            assert got_hdr[i].mtime_nsec == want_hdr[i].mtime_nsec
+            assert got_hdr[i].uname == want_hdr[i].uname
+            assert got_hdr[i].gname == want_hdr[i].gname
+        }
+    }
+}
+
+test "seeded corruption mutations reject altered headers, truncations and trailers" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let std_opts = Options.standard()
+    for trial in 0..80u64 {
+        let count = 1 + t.pick(2)
+        let base: Vec<u8> = []
+        let w = Writer.for_format(.Ustar, std_opts)
+        for i in 0..count {
+            let data = pattern_slice(trial * 19 + i, t.pick(600))
+            w.write_entry(Header.file("f${i}.txt", data.len()), data.view_of(), mut base)?
+        }
+        w.finish(mut base)?
+        let op = t.pick(3)
+        if op == 0 {
+            let mutated: Vec<u8> = []
+            mutated.push_bytes(base.view_of())
+            let raw_pos = t.pick(504)
+            let pos = if raw_pos < 148 { raw_pos } else { raw_pos + 8 }
+            mutated[pos] = mutated[pos] ^ (1 + t.pick(255)).to_u8()
+            assert_fail("seed flip ${trial}", read_error(mutated.view_of(), std_opts), .Checksum(0))
+        } else if op == 1 {
+            let cut = t.pick(base.len())
+            assert read_error(base.view_of()[0..cut], std_opts) is .Some(.Truncated(_))
+        } else {
+            let trailing = with_tail(base.view_of(), 1 + t.pick(600), (1 + t.pick(255)).to_u8())
+            assert_fail("seed trailer ${trial}", read_error(trailing.view_of(), std_opts), .WrongState(base.len()))
+        }
+    }
+}
+
+test "seeded symlink and hardlink ordering matches reader, writer and safety invariants" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for trial in 0..64u64 {
+        let members: Members = match t.pick(3) { 0 => .Stream, 1 => .Extract, _ => .DirectoryIndex }
+        let fold = t.bool()
+        let opts = Options { members, fold_ascii_case: fold }
+        let count = 1 + t.pick(6)
+        let specs: Vec<EntrySpec> = []
+        let w_keep = Writer.with_options(opts)
+        let out_keep: Vec<u8> = []
+        let accepted = 0u64
+        for _i in 0..count {
+            let p = SEED_PATHS[t.pick(SEED_PATHS.len())]
+            let sp = match t.pick(4) {
+                0 => EntrySpec.file(p, ""),
+                1 => EntrySpec.dir(p),
+                2 => {
+                    let d = count_slashes(p)
+                    if d >= 2 && t.pick(4) == 0 { EntrySpec.sym(p, "../..") } else if d >= 1 && t.pick(3) == 0 { EntrySpec.sym(p, if t.bool() { ".." } else { "../x" }) } else { EntrySpec.sym(p, SEED_TARGETS[t.pick(SEED_TARGETS.len())]) }
+                },
+                _ => EntrySpec.hard(p, SEED_PATHS[t.pick(SEED_PATHS.len())]),
+            }
+            let prev_len = out_keep.len()
+            let prev_bytes = w_keep.bytes_written()
+            if begin_err(mut w_keep, sp.header, mut out_keep) is .None {
+                w_keep.end_entry(mut out_keep)?
+                accepted += 1
+            } else {
+                assert out_keep.len() == prev_len
+                assert w_keep.bytes_written() == prev_bytes
+            }
+            specs.push(sp)
+        }
+        assert_err("order parity ${trial}", raw_read_err(specs.view_of(), opts)?, write_seq_err(opts, specs.view_of()))
+        w_keep.finish(mut out_keep)?
+        let got = read_all_with(out_keep.view_of(), 512, opts)?
+        assert got.len() == accepted
+        if members is .Extract {
+            let fold_opts = Options { fold_ascii_case: fold }
+            for i in 0..got.len() {
+                let ki = folded_key(got[i].path, fold_opts)
+                if got[i].kind is .Hardlink {
+                    let has_prior = false
+                    for j in 0..i { if (got[j].kind is .Regular | .Hardlink) && got[j].path == got[i].link { has_prior = true } }
+                    assert has_prior
+                }
+                for j in i + 1..got.len() {
+                    let kj = folded_key(got[j].path, fold_opts)
+                    assert ki != kj
+                    if got[i].kind is .Symlink { assert !is_strict_prefix(ki, kj) }
+                    if got[j].kind is .Symlink { assert !is_strict_prefix(kj, ki) }
+                }
+            }
+        }
+    }
+}

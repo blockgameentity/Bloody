@@ -1,0 +1,828 @@
+/// Subscript reads, iterative `WriteFrame` edits, and path ordering for `paths.blood`.
+namespace bjq;
+
+/// Keep non-scalar key values intact until their parent is known. In
+/// particular a list is a subarray search on a list, but an error on null.
+priv fn dynamic_step(key: Value) -> PathStep {
+    match key {
+        .Str { value } => .Key { name: value.clone() },
+        .Number { value } => number_step(value.text),
+        .Object(JsonObj { keys, values, .. }) => try { slice_step_of(key, keys, values)? } catch {
+            Fault { .. } => .Raw { key: clone_value(key) },
+        },
+        _ => .Raw { key: clone_value(key) },
+    }
+}
+
+priv fn bad_subscript(owner: Value, key: Value) -> Fault {
+    if key is .Object && owner is .List | .Str | .Null {
+        return runtime("Array/string slice indices must be integers")
+    }
+    bad_index_fault(owner, key)
+}
+
+priv fn raw_subscript(owner: Value, key: Value) -> Value fails { Fault } {
+    if owner is .List { items } && key is .List { return hit_array(array_indices(items, key)) }
+    if owner is .Null && key is .Object { return Value.Null }
+    fail bad_subscript(owner, key)
+}
+
+priv fn path_value_null(steps: [PathStep], start: u64) -> Value fails { Fault } {
+    for i in start..steps.len {
+        if steps[i] is .Raw { key } {
+            let _ = raw_subscript(Value.Null, key)?
+        }
+    }
+    Value.Null
+}
+
+@derive(Copy)
+priv enum PathLookup { Hit(u64), Miss, Tail }
+
+priv fn path_lookup_step(v: Value, step: PathStep) -> PathLookup fails { Fault } {
+    match step {
+        .Key { name } => match v {
+            Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                Option.Some(i) => .Hit(i),
+                Option.None => .Miss,
+            },
+            _ => { fail_field(v, name)?; .Miss },
+        },
+        .Idx { at: index, .. } => match v {
+            Value.List { items } => match resolve_index(items.len(), index) {
+                Option.Some(i) => .Hit(i),
+                Option.None => .Miss,
+            },
+            _ => { fail_index_step(v, step)?; .Miss },
+        },
+        .NaN => {
+            fail_index_nan(v)?
+            .Miss
+        },
+        _ => .Tail,
+    }
+}
+
+priv fn path_value_tail(v: Value, steps: [PathStep], at: u64) -> Value fails { Fault } {
+    let got = std.buf.new<Value>()
+    match steps[at] {
+        .Raw { key } => got.push(raw_subscript(v, key)?),
+        .Range { start, end, raw } => slice_into_raw(v, start, end, raw, false, mut got)?,
+        _ => return Value.Null,
+    }
+    let node = got.pop()
+    for i in at + 1u64..steps.len {
+        node = read_child(move node, steps[i])?
+    }
+    move node
+}
+
+priv fn path_value_deep(v: Value, steps: [PathStep], at: u64) -> Value fails { Fault } {
+    if at >= steps.len { return clone_value(v) }
+    if v is Value.Null { return path_value_null(steps, at)? }
+    let empty: [Value] = []
+    let slices: Vec<[Value]> = []
+    let slot: u64 = 0u64
+    let pos: u64 = at
+    match path_lookup_step(v, steps[pos])? {
+        .Hit(i) => {
+            let root_s: [Value] = match v {
+                Value.Object(obj) => obj.values.slice(0u64, obj.values.len()),
+                Value.List { items } => items.slice(0u64, items.len()),
+                _ => empty,
+            }
+            slices.push(root_s)
+            slot = i
+            pos += 1u64
+        },
+        .Miss => return path_value_null(steps, pos + 1u64)?,
+        .Tail => return path_value_tail(v, steps, pos)?,
+    }
+    while pos < steps.len {
+        let top: [Value] = slices[slices.len() - 1u64]
+        if top[slot] is Value.Null { return path_value_null(steps, pos)? }
+        match path_lookup_step(top[slot], steps[pos])? {
+            .Hit(i) => {
+                let next_s: [Value] = match top[slot] {
+                    Value.Object(obj) => obj.values.slice(0u64, obj.values.len()),
+                    Value.List { items } => items.slice(0u64, items.len()),
+                    _ => empty,
+                }
+                slices.push(next_s)
+                slot = i
+                pos += 1u64
+            },
+            .Miss => return path_value_null(steps, pos + 1u64)?,
+            .Tail => return path_value_tail(top[slot], steps, pos)?,
+        }
+    }
+    let last: [Value] = slices[slices.len() - 1u64]
+    clone_value(last[slot])
+}
+
+priv fn path_value_bounded(v: Value, steps: [PathStep], at: u64, rem: u64) -> Value fails { Fault } {
+    if at >= steps.len { return clone_value(v) }
+    if v is Value.Null { return path_value_null(steps, at)? }
+    if rem == 0u64 { return path_value_deep(v, steps, at)? }
+    match steps[at] {
+        .Key { name } => match v {
+            Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                Option.Some(i) => return path_value_bounded(obj.values.get(i), steps, at + 1u64, rem - 1u64)?,
+                Option.None => return path_value_null(steps, at + 1u64)?,
+            },
+            _ => { fail_field(v, name)?; return Value.Null },
+        },
+        .Idx { at: index, .. } => match v {
+            Value.List { items } => match resolve_index(items.len(), index) {
+                Option.Some(i) => return path_value_bounded(items.get(i), steps, at + 1u64, rem - 1u64)?,
+                Option.None => return path_value_null(steps, at + 1u64)?,
+            },
+            _ => { fail_index_step(v, steps[at])?; return Value.Null },
+        },
+        .NaN => {
+            fail_index_nan(v)?
+            return path_value_null(steps, at + 1u64)?
+        },
+        _ => path_value_tail(v, steps, at)?,
+    }
+}
+
+/// Walk a path by borrow through `.Key`, `.Idx`, and `.NaN`, cloning only the final leaf.
+/// Stays allocation-free up to `FAST_WALK_DEPTH` and switches to an iterative borrowed-slice
+/// walk so `MAX_TREE_DEPTH` paths use O(1) stack.
+priv fn path_value(v: Value, steps: [PathStep], at: u64) -> Value fails { Fault } {
+    path_value_bounded(v, steps, at, FAST_WALK_DEPTH)?
+}
+
+priv fn read_child(move value: Value, step: PathStep) -> Value fails { Fault } {
+    if value is Value.Null && !(step is .Raw) { return Value.Null }
+    match step {
+        .Raw { key } => {
+            let res = try { raw_subscript(value, key)? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+            drop_value_iter(move value)
+            move res
+        },
+        .Key { name } => {
+            try { fail_field(value, name)? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+            let acc = take_object_accum(move value)
+            let pos_opt = acc.find_pos(name)
+            let vs = move acc.values
+            if pos_opt is .Some(pos) {
+                let picked = take_slot(mut vs, pos)
+                drop_value_iter(list_of(move vs))
+                return move picked
+            }
+            drop_value_iter(list_of(move vs))
+            Value.Null
+        },
+        .Idx { at, .. } => {
+            try { fail_index_step(value, step)? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+            match move value {
+                .List { items } => {
+                    let b = move items
+                    if resolve_index(b.len(), at) is .Some(pos) {
+                        let picked = take_slot(mut b, pos)
+                        drop_value_iter(list_of(move b))
+                        return move picked
+                    }
+                    drop_value_iter(list_of(move b))
+                    Value.Null
+                },
+                _ => Value.Null,
+            }
+        },
+        .NaN => {
+            try { fail_index_nan(value)? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+            drop_value_iter(move value)
+            Value.Null
+        },
+        .Range { start, end, raw } => {
+            let sliced = std.buf.new<Value>()
+            try { slice_into_raw(value, start, end, raw, false, mut sliced)? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+            drop_value_iter(move value)
+            sliced.pop()
+        },
+    }
+}
+
+/// Every path writer uses the same zipper. A frame owns the parent minus its selected
+/// child. Missing slots carry no position and are created only if a replacement arrives.
+/// The stack ends at the first null; a missing suffix needs no frames at all.
+priv struct MemberFrame {
+    priv acc: ObjAccum,
+    priv pos: Option<u64>,
+}
+
+priv struct ElementFrame {
+    priv items: buf<Value>,
+    priv pos: Option<u64>,
+}
+
+priv struct SliceFrame {
+    priv items: buf<Value>,
+    priv lo: u64,
+    priv hi: u64,
+}
+
+priv enum WriteFrame {
+    Member(MemberFrame),
+    Element(ElementFrame),
+    Slice(SliceFrame),
+}
+
+/// `delpaths` looks up intermediate nodes but *deletes* the final
+/// key. A missing prefix is a no-op; a non-container at the leaf is
+/// a different jq error from a failed lookup. `Descend` stops above the keys to delete.
+@derive(Copy)
+priv enum LeafEdit { Replace, Remove, Descend }
+
+priv fn check_removal(parent: Value, step: PathStep) fails { Fault } {
+    match parent {
+        .Object => {
+            if step is .Key { return }
+            fail runtime("Cannot delete ${type_name(path_step_value(step))} field of object")
+        },
+        .List => {
+            if step is .Idx | .NaN | .Range { return }
+            if step is .Raw { key: .Object } { fail runtime("Array/string slice indices must be integers") }
+            fail runtime("Cannot delete ${type_name(path_step_value(step))} element of array")
+        },
+        .Null => (),
+        _ => fail runtime("Cannot delete fields from ${type_name(parent)}"),
+    }
+}
+
+priv fn take_path(
+    move base: Value,
+    steps: [PathStep],
+    mut frames: buf<WriteFrame>,
+    mode: LeafEdit,
+) -> Value fails { Fault } {
+    if steps.len > MAX_TREE_DEPTH {
+        drop_value_iter(move base)
+        fail runtime("Path too deep")
+    }
+    let node = move base
+    for i in 0..steps.len {
+        if node is Value.Null { break }
+        if mode is .Remove && i + 1 == steps.len {
+            try { check_removal(node, steps[i])? } catch {
+                err => { drop_value_iter(move node); fail err },
+            }
+        }
+        match steps[i] {
+            .Raw { key } => {
+                let is_arr_arr = node is .List && key is .List
+                let err = if is_arr_arr { runtime("Cannot update field at array index of array") } else { bad_subscript(node, key) }
+                drop_value_iter(move node)
+                fail err
+            },
+            .Key { name } => {
+                try { fail_field(node, name)? } catch {
+                    err => { drop_value_iter(move node); fail err },
+                }
+                let acc = take_object_accum(move node)
+                let pos = acc.find_pos(name)
+                match pos {
+                    .Some(p) => node = take_slot(mut acc.values, p),
+                    .None => node = Value.Null,
+                }
+                frames.push(.Member(MemberFrame { acc, pos }))
+            },
+            .Idx { at, .. } => {
+                try { fail_index_step(node, steps[i])? } catch {
+                    err => { drop_value_iter(move node); fail err },
+                }
+                match move node {
+                    .List { items } => {
+                        let b = move items
+                        let pos = resolve_index(b.len(), at)
+                        match pos {
+                            .Some(p) => node = take_slot(mut b, p),
+                            .None => node = Value.Null,
+                        }
+                        frames.push(.Element(ElementFrame { items: move b, pos }))
+                    },
+                    _ => fail runtime("Cannot index this value with a number"),
+                }
+            },
+            .NaN => {
+                try { fail_index_nan(node)? } catch {
+                    err => { drop_value_iter(move node); fail err },
+                }
+                match move node {
+                    .List { items } => {
+                        frames.push(.Element(ElementFrame { items: move items, pos: .None }))
+                        node = Value.Null
+                    },
+                    _ => fail runtime("Cannot set array element at NaN index"),
+                }
+            },
+            .Range { start, end, raw } => {
+                if node is .Str {
+                    drop_value_iter(move node)
+                    if !(mode is .Replace) { fail runtime("Cannot delete fields from string") }
+                    fail runtime("Cannot update string slices")
+                }
+                try { fail_slice_raw(node, start, end, raw)? } catch {
+                    err => { drop_value_iter(move node); fail err },
+                }
+                match move node {
+                    .List { items } => {
+                        let b = move items
+                        let n = b.len().to_i64()
+                        let lo = resolve_slice_lo(start, n).to_u64()
+                        let hi = resolve_slice_hi(end, n).to_u64()
+                        if hi < lo { hi = lo }
+                        let part = std.buf.new<Value>()
+                        part.reserve(hi - lo)
+                        for j in lo..hi { part.push(clone_value(b.get(j))) }
+                        frames.push(.Slice(SliceFrame { items: move b, lo, hi }))
+                        node = list_of(move part)
+                    },
+                    _ => fail runtime("Cannot slice this value"),
+                }
+            },
+        }
+    }
+    move node
+}
+
+priv fn check_write_step(step: PathStep) fails { Fault } {
+    match step {
+        .NaN => fail runtime("Cannot set array element at NaN index"),
+        .Idx { at, .. } => check_array_index(at)?,
+        .Raw { key } => fail bad_subscript(Value.Null, key),
+        .Key { .. } | .Range { .. } => (),
+    }
+}
+
+priv fn pad_and_append(mut items: buf<Value>, step: PathStep, move child: Value) fails { Fault } {
+    let .Idx { at, .. } = step else {
+        drop_value_iter(move child)
+        fail runtime("Cannot set array element at NaN index")
+    }
+    try { check_array_index(at)? } catch {
+        err => { drop_value_iter(move child); fail err },
+    }
+    let target = at.to_u64()
+    if items.len() < target { items.reserve(target - items.len() + 1) }
+    while items.len() < target { items.push(Value.Null) }
+    items.push(move child)
+}
+
+priv fn splice_array(
+    move items: buf<Value>,
+    lo: u64,
+    hi: u64,
+    move child: Option<Value>,
+) -> Value fails { Fault } {
+    let insert_opt: Option<buf<Value>> = match move child {
+        .Some(part) => match move part {
+            .List { items: insert } => .Some(move insert),
+            other => {
+                drop_value_iter(move other)
+                drop_value_iter(list_of(move items))
+                fail runtime("A slice of an array can only be assigned another array")
+            },
+        },
+        .None => .None,
+    }
+    let suffix: buf<Value> = std.buf.new<Value>()
+    if hi < items.len() {
+        suffix.reserve(items.len() - hi)
+        while items.len() > hi { suffix.push(items.pop()) }
+    }
+    while items.len() > lo { drop_value_iter(items.pop()) }
+    match move insert_opt {
+        .Some(insert) => {
+            items.reserve(insert.len() + suffix.len())
+            move_buf_into(move insert, mut items)
+        },
+        .None => (),
+    }
+    while suffix.len() > 0u64 { items.push(suffix.pop()) }
+    list_of(move items)
+}
+
+priv fn wrap_missing(step: PathStep, move child: Value) -> Value fails { Fault } {
+    match step {
+        .Raw { key } => {
+            drop_value_iter(move child)
+            fail bad_subscript(Value.Null, key)
+        },
+        .Key { name } => object_of(std.buf.one(name.clone()), std.buf.one(move child)),
+        .Range { .. } => splice_array(std.buf.new<Value>(), 0, 0, .Some(move child))?,
+        .Idx { .. } | .NaN => {
+            let b = std.buf.new<Value>()
+            pad_and_append(mut b, step, move child)?
+            list_of(move b)
+        },
+    }
+}
+
+priv fn restore_path(
+    steps: [PathStep],
+    mut frames: buf<WriteFrame>,
+    move replacement: Option<Value>,
+) -> Value fails { Fault } {
+    let result = move replacement
+    let untouched = frames.len() < steps.len && result is .None
+    if frames.len() < steps.len && !untouched {
+        let .Some(value) = move result else { return Value.Null }
+        if frames.len() > 0 && frames.get(frames.len() - 1) is .Element(ef) && ef.pos is .None {
+            try { check_write_step(steps[frames.len() - 1])? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+        }
+        for j in frames.len()..steps.len {
+            try { check_write_step(steps[j])? } catch {
+                err => { drop_value_iter(move value); fail err },
+            }
+        }
+        let child = move value
+        let i = steps.len
+        while i > frames.len() {
+            i -= 1
+            child = wrap_missing(steps[i], move child)?
+        }
+        result = .Some(move child)
+    }
+    while frames.len() > 0 {
+        let parent = frames.pop()
+        let at = frames.len()
+        // A deletion below an existing null leaves that null in place. A missing
+        // member, in contrast, must stay missing even if the filter is `empty`.
+        let rebuilt = match move parent {
+            .Member(frame) => {
+                let a = move frame.acc
+                let pos = frame.pos
+                if pos is .Some(p) {
+                    match move result {
+                        .Some(v) => put_slot(mut a.values, p, move v),
+                        .None => if untouched {
+                            put_slot(mut a.values, p, Value.Null)
+                        } else {
+                            close_gap(mut a.values, p)
+                            let ks = move a.keys
+                            a.keys = without_name(move ks, p)
+                            a.rebuild_index()
+                        },
+                    }
+                } else {
+                    match move result {
+                        .Some(v) => {
+                            let .Key { name } = steps[at] else { fail runtime("Invalid path expression") }
+                            a.push_unique(name, move v)
+                        },
+                        .None => (),
+                    }
+                }
+                a.into_value()
+            },
+            .Element(frame) => {
+                let b = move frame.items
+                let pos = frame.pos
+                if pos is .Some(p) {
+                    match move result {
+                        .Some(v) => put_slot(mut b, p, move v),
+                        .None => if untouched {
+                            put_slot(mut b, p, Value.Null)
+                        } else {
+                            close_gap(mut b, p)
+                        },
+                    }
+                } else {
+                    match move result {
+                        .Some(v) => pad_and_append(mut b, steps[at], move v)?,
+                        .None => (),
+                    }
+                }
+                list_of(move b)
+            },
+            .Slice(frame) => splice_array(move frame.items, frame.lo, frame.hi, move result)?,
+        }
+        result = .Some(move rebuilt)
+    }
+    match move result {
+        .Some(value) => move value,
+        .None => Value.Null,
+    }
+}
+
+/// Effective nesting depth added by `steps`: every slice splices into its parent array via
+/// [[splice_array]] instead of adding a container level.
+priv fn effective_path_depth(steps: [PathStep]) -> u64 {
+    let depth: u64 = 0
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Range => (),
+            .Key | .Idx | .NaN | .Raw => depth += 1,
+        }
+    }
+    depth
+}
+
+/// Applies `value` along `steps` after the caller has guarded `value` against
+/// `MAX_TREE_DEPTH - effective_path_depth(steps)`; `take_path` checks `steps.len()`.
+priv fn edit_path_guarded(
+    move base: Value,
+    steps: [PathStep],
+    move value: Option<Value>,
+) -> Value fails { Fault } {
+    let frames = std.buf.new<WriteFrame>()
+    defer { drop_write_frames_iter(mut frames) }
+    let mode = if value is .None { LeafEdit.Remove } else { LeafEdit.Replace }
+    let old_leaf = try { take_path(move base, steps, mut frames, mode)? } catch {
+        err => { drop_opt_value_iter(move value); fail err },
+    }
+    drop_value_iter(move old_leaf)
+    restore_path(steps, mut frames, move value)?
+}
+
+priv fn edit_path(move base: Value, steps: [PathStep], move value: Option<Value>) -> Value fails { Fault } {
+    if steps.len() > MAX_TREE_DEPTH {
+        drop_value_iter(move base)
+        drop_opt_value_iter(move value)
+        fail runtime("Path too deep")
+    }
+    let checked: Option<Value> = match move value {
+        .Some(v) => {
+            let eff_steps = effective_path_depth(steps)
+            let lim = MAX_TREE_DEPTH - eff_steps
+            let over = if lim < FAST_WALK_DEPTH { has_depth_at_least(v, lim + 1) } else { false }
+            if over {
+                drop_value_iter(move base)
+                drop_value_iter(move v)
+                fail runtime("Path too deep")
+            }
+            if lim >= FAST_WALK_DEPTH && has_depth_at_least(v, FAST_WALK_DEPTH) {
+                let cv = try { check_owned_depth(move v, lim)? } catch {
+                    err => {
+                        drop_value_iter(move base)
+                        fail err
+                    },
+                }
+                .Some(move cv)
+            } else {
+                .Some(move v)
+            }
+        },
+        .None => .None,
+    }
+    edit_path_guarded(move base, steps, move checked)?
+}
+
+priv fn path_set(move v: Value, steps: [PathStep], at: u64, move x: Value) -> Value fails { Fault } {
+    edit_path(move v, steps[at..steps.len], .Some(move x))?
+}
+
+priv fn path_del(move v: Value, steps: [PathStep], at: u64) -> Value fails { Fault } {
+    edit_path(move v, steps[at..steps.len], .None)?
+}
+
+@derive(Copy)
+priv enum StepOrder {
+    Less,
+    Equal,
+    Greater,
+    /// NaN ties stop comparison immediately; `sorted_paths`'s stable sort keeps deterministic input order.
+    NaNTie,
+}
+
+/// jq's order on two path steps: the order of the values they are written as. Two NaNs stop
+/// comparison immediately (matching jq's `jv_cmp`) so later steps do not reorder NaN paths.
+priv fn step_order(a: PathStep, b: PathStep) -> StepOrder {
+    if a is .Key { name } && b is .Key { name: other } {
+        return match std.text.cmp(name, other) {
+            .Less => .Less,
+            .Equal => .Equal,
+            .Greater => .Greater,
+        }
+    }
+    if a is .Idx { at, spelling } && b is .Idx { at: other, spelling: other_spelling } {
+        if at < other { return .Less }
+        if at > other { return .Greater }
+        if spelling is .None && other_spelling is .None { return .Equal }
+    }
+    if a is .NaN && b is .NaN { return .NaNTie }
+    let va = path_step_value(a)
+    let vb = path_step_value(b)
+    let ord: StepOrder = match value_cmp_at(va, vb, 0, .Relation) {
+        .Equal => .Equal,
+        .Greater => .Greater,
+        .Less => if value_cmp_at(vb, va, 0, .Relation) is .Less { .NaNTie } else { .Less },
+    }
+    drop_value_iter(move va)
+    drop_value_iter(move vb)
+    ord
+}
+
+/// jq's `==` on two path steps. NaN ties in [[step_order]] but never equals itself,
+/// so two slices with a NaN bound stay separate deletions.
+priv fn step_eq(a: PathStep, b: PathStep) -> bool {
+    if a is .Key { name } && b is .Key { name: other } { return name == other }
+    if a is .Idx { at, spelling } && b is .Idx { at: other, spelling: other_spelling } {
+        if at != other { return false }
+        if spelling is .None && other_spelling is .None { return true }
+    }
+    let va = path_step_value(a)
+    let vb = path_step_value(b)
+    let eq = value_eq(va, vb)
+    drop_value_iter(move va)
+    drop_value_iter(move vb)
+    eq
+}
+
+/// How many leading steps two paths share.
+priv fn shared_steps(a: Path, b: Path) -> u64 {
+    let n = std.num.min(a.steps.len(), b.steps.len())
+    for i in 0..n {
+        if !step_eq(a.steps[i], b.steps[i]) { return i }
+    }
+    n
+}
+
+priv fn path_cmp(a: Path, b: Path) -> Ordering {
+    for i in 0..std.num.min(a.steps.len(), b.steps.len()) {
+        match step_order(a.steps[i], b.steps[i]) {
+            .Less => return .Less,
+            .Greater => return .Greater,
+            .NaNTie => return .Equal,
+            .Equal => (),
+        }
+    }
+    Ord.cmp(a.steps.len(), b.steps.len())
+}
+
+/// `paths` in jq's order, without those an earlier path already covers: deleting a prefix
+/// deletes everything below it, and jq never looks there.
+priv fn sorted_paths(move paths: Vec<Path>) -> Vec<Path> {
+    paths.sort_by { a, b => path_cmp(a, b) }
+    let kept = 0u64
+    for i in 0..paths.len() {
+        if kept != 0 && shared_steps(paths[kept - 1], paths[i]) == paths[kept - 1].steps.len() { continue }
+        if kept != i { paths.swap(kept, i) }
+        kept += 1
+    }
+    paths.truncate(kept)
+    move paths
+}
+
+/// One container `delete_paths` is inside: `ordered[next..end]` are the paths below it still to
+/// apply, `at` is the step that names its keys, and `frames` put it back into its parent.
+priv struct DeletionLevel {
+    priv at: u64,
+    priv next: u64,
+    priv end: u64,
+    priv leaves: Vec<u64> = [],
+    priv frames: buf<WriteFrame>,
+}
+
+/// jq's `delpaths`. At each container the deletions below its keys run first, in key order, then
+/// its own keys go all at once against what is left: a slice edited by a longer path has already
+/// shrunk when `.[:-1]` or `.[-1]` is resolved. The levels are explicit, so a deep document
+/// cannot overflow the native stack.
+priv fn delete_paths(move base: Value, move paths: Vec<Path>) -> Value fails { Fault } {
+    for path in paths {
+        if path.steps.len() > MAX_TREE_DEPTH {
+            drop_value_iter(move base)
+            fail runtime("Path too deep")
+        }
+    }
+    let ordered = sorted_paths(move paths)
+    if ordered.len() == 1 { return path_del(move base, ordered[0].steps.view_of(), 0)? }
+    let node = move base
+    let levels = std.buf.one(DeletionLevel { at: 0, next: 0, end: ordered.len(), frames: std.buf.new<WriteFrame>() })
+    defer {
+        while levels.len() > 0 {
+            let level = levels.pop()
+            drop_write_frames_iter(mut level.frames)
+        }
+    }
+    while levels.len() > 0 {
+        let level = levels.pop()
+        let at = level.at
+        let first = level.next
+        if first == level.end {
+            defer { drop_write_frames_iter(mut level.frames) }
+            node = remove_keys(move node, ordered, level.leaves, at)?
+            if levels.len() > 0 {
+                let from = levels.get(levels.len() - 1).at
+                node = restore_path(ordered[level.end - 1].steps.view_of()[from..at], mut level.frames, .Some(move node))?
+            }
+            continue
+        }
+        let steps = ordered[first].steps.view_of()
+        let next = first + 1
+        while next < level.end && step_eq(steps[at], ordered[next].steps[at]) { next += 1 }
+        level.next = next
+        let is_leaf = steps.len() == at + 1
+        if is_leaf { level.leaves.push(first) }
+        levels.push(move level)
+        if is_leaf { continue }
+        if next == first + 1 {
+            node = path_del(move node, steps, at)?
+            continue
+        }
+        let below = shared_steps(ordered[first], ordered[next - 1])
+        let frames = std.buf.new<WriteFrame>()
+        defer { drop_write_frames_iter(mut frames) }
+        node = take_path(move node, steps[at..below], mut frames, .Descend)?
+        if node is .Null {
+            // Nothing to delete below a null: put it back, or leave a missing key missing.
+            node = restore_path(steps[at..below + 1], mut frames, .None)?
+            continue
+        }
+        levels.push(DeletionLevel { at: below, next: first, end: next, frames: std.mem.replace(mut frames, std.buf.new<WriteFrame>()) })
+    }
+    move node
+}
+
+/// Deletes the keys `ordered[leaves[..]].steps[at]` from `owner`, all resolved before any goes.
+priv fn remove_keys(
+    move owner: Value,
+    ordered: Vec<Path>,
+    leaves: Vec<u64>,
+    at: u64,
+) -> Value fails { Fault } {
+    if leaves.len() == 0 { return move owner }
+    for leaf in leaves {
+        try { check_removal(owner, ordered[leaf].steps[at])? } catch {
+            err => { drop_value_iter(move owner); fail err },
+        }
+    }
+    let size = match owner {
+        .List { items } => items.len(),
+        .Object(obj) => obj.keys.len(),
+        _ => return move owner,
+    }
+    let doomed = Vec.filled(size, false)
+    // Lazy difference array keeps overlapping `.Range` deletions O(M + N) instead of O(M * N).
+    let range_delta: Vec<i64> = []
+    for leaf in leaves {
+        match ordered[leaf].steps[at] {
+            .Key { name } => if owner is .Object(obj) && json_obj_find_idx(obj, name) is .Some(i) { doomed[i] = true },
+            .Idx { at: index, .. } => if resolve_index(size, index) is .Some(i) { doomed[i] = true },
+            .Range { start, end, .. } => {
+                let n = size.to_i64()
+                let lo = resolve_slice_lo(start, n)
+                let hi = resolve_slice_hi(end, n)
+                if lo < hi {
+                    if range_delta.is_empty() { range_delta = Vec.filled(size + 1, 0i64) }
+                    range_delta[lo.to_u64()] += 1
+                    range_delta[hi.to_u64()] -= 1
+                }
+            },
+            .NaN | .Raw => (),
+        }
+    }
+    if !range_delta.is_empty() {
+        let active: i64 = 0
+        for i in 0..size {
+            active += range_delta[i]
+            if active > 0 { doomed[i] = true }
+        }
+    }
+    match move owner {
+        .Object(obj) => {
+            let ks = move obj.keys
+            let vs = move obj.values
+            let kept = 0u64
+            for i in 0..size {
+                if doomed[i] { continue }
+                if kept != i { ks.swap(kept, i) }
+                kept += 1
+            }
+            ks.truncate(kept)
+            drop_marked(mut vs, doomed)
+            object_of(move ks, move vs)
+        },
+        .List { items } => {
+            let vs = move items
+            drop_marked(mut vs, doomed)
+            list_of(move vs)
+        },
+        other => move other,
+    }
+}
+
+priv fn drop_marked(mut values: buf<Value>, doomed: Vec<bool>) {
+    let kept = 0u64
+    for i in 0..values.len() {
+        if doomed[i] { drop_value_iter(take_slot_null(mut values, i)); continue }
+        if kept != i { values.swap(kept, i) }
+        kept += 1
+    }
+    values.truncate(kept)
+}

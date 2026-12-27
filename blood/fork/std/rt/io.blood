@@ -1,0 +1,198 @@
+/// std: the `dbg(x)` diagnostic seam, written in Blood.
+///
+/// `dbg(x)` evaluates `x` once, borrows it to `std.Show.show` into one buffer, writes
+/// `file:line: <x>\n` to stderr, and returns `x` moved unchanged. It needs no `Stdio` capability
+/// and no `needs`: the write is a private extern the runtime provides for itself. The
+/// location is the emitter's located site, which `--dev` and `--symbols` builds carry; a default
+/// test binary writes the value alone. Release builds skip `std.Show.show(x)` and the write (still
+/// evaluating and returning `x` unchanged), and `blood build` / `--emit-ir` emit
+/// `warning[dbg_in_release]`.
+/// The user-facing names sit in `std`; external dependencies may not call or coerce `std.dbg`
+/// (`dbg_in_external`; accept `needs { std.Log }` instead). The raw write sits in `std.rt`,
+/// which only std and the compiler may name.
+namespace std.rt;
+
+/// The C `write` call the runtime's diagnostics make on POSIX. `shareable`: `write(2)` is
+/// MT-Safe, so `dbg` works inside a `fork` or `par_map` worker. `std.rt` is the only namespace
+/// that may name it, and [[blood_rt_diag_write]] provides it itself, so a call site adds no
+/// `needs`.
+///
+/// The buffer is a `[u8]` slice, not a `(ptr: u64, len: u64)` pair, so this declaration is the one
+/// `declare i64 @write(i32, ptr, i64)` the trap prelude and `std.os.FdAtSys.write` already emit:
+/// a second `@write` shape in one shard is a `conflicting shard record: @write` refusal.
+@target(os: "linux", os: "macos")
+priv shareable extern service RtDiag {
+    fn write(fd: i32, buf: [u8]) -> i64 = "write";
+}
+
+/// A borrow token for the static bytes a diagnostic writes: `addr` and `bytes` name the range.
+/// Passing one keeps the slice from outliving the image's read-only data.
+@derive(Copy)
+priv struct DiagBytes { addr: u64, bytes: u64 }
+
+/// Borrows the `len` bytes at `addr` as a `[u8]` slice owned by `own`, exactly as
+/// [[std.ReadMap.view_of]] does for a mapped file.
+@overflow(trap)
+priv fn diag_slice(own: DiagBytes, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+/// Raw POSIX `write(fd, ptr, len)` sharing [[RtDiag]]'s single `@write` declaration.
+pub fn std.rt.rt_write_fd(fd: i32, ptr: u64, len: u64) -> i64 {
+    if std.os.target_os() >= 2u8 || len == 0u64 || ptr == 0u64 { return 0i64 }
+    let bytes: [u8] = diag_slice(DiagBytes { addr: ptr, bytes: len }, ptr, len)
+    provide { RtDiag } { RtDiag.write(fd, bytes) }
+}
+
+/// `STD_ERROR_HANDLE`: the Win32 standard-error handle `GetStdHandle` takes.
+priv const WIN_STD_ERROR_HANDLE: i32 = -12i32;
+
+/// Writes the `len` bytes at `ptr` to stderr: the one leaf `dbg` reaches the host by. POSIX
+/// writes descriptor `2`; Windows asks for `STD_ERROR_HANDLE` and calls `WriteFile` (a console
+/// handle keeps its ANSI bytes, so no wide re-encoding is needed for a diagnostic); a
+/// freestanding `wasm32` image has no stderr and returns without touching the host at all.
+pub fn blood_rt_diag_write(ptr: u64, len: u64) {
+    if len == 0u64 || ptr == 0u64 {
+        ()
+    } else if std.os.target_os() == 2u8 {
+        let cap: u32 = if len > 4_294_967_295u64 { 4_294_967_295u32 } else { len.to_u32() }
+        let wrote: Option<WinU32Out> = std.rt.win_u32_out_some()
+        let _ = provide { std.rt.WinKernelSys } {
+            let handle: Option<WinPtr> = std.rt.WinKernelSys.get_std_handle(WIN_STD_ERROR_HANDLE)
+            std.rt.WinKernelSys.write_file(
+                handle,
+                std.rt.win_opt_ptr(ptr),
+                cap,
+                mut wrote,
+                Option.None,
+            )
+        };
+        ()
+    } else if std.os.target_os() == 3u8 {
+        ()
+    } else {
+        let bytes: [u8] = diag_slice(DiagBytes { addr: ptr, bytes: len }, ptr, len)
+        let _ = provide { RtDiag } { RtDiag.write(2i32, bytes) };
+        ()
+    }
+}
+
+/// The `expr` word an emitter's located site record carries (`SITE_LOCATED_EXPR` beside
+/// `intern_located_site`): `{ i32 fn_off, i32 -2, i32 loc_off }` points at a `"file:line"` C
+/// string. Any other value is an unlocated site and prints no location.
+pub const SITE_LOCATED: i32 = -2i32
+
+/// The little-endian 32-bit word at `base + off`, read as four bytes. A site record's fields are
+/// `i32` and an unlocated record is only 8 bytes (`{ i32 fn_off, i32 expr }`), so an 8-byte load
+/// of the `expr` word would read 4 bytes past a 12-byte global's end — and past an unlocated
+/// global's mapping. Four byte loads never do.
+priv fn diag_u32(base: u64, off: u64) -> u32 {
+    let b0: u32 = rt_load_u8(base, off).to_u32()
+    let b1: u32 = rt_load_u8(base, off + 1u64).to_u32()
+    let b2: u32 = rt_load_u8(base, off + 2u64).to_u32()
+    let b3: u32 = rt_load_u8(base, off + 3u64).to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// The `file:line` text a located site names, as `(ptr, len)`, or `(0, 0)` when the site is not
+/// located. `0` and an odd tag are unlocated: a freestanding `wasm32` Release build interns a
+/// compact site tag (a small odd integer) instead of an address, so it must never be read as a
+/// record. The record's `loc_off` is a signed 32-bit distance, so the add wraps.
+@overflow(wrap)
+priv fn diag_location(site: u64) -> (u64, u64) {
+    if site == 0u64 || (site & 1u64) != 0u64 { return (0u64, 0u64) }
+    let expr_bits: u32 = diag_u32(site, 4u64)
+    if expr_bits.to_i32() != SITE_LOCATED { return (0u64, 0u64) }
+    let off: i32 = diag_u32(site, 8u64).to_i32()
+    let base: u64 = site + off.to_i64().to_u64()
+    let n: u64 = 0u64
+    loop {
+        if rt_load_u8(base, n) == 0u8 { break }
+        n = n + 1u64
+    }
+    (base, n)
+}
+
+/// The writes that make up one diagnostic line: the first `count` entries of `ptrs` and `lens`, in
+/// order. `ptrs` borrow the site's location, the caller's text, static literals or `buf`, so the
+/// caller keeps the site and the text live until the last write. `buf` is the heap block a
+/// coalesced line was built in, which the caller passes to `rt_free` after that write, or `0`.
+@derive(Copy)
+priv struct DiagChunks { ptrs: [u64; 4], lens: [u64; 4], count: u64, buf: u64 }
+
+/// Writes `<location>: <text>\n` to stderr. The location is `site`'s `file:line` when the emitter
+/// attached a located record (`--dev` and `--symbols` builds carry sources; a release or test
+/// binary's sites are unlocated), and a site with no location writes just `<text>\n`. The formatted
+/// line is coalesced into one buffer and issued as a single [[blood_rt_diag_write]] call, so
+/// concurrent `fork` `dbg` lines do not interleave across separate writes; if allocation fails it
+/// falls back to unbuffered writes. `wasm32` has no stderr and writes nothing.
+pub fn std.rt.diag_write(site: u64, text: str) {
+    if std.os.target_os() == 3u8 { return }
+    let (tp, tl, _to) = rt_str_parts(text)
+    let chunks = diag_prepare(site, tp, tl)
+    defer { if chunks.buf != 0u64 { rt_free(chunks.buf) } }
+    for i in 0u64..4u64 {
+        if i < chunks.count { blood_rt_diag_write(chunks.ptrs[i], chunks.lens[i]) }
+    }
+}
+
+/// Formats [[std.rt.diag_write]]'s line for the `tl` text bytes at `tp` into one heap buffer, or
+/// returns [[diag_unbuffered_chunks]] when the length overflows or allocation fails. It takes the
+/// text's parts, not a `str`: a string of at most 23 bytes can live inline in its own cell, and a
+/// pointer into this function's cell would dangle in the returned chunks.
+@overflow(trap)
+priv fn diag_prepare(site: u64, tp: u64, tl: u64) -> DiagChunks {
+    let (lp, ln) = diag_location(site)
+    let has_loc: bool = ln != 0u64
+    let loc_ok: bool = !has_loc || ln <= std.u64.MAX - 2u64
+    let prefix: u64 = if has_loc && loc_ok { ln + 2u64 } else { 0u64 }
+    let room: u64 = if prefix <= std.u64.MAX - 1u64 { (std.u64.MAX - 1u64) - prefix } else { 0u64 }
+    let ok_len: bool = loc_ok && prefix <= std.u64.MAX - 1u64 && tl <= room
+    if ok_len {
+        let total: u64 = prefix + tl + 1u64
+        let buf: u64 = rt_alloc(total)
+        if buf != 0u64 {
+            if has_loc {
+                rt_memcpy(buf, 0u64, lp, 0u64, ln)
+                rt_store_u8(buf, ln, 58u8)
+                rt_store_u8(buf, ln + 1u64, 32u8)
+            }
+            if tl != 0u64 { rt_memcpy(buf, prefix, tp, 0u64, tl) }
+            rt_store_u8(buf, prefix + tl, 10u8)
+            return DiagChunks { ptrs: [buf, 0u64, 0u64, 0u64], lens: [total, 0u64, 0u64, 0u64], count: 1u64, buf: buf }
+        }
+    }
+    diag_unbuffered_chunks(lp, ln, tp, tl)
+}
+
+/// Unbuffered fallback for [[diag_prepare]]: location, `": "`, text and `"\n"` as separate chunks,
+/// or text and `"\n"` alone when `ln` is `0`. The two literals are static bytes, so their pointers
+/// outlive this call.
+priv fn diag_unbuffered_chunks(lp: u64, ln: u64, tp: u64, tl: u64) -> DiagChunks {
+    let (np, nl, _no) = rt_str_parts("\n")
+    if ln == 0u64 {
+        return DiagChunks { ptrs: [tp, np, 0u64, 0u64], lens: [tl, nl, 0u64, 0u64], count: 2u64, buf: 0u64 }
+    }
+    let (cp, cl, _co) = rt_str_parts(": ")
+    DiagChunks { ptrs: [lp, cp, tp, np], lens: [ln, cl, tl, nl], count: 4u64, buf: 0u64 }
+}
+
+namespace std;
+
+/// The `dbg(..)` call's own site: an `@intrinsic("site_here")` the resolver places at the call's
+/// span, so a located non-release (`--dev` or `blood test --symbols`) build bakes `file:line`
+/// there and `dbg` prints it (release builds strip `dbg` even when `--symbols` is passed).
+/// Only an immediate site argument may use this intrinsic; its native address is never a
+/// general-purpose `u64` value.
+pub fn std.dbg_site() -> u64 = @intrinsic("site_here");
+
+/// `dbg(x)`: evaluate `x` once, show it through `std.Show` into one buffer, write
+/// `file:line: <x>\n` to stderr, and return `x` moved unchanged. No clone, no `needs`. Only a
+/// `--dev` or `--symbols` build bakes the located site; a default test binary writes `<x>\n`.
+/// Release builds skip `std.Show.show(x)` and the write (preserving evaluation and return value),
+/// and `blood build` / `--emit-ir` warn via `warning[dbg_in_release]`.
+/// Its site must be supplied directly by [[std.dbg_site]]. External dependencies may not call
+/// `std.dbg` (`dbg_in_external`; accept `needs { std.Log }` instead).
+pub fn std.dbg<T: std.Show + ?Discard>(move x: T, site: u64) -> T {
+    let text: str = std.text.show(x)
+    std.rt.diag_write(site, text)
+    x
+}

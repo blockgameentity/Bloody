@@ -1,0 +1,307 @@
+/// Driver-level tests for `DaemonState` / `WorktreeSlot` and `qv2_run_resident`:
+/// 20-step edit loop parity against cold `qv2_run` (including comment/body edits, repeat no-op
+/// seal hits, separate-file trait impl changes/removals, type errors, scoped checks, `--frozen`
+/// checks and drift, external writer updates, and external `Session.compact`), plus slot/store
+/// isolation, wrong-branch refusal, missing-`HEAD` cleanup, cache cap override, and LRU eviction.
+namespace blood.drive;
+
+priv fn daemon_state_has_slot(state: DaemonState, db: str, branch: str) -> bool {
+    state.slots.contains((db.clone(), branch.clone()))
+}
+
+priv fn daemon_state_store_count(state: DaemonState, db: str, branch: str) -> u64 {
+    let keys = state.slots.keys_view()
+    let vals = state.slots.values_view()
+    for i in 0u64..keys.len() {
+        let (k_db, k_branch) = keys[i]
+        if k_db == db && k_branch == branch { return vals[i].stores.len() }
+    }
+    0u64
+}
+
+/// Runs `qv2_run` against `daemon`, reusing matching resident `Session` and `Cache` entries for
+/// `(inv.db, inv.branch, store_dir)` and returning `daemon` even if an error is propagated via `?`.
+priv fn qv2_run_resident(
+    mut daemon: DaemonState,
+    raw_inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let slot: Option<DaemonState> = .Some(std.mem.replace<DaemonState>(mut daemon, DaemonState {}))
+    defer {
+        let back = std.mem.replace<Option<DaemonState>>(mut slot, .None)
+        if move back is .Some(d) { daemon = move d }
+    }
+    qv2_run_in_resident(mut slot, raw_inv, root, mut lib, identity, mut prof, Qv2RunOpts {})?
+}
+
+priv fn ds_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn ds_inv(move db: str, move branch: str, frozen: bool, move cmd: Command) -> CliInvocation {
+    CliInvocation { db, branch, read_only_store: frozen, format: blood.diag.RenderFormat.Tty, cmd }
+}
+
+priv fn ds_init_project(root: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    std.os.mkdir_all(root)?
+    for sub in ["pkg/a", "pkg/b", "pkg/c"] { std.sys.Fs.make_dir_all("$root/$sub")? }
+    ds_put("$root/package.blood", "Package { name: \"app\" }\n")?
+    ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 1\n}\n")?
+    ds_put("$root/pkg/b/b.blood", "namespace app.b;\n\nimpl app.a.Scale for app.a.Val {\n    fn factor(v: app.a.Val) -> u64 { v.n * 2 }\n}\n\npub fn scaled(v: app.a.Val) -> u64 {\n    app.a.Scale.factor(v)\n}\n")?
+    ds_put("$root/pkg/c/c.blood", "namespace app.c;\n\npub fn entry(x: u64) -> u64 {\n    let v = app.a.Val { n: x }\n    app.a.leaf(v) + app.b.scaled(app.a.Val { n: x })\n}\n")?
+}
+
+test "daemon_state: 20-step edit loop matches cold qv2_run and reuses session and cache" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-daemon-loop")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let res_db = "$dir/res-db"
+        let cold_db = "$dir/cold-db"
+        ds_init_project(root)?
+        let id = k2r_identity()?
+        let daemon = daemon_state_new()
+        defer daemon_state_close(mut daemon)
+        let prof = blood.drive_core.RunProfile.off()
+
+        let base_a = "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 1\n}\n"
+        let base_b = "namespace app.b;\n\nimpl app.a.Scale for app.a.Val {\n    fn factor(v: app.a.Val) -> u64 { v.n * 2 }\n}\n\npub fn scaled(v: app.a.Val) -> u64 {\n    app.a.Scale.factor(v)\n}\n"
+        let base_c = "namespace app.c;\n\npub fn entry(x: u64) -> u64 {\n    let v = app.a.Val { n: x }\n    app.a.leaf(v) + app.b.scaled(app.a.Val { n: x })\n}\n"
+
+        let ext_write_misses: u64 = 0u64
+        let compact_misses: u64 = 0u64
+
+        for step in 0u64..20u64 {
+            let cmd: Command = .Check { names: [] }
+            let frozen = false
+            let run_cold = true
+            let expect_ok = true
+            if step == 0u64 {
+                // Initial cold check.
+                ()
+            } else if step == 1u64 {
+                // Repeat no-op check (seal-hit fast path preserves warm session).
+                ()
+            } else if step == 2u64 {
+                // Comment-only edit.
+                ds_put("$root/pkg/a/a.blood", "// comment\n$base_a")?
+            } else if step == 3u64 {
+                // Leaf body edit.
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 7\n}\n")?
+            } else if step == 4u64 {
+                // Separate-file trait impl body change.
+                ds_put("$root/pkg/b/b.blood", "namespace app.b;\n\nimpl app.a.Scale for app.a.Val {\n    fn factor(v: app.a.Val) -> u64 { v.n * 3 + 1 }\n}\n\npub fn scaled(v: app.a.Val) -> u64 {\n    app.a.Scale.factor(v)\n}\n")?
+            } else if step == 5u64 {
+                // Remove trait impl (type error).
+                ds_put("$root/pkg/b/b.blood", "namespace app.b;\n\npub fn scaled(v: app.a.Val) -> u64 {\n    app.a.Scale.factor(v)\n}\n")?
+                expect_ok = false
+            } else if step == 6u64 {
+                // Restore trait impl (recovery after diverged session rejection).
+                ds_put("$root/pkg/b/b.blood", base_b)?
+            } else if step == 7u64 {
+                // Caller body edit.
+                ds_put("$root/pkg/c/c.blood", "namespace app.c;\n\npub fn entry(x: u64) -> u64 {\n    let v = app.a.Val { n: x }\n    app.a.leaf(v) + app.b.scaled(app.a.Val { n: x }) + 5\n}\n")?
+            } else if step == 8u64 {
+                // Clean `--frozen` check.
+                frozen = true
+            } else if step == 9u64 {
+                // Dirty `--frozen` check refuses drift.
+                ds_put("$root/pkg/c/c.blood", "namespace app.c;\n\npub fn entry(x: u64) -> u64 {\n    let v = app.a.Val { n: x }\n    app.a.leaf(v)\n}\n")?
+                frozen = true
+                expect_ok = false
+            } else if step == 10u64 {
+                // Accept the edit from step 9.
+                ()
+            } else if step == 11u64 {
+                // External writer advances `res_db` behind the daemon's back.
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 11\n}\n")?
+                let ext = qv2_run(ds_inv(res_db.clone(), "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+                assert ext.code == 0u8
+                ext_write_misses = daemon_state_stats(daemon).session_misses
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 12\n}\n")?
+            } else if step == 12u64 {
+                // External `Session.compact` bumps checkpoint incarnation without moving head.
+                let ext_s = blood.store_v2.recover_tip(k2_store_dir(res_db))?
+                let cuts = blood.store_v2.Cuts {}
+                let _ = ext_s.compact(mut cuts)?
+                compact_misses = daemon_state_stats(daemon).session_misses
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 13\n}\n")?
+            } else if step == 13u64 {
+                // Scoped check against a single file.
+                cmd = .Check { names: ["pkg/a/a.blood"] }
+            } else if step == 14u64 {
+                // Repeat scoped check (scoped repeat-hit fast path).
+                cmd = .Check { names: ["pkg/a/a.blood"] }
+            } else if step == 15u64 {
+                // Signature change causing caller error.
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val, extra: u64) -> u64 {\n    v.n + extra\n}\n")?
+                expect_ok = false
+            } else if step == 16u64 {
+                // Update caller to match new signature.
+                ds_put("$root/pkg/c/c.blood", "namespace app.c;\n\npub fn entry(x: u64) -> u64 {\n    app.a.leaf(app.a.Val { n: x }, 2)\n}\n")?
+            } else if step == 17u64 {
+                // Revert all three files to base.
+                ds_put("$root/pkg/a/a.blood", base_a)?
+                ds_put("$root/pkg/b/b.blood", base_b)?
+                ds_put("$root/pkg/c/c.blood", base_c)?
+            } else if step == 18u64 {
+                // No-op `load --stage-only` on already-clean head (exercises stage-only return path).
+                cmd = .Load { dir: ".", mode: .StageOnly }
+                run_cold = false
+            } else {
+                // Final edit verifying daemon stayed live after `stage-only`.
+                ds_put("$root/pkg/a/a.blood", "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 20\n}\n")?
+            }
+
+            let res = qv2_run_resident(mut daemon, ds_inv(res_db.clone(), "main", frozen, cmd.clone()), root, mut QueryStd {}, id, mut prof)?
+            if expect_ok { assert res.code == 0u8 } else { assert res.code == 1u8 }
+            if step == 11u64 {
+                assert daemon_state_stats(daemon).session_misses > ext_write_misses
+            }
+            if step == 12u64 {
+                assert daemon_state_stats(daemon).session_misses > compact_misses
+            }
+            if run_cold {
+                let cold = qv2_run(ds_inv(cold_db.clone(), "main", frozen, cmd), root, mut QueryStd {}, id, mut prof)?
+                assert res.code == cold.code && res.text == cold.text
+            } else {
+                let cold_st = qv2_run(ds_inv(cold_db.clone(), "main", frozen, cmd), root, mut QueryStd {}, id, mut prof)?
+                assert res.code == cold_st.code
+            }
+        }
+
+        let st = daemon_state_stats(daemon)
+        assert st.session_hits >= 10u64
+        assert st.cache_hits >= 5u64
+        assert daemon_state_slot_count(daemon) == 1u64
+        assert daemon_state_store_count(daemon, res_db, "main") == 1u64
+
+        daemon_state_close(mut daemon)
+        assert daemon_state_slot_count(daemon) == 0u64
+        assert daemon_state_stats(daemon) == st
+    }
+}
+
+test "daemon_state: slot isolation, wrong branch, missing head, cap override, and LRU eviction" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-daemon-slots")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        ds_init_project(root)?
+        let id = k2r_identity()?
+        let daemon = daemon_state_new()
+        defer daemon_state_close(mut daemon)
+        let prof = blood.drive_core.RunProfile.off()
+
+        let db_a = "$dir/db-a"
+        let db_b = "$dir/db-b"
+        let r_a = qv2_run_resident(mut daemon, ds_inv(db_a.clone(), "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert r_a.code == 0u8
+        let r_b = qv2_run_resident(mut daemon, ds_inv(db_b.clone(), "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert r_b.code == 0u8
+        assert daemon_state_slot_count(daemon) == 2u64
+
+        // Wrong branch against `db_a` fails cleanly (`code == 2`) without corrupting the `"main"`
+        // slot or inserting a phantom `(db_a, "other")` slot.
+        let wrong = qv2_run_resident(mut daemon, ds_inv(db_a.clone(), "other", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert wrong.code == 2u8 && wrong.text.contains("another branch")
+        assert daemon_state_slot_count(daemon) == 2u64 && !daemon_state_has_slot(daemon, db_a, "other")
+        let hits_before = daemon_state_stats(daemon).session_hits
+        let ok_again = qv2_run_resident(mut daemon, ds_inv(db_a.clone(), "main", true, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert ok_again.code == 0u8 && daemon_state_stats(daemon).session_hits == hits_before + 1u64
+
+        // Deleting `HEAD` causes `--frozen` to report missing head, clears stale resident state
+        // (retiring the now-empty slot), and a subsequent unfrozen `check` cleanly re-initializes.
+        let store_b = k2_store_dir(db_b)
+        std.os.remove_all(store_b)?
+        let miss = qv2_run_resident(mut daemon, ds_inv(db_b.clone(), "main", true, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert miss.code == 1u8 && miss.text.contains("--read-only-store needs an accepted head")
+        assert daemon_state_slot_count(daemon) == 1u64
+        let reinit = qv2_run_resident(mut daemon, ds_inv(move db_b, "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert reinit.code == 0u8 && daemon_state_slot_count(daemon) == 2u64
+
+        // Parse/capture syntax error returns `owner` undiverged so the recovery check hits cleanly.
+        let valid_a = "namespace app.a;\n\npub trait Scale {\n    fn factor(v: Self) -> u64\n}\n\npub struct Val {\n    n: u64\n}\n\npub fn leaf(v: Val) -> u64 {\n    v.n + 99\n}\n"
+        ds_put("$root/pkg/a/a.blood", "namespace app.a;\npub fn broken( {\n")?
+        let hits_pre_syn = daemon_state_stats(daemon).session_hits
+        let syn_err = qv2_run_resident(mut daemon, ds_inv(db_a.clone(), "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert syn_err.code == 1u8 && daemon_state_stats(daemon).session_hits == hits_pre_syn + 1u64
+        // Cache cap override propagates to active and future stores; syntax recovery hits session.
+        daemon_state_set_cache_cap_bytes(mut daemon, 4096u64)
+        ds_put("$root/pkg/a/a.blood", valid_a)?
+        let post_cap = qv2_run_resident(mut daemon, ds_inv(db_a.clone(), "main", false, .Check { names: [] }), root, mut QueryStd {}, id, mut prof)?
+        assert post_cap.code == 0u8 && daemon_state_stats(daemon).session_hits == hits_pre_syn + 2u64
+
+        // Multiple non-empty `store_dir`s coexist in one `WorktreeSlot` (e.g. `.BranchGreen` + `.Selection`).
+        let store_a = k2_store_dir(db_a)
+        let sel_dir = "$db_a/k2-cache/image/cursor"
+        let sel_r = daemon_state_take_store(mut daemon, db_a, "main", sel_dir)
+        let sel_s = blood.query.QuerySession.open(store_a)?
+        assert blood.query.ResidentState.put_session(mut sel_r, move sel_s)
+        daemon_state_put_store(mut daemon, db_a, "main", sel_dir, move sel_r)
+        assert daemon_state_store_count(daemon, db_a, "main") == 2u64
+
+        // Empty `db`, empty `store_dir`, or empty `ResidentState` is retired without inserting a
+        // slot, keeping stats monotonic.
+        daemon_state_close(mut daemon)
+        let misses_pre_empty = daemon_state_stats(daemon).session_misses
+        let tmp_empty = blood.query.ResidentState.new()
+        let _ = blood.query.ResidentState.take_session(mut tmp_empty, "")
+        daemon_state_put_store(mut daemon, "/valid-db", "main", "/valid-db/k2", move tmp_empty)
+        let tmp_no_db = blood.query.ResidentState.new()
+        let _ = blood.query.ResidentState.take_session(mut tmp_no_db, "")
+        let s_no_db = blood.query.QuerySession.open(store_a)?
+        assert blood.query.ResidentState.put_session(mut tmp_no_db, move s_no_db)
+        daemon_state_put_store(mut daemon, "", "main", "/x", move tmp_no_db)
+        let tmp_no_store = blood.query.ResidentState.new()
+        let _ = blood.query.ResidentState.take_session(mut tmp_no_store, "")
+        let s_no_store = blood.query.QuerySession.open(store_a)?
+        assert blood.query.ResidentState.put_session(mut tmp_no_store, move s_no_store)
+        daemon_state_put_store(mut daemon, "/valid-db", "main", "", move tmp_no_store)
+        assert daemon_state_slot_count(daemon) == 0u64
+        assert daemon_state_stats(daemon).session_misses == misses_pre_empty + 3u64
+
+        // Slot LRU eviction: fill `MAX_DAEMON_SLOTS` with non-empty entries, touch slot 0, then
+        // insert one more -> slot 1 is evicted while slot 0 remains, and stats stay monotonic.
+        let misses_pre_slots = daemon_state_stats(daemon).session_misses
+        for i in 0u64..MAX_DAEMON_SLOTS {
+            let db = "/lru-db-$i"
+            let r = daemon_state_take_store(mut daemon, db, "main", "$db/k2")
+            let _ = blood.query.ResidentState.take_session(mut r, "")
+            let s = blood.query.QuerySession.open(store_a)?
+            assert blood.query.ResidentState.put_session(mut r, move s)
+            daemon_state_put_store(mut daemon, db, "main", "$db/k2", move r)
+        }
+        assert daemon_state_slot_count(daemon) == MAX_DAEMON_SLOTS
+        let touched = daemon_state_take_store(mut daemon, "/lru-db-0", "main", "/lru-db-0/k2")
+        daemon_state_put_store(mut daemon, "/lru-db-0", "main", "/lru-db-0/k2", move touched)
+        let extra = daemon_state_take_store(mut daemon, "/lru-db-extra", "main", "/lru-db-extra/k2")
+        let _ = blood.query.ResidentState.take_session(mut extra, "")
+        let extra_s = blood.query.QuerySession.open(store_a)?
+        assert blood.query.ResidentState.put_session(mut extra, move extra_s)
+        daemon_state_put_store(mut daemon, "/lru-db-extra", "main", "/lru-db-extra/k2", move extra)
+        assert daemon_state_slot_count(daemon) == MAX_DAEMON_SLOTS
+        assert daemon_state_has_slot(daemon, "/lru-db-0", "main")
+        assert !daemon_state_has_slot(daemon, "/lru-db-1", "main")
+        assert daemon_state_has_slot(daemon, "/lru-db-extra", "main")
+        assert daemon_state_stats(daemon).session_misses == misses_pre_slots + MAX_DAEMON_SLOTS + 1u64
+
+        // Per-slot store LRU cap.
+        let misses_pre_stores = daemon_state_stats(daemon).session_misses
+        for j in 0u64..(MAX_SLOT_STORES + 2u64) {
+            let sdir = "/lru-db-0/s-$j"
+            let r = daemon_state_take_store(mut daemon, "/lru-db-0", "main", sdir)
+            let _ = blood.query.ResidentState.take_session(mut r, "")
+            let s = blood.query.QuerySession.open(store_a)?
+            assert blood.query.ResidentState.put_session(mut r, move s)
+            daemon_state_put_store(mut daemon, "/lru-db-0", "main", sdir, move r)
+        }
+        assert daemon_state_store_count(daemon, "/lru-db-0", "main") == MAX_SLOT_STORES
+        assert daemon_state_stats(daemon).session_misses == misses_pre_stores + MAX_SLOT_STORES + 2u64
+    }
+}

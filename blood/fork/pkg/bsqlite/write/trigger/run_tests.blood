@@ -1,0 +1,393 @@
+namespace bsqlite
+
+test "trigger UPDATE and INSERT subqueries match SQLite across NEW, OLD, and reopen" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("""
+            CREATE TABLE parent (id TEXT PRIMARY KEY, state TEXT NOT NULL, pos INT NOT NULL);
+            CREATE TABLE queue (
+                parent_id TEXT NOT NULL, row_id TEXT NOT NULL, pos INT NOT NULL,
+                PRIMARY KEY (parent_id, row_id)
+            );
+            CREATE TABLE child (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+            CREATE TABLE grand (id TEXT PRIMARY KEY, child_id TEXT NOT NULL);
+            CREATE TABLE audit (tag TEXT NOT NULL, val INT);
+            CREATE TRIGGER t_child AFTER INSERT ON child FOR EACH ROW BEGIN
+                UPDATE parent SET pos = pos + 1 WHERE id = NEW.parent_id AND state = 'active';
+                UPDATE queue
+                    SET pos = (SELECT pos FROM parent WHERE id = NEW.parent_id AND state = 'active')
+                    WHERE parent_id = NEW.parent_id AND row_id = NEW.id
+                      AND EXISTS (SELECT 1 FROM parent
+                                  WHERE id = NEW.parent_id AND state = 'active');
+                INSERT INTO queue (parent_id, row_id, pos)
+                    SELECT id, NEW.id, pos FROM parent
+                    WHERE id = NEW.parent_id AND state = 'active'
+                      AND NOT EXISTS (SELECT 1 FROM queue
+                                      WHERE parent_id = NEW.parent_id AND row_id = NEW.id);
+            END;
+            CREATE TRIGGER t_grand AFTER INSERT ON grand BEGIN
+                UPDATE parent SET pos = pos + 10
+                    WHERE id = (SELECT parent_id FROM child WHERE id = NEW.child_id);
+                INSERT INTO audit VALUES (NEW.id,
+                    (SELECT pos FROM parent WHERE id = (
+                        SELECT parent_id FROM child WHERE id = NEW.child_id)));
+            END;
+            CREATE TRIGGER t_del AFTER DELETE ON child BEGIN
+                INSERT INTO audit (tag, val)
+                    SELECT 'del:' || OLD.id, pos FROM parent
+                    WHERE id = OLD.parent_id
+                      AND OLD.parent_id IN (SELECT id FROM parent WHERE state = 'active');
+            END;
+            INSERT INTO parent VALUES ('p1', 'active', 0), ('p2', 'paused', 0);
+            INSERT INTO queue VALUES ('p1', 'c0', 0);
+            INSERT INTO child VALUES ('c0', 'p1'), ('c1', 'p1'), ('c2', 'p2');
+        """)?
+        // Reopen via a separate write_test_script call to verify stored trigger reload.
+        let got = write_test_script("""
+            INSERT INTO grand VALUES ('g1', 'c1');
+            DELETE FROM child WHERE id IN ('c0', 'c2');
+            SELECT id, pos FROM parent ORDER BY id;
+            SELECT parent_id, row_id, pos FROM queue ORDER BY parent_id, row_id;
+            SELECT tag, val FROM audit ORDER BY rowid;
+        """)?
+        assert got == "p1\t12\np2\t0\np1\tc0\t1\np1\tc1\t2\ng1\t12\ndel:c0\t12\n"
+    }
+}
+
+test "trigger UPDATE evaluates SET subquery once and skips it on zero matching rows" {
+    provide { std.sys.MemFs } {
+        let got = write_test_script("""
+            CREATE TABLE m (id INT PRIMARY KEY, x INT);
+            CREATE TABLE kick (k INT);
+            INSERT INTO m VALUES (1, 10), (2, 20);
+            CREATE TRIGGER tm AFTER INSERT ON kick BEGIN
+                UPDATE m SET x = (SELECT max(x) + 1 FROM m);
+            END;
+            INSERT INTO kick VALUES (1);
+            SELECT id, x FROM m ORDER BY id;
+            CREATE TRIGGER tm_in AFTER UPDATE ON kick BEGIN
+                UPDATE m SET x = (id IN (SELECT k FROM kick));
+            END;
+            UPDATE kick SET k = 2;
+            SELECT id, x FROM m ORDER BY id;
+            CREATE TABLE mt (id TEXT PRIMARY KEY, f INT);
+            CREATE TABLE tk (s TEXT);
+            INSERT INTO mt VALUES ('alpha', 0), ('beta', 0);
+            CREATE TRIGGER tmt AFTER INSERT ON tk BEGIN
+                UPDATE mt SET f = (id IN (SELECT s FROM tk));
+            END;
+            INSERT INTO tk VALUES ('beta');
+            SELECT id, f FROM mt ORDER BY id;
+        """)?
+        assert got == "1\t21\n2\t21\n1\t0\n2\t1\nalpha\t0\nbeta\t1\n"
+
+        let db = Database.open_rw("/ov")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE ov (x INT);
+            CREATE TABLE okick (k INT);
+            CREATE TRIGGER tov AFTER INSERT ON okick BEGIN
+                UPDATE ov SET x = (SELECT abs(-9223372036854775808)) WHERE x = NEW.k;
+            END;
+            INSERT INTO okick VALUES (999);
+            INSERT INTO ov VALUES (1);
+        """)?
+        assert (try db.exec("INSERT INTO okick VALUES (1)")) is .Err(.IntegerOverflow)
+        let _ = db.exec("""
+            CREATE TABLE src (x INT);
+            CREATE TABLE dst (x INT);
+            CREATE TABLE ikick (k INT);
+            CREATE TRIGGER tiov AFTER INSERT ON ikick BEGIN
+                INSERT INTO dst SELECT (SELECT abs(-9223372036854775808)) FROM src;
+            END;
+        """)?
+        assert (try db.exec(
+            "INSERT INTO dst SELECT (SELECT abs(-9223372036854775808)) FROM src"
+        )) is .Err(.IntegerOverflow)
+        assert (try db.exec("INSERT INTO ikick VALUES (1)")) is .Err(.IntegerOverflow)
+    }
+}
+
+test "trigger UPDATE and INSERT reject correlated, standalone SELECT, and invalid subqueries" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INT); CREATE TABLE s(id INT, v INT);")?
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        assert (try db.exec(
+            "CREATE TRIGGER z0 AFTER INSERT ON t BEGIN SELECT (SELECT 1); END"
+        )) is .Err(.Unsupported)
+        let _ = db.exec("""
+            CREATE TRIGGER z1 AFTER INSERT ON t BEGIN
+                UPDATE s SET v = (SELECT id FROM t WHERE t.id = s.id);
+            END;
+        """)?
+        assert (try statement_run(mut db, "INSERT INTO t VALUES (1)")) is .Err(.Unsupported)
+        let _ = db.exec("""
+            DROP TRIGGER z1;
+            CREATE TRIGGER z2 AFTER INSERT ON t BEGIN
+                INSERT INTO s SELECT a.id, 1 FROM s AS a
+                    WHERE EXISTS (SELECT 1 FROM t WHERE t.id = a.id);
+            END;
+        """)?
+        assert (try statement_run(mut db, "INSERT INTO t VALUES (1)")) is .Err(.Unsupported)
+        let _ = db.exec("""
+            DROP TRIGGER z2;
+            CREATE TRIGGER z3 AFTER INSERT ON t BEGIN
+                INSERT INTO s SELECT id, 1 FROM s WHERE count(*) IN (SELECT id FROM t);
+            END;
+        """)?
+        assert prepare_error(mut db, "INSERT INTO t VALUES (1)") is .Some(.Unsupported)
+        let _ = db.exec("""
+            DROP TRIGGER z3;
+            CREATE TRIGGER z4 AFTER INSERT ON t BEGIN
+                INSERT INTO s SELECT id, 1 FROM s WHERE EXISTS (SELECT nope FROM t);
+            END;
+        """)?
+        assert (try statement_run(mut db, "INSERT INTO t VALUES (1)")) is .Err(.NotFound)
+        assert (try db.exec("""
+            CREATE TRIGGER z_row AFTER INSERT ON t BEGIN
+                DELETE FROM s WHERE (id, v) IN (SELECT id, id FROM t);
+            END
+        """)) is .Err(.Unsupported)
+    }
+}
+
+test "trigger INSERT subqueries classify USING, TVF, sqlite_schema, FTS5 shadow, and view sources" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/src_outers")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE k(n INT);
+            CREATE TABLE a(id INT, x INT);
+            CREATE TABLE b(id INT, y INT);
+            CREATE TABLE dst(v);
+            CREATE VIEW v AS SELECT id FROM a;
+            CREATE VIRTUAL TABLE ft USING fts5(body);
+        """)?
+        let cases = [
+            "INSERT INTO dst SELECT (SELECT id) FROM a JOIN b USING (id)",
+            "INSERT INTO dst SELECT (SELECT value) FROM json_each('[7]')",
+            "INSERT INTO dst SELECT (SELECT name) FROM sqlite_schema",
+            "INSERT INTO dst SELECT (SELECT id) FROM ft_data",
+            "INSERT INTO dst SELECT (SELECT id) FROM v",
+        ]
+        for body in cases {
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $body; END")?
+            assert (try statement_run(mut db, "INSERT INTO k VALUES (1)")) is .Err(.Unsupported)
+            let _ = db.exec("DROP TRIGGER tr")?
+        }
+    }
+}
+
+test "trigger DML subqueries reject outer true and false columns and aliases" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/truth_outers")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE k(n INT);
+            CREATE TABLE st(id INT, "true" INT, "false" INT);
+            INSERT INTO st VALUES (1, 42, 7);
+            CREATE TABLE one(x INT);
+            INSERT INTO one VALUES (1);
+            CREATE TABLE dt(v INT);
+        """)?
+        let cases = [
+            "INSERT INTO dt SELECT (SELECT true) FROM st",
+            "INSERT INTO dt SELECT (SELECT (SELECT true)) FROM st",
+            "UPDATE st SET id = (SELECT true)",
+            "DELETE FROM st WHERE (SELECT false) = 7",
+            "INSERT INTO dt SELECT 0 AS true FROM one WHERE (SELECT true) = 0",
+        ]
+        for body in cases {
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $body; END")?
+            assert (try statement_run(mut db, "INSERT INTO k VALUES (1)")) is .Err(.Unsupported)
+            let _ = db.exec("DROP TRIGGER tr")?
+        }
+        // A local column named true shadows the outer scope and remains allowed.
+        let _ = db.exec("""
+            CREATE TRIGGER tr_local AFTER INSERT ON k BEGIN
+                INSERT INTO dt SELECT (SELECT true FROM st) FROM st;
+            END;
+            INSERT INTO k VALUES (1);
+        """)?
+        assert connection_int(mut db, "SELECT v FROM dt")? == 42
+        let _ = db.exec("""
+            DROP TRIGGER tr_local;
+            CREATE VIRTUAL TABLE ft_t USING fts5("true");
+            INSERT INTO ft_t VALUES ('99');
+        """)?
+        assert connection_int(mut db, "SELECT (SELECT true FROM ft_t) = '99' FROM st")? == 1
+        assert (try statement_run(mut db, "SELECT (SELECT (SELECT true) FROM ft_t) FROM st"))
+            is .Err(.Unsupported)
+        let fts_nested = [
+            "INSERT INTO dt SELECT (SELECT (SELECT true) FROM ft_t) FROM st",
+            "DELETE FROM st WHERE (SELECT (SELECT true) FROM ft_t) = '99'",
+        ]
+        for body in fts_nested {
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $body; END")?
+            assert (try statement_run(mut db, "INSERT INTO k VALUES (1)")) is .Err(.Unsupported)
+            let _ = db.exec("DROP TRIGGER tr")?
+        }
+        let _ = db.exec("""
+            CREATE TRIGGER tr_fts AFTER INSERT ON k BEGIN
+                DELETE FROM st WHERE (SELECT true FROM ft_t) = '99';
+            END;
+            INSERT INTO k VALUES (2);
+        """)?
+        assert connection_int(mut db, "SELECT count(*) FROM st")? == 0
+    }
+}
+
+test "trigger UPDATE and INSERT WHERE subqueries propagate overflow without deferring" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/where_ov")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE k(n INT);
+            CREATE TABLE u(x INT);
+            INSERT INTO u VALUES (5);
+            CREATE TABLE emp(id INTEGER PRIMARY KEY, x INT);
+            CREATE TABLE one(x INT);
+            INSERT INTO one VALUES (1);
+            CREATE TABLE dst(x INT);
+        """)?
+        let ov = "abs(-9223372036854775808)"
+        let bet = "x BETWEEN 0 AND (SELECT $ov)"
+        let rbet = "CASE WHEN (x, 1) BETWEEN (0, 0) AND (10, s) THEN 1 ELSE 2 END"
+        let cases = [
+            "UPDATE u SET x = 0 WHERE $bet",
+            "UPDATE u SET x = CASE WHEN $bet THEN 1 ELSE 0 END",
+            "INSERT INTO dst SELECT x FROM u WHERE $bet",
+            "INSERT INTO dst SELECT $bet FROM u",
+            "INSERT INTO dst SELECT 1 BETWEEN 0 AND (SELECT $ov)",
+            "INSERT INTO dst SELECT CASE WHEN 1 BETWEEN 0 AND (SELECT $ov) THEN 1 END WHERE 1",
+            "INSERT INTO dst SELECT CASE WHEN $bet THEN 1 ELSE 2 END FROM u",
+            "INSERT INTO dst SELECT iif($bet, 1, 2) FROM u",
+            "INSERT INTO dst SELECT CASE WHEN ($bet) IS TRUE THEN 1 ELSE 2 END FROM u",
+            "INSERT INTO dst SELECT CASE WHEN ($bet) IS FALSE THEN 1 ELSE 2 END FROM u",
+            "INSERT INTO dst SELECT CASE WHEN ($bet) IS NOT TRUE THEN 1 ELSE 2 END FROM u",
+            "INSERT INTO dst SELECT count(*) FILTER (WHERE $bet) FROM u",
+            "INSERT INTO dst SELECT count(*) FILTER (WHERE $bet) OVER () FROM u",
+            "INSERT INTO dst SELECT $bet AS b FROM u ORDER BY CASE WHEN b THEN 1 ELSE 2 END",
+            "INSERT INTO dst SELECT (CASE WHEN $bet THEN 1 END) IN (SELECT 1) FROM u",
+            "INSERT INTO dst SELECT (SELECT $ov) AS s FROM u ORDER BY iif(x BETWEEN 0 AND s, 1, 2)",
+            "INSERT INTO dst SELECT (SELECT $ov) AS s FROM u ORDER BY $rbet",
+            "UPDATE emp SET x = 1 WHERE id = (SELECT $ov)",
+            "INSERT INTO dst SELECT x FROM emp WHERE id = (SELECT $ov)",
+            "INSERT INTO dst SELECT x FROM emp WHERE EXISTS (SELECT 1 FROM one WHERE $ov > 0)",
+            "INSERT INTO dst SELECT (SELECT $ov) WHERE 0",
+            "INSERT INTO dst SELECT 1 BETWEEN 0 AND (SELECT $ov) WHERE 0",
+            "INSERT INTO dst SELECT CASE WHEN 1 BETWEEN 0 AND (SELECT $ov) THEN 1 END WHERE 0",
+            "INSERT INTO dst SELECT $bet FROM emp",
+            "INSERT INTO dst SELECT CASE WHEN x = 1 THEN ($bet) END FROM emp",
+            "INSERT INTO dst SELECT CASE WHEN ($bet) IS x THEN 1 ELSE 0 END FROM u WHERE 0",
+            "INSERT INTO dst SELECT CASE WHEN ($bet) IS NULL THEN 1 ELSE 0 END FROM u WHERE 0",
+            "INSERT INTO dst SELECT (SELECT $ov) FROM u WHERE 0 GROUP BY 1",
+        ]
+        for body in cases {
+            if body.starts_with("INSERT ") {
+                assert (try db.exec(body)) is .Err(.IntegerOverflow)
+            }
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $body; END")?
+            assert (try db.exec("INSERT INTO k VALUES (1)")) is .Err(.IntegerOverflow)
+            let _ = db.exec("DROP TRIGGER tr")?
+        }
+        let skipped = [
+            "INSERT INTO dst SELECT 1 FROM u WHERE (1, (SELECT $ov)) = (2, 0)",
+            "INSERT INTO dst SELECT value FROM json_each((SELECT $ov)) WHERE 0",
+            "INSERT INTO dst SELECT x FROM u WHERE x = (SELECT $ov) LIMIT 0",
+            "INSERT INTO dst SELECT x FROM u WHERE x = (SELECT $ov) LIMIT 1 - 1",
+        ]
+        for body in skipped {
+            let _ = db.exec(body)?
+            let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $body; END")?
+            let _ = db.exec("INSERT INTO k VALUES (1)")?
+            let _ = db.exec("DROP TRIGGER tr")?
+        }
+        assert connection_int(mut db, "SELECT count(*) FROM dst")? == 0
+
+        // Chained IN-table subqueries with repeated GROUP BY keys or extra SET assignments.
+        let chain = "INSERT INTO dst SELECT 1"
+        for _ in 0..16 { chain.push(" IN one") }
+        chain.push(" FROM u GROUP BY x")
+        for _ in 0..16 { chain.push(", x") }
+        let _ = db.exec(chain)?
+        let _ = db.exec("CREATE TRIGGER tr_chain AFTER INSERT ON k BEGIN $chain; END")?
+        let _ = db.exec("INSERT INTO k VALUES (1)")?
+        assert connection_int(mut db, "SELECT count(*) FROM dst WHERE x = 1")? == 2
+        let _ = db.exec("DROP TRIGGER tr_chain")?
+
+        let ddl = "CREATE TABLE uc(c0 INT"
+        let upd = "UPDATE uc SET c0 = 1"
+        for _ in 0..16 { upd.push(" IN one") }
+        for i in 1..20 {
+            ddl.push(", c$i INT")
+            upd.push(", c$i = 2")
+        }
+        let _ = db.exec("$ddl); INSERT INTO uc(c0) VALUES (0);")?
+        let _ = db.exec("CREATE TRIGGER tr AFTER INSERT ON k BEGIN $upd WHERE c0=(SELECT 0); END")?
+        let _ = db.exec("INSERT INTO k VALUES (1)")?
+        assert connection_int(mut db, "SELECT c0 FROM uc")? == 1
+        assert connection_int(mut db, "SELECT c19 FROM uc")? == 2
+    }
+}
+
+test "resolved_query_bytes releases subqueries and charges defaults and Membership fields" {
+    let q = empty_query()
+    let sql = "SELECT /* "
+    for _ in 0..64 { sql.push("0123456789abcdef0123456789abcdef") }
+    sql.push(" */ 1")
+    let _ = push_subquery(mut q, move sql, .None, .ScalarValue, [], false)
+    let tbl = "t_"
+    for _ in 0..64 { tbl.push("0123456789abcdef0123456789abcdef") }
+    q.sources.push(Source {
+        name: move tbl, alias: .None, sql: "", is_main_table: true,
+        join: .First, on: .None, using_cols: [],
+    })
+    let base = resolved_query_bytes(mut q)?
+    assert q.subqueries.is_empty()
+    assert q.subqueries.cap() == 0
+    assert q.sources.is_empty()
+    assert q.sources.cap() == 0
+
+    q.defaults.push(ColDefault { col: 0, val: .Int(1) })
+    let with_default = resolved_query_bytes(mut q)?
+    assert with_default == base + std.mem.size_of<ColDefault>()
+
+    let key = default_hash_key()
+    q.sets.push(Membership {
+        keys: [], payload: [], index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+        aff: .None, coll: .Binary, inner_first: false, hash_key: key,
+    })
+    let with_empty_set = resolved_query_bytes(mut q)?
+    q.sets[0].payload_json.push(true)
+    q.sets[0].cols_aff.push(.Integer)
+    q.sets[0].cols_coll.push(.Binary)
+    q.sets[0].cols_explicit.push(true)
+    let with_meta = resolved_query_bytes(mut q)?
+    let want_delta = std.mem.size_of<bool>() * 2 +
+        std.mem.size_of<Affinity>() + std.mem.size_of<Collation>()
+    assert with_meta == with_empty_set + want_delta
+
+    let lookup = SetTest { probe: ExprId { raw: 0 }, id: 0, kind: .In(false) }
+    let retained: u64 = 0
+    let int_m = Membership {
+        keys: [.Int(1), .Int(2)], payload: [],
+        index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+        aff: .Integer, coll: .Binary, inner_first: false, hash_key: key,
+    }
+    index_set(ExprFacts { aff: .Integer }, lookup, b"", mut int_m, mut retained)?
+    assert int_m.keys.cap() == 0
+
+    let map_m = Membership {
+        keys: [.Real(1.5)], payload: [],
+        row_errs: [SetRowErr { row: 0, err: .IntegerOverflow, skippable: false }],
+        poison_keys: [.Real(2.5)], poison_errs: [.IntegerOverflow],
+        index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+        aff: .None, coll: .Binary, inner_first: false, hash_key: key,
+    }
+    index_set(ExprFacts {}, lookup, b"", mut map_m, mut retained)?
+    assert map_m.keys.cap() == 0
+    assert map_m.row_errs.cap() == 0
+    assert map_m.poison_keys.cap() == 0
+    assert map_m.poison_errs.cap() == 0
+}

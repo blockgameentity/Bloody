@@ -1,0 +1,1002 @@
+/// Non-executing `blood profile --fn <substr> --asm` disassembly and optional `--mca` throughput
+/// analysis. Wraps existing host tools (`llvm-objdump`, `objdump`, `otool`, `llvm-mca`) via
+/// `blood.drive_core.find_host_tool_for_cc` — never a shell and never a custom disassembler.
+namespace blood.drive;
+
+/// Number of matching candidates printed when `--fn <substr> --asm` is ambiguous without `--limit`.
+pub const PROFILE_ASM_AMBIGUOUS_LIMIT: u64 = 10u64
+
+/// Supported external disassembler backends, selected in preference order.
+@derive(std.Eq, std.Show, Copy)
+pub enum AsmDisasmKind {
+    LlvmObjdump,
+    GnuObjdump,
+    Otool,
+}
+
+/// Resolved external disassembler executable and its invocation flavor.
+@derive(std.Eq, std.Show)
+pub struct AsmDisasmTool {
+    kind: AsmDisasmKind,
+    path: str,
+    label: str,
+}
+
+/// One symbol discovered in an emitted object file, paired with its owning `.o` and display name.
+@derive(std.Eq, std.Show)
+pub struct AsmSymbol {
+    obj_path: str,
+    raw_sym: str,
+    obj_sym: str,
+    display_name: str,
+    file: str = "",
+    size_bytes: u64 = 0,
+    is_macho: bool = false,
+}
+
+@derive(Eq, Ord)
+struct AsmMatchOrder {
+    exact_rank: u8,
+    inv_size: u64,
+    name: str,
+    sym: str,
+}
+
+/// Original match indices sharing one object file, processed together so `otool -tV` holds at
+/// most one object's disassembly in memory at a time.
+@derive(std.Eq, std.Show)
+pub struct AsmObjGroup {
+    obj_path: str,
+    indices: Vec<u64>,
+}
+
+fn prof_asm_trim_cr(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == '\r' { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+}
+
+fn prof_asm_basename(path: str) -> str {
+    let last = 0u64
+    let found = false
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { last = i + 1u64; found = true }
+    }
+    if found && last < path.len() { path[last..path.len()].clone() } else { path.clone() }
+}
+
+/// Whether `arg` is non-empty and free of ASCII control characters (`< 32` or `127`).
+pub fn prof_asm_arg_safe(arg: str) -> bool {
+    if arg == "" { return false }
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b < ' ' || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Whether `sym` can be passed safely inside `llvm-objdump --disassemble-symbols=<sym>`
+/// (comma-separated) or GNU `objdump --disassemble=<sym>`.
+pub fn prof_asm_sym_safe(sym: str) -> bool {
+    if !prof_asm_arg_safe(sym) { return false }
+    for i in 0u64..sym.len {
+        if sym.byte(i) == ',' { return false }
+    }
+    true
+}
+
+/// Restores the Mach-O leading underscore that `prof_strip_under` removes from Blood function and
+/// glue symbols so `llvm-objdump --disassemble-symbols` and `otool` match the exact symbol table.
+pub fn prof_asm_obj_sym(raw_sym: str, is_macho: bool) -> str {
+    if !is_macho || raw_sym == "" { return raw_sym.clone() }
+    if raw_sym.starts_with("_blood$$") || raw_sym.starts_with("___blood_") { return raw_sym.clone() }
+    if raw_sym.starts_with("blood$$") || raw_sym.starts_with("__blood_") { return "_$raw_sym" }
+    if raw_sym.byte(0u64) == '_' { return raw_sym.clone() }
+    "_$raw_sym"
+}
+
+fn prof_asm_is_local_label(sym: str) -> bool {
+    sym.starts_with(".L") || sym.starts_with("LBB") || sym.starts_with("Ltmp") || sym.starts_with("ltmp") || sym.starts_with("L_")
+}
+
+/// Formats a reserved runtime type-glue symbol (`__blood_<kind>_t_<tag>`) for readable display.
+/// Only bare `<64hex>` tags abbreviate to `t_<8hex>`; bare `<32hex>` and suffixed `<64hex>`
+/// tags delegate to `prof_split_glue_sym` and abbreviate to `t_<12hex>`, as do suffixed
+/// `<32hex>` tags along with `_buf` (drop), `_<variant>` (dispose_cell), and `_cell_<variant>`
+/// (retain) suffixes. `<Label>_<32hex>` tags display their label.
+pub fn prof_asm_demangle_glue(sym: str) -> str {
+    let s = prof_strip_under(sym)
+    let Option.Some((kind, rest)) = profile_strip_glue_prefix(s) else { return sym.clone() }
+    if rest == "" { return sym.clone() }
+    if rest.len() == 64u64 && prof_is_hex_slice(rest, 0u64, 64u64) {
+        return "$kind<t_${rest[0u64..8u64]}>"
+    }
+    if prof_split_glue_sym(s) is Option.Some((fam, _, body, suffix)) {
+        return "$fam<$body>$suffix"
+    }
+    if rest.len() > 33u64 {
+        let sep = rest.len() - 33u64
+        if rest.byte(sep) == '_' && prof_is_hex_slice(rest, sep + 1u64, rest.len()) {
+            // Handles uppercase A-F in `<Label>_<32hex>` tags; lowercase tags matched above.
+            let lbl = rest[0u64..sep].clone()
+            return "$kind<$lbl>"
+        }
+    }
+    "$kind<$rest>"
+}
+
+fn prof_asm_split_cold(tok: str) -> (str, str) {
+    if (try std.text.find(tok, ".cold.")).ok() is .Some(at) {
+        return (tok[0u64..at].clone(), tok[at..tok.len].clone())
+    }
+    if tok.ends_with(".cold") && tok.len > 5u64 {
+        let at = tok.len - 5u64
+        return (tok[0u64..at].clone(), ".cold")
+    }
+    (tok.clone(), "")
+}
+
+/// Demangles one Blood function or type-glue symbol token against `labels`.
+pub fn prof_asm_demangle_token(tok: str, labels: Map<str, (str, str)>) -> str {
+    let (base, suffix) = prof_asm_split_cold(tok)
+    let stripped = prof_strip_under(base)
+    if stripped.starts_with("blood$$") {
+        let hx = prof_sym_hex(stripped)
+        if hx != "" {
+            if labels.get_view(hx) is .Some(lb) {
+                return "${lb.0}$suffix"
+            }
+        }
+        return "${prof_demangle(stripped)}$suffix"
+    }
+    if stripped.starts_with("__blood_") {
+        return "${prof_asm_demangle_glue(stripped)}$suffix"
+    }
+    tok.clone()
+}
+
+fn prof_asm_is_sym_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '$'
+}
+
+/// Replaces inline `blood$` and `__blood_*_t_` symbol tokens in one disassembly line.
+pub fn prof_asm_demangle_line(line: str, labels: Map<str, (str, str)>) -> str {
+    if !line.contains("blood$$") && !line.contains("__blood_") { return line.clone() }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if !prof_asm_is_sym_byte(b) {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < line.len() && prof_asm_is_sym_byte(line.byte(i)) { i += 1u64 }
+        let tok = line[start..i].clone()
+        if tok.starts_with("blood$$") || tok.starts_with("_blood$$") || tok.starts_with("__blood_") || tok.starts_with("___blood_") {
+            out.push_str(prof_asm_demangle_token(tok, labels))
+        } else {
+            out.push_str(tok)
+        }
+    }
+    (try (out).to_str()).ok() ?? line.clone()
+}
+
+/// Filters `symbols` by substring `filter` against display, raw, and object symbol names, returning
+/// matches sorted deterministically (exact match first, then larger size, then name, then raw sym).
+pub fn prof_asm_match_symbols(symbols: Vec<AsmSymbol>, filter: str) -> Vec<AsmSymbol> {
+    if filter == "" { return [] }
+    let hits: Vec<AsmSymbol> = []
+    for s in symbols {
+        if s.display_name.contains(filter) || s.raw_sym.contains(filter) || s.obj_sym.contains(filter) {
+            hits.push(s.clone())
+        }
+    }
+    if hits.len() <= 1u64 { return hits }
+    let keys: Vec<AsmMatchOrder> = []
+    for h in hits {
+        let exact: u8 = if h.display_name == filter || h.raw_sym == filter || h.obj_sym == filter { 0u8 } else { 1u8 }
+        keys.push(AsmMatchOrder { exact_rank: exact, inv_size: std.u64.MAX - h.size_bytes, name: h.display_name.clone(), sym: h.raw_sym.clone() })
+    }
+    let ord = blood.sort_order<AsmMatchOrder>(keys)
+    [hits[ord[i]].clone() for i in 0u64..ord.len()]
+}
+
+/// Parses an `llvm-objdump` / GNU `objdump` symbol header line (`<hex> <sym>:`) and returns `sym`.
+fn prof_asm_objdump_header_sym(trimmed: str) -> Option<str> {
+    if !trimmed.ends_with(">:") { return .None }
+    let .Some(lt) = (try std.text.find(trimmed, "<")).ok() else { return .None }
+    if lt == 0u64 || lt + 1u64 >= trimmed.len() - 2u64 { return .None }
+    let addr_raw: view str = trimmed[0u64..lt]
+    let addr: view str = addr_raw.trim_view()
+    if addr.len() == 0u64 || addr.len() > 16u64 || !prof_is_hex_slice(addr, 0u64, addr.len()) { return .None }
+    let sym = trimmed[(lt + 1u64)..(trimmed.len() - 2u64)].clone()
+    if sym == "" { .None } else { .Some(sym) }
+}
+
+fn prof_asm_sym_matches(found: str, target: str) -> bool {
+    found == target || prof_strip_under(found) == prof_strip_under(target)
+}
+
+fn prof_asm_trim_trailing_blank(move lines: Vec<str>) -> Vec<str> {
+    while lines.len() > 0u64 && lines[lines.len() - 1u64].trim_view() == "" {
+        let _ = lines.pop() ?? break
+    }
+    lines
+}
+
+/// Slices only `target_sym`'s body (interleaved source/lines + instructions) out of `llvm-objdump`
+/// or GNU `objdump` output, stopping before the next non-local symbol or section header.
+pub fn prof_asm_extract_objdump(raw: str, target_sym: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let capturing = false
+    for raw_ln in raw.split("\n") {
+        let ln = prof_asm_trim_cr(raw_ln)
+        let t: view str = ln.trim_view()
+        if prof_asm_objdump_header_sym(t) is .Some(sym) {
+            if !capturing {
+                if prof_asm_sym_matches(sym, target_sym) { capturing = true }
+            } else if prof_asm_is_local_label(sym) {
+                out.push(ln)
+            } else {
+                break
+            }
+            continue
+        }
+        if capturing {
+            if t.starts_with("Disassembly of section ") { break }
+            out.push(ln)
+        }
+    }
+    prof_asm_trim_trailing_blank(move out)
+}
+
+/// Slices only `target_sym`'s instructions out of `otool -tV` output, stopping before the next
+/// non-local symbol, section header, or file header.
+pub fn prof_asm_extract_otool(raw: str, target_sym: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let capturing = false
+    for raw_ln in raw.split("\n") {
+        let ln = prof_asm_trim_cr(raw_ln)
+        let t: view str = ln.trim_view()
+        if capturing && ln.starts_with("(__") && t.ends_with("section") { break }
+        let is_col0 = ln.len() > 1u64 && ln.byte(0u64) != ' ' && ln.byte(0u64) != '\t'
+        if is_col0 && ln.ends_with(":") && !ln.contains(" ") && !ln.contains("\t") {
+            if !capturing {
+                if prof_asm_sym_matches(ln[0u64..(ln.len() - 1u64)], target_sym) { capturing = true }
+            } else if prof_asm_is_local_label(ln[0u64..(ln.len() - 1u64)]) {
+                out.push(ln)
+            } else {
+                break
+            }
+            continue
+        }
+        if capturing { out.push(ln) }
+    }
+    prof_asm_trim_trailing_blank(move out)
+}
+
+fn prof_asm_is_raw_insn_bytes(chunk: str) -> bool {
+    let t: view str = chunk.trim_view()
+    if t == "" { return false }
+    let toks = std.text.split_whitespace(t)
+    if toks.len() == 0u64 { return false }
+    let has_digit = false
+    for tok in toks {
+        if tok.len != 2u64 && tok.len != 8u64 { return false }
+        if !prof_is_hex_slice(tok, 0u64, tok.len) { return false }
+        for i in 0u64..tok.len {
+            let b = tok.byte(i)
+            if b >= '0' && b <= '9' { has_digit = true }
+        }
+    }
+    toks.len() >= 2u64 || has_digit
+}
+
+fn prof_asm_strip_addr(line: str) -> Option<str> {
+    let t = std.text.trim_start(line)
+    if t == "" { return .None }
+    let i = 0u64
+    while i < t.len() && i < 16u64 && std.text.is_ascii_hexdigit(t.byte(i)) { i += 1u64 }
+    if i == 0u64 || i >= t.len() { return .None }
+    let sep = t.byte(i)
+    // objdump: `<hex>: *\t...`; otool: `<hex>\t...` (full address, never a source line like `a: i64`)
+    let is_objdump = sep == ':'
+    let is_otool = sep == '\t' && i >= 8u64
+    if !is_objdump && !is_otool { return .None }
+    let rest_start = i + 1u64
+    if is_objdump {
+        while rest_start < t.len() && t.byte(rest_start) == ' ' { rest_start += 1u64 }
+        if rest_start >= t.len() || t.byte(rest_start) != '\t' { return .None }
+        rest_start += 1u64
+    }
+    let body = std.text.trim_start(t[rest_start..t.len()])
+    if (try std.text.find(body, "\t")).ok() is .Some(ti) {
+        if prof_asm_is_raw_insn_bytes(body[0u64..ti]) {
+            body = std.text.trim_start(body[(ti + 1u64)..body.len()])
+        }
+    }
+    if body == "" { .None } else { .Some(body) }
+}
+
+fn prof_asm_strip_inline_comment(insn: str, is_arm64: bool) -> str {
+    let in_quote = false
+    let cut = insn.len
+    let i = 0u64
+    while i < insn.len {
+        let b = insn.byte(i)
+        if b == '"' { in_quote = !in_quote; i += 1u64; continue }
+        if !in_quote {
+            if b == ';' { cut = i; break }
+            if b == '/' && i + 1u64 < insn.len && insn.byte(i + 1u64) == '/' { cut = i; break }
+            if !is_arm64 && b == '#' { cut = i; break }
+            if b == '<' && (i == 0u64 || insn.byte(i - 1u64) == ' ' || insn.byte(i - 1u64) == '\t') { cut = i; break }
+        }
+        i += 1u64
+    }
+    insn[0u64..cut].trim()
+}
+
+/// Extracts clean instruction-only assembly suitable for `llvm-mca` from disassembled function
+/// lines, stripping source comments, addresses, raw instruction bytes, labels, and directives.
+/// Returns `(assembly_text, instruction_count)`.
+pub fn prof_asm_sanitize_for_mca(lines: Vec<str>, is_arm64: bool) -> (str, u64) {
+    let out: Vec<str> = []
+    for raw_ln in lines {
+        let ln = prof_asm_trim_cr(raw_ln)
+        let .Some(body) = prof_asm_strip_addr(ln) else { continue }
+        let clean = prof_asm_strip_inline_comment(body, is_arm64)
+        if clean == "" || clean.starts_with(".") || clean.ends_with(":") || pstat_is_reloc_body(clean) { continue }
+        out.push(clean)
+    }
+    let count = out.len()
+    if count == 0u64 { return ("", 0u64) }
+    ("${std.text.join(out, "\n")}\n", count)
+}
+
+fn prof_asm_parse_label_u64(trimmed: str, prefix: str) -> Option<u64> {
+    if !trimmed.starts_with(prefix) { return .None }
+    let tail: view str = trimmed[prefix.len()..trimmed.len()]
+    let raw: view str = tail.trim_view()
+    if raw == "" || raw.byte(0u64) == '+' { return .None }
+    let r: Option<u64> = try std.num.parse_u64(raw)
+    r
+}
+
+fn prof_asm_parse_finite_f64(raw: str) -> Option<f64> {
+    let r: Option<f64> = try std.num.parse_f64(raw)
+    match r {
+        .Some(value) if value.is_finite() => .Some(value)
+        _ => .None
+    }
+}
+
+fn prof_asm_parse_label_f64(trimmed: str, prefix: str) -> Option<f64> {
+    if !trimmed.starts_with(prefix) { return .None }
+    prof_asm_parse_finite_f64(trimmed[prefix.len()..trimmed.len()].trim_view())
+}
+
+/// Inputs for parsing `llvm-mca` standard text output.
+pub struct ProfAsmMcaParseSpec {
+    stdout: str,
+    fn_name: str,
+    mcpu: str,
+    tool: str,
+    fallback_insns: u64,
+}
+
+/// Parses `llvm-mca` standard text output into `ProfileMca`. Returns `None` when no summary header
+/// (`Iterations:`) was emitted.
+pub fn prof_asm_parse_mca(move spec: ProfAsmMcaParseSpec) -> Option<ProfileMca> {
+    let ProfAsmMcaParseSpec { stdout, fn_name, mcpu, tool, fallback_insns } = move spec
+    let iterations = 0u64
+    let total_insns = 0u64
+    let total_cycles = 0u64
+    let total_uops = 0u64
+    let ipc = 0.0
+    let rthroughput = 0.0
+    let res_names = Map.new<str, str>()
+    let in_resources = false
+    let pressure_stage = 0u8
+    let pressure_cols: Vec<str> = []
+    let bottleneck_port = ""
+    let bottleneck_pressure = 0.0
+
+    for raw_ln in stdout.split("\n") {
+        let line = prof_asm_trim_cr(raw_ln)
+        let t: view str = line.trim_view()
+        if prof_asm_parse_label_u64(t, "Iterations:") is .Some(value) { iterations = value; continue }
+        if prof_asm_parse_label_u64(t, "Instructions:") is .Some(value) { total_insns = value; continue }
+        if prof_asm_parse_label_u64(t, "Total Cycles:") is .Some(value) { total_cycles = value; continue }
+        if prof_asm_parse_label_u64(t, "Total uOps:") is .Some(value) { total_uops = value; continue }
+        if prof_asm_parse_label_f64(t, "IPC:") is .Some(value) { ipc = value; continue }
+        if prof_asm_parse_label_f64(t, "Block RThroughput:") is .Some(value) { rthroughput = value; continue }
+
+        if t == "Resources:" { in_resources = true; pressure_stage = 0u8; continue }
+        if t == "Resource pressure per iteration:" { in_resources = false; pressure_stage = 1u8; continue }
+        if t == "" { in_resources = false; continue }
+
+        if in_resources && t.starts_with("[") {
+            if (try std.text.find(t, " - ")).ok() is .Some(dash) {
+                let tag = t[0u64..dash].trim()
+                let name = t[(dash + 3u64)..t.len()].trim()
+                if tag != "" && name != "" { res_names.insert(tag, name) }
+            }
+            continue
+        }
+        if pressure_stage == 1u8 {
+            pressure_cols = std.text.split_whitespace(t)
+            pressure_stage = 2u8
+            continue
+        }
+        if pressure_stage == 2u8 {
+            let vals = std.text.split_whitespace(t)
+            let n = if vals.len() < pressure_cols.len() { vals.len() } else { pressure_cols.len() }
+            for i in 0u64..n {
+                let vs = vals[i]
+                if vs == "-" { continue }
+                let vo = prof_asm_parse_finite_f64(vs)
+                if vo is .Some(v) && v > bottleneck_pressure {
+                    bottleneck_pressure = v
+                    let col = pressure_cols[i]
+                    bottleneck_port = res_names.get_cloned(col) ?? col.clone()
+                }
+            }
+            pressure_stage = 0u8
+        }
+    }
+    if iterations == 0u64 { return .None }
+    let insns = if total_insns >= iterations { total_insns / iterations } else { fallback_insns }
+    let uops_per_iter = total_uops.to_f64() / iterations.to_f64()
+    Option.Some {
+        value: ProfileMca {
+            fn_name,
+            mcpu,
+            tool,
+            insns,
+            iterations,
+            total_uops,
+            uops_per_iter,
+            total_cycles,
+            ipc,
+            block_rthroughput: rthroughput,
+            bottleneck_port,
+            bottleneck_pressure,
+        },
+    }
+}
+
+/// Chooses the `-mcpu` flag passed to `llvm-mca` from the target triple, host CPU probe, and
+/// optional `BLOOD_CPU` override.
+pub fn prof_asm_mca_cpu_for(triple: str, is_host: bool, detected_cpu: str, cpu_override: str) -> str {
+    let ov = cpu_override.trim()
+    if is_host && ov != "" && !std.text.eq_ignore_ascii_case(ov, "none") && !ov.starts_with("-") && prof_asm_arg_safe(ov) {
+        return ov
+    }
+    let t: view str = triple.trim_view()
+    if t.starts_with("aarch64") || t.starts_with("arm64") {
+        if t.contains("apple") || t.contains("darwin") { return "apple-m1" }
+        return "generic"
+    }
+    if t.starts_with("x86_64") {
+        if is_host && detected_cpu.starts_with("zen4") { return "znver4" }
+        if is_host && detected_cpu.starts_with("zen3") { return "znver3" }
+        return "x86-64-v3"
+    }
+    "generic"
+}
+
+/// One-line degrade-on-miss note when `--mca` is requested and `llvm-mca` is not installed.
+pub fn prof_asm_missing_mca_note_for(target_os: u8) -> str {
+    "llvm-mca not found; skipping throughput analysis — ${blood.drive_core.host_tool_install_hint_for(target_os, "llvm-mca")}"
+}
+
+/// Builds the argv (excluding the executable path) for invoking `tool` on `obj_path` for `obj_sym`.
+pub fn prof_asm_disasm_args(tool: AsmDisasmTool, obj_path: str, obj_sym: str, want_source: bool) -> Vec<str> {
+    let safe_obj = pstat_safe_arg_path(obj_path)
+    let args: Vec<str> = []
+    match tool.kind {
+        AsmDisasmKind.LlvmObjdump | AsmDisasmKind.GnuObjdump => {
+            args.push("-d")
+            if obj_path.ends_with(".o") { args.push("-r") }
+            args.push("--no-show-raw-insn")
+            let sym_flag = if tool.kind is AsmDisasmKind.LlvmObjdump { "--disassemble-symbols" } else { "--disassemble" }
+            if prof_asm_sym_safe(obj_sym) { args.push("$sym_flag=$obj_sym") }
+            if want_source { args.push("--source"); args.push("--line-numbers") }
+        }
+        AsmDisasmKind.Otool => args.push("-tV")
+    }
+    args.push(safe_obj)
+    args
+}
+
+/// Whether `blood profile --asm` can scan function symbols from `target`'s object format
+/// (currently ELF and Mach-O; Windows COFF and WebAssembly are not yet scanned).
+pub fn prof_asm_target_supported(target: blood.drive_core.Target) -> bool {
+    match target.obj_format() {
+        compiler.ObjFormat.Elf | compiler.ObjFormat.MachO => true
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => false
+    }
+}
+
+/// Whether GNU `objdump` may be used as a fallback disassembler: only on Linux hosts when
+/// inspecting an ELF object matching the physical host architecture.
+pub fn prof_asm_allows_gnu_objdump(host_os: u8, target: blood.drive_core.Target, host: blood.drive_core.Target) -> bool {
+    host_os == 0u8 && target.is_elf() && target.arch() == host.arch()
+}
+
+/// Groups indices `0..take` of `syms` by distinct `obj_path` in first-seen order so `otool -tV`
+/// runs once per object while holding at most one object's disassembly in memory at a time.
+pub fn prof_asm_group_by_obj(syms: Vec<AsmSymbol>, take: u64) -> Vec<AsmObjGroup> {
+    let groups: Vec<AsmObjGroup> = []
+    let idx_by_obj = Map.new<str, u64>()
+    let n = if take < syms.len() { take } else { syms.len() }
+    for i in 0u64..n {
+        let p = syms[i].obj_path.clone()
+        match idx_by_obj.get_cloned(p) {
+            .Some(gi) => groups[gi].indices.push(i)
+            .None => {
+                idx_by_obj.insert(p.clone(), groups.len())
+                groups.push(AsmObjGroup { obj_path: p, indices: [i] })
+            }
+        }
+    }
+    groups
+}
+
+/// Picks the best available host disassembler for `target_opt` / `is_macho_obj`.
+fn prof_asm_pick_disasm(
+    cc_path: str,
+    host_os: u8,
+    is_macho_obj: bool,
+    target_opt: Option<blood.drive_core.Target>,
+    phys_host: blood.drive_core.Target,
+) -> Option<AsmDisasmTool> needs { std.os.Libc } {
+    if blood.drive_core.find_host_tool_for_cc("llvm-objdump", blood.drive_core.ToolKind.Llvm, cc_path) is .Some(p) {
+        return .Some(AsmDisasmTool { kind: AsmDisasmKind.LlvmObjdump, path: p.clone(), label: prof_asm_basename(p) })
+    }
+    if host_os == 1u8 && is_macho_obj {
+        if blood.drive_core.find_host_tool("otool", blood.drive_core.ToolKind.Plain) is .Some(p) {
+            return .Some(AsmDisasmTool { kind: AsmDisasmKind.Otool, path: p.clone(), label: prof_asm_basename(p) })
+        }
+    }
+    let allow_gnu = match target_opt {
+        .Some(t) => !is_macho_obj && prof_asm_allows_gnu_objdump(host_os, t, phys_host)
+        .None => false
+    }
+    if allow_gnu {
+        if blood.drive_core.find_host_tool("objdump", blood.drive_core.ToolKind.Plain) is .Some(p) {
+            return .Some(AsmDisasmTool { kind: AsmDisasmKind.GnuObjdump, path: p.clone(), label: prof_asm_basename(p) })
+        }
+    }
+    .None
+}
+
+fn prof_asm_glue_display(sym: str) -> str {
+    let (base, cold) = prof_asm_split_cold(sym)
+    "${prof_asm_demangle_glue(base)}$cold"
+}
+
+fn prof_asm_collect_symbols(objects: Vec<str>, labels: Map<str, (str, str)>) -> (Vec<AsmSymbol>, u64) needs { std.os.Libc } {
+    let out: Vec<AsmSymbol> = []
+    let seen = Set.new<str>()
+    let scanned = 0u64
+    for obj_path in objects {
+        let .Some(ob) = prof_read_file(obj_path) else { continue }
+        scanned += 1u64
+        let bv = ob.view_of()
+        let is_macho = prof_is_macho64(bv)
+        for ofn in profile_scan_object(bv) {
+            if ofn.sym == "" || ofn.sym == ".text" { continue }
+            let obj_sym = prof_asm_obj_sym(ofn.sym, is_macho)
+            if !seen.insert(obj_sym.clone()) { continue }
+            let hx = prof_sym_hex(ofn.sym)
+            let (dname, fpath): (str, str) = if hx != "" {
+                match labels.get_view(hx) {
+                    .Some(lb) => (lb.0.clone(), lb.1.clone())
+                    .None => (prof_demangle(ofn.sym), "")
+                }
+            } else if ofn.sym.starts_with("__blood_") || ofn.sym.starts_with("___blood_") {
+                (prof_asm_glue_display(ofn.sym), "")
+            } else {
+                (prof_demangle(ofn.sym), "")
+            }
+            out.push(AsmSymbol {
+                obj_path: obj_path.clone(),
+                raw_sym: ofn.sym.clone(),
+                obj_sym,
+                display_name: dname,
+                file: fpath,
+                size_bytes: ofn.code_len,
+                is_macho,
+            })
+        }
+    }
+    (out, scanned)
+}
+
+/// Whether `err` reports `EFBIG` (child output exceeded `std.sys.MAX_CAPTURE_BYTES`).
+pub fn prof_asm_is_efbig(err: std.sys.IoError) -> bool {
+    prof_is_efbig_kind(err.kind) || err.kind.message() == "File too large"
+}
+
+/// Formats a subprocess `IoError`, reporting `EFBIG` with the `MAX_CAPTURE_BYTES` MiB limit.
+pub fn prof_asm_fmt_io_error(err: std.sys.IoError) -> str {
+    if prof_asm_is_efbig(err) {
+        let mib = std.sys.MAX_CAPTURE_BYTES / 1_048_576u64
+        return "output exceeded capture limit ($mib MiB)"
+    }
+    let msg = err.kind.message()
+    if msg != "" { msg } else { "I/O error" }
+}
+
+fn prof_asm_fmt_exit_error(label: str, status: std.sys.Exit, stderr: str) -> str {
+    let why = match status {
+        std.sys.Exit.Code { code } => "exited with status $code"
+        std.sys.Exit.Signal { number } => "terminated by signal $number"
+        std.sys.Exit.Unknown => "exited abnormally"
+    }
+    let err_line = profile_first_nonempty_line(stderr)
+    if err_line != "" { "$label $why: $err_line" } else { "$label $why" }
+}
+
+fn prof_asm_exec_checked(tool: AsmDisasmTool, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    match psamp_run_cmd(tool.path, args, Option.None, 0u64, false) {
+        .Ok(out) => {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                .Ok(out.stdout)
+            } else {
+                .Err(prof_asm_fmt_exit_error(tool.label, out.status, out.stderr))
+            }
+        }
+        .Err(err) => .Err(prof_sample_fmt_io_error(tool.label, err))
+    }
+}
+
+fn prof_asm_join_notes(notes: Vec<str>) -> Option<str> {
+    if notes.len() == 0u64 { .None } else { .Some(std.text.join(notes, "\n")) }
+}
+
+/// Builds the argv (excluding the executable path) for invoking `llvm-mca` on `input_path`.
+pub fn prof_asm_mca_args(triple: str, mcpu: str, input_path: str) -> Vec<str> {
+    [
+        "-mtriple=$triple",
+        "-mcpu=$mcpu",
+        "--skip-unsupported-instructions=any",
+        pstat_safe_arg_path(input_path),
+    ]
+}
+
+/// Inputs for running `llvm-mca` on extracted assembly.
+pub struct ProfAsmMcaRunSpec {
+    tool: Option<str>,
+    clean_asm: str,
+    insn_count: u64,
+    fn_name: str,
+    triple: str,
+    mcpu: str,
+    scratch: str,
+    target_os: u8,
+}
+
+/// Runs `llvm-mca` on `clean_asm` when `tool` is `Some`, degrading cleanly to a note on miss
+/// or unsupported input so `--asm` still succeeds. Writes a unique scratch file and removes it on
+/// exit so callers reusing `scratch` neither leak nor collide.
+pub fn prof_asm_run_mca(move spec: ProfAsmMcaRunSpec) -> (Option<ProfileMca>, Option<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let ProfAsmMcaRunSpec { tool, clean_asm, insn_count, fn_name, triple, mcpu, scratch, target_os } = move spec
+    let .Some(tool_path) = tool else {
+        return (Option.None, Option.Some(prof_asm_missing_mca_note_for(target_os)))
+    }
+    if insn_count == 0u64 || clean_asm.trim_view() == "" {
+        return (Option.None, Option.Some("llvm-mca skipped: no analyzable instructions extracted for '$fn_name'"))
+    }
+    if !prof_asm_arg_safe(triple) || triple.starts_with("-") || !prof_asm_arg_safe(mcpu) || mcpu.starts_with("-") {
+        return (Option.None, Option.Some("llvm-mca skipped: unsupported target/cpu specification"))
+    }
+    let nonce = std.rt.temp_nonce(std.os.current_pid().to_i32(), "profmca")
+    let mca_path = "$scratch/mca-$nonce.s"
+    let wrote = try { std.sys.Fs.write(mca_path, std.bytes.of_str(clean_asm))?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        return (Option.None, Option.Some("llvm-mca skipped: could not write scratch assembly"))
+    }
+    defer { let _ = try { std.sys.Fs.remove(mca_path)?; true } catch { std.sys.IoError { .. } => false } }
+    let args = prof_asm_mca_args(triple, mcpu, mca_path)
+    let out: std.sys.Output = match psamp_run_cmd(tool_path, args, Option.None, 0u64, false) {
+        .Ok(value) => value
+        .Err(err) => {
+            let detail = prof_asm_fmt_io_error(err)
+            let msg = if prof_asm_is_efbig(err) {
+                "llvm-mca skipped: $detail"
+            } else {
+                "llvm-mca skipped: failed to spawn $tool_path ($detail) — ${blood.drive_core.host_tool_install_hint_for(target_os, "llvm-mca")}"
+            }
+            return (Option.None, Option.Some(msg))
+        }
+    }
+    let ok_exit = out.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok_exit {
+        let why = prof_asm_fmt_exit_error("llvm-mca", out.status, out.stderr)
+        return (Option.None, Option.Some("llvm-mca could not analyze '$fn_name' (-mtriple=$triple -mcpu=$mcpu): $why"))
+    }
+    match prof_asm_parse_mca(move ProfAsmMcaParseSpec {
+        stdout: move out.stdout,
+        fn_name: fn_name.clone(),
+        mcpu,
+        tool: prof_asm_basename(tool_path),
+        fallback_insns: insn_count,
+    }) {
+        .Some(m) => (Option.Some(m), Option.None)
+        .None => (Option.None, Option.Some("llvm-mca produced no throughput summary for '$fn_name'"))
+    }
+}
+
+/// Build identity and target shared by the `--asm` and `--samply` profile runners.
+pub struct ProfReportTarget {
+    triple: str,
+    cpu: str,
+    def_hash: str,
+    head: str,
+    emit_hash: str,
+    cc_ver: str,
+}
+
+struct ProfAsmTargetSpec {
+    entry: str,
+    def_hash: str,
+    head: str,
+    cpu: str,
+    triple: str,
+    emit_hash: str,
+    cc_digest: str,
+}
+
+fn prof_asm_make_target(move spec: ProfAsmTargetSpec, scanned: u64, move objdump: Option<str>) -> ProfileTarget {
+    let ProfAsmTargetSpec { entry, def_hash, head, cpu, triple, emit_hash, cc_digest } = move spec
+    ProfileTarget {
+        entry,
+        def_hash,
+        head,
+        cpu,
+        triple,
+        emit_hash,
+        cc_digest,
+        std_store: "default",
+        std_store_ok: true,
+        build_mode: "asm",
+        objects_scanned: scanned,
+        objdump,
+        checksum: Option.None,
+    }
+}
+
+fn prof_asm_make_report(
+    pt: ProfileTarget,
+    exit_code: u8,
+    failure: Option<ProfileFailure>,
+    asm: ProfileAsm,
+    mca: Option<ProfileMca>,
+    notes: Vec<str>,
+) -> ProfileReport {
+    ProfileReport {
+        schema: PROFILE_SCHEMA_V1,
+        ok: exit_code == 0u8,
+        failure: failure.clone(),
+        exit_code,
+        target: pt.clone(),
+        summary: Option.None,
+        hot: [],
+        findings: [],
+        saved: Option.None,
+        compare: Option.None,
+        samples: Option.None,
+        duel: Option.None,
+        mca: mca.clone(),
+        alloc: Option.None,
+        threads: Option.None,
+        note: prof_asm_join_notes(notes),
+        asm: Option.Some(asm.clone()),
+    }
+}
+
+priv fn prof_asm_fail_report(move spec: ProfAsmTargetSpec, scanned: u64, move objdump: Option<str>, verdict: str, reason: str, asm: ProfileAsm, notes: Vec<str>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let pt = prof_asm_make_target(move spec, scanned, move objdump)
+    render_profile(prof_asm_make_report(pt, 1u8, Option.Some(ProfileFailure { verdict: verdict.clone(), reason: reason.clone() }), asm, Option.None, notes), fmt)
+}
+
+/// Executes non-executing `--fn <substr> --asm` (and optional `--mca`) over emitted object files.
+fn prof_run_asm_report(
+    req: ProfileRequest,
+    objects: Vec<str>,
+    labels: Map<str, (str, str)>,
+    target: ProfReportTarget,
+    cc_path: str,
+    scratch: str,
+    want_lines: bool,
+    sym_mode: ProfSymPathMode,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let target_spec = ProfAsmTargetSpec {
+        entry: req.entry.clone(),
+        def_hash: target.def_hash.clone(),
+        head: target.head.clone(),
+        cpu: target.cpu.clone(),
+        triple: target.triple.clone(),
+        emit_hash: target.emit_hash.clone(),
+        cc_digest: target.cc_ver.clone(),
+    }
+    if req.args.len() > 0u64 {
+        return prof_asm_fail_report(move target_spec, 0u64, Option.None, "INVALID_REQUEST", "--asm skips execution and does not accept program arguments", ProfileAsm { filter: req.filter.clone(), total_matches: 0u64 }, [], fmt)
+    }
+    if req.limit_explicit && req.limit == 0u64 {
+        return prof_asm_fail_report(move target_spec, 0u64, Option.None, "INVALID_REQUEST", "--limit must be positive", ProfileAsm { filter: req.filter.clone(), total_matches: 0u64 }, [], fmt)
+    }
+    let phys_host = blood.drive_core.physical_host_target()
+    let parsed_target: Option<blood.drive_core.Target> = (try blood.drive_core.Target.parse_or_host(target.triple)).ok()
+    if parsed_target is .Some(ptgt) && !prof_asm_target_supported(ptgt) {
+        return prof_asm_fail_report(move target_spec, 0u64, Option.None, "UNSUPPORTED_TARGET", "--asm symbol scanning for '${target.triple}' is not supported yet (only ELF and Mach-O objects are supported)", ProfileAsm { filter: req.filter.clone(), total_matches: 0u64 }, [], fmt)
+    }
+    let (all_syms, scanned) = prof_asm_collect_symbols(objects, labels)
+    let matches = prof_asm_match_symbols(all_syms, req.filter)
+    let total = matches.len()
+    if total == 0u64 {
+        return prof_asm_fail_report(move target_spec, scanned, Option.None, "NOT_FOUND", "no function matching '--fn ${req.filter}'", ProfileAsm { filter: req.filter.clone(), total_matches: 0u64 }, [], fmt)
+    }
+    if total > 1u64 && !req.limit_explicit {
+        let show = prof_cap_limit(total, PROFILE_ASM_AMBIGUOUS_LIMIT)
+        let cands: Vec<ProfileAsmCandidate> = []
+        for i in 0u64..show {
+            let m = matches[i]
+            cands.push(ProfileAsmCandidate { fn_name: m.display_name.clone(), sym: m.raw_sym.clone(), file: m.file.clone(), size_bytes: m.size_bytes })
+        }
+        let asm = ProfileAsm { filter: req.filter.clone(), total_matches: total, truncated: total - show, ambiguous: true, candidates: cands }
+        return prof_asm_fail_report(move target_spec, scanned, Option.None, "AMBIGUOUS", "$total functions match '--fn ${req.filter}'; narrow --fn or pass --limit N", asm, [], fmt)
+    }
+
+    let is_macho = matches[0u64].is_macho
+    let host_os = std.os.target_os()
+    let tool_opt = prof_asm_pick_disasm(cc_path, host_os, is_macho, parsed_target, phys_host)
+    let .Some(tool) = tool_opt else {
+        let hint = blood.drive_core.host_tool_install_hint("llvm-objdump")
+        return prof_asm_fail_report(move target_spec, scanned, Option.None, "TOOL_MISSING", "no disassembler found for '${target.triple}' — $hint", ProfileAsm { filter: req.filter.clone(), total_matches: total }, [], fmt)
+    }
+
+    let notes: Vec<str> = []
+    let has_source = want_lines && !(tool.kind is AsmDisasmKind.Otool)
+    if tool.kind is AsmDisasmKind.Otool {
+        notes.push("otool fallback has no inline source; ${blood.drive_core.host_tool_install_hint("llvm-objdump")}")
+    } else if !want_lines {
+        notes.push("inline source lines unavailable for target '${target.triple}'")
+    }
+
+    let take = if total == 1u64 { 1u64 } else { prof_cap_limit(total, req.limit) }
+    let raw_slots: Vec<Vec<str>> = [[] for _ in 0u64..take]
+    let disasm_err: Option<str> = .None
+
+    if tool.kind is AsmDisasmKind.Otool {
+        // Group by owning object file so at most one `otool -tV` stdout lives in memory at once.
+        for g in prof_asm_group_by_obj(matches, take) {
+            let rep_sym = matches[g.indices[0u64]].obj_sym.clone()
+            let args = prof_asm_disasm_args(tool, g.obj_path, rep_sym, false)
+            match prof_asm_exec_checked(tool, args) {
+                .Ok(stdout) => {
+                    for idx in g.indices {
+                        raw_slots[idx] = prof_asm_extract_otool(stdout, matches[idx].obj_sym)
+                    }
+                }
+                .Err(reason) => {
+                    disasm_err = Option.Some(reason)
+                    break
+                }
+            }
+        }
+    } else {
+        for i in 0u64..take {
+            let sym = matches[i]
+            let args = prof_asm_disasm_args(tool, sym.obj_path, sym.obj_sym, has_source)
+            match prof_asm_exec_checked(tool, args) {
+                .Ok(stdout) => {
+                    raw_slots[i] = prof_asm_extract_objdump(stdout, sym.obj_sym)
+                }
+                .Err(reason) => {
+                    disasm_err = Option.Some(reason)
+                    break
+                }
+            }
+        }
+    }
+    if disasm_err is .Some(reason) {
+        let asm = ProfileAsm { filter: req.filter.clone(), tool: tool.label.clone(), has_source, total_matches: total }
+        return prof_asm_fail_report(move target_spec, scanned, Option.Some(tool.label), "DISASM_FAILED", reason, asm, notes, fmt)
+    }
+
+    let fns: Vec<ProfileAsmFn> = []
+    let first_raw_lines: Vec<str> = []
+    let first_name = ""
+    for i in 0u64..take {
+        let sym = matches[i]
+        let raw_lines: Vec<str> = std.mem.take(mut raw_slots[i])
+        let shown: Vec<str> = [prof_normalize_asm_source_line(prof_asm_demangle_line(ln, labels), sym_mode) for ln in raw_lines]
+        if i == 0u64 {
+            first_raw_lines = move raw_lines
+            first_name = sym.display_name.clone()
+        }
+        let text = if shown.len() > 0u64 { std.text.join(shown, "\n") } else { "(no disassembly lines emitted by ${tool.label} for ${sym.obj_sym})" }
+        fns.push(ProfileAsmFn {
+            fn_name: sym.display_name.clone(),
+            sym: sym.raw_sym.clone(),
+            file: sym.file.clone(),
+            size_bytes: sym.size_bytes,
+            text,
+        })
+    }
+
+    let (want_mca, diff_asm_opt): (bool, Option<str>) = match req.mode {
+        ProfileMode.Asm { mca, diff_asm } => (mca, diff_asm.clone())
+        _ => (false, Option<str>.None)
+    }
+    let mca_opt: Option<ProfileMca> = .None
+    if want_mca && first_name != "" {
+        let is_arm64 = target.triple.starts_with("aarch64") || target.triple.starts_with("arm64")
+        let is_phys_host = match parsed_target {
+            .Some(t) => t == phys_host
+            .None => target.triple == phys_host.triple()
+        }
+        let (clean_asm, insn_count) = prof_asm_sanitize_for_mca(first_raw_lines, is_arm64)
+        let mcpu = prof_asm_mca_cpu_for(target.triple, is_phys_host, target.cpu, blood.drive_core.env_text("BLOOD_CPU"))
+        let mca_tool = blood.drive_core.find_host_tool_for_cc("llvm-mca", blood.drive_core.ToolKind.Llvm, cc_path)
+        let (mo, mnote) = prof_asm_run_mca(move ProfAsmMcaRunSpec {
+            tool: mca_tool,
+            clean_asm,
+            insn_count,
+            fn_name: first_name.clone(),
+            triple: target.triple.clone(),
+            mcpu,
+            scratch: scratch.clone(),
+            target_os: host_os,
+        })
+        mca_opt = mo
+        if mnote is .Some(n) { notes.push(n) }
+        if take > 1u64 && mca_opt is Option.Some { notes.push("llvm-mca analyzed the first match ('$first_name'); narrow --fn to inspect another") }
+    }
+
+    let diff_opt: Option<ProfileAsmDiff> = .None
+    if diff_asm_opt is Option.Some(dspec) && take > 0u64 {
+        let is_phys_host_d = match parsed_target {
+            .Some(t) => t == phys_host
+            .None => target.triple == phys_host.triple()
+        }
+        let mcpu_d = prof_asm_mca_cpu_for(target.triple, is_phys_host_d, target.cpu, blood.drive_core.env_text("BLOOD_CPU"))
+        match prof_asm_run_diff(
+            dspec,
+            matches[0u64],
+            first_raw_lines,
+            mca_opt,
+            tool,
+            want_mca,
+            move ProfAsmDiffSpec {
+                target_triple: target.triple.clone(),
+                mcpu: mcpu_d,
+                cc_path: cc_path.clone(),
+                scratch: scratch.clone(),
+            },
+            host_os,
+        ) {
+            .Ok(d) => diff_opt = Option.Some(d)
+            .Err(reason) => notes.push("--diff-asm skipped: $reason")
+        }
+    }
+
+    let pt = prof_asm_make_target(move target_spec, scanned, move Option.Some(tool.label.clone()))
+    let asm = ProfileAsm {
+        filter: req.filter.clone(),
+        tool: tool.label,
+        has_source,
+        total_matches: total,
+        truncated: total - take,
+        ambiguous: false,
+        candidates: [],
+        fns,
+        diff: diff_opt,
+    }
+    render_profile(prof_asm_make_report(pt, 0u8, Option.None, asm, mca_opt, notes), fmt)
+}

@@ -1,0 +1,1211 @@
+/// RESP2/RESP3 value model, bounded decoder limits, compact 16-byte flat tape (`RespTape`),
+/// and fast wire encoders.
+namespace redis
+
+priv const MAX_RESP_DEPTH: u64 = 512u64
+
+/// Wire protocol version negotiated with the Redis server.
+@derive(Copy, Eq, Show)
+pub enum Protocol {
+    Resp2,
+    Resp3,
+}
+
+/// Hard safety limits enforced by the incremental RESP2/RESP3 decoder before allocating.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Maximum nesting depth of arrays, maps, sets, pushes, and attributes (default `64`, hard ceiling `512`).
+    pub max_depth: u64 = 64,
+    /// Maximum byte length of a single bulk string, bulk error, verbatim string, or streamed string (default `512 MiB`).
+    pub max_bulk_len: u64 = 536_870_912,
+    /// Maximum element count (or pair count for maps/attributes) of a single aggregate (default `1_048_576`).
+    pub max_aggregate_len: u64 = 1_048_576,
+    /// Maximum cumulative wire bytes consumed for one top-level RESP frame (default `64 MiB`).
+    pub max_frame_bytes: u64 = 67_108_864,
+    /// Maximum line length before `\r\n` for headers, simple strings, errors, and numbers (default `64 KiB`).
+    pub max_line_len: u64 = 65_536,
+}
+
+/// Returns the default bounded `Limits`.
+pub fn Limits.default() -> Limits { Limits {} }
+
+/// Compact 24-byte RESP3 verbatim string storing validated `"<3-byte-fmt>:<data>"` wire bytes.
+@derive(Eq, Show)
+pub struct VerbatimString {
+    priv raw: Vec<u8>,
+}
+
+/// Constructs a validated `VerbatimString` from a 3-byte UTF-8 `format` tag and payload `data`.
+pub fn VerbatimString.new(format: str, data: [u8]) -> VerbatimString fails { Error } {
+    let fbs: [u8] = format
+    if fbs.len() != 3 { fail Error.Protocol(.InvalidVerbatimFormat) }
+    let out = std.bytes.Bytes.with_capacity(4 + data.len())
+    out.push_bytes(fbs)
+    out.push_byte(':')
+    out.push_bytes(data)
+    VerbatimString { raw: out.into_vec() }
+}
+
+/// Copies a byte slice into an owned `Vec<u8>` via a single bulk `memcpy`, avoiding
+/// `std.slice.to_vec`'s per-byte `Vec.push` loop.
+@inline
+priv fn bytes_to_vec(bs: [u8]) -> Vec<u8> {
+    let n = bs.len()
+    if n == 0 { return [] }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(bs)
+    b.into_vec()
+}
+
+priv fn verbatim_from_validated_bytes(bs: [u8]) -> VerbatimString {
+    VerbatimString { raw: bytes_to_vec(bs) }
+}
+
+/// Returns the 3-byte format tag (e.g. `"txt"`, `"mkd"`).
+pub fn VerbatimString.format(v: VerbatimString) -> str {
+    if v.raw.len() < 3 { return "" }
+    std.bytes.to_str(v.raw.view_of()[0..3]) ?? ""
+}
+
+/// Borrows the payload bytes following the 4-byte `"fmt:"` prefix.
+@inline
+pub fn VerbatimString.data(v: VerbatimString) -> [u8] {
+    let bs = v.raw.view_of()
+    if bs.len() >= 4 { bs[4..bs.len()] } else { bs[0..0] }
+}
+
+/// Borrows the raw `"fmt:data"` wire bytes.
+@inline
+pub fn VerbatimString.raw_bytes(v: VerbatimString) -> [u8] { v.raw.view_of() }
+
+/// Returns an owned copy of the payload bytes (without the `"fmt:"` prefix).
+pub fn VerbatimString.to_data_vec(v: VerbatimString) -> Vec<u8> {
+    bytes_to_vec(v.data())
+}
+
+/// Key-value pair in a RESP3 Map (`%`) or Attribute (`|`) (`64` bytes — one cache line).
+@derive(Eq, Show)
+pub struct MapEntry {
+    pub key: Value,
+    pub value: Value,
+}
+
+/// Payload behind `Value.Attributed`, stored out-of-line so `sizeof(Value)` stays `32` bytes.
+@derive(Eq, Show)
+pub struct AttributedValue {
+    pub attrs: Vec<MapEntry>,
+    pub value: Value,
+}
+
+/// Compact 32-byte owned RESP2/RESP3 value tree.
+///
+/// Every variant payload fits in `<= 24` bytes (`sizeof(Value) == 32`, `sizeof(MapEntry) == 64`).
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    SimpleString(str),
+    SimpleError(ServerError),
+    Int(i64),
+    Bulk(Vec<u8>),
+    Array(Vec<Value>),
+    Bool(bool),
+    Double(f64),
+    BigNumber(str),
+    BulkError(ServerError),
+    Verbatim(VerbatimString),
+    Map(Vec<MapEntry>),
+    Set(Vec<Value>),
+    Push(Vec<Value>),
+    /// RESP3 attribute map (`|`) attached to a single inner value (always length `1`).
+    Attributed(Vec<AttributedValue>),
+}
+
+/// Constructs a `Value.Attributed` wrapping `value` with attribute map `attrs`.
+pub fn Value.attributed(move attrs: Vec<MapEntry>, move value: Value) -> Value {
+    .Attributed([AttributedValue { attrs, value }])
+}
+
+/// Short human-readable RESP type name for `v` (used in `Error.TypeMismatch`).
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .SimpleString(_) => "simple_string",
+        .SimpleError(_) => "simple_error",
+        .Int(_) => "integer",
+        .Bulk(_) => "bulk_string",
+        .Array(_) => "array",
+        .Bool(_) => "boolean",
+        .Double(_) => "double",
+        .BigNumber(_) => "big_number",
+        .BulkError(_) => "bulk_error",
+        .Verbatim(_) => "verbatim_string",
+        .Map(_) => "map",
+        .Set(_) => "set",
+        .Push(_) => "push",
+        .Attributed(_) => "attributed",
+    }
+}
+
+/// True when `v` is `Value.Null`.
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// True when `v` is a `SimpleError` or `BulkError`.
+pub fn Value.is_error(v: Value) -> bool { v is .SimpleError(_) | .BulkError(_) }
+
+/// Unwraps any outer `Value.Attributed` wrappers, returning the underlying value.
+pub fn Value.unwrap_attributed(move v: Value) -> Value {
+    loop (cur: Value = move v) {
+        match move cur {
+            .Attributed(vs) => {
+                let .Some(av) = vs.try_pop() else { break .Null }
+                let AttributedValue { attrs: _, value: inner } = move av
+                continue(move inner)
+            }
+            other => break other,
+        }
+    }
+}
+
+/// Fails with `Error.Server` if `v` is a server error; otherwise returns the unwrapped value.
+pub fn Value.check_error(move v: Value) -> Value fails { Error } {
+    let inner = v.unwrap_attributed()
+    match move inner {
+        .SimpleError(e) => fail Error.Server(move e),
+        .BulkError(e) => fail Error.Server(move e),
+        other => other,
+    }
+}
+
+/// Extracts an owned `str` from a `SimpleString`, `Bulk`, `Verbatim`, or `BigNumber`.
+pub fn Value.into_str(move v: Value) -> str fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .SimpleString(s) => s,
+        .Bulk(bs) => {
+            try { std.bytes.to_str(bs.view_of())? } catch {
+                std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
+            }
+        }
+        .Verbatim(vs) => {
+            try { std.bytes.to_str(vs.data())? } catch {
+                std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
+            }
+        }
+        .BigNumber(s) => s,
+        other => fail Error.TypeMismatch { expected: "string", got: other.type_name() },
+    }
+}
+
+/// Extracts `Option<str>` (`None` for `Value.Null`).
+pub fn Value.into_opt_str(move v: Value) -> Option<str> fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Null => .None,
+        other => .Some(other.into_str()?),
+    }
+}
+
+/// Extracts raw bytes from a `Bulk`, `SimpleString`, or `Verbatim`.
+pub fn Value.into_bytes(move v: Value) -> Vec<u8> fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Bulk(bs) => bs,
+        .SimpleString(s) => std.bytes.of_str(s),
+        .Verbatim(vs) => vs.to_data_vec(),
+        other => fail Error.TypeMismatch { expected: "bytes", got: other.type_name() },
+    }
+}
+
+/// Extracts `Option<Vec<u8>>` (`None` for `Value.Null`).
+pub fn Value.into_opt_bytes(move v: Value) -> Option<Vec<u8>> fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Null => .None,
+        other => .Some(other.into_bytes()?),
+    }
+}
+
+/// Extracts an `i64` from an `Int`, or parses decimal text from a `Bulk` or `SimpleString`.
+pub fn Value.into_i64(move v: Value) -> i64 fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Int(n) => n,
+        .Bulk(bs) => {
+            try { std.num.parse_i64_bytes(bs.view_of())? } catch {
+                std.Malformed { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+                std.Overflow { .. } => fail Error.TypeMismatch { expected: "i64", got: "bulk_string" },
+            }
+        }
+        .SimpleString(s) => {
+            let bs: [u8] = s
+            try { std.num.parse_i64_bytes(bs)? } catch {
+                std.Malformed { .. } => fail Error.TypeMismatch { expected: "i64", got: "simple_string" },
+                std.Overflow { .. } => fail Error.TypeMismatch { expected: "i64", got: "simple_string" },
+            }
+        }
+        other => fail Error.TypeMismatch { expected: "i64", got: other.type_name() },
+    }
+}
+
+/// Extracts an `f64` from a `Double`, `Int`, or parses float text from a `Bulk` or `SimpleString`.
+pub fn Value.into_f64(move v: Value) -> f64 fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Double(x) => x,
+        .Int(n) => n.to_f64(),
+        .Bulk(bs) => parse_resp_double_bytes(bs.view_of()) catch {
+            _ => fail Error.TypeMismatch { expected: "f64", got: "bulk_string" }
+        },
+        .SimpleString(s) => {
+            let bs: [u8] = s
+            parse_resp_double_bytes(bs) catch {
+                _ => fail Error.TypeMismatch { expected: "f64", got: "simple_string" }
+            }
+        }
+        other => fail Error.TypeMismatch { expected: "f64", got: other.type_name() },
+    }
+}
+
+/// Extracts a `bool` from a RESP3 `Bool`, integer (`0` = false, non-zero = true), or `"OK"`/`"1"`/`"0"`.
+pub fn Value.into_bool(move v: Value) -> bool fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Bool(b) => b,
+        .Int(n) => n != 0,
+        .SimpleString(s) => {
+            if s == "OK" || s == "1" || s == "true" { true }
+            else if s == "0" || s == "false" { false }
+            else { fail Error.TypeMismatch { expected: "bool", got: "simple_string" } }
+        }
+        other => fail Error.TypeMismatch { expected: "bool", got: other.type_name() },
+    }
+}
+
+/// Extracts elements from an `Array`, `Set`, or `Push` (`Null` becomes an empty `Vec`).
+pub fn Value.into_array(move v: Value) -> Vec<Value> fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Null => [],
+        .Array(xs) => xs,
+        .Set(xs) => xs,
+        .Push(xs) => xs,
+        other => fail Error.TypeMismatch { expected: "array", got: other.type_name() },
+    }
+}
+
+/// Extracts key-value pairs from a RESP3 `Map`, or a RESP2 even-length flat `Array`.
+pub fn Value.into_map(move v: Value) -> Vec<MapEntry> fails { Error } {
+    let inner = v.check_error()?
+    match move inner {
+        .Null => [],
+        .Map(entries) => entries,
+        .Array(xs) => {
+            let n = xs.len()
+            if (n & 1) != 0 {
+                fail Error.TypeMismatch { expected: "even_array_or_map", got: "odd_array" }
+            }
+            let out: Vec<MapEntry> = Vec.with_capacity(n / 2)
+            let pending_key: Option<Value> = .None
+            for item in move xs {
+                let cur = std.mem.replace(mut pending_key, .None)
+                match move cur {
+                    .None => { pending_key = .Some(move item) }
+                    .Some(k) => out.push(MapEntry { key: move k, value: move item }),
+                }
+            }
+            out
+        }
+        other => fail Error.TypeMismatch { expected: "map", got: other.type_name() },
+    }
+}
+
+/// Parses a RESP3 double payload (`inf`, `-inf`, `nan`, or finite decimal float).
+priv fn parse_resp_double_bytes(bs: [u8]) -> f64 fails { Error } {
+    let n = bs.len()
+    if n == 0 { fail Error.Protocol(.InvalidFloat) }
+    if n == 3 {
+        let b0 = bs[0]
+        let b1 = bs[1]
+        let b2 = bs[2]
+        if (b0 == 'i' || b0 == 'I') && (b1 == 'n' || b1 == 'N') && (b2 == 'f' || b2 == 'F') {
+            return std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+        }
+        if (b0 == 'n' || b0 == 'N') && (b1 == 'a' || b1 == 'A') && (b2 == 'n' || b2 == 'N') {
+            return std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        }
+    } else if n == 4 && bs[0] == '-' {
+        let b1 = bs[1]
+        let b2 = bs[2]
+        let b3 = bs[3]
+        if (b1 == 'i' || b1 == 'I') && (b2 == 'n' || b2 == 'N') && (b3 == 'f' || b3 == 'F') {
+            return std.f64.from_bits(0xfff0_0000_0000_0000u64)
+        }
+        if (b1 == 'n' || b1 == 'N') && (b2 == 'a' || b2 == 'A') && (b3 == 'n' || b3 == 'N') {
+            return std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        }
+    } else if n == 4 && bs[0] == '+' {
+        let b1 = bs[1]
+        let b2 = bs[2]
+        let b3 = bs[3]
+        if (b1 == 'i' || b1 == 'I') && (b2 == 'n' || b2 == 'N') && (b3 == 'f' || b3 == 'F') {
+            return std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+        }
+        if (b1 == 'n' || b1 == 'N') && (b2 == 'a' || b2 == 'A') && (b3 == 'n' || b3 == 'N') {
+            return std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+        }
+    }
+    try { std.num.parse_f64_bytes(bs)? } catch {
+        std.Malformed { .. } => fail Error.Protocol(.InvalidFloat)
+    }
+}
+
+/// Validates RESP3 BigNumber grammar: optional sign, followed by 1+ ASCII digits.
+priv fn is_valid_big_number(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 { return false }
+    let i: u64 = if bs[0] == '-' || bs[0] == '+' { 1 } else { 0 }
+    if i >= n { return false }
+    while i < n {
+        let b = bs[i]
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+// ============================================================================
+// Compact 16-Byte Flat Tape Representation (`RespTape`)
+// ============================================================================
+
+/// Kind of a single node stored in a flat [[RespTape]].
+@derive(Copy, Eq, Show)
+pub enum TapeKind {
+    Null,
+    SimpleString,
+    SimpleError,
+    Int,
+    Bulk,
+    Array,
+    Bool,
+    Double,
+    BigNumber,
+    BulkError,
+    Verbatim,
+    Map,
+    Set,
+    Push,
+    Attribute,
+}
+
+priv const TAG_NULL: u64 = 0
+priv const TAG_SIMPLE_STRING: u64 = 1
+priv const TAG_SIMPLE_ERROR: u64 = 2
+priv const TAG_INT: u64 = 3
+priv const TAG_BULK: u64 = 4
+priv const TAG_ARRAY: u64 = 5
+priv const TAG_BOOL: u64 = 6
+priv const TAG_DOUBLE: u64 = 7
+priv const TAG_BIG_NUMBER: u64 = 8
+priv const TAG_BULK_ERROR: u64 = 9
+priv const TAG_VERBATIM: u64 = 10
+priv const TAG_MAP: u64 = 11
+priv const TAG_SET: u64 = 12
+priv const TAG_PUSH: u64 = 13
+priv const TAG_ATTRIBUTE: u64 = 14
+
+@inline(always)
+priv fn kind_to_tag(k: TapeKind) -> u64 {
+    match k {
+        .Null => TAG_NULL,
+        .SimpleString => TAG_SIMPLE_STRING,
+        .SimpleError => TAG_SIMPLE_ERROR,
+        .Int => TAG_INT,
+        .Bulk => TAG_BULK,
+        .Array => TAG_ARRAY,
+        .Bool => TAG_BOOL,
+        .Double => TAG_DOUBLE,
+        .BigNumber => TAG_BIG_NUMBER,
+        .BulkError => TAG_BULK_ERROR,
+        .Verbatim => TAG_VERBATIM,
+        .Map => TAG_MAP,
+        .Set => TAG_SET,
+        .Push => TAG_PUSH,
+        .Attribute => TAG_ATTRIBUTE,
+    }
+}
+
+@inline(always)
+priv fn tag_to_kind(tag: u64) -> TapeKind {
+    match tag {
+        0 => .Null,
+        1 => .SimpleString,
+        2 => .SimpleError,
+        3 => .Int,
+        4 => .Bulk,
+        5 => .Array,
+        6 => .Bool,
+        7 => .Double,
+        8 => .BigNumber,
+        9 => .BulkError,
+        10 => .Verbatim,
+        11 => .Map,
+        12 => .Set,
+        13 => .Push,
+        _ => .Attribute,
+    }
+}
+
+/// Compact 16-byte flat node inside a [[RespTape]] (4 nodes per 64-byte cache line).
+///
+/// `meta` packs the 4-bit `TapeKind` tag in bits `0..4` and the secondary value `b`
+/// (byte length or next-sibling node index) in bits `4..64`. `payload` holds `a`
+/// (`i64` bits, `f64` bits, `bool` `0`/`1`, byte offset in `tape.data`, or container count).
+@derive(Copy, Eq, Show)
+pub struct TapeNode {
+    priv meta: u64,
+    priv payload: u64,
+}
+
+@inline(always)
+priv fn make_tape_node(kind: TapeKind, a: u64, b: u64) -> TapeNode {
+    TapeNode { meta: (b << 4) | kind_to_tag(kind), payload: a }
+}
+
+/// Returns the [[TapeKind]] of `n`.
+@inline(always)
+pub fn TapeNode.kind(n: TapeNode) -> TapeKind {
+    tag_to_kind(n.meta & 0x0f)
+}
+
+/// Returns the element/pair count (for containers) or byte offset (for string/bulk nodes).
+@inline(always)
+pub fn TapeNode.a(n: TapeNode) -> u64 { n.payload }
+
+/// Returns the next-sibling index (for containers) or byte length (for string/bulk nodes).
+@inline(always)
+pub fn TapeNode.b(n: TapeNode) -> u64 { n.meta >> 4 }
+
+/// Reusable flat-arena RESP2/RESP3 decoded buffer.
+///
+/// Decoding into a `RespTape` stores all nodes in one contiguous `Vec<TapeNode>` (`16 B/node`)
+/// and all string/bulk bytes in one contiguous `std.bytes.Bytes` slab, avoiding per-value heap
+/// allocations. Call `RespTape.clear` between frames or pipeline batches to retain capacity.
+pub struct RespTape {
+    priv nodes: Vec<TapeNode>,
+    priv data: std.bytes.Bytes,
+}
+
+/// Creates an empty `RespTape`.
+pub fn RespTape.new() -> RespTape {
+    RespTape { nodes: [], data: std.bytes.Bytes.new() }
+}
+
+/// Creates an empty `RespTape` with pre-reserved node and byte slab capacities.
+pub fn RespTape.with_capacity(node_cap: u64, byte_cap: u64) -> RespTape {
+    RespTape {
+        nodes: Vec.with_capacity(node_cap),
+        data: std.bytes.Bytes.with_capacity(byte_cap),
+    }
+}
+
+/// Clears all nodes and payload bytes while keeping allocated capacities for reuse.
+@inline
+pub fn RespTape.clear(mut t: RespTape) {
+    t.nodes.clear()
+    t.data.clear()
+}
+
+/// Number of nodes currently stored in `t`.
+@inline
+pub fn RespTape.len(t: RespTape) -> u64 { t.nodes.len() }
+
+/// Number of payload bytes currently stored in `t`.
+@inline
+pub fn RespTape.data_len(t: RespTape) -> u64 { t.data.len() }
+
+/// Returns the `TapeNode` at `idx`.
+@inline
+pub fn RespTape.node(t: RespTape, idx: u64) -> TapeNode { t.nodes[idx] }
+
+/// Borrows the raw payload bytes of a string/bulk/error/bignumber/verbatim node at `idx`.
+@inline
+pub fn RespTape.bytes_of(t: RespTape, idx: u64) -> [u8] {
+    let nd = t.nodes[idx]
+    let tag = nd.meta & 0x0f
+    let len = nd.meta >> 4
+    if tag == TAG_VERBATIM {
+        let off = nd.payload + 4
+        let plen = if len >= 4 { len - 4 } else { 0 }
+        return t.data.view_range(off, off + plen)
+    }
+    t.data.view_range(nd.payload, nd.payload + len)
+}
+
+/// Borrows the 3-byte format tag of a `Verbatim` node at `idx`.
+@inline
+pub fn RespTape.verbatim_format_bytes(t: RespTape, idx: u64) -> [u8] {
+    let nd = t.nodes[idx]
+    let len = nd.meta >> 4
+    if len >= 3 {
+        t.data.view_range(nd.payload, nd.payload + 3)
+    } else {
+        t.data.view_range(0, 0)
+    }
+}
+
+/// Returns the `i64` payload of an `Int` node at `idx`.
+@inline
+pub fn RespTape.int_of(t: RespTape, idx: u64) -> i64 { t.nodes[idx].payload.to_i64() }
+
+/// Returns the `f64` payload of a `Double` node at `idx`.
+@inline
+pub fn RespTape.double_of(t: RespTape, idx: u64) -> f64 { std.f64.from_bits(t.nodes[idx].payload) }
+
+/// Returns the `bool` payload of a `Bool` node at `idx`.
+@inline
+pub fn RespTape.bool_of(t: RespTape, idx: u64) -> bool { t.nodes[idx].payload != 0 }
+
+/// Whether `tag` is `TAG_ARRAY` or `>= TAG_MAP` (covering `TAG_MAP` through `TAG_ATTRIBUTE` and
+/// unused 4-bit tag 15). Aggregate nodes store their subtree-end index in `meta >> 4` and count
+/// toward the materialization depth limit even when empty.
+@inline(always)
+priv fn tape_tag_is_aggregate(tag: u64) -> bool {
+    tag == TAG_ARRAY || tag >= TAG_MAP
+}
+
+/// Returns the index immediately past the subtree rooted at `idx` in `O(1)`.
+@inline
+pub fn RespTape.next_sibling(t: RespTape, idx: u64) -> u64 {
+    let nd = t.nodes[idx]
+    let tag = nd.meta & 0x0f
+    if tape_tag_is_aggregate(tag) {
+        nd.meta >> 4
+    } else {
+        idx + 1
+    }
+}
+
+/// Decodes a UTF-8 `str` copy of a string/bulk/error/bignumber/verbatim node at `idx`.
+pub fn RespTape.str_of(t: RespTape, idx: u64) -> str fails { Error } {
+    let bs = t.bytes_of(idx)
+    try { std.bytes.to_str(bs)? } catch {
+        std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
+    }
+}
+
+/// Materializes the subtree rooted at `idx` into an owned [[Value]].
+pub fn RespTape.to_value(t: RespTape, idx: u64) -> Value fails { Error } {
+    let (v, _next) = tape_materialize_at(t, idx, 0u64)?
+    v
+}
+
+priv fn tape_materialize_at(t: RespTape, idx: u64, depth: u64) -> (Value, u64) fails { Error } {
+    let nd = t.nodes[idx]
+    let tag = nd.meta & 0x0f
+    if tape_tag_is_aggregate(tag) && depth >= MAX_RESP_DEPTH {
+        fail Error.Protocol(.MaxDepthExceeded)
+    }
+    let b = nd.meta >> 4
+    let a = nd.payload
+    match tag {
+        0 => (.Null, idx + 1),
+        6 => (.Bool(a != 0), idx + 1),
+        3 => (.Int(a.to_i64()), idx + 1),
+        7 => (.Double(std.f64.from_bits(a)), idx + 1),
+        1 => (.SimpleString(t.str_of(idx)?), idx + 1),
+        2 => {
+            let s = t.str_of(idx)?
+            (.SimpleError(ServerError.from_owned(move s)), idx + 1)
+        }
+        9 => {
+            let s = t.str_of(idx)?
+            (.BulkError(ServerError.from_owned(move s)), idx + 1)
+        }
+        8 => (.BigNumber(t.str_of(idx)?), idx + 1),
+        4 => (.Bulk(bytes_to_vec(t.data.view_range(a, a + b))), idx + 1),
+        10 => (.Verbatim(verbatim_from_validated_bytes(t.data.view_range(a, a + b))), idx + 1),
+        5 => {
+            let out: Vec<Value> = Vec.with_capacity(a)
+            let cur: u64 = idx + 1
+            for _ in 0..a {
+                let (item, next) = tape_materialize_at(t, cur, depth + 1u64)?
+                out.push(move item)
+                cur = next
+            }
+            (.Array(out), b)
+        }
+        12 => {
+            let out: Vec<Value> = Vec.with_capacity(a)
+            let cur: u64 = idx + 1
+            for _ in 0..a {
+                let (item, next) = tape_materialize_at(t, cur, depth + 1u64)?
+                out.push(move item)
+                cur = next
+            }
+            (.Set(out), b)
+        }
+        13 => {
+            let out: Vec<Value> = Vec.with_capacity(a)
+            let cur: u64 = idx + 1
+            for _ in 0..a {
+                let (item, next) = tape_materialize_at(t, cur, depth + 1u64)?
+                out.push(move item)
+                cur = next
+            }
+            (.Push(out), b)
+        }
+        11 => {
+            let out: Vec<MapEntry> = Vec.with_capacity(a)
+            let cur: u64 = idx + 1
+            for _ in 0..a {
+                let (k, next1) = tape_materialize_at(t, cur, depth + 1u64)?
+                let (v, next2) = tape_materialize_at(t, next1, depth + 1u64)?
+                out.push(MapEntry { key: k, value: v })
+                cur = next2
+            }
+            (.Map(out), b)
+        }
+        _ => {
+            let attrs: Vec<MapEntry> = Vec.with_capacity(a)
+            let cur: u64 = idx + 1
+            for _ in 0..a {
+                let (k, next1) = tape_materialize_at(t, cur, depth + 1u64)?
+                let (v, next2) = tape_materialize_at(t, next1, depth + 1u64)?
+                attrs.push(MapEntry { key: k, value: v })
+                cur = next2
+            }
+            let (val, _) = tape_materialize_at(t, cur, depth + 1u64)?
+            (Value.attributed(move attrs, move val), b)
+        }
+    }
+}
+
+@inline(always)
+priv fn tape_push_node(mut t: RespTape, nd: TapeNode) -> u64 {
+    let idx = t.nodes.len()
+    t.nodes.push(nd)
+    idx
+}
+
+@inline(always)
+priv fn tape_set_node(mut t: RespTape, idx: u64, nd: TapeNode) {
+    t.nodes[idx] = nd
+}
+
+@inline(always)
+priv fn tape_push_bytes(mut t: RespTape, bs: [u8]) -> (u64, u64) {
+    let off = t.data.len()
+    let n = bs.len()
+    if n > 0 {
+        t.data.push_bytes(bs)
+    }
+    (off, n)
+}
+
+// ============================================================================
+// Fast Wire Encoders (Zero Intermediate Allocations via `SpareWriter`)
+// ============================================================================
+
+/// Argument passed to generic `Client.cmd` / `Pipeline.cmd` calls.
+@derive(Eq, Show)
+pub enum Arg {
+    Str(str),
+    Bytes(Vec<u8>),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
+
+@cold
+@overflow(wrap)
+priv fn u64_dec_len_large(n: u64) -> u64 {
+    let v = n
+    let d: u64 = 0
+    while v > 0 {
+        v /= 10
+        d += 1
+    }
+    d
+}
+
+/// Number of ASCII decimal digits required to format `n`.
+@inline
+priv fn u64_dec_len(n: u64) -> u64 {
+    if n < 10 { return 1 }
+    if n < 100 { return 2 }
+    if n < 1_000 { return 3 }
+    if n < 10_000 { return 4 }
+    if n < 100_000 { return 5 }
+    if n < 1_000_000 { return 6 }
+    u64_dec_len_large(n)
+}
+
+@cold
+@overflow(wrap)
+priv fn spare_push_u64_large(mut w: std.bytes.SpareWriter, n: u64) {
+    let digits: [u8; 20] = [0; 20]
+    let pos: u64 = 20
+    let v = n
+    while v > 0 {
+        pos -= 1
+        digits[pos] = '0' + (v % 10).to_u8()
+        v /= 10
+    }
+    w.push_bytes(digits[pos..20])
+}
+
+/// Writes unsigned decimal digits of `n` directly to `w`. Keeps the common `< 100` path
+/// tiny so callers avoid code-size blowup and register spills; larger values spill to `@cold`.
+@inline(always)
+@overflow(wrap)
+priv fn spare_push_u64(mut w: std.bytes.SpareWriter, n: u64) {
+    if n < 10 {
+        w.push('0' + n.to_u8())
+        return
+    }
+    if n < 100 {
+        w.push('0' + (n / 10).to_u8())
+        w.push('0' + (n % 10).to_u8())
+        return
+    }
+    spare_push_u64_large(mut w, n)
+}
+
+
+
+@inline
+priv fn spare_push_bulk(mut w: std.bytes.SpareWriter, data: [u8]) {
+    let n = data.len()
+    w.push('$')
+    spare_push_u64(mut w, n)
+    w.push('\r')
+    w.push('\n')
+    if n > 0 {
+        w.push_bytes(data)
+    }
+    w.push('\r')
+    w.push('\n')
+}
+
+@overflow(wrap)
+priv fn spare_push_bulk_i64(mut w: std.bytes.SpareWriter, n: i64) {
+    let neg = n < 0
+    let mag: u64 = if neg {
+        0u64.wrapping_sub(n.to_u64())
+    } else {
+        n.to_u64()
+    }
+    let digits = u64_dec_len(mag) + (if neg { 1 } else { 0 })
+    w.push('$')
+    spare_push_u64(mut w, digits)
+    w.push('\r')
+    w.push('\n')
+    if neg { w.push('-') }
+    spare_push_u64(mut w, mag)
+    w.push('\r')
+    w.push('\n')
+}
+
+@overflow(wrap)
+priv fn spare_push_bulk_u64(mut w: std.bytes.SpareWriter, n: u64) {
+    let digits = u64_dec_len(n)
+    w.push('$')
+    spare_push_u64(mut w, digits)
+    w.push('\r')
+    w.push('\n')
+    spare_push_u64(mut w, n)
+    w.push('\r')
+    w.push('\n')
+}
+
+/// Appends a RESP array header (`*<argc>\r\n`) to `out`.
+@inline
+pub fn encode_array_header(mut out: std.bytes.Bytes, argc: u64) {
+    let max_add = 3 + u64_dec_len(argc)
+    let _ = out.write_spare(max_add) { mut w =>
+        w.push('*')
+        spare_push_u64(mut w, argc)
+        w.push('\r')
+        w.push('\n')
+    }
+}
+
+/// Appends a single RESP bulk string (`$<len>\r\n<bytes>\r\n`) to `out`.
+@inline
+pub fn encode_bulk_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    let n = data.len()
+    let max_add = 5 + u64_dec_len(n) + n
+    let _ = out.write_spare(max_add) { mut w =>
+        spare_push_bulk(mut w, data)
+    }
+}
+
+/// Appends a single RESP bulk string from a `str` to `out`.
+@inline
+pub fn encode_bulk_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    encode_bulk_bytes(mut out, bs)
+}
+
+/// Formats `n` as a RESP bulk string directly into `out` without heap allocation.
+@inline
+pub fn encode_bulk_i64(mut out: std.bytes.Bytes, n: i64) {
+    let _ = out.write_spare(28) { mut w =>
+        spare_push_bulk_i64(mut w, n)
+    }
+}
+
+/// Formats `n` as a RESP bulk string directly into `out` without heap allocation.
+@inline
+pub fn encode_bulk_u64(mut out: std.bytes.Bytes, n: u64) {
+    let _ = out.write_spare(27) { mut w =>
+        spare_push_bulk_u64(mut w, n)
+    }
+}
+
+/// Single-`write_spare` encoder for commands with a pre-encoded header prefix + 1 bulk argument.
+@inline
+priv fn encode_prefixed_1(mut out: std.bytes.Bytes, prefix: [u8], a1: [u8]) {
+    let n1 = a1.len()
+    let total = prefix.len() + 5 + u64_dec_len(n1) + n1
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes(prefix)
+        spare_push_bulk(mut w, a1)
+    }
+}
+
+/// Single-`write_spare` encoder for commands with a pre-encoded header prefix + 2 bulk arguments.
+@inline
+priv fn encode_prefixed_2(mut out: std.bytes.Bytes, prefix: [u8], a1: [u8], a2: [u8]) {
+    let n1 = a1.len()
+    let n2 = a2.len()
+    let total = prefix.len() + (5 + u64_dec_len(n1) + n1) + (5 + u64_dec_len(n2) + n2)
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes(prefix)
+        spare_push_bulk(mut w, a1)
+        spare_push_bulk(mut w, a2)
+    }
+}
+
+/// Single-`write_spare` encoder for commands with a pre-encoded header prefix + 3 bulk arguments.
+@inline
+priv fn encode_prefixed_3(mut out: std.bytes.Bytes, prefix: [u8], a1: [u8], a2: [u8], a3: [u8]) {
+    let n1 = a1.len()
+    let n2 = a2.len()
+    let n3 = a3.len()
+    let total = prefix.len() + (5 + u64_dec_len(n1) + n1) + (5 + u64_dec_len(n2) + n2) + (5 + u64_dec_len(n3) + n3)
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes(prefix)
+        spare_push_bulk(mut w, a1)
+        spare_push_bulk(mut w, a2)
+        spare_push_bulk(mut w, a3)
+    }
+}
+
+/// Single-`write_spare` encoder for commands with a pre-encoded prefix + 1 bulk + 1 `i64` argument.
+@inline
+priv fn encode_prefixed_1_i64(mut out: std.bytes.Bytes, prefix: [u8], a1: [u8], v: i64) {
+    let n1 = a1.len()
+    let total = prefix.len() + 5 + u64_dec_len(n1) + n1 + 28
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes(prefix)
+        spare_push_bulk(mut w, a1)
+        spare_push_bulk_i64(mut w, v)
+    }
+}
+
+/// Single-`write_spare` encoder for commands with a pre-encoded prefix + 1 `u64` argument.
+@inline
+priv fn encode_prefixed_u64(mut out: std.bytes.Bytes, prefix: [u8], v: u64) {
+    let total = prefix.len() + 27
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes(prefix)
+        spare_push_bulk_u64(mut w, v)
+    }
+}
+
+/// Single-`write_spare` encoder for `SET <key> <value> EX <seconds>`.
+@inline
+priv fn encode_set_ex_cmd(mut out: std.bytes.Bytes, key: [u8], val: [u8], seconds: u64) {
+    let nk = key.len()
+    let nv = val.len()
+    let total = 13 + (5 + u64_dec_len(nk) + nk) + (5 + u64_dec_len(nv) + nv) + 8 + 27
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes("*5\r\n$3\r\nSET\r\n")
+        spare_push_bulk(mut w, key)
+        spare_push_bulk(mut w, val)
+        w.push_bytes("$2\r\nEX\r\n")
+        spare_push_bulk_u64(mut w, seconds)
+    }
+}
+
+/// Encodes a 1-argument Redis command in a single `write_spare`.
+pub fn encode_cmd1(mut out: std.bytes.Bytes, a0: [u8]) {
+    let n0 = a0.len()
+    let total = 4 + 5 + u64_dec_len(n0) + n0
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes("*1\r\n")
+        spare_push_bulk(mut w, a0)
+    }
+}
+
+/// Encodes a 2-argument Redis command (e.g. `GET key`, `INCR key`) in a single `write_spare`.
+pub fn encode_cmd2(mut out: std.bytes.Bytes, a0: [u8], a1: [u8]) {
+    let n0 = a0.len()
+    let n1 = a1.len()
+    let total = 4 + (5 + u64_dec_len(n0) + n0) + (5 + u64_dec_len(n1) + n1)
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes("*2\r\n")
+        spare_push_bulk(mut w, a0)
+        spare_push_bulk(mut w, a1)
+    }
+}
+
+/// Encodes a 3-argument Redis command (e.g. `SET key val`, `HGET k f`) in a single `write_spare`.
+pub fn encode_cmd3(mut out: std.bytes.Bytes, a0: [u8], a1: [u8], a2: [u8]) {
+    let n0 = a0.len()
+    let n1 = a1.len()
+    let n2 = a2.len()
+    let total = 4 + (5 + u64_dec_len(n0) + n0) + (5 + u64_dec_len(n1) + n1) + (5 + u64_dec_len(n2) + n2)
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes("*3\r\n")
+        spare_push_bulk(mut w, a0)
+        spare_push_bulk(mut w, a1)
+        spare_push_bulk(mut w, a2)
+    }
+}
+
+/// Encodes a 4-argument Redis command (e.g. `HSET k f v`, `SETEX k ttl v`) in a single `write_spare`.
+pub fn encode_cmd4(mut out: std.bytes.Bytes, a0: [u8], a1: [u8], a2: [u8], a3: [u8]) {
+    let n0 = a0.len()
+    let n1 = a1.len()
+    let n2 = a2.len()
+    let n3 = a3.len()
+    let total = 4 + (5 + u64_dec_len(n0) + n0) + (5 + u64_dec_len(n1) + n1) + (5 + u64_dec_len(n2) + n2) + (5 + u64_dec_len(n3) + n3)
+    let _ = out.write_spare(total) { mut w =>
+        w.push_bytes("*4\r\n")
+        spare_push_bulk(mut w, a0)
+        spare_push_bulk(mut w, a1)
+        spare_push_bulk(mut w, a2)
+        spare_push_bulk(mut w, a3)
+    }
+}
+
+/// Encodes a Redis command from a slice of `str` arguments into `out`.
+pub fn encode_cmd_strs(mut out: std.bytes.Bytes, args: [str]) {
+    let argc = args.len()
+    let total: u64 = 3 + u64_dec_len(argc)
+    for i in 0..argc {
+        let n = args[i].len()
+        total += 5 + u64_dec_len(n) + n
+    }
+    let _ = out.write_spare(total) { mut w =>
+        w.push('*')
+        spare_push_u64(mut w, argc)
+        w.push('\r')
+        w.push('\n')
+        for i in 0..argc {
+            let bs: [u8] = args[i]
+            spare_push_bulk(mut w, bs)
+        }
+    }
+}
+
+/// Encodes a Redis command from a slice of `Arg` values into `out`.
+pub fn encode_cmd_args(mut out: std.bytes.Bytes, args: [Arg]) {
+    let argc = args.len()
+    let has_float = false
+    let total: u64 = 3 + u64_dec_len(argc)
+    for i in 0..argc {
+        match args[i] {
+            .Str(s) => {
+                let n = s.len()
+                total += 5 + u64_dec_len(n) + n
+            }
+            .Bytes(bs) => {
+                let n = bs.len()
+                total += 5 + u64_dec_len(n) + n
+            }
+            .Int(_) => { total += 28 }
+            .Uint(_) => { total += 27 }
+            .Float(_) => { has_float = true; total += 32 }
+        }
+    }
+    if !has_float {
+        let _ = out.write_spare(total) { mut w =>
+            w.push('*')
+            spare_push_u64(mut w, argc)
+            w.push('\r')
+            w.push('\n')
+            for i in 0..argc {
+                match args[i] {
+                    .Str(s) => {
+                        let bs: [u8] = s
+                        spare_push_bulk(mut w, bs)
+                    }
+                    .Bytes(bs) => spare_push_bulk(mut w, bs.view_of()),
+                    .Int(n) => spare_push_bulk_i64(mut w, n),
+                    .Uint(n) => spare_push_bulk_u64(mut w, n),
+                    .Float(_) => (),
+                }
+            }
+        }
+        return
+    }
+    out.reserve(total)
+    encode_array_header(mut out, argc)
+    for i in 0..argc {
+        match args[i] {
+            .Str(s) => encode_bulk_str(mut out, s),
+            .Bytes(bs) => encode_bulk_bytes(mut out, bs.view_of()),
+            .Int(n) => encode_bulk_i64(mut out, n),
+            .Uint(n) => encode_bulk_u64(mut out, n),
+            .Float(x) => encode_bulk_str(mut out, format_resp_f64(x)),
+        }
+    }
+}
+
+priv fn format_resp_f64(x: f64) -> str {
+    let bits = x.to_bits()
+    let exp = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000f_ffff_ffff_ffff
+    if exp == 0x7ff {
+        if mant != 0 { return "nan" }
+        return if (bits >> 63) != 0 { "-inf" } else { "inf" }
+    }
+    std.text.show(x)
+}
+
+priv fn check_no_crlf(s: str) fails { Error } {
+    let bs: [u8] = s
+    if std.bytes.find_byte2(bs, 0, bs.len(), '\r', '\n') < bs.len() {
+        fail Error.Protocol(.InvalidLineEnding)
+    }
+}
+
+@inline
+priv fn encode_tagged_blob(mut out: std.bytes.Bytes, tag: u8, bs: [u8]) {
+    let n = bs.len()
+    let _ = out.write_spare(5 + u64_dec_len(n) + n) { mut w =>
+        w.push(tag)
+        spare_push_u64(mut w, n)
+        w.push('\r')
+        w.push('\n')
+        if n > 0 { w.push_bytes(bs) }
+        w.push('\r')
+        w.push('\n')
+    }
+}
+
+/// Serializes any RESP2/RESP3 `Value` into `out` under `proto`.
+///
+/// In `Protocol.Resp2`, `Value.Null` encodes as `$-1\r\n` and RESP3-only types (`Bool`, `Double`,
+/// `BigNumber`, `BulkError`, `Verbatim`, `Map`, `Set`, `Push`, `Attributed`) fail with
+/// `Error.Unsupported`. In `Protocol.Resp3`, all types serialize natively.
+pub fn encode_value(mut out: std.bytes.Bytes, val: Value, proto: Protocol) fails { Error } {
+    match val {
+        .Null => {
+            if proto is .Resp3 {
+                out.push_bytes("_\r\n")
+            } else {
+                out.push_bytes("$-1\r\n")
+            }
+        }
+        .SimpleString(s) => {
+            check_no_crlf(s)?
+            out.push_byte('+')
+            out.push_str(s)
+            out.push_bytes("\r\n")
+        }
+        .SimpleError(e) => {
+            check_no_crlf(e.raw)?
+            out.push_byte('-')
+            out.push_str(e.raw)
+            out.push_bytes("\r\n")
+        }
+        .Int(n) => {
+            out.push_byte(':')
+            out.push_i64(n)
+            out.push_bytes("\r\n")
+        }
+        .Bulk(bs) => {
+            encode_bulk_bytes(mut out, bs.view_of())
+        }
+        .Array(xs) => {
+            encode_array_header(mut out, xs.len())
+            for i in 0..xs.len() {
+                encode_value(mut out, xs[i], proto)?
+            }
+        }
+        .Bool(b) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 boolean requires Protocol.Resp3") }
+            out.push_bytes(if b { "#t\r\n" } else { "#f\r\n" })
+        }
+        .Double(x) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 double requires Protocol.Resp3") }
+            out.push_byte(',')
+            out.push_str(format_resp_f64(x))
+            out.push_bytes("\r\n")
+        }
+        .BigNumber(s) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 big number requires Protocol.Resp3") }
+            let bs: [u8] = s
+            if !is_valid_big_number(bs) { fail Error.Protocol(.InvalidBigNumber) }
+            out.push_byte('(')
+            out.push_str(s)
+            out.push_bytes("\r\n")
+        }
+        .BulkError(e) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 bulk error requires Protocol.Resp3") }
+            let bs: [u8] = e.raw
+            encode_tagged_blob(mut out, '!', bs)
+        }
+        .Verbatim(vs) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 verbatim string requires Protocol.Resp3") }
+            let raw = vs.raw_bytes()
+            if raw.len() < 4 || raw[3] != ':' { fail Error.Protocol(.InvalidVerbatimFormat) }
+            encode_tagged_blob(mut out, '=', raw)
+        }
+        .Map(entries) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 map requires Protocol.Resp3") }
+            out.push_byte('%')
+            out.push_u64(entries.len())
+            out.push_bytes("\r\n")
+            for i in 0..entries.len() {
+                encode_value(mut out, entries[i].key, proto)?
+                encode_value(mut out, entries[i].value, proto)?
+            }
+        }
+        .Set(xs) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 set requires Protocol.Resp3") }
+            out.push_byte('~')
+            out.push_u64(xs.len())
+            out.push_bytes("\r\n")
+            for i in 0..xs.len() {
+                encode_value(mut out, xs[i], proto)?
+            }
+        }
+        .Push(xs) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 push requires Protocol.Resp3") }
+            out.push_byte('>')
+            out.push_u64(xs.len())
+            out.push_bytes("\r\n")
+            for i in 0..xs.len() {
+                encode_value(mut out, xs[i], proto)?
+            }
+        }
+        .Attributed(wrapped) => {
+            if proto is .Resp2 { fail Error.Unsupported("RESP3 attribute requires Protocol.Resp3") }
+            if wrapped.len() != 1 { fail Error.Protocol(.InvalidLength) }
+            let attrs = wrapped[0].attrs
+            out.push_byte('|')
+            out.push_u64(attrs.len())
+            out.push_bytes("\r\n")
+            for i in 0..attrs.len() {
+                encode_value(mut out, attrs[i].key, proto)?
+                encode_value(mut out, attrs[i].value, proto)?
+            }
+            encode_value(mut out, wrapped[0].value, proto)?
+        }
+    }
+}

@@ -1,0 +1,636 @@
+namespace bsort
+
+// C-locale byte, string-numeric, human, version, month and random comparison.
+// General numeric parsing lives in general.blood. This is the exact path
+// shared by checks, merge, radix collisions and unique.
+
+// ---------------------------------------------------------------------------
+// Plain bytewise order
+// ---------------------------------------------------------------------------
+
+/// Unsigned lexicographic byte order. Defers to `std.bytes.cmp` for its word and SIMD
+/// common-prefix scan, so long shared keys are skipped in wide blocks.
+@inline
+priv fn cmp_bytes_fast(a: [u8], b: [u8]) -> std.Ordering {
+    std.bytes.cmp(a, b)
+}
+
+/// Bytewise order with ASCII case folded (`-f`), for a key with no `-d` or `-i` filter.
+/// Eight bytes that are already identical fold to identical bytes, so a whole big-endian
+/// word of them is skipped before the bytewise fold loop takes over.
+@overflow(wrap)
+priv fn cmp_bytes_fold_simd(a: [u8], b: [u8], common: u64) -> std.Ordering requires common <= a.len && common <= b.len {
+    let s97 = std.simd.u8x32.splat(97u8)
+    let s25 = std.simd.u8x32.splat(25u8)
+    let s32 = std.simd.u8x32.splat(32u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= common {
+        let va = std.simd.u8x32.load(a, i)
+        let vb = std.simd.u8x32.load(b, i)
+        let fa = std.simd.u8x32.select((va - s97) <= s25, va - s32, va)
+        let fb = std.simd.u8x32.select((vb - s97) <= s25, vb - s32, vb)
+        let m: u32 = (fa != fb).bitmask()
+        if m != 0u32 {
+            let p = i + m.trailing_zeros().to_u64()
+            return key_to_upper(a[p]).cmp(key_to_upper(b[p]))
+        }
+        i += 32u64
+    }
+    while i < common {
+        let fa: u8 = key_to_upper(a[i])
+        let fb: u8 = key_to_upper(b[i])
+        if fa != fb { return fa.cmp(fb) }
+        i += 1u64
+    }
+    a.len.cmp(b.len)
+}
+
+priv fn cmp_bytes_fold_fast(a: [u8], b: [u8]) -> std.Ordering {
+    let common: u64 = if a.len < b.len { a.len } else { b.len }
+    if common >= 32u64 {
+        let fa0: u8 = key_to_upper(a[0u64])
+        let fb0: u8 = key_to_upper(b[0u64])
+        if fa0 != fb0 { return fa0.cmp(fb0) }
+        return cmp_bytes_fold_simd(a, b, common)
+    }
+    let i: u64 = 0
+    while i + 8 <= common {
+        if std.bytes.load_u64_be(a, i) != std.bytes.load_u64_be(b, i) { break }
+        i += 8
+    }
+    while i < common {
+        let fa: u8 = key_to_upper(a[i])
+        let fb: u8 = key_to_upper(b[i])
+        if fa != fb { return fa.cmp(fb) }
+        i += 1
+    }
+    a.len.cmp(b.len)
+}
+
+// ---------------------------------------------------------------------------
+// -n: exact arbitrary-precision decimals ("numcompare")
+// ---------------------------------------------------------------------------
+
+/// One `-n` field: the sign, plus the integer and fraction digit runs, with leading zeros
+/// of the integer part and trailing zeros of the fraction part trimmed away. `zero` says
+/// both runs are empty, which is the only way the value is exactly zero, sign ignored.
+@derive(Copy)
+priv struct CmpNum {
+    priv neg: bool,
+    priv zero: bool,
+    priv int_lo: u64,
+    priv int_hi: u64,
+    priv frac_lo: u64,
+    priv frac_hi: u64,
+}
+
+/// Splits an `-n` field into its sign and trimmed digit runs. No `'+'`, no exponent: `+5`
+/// and `1e5` parse as `0` and `1`, exactly like GNU.
+priv fn cmp_num_parse(s: [u8]) -> CmpNum {
+    let i: u64 = 0
+    while i < s.len && key_is_blank(s[i]) { i += 1 }
+    let neg: bool = false
+    if i < s.len && s[i] == '-' {
+        neg = true
+        i += 1
+    }
+    let raw_lo: u64 = i
+    while i < s.len() && key_is_digit(s[i]) { i += 1 }
+    let int_hi: u64 = i
+    let int_lo: u64 = raw_lo
+    while int_lo < int_hi && s[int_lo] == '0' { int_lo += 1 }
+    let frac_lo: u64 = i
+    let frac_hi: u64 = i
+    if i < s.len && s[i] == '.' {
+        i += 1
+        frac_lo = i
+        while i < s.len() && key_is_digit(s[i]) { i += 1 }
+        frac_hi = i
+        while frac_hi > frac_lo && s[frac_hi - 1] == '0' { frac_hi -= 1 }
+    }
+    let zero: bool = int_lo == int_hi && frac_lo == frac_hi
+    CmpNum {
+        neg: neg,
+        zero: zero,
+        int_lo: int_lo,
+        int_hi: int_hi,
+        frac_lo: frac_lo,
+        frac_hi: frac_hi,
+    }
+}
+
+/// Compares the magnitudes of two non-zero parsed decimals: the longer integer digit run
+/// wins, then the integer digits, then the fraction digits (a shorter fraction is smaller
+/// when it is a prefix).
+priv fn cmp_num_mag(a: [u8], b: [u8], pa: CmpNum, pb: CmpNum) -> std.Ordering {
+    let la: u64 = pa.int_hi - pa.int_lo
+    let lb: u64 = pb.int_hi - pb.int_lo
+    if la != lb { return la.cmp(lb) }
+    let ints: std.Ordering = cmp_bytes_fast(a[pa.int_lo..pa.int_hi], b[pb.int_lo..pb.int_hi])
+    if !(ints is std.Ordering.Equal) { return ints }
+    let fa: u64 = pa.frac_hi - pa.frac_lo
+    let fb: u64 = pb.frac_hi - pb.frac_lo
+    let common: u64 = if fa < fb { fa } else { fb }
+    let fracs: std.Ordering = cmp_bytes_fast(
+        a[pa.frac_lo..pa.frac_lo + common],
+        b[pb.frac_lo..pb.frac_lo + common],
+    )
+    if !(fracs is std.Ordering.Equal) { return fracs }
+    fa.cmp(fb)
+}
+
+/// `-n`: arbitrary-precision decimal order. A field with no digits at all is zero, so
+/// `abc`, `+5`, `-`, `.` and `-0.0` all equal `0`; otherwise the sign decides and equal
+/// signs compare magnitudes, reversed when negative.
+priv fn cmp_numeric(a: [u8], b: [u8]) -> std.Ordering {
+    let pa: CmpNum = cmp_num_parse(a)
+    let pb: CmpNum = cmp_num_parse(b)
+    if pa.zero && pb.zero { return std.Ordering.Equal }
+    if pa.zero {
+        return if pb.neg { std.Ordering.Greater } else { std.Ordering.Less }
+    }
+    if pb.zero {
+        return if pa.neg { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    if pa.neg != pb.neg {
+        return if pa.neg { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    let mag: std.Ordering = cmp_num_mag(a, b, pa, pb)
+    if pa.neg { mag.reverse() } else { mag }
+}
+
+// ---------------------------------------------------------------------------
+// -h: human-readable units ("find_unit_order" then "numcompare")
+// ---------------------------------------------------------------------------
+
+/// Builds a 256-byte lookup table mapping `-h` unit suffixes to `1..=10` (else `0`).
+@overflow(wrap)
+priv fn cmp_build_unit_lut(fold: bool) -> [u8; 256] {
+    let lut: [u8; 256] = [0u8; 256]
+    for i in 0u64..256u64 {
+        let b: u8 = if fold { key_to_upper(i.to_u8()) } else { i.to_u8() }
+        lut[i] = if b == 'k' || b == 'K' { 1u8 }
+            else if b == 'M' { 2u8 }
+            else if b == 'G' { 3u8 }
+            else if b == 'T' { 4u8 }
+            else if b == 'P' { 5u8 }
+            else if b == 'E' { 6u8 }
+            else if b == 'Z' { 7u8 }
+            else if b == 'Y' { 8u8 }
+            else if b == 'R' { 9u8 }
+            else if b == 'Q' { 10u8 }
+            else { 0u8 }
+    }
+    lut
+}
+
+priv const CMP_UNIT_LUT: [u8; 256] = cmp_build_unit_lut(false)
+priv const CMP_UNIT_LUT_FOLD: [u8; 256] = cmp_build_unit_lut(true)
+
+/// The unit order `-h` sorts by: the decimal exponent of the single byte adjacent to the
+/// numeric prefix, 0 when no `1`-`9` digit appears at all, and negated after a `'-'`.
+@overflow(wrap)
+priv fn cmp_human_unit_order_fold(s: [u8], fold: bool) -> i32 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && key_is_blank(s[i]) { i += 1u64 }
+    let neg: bool = false
+    if i < n && s[i] == '-' {
+        neg = true
+        i += 1u64
+    }
+    let nonzero: bool = false
+    while i < n && key_is_digit(s[i]) {
+        if s[i] != '0' { nonzero = true }
+        i += 1u64
+    }
+    if i < n && s[i] == '.' {
+        i += 1u64
+        while i < n && key_is_digit(s[i]) {
+            if s[i] != '0' { nonzero = true }
+            i += 1u64
+        }
+    }
+    if !nonzero || i >= n { return 0 }
+    let raw: u8 = if fold { CMP_UNIT_LUT_FOLD[s[i].to_u64()] } else { CMP_UNIT_LUT[s[i].to_u64()] }
+    let order: i32 = raw.to_i32()
+    if neg { 0 - order } else { order }
+}
+
+priv fn cmp_human_numeric(a: [u8], b: [u8], fold: bool) -> std.Ordering {
+    let oa: i32 = cmp_human_unit_order_fold(a, fold)
+    let ob: i32 = cmp_human_unit_order_fold(b, fold)
+    if oa != ob { return oa.cmp(ob) }
+    cmp_numeric(a, b)
+}
+
+/// Whether the bytes at `at` match `lit` ignoring ASCII case.
+priv fn cmp_eq_ci(s: [u8], at: u64, lit: str) -> bool {
+    if at > s.len || s.len - at < lit.len { return false }
+    std.bytes.eq_ignore_ascii_case(s, at, at + lit.len, lit)
+}
+
+// ---------------------------------------------------------------------------
+// -V: natural version order
+// ---------------------------------------------------------------------------
+
+/// Partitions a slice into the five strictly ordered version-sort classes:
+/// 0 = empty, 1 = ".", 2 = "..", 3 = other leading-dot, 4 = other non-empty.
+@inline(always)
+priv fn ver_class(s: [u8]) -> u8 {
+    let n: u64 = s.len
+    if n == 0u64 { return 0u8 }
+    if s[0u64] != '.' { return 4u8 }
+    if n == 1u64 { return 1u8 }
+    if n == 2u64 && s[1u64] == '.' { return 2u8 }
+    3u8
+}
+
+/// Rank of a single non-digit byte within a non-digit run.
+/// End-of-run uses rank 1, so '~' (0) sorts before it, ASCII letters (65..=122)
+/// sort after it, and all remaining bytes (256..=511) follow by unsigned value.
+@inline(always)
+priv fn ver_nondigit_rank(b: u8) -> u16 {
+    if b == '~' { return 0u16 }
+    if key_is_alpha(b) { return b.to_u16() }
+    256u16 + b.to_u16()
+}
+
+/// Length of the shortest non-empty prefix of `s` whose trailing suffix matches
+/// `(\.[A-Za-z~][A-Za-z0-9~]*)*`. Scans right to left without backtracking.
+@inline
+@overflow(wrap)
+priv fn ver_stem_len(s: [u8]) -> u64 {
+    let end: u64 = s.len
+    while end >= 3u64 {
+        let i: u64 = end
+        while i > 1u64 {
+            let c: u8 = s[i - 1u64]
+            if !key_is_alnum(c) && c != '~' { break }
+            i -= 1u64
+        }
+        if i == end || i < 2u64 || s[i - 1u64] != '.' { break }
+        let first: u8 = s[i]
+        if !key_is_alpha(first) && first != '~' { break }
+        end = i - 1u64
+    }
+    end
+}
+
+/// Compares the maximal ASCII digit runs starting at `x[ix0]` and `y[iy0]` as
+/// arbitrary-precision unsigned decimal integers. Leading zeros are ignored and
+/// equal numeric values tie. Returns the ordering and the indices past each run.
+@inline
+@overflow(wrap)
+priv fn ver_cmp_digits(x: [u8], ix0: u64, y: [u8], iy0: u64) -> (std.Ordering, u64, u64) {
+    let nx: u64 = x.len
+    let ny: u64 = y.len
+    let ix: u64 = ix0
+    let iy: u64 = iy0
+    while ix < nx && x[ix] == '0' { ix += 1u64 }
+    while iy < ny && y[iy] == '0' { iy += 1u64 }
+    let sx: u64 = ix
+    let sy: u64 = iy
+    while ix < nx && key_is_digit(x[ix]) { ix += 1u64 }
+    while iy < ny && key_is_digit(y[iy]) { iy += 1u64 }
+    let lx: u64 = ix - sx
+    let ly: u64 = iy - sy
+    if lx != ly { return (lx.cmp(ly), ix, iy) }
+    let ord: std.Ordering = if lx > 0u64 { std.bytes.cmp(x[sx..ix], y[sy..iy]) } else { .Equal }
+    (ord, ix, iy)
+}
+
+/// Compares two slices by alternating maximal non-digit and digit runs from
+/// left to right, without leading-zero or raw-byte tie-breaking.
+@overflow(wrap)
+priv fn ver_cmp_natural(x: [u8], y: [u8]) -> std.Ordering {
+    let nx: u64 = x.len
+    let ny: u64 = y.len
+    let ix: u64 = 0u64
+    let iy: u64 = 0u64
+    while ix < nx || iy < ny {
+        while true {
+            let hx: bool = ix < nx && !key_is_digit(x[ix])
+            let hy: bool = iy < ny && !key_is_digit(y[iy])
+            if !hx && !hy { break }
+            if hx && hy && x[ix] == y[iy] {
+                ix += 1u64
+                iy += 1u64
+                continue
+            }
+            let rx: u16 = if hx { ver_nondigit_rank(x[ix]) } else { 1u16 }
+            let ry: u16 = if hy { ver_nondigit_rank(y[iy]) } else { 1u16 }
+            return rx.cmp(ry)
+        }
+        let (ord, next_x, next_y) = ver_cmp_digits(x, ix, y, iy)
+        if !(ord is .Equal) { return ord }
+        ix = next_x
+        iy = next_y
+    }
+    .Equal
+}
+
+/// Natural version-order comparison on raw byte slices (zero heap allocation).
+/// Handles embedded NUL and non-ASCII bytes, separates trailing extension
+/// suffixes in a two-pass comparison, and leaves equal numeric runs tied.
+@overflow(wrap)
+priv fn cmp_version(a: [u8], b: [u8]) -> std.Ordering {
+    let ca: u8 = ver_class(a)
+    let cb: u8 = ver_class(b)
+    if ca != cb { return ca.cmp(cb) }
+    if ca <= 2u8 { return .Equal }
+
+    // Fast path: skip identical prefix bytes that cannot begin a stripped suffix.
+    // A '.' at index > 0 is safe to cross when both slices follow it with a digit.
+    let na: u64 = a.len
+    let nb: u64 = b.len
+    let common: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    let prefix_safe: bool = true
+    while i < common {
+        let ba: u8 = a[i]
+        let bb: u8 = b[i]
+        if ba != bb { break }
+        if i > 0u64 && ba == '.' {
+            let next: u64 = i + 1u64
+            if next >= common || !key_is_digit(a[next]) || !key_is_digit(b[next]) {
+                prefix_safe = false
+                break
+            }
+        }
+        i += 1u64
+    }
+    if prefix_safe {
+        if i == common {
+            if na == nb { return .Equal }
+        } else {
+            let ba: u8 = a[i]
+            let bb: u8 = b[i]
+            if ba != '.' && bb != '.' {
+                let da: bool = key_is_digit(ba)
+                let db: bool = key_is_digit(bb)
+                if !da && !db {
+                    return ver_nondigit_rank(ba).cmp(ver_nondigit_rank(bb))
+                }
+                if (da && db) || (i > 0u64 && key_is_digit(a[i - 1u64])) {
+                    let d: u64 = i
+                    while d > 0u64 && key_is_digit(a[d - 1u64]) { d -= 1u64 }
+                    let (ord, _, _) = ver_cmp_digits(a, d, b, d)
+                    if !(ord is .Equal) { return ord }
+                } else {
+                    let ra: u16 = if da { 1u16 } else { ver_nondigit_rank(ba) }
+                    let rb: u16 = if db { 1u16 } else { ver_nondigit_rank(bb) }
+                    return ra.cmp(rb)
+                }
+            }
+        }
+    }
+
+    let sa: u64 = ver_stem_len(a)
+    let sb: u64 = ver_stem_len(b)
+    let stem_ord: std.Ordering = ver_cmp_natural(a[0u64..sa], b[0u64..sb])
+    if !(stem_ord is .Equal) { return stem_ord }
+    if sa == na && sb == nb { return .Equal }
+    ver_cmp_natural(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// -M: month names
+// ---------------------------------------------------------------------------
+
+/// The month number of one `-M` field: blanks skipped, the first three letters folded to
+/// upper case and matched, 0 when they name no month.
+@inline
+@overflow(wrap)
+priv fn cmp_month_val(s: [u8]) -> u8 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && key_is_blank(s[i]) { i += 1u64 }
+    if n - i < 3u64 { return 0u8 }
+    let c0: u32 = key_to_upper(s[i]).to_u32()
+    let c1: u32 = key_to_upper(s[i + 1u64]).to_u32()
+    let c2: u32 = key_to_upper(s[i + 2u64]).to_u32()
+    match (c0 << 16u32) | (c1 << 8u32) | c2 {
+        0x4A_41_4Eu32 => 1u8,
+        0x46_45_42u32 => 2u8,
+        0x4D_41_52u32 => 3u8,
+        0x41_50_52u32 => 4u8,
+        0x4D_41_59u32 => 5u8,
+        0x4A_55_4Eu32 => 6u8,
+        0x4A_55_4Cu32 => 7u8,
+        0x41_55_47u32 => 8u8,
+        0x53_45_50u32 => 9u8,
+        0x4F_43_54u32 => 10u8,
+        0x4E_4F_56u32 => 11u8,
+        0x44_45_43u32 => 12u8,
+        _ => 0u8,
+    }
+}
+
+/// `-M`: month numbers in calendar order, unnamed fields (0) first.
+priv fn cmp_month(a: [u8], b: [u8]) -> std.Ordering {
+    cmp_month_val(a).cmp(cmp_month_val(b))
+}
+
+// ---------------------------------------------------------------------------
+// -R: keyed random order
+// ---------------------------------------------------------------------------
+
+/// `-f`/`-d`/`-i` folded into a streaming wyhash without staging filtered bytes.
+/// Feeding a local 64-byte chunk keeps the digest identical to hashing the filtered copy.
+priv fn cmp_filtered_hash(s: [u8], flags: KeyFlags, seed: u64) -> u64 {
+    let h: std.hash.WyHash = std.hash.WyHash.new(seed)
+    let chunk: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    for i in 0..s.len {
+        let .Some(b) = key_normalize_byte(s[i], flags) else { continue }
+        chunk[at] = b
+        at += 1
+        if at == 64 {
+            h.update(chunk[0..64])
+            at = 0
+        }
+    }
+    if at > 0 { h.update(chunk[0..at]) }
+    h.finish()
+}
+
+/// `-R`: a hash of the key field under `seed` decides; a second independent seed breaks a
+/// hash tie so the order stays total and reproducible.
+priv fn cmp_random(a: [u8], b: [u8], seed: u64) -> std.Ordering {
+    if std.bytes.eq(a, b) { return std.Ordering.Equal }
+    let ha: u64 = std.hash.wyhash(a, seed)
+    let hb: u64 = std.hash.wyhash(b, seed)
+    if ha != hb { return ha.cmp(hb) }
+    let seed2: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let ha2: u64 = std.hash.wyhash(a, seed2)
+    let hb2: u64 = std.hash.wyhash(b, seed2)
+    ha2.cmp(hb2)
+}
+
+/// `-R` with text filters: hash both streams in place, without allocating a filtered copy.
+priv fn cmp_random_filtered(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> std.Ordering {
+    let ha: u64 = cmp_filtered_hash(a, flags, seed)
+    let hb: u64 = cmp_filtered_hash(b, flags, seed)
+    if ha != hb { return ha.cmp(hb) }
+    let seed2: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let ha2: u64 = cmp_filtered_hash(a, flags, seed2)
+    let hb2: u64 = cmp_filtered_hash(b, flags, seed2)
+    ha2.cmp(hb2)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Filters (`-d`/`-i`) and folds (`-f`) a byte slice into a reusable scratch buffer.
+/// The caller's spare capacity survives between records, so filtered radix keys allocate once
+/// per stripe instead of once per line.
+priv fn cmp_transform_into(s: [u8], flags: KeyFlags, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    out.write_spare(s.len, |mut w: std.bytes.SpareWriter| -> () {
+        for i in 0..s.len {
+            if key_normalize_byte(s[i], flags) is .Some(b) { w.push(b) }
+        }
+    })
+}
+
+/// Filters into a fixed stack slice; returns `out.len + 1` once the result overflows it.
+priv fn cmp_filter_into(s: [u8], flags: KeyFlags, mut out: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len {
+        let .Some(b) = key_normalize_byte(s[i], flags) else { continue }
+        if n >= out.len { return out.len + 1 }
+        out[n] = b
+        n += 1
+    }
+    n
+}
+
+/// Filters (`-d`/`-i`) and folds (`-f`) a byte slice for `-V` combined with text modifiers.
+priv fn cmp_transform_bytes(s: [u8], flags: KeyFlags) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let _ = cmp_transform_into(s, flags, mut out)
+    out.into_vec()
+}
+
+/// `-V` with text filters. Short filtered keys stay on the stack; only a key past the
+/// buffer falls back to an owned filtered copy.
+priv fn cmp_version_filtered(a: [u8], b: [u8], flags: KeyFlags) -> std.Ordering {
+    let ba: [u8; 128] = [0; 128]
+    let bb: [u8; 128] = [0; 128]
+    let na: u64 = cmp_filter_into(a, flags, mut ba)
+    if na <= 128 {
+        let nb: u64 = cmp_filter_into(b, flags, mut bb)
+        if nb <= 128 {
+            return cmp_version(ba[0..na], bb[0..nb])
+        }
+    }
+    let fa: Vec<u8> = cmp_transform_bytes(a, flags)
+    let fb: Vec<u8> = cmp_transform_bytes(b, flags)
+    cmp_version(fa.view_of(), fb.view_of())
+}
+
+/// One key field compared by the ordering its flags select, then reversed if asked.
+priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> std.Ordering {
+    let r: std.Ordering = if flags.mode is SortMode.Numeric {
+        cmp_numeric(a, b)
+    } else if flags.mode is SortMode.GeneralNumeric {
+        cmp_general_numeric(a, b)
+    } else if flags.mode is SortMode.HumanNumeric {
+        cmp_human_numeric(a, b, flags.ignore_case)
+    } else if flags.mode is SortMode.Version {
+        if types_has_text_mods(flags) {
+            cmp_version_filtered(a, b, flags)
+        } else {
+            cmp_version(a, b)
+        }
+    } else if flags.mode is SortMode.Month {
+        cmp_month(a, b)
+    } else if flags.mode is SortMode.Random {
+        if types_has_text_mods(flags) {
+            cmp_random_filtered(a, b, flags, seed)
+        } else { cmp_random(a, b, seed) }
+    } else if flags.dictionary || flags.ignore_nonprinting {
+        key_cmp_text(a, b, flags)
+    } else if flags.ignore_case {
+        cmp_bytes_fold_fast(a, b)
+    } else {
+        cmp_bytes_fast(a, b)
+    }
+    if flags.reverse { r.reverse() } else { r }
+}
+
+/// Compare every path with the same slice comparator. For a run in
+/// memory, the original offset gives the stable rank when the caller
+/// needs a total order; across runs the tournament uses its input slot.
+@inline
+priv fn cmp_lines_full(data: [u8], a: LineRec, b: LineRec, opts: Options) -> Ordering {
+    let ord = cmp_slices_full(rdx_line(data, a), rdx_line(data, b), opts)
+    if ord is .Equal && (opts.stable || opts.unique) { a.off.cmp(b.off) } else { ord }
+}
+
+/// Compare two indexed records by their keys alone, without the stability or
+/// whole-line tie breaker. The one line-level entry point: callers that hold
+/// [[LineRec]] pairs never slice the original bytes themselves.
+@inline
+priv fn cmp_lines_keys_only(data: [u8], a: LineRec, b: LineRec, opts: Options) -> Ordering {
+    cmp_slices_keys_only(rdx_line(data, a), rdx_line(data, b), opts)
+}
+
+/// Whether two indexed records hold exactly the same bytes.
+@inline
+priv fn cmp_lines_eq(data: [u8], a: LineRec, b: LineRec) -> bool {
+    std.bytes.eq(rdx_line(data, a), rdx_line(data, b))
+}
+
+/// Compare keys starting from `start_key`, skipping earlier keys already proven equal,
+/// then falling back to whole-line order or stable offset tie-break.
+priv fn cmp_lines_from(data: [u8], a: LineRec, b: LineRec, opts: Options, start_key: u64) -> std.Ordering {
+    if opts.keys.len() == 0 { return cmp_lines_full(data, a, b, opts) }
+    let oa: u64 = a.off.to_u64()
+    let ob: u64 = b.off.to_u64()
+    let la_n: u64 = a.len.to_u64()
+    let lb_n: u64 = b.len.to_u64()
+    for i in start_key..opts.keys.len() {
+        let spec: KeySpec = opts.keys[i]
+        let span_a: Span = key_extract(data, oa, la_n, spec, opts.sep)
+        let span_b: Span = key_extract(data, ob, lb_n, spec, opts.sep)
+        let r: std.Ordering = cmp_single_key_slices(data[span_a.lo..span_a.hi], data[span_b.lo..span_b.hi], spec.flags, opts.random_seed)
+        if !(r is std.Ordering.Equal) { return r }
+    }
+    if opts.stable || opts.unique { return a.off.cmp(b.off) }
+    let la: [u8] = data[oa..oa + la_n]
+    let lb: [u8] = data[ob..ob + lb_n]
+    let lr: std.Ordering = cmp_bytes_fast(la, lb)
+    if opts.global.reverse { lr.reverse() } else { lr }
+}
+
+/// Compare keys alone, without a stability or whole-line tie breaker.
+priv fn cmp_slices_keys_only(a: [u8], b: [u8], opts: Options) -> std.Ordering {
+    if opts.keys.len() == 0 {
+        let skip: bool = opts.global.ignore_blanks_start
+        let ta: [u8] = if skip { key_skip_leading_blanks(a) } else { a }
+        let tb: [u8] = if skip { key_skip_leading_blanks(b) } else { b }
+        return cmp_single_key_slices(ta, tb, opts.global, opts.random_seed)
+    }
+    for i in 0..opts.keys.len() {
+        let spec: KeySpec = opts.keys[i]
+        let span_a: Span = key_extract(a, 0, a.len, spec, opts.sep)
+        let span_b: Span = key_extract(b, 0, b.len, spec, opts.sep)
+        let r: std.Ordering = cmp_single_key_slices(a[span_a.lo..span_a.hi], b[span_b.lo..span_b.hi], spec.flags, opts.random_seed)
+        if !(r is std.Ordering.Equal) { return r }
+    }
+    std.Ordering.Equal
+}
+
+/// Equal keys fall back to the whole record unless -s or -u says to keep
+/// their input order. For unmodified byte order the first comparison
+/// already compared the whole record.
+priv fn cmp_slices_full(a: [u8], b: [u8], opts: Options) -> std.Ordering {
+    let kr: std.Ordering = cmp_slices_keys_only(a, b, opts)
+    if !(kr is std.Ordering.Equal) { return kr }
+    if opts.stable || opts.unique || (opts.keys.len() == 0 && types_is_plain_byte(opts.global)) { return kr }
+    let lr: std.Ordering = cmp_bytes_fast(a, b)
+    if opts.global.reverse { lr.reverse() } else { lr }
+}

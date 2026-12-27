@@ -1,0 +1,270 @@
+/// Ownership-row lowering, retain/release glue, and drop-on-exit emission
+/// for the shared native backend.
+namespace compiler
+
+/// An ownership row replaces its instruction. Unsolved stores consult the
+/// block's slot state; after either path the same kill list releases owners.
+fn NativeCode.counted(mut c: NativeCode, b: NativeBody, own: FnOwnership, mut states: Vec<SlotState>, inst: BirInst) fails { NativeGap } {
+    let info = own.blocks[c.bi].insts[c.ii]
+    c.prepare(b, inst)?
+    let moved = if inst.ownership is .Some(row) {
+        if inst.op is .LoadPlace { dst, place } && native_load_copy_ok(inst.ownership, dst, place) {
+            let loc = b.promoted_place(place)
+            if loc is .Gp | .Fp {
+                require_native_mask(!b.sites.glue.contains(b.ty(dst)))
+                c.callee_to_dst(b, loc, dst)?
+                Option<u32>.None
+            } else { c.solved(b, own, states, row)? }
+        } else { c.solved(b, own, states, row)? }
+    } else if inst.op is .StorePlace { place, src } {
+        let loc = b.promoted_place(place)
+        if loc is .Gp | .Fp {
+            c.callee_from_src(b, loc, src)?
+            Option<u32>.None
+        } else {
+            let i = place.root.to_u64()
+            let borrowed = own.slots[i].borrowed
+            let replace = !borrowed && (place.projections.len() != 0 || !(states[i] is .Uninit))
+            let operand: BirValueUse = if borrowed { .Inspect(src) } else if can_move_reg(own, info, src) { .Consume(src) } else { .Acquire(src) }
+            c.store_owner(b, place, operand, replace)?
+        }
+    } else {
+        c.instruction(b, inst.op)?
+        c.finish_owner(b, own, inst.op)?
+    }
+    if info.changes.len() > 0 { step_ownership(mut states, info) }
+    for r in info.dead_uses { c.reg_drop(b, own, r, native_consumed(own, info, inst.op, r, moved)) }
+    if info.unused_def is .Some(r) { c.reg_drop(b, own, r, false) }
+}
+priv fn NativeCode.full(mut c: NativeCode, b: NativeBody, slot: u32, live: bool) {
+    let off = b.frame.guard[slot.to_u64()]
+    if off == 0 { return }
+    c.imm(.Tmp, if live { 1 } else { 0 })
+    c.write(.Fp, off, .Tmp, 1)
+}
+fn NativeCode.init_owners(mut c: NativeCode, b: NativeBody, own: FnOwnership) fails { NativeGap } {
+    for s in b.frame.snapshots { c.zero(.Fp, s.head, 8) }
+    for i in 0..b.f.slots.len() {
+        let local = b.f.slots[i].kind is .Local | .Temp
+        c.full(b, i.to_u32(), !local)
+        if local && own.slots[i].needs_zero && b.slot(i.to_u32()).depth != 0 {
+            c.slot_addr(b, .Ptr, i.to_u32())
+            c.zero(.Ptr, 0, b.slot(i.to_u32()).size)
+        }
+    }
+    for i in 0..b.f.reg_types.len() {
+        if own.regs[i].needs_zero && b.frame.homes.cells[i].depth != 0 { c.clear_reg(b, i.to_u32()) }
+    }
+}
+fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) {
+    if b.sites.glue.get_view(ty) is .Some(tag) { c.call_sym("__blood_${verb}_$tag") }
+}
+fn NativeCode.reg_glue(mut c: NativeCode, b: NativeBody, r: u32, verb: str) {
+    if b.sites.glue.contains(b.ty(r)) { c.reg_addr(b, .A0, r); c.glue(b, b.ty(r), verb) }
+}
+fn NativeCode.reg_drop(mut c: NativeCode, b: NativeBody, own: FnOwnership, r: u32, moved: bool) {
+    let flags = own.regs[r.to_u64()]
+    if flags.borrowed { return }
+    if !moved { c.reg_glue(b, r, "drop") }
+    if flags.needs_zero { c.clear_reg(b, r) }
+}
+fn NativeCode.slot_drop(mut c: NativeCode, b: NativeBody, own: FnOwnership, states: Vec<SlotState>, slot: u32, clear: bool) fails { NativeGap } {
+    let i = slot.to_u64()
+    let ty = b.f.slots[i].ty
+    if own.slots[i].borrowed || states[i] is .Uninit || !b.sites.glue.contains(ty) { return }
+    c.slot_addr(b, .A0, slot)
+    c.glue(b, ty, "drop")
+    if clear && own.slots[i].needs_zero {
+        let n = c.size(b, ty)?
+        c.slot_addr(b, .A0, slot)
+        c.zero(.A0, 0, n)
+    }
+}
+fn NativeCode.copy_reg(mut c: NativeCode, b: NativeBody, dst: u32, src: u32) fails { NativeGap } {
+    if dst == src { return }
+    if c.bytes(b, dst)? != c.bytes(b, src)? { fail NativeGap.Inst(.CopySize) }
+    c.reg_addr(b, .Ptr, src)
+    c.copy_from(b, dst, .Ptr, 0)?
+}
+
+/// Ptr may point into an owner of the new value. Copy and acquire before
+/// dropping the old one. Do not repeat a projection through dead storage.
+fn NativeCode.replace(mut c: NativeCode, b: NativeBody, ty: u32, src: BirValueUse, taken: bool) fails { NativeGap } {
+    let r = operand_reg(src)
+    let acquire = src is .Acquire
+    let l = b.layout(mut c.memo, ty)?
+    c.st(.Fp, b.frame.saved, .Ptr)
+    if acquire {
+        c.home(.A0, .Fp, b.frame.stage, l.align)
+        c.copy_to(b, .A0, 0, r)?
+        c.glue(b, ty, "retain")
+    }
+    let write = c.label()
+    if taken {
+        c.ld(.Acc, .Fp, b.frame.saved + 8)
+        c.zero_flags(.Acc)
+        c.branch(.Ne, write)
+    }
+    c.ld(.A0, .Fp, b.frame.saved)
+    c.glue(b, ty, "drop")
+    c.bind(write)
+    c.ld(.Ptr, .Fp, b.frame.saved)
+    if acquire {
+        c.home(.A1, .Fp, b.frame.stage, l.align)
+        c.copy_bytes(.Ptr, 0, .A1, 0, l.size)
+    } else { c.copy_to(b, .Ptr, 0, r)? }
+}
+priv fn NativeCode.store_owner(mut c: NativeCode, b: NativeBody, place: BirPlace, src: BirValueUse, replace: bool) -> Option<u32> fails { NativeGap } {
+    let ty = place_ty(b.f, place)
+    let r = operand_reg(src)
+    if c.size(b, ty)? != c.bytes(b, r)? { fail NativeGap.Inst(.OwnerStoreSize) }
+    let owns = b.sites.glue.contains(ty)
+    if !owns && same_store_cell(b, place, r) { return .None }
+    c.place_with(b, place, true)?
+    if owns && replace { c.replace(b, ty, src, false)? }
+    else {
+        c.copy_to(b, .Ptr, 0, r)?
+        if owns && src is .Acquire { c.mov(.A0, .Ptr); c.glue(b, ty, "retain") }
+    }
+    c.full(b, place.root, true)
+    if owns && src is .Consume { .Some(r) } else { .None }
+}
+priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, states: Vec<SlotState>, row: OwnershipOp) -> Option<u32> fails { NativeGap } {
+    match row {
+        .Read { dst, access, .. } | .Copy { dst, access } | .Take { dst, access } => {
+            let p = access_place(access)
+            let ty = b.ty(dst)
+            c.load_place(b, dst, p)?
+            if row is .Copy { c.reg_glue(b, dst, "retain") }
+            else if native_deref_str(b.m, p) { return .None }
+            else if row is .Take {
+                if b.sites.glue.contains(ty) { let size = c.size(b, ty)?; c.zero(.Ptr, 0, size) }
+                if p.projections.len() == 0 { c.full(b, p.root, false) }
+            } else if own.regs[dst.to_u64()].borrowed && b.sites.inline_strings.contains(ty) {
+                c.mov(.A1, .Ptr)
+                c.reg_glue(b, dst, "rehome")
+            }
+        }
+        .CopyReg { dst, src } => {
+            let r = operand_reg(src)
+            if dst == r { return .None }
+            c.copy_reg(b, dst, r)?
+            if src is .Acquire { c.reg_glue(b, dst, "retain") }
+            if src is .Consume { return .Some(r) }
+        }
+        .Lend | .LendValue | .End => ()
+        .Fill { access, src } | .Replace { access, src } => return c.store_owner(b, access_place(access), src, row is .Replace)?
+        .Drop { access, flag, .. } => {
+            let p = access_place(access)
+            let slot = b.f.slots[p.root.to_u64()]
+            if p.projections.len() > 0 {
+                let ty = place_ty(b.f, p)
+                if b.sites.glue.contains(ty) {
+                    let n = c.size(b, ty)?
+                    c.place(b, p)?
+                    c.st(.Fp, b.frame.saved, .Ptr)
+                    c.mov(.A0, .Ptr)
+                    c.glue(b, ty, "drop")
+                    c.ld(.Ptr, .Fp, b.frame.saved)
+                    c.zero(.Ptr, 0, n)
+                }
+            } else if slot.ownership is .Lexical {
+                let skip = c.label()
+                if flag is .Some {
+                    let at = b.frame.guard[p.root.to_u64()]
+                    if at == 0 { fail NativeGap.Ownership(.MissingFullnessByte) }
+                    c.read(.Acc, .Fp, at, 1)
+                    c.zero_flags(.Acc)
+                    c.branch(.Eq, skip)
+                }
+                c.slot_addr(b, .A0, p.root)
+                c.glue(b, slot.ty, "drop")
+                c.full(b, p.root, false)
+                c.bind(skip)
+            } else { c.slot_drop(b, own, states, p.root, true)? }
+        }
+        .DropValue { src } => {
+            let r = operand_reg(src)
+            c.reg_drop(b, own, r, false)
+            return .Some(r)
+        }
+        .ScopeEnd | .BeginEdit | .CommitEdit => fail NativeGap.Ownership(.UnexpandedOp)
+    }
+    .None
+}
+
+priv fn NativeCode.field_glue(mut c: NativeCode, b: NativeBody, r: u32, vi: Option<u32>, i: u64, ft: u32, verb: str) fails { NativeGap } {
+    let off = c.offset(b, b.ty(r), vi, i)?
+    c.reg_addr(b, .A0, r)
+    if off != 0 { c.addr(.A0, .A0, off) }
+    c.glue(b, ft, verb)
+}
+priv fn NativeCode.finish_fields(mut c: NativeCode, b: NativeBody, dst: u32, vi: Option<u32>, fields: Vec<u32>) fails { NativeGap } {
+    for i in 0..fields.len() {
+        let r = fields[i]
+        let ty = b.ty(r)
+        if b.sites.glue.contains(ty) && !c.transfers(b, r) { c.field_glue(b, dst, vi, i, ty, "retain")? }
+    }
+}
+
+/// A last-use projection can transfer its inline field. Release all the
+/// siblings; the contents of a heap cell may still be shared.
+priv fn NativeCode.take_inline(mut c: NativeCode, b: NativeBody, r: u32, vi: Option<u32>, index: u64) -> bool fails { NativeGap } {
+    if !c.transfers(b, r) { return false }
+    let ty = b.ty(r)
+    let fields = match b.m.types[ty.to_u64()] {
+        .Struct { def } => {
+            let row = memo_struct_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+            [q.ty for q in b.m.structs[row.to_u64()].fields]
+        }
+        .Tuple { items } => items.clone()
+        .Enum { def } => {
+            let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+            let v = vi ?? fail NativeGap.Layout(ty)
+            let ed = b.m.enums[row.to_u64()]
+            if is_cell(ed, b.m, v) { return false }
+            [q.ty for q in ed.variants[v.to_u64()].fields]
+        }
+        _ => return false
+    }
+    for i in 0..fields.len() {
+        if i != index && b.sites.glue.contains(fields[i]) { c.field_glue(b, r, vi, i, fields[i], "drop")? }
+    }
+    true
+}
+priv fn NativeCode.finish_owner(mut c: NativeCode, b: NativeBody, own: FnOwnership, op: BirOp) -> Option<u32> fails { NativeGap } {
+    match op {
+        .CellStore { val, .. } => if c.transfers(b, val) { return .Some(val) }
+        .MakeStruct { dst, fields, .. } | .MakeTuple { dst, elems: fields, .. } => c.finish_fields(b, dst, .None, fields)?
+        .MakeEnum { dst, variant_idx, fields, .. } => c.finish_fields(b, dst, .Some(variant_idx), fields)?
+        .Copy { dst, .. } | .LoadConstDef { dst, .. } | .BlackBox { dst, .. }
+        | .MakeArrayRepeat { dst, .. } | .ExtractEnumField { dst, .. } | .ExtractField { dst, .. }
+        | .LoadPlace { dst, .. } | .BufGet { dst, take: false, .. } => {
+            if own.regs[dst.to_u64()].borrowed || !b.sites.glue.contains(b.ty(dst)) { return .None }
+            match op {
+                .Copy { src, .. } => if c.transfers(b, src) { return .Some(src) }
+                .ExtractField { base, field_idx, .. } => if c.take_inline(b, base, .None, field_idx)? { return .Some(base) }
+                .ExtractEnumField { src, variant_idx, field_idx, .. } => if c.take_inline(b, src, .Some(variant_idx), field_idx)? { return .Some(src) }
+                _ => ()
+            }
+            c.reg_glue(b, dst, "retain")
+        }
+        .BufIntoStr { dst, src, .. } => {
+            if c.transfers(b, src) {
+                // An empty string cannot own a reserved buffer.
+                let nonempty = c.label()
+                c.ld(.Acc, .Fp, b.reg(dst) + 8)
+                c.zero_flags(.Acc)
+                c.branch(.Ne, nonempty)
+                c.reg_glue(b, src, "drop")
+                c.clear_reg(b, dst)
+                c.bind(nonempty)
+                return .Some(src)
+            }
+            c.reg_addr(b, .A0, dst)
+            c.glue(b, b.ty(src), "retain")
+        }
+        _ => ()
+    }
+    .None
+}

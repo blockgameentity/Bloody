@@ -1,0 +1,381 @@
+/// Regression tests for I/O fault diagnostics across check, build, profile, and store admission:
+/// - `QueryFault.Io` preserves path, OS message, and errno in human and `--json` outputs
+/// - Pathless descriptor `ENOSPC` in `write_at` / `sync` keeps the failing store filename
+/// - Cold-store parent `make_dir_all` `ENOSPC` and dangling-symlink failures surface directly
+///   instead of falling through to a misleading `init.lock` ENOENT
+/// - Cold-store and staged-load refusals emit valid JSON under `--json`.
+namespace blood.drive
+
+priv layer Fs.EnospcWriteAt: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+priv layer Fs.EnospcMkdir: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/enospc-objects") || path.ends_with("/k2-cache/build") {
+            fail std.sys.io_of(std.os.ENOSPC, path)
+        }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if path.ends_with("/k2-cache/build") {
+            fail std.sys.io_of(std.os.ENOSPC, path)
+        }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+priv layer Fs.DanglingDir: std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if path.ends_with("/dangling-db") || path.ends_with("/denied-db") {
+            return
+        }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let shown = path.display_safe()
+        if shown.ends_with("/dangling-db") {
+            fail std.sys.io(.NotFound, shown)
+        }
+        if shown.ends_with("/denied-db") {
+            fail std.sys.io(.Denied, shown)
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+priv layer Fs.EnospcSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+priv fn assert_enospc_store_file(r: blood.diag.Rendered, store_prefix: str, fmt: blood.diag.RenderFormat) needs { std.r#test.Asserts } fails { std.json.Bad } {
+    let enospc = std.os.ENOSPC
+    assert r.code == 2
+    assert !r.text.contains("an I/O fault")
+    let msg: str = if fmt is .Json {
+        let doc = std.json.decode<blood.diag.ErrorJson>(r.text.trim())?
+        assert !doc.ok
+        assert doc.error == "io"
+        doc.message
+    } else {
+        assert r.text.starts_with("error: I/O fault: ")
+        r.text
+    }
+    assert msg.contains(store_prefix)
+    assert msg.contains("/objects") || msg.contains("/journal")
+    assert msg.contains("No space left on device")
+    assert msg.contains("ENOSPC")
+    assert msg.contains("errno $enospc")
+}
+
+test "drive: QueryFault.Io and shared I/O formatters preserve path, OS text, and errno in human and JSON output" {
+    let enospc = std.os.ENOSPC
+    let enoent = std.os.ENOENT
+
+    let enospc_fault: blood.query.QueryFault = .Io(std.sys.io_of(enospc, ".blood/store-main/k2/objects"))
+    let enospc_text = qv2_query_fault_text(enospc_fault)
+    assert enospc_text == "I/O fault: .blood/store-main/k2/objects: No space left on device (ENOSPC, errno $enospc)"
+    assert !enospc_text.contains("an I/O fault")
+
+    let tty = k2_render_query_fault(enospc_fault, .Tty)
+    assert tty.code == 2
+    assert tty.text == "error: I/O fault: .blood/store-main/k2/objects: No space left on device (ENOSPC, errno $enospc)\n"
+
+    let json_r = k2_render_query_fault(enospc_fault, .Json)
+    assert json_r.code == 2
+    let err_doc = std.json.decode<blood.diag.ErrorJson>(json_r.text.trim())?
+    assert !err_doc.ok
+    assert err_doc.error == "io"
+    assert err_doc.message == enospc_text
+
+    let tricky_path = "dir/\"quoted\"\\back\n\tctrl/objects"
+    let tricky_json = k2_render_query_fault(.Io(std.sys.io_of(enospc, tricky_path)), .Json)
+    assert tricky_json.code == 2
+    let tricky_doc = std.json.decode<blood.diag.ErrorJson>(tricky_json.text.trim())?
+    assert !tricky_doc.ok
+    assert tricky_doc.error == "io"
+    assert tricky_doc.message == "I/O fault: $tricky_path: No space left on device (ENOSPC, errno $enospc)"
+
+    let b2b_json = qv2_b2b_qfault(enospc_fault, .Json)
+    assert b2b_json.code == 2
+    let b2b_doc = std.json.decode<V2HostRefusal>(b2b_json.text.trim())?
+    assert !b2b_doc.ok
+    assert b2b_doc.message == enospc_text
+
+    let denied = qv2_query_fault_text(.Io(std.sys.io(.Denied, ".blood/store-main/k2/journal")))
+    let eacces = std.os.EACCES
+    let eperm = std.os.EPERM
+    let journal = ".blood/store-main/k2/journal"
+    let want_denied = "I/O fault: $journal: Permission denied (EACCES, errno $eacces)"
+    assert denied == want_denied
+    let not_perm = qv2_query_fault_text(.Io(std.sys.io(.NotPermitted, ".blood/locked")))
+    let want_perm = "I/O fault: .blood/locked: Operation not permitted (EPERM, errno $eperm)"
+    assert not_perm == want_perm
+
+    let not_found = qv2_query_fault_text(.Io(std.sys.io(.NotFound, ".blood/store-main/k2/HEAD")))
+    assert not_found == "I/O fault: .blood/store-main/k2/HEAD: No such file or directory (ENOENT, errno $enoent)"
+
+    let empty_path = qv2_query_fault_text(.Io(std.sys.io_of(enospc, "")))
+    assert empty_path == "I/O fault: No space left on device (ENOSPC, errno $enospc)"
+
+    let .Some(prof_enospc) = (provide { std.sys.SystemFs } { provide { Fs.EnospcMkdir } { prof_k2_make_dir_all("/full/enospc-objects", .Json) } }) else { assert false; return }
+    let prof_doc = std.json.decode<blood.diag.ErrorJson>(prof_enospc.text.trim())?
+    assert !prof_doc.ok
+    assert prof_doc.error == "build_failed"
+    assert prof_doc.message == "cannot create object directory: /full/enospc-objects: No space left on device (ENOSPC, errno $enospc)"
+}
+
+test "drive: cold store mkdir ENOSPC and dangling symlink surface parent error directly and render valid JSON" {
+    let enospc = std.os.ENOSPC
+    let eexist = std.os.EEXIST
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("enospc-mkdir")?
+        defer { tmp.close() ?? () }
+        let parent = "${tmp.path}/db/k2-cache/build"
+        let store_dir = "$parent/cursor"
+        let disk = blood.drive_core.system_disk()
+        let policy = blood.drive.admit.AdmitPolicy.certify_policy(.Incremental)
+
+        let opened = provide { Fs.EnospcMkdir } {
+            admit_open_store(
+                mut disk, policy, .Some(parent.clone()), store_dir, blood.query.K2_WRITER,
+                "main", .CreateIfMissing, "build", blood.store_v2.StdBacking.empty(),
+            )
+        }
+        let .Err(open_err) = move opened else { assert false; return }
+
+        let human = qv2_run_open_err(open_err, store_dir, .Compact)
+        assert human.code == 2
+        assert human.text.contains(parent)
+        assert human.text.contains("No space left on device")
+        assert human.text.contains("ENOSPC")
+        assert human.text.contains("errno $enospc")
+        assert !human.text.contains("No such file or directory")
+        assert !human.text.contains("init.lock")
+
+        let json_out = qv2_run_open_err(open_err, store_dir, .Json)
+        assert json_out.code == 2
+        let doc = std.json.decode<V2HostRefusal>(json_out.text.trim())?
+        assert !doc.ok
+        assert doc.error == "host_refused"
+        assert doc.message.contains(parent)
+        assert doc.message.contains("ENOSPC")
+        assert doc.message.contains("errno $enospc")
+
+        let dangling = "${tmp.path}/dangling-db"
+        let dangling_store = k2_store_dir(dangling)
+        let dang_open = provide { Fs.DanglingDir } {
+            admit_open_store(
+                mut disk, policy, .Some(dangling.clone()), dangling_store, blood.query.K2_WRITER,
+                "main", .CreateIfMissing, "check", blood.store_v2.StdBacking.empty(),
+            )
+        }
+        let .Err(dang_err) = move dang_open else { assert false; return }
+        let dang_out = qv2_run_open_err(dang_err, dangling_store, .Compact)
+        assert dang_out.code == 2
+        assert dang_out.text.contains(dangling)
+        assert dang_out.text.contains("File exists")
+        assert dang_out.text.contains("EEXIST")
+        assert dang_out.text.contains("errno $eexist")
+        assert !dang_out.text.contains("No such file or directory")
+        assert !dang_out.text.contains("init.lock")
+
+        let lint_inv = CliInvocation { db: dangling.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] }, verb: "lint" }
+        let lint_open = provide { Fs.DanglingDir } {
+            lint_open_owner(lint_inv, blood.store_v2.StdBacking.empty())
+        }
+        let .Err(lint_err) = move lint_open else { assert false; return }
+        assert lint_err.contains(dangling)
+        assert lint_err.contains("EEXIST")
+        assert lint_err.contains("errno $eexist")
+        assert !lint_err.contains("init.lock")
+
+        let denied_dir = "${tmp.path}/denied-db"
+        let denied_store = k2_store_dir(denied_dir)
+        let denied_open = provide { Fs.DanglingDir } {
+            admit_open_store(
+                mut disk, policy, .Some(denied_dir.clone()), denied_store, blood.query.K2_WRITER,
+                "main", .CreateIfMissing, "check", blood.store_v2.StdBacking.empty(),
+            )
+        }
+        let .Err(denied_err) = move denied_open else { assert false; return }
+        let denied_out = qv2_run_open_err(denied_err, denied_store, .Compact)
+        assert denied_out.code == 2
+        assert denied_out.text.contains(denied_dir)
+        assert denied_out.text.contains("Permission denied")
+        assert !denied_out.text.contains("EEXIST")
+    }
+}
+
+test "drive: pathless write_at and sync ENOSPC preserve failing store filename in blood check and blood build" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("enospc-write")?
+        defer { tmp.close() ?? () }
+        let root = "${tmp.path}/app"
+        let check_db = "${tmp.path}/db-check"
+        let build_db = "${tmp.path}/db-build"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\" }\n"))?
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str("namespace app;\npub fn main() -> u8 { 0u8 }\n"))?
+
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let out_bin = "${tmp.path}/out-app"
+
+        let lib0 = QueryStd {}
+        let prof0 = blood.drive_core.RunProfile.off()
+        let seed_chk = qv2_run(CliInvocation { db: check_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib0, id, mut prof0)?
+        assert seed_chk.code == 0
+
+        let lib1 = QueryStd {}
+        let prof1 = blood.drive_core.RunProfile.off()
+        let seed_bld = qv2_run(CliInvocation { db: build_db.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: out_bin.clone(), dev: true } }, root, mut lib1, id, mut prof1)?
+        assert seed_bld.code == 0
+
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str("namespace app;\npub fn main() -> u8 { 1u8 }\n"))?
+
+        let check_store = k2_store_dir(check_db)
+
+        provide { Fs.EnospcWriteAt } {
+            let lib_c = QueryStd {}
+            let prof_c = blood.drive_core.RunProfile.off()
+            let chk_human = qv2_run(CliInvocation { db: check_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib_c, id, mut prof_c)?
+            assert_enospc_store_file(chk_human, check_store, .Compact)?
+
+            let lib_b = QueryStd {}
+            let prof_b = blood.drive_core.RunProfile.off()
+            let bld_json = qv2_run(CliInvocation { db: build_db, branch: "main", format: .Json, cmd: .Build { entry: "app.main", out: out_bin, dev: true } }, root, mut lib_b, id, mut prof_b)?
+            assert_enospc_store_file(bld_json, "${tmp.path}/db-build", .Json)?
+        }
+
+        provide { Fs.EnospcSync } {
+            let lib_s = QueryStd {}
+            let prof_s = blood.drive_core.RunProfile.off()
+            let sync_json = qv2_run(CliInvocation { db: check_db, branch: "main", format: .Json, cmd: .Check { names: [] } }, root, mut lib_s, id, mut prof_s)?
+            assert_enospc_store_file(sync_json, check_store, .Json)?
+        }
+
+        let stage_db = "${tmp.path}/db-stage"
+        std.sys.Fs.make_dir_all(stage_db)?
+        let stage_owner = match qv2_open_writer(k2_store_dir(stage_db), blood.query.K2_WRITER, "main") {
+            .Ok(o) => o
+            .Err(_) => { assert false; return }
+        }
+        let _ = stage_owner
+        let enospc = std.os.ENOSPC
+        provide { Fs.EnospcSync } {
+            let lib_st = QueryStd {}
+            let prof_st = blood.drive_core.RunProfile.off()
+            let stage_json = qv2_run(CliInvocation { db: stage_db.clone(), branch: "main", format: .Json, cmd: .Load { dir: ".", mode: .StageOnly } }, root, mut lib_st, id, mut prof_st)?
+            assert stage_json.code == 2
+            let stage_doc = std.json.decode<V2HostRefusal>(stage_json.text.trim())?
+            assert !stage_doc.ok
+            assert stage_doc.error == "host_refused"
+            assert stage_doc.message.contains(stage_db)
+            assert stage_doc.message.contains("No space left on device")
+            assert stage_doc.message.contains("ENOSPC")
+            assert stage_doc.message.contains("errno $enospc")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HeadFaultMode { OpenDenied, SizeEio, ReadAtEio }
+
+priv layer Fs.HeadFault(target: str, mode: HeadFaultMode): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if mode is .OpenDenied && path == target { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        if mode is .SizeEio { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.size(fd)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if mode is .ReadAtEio { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn run_artifacts_refusal(
+    mut read: Qv2Read, db: str, root: str, out_bin: str, id: blood.emit.BinaryIdentity, lib: QueryStd,
+    move prefetched: Map<blood_core.Product, blood.query.LinkInputs>,
+) -> Result<Artifacts, HostRefusal> needs { std.os.Libc, std.sys.Fs } {
+    let cmd: Command = .Build { entry: "app.main", out: out_bin.clone(), dev: true }
+    let inv = b2b_inv(db, cmd)
+    let (source_request, shape) = (qv2_source_request(cmd, root), V2BuildShape {})
+    let none_dir: Option<str> = .None
+    let digests: Vec<blood_core.ContentDigest> = []
+    let env = Qv2ArtifactsEnv {
+        cmd, roots: read.roots, identity: id, db, source_request, std_cache: none_dir, host_cache: none_dir,
+        cache: .Scratch, shape, program: read.program, checkout: root, inv, lib, request: read.request, digests,
+    }
+    let (lazy, disk, prof, product) = (Qv2LazySites {}, blood.drive_core.system_disk(), blood.drive_core.RunProfile.off(), BuildProduct {})
+    let phase = blood.drive_core.start_span(mut prof, .Dispatch)
+    try qv2_artifacts(mut read.cs, env, mut read.sites, mut lazy, mut disk, mut prof, mut phase, mut product, move prefetched)
+}
+
+test "drive: selected link reads preserve HEAD I/O details and distinguish store corruption" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("head-fault")?
+        defer { tmp.close() ?? () }
+        let (root, db, out_bin) = ("${tmp.path}/app", "${tmp.path}/db", "${tmp.path}/out-app")
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "main.blood", "namespace app\npub fn main() -> u8 { 0 }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 2, c: 4, d: 2 }, "")?
+        assert b2b_check(root, db, id).code == 0
+
+        let (prof, lib) = (blood.drive_core.RunProfile.off(), QueryStd {})
+        let prep_cmd: Command = .Profile { req: ProfileRequest { entry: "app.main", mode: .Prove {} } }
+        let prep_inv = CliInvocation { read_only_store: true, ..b2b_inv(db, prep_cmd) }
+        let .Ok(read) = qv2_b2b_prepare_at(prep_inv, root, mut lib, id, prep_inv.cmd, .Named(["app.main"]), .None, [], mut prof)? else { assert false; return }
+        defer read.cs.close()
+        assert read.cs.is_clean()
+        assert read.roots.len() == 1
+        let target = read.roots[0].product
+        assert target.phase is .Link
+        let link = read.cs.selected_link(target)?
+
+        let store_dir = k2_store_dir(db)
+        let head_path = "$store_dir/HEAD"
+        let cases: [(HeadFaultMode, str, i32)] = [
+            (.OpenDenied, "Permission denied (EACCES", std.os.EACCES),
+            (.SizeEio, "Input/output error (EIO", std.os.EIO),
+            (.ReadAtEio, "Input/output error (EIO", std.os.EIO),
+        ]
+        for (mode, label, code) in cases {
+            let got = provide { Fs.HeadFault(head_path, mode) } {
+                run_artifacts_refusal(mut read, db, root, out_bin, id, lib, Map.new())
+            }
+            let .Err(refusal) = move got else { assert false; return }
+            assert refusal.text == "cannot read selected link: I/O fault: $head_path: $label, errno $code)"
+        }
+
+        // Damaged HEAD reports a store fault rather than an unavailable query engine.
+        std.sys.Fs.write(head_path, [0])?
+        let .Err(corrupt) = run_artifacts_refusal(mut read, db, root, out_bin, id, lib, Map.new()) else { assert false; return }
+        assert corrupt.text == "cannot read selected link: the compiler store could not be read"
+
+        // Removing the store directory fails both prefetched fallback and closed_with_link with ENOENT.
+        std.os.remove_all(store_dir)?
+        let want_io = "I/O fault: $head_path: No such file or directory (ENOENT, errno ${std.os.ENOENT})"
+        let prefetched = Map.new<blood_core.Product, blood.query.LinkInputs>()
+        prefetched.insert(target, link.clone())
+        let .Err(missing) = run_artifacts_refusal(mut read, db, root, out_bin, id, lib, move prefetched) else { assert false; return }
+        assert missing.text == "cannot read selected link: $want_io"
+        let doc = std.json.decode<V2HostRefusal>(qv2_host_refused(missing, .Json, 1).text.trim())?
+        assert !doc.ok
+        assert doc.message == "cannot read selected link: $want_io"
+
+        let .Err(close_fault) = (try read.cs.closed_with_link(target, link)) else { assert false; return }
+        assert qv2_query_fault_text(close_fault) == want_io
+    }
+}

@@ -1,0 +1,582 @@
+/// CPU detection, child-process stdout/regime parsing, and allocation stats for `blood profile`.
+namespace blood.drive;
+
+priv fn prof_detect_cpu_for(target_os: u8, cpu: std.os.CpuArch) -> Option<str> {
+    if target_os == 1u8 {
+        return Option.Some(match cpu { std.os.CpuArch.Aarch64 => "apple-arm64", std.os.CpuArch.X86_64 => "darwin-x86_64" })
+    }
+    if target_os == 2u8 {
+        return Option.Some(match cpu { std.os.CpuArch.Aarch64 => "windows-arm64", std.os.CpuArch.X86_64 => "windows-x86_64" })
+    }
+    if target_os == 3u8 { return Option.Some("wasm32") }
+    Option.None
+}
+
+priv fn prof_detect_cpu() -> str needs { std.os.Libc } {
+    if std.os.target_os() != 0u8 {
+        return prof_detect_cpu_for(std.os.target_os(), std.os.host_cpu()) ?? "unknown"
+    }
+    let text = match prof_read_file_bounded("/proc/cpuinfo", PROFILE_TEXT_MAX_BYTES) { Option.Some(b) => (try (b).to_str()).ok() ?? "", Option.None => "" }
+    let vendor = ""; let fam: u64 = 0; let model: u64 = 0; let hyp = false
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("vendor_id") && vendor == "" { if t.contains("AuthenticAMD") { vendor = "amd" } else if t.contains("GenuineIntel") { vendor = "intel" } }
+        else if t.starts_with("cpu family") && fam == 0 { if (try std.text.find(t, ":")).ok() is Option.Some(c) { fam = std.num.parse_u64(t[(c + 1)..t.len()].trim()) ?? 0 } }
+        else if t.starts_with("model") && !t.starts_with("model name") && model == 0 { if (try std.text.find(t, ":")).ok() is Option.Some(c) { model = std.num.parse_u64(t[(c + 1)..t.len()].trim()) ?? 0 } }
+        else if t.starts_with("flags") && t.contains("hypervisor") { hyp = true; break }
+        else if t == "" && vendor != "" { break }
+    }
+    let sfx = if hyp { "-kvm" } else { "" }
+    if vendor == "amd" && fam == 25 && model >= 16 { "zen4$sfx" } else if vendor == "amd" && fam == 25 { "zen3$sfx" } else if vendor != "" { "${vendor}-f${fam}m${model}$sfx" } else { match std.os.host_cpu() { std.os.CpuArch.X86_64 => "x86_64$sfx", std.os.CpuArch.Aarch64 => "aarch64$sfx" } }
+}
+
+/// Extracts an optional output checksum from child stdout (`ROW ...`, `ck=`, `checksum=`, or
+/// fallback hash). Allocation and copy counters are never scraped from stdout; they arrive only
+/// via `BLOOD_PROFILE_STATS_FD`.
+priv fn profile_parse_child_stdout(stdout: str, entry: str) -> ProfChildMeta {
+    prof_parse_child_stdout_opt(stdout, entry, true)
+}
+
+priv fn prof_parse_child_stdout_opt(stdout: str, entry: str, want_checksum: bool) -> ProfChildMeta {
+    let ck: Option<u64> = Option.None
+    for raw in stdout.split("\n") {
+        let line = raw.trim(); if line == "" { continue }
+        if blood.runner.bench_parse_report_line(line) is Option.Some(row) {
+            if want_checksum { ck = Option.Some(row.checksum) }
+            continue
+        }
+        if want_checksum && line.starts_with("ROW ") { let parts = [p.clone() for p in line.split(" ") if p != ""]; if parts.len() >= 3 && (parts[1] == entry || entry.ends_with(".${parts[1]}") || ck is Option.None) { if prof_parse_u64_auto(parts[2]) is Option.Some(v) { ck = Option.Some(v) } } }
+        if want_checksum {
+            for tok in line.split(" ") {
+                if tok.starts_with("ck=") { if prof_parse_u64_auto(tok[3..tok.len]) is Option.Some(v) { ck = Option.Some(v) } }
+                else if tok.starts_with("checksum=") { if prof_parse_u64_auto(tok[9..tok.len]) is Option.Some(v) { ck = Option.Some(v) } }
+            }
+        }
+    }
+    if want_checksum {
+        let trimmed = stdout.trim()
+        if ck is Option.None && trimmed.len() > 0 { ck = match prof_parse_u64_auto(trimmed) { Option.Some(v) => Option.Some(v), Option.None => Option.Some(prof_fnv1a(stdout)) } }
+    }
+    ProfChildMeta { checksum: ck, heap_allocs: Option.None, heap_bytes: Option.None, buffer_copies: Option.None }
+}
+
+/// Classifies workload bottleneck regime from PMU counters and optional `--bytes` throughput.
+pub fn profile_classify_regime(ipc: Option<f64>, fe_pct: Option<f64>, be_pct: Option<f64>, insns: Option<u64>, br_miss: Option<u64>, heap_allocs: Option<u64>, insns_per_b: Option<f64>, bw_gbs: Option<f64>) -> str {
+    if insns_per_b is Option.Some(ipb) && ipb < 1.0 && (ipc ?? 9.0) < 1.5 { return "DRAM_BW_BOUND" }
+    if be_pct is Option.Some(bp) && bp >= 60.0 && (bw_gbs ?? 0.0) >= 10.0 { return "DRAM_BW_BOUND" }
+    if be_pct is Option.Some(bp) && bp >= 55.0 && (ipc ?? 9.0) < 1.5 { return "MEMORY_LATENCY_BOUND" }
+    if insns is Option.Some(ins) && ins > 0 && br_miss is Option.Some(bm) && bm.to_f64() / ins.to_f64() >= 0.01 { return "BRANCH_BOUND" }
+    if fe_pct is Option.Some(fp) && fp >= 20.0 { return "FRONTEND_BOUND" }
+    if be_pct is Option.Some(bp) && bp >= 50.0 { return "BACKEND_BOUND" }
+    if heap_allocs is Option.Some(ha) && ha >= 10_000 && insns is Option.Some(ins) && ins > 0 && ha * 1000 >= ins { return "ALLOCATOR_BOUND" }
+    if ipc is Option.Some(iv) { if iv >= 2.0 { "COMPUTE_BOUND" } else { "MIXED" } } else { "UNKNOWN" }
+}
+
+/// Parses a comma-separated `--threads` list (`1..=256`, deduplicated in input order).
+pub fn profile_parse_threads(raw: str) -> Result<Vec<u64>, str> {
+    let out: Vec<u64> = []; let seen = Set.new<u64>()
+    for part in raw.split(",") {
+        let t = part.trim(); if t == "" { return Result.Err("empty thread count in --threads") }
+        let n = std.num.parse_u64(t) ?? 0u64; if n == 0 || n > 256 { return Result.Err("thread count must be 1..=256") }
+        if seen.insert(n) { out.push(n) }
+    }
+    if out.len() == 0 { Result.Err("empty --threads list") } else { Result.Ok(out) }
+}
+
+/// Picks the baseline thread count for a `--threads` list (`1` when present, else the first entry).
+priv fn profile_base_threads(counts: Vec<u64>) -> Option<u64> {
+    if counts.len() == 0 { return .None }
+    for t in counts {
+        if t == 1 { return .Some(1) }
+    }
+    .Some(counts[0])
+}
+
+/// Replaces `BLOOD_THREADS` and `RAYON_NUM_THREADS` in `base_env` with `threads`.
+pub fn profile_with_thread_env(base_env: Vec<str>, threads: u64) -> Vec<str> {
+    let out: Vec<str> = [kv.clone() for kv in base_env if !kv.starts_with("BLOOD_THREADS=") && !kv.starts_with("RAYON_NUM_THREADS=")]
+    out.push("BLOOD_THREADS=$threads"); out.push("RAYON_NUM_THREADS=$threads"); out
+}
+
+/// Computes `(speedup, efficiency_pct)` relative to `(base_threads, base_wall_ns)`.
+pub fn profile_scale_metrics(base_threads: u64, base_wall_ns: u64, threads: u64, wall_ns: u64) -> (f64, f64) {
+    if wall_ns == 0 || base_threads == 0 || threads == 0 { return (0.0, 0.0) }
+    let sp = base_wall_ns.to_f64() / wall_ns.to_f64(); let ideal = threads.to_f64() / base_threads.to_f64()
+    (sp, if ideal > 0.0 { sp * 100.0 / ideal } else { 0.0 })
+}
+
+priv fn prof_fmt_ratio(v: Option<f64>) -> str { match v { Option.Some(value) => "${prof_fmt_f64(value, 2u8)}x", Option.None => "n/a" } }
+priv fn prof_fmt_opt_kib(v: Option<u64>) -> str { match v { Option.Some(value) => prof_fmt_kib(value), Option.None => "n/a" } }
+/// Compare every observation, including transitions to or from empty stdout.
+fn prof_run_failure_with(results: Vec<ProfileRun>, expected: Option<u64>, side: str, allow_exit: Vec<u8>, no_checksum: bool) -> Option<ProfileFailure> {
+    for i in 0..results.len() {
+        let r = results[i]
+        let ok_exit: bool = if r.signal is .Some {
+            false
+        } else {
+            match r.exit_code {
+                .Some(code) => profile_exit_allowed(code, allow_exit)
+                .None => false
+            }
+        }
+        if !ok_exit {
+            let why = match r.signal {
+                .Some(n) => "signal $n"
+                .None => match r.exit_code { .Some(code) => "exit $code", .None => "unknown exit status" }
+            }
+            return .Some(ProfileFailure { verdict: "FAILED_RUN", reason: "$side run ${i + 1}: $why" })
+        }
+    }
+    if !no_checksum {
+        for i in 0..results.len() {
+            if results[i].checksum != expected {
+                return .Some(ProfileFailure { verdict: "CHECKSUM_MISMATCH", reason: "$side run ${i + 1}: checksum mismatch" })
+            }
+        }
+    }
+    .None
+}
+
+fn prof_checksum_status_with(failure: Option<ProfileFailure>, checksum: Option<u64>, no_checksum: bool) -> str {
+    if failure is .Some(f) { return if f.verdict == "CHECKSUM_MISMATCH" { "mismatch" } else { "unverified" } }
+    if no_checksum { return "skipped" }
+    if checksum is .Some { "verified" } else { "missing" }
+}
+
+/// Classifies surviving allocation and buffer/string copy relocations inside one object function.
+pub fn profile_alloc_site_of(fn_name: str, file: str, relocs: Vec<str>) -> Option<ProfileAllocSite> {
+    let ac: u64 = 0; let cc: u64 = 0; let top = ""
+    for r in relocs {
+        let rs = prof_strip_under(r)
+        if rs.starts_with(".L") || rs.starts_with("ltmp") || rs.starts_with("LBB") || rs.starts_with("LCPI") || rs.starts_with("LJTI") || rs.starts_with("Lswitch.") || rs.starts_with("L__unnamed_") { continue }
+        if rs.contains("buf_copy") || rs.contains("str_clone") || rs.contains("str_copy") { cc += 1; if top == "" { top = rs.clone() } }
+        if rs.contains("__blood_buf_grow") || rs.contains("buf_grow") || rs.contains("buf_alloc") || rs.contains("buf_regrow") || rs.contains("cell_alloc") || rs.contains("__blood_alloc") || rs.contains("rt_alloc") || rs == "malloc" || rs == "realloc" || rs == "calloc" { ac += 1; if top == "" { top = rs } }
+    }
+    if ac + cc == 0 { Option.None } else { Option.Some(ProfileAllocSite { fn_name: fn_name.clone(), file: file.clone(), alloc_relocs: ac, copy_relocs: cc, top_reloc: top }) }
+}
+
+@derive(Eq, Ord)
+priv struct ProfRtAllocOrder { inv_bytes: u64, inv_count: u64, fn_name: str, loc: str, elem_size: u64, caller: str = "", first_non_std: str = "" }
+
+/// Replaces ASCII control bytes (`< 0x20` and `0x7F`, e.g. ESC/CR) with `'?'` so a child writing
+/// directly to `BLOOD_PROFILE_STATS_FD` cannot inject terminal escapes into rendered output.
+priv fn prof_sanitize_ctrl(s: str) -> str {
+    let dirty = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 127u8 { dirty = true; break }
+    }
+    if !dirty { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b < ' ' || b == 127u8 { 63u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? "?"
+}
+/// Strictly parses a `blood.profile.stats.v1` record emitted to `BLOOD_PROFILE_STATS_FD`.
+/// Rejects oversized (`> 64 KiB`), empty, malformed, >512-site, zero-count, duplicate-overflow,
+/// or malformed/duplicate-`incomplete` inputs. Demangles `fn_name` via `prof_demangle_with` and merges identical `(fn_name, loc, elem_size)`.
+///
+/// A record is lines of tab-separated fields. The first is
+/// `blood.profile.stats.v1 <heap_allocs> <heap_bytes> <buffer_copies>`. The rest are optional:
+/// - `site <count> <bytes> <elem_size> <fn> <loc>`, or `sitec` with a comma-separated list of
+///   caller addresses at the end, and `overflow <count> <bytes>` for sites past the limit
+/// - for blocks still allocated at exit, `live_total` with four totals, and only with it `live`
+///   lines written like `site` and a `live_overflow` line like `overflow`
+/// - `base <image_base>`, `pmu <instructions> <cycles>` (`0` means unavailable), and `retain` with
+///   [[ProfileRetention]]'s six fields in order
+/// - `incomplete 1`: the runtime couldn't read its counters consistently, so ignore the totals
+pub fn profile_parse_stats(raw: str, glue_labels: Map<str, ProfGlueLabel>) -> Option<ProfParsedStats> {
+    if raw.len() == 0u64 || raw.len() > PROFILE_STATS_MAX_BYTES { return Option<ProfParsedStats>.None }
+    let have_hdr = false
+    let heap_allocs = 0u64
+    let heap_bytes = 0u64
+    let buffer_copies = 0u64
+    let ov_count = 0u64
+    let ov_bytes = 0u64
+    let seen_ov = false
+    let incomplete = false
+    let seen_inc = false
+    let seen_pmu = false
+    let seen_ret = false
+    let seen_base = false
+    let load_base = 0u64
+    let pmu_insns: Option<u64> = Option.None
+    let pmu_cycles: Option<u64> = Option.None
+    let retention: Option<ProfileRetention> = Option.None
+    let site_lines = 0u64
+    let by_key = Map.new<str, u64>()
+    let merged: Vec<ProfileRuntimeAllocSite> = []
+    let merged_pcs: Vec<Vec<u64>> = []
+    let live_total: Option<(u64, u64, u64, u64)> = Option.None
+    let seen_live_ov = false
+    let live_ov_count = 0u64
+    let live_ov_bytes = 0u64
+    let live_lines = 0u64
+    let live_by_key = Map.new<str, u64>()
+    let live_merged: Vec<ProfileRuntimeAllocSite> = []
+    for line in raw.split("\n") {
+        if line == "" { continue }
+        let parts = line.split("\t")
+        if !have_hdr {
+            if parts.len() != 4u64 || parts[0] != "blood.profile.stats.v1" { return Option<ProfParsedStats>.None }
+            let Option.Some(ha) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(hb) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(bc) = prof_parse_u64_dec(parts[3]) else { return Option<ProfParsedStats>.None }
+            heap_allocs = ha; heap_bytes = hb; buffer_copies = bc; have_hdr = true
+        } else if (parts.len() == 6u64 && parts[0] == "site") || (parts.len() == 7u64 && parts[0] == "sitec") {
+            site_lines += 1u64
+            if site_lines > PROFILE_STATS_MAX_SITES { return Option<ProfParsedStats>.None }
+            let Option.Some(cnt) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(by) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(es) = prof_parse_u64_dec(parts[3]) else { return Option<ProfParsedStats>.None }
+            if cnt == 0u64 { return Option<ProfParsedStats>.None }
+            let raw_fn_in = parts[4]
+            let raw_loc_in = parts[5]
+            if raw_fn_in.len() == 0u64 || raw_fn_in.len() > 512u64 || raw_loc_in.len() > 512u64 { return Option<ProfParsedStats>.None }
+            let pcs: Vec<u64> = []
+            let pcs_key = ""
+            if parts[0] == "sitec" {
+                let csv = parts[6]
+                if csv.len() == 0u64 || csv.len() > 160u64 { return Option<ProfParsedStats>.None }
+                for tok in csv.split(",") {
+                    let Option.Some(pc) = prof_parse_u64_dec(tok) else { return Option<ProfParsedStats>.None }
+                    if pc == 0u64 || pcs.len() >= 6u64 { return Option<ProfParsedStats>.None }
+                    pcs.push(pc)
+                }
+                if pcs.len() == 0u64 { return Option<ProfParsedStats>.None }
+                pcs_key = csv.clone()
+            }
+            let raw_fn = prof_sanitize_ctrl(raw_fn_in)
+            let raw_loc = prof_sanitize_ctrl(raw_loc_in)
+            let fn_name = prof_demangle_with(raw_fn, glue_labels)
+            let loc = if raw_loc == "-" { "" } else { raw_loc }
+            let key = "${fn_name}\t${loc}\t${es}\t${pcs_key}"
+            match by_key.lookup(key) {
+                Option.Some(idx) => {
+                    merged[idx].count = profile_sat_add_u64(merged[idx].count, cnt)
+                    merged[idx].bytes = profile_sat_add_u64(merged[idx].bytes, by)
+                }
+                Option.None => {
+                    by_key.insert(key, merged.len())
+                    merged.push(ProfileRuntimeAllocSite { fn_name, loc, elem_size: es, count: cnt, bytes: by })
+                    merged_pcs.push(pcs)
+                }
+            }
+        } else if parts.len() == 2u64 && parts[0] == "base" {
+            if seen_base { return Option<ProfParsedStats>.None }
+            let Option.Some(lb) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            load_base = lb; seen_base = true
+        } else if parts.len() == 3u64 && parts[0] == "overflow" {
+            if seen_ov { return Option<ProfParsedStats>.None }
+            let Option.Some(oc) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(ob) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            ov_count = oc; ov_bytes = ob; seen_ov = true
+        } else if parts.len() == 2u64 && parts[0] == "incomplete" {
+            if seen_inc { return Option<ProfParsedStats>.None }
+            let Option.Some(iv) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            if iv > 0u64 { incomplete = true }
+            seen_inc = true
+        } else if parts.len() == 3u64 && parts[0] == "pmu" {
+            if seen_pmu { return Option<ProfParsedStats>.None }
+            let Option.Some(ins) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(cyc) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            // Match std/perf.blood: treat 0 on a Darwin rusage PMU counter as unavailable.
+            pmu_insns = if ins > 0u64 { Option.Some(ins) } else { Option.None }
+            pmu_cycles = if cyc > 0u64 { Option.Some(cyc) } else { Option.None }
+            seen_pmu = true
+        } else if parts.len() == 7u64 && parts[0] == "retain" {
+            if seen_ret { return Option<ProfParsedStats>.None }
+            let Option.Some(sm) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(sk) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(ahl) = prof_parse_u64_dec(parts[3]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(ahp) = prof_parse_u64_dec(parts[4]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(arl) = prof_parse_u64_dec(parts[5]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(arp) = prof_parse_u64_dec(parts[6]) else { return Option<ProfParsedStats>.None }
+            retention = Option.Some(ProfileRetention { slab_mapped_bytes: sm, slab_kept_bytes: sk, arena_heap_live_bytes: ahl, arena_heap_peak_bytes: ahp, arena_region_live_bytes: arl, arena_region_peak_bytes: arp })
+            seen_ret = true
+        } else if parts.len() == 5u64 && parts[0] == "live_total" {
+            if live_total is Option.Some { return Option<ProfParsedStats>.None }
+            let Option.Some(lc) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(lb) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(lp) = prof_parse_u64_dec(parts[3]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(ld) = prof_parse_u64_dec(parts[4]) else { return Option<ProfParsedStats>.None }
+            live_total = Option.Some((lc, lb, lp, ld))
+        } else if parts.len() == 6u64 && parts[0] == "live" {
+            live_lines += 1u64
+            if live_lines > PROFILE_STATS_MAX_SITES { return Option<ProfParsedStats>.None }
+            let Option.Some(cnt) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(by) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(es) = prof_parse_u64_dec(parts[3]) else { return Option<ProfParsedStats>.None }
+            if cnt == 0u64 { return Option<ProfParsedStats>.None }
+            let raw_fn_in = parts[4]
+            let raw_loc_in = parts[5]
+            if raw_fn_in.len() == 0u64 || raw_fn_in.len() > 512u64 || raw_loc_in.len() > 512u64 { return Option<ProfParsedStats>.None }
+            let fn_name = prof_demangle_with(prof_sanitize_ctrl(raw_fn_in), glue_labels)
+            let raw_loc = prof_sanitize_ctrl(raw_loc_in)
+            let loc = if raw_loc == "-" { "" } else { raw_loc }
+            let key = "${fn_name}\t${loc}\t${es}"
+            match live_by_key.lookup(key) {
+                Option.Some(idx) => {
+                    live_merged[idx].count = profile_sat_add_u64(live_merged[idx].count, cnt)
+                    live_merged[idx].bytes = profile_sat_add_u64(live_merged[idx].bytes, by)
+                }
+                Option.None => {
+                    live_by_key.insert(key, live_merged.len())
+                    live_merged.push(ProfileRuntimeAllocSite { fn_name, loc, elem_size: es, count: cnt, bytes: by })
+                }
+            }
+        } else if parts.len() == 3u64 && parts[0] == "live_overflow" {
+            if seen_live_ov { return Option<ProfParsedStats>.None }
+            let Option.Some(oc) = prof_parse_u64_dec(parts[1]) else { return Option<ProfParsedStats>.None }
+            let Option.Some(ob) = prof_parse_u64_dec(parts[2]) else { return Option<ProfParsedStats>.None }
+            live_ov_count = oc; live_ov_bytes = ob; seen_live_ov = true
+        } else {
+            return Option<ProfParsedStats>.None
+        }
+    }
+    if !have_hdr { return Option<ProfParsedStats>.None }
+    if live_total is Option.None && (live_lines > 0u64 || seen_live_ov) { return Option<ProfParsedStats>.None }
+    let ord = blood.sort_order<ProfRtAllocOrder>([ProfRtAllocOrder { inv_bytes: std.u64.MAX - s.bytes, inv_count: std.u64.MAX - s.count, fn_name: s.fn_name.clone(), loc: s.loc.clone(), elem_size: s.elem_size } for s in merged])
+    let sites: Vec<ProfileRuntimeAllocSite> = [merged[ord[i]].clone() for i in 0..ord.len()]
+    let site_pcs: Vec<Vec<u64>> = [merged_pcs[ord[i]].clone() for i in 0..ord.len()]
+    let lord = blood.sort_order<ProfRtAllocOrder>([ProfRtAllocOrder { inv_bytes: std.u64.MAX - s.bytes, inv_count: std.u64.MAX - s.count, fn_name: s.fn_name.clone(), loc: s.loc.clone(), elem_size: s.elem_size } for s in live_merged])
+    let live_sites: Vec<ProfileRuntimeAllocSite> = [live_merged[lord[i]].clone() for i in 0..lord.len()]
+    Option<ProfParsedStats>.Some(ProfParsedStats { heap_allocs, heap_bytes, buffer_copies, sites, overflow_count: ov_count, overflow_bytes: ov_bytes, incomplete, pmu_insns, pmu_cycles, retention, load_base, site_pcs, live_total, live_sites, live_overflow_count: live_ov_count, live_overflow_bytes: live_ov_bytes })
+}
+/// Merges parsed runtime alloc stats into `sm` when complete; when `ps.incomplete` is true,
+/// clears runtime alloc counters and reclassifies `regime` without them so incomplete snapshots
+/// cannot poison regime classification, `--save` baselines, or `--compare` verdicts.
+priv fn prof_alloc_skip_frame(name: str) -> bool {
+    name == "" || name == "??" || name == "_start" || name == "_end"
+        || name.starts_with("0x") || name.starts_with("0X")
+        || name == "__libc_start_main" || name == "__libc_start_call_main"
+        || name.starts_with("std.rt.") || name.starts_with("__blood_") || name == "<std.rt>"
+}
+
+priv fn prof_alloc_is_std_frame(name: str) -> bool {
+    name.starts_with("std.") || name.starts_with("<std.") || name.starts_with("core.")
+}
+
+priv fn prof_fmt_sym_loc(fr: ProfSymLoc) -> Option<str> {
+    if fr.file != "" && fr.file != "??" && fr.line > 0u32 {
+        Option<str>.Some("${prof_sanitize_ctrl(fr.file)}:${fr.line}")
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Display label for a `__blood_retain_*` / `__blood_buf_cow_*` buffer-copy glue frame from
+/// `raw` (already sanitized and stripped of a Mach-O leading underscore), remapping its family
+/// to `clone`. Strips `.cold` / `.cold.<n>` symbol suffixes first, prefers the
+/// `glue_labels` label and aliases for the tag, and falls back to the embedded label body
+/// (e.g. `Buf_Str` from `t_Buf_Str_<32hex>`, or the legacy `t_<12hex>` form) so unlabeled
+/// glue still demangles. Returns `None` only when the stem is not a recognized glue tag.
+priv fn prof_alloc_glue_label(raw: str, glue_labels: Map<str, ProfGlueLabel>) -> Option<str> {
+    if !(raw.starts_with("__blood_retain_") || raw.starts_with("__blood_buf_cow_")) { return Option<str>.None }
+    let (base, _) = prof_asm_split_cold(raw)
+    let Option.Some((_, tag, body, suffix)) = prof_split_glue_sym(base) else { return Option<str>.None }
+    if glue_labels.lookup(tag) is Option.Some(gl) {
+        return Option<str>.Some(prof_format_glue("clone", gl.label, suffix, gl.aliases))
+    }
+    if body != "" {
+        return Option<str>.Some(prof_format_glue("clone", body, suffix, []))
+    }
+    Option<str>.None
+}
+
+/// Applies pre-symbolized caller PCs to `ps.sites`, setting `caller` (first non-runtime frame
+/// distinct from `fn_name`) and `first_non_std` (first frame outside `std.`), then re-merging
+/// sites that now share `(fn_name, loc, elem_size, caller, first_non_std)`. Raw `__blood_*` glue
+/// frames are skipped before demangling so labeled `retain<T>` names neither terminate the walk
+/// nor masquerade as callers. For `<std.rt>` rows, a `__blood_retain_`/`__blood_buf_cow_` glue
+/// frame rewrites `fn_name` to the labeled or embedded-body `clone<T>`; rows with no observed
+/// retain glue frame keep `fn_name == "<std.rt>"` (fresh `site = 0` allocs and inlined flat
+/// buffer copies are indistinguishable there). In both cases an empty `loc` is filled with the
+/// user frame's `file:line`.
+pub fn profile_apply_symbolized_callers(sym_map: Map<u64, Vec<ProfSymLoc>>, glue_labels: Map<str, ProfGlueLabel>, mut ps: ProfParsedStats) {
+    if ps.site_pcs.len() != ps.sites.len() { return }
+    let any = for pcs in ps.site_pcs { if pcs.len() > 0u64 { break true } } else { false }
+    if !any { return }
+    for i in 0..ps.sites.len() {
+        let pcs = ps.site_pcs[i]
+        if pcs.len() == 0u64 { continue }
+        let self_fn = ps.sites[i].fn_name.clone()
+        let caller: Option<str> = Option.None
+        let caller_loc: Option<str> = Option.None
+        let non_std: Option<str> = Option.None
+        let non_std_loc: Option<str> = Option.None
+        let glue_fn: Option<str> = Option.None
+        for pc in pcs {
+            let Option.Some(frames) = sym_map.lookup(pc) else { continue }
+            for fr in frames {
+                let san = prof_sanitize_ctrl(fr.fn_name)
+                let raw = prof_strip_under(san)
+                if raw.starts_with("__blood_") {
+                    if glue_fn is Option.None && self_fn == "<std.rt>" {
+                        if prof_alloc_glue_label(raw, glue_labels) is Option.Some(gn) {
+                            glue_fn = Option.Some(gn)
+                        }
+                    }
+                    continue
+                }
+                let dem = prof_demangle_with(san, glue_labels)
+                if prof_alloc_skip_frame(dem) || dem == self_fn { continue }
+                if caller is Option.None {
+                    caller = Option.Some(dem.clone())
+                    caller_loc = prof_fmt_sym_loc(fr)
+                }
+                if non_std is Option.None && !prof_alloc_is_std_frame(dem) {
+                    non_std = Option.Some(dem)
+                    non_std_loc = prof_fmt_sym_loc(fr)
+                    break
+                }
+            }
+            if caller is Option.Some && non_std is Option.Some { break }
+        }
+        ps.sites[i].caller = caller
+        ps.sites[i].first_non_std = non_std
+        if self_fn == "<std.rt>" {
+            if glue_fn is Option.Some(gn) {
+                ps.sites[i].fn_name = gn
+            }
+            if ps.sites[i].loc == "" || ps.sites[i].loc == "-" {
+                if non_std_loc is Option.Some(l) {
+                    ps.sites[i].loc = l
+                } else if caller_loc is Option.Some(l) {
+                    ps.sites[i].loc = l
+                }
+            }
+        }
+    }
+    let by_key = Map.new<str, u64>()
+    let out: Vec<ProfileRuntimeAllocSite> = []
+    for s in ps.sites {
+        let cs = s.caller ?? ""
+        let ns = s.first_non_std ?? ""
+        let key = "${s.fn_name}\t${s.loc}\t${s.elem_size}\t${cs}\t${ns}"
+        match by_key.lookup(key) {
+            Option.Some(idx) => {
+                out[idx].count = profile_sat_add_u64(out[idx].count, s.count)
+                out[idx].bytes = profile_sat_add_u64(out[idx].bytes, s.bytes)
+            }
+            Option.None => {
+                by_key.insert(key, out.len())
+                out.push(s.clone())
+            }
+        }
+    }
+    let ord = blood.sort_order<ProfRtAllocOrder>([ProfRtAllocOrder {
+        inv_bytes: std.u64.MAX - s.bytes, inv_count: std.u64.MAX - s.count,
+        fn_name: s.fn_name.clone(), loc: s.loc.clone(), elem_size: s.elem_size,
+        caller: (s.caller ?? "").clone(), first_non_std: (s.first_non_std ?? "").clone(),
+    } for s in out])
+    ps.sites = [out[ord[i]].clone() for i in 0..ord.len()]
+    ps.site_pcs = []
+}
+
+/// Symbolizes raw in-image caller PCs captured under `BLOOD_PROFILE_ALLOC_SITES=1` in one batched
+/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux).
+/// On Linux, checks the ELF header directly: `ps.load_base` comes from `dladdr().dli_fbase`,
+/// which is already the load bias for zero-based PIE (`ET_DYN`), whereas non-PIE (`ET_EXEC`) uses
+/// absolute virtual addresses and needs bias `0`. (Do not pass `dli_fbase` through
+/// `psamp_file_elf_pie_load_addr`, which expects a perf `PF_X` mmap base and subtracts `p_vaddr - p_offset`.)
+priv fn prof_alloc_linux_load_bias(bin_path: str, dli_fbase: u64) -> u64 needs { std.sys.Fs } {
+    if bin_path == "" || dli_fbase == 0u64 { return 0u64 }
+    let fd = try { std.sys.Fs.open(bin_path, std.sys.OpenHow.ReadNonBlock)? } catch { std.sys.IoError { .. } => return 0u64 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ehdr = std.bytes.Bytes.with_capacity(64u64)
+    let n = try { std.sys.Fs.read_at(fd, 0u64, 64u64, mut ehdr)? } catch { std.sys.IoError { .. } => return 0u64 }
+    if n >= 18u64 && prof_sample_elf_is_pie_bytes(ehdr.view_of()) { dli_fbase } else { 0u64 }
+}
+
+/// Symbolizes raw in-image caller PCs captured under `BLOOD_PROFILE_ALLOC_SITES=1` in one batched
+/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux).
+/// Returns any symbolizer warning.
+pub fn profile_symbolize_alloc_callers(bin_path: str, cc_path: str, glue_labels: Map<str, ProfGlueLabel>, sym_mode: ProfSymPathMode, mut ps: ProfParsedStats) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if ps.incomplete || ps.site_pcs.len() != ps.sites.len() { return Option.None }
+    let addrs: Vec<u64> = []
+    for pcs in ps.site_pcs {
+        for pc in pcs { addrs.push(pc) }
+    }
+    if addrs.len() == 0u64 { return Option.None }
+    let load_addr: u64 = if std.os.target_os() == 0u8 {
+        prof_alloc_linux_load_bias(bin_path, ps.load_base)
+    } else {
+        ps.load_base
+    }
+    let (_, sym_map, warn) = prof_symbolize_addrs(bin_path, Option.None, psamp_host_atos_arch(), load_addr, addrs, cc_path)
+    prof_normalize_sym_map(mut sym_map, sym_mode)
+    profile_apply_symbolized_callers(sym_map, glue_labels, mut ps)
+    warn
+}
+
+/// Adds a run's parsed stats record to its summary. An `incomplete` record leaves out the totals,
+/// the retention and the record's own PMU counters.
+pub fn profile_apply_alloc_stats(sm: ProfileSummary, ps: ProfParsedStats) -> ProfileSummary {
+    let ha: Option<u64> = if ps.incomplete { Option<u64>.None } else { Option.Some(ps.heap_allocs) }
+    let hb: Option<u64> = if ps.incomplete { Option<u64>.None } else { Option.Some(ps.heap_bytes) }
+    let bc: Option<u64> = if ps.incomplete { Option<u64>.None } else { Option.Some(ps.buffer_copies) }
+    // Fill PMU all-or-nothing only when neither counter came from hardware perf_event_open.
+    let use_ps_pmu = !ps.incomplete && sm.insns is Option.None && sm.cycles is Option.None
+    let insns: Option<u64> = if use_ps_pmu { ps.pmu_insns } else { sm.insns }
+    let cycles: Option<u64> = if use_ps_pmu { ps.pmu_cycles } else { sm.cycles }
+    let ipc: Option<f64> = match sm.ipc {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match (insns, cycles) { (Option.Some(iv), Option.Some(cv)) if cv > 0u64 => Option.Some(iv.to_f64() / cv.to_f64()), _ => Option.None },
+    }
+    let ipb: Option<f64> = match sm.insns_per_byte {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match insns { Option.Some(iv) if sm.bytes > 0u64 => Option.Some(iv.to_f64() / sm.bytes.to_f64()), _ => Option.None },
+    }
+    let cpb: Option<f64> = match sm.cycles_per_byte {
+        Option.Some(v) => Option.Some(v),
+        Option.None => match cycles { Option.Some(cv) if sm.bytes > 0u64 => Option.Some(cv.to_f64() / sm.bytes.to_f64()), _ => Option.None },
+    }
+    let ret: Option<ProfileRetention> = if ps.incomplete { Option.None } else { ps.retention }
+    let new_regime = profile_classify_regime(ipc, sm.fe_stall_pct, sm.be_stall_pct, insns, sm.branch_misses, ha, ipb, sm.bw_gbs)
+    ProfileSummary { insns, cycles, ipc, insns_per_byte: ipb, cycles_per_byte: cpb, heap_allocs: ha, heap_bytes: hb, buffer_copies: bc, regime: new_regime, retention: ret, ..sm.clone() }
+}
+
+priv fn prof_is_stats_env(kv: str) -> bool {
+    kv.starts_with("BLOOD_PROFILE_STATS_FD=")
+        || kv.starts_with("BLOOD_PROFILE_ALLOC_SITES=")
+        || kv.starts_with("BLOOD_PROFILE_HEAP_LIVE=")
+        || kv.starts_with("BLOOD_PROFILE_STATS_PPID=")
+}
+
+priv fn prof_env_without_stats(base_env: Vec<str>) -> Vec<str> {
+    [kv.clone() for kv in base_env if !prof_is_stats_env(kv)]
+}
+
+priv fn prof_env_with_stats(base_env: Vec<str>, fd: i32, sites: bool, live: bool, ppid: u32) -> Vec<str> {
+    let out = prof_env_without_stats(base_env)
+    out.push("BLOOD_PROFILE_STATS_FD=$fd")
+    if ppid > 0u32 { out.push("BLOOD_PROFILE_STATS_PPID=$ppid") }
+    if sites { out.push("BLOOD_PROFILE_ALLOC_SITES=1") }
+    if live { out.push("BLOOD_PROFILE_HEAP_LIVE=1") }
+    out
+}
+
+priv fn prof_read_stats_file(path: str) -> Option<str> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return Option<str>.None }
+    let pre = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.lstat(path)? }
+    } catch { std.sys.IoError { .. } => return Option<str>.None }
+    if !(pre.kind is std.sys.FileKind.File) { return Option<str>.None }
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try { std.os.open(path, flags, 0)? } catch { std.os.Errno { .. } => return Option<str>.None }
+    defer { std.os.close_quiet(move fd) }
+    let held = try { provide { std.sys.SystemFs } { std.sys.Fs.stat_fd(fd)? } } catch { std.sys.IoError { .. } => return Option<str>.None }
+    if !(held.kind is std.sys.FileKind.File) || held.len == 0u64 || held.len > PROFILE_STATS_MAX_BYTES {
+        return Option<str>.None
+    }
+    let pre_id = pre.file_id()
+    if !(pre_id is Option.Some) || pre_id != held.file_id() { return Option<str>.None }
+    let buf = std.bytes.Bytes.with_capacity(held.len + 1u64)
+    // Read cap + 1 bytes strictly to detect concurrent growth past PROFILE_STATS_MAX_BYTES (65,536).
+    let got = try { provide { std.sys.SystemFs } { std.sys.Fs.read_at(fd, 0u64, PROFILE_STATS_MAX_BYTES + 1u64, mut buf)? } } catch { std.sys.IoError { .. } => return Option<str>.None }
+    if got == 0u64 || got > PROFILE_STATS_MAX_BYTES { return Option<str>.None }
+    (try buf.to_str()).ok()
+}

@@ -1,0 +1,475 @@
+/// Regression and parity tests for `SeenSpill` in epsilon closure and `step_byte_multi`.
+namespace grammar;
+
+priv fn vm_seen_base_state(pc: u32) -> MachineState {
+    MachineState {
+        pc, sub: 0u32, depth: 0u16, utf8_state: 0u8, terminated: false,
+        trig: 0u16, esc_acc: 0u16, min_rem: 0u32, max_rem: 0u32, cur_cnt: 0u64, aux_cnt: 0u32, stack_id: 0u32,
+    }
+}
+
+priv fn vm_seen_probe_both(
+    frames: [StackFrame],
+    mut ref_seen: Vec<MachineState>,
+    mut got_seen: Vec<MachineState>,
+    mut spill: SeenSpill,
+    st: MachineState,
+) -> bool {
+    let r_ref: bool = seen_contains_or_add(frames, mut ref_seen, st);
+    let r_got: bool = seen_contains_or_add_spill(frames, mut got_seen, mut spill, st);
+    assert r_ref == r_got;
+    assert got_seen.len() == ref_seen.len();
+    r_got
+}
+
+priv fn vm_seen_ref_walk_eps(
+    g: CompiledGrammar, mut ar: VmArena, st_in: MachineState, mut dst: Vec<MachineState>, check_eof: bool,
+) -> (u64, bool) {
+    let work: Vec<MachineState> = [];
+    let seen: Vec<MachineState> = [];
+    work.push(st_in);
+    let pops: u32 = 0u32;
+    let found: bool = false;
+    while work.len() > 0u64 {
+        if pops >= MAX_EPS_POPS {
+            ar.limit_hit = true;
+            break
+        };
+        pops += 1u32;
+        let top: u64 = work.len() - 1u64;
+        let st: MachineState = work[top];
+        let _ = work.pop() ?? st;
+        let inst: Inst = g.insts[st.pc.to_u64()];
+        match inst {
+            .Jump { target } => {
+                if !seen_contains_or_add(ar.frames.view_of(), mut seen, st) {
+                    st.pc = target;
+                    st.sub = 0u32;
+                    work.push(st);
+                };
+            }
+            .Fork { first, second } => {
+                if !seen_contains_or_add(ar.frames.view_of(), mut seen, st) {
+                    let s2: MachineState = st;
+                    s2.pc = second;
+                    s2.sub = 0u32;
+                    work.push(s2);
+                    st.pc = first;
+                    st.sub = 0u32;
+                    work.push(st);
+                };
+            }
+            .Call { callee, ret } => {
+                if !seen_contains_or_add(ar.frames.view_of(), mut seen, st) {
+                    if !push_frame(mut ar, mut st, ret, 0u64, 0u32) { break };
+                    st.pc = callee;
+                    st.sub = 0u32;
+                    work.push(st);
+                };
+            }
+            .End => {
+                if st.depth == 0u16 {
+                    if check_eof { found = true; break };
+                    st.pc = PC_EOF;
+                    st.sub = 0u32;
+                    st.cur_cnt = 0u64;
+                    st.aux_cnt = 0u32;
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                } else if !seen_contains_or_add(ar.frames.view_of(), mut seen, st) {
+                    let _ = pop_frame(ar.frames.view_of(), mut st);
+                    work.push(st);
+                };
+            }
+            .Eof => {
+                if check_eof { found = true; break };
+                push_state_dedup(mut ar, mut dst, st);
+                if ar.limit_hit { break };
+            }
+            .DynObjOpen { .. } => {
+                if check_eof {
+                    if try_step_nullable(g, inst, mut st) { work.push(st); };
+                } else {
+                    if st.sub == 0u32 {
+                        st.cur_cnt = 0u64;
+                        st.aux_cnt = 0u32;
+                    };
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                };
+            }
+            _ => {
+                if check_eof {
+                    if try_step_nullable(g, inst, mut st) { work.push(st); };
+                } else {
+                    push_state_dedup(mut ar, mut dst, st);
+                    if ar.limit_hit { break };
+                };
+            }
+        };
+    };
+    let n_seen: u64 = seen.len();
+    if check_eof { ar.seen = move seen; };
+    (n_seen, found)
+}
+
+/// Reference linear-scan `expand_eps_into` using `seen_contains_or_add`; returns `seen.len()`.
+priv fn vm_seen_ref_expand_eps(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState, mut dst: Vec<MachineState>) -> u64 {
+    if ar.limit_hit { return 0u64 };
+    vm_seen_ref_walk_eps(g, mut ar, st_in, mut dst, false).0
+}
+
+/// Reference linear-scan `can_eof_single` using `seen_contains_or_add`.
+priv fn vm_seen_ref_can_eof(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState) -> bool {
+    if !g.has_forks { return can_eof_det(g, mut ar, st_in) };
+    if st_in.terminated || ar.limit_hit { return false };
+    let empty: Vec<MachineState> = [];
+    vm_seen_ref_walk_eps(g, mut ar, st_in, mut empty, true).1
+}
+
+/// Build a diamond DAG of `k` distinct `Fork` nodes terminating at `tail`.
+priv fn vm_seen_build_diamond(mut b: Builder, k: u64, tail: u32) -> u32 {
+    if k == 0u64 { return tail };
+    b.has_forks = true;
+    let n1: u32 = tail;
+    let n2: u32 = tail;
+    for _ in 0..k {
+        let f: u32 = emit_inst(mut b, Inst.Fork { first: n1, second: n2 });
+        n2 = n1;
+        n1 = f;
+    };
+    n1
+}
+
+/// Build a `Jump` chain of exact length `k` leading to `tail`.
+priv fn vm_seen_build_jump_chain(mut b: Builder, k: u64, tail: u32) -> u32 {
+    let cur: u32 = tail;
+    for _ in 0..k {
+        cur = emit_inst(mut b, Inst.Jump { target: cur });
+    };
+    cur
+}
+
+priv fn vm_seen_check_expand_parity(g: CompiledGrammar, mut ar: VmArena, st_in: MachineState, want_seen: u64, want_dst: u64) {
+    let dst_ref: Vec<MachineState> = [];
+    let dst_got: Vec<MachineState> = [];
+    ar.dedup_len = DEDUP_INACTIVE;
+    let ref_seen: u64 = vm_seen_ref_expand_eps(g, mut ar, st_in, mut dst_ref);
+    assert !ar.limit_hit;
+    ar.dedup_len = DEDUP_INACTIVE;
+    expand_eps_into(g, mut ar, st_in, mut dst_got);
+    assert !ar.limit_hit;
+    assert ref_seen == want_seen && ar.seen.len() == want_seen;
+    assert dst_ref.len() == want_dst && dst_got.len() == want_dst;
+    let fv: [StackFrame] = ar.frames.view_of();
+    for i in 0..dst_ref.len() {
+        assert states_exact_eq(fv, dst_ref[i], dst_got[i]);
+    };
+}
+
+test "vm seen spill matches linear scan across threshold growth and frame collisions" {
+    let ar: VmArena = new_vm_arena();
+    let ref_seen: Vec<MachineState> = [];
+    let got_seen: Vec<MachineState> = [];
+    let spill: SeenSpill = SeenSpill { buckets: [] };
+
+    // Up to DEDUP_HASH_THRESHOLD (8), spill remains unallocated.
+    for i in 0..DEDUP_HASH_THRESHOLD {
+        assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(i.to_u32()));
+        assert spill.buckets.len() == 0u64;
+    };
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(0u32));
+    assert spill.buckets.len() == 0u64;
+    // Inserting the 9th entry checks n == 8 <= DEDUP_HASH_THRESHOLD before pushing, still unallocated.
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(8u32));
+    assert got_seen.len() == 9u64 && spill.buckets.len() == 0u64;
+    // First probe with n == 9 promotes to initial capacity 64 and still finds earlier entries.
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(0u32));
+    assert spill.buckets.len() == SEEN_SPILL_INIT_CAP;
+
+    // Grow across 16, 17, 32 -> 33 resize (64 -> 128), and up to 200 distinct states (cap 512).
+    for i in 9u64..32u64 {
+        assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(i.to_u32()));
+    };
+    assert got_seen.len() == 32u64 && spill.buckets.len() == 64u64;
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(32u32));
+    assert got_seen.len() == 33u64 && spill.buckets.len() == 128u64;
+    for i in 33u64..200u64 {
+        assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(i.to_u32()));
+    };
+    assert got_seen.len() == 200u64 && spill.buckets.len() == 512u64;
+    for i in 0u64..200u64 {
+        assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, vm_seen_base_state(i.to_u32()));
+    };
+    assert got_seen.len() == 200u64;
+
+    // depth == 0 ignores stack_id; terminated collides in state_memo_hash but differs in states_exact_eq.
+    let s_d0_alt: MachineState = vm_seen_base_state(50u32);
+    s_d0_alt.stack_id = 99u32;
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, s_d0_alt);
+    let s_term: MachineState = vm_seen_base_state(50u32);
+    s_term.terminated = true;
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, s_term);
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, s_term);
+
+    // Distinct stack_ids with equal frames deduplicate; unequal frames remain distinct.
+    let f_eq1: MachineState = vm_seen_base_state(300u32);
+    assert push_frame(mut ar, mut f_eq1, 7u32, 3u64, 1u32);
+    let f_eq2: MachineState = vm_seen_base_state(300u32);
+    assert push_frame(mut ar, mut f_eq2, 7u32, 3u64, 1u32);
+    assert f_eq1.stack_id != f_eq2.stack_id;
+    let f_neq_ret: MachineState = vm_seen_base_state(300u32);
+    assert push_frame(mut ar, mut f_neq_ret, 9u32, 3u64, 1u32);
+    let f_neq_cnt: MachineState = vm_seen_base_state(300u32);
+    assert push_frame(mut ar, mut f_neq_cnt, 7u32, 4u64, 1u32);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, f_eq1);
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, f_eq2);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, f_neq_ret);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, f_neq_cnt);
+
+    // Forced frame-hash collision with distinct ret_pc must still stay distinct.
+    let col_id1: u32 = ar.frames.len().to_u32();
+    ar.frames.push(StackFrame { parent: 0u32, ret_pc: 11u32, cur_cnt: 0u64, aux_cnt: 0u32, hash: 0x1234_5678u32 });
+    let col_id2: u32 = ar.frames.len().to_u32();
+    ar.frames.push(StackFrame { parent: 0u32, ret_pc: 22u32, cur_cnt: 0u64, aux_cnt: 0u32, hash: 0x1234_5678u32 });
+    let c1: MachineState = vm_seen_base_state(301u32);
+    c1.depth = 1u16;
+    c1.stack_id = col_id1;
+    let c2: MachineState = vm_seen_base_state(301u32);
+    c2.depth = 1u16;
+    c2.stack_id = col_id2;
+    assert state_memo_hash(ar.frames.view_of(), c1) == state_memo_hash(ar.frames.view_of(), c2);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, c1);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, c2);
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, c1);
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, c2);
+
+    // Depth-2 frames: identical chain dedups; differing parent stays distinct.
+    let d2_a: MachineState = vm_seen_base_state(302u32);
+    assert push_frame(mut ar, mut d2_a, 10u32, 0u64, 0u32);
+    assert push_frame(mut ar, mut d2_a, 99u32, 0u64, 0u32);
+    let d2_b: MachineState = vm_seen_base_state(302u32);
+    assert push_frame(mut ar, mut d2_b, 20u32, 0u64, 0u32);
+    assert push_frame(mut ar, mut d2_b, 99u32, 0u64, 0u32);
+    let d2_a2: MachineState = vm_seen_base_state(302u32);
+    assert push_frame(mut ar, mut d2_a2, 10u32, 0u64, 0u32);
+    assert push_frame(mut ar, mut d2_a2, 99u32, 0u64, 0u32);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, d2_a);
+    assert !vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, d2_b);
+    assert vm_seen_probe_both(ar.frames.view_of(), mut ref_seen, mut got_seen, mut spill, d2_a2);
+
+    let fv: [StackFrame] = ar.frames.view_of();
+    assert got_seen.len() == ref_seen.len();
+    for i in 0..ref_seen.len() {
+        assert states_exact_eq(fv, ref_seen[i], got_seen[i]);
+    };
+}
+
+test "expand_eps_into parity across boundary epsilon counts and output order" {
+    let counts: [u64; 7] = [0u64, 1u64, 8u64, 9u64, 16u64, 17u64, 200u64];
+    for ci in 0..counts.len() {
+        let k: u64 = counts[ci];
+        let b_j: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+        let leaf_j: u32 = emit_lit_bytes(mut b_j, b"a", PC_EOF);
+        let entry_j: u32 = vm_seen_build_jump_chain(mut b_j, k, leaf_j);
+        let .Some(g_j) = finalize_builder(move b_j, entry_j) else { assert false; return };
+        let ar_j: VmArena = new_vm_arena();
+        vm_seen_check_expand_parity(g_j, mut ar_j, vm_seen_base_state(entry_j), k, 1u64);
+
+        let b_d: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+        let leaf_d: u32 = emit_lit_bytes(mut b_d, b"a", PC_EOF);
+        let entry_d: u32 = vm_seen_build_diamond(mut b_d, k, leaf_d);
+        let .Some(g_d) = finalize_builder(move b_d, entry_d) else { assert false; return };
+        let ar_d: VmArena = new_vm_arena();
+        vm_seen_check_expand_parity(g_d, mut ar_d, vm_seen_base_state(entry_d), k, 1u64);
+
+        // Multi-leaf fork chain with duplicate suffixes to pin exact DFS output order.
+        let b_o: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+        let entry_o: u32 = if k == 0u64 {
+            emit_lit_bytes(mut b_o, b"a", PC_EOF)
+        } else {
+            b_o.has_forks = true;
+            let jumps: Vec<u32> = Vec.with_capacity<u32>(k);
+            for _ in 0..k {
+                let lp: u32 = emit_lit_bytes(mut b_o, b"a", PC_EOF);
+                jumps.push(emit_inst(mut b_o, Inst.Jump { target: lp }));
+            };
+            let acc: u32 = jumps[k - 1u64];
+            let i: u64 = k - 1u64;
+            while i > 0u64 {
+                i -= 1u64;
+                let fk1: u32 = emit_inst(mut b_o, Inst.Fork { first: jumps[i], second: acc });
+                acc = emit_inst(mut b_o, Inst.Fork { first: fk1, second: acc });
+            };
+            acc
+        };
+        let want_seen_o: u64 = if k == 0u64 { 0u64 } else { k + (k - 1u64) * 2u64 };
+        let want_dst_o: u64 = if k == 0u64 { 1u64 } else { k };
+        let .Some(g_o) = finalize_builder(move b_o, entry_o) else { assert false; return };
+        let ar_o: VmArena = new_vm_arena();
+        vm_seen_check_expand_parity(g_o, mut ar_o, vm_seen_base_state(entry_o), want_seen_o, want_dst_o);
+    };
+    assert counts[6] == 200u64;
+}
+
+test "can_eof_single parity across boundary counts cycles and arena reuse" {
+    let counts: [u64; 7] = [0u64, 1u64, 8u64, 9u64, 16u64, 17u64, 200u64];
+    let ar: VmArena = new_vm_arena();
+    for ci in 0..counts.len() {
+        let k: u64 = counts[ci];
+        let b_no: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+        b_no.has_forks = true;
+        let dead: u32 = emit_lit_bytes(mut b_no, b"a", PC_EOF);
+        let entry_no: u32 = vm_seen_build_diamond(mut b_no, k, dead);
+        let .Some(g_no) = finalize_builder(move b_no, entry_no) else { assert false; return };
+        let r_no: bool = vm_seen_ref_can_eof(g_no, mut ar, vm_seen_base_state(entry_no));
+        let ref_seen_no: u64 = ar.seen.len();
+        let g_res_no: bool = can_eof_single(g_no, mut ar, vm_seen_base_state(entry_no));
+        assert !r_no && !g_res_no && !ar.limit_hit;
+        assert ref_seen_no == k && ar.seen.len() == k;
+
+        let b_yes: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+        b_yes.has_forks = true;
+        let entry_yes: u32 = if k == 0u64 {
+            PC_EOF
+        } else {
+            let dead_y: u32 = emit_lit_bytes(mut b_yes, b"a", PC_EOF);
+            let dag_y: u32 = vm_seen_build_diamond(mut b_yes, k - 1u64, dead_y);
+            let ws_eof: u32 = emit_inst(mut b_yes, Inst.Ws { next: PC_EOF });
+            emit_inst(mut b_yes, Inst.Fork { first: dag_y, second: ws_eof })
+        };
+        let .Some(g_yes) = finalize_builder(move b_yes, entry_yes) else { assert false; return };
+        let r_yes: bool = vm_seen_ref_can_eof(g_yes, mut ar, vm_seen_base_state(entry_yes));
+        let ref_seen_yes: u64 = ar.seen.len();
+        let g_res_yes: bool = can_eof_single(g_yes, mut ar, vm_seen_base_state(entry_yes));
+        assert r_yes && g_res_yes && !ar.limit_hit;
+        assert ref_seen_yes == k && ar.seen.len() == k;
+    };
+
+    // Epsilon cycle above threshold terminates cleanly with no limit_hit.
+    let b_cyc: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+    b_cyc.has_forks = true;
+    let head: u32 = emit_inst(mut b_cyc, Inst.End);
+    let tail: u32 = vm_seen_build_jump_chain(mut b_cyc, 49u64, head);
+    b_cyc.insts[head.to_u64()] = Inst.Fork { first: tail, second: head };
+    let .Some(g_cyc) = finalize_builder(move b_cyc, head) else { assert false; return };
+    vm_seen_check_expand_parity(g_cyc, mut ar, vm_seen_base_state(head), 50u64, 0u64);
+    assert !can_eof_single(g_cyc, mut ar, vm_seen_base_state(head));
+    assert !ar.limit_hit && ar.seen.len() == 50u64;
+
+    // Early guards on terminated state and pre-set limit_hit.
+    let term_st: MachineState = vm_seen_base_state(PC_EOF);
+    term_st.terminated = true;
+    assert !can_eof_single(g_cyc, mut ar, term_st);
+    ar.limit_hit = true;
+    let dst_guard: Vec<MachineState> = [];
+    expand_eps_into(g_cyc, mut ar, vm_seen_base_state(PC_EOF), mut dst_guard);
+    assert dst_guard.len() == 0u64;
+}
+
+test "expand_eps_into and can_eof_single deduplicate equal frames and split unequal frames" {
+    let b: Builder = new_builder(1u64, DIALECT_XGRAMMAR, 0u32);
+    b.has_forks = true;
+    let leaf_a: u32 = emit_lit_bytes(mut b, b"a", PC_EOF);
+    let leaf_b: u32 = emit_lit_bytes(mut b, b"b", PC_EOF);
+    let callee_entry: u32 = vm_seen_build_jump_chain(mut b, 20u64, PC_END);
+    let c1: u32 = emit_inst(mut b, Inst.Call { callee: callee_entry, ret: leaf_a });
+    let c2: u32 = emit_inst(mut b, Inst.Call { callee: callee_entry, ret: leaf_a });
+    let c3: u32 = emit_inst(mut b, Inst.Call { callee: callee_entry, ret: leaf_b });
+    let c4: u32 = emit_inst(mut b, Inst.Call { callee: callee_entry, ret: PC_EOF });
+    let no_eof_23: u32 = emit_inst(mut b, Inst.Fork { first: c2, second: c3 });
+    let no_eof_entry: u32 = emit_inst(mut b, Inst.Fork { first: c1, second: no_eof_23 });
+    let with_eof_entry: u32 = emit_inst(mut b, Inst.Fork { first: no_eof_entry, second: c4 });
+    let .Some(g) = finalize_builder(move b, no_eof_entry) else { assert false; return };
+
+    // 2 Forks + 3 Calls + 21 states (20 Jumps + PC_END) for c1 + 21 for c3; c2 reuses c1's frame.
+    let ar: VmArena = new_vm_arena();
+    vm_seen_check_expand_parity(g, mut ar, vm_seen_base_state(no_eof_entry), 47u64, 2u64);
+    assert !can_eof_single(g, mut ar, vm_seen_base_state(no_eof_entry));
+    assert !ar.limit_hit && ar.seen.len() == 47u64;
+
+    // c4 visits the same callee with ret = PC_EOF and reaches EOF despite c1/c2/c3 visiting it first.
+    let r_ref: bool = vm_seen_ref_can_eof(g, mut ar, vm_seen_base_state(with_eof_entry));
+    let r_got: bool = can_eof_single(g, mut ar, vm_seen_base_state(with_eof_entry));
+    assert r_ref && r_got && !ar.limit_hit;
+    assert ar.seen.len() == 70u64;
+}
+
+test "step_byte_multi deduplicates nullable cycles past spill without clobbering ar.seen" {
+    let b: Builder = new_builder(1, DIALECT_XGRAMMAR, 0);
+    b.has_forks = true;
+    let head: u32 = emit_inst(mut b, .End);
+    let cyc_chain: u32 = vm_seen_build_jump_chain(mut b, 20, head);
+    let a_byte: u8 = 'a';
+    let bm: [u64; 4] = [0; 4];
+    bm[1] = 1 << (a_byte.to_u64() - 64);
+    let pat_inst: Inst = .PatSeg { bitmap: bm, min_len: 0, max_len: 2, next: cyc_chain };
+    let pat: u32 = emit_inst(mut b, pat_inst);
+    let exp_chain: u32 = vm_seen_build_jump_chain(mut b, 15, PC_EOF);
+    let lit_a: u32 = emit_lit_bytes(mut b, b"a", exp_chain);
+    let rhs: u32 = emit_inst(mut b, .Fork { first: pat, second: PC_EOF });
+    b.insts[head.to_u64()] = .Fork { first: lit_a, second: rhs };
+    let .Some(g) = finalize_builder(move b, head) else { assert false; return };
+
+    let ar: VmArena = new_vm_arena();
+    for _ in 0..2 {
+        let out: Vec<MachineState> = [];
+        ar.dedup_len = DEDUP_INACTIVE;
+        step_byte_multi(g, mut ar, vm_seen_base_state(head), 'a', mut out);
+        assert !ar.limit_hit;
+        assert out.len() == 2;
+        assert out[0].pc == PC_EOF;
+        assert out[1].pc == pat;
+        assert ar.step_seen.len() > DEDUP_HASH_THRESHOLD;
+        assert ar.step_seen.len() == 25;
+        assert ar.seen.len() == 15;
+    };
+
+    // Unmatched byte walks the same cycle once and produces no output state.
+    let out_miss: Vec<MachineState> = [];
+    ar.dedup_len = DEDUP_INACTIVE;
+    step_byte_multi(g, mut ar, vm_seen_base_state(head), 'z', mut out_miss);
+    assert !ar.limit_hit;
+    assert out_miss.len() == 0;
+    assert ar.step_seen.len() == 25;
+
+    // Early terminated guard preserves existing step_seen and emits nothing.
+    let term_st: MachineState = vm_seen_base_state(head);
+    term_st.terminated = true;
+    step_byte_multi(g, mut ar, term_st, 'a', mut out_miss);
+    assert out_miss.len() == 0;
+    assert ar.step_seen.len() == 25;
+
+    // Stack-growing recursion still sets limit_hit and restores step_seen.
+    let br: Builder = new_builder(1, DIALECT_XGRAMMAR, 0);
+    br.has_forks = true;
+    let rec_pc: u32 = emit_inst(mut br, .End);
+    let ret_pc: u32 = emit_lit_bytes(mut br, b"m", PC_END);
+    br.insts[rec_pc.to_u64()] = .Call { callee: rec_pc, ret: ret_pc };
+    let .Some(gr) = finalize_builder(move br, rec_pc) else { assert false; return };
+    let out_rec: Vec<MachineState> = [];
+    ar.dedup_len = DEDUP_INACTIVE;
+    step_byte_multi(gr, mut ar, vm_seen_base_state(rec_pc), 'a', mut out_rec);
+    assert ar.limit_hit;
+    assert out_rec.len() == 0;
+    assert ar.step_seen.len() > 0;
+
+    // Early limit_hit guard preserves step_seen and emits nothing for a live state.
+    let rec_seen_len: u64 = ar.step_seen.len();
+    step_byte_multi(g, mut ar, vm_seen_base_state(head), 'a', mut out_rec);
+    assert ar.limit_hit;
+    assert out_rec.len() == 0;
+    assert ar.step_seen.len() == rec_seen_len;
+
+    // Distinct epsilon chain past MAX_EPS_POPS still sets limit_hit and restores step_seen.
+    let bl: Builder = new_builder(1, DIALECT_XGRAMMAR, 0);
+    bl.has_forks = true;
+    let long_pc: u32 = vm_seen_build_jump_chain(mut bl, MAX_EPS_POPS.to_u64() + 5, PC_EOF);
+    let .Some(gl) = finalize_builder(move bl, long_pc) else { assert false; return };
+    ar.limit_hit = false;
+    ar.dedup_len = DEDUP_INACTIVE;
+    step_byte_multi(gl, mut ar, vm_seen_base_state(long_pc), 'a', mut out_rec);
+    assert ar.limit_hit;
+    assert out_rec.len() == 0;
+    assert ar.step_seen.len() == MAX_EPS_POPS.to_u64();
+}

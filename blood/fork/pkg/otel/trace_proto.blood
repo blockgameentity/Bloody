@@ -1,0 +1,1253 @@
+/// Interoperable OTLP/Protobuf v1.x trace wire encoder and decoder over `pkg/proto`.
+/// Uses exact precomputed submessage lengths for single-pass forward serialization with
+/// zero intermediate sub-buffers and zero memmove fixups.
+namespace otel;
+
+/// OTLP `ScopeSpans` message grouping spans from one `InstrumentationScope`.
+@derive(std.Eq, std.Show)
+pub struct ScopeSpans {
+    pub scope: Scope = Scope {},
+    pub spans: Vec<SpanData> = [],
+    pub schema_url: str = "",
+}
+
+/// OTLP `ResourceSpans` message grouping scoped spans from one `Resource`.
+@derive(std.Eq, std.Show)
+pub struct ResourceSpans {
+    pub resource: Resource = Resource.empty(),
+    pub scope_spans: Vec<ScopeSpans> = [],
+    pub schema_url: str = "",
+}
+
+/// Top-level OTLP `ExportTraceServiceRequest`.
+@derive(std.Eq, std.Show)
+pub struct ExportTraceRequest {
+    pub resource_spans: Vec<ResourceSpans> = [],
+}
+
+/// OTLP `ExportTracePartialSuccess` returned by collectors on partial acceptance.
+@derive(std.Eq, std.Show)
+pub struct TracePartialSuccess {
+    pub rejected_spans: i64 = 0i64,
+    pub error_message: str = "",
+}
+
+/// Top-level OTLP `ExportTraceServiceResponse`.
+@derive(std.Eq, std.Show)
+pub struct ExportTraceResponse {
+    pub partial_success: Option<TracePartialSuccess> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Exact Protobuf wire size calculators (single forward pass, zero temp buffers)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn size_ld_field(field: u32, payload_len: u64) -> u64 {
+    proto.size_ld(field, payload_len)
+}
+
+@inline(always)
+priv fn size_str_if_nonempty(field: u32, s: str) -> u64 {
+    let n: u64 = s.len()
+    if n == 0u64 { 0u64 } else { size_ld_field(field, n) }
+}
+
+@inline(always)
+priv fn size_u32_if_nonzero(field: u32, v: u32) -> u64 {
+    if v == 0u32 { 0u64 } else { proto.size_tag(field) + proto.size_varint(v.to_u64()) }
+}
+
+@inline(always)
+priv fn size_enum_if_nonzero(field: u32, v: i32) -> u64 {
+    if v == 0i32 { 0u64 } else { proto.size_tag(field) + proto.size_i32(v) }
+}
+
+@inline(always)
+priv fn size_fixed64_if_nonzero(field: u32, v: u64) -> u64 {
+    if v == 0u64 { 0u64 } else { proto.size_tag(field) + 8u64 }
+}
+
+@inline(always)
+priv fn size_fixed32_if_nonzero(field: u32, v: u32) -> u64 {
+    if v == 0u32 { 0u64 } else { proto.size_tag(field) + 4u64 }
+}
+
+/// Exact encoded byte length of an OTLP `AnyValue` message body.
+/// Proto3 `oneof` always emits the active variant tag even for default values (`false`, `0`, `""`).
+@inline
+priv fn size_any_value(v: AttrValue) -> u64 {
+    match v {
+        .Str(s) => size_ld_field(1u32, s.len()),
+        .Bool(_) => 2u64, // tag(2)=0x10 (1B) + varint 0/1 (1B)
+        .Int(n) => 1u64 + proto.size_varint(n.to_u64()), // tag(3)=0x18 (1B) + 2's complement varint
+        .Float(_) => 9u64, // tag(4)=0x21 (1B) + fixed64 (8B)
+        .Bytes(bs) => size_ld_field(7u32, bs.len()),
+        .BoolArray(_) | .IntArray(_) | .FloatArray(_) | .StrArray(_) => size_ld_field(5u32, size_array_inner(v)),
+    }
+}
+
+priv fn size_array_inner(v: AttrValue) -> u64 {
+    match v {
+        .BoolArray(arr) => arr.len() * 4u64,
+        .IntArray(arr) => {
+            let inner: u64 = 0u64
+            for i in 0..arr.len() {
+                let av: u64 = 1u64 + proto.size_varint(arr[i].to_u64())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        .FloatArray(arr) => arr.len() * 11u64,
+        .StrArray(arr) => {
+            let inner: u64 = 0u64
+            for i in 0..arr.len() {
+                let av: u64 = size_ld_field(1u32, arr[i].len())
+                inner += size_ld_field(1u32, av)
+            }
+            inner
+        },
+        _ => 0u64,
+    }
+}
+
+/// Exact encoded byte length of an OTLP `KeyValue` message body.
+@inline
+priv fn size_key_value(a: Attribute) -> u64 {
+    let av_len: u64 = size_any_value(a.value)
+    size_str_if_nonempty(1u32, a.key) + size_ld_field(2u32, av_len)
+}
+
+priv fn size_event(e: Event) -> u64 {
+    let n: u64 = size_fixed64_if_nonzero(1u32, e.time_unix_nano)
+        + size_str_if_nonempty(2u32, e.name)
+        + size_u32_if_nonzero(4u32, e.dropped_attributes_count)
+    for i in 0..e.attributes.len() {
+        n += size_ld_field(3u32, size_key_value(e.attributes[i]))
+    }
+    n
+}
+
+priv fn size_link(l: Link) -> u64 {
+    let n: u64 = 28u64 // trace_id: tag(1) + len(16) + 16B; span_id: tag(2) + len(8) + 8B
+    if !l.context.trace_state.is_empty() {
+        let ts_len: u64 = l.context.trace_state.wire_len()
+        n += size_ld_field(3u32, ts_len)
+    }
+    for i in 0..l.attributes.len() {
+        n += size_ld_field(4u32, size_key_value(l.attributes[i]))
+    }
+    n += size_u32_if_nonzero(5u32, l.dropped_attributes_count)
+    let flags: u32 = l.context.otlp_flags()
+    n += size_fixed32_if_nonzero(6u32, flags)
+    n
+}
+
+priv fn size_status(st: SpanStatus) -> u64 {
+    size_str_if_nonempty(2u32, st.message) + size_enum_if_nonzero(3u32, st.code.to_i32())
+}
+
+priv fn size_span(s: SpanData) -> u64 {
+    let n: u64 = 28u64 // trace_id (18B) + span_id (10B)
+    if !s.context.trace_state.is_empty() {
+        n += size_ld_field(3u32, s.context.trace_state.wire_len())
+    }
+    if s.parent_span_id is .Some { n += 10u64 }
+    n += size_str_if_nonempty(5u32, s.name)
+    n += size_enum_if_nonzero(6u32, s.kind.to_i32())
+    n += size_fixed64_if_nonzero(7u32, s.start_time_unix_nano)
+    n += size_fixed64_if_nonzero(8u32, s.end_time_unix_nano)
+    for i in 0..s.attributes.len() {
+        n += size_ld_field(9u32, size_key_value(s.attributes[i]))
+    }
+    n += size_u32_if_nonzero(10u32, s.dropped_attributes_count)
+    for i in 0..s.events.len() {
+        n += size_ld_field(11u32, size_event(s.events[i]))
+    }
+    n += size_u32_if_nonzero(12u32, s.dropped_events_count)
+    for i in 0..s.links.len() {
+        n += size_ld_field(13u32, size_link(s.links[i]))
+    }
+    n += size_u32_if_nonzero(14u32, s.dropped_links_count)
+    let st_len: u64 = size_status(s.status)
+    if st_len > 0u64 {
+        n += size_ld_field(15u32, st_len)
+    }
+    n += size_fixed32_if_nonzero(16u32, s.otlp_flags())
+    n
+}
+
+priv fn size_scope(sc: Scope) -> u64 {
+    let n: u64 = size_str_if_nonempty(1u32, sc.name)
+        + size_str_if_nonempty(2u32, sc.version)
+        + size_u32_if_nonzero(4u32, sc.dropped_attributes_count)
+    for i in 0..sc.attributes.len() {
+        n += size_ld_field(3u32, size_key_value(sc.attributes[i]))
+    }
+    n
+}
+
+priv fn size_resource(res: Resource) -> u64 {
+    let n: u64 = size_u32_if_nonzero(2u32, res.dropped_attributes_count)
+    for i in 0..res.attributes.len() {
+        n += size_ld_field(1u32, size_key_value(res.attributes[i]))
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Direct forward writers into `proto.Writer`
+// ---------------------------------------------------------------------------
+
+priv fn write_any_value(mut w: proto.Writer, v: AttrValue) {
+    match v {
+        .Str(s) => w.present_string(1u32, s),
+        .Bool(b) => w.present_bool(2u32, b),
+        .Int(n) => w.present_int64(3u32, n),
+        .Float(f) => w.present_double(4u32, f),
+        .Bytes(bs) => w.present_bytes(7u32, bs.view_of()),
+        .BoolArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for i in 0..arr.len() {
+                w.write_message_header(1u32, 2u64)
+                w.present_bool(2u32, arr[i])
+            }
+        },
+        .IntArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for i in 0..arr.len() {
+                let av: u64 = 1u64 + proto.size_varint(arr[i].to_u64())
+                w.write_message_header(1u32, av)
+                w.present_int64(3u32, arr[i])
+            }
+        },
+        .FloatArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for i in 0..arr.len() {
+                w.write_message_header(1u32, 9u64)
+                w.present_double(4u32, arr[i])
+            }
+        },
+        .StrArray(arr) => {
+            w.write_message_header(5u32, size_array_inner(v))
+            for i in 0..arr.len() {
+                let av: u64 = size_ld_field(1u32, arr[i].len())
+                w.write_message_header(1u32, av)
+                w.present_string(1u32, arr[i])
+            }
+        },
+    }
+}
+
+@inline
+priv fn write_key_value_field(mut w: proto.Writer, field: proto.FieldNumber, a: Attribute) {
+    let key_sz: u64 = size_str_if_nonempty(1u32, a.key)
+    match a.value {
+        .Str(s) => {
+            let av_len: u64 = size_ld_field(1u32, s.len())
+            w.write_message_header(field, key_sz + size_ld_field(2u32, av_len))
+            w.string(1u32, a.key)
+            w.write_message_header(2u32, av_len)
+            w.present_string(1u32, s)
+        },
+        .Int(n) => {
+            let av_len: u64 = 1u64 + proto.size_varint(n.to_u64())
+            w.write_message_header(field, key_sz + size_ld_field(2u32, av_len))
+            w.string(1u32, a.key)
+            w.write_message_header(2u32, av_len)
+            w.present_int64(3u32, n)
+        },
+        .Bool(b) => {
+            w.write_message_header(field, key_sz + 4u64)
+            w.string(1u32, a.key)
+            w.write_message_header(2u32, 2u64)
+            w.present_bool(2u32, b)
+        },
+        .Float(f) => {
+            w.write_message_header(field, key_sz + 11u64)
+            w.string(1u32, a.key)
+            w.write_message_header(2u32, 9u64)
+            w.present_double(4u32, f)
+        },
+        _ => {
+            let av_len: u64 = size_any_value(a.value)
+            w.write_message_header(field, key_sz + size_ld_field(2u32, av_len))
+            w.string(1u32, a.key)
+            w.write_message_header(2u32, av_len)
+            write_any_value(mut w, a.value)
+        },
+    }
+}
+
+priv fn write_tracestate_field(mut w: proto.Writer, field: proto.FieldNumber, ts: TraceState) {
+    let entries: [TraceStateEntry] = ts.entries()
+    let n: u64 = entries.len()
+    if n == 0u64 { return }
+    let wire_len: u64 = ts.wire_len()
+    w.write_message_header(field, wire_len)
+    let comma: [u8; 1] = [44u8]
+    let eq: [u8; 1] = [61u8]
+    for i in 0..n {
+        if i > 0u64 {
+            w.raw(comma)
+        }
+        w.raw(entries[i].key)
+        w.raw(eq)
+        w.raw(entries[i].value)
+    }
+}
+
+priv fn write_event_field(mut w: proto.Writer, e: Event) {
+    w.write_message_header(11u32, size_event(e))
+    w.fixed64(1u32, e.time_unix_nano)
+    w.string(2u32, e.name)
+    for i in 0..e.attributes.len() {
+        write_key_value_field(mut w, 3u32, e.attributes[i])
+    }
+    w.uint32(4u32, e.dropped_attributes_count)
+}
+
+priv fn write_link_field(mut w: proto.Writer, l: Link) {
+    w.write_message_header(13u32, size_link(l))
+    let tb: [u8; 16] = l.context.span.trace_id.to_bytes()
+    w.bytes(1u32, tb)
+    let sb: [u8; 8] = l.context.span.span_id.to_bytes()
+    w.bytes(2u32, sb)
+    write_tracestate_field(mut w, 3u32, l.context.trace_state)
+    for i in 0..l.attributes.len() {
+        write_key_value_field(mut w, 4u32, l.attributes[i])
+    }
+    w.uint32(5u32, l.dropped_attributes_count)
+    w.fixed32(6u32, l.context.otlp_flags())
+}
+
+priv fn write_span_field_sized(mut w: proto.Writer, s: SpanData, span_len: u64) {
+    w.write_message_header(2u32, span_len)
+    let tb: [u8; 16] = s.context.span.trace_id.to_bytes()
+    w.bytes(1u32, tb)
+    let sb: [u8; 8] = s.context.span.span_id.to_bytes()
+    w.bytes(2u32, sb)
+    write_tracestate_field(mut w, 3u32, s.context.trace_state)
+    if s.parent_span_id is .Some(pid) {
+        let pb: [u8; 8] = pid.to_bytes()
+        w.bytes(4u32, pb)
+    }
+    w.string(5u32, s.name)
+    w.enum_i32(6u32, s.kind.to_i32())
+    w.fixed64(7u32, s.start_time_unix_nano)
+    w.fixed64(8u32, s.end_time_unix_nano)
+    for i in 0..s.attributes.len() {
+        write_key_value_field(mut w, 9u32, s.attributes[i])
+    }
+    w.uint32(10u32, s.dropped_attributes_count)
+    for i in 0..s.events.len() {
+        write_event_field(mut w, s.events[i])
+    }
+    w.uint32(12u32, s.dropped_events_count)
+    for i in 0..s.links.len() {
+        write_link_field(mut w, s.links[i])
+    }
+    w.uint32(14u32, s.dropped_links_count)
+    let st_len: u64 = size_status(s.status)
+    if st_len > 0u64 {
+        w.write_message_header(15u32, st_len)
+        w.string(2u32, s.status.message)
+        w.enum_i32(3u32, s.status.code.to_i32())
+    }
+    w.fixed32(16u32, s.otlp_flags())
+}
+
+priv fn write_scope_field(mut w: proto.Writer, sc: Scope) {
+    let sc_len: u64 = size_scope(sc)
+    if sc_len == 0u64 { return }
+    w.write_message_header(1u32, sc_len)
+    w.string(1u32, sc.name)
+    w.string(2u32, sc.version)
+    for i in 0..sc.attributes.len() {
+        write_key_value_field(mut w, 3u32, sc.attributes[i])
+    }
+    w.uint32(4u32, sc.dropped_attributes_count)
+}
+
+priv fn write_resource_field(mut w: proto.Writer, res: Resource) {
+    let res_len: u64 = size_resource(res)
+    if res_len == 0u64 { return }
+    w.write_message_header(1u32, res_len)
+    for i in 0..res.attributes.len() {
+        write_key_value_field(mut w, 1u32, res.attributes[i])
+    }
+    w.uint32(2u32, res.dropped_attributes_count)
+}
+
+/// Stack fast-path limits for multi-scope span grouping (zero heap allocations up to these caps).
+priv const SCOPE_GROUP_STACK_SPANS: u64 = 512u64
+priv const SCOPE_GROUP_STACK_MAX: u64 = 32u64
+
+priv fn scopes_match(a: Scope, b: Scope) -> bool {
+    a.name == b.name && a.version == b.version && a.schema_url == b.schema_url && a.attributes == b.attributes
+}
+
+/// Groups span indices by matching scope in first-seen order using stack buffers.
+/// Returns `.Some(group_count)` when there are at most `SCOPE_GROUP_STACK_SPANS` spans and
+/// `SCOPE_GROUP_STACK_MAX` distinct scopes, or `.None` when the heap fallback is required.
+priv fn group_span_scopes_stack(
+    spans: [SpanData],
+    mut group_rep: [u64; 32],
+    mut span_group: [u16; 512],
+) -> Option<u64> {
+    let max_spans: u64 = span_group.len()
+    let max_groups: u64 = group_rep.len()
+    let n_spans: u64 = spans.len()
+    if n_spans > SCOPE_GROUP_STACK_SPANS || n_spans > max_spans { return .None }
+    let n_groups: u64 = 0u64
+    let last_gi: u64 = 0u64
+    let have_last: bool = false
+    let overflow: bool = for i in 0..n_spans {
+        let found_g: u64 = if have_last && scopes_match(spans[group_rep[last_gi]].scope, spans[i].scope) {
+            last_gi
+        } else {
+            for g in 0..n_groups {
+                if have_last && g == last_gi { continue }
+                if scopes_match(spans[group_rep[g]].scope, spans[i].scope) {
+                    break g
+                }
+            } else {
+                n_groups
+            }
+        }
+        if found_g == n_groups {
+            if n_groups >= SCOPE_GROUP_STACK_MAX || n_groups >= max_groups {
+                break true
+            }
+            group_rep[n_groups] = i
+            n_groups += 1u64
+        }
+        last_gi = found_g
+        have_last = true
+        span_group[i] = found_g.to_u16()
+    } else {
+        false
+    }
+    if overflow { .None } else { .Some(n_groups) }
+}
+
+/// Groups span indices by matching scope in first-seen order using heap buffers.
+/// Returns each distinct scope's representative span index in first-seen order plus the
+/// group's span indices in input order.
+priv fn group_span_scopes_heap(spans: [SpanData]) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let n_spans: u64 = spans.len()
+    let group_rep: Vec<u64> = []
+    let group_indices: Vec<Vec<u64>> = []
+    let last_gi: u64 = 0u64
+    let have_last: bool = false
+    for i in 0..n_spans {
+        let found: Option<u64> = if have_last && scopes_match(spans[group_rep[last_gi]].scope, spans[i].scope) {
+            .Some(last_gi)
+        } else {
+            let scanned: Option<u64> = .None
+            for g in 0..group_rep.len() {
+                if have_last && g == last_gi { continue }
+                if scopes_match(spans[group_rep[g]].scope, spans[i].scope) {
+                    scanned = .Some(g)
+                    break
+                }
+            }
+            scanned
+        }
+        match found {
+            .Some(g) => {
+                group_indices[g].push(i)
+                last_gi = g
+                have_last = true
+            },
+            .None => {
+                let gi: u64 = group_rep.len()
+                group_rep.push(i)
+                let idxs: Vec<u64> = [i]
+                group_indices.push(move idxs)
+                last_gi = gi
+                have_last = true
+            },
+        }
+    }
+    (group_rep, group_indices)
+}
+
+/// Encodes `req` into OTLP/Protobuf wire bytes, appending into `out` (single-pass size cache,
+/// exact pre-reservation, zero redundant `size_span` walks).
+pub fn encode_export_trace_request_into(req: ExportTraceRequest, mut out: std.bytes.Bytes) {
+    let rs_count: u64 = req.resource_spans.len()
+    if rs_count == 0u64 { return }
+    let rs_lens: Vec<u64> = Vec.with_capacity<u64>(rs_count)
+    let ss_lens: Vec<u64> = []
+    let span_lens: Vec<u64> = []
+    let total: u64 = 0u64
+    for i in 0..rs_count {
+        let rs: ResourceSpans = req.resource_spans[i]
+        let res_len: u64 = size_resource(rs.resource)
+        let rs_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+            + size_str_if_nonempty(3u32, rs.schema_url)
+        for j in 0..rs.scope_spans.len() {
+            let ss: ScopeSpans = rs.scope_spans[j]
+            let sc_len: u64 = size_scope(ss.scope)
+            let ss_len: u64 = (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+                + size_str_if_nonempty(3u32, ss.schema_url)
+            for k in 0..ss.spans.len() {
+                let sl: u64 = size_span(ss.spans[k])
+                span_lens.push(sl)
+                ss_len += size_ld_field(2u32, sl)
+            }
+            ss_lens.push(ss_len)
+            rs_len += size_ld_field(2u32, ss_len)
+        }
+        rs_lens.push(rs_len)
+        total += size_ld_field(1u32, rs_len)
+    }
+    out.reserve(total)
+    let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+    let w: proto.Writer = proto.Writer.from_bytes(move taken)
+    let ss_cursor: u64 = 0u64
+    let span_cursor: u64 = 0u64
+    for i in 0..rs_count {
+        let rs: ResourceSpans = req.resource_spans[i]
+        w.write_message_header(1u32, rs_lens[i])
+        write_resource_field(mut w, rs.resource)
+        for j in 0..rs.scope_spans.len() {
+            let ss: ScopeSpans = rs.scope_spans[j]
+            w.write_message_header(2u32, ss_lens[ss_cursor])
+            ss_cursor += 1u64
+            write_scope_field(mut w, ss.scope)
+            for k in 0..ss.spans.len() {
+                write_span_field_sized(mut w, ss.spans[k], span_lens[span_cursor])
+                span_cursor += 1u64
+            }
+            w.string(3u32, ss.schema_url)
+        }
+        w.string(3u32, rs.schema_url)
+    }
+    out = w.finish_bytes()
+}
+
+/// Encodes `req` as a standalone OTLP/Protobuf `Vec<u8>`.
+pub fn encode_export_trace_request(req: ExportTraceRequest) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_export_trace_request_into(req, mut out)
+    out.into_vec()
+}
+
+priv fn write_single_scope_proto(
+    resource: Resource,
+    first_scope: Scope,
+    res_len: u64,
+    sc_len: u64,
+    spans: [SpanData],
+    cached: [u64],
+    spans_len: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let ss_len: u64 = (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+        + spans_len
+        + size_str_if_nonempty(3u32, first_scope.schema_url)
+    let rs_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+        + size_ld_field(2u32, ss_len)
+        + size_str_if_nonempty(3u32, resource.schema_url)
+    let total: u64 = size_ld_field(1u32, rs_len)
+    out.reserve(total)
+    let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+    let w: proto.Writer = proto.Writer.from_bytes(move taken)
+    w.write_message_header(1u32, rs_len)
+    write_resource_field(mut w, resource)
+    w.write_message_header(2u32, ss_len)
+    write_scope_field(mut w, first_scope)
+    for i in 0..spans.len() {
+        write_span_field_sized(mut w, spans[i], cached[i])
+    }
+    w.string(3u32, first_scope.schema_url)
+    w.string(3u32, resource.schema_url)
+    out = w.finish_bytes()
+}
+
+/// Encodes `(resource, spans)` directly into OTLP/Protobuf wire bytes inside `out`, grouping spans
+/// by `InstrumentationScope` without cloning `SpanData`.
+pub fn encode_spans_proto_into(resource: Resource, spans: [SpanData], mut out: std.bytes.Bytes) {
+    if spans.len() == 0u64 { return }
+    let first_scope: Scope = spans[0u64].scope
+    let single_scope: bool = for i in 1..spans.len() {
+        if !scopes_match(first_scope, spans[i].scope) {
+            break false
+        }
+    } else {
+        true
+    }
+    if single_scope {
+        let res_len: u64 = size_resource(resource)
+        let sc_len: u64 = size_scope(first_scope)
+        let n_spans: u64 = spans.len()
+        if n_spans <= SCOPE_GROUP_STACK_SPANS {
+            let cached: [u64; 512] = [0u64; 512]
+            let spans_len: u64 = 0u64
+            for i in 0..n_spans {
+                let sl: u64 = size_span(spans[i])
+                cached[i] = sl
+                spans_len += size_ld_field(2u32, sl)
+            }
+            write_single_scope_proto(resource, first_scope, res_len, sc_len, spans, cached[0u64..n_spans], spans_len, mut out)
+            return
+        }
+        let cached_vec: Vec<u64> = Vec.with_capacity<u64>(n_spans)
+        let spans_len: u64 = 0u64
+        for i in 0..n_spans {
+            let sl: u64 = size_span(spans[i])
+            cached_vec.push(sl)
+            spans_len += size_ld_field(2u32, sl)
+        }
+        write_single_scope_proto(resource, first_scope, res_len, sc_len, spans, cached_vec.view_of(), spans_len, mut out)
+        return
+    }
+    // Multi-scope zero-alloc stack fast path for standard batches (SCOPE_GROUP_STACK_SPANS / SCOPE_GROUP_STACK_MAX).
+    let n_spans: u64 = spans.len()
+    if n_spans <= SCOPE_GROUP_STACK_SPANS {
+        let group_rep_s: [u64; 32] = [0u64; 32]
+        let group_ss_s: [u64; 32] = [0u64; 32]
+        let span_group_s: [u16; 512] = [0u16; 512]
+        let span_len_s: [u64; 512] = [0u64; 512]
+        match group_span_scopes_stack(spans, mut group_rep_s, mut span_group_s) {
+            .Some(n_groups) => {
+                for i in 0..n_spans {
+                    let gi: u64 = span_group_s[i].to_u64()
+                    let sl: u64 = size_span(spans[i])
+                    span_len_s[i] = sl
+                    group_ss_s[gi] += size_ld_field(2u32, sl)
+                }
+                for g in 0..n_groups {
+                    let sc: Scope = spans[group_rep_s[g]].scope
+                    let sc_len: u64 = size_scope(sc)
+                    group_ss_s[g] += (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+                        + size_str_if_nonempty(3u32, sc.schema_url)
+                }
+                let res_len: u64 = size_resource(resource)
+                let rs_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+                    + size_str_if_nonempty(3u32, resource.schema_url)
+                for g in 0..n_groups {
+                    rs_len += size_ld_field(2u32, group_ss_s[g])
+                }
+                let total: u64 = size_ld_field(1u32, rs_len)
+                out.reserve(total)
+                let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+                let w: proto.Writer = proto.Writer.from_bytes(move taken)
+                w.write_message_header(1u32, rs_len)
+                write_resource_field(mut w, resource)
+                for g in 0..n_groups {
+                    let sc: Scope = spans[group_rep_s[g]].scope
+                    w.write_message_header(2u32, group_ss_s[g])
+                    write_scope_field(mut w, sc)
+                    let g16: u16 = g.to_u16()
+                    for i in 0..n_spans {
+                        if span_group_s[i] == g16 {
+                            write_span_field_sized(mut w, spans[i], span_len_s[i])
+                        }
+                    }
+                    w.string(3u32, sc.schema_url)
+                }
+                w.string(3u32, resource.schema_url)
+                out = w.finish_bytes()
+                return
+            },
+            .None => (),
+        }
+    }
+    // General fallback for > SCOPE_GROUP_STACK_SPANS spans or > SCOPE_GROUP_STACK_MAX distinct scopes.
+    let (group_rep, group_indices) = group_span_scopes_heap(spans)
+    let cached_sizes: Vec<u64> = Vec.with_capacity<u64>(n_spans)
+    for i in 0..n_spans {
+        cached_sizes.push(size_span(spans[i]))
+    }
+    let ss_lens: Vec<u64> = Vec.with_capacity<u64>(group_rep.len())
+    for g in 0..group_rep.len() {
+        let sc: Scope = spans[group_rep[g]].scope
+        let sc_len: u64 = size_scope(sc)
+        let ss_len: u64 = (if sc_len > 0u64 { size_ld_field(1u32, sc_len) } else { 0u64 })
+            + size_str_if_nonempty(3u32, sc.schema_url)
+        let idxs: [u64] = group_indices[g].view_of()
+        for k in 0..idxs.len() {
+            ss_len += size_ld_field(2u32, cached_sizes[idxs[k]])
+        }
+        ss_lens.push(ss_len)
+    }
+    let res_len: u64 = size_resource(resource)
+    let rs_len: u64 = (if res_len > 0u64 { size_ld_field(1u32, res_len) } else { 0u64 })
+        + size_str_if_nonempty(3u32, resource.schema_url)
+    for g in 0..group_rep.len() {
+        rs_len += size_ld_field(2u32, ss_lens[g])
+    }
+    let total: u64 = size_ld_field(1u32, rs_len)
+    out.reserve(total)
+    let taken: std.bytes.Bytes = std.mem.take<std.bytes.Bytes>(mut out)
+    let w: proto.Writer = proto.Writer.from_bytes(move taken)
+    w.write_message_header(1u32, rs_len)
+    write_resource_field(mut w, resource)
+    for g in 0..group_rep.len() {
+        let sc: Scope = spans[group_rep[g]].scope
+        w.write_message_header(2u32, ss_lens[g])
+        write_scope_field(mut w, sc)
+        let idxs: [u64] = group_indices[g].view_of()
+        for k in 0..idxs.len() {
+            let idx: u64 = idxs[k]
+            write_span_field_sized(mut w, spans[idx], cached_sizes[idx])
+        }
+        w.string(3u32, sc.schema_url)
+    }
+    w.string(3u32, resource.schema_url)
+    out = w.finish_bytes()
+}
+
+/// Encodes `(resource, spans)` as a standalone OTLP/Protobuf `Vec<u8>`.
+pub fn encode_spans_proto(resource: Resource, spans: [SpanData]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_spans_proto_into(resource, spans, mut out)
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// OTLP Protobuf Decoders (`ExportTraceServiceRequest` & `ExportTraceServiceResponse`)
+// ---------------------------------------------------------------------------
+
+/// Upper cap on cumulative heap bytes cloned when propagating `ScopeSpans.scope` onto each
+/// decoded `SpanData` in `decode_export_trace_request`.
+priv const MAX_DECODE_SCOPE_CLONE_BYTES: u64 = 16_777_216u64
+
+/// Slack added to `4 * data.len()` so small legitimate requests with a shared scope decode cleanly.
+priv const DECODE_SCOPE_CLONE_SLACK: u64 = 65_536u64
+
+@inline(always)
+priv fn str_clone_bytes(s: str) -> u64 {
+    let n: u64 = s.len()
+    if n == 0u64 { 0u64 } else { n.saturating_add(24u64) }
+}
+
+priv fn attr_clone_bytes(a: Attribute) -> u64 {
+    let base: u64 = 64u64.saturating_add(str_clone_bytes(a.key))
+    match a.value {
+        .Bool(_) | .Int(_) | .Float(_) => base,
+        .Str(s) => base.saturating_add(str_clone_bytes(s)),
+        .Bytes(bs) => base.saturating_add(bs.len()),
+        .BoolArray(arr) => base.saturating_add(arr.len()),
+        .IntArray(arr) => base.saturating_add(arr.len().saturating_mul(8u64)),
+        .FloatArray(arr) => base.saturating_add(arr.len().saturating_mul(8u64)),
+        .StrArray(arr) => {
+            let n: u64 = base.saturating_add(arr.len().saturating_mul(24u64))
+            for i in 0..arr.len() {
+                n = n.saturating_add(str_clone_bytes(arr[i]))
+            }
+            n
+        },
+    }
+}
+
+@inline(always)
+priv fn scope_is_empty(sc: Scope) -> bool {
+    sc.name.len() == 0u64
+        && sc.version.len() == 0u64
+        && sc.schema_url.len() == 0u64
+        && sc.attributes.len() == 0u64
+        && sc.dropped_attributes_count == 0u32
+}
+
+/// Conservative heap-byte estimate for one cloned `Scope` (including `schema_url` and `Vec` slots).
+priv fn scope_clone_bytes(sc: Scope) -> u64 {
+    let n: u64 = str_clone_bytes(sc.name)
+        .saturating_add(str_clone_bytes(sc.version))
+        .saturating_add(str_clone_bytes(sc.schema_url))
+    for i in 0..sc.attributes.len() {
+        n = n.saturating_add(attr_clone_bytes(sc.attributes[i]))
+    }
+    n
+}
+
+priv fn merge_array_attr(move prev_opt: Option<AttrValue>, move next: AttrValue) -> Option<AttrValue> {
+    let next_empty: bool = match next {
+        .StrArray(a) => a.len() == 0u64,
+        .BoolArray(a) => a.len() == 0u64,
+        .IntArray(a) => a.len() == 0u64,
+        .FloatArray(a) => a.len() == 0u64,
+        _ => false,
+    }
+    match move prev_opt {
+        .Some(prev) => {
+            if next_empty {
+                match move prev {
+                    .BoolArray(a) => .Some(.BoolArray(move a)),
+                    .IntArray(a) => .Some(.IntArray(move a)),
+                    .FloatArray(a) => .Some(.FloatArray(move a)),
+                    .StrArray(a) => .Some(.StrArray(move a)),
+                    _ => .Some(move next),
+                }
+            } else {
+                match move prev {
+                    .BoolArray(a) => match move next {
+                        .BoolArray(b) => {
+                            let out: Vec<bool> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.BoolArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .IntArray(a) => match move next {
+                        .IntArray(b) => {
+                            let out: Vec<i64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.IntArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .FloatArray(a) => match move next {
+                        .FloatArray(b) => {
+                            let out: Vec<f64> = move a
+                            for x in move b { out.push(x) }
+                            .Some(.FloatArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    .StrArray(a) => match move next {
+                        .StrArray(b) => {
+                            let out: Vec<str> = move a
+                            for x in move b { out.push(move x) }
+                            .Some(.StrArray(move out))
+                        },
+                        other => .Some(move other),
+                    },
+                    _ => .Some(move next),
+                }
+            }
+        },
+        .None => .Some(move next),
+    }
+}
+
+priv fn decode_any_value_into(mut r: proto.Reader, data: [u8], move prev: Option<AttrValue>) -> Option<AttrValue> fails { proto.Error } {
+    let out: Option<AttrValue> = move prev
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => out = .Some(.Str(r.string(data, f)?)),
+            2u32 => out = .Some(.Bool(r.bool(data, f)?)),
+            3u32 => out = .Some(.Int(r.int64(data, f)?)),
+            4u32 => out = .Some(.Float(r.double(data, f)?)),
+            5u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_array_value(mut sub, data)? is .Some(arr) {
+                    out = merge_array_attr(move out, move arr)
+                } else {
+                    out = .None
+                }
+            },
+            6u32 => {
+                let _ = r.child(data, f)?
+                out = .None
+            },
+            7u32 => out = .Some(.Bytes(r.bytes(data, f)?)),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn decode_array_value(mut r: proto.Reader, data: [u8]) -> Option<AttrValue> fails { proto.Error } {
+    let items: Vec<AttrValue> = []
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_any_value_into(mut sub, data, .None)? is .Some(v) {
+                    items.push(move v)
+                }
+            },
+            _ => (),
+        }
+    }
+    if items.len() == 0u64 {
+        return .Some(.StrArray([]))
+    }
+    match items[0u64] {
+        .Bool(_) => {
+            let out: Vec<bool> = Vec.with_capacity<bool>(items.len())
+            for i in 0..items.len() {
+                if items[i] is .Bool(b) { out.push(b) }
+            }
+            .Some(.BoolArray(move out))
+        },
+        .Int(_) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(items.len())
+            for i in 0..items.len() {
+                if items[i] is .Int(n) { out.push(n) }
+            }
+            .Some(.IntArray(move out))
+        },
+        .Float(_) => {
+            let out: Vec<f64> = Vec.with_capacity<f64>(items.len())
+            for i in 0..items.len() {
+                if items[i] is .Float(fv) { out.push(fv) }
+            }
+            .Some(.FloatArray(move out))
+        },
+        .Str(_) => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() {
+                if items[i] is .Str(s) { out.push(s.clone()) }
+            }
+            .Some(.StrArray(move out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn decode_key_value(mut r: proto.Reader, data: [u8]) -> Option<Attribute> fails { proto.Error } {
+    let key: str = ""
+    let val: Option<AttrValue> = .None
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => key = r.string(data, f)?,
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                val = decode_any_value_into(mut sub, data, move val)?
+            },
+            _ => (),
+        }
+    }
+    match val {
+        .Some(v) => .Some(Attribute { key, value: move v }),
+        .None => .None,
+    }
+}
+
+priv fn decode_event(mut r: proto.Reader, data: [u8]) -> Event fails { proto.Error } {
+    let ev: Event = Event { name: "" }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => ev.time_unix_nano = r.fixed64(data, f)?,
+            2u32 => ev.name = r.string(data, f)?,
+            3u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    ev.attributes.push(move kv)
+                }
+            },
+            4u32 => ev.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+    ev
+}
+
+priv fn decode_trace_id_bytes(bs: [u8]) -> Option<std.log.TraceId> fails { Error } {
+    if bs.len() != 16 {
+        fail Error.InvalidTraceId { detail: "trace_id must be 16 bytes" }
+    }
+    std.log.TraceId.from_u64s(std.bytes.load_u64_be(bs, 0), std.bytes.load_u64_be(bs, 8))
+}
+
+priv fn decode_span_id_bytes(bs: [u8], detail: str) -> Option<std.log.SpanId> fails { Error } {
+    if bs.len() != 8 {
+        fail Error.InvalidSpanId { detail: detail.clone() }
+    }
+    std.log.SpanId.from_u64(std.bytes.load_u64_be(bs, 0))
+}
+
+priv fn decode_link(mut r: proto.Reader, data: [u8]) -> Link fails { proto.Error, Error } {
+    let trace_id: Option<std.log.TraceId> = .None
+    let span_id: Option<std.log.SpanId> = .None
+    let trace_state: TraceState = TraceState.empty()
+    let attributes: Vec<Attribute> = []
+    let dropped_attributes_count: u32 = 0u32
+    let flags: u32 = 0u32
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => trace_id = decode_trace_id_bytes(r.bytes_view(data, f)?)?,
+            2u32 => span_id = decode_span_id_bytes(r.bytes_view(data, f)?, "span_id must be 8 bytes")?,
+            3u32 => {
+                let ts_str: str = r.string(data, f)?
+                trace_state = parse_tracestate(ts_str) ?? TraceState.empty()
+            },
+            4u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    attributes.push(move kv)
+                }
+            },
+            5u32 => dropped_attributes_count = r.uint32(data, f)?,
+            6u32 => flags = r.fixed32(data, f)?,
+            _ => (),
+        }
+    }
+    let tid = trace_id ?? fail Error.InvalidTraceId { detail: "link trace_id is missing or all-zero" }
+    let sid = span_id ?? fail Error.InvalidSpanId { detail: "link span_id is missing or all-zero" }
+    let is_remote: bool = (flags & 0x0000_0300u32) == 0x0000_0300u32
+    let span = std.log.SpanContext { trace_id: tid, span_id: sid, flags: (flags & 0xFFu32).to_u8(), is_remote }
+    Link {
+        context: TraceContext { span, trace_state },
+        attributes,
+        dropped_attributes_count,
+    }
+}
+
+priv fn decode_status_into(mut r: proto.Reader, data: [u8], mut st: SpanStatus) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2u32 => st.message = r.string(data, f)?,
+            3u32 => st.code = StatusCode.from_i32(r.enum_i32(data, f)?),
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_span(mut r: proto.Reader, data: [u8]) -> SpanData fails { proto.Error, Error } {
+    let trace_id: Option<std.log.TraceId> = .None
+    let span_id: Option<std.log.SpanId> = .None
+    let trace_state: TraceState = TraceState.empty()
+    let parent_span_id: Option<std.log.SpanId> = .None
+    let name: str = ""
+    let kind: SpanKind = .Unspecified
+    let start_time_unix_nano: u64 = 0u64
+    let end_time_unix_nano: u64 = 0u64
+    let attributes: Vec<Attribute> = []
+    let dropped_attributes_count: u32 = 0u32
+    let events: Vec<Event> = []
+    let dropped_events_count: u32 = 0u32
+    let links: Vec<Link> = []
+    let dropped_links_count: u32 = 0u32
+    let status: SpanStatus = SpanStatus.unset()
+    let flags: u32 = 0u32
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => trace_id = decode_trace_id_bytes(r.bytes_view(data, f)?)?,
+            2u32 => span_id = decode_span_id_bytes(r.bytes_view(data, f)?, "span_id must be 8 bytes")?,
+            3u32 => {
+                let ts_str: str = r.string(data, f)?
+                trace_state = parse_tracestate(ts_str) ?? TraceState.empty()
+            },
+            4u32 => {
+                let bs: [u8] = r.bytes_view(data, f)?
+                parent_span_id = if bs.is_empty() {
+                    .None
+                } else {
+                    decode_span_id_bytes(bs, "parent_span_id must be 0 or 8 bytes")?
+                }
+            },
+            5u32 => name = r.string(data, f)?,
+            6u32 => kind = SpanKind.from_i32(r.enum_i32(data, f)?),
+            7u32 => start_time_unix_nano = r.fixed64(data, f)?,
+            8u32 => end_time_unix_nano = r.fixed64(data, f)?,
+            9u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    attributes.push(move kv)
+                }
+            },
+            10u32 => dropped_attributes_count = r.uint32(data, f)?,
+            11u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                events.push(decode_event(mut sub, data)?)
+            },
+            12u32 => dropped_events_count = r.uint32(data, f)?,
+            13u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                links.push(decode_link(mut sub, data)?)
+            },
+            14u32 => dropped_links_count = r.uint32(data, f)?,
+            15u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                decode_status_into(mut sub, data, mut status)?
+            },
+            16u32 => flags = r.fixed32(data, f)?,
+            _ => (),
+        }
+    }
+    let tid = trace_id ?? fail Error.InvalidTraceId { detail: "span trace_id is missing or all-zero" }
+    let sid = span_id ?? fail Error.InvalidSpanId { detail: "span span_id is missing or all-zero" }
+    let parent_is_remote: bool = (flags & 0x0000_0300u32) == 0x0000_0300u32
+    let span = std.log.SpanContext { trace_id: tid, span_id: sid, flags: (flags & 0xFFu32).to_u8(), is_remote: false }
+    SpanData {
+        context: TraceContext { span, trace_state },
+        parent_span_id,
+        parent_is_remote,
+        name,
+        kind,
+        start_time_unix_nano,
+        end_time_unix_nano,
+        attributes,
+        dropped_attributes_count,
+        events,
+        dropped_events_count,
+        links,
+        dropped_links_count,
+        status,
+        scope: Scope {},
+    }
+}
+
+priv fn decode_scope_into(mut r: proto.Reader, data: [u8], mut sc: Scope) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => sc.name = r.string(data, f)?,
+            2u32 => sc.version = r.string(data, f)?,
+            3u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    sc.attributes.push(move kv)
+                }
+            },
+            4u32 => sc.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_resource_into(mut r: proto.Reader, data: [u8], mut res: Resource) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                if decode_key_value(mut sub, data)? is .Some(kv) {
+                    res.attributes.push(move kv)
+                }
+            },
+            2u32 => res.dropped_attributes_count = r.uint32(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn decode_scope_spans(mut r: proto.Reader, data: [u8]) -> ScopeSpans fails { proto.Error, Error } {
+    let ss: ScopeSpans = ScopeSpans {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                decode_scope_into(mut sub, data, mut ss.scope)?
+            },
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                ss.spans.push(decode_span(mut sub, data)?)
+            },
+            3u32 => ss.schema_url = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    // Copy non-empty scope-spans schema_url onto ss.scope; span propagation runs in decode_export_trace_request.
+    if ss.schema_url.len() > 0u64 {
+        ss.scope.schema_url = ss.schema_url.clone()
+    }
+    ss
+}
+
+priv fn decode_resource_spans(mut r: proto.Reader, data: [u8]) -> ResourceSpans fails { proto.Error, Error } {
+    let rs: ResourceSpans = ResourceSpans {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                decode_resource_into(mut sub, data, mut rs.resource)?
+            },
+            2u32 => {
+                let sub: proto.Reader = r.child(data, f)?
+                rs.scope_spans.push(decode_scope_spans(mut sub, data)?)
+            },
+            3u32 => rs.schema_url = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    if rs.schema_url.len() > 0u64 {
+        rs.resource.schema_url = rs.schema_url.clone()
+    }
+    rs
+}
+
+/// Decodes an OTLP/Protobuf `ExportTraceServiceRequest` from raw wire bytes.
+/// Repeated singular embedded messages merge in wire order and cumulative cloned scope bytes are bounded.
+/// Fails with `Error.InvalidTraceId` or `Error.InvalidSpanId` on missing, all-zero, or wrong-length
+/// span/link IDs (16 B `trace_id`, 8 B `span_id`), or a `parent_span_id` whose length is neither 0
+/// nor 8 bytes (absent, 0-byte, and all-zero 8-byte `parent_span_id` decode as `.None`).
+pub fn decode_export_trace_request(
+    data: [u8],
+    options: proto.Options = proto.Options.standard(),
+) -> ExportTraceRequest fails { Error } {
+    let req: ExportTraceRequest = ExportTraceRequest {}
+    try {
+        let r: proto.Reader = proto.Reader.new(data, options)?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1u32 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    req.resource_spans.push(decode_resource_spans(mut sub, data)?)
+                },
+                _ => (),
+            }
+        }
+    } catch {
+        proto.Error { at, fault } => fail Error.Proto { err: proto.Error { at, fault } },
+        _ => ?,
+    }
+    let wire_budget: u64 = data.len().saturating_mul(4u64).saturating_add(DECODE_SCOPE_CLONE_SLACK)
+    let opt_budget: u64 = options.max_message_bytes.saturating_mul(4u64)
+    let scope_budget: u64 = std.num.min<u64>(
+        std.num.min<u64>(wire_budget, opt_budget),
+        MAX_DECODE_SCOPE_CLONE_BYTES,
+    )
+    let remaining: u64 = scope_budget
+    for rs in req.resource_spans {
+        for ss in rs.scope_spans {
+            if ss.spans.len() == 0u64 || scope_is_empty(ss.scope) { continue }
+            let need: u64 = scope_clone_bytes(ss.scope).saturating_mul(ss.spans.len())
+            if need > remaining {
+                fail Error.Encode { detail: "OTLP decoded scope expansion exceeds limit" }
+            }
+            remaining -= need
+        }
+    }
+    for rs in mut req.resource_spans {
+        for ss in mut rs.scope_spans {
+            if ss.spans.len() == 0u64 || scope_is_empty(ss.scope) { continue }
+            for span in mut ss.spans {
+                span.scope = ss.scope.clone()
+            }
+        }
+    }
+    req
+}
+
+priv fn decode_partial_success_into(mut r: proto.Reader, data: [u8], mut ps: TracePartialSuccess) fails { proto.Error } {
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1u32 => ps.rejected_spans = r.int64(data, f)?,
+            2u32 => ps.error_message = r.string(data, f)?,
+            _ => (),
+        }
+    }
+}
+
+/// Decodes an OTLP/Protobuf `ExportTraceServiceResponse` (including `partial_success`).
+pub fn decode_export_trace_response(
+    data: [u8],
+    options: proto.Options = proto.Options.standard(),
+) -> ExportTraceResponse fails { Error } {
+    let resp: ExportTraceResponse = ExportTraceResponse {}
+    if data.len() == 0u64 { return resp }
+    let ps: TracePartialSuccess = TracePartialSuccess {}
+    try {
+        let r: proto.Reader = proto.Reader.new(data, options)?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1u32 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    decode_partial_success_into(mut sub, data, mut ps)?
+                },
+                _ => (),
+            }
+        }
+    } catch {
+        err => fail Error.Proto { err },
+    }
+    if ps.rejected_spans != 0i64 || ps.error_message.len() > 0u64 {
+        resp.partial_success = .Some(move ps)
+    }
+    resp
+}

@@ -1,0 +1,347 @@
+/// Unified read-only storage backing (`Mapped`, `Pread`, `Mem`).
+/// Owned inside `linear struct SstReader` or `KvDb`, which enforce deterministic close.
+namespace kv
+
+priv const SEAL_CHUNK: u64 = 65536u64
+
+@derive(Copy)
+priv enum TableBackingKind {
+    Mapped,
+    Pread,
+    Mem,
+}
+
+/// Linear read-only storage backing for immutable `B2SST01` tables and `B2BLOB01` blob segments.
+/// Flat fields borrow in place via `b.kind` without consuming the linear `std.ReadMap` until `backing_close`
+/// (or `backing_close_slice` for descriptor-free `Mapped`/`Mem` backings).
+priv linear struct TableBacking {
+    priv kind: TableBackingKind,
+    priv map: std.ReadMap,
+    priv fd: Option<std.os.Fd>,
+    priv len: u64,
+    priv bytes: Vec<u8>,
+}
+
+@inline
+priv fn backing_from_map(move map: std.ReadMap) -> TableBacking {
+    let len: u64 = map.len()
+    TableBacking { kind: TableBackingKind.Mapped, map, fd: Option<std.os.Fd>.None, len, bytes: Vec.new<u8>() }
+}
+
+@inline
+priv fn backing_from_pread(move fd: std.os.Fd, len: u64) -> TableBacking {
+    TableBacking { kind: TableBackingKind.Pread, map: std.ReadMap.empty(), fd: Option.Some { value: fd }, len, bytes: Vec.new<u8>() }
+}
+
+@inline
+priv fn backing_from_mem(move bytes: Vec<u8>) -> TableBacking {
+    let len: u64 = bytes.len()
+    TableBacking { kind: TableBackingKind.Mem, map: std.ReadMap.empty(), fd: Option<std.os.Fd>.None, len, bytes }
+}
+
+@inline(always)
+priv fn backing_len(b: TableBacking) -> u64 {
+    b.len
+}
+
+@inline(always)
+priv fn backing_is_pread(b: TableBacking) -> bool {
+    b.kind is TableBackingKind.Pread
+}
+
+/// Borrows the full byte slice of a `Mapped` or `Mem` backing without `std.sys.Fs`; returns `.None` for `Pread`.
+@inline(always)
+priv fn backing_as_slice(b: TableBacking) -> Option<[u8]> {
+    match b.kind {
+        TableBackingKind.Mapped => .Some(b.map.view_of())
+        TableBackingKind.Mem => .Some(b.bytes.view_of())
+        TableBackingKind.Pread => .None
+    }
+}
+
+/// Opens a regular file read-only as a `Pread` backing via `std.sys.Fs` without following a final
+/// symlink (`OpenHow.ReadNonBlockNoFollow` plus `stat_fd`).
+priv fn open_pread_backing(path: str) -> TableBacking needs { std.sys.Fs } fails { Error } {
+    let opened: OpenedRegular = match fs_open_regular_read_opt(path)? {
+        .Some(value) => value
+        .None => fail Error.Io
+    }
+    let OpenedRegular { fd, len, .. } = move opened
+    backing_from_pread(move fd, len)
+}
+
+/// Map `b`'s open descriptor read-only via [[backing_map_same_fd]] (re-statting it through
+/// `std.sys.Fs.stat_fd` so a file shrunk or extended since open fails `Error.Corrupt`), then
+/// always close `b`.
+priv fn map_validated(move b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
+    let mapped: std.Result<TableBacking, Error> = try {
+        std.Result.Ok { value: backing_map_same_fd(b)? }
+    } catch { e => std.Result.Err { error: e } }
+    let closed = try backing_close(move b)
+    match mapped {
+        .Err(error) => fail error
+        .Ok(value) => {
+            if closed.is_err() { let _ = (try backing_close(move value)).ok(); fail Error.Io }
+            value
+        }
+    }
+}
+
+/// Maps the file `b`'s descriptor already names, read-only, leaving `b` open: the map covers the
+/// very file that was validated, never whatever a path names now.
+priv fn backing_map_same_fd(b: TableBacking) -> TableBacking needs { std.sys.Fs } fails { Error } {
+    let .Some(fd) = b.fd else { fail Error.Io }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { _ => fail Error.Io }
+    if !(st.kind is std.sys.FileKind.File) || st.len != b.len { fail Error.Corrupt }
+    let map = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { _ => fail Error.Io }
+    if map.len() != b.len { let _ = (try map.close()).ok(); fail Error.Corrupt }
+    backing_from_map(move map)
+}
+
+/// Closes a `Mapped` or `Mem` backing without `std.sys.Fs`. If `b` holds an open `Pread` descriptor,
+/// returns it unconsumed in `.Err` so linearity is preserved and the caller can close it via `backing_close`.
+priv fn backing_close_slice(move b: TableBacking) -> std.Result<(), TableBacking> fails { Error } {
+    let TableBacking { kind, map, fd, len, bytes } = move b
+    match move fd {
+        Option.Some { value: f } => std.Result.Err {
+            error: TableBacking { kind, map, fd: Option.Some { value: f }, len, bytes }
+        }
+        Option.None {} => {
+            if (try map.close()).is_err() { fail Error.Io }
+            std.Result.Ok { value: () }
+        }
+    }
+}
+
+priv fn backing_close(move b: TableBacking) needs { std.sys.Fs } fails { Error } {
+    match backing_close_slice(move b)? {
+        .Ok(_) => ()
+        .Err(rest) => {
+            let TableBacking { map, fd, .. } = move rest
+            let map_res = try map.close()
+            let fd_res = kv_fd_close(move fd)
+            if map_res.is_err() || fd_res.is_err() { fail Error.Io }
+        }
+    }
+}
+
+@inline(always)
+priv fn slice_read_le(src: [u8], off: u64, width: u64) -> u64 {
+    if width == 8u64 { return std.bytes.load_u64_le(src, off) }
+    if width == 4u64 { return std.bytes.load_u32_le(src, off).to_u64() }
+    if width == 2u64 { return std.bytes.load_u16_le(src, off).to_u64() }
+    let out: u64 = 0u64
+    for i: u64 in 0u64..width {
+        out = out | (src[off + i].to_u64() << (i * 8u64))
+    }
+    out
+}
+
+@inline
+priv fn copy_slice_to_bytes(src: [u8], off: u64, len: u64, mut dst: std.bytes.Bytes) {
+    dst.push_bytes(src[off..off + len])
+}
+
+/// Reads exactly `len` bytes at `off` from a `Mapped` or `Mem` backing into `dst` without `std.sys.Fs`.
+/// Clears `dst` on failure; fails `Error.Corrupt` if out of bounds and `Error.Io` on `Pread`.
+priv fn backing_read_exact_slice(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes) fails { Error } {
+    errdefer dst.clear()
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    let .Some(src) = backing_as_slice(b) else { fail Error.Io }
+    dst.clear()
+    if len == 0u64 { return }
+    ensure_cap(mut dst, len)
+    copy_slice_to_bytes(src, off, len, mut dst)
+}
+
+/// Reads exactly `len` bytes at `off` into `dst` (replacing `dst`, reusing capacity when warm).
+priv fn backing_read_exact(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        backing_read_exact_slice(b, off, len, mut dst)?
+        return
+    }
+    errdefer dst.clear()
+    let total: u64 = backing_len(b)
+    if !fits_to(total, off, len) { fail Error.Corrupt }
+    dst.clear()
+    if len == 0u64 { return }
+    ensure_cap(mut dst, len)
+    let got: u64 = 0u64
+    while got < len {
+        let before: u64 = dst.len()
+        let n: u64 = match b.fd {
+            .Some(fd) => try { std.sys.Fs.read_at(fd, off + got, len - got, mut dst)? } catch { _ => fail Error.Io }
+            .None => fail Error.Io
+        }
+        if n == 0u64 || n > len - got || dst.len() != before + n { fail Error.Corrupt }
+        got = got + n
+    }
+}
+
+/// Reads exactly `len` bytes at `off` from a `Mapped` or `Mem` backing into `dst` and updates `hasher`
+/// in one pass without `std.sys.Fs`. Clears `dst` on failure; fails `Error.Io` on `Pread`.
+priv fn backing_read_exact_xxh64_slice(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes, mut hasher: std.hash.Xxh64) fails { Error } {
+    errdefer dst.clear()
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    let .Some(src) = backing_as_slice(b) else { fail Error.Io }
+    dst.clear()
+    if len == 0u64 { return }
+    ensure_cap(mut dst, len)
+    let s: [u8] = src[off..off + len]
+    dst.push_bytes(s)
+    hasher.update(s)
+}
+
+/// Reads exactly `len` bytes at `off` directly into `dst` (replacing `dst`, reserving `len` once
+/// when cold) and updates `hasher` in one pass. On `Pread`, appends `SEAL_CHUNK`-sized slices
+/// straight into `dst` and hashes each chunk as it lands; clears `dst` on failure.
+priv fn backing_read_exact_xxh64(b: TableBacking, off: u64, len: u64, mut dst: std.bytes.Bytes, mut hasher: std.hash.Xxh64) needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        backing_read_exact_xxh64_slice(b, off, len, mut dst, mut hasher)?
+        return
+    }
+    errdefer dst.clear()
+    let total: u64 = backing_len(b)
+    if !fits_to(total, off, len) { fail Error.Corrupt }
+    dst.clear()
+    if len == 0u64 { return }
+    ensure_cap(mut dst, len)
+    let got: u64 = 0u64
+    while got < len {
+        let rem: u64 = len - got
+        let take: u64 = if rem < SEAL_CHUNK { rem } else { SEAL_CHUNK }
+        let before: u64 = dst.len()
+        let n: u64 = match b.fd {
+            .Some(fd) => try { std.sys.Fs.read_at(fd, off + got, take, mut dst)? } catch { _ => fail Error.Io }
+            .None => fail Error.Io
+        }
+        if n == 0u64 || n > take || dst.len() != before + n { fail Error.Corrupt }
+        hasher.update(dst.view_range(got, got + n))
+        got = got + n
+    }
+}
+
+/// Reads a `width`-byte (`1..=8`) little-endian word at `off` from a `Mapped` or `Mem` backing
+/// without `std.sys.Fs` or scratch. Fails `Error.Corrupt` on invalid range and `Error.Io` on `Pread`.
+@inline
+priv fn backing_read_le_slice(b: TableBacking, off: u64, width: u64) -> u64 fails { Error } {
+    if width == 0u64 || width > 8u64 || !fits_to(backing_len(b), off, width) { fail Error.Corrupt }
+    match b.kind {
+        TableBackingKind.Mapped => b.map.read_le(off, width)
+        TableBackingKind.Mem => slice_read_le(b.bytes.view_of(), off, width)
+        TableBackingKind.Pread => fail Error.Io
+    }
+}
+
+/// Reads a `width`-byte (`1..=8`) little-endian word at `off`. Zero-alloc when `scratch` is warm.
+@inline
+priv fn backing_read_le(b: TableBacking, off: u64, width: u64, mut scratch: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        return backing_read_le_slice(b, off, width)?
+    }
+    if width == 0u64 || width > 8u64 || !fits_to(backing_len(b), off, width) { fail Error.Corrupt }
+    backing_read_exact(b, off, width, mut scratch)?
+    slice_read_le(scratch.view_of(), 0u64, width)
+}
+
+/// Compares `b[off .. off + len]` lexicographically against `target` on a `Mapped` or `Mem` backing
+/// without `std.sys.Fs` or scratch. Fails `Error.Corrupt` if out of bounds and `Error.Io` on `Pread`.
+priv fn backing_cmp_bytes_slice(b: TableBacking, off: u64, len: u64, target: [u8]) -> std.Ordering fails { Error } {
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    let .Some(src) = backing_as_slice(b) else { fail Error.Io }
+    std.bytes.cmp(src[off..off + len], target)
+}
+
+/// Compares `b[off .. off + len]` lexicographically against `target` without heap allocations.
+priv fn backing_cmp_bytes(b: TableBacking, off: u64, len: u64, target: [u8], mut scratch: std.bytes.Bytes) -> std.Ordering needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        return backing_cmp_bytes_slice(b, off, len, target)?
+    }
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    backing_read_exact(b, off, len, mut scratch)?
+    std.bytes.cmp(scratch.view_of(), target)
+}
+
+/// Feeds `b[off .. off + len)` from a `Mapped` or `Mem` backing into `hasher` without `std.sys.Fs`
+/// or a chunk buffer. Fails `Error.Corrupt` if out of bounds and `Error.Io` on `Pread`.
+priv fn backing_blake3_update_slice(b: TableBacking, off: u64, len: u64, mut hasher: std.hash.Blake3) fails { Error } {
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    let .Some(src) = backing_as_slice(b) else { fail Error.Io }
+    if len == 0u64 { return }
+    hasher.update(src[off..off + len])
+}
+
+/// Feeds `b[off .. off + len)` into `hasher` (zero-copy slice for `Mapped`/`Mem`, 64 KiB stream reusing `chunk` for `Pread`).
+priv fn backing_blake3_update_range(b: TableBacking, off: u64, len: u64, mut hasher: std.hash.Blake3, mut chunk: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        backing_blake3_update_slice(b, off, len, mut hasher)?
+        return
+    }
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    if len == 0u64 { return }
+    let at: u64 = 0u64
+    while at < len {
+        let rem: u64 = len - at
+        let take: u64 = if rem < SEAL_CHUNK { rem } else { SEAL_CHUNK }
+        backing_read_exact(b, off + at, take, mut chunk)?
+        hasher.update(chunk.view_of())
+        at = at + take
+    }
+}
+
+/// Hashes `b[0 .. covered_len)` on a `Mapped` or `Mem` backing with domain-separated `BLAKE3` without `std.sys.Fs`.
+priv fn backing_blake3_domain_slice(b: TableBacking, domain: str, covered_len: u64) -> [u8; 32] fails { Error } {
+    let hasher: std.hash.Blake3 = std.hash.Blake3.derive_key(domain)
+    backing_blake3_update_slice(b, 0u64, covered_len, mut hasher)?
+    hasher.finish()
+}
+
+/// Hashes `b[0 .. covered_len)` with domain-separated `BLAKE3` (zero-copy slice for `Mapped`/`Mem`, 64 KiB stream for `Pread`).
+priv fn backing_blake3_domain(b: TableBacking, domain: str, covered_len: u64) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        return backing_blake3_domain_slice(b, domain, covered_len)?
+    }
+    let hasher: std.hash.Blake3 = std.hash.Blake3.derive_key(domain)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    backing_blake3_update_range(b, 0u64, covered_len, mut hasher, mut chunk)?
+    hasher.finish()
+}
+
+/// Hashes `b[0 .. covered_len)` on a `Mapped` or `Mem` backing through SST domain-separated `BLAKE3` without `std.sys.Fs`.
+priv fn backing_blake3_seal_slice(b: TableBacking, covered_len: u64) -> [u8; 32] fails { Error } {
+    backing_blake3_domain_slice(b, SST_SEAL_DOMAIN, covered_len)?
+}
+
+/// Hashes `b[0 .. covered_len)` through SST domain-separated `BLAKE3`.
+priv fn backing_blake3_seal(b: TableBacking, covered_len: u64) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    backing_blake3_domain(b, SST_SEAL_DOMAIN, covered_len)?
+}
+
+/// Computes `XXH64` over `b[off .. off + len)` on a `Mapped` or `Mem` backing without `std.sys.Fs`.
+/// Fails `Error.Corrupt` if out of bounds and `Error.Io` on `Pread`.
+priv fn backing_xxh64_range_slice(b: TableBacking, off: u64, len: u64) -> u64 fails { Error } {
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    let .Some(src) = backing_as_slice(b) else { fail Error.Io }
+    xxh64(src[off..off + len])
+}
+
+/// Computes `XXH64` over `b[off .. off + len)` (zero-copy slice on `Mapped`/`Mem`, 64 KiB-bounded stream on `Pread`).
+priv fn backing_xxh64_range(b: TableBacking, off: u64, len: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !backing_is_pread(b) {
+        return backing_xxh64_range_slice(b, off, len)?
+    }
+    if !fits_to(backing_len(b), off, len) { fail Error.Corrupt }
+    if len == 0u64 { return xxh64(b"") }
+    let cap: u64 = if len < SEAL_CHUNK { len } else { SEAL_CHUNK }
+    let hasher: std.hash.Xxh64 = xxh64_new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    let at: u64 = 0u64
+    while at < len {
+        let rem: u64 = len - at
+        let take: u64 = if rem < SEAL_CHUNK { rem } else { SEAL_CHUNK }
+        backing_read_exact(b, off + at, take, mut chunk)?
+        hasher.update(chunk.view_of())
+        at = at + take
+    }
+    hasher.finish()
+}

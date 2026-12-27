@@ -1,0 +1,698 @@
+/// Whole-buffer multiline matching (`-U`/`--multiline`, `--multiline-dotall`), kept isolated from
+/// the line-by-line SIMD/streaming fast paths so default speed and RSS stay untouched.
+namespace bgrep
+
+/// One raw multiline match span plus its enclosing line end (`block_end`) and whether an empty
+/// match sits right after a `\n`-ending span (`opens_next`), so the next line stays matched when
+/// the `-m` budget allows without counting a separate submatch.
+@derive(Copy)
+priv struct MSpan {
+    priv start: u64,
+    priv end: u64,
+    priv block_end: u64,
+    priv opens_next: bool = false,
+}
+
+/// One contiguous range of physical lines covered by one or more multiline matches.
+pub struct MultiBlock {
+    pub start: u64,
+    pub full_end: u64,
+    pub first_line: u64,
+    pub line_count: u64,
+    pub subs: Vec<Submatch>,
+}
+
+/// Raw multiline match collection over `data`, tracking coalesced blocks and `-c` step counts.
+pub struct MultiScan {
+    pub blocks: Vec<MultiBlock>,
+    pub c_steps: u64,
+    pub total_lines: u64,
+    pub total_matches: u64,
+    pub budget_hit: bool,
+}
+
+/// Zero-allocation summary state for `-U` count, list, files-without-match, and quiet modes.
+@derive(Copy)
+pub struct MultiSummary {
+    pub blocks: u64 = 0,
+    pub hits: u64 = 0,
+    pub total_lines: u64 = 0,
+    pub total_matches: u64 = 0,
+    pub last_full_end: u64 = 0,
+    pub budget_hit: bool = false,
+}
+
+@inline
+priv fn multi_summary_push(
+    mut sum: MultiSummary, data: [u8], sp_lo: u64, sp_hi: u64, le: u64,
+    limit: Option<u64>, need_lines: bool,
+) -> bool {
+    let eof_empty: bool = sp_lo == sp_hi && sp_lo == data.len
+    // The last budgeted block still reports every span wholly inside its lines.
+    let extends: bool = sum.blocks > 0 && sp_lo < sum.last_full_end
+    if reached_limit(sum.hits, limit) && !(extends && sp_hi <= sum.last_full_end) {
+        sum.budget_hit = true
+        return true
+    }
+    let ls: u64 = if extends { 0 } else { line_begin(data, sp_lo) }
+    if extends || (sum.blocks > 0 && ls < sum.last_full_end) {
+        if le > sum.last_full_end {
+            if need_lines { sum.total_lines += count_lines(data[sum.last_full_end..le]) }
+            sum.last_full_end = le
+        }
+        if !eof_empty || sum.total_matches == 0 {
+            sum.total_matches += 1
+            sum.hits += 1
+        }
+        false
+    } else {
+
+        if need_lines { sum.total_lines += count_lines(data[ls..le]) }
+        sum.blocks += 1
+        sum.last_full_end = le
+        if !eof_empty || sum.total_matches == 0 {
+            sum.total_matches += 1
+            sum.hits += 1
+        }
+        false
+    }
+}
+
+@inline
+priv fn is_plain_multiline_human(opts: Options, fmt: Format, shape: Shape) -> bool {
+    !opts.invert
+        && !opts.json
+        && !opts.vimgrep
+        && !opts.stats
+        && !opts.passthru
+        && !fmt.crlf
+        && !fmt.trim
+        && !fmt.color
+        && !opts.only_matching
+        && !use_heading(opts)
+        && !fmt.show_path
+        && !fmt.show_line
+        && !opts.null_sep
+        && !opts.column
+        && !opts.byte_offset
+        && (opts.replace is Option.None)
+        && (fmt.max_columns is Option.None)
+        && (shape is Shape.Plain)
+        && (opts.mode is Mode.Lines)
+}
+
+@inline
+priv fn flush_plain_multi_block(mut sink: std.bytes.Bytes, data: [u8], lo: u64, hi: u64) {
+    if hi > lo {
+        std.bytes.Bytes.push_bytes(mut sink, data[lo..hi])
+        if data[hi - 1] != NL { std.bytes.Bytes.push_byte(mut sink, NL) }
+    } else {
+        std.bytes.Bytes.push_byte(mut sink, NL)
+    }
+}
+
+@derive(Copy)
+pub struct PlainMultiState {
+    pub blocks: u64 = 0,
+    pub hits: u64 = 0,
+    pub matches: u64 = 0,
+    pub blk_lo: u64 = 0,
+    pub blk_hi: u64 = 0,
+    pub last_full_end: u64 = 0,
+    pub has_open: bool = false,
+    pub budget_hit: bool = false,
+}
+
+@inline
+priv fn plain_multi_step(
+    mut st: PlainMultiState, mut sink: std.bytes.Bytes, data: [u8],
+    sp_lo: u64, le: u64, limit: Option<u64>,
+) -> bool {
+    if reached_limit(st.hits, limit) {
+        if st.has_open {
+            flush_plain_multi_block(mut sink, data, st.blk_lo, st.blk_hi)
+            st.last_full_end = st.blk_hi
+            st.has_open = false
+        }
+        st.budget_hit = true
+        return true
+    }
+    let extends: bool = st.has_open && sp_lo < st.blk_hi
+    let ls: u64 = if extends { 0 } else { line_begin(data, sp_lo) }
+    if extends || (st.has_open && ls < st.blk_hi) {
+        if le > st.blk_hi { st.blk_hi = le }
+        st.matches += 1
+        st.hits += 1
+        false
+    } else {
+        if st.has_open {
+            flush_plain_multi_block(mut sink, data, st.blk_lo, st.blk_hi)
+            st.last_full_end = st.blk_hi
+            st.has_open = false
+        }
+
+        st.has_open = true
+        st.blk_lo = ls
+        st.blk_hi = le
+        st.blocks += 1
+        st.matches += 1
+        st.hits += 1
+        false
+    }
+}
+
+/// Keeps the line that follows a `\n`-ending match when an empty match sits right after it (the
+/// empty match the PCRE/regex loops suppress), respecting the `-m` match budget.
+@inline
+priv fn open_plain_multi_line(mut st: PlainMultiState, data: [u8], at: u64, limit: Option<u64>) -> bool {
+    if !st.has_open || at == 0 || at >= data.len || data[at - 1] != NL { return false }
+    if reached_limit(st.hits, limit) {
+        st.budget_hit = true
+        return true
+    }
+    let ne: u64 = multiline_enclosing_end(data, at, at)
+    if ne > st.blk_hi { st.blk_hi = ne }
+    st.hits += 1
+    false
+}
+
+/// Same line extension for the zero-allocation summary scanner: respects `-m` and adds the kept
+/// line to `total_lines` without incrementing `total_matches`.
+@inline
+priv fn open_summary_multi_line(
+    mut sum: MultiSummary, data: [u8], at: u64, limit: Option<u64>, need_lines: bool,
+) -> bool {
+    if sum.blocks == 0 || at == 0 || at >= data.len || data[at - 1] != NL { return false }
+    if reached_limit(sum.hits, limit) {
+        sum.budget_hit = true
+        return true
+    }
+    let ne: u64 = multiline_enclosing_end(data, at, at)
+    if ne > sum.last_full_end {
+        if need_lines { sum.total_lines += count_lines(data[sum.last_full_end..ne]) }
+        sum.last_full_end = ne
+    }
+    sum.hits += 1
+    false
+}
+
+@inline
+priv fn pcre_try_find_multi(m: regex.PcreMatcher, data: [u8], pos: u64, mut sc: regex.PcreScratch) -> Option<regex.Span> fails { std.os.Errno } {
+    try {
+        m.try_find_at_scratch(data, pos, mut sc)?
+    } catch {
+        regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+    }
+}
+
+priv fn scan_multiline_plain_human(
+    data: [u8], opts: Options, e: Engine, limit: Option<u64>, mut sink: std.bytes.Bytes,
+) -> FileHit fails { std.os.Errno } {
+    if data.len == 0 || budget_spent(limit) {
+        return FileHit { matched: false, matched_lines: 0, matches: 0, searched: data.len }
+    }
+    let trail_nl: bool = !opts.null_data && data[data.len - 1] == NL
+    let st: PlainMultiState = PlainMultiState {}
+    match e {
+        Engine.Pcre { matcher, .. } => {
+            let sc: regex.PcreScratch = matcher.scratch()
+            let pos: u64 = 0
+            let has_last_ne: bool = false
+            let last_ne_end: u64 = 0
+            loop {
+                match pcre_try_find_multi(matcher, data, pos, mut sc)? {
+                    Option.None => break,
+                    Option.Some(sp) => {
+                        let hi: u64 = if sp.hi < sp.lo { sp.lo } else { sp.hi }
+                        if sp.lo == hi {
+                            if has_last_ne && sp.lo == last_ne_end {
+                                if open_plain_multi_line(mut st, data, sp.lo, limit) { break }
+                                if pos >= data.len { break }
+                                pos += 1
+                                continue
+                            }
+                            if sp.lo == data.len && trail_nl { break }
+                            if plain_multi_step(mut st, mut sink, data, sp.lo, multiline_enclosing_end(data, sp.lo, hi), limit) { break }
+                            let base: u64 = if hi > pos { hi } else { pos }
+                            if base >= data.len { break }
+                            pos = base + 1
+                        } else {
+                            if plain_multi_step(mut st, mut sink, data, sp.lo, multiline_enclosing_end(data, sp.lo, hi), limit) { break }
+                            has_last_ne = true
+                            last_ne_end = hi
+                            if hi > pos {
+                                pos = hi
+                            } else {
+                                if pos >= data.len { break }
+                                pos += 1
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        _ => {
+            let raw_spans: Vec<MSpan> = collect_multiline_spans(data, opts, e)?
+            let sv: [MSpan] = raw_spans.view_of()
+            for k in 0..sv.len {
+                if plain_multi_step(mut st, mut sink, data, sv[k].start, sv[k].block_end, limit) { break }
+                if sv[k].opens_next && open_plain_multi_line(mut st, data, sv[k].end, limit) { break }
+            }
+        },
+    }
+    if st.has_open {
+        flush_plain_multi_block(mut sink, data, st.blk_lo, st.blk_hi)
+        st.last_full_end = st.blk_hi
+    }
+    let searched: u64 = if st.budget_hit && st.blocks > 0 { st.last_full_end } else { data.len }
+    FileHit { matched: st.blocks > 0, matched_lines: st.blocks, matches: st.matches, searched }
+}
+
+priv fn multiline_enclosing_end(data: [u8], m_start: u64, m_end: u64) -> u64 {
+    if m_end > m_start && data[m_end - 1] == NL {
+        m_end
+    } else {
+        let nl: u64 = std.bytes.find_byte(data, m_end, data.len, NL)
+        if nl < data.len { nl + 1 } else { data.len }
+    }
+}
+
+/// Whether the non-empty span `[sp_lo, sp_hi)` ends on a line terminator and an empty match follows
+/// it (O(1) anchored check), so the next line belongs to the same matched block when `-m` allows.
+@inline
+priv fn regex_span_opens_next_line(m: regex.Matcher, data: [u8], sp_lo: u64, sp_hi: u64) -> bool {
+    sp_hi > sp_lo && sp_hi < data.len && data[sp_hi - 1] == NL && regex.matches_empty_at(m, data, sp_hi)
+}
+
+@derive(Copy)
+priv struct MultiCfg {
+    priv collect: bool,
+    priv bool_only: bool,
+    priv pure_count: bool,
+    priv need_lines: bool,
+    priv limit: Option<u64>,
+}
+
+priv fn multi_emit(
+    data: [u8], cfg: MultiCfg, lo: u64, hi: u64, mut sum: MultiSummary, mut out: Vec<MSpan>,
+) -> bool {
+    if cfg.collect {
+        out.push(MSpan { start: lo, end: hi, block_end: multiline_enclosing_end(data, lo, hi) })
+        return false
+    }
+    if cfg.bool_only {
+        sum = MultiSummary { blocks: 1, total_lines: 1, total_matches: 1, last_full_end: data.len, budget_hit: false }
+        return true
+    }
+    if cfg.pure_count {
+        sum.total_matches += 1
+        return false
+    }
+    multi_summary_push(mut sum, data, lo, hi, multiline_enclosing_end(data, lo, hi), cfg.limit, cfg.need_lines)
+}
+
+priv fn scan_multiline_core(
+    data: [u8], opts: Options, e: Engine, cfg: MultiCfg, mut sum: MultiSummary, mut out: Vec<MSpan>,
+) fails { std.os.Errno } {
+    if data.len == 0 || budget_spent(cfg.limit) { return }
+    let trail_nl: bool = !opts.null_data && data[data.len - 1] == NL
+    match e {
+        Engine.Pcre { matcher, .. } => {
+            if cfg.bool_only {
+                let hit_m: bool = try {
+                    matcher.try_has_multiline_match(data, trail_nl)?
+                } catch {
+                    regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+                }
+                if hit_m {
+                    sum = MultiSummary { blocks: 1, total_lines: 1, total_matches: 1, last_full_end: data.len, budget_hit: false }
+                }
+                return
+            }
+            if cfg.pure_count {
+                let mcnt: u64 = try {
+                    matcher.try_count_all(data, true)?
+                } catch {
+                    regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+                }
+                if mcnt == 0 && !trail_nl {
+                    let hit_eof: bool = try {
+                        matcher.try_has_multiline_match(data, false)?
+                    } catch {
+                        regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+                    }
+                    if hit_eof { mcnt = 1 }
+                }
+                let bcnt: u64 = if mcnt > 0 { 1 } else { 0 }
+                sum = MultiSummary { blocks: bcnt, total_lines: bcnt, total_matches: mcnt, last_full_end: data.len, budget_hit: false }
+                return
+            }
+            let sc: regex.PcreScratch = matcher.scratch()
+            let pos: u64 = 0
+            let has_last_ne: bool = false
+            let last_ne_end: u64 = 0
+            loop {
+                match pcre_try_find_multi(matcher, data, pos, mut sc)? {
+                    Option.None => break,
+                    Option.Some(sp) => {
+                        let hi: u64 = if sp.hi < sp.lo { sp.lo } else { sp.hi }
+                        if sp.lo == hi {
+                            if has_last_ne && sp.lo == last_ne_end {
+                                if cfg.collect {
+                                    if out.len() > 0 && sp.lo == out[out.len() - 1].end && sp.lo > 0 && sp.lo < data.len && data[sp.lo - 1] == NL {
+                                        out[out.len() - 1].opens_next = true
+                                    }
+                                } else if open_summary_multi_line(mut sum, data, sp.lo, cfg.limit, cfg.need_lines) { break }
+                                if pos >= data.len { break }
+                                pos += 1
+                                continue
+                            }
+                            if sp.lo == data.len && trail_nl { break }
+                            if multi_emit(data, cfg, sp.lo, hi, mut sum, mut out) { break }
+                            let base: u64 = if hi > pos { hi } else { pos }
+                            if base >= data.len { break }
+                            pos = base + 1
+                        } else {
+                            if multi_emit(data, cfg, sp.lo, hi, mut sum, mut out) { break }
+                            has_last_ne = true
+                            last_ne_end = hi
+                            if hi > pos {
+                                pos = hi
+                            } else {
+                                if pos >= data.len { break }
+                                pos += 1
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        Engine.Regex { matcher, has_lazy, .. } => {
+            let q: str = if opts.patterns.len() == 1 { opts.patterns[0] } else { opts.query }
+            let need_pike: bool = has_lazy || (opts.replace is Option.Some) || opts.patterns.len() > 1 || (!opts.fixed && pattern_needs_pike_spans(q))
+            let spans: buf<regex.Span> = if need_pike {
+                regex.pike_find_all_bytes_raw(matcher, data)
+            } else {
+                regex.find_all_bytes_raw(matcher, data)
+            }
+            if cfg.pure_count {
+                let mcnt: u64 = 0
+                let saw_eof_empty: bool = false
+                for k in 0..spans.len() {
+                    let sp: regex.Span = spans.get(k)
+                    if sp.lo == sp.hi && sp.lo == data.len {
+                        if !trail_nl { saw_eof_empty = true }
+                        continue
+                    }
+                    mcnt += 1
+                }
+                if mcnt == 0 && saw_eof_empty { mcnt = 1 }
+                let bcnt: u64 = if mcnt > 0 { 1 } else { 0 }
+                sum = MultiSummary { blocks: bcnt, total_lines: bcnt, total_matches: mcnt, last_full_end: data.len, budget_hit: false }
+                return
+            }
+            for k in 0..spans.len() {
+                let sp: regex.Span = spans.get(k)
+                if sp.lo == sp.hi && sp.lo == data.len && trail_nl { continue }
+                if multi_emit(data, cfg, sp.lo, sp.hi, mut sum, mut out) { break }
+                if regex_span_opens_next_line(matcher, data, sp.lo, sp.hi) {
+                    if cfg.collect { out[out.len() - 1].opens_next = true }
+                    else if open_summary_multi_line(mut sum, data, sp.hi, cfg.limit, cfg.need_lines) { break }
+                }
+            }
+        },
+        Engine.Literal { needle, fold, fold_needle } => {
+            let nv: [u8] = needle.view_of()
+            if nv.len == 0 {
+                let pos: u64 = 0
+                while pos <= data.len {
+                    if pos == data.len && trail_nl { break }
+                    if multi_emit(data, cfg, pos, pos, mut sum, mut out) { break }
+                    if pos >= data.len { break }
+                    pos += 1
+                }
+            } else if fold && !query_no_unicode(opts) && (fold_needle is Option.Some(fnd)) {
+                let pos: u64 = 0
+                while pos < data.len {
+                    match find_uni_fold(data, pos, data.len, fnd) {
+                        Option.None => break,
+                        Option.Some(sp) => {
+                            if !opts.word || word_ok(data, sp.start, sp.end) {
+                                if multi_emit(data, cfg, sp.start, sp.end, mut sum, mut out) { break }
+                                pos = if sp.end > pos { sp.end } else { pos + 1 }
+                            } else {
+                                let dec: DecodedScalar = decode_utf8_at(data, sp.start)
+                                pos = sp.start + (if dec.width > 0 { dec.width } else { 1 })
+                            }
+                        },
+                    }
+                }
+            } else {
+                let probe: LitScanProbe = make_lit_probe(nv, fold)
+                let pos: u64 = 0
+                while pos + nv.len <= data.len {
+                    let hit: u64 = find_lit_probe(data, pos, data.len, nv, fold, probe)
+                    if hit >= data.len { break }
+                    let end: u64 = hit + nv.len
+                    if !opts.word || word_ok(data, hit, end) {
+                        if multi_emit(data, cfg, hit, end, mut sum, mut out) { break }
+                        pos = end
+                    } else {
+                        pos = hit + 1
+                    }
+                }
+            }
+            if cfg.pure_count && sum.total_matches > 0 {
+                sum.blocks = 1
+                sum.total_lines = 1
+                sum.last_full_end = data.len
+            }
+        },
+        Engine.Literals { .. } => (),
+    }
+}
+
+/// Zero-allocation multiline summary scanner for `-c`, `--count-matches`, `-l`,
+/// `--files-without-match`, and `-q` (when `!opts.invert && !opts.json`).
+priv fn scan_multiline_summary(
+    data: [u8], opts: Options, e: Engine, shape: Shape,
+    limit: Option<u64>, track_stats: bool,
+) -> MultiSummary fails { std.os.Errno } {
+    let sum: MultiSummary = MultiSummary {}
+    let out: Vec<MSpan> = Vec.new()
+    let cfg: MultiCfg = MultiCfg {
+        collect: false,
+        bool_only: !track_stats
+            && (limit is Option.Some(1))
+            && ((shape is Shape.Quiet) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch)),
+        pure_count: !track_stats && (limit is Option.None),
+        need_lines: track_stats || !(opts.mode is Mode.Count),
+        limit,
+    }
+    scan_multiline_core(data, opts, e, cfg, mut sum, mut out)?
+    sum
+}
+
+/// Collects every non-overlapping raw byte match span over whole buffer `data` for `e`, each with
+/// its own line end ([[MSpan.block_end]]) and whether an empty match opens the next line.
+priv fn collect_multiline_spans(data: [u8], opts: Options, e: Engine) -> Vec<MSpan> fails { std.os.Errno } {
+    let sum: MultiSummary = MultiSummary {}
+    let out: Vec<MSpan> = Vec.new()
+    let cfg: MultiCfg = MultiCfg { collect: true, bool_only: false, pure_count: false, need_lines: false, limit: Option.None }
+    scan_multiline_core(data, opts, e, cfg, mut sum, mut out)?
+    out
+}
+
+/// A tail match may depend on bytes outside the line. Keep only the part inside
+/// the body. An empty match just before a NUL counts even when the search
+/// slice ends there; only the original buffer end excludes an empty match.
+priv fn tail_line_spans(data: [u8], lo: u64, te: u64, buffer_end: u64, e: Engine) -> Vec<Submatch> fails { std.os.Errno } {
+    let subs: Vec<Submatch> = []
+    let pos: u64 = lo
+    while pos <= te {
+        let hit: Option<regex.Span> = match e {
+            .Regex { matcher, .. } => matcher.find_bytes_at(data, pos),
+            .Pcre { matcher, .. } => try { matcher.try_find_at(data, pos)? } catch {
+                regex.MatchLimitExceeded {} => fail std.os.Errno { code: ERR_PCRE_MATCH_LIMIT },
+            },
+            _ => .None,
+        }
+        let .Some(sp) = hit else { break }
+        if sp.lo > te || sp.lo == buffer_end { break }
+        let end: u64 = std.num.min(te, std.num.max(sp.lo, sp.hi))
+        if end > sp.lo || (sp.lo == sp.hi && (subs.len() == 0 || subs[subs.len() - 1].end != sp.lo - lo)) {
+            subs.push(Submatch { start: sp.lo - lo, end: end - lo })
+        }
+        if sp.hi > te { break }
+        pos = if end > sp.lo { end } else { sp.lo + 1 }
+    }
+    subs
+}
+
+/// One record's non-overlapping match spans, relative to the record. `Engine.Literals` has no
+/// multiline span walker, so its record is scanned line by line and the spans merged; every other
+/// engine walks the record as one haystack.
+priv fn record_spans(rec: [u8], opts: Options, e: Engine, want: bool) -> Vec<Submatch> fails { std.os.Errno } {
+    assert !opts.invert
+    if rec.len == 0 {
+        // An empty record is one empty line: the pattern alone decides, and a hit is the record's
+        // single zero-width span, so `--count-matches ''` counts one per empty record.
+        return if empty_record_matches(opts, e)? { [Submatch { start: 0, end: 0 }] } else { [] }
+    }
+    let is_lits: bool = e is Engine.Literals
+    if is_lits {
+        let sc: Scan = scan_block(rec, opts, e, Option.None, true)?
+        if !want {
+            for i in 0..sc.lines.len() {
+                if sc.lines[i].matches.len() > 0 { return [Submatch { start: 0, end: 0 }] }
+            }
+            return []
+        }
+        let out: Vec<Submatch> = Vec.new()
+        for i in 0..sc.lines.len() {
+            let lstart: u64 = sc.lines[i].start
+            for k in 0..sc.lines[i].matches.len() {
+                let sm: Submatch = sc.lines[i].matches[k]
+                out.push(Submatch { start: lstart + sm.start, end: lstart + sm.end })
+            }
+        }
+        return out
+    }
+    let spans: Vec<MSpan> = collect_multiline_spans(rec, opts, e)?
+    if !want {
+        return if spans.len() > 0 { [Submatch { start: 0, end: 0 }] } else { [] }
+    }
+    let out: Vec<Submatch> = Vec.with_capacity(spans.len())
+    for k in 0..spans.len() {
+        out.push(Submatch { start: spans[k].start, end: spans[k].end })
+    }
+    out
+}
+
+priv fn scan_records_impl(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool, do_invert: bool) -> Scan fails { std.os.Errno } {
+    if opts.invert {
+        let pos_opts: Options = copy_options(opts)
+        pos_opts.invert = false
+        return scan_records_pos(data, pos_opts, e, limit, spans, do_invert)?
+    }
+    scan_records_pos(data, opts, e, limit, spans, do_invert)?
+}
+
+priv fn scan_records_pos(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool, do_invert: bool) -> Scan fails { std.os.Errno } {
+    let lines: Vec<LineMatch> = Vec.new()
+    if data.len == 0 { return Scan { lines, binary: false } }
+    let at: u64 = 0
+    let number: u64 = 1
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, 0u8)
+        let has_term = end < data.len()
+        let full_end = if has_term { end + 1 } else { end }
+        let subs = record_spans(data[at..end], opts, e, spans)?
+        let hit = if do_invert { subs.len() == 0 } else { subs.len() > 0 }
+        if hit {
+            let kept = if do_invert { Vec.new() } else { subs }
+            if !do_invert && spans { trim_eof_empty_span(mut kept, end - at, has_term) }
+            lines.push(LineMatch { number, start: at, text_end: end, full_end, matches: kept })
+            if reached_limit(lines.len(), limit) { break }
+        }
+        if !has_term { break }
+        at = full_end
+        number = number + 1
+    }
+    Scan { lines, binary: false }
+}
+
+/// Scans one `--null-data` buffer record by record: each record is its own haystack, so its inner
+/// newlines never split it. Returns one [[LineMatch]] per matching record (its byte range is the
+/// whole record, terminator included), honouring `-v` and the `-m` budget.
+pub fn scan_records(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    scan_records_impl(data, opts, e, limit, spans, opts.invert)?
+}
+
+/// Positive-only [[scan_records]] (ignores `opts.invert` without cloning `Options`).
+pub fn scan_records_positive(data: [u8], opts: Options, e: Engine, limit: Option<u64>, spans: bool) -> Scan fails { std.os.Errno } {
+    scan_records_impl(data, opts, e, limit, spans, false)?
+}
+
+/// Groups raw multiline spans into coalesced whole-line [[MultiBlock]]s, computing 1-based line
+/// numbers, `-c` step counts, and `-m` block budgets in one linear pass.
+priv fn build_multi_scan(data: [u8], spans: [MSpan], limit: Option<u64>, apply_limit: bool) -> MultiScan {
+    let blocks: Vec<MultiBlock> = Vec.new()
+    let c_steps: u64 = 0
+    let limit_hits: u64 = 0
+    let total_lines: u64 = 0
+    let total_matches: u64 = 0
+    let prev_c_end: u64 = 0
+    let counted_at: u64 = 0
+    let cur_line: u64 = 1
+    let budget_hit: bool = for i in 0..spans.len {
+        let sp: MSpan = spans[i]
+        let eof_empty: bool = sp.start == sp.end && sp.start == data.len
+        let le: u64 = sp.block_end
+        let nb: u64 = blocks.len()
+        let extends: bool = nb > 0 && sp.start < blocks[nb - 1].full_end
+        if apply_limit && reached_limit(limit_hits, limit) && !(extends && sp.end <= blocks[nb - 1].full_end) {
+            break true
+        }
+        let ls: u64 = if extends { 0 } else { line_begin(data, sp.start) }
+        if extends || (nb > 0 && ls < blocks[nb - 1].full_end) {
+            let bidx: u64 = nb - 1
+            let old_end: u64 = blocks[bidx].full_end
+            let bstart: u64 = blocks[bidx].start
+            if le > old_end {
+                let added_lines: u64 = count_lines(data[old_end..le])
+                blocks[bidx].full_end = le
+                blocks[bidx].line_count += added_lines
+                total_lines += added_lines
+            }
+            if !eof_empty && sp.start < blocks[bidx].full_end {
+                blocks[bidx].subs.push(Submatch { start: sp.start - bstart, end: sp.end - bstart })
+                total_matches += 1
+                limit_hits += 1
+                if sp.start >= prev_c_end {
+                    c_steps += 1
+                    prev_c_end = le
+                }
+            }
+        } else {
+
+            if ls > counted_at {
+                cur_line += count_byte_avx2(data[counted_at..ls], NL)
+                counted_at = ls
+            }
+            let lc: u64 = count_lines(data[ls..le])
+            let subs: Vec<Submatch> = Vec.new()
+            if !eof_empty && sp.start < le {
+                subs.push(Submatch { start: sp.start - ls, end: sp.end - ls })
+                total_matches += 1
+                limit_hits += 1
+                if sp.start >= prev_c_end {
+                    c_steps += 1
+                    prev_c_end = le
+                }
+            } else if c_steps == 0 {
+                c_steps = 1
+                prev_c_end = le
+                limit_hits += 1
+            }
+            blocks.push(MultiBlock { start: ls, full_end: le, first_line: cur_line, line_count: lc, subs })
+            total_lines += lc
+        }
+        if sp.opens_next && blocks.len() > 0 {
+            if apply_limit && reached_limit(limit_hits, limit) {
+                break true
+            }
+            let bidx: u64 = blocks.len() - 1
+            let old_end: u64 = blocks[bidx].full_end
+            let ne: u64 = multiline_enclosing_end(data, sp.end, sp.end)
+            if ne > old_end {
+                let added_lines: u64 = count_lines(data[old_end..ne])
+                blocks[bidx].full_end = ne
+                blocks[bidx].line_count += added_lines
+                total_lines += added_lines
+            }
+            limit_hits += 1
+        }
+    } else { false }
+    MultiScan { blocks, c_steps, total_lines, total_matches, budget_hit }
+}

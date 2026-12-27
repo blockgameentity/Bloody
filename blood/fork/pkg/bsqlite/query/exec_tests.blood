@@ -1,0 +1,619 @@
+namespace bsqlite
+
+priv fn exec_count(
+    mut db: Database, sql: str,
+) -> (i64, Plan) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    (integer_cell(rs.rows[0].vals[0])?, rs.outcome.plan)
+}
+
+priv fn exec_table_ref(s: Schema, name: str) -> TableRef from { s } fails { Error } {
+    let .Some(ti) = s.table_index(name) else { fail Error.NotFound }
+    table_ref_of(s.tables[ti])
+}
+
+priv fn exec_trim(s: Schema, sql: str) -> Option<(u64, bool)> fails { Error } {
+    let q = parse_read(sql, [], .None)?
+    let t = exec_table_ref(s, q.sources[0].name)?
+    bind_query(mut q, t)?
+    let .Some(ix) = choose_index(s, q, t)? else { return .None }
+    trim_index_order(s, q, t, ix, std.u64.MAX)
+}
+
+test "WITHOUT ROWID COUNT(*) uses CountStar across levels, WAL edits, overflow, and indexes" {
+    provide { std.sys.MemFs } {
+        let path = "/exec_wr_count.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let ins = "INSERT INTO wm VALUES"
+            let inp = "INSERT INTO wp VALUES"
+            for i in 1i64..=400i64 {
+                let sep = if i > 1 { "," } else { "" }
+                ins.push("$sep(1, $i, 'padding-payload-for-multilevel-index')")
+                inp.push("$sep(1, $i)")
+            }
+            let big = ""
+            for _ in 0..700 { big.push("z") }
+            let ino = "INSERT INTO wo VALUES"
+            for i in 1i64..=12i64 {
+                let sep = if i > 1 { "," } else { "" }
+                ino.push("$sep($i, '$big')")
+            }
+            let _ = db.exec(
+                "PRAGMA page_size = 512; PRAGMA journal_mode = WAL;
+                 CREATE TABLE we(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;
+                 CREATE TABLE wm(a INT, b INT, pad TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+                 CREATE INDEX wm_b ON wm(b); CREATE INDEX wm_part ON wm(b) WHERE b > 200;
+                 CREATE TABLE wp(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID;
+                 CREATE INDEX wp_part ON wp(b) WHERE b > 200;
+                 CREATE TABLE wo(k INT PRIMARY KEY, big TEXT) WITHOUT ROWID;
+                 BEGIN; $ins; $inp; $ino; COMMIT;",
+            )?
+            for (sql, want) in [
+                ("SELECT COUNT(*) FROM we", 0i64),
+                ("SELECT COUNT(*) FROM wm", 400i64),
+                ("SELECT COUNT(*) FROM wm NOT INDEXED", 400i64),
+                ("SELECT COUNT(*) FROM wo", 12i64),
+            ] {
+                let (c, p) = exec_count(mut db, sql)?
+                assert p is .CountStar
+                assert c == want
+            }
+            assert fs_prepared(mut db, "SELECT COUNT(*) FROM wm", [])? == "400\n"
+            let _ = db.exec(
+                "BEGIN; INSERT INTO wm VALUES (2, 501, 'x'), (2, 502, 'y');
+                 DELETE FROM wm WHERE b <= 15;",
+            )?
+            let (uc, up) = exec_count(mut db, "SELECT COUNT(*) FROM wm")?
+            assert up is .CountStar
+            assert uc == 387
+            let _ = db.exec("ROLLBACK; PRAGMA bsqlite_fast_paths = 0;")?
+            let (sc, sp) = exec_count(mut db, "SELECT COUNT(*) FROM wm")?
+            assert !(sp is .CountStar)
+            assert sc == 400
+            let _ = db.exec("PRAGMA bsqlite_fast_paths = 1;")?
+            for (sql, want) in [
+                ("SELECT COUNT(*) FROM wm WHERE b > 200", "200\n"),
+                ("SELECT COUNT(*) + 1 FROM wm", "401\n"),
+                ("SELECT COUNT(*) FROM wm LIMIT 1 OFFSET 1", ""),
+                ("SELECT COUNT(*) FROM wm INDEXED BY wm_b", "400\n"),
+            ] {
+                assert fs_prepared(mut db, sql, [])? == want
+                assert !(db.query(sql)?.outcome.plan is .CountStar)
+            }
+        }
+        {
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            let (rc, rp) = exec_count(mut ro, "SELECT COUNT(*) FROM wm")?
+            assert rp is .CountStar
+            assert rc == 400
+        }
+        // Trusted writer may pick a full secondary index and must skip partial WHERE b > 200.
+        let tw = Database.open_writer_trusted(path, "")?
+        defer Database.close(move tw)
+        for sql in ["SELECT COUNT(*) FROM wm", "SELECT COUNT(*) FROM wp"] {
+            let (c, p) = exec_count(mut tw, sql)?
+            assert p is .CountStar
+            assert c == 400
+        }
+        let (fc, fp) = exec_count(mut tw, "SELECT COUNT(*) FROM wp WHERE b > 200")?
+        assert !(fp is .CountStar)
+        assert fc == 200
+    }
+}
+
+test "unreferenced clock-default columns keep index trim and fast scans enabled" {
+    provide { std.sys.MemFs } {
+        let path = "/exec_clock.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            db.set_clock_wall_ns(1704164645 * 1_000_000_000)
+            let ins = "INSERT INTO events(a, b) VALUES"
+            let inw = "INSERT INTO wr_events(a, b, c) VALUES"
+            for i in 1i64..=300i64 {
+                let sep = if i > 1 { "," } else { "" }
+                ins.push("$sep(1, $i)")
+                inw.push("$sep(1, $i, $i)")
+            }
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE events(id INTEGER PRIMARY KEY, a INT NOT NULL, b INT NOT NULL,
+                     d TEXT DEFAULT CURRENT_DATE, tm TEXT DEFAULT CURRENT_TIME,
+                     ts TEXT DEFAULT CURRENT_TIMESTAMP, g TEXT GENERATED ALWAYS AS (ts) VIRTUAL);
+                 CREATE INDEX events_ab ON events(a, b);
+                 CREATE TABLE wr_events(a INT, b INT, c INT, ts TEXT DEFAULT CURRENT_TIMESTAMP,
+                     PRIMARY KEY(c, a, b)) WITHOUT ROWID;
+                 CREATE INDEX wr_events_abc ON wr_events(a, b, c);
+                 BEGIN; $ins; $inw; COMMIT;",
+            )?
+        }
+        let p = Pager.open(path)?
+        defer Pager.close(move p)
+        let s = load_schema(mut p)?
+        let t = exec_table_ref(s, "events")?
+        let sql_unref = "SELECT b FROM events WHERE a = 1 ORDER BY b DESC LIMIT 1"
+        let sql_wr = "SELECT b FROM wr_events WHERE a = 1 ORDER BY b DESC LIMIT 1"
+        assert exec_trim(s, sql_unref)? == .Some((1, true))
+        assert exec_trim(s, sql_wr)? == .Some((1, true))
+        for ref_sql in [
+            "SELECT * FROM events WHERE a = 1 ORDER BY b DESC LIMIT 1",
+            "SELECT b, ts FROM events WHERE a = 1 ORDER BY b DESC LIMIT 1",
+            "SELECT b, d FROM events WHERE a = 1 ORDER BY b DESC LIMIT 1",
+            "SELECT b, tm FROM events WHERE a = 1 ORDER BY b DESC LIMIT 1",
+            "SELECT b FROM events WHERE a = 1 AND ts IS NOT NULL ORDER BY b DESC LIMIT 1",
+            "SELECT b FROM events WHERE ts > '2020-01-01'",
+            "SELECT b FROM events WHERE a = 1 ORDER BY ts DESC LIMIT 1",
+            "SELECT b, g FROM events WHERE a = 1",
+        ] {
+            let q = parse_read(ref_sql, [], .None)?
+            bind_query(mut q, t)?
+            assert has_clock_defaults(q, t)
+            assert exec_trim(s, ref_sql)? is .None
+        }
+        let q_rng = parse_read("SELECT id, b FROM events", [], .None)?
+        bind_query(mut q_rng, t)?
+        assert !has_clock_defaults(q_rng, t)
+        let .Some(ti) = s.table_index("events") else { fail Error.NotFound }
+        let spec = ScanSpec { table: .Some(ti), index: .None, root: t.root }
+        assert range_projection(q_rng, spec, s).count == 2
+        q_rng.has_per_row_sub = true
+        assert has_clock_defaults(q_rng, t)
+
+        let ro_ix = Database.open(path)?
+        defer Database.close(move ro_ix)
+        for (sql, want_fast) in [
+            ("SELECT COUNT(*) FROM events WHERE id >= 1", true),
+            ("SELECT SUM(ts) FROM events WHERE id >= 1", false),
+        ] {
+            let st = ro_ix.prepare(sql)?
+            let flags = st.plan.range_sum.flags
+            checked_finish(move st, mut ro_ix)?
+            assert (flags != 0) == want_fast
+        }
+        let r0 = ro_ix.session.pager.requests
+        let (got, plan) = isp_query_tsv(mut ro_ix, sql_unref)?
+        let ix_reqs = ro_ix.session.pager.requests - r0
+        let ro_sc = Database.open(path)?
+        defer Database.close(move ro_sc)
+        let s0 = ro_sc.session.pager.requests
+        let (want, _) = isp_query_tsv(
+            mut ro_sc, "SELECT b FROM events NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 1",
+        )?
+        assert plan is .IndexEq
+        assert got == "300\n"
+        assert want == "300\n"
+        assert ix_reqs * 2 < ro_sc.session.pager.requests - s0
+        assert isp_query_tsv(mut ro_ix, sql_wr)?.0 == "300\n"
+    }
+}
+
+test "match_keys_order_limit accepts explicit and implicit rowid tiebreakers" {
+    provide { std.sys.MemFs } {
+        let path = "/exec_rowid_tie.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let pad = ""
+            for _ in 0..80 { pad.push("p") }
+            let wide = ""
+            let slim = ""
+            for i in 0i64..25i64 {
+                let id = 500 + i * 2
+                let sep = if i > 0 { "," } else { "" }
+                wide.push("$sep($id, 'a', 100, '$pad')")
+                slim.push("$sep($id, 'a', 100)")
+            }
+            for i in 1i64..=400i64 {
+                let cents = 200 + i
+                wide.push(",($i, 'a', $cents, '$pad')")
+                slim.push(",($i, 'a', $cents)")
+            }
+            let nulls = "(601,'b',NULL,'p'),(602,'b',NULL,'p'),(603,'b',5,'p'),(604,'b',NULL,'p')"
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE p_exp(id INTEGER PRIMARY KEY, cat TEXT NOT NULL, cents INT, pad TEXT);
+                 CREATE INDEX ix_exp ON p_exp(cat, cents, id);
+                 CREATE TABLE p_imp(id INTEGER PRIMARY KEY, cat TEXT NOT NULL, cents INT, pad TEXT);
+                 CREATE TABLE p_desc(id INTEGER PRIMARY KEY, cat TEXT NOT NULL, cents INT);
+                 CREATE INDEX ix_cd ON p_desc(cat, cents DESC);
+                 CREATE TABLE p_id_desc(id INTEGER PRIMARY KEY, cat TEXT NOT NULL, cents INT);
+                 CREATE INDEX ix_cid ON p_id_desc(cat, cents, id DESC);
+                 CREATE TABLE shadow(id INTEGER PRIMARY KEY, rowid INT NOT NULL, c INT NOT NULL);
+                 CREATE INDEX ix_sh ON shadow(c);
+                 CREATE TABLE non_alias(id INT PRIMARY KEY, c INT NOT NULL);
+                 CREATE INDEX ix_na ON non_alias(c);
+                 CREATE TABLE pk_desc(id INTEGER PRIMARY KEY DESC, c INT NOT NULL);
+                 CREATE INDEX ix_pd ON pk_desc(c);
+                 CREATE TABLE wr(id INTEGER PRIMARY KEY, c INT NOT NULL) WITHOUT ROWID;
+                 CREATE INDEX ix_wr ON wr(c);
+                 BEGIN;
+                 INSERT INTO p_exp VALUES $wide, $nulls; INSERT INTO p_imp VALUES $wide, $nulls;
+                 INSERT INTO p_desc VALUES $slim; INSERT INTO p_id_desc VALUES $slim;
+                 INSERT INTO shadow VALUES (1, 90, 1), (2, 10, 1), (3, 50, 1);
+                 INSERT INTO non_alias VALUES (10, 1), (2, 1), (30, 1);
+                 INSERT INTO pk_desc VALUES (10, 1), (2, 1), (30, 1);
+                 INSERT INTO wr VALUES (10, 1), (2, 1), (30, 1);
+                 COMMIT; CREATE INDEX ix_imp ON p_imp(cat, cents);
+                 UPDATE p_exp SET id = 498 WHERE id = 548;
+                 UPDATE p_imp SET id = 498 WHERE id = 548;
+                 UPDATE p_id_desc SET id = 498 WHERE id = 548;",
+            )?
+        }
+        let p = Pager.open(path)?
+        defer Pager.close(move p)
+        let s = load_schema(mut p)?
+        for tbl in ["p_exp", "p_imp"] {
+            for (ord, want) in [
+                ("cents ASC, id ASC LIMIT 20", Option<(u64, bool)>.Some((20, false))),
+                ("cents DESC, id DESC LIMIT 20", .Some((20, true))),
+                ("cents ASC, rowid ASC LIMIT 5 OFFSET 10", .Some((15, false))),
+                ("cents DESC, _rowid_ DESC LIMIT 5", .Some((5, true))),
+                ("cents ASC, id DESC LIMIT 20", .None),
+                ("cents DESC, id ASC LIMIT 20", .None),
+                ("cents ASC NULLS LAST, id ASC LIMIT 5", .None),
+                ("cents ASC, id COLLATE NOCASE LIMIT 5", .None),
+            ] {
+                assert exec_trim(s, "SELECT id FROM $tbl WHERE cat = 'a' ORDER BY $ord")? == want
+            }
+        }
+        for (tail, want) in [
+            ("p_desc WHERE cat = 'a' ORDER BY cents DESC, id ASC LIMIT 5",
+                Option<(u64, bool)>.Some((5, false))),
+            ("p_desc WHERE cat = 'a' ORDER BY cents ASC, id DESC LIMIT 5", .Some((5, true))),
+            ("p_desc WHERE cat = 'a' ORDER BY cents DESC, id DESC LIMIT 5", .None),
+            ("p_id_desc WHERE cat = 'a' ORDER BY cents ASC, id DESC LIMIT 5", .Some((5, false))),
+            ("p_id_desc WHERE cat = 'a' ORDER BY cents DESC, id ASC LIMIT 5", .Some((5, true))),
+            ("p_id_desc WHERE cat = 'a' ORDER BY cents ASC, id ASC LIMIT 5", .None),
+            ("shadow WHERE c > 0 ORDER BY c ASC, rowid ASC LIMIT 2", .None),
+            ("shadow WHERE c > 0 ORDER BY c ASC, _rowid_ ASC LIMIT 2", .Some((2, false))),
+            ("shadow WHERE c > 0 ORDER BY c ASC, id ASC LIMIT 2", .Some((2, false))),
+            ("non_alias WHERE c > 0 ORDER BY c ASC, id ASC LIMIT 2", .None),
+            ("non_alias WHERE c > 0 ORDER BY c ASC, rowid ASC LIMIT 2", .Some((2, false))),
+            ("pk_desc WHERE c > 0 ORDER BY c ASC, id ASC LIMIT 2", .None),
+            ("wr WHERE c > 0 ORDER BY c ASC, id ASC LIMIT 2", .Some((2, false))),
+            ("wr WHERE c > 0 ORDER BY c ASC, id ASC, id ASC LIMIT 2", .None),
+        ] {
+            assert exec_trim(s, "SELECT id FROM $tail")? == want
+        }
+        for tbl in ["p_exp", "p_imp"] {
+            let ro_ix = Database.open(path)?
+            defer Database.close(move ro_ix)
+            let ro_sc = Database.open(path)?
+            defer Database.close(move ro_sc)
+            let asc = "cat = 'a' ORDER BY cents ASC, id ASC LIMIT 20"
+            let r0 = ro_ix.session.pager.requests
+            let (got_q, plan_q) = isp_query_tsv(mut ro_ix, "SELECT id FROM $tbl WHERE $asc")?
+            let ix_reqs = ro_ix.session.pager.requests - r0
+            let s0 = ro_sc.session.pager.requests
+            let (want_q, _) = isp_query_tsv(
+                mut ro_sc, "SELECT id FROM $tbl NOT INDEXED WHERE $asc",
+            )?
+            assert plan_q is .IndexEq
+            assert got_q == want_q
+            assert ix_reqs * 2 < ro_sc.session.pager.requests - s0
+            assert fs_prepared(mut ro_ix, "SELECT id FROM $tbl WHERE $asc", [])? == want_q
+            for clause in [
+                "cat = 'a' ORDER BY cents DESC, id DESC LIMIT 20",
+                "cat = 'a' ORDER BY cents ASC, id ASC LIMIT 5 OFFSET 10",
+                "cat = 'a' ORDER BY cents ASC, id DESC LIMIT 20",
+                "cat = 'b' ORDER BY cents ASC, id ASC LIMIT 2",
+                "cat = 'b' ORDER BY cents DESC, id DESC LIMIT 2",
+            ] {
+                let (gq, _) = isp_query_tsv(mut ro_ix, "SELECT id FROM $tbl WHERE $clause")?
+                let (wq, _) = isp_query_tsv(
+                    mut ro_sc, "SELECT id FROM $tbl NOT INDEXED WHERE $clause",
+                )?
+                assert gq == wq
+                assert fs_prepared(mut ro_ix, "SELECT id FROM $tbl WHERE $clause", [])? == wq
+            }
+        }
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+        for (tail, want) in [
+            ("p_id_desc WHERE cat = 'a' ORDER BY cents ASC, id DESC LIMIT 3", "546\n544\n542\n"),
+            ("p_id_desc WHERE cat = 'a' ORDER BY cents ASC, id ASC LIMIT 3", "498\n500\n502\n"),
+            ("shadow WHERE c > 0 ORDER BY c ASC, rowid ASC LIMIT 2", "2\n3\n"),
+        ] {
+            assert isp_query_tsv(mut ro, "SELECT id FROM $tail")?.0 == want
+        }
+        let cat_a: [OwnedVal; 1] = [OwnedVal.text("a")]
+        for (tbl, ord) in [
+            ("p_desc", "cents DESC, id ASC LIMIT 5"),
+            ("p_desc", "cents ASC, id DESC LIMIT 5"),
+            ("p_imp", "cents ASC, id ASC LIMIT 20"),
+        ] {
+            let (gq, _) = isp_query_tsv(
+                mut ro, "SELECT id FROM $tbl WHERE cat = 'a' ORDER BY $ord",
+            )?
+            let (wq, _) = isp_query_tsv(
+                mut ro, "SELECT id FROM $tbl NOT INDEXED WHERE cat = 'a' ORDER BY $ord",
+            )?
+            assert gq == wq
+            let gp = fs_prepared(
+                mut ro, "SELECT id FROM $tbl WHERE cat = ?1 ORDER BY $ord", cat_a,
+            )?
+            let wp = fs_prepared(
+                mut ro, "SELECT id FROM $tbl NOT INDEXED WHERE cat = ?1 ORDER BY $ord", cat_a,
+            )?
+            assert gp == wp
+            assert gp == wq
+        }
+    }
+}
+
+test "non-constant DEFAULT (expr) keeps trimmed index scans and reads NULL on short rows" {
+    for expr in [
+        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        "datetime('now')",
+        "unixepoch()",
+        "lower(hex(randomblob(16)))",
+        "CAST(strftime('%s', 'now') AS INTEGER)",
+        "1 + 2",
+        "-(1 + 2)",
+        "'a' || 'b'",
+        "'a' GLOB 'b'",
+        "1 IN (1)",
+        "1 OR 0",
+        "NOT (1 AND 0)",
+        "~1",
+        "1 BETWEEN 0 AND 2",
+        "CAST(1 + 2 AS TEXT)",
+        "'x' COLLATE NOCASE",
+        "CAST('x' COLLATE NOCASE AS TEXT)",
+        "-(CURRENT_DATE)",
+        "CASE WHEN 1 THEN 'y' ELSE 'n' END",
+        "/* lead */ strftime('%s', 'now')",
+    ] {
+        let d = dflt_expr(expr.clone())
+        assert !dflt_short_unsupported(d)
+        assert dflt_needs_eval(d)
+        assert dflt_is_dynamic(d)
+    }
+    for expr in [
+        "CAST(5 AS TEXT)",
+        "/* lead */ CAST(5 AS TEXT)",
+        "-'5'",
+        "-('5')",
+        "-TRUE",
+        "-(0x8000000000000000)",
+        // SQLite 3.55.0 parse-time folds to TK_INTEGER (0/1).
+        "1 IS NOT NULL",
+        "1 IS (NULL)",
+        "1 IS DISTINCT FROM NULL",
+        "-(1 NOTNULL)",
+        "1 NOT IN ()",
+        "(1, 2) NOT IN ()",
+        "~1 NOT IN ()",
+        "strftime('%s', 'now') COLLATE BINARY NOT IN ()",
+        "CURRENT_DATE COLLATE BINARY NOT IN ()",
+        "(SELECT 1) NOT IN ()",
+        "CAST(1 NOT IN () AS TEXT)",
+        "1 AND 0",
+        "1 AND (1 IS NULL)",
+        "NOT 1 AND 0",
+        "CASE WHEN 1 THEN 1 END AND 0",
+        "EXISTS(SELECT 1) AND 0",
+        "random() COLLATE BINARY AND 0",
+        // Unparseable, unknown-function, and name-bearing defaults fail closed.
+        "\"foo\"",
+        "1 + foo",
+        "foo +",
+        "strftime(1, )",
+        "~",
+        "CAST(5)",
+        "my_udf()",
+        "sandbox(1, 5, 1)",
+    ] {
+        assert dflt_short_unsupported(dflt_expr(expr.clone()))
+    }
+    // UTF-8 BOM is whitespace in SQLite (so `DEFAULT (+ <BOM>(5))` folds to 5).
+    let boms: [[u8]; 3] = [b"+ \xef\xbb\xbf(5)", b"\xef\xbb\xbf5", b"+ \xef\xbb\xbf 5"]
+    for bom in boms {
+        let s = std.text.from_utf8_slice(bom)?
+        assert dflt_short_unsupported(dflt_expr(move s))
+    }
+    assert dflt_short_unsupported(.Unsupported)
+
+    provide { std.sys.MemFs } {
+        let path = "/exec_expr_dflt.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let pad = ""
+            for _ in 0..120 { pad.push("x") }
+            let vals = ""
+            for i in 1i64..=600i64 {
+                let sep = if i > 1 { "," } else { "" }
+                let ts = 1000 + (i / 3)
+                vals.push("$sep($i, '2025-01-01T00:$ts', '$pad')")
+            }
+            let _ = db.exec(
+                "PRAGMA page_size = 512;
+                 CREATE TABLE t_strf(id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), body TEXT);
+                 CREATE INDEX ix_strf ON t_strf(created_at DESC, id DESC);
+                 CREATE TABLE t_add(id INTEGER PRIMARY KEY, k INT NOT NULL DEFAULT (1 + 2));
+                 CREATE INDEX ix_add ON t_add(k DESC, id DESC);
+                 CREATE TABLE t_cast(id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (CAST('2025' AS TEXT)));
+                 CREATE INDEX ix_cast ON t_cast(created_at DESC, id DESC);
+                 CREATE TABLE t_neg(id INTEGER PRIMARY KEY, k TEXT DEFAULT (-'5'));
+                 CREATE INDEX ix_neg ON t_neg(k DESC, id DESC);
+                 CREATE TABLE t_cast_fn(id INTEGER PRIMARY KEY, k INT DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)));
+                 CREATE INDEX ix_cast_fn ON t_cast_fn(k DESC, id DESC);
+                 CREATE TABLE t_fold(id INTEGER PRIMARY KEY, k INT DEFAULT (1 IS NOT NULL));
+                 CREATE INDEX ix_fold ON t_fold(k DESC, id DESC);
+                 INSERT INTO t_strf VALUES $vals;
+                 CREATE TABLE src(id INTEGER PRIMARY KEY);
+                 CREATE TABLE dst(id INTEGER PRIMARY KEY, v INT DEFAULT (1 + 2));
+                 CREATE TRIGGER tr_dst AFTER INSERT ON src BEGIN INSERT INTO dst(id) VALUES (NEW.id); END;
+                 INSERT INTO src VALUES (7);
+                 CREATE TABLE sr(id INTEGER PRIMARY KEY);
+                 INSERT INTO sr VALUES (1);
+                 ALTER TABLE sr ADD COLUMN c TEXT DEFAULT 'init';
+                 INSERT INTO sr VALUES (2, 'hi');",
+            )?
+            // Trigger INSERT omitting a non-constant DEFAULT (expr) column still evaluates it.
+            assert isp_query_tsv(mut db, "SELECT id, v FROM dst")?.0 == "7\t3\n"
+            // Short-row reads match SQLite 3.55.0: NULL for non-constant expr, Unsupported for unfolded constant expr.
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let .Some(ti) = cat.schema.table_index("sr") else { fail Error.Corrupt }
+            for expr in ["strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", "1 + 2", "CAST(1 + 2 AS TEXT)", "CAST(strftime('%s', 'now') AS INTEGER)"] {
+                cat.schema.tables[ti].cols[1].dflt = dflt_expr(expr.clone())
+                let q = parse_bound("SELECT id, c FROM sr ORDER BY id", [])?
+                let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+                let rel = relation()
+                let sink = Output.memory()
+                let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+                assert rel.rows.len() == 2
+                assert rel.rows[0].vals[1] is .Null
+                let .Text(s) = rel.rows[1].vals[1] else { fail Error.Corrupt }
+                assert s.view_of().eq(b"hi")
+            }
+            for expr in ["CAST(5 AS TEXT)", "-'5'", "-TRUE", "-(0x8000000000000000)", "1 IS NOT NULL", "1 NOT IN ()", "1 AND 0", "strftime('%s', 'now') COLLATE BINARY NOT IN ()"] {
+                cat.schema.tables[ti].cols[1].dflt = dflt_expr(expr.clone())
+                let q = parse_bound("SELECT id, c FROM sr ORDER BY id", [])?
+                let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: cat.schema.hash_key }
+                let rel = relation()
+                let sink = Output.memory()
+                assert (try run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)) is .Err(.Unsupported)
+            }
+        }
+        let p = Pager.open(path)?
+        defer Pager.close(move p)
+        let s = load_schema(mut p)?
+        assert exec_trim(s, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, k FROM t_add ORDER BY k DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, created_at FROM t_cast ORDER BY created_at DESC, id DESC LIMIT 5")? is .None
+        assert exec_trim(s, "SELECT id, k FROM t_neg ORDER BY k DESC, id DESC LIMIT 5")? is .None
+        assert exec_trim(s, "SELECT id, k FROM t_cast_fn ORDER BY k DESC, id DESC LIMIT 5")? == .Some((5, false))
+        assert exec_trim(s, "SELECT id, k FROM t_fold ORDER BY k DESC, id DESC LIMIT 5")? is .None
+
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+        let before = ro.session.pager.bytes_read
+        let (got, _) = isp_query_tsv(mut ro, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5")?
+        let read_trimmed = ro.session.pager.bytes_read - before
+        let (want, _) = isp_query_tsv(mut ro, "SELECT id, created_at FROM t_strf NOT INDEXED ORDER BY created_at DESC, id DESC LIMIT 5")?
+        assert got == want
+        assert read_trimmed < 8192
+        let prep = fs_prepared(mut ro, "SELECT id, created_at FROM t_strf ORDER BY created_at DESC, id DESC LIMIT 5", [])?
+        assert prep == want
+    }
+}
+
+priv fn exec_topk_phase(setup: str, queries: [str], want: str) needs { std.sys.Fs } fails { Error } {
+    {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        if setup.len() > 0 { let _ = db.exec(setup)? }
+        for sql in queries { tk_assert_parity(mut db, sql)? }
+    }
+    // Close the exclusive writer before b7_route opens a separate read-only pager.
+    for sql in queries { assert b7_route(sql)? == want }
+}
+
+test "fast_topk packed int leaf scan matches generic scan across edge cases" {
+    provide { std.sys.MemFs } {
+        // Collated alias keeps rowid-only ORDER BY in q.order (need == 0, key_is_rowid).
+        let rowid_sql = "SELECT id AS k FROM t ORDER BY k COLLATE BINARY DESC LIMIT 5"
+        {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, kind INT, score INT, val INT); BEGIN;")?
+            {
+                let ins = db.prepare("INSERT INTO t VALUES(?1, ?2, ?3, ?4)")?
+                defer test_close_statement(move ins, mut db)
+                for i in 1i64..=360i64 {
+                    ins.bind(1u32, .Int(i))?
+                    ins.bind(2u32, .Int(i % 5i64))?
+                    // Cover 0/1/1B/2B/3B/4B/6B/8B serial types, ties, and NULLs.
+                    let sc: OwnedVal = if i % 29i64 == 0 {
+                        .Null
+                    } else if i == 3 {
+                        .Int(std.i64.MIN)
+                    } else if i == 8 {
+                        .Int(std.i64.MAX)
+                    } else if i == 13 {
+                        .Int(0)
+                    } else if i == 18 {
+                        .Int(1)
+                    } else if i == 23 {
+                        .Int(1_000i64)
+                    } else if i == 28 {
+                        .Int(100_000i64)
+                    } else if i == 33 {
+                        .Int(100_000_000i64)
+                    } else if i == 38 {
+                        .Int(1_000_000_000_000i64)
+                    } else {
+                        .Int(((i * 37i64) % 41i64) - 20i64)
+                    }
+                    ins.bind(3u32, sc)?
+                    ins.bind(4u32, .Int(i * 10i64))?
+                    assert ins.step(mut db)? is .Done
+                    ins.reset(mut db)?
+                }
+            }
+            let _ = db.exec("COMMIT;")?
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let rq = parse_select(rowid_sql)?
+            bind_query(mut rq, exec_table_ref(cat.schema, "t")?)?
+            assert fast_scan_need(rq) == .Some(0u64)
+        }
+
+        exec_topk_phase("", [
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score DESC LIMIT 5",
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score ASC LIMIT 5 OFFSET 2",
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score DESC NULLS FIRST LIMIT 6",
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score ASC NULLS LAST LIMIT 6",
+            "SELECT id, val FROM t WHERE kind = 3 AND score IS NOT NULL ORDER BY score ASC LIMIT 5",
+            "SELECT id, val FROM t WHERE score IS NULL ORDER BY val DESC LIMIT 4",
+            "SELECT id, val FROM t WHERE id BETWEEN 50 AND 300 AND kind >= 2 AND kind <= 4 AND val != 1000 ORDER BY score DESC LIMIT 7",
+            "SELECT id, val FROM t WHERE id != 359 ORDER BY val DESC LIMIT 5",
+            rowid_sql,
+            "SELECT id, val FROM t ORDER BY val DESC LIMIT 5",
+        ], "topk")?
+
+        // REAL key (st == 7, KEY_REAL heap-root re-entry and eviction) and >= 128 B local payload
+        // bail to the 1-row local_cell loop while staying inside fast_topk.
+        exec_topk_phase(
+            "INSERT INTO t VALUES(400, 3, 20.5, 4000), (401, 3, 20, 4010), (402, 3, 21, 4020), (403, 3, 22, 4030), (404, 3, 500, zeroblob(200));",
+            [
+                "SELECT id, val FROM t WHERE kind = 3 AND id <= 402 ORDER BY score DESC LIMIT 6",
+                "SELECT id, val FROM t WHERE kind = 3 ORDER BY score DESC LIMIT 7",
+                "SELECT id, val FROM t WHERE kind = 3 ORDER BY score DESC LIMIT 9",
+                "SELECT id, val FROM t WHERE kind = 3 AND score IS NOT NULL ORDER BY score DESC LIMIT 9",
+                "SELECT id, val FROM t WHERE kind = 3 ORDER BY score ASC LIMIT 10",
+            ],
+            "topk",
+        )?
+
+        // Short rows (hdr.fcount < need): NULL-default opt in ORDER BY/WHERE, DEFAULT 7 extra in SELECT only.
+        exec_topk_phase(
+            "ALTER TABLE t ADD COLUMN opt INT; ALTER TABLE t ADD COLUMN extra INT DEFAULT 7; INSERT INTO t VALUES(405, 3, 777, 4050, 99, 88);",
+            [
+                "SELECT id, opt FROM t WHERE kind = 3 ORDER BY opt DESC LIMIT 5",
+                "SELECT id, opt FROM t WHERE kind = 3 AND opt IS NULL ORDER BY score DESC LIMIT 6",
+                "SELECT id, extra FROM t WHERE kind = 3 ORDER BY score DESC LIMIT 6",
+            ],
+            "topk",
+        )?
+
+        // TEXT in INT-affinity key (st > 9) bails fast_topk to generic; IS NOT NULL and kind > 3 stay on topk.
+        exec_topk_phase("INSERT INTO t VALUES(406, 3, 'z', 4060, 1, 2);", [
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score DESC LIMIT 8",
+            "SELECT id, val FROM t WHERE kind = 3 ORDER BY score ASC LIMIT 8",
+        ], "generic")?
+        exec_topk_phase("", [
+            "SELECT id, opt FROM t WHERE kind = 3 AND score IS NOT NULL ORDER BY opt DESC LIMIT 5",
+            "SELECT id, val FROM t WHERE kind > 3 ORDER BY score DESC LIMIT 5",
+        ], "topk")?
+
+        // REAL in INT-affinity predicate (kind = 3.5) flips kind > 3 from topk to generic (row 407 is #1).
+        exec_topk_phase("INSERT INTO t VALUES(407, 3.5, 999, 4070, 50, 3);", [
+            "SELECT id, val FROM t WHERE kind > 3 ORDER BY score DESC LIMIT 5",
+        ], "generic")?
+    }
+}

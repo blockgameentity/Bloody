@@ -1,0 +1,748 @@
+/// One selection on one K2 fence. Everything through `plan` is pure: in particular there
+/// is no filesystem probe for a target, environment read, test execution or verdict lookup.
+namespace blood.drive;
+
+@derive(Eq, Copy)
+pub enum K2Declaration { Definition, Plain, Seed, Inputs }
+
+/// A declaration is identified by the store, NOT by its display name, row or content hash.
+pub struct K2TestRoot {
+    id: blood_core.DefId
+    name: str
+    path: str
+    kind: K2Declaration
+    dependency: bool = false
+    pkg: str = ""
+    /// True when the manifest or stored form places this declaration in a `.Test` batch.
+    /// Populated for live manifest rows, catalog-less retired rows, and targeted
+    /// non-`test_file_path` catalog-backed retired rows (false for mounted or skipped rows);
+    /// read via [[k2_root_is_test_file]].
+    pub test_file: bool = false
+    meta: Option<blood.TestMeta> = Option<blood.TestMeta>.None
+}
+
+/// Whether `r` belongs to a test file, by manifest `.Test` batch membership or filename convention.
+priv fn k2_root_is_test_file(r: K2TestRoot) -> bool {
+    r.test_file || test_file_path(r.path)
+}
+
+/// At equal shortest distance prefer the most specific evidence. `Ord` makes both
+/// the reduction within a breadth and the union of the two walks order independent.
+@derive(Eq, Ord, Copy, std.Json, bind.Pack)
+pub enum K2Reason { Direct, TransitiveDef, ForcedAll, ContractEdge, ImplEdge, DeriveEdge, AbsenceEdge }
+
+@derive(Eq, Copy, bind.Pack)
+pub struct K2Dependency { caller: blood_core.DefId, dependency: blood_core.DefId, why: K2Reason }
+
+pub struct K2TestCapture {
+    fence: blood_core.PublishFence
+    edges: Vec<K2Dependency> = []
+    untracked: bool = false
+    /// A diagnostic is not an empty caller list. Include it even beside known good picks.
+    gaps: Vec<K2Notice> = []
+    /// Active target triple for evaluating `@target` on tests (empty falls back to compiled host OS).
+    target: str = ""
+}
+
+/// Deleted and moved definitions can still be file seeds. They are never executable roots.
+/// `edited` requests change selection (even `Some([])`); it must not widen to the workspace.
+pub struct K2Change {
+    before: Vec<K2Dependency> = []
+    retired: Vec<K2TestRoot> = []
+    edited: Option<Vec<blood_core.DefId>> = .None
+}
+
+@derive(Eq, Copy, std.Json, bind.Pack)
+pub enum K2Scope { Workspace, Local, Reaching, Declarations, Edited }
+
+@derive(Eq)
+pub struct K2Pick { id: blood_core.DefId, name: str, pub path: str = "", depth: u32, why: K2Reason }
+
+@derive(Eq, Ord, std.Json, bind.Pack)
+pub struct K2Notice { name: str, why: str }
+
+@derive(Eq)
+pub struct K2TestPlan {
+    fence: blood_core.PublishFence
+    scope: K2Scope
+    picks: Vec<K2Pick> = []
+    refused: Vec<K2Notice> = []
+    skipped: Vec<K2Notice> = []
+    omitted: u64 = 0
+    wide: bool = false
+}
+
+struct K2Targets {
+    named: Set<blood_core.DefId> = Set.new()
+    files: Set<blood_core.DefId> = Set.new()
+    direct: Set<blood_core.DefId> = Set.new()
+    explicit: Set<blood_core.DefId> = Set.new()
+    siblings: Set<str> = Set.new()
+    refused: Vec<K2Notice> = []
+    suite: bool = true
+    include_deps: bool = false
+    first_bare_idx: Option<u64> = .None
+    priv needs_prior: bool = false
+}
+
+priv fn k2_needs_callers(selected: K2Targets) -> bool {
+    selected.named.len() != 0 || selected.files.len() != 0
+}
+
+fn k2_no_target(mut selected: K2Targets, arg: str) {
+    selected.refused.push(K2Notice { name: arg.clone(), why: "unknown test target" })
+}
+
+fn k2_name_prefix(name: str, arg: str) -> bool {
+    if arg.ends_with(".*") { return name.starts_with(arg[0..arg.len() - 1]) }
+    name.starts_with(arg) && (arg.ends_with(".") || (name.len() > arg.len() && name.byte(arg.len()) == '.'))
+}
+
+fn k2_name_matches(name: str, arg: str) -> bool {
+    show_tail_is(name, arg) || k2_name_prefix(name, arg)
+}
+
+priv fn k2_name_suffix_prefix(roots: Vec<K2TestRoot>, query: str, cases: TestCases) -> (Vec<u64>, Vec<u64>) {
+    let hits: Vec<u64> = []
+    let prefixes: Vec<u64> = []
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if cases is .Default {
+            if !k2_name_matches(r.name, query) { continue }
+            if show_tail_is(r.name, query) { hits.push(i) } else { prefixes.push(i) }
+        } else {
+            if r.kind is .Definition || !k2_name_prefix(r.name, query) { continue }
+            prefixes.push(i)
+        }
+    }
+    (hits, prefixes)
+}
+
+/// Resolve names before walking. Exact beats dotted suffix, unique suffix beats namespace.
+/// Campaigns accept namespaces but not suffixes, ignore definitions inside a namespace, and
+/// treat its tests as a group so incompatible declarations are skipped instead of refused.
+/// Witness names never participate in suffix, path or prefix resolution.
+fn k2_name(mut selected: K2Targets, roots: Vec<K2TestRoot>, arg: str, cases: TestCases) {
+    let hits = [i for i in 0..roots.len() if roots[i].name == arg]
+    let prefixes: Vec<u64> = []
+    if hits.len() == 0 && !(cases is .Replay) {
+        let (vh, vp) = k2_name_suffix_prefix(roots, arg, cases)
+        hits = vh
+        prefixes = vp
+        if hits.len() == 0 && prefixes.len() == 0 {
+            let lookup = normalize_raw_ident_path(arg)
+            if lookup != arg {
+                hits = [i for i in 0..roots.len() if roots[i].name == lookup]
+                if hits.len() == 0 {
+                    let (nh, np) = k2_name_suffix_prefix(roots, lookup, cases)
+                    hits = nh
+                    prefixes = np
+                }
+            }
+        }
+    }
+    if hits.len() > 1 {
+        let raw = [roots[i].name.clone() for i in hits]
+        let names = blood.sorted<str>(raw)
+        selected.refused.push(K2Notice { name: arg.clone(), why: "ambiguous: ${std.text.join(names, ", ")}" })
+        return
+    }
+    let prefixed = hits.len() == 0 && prefixes.len() > 0
+    if hits.len() == 0 { hits = prefixes }
+    if hits.len() == 0 { k2_no_target(mut selected, arg); return }
+    for i in hits {
+        let r = roots[i]
+        if !(r.kind is .Definition) {
+            let _ = selected.direct.insert(r.id)
+            if cases is .Default || !prefixed { let _ = selected.explicit.insert(r.id) }
+        } else if cases is .Default {
+            let _ = selected.named.insert(r.id)
+        } else { selected.refused.push(K2Notice { name: r.name.clone(), why: "not a test declaration" }) }
+    }
+}
+
+/// Only the path probe uses the checkout key. A miss still needs the exact CLI spelling,
+/// including punctuation in test titles and directory markers stripped by cli_path_key.
+struct K2TargetArg { raw: str, path_key: str, priv captured_file: bool = false }
+
+fn k2_explicit_path(raw: str) -> bool {
+    raw == "." || raw == ".." || blood.drive_core.path_is_abs(raw)
+        || raw.ends_with("/") || raw.ends_with("\\") || raw.starts_with("./") || raw.starts_with(".\\")
+        || raw.starts_with("../") || raw.starts_with("..\\")
+}
+
+fn k2_target_arg(raw: str, move key: str) -> K2TargetArg {
+    let path_key = if key == "" && raw != "" { "." } else { key }
+    K2TargetArg { raw: raw.clone(), path_key }
+}
+
+fn k2_file_hit(key: str, path: str) -> bool {
+    if key == "" { return false }
+    if blood.host.ends_with_blood_source_ext(key) { return key == path }
+    key == "." || blood.pkg_root_holds(key, path)
+}
+
+/// Like `k2_file_hit`, except `"."` matches only workspace roots (`!r.dependency`), matching
+/// bare `blood test` when `request.targets` is empty. Explicit `"std/"` or `"std/..."` targets
+/// (including `blood test .` run from inside `std/`, which resolves `path_key` to `"std"`) still
+/// match `std` roots and set `selected.include_deps`.
+fn k2_root_hit(key: str, r: K2TestRoot) -> bool {
+    if key == "." && r.dependency { return false }
+    k2_file_hit(key, r.path)
+}
+
+@derive(Copy)
+enum K2Rows { Live, Retired }
+
+fn k2_by_name(mut selected: K2Targets, roots: Vec<K2TestRoot>, retired: Vec<K2TestRoot>, arg: str, cases: TestCases) {
+    if retired.len() == 0 || !(cases is .Default) { k2_name(mut selected, roots, arg, cases); return }
+    let all = roots.clone()
+    let names = Set.new<str>()
+    let ids = Set.new<blood_core.DefId>()
+    for r in roots { let _ = names.insert(r.name.clone()); let _ = ids.insert(r.id) }
+    for r in retired {
+        if r.kind is .Definition && !ids.contains(r.id) && !names.contains(r.name) { all.push(r.clone()) }
+    }
+    k2_name(mut selected, all, arg, cases)
+    // A delete/create can keep its name but never reuses the dead identity.
+    let matched = Set.new<str>()
+    // A live test may occupy a retired definition's name. It answers the name, so the
+    // retired identity must still reach the old callers, not just the new declaration.
+    for r in roots {
+        if selected.named.contains(r.id) || selected.direct.contains(r.id) { let _ = matched.insert(r.name.clone()) }
+    }
+    for r in retired {
+        if r.kind is .Definition && matched.contains(r.name) { let _ = selected.named.insert(r.id) }
+    }
+}
+
+/// Whether `roots` holds at least one test-file declaration matching `key`.
+priv fn k2_has_test_file_root(roots: Vec<K2TestRoot>, key: str) -> bool {
+    for r in roots {
+        if k2_root_is_test_file(r) && k2_root_hit(key, r) { return true }
+    }
+    false
+}
+
+/// Whether path resolution skips `.Definition` rows for a target or row: always for a directory
+/// containing live test suites (`suites`), and for a test file unless `--all-reaching` is set.
+priv fn k2_skips_path_defs(is_test_file: bool, suites: bool, request: TestRequest) -> bool {
+    suites || (is_test_file && !request.all_reaching)
+}
+
+@derive(Copy)
+priv enum K2RowMatch { Path, Pkg }
+
+priv fn k2_row_matches(kind: K2RowMatch, key: str, r: K2TestRoot) -> bool {
+    match kind {
+        .Path => k2_root_hit(key, r)
+        .Pkg => key != "" && r.pkg == key
+    }
+}
+
+/// A directory with test suites skips non-test definitions and test-file helpers (including
+/// with `--all-reaching`), while still keeping inline test declarations from those files. Ordinary test-file targets also skip helper definitions unless `--all-reaching`
+/// is set, while still marking live helper-only test files as hit so multi-file lists do not
+/// refuse them as unknown. Campaigns take *declarations* from every matching file, never
+/// callers of a helper or a neighbouring suite.
+priv fn k2_paths(mut selected: K2Targets, rows: Vec<K2TestRoot>, kind: K2RowMatch, key: str, suites: bool, source: K2Rows, request: TestRequest) -> bool {
+    let hit = false
+    for r in rows {
+        if !k2_row_matches(kind, key, r) { continue }
+        let is_test_file = k2_root_is_test_file(r)
+        if r.kind is .Definition && k2_skips_path_defs(is_test_file, suites, request) {
+            if is_test_file && source is .Live && request.cases is .Default { hit = true }
+            continue
+        }
+        if source is .Retired && !(r.kind is .Definition) { continue }
+        if !(r.kind is .Definition) { let _ = selected.direct.insert(r.id) }
+        else if request.cases is .Default { let _ = selected.files.insert(r.id) }
+        else { continue }
+        hit = true
+        selected.include_deps = selected.include_deps || r.dependency
+        if !suites && !is_test_file {
+            selected.suite = false
+            if request.cases is .Default && r.path != "" {
+                for sib in sibling_test_paths(r.path) { let _ = selected.siblings.insert(sib.clone()) }
+            }
+        }
+    }
+    hit
+}
+
+/// Match a `Package.name` operand (including dotted names) with the same suite and campaign
+/// rules as a member directory, keeping inline tests and skipping non-test definitions when
+/// test files exist unless `--all-reaching` is set (preserving reachability walks when a
+/// package shares its namespace name).
+priv fn k2_pkg_target(mut selected: K2Targets, roots: Vec<K2TestRoot>, retired: Vec<K2TestRoot>, pkg: str, request: TestRequest) -> bool {
+    if blood.drive_core.pkg_name_fault(pkg) is .Some { return false }
+    let suites = k2_pkg_has_suites(roots, pkg, request)
+    let current = k2_paths(mut selected, roots, .Pkg, pkg, suites, .Live, request)
+    let old = if suites {
+        false
+    } else {
+        if request.cases is .Default { selected.needs_prior = true }
+        k2_paths(mut selected, retired, .Pkg, pkg, suites, .Retired, request)
+    }
+    current || old
+}
+
+/// Whether `pkg` has a live test-file root so `k2_pkg_target` skips non-test and retired defs.
+priv fn k2_pkg_has_suites(roots: Vec<K2TestRoot>, pkg: str, request: TestRequest) -> bool {
+    request.cases is .Default && !request.all_reaching && (for r in roots {
+        if r.pkg == pkg && k2_root_is_test_file(r) { break true }
+    } else { false })
+}
+
+/// The `Package.name` that `arg` may fall back to after path lookup misses, shared by
+/// `k2_targets` and `k2_retired`. Rejects `.Replay`, `.`, explicit paths, raw or captured
+/// `.blood` files, invalid package names, and `r#` operands shadowed by a verbatim symbol name.
+priv fn k2_pkg_candidate(roots: Vec<K2TestRoot>, retired: Vec<K2TestRoot>, arg: K2TargetArg, cases: TestCases) -> Option<str> {
+    if cases is .Replay || arg.path_key == "." || k2_explicit_path(arg.raw)
+        || blood.host.has_blood_source_ext(arg.raw) || (blood.host.has_blood_source_ext(arg.path_key) && arg.captured_file) {
+        return .None
+    }
+    if blood.drive_core.pkg_name_fault(arg.raw) is .None { return .Some(arg.raw.clone()) }
+    let norm = normalize_raw_ident_path(arg.raw)
+    if norm == arg.raw || blood.drive_core.pkg_name_fault(norm) is .Some { return .None }
+    if k2_has_verbatim_name(roots, retired, arg.raw, cases) { return .None }
+    .Some(move norm)
+}
+
+/// Whether `arg` matches any live or (under `.Default`) retired definition root verbatim,
+/// before `r#` normalization in `k2_name`.
+priv fn k2_has_verbatim_name(roots: Vec<K2TestRoot>, retired: Vec<K2TestRoot>, arg: str, cases: TestCases) -> bool {
+    for r in roots {
+        if r.name == arg { return true }
+        if cases is .Default {
+            if k2_name_matches(r.name, arg) { return true }
+        } else if !(cases is .Replay) && !(r.kind is .Definition) && k2_name_prefix(r.name, arg) {
+            return true
+        }
+    }
+    if cases is .Default {
+        for r in retired {
+            if r.kind is .Definition && k2_name_matches(r.name, arg) { return true }
+        }
+    }
+    false
+}
+
+priv const K2_EXACT_INDEX_THRESHOLD: u64 = 16u64
+
+/// Resolve recorded failed-test entries strictly against non-`Definition` roots by `DefId`
+/// first, falling back to exact display name (never path, prefix, suffix, or non-test roots).
+fn k2_exact_targets(mut selected: K2Targets, roots: Vec<K2TestRoot>, targets: Vec<K2ExactTarget>) {
+    let use_index = targets.len() > K2_EXACT_INDEX_THRESHOLD && roots.len() > 0u64
+    let by_id: Map<blood_core.DefId, u64> = Map.new()
+    let by_name: Map<str, u64> = Map.new()
+    let name_counts: Vec<u64> = []
+    if use_index {
+        by_id.reserve(roots.len())
+        by_name.reserve(roots.len())
+        name_counts.reserve(roots.len())
+        for i in 0u64..roots.len() {
+            let r = roots[i]
+            let _ = by_id.ensure(r.id, i)
+            if !(r.kind is .Definition) {
+                let slot = by_name.ensure_str<u64>(r.name, i)
+                if slot == name_counts.len() {
+                    name_counts.push(1u64)
+                } else {
+                    name_counts[slot] += 1u64
+                }
+            }
+        }
+    }
+    let seen = Set.with_capacity<str>(targets.len())
+    for et in targets {
+        let key = if et.id != "" { "id:${et.id}" } else { "name:${et.name}" }
+        if !seen.insert(key) { continue }
+        let label = if et.name != "" { et.name.clone() } else { et.id.clone() }
+        if et.id == "" && et.name == "" {
+            k2_no_target(mut selected, label)
+            continue
+        }
+        if test_run_log_parse_def_id(et.id) is .Some(want_id) {
+            let matched_idx: Option<u64> = if use_index {
+                by_id.get_cloned(want_id)
+            } else {
+                for i in 0u64..roots.len() {
+                    if roots[i].id == want_id { break Option<u64>.Some(i) }
+                } else { Option<u64>.None }
+            }
+            if matched_idx is .Some(idx) {
+                let r = roots[idx]
+                // Guard against renumbered DefIds: require the saved name to match, else fall back.
+                if et.name == "" || r.name == et.name {
+                    if r.kind is .Definition {
+                        selected.refused.push(K2Notice { name: label, why: "not a test declaration" })
+                    } else {
+                        let _ = selected.direct.insert(r.id)
+                        let _ = selected.explicit.insert(r.id)
+                    }
+                    continue
+                }
+            }
+        }
+        if et.name == "" {
+            k2_no_target(mut selected, label)
+            continue
+        }
+        if use_index {
+            let .Some(slot) = by_name.index_of_str_opt(et.name) else {
+                k2_no_target(mut selected, label)
+                continue
+            }
+            let hit_count = name_counts[slot]
+            if hit_count > 1u64 {
+                let raw: Vec<str> = [et.name.clone() for _ in 0u64..hit_count]
+                selected.refused.push(K2Notice { name: label, why: "ambiguous: ${std.text.join(raw, ", ")}" })
+            } else {
+                let first_idx: u64 = by_name.values_view()[slot]
+                let r = roots[first_idx]
+                let _ = selected.direct.insert(r.id)
+                let _ = selected.explicit.insert(r.id)
+            }
+        } else {
+            let hits = [i for i in 0u64..roots.len() if !(roots[i].kind is .Definition) && roots[i].name == et.name]
+            if hits.len() == 0u64 {
+                k2_no_target(mut selected, label)
+            } else if hits.len() > 1u64 {
+                let raw = [roots[i].name.clone() for i in hits]
+                let names = blood.sorted<str>(raw)
+                selected.refused.push(K2Notice { name: label, why: "ambiguous: ${std.text.join(names, ", ")}" })
+            } else {
+                let r = roots[hits[0u64]]
+                let _ = selected.direct.insert(r.id)
+                let _ = selected.explicit.insert(r.id)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum K2Resolution { PathsOnly, PathsOrNames }
+
+priv fn k2_targets(
+    roots: Vec<K2TestRoot>, request: TestRequest, args: Vec<K2TargetArg>, change: K2Change,
+    resolution: K2Resolution = .PathsOrNames,
+) -> K2Targets {
+    let selected = K2Targets { include_deps: request.all_reaching }
+    if request.cases is .Replay { witness } {
+        k2_name(mut selected, roots, witness.suite, request.cases)
+    } else if change.edited is .Some(ids) {
+        for id in ids { let _ = selected.named.insert(id) }
+    } else if request.exact_targets.len() != 0 {
+        k2_exact_targets(mut selected, roots, request.exact_targets)
+    } else if request.targets.len() == 0 {
+        for r in roots {
+            if !r.dependency && !(r.kind is .Definition) { let _ = selected.direct.insert(r.id) }
+        }
+    } else {
+        let seen = Set.new<str>()
+        for idx in 0u64..args.len() {
+            let arg = args[idx]
+            if !seen.insert(arg.raw.clone()) { continue }
+            let key = arg.path_key
+            let is_file = blood.host.has_blood_source_ext(key)
+            let suites = request.cases is .Default && !is_file
+                && k2_has_test_file_root(roots, key)
+            let is_test_file = is_file
+                && (test_file_path(key) || k2_has_test_file_root(roots, key))
+            let current = k2_paths(mut selected, roots, .Path, key, suites, .Live, request)
+            let old = if k2_skips_path_defs(is_test_file, suites, request) {
+                false
+            } else {
+                if request.cases is .Default { selected.needs_prior = true }
+                k2_paths(mut selected, change.retired, .Path, key, suites, .Retired, request)
+            }
+            if current || old { continue }
+            // `path_key == "."` is produced only when the operand resolves to the checkout root;
+            // treat an unmatched root like bare `blood test` (never setting `first_bare_idx` or calling `k2_by_name`).
+            if key == "." { continue }
+            // A captured zero-declaration `.blood` file has no roots, and a definition-only
+            // `.blood` file is skipped by `k2_paths` during campaigns; keep file precedence so
+            // neither falls through to an unrelated symbol of that name.
+            let live_file = blood.host.has_blood_source_ext(key) && (arg.captured_file || (for r in roots {
+                if k2_root_hit(key, r) { break true }
+            } else { false }))
+            if resolution is .PathsOnly || k2_explicit_path(arg.raw) || live_file {
+                k2_no_target(mut selected, arg.raw)
+            }
+            else if k2_pkg_candidate(roots, change.retired, arg, request.cases) is .Some(pkg)
+                && k2_pkg_target(mut selected, roots, change.retired, pkg, request) { continue }
+            else {
+                if request.cases is .Default { selected.needs_prior = true }
+                let refused_before = selected.refused.len()
+                k2_by_name(mut selected, roots, change.retired, arg.raw, request.cases)
+                if selected.first_bare_idx is .None
+                    && (!blood.host.has_blood_source_ext(arg.raw) || selected.refused.len() == refused_before)
+                {
+                    selected.first_bare_idx = .Some(idx)
+                }
+            }
+        }
+    }
+    selected
+}
+
+/// Match one `-k` pattern against a test's declared display name (`ns.title`).
+/// Default is ASCII case-insensitive substring; `--exact` requires a case-sensitive exact match
+/// against the full name or a dot-delimited leaf/suffix (`show_tail_is`).
+priv fn k2_filter_matches_one(name: str, pat: str, exact: bool) -> bool {
+    if exact {
+        if pat.len() == 0u64 { return name == "" }
+        return show_tail_is(name, pat)
+    }
+    if pat.len() == 0u64 { return true }
+    try { let _ = std.text.find_fold_from(name, pat, 0u64)?; true } catch { NotFound {} => false }
+}
+
+/// Whether `name` passes repeatable `-k` filters (OR semantics; empty list admits every test).
+priv fn k2_filter_matches(name: str, filter: Vec<str>, exact: bool) -> bool {
+    if filter.len() == 0u64 { return true }
+    for pat in filter {
+        if k2_filter_matches_one(name, pat, exact) { return true }
+    }
+    false
+}
+
+/// Display label joining active `-k` patterns for refusal notices and the test run log.
+priv fn k2_filter_label(filter: Vec<str>) -> str {
+    std.text.join(filter, ", ")
+}
+
+priv fn k2_has_tag(meta: Option<blood.TestMeta>, want: str) -> bool {
+    let Option.Some(m) = meta else { return false }
+    for t in m.tags {
+        if t == want { return true }
+    }
+    false
+}
+
+/// Whether `meta` satisfies `--tag` (AND across groups, OR within each group) and `--skip-tag`.
+priv fn k2_tags_match(meta: Option<blood.TestMeta>, tags: Vec<Vec<str>>, skip_tags: Vec<str>) -> bool {
+    if tags.len() == 0u64 && skip_tags.len() == 0u64 { return true }
+    for group in tags {
+        let hit = for t in group { if k2_has_tag(meta, t) { break true } } else { false }
+        if !hit { return false }
+    }
+    for bad in skip_tags {
+        if k2_has_tag(meta, bad) { return false }
+    }
+    true
+}
+
+priv fn k2_root_admitted(r: K2TestRoot, request: TestRequest) -> bool {
+    k2_filter_matches(r.name, request.filter, request.exact) && k2_tags_match(r.meta, request.tags, request.skip_tags)
+}
+
+fn k2_request_filter_label(request: TestRequest) -> str {
+    if request.tags.len() == 0u64 && request.skip_tags.len() == 0u64 {
+        return k2_filter_label(request.filter)
+    }
+    let parts: Vec<str> = []
+    if request.filter.len() > 0u64 { parts.push(k2_filter_label(request.filter)) }
+    for g in request.tags { parts.push("--tag ${std.text.join(g, ",")}") }
+    for s in request.skip_tags { parts.push("--skip-tag $s") }
+    std.text.join(parts, " ")
+}
+
+fn k2_test_target_os_bit(triple: str) -> u8 {
+    if triple.len() == 0u64 { return blood.target_os_bit(std.os.target_os()) }
+    let Option.Some(t) = compiler.target_from_name_or_triple(triple) else { return 0u8 }
+    blood.target_os_bit(t.profile().os_tag())
+}
+
+priv fn k2_target_os_label(mask: u8) -> str {
+    let words: Vec<str> = []
+    for row in blood.TARGET_OS_WORDS {
+        if (mask & row.bit) != 0u8 { words.push(row.word.clone()) }
+    }
+    std.text.join(words, ", ")
+}
+
+/// Skip reason from `@skip` or `@target` mismatch for a test running on `target_os_mask`.
+fn k2_meta_skip_reason(meta: Option<blood.TestMeta>, target_os_mask: u8) -> Option<str> {
+    let Option.Some(m) = meta else { return .None }
+    if m.skip is Option.Some(reason) { return .Some(reason.clone()) }
+    if m.target_mask != 255u8 && (m.target_mask & target_os_mask) == 0u8 {
+        return .Some("target os mismatch (requires ${k2_target_os_label(m.target_mask)})")
+    }
+    .None
+}
+
+/// A `-k` filter can make the reverse graph moot. When every target is a path naming a current
+/// file, no target is refused, and every test the filter admits is already a direct pick, no
+/// walk can add a pick or move one off depth 0: selection needs neither the retired catalog nor
+/// the reachability graph. `k2_plan` counts omissions and breadth over admitted tests only, so
+/// both routes plan the same.
+fn k2_filter_local(roots: Vec<K2TestRoot>, request: TestRequest, args: Vec<K2TargetArg>) -> Option<K2Targets> {
+    if request.exact_targets.len() != 0 || request.filter.len() == 0u64 || request.targets.len() == 0 || !(request.cases is .Default) { return .None }
+    for arg in args {
+        let hit = for r in roots { if k2_root_hit(arg.path_key, r) { break true } } else { false }
+        if !hit { return .None }
+    }
+    let ask = k2_targets(roots, request, args, K2Change {})
+    if ask.refused.len() != 0 { return .None }
+    for r in roots {
+        if r.kind is .Definition || !k2_filter_matches(r.name, request.filter, request.exact) { continue }
+        if r.dependency && !ask.include_deps { continue }
+        if !ask.direct.contains(r.id) { return .None }
+    }
+    .Some(move ask)
+}
+
+@derive(Copy)
+struct K2Distance { depth: u32, why: K2Reason }
+
+fn k2_stronger(a: K2Reason, b: K2Reason) -> K2Reason { if a.cmp(b) is .Greater { a } else { b } }
+
+/// Return true only on first discovery. All equal-length paths have contributed
+/// their reason before the next breadth is read, including in cyclic graphs.
+fn k2_nearer(mut best: Map<blood_core.DefId, K2Distance>, id: blood_core.DefId, next: K2Distance) -> bool {
+    if best.get_cloned(id) is .Some(prev) {
+        if prev.depth < next.depth || (prev.depth == next.depth && prev.why.cmp(next.why) is .Greater | .Equal) { return false }
+        best.insert(id, next)
+        return false
+    }
+    best.insert(id, next)
+    true
+}
+
+fn k2_walk(edges: Vec<K2Dependency>, seeds: Set<blood_core.DefId>, mut out: Map<blood_core.DefId, K2Distance>) {
+    if seeds.len() == 0 { return }
+    let callers: Map<blood_core.DefId, Vec<K2Dependency>> = Map.new()
+    for edge in edges { callers.push_entry<blood_core.DefId, K2Dependency>(edge.dependency, edge) }
+    let best: Map<blood_core.DefId, K2Distance> = Map.new()
+    let queue = seeds.items()
+    for id in queue { best.insert(id, K2Distance { depth: 0, why: .Direct }) }
+    loop (at: u64 = 0) {
+        if at == queue.len() { break }
+        let id = queue[at]
+        let .Some(d) = best.get_cloned(id) else { continue(at + 1) }
+        let _ = k2_nearer(mut out, id, d)
+        if callers.get_view(id) is .Some(rows) {
+            for i in 0..rows.len() {
+                let edge = rows[i]
+                let next = K2Distance { depth: d.depth + 1, why: k2_stronger(d.why, edge.why) }
+                if k2_nearer(mut best, edge.caller, next) { queue.push(edge.caller) }
+            }
+        }
+        continue(at + 1)
+    }
+}
+
+/// Union of closures, not closure of the union: no path may splice a retired call
+/// into an unrelated new caller. Resolve against live test identities only at the end.
+fn k2_distances(capture: K2TestCapture, change: K2Change, seeds: Set<blood_core.DefId>) -> Map<blood_core.DefId, K2Distance> {
+    let out: Map<blood_core.DefId, K2Distance> = Map.new()
+    if change.before.len() > 0 { k2_walk(change.before, seeds, mut out) }
+    k2_walk(capture.edges, seeds, mut out)
+    out
+}
+
+fn k2_exclusion(kind: K2Declaration, cases: TestCases) -> Option<str> {
+    if cases is .Default { return .None }
+    if kind is .Plain { return .Some("not a seeded test") }
+    if kind is .Seed && cases is .Search { return .Some("seed only; use --seeds START:COUNT") }
+    .None
+}
+
+fn k2_pick_order(a: K2Pick, b: K2Pick) -> Ordering {
+    if a.depth != b.depth { return a.depth.cmp(b.depth) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    if a.id.hi != b.id.hi { return a.id.hi.cmp(b.id.hi) }
+    a.id.lo.cmp(b.id.lo)
+}
+
+fn k2_scope(request: TestRequest, change: K2Change, selected: K2Targets) -> K2Scope {
+    if change.edited is .Some { return .Edited }
+    if !(request.cases is .Default) { return .Declarations }
+    if request.targets.len() == 0 && request.exact_targets.len() == 0 { return .Workspace }
+    if !request.all_reaching && !selected.suite { return .Local }
+    .Reaching
+}
+
+/// The one refusal a selection wider than `WIDE_TEST_RUN_CAP` carries. The text receipt matches
+/// it to print that refusal alone instead of a row for every pick it never prepared.
+fn k2_wide_refusal() -> K2Notice { K2Notice { name: "selection", why: "over $WIDE_TEST_RUN_CAP tests; pass --all-reaching" } }
+
+/// `list` deliberately isn't an input to any decision. A known refusal counts as a
+/// local answer, not permission to substitute a successful, more distant test.
+fn k2_plan(capture: K2TestCapture, roots: Vec<K2TestRoot>, request: TestRequest, change: K2Change, selected: K2Targets) -> K2TestPlan {
+    let result = K2TestPlan { fence: capture.fence, scope: k2_scope(request, change, selected), refused: selected.refused.clone() }
+    result.refused.append_cloned(capture.gaps)
+    // A lost trace without a checker diagnostic cannot exclude any test.
+    // Keep the refusal and apply the normal filters and breadth limit.
+    let widen = capture.untracked && change.edited is .None && request.cases is .Default && request.exact_targets.len() == 0u64
+    if widen { result.scope = .Reaching }
+    let nearest = k2_distances(capture, change, selected.named)
+    let files = k2_distances(capture, change, selected.files)
+    let reachable: Vec<blood_core.DefId> = []
+    let extra: u64 = 0
+    // Breadth, omissions and widening count only the tests the filter admits.
+    for r in roots {
+        if r.kind is .Definition || !k2_root_admitted(r, request) { continue }
+        if selected.direct.contains(r.id) { nearest.insert(r.id, K2Distance { depth: 0, why: .Direct }) }
+        if r.dependency && !selected.include_deps { continue }
+        if selected.siblings.contains(r.path) { let _ = k2_nearer(mut nearest, r.id, K2Distance { depth: 1, why: .Direct }) }
+        if widen && !nearest.contains(r.id) && !files.contains(r.id) {
+            nearest.insert(r.id, K2Distance { depth: 0, why: .ForcedAll })
+            extra += 1
+        }
+        if files.get_cloned(r.id) is .Some(d) {
+            if !nearest.contains(r.id) { extra += 1 }
+            if result.scope is .Local && d.depth > FILE_TEST_DEPTH {
+                if !nearest.contains(r.id) { reachable.push(r.id) }
+            } else {
+                let why = if request.all_reaching && d.depth > FILE_TEST_DEPTH { k2_stronger(.ForcedAll, d.why) } else { d.why }
+                let _ = k2_nearer(mut nearest, r.id, K2Distance { depth: d.depth, why })
+            }
+        }
+    }
+    if reachable.len() > 0 {
+        let local = for r in roots { if !(r.kind is .Definition) && k2_root_admitted(r, request) && nearest.contains(r.id) { break true } } else { false }
+        if local || result.refused.len() > 0 { result.omitted = reachable.len() }
+        else {
+            result.scope = .Reaching
+            for id in reachable { if files.get_cloned(id) is .Some(d) { nearest.insert(id, d) } }
+        }
+    }
+    let host_os_bit = k2_test_target_os_bit(capture.target)
+    let meta_skipped = false
+    let seen = Set.new<blood_core.DefId>()
+    for r in roots {
+        if r.kind is .Definition || !k2_root_admitted(r, request) || !seen.insert(r.id) { continue }
+        let .Some(hit) = nearest.get_cloned(r.id) else { continue }
+        if k2_exclusion(r.kind, request.cases) is .Some(why) {
+            let note = K2Notice { name: r.name.clone(), why }
+            if selected.explicit.contains(r.id) { result.refused.push(note) } else { result.skipped.push(note) }
+            continue
+        }
+        if k2_meta_skip_reason(r.meta, host_os_bit) is .Some(why) {
+            result.skipped.push(K2Notice { name: r.name.clone(), why })
+            meta_skipped = true
+            continue
+        }
+        result.picks.push(K2Pick { id: r.id, name: r.name.clone(), path: r.path.clone(), depth: hit.depth, why: hit.why })
+    }
+    if result.picks.len() == 0 && result.refused.len() == 0 && !meta_skipped && change.edited is .None {
+        result.refused.push(K2Notice { name: k2_request_filter_label(request), why: "no matching tests" })
+    }
+    let first_bare: Option<str> = if !request.all_reaching && result.picks.len() > WIDE_TEST_RUN_CAP {
+        match selected.first_bare_idx {
+            .Some(i) => if i < request.targets.len() { Option<str>.Some(request.targets[i].clone()) } else { Option<str>.None }
+            .None => Option<str>.None
+        }
+    } else { Option<str>.None }
+    if !request.all_reaching && request.cases is .Default && request.exact_targets.len() == 0u64 && (wide_bare_test_run(first_bare, result.picks.len(), false) is .Some || (result.scope is .Reaching && extra > WIDE_TEST_RUN_CAP)) {
+        result.wide = true
+        result.refused.push(k2_wide_refusal())
+    }
+    result.picks.sort_by(|a: K2Pick, b: K2Pick| -> Ordering { k2_pick_order(a, b) })
+    result.refused.sort_by(|a: K2Notice, b: K2Notice| -> Ordering { a.cmp(b) })
+    result.skipped.sort_by(|a: K2Notice, b: K2Notice| -> Ordering { a.cmp(b) })
+    result
+}

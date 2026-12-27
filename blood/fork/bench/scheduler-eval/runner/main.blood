@@ -1,0 +1,334 @@
+/// CLI entrypoint for `scheduler-eval-runner`.
+namespace bench.sched_runner;
+
+struct Opts {
+    out_path: str,
+    bin_dir: str,
+    suite_dir: str,
+    runs: u64,
+    warmups: u64,
+    timeout_s: f64,
+    only: Vec<str>,
+    rust_mode: str,
+    blood: str,
+    blood_wrap: str,
+    build_only: bool,
+    skip_build: bool,
+    list_only: bool,
+    show_help: bool,
+}
+
+fn die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("scheduler-eval-runner: $msg")
+    2
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    println("usage: scheduler-eval-runner [options]\n  --out FILE          JSON report path, or - for none (default)\n  --bin-dir DIR       build dir outside the repository (default: <tmp>/scheduler-eval-bin)\n  --suite-dir DIR     path to bench/scheduler-eval (default: cwd)\n  --runs N            timed runs per variant and row (default 6; <5 is a smoke test)\n  --warmups N         discarded warmup runs (default 1)\n  --timeout-s S       hard kill timeout in seconds (default 10)\n  --only w1,w5        comma-separated workloads\n  --rust auto|rt|std  Rust flavor (default auto)\n  --blood PATH        blood compiler (default env BLOOD or blood)\n  --blood-wrap CMD    command prefix for blood invocations\n  --build-only        build only (exit 0 all ok, 3 any unavailable)\n  --skip-build        reuse previously built binaries\n  --list              print rows with CPU budgets and exit")
+}
+
+fn parse_opts(args: Vec<str>) -> Result<Opts, str> needs { std.sys.Env } {
+    let tmp = std.sys.temp_dir()
+    let opts = Opts {
+        out_path: "-",
+        bin_dir: "$tmp/scheduler-eval-bin",
+        suite_dir: ".",
+        runs: 6,
+        warmups: 1,
+        timeout_s: 10.0,
+        only: [],
+        rust_mode: "auto",
+        blood: std.sys.Env.var("BLOOD") ?? "blood",
+        blood_wrap: std.sys.Env.var("BLOOD_WRAP") ?? "",
+        build_only: false,
+        skip_build: false,
+        list_only: false,
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" { opts.show_help = true; i += 1 }
+        else if a == "--build-only" { opts.build_only = true; i += 1 }
+        else if a == "--skip-build" { opts.skip_build = true; i += 1 }
+        else if a == "--list" { opts.list_only = true; i += 1 }
+        else if i + 1 >= args.len() { return Result.Err("missing value for $a") }
+        else {
+            let v = args[i + 1].clone()
+            i += 2
+            if a == "--out" { opts.out_path = v }
+            else if a == "--bin-dir" { opts.bin_dir = v }
+            else if a == "--suite-dir" { opts.suite_dir = v }
+            else if a == "--runs" {
+                let n = v.parse_u64() ?? return Result.Err("invalid --runs: $v")
+                opts.runs = n
+            } else if a == "--warmups" {
+                let n = v.parse_u64() ?? return Result.Err("invalid --warmups: $v")
+                opts.warmups = n
+            } else if a == "--timeout-s" {
+                let t = std.num.parse_f64(v) ?? return Result.Err("invalid --timeout-s: $v")
+                opts.timeout_s = t
+            } else if a == "--only" {
+                for p in split_char(v, ',') { if p.len > 0 { opts.only.push(p.clone()) } }
+            } else if a == "--rust" {
+                if v != "auto" && v != "rt" && v != "std" { return Result.Err("--rust must be auto, rt, or std") }
+                opts.rust_mode = v
+            } else if a == "--blood" { opts.blood = v }
+            else if a == "--blood-wrap" { opts.blood_wrap = v }
+            else { return Result.Err("unknown option: $a") }
+        }
+    }
+    if opts.runs < 1 || !is_finite(opts.timeout_s) || opts.timeout_s < 0.001 || opts.timeout_s > 86400.0 {
+        return Result.Err("--runs must be at least 1 and --timeout-s between 0.001 and 86400")
+    }
+    for w in opts.only {
+        if !is_known_workload(w) { return Result.Err("--only takes workloads from w1..w8, got $w") }
+    }
+    Result.Ok(opts)
+}
+
+fn find_variant_idx(vs: Vec<str>, name: str) -> u64 {
+    for i in 0..vs.len() { if vs[i] == name { return i } }
+    0
+}
+
+fn run_config(opts: Opts, row: Row, available: Vec<str>, host: HostInfo, base_env: Vec<str>, priv_pairs: Vec<ScrubPair>) -> Vec<VariantResult>
+    needs { std.sys.Fs, std.sys.ProcSys, std.os.Libc, RunnerSys }
+{
+    let variants: Vec<str> = []
+    for v in row.variants { if available.contains(v) { variants.push(v.clone()) } }
+    let nv = variants.len()
+    let runs_by_v: Vec<Vec<RunRecord>> = []
+    let failing: Vec<u64> = []
+    let skipped: Vec<u64> = []
+    for _ in 0..nv { runs_by_v.push([]); failing.push(0); skipped.push(0) }
+    let pool_unsupported = row.threads > BLOOD_SLOTS
+    let timeout_ns: u64 = (opts.timeout_s * 1_000_000_000.0).to_u64()
+    let total_rounds = opts.warmups + opts.runs
+
+    for r_idx in 0..total_rounds {
+        let is_warmup = r_idx < opts.warmups
+        let timed_k: i64 = if is_warmup { -1 } else { (r_idx - opts.warmups).to_i64() }
+        let rev = !is_warmup && ((r_idx - opts.warmups) % 2 == 1)
+        for pos in 0..nv {
+            let vi = if rev { nv - 1 - pos } else { pos }
+            let variant = variants[vi].clone()
+            if pool_unsupported && variant == V_POOL { continue }
+            if failing[vi] >= 2 {
+                if !is_warmup { skipped[vi] += 1 }
+                continue
+            }
+            let cmd = build_command(opts.bin_dir, variant, row)
+            let renv = env_set(base_env, "BLOOD_THREADS", "${row.threads}")
+            let raw = run_once(cmd, "", renv, timeout_ns, is_sampled(row.workload))
+            let j = judge_run(row, variant, raw, opts.timeout_s, priv_pairs)
+            failing[vi] = if j.status == "OK" { 0 } else { failing[vi] + 1 }
+            runs_by_v[vi].push(RunRecord {
+                kind: if is_warmup { "warmup" } else { "timed" },
+                round: timed_k,
+                status: j.status,
+                detail: j.detail,
+                has_result: j.has_fields,
+                result: j.fields,
+                extra_checksums: j.extra_checksums,
+                exit: raw.exit,
+                proc_wall_ns: raw.proc_wall_ns,
+                user_ns: raw.user_ns,
+                sys_ns: raw.sys_ns,
+                maxrss_bytes: raw.maxrss_bytes,
+                rss_floor_bytes: raw.rss_floor_bytes,
+                rss_floored: raw.rss_floored,
+                has_peak_threads: raw.has_peak_threads,
+                peak_threads: raw.peak_threads,
+            })
+        }
+    }
+
+    let wl_name = row.workload.clone()
+    let cfg_name = row.label.clone()
+    let out: Vec<VariantResult> = []
+    for vi in 0..nv {
+        let variant = variants[vi].clone()
+        let mine = runs_by_v[vi].clone()
+        let n_timed_ok: u64 = 0
+        let n_bad: u64 = 0
+        let first_bad_st = ""
+        let first_bad_det = ""
+        for rr in mine {
+            if rr.kind == "timed" && rr.status == "OK" { n_timed_ok += 1 }
+            if rr.status != "OK" {
+                if n_bad == 0 { first_bad_st = rr.status.clone(); first_bad_det = (rr.detail ?? "").clone() }
+                n_bad += 1
+            }
+        }
+        let status = ""
+        let detail: Option<str> = .None
+        if pool_unsupported && variant == V_POOL {
+            status = "UNSUPPORTED"
+            detail = .Some("pool has $BLOOD_SLOTS slots; this row needs ${row.threads}")
+        } else if n_bad == 0 && n_timed_ok == opts.runs {
+            status = "OK"
+        } else if n_timed_ok == 0 {
+            status = first_bad_st
+            detail = .Some(first_bad_det)
+        } else {
+            status = "PARTIAL ${mine.len() - n_bad}/${mine.len()}"
+            detail = .Some("$first_bad_st: $first_bad_det")
+        }
+        let budget = cpu_budget(variant, row, host.parallelism)
+        let sat_b = sat_budget(budget, host.cgroup.quota_cpus)
+        let samples: Vec<SampleRow> = []
+        for rr in mine {
+            if rr.kind == "timed" && rr.status == "OK" { samples.push(derive_sample(row, rr, sat_b)) }
+        }
+        let stats = summarize_samples(samples)
+        let cls = if width_limited(variant, row.workload) { "width-limited" } else { "unrestricted" }
+        out.push(VariantResult {
+            workload: wl_name.clone(), config: cfg_name.clone(), threads: row.threads,
+            variant, class_name: cls, cpu_budget: budget, sat_budget_val: sat_b,
+            status, detail, attempts: mine.len(), skipped_after_failures: skipped[vi],
+            stats, samples, runs: mine,
+        })
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.UnameSys } {
+    provide { RunnerSys } {
+        let raw_args: Vec<str> = []
+        let ai: u64 = 0
+        loop {
+            match std.sys.Env.arg(ai) {
+                .Some(a) => { raw_args.push(a); ai += 1 }
+                .None => break,
+            }
+        }
+        let opts = match parse_opts(raw_args) {
+            Result.Ok(o) => o,
+            Result.Err(msg) => return die(msg),
+        }
+        if opts.show_help { print_usage(); return 0 }
+
+        let inherited = std.sys.inherited_env()
+        let suite_real = resolve_or_self(opts.suite_dir)
+        let bin_real = resolve_or_self(opts.bin_dir)
+        let (gc, gtop_out) = capture_cmd(["git", "-C", opts.suite_dir.clone(), "rev-parse", "--show-toplevel"], "", inherited)
+        let top_real = if gc == 0 { resolve_or_self(std.text.trim(gtop_out)) } else { suite_real.clone() }
+        if is_path_inside(bin_real, top_real) {
+            return die("--bin-dir must be outside the repository")
+        }
+        opts.bin_dir = bin_real
+        let home = std.sys.home_dir() ?? ""
+        let home_real = if home.len > 0 { resolve_or_self(home) } else { "" }
+        let priv_pairs = make_scrub_pairs(opts.bin_dir.clone(), opts.suite_dir.clone(), suite_real, top_real, home, home_real)
+
+        let host = read_host_info(priv_pairs)
+        if opts.list_only {
+            for row in build_matrix(host.size_cpus, opts.rust_mode != "std") {
+                if opts.only.len() == 0 || opts.only.contains(row.workload) {
+                    let line = "${row.workload}  ${pad_right(row.label, 18)}"
+                    for v in row.variants { line.push(" $v:${cpu_budget(v, row, host.parallelism)}") }
+                    println(line)
+                }
+            }
+            return 0
+        }
+
+        let mk_bin: bool = try { std.sys.Fs.make_dir_all(opts.bin_dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk_bin { return die("cannot create --bin-dir") }
+        println("toolchains")
+        let t_blood = build_blood(opts.suite_dir, opts.bin_dir, opts.blood, opts.blood_wrap, opts.skip_build, inherited, priv_pairs)
+        let t_go = build_go(opts.suite_dir, opts.bin_dir, opts.skip_build, inherited, priv_pairs)
+        let t_rust = build_rust(opts.suite_dir, opts.bin_dir, opts.rust_mode, opts.skip_build, inherited, priv_pairs)
+        let t_c = build_c(opts.suite_dir, opts.bin_dir, host.arch, opts.skip_build, inherited, priv_pairs)
+        let tools: Vec<ToolRecord> = [t_blood, t_go, t_rust, t_c]
+        let any_missing = false
+        let any_purge_err = false
+        for t in tools {
+            if t.error is .Some(_) { any_missing = true }
+            if t.purge_failed { any_purge_err = true }
+        }
+        if opts.build_only { return if any_purge_err { 1 } else if any_missing { 3 } else { 0 } }
+
+        let rust_rt = tools[2].flavor == "rt" || ((tools[2].error is .Some(_)) && opts.rust_mode == "rt")
+        let available: Vec<str> = []
+        let missing_langs: Vec<(str, str)> = []
+        for t in tools {
+            match t.error {
+                .Some(e) => missing_langs.push((t.lang.clone(), e.clone())),
+                .None => {
+                    if t.lang == "blood" { available.push(V_POOL.clone()) }
+                    else if t.lang == "go" { available.push(V_GO.clone()) }
+                    else if t.lang == "c" { available.push(V_C.clone()) }
+                    else if t.lang == "rust" {
+                        if rust_rt { available.push(V_RAYON.clone()); available.push(V_TOKIO.clone()); available.push(V_RUST_STD.clone()) }
+                        else { available.push(V_RUST_STD.clone()) }
+                    }
+                }
+            }
+        }
+
+        let rows: Vec<Row> = []
+        for r in build_matrix(host.size_cpus, rust_rt) {
+            if opts.only.len() == 0 || opts.only.contains(r.workload) { rows.push(row_clone(r)) }
+        }
+        if opts.runs < MIN_RUNS {
+            println("\nnote: --runs ${opts.runs} is below the $MIN_RUNS-run floor; this is a smoke test with no verdicts")
+        }
+        let (run_env, env_cleared) = clear_env_list(inherited, run_cleared_rules(), [], [])
+        let cpu_stat_before = read_self_cgroup_cpu_stat()
+        let t0 = std.perf.now_ns()
+        let results: Vec<VariantResult> = []
+        for r in rows {
+            for vr in move run_config(opts, row_clone(r), available, host, run_env, priv_pairs) {
+                results.push(move vr)
+            }
+        }
+        let suite_seconds = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+        let cpu_stat_after = read_self_cgroup_cpu_stat()
+        let suite_cgroup_cpu: Option<CgroupCpuStat> = match (cpu_stat_before, cpu_stat_after) {
+            (.Some(a), .Some(b)) => .Some(cgroup_cpu_stat_delta(a, b)),
+            _ => .None,
+        }
+        host.load_1m_end = std.perf.host_loadavg_1m()
+        add_speedups(mut results)
+
+        let parity: Vec<ParityRow> = []
+        for r in rows {
+            let vs: Vec<(str, str, Option<str>, Vec<RunRecord>)> = []
+            for vr in results {
+                if vr.workload == r.workload && vr.config == r.label {
+                    vs.push((vr.variant.clone(), vr.status.clone(), vr.detail.clone(), vr.runs.clone()))
+                }
+            }
+            parity.push(check_row_parity(row_clone(r), vs, missing_langs))
+        }
+        let verdicts = build_verdicts(rows, results, parity, opts.runs)
+        let out = compute_outcome(tools, results, parity)
+        print_report(opts.runs, rows, results, parity, verdicts)
+
+        let l0 = match host.load_1m_start { .Some(x) => fmt_fixed(x, 1), .None => "?" }
+        let l1 = match host.load_1m_end { .Some(x) => fmt_fixed(x, 1), .None => "?" }
+        let caps = ""
+        if host.cgroup.cpu_max is .Some(v) { caps.push(", cpu.max=$v") }
+        if host.cgroup.pids_max is .Some(v) { caps.push(", pids.max=$v") }
+        if host.cgroup.cpuset_effective is .Some(v) { caps.push(", cpuset.cpus.effective=$v") }
+        println("\nhost: ${host.cpu}, parallelism=${host.parallelism}, size_cpus=${host.size_cpus}, ${host.os} ${host.arch}, load $l0 -> $l1$caps")
+        let total_attempts: u64 = 0
+        for r in results { total_attempts += r.attempts }
+        println("suite: ${fmt_fixed(suite_seconds, 1)} s for $total_attempts runs")
+        if suite_cgroup_cpu is .Some(cs) {
+            println("cgroup cpu: nr_periods=${cs.nr_periods}, nr_throttled=${cs.nr_throttled}, throttled_usec=${cs.throttled_usec}, usage_usec=${cs.usage_usec}")
+        }
+        for line in out.summary { println(line) }
+
+        if opts.out_path != "-" {
+            let gen_at = std.time.format_rfc3339(std.sys.Clock.wall())
+            let json_txt = render_json(gen_at, host, opts.warmups, opts.runs, opts.timeout_s, env_cleared, tools, suite_seconds, suite_cgroup_cpu, rows, available, results, parity, verdicts, out)
+            let ok = write_file_text(opts.out_path, json_txt)
+            if !ok { return die("failed to write ${opts.out_path}") }
+            println("report: ${basename(opts.out_path)}")
+        }
+        out.exit_code
+    }
+}

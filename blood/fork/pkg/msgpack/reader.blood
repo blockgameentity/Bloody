@@ -1,0 +1,1584 @@
+/// Bounded, zero-copy MessagePack cursor, pull-event reader, validator, and DOM decoder.
+namespace msgpack
+
+priv const FLAG_VALIDATE_UTF8: u8 = 1
+priv const FLAG_DECODE_TIMESTAMPS: u8 = 2
+priv const SKIP_FAST_DEPTH: u64 = 16
+priv const SKIP_INLINE_DEPTH: u64 = 128
+priv const MAX_ARRAY_PREALLOC: u64 = 4096
+priv const MAX_MAP_PREALLOC: u64 = 2048
+
+// Shared mismatch and invalid-format classifier used by `reader.blood`.
+@cold
+priv fn err_unexpected(at: u64, want: Kind, byte: u8) -> Error {
+    match kind_of_byte(byte) {
+        .Some(got) => Error { at, fault: .TypeMismatch { want, got } },
+        .None => Error { at, fault: .InvalidFormat { byte } },
+    }
+}
+
+// Format-byte classification and UTF-8 helpers.
+
+@inline(always)
+priv fn is_fixmap(b: u8) -> bool {
+    b >= 0x80 && b <= 0x8f
+}
+
+@inline(always)
+priv fn is_fixarray(b: u8) -> bool {
+    b >= 0x90 && b <= 0x9f
+}
+
+@inline(always)
+priv fn is_fixstr(b: u8) -> bool {
+    b >= 0xa0 && b <= 0xbf
+}
+
+/// Classifies a format byte into its `Kind`, returning `.None` only for the reserved `0xc1` byte.
+@inline
+priv fn kind_of_byte(b: u8) -> Option<Kind> {
+    if b <= 0x7f { return .Some(.Uint) }
+    if b >= 0xe0 { return .Some(.Int) }
+    if b <= 0xbf {
+        if b >= 0xa0 { return .Some(.Str) }
+        if b >= 0x90 { return .Some(.Array) }
+        return .Some(.Map)
+    }
+    match b {
+        FMT_NIL => .Some(.Nil),
+        FMT_FALSE | FMT_TRUE => .Some(.Bool),
+        FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => .Some(.Bin),
+        FMT_EXT8 | FMT_EXT16 | FMT_EXT32
+        | FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => .Some(.Ext),
+        FMT_F32 => .Some(.F32),
+        FMT_F64 => .Some(.F64),
+        FMT_U8 | FMT_U16 | FMT_U32 | FMT_U64 => .Some(.Uint),
+        FMT_I8 | FMT_I16 | FMT_I32 | FMT_I64 => .Some(.Int),
+        FMT_STR8 | FMT_STR16 | FMT_STR32 => .Some(.Str),
+        FMT_ARRAY16 | FMT_ARRAY32 => .Some(.Array),
+        FMT_MAP16 | FMT_MAP32 => .Some(.Map),
+        _ => .None,
+    }
+}
+
+/// Validates UTF-8 on `slice` without allocating, reporting the absolute byte offset on failure.
+@cold
+priv fn validate_utf8_at(slice: [u8], base_at: u64) fails { Error } {
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { at } => fail Error { at: base_at + at, fault: .InvalidUtf8 },
+    }
+}
+
+/// Loop-free SWAR ASCII check for short `fixstr` payloads (`len <= 31`).
+/// Returns `true` iff every byte in `src[start..start + len]` is ASCII (`< 0x80`).
+/// Kept inline here because `std.bytes.is_ascii` is `@inline`, uses `u8x16`/`u8x32` SIMD for
+/// `17..=64` bytes, and has a `> 64`-byte fallback with a 256-byte `u8x32` SIMD loop, so calling
+/// it from `reader.blood` can stay out of line.
+@inline(always)
+priv fn is_ascii_short(src: [u8], start: u64, len: u64) -> bool
+    requires start <= src.len()
+    requires src.len() - start >= len
+{
+    if len == 0 { return true }
+    let end = start + len
+    if len < 4 {
+        return (src[start] | src[start + (len >> 1)] | src[end - 1]) < 0x80
+    }
+    if len < 8 {
+        let w = std.bytes.load_u32_le(src, start) | std.bytes.load_u32_le(src, end - 4)
+        return (w & 0x8080_8080) == 0
+    }
+    if len <= 16 {
+        let w = std.bytes.load_u64_le(src, start) | std.bytes.load_u64_le(src, end - 8)
+        return (w & 0x8080_8080_8080_8080) == 0
+    }
+    let w0 = std.bytes.load_u64_le(src, start) | std.bytes.load_u64_le(src, start + 8)
+    let w1 = std.bytes.load_u64_le(src, end - 16) | std.bytes.load_u64_le(src, end - 8)
+    ((w0 | w1) & 0x8080_8080_8080_8080) == 0
+}
+
+/// Validates and decodes `slice` via `std.bytes.to_str` (which already runs the `<= 64`-byte ASCII
+/// fast path before its cold UTF-8 validator), offsetting any `InvalidUtf8` fault by `start`.
+@inline(always)
+priv fn decode_str_fast(slice: [u8], start: u64) -> str fails { Error } {
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { at } => fail Error { at: start + at, fault: .InvalidUtf8 },
+    }
+}
+
+// Shared limit checks, length-prefix parsers, and wire-scalar loaders.
+// Failures construct `Error` directly (except `err_unexpected`, which classifies the tag byte).
+
+@inline(always)
+priv fn check_str_span(src_len: u64, at: u64, start: u64, len: u64, max: u64) fails { Error } {
+    if len <= max && start <= src_len && src_len - start >= len { return }
+    fail if len > max {
+        Error { at, fault: .StringLimit { len, max } }
+    } else {
+        Error { at: start, fault: .UnexpectedEof }
+    }
+}
+
+@inline(always)
+priv fn check_array_count(src_len: u64, at: u64, next: u64, count: u64, max: u64) fails { Error } {
+    if count > max { fail Error { at, fault: .ArrayLimit { len: count, max } } }
+    if next > src_len || count > src_len - next { fail Error { at: next, fault: .UnexpectedEof } }
+}
+
+@inline(always)
+priv fn check_map_count(src_len: u64, at: u64, next: u64, count: u64, max: u64) fails { Error } {
+    if count > max { fail Error { at, fault: .MapLimit { len: count, max } } }
+    if next > src_len || count > ((src_len - next) >> 1) {
+        fail Error { at: next, fault: .UnexpectedEof }
+    }
+}
+
+/// Decodes a 1-, 2-, or 4-byte big-endian length prefix for a `{fmt8, fmt16, fmt32}` tag family,
+/// requiring `extra` trailing header bytes (such as the extension type byte).
+/// Returns `(after_len, len)`.
+@inline(always)
+priv fn parse_len_prefix(
+    src: [u8],
+    at: u64,
+    b: u8,
+    fmt8: u8,
+    fmt16: u8,
+    extra: u64,
+) -> (u64, u64) fails { Error } {
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let rem = n - at
+    if b == fmt8 {
+        if rem < 2 + extra { fail Error { at, fault: .UnexpectedEof } }
+        return (at + 2, src[at + 1].to_u64())
+    }
+    if b == fmt16 {
+        if rem < 3 + extra { fail Error { at, fault: .UnexpectedEof } }
+        return (at + 3, std.bytes.load_u16_be(src, at + 1).to_u64())
+    }
+    if rem < 5 + extra { fail Error { at, fault: .UnexpectedEof } }
+    (at + 5, std.bytes.load_u32_be(src, at + 1).to_u64())
+}
+
+/// Decodes a 2- or 4-byte big-endian container count for a `{fmt16, fmt32}` tag family.
+/// Returns `(next_at, count)`.
+@inline(always)
+priv fn parse_count_prefix(src: [u8], at: u64, b: u8, fmt16: u8) -> (u64, u64) fails { Error } {
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let rem = n - at
+    if b == fmt16 {
+        if rem < 3 { fail Error { at, fault: .UnexpectedEof } }
+        return (at + 3, std.bytes.load_u16_be(src, at + 1).to_u64())
+    }
+    if rem < 5 { fail Error { at, fault: .UnexpectedEof } }
+    (at + 5, std.bytes.load_u32_be(src, at + 1).to_u64())
+}
+
+@inline(always)
+priv fn parse_long_str_span(src: [u8], at: u64, b: u8, max: u64) -> (u64, u64) fails { Error } {
+    let (start, len) = parse_len_prefix(src, at, b, FMT_STR8, FMT_STR16, 0)?
+    check_str_span(src.len(), at, start, len, max)?
+    (start, start + len)
+}
+
+@inline(always)
+priv fn parse_bin_span(src: [u8], at: u64, b: u8, max: u64) -> (u64, u64) fails { Error } {
+    let (start, len) = parse_len_prefix(src, at, b, FMT_BIN8, FMT_BIN16, 0)?
+    if len > max { fail Error { at, fault: .BinaryLimit { len, max } } }
+    let n = src.len()
+    if start > n || n - start < len { fail Error { at: start, fault: .UnexpectedEof } }
+    (start, start + len)
+}
+
+/// Parses a fixed-length extension header and returns `(kind, payload_start, payload_len)` without
+/// advancing. Caller guarantees `b` is in `FMT_FIXEXT1..=FMT_FIXEXT16`.
+@inline(always)
+priv fn parse_fixext_header(
+    src: [u8],
+    at: u64,
+    b: u8,
+    max_ext_bytes: u64,
+) -> (i8, u64, u64) fails { Error } {
+    let n = src.len()
+    if at >= n || n - at < 2 { fail Error { at, fault: .UnexpectedEof } }
+    let elen = 1 << (b - FMT_FIXEXT1).to_u64()
+    if elen > max_ext_bytes {
+        fail Error { at, fault: .ExtLimit { len: elen, max: max_ext_bytes } }
+    }
+    let start = at + 2
+    if n - start < elen { fail Error { at: start, fault: .UnexpectedEof } }
+    (src[at + 1].to_i8(), start, elen)
+}
+
+/// Parses an extension header and returns `(kind, payload_start, payload_len)` without advancing.
+@inline
+priv fn parse_ext_header(src: [u8], at: u64, max_ext_bytes: u64) -> (i8, u64, u64) fails { Error } {
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = src[at]
+    if b >= FMT_FIXEXT1 && b <= FMT_FIXEXT16 {
+        return parse_fixext_header(src, at, b, max_ext_bytes)?
+    }
+    if b < FMT_EXT8 || b > FMT_EXT32 {
+        fail err_unexpected(at, .Ext, b)
+    }
+    let (type_at, elen) = parse_len_prefix(src, at, b, FMT_EXT8, FMT_EXT16, 1)?
+    let start = type_at + 1
+    if elen > max_ext_bytes {
+        fail Error { at, fault: .ExtLimit { len: elen, max: max_ext_bytes } }
+    }
+    if start > n || n - start < elen { fail Error { at: start, fault: .UnexpectedEof } }
+    (src[type_at].to_i8(), start, elen)
+}
+
+/// Loads an unsigned big-endian integer payload for `FMT_U8..=FMT_U64` into `value` and `next`.
+/// Caller guarantees `b` is in `FMT_U8..=FMT_U64`. Uses `mut` outputs instead of returning
+/// `(u64, u64)` so `Result`'s `Ok` payload does not overlap `Fault`'s `i8` tag (see #4863).
+@inline(always)
+priv fn load_uint_tag(src: [u8], at: u64, b: u8, mut value: u64, mut next: u64) fails { Error } {
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let rem = n - at
+    if b == FMT_U8 {
+        if rem < 2 { fail Error { at, fault: .UnexpectedEof } }
+        value = src[at + 1].to_u64()
+        next = at + 2
+        return
+    }
+    if b == FMT_U16 {
+        if rem < 3 { fail Error { at, fault: .UnexpectedEof } }
+        value = std.bytes.load_u16_be(src, at + 1).to_u64()
+        next = at + 3
+        return
+    }
+    if b == FMT_U32 {
+        if rem < 5 { fail Error { at, fault: .UnexpectedEof } }
+        value = std.bytes.load_u32_be(src, at + 1).to_u64()
+        next = at + 5
+        return
+    }
+    if rem < 9 { fail Error { at, fault: .UnexpectedEof } }
+    value = std.bytes.load_u64_be(src, at + 1)
+    next = at + 9
+}
+
+/// Loads a signed big-endian integer payload for `FMT_I8..=FMT_I64` into `value` and `next`.
+/// Caller guarantees `b` is in `FMT_I8..=FMT_I64`. Uses `mut` outputs instead of returning
+/// `(i64, u64)` so `Result`'s `Ok` payload does not overlap `Fault`'s `i8` tag (see #4863).
+@inline(always)
+priv fn load_int_tag(src: [u8], at: u64, b: u8, mut value: i64, mut next: u64) fails { Error } {
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let rem = n - at
+    if b == FMT_I8 {
+        if rem < 2 { fail Error { at, fault: .UnexpectedEof } }
+        value = src[at + 1].to_i8().to_i64()
+        next = at + 2
+        return
+    }
+    if b == FMT_I16 {
+        if rem < 3 { fail Error { at, fault: .UnexpectedEof } }
+        value = std.bytes.load_i16_be(src, at + 1).to_i64()
+        next = at + 3
+        return
+    }
+    if b == FMT_I32 {
+        if rem < 5 { fail Error { at, fault: .UnexpectedEof } }
+        value = std.bytes.load_i32_be(src, at + 1).to_i64()
+        next = at + 5
+        return
+    }
+    if rem < 9 { fail Error { at, fault: .UnexpectedEof } }
+    value = std.bytes.load_i64_be(src, at + 1)
+    next = at + 9
+}
+
+@inline(always)
+priv fn load_f32_at(src: [u8], at: u64) -> f32 fails { Error } {
+    let n = src.len()
+    if at >= n || n - at < 5 { fail Error { at, fault: .UnexpectedEof } }
+    std.f32.from_bits(std.bytes.load_u32_be(src, at + 1))
+}
+
+@inline(always)
+priv fn load_f64_at(src: [u8], at: u64) -> f64 fails { Error } {
+    let n = src.len()
+    if at >= n || n - at < 9 { fail Error { at, fault: .UnexpectedEof } }
+    std.f64.from_bits(std.bytes.load_u64_be(src, at + 1))
+}
+
+/// Fast path for 4- and 8-byte `fixext` timestamps (type `-1`), passing a constant-length slice to
+/// `decode_timestamp_payload_at`. Returns `.None` when the tag, bounds, or limit need the general
+/// extension parser for exact error precedence. Caller guarantees `at < src.len()`.
+@inline(always)
+priv fn decode_fixext_timestamp(
+    src: [u8],
+    at: u64,
+    b: u8,
+    max_ext_bytes: u64,
+) -> Option<(Timestamp, u64)> fails { Error } {
+    let rem = src.len() - at
+    if b == FMT_FIXEXT8 {
+        if rem >= 10 && max_ext_bytes >= 8 && src[at + 1].to_i8() == EXT_TYPE_TIMESTAMP {
+            let ts = decode_timestamp_payload_at(src[at + 2..at + 10], at)?
+            return .Some((ts, at + 10))
+        }
+        return .None
+    }
+    if b == FMT_FIXEXT4 {
+        if rem >= 6 && max_ext_bytes >= 4 && src[at + 1].to_i8() == EXT_TYPE_TIMESTAMP {
+            let ts = decode_timestamp_payload_at(src[at + 2..at + 6], at)?
+            return .Some((ts, at + 6))
+        }
+    }
+    .None
+}
+
+// Public types: Event and Reader.
+
+/// Zero-copy pull event yielded by `Reader.next_event`.
+///
+/// `Str`, `Bin`, and `Ext` borrow directly from the underlying input slice with zero allocations.
+/// `Array(len)` and `Map(len)` announce the container header; callers then read `len` elements or
+/// `len` key-value pairs respectively.
+@derive(Copy, Eq)
+pub enum Event {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Uint(u64)
+    F32(f32)
+    F64(f64)
+    Str([u8])
+    Bin([u8])
+    Array(u32)
+    Map(u32)
+    Ext(ExtRef)
+    Timestamp(Timestamp)
+}
+
+@inline(always)
+priv fn Event.from_i64(n: i64) -> Event {
+    if n >= 0 { .Uint(n.to_u64()) } else { .Int(n) }
+}
+
+/// Bounded, zero-copy MessagePack cursor over a borrowed `[u8]` slice (64 bytes, one cache line).
+///
+/// `Reader` is `Copy`: saving a copy bookmarks the current position and element count.
+/// Supports typed reads, zero-copy pull events (`next_event`), iterative skipping and validation
+/// (`skip_value`, `read_raw_value`, zero heap allocation up to depth 128), multi-value streams,
+/// and owned `Value` decoding (`read_value`).
+@derive(Copy)
+pub struct Reader {
+    priv src: [u8]
+    priv at: u64
+    priv elements: u64
+    priv max_elements: u32
+    priv max_depth: u32
+    priv max_array_len: u32
+    priv max_map_len: u32
+    priv max_string_bytes: u32
+    priv max_binary_bytes: u32
+    priv max_ext_bytes: u32
+    priv flags: u8
+}
+
+@inline(always)
+priv fn make_reader_unchecked(src: [u8], options: Options) -> Reader {
+    let flags = (if options.validate_utf8 { FLAG_VALIDATE_UTF8 } else { 0 })
+        | (if options.decode_timestamps { FLAG_DECODE_TIMESTAMPS } else { 0 })
+    Reader {
+        src,
+        at: 0,
+        elements: 0,
+        max_elements: options.max_elements,
+        max_depth: options.max_depth,
+        max_array_len: options.max_array_len,
+        max_map_len: options.max_map_len,
+        max_string_bytes: options.max_string_bytes,
+        max_binary_bytes: options.max_binary_bytes,
+        max_ext_bytes: options.max_ext_bytes,
+        flags,
+    }
+}
+
+@inline(always)
+priv fn Reader.validate_utf8_on(r: Reader) -> bool {
+    (r.flags & FLAG_VALIDATE_UTF8) != 0
+}
+
+@inline(always)
+priv fn Reader.decode_timestamps_on(r: Reader) -> bool {
+    (r.flags & FLAG_DECODE_TIMESTAMPS) != 0
+}
+
+@inline(always)
+priv fn Reader.check_element(r: Reader, at: u64) fails { Error } {
+    let max = r.max_elements.to_u64()
+    if r.elements >= max { fail Error { at, fault: .ElementLimit { max } } }
+}
+
+@inline(always)
+priv fn Reader.check_depth(r: Reader, at: u64, depth: u64) fails { Error } {
+    let max = r.max_depth.to_u64()
+    if depth >= max { fail Error { at, fault: .DepthLimit { max } } }
+}
+
+/// Advances `r` past one already-checked element. Caller must have verified `check_element`.
+@inline(always)
+priv fn Reader.advance_one(mut r: Reader, next: u64) {
+    r.elements += 1
+    r.at = next
+}
+
+@inline(always)
+priv fn Reader.commit(mut r: Reader, at: u64, next: u64) fails { Error } {
+    r.check_element(at)?
+    r.advance_one(next)
+}
+
+// Construction, inspection, and peeking.
+
+/// Creates a `Reader` over `src` with `Options.standard()`.
+@inline
+pub fn Reader.new(src: [u8]) -> Reader fails { Error } {
+    Reader.with_options(src, Options.standard())?
+}
+
+/// Creates a `Reader` over `src` with explicit `options`.
+/// Fails `InputTooLarge` if `src.len() > options.max_bytes`.
+@inline
+pub fn Reader.with_options(src: [u8], options: Options) -> Reader fails { Error } {
+    let len = src.len()
+    if len > options.max_bytes {
+        fail Error { at: 0, fault: .InputTooLarge { size: len, max: options.max_bytes } }
+    }
+    make_reader_unchecked(src, options)
+}
+
+/// Current byte offset in the input slice.
+@inline
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.at
+}
+
+/// Unconsumed bytes remaining in the input slice.
+@inline
+pub fn Reader.remaining(r: Reader) -> u64 {
+    let n = r.src.len()
+    if r.at <= n { n - r.at } else { 0 }
+}
+
+/// True iff all input bytes have been consumed.
+@inline
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.at >= r.src.len()
+}
+
+/// Total items decoded or skipped by this reader so far.
+@inline
+pub fn Reader.elements_read(r: Reader) -> u64 {
+    r.elements
+}
+
+/// Unconsumed suffix of the input slice.
+@inline
+pub fn Reader.rest(r: Reader) -> [u8] {
+    let n = r.src.len()
+    if r.at <= n { r.src[r.at..n] } else { r.src[0..0] }
+}
+
+/// Verifies that no unconsumed bytes remain. Fails `Fault.TrailingBytes` otherwise.
+@inline
+pub fn Reader.expect_end(r: Reader) fails { Error } {
+    let rem = r.remaining()
+    if rem != 0 { fail Error { at: r.at, fault: .TrailingBytes { remaining: rem } } }
+}
+
+/// Peeks the next format byte without advancing `r`.
+@inline
+pub fn Reader.peek_byte(r: Reader) -> u8 fails { Error } {
+    if r.at >= r.src.len() { fail Error { at: r.at, fault: .UnexpectedEof } }
+    r.src[r.at]
+}
+
+/// Peeks the next `Marker` without advancing `r`. Fails `InvalidFormat` on `0xc1`.
+@inline
+pub fn Reader.peek_marker(r: Reader) -> Marker fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    match Marker.from_byte(b) {
+        .Some(m) => m,
+        .None => fail Error { at, fault: .InvalidFormat { byte: b } },
+    }
+}
+
+/// Peeks the high-level `Kind` of the next value without advancing `r`.
+/// When `options.decode_timestamps` is true and the next header is extension type `-1`, returns
+/// `Kind.Timestamp`.
+@inline
+pub fn Reader.peek_kind(r: Reader) -> Kind fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    let .Some(k) = kind_of_byte(b) else { fail Error { at, fault: .InvalidFormat { byte: b } } }
+    if k is .Ext && r.decode_timestamps_on() {
+        let type_off: u64 = match b {
+            FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => 1,
+            FMT_EXT8 => 2,
+            FMT_EXT16 => 3,
+            FMT_EXT32 => 5,
+            _ => 0,
+        }
+        if type_off != 0 && n - at > type_off
+            && r.src[at + type_off].to_i8() == EXT_TYPE_TIMESTAMP
+        {
+            return .Timestamp
+        }
+    }
+    k
+}
+
+// Typed scalar reads.
+
+/// Reads `nil` (`0xc0`).
+@inline
+pub fn Reader.read_nil(mut r: Reader) fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if b != FMT_NIL { fail err_unexpected(at, .Nil, b) }
+    r.commit(at, at + 1)?
+}
+
+/// Reads `bool` (`0xc2` false or `0xc3` true).
+@inline
+pub fn Reader.read_bool(mut r: Reader) -> bool fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if b != FMT_FALSE && b != FMT_TRUE { fail err_unexpected(at, .Bool, b) }
+    r.commit(at, at + 1)?
+    b == FMT_TRUE
+}
+
+@cold
+priv fn Reader.read_uint64_slow(mut r: Reader, at: u64, b: u8) -> u64 fails { Error } {
+    if b == FMT_U32 || b == FMT_U64 {
+        let v = 0
+        let next = 0
+        load_uint_tag(r.src, at, b, mut v, mut next)?
+        r.commit(at, next)?
+        return v
+    }
+    if b >= FMT_I8 && b <= FMT_I64 {
+        let sv = 0
+        let next = 0
+        load_int_tag(r.src, at, b, mut sv, mut next)?
+        if sv < 0 { fail Error { at, fault: .IntOverflow } }
+        r.commit(at, next)?
+        return sv.to_u64()
+    }
+    if b >= 0xe0 { fail Error { at, fault: .IntOverflow } }
+    fail err_unexpected(at, .Uint, b)
+}
+
+/// Reads any MessagePack integer that fits in `u64` (`0..=u64.MAX`).
+/// Accepts positive fixint, `uint 8/16/32/64`, and non-negative `int 8/16/32/64`.
+@inline
+pub fn Reader.read_uint64(mut r: Reader) -> u64 fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    let v = 0
+    let next = 0
+    if b <= 0x7f {
+        v = b.to_u64()
+        next = at + 1
+    } else if b == FMT_U8 || b == FMT_U16 {
+        load_uint_tag(r.src, at, b, mut v, mut next)?
+    } else {
+        return r.read_uint64_slow(at, b)?
+    }
+    r.commit(at, next)?
+    v
+}
+
+@cold
+priv fn Reader.read_int64_slow(mut r: Reader, at: u64, b: u8) -> i64 fails { Error } {
+    if b >= FMT_U8 && b <= FMT_U64 {
+        let uv = 0
+        let next = 0
+        load_uint_tag(r.src, at, b, mut uv, mut next)?
+        if uv > std.i64.MAX.to_u64() { fail Error { at, fault: .IntOverflow } }
+        r.commit(at, next)?
+        return uv.to_i64()
+    }
+    if b == FMT_I32 || b == FMT_I64 {
+        let sv = 0
+        let next = 0
+        load_int_tag(r.src, at, b, mut sv, mut next)?
+        r.commit(at, next)?
+        return sv
+    }
+    fail err_unexpected(at, .Int, b)
+}
+
+/// Reads any MessagePack integer that fits in `i64` (`i64.MIN..=i64.MAX`).
+/// Accepts positive/negative fixint, `int 8/16/32/64`, and in-range `uint 8/16/32/64`.
+@inline
+pub fn Reader.read_int64(mut r: Reader) -> i64 fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    let v = 0
+    let next = 0
+    if b <= 0x7f || b >= 0xe0 {
+        v = b.to_i8().to_i64()
+        next = at + 1
+    } else if b == FMT_I8 || b == FMT_I16 {
+        load_int_tag(r.src, at, b, mut v, mut next)?
+    } else {
+        return r.read_int64_slow(at, b)?
+    }
+    r.commit(at, next)?
+    v
+}
+
+@inline(always)
+priv fn Reader.read_uint_bounded(mut r: Reader, max: u64) -> u64 fails { Error } {
+    let at = r.at
+    let elems = r.elements
+    let v = r.read_uint64()?
+    if v > max {
+        r.at = at
+        r.elements = elems
+        fail Error { at, fault: .IntOverflow }
+    }
+    v
+}
+
+@inline(always)
+priv fn Reader.read_int_bounded(mut r: Reader, min: i64, max: i64) -> i64 fails { Error } {
+    let at = r.at
+    let elems = r.elements
+    let v = r.read_int64()?
+    if v < min || v > max {
+        r.at = at
+        r.elements = elems
+        fail Error { at, fault: .IntOverflow }
+    }
+    v
+}
+
+/// Reads an integer fitting in `u8`.
+@inline
+pub fn Reader.read_uint8(mut r: Reader) -> u8 fails { Error } {
+    r.read_uint_bounded(std.u8.MAX.to_u64())?.to_u8()
+}
+
+/// Reads an integer fitting in `u16`.
+@inline
+pub fn Reader.read_uint16(mut r: Reader) -> u16 fails { Error } {
+    r.read_uint_bounded(std.u16.MAX.to_u64())?.to_u16()
+}
+
+/// Reads an integer fitting in `u32`.
+@inline
+pub fn Reader.read_uint32(mut r: Reader) -> u32 fails { Error } {
+    r.read_uint_bounded(std.u32.MAX.to_u64())?.to_u32()
+}
+
+/// Reads an integer fitting in `i8`.
+@inline
+pub fn Reader.read_int8(mut r: Reader) -> i8 fails { Error } {
+    r.read_int_bounded(std.i8.MIN.to_i64(), std.i8.MAX.to_i64())?.to_i8()
+}
+
+/// Reads an integer fitting in `i16`.
+@inline
+pub fn Reader.read_int16(mut r: Reader) -> i16 fails { Error } {
+    r.read_int_bounded(std.i16.MIN.to_i64(), std.i16.MAX.to_i64())?.to_i16()
+}
+
+/// Reads an integer fitting in `i32`.
+@inline
+pub fn Reader.read_int32(mut r: Reader) -> i32 fails { Error } {
+    r.read_int_bounded(std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+}
+
+/// Reads a `float 32` (`0xca`).
+@inline
+pub fn Reader.read_f32(mut r: Reader) -> f32 fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if b != FMT_F32 { fail err_unexpected(at, .F32, b) }
+    let v = load_f32_at(r.src, at)?
+    r.commit(at, at + 5)?
+    v
+}
+
+/// Reads a `float 64` (`0xcb`).
+@inline
+pub fn Reader.read_f64(mut r: Reader) -> f64 fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if b != FMT_F64 { fail err_unexpected(at, .F64, b) }
+    let v = load_f64_at(r.src, at)?
+    r.commit(at, at + 9)?
+    v
+}
+
+/// Reads either `float 32` (widened losslessly) or `float 64`.
+@inline
+pub fn Reader.read_float(mut r: Reader) -> f64 fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    let (v, next) = if b == FMT_F64 {
+        (load_f64_at(r.src, at)?, at + 9)
+    } else if b == FMT_F32 {
+        (load_f32_at(r.src, at)?.to_f64(), at + 5)
+    } else {
+        fail err_unexpected(at, .F64, b)
+    }
+    r.commit(at, next)?
+    v
+}
+
+// Typed string, binary, container, extension, and timestamp reads.
+
+/// Parses any string header and checks length, EOF, and `max_elements` without advancing `r` or
+/// validating UTF-8. Checking `max_elements` here keeps typed-read precedence over `InvalidUtf8`
+/// without save/restore rollback.
+@cold
+priv fn Reader.parse_str_span(r: Reader) -> (u64, u64) fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    let max = r.max_string_bytes.to_u64()
+    let (start, end) = if is_fixstr(b) {
+        let start = at + 1
+        let len = (b & 0x1f).to_u64()
+        check_str_span(n, at, start, len, max)?
+        (start, start + len)
+    } else if b >= FMT_STR8 && b <= FMT_STR32 {
+        parse_long_str_span(r.src, at, b, max)?
+    } else {
+        fail err_unexpected(at, .Str, b)
+    }
+    r.check_element(at)?
+    (start, end)
+}
+
+@cold
+priv fn Reader.read_str_bytes_slow(mut r: Reader) -> [u8] fails { Error } {
+    let (start, end) = r.parse_str_span()?
+    if r.validate_utf8_on() {
+        validate_utf8_at(r.src[start..end], start)?
+    }
+    r.advance_one(end)
+    r.src[start..end]
+}
+
+/// Reads a MessagePack string as a zero-copy `[u8]` slice.
+/// Enforces `Options.max_string_bytes` and, when `Options.validate_utf8` is true, validates UTF-8
+/// without allocating (branchless SWAR ASCII fast path for `fixstr`, full SIMD fallback otherwise).
+@inline
+pub fn Reader.read_str_bytes(mut r: Reader) -> [u8] fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at < n {
+        let b = r.src[at]
+        if is_fixstr(b) {
+            let len = (b & 0x1f).to_u64()
+            let start = at + 1
+            if len <= r.max_string_bytes.to_u64()
+                && n - start >= len
+                && r.elements < r.max_elements.to_u64()
+                && (!r.validate_utf8_on() || is_ascii_short(r.src, start, len))
+            {
+                let end = start + len
+                r.advance_one(end)
+                return r.src[start..end]
+            }
+        }
+    }
+    r.read_str_bytes_slow()?
+}
+
+@cold
+priv fn Reader.read_str_slow(mut r: Reader) -> str fails { Error } {
+    let (start, end) = r.parse_str_span()?
+    let s = decode_str_fast(r.src[start..end], start)?
+    r.advance_one(end)
+    s
+}
+
+/// Reads a MessagePack string into an owned `str` (inline up to 23 bytes; always UTF-8 validated).
+@inline
+pub fn Reader.read_str(mut r: Reader) -> str fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at < n {
+        let b = r.src[at]
+        if is_fixstr(b) {
+            let len = (b & 0x1f).to_u64()
+            let start = at + 1
+            if len <= r.max_string_bytes.to_u64()
+                && n - start >= len
+                && r.elements < r.max_elements.to_u64()
+            {
+                let end = start + len
+                let s = decode_str_fast(r.src[start..end], start)?
+                r.advance_one(end)
+                return s
+            }
+        }
+    }
+    r.read_str_slow()?
+}
+
+@inline(always)
+priv fn Reader.read_bin_at(mut r: Reader, at: u64, b: u8) -> [u8] fails { Error } {
+    let (start, end) = parse_bin_span(r.src, at, b, r.max_binary_bytes.to_u64())?
+    r.commit(at, end)?
+    r.src[start..end]
+}
+
+/// Reads a MessagePack binary payload as a zero-copy `[u8]` slice (`bin 8/16/32`).
+@inline
+pub fn Reader.read_bin(mut r: Reader) -> [u8] fails { Error } {
+    let at = r.at
+    if at >= r.src.len() { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if b < FMT_BIN8 || b > FMT_BIN32 { fail err_unexpected(at, .Bin, b) }
+    r.read_bin_at(at, b)?
+}
+
+/// Reads a MessagePack binary payload into an owned `Vec<u8>`.
+@inline
+pub fn Reader.read_bin_owned(mut r: Reader) -> Vec<u8> fails { Error } {
+    let slice = r.read_bin()?
+    let out = Vec.with_capacity<u8>(slice.len())
+    if slice.len() > 0 { out.push_bytes(slice) }
+    out
+}
+
+@cold
+priv fn Reader.read_array_len_slow(mut r: Reader, at: u64, b: u8) -> u32 fails { Error } {
+    if b != FMT_ARRAY16 && b != FMT_ARRAY32 { fail err_unexpected(at, .Array, b) }
+    let (next, count) = parse_count_prefix(r.src, at, b, FMT_ARRAY16)?
+    check_array_count(r.src.len(), at, next, count, r.max_array_len.to_u64())?
+    r.commit(at, next)?
+    count.to_u32()
+}
+
+/// Reads an array header (`fixarray`, `array 16`, or `array 32`) and returns its element count.
+/// Enforces `Options.max_array_len` and rejects impossible counts exceeding remaining input bytes.
+@inline
+pub fn Reader.read_array_len(mut r: Reader) -> u32 fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if is_fixarray(b) {
+        let count = (b & 0x0f).to_u64()
+        let next = at + 1
+        check_array_count(n, at, next, count, r.max_array_len.to_u64())?
+        r.commit(at, next)?
+        return count.to_u32()
+    }
+    r.read_array_len_slow(at, b)?
+}
+
+@cold
+priv fn Reader.read_map_len_slow(mut r: Reader, at: u64, b: u8) -> u32 fails { Error } {
+    if b != FMT_MAP16 && b != FMT_MAP32 { fail err_unexpected(at, .Map, b) }
+    let (next, count) = parse_count_prefix(r.src, at, b, FMT_MAP16)?
+    check_map_count(r.src.len(), at, next, count, r.max_map_len.to_u64())?
+    r.commit(at, next)?
+    count.to_u32()
+}
+
+/// Reads a map header (`fixmap`, `map 16`, or `map 32`) and returns its key-value pair count.
+/// Enforces `Options.max_map_len` and rejects impossible counts exceeding `remaining / 2`.
+@inline
+pub fn Reader.read_map_len(mut r: Reader) -> u32 fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+    if is_fixmap(b) {
+        let count = (b & 0x0f).to_u64()
+        let next = at + 1
+        check_map_count(n, at, next, count, r.max_map_len.to_u64())?
+        r.commit(at, next)?
+        return count.to_u32()
+    }
+    r.read_map_len_slow(at, b)?
+}
+
+/// Reads a complete extension as a zero-copy `ExtRef` (does not special-case `-1`).
+@inline
+pub fn Reader.read_ext(mut r: Reader) -> ExtRef fails { Error } {
+    let at = r.at
+    let (kind, start, elen) = parse_ext_header(r.src, at, r.max_ext_bytes.to_u64())?
+    let end = start + elen
+    r.commit(at, end)?
+    ExtRef { kind, data: r.src[start..end] }
+}
+
+/// Reads a complete extension into an owned `Ext`.
+@inline
+pub fn Reader.read_ext_owned(mut r: Reader) -> Ext fails { Error } {
+    let ext = r.read_ext()?
+    Ext.from_slice(ext.kind, ext.data)
+}
+
+@cold
+priv fn Reader.read_timestamp_slow(mut r: Reader) -> Timestamp fails { Error } {
+    let at = r.at
+    let (kind, start, elen) = parse_ext_header(r.src, at, r.max_ext_bytes.to_u64())?
+    if kind != EXT_TYPE_TIMESTAMP {
+        fail Error { at, fault: .TypeMismatch { want: .Timestamp, got: .Ext } }
+    }
+    let end = start + elen
+    let ts = decode_timestamp_payload_at(r.src[start..end], at)?
+    r.commit(at, end)?
+    ts
+}
+
+/// Reads and validates a MessagePack Timestamp (extension type `-1`, length 4, 8, or 12 bytes).
+@inline
+pub fn Reader.read_timestamp(mut r: Reader) -> Timestamp fails { Error } {
+    let at = r.at
+    if at < r.src.len() {
+        let max_ext = r.max_ext_bytes.to_u64()
+        if decode_fixext_timestamp(r.src, at, r.src[at], max_ext)? is .Some((ts, next)) {
+            r.commit(at, next)?
+            return ts
+        }
+    }
+    r.read_timestamp_slow()?
+}
+
+// Zero-copy pull-event reader.
+
+/// Pulls the next zero-copy `Event` from `r`.
+///
+/// Enforces all configured length, element, UTF-8, and timestamp bounds. Performs zero heap
+/// allocations.
+pub fn Reader.next_event(mut r: Reader) -> Event fails { Error } {
+    let at = r.at
+    let n = r.src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let b = r.src[at]
+
+    if b <= 0x7f {
+        r.commit(at, at + 1)?
+        return .Uint(b.to_u64())
+    }
+    if b >= 0xe0 {
+        r.commit(at, at + 1)?
+        return .Int(b.to_i8().to_i64())
+    }
+    if b <= 0xbf {
+        if b >= 0xa0 {
+            let start = at + 1
+            let len = (b & 0x1f).to_u64()
+            check_str_span(n, at, start, len, r.max_string_bytes.to_u64())?
+            let end = start + len
+            if r.validate_utf8_on() && !is_ascii_short(r.src, start, len) {
+                validate_utf8_at(r.src[start..end], start)?
+            }
+            r.commit(at, end)?
+            return .Str(r.src[start..end])
+        }
+        let count = (b & 0x0f).to_u64()
+        let next = at + 1
+        if b >= 0x90 {
+            check_array_count(n, at, next, count, r.max_array_len.to_u64())?
+            r.commit(at, next)?
+            return .Array(count.to_u32())
+        }
+        check_map_count(n, at, next, count, r.max_map_len.to_u64())?
+        r.commit(at, next)?
+        return .Map(count.to_u32())
+    }
+
+    match b {
+        FMT_NIL => {
+            r.commit(at, at + 1)?
+            return .Nil
+        },
+        FMT_FALSE | FMT_TRUE => {
+            r.commit(at, at + 1)?
+            return .Bool(b == FMT_TRUE)
+        },
+        FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => return .Bin(r.read_bin_at(at, b)?),
+        FMT_F32 => {
+            let v = load_f32_at(r.src, at)?
+            r.commit(at, at + 5)?
+            return .F32(v)
+        },
+        FMT_F64 => {
+            let v = load_f64_at(r.src, at)?
+            r.commit(at, at + 9)?
+            return .F64(v)
+        },
+        FMT_U8 | FMT_U16 | FMT_U32 | FMT_U64 => {
+            let v = 0
+            let next = 0
+            load_uint_tag(r.src, at, b, mut v, mut next)?
+            r.commit(at, next)?
+            return .Uint(v)
+        },
+        FMT_I8 | FMT_I16 | FMT_I32 | FMT_I64 => {
+            let v = 0
+            let next = 0
+            load_int_tag(r.src, at, b, mut v, mut next)?
+            r.commit(at, next)?
+            return Event.from_i64(v)
+        },
+        FMT_STR8 | FMT_STR16 | FMT_STR32 => return .Str(r.read_str_bytes_slow()?),
+        FMT_ARRAY16 | FMT_ARRAY32 => return .Array(r.read_array_len_slow(at, b)?),
+        FMT_MAP16 | FMT_MAP32 => return .Map(r.read_map_len_slow(at, b)?),
+        FMT_EXT8 | FMT_EXT16 | FMT_EXT32
+        | FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => {
+            let (kind, start, elen) = parse_ext_header(r.src, at, r.max_ext_bytes.to_u64())?
+            let end = start + elen
+            if r.decode_timestamps_on() && kind == EXT_TYPE_TIMESTAMP {
+                let ts = decode_timestamp_payload_at(r.src[start..end], at)?
+                r.commit(at, end)?
+                return .Timestamp(ts)
+            }
+            r.commit(at, end)?
+            return .Ext(ExtRef { kind, data: r.src[start..end] })
+        },
+        _ => fail Error { at, fault: .InvalidFormat { byte: b } },
+    }
+}
+
+// Iterative skipping and validation (zero heap allocation up to depth 128).
+
+/// Nesting stack for `skip_value_deep`: inline up to depth 128, spilling to `Vec` only beyond 128.
+priv struct SkipStack {
+    priv inline: [u64; 128]
+    priv spill: Vec<u64>
+    priv depth: u64
+}
+
+@inline(always)
+priv fn SkipStack.from_fast(seed: [u64; 16], pending: u64) -> SkipStack {
+    let inline: [u64; 128] = [0; 128]
+    for i in 0..SKIP_FAST_DEPTH {
+        inline[i] = seed[i]
+    }
+    inline[SKIP_FAST_DEPTH] = pending
+    SkipStack { inline, spill: [], depth: SKIP_FAST_DEPTH + 1 }
+}
+
+@inline(always)
+priv fn SkipStack.push(mut s: SkipStack, pending: u64) {
+    if s.depth < SKIP_INLINE_DEPTH {
+        s.inline[s.depth] = pending
+    } else {
+        s.spill.push(pending)
+    }
+    s.depth += 1
+}
+
+@inline(always)
+priv fn SkipStack.pop(mut s: SkipStack) -> u64 {
+    s.depth -= 1
+    if s.depth < SKIP_INLINE_DEPTH { s.inline[s.depth] } else { s.spill.pop() ?? 0 }
+}
+
+/// Out-of-line cold path for variable-length and rare markers inside `skip_one`, keeping the hot
+/// skip loops compact. Caller guarantees `cur < r.src.len()` and element budget.
+@cold
+priv fn skip_one_cold(
+    r: Reader,
+    cur: u64,
+    b: u8,
+    depth: u64,
+) -> (u64, u64) fails { Error } {
+    let src = r.src
+    let n = src.len()
+    match b {
+        FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => {
+            let (_, end) = parse_bin_span(src, cur, b, r.max_binary_bytes.to_u64())?
+            (end, 0)
+        },
+        FMT_STR8 | FMT_STR16 | FMT_STR32 => {
+            let (start, end) = parse_long_str_span(src, cur, b, r.max_string_bytes.to_u64())?
+            if r.validate_utf8_on() && end > start {
+                validate_utf8_at(src[start..end], start)?
+            }
+            (end, 0)
+        },
+        FMT_ARRAY16 | FMT_ARRAY32 => {
+            r.check_depth(cur, depth)?
+            let (next, count) = parse_count_prefix(src, cur, b, FMT_ARRAY16)?
+            check_array_count(n, cur, next, count, r.max_array_len.to_u64())?
+            (next, count)
+        },
+        FMT_MAP16 | FMT_MAP32 => {
+            r.check_depth(cur, depth)?
+            let (next, count) = parse_count_prefix(src, cur, b, FMT_MAP16)?
+            check_map_count(n, cur, next, count, r.max_map_len.to_u64())?
+            (next, count << 1)
+        },
+        FMT_EXT8 | FMT_EXT16 | FMT_EXT32 => {
+            let (kind, start, elen) = parse_ext_header(src, cur, r.max_ext_bytes.to_u64())?
+            let end = start + elen
+            if r.decode_timestamps_on() && kind == EXT_TYPE_TIMESTAMP {
+                let _ = decode_timestamp_payload_at(src[start..end], cur)?
+            }
+            (end, 0)
+        },
+        _ => fail Error { at: cur, fault: .InvalidFormat { byte: b } },
+    }
+}
+
+/// Validates and steps past one MessagePack item (or container header), advancing `at` and `elems`
+/// and writing the nested item count to `children` (`0` for leaves and empty containers, `count`
+/// for arrays, `count * 2` for maps). Shared solely by `Reader.skip_value` and `skip_value_deep`
+/// so both enforce identical error precedence while keeping common-case cursor updates inline and
+/// the cold variable-length decoder out of line. Uses `mut children` instead of returning `u64`
+/// because `Result<u64, Error>` overlaps `Ok`'s `i64` with `Fault`'s `i8` tag at payload offset 0,
+/// causing LLVM SROA to split `children` into `i8` and `i56` in the hot skip loop (see #4863).
+@inline(always)
+priv fn skip_one(
+    r: Reader,
+    depth: u64,
+    mut at: u64,
+    mut elems: u64,
+    mut children: u64,
+) fails { Error } {
+    let src = r.src
+    let n = src.len()
+    let cur = at
+    if cur >= n { fail Error { at: cur, fault: .UnexpectedEof } }
+    let max_elems = r.max_elements.to_u64()
+    if elems >= max_elems { fail Error { at: cur, fault: .ElementLimit { max: max_elems } } }
+    elems += 1
+    let b = src[cur]
+    children = 0
+
+    if b <= 0x7f || b >= 0xe0 {
+        at = cur + 1
+        return
+    }
+    if is_fixstr(b) {
+        let start = cur + 1
+        let len = (b & 0x1f).to_u64()
+        check_str_span(n, cur, start, len, r.max_string_bytes.to_u64())?
+        let end = start + len
+        if r.validate_utf8_on() && !is_ascii_short(src, start, len) {
+            validate_utf8_at(src[start..end], start)?
+        }
+        at = end
+        return
+    }
+    if b < 0xa0 {
+        r.check_depth(cur, depth)?
+        let count = (b & 0x0f).to_u64()
+        let next = cur + 1
+        if b >= 0x90 {
+            check_array_count(n, cur, next, count, r.max_array_len.to_u64())?
+            at = next
+            children = count
+            return
+        }
+        check_map_count(n, cur, next, count, r.max_map_len.to_u64())?
+        at = next
+        children = count << 1
+        return
+    }
+
+    match b {
+        FMT_NIL | FMT_FALSE | FMT_TRUE => { at = cur + 1 },
+        FMT_U8 | FMT_I8 => {
+            if n - cur < 2 { fail Error { at: cur, fault: .UnexpectedEof } }
+            at = cur + 2
+        },
+        FMT_U16 | FMT_I16 => {
+            if n - cur < 3 { fail Error { at: cur, fault: .UnexpectedEof } }
+            at = cur + 3
+        },
+        FMT_F32 | FMT_U32 | FMT_I32 => {
+            if n - cur < 5 { fail Error { at: cur, fault: .UnexpectedEof } }
+            at = cur + 5
+        },
+        FMT_F64 | FMT_U64 | FMT_I64 => {
+            if n - cur < 9 { fail Error { at: cur, fault: .UnexpectedEof } }
+            at = cur + 9
+        },
+        FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => {
+            let (kind, start, elen) = parse_fixext_header(src, cur, b, r.max_ext_bytes.to_u64())?
+            let end = start + elen
+            if r.decode_timestamps_on() && kind == EXT_TYPE_TIMESTAMP {
+                let _ = decode_timestamp_payload_at(src[start..end], cur)?
+            }
+            at = end
+        },
+        _ => {
+            let (next, count) = skip_one_cold(r, cur, b, depth)?
+            at = next
+            children = count
+        },
+    }
+}
+
+/// Deep continuation for `Reader.skip_value` once nesting passes 16 levels.
+/// Zero-allocation up to depth 128 via `SkipStack`; spills to `Vec<u64>` only past 128.
+@cold
+priv fn skip_value_deep(
+    mut r: Reader,
+    seed: [u64; 16],
+    parent_pending: u64,
+    seed_need: u64,
+    seed_at: u64,
+    seed_elems: u64,
+) fails { Error } {
+    let stack = SkipStack.from_fast(seed, parent_pending)
+    let need = seed_need
+    let at = seed_at
+    let elems = seed_elems
+    let children = 0
+
+    while need > 0 {
+        skip_one(r, stack.depth, mut at, mut elems, mut children)?
+        if children > 0 {
+            stack.push(need - 1)
+            need = children
+        } else {
+            need -= 1
+            if need == 0 {
+                while stack.depth > 0 && need == 0 {
+                    need = stack.pop()
+                }
+                // Exit directly so the loop skips a redundant header re-check and extra moves.
+                if need == 0 { break }
+            }
+        }
+    }
+
+    r.at = at
+    r.elements = elems
+}
+
+/// Iteratively validates and skips one complete MessagePack value (including nested arrays and
+/// maps). Zero heap allocations up to nesting depth 128; uses a compact 16-slot stack frame on
+/// typical depths (`<= 16`) and transitions seamlessly to a 128-slot stack (then `Vec`) if deeper.
+pub fn Reader.skip_value(mut r: Reader) fails { Error } {
+    let stack: [u64; 16] = [0; 16]
+    let depth = 0
+    let need: u64 = 1
+    let at = r.at
+    let elems = r.elements
+    let children = 0
+
+    while need > 0 {
+        skip_one(r, depth, mut at, mut elems, mut children)?
+        if children > 0 {
+            if depth >= SKIP_FAST_DEPTH {
+                skip_value_deep(mut r, stack, need - 1, children, at, elems)?
+                return
+            }
+            stack[depth] = need - 1
+            depth += 1
+            need = children
+        } else {
+            need -= 1
+            if need == 0 {
+                while depth > 0 && need == 0 {
+                    depth -= 1
+                    need = stack[depth]
+                }
+                // Exit directly so the loop skips a redundant header re-check and extra moves.
+                if need == 0 { break }
+            }
+        }
+    }
+
+    r.at = at
+    r.elements = elems
+}
+
+/// Validates and returns the exact zero-copy byte slice of the next complete MessagePack value.
+@inline
+pub fn Reader.read_raw_value(mut r: Reader) -> [u8] fails { Error } {
+    let start = r.at
+    r.skip_value()?
+    r.src[start..r.at]
+}
+
+// Owned dynamic Value decoding.
+
+/// Reserves up to `min(count, cap_limit)` container entries from the shared remaining `Value`
+/// slot `budget` (`slot_shift = 0` for arrays, `1` for maps). Because every valid descendant
+/// element consumes at least one byte and one `max_elements` slot, well-formed inputs keep
+/// their full preallocation while nested oversized headers cannot multiply it across frames.
+@inline(always)
+priv fn take_prealloc(count: u64, cap_limit: u64, slot_shift: u64, mut budget: u64) -> u64 {
+    let capped = if count < cap_limit { count } else { cap_limit }
+    let avail = budget >> slot_shift
+    let take = if capped < avail { capped } else { avail }
+    budget -= take << slot_shift
+    take
+}
+
+/// Decodes a `fixstr` into `Value.Str`. Caller guarantees `is_fixstr(b)` and element budget.
+@inline(always)
+priv fn Reader.read_fixstr_value(mut r: Reader, at: u64, b: u8) -> Value fails { Error } {
+    let src = r.src
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    let start = at + 1
+    let len = (b & 0x1f).to_u64()
+    check_str_span(n, at, start, len, r.max_string_bytes.to_u64())?
+    let end = start + len
+    let s = decode_str_fast(src[start..end], start)?
+    r.advance_one(end)
+    .Str(s)
+}
+
+/// Out-of-line recursion boundary around `read_value_at` so each recursive frame stays compact.
+@inline(never)
+priv fn read_value_depth(mut r: Reader, depth: u64, mut budget: u64) -> Value fails { Error } {
+    read_value_at(mut r, depth, mut budget)?
+}
+
+@inline(never)
+priv fn read_array_value(
+    mut r: Reader,
+    count: u64,
+    depth: u64,
+    mut budget: u64,
+) -> Value fails { Error } {
+    let cap = take_prealloc(count, MAX_ARRAY_PREALLOC, 0, mut budget)
+    let out = Vec.with_capacity<Value>(cap)
+    for _ in 0..count {
+        out.push(read_value_at(mut r, depth, mut budget)?)
+    }
+    .Array(out)
+}
+
+@inline(never)
+priv fn read_map_value(
+    mut r: Reader,
+    count: u64,
+    depth: u64,
+    mut budget: u64,
+) -> Value fails { Error } {
+    let cap = take_prealloc(count, MAX_MAP_PREALLOC, 1, mut budget)
+    let entries = Vec.with_capacity<Entry>(cap)
+    for _ in 0..count {
+        // Handle `fixstr` keys directly so the map loop inlines `read_value_at` only once.
+        let kat = r.at
+        if kat >= r.src.len() { fail Error { at: kat, fault: .UnexpectedEof } }
+        let kb = r.src[kat]
+        let key = if is_fixstr(kb) {
+            r.check_element(kat)?
+            r.read_fixstr_value(kat, kb)?
+        } else {
+            read_value_depth(mut r, depth, mut budget)?
+        }
+        let value = read_value_at(mut r, depth, mut budget)?
+        entries.push(Entry { key, value })
+    }
+    .Map(entries)
+}
+
+/// Cold path for wide and infrequent markers inside `read_value_at`.
+/// Caller has already verified `at < r.src.len()` and `r.elements < r.max_elements`.
+@cold
+priv fn read_value_cold(
+    mut r: Reader,
+    at: u64,
+    b: u8,
+    depth: u64,
+    mut budget: u64,
+) -> Value fails { Error } {
+    match b {
+        FMT_BIN8 | FMT_BIN16 | FMT_BIN32 => .Bin(r.read_bin_owned()?),
+        FMT_U32 | FMT_U64 => {
+            let v = 0
+            let next = 0
+            load_uint_tag(r.src, at, b, mut v, mut next)?
+            r.advance_one(next)
+            .Uint(v)
+        },
+        FMT_I32 | FMT_I64 => {
+            let v = 0
+            let next = 0
+            load_int_tag(r.src, at, b, mut v, mut next)?
+            r.advance_one(next)
+            Value.from_i64(v)
+        },
+        FMT_STR8 | FMT_STR16 | FMT_STR32 => .Str(r.read_str_slow()?),
+        FMT_ARRAY16 | FMT_ARRAY32 => {
+            r.check_depth(at, depth)?
+            let count = r.read_array_len_slow(at, b)?.to_u64()
+            read_array_value(mut r, count, depth + 1, mut budget)?
+        },
+        FMT_MAP16 | FMT_MAP32 => {
+            r.check_depth(at, depth)?
+            let count = r.read_map_len_slow(at, b)?.to_u64()
+            read_map_value(mut r, count, depth + 1, mut budget)?
+        },
+        FMT_EXT8 | FMT_EXT16 | FMT_EXT32
+        | FMT_FIXEXT1 | FMT_FIXEXT2 | FMT_FIXEXT4 | FMT_FIXEXT8 | FMT_FIXEXT16 => {
+            let (kind, start, elen) = parse_ext_header(r.src, at, r.max_ext_bytes.to_u64())?
+            let end = start + elen
+            if r.decode_timestamps_on() && kind == EXT_TYPE_TIMESTAMP {
+                let ts = decode_timestamp_payload_at(r.src[start..end], at)?
+                r.advance_one(end)
+                .Timestamp(ts)
+            } else {
+                r.advance_one(end)
+                .Ext(Ext.from_slice(kind, r.src[start..end]))
+            }
+        },
+        _ => fail Error { at, fault: .InvalidFormat { byte: b } },
+    }
+}
+
+/// Decodes one `Value` at nesting `depth`, keeping common scalars inline and delegating
+/// containers and rare or wide markers to dedicated out-of-line helpers.
+@inline(always)
+priv fn read_value_at(mut r: Reader, depth: u64, mut budget: u64) -> Value fails { Error } {
+    let src = r.src
+    let at = r.at
+    let n = src.len()
+    if at >= n { fail Error { at, fault: .UnexpectedEof } }
+    r.check_element(at)?
+    let b = src[at]
+
+    if is_fixstr(b) {
+        return r.read_fixstr_value(at, b)?
+    }
+    if b <= 0x7f {
+        r.advance_one(at + 1)
+        return .Uint(b.to_u64())
+    }
+    if b >= 0xe0 {
+        r.advance_one(at + 1)
+        return .Int(b.to_i8().to_i64())
+    }
+    if b < 0xa0 {
+        r.check_depth(at, depth)?
+        let count = (b & 0x0f).to_u64()
+        let next = at + 1
+        if b < 0x90 {
+            check_map_count(n, at, next, count, r.max_map_len.to_u64())?
+            r.advance_one(next)
+            return read_map_value(mut r, count, depth + 1, mut budget)?
+        }
+        check_array_count(n, at, next, count, r.max_array_len.to_u64())?
+        r.advance_one(next)
+        return read_array_value(mut r, count, depth + 1, mut budget)?
+    }
+
+    match b {
+        FMT_NIL => {
+            r.advance_one(at + 1)
+            return .Nil
+        },
+        FMT_FALSE | FMT_TRUE => {
+            r.advance_one(at + 1)
+            return .Bool(b == FMT_TRUE)
+        },
+        FMT_U8 | FMT_U16 => {
+            let v = 0
+            let next = 0
+            load_uint_tag(src, at, b, mut v, mut next)?
+            r.advance_one(next)
+            return .Uint(v)
+        },
+        FMT_I8 | FMT_I16 => {
+            let v = 0
+            let next = 0
+            load_int_tag(src, at, b, mut v, mut next)?
+            r.advance_one(next)
+            return Value.from_i64(v)
+        },
+        FMT_F32 => {
+            let v = load_f32_at(src, at)?
+            r.advance_one(at + 5)
+            return .F32(v)
+        },
+        FMT_F64 => {
+            let v = load_f64_at(src, at)?
+            r.advance_one(at + 9)
+            return .F64(v)
+        },
+        FMT_FIXEXT4 | FMT_FIXEXT8 => {
+            if r.decode_timestamps_on() {
+                let max_ext = r.max_ext_bytes.to_u64()
+                if decode_fixext_timestamp(src, at, b, max_ext)? is .Some((ts, next)) {
+                    r.advance_one(next)
+                    return .Timestamp(ts)
+                }
+            }
+            return read_value_cold(mut r, at, b, depth, mut budget)?
+        },
+        _ => return read_value_cold(mut r, at, b, depth, mut budget)?,
+    }
+}
+
+/// Decodes one complete dynamic `Value` from `r`, advancing `r` past the value (allowing
+/// subsequent values in a concatenated stream).
+pub fn Reader.read_value(mut r: Reader) -> Value fails { Error } {
+    let n = r.src.len()
+    let rem_bytes = if r.at < n { n - r.at - 1 } else { 0 }
+    let max_elems = r.max_elements.to_u64()
+    let rem_elems = if r.elements < max_elems { max_elems - r.elements - 1 } else { 0 }
+    let budget = if rem_bytes < rem_elems { rem_bytes } else { rem_elems }
+    read_value_depth(mut r, 0, mut budget)?
+}
+
+// Top-level convenience functions.
+
+/// Decodes exactly one MessagePack `Value` from `data` using `Options.standard()`.
+/// Rejects trailing bytes with `Fault.TrailingBytes`.
+pub fn decode_value(data: [u8]) -> Value fails { Error } {
+    decode_value_with(data, Options.standard())?
+}
+
+/// Decodes exactly one MessagePack `Value` from `data` with explicit `options`.
+/// Rejects trailing bytes with `Fault.TrailingBytes`.
+pub fn decode_value_with(data: [u8], options: Options) -> Value fails { Error } {
+    let r = Reader.with_options(data, options)?
+    let v = r.read_value()?
+    r.expect_end()?
+    v
+}
+
+/// Validates that `data` contains exactly one well-formed MessagePack value under
+/// `Options.standard()`, with zero heap allocations up to nesting depth 128.
+pub fn validate(data: [u8]) fails { Error } {
+    validate_with(data, Options.standard())?
+}
+
+/// Validates that `data` contains exactly one well-formed MessagePack value under `options`.
+pub fn validate_with(data: [u8], options: Options) fails { Error } {
+    let r = Reader.with_options(data, options)?
+    r.skip_value()?
+    r.expect_end()?
+}

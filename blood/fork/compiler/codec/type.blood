@@ -1,0 +1,533 @@
+namespace blood.codec
+
+/// A closure ceiling names the parameters of the list its closure is written in, which a type
+/// read on its own cannot count: here every `u32` index passes, and `params_ceilings` holds each
+/// one to its list's length where that list is read or written. So a ceiling is a type only as
+/// a parameter's own (`read_param_binder_tagged`, `put_param_binder`); `read_type` and `put_type`
+/// refuse one anywhere, and those two refuse one under the parameter's type.
+priv const CEILING_ARITY: u64 = 4294967296
+
+@inline
+priv fn binder_from_tag(tag: u8, ty: std.meta.Ty, at: u64) -> std.meta.Binder fails { Malformed } {
+    match tag {
+        BINDER_TAG_VIEW => std.meta.Binder.View { ty }
+        BINDER_TAG_MUT => std.meta.Binder.Mut { ty }
+        BINDER_TAG_MOVE => std.meta.Binder.Move { ty }
+        _ => fail Malformed { at }
+    }
+}
+
+@derive(Copy)
+pub enum TypeWrapOp { Slice, Buf, View, Mut }
+
+pub enum TypeReadWork {
+    Wrap { op: TypeWrapOp }
+    Array { len: u32 }
+    Named { def: std.meta.Def, left: u64, args: Vec<std.meta.Ty> }
+    Tuple { left: u64, items: Vec<std.meta.Ty> }
+    Binders { left: u64, items: Vec<std.meta.Binder>, is_fn: bool, has_ceiling: bool }
+    BinderFinish { tag: u8 }
+    ClosureFinish { params: Vec<std.meta.Binder>, has_ceiling: bool }
+    FnFinish { params: Vec<std.meta.Binder> }
+}
+
+/// A type that is not a parameter's own: it writes no ceiling, at its root or below.
+pub fn read_type(bs: [u8], mut r: Reader, mut d: blood.Def) -> std.meta.Ty fails { Unsupported, Malformed } {
+    let at = r.at
+    let saw_ceiling = false
+    let ty = read_type_any(bs, mut r, mut d, false, mut saw_ceiling)?
+    if saw_ceiling { fail Malformed { at } }
+    ty
+}
+
+/// A parameter's binder, whose type alone may be a closure type with a ceiling: its root, and
+/// nothing under it. `read_params` then holds the ceiling's indices to its list.
+priv fn read_param_binder_tagged(bs: [u8], mut r: Reader, mut d: blood.Def, allow_defaults: bool) -> (std.meta.Binder, bool) fails { Unsupported, Malformed } {
+    let at = r.at
+    let tag = read_le(bs, mut r, 1)?.to_u8()
+    if (tag & 248u8) != 0u8 || (tag & 3u8) > BINDER_TAG_MOVE { fail Malformed { at } }
+    let base = tag & 3u8
+    let has_default = (tag & BINDER_HAS_DEFAULT) != 0u8
+    if has_default && (!allow_defaults || base == BINDER_TAG_MUT) { fail Malformed { at } }
+    let saw_inner_ceiling = false
+    let ty = read_type_any(bs, mut r, mut d, true, mut saw_inner_ceiling)?
+    if saw_inner_ceiling { fail Malformed { at } }
+    (binder_from_tag(base, ty, at)?, has_default)
+}
+
+@inline
+priv fn push_ty_node(mut d: blood.Def, move node: std.meta.TyNode) -> std.meta.Ty {
+    let id = d.types.len(); d.types.push(move node); std.meta.Ty { id }
+}
+
+@inline
+priv fn wrap_ty_node(op: TypeWrapOp, elem: std.meta.Ty) -> std.meta.TyNode {
+    match op {
+        TypeWrapOp.Slice => std.meta.TyNode.Slice { elem }
+        TypeWrapOp.Buf => std.meta.TyNode.Buf { elem }
+        TypeWrapOp.View => std.meta.TyNode.View { elem }
+        TypeWrapOp.Mut => std.meta.TyNode.Mut { elem }
+    }
+}
+
+/// Decode a leaf `TyNode` directly without allocating stack frames, or return `None` for compound tags.
+priv fn try_read_leaf_ty(tag: u8, bs: [u8], mut r: Reader, mut d: blood.Def) -> Option<std.meta.Ty> fails { Unsupported, Malformed } {
+    match tag {
+        TY_TAG_UNIT => Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Unit) }
+        TY_TAG_BOOL => Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Bool) }
+        TY_TAG_SCALAR => { let kind = read_scalar_wire(bs, mut r)?; Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Scalar { kind }) } }
+        TY_TAG_STR => Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Str) }
+        TY_TAG_VARIANT => {
+            let target = read_ref(bs, mut r, mut d)?
+            let variant = member_read_ident(bs, mut r)?
+            Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Variant { target, variant }) }
+        }
+        TY_TAG_PARAM => {
+            let n = read_le(bs, mut r, 4)?
+            if n >= r.type_params { fail Malformed { at: r.at - 4 } }
+            Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Param { index: n.to_u32() }) }
+        }
+        TY_TAG_ANY => { let target = read_ref(bs, mut r, mut d)?; Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Any { target }) } }
+        TY_TAG_SIMD => {
+            let lane = read_scalar_wire(bs, mut r)?
+            let w = read_le(bs, mut r, 4)?
+            if w == 0 { fail Malformed { at: r.at - 4 } }
+            Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Simd { lane, width: w.to_u32() }) }
+        }
+        TY_TAG_TEXT => { let form = read_text_form_wire(bs, mut r)?; Option.Some { value: push_ty_node(mut d, move std.meta.TyNode.Text { form }) } }
+        _ => Option.None
+    }
+}
+
+/// Returns `true` when the next step must immediately read a child `Ty` (tail call).
+priv fn push_compound_ty(tag: u8, tag_at: u64, bs: [u8], mut r: Reader, mut d: blood.Def, mut work: Vec<TypeReadWork>, mut tys: Vec<std.meta.Ty>) -> bool fails { Unsupported, Malformed } {
+    match tag {
+        TY_TAG_NAMED => {
+            let def = read_ref(bs, mut r, mut d)?
+            let n = compound_count(bs, mut r)?
+            if n == 0 { tys.push(push_ty_node(mut d, move std.meta.TyNode.Named { def, args: [] })); false }
+            else {
+                work.push(TypeReadWork.Named { def, left: n - 1, args: Vec.with_capacity<std.meta.Ty>(wire_cap(n)) })
+                true
+            }
+        }
+        TY_TAG_SLICE => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.Slice }); true }
+        TY_TAG_ARRAY => {
+            // Length 0 is a real zero-sized array (`[T; 0]`), not a slice and not an absence.
+            let n = read_le(bs, mut r, 4)?
+            work.push(TypeReadWork.Array { len: n.to_u32() }); true
+        }
+        TY_TAG_TUPLE => {
+            let at = r.at; let n = compound_count(bs, mut r)?
+            if n == 0 { fail Malformed { at } }
+            work.push(TypeReadWork.Tuple { left: n - 1, items: Vec.with_capacity<std.meta.Ty>(wire_cap(n)) })
+            true
+        }
+        TY_TAG_CLOSURE | TY_TAG_FN | TY_TAG_CLOSURE_FROM => {
+            let is_fn = tag == TY_TAG_FN
+            let has_ceiling = tag == TY_TAG_CLOSURE_FROM
+            let n = compound_count(bs, mut r)?
+            if n == 0 {
+                if is_fn { work.push(TypeReadWork.FnFinish { params: [] }) }
+                else { work.push(TypeReadWork.ClosureFinish { params: [], has_ceiling }) }
+            } else {
+                let bat = r.at; let btag = read_le(bs, mut r, 1)?.to_u8()
+                if btag > BINDER_TAG_MOVE { fail Malformed { at: bat } }
+                work.push(TypeReadWork.Binders { left: n - 1, items: Vec.with_capacity<std.meta.Binder>(wire_cap(n)), is_fn, has_ceiling })
+                work.push(TypeReadWork.BinderFinish { tag: btag })
+            }
+            true
+        }
+        TY_TAG_BUF => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.Buf }); true }
+        TY_TAG_VIEW => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.View }); true }
+        TY_TAG_MUT => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.Mut }); true }
+        _ => fail Malformed { at: tag_at }
+    }
+}
+
+/// Postorder stackless type reader (no call-stack recursion). Sets `bad_ceiling` when a
+/// `ClosureFrom` appears anywhere (or below the root when `allow_root_ceiling` is true).
+priv fn read_type_any(bs: [u8], mut r: Reader, mut d: blood.Def, allow_root_ceiling: bool, mut bad_ceiling: bool) -> std.meta.Ty fails { Unsupported, Malformed } {
+    let first_at = r.at
+    let first_tag = read_le(bs, mut r, 1)?.to_u8()
+    if try_read_leaf_ty(first_tag, bs, mut r, mut d)? is .Some(value) { return value }
+    if first_tag == TY_TAG_NAMED {
+        let def = read_ref(bs, mut r, mut d)?
+        let n = compound_count(bs, mut r)?
+        if n == 0 { return push_ty_node(mut d, move std.meta.TyNode.Named { def, args: [] }) }
+        if n == 1 {
+            let a_at = r.at
+            let a_tag = read_le(bs, mut r, 1)?.to_u8()
+            if try_read_leaf_ty(a_tag, bs, mut r, mut d)? is .Some(arg0) {
+                return push_ty_node(mut d, move std.meta.TyNode.Named { def, args: [arg0] })
+            }
+            if a_tag == TY_TAG_NAMED {
+                let adef = read_ref(bs, mut r, mut d)?
+                let an = compound_count(bs, mut r)?
+                if an == 0 {
+                    let arg0 = push_ty_node(mut d, move std.meta.TyNode.Named { def: adef, args: [] })
+                    return push_ty_node(mut d, move std.meta.TyNode.Named { def, args: [arg0] })
+                }
+                let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
+                let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
+                work.push(TypeReadWork.Named { def, left: 0, args: Vec.with_capacity<std.meta.Ty>(1) })
+                work.push(TypeReadWork.Named { def: adef, left: an - 1, args: Vec.with_capacity<std.meta.Ty>(wire_cap(an)) })
+                return read_type_loop(true, 2, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
+            }
+            let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
+            let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
+            work.push(TypeReadWork.Named { def, left: 0, args: Vec.with_capacity<std.meta.Ty>(1) })
+            let have_ty = push_compound_ty(a_tag, a_at, bs, mut r, mut d, mut work, mut tys)?
+            let init_depth: u64 = if have_ty { 2 } else { 1 }
+            return read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
+        }
+        let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
+        let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
+        work.push(TypeReadWork.Named { def, left: n - 1, args: Vec.with_capacity<std.meta.Ty>(wire_cap(n)) })
+        return read_type_loop(true, 1, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
+    }
+    if first_tag == TY_TAG_SLICE || first_tag == TY_TAG_BUF || first_tag == TY_TAG_VIEW || first_tag == TY_TAG_MUT {
+        let op = if first_tag == TY_TAG_SLICE { TypeWrapOp.Slice } else if first_tag == TY_TAG_BUF { TypeWrapOp.Buf } else if first_tag == TY_TAG_VIEW { TypeWrapOp.View } else { TypeWrapOp.Mut }
+        let e_at = r.at
+        let e_tag = read_le(bs, mut r, 1)?.to_u8()
+        if try_read_leaf_ty(e_tag, bs, mut r, mut d)? is .Some(elem) {
+            return push_ty_node(mut d, move wrap_ty_node(op, elem))
+        }
+        let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
+        let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
+        work.push(TypeReadWork.Wrap { op })
+        let have_ty = push_compound_ty(e_tag, e_at, bs, mut r, mut d, mut work, mut tys)?
+        let init_depth: u64 = if have_ty { 2 } else { 1 }
+        return read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
+    }
+    let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
+    let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
+    let have_ty = push_compound_ty(first_tag, first_at, bs, mut r, mut d, mut work, mut tys)?
+    let init_depth: u64 = if have_ty { 1 } else { 0 }
+    read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
+}
+
+priv fn read_type_loop(init_have_ty: bool, init_depth: u64, bs: [u8], mut r: Reader, mut d: blood.Def, allow_root_ceiling: bool, mut bad_ceiling: bool, mut work: Vec<TypeReadWork>, mut tys: Vec<std.meta.Ty>) -> std.meta.Ty fails { Unsupported, Malformed } {
+    let binders: Vec<std.meta.Binder> = []
+    let have_ty = init_have_ty
+    let depth = init_depth
+    loop {
+        if have_ty {
+            let tag_at = r.at
+            let tag = read_le(bs, mut r, 1)?.to_u8()
+            match try_read_leaf_ty(tag, bs, mut r, mut d)? {
+                .Some(value) => { tys.push(value); have_ty = false }
+                .None => {
+                    let deeper = push_compound_ty(tag, tag_at, bs, mut r, mut d, mut work, mut tys)?
+                    if deeper {
+                        if depth >= MAX_WIRE_DEPTH { fail Malformed { at: tag_at } }
+                        depth += 1
+                    }
+                    have_ty = deeper
+                }
+            }
+            continue
+        }
+        let job = work.pop() ?? break
+        match job {
+            TypeReadWork.Wrap { op } => {
+                let elem = tys.pop() ?? fail Malformed { at: r.at }
+                tys.push(push_ty_node(mut d, move wrap_ty_node(op, elem)))
+                depth -= 1
+            }
+            TypeReadWork.Array { len } => {
+                let elem = tys.pop() ?? fail Malformed { at: r.at }
+                tys.push(push_ty_node(mut d, move std.meta.TyNode.Array { len, elem }))
+                depth -= 1
+            }
+            TypeReadWork.Named { def, left, args } => {
+                let item = tys.pop() ?? fail Malformed { at: r.at }
+                args.push(item)
+                if left == 0 {
+                    tys.push(push_ty_node(mut d, move std.meta.TyNode.Named { def, args }))
+                    depth -= 1
+                } else { work.push(TypeReadWork.Named { def, left: left - 1, args }); have_ty = true }
+            }
+            TypeReadWork.Tuple { left, items } => {
+                let item = tys.pop() ?? fail Malformed { at: r.at }
+                items.push(item)
+                if left == 0 {
+                    tys.push(push_ty_node(mut d, move std.meta.TyNode.Tuple { items }))
+                    depth -= 1
+                } else { work.push(TypeReadWork.Tuple { left: left - 1, items }); have_ty = true }
+            }
+            TypeReadWork.BinderFinish { tag } => {
+                let ty = tys.pop() ?? fail Malformed { at: r.at }
+                binders.push(binder_from_tag(tag, ty, r.at)?)
+            }
+            TypeReadWork.Binders { left, items, is_fn, has_ceiling } => {
+                let b = binders.pop() ?? fail Malformed { at: r.at }
+                items.push(b)
+                if left == 0 {
+                    if is_fn { work.push(TypeReadWork.FnFinish { params: items }) }
+                    else { work.push(TypeReadWork.ClosureFinish { params: items, has_ceiling }) }
+                } else {
+                    let bat = r.at; let btag = read_le(bs, mut r, 1)?.to_u8()
+                    if btag > BINDER_TAG_MOVE { fail Malformed { at: bat } }
+                    work.push(TypeReadWork.Binders { left: left - 1, items, is_fn, has_ceiling })
+                    work.push(TypeReadWork.BinderFinish { tag: btag })
+                }
+                have_ty = true
+            }
+            TypeReadWork.ClosureFinish { params, has_ceiling } => {
+                let ret = tys.pop() ?? fail Malformed { at: r.at }
+                let forwards_fails = nominal_flag(bs, mut r)?
+                let ct = std.meta.ClosureType { params, ret, forwards_fails }
+                if has_ceiling {
+                    let cat = r.at
+                    let from = read_from_clause(bs, mut r, CEILING_ARITY)?
+                    if from.rows.len() == 0 { fail Malformed { at: cat } }
+                    if !allow_root_ceiling || work.len() != 0 { bad_ceiling = true }
+                    tys.push(push_ty_node(mut d, move std.meta.TyNode.ClosureFrom { ty: ct, from }))
+                } else {
+                    tys.push(push_ty_node(mut d, move std.meta.TyNode.Closure { ty: ct }))
+                }
+                depth -= 1
+            }
+            TypeReadWork.FnFinish { params } => {
+                let ret = tys.pop() ?? fail Malformed { at: r.at }
+                let from = read_from_clause(bs, mut r, params.len())?
+                tys.push(push_ty_node(mut d, move std.meta.TyNode.Fn { ty: std.meta.FnType { params, ret, from } }))
+                depth -= 1
+            }
+        }
+        continue
+    }
+    if tys.len() != 1 { fail Malformed { at: r.at } }
+    tys.pop() ?? fail Malformed { at: r.at }
+}
+
+@derive(Copy)
+pub enum TypePutWork {
+    Ty { id: u64, depth: u64 }
+    TySeq { parent: u64, next: u64, depth: u64 }
+    BinderSeq { parent: u64, next: u64, depth: u64 }
+    Bool { b: bool }
+    ClosureCeiling { parent: u64 }
+    FnFrom { parent: u64 }
+}
+
+/// A type that is not a parameter's own: it writes no ceiling, at its root or below.
+pub fn put_type(d: blood.Def, ty: std.meta.Ty, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_type_any(d, def_type_params(d), ty, false, mut out)?
+}
+
+@inline
+priv fn put_type_with(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_type_any(d, type_param_count, ty, false, mut out)?
+}
+
+/// A parameter's binder, whose type alone may be a closure type with a ceiling
+/// (`read_param_binder_tagged`).
+priv fn put_param_binder_with(d: blood.Def, type_param_count: u64, x: std.meta.Binder, has_default: bool, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    let tag_at = out.len()
+    let tid = put_binder_tag_ty(x, mut out)
+    if has_default {
+        if out[tag_at] == BINDER_TAG_MUT { fail Malformed { at: tag_at } }
+        out[tag_at] = out[tag_at] | BINDER_HAS_DEFAULT
+    }
+    put_type_any(d, type_param_count, std.meta.Ty { id: tid }, true, mut out)?
+}
+
+priv fn put_param_binder(d: blood.Def, type_param_count: u64, x: std.meta.Binder, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    put_param_binder_with(d, type_param_count, x, false, mut out)?
+}
+
+@inline
+priv fn put_binder_tag_ty(b: std.meta.Binder, mut out: Vec<u8>) -> u64 {
+    match b {
+        std.meta.Binder.View { ty } => { out.push(BINDER_TAG_VIEW); ty.id }
+        std.meta.Binder.Mut { ty } => { out.push(BINDER_TAG_MUT); ty.id }
+        std.meta.Binder.Move { ty } => { out.push(BINDER_TAG_MOVE); ty.id }
+    }
+}
+
+priv fn try_put_leaf_ty(d: blood.Def, type_param_count: u64, id: u64, mut out: Vec<u8>) -> bool fails { Unsupported, Malformed } {
+    match d.types[id] {
+        std.meta.TyNode.Unit => { out.push(TY_TAG_UNIT); true }
+        std.meta.TyNode.Bool => { out.push(TY_TAG_BOOL); true }
+        std.meta.TyNode.Scalar { kind } => { out.push(TY_TAG_SCALAR); out.push(WireOrdinal_for_scalar_tag(kind).to_u8()); true }
+        std.meta.TyNode.Str => { out.push(TY_TAG_STR); true }
+        std.meta.TyNode.Named { def, args } if args.len() == 0 => {
+            out.push(TY_TAG_NAMED); put_ref_use(d, def, false, mut out)?; put_le(mut out, 0, 4); true
+        }
+        std.meta.TyNode.Variant { target, variant } => {
+            out.push(TY_TAG_VARIANT); put_ref_use(d, target, false, mut out)?; member_put_ident(mut out, variant)?; true
+        }
+        std.meta.TyNode.Param { index } => {
+            out.push(TY_TAG_PARAM)
+            if index.to_u64() >= type_param_count { fail Malformed { at: out.len() } }
+            put_le(mut out, index.to_u64(), 4); true
+        }
+        std.meta.TyNode.Any { target } => { out.push(TY_TAG_ANY); put_ref_use(d, target, false, mut out)?; true }
+        std.meta.TyNode.Simd { lane, width } => {
+            out.push(TY_TAG_SIMD); out.push(WireOrdinal_for_scalar_tag(lane).to_u8())
+            if width == 0 { fail Malformed { at: out.len() } }
+            put_le(mut out, width.to_u64(), 4); true
+        }
+        std.meta.TyNode.Text { form } => { out.push(TY_TAG_TEXT); out.push(WireOrdinal_for_text_form_tag(form).to_u8()); true }
+        _ => false
+    }
+}
+
+priv fn try_put_wrap_ty(d: blood.Def, type_param_count: u64, ntypes: u64, tag: u8, elem: std.meta.Ty, mut out: Vec<u8>) -> bool fails { Unsupported, Malformed } {
+    if elem.id >= ntypes { return false }
+    let saved = out.len(); out.push(tag)
+    if try_put_leaf_ty(d, type_param_count, elem.id, mut out)? { return true }
+    out.truncate(saved); false
+}
+
+/// Fast path for 0-level or 1-level wrapper/single-arg `Named` types without allocating a work stack.
+priv fn try_put_shallow_ty(d: blood.Def, type_param_count: u64, ntypes: u64, id: u64, mut out: Vec<u8>) -> bool fails { Unsupported, Malformed } {
+    if ntypes <= 1 { return false }
+    match d.types[id] {
+        std.meta.TyNode.Named { def, args } if args.len() == 1 && args[0].id < ntypes => {
+            let aid = args[0].id
+            let is_leaf = match d.types[aid] {
+                std.meta.TyNode.Unit | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } | std.meta.TyNode.Str
+                | std.meta.TyNode.Variant { .. } | std.meta.TyNode.Param { .. } | std.meta.TyNode.Any { .. }
+                | std.meta.TyNode.Simd { .. } | std.meta.TyNode.Text { .. } => true
+                std.meta.TyNode.Named { args: sub, .. } => sub.len() == 0
+                _ => false
+            }
+            if is_leaf {
+                out.push(TY_TAG_NAMED); put_ref_use(d, def, false, mut out)?; put_le(mut out, 1, 4)
+                let _ = try_put_leaf_ty(d, type_param_count, aid, mut out)?
+                return true
+            }
+            false
+        }
+        std.meta.TyNode.Slice { elem } => try_put_wrap_ty(d, type_param_count, ntypes, TY_TAG_SLICE, elem, mut out)?
+        std.meta.TyNode.Buf { elem } => try_put_wrap_ty(d, type_param_count, ntypes, TY_TAG_BUF, elem, mut out)?
+        std.meta.TyNode.View { elem } => try_put_wrap_ty(d, type_param_count, ntypes, TY_TAG_VIEW, elem, mut out)?
+        std.meta.TyNode.Mut { elem } => try_put_wrap_ty(d, type_param_count, ntypes, TY_TAG_MUT, elem, mut out)?
+        _ => false
+    }
+}
+
+/// Stackless type writer; depth counts active compound type ancestors (capped at `MAX_WIRE_DEPTH`
+/// and `d.types.len()` for cycle termination) so DAG sharing only fails when a path exceeds the cap.
+/// `own`: the root may write a ceiling. Nothing under a root ever may.
+priv fn put_type_any(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, own: bool, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+    let ntypes = d.types.len()
+    if ty.id >= ntypes { fail Malformed { at: ty.id } }
+    if try_put_leaf_ty(d, type_param_count, ty.id, mut out)? { return () }
+    if try_put_shallow_ty(d, type_param_count, ntypes, ty.id, mut out)? { return () }
+    let max_depth = if ntypes < MAX_WIRE_DEPTH { ntypes } else { MAX_WIRE_DEPTH }
+    let work: Vec<TypePutWork> = Vec.with_capacity<TypePutWork>(8)
+    let cur_id = ty.id
+    let cur_depth: u64 = 0
+    let have_ty = true
+    loop {
+        if have_ty {
+            have_ty = false
+            let id = cur_id; let depth = cur_depth
+            if id >= ntypes { fail Malformed { at: id } }
+            if d.types[id] is std.meta.TyNode.ClosureFrom && !(own && depth == 0) { fail Malformed { at: out.len() } }
+            if try_put_leaf_ty(d, type_param_count, id, mut out)? { continue }
+            if depth >= max_depth { fail Unsupported { what: "type nesting limit" } }
+            let nd = depth + 1
+            match d.types[id] {
+                std.meta.TyNode.Named { def, args } => {
+                    out.push(TY_TAG_NAMED); put_ref_use(d, def, false, mut out)?; nominal_put_count(mut out, args.len())?
+                    if args.len() > 0 {
+                        if args.len() > 1 { work.push(TypePutWork.TySeq { parent: id, next: 1, depth: nd }) }
+                        cur_id = args[0].id; cur_depth = nd; have_ty = true
+                    }
+                }
+                std.meta.TyNode.Slice { elem } => { out.push(TY_TAG_SLICE); cur_id = elem.id; cur_depth = nd; have_ty = true }
+                std.meta.TyNode.Array { len, elem } => {
+                    // A zero-sized array writes length 0: `[T; 0]` is a type (and the one an
+                    // empty array literal takes), so refusing it turned `let e: [u64; 0] = []`
+                    // into `internal_error: direct seal encode` at load.
+                    out.push(TY_TAG_ARRAY)
+                    put_le(mut out, len.to_u64(), 4); cur_id = elem.id; cur_depth = nd; have_ty = true
+                }
+                std.meta.TyNode.Tuple { items } => {
+                    out.push(TY_TAG_TUPLE)
+                    if items.len() == 0 { fail Malformed { at: out.len() } }
+                    nominal_put_count(mut out, items.len())?
+                    if items.len() > 1 { work.push(TypePutWork.TySeq { parent: id, next: 1, depth: nd }) }
+                    cur_id = items[0].id; cur_depth = nd; have_ty = true
+                }
+                std.meta.TyNode.Closure { ty: ct } => {
+                    out.push(TY_TAG_CLOSURE); nominal_put_count(mut out, ct.params.len())?
+                    work.push(TypePutWork.Bool { b: ct.forwards_fails })
+                    if ct.params.len() > 0 {
+                        work.push(TypePutWork.Ty { id: ct.ret.id, depth: nd })
+                        work.push(TypePutWork.BinderSeq { parent: id, next: 0, depth: nd })
+                    } else { cur_id = ct.ret.id; cur_depth = nd; have_ty = true }
+                }
+                std.meta.TyNode.Buf { elem } => { out.push(TY_TAG_BUF); cur_id = elem.id; cur_depth = nd; have_ty = true }
+                std.meta.TyNode.Fn { ty: ft } => {
+                    out.push(TY_TAG_FN); nominal_put_count(mut out, ft.params.len())?
+                    work.push(TypePutWork.FnFrom { parent: id })
+                    if ft.params.len() > 0 {
+                        work.push(TypePutWork.Ty { id: ft.ret.id, depth: nd })
+                        work.push(TypePutWork.BinderSeq { parent: id, next: 0, depth: nd })
+                    } else { cur_id = ft.ret.id; cur_depth = nd; have_ty = true }
+                }
+                std.meta.TyNode.View { elem } => { out.push(TY_TAG_VIEW); cur_id = elem.id; cur_depth = nd; have_ty = true }
+                std.meta.TyNode.Mut { elem } => { out.push(TY_TAG_MUT); cur_id = elem.id; cur_depth = nd; have_ty = true }
+                std.meta.TyNode.ClosureFrom { ty: ct, from } => {
+                    out.push(TY_TAG_CLOSURE_FROM)
+                    if from.rows.len() == 0 { fail Malformed { at: out.len() } }
+                    nominal_put_count(mut out, ct.params.len())?
+                    work.push(TypePutWork.ClosureCeiling { parent: id })
+                    work.push(TypePutWork.Bool { b: ct.forwards_fails })
+                    if ct.params.len() > 0 {
+                        work.push(TypePutWork.Ty { id: ct.ret.id, depth: nd })
+                        work.push(TypePutWork.BinderSeq { parent: id, next: 0, depth: nd })
+                    } else { cur_id = ct.ret.id; cur_depth = nd; have_ty = true }
+                }
+                _ => fail Unsupported { what: "builder-only type" }
+            }
+            continue
+        }
+        let job = work.pop() ?? break ()
+        match job {
+            TypePutWork.Ty { id, depth } => { cur_id = id; cur_depth = depth; have_ty = true }
+            TypePutWork.TySeq { parent, next, depth } => {
+                match d.types[parent] {
+                    std.meta.TyNode.Named { args, .. } => if next < args.len() {
+                        if next + 1 < args.len() { work.push(TypePutWork.TySeq { parent, next: next + 1, depth }) }
+                        cur_id = args[next].id; cur_depth = depth; have_ty = true
+                    }
+                    std.meta.TyNode.Tuple { items } => if next < items.len() {
+                        if next + 1 < items.len() { work.push(TypePutWork.TySeq { parent, next: next + 1, depth }) }
+                        cur_id = items[next].id; cur_depth = depth; have_ty = true
+                    }
+                    _ => fail Malformed { at: out.len() }
+                }
+            }
+            TypePutWork.BinderSeq { parent, next, depth } => {
+                match d.types[parent] {
+                    std.meta.TyNode.Closure { ty: ct } | std.meta.TyNode.ClosureFrom { ty: ct, .. } => if next < ct.params.len() {
+                        if next + 1 < ct.params.len() { work.push(TypePutWork.BinderSeq { parent, next: next + 1, depth }) }
+                        cur_id = put_binder_tag_ty(ct.params[next], mut out); cur_depth = depth; have_ty = true
+                    }
+                    std.meta.TyNode.Fn { ty: ft } => if next < ft.params.len() {
+                        if next + 1 < ft.params.len() { work.push(TypePutWork.BinderSeq { parent, next: next + 1, depth }) }
+                        cur_id = put_binder_tag_ty(ft.params[next], mut out); cur_depth = depth; have_ty = true
+                    }
+                    _ => fail Malformed { at: out.len() }
+                }
+            }
+            TypePutWork.Bool { b } => put_flag(mut out, b)
+            TypePutWork.ClosureCeiling { parent } => match d.types[parent] {
+                std.meta.TyNode.ClosureFrom { from, .. } => put_from_clause(from, CEILING_ARITY, mut out)?
+                _ => fail Malformed { at: out.len() }
+            }
+            TypePutWork.FnFrom { parent } => match d.types[parent] {
+                std.meta.TyNode.Fn { ty: ft } => put_from_clause(ft.from, ft.params.len(), mut out)?
+                _ => fail Malformed { at: out.len() }
+            }
+        }
+        continue
+    }
+}

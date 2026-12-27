@@ -1,0 +1,210 @@
+/// Public API for `pkg/snappy`: pure-Blood, zero-`unsafe` Snappy raw block and framing format
+/// (`.sz`, 2013-10-25 spec) compression and decompression with masked CRC-32C checksums and
+/// bounded decoding.
+namespace snappy
+
+/// Default hard cap on decoded output (64 MiB), matching `pkg/lz4`, `pkg/brotli`, and
+/// `std.compress.zstd`.
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864u64
+
+/// Maximum uncompressed length representable by the raw Snappy 32-bit varint preamble (`2^32 - 1`).
+pub const MAX_RAW_INPUT: u64 = 0xffff_ffffu64
+
+/// Maximum uncompressed payload bytes in a single Snappy framed stream chunk (`64 KiB`, spec §4.2–4.3).
+pub const MAX_FRAME_CHUNK: u64 = 65_536u64
+
+/// Canonical 10-byte Snappy framed stream identifier chunk (`0xff`, length `6`, `"sNaPpY"`).
+pub const FRAME_STREAM_IDENTIFIER: [u8; 10] = [
+    0xffu8, 0x06u8, 0x00u8, 0x00u8, 0x73u8, 0x4eu8, 0x61u8, 0x50u8, 0x70u8, 0x59u8,
+]
+
+/// Why Snappy compression or decompression failed.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated,
+    Corrupt,
+    OutputTooLarge,
+    BadMagic,
+    UnsupportedChunk,
+    ChecksumMismatch,
+}
+
+/// Reusable scratch buffers for allocation-free steady-state Snappy compression.
+pub struct CompressScratch {
+    priv table: buf<u16>
+    priv tmp: buf<u8>
+}
+
+/// Allocates an empty reusable compression scratch state (buffers grow lazily on first use).
+pub fn CompressScratch.new() -> CompressScratch {
+    CompressScratch {
+        table: std.buf.new<u16>(),
+        tmp: std.buf.new<u8>(),
+    }
+}
+
+/// Reusable scratch buffer for allocation-free steady-state Snappy decompression.
+pub struct DecompressScratch {
+    priv work: buf<u8>
+}
+
+/// Allocates an empty reusable decompression scratch state.
+pub fn DecompressScratch.new() -> DecompressScratch {
+    DecompressScratch { work: std.buf.new<u8>() }
+}
+
+/// Applies the Snappy framing format checksum mask (`((crc >> 15) | (crc << 17)) + 0xa282ead8`).
+@inline(always)
+@overflow(wrap)
+pub fn mask_checksum(crc: u32) -> u32 {
+    ((crc >> 15u32) | (crc << 17u32)) + 0xa282_ead8u32
+}
+
+/// Reverses [[mask_checksum]] back to the raw CRC-32C value.
+@inline(always)
+@overflow(wrap)
+pub fn unmask_checksum(masked: u32) -> u32 {
+    let rot: u32 = masked - 0xa282_ead8u32
+    (rot >> 17u32) | (rot << 15u32)
+}
+
+/// Computes the masked Castagnoli CRC-32C used by Snappy framing format chunks via [[std.hash.crc32c]].
+@inline(always)
+pub fn masked_crc32c(data: [u8]) -> u32 {
+    mask_checksum(std.hash.crc32c(data))
+}
+
+/// Worst-case compressed byte length for a raw Snappy block of `input_len` bytes, matching
+/// Google Snappy's `MaxCompressedLength` (`32 + input_len + input_len / 6`, or `0` if
+/// `input_len > MAX_RAW_INPUT`).
+pub fn compress_bound(input_len: u64) -> u64 {
+    if input_len > MAX_RAW_INPUT { return 0u64 }
+    32u64 + input_len + input_len / 6u64
+}
+
+/// Reads the declared uncompressed byte length from a raw Snappy stream's leading 32-bit varint
+/// without decompressing the body.
+pub fn uncompressed_length(src: [u8]) -> u64 fails { Error } {
+    let (ulen, _): (u64, u64) = read_varint32(src)?
+    ulen
+}
+
+/// Compresses `src` into `dst[0..]` in the raw Snappy format using reusable `scratch`, returning
+/// the number of compressed bytes written. Fails with `Error.OutputTooLarge` if `src.len() > MAX_RAW_INPUT`
+/// or `dst` is too small.
+pub fn compress_slice(src: [u8], mut dst: [u8], mut scratch: CompressScratch) -> u64 fails { Error } {
+    let wrote: u64 = compress_raw_try(src, mut dst, mut scratch)
+    if wrote == OVERFLOW_SENTINEL { fail Error.OutputTooLarge }
+    wrote
+}
+
+/// Compresses `src` in the raw Snappy format, appending onto `out` using reusable `scratch` and
+/// returning the number of compressed bytes appended.
+pub fn compress_into(src: [u8], mut scratch: CompressScratch, mut out: Vec<u8>) -> u64 fails { Error } {
+    let bound: u64 = compress_bound(src.len)
+    if bound == 0u64 { fail Error.OutputTooLarge }
+    ensure_tmp(mut scratch, bound)
+    let tmp_buf: buf<u8> = std.mem.replace<buf<u8>>(mut scratch.tmp, std.buf.new<u8>())
+    defer { scratch.tmp = move tmp_buf }
+    let wrote: u64 = {
+        let ts: [u8] = tmp_buf.slice_u8_mut(0u64, bound)
+        compress_slice(src, mut ts, mut scratch)?
+    }
+    out.push_bytes(tmp_buf.slice_u8(0u64, wrote))
+    wrote
+}
+
+/// Compresses `src` into a fresh `Vec<u8>` in the raw Snappy format.
+pub fn compress(src: [u8]) -> Vec<u8> fails { Error } {
+    let bound: u64 = compress_bound(src.len)
+    if bound == 0u64 { fail Error.OutputTooLarge }
+    let sc: CompressScratch = CompressScratch.new()
+    let out: Vec<u8> = Vec.with_capacity_u8(bound)
+    let _ = compress_into(src, mut sc, mut out)?
+    out
+}
+
+/// Decompresses a raw Snappy block `src` directly into `dst[0..]`, returning decoded bytes written.
+/// Fails with `Error.OutputTooLarge` when `dst.len()` is smaller than the declared uncompressed
+/// length. Never writes past `target_len` (strictly within `dst[0..target_len]`).
+pub fn decompress_slice(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    decompress_raw_slice(src, mut dst)?
+}
+
+/// Decompresses a raw Snappy block `src` onto the end of `out` using reusable `scratch`, bounded
+/// by `max_out`. Rejects impossible declared expansion ratios before allocating when the declared
+/// length exceeds 4,096 bytes (smaller declarations still obey `max_out`), and restores `out.len()`
+/// on any error.
+pub fn decompress_with_scratch_into(
+    src: [u8], max_out: u64, mut scratch: DecompressScratch, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    let (target_len, body_pos): (u64, u64) = parse_and_check_raw_header(src, max_out)?
+    if target_len == 0u64 {
+        if body_pos != src.len() { fail Error.Corrupt }
+        return 0u64
+    }
+    ensure_work(mut scratch, target_len)
+    let work_buf: buf<u8> = std.mem.replace<buf<u8>>(mut scratch.work, std.buf.new<u8>())
+    defer { scratch.work = move work_buf }
+    let wrote: u64 = {
+        let ws: [u8] = work_buf.slice_u8_mut(0u64, target_len)
+        decompress_raw_body(src, body_pos, target_len, mut ws)?
+    }
+    out.push_bytes(work_buf.slice_u8(0u64, wrote))
+    wrote
+}
+
+/// Decompresses a raw Snappy block `src` onto the end of `out`, bounded by `max_out`.
+/// Rejects impossible declared expansion ratios before allocating when the declared length exceeds
+/// 4,096 bytes (smaller declarations still obey `max_out`), and restores `out.len()` on error.
+pub fn decompress_into(src: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    let (target_len, body_pos): (u64, u64) = parse_and_check_raw_header(src, max_out)?
+    if target_len == 0u64 {
+        if body_pos != src.len() { fail Error.Corrupt }
+        return 0u64
+    }
+    let wrote: u64 = out.write_zeroed_u8(target_len, |mut dst: [u8]| -> u64 {
+        decompress_raw_body(src, body_pos, target_len, mut dst)?
+    })
+    wrote
+}
+
+/// Decompresses a raw Snappy block `src` into a fresh `Vec<u8>`, bounded by `max_out`.
+pub fn decompress(src: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let _ = decompress_into(src, max_out, mut out)?
+    out
+}
+
+/// Compresses `src` into a fresh Snappy framed stream `Vec<u8>`.
+pub fn compress_frame(src: [u8]) -> Vec<u8> {
+    let sc: CompressScratch = CompressScratch.new()
+    let out: Vec<u8> = Vec.new<u8>()
+    let _ = compress_frame_with_scratch_into(src, mut sc, mut out)
+    out
+}
+
+/// Appends one Snappy framed stream containing `src` onto `out`, returning bytes written.
+pub fn compress_frame_into(src: [u8], mut out: Vec<u8>) -> u64 {
+    let sc: CompressScratch = CompressScratch.new()
+    compress_frame_with_scratch_into(src, mut sc, mut out)
+}
+
+/// Decodes one or more concatenated Snappy framed streams from `src` onto `out`, bounded by
+/// `max_out` total appended bytes. Restores `out.len()` on error.
+pub fn decompress_frame_into(src: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let sc: DecompressScratch = DecompressScratch.new()
+    decompress_frame_with_scratch_into(src, max_out, mut sc, mut out)?
+}
+
+/// Decompresses one or more concatenated Snappy framed streams into a fresh `Vec<u8>`, bounded by
+/// `max_out`.
+pub fn decompress_frame(src: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let _ = decompress_frame_into(src, max_out, mut out)?
+    out
+}

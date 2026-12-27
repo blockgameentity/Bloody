@@ -1,0 +1,316 @@
+/// Lazy per-CFG caches shared across `compiler/lint/perf_rules/get_cloned.blood` and
+/// `compiler/lint/perf_rules.blood`: `GcOptionIndex` builds temp/local alias lists,
+/// `use_consumers`, `gc_temp_use_kinds`, `(op_blk, op_pos)`, and CFG CSR adjacency at most once
+/// per immutable CFG, and `PerfCopyCache` reuses `TypeGrants`, `TypeMemo`, the scratch
+/// `StackFrame` stack, and packed `Option<CopyBrief>` tags indexed by `TyId`.
+namespace blood.lint;
+
+/// Uncached slot marker for `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_UNSEEN: u8 = 0u8
+/// Cached `Option.None` entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_NONE: u8 = 1u8
+/// Cached `CopyKind.Bits` (`implicit_copy = false`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_BITS: u8 = 2u8
+/// Cached `CopyKind.Bits` (`implicit_copy = true`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_BITS_IMPLICIT: u8 = 3u8
+/// Cached `CopyKind.Owner` (`implicit_copy = false`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_OWNER: u8 = 4u8
+/// Cached `CopyKind.Owner` (`implicit_copy = true`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_OWNER_IMPLICIT: u8 = 5u8
+/// Cached `CopyKind.MoveOnly` (`implicit_copy = false`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_MOVE: u8 = 6u8
+/// Cached `CopyKind.MoveOnly` (`implicit_copy = true`) entry in `PerfCopyCache.briefs`.
+priv const PERF_BRIEF_MOVE_IMPLICIT: u8 = 7u8
+
+/// Lazy per-CFG cache for `query_copy_brief_lazy` (`TypeGrants`, `TypeMemo`, scratch stack, and
+/// packed `Option<CopyBrief>` tags indexed by `TyId`). Must stay scoped to one immutable `Cfg`.
+priv struct PerfCopyCache {
+    priv grants: Option<blood.own.TypeGrants> = Option<blood.own.TypeGrants>.None
+    priv memo: Option<blood.own.TypeMemo> = Option<blood.own.TypeMemo>.None
+    priv root: Vec<blood.own.StackFrame> = []
+    priv briefs: Vec<u8> = []
+}
+
+/// Pack `Option<CopyBrief>` into a nonzero `u8` tag for `PerfCopyCache.briefs`.
+priv fn perf_encode_copy_brief(brief: Option<CopyBrief>) -> u8 {
+    match brief {
+        Option.None => PERF_BRIEF_NONE
+        Option.Some(b) => match b.kind {
+            blood.own.CopyKind.Bits => if b.implicit_copy { PERF_BRIEF_BITS_IMPLICIT } else { PERF_BRIEF_BITS }
+            blood.own.CopyKind.Owner => if b.implicit_copy { PERF_BRIEF_OWNER_IMPLICIT } else { PERF_BRIEF_OWNER }
+            blood.own.CopyKind.MoveOnly => if b.implicit_copy { PERF_BRIEF_MOVE_IMPLICIT } else { PERF_BRIEF_MOVE }
+        }
+    }
+}
+
+/// Unpack a nonzero `u8` tag from `PerfCopyCache.briefs` into `Option<CopyBrief>`.
+priv fn perf_decode_copy_brief(tag: u8) -> Option<CopyBrief> {
+    if tag == PERF_BRIEF_BITS { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.Bits, implicit_copy: false }) }
+    else if tag == PERF_BRIEF_BITS_IMPLICIT { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.Bits, implicit_copy: true }) }
+    else if tag == PERF_BRIEF_OWNER { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.Owner, implicit_copy: false }) }
+    else if tag == PERF_BRIEF_OWNER_IMPLICIT { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.Owner, implicit_copy: true }) }
+    else if tag == PERF_BRIEF_MOVE { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.MoveOnly, implicit_copy: false }) }
+    else if tag == PERF_BRIEF_MOVE_IMPLICIT { Option<CopyBrief>.Some(CopyBrief { kind: blood.own.CopyKind.MoveOnly, implicit_copy: true }) }
+    else { Option<CopyBrief>.None }
+}
+
+/// Lazily resolve and cache `query_copy_brief_lazy` for `ty` in `g`, reusing `TypeGrants`,
+/// `TypeMemo`, and the scratch `StackFrame` stack across calls on the same immutable `Cfg`.
+priv fn perf_copy_brief_cached(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    ty: blood.TyId,
+    mut cache: PerfCopyCache,
+) -> Option<CopyBrief> {
+    let n = g.types.nodes.len()
+    let ti = blood.Ordinal.index(ty)
+    if ti >= n { return Option<CopyBrief>.None }
+    if fast_copy_brief(g.types, ti) is Option.Some(b) { return Option<CopyBrief>.Some(b) }
+    if cache.briefs.len() != n { cache.briefs = Vec.filled(n, PERF_BRIEF_UNSEEN) }
+    let cached = cache.briefs[ti]
+    if cached != PERF_BRIEF_UNSEEN { return perf_decode_copy_brief(cached) }
+    let grants = Option.take(mut cache.grants) ?? blood.own.type_grants(g.header.hash, g.types, subject.env, g.evidence, g.header.linear_params)
+    let res = query_copy_brief_lazy(grants, g.types, subject.env, mut cache.memo, mut cache.root, ty)
+    cache.grants = Option<blood.own.TypeGrants>.Some(move grants)
+    cache.briefs[ti] = perf_encode_copy_brief(res)
+    res
+}
+
+priv const GC_OPT_SWITCHED: u8 = 1u8
+priv const GC_OPT_BAD: u8 = 2u8
+priv const GC_OPT_HAS_FILL: u8 = 4u8
+
+priv const GC_LOC_HAS_BIND: u8 = 1u8
+priv const GC_LOC_MULTI_FILL: u8 = 2u8
+priv const GC_LOC_HAS_FILL: u8 = 4u8
+priv const GC_LOC_BAD_USE: u8 = 8u8
+
+priv struct GcOptionIndex {
+    priv ready: bool = false
+    priv bad_uses: bool = false
+    priv temp_flags: Vec<u8> = []
+    priv temp_fill_local: Vec<u64> = []
+    priv temp_fill_op: Vec<u64> = []
+    priv temp_bind_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv temp_bind_lists: Vec<Vec<u64>> = []
+    priv local_flags: Vec<u8> = []
+    priv local_fill_op: Vec<u64> = []
+    priv local_read_slot: Map<u64, u64> = Map.new<u64, u64>()
+    priv local_read_lists: Vec<Vec<u64>> = []
+    priv consumers_ready: bool = false
+    priv consumers: Vec<blood.cfg.OpId> = []
+    priv temp_kinds_ready: bool = false
+    priv temp_kinds: Vec<GcTempUse> = []
+    priv pos_ready: bool = false
+    priv op_blk: Vec<u64> = []
+    priv op_pos: Vec<u64> = []
+    priv csr_ready: bool = false
+    priv succ_off: Vec<u32> = []
+    priv succ_to: Vec<u32> = []
+    priv pred_off: Vec<u32> = []
+    priv pred_to: Vec<u32> = []
+    priv copy_cache: PerfCopyCache = PerfCopyCache {}
+    priv copy_walk: CopyWalk = empty_copy_walk()
+    priv borrow_walk: BorrowWalk = empty_borrow_walk()
+    priv scope: CopyBodyScope = CopyBodyScope {}
+}
+
+priv fn gc_opt_mark_bad(mut temp_flags: Vec<u8>, temp: blood.cfg.TempId) {
+    let ti = blood.Ordinal.index(temp)
+    if ti < temp_flags.len() { temp_flags[ti] = temp_flags[ti] | GC_OPT_BAD }
+}
+
+priv fn gc_opt_push_list(mut slot: Map<u64, u64>, mut lists: Vec<Vec<u64>>, key: u64, val: u64) {
+    match slot.get_cloned(key) {
+        Option.Some(si) => lists[si].push(val)
+        Option.None => {
+            slot.insert(key, lists.len())
+            lists.push([val])
+        }
+    }
+}
+
+priv fn gc_option_ensure(g: blood.cfg.Cfg, mut idx: GcOptionIndex) {
+    if idx.ready { return }
+    let tn = g.temps.rows.len()
+    let ln = g.locals.rows.len()
+    let pn = g.places.rows.len()
+    let on = g.ops.rows.len()
+    let temp_flags = Vec.filled(tn, 0u8)
+    let temp_fill_local = Vec.filled(tn, 0u64)
+    let temp_fill_op = Vec.filled(tn, 0u64)
+    let temp_bind_slot = Map.new<u64, u64>()
+    let temp_bind_lists: Vec<Vec<u64>> = []
+    let local_flags = Vec.filled(ln, 0u8)
+    let local_fill_op = Vec.filled(ln, 0u64)
+    let local_read_slot = Map.new<u64, u64>()
+    let local_read_lists: Vec<Vec<u64>> = []
+
+    for blk in g.blocks.rows {
+        match blk.term {
+            blood.cfg.Term.Switch { on: tv, .. } => {
+                let ti = blood.Ordinal.index(tv)
+                if ti < tn { temp_flags[ti] = temp_flags[ti] | GC_OPT_SWITCHED }
+            }
+            blood.cfg.Term.Branch { cond: tv, .. }
+            | blood.cfg.Term.Return { value: tv }
+            | blood.cfg.Term.Raise { value: tv, .. } => gc_opt_mark_bad(mut temp_flags, tv)
+            blood.cfg.Term.Nonlocal { value: Option.Some { value: tv }, .. } => gc_opt_mark_bad(mut temp_flags, tv)
+            _ => ()
+        }
+        for ea in blk.edge_args { for a in ea.args { gc_opt_mark_bad(mut temp_flags, a) } }
+        for bp in blk.params { gc_opt_mark_bad(mut temp_flags, bp.temp) }
+    }
+
+    for oi in 0..on {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, src } => {
+                let pi = blood.Ordinal.index(dst)
+                let si = blood.Ordinal.index(src)
+                if si < tn {
+                    if pi >= pn || (temp_flags[si] & GC_OPT_HAS_FILL) != 0u8 {
+                        temp_flags[si] = temp_flags[si] | GC_OPT_BAD
+                    } else {
+                        let p = g.places.rows[pi]
+                        match p.root {
+                            blood.cfg.Root.Local { local } if p.steps.len() == 0u64 => {
+                                temp_flags[si] = temp_flags[si] | GC_OPT_HAS_FILL
+                                temp_fill_local[si] = blood.Ordinal.index(local)
+                                temp_fill_op[si] = oi
+                            }
+                            _ => temp_flags[si] = temp_flags[si] | GC_OPT_BAD,
+                        }
+                    }
+                }
+                if pi < pn && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    if li < ln {
+                        if (local_flags[li] & GC_LOC_HAS_FILL) != 0u8 {
+                            local_flags[li] = local_flags[li] | GC_LOC_MULTI_FILL
+                        } else {
+                            local_flags[li] = local_flags[li] | GC_LOC_HAS_FILL
+                            local_fill_op[li] = oi
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Bind { local, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < ln { local_flags[li] = local_flags[li] | GC_LOC_HAS_BIND }
+            }
+            blood.cfg.Op.Make { parts, .. } => for pt in parts { gc_opt_mark_bad(mut temp_flags, pt) }
+            blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } => {
+                for a in args { if a is blood.cfg.Arg.Temp { temp } { gc_opt_mark_bad(mut temp_flags, temp) } }
+            }
+            blood.cfg.Op.Assert { cond } => gc_opt_mark_bad(mut temp_flags, cond)
+            _ => ()
+        }
+    }
+
+    let bad_uses = false
+    for u in g.uses.rows {
+        let pi = blood.Ordinal.index(u.place)
+        if pi >= pn { bad_uses = true; continue }
+        let p = g.places.rows[pi]
+        let oi = blood.Ordinal.index(u.op)
+        match p.root {
+            blood.cfg.Root.Temp { temp } => {
+                let ti = blood.Ordinal.index(temp)
+                if ti >= tn { continue }
+                let payload = p.steps.len() == 1u64 && p.steps[0] is blood.cfg.Step.VariantField { .. }
+                if !payload || !(u.how is blood.cfg.Use.View) || oi >= on {
+                    temp_flags[ti] = temp_flags[ti] | GC_OPT_BAD
+                    continue
+                }
+                match g.ops.rows[oi] {
+                    blood.cfg.Op.Bind { local, .. } => {
+                        gc_opt_push_list(mut temp_bind_slot, mut temp_bind_lists, ti, blood.Ordinal.index(local))
+                    }
+                    _ => temp_flags[ti] = temp_flags[ti] | GC_OPT_BAD,
+                }
+            }
+            blood.cfg.Root.Local { local } => {
+                let li = blood.Ordinal.index(local)
+                if li >= ln { continue }
+                if p.steps.len() != 0u64 || !(u.how is blood.cfg.Use.View | blood.cfg.Use.Value) || oi >= on {
+                    local_flags[li] = local_flags[li] | GC_LOC_BAD_USE
+                    continue
+                }
+                match g.ops.rows[oi] {
+                    blood.cfg.Op.Read { dst, .. } => {
+                        gc_opt_push_list(mut local_read_slot, mut local_read_lists, li, blood.Ordinal.index(dst))
+                    }
+                    _ => local_flags[li] = local_flags[li] | GC_LOC_BAD_USE,
+                }
+            }
+            blood.cfg.Root.Arena { .. } => ()
+        }
+    }
+
+    idx.ready = true
+    idx.bad_uses = bad_uses
+    idx.temp_flags = temp_flags
+    idx.temp_fill_local = temp_fill_local
+    idx.temp_fill_op = temp_fill_op
+    idx.temp_bind_slot = temp_bind_slot
+    idx.temp_bind_lists = temp_bind_lists
+    idx.local_flags = local_flags
+    idx.local_fill_op = local_fill_op
+    idx.local_read_slot = local_read_slot
+    idx.local_read_lists = local_read_lists
+}
+
+/// Follow the get_cloned result temp through whole-local aliases to its match switches,
+/// collecting option temps, alias locals, and payload binding locals. Any other use or escape rejects the rewrite.
+priv fn gc_option_matched(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    start: u64,
+    mut idx: GcOptionIndex,
+    mut alias_cache: GcAliasCache,
+    mut opt_temps: Vec<bool>,
+    mut alias_locals: Vec<bool>,
+    mut bound: Vec<bool>,
+    mut bound_list: Vec<u64>,
+) -> bool {
+    gc_option_ensure(g, mut idx)
+    if idx.bad_uses { return false }
+    let pending: Vec<u64> = [start]
+    let hops: u64 = 0u64
+    let tn = g.temps.rows.len()
+    while pending.len() != 0u64 {
+        hops = hops + 1u64
+        if hops > MAX_LINT_DEPTH { return false }
+        let t_idx = pending.pop() ?? return false
+        if t_idx >= tn || t_idx >= opt_temps.len() { return false }
+        opt_temps[t_idx] = true
+        let tf = idx.temp_flags[t_idx]
+        if (tf & GC_OPT_BAD) != 0u8 { return false }
+        let switched = (tf & GC_OPT_SWITCHED) != 0u8
+        if idx.temp_bind_slot.get_cloned(t_idx) is Option.Some(si) {
+            if !switched { return false }
+            for li in idx.temp_bind_lists[si] {
+                if li >= bound.len() { return false }
+                if !bound[li] { bound[li] = true; bound_list.push(li) }
+            }
+        }
+        if switched {
+            if (tf & GC_OPT_HAS_FILL) != 0u8 { return false }
+            continue
+        }
+        if (tf & GC_OPT_HAS_FILL) == 0u8 { return false }
+        let li = idx.temp_fill_local[t_idx]
+        let foi = idx.temp_fill_op[t_idx]
+        if li >= alias_locals.len() || li >= idx.local_flags.len() { return false }
+        if !gc_alias_binding_open(subject, g, idx.scope, li, foi, mut alias_cache) { return false }
+        alias_locals[li] = true
+        let lf = idx.local_flags[li]
+        if (lf & (GC_LOC_HAS_BIND | GC_LOC_MULTI_FILL | GC_LOC_BAD_USE)) != 0u8 { return false }
+        if (lf & GC_LOC_HAS_FILL) != 0u8 && idx.local_fill_op[li] != foi { return false }
+        let Option.Some(rsi) = idx.local_read_slot.get_cloned(li) else { return false }
+        let reads = idx.local_read_lists[rsi]
+        if reads.len() == 0u64 { return false }
+        for dst_t in reads { pending.push(dst_t) }
+    }
+    true
+}

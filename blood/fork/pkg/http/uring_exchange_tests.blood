@@ -1,0 +1,2203 @@
+/// Tests for Linux `io_uring` routing and stream/worker/upgrade support in [[serve_exchange_on]],
+/// [[serve_exchange]], and [[BoundServer.run]] (`uring_stream.blood`, `uring_reactor.blood`,
+/// `exchange.blood`, `server.blood`).
+namespace http
+
+@derive(Copy, std.Eq)
+priv enum ExchangeUringBackend { Uring, Poll }
+
+@derive(Copy, std.Eq)
+priv enum ExchangeUringWake { Plain, WithWake }
+
+/// File-local namespace for helpers in this test file.
+@derive(Copy)
+priv struct ExchangeUringTest {}
+
+priv fn ExchangeUringTest.sleep_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+    f.close()
+}
+
+priv fn ExchangeUringTest.counts(spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>) -> UrPollCounts {
+    std.sync.Shared.with_mutex<UrPollCounts, UrPollCounts>(spy) { mut st => st }
+}
+
+priv fn ExchangeUringTest.reason_code(reason: StreamCloseReason) -> u64 {
+    match reason {
+        .PeerClosed => 1u64
+        .Overflow => 2u64
+        .WriteTimeout => 3u64
+        .IoError => 4u64
+        .Closed => 5u64
+        .Shutdown => 6u64
+    }
+}
+
+priv fn ExchangeUringTest.find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    let pos = std.bytes.find(hay, 0u64, hay.len(), needle)
+    if needle.len() == 0u64 || pos < hay.len() { .Some(pos) } else { .None }
+}
+
+/// Decodes a chunked HTTP/1.1 response using [[ChunkedDecoder]], requiring exact consumption of
+/// the body and a terminating `0\r\n\r\n` with no trailing bytes.
+priv fn ExchangeUringTest.decode_chunked(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(head_end) = ExchangeUringTest.find_bytes(raw, b"\r\n\r\n") else { return .None }
+    let body = raw[head_end + 4u64..raw.len()]
+    if body.len() < 5u64 { return .None }
+    let tail = body[body.len() - 5u64..body.len()]
+    if tail != b"0\r\n\r\n" { return .None }
+    let dec = ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let res: Result<u64, BadReply> = try {
+        let consumed = dec.feed(body, mut out)?
+        dec.finish()?
+        consumed
+    }
+    match res {
+        .Ok(consumed) => if consumed == body.len() { .Some(move out) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn ExchangeUringTest.upgrade_head() -> ResponseHead {
+    let res: Result<ResponseHead, InvalidHeader> = try {
+        let h = ResponseHead.new(101u16)
+        let h = h.with_header("Connection", "Upgrade")?
+        h.with_header("Upgrade", "echo")?
+    }
+    match res {
+        .Ok(h) => h
+        .Err(_) => ResponseHead.new(500u16)
+    }
+}
+
+priv fn ExchangeUringTest.wait_until(timeout_ms: u64, pred: () -> bool) -> bool needs { std.sys.Clock } {
+    let dl = read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if pred() { return true }
+        if std.sys.Clock.now() >= dl { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn ExchangeUringTest.enter_ok(rc: i32) -> bool {
+    rc >= 0 || rc == -std.os.EBUSY || rc == -std.os.EAGAIN || rc == -std.os.ENOMEM || rc == -std.os.EINTR
+}
+
+priv fn ExchangeUringTest.wait_probe_cqe(mut ring: std.sys.Uring, want_ud: u64) -> Option<i32> {
+    let attempts = 0u32
+    while attempts < 64u32 {
+        attempts += 1u32
+        let rc = ring.submit_and_wait(1u32)
+        if !ExchangeUringTest.enter_ok(rc) { return .None }
+        let found: Option<i32> = .None
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            if cqe.user_data == want_ud { found = .Some(cqe.res) }
+        }
+        ring.commit_cq()
+        if found is .Some { return found }
+    }
+    .None
+}
+
+priv fn ExchangeUringTest.submit_wait_ok(mut ring: std.sys.Uring, min_complete: u32) {
+    let attempts = 0u32
+    loop {
+        assert attempts < 256u32
+        attempts += 1u32
+        let rc = ring.submit_and_wait(min_complete)
+        assert ExchangeUringTest.enter_ok(rc)
+        if rc >= 0 { break }
+    }
+}
+
+/// Probes whether `io_uring` can be opened, genuinely entered in the kernel via a blocking
+/// `submit_and_wait(1)` on a short timeout (an empty `submit_and_wait(0)` skips the syscall on the
+/// `COOP_TASKRUN` fallback), and (when requested) woken through a real `UringWake` poll so
+/// restricted kernels that legitimately fall back to `Poll` are classified accurately.
+priv fn probe_uring_backend(
+    listener: std.os.Fd,
+    wake_need: ExchangeUringWake,
+) -> ExchangeUringBackend needs { std.sys.Net } {
+    if !std.os.linux() { return .Poll }
+    let .Some(nat) = std.sys.Net.native_fd(listener) else { return .Poll }
+    let .Some(ring) = std.sys.Uring.open(nat) else { return .Poll }
+    let tud = 1u64
+    if !ring.push_timeout(100_000u64, tud) {
+        std.sys.Uring.close(move ring)
+        return .Poll
+    }
+    // Linux IORING_OP_TIMEOUT completes with -ETIME (-62) on expiry (or 0).
+    let timeout_ok = match ExchangeUringTest.wait_probe_cqe(mut ring, tud) {
+        .Some(res) => res == -62 || res == 0
+        .None => false
+    }
+    if !timeout_ok {
+        std.sys.Uring.close(move ring)
+        return .Poll
+    }
+    if wake_need is .Plain {
+        std.sys.Uring.close(move ring)
+        return .Uring
+    }
+    let .Some(wake) = std.sys.UringWake.open(nat) else {
+        std.sys.Uring.close(move ring)
+        return .Poll
+    }
+    // Keep wake alive strictly past Uring.close(move ring).
+    defer std.sys.UringWake.close(move wake)
+    wake.signal()
+    let wud = 2u64
+    let wake_ok = if ring.push_poll_wake(wake, wud) {
+        match ExchangeUringTest.wait_probe_cqe(mut ring, wud) {
+            .Some(res) => {
+                wake.drain()
+                res >= 0
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    std.sys.Uring.close(move ring)
+    if wake_ok { .Uring } else { .Poll }
+}
+
+priv fn ExchangeUringTest.assert_routing(
+    spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>,
+    backend: ExchangeUringBackend,
+) {
+    let c = ExchangeUringTest.counts(spy)
+    match backend {
+        .Uring => assert c.opens == 1u64 && c.registers == 0u64 && c.waits == 0u64 && c.closes == 1u64
+        .Poll => assert c.opens >= 1u64 && c.opens == c.closes && c.waits >= 1u64
+    }
+}
+
+priv fn ExchangeUringTest.assert_claim_failure_routing(
+    spy: std.sync.Shared<std.sync.Mutex<UrPollCounts>>,
+    backend: ExchangeUringBackend,
+) {
+    let c = ExchangeUringTest.counts(spy)
+    match backend {
+        .Uring => assert c.opens == 1u64 && c.registers == 0u64 && c.waits == 0u64 && c.closes == 1u64
+        .Poll => assert c.opens >= 1u64 && c.opens == c.closes && c.waits == 0u64
+    }
+}
+
+priv fn ExchangeUringTest.take_raw(mut opt: Option<std.os.Fd>) -> i32 {
+    match opt.take() {
+        .Some(fd) => std.os.into_raw(move fd)
+        .None => -1
+    }
+}
+
+priv fn ExchangeUringTest.repeat_byte(byte: u8, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _i in 0u64..count {
+        out.push_byte(byte)
+    }
+    out
+}
+
+priv fn ExchangeUringTest.drain_inflight_sends(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    cur: Now,
+) needs { ServiceDispatchOps, std.sys.Net } {
+    let no_owned: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move no_owned)
+    let no_wake = OffloadWake.none()
+    defer no_wake.release()
+    let attempts = 0u32
+    loop {
+        let busy = false
+        for i in 0u64..st.slots.len() {
+            if st.slots[i].fd >= 0 && st.slots[i].tx_inflight {
+                busy = true
+                break
+            }
+        }
+        if !busy { break }
+        assert attempts < 256u32
+        attempts += 1u32
+        let rc = ring.submit_and_wait(1u32)
+        assert ExchangeUringTest.enter_ok(rc)
+        let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+    }
+}
+
+priv fn ExchangeUringTest.run_slot_checks(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    session: ExchangeSession,
+    cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    provide { ExchangeDispatchOps(session, 11u64) } {
+        // Promote slot 1 (serving -> keep=true) and slot 2 (draining -> keep=false).
+        st.slots[1u64].tx_inflight = false
+        st.slots[1u64].tx_inflight_len = 0u64
+        uring_promote_resume_http(mut ring, mut st, 1u64, cur.ms)
+        assert st.slots[1u64].kind is .Http
+        assert st.slots[1u64].tx_staged is .None
+        assert st.slots[1u64].conn.phase() is .Writing { keep: true, .. }
+        assert st.slots[1u64].tx_inflight
+
+        st.phase = .Draining { until_ms: sat_add_ms(cur.ms, 5_000u64) }
+        st.slots[2u64].tx_inflight = false
+        st.slots[2u64].tx_inflight_len = 0u64
+        uring_promote_resume_http(mut ring, mut st, 2u64, cur.ms)
+        assert st.slots[2u64].kind is .Http
+        assert st.slots[2u64].tx_staged is .None
+        assert st.slots[2u64].conn.phase() is .Writing { keep: false, .. }
+        assert st.slots[2u64].tx_inflight
+
+        ExchangeUringTest.drain_inflight_sends(mut ring, mut st, lraw, router, cur)
+    }
+}
+
+priv fn ExchangeUringTest.run_regression_checks(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    session: ExchangeSession,
+    base_now: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    provide { ExchangeDispatchOps(session, 12u64) } {
+        let t10 = Now { ms: 10u64, date: base_now.date }
+        let t100 = Now { ms: 100u64, date: base_now.date }
+
+        // Slot 0: staged stream bytes keep FIFO order after partial SEND + full SQ (AA, X, Y).
+        let id0 = uring_conn_id(st, 0u64)
+        assert uring_push_stream_raw(mut ring, mut st, id0, b"X", 10u64, .Sse, .Open) == .Queued
+        // Simulate partial completion of "AAAA" (2 sent) followed by push_send_retry -> .Full.
+        st.slots[0u64].tx_inflight = false
+        st.slots[0u64].tx_inflight_len = 0u64
+        st.slots[0u64].conn.tx.push_bytes(b"AAAA")
+        st.slots[0u64].conn.sent = 2u64
+        assert uring_push_stream_raw(mut ring, mut st, id0, b"Y", 10u64, .Sse, .Close) == .Queued
+        assert st.slots[0u64].conn.tx.view_of() == b"AAAA"
+        match st.slots[0u64].tx_staged {
+            .Some(buf) => assert buf.view_of() == b"XY"
+            .None => assert false
+        }
+        ur_kick_send(mut ring, mut st, 0u64)
+        assert st.slots[0u64].tx_inflight
+        ExchangeUringTest.drain_inflight_sends(mut ring, mut st, lraw, router, t10)
+
+        // Slot 1: fast worker SSE head (150B) behind an unstalled 120B inline reply under 64B cap.
+        let id1 = uring_conn_id(st, 1u64)
+        let inline_reply = ExchangeUringTest.repeat_byte(65u8, 120u64)
+        st.slots[1u64].conn.tx.push_bytes(inline_reply.view_of())
+        uring_apply_drive_result(
+            mut st,
+            1u64,
+            .StartSse { config: SseConfig { max_queue_bytes: 4096u64 }, rejected_head: false, pause_reads: true },
+            10u64,
+        )
+        assert st.slots[1u64].tx_head_uncounted == 120u64
+        let in_flight_buf = http.uring.take_bytes(mut st.slots[1u64].conn.tx)
+        let tud1 = http.uring.user_data(http.uring.TAG_SEND, 101u64, 1u64)
+        st.slots[1u64].tx_inflight = true
+        st.slots[1u64].tx_inflight_len = 120u64
+        st.slots[1u64].tx_ud = tud1
+        assert uring_update_stream_config(mut ring, mut st, id1, SseConfig { max_queue_bytes: 64u64 }, .Sse, 10u64)
+        let sse_head = ExchangeUringTest.repeat_byte(72u8, 150u64)
+        assert uring_push_stream_head(mut ring, mut st, id1, sse_head.view_of(), 10u64, .Open) == .Queued
+        assert st.slots[1u64].tx_head_uncounted == 270u64
+        assert uring_push_stream_raw(mut ring, mut st, id1, b"data: hi\n\n", 10u64, .Sse, .Close) == .Queued
+        assert uring_slot_pending(st.slots[1u64]) == 280u64
+        let cqe1 = std.sys.UringCqe { ok: true, user_data: tud1, res: 120, has_send_buf: true }
+        ur_on_send_cqe(mut ring, mut st, router, cqe1, 1u64, move in_flight_buf, t10)
+        assert st.slots[1u64].fd >= 0 && !st.slots[1u64].closing
+        assert st.slots[1u64].tx_head_uncounted == 150u64
+        assert st.slots[1u64].tx_inflight && st.slots[1u64].tx_inflight_len == 160u64
+        ExchangeUringTest.drain_inflight_sends(mut ring, mut st, lraw, router, t10)
+
+        // Slot 2: stalled predecessor (tx_head_uncounted == 0) rejects an oversized SSE head.
+        let id2 = uring_conn_id(st, 2u64)
+        assert uring_push_stream_head(mut ring, mut st, id2, sse_head.view_of(), 10u64, .Open) == .Overflow
+        assert st.slots[2u64].fd < 0
+
+        // Slot 3: late partial SEND CQE on .Stream closes with WriteTimeout instead of refreshing.
+        let closed_before3 = st.closed_streams.len()
+        let tud3 = http.uring.user_data(http.uring.TAG_SEND, 103u64, 3u64)
+        st.slots[3u64].tx_inflight = true
+        st.slots[3u64].tx_inflight_len = 8u64
+        st.slots[3u64].tx_ud = tud3
+        let buf3 = ExchangeUringTest.repeat_byte(80u8, 8u64)
+        ur_on_send_cqe(mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud3, res: 4, has_send_buf: true }, 3u64, move buf3, t100)
+        assert st.slots[3u64].fd < 0
+        assert st.closed_streams.len() == closed_before3 + 1u64
+        assert st.closed_streams[closed_before3].reason == .WriteTimeout
+
+        // Slot 4: late full SEND CQE on .Stream closes with WriteTimeout instead of clearing.
+        let closed_before4 = st.closed_streams.len()
+        let tud4 = http.uring.user_data(http.uring.TAG_SEND, 104u64, 4u64)
+        st.slots[4u64].tx_inflight = true
+        st.slots[4u64].tx_inflight_len = 8u64
+        st.slots[4u64].tx_ud = tud4
+        let buf4 = ExchangeUringTest.repeat_byte(81u8, 8u64)
+        ur_on_send_cqe(mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud4, res: 8, has_send_buf: true }, 4u64, move buf4, t100)
+        assert st.slots[4u64].fd < 0
+        assert st.closed_streams.len() == closed_before4 + 1u64
+        assert st.closed_streams[closed_before4].reason == .WriteTimeout
+
+        // Slot 5: late full SEND CQE on .ResumeHttp closes instead of promoting staged reply.
+        let tud5 = http.uring.user_data(http.uring.TAG_SEND, 105u64, 5u64)
+        st.slots[5u64].tx_inflight = true
+        st.slots[5u64].tx_inflight_len = 4u64
+        st.slots[5u64].tx_ud = tud5
+        let buf5 = ExchangeUringTest.repeat_byte(82u8, 4u64)
+        ur_on_send_cqe(mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud5, res: 4, has_send_buf: true }, 5u64, move buf5, t100)
+        assert st.slots[5u64].fd < 0
+
+        // Slot 6: late full SEND CQE on .Detach closes without publishing DetachedSlot.
+        let tud6 = http.uring.user_data(http.uring.TAG_SEND, 106u64, 6u64)
+        st.slots[6u64].tx_inflight = true
+        st.slots[6u64].tx_inflight_len = 4u64
+        st.slots[6u64].tx_ud = tud6
+        let buf6 = ExchangeUringTest.repeat_byte(83u8, 4u64)
+        ur_on_send_cqe(mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud6, res: 4, has_send_buf: true }, 6u64, move buf6, t100)
+        assert st.slots[6u64].fd < 0 && st.detached.is_empty()
+
+        // Slot 7: late terminal ECANCELED POLL CQE on .Detach closes without publishing.
+        let rud7 = http.uring.user_data(http.uring.TAG_POLL, 107u64, 7u64)
+        ur_slot_arm_rx(mut st.slots[7u64], rud7)
+        let _ = ur_slot_request_rx_cancel(mut st.slots[7u64])
+        ur_on_poll_cqe(mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: rud7, res: http.uring.LINUX_ECANCELED }, 7u64, t100)
+        assert st.slots[7u64].fd < 0 && st.detached.is_empty()
+
+        // Slot 8: deterministic .Detach preserves exact unread trailing bytes and bumps conn_gen.
+        let id8 = uring_conn_id(st, 8u64)
+        st.accept_paused_until = .Some(999u64)
+        uring_maybe_finish_detach(mut ring, mut st, 8u64, 50u64)
+        assert st.accept_paused_until == .Some(999u64)
+        assert st.detached.len() == 1u64
+        assert st.detached[0u64].id == id8
+        assert st.detached[0u64].buffered.view_of() == b"PING-TRAIL"
+        assert st.slots[8u64].fd < 0 && st.slots[8u64].conn_gen == next_gen(id8.gen)
+    }
+}
+
+priv layer Ticker.ExchangeUringStop: Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction { .Stop }
+}
+
+priv shareable service ExchangeUringLog {
+    fn next_pull_big() -> u64
+    fn next_pull_abort() -> u64
+    fn next_pull_abort_batch() -> u64
+    fn set_abort_go()
+    fn abort_go() -> bool
+    fn set_close(route_id: u32, reason: StreamCloseReason)
+    fn get_close(route_id: u32) -> u64
+    fn set_upgrade_ok()
+    fn upgrade_ok() -> bool
+    fn set_pull_waiting()
+    fn pull_waiting() -> bool
+    fn set_pull_go()
+    fn pull_go() -> bool
+    fn set_v2()
+    fn is_v2() -> bool
+    fn reset_gate()
+    fn mark_gate_started()
+    fn gate_started() -> u64
+    fn mark_gate_finished()
+    fn gate_finished() -> u64
+    fn open_gate()
+    fn gate_open() -> bool
+    fn next_worker_pull() -> u64
+    fn set_done()
+    fn is_done() -> bool
+}
+
+priv layer ExchangeUringLog.Memory: ExchangeUringLog {
+    let pull_big: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let pull_abort: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let pull_abort_batch: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let a_go: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let close_sse_tiny: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_sse_peer: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_pull_big: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_pull_abort: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_pull_abort_batch: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let close_w_gate: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let up_ok: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let p_wait: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let p_go: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let v2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let g_started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let g_finished: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let g_open: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let w_pull: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn next_pull_big() -> u64 { pull_big.fetch_add(1u64, .AcqRel) }
+    fn next_pull_abort() -> u64 { pull_abort.fetch_add(1u64, .AcqRel) }
+    fn next_pull_abort_batch() -> u64 { pull_abort_batch.fetch_add(1u64, .AcqRel) }
+    fn set_abort_go() { a_go.store(true, .Release) }
+    fn abort_go() -> bool { a_go.load(.Acquire) }
+    fn set_close(route_id: u32, reason: StreamCloseReason) {
+        let code = ExchangeUringTest.reason_code(reason)
+        if route_id == 3u32 { close_sse_tiny.store(code, .Release) }
+        else if route_id == 4u32 { close_sse_peer.store(code, .Release) }
+        else if route_id == 5u32 { close_pull_big.store(code, .Release) }
+        else if route_id == 6u32 { close_pull_abort.store(code, .Release) }
+        else if route_id == 9u32 { close_pull_abort_batch.store(code, .Release) }
+        else if route_id == 2u32 { close_w_gate.store(code, .Release) }
+    }
+    fn get_close(route_id: u32) -> u64 {
+        if route_id == 3u32 { close_sse_tiny.load(.Acquire) }
+        else if route_id == 4u32 { close_sse_peer.load(.Acquire) }
+        else if route_id == 5u32 { close_pull_big.load(.Acquire) }
+        else if route_id == 6u32 { close_pull_abort.load(.Acquire) }
+        else if route_id == 9u32 { close_pull_abort_batch.load(.Acquire) }
+        else if route_id == 2u32 { close_w_gate.load(.Acquire) }
+        else { 0u64 }
+    }
+    fn set_upgrade_ok() { up_ok.store(true, .Release) }
+    fn upgrade_ok() -> bool { up_ok.load(.Acquire) }
+    fn set_pull_waiting() { p_wait.store(true, .Release) }
+    fn pull_waiting() -> bool { p_wait.load(.Acquire) }
+    fn set_pull_go() { p_go.store(true, .Release) }
+    fn pull_go() -> bool { p_go.load(.Acquire) }
+    fn set_v2() { v2.store(true, .Release) }
+    fn is_v2() -> bool { v2.load(.Acquire) }
+    fn reset_gate() {
+        g_open.store(false, .Release)
+        g_started.store(0u64, .Release)
+        g_finished.store(0u64, .Release)
+        close_w_gate.store(0u64, .Release)
+    }
+    fn mark_gate_started() { let _ = g_started.fetch_add(1u64, .AcqRel) }
+    fn gate_started() -> u64 { g_started.load(.Acquire) }
+    fn mark_gate_finished() { let _ = g_finished.fetch_add(1u64, .AcqRel) }
+    fn gate_finished() -> u64 { g_finished.load(.Acquire) }
+    fn open_gate() { g_open.store(true, .Release) }
+    fn gate_open() -> bool { g_open.load(.Acquire) }
+    fn next_worker_pull() -> u64 { w_pull.fetch_add(1u64, .AcqRel) }
+    fn set_done() { done.store(true, .Release) }
+    fn is_done() -> bool { done.load(.Acquire) }
+}
+
+priv layer Ticker.ExchangeUringDone: Ticker needs { ExchangeUringLog } {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if ExchangeUringLog.is_done() { .Stop } else { .Continue }
+    }
+}
+
+priv layer Exchange.UringPlain: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+    }
+
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        .Reply(Response.text(200u16, move "world"))
+    }
+}
+
+priv layer Exchange.UringSuite: Exchange needs { SseHub, ExchangeUringLog, std.sys.Net } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+        b.add(.Get, "/pipe", 1u32)?
+        b.add(.Get, "/abort", 2u32)?
+        b.add(.Get, "/sse-tiny", 3u32)?
+        b.add(.Get, "/sse-peer", 4u32)?
+        b.add(.Get, "/pull-big", 5u32)?
+        b.add(.Get, "/pull-abort", 6u32)?
+        b.add(.Get, "/pull-abort-batch", 9u32)?
+        b.add(.Get, "/upgrade-ok", 7u32)?
+        b.add(.Get, "/upgrade-decline", 8u32)?
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "world"))
+        } else if meta.route_id == 1u32 {
+            .Pipe { upstream: ClientRequest.get("http://127.0.0.1:1/nope") }
+        } else if meta.route_id == 2u32 {
+            .Abort
+        } else if meta.route_id == 3u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "tiny")
+            let _ = SseHub.publish("tiny", SseFrame.data(move "hi"))
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 32u64, heartbeat_ms: 30u64 },
+                flight: FlightId.new(10u64),
+            }
+        } else if meta.route_id == 4u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "peer")
+            let _ = SseHub.publish("peer", SseFrame.data(move "open"))
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 1024u64 },
+                flight: FlightId.new(11u64),
+            }
+        } else if meta.route_id == 5u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(20u64) }
+        } else if meta.route_id == 6u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(21u64) }
+        } else if meta.route_id == 9u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(22u64) }
+        } else if meta.route_id == 7u32 {
+            .Upgrade { head: ExchangeUringTest.upgrade_head(), flight: FlightId.new(30u64) }
+        } else {
+            .Upgrade { head: ExchangeUringTest.upgrade_head(), flight: FlightId.new(31u64) }
+        }
+    }
+
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 20u64 {
+            let step = ExchangeUringLog.next_pull_big()
+            if step == 10u64 { return .Wait }
+            if step >= 21u64 { return .Done }
+            let idx = if step < 10u64 { step } else { step - 1u64 }
+            let blk = ExchangeUringTest.repeat_byte((97u64 + idx).to_u8(), 4_096u64)
+            out.push_bytes(blk.view_of())
+            .More
+        } else if flight.raw() == 22u64 {
+            let step = ExchangeUringLog.next_pull_abort_batch()
+            if step == 0u64 {
+                .Wait
+            } else if step == 1u64 {
+                out.push_str("first half")
+                .More
+            } else if step == 2u64 {
+                out.push_str("second half")
+                .More
+            } else {
+                out.push_str("dropped-on-abort")
+                .Abort
+            }
+        } else {
+            let step = ExchangeUringLog.next_pull_abort()
+            if step == 0u64 {
+                out.push_str("partial-chunk")
+                .More
+            } else if !ExchangeUringLog.abort_go() {
+                .Wait
+            } else {
+                .Abort
+            }
+        }
+    }
+
+    fn on_upgrade(_meta: RequestMeta, flight: FlightId, move detached: DetachedConn) -> Option<DetachedConn> {
+        if flight.raw() != 30u64 {
+            return .Some(move detached)
+        }
+        let (fd, buffered) = DetachedConn.into_fd(move detached)
+        let got = move buffered
+        // Read any remainder from the detached socket in case TCP split the trailing payload.
+        let want = b"PING-TRAIL".len()
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        while got.len() < want {
+            let step: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut got, want - got.len())? }
+            match step {
+                .Ok(n) => if n == 0u64 { break }
+                .Err(_) => break
+            }
+        }
+        if got.view_of() == b"PING-TRAIL" {
+            ExchangeUringLog.set_upgrade_ok()
+        }
+        let reply = std.bytes.Bytes.new()
+        reply.push_str("PONG:")
+        reply.push_bytes(got.view_of())
+        std.sys.Net.send(fd, reply.view_of()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+
+    fn on_close(meta: RequestMeta, reason: StreamCloseReason) {
+        ExchangeUringLog.set_close(meta.route_id, reason)
+    }
+}
+
+priv layer Exchange.UringReload: Exchange needs { ExchangeUringLog } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/v1", 0u32)?
+        b.add(.Get, "/pull-wait", 1u32)?
+        if ExchangeUringLog.is_v2() {
+            b.add(.Get, "/v2", 2u32)?
+        }
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "one"))
+        } else if meta.route_id == 1u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(1u64) }
+        } else {
+            .Reply(Response.text(200u16, move "two"))
+        }
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if !ExchangeUringLog.pull_go() {
+            ExchangeUringLog.set_pull_waiting()
+            return .Wait
+        }
+        out.push_str("woke")
+        .Done
+    }
+}
+
+priv layer Exchange.UringWorker: Exchange needs { ExchangeUringLog } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/hello", 0u32)?
+        b.add_with_plan(.Get, "/w-ok", 1u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-gate", 2u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-sse", 3u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-pull", 4u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-upgrade", 5u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-pipe", 6u32, .Worker {})?
+        b.add_with_plan(.Get, "/w-abort", 7u32, .Worker {})?
+        b.add(.Get, "/bye", 8u32)?
+    }
+
+    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        if unmatched_response(req) is .Some(res) { return .Reply(res) }
+        if meta.route_id == 0u32 {
+            .Reply(Response.text(200u16, move "inline-start"))
+        } else if meta.route_id == 8u32 {
+            .Reply(Response.text(200u16, move "inline-end"))
+        } else {
+            .Reply(Response.status(500u16))
+        }
+    }
+
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        let step = ExchangeUringLog.next_worker_pull()
+        if step == 0u64 {
+            out.push_str("part1-")
+            .More
+        } else {
+            out.push_str("part2")
+            .Done
+        }
+    }
+
+    fn on_close(meta: RequestMeta, reason: StreamCloseReason) {
+        ExchangeUringLog.set_close(meta.route_id, reason)
+    }
+}
+
+priv layer WorkerHandler.UringTest: WorkerHandler needs { SseHub, ExchangeUringLog, std.sys.Clock } {
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        if meta.route_id == 1u32 {
+            .Reply(Response.text(200u16, move "worker-ok"))
+        } else if meta.route_id == 2u32 {
+            ExchangeUringLog.mark_gate_started()
+            let _ = ExchangeUringTest.wait_until(5_000u64) { => ExchangeUringLog.gate_open() }
+            ExchangeUringLog.mark_gate_finished()
+            .Reply(Response.text(200u16, move "worker-gated"))
+        } else if meta.route_id == 3u32 {
+            let _ = SseHub.subscribe(meta.conn_id, "wsse")
+            .Sse {
+                head: ResponseHead.sse(),
+                config: SseConfig { max_queue_bytes: 64u64 },
+                flight: FlightId.new(41u64),
+            }
+        } else if meta.route_id == 4u32 {
+            .Pull { head: ResponseHead.ok(), flight: FlightId.new(40u64) }
+        } else if meta.route_id == 5u32 {
+            .Upgrade { head: ExchangeUringTest.upgrade_head(), flight: FlightId.new(42u64) }
+        } else if meta.route_id == 6u32 {
+            .Pipe { upstream: ClientRequest.get("http://127.0.0.1:1/nope") }
+        } else {
+            .Abort
+        }
+    }
+}
+
+test "uring exchange: pending accounting, conn_gen wrap, staged head charge, and ResumeHttp" {
+    // Pure cross-platform checks for pending accounting, stream lookup, and 31-bit conn_gen wrap.
+    let cfg = Config {}
+    let st0 = new_uring_state(cfg, 4u64, 7u64)
+    let slot0 = UrSlot { fd: 9, gen: 1u64, conn_gen: 1u32, conn: Conn.open(cfg, 0u64) }
+    slot0.conn.tx.push_bytes(b"0123456789")
+    slot0.conn.sent = 4u64
+    assert uring_slot_pending(slot0) == 6u64
+    let staged0 = std.bytes.Bytes.new()
+    staged0.push_bytes(b"abc")
+    slot0.tx_staged = .Some(move staged0)
+    assert uring_slot_pending(slot0) == 9u64
+    slot0.tx_inflight = true
+    slot0.tx_inflight_len = 20u64
+    assert uring_slot_pending(slot0) == 23u64
+    slot0.tx_inflight_len = u64.MAX
+    assert uring_slot_pending(slot0) == u64.MAX
+    st0.slots.push(move slot0)
+    st0.open = 1u64
+    let old_id = uring_conn_id(st0, 0u64)
+    assert old_id == ConnId { slot: 0u32, gen: 1u32 }
+    assert uring_resolve_stream(st0, old_id) is .None
+    st0.slots[0u64].kind = .Stream(sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 0u64))
+    assert uring_resolve_stream(st0, old_id) is .Some
+    assert uring_resolve_stream(st0, ConnId { slot: 0u32, gen: 2u32 }) is .None
+    assert uring_resolve_stream(st0, ConnId { slot: 5u32, gen: 1u32 }) is .None
+    st0.slots[0u64].closing = true
+    assert uring_resolve_stream(st0, old_id) is .None
+
+    // Force the global 26-bit SQE generation to wrap back to 1 across slot retirement: the
+    // per-slot 31-bit conn_gen must still advance so a stale worker ConnId cannot collide.
+    st0.gen_next = http.uring.GEN_MASK
+    assert http.uring.next_gen(mut st0.gen_next) == http.uring.GEN_MASK
+    assert retire_uring_slot(mut st0, 0u64) == 9
+    assert st0.slots[0u64].gen == 1u64
+    assert st0.slots[0u64].conn_gen == 2u32
+    let reused_cgen = st0.slots[0u64].conn_gen
+    st0.slots[0u64] = UrSlot {
+        fd: 10,
+        gen: 1u64,
+        conn_gen: reused_cgen,
+        conn: Conn.open(cfg, 0u64),
+        kind: .Stream(sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 0u64)),
+    }
+    st0.open = 1u64
+    let new_id = uring_conn_id(st0, 0u64)
+    assert new_id != old_id && new_id.raw() != old_id.raw()
+    assert uring_resolve_stream(st0, old_id) is .None
+    assert uring_resolve_stream(st0, new_id) is .Some
+    // 31-bit conn_gen wraps 0x7fff_ffff -> 1, matching Reactor.
+    st0.slots[0u64].conn_gen = 0x7fff_ffffu32
+    assert retire_uring_slot(mut st0, 0u64) == 10
+    assert st0.slots[0u64].conn_gen == 1u32
+
+    // Live-ring checks for staged tx overflow with tx_head_uncounted, stale worker rejection,
+    // and ResumeHttp promotion (serving vs draining).
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Exchange.UringPlain } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        if probe_uring_backend(listener, .Plain) is .Poll { return }
+        let lraw = listener.borrow().raw_fd()
+        let port = std.sys.Net.local_port(listener)?
+        let router = compile_exchange()?
+
+        let c0 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c0)
+        let s0_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s0_opt)
+        let c1 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c1)
+        let s1_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s1_opt)
+        let c2 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c2)
+        let s2_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s2_opt)
+
+        let .Some(ring) = open_uring(lraw) else { fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded") }
+        let st = new_uring_state(cfg, 4u64, 11u64)
+        let dc = DateCache.new()
+        let cur = dc.now()
+
+        // Slot 0: uncounted in-flight SSE head (100B) allows 10B body under 16B cap, rejects +7B.
+        let sse0 = sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 16u64 }, cur.ms)
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s0_opt),
+            gen: 1u64,
+            conn_gen: 1u32,
+            conn: Conn.open(cfg, cur.ms),
+            kind: .Stream(sse0),
+            tx_inflight: true,
+            tx_inflight_len: 100u64,
+            tx_head_uncounted: 100u64,
+        })
+        st.open = 1u64
+        assert uring_queue_stream_bytes(mut ring, mut st, 0u64, 16u64, b"0123456789", .Body)
+        assert uring_slot_pending(st.slots[0u64]) == 110u64
+        assert !uring_queue_stream_bytes(mut ring, mut st, 0u64, 16u64, b"abcdefg", .Body)
+        assert st.slots[0u64].closing
+        assert st.closed_streams.len() == 1u64 && st.closed_streams[0u64].reason == .Overflow
+        // Clear the synthetic in-flight flag so teardown_uring never waits on a non-existent CQE.
+        st.slots[0u64].tx_inflight = false
+        st.slots[0u64].tx_inflight_len = 0u64
+        st.accept_paused_until = .Some(999u64)
+        ur_maybe_finish_close(ring, mut st, 0u64)
+        assert st.accept_paused_until is .None
+
+        // Slot 1: stale ConnId with colliding SQE gen is rejected; live worker reply stages behind
+        // an in-flight SEND and promotes with keep=true.
+        let sse1 = SseSlot { pause_reads: true, ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 256u64 }, cur.ms) }
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s1_opt),
+            gen: 1u64,
+            conn_gen: 2u32,
+            conn: Conn.open(cfg, cur.ms),
+            kind: .Stream(sse1),
+            tx_inflight: true,
+            tx_inflight_len: 10u64,
+        })
+        st.open += 1u64
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        assert uring_finish_worker_keepalive(mut ring, mut st, ConnId { slot: 1u32, gen: 1u32 }, reply, cur.ms) == .Stale
+        let id1 = uring_conn_id(st, 1u64)
+        assert uring_finish_worker_keepalive(mut ring, mut st, id1, reply, cur.ms) == .Queued
+        assert st.slots[1u64].kind is .ResumeHttp
+        assert uring_slot_pending(st.slots[1u64]) == 10u64 + reply.len()
+
+        // Slot 2: same transition promoted while draining clears keep-alive (keep=false).
+        let sse2 = SseSlot { pause_reads: true, ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 256u64 }, cur.ms) }
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s2_opt),
+            gen: 3u64,
+            conn_gen: 3u32,
+            conn: Conn.open(cfg, cur.ms),
+            kind: .Stream(sse2),
+            tx_inflight: true,
+            tx_inflight_len: 4u64,
+        })
+        st.open += 1u64
+        let id2 = uring_conn_id(st, 2u64)
+        assert uring_finish_worker_keepalive(mut ring, mut st, id2, reply, cur.ms) == .Queued
+        assert st.slots[2u64].kind is .ResumeHttp
+
+        let session = ExchangeSession.new()
+        defer session.close()
+        ExchangeUringTest.run_slot_checks(mut ring, mut st, lraw, router, session, cur)
+        teardown_uring(move ring, mut st)
+
+        let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let b1 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c1, mut b1, dl)?
+        assert b1.view_of() == reply
+        let b2 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c2, mut b2, dl)?
+        assert b2.view_of() == reply
+    }
+}
+
+test "uring exchange: FIFO staging on full SQ, unstalled head exemption, late CQEs, and detach buffer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Exchange.UringPlain } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        if probe_uring_backend(listener, .Plain) is .Poll { return }
+        let lraw = listener.borrow().raw_fd()
+        let port = std.sys.Net.local_port(listener)?
+        let router = compile_exchange()?
+
+        let c0 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c0)
+        let s0_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s0_opt)
+        let c1 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c1)
+        let s1_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s1_opt)
+        let c2 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c2)
+        let s2_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s2_opt)
+        let c3 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c3)
+        let s3_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s3_opt)
+        let c4 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c4)
+        let s4_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s4_opt)
+        let c5 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c5)
+        let s5_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s5_opt)
+        let c6 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c6)
+        let s6_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s6_opt)
+        let c7 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c7)
+        let s7_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s7_opt)
+        let c8 = ur_test_connect(port)?
+        defer std.sys.Net.close_quiet(move c8)
+        let s8_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?)
+        defer drop_owned_listener(move s8_opt)
+
+        let .Some(ring) = open_uring(lraw) else { fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded") }
+        let cfg = Config {}
+        let st = new_uring_state(cfg, 16u64, 12u64)
+
+        // Slot 0: FIFO staging after partial SEND + full SQ.
+        let sse0 = SseSlot { write_deadline: .Some(500u64), ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 10u64) }
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s0_opt),
+            gen: 1u64,
+            conn_gen: 1u32,
+            conn: Conn.open(cfg, 10u64),
+            kind: .Stream(sse0),
+            tx_inflight: true,
+            tx_inflight_len: 4u64,
+        })
+        // Slot 1: unstalled inline reply + fast worker SSE head.
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s1_opt),
+            gen: 2u64,
+            conn_gen: 1u32,
+            conn: Conn.open(cfg, 10u64),
+        })
+        // Slot 2: stalled predecessor (40B queued, tx_head_uncounted == 0, 64B cap).
+        let conn2 = Conn.open(cfg, 10u64)
+        let stalled2 = ExchangeUringTest.repeat_byte(83u8, 40u64)
+        conn2.tx.push_bytes(stalled2.view_of())
+        st.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut s2_opt),
+            gen: 3u64,
+            conn_gen: 1u32,
+            conn: move conn2,
+            kind: .Stream(sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 10u64)),
+        })
+        // Slots 3 and 4: .Stream with write_deadline = 100 for late partial and full SEND CQEs.
+        let sse_due = SseSlot { write_deadline: .Some(100u64), ..sse_slot_from_config(cfg, SseConfig { max_queue_bytes: 64u64 }, 10u64) }
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s3_opt), gen: 4u64, conn_gen: 1u32, conn: Conn.open(cfg, 10u64), kind: .Stream(sse_due) })
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s4_opt), gen: 5u64, conn_gen: 1u32, conn: Conn.open(cfg, 10u64), kind: .Stream(sse_due) })
+        // Slot 5: .ResumeHttp with until_ms = 100.
+        let staged5 = std.bytes.Bytes.new()
+        staged5.push_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s5_opt), gen: 6u64, conn_gen: 1u32, conn: Conn.open(cfg, 10u64), kind: .ResumeHttp { until_ms: 100u64 }, tx_staged: .Some(move staged5) })
+        // Slots 6 and 7: .Detach with until_ms = 100.
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s6_opt), gen: 7u64, conn_gen: 1u32, conn: Conn.open(cfg, 10u64), kind: .Detach { until_ms: 100u64 } })
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s7_opt), gen: 8u64, conn_gen: 1u32, conn: Conn.open(cfg, 10u64), kind: .Detach { until_ms: 100u64 } })
+        // Slot 8: .Detach with upgraded buffered trailing bytes.
+        let conn8 = Conn.open(cfg, 10u64)
+        conn8.state.mode = PHASE_UPGRADED
+        conn8.rx.push_bytes(b"HDRPING-TRAIL")
+        conn8.at = 3u64
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s8_opt), gen: 9u64, conn_gen: 5u32, conn: move conn8, kind: .Detach { until_ms: 500u64 } })
+        st.open = 9u64
+
+        let dc = DateCache.new()
+        let base_now = dc.now()
+        let session = ExchangeSession.new()
+        defer session.close()
+        ExchangeUringTest.run_regression_checks(mut ring, mut st, lraw, router, session, base_now)
+        teardown_uring(move ring, mut st)
+
+        let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let b0 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c0, mut b0, dl)?
+        assert b0.view_of() == b"AAXY"
+
+        let b1 = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(c1, mut b1, dl)?
+        let want1 = ExchangeUringTest.repeat_byte(72u8, 150u64)
+        want1.push_bytes(b"data: hi\n\n")
+        assert b1.view_of() == want1.view_of()
+
+        assert ur_test_expect_closed(c5, dl)?
+    }
+}
+
+priv layer Exchange.UringUpgradeSeq: Exchange needs { std.sys.Net } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/up", 0u32)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Upgrade { head: ExchangeUringTest.upgrade_head(), flight: FlightId.new(1u64) }
+    }
+
+    fn on_upgrade(_meta: RequestMeta, flight: FlightId, move detached: DetachedConn) -> Option<DetachedConn> {
+        let (fd, _buffered) = DetachedConn.into_fd(move detached)
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let tag = if flight.raw() == 1u64 { b"A-OK" } else { b"B-OK" }
+        std.sys.Net.send(fd, tag) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        .None
+    }
+}
+
+priv fn ExchangeUringTest.run_detach_reuse_check(
+    mut ring: std.sys.Uring,
+    mut st: UringState,
+    lraw: i32,
+    router: Router,
+    session: ExchangeSession,
+    cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    let no_owned: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move no_owned)
+    let no_wake = OffloadWake.none()
+    defer no_wake.release()
+    provide { ExchangeDispatchOps(session, 14u64) } {
+        let id_a = uring_conn_id(st, 0u64)
+        std.sync.Mutex.with<ExchangeState, ()>(session.state) { mut es =>
+            let _ = es.upgrades.put(0u32, ActiveExchange {
+                meta: RequestMeta { conn_id: id_a },
+                flight: FlightId.new(1u64),
+            })
+        }
+        // Complete upgrade A's SEND into the CQ first, then queue and complete B's ACCEPT behind it
+        // in the same unconsumed CQ batch.
+        ur_kick_send(mut ring, mut st, 0u64)
+        assert st.slots[0u64].tx_inflight
+        ExchangeUringTest.submit_wait_ok(mut ring, 1u32)
+
+        let aud = http.uring.user_data(http.uring.TAG_ACCEPT, 50u64, 0u64)
+        let (pushed, native) = ur_push_accept_once(mut ring, lraw, aud)
+        assert pushed && native
+        st.accept_armed = true
+        st.accept_ud = aud
+        ExchangeUringTest.submit_wait_ok(mut ring, 2u32)
+
+        // First reap detaches A and yields before popping B's ACCEPT so slot 0 cannot be reused yet.
+        let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.detached.len() == 1u64 && st.detached[0u64].id == id_a
+        assert st.cqe_more
+        assert st.slots[0u64].fd < 0
+
+        // Calling reap again with st.detached still pending (as after ur_flush_pending) also yields.
+        let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.detached.len() == 1u64 && st.cqe_more && st.slots[0u64].fd < 0
+
+        // Delivering A clears st.detached and removes A's slot-0 entry before B reuses slot 0.
+        uring_deliver_exchange(mut st, session, 14u64)
+        assert st.detached.is_empty()
+
+        let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        assert st.slots[0u64].fd >= 0 && st.slots[0u64].conn_gen == next_gen(id_a.gen)
+
+        // Upgrade B on the reused slot 0 and verify B's handoff is also delivered.
+        let id_b = uring_conn_id(st, 0u64)
+        std.sync.Mutex.with<ExchangeState, ()>(session.state) { mut es =>
+            let _ = es.upgrades.put(0u32, ActiveExchange {
+                meta: RequestMeta { conn_id: id_b },
+                flight: FlightId.new(2u64),
+            })
+        }
+        st.slots[0u64].conn.state.mode = PHASE_UPGRADED
+        st.slots[0u64].kind = .Detach { until_ms: sat_add_ms(cur.ms, 500u64) }
+        uring_settle_detach(mut ring, mut st, 0u64, cur.ms)
+        let attempts = 0u32
+        while st.detached.is_empty() {
+            assert attempts < 256u32
+            attempts += 1u32
+            ExchangeUringTest.submit_wait_ok(mut ring, 1u32)
+            let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        }
+        assert st.detached.len() == 1u64 && st.detached[0u64].id == id_b
+        uring_deliver_exchange(mut st, session, 14u64)
+        assert st.detached.is_empty()
+    }
+}
+
+test "uring exchange: pre-service teardown discards unsubmitted accept and detach yields before slot reuse" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Exchange.UringUpgradeSeq } {
+        // 1. Pre-service .Unavailable teardown must not submit a queued ACCEPT and drop a waiter.
+        let l1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l1)
+        if probe_uring_backend(l1, .Plain) is .Poll { return }
+        std.sys.Net.set_nonblocking(l1, true)?
+        let port1 = std.sys.Net.local_port(l1)?
+        let cli_wait = ur_test_connect(port1)?
+        defer std.sys.Net.close_quiet(move cli_wait)
+        let l1_raw = l1.borrow().raw_fd()
+        let .Some(ring1) = open_uring(l1_raw) else { fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded") }
+        let st1 = new_uring_state(Config {}, 4u64, 13u64)
+        ur_maybe_arm_accept(mut ring1, mut st1, l1_raw)
+        assert st1.accept_armed && ring1.sq_pending_count() == 1u32
+        st1.fatal_err = .Some(std.sys.io_of(std.os.EPERM, "io_uring enter"))
+        assert classify_uring_exit(st1) is .Unavailable
+        teardown_uring(move ring1, mut st1)
+
+        // The waiting client must still be in the listen backlog for the Poll fallback to accept.
+        let srv_wait = std.sys.Net.accept_nonblocking(l1)?
+        defer std.sys.Net.close_quiet(move srv_wait)
+        std.sys.Net.send(srv_wait, b"still-here")?
+        let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let bw = std.bytes.Bytes.new()
+        assert ur_test_read_until(cli_wait, mut bw, "still-here", dl)?
+
+        // 2. Two successive upgrades sharing slot 0 (max_conns = 1) must both reach on_upgrade.
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l2)
+        let port2 = std.sys.Net.local_port(l2)?
+        let router = compile_exchange()?
+        let cli_a = ur_test_connect(port2)?
+        defer std.sys.Net.close_quiet(move cli_a)
+        let srv_a_opt: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(l2)?)
+        defer drop_owned_listener(move srv_a_opt)
+        let cli_b = ur_test_connect(port2)?
+        defer std.sys.Net.close_quiet(move cli_b)
+        std.sys.Net.set_nonblocking(l2, true)?
+
+        let l2_raw = l2.borrow().raw_fd()
+        let .Some(ring2) = open_uring(l2_raw) else { fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded") }
+        let cfg = Config {}
+        let st2 = new_uring_state(cfg, 1u64, 14u64)
+        let conn_a = Conn.open(cfg, 10u64)
+        conn_a.state.mode = PHASE_UPGRADED
+        conn_a.tx.push_bytes(b"101-A:")
+        st2.slots.push(UrSlot {
+            fd: ExchangeUringTest.take_raw(mut srv_a_opt),
+            gen: 1u64,
+            conn_gen: 1u32,
+            conn: move conn_a,
+            kind: .Detach { until_ms: 500u64 },
+        })
+        st2.open = 1u64
+        let dc = DateCache.new()
+        let cur = Now { ms: 10u64, date: dc.now().date }
+        let session = ExchangeSession.new()
+        defer session.close()
+        ExchangeUringTest.run_detach_reuse_check(mut ring2, mut st2, l2_raw, router, session, cur)
+        teardown_uring(move ring2, mut st2)
+
+        let ba = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(cli_a, mut ba, dl)?
+        assert ba.view_of() == b"101-A:A-OK"
+        let bb = std.bytes.Bytes.new()
+        assert ur_test_read_to_eof(cli_b, mut bb, dl)?
+        assert bb.view_of() == b"B-OK"
+    }
+}
+
+test "uring exchange: routing, fallbacks, claim failures, pre-run shutdown, and Poll scope cancel" {
+    // 1. Mock Poll.Test + Net.Live reuses the probed Poller (no double-open) for serve_exchange_on
+    //    and BoundServer.run; Poll.open failure propagates immediately.
+    provide { std.sys.Net.Live, std.sys.Clock.Live, Exchange.UringPlain, Ticker.ExchangeUringStop, SseHub.None, WorkerLane.None, PipeLane.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let plain_backend = probe_uring_backend(listener, .Plain)
+        let wake_backend = probe_uring_backend(listener, .WithWake)
+
+        let spy1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy1)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy1) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                }
+            }
+        }
+        let c1 = ExchangeUringTest.counts(spy1)
+        assert c1.opens == 1u64 && c1.registers == 1u64 && c1.waits == 1u64 && c1.closes == 1u64
+
+        let (bs_mock, bh_mock) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_mock.release()
+        let spy_bm = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_bm)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_bm) } {
+                    bs_mock.run()?
+                }
+            }
+        }
+        let cbm = ExchangeUringTest.counts(spy_bm)
+        assert cbm.opens == 1u64 && cbm.registers >= 1u64 && cbm.waits >= 1u64 && cbm.closes == 1u64
+
+        let fail1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move fail1)
+        let got_emfile1 = provide { UrFailOpenPoll(fail1) } {
+            try {
+                serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EMFILE
+                _ => ?
+            }
+        }
+        let f1 = ExchangeUringTest.counts(fail1)
+        assert got_emfile1 && f1.opens == 1u64 && f1.closes == 0u64
+
+        let (bs_fail, bh_fail) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_fail.release()
+        let fail2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move fail2)
+        let got_emfile2 = provide { UrFailOpenPoll(fail2) } {
+            try {
+                bs_fail.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .Other { code } && code == std.os.EMFILE
+                _ => ?
+            }
+        }
+        let f2 = ExchangeUringTest.counts(fail2)
+        assert got_emfile2 && f2.opens == 1u64 && f2.closes == 0u64 && bh_fail.is_done()
+
+        // 2. serve_exchange(0) routes to io_uring when available.
+        let spy_se = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_se)
+        provide { std.sys.Poll.Live } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_se) } {
+                    serve_exchange(0u16, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                }
+            }
+        }
+        ExchangeUringTest.assert_routing(spy_se, plain_backend)
+
+        // 3. Pre-run ServerHandle.shutdown() stops cleanly without falling back to Poll.
+        let (bs_pre, bh_pre) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 50u64 })?
+        defer bh_pre.release()
+        bh_pre.shutdown()
+        let spy_pre = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_pre)
+        provide { std.sys.Poll.Live } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_pre) } {
+                    bs_pre.run()?
+                }
+            }
+        }
+        assert bh_pre.is_done() && !bh_pre.is_ready()
+        let cpre = ExchangeUringTest.counts(spy_pre)
+        if wake_backend is .Uring {
+            assert cpre.opens == 1u64 && cpre.registers == 0u64 && cpre.waits == 0u64 && cpre.closes == 1u64
+        } else {
+            assert cpre.opens >= 1u64 && cpre.opens == cpre.closes
+        }
+
+        // 4. Active PipeLane.Live keeps both serve_exchange_on and BoundServer.run on Poll (1 open).
+        provide { std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+            let spy_p1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_p1)
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_p1) } {
+                    provide { http.PipeLane.Live(PipeConfig {}) } {
+                        serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                    }
+                }
+            }
+            let cp1 = ExchangeUringTest.counts(spy_p1)
+            assert cp1.opens == 1u64 && cp1.registers >= 1u64 && cp1.waits >= 1u64 && cp1.closes == 1u64
+
+            let (bs_p, bh_p) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+            defer bh_p.release()
+            let spy_p2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_p2)
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_p2) } {
+                    provide { http.PipeLane.Live(PipeConfig {}) } {
+                        bs_p.run()?
+                    }
+                }
+            }
+            let cp2 = ExchangeUringTest.counts(spy_p2)
+            assert cp2.opens == 1u64 && cp2.registers >= 1u64 && cp2.waits >= 1u64 && cp2.closes == 1u64
+        }
+
+        // 5. SseHub claim failure propagates without falling back to Poll.
+        provide { std.sys.Poll.Live, std.sys.Random.Fixed } {
+            provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 4u64 }) } {
+                assert SseHub.claim_reactor(999_999u64, OffloadWake.none())
+                defer SseHub.release_reactor(999_999u64)
+
+                let spy_sh1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sh1)
+                let bad_sh1 = provide { UrBasePollFwd } {
+                    provide { UrSpyPoll(spy_sh1) } {
+                        try {
+                            serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                            false
+                        } catch {
+                            std.sys.IoError { kind, .. } => kind is .Invalid
+                            _ => ?
+                        }
+                    }
+                }
+                assert bad_sh1
+                ExchangeUringTest.assert_claim_failure_routing(spy_sh1, wake_backend)
+
+                let (bs_sh, bh_sh) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                defer bh_sh.release()
+                let spy_sh2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sh2)
+                let bad_sh2 = provide { UrBasePollFwd } {
+                    provide { UrSpyPoll(spy_sh2) } {
+                        try {
+                            bs_sh.run()?
+                            false
+                        } catch {
+                            std.sys.IoError { kind, .. } => kind is .Invalid
+                            _ => ?
+                        }
+                    }
+                }
+                assert bad_sh2 && bh_sh.is_done()
+                ExchangeUringTest.assert_claim_failure_routing(spy_sh2, wake_backend)
+            }
+
+            // 6. WorkerLane claim failure propagates without Poll fallback and releases SseHub.
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, SseHub.Memory(SseHubConfig { max_pending_per_conn: 4u64 }) } {
+                let pool = WorkerPool.new(WorkerConfig { workers: 1u64 })?
+                defer pool.release()
+                pool.close()
+                provide { http.WorkerLane.FromPool(pool) } {
+                    let spy_wl1 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                    defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_wl1)
+                    let bad_wl1 = provide { UrBasePollFwd } {
+                        provide { UrSpyPoll(spy_wl1) } {
+                            try {
+                                serve_exchange_on(listener, ServeOptions { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is .Invalid
+                                _ => ?
+                            }
+                        }
+                    }
+                    assert bad_wl1
+                    ExchangeUringTest.assert_claim_failure_routing(spy_wl1, wake_backend)
+                    assert SseHub.claim_reactor(999_998u64, OffloadWake.none())
+                    SseHub.release_reactor(999_998u64)
+
+                    let (bs_wl, bh_wl) = BoundServer.bind(ServerConfig { tick_ms: .Some(1u64), drain_ms: 50u64 })?
+                    defer bh_wl.release()
+                    let spy_wl2 = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                    defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_wl2)
+                    let bad_wl2 = provide { UrBasePollFwd } {
+                        provide { UrSpyPoll(spy_wl2) } {
+                            try {
+                                bs_wl.run()?
+                                false
+                            } catch {
+                                std.sys.IoError { kind, .. } => kind is .Invalid
+                                _ => ?
+                            }
+                        }
+                    }
+                    assert bad_wl2 && bh_wl.is_done()
+                    ExchangeUringTest.assert_claim_failure_routing(spy_wl2, wake_backend)
+                    assert SseHub.claim_reactor(999_997u64, OffloadWake.none())
+                    SseHub.release_reactor(999_997u64)
+                }
+            }
+        }
+    }
+
+    // 7. Virtual Net (native_fd = None) + Poll.Test stays on Poll with 1 open and 1 close.
+    provide { UrMockNet, std.sys.Clock.Live, Exchange.UringPlain, Ticker.ExchangeUringStop, SseHub.None, WorkerLane.None, PipeLane.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let spy_v = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_v)
+        provide { std.sys.Poll.Test } {
+            provide { UrBasePollFwd } {
+                provide { UrSpyPoll(spy_v) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .None, drain_ms: 50u64 })?
+                }
+            }
+        }
+        let cv = ExchangeUringTest.counts(spy_v)
+        assert cv.opens == 1u64 && cv.registers == 1u64 && cv.waits == 1u64 && cv.closes == 1u64
+    }
+
+    // 8. Poll-fallback serve_exchange_on still exits promptly on scope cancel without draining.
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, Exchange.UringPlain } {
+        let listener = listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = sc_half_request(std.sys.Net.local_port(listener)?)?
+        defer std.sys.Net.close_quiet(move client)
+        let spy_sc = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy_sc)
+        let ticks = scope {
+            provide { ScPollNet, UrBasePollFwd, ScTicksOf(std.tasks.scope_token()), ScTicker, SseHub.None, WorkerLane.None, PipeLane.None } {
+                provide { UrSpyPoll(spy_sc) } {
+                    serve_exchange_on(listener, ServeOptions { tick_ms: .Some(5u64), drain_ms: 60_000u64 })?
+                    ScTicks.count()
+                }
+            }
+        }
+        assert ticks == 2u64
+        assert sc_was_closed(client)?
+        let csc = ExchangeUringTest.counts(spy_sc)
+        assert csc.opens == 1u64 && csc.registers >= 1u64 && csc.waits >= 1u64 && csc.closes == 1u64
+    }
+}
+
+test "uring exchange: serve_exchange_on inline, pipelining, Pipe 501, Abort, SSE, Pull, and Upgrade" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        ExchangeUringLog.Memory,
+    } {
+        provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 16u64 }) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let backend = probe_uring_backend(listener, .WithWake)
+            let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+            defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+
+            let err_opt: Option<std.sys.IoError> = try {
+                scope {
+                    let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                        defer ExchangeUringLog.set_done()
+                        let dl = read_deadline(std.sys.Clock.now(), 10_000u64)
+
+                        // 1. Keep-alive + pipelining + Outcome.Pipe -> 501.
+                        let c_ka = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ka)
+                        let b_ka = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_ka, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_until(c_ka, mut b_ka, "\r\n\r\nworld", dl)?
+                        b_ka.clear()
+                        std.sys.Net.send(c_ka, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /pipe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_ka, mut b_ka, dl)?
+                        let p200 = ExchangeUringTest.find_bytes(b_ka.view_of(), b"HTTP/1.1 200 ")
+                        let p501 = ExchangeUringTest.find_bytes(b_ka.view_of(), b"HTTP/1.1 501 ")
+                        assert p200 is .Some(i0) && p501 is .Some(i1) && i0 < i1
+
+                        // 2. Outcome.Abort closes without writing a response.
+                        let c_ab = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ab)
+                        std.sys.Net.send(c_ab, b"GET /abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_expect_closed(c_ab, dl)?
+
+                        // 3. Outcome.Sse with 32B max_queue_bytes, same-turn publish, heartbeat, overflow.
+                        let c_sse = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_sse)
+                        let b_sse = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_sse, b"GET /sse-tiny HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_until(c_sse, mut b_sse, "data: hi\n\n", dl)?
+                        assert ur_test_read_until(c_sse, mut b_sse, ": keepalive\n\n", dl)?
+                        let big_msg = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        assert SseHub.publish("tiny", SseFrame.data(move big_msg)) == 1u64
+                        assert ur_test_read_to_eof(c_sse, mut b_sse, dl)?
+                        assert ExchangeUringTest.wait_until(2_000u64) { => ExchangeUringLog.get_close(3u32) == ExchangeUringTest.reason_code(.Overflow) }
+                        assert SseHub.subscriber_count("tiny") == 0u64
+
+                        // 4. Outcome.Sse peer disconnect records PeerClosed and unsubscribes.
+                        let c_peer = ur_test_connect(port)?
+                        let b_peer = std.bytes.Bytes.new()
+                        let peer_ok = try {
+                            std.sys.Net.send(c_peer, b"GET /sse-peer HTTP/1.1\r\nHost: x\r\n\r\n")?
+                            ur_test_read_until(c_peer, mut b_peer, "data: open\n\n", dl)?
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        std.sys.Net.close_quiet(move c_peer)
+                        assert peer_ok
+                        assert ExchangeUringTest.wait_until(2_000u64) { => ExchangeUringLog.get_close(4u32) == ExchangeUringTest.reason_code(.PeerClosed) }
+                        assert SseHub.subscriber_count("peer") == 0u64
+
+                        // 5. Outcome.Pull > 64 KiB with More, Wait, and Done.
+                        let c_pb = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_pb)
+                        let b_pb = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_pb, b"GET /pull-big HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_pb, mut b_pb, dl)?
+                        assert ExchangeUringTest.find_bytes(b_pb.view_of(), b"HTTP/1.1 200 ") is .Some(0u64)
+                        match ExchangeUringTest.decode_chunked(b_pb.view_of()) {
+                            .Some(decoded) => {
+                                let want = std.bytes.Bytes.with_capacity(81_920u64)
+                                for k in 0u64..20u64 {
+                                    let blk = ExchangeUringTest.repeat_byte((97u64 + k).to_u8(), 4_096u64)
+                                    want.push_bytes(blk.view_of())
+                                }
+                                assert decoded.view_of() == want.view_of()
+                            }
+                            .None => assert false
+                        }
+                        assert ExchangeUringTest.wait_until(2_000u64) { => ExchangeUringLog.get_close(5u32) == ExchangeUringTest.reason_code(.Closed) }
+
+                        // 6. Outcome.Pull Abort delivers the partial chunk, then closes with IoError
+                        //    and no terminating 0-chunk.
+                        let c_pa = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_pa)
+                        let b_pa = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_pa, b"GET /pull-abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_until(c_pa, mut b_pa, "partial-chunk", dl)?
+                        ExchangeUringLog.set_abort_go()
+                        assert ur_test_read_to_eof(c_pa, mut b_pa, dl)?
+                        assert ExchangeUringTest.find_bytes(b_pa.view_of(), b"0\r\n\r\n") is .None
+                        assert ExchangeUringTest.wait_until(2_000u64) { => ExchangeUringLog.get_close(6u32) == ExchangeUringTest.reason_code(.IoError) }
+
+                        // 6b. Outcome.Pull Wait -> More -> More -> Abort in one async turn flushes
+                        //     both the in-flight SEND and staged chunk before closing with IoError.
+                        let c_pb = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_pb)
+                        let b_pb = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_pb, b"GET /pull-abort-batch HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_pb, mut b_pb, dl)?
+                        let t_pb = std.bytes.to_str(b_pb.view_of()) ?? ""
+                        assert t_pb.ends_with("\r\n\r\na\r\nfirst half\r\nb\r\nsecond half\r\n")
+                        assert ExchangeUringTest.find_bytes(b_pb.view_of(), b"dropped-on-abort") is .None
+                        assert ExchangeUringTest.find_bytes(b_pb.view_of(), b"0\r\n\r\n") is .None
+                        assert ExchangeUringTest.wait_until(2_000u64) { => ExchangeUringLog.get_close(9u32) == ExchangeUringTest.reason_code(.IoError) }
+
+                        // 7. Outcome.Upgrade hands off socket + trailing bytes; declined upgrade closes.
+                        let c_up = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_up)
+                        let b_up = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_up, b"GET /upgrade-ok HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nPING-TRAIL")?
+                        assert ur_test_read_to_eof(c_up, mut b_up, dl)?
+                        let t_up = std.bytes.to_str(b_up.view_of()) ?? ""
+                        assert t_up.starts_with("HTTP/1.1 101 ") && t_up.ends_with("PONG:PING-TRAIL")
+                        assert ExchangeUringLog.upgrade_ok()
+
+                        let c_ud = ur_test_connect(port)?
+                        defer std.sys.Net.close_quiet(move c_ud)
+                        let b_ud = std.bytes.Bytes.new()
+                        std.sys.Net.send(c_ud, b"GET /upgrade-decline HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")?
+                        assert ur_test_read_to_eof(c_ud, mut b_ud, dl)?
+                        let t_ud = std.bytes.to_str(b_ud.view_of()) ?? ""
+                        assert t_ud.starts_with("HTTP/1.1 101 ") && t_ud.ends_with("\r\n\r\n")
+                    }
+
+                    let s_err: Option<std.sys.IoError> = provide {
+                        UrBasePollFwd, Exchange.UringSuite, Ticker.ExchangeUringDone, WorkerLane.None, PipeLane.None,
+                    } {
+                        provide { UrSpyPoll(spy) } {
+                            try {
+                                serve_exchange_on(listener, ServeOptions { tick_ms: .Some(5u64), drain_ms: 500u64 })?
+                                .None
+                            } catch {
+                                std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                                _ => {
+                                    assert false
+                                    .None
+                                }
+                            }
+                        }
+                    }
+                    let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                    if s_err is .Some(err) { fail err }
+                    if j is .Err(err) { fail err }
+                }
+                .None
+            } catch {
+                err => .Some(err)
+            }
+            if err_opt is .Some(err) { fail err }
+            assert std.sys.Net.local_port(listener)? == port
+            ExchangeUringTest.assert_routing(spy, backend)
+        }
+    }
+}
+
+test "uring exchange: BoundServer.run routes to io_uring with wake, reload, and shutdown (no ticker)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        ExchangeUringLog.Memory,
+    } {
+        let probe_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        let backend = probe_uring_backend(probe_fd, .WithWake)
+        std.sys.Net.close_quiet(move probe_fd)
+        let (srv, handle) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 500u64 })?
+        defer handle.release()
+        let port = srv.port()
+
+        let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+        defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let err_opt: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer h_cli.shutdown()
+                    let dl = read_deadline(std.sys.Clock.now(), 8_000u64)
+                    assert ExchangeUringTest.wait_until(3_000u64) { => h_cli.is_ready() }
+
+                    let c1 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let b1 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c1, b"GET /v2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    assert ur_test_read_to_eof(c1, mut b1, dl)?
+                    assert (std.bytes.to_str(b1.view_of()) ?? "").starts_with("HTTP/1.1 404 ")
+
+                    // Reload adds /v2 and wakes the ticker-less reactor.
+                    ExchangeUringLog.set_v2()
+                    let gen = h_cli.reload()
+                    assert ExchangeUringTest.wait_until(3_000u64) { => h_cli.applied_generation() >= gen }
+
+                    let c2 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let b2 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c2, b"GET /v2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    assert ur_test_read_to_eof(c2, mut b2, dl)?
+                    let t2 = std.bytes.to_str(b2.view_of()) ?? ""
+                    assert t2.starts_with("HTTP/1.1 200 ") && t2.ends_with("\r\n\r\ntwo")
+
+                    // Suspended PullStep.Wait resumes on ServerHandle.wake() with no ticker.
+                    let c3 = ur_test_connect(port)?
+                    defer std.sys.Net.close_quiet(move c3)
+                    let b3 = std.bytes.Bytes.new()
+                    std.sys.Net.send(c3, b"GET /pull-wait HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    assert ExchangeUringTest.wait_until(3_000u64) { => ExchangeUringLog.pull_waiting() }
+                    ExchangeUringTest.sleep_ms(5u64)
+                    ExchangeUringLog.set_pull_go()
+                    h_cli.wake()
+                    assert ur_test_read_to_eof(c3, mut b3, dl)?
+                    match ExchangeUringTest.decode_chunked(b3.view_of()) {
+                        .Some(dec) => assert (std.bytes.to_str(dec.view_of()) ?? "") == "woke"
+                        .None => assert false
+                    }
+                }
+
+                let s_err: Option<std.sys.IoError> = provide {
+                    UrBasePollFwd, Exchange.UringReload, Ticker.None, SseHub.None, WorkerLane.None, PipeLane.None,
+                } {
+                    provide { UrSpyPoll(spy) } {
+                        try {
+                            srv.run()?
+                            .None
+                        } catch {
+                            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                            _ => {
+                                assert false
+                                .None
+                            }
+                        }
+                    }
+                }
+                let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if s_err is .Some(err) { fail err }
+                if j is .Err(err) { fail err }
+            }
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        if err_opt is .Some(err) { fail err }
+        assert handle.is_done() && !handle.is_ready()
+        ExchangeUringTest.assert_routing(spy, backend)
+    }
+}
+
+test "uring exchange: BodyPlan.Worker keep-alive, pipelining, outcomes, disconnect, and pool-closed sweep" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        ExchangeUringLog.Memory,
+    } {
+        if WorkerPool.max_workers() < 2u64 { return }
+        provide { SseHub.Memory(SseHubConfig { max_pending_per_conn: 16u64 }) } {
+            provide { WorkerHandler.UringTest } {
+                let pool = WorkerPool.new(WorkerConfig {
+                    offload: OffloadOptions { max_in_flight: 4u64 },
+                    workers: 1u64,
+                })?
+                defer pool.release()
+
+                let probe_fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+                let backend = probe_uring_backend(probe_fd, .WithWake)
+                std.sys.Net.close_quiet(move probe_fd)
+
+                let spy = std.sync.Shared.new_mutex<UrPollCounts>(UrPollCounts {})
+                defer std.sync.Shared.release_mutex<UrPollCounts>(move spy)
+
+                let err_opt: Option<std.sys.IoError> = scope {
+                    let t_pool = fork { pool.run() }
+                    defer pool.close()
+                    let res: Option<std.sys.IoError> = try {
+                        provide { http.WorkerLane.FromPool(pool) } {
+                            let (srv, handle) = BoundServer.bind(ServerConfig { tick_ms: .None, drain_ms: 1_000u64 })?
+                            defer handle.release()
+                            let port = srv.port()
+                            let h_cli = handle.share()
+                            defer h_cli.release()
+                            let p_cli = pool.share()
+                            defer p_cli.release()
+
+                            scope {
+                                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                                    defer {
+                                        ExchangeUringLog.open_gate()
+                                        h_cli.shutdown()
+                                    }
+                                    let dl = read_deadline(std.sys.Clock.now(), 10_000u64)
+
+                                    // 1. Sequential worker keep-alive.
+                                    let c1 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c1)
+                                    let b1 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c1, b"GET /w-ok HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_read_until(c1, mut b1, "\r\n\r\nworker-ok", dl)?
+                                    b1.clear()
+                                    std.sys.Net.send(c1, b"GET /w-ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c1, mut b1, dl)?
+                                    assert (std.bytes.to_str(b1.view_of()) ?? "").ends_with("\r\n\r\nworker-ok")
+
+                                    // 2. Pipelined rx before worker starts (worker + inline).
+                                    let c2 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c2)
+                                    let b2 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c2, b"GET /w-ok HTTP/1.1\r\nHost: x\r\n\r\nGET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c2, mut b2, dl)?
+                                    let w2 = ExchangeUringTest.find_bytes(b2.view_of(), b"worker-ok")
+                                    let e2 = ExchangeUringTest.find_bytes(b2.view_of(), b"inline-end")
+                                    assert w2 is .Some(iw) && e2 is .Some(ie) && iw < ie
+
+                                    // 3. Pipelined inline + worker + inline in one send.
+                                    let c3 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c3)
+                                    let b3 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c3, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /w-ok HTTP/1.1\r\nHost: x\r\n\r\nGET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c3, mut b3, dl)?
+                                    let s3 = ExchangeUringTest.find_bytes(b3.view_of(), b"inline-start")
+                                    let w3 = ExchangeUringTest.find_bytes(b3.view_of(), b"worker-ok")
+                                    let e3 = ExchangeUringTest.find_bytes(b3.view_of(), b"inline-end")
+                                    assert s3 is .Some(is0) && w3 is .Some(iw0) && e3 is .Some(ie0) && is0 < iw0 && iw0 < ie0
+
+                                    // 4. Pipelined rx arriving while worker is blocked on gate.
+                                    ExchangeUringLog.reset_gate()
+                                    let c4 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c4)
+                                    let b4 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c4, b"GET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ExchangeUringTest.wait_until(3_000u64) { => ExchangeUringLog.gate_started() == 1u64 }
+                                    std.sys.Net.send(c4, b"GET /bye HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    ExchangeUringTest.sleep_ms(10u64)
+                                    ExchangeUringLog.open_gate()
+                                    assert ur_test_read_to_eof(c4, mut b4, dl)?
+                                    let g4 = ExchangeUringTest.find_bytes(b4.view_of(), b"worker-gated")
+                                    let e4 = ExchangeUringTest.find_bytes(b4.view_of(), b"inline-end")
+                                    assert g4 is .Some(ig) && e4 is .Some(ie4) && ig < ie4
+
+                                    // 5. Pipelined inline + worker Outcome.Sse (64B cap) + SseHub wake (no ticker).
+                                    let c5 = ur_test_connect(port)?
+                                    let b5 = std.bytes.Bytes.new()
+                                    let sse_ok = try {
+                                        std.sys.Net.send(c5, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /w-sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                        let got_head = ur_test_read_until(c5, mut b5, "text/event-stream", dl)?
+                                        let pub_n = SseHub.publish("wsse", SseFrame.data(move "from-worker"))
+                                        let got_ev = ur_test_read_until(c5, mut b5, "data: from-worker\n\n", dl)?
+                                        let got_inline = ExchangeUringTest.find_bytes(b5.view_of(), b"inline-start") is .Some
+                                        got_head && got_inline && pub_n == 1u64 && got_ev
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                    std.sys.Net.close_quiet(move c5)
+                                    assert sse_ok
+
+                                    // 6. Worker Outcome.Pull.
+                                    let c6 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c6)
+                                    let b6 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c6, b"GET /w-pull HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c6, mut b6, dl)?
+                                    match ExchangeUringTest.decode_chunked(b6.view_of()) {
+                                        .Some(dec6) => assert (std.bytes.to_str(dec6.view_of()) ?? "") == "part1-part2"
+                                        .None => assert false
+                                    }
+
+                                    // 7. Worker Outcome.Upgrade -> 501, Outcome.Pipe -> 501, Outcome.Abort -> EOF.
+                                    let c7 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c7)
+                                    let b7 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c7, b"GET /w-upgrade HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c7, mut b7, dl)?
+                                    assert (std.bytes.to_str(b7.view_of()) ?? "").starts_with("HTTP/1.1 501 ")
+
+                                    let c8 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c8)
+                                    let b8 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c8, b"GET /w-pipe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c8, mut b8, dl)?
+                                    assert (std.bytes.to_str(b8.view_of()) ?? "").starts_with("HTTP/1.1 501 ")
+
+                                    let c9 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c9)
+                                    std.sys.Net.send(c9, b"GET /w-abort HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ur_test_expect_closed(c9, dl)?
+
+                                    // 8a. Client half-close (SHUT_WR) while worker is blocked still gets its reply and closes.
+                                    for hdr in ["Connection: close\r\n", ""] {
+                                        ExchangeUringLog.reset_gate()
+                                        let c_hc = ur_test_connect(port)?
+                                        defer std.sys.Net.close_quiet(move c_hc)
+                                        let b_hc = std.bytes.Bytes.new()
+                                        std.sys.Net.send(c_hc, "GET /w-gate HTTP/1.1\r\nHost: x\r\n${hdr}\r\n")?
+                                        std.sys.Net.shutdown_write(c_hc)?
+                                        assert ExchangeUringTest.wait_until(3_000) { => ExchangeUringLog.gate_started() == 1 }
+                                        let c_bar = ur_test_connect(port)?
+                                        defer std.sys.Net.close_quiet(move c_bar)
+                                        let b_bar = std.bytes.Bytes.new()
+                                        std.sys.Net.send(c_bar, b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                        assert ur_test_read_to_eof(c_bar, mut b_bar, dl)?
+                                        ExchangeUringLog.open_gate()
+                                        assert ur_test_read_to_eof(c_hc, mut b_hc, dl)?
+                                        let s_hc = std.bytes.to_str(b_hc.view_of()) ?? ""
+                                        assert s_hc.starts_with("HTTP/1.1 200 OK")
+                                        assert s_hc.contains("Connection: close\r\n")
+                                        assert s_hc.ends_with("\r\n\r\nworker-gated")
+                                        assert ExchangeUringTest.wait_until(3_000) { => ExchangeUringLog.get_close(2) == ExchangeUringTest.reason_code(.Closed) }
+                                    }
+                                    // Queued half-closed /w-upgrade gets 501; /w-sse closes without leaking.
+                                    ExchangeUringLog.reset_gate()
+                                    let c_hold = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_hold)
+                                    std.sys.Net.send(c_hold, b"GET /w-gate HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ExchangeUringTest.wait_until(3_000) { => ExchangeUringLog.gate_started() == 1 }
+                                    let c_hup = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_hup)
+                                    std.sys.Net.send(c_hup, b"GET /w-upgrade HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    std.sys.Net.shutdown_write(c_hup)?
+                                    let c_hsse = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_hsse)
+                                    std.sys.Net.send(c_hsse, b"GET /w-sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    std.sys.Net.shutdown_write(c_hsse)?
+                                    let q_dl = read_deadline(std.sys.Clock.now(), 3_000)
+                                    while p_cli.in_flight() < 3 && std.sys.Clock.now() < q_dl { ExchangeUringTest.sleep_ms(1) }
+                                    assert p_cli.in_flight() == 3
+                                    let c_bar2 = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_bar2)
+                                    let b_bar2 = std.bytes.Bytes.new()
+                                    std.sys.Net.send(c_bar2, b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                                    assert ur_test_read_to_eof(c_bar2, mut b_bar2, dl)?
+                                    ExchangeUringLog.open_gate()
+                                    let b_hold = std.bytes.Bytes.new()
+                                    let b_hup = std.bytes.Bytes.new()
+                                    assert ur_test_read_to_eof(c_hold, mut b_hold, dl)?
+                                    assert ur_test_read_to_eof(c_hup, mut b_hup, dl)?
+                                    assert (std.bytes.to_str(b_hup.view_of()) ?? "").starts_with("HTTP/1.1 501 ")
+                                    assert ur_test_expect_closed(c_hsse, dl)?
+                                    assert ExchangeUringTest.wait_until(3_000) { => SseHub.subscriber_count("wsse") == 0 }
+
+                                    // 8b. Client hard reset (close with unread /hello reply sends TCP RST on Linux and macOS).
+                                    if std.os.target() is .Linux | .MacOs {
+                                        ExchangeUringLog.reset_gate()
+                                        let c_disc = ur_test_connect(port)?
+                                        let sent_disc = try {
+                                            std.sys.Net.send(c_disc, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false
+                                        }
+                                        let disc_dl = read_deadline(std.sys.Clock.now(), 3_000)
+                                        let started_disc = false
+                                        while sent_disc && std.sys.Clock.now() < disc_dl {
+                                            let avail = (try std.sys.Net.readable(c_disc)).ok() ?? 0
+                                            if ExchangeUringLog.gate_started() == 1 && avail > 0 {
+                                                started_disc = true
+                                                break
+                                            }
+                                            ExchangeUringTest.sleep_ms(1)
+                                        }
+                                        std.sys.Net.close_quiet(move c_disc)
+                                        assert started_disc
+                                        assert ExchangeUringTest.wait_until(3_000) { => ExchangeUringLog.get_close(2) == ExchangeUringTest.reason_code(.IoError) }
+                                        ExchangeUringLog.open_gate()
+                                        assert ExchangeUringTest.wait_until(3_000) { => ExchangeUringLog.gate_finished() == 1 }
+                                    }
+
+                                    // 9. Pool-closed sweep closes a stranded worker slot with Shutdown.
+                                    ExchangeUringLog.reset_gate()
+                                    let c_sweep = ur_test_connect(port)?
+                                    defer std.sys.Net.close_quiet(move c_sweep)
+                                    std.sys.Net.send(c_sweep, b"GET /w-gate HTTP/1.1\r\nHost: x\r\n\r\n")?
+                                    assert ExchangeUringTest.wait_until(3_000u64) { => ExchangeUringLog.gate_started() == 1u64 }
+                                    pool.close()
+                                    assert ur_test_expect_closed(c_sweep, dl)?
+                                    assert ExchangeUringTest.wait_until(3_000u64) { => ExchangeUringLog.get_close(2u32) == ExchangeUringTest.reason_code(.Shutdown) }
+                                    ExchangeUringLog.open_gate()
+                                }
+
+                                let s_err: Option<std.sys.IoError> = provide {
+                                    UrBasePollFwd, Exchange.UringWorker, Ticker.None, PipeLane.None,
+                                } {
+                                    provide { UrSpyPoll(spy) } {
+                                        try {
+                                            srv.run()?
+                                            .None
+                                        } catch {
+                                            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path))
+                                            _ => {
+                                                assert false
+                                                .None
+                                            }
+                                        }
+                                    }
+                                }
+                                let j = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                                if s_err is .Some(err) { fail err }
+                                if j is .Err(err) { fail err }
+                            }
+                        }
+                        .None
+                    } catch {
+                        err => .Some(err)
+                    }
+                    ExchangeUringLog.open_gate()
+                    pool.close()
+                    std.tasks.Task.join_ok<()>(move t_pool)
+                    res
+                }
+                if err_opt is .Some(err) { fail err }
+                ExchangeUringTest.assert_routing(spy, backend)
+            }
+        }
+    }
+}
+
+priv layer UringControl.TestReady(handle: ServerHandle): UringControl {
+    fn needs_wake() -> bool { true }
+    fn install_wake(move wake: OffloadWake) { wake.release() }
+    fn clear_wake() {}
+    fn is_stopping() -> bool { handle.is_stopping() }
+    fn mark_ready() { server_handle_publish_ready(handle) }
+    fn mark_draining() { server_handle_mark_draining(handle) }
+    fn maybe_reload(mut _seen_gen: u64, mut _router: Router) {}
+}
+
+priv layer Exchange.UringPullBatch: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } { b.add(.Get, "/p", 0u32)? }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome { .Reply(Response.empty(200u16)) }
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 2u64 { return .Abort }
+        if flight.raw() == 3u64 { return .More }
+        let blk = ExchangeUringTest.repeat_byte(97u8, 1000u64)
+        out.push_bytes(blk.view_of())
+        .More
+    }
+}
+
+priv fn ur_test_send_cqe(
+    sess: ExchangeSession, mut ring: std.sys.Uring, mut st: UringState, router: Router,
+    cqe: std.sys.UringCqe, idx: u64, move buf: std.bytes.Bytes, cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    provide { ExchangeDispatchOps(sess, 77u64) } { ur_on_send_cqe(mut ring, mut st, router, cqe, idx, move buf, cur) }
+}
+
+priv fn ur_test_drain_staged(
+    sess: ExchangeSession, mut ring: std.sys.Uring, mut st: UringState, lraw: i32, router: Router, idx: u64, cur: Now,
+) needs { Exchange, SseHub, WorkerLane, PipeLane, std.sys.Net } {
+    let no_owned: Option<std.os.Fd> = .None
+    defer drop_owned_listener(move no_owned)
+    let no_wake = OffloadWake.none()
+    defer no_wake.release()
+    provide { ExchangeDispatchOps(sess, 77u64) } {
+        let attempts = 0u32
+        while st.slots[idx].tx_staged is .Some {
+            assert attempts < 256u32
+            attempts += 1u32
+            ExchangeUringTest.submit_wait_ok(mut ring, 1u32)
+            let _ = reap_uring_turn(mut ring, mut st, mut no_owned, lraw, router, cur, no_wake)
+        }
+    }
+}
+
+priv fn ur_test_wait_readable(fd: i32) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let .Ok(poll) = (try std.sys.Poll.open()) else { return false }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let dl = read_deadline(std.sys.Clock.now(), 2_000u64)
+    (try http.poll.wait_until(mut poll, mut events, .Some(dl))) is .Ok(.Ready)
+}
+
+test "uring exchange: one-shot deferred readiness, idle stream rx recycling, and pull batching" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, SseHub.None, WorkerLane.None, PipeLane.None, Ticker.ExchangeUringStop, Exchange.UringPullBatch } {
+        // 1. One-shot initial readiness preserves set_ready(false) and respects shutdown().
+        let (bs1, bh1) = BoundServer.bind(ServerConfig {})?
+        defer bs1.close(); defer bh1.release()
+        let (bs2, bh2) = BoundServer.bind(ServerConfig {})?
+        defer bs2.close(); defer bh2.release()
+        bh2.shutdown()
+        server_handle_publish_ready(bh2)
+        assert !bh2.is_ready()
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        if probe_uring_backend(listener, .WithWake) is .Uring {
+            // Non-listening connected socket fails initial ACCEPT with -EINVAL before mark_ready runs.
+            let port = std.sys.Net.local_port(listener)?
+            let c_bad = ur_test_connect(port)?; defer std.sys.Net.close_quiet(move c_bad)
+            let s_bad = std.sys.Net.accept_nonblocking(listener)?; defer std.sys.Net.close_quiet(move s_bad)
+            let none_owned: Option<std.os.Fd> = .None
+            defer drop_owned_listener(move none_owned)
+            let router = compile_exchange()?
+            let seen_gen: u64 = 0
+            let sess = ExchangeSession.new(); defer sess.close()
+            let out = provide { UringControl.TestReady(bh1) } {
+                serve_exchange_uring_core(c_bad.borrow().raw_fd(), mut none_owned, mut router, mut seen_gen, sess, ServeOptions {})?
+            }
+            assert out == .Unavailable && !bh1.is_ready()
+
+            // Synthetic readiness probe turn must not fire Ticker.on_tick (tick_ms: None) before a wakeup.
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                let (bs3, bh3) = BoundServer.bind(ServerConfig { drain_ms: 50u64 })?
+                defer bh3.release()
+                let h_cli = bh3.share()
+                defer h_cli.release()
+                let code = scope {
+                    let watcher = fork {
+                        defer h_cli.shutdown()
+                        let saw = ExchangeUringTest.wait_until(2_000u64) { => h_cli.is_ready() || h_cli.is_done() }
+                        let ready_ok = saw && !h_cli.wait_timeout(25_000_000u64) && h_cli.is_ready() && !h_cli.is_done()
+                        h_cli.wake()
+                        let stop_ok = ExchangeUringTest.wait_until(2_000u64) { => h_cli.is_done() }
+                        if !ready_ok { 1u8 } else if !stop_ok { 2u8 } else { 0u8 }
+                    }
+                    let run_ok = try {
+                        bs3.run()?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                        _ => {
+                            assert false
+                            false
+                        }
+                    }
+                    let res = std.tasks.Task.join_ok<u8>(move watcher)
+                    assert run_ok
+                    res
+                }
+                assert code == 0u8
+            }
+        }
+        server_handle_publish_ready(bh1); assert bh1.is_ready()
+        bh1.set_ready(false); server_handle_publish_ready(bh1); assert !bh1.is_ready()
+        bh1.set_ready(true); assert bh1.is_ready()
+
+        if probe_uring_backend(listener, .Plain) is .Poll { return }
+        let lraw = listener.borrow().raw_fd()
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = Config {}
+        let router = compile_exchange()?
+        // 2. Idle SSE, Pull, and non-pipelined Worker slots recycle rx <= IDLE_CAP after EAGAIN/discard/reconfig.
+        let c0 = ur_test_connect(port)?; defer std.sys.Net.close_quiet(move c0)
+        let s0: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?); defer drop_owned_listener(move s0)
+        let c1 = ur_test_connect(port)?; defer std.sys.Net.close_quiet(move c1)
+        let s1: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?); defer drop_owned_listener(move s1)
+        let c2 = ur_test_connect(port)?; defer std.sys.Net.close_quiet(move c2)
+        let s2: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?); defer drop_owned_listener(move s2)
+        let c3 = ur_test_connect(port)?; defer std.sys.Net.close_quiet(move c3)
+        let s3: Option<std.os.Fd> = .Some(std.sys.Net.accept_nonblocking(listener)?); defer drop_owned_listener(move s3)
+        let .Some(ring) = open_uring(lraw) else { fail std.sys.io(.Invalid, "open_uring returned None after probe succeeded") }
+        let st = new_uring_state(cfg, 8u64, 77u64)
+        let dc = DateCache.new(); let cur = dc.now()
+        let base_sse = sse_slot_from_config(cfg, SseConfig { max_queue_bytes: EXCHANGE_PULL_MAX_QUEUE_BYTES }, cur.ms)
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s0), gen: 1, conn_gen: 1, conn: Conn.open(cfg, cur.ms), kind: .Stream(base_sse) })
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s1), gen: 2, conn_gen: 1, conn: Conn.open(cfg, cur.ms), kind: .Stream(SseSlot { is_pull: true, ..base_sse }) })
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s2), gen: 3, conn_gen: 1, conn: Conn.open(cfg, cur.ms), kind: .Stream(SseSlot { pause_reads: true, ..base_sse }) })
+        let small_cfg = Config { max_head: 512 }
+        st.slots.push(UrSlot { fd: ExchangeUringTest.take_raw(mut s3), gen: 4, conn_gen: 1, conn: Conn.open(small_cfg, cur.ms), kind: .Stream(SseSlot { pause_reads: true, ..base_sse }) })
+        for i in 0u64..4u64 {
+            st.slots[i].conn.state.flags = st.slots[i].conn.state.flags | STATE_POOL_RX
+        }
+        st.open = 4
+        for i in 0u64..3u64 {
+            uring_drain_stream(mut ring, mut st, i, cur.ms)
+            assert st.slots[i].conn.rx.cap() <= IDLE_CAP
+        }
+        assert st.rx_pool.len() == 1
+        assert (try std.sys.Net.send(c0, b"discard-me")) is .Ok
+        assert ur_test_wait_readable(st.slots[0].fd)
+        uring_drain_stream(mut ring, mut st, 0, cur.ms)
+        assert st.slots[0].fd >= 0 && !st.slots[0].closing
+        assert st.slots[0].conn.rx.len() == 0 && st.slots[0].conn.rx.cap() <= IDLE_CAP && st.rx_pool.len() == 1
+        let probe = std.bytes.Bytes.new()
+        assert ur_recv_spare(st.slots[0].fd, mut probe, 16u64) is .Blocked
+        st.slots[2].conn.rx.reserve(SERVE_READ); st.slots[2].conn.rx.push_str("GET / HTTP/1.1\r\n\r\n")
+        assert uring_update_stream_config(mut ring, mut st, uring_conn_id(st, 2), SseConfig {}, .Sse, cur.ms)
+        assert st.slots[2].conn.rx.cap() <= IDLE_CAP && st.rx_pool.len() == 2
+        assert (try std.sys.Net.send(c3, b"X")) is .Ok
+        assert ur_test_wait_readable(st.slots[3].fd)
+        uring_drain_stream(mut ring, mut st, 3, cur.ms)
+        assert st.slots[3].conn.owed() && st.slots[3].conn.rx.cap() <= IDLE_CAP && st.rx_pool.len() == 2
+
+        // 3. Unstalled async Pull batches up to TURN_STEPS / HIGH_WATER without returning has_more; stalled stops after 1.
+        let pid = uring_conn_id(st, 1)
+        let psess = ExchangeSession.new(); defer psess.close()
+        std.sync.Mutex.with<ExchangeState, ()>(psess.state, { mut es: ExchangeState =>
+            let _ = es.pulls.put(pid.raw(), ActivePull { id: pid, meta: RequestMeta { conn_id: pid }, flight: FlightId.new(1), chunked: false })
+        })
+        st.slots[1].tx_inflight = true; st.slots[1].tx_inflight_len = 16
+        assert !(pump_exchange_pulls_with(psess) { op, bytes => uring_stream_op(mut ring, mut st, op, bytes, cur.ms) })
+        assert uring_slot_pending(st.slots[1]) == 16 + EXCHANGE_PULL_TURN_STEPS * 1000
+        assert !(pump_exchange_pulls_with(psess) { op, bytes => uring_stream_op(mut ring, mut st, op, bytes, cur.ms) })
+        assert uring_slot_pending(st.slots[1]) == 66_016
+        // Partial SEND CQE marks tx_stalled; draining the remainder clears it even with tx_staged populated.
+        let _ = st.slots[1].tx_staged.take()
+        let tud = http.uring.user_data(http.uring.TAG_SEND, 2, 1)
+        st.slots[1].tx_ud = tud; st.slots[1].tx_inflight_len = 4
+        let b1 = ExchangeUringTest.repeat_byte(65u8, 4u64)
+        ur_test_send_cqe(psess, mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud, res: 2, has_send_buf: true }, 1, move b1, cur)
+        assert st.slots[1].tx_stalled && st.slots[1].tx_inflight
+        let before_stall = uring_slot_pending(st.slots[1])
+        assert !(pump_exchange_pulls_with(psess) { op, bytes => uring_stream_op(mut ring, mut st, op, bytes, cur.ms) })
+        assert uring_slot_pending(st.slots[1]) == before_stall + 1000 && st.slots[1].tx_staged is .Some
+        ur_test_drain_staged(psess, mut ring, mut st, lraw, router, 1, cur)
+        assert !st.slots[1].tx_stalled && st.slots[1].tx_inflight && st.slots[1].tx_inflight_len == 1000
+        assert !(pump_exchange_pulls_with(psess) { op, bytes => uring_stream_op(mut ring, mut st, op, bytes, cur.ms) })
+        assert uring_slot_pending(st.slots[1]) == 1000 + EXCHANGE_PULL_TURN_STEPS * 1000
+
+        // 4. Half-closed harvested Pull expires at write_timeout_ms; rejected SSE drains in-flight SEND first.
+        st.closed_streams.clear()
+        let id0 = uring_conn_id(st, 0)
+        st.slots[0].kind = .Stream(SseSlot { is_pull: true, peer_read: .Ended, ..base_sse })
+        assert uring_update_stream_config(mut ring, mut st, id0, SseConfig { write_timeout_ms: 50 }, .Pull, cur.ms)
+        uring_stream_on_timer(mut ring, mut st, 0, cur.ms + 49)
+        assert st.closed_streams.is_empty()
+        uring_stream_on_timer(mut ring, mut st, 0, cur.ms + 50)
+        assert st.closed_streams.len() == 1
+        assert st.closed_streams[0] == ClosedStream { id: id0, reason: .PeerClosed }
+
+        let id2 = uring_conn_id(st, 2)
+        let tud2 = http.uring.user_data(http.uring.TAG_SEND, 3, 2)
+        st.slots[2].kind = .Stream(SseSlot { is_pull: true, peer_read: .Ended, write_deadline: .Some(cur.ms + 500), ..base_sse })
+        st.slots[2].tx_inflight = true
+        st.slots[2].tx_inflight_len = 4
+        st.slots[2].tx_ud = tud2
+        assert !uring_update_stream_config(mut ring, mut st, id2, SseConfig {}, .Sse, cur.ms)
+        assert !st.slots[2].closing
+        assert st.slots[2].kind is .Stream(cs2) && cs2.finish is .Close(.PeerClosed) && cs2.write_deadline == .Some(cur.ms + 500)
+            && stream_closes_cleanly(cs2, .PeerClosed)
+        let b2 = ExchangeUringTest.repeat_byte(66, 4)
+        ur_test_send_cqe(psess, mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud2, res: 4, has_send_buf: true }, 2, move b2, cur)
+        assert st.closed_streams.len() == 2
+        assert st.closed_streams[1] == ClosedStream { id: id2, reason: .PeerClosed }
+
+        // 5. Cross-turn PullStep.Abort and empty-pull Overflow keep in-flight/staged bytes queued
+        //    without clean shutdown_write; a stalled Abort drain still expires at write_deadline.
+        let id3 = uring_conn_id(st, 3)
+        let tud3 = http.uring.user_data(http.uring.TAG_SEND, 4, 3)
+        st.slots[3].kind = .Stream(SseSlot { is_pull: true, write_deadline: .Some(cur.ms + 500), ..base_sse })
+        st.slots[3].tx_inflight = true
+        st.slots[3].tx_inflight_len = 4
+        st.slots[3].tx_ud = tud3
+        std.sync.Mutex.with<ExchangeState, ()>(psess.state, { mut es: ExchangeState =>
+            let _ = es.pulls.put(pid.raw(), ActivePull { id: pid, meta: RequestMeta { conn_id: pid }, flight: FlightId.new(2), chunked: false })
+            let _ = es.pulls.put(id3.raw(), ActivePull { id: id3, meta: RequestMeta { conn_id: id3 }, flight: FlightId.new(3), chunked: false, empty_pulls: EXCHANGE_MAX_EMPTY_PULLS - 1 })
+        })
+        assert !(pump_exchange_pulls_with(psess) { op, bytes => uring_stream_op(mut ring, mut st, op, bytes, cur.ms) })
+        assert !st.slots[1].closing && uring_slot_pending(st.slots[1]) == 1000 + EXCHANGE_PULL_TURN_STEPS * 1000 && st.slots[1].tx_staged is .Some
+        let wd1: u64 = if st.slots[1].kind is .Stream(cs1) && cs1.write_deadline is .Some(d) {
+            assert cs1.finish is .Close(.IoError) && !stream_closes_cleanly(cs1, .IoError)
+            d
+        } else {
+            assert false
+            0u64
+        }
+        assert !st.slots[3].closing
+        assert st.slots[3].kind is .Stream(cs3) && cs3.finish is .Close(.Overflow) && !stream_closes_cleanly(cs3, .Overflow)
+        assert std.sync.Mutex.with<ExchangeState, bool>(psess.state, { mut es: ExchangeState => es.pulls.is_empty() })
+        let b3 = ExchangeUringTest.repeat_byte(67, 4)
+        ur_test_send_cqe(psess, mut ring, mut st, router, std.sys.UringCqe { ok: true, user_data: tud3, res: 4, has_send_buf: true }, 3, move b3, cur)
+        uring_stream_on_timer(mut ring, mut st, 1, wd1)
+        assert st.closed_streams.len() == 4
+        assert st.closed_streams[2] == ClosedStream { id: id3, reason: .Overflow }
+        assert st.closed_streams[3] == ClosedStream { id: pid, reason: .WriteTimeout }
+        teardown_uring(move ring, mut st)
+    }
+}

@@ -1,0 +1,415 @@
+/// Explicit opt-in atomic-RC heap handle (`Shared<T>`) for data shared beyond a lexical scope
+/// (e.g. `Shared<Mutex<T>>`, `Shared<StageImage>`). `linear` (never `std.Copy`), `Portable +
+/// Shareable` iff `T: Portable + Shareable`. Heap layout: `{ count: u64, [pad], T }`.
+namespace std.sync;
+
+priv const SHARED_MAX_COUNT: u64 = 4611686018427387904u64;
+priv fn shared_unwrap_ptr<T: ?Discard>(move s: Shared<T>) -> u64 = @intrinsic("atomic_into_inner");
+priv fn shared_view_at<T: ?Discard>(addr: u64) -> view T = @intrinsic("cell_load_at");
+
+/// Std-realm heap cell allocation primitives (Law S3/S4: sealed from `Realm.User`).
+pub fn std.rt.cell_alloc(bytes: u64) -> u64 = @intrinsic("rt_alloc");
+pub fn std.rt.cell_free(addr: u64) = @intrinsic("rt_free");
+@derive(Copy)
+priv struct SharedWrap<T> { inner: T }
+@derive(Copy)
+@repr(C)
+priv struct SharedSliceHdr { data: u64, len: u64 }
+priv fn shared_hdr_addr(h: SharedSliceHdr) -> u64 = @intrinsic("atomic_addr");
+priv fn shared_borrow_slice<T: ?Discard>(s: Shared<T>, addr: u64) -> [T] from { s } {
+    let _ = s;
+    let hdr = SharedSliceHdr { data: addr, len: 1u64 };
+    let out: [T] = std.rt.cell_load_at<[T]>(shared_hdr_addr(hdr));
+    let _ = hdr.len;
+    out
+}
+priv fn shared_check_live(ok: bool) requires ok {}
+
+/// `[T]` over `len` items at `data`, lent for as long as `owner` lives (the caller's
+/// promise that whatever holds those items outlives `owner` and never moves or writes them).
+priv fn shared_borrow_raw<T: ?Discard, O: ?Discard>(owner: O, data: u64, len: u64) -> [T] from { owner } {
+    let _ = owner
+    let hdr = SharedSliceHdr { data, len }
+    let out: [T] = std.rt.cell_load_at<[T]>(shared_hdr_addr(hdr))
+    let _ = hdr.len
+    out
+}
+
+priv fn shared_slice_ptr<T: ?Discard>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+
+/// A `Vec`'s items as [[std.rt.borrow_backing_at]] lends them: where the first one lives and
+/// how many there are. Sealed (std realm, Law S3/S4): [[std.rt.vec_backing]] is the only way to
+/// fill one and [[std.rt.empty_backing]] the only empty one, so no caller mints a backing from
+/// an integer, and its address never leaves `std.rt`.
+@derive(Copy)
+pub struct std.rt.BorrowBacking<T> { priv data: u64 = 0u64, priv count: u64 = 0u64 }
+
+/// The backing that lends nothing: every [[std.rt.borrow_backing_at]] on it traps.
+pub fn std.rt.empty_backing<T: ?Discard>() -> std.rt.BorrowBacking<T> {
+    std.rt.BorrowBacking { data: 0u64, count: 0u64 }
+}
+
+/// `v`'s items, for [[std.rt.borrow_backing_at]] while `v` is neither moved out of its heap
+/// block nor written. Empty for an empty `v`, and under the BIR VM, whose values have no raw
+/// address: a caller then keeps its owned path.
+pub fn std.rt.vec_backing<T: ?Discard>(v: Vec<T>) -> std.rt.BorrowBacking<T> {
+    if std.perf.steps() > 0u64 || v.len() == 0u64 { return std.rt.empty_backing<T>() }
+    std.rt.BorrowBacking { data: shared_slice_ptr<T>(v.view_of()), count: v.len() }
+}
+
+/// How many items `b` lends: zero for [[std.rt.empty_backing]].
+pub fn std.rt.BorrowBacking.len<T: ?Discard>(b: std.rt.BorrowBacking<T>) -> u64 { b.count }
+
+/// Whether `a` and `b` lend the same items.
+pub fn std.rt.BorrowBacking.same<T: ?Discard>(a: std.rt.BorrowBacking<T>, b: std.rt.BorrowBacking<T>) -> bool {
+    a.data == b.data && a.count == b.count
+}
+
+/// Item `idx` of `b`, lent in place for as long as `owner` lives, never copied. Traps on an
+/// empty backing or an index past its length. The caller guarantees the `Vec` behind `b`
+/// outlives `owner` and is never moved or written meanwhile.
+pub fn std.rt.borrow_backing_at<T: ?Discard, O: ?Discard>(owner: O, b: std.rt.BorrowBacking<T>, idx: u64) -> view T from { owner } {
+    shared_check_live(b.data != 0u64 && idx < b.count)
+    let items: [T] = shared_borrow_raw<T, O>(owner, b.data, b.count)
+    items[idx]
+}
+
+/// Where `T` starts in its aligned box: past the count word, rounded up to its alignment.
+/// This is the one definition of `Shared<T>`'s payload offset: the box allocators here and in
+/// `std.rt` use it at run time, and `compiler/llvm/llvm_type_glue.blood` calls it at compile time
+/// for the drop glue's payload `getelementptr`, so a box's payload can never move in one place only.
+/// Tiny, so `@inline(always)` folds it across `--lto=off` units.
+@inline(always)
+pub fn std.rt.shared_off_for(align: u64) -> u64 {
+    if align > std.rt.SHARED_BOX_COUNT { align } else { std.rt.SHARED_BOX_COUNT }
+}
+
+priv fn shared_alloc_box(off: u64, size: u64) -> u64 {
+    let bytes = off + size;
+    let n = if bytes < 8u64 { 8u64 } else { bytes };
+    let ptr = std.rt.cell_alloc_aligned(n, off);
+    shared_check_live(ptr != 0u64);
+    std.rt.atomic_store_at<u64>(ptr, 1u64, Ordering.Relaxed);
+    ptr
+}
+
+@inline
+priv fn shared_inc(ptr: u64) -> u64 {
+    let prev = std.rt.atomic_fetch_add_at<u64>(ptr, 1u64, Ordering.Relaxed);
+    shared_check_live(prev > 0u64 && prev < SHARED_MAX_COUNT);
+    ptr
+}
+
+@inline
+priv fn shared_dec(ptr: u64) -> bool {
+    let prev = std.rt.atomic_fetch_sub_at<u64>(ptr, 1u64, Ordering.Release);
+    shared_check_live(prev > 0u64);
+    if prev != 1u64 { return false }
+    // Zero is in every prior holder's release sequence. Acquire it before teardown
+    // with a load, since ThreadSanitizer doesn't model standalone fences.
+    let _ = std.rt.atomic_load_at<u64>(ptr, Ordering.Acquire)
+    true
+}
+
+priv fn shared_try_claim(ptr: u64) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u64>(ptr, 1u64, 0u64, Ordering.Acquire, Ordering.Relaxed);
+    won
+}
+
+/// Explicit atomic-RC handle (`linear`: `.copy()` refused; raw `ptr` is `priv` per Law S1/S4).
+@prelude
+pub linear struct Shared<T> { priv ptr: u64 }
+
+pub fn Shared.new<T: ?Discard + std.Portable + std.Shareable>(move value: T) -> Shared<T> {
+    let off = std.rt.shared_off_for(std.mem.align_of<T>());
+    let size = std.mem.size_of<T>();
+    let ptr = shared_alloc_box(off, size);
+    std.rt.cell_store_at<T>(ptr + off, move value);
+    shared_retire_range_at(ptr + off, size);
+    Shared<T> { ptr }
+}
+
+pub fn Shared.share<T: ?Discard + std.Portable + std.Shareable>(s: Shared<T>) -> Shared<T> {
+    Shared<T> { ptr: shared_inc(s.ptr) }
+}
+
+pub fn Shared.strong_count<T: ?Discard + std.Portable + std.Shareable>(s: Shared<T>) -> u64 {
+    std.rt.atomic_load_at<u64>(s.ptr, Ordering.Acquire)
+}
+
+/// Borrows `T` in place for `f` (zero copies, zero COW, `T` stays at its heap address).
+/// `from { f }` rejects views borrowed from `T` escaping the closure at check time.
+@overflow(wrap)
+pub fn Shared.with<T: ?Discard + std.Portable + std.Shareable, R: ?Discard>(s: Shared<T>, f: |T| -> R from { f }) -> R {
+    // `shared_alloc_box` reserves at least `off` bytes past `ptr`, so this offset cannot wrap u64.
+    let addr = s.ptr + std.rt.shared_off_for(std.mem.align_of<T>());
+    if std.perf.steps() > 0u64 {
+        let v: view SharedWrap<T> = shared_view_at<SharedWrap<T>>(addr);
+        f(v.inner)
+    } else {
+        let items: [T] = shared_borrow_slice<T>(s, addr);
+        f(items[0])
+    }
+}
+
+pub fn Shared.try_unwrap<T: ?Discard + std.Portable + std.Shareable>(move s: Shared<T>) -> Result<T, Shared<T>> {
+    let ptr = shared_unwrap_ptr<T>(move s);
+    if !shared_try_claim(ptr) { return Result<T, Shared<T>>.Err(Shared<T> { ptr }) }
+    let off = std.rt.shared_off_for(std.mem.align_of<T>());
+    shared_retire_range_at(ptr + off, std.mem.size_of<T>());
+    let val: T = std.rt.cell_load_at<T>(ptr + off);
+    std.rt.cell_free_aligned(ptr, off);
+    Result<T, Shared<T>>.Ok(val)
+}
+
+@inline
+pub fn Shared.release<T: std.Portable + std.Shareable>(move s: Shared<T>) {
+    let ptr = shared_unwrap_ptr<T>(move s);
+    if shared_dec(ptr) {
+        let off = std.rt.shared_off_for(std.mem.align_of<T>());
+        shared_retire_range_at(ptr + off, std.mem.size_of<T>());
+        let _val: T = std.rt.cell_load_at<T>(ptr + off);
+        std.rt.cell_free_aligned(ptr, off);
+    }
+}
+
+/// Releases one reference to `s`; on the last reference (`1 -> 0`), loads the owned `T`, frees
+/// the `Shared` box, and passes `move val` to `drop_value` so linear payloads (`?Discard`) are
+/// explicitly disposed.
+pub fn Shared.release_with<T: ?Discard + std.Portable + std.Shareable>(move s: Shared<T>, drop_value: |move T| -> () from { drop_value }) {
+    let ptr = shared_unwrap_ptr<T>(move s);
+    if shared_dec(ptr) {
+        let off = std.rt.shared_off_for(std.mem.align_of<T>());
+        shared_retire_range_at(ptr + off, std.mem.size_of<T>());
+        let val: T = std.rt.cell_load_at<T>(ptr + off);
+        std.rt.cell_free_aligned(ptr, off);
+        drop_value(move val);
+    }
+}
+
+/// Retires raw-address lockdep nodes inside `[base, base + size)` when lockdep is active so
+/// `Shared<T>` payloads holding raw `std.rt.mutex_lock_at` locks do not leave stale address
+/// ordering on slab reuse. Does not match `LOCKDEP_ID_TAG | id` keys used by movable `Mutex<T>`
+/// fields (which lack type metadata here, never alias on slab reuse, and are retired by
+/// `Mutex.into_inner` or [[shared_retire_mutex_at]]; abandoning one on an `@export` trap unwind
+/// without calling `Mutex.into_inner` leaves its tagged node unretired).
+@inline
+priv fn shared_retire_range_at(base: u64, size: u64) {
+    if std.rt.lockdep_maybe_retire() {
+        std.rt.lockdep_retire_range_if_ready(base, size);
+    }
+}
+
+/// Retires the in-place heap `Mutex<T>.state` address of a `Shared<Mutex<T>>` box when lockdep
+/// is active so slab reuse of the box never inherits stale lock ordering from a prior instance.
+@inline
+priv fn shared_retire_mutex_at<T: ?Discard + std.Portable>(ptr: u64, off: u64) {
+    if std.rt.lockdep_maybe_retire() {
+        let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(ptr + off);
+        let id_a = mutex_id_addr<T>(v.inner);
+        let id = std.rt.atomic_swap_at<u32>(id_a, 0u32, Ordering.AcqRel);
+        if id != 0u32 { std.rt.lockdep_retire_if_ready(std.rt.LOCKDEP_ID_TAG | id.to_u64()) }
+    }
+}
+
+/// Specialized `Shared<Mutex<T>>` surface (`T: ?Discard + std.Portable`).
+pub fn Shared.new_mutex<T: ?Discard + std.Portable>(move value: T) -> Shared<Mutex<T>> {
+    let off = std.rt.shared_off_for(std.mem.align_of<Mutex<T>>());
+    let ptr = shared_alloc_box(off, std.mem.size_of<Mutex<T>>());
+    std.rt.cell_store_at<Mutex<T>>(ptr + off, move Mutex.new<T>(move value));
+    shared_retire_mutex_at<T>(ptr, off);
+    Shared<Mutex<T>> { ptr }
+}
+
+/// Lends `T` under the box's mutex inline, forwarding callback `fails` to the enclosing scope: the value is written back and the mutex
+/// unlocked on every exit, so a failing closure cannot leave a stale value or a held lock.
+@inline
+pub fn Shared.with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Shared<Mutex<T>>, f: |mut T| -> R from { f } fails E) -> R fails E {
+    let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(s.ptr + std.rt.shared_off_for(std.mem.align_of<Mutex<T>>()));
+    let (sa, oa, va, ia) = mutex_addrs_id<T>(v.inner);
+    let node = mutex_unwind_blank()
+    let depth = mutex_unwind_depth()
+    let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
+    let tok = mutex_lock_linked(sa, oa, ia, node_a, depth)
+    defer mutex_unlock_linked(sa, oa, ia, tok)
+    let val: T = std.rt.cell_load_at<T>(va);
+    defer std.rt.cell_store_at<T>(va, move val);
+    f(mut val)?
+}
+
+/// Non-blocking inline variant of [[Shared.with_mutex]]: returns `None` immediately when held, or
+/// runs `f` inline (forwarding `fails`) with guaranteed
+/// write-back and unlock on every exit.
+@inline
+pub fn Shared.try_with_mutex<T: ?Discard + std.Portable, R: ?Discard>(s: view Shared<Mutex<T>>, f: |mut T| -> R from { f } fails E) -> Option<R> fails E {
+    let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(s.ptr + std.rt.shared_off_for(std.mem.align_of<Mutex<T>>()));
+    let (sa, oa, va, ia) = mutex_addrs_id<T>(v.inner);
+    let node = mutex_unwind_blank()
+    let depth = mutex_unwind_depth()
+    let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
+    let (won, tok) = mutex_try_lock_linked(sa, oa, ia, node_a, depth)
+    if !won { return .None }
+    defer mutex_unlock_linked(sa, oa, ia, tok)
+    let val: T = std.rt.cell_load_at<T>(va);
+    defer std.rt.cell_store_at<T>(va, move val);
+    Option<R>.Some(f(mut val)?)
+}
+
+/// Frees the aligned `Shared<Mutex<T>>` box when `st` is poisoned (`MUTEX_POISONED`)
+/// without reading the possibly moved-out `T` bytes.
+priv fn shared_reclaim_poisoned_mutex_box(ptr: u64, off: u64, st: u32) -> bool {
+    if mutex_is_poisoned_state(st) {
+        std.rt.cell_free_aligned(ptr, off);
+        true
+    } else {
+        false
+    }
+}
+
+/// Retires the in-place lockdep node and delegates to [[shared_reclaim_poisoned_mutex_box]] when
+/// `st` is poisoned.
+@inline
+priv fn shared_reclaim_poisoned_mutex_at<T: ?Discard + std.Portable>(ptr: u64, off: u64, st: u32) -> bool {
+    if mutex_is_poisoned_state(st) { shared_retire_mutex_at<T>(ptr, off) }
+    shared_reclaim_poisoned_mutex_box(ptr, off, st)
+}
+
+pub fn Shared.try_unwrap_mutex<T: ?Discard + std.Portable>(move s: Shared<Mutex<T>>) -> Result<T, Shared<Mutex<T>>> {
+    let ptr = shared_unwrap_ptr<Mutex<T>>(move s);
+    if !shared_try_claim(ptr) { return Result<T, Shared<Mutex<T>>>.Err(Shared<Mutex<T>> { ptr }) }
+    let off = std.rt.shared_off_for(std.mem.align_of<Mutex<T>>());
+    let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(ptr + off);
+    let st = mutex_state_load<T>(v.inner);
+    let _ = shared_reclaim_poisoned_mutex_at<T>(ptr, off, st);
+    mutex_trap_unrecoverable(st != MUTEX_UNLOCKED);
+    shared_retire_mutex_at<T>(ptr, off);
+    let m: Mutex<T> = std.rt.cell_load_at<Mutex<T>>(ptr + off);
+    std.rt.cell_free_aligned(ptr, off);
+    Result<T, Shared<Mutex<T>>>.Ok(Mutex.into_inner<T>(move m))
+}
+
+/// Cold teardown for [[Shared.release_mutex]] and [[Shared.release_mutex_with]] on the last
+/// reference (`1 -> 0`): reclaims a poisoned box and returns `.None`, traps if a live lock is
+/// still held, and otherwise unwraps `T`, frees the box, and returns `.Some(val)`.
+@cold
+priv fn shared_take_mutex_slow<T: ?Discard + std.Portable>(ptr: u64) -> Option<T> {
+    let off = std.rt.shared_off_for(std.mem.align_of<Mutex<T>>());
+    let v: view SharedWrap<Mutex<T>> = shared_view_at<SharedWrap<Mutex<T>>>(ptr + off);
+    let st = mutex_state_load<T>(v.inner);
+    // `T` may be moved out: retire lockdep and drop the box, never its stale bytes.
+    if shared_reclaim_poisoned_mutex_at<T>(ptr, off, st) { return Option<T>.None }
+    // The last reference cannot legally be released while another holder is inside
+    // `with_mutex` (that holder owns a reference of its own), so a live lock here means a
+    // leaked handle: trap instead of reading or freeing a cell that section still owns.
+    mutex_trap_unrecoverable(st != MUTEX_UNLOCKED);
+    shared_retire_mutex_at<T>(ptr, off);
+    let m: Mutex<T> = std.rt.cell_load_at<Mutex<T>>(ptr + off);
+    let val: T = Mutex.into_inner<T>(move m);
+    std.rt.cell_free_aligned(ptr, off);
+    Option<T>.Some(move val)
+}
+
+/// Keeps `T`'s drop glue out of line for `@inline` [[Shared.release_mutex]].
+@cold
+priv fn shared_drop_mutex_slow<T: std.Portable>(ptr: u64) {
+    let _ = shared_take_mutex_slow<T>(ptr);
+}
+
+/// Releases one reference to `s`; on the last reference (`1 -> 0`), reclaims a poisoned box
+/// without reading or dropping `T`, traps if a live lock is still held, and otherwise unwraps `T`,
+/// drops it, and frees the box. For linear `T` (`?Discard`), use [[Shared.release_mutex_with]].
+@inline
+pub fn Shared.release_mutex<T: std.Portable>(move s: Shared<Mutex<T>>) {
+    let ptr = shared_unwrap_ptr<Mutex<T>>(move s);
+    if shared_dec(ptr) {
+        shared_drop_mutex_slow<T>(ptr);
+    }
+}
+
+/// Releases one reference to `s`; on the last reference (`1 -> 0`), frees the `Shared` box without
+/// reading `T` or calling `drop_value` when the mutex is poisoned, traps if a live lock is still
+/// held, and otherwise unwraps `T`, frees the box, and passes `move val` to `drop_value` so linear
+/// payloads (`?Discard`) are explicitly disposed.
+pub fn Shared.release_mutex_with<T: ?Discard + std.Portable>(move s: Shared<Mutex<T>>, drop_value: |move T| -> () from { drop_value }) {
+    let ptr = shared_unwrap_ptr<Mutex<T>>(move s);
+    if shared_dec(ptr) {
+        let taken = shared_take_mutex_slow<T>(ptr);
+        match move taken {
+            Option.Some(val) => drop_value(move val),
+            Option.None => (),
+        }
+    }
+}
+
+@interior_mut
+priv linear struct SharedAtomicView<T> { inner: T }
+priv fn shared_atomic_view_addr_raw<T: ?Discard>(w: SharedAtomicView<T>) -> u64 = @intrinsic("atomic_addr");
+priv fn shared_atomic_view_addr<T: ?Discard>(w: SharedAtomicView<T>) -> u64 { shared_atomic_view_addr_raw<T>(w) }
+
+priv fn shared_atomic_box<T: std.Copy + std.Portable + std.Shareable>(init: T) -> u64 {
+    let off = std.rt.shared_off_for(std.mem.align_of<Atomic<T>>());
+    let ptr = shared_alloc_box(off, std.mem.size_of<Atomic<T>>());
+    std.rt.cell_store_at<Atomic<T>>(ptr + off, Atomic<T> { cell: init });
+    ptr
+}
+
+priv fn shared_atomic_take<T: std.Copy + std.Portable + std.Shareable>(ptr: u64) -> T {
+    let off = std.rt.shared_off_for(std.mem.align_of<Atomic<T>>());
+    let a: Atomic<T> = std.rt.cell_load_at<Atomic<T>>(ptr + off);
+    std.rt.cell_free_aligned(ptr, off);
+    let Atomic { cell } = move a;
+    cell
+}
+
+/// Allocates a refcounted atomic box (`{ count: u64, [pad], Atomic<T> }`) for any supported
+/// atomic width (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`/`bool`).
+pub fn Shared.new_atomic<T: std.Copy + std.Portable + std.Shareable>(init: T) -> Shared<Atomic<T>> {
+    Shared<Atomic<T>> { ptr: shared_atomic_box<T>(init) }
+}
+
+/// Claims the sole reference to a `Shared<Atomic<T>>`, unwrapping the inner `T` on success or
+/// returning the handle intact when other references still exist.
+pub fn Shared.try_unwrap_atomic<T: std.Copy + std.Portable + std.Shareable>(move s: Shared<Atomic<T>>) -> Result<T, Shared<Atomic<T>>> {
+    let ptr = shared_unwrap_ptr<Atomic<T>>(move s);
+    if !shared_try_claim(ptr) { return Result<T, Shared<Atomic<T>>>.Err(Shared<Atomic<T>> { ptr }) }
+    Result<T, Shared<Atomic<T>>>.Ok(shared_atomic_take<T>(ptr))
+}
+
+/// Releases one reference to a `Shared<Atomic<T>>`, freeing the box on the last reference (`1 -> 0`).
+pub fn Shared.release_atomic<T: std.Copy + std.Portable + std.Shareable>(move s: Shared<Atomic<T>>) {
+    let ptr = shared_unwrap_ptr<Atomic<T>>(move s);
+    if shared_dec(ptr) {
+        let _val: T = shared_atomic_take<T>(ptr);
+    }
+}
+
+/// The boxed atomic's address (std realm): CAS/load/store without a lock.
+pub fn std.rt.shared_atomic_addr<T: std.Copy>(s: Shared<Atomic<T>>) -> u64 {
+    let v: view SharedWrap<SharedAtomicView<T>> = shared_view_at<SharedWrap<SharedAtomicView<T>>>(s.ptr + std.rt.shared_off_for(std.mem.align_of<Atomic<T>>()));
+    shared_atomic_view_addr<T>(v.inner)
+}
+
+priv fn shared_ptr_of<T: ?Discard>(s: Shared<T>) -> u64 { s.ptr }
+priv fn shared_from_raw<T: ?Discard>(raw: u64) -> Shared<T> { Shared<T> { ptr: shared_inc(raw) } }
+priv fn shared_alias_raw<T: ?Discard>(raw: u64) -> Shared<T> { Shared<T> { ptr: raw } }
+
+/// Std-realm raw address bridge for `par_map` workers (Law S3/S4: sealed from `Realm.User`).
+pub fn std.rt.shared_raw_ptr<T: ?Discard + std.Portable + std.Shareable>(s: Shared<T>) -> u64 { shared_ptr_of<T>(s) }
+pub fn std.rt.shared_clone_at<T: ?Discard + std.Portable + std.Shareable>(raw: u64) -> Shared<T> { shared_from_raw<T>(raw) }
+/// Borrows the payload at `raw` without touching the refcount (std realm). The caller must
+/// hold a live `Shared<T>` for `raw` across the call, e.g. one pinned per worker round.
+pub fn std.rt.shared_with_at<T: ?Discard + std.Portable + std.Shareable, R>(raw: u64, f: |T| -> R from { f }) -> R {
+    shared_check_live(raw != 0u64);
+    let addr = raw + std.rt.shared_off_for(std.mem.align_of<T>());
+    if std.perf.steps() > 0u64 {
+        let v: view SharedWrap<T> = shared_view_at<SharedWrap<T>>(addr);
+        return f(v.inner)
+    }
+    let s = shared_alias_raw<T>(raw);
+    let items: [T] = shared_borrow_slice<T>(s, addr);
+    let out = f(items[0]);
+    let _ = shared_unwrap_ptr<T>(move s);
+    out
+}
+pub fn std.rt.shared_mutex_raw_ptr<T: std.Portable>(s: Shared<Mutex<T>>) -> u64 { shared_ptr_of<Mutex<T>>(s) }
+pub fn std.rt.shared_mutex_clone_at<T: std.Portable>(raw: u64) -> Shared<Mutex<T>> { shared_from_raw<Mutex<T>>(raw) }

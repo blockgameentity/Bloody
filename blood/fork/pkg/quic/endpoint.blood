@@ -1,0 +1,1329 @@
+/// Live UDP QUIC v1 `Client` and `Server` endpoints built over `Connection`, `std.sys.Net`,
+/// `std.sys.Clock`, and `std.sys.Poll`.
+///
+/// Both endpoints reuse preallocated packet scratch buffers and batch outgoing QUIC packets via
+/// `Connection.write_packets_batch` to minimize FFI crossings and avoid per-packet allocations.
+namespace quic
+
+priv const UDP_SOCK_BUF_BYTES: u32 = 4_194_304u32
+priv const TX_INIT_PACKETS: u64 = 8u64
+priv const TX_BATCH_PACKETS: u64 = 64u64
+priv const RX_INIT_PACKETS: u64 = 8u64
+priv const RX_BATCH_PACKETS: u64 = 32u64
+priv const RX_BATCH_STRIDE: u64 = 2048u64
+priv const RX_DATAGRAM_MAX: u64 = 65_536u64
+priv const SERVER_SCID_LEN: u64 = 16u64
+priv const SERVER_MAX_EVENTS: u64 = 65_536u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+priv fn ms_to_ns_sat(ms: u64) -> u64 {
+    std.u64.saturating_mul(ms, NS_PER_MS)
+}
+
+priv fn deadline_after_ms(now_ns: u64, ms: u64) -> u64 {
+    std.u64.saturating_add(now_ns, ms_to_ns_sat(ms))
+}
+
+/// Computes the optional `Client.connect` handshake deadline. `0` disables the handshake timeout,
+/// matching `quic_shim.c` (which leaves ngtcp2's `UINT64_MAX` default when `handshake_timeout_ns == 0`).
+priv fn handshake_deadline_ns(now_ns: u64, timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == 0u64 { .None } else { .Some(deadline_after_ms(now_ns, timeout_ms)) }
+}
+
+priv fn deadline_wait_ms(now_ns: u64, deadline_ns: u64, cap_ms: u64) -> Option<u64> {
+    if now_ns >= deadline_ns { return .None }
+    let rem_ms = (deadline_ns - now_ns) / NS_PER_MS
+    let ms = if rem_ms == 0u64 { 1u64 } else { rem_ms }
+    .Some(if ms > cap_ms { cap_ms } else { ms })
+}
+
+priv fn io_err(e: std.sys.IoError) -> Error {
+    Error.IoError { detail: "UDP I/O error (${e.kind})" }
+}
+
+priv fn is_transient_udp_send_err(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.ENOBUFS || code == 55i32 || code == 105i32,
+        _ => false,
+    }
+}
+
+priv fn send_batch_udp(
+    sock: std.os.Fd,
+    is_native: bool,
+    is_connected: bool,
+    remote: std.sys.SocketAddr,
+    buf_v: [u8],
+    lens: [u32],
+) -> bool needs { Native, std.sys.Net } fails { Error } {
+    let packet_count = lens.len()
+    if packet_count == 0 { return true }
+    if is_native {
+        let raddr = if is_connected { raw_addr_zero() } else { raw_addr_of(remote) }
+        let sent = std.ffi.CSize.from_u64(0)
+        let rc = Native.udp_send_batch(
+            sock.borrow().raw_fd(),
+            mut raddr,
+            buf_v,
+            lens,
+            std.ffi.CSize.from_u64(packet_count),
+            mut sent,
+        )
+        if rc != BQ_OK {
+            fail Error.IoError { detail: "UDP batch send failed" }
+        }
+        return sent.to_u64() == packet_count
+    }
+    let off: u64 = 0
+    for i in 0..packet_count {
+        let plen = lens[i].to_u64()
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_to(sock, remote, buf_v[off..off + plen])?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(_) => ()
+            .Err(e) => {
+                if is_transient_udp_send_err(e) { return false }
+                fail io_err(e)
+            }
+        }
+        off += plen
+    }
+    true
+}
+
+priv fn tune_udp_socket(fd: std.os.Fd) needs { Native, std.sys.Net } {
+    if std.sys.Net.native_fd(fd) is .Some(_) {
+        let _ = Native.tune_udp_fd(fd.borrow().raw_fd(), UDP_SOCK_BUF_BYTES)
+    }
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let closed: Result<(), std.sys.IoError> = try { std.sys.Poll.close(mut p)?; .Ok(()) } catch { e => .Err(e) }
+    match closed { .Ok(()) => (), .Err(_) => () }
+}
+
+priv fn flush_slot_best_effort(mut s: Server, slot: u64, now: u64) -> bool needs { Native, std.sys.Net } {
+    let r: Result<(), Error> = try { s.flush_slot(slot, now)?; .Ok(()) } catch { e => .Err(e) }
+    r is .Ok(())
+}
+
+/// Live UDP QUIC v1 client connection.
+///
+/// Linear resource: consume once with `Client.close` (sends RFC 9000 `CONNECTION_CLOSE`) or
+/// `Client.destroy` (drops without sending a close packet).
+pub linear struct Client {
+    priv sock: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls: ClientTlsCtx,
+    priv conn: Connection,
+    priv local: std.sys.SocketAddr,
+    priv remote: std.sys.SocketAddr,
+    priv is_native: bool,
+    priv is_connected: bool,
+    priv fast_rx: bool,
+    priv max_udp_payload_size: u64,
+    priv tx_batch_cap: u64,
+    priv rx_batch_cap: u64,
+    priv tx_buf: std.bytes.Bytes,
+    priv tx_lens: Vec<u32>,
+    priv rx_buf: std.bytes.Bytes,
+    priv poll_events: Vec<std.sys.PollEvent>,
+}
+
+/// Connects to a QUIC v1 server at `remote` and completes the TLS 1.3 + QUIC handshake.
+priv fn Client.open_unconnected(
+    remote: std.sys.SocketAddr,
+    cfg: ClientConfig,
+    now: u64,
+) -> Client needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    validate_transport_config(cfg.transport)?
+    let bind_addr = match remote {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.unspecified_v6(0u16),
+    }
+    let sock = std.sys.bind_udp(bind_addr) catch { e => fail io_err(e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
+    tune_udp_socket(sock)
+    let local_port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
+    let local = bind_addr.with_port(local_port)
+
+    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
+    errdefer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+
+    let tls = ClientTlsCtx.new(cfg)?
+    errdefer tls.close()
+
+    let conn = Connection.client_with_tls(tls, cfg.server_name, cfg.transport, local, remote, now)?
+    let is_native = std.sys.Net.native_fd(sock) is .Some(_)
+    let is_connected = if is_native {
+        let cr: Result<(), std.sys.IoError> = try { std.sys.Net.connect_fd(sock, remote)?; .Ok(()) } catch { e => .Err(e) }
+        cr is .Ok(())
+    } else {
+        false
+    }
+    let fast_rx = is_native && cfg.transport.max_udp_payload_size <= RX_BATCH_STRIDE
+    let tx_cap = TX_INIT_PACKETS * cfg.transport.max_udp_payload_size
+    let tx_lens: Vec<u32> = Vec.with_capacity(TX_INIT_PACKETS)
+    for _ in 0..TX_INIT_PACKETS { tx_lens.push(0u32) }
+    let rx_buf = if fast_rx { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(RX_DATAGRAM_MAX) }
+    Client {
+        sock: move sock,
+        poller: move poller,
+        tls: move tls,
+        conn: move conn,
+        local,
+        remote,
+        is_native,
+        is_connected,
+        fast_rx,
+        max_udp_payload_size: cfg.transport.max_udp_payload_size,
+        tx_batch_cap: TX_INIT_PACKETS,
+        rx_batch_cap: RX_INIT_PACKETS,
+        tx_buf: std.bytes.Bytes.zeroed(tx_cap),
+        tx_lens: move tx_lens,
+        rx_buf: move rx_buf,
+        poll_events: Vec.with_capacity(8),
+    }
+}
+
+pub fn Client.connect(
+    remote: std.sys.SocketAddr,
+    config: ClientConfig,
+) -> Client needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let now = std.sys.Clock.now()
+    let client = Client.open_unconnected(remote, config, now)?
+    errdefer client.destroy()
+
+    let deadline = handshake_deadline_ns(now, config.transport.handshake_timeout_ms)
+    client.flush()?
+    while !client.conn.is_handshake_completed() {
+        let wait_ms = match deadline {
+            .Some(limit) => {
+                let .Some(ms) = deadline_wait_ms(std.sys.Clock.now(), limit, 50u64) else {
+                    fail .Timeout
+                }
+                ms
+            }
+            .None => 50u64
+        }
+        client.drive_once(wait_ms)?
+    }
+    validate_client_alpn(config.alpn, client.conn.negotiated_alpn())?
+    client
+}
+
+/// Returns the local bound UDP socket address.
+pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.local }
+
+/// Returns the remote server UDP socket address.
+pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.remote }
+
+/// Returns the ALPN protocol negotiated during the TLS 1.3 handshake.
+pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { Native } { c.conn.negotiated_alpn() }
+
+/// Returns a snapshot of RFC 9002 transport statistics.
+pub fn Client.stats(c: Client) -> ConnStats needs { Native } { c.conn.stats() }
+
+/// Returns the server's advertised QUIC transport parameters.
+pub fn Client.remote_params(c: Client) -> Option<RemoteParams> needs { Native } { c.conn.remote_params() }
+
+/// Returns `true` if the connection is closing, draining, or closed.
+pub fn Client.is_closed(c: Client) -> bool needs { Native } { c.conn.is_closed() }
+
+/// Returns details of the connection close frame if closed.
+pub fn Client.close_info(c: Client) -> Option<CloseInfo> needs { Native } { c.conn.close_info() }
+
+/// Returns the maximum RFC 9221 unreliable datagram payload size negotiated with the server.
+pub fn Client.max_datagram_size(c: Client) -> u64 needs { Native } { c.conn.max_datagram_size() }
+
+/// Opens a new client-initiated bidirectional stream (`0, 4, 8, ...`).
+pub fn Client.open_bidi_stream(mut c: Client) -> StreamId needs { Native } fails { Error } {
+    c.conn.open_bidi_stream()?
+}
+
+/// Opens a new client-initiated unidirectional stream (`2, 6, 10, ...`).
+pub fn Client.open_uni_stream(mut c: Client) -> StreamId needs { Native } fails { Error } {
+    c.conn.open_uni_stream()?
+}
+
+/// Queues `data` on `id` without blocking; call `flush()` or `drive_once()` to transmit.
+pub fn Client.stream_write(mut c: Client, id: StreamId, data: [u8], fin: bool) -> u64 needs { Native } fails { Error } {
+    c.conn.stream_write(id, data, fin)?
+}
+
+/// Writes all of `data` (and optional `fin`) onto `id`, pumping UDP packets until fully queued and flushed.
+pub fn Client.stream_write_all(
+    mut c: Client,
+    id: StreamId,
+    data: [u8],
+    fin: bool,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let off: u64 = 0
+    if data.len() == 0 {
+        if fin {
+            c.conn.stream_finish(id)?
+            c.flush()?
+        }
+        return
+    }
+    while off < data.len() {
+        let n = c.conn.stream_write(id, data[off..data.len()], fin)?
+        off += n
+        if off < data.len() {
+            c.drive_once(1)?
+        } else {
+            c.flush()?
+            if c.tx_batch_cap >= TX_BATCH_PACKETS {
+                let now = std.sys.Clock.now()
+                if c.drain_rx_now(now)? > 0 {
+                    c.flush()?
+                }
+            }
+        }
+    }
+}
+
+/// Half-closes the send side of `id` and flushes the FIN packet.
+pub fn Client.stream_finish(
+    mut c: Client,
+    id: StreamId,
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.conn.stream_finish(id)?
+    c.flush()?
+}
+
+/// Reads currently buffered bytes from `id` without waiting for network I/O.
+pub fn Client.stream_read(
+    mut c: Client,
+    id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> StreamRead needs { Native } fails { Error } {
+    c.conn.stream_read(id, mut out, max_bytes)?
+}
+
+/// Drives the connection until stream `id` reaches FIN (or `max_bytes` are read), appending to `out`.
+pub fn Client.stream_read_to_end(
+    mut c: Client,
+    id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> u64 needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let start_len = out.len()
+    let deadline = deadline_after_ms(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let remaining = max_bytes - (out.len() - start_len)
+        let r = c.conn.stream_read(id, mut out, remaining)?
+        if r.fin || (out.len() - start_len) >= max_bytes {
+            return out.len() - start_len
+        }
+        let .Some(wait_ms) = deadline_wait_ms(std.sys.Clock.now(), deadline, 20u64) else {
+            fail .Timeout
+        }
+        c.drive_once(wait_ms)?
+    }
+}
+
+/// Sends `RESET_STREAM(app_error_code)` on `id` and flushes.
+pub fn Client.stream_reset(
+    mut c: Client,
+    id: StreamId,
+    app_error_code: u64,
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.conn.stream_reset(id, app_error_code)?
+    c.flush()?
+}
+
+/// Sends `STOP_SENDING(app_error_code)` on `id` and flushes.
+pub fn Client.stream_stop_sending(
+    mut c: Client,
+    id: StreamId,
+    app_error_code: u64,
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.conn.stream_stop_sending(id, app_error_code)?
+    c.flush()?
+}
+
+/// Returns buffered state for stream `id`.
+pub fn Client.stream_state(c: Client, id: StreamId) -> StreamState needs { Native } fails { Error } {
+    c.conn.stream_state(id)?
+}
+
+/// Enqueues an RFC 9221 unreliable datagram and flushes it onto the UDP socket.
+pub fn Client.send_datagram(
+    mut c: Client,
+    data: [u8],
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.conn.send_datagram(data)?
+    c.flush()?
+}
+
+/// Pops the next received RFC 9221 unreliable datagram into `out`.
+pub fn Client.recv_datagram(
+    mut c: Client,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { Native } fails { Error } {
+    c.conn.recv_datagram(mut out)?
+}
+
+/// Initiates an RFC 9001 §6 1-RTT key update.
+pub fn Client.initiate_key_update(mut c: Client) needs { Native, std.sys.Clock } fails { Error } {
+    c.conn.initiate_key_update(std.sys.Clock.now())?
+}
+
+/// Pops the next coalesced event from the underlying QUIC connection.
+pub fn Client.next_event(mut c: Client) -> Option<Event> needs { Native } {
+    c.conn.next_event()
+}
+
+/// Flushes all ready outgoing QUIC packets onto the UDP socket in batches.
+pub fn Client.flush(mut c: Client) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    loop {
+        let cap_pkts = c.tx_batch_cap
+        let batch = conn_write_batch_into(mut c.conn, mut c.tx_buf, mut c.tx_lens, cap_pkts, now)?
+        if batch.packet_count == 0 { break }
+        let full = send_batch_udp(c.sock, c.is_native, c.is_connected, c.remote, c.tx_buf.view_of()[0..batch.total_bytes], c.tx_lens.view_of()[0..batch.packet_count])?
+        if !full || batch.packet_count < cap_pkts { break }
+        if c.tx_batch_cap < TX_BATCH_PACKETS {
+            c.tx_batch_cap = TX_BATCH_PACKETS
+            c.tx_buf.resize(TX_BATCH_PACKETS * c.max_udp_payload_size, 0u8)
+            let need = TX_BATCH_PACKETS - c.tx_lens.len()
+            c.tx_lens.reserve(need)
+            for _ in 0..need { c.tx_lens.push(0u32) }
+        }
+    }
+}
+
+/// Drives one poll/recv/timer/flush cycle on the client UDP socket, waiting at most `timeout_ms`.
+priv fn Client.drain_rx_now(mut c: Client, rx_now: u64) -> u64 needs { Native, std.sys.Net } fails { Error } {
+    if c.fast_rx {
+        let laddr = raw_addr_of(c.local)
+        let total_read: u64 = 0
+        let rounds: u64 = 0
+        while rounds < 8 {
+            let cap_pkts = c.rx_batch_cap
+            let read_n = std.ffi.CSize.from_u64(0)
+            let rc = Native.conn_recv_udp_batch(
+                c.sock.borrow().raw_fd(),
+                conn_raw_ptr(c.conn),
+                mut laddr,
+                rx_now,
+                std.ffi.CSize.from_u64(cap_pkts),
+                mut read_n,
+            )
+            if rc != BQ_OK {
+                if rc == BQ_ERR_CLOSING || rc == BQ_ERR_DRAINING {
+                    if c.conn.close_info() is .Some(info) {
+                        fail Error.Closed { is_application: info.is_application, code: info.code, reason: info.reason }
+                    }
+                }
+                fail map_ffi_err(rc, 0)
+            }
+            let got = read_n.to_u64()
+            total_read += got
+            if got < cap_pkts { break }
+            if c.rx_batch_cap < RX_BATCH_PACKETS {
+                c.rx_batch_cap = RX_BATCH_PACKETS
+            }
+            rounds += 1
+        }
+        return total_read
+    }
+    let drained: u64 = 0
+    while drained < 256 {
+        c.rx_buf.clear()
+        let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(c.sock, mut c.rx_buf, RX_DATAGRAM_MAX)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(info) => {
+                if info.len > 0 {
+                    c.conn.read_packet(c.rx_buf.view_of()[0..info.len], c.local, info.addr, rx_now)?
+                }
+                drained += 1
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                fail io_err(e)
+            }
+        }
+    }
+    drained
+}
+
+pub fn Client.drive_once(
+    mut c: Client,
+    timeout_ms: u64,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    c.flush()?
+    let now = std.sys.Clock.now()
+    if c.drain_rx_now(now)? == 0 {
+        let wait_ns = ms_to_ns_sat(timeout_ms)
+        if c.conn.next_expiry_ns() is .Some(exp) {
+            if exp <= now {
+                c.conn.handle_expiry(now)?
+                c.flush()?
+                return
+            }
+            let until_exp = exp - now
+            if until_exp < wait_ns {
+                wait_ns = until_exp
+            }
+        }
+        if wait_ns > 0 {
+            let _ = std.sys.Poll.wait(mut c.poller, mut c.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
+        }
+        let rx_now = std.sys.Clock.now()
+        let _ = c.drain_rx_now(rx_now)?
+    }
+
+    let after = std.sys.Clock.now()
+    if c.conn.next_expiry_ns() is .Some(exp) && exp <= after {
+        c.conn.handle_expiry(after)?
+    }
+    c.flush()?
+}
+
+/// Sends an RFC 9000 application `CONNECTION_CLOSE` packet without releasing `c`
+/// (the caller must still consume `c` via `Client.close` or `Client.destroy`).
+/// No-op if the underlying QUIC connection is already closed.
+pub fn Client.send_close(
+    mut c: Client,
+    app_error_code: u64,
+    reason: str,
+) needs { Native, std.sys.Net, std.sys.Clock } {
+    if c.conn.is_closed() { return }
+    let now = std.sys.Clock.now()
+    let close_buf = std.bytes.Bytes.new()
+    let close_res: Result<(), Error> = try {
+        let n = c.conn.close(app_error_code, reason, mut close_buf, now)?
+        if n > 0 {
+            if c.is_connected {
+                std.sys.Net.send(c.sock, close_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+            } else {
+                let _ = std.sys.Net.send_to(c.sock, c.remote, close_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match close_res { .Ok(()) => (), .Err(_) => () }
+}
+
+/// Sends a graceful RFC 9000 application `CONNECTION_CLOSE` packet and releases all resources.
+pub fn Client.close(
+    move c: Client,
+    app_error_code: u64,
+    reason: str,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    c.send_close(app_error_code, reason)
+    c.destroy()
+}
+
+/// Releases all native QUIC, TLS, poller, and UDP socket resources without sending a close packet.
+pub fn Client.destroy(move c: Client) needs { Native, std.sys.Net, std.sys.Poll } {
+    let Client { sock, poller, tls, conn, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move sock)
+    conn.destroy()
+    tls.close()
+}
+
+// --------------------------------------------------------------------------
+// Multi-connection UDP QUIC v1 Server
+// --------------------------------------------------------------------------
+
+/// Events emitted by `Server.next_event`.
+@derive(Copy, Eq, Show)
+pub enum ServerEvent {
+    PeerConnected { conn_id: u64, peer_addr: std.sys.SocketAddr },
+    StreamOpened { conn_id: u64, stream_id: StreamId },
+    StreamReadable { conn_id: u64, stream_id: StreamId, fin: bool },
+    StreamWritable { conn_id: u64, stream_id: StreamId },
+    StreamReset { conn_id: u64, stream_id: StreamId, error_code: u64 },
+    StreamStopSending { conn_id: u64, stream_id: StreamId, error_code: u64 },
+    StreamClosed { conn_id: u64, stream_id: StreamId, error_code: u64 },
+    DatagramReceived { conn_id: u64 },
+    PeerClosed { conn_id: u64, is_application: bool, code: u64 },
+}
+
+priv linear struct ServerPeer {
+    id: u64,
+    remote: std.sys.SocketAddr,
+    conn: Connection,
+    cids: Vec<ConnectionId>,
+    orig_dcid: Option<ConnectionId>,
+    connected_emitted: bool,
+    emitted_closed: bool,
+    tx_dirty: bool,
+    events_dirty: bool,
+}
+
+/// Multi-connection live UDP QUIC v1 server.
+///
+/// Demultiplexes concurrent client connections on a single UDP socket via RFC 9000 connection IDs,
+/// caps concurrent peers at `ServerConfig.max_connections` (and queued events at `65_536`),
+/// ignores Initial packets `< 1200B` (anti-amplification), responds with RFC 9000 Version
+/// Negotiation packets to unsupported QUIC versions, and sends outgoing packets only to the peer
+/// address selected by `ngtcp2`.
+pub linear struct Server {
+    priv sock: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls: ServerTlsCtx,
+    priv transport: TransportConfig,
+    priv local: std.sys.SocketAddr,
+    priv is_native: bool,
+    priv fast_rx: bool,
+    priv max_connections: u64,
+    priv next_conn_id: u64,
+    priv peers: Vec<ServerPeer>,
+    priv cid_to_slot: Map<ConnectionId, u64>,
+    priv id_to_slot: Map<u64, u64>,
+    priv events: Vec<ServerEvent>,
+    priv event_head: u64,
+    priv tx_buf: std.bytes.Bytes,
+    priv tx_lens: Vec<u32>,
+    priv tx_addrs: Vec<RawAddr>,
+    priv rx_buf: std.bytes.Bytes,
+    priv rx_batch_buf: std.bytes.Bytes,
+    priv rx_batch_lens: Vec<u32>,
+    priv rx_batch_addrs: Vec<RawAddr>,
+    priv poll_events: Vec<std.sys.PollEvent>,
+}
+
+/// Binds a QUIC v1 server on `local` (pass port `0` for an ephemeral port).
+pub fn Server.bind(
+    local: std.sys.SocketAddr,
+    config: ServerConfig,
+) -> Server needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    validate_server_config(config)?
+    let sock = std.sys.bind_udp(local) catch { e => fail io_err(e) }
+    errdefer std.sys.Net.close_quiet(move sock)
+
+    std.sys.Net.set_nonblocking(sock, true) catch { e => fail io_err(e) }
+    tune_udp_socket(sock)
+    let bound_port = std.sys.Net.local_port(sock) catch { e => fail io_err(e) }
+    let bound_addr = local.with_port(bound_port)
+
+    let poller = std.sys.Poll.open() catch { e => fail io_err(e) }
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { e => fail io_err(e) }
+
+    let is_native = std.sys.Net.native_fd(sock) is .Some(_)
+    let fast_rx = is_native && config.transport.max_udp_payload_size <= RX_BATCH_STRIDE
+    let tls = ServerTlsCtx.new(config)?
+    let tx_cap = TX_BATCH_PACKETS * config.transport.max_udp_payload_size
+    let tx_lens: Vec<u32> = Vec.with_capacity(TX_BATCH_PACKETS)
+    let tx_addrs: Vec<RawAddr> = Vec.with_capacity(TX_BATCH_PACKETS)
+    for _ in 0..TX_BATCH_PACKETS {
+        tx_lens.push(0u32)
+        tx_addrs.push(raw_addr_zero())
+    }
+    let rx_batch_buf = if fast_rx { std.bytes.Bytes.zeroed(RX_BATCH_PACKETS * RX_BATCH_STRIDE) } else { std.bytes.Bytes.new() }
+    let rx_batch_lens: Vec<u32> = Vec.with_capacity(RX_BATCH_PACKETS)
+    let rx_batch_addrs: Vec<RawAddr> = Vec.with_capacity(RX_BATCH_PACKETS)
+    if fast_rx {
+        for _ in 0..RX_BATCH_PACKETS {
+            rx_batch_lens.push(0u32)
+            rx_batch_addrs.push(raw_addr_zero())
+        }
+    }
+    Server {
+        sock: move sock,
+        poller: move poller,
+        tls: move tls,
+        transport: config.transport.clone(),
+        local: bound_addr,
+        is_native,
+        fast_rx,
+        max_connections: config.max_connections,
+        next_conn_id: 1u64,
+        peers: [],
+        cid_to_slot: Map.new(),
+        id_to_slot: Map.new(),
+        events: [],
+        event_head: 0u64,
+        tx_buf: std.bytes.Bytes.zeroed(tx_cap),
+        tx_lens: move tx_lens,
+        tx_addrs: move tx_addrs,
+        rx_buf: if fast_rx { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(RX_DATAGRAM_MAX) },
+        rx_batch_buf: move rx_batch_buf,
+        rx_batch_lens: move rx_batch_lens,
+        rx_batch_addrs: move rx_batch_addrs,
+        poll_events: Vec.with_capacity(8),
+    }
+}
+
+/// Returns the bound local UDP address (with assigned ephemeral port when bound to port `0`).
+pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.local }
+
+priv fn compact_events(mut events: Vec<ServerEvent>, mut event_head: u64) {
+    if event_head == 0u64 { return }
+    if event_head >= events.len() {
+        events.clear()
+        event_head = 0u64
+        return
+    }
+    let rem = events.len() - event_head
+    for i in 0..rem {
+        events[i] = events[event_head + i]
+    }
+    events.truncate(rem)
+    event_head = 0u64
+}
+
+priv fn push_bounded_event(
+    mut events: Vec<ServerEvent>,
+    mut event_head: u64,
+    max_events: u64,
+    ev: ServerEvent,
+) {
+    if max_events == 0u64 { return }
+    if event_head >= events.len() {
+        events.clear()
+        event_head = 0u64
+    }
+    if events.len() - event_head >= max_events {
+        // Safety ceiling matching BQ_MAX_EVENTS: drop the oldest queued event when unread.
+        event_head += 1u64
+        if event_head >= max_events {
+            compact_events(mut events, mut event_head)
+        }
+    }
+    events.push(ev)
+}
+
+priv fn pop_bounded_event(mut events: Vec<ServerEvent>, mut event_head: u64) -> Option<ServerEvent> {
+    if event_head >= events.len() {
+        if events.len() > 0 {
+            events.clear()
+            event_head = 0u64
+        }
+        return .None
+    }
+    let ev = events[event_head]
+    event_head += 1u64
+    if event_head >= events.len() {
+        events.clear()
+        event_head = 0u64
+    } else if event_head >= 64u64 && event_head * 2u64 >= events.len() {
+        compact_events(mut events, mut event_head)
+    }
+    .Some(ev)
+}
+
+priv fn Server.push_event(mut s: Server, ev: ServerEvent) {
+    push_bounded_event(mut s.events, mut s.event_head, SERVER_MAX_EVENTS, ev)
+}
+
+/// Pops the next queued `ServerEvent` in FIFO order.
+pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> {
+    pop_bounded_event(mut s.events, mut s.event_head)
+}
+
+priv fn cid_in_list(list: Vec<ConnectionId>, target: ConnectionId) -> bool {
+    for c in list {
+        if c == target { return true }
+    }
+    false
+}
+
+priv fn Server.reconcile_peer_cids(mut s: Server, slot: u64) needs { Native } {
+    let scids = s.peers[slot].conn.local_scids()
+    let keep_orig = s.peers[slot].orig_dcid
+    let old_cids = std.mem.take(mut s.peers[slot].cids)
+    for old in old_cids {
+        let is_orig = match keep_orig {
+            .Some(od) => od == old,
+            .None => false,
+        }
+        if !is_orig && !cid_in_list(scids, old) {
+            let _ = s.cid_to_slot.remove(old)
+        }
+    }
+    let fresh: Vec<ConnectionId> = Vec.with_capacity(scids.len() + 1u64)
+    for cid in scids {
+        s.cid_to_slot.insert(cid, slot)
+        fresh.push(cid)
+    }
+    if keep_orig is .Some(od) {
+        if !cid_in_list(fresh, od) {
+            s.cid_to_slot.insert(od, slot)
+            fresh.push(od)
+        }
+    }
+    s.peers[slot].cids = move fresh
+}
+
+priv fn Server.drain_peer_events(mut s: Server, slot: u64) needs { Native } {
+    s.peers[slot].events_dirty = false
+    let scids_dirty = false
+    let cid = s.peers[slot].id
+    let remote = s.peers[slot].remote
+    while s.peers[slot].conn.next_event() is .Some(ev) {
+        match ev {
+            .HandshakeCompleted => {
+                if !s.peers[slot].connected_emitted {
+                    s.peers[slot].connected_emitted = true
+                    s.push_event(.PeerConnected { conn_id: cid, peer_addr: remote })
+                }
+                if s.peers[slot].orig_dcid is .Some(_) {
+                    s.peers[slot].orig_dcid = .None
+                    scids_dirty = true
+                }
+            }
+            .StreamOpened { id } => s.push_event(.StreamOpened { conn_id: cid, stream_id: id }),
+            .StreamReadable { id, fin } => s.push_event(.StreamReadable { conn_id: cid, stream_id: id, fin }),
+            .StreamWritable { id } => {
+                s.peers[slot].tx_dirty = true
+                s.push_event(.StreamWritable { conn_id: cid, stream_id: id })
+            }
+            .StreamReset { id, error_code } => s.push_event(.StreamReset { conn_id: cid, stream_id: id, error_code }),
+            .StreamStopSending { id, error_code } => s.push_event(.StreamStopSending { conn_id: cid, stream_id: id, error_code }),
+            .StreamClosed { id, error_code } => s.push_event(.StreamClosed { conn_id: cid, stream_id: id, error_code }),
+            .DatagramReceived => s.push_event(.DatagramReceived { conn_id: cid }),
+            .ConnectionClosed { is_application, code } => {
+                if !s.peers[slot].emitted_closed {
+                    s.peers[slot].emitted_closed = true
+                    s.push_event(.PeerClosed { conn_id: cid, is_application, code })
+                }
+            }
+            .ScidsChanged => scids_dirty = true,
+        }
+    }
+    if scids_dirty {
+        s.reconcile_peer_cids(slot)
+    }
+}
+
+priv fn next_remote_run(
+    addrs: [RawAddr],
+    lens: [u32],
+    start: u64,
+    count: u64,
+    fallback: std.sys.SocketAddr,
+) -> (std.sys.SocketAddr, u64, u64) {
+    let target = socket_addr_of_raw(addrs[start]) ?? fallback
+    let end = start + 1u64
+    let bytes = lens[start].to_u64()
+    while end < count {
+        let next_target = socket_addr_of_raw(addrs[end]) ?? fallback
+        if next_target != target { break }
+        bytes += lens[end].to_u64()
+        end += 1u64
+    }
+    (target, end, bytes)
+}
+
+priv fn Server.flush_slot(mut s: Server, slot: u64, now: u64) needs { Native, std.sys.Net } fails { Error } {
+    let fallback = s.peers[slot].remote
+    let hit_backpressure = false
+    loop {
+        let batch = conn_write_batch_with_remotes_into(
+            mut s.peers[slot].conn,
+            mut s.tx_buf,
+            mut s.tx_lens,
+            mut s.tx_addrs.slice_mut(0, TX_BATCH_PACKETS),
+            TX_BATCH_PACKETS,
+            now,
+        )?
+        if batch.packet_count == 0 { break }
+        s.peers[slot].events_dirty = true
+        let buf_v = s.tx_buf.view_of()[0..batch.total_bytes]
+        let lens_v = s.tx_lens.view_of()[0..batch.packet_count]
+        let addrs_v = s.tx_addrs.view_of()[0..batch.packet_count]
+        let run_start: u64 = 0u64
+        let run_off: u64 = 0u64
+        while run_start < batch.packet_count {
+            let (target, run_end, run_bytes) = next_remote_run(addrs_v, lens_v, run_start, batch.packet_count, fallback)
+            let full = send_batch_udp(
+                s.sock,
+                s.is_native,
+                false,
+                target,
+                buf_v[run_off..run_off + run_bytes],
+                lens_v[run_start..run_end],
+            )?
+            if !full {
+                hit_backpressure = true
+                break
+            }
+            run_start = run_end
+            run_off += run_bytes
+        }
+        if hit_backpressure || batch.packet_count < TX_BATCH_PACKETS { break }
+    }
+    s.peers[slot].tx_dirty = hit_backpressure
+}
+
+priv fn Server.remove_slot(mut s: Server, slot: u64, emit_closed: bool) needs { Native } {
+    let last_idx = s.peers.len() - 1u64
+    let popped = try s.peers.pop()
+    let .Ok(tail) = move popped else { return }
+    let removed = if slot == last_idx {
+        tail
+    } else {
+        let old = std.mem.replace(mut s.peers[slot], move tail)
+        let moved_id = s.peers[slot].id
+        s.id_to_slot.insert(moved_id, slot)
+        for cid in s.peers[slot].cids {
+            s.cid_to_slot.insert(cid, slot)
+        }
+        old
+    }
+    let ServerPeer { id, conn, cids, emitted_closed, .. } = move removed
+    if emit_closed && !emitted_closed {
+        match conn.close_info() {
+            .Some(info) => s.push_event(.PeerClosed { conn_id: id, is_application: info.is_application, code: info.code }),
+            .None => s.push_event(.PeerClosed { conn_id: id, is_application: false, code: ERR_NO_ERROR }),
+        }
+    }
+    let _ = s.id_to_slot.remove(id)
+    for cid in cids {
+        let _ = s.cid_to_slot.remove(cid)
+    }
+    conn.destroy()
+}
+
+priv fn Server.slot_for(s: Server, conn_id: u64) -> u64 fails { Error } {
+    if s.id_to_slot.get_cloned(conn_id) is .Some(slot) {
+        return slot
+    }
+    fail Error.InvalidState { detail: "unknown server connection id ($conn_id)" }
+}
+
+/// Flushes pending outgoing packets across all active server connections.
+pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if !s.peers[i].tx_dirty {
+            if s.peers[i].events_dirty {
+                s.drain_peer_events(i)
+            }
+            i += 1
+            continue
+        }
+        let r: Result<(), Error> = try {
+            s.flush_slot(i, now)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        s.drain_peer_events(i)
+        match r {
+            .Ok(()) => i += 1,
+            .Err(e) => {
+                if e is .IoError { .. } { fail e }
+                s.remove_slot(i, true)
+            }
+        }
+    }
+}
+
+priv fn server_ingest_packet(
+    mut s: Server,
+    pkt: [u8],
+    from: std.sys.SocketAddr,
+    rx_now: u64,
+    mut cached_dcid: ConnectionId,
+    mut cached_slot: u64,
+    mut has_cached: bool,
+) needs { Native, std.sys.Net } {
+    if pkt.len() == 0 { return }
+    let hdr_res = try parse_packet_header(pkt, SERVER_SCID_LEN)
+    let .Ok(hdr) = hdr_res else { return }
+
+    let found_slot: Option<u64> = if has_cached && hdr.dcid == cached_dcid && cached_slot < s.peers.len() {
+        .Some(cached_slot)
+    } else {
+        s.cid_to_slot.get_cloned(hdr.dcid)
+    }
+    if found_slot is .Some(slot) {
+        cached_dcid = hdr.dcid
+        cached_slot = slot
+        has_cached = true
+        let read_res: Result<bool, Error> = try {
+            .Ok(conn_read_packet_accepted(mut s.peers[slot].conn, pkt, s.local, from, rx_now)?)
+        } catch { e => .Err(e) }
+        match read_res {
+            .Ok(true) => {
+                s.peers[slot].tx_dirty = true
+                s.peers[slot].events_dirty = true
+                if conn_active_remote_addr(s.peers[slot].conn) is .Some(active) {
+                    s.peers[slot].remote = active
+                }
+            }
+            .Ok(false) => ()
+            .Err(e) => {
+                s.drain_peer_events(slot)
+                if !(e is .Closed { .. }) && !(e is .Draining) {
+                    let _ = flush_slot_best_effort(mut s, slot, rx_now)
+                }
+                s.remove_slot(slot, true)
+                has_cached = false
+            }
+        }
+        return
+    }
+
+    // New incoming packet with unknown DCID: handle Version Negotiation or accept Initial
+    if hdr.kind is .Initial {
+        if hdr.version != VERSION_1 {
+            if pkt.len() >= MIN_INITIAL_UDP_PAYLOAD {
+                let vn = std.bytes.Bytes.new()
+                let scid_b = hdr.scid.to_bytes()
+                let dcid_b = hdr.dcid.to_bytes()
+                if (try write_version_negotiation(scid_b.view_of(), dcid_b.view_of(), mut vn)) is .Ok(vn_len) && vn_len > 0 {
+                    let vn_sent: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_to(s.sock, from, vn.view_of()[0..vn_len])?) } catch { e => .Err(e) }
+                    match vn_sent { .Ok(_) => (), .Err(_) => () }
+                }
+            }
+            return
+        }
+        if pkt.len() < MIN_INITIAL_UDP_PAYLOAD { return }
+        // RFC 9000 §7.2 requires new client Initial DCIDs to be at least 8 bytes.
+        if !initial_dcid_valid_for_new_server(hdr.dcid) { return }
+        if s.peers.len() >= s.max_connections { return }
+        let conn_res = try Connection.server_with_tls(s.tls, pkt, s.transport, s.local, from, rx_now)
+        match move conn_res {
+            .Err(_) => ()
+            .Ok(conn) => {
+                let cid = s.next_conn_id
+                s.next_conn_id += 1
+                let slot = s.peers.len()
+                s.peers.push(ServerPeer {
+                    id: cid,
+                    remote: from,
+                    conn: move conn,
+                    cids: [],
+                    orig_dcid: .Some(hdr.dcid),
+                    connected_emitted: false,
+                    emitted_closed: false,
+                    tx_dirty: true,
+                    events_dirty: true,
+                })
+                s.id_to_slot.insert(cid, slot)
+                s.reconcile_peer_cids(slot)
+                s.drain_peer_events(slot)
+                let _ = flush_slot_best_effort(mut s, slot, rx_now)
+                s.drain_peer_events(slot)
+            }
+        }
+    }
+}
+
+priv fn Server.drain_rx_now(mut s: Server, rx_now: u64) -> u64 needs { Native, std.sys.Net } fails { Error } {
+    if s.fast_rx {
+        let total: u64 = 0
+        let rounds: u64 = 0
+        while rounds < 8 {
+            let got = std.ffi.CSize.from_u64(0)
+            let rc = Native.udp_recv_batch(
+                s.sock.borrow().raw_fd(),
+                mut s.rx_batch_buf.slice_mut(0, RX_BATCH_PACKETS * RX_BATCH_STRIDE),
+                std.ffi.CSize.from_u64(RX_BATCH_STRIDE),
+                mut s.rx_batch_lens.slice_mut(0, RX_BATCH_PACKETS),
+                mut s.rx_batch_addrs.slice_mut(0, RX_BATCH_PACKETS),
+                std.ffi.CSize.from_u64(RX_BATCH_PACKETS),
+                mut got,
+            )
+            if rc != BQ_OK {
+                fail Error.IoError { detail: "UDP batch recv failed" }
+            }
+            let n = got.to_u64()
+            if n == 0 { break }
+            total += n
+            let bbuf = std.mem.take(mut s.rx_batch_buf)
+            let blens = std.mem.take(mut s.rx_batch_lens)
+            let baddrs = std.mem.take(mut s.rx_batch_addrs)
+            let bv = bbuf.view_of()
+            let c_dcid = ConnectionId.empty()
+            let c_slot: u64 = 0
+            let has_c = false
+            for i in 0..n {
+                let plen = blens[i].to_u64()
+                if plen == 0 || plen > RX_BATCH_STRIDE { continue }
+                if socket_addr_of_raw(baddrs[i]) is .Some(from) {
+                    let base = i * RX_BATCH_STRIDE
+                    server_ingest_packet(mut s, bv[base..base + plen], from, rx_now, mut c_dcid, mut c_slot, mut has_c)
+                }
+            }
+            s.rx_batch_buf = move bbuf
+            s.rx_batch_lens = move blens
+            s.rx_batch_addrs = move baddrs
+            for pi in 0..s.peers.len() {
+                if s.peers[pi].events_dirty {
+                    s.drain_peer_events(pi)
+                }
+            }
+            if n < RX_BATCH_PACKETS { break }
+            rounds += 1
+        }
+        return total
+    }
+    let drained: u64 = 0
+    while drained < 256 {
+        s.rx_buf.clear()
+        let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(s.sock, mut s.rx_buf, RX_DATAGRAM_MAX)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(info) => {
+                drained += 1
+                if info.len > 0 {
+                    let c_dcid = ConnectionId.empty()
+                    let c_slot: u64 = 0
+                    let has_c = false
+                    let rbuf = std.mem.take(mut s.rx_buf)
+                    server_ingest_packet(mut s, rbuf.view_of()[0..info.len], info.addr, rx_now, mut c_dcid, mut c_slot, mut has_c)
+                    s.rx_buf = move rbuf
+                    for pi in 0..s.peers.len() {
+                        if s.peers[pi].events_dirty {
+                            s.drain_peer_events(pi)
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                fail io_err(e)
+            }
+        }
+    }
+    drained
+}
+
+/// Drives one poll/recv/timer/flush cycle on the server UDP socket, waiting at most `timeout_ms`.
+pub fn Server.drive_once(
+    mut s: Server,
+    timeout_ms: u64,
+) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    s.flush_all()?
+    let now = std.sys.Clock.now()
+    if s.drain_rx_now(now)? == 0 {
+        let wait_ns = ms_to_ns_sat(timeout_ms)
+        for i in 0..s.peers.len() {
+            if s.peers[i].conn.next_expiry_ns() is .Some(exp) {
+                if exp <= now {
+                    wait_ns = 0
+                    break
+                }
+                let delta = exp - now
+                if delta < wait_ns { wait_ns = delta }
+            }
+        }
+        if wait_ns > 0 {
+            let _ = std.sys.Poll.wait(mut s.poller, mut s.poll_events, .Some(wait_ns)) catch { e => fail io_err(e) }
+        }
+        let rx_now = std.sys.Clock.now()
+        let _ = s.drain_rx_now(rx_now)?
+    }
+
+    let after = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < s.peers.len() {
+        let expired = match s.peers[i].conn.next_expiry_ns() {
+            .Some(exp) => exp <= after,
+            .None => false,
+        }
+        if expired {
+            s.peers[i].tx_dirty = true
+            s.peers[i].events_dirty = true
+            let exp_res: Result<(), Error> = try {
+                s.peers[i].conn.handle_expiry(after)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            s.drain_peer_events(i)
+            if exp_res is .Err(_) {
+                s.remove_slot(i, true)
+            } else {
+                if conn_active_remote_addr(s.peers[i].conn) is .Some(active) {
+                    s.peers[i].remote = active
+                }
+                let _ = flush_slot_best_effort(mut s, i, after)
+                s.drain_peer_events(i)
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    s.flush_all()?
+}
+/// Opens a server-initiated bidirectional stream (`1, 5, 9, ...`) on `conn_id`.
+pub fn Server.open_bidi_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].tx_dirty = true
+    s.peers[slot].conn.open_bidi_stream()?
+}
+
+/// Opens a server-initiated unidirectional stream (`3, 7, 11, ...`) on `conn_id`.
+pub fn Server.open_uni_stream(mut s: Server, conn_id: u64) -> StreamId needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].tx_dirty = true
+    s.peers[slot].conn.open_uni_stream()?
+}
+
+/// Queues `data` (and optional `fin`) on `stream_id` of `conn_id`.
+pub fn Server.stream_write(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    data: [u8],
+    fin: bool,
+) -> u64 needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let n = s.peers[slot].conn.stream_write(stream_id, data, fin)?
+    s.peers[slot].tx_dirty = true
+    n
+}
+
+/// Half-closes the send side of `stream_id` on `conn_id`.
+pub fn Server.stream_finish(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_finish(stream_id)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Reads up to `max_bytes` from `stream_id` on `conn_id`, appending to `out`.
+pub fn Server.stream_read(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+) -> StreamRead needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let r = s.peers[slot].conn.stream_read(stream_id, mut out, max_bytes)?
+    if r.bytes_read > 0 || r.fin { s.peers[slot].tx_dirty = true }
+    r
+}
+
+/// Sends `RESET_STREAM(app_error_code)` on `stream_id` of `conn_id`.
+pub fn Server.stream_reset(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_reset(stream_id, app_error_code)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Sends `STOP_SENDING(app_error_code)` on `stream_id` of `conn_id`.
+pub fn Server.stream_stop_sending(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: StreamId,
+    app_error_code: u64,
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stream_stop_sending(stream_id, app_error_code)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Enqueues an RFC 9221 unreliable datagram on `conn_id`.
+pub fn Server.send_datagram(
+    mut s: Server,
+    conn_id: u64,
+    data: [u8],
+) needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.send_datagram(data)?
+    s.peers[slot].tx_dirty = true
+}
+
+/// Pops the next received RFC 9221 unreliable datagram from `conn_id` into `out`.
+pub fn Server.recv_datagram(
+    mut s: Server,
+    conn_id: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.recv_datagram(mut out)?
+}
+
+/// Returns the negotiated ALPN protocol on `conn_id`.
+pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.negotiated_alpn()
+}
+
+/// Returns RFC 9002 transport statistics for `conn_id`.
+pub fn Server.conn_stats(s: Server, conn_id: u64) -> ConnStats needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.stats()
+}
+
+/// Sends a graceful `CONNECTION_CLOSE` to `conn_id` and removes the peer from the server.
+pub fn Server.close_conn(
+    mut s: Server,
+    conn_id: u64,
+    app_error_code: u64,
+    reason: str,
+) needs { Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    let now = std.sys.Clock.now()
+    let close_buf = std.bytes.Bytes.new()
+    let remote = s.peers[slot].remote
+    let close_res: Result<(), Error> = try {
+        let n = s.peers[slot].conn.close(app_error_code, reason, mut close_buf, now)?
+        if n > 0 {
+            std.sys.Net.send_to(s.sock, remote, close_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match close_res { .Ok(()) => (), .Err(_) => () }
+    s.remove_slot(slot, false)
+}
+
+/// Gracefully closes all active connections and releases the server UDP socket, poller, and TLS context.
+pub fn Server.close(move s: Server) needs { Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let Server { sock, poller, tls, peers, tx_buf, .. } = move s
+    let now = std.sys.Clock.now()
+    while peers.len() > 0 {
+        let popped = try peers.pop()
+        match move popped {
+            .Err(_) => ()
+            .Ok(peer) => {
+                let ServerPeer { remote, conn, .. } = move peer
+                tx_buf.clear()
+                let close_res: Result<(), Error> = try {
+                    let n = conn.close(ERR_NO_ERROR, "server shutdown", mut tx_buf, now)?
+                    if n > 0 {
+                        std.sys.Net.send_to(sock, remote, tx_buf.view_of()[0..n]) catch { e => fail io_err(e) }
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match close_res { .Ok(()) => (), .Err(_) => () }
+                conn.destroy()
+            }
+        }
+    }
+    let empty_res = std.Vec.into_empty(move peers)
+    match move empty_res {
+        .Ok(()) => ()
+        .Err(rem) => {
+            while rem.len() > 0 {
+                if (try rem.pop()) is .Ok(p) {
+                    let ServerPeer { conn, .. } = move p
+                    conn.destroy()
+                }
+            }
+            std.Vec.drain_with(move rem) { move p => { let ServerPeer { conn, .. } = move p; conn.destroy() } }
+        }
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move sock)
+    tls.close()
+}

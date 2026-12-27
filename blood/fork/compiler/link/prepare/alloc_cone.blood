@@ -1,0 +1,827 @@
+/// Allocation-cone tagging, nominal ownership and interior-mutability scans,
+/// and cross-unit allocation propagation split verbatim from `prepare.blood`.
+namespace blood.link;
+
+/// Compact per-ref bitmask tags hashed into `emit_unit_scan_key_into` and read back by
+/// [[unit_local_cones]] and [[unit_local_alloc_cause]] so scan keys and decoders share one fact:
+/// absent (`0`) means `ValueReach.No` with no inline interior mutability for a valid
+/// `DefRef.Layout`, or non-static-text for a `Unit`.
+pub const ALLOC_TAG_OWNS: u8 = 1u8
+pub const ALLOC_TAG_UNKNOWN: u8 = 2u8
+pub const ALLOC_TAG_INTERIOR_MUT: u8 = 4u8
+pub const ALLOC_TAG_STATIC_TEXT: u8 = 8u8
+
+/// Per-unit local heap-allocation and heap-budget flags cached in `CachedUnitScan`.
+@derive(Eq, Copy)
+pub struct UnitAllocFacts {
+    pub local_may_alloc: bool,
+    pub has_heap_budget: bool,
+}
+
+/// Per-unit local cone seeds aligned with `edges.values_view()` for [[cone_ids_from_seeds]].
+/// All three fields are required (no `false` defaults) so omitted seeds cannot silently fail open.
+@derive(Eq, Copy)
+pub struct UnitConeSeeds {
+    pub arena: bool
+    pub frame: bool
+    pub alloc: bool
+}
+
+priv const DIRTY_CONE_SEEDS: UnitConeSeeds = UnitConeSeeds { arena: true, frame: true, alloc: true }
+
+/// Closed-bundle transitive cones computed over a single `UnitEdges` reverse graph. `step_impure`
+/// is `step_cone` plus any visited `UncountedBody` unit that can reach a counted unit directly,
+/// through a missing callee, or through an indirect closure call.
+pub struct UnitConesResult {
+    pub step_cone: Set<UnitId>,
+    pub step_impure: Set<UnitId>,
+    pub arena_cone: Set<UnitId>,
+    pub frame_cone: Set<UnitId>,
+    pub alloc_cone: Set<UnitId>,
+}
+
+/// `alloc_cone` paired with each transitively dirty unit's shortest-hop callee toward a local
+/// allocation, missing callee, or indirect closure call (absent for depth-0 seeds).
+pub struct AllocWitness {
+    pub alloc_cone: Set<UnitId>,
+    pub witness_callee: Map<UnitId, UnitId>,
+}
+
+@inline
+priv fn alloc_tag_lookup(tags: [(u32, u8)], target: u32) -> u8 {
+    let lo: u64 = 0u64
+    let hi: u64 = tags.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = tags[mid].0
+        if k == target { return tags[mid].1 }
+        if k < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    0u8
+}
+
+priv fn nom_group_contains(group: [LayoutId], target: LayoutId) -> bool {
+    for g in group { if g == target { break true } } else { false }
+}
+
+/// Mirrors `compiler.recurses_into` over a `NominalLayout`'s local type and layout-ref tables.
+priv fn nom_is_cell_field(self_id: LayoutId, group: [LayoutId], types: [compiler.BirTypeNode], defs: [LayoutId], ty: u32) -> bool {
+    if ty.to_u64() >= types.len { return false }
+    match types[ty.to_u64()] {
+        compiler.BirTypeNode.Enum { def } => def.to_u64() < defs.len && (defs[def.to_u64()] == self_id || nom_group_contains(group, defs[def.to_u64()]))
+        compiler.BirTypeNode.Struct { def } => def.to_u64() < defs.len && nom_group_contains(group, defs[def.to_u64()])
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. }
+        | compiler.BirTypeNode.Tuple { .. } | compiler.BirTypeNode.Array { .. } | compiler.BirTypeNode.Slice { .. }
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. }
+        | compiler.BirTypeNode.Closure { .. } | compiler.BirTypeNode.Simd { .. } | compiler.BirTypeNode.View { .. }
+        | compiler.BirTypeNode.Mut { .. } | compiler.BirTypeNode.RuntimeCell { .. } => false
+    }
+}
+
+priv fn nom_ensure_seen(mut seen: Vec<u64>, need: u64) {
+    if seen.len() < need {
+        seen.reserve(need - seen.len())
+        while seen.len() < need { seen.push(0u64) }
+    }
+}
+
+priv fn nom_scan_local_types(
+    owner_idx: u32,
+    gen: u64,
+    types: [compiler.BirTypeNode],
+    defs: [LayoutId],
+    nominals: Map<LayoutId, NominalLayout>,
+    mut work: Vec<u32>,
+    mut seen: Vec<u64>,
+    mut pairs: Vec<(u32, u32)>,
+) -> (bool, bool) {
+    if work.len() == 0u64 { return (false, false) }
+    nom_ensure_seen(mut seen, types.len)
+    let is_owns = false
+    let is_unk = false
+    loop {
+        let t = work.pop() ?? break
+        let tu = t.to_u64()
+        if tu >= types.len { is_unk = true; continue }
+        if seen[tu] == gen { continue }
+        seen[tu] = gen
+        match types[tu] {
+            .Str | .Buf | .RuntimeCell => {
+                is_owns = true; break
+            }
+            .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => ()
+            compiler.BirTypeNode.Array { elem, .. } => work.push(elem)
+            compiler.BirTypeNode.Tuple { items } => for it in items { work.push(it) }
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                let du = def.to_u64()
+                if du >= defs.len {
+                    is_unk = true
+                } else if nominals.index_of_opt(defs[du]) is Option.Some(ci) {
+                    let ci32 = ci.to_u32()
+                    if ci32 != owner_idx { pairs.push((ci32, owner_idx)) }
+                } else {
+                    is_unk = true
+                }
+            }
+        }
+    }
+    (is_owns, is_unk)
+}
+
+/// Computes exact three-valued `owns_buf` reachability for every entry in `nominals` in `O(V + E)`
+/// (matching `compiler.owns_buf_status` without memoizing provisional negatives or overflowing the
+/// stack on mutually recursive types). `Yes` beats `Unknown`; missing `LayoutId`s are absent.
+pub fn nominal_owns_buf_map(nominals: Map<LayoutId, NominalLayout>) -> Map<LayoutId, compiler.ValueReach> {
+    let n = nominals.len()
+    if n == 0u64 { return Map.new<LayoutId, compiler.ValueReach>() }
+    let keys = nominals.keys_view()
+    let vals = nominals.values_view()
+    let pairs: Vec<(u32, u32)> = []
+    let work: Vec<u32> = []
+    let seen: Vec<u64> = []
+    let owns: Vec<bool> = Vec.filled(n, false)
+    let unk: Vec<bool> = Vec.filled(n, false)
+    let q_owns: Vec<u32> = []
+    let q_unk: Vec<u32> = []
+    for i in 0..n {
+        let ui = i.to_u32()
+        work.clear()
+        let (is_owns, is_unk) = match vals[i] {
+            NominalLayout.Struct { fields, types, defs, .. } => {
+                for f in fields { work.push(f.ty) }
+                nom_scan_local_types(ui, i + 1u64, types.view_of(), defs.view_of(), nominals, mut work, mut seen, mut pairs)
+            }
+            NominalLayout.Enum { id, variants, group, types, defs, .. } => {
+                let tv = types.view_of(); let dv = defs.view_of(); let gv = group.view_of()
+                let cell = false
+                for v in variants {
+                    for f in v.fields {
+                        if nom_is_cell_field(id, gv, tv, dv, f.ty) { cell = true; break }
+                        work.push(f.ty)
+                    }
+                    if cell { break }
+                }
+                if cell { (true, false) } else { nom_scan_local_types(ui, i + 1u64, tv, dv, nominals, mut work, mut seen, mut pairs) }
+            }
+        }
+        if is_owns {
+            owns[i] = true; q_owns.push(ui)
+        } else if is_unk {
+            unk[i] = true; q_unk.push(ui)
+        }
+    }
+    if (q_owns.len() > 0u64 || q_unk.len() > 0u64) && pairs.len() > 0u64 {
+        let rev = cone_build_csr(n, pairs.view_of())
+        let no_wit: Vec<u32> = []
+        if q_owns.len() > 0u64 {
+            let _ = cone_propagate_fifo(rev, mut owns, mut q_owns, mut no_wit, false)
+        }
+        if q_unk.len() > 0u64 {
+            cone_propagate_unknown(rev, owns.view_of(), mut unk, mut q_unk)
+        }
+    }
+    let out = Map.with_capacity<LayoutId, compiler.ValueReach>(n)
+    for i in 0..n {
+        let reach = if owns[i] { compiler.ValueReach.Yes } else if unk[i] { compiler.ValueReach.Unknown } else { compiler.ValueReach.No }
+        out.insert(keys[i], reach)
+    }
+    out
+}
+
+/// How far an interior-mutability scan descends through indirections, zero-length arrays,
+/// and boxed recursive enum fields.
+@derive(Copy)
+priv enum InteriorMutDepth { Shallow, Deep }
+
+/// The next step for one scanned type node: clean (its children, if any, were pushed to `work`),
+/// a direct `RuntimeCell` hit, or a nominal struct/enum reference to resolve.
+@derive(Copy)
+priv enum ImNodeStep { Clean, Hit, Struct { def: u32 }, Enum { def: u32 } }
+
+/// Classifies one `BirTypeNode` and pushes its children onto `work` under `depth`.
+priv fn nom_im_step(node: compiler.BirTypeNode, depth: InteriorMutDepth, mut work: Vec<u32>) -> ImNodeStep {
+    match node {
+        compiler.BirTypeNode.RuntimeCell => ImNodeStep.Hit
+        compiler.BirTypeNode.Bool | compiler.BirTypeNode.Unit | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Str | compiler.BirTypeNode.Fn
+        | compiler.BirTypeNode.Closure => ImNodeStep.Clean
+        compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Mut { elem } => {
+            if depth is InteriorMutDepth.Deep { work.push(elem) }
+            ImNodeStep.Clean
+        }
+        compiler.BirTypeNode.Array { elem, len } => {
+            if depth is InteriorMutDepth.Deep || len != 0u32 { work.push(elem) }
+            ImNodeStep.Clean
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            for it in items { work.push(it) }
+            ImNodeStep.Clean
+        }
+        compiler.BirTypeNode.Struct { def } => ImNodeStep.Struct { def }
+        compiler.BirTypeNode.Enum { def } => ImNodeStep.Enum { def }
+    }
+}
+
+priv fn nom_scan_local_im(
+    owner_idx: u32,
+    gen: u64,
+    types: [compiler.BirTypeNode],
+    defs: [LayoutId],
+    nominals: Map<LayoutId, NominalLayout>,
+    depth: InteriorMutDepth,
+    mut work: Vec<u32>,
+    mut seen: Vec<u64>,
+    mut pairs: Vec<(u32, u32)>,
+) -> bool {
+    if work.len() == 0u64 { return false }
+    nom_ensure_seen(mut seen, types.len)
+    loop {
+        let t = work.pop() ?? break false
+        let tu = t.to_u64()
+        if tu >= types.len { break true }
+        if seen[tu] == gen { continue }
+        seen[tu] = gen
+        match nom_im_step(types[tu], depth, mut work) {
+            ImNodeStep.Hit => break true
+            ImNodeStep.Clean => ()
+            ImNodeStep.Struct { def } | ImNodeStep.Enum { def } => {
+                let du = def.to_u64()
+                if du >= defs.len { break true }
+                match nominals.index_of_opt(defs[du]) {
+                    Option.Some(ci) => {
+                        let ci32 = ci.to_u32()
+                        if ci32 != owner_idx { pairs.push((ci32, owner_idx)) }
+                    }
+                    Option.None => break true
+                }
+            }
+        }
+    }
+}
+
+/// Computes the set of `LayoutId`s in `nominals` that may contain shallow inline interior
+/// mutability (matching `compiler.inline_interior_mut_with(..., InlineRuntimeCell.Include)` in
+/// `O(V + E)` and failing closed on missing targets or out-of-range indices).
+pub fn nominal_interior_mut_set(nominals: Map<LayoutId, NominalLayout>) -> Set<LayoutId> {
+    nominal_interior_mut_set_with(nominals, InteriorMutDepth.Shallow)
+}
+
+priv fn nominal_interior_mut_set_with(nominals: Map<LayoutId, NominalLayout>, depth: InteriorMutDepth) -> Set<LayoutId> {
+    let n = nominals.len()
+    if n == 0u64 { return Set.new<LayoutId>() }
+    let keys = nominals.keys_view()
+    let vals = nominals.values_view()
+    let pairs: Vec<(u32, u32)> = []
+    let work: Vec<u32> = []
+    let seen: Vec<u64> = []
+    let im: Vec<bool> = Vec.filled(n, false)
+    let q_im: Vec<u32> = []
+    for i in 0..n {
+        let ui = i.to_u32()
+        work.clear()
+        let is_im = match vals[i] {
+            NominalLayout.Struct { fields, types, defs, interior_mut, .. } => {
+                if interior_mut { true } else {
+                    for f in fields { work.push(f.ty) }
+                    nom_scan_local_im(ui, i + 1u64, types.view_of(), defs.view_of(), nominals, depth, mut work, mut seen, mut pairs)
+                }
+            }
+            NominalLayout.Enum { id, variants, group, types, defs, .. } => {
+                let tv = types.view_of(); let dv = defs.view_of(); let gv = group.view_of()
+                if depth is InteriorMutDepth.Shallow {
+                    for v in variants {
+                        let cell = false
+                        for f in v.fields { if nom_is_cell_field(id, gv, tv, dv, f.ty) { cell = true; break } }
+                        if !cell { for f in v.fields { work.push(f.ty) } }
+                    }
+                } else {
+                    for v in variants { for f in v.fields { work.push(f.ty) } }
+                }
+                nom_scan_local_im(ui, i + 1u64, tv, dv, nominals, depth, mut work, mut seen, mut pairs)
+            }
+        }
+        if is_im { im[i] = true; q_im.push(ui) }
+    }
+    if q_im.len() > 0u64 && pairs.len() > 0u64 {
+        let rev = cone_build_csr(n, pairs.view_of())
+        let no_wit: Vec<u32> = []
+        let _ = cone_propagate_fifo(rev, mut im, mut q_im, mut no_wit, false)
+    }
+    let out = Set.new<LayoutId>()
+    for i in 0..n { if im[i] { let _ = out.insert(keys[i]) } }
+    out
+}
+
+/// Deep transitive interior-mutability set: matches `compiler.interior_mut` by traversing
+/// `View`/`Mut`/`Slice`/`Buf`, zero-length arrays, and all enum variants, failing closed on
+/// missing targets or out-of-range indices, in `O(V + E)`.
+priv fn nominal_deep_interior_mut_set(nominals: Map<LayoutId, NominalLayout>) -> Set<LayoutId> {
+    nominal_interior_mut_set_with(nominals, InteriorMutDepth.Deep)
+}
+
+/// Clears `out` and fills it with sorted `(ref_index, tag)` pairs for `refs` covering every
+/// non-clean nominal layout (`ALLOC_TAG_OWNS` / `ALLOC_TAG_UNKNOWN` / `ALLOC_TAG_INTERIOR_MUT`)
+/// and every static-text constant (`ALLOC_TAG_STATIC_TEXT`). Hashing this exact slice into the
+/// scan key ensures `LayoutId`-preserving edits that flip `owns_buf` or inline interior mutability
+/// (or const edits that flip `static_text`) always invalidate cached scan rows.
+pub fn unit_refs_alloc_tags_into(
+    refs: [Option<DefRef>],
+    nom_reach: Map<LayoutId, compiler.ValueReach>,
+    nom_im: Set<LayoutId>,
+    static_text: Set<UnitId>,
+    mut out: Vec<(u32, u8)>,
+) {
+    out.clear()
+    let has_text = static_text.len() > 0u64
+    let has_im = nom_im.len() > 0u64
+    for i in 0..refs.len {
+        match refs[i] {
+            Option.Some(DefRef.Layout { id }) => {
+                let tag: u8 = match nom_reach.get_cloned(id) {
+                    Option.Some(compiler.ValueReach.No) => 0u8
+                    Option.Some(compiler.ValueReach.Yes) => ALLOC_TAG_OWNS
+                    Option.Some(compiler.ValueReach.Unknown) | Option.None => ALLOC_TAG_UNKNOWN | ALLOC_TAG_INTERIOR_MUT
+                }
+                if has_im && nom_im.contains(id) { tag = tag | ALLOC_TAG_INTERIOR_MUT }
+                if tag != 0u8 { out.push((i.to_u32(), tag)) }
+            }
+            Option.Some(DefRef.Unit { id }) => if has_text && static_text.contains(id) {
+                out.push((i.to_u32(), ALLOC_TAG_STATIC_TEXT))
+            }
+            Option.Some(DefRef.Quote { .. }) | Option.None => ()
+        }
+    }
+}
+
+/// Allocates and returns the sorted `(ref_index, tag)` pairs produced by
+/// [[unit_refs_alloc_tags_into]].
+pub fn unit_refs_alloc_tags(
+    refs: [Option<DefRef>],
+    nom_reach: Map<LayoutId, compiler.ValueReach>,
+    nom_im: Set<LayoutId>,
+    static_text: Set<UnitId>,
+) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = []
+    unit_refs_alloc_tags_into(refs, nom_reach, nom_im, static_text, mut out)
+    out
+}
+
+priv fn types_owns_buf_tables(types: [compiler.BirTypeNode], refs: [Option<DefRef>], alloc_tags: [(u32, u8)]) -> (Vec<bool>, Vec<bool>) {
+    let nt = types.len
+    if nt == 0u64 { return ([], []) }
+    let owns: Vec<bool> = Vec.filled(nt, false)
+    let unk: Vec<bool> = Vec.filled(nt, false)
+    let pairs: Vec<(u32, u32)> = []
+    let q_owns: Vec<u32> = []
+    let q_unk: Vec<u32> = []
+    for i in 0..nt {
+        let ui = i.to_u32()
+        let is_owns = false
+        let is_unk = false
+        match types[i] {
+            .Str | .Buf | .RuntimeCell => { is_owns = true }
+            .Bool | .Unit | .Scalar | .Simd | .Slice | .View | .Mut | .Fn | .Closure => ()
+            compiler.BirTypeNode.Array { elem, .. } => {
+                if elem.to_u64() >= nt { is_unk = true } else if elem != ui { pairs.push((elem, ui)) }
+            }
+            compiler.BirTypeNode.Tuple { items } => {
+                for it in items {
+                    if it.to_u64() >= nt { is_unk = true } else if it != ui { pairs.push((it, ui)) }
+                }
+            }
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                if def.to_u64() < refs.len && refs[def.to_u64()] is Option.Some(DefRef.Layout) {
+                    let tag = alloc_tag_lookup(alloc_tags, def)
+                    if (tag & ALLOC_TAG_OWNS) != 0u8 { is_owns = true } else if (tag & ALLOC_TAG_UNKNOWN) != 0u8 { is_unk = true }
+                } else {
+                    is_unk = true
+                }
+            }
+        }
+        if is_owns { owns[i] = true; q_owns.push(ui) } else if is_unk { unk[i] = true; q_unk.push(ui) }
+    }
+    if (q_owns.len() > 0u64 || q_unk.len() > 0u64) && pairs.len() > 0u64 {
+        let rev = cone_build_csr(nt, pairs.view_of())
+        let no_wit: Vec<u32> = []
+        if q_owns.len() > 0u64 { let _ = cone_propagate_fifo(rev, mut owns, mut q_owns, mut no_wit, false) }
+        if q_unk.len() > 0u64 { cone_propagate_unknown(rev, owns.view_of(), mut unk, mut q_unk) }
+    }
+    (owns, unk)
+}
+
+priv fn types_interior_mut_table(types: [compiler.BirTypeNode], refs: [Option<DefRef>], alloc_tags: [(u32, u8)]) -> Vec<bool> {
+    let nt = types.len
+    if nt == 0u64 { return [] }
+    let im: Vec<bool> = Vec.filled(nt, false)
+    let pairs: Vec<(u32, u32)> = []
+    let q_im: Vec<u32> = []
+    for i in 0..nt {
+        let ui = i.to_u32()
+        let is_im = false
+        match types[i] {
+            compiler.BirTypeNode.RuntimeCell => { is_im = true }
+            compiler.BirTypeNode.Bool | compiler.BirTypeNode.Unit | compiler.BirTypeNode.Scalar
+            | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Str | compiler.BirTypeNode.Fn
+            | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Slice | compiler.BirTypeNode.View
+            | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Mut => ()
+            compiler.BirTypeNode.Array { elem, len } => if len != 0u32 {
+                if elem.to_u64() >= nt { is_im = true } else if elem != ui { pairs.push((elem, ui)) }
+            }
+            compiler.BirTypeNode.Tuple { items } => {
+                for it in items {
+                    if it.to_u64() >= nt { is_im = true } else if it != ui { pairs.push((it, ui)) }
+                }
+            }
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                if def.to_u64() < refs.len && refs[def.to_u64()] is Option.Some(DefRef.Layout) {
+                    let tag = alloc_tag_lookup(alloc_tags, def)
+                    if (tag & ALLOC_TAG_INTERIOR_MUT) != 0u8 || (tag & ALLOC_TAG_UNKNOWN) != 0u8 { is_im = true }
+                } else {
+                    is_im = true
+                }
+            }
+        }
+        if is_im { im[i] = true; q_im.push(ui) }
+    }
+    if q_im.len() > 0u64 && pairs.len() > 0u64 {
+        let rev = cone_build_csr(nt, pairs.view_of())
+        let no_wit: Vec<u32> = []
+        let _ = cone_propagate_fifo(rev, mut im, mut q_im, mut no_wit, false)
+    }
+    im
+}
+
+/// First local instruction in post-rewrite `f` that may charge the tracked Blood heap counter,
+/// reading only `types`, `refs`, and the scan-keyed `alloc_tags` (direct calls are deferred to
+/// [[cone_ids_from_seeds]], except invalid/non-unit callee indices which fail closed here).
+pub fn unit_local_alloc_cause(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+) -> Option<compiler.AllocCause> {
+    let (ty_owns, ty_unk) = types_owns_buf_tables(types, refs, alloc_tags)
+    let nt = types.len
+    let nr = f.reg_types.len()
+    let reg_owns: Vec<bool> = Vec.with_capacity(nr)
+    let reg_inc: Vec<bool> = Vec.with_capacity(nr)
+    for i in 0..nr {
+        let tu = f.reg_types[i].to_u64()
+        if tu >= nt {
+            reg_owns.push(true); reg_inc.push(true)
+        } else {
+            let o = ty_owns[tu]; let u = ty_unk[tu]
+            reg_owns.push(o || u); reg_inc.push(!o && u)
+        }
+    }
+    let (need_ty_owns, need_ty_im) = compiler.body_needs_type_tables(types, f)
+    let ty_may_own: Vec<bool> = if need_ty_owns {
+        [ty_owns[i] || ty_unk[i] for i in 0..nt]
+    } else { [] }
+    let ty_im: Vec<bool> = if need_ty_im { types_interior_mut_table(types, refs, alloc_tags) } else { [] }
+    let static_text: Vec<u32> = []
+    for (ri, tag) in alloc_tags {
+        if (tag & ALLOC_TAG_STATIC_TEXT) != 0u8 && ri.to_u64() < refs.len && refs[ri.to_u64()] is Option.Some(DefRef.Unit) {
+            static_text.push(ri)
+        }
+    }
+    let empty_clean: Vec<u32> = []
+    if compiler.body_first_alloc_cause(types, f, reg_owns.view_of(), reg_inc.view_of(), ty_may_own.view_of(), ty_im.view_of(), static_text.view_of(), empty_clean.view_of(), true) is Option.Some(cause) {
+        return Option.Some(cause)
+    }
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            if insts[ii].op is compiler.BirOp.Call { callee, .. } {
+                if callee.to_u64() >= refs.len || !(refs[callee.to_u64()] is Option.Some(DefRef.Unit)) {
+                    return Option.Some(compiler.AllocCause { block: bi.to_u32(), inst: ii.to_u32(), reason: compiler.AllocReason.UnknownCallee })
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Computes `(local_may_alloc, has_heap_budget)` for a decoded, post-rewrite unit using only its
+/// scan-keyed `alloc_tags`.
+pub fn unit_local_alloc_facts(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<DefRef>],
+    alloc_tags: [(u32, u8)],
+) -> UnitAllocFacts {
+    UnitAllocFacts {
+        local_may_alloc: unit_local_alloc_cause(f, types, refs, alloc_tags) is Option.Some,
+        has_heap_budget: compiler.bir_has_heap_budget(f),
+    }
+}
+
+/// Flat compressed-sparse-row reverse-adjacency table: node `i`'s callers occupy
+/// `callers[offsets[i]..offsets[i + 1]]` (both vectors are empty when there are no edges).
+priv struct RevCsr {
+    priv offsets: Vec<u64>,
+    priv callers: Vec<u32>,
+}
+
+/// Pack `(target, caller)` pairs into a [[RevCsr]] in O(n + |pairs|), preserving each `target`'s
+/// exact caller arrival order (including duplicate edges).
+priv fn cone_build_csr(n: u64, pairs: [(u32, u32)]) -> RevCsr {
+    if n == 0u64 || pairs.len == 0u64 {
+        return RevCsr { offsets: [], callers: [] }
+    }
+    let offsets: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    for (target, _) in pairs {
+        let slot = target.to_u64() + 1u64
+        offsets[slot] = offsets[slot] + 1u64
+    }
+    let cursor: Vec<u64> = Vec.with_capacity(n)
+    let total: u64 = 0u64
+    for k in 0..n {
+        offsets[k] = total
+        cursor.push(total)
+        total += offsets[k + 1u64]
+    }
+    offsets[n] = total
+    let callers: Vec<u32> = Vec.filled(total, 0u32)
+    for (target, caller) in pairs {
+        let ti = target.to_u64()
+        let dst = cursor[ti]
+        callers[dst] = caller
+        cursor[ti] = dst + 1u64
+    }
+    RevCsr { offsets, callers }
+}
+
+/// FIFO-BFS reverse propagation for `Unknown` marks, never overriding nodes already marked `owns`.
+priv fn cone_propagate_unknown(rev: RevCsr, owns: [bool], mut unk: Vec<bool>, mut q_unk: Vec<u32>) {
+    if rev.callers.len() == 0u64 { return }
+    let head: u64 = 0u64
+    while head < q_unk.len() {
+        let cur = q_unk[head].to_u64(); head += 1u64
+        if owns[cur] { continue }
+        let lo = rev.offsets[cur]
+        let hi = rev.offsets[cur + 1u64]
+        for k in lo..hi {
+            let caller = rev.callers[k]
+            let ci = caller.to_u64()
+            if !owns[ci] && !unk[ci] { unk[ci] = true; q_unk.push(caller) }
+        }
+    }
+}
+
+/// FIFO-BFS reverse-reachability propagation. When `track_witness` is `true`, `witness[caller]`
+/// records the first (strictly shortest-hop) callee that reached `caller`.
+priv fn cone_propagate_fifo(
+    rev: RevCsr,
+    mut mark: Vec<bool>,
+    mut queue: Vec<u32>,
+    mut witness: Vec<u32>,
+    track_witness: bool,
+) -> u64 {
+    if rev.callers.len() == 0u64 { return queue.len() }
+    let head: u64 = 0u64
+    let count = queue.len()
+    while head < queue.len() {
+        let cur = queue[head]
+        let cu = cur.to_u64()
+        head += 1u64
+        let lo = rev.offsets[cu]
+        let hi = rev.offsets[cu + 1u64]
+        for k in lo..hi {
+            let caller = rev.callers[k]
+            let ci = caller.to_u64()
+            if !mark[ci] {
+                mark[ci] = true
+                if track_witness { witness[ci] = cur }
+                count += 1u64
+                queue.push(caller)
+            }
+        }
+    }
+    count
+}
+
+priv fn cone_mark_to_set(id_of: Vec<UnitId>, mark: [bool], count: u64) -> Set<UnitId> {
+    if count == 0u64 { return Set.new<UnitId>() }
+    let out = Set.with_capacity<UnitId>(count)
+    for i in 0..id_of.len() {
+        if mark[i] { let _ = out.insert(id_of[i]) }
+    }
+    out
+}
+
+priv struct RevUnitGraph {
+    priv id_of: Vec<UnitId>,
+    priv rev: RevCsr,
+    priv missing_callee: Vec<bool>,
+    priv keys_match: bool,
+}
+
+priv fn build_rev_unit_graph(edges: Map<UnitId, UnitEdges>) -> RevUnitGraph {
+    let keys = edges.keys_view()
+    let vals = edges.values_view()
+    let n = vals.len
+    let id_of: Vec<UnitId> = Vec.with_capacity(n)
+    let keys_match = keys.len == n
+    let total_raw: u64 = 0u64
+    for i in 0..n {
+        let id = vals[i].id
+        id_of.push(id)
+        if keys_match && keys[i] != id { keys_match = false }
+        total_raw += vals[i].callees.len()
+    }
+    let idx_of = if keys_match {
+        Map.new<UnitId, u32>()
+    } else {
+        let m = Map.with_capacity<UnitId, u32>(n)
+        for i in 0..n { m.insert(id_of[i], i.to_u32()) }
+        m
+    }
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(total_raw)
+    let missing_callee: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let ui = i.to_u32()
+        for c in vals[i].callees {
+            let ci_opt: Option<u32> = if keys_match {
+                match edges.index_of_opt(c) {
+                    Option.Some(ci) => Option.Some(ci.to_u32())
+                    Option.None => Option.None
+                }
+            } else {
+                idx_of.get_cloned(c)
+            }
+            match ci_opt {
+                Option.Some(ci) => pairs.push((ci, ui))
+                Option.None => { missing_callee[i] = true }
+            }
+        }
+    }
+    RevUnitGraph { id_of, rev: cone_build_csr(n, pairs.view_of()), missing_callee, keys_match }
+}
+
+/// Indirect closure calls (`CallFn`), callees outside `edges`, and missing/dirty local seeds fail
+/// closed. `MakeStackFn` targets alone do not execute when the closure is created (heap spills are
+/// caught locally in `unit_local_alloc_cause`, and any invoked closure crosses a `CallFn` or dirty
+/// callee).
+priv fn alloc_seed_is_dirty(e: UnitEdges, missing_callee: bool, local_alloc: bool) -> bool {
+    missing_callee || (e.indirect_calls is .CallsClosures) || local_alloc
+}
+
+priv fn seed_alloc_cone(
+    edges: Map<UnitId, UnitEdges>,
+    g: RevUnitGraph,
+    local_alloc: Map<UnitId, bool>,
+) -> (Vec<bool>, Vec<u32>) {
+    let vals = edges.values_view()
+    let n = vals.len
+    let mark: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u32> = []
+    for i in 0..n {
+        let e = vals[i]
+        if alloc_seed_is_dirty(e, g.missing_callee[i], local_alloc.get_cloned(e.id) ?? true) {
+            mark[i] = true
+            queue.push(i.to_u32())
+        }
+    }
+    (mark, queue)
+}
+
+/// Returns `UnitConesResult` (`step_cone`, `step_impure`, `arena_cone`, `frame_cone`,
+/// `alloc_cone`) over one shared `UnitEdges` reverse graph using dense `seeds` aligned with
+/// `edges.values_view()` (for example indexed by the slot returned from `Map.put`). Fails closed
+/// (all three seeds `true`) for every entry when `seeds.len() != edges.len()`, and for any slot
+/// whose map key differs from `UnitEdges.id`.
+/// `arena_cone` and `frame_cone` treat `CallsClosures`, `make_fn_targets`, and missing callees
+/// conservatively (and `step_cone` seeds `frame_cone`); `alloc_cone` shares [[alloc_seed_is_dirty]]
+/// and FIFO reverse BFS with [[propagate_alloc_witness]].
+pub fn cone_ids_from_seeds(
+    edges: Map<UnitId, UnitEdges>,
+    seeds: [UnitConeSeeds],
+) -> UnitConesResult {
+    if edges.len() == 0 {
+        return UnitConesResult {
+            step_cone: Set.new(), step_impure: Set.new(),
+            arena_cone: Set.new(), frame_cone: Set.new(), alloc_cone: Set.new(),
+        }
+    }
+    let (step_cone, step_visited) = step_cone_with_reach(edges)
+    let has_step = step_cone.len() > 0
+    let g = build_rev_unit_graph(edges)
+    let step_impure = step_impure_from_graph(g, edges, step_cone, step_visited)
+    let keys = edges.keys_view()
+    let vals = edges.values_view()
+    let n = vals.len()
+    let check_each_key = !g.keys_match
+    // A dropped or extra slot shifts every subsequent index, so fail closed for all entries.
+    let aligned = seeds.len() == n
+    let in_arena = Vec.filled(n, false)
+    let in_frame = Vec.filled(n, false)
+    let in_alloc = Vec.filled(n, false)
+    let q_arena: Vec<u32> = []
+    let q_frame: Vec<u32> = []
+    let q_alloc: Vec<u32> = []
+    for i in 0..n {
+        let e = vals[i]
+        let ui = i.to_u32()
+        let seed = if aligned && (!check_each_key || keys[i] == e.id) {
+            seeds[i]
+        } else {
+            DIRTY_CONE_SEEDS
+        }
+        let missing = g.missing_callee[i]
+        let is_unknown = missing || (e.indirect_calls is .CallsClosures) || e.make_fn_targets.len() > 0
+        if is_unknown || seed.arena {
+            in_arena[i] = true
+            q_arena.push(ui)
+        }
+        if is_unknown || seed.frame || (has_step && step_cone.contains(e.id)) {
+            in_frame[i] = true
+            q_frame.push(ui)
+        }
+        if alloc_seed_is_dirty(e, missing, seed.alloc) {
+            in_alloc[i] = true
+            q_alloc.push(ui)
+        }
+    }
+    let no_wit: Vec<u32> = []
+    let ca = cone_propagate_fifo(g.rev, mut in_arena, mut q_arena, mut no_wit, false)
+    let cf = cone_propagate_fifo(g.rev, mut in_frame, mut q_frame, mut no_wit, false)
+    let cal = cone_propagate_fifo(g.rev, mut in_alloc, mut q_alloc, mut no_wit, false)
+    UnitConesResult {
+        step_cone,
+        step_impure,
+        arena_cone: cone_mark_to_set(g.id_of, in_arena.view_of(), ca),
+        frame_cone: cone_mark_to_set(g.id_of, in_frame.view_of(), cf),
+        alloc_cone: cone_mark_to_set(g.id_of, in_alloc.view_of(), cal),
+    }
+}
+
+/// Computes `counted` plus every unit in `visited` that can transitively reach a counted unit
+/// (including via a missing callee or `CallsClosures`), so uncounted runtime bodies calling a
+/// counted callee never keep pure or `willreturn` effect summaries.
+priv fn step_impure_from_graph(
+    g: RevUnitGraph,
+    edges: Map<UnitId, UnitEdges>,
+    counted: Set<UnitId>,
+    visited: Set<UnitId>,
+) -> Set<UnitId> {
+    if counted.len() == 0 { return Set.new<UnitId>() }
+    if visited.len() == counted.len() { return counted.clone() }
+    let vals = edges.values_view()
+    let n = vals.len()
+    let mark = Vec.filled(n, false)
+    let queue: Vec<u32> = []
+    for i in 0..n {
+        let e = vals[i]
+        let in_counted = counted.contains(e.id)
+        let in_vis = in_counted || visited.contains(e.id)
+        if in_counted || (in_vis && (g.missing_callee[i] || e.indirect_calls is .CallsClosures)) {
+            mark[i] = true
+            queue.push(i.to_u32())
+        }
+    }
+    let no_wit: Vec<u32> = []
+    let _ = cone_propagate_fifo(g.rev, mut mark, mut queue, mut no_wit, false)
+    let out = counted.clone()
+    for i in 0..n {
+        if mark[i] && visited.contains(g.id_of[i]) { let _ = out.insert(g.id_of[i]) }
+    }
+    out
+}
+
+/// Standalone `step_impure` set for callers (such as query link) that already computed
+/// `(counted, visited)` via [[step_cone_with_reach]].
+pub fn step_impure_ids(
+    edges: Map<UnitId, UnitEdges>,
+    counted: Set<UnitId>,
+    visited: Set<UnitId>,
+) -> Set<UnitId> {
+    if counted.len() == 0 { return Set.new<UnitId>() }
+    if visited.len() == counted.len() { return counted.clone() }
+    let g = build_rev_unit_graph(edges)
+    step_impure_from_graph(g, edges, counted, visited)
+}
+
+/// Shared FIFO-BFS reverse propagation returning `alloc_cone` plus each transitively dirty unit's
+/// shortest-hop `witness_callee` (used by budget audits and static zero-alloc diagnostics).
+pub fn propagate_alloc_witness(
+    edges: Map<UnitId, UnitEdges>,
+    local_alloc: Map<UnitId, bool>,
+) -> AllocWitness {
+    if edges.len() == 0u64 {
+        return AllocWitness { alloc_cone: Set.new(), witness_callee: Map.new() }
+    }
+    let g = build_rev_unit_graph(edges)
+    let n = g.id_of.len()
+    let (mark, queue) = seed_alloc_cone(edges, g, local_alloc)
+    let wit: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let count = cone_propagate_fifo(g.rev, mut mark, mut queue, mut wit, true)
+    let witness_callee = Map.new<UnitId, UnitId>()
+    for i in 0..n {
+        if mark[i] && wit[i] != std.u32.MAX {
+            witness_callee.insert(g.id_of[i], g.id_of[wit[i].to_u64()])
+        }
+    }
+    AllocWitness { alloc_cone: cone_mark_to_set(g.id_of, mark.view_of(), count), witness_callee }
+}

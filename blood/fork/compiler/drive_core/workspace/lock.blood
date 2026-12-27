@@ -1,0 +1,949 @@
+/// External dependencies as `package.lock` holds them: the pins a fetch verifies (a Git `rev` and
+/// the package tree's `hash`), the Go-style minimum-version fold that resolves a transitive
+/// diamond without a SAT solver, the canonical tree digest a pin is checked against, and the gate
+/// that keeps a locked dep inside what `package.blood` granted it. Like every manifest, a lock is
+/// plain data read by `blood.parse_data_expr`: no new grammar, and a field this schema does not
+/// know is refused rather than dropped.
+namespace blood.drive_core;
+
+/// Where a locked dependency comes from, derived from a `LockedDep`'s `url` field:
+/// - `Pinned`: rev/hash pin only (no `url` recorded).
+/// - `Git`: direct Git remote (`url` non-empty).
+@derive(Eq)
+pub enum LockedSource {
+    Pinned
+    Git { url: str }
+}
+
+/// Current `package.lock` schema version.
+const LOCK_SCHEMA_VERSION: u64 = 1
+
+/// One resolved external dependency: where its tree comes from (`url`), the
+/// `rev` that tree was taken at, the package's `path` inside that repository (empty at the root),
+/// and the `"blake3:<64 hex>"` digest of the selected tree itself. On decode, `name`, `hash`, and
+/// at least one of `rev` or `commit` are required (`rev` defaults to the 40-hex `commit` when
+/// omitted or empty); on render, `rev` is omitted when `commit` is non-empty and `rev` is empty or
+/// equals `commit`, and every other optional field is omitted when equal to its default.
+@derive(Eq)
+pub struct LockedDep {
+    name: str
+    url: str = ""
+    version: str = ""
+    /// Requested Git selector (for example `"refs/tags/v1.0.0"`), empty when pinned directly.
+    ref: str = ""
+    rev: str = ""
+    /// Resolved 40-character lower-case hex Git commit SHA when recorded.
+    commit: str = ""
+    hash: str
+    path: str = ""
+    /// Sorted, deduplicated direct dependency names for offline graph inspection.
+    deps: Vec<str> = []
+    /// True when reachable only from the root's `test_deps`.
+    test_only: bool = false
+    caps: Vec<Cap> = []
+    allow_ffi: bool = false
+    /// The root-approved `@export`/`@c_fn` names this package may define (`DepSpec.allow_callbacks`),
+    /// sorted and deduplicated.
+    allow_callbacks: Vec<str> = []
+}
+
+/// Typed source view of `d`, matching `DepSource` so cross-variant mismatches are rejected.
+pub fn LockedDep.source(d: LockedDep) -> LockedSource {
+    if d.url != "" {
+        LockedSource.Git { url: d.url.clone() }
+    } else {
+        LockedSource.Pinned
+    }
+}
+
+/// `package.lock`: schema version, optional root-manifest digest, and every resolved dependency in
+/// canonical `name` order. Both `schema_version` (default `1`) and `root_digest` (default `""`)
+/// are omitted on render when equal to their defaults so locks without them keep their bytes.
+@derive(Eq)
+pub struct PackageLock {
+    schema_version: u64 = 1
+    root_digest: str = ""
+    deps: Vec<LockedDep> = []
+}
+
+/// One edge's requirement in the minimum-version fold: the floor `version` it accepts and the
+/// authority it needs, never the version another edge happens to name.
+pub struct MvsReq { name: str, version: str, caps: Vec<Cap> = [], hash: str = "", rev: str = "", ref: str = "", commit: str = "", path: str = "" }
+
+/// The one version a name resolves to, with everything every edge asked of it.
+pub struct MvsPick { name: str, version: str, caps: Vec<Cap> = [], hash: str = "", rev: str = "", ref: str = "", commit: str = "", path: str = "" }
+
+/// One file in a package tree: its checkout-relative POSIX path and its bytes.
+pub struct TreeEntry { rel_path: str, bytes: Vec<u8> = [] }
+
+/// Whether `s` holds exactly `count` lower-case ASCII hex digits starting at byte `start`.
+fn lock_lower_hex(s: str, start: u64, count: u64) -> bool {
+    if s.len() != start + count { return false }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Whether `s` is a full 40-character lower-case ASCII hex Git commit SHA.
+pub fn pkg_commit_sha_ok(s: str) -> bool {
+    lock_lower_hex(s, 0, 40)
+}
+
+/// Whether `h` is a package tree pin: `"blake3:"` and 64 lower-case hex digits. An empty pin is
+/// "not pinned here" and is the caller's choice.
+pub fn pkg_pin_hash_ok(h: str) -> bool {
+    h.starts_with("blake3:") && lock_lower_hex(h, 7, 64)
+}
+
+/// A lock error that names no byte span: the lock's value starts at line 1.
+priv fn lock_no_span() -> blood.TextSpan { blood.TextSpan { lo: 0u32, hi: 0u32 } }
+
+/// The `schema_version` field of `Lock { .. }`, defaulting to `LOCK_SCHEMA_VERSION` when omitted
+/// and refusing non-integer, malformed, or unsupported values.
+fn lock_schema_version(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> u64 fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "schema_version") else { return LOCK_SCHEMA_VERSION }
+    let e = tree.exprs[id.index()]
+    let blood.SurfaceExprKind.Lit { spelling } = e.kind else {
+        fail ManifestError.WrongShape { at: e.span, field: "schema_version", want: "1" }
+    }
+    if spelling.len() == 0 || spelling.byte(0) < '0' || spelling.byte(0) > '9' {
+        fail ManifestError.WrongShape { at: e.span, field: "schema_version", want: "1" }
+    }
+    let ver = lock_uint_at(e.span, "schema_version", spelling, spelling)?
+    if ver != LOCK_SCHEMA_VERSION {
+        fail ManifestError.WrongShape { at: e.span, field: "schema_version", want: "1" }
+    }
+    ver
+}
+
+/// One `LockedDep { .. }` value.
+priv fn lock_dep_value(tree: blood.Surface, id: blood.SurfaceExprId) -> LockedDep fails { ManifestError } {
+    let fields = pkg_fields(
+        tree,
+        id,
+        "LockedDep",
+        [
+            "name", "url", "version", "ref", "rev", "commit", "hash", "path",
+            "deps", "test_only", "caps", "allow_ffi", "allow_callbacks",
+        ],
+        .Some("deps"),
+    )?
+    let at = tree.exprs[id.index()].span
+    let raw_deps = pkg_strs(tree, fields, "deps")?
+    for dep_name in raw_deps {
+        if dep_name == "" { fail ManifestError.WrongShape { at, field: "deps", want: "non-empty dependency names" } }
+    }
+    let name = pkg_text(tree, pkg_need(tree, id, fields, "LockedDep", "name")?, "name")?
+    let url = pkg_text_or(tree, fields, "url", "")?
+    let version = pkg_text_or(tree, fields, "version", "")?
+    let git_ref = pkg_text_or(tree, fields, "ref", "")?
+    let has_rev = pkg_field(fields, "rev") is .Some(_)
+    let raw_rev = pkg_text_or(tree, fields, "rev", "")?
+    let commit = pkg_text_or(tree, fields, "commit", "")?
+    let hash = pkg_text(tree, pkg_need(tree, id, fields, "LockedDep", "hash")?, "hash")?
+    let path = pkg_text_or(tree, fields, "path", "")?
+    let test_only = pkg_flag(tree, fields, "test_only")?
+    let caps = lock_caps_sorted(pkg_caps(tree, fields, "caps")?)
+    let allow_ffi = pkg_flag(tree, fields, "allow_ffi")?
+    let allow_callbacks = lock_names_sorted(pkg_strs(tree, fields, "allow_callbacks")?)
+    if git_ref != "" {
+        if git_ref == "refs/heads/HEAD" || !pkg_git_ref_name_ok(git_ref) { fail ManifestError.WrongShape { at, field: "ref", want: "a valid Git ref name" } }
+    }
+    if commit != "" && !pkg_commit_sha_ok(commit) { fail ManifestError.WrongShape { at, field: "commit", want: "40 lower-case hex digits" } }
+    let rev = if raw_rev != "" {
+        raw_rev
+    } else if commit != "" {
+        commit.clone()
+    } else if !has_rev {
+        fail ManifestError.MissingField { at, tag: "LockedDep", name: "rev" }
+    } else {
+        fail ManifestError.WrongShape { at, field: "rev", want: "a non-empty revision or a 40 lower-case hex commit" }
+    }
+    let dep = LockedDep {
+        name,
+        url,
+        version,
+        ref: git_ref,
+        rev,
+        commit,
+        hash,
+        path,
+        deps: lock_names_sorted(raw_deps),
+        test_only,
+        caps,
+        allow_ffi,
+        allow_callbacks,
+    }
+    if !pkg_pin_hash_ok(dep.hash) { fail ManifestError.WrongShape { at, field: "hash", want: "`blake3:` and 64 lower-case hex digits" } }
+    // A locked subdirectory is part of the source identity, so the lock reader holds it to the same
+    // rule the manifest does: a tampered or unconfined `path` never reaches the fetch.
+    if dep.path != "" {
+        if !pkg_git_path_confined(dep.path) { fail ManifestError.WrongShape { at, field: "path", want: "a relative subdirectory inside the fetched Git repository" } }
+    }
+    dep
+}
+
+/// A `Lock { .. }` file.
+pub fn parse_package_lock(source: str) -> PackageLock fails { blood.Rejected, ManifestError } {
+    let (tree, root) = blood.parse_data_expr(source)?
+    let fields = pkg_fields(tree, root, "Lock", ["schema_version", "root_digest", "deps"])?
+    let schema_version = lock_schema_version(tree, fields)?
+    let root_digest = pkg_text_or(tree, fields, "root_digest", "")?
+    if root_digest != "" && !pkg_pin_hash_ok(root_digest) {
+        fail ManifestError.WrongShape { at: tree.exprs[root.index()].span, field: "root_digest", want: "`blake3:` and 64 lower-case hex digits" }
+    }
+    let deps: Vec<LockedDep> = [lock_dep_value(tree, it)? for it in pkg_list(tree, fields, "deps", "a list of LockedDep")?]
+    let seen = Set.new<str>()
+    for d in deps {
+        if !seen.insert_str_view(d.name) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "duplicate dep entry" } }
+    }
+    PackageLock { schema_version, root_digest, deps }
+}
+
+/// `s` as one manifest string literal: a quote, a backslash or a `$` reads back as itself.
+priv fn lock_quote(s: str) -> str {
+    let out: str = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc: str = if b == '\\' { "\\\\" }
+            else if b == '"' { "\\\"" }
+            else if b == '$' { "$$$$" }
+            else if b == '\n' { "\\n" }
+            else if b == '\r' { "\\r" }
+            else if b == '\t' { "\\t" }
+            else if b == 0u8 { "\\0" }
+            else { "" }
+        if esc != "" {
+            if i > start { out.push(s[start..i]) }
+            out.push(esc)
+            start = i + 1
+        }
+    }
+    if s.len() > start { out.push(s[start..s.len()]) }
+    out.push("\"")
+    out
+}
+
+/// `caps` in canonical order: by the word the manifest writes, so two writers of one lock agree.
+priv fn lock_caps_sorted(caps: Vec<Cap>) -> Vec<Cap> {
+    let words = [pkg_cap_word(c) for c in caps]
+    blood.permute<Cap>(caps, blood.sort_order<str>(words))
+}
+
+/// `names` sorted and without repeats, so two writers of one callback list agree.
+pub fn lock_names_sorted(names: Vec<str>) -> Vec<str> {
+    let sorted = blood.permute<str>(names, blood.sort_order<str>(names))
+    let out: Vec<str> = []
+    for n in move sorted { if out.len() == 0 || out[out.len() - 1] != n { out.push(move n) } }
+    out
+}
+
+/// `caps` as a manifest list, in canonical word order.
+priv fn lock_caps_text(caps: Vec<Cap>) -> str {
+    let out: Vec<str> = []
+    for c in lock_caps_sorted(caps) { out.push(".${pkg_cap_word(c)}") }
+    "[${std.text.join(out, ", ")}]"
+}
+
+/// Append an indented `<field>: "..."` line when `value` is non-empty.
+priv fn lock_push_str(mut fields: Vec<str>, field: str, value: str) {
+    if value != "" { fields.push("      ${field}: ${lock_quote(value)}") }
+}
+
+/// Append an indented `<field>: [..]` line with `names` sorted and deduplicated when non-empty.
+priv fn lock_push_str_list(mut fields: Vec<str>, field: str, names: Vec<str>) {
+    if names.len() != 0 {
+        fields.push("      ${field}: [${std.text.join([lock_quote(n) for n in lock_names_sorted(names)], ", ")}]")
+    }
+}
+
+/// `lock` as the canonical multi-line `Lock { .. }` text `parse_package_lock` reads back: deps
+/// sorted by `name`, `caps` sorted, `deps` and `allow_callbacks` sorted and deduplicated, and
+/// every optional field omitted when equal to its default (`schema_version == 1`,
+/// `root_digest == ""`, `url == ""`, `version == ""`, `ref == ""`, `commit == ""`,
+/// `path == ""`, `deps == []`, `test_only == false`, `caps == []`, `allow_ffi == false`,
+/// `allow_callbacks == []`), plus `rev` when `commit != ""` and `rev` is empty or matches
+/// `commit`, so two writers of one lock produce one file.
+pub fn render_package_lock(lock: PackageLock) -> str {
+    let names = [d.name.clone() for d in lock.deps]
+    let deps = blood.permute<LockedDep>(lock.deps, blood.sort_order<str>(names))
+    let rows: Vec<str> = []
+    for d in deps {
+        let fields: Vec<str> = ["      name: ${lock_quote(d.name)}"]
+        lock_push_str(mut fields, "url", d.url)
+        lock_push_str(mut fields, "version", d.version)
+        lock_push_str(mut fields, "ref", d.ref)
+        if d.commit == "" || (d.rev != "" && d.rev != d.commit) {
+            fields.push("      rev: ${lock_quote(d.rev)}")
+        }
+        lock_push_str(mut fields, "commit", d.commit)
+        fields.push("      hash: ${lock_quote(d.hash)}")
+        lock_push_str(mut fields, "path", d.path)
+        lock_push_str_list(mut fields, "deps", d.deps)
+        if d.test_only { fields.push("      test_only: true") }
+        if d.caps.len() != 0 { fields.push("      caps: ${lock_caps_text(d.caps)}") }
+        if d.allow_ffi { fields.push("      allow_ffi: true") }
+        lock_push_str_list(mut fields, "allow_callbacks", d.allow_callbacks)
+        rows.push("    LockedDep {\n${std.text.join(fields, "\n")}\n    }")
+    }
+    let ver_part = if lock.schema_version != LOCK_SCHEMA_VERSION { "  schema_version: ${lock.schema_version}\n" } else { "" }
+    let digest_part = if lock.root_digest != "" { "  root_digest: ${lock_quote(lock.root_digest)}\n" } else { "" }
+    let deps_part = if rows.len() == 0 { "  deps: []" } else { "  deps: [\n${std.text.join(rows, "\n")}\n  ]" }
+    "Lock {\n${ver_part}${digest_part}${deps_part}\n}\n"
+}
+
+/// `text` as a non-negative ASCII base-10 integer without leading zeros.
+fn lock_uint_at(at: blood.TextSpan, field: str, text: str, whole: str) -> u64 fails { ManifestError } {
+    if text == "" { fail ManifestError.BadNumber { at, field: field.clone(), text: whole.clone() } }
+    if text.len() > 1 && text.byte(0) == '0' { fail ManifestError.BadNumber { at, field: field.clone(), text: whole.clone() } }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { fail ManifestError.BadNumber { at, field: field.clone(), text: whole.clone() } }
+        let d = (b - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { fail ManifestError.BadNumber { at, field: field.clone(), text: whole.clone() } }
+        n = n * 10 + d
+    }
+    n
+}
+
+/// Parsed SemVer 2.0 core version plus optional dot-separated pre-release identifiers (empty for a
+/// normal release). Build metadata (`+...`) is rejected.
+pub struct LockSemver {
+    priv major: u64
+    priv minor: u64
+    priv patch: u64
+    priv pre: Vec<str> = []
+}
+
+/// Whether non-empty `s` consists solely of ASCII decimal digits.
+fn lock_is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    s.len() > 0
+}
+
+/// Whether `ident` is a valid SemVer 2.0 pre-release identifier: non-empty `[0-9A-Za-z-]+`, with
+/// no leading zero when purely numeric.
+fn lock_pre_ident_ok(ident: str) -> bool {
+    if ident == "" { return false }
+    let all_digits = true
+    for i in 0..ident.len() {
+        let b = ident.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !digit && !alpha && b != '-' { return false }
+        if !digit { all_digits = false }
+    }
+    !(all_digits && ident.len() > 1 && ident.byte(0) == '0')
+}
+
+/// `text` as `major.minor.patch` with an optional `-pre.ident` SemVer 2.0 suffix.
+pub fn lock_semver(text: str) -> LockSemver fails { ManifestError } {
+    let dash: Option<u64> = for i in 0..text.len() {
+        if text.byte(i) == '-' { break .Some(i) }
+    } else { .None }
+    let (core, pre): (str, Vec<str>) = match dash {
+        .None => (text.clone(), []),
+        .Some(at) => {
+            if at + 1 == text.len() { fail ManifestError.BadNumber { at: lock_no_span(), field: "version", text: text.clone() } }
+            let pre_raw = text[(at + 1)..text.len()].clone()
+            let idents = pre_raw.split(".")
+            for ident in idents {
+                if !lock_pre_ident_ok(ident) { fail ManifestError.BadNumber { at: lock_no_span(), field: "version", text: text.clone() } }
+            }
+            (text[0..at].clone(), idents)
+        }
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { fail ManifestError.BadNumber { at: lock_no_span(), field: "version", text: text.clone() } }
+    LockSemver {
+        major: lock_uint_at(lock_no_span(), "version", parts[0], text)?,
+        minor: lock_uint_at(lock_no_span(), "version", parts[1], text)?,
+        patch: lock_uint_at(lock_no_span(), "version", parts[2], text)?,
+        pre,
+    }
+}
+
+/// Whether `a` has strictly higher SemVer 2.0 precedence than `b`.
+pub fn lock_later(a: LockSemver, b: LockSemver) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    if a.patch != b.patch { return a.patch > b.patch }
+    let a_len = a.pre.len()
+    let b_len = b.pre.len()
+    if a_len == 0 && b_len == 0 { return false }
+    if a_len == 0 { return true }
+    if b_len == 0 { return false }
+    let shared = if a_len < b_len { a_len } else { b_len }
+    for i in 0..shared {
+        let ia = a.pre[i]
+        let ib = b.pre[i]
+        if ia == ib { continue }
+        let na = lock_is_digits(ia)
+        let nb = lock_is_digits(ib)
+        if na && nb {
+            return if ia.len() != ib.len() { ia.len() > ib.len() } else { std.Ord.cmp(ia, ib) is Ordering.Greater }
+        }
+        if na != nb { return !na }
+        return std.Ord.cmp(ia, ib) is Ordering.Greater
+    }
+    a_len > b_len
+}
+
+/// Whether `a` and `b` share a semver compatibility line (matching major; matching minor for
+/// `0.x.y`; exact patch for `0.0.x`).
+priv fn lock_semver_compat(a: LockSemver, b: LockSemver) -> bool {
+    if a.major != b.major { false }
+    else if a.major == 0 && a.minor != b.minor { false }
+    else if a.major == 0 && a.minor == 0 && a.patch != b.patch { false }
+    else { true }
+}
+
+priv struct LockPinCtx { name: str, version: str, field: str }
+
+/// `first` and `second` as one pin: `""` yields the other, equal pins agree, and two different
+/// pins for one `(name, version)` are two writers the lock cannot both hold.
+priv fn lock_pin(first: str, second: str, ctx: LockPinCtx) -> str fails { ManifestError } {
+    if first == "" { return second.clone() }
+    if second == "" || first == second { return first.clone() }
+    fail ManifestError.PinConflict { name: ctx.name.clone(), version: ctx.version.clone(), field: ctx.field.clone() }
+}
+
+/// `a` and `b` as one grant: a diamond's edges add up, so a need no edge drops is kept, and the
+/// result is canonical whatever order the edges arrived in.
+priv fn lock_caps_merge(a: Vec<Cap>, b: Vec<Cap>) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    for c in a { if !out.contains(c) { out.push(c) } }
+    for c in b { if !out.contains(c) { out.push(c) } }
+    lock_caps_sorted(out)
+}
+
+/// Requirement count above which `mvs_resolve` builds hash indexes instead of scanning linearly,
+/// keeping small workspaces allocation-free while avoiding quadratic scans on larger graphs.
+priv const MVS_INDEX_THRESHOLD: u64 = 16u64
+
+/// First-seen requirement index for each pin slot in one `(name, version)` group; `reqs.len()`
+/// marks an optional pin slot that no prior requirement in the group has populated yet.
+priv struct LockPinGroup {
+    priv first_idx: u64
+    priv hash_idx: u64
+    priv rev_idx: u64
+    priv ref_idx: u64
+    priv commit_idx: u64
+}
+
+/// Whether two non-empty pin values disagree.
+priv fn lock_pin_differs(first: str, second: str) -> bool {
+    first != "" && second != "" && first != second
+}
+
+/// Check one pair of requirements sharing `(name, version)` without cloning on agreement.
+priv fn lock_check_pin_pair(reqs: Vec<MvsReq>, i: u64, j: u64) -> () fails { ManifestError } {
+    if lock_pin_differs(reqs[i].hash, reqs[j].hash) {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: "hash" }
+    }
+    if lock_pin_differs(reqs[i].rev, reqs[j].rev) {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: "rev" }
+    }
+    if lock_pin_differs(reqs[i].ref, reqs[j].ref) {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: "ref" }
+    }
+    if lock_pin_differs(reqs[i].commit, reqs[j].commit) {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: "commit" }
+    }
+    if reqs[i].path != reqs[j].path {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: "path" }
+    }
+}
+
+/// Check `reqs[i]` against the first-seen pins recorded for its `(name, version)` group and record
+/// newly populated slots. Picks the conflict from the earliest prior index `j`, breaking ties in
+/// `hash`, `rev`, `ref`, `commit`, `path` order to match a forward pairwise scan.
+priv fn lock_check_pin_group(reqs: Vec<MvsReq>, mut groups: Vec<LockPinGroup>, gi: u64, i: u64) -> () fails { ManifestError } {
+    let n = reqs.len()
+    let best_j: u64 = n
+    let best_field: str = ""
+    let first_idx = groups[gi].first_idx
+    let hash_idx = groups[gi].hash_idx
+    let rev_idx = groups[gi].rev_idx
+    let ref_idx = groups[gi].ref_idx
+    let commit_idx = groups[gi].commit_idx
+
+    if reqs[i].hash != "" {
+        if hash_idx == n {
+            groups[gi].hash_idx = i
+        } else if reqs[hash_idx].hash != reqs[i].hash && hash_idx < best_j {
+            best_j = hash_idx
+            best_field = "hash"
+        }
+    }
+    if reqs[i].rev != "" {
+        if rev_idx == n {
+            groups[gi].rev_idx = i
+        } else if reqs[rev_idx].rev != reqs[i].rev && rev_idx < best_j {
+            best_j = rev_idx
+            best_field = "rev"
+        }
+    }
+    if reqs[i].ref != "" {
+        if ref_idx == n {
+            groups[gi].ref_idx = i
+        } else if reqs[ref_idx].ref != reqs[i].ref && ref_idx < best_j {
+            best_j = ref_idx
+            best_field = "ref"
+        }
+    }
+    if reqs[i].commit != "" {
+        if commit_idx == n {
+            groups[gi].commit_idx = i
+        } else if reqs[commit_idx].commit != reqs[i].commit && commit_idx < best_j {
+            best_j = commit_idx
+            best_field = "commit"
+        }
+    }
+    if reqs[first_idx].path != reqs[i].path && first_idx < best_j {
+        best_j = first_idx
+        best_field = "path"
+    }
+    if best_j < n {
+        fail ManifestError.PinConflict { name: reqs[i].name.clone(), version: reqs[i].version.clone(), field: best_field }
+    }
+}
+
+/// Validate pin agreement across every requirement sharing `(name, version)` before semver parsing.
+priv fn lock_check_pins_all(reqs: Vec<MvsReq>) -> () fails { ManifestError } {
+    let n = reqs.len()
+    if n <= MVS_INDEX_THRESHOLD {
+        for i in 0u64..n {
+            for j in 0u64..i {
+                if reqs[i].name != reqs[j].name || reqs[i].version != reqs[j].version { continue }
+                lock_check_pin_pair(reqs, i, j)?
+            }
+        }
+    } else {
+        let by_key = Map.with_capacity<(str, str), u64>(n)
+        let groups = Vec.with_capacity<LockPinGroup>(n)
+        for i in 0u64..n {
+            let key = (reqs[i].name.clone(), reqs[i].version.clone())
+            match by_key.get_cloned(key) {
+                Option.Some(gi) => lock_check_pin_group(reqs, mut groups, gi, i)?,
+                Option.None => {
+                    by_key.insert(move key, groups.len())
+                    groups.push(LockPinGroup {
+                        first_idx: i,
+                        hash_idx: if reqs[i].hash != "" { i } else { n },
+                        rev_idx: if reqs[i].rev != "" { i } else { n },
+                        ref_idx: if reqs[i].ref != "" { i } else { n },
+                        commit_idx: if reqs[i].commit != "" { i } else { n },
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// The one pick per name a graph resolves to, Go-style: every edge names the minimum version it
+/// accepts, so the minimum satisfying all of them is the latest one named within a compatible
+/// semver line. Caps add up, incompatible versions are refused, and two pins for one
+/// `(name, version)` that disagree are refused rather than ordered.
+pub fn mvs_resolve(reqs: Vec<MvsReq>) -> Vec<MvsPick> fails { ManifestError } {
+    lock_check_pins_all(reqs)?
+    let n = reqs.len()
+    let use_index = n > MVS_INDEX_THRESHOLD
+    let out: Vec<MvsPick> = if use_index { Vec.with_capacity<MvsPick>(n) } else { Vec.new<MvsPick>() }
+    let out_by_name: Map<str, u64> = if use_index { Map.with_capacity<str, u64>(n) } else { Map.new<str, u64>() }
+    for r in reqs {
+        let v = lock_semver(r.version)?
+        let at: Option<u64> = if use_index {
+            out_by_name.get_cloned_str(r.name)
+        } else {
+            for i in 0u64..out.len() {
+                if out[i].name == r.name { break Option<u64>.Some(i) }
+            } else { Option<u64>.None }
+        }
+        match at {
+            .None => {
+                if use_index { out_by_name.insert_str_view(r.name, out.len()) }
+                out.push(MvsPick { name: r.name.clone(), version: r.version.clone(), caps: lock_caps_merge([], r.caps), hash: r.hash.clone(), rev: r.rev.clone(), ref: r.ref.clone(), commit: r.commit.clone(), path: r.path.clone() })
+            }
+            .Some(i) => {
+                let pv = lock_semver(out[i].version)?
+                // A subdirectory is the package, so two versions that name different paths are two
+                // different packages and never fold into one pin: check it before the version
+                // branch, or a later version would silently overwrite the earlier `path`.
+                if out[i].path != r.path { fail ManifestError.PinConflict { name: out[i].name.clone(), version: out[i].version.clone(), field: "path" } }
+                if !lock_semver_compat(v, pv) { fail ManifestError.LockRefused { dep: r.name.clone(), what: "incompatible versions ${out[i].version} and ${r.version}" } }
+                let caps = lock_caps_merge(out[i].caps, r.caps)
+                if lock_later(v, pv) {
+                    out[i].version = r.version.clone()
+                    out[i].hash = r.hash.clone()
+                    out[i].rev = r.rev.clone()
+                    out[i].ref = r.ref.clone()
+                    out[i].commit = r.commit.clone()
+                } else if !lock_later(pv, v) {
+                    let hash_ctx = LockPinCtx { name: out[i].name.clone(), version: out[i].version.clone(), field: "hash" }
+                    let rev_ctx = LockPinCtx { name: out[i].name.clone(), version: out[i].version.clone(), field: "rev" }
+                    let ref_ctx = LockPinCtx { name: out[i].name.clone(), version: out[i].version.clone(), field: "ref" }
+                    let commit_ctx = LockPinCtx { name: out[i].name.clone(), version: out[i].version.clone(), field: "commit" }
+                    let hash = lock_pin(out[i].hash, r.hash, hash_ctx)?
+                    let rev = lock_pin(out[i].rev, r.rev, rev_ctx)?
+                    let git_ref = lock_pin(out[i].ref, r.ref, ref_ctx)?
+                    let commit = lock_pin(out[i].commit, r.commit, commit_ctx)?
+                    out[i].hash = hash
+                    out[i].rev = rev
+                    out[i].ref = git_ref
+                    out[i].commit = commit
+                }
+                out[i].caps = caps
+            }
+        }
+    }
+    let names = [p.name.clone() for p in out]
+    blood.permute<MvsPick>(out, blood.sort_order<str>(names))
+}
+
+/// Whether `p` is a path a package tree may hold: relative, inside the package, no empty step.
+priv fn lock_tree_path_ok(p: str) -> bool {
+    if p == "" || p.starts_with("/") || p.contains("\\") || path_is_drive_prefix(p) { return false }
+    for i in 0..p.len() { if p.byte(i) == 0u8 { return false } }
+    for seg in p.split("/") { if seg == "" || seg == "." || seg == ".." { return false } }
+    true
+}
+
+/// Streaming BLAKE3 digest for `"blood.pkg.tree.v1"`. Callers feed entries in strictly ascending
+/// `std.Ord` path order so the digest matches the framed whole-tree layout without buffering every
+/// file's bytes at once.
+pub struct PkgTreeHasher {
+    priv hasher: std.hash.Blake3
+    priv prev: Option<str> = .None
+    priv hdr: std.bytes.Bytes
+}
+
+pub fn PkgTreeHasher.new() -> PkgTreeHasher {
+    PkgTreeHasher {
+        hasher: std.hash.Blake3.derive_key("blood.pkg.tree.v1")
+        hdr: std.bytes.Bytes.with_capacity(128)
+    }
+}
+
+pub fn PkgTreeHasher.begin_entry(mut h: PkgTreeHasher, rel_path: str, byte_len: u64) fails { ManifestError } {
+    if !lock_tree_path_ok(rel_path) {
+        fail ManifestError.UnsafeLink { at: lock_no_span(), field: "rel_path", text: rel_path.clone() }
+    }
+    if h.prev is .Some(prev) && !(std.Ord.cmp(prev, rel_path) is Ordering.Less) {
+        fail ManifestError.UnsafeLink { at: lock_no_span(), field: "rel_path", text: rel_path.clone() }
+    }
+    h.prev = .Some(rel_path.clone())
+    h.hdr.clear()
+    h.hdr.push_u64_le(rel_path.len())
+    h.hdr.push_str(rel_path)
+    // Regular-file entry tag (0u8): POSIX permission and execute bits are excluded so Windows and
+    // POSIX filesystems produce identical package tree digests.
+    h.hdr.push_byte(0u8)
+    h.hdr.push_u64_le(byte_len)
+    h.hasher.update(h.hdr.view_of())
+}
+
+pub fn PkgTreeHasher.write(mut h: PkgTreeHasher, chunk: [u8]) {
+    if chunk.len > 0 { h.hasher.update(chunk) }
+}
+
+pub fn PkgTreeHasher.finish(h: PkgTreeHasher) -> blood.Hash {
+    blood.hash_from_bytes(h.hasher.finish())
+}
+
+/// Verify that `actual` satisfies the compatible SemVer floor `floor`: `actual` is non-empty,
+/// `actual >= floor` under SemVer 2.0 precedence, and both share a compatibility line (matching
+/// major; matching minor for `0.x.y`; exact patch for `0.0.x`).
+pub fn lock_check_version_floor(dep: str, floor: str, actual: str) -> () fails { ManifestError } {
+    let want = lock_semver(floor)?
+    if actual == "" { fail ManifestError.LockRefused { dep: dep.clone(), what: "the version floor" } }
+    let got = lock_semver(actual)?
+    if lock_later(want, got) { fail ManifestError.LockRefused { dep: dep.clone(), what: "the version floor" } }
+    if !lock_semver_compat(want, got) { fail ManifestError.LockRefused { dep: dep.clone(), what: "incompatible version ${actual} for ${floor}" } }
+}
+
+/// Whether `actual` satisfies `lock_check_version_floor` for `floor` without raising an error.
+pub fn lock_version_satisfies_floor(floor: str, actual: str) -> bool {
+    (try lock_check_version_floor("", floor, actual)).ok() is Option.Some
+}
+
+/// Check the hash, rev, and compatible semver floor pins on a Git manifest edge.
+priv fn lock_check_pins(d: LockedDep, rev: str, version: str, hash: str) -> () fails { ManifestError } {
+    if hash != "" && hash != d.hash { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the hash pin" } }
+    if rev != "" && rev != d.rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" } }
+    if version != "" { lock_check_version_floor(d.name, version, d.version)? }
+}
+
+/// The root `Grant` that approves locked `d`: the one whose `via` ends at `d`'s name. Exact
+/// tree-hash pinning lives in `package.lock`, and `pkg_check_cached` verifies the `via` chain.
+pub fn root_grant_for(pkg: PackageManifest, d: LockedDep) -> Option<Grant> {
+    for g in pkg.grants {
+        if g.via.len() != 0 && g.via[g.via.len() - 1] == d.name { return Option<Grant>.Some(g.clone()) }
+    }
+    Option<Grant>.None
+}
+
+/// Format a copy-pasteable `Grant { ... }` snippet for transitive dependency `dep`. Uses `via`
+/// when it has at least two hops, otherwise `["<direct-dep>", dep]`.
+pub fn lock_grant_hint(
+    dep: str,
+    caps: Vec<Cap>,
+    allow_ffi: bool,
+    allow_callbacks: Vec<str>,
+    via: Vec<str>,
+) -> str {
+    let chain: Vec<str> = if via.len() >= 2 { via.clone() } else { ["<direct-dep>", dep.clone()] }
+    let via_items: Vec<str> = ["\"${seg}\"" for seg in chain]
+    let fields: Vec<str> = ["via: [${std.text.join(via_items, ", ")}]"]
+    if caps.len() != 0 {
+        let cap_items: Vec<str> = [".${pkg_cap_word(c)}" for c in lock_caps_merge(caps, [])]
+        fields.push("caps: [${std.text.join(cap_items, ", ")}]")
+    }
+    if allow_ffi {
+        fields.push("allow_ffi: true")
+    }
+    if allow_callbacks.len() != 0 {
+        let cb_items: Vec<str> = ["\"${cb}\"" for cb in lock_names_sorted(allow_callbacks)]
+        fields.push("allow_callbacks: [${std.text.join(cb_items, ", ")}]")
+    }
+    "Grant { ${std.text.join(fields, ", ")} }"
+}
+
+/// Shortest chain `[direct, ..., target]` from `pkg.deps` through recorded `LockedDep.deps`.
+priv fn lock_find_via(pkg: PackageManifest, lock: PackageLock, target: view str) -> Vec<str> {
+    let n = lock.deps.len()
+    if n == 0u64 { return [] }
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    // 1-based parent index into `names`; 0 marks a root seed.
+    let parents: Vec<u64> = []
+    for e in pkg.deps {
+        if e.name == target || !seen.insert_str_view(e.name) { continue }
+        names.push(e.name.clone())
+        parents.push(0u64)
+    }
+    if names.len() == 0u64 { return [] }
+    // Intrusive per-name index over `lock.deps` preserving ascending entry order; `n` marks end.
+    let heads = Map.with_capacity<str, u64>(n)
+    let next_idx: Vec<u64> = [n for _ in 0..n]
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let name = lock.deps[i].name
+        next_idx[i] = heads.get_cloned_str(name) ?? n
+        heads.insert_str_view(name, i)
+    }
+    let head: u64 = 0u64
+    while head < names.len() {
+        let cur_idx = head
+        head = head + 1u64
+        let di = heads.get_cloned_str(names[cur_idx]) ?? n
+        while di < n {
+            for next in lock.deps[di].deps {
+                if next == target {
+                    let out: Vec<str> = [next.clone()]
+                    let walk = cur_idx + 1u64
+                    while walk > 0u64 {
+                        let node = walk - 1u64
+                        out.push(names[node].clone())
+                        walk = parents[node]
+                    }
+                    out.reverse()
+                    return out
+                }
+                if seen.insert_str_view(next) {
+                    names.push(next.clone())
+                    parents.push(cur_idx + 1u64)
+                }
+            }
+            di = next_idx[di]
+        }
+    }
+    []
+}
+
+priv fn lock_missing_grant_what(pkg: PackageManifest, lock: PackageLock, d: LockedDep, requirement: str, callbacks: Vec<str>) -> str {
+    let via = lock_find_via(pkg, lock, d.name)
+    let via_part = if via.len() >= 2 { " (via ${std.text.join(via, " -> ")})" } else { "" }
+    let hint = lock_grant_hint(d.name, d.caps, d.allow_ffi, callbacks, via)
+    "transitive dep '${d.name}'${via_part} requires ${requirement} unless a root Grant approves this tree (${d.hash}); add to grants: ${hint}"
+}
+
+priv fn direct_grant_refusal(g: Grant) -> str {
+    let target = g.via[g.via.len() - 1]
+    let snippet = lock_grant_hint(target, g.caps, g.allow_ffi, g.allow_callbacks, g.via)
+    "a direct dependency's authority stays on its Dep edge, not a grant; remove ${snippet} from grants"
+}
+
+/// The gate a lock passes before any of it is believed: every locked dep is one `package.blood`
+/// declared, a zero-authority transitive entry, or a transitive entry a root `Grant` approves by
+/// name; its caps and `allow_ffi` add up to no more than that edge or grant gave, and
+/// every pin, source and version the manifest wrote is the lock's own. A lock can narrow an edge,
+/// never widen it, every edge naming a dep is checked rather than only the last, and an external
+/// dep the manifest declares must have a locked entry. A grant starts at a root `Dep` and approves
+/// only a package the root does not declare itself; `pkg_check_cached` walks the rest of its chain.
+pub fn validate_locked_deps(pkg: PackageManifest, lock: PackageLock) -> () fails { ManifestError } {
+    for g in pkg.grants {
+        if g.via.len() < 2 { fail ManifestError.LockRefused { dep: "grants", what: "a grant's via needs a root Dep and the approved package" } }
+        let target = g.via[g.via.len() - 1]
+        let starts: bool = for e in pkg.deps { if e.name == g.via[0] { break true } } else { false }
+        if !starts { fail ManifestError.LockRefused { dep: target.clone(), what: "the grant's via must start at a root Dep, not ${g.via[0]}" } }
+        let direct: bool = for e in pkg.deps { if e.name == target { break true } } else { false }
+        if direct { fail ManifestError.LockRefused { dep: target.clone(), what: direct_grant_refusal(g) } }
+    }
+    for d in lock.deps {
+        let declared: bool = for e in pkg.deps { if e.name == d.name { break true } } else { false }
+        if !declared && (d.caps.len() != 0 || d.allow_ffi) {
+            let .Some(g) = root_grant_for(pkg, d) else {
+                let cbs: Vec<str> = if d.allow_ffi { d.allow_callbacks.clone() } else { [] }
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: lock_missing_grant_what(pkg, lock, d, "caps: [] and allow_ffi: false", cbs) }
+            }
+            let missing_grant_raw: Vec<Cap> = [c for c in d.caps if !g.caps.contains(c)]
+            if missing_grant_raw.len() != 0 {
+                let missing_grant = lock_caps_merge(missing_grant_raw, [])
+                let words = std.text.join([pkg_cap_word(c) for c in missing_grant], ", ")
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "${pkg_cap_noun(missing_grant.len())} ${words} beyond its root Grant" }
+            }
+            if d.allow_ffi && !g.allow_ffi { fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_ffi beyond its root Grant" } }
+        }
+        for granted in pkg.deps {
+            if granted.name != d.name { continue }
+            let missing_edge_raw: Vec<Cap> = [c for c in d.caps if !granted.caps.contains(c)]
+            if missing_edge_raw.len() != 0 {
+                let missing_edge = lock_caps_merge(missing_edge_raw, [])
+                let words = std.text.join([pkg_cap_word(c) for c in missing_edge], ", ")
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "${pkg_cap_noun(missing_edge.len())} ${words}" }
+            }
+            if d.allow_ffi && !granted.allow_ffi { fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_ffi" } }
+            match granted.source {
+                DepSource.Workspace => {
+                    if d.path != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected path on workspace dep" } }
+                    if d.ref != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected ref on workspace dep" } }
+                    match d.source() {
+                        LockedSource.Pinned => ()
+                        LockedSource.Git { .. } => fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected url on workspace dep" }
+                    }
+                }
+                DepSource.Blood => {
+                    match d.source() {
+                        LockedSource.Pinned => fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" }
+                        LockedSource.Git { .. } => ()
+                    }
+                    if d.path == "" || !pkg_git_path_confined(d.path) {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the path" }
+                    }
+                    let want_ref = "refs/tags/v${blood.BLOOD_VERSION}"
+                    if d.ref != want_ref {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin (expected ${want_ref} for toolchain ${blood.BLOOD_VERSION}; run blood pkg update)" }
+                    }
+                    if !pkg_commit_sha_ok(d.rev) {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" }
+                    }
+                    if d.commit != "" && d.commit != d.rev {
+                        fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" }
+                    }
+                }
+                DepSource.Path { .. } => {
+                    if d.path != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected path on path dep" } }
+                    if d.ref != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected ref on path dep" } }
+                    match d.source() {
+                        LockedSource.Pinned => ()
+                        LockedSource.Git { .. } => fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected url on path dep" }
+                    }
+                }
+                DepSource.Git { url, rev, tag, branch, version, hash, path } => {
+                    match d.source() {
+                        LockedSource.Git { url: locked_url } => {
+                            if url != "" && url != locked_url { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" } }
+                        }
+                        LockedSource.Pinned => {
+                            if url != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the url" } }
+                        }
+                    }
+                    if path != d.path { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the path" } }
+                    let selectors: u64 = (if rev != "" { 1u64 } else { 0u64 }) + (if tag != "" { 1u64 } else { 0u64 }) + (if branch != "" { 1u64 } else { 0u64 })
+                    if selectors > 1u64 { fail ManifestError.LockRefused { dep: d.name.clone(), what: "at most one of rev, tag, or branch" } }
+                    if tag != "" {
+                        if url == "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "tag requires url" } }
+                        if d.ref != "refs/tags/${tag}" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin" } }
+                        if !pkg_commit_sha_ok(d.rev) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" } }
+                        if d.commit != "" && d.commit != d.rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    } else if branch != "" {
+                        if url == "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "branch requires url" } }
+                        if branch == "HEAD" || !pkg_git_ref_name_ok(branch) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "a valid Git branch name" } }
+                        if d.ref != "refs/heads/${branch}" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin" } }
+                        if !pkg_commit_sha_ok(d.rev) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the rev pin" } }
+                        if d.commit != "" && d.commit != d.rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    } else if rev != "" {
+                        if d.ref != "" { fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected ref on rev-pinned dep" } }
+                        if pkg_commit_sha_ok(rev) && d.commit != "" && d.commit != rev { fail ManifestError.LockRefused { dep: d.name.clone(), what: "the commit pin" } }
+                    }
+                    lock_check_pins(d, rev, version, hash)?
+                }
+            }
+        }
+    }
+    for e in pkg.deps {
+        let needs_lock = e.source.is_external()
+        if !needs_lock { continue }
+        let held: bool = for d in lock.deps { if d.name == e.name { break true } } else { false }
+        if !held { fail ManifestError.LockRefused { dep: e.name.clone(), what: "the dep has no locked entry" } }
+    }
+}
+
+/// Law S1 for native callbacks: only the root approves them. A locked dep's `allow_callbacks`
+/// must be named by a root `Dep` edge for that package (every edge naming it, as for `caps`), or
+/// for a transitive entry by the root `Grant` approving that package, and ride on `allow_ffi`; a
+/// transitive entry no grant approves holds none. A lock can drop a callback, never add one.
+/// Run against the root grant only: an external package's own edges cannot approve callbacks.
+pub fn validate_locked_callbacks(root: PackageManifest, lock: PackageLock) -> () fails { ManifestError } {
+    for d in lock.deps {
+        if d.allow_callbacks.len() == 0 { continue }
+        if !d.allow_ffi { fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_callbacks without allow_ffi" } }
+        let declared: bool = false
+        for granted in root.deps {
+            if granted.name != d.name { continue }
+            declared = true
+            for cb in d.allow_callbacks {
+                if !granted.allow_callbacks.contains(cb) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "callback ${cb}" } }
+            }
+        }
+        if !declared {
+            let .Some(g) = root_grant_for(root, d) else {
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: lock_missing_grant_what(root, lock, d, "allow_callbacks: []", d.allow_callbacks) }
+            }
+            for cb in d.allow_callbacks {
+                if !g.allow_callbacks.contains(cb) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "callback ${cb} beyond its root Grant" } }
+            }
+        }
+    }
+}
+
+/// The callbacks the root approves on locked `d`, as `validate_locked_callbacks` reads them: none
+/// unless `d` holds `allow_ffi`; else what every root edge naming it agrees on, so a second edge
+/// that leaves one out withdraws it. A package no root edge names takes the list of its matching
+/// root `Grant` (`root_grant_for`), so an entry with no grant or without `allow_ffi` takes none
+/// and a lock never stamps a callback its own gate refuses.
+pub fn root_callbacks(root: PackageManifest, d: LockedDep) -> Vec<str> {
+    if !d.allow_ffi { return Vec.new<str>() }
+    let direct: bool = for e in root.deps { if e.name == d.name { break true } } else { false }
+    if !direct {
+        let .Some(g) = root_grant_for(root, d) else { return Vec.new<str>() }
+        return lock_names_sorted(g.allow_callbacks)
+    }
+    let first: bool = true
+    let out: Vec<str> = []
+    for e in root.deps {
+        if e.name != d.name { continue }
+        out = if first { e.allow_callbacks.clone() } else { [cb.clone() for cb in out if e.allow_callbacks.contains(cb)] }
+        first = false
+    }
+    lock_names_sorted(out)
+}

@@ -1,0 +1,359 @@
+namespace bsqlite
+
+/// Seeds a 1024-byte-page DB with 40 overflowing 8 KB rows (~320 overflow pages);
+/// only row 25 has `tag = 7`.
+priv fn seed_join_overflow_db(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA page_size = 1024;")?
+    let _ = db.exec("""
+        CREATE TABLE big (id INTEGER PRIMARY KEY, tag INTEGER, ref_id INTEGER, body TEXT);
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO refs VALUES (1, 'ok');
+        BEGIN;
+        """)?
+    let payload: OwnedVal = .Text(Vec.filled(8000, 'x'))
+    for i in 1i64..41 {
+        let tag: i64 = if i == 25 { 7 } else { 1 }
+        let _ = db.exec_params(
+            "INSERT INTO big VALUES (?, ?, 1, ?)", [.Int(i), .Int(tag), payload.clone()],
+        )?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+test "outer join filter split skips overflow pages for rejected rows" {
+    provide { std.sys.MemFs } {
+        seed_join_overflow_db("/join_overflow.db")?
+        let rd = Database.open("/join_overflow.db")?
+        defer Database.close(move rd)
+        let r0 = rd.query("""
+            SELECT b.id, b.body, r.name FROM big b
+            LEFT JOIN refs r ON r.id = b.ref_id WHERE b.tag = 999
+            """)?
+        let used_none = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r0.rows.len() == 0
+        assert rd.session.pager.pool.ceiling.to_u64() >= 400
+        assert used_none < 120
+        let r1 = rd.query("""
+            SELECT b.id, r.name, b.body FROM big b
+            LEFT JOIN refs r ON r.id = b.ref_id WHERE b.tag = 7
+            """)?
+        let used_hit = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r1.rows.len() == 1
+        assert r1.rows[0].vals[0] is .Int(id) && id == 25
+        assert r1.rows[0].vals[2] is .Text(txt) && txt.len() == 8000
+        assert used_hit > used_none
+        assert used_hit < 140
+    }
+}
+
+test "outer join filter split matches slow path on serial type 7 reals" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_real.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE lhs (id INTEGER PRIMARY KEY, x REAL, a TEXT, b TEXT, c TEXT, d TEXT);
+            CREATE TABLE rhs (id INTEGER PRIMARY KEY, label TEXT);
+            INSERT INTO rhs VALUES (1, 'one'), (4, 'four');
+            """)?
+        let vals: [(i64, f64); 4] = [(1, 1.5), (2, -0.0), (3, 1.0), (4, -1.5)]
+        for (id, x) in vals {
+            let _ = db.exec_params(
+                "INSERT INTO lhs VALUES (?, ?, 'a', 'b', 'c', 'd')", [.Int(id), .Real(x)],
+            )?
+        }
+        let sql = """
+            SELECT l.id, l.x, l.a, l.d, r.label FROM lhs l
+            LEFT JOIN rhs r ON r.id = l.id WHERE l.x IN (0.0, 1.5, -1.5) ORDER BY l.id
+            """
+        let fast = mc_rows(mut db, sql)?
+        assert fast.len() > 0
+        db.session.pager.fast_paths = false
+        assert fast == mc_rows(mut db, sql)?
+        assert db.query(sql)?.rows.len() == 3
+    }
+}
+
+test "outer join filter split preserves defaults, virtuals, WITHOUT ROWID, and index scans" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_parity.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, n REAL, v TEXT);
+            CREATE INDEX ix_b_k ON b (k);
+            INSERT INTO b VALUES (1, 10, 12.5, 'old');
+            ALTER TABLE b ADD COLUMN d TEXT DEFAULT 'dflt';
+            INSERT INTO b VALUES (2, 10, 3.0, 'new', 'c2'), (3, 20, 12.5, 'z', 'c3');
+            CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT);
+            INSERT INTO s VALUES (1, 10, 's1'), (2, 20, 's2');
+            CREATE TABLE vt (id INTEGER PRIMARY KEY, a INT, b INT,
+                g INT GENERATED ALWAYS AS (a + b) VIRTUAL, txt TEXT);
+            INSERT INTO vt (id, a, b, txt) VALUES (1, 2, 3, 'five'), (2, 4, 6, 'ten');
+            CREATE TABLE wr (k TEXT PRIMARY KEY, n INT, p TEXT) WITHOUT ROWID;
+            INSERT INTO wr VALUES ('a', 1, 'pa'), ('b', 2, 'pb'), ('c', 2, 'pc');
+            CREATE TABLE lk (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+            INSERT INTO lk VALUES ('a', 'va'), ('b', 'vb');
+            """)?
+        let cases: [(str, str); 7] = [
+            ("SELECT b.id, b.d, s.tag FROM b JOIN s ON s.k = b.k WHERE b.k = 10 ORDER BY b.id",
+                "1\tdflt\ts1\n2\tc2\ts1\n"),
+            ("SELECT b.id, b.d FROM b LEFT JOIN s ON s.id = b.id WHERE b.id <= 2 AND b.n = 12.5",
+                "1\tdflt\n"),
+            ("SELECT b.id, b.v FROM b LEFT JOIN s ON s.id = b.id WHERE b.id <= 3 AND 1 = 0", ""),
+            ("SELECT b.id, b.v, s.tag FROM b LEFT JOIN s ON s.id = b.id WHERE b.k=10 AND b.n=3.0",
+                "2\tnew\ts2\n"),
+            ("SELECT v.id, v.txt FROM vt v LEFT JOIN s ON s.id = v.id WHERE v.g = 10", "2\tten\n"),
+            ("SELECT v.id, v.g, v.txt FROM vt v LEFT JOIN s ON s.id = v.id WHERE v.a = 2",
+                "1\t5\tfive\n"),
+            ("SELECT w.k, w.p, l.v FROM wr w LEFT JOIN lk l ON l.k=w.k WHERE w.n=2 ORDER BY w.k",
+                "b\tpb\tvb\nc\tpc\tNULL\n"),
+        ]
+        for (sql, want) in cases {
+            assert mc_rows(mut db, sql)? == want
+        }
+    }
+}
+
+test "outer join index scan keeps fast_paths and prepare parity on rejected malformed row" {
+    provide { std.sys.MemFs } {
+        let path = "/join_idx_parity.db"
+        {
+            let w = Database.open_writer(path, "")?
+            defer Database.close(move w)
+            let _ = w.exec("""
+                CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, v BLOB);
+                CREATE INDEX ix_b_k ON b (k);
+                INSERT INTO b VALUES (1, 10, 1, X''), (2, 10, 2, X'6f6b'), (3, 20, 1, X'7a');
+                CREATE TABLE s (id INTEGER PRIMARY KEY, tag TEXT);
+                INSERT INTO s VALUES (1, 's1'), (2, 's2');
+                CREATE TABLE s64 (id INTEGER PRIMARY KEY, tag TEXT);
+                BEGIN;
+                """)?
+            for i in 1i64..65 {
+                let _ = w.exec_params("INSERT INTO s64 VALUES (?, 'ok')", [.Int(i)])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+        // Patch row 1's deferred `v` serial type from 12 (empty blob) to reserved
+        // type 10 -> payload [5, 0, 1, 9, 10, 10], forcing `load_local_fast` bailout.
+        let root = jp_table_root(path, "b")?
+        let img = std.sys.Fs.read(path)?
+        let base = (root.to_u64() - 1) * 4096
+        assert img[base] == 0x0du8
+        let off = (img[base + 8].to_u64() << 8) | img[base + 9].to_u64()
+        let want_cell: [u8; 8] = [6, 1, 5, 0, 1, 9, 12, 10]
+        for i in 0..8 {
+            assert img[base + off + i] == want_cell[i]
+        }
+        img[base + off + 6] = 10u8
+        std.sys.Fs.write(path, img)?
+
+        let rd = Database.open(path)?
+        defer Database.close(move rd)
+        let bad = try rd.query(
+            "SELECT b.id, b.v FROM b LEFT JOIN s ON s.id = b.id WHERE b.k = 10 AND b.n = 1",
+        )
+        assert bad is .Err(.Unsupported)
+
+        let sqls: [str; 2] = [
+            "SELECT b.id, b.v, s.tag FROM b LEFT JOIN s ON s.id = b.id WHERE b.k = 10 AND b.n = 2",
+            "SELECT b.id, b.v, s.tag FROM b LEFT JOIN s64 s ON s.id = b.id WHERE b.k=10 AND b.n=2",
+        ]
+        for fp in [1i64, 0] {
+            let _ = rd.query("PRAGMA bsqlite_fast_paths = $fp")?
+            assert rd.session.pager.fast_paths == (fp == 1)
+            for sql in sqls {
+                let qr = rd.query(sql)?
+                assert qr.rows.len() == 1
+                assert qr.rows[0].vals[0] is .Int(id) && id == 2
+                assert qr.rows[0].vals[1] is .Blob(v) && v.view_of() == b"ok"
+                let st = rd.prepare(sql)?
+                if fp == 1 { assert st.plan.body is .Join }
+                let pr = try {
+                    let r1 = jc_run_all(mut rd, mut st, [])?
+                    let r2 = jc_run_all(mut rd, mut st, [])?
+                    (r1, r2)
+                }
+                checked_finish(move st, mut rd)?
+                let (r1, r2) = pr?
+                assert r1.len() == 1
+                assert r1[0][0] is .Int(id1) && id1 == 2
+                assert r2.len() == 1
+                assert r2[0][1] is .Blob(v2) && v2.view_of() == b"ok"
+            }
+        }
+    }
+}
+
+test "outer join filter split handles filter column after overflowing rest column" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_after_ovf.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 1024;")?
+        let _ = db.exec("""
+            CREATE TABLE big_after (id INTEGER PRIMARY KEY, head TEXT, body TEXT, tag INTEGER);
+            CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO refs VALUES (2, 'r2');
+            """)?
+        let body: OwnedVal = .Text(Vec.filled(8000, 'y'))
+        let _ = db.exec_params(
+            "INSERT INTO big_after VALUES (1, 'h1', ?, 1), (2, 'h2', ?, 7)",
+            [body.clone(), body],
+        )?
+        // `body` exceeds `tail.avail` -> `scan_in_prefix` returns false and reloads `rest`.
+        let r_body = db.query("""
+            SELECT b.id, b.body, r.name FROM big_after b
+            LEFT JOIN refs r ON r.id = b.id WHERE b.tag = 7
+            """)?
+        assert r_body.rows.len() == 1
+        assert r_body.rows[0].vals[0] is .Int(id) && id == 2
+        assert r_body.rows[0].vals[1] is .Text(txt) && txt.len() == 8000 && txt[7999] == 'y'
+        // `head` fits in `tail.avail` -> `scan_in_prefix` returns true and reuses the prefix.
+        let r_head = db.query("""
+            SELECT b.id, b.head, r.name FROM big_after b
+            LEFT JOIN refs r ON r.id = b.id WHERE b.tag = 7
+            """)?
+        assert r_head.rows.len() == 1
+        assert r_head.rows[0].vals[1] is .Text(h) && h.view_of() == b"h2"
+    }
+}
+
+test "cached outer join filter split refreshes clock defaults on short records" {
+    provide { std.sys.MemFs } {
+        let path = "/join_clock_dflt.db"
+        let img = jp_seed_drv(
+            path,
+            """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, n INT DEFAULT 7,
+                ts TEXT DEFAULT CURRENT_TIMESTAMP)
+            """,
+        )?
+        jp_put_leaf(mut img, 2, [(1u8, true)])
+        std.sys.Fs.write(path, img)?
+        let rd = Database.open(path)?
+        defer Database.close(move rd)
+        let st = rd.prepare("SELECT t.ts FROM t LEFT JOIN drv ON drv.id = t.id WHERE t.n = 7")?
+        assert st.plan.body is .Join
+        let res = try {
+            rd.set_clock_wall_ns(0)
+            let r1 = jc_run_all(mut rd, mut st, [])?
+            assert jc_has_cached_steps(st)
+            rd.set_clock_wall_ns(86_400_000_000_000)
+            let r2 = jc_run_all(mut rd, mut st, [])?
+            (r1, r2)
+        }
+        checked_finish(move st, mut rd)?
+        let (r1, r2) = res?
+        assert r1.len() == 1
+        assert r1[0][0] is .Text(t1) && t1.view_of() == b"1970-01-01 00:00:00"
+        assert r2.len() == 1
+        assert r2[0][0] is .Text(t2) && t2.view_of() == b"1970-01-02 00:00:00"
+    }
+}
+
+test "materialized join filter split skips overflow pages and preserves LEFT JOIN parity" {
+    provide { std.sys.MemFs } {
+        seed_join_overflow_db("/join_mat_overflow.db")?
+        let rd = Database.open("/join_mat_overflow.db")?
+        defer Database.close(move rd)
+        let r0 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 999
+            """)?
+        let used_none = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r0.rows.len() == 1
+        assert r0.rows[0].vals[1] is .Null
+        assert rd.session.pager.pool.ceiling.to_u64() >= 400
+        assert used_none < 120
+        let r1 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 7
+            """)?
+        let used_hit = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r1.rows.len() == 1
+        assert r1.rows[0].vals[1] is .Int(id) && id == 25
+        assert r1.rows[0].vals[2] is .Text(txt) && txt.len() == 8000
+        assert used_hit > used_none
+        assert used_hit < 140
+
+        let db = Database.open_writer("/join_rmat.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE s (id INTEGER PRIMARY KEY);
+            INSERT INTO s VALUES (1), (2);
+            CREATE TABLE rmat (id INT, keep INT, c1 TEXT, c2 TEXT);
+            INSERT INTO rmat VALUES (1, 0, 'skip', 's'), (1, 1, 'yes', 'y'), (2, 0, 'no', 'n');
+            """)?
+        let sql = """
+            SELECT s.id, r.c1, r.c2 FROM s
+            LEFT JOIN rmat r ON r.id = s.id AND r.keep = 1 ORDER BY s.id
+            """
+        assert mc_rows(mut db, sql)? == "1\tyes\ty\n2\tNULL\tNULL\n"
+    }
+}
+
+test "materialized join filter split falls back cleanly on ResourceLimit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_mat_limit.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t (body BLOB, tag INT);")?
+        let schema = load_schema(mut db.session.pager)?
+        let table = schema.tables[0]
+        let rel = table_description(table, true)
+        let tref = TableRef { cols: rel.cols.view_of(), rowid_alias: .None, root: 0 }
+        let src = table_ref_of(table)
+        let q = empty_query()
+        q.exprs.push(ExprNode { kind: .Col(1) })
+        q.exprs.push(ExprNode { kind: .Col(2) })
+        q.exprs.push(ExprNode { kind: .IsNull(BoolArg { operand: expr_id(0), negated: true }) })
+        q.exprs.push(ExprNode { kind: .IsNull(BoolArg { operand: expr_id(1), negated: true }) })
+        let sscan = build_source_scan(q, table, 0, 3)?
+        let body_len = MAX_BUFFERED_RECORD + 1
+        let (vbuf, vlen) = encode_varint(body_len * 2 + 12)
+        let hlen = 2 + vlen
+        let raw: Vec<u8> = Vec.filled(hlen + body_len, 0u8)
+        raw[0] = hlen.to_u8()
+        for i in 0..vlen { raw[1 + i] = vbuf[i] }
+        raw[1 + vlen] = 9u8
+        let rec = Rec { types: [], offs: [], body: 0 }
+        let tuple = Tuple {
+            values: Vec.filled(3, Val.Null),
+            bytes: std.bytes.Bytes.new(),
+            key: std.bytes.Bytes.new(),
+        }
+        let cell_tmp = std.bytes.Bytes.new()
+        let tmp = std.bytes.Bytes.new()
+        // Rest-stage overflow keeps `filtered = true` because the filter already passed.
+        let f_tag: [ExprId; 1] = [expr_id(3)]
+        let sp_rest = build_filter_split(q, table, sscan, 0, 3, f_tag, [])?
+        assert sp_rest is .Some
+        let m1 = MatOut {}
+        admit_local_row(
+            true, q, tref, src, sscan, sp_rest, raw.view_of(), 1, 0, f_tag,
+            mut rec, mut tuple, mut cell_tmp, mut tmp, mut m1,
+        )?
+        assert m1.rows.len() == 1
+        assert m1.rows[0].vals[1] is .Blob(b1) && b1.len() == body_len
+        assert m1.rows[0].vals[2] is .Int(v1) && v1 == 1
+        assert m1.filtered
+        assert tuple.bytes.len() == 0
+        assert tuple.values[1] is .Null
+        assert tuple.values[2] is .Null
+        // Filter-stage overflow clears `filtered` and re-parses `tag` past `body`.
+        let f_body: [ExprId; 1] = [expr_id(2)]
+        let sp_flt = build_filter_split(q, table, sscan, 0, 3, f_body, [])?
+        assert sp_flt is .Some
+        let m2 = MatOut {}
+        admit_local_row(
+            true, q, tref, src, sscan, sp_flt, raw.view_of(), 1, 0, f_body,
+            mut rec, mut tuple, mut cell_tmp, mut tmp, mut m2,
+        )?
+        assert m2.rows.len() == 1
+        assert m2.rows[0].vals[1] is .Blob(b2) && b2.len() == body_len
+        assert m2.rows[0].vals[2] is .Int(v2) && v2 == 1
+        assert !m2.filtered
+        assert tuple.bytes.len() == 0
+        assert tuple.values[1] is .Null
+    }
+}

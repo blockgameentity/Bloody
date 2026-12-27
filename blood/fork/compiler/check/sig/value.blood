@@ -1,0 +1,658 @@
+namespace blood.check;
+
+/// A field default as closed data (blood.SigValue), pushed into `values` children first; its index,
+/// or None when the default is genuinely open (an effectful/open call, an operator, a local, a
+/// list with a clause or key, or an open draft constructor). Fails closed on malformed/unsigned
+/// references instead of silently dropping the default out of the signature hash.
+pub fn sv_value(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    if e.id >= d.exprs.len() { fail sig_gap(blood.Construct.Malformed) }
+    if depth > 64 { return Option.None }
+    let marks: (u64, u64) = (values.len(), types.nodes.len())
+    let v: Option<blood.SigValue> = match d.exprs[e.id] {
+        std.meta.ExprNode.Lit { lit } => sv_lit(lit, mut types)?
+        std.meta.ExprNode.Unit => Option.Some(blood.SigValue.Unit)
+        std.meta.ExprNode.Bool { value } => Option.Some(blood.SigValue.Bool { value })
+        std.meta.ExprNode.Str { value } => Option.Some(blood.SigValue.Text { value: value.clone() })
+        std.meta.ExprNode.Def { target, type_args } => {
+            // A constant default names a `const`; `N<T>` is an instantiation and no `const` is
+            // generic, so it can never be the closed value the signature carries.
+            if type_args.len() != 0 { fail reject(site(e), blood.Code.TypeArgument, [blood.DiagArg.Word { text: "a field default names a `const`, never an instantiation: write the name bare, or move the generic call into a `fn`" }]) }
+            sv_const(d, deps, target)?
+        }
+        std.meta.ExprNode.Call { callee, has_member, member, type_args, args } => if has_member {
+            if type_args.len() != 0 { Option.None } else { sv_implicit(d, deps, callee, member, args, expected, mut types, mut ix, mut values, depth, mut wants)? }
+        } else { sv_call_wants(d, deps, callee, type_args, args, expected, mut types, mut ix, mut values, depth, mut wants)? }
+        std.meta.ExprNode.List { items, clause } => if clause is Option.Some { Option.None } else { sv_list(d, deps, items, expected, mut types, mut ix, mut values, depth, mut wants)? }
+        std.meta.ExprNode.StructInit { ty, type_args, fields } => sv_make(d, deps, ty, type_args, Option.None, fields, expected, mut types, mut ix, mut values, depth, mut wants)?
+        std.meta.ExprNode.EnumInit { ty, type_args, variant, fields } => sv_make(d, deps, ty, type_args, Option.Some(variant.clone()), fields, expected, mut types, mut ix, mut values, depth, mut wants)?
+        std.meta.ExprNode.ArrayRepeat { len, value } => {
+            let elem_expected = sv_elem_expected(deps, types, expected, false, mut wants)
+            match sv_value(d, deps, value, elem_expected, mut types, mut ix, mut values, depth + 1, mut wants)? {
+                Option.Some(item) => Option.Some(blood.SigValue.Repeat { len, item })
+                Option.None => Option.None
+            }
+        }
+        std.meta.ExprNode.Buffer { op, elem, args } if op is std.meta.BufOp.New && args.len() == 0 =>
+            Option.Some(blood.SigValue.BufNew { elem: resolve_type_with(d, deps, elem, mut types, mut ix)? })
+        _ => Option.None
+    }
+    match v {
+        Option.Some(value) => { values.push(value); Option.Some((values.len() - 1).to_u32()) }
+        Option.None => {
+            match marks { (nv, nt) => { values.truncate(nv); types.nodes.truncate(nt); ty_ix_truncate(mut ix, nt) } }
+            Option.None
+        }
+    }
+}
+
+priv fn sv_is_open_ref(d: blood.Def, r: std.meta.Def) -> bool {
+    r.id < d.refs.len() && d.refs[r.id] is blood.DefRef.Open
+}
+
+/// Look up `path` in `deps`, recording any unresolved non-forwarded multi-slot path into `wants`
+/// so `front_run_sig` can fetch it and retry. Every row lookup in this file goes through here
+/// (or `sv_prefixed_row`) so no default can silently drop without recording a read.
+priv fn sv_row(deps: blood.Sigs, path: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> Option<u32> {
+    let row = blood.row_at(deps, path)
+    if row is Option.None && !path.forwarded && path.slots.len() > 1 { wants.push(path.clone()) }
+    row
+}
+
+priv fn sv_prefixed_row(deps: blood.Sigs, prefix: blood.SlotPath, inner: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> Option<u32> {
+    let Option.Some(r) = sv_row(deps, prefix, mut wants) else { return Option<u32>.None }
+    let row = blood.sig_walk(deps, r, inner, 0)
+    if row is Option.None && !prefix.forwarded && !inner.forwarded && prefix.slots.len() + inner.slots.len() > 1 {
+        wants.push(sig_prefix_path(prefix, inner))
+    }
+    row
+}
+
+priv fn sv_same_resolved(deps: blood.Sigs, ra: Option<u32>, wm: u64, other: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> bool {
+    if ra is Option.None && wants.len() == wm { return false }
+    let rb_wm = wants.len()
+    let rb = sv_row(deps, other, mut wants)
+    if rb is Option.None && wants.len() == rb_wm {
+        wants.truncate(wm)
+        return false
+    }
+    match (ra, rb) {
+        (Option.Some(arow), Option.Some(brow)) => arow == brow
+        _ => false
+    }
+}
+
+priv fn sv_same_row(deps: blood.Sigs, a: blood.SlotPath, b: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> bool {
+    let wm = wants.len()
+    let ra = sv_row(deps, a, mut wants)
+    sv_same_resolved(deps, ra, wm, b, mut wants)
+}
+
+priv fn sv_same_slot(deps: blood.Sigs, a: blood.SlotPath, b: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> bool {
+    sv_same_prefixed_slot(deps, blood.SlotPath { slots: [] }, a, b, mut wants)
+}
+
+priv fn sv_same_prefixed_slot(deps: blood.Sigs, prefix: blood.SlotPath, inner: blood.SlotPath, other: blood.SlotPath, mut wants: Vec<blood.SlotPath>) -> bool {
+    let plen = prefix.slots.len()
+    let ilen = inner.slots.len()
+    let fwd = prefix.forwarded || inner.forwarded
+    if fwd == other.forwarded && plen + ilen == other.slots.len() {
+        let p_ok: bool = for i in 0..plen { if prefix.slots[i] != other.slots[i] { break false } } else { true }
+        if p_ok {
+            let i_ok: bool = for i in 0..ilen { if inner.slots[i] != other.slots[plen + i] { break false } } else { true }
+            if i_ok { return true }
+        }
+    }
+    if fwd || other.forwarded { return false }
+    if plen == 0 { return sv_same_row(deps, inner, other, mut wants) }
+    let wm = wants.len()
+    let ra = sv_prefixed_row(deps, prefix, inner, mut wants)
+    sv_same_resolved(deps, ra, wm, other, mut wants)
+}
+
+/// What one `sv_same_walk` pair came to. `Unread` means the pair queued an unread row in `wants`,
+/// even when a later sibling came to `Differ` or hit the depth cap, so the pair's own siblings are
+/// still compared. `Differ` means it queued none and is settled.
+@derive(Copy)
+priv enum SvSame { Same, Unread, Differ }
+
+/// A compared pair and its depth. The depth cap makes an answer depend on where the pair was reached,
+/// so a visit from another depth is walked again.
+@derive(Copy, Eq, std.Hash)
+priv struct SvSameKey { a: u64, b: u64, depth: u64 }
+
+/// The finished pairs of one `sv_same_ty` call.
+priv struct SvSameMemo {
+    steps: u64 = 0
+    seen: Map<SvSameKey, SvSame> = Map.new<SvSameKey, SvSame>()
+}
+
+/// Whether `a` and `b` are one type as written, `blood.ty_step` deciding each layer. A child pair
+/// that differs only because a row is unread adds to `wants` and the walk goes on, so one retry
+/// fetches every row the comparison needs.
+priv fn sv_same_ty(deps: blood.Sigs, types: blood.Types, a: blood.TyId, b: blood.TyId, depth: u64, mut wants: Vec<blood.SlotPath>) -> bool {
+    let memo = SvSameMemo {}
+    sv_same_walk(deps, types, a, b, depth, mut memo, mut wants) is SvSame.Same
+}
+
+/// `sv_same_ty` over a memo. Once `memo.steps` passes `TY_SAME_INLINE_STEPS`, a finished pair is
+/// stored, so from then on it is walked and queues its rows once per depth; earlier pairs may repeat.
+/// A definite `Nominal` head mismatch returns `Differ` at once and is never put in `memo.seen`.
+priv fn sv_same_walk(deps: blood.Sigs, types: blood.Types, a: blood.TyId, b: blood.TyId, depth: u64, mut memo: SvSameMemo, mut wants: Vec<blood.SlotPath>) -> SvSame {
+    if a == b { return SvSame.Same }
+    if depth > 64 { return SvSame.Differ }
+    let step = blood.ty_step(types, a, types, b, blood.ViewRule.Exact)
+    if step is blood.TyStep.Differ { return SvSame.Differ }
+    if step is blood.TyStep.Same { return SvSame.Same }
+    let key = SvSameKey { a: blood.Ordinal.index(a), b: blood.Ordinal.index(b), depth }
+    memo.steps += 1
+    if memo.steps > TY_SAME_INLINE_STEPS && memo.seen.get_cloned(key) is Option.Some(hit) { return hit }
+    let out = SvSame.Same
+    let count: u64 = match step {
+        blood.TyStep.Differ | blood.TyStep.Same => 0
+        blood.TyStep.Kid { left, right, .. } => {
+            out = sv_same_walk(deps, types, left, right, depth + 1, mut memo, mut wants)
+            0
+        }
+        blood.TyStep.Kids { count: n } => n
+        blood.TyStep.Nominal { count: n } => {
+            let wm = wants.len()
+            let same = match (types.nodes[blood.Ordinal.index(a)], types.nodes[blood.Ordinal.index(b)]) {
+                (blood.TyNode.Named { slot: p, .. }, blood.TyNode.Named { slot: q, .. }) => sv_same_slot(deps, p, q, mut wants)
+                (blood.TyNode.Variant { slot: p, .. }, blood.TyNode.Variant { slot: q, .. }) => sv_same_slot(deps, p, q, mut wants)
+                _ => false
+            }
+            if !same {
+                if wants.len() == wm { return SvSame.Differ }
+                out = SvSame.Unread
+            }
+            n
+        }
+    }
+    for i in 0..count {
+        let kid = sv_same_walk(deps, types, blood.ty_kid(types, a, i), blood.ty_kid(types, b, i), depth + 1, mut memo, mut wants)
+        if kid is SvSame.Same { continue }
+        if kid is SvSame.Unread { out = SvSame.Unread; continue }
+        // Rows queued before a definite difference still make the whole pair `Unread`.
+        if out is SvSame.Same { out = SvSame.Differ }
+        break
+    }
+    if memo.steps > TY_SAME_INLINE_STEPS { memo.seen.insert(key, out) }
+    out
+}
+
+priv fn sv_def_row(d: blood.Def, deps: blood.Sigs, r: std.meta.Def, mut wants: Vec<blood.SlotPath>) -> Option<u32> {
+    if r.id >= d.refs.len() { return Option<u32>.None }
+    match d.refs[r.id] {
+        blood.DefRef.External { slot } => sv_row(deps, blood.SlotPath { slots: [slot] }, mut wants)
+        blood.DefRef.Member { index } => match d.group {
+            Option.Some(g) if index != g.index => {
+                let target = blood.member_hash(g.group_hash, index.to_u64())
+                let found: Option<u64> = for i in 0..d.slots.len() {
+                    if d.slots[i].target == target { break Option<u64>.Some(i) }
+                } else { Option<u64>.None }
+                match found {
+                    Option.Some(k) if k <= std.u16.MAX.to_u64() => sv_row(deps, blood.SlotPath { slots: [k.to_u16()] }, mut wants)
+                    _ => Option<u32>.None
+                }
+            }
+            _ => Option<u32>.None
+        }
+        _ => Option<u32>.None
+    }
+}
+
+priv fn sv_elem_expected(deps: blood.Sigs, types: blood.Types, expected: Option<blood.TyId>, allow_vec: bool, mut wants: Vec<blood.SlotPath>) -> Option<blood.TyId> {
+    let Option.Some(eid) = expected else { return Option<blood.TyId>.None }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= types.nodes.len() { return Option<blood.TyId>.None }
+    let (target, peeled) = if types.nodes[idx] is .View { elem } {
+        let inner = blood.Ordinal.index(elem)
+        if inner >= types.nodes.len() { return .None }
+        (inner, true)
+    } else { (idx, false) }
+    match types.nodes[target] {
+        .Array { elem, .. } => .Some(elem)
+        .Slice { elem } if !peeled => .Some(elem)
+        blood.TyNode.Named { slot, args } if allow_vec && args.len() == 1 => {
+            let Option.Some(row) = sv_row(deps, slot, mut wants) else { return Option<blood.TyId>.None }
+            let sig = deps.sig_view(row.to_u64())
+            match sig.node {
+                blood.SigNode.Struct { origin, ownership, .. } if origin.a == blood.STD_VEC_ORIGIN.a && origin.b == blood.STD_VEC_ORIGIN.b && !ownership.is_linear() =>
+                    Option<blood.TyId>.Some(args[0])
+                _ => Option<blood.TyId>.None
+            }
+        }
+        _ => Option<blood.TyId>.None
+    }
+}
+
+/// Whether the callee's return type `ret_ty` (in `ret_types`, slots relative to `ret_prefix`) is
+/// `exp_ty` (in `exp_types`) once each of its `Param`s is bound in `binds`. A `Param` binds before
+/// `blood.ty_step` decides any other layer, since that step calls two equal `Param`s the same type
+/// and would leave the bind empty; a bare `Param` never takes a `view`. A child pair that differs
+/// only because a row is unread adds to `wants` and its siblings are still matched, so one retry
+/// fetches every row. `binds` may be partly filled when the answer is false.
+priv fn sv_match_ret(deps: blood.Sigs, ret_types: blood.Types, ret_prefix: blood.SlotPath, ret_ty: blood.TyId, exp_types: blood.Types, exp_ty: blood.TyId, mut binds: Vec<Option<blood.TyId>>, depth: u64, mut wants: Vec<blood.SlotPath>) -> bool {
+    if depth > 64 { return false }
+    let ri = blood.Ordinal.index(ret_ty)
+    let ei = blood.Ordinal.index(exp_ty)
+    if ri >= ret_types.nodes.len() || ei >= exp_types.nodes.len() { return false }
+    if ret_types.nodes[ri] is blood.TyNode.Param { index } {
+        if depth == 0 && exp_types.nodes[ei] is blood.TyNode.View { return false }
+        let k = index.to_u64()
+        if k >= binds.len() { return false }
+        return match binds[k] {
+            Option.None => { binds[k] = Option<blood.TyId>.Some(exp_ty); true }
+            Option.Some(prev) => sv_same_ty(deps, exp_types, prev, exp_ty, 0, mut wants)
+        }
+    }
+    let ok = true
+    let count: u64 = match blood.ty_step(ret_types, ret_ty, exp_types, exp_ty, blood.ViewRule.Exact) {
+        blood.TyStep.Differ => return false
+        blood.TyStep.Same => return true
+        blood.TyStep.Kid { left, right, .. } =>
+            return sv_match_ret(deps, ret_types, ret_prefix, left, exp_types, right, mut binds, depth + 1, mut wants)
+        blood.TyStep.Kids { count: n } => n
+        blood.TyStep.Nominal { count: n } => {
+            let wm = wants.len()
+            ok = match (ret_types.nodes[ri], exp_types.nodes[ei]) {
+                (blood.TyNode.Named { slot: p, .. }, blood.TyNode.Named { slot: q, .. }) => sv_same_prefixed_slot(deps, ret_prefix, p, q, mut wants)
+                (blood.TyNode.Variant { slot: p, .. }, blood.TyNode.Variant { slot: q, .. }) => sv_same_prefixed_slot(deps, ret_prefix, p, q, mut wants)
+                _ => false
+            }
+            if !ok && wants.len() == wm { return false }
+            n
+        }
+    }
+    for i in 0..count {
+        let wm = wants.len()
+        if sv_match_ret(deps, ret_types, ret_prefix, blood.ty_kid(ret_types, ret_ty, i), exp_types, blood.ty_kid(exp_types, exp_ty, i), mut binds, depth + 1, mut wants) { continue }
+        ok = false
+        if wants.len() == wm { break }
+    }
+    ok
+}
+
+pub fn sv_lit(lit: std.meta.Literal, mut types: blood.Types) -> Option<blood.SigValue> fails { blood.Unsupported } {
+    match lit {
+        std.meta.Literal.Unit => Option.Some(blood.SigValue.Unit)
+        std.meta.Literal.Bool { value } => Option.Some(blood.SigValue.Bool { value })
+        std.meta.Literal.Str { value } => Option.Some(blood.SigValue.Text { value: value.clone() })
+        std.meta.Literal.Int { high, low } => Option.Some(blood.SigValue.Lit { lit: blood.SigLit.Int { high, low } })
+        std.meta.Literal.Float { bits } => Option.Some(blood.SigValue.Lit { lit: blood.SigLit.Float { bits } })
+        std.meta.Literal.Char { code } => Option.Some(blood.SigValue.Lit { lit: blood.SigLit.Char { code } })
+        _ => match lit_scalar(lit) {
+            Option.Some((k, bits)) => Option.Some(blood.SigValue.Lit { lit: blood.SigLit.Typed { ty: sig_type_intern(mut types, sig_type_scalar(k))?, bits } })
+            Option.None => Option.None
+        }
+    }
+}
+
+/// A const named by the default, as a slot path relative to this Sig.
+pub fn sv_const(d: blood.Def, deps: blood.Sigs, target: std.meta.Def) -> Option<blood.SigValue> fails { blood.Unsupported } {
+    if sv_is_open_ref(d, target) { return Option.None }
+    let path = sig_type_path(d, deps, target)?
+    if path.slots.len() == 0 { return Option.None }
+    let row = deps.slot[path.slots[0].to_u64()].to_u64()
+    let sig = deps.sig_view(row)
+    if sig.node is blood.SigNode.Const { Option.Some(blood.SigValue.Const { path }) } else { Option.None }
+}
+
+/// Peel at most one outer `TyNode.View` from a nominal default's expected type (matching
+/// `nominal_hint_head` and `coerce_view`'s single `T -> view T` lend); out-of-range ids return `None`.
+priv fn sv_peel_view(types: blood.Types, expected: Option<blood.TyId>) -> Option<blood.TyId> {
+    let .Some(eid) = expected else { return .None }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= types.nodes.len() { return .None }
+    if types.nodes[idx] is blood.TyNode.View { elem } {
+        if blood.Ordinal.index(elem) < types.nodes.len() { .Some(elem) } else { .None }
+    } else {
+        .Some(eid)
+    }
+}
+
+/// `.Some(1.5)`: an implicit variant written with a positional payload, closed when the expected
+/// type names the enum and the variant takes exactly those arguments. The named form
+/// (`.Some { value: 1.5 }`) is an `EnumInit` and closes through `sv_make`; this one is a dot
+/// call on an open name (Rule P), so without it a payload default could not be carried at all.
+///
+/// Only a receiverless `.Some(1.5)` may take its owner from the expected type. A named owner
+/// (`Factory.Some(1.5)`) resolves to a definition, and that definition must be the expected
+/// enum itself: closing a different enum's variant into the field's type would sign a value the
+/// program never wrote, so it stays open (the default is not carried) instead.
+priv fn sv_implicit(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, member: str, args: Vec<std.meta.CallArg>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
+    if member.len == 0 { return Option.None }
+    let lead = member.byte(0)
+    if lead < 'A' || lead > 'Z' { return Option.None }
+    let Option.Some(eid) = sv_peel_view(types, expected) else { return Option.None }
+    let idx = blood.Ordinal.index(eid)
+    let named_owner = !sv_is_open_ref(d, callee)
+    let (row, vi): (u64, u64) = match types.nodes[idx] {
+        blood.TyNode.Named { slot, .. } => {
+            if named_owner {
+                let owner = sig_type_path(d, deps, callee)?
+                let Option.Some(loc) = sv_enum_variant(deps, owner, member, mut wants) else { return Option.None }
+                loc
+            } else {
+                let Option.Some(loc) = sv_enum_variant(deps, slot, member, mut wants) else { return Option.None }
+                loc
+            }
+        }
+        _ => return Option.None
+    }
+    let sig = deps.sig_view(row)
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return Option.None }
+    if args.len() != variants[vi].fields.len() { return Option.None }
+    // A named owner must fit the call before the expected type's row is asked for.
+    let owner_fits: bool = match types.nodes[idx] {
+        blood.TyNode.Named { slot, .. } if named_owner => sv_row(deps, slot, mut wants) == Option.Some(row.to_u32())
+        _ => true
+    }
+    if !owner_fits { return Option.None }
+    let generic_count = sig.generics.len()
+    let have_named = false
+    let slot = blood.SlotPath { slots: [] }
+    let targs: Vec<blood.TyId> = []
+    let ids: Vec<u32> = []
+    let failed = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if !(a.convention is std.meta.Convention.Read) { return Option.None }
+        let field_expected: Option<blood.TyId> = if sv_wants_expected_wants(d, deps, a.value, mut wants) {
+            if !have_named {
+                match types.nodes[idx] {
+                    blood.TyNode.Named { slot: s, args: ta } => {
+                        slot = s.clone()
+                        targs = ta.clone()
+                        have_named = true
+                    }
+                    _ => return Option.None
+                }
+            }
+            sv_field_expected_wanted(sig.types, slot, variants[vi].fields[i].ty, generic_count, targs, mut types, depth + 1)?
+        } else { Option<blood.TyId>.None }
+        let wm = wants.len()
+        let Option.Some(value) = sv_value(d, deps, a.value, field_expected, mut types, mut ix, mut values, depth + 1, mut wants)? else {
+            if wants.len() > wm { failed = true; continue }
+            return Option.None
+        }
+        ids.push(value)
+    }
+    if failed { return Option.None }
+    let named: blood.TyId = for j in 0..idx {
+        if types.nodes[j].eq(types.nodes[idx]) { break blood.Ordinal.of(j) }
+    } else { eid }
+    Option.Some(blood.SigValue.MakeEnum { ty: named, variant: vi.to_u32(), fields: ids })
+}
+
+pub fn sv_list(d: blood.Def, deps: blood.Sigs, items: Vec<std.meta.ListItem>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
+    let elem_expected = sv_elem_expected(deps, types, expected, true, mut wants)
+    let ids: Vec<u32> = []
+    let failed = false
+    for item in items {
+        let std.meta.ListItem.Value { expr } = item else { return Option.None }
+        let wm = wants.len()
+        let Option.Some(value) = sv_value(d, deps, expr, elem_expected, mut types, mut ix, mut values, depth + 1, mut wants)? else {
+            if wants.len() > wm { failed = true; continue }
+            return Option.None
+        }
+        ids.push(value)
+    }
+    if failed { return Option.None }
+    Option.Some(blood.SigValue.List { items: ids })
+}
+
+/// Remember a direct function call by callee slot and closed arguments.
+priv fn sv_call(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
+    let wants: Vec<blood.SlotPath> = []
+    sv_call_wants(d, deps, callee, type_args, args, expected, mut types, mut ix, mut values, depth, mut wants)?
+}
+
+priv fn sv_call_wants(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
+    if sv_is_open_ref(d, callee) { return Option.None }
+    let path = sig_type_path(d, deps, callee)?
+    let Option.Some(row_u32) = sv_row(deps, path, mut wants) else { return Option.None }
+    let row = row_u32.to_u64()
+    let sig = deps.sig_view(row)
+    let blood.SigNode.Fn { fails: errors, needs: services, params, ret, .. } = sig.node else { return Option.None }
+    if errors.len() != 0 || services.len() != 0 || args.len() != params.len() { return Option.None }
+    let generic_count = sig.generics.len()
+    let has_type_args = type_args.len() != 0
+    let any_wants: bool = if args.len() != 0 && generic_count != 0 {
+        for arg in args { if sv_wants_expected_wants(d, deps, arg.value, mut wants) { break true } } else { false }
+    } else { false }
+    // `SigValue.Call` stores no type arguments, so any explicit `type_args` must match `expected`
+    // uniquely without coercion even when no argument consumes an expected type.
+    let binds: Vec<Option<blood.TyId>> = if !any_wants && !has_type_args {
+        []
+    } else if has_type_args && type_args.len() != generic_count {
+        return Option.None
+    } else if expected is Option.Some(eid) {
+        let inferred: Vec<Option<blood.TyId>> = Vec.filled(generic_count, Option<blood.TyId>.None)
+        let matched = sv_match_ret(deps, sig.types, path, ret, types, eid, mut inferred, 0, mut wants)
+        if has_type_args {
+            if !matched { return Option.None }
+            let ta_mark = types.nodes.len()
+            let all_ok: bool = true
+            let ta_failed = false
+            try {
+                for i in 0..generic_count {
+                    let Option.Some(inf_ty) = inferred[i] else { all_ok = false; break }
+                    let written_ty = resolve_type_with(d, deps, type_args[i], mut types, mut ix)?
+                    let wm = wants.len()
+                    if !sv_same_ty(deps, types, inf_ty, written_ty, 0, mut wants) {
+                        if wants.len() > wm { ta_failed = true; continue }
+                        all_ok = false
+                        break
+                    }
+                }
+            } catch {
+                err => { types.nodes.truncate(ta_mark); ty_ix_truncate(mut ix, ta_mark); fail err }
+            }
+            types.nodes.truncate(ta_mark)
+            ty_ix_truncate(mut ix, ta_mark)
+            if ta_failed { return Option.None }
+            if !all_ok { return Option.None }
+        }
+        if any_wants && matched { inferred } else { [] }
+    } else if has_type_args {
+        return Option.None
+    } else {
+        []
+    }
+    let ids: Vec<u32> = []
+    let failed = false
+    for i in 0..args.len() {
+        let arg = args[i]
+        if !(arg.convention is std.meta.Convention.Read) { return Option.None }
+        let param_expected: Option<blood.TyId> = if sv_wants_expected_wants(d, deps, arg.value, mut wants) {
+            sv_import_expected(sig.types, path, params[i].ty, binds, mut types, depth + 1)?
+        } else { Option<blood.TyId>.None }
+        let wm = wants.len()
+        let Option.Some(value) = sv_value(d, deps, arg.value, param_expected, mut types, mut ix, mut values, depth + 1, mut wants)? else {
+            if wants.len() > wm { failed = true; continue }
+            return Option.None
+        }
+        ids.push(value)
+    }
+    if failed { return Option.None }
+    // `cstr_static_sig_args_ok` holds `std.ffi.cstr_static` to a NUL-free literal, once row trust is known.
+    Option.Some(blood.SigValue.Call { callee: path, args: ids })
+}
+
+priv fn sv_enum_variant(deps: blood.Sigs, path: blood.SlotPath, name: str, mut wants: Vec<blood.SlotPath>) -> Option<(u64, u64)> {
+    let Option.Some(row) = sv_row(deps, path, mut wants) else { return Option<(u64, u64)>.None }
+    let ru = row.to_u64()
+    let sig = deps.sig_view(ru)
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return Option<(u64, u64)>.None }
+    for i in 0..variants.len() {
+        if variants[i].name == name { break Option<(u64, u64)>.Some((ru, i)) }
+    } else { Option<(u64, u64)>.None }
+}
+
+priv fn sv_target_loc(deps: blood.Sigs, path: blood.SlotPath, variant: Option<str>, mut wants: Vec<blood.SlotPath>) -> Option<(u64, u32)> {
+    match variant {
+        Option.None => {
+            let Option.Some(row) = sv_row(deps, path, mut wants) else { return Option<(u64, u32)>.None }
+            let ru = row.to_u64()
+            let sig = deps.sig_view(ru)
+            if sig.node is blood.SigNode.Struct { Option<(u64, u32)>.Some((ru, 0)) } else { Option<(u64, u32)>.None }
+        }
+        Option.Some(name) => match sv_enum_variant(deps, path, name, mut wants) {
+            Option.Some((ru, vi)) => Option<(u64, u32)>.Some((ru, vi.to_u32()))
+            Option.None => Option<(u64, u32)>.None
+        }
+    }
+}
+
+priv fn sv_wants_expected_at(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, depth: u64, mut wants: Vec<blood.SlotPath>) -> bool {
+    if e.id >= d.exprs.len() || depth > 64 { return false }
+    match d.exprs[e.id] {
+        std.meta.ExprNode.Call { callee, has_member, member, type_args, args } =>
+            if has_member {
+                type_args.len() == 0 && member.len != 0 && member.byte(0) >= 'A' && member.byte(0) <= 'Z'
+            } else if sv_def_row(d, deps, callee, mut wants) is Option.Some(row) && { let sig = deps.sig_view(row.to_u64()); sig.generics.len() != 0 } {
+                if type_args.len() != 0 {
+                    true
+                } else {
+                    for arg in args {
+                        if sv_wants_expected_at(d, deps, arg.value, depth + 1, mut wants) { break true }
+                    } else { false }
+                }
+            } else { false }
+        std.meta.ExprNode.StructInit { ty, type_args, .. } | std.meta.ExprNode.EnumInit { ty, type_args, .. } =>
+            if type_args.len() != 0 { false }
+            else if sv_is_open_ref(d, ty) { true }
+            else {
+                match sv_def_row(d, deps, ty, mut wants) {
+                    Option.Some(row) => { let sig = deps.sig_view(row.to_u64()); sig.generics.len() != 0 }
+                    Option.None => false
+                }
+            }
+        std.meta.ExprNode.List { items, clause } =>
+            if clause is Option.Some { false }
+            else {
+                for item in items {
+                    if item is std.meta.ListItem.Value { expr } && sv_wants_expected_at(d, deps, expr, depth + 1, mut wants) { break true }
+                } else { false }
+            }
+        std.meta.ExprNode.ArrayRepeat { value, .. } => sv_wants_expected_at(d, deps, value, depth + 1, mut wants)
+        _ => false
+    }
+}
+
+priv fn sv_wants_expected(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr) -> bool {
+    let unused_wants: Vec<blood.SlotPath> = []
+    sv_wants_expected_at(d, deps, e, 0, mut unused_wants)
+}
+
+priv fn sv_wants_expected_wants(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, mut wants: Vec<blood.SlotPath>) -> bool {
+    sv_wants_expected_at(d, deps, e, 0, mut wants)
+}
+
+priv fn sv_import_expected(from: blood.Types, prefix: blood.SlotPath, fty: blood.TyId, binds: Vec<Option<blood.TyId>>, mut types: blood.Types, depth: u64) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let tmark = types.nodes.len()
+    let imported = if binds.len() == 0 {
+        svi_ty(from, prefix, fty, mut types, depth)?
+    } else {
+        let params = TyParamMap.Subst { binds: binds.clone() }
+        try { svi_ty_with(from, prefix, fty, move params, mut types, depth)? } catch {
+            blood.Unsupported { feature: blood.Feature.Generics, .. } => Option<blood.TyId>.None
+            blood.Unsupported { feature, site: blame, rule } => fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+    if imported is Option.None { types.nodes.truncate(tmark) }
+    imported
+}
+
+/// Import a target field's declared type into `types` when inferring an expected type for
+/// expressions such as `.None`, `.Some { .. }`, `.Some(x)`, `[.None]`, or an untyped generic
+/// constructor/call, substituting the target's resolved `args` for its `Param`s (skipping unbound
+/// parameters when `args` does not cover them; partial imports are rolled back on `None`).
+priv fn sv_field_expected_wanted(from: blood.Types, prefix: blood.SlotPath, fty: blood.TyId, generic_count: u64, args: Vec<blood.TyId>, mut types: blood.Types, depth: u64) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let binds: Vec<Option<blood.TyId>> = if args.len() == 0 || generic_count == 0 {
+        []
+    } else {
+        [
+            if i < args.len() { Option<blood.TyId>.Some(args[i]) } else { Option<blood.TyId>.None }
+            for i in 0..generic_count
+        ]
+    }
+    sv_import_expected(from, prefix, fty, binds, mut types, depth)?
+}
+
+priv fn sv_make_fields(d: blood.Def, deps: blood.Sigs, sig: blood.Sig, decl: Vec<blood.SigField>, path: blood.SlotPath, args: Vec<blood.TyId>, fields: Vec<std.meta.FieldInit>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<Vec<u32>> fails { blood.Rejected, blood.Unsupported } {
+    for w in fields { if !(for f in decl { if f.name == w.name { break true } } else { false }) { return Option.None } }
+    let ids: Vec<u32> = []
+    let failed = false
+    for f in decl {
+        let written: Option<std.meta.Expr> = for w in fields { if w.name == f.name { break Option.Some(w.value) } } else { Option.None }
+        let field_wanted = false
+        let id: Option<u32> = match written {
+            Option.Some(e) => {
+                let field_expected: Option<blood.TyId> = if sv_wants_expected_wants(d, deps, e, mut wants) {
+                    sv_field_expected_wanted(sig.types, path, f.ty, sig.generics.len(), args, mut types, depth + 1)?
+                } else { Option<blood.TyId>.None }
+                let wm = wants.len()
+                let value = sv_value(d, deps, e, field_expected, mut types, mut ix, mut values, depth + 1, mut wants)?
+                field_wanted = wants.len() > wm
+                value
+            }
+            Option.None => match f.default {
+                Option.Some(own) => svi_value(sig, path, own, mut types, mut values, depth + 1)?
+                Option.None => Option<u32>.None
+            }
+        }
+        match id {
+            Option.Some(value) => ids.push(value)
+            Option.None => {
+                if field_wanted { failed = true; continue }
+                return Option.None
+            }
+        }
+    }
+    if failed { return Option.None }
+    Option.Some(ids)
+}
+
+pub fn sv_make(d: blood.Def, deps: blood.Sigs, ty: std.meta.Def, type_args: Vec<std.meta.Ty>, variant: Option<str>, fields: Vec<std.meta.FieldInit>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
+    let is_open = sv_is_open_ref(d, ty)
+    let peeled_expected = sv_peel_view(types, expected)
+    let (path, raw_args): (blood.SlotPath, Vec<blood.TyId>) = if is_open {
+        if type_args.len() != 0 { return Option.None }
+        let Option.Some(eid) = peeled_expected else { return Option.None }
+        match types.nodes[blood.Ordinal.index(eid)] {
+            blood.TyNode.Named { slot, args } => (slot.clone(), args.clone())
+            _ => return Option.None
+        }
+    } else {
+        let p = sig_type_path(d, deps, ty)?
+        let resolved_args: Vec<blood.TyId> = [resolve_type_with(d, deps, a, mut types, mut ix)? for a in type_args]
+        (p, resolved_args)
+    }
+    let Option.Some((row, index)) = sv_target_loc(deps, path, variant, mut wants) else { return Option.None }
+    let sig = deps.sig_view(row)
+    let generic_count = sig.generics.len()
+    let args: Vec<blood.TyId> = if !is_open && raw_args.len() == 0 && generic_count != 0 {
+        match peeled_expected {
+            Option.Some(eid) => match types.nodes[blood.Ordinal.index(eid)] {
+                blood.TyNode.Named { slot: es, args: ea } =>
+                    if ea.len() == generic_count && sv_same_row(deps, es, path, mut wants) { ea.clone() } else { raw_args }
+                _ => raw_args
+            }
+            _ => raw_args
+        }
+    } else { raw_args }
+    if !is_open && args.len() < generic_count {
+        args = sig_fill_named_args(deps, path, move args, mut types, mut ix)?
+    }
+    let named = sig_type_intern_owned(mut types, mut ix, blood.TyNode.Named { slot: path.clone(), args: args.clone() })?
+    let ids_opt: Option<Vec<u32>> = match sig.node {
+        blood.SigNode.Struct { fields: decl, .. } => sv_make_fields(d, deps, sig, decl, path, args, fields, mut types, mut ix, mut values, depth, mut wants)?
+        blood.SigNode.Enum { variants, .. } => sv_make_fields(d, deps, sig, variants[index.to_u64()].fields, path, args, fields, mut types, mut ix, mut values, depth, mut wants)?
+        _ => Option.None
+    }
+    let Option.Some(ids) = ids_opt else { return Option.None }
+    if variant is Option.Some { Option.Some { value: blood.SigValue.MakeEnum { ty: named, variant: index, fields: ids } } }
+    else { Option.Some(blood.SigValue.MakeStruct { ty: named, fields: ids }) }
+}

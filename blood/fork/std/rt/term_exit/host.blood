@@ -1,0 +1,1631 @@
+/// std.rt: POSIX terminal host wait, wake pipe, SIGWINCH, and ioctl state (`pkg/terminal`).
+///
+/// Port of the former `pkg/terminal/host.c` over one lazily mapped, zero-initialized 4,096-byte
+/// anonymous `mmap` block stored at `RtRoot[ROOT_TERM_STATE]` (never freed; CAS losers `munmap`
+/// their mapping immediately; bypasses Blood's slab/guard/budget heap). Because this module runs
+/// only on Linux (`target_os() == 0`) and macOS (`target_os() == 1`), its `ROOT_TERM_STATE` slot
+/// is strictly disjoint from the Windows abnormal-exit terminal state (`target_os() == 2`) — the
+/// two never share a process.
+///
+/// Every file descriptor slot stores `fd + 1` (`0` means `-1` / closed), so zero-initialized
+/// memory starts with all descriptors closed and no post-map fill race. When
+/// `ROOT_TERM_STATE == 0`, `th_on_winch` (`@c_fn("blood_term_on_winch", signal_safe: true)`) and
+/// `th_wake` (`@c_fn("blood_term_wake", signal_safe: true)`) return immediately with zero
+/// allocation. Both stay `@overflow(wrap)` and touch only intrinsics, raw atomics, and
+/// `TermHostSigSys` (no shared helpers, no heap/arena/TLS allocations, no `@budget` cones, and no
+/// implicit traps).
+///
+/// Five `std.os.term_*` entry points require `needs { std.os.Libc }`, four require
+/// `needs { std.os.Libc, std.os.TermExitBridge }`, four wait entry points require
+/// `needs { std.os.Libc, std.os.TermWaitBridge }` (both supplied by `pkg/terminal` so
+/// `std/rt/term_exit/host.blood` holds zero link-time references to external C; abnormal-exit cleanup
+/// lives in `std/rt/term_exit/` and `std.os.ExitCleanup` delegates to `std.rt.term_exit_*`). The wake entry point is the private internal runtime hook
+/// `th_wake` (`@c_fn("blood_term_wake", signal_safe: true)`, kept local in `--cdylib` via
+/// `INTERNAL_EXPORT_HOOKS` and rooted by [[std.os.TermWakeHandle.inert]] and
+/// [[std.os.term_wake_open]]), bound by `pkg/terminal`'s non-`std`
+/// `pub shareable extern service TermWakeSys` (`fn wake(gen: u64) -> i32 = "blood_term_wake"`,
+/// matching the former `host.c` ABI so `gen == 0` returns `0` with no non-null handle trap).
+/// Because no public `std.os.term_wake` or `std.os.TermWakeSys` exists, callers cannot bypass
+/// `term.TermWakeSys` by reading a waker's `priv handle`, holding `term.TermWakeSys` grants `0`
+/// ambient capabilities under Law S1 (cannot escalate to `std.os.Libc` or `std.sys.Poll.Live`),
+/// and providing `term.TermWakeSys` outside a root costs `Cap.Ffi | Cap.Unsafe` (so `std.os.Libc`
+/// cannot conjure `term.TermWakeSys`).
+namespace std.rt;
+
+@overflow(wrap)
+priv fn th_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// POSIX `ENOTTY` (25 on Linux and Darwin).
+pub const TH_ENOTTY: i32 = 25i32;
+/// POSIX `ENODEV` (19 on Linux and Darwin).
+pub const TH_ENODEV: i32 = 19i32;
+/// POSIX `EOPNOTSUPP` (95 on Linux, 102 on Darwin — distinct from Darwin `ENOTSUP` 45).
+pub const TH_EOPNOTSUPP: i32 = if std.os.linux() { 95i32 } else { 102i32 };
+/// POSIX `TCIFLUSH` (`tcflush` input queue selector: 0 on Linux, 1 on Darwin).
+pub const TH_TCIFLUSH: i32 = if std.os.linux() { 0i32 } else { 1i32 };
+/// POSIX `SA_RESTART` (`0x10000000` on Linux, `0x0002` on Darwin).
+pub const TH_SA_RESTART: i32 = if std.os.linux() { 0x1000_0000i32 } else { 0x0002i32 };
+/// POSIX `POLLNVAL` (`0x0020` on Linux and Darwin).
+pub const TH_POLLNVAL: i16 = 32i16;
+
+priv const TH_F_GETFD: i32 = 1i32;
+priv const TH_SIGPIPE_BIT: u64 = 1u64 << 12u64;
+priv const TH_INT32_MAX: i64 = 0x7fff_ffffi64;
+priv const TH_INT64_MAX_U64: u64 = 0x7fff_ffff_ffff_ffffu64;
+priv const TH_NS_PER_SEC: i64 = 1_000_000_000i64;
+priv const TH_NS_PER_MS: i64 = 1_000_000i64;
+priv const TH_KEVENT_MAX: i32 = 5i32;
+
+/// Wait bitmask bits (matching `term.WAIT_*` in `pkg/terminal/wake.blood`).
+priv const TH_BIT_INPUT: i32 = 1i32;
+priv const TH_BIT_RESIZE: i32 = 2i32;
+priv const TH_BIT_WAKE: i32 = 4i32;
+priv const TH_BIT_EXTRA: i32 = 8i32;
+priv const TH_BIT_RESUMED: i32 = 16i32;
+
+/// Owner-only state fields (cache line 0) in the 4,096-byte `ROOT_TERM_STATE` mapping.
+/// Descriptor words store `fd + 1` (`0` = `-1` / closed).
+priv const TH_OFF_WAKE_R: u64 = 0u64;
+priv const TH_OFF_WINCH_SET: u64 = 4u64;
+priv const TH_OFF_USER_WAKE_R: u64 = 8u64;
+priv const TH_OFF_KQ: u64 = 12u64;
+priv const TH_OFF_KQ_REFUSED: u64 = 16u64;
+priv const TH_OFF_WATCHED: u64 = 20u64;
+priv const TH_OFF_WAKE_WATCHED: u64 = 24u64;
+priv const TH_OFF_USER_WATCHED: u64 = 28u64;
+priv const TH_OFF_EXTRA_WATCHED: u64 = 32u64;
+
+/// Hot atomic coordination fields (cache line 1), separated from owner-only descriptors.
+priv const TH_OFF_WAKE_W: u64 = 64u64;
+priv const TH_OFF_WINCH_IN_FLIGHT: u64 = 68u64;
+priv const TH_OFF_USER_WAKE_W: u64 = 72u64;
+priv const TH_OFF_USER_WAKE_IN_FLIGHT: u64 = 76u64;
+priv const TH_OFF_USER_WAKE_PENDING: u64 = 80u64;
+priv const TH_OFF_USER_WAKE_GEN: u64 = 88u64;
+priv const TH_OFF_USER_WAKE_NEXT_GEN: u64 = 96u64;
+/// Cooperative lifecycle state word (`0` = closed, `1` = open, `2` = closing, `3` = busy).
+/// Zero-initialized `mmap` memory starts closed. Never touched by `th_wake`, keeping
+/// `blood_term_wake` lock-free and async-signal-safe. `TH_WAKE_BUSY` is held only inside the
+/// three loop-free, `@cold`, `unit_name_is_step_uncounted` commit helpers so a
+/// `@budget(max_steps)` or `@export` trap can never strand the state machine.
+priv const TH_OFF_USER_WAKE_STATE: u64 = 104u64;
+/// Encoded (`fd + 1`, `0` = none) write fd stashed while `TH_OFF_USER_WAKE_STATE == TH_WAKE_CLOSING`
+/// so any concurrent or subsequent caller can cooperatively drain `IN_FLIGHT` and close it.
+priv const TH_OFF_USER_WAKE_CLOSE_W: u64 = 108u64;
+/// Lifecycle state word (`CLOSED -> BUSY -> OPEN -> CLOSING -> CLOSED`) for the
+/// `SIGWINCH` resize-watch wake pipe (non-waiting single-owner bail-out; callers do not
+/// cooperatively drain/finish `BUSY`/`CLOSING`, and unlike `TH_OFF_USER_WAKE_STATE`,
+/// `th_watch_size`/`th_unwatch_size` are not `unit_name_is_step_uncounted`). Zero-initialized
+/// `mmap` memory starts closed. Never touched by async-signal-safe `th_on_winch`, which
+/// reads `ROOT_TERM_STATE`, increments/decrements `TH_OFF_WINCH_IN_FLIGHT` (`SeqCst`), and loads
+/// `TH_OFF_WAKE_W` (`SeqCst`).
+priv const TH_OFF_WAKE_STATE: u64 = 112u64;
+
+priv const TH_WAKE_CLOSED: u32 = 0u32;
+priv const TH_WAKE_OPEN: u32 = 1u32;
+priv const TH_WAKE_CLOSING: u32 = 2u32;
+priv const TH_WAKE_BUSY: u32 = 3u32;
+/// Return-only sentinel from [[std.rt.term_wake_close_finish]] meaning this caller claimed the pipe.
+priv const TH_WAKE_FINISHED: u32 = 4u32;
+
+/// Saved `struct sigaction` for `SIGWINCH` (16 bytes on Darwin, 152 bytes on Linux glibc).
+priv const TH_OFF_WINCH_BEFORE: u64 = 128u64;
+priv const TH_WINCH_BEFORE_CAP: u64 = 152u64;
+/// Lazily published pointer to the 20,480-byte `TermExitState` mapping (`std/rt/term_exit/`).
+priv const TH_OFF_EXIT_STATE: u64 = 512u64;
+priv const TH_STATE_BYTES: u64 = 4096u64;
+
+/// Transparent `int *` wrapper returned by `__errno_location` / `__error`, avoiding any call into
+/// generic `std.ffi.Ptr.raw` from async-signal-safe code.
+@derive(Copy)
+@repr(transparent)
+priv struct ThErrnoPtr {
+    priv addr: u64,
+}
+
+/// One-byte stack buffer passed by pointer to async-signal-safe `write(2)`.
+@derive(Copy)
+@repr(C)
+priv struct ThByte {
+    value: u8,
+}
+
+/// Async-signal-safe POSIX `extern service` (zero `@indirect` ops) used by [[th_on_winch]] and
+/// [[th_wake]]. Signatures match `C_RT_SIGS` in `compiler/llvm/llvm_rt_sigs.blood`.
+@target(os = "linux", os = "macos")
+priv shareable extern service TermHostSigSys {
+    @target(os = "linux") fn linux_errno() -> Option<ThErrnoPtr> = "__errno_location";
+    @target(os = "macos") fn darwin_errno() -> Option<ThErrnoPtr> = "__error";
+    fn write_byte(fd: i32, byte: ThByte, count: u64) -> i64 = "write";
+}
+
+/// Link-time address of [[th_on_winch]] for `sigaction(SIGWINCH, ...)`.
+@target(os = "linux", os = "macos")
+priv shareable extern service TermHostSym {
+    @c_symbol("blood_term_on_winch")
+    fn on_winch() -> std.ffi.CFn<fn(i32)>;
+}
+
+/// POSIX calls shared by Linux and Darwin terminal host helpers (matching `C_RT_SIGS` and
+/// `std/os/net.blood` `NetPipeSys` declarations for single-shard `k = 1` IR deduplication).
+@target(os = "linux", os = "macos")
+priv shareable extern service TermHostPosixSys {
+    fn close(fd: i32) -> i32 = "close";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn tcflush(fd: i32, queue_selector: i32) -> i32 = "tcflush";
+    fn read_raw(fd: i32, mut buf: [u8]) -> i64 = "read";
+    fn write_raw(fd: i32, buf: [u8]) -> i64 = "write";
+    fn pthread_sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask";
+    fn sigpending(mut set: std.sys.SigSet) -> i32 = "sigpending";
+}
+
+/// Linux-only nanosecond wait (`ppoll`) and non-blocking `SIGPIPE` drain (`sigtimedwait`).
+@target(os = "linux")
+priv shareable extern service TermHostLinuxSys {
+    fn ppoll(
+        mut fds: std.os.PollBatch,
+        nfds: std.ffi.CNfds,
+        timeout: Option<std.os.Timespec>,
+        sigmask: Option<std.sys.SigSet>,
+    ) -> i32 fails { std.os.Errno } = "ppoll";
+    fn sigtimedwait(set: std.sys.SigSet, info: u64, timeout: std.os.Timespec) -> i32 = "sigtimedwait";
+}
+
+/// Darwin-only synchronous `SIGPIPE` drain (`sigwait`, gated strictly on `saw_epipe`).
+@target(os = "macos")
+priv shareable extern service TermHostDarwinSys {
+    fn sigwait(set: std.sys.SigSet, mut sig: i32) -> i32 = "sigwait";
+}
+
+/// POSIX bridge to the four raw-entry and owned-descriptor I/O helpers in `std/rt/term_exit/`.
+/// Supplied by `pkg/terminal` (`TermExitBridgeLive`, backed by `std.os.term_exit_*`).
+pub service std.os.TermExitBridge {
+    /// Enters raw mode and registers abnormal-exit cleanup; returns `0` or positive `errno`.
+    fn enter_raw(input: i32, output: i32) -> i32;
+    /// Bounded abnormal-exit rollback on failed entry.
+    fn abort_enter() -> i32;
+    /// Handles an owned-descriptor write; returns `(rc, handled)` where `handled != 0` when handled.
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32);
+    /// Handles an owned-descriptor read; returns `(rc, handled)` where `handled != 0` when handled.
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32);
+}
+
+/// POSIX bridge to the four wait/resume query helpers in `std/rt/term_exit/`.
+/// Separated from [[std.os.TermExitBridge]] so `WakeChannel` supplies only wait/resume queries
+/// without raw-entry or owned-I/O authority and with zero stub methods.
+pub service std.os.TermWaitBridge {
+    /// Consumes the pending `SIGCONT` resumed flag (`1` if set, `0` otherwise).
+    fn take_resumed() -> i32;
+    /// Returns the sticky positive `errno` recorded for an owned output descriptor, or `0`.
+    fn resume_err_for(fd: i32) -> i32;
+    /// Returns the sticky positive `errno` affecting `fd` or `extra_fd`, or `0`.
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32;
+    /// Returns `1` when `SIGWINCH`/resume should be watched for the given descriptors, else `0`.
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32;
+}
+
+/// Unforgeable, copyable wake handle minted exclusively by [[std.os.term_wake_open]].
+/// Because `gen` is private, callers cannot construct a valid handle without [[std.os.Libc]].
+@derive(std.Eq, std.Show, Copy)
+@repr(transparent)
+pub struct std.os.TermWakeHandle {
+    priv gen: u64,
+}
+
+/// Returns an inert wake handle (`!is_valid()`) for which [[th_wake]] is a no-op.
+pub fn std.os.TermWakeHandle.inert() -> std.os.TermWakeHandle {
+    if std.os.target_os() < 2u8 {
+        // Keep `blood_term_wake` rooted even if a caller only constructs an inert handle.
+        provide { TermHostSigSys } { if false { let _ = th_wake(0u64) } }
+    }
+    std.os.TermWakeHandle { gen: 0u64 }
+}
+
+/// Whether `h` was minted by a successful [[std.os.term_wake_open]] call (may still be stale
+/// after [[std.os.term_wake_close]], in which case [[th_wake]] is a no-op).
+@inline
+pub fn std.os.TermWakeHandle.is_valid(h: std.os.TermWakeHandle) -> bool {
+    h.gen != 0u64
+}
+
+/// Returns the generation token carried by `h` (`0` when inert) for `term.TermWakeSys.wake`.
+/// Calling `term.TermWakeSys.wake` still requires holding `term.TermWakeSys`.
+@inline
+pub fn std.os.TermWakeHandle.to_u64(h: std.os.TermWakeHandle) -> u64 {
+    h.gen
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn th_encode_fd(fd: i32) -> u32 {
+    if fd < 0i32 { 0u32 } else { fd.to_u32() + 1u32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn th_decode_fd(raw: u32) -> i32 {
+    if raw == 0u32 { -1i32 } else { (raw - 1u32).to_i32() }
+}
+
+@inline
+@overflow(wrap)
+priv fn th_load_u32(base: u64, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(base + off, std.sync.Ordering.Relaxed)
+}
+
+@inline
+@overflow(wrap)
+priv fn th_store_u32(base: u64, off: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(base + off, val, std.sync.Ordering.Relaxed)
+}
+
+@inline
+@overflow(wrap)
+priv fn th_get_fd(base: u64, off: u64) -> i32 {
+    th_decode_fd(th_load_u32(base, off))
+}
+
+@inline
+@overflow(wrap)
+priv fn th_set_fd(base: u64, off: u64, fd: i32) {
+    th_store_u32(base, off, th_encode_fd(fd))
+}
+
+@inline
+@overflow(wrap)
+priv fn th_get_fd_acq(base: u64, off: u64) -> i32 {
+    th_decode_fd(std.rt.atomic_load_at<u32>(base + off, std.sync.Ordering.Acquire))
+}
+
+@inline
+@overflow(wrap)
+priv fn th_get_state() -> u64 {
+    std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_TERM_STATE, std.sync.Ordering.Acquire)
+}
+
+/// Returns the lazily mapped zero-initialized POSIX terminal state page, or `0` on `mmap` failure
+/// or non-POSIX targets. A concurrent initialization race unmaps the losing mapping immediately.
+@overflow(wrap)
+priv fn th_ensure_state() -> u64 {
+    let cur: u64 = th_get_state()
+    if cur != 0u64 { return cur }
+    if std.os.target_os() >= 2u8 { return 0u64 }
+    let mem: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(
+            0u64,
+            TH_STATE_BYTES,
+            std.rt.PROT_READ | std.rt.PROT_WRITE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON,
+            -1i32,
+            0u64,
+        )
+    }
+    if mem == 0u64 || mem == std.rt.MAP_FAILED { return 0u64 }
+    let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        0u64,
+        mem,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.Acquire,
+    )
+    if won {
+        mem
+    } else {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(mem, TH_STATE_BYTES) }
+        prev
+    }
+}
+
+@overflow(wrap)
+priv fn th_read_errno() -> i32 {
+    let ptr_opt: Option<ThErrnoPtr> = if std.os.target_os() == 0u8 {
+        provide { TermHostSigSys } { TermHostSigSys.linux_errno() }
+    } else if std.os.target_os() == 1u8 {
+        provide { TermHostSigSys } { TermHostSigSys.darwin_errno() }
+    } else {
+        Option.None
+    }
+    match ptr_opt {
+        Option.Some(p) => if p.addr != 0u64 {
+            std.rt.atomic_load_at<u32>(p.addr, std.sync.Ordering.Relaxed).to_i32()
+        } else {
+            0i32
+        },
+        Option.None => 0i32,
+    }
+}
+
+/// Converts a nanosecond wait budget (`< 0` = infinite, `>= 0` = ceiling-rounded milliseconds,
+/// clamped to `INT32_MAX`) for POSIX `poll(2)`.
+@overflow(wrap)
+priv fn th_ns_to_poll_ms(ns: i64) -> i32 {
+    if ns < 0i64 { return -1i32 }
+    let ms: i64 = (ns / TH_NS_PER_MS) + (if (ns % TH_NS_PER_MS) != 0i64 { 1i64 } else { 0i64 })
+    if ms > TH_INT32_MAX { TH_INT32_MAX.to_i32() } else { ms.to_i32() }
+}
+
+/// Advances the monotonic 64-bit wake generation (`1..=INT64_MAX`, skipping `0`).
+@overflow(wrap)
+priv fn th_next_gen(cur: u64) -> u64 {
+    let next: u64 = cur + 1u64
+    if next == 0u64 || next > TH_INT64_MAX_U64 { 1u64 } else { next }
+}
+
+/// Unpacks the 8-byte POSIX `struct winsize` (`ws_row`, `ws_col`, `ws_xpixel`, `ws_ypixel`) from
+/// the start of `val`.
+@inline
+priv fn th_unpack_winsize(val: std.os.SockValue) -> std.sys.Winsize {
+    let cells: u32 = std.os.SockValue.load_u32_le(val, 0u64)
+    let pixels: u32 = std.os.SockValue.load_u32_le(val, 4u64)
+    std.sys.Winsize {
+        rows: (cells & 65535u32).to_u16(),
+        cols: (cells >> 16u32).to_u16(),
+        x_pixels: (pixels & 65535u32).to_u16(),
+        y_pixels: (pixels >> 16u32).to_u16(),
+    }
+}
+
+/// Builds a deduplicated `PollBatch` and parallel wait-bitmask array for `(fd, want_wake,
+/// want_user, extra_fd)`, returning the populated slot count (`0..=4`).
+priv fn th_fill_poll_batch(
+    fd: i32,
+    extra_fd: i32,
+    want_wake: i32,
+    want_user: i32,
+    mut batch: std.os.PollBatch,
+    mut bits: [i32; 4],
+) -> u64 {
+    let n: u64 = 0u64
+    if fd >= 0i32 {
+        batch.items[n] = std.os.PollFd { fd, events: std.os.POLLIN, revents: 0i16 }
+        bits[n] = TH_BIT_INPUT
+        n += 1u64
+    }
+    if want_wake >= 0i32 {
+        batch.items[n] = std.os.PollFd { fd: want_wake, events: std.os.POLLIN, revents: 0i16 }
+        bits[n] = TH_BIT_RESIZE
+        n += 1u64
+    }
+    if want_user >= 0i32 {
+        batch.items[n] = std.os.PollFd { fd: want_user, events: std.os.POLLIN, revents: 0i16 }
+        bits[n] = TH_BIT_WAKE
+        n += 1u64
+    }
+    if extra_fd >= 0i32 && extra_fd != fd && extra_fd != want_wake && (want_user < 0i32 || extra_fd != want_user) {
+        batch.items[n] = std.os.PollFd { fd: extra_fd, events: std.os.POLLIN, revents: 0i16 }
+        bits[n] = TH_BIT_EXTRA
+        n += 1u64
+    }
+    n
+}
+
+@inline
+priv fn th_empty_poll_batch() -> std.os.PollBatch {
+    std.os.PollBatch { items: [std.os.PollFd { fd: 0i32, events: 0i16, revents: 0i16 }; 16] }
+}
+
+@inline
+priv fn th_empty_kevent() -> std.os.Kevent64 {
+    std.os.Kevent64 { ident: 0u64, filter: 0i16, flags: 0u16, fflags: 0u32, data: 0i64, udata: 0u64, ext: [0u64; 2] }
+}
+
+@inline
+priv fn th_empty_kevent_batch8() -> std.os.KeventBatch8 {
+    std.os.KeventBatch8 { items: [th_empty_kevent(); 8] }
+}
+
+@inline
+priv fn th_kevent_read(fd: i32, flags: u16) -> std.os.Kevent64 {
+    std.os.Kevent64 {
+        ident: fd.to_u64(),
+        filter: std.os.EVFILT_READ,
+        flags,
+        fflags: 0u32,
+        data: 0i64,
+        udata: 0u64,
+        ext: [0u64; 2],
+    }
+}
+
+@inline
+priv fn th_kevent_timer(ns: i64, flags: u16, fflags: u32) -> std.os.Kevent64 {
+    std.os.Kevent64 {
+        ident: 0u64,
+        filter: std.os.EVFILT_TIMER,
+        flags,
+        fflags,
+        data: ns,
+        udata: 0u64,
+        ext: [0u64; 2],
+    }
+}
+
+priv fn th_reset_kq_fields(base: u64) {
+    th_set_fd(base, TH_OFF_KQ, -1i32)
+    th_set_fd(base, TH_OFF_WATCHED, -1i32)
+    th_set_fd(base, TH_OFF_WAKE_WATCHED, -1i32)
+    th_set_fd(base, TH_OFF_USER_WATCHED, -1i32)
+    th_set_fd(base, TH_OFF_EXTRA_WATCHED, -1i32)
+}
+
+priv fn th_close_and_reset_kq(base: u64, kq: i32) needs { TermHostPosixSys } {
+    if std.os.target_os() < 2u8 && kq >= 0i32 {
+        let _ = TermHostPosixSys.close(kq)
+    }
+    th_reset_kq_fields(base)
+}
+
+@overflow(wrap)
+priv fn th_save_darwin_sigaction(base: u64, act: std.os.DarwinSigaction) {
+    rt_store_u64(base, TH_OFF_WINCH_BEFORE, act.handler)
+    th_store_u32(base, TH_OFF_WINCH_BEFORE + 8u64, act.mask)
+    th_store_u32(base, TH_OFF_WINCH_BEFORE + 12u64, act.flags.to_u32())
+}
+
+@overflow(wrap)
+priv fn th_load_darwin_sigaction(base: u64) -> std.os.DarwinSigaction {
+    std.os.DarwinSigaction {
+        handler: rt_load_u64(base, TH_OFF_WINCH_BEFORE),
+        mask: th_load_u32(base, TH_OFF_WINCH_BEFORE + 8u64),
+        flags: th_load_u32(base, TH_OFF_WINCH_BEFORE + 12u64).to_i32(),
+    }
+}
+
+@overflow(wrap)
+priv fn th_save_linux_sigaction(base: u64, act: std.os.LinuxSigaction) {
+    rt_store_u64(base, TH_OFF_WINCH_BEFORE, act.handler)
+    for i: u64 in 0u64..16u64 {
+        rt_store_u64(base, TH_OFF_WINCH_BEFORE + 8u64 + (i * 8u64), act.mask[i])
+    }
+    th_store_u32(base, TH_OFF_WINCH_BEFORE + 136u64, act.flags.to_u32())
+    th_store_u32(base, TH_OFF_WINCH_BEFORE + 140u64, act.pad.to_u32())
+    rt_store_u64(base, TH_OFF_WINCH_BEFORE + 144u64, act.restorer)
+}
+
+@overflow(wrap)
+priv fn th_load_linux_sigaction(base: u64) -> std.os.LinuxSigaction {
+    let mask: [u64; 16] = [0u64; 16]
+    for i: u64 in 0u64..16u64 {
+        mask[i] = rt_load_u64(base, TH_OFF_WINCH_BEFORE + 8u64 + (i * 8u64))
+    }
+    std.os.LinuxSigaction {
+        handler: rt_load_u64(base, TH_OFF_WINCH_BEFORE),
+        mask,
+        flags: th_load_u32(base, TH_OFF_WINCH_BEFORE + 136u64).to_i32(),
+        pad: th_load_u32(base, TH_OFF_WINCH_BEFORE + 140u64).to_i32(),
+        restorer: rt_load_u64(base, TH_OFF_WINCH_BEFORE + 144u64),
+    }
+}
+
+/// Async-signal-safe `SIGWINCH` handler: writes one byte to the non-blocking `wake_w` pipe (if
+/// open) while preserving `errno`. Calls zero shared Blood helpers so it cannot inherit a
+/// `@budget(max_steps)` cone or touch Blood TLS/arena/trap paths.
+@c_fn("blood_term_on_winch", signal_safe: true)
+@overflow(wrap)
+priv fn th_on_winch(_signo: i32) needs { TermHostSigSys } {
+    if std.os.target_os() != 0u8 {
+        if std.os.target_os() != 1u8 { return }
+    }
+    let base: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        std.sync.Ordering.Acquire,
+    )
+    if base == 0u64 { return }
+    let errno_ptr: Option<ThErrnoPtr> = if std.os.target_os() == 0u8 {
+        TermHostSigSys.linux_errno()
+    } else if std.os.target_os() == 1u8 {
+        TermHostSigSys.darwin_errno()
+    } else {
+        Option.None
+    }
+    let errno_addr: u64 = match errno_ptr {
+        Option.Some(p) => p.addr,
+        Option.None => 0u64,
+    }
+    let saved: u32 = if errno_addr != 0u64 {
+        std.rt.atomic_load_at<u32>(errno_addr, std.sync.Ordering.Relaxed)
+    } else {
+        0u32
+    }
+    let _ = std.rt.atomic_fetch_add_at<u32>(base + TH_OFF_WINCH_IN_FLIGHT, 1u32, std.sync.Ordering.SeqCst)
+    let raw_fd: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.SeqCst)
+    if raw_fd != 0u32 {
+        let fd: i32 = (raw_fd - 1u32).to_i32()
+        // Ignore write errors (EAGAIN/EINTR): if the pipe is full a wake is already pending.
+        let _ = TermHostSigSys.write_byte(fd, ThByte { value: 0u8 }, 1u64)
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(base + TH_OFF_WINCH_IN_FLIGHT, 1u32, std.sync.Ordering.SeqCst)
+    if errno_addr != 0u64 {
+        std.rt.atomic_store_at<u32>(errno_addr, saved, std.sync.Ordering.Relaxed)
+    }
+}
+
+priv fn th_make_nb_pipe(mut pair: std.sys.PipePair) -> i32 needs { std.os.Libc, std.sys.ProcSys, TermHostPosixSys } {
+    if std.os.target_os() >= 2u8 { return std.os.ENOSYS }
+    let pipe_err: i32 = try {
+        let _ = std.sys.ProcSys.pipe(mut pair)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if pipe_err != 0i32 { return pipe_err }
+    let r: i32 = pair.read
+    let w: i32 = pair.write
+    let flag_err: i32 = try {
+        let _ = std.os.Libc.fcntl(r, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = std.os.Libc.fcntl(r, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        let _ = std.os.Libc.fcntl(w, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = std.os.Libc.fcntl(w, std.os.F_SETFL, std.os.O_NONBLOCK)?
+        0i32
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if flag_err != 0i32 {
+        let _ = TermHostPosixSys.close(r)
+        let _ = TermHostPosixSys.close(w)
+        pair.read = -1i32
+        pair.write = -1i32
+        return flag_err
+    }
+    0i32
+}
+
+priv fn th_drain_fd(fd: i32) needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return }
+    let buf: [u8; 64] = [0u8; 64]
+    loop {
+        let keep: bool = try {
+            std.os.Libc.read(fd, mut buf)? > 0i64
+        } catch {
+            std.os.Errno { code } => code == std.os.EINTR,
+        }
+        if !keep { break }
+    }
+}
+
+priv fn th_watch_size(base: u64) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return std.os.ENOSYS }
+    let state_a: u64 = base + TH_OFF_WAKE_STATE
+    let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        state_a,
+        TH_WAKE_CLOSED,
+        TH_WAKE_BUSY,
+        std.sync.Ordering.Acquire,
+        std.sync.Ordering.Acquire,
+    )
+    if !won { return std.os.EBUSY }
+    provide { std.sys.ProcSys, ThreadSys, TermHostPosixSys, TermHostSigSys, TermHostSym } {
+        // Keep `blood_term_on_winch` rooted for `@c_symbol("blood_term_on_winch")`.
+        if false { th_on_winch(0i32) }
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let err: i32 = th_make_nb_pipe(mut pair)
+        if err != 0i32 {
+            std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.Release)
+            return err
+        }
+        th_set_fd(base, TH_OFF_WAKE_R, pair.read)
+        std.rt.atomic_store_at<u32>(base + TH_OFF_WAKE_W, th_encode_fd(pair.write), std.sync.Ordering.Release)
+        let handler: u64 = std.ffi.CFn.raw(TermHostSym.on_winch())
+        let sig_err: i32 = if std.os.target_os() == 0u8 {
+            let act: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                handler,
+                mask: [0u64; 16],
+                flags: TH_SA_RESTART,
+                pad: 0i32,
+                restorer: 0u64,
+            }
+            let prev: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                handler: 0u64,
+                mask: [0u64; 16],
+                flags: 0i32,
+                pad: 0i32,
+                restorer: 0u64,
+            }
+            let rc = linux_sigaction_errno(std.os.SIGWINCH, .Some(act), mut prev)
+            if rc == 0i32 { th_save_linux_sigaction(base, prev) }
+            rc
+        } else if std.os.target_os() == 1u8 {
+            let act: std.os.DarwinSigaction = std.os.DarwinSigaction {
+                handler,
+                mask: 0u32,
+                flags: TH_SA_RESTART,
+            }
+            let prev: std.os.DarwinSigaction = std.os.DarwinSigaction {
+                handler: 0u64,
+                mask: 0u32,
+                flags: 0i32,
+            }
+            let rc: i32 = try {
+                let _ = std.sys.ProcSys.darwin_sigaction(std.os.SIGWINCH, Option.Some(act), mut prev)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            if rc == 0i32 { th_save_darwin_sigaction(base, prev) }
+            rc
+        } else {
+            std.os.ENOSYS
+        }
+        if sig_err != 0i32 {
+            std.rt.atomic_store_at<u32>(base + TH_OFF_WAKE_W, 0u32, std.sync.Ordering.SeqCst)
+            while std.rt.atomic_load_at<u32>(base + TH_OFF_WINCH_IN_FLIGHT, std.sync.Ordering.SeqCst) != 0u32 {
+                let _ = ThreadSys.yield_now()
+            }
+            th_set_fd(base, TH_OFF_WAKE_R, -1i32)
+            let _ = TermHostPosixSys.close(pair.read)
+            let _ = TermHostPosixSys.close(pair.write)
+            std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.Release)
+            return sig_err
+        }
+        th_store_u32(base, TH_OFF_WINCH_SET, 1u32)
+        std.rt.atomic_store_at<u32>(state_a, TH_WAKE_OPEN, std.sync.Ordering.Release)
+        0i32
+    }
+}
+
+/// Restores the saved `SIGWINCH` disposition, drains any in-flight `SIGWINCH` handler, and closes
+/// the resize wake pipe, claiming `TH_WAKE_OPEN -> TH_WAKE_CLOSING -> TH_WAKE_CLOSED`. Idempotent:
+/// returns without touching any wake field unless this call won the `OPEN -> CLOSING` CAS.
+@overflow(wrap)
+priv fn th_unwatch_size(base: u64) needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return }
+    let state_a: u64 = base + TH_OFF_WAKE_STATE
+    let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        state_a,
+        TH_WAKE_OPEN,
+        TH_WAKE_CLOSING,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.Acquire,
+    )
+    if !won { return }
+    provide { std.sys.ProcSys, ThreadSys, TermHostPosixSys } {
+        let raw_w: u32 = std.rt.atomic_swap_at<u32>(base + TH_OFF_WAKE_W, 0u32, std.sync.Ordering.SeqCst)
+        let w: i32 = th_decode_fd(raw_w)
+        if th_load_u32(base, TH_OFF_WINCH_SET) != 0u32 {
+            if std.os.target_os() == 0u8 {
+                let prev: std.os.LinuxSigaction = th_load_linux_sigaction(base)
+                let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction {
+                    handler: 0u64,
+                    mask: [0u64; 16],
+                    flags: 0i32,
+                    pad: 0i32,
+                    restorer: 0u64,
+                }
+                let _ = linux_sigaction_errno(std.os.SIGWINCH, .Some(prev), mut dummy)
+            } else if std.os.target_os() == 1u8 {
+                let prev: std.os.DarwinSigaction = th_load_darwin_sigaction(base)
+                let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction {
+                    handler: 0u64,
+                    mask: 0u32,
+                    flags: 0i32,
+                }
+                let _ = try {
+                    std.sys.ProcSys.darwin_sigaction(std.os.SIGWINCH, Option.Some(prev), mut dummy)?
+                } catch {
+                    std.os.Errno { .. } => 0i32,
+                }
+            }
+        }
+        while std.rt.atomic_load_at<u32>(base + TH_OFF_WINCH_IN_FLIGHT, std.sync.Ordering.SeqCst) != 0u32 {
+            let _ = ThreadSys.yield_now()
+        }
+        th_store_u32(base, TH_OFF_WINCH_SET, 0u32)
+        let r: i32 = th_get_fd(base, TH_OFF_WAKE_R)
+        th_set_fd(base, TH_OFF_WAKE_R, -1i32)
+        if r >= 0i32 { let _ = TermHostPosixSys.close(r) }
+        if w >= 0i32 { let _ = TermHostPosixSys.close(w) }
+    }
+    std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.Release)
+}
+
+priv fn th_wait_poll(fd: i32, extra_fd: i32, want_wake: i32, want_user: i32, ns: i64) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let batch: std.os.PollBatch = th_empty_poll_batch()
+    let bits: [i32; 4] = [0i32; 4]
+    let n: u64 = th_fill_poll_batch(fd, extra_fd, want_wake, want_user, mut batch, mut bits)
+    let ready: i32 = if std.os.target_os() == 0u8 {
+        let ts: Option<std.os.Timespec> = if ns < 0i64 {
+            Option.None
+        } else {
+            Option.Some(std.os.Timespec { sec: ns / TH_NS_PER_SEC, nsec: ns % TH_NS_PER_SEC })
+        }
+        provide { TermHostLinuxSys } {
+            try {
+                TermHostLinuxSys.ppoll(mut batch, std.ffi.CNfds.from_u64(n), ts, Option.None)?
+            } catch {
+                std.os.Errno { code } => -code,
+            }
+        }
+    } else if std.os.target_os() == 1u8 {
+        let ms: i32 = th_ns_to_poll_ms(ns)
+        try {
+            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(n), ms)?
+        } catch {
+            std.os.Errno { code } => -code,
+        }
+    } else {
+        -std.os.ENOSYS
+    }
+    if ready < 0i32 { return ready }
+    let got: i32 = 0i32
+    for i: u64 in 0u64..n {
+        if batch.items[i].revents != 0i16 {
+            got = got | bits[i]
+        }
+    }
+    got
+}
+
+priv fn th_fd_is_ebadf(fd: i32) -> bool needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 || fd < 0i32 { return false }
+    try {
+        let _ = std.os.Libc.fcntl(fd, TH_F_GETFD, 0i32)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.EBADF,
+    }
+}
+
+priv fn th_darwin_delete_one(kq: i32, ch: std.os.Kevent64) -> i32 {
+    if std.os.target_os() != 1u8 { return 0i32 }
+    provide { std.os.KqueueSys } {
+        let receipt: std.os.Kevent64 = th_empty_kevent()
+        loop {
+            let err: i32 = try {
+                let _ = std.os.KqueueSys.kevent64_one(kq, ch, 1i32, mut receipt, 0i32, 0u32, Option.None)?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            if err != std.os.EINTR { break err }
+        }
+    }
+}
+
+priv fn th_wait_darwin(base: u64, fd: i32, want_extra: i32, want_wake: i32, want_user: i32, ns: i64) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 1u8 {
+        return th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+    }
+    provide { std.os.KqueueSys, TermHostPosixSys } {
+        let kq: i32 = th_get_fd(base, TH_OFF_KQ)
+        // Avoid lazily opening kqueue() into a closed caller fd slot (which would reuse fd and make kq watch itself).
+        if kq < 0i32 && th_load_u32(base, TH_OFF_KQ_REFUSED) == 0u32 {
+            let bad_fd: bool = th_fd_is_ebadf(fd) || th_fd_is_ebadf(want_extra)
+            if !bad_fd {
+                let opened: i32 = try { std.os.KqueueSys.kqueue()? } catch { std.os.Errno { .. } => -1i32 }
+                if opened >= 0i32 {
+                    let _ = try { std.os.Libc.fcntl(opened, std.os.F_SETFD, std.os.FD_CLOEXEC)? } catch { std.os.Errno { .. } => 0i32 }
+                    th_set_fd(base, TH_OFF_KQ, opened)
+                    kq = opened
+                }
+            }
+        }
+        if kq < 0i32 {
+            return th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+        }
+        // Submit each stale delete individually so a single ENOENT or EINTR never aborts later deletes.
+        let del: [i32; 4] = [-1i32; 4]
+        let nd: u64 = 0u64
+        let watched: i32 = th_get_fd(base, TH_OFF_WATCHED)
+        if watched >= 0i32 && watched != fd { del[nd] = watched; nd += 1u64; th_set_fd(base, TH_OFF_WATCHED, -1i32) }
+        let wake_watched: i32 = th_get_fd(base, TH_OFF_WAKE_WATCHED)
+        if wake_watched >= 0i32 && wake_watched != want_wake { del[nd] = wake_watched; nd += 1u64; th_set_fd(base, TH_OFF_WAKE_WATCHED, -1i32) }
+        let user_watched: i32 = th_get_fd(base, TH_OFF_USER_WATCHED)
+        if user_watched >= 0i32 && user_watched != want_user { del[nd] = user_watched; nd += 1u64; th_set_fd(base, TH_OFF_USER_WATCHED, -1i32) }
+        let extra_watched: i32 = th_get_fd(base, TH_OFF_EXTRA_WATCHED)
+        if extra_watched >= 0i32 && extra_watched != want_extra { del[nd] = extra_watched; nd += 1u64; th_set_fd(base, TH_OFF_EXTRA_WATCHED, -1i32) }
+        for i: u64 in 0u64..nd {
+            let err: i32 = th_darwin_delete_one(kq, th_kevent_read(del[i], std.os.EV_DELETE))
+            if err != 0i32 && err != std.os.ENOENT && err != std.os.EBADF {
+                th_close_and_reset_kq(base, kq)
+                kq = -1i32
+                break
+            }
+        }
+        if kq < 0i32 {
+            return th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+        }
+        let ch: std.os.KeventBatch8 = th_empty_kevent_batch8()
+        let ev: std.os.KeventBatch8 = th_empty_kevent_batch8()
+        let n: u64 = 0u64
+        let timer: bool = false
+        // Always EV_ADD active descriptors: closing a prior fd drops its knote without clearing the cache.
+        if fd >= 0i32 { ch.items[n] = th_kevent_read(fd, std.os.EV_ADD); n += 1u64 }
+        if want_wake >= 0i32 { ch.items[n] = th_kevent_read(want_wake, std.os.EV_ADD); n += 1u64 }
+        if want_user >= 0i32 { ch.items[n] = th_kevent_read(want_user, std.os.EV_ADD); n += 1u64 }
+        if want_extra >= 0i32 { ch.items[n] = th_kevent_read(want_extra, std.os.EV_ADD); n += 1u64 }
+        if ns > 0i64 {
+            ch.items[n] = th_kevent_timer(ns, std.os.EV_ADD | std.os.EV_ONESHOT, std.os.NOTE_NSECONDS | std.os.NOTE_CRITICAL)
+            n += 1u64
+            timer = true
+        }
+        let timeout: Option<std.os.Timespec> = if ns == 0i64 {
+            Option.Some(std.os.Timespec { sec: 0i64, nsec: 0i64 })
+        } else {
+            Option.None
+        }
+        let ready: i32 = try {
+            std.os.KqueueSys.kevent64_8(kq, ch, n.to_i32(), mut ev, TH_KEVENT_MAX, 0u32, timeout)?
+        } catch {
+            std.os.Errno { code } => -code,
+        }
+        let got: i32 = 0i32
+        let fired: bool = false
+        let refused: bool = false
+        let fallback_poll: bool = false
+        if ready < 0i32 {
+            // kevent64 may have applied part of the changelist before EINTR; drop kq so a later
+            // wait recreates a clean set with no untracked registrations.
+            th_close_and_reset_kq(base, kq)
+            got = ready
+        } else {
+            th_set_fd(base, TH_OFF_WATCHED, fd)
+            th_set_fd(base, TH_OFF_WAKE_WATCHED, want_wake)
+            th_set_fd(base, TH_OFF_USER_WATCHED, want_user)
+            th_set_fd(base, TH_OFF_EXTRA_WATCHED, want_extra)
+            let count: u64 = if ready > TH_KEVENT_MAX { TH_KEVENT_MAX.to_u64() } else { ready.to_u64() }
+            for i: u64 in 0u64..count {
+                let item: std.os.Kevent64 = ev.items[i]
+                if (item.flags & std.os.EV_ERROR) != 0u16 {
+                    let id: i32 = item.ident.to_i32()
+                    let err: i64 = item.data
+                    if item.filter == std.os.EVFILT_TIMER {
+                        refused = true
+                    } else if item.filter == std.os.EVFILT_READ && err != 0i64 && err != std.os.ENOENT.to_i64() {
+                        if want_extra >= 0i32 && id == want_extra {
+                            th_set_fd(base, TH_OFF_EXTRA_WATCHED, -1i32)
+                            fallback_poll = true
+                        } else if fd >= 0i32 && id == fd {
+                            th_set_fd(base, TH_OFF_WATCHED, -1i32)
+                            if err == TH_ENODEV.to_i64() || err == std.os.EPERM.to_i64() || err == TH_EOPNOTSUPP.to_i64() {
+                                refused = true
+                            } else {
+                                fallback_poll = true
+                            }
+                        } else if want_wake >= 0i32 && id == want_wake {
+                            th_set_fd(base, TH_OFF_WAKE_WATCHED, -1i32)
+                            fallback_poll = true
+                        } else if want_user >= 0i32 && id == want_user {
+                            th_set_fd(base, TH_OFF_USER_WATCHED, -1i32)
+                            fallback_poll = true
+                        }
+                    }
+                } else if item.filter == std.os.EVFILT_TIMER {
+                    fired = true
+                } else if fd >= 0i32 && item.ident.to_i32() == fd {
+                    got = got | TH_BIT_INPUT
+                } else if want_wake >= 0i32 && item.ident.to_i32() == want_wake {
+                    got = got | TH_BIT_RESIZE
+                } else if want_user >= 0i32 && item.ident.to_i32() == want_user {
+                    got = got | TH_BIT_WAKE
+                } else if want_extra >= 0i32 && item.ident.to_i32() == want_extra {
+                    got = got | TH_BIT_EXTRA
+                }
+            }
+        }
+        let cur_kq: i32 = th_get_fd(base, TH_OFF_KQ)
+        if timer && !fired && !refused && cur_kq >= 0i32 {
+            let _ = th_darwin_delete_one(cur_kq, th_kevent_timer(0i64, std.os.EV_DELETE, 0u32))
+        }
+        if refused {
+            th_close_and_reset_kq(base, cur_kq)
+            th_store_u32(base, TH_OFF_KQ_REFUSED, 1u32)
+            th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+        } else if fallback_poll {
+            th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+        } else {
+            got
+        }
+    }
+}
+
+priv fn std.os.th_resume_err_for_owner(fd: i32, want_extra: i32, owner_in: i32, owner_out: i32) -> i32 needs { std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let e0: i32 = std.os.TermWaitBridge.resume_err_for_wait(fd, want_extra)
+    if e0 != 0i32 { return e0 }
+    if owner_in >= 0i32 && owner_in != fd && owner_in != want_extra {
+        let e1: i32 = std.os.TermWaitBridge.resume_err_for_wait(owner_in, -1i32)
+        if e1 != 0i32 { return e1 }
+    }
+    if owner_out >= 0i32 {
+        let e2: i32 = std.os.TermWaitBridge.resume_err_for(owner_out)
+        if e2 != 0i32 { return e2 }
+    }
+    0i32
+}
+
+priv fn th_clamp_ns_i64(ns: u64) -> i64 {
+    if ns > TH_INT64_MAX_U64 { TH_INT64_MAX_U64.to_i64() } else { ns.to_i64() }
+}
+
+priv fn th_wait_once(base: u64, fd: i32, want_extra: i32, want_wake: i32, want_user: i32, ns: i64) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    if std.os.target_os() == 1u8 && base != 0u64 {
+        th_wait_darwin(base, fd, want_extra, want_wake, want_user, ns)
+    } else {
+        th_wait_poll(fd, want_extra, want_wake, want_user, ns)
+    }
+}
+
+/// Runs a blocking (`ns != 0`) terminal wait inside `enter_blocking(.Syscall)`, slicing by
+/// [[pool_host_wait_slice_ns]] when no confirmed rescue thread is running (matching `std.sys.Poll`).
+priv fn th_wait_blocking(base: u64, fd: i32, want_extra: i32, want_wake: i32, want_user: i32, ns: i64) -> i32 needs { std.os.Libc } {
+    let tok: BlockToken = enter_blocking(BlockKind.Syscall)
+    defer exit_blocking(tok)
+    if pool_host_wait_slice_ns() == 0u64 {
+        return th_wait_once(base, fd, want_extra, want_wake, want_user, ns)
+    }
+    if ns < 0i64 {
+        loop {
+            let s: u64 = pool_host_wait_slice_ns()
+            let step: i64 = if s == 0u64 { -1i64 } else { th_clamp_ns_i64(s) }
+            let rc: i32 = th_wait_once(base, fd, want_extra, want_wake, want_user, step)
+            if rc != 0i32 || s == 0u64 { return rc }
+            pool_block_hint()
+        }
+    }
+    let budget: u64 = ns.to_u64()
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), budget)
+    loop (polled: bool = false, rem_left: u64 = budget) {
+        let s: u64 = pool_host_wait_slice_ns()
+        let now: u64 = std.rt.monotonic_ns()
+        let clock_rem: u64 = if now >= deadline { 0u64 } else { deadline - now }
+        let rem: u64 = if clock_rem < rem_left { clock_rem } else { rem_left }
+        if rem == 0u64 {
+            return if polled { 0i32 } else { th_wait_once(base, fd, want_extra, want_wake, want_user, 0i64) }
+        }
+        let step_u: u64 = if s != 0u64 && s < rem { s } else { rem }
+        let step: i64 = th_clamp_ns_i64(step_u)
+        let rc: i32 = th_wait_once(base, fd, want_extra, want_wake, want_user, step)
+        if rc != 0i32 { return rc }
+        if step_u < rem {
+            pool_block_hint()
+            continue(true, sub_sat_u64(rem_left, step_u))
+        }
+        return 0i32
+    }
+}
+
+priv fn std.os.th_wait_inner(fd: i32, extra_fd: i32, watch_user: bool, owner_in: i32, owner_out: i32, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let base: u64 = th_get_state()
+    if std.os.target_os() == 1u8 && base == 0u64 {
+        base = th_ensure_state()
+    }
+    let user_wake_r: i32 = if base != 0u64 { th_get_fd_acq(base, TH_OFF_USER_WAKE_R) } else { -1i32 }
+    let wake_r: i32 = if base != 0u64 { th_get_fd(base, TH_OFF_WAKE_R) } else { -1i32 }
+    let want_user: i32 = if watch_user && user_wake_r >= 0i32 { user_wake_r } else { -1i32 }
+    let want_extra_raw: i32 = if extra_fd >= 0i32 && extra_fd != fd && extra_fd != want_user { extra_fd } else { -1i32 }
+    let watch_tty: bool = std.os.TermWaitBridge.wait_watch_tty(fd, want_extra_raw, owner_in, owner_out) != 0i32
+    let want_wake: i32 = if watch_tty && wake_r >= 0i32 { wake_r } else { -1i32 }
+    let want_extra: i32 = if want_extra_raw >= 0i32 && want_extra_raw != want_wake { want_extra_raw } else { -1i32 }
+    let rerr0: i32 = std.os.th_resume_err_for_owner(fd, want_extra, owner_in, owner_out)
+    if rerr0 != 0i32 {
+        if want_wake >= 0i32 { th_drain_fd(want_wake) }
+        return -rerr0
+    }
+    let resumed: i32 = if watch_tty && std.os.TermWaitBridge.take_resumed() != 0i32 { TH_BIT_RESIZE | TH_BIT_RESUMED } else { 0i32 }
+    let eff_ns: i64 = if resumed != 0i32 { 0i64 } else { ns }
+    let got: i32 = if eff_ns != 0i64 {
+        th_wait_blocking(base, fd, want_extra, want_wake, want_user, eff_ns)
+    } else {
+        th_wait_once(base, fd, want_extra, want_wake, want_user, 0i64)
+    }
+    let rerr1: i32 = std.os.th_resume_err_for_owner(fd, want_extra, owner_in, owner_out)
+    if rerr1 != 0i32 {
+        if got > 0i32 && (got & TH_BIT_RESIZE) != 0i32 && want_wake >= 0i32 { th_drain_fd(want_wake) }
+        return -rerr1
+    }
+    if got < 0i32 {
+        return if resumed != 0i32 { resumed } else { got }
+    }
+    if (got & TH_BIT_RESIZE) != 0i32 && want_wake >= 0i32 {
+        th_drain_fd(want_wake)
+    }
+    if watch_tty && std.os.TermWaitBridge.take_resumed() != 0i32 {
+        resumed = TH_BIT_RESIZE | TH_BIT_RESUMED
+        if want_wake >= 0i32 { th_drain_fd(want_wake) }
+    }
+    if (got & TH_BIT_WAKE) != 0i32 && want_user >= 0i32 {
+        // Drain first, then clear pending with SeqCst (Dekker ordering with `th_wake`).
+        th_drain_fd(want_user)
+        if base != 0u64 {
+            std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_PENDING, 0u32, std.sync.Ordering.SeqCst)
+        }
+    }
+    got | resumed
+}
+
+priv fn th_drain_sigpipe(set: std.sys.SigSet, had: bool, saw_epipe: bool, saw_short: bool) needs { TermHostPosixSys } {
+    if had || std.os.target_os() >= 2u8 { return }
+    if std.os.target_os() == 0u8 {
+        if saw_epipe || saw_short {
+            let zero: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+            provide { TermHostLinuxSys } {
+                loop {
+                    let rc: i32 = TermHostLinuxSys.sigtimedwait(set, 0u64, zero)
+                    if rc >= 0i32 || th_read_errno() != std.os.EINTR { break }
+                }
+            }
+        }
+    } else if std.os.target_os() == 1u8 {
+        let pending: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        if saw_epipe && TermHostPosixSys.sigpending(mut pending) == 0i32 && (pending.words[0] & TH_SIGPIPE_BIT) != 0u64 {
+            let sig: i32 = 0i32
+            provide { TermHostDarwinSys } {
+                let _ = TermHostDarwinSys.sigwait(set, mut sig)
+            }
+        }
+    }
+}
+
+/// Atomically claims `TH_OFF_USER_WAKE_STATE` (`TH_WAKE_CLOSED -> TH_WAKE_BUSY`), creates and
+/// configures the non-blocking `O_CLOEXEC` wake pipe, publishes `(r, w)` with the next monotonic
+/// generation (`1..=INT64_MAX`, skipping `0`), and transitions to `TH_WAKE_OPEN`. On `pipe`/`fcntl`
+/// failure, closes any opened descriptors and restores `TH_WAKE_CLOSED` before returning
+/// `(0, -errno, TH_WAKE_CLOSED)`. If the state was not `TH_WAKE_CLOSED`, returns `(0, 0, seen)`
+/// without calling `pipe`.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted` and kept `@cold` (`cold noinline`, never
+/// mirrored as a leaf) with direct `@intrinsic`s and `extern service` syscalls only (no loops, no
+/// Blood helper calls) so a recoverable `@budget(max_steps)` or `@export` trap can neither strand
+/// `TH_WAKE_BUSY` nor leak an unpublished pipe pair.
+@cold
+@overflow(wrap)
+pub fn term_wake_open_commit() -> (u64, i32, u32) needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return (0u64, -std.os.ENOSYS, TH_WAKE_CLOSED) }
+    let base: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        std.sync.Ordering.Acquire,
+    )
+    if base == 0u64 { return (0u64, -std.os.ENOMEM, TH_WAKE_CLOSED) }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    let (cur, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        state_a,
+        TH_WAKE_CLOSED,
+        TH_WAKE_BUSY,
+        std.sync.Ordering.Acquire,
+        std.sync.Ordering.Acquire,
+    )
+    if !won { return (0u64, 0i32, cur) }
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    provide { std.sys.ProcSys, TermHostPosixSys } {
+        let pipe_err: i32 = try {
+            let _ = std.sys.ProcSys.pipe(mut pair)?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if pipe_err != 0i32 {
+            std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.SeqCst)
+            std.rt.wake_all_u32_raw(state_a)
+            return (0u64, -pipe_err, TH_WAKE_CLOSED)
+        }
+        let r: i32 = pair.read
+        let w: i32 = pair.write
+        let flag_err: i32 = try {
+            let _ = std.os.Libc.fcntl(r, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            let _ = std.os.Libc.fcntl(r, std.os.F_SETFL, std.os.O_NONBLOCK)?
+            let _ = std.os.Libc.fcntl(w, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+            let _ = std.os.Libc.fcntl(w, std.os.F_SETFL, std.os.O_NONBLOCK)?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if flag_err != 0i32 {
+            let _ = TermHostPosixSys.close(r)
+            let _ = TermHostPosixSys.close(w)
+            std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.SeqCst)
+            std.rt.wake_all_u32_raw(state_a)
+            return (0u64, -flag_err, TH_WAKE_CLOSED)
+        }
+        std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_R, r.to_u32() + 1u32, std.sync.Ordering.Release)
+        let prev: u64 = std.rt.atomic_load_at<u64>(base + TH_OFF_USER_WAKE_NEXT_GEN, std.sync.Ordering.Relaxed)
+        let next: u64 = prev + 1u64
+        let gen: u64 = if next == 0u64 || next > TH_INT64_MAX_U64 { 1u64 } else { next }
+        std.rt.atomic_store_at<u64>(base + TH_OFF_USER_WAKE_NEXT_GEN, gen, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_PENDING, 0u32, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u64>(base + TH_OFF_USER_WAKE_GEN, gen, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_W, w.to_u32() + 1u32, std.sync.Ordering.SeqCst)
+        std.rt.atomic_store_at<u32>(state_a, TH_WAKE_OPEN, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32_raw(state_a)
+        (gen, 0i32, TH_WAKE_OPEN)
+    }
+}
+
+/// Atomically transitions `TH_OFF_USER_WAKE_STATE` from `TH_WAKE_OPEN` to `TH_WAKE_CLOSING`,
+/// clearing `GEN` and `W` (`SeqCst`) and stashing the encoded write fd in `TH_OFF_USER_WAKE_CLOSE_W`
+/// for cooperative draining. Returns `TH_WAKE_CLOSING` when this call started closing, or the
+/// observed state otherwise.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted` (`@cold`, direct `@intrinsic`s only).
+@cold
+@overflow(wrap)
+pub fn term_wake_close_begin() -> u32 {
+    let base: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        std.sync.Ordering.Acquire,
+    )
+    if base == 0u64 { return TH_WAKE_CLOSED }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    let (cur, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        state_a,
+        TH_WAKE_OPEN,
+        TH_WAKE_BUSY,
+        std.sync.Ordering.Acquire,
+        std.sync.Ordering.Acquire,
+    )
+    if !won { return cur }
+    std.rt.atomic_store_at<u64>(base + TH_OFF_USER_WAKE_GEN, 0u64, std.sync.Ordering.SeqCst)
+    let raw_w: u32 = std.rt.atomic_swap_at<u32>(base + TH_OFF_USER_WAKE_W, 0u32, std.sync.Ordering.SeqCst)
+    std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_CLOSE_W, raw_w, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSING, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32_raw(state_a)
+    TH_WAKE_CLOSING
+}
+
+/// Atomically claims the stashed pipe once `TH_OFF_USER_WAKE_IN_FLIGHT == 0` under `TH_WAKE_BUSY`,
+/// resets `R`, `CLOSE_W`, `USER_WATCHED`, and `PENDING`, removes any Darwin `kqueue` watch, closes
+/// both descriptors, and only then publishes `TH_WAKE_CLOSED`. Re-checking `IN_FLIGHT` while holding
+/// `TH_WAKE_BUSY` eliminates ABA against a reopened pipe that entered `TH_WAKE_CLOSING` with an
+/// active [[th_wake]] writer; closing inside the step-uncounted frame before publishing
+/// `TH_WAKE_CLOSED` prevents recoverable `@budget(max_steps)` traps from leaking descriptors or
+/// leaving an untracked Darwin knote, and ensures any concurrent closer observing `TH_WAKE_CLOSED`
+/// returns only after both descriptors are closed. Returns `TH_WAKE_FINISHED` on completion, or the
+/// observed state otherwise.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted` (`@cold`, direct `@intrinsic`s and
+/// `extern service` syscalls only; no loops, no Blood helper calls). Callers must also serialize
+/// this call with [[std.os.term_leave]] and [[std.os.term_abort]] (on Darwin it reads
+/// `TH_OFF_KQ` to call `EV_DELETE` on the cached `kqueue`).
+@cold
+@overflow(wrap)
+pub fn term_wake_close_finish() -> u32 {
+    if std.os.target_os() >= 2u8 { return TH_WAKE_CLOSED }
+    let base: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        std.sync.Ordering.Acquire,
+    )
+    if base == 0u64 { return TH_WAKE_CLOSED }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    let (cur, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        state_a,
+        TH_WAKE_CLOSING,
+        TH_WAKE_BUSY,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.Acquire,
+    )
+    if !won { return cur }
+    if std.rt.atomic_load_at<u32>(base + TH_OFF_USER_WAKE_IN_FLIGHT, std.sync.Ordering.SeqCst) != 0u32 {
+        std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSING, std.sync.Ordering.SeqCst)
+        std.rt.wake_all_u32_raw(state_a)
+        return TH_WAKE_CLOSING
+    }
+    let raw_r: u32 = std.rt.atomic_swap_at<u32>(base + TH_OFF_USER_WAKE_R, 0u32, std.sync.Ordering.AcqRel)
+    let raw_w: u32 = std.rt.atomic_swap_at<u32>(base + TH_OFF_USER_WAKE_CLOSE_W, 0u32, std.sync.Ordering.AcqRel)
+    let raw_uw: u32 = std.rt.atomic_swap_at<u32>(base + TH_OFF_USER_WATCHED, 0u32, std.sync.Ordering.AcqRel)
+    std.rt.atomic_store_at<u32>(base + TH_OFF_USER_WAKE_PENDING, 0u32, std.sync.Ordering.SeqCst)
+    if std.os.target_os() == 1u8 {
+        let raw_kq: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_KQ, std.sync.Ordering.Relaxed)
+        if raw_kq != 0u32 && raw_uw != 0u32 {
+            provide { std.os.KqueueSys } {
+                let change: std.os.Kevent64 = std.os.Kevent64 {
+                    ident: (raw_uw - 1u32).to_u64(),
+                    filter: std.os.EVFILT_READ,
+                    flags: std.os.EV_DELETE,
+                    fflags: 0u32,
+                    data: 0i64,
+                    udata: 0u64,
+                    ext: [0u64; 2],
+                }
+                let receipt: std.os.Kevent64 = std.os.Kevent64 {
+                    ident: 0u64,
+                    filter: 0i16,
+                    flags: 0u16,
+                    fflags: 0u32,
+                    data: 0i64,
+                    udata: 0u64,
+                    ext: [0u64; 2],
+                }
+                let _ = try {
+                    std.os.KqueueSys.kevent64_one(
+                        (raw_kq - 1u32).to_i32(),
+                        change,
+                        1i32,
+                        mut receipt,
+                        0i32,
+                        0u32,
+                        Option.None,
+                    )?
+                } catch {
+                    std.os.Errno { .. } => 0i32,
+                }
+            }
+        }
+    }
+    provide { TermHostPosixSys } {
+        if raw_r != 0u32 { let _ = TermHostPosixSys.close((raw_r - 1u32).to_i32()) }
+        if raw_w != 0u32 { let _ = TermHostPosixSys.close((raw_w - 1u32).to_i32()) }
+    }
+    std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.SeqCst)
+    std.rt.wake_all_u32_raw(state_a)
+    TH_WAKE_FINISHED
+}
+
+@overflow(wrap)
+priv fn th_wake_close_drain(base: u64) {
+    if std.os.target_os() >= 2u8 { return () }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    provide { ThreadSys } {
+        loop {
+            let st: u32 = std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire)
+            if st == TH_WAKE_BUSY {
+                std.rt.park_u32_raw(state_a, TH_WAKE_BUSY)
+                continue
+            }
+            if st != TH_WAKE_CLOSING { return () }
+            if std.rt.atomic_load_at<u32>(base + TH_OFF_USER_WAKE_IN_FLIGHT, std.sync.Ordering.SeqCst) != 0u32 {
+                let _ = ThreadSys.yield_now()
+                continue
+            }
+            let res: u32 = term_wake_close_finish()
+            if res == TH_WAKE_BUSY {
+                std.rt.park_u32_raw(state_a, TH_WAKE_BUSY)
+            } else if res == TH_WAKE_CLOSING {
+                let _ = ThreadSys.yield_now()
+            } else {
+                return ()
+            }
+        }
+    }
+}
+
+/// Opens the single-owner cross-thread wake pipe (isolated from `SIGWINCH`). Serialized with
+/// concurrent [[std.os.term_wake_open]] and [[std.os.term_wake_close]] calls via
+/// `TH_OFF_USER_WAKE_STATE` (cooperatively finishing any in-progress or budget-aborted close).
+/// Wait, leave, and abort (`term_wait_ex*`, [[std.os.term_leave]], [[std.os.term_abort]]) remain
+/// under the single-owner contract; this call is neither async-signal-safe nor `fork(2)`-safe.
+/// Returns `(handle, 0)` with an unforgeable
+/// [[std.os.TermWakeHandle]] on success, or `(inert, -errno)` on failure (`-EBUSY` if already open,
+/// `-ENOSYS` on non-POSIX).
+@overflow(wrap)
+pub fn std.os.term_wake_open() -> (std.os.TermWakeHandle, i32) needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return (std.os.TermWakeHandle.inert(), -std.os.ENOSYS) }
+    // Keep `blood_term_wake` rooted for `term.TermWakeSys.wake`.
+    provide { TermHostSigSys } { if false { let _ = th_wake(0u64) } }
+    let base: u64 = th_ensure_state()
+    if base == 0u64 { return (std.os.TermWakeHandle.inert(), -std.os.ENOMEM) }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    loop {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_a, std.sync.Ordering.Acquire)
+        if st == TH_WAKE_OPEN { return (std.os.TermWakeHandle.inert(), -std.os.EBUSY) }
+        if st == TH_WAKE_CLOSING {
+            th_wake_close_drain(base)
+            continue
+        }
+        if st == TH_WAKE_BUSY {
+            std.rt.park_u32_raw(state_a, TH_WAKE_BUSY)
+            continue
+        }
+        let (gen, err, seen): (u64, i32, u32) = term_wake_open_commit()
+        if gen != 0u64 { return (std.os.TermWakeHandle { gen }, 0i32) }
+        if err != 0i32 { return (std.os.TermWakeHandle.inert(), err) }
+        if seen == TH_WAKE_OPEN { return (std.os.TermWakeHandle.inert(), -std.os.EBUSY) }
+        if seen == TH_WAKE_CLOSING {
+            th_wake_close_drain(base)
+        } else if seen == TH_WAKE_BUSY {
+            std.rt.park_u32_raw(state_a, TH_WAKE_BUSY)
+        }
+    }
+}
+
+/// Closes the cross-thread wake pipe after draining every concurrent [[th_wake]] call
+/// so no late writer can touch a reused descriptor or raise `SIGPIPE`. Serialized with
+/// concurrent [[std.os.term_wake_open]] and [[std.os.term_wake_close]] calls via
+/// `TH_OFF_USER_WAKE_STATE` (and completes any prior budget-aborted close). Wait, leave, and abort
+/// (`term_wait_ex*`, [[std.os.term_leave]], [[std.os.term_abort]]) remain under the single-owner
+/// contract; this call is neither async-signal-safe nor `fork(2)`-safe.
+@overflow(wrap)
+pub fn std.os.term_wake_close() -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let base: u64 = th_get_state()
+    if base == 0u64 { return 0i32 }
+    let state_a: u64 = base + TH_OFF_USER_WAKE_STATE
+    loop {
+        let st: u32 = term_wake_close_begin()
+        if st == TH_WAKE_CLOSED { return 0i32 }
+        if st == TH_WAKE_BUSY {
+            std.rt.park_u32_raw(state_a, TH_WAKE_BUSY)
+            continue
+        }
+        if st == TH_WAKE_OPEN { continue }
+        th_wake_close_drain(base)
+        return 0i32
+    }
+}
+/// Lock-free, async-signal-safe, 1-bit coalesced wake hook for [[std.os.term_wait_ex]], bound
+/// by `pkg/terminal`'s `term.TermWakeSys.wake` (`= "blood_term_wake"`). Ignores stale or zero
+/// generations and is safe concurrently with [[std.os.term_wake_close]]. Returns `0` immediately
+/// when `gen == 0`, when `ROOT_TERM_STATE == 0`, or on non-POSIX targets.
+@c_fn("blood_term_wake", signal_safe: true)
+@overflow(wrap)
+priv fn th_wake(gen: u64) -> i32 needs { TermHostSigSys } {
+    if std.os.target_os() != 0u8 {
+        if std.os.target_os() != 1u8 { return 0i32 }
+    }
+    if gen == 0u64 { return 0i32 }
+    let base: u64 = std.rt.atomic_load_at<u64>(
+        rt_root_addr<RtRoot>() + ROOT_TERM_STATE,
+        std.sync.Ordering.Acquire,
+    )
+    if base == 0u64 { return 0i32 }
+    let errno_ptr: Option<ThErrnoPtr> = if std.os.target_os() == 0u8 {
+        TermHostSigSys.linux_errno()
+    } else if std.os.target_os() == 1u8 {
+        TermHostSigSys.darwin_errno()
+    } else {
+        Option.None
+    }
+    let errno_addr: u64 = match errno_ptr {
+        Option.Some(p) => p.addr,
+        Option.None => 0u64,
+    }
+    let saved: u32 = if errno_addr != 0u64 {
+        std.rt.atomic_load_at<u32>(errno_addr, std.sync.Ordering.Relaxed)
+    } else {
+        0u32
+    }
+    let _ = std.rt.atomic_fetch_add_at<u32>(base + TH_OFF_USER_WAKE_IN_FLIGHT, 1u32, std.sync.Ordering.SeqCst)
+    let raw_fd: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_USER_WAKE_W, std.sync.Ordering.SeqCst)
+    let cur: u64 = std.rt.atomic_load_at<u64>(base + TH_OFF_USER_WAKE_GEN, std.sync.Ordering.SeqCst)
+    if raw_fd != 0u32 && cur == gen && std.rt.atomic_swap_at<u32>(base + TH_OFF_USER_WAKE_PENDING, 1u32, std.sync.Ordering.SeqCst) == 0u32 {
+        let fd: i32 = (raw_fd - 1u32).to_i32()
+        loop {
+            let wrote: i64 = TermHostSigSys.write_byte(fd, ThByte { value: 1u8 }, 1u64)
+            if wrote >= 0i64 { break }
+            let code: i32 = if errno_addr != 0u64 {
+                std.rt.atomic_load_at<u32>(errno_addr, std.sync.Ordering.Relaxed).to_i32()
+            } else {
+                0i32
+            }
+            if code != std.os.EINTR { break }
+        }
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(base + TH_OFF_USER_WAKE_IN_FLIGHT, 1u32, std.sync.Ordering.SeqCst)
+    if errno_addr != 0u64 {
+        std.rt.atomic_store_at<u32>(errno_addr, saved, std.sync.Ordering.Relaxed)
+    }
+    0i32
+}
+
+/// Restores the saved `SIGWINCH` disposition, drains any in-flight `SIGWINCH` handler before
+/// closing the wake pipe, drops the cached Darwin `kqueue`, and flushes unread input if `input`
+/// refers to a terminal. Single-owner teardown: callers must serialize this call with
+/// [[std.os.term_enter]], waits (`term_wait*`), wake-pipe lifecycle ([[std.os.term_wake_open]],
+/// [[std.os.term_wake_close]], [[std.rt.term_wake_close_finish]]), and each other (on Darwin,
+/// `TH_OFF_KQ` teardown closes the cached `kqueue` outside `th_unwatch_size`'s state CAS while
+/// `term_wake_close_finish` issues `EV_DELETE` on it); it neither waits on nor joins an in-progress
+/// `BUSY`/`CLOSING` resize-watch transition.
+@overflow(wrap)
+pub fn std.os.term_leave(input: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    provide { TermHostPosixSys } {
+        let base: u64 = th_get_state()
+        if base != 0u64 {
+            th_unwatch_size(base)
+            if std.os.target_os() == 1u8 {
+                let kq: i32 = th_get_fd(base, TH_OFF_KQ)
+                th_close_and_reset_kq(base, kq)
+                th_store_u32(base, TH_OFF_KQ_REFUSED, 0u32)
+            }
+        }
+        if input >= 0i32 && TermHostPosixSys.isatty(input) != 0i32 {
+            let _ = TermHostPosixSys.tcflush(input, TH_TCIFLUSH)
+        }
+    }
+    0i32
+}
+
+/// Entry rollback: releases `SIGWINCH`/wake/kqueue state and delegates bounded abnormal-exit
+/// rollback through [[std.os.TermExitBridge]]. Single-owner teardown: callers must serialize
+/// this call with [[std.os.term_enter]], waits (`term_wait*`), wake-pipe lifecycle
+/// ([[std.os.term_wake_open]], [[std.os.term_wake_close]], [[std.rt.term_wake_close_finish]]), and
+/// each other (on Darwin, `TH_OFF_KQ` teardown closes the cached `kqueue` outside
+/// `th_unwatch_size`'s state CAS while `term_wake_close_finish` issues `EV_DELETE` on it); it
+/// neither waits on nor joins an in-progress `BUSY`/`CLOSING` resize-watch transition.
+pub fn std.os.term_abort() -> i32 needs { std.os.Libc, std.os.TermExitBridge } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let _ = std.os.term_leave(-1i32)
+    std.os.TermExitBridge.abort_enter()
+}
+
+/// Verifies both descriptors are TTYs, enters raw mode via [[std.os.TermExitBridge]], and
+/// installs the `SIGWINCH` wake pipe (rolling back via [[std.os.term_abort]] on failure).
+/// When `th_watch_size` returns `EBUSY`, calls `TermExitBridge.abort_enter()` alone instead
+/// of `std.os.term_abort()` so it does not tear down an active owner's watch pipe; other
+/// non-zero errors still call `std.os.term_abort()`.
+pub fn std.os.term_enter(input: i32, output: i32) -> i32 needs { std.os.Libc, std.os.TermExitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let both_tty: bool = provide { TermHostPosixSys } {
+        TermHostPosixSys.isatty(input) != 0i32 && TermHostPosixSys.isatty(output) != 0i32
+    }
+    if !both_tty { return -TH_ENOTTY }
+    let raw_err: i32 = std.os.TermExitBridge.enter_raw(input, output)
+    if raw_err != 0i32 { return -raw_err }
+    let base: u64 = th_ensure_state()
+    if base == 0u64 {
+        let _ = std.os.term_abort()
+        return -std.os.ENOMEM
+    }
+    let err: i32 = th_watch_size(base)
+    if err == std.os.EBUSY {
+        let _ = std.os.TermExitBridge.abort_enter()
+    } else if err != 0i32 {
+        let _ = std.os.term_abort()
+    }
+    -err
+}
+
+priv fn th_poll_once(mut batch: std.os.PollBatch, timeout_ms: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_ms)?
+    } catch {
+        std.os.Errno { code } => -code,
+    }
+}
+
+/// Single-descriptor POSIX `poll(2)` returning the ready count (`>= 0`) or `-errno`.
+/// Blocking calls (`timeout_ms != 0`) hand off the caller's runnable token via
+/// [[enter_blocking]] and slice by [[pool_host_wait_slice_ns]] when no rescue thread is active.
+pub fn std.os.term_poll(fd: i32, events: i16, timeout_ms: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let batch: std.os.PollBatch = std.os.poll_batch(fd, events)
+    if timeout_ms == 0i32 { return th_poll_once(mut batch, 0i32) }
+    let tok: BlockToken = enter_blocking(BlockKind.Syscall)
+    defer exit_blocking(tok)
+    if pool_host_wait_slice_ns() == 0u64 {
+        return th_poll_once(mut batch, timeout_ms)
+    }
+    if timeout_ms < 0i32 {
+        loop {
+            let s: u64 = pool_host_wait_slice_ns()
+            let cap: i32 = if s == 0u64 { -1i32 } else { th_ns_to_poll_ms(th_clamp_ns_i64(s)) }
+            let rc: i32 = th_poll_once(mut batch, cap)
+            if rc != 0i32 || cap < 0i32 { return rc }
+            pool_block_hint()
+        }
+    }
+    let budget_ms: u64 = timeout_ms.to_u64()
+    let deadline: u64 = add_sat_u64(std.rt.monotonic_ns(), budget_ms * TH_NS_PER_MS.to_u64())
+    loop (polled: bool = false, rem_left_ms: u64 = budget_ms) {
+        let s: u64 = pool_host_wait_slice_ns()
+        let now: u64 = std.rt.monotonic_ns()
+        let clock_rem: u64 = if now >= deadline { 0u64 } else { deadline - now }
+        let clock_ms: u64 = if clock_rem == 0u64 { 0u64 } else { th_ns_to_poll_ms(th_clamp_ns_i64(clock_rem)).to_u64() }
+        let rem_ms: u64 = if clock_ms < rem_left_ms { clock_ms } else { rem_left_ms }
+        if rem_ms == 0u64 {
+            return if polled { 0i32 } else { th_poll_once(mut batch, 0i32) }
+        }
+        let left_ms: i32 = rem_ms.to_i32()
+        let step: i32 = if s != 0u64 {
+            let cap: i32 = th_ns_to_poll_ms(th_clamp_ns_i64(s))
+            if cap < left_ms { cap } else { left_ms }
+        } else { left_ms }
+        let rc: i32 = th_poll_once(mut batch, step)
+        if rc != 0i32 { return rc }
+        if step < left_ms {
+            pool_block_hint()
+            continue(true, sub_sat_u64(rem_left_ms, step.to_u64()))
+        }
+        return 0i32
+    }
+}
+
+/// Waits up to `ns` nanoseconds (`< 0` forever, `0` poll once) for input on `fd` or a window-size
+/// change/resume tied to `(owner_in, owner_out)`.
+pub fn std.os.term_wait_for(fd: i32, owner_in: i32, owner_out: i32, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    if fd < 0i32 { return -std.os.EBADF }
+    std.os.th_wait_inner(fd, -1i32, false, owner_in, owner_out, ns)
+}
+
+/// Waits up to `ns` nanoseconds for input on `fd` or a window-size change/resume.
+pub fn std.os.term_wait(fd: i32, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    if fd < 0i32 { return -std.os.EBADF }
+    std.os.th_wait_inner(fd, -1i32, false, -1i32, -1i32, ns)
+}
+
+/// Extended wait covering optional `fd`, `SIGWINCH`, the user-wake pipe, and optional `extra_fd`,
+/// tied to `(owner_in, owner_out)`.
+pub fn std.os.term_wait_ex_for(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let base: u64 = th_get_state()
+    let user_r: i32 = if base != 0u64 { th_get_fd_acq(base, TH_OFF_USER_WAKE_R) } else { -1i32 }
+    let wake_r: i32 = if base != 0u64 { th_get_fd(base, TH_OFF_WAKE_R) } else { -1i32 }
+    if fd < 0i32 && extra_fd < 0i32 && user_r < 0i32 && wake_r < 0i32 { return -std.os.EBADF }
+    std.os.th_wait_inner(fd, extra_fd, true, owner_in, owner_out, ns)
+}
+
+/// Extended wait covering optional `fd`, `SIGWINCH`, the user-wake pipe, and optional `extra_fd`.
+pub fn std.os.term_wait_ex(fd: i32, extra_fd: i32, ns: i64) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let base: u64 = th_get_state()
+    let user_r: i32 = if base != 0u64 { th_get_fd_acq(base, TH_OFF_USER_WAKE_R) } else { -1i32 }
+    let wake_r: i32 = if base != 0u64 { th_get_fd(base, TH_OFF_WAKE_R) } else { -1i32 }
+    if fd < 0i32 && extra_fd < 0i32 && user_r < 0i32 && wake_r < 0i32 { return -std.os.EBADF }
+    std.os.th_wait_inner(fd, extra_fd, true, -1i32, -1i32, ns)
+}
+
+/// Queries `fd` for visible character-cell (and POSIX pixel) dimensions: `TIOCGWINSZ` (retrying
+/// `EINTR`) on POSIX, and `GetConsoleScreenBufferInfo` (`srWindow`; `CONOUT$` for validated
+/// console input handles, zero pixels) on Windows. Fails `std.os.Errno` (`ENOSYS` on Wasm; on
+/// Windows, `EBADF`, `EACCES` for console handles without read access, `ENOTTY`, or `EIO` for
+/// negative or inverted `srWindow` coordinates; on POSIX, the underlying `errno`).
+pub fn std.os.term_winsize(fd: i32) -> std.sys.Winsize needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return std.rt.win_tty_winsize(fd)?
+    }
+    if std.os.target_os() >= 2u8 { fail std.os.Errno { code: std.os.ENOSYS } }
+    let val: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    loop {
+        let got: std.os.Attempt<std.sys.Winsize> = try {
+            let _ = std.os.Libc.ioctl(fd, std.os.TIOCGWINSZ, mut val)?
+            std.os.Attempt.Done { value: th_unpack_winsize(val) }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(ws) { break ws } else { continue }
+    }
+}
+
+/// Single non-retrying write with thread-local `SIGPIPE` blocking and draining (delegating owned
+/// terminal descriptors through [[std.os.TermExitBridge]]). Returns bytes written or `-errno`.
+pub fn std.os.term_write_once(fd: i32, buf: [u8]) -> i64 needs { std.os.Libc, std.os.TermExitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS.to_i64() }
+    if buf.len == 0u64 { return 0i64 }
+    if fd < 0i32 || th_slice_ptr(buf) == 0u64 { return -std.os.EBADF.to_i64() }
+    let (owned_rc, handled) = std.os.TermExitBridge.write_owned_once(fd, buf)
+    if handled != 0i32 { return owned_rc }
+    provide { TermHostPosixSys } {
+        let set: std.sys.SigSet = std.sys.SigSet { words: [TH_SIGPIPE_BIT, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let pending: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let blocked: bool = TermHostPosixSys.pthread_sigmask(std.sys.SIG_BLOCK, set, mut old) == 0i32
+        let had: bool = blocked && TermHostPosixSys.sigpending(mut pending) == 0i32 && (pending.words[0] & TH_SIGPIPE_BIT) != 0u64
+        let n: i64 = TermHostPosixSys.write_raw(fd, buf)
+        let saved: i32 = if n < 0i64 { th_read_errno() } else { 0i32 }
+        if blocked {
+            th_drain_sigpipe(set, had, saved == std.os.EPIPE, n > 0i64 && n.to_u64() < buf.len)
+            let dummy: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+            let _ = TermHostPosixSys.pthread_sigmask(std.sys.SIG_SETMASK, old, mut dummy)
+        }
+        if n < 0i64 { -saved.to_i64() } else { n }
+    }
+}
+
+/// Single non-retrying read (delegating owned terminal descriptors through
+/// [[std.os.TermExitBridge]]). Returns bytes read or `-errno` (falling back to `-EIO` if `errno == 0`).
+pub fn std.os.term_read_once(fd: i32, mut buf: [u8]) -> i64 needs { std.os.Libc, std.os.TermExitBridge } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS.to_i64() }
+    if buf.len == 0u64 { return 0i64 }
+    if fd < 0i32 || th_slice_ptr(buf) == 0u64 { return -std.os.EBADF.to_i64() }
+    let (owned_rc, handled) = std.os.TermExitBridge.read_owned_once(fd, mut buf)
+    if handled != 0i32 { return owned_rc }
+    provide { TermHostPosixSys } {
+        let n: i64 = TermHostPosixSys.read_raw(fd, mut buf)
+        if n < 0i64 {
+            let saved: i32 = th_read_errno()
+            let code: i32 = if saved == std.os.EAGAIN {
+                std.os.EAGAIN
+            } else if saved != 0i32 {
+                saved
+            } else {
+                std.os.EIO
+            }
+            return -code.to_i64()
+        }
+        n
+    }
+}

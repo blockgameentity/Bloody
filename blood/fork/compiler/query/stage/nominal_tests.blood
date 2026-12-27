@@ -1,0 +1,330 @@
+namespace blood.query;
+
+/// Inspect actual memo ordinals, not just the amount of work a change did.
+priv fn shell_reads(mut cs: QuerySession, req: QueryRequest, reader: blood_core.DefId, phase: blood_core.Phase, nominal: blood_core.DefId) -> (bool, bool) needs { std.sys.Fs } fails { CacheFault, NotFound } {
+    let word = cs.reader.cache.ordinals.task(member_product(nominal, .Contract))?
+    let probe = blood_core.Probe { domain: req.domains.at(phase), product: member_product(reader, phase) }
+    let memo = read_memo(mut cs.reader.cache, probe)? ?? fail NotFound {}
+    let signature = false
+    let fields = false
+    for ordinal in memo.reads {
+        let .Output { task, facet, .. } = cs.reader.cache.ordinals.observation(ordinal)? else { continue }
+        if task.to_u64() != word { continue }
+        if facet is .Signature { signature = true }
+        if facet is .Fields { fields = true }
+    }
+    (signature, fields)
+}
+
+priv fn shell_ids(mut cs: QuerySession) -> Map<str, blood_core.DefId> needs { std.sys.Fs } {
+    let ids = Map.new<str, blood_core.DefId>()
+    for answer in cs.result.answers {
+        let .Member(id) = answer.product.subject else { continue }
+        if cs.binding(id) is .Some(name) { ids.insert(name.label.clone(), id) }
+    }
+    ids
+}
+
+test "nominal shell: a thousand functions observe the field edit only at the 51 readers" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            req.workers = 4
+            let body = ""
+            for i in 0..212 { body.push("fn carry$i(x: SpanShared) -> SpanShared { x }\n") }
+            for i in 0..51 { body.push("fn read$i(x: SpanShared) -> u64 { x.a }\n") }
+            for i in 0..737 { body.push("fn independent$i() -> u64 { $i }\n") }
+            let cold = real_check("struct SpanShared { a: u64, b: u64 }\n$body", req)?
+            assert cold.is_clean() && cold.ledger().checks == 1001
+            let ids = shell_ids(mut cold)
+            let target = ids.get_cloned("SpanShared") ?? fail NotFound {}
+            let phases: Vec<blood_core.Phase> = [.Contract, .Check, .Access]
+            for i in 0..212 {
+                let id = ids.get_cloned("carry$i") ?? fail NotFound {}
+                for phase in phases {
+                    let (signature, fields) = shell_reads(mut cold, req, id, phase, target)?
+                    assert signature && !fields
+                }
+            }
+            for i in 0..51 {
+                let id = ids.get_cloned("read$i") ?? fail NotFound {}
+                let (signature, fields) = shell_reads(mut cold, req, id, .Check, target)?
+                assert signature && fields
+            }
+            let warm = real_check("struct SpanShared { a: u64, b: u64, hidden: bool = false }\n$body", req)?
+            assert warm.is_clean() && warm.ledger().checks == 52 && warm.ledger().rebuilds == 0
+            for i in 0..212 {
+                let id = ids.get_cloned("carry$i") ?? fail NotFound {}
+                for phase in phases { assert !warm.reader.wave.produced.contains(member_product(id, phase)) }
+            }
+            for i in 0..51 {
+                let id = ids.get_cloned("read$i") ?? fail NotFound {}
+                assert warm.reader.wave.produced.contains(member_product(id, .Check))
+            }
+        }
+    }
+}
+
+/// Changing only a field can introduce an escaping loan. A green caller
+/// before the edit is not permission to reuse that caller after the edit.
+test "nominal shell: view and slice fields invalidate forwarding proofs and retain loan paths" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let head = "struct Vec<T> { items: buf<T> }\n"
+            let body = "fn carry(x: BorrowHolder) -> BorrowHolder { x }\n"
+            let green = real_check("${head}struct BorrowHolder { v: u64 }\n$body", req)?
+            assert green.is_clean()
+            let ids = shell_ids(mut green)
+            let holder = ids.get_cloned("BorrowHolder") ?? fail NotFound {}
+            let carry = ids.get_cloned("carry") ?? fail NotFound {}
+            let borrow = "${head}struct BorrowHolder { v: view Vec<u64> }\n"
+            let edit = real_check("$borrow$body", req)?
+            assert edit.is_clean() && edit.reader.wave.produced.contains(member_product(carry, .Check))
+            let (_, check) = shell_reads(mut edit, req, carry, .Check, holder)?
+            let (_, access) = shell_reads(mut edit, req, carry, .Access, holder)?
+            assert check && access
+            let slice = "struct SliceHolder { s: [u8] }\n"
+            let pair = "struct Pair<T> { x: T, y: T }\n"
+            let bad = [
+                "${borrow}fn carry(x: BorrowHolder) -> BorrowHolder from {} { x }"
+                "${slice}fn carry(x: SliceHolder) -> SliceHolder from {} { x }"
+                "${pair}fn carry(x: Pair<[u8]>) -> Pair<[u8]> from {} { x }"
+            ]
+            for source in bad {
+                let reject = real_check(source, req)?
+                assert !reject.is_clean() && reject.result.issues.len() != 0
+                let fault = decode_answer<blood.drive_core.Fault>(reject.result.issues[0].fault)?
+                assert fault.why is .Rejected { diags } && diags[0].code is .ViewEscapes
+            }
+        }
+    }
+}
+
+test "nominal shell: generic roles preserve owner moves and refuse a second use" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let head = "struct Vec<T> { items: buf<T> }\nstruct Pair<T> { x: T, y: T }\n"
+            let ty = "Pair<Vec<u64>>"
+            let pass = real_check("${head}fn carry(move x: $ty) -> $ty { move x }", req)?
+            assert pass.is_clean()
+            let ids = shell_ids(mut pass)
+            let pair = ids.get_cloned("Pair") ?? fail NotFound {}
+            let id = ids.get_cloned("carry") ?? fail NotFound {}
+            let phases: Vec<blood_core.Phase> = [.Check, .Access]
+            for phase in phases {
+                let (shell, fields) = shell_reads(mut pass, req, id, phase, pair)?
+                assert shell && !fields
+            }
+            let read = real_check("${head}fn carry(x: $ty) -> $ty { x }", req)?
+            assert !read.is_clean() && read.result.issues.len() != 0
+            let fault = decode_answer<blood.drive_core.Fault>(read.result.issues[0].fault)?
+            assert fault.why is .Rejected { diags } && diags[0].code is .MovedReadParam
+            let twice = real_check("${head}fn twice(move x: $ty) -> ($ty, $ty) { (move x, move x) }", req)?
+            assert !twice.is_clean() && twice.result.issues.len() != 0
+            let second = decode_answer<blood.drive_core.Fault>(twice.result.issues[0].fault)?
+            assert second.why is .Rejected { diags } && diags[0].code is .UseAfterMove
+        }
+    }
+}
+
+/// Full fields and their summary must answer all ownership and worker
+/// crossing questions the same way. Use independent arenas and memos.
+priv fn nominal_oracle(move env: blood.Sigs) -> Vec<u8> fails { blood.Unsupported } {
+    let types = blood.Types { nodes: [.Named { slot: blood.SlotPath { slots: [0] }, args: [] }] }
+    let ctx = blood.own.type_ctx_new(blood.zero_hash(), move types, move env, [])
+    let grants = blood.own.type_grants_of(ctx)
+    let m = blood.own.type_memo_new()
+    let root: Vec<blood.own.StackFrame> = [blood.own.StackFrame { id: 0, q: .Portable, guards: 0 }]
+    let queries: Vec<blood.own.TypeQ> = [.Kind, .Copy, .Linear, .Reference, .HasStr, .HasParam, .OwnsNonText, .OwnsElements, .ImplicitCopy, .InlineCell, .Packet]
+    let out: Vec<u8> = []
+    let ty: blood.TyId = blood.Ordinal.of(0)
+    let tq = blood.own.TypeQuery.new()
+    for q in queries {
+        out.push(blood.own.TypeQuery.basic(mut tq, grants, ctx.types, ctx.env, q, ty)?)
+    }
+    let crossing: Vec<blood.own.CrossingQ> = [.Portable, .Shareable, .Scoped]
+    for q in crossing {
+        let bounds: Vec<blood.SlotBound> = []
+        out.push(blood.own.tm_walk_crossing(ctx, 0, q, mut m, mut bounds, root, 0, ty, 0, 0)?.value)
+        assert bounds.len() == 0
+    }
+    out
+}
+
+test "nominal shell: compare all structural answers including a non-Shareable std.Pinned field" {
+    let (fence, probe) = spine_probe()
+    let id = blood_core.DefId { hi: 23, lo: 1 }
+    let pin = blood_core.DefId { hi: 23, lo: 2 }
+    let pinned = spine_row(as_lineage(pin), .Struct { origin: blood.own.STD_PINNED_ORIGIN, fields: [], ownership: .Copy })
+    let env = blood.Sigs.empty()
+    let at = env.push_instance(pinned.def_hash, pinned.sig, [])
+    env.slot.push(at)
+    let parent = blood.own.nominal_shell_facts(pinned.sig, env, [], true)
+    let pin_outputs = sig_outputs(move pinned, parent.clone(), false)
+    let deps: Vec<Option<blood.NominalShellFacts>> = [.Some(parent)]
+    let leaf: blood.TyId = blood.Ordinal.of(0)
+    let cases: Vec<Vec<blood.TyNode>> = [
+        [.Int { signed: false, bits: 64 }]
+        [.Str]
+        [.Str, .Buf { elem: leaf }]
+        [.Bool, .Array { elem: leaf, len: 0 }]
+        [.Bool, .Tuple { items: [leaf, leaf] }]
+        [.Named { slot: blood.SlotPath { slots: [0] }, args: [] }]
+    ]
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    r.settled.insert(member_product(pin, .Contract), move pin_outputs)
+    for i in 0..cases.len() {
+        WaveRecorder.retry(mut r)
+        r.memo = FrontMemo {}
+        let ty: blood.TyId = blood.Ordinal.of(cases[i].len() - 1)
+        let field = blood.SigField { name: "v", ty, has_default: false, private: false }
+        let origin = blood.NominalOrigin { a: 1, b: 2 }
+        let node: blood.SigNode = if i == 4 {
+            .Enum { origin, ownership: .Copy, variants: [blood.SigVariant { name: "Pair", fields: [field] }] }
+        } else { .Struct { origin, ownership: .Affine, fields: [field] } }
+        let row = spine_row(as_lineage(id), move node)
+        row.sig.types.nodes = cases[i].clone()
+        if i == 5 { row.edges.push(.Some(as_lineage(pin))) }
+        let facts = blood.own.nominal_shell_facts(row.sig, env, deps, false)
+        r.settled.insert(member_product(id, .Contract), sig_outputs(move row, move facts, false))
+        let slots: Vec<Option<blood_core.DefId>> = [.Some(id)]
+        let types = blood.Types { nodes: [.Named { slot: blood.SlotPath { slots: [0] }, args: [] }] }
+        let applications = value_applications(mut r, types, [.Some(as_lineage(id))])?
+        WaveRecorder.retry(mut r)
+        let summary = SigsView { applications, dispatch_names: false }
+        SigsView.slots(mut summary, mut r, slots)?
+        SigsView.complete(mut summary, mut r)?
+        assert summary.env.shell(0) is .Some(_) && r.reads.len() == 1
+        let answers = nominal_oracle(SigsView.finish(move summary))?
+        let full = SigsView { dispatch_names: false }
+        SigsView.slots(mut full, mut r, slots)?
+        SigsView.complete(mut full, mut r)?
+        assert answers == nominal_oracle(SigsView.finish(move full))?
+        assert answers[12] == (if i == 5 { 1u8 } else { 0u8 })
+    }
+}
+
+test "nominal shell: missing and misattributed Fields poison even a caught read" {
+    let (fence, probe) = spine_probe()
+    let a = blood_core.DefId { hi: 73, lo: 1 }
+    let b = blood_core.DefId { hi: 73, lo: 2 }
+    let key = output_key(member_product(a, .Contract), .Fields)
+    let wrong = spine_row(as_lineage(b), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let corrupt: Vec<Option<blood_core.Answer>> = [.None, .Some(.Ready([1, 2, 3])), .Some(.Ready(blood_core.packed(wrong)))]
+    for answer in corrupt {
+        let r = WaveRecorder { at: fence.head, product: probe.product }
+        r.outputs.insert(key, answer.clone())
+        assert (try FrontReads.fields(mut r, a)) is .Err(.Inconsistent)
+        assert r.invalid && !r.memo.fields.contains(a)
+        let out = blood_core.Output { facet: .TypedCore, answer: .Ready([]) }
+        assert (try WaveRecorder.finish(move r, fence, probe, [out])) is .Err(.Inconsistent)
+    }
+}
+
+test "nominal shell: value_applications poisons on a special-origin LayoutHeader mismatch" {
+    let (fence, probe) = spine_probe()
+    let a = blood_core.DefId { hi: 74, lo: 1 }
+    let s = blood_core.DefId { hi: 74, lo: 2 }
+    let types = blood.Types {
+        nodes: [
+            .Named { slot: blood.SlotPath { slots: [0] }, args: [] }
+            .Named { slot: blood.SlotPath { slots: [1] }, args: [] }
+        ]
+    }
+    let slots: Vec<Option<blood.ingest.Lineage>> = [.Some(as_lineage(a)), .Some(as_lineage(s))]
+    let shell = spine_row(as_lineage(s), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let facts = blood.NominalShellFacts { flags: blood.SHELL_IS_SPECIAL_ORIGIN, param_roles: [] }
+    let bad = spine_row(as_lineage(s), .Enum { origin: blood.NominalOrigin { a: 1, b: 2 }, ownership: .Copy, variants: [] })
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    r.outputs.insert(output_key(member_product(s, .Contract), .Signature), .Some(sig_outputs(shell, facts, false)[0].answer.clone()))
+    r.outputs.insert(output_key(member_product(s, .Contract), .Fields), .Some(.Ready(blood_core.packed(bad))))
+    assert (try value_applications(mut r, types, slots)) is .Err(.Inconsistent)
+    assert r.invalid && r.demands.len() == 1
+
+    let single = blood.Types { nodes: [.Named { slot: blood.SlotPath { slots: [0] }, args: [] }] }
+    let shell2 = spine_row(as_lineage(s), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let facts2 = blood.NominalShellFacts { flags: blood.SHELL_IS_SPECIAL_ORIGIN, param_roles: [] }
+    let bad2 = spine_row(as_lineage(s), .Enum { origin: blood.NominalOrigin { a: 1, b: 2 }, ownership: .Copy, variants: [] })
+    let r2 = WaveRecorder { at: fence.head, product: probe.product }
+    r2.outputs.insert(output_key(member_product(s, .Contract), .Signature), .Some(sig_outputs(shell2, facts2, false)[0].answer.clone()))
+    r2.outputs.insert(output_key(member_product(s, .Contract), .Fields), .Some(.Ready(blood_core.packed(bad2))))
+    assert (try value_applications(mut r2, single, [.Some(as_lineage(s))])) is .Err(.Inconsistent)
+    assert r2.invalid && r2.demands.len() == 0
+}
+
+test "sig_follow poisons on shell-vs-fields LayoutHeader mismatch" {
+    let (fence, probe) = spine_probe()
+    let a = blood_core.DefId { hi: 74, lo: 3 }
+    let own = blood_core.DefId { hi: 74, lo: 4 }
+    let shell = spine_row(as_lineage(a), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let facts = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: [] }
+    let bad = spine_row(as_lineage(a), .Enum { origin: blood.NominalOrigin { a: 1, b: 2 }, ownership: .Copy, variants: [] })
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    r.outputs.insert(output_key(member_product(a, .Contract), .Signature), .Some(sig_outputs(shell, facts, false)[0].answer.clone()))
+    r.outputs.insert(output_key(member_product(a, .Contract), .Fields), .Some(.Ready(blood_core.packed(bad))))
+    let arena = SigArena {}
+    assert (try sig_follow(mut arena, mut r, a, own, true)) is .Err(.Inconsistent)
+    assert r.invalid && r.demands.len() == 0
+    let out = blood_core.Output { facet: .TypedCore, answer: .Ready([]) }
+    assert (try WaveRecorder.finish(move r, fence, probe, [out])) is .Err(.Inconsistent)
+
+    let shell2 = spine_row(as_lineage(a), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let facts2 = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: [] }
+    let good = spine_row(as_lineage(a), .Struct { origin: blood.STD_VEC_ORIGIN, fields: [], ownership: .Affine })
+    let r2 = WaveRecorder { at: fence.head, product: probe.product }
+    r2.outputs.insert(output_key(member_product(a, .Contract), .Signature), .Some(sig_outputs(shell2, facts2, false)[0].answer.clone()))
+    r2.outputs.insert(output_key(member_product(a, .Contract), .Fields), .Some(.Ready(blood_core.packed(good))))
+    let arena2 = SigArena {}
+    assert (try sig_follow(mut arena2, mut r2, a, own, true)) is .Ok(_)
+    assert !r2.invalid
+}
+
+test "k2 check rejects a standalone @repr(C, union) with a non-plain member and accepts a plain one" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let good = real_check("@repr(C, union) struct Good { a: u64, b: f64 }", req)?
+            assert good.is_clean()
+            let bad = real_check("@repr(C, union) struct Bad { raw: [u64; 3], s: str }", req)?
+            assert !bad.is_clean() && bad.result.issues.len() != 0
+            let fault = decode_answer<blood.drive_core.Fault>(bad.result.issues[0].fault)?
+            assert fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .UnsupportedType
+        }
+    }
+}
+
+test "k2 check accepts self-referential Ptr/MutPtr @repr(C, union) and rejects non-plain or by-value cycles" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let ptr = "@repr(transparent) struct Ptr<T> { priv addr: u64 }\n@repr(transparent) struct MutPtr<T> { priv addr: u64 }\n"
+            let ok = real_check("${ptr}@repr(C, union) struct FreeNode { next: Ptr<FreeNode>, mut_next: MutPtr<FreeNode>, bits: u64 }", req)?
+            assert ok.is_clean()
+            let bad = real_check("${ptr}@repr(C, union) struct BadFree { next: Ptr<BadFree>, s: str }", req)?
+            assert !bad.is_clean() && bad.result.issues.len() != 0
+            let bad_fault = decode_answer<blood.drive_core.Fault>(bad.result.issues[0].fault)?
+            assert bad_fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .UnsupportedType
+            let inf = real_check("@repr(C, union) struct InfU { x: InfU, y: u64 }", req)?
+            assert !inf.is_clean() && inf.result.issues.len() != 0
+            let inf_fault = decode_answer<blood.drive_core.Fault>(inf.result.issues[0].fault)?
+            assert inf_fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .UnsupportedType
+        }
+    }
+}

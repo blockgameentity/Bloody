@@ -1,0 +1,681 @@
+/// Closure frame-cover (`MadeScope`, `FrameCover`), `ClosureContract` ceiling checks
+/// (`check_made_rules`..`check_first_class`), and closure CFG/diagnostic local remapping for `check.blood`.
+namespace blood.own;
+
+@derive(Copy)
+priv enum MadeScope { Root, Nested { closure: u32 } }
+@derive(Copy)
+priv enum FrameCover { SameTask, Other }
+
+/// Construction site where a first-class closure is checked by `check_made_rules`.
+@derive(Copy)
+priv struct MadeSite {
+    priv root: view blood.cfg.Cfg
+    priv maker: view blood.cfg.Cfg
+    priv made: blood.cfg.OpId
+    priv scope: MadeScope
+}
+
+/// True when `made` (`Op.Closure { dst, captures }`) is consumed solely by one `Task`-returning
+/// call whose `ScopeFrame` argument resolves to the same path as `captures[into]` (plus
+/// `into_steps`), so `flow_task_holders` already deposits every capture's loans onto that frame.
+priv fn check_closure_on_same_frame(maker: blood.cfg.Cfg, domains: BodyDomains, made: blood.cfg.OpId, into: u32, into_steps: Vec<blood.PathStep>) -> bool {
+    let blood.cfg.Op.Closure { dst, captures } = maker.ops.rows[blood.Ordinal.index(made)] else { return false }
+    if into.to_u64() >= captures.len() { return false }
+    let base = flow_canonical_path(maker, domains, flow_path(maker, domains, maker.use_site(captures[into.to_u64()]).place))
+    let into_path = flow_extend(domains, base, into_steps) ?? return false
+    let call_op: Option<blood.cfg.OpId> = Option.None
+    for oi in 0..maker.ops.rows.len() {
+        let oid: blood.cfg.OpId = blood.Ordinal.of(oi)
+        if oid == made { continue }
+        let used = false
+        for t in maker.touches(maker.ops.rows[oi]) {
+            if t.operand is blood.cfg.Operand.Temp { temp } && temp == dst { used = true; break }
+        }
+        if !used { continue }
+        if call_op is Option.Some { return false }
+        call_op = Option.Some(oid)
+    }
+    for blk in maker.blocks.rows {
+        let t_uses = match blk.term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => value == dst
+            blood.cfg.Term.Branch { cond, .. } => cond == dst
+            blood.cfg.Term.Switch { on, .. } => on == dst
+            _ => false
+        }
+        if t_uses { return false }
+    }
+    let Option.Some(cid) = call_op else { return false }
+    let blood.cfg.Op.Call { dst: cdst, args } = maker.ops.rows[blood.Ordinal.index(cid)] else { return false }
+    if blood.Ordinal.index(cdst) >= maker.temps.rows.len() { return false }
+    let ti = blood.Ordinal.index(maker.temp_ty(cdst))
+    if ti >= domains.type_own.len() || !domains.type_own[ti].is_task { return false }
+    for arg in args {
+        if flow_arg_is_scope_frame(maker, domains, arg) && flow_frame_path(maker, domains, arg) is Option.Some(fp) && fp == into_path {
+            return true
+        }
+    }
+    false
+}
+
+/// What a closure used as a value must keep, judged where `at.maker` (`at.root` or one of its
+/// closure bodies) makes it at `at.made`: no formal's borrow kept in a capture, no borrow of a
+/// `mut` or moved formal's own place kept in another formal (`check_formal_leak`), no
+/// same-formal cross-field shift (`check_formal_shift`), no store through a handle or
+/// `ScopeFrame` moved into the closure (`moved_handle_target`), and the ceiling of the
+/// parameter it is passed for, if that parameter writes one.
+priv fn check_made_rules(ctx: CheckBodyCtx, at: MadeSite, body: blood.cfg.Cfg, body_domains: BodyDomains, sig: blood.FactsSig, cap_n: u64, mut out: CheckResult) {
+    let leak_into: Option<u32> = for row in sig.escapes {
+        let covered = at.scope is MadeScope.Root && row.into_param.to_u64() < cap_n
+            && param_has_scope_frame(body, body_domains, row.into_param.to_u64())
+            && check_closure_on_same_frame(at.maker, ctx.domains, at.made, row.into_param, row.into_steps)
+        let cover: FrameCover = if covered { .SameTask } else { .Other }
+        let moved_handle = row.sources.any({ s => !(s.input() is .Some(input) && input == row.into_param) }) && moved_handle_target(ctx.env, body, cap_n, row)
+        if moved_handle || row.sources.any({ s => check_formal_leak(body, sig, cap_n, row.into_param, cover, s) || check_formal_shift(cap_n, row, s) }) {
+            break Option.Some(row.into_param)
+        }
+    } else { Option<u32>.None }
+    let from_closure: Option<u32> = match at.scope { MadeScope.Root => Option<u32>.None, MadeScope.Nested { closure } => Option.Some(closure) }
+    if leak_into is Option.Some(into) {
+        // Read the capture's root local directly from `at.maker`: when `at.scope` is `Nested`,
+        // `at.maker` is an un-remapped closure body sharing `g`'s local ids, while `ctx.domains`
+        // belongs to `g` and would mis-index or trap if fed `at.maker`'s place/path ids.
+        let cap_local: Option<u32> = if into.to_u64() < cap_n && at.maker.ops.rows[blood.Ordinal.index(at.made)] is blood.cfg.Op.Closure { captures } && into.to_u64() < captures.len() {
+            match at.maker.places.rows[blood.Ordinal.index(at.maker.uses.rows[blood.Ordinal.index(captures[into.to_u64()])].place)].root {
+                blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32())
+                _ => Option<u32>.None
+            }
+        } else { Option<u32>.None }
+        out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: at.maker.op_site(at.made), why: Why.Escape { local: cap_local, lender: Option<u32>.None, borrow_op: at.made }, from_closure })
+    }
+    let mut_cap_ret: bool = for exit in sig.result_origins {
+        if exit.any(|row| row.sources.any(|s| check_mut_capture_borrow(body, sig, cap_n, s))) { break true }
+    } else { false }
+    if mut_cap_ret {
+        out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: at.maker.op_site(at.made), why: Why.Ceiling { text: "the closure's result or error borrows a mutable capture, which a later call of the closure can overwrite" }, from_closure })
+    } else {
+        let breach = match check_closure_ceiling(at.root, at.maker, ctx.env, at.made) {
+            ClosureContract.BorrowNothing => check_closure_breach(body, sig, cap_n, false)
+            ClosureContract.AllowCaptures => check_closure_breach(body, sig, cap_n, true)
+            ClosureContract.AllowArgsAndCaptures => Option<str>.None
+        }
+        if breach is Option.Some(text) {
+            out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: at.maker.op_site(at.made), why: Why.Ceiling { text }, from_closure })
+        }
+    }
+}
+
+/// True when `s` borrows a `mut` capture's own `Storage` (or a `Held` referent the closure writes
+/// beneath, e.g. `r[0] = 9; r[0..1]` on a captured `mut [u8]`): handing that borrow out via a
+/// return, error, or `mut` formal lets a second call of the closure invalidate the earlier borrow.
+priv fn check_mut_capture_borrow(body: blood.cfg.Cfg, sig: blood.FactsSig, cap_n: u64, s: blood.OriginSource) -> bool {
+    let Option.Some(input) = s.input() else { return false }
+    let i = input.to_u64()
+    if i >= cap_n || i >= body.locals.rows.len() || !(body.locals.rows[i].binder is blood.Binder.Mut) { return false }
+    if s is blood.OriginSource.Storage { return true }
+    let Option.Some(p) = s.param() else { return false }
+    i < sig.changes.len() && sig.changes[i].any(|c| c.steps.len() > p.steps.len() && sg_covers(p, c))
+}
+
+/// Whether `s`, kept in `into` of a closure's `body` (captures first), breaks the contract an
+/// open callback call reads it under (`callback_ceiling`): a formal's borrow kept in a capture,
+/// a capture's borrow stored into a capture (including a same-capture sibling-field `Storage`
+/// borrow), a `mut` capture's borrow written into a `mut` formal, or a formal's own `Storage` kept
+/// in a formal when lent by place (`sg_lent_by_place`). `leak(mut slot, |mut dst: view str, mut src: str| { dst = src })`
+/// would leave `slot` viewing a local `leak` frees on return (regression check).
+priv fn check_formal_leak(body: blood.cfg.Cfg, sig: blood.FactsSig, cap_n: u64, into: u32, cover: FrameCover, s: blood.OriginSource) -> bool {
+    let Option.Some(input) = s.input() else { return false }
+    let i = input.to_u64()
+    // Conservatively rejects longer-lived capture-to-capture borrows until `Op.Closure` flow propagates them back.
+    if cover is FrameCover.Other && into.to_u64() < cap_n { return true }
+    if i < cap_n {
+        if into.to_u64() < cap_n { return input == into && s is blood.OriginSource.Storage }
+        return check_mut_capture_borrow(body, sig, cap_n, s)
+    }
+    if into.to_u64() < cap_n { return true }
+    s is blood.OriginSource.Storage && i < body.locals.rows.len() && sg_lent_by_place(body.locals.rows[i].binder)
+}
+
+/// Whether `s` moves what one field of a closure's formal holds into another field of the same
+/// formal (`{ mut p => p.a = p.b }`). `callback_ceiling` tells a caller only of borrows that reach
+/// another formal or the result, so it would still read `p.a` under the loans it had before.
+priv fn check_formal_shift(cap_n: u64, row: blood.EscapeRow, s: blood.OriginSource) -> bool {
+    if row.into_param.to_u64() < cap_n { return false }
+    match s {
+        .Storage { input, steps } | .Held { input, steps } | .CallableEnv { input, steps } =>
+            input == row.into_param && !sg_steps_eq(steps, row.into_steps)
+        .TypeSlot | .ScopedService | .CopiedReadOnly => false
+    }
+}
+
+/// Whether a closure stores what reached it through a handle or `ScopeFrame` it moved into itself
+/// (`{ move xs, x => xs[0] = x }`). The closure owns the handle, but what it reaches is still the
+/// caller's, and `callback_ceiling` cannot name that place. Traces past recursive nominal repeats
+/// via `sg_trace_steps`, and fails closed when `into_steps` is unprojectable (such as a collapsed
+/// `Element` path), crosses a handle or `ScopeFrame`, lands on a `ScopeFrame`, or stops above a
+/// writable handle or `SG_MUT_DEPTH` truncation. A store into a plain sibling field stays allowed,
+/// such as `p.a = v` on `Pair { a: view u64, b: [view u64] }`.
+priv fn moved_handle_target(env: blood.Sigs, body: blood.cfg.Cfg, cap_n: u64, row: blood.EscapeRow) -> bool {
+    let into = row.into_param.to_u64()
+    if into < cap_n || into >= body.locals.rows.len() || !(body.locals.rows[into].binder is .Move) { return false }
+    let dh = body.header.hash
+    let memo = type_memo_new()
+    let tr = sg_trace_steps(dh, body.types, env, mut memo, body.locals.rows[into].ty, row.into_steps, true)
+    let cache = origin_memo_new()
+    if trace_has_escape_handle(dh, body.types, env, mut memo, mut cache, tr) { return true }
+    let prefix: Vec<blood.PathStep> = []
+    let stack: Vec<ViewVisit> = []
+    let out: Vec<blood.ParamPath> = []
+    sg_mut_walk(dh, body.types, env, row.into_param, mut memo, tr.end_key.home, tr.end_key.ty, mut prefix, mut stack, false, mut out) || out.len() > 0
+}
+
+/// The `from` rows a call's callee wrote, when a closure ceiling among them is one the callee's
+/// body is held to: a named function's, or this body's own. An op states none, and a peer of
+/// this body's recursion group does not read its own (`own_ceiling`).
+priv fn check_callee_rows(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee) -> Vec<blood.SigFromRow> {
+    match callee {
+        blood.Callee.Slot { slot } => {
+            let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return Vec.new<blood.SigFromRow>()
+            if row.to_u64() >= env.sig_count() { return Vec.new<blood.SigFromRow>() }
+            let sig = env.sig_view(row.to_u64())
+            match sig.node { blood.SigNode.Fn { from, .. } => from.clone(), _ => Vec.new<blood.SigFromRow>() }
+        }
+        blood.Callee.SelfRef => if g.header.group is Option.Some { Vec.new<blood.SigFromRow>() } else { g.header.from.clone() }
+        _ => Vec.new<blood.SigFromRow>()
+    }
+}
+
+/// A closure parameter's ceiling, held at each call of it in this body: what the result holds
+/// afterwards is what the named parameters hold or are. A lender of this frame's own, or of a
+/// parameter the ceiling leaves out, is one the function's callers were told the result never has.
+/// Each error a raise exit defines (`flow_call_errors`) is held the same, as `callback_ceiling`
+/// reads them.
+priv fn check_ceiling_kept(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, cur: StateCursor, id: blood.cfg.OpId, mut out: CheckResult) {
+    let blood.cfg.Op.Call { callee: blood.Callee.Local { local }, dst, .. } = g.ops.rows[blood.Ordinal.index(id)] else { return }
+    let named = own_ceiling(g, local) ?? return
+    let exits: Vec<(OwnPathId, str)> = []
+    if flow_root(d, blood.cfg.Root.Temp { temp: dst }) is Option.Some(root) { exits.push((root, "result")) }
+    for eroot in flow_call_errors(g, d, mode, id) { exits.push((eroot, "error")) }
+    for (root, exit) in exits {
+        if own_ceiling_stray(g, d, flow, flow_path_words(d, cur.origins, root, true), named) is Option.Some(what) {
+            out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: g.op_site(id), why: Why.Ceiling { text: "the closure's ${exit} may hold ${what}, which its `from` does not name" } })
+            return
+        }
+    }
+}
+
+/// Borrow contract governing a callable value or parameter.
+/// Ordered strictest-first: `BorrowNothing` (`from {}`) < `AllowCaptures` (default when the
+/// declared return type has `!holds_ref`, or written `from { f }`) < `AllowArgsAndCaptures`
+/// (unannotated callback whose declared return type statically has `holds_ref`).
+@derive(Copy, Eq)
+priv enum ClosureContract { BorrowNothing, AllowCaptures, AllowArgsAndCaptures }
+
+priv fn check_contract_meet(a: ClosureContract, b: ClosureContract) -> ClosureContract {
+    match (a, b) {
+        (ClosureContract.BorrowNothing, _) | (_, ClosureContract.BorrowNothing) => ClosureContract.BorrowNothing
+        (ClosureContract.AllowCaptures, _) | (_, ClosureContract.AllowCaptures) => ClosureContract.AllowCaptures
+        _ => ClosureContract.AllowArgsAndCaptures
+    }
+}
+
+priv fn check_contract_subsumes(have: ClosureContract, want: ClosureContract) -> bool {
+    match want {
+        ClosureContract.AllowArgsAndCaptures => true
+        ClosureContract.AllowCaptures => !(have is ClosureContract.AllowArgsAndCaptures)
+        ClosureContract.BorrowNothing => have is ClosureContract.BorrowNothing
+    }
+}
+
+priv fn check_sig_callable_holds_ref(env: blood.Sigs, row: u32, ty: blood.TyId) -> bool {
+    let r = row.to_u64()
+    if r >= env.sig_count() { return false }
+    let i = blood.Ordinal.index(ty)
+    let sig = env.sig_view(r)
+    if i >= sig.types.nodes.len() { return false }
+    match sig.types.nodes[i] {
+        blood.TyNode.Closure { ret, .. } | blood.TyNode.Fn { ret, .. } => sig_ty_holds_ref_or(env, row, ret, false)
+        _ => false
+    }
+}
+
+priv fn check_body_callable_holds_ref(types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return false }
+    match types.nodes[i] {
+        blood.TyNode.Closure { ret, .. } | blood.TyNode.Fn { ret, .. } => body_ty_holds_ref(types, env, ret, false)
+        _ => false
+    }
+}
+
+/// The borrow contract required of argument `k` at a call to `callee`, read from `callee`'s
+/// written `Callback` ceiling if present, or otherwise from `callee`'s declared (uninstantiated)
+/// parameter return type so passing `|s: str| -> view str { s }` to `fn f<T, R>(x: T, cb: |T| -> R)`
+/// is judged against `R` (`!holds_ref`), never the closure literal's concrete return type.
+priv fn check_callee_param_contract(root: blood.cfg.Cfg, g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, k: u32) -> ClosureContract {
+    let rows = check_callee_rows(root, env, callee)
+    if blood.written_ceiling(rows, k) is Option.Some(named) {
+        return if named.contains(k) { ClosureContract.AllowCaptures } else { ClosureContract.BorrowNothing }
+    }
+    let ku = k.to_u64()
+    let open = match resolve_callee_formal(root, g, env, callee, ku) {
+        Option.Some(CalleeFormal.Row { row, ty, .. }) => check_sig_callable_holds_ref(env, row, ty)
+        Option.Some(CalleeFormal.Root { ty }) => check_body_callable_holds_ref(root.types, env, ty)
+        Option.Some(CalleeFormal.Local { ty }) => check_body_callable_holds_ref(g.types, env, ty)
+        Option.None => false
+    }
+    if open { ClosureContract.AllowArgsAndCaptures } else { ClosureContract.AllowCaptures }
+}
+
+priv fn check_arg_is_callable(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    sg_is_callable(g, sg_arg_ty(g, arg))
+}
+
+priv fn check_callable_ty_is_open(g: blood.cfg.Cfg, d: BodyDomains, ty: blood.TyId) -> bool {
+    match g.type_node(ty) {
+        Option.Some(blood.TyNode.Closure { params, ret, .. }) | Option.Some(blood.TyNode.Fn { params, ret }) =>
+            sg_holds_ref(d, ret) && params.any(|p| !(p.binder is blood.Binder.Move))
+        _ => true
+    }
+}
+
+/// Whether a non-parameter callable value (struct field, local, or returned fn) may return a
+/// borrow of a `view`/`mut` argument under some instantiation: it takes at least one non-`move`
+/// parameter and its return type may borrow (`holds_ref` / `has_param`), or its return type
+/// contains `str` and a non-`move` parameter can lend (`sg_arg_may_lend`).
+priv fn check_arg_is_open_callable(g: blood.cfg.Cfg, d: BodyDomains, arg: blood.cfg.Arg) -> bool {
+    let ty = sg_arg_ty(g, arg)
+    match g.type_node(ty) {
+        Option.Some(blood.TyNode.Closure { params, ret, .. }) | Option.Some(blood.TyNode.Fn { params, ret }) =>
+            (sg_may_borrow(d, ret) && params.any(|p| !(p.binder is blood.Binder.Move)))
+            || (sg_has_str(d, ret) && params.any(|p| !(p.binder is blood.Binder.Move) && sg_arg_may_lend(g, d, p.binder, p.ty)))
+        _ => true
+    }
+}
+
+/// True when `local` may be written anywhere in `g` or its nested closure bodies.
+priv fn check_local_written(g: blood.cfg.Cfg, local: blood.LocalId) -> bool {
+    !blood.cfg.local_immutable(g, local, .Unwritten, .MutOnly)
+}
+
+/// Index of the closure in `g.closures.rows` whose body constructs closure `ci`, if `ci` is nested
+/// inside another closure in `g`'s flat closure table.
+priv fn check_closure_parent(g: blood.cfg.Cfg, ci: u64) -> Option<u64> {
+    for j in 0..g.closures.rows.len() {
+        if j == ci { continue }
+        if g.closures.rows[j].body.ops.rows.any(|op| op is blood.cfg.Op.Closure { closure, .. } && blood.Ordinal.index(closure) == ci) {
+            return Option.Some(j)
+        }
+    }
+    Option.None
+}
+
+/// Verified `ClosureContract` of local `l` in `g`. Captures (`l < cap_contracts.len()`) inherit
+/// their enclosing binding's verified contract rather than being treated as fresh parameters;
+/// only real, non-captured, never-written `View` parameters earn a caller-checked contract.
+priv fn check_local_contract(g: blood.cfg.Cfg, cap_contracts: Vec<Option<ClosureContract>>, d: BodyDomains, l: u32) -> Option<ClosureContract> {
+    let lu = l.to_u64()
+    if lu < cap_contracts.len() {
+        if lu >= g.locals.rows.len() || !(g.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
+        if check_local_written(g, blood.Ordinal.of(lu)) { return .None }
+        return cap_contracts[lu]
+    }
+    if l >= g.header.param_count || lu >= g.locals.rows.len() { return Option.None }
+    if !(g.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
+    if check_local_written(g, blood.Ordinal.of(lu)) { return .None }
+    match own_ceiling(g, l) {
+        Option.Some(mine) => Option.Some(if mine.contains(l) { ClosureContract.AllowCaptures } else { ClosureContract.BorrowNothing })
+        Option.None => {
+            let open = check_callable_ty_is_open(g, d, g.locals.rows[lu].ty)
+            Option.Some(if open { ClosureContract.AllowArgsAndCaptures } else { ClosureContract.AllowCaptures })
+        }
+    }
+}
+
+/// Resolve the verified `ClosureContract` of a local `lid` captured by closure `ci` in `g`,
+/// walking enclosing closures in `g`'s flat closure table before falling back to `g` itself.
+priv fn check_capture_contract(g: blood.cfg.Cfg, cap_contracts: Vec<Option<ClosureContract>>, d: BodyDomains, ci: u64, lid: blood.LocalId, depth: u64) -> Option<ClosureContract> {
+    if depth > g.closures.rows.len() { return Option.None }
+    match check_closure_parent(g, ci) {
+        Option.Some(pj) => {
+            let pcl = g.closures.rows[pj]
+            if pcl.params.contains(lid) {
+                let lu = blood.Ordinal.index(lid)
+                if lu >= pcl.body.locals.rows.len() || !(pcl.body.locals.rows[lu].binder is blood.Binder.View) { return Option.None }
+                if check_local_written(g, lid) { return .None }
+                let ty = pcl.body.locals.rows[lu].ty
+                if blood.Ordinal.index(ty) >= d.type_own.len() { return Option.None }
+                let open = check_callable_ty_is_open(g, d, ty)
+                return Option.Some(if open { ClosureContract.AllowArgsAndCaptures } else { ClosureContract.AllowCaptures })
+            }
+            for k in 0..pcl.captures.len() {
+                if pcl.captures[k] == lid {
+                    if k < pcl.capture_modes.len() && !(pcl.capture_modes[k] is blood.Binder.View) { return Option.None }
+                    return check_capture_contract(g, cap_contracts, d, pj, lid, depth + 1u64)
+                }
+            }
+            Option.None
+        }
+        Option.None => check_local_contract(g, cap_contracts, d, blood.Ordinal.index(lid).to_u32())
+    }
+}
+
+/// Every callable argument passed at `id` must satisfy the callee parameter's `ClosureContract`:
+/// a closure literal (checked by `check_made_rules` where it is made), a closure parameter whose
+/// contract subsumes the callee's, or (when `want` is `AllowCaptures`) any non-open callable
+/// whose type cannot return a borrow of a `view`/`mut` argument.
+priv fn check_ceiling_given(root: blood.cfg.Cfg, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, cap_contracts: Vec<Option<ClosureContract>>, id: blood.cfg.OpId, mut out: CheckResult) {
+    let blood.cfg.Op.Call { callee, args, .. } = g.ops.rows[blood.Ordinal.index(id)] else { return }
+    let rows = check_callee_rows(root, env, callee)
+    for k in 0..args.len() {
+        let ku = k.to_u32()
+        let has_row = blood.written_ceiling(rows, ku) is Option.Some
+        if !has_row && !check_arg_is_callable(g, args[k]) { continue }
+        let want = check_callee_param_contract(root, g, env, callee, ku)
+        if want is ClosureContract.AllowArgsAndCaptures { continue }
+        let local: Option<u32> = match args[k] {
+            blood.cfg.Arg.Temp { temp } => if check_closure_made(g, temp) is Option.Some { continue } else { check_ceiling_read(g, temp) }
+            blood.cfg.Arg.Site { site } => check_whole_local(g, g.use_site(site).place)
+        }
+        let have: Option<ClosureContract> = match local {
+            Option.Some(l) => match check_local_contract(g, cap_contracts, d, l) {
+                Option.Some(c) => Option.Some(c)
+                Option.None => if want is ClosureContract.AllowCaptures && !check_arg_is_open_callable(g, d, args[k]) {
+                    Option.Some(ClosureContract.AllowCaptures)
+                } else { Option<ClosureContract>.None }
+            }
+            Option.None => if want is ClosureContract.AllowCaptures && !check_arg_is_open_callable(g, d, args[k]) {
+                Option.Some(ClosureContract.AllowCaptures)
+            } else { Option<ClosureContract>.None }
+        }
+        let kept = match have { Option.Some(h) => check_contract_subsumes(h, want), Option.None => false }
+        if !kept { out.diags.push(CheckDiag { code: blood.Code.ViewEscapes, site: g.op_site(id), why: Why.Ceiling { text: "argument ${k} is given to a closure parameter whose borrow contract it does not satisfy: pass a closure literal, or a closure parameter with a matching contract" } }) }
+    }
+}
+
+/// The local `temp` is a whole read of (`Op.Read` of a local place with no steps), and nothing
+/// else: a soundness gate, unlike `check_temp_local`, which names a local for a diagnostic.
+priv fn check_ceiling_read(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<u32> {
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Read { dst, site } && dst == temp { return check_whole_local(g, g.use_site(site).place) }
+        if op.defined_temp() is Option.Some(t) && t == temp { return Option.None }
+    }
+    Option.None
+}
+
+priv fn check_whole_local(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> Option<u32> {
+    let p = g.places.rows[blood.Ordinal.index(place)]
+    if p.steps.len() != 0 { return Option.None }
+    match p.root { blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32()), _ => Option.None }
+}
+
+/// The op that makes the closure held in `temp`, when a closure literal fills it.
+priv fn check_closure_made(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<blood.cfg.OpId> {
+    for oi in 0..g.ops.rows.len() { if g.ops.rows[oi] is blood.cfg.Op.Closure { dst, .. } && dst == temp { return Option.Some(blood.Ordinal.of(oi)) } }
+    Option.None
+}
+
+/// Strictest `ClosureContract` required of the closure made at `made` across all uses in `maker`.
+/// Any non-call use (return, store, site projection) defaults to `AllowCaptures` so a closure can
+/// never escape its default no-borrow-of-`view`/`mut`-arg contract.
+priv fn check_closure_ceiling(root: blood.cfg.Cfg, maker: blood.cfg.Cfg, env: blood.Sigs, made: blood.cfg.OpId) -> ClosureContract {
+    let blood.cfg.Op.Closure { dst, .. } = maker.ops.rows[blood.Ordinal.index(made)] else { return ClosureContract.AllowCaptures }
+    let need = ClosureContract.AllowArgsAndCaptures
+    let saw_call = false
+    for blk in maker.blocks.rows {
+        if blood.cfg.temp_term(blk.term) is Option.Some(value) && value == dst {
+            need = check_contract_meet(need, ClosureContract.AllowCaptures)
+        }
+    }
+    for oi in 0..maker.ops.rows.len() {
+        let op = maker.ops.rows[oi]
+        if op is blood.cfg.Op.Call { callee, args, .. } {
+            let matched = false
+            for k in 0..args.len() {
+                if args[k] is blood.cfg.Arg.Temp { temp } && temp == dst {
+                    saw_call = true
+                    matched = true
+                    need = check_contract_meet(need, check_callee_param_contract(root, maker, env, callee, k.to_u32()))
+                } else if args[k] is blood.cfg.Arg.Site { site } && blood.cfg.temp_place_reads(maker, maker.use_site(site).place).contains(dst) {
+                    need = check_contract_meet(need, ClosureContract.AllowCaptures)
+                }
+            }
+            if !matched && blood.cfg.temp_operands(maker, op).reads.contains(dst) {
+                need = check_contract_meet(need, ClosureContract.AllowCaptures)
+            }
+        } else if oi != blood.Ordinal.index(made) && blood.cfg.temp_operands(maker, op).reads.contains(dst) {
+            need = check_contract_meet(need, ClosureContract.AllowCaptures)
+        }
+    }
+    if !saw_call { ClosureContract.AllowCaptures } else { need }
+}
+
+/// What a closure passed for a parameter that writes a ceiling may not do, as the first thing
+/// its summary shows: hold in its result an argument it takes `mut` or by view (`|x: str| ->
+/// str { x }`; `x.len` or `x.clone()` hold nothing of it), or what it captured when the
+/// ceiling does not name the parameter itself (`own`). Only a moved argument may come back.
+/// `callback_ceiling` reads every call of such a parameter that way, on its success exit and
+/// on each raise exit. `body` is the closure's, captures first.
+priv fn check_closure_breach(body: blood.cfg.Cfg, sig: blood.FactsSig, cap_n: u64, own: bool) -> Option<str> {
+    for exit in sig.result_origins {
+        for row in exit {
+            for s in row.sources {
+                let Option.Some(input) = s.input() else { continue }
+                let i = input.to_u64()
+                if i < cap_n {
+                    if !own { return Option.Some("the closure's result holds what it captured, and the `from` of the parameter it is passed for does not name that parameter") }
+                } else if i < body.locals.rows.len() && !(body.locals.rows[i].binder is blood.Binder.Move) {
+                    return Option.Some("the closure's result holds an argument it does not take `move`, which its callback contract does not allow")
+                }
+            }
+        }
+    }
+    Option.None
+}
+/// The `Op.Closure` making closure `ci` when its value is used as a value (passed, stored or
+/// returned) and not only called by name through the local it fills (`Callee.Local`).
+priv fn check_first_class(g: blood.cfg.Cfg, ci: u64) -> Option<blood.cfg.OpId> {
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Closure { dst, closure, .. } = g.ops.rows[oi] else { continue }
+        if blood.Ordinal.index(closure) != ci { continue }
+        let made: blood.cfg.OpId = blood.Ordinal.of(oi)
+        // Every `TyNode.Fn` value is held to `check_made_rules` at creation so callers can use `callback_ceiling_with` directly.
+        let dti = blood.Ordinal.index(dst)
+        if dti < g.temps.rows.len() {
+            let ti = blood.Ordinal.index(g.temps.rows[dti])
+            if ti < g.types.nodes.len() && g.types.nodes[ti] is blood.TyNode.Fn { return Option.Some(made) }
+        }
+        for blk in g.blocks.rows { if blood.cfg.temp_term(blk.term) is Option.Some(value) && value == dst { return Option.Some(made) } }
+        for op in g.ops.rows {
+            if !blood.cfg.temp_operands(g, op).reads.contains(dst) { continue }
+            let blood.cfg.Op.Fill { dst: into, .. } = op else { return Option.Some(made) }
+            let place = g.places.rows[blood.Ordinal.index(into)]
+            if !(place.root is blood.cfg.Root.Local) || place.steps.len() != 0 { return Option.Some(made) }
+            for u in g.uses.rows { if g.places.rows[blood.Ordinal.index(u.place)].root == place.root { return Option.Some(made) } }
+        }
+    }
+    Option<blood.cfg.OpId>.None
+}
+
+priv fn check_remap_local_u32(index: u32, renames: blood.cfg.Renames) -> u32 fails { blood.Unsupported } {
+    let id: blood.LocalId = blood.Ordinal.of(index.to_u64())
+    blood.Ordinal.index(blood.cfg.MapIds.map_ids(id, renames)?).to_u32()
+}
+
+@derive(Copy)
+priv enum RemapLocals { Exact, PadPrefix }
+
+priv fn check_remap_closure(cl: blood.cfg.CfgClosure, mapping: Vec<blood.LocalId>, renames: blood.cfg.Renames, mode: RemapLocals) -> blood.cfg.CfgClosure fails { blood.Unsupported } {
+    blood.cfg.CfgClosure {
+        params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
+        captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
+        capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg(cl.body, mapping, mode)?,
+        // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
+        inline: cl.inline.clone(), adapter: cl.adapter
+    }
+}
+
+/// Remap `g`'s local ids through `mapping`; a closure body that does not remap is malformed and
+/// refused where it starts. `PadPrefix` grows a shorter `capture_facts` snapshot's local table to
+/// `mapping.len()` using `CfgLocal.unit_pad` (never `g.header.ret`), skipping empty placeholder
+/// closure bodies (such as those built in `crossing_judge_with_tbl`).
+priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: RemapLocals = .Exact) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    if g.blocks.rows.len() == 0 && g.locals.rows.len() == 0 { return g.clone() }
+    let renames = blood.cfg.Renames {
+        blocks: .Same, temps: .Same, sites: .Same, places: .Same,
+        locals: .Prefix { rows: mapping.view_of() },
+        closures: .Same, types: .Same, evidence: .Same, ops: .Same,
+        scopes: .MapAll, callees: .Keep,
+    }
+    let site = own_point_site(g, blood.cfg.Point.BlockEntry { block: g.entry })
+    let out = g.clone()
+    // A closure inherits its parent's empty or self-only callback ceilings in the parent's local ids.
+    out.header.from = []
+    for row in g.header.from {
+        let (root, origins) = match row.root {
+            blood.SigEscaping.Callback { index } => {
+                let dst_idx = check_remap_local_u32(index, renames)?
+                let mapped = [blood.SigSource { selection: o.selection, param: if o.param == index { dst_idx } else { o.param }, steps: o.steps.clone() } for o in row.origins]
+                (blood.SigEscaping.Callback { index: dst_idx }, mapped)
+            }
+            _ => (row.root, row.origins.clone())
+        }
+        out.header.from.push(blood.SigFromRow { root, origins })
+    }
+    if out.header.publish_local is Option.Some(pl) {
+        out.header.publish_local = Option.Some(check_remap_local_u32(pl, renames)?)
+    }
+    if mode is .PadPrefix && g.locals.rows.len() < mapping.len() {
+        let pad = blood.cfg.CfgLocal.unit_pad(mut out.types)
+        out.locals = blood.Column.from_rows(Vec.filled(mapping.len(), pad))
+    }
+    for i in 0..g.locals.rows.len() {
+        let src_id: blood.LocalId = blood.Ordinal.of(i)
+        let dst = blood.cfg.MapIds.map_ids(src_id, renames)?
+        own_put(mut out.locals, dst, g.locals.rows[i], site)?
+    }
+    for i in 0..g.paths.rows.len() {
+        let path = g.paths.rows[i].clone()
+        path.root = blood.cfg.MapIds.map_ids(path.root, renames)?
+        own_put(mut out.paths, blood.Ordinal.of(i), move path, site)?
+    }
+    for i in 0..g.places.rows.len() {
+        let place = g.places.rows[i].clone()
+        place.root = blood.cfg.MapIds.map_ids(place.root, renames)?
+        own_put(mut out.places, blood.Ordinal.of(i), move place, site)?
+    }
+    for i in 0..g.ops.rows.len() {
+        let op = blood.cfg.MapIds.map_ids(g.ops.rows[i], renames)?
+        own_put(mut out.ops, blood.Ordinal.of(i), move op, site)?
+    }
+    for i in 0..g.spliced_calls.len() {
+        out.spliced_calls[i].callee = blood.cfg.MapIds.map_ids(g.spliced_calls[i].callee, renames)?
+    }
+    for i in 0..g.closures.rows.len() {
+        let mapped = check_remap_closure(g.closures.rows[i], mapping, renames, mode)?
+        own_put(mut out.closures, blood.Ordinal.of(i), move mapped, site)?
+    }
+    for i in 0..g.capture_facts.len() {
+        out.capture_facts[i] = check_remap_closure(g.capture_facts[i], mapping, renames, .PadPrefix)?
+    }
+    out
+}
+
+priv fn check_unmap_local(id: u32, order: Vec<blood.LocalId>) -> u32 {
+    let idx = id.to_u64()
+    if idx < order.len() { blood.Ordinal.index(order[idx]).to_u32() } else { id }
+}
+
+priv fn check_unmap_local_opt(id: Option<u32>, order: Vec<blood.LocalId>) -> Option<u32> {
+    match id {
+        Option.Some(value) => Option<u32>.Some(check_unmap_local(value, order))
+        Option.None => Option<u32>.None
+    }
+}
+
+/// Map a closure body's `CheckDiag` local ordinals back to the enclosing graph's `LocalId`s via
+/// `order` (the inverse of `check_closure_input_ordered`), preserving its closure index for op
+/// span lookup.
+priv fn check_unmap_diag(d: CheckDiag, ci: u32, order: Vec<blood.LocalId>) -> CheckDiag {
+    let why = match d.why {
+        Why.Local { local } => Why.Local { local: check_unmap_local(local, order) }
+        Why.Moved { local, move_op, field } => Why.Moved { local: check_unmap_local_opt(local, order), move_op, field: field.clone() }
+        .Overwrite { local, field, subplace, mode } => Why.Overwrite {
+            local: check_unmap_local_opt(local, order),
+            field: field.clone(),
+            subplace,
+            mode,
+        }
+        Why.Loan { local, lender, view_holder, borrow_op } => Why.Loan {
+            local: check_unmap_local_opt(local, order),
+            lender: check_unmap_local_opt(lender, order),
+            view_holder: check_unmap_local_opt(view_holder, order),
+            borrow_op,
+        }
+        Why.CallLoan { lender, borrow_op, arg_op, other_op } => Why.CallLoan {
+            lender: check_unmap_local_opt(lender, order),
+            borrow_op,
+            arg_op,
+            other_op,
+        }
+        Why.Escape { local, lender, borrow_op, binder } => Why.Escape {
+            local: check_unmap_local_opt(local, order),
+            lender: check_unmap_local_opt(lender, order),
+            borrow_op,
+            binder: check_unmap_local_opt(binder, order),
+        }
+        Why.ReadParam { param, local } => Why.ReadParam {
+            param: check_unmap_local(param, order),
+            local: check_unmap_local_opt(local, order),
+        }
+        other => other.clone()
+    }
+    let from_closure = match d.from_closure {
+        Option.Some(value) => Option<u32>.Some(value)
+        Option.None => Option<u32>.Some(ci)
+    }
+    CheckDiag { code: d.code, site: d.site, why, from_closure }
+}
+
+/// How `check_closure_input_ordered` assigns binders to leading capture slots. `SplicedView` keeps
+/// `Binder.View` to match `LoanTable.spliced_captures` (shared `OriginSource.Storage` entry loans
+/// and local-copy rebind filtering in `flow_note_level`, while still tracking through-handle writes).
+@derive(Copy)
+priv enum CaptureBinderPolicy { Recorded, SplicedView }
+
+/// Closure bodies retain enclosing local IDs; put captures and formals at entry before solving,
+/// returning `order` (`order[new_id] == enclosing_id`) so closure diagnostics unmap cleanly.
+/// `outer` is the graph whose closure table holds `cl`: a call the closure makes of the
+/// enclosing body (`Callee.SelfRef`) or of its recursion group (`Callee.Member`) still names
+/// that body's formals and group (`sg_callee_formal`), never the captures put first here.
+priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, binders: CaptureBinderPolicy = .Recorded) -> (blood.cfg.Cfg, Vec<blood.LocalId>) fails { blood.Unsupported } {
+    let order: Vec<blood.LocalId> = cl.captures.clone()
+    for id in cl.params { if !order.contains(id) { order.push(id) } }
+    let count = order.len().to_u32()
+    for i in 0..cl.body.locals.rows.len() {
+        let id: blood.LocalId = blood.Ordinal.of(i)
+        if !order.contains(id) { order.push(id) }
+    }
+    let mapping: Vec<blood.LocalId> = Vec.filled(order.len(), blood.Ordinal.of(0))
+    for i in 0..order.len() { mapping[blood.Ordinal.index(order[i])] = blood.Ordinal.of(i) }
+    let body = check_remap_cfg(cl.body, mapping)?
+    let site = own_point_site(body, blood.cfg.Point.BlockEntry { block: body.entry })
+    body.header.param_count = count
+    for i in 0..cl.captures.len() {
+        let local = body.locals.rows[i]
+        local.binder = if binders is .Recorded && i < cl.capture_modes.len() { cl.capture_modes[i] } else { .View }
+        own_put(mut body.locals, blood.Ordinal.of(i), move local, site)?
+    }
+    split_critical_edges(mut body)?
+    if outer.header.group is Option.Some { body.header.group = outer.header.group }
+    body.header.self_formals = match outer.header.self_formals {
+        Option.Some(value) => Option.Some(value.clone())
+        Option.None => Option.Some { value: [outer.locals.rows[i].ty for i in 0..outer.header.param_count.to_u64()] }
+    }
+    (body, order)
+}
+
+priv fn check_closure_input(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, binders: CaptureBinderPolicy = .Recorded) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    let (body, _) = check_closure_input_ordered(outer, cl, binders)?
+    body
+}

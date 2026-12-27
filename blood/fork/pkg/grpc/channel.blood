@@ -1,0 +1,930 @@
+/// Channel configuration, connection ownership, event routing and error mapping over
+/// `http.H2Socket` streaming. Calls and streams live in `client.blood`/`stream.blood`.
+namespace grpc;
+
+pub struct ChannelConfig {
+    priv url: http.Url,
+    priv policy: http.H2Policy,
+    priv roots: tls.TrustStore,
+    priv h2: http.H2Config,
+    priv connect_timeout_ms: u64,
+    priv default_timeout_ms: Option<u64>,
+    priv limits: EnvelopeLimits,
+    priv max_queued_messages: u64,
+    priv max_queued_bytes: u64,
+}
+
+@derive(Copy, Eq)
+priv enum ChannelTransport {
+    Cleartext,
+    Tls,
+}
+
+priv fn channel_config_base(move url: http.Url, transport: ChannelTransport, move roots: tls.TrustStore) -> ChannelConfig {
+    ChannelConfig {
+        url,
+        policy: http.H2Policy { allow_http: transport is .Cleartext, allow_private_ips: false },
+        roots,
+        h2: http.H2Config.streaming(),
+        connect_timeout_ms: 10_000,
+        default_timeout_ms: .Some(30_000),
+        limits: EnvelopeLimits.default(),
+        max_queued_messages: 64,
+        max_queued_bytes: 8_388_608,
+    }
+}
+
+/// Explicit cleartext h2c configuration for an `http://` `url` (no TLS fallback, root target
+/// only). Private addresses (including loopback) stay refused until `with_private_ips()`.
+pub fn ChannelConfig.cleartext_url(move url: http.Url) -> ChannelConfig fails { Status } {
+    if !(url.scheme is http.Scheme.Http) {
+        fail Status.invalid_argument("cleartext_url requires an http:// URL")
+    }
+    if url.target != "/" {
+        fail Status.invalid_argument("channel URL must not include a path or query")
+    }
+    channel_config_base(move url, .Cleartext, tls.TrustStore.new())
+}
+
+/// A host argument is exactly a host (DNS/IPv4 name or bracketed IPv6 literal), never an
+/// authority: reject delimiters that could change the parsed port, userinfo or path.
+priv fn channel_host_ok(host: str) -> bool {
+    if host.len == 0 { return false }
+    if host.byte(0) == '[' {
+        if host.len < 4 || host.byte(host.len - 1) != ']' { return false }
+        return http.parse_ip(host[1..host.len - 1]) is Option.Some { value: http.Ip.V6 { .. } }
+    }
+    for i in 0..host.len {
+        let b: u8 = host.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_') { return false }
+    }
+    true
+}
+
+pub fn ChannelConfig.cleartext(host: str, port: u16) -> ChannelConfig fails { Status } {
+    if !channel_host_ok(host) { fail Status.invalid_argument("invalid cleartext channel address") }
+    let url: http.Url = try {
+        http.parse_url("http://${host}:${port}/")?
+    } catch { _ => fail Status.invalid_argument("invalid cleartext channel address") }
+    if !url.host.eq_ignore_ascii_case(host) || url.port != port {
+        fail Status.invalid_argument("invalid cleartext channel address")
+    }
+    ChannelConfig.cleartext_url(move url)?
+}
+
+/// Verified TLS configuration for an `https://` `url` (root target only): uses only `roots`,
+/// never any system/user store, and verifies `url.host`. H2Socket.connect requires ALPN h2.
+pub fn ChannelConfig.tls_url(move url: http.Url, move roots: tls.TrustStore) -> ChannelConfig fails { Status } {
+    if !(url.scheme is http.Scheme.Https) {
+        fail Status.invalid_argument("tls_url requires an https:// URL")
+    }
+    if url.target != "/" {
+        fail Status.invalid_argument("channel URL must not include a path or query")
+    }
+    channel_config_base(move url, .Tls, move roots)
+}
+
+pub fn ChannelConfig.tls(host: str, port: u16, move roots: tls.TrustStore) -> ChannelConfig fails { Status } {
+    if !channel_host_ok(host) { fail Status.invalid_argument("invalid tls channel address") }
+    let url: http.Url = try {
+        http.parse_url("https://${host}:${port}/")?
+    } catch { _ => fail Status.invalid_argument("invalid tls channel address") }
+    if !url.host.eq_ignore_ascii_case(host) || url.port != port {
+        fail Status.invalid_argument("invalid tls channel address")
+    }
+    ChannelConfig.tls_url(move url, move roots)?
+}
+
+pub fn ChannelConfig.with_private_ips(move c: ChannelConfig) -> ChannelConfig {
+    let out = move c
+    let allow_http: bool = out.policy.allow_http
+    out.policy = http.H2Policy { allow_http, allow_private_ips: true }
+    out
+}
+
+pub fn ChannelConfig.with_connect_timeout_ms(move c: ChannelConfig, ms: u64) -> ChannelConfig {
+    let out = move c
+    out.connect_timeout_ms = ms
+    out
+}
+
+pub fn ChannelConfig.with_default_timeout_ms(move c: ChannelConfig, ms: u64) -> ChannelConfig {
+    let out = move c
+    out.default_timeout_ms = .Some(ms)
+    out
+}
+
+pub fn ChannelConfig.without_default_timeout(move c: ChannelConfig) -> ChannelConfig {
+    let out = move c
+    out.default_timeout_ms = .None
+    out
+}
+
+pub fn ChannelConfig.with_envelope_limits(move c: ChannelConfig, limits: EnvelopeLimits) -> ChannelConfig {
+    let out = move c
+    out.limits = limits
+    out
+}
+
+pub fn ChannelConfig.with_queue_limits(move c: ChannelConfig, max_messages: u64, max_bytes: u64) -> ChannelConfig {
+    let out = move c
+    out.max_queued_messages = max_messages
+    out.max_queued_bytes = max_bytes
+    out
+}
+
+@derive(Copy)
+priv struct ChannelDeadline {
+    priv deadline: u64,
+    priv stream: u32,
+}
+
+/// A connected reusable gRPC client channel over one HTTP/2 connection. Serves many
+/// sequential or multiplexed calls; call state is keyed by stream id.
+pub struct Channel {
+    priv socket: http.H2Socket,
+    priv scheme: str,
+    priv authority: str,
+    priv default_timeout_ms: Option<u64>,
+    priv limits: EnvelopeLimits,
+    priv max_queued_messages: u64,
+    priv max_queued_bytes: u64,
+    priv nonce: u64,
+    priv calls: Vec<CallState> = [],
+    // Stream-id -> index bijection in `calls`; stays empty until `calls.len()` exceeds
+    // `CHANNEL_INDEX_MIN`, then stays populated until `calls` drains to 0.
+    priv call_index: Map<u32, u64> = Map.new(),
+    // Number of entries currently stored in `calls` whose `deadline != std.u64.MAX`.
+    priv active_deadlines: u64 = 0,
+    // Lazy lower bound on finite deadlines among unfinished entries in `calls`
+    // (`std.u64.MAX` when none exist); exact whenever `earliest_exact` is true.
+    priv earliest_deadline: u64 = std.u64.MAX,
+    priv earliest_exact: bool = true,
+    // Lazy `(deadline, stream)` min-heap covering every unfinished entry in `calls` with
+    // `deadline != std.u64.MAX` (plus tombstones for removed or finished calls, pruned on
+    // pop or compacted when stale entries exceed `max(DEADLINE_COMPACT_MIN, active_deadlines)`).
+    // Stays empty until `call_index` is active and `active_deadlines > 0`; resets when
+    // `active_deadlines` drains to 0.
+    priv deadline_heap: Vec<ChannelDeadline> = [],
+    priv deadline_indexed: bool = false,
+    priv failed: Option<Status> = .None,
+}
+
+priv const CHANNEL_INDEX_MIN: u64 = 16
+priv const DEADLINE_COMPACT_MIN: u64 = 64
+
+@inline
+priv fn channel_deadline_before(a: ChannelDeadline, b: ChannelDeadline) -> bool {
+    a.deadline < b.deadline || (a.deadline == b.deadline && a.stream < b.stream)
+}
+
+priv fn channel_deadline_sift_up(mut heap: Vec<ChannelDeadline>, from: u64) {
+    let entry: ChannelDeadline = heap[from]
+    let i: u64 = from
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2
+        let pe: ChannelDeadline = heap[parent]
+        if !channel_deadline_before(entry, pe) { break }
+        heap[i] = pe
+        i = parent
+    }
+    heap[i] = entry
+}
+
+priv fn channel_deadline_sift_down(mut heap: Vec<ChannelDeadline>, from: u64) {
+    let n: u64 = heap.len()
+    let half: u64 = n / 2
+    let entry: ChannelDeadline = heap[from]
+    let i: u64 = from
+    while i < half {
+        let left: u64 = i * 2 + 1
+        let right: u64 = left + 1
+        let best: u64 = left
+        let best_entry: ChannelDeadline = heap[left]
+        if right < n {
+            let re: ChannelDeadline = heap[right]
+            if channel_deadline_before(re, best_entry) {
+                best = right
+                best_entry = re
+            }
+        }
+        if !channel_deadline_before(best_entry, entry) { break }
+        heap[i] = best_entry
+        i = best
+    }
+    heap[i] = entry
+}
+
+@inline
+priv fn channel_deadline_push(mut heap: Vec<ChannelDeadline>, entry: ChannelDeadline) {
+    let idx: u64 = heap.len()
+    heap.push(entry)
+    channel_deadline_sift_up(mut heap, idx)
+}
+
+priv fn channel_deadline_pop(mut heap: Vec<ChannelDeadline>) {
+    let n: u64 = heap.len()
+    if n <= 1 {
+        heap.clear()
+        return
+    }
+    let last: u64 = n - 1
+    let moved: ChannelDeadline = heap[last]
+    heap.truncate(last)
+    heap[0] = moved
+    channel_deadline_sift_down(mut heap, 0)
+}
+
+priv fn channel_deadline_heapify(mut heap: Vec<ChannelDeadline>) {
+    let n: u64 = heap.len()
+    if n <= 1 { return }
+    let i: u64 = n / 2
+    while i > 0 {
+        i -= 1
+        channel_deadline_sift_down(mut heap, i)
+    }
+}
+
+@inline
+priv fn channel_deadline_live_idx(ch: Channel, entry: ChannelDeadline) -> Option<u64> {
+    let .Some(idx) = channel_find(ch, entry.stream) else { return .None }
+    if ch.calls[idx].is_finished() || ch.calls[idx].deadline() != entry.deadline { return .None }
+    .Some(idx)
+}
+
+priv fn channel_deadline_rebuild(mut ch: Channel) {
+    ch.deadline_heap.clear()
+    for i in 0..ch.calls.len() {
+        if ch.calls[i].is_finished() { continue }
+        let d: u64 = ch.calls[i].deadline()
+        if d != std.u64.MAX {
+            ch.deadline_heap.push(ChannelDeadline { deadline: d, stream: ch.calls[i].stream_id() })
+        }
+    }
+    channel_deadline_heapify(mut ch.deadline_heap)
+}
+
+/// Filter stale entries out of `deadline_heap` in place so compaction scales with
+/// heap entries rather than total `calls` (including no-deadline streams).
+priv fn channel_deadline_compact(mut ch: Channel) {
+    let n: u64 = ch.deadline_heap.len()
+    let write: u64 = 0
+    for i in 0..n {
+        let entry: ChannelDeadline = ch.deadline_heap[i]
+        if channel_deadline_live_idx(ch, entry) is .Some(_) {
+            if write != i { ch.deadline_heap[write] = entry }
+            write += 1
+        }
+    }
+    ch.deadline_heap.truncate(write)
+    if write > ch.active_deadlines {
+        // Deduplicate entries when an identical `(stream, deadline)` was removed and re-inserted.
+        let seen: Set<u32> = Set.with_capacity<u32>(ch.active_deadlines)
+        let dedup: u64 = 0
+        for i in 0..write {
+            let entry: ChannelDeadline = ch.deadline_heap[i]
+            if seen.insert(entry.stream) {
+                if dedup != i { ch.deadline_heap[dedup] = entry }
+                dedup += 1
+            }
+        }
+        ch.deadline_heap.truncate(dedup)
+    }
+    channel_deadline_heapify(mut ch.deadline_heap)
+}
+
+@inline
+priv fn channel_deadline_maybe_compact(mut ch: Channel) {
+    let heap_len: u64 = ch.deadline_heap.len()
+    if heap_len <= ch.active_deadlines { return }
+    let dead: u64 = heap_len - ch.active_deadlines
+    let limit: u64 = if ch.active_deadlines > DEADLINE_COMPACT_MIN { ch.active_deadlines } else { DEADLINE_COMPACT_MIN }
+    if dead > limit {
+        channel_deadline_compact(mut ch)
+    }
+}
+
+priv fn channel_deadline_peek_live_mut(mut ch: Channel) -> u64 {
+    while ch.deadline_heap.len() > 0 {
+        let top: ChannelDeadline = ch.deadline_heap[0]
+        if channel_deadline_live_idx(ch, top) is .Some(_) {
+            return top.deadline
+        }
+        channel_deadline_pop(mut ch.deadline_heap)
+    }
+    std.u64.MAX
+}
+
+/// Maintain `index` after pushing a unique `id` at `idx` when the backing call vector has length `n`.
+/// Caller populates `index` via the promotion branch when `index.len() == 0 && n > CHANNEL_INDEX_MIN`.
+@inline
+priv fn call_index_record_push(mut index: Map<u32, u64>, id: u32, idx: u64, n: u64) {
+    index.insert(id, idx)
+    assert index.len() == n
+}
+
+/// Maintain `index` after `swap_remove(removed_idx)` dropped `removed_id`; `moved_id` is `.Some`
+/// with the stream id now occupying `removed_idx` when a tail element moved into the vacated slot.
+@inline
+priv fn call_index_record_swap_remove(mut index: Map<u32, u64>, removed_id: u32, removed_idx: u64, moved_id: Option<u32>) {
+    if index.len() == 0 { return }
+    let _ = index.remove(removed_id)
+    if moved_id is .Some(mid) {
+        index.insert(mid, removed_idx)
+    }
+}
+
+/// Configured maximum inbound message size in bytes for this channel.
+pub fn Channel.max_recv_bytes(ch: Channel) -> u64 { ch.limits.max_recv_message_bytes }
+
+priv fn channel_wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let t: std.time.Timestamp = std.sys.Clock.wall()
+    if t.ns > 0 { t.ns.to_u64() } else { 0 }
+}
+
+priv fn channel_fetch_text(err: http.FetchError) -> str {
+    let s: str = ""
+    err.show(mut s)
+    s
+}
+
+priv fn channel_fetch_status(err: http.FetchError) -> Status {
+    match err {
+        http.FetchError.Timeout {} => Status.deadline_exceeded("deadline exceeded"),
+        http.FetchError.Cancelled {} => Status.cancelled("cancelled"),
+        _ => Status.unavailable(channel_fetch_text(err)),
+    }
+}
+
+priv fn channel_h2_status(err: http.H2Error) -> Status {
+    match err.code {
+        .Cancel => Status.cancelled("http/2 stream cancelled"),
+        .StreamClosed | .NoError => Status.unavailable("http/2 stream closed"),
+        .RefusedStream => Status.unavailable("http/2 stream refused"),
+        .EnhanceYourCalm => Status.resource_exhausted("http/2 send buffer limit exceeded"),
+        .FlowControl => Status.resource_exhausted("http/2 flow control error"),
+        _ => {
+            let s: str = ""
+            err.show(mut s)
+            Status.internal("http/2 error: $s")
+        },
+    }
+}
+
+/// Matches `http`'s `h2_authority_of`: omit the port when unset (`0`) or equal to the scheme default.
+@inline
+priv fn channel_authority_of(url: http.Url) -> str {
+    let authority: str = url.host.clone()
+    if url.port != 0u16 && url.port != http.default_port(url.scheme) {
+        authority.push(":${url.port}")
+    }
+    authority
+}
+
+pub fn Channel.open(move config: ChannelConfig) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let raw_nonce: Vec<u8> = try {
+        std.sys.Random.bytes(8)?
+    } catch { _ => fail Status.unavailable("random source unavailable") }
+    if raw_nonce.len() != 8 {
+        fail Status.unavailable("random source unavailable")
+    }
+    let nonce: u64 = std.bytes.load_u64_be(raw_nonce.view_of(), 0)
+    let connect_deadline: u64 = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
+    let socket: http.H2Socket = try {
+        http.H2Socket.connect(config.url, config.policy, config.roots, config.h2, connect_deadline)?
+    } catch { err => fail channel_fetch_status(err) }
+    let scheme: str = match config.url.scheme {
+        http.Scheme.Http => "http",
+        http.Scheme.Https => "https",
+    }
+    let authority: str = channel_authority_of(config.url)
+    Channel {
+        socket,
+        scheme,
+        authority,
+        default_timeout_ms: config.default_timeout_ms,
+        limits: config.limits,
+        max_queued_messages: config.max_queued_messages,
+        max_queued_bytes: config.max_queued_bytes,
+        nonce,
+    }
+}
+
+pub fn Channel.close(move ch: Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Channel { socket, .. } = move ch
+    http.H2Socket.close(move socket)
+}
+
+pub fn Channel.failure(ch: Channel) -> Option<Status> {
+    ch.failed.clone()
+}
+
+priv fn channel_find(ch: Channel, stream: u32) -> Option<u64> {
+    if ch.call_index.len() > 0 {
+        return ch.call_index.get_cloned(stream)
+    }
+    for i in 0..ch.calls.len() {
+        if ch.calls[i].stream_id() == stream { return .Some(i) }
+    }
+    .None
+}
+
+/// Handle lookup: a handle is valid only on the channel that minted its nonce.
+priv fn channel_find_handle(ch: Channel, nonce: u64, stream: u32) -> Option<u64> {
+    if nonce != ch.nonce { return .None }
+    channel_find(ch, stream)
+}
+
+@inline
+priv fn channel_note_deadline_dropped(mut ch: Channel, deadline: u64) {
+    if ch.active_deadlines == 0 {
+        ch.earliest_deadline = std.u64.MAX
+        ch.earliest_exact = true
+    } else if ch.earliest_deadline != std.u64.MAX && deadline <= ch.earliest_deadline {
+        ch.earliest_exact = false
+    }
+}
+
+priv fn channel_fail_call(mut ch: Channel, idx: u64, status: Status) {
+    let was_finished: bool = ch.calls[idx].is_finished()
+    let d: u64 = ch.calls[idx].deadline()
+    ch.calls[idx].fail_stream(status)
+    if !was_finished { channel_note_deadline_dropped(mut ch, d) }
+}
+
+/// Append a call (whose HTTP/2 stream id is strictly monotonic and unique on this channel),
+/// promoting the lazy stream-id index (and deadline heap when finite deadlines exist) once
+/// active calls exceed `CHANNEL_INDEX_MIN`.
+priv fn channel_push_call(mut ch: Channel, move call: CallState) -> u64 {
+    let id: u32 = call.stream_id()
+    let d: u64 = call.deadline()
+    let has_deadline: bool = d != std.u64.MAX
+    let active: bool = !call.is_finished()
+    let prev_deadlines: u64 = ch.active_deadlines
+    let idx: u64 = ch.calls.len()
+    ch.calls.push(move call)
+    if has_deadline {
+        ch.active_deadlines += 1
+        if active && d <= ch.earliest_deadline {
+            ch.earliest_deadline = d
+            ch.earliest_exact = true
+        }
+    }
+    let n: u64 = ch.calls.len()
+    if ch.call_index.len() > 0 {
+        call_index_record_push(mut ch.call_index, id, idx, n)
+    } else if n > CHANNEL_INDEX_MIN {
+        for i in 0..n {
+            ch.call_index.insert(ch.calls[i].stream_id(), i)
+        }
+        assert ch.call_index.len() == n
+    }
+    if ch.deadline_indexed {
+        if has_deadline && active {
+            channel_deadline_push(mut ch.deadline_heap, ChannelDeadline { deadline: d, stream: id })
+            channel_deadline_maybe_compact(mut ch)
+        }
+    } else if ch.call_index.len() > 0 && ch.active_deadlines > 0 {
+        ch.deadline_indexed = true
+        if prev_deadlines == 0 {
+            if active {
+                ch.deadline_heap.push(ChannelDeadline { deadline: d, stream: id })
+            }
+        } else {
+            channel_deadline_rebuild(mut ch)
+        }
+    }
+    idx
+}
+
+/// Remove and return the call slot at `index` in O(1) via `swap_remove`, or `.None` if out of bounds.
+priv fn channel_take_call_at(mut ch: Channel, index: u64) -> Option<CallState> {
+    if index >= ch.calls.len() { return .None }
+    let removed: CallState = try {
+        ch.calls.swap_remove(index)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let rid: u32 = removed.stream_id()
+    let removed_deadline: u64 = removed.deadline()
+    let removed_active: bool = !removed.is_finished()
+    // Update `call_index` before any deadline-heap compaction probes `channel_find`.
+    let moved: Option<u32> = if index < ch.calls.len() { .Some(ch.calls[index].stream_id()) } else { .None }
+    call_index_record_swap_remove(mut ch.call_index, rid, index, moved)
+    if removed_deadline != std.u64.MAX {
+        assert ch.active_deadlines > 0
+        ch.active_deadlines -= 1
+        if ch.active_deadlines == 0 {
+            ch.earliest_deadline = std.u64.MAX
+            ch.earliest_exact = true
+            if ch.deadline_indexed {
+                ch.deadline_heap.clear()
+                ch.deadline_indexed = false
+            }
+        } else {
+            if removed_active {
+                channel_note_deadline_dropped(mut ch, removed_deadline)
+            }
+            if ch.deadline_indexed {
+                channel_deadline_maybe_compact(mut ch)
+            }
+        }
+    }
+    .Some(move removed)
+}
+
+priv fn channel_note_failed(mut ch: Channel, status: Status) {
+    if ch.failed is .None { ch.failed = .Some(status.clone()) }
+}
+
+priv fn channel_mark_failed(mut ch: Channel, status: Status) {
+    channel_note_failed(mut ch, status)
+    for i in 0..ch.calls.len() {
+        ch.calls[i].fail_stream(status)
+    }
+    ch.deadline_heap.clear()
+    ch.earliest_deadline = std.u64.MAX
+    ch.earliest_exact = true
+}
+
+/// Flush output under an absolute monotonic deadline without aborting before the deadline.
+priv fn channel_flush_socket(mut ch: Channel, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    if ch.failed is .Some(st) { fail st.clone() }
+    if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+        fail Status.deadline_exceeded("deadline exceeded")
+    }
+    try {
+        ch.socket.flush(deadline)?
+    } catch { err => {
+        let status: Status = channel_fetch_status(err)
+        let failed_status: Status = if status.code is .DeadlineExceeded {
+            Status.unavailable("connection write timed out")
+        } else {
+            status.clone()
+        }
+        channel_mark_failed(mut ch, failed_status)
+        fail status
+    } }
+}
+
+/// Poll one bounded streaming step. Timeout is returned, never treated as terminal.
+priv fn channel_poll_socket(mut ch: Channel, deadline: u64) -> http.H2Poll
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    if ch.failed is .Some(st) { fail st.clone() }
+    if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+        return http.H2Poll.Timeout
+    }
+    let raw: http.H2Poll = try {
+        ch.socket.poll_stream(deadline)?
+    } catch {
+        http.FetchError.BadUrl { .. } => fail Status.unavailable("bad url"),
+        http.FetchError.Insecure { .. } => fail Status.unavailable("cleartext is not allowed"),
+        http.FetchError.BadRedirect { .. } => fail Status.unavailable("bad redirect"),
+        http.FetchError.NoAddress { .. } => fail Status.unavailable("no address"),
+        http.FetchError.BadAddress { .. } => fail Status.unavailable("bad address"),
+        http.FetchError.UnsupportedAddress { .. } => fail Status.unavailable("unsupported address"),
+        http.FetchError.PrivateAddress { .. } => fail Status.unavailable("private address refused"),
+        http.FetchError.Timeout {} => {
+            // poll_stream returns .Timeout for a non-terminal read wait; a raised
+            // FetchError.Timeout is the terminal write path inside flush.
+            channel_note_failed(mut ch, Status.unavailable("connection write timed out"))
+            http.H2Poll.Timeout
+        },
+        http.FetchError.Cancelled {} => fail Status.cancelled("cancelled"),
+        http.FetchError.Network { .. } => fail Status.unavailable("network error"),
+        http.FetchError.Tls { .. } => fail Status.unavailable("tls error"),
+        http.FetchError.Reply { .. } => fail Status.unavailable("bad reply"),
+        http.FetchError.TooLarge { .. } => fail Status.unavailable("body too large"),
+        http.FetchError.Short {} => fail Status.unavailable("connection closed"),
+        http.H2Error { stream, code } => {
+            if stream == 0 { fail Status.internal("http/2 protocol error") }
+            if channel_find(ch, stream) is .Some(idx) {
+                let st: Status = channel_h2_status(http.H2Error { stream, code })
+                channel_fail_call(mut ch, idx, st)
+            }
+            http.H2Poll.Progress
+        },
+    }
+    match raw {
+        http.H2Poll.Event(ev) => .Event(ev),
+        http.H2Poll.Progress => .Progress,
+        http.H2Poll.Timeout => .Timeout,
+        http.H2Poll.Eof => .Eof,
+    }
+}
+
+/// Best-effort reset with a short grace deadline so a single call can end without
+/// poisoning a live connection; a failed write fails the channel.
+priv fn channel_reset_stream(mut ch: Channel, stream: u32, code: http.H2Code)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ch.failed is .Some { .. } { return }
+    ch.socket.drop_queued_data(stream)
+    ch.socket.reset(stream, code)
+    if channel_find(ch, stream) is .Some(idx) { ch.calls[idx].mark_wire_reset() }
+    let grace: u64 = http.read_deadline(std.sys.Clock.now(), 1_000)
+    try {
+        channel_flush_socket(mut ch, grace)?
+    } catch {
+        // Write failures already call `channel_mark_failed` in `channel_flush_socket`;
+        // an already-elapsed grace window leaves RST_STREAM queued for the next flush.
+        err => if !(err.code is .DeadlineExceeded) { channel_note_failed(mut ch, err) },
+    }
+}
+
+priv fn channel_reset_cancel(mut ch: Channel, stream: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    channel_reset_stream(mut ch, stream, http.H2Code.Cancel)
+}
+
+/// Fail every call whose own absolute deadline has elapsed, resetting only those streams.
+priv fn channel_expire_due(mut ch: Channel, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ch.active_deadlines == 0 || ch.earliest_deadline == std.u64.MAX || now < ch.earliest_deadline { return }
+    let due: Vec<u32> = []
+    let next_min: u64 = std.u64.MAX
+    if ch.deadline_indexed {
+        while ch.deadline_heap.len() > 0 {
+            let top: ChannelDeadline = ch.deadline_heap[0]
+            let .Some(idx) = channel_deadline_live_idx(ch, top) else {
+                channel_deadline_pop(mut ch.deadline_heap)
+                continue
+            }
+            if now >= top.deadline {
+                channel_deadline_pop(mut ch.deadline_heap)
+                ch.calls[idx].fail_stream(Status.deadline_exceeded("deadline exceeded"))
+                ch.calls[idx].mark_wire_reset()
+                due.push(top.stream)
+            } else {
+                next_min = top.deadline
+                break
+            }
+        }
+    } else {
+        for i in 0..ch.calls.len() {
+            if ch.calls[i].is_finished() { continue }
+            let deadline: u64 = ch.calls[i].deadline()
+            if deadline != std.u64.MAX && now >= deadline {
+                let sid: u32 = ch.calls[i].stream_id()
+                ch.calls[i].fail_stream(Status.deadline_exceeded("deadline exceeded"))
+                ch.calls[i].mark_wire_reset()
+                due.push(sid)
+            } else if deadline < next_min {
+                next_min = deadline
+            }
+        }
+    }
+    ch.earliest_deadline = next_min
+    ch.earliest_exact = true
+    if due.len() == 0 || ch.failed is .Some { .. } { return }
+    if due.len() > 1 { due.sort() }
+    for sid in due {
+        ch.socket.drop_queued_data(sid)
+        ch.socket.reset(sid, http.H2Code.Cancel)
+    }
+    let grace: u64 = http.read_deadline(now, 1_000)
+    try {
+        channel_flush_socket(mut ch, grace)?
+    } catch {
+        // Write failures already call `channel_mark_failed` in `channel_flush_socket`;
+        // an already-elapsed grace window leaves RST_STREAM queued for the next flush.
+        err => if !(err.code is .DeadlineExceeded) { channel_note_failed(mut ch, err) },
+    }
+}
+
+priv fn channel_scan_earliest_deadline(ch: Channel) -> u64 {
+    let next_min: u64 = std.u64.MAX
+    for i in 0..ch.calls.len() {
+        if ch.calls[i].is_finished() { continue }
+        let d: u64 = ch.calls[i].deadline()
+        if d < next_min { next_min = d }
+    }
+    next_min
+}
+
+priv fn channel_earliest_deadline(ch: Channel, fallback: u64) -> u64 {
+    if ch.active_deadlines == 0 { return fallback }
+    if ch.earliest_exact || fallback <= ch.earliest_deadline {
+        if ch.earliest_deadline < fallback { return ch.earliest_deadline }
+        return fallback
+    }
+    if ch.deadline_indexed {
+        if ch.deadline_heap.len() == 0 { return fallback }
+        let top: ChannelDeadline = ch.deadline_heap[0]
+        if channel_deadline_live_idx(ch, top) is .Some(_) {
+            if top.deadline < fallback { return top.deadline }
+            return fallback
+        }
+    }
+    let next_min: u64 = channel_scan_earliest_deadline(ch)
+    if next_min < fallback { next_min } else { fallback }
+}
+
+priv fn channel_earliest_deadline_mut(mut ch: Channel, fallback: u64) -> u64 {
+    if ch.active_deadlines == 0 { return fallback }
+    if !ch.earliest_exact && ch.earliest_deadline < fallback {
+        let next_min: u64 = if ch.deadline_indexed {
+            channel_deadline_peek_live_mut(mut ch)
+        } else {
+            channel_scan_earliest_deadline(ch)
+        }
+        ch.earliest_deadline = next_min
+        ch.earliest_exact = true
+    }
+    if ch.earliest_deadline < fallback { ch.earliest_deadline } else { fallback }
+}
+
+priv fn channel_abort_call(mut ch: Channel, idx: u64, status: Status)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id: u32 = ch.calls[idx].stream_id()
+    let d: u64 = ch.calls[idx].deadline()
+    ch.calls[idx].fail_stream(status)
+    // Unconditional: `CallState.feed_data` may already mark `.Finished` on `queue_exceeded`.
+    channel_note_deadline_dropped(mut ch, d)
+    channel_reset_cancel(mut ch, id)
+}
+
+/// Route one incremental HTTP/2 streaming event to its call's state. Stream-local gRPC
+/// protocol errors fail/reset only that call; transport errors fail the channel.
+priv fn channel_route_event(mut ch: Channel, move event: http.H2StreamEvent, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    match event {
+        http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+            let .Some(idx) = channel_find(ch, stream) else { return }
+            if end_stream {
+                let parsed: TrailersOnly = try {
+                    parse_trailers_only(headers)?
+                } catch { err => { channel_abort_call(mut ch, idx, err); return } }
+                let was_finished: bool = ch.calls[idx].is_finished()
+                let d: u64 = ch.calls[idx].deadline()
+                ch.calls[idx].apply_trailers_only(parsed)
+                if !was_finished { channel_note_deadline_dropped(mut ch, d) }
+                return
+            }
+            let head: ResponseHead = try {
+                parse_response_headers(headers)?
+            } catch { err => { channel_abort_call(mut ch, idx, err); return } }
+            try {
+                ch.calls[idx].apply_initial_headers(move head)?
+            } catch { err => { channel_abort_call(mut ch, idx, err); return } }
+        },
+        http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+            let .Some(idx) = channel_find(ch, stream) else { return }
+            let n: u64 = bytes.len()
+            if ch.calls[idx].is_finished() {
+                if n > 0 {
+                    try {
+                        ch.socket.release_stream_capacity(stream, n)?
+                    } catch { err => {
+                        let st = channel_h2_status(err)
+                        channel_mark_failed(mut ch, st)
+                        fail st
+                    } }
+                }
+                return
+            }
+            let feed_error: Option<Status> = try {
+                ch.calls[idx].feed_data(bytes.view_of())?
+                .None
+            } catch { err => .Some(err) }
+            match feed_error {
+                .Some(err) => {
+                    channel_abort_call(mut ch, idx, err)
+                    return
+                },
+                .None => (),
+            }
+            if n > 0 && !ch.calls[idx].is_finished() {
+                try {
+                    ch.socket.release_stream_capacity(stream, n)?
+                } catch { err => {
+                    let st = channel_h2_status(err)
+                    channel_mark_failed(mut ch, st)
+                    fail st
+                } }
+            }
+            if end_stream && !ch.calls[idx].is_finished() {
+                let d: u64 = ch.calls[idx].deadline()
+                ch.calls[idx].apply_end_without_trailers()
+                channel_note_deadline_dropped(mut ch, d)
+            }
+        },
+        http.H2StreamEvent.Trailers { stream, trailers } => {
+            let .Some(idx) = channel_find(ch, stream) else { return }
+            if ch.calls[idx].is_finished() { return }
+            let parsed: Trailers = try {
+                parse_trailers(trailers)?
+            } catch { err => { channel_abort_call(mut ch, idx, err); return } }
+            let d: u64 = ch.calls[idx].deadline()
+            ch.calls[idx].apply_trailers(parsed)
+            channel_note_deadline_dropped(mut ch, d)
+        },
+        http.H2StreamEvent.Reset { stream, code } => {
+            let .Some(idx) = channel_find(ch, stream) else { return }
+            let d: u64 = ch.calls[idx].deadline()
+            let expired: bool = d != std.u64.MAX && std.sys.Clock.now() >= d
+            let status: Status = if code == 8 && expired { Status.deadline_exceeded("deadline exceeded") } else { Status.h2_reset(code) }
+            channel_fail_call(mut ch, idx, status)
+        },
+        http.H2StreamEvent.Informational { .. } => (),
+        http.H2StreamEvent.GoAway { last, code } => {
+            let status: Status = if code == 0 { Status.unavailable("connection draining") } else { Status.h2_reset(code) }
+            if code == 0 {
+                for i in 0..ch.calls.len() {
+                    if ch.calls[i].stream_id() > last {
+                        channel_fail_call(mut ch, i, status)
+                    }
+                }
+            } else {
+                channel_mark_failed(mut ch, status)
+            }
+        },
+    }
+    let _ = deadline
+}
+
+/// One bounded pump: dispatch at most one event/progress, or fail with DeadlineExceeded
+/// on timeout. Timeout leaves the connection and sibling streams intact.
+priv fn channel_pump(mut ch: Channel, deadline: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let poll_res: Result<http.H2Poll, Status> = try {
+        .Ok(channel_poll_socket(mut ch, deadline)?)
+    } catch { err => .Err(err) }
+    let poll: http.H2Poll = match poll_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            if !(err.code is .DeadlineExceeded) {
+                channel_mark_failed(mut ch, err.clone())
+            }
+            fail err
+        },
+    }
+    match poll {
+        http.H2Poll.Event(ev) => channel_route_event(mut ch, move ev, deadline)?,
+        http.H2Poll.Progress => (),
+        http.H2Poll.Timeout => fail Status.deadline_exceeded("deadline exceeded"),
+        http.H2Poll.Eof => {
+            let st = Status.unavailable("connection closed")
+            channel_mark_failed(mut ch, st)
+            fail st
+        },
+    }
+}
+
+priv fn channel_effective_deadline(effective: CallOptions) -> u64
+    needs { std.sys.Clock } {
+    let wall_now: u64 = channel_wall_now_ns()
+    let mono_now: u64 = std.sys.Clock.now()
+    match effective.remaining_ns(wall_now) {
+        .Some(ns) => mono_now.saturating_add(ns),
+        .None => std.u64.MAX,
+    }
+}
+
+/// Open a raw HTTP/2 stream for an RPC and register its call state.
+priv fn channel_open_stream(mut ch: Channel, path: str, move options: CallOptions, request: RequestState) -> (CallSender, CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    channel_expire_due(mut ch, std.sys.Clock.now())
+    if ch.failed is .Some(st) { fail st.clone() }
+    let wall_now: u64 = channel_wall_now_ns()
+    let effective: CallOptions = match options.deadline {
+        .None => match ch.default_timeout_ms {
+            .Some(ms) => options.with_timeout_ms(ms),
+            .None => options,
+        },
+        _ => options,
+    }
+    let deadline: u64 = channel_effective_deadline(effective)
+    if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+        fail Status.deadline_exceeded("deadline exceeded")
+    }
+    let request_encoding: Compression = effective.compression
+    let headers: Vec<http.H2Field> = try {
+        request_headers(path, ch.scheme, ch.authority, move effective, wall_now)?
+    } catch { err => fail err }
+    let end_stream: bool = request is .HalfClosed
+    let id: u32 = try {
+        ch.socket.open_stream(move headers, end_stream)?
+    } catch { err => fail channel_h2_status(err) }
+    let call: CallState = CallState.new(id, deadline, request_encoding, ch.limits, ch.max_queued_messages, ch.max_queued_bytes)
+    let idx: u64 = channel_push_call(mut ch, move call)
+    if end_stream {
+        ch.calls[idx].mark_half_closed()
+    }
+    try {
+        channel_flush_socket(mut ch, deadline)?
+    } catch { err => {
+        let _ = channel_take_call_at(mut ch, ch.calls.len() - 1)
+        channel_reset_stream(mut ch, id, http.H2Code.Cancel)
+        fail err
+    } }
+    (CallSender { stream: id, nonce: ch.nonce }, CallReceiver { stream: id, nonce: ch.nonce })
+}

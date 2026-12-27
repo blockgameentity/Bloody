@@ -1,0 +1,1121 @@
+/// CRC32 copy, flags, EOCD/ZIP64 central-directory scanning, and overlap validation.
+namespace zip
+
+@inline
+priv fn zip_copy(bytes: [u8]) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.items.copy_from_slice(0u64, bytes, 0u64, n)
+    out
+}
+
+/// Copy `bytes` into `out` starting at `base` in L2-resident chunks while computing its CRC-32 so
+/// large payloads are streamed from RAM once. Callers ensure `out` has capacity for
+/// `base + bytes.len()`.
+@inline
+@overflow(wrap)
+priv fn copy_and_crc32_chunked(mut out: buf<u8>, base: u64, bytes: [u8]) -> u32 {
+    let n: u64 = bytes.len()
+    let crc: u32 = 0u32
+    let at: u64 = 0u64
+    while at < n {
+        let rem: u64 = n - at
+        let step: u64 = if rem > CRC_COPY_CHUNK { CRC_COPY_CHUNK } else { rem }
+        let chunk: [u8] = bytes[at..at + step]
+        crc = std.hash.crc32_from(crc, chunk)
+        out.copy_from_slice(base + at, chunk, 0u64, step)
+        at += step
+    }
+    crc
+}
+
+/// Copy `bytes` into a fresh `Vec<u8>` while computing its CRC-32. Past `CRC_COPY_THRESHOLD`,
+/// interleaves CRC-32 and copy in L2-resident chunks so the source is streamed from RAM once.
+@inline
+@overflow(wrap)
+priv fn copy_and_crc32(bytes: [u8]) -> (Vec<u8>, u32) {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return (Vec.new<u8>(), 0u32) }
+    if n <= CRC_COPY_THRESHOLD {
+        let crc: u32 = std.hash.crc32(bytes)
+        return (zip_copy(bytes), crc)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let crc: u32 = copy_and_crc32_chunked(mut out.items, 0u64, bytes)
+    (out, crc)
+}
+
+/// Exact overflow-safe test that `plain` exceeds `compressed * RATIO_MAX`.
+priv fn ratio_impossible(plain: u64, compressed: u64) -> bool {
+    plain > 0 && (compressed == 0 || (plain - 1) / RATIO_MAX >= compressed)
+}
+
+priv fn zip_narrow(n: u64) -> u32 {
+    if n >= ZIP_MAX { 0xffff_ffffu32 } else { n.to_u32() }
+}
+
+@derive(Copy)
+priv struct Directory {
+    priv offset: u64
+    priv size: u64
+    priv count: u64
+}
+
+@derive(Copy)
+priv struct EntrySpan {
+    priv start: u64
+    priv end: u64
+}
+
+@cold
+priv fn check_flags_fail(flags: u16) fails { Error } {
+    if (flags & (FLAG_ENCRYPTED | FLAG_STRONG | FLAG_CENTRAL_ENCRYPTED)) != 0 {
+        fail Error.Unsupported { feature: .Encrypted }
+    }
+    if (flags & FLAG_PATCHED) != 0 {
+        fail Error.Unsupported { feature: .PatchedData }
+    }
+    if (flags & FLAG_ENHANCED) != 0 {
+        fail Error.Unsupported { feature: .EnhancedDeflate }
+    }
+    let unknown = flags & (0xffffu16 ^ SUPPORTED_FLAGS)
+    fail Error.Unsupported { feature: .UnsupportedFlags { bits: unknown } }
+}
+
+@inline
+priv fn check_flags(flags: u16) fails { Error } {
+    if (flags & (0xffffu16 ^ SUPPORTED_FLAGS)) != 0 {
+        check_flags_fail(flags)?
+    }
+}
+
+priv fn method_code(method: Method) -> u16 {
+    match method {
+        .Stored => 0
+        .Deflated => 8
+    }
+}
+
+@derive(Copy)
+priv enum EocdCandidate {
+    Exact { dir: Directory }
+    Fallback { dir: Directory }
+    LocatorFallback { dir: Directory }
+    Split
+    Reject
+}
+
+priv fn eocd_is_valid(candidate: EocdCandidate) -> bool {
+    match candidate {
+        .Exact { .. } => true
+        .Fallback { .. } => true
+        .LocatorFallback { .. } => false
+        .Split => false
+        .Reject => false
+    }
+}
+
+/// Lazy functional-graph binary-lifting cache (`2^16 = 65536`, covering all classic `u16` counts)
+/// so repeated `directory_spans_exact` probes over overlapping central-directory chains parse each
+/// header at most once across the entire EOCD scan.
+/// `up[id * 16 + 0]` uses `0` = unexpanded, `DIR_WALK_DEAD` = invalid/EOF, otherwise next node id.
+priv const DIR_WALK_DEAD: u32 = std.u32.MAX
+/// Hard cap on cached header offsets per scan (covers a full 65,535-entry classic directory
+/// plus its terminal offset); once full, probes fall back to zero-alloc `directory_spans_exact`.
+priv const DIR_WALK_MAX_NODES: u64 = 65_536u64
+
+priv struct DirWalkCache {
+    priv node_of: Map<u64, u32>,
+    priv offs: Vec<u64>,
+    priv up: Vec<u32>,
+}
+
+priv fn dir_walk_cache_empty() -> DirWalkCache {
+    DirWalkCache { node_of: Map.new<u64, u32>(), offs: [], up: [] }
+}
+
+priv fn dir_walk_next_off(data: [u8], cur: u64) -> Option<u64> {
+    if cur > data.len() || data.len() - cur < 46u64 || std.bytes.load_u32_le(data, cur) != SIG_CENTRAL {
+        return .None
+    }
+    let step = 46u64
+        + std.bytes.load_u16_le(data, cur + 28u64).to_u64()
+        + std.bytes.load_u16_le(data, cur + 30u64).to_u64()
+        + std.bytes.load_u16_le(data, cur + 32u64).to_u64()
+    if step > data.len() - cur { return .None }
+    .Some(cur + step)
+}
+
+@overflow(wrap)
+priv fn dir_walk_intern(mut c: DirWalkCache, off: u64) -> u32 {
+    if c.offs.len() == 0u64 {
+        c.offs.push(0u64)
+        for _ in 0u64..16u64 { c.up.push(0u32) }
+    }
+    if c.node_of.get_cloned(off) is .Some(id) { return id }
+    if c.offs.len() > DIR_WALK_MAX_NODES { return 0u32 }
+    let id: u32 = c.offs.len().to_u32()
+    c.offs.push(off)
+    for _ in 0u64..16u64 { c.up.push(0u32) }
+    c.node_of.insert(off, id)
+    id
+}
+
+@overflow(wrap)
+priv fn dir_walk_fill_up(mut c: DirWalkCache, id: u32, nxt: u32) {
+    let base: u64 = id.to_u64() * 16u64
+    c.up[base] = nxt
+    let cur: u32 = nxt
+    for k in 1u64..16u64 {
+        if cur == 0u32 || cur == DIR_WALK_DEAD {
+            c.up[base + k] = 0u32
+            break
+        }
+        cur = c.up[cur.to_u64() * 16u64 + (k - 1u64)]
+        c.up[base + k] = if cur == DIR_WALK_DEAD { 0u32 } else { cur }
+    }
+}
+
+@overflow(wrap)
+priv fn dir_walk_jump_lazy(mut c: DirWalkCache, start_id: u32, steps: u64) -> (u32, u64) {
+    let cur: u32 = start_id
+    let rem: u64 = steps
+    let k: u64 = 15u64
+    while rem > 0u64 {
+        let bit: u64 = 1u64 << k
+        if rem >= bit {
+            let base: u64 = cur.to_u64() * 16u64
+            let target: u32 = c.up[base + k]
+            if target == 0u32 && k > 0u64 {
+                let half: u32 = c.up[base + (k - 1u64)]
+                if half != 0u32 && half != DIR_WALK_DEAD {
+                    let t2: u32 = c.up[half.to_u64() * 16u64 + (k - 1u64)]
+                    if t2 != 0u32 && t2 != DIR_WALK_DEAD {
+                        c.up[base + k] = t2
+                        target = t2
+                    }
+                }
+            }
+            if target != 0u32 && target != DIR_WALK_DEAD {
+                cur = target
+                rem -= bit
+                if k < 15u64 { k += 1u64 }
+                continue
+            }
+        }
+        if k == 0u64 { break }
+        k -= 1u64
+    }
+    (cur, rem)
+}
+
+@overflow(wrap)
+priv fn directory_spans_exact_cached(data: [u8], dir: Directory, mut cache: DirWalkCache) -> bool {
+    if dir.offset > data.len() || dir.size > data.len() - dir.offset { return false }
+    if dir.count == 0u64 { return dir.size == 0u64 }
+    if dir.count > dir.size / 46u64 || dir.count > 65_535u64 { return false }
+    let end: u64 = dir.offset + dir.size
+    let cur_id: u32 = dir_walk_intern(mut cache, dir.offset)
+    if cur_id == 0u32 { return directory_spans_exact(data, dir) }
+    let rem: u64 = dir.count
+    while rem > 0u64 {
+        let (jumped, new_rem) = dir_walk_jump_lazy(mut cache, cur_id, rem)
+        cur_id = jumped
+        rem = new_rem
+        if rem == 0u64 { break }
+        if cache.offs[cur_id.to_u64()] >= end { return false }
+        if cache.up[cur_id.to_u64() * 16u64] == DIR_WALK_DEAD { return false }
+        let trail: Vec<u32> = []
+        let dead: bool = false
+        let full_from: Option<(u64, u64)> = .None
+        while rem > 0u64 && cache.up[cur_id.to_u64() * 16u64] == 0u32 {
+            let co: u64 = cache.offs[cur_id.to_u64()]
+            if co >= end { dead = true; break }
+            match dir_walk_next_off(data, co) {
+                .Some(no) => {
+                    let nid: u32 = dir_walk_intern(mut cache, no)
+                    if nid == 0u32 {
+                        full_from = .Some((no, rem - 1u64))
+                        break
+                    }
+                    trail.push(cur_id)
+                    cache.up[cur_id.to_u64() * 16u64] = nid
+                    cur_id = nid
+                    rem -= 1u64
+                },
+                .None => {
+                    cache.up[cur_id.to_u64() * 16u64] = DIR_WALK_DEAD
+                    dead = true
+                    break
+                },
+            }
+        }
+        let ti: u64 = trail.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            let nid: u32 = trail[ti]
+            let nxt: u32 = cache.up[nid.to_u64() * 16u64]
+            dir_walk_fill_up(mut cache, nid, nxt)
+        }
+        if full_from is .Some((no, rem_left)) {
+            if no > end { return false }
+            return directory_spans_exact(data, Directory { offset: no, size: end - no, count: rem_left })
+        }
+        if dead { return false }
+    }
+    cache.offs[cur_id.to_u64()] == end
+}
+priv fn directory_spans_exact(data: [u8], dir: Directory) -> bool {
+    if dir.offset > data.len() || dir.size > data.len() - dir.offset { return false }
+    let end = dir.offset + dir.size
+    let cur = dir.offset
+    for _ in 0..dir.count {
+        if cur > end || end - cur < 46 || std.bytes.load_u32_le(data, cur) != SIG_CENTRAL {
+            return false
+        }
+        let step = 46u64
+            + std.bytes.load_u16_le(data, cur + 28).to_u64()
+            + std.bytes.load_u16_le(data, cur + 30).to_u64()
+            + std.bytes.load_u16_le(data, cur + 32).to_u64()
+        if step > end - cur { return false }
+        cur += step
+    }
+    cur == end
+}
+
+priv fn extra_has_zip64(extra: [u8]) -> bool {
+    let pos: u64 = 0u64
+    while pos + 4u64 <= extra.len() {
+        let tag: u16 = std.bytes.load_u16_le(extra, pos)
+        let len: u64 = std.bytes.load_u16_le(extra, pos + 2u64).to_u64()
+        if len > extra.len() - pos - 4u64 { return false }
+        if tag == 1u16 { return true }
+        pos += 4u64 + len
+    }
+    false
+}
+
+priv fn match_data_descriptor(
+    data: [u8],
+    at: u64,
+    limit: u64,
+    crc: u32,
+    compressed: u64,
+    plain: u64,
+    zip64: bool,
+) -> Option<u64> {
+    let avail: u64 = limit - at
+    if zip64 {
+        if avail >= 24u64
+            && std.bytes.load_u32_le(data, at) == SIG_DATA_DESC
+            && std.bytes.load_u32_le(data, at + 4u64) == crc
+            && std.bytes.load_u64_le(data, at + 8u64) == compressed
+            && std.bytes.load_u64_le(data, at + 16u64) == plain
+        {
+            return .Some(24u64)
+        }
+        if avail >= 20u64
+            && std.bytes.load_u32_le(data, at) == crc
+            && std.bytes.load_u64_le(data, at + 4u64) == compressed
+            && std.bytes.load_u64_le(data, at + 12u64) == plain
+        {
+            return .Some(20u64)
+        }
+        return .None
+    }
+    if avail >= 16u64
+        && std.bytes.load_u32_le(data, at) == SIG_DATA_DESC
+        && std.bytes.load_u32_le(data, at + 4u64) == crc
+        && std.bytes.load_u32_le(data, at + 8u64).to_u64() == compressed
+        && std.bytes.load_u32_le(data, at + 12u64).to_u64() == plain
+    {
+        return .Some(16u64)
+    }
+    if avail >= 12u64
+        && std.bytes.load_u32_le(data, at) == crc
+        && std.bytes.load_u32_le(data, at + 4u64).to_u64() == compressed
+        && std.bytes.load_u32_le(data, at + 8u64).to_u64() == plain
+    {
+        return .Some(12u64)
+    }
+    .None
+}
+
+/// Returns the end offset of a `FLAG_DESCRIPTOR` entry's trailing data descriptor (APPNOTE
+/// 4.3.9.1/4.3.9.2: required whenever bit 3 is set, with 8-byte size fields whenever a ZIP64 extra
+/// field is present or any size sentinel/value is ZIP64), or `.None` if no matching descriptor
+/// fits before `dir_start`.
+priv fn entry_descriptor_end(
+    data: [u8],
+    entry_end: u64,
+    dir_start: u64,
+    local_extra: [u8],
+    central_has_zip64: bool,
+    local_has_zip64: bool,
+    crc32: u32,
+    compressed: u64,
+    plain: u64,
+) -> Option<u64> {
+    let desc_zip64: bool = central_has_zip64
+        || compressed >= ZIP_MAX || plain >= ZIP_MAX
+        || local_has_zip64
+        || extra_has_zip64(local_extra)
+    match match_data_descriptor(data, entry_end, dir_start, crc32, compressed, plain, desc_zip64) {
+        .Some(desc_len) => .Some(entry_end + desc_len),
+        .None => .None,
+    }
+}
+
+/// Whether a validated local header deferred at least one nonzero CRC/size field to a trailing
+/// data descriptor (using zero in the local header, including inside a ZIP64 extra field).
+priv fn local_fields_deferred(data: [u8], offset: u64, local_extra: [u8], crc32: u32, compressed: u64, plain: u64) -> bool fails { Error } {
+    let local_crc: u32 = std.bytes.load_u32_le(data, offset + 14u64)
+    let local_comp: u64 = std.bytes.load_u32_le(data, offset + 18u64).to_u64()
+    let local_plain: u64 = std.bytes.load_u32_le(data, offset + 22u64).to_u64()
+    let dummy_off: u64 = 0u64
+    let dummy_disk: u64 = 0u64
+    if local_comp == ZIP_MAX || local_plain == ZIP_MAX {
+        zip64_extra(local_extra, mut local_plain, mut local_comp, mut dummy_off, mut dummy_disk)?
+    }
+    local_crc != crc32 || local_comp != compressed || local_plain != plain
+}
+
+/// Returns the overlap-checked end offset of a `FLAG_DESCRIPTOR` entry on the main parse path
+/// (`from_bytes_with` and `check_overlap_from_dir`). Tries the APPNOTE-preferred descriptor width
+/// first, then falls back to the alternate width (e.g. Go `archive/zip` and `java.util.zip` emit
+/// a 16/12-byte classic descriptor for a small entry even when the central header carries a ZIP64
+/// extra for an offset `>= 4 GiB`; `match_data_descriptor` still refuses classic width whenever
+/// `compressed` or `plain >= ZIP_MAX`). When no matching descriptor follows, fails
+/// `Error.Malformed` if the local header deferred any field, or returns `entry_end` when all
+/// local CRC/size fields already repeat the central directory.
+priv fn entry_record_end(
+    data: [u8],
+    offset: u64,
+    entry_end: u64,
+    dir_start: u64,
+    local_extra: [u8],
+    central_has_zip64: bool,
+    local_has_zip64: bool,
+    crc32: u32,
+    compressed: u64,
+    plain: u64,
+) -> u64 fails { Error } {
+    let desc_zip64: bool = central_has_zip64
+        || compressed >= ZIP_MAX || plain >= ZIP_MAX
+        || local_has_zip64
+        || extra_has_zip64(local_extra)
+    match match_data_descriptor(data, entry_end, dir_start, crc32, compressed, plain, desc_zip64) {
+        .Some(desc_len) => return entry_end + desc_len,
+        .None => (),
+    }
+    if !desc_zip64 || (compressed < ZIP_MAX && plain < ZIP_MAX) {
+        match match_data_descriptor(data, entry_end, dir_start, crc32, compressed, plain, !desc_zip64) {
+            .Some(desc_len) => return entry_end + desc_len,
+            .None => (),
+        }
+    }
+    if local_fields_deferred(data, offset, local_extra, crc32, compressed, plain)? {
+        fail Error.Malformed
+    }
+    entry_end
+}
+
+@derive(Copy)
+priv struct LocatorEntrySpan {
+    priv span: EntrySpan
+    priv cover_end: u64
+    priv plain: u64
+    priv crc32: u32
+    priv deflated: bool
+    priv verified: bool
+}
+
+@derive(Copy)
+priv struct CdEntryMeta {
+    priv version_made_by: u16
+    priv flags: u16
+    priv method_raw: u16
+    priv crc32: u32
+    priv compressed: u64
+    priv plain: u64
+    priv disk: u64
+    priv external_attrs: u32
+    priv offset: u64
+    priv name_at: u64
+    priv name_end: u64
+    priv extra_end: u64
+    priv next: u64
+}
+
+/// Reads the fixed 46-byte central-directory header at `at`, validates signature, flags,
+/// compression method, and variable-field bounds within `dir_end`, and returns its metadata.
+@inline
+priv fn read_cd_entry_meta(data: [u8], at: u64, dir_end: u64) -> CdEntryMeta fails { Error } {
+    if dir_end - at < 46u64 { fail Error.Malformed }
+    let cd: [u8] = data[at..at + 46u64]
+    if std.bytes.load_u32_le(cd, 0u64) != SIG_CENTRAL { fail Error.Malformed }
+    let version_made_by: u16 = std.bytes.load_u16_le(cd, 4u64)
+    let flags: u16 = std.bytes.load_u16_le(cd, 8u64)
+    if (flags & (0xffffu16 ^ SUPPORTED_FLAGS)) != 0u16 { check_flags_fail(flags)? }
+    let method_raw: u16 = std.bytes.load_u16_le(cd, 10u64)
+    if method_raw != 0u16 && method_raw != 8u16 {
+        fail Error.Unsupported { feature: .CompressionMethod { method: method_raw } }
+    }
+    let crc32: u32 = std.bytes.load_u32_le(cd, 16u64)
+    let compressed: u64 = std.bytes.load_u32_le(cd, 20u64).to_u64()
+    let plain: u64 = std.bytes.load_u32_le(cd, 24u64).to_u64()
+    let name_len: u64 = std.bytes.load_u16_le(cd, 28u64).to_u64()
+    let extra_len: u64 = std.bytes.load_u16_le(cd, 30u64).to_u64()
+    let comment_len: u64 = std.bytes.load_u16_le(cd, 32u64).to_u64()
+    let disk: u64 = std.bytes.load_u16_le(cd, 34u64).to_u64()
+    let external_attrs: u32 = std.bytes.load_u32_le(cd, 38u64)
+    let offset: u64 = std.bytes.load_u32_le(cd, 42u64).to_u64()
+    let name_at: u64 = at + 46u64
+    let var_len: u64 = name_len + extra_len + comment_len
+    if var_len > dir_end - name_at { fail Error.Malformed }
+    let name_end: u64 = name_at + name_len
+    CdEntryMeta {
+        version_made_by, flags, method_raw, crc32, compressed, plain, disk, external_attrs,
+        offset, name_at, name_end, extra_end: name_end + extra_len, next: name_at + var_len,
+    }
+}
+
+/// Validates the local file header at `offset` against central-directory metadata and returns
+/// `(payload_start, local_extra_start, local_has_zip64_fields)`.
+@inline
+priv fn read_local_header_checked(
+    data: [u8], dir_start: u64, offset: u64, flags: u16, method_raw: u16,
+    name_bytes: [u8], crc32: u32, compressed: u64, plain: u64,
+) -> (u64, u64, bool) fails { Error } {
+    if offset > dir_start || dir_start - offset < 30u64 { fail Error.Malformed }
+    let lh: [u8] = data[offset..offset + 30u64]
+    if std.bytes.load_u32_le(lh, 0u64) != SIG_LOCAL { fail Error.Malformed }
+    let local_flags: u16 = std.bytes.load_u16_le(lh, 6u64)
+    if local_flags != flags { check_flags(local_flags)? }
+    if std.bytes.load_u16_le(lh, 8u64) != method_raw { fail Error.Malformed }
+    let name_len: u64 = name_bytes.len
+    let local_name_len: u64 = std.bytes.load_u16_le(lh, 26u64).to_u64()
+    let local_extra_len: u64 = std.bytes.load_u16_le(lh, 28u64).to_u64()
+    let local_after: u64 = dir_start - offset - 30u64
+    if local_name_len != name_len || local_name_len + local_extra_len > local_after {
+        fail Error.Malformed
+    }
+    let local_name_end: u64 = offset + 30u64 + local_name_len
+    let start: u64 = local_name_end + local_extra_len
+    if !eq_bytes_fast(data[offset + 30u64..local_name_end], name_bytes) { fail Error.Malformed }
+    let local_crc: u32 = std.bytes.load_u32_le(lh, 14u64)
+    let local_comp: u64 = std.bytes.load_u32_le(lh, 18u64).to_u64()
+    let local_plain: u64 = std.bytes.load_u32_le(lh, 22u64).to_u64()
+    if (local_flags & FLAG_DESCRIPTOR) == 0u16 && (flags & FLAG_DESCRIPTOR) == 0u16
+        && local_comp != ZIP_MAX && local_plain != ZIP_MAX
+    {
+        if local_crc != crc32 || local_comp != compressed || local_plain != plain {
+            fail Error.Malformed
+        }
+    } else {
+        check_local_fields(
+            local_flags, flags,
+            EntryCheckFields { crc: local_crc, compressed: local_comp, plain: local_plain },
+            data[local_name_end..start],
+            EntryCheckFields { crc: crc32, compressed, plain },
+        )?
+    }
+    if compressed > dir_start - start { fail Error.Malformed }
+    (start, local_name_end, local_comp == ZIP_MAX || local_plain == ZIP_MAX)
+}
+
+@cold
+priv fn directory_payload_spans(data: [u8], dir: Directory, opts: Options) -> (Vec<LocatorEntrySpan>, Option<Error>) fails { Error } {
+    let spans: Vec<LocatorEntrySpan> = Vec.new<LocatorEntrySpan>()
+    if dir.count == 0u64
+        || dir.offset > data.len()
+        || dir.size > data.len() - dir.offset
+        || dir.count > dir.size / 46u64
+    {
+        return (spans, .None)
+    }
+    let dir_end: u64 = dir.offset + dir.size
+    let cur: u64 = dir.offset
+    let seen: Map<str, u64> = Map.with_capacity<str, u64>(dir.count)
+    let records: Vec<EntrySpan> = Vec.with_capacity<EntrySpan>(dir.count)
+    let total_plain: u64 = 0u64
+    let total_compressed: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let in_order: bool = true
+    // Defer TooManyEntries until after structure, uncovered-EOCD, and covering-payload
+    // checks; ldir is always a classic exact directory (count < 65_535, <= dir.size / 46).
+    let budget_err: Option<Error> = if dir.count > opts.max_entries {
+        .Some(Error.TooManyEntries { count: dir.count, limit: opts.max_entries })
+    } else {
+        .None
+    }
+    for idx in 0u64..dir.count {
+        let meta_opt: Option<CdEntryMeta> = try {
+            .Some(read_cd_entry_meta(data, cur, dir_end)?)
+        } catch { Error.Malformed | Error.Unsupported { .. } => .None, other => fail other }
+        let .Some(m) = meta_opt else { return (Vec.new<LocatorEntrySpan>(), .None) }
+        let flags = m.flags; let method_raw = m.method_raw; let crc32 = m.crc32
+        let compressed = m.compressed; let plain = m.plain; let disk = m.disk; let offset = m.offset
+        let name_len: u64 = m.name_end - m.name_at
+        if name_len == 0u64 { return (Vec.new<LocatorEntrySpan>(), .None) }
+        let name_bytes: [u8] = data[m.name_at..m.name_end]
+        if has_nul_fast(name_bytes) { return (Vec.new<LocatorEntrySpan>(), .None) }
+        let path: str = std.text.from_utf8_slice(name_bytes) ?? ""
+        if path.len() != name_len || seen.put(path, idx) != idx {
+            return (Vec.new<LocatorEntrySpan>(), .None)
+        }
+        let central_extra: [u8] = data[m.name_end..m.extra_end]
+        let has_sentinel: bool = plain == ZIP_MAX || compressed == ZIP_MAX || offset == ZIP_MAX || disk == 65_535u64
+        let central_has_zip64: bool = has_sentinel || extra_has_zip64(central_extra)
+        if has_sentinel {
+            let ok: bool = try {
+                zip64_extra(central_extra, mut plain, mut compressed, mut offset, mut disk)?
+                true
+            } catch { Error.Malformed => false, other => fail other }
+            if !ok { return (Vec.new<LocatorEntrySpan>(), .None) }
+        }
+        if method_raw == 0u16 && compressed != plain { return (Vec.new<LocatorEntrySpan>(), .None) }
+        if plain > opts.max_entry_bytes {
+            if budget_err is .None {
+                budget_err = .Some(Error.EntryTooLarge { size: plain, limit: opts.max_entry_bytes })
+            }
+        } else if plain > opts.max_inflated_bytes - total_plain {
+            if budget_err is .None {
+                budget_err = .Some(Error.AggregateTooLarge { used: total_plain, size: plain, limit: opts.max_inflated_bytes })
+            }
+        } else {
+            total_plain += plain
+        }
+        if disk != 0u64 || offset > dir.offset || dir.offset - offset < 30u64
+            || (std.bytes.load_u16_le(data, offset + 6u64) & (0xffffu16 ^ SUPPORTED_FLAGS)) != 0u16
+        {
+            return (Vec.new<LocatorEntrySpan>(), .None)
+        }
+        let loc_opt: Option<(u64, u64, bool)> = try {
+            .Some(read_local_header_checked(data, dir.offset, offset, flags, method_raw, name_bytes, crc32, compressed, plain)?)
+        } catch { Error.Malformed => .None, other => fail other }
+        let .Some((start, local_name_end, local_has_zip64)) = loc_opt else {
+            return (Vec.new<LocatorEntrySpan>(), .None)
+        }
+        if compressed > dir.offset - total_compressed {
+            return (Vec.new<LocatorEntrySpan>(), .None)
+        }
+        total_compressed += compressed
+        let entry_end: u64 = start + compressed
+        let record_end: u64 = entry_end
+        if (flags & FLAG_DESCRIPTOR) != 0u16 {
+            let .Some(end_dd) = entry_descriptor_end(data, entry_end, dir.offset, data[local_name_end..start], central_has_zip64, local_has_zip64, crc32, compressed, plain) else {
+                return (Vec.new<LocatorEntrySpan>(), .None)
+            }
+            record_end = end_dd
+        }
+        if offset < prev_end { in_order = false }
+        prev_end = record_end
+        records.push(EntrySpan { start: offset, end: record_end })
+        if record_end - start >= 22u64 {
+            spans.push(LocatorEntrySpan {
+                span: EntrySpan { start, end: entry_end },
+                cover_end: record_end,
+                plain,
+                crc32,
+                deflated: method_raw == 8u16,
+                verified: false,
+            })
+        }
+        cur = m.next
+    }
+    if cur != dir_end { return (Vec.new<LocatorEntrySpan>(), .None) }
+    if !in_order {
+        let disjoint: bool = try {
+            check_overlap(mut records)?
+            true
+        } catch { Error.Overlap => false, other => fail other }
+        if !disjoint { return (Vec.new<LocatorEntrySpan>(), .None) }
+        if spans.len() >= 2u64 {
+            spans.sort_by(|a: LocatorEntrySpan, b: LocatorEntrySpan| -> std.Ordering {
+                if a.span.start < b.span.start {
+                    std.Ordering.Less
+                } else if a.span.start > b.span.start {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            })
+        }
+    }
+    (spans, budget_err)
+}
+
+priv fn find_covering_span(spans: [LocatorEntrySpan], lo: u64, hi: u64) -> Option<u64> {
+    if spans.len == 0u64 || lo >= hi || lo < spans[0u64].span.start { return .None }
+    let left: u64 = 0u64
+    let right: u64 = spans.len
+    while left + 1u64 < right {
+        let mid: u64 = left + (right - left) / 2u64
+        if spans[mid].span.start <= lo {
+            left = mid
+        } else {
+            right = mid
+        }
+    }
+    if hi <= spans[left].cover_end { .Some(left) } else { .None }
+}
+
+@derive(Copy)
+priv enum LocatorVerify {
+    Valid,
+    Corrupt,
+    OverBudget,
+}
+
+/// Verify a deflated covering entry's payload without exceeding `opts` single-entry or
+/// remaining aggregate inflation budgets. `InflatedTooLarge` is `.Corrupt` whenever
+/// `entry.plain <= eff_cap` (the stream exceeded its own declared size, not a caller
+/// budget), and `.OverBudget` only when `entry.plain > eff_cap`.
+@cold
+priv fn verify_deflate_locator_entry(
+    data: [u8],
+    entry: LocatorEntrySpan,
+    opts: Options,
+    mut inflate_rem: u64,
+) -> LocatorVerify fails { Error } {
+    let raw: [u8] = data[entry.span.start..entry.span.end]
+    if ratio_impossible(entry.plain, raw.len()) { return .Corrupt }
+    let single_cap: u64 = if opts.max_inflate_bytes < opts.max_entry_bytes {
+        opts.max_inflate_bytes
+    } else {
+        opts.max_entry_bytes
+    }
+    let eff_cap: u64 = if inflate_rem < single_cap { inflate_rem } else { single_cap }
+    let over_budget: bool = entry.plain > eff_cap
+    let spend: u64 = if over_budget { eff_cap } else { entry.plain }
+    let check_opts: Options = Options { max_inflate_bytes: spend }
+    let res: LocatorVerify = try {
+        let _ = zip_inflate_checked(raw, entry.plain, entry.crc32, check_opts)?
+        .Valid
+    } catch {
+        Error.Malformed | Error.Truncated | Error.SizeMismatch | Error.CrcMismatch => .Corrupt,
+        Error.InflatedTooLarge { .. } => if over_budget { .OverBudget } else { .Corrupt },
+        other => fail other,
+    }
+    inflate_rem -= spend
+    res
+}
+
+priv fn check_directory_bounds(data: [u8], dir: Directory, bound: u64, contiguous_end: bool) -> EocdCandidate {
+    if dir.offset > bound || dir.size != bound - dir.offset || dir.count > dir.size / 46 {
+        return .Reject
+    }
+    if dir.count == 0 {
+        if dir.size != 0 { return .Reject }
+    } else {
+        if std.bytes.load_u32_le(data, dir.offset) != SIG_CENTRAL { return .Reject }
+        let first_end = 46
+            + std.bytes.load_u16_le(data, dir.offset + 28).to_u64()
+            + std.bytes.load_u16_le(data, dir.offset + 30).to_u64()
+            + std.bytes.load_u16_le(data, dir.offset + 32).to_u64()
+        if first_end > dir.size { return .Reject }
+    }
+    if contiguous_end && (dir.count != 0 || bound == 0) {
+        .Exact { dir }
+    } else {
+        .Fallback { dir }
+    }
+}
+
+priv fn eocd_zip64(
+    data: [u8],
+    p: u64,
+    disk: u16,
+    directory_disk: u16,
+    disk_count: u64,
+    classic_dir: Directory,
+) -> (EocdCandidate, bool) {
+    if p < 76 { return (.Reject, false) }
+    let z = std.bytes.load_u64_le(data, p - 12)
+    if z > p - 76 || std.bytes.load_u32_le(data, p - 16) != 0 || std.bytes.load_u32_le(data, p - 4) != 1 {
+        return (.Reject, false)
+    }
+    if std.bytes.load_u32_le(data, z) != SIG_ZIP64_EOCD { return (.Reject, false) }
+    let record_size = std.bytes.load_u64_le(data, z + 4)
+    let max_record_size = p - z - 32
+    if record_size < 44 || record_size > max_record_size { return (.Reject, false) }
+    let z_count = std.bytes.load_u64_le(data, z + 32)
+    let z_size = std.bytes.load_u64_le(data, z + 40)
+    let z_offset = std.bytes.load_u64_le(data, z + 48)
+    let bounds = check_directory_bounds(
+        data,
+        Directory { offset: z_offset, size: z_size, count: z_count },
+        z,
+        record_size == max_record_size,
+    )
+    let valid_struct = eocd_is_valid(bounds)
+    if std.bytes.load_u64_le(data, z + 16) != 0 || z_count != std.bytes.load_u64_le(data, z + 24)
+        || (disk != 0 && disk != 65_535) || (directory_disk != 0 && directory_disk != 65_535)
+    {
+        return (.Split, valid_struct)
+    }
+    if (disk_count != 65_535 && disk_count != z_count)
+        || (classic_dir.count != 65_535 && classic_dir.count != z_count)
+        || (classic_dir.size != ZIP_MAX && classic_dir.size != z_size)
+        || (classic_dir.offset != ZIP_MAX && classic_dir.offset != z_offset)
+    {
+        return (.Reject, valid_struct)
+    }
+    (bounds, valid_struct)
+}
+
+priv fn eocd_candidate(data: [u8], p: u64) -> EocdCandidate {
+    let cache = dir_walk_cache_empty()
+    eocd_candidate_cached(data, p, true, mut cache)
+}
+
+priv fn eocd_candidate_mode(data: [u8], p: u64, allow_locator_fallback: bool) -> EocdCandidate {
+    let cache = dir_walk_cache_empty()
+    eocd_candidate_cached(data, p, allow_locator_fallback, mut cache)
+}
+
+priv fn eocd_candidate_cached(data: [u8], p: u64, allow_locator_fallback: bool, mut cache: DirWalkCache) -> EocdCandidate {
+    if std.bytes.load_u32_le(data, p) != SIG_EOCD
+        || std.bytes.load_u16_le(data, p + 20).to_u64() != data.len() - 22 - p
+    {
+        return .Reject
+    }
+    let disk = std.bytes.load_u16_le(data, p + 4)
+    let directory_disk = std.bytes.load_u16_le(data, p + 6)
+    let disk_count = std.bytes.load_u16_le(data, p + 8).to_u64()
+    let dir = Directory {
+        offset: std.bytes.load_u32_le(data, p + 16).to_u64(),
+        size: std.bytes.load_u32_le(data, p + 12).to_u64(),
+        count: std.bytes.load_u16_le(data, p + 10).to_u64(),
+    }
+    let classic: EocdCandidate = if disk != 0 || directory_disk != 0 || disk_count != dir.count {
+        .Split
+    } else if dir.count == 65_535 || dir.size == ZIP_MAX || dir.offset == ZIP_MAX {
+        .Reject
+    } else {
+        check_directory_bounds(data, dir, p, true)
+    }
+    // When `eocd_zip64` returns `.Reject` (never `.Split`), a validated `.Exact` classic directory
+    // whose `count` central-directory headers consume
+    // `dir.size` completely up to `p` is recorded only as `.LocatorFallback` (lower precedence
+    // than any `.Exact`, non-empty `.Fallback`, `.Split`, or unembedded empty `.Fallback` found
+    // in the backward scan), so a
+    // candidate preceded by `SIG_ZIP64_LOCATOR` can never shadow any real EOCD (including a forged
+    // exact-span directory embedded in an archive comment or a padded ZIP64 EOCD), while a
+    // legitimate standalone classic archive with coincidental `PK\x06\x07` bytes still parses when
+    // no earlier EOCD exists. A structurally valid ZIP64 directory that disagrees with the classic
+    // EOCD or marks a split archive fails closed instead of falling back to `classic`, and empty
+    // `.Fallback` classic EOCDs never shadow ZIP64 records.
+    if p >= 20 && std.bytes.load_u32_le(data, p - 20) == SIG_ZIP64_LOCATOR {
+        let (z64, valid_struct) = eocd_zip64(data, p, disk, directory_disk, disk_count, dir)
+        if eocd_is_valid(z64) || valid_struct { return z64 }
+        if allow_locator_fallback && z64 is .Reject && classic is .Exact { dir: cdir } && directory_spans_exact_cached(data, cdir, mut cache) {
+            return .LocatorFallback { dir: cdir }
+        }
+        return z64
+    }
+    classic
+}
+
+@cold
+priv fn resolve_empty_vs_locator(
+    data: [u8],
+    opts: Options,
+    min_p: u64,
+    last_p: u64,
+    first_dir: Directory,
+    first_p: u64,
+    ldir: Directory,
+) -> Directory fails { Error } {
+    if ldir.count == 0u64 || first_dir.offset < 31u64 || first_p + 22u64 > ldir.offset {
+        return first_dir
+    }
+    let empties: Vec<(Directory, u64)> = Vec.new<(Directory, u64)>()
+    empties.push((first_dir, first_p))
+    let p: u64 = first_p
+    while p > min_p {
+        p -= 1u64
+        if data[p] == 0x50u8
+            && std.bytes.load_u32_le(data, p) == SIG_EOCD
+            && std.bytes.load_u16_le(data, p + 20u64).to_u64() == last_p - p
+        {
+            if eocd_candidate_mode(data, p, false) is .Fallback { dir } && dir.count == 0u64 {
+                if dir.offset < 31u64 || p + 22u64 > ldir.offset { return dir }
+                empties.push((dir, p))
+            }
+        }
+    }
+    let (spans, budget_err) = directory_payload_spans(data, ldir, opts)?
+    let covered: Vec<(Directory, u64)> = Vec.with_capacity<(Directory, u64)>(empties.len())
+    for item in empties {
+        match find_covering_span(spans.view_of(), item.0.offset, item.1 + 22u64) {
+            .None => return item.0,
+            .Some(si) => covered.push((item.0, si)),
+        }
+    }
+    // Pass 1 (zero-allocation): verify every covered stored CRC and deflated ratio before
+    // inflating or reporting any budget error, so corrupt entries never get masked.
+    let saw_inflate_budget: bool = false
+    let checked_cheap: Vec<bool> = Vec.filled<bool>(spans.len(), false)
+    for pair in covered {
+        let si = pair.1
+        if checked_cheap[si] { continue }
+        checked_cheap[si] = true
+        let entry = spans[si]
+        let raw: [u8] = data[entry.span.start..entry.span.end]
+        if !entry.deflated {
+            if raw.len() != entry.plain || std.hash.crc32(raw) != entry.crc32 { return pair.0 }
+            if entry.plain > opts.max_inflate_bytes { saw_inflate_budget = true }
+            spans[si].verified = true
+        } else if ratio_impossible(entry.plain, raw.len()) {
+            return pair.0
+        }
+    }
+    // Pass 2 (bounded DEFLATE): verify every covered deflated entry without failing early
+    // on caller budget limits; propagate budget errors only after all covered entries pass.
+    let inflate_rem: u64 = opts.max_inflated_bytes
+    for pair in covered {
+        let si = pair.1
+        if spans[si].verified { continue }
+        spans[si].verified = true
+        let entry = spans[si]
+        match verify_deflate_locator_entry(data, entry, opts, mut inflate_rem)? {
+            .Valid => {}
+            .Corrupt => return pair.0,
+            .OverBudget => {
+                if entry.plain > opts.max_inflate_bytes { saw_inflate_budget = true }
+            }
+        }
+    }
+    if budget_err is .Some(err) { fail err }
+    if saw_inflate_budget { fail Error.InflatedTooLarge { limit: opts.max_inflate_bytes } }
+    ldir
+}
+
+@cold
+priv fn eocd_record_candidate(
+    data: [u8],
+    p: u64,
+    mut fallback: Option<Directory>,
+    mut fallback_p: u64,
+    mut locator_fallback: Option<Directory>,
+    mut saw_split: bool,
+    mut cache: DirWalkCache,
+) -> Option<Directory> {
+    let want_loc: bool = locator_fallback is .None && !saw_split && !(fallback is .Some(fb) && fb.count != 0u64)
+    match eocd_candidate_cached(data, p, want_loc, mut cache) {
+        .Exact { dir } => .Some(dir),
+        .Fallback { dir } => {
+            match fallback {
+                .None => {
+                    fallback = .Some(dir)
+                    fallback_p = p
+                }
+                .Some(prev) => {
+                    if prev.count == 0 && dir.count != 0 {
+                        fallback = .Some(dir)
+                        fallback_p = p
+                    }
+                }
+            }
+            .None
+        }
+        .LocatorFallback { dir } => {
+            if locator_fallback is .None { locator_fallback = .Some(dir) }
+            .None
+        }
+        .Split => {
+            saw_split = true
+            .None
+        }
+        .Reject => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn zip_directory_scan(data: [u8], opts: Options) -> Directory fails { Error } requires data.len >= 22u64 {
+    let n: u64 = data.len()
+    let last_p: u64 = n - 22u64
+    let min_p: u64 = if n > COMMENT_SCAN_MAX { n - COMMENT_SCAN_MAX } else { 0u64 }
+    let end: u64 = n - 21u64
+    let fallback: Option<Directory> = .None
+    let fallback_p: u64 = 0u64
+    let locator_fallback: Option<Directory> = .None
+    let saw_split: bool = false
+    let walk_cache: DirWalkCache = dir_walk_cache_empty()
+    while end - min_p >= 64u64 {
+        let base: u64 = end - 64u64
+        let hits: u64 = std.bytes.mask64(data, base, 0x50u8) & std.bytes.mask64(data, base + 3u64, 0x06u8)
+        while hits != 0u64 {
+            let bit: u64 = 63u64 - hits.leading_zeros()
+            hits ^= 1u64 << bit
+            let p: u64 = base + bit
+            if std.bytes.load_u32_le(data, p) == SIG_EOCD
+                && (std.bytes.load_u32_le(data, p + 18u64) >> 16u32).to_u64() == last_p - p
+            {
+                if eocd_record_candidate(data, p, mut fallback, mut fallback_p, mut locator_fallback, mut saw_split, mut walk_cache) is .Some(dir) {
+                    return dir
+                }
+            }
+        }
+        end = base
+    }
+    while end > min_p {
+        end -= 1u64
+        if data[end] == 0x50u8
+            && std.bytes.load_u32_le(data, end) == SIG_EOCD
+            && (std.bytes.load_u32_le(data, end + 18u64) >> 16u32).to_u64() == last_p - end
+        {
+            if eocd_record_candidate(data, end, mut fallback, mut fallback_p, mut locator_fallback, mut saw_split, mut walk_cache) is .Some(dir) {
+                return dir
+            }
+        }
+    }
+    if fallback is .Some(dir) {
+        if dir.count != 0 { return dir }
+        if !saw_split {
+            if locator_fallback is .Some(ldir) {
+                return resolve_empty_vs_locator(data, opts, min_p, last_p, dir, fallback_p, ldir)?
+            }
+            return dir
+        }
+    }
+    if saw_split {
+        fail Error.Unsupported { feature: .SplitArchive }
+    }
+    if locator_fallback is .Some(dir) { return dir }
+    fail Error.Malformed
+}
+
+@inline
+priv fn zip_directory_with(data: [u8], opts: Options) -> Directory fails { Error } {
+    if data.len() < 22u64 { fail Error.Truncated }
+    let last_p: u64 = data.len() - 22u64
+    if std.bytes.load_u32_le(data, last_p) == SIG_EOCD && (std.bytes.load_u32_le(data, last_p + 18u64) >> 16u32) == 0u32 {
+        if eocd_candidate_mode(data, last_p, false) is .Exact { dir } { return dir }
+    }
+    zip_directory_scan(data, opts)?
+}
+
+@inline
+priv fn zip_directory(data: [u8]) -> Directory fails { Error } {
+    zip_directory_with(data, Options.default())?
+}
+
+priv fn zip64_read(extra: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    if at + 8 > end || end > extra.len() { fail Error.Malformed }
+    at += 8
+    std.bytes.load_u64_le(extra, at - 8)
+}
+
+@cold
+priv fn zip64_extra(extra: [u8], mut plain: u64, mut compressed: u64, mut offset: u64, mut disk: u64) fails { Error } {
+    let pos: u64 = 0
+    while pos + 4 <= extra.len() {
+        let tag = std.bytes.load_u16_le(extra, pos)
+        let len = std.bytes.load_u16_le(extra, pos + 2).to_u64()
+        let end = pos + 4 + len
+        if end > extra.len() { fail Error.Malformed }
+        if tag == 1 {
+            let at: u64 = pos + 4
+            if plain == ZIP_MAX { plain = zip64_read(extra, mut at, end)? }
+            if compressed == ZIP_MAX { compressed = zip64_read(extra, mut at, end)? }
+            if offset == ZIP_MAX { offset = zip64_read(extra, mut at, end)? }
+            if disk == 65_535 {
+                if at + 4 > end { fail Error.Malformed }
+                disk = std.bytes.load_u32_le(extra, at).to_u64()
+            }
+            return
+        }
+        pos = end
+    }
+    fail Error.Malformed
+}
+
+@derive(Copy)
+priv struct EntryCheckFields {
+    priv crc: u32
+    priv compressed: u64
+    priv plain: u64
+}
+
+priv fn check_local_fields(local_flags: u16, central_flags: u16, local: EntryCheckFields, extra: [u8], central: EntryCheckFields) fails { Error } {
+    if (local_flags & FLAG_DESCRIPTOR) != (central_flags & FLAG_DESCRIPTOR) {
+        fail Error.Malformed
+    }
+    let descriptor: bool = (local_flags & FLAG_DESCRIPTOR) != 0
+    if local.crc != central.crc && !(descriptor && local.crc == 0) {
+        fail Error.Malformed
+    }
+    let local_comp = local.compressed
+    let local_plain = local.plain
+    let offset: u64 = 0
+    let disk: u64 = 0
+    if local_comp == ZIP_MAX || local_plain == ZIP_MAX {
+        zip64_extra(extra, mut local_plain, mut local_comp, mut offset, mut disk)?
+    }
+    if local_comp != central.compressed && !(descriptor && local_comp == 0) {
+        fail Error.Malformed
+    }
+    if local_plain != central.plain && !(descriptor && local_plain == 0) {
+        fail Error.Malformed
+    }
+}
+
+@cold
+priv fn check_overlap(mut spans: Vec<EntrySpan>) fails { Error } {
+    if spans.len() < 2 { return }
+    spans.sort_by(|a: EntrySpan, b: EntrySpan| -> std.Ordering {
+        if a.start < b.start {
+            std.Ordering.Less
+        } else if a.start > b.start {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    for i in 1..spans.len() {
+        if spans[i].start < spans[i - 1].end { fail Error.Overlap }
+    }
+}
+
+/// Slow path for archives whose central-directory entries are not strictly sorted by local offset:
+/// rebuilds the validated entry spans from the central directory and checks pairwise overlap.
+@cold
+priv fn check_overlap_from_dir(data: [u8], dir: Directory) fails { Error } {
+    let spans: Vec<EntrySpan> = Vec.with_capacity<EntrySpan>(dir.count)
+    let p: u64 = dir.offset
+    for _ in 0..dir.count {
+        let flags: u16 = std.bytes.load_u16_le(data, p + 8u64)
+        let crc32: u32 = std.bytes.load_u32_le(data, p + 16u64)
+        let compressed: u64 = std.bytes.load_u32_le(data, p + 20u64).to_u64()
+        let plain: u64 = std.bytes.load_u32_le(data, p + 24u64).to_u64()
+        let name_len: u64 = std.bytes.load_u16_le(data, p + 28u64).to_u64()
+        let extra_len: u64 = std.bytes.load_u16_le(data, p + 30u64).to_u64()
+        let comment_len: u64 = std.bytes.load_u16_le(data, p + 32u64).to_u64()
+        let disk: u64 = std.bytes.load_u16_le(data, p + 34u64).to_u64()
+        let offset: u64 = std.bytes.load_u32_le(data, p + 42u64).to_u64()
+        let name_end: u64 = p + 46u64 + name_len
+        let has_sentinel: bool = plain == ZIP_MAX || compressed == ZIP_MAX || offset == ZIP_MAX || disk == 65_535
+        if has_sentinel {
+            zip64_extra(data[name_end..name_end + extra_len], mut plain, mut compressed, mut offset, mut disk)?
+        }
+        let local_name_end: u64 = offset + 30u64 + name_len
+        let local_extra_len: u64 = std.bytes.load_u16_le(data, offset + 28u64).to_u64()
+        let start: u64 = local_name_end + local_extra_len
+        let entry_end: u64 = start + compressed
+        let end: u64 = if (flags & FLAG_DESCRIPTOR) == 0u16 {
+            entry_end
+        } else {
+            let local_has_zip64: bool = std.bytes.load_u32_le(data, offset + 18u64).to_u64() == ZIP_MAX
+                || std.bytes.load_u32_le(data, offset + 22u64).to_u64() == ZIP_MAX
+            let central_has_zip64: bool = has_sentinel || extra_has_zip64(data[name_end..name_end + extra_len])
+            entry_record_end(data, offset, entry_end, dir.offset, data[local_name_end..start], central_has_zip64, local_has_zip64, crc32, compressed, plain)?
+        }
+        spans.push(EntrySpan { start: offset, end })
+        p = name_end + extra_len + comment_len
+    }
+    check_overlap(mut spans)?
+}

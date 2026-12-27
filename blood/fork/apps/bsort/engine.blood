@@ -1,0 +1,911 @@
+/// `bsort` sort engine: stripe emission and the streaming `-c` / `-C` checker.
+namespace bsort
+
+/// Hard ceiling on worker lanes (matches `std.tasks.par_for_chunks_mut`'s 64-worker cap).
+priv const ENG_MAX_WORKERS: u64 = 64
+
+/// Streaming checker read size (1 MiB, L2-resident to cut read syscalls on stdin/streaming).
+priv const ENG_READ_CHUNK: u64 = 1_048_576
+
+/// Smallest regular file mapped read-only by `-c` / `-C` (keeps `/proc` 0-byte and tiny files on
+/// the streaming path).
+priv const ENG_CHECK_MMAP_MIN: u64 = 65_536
+
+/// Returns the number of workers this run may use: `--parallel 1` forces one, `0` uses
+/// the live task pool width, and an explicit request is clamped to the pool width and
+/// `ENG_MAX_WORKERS`.
+priv fn eng_effective_workers(opts: Options) -> u64 needs { std.tasks.Tasks } {
+    if opts.parallel == 1 { return 1 }
+    let cap = rdx_min(std.num.max(1, std.tasks.Tasks.width()), ENG_MAX_WORKERS)
+    if opts.parallel > 0 { rdx_min(opts.parallel, cap) } else { cap }
+}
+
+/// Returns the worker count for sorting a `data_len`-byte buffer, skipping
+/// `Tasks.width()` when `rdx_sort_bounded` would clamp the run to one lane.
+priv fn eng_sort_workers(opts: Options, data_len: u64) -> u64 needs { std.tasks.Tasks } {
+    if data_len < RDX_PAR_LANE_BYTES * 2 { return 1 }
+    rdx_min(eng_effective_workers(opts), data_len / RDX_PAR_LANE_BYTES)
+}
+
+/// Gather from random input locations in parallel. Each tile has a hard
+/// byte cap, not a row cap: a long record cannot make a wave grow to the
+/// size of the input. Write completed tiles in rank order on the caller.
+priv const EMIT_TILE: u64 = 524_288
+
+/// Trailing scratch slack appended to `GatherSlot.buf` so branchless 32-byte wild copies
+/// for short and medium records never overrun the tile buffer (excluded from `slot.written`).
+priv const ENG_GATHER_SLOP: u64 = 128u64
+
+/// Pre-sized reusable output gather buffer (allocated lazily via `Bytes.zeroed`).
+priv struct GatherSlot {
+    priv lo: u64,
+    priv hi: u64,
+    priv written: u64,
+    priv buf: std.bytes.Bytes,
+}
+
+/// Cold non-overlapping fallback for `eng_copy_bytes` handling tiny (< 8 B) and long (> 64 B)
+/// records. Returns without copying on empty or out-of-range bounds.
+@cold
+@overflow(trap)
+priv fn eng_copy_bytes_slow(mut dst: [u8], pos: u64, src: [u8], off: u64, n: u64) {
+    if n == 0u64 || pos > dst.len() || n > dst.len() - pos || off > src.len() || n > src.len() - off {
+        return
+    }
+    let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src[off..off + n])
+}
+
+/// Always-inline non-overlapping copy of `n > 0` bytes for typical records (8..64 B),
+/// keeping `eng_gather_slot` and `eng_gather_rev_into` call-free with minimal register spills.
+@inline(always)
+@overflow(wrap)
+priv fn eng_copy_bytes(mut dst: [u8], pos: u64, src: [u8], off: u64, n: u64) {
+    if n >= 32u64 && n <= 64u64 {
+        let a: simd<u8, 32> = std.simd.u8x32.load(src, off)
+        let b: simd<u8, 32> = std.simd.u8x32.load(src, off + n - 32u64)
+        std.simd.u8x32.store(a, mut dst, pos)
+        std.simd.u8x32.store(b, mut dst, pos + n - 32u64)
+    } else if n >= 16u64 && n < 32u64 {
+        let a: simd<u8, 16> = std.simd.u8x16.load(src, off)
+        let b: simd<u8, 16> = std.simd.u8x16.load(src, off + n - 16u64)
+        std.simd.u8x16.store(a, mut dst, pos)
+        std.simd.u8x16.store(b, mut dst, pos + n - 16u64)
+    } else if n >= 8u64 && n < 16u64 {
+        let a: u64 = std.bytes.load_u64_le(src, off)
+        let b: u64 = std.bytes.load_u64_le(src, off + n - 8u64)
+        std.bytes.store_u64_le_slice(mut dst, pos, a)
+        std.bytes.store_u64_le_slice(mut dst, pos + n - 8u64, b)
+    } else {
+        eng_copy_bytes_slow(mut dst, pos, src, off, n)
+    }
+}
+
+/// Call-free inner gather loop for terminated records up to 128 bytes (including delimiter).
+/// Never passes `mut dst` to a callee, keeping `dst`'s pointer and length in registers with
+/// zero stack reloads per row. Returns `(next_index, next_pos)` at the first record that is
+/// longer than 128 bytes or too close to `data`/`dst` end.
+@overflow(wrap)
+priv fn eng_gather_fast(data: [u8], rows: [LineRec], mut dst: [u8], start_i: u64, start_pos: u64) -> (u64, u64) {
+    let row_n: u64 = rows.len()
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if start_i >= row_n || start_pos > dst_n || data_n < 32u64 || dst_n < 32u64 {
+        return (start_i, start_pos)
+    }
+    let data_s32: u64 = data_n - 32u64
+    let dst_s32: u64 = dst_n - 32u64
+    let i: u64 = start_i
+    let pos: u64 = start_pos
+    while i < row_n {
+        let r: LineRec = rows[i]
+        let len: u64 = r.len.to_u64()
+        let off: u64 = r.off.to_u64()
+        let total: u64 = len + 1u64
+        if len < 31u64 {
+            if off > data_s32 || pos > dst_s32 { break }
+            let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            std.simd.u8x32.store(a, mut dst, pos)
+            pos += total
+            i += 1u64
+        } else if len <= 63u64 {
+            if data_n < 64u64 || dst_n < 64u64 || off > data_n - 64u64 || pos > dst_n - 64u64 {
+                let extra: u64 = len - 31u64
+                let tail_off: u64 = off + extra
+                let tail_pos: u64 = pos + extra
+                if tail_off > data_s32 || pos > dst_s32 || tail_pos > dst_s32 { break }
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, tail_pos)
+            } else {
+                let extra: u64 = len - 31u64
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, off)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, off + extra)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, pos + extra)
+            }
+            pos += total
+            i += 1u64
+        } else if len <= 127u64 {
+            let extra: u64 = len - 63u64
+            let tail_off: u64 = off + (len - 31u64)
+            let tail_pos: u64 = pos + (len - 31u64)
+            if off > data_s32 || tail_off > data_s32 || pos > dst_s32 || tail_pos > dst_s32 || tail_pos < pos { break }
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, off + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(data, off + extra)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+            std.simd.u8x32.store(v0, mut dst, pos)
+            std.simd.u8x32.store(v1, mut dst, pos + 32u64)
+            std.simd.u8x32.store(v2, mut dst, pos + extra)
+            std.simd.u8x32.store(v3, mut dst, tail_pos)
+            pos += total
+            i += 1u64
+        } else if len <= 255u64 {
+            let tail: u64 = total - 128u64
+            let tail_off: u64 = off + tail
+            let tail_pos: u64 = pos + tail
+            if data_n < 128u64 || dst_n < 128u64 || off > data_n - 128u64 || tail_off > data_n - 128u64 || pos > dst_n - 128u64 || tail_pos > dst_n - 128u64 || tail_pos < pos { break }
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, off)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, off + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(data, off + 64u64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(data, off + 96u64)
+            let t0: simd<u8, 32> = std.simd.u8x32.load(data, tail_off)
+            let t1: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 32u64)
+            let t2: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 64u64)
+            let t3: simd<u8, 32> = std.simd.u8x32.load(data, tail_off + 96u64)
+            std.simd.u8x32.store(v0, mut dst, pos)
+            std.simd.u8x32.store(v1, mut dst, pos + 32u64)
+            std.simd.u8x32.store(v2, mut dst, pos + 64u64)
+            std.simd.u8x32.store(v3, mut dst, pos + 96u64)
+            std.simd.u8x32.store(t0, mut dst, tail_pos)
+            std.simd.u8x32.store(t1, mut dst, tail_pos + 32u64)
+            std.simd.u8x32.store(t2, mut dst, tail_pos + 64u64)
+            std.simd.u8x32.store(t3, mut dst, tail_pos + 96u64)
+            pos += total
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (i, pos)
+}
+
+@overflow(wrap)
+priv fn eng_gather_slot(data: [u8], rows: [LineRec], delim: u8, mut slot: GatherSlot) {
+    let lo: u64 = slot.lo
+    let hi: u64 = slot.hi
+    if lo >= hi || hi > rows.len() {
+        slot.written = 0u64
+        return
+    }
+    let cap: u64 = slot.buf.len()
+    let dst: [u8] = slot.buf.slice_mut(0u64, cap)
+    let sub: [LineRec] = rows[lo..hi]
+    let sub_n: u64 = sub.len()
+    let data_n: u64 = data.len()
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    while i < sub_n {
+        if sub[i].len <= 255u32 {
+            let (ni, np): (u64, u64) = eng_gather_fast(data, sub, mut dst, i, pos)
+            i = ni
+            pos = np
+            if i >= sub_n { break }
+        }
+        let r: LineRec = sub[i]
+        let off: u64 = r.off.to_u64()
+        let len: u64 = r.len.to_u64()
+        if off > data_n || len > data_n - off || pos >= cap || len >= cap - pos { break }
+        let end: u64 = off + len
+        if end < data_n {
+            let total: u64 = len + 1u64
+            eng_copy_bytes(mut dst, pos, data, off, total)
+            pos += total
+        } else {
+            if len > 0u64 {
+                eng_copy_bytes(mut dst, pos, data, off, len)
+                pos += len
+            }
+            dst[pos] = delim
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    slot.written = pos
+}
+
+/// Call-free reverse gather across 64-byte SIMD blocks for records up to 64 bytes
+/// (including delimiter). Stops at the first block containing a record outside the fast
+/// path and returns `(blk, remaining_mask, end, pos)` so the caller drains that block safely.
+@overflow(wrap)
+priv fn eng_gather_rev_fast(data: [u8], lo: u64, at_in: u64, end_in: u64, delim: u8, mut dst: [u8], pos_in: u64) -> (u64, u64, u64, u64) {
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if lo > at_in || at_in > data_n || end_in >= data_n || at_in > end_in || data_n < 64u64 || dst_n < 32u64 || pos_in > dst_n {
+        return (at_in, 0u64, end_in, pos_in)
+    }
+    let data_s32: u64 = data_n - 32u64
+    let dst_s32: u64 = dst_n - 32u64
+    let at: u64 = at_in
+    let end: u64 = end_in
+    let pos: u64 = pos_in
+    while at - lo >= 64u64 {
+        let blk: u64 = at - 64u64
+        let v0: simd<u8, 32> = std.simd.u8x32.load(data, blk)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(data, blk + 32u64)
+        let m: u64 = (v0 == delim).bitmask().to_u64() | ((v1 == delim).bitmask().to_u64() << 32u64)
+        while m != 0u64 {
+            let bit: u64 = 63u64 - m.leading_zeros()
+            let d: u64 = blk + bit
+            let start: u64 = d + 1u64
+            let total: u64 = end - start + 1u64
+            if total == 0u64 || total > 64u64 {
+                return (blk, m, end, pos)
+            }
+            if dst_n >= 64u64 && start <= data_n - 64u64 && pos <= dst_n - 64u64 {
+                let extra: u64 = if total >= 32u64 { total - 32u64 } else { 0u64 }
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, start)
+                let b: simd<u8, 32> = std.simd.u8x32.load(data, start + extra)
+                std.simd.u8x32.store(a, mut dst, pos)
+                std.simd.u8x32.store(b, mut dst, pos + extra)
+            } else if total < 32u64 && start <= data_s32 && pos <= dst_s32 {
+                let a: simd<u8, 32> = std.simd.u8x32.load(data, start)
+                std.simd.u8x32.store(a, mut dst, pos)
+            } else {
+                return (blk, m, end, pos)
+            }
+            pos += total
+            end = d
+            m ^= 1u64 << bit
+        }
+        at = blk
+    }
+    (at, 0u64, end, pos)
+}
+
+@overflow(wrap)
+priv fn eng_gather_rev_into(data: [u8], lo: u64, hi: u64, delim: u8, mut dst: [u8]) -> u64 {
+    if lo >= hi { return 0u64 }
+    let pos: u64 = 0u64
+    let end: u64 = hi - 1u64
+    if data[end] != delim {
+        let start = rdx_prev_line_start(data, lo, hi, delim)
+        let len = hi - start
+        if len > 0u64 {
+            eng_copy_bytes(mut dst, pos, data, start, len)
+            pos += len
+        }
+        dst[pos] = delim
+        pos += 1u64
+        if start <= lo { return pos }
+        end = start - 1u64
+    }
+    // `end` is the index of the delimiter terminating the record currently waiting to be emitted.
+    let at: u64 = end
+    while at - lo >= 64u64 {
+        let (nat, rem_m, nend, npos): (u64, u64, u64, u64) = eng_gather_rev_fast(data, lo, at, end, delim, mut dst, pos)
+        at = nat
+        end = nend
+        pos = npos
+        if rem_m == 0u64 { break }
+        let m: u64 = rem_m
+        while m != 0u64 {
+            let bit: u64 = 63u64 - m.leading_zeros()
+            let d: u64 = at + bit
+            let start: u64 = d + 1u64
+            let total: u64 = end - start + 1u64
+            eng_copy_bytes(mut dst, pos, data, start, total)
+            pos += total
+            end = d
+            m ^= 1u64 << bit
+        }
+    }
+    while at > lo {
+        at -= 1u64
+        if data[at] == delim {
+            let start: u64 = at + 1u64
+            let total: u64 = end - start + 1u64
+            eng_copy_bytes(mut dst, pos, data, start, total)
+            pos += total
+            end = at
+        }
+    }
+    let total: u64 = end - lo + 1u64
+    eng_copy_bytes(mut dst, pos, data, lo, total)
+    pos + total
+}
+
+/// Single-pass 1T tile gather: fills up to `tile_cap` bytes (or up to `tile_cap + 32` when the
+/// fast path copies a trailing `<= 255` B record; `dst` must carry `ENG_GATHER_SLOP` trailing
+/// scratch bytes) directly from `rows[start_at..]` without a prior `eng_tile_end` scan.
+/// Returns `(next_at, written)`, or `(start_at, 0)` if `rows[start_at]` alone does not fit.
+@overflow(wrap)
+priv fn eng_gather_fill_1t(data: [u8], rows: [LineRec], start_at: u64, delim: u8, tile_cap: u64, mut dst: [u8]) -> (u64, u64) {
+    let row_n: u64 = rows.len()
+    let data_n: u64 = data.len()
+    let dst_n: u64 = dst.len()
+    if start_at >= row_n || tile_cap == 0u64 || tile_cap > dst_n || dst_n - tile_cap < ENG_GATHER_SLOP {
+        return (start_at, 0u64)
+    }
+    let i: u64 = start_at
+    let pos: u64 = 0u64
+    let safe_lim: u64 = tile_cap + 32u64
+    while i < row_n {
+        if rows[i].len <= 255u32 {
+            let (ni, np): (u64, u64) = eng_gather_fast(data, rows, mut dst[0u64..safe_lim], i, pos)
+            i = ni
+            pos = np
+            if i >= row_n { break }
+        }
+        let r: LineRec = rows[i]
+        let off: u64 = r.off.to_u64()
+        let len: u64 = r.len.to_u64()
+        if off > data_n || len > data_n - off || pos >= tile_cap || len >= tile_cap - pos { break }
+        let end: u64 = off + len
+        if end < data_n {
+            let total: u64 = len + 1u64
+            eng_copy_bytes(mut dst, pos, data, off, total)
+            pos += total
+        } else {
+            if len > 0u64 {
+                eng_copy_bytes(mut dst, pos, data, off, len)
+                pos += len
+            }
+            dst[pos] = delim
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    (i, pos)
+}
+
+/// Returns the exclusive end index `>= start` of the largest contiguous run of rows
+/// whose emitted byte total (`len + 1` each) fits in `tile_cap`.
+@inline(always)
+@overflow(wrap)
+priv fn eng_tile_end(rows: [LineRec], start: u64, tile_cap: u64) -> u64 {
+    let n: u64 = rows.len()
+    if start >= n { return n }
+    let at: u64 = start
+    let bytes: u64 = 0u64
+    while at < n {
+        let step: u64 = rows[at].len.to_u64() + 1u64
+        if step > tile_cap - bytes { break }
+        bytes += step
+        at += 1u64
+    }
+    at
+}
+
+/// Materializes plain-byte records of length `<= 8` directly from `LineRec.key` without
+/// dereferencing `data` (valid only when `Stripe.all_le8` holds and keys were not repacked).
+@overflow(wrap)
+priv fn eng_gather_prefix8(rows: [LineRec], start_at: u64, delim: u8, rev_mask: u64, tile_cap: u64, mut dst: [u8]) -> (u64, u64) {
+    let rn: u64 = rows.len()
+    let dn: u64 = dst.len()
+    if start_at >= rn || tile_cap == 0u64 || tile_cap > dn || dn - tile_cap < ENG_GATHER_SLOP { return (start_at, 0u64) }
+    let i: u64 = start_at
+    let pos: u64 = 0u64
+    let fast_lim: u64 = if tile_cap >= 16u64 { tile_cap - 16u64 } else { 0u64 }
+    while i < rn && pos <= fast_lim {
+        let r: LineRec = rows[i]
+        let len: u64 = r.len.to_u64()
+        if len > 8u64 { break }
+        std.bytes.store_u64_le_slice(mut dst, pos, (r.key ^ rev_mask).swap_bytes())
+        dst[pos + len] = delim
+        pos += len + 1u64
+        i += 1u64
+    }
+    while i < rn && pos < tile_cap {
+        let r: LineRec = rows[i]
+        let len: u64 = r.len.to_u64()
+        if len > 8u64 || len >= tile_cap - pos { break }
+        std.bytes.store_u64_le_slice(mut dst, pos, (r.key ^ rev_mask).swap_bytes())
+        dst[pos + len] = delim
+        pos += len + 1u64
+        i += 1u64
+    }
+    (i, pos)
+}
+
+priv fn eng_emit_prefix8(rows: [LineRec], delim: u8, rev_mask: u64, tile_cap: u64, mut tiles: [GatherSlot], mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { SortFault } {
+    if tiles[0].buf.len() == 0 { tiles[0].buf = std.bytes.Bytes.zeroed(tile_cap + ENG_GATHER_SLOP) }
+    let cap_full: u64 = tiles[0].buf.len()
+    let at: u64 = 0u64
+    while at < rows.len() {
+        let (next_at, written): (u64, u64) = {
+            let dst: [u8] = tiles[0].buf.slice_mut(0u64, cap_full)
+            eng_gather_prefix8(rows, at, delim, rev_mask, tile_cap, mut dst)
+        }
+        if written > 0u64 {
+            io_sink_write_direct(mut sink, tiles[0].buf.view_range(0u64, written))?
+            at = next_at
+        } else {
+            break
+        }
+    }
+}
+
+priv fn eng_emit_stripe(data: [u8], rows: [LineRec], delim: u8, tile_cap: u64, mut tiles: [GatherSlot], mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    if tiles.len() == 0 || rows.len() < 256 {
+        for r in rows {
+            io_sink_write_line(mut sink, data, r.off.to_u64(), r.len.to_u64(), delim)?
+        }
+        return
+    }
+    let at: u64 = 0
+    let parallel_ok: bool = tiles.len() > 1 && rows.len() >= 4096
+    if !parallel_ok {
+        if tiles[0].buf.len() == 0 {
+            tiles[0].buf = std.bytes.Bytes.zeroed(tile_cap + ENG_GATHER_SLOP)
+        }
+        let cap_full: u64 = tiles[0].buf.len()
+        while at < rows.len() {
+            let (next_at, written): (u64, u64) = {
+                let dst: [u8] = tiles[0].buf.slice_mut(0u64, cap_full)
+                eng_gather_fill_1t(data, rows, at, delim, tile_cap, mut dst)
+            }
+            if written > 0u64 {
+                io_sink_write_direct(mut sink, tiles[0].buf.view_range(0u64, written))?
+                at = next_at
+            } else {
+                let r = rows[at]
+                io_sink_write_line(mut sink, data, r.off.to_u64(), r.len.to_u64(), delim)?
+                at += 1u64
+            }
+        }
+        return
+    }
+    while at < rows.len {
+        let limit: u64 = tiles.len()
+        let used: u64 = 0
+        while used < limit && at < rows.len() {
+            let lo = at
+            at = eng_tile_end(rows, lo, tile_cap)
+            if at == lo { break }
+            if tiles[used].buf.len() == 0 {
+                tiles[used].buf = std.bytes.Bytes.zeroed(tile_cap + ENG_GATHER_SLOP)
+            }
+            tiles[used].lo = lo
+            tiles[used].hi = at
+            used += 1
+        }
+        if used == 0 {
+            let r = rows[at]
+            io_sink_write_line(mut sink, data, r.off.to_u64(), r.len.to_u64(), delim)?
+            at += 1
+            continue
+        }
+        if used == 1 {
+            eng_gather_slot(data, rows, delim, mut tiles[0])
+            io_sink_write_direct(mut sink, tiles[0].buf.view_range(0u64, tiles[0].written))?
+        } else {
+            std.tasks.par_for_chunks_mut<GatherSlot>(mut tiles[0..used], 1, |_i: u64, mut tile: [GatherSlot]| -> () {
+                eng_gather_slot(data, rows, delim, mut tile[0])
+            })
+            for j in 0..used {
+                io_sink_write_direct(mut sink, tiles[j].buf.view_range(0u64, tiles[j].written))?
+            }
+        }
+    }
+}
+
+/// Emits `data`'s records in reverse order without an index, using parallel gather tiles
+/// for large multi-worker runs and a single reusable SIMD-copy tile on 1T runs.
+priv fn eng_emit_reversed(data: [u8], delim: u8, workers: u64, mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    if data.len == 0 { return }
+    let tile_cap: u64 = if workers > 1 && data.len() >= 4_194_304 { EMIT_TILE } else { rdx_min(io_OUT_CAP, data.len() + 1u64) }
+    let count: u64 = if workers > 1 && data.len() >= 4_194_304 {
+        rdx_min(workers, data.len() / EMIT_TILE)
+    } else if data.len() >= 4096 {
+        1u64
+    } else {
+        0u64
+    }
+    let at = data.len
+    if count == 0 {
+        while at > 0 {
+            let end = if data[at - 1] == delim { at - 1 } else { at }
+            let start = rdx_prev_line_start(data, 0, end, delim)
+            io_sink_write_line(mut sink, data, start, end - start, delim)?
+            at = start
+        }
+        return
+    }
+    let tiles: Vec<GatherSlot> = Vec.with_capacity(count)
+    for _i in 0..count {
+        tiles.push(GatherSlot { lo: 0, hi: 0, written: 0, buf: std.bytes.Bytes.new() })
+    }
+    let cap = tile_cap - 1
+    while at > 0 {
+        let used: u64 = 0
+        while used < tiles.len() && at > 0 {
+            let hi = at
+            let lo: u64 = if hi <= cap {
+                0
+            } else {
+                let d = std.bytes.find_byte(data, hi - cap, hi, delim)
+                if d < hi { d + 1 } else { hi }
+            }
+            if lo >= hi { break }
+            if tiles[used].buf.len() == 0 {
+                tiles[used].buf = std.bytes.Bytes.zeroed(tile_cap + ENG_GATHER_SLOP)
+            }
+            tiles[used].lo = lo
+            tiles[used].hi = hi
+            used += 1
+            at = lo
+        }
+        if used == 0 {
+            let end = if data[at - 1] == delim { at - 1 } else { at }
+            let start = rdx_prev_line_start(data, 0, end, delim)
+            io_sink_write_line(mut sink, data, start, end - start, delim)?
+            at = start
+            continue
+        }
+        if used == 1 {
+            let t_lo = tiles[0].lo
+            let t_hi = tiles[0].hi
+            let t_cap = tiles[0].buf.len()
+            let w: u64 = {
+                let dst: [u8] = tiles[0].buf.slice_mut(0u64, t_cap)
+                eng_gather_rev_into(data, t_lo, t_hi, delim, mut dst)
+            }
+            io_sink_write_direct(mut sink, tiles[0].buf.view_range(0u64, w))?
+        } else {
+            let slice = tiles.view_of_mut()
+            std.tasks.par_for_chunks_mut<GatherSlot>(mut slice[0..used], 1, |_i: u64, mut tile: [GatherSlot]| -> () {
+                let t_lo = tile[0].lo
+                let t_hi = tile[0].hi
+                let t_cap = tile[0].buf.len()
+                let w: u64 = {
+                    let dst: [u8] = tile[0].buf.slice_mut(0u64, t_cap)
+                    eng_gather_rev_into(data, t_lo, t_hi, delim, mut dst)
+                }
+                tile[0].written = w
+            })
+            for j in 0..used {
+                io_sink_write_direct(mut sink, tiles[j].buf.view_range(0u64, tiles[j].written))?
+            }
+        }
+    }
+}
+
+priv fn eng_emit_sorted(data: [u8], run: SortedRun, opts: Options, mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let delim = types_delim(opts)
+    let .Indexed { stripes } = run else {
+        match run {
+            .Reversed { workers } => eng_emit_reversed(data, delim, workers, mut sink)?,
+            _ => {
+                io_sink_write(mut sink, data)?
+                if data.len > 0 && data[data.len - 1] != delim { sink.buf.push_byte(delim) }
+            },
+        }
+        return
+    }
+    let total_rows: u64 = 0
+    for i in 0..stripes.len() { total_rows += stripes[i].rows.len() }
+    let parallel: bool = stripes.len() > 1 && data.len() >= 4_194_304
+    let tile_cap: u64 = if parallel { EMIT_TILE } else { rdx_min(io_OUT_CAP, data.len() + 1u64) }
+    let count: u64 = if parallel {
+        rdx_min(rdx_min(stripes.len(), ENG_MAX_WORKERS), data.len() / EMIT_TILE)
+    } else if total_rows >= 256 {
+        1u64
+    } else {
+        0u64
+    }
+    let tiles: Vec<GatherSlot> = Vec.with_capacity(count)
+    for _i in 0..count {
+        tiles.push(GatherSlot { lo: 0, hi: 0, written: 0, buf: std.bytes.Bytes.new() })
+    }
+    let rev_mask: u64 = if opts.global.reverse { std.u64.MAX } else { 0u64 }
+    for i in 0..stripes.len() {
+        if stripes[i].all_le8 && stripes[i].rows.len() >= 256 && tiles.len() > 0 && tile_cap >= 9u64 {
+            eng_emit_prefix8(stripes[i].rows.view_of(), delim, rev_mask, tile_cap, mut tiles.view_of_mut(), mut sink)?
+        } else {
+            eng_emit_stripe(data, stripes[i].rows.view_of(), delim, tile_cap, mut tiles.view_of_mut(), mut sink)?
+        }
+    }
+}
+
+/// Whether a key comparison means "out of order" under `-c` / `-C`: a strictly greater key,
+/// or an equal key when `-u` forbids duplicates.
+@inline
+priv fn eng_disorder(ord: std.Ordering, unique: bool) -> bool {
+    if ord is std.Ordering.Greater { return true }
+    if ord is std.Ordering.Equal { return unique }
+    false
+}
+
+/// Writes GNU `sort`'s disorder line to stderr: program, input label, 1-based line number,
+/// and the offending record's own bytes followed by the record delimiter.
+priv fn eng_diagnose(prog: str, label: str, line_no: u64, line: [u8], delim: u8) needs { std.sys.Stdio, std.os.Libc } {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    msg.push_str(prog)
+    msg.push_str(": ")
+    msg.push_str(label)
+    msg.push_byte(':')
+    msg.push_u64(line_no)
+    msg.push_str(": disorder: ")
+    msg.push_bytes(line)
+    if delim == '\n' {
+        let utf8: Option<str> = try { .Some(std.bytes.to_str(msg.view_of())?) } catch { std.Malformed { .. } => .None }
+        if utf8 is .Some(s) {
+            std.sys.Stdio.eprintln(s)
+            return
+        }
+    }
+    msg.push_byte(delim)
+    std.os.write_stderr(msg.view_of())
+}
+
+/// Plain-byte disorder check matching `cmp_slices_full` when no keys or modifiers apply.
+@inline
+priv fn eng_plain_disorder(prev: [u8], line: [u8], reverse: bool, unique: bool) -> bool {
+    let ord = cmp_bytes_fast(prev, line)
+    if ord is std.Ordering.Equal { return unique }
+    if reverse { ord is std.Ordering.Less } else { ord is std.Ordering.Greater }
+}
+
+/// Reports a disorder when `-c` is active and returns GNU `sort`'s exit status `1`.
+priv fn eng_report_disorder(label: str, line_no: u64, line: [u8], delim: u8, opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    if opts.check is .Diagnose {
+        eng_diagnose(opts.prog_name, label, line_no, line, delim)
+    }
+    1
+}
+
+@derive(Copy)
+priv struct CheckState {
+    priv has_prev: bool,
+    priv prev_lo: u64,
+    priv prev_hi: u64,
+    priv start: u64,
+    priv scan: u64,
+    priv line_no: u64,
+}
+
+/// Checks every complete record in `data` from `st.start` (resuming delimiter search at
+/// `st.scan`), plus an unterminated trailing record when `eof` is true. Returns `1` on disorder.
+priv fn eng_check_window(data: [u8], eof: bool, label: str, delim: u8, plain: bool, opts: Options, mut st: CheckState) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    let n = data.len
+    let unique = opts.unique
+    let has_prev = st.has_prev
+    let prev_lo = st.prev_lo
+    let prev_hi = st.prev_hi
+    let start = st.start
+    let scan = st.scan
+    let line_no = st.line_no
+    if plain {
+        let reverse = opts.global.reverse
+        while start < n {
+            let end = std.bytes.find_byte(data, scan, n, delim)
+            if end == n && !eof { break }
+            line_no += 1
+            if has_prev && eng_plain_disorder(data[prev_lo..prev_hi], data[start..end], reverse, unique) {
+                return eng_report_disorder(label, line_no, data[start..end], delim, opts)
+            }
+            has_prev = true
+            prev_lo = start
+            prev_hi = end
+            start = end + 1
+            scan = start
+        }
+    } else {
+        while start < n {
+            let end = std.bytes.find_byte(data, scan, n, delim)
+            if end == n && !eof { break }
+            line_no += 1
+            if has_prev && eng_disorder(cmp_slices_full(data[prev_lo..prev_hi], data[start..end], opts), unique) {
+                return eng_report_disorder(label, line_no, data[start..end], delim, opts)
+            }
+            has_prev = true
+            prev_lo = start
+            prev_hi = end
+            start = end + 1
+            scan = start
+        }
+    }
+    st.has_prev = has_prev
+    st.prev_lo = prev_lo
+    st.prev_hi = prev_hi
+    st.start = start
+    st.scan = scan
+    st.line_no = line_no
+    0
+}
+
+/// Minimum buffer size before `-c` / `-C` fans out across worker threads.
+priv const ENG_CHECK_PAR_MIN: u64 = 524_288
+
+/// Non-plain stripe ordering check for `-c` / `-C`.
+priv fn eng_check_stripe_general(
+    data: [u8],
+    lo: u64,
+    hi: u64,
+    delim: u8,
+    opts: Options,
+    stop: std.sync.Atomic<u64>,
+    slot: u64,
+) -> StripeCheck {
+    let start = lo
+    let lines: u64 = 0
+    let has_prev = false
+    let prev_lo: u64 = 0
+    let prev_hi: u64 = 0
+    let unique = opts.unique
+    while start < hi {
+        if (lines & 255) == 0 && stop.load(std.sync.Ordering.Relaxed) <= slot {
+            return StripeCheck { lines, bad: true, bad_lo: 0, bad_hi: 0, bad_line: 0 }
+        }
+        let end = std.bytes.find_byte(data, start, hi, delim)
+        lines += 1
+        if has_prev && eng_disorder(cmp_slices_full(data[prev_lo..prev_hi], data[start..end], opts), unique) {
+            rdx_stop_mark(stop, slot + 1)
+            return StripeCheck { lines, bad: true, bad_lo: start, bad_hi: end, bad_line: lines }
+        }
+        has_prev = true
+        prev_lo = start
+        prev_hi = end
+        start = end + 1
+    }
+    StripeCheck { lines, bad: false, bad_lo: 0, bad_hi: 0, bad_line: 0 }
+}
+
+/// Checks up to `pairs` adjacent records following the already-located first delimiter
+/// `first` at the start of `data` with the general comparator.
+priv fn eng_pairs_after_general(data: [u8], first: u64, delim: u8, opts: Options, pairs: u64) -> bool {
+    let n = data.len
+    if first >= n { return false }
+    let prev_lo: u64 = 0
+    let prev_hi = first
+    let start = first + 1
+    let seen: u64 = 0
+    while seen < pairs && start < n {
+        let end = std.bytes.find_byte(data, start, n, delim)
+        if eng_disorder(cmp_slices_full(data[prev_lo..prev_hi], data[start..end], opts), opts.unique) {
+            return true
+        }
+        if end >= n { return false }
+        prev_lo = start
+        prev_hi = end
+        start = end + 1
+        seen += 1
+    }
+    false
+}
+
+/// Checks a contiguous buffer (such as a read-only file mapping) for `-c` / `-C`.
+priv fn eng_check_data(data: [u8], label: str, opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    if data.len == 0 { return 0 }
+    let delim = types_delim(opts)
+    let plain = opts.keys.len() == 0 && types_is_plain_byte(opts.global)
+    let reverse = opts.global.reverse
+    let unique = opts.unique
+    let w = if data.len >= ENG_CHECK_PAR_MIN {
+        rdx_min(eng_effective_workers(opts), data.len / (ENG_CHECK_PAR_MIN / 2))
+    } else { 1 }
+    let first = if w > 1 { rdx_find_byte_par(data, delim, w) } else { 0 }
+    if w > 1 && first >= data.len - 1 { return 0 }
+    let early = w > 1 && if plain {
+        rdx_pairs_after_plain(data, 0, first, data.len, delim, reverse, unique, 4)
+    } else {
+        eng_pairs_after_general(data, first, delim, opts, 4)
+    }
+    if w <= 1 || early {
+        if plain {
+            let stop = std.sync.Atomic.new<u64>(std.u64.MAX)
+            let res = rdx_stripe_check_plain(data, 0, data.len, delim, reverse, unique, stop, 0, true)
+            let _ = stop.into_inner()
+            return if res.bad { eng_report_disorder(label, res.bad_line, data[res.bad_lo..res.bad_hi], delim, opts) } else { 0 }
+        }
+        let st = CheckState { has_prev: false, prev_lo: 0, prev_hi: 0, start: 0, scan: 0, line_no: 0 }
+        return eng_check_window(data, true, label, delim, false, opts, mut st)
+    }
+    let cuts = rdx_split(data, delim, w, first)
+    let stop = std.sync.Atomic.new<u64>(std.u64.MAX)
+    let results: Vec<StripeCheck> = Vec.filled(w, rdx_check_empty())
+    std.tasks.par_for_chunks_mut<StripeCheck>(mut results.view_of_mut(), 1, |i: u64, mut slot: [StripeCheck]| -> () {
+        let lo = cuts[i]
+        let hi = cuts[i + 1]
+        if lo < hi {
+            slot[0] = if plain {
+                rdx_stripe_check_plain(data, lo, hi, delim, reverse, unique, stop, i, false)
+            } else {
+                eng_check_stripe_general(data, lo, hi, delim, opts, stop, i)
+            }
+        }
+    })
+    let _ = stop.into_inner()
+    let has_prev = false
+    let prev_lo: u64 = 0
+    let prev_hi: u64 = 0
+    let total: u64 = 0
+    for i in 0..w {
+        let lo = cuts[i]
+        let hi = cuts[i + 1]
+        if lo >= hi { continue }
+        if has_prev {
+            let first_end = std.bytes.find_byte(data, lo, hi, delim)
+            let bad = if plain {
+                eng_plain_disorder(data[prev_lo..prev_hi], data[lo..first_end], reverse, unique)
+            } else {
+                eng_disorder(cmp_slices_full(data[prev_lo..prev_hi], data[lo..first_end], opts), unique)
+            }
+            if bad {
+                return eng_report_disorder(label, total + 1, data[lo..first_end], delim, opts)
+            }
+        }
+        let r = results[i]
+        if r.bad {
+            return eng_report_disorder(label, total + r.bad_line, data[r.bad_lo..r.bad_hi], delim, opts)
+        }
+        total += r.lines
+        let last_end = if data[hi - 1] == delim { hi - 1 } else { hi }
+        prev_lo = rdx_prev_line_start(data, lo, last_end, delim)
+        prev_hi = last_end
+        has_prev = true
+    }
+    0
+}
+
+/// Compare adjacent records directly inside the same input window. Retain
+/// just the previous record and a possible partial line across refills.
+/// `scan` skips the already-searched bytes of a giant partial record.
+priv fn eng_check_input(move src: ExtIn, label: str, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { SortFault } {
+    defer ext_close_input(move src)
+    let delim = types_delim(opts)
+    let plain = opts.keys.len() == 0 && types_is_plain_byte(opts.global)
+    let buf = std.bytes.Bytes.with_capacity(ENG_READ_CHUNK)
+    let st = CheckState { has_prev: false, prev_lo: 0, prev_hi: 0, start: 0, scan: 0, line_no: 0 }
+    loop {
+        let got = ext_read_input(src, mut buf)?
+        let eof = got == 0
+        if eng_check_window(buf.view_of(), eof, label, delim, plain, opts, mut st) != 0 {
+            return 1
+        }
+        if eof { return 0 }
+        if st.has_prev {
+            buf.consume(st.prev_lo)
+            st.start -= st.prev_lo
+            st.prev_hi -= st.prev_lo
+            st.prev_lo = 0
+        }
+        st.scan = buf.len()
+    }
+}
+
+/// The one input `-c` / `-C` reads: standard input, or the file this run opens.
+priv fn eng_check_src(path: std.path.OsPath, label: str) -> ExtIn needs { std.sys.Fs } fails { SortFault } {
+    let fd = try { std.sys.Fs.open_os(path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: open failed: $label: $kind" },
+    }
+    ExtIn.File { fd }
+}
+
+priv fn eng_check_inputs(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+    let is_stdin: bool = opts.files.len() == 0 || opts.files[0].is_dash()
+    let label: str = if is_stdin { "-" } else { opts.files[0].display_safe() }
+    if !is_stdin {
+        let st_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat_os(opts.files[0])).ok()
+        if st_opt is .Some(st) && st.kind is std.sys.FileKind.File && st.len >= ENG_CHECK_MMAP_MIN {
+            let map_opt: Option<std.ReadMap> = try {
+                .Some(std.sys.Fs.mmap_ro_os(opts.files[0])?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match move map_opt {
+                .Some(m) => {
+                    let map: std.ReadMap = move m
+                    defer { let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }; () }
+                    let code: u8 = eng_check_data(std.ReadMap.view_of(map), label, opts)
+                    return code
+                },
+                .None => (),
+            }
+        }
+    }
+    let src: ExtIn = if is_stdin { ExtIn.Stdin } else { eng_check_src(opts.files[0], label)? }
+    eng_check_input(move src, label, opts)?
+}

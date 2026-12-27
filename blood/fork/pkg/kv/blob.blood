@@ -1,0 +1,448 @@
+/// WiscKey value separation: streaming 2 MiB, 8 KiB-aligned sealed `B2BLOB01` blob segments
+/// with per-record `XXH64` checksums and mandatory 32-byte whole-file `BLAKE3` seal.
+namespace kv
+
+priv const BLOB_MAGIC: u64 = 0x3130_424f_4c42_3242u64
+priv const BLOB_END_MAGIC: u64 = 0x3130_444e_4542_3242u64
+priv const BLOB_VERSION: u32 = 1u32
+priv const BLOB_HEADER_LEN: u64 = 16u64
+priv const BLOB_REC_HDR_LEN: u64 = 16u64
+priv const BLOB_REC_CRC_LEN: u64 = 8u64
+priv const BLOB_TRAILER_LEN: u64 = 48u64
+priv const BLOB_SEAL_DOMAIN: str = "blood.kv.blob.v1"
+priv const BLOB_STREAM_CHUNK: u64 = 2_105_344u64
+priv const BLOB_BLAKE3_ALIGN: u64 = 8192u64
+priv const BLOB_BLAKE3_2MB: u64 = 2_097_152u64
+
+/// Streaming `B2BLOB01` writer holding a 2 MiB staging buffer and an incremental `BLAKE3` seal.
+pub struct BlobFileWriter {
+    priv dir: str,
+    priv tmp_path: str,
+    priv target_path: str,
+    priv file_id: u32,
+    /// The writer's owned descriptor (linear `std.os.Fd`, absent once closed): streaming borrows
+    /// it and `finish` / `abort` spend it, so no raw `i32` stands in for a live handle.
+    priv fd: Option<std.os.Fd>,
+    priv buf: std.bytes.Bytes,
+    priv hasher: std.hash.Blake3,
+    priv written: u64,
+    priv count: u64,
+    priv total_val_bytes: u64,
+    priv poisoned: bool = false,
+}
+
+pub fn BlobFileWriter.open(dir: str, file_id: u32) -> BlobFileWriter needs { std.sys.Fs } fails { Error } {
+    let target: str = blob_file_path(dir, file_id)
+    let tmp: str = "${target}.tmp"
+    fs_refuse_symlink(target)?
+    let fd: std.os.Fd = fs_create_tmp(tmp)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_STREAM_CHUNK)
+    buf.push_u64_le(BLOB_MAGIC)
+    buf.push_u32_le(BLOB_VERSION)
+    buf.push_u32_le(file_id)
+    BlobFileWriter {
+        dir: dir.clone(), tmp_path: tmp, target_path: target, file_id,
+        fd: Option.Some(fd),
+        buf,
+        hasher: std.hash.Blake3.derive_key(BLOB_SEAL_DOMAIN),
+        written: BLOB_HEADER_LEN, count: 0u64, total_val_bytes: 0u64, poisoned: false,
+    }
+}
+
+@inline pub fn BlobFileWriter.is_empty(w: BlobFileWriter) -> bool { w.count == 0u64 }
+@inline pub fn BlobFileWriter.byte_len(w: BlobFileWriter) -> u64 { w.written + BLOB_TRAILER_LEN }
+
+priv fn blob_writer_write_raw(w: BlobFileWriter, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    if data.len == 0u64 { return }
+    let res: Result<(), Error> = match w.fd {
+        .Some(fd) => try {
+            std.sys.Fs.write_all(fd, data)?
+            Result.Ok { value: () }
+        } catch { _ => Result.Err { error: Error.Io } }
+        .None => Result.Err { error: Error.Io }
+    }
+    if res is Result.Err { fail Error.Io }
+}
+
+priv fn blob_writer_flush_buf(mut w: BlobFileWriter) needs { std.sys.Fs } fails { Error } {
+    if w.buf.is_empty() { return }
+    let wrote: Result<(), Error> = try {
+        let s: [u8] = w.buf.view_of()
+        blob_writer_write_raw(w, s)?
+        w.hasher.update(s)
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    if wrote is .Err(e) { w.poisoned = true; fail e }
+    w.buf.clear()
+}
+
+/// Flushes the largest 8 KiB-aligned prefix so `Blake3.update` stays on its 8-chunk SIMD path.
+priv fn blob_writer_flush_aligned(mut w: BlobFileWriter) needs { std.sys.Fs } fails { Error } {
+    let aligned: u64 = if w.buf.len() >= BLOB_BLAKE3_2MB { BLOB_BLAKE3_2MB } else { w.buf.len() & (0u64.wrapping_sub(BLOB_BLAKE3_ALIGN)) }
+    if aligned == 0u64 {
+        blob_writer_flush_buf(mut w)?
+        return
+    }
+    let wrote: Result<(), Error> = try {
+        let s: [u8] = w.buf.view_range(0u64, aligned)
+        blob_writer_write_raw(w, s)?
+        w.hasher.update(s)
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    if wrote is .Err(e) { w.poisoned = true; fail e }
+    w.buf.consume(aligned)
+}
+
+/// Closes and removes an unfinished `.tmp` blob file on any error path.
+pub fn BlobFileWriter.abort(move w: BlobFileWriter) needs { std.sys.Fs } {
+    match w {
+        BlobFileWriter { fd, tmp_path, .. } => {
+            kv_fd_close_quiet(move fd)
+            fs_remove_quiet(tmp_path)
+        }
+    }
+}
+
+/// Validates blob record key and value lengths before touching a writer or rolling over a sink.
+priv fn blob_validate_lens(key_len: u64, val_len: u64) fails { Error } {
+    if key_len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if val_len > MAX_VAL_LEN { fail Error.InvalidOption }
+}
+
+/// Streams one large value record and returns its compact 16-byte `BlobPtr`.
+pub fn BlobFileWriter.add(mut w: BlobFileWriter, user_key: [u8], seq: u64, val: [u8]) -> BlobPtr needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    blob_validate_lens(user_key.len, val.len)?
+    let rec_off: u64 = w.written
+    let head_len: u64 = BLOB_REC_HDR_LEN + user_key.len
+    let need: u64 = head_len + val.len + BLOB_REC_CRC_LEN
+    if need <= BLOB_STREAM_CHUNK - BLOB_BLAKE3_ALIGN {
+        if w.buf.len() + need > w.buf.cap() { blob_writer_flush_aligned(mut w)? }
+        ensure_cap(mut w.buf, w.buf.len() + need)
+        let start: u64 = w.buf.len()
+        w.buf.push_u32_le(user_key.len.to_u32())
+        w.buf.push_u32_le(val.len.to_u32())
+        w.buf.push_u64_le(seq)
+        w.buf.push_bytes(user_key)
+        w.buf.push_bytes(val)
+        let body_end: u64 = start + head_len + val.len
+        let crc: u64 = xxh64(w.buf.view_range(start, body_end))
+        w.buf.push_u64_le(crc)
+    } else {
+        blob_writer_flush_buf(mut w)?
+        ensure_cap(mut w.buf, head_len)
+        w.buf.push_u32_le(user_key.len.to_u32())
+        w.buf.push_u32_le(val.len.to_u32())
+        w.buf.push_u64_le(seq)
+        w.buf.push_bytes(user_key)
+        let crc: u64 = xxh64_two(w.buf.view_of(), val)
+        blob_writer_flush_buf(mut w)?
+        let wrote: Result<(), Error> = try {
+            blob_writer_write_raw(w, val)?
+            w.hasher.update(val)
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        if wrote is .Err(e) { w.poisoned = true; fail e }
+        w.buf.push_u64_le(crc)
+    }
+    w.written = rec_off + need
+    w.count = w.count + 1u64
+    w.total_val_bytes = w.total_val_bytes + val.len
+    BlobPtr { file_id: w.file_id, len: val.len.to_u32(), off: rec_off }
+}
+
+/// Seals and fsyncs (`SyncMode.Stable`) the blob, closes its descriptor, atomically renames the
+/// `.tmp` over the target, dir-syncs, and opens the blob via `Pread`. Spends the writer: `finish`
+/// is the one successful way a blob file is released. The descriptor is closed before the rename
+/// (Windows cannot rename an open file, and the name only ever points at synced, released bytes);
+/// a failure before the rename removes the `.tmp`, and one after it removes the target, which no
+/// manifest names yet.
+pub fn BlobFileWriter.finish(move w: BlobFileWriter) -> (BlobFileMeta, OpenBlob) needs { std.sys.Fs } fails { Error } {
+    if w.poisoned {
+        w.abort()
+        fail Error.Poisoned
+    }
+    let sealed: Result<[u8; 32], Error> = try {
+        Result<[u8; 32], Error>.Ok { value: blob_seal_body(mut w)? }
+    } catch { e => Result<[u8; 32], Error>.Err { error: e } }
+    let closed: Result<(), Error> = kv_fd_close(move w.fd)
+    let seal: [u8; 32] = match sealed {
+        .Ok(value) => value
+        .Err(error) => { fs_remove_quiet(w.tmp_path); fail error }
+    }
+    if closed is .Err(error) { fs_remove_quiet(w.tmp_path); fail error }
+    try { std.sys.Fs.rename(w.tmp_path, w.target_path)? } catch { _ => { fs_remove_quiet(w.tmp_path); fail Error.Io } }
+    let opened: Result<TableBacking, Error> = try {
+        fs_sync_dir(w.dir)?
+        Result<TableBacking, Error>.Ok { value: open_pread_backing(w.target_path)? }
+    } catch { e => Result<TableBacking, Error>.Err { error: e } }
+    match opened {
+        .Ok(tb) => {
+            let file_size: u64 = w.written + BLOB_TRAILER_LEN
+            if backing_len(tb) != file_size {
+                let _ = (try backing_close(move tb)).ok()
+                fs_remove_quiet(w.target_path)
+                fail Error.Corrupt
+            }
+            let meta: BlobFileMeta = BlobFileMeta {
+                id: w.file_id, file_size, record_count: w.count,
+                total_val_bytes: w.total_val_bytes, seal,
+            }
+            (meta, OpenBlob { id: w.file_id, backing: move tb, seal })
+        }
+        .Err(error) => { fs_remove_quiet(w.target_path); fail error }
+    }
+}
+
+/// Writes the end magic, record count and 32-byte seal, and fsyncs the `.tmp`, answering the
+/// seal. Leaves the descriptor open for [[BlobFileWriter.finish]] to close before its rename.
+priv fn blob_seal_body(mut w: BlobFileWriter) -> [u8; 32] needs { std.sys.Fs } fails { Error } {
+    if w.poisoned { fail Error.Poisoned }
+    if !kv_fd_is_open(w.fd) { w.poisoned = true; fail Error.Io }
+    if w.buf.len() + 16u64 > w.buf.cap() { blob_writer_flush_aligned(mut w)? }
+    w.buf.push_u64_le(BLOB_END_MAGIC)
+    w.buf.push_u64_le(w.count)
+    blob_writer_flush_buf(mut w)?
+    let seal: [u8; 32] = w.hasher.finish()
+    w.buf.push_bytes(seal)
+    let wrote: Result<(), Error> = match w.fd {
+        .Some(fd) => try {
+            std.sys.Fs.write_all(fd, w.buf.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            Result.Ok { value: () }
+        } catch { _ => Result.Err { error: Error.Io } }
+        .None => Result.Err { error: Error.Io }
+    }
+    match wrote {
+        .Err(error) => { w.poisoned = true; fail error }
+        Result.Ok { .. } => seal
+    }
+}
+
+/// The one `.b2b` file a flush or compaction streams large values into: `slot` holds zero or one
+/// open [[BlobFileWriter]], and `pop_linear` reaches it through a `mut` borrow, so a rollover can
+/// seal the full file and open the next one without ever laundering a descriptor. Once a write or
+/// seal fails and discards an open file, `poisoned` stays set so later `blob_sink_add` and
+/// `blob_sink_seal_open` calls fail `Error.Poisoned` instead of silently leaving earlier
+/// `BlobPtr`s dangling.
+priv struct BlobSink {
+    priv slot: Vec<BlobFileWriter>,
+    priv poisoned: bool,
+}
+
+priv fn blob_sink_new() -> BlobSink {
+    BlobSink { slot: Vec.new_linear<BlobFileWriter>(), poisoned: false }
+}
+
+/// Streams one large value into the open blob file, first sealing it when `val` would push it past
+/// `max_bytes`, and answers where the record landed. Rejects oversized keys and values before
+/// touching the open file; a writer failure aborts the open file and poisons the sink.
+priv fn blob_sink_add(
+    mut s: BlobSink,
+    dir: str,
+    max_bytes: u64,
+    mut st: ManifestState,
+    mut blobs: Vec<OpenBlob>,
+    key: [u8],
+    seq: u64,
+    val: [u8],
+) -> BlobPtr needs { std.sys.Fs } fails { Error } {
+    if s.poisoned { fail Error.Poisoned }
+    blob_validate_lens(key.len, val.len)?
+    // Keep the descriptor and BLAKE3 state in place on the common path.
+    if s.slot.len_linear() > 0u64 && !s.slot[0u64].is_empty()
+        && (val.len >= max_bytes || s.slot[0u64].byte_len() >= max_bytes - val.len)
+    {
+        blob_sink_seal_open(mut s, mut st, mut blobs)?
+    }
+    if s.slot.len_linear() == 0u64 {
+        s.slot.push_linear(BlobFileWriter.open(dir, st.alloc_id()?)?)
+    }
+    try { s.slot[0u64].add(key, seq, val)? } catch {
+        e => {
+            match (try s.slot.pop_linear<BlobFileWriter>()) {
+                .Ok(w) => w.abort()
+                Result.Err { .. } => ()
+            }
+            s.poisoned = true
+            fail e
+        }
+    }
+}
+
+/// Seals the open `.b2b` into `st` and `blobs` unless it holds no record yet. Fails
+/// `Error.Poisoned` after an earlier aborted write or failed seal.
+priv fn blob_sink_seal_open(mut s: BlobSink, mut st: ManifestState, mut blobs: Vec<OpenBlob>) needs { std.sys.Fs } fails { Error } {
+    if s.poisoned { fail Error.Poisoned }
+    let opened: Result<BlobFileWriter, NotFound> = try s.slot.pop_linear<BlobFileWriter>()
+    match opened {
+        .Ok(w) => if w.is_empty() { w.abort() } else {
+            let (bm, ob) = try { w.finish()? } catch {
+                e => { s.poisoned = true; fail e }
+            }
+            st.blobs.push(bm); blobs.push_linear(move ob)
+        }
+        Result.Err { .. } => ()
+    }
+}
+
+/// Spends the sink, aborting a `.b2b` that is still open (an error path or an unfinished run).
+priv fn blob_sink_close(move s: BlobSink) needs { std.sys.Fs } {
+    match s {
+        BlobSink { slot, .. } => for w in move slot { w.abort() }
+    }
+}
+
+/// Validates blob `file_size` and trailer `record_count` in addition to header/end/seal checks.
+priv fn blob_validate_meta(b: TableBacking, bm: BlobFileMeta, verify: VerifyMode) needs { std.sys.Fs } fails { Error } {
+    if backing_len(b) != bm.file_size { fail Error.Corrupt }
+    let count: u64 = blob_validate_backing_count(b, bm.id, bm.seal, verify)?
+    if count != bm.record_count { fail Error.Corrupt }
+}
+
+/// Validates header, end trailer, expected `file_id`, and (in `Full` mode) 32-byte `BLAKE3` seal,
+/// returning the trailer's `record_count` without re-reading the header or trailer on `Pread`.
+priv fn blob_validate_backing_count(b: TableBacking, expected_id: u32, expected_seal: [u8; 32], verify: VerifyMode) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = backing_len(b)
+    if total < BLOB_HEADER_LEN + BLOB_TRAILER_LEN { fail Error.Corrupt }
+    let full: bool = verify is VerifyMode.Full
+    let hasher: std.hash.Blake3 = if full { std.hash.Blake3.derive_key(BLOB_SEAL_DOMAIN) } else { std.hash.Blake3.new() }
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_TRAILER_LEN)
+    backing_read_exact(b, 0u64, BLOB_HEADER_LEN, mut hdr)?
+    {
+        let s: [u8] = hdr.view_of()
+        let magic: u64 = std.bytes.load_u64_le(s, 0u64)
+        let ver: u32 = std.bytes.load_u32_le(s, 8u64)
+        let fid: u32 = std.bytes.load_u32_le(s, 12u64)
+        if magic != BLOB_MAGIC || ver != BLOB_VERSION || fid != expected_id { fail Error.Corrupt }
+        if full { hasher.update(s) }
+    }
+    backing_read_exact(b, total - BLOB_TRAILER_LEN, BLOB_TRAILER_LEN, mut hdr)?
+    let trl_head: [u8; 16] = [0u8; 16]
+    let disk_seal: [u8; 32] = [0u8; 32]
+    let count: u64 = 0u64
+    {
+        let ts: [u8] = hdr.view_of()
+        if std.bytes.load_u64_le(ts, 0u64) != BLOB_END_MAGIC { fail Error.Corrupt }
+        count = std.bytes.load_u64_le(ts, 8u64)
+        for i in 0u64..16u64 { trl_head[i] = ts[i] }
+        for i in 0u64..32u64 { disk_seal[i] = ts[16u64 + i] }
+    }
+    if !std.crypto.ct_eq(disk_seal, expected_seal) { fail Error.Corrupt }
+    if full {
+        let body_len: u64 = total - BLOB_HEADER_LEN - BLOB_TRAILER_LEN
+        let stream_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        backing_blake3_update_range(b, BLOB_HEADER_LEN, body_len, mut hasher, mut stream_buf)?
+        hasher.update(trl_head)
+        if !std.crypto.ct_eq(hasher.finish(), expected_seal) { fail Error.Corrupt }
+    }
+    count
+}
+
+/// Validates header, end trailer, expected `file_id`, and (in `Full` mode) 32-byte `BLAKE3` seal.
+priv fn blob_validate_backing(b: TableBacking, expected_id: u32, expected_seal: [u8; 32], verify: VerifyMode) needs { std.sys.Fs } fails { Error } {
+    let _ = blob_validate_backing_count(b, expected_id, expected_seal, verify)?
+}
+
+priv fn blob_read_slice_into(s: [u8], data_end: u64, off: u64, expected_len: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let klen: u64 = std.bytes.load_u32_le(s, off).to_u64()
+    let vlen: u64 = std.bytes.load_u32_le(s, off + 4u64).to_u64()
+    if vlen != expected_len || klen > MAX_KEY_LEN { fail Error.Corrupt }
+    let head_len: u64 = BLOB_REC_HDR_LEN + klen
+    let rec_len: u64 = head_len + vlen + BLOB_REC_CRC_LEN
+    if !fits_to(data_end, off, rec_len) { fail Error.Corrupt }
+    let body_end: u64 = off + head_len + vlen
+    if xxh64(s[off..body_end]) != std.bytes.load_u64_le(s, body_end) { fail Error.Corrupt }
+    assign_bytes(mut out, s[off + head_len..body_end])
+}
+
+/// Reads and `XXH64`-verifies one blob value pointed to by `ptr` directly into `out` in a single
+/// pass (1 copy on `Mapped`/`Mem`; on `Pread`, header, key and trailer stay in bounded `scratch`
+/// while the value lands straight in `out`). Clears `out` on any failure so unverified or partial
+/// bytes are never exposed.
+priv fn blob_read_into(b: TableBacking, ptr: BlobPtr, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    errdefer out.clear()
+    let total: u64 = backing_len(b)
+    if total < BLOB_HEADER_LEN + BLOB_TRAILER_LEN { fail Error.Corrupt }
+    let data_end: u64 = total - BLOB_TRAILER_LEN
+    let want_len: u64 = ptr.len.to_u64()
+    if want_len > MAX_VAL_LEN || ptr.off < BLOB_HEADER_LEN || !fits_to(data_end, ptr.off, BLOB_REC_HDR_LEN) {
+        fail Error.Corrupt
+    }
+    match b.kind {
+        TableBackingKind.Mapped => {
+            return blob_read_slice_into(b.map.view_of(), data_end, ptr.off, want_len, mut out)?
+        }
+        TableBackingKind.Mem => {
+            return blob_read_slice_into(b.bytes.view_of(), data_end, ptr.off, want_len, mut out)?
+        }
+        TableBackingKind.Pread => ()
+    }
+    backing_read_exact(b, ptr.off, BLOB_REC_HDR_LEN, mut scratch)?
+    let klen: u64 = 0u64
+    let vlen: u64 = 0u64
+    {
+        let hs: [u8] = scratch.view_of()
+        klen = std.bytes.load_u32_le(hs, 0u64).to_u64()
+        vlen = std.bytes.load_u32_le(hs, 4u64).to_u64()
+    }
+    if vlen != want_len || klen > MAX_KEY_LEN { fail Error.Corrupt }
+    let head_len: u64 = BLOB_REC_HDR_LEN + klen
+    let rec_len: u64 = head_len + vlen + BLOB_REC_CRC_LEN
+    if !fits_to(data_end, ptr.off, rec_len) { fail Error.Corrupt }
+    let hasher: std.hash.Xxh64 = xxh64_new()
+    hasher.update(scratch.view_of())
+    if klen > 0u64 {
+        backing_read_exact_xxh64(b, ptr.off + BLOB_REC_HDR_LEN, klen, mut scratch, mut hasher)?
+    }
+    let val_off: u64 = ptr.off + head_len
+    backing_read_exact_xxh64(b, val_off, vlen, mut out, mut hasher)?
+    backing_read_exact(b, val_off + vlen, BLOB_REC_CRC_LEN, mut scratch)?
+    if hasher.finish() != std.bytes.load_u64_le(scratch.view_of(), 0u64) { fail Error.Corrupt }
+}
+
+/// Builds a `file_id -> slot` map when `blobs.len >= KV_INDEX_MIN`, keeping the first index for
+/// duplicate IDs to match [[resolve_blob_into]]. Returns an empty map below threshold.
+priv fn build_blob_slot_index(blobs: [OpenBlob]) -> std.Map<u32, u64> {
+    build_slot_index(blobs.len, |i: u64| -> u32 { blobs[i].id })
+}
+
+/// Finds an open blob slot by `file_id` using `idx` when non-empty, or falls back to linear scan.
+priv fn resolve_blob_into_indexed(
+    blobs: [OpenBlob], idx: std.Map<u32, u64>, ptr: BlobPtr,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    if !idx.is_empty() {
+        if idx.get_cloned(ptr.file_id) is .Some(i) {
+            if i < blobs.len && blobs[i].id == ptr.file_id {
+                blob_read_into(blobs[i].backing, ptr, mut scratch, mut out)?
+                return
+            }
+        }
+        out.clear()
+        fail Error.Corrupt
+    }
+    resolve_blob_into(blobs, ptr, mut scratch, mut out)?
+}
+
+/// Lazily builds `idx` on the `KV_INDEX_LAZY_HITS`-th blob lookup so non-blob scans allocate nothing.
+priv fn resolve_blob_into_lazy(
+    blobs: [OpenBlob], mut idx: std.Map<u32, u64>, mut hits: u64, ptr: BlobPtr,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    hits += 1u64
+    if hits == KV_INDEX_LAZY_HITS { idx = build_blob_slot_index(blobs) }
+    resolve_blob_into_indexed(blobs, idx, ptr, mut scratch, mut out)?
+}
+
+/// Finds an open blob slot by `file_id` and decodes `ptr` into `out`.
+priv fn resolve_blob_into(blobs: [OpenBlob], ptr: BlobPtr, mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    for i in 0u64..blobs.len {
+        if blobs[i].id == ptr.file_id {
+            blob_read_into(blobs[i].backing, ptr, mut scratch, mut out)?
+            return
+        }
+    }
+    out.clear()
+    fail Error.Corrupt
+}

@@ -1,0 +1,2126 @@
+/// Derive-plan node lowering, quote hygiene, and expression helpers.
+namespace blood.eval;
+
+priv const EVAL_TREE_STACK_LIMIT: u64 = 1024
+priv const EVAL_PLAN_VISIT_LIMIT: u64 = 262_144
+priv struct PlanNodeInput { b: std.meta.Builder, params: Vec<str>, refs: u64, quote_prefix: u64 = 0, loop_arity: Option<u64> = Option<u64>.None, emitted_refs: Vec<u64> = [], captured: Vec<str> = [] }
+priv struct PlanNodeContext { params: Vec<str>, refs: u64, quote_prefix: u64 = 0, loop_arity: Option<u64> = Option<u64>.None, emitted_refs: Vec<u64> = [], captured: Vec<str> = [] }
+priv fn pn_context(i: PlanNodeInput) -> PlanNodeContext {
+    PlanNodeContext { params: i.params.clone(), refs: i.refs, quote_prefix: i.quote_prefix, loop_arity: i.loop_arity, emitted_refs: i.emitted_refs.clone(), captured: i.captured.clone() }
+}
+priv struct PlanNodeOutput { d: blood.Def, show: blood.Def, locals: Vec<str>, ends: Vec<u64> = [], loop_arity: Option<u64> = Option<u64>.None, visits: u64 = 0, visit_limit: u64 = EVAL_PLAN_VISIT_LIMIT, text_bytes: u64 = 0, text_byte_limit: u64 = VM_MAX_BYTES, ty_memo: PlanTyMemo = plan_ty_memo_new() }
+@derive(Copy)
+priv enum PnBlockBoundary { Peel, Keep }
+@derive(Copy)
+priv enum PnTask {
+    Expr { e: std.meta.Expr, depth: u64 },
+    TryResultExpr { e: std.meta.Expr, depth: u64 },
+    SaveScope,
+    RestoreScope,
+    EnterLoop { arity: u64 },
+    LeaveLoop,
+    CheckTy { ty: std.meta.Ty },
+    BindLet { src_id: u64, is_quote_let: bool },
+    BindLoopInits { src_id: u64 },
+    StepSeq { src_id: u64, idx: u64, depth: u64 },
+    StepBlock { src_id: u64, idx: u64, depth: u64 },
+    StepField { src_id: u64, idx: u64, depth: u64 },
+    StepArm { src_id: u64, idx: u64, depth: u64 },
+    StepLoopInit { src_id: u64, idx: u64, depth: u64 },
+    StepListItem { src_id: u64, idx: u64, depth: u64 },
+    StepProvideItem { src_id: u64, idx: u64, depth: u64 },
+    BindPat { pat: std.meta.Pat, depth: u64, forbid_bind: bool },
+    Finish { id: u64, src_id: u64 },
+}
+priv enum PnFinish {
+    Plain,
+    Let { ty: std.meta.Ty, is_quote_let: bool },
+    Call { callee: std.meta.Def, type_args: Vec<std.meta.Ty> },
+    CallClosure { closure: str },
+    Block,
+    TryBlock,
+    StructInit { ty: std.meta.Def, type_args: Vec<std.meta.Ty>, order: Vec<u64> },
+    EnumInit { ty: std.meta.Def, type_args: Vec<std.meta.Ty>, order: Vec<u64> },
+    StructUpdate { ty: std.meta.Def, type_args: Vec<std.meta.Ty>, order: Vec<u64> },
+    List { results_base: u64 },
+    For { ty: std.meta.Ty },
+    Destructure { ty: std.meta.Ty },
+    TailLoop,
+    Provide { items: Vec<std.meta.ProvideItem> },
+    ProvideItems { items: Vec<std.meta.ProvideItem> },
+}
+priv struct PnExprState { tasks: Vec<PnTask>, finishes: Vec<PnFinish>, results: Vec<std.meta.Expr>, pats: Vec<std.meta.Pat>, canons: Vec<str>, loop_bases: Vec<u64>, scope_marks: Vec<u64>, loop_marks: Vec<Option<u64>>, self_ref: Option<u64> = Option.None, scope_index: Map<str, u64> = Map.new<str, u64>(), scope_prev: Vec<Option<u64>> = [] }
+priv fn plan_body_with_emitted(w: World, s: Sealed, b: std.meta.Builder, params: Vec<str>, e: std.meta.Expr, emitted_refs: Vec<u64>, mut d: blood.Def, mut show: blood.Def, mut ends: Vec<u64>, mut visits: u64) -> std.meta.Expr fails { Gap } {
+    plan_body_with_captured(w, s, b, [], params, e, emitted_refs, mut d, mut show, mut ends, mut visits)?
+}
+
+/// Like `plan_body_with_emitted`, placing `captured` (layer constructor parameters) at canonical
+/// levels `0..captured.len()` ahead of `params`. When `captured` is non-empty, both captured and
+/// formal parameters encode as `ExprNode.Local` matching `put_fn_at` and `layer_op_state`.
+priv fn plan_body_with_captured(w: World, s: Sealed, b: std.meta.Builder, captured: Vec<str>, params: Vec<str>, e: std.meta.Expr, emitted_refs: Vec<u64>, mut d: blood.Def, mut show: blood.Def, mut ends: Vec<u64>, mut visits: u64) -> std.meta.Expr fails { Gap } {
+    plan_body_with_captured_limit(w, s, b, captured, params, e, emitted_refs, mut d, mut show, mut ends, mut visits, VM_MAX_BYTES)?
+}
+
+priv fn plan_body_with_captured_limit(w: World, s: Sealed, b: std.meta.Builder, captured: Vec<str>, params: Vec<str>, e: std.meta.Expr, emitted_refs: Vec<u64>, mut d: blood.Def, mut show: blood.Def, mut ends: Vec<u64>, mut visits: u64, text_limit: u64) -> std.meta.Expr fails { Gap } {
+    let text_bytes: u64 = 0u64
+    plan_body_with_captured_budgeted(w, s, b, captured, params, e, emitted_refs, mut d, mut show, mut ends, mut visits, mut text_bytes, text_limit)?
+}
+
+/// Like `plan_body_with_captured_limit`, starting from the caller's running `text_bytes` counter.
+/// Callers that share one `show` across multiple bodies should thread a single `mut text_bytes`
+/// counter through every call so text byte accounting stays `O(1)` per body with no rescan.
+priv fn plan_body_with_captured_budgeted(w: World, s: Sealed, b: std.meta.Builder, captured: Vec<str>, params: Vec<str>, e: std.meta.Expr, emitted_refs: Vec<u64>, mut d: blood.Def, mut show: blood.Def, mut ends: Vec<u64>, mut visits: u64, mut text_bytes: u64, text_byte_limit: u64) -> std.meta.Expr fails { Gap } {
+    if d.exprs.len() != show.exprs.len() || d.pats.len() != show.pats.len() || ends.len() != d.exprs.len() { fail Gap { what: "plan parallel arenas" } }
+    let scope = if captured.len() == 0 {
+        params.clone()
+    } else {
+        let xs = Vec.with_capacity<str>(captured.len() + params.len())
+        for c in captured { xs.push(c.clone()) }
+        for p in params { xs.push(p.clone()) }
+        xs
+    }
+    let orig_d_refs = d.refs.len(); let orig_show_refs = show.refs.len()
+    let orig_exprs = d.exprs.len(); let orig_pats = d.pats.len()
+    let emitted_base = std.u64.saturating_add(orig_exprs, orig_pats)
+    if text_bytes > text_byte_limit { fail Gap { what: "plan text byte budget" } }
+    let o = PlanNodeOutput {
+        d: std.mem.replace<blood.Def>(mut d, blood.codec.empty_def()),
+        show: std.mem.replace<blood.Def>(mut show, blood.codec.empty_def()),
+        locals: [],
+        ends: std.mem.replace<Vec<u64>>(mut ends, Vec.new<u64>()),
+        visits: if visits > emitted_base { visits } else { emitted_base },
+        text_bytes,
+        text_byte_limit,
+    }
+    let result = try {
+        let limit = o.visit_limit
+        let scan_base = o.visits
+        let quote_prefix = match pn_quote_prefix_find(b, e, scope, mut o.visits, limit)? {
+            Option.Some { value: prefix } => prefix,
+            Option.None => { o.visits = scan_base; 0u64 }
+        }
+        let context = PlanNodeContext { params: params.clone(), refs: s.defs.len(), quote_prefix, emitted_refs: emitted_refs.clone(), captured: captured.clone() }
+        pn_expr_in(b, context, e, mut scope, 0, mut o)?
+    } catch {
+        Gap { what } => {
+            o.d.refs.truncate(orig_d_refs); o.show.refs.truncate(orig_show_refs)
+            o.d.exprs.truncate(orig_exprs); o.show.exprs.truncate(orig_exprs); o.ends.truncate(orig_exprs)
+            o.d.pats.truncate(orig_pats); o.show.pats.truncate(orig_pats)
+            d = o.d; show = o.show; ends = o.ends; visits = o.visits
+            fail Gap { what }
+        }
+    }
+    d = o.d; show = o.show; ends = o.ends; visits = o.visits; text_bytes = o.text_bytes; result
+}
+
+priv fn pn_ref(i: PlanNodeInput, r: std.meta.Def, o: PlanNodeOutput) -> std.meta.Def fails { Gap } {
+    pn_ref_context(pn_context(i), r, o)?
+}
+
+priv fn pn_ref_context(i: PlanNodeContext, r: std.meta.Def, o: PlanNodeOutput) -> std.meta.Def fails { Gap } {
+    let resolved = plan_resolve_ref(i.refs, i.emitted_refs, o.d.refs.len(), r)?
+    plan_check_ref_nonzero(o.d, resolved, r)?
+    resolved
+}
+
+priv fn pn_self(mut o: PlanNodeOutput) -> std.meta.Def {
+    let found = for k: u64 in 0..o.d.refs.len() { if o.d.refs[k] is blood.DefRef.SelfRef { break Option<u64>.Some { value: k } } } else { Option<u64>.None }
+    if found is Option.Some { value } { return std.meta.Def { id: value } }
+    o.d.refs.push(blood.DefRef.SelfRef); o.show.refs.push(blood.DefRef.SelfRef); std.meta.Def { id: o.d.refs.len() - 1 }
+}
+
+priv fn pn_self_cached(mut st: PnExprState, mut o: PlanNodeOutput) -> std.meta.Def {
+    if st.self_ref is Option.Some { value } { return std.meta.Def { id: value } }
+    let found = pn_self(mut o)
+    st.self_ref = Option.Some { value: found.id }
+    found
+}
+
+priv fn pn_scope_push(mut scope: Vec<str>, mut st: PnExprState, move name: str) {
+    let prev = st.scope_index.get_cloned_str(name)
+    st.scope_prev.push(prev)
+    let idx = scope.len()
+    let _ = st.scope_index.insert(name.clone(), idx)
+    scope.push(move name)
+}
+
+priv fn pn_scope_truncate(mut scope: Vec<str>, mut st: PnExprState, mark: u64) {
+    while scope.len() > mark {
+        let name = scope.pop() ?? break
+        let prev: Option<u64> = st.scope_prev.pop() ?? Option.None
+        if prev is Option.Some { value: old } {
+            let _ = st.scope_index.insert(name, old)
+        } else {
+            let _ = st.scope_index.remove(name)
+        }
+    }
+}
+
+priv fn pn_ty_bounds(b: std.meta.Builder, t: std.meta.Ty, o: PlanNodeOutput) fails { Gap } {
+    if t.id >= b.types.len() || t.id >= o.d.types.len() { fail Gap { what: "plan Ty handle ${t.id} out of bounds" } }
+}
+
+priv fn pn_ty_checked(i: PlanNodeInput, t: std.meta.Ty, precharged: u64, mut o: PlanNodeOutput) -> std.meta.Ty fails { Gap } {
+    pn_ty_checked_b(i.b, t, precharged, mut o)?
+}
+
+priv fn pn_ty_checked_b(b: std.meta.Builder, t: std.meta.Ty, precharged: u64, mut o: PlanNodeOutput) -> std.meta.Ty fails { Gap } {
+    pn_ty_bounds(b, t, o)?
+    if o.visits > o.visit_limit { fail Gap { what: "plan expression node budget" } }
+    let avail = o.visit_limit - o.visits
+    let rem = std.u64.saturating_add(avail, precharged)
+    let cost = plan_check_ty_graph(o.d, t.id, rem, mut o.ty_memo)?
+    if cost.size > precharged {
+        let extra = cost.size - precharged
+        if extra > avail { fail Gap { what: "plan type ${t.id}: expanded type exceeds ${rem} node(s)" } }
+        o.visits = o.visits + extra
+    }
+    t
+}
+
+priv fn pn_types(b: std.meta.Builder, ts: Vec<std.meta.Ty>, mut o: PlanNodeOutput) -> Vec<std.meta.Ty> fails { Gap } {
+    for t in ts { let _ = pn_ty_checked_b(b, t, 1u64, mut o)? }
+    ts.clone()
+}
+priv fn pn_local_indexed(st: PnExprState, name: str, params: u64) -> std.meta.ExprNode fails { Gap } {
+    let found = st.scope_index.get_cloned_str(name) ?? fail Gap { what: "plan unbound local $name" }
+    if found < params {
+        std.meta.ExprNode.Param { index: found.to_u32() }
+    } else {
+        std.meta.ExprNode.Local { name: blood.codec.expr_local_name(found) }
+    }
+}
+
+priv fn pn_check_room(o: PlanNodeOutput, n: u64, what: str) fails { Gap } {
+    if o.visits > o.visit_limit || n > o.visit_limit - o.visits { fail Gap { what: what.clone() } }
+}
+
+priv fn pn_check_room2(o: PlanNodeOutput, a: u64, b: u64, what: str) fails { Gap } {
+    if o.visits > o.visit_limit { fail Gap { what: what.clone() } }
+    let rem = o.visit_limit - o.visits
+    if a > rem || b > rem - a { fail Gap { what: what.clone() } }
+}
+
+priv fn pn_charge(mut o: PlanNodeOutput, n: u64, what: str) fails { Gap } {
+    pn_check_room(o, n, what)?
+    o.visits = o.visits + n
+}
+
+priv fn plan_charge_text(mut text_bytes: u64, n: u64, limit: u64) fails { Gap } {
+    if text_bytes > limit || n > limit - text_bytes {
+        fail Gap { what: "plan text byte budget" }
+    }
+    text_bytes += n
+}
+
+priv fn pn_charge_text(mut o: PlanNodeOutput, n: u64) fails { Gap } {
+    plan_charge_text(mut o.text_bytes, n, o.text_byte_limit)?
+}
+
+priv fn pn_lit_bytes(lit: std.meta.Literal) -> u64 {
+    match lit {
+        std.meta.Literal.Str { value } => value.len(),
+        _ => 0u64
+    }
+}
+
+priv fn pn_charge_aggregate(n: std.meta.ExprNode, mut o: PlanNodeOutput) fails { Gap } {
+    match n {
+        std.meta.ExprNode.StructInit { type_args, fields, .. }
+        | std.meta.ExprNode.EnumInit { type_args, fields, .. }
+        | std.meta.ExprNode.StructUpdate { type_args, fields, .. } => {
+            pn_charge(mut o, type_args.len(), "plan expression node budget")?
+            pn_charge(mut o, fields.len(), "plan expression node budget")?
+        }
+        std.meta.ExprNode.List { items, .. } => pn_check_room(o, items.len(), "plan expression node budget")?
+        std.meta.ExprNode.TailLoop { inits, .. } => pn_check_room(o, inits.len(), "plan expression node budget")?
+        std.meta.ExprNode.Recur { args } => pn_check_room(o, args.len(), "plan expression node budget")?
+        std.meta.ExprNode.Provide { services, .. } => pn_charge(mut o, services.len(), "plan expression node budget")?
+        std.meta.ExprNode.ProvideItems { items, .. } => pn_charge(mut o, items.len(), "plan expression node budget")?
+        _ => ()
+    }
+}
+
+priv fn pn_expr(i: PlanNodeInput, e: std.meta.Expr, scope: Vec<str>, depth: u64, mut o: PlanNodeOutput) -> std.meta.Expr fails { Gap } {
+    let stack = scope.clone()
+    pn_expr_in(i.b, pn_context(i), e, mut stack, depth, mut o)?
+}
+
+priv fn pn_push_scoped(mut tasks: Vec<PnTask>, e: std.meta.Expr, depth: u64) {
+    tasks.push(PnTask.RestoreScope)
+    tasks.push(PnTask.Expr { e, depth })
+    tasks.push(PnTask.SaveScope)
+}
+
+priv fn pn_pop_expr(mut st: PnExprState) -> std.meta.Expr fails { Gap } {
+    let out = st.results.pop() ?? fail Gap { what: "plan expression stack underflow" }
+    out
+}
+
+priv fn pn_pop_exprs(mut st: PnExprState, count: u64) -> Vec<std.meta.Expr> fails { Gap } {
+    if count > st.results.len() { fail Gap { what: "plan expression stack underflow" } }
+    let base = st.results.len() - count
+    let out: Vec<std.meta.Expr> = [st.results[base + k] for k in 0..count]
+    st.results.truncate(base)
+    out
+}
+
+priv fn pn_pop_pat(mut st: PnExprState) -> std.meta.Pat fails { Gap } {
+    let out = st.pats.pop() ?? fail Gap { what: "plan pattern stack underflow" }
+    out
+}
+
+priv fn pn_pop_pats(mut st: PnExprState, count: u64) -> Vec<std.meta.Pat> fails { Gap } {
+    if count > st.pats.len() { fail Gap { what: "plan pattern stack underflow" } }
+    let base = st.pats.len() - count
+    let out: Vec<std.meta.Pat> = [st.pats[base + k] for k in 0..count]
+    st.pats.truncate(base)
+    out
+}
+
+priv fn pn_pop_arms(mut st: PnExprState, arms: Vec<std.meta.MatchArm>) -> Vec<std.meta.MatchArm> fails { Gap } {
+    let n = arms.len()
+    let pats = pn_pop_pats(mut st, n)?
+    let rev: Vec<std.meta.MatchArm> = Vec.with_capacity<std.meta.MatchArm>(n)
+    for k: u64 in 0..n {
+        let src_arm = arms[n - 1 - k]
+        let body = pn_pop_expr(mut st)?
+        let guard = if src_arm.has_guard { pn_pop_expr(mut st)? } else { std.meta.Expr { id: 0 } }
+        rev.push(std.meta.MatchArm { pat: pats[n - 1 - k], has_guard: src_arm.has_guard, guard, body })
+    }
+    rev.reverse()
+    rev
+}
+
+priv fn pn_let_name(b: std.meta.Builder, i: PlanNodeContext, src_id: u64, is_quote_let: bool) -> str fails { Gap } {
+    if is_quote_let {
+        match b.exprs[src_id] {
+            std.meta.ExprNode.QuoteLet { slot, .. } => "__qq${i.quote_prefix}_${slot.id}"
+            _ => fail Gap { what: "plan quote let source mismatch" }
+        }
+    } else {
+        match b.exprs[src_id] {
+            std.meta.ExprNode.Let { name, .. } => name.clone()
+            _ => fail Gap { what: "plan let source mismatch" }
+        }
+    }
+}
+
+priv fn pn_fields_order(fields: Vec<std.meta.FieldInit>) -> Vec<u64> {
+    blood.sort_order<str>([f.name.clone() for f in fields])
+}
+
+priv fn pn_push_leaf(id: u64, move node: std.meta.ExprNode, mut st: PnExprState, mut o: PlanNodeOutput) {
+    o.d.exprs[id] = node
+    o.show.exprs[id] = o.d.exprs[id].clone()
+    o.ends[id] = o.d.exprs.len()
+    st.results.push(std.meta.Expr { id })
+}
+
+priv fn pn_is_try_block_node(n: std.meta.ExprNode) -> bool {
+    match n {
+        .Block | .Let | .QuoteLet | .Destructure | .Defer | .Errdefer => true
+        _ => false
+    }
+}
+
+priv fn pn_step_expr(b: std.meta.Builder, i: PlanNodeContext, e: std.meta.Expr, depth: u64, boundary: PnBlockBoundary, mut st: PnExprState, mut o: PlanNodeOutput) fails { Gap } {
+    let cur = e
+    let cur_d = depth
+    let saw_block = false
+    while true {
+        if cur_d > b.exprs.len() + b.pats.len() { fail Gap { what: "plan expression cycle" } }
+        if cur_d >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan expression depth" } }
+        if cur.id >= b.exprs.len() { fail Gap { what: "plan Expr handle ${cur.id} out of bounds" } }
+        pn_charge(mut o, 1, "plan expression node budget")?
+        let peeled = match b.exprs[cur.id] {
+            std.meta.ExprNode.Quoted { expr, .. } => {
+                cur = expr; cur_d = cur_d + 1; true
+            }
+            std.meta.ExprNode.Block { stmts, has_tail, .. } if stmts.len() == 0 && !has_tail => {
+                if boundary is .Keep {
+                    pn_charge(mut o, 1, "plan expression node budget")?
+                    let blk_id = o.d.exprs.len()
+                    o.d.exprs.push(std.meta.ExprNode.Unit)
+                    o.show.exprs.push(std.meta.ExprNode.Unit)
+                    o.ends.push(0)
+                    let unit = pn_push_unit(mut o)
+                    pn_push_leaf(blk_id, move std.meta.ExprNode.Block { stmts: [], has_tail: true, tail: unit }, mut st, mut o)
+                } else {
+                    st.results.push(pn_push_unit(mut o))
+                }
+                return
+            }
+            _ => if pn_peel_trivial_block(b, cur) is .Some(next) {
+                saw_block = true
+                cur = next; cur_d = cur_d + 1; true
+            } else { false }
+        }
+        if !peeled { break }
+    }
+    if boundary is .Keep && saw_block && !pn_is_try_block_node(b.exprs[cur.id]) {
+        let blk_id = o.d.exprs.len()
+        o.d.exprs.push(std.meta.ExprNode.Unit)
+        o.show.exprs.push(std.meta.ExprNode.Unit)
+        o.ends.push(0)
+        st.finishes.push(PnFinish.TryBlock)
+        st.tasks.push(PnTask.Finish { id: blk_id, src_id: cur.id })
+    }
+    let h = cur_d + 1
+    let id = o.d.exprs.len()
+    o.d.exprs.push(std.meta.ExprNode.Unit)
+    o.show.exprs.push(std.meta.ExprNode.Unit)
+    o.ends.push(0)
+    let source = b.exprs[cur.id]
+    match source {
+        std.meta.ExprNode.Unit => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit }, mut st, mut o)
+        std.meta.ExprNode.Bool { value } => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } }, mut st, mut o)
+        std.meta.ExprNode.Int { value } => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: if value < 0 { -1 } else { 0 }, low: value.to_u64() } }, mut st, mut o)
+        std.meta.ExprNode.Uint { value } => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: value } }, mut st, mut o)
+        std.meta.ExprNode.LitU64 { value } => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value } }, mut st, mut o)
+        std.meta.ExprNode.LitI64 { value } => pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value } }, mut st, mut o)
+        std.meta.ExprNode.Str { value } => {
+            pn_charge_text(mut o, value.len())?
+            pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } }, mut st, mut o)
+        }
+        std.meta.ExprNode.Lit { lit } => {
+            pn_charge_text(mut o, pn_lit_bytes(lit))?
+            pn_push_leaf(id, move std.meta.ExprNode.Lit { lit: lit.clone() }, mut st, mut o)
+        }
+        std.meta.ExprNode.Param { index } => {
+            let pi = index.to_u64()
+            if pi >= i.params.len() { fail Gap { what: "plan Param index out of bounds" } }
+            pn_charge_text(mut o, i.params[pi].len())?
+            let node = if i.captured.len() == 0 {
+                std.meta.ExprNode.Param { index }
+            } else {
+                std.meta.ExprNode.Local { name: blood.codec.expr_local_name(i.captured.len() + pi) }
+            }
+            o.d.exprs[id] = node
+            o.show.exprs[id] = std.meta.ExprNode.Local { name: i.params[pi].clone() }
+            o.ends[id] = o.d.exprs.len()
+            st.results.push(std.meta.Expr { id })
+        }
+        std.meta.ExprNode.Local { name } => {
+            pn_charge_text(mut o, name.len())?
+            o.d.exprs[id] = pn_local_indexed(st, name, if i.captured.len() == 0 { i.params.len() } else { 0 })?
+            o.show.exprs[id] = std.meta.ExprNode.Local { name: name.clone() }
+            o.ends[id] = o.d.exprs.len()
+            st.results.push(std.meta.Expr { id })
+        }
+        std.meta.ExprNode.QuoteRead { slot } => {
+            let name = "__qq${i.quote_prefix}_${slot.id}"
+            pn_charge_text(mut o, name.len())?
+            o.d.exprs[id] = pn_local_indexed(st, name, if i.captured.len() == 0 { i.params.len() } else { 0 })?
+            o.show.exprs[id] = std.meta.ExprNode.Local { name }
+            o.ends[id] = o.d.exprs.len()
+            st.results.push(std.meta.Expr { id })
+        }
+        std.meta.ExprNode.Def { target, type_args } => {
+            pn_charge(mut o, type_args.len(), "plan expression node budget")?
+            let node = std.meta.ExprNode.Def { target: pn_ref_context(i, target, o)?, type_args: pn_types(b, type_args, mut o)? }
+            pn_push_leaf(id, move node, mut st, mut o)
+        }
+        _ => pn_step_expand(b, i, id, cur.id, h, mut st, mut o)?
+    }
+}
+
+priv fn pn_step_expand(b: std.meta.Builder, i: PlanNodeContext, id: u64, src_id: u64, h: u64, mut st: PnExprState, mut o: PlanNodeOutput) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.QuoteLet { ty, value, body, .. } | std.meta.ExprNode.Let { ty, value, body, .. } => {
+            let is_quote_let = b.exprs[src_id] is std.meta.ExprNode.QuoteLet { .. }
+            let ty = pn_ty_checked_b(b, ty, 0u64, mut o)?
+            st.finishes.push(PnFinish.Let { ty, is_quote_let })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+            st.tasks.push(PnTask.BindLet { src_id, is_quote_let })
+            st.tasks.push(PnTask.SaveScope)
+            st.tasks.push(PnTask.Expr { e: value, depth: h })
+        }
+        std.meta.ExprNode.Tuple { items } => {
+            if items.len() == 0 { fail Gap { what: "plan empty tuple expression" } }
+            pn_check_room(o, items.len(), "plan expression node budget")?
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if items.len() > 0 { st.tasks.push(PnTask.StepSeq { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.Call { callee, type_args, has_member, member, args } => {
+            pn_charge(mut o, type_args.len(), "plan expression node budget")?
+            pn_check_room(o, args.len(), "plan expression node budget")?
+            let callee = if has_member && callee.id == std.meta.BUILTIN_CLONE_DEF_ID && blood.builtin_copy_member(member) {
+                pn_self_cached(mut st, mut o)
+            } else {
+                pn_ref_context(i, callee, o)?
+            }
+            let type_args = pn_types(b, type_args, mut o)?
+            st.finishes.push(PnFinish.Call { callee, type_args })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if args.len() > 0 { st.tasks.push(PnTask.StepSeq { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.CallClosure { closure, args } => {
+            pn_check_room(o, args.len(), "plan expression node budget")?
+            pn_charge_text(mut o, closure.len())?
+            let found = st.scope_index.get_cloned_str(closure) ?? fail Gap { what: "plan unbound local $closure" }
+            st.finishes.push(PnFinish.CallClosure { closure: blood.codec.expr_local_name(found) })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if args.len() > 0 { st.tasks.push(PnTask.StepSeq { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.Match { scrutinee, .. } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.StepArm { src_id, idx: 0, depth: h })
+            st.tasks.push(PnTask.Expr { e: scrutinee, depth: h })
+        }
+        std.meta.ExprNode.Try { body, arms, pass_on } => {
+            let run_arms = !(arms.len() == 0 && pass_on)
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if run_arms { st.tasks.push(PnTask.StepArm { src_id, idx: 0, depth: h }) }
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            let count = stmts.len()
+            pn_check_room(o, count, "plan expression node budget")?
+            st.finishes.push(.Block)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if has_tail {
+                st.tasks.push(PnTask.Expr { e: tail, depth: h })
+            }
+            if count > 0 { st.tasks.push(PnTask.StepBlock { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.Unary { operand, .. } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: operand, depth: h })
+        }
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: rhs, depth: h })
+            st.tasks.push(PnTask.Expr { e: lhs, depth: h })
+        }
+        std.meta.ExprNode.Field { base, .. } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: base, depth: h })
+        }
+        std.meta.ExprNode.Index { base, index } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: index, depth: h })
+            st.tasks.push(PnTask.Expr { e: base, depth: h })
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: else_branch, depth: h })
+            st.tasks.push(PnTask.Expr { e: then_branch, depth: h })
+            st.tasks.push(PnTask.Expr { e: cond, depth: h })
+        }
+        std.meta.ExprNode.Assign { place, value } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: value, depth: h })
+            st.tasks.push(PnTask.Expr { e: place, depth: h })
+        }
+        std.meta.ExprNode.Fail { value } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: value, depth: h })
+        }
+        std.meta.ExprNode.Propagate { value } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: value, depth: h })
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            if on_fail is std.meta.OnFail.Result { result } {
+                let _ = pn_ty_checked_b(b, result, 0u64, mut o)?
+            }
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            match on_fail {
+                std.meta.OnFail.Default { fallback } => {
+                    st.tasks.push(PnTask.Expr { e: fallback, depth: h })
+                    st.tasks.push(PnTask.Expr { e: value, depth: h })
+                }
+                std.meta.OnFail.Result => st.tasks.push(PnTask.TryResultExpr { e: value, depth: h })
+            }
+        }
+        std.meta.ExprNode.Move { value } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: value, depth: h })
+        }
+        std.meta.ExprNode.Region { body } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+        }
+        std.meta.ExprNode.Defer { action, body } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+            st.tasks.push(PnTask.Expr { e: action, depth: h })
+        }
+        std.meta.ExprNode.Errdefer { action, body } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+            st.tasks.push(PnTask.Expr { e: action, depth: h })
+        }
+        _ => pn_step_expand_agg(b, i, id, src_id, h, mut st, mut o)?
+    }
+}
+
+priv fn pn_step_expand_agg(b: std.meta.Builder, i: PlanNodeContext, id: u64, src_id: u64, h: u64, mut st: PnExprState, mut o: PlanNodeOutput) fails { Gap } {
+    let node = b.exprs[src_id]
+    pn_charge_aggregate(node, mut o)?
+    match node {
+        std.meta.ExprNode.StructInit { ty, type_args, fields } => {
+            let ty = pn_ref_context(i, ty, o)?
+            let type_args = pn_types(b, type_args, mut o)?
+            for k: u64 in 0..fields.len() { pn_charge_text(mut o, fields[k].name.len())? }
+            let order = pn_fields_order(fields)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if order.len() > 0 { st.tasks.push(PnTask.StepField { src_id, idx: 0, depth: h }) }
+            st.finishes.push(PnFinish.StructInit { ty, type_args, order })
+        }
+        std.meta.ExprNode.EnumInit { ty, type_args, variant, fields } => {
+            let ty = pn_ref_context(i, ty, o)?
+            let type_args = pn_types(b, type_args, mut o)?
+            pn_charge_text(mut o, variant.len())?
+            check_plan_name(variant, .Member, "enum variant name")?
+            for k: u64 in 0..fields.len() { pn_charge_text(mut o, fields[k].name.len())? }
+            let order = pn_fields_order(fields)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if order.len() > 0 { st.tasks.push(PnTask.StepField { src_id, idx: 0, depth: h }) }
+            st.finishes.push(PnFinish.EnumInit { ty, type_args, order })
+        }
+        std.meta.ExprNode.StructUpdate { ty, type_args, fields, base } => {
+            let ty = pn_ref_context(i, ty, o)?
+            let type_args = pn_types(b, type_args, mut o)?
+            for k: u64 in 0..fields.len() { pn_charge_text(mut o, fields[k].name.len())? }
+            let order = pn_fields_order(fields)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, base, h)
+            if order.len() > 0 { st.tasks.push(PnTask.StepField { src_id, idx: 0, depth: h }) }
+            st.finishes.push(PnFinish.StructUpdate { ty, type_args, order })
+        }
+        std.meta.ExprNode.ByteSlice { base, start, end } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, end, h)
+            pn_push_scoped(mut st.tasks, start, h)
+            pn_push_scoped(mut st.tasks, base, h)
+        }
+        std.meta.ExprNode.ArrayRepeat { value, .. } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, value, h)
+        }
+        std.meta.ExprNode.List { items, clause } => {
+            if clause is Option.Some { fail Gap { what: "not yet: plan list comprehension" } }
+            st.finishes.push(PnFinish.List { results_base: st.results.len() })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if items.len() > 0 { st.tasks.push(PnTask.StepListItem { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.For { each } => {
+            let ty = pn_ty_checked_b(b, each.ty, 0u64, mut o)?
+            st.finishes.push(PnFinish.For { ty })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.LeaveLoop)
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.Expr { e: each.body, depth: h })
+            st.tasks.push(PnTask.SaveScope)
+            st.tasks.push(PnTask.EnterLoop { arity: 0 })
+            st.tasks.push(PnTask.BindPat { pat: each.binder, depth: h, forbid_bind: false })
+            st.tasks.push(PnTask.SaveScope)
+            if each.else_body is Option.Some { value } { pn_push_scoped(mut st.tasks, value, h) }
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    pn_push_scoped(mut st.tasks, end, h)
+                    pn_push_scoped(mut st.tasks, start, h)
+                }
+                std.meta.ForSource.Seq { seq, .. } => pn_push_scoped(mut st.tasks, seq, h)
+            }
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            let count = inits.len()
+            st.finishes.push(PnFinish.TailLoop)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.LeaveLoop)
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.Expr { e: body, depth: h })
+            st.tasks.push(PnTask.SaveScope)
+            st.tasks.push(PnTask.EnterLoop { arity: count })
+            st.tasks.push(PnTask.BindLoopInits { src_id })
+            st.tasks.push(PnTask.SaveScope)
+            if count > 0 { st.tasks.push(PnTask.StepLoopInit { src_id, idx: 0, depth: h }) }
+        }
+        std.meta.ExprNode.Recur { args } => {
+            if !blood.codec.expr_can_recur(pn_loop_arity(i, o), args.len()) { fail Gap { what: "plan recur outside loop or wrong arity" } }
+            let count = args.len()
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            if count > 0 {
+                st.tasks.push(PnTask.RestoreScope)
+                st.tasks.push(PnTask.StepSeq { src_id, idx: 0, depth: h })
+                st.tasks.push(PnTask.SaveScope)
+            }
+        }
+        std.meta.ExprNode.Return { value } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, value, h)
+        }
+        std.meta.ExprNode.Break { value } => {
+            if pn_loop_arity(i, o) is .None { fail Gap { what: "plan break outside loop" } }
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, value, h)
+        }
+        std.meta.ExprNode.Provide { services, body } => {
+            let seen = Set.new<Vec<u8>>()
+            let items: Vec<std.meta.ProvideItem> = []
+            for sv in services {
+                let (service, key) = pn_ref_key(i, sv, o)?
+                if key.len() == 0 || !seen.insert(key) { fail Gap { what: "plan duplicate static provider" } }
+                let def_id = o.d.exprs.len()
+                o.d.exprs.push(std.meta.ExprNode.Def { target: service })
+                o.show.exprs.push(std.meta.ExprNode.Def { target: service })
+                o.ends.push(def_id + 1)
+                items.push(std.meta.ProvideItem.Wiring { item: std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: def_id } } })
+            }
+            st.finishes.push(PnFinish.Provide { items })
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, body, h)
+        }
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            let lowered_items: Vec<std.meta.ProvideItem> = Vec.with_capacity<std.meta.ProvideItem>(items.len())
+            let seen = Set.new<Vec<u8>>()
+            for item in items {
+                let (key, lowered): (Vec<u8>, std.meta.ProvideItem) = match item {
+                    std.meta.ProvideItem.Wiring { item: arg } if arg.convention is std.meta.Convention.Read =>
+                        if pn_static_ref_in(b, arg.value, mut o)? is .Some(value) {
+                            let (_, k) = pn_ref_key(i, value, o)?
+                            (k, item)
+                        } else { ([], item) }
+                    std.meta.ProvideItem.Service { service, layer } => {
+                        let (resolved, _) = pn_ref_key(i, service, o)?
+                        ([], std.meta.ProvideItem.Service { service: resolved, layer })
+                    }
+                    _ => ([], item)
+                }
+                if key.len() != 0 && !seen.insert(key) { fail Gap { what: "plan duplicate static provider" } }
+                lowered_items.push(lowered)
+            }
+            let row_count = lowered_items.len()
+            st.tasks.push(PnTask.Finish { id, src_id })
+            pn_push_scoped(mut st.tasks, body, h)
+            if row_count > 0 { st.tasks.push(PnTask.StepProvideItem { src_id, idx: 0, depth: h }) }
+            st.finishes.push(PnFinish.ProvideItems { items: lowered_items })
+        }
+        std.meta.ExprNode.Is { base, pattern } => {
+            st.finishes.push(PnFinish.Plain)
+            st.tasks.push(PnTask.Finish { id, src_id })
+            st.tasks.push(PnTask.BindPat { pat: pattern, depth: h, forbid_bind: true })
+            pn_push_scoped(mut st.tasks, base, h)
+        }
+        .Destructure { ty, value, else_body, pattern, body } => {
+            let ty = pn_ty_checked_b(b, ty, 0, mut o)?
+            st.finishes.push(.Destructure { ty })
+            st.tasks.push(.Finish { id, src_id })
+            st.tasks.push(.RestoreScope)
+            st.tasks.push(.Expr { e: body, depth: h })
+            st.tasks.push(.BindPat { pat: pattern, depth: h, forbid_bind: false })
+            st.tasks.push(.SaveScope)
+            if else_body is .Some(eb) { pn_push_scoped(mut st.tasks, eb, h) }
+            pn_push_scoped(mut st.tasks, value, h)
+        }
+        other => fail Gap { what: "not yet: plan expression ${pn_missing_expr(other)}" }
+    }
+}
+
+priv fn pn_step_seq(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let source = b.exprs[src_id]
+    let (child, more) = match source {
+        std.meta.ExprNode.Tuple { items } => {
+            if idx >= items.len() { fail Gap { what: "plan sequence index out of bounds" } }
+            (items[idx], idx + 1 < items.len())
+        }
+        std.meta.ExprNode.Call { args, .. } | std.meta.ExprNode.CallClosure { args, .. } => {
+            if idx >= args.len() { fail Gap { what: "plan sequence index out of bounds" } }
+            (args[idx].value, idx + 1 < args.len())
+        }
+        std.meta.ExprNode.Recur { args } => {
+            if idx >= args.len() { fail Gap { what: "plan sequence index out of bounds" } }
+            (args[idx], idx + 1 < args.len())
+        }
+        _ => fail Gap { what: "plan sequence source mismatch" }
+    }
+    if more { st.tasks.push(PnTask.StepSeq { src_id, idx: idx + 1, depth }) }
+    st.tasks.push(PnTask.Expr { e: child, depth })
+}
+
+priv fn pn_block_next(b: std.meta.Builder, src_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    match b.exprs[src_id] {
+        std.meta.ExprNode.Block { stmts, .. } => {
+            if idx >= stmts.len() { fail Gap { what: "plan block index out of bounds" } }
+            (stmts[idx], idx + 1 < stmts.len())
+        }
+        _ => fail Gap { what: "plan block source mismatch" }
+    }
+}
+
+priv fn pn_step_block(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let (child, more) = pn_block_next(b, src_id, idx)?
+    if more { st.tasks.push(PnTask.StepBlock { src_id, idx: idx + 1, depth }) }
+    st.tasks.push(PnTask.Expr { e: child, depth })
+}
+
+priv fn pn_field_next(b: std.meta.Builder, st: PnExprState, src_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.StructInit { fields, .. }
+        | std.meta.ExprNode.EnumInit { fields, .. }
+        | std.meta.ExprNode.StructUpdate { fields, .. } => {
+            if st.finishes.len() == 0 { fail Gap { what: "plan fields finish stack underflow" } }
+            let fin = st.finishes[st.finishes.len() - 1]
+            match fin {
+                PnFinish.StructInit { order, .. }
+                | PnFinish.EnumInit { order, .. }
+                | PnFinish.StructUpdate { order, .. } => {
+                    if idx >= order.len() { fail Gap { what: "plan fields index out of bounds" } }
+                    let cur = order[idx]
+                    let name = fields[cur].name
+                    if !blood.codec.nominal_ident_ok(name) {
+                        if source is .EnumInit { variant, .. } && blood.codec.name_ok(name, .Member) {
+                            fail Gap { what: "`${name}` is not a valid field name in a named initializer for variant `${variant}`; for a tuple variant, pass call arguments (`${variant}(...)`) or call `std.meta.positional_variant`" }
+                        }
+                        fail Gap { what: "invalid initializer field name `${name}`" }
+                    }
+                    if idx > 0 && fields[order[idx - 1]].name == name {
+                        fail Gap { what: "plan duplicate initializer field ${name}" }
+                    }
+                    (fields[cur].value, idx + 1 < order.len())
+                }
+                _ => fail Gap { what: "plan fields finish mismatch" }
+            }
+        }
+        _ => fail Gap { what: "plan fields source mismatch" }
+    }
+}
+
+priv fn pn_step_field(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let (child, more) = pn_field_next(b, st, src_id, idx)?
+    if more { st.tasks.push(PnTask.StepField { src_id, idx: idx + 1, depth }) }
+    pn_push_scoped(mut st.tasks, child, depth)
+}
+
+priv fn pn_step_arm(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState, o: PlanNodeOutput) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.Match { arms, .. } | std.meta.ExprNode.Try { arms, .. } => {
+            let n = arms.len()
+            if n == 0 { fail Gap { what: "plan empty match arms" } }
+            if idx == 0 { pn_check_room(o, n, "plan expression node budget")? }
+            if idx >= n { fail Gap { what: "plan arm index out of bounds" } }
+            if idx + 1 < n { st.tasks.push(PnTask.StepArm { src_id, idx: idx + 1, depth }) }
+            let a = arms[idx]
+            st.tasks.push(PnTask.RestoreScope)
+            st.tasks.push(PnTask.Expr { e: a.body, depth })
+            if a.has_guard { st.tasks.push(PnTask.Expr { e: a.guard, depth }) }
+            st.tasks.push(PnTask.BindPat { pat: a.pat, depth, forbid_bind: false })
+            st.tasks.push(PnTask.SaveScope)
+        }
+        _ => fail Gap { what: "plan arms source mismatch" }
+    }
+}
+
+priv fn pn_step_loop_init(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.TailLoop { inits, .. } => {
+            if idx >= inits.len() { fail Gap { what: "plan loop init index out of bounds" } }
+            if idx + 1 < inits.len() { st.tasks.push(PnTask.StepLoopInit { src_id, idx: idx + 1, depth }) }
+            st.tasks.push(PnTask.CheckTy { ty: inits[idx].ty })
+            pn_push_scoped(mut st.tasks, inits[idx].value, depth)
+        }
+        _ => fail Gap { what: "plan loop init source mismatch" }
+    }
+}
+
+priv fn pn_step_list_item(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.List { items, .. } => {
+            if idx >= items.len() { fail Gap { what: "plan list item index out of bounds" } }
+            if idx + 1 < items.len() { st.tasks.push(PnTask.StepListItem { src_id, idx: idx + 1, depth }) }
+            match items[idx] {
+                std.meta.ListItem.Value { expr } => pn_push_scoped(mut st.tasks, expr, depth)
+                std.meta.ListItem.Keyed { key, value } => {
+                    pn_push_scoped(mut st.tasks, value, depth)
+                    pn_push_scoped(mut st.tasks, key, depth)
+                }
+            }
+        }
+        _ => fail Gap { what: "plan list source mismatch" }
+    }
+}
+
+priv fn pn_provide_item_next(b: std.meta.Builder, st: PnExprState, src_id: u64, idx: u64) -> (std.meta.Expr, bool) fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.ProvideItems { .. } => {
+            if st.finishes.len() == 0 { fail Gap { what: "plan provide items finish stack underflow" } }
+            let fin = st.finishes[st.finishes.len() - 1]
+            match fin {
+                PnFinish.ProvideItems { items } => {
+                    if idx >= items.len() { fail Gap { what: "plan provide item index out of bounds" } }
+                    let row_expr = match items[idx] {
+                        std.meta.ProvideItem.Wiring { item: arg } => arg.value
+                        std.meta.ProvideItem.Service { layer, .. } => layer
+                    }
+                    (row_expr, idx + 1 < items.len())
+                }
+                _ => fail Gap { what: "plan provide items finish mismatch" }
+            }
+        }
+        _ => fail Gap { what: "plan provide items source mismatch" }
+    }
+}
+
+priv fn pn_step_provide_item(b: std.meta.Builder, src_id: u64, idx: u64, depth: u64, mut st: PnExprState) fails { Gap } {
+    let (row_expr, more) = pn_provide_item_next(b, st, src_id, idx)?
+    if more { st.tasks.push(PnTask.StepProvideItem { src_id, idx: idx + 1, depth }) }
+    pn_push_scoped(mut st.tasks, row_expr, depth)
+}
+
+priv fn pn_finish_plain(b: std.meta.Builder, src_id: u64, mut st: PnExprState) -> std.meta.ExprNode fails { Gap } {
+    let source = b.exprs[src_id]
+    match source {
+        std.meta.ExprNode.Unary { op, .. } => {
+            let operand = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Unary { op, operand }
+        }
+        std.meta.ExprNode.Binary { op, .. } => {
+            let rhs = pn_pop_expr(mut st)?
+            let lhs = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Binary { op, lhs, rhs }
+        }
+        std.meta.ExprNode.Field { field, .. } => {
+            let base = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Field { field: field.clone(), base }
+        }
+        std.meta.ExprNode.Index { .. } => {
+            let index = pn_pop_expr(mut st)?
+            let base = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Index { base, index }
+        }
+        std.meta.ExprNode.Tuple { items } => {
+            let xs = pn_pop_exprs(mut st, items.len())?
+            std.meta.ExprNode.Tuple { items: xs }
+        }
+        std.meta.ExprNode.Match { arms, .. } => {
+            let arms_out = pn_pop_arms(mut st, arms)?
+            let scrutinee = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Match { scrutinee, arms: arms_out }
+        }
+        std.meta.ExprNode.Try { arms, pass_on, .. } => {
+            let run = !(arms.len() == 0 && pass_on)
+            let planned: Vec<std.meta.MatchArm> = if run { pn_pop_arms(mut st, arms)? } else { [] }
+            let body = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Try { body, arms: planned, pass_on }
+        }
+        std.meta.ExprNode.If { .. } => {
+            let else_branch = pn_pop_expr(mut st)?
+            let then_branch = pn_pop_expr(mut st)?
+            let cond = pn_pop_expr(mut st)?
+            std.meta.ExprNode.If { cond, then_branch, else_branch }
+        }
+        std.meta.ExprNode.Assign { .. } => {
+            let value = pn_pop_expr(mut st)?
+            let place = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Assign { place, value }
+        }
+        std.meta.ExprNode.Fail { .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Fail { value }
+        }
+        std.meta.ExprNode.Propagate { .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Propagate { value }
+        }
+        std.meta.ExprNode.FailValue { on_fail, .. } => {
+            let lowered = match on_fail {
+                std.meta.OnFail.Default => std.meta.OnFail.Default { fallback: pn_pop_expr(mut st)? }
+                std.meta.OnFail.Result { result } => std.meta.OnFail.Result { result }
+            }
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.FailValue { value, on_fail: lowered }
+        }
+        std.meta.ExprNode.Move { .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Move { value }
+        }
+        std.meta.ExprNode.Region { .. } => {
+            let body = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Region { body }
+        }
+        std.meta.ExprNode.Defer { .. } => {
+            let body = pn_pop_expr(mut st)?
+            let action = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Defer { action, body }
+        }
+        std.meta.ExprNode.Errdefer { .. } => {
+            let body = pn_pop_expr(mut st)?
+            let action = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Errdefer { action, body }
+        }
+        std.meta.ExprNode.ByteSlice { .. } => {
+            let end = pn_pop_expr(mut st)?
+            let start = pn_pop_expr(mut st)?
+            let base = pn_pop_expr(mut st)?
+            std.meta.ExprNode.ByteSlice { base, start, end }
+        }
+        std.meta.ExprNode.ArrayRepeat { len, .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.ArrayRepeat { len, value }
+        }
+        std.meta.ExprNode.Recur { args } => {
+            let lowered = pn_pop_exprs(mut st, args.len())?
+            std.meta.ExprNode.Recur { args: lowered }
+        }
+        std.meta.ExprNode.Return { .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Return { value }
+        }
+        std.meta.ExprNode.Break { .. } => {
+            let value = pn_pop_expr(mut st)?
+            std.meta.ExprNode.Break { value }
+        }
+        std.meta.ExprNode.Is { .. } => {
+            let base = pn_pop_expr(mut st)?
+            let pattern = pn_pop_pat(mut st)?
+            std.meta.ExprNode.Is { base, pattern }
+        }
+        _ => fail Gap { what: "plan finish source mismatch" }
+    }
+}
+
+priv fn pn_step_finish(b: std.meta.Builder, i: PlanNodeContext, id: u64, src_id: u64, mut st: PnExprState, mut o: PlanNodeOutput) fails { Gap } {
+    let fin = st.finishes.pop() ?? fail Gap { what: "plan finish stack underflow" }
+    match fin {
+        PnFinish.Plain => {
+            match b.exprs[src_id] {
+                std.meta.ExprNode.Field { field, .. } => {
+                    pn_charge_text(mut o, field.len())?
+                    check_plan_name(field, .Member, "field name")?
+                }
+                _ => ()
+            }
+            let node = pn_finish_plain(b, src_id, mut st)?
+            o.d.exprs[id] = node
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.Let { ty, is_quote_let } => {
+            let canon = st.canons.pop() ?? fail Gap { what: "plan canon stack underflow" }
+            let body = pn_pop_expr(mut st)?
+            let value = pn_pop_expr(mut st)?
+            let show_name = pn_let_name(b, i, src_id, is_quote_let)?
+            o.d.exprs[id] = std.meta.ExprNode.Let { ty, value, name: canon, body }
+            o.show.exprs[id] = std.meta.ExprNode.Let { ty, value, name: show_name, body }
+        }
+        PnFinish.Call { callee, type_args } => {
+            let source = b.exprs[src_id]
+            let (has_member, member, args) = match source {
+                std.meta.ExprNode.Call { has_member, member, args: orig, .. } => {
+                    let values = pn_pop_exprs(mut st, orig.len())?
+                    pn_charge_text(mut o, member.len())?
+                    if has_member { check_plan_name(member, .Ident, "call member name")? }
+                    let out: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: orig[k].convention, value: values[k] } for k in 0..orig.len()]
+                    (has_member, member.clone(), out)
+                }
+                _ => fail Gap { what: "plan call finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.Call { callee, type_args, has_member, member, args }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.CallClosure { closure } => {
+            let (show_name, args) = match b.exprs[src_id] {
+                std.meta.ExprNode.CallClosure { closure: orig_name, args: orig } => {
+                    let values = pn_pop_exprs(mut st, orig.len())?
+                    let out: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: orig[k].convention, value: values[k] } for k in 0..orig.len()]
+                    (orig_name.clone(), out)
+                }
+                _ => fail Gap { what: "plan call closure finish source mismatch" }
+            }
+            o.show.exprs[id] = std.meta.ExprNode.CallClosure { closure: show_name, args: args.clone() }
+            o.d.exprs[id] = std.meta.ExprNode.CallClosure { closure, args }
+        }
+        PnFinish.TryBlock => {
+            let tail = pn_pop_expr(mut st)?
+            o.d.exprs[id] = std.meta.ExprNode.Block { stmts: [], has_tail: true, tail }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.Block => {
+            let (count, has_tail) = match b.exprs[src_id] {
+                std.meta.ExprNode.Block { stmts, has_tail, .. } => (stmts.len(), has_tail)
+                _ => fail Gap { what: "plan block finish source mismatch" }
+            }
+            let tail = if has_tail { pn_pop_expr(mut st)? } else { std.meta.Expr { id: 0 } }
+            let stmts_out = pn_pop_exprs(mut st, count)?
+            o.d.exprs[id] = std.meta.ExprNode.Block { stmts: stmts_out, has_tail, tail }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.StructInit { ty, type_args, order } => {
+            let source = b.exprs[src_id]
+            let sorted: Vec<std.meta.FieldInit> = match source {
+                std.meta.ExprNode.StructInit { fields: orig, .. } => {
+                    let values = pn_pop_exprs(mut st, order.len())?
+                    [std.meta.FieldInit { name: orig[order[k]].name.clone(), value: values[k] } for k in 0..order.len()]
+                }
+                _ => fail Gap { what: "plan struct init finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.StructInit { ty, type_args, fields: sorted }
+            let show_source = b.exprs[src_id]
+            let show_node = match (show_source, o.d.exprs[id]) {
+                (std.meta.ExprNode.StructInit { fields: orig, .. }, std.meta.ExprNode.StructInit { ty: sty, type_args: sta, fields: sfl }) =>
+                    std.meta.ExprNode.StructInit { ty: sty, type_args: sta.clone(), fields: pn_show_fields(orig, sfl)? }
+                _ => o.d.exprs[id].clone()
+            }
+            o.show.exprs[id] = show_node
+        }
+        PnFinish.EnumInit { ty, type_args, order } => {
+            let source = b.exprs[src_id]
+            let (variant, sorted) = match source {
+                std.meta.ExprNode.EnumInit { variant, fields: orig, .. } => {
+                    let values = pn_pop_exprs(mut st, order.len())?
+                    let sorted: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: orig[order[k]].name.clone(), value: values[k] } for k in 0..order.len()]
+                    (variant.clone(), sorted)
+                }
+                _ => fail Gap { what: "plan enum init finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.EnumInit { ty, type_args, variant, fields: sorted }
+            let show_source = b.exprs[src_id]
+            let show_node = match (show_source, o.d.exprs[id]) {
+                (std.meta.ExprNode.EnumInit { fields: orig, .. }, std.meta.ExprNode.EnumInit { ty: sty, type_args: sta, variant: sv, fields: sfl }) =>
+                    std.meta.ExprNode.EnumInit { ty: sty, type_args: sta.clone(), variant: sv.clone(), fields: pn_show_fields(orig, sfl)? }
+                _ => o.d.exprs[id].clone()
+            }
+            o.show.exprs[id] = show_node
+        }
+        PnFinish.StructUpdate { ty, type_args, order } => {
+            let base = pn_pop_expr(mut st)?
+            let source = b.exprs[src_id]
+            let sorted: Vec<std.meta.FieldInit> = match source {
+                std.meta.ExprNode.StructUpdate { fields: orig, .. } => {
+                    let values = pn_pop_exprs(mut st, order.len())?
+                    [std.meta.FieldInit { name: orig[order[k]].name.clone(), value: values[k] } for k in 0..order.len()]
+                }
+                _ => fail Gap { what: "plan struct update finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.StructUpdate { ty, type_args, fields: sorted, base }
+            let show_source = b.exprs[src_id]
+            let show_node = match (show_source, o.d.exprs[id]) {
+                (std.meta.ExprNode.StructUpdate { fields: orig, .. }, std.meta.ExprNode.StructUpdate { ty: sty, type_args: sta, fields: sfl, base: sb }) =>
+                    std.meta.ExprNode.StructUpdate { ty: sty, type_args: sta.clone(), fields: pn_show_fields(orig, sfl)?, base: sb }
+                _ => o.d.exprs[id].clone()
+            }
+            o.show.exprs[id] = show_node
+        }
+        PnFinish.List { results_base } => {
+            if st.results.len() < results_base { fail Gap { what: "plan expression result stack underflow" } }
+            let values = pn_pop_exprs(mut st, st.results.len() - results_base)?
+            let source = b.exprs[src_id]
+            let out: Vec<std.meta.ListItem> = match source {
+                std.meta.ExprNode.List { items: orig, .. } => {
+                    let list_out: Vec<std.meta.ListItem> = Vec.with_capacity<std.meta.ListItem>(orig.len())
+                    let at = 0u64
+                    for item in orig {
+                        match item {
+                            std.meta.ListItem.Value { .. } => {
+                                if at >= values.len() { fail Gap { what: "plan list result stack underflow" } }
+                                list_out.push(std.meta.ListItem.Value { expr: values[at] })
+                                at = at + 1
+                            }
+                            std.meta.ListItem.Keyed { .. } => {
+                                if at + 1 >= values.len() { fail Gap { what: "plan list result stack underflow" } }
+                                let k = values[at]
+                                let v = values[at + 1]
+                                list_out.push(std.meta.ListItem.Keyed { key: k, value: v })
+                                at = at + 2
+                            }
+                        }
+                    }
+                    if at != values.len() { fail Gap { what: "plan list result mismatch" } }
+                    list_out
+                }
+                _ => fail Gap { what: "plan list finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.List { items: out, clause: Option.None }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.For { ty } => {
+            let body = pn_pop_expr(mut st)?
+            let binder = pn_pop_pat(mut st)?
+            let source = b.exprs[src_id]
+            let each = match source {
+                std.meta.ExprNode.For { each } => each
+                _ => fail Gap { what: "plan for finish source mismatch" }
+            }
+            let else_body: Option<std.meta.Expr> = if each.else_body is Option.Some { Option.Some(pn_pop_expr(mut st)?) } else { Option.None }
+            let lowered_source: std.meta.ForSource = match each.source {
+                std.meta.ForSource.Range { .. } => {
+                    let end = pn_pop_expr(mut st)?
+                    let start = pn_pop_expr(mut st)?
+                    std.meta.ForSource.Range { start, end }
+                }
+                std.meta.ForSource.Seq { access, .. } => std.meta.ForSource.Seq { access, seq: pn_pop_expr(mut st)? }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.For { each: std.meta.ForExpr { ty, source: lowered_source, else_body, binder, body } }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        .Destructure { ty } => {
+            let body = pn_pop_expr(mut st)?
+            let pattern = pn_pop_pat(mut st)?
+            let else_body: Option<std.meta.Expr> = match b.exprs[src_id] {
+                .Destructure { else_body: .Some, .. } => .Some(pn_pop_expr(mut st)?)
+                .Destructure { else_body: .None, .. } => .None
+                _ => fail Gap { what: "plan destructure finish source mismatch" }
+            }
+            let value = pn_pop_expr(mut st)?
+            o.d.exprs[id] = .Destructure { ty, value, else_body, pattern, body }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.TailLoop => {
+            let base = st.loop_bases.pop() ?? fail Gap { what: "plan loop base stack underflow" }
+            let body = pn_pop_expr(mut st)?
+            let source = b.exprs[src_id]
+            let canonical: Vec<std.meta.LoopInit> = match source {
+                std.meta.ExprNode.TailLoop { inits: orig, .. } => {
+                    let values = pn_pop_exprs(mut st, orig.len())?
+                    [std.meta.LoopInit { name: blood.codec.expr_local_name(base + k), ty: orig[k].ty, value: values[k] } for k in 0..orig.len()]
+                }
+                _ => fail Gap { what: "plan tail loop finish source mismatch" }
+            }
+            o.d.exprs[id] = std.meta.ExprNode.TailLoop { inits: canonical, body }
+            let show_source = b.exprs[src_id]
+            let show_node = match (show_source, o.d.exprs[id]) {
+                (std.meta.ExprNode.TailLoop { inits: orig, .. }, std.meta.ExprNode.TailLoop { inits, body: sb }) =>
+                    std.meta.ExprNode.TailLoop { inits: pn_show_inits(orig, inits), body: sb }
+                _ => o.d.exprs[id].clone()
+            }
+            o.show.exprs[id] = show_node
+        }
+        PnFinish.Provide { items } => {
+            let body = pn_pop_expr(mut st)?
+            o.d.exprs[id] = std.meta.ExprNode.ProvideItems { items, body }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+        PnFinish.ProvideItems { items } => {
+            let body = pn_pop_expr(mut st)?
+            let values = pn_pop_exprs(mut st, items.len())?
+            let out: Vec<std.meta.ProvideItem> = Vec.with_capacity<std.meta.ProvideItem>(items.len())
+            let at = 0u64
+            for row in items {
+                match row {
+                    std.meta.ProvideItem.Wiring { item } => out.push(std.meta.ProvideItem.Wiring { item: std.meta.CallArg { convention: item.convention, value: values[at] } })
+                    std.meta.ProvideItem.Service { service, .. } => out.push(std.meta.ProvideItem.Service { service, layer: values[at] })
+                }
+                at = at + 1
+            }
+            o.d.exprs[id] = std.meta.ExprNode.ProvideItems { items: out, body }
+            o.show.exprs[id] = o.d.exprs[id].clone()
+        }
+    }
+    o.ends[id] = o.d.exprs.len()
+    st.results.push(std.meta.Expr { id })
+}
+
+/// The scope is a binder stack the planner pushes onto and truncates back off, so a body of depth
+/// d costs one push per binder instead of a `Vec<str>` copy at every `let`, arm and or-pattern.
+priv fn pn_expr_in(b: std.meta.Builder, i: PlanNodeContext, e: std.meta.Expr, mut scope: Vec<str>, depth: u64, mut o: PlanNodeOutput) -> std.meta.Expr fails { Gap } {
+    let entry_arity = o.loop_arity
+    defer { o.loop_arity = entry_arity }
+    let st = PnExprState {
+        tasks: [],
+        finishes: [],
+        results: [],
+        pats: [],
+        canons: [],
+        loop_bases: [],
+        scope_marks: [],
+        loop_marks: [],
+    }
+    for k: u64 in 0..scope.len() { let _ = st.scope_index.insert(scope[k].clone(), k) }
+    st.tasks.push(PnTask.Expr { e, depth })
+    while st.tasks.len() > 0 {
+        let task = st.tasks.pop() ?? break
+        match task {
+            PnTask.Expr { e: cur, depth: cur_d } => pn_step_expr(b, i, cur, cur_d, .Peel, mut st, mut o)?
+            PnTask.TryResultExpr { e: cur, depth: cur_d } => pn_step_expr(b, i, cur, cur_d, .Keep, mut st, mut o)?
+            PnTask.SaveScope => { st.scope_marks.push(scope.len()) }
+            PnTask.RestoreScope => {
+                let mark = st.scope_marks.pop() ?? fail Gap { what: "plan scope stack underflow" }
+                pn_scope_truncate(mut scope, mut st, mark)
+            }
+            PnTask.EnterLoop { arity } => {
+                st.loop_marks.push(o.loop_arity)
+                o.loop_arity = Option.Some(arity)
+            }
+            PnTask.LeaveLoop => {
+                let saved = st.loop_marks.pop() ?? fail Gap { what: "plan loop stack underflow" }
+                o.loop_arity = saved
+            }
+            PnTask.CheckTy { ty } => { let _ = pn_ty_checked_b(b, ty, 0u64, mut o)? }
+            PnTask.BindLet { src_id, is_quote_let } => {
+                let name = if is_quote_let {
+                    let qname = pn_let_name(b, i, src_id, is_quote_let)?
+                    pn_charge_text(mut o, qname.len())?
+                    qname
+                } else {
+                    match b.exprs[src_id] {
+                        std.meta.ExprNode.Let { name: src_name, .. } => { pn_charge_text(mut o, src_name.len())? }
+                        _ => fail Gap { what: "plan let source mismatch" }
+                    }
+                    pn_let_name(b, i, src_id, is_quote_let)?
+                }
+                st.canons.push(blood.codec.expr_local_name(scope.len()))
+                pn_scope_push(mut scope, mut st, name.clone())
+                o.locals.push(move name)
+            }
+            PnTask.BindLoopInits { src_id } => {
+                st.loop_bases.push(scope.len())
+                let source = b.exprs[src_id]
+                match source {
+                    std.meta.ExprNode.TailLoop { inits, .. } => {
+                        for init in inits {
+                            pn_charge_text(mut o, init.name.len())?
+                            pn_scope_push(mut scope, mut st, init.name.clone())
+                            o.locals.push(init.name.clone())
+                        }
+                    }
+                    _ => fail Gap { what: "plan loop init source mismatch" }
+                }
+            }
+            PnTask.StepSeq { src_id, idx, depth: h } => pn_step_seq(b, src_id, idx, h, mut st)?
+            PnTask.StepBlock { src_id, idx, depth: h } => pn_step_block(b, src_id, idx, h, mut st)?
+            PnTask.StepField { src_id, idx, depth: h } => pn_step_field(b, src_id, idx, h, mut st)?
+            PnTask.StepArm { src_id, idx, depth: h } => pn_step_arm(b, src_id, idx, h, mut st, o)?
+            PnTask.StepLoopInit { src_id, idx, depth: h } => pn_step_loop_init(b, src_id, idx, h, mut st)?
+            PnTask.StepListItem { src_id, idx, depth: h } => pn_step_list_item(b, src_id, idx, h, mut st)?
+            PnTask.StepProvideItem { src_id, idx, depth: h } => pn_step_provide_item(b, src_id, idx, h, mut st)?
+            PnTask.BindPat { pat, depth: h, forbid_bind } => {
+                let saved = scope.len()
+                let seen: Set<str> = []
+                let p = pn_pat_in(b, i, pat, mut scope, mut seen, h, mut o, mut st)?
+                if forbid_bind && scope.len() != saved { fail Gap { what: "not yet: plan `is` pattern that binds ${scope[saved]}" } }
+                st.pats.push(p)
+            }
+            PnTask.Finish { id, src_id } => pn_step_finish(b, i, id, src_id, mut st, mut o)?
+        }
+    }
+    let out = st.results.pop() ?? fail Gap { what: "plan expression stack underflow" }
+    out
+}
+
+priv struct PnPatMap {
+    slots: Map<str, u64>,
+}
+
+priv enum PnPatKind {
+    Tuple { items: Vec<std.meta.Pat> },
+    Fields { ty: std.meta.Def, variant: Option<str>, names: Set<str>, fields: Vec<std.meta.PatField> },
+    Slice { prefix: Vec<std.meta.Pat>, in_suffix: bool, rest: Option<std.meta.SliceRest>, suffix: Vec<std.meta.Pat> },
+    Or { base: u64, bound: u64, first: Vec<str>, alts: Vec<std.meta.Pat> },
+}
+
+priv struct PnPatFrame {
+    id: u64,
+    src_id: u64,
+    idx: u64,
+    depth: u64,
+    kind: PnPatKind,
+}
+
+priv fn pn_pat(i: PlanNodeInput, p: std.meta.Pat, mut scope: Vec<str>, mut seen: Set<str>, h: u64, mut o: PlanNodeOutput) -> std.meta.Pat fails { Gap } {
+    let st = PnExprState {
+        tasks: [],
+        finishes: [],
+        results: [],
+        pats: [],
+        canons: [],
+        loop_bases: [],
+        scope_marks: [],
+        loop_marks: [],
+    }
+    for k: u64 in 0..scope.len() { let _ = st.scope_index.insert(scope[k].clone(), k) }
+    pn_pat_in(i.b, pn_context(i), p, mut scope, mut seen, h, mut o, mut st)?
+}
+
+priv fn pn_pat_in(b: std.meta.Builder, i: PlanNodeContext, p: std.meta.Pat, mut scope: Vec<str>, mut seen: Set<str>, h: u64, mut o: PlanNodeOutput, mut st: PnExprState) -> std.meta.Pat fails { Gap } {
+    let maps: Vec<PnPatMap> = []
+    let frames: Vec<PnPatFrame> = []
+    let cur_p = p
+    let cur_h = h
+    loop {
+        let entered = pn_pat_enter(b, i, mut cur_p, mut cur_h, mut scope, mut seen, maps, mut frames, mut o, mut st)?
+        if entered is Option.Some { value: done_pat } {
+            let resumed = pn_pat_resume(b, done_pat, mut cur_p, mut cur_h, mut scope, mut seen, mut maps, mut frames, mut o, mut st)?
+            if resumed is Option.Some { value: final_pat } { return final_pat }
+        }
+    }
+}
+
+priv fn pn_pat_enter(
+    b: std.meta.Builder,
+    i: PlanNodeContext,
+    mut cur_p: std.meta.Pat,
+    mut cur_h: u64,
+    mut scope: Vec<str>,
+    mut seen: Set<str>,
+    maps: Vec<PnPatMap>,
+    mut frames: Vec<PnPatFrame>,
+    mut o: PlanNodeOutput,
+    mut st: PnExprState,
+) -> Option<std.meta.Pat> fails { Gap } {
+    if cur_h > b.exprs.len() + b.pats.len() { fail Gap { what: "plan pattern cycle" } }
+    if cur_h >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan pattern depth" } }
+    if cur_p.id >= b.pats.len() { fail Gap { what: "plan Pat handle ${cur_p.id} out of bounds" } }
+    pn_charge(mut o, 1, "plan pattern node budget")?
+    let id = o.d.pats.len(); o.d.pats.push(std.meta.PatNode.Wildcard); o.show.pats.push(std.meta.PatNode.Wildcard)
+    let src_id = cur_p.id
+    let source = b.pats[src_id]
+    match source {
+        std.meta.PatNode.Wildcard => Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Wildcard, mut o))
+        std.meta.PatNode.Bind { name } => {
+            pn_charge_text(mut o, name.len())?
+            let bound = pn_bind_cur(name, mut scope, mut seen, maps, mut o, mut st)?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Bind { name: bound }, mut o))
+        }
+        std.meta.PatNode.Lit { lit } => {
+            pn_charge_text(mut o, pn_lit_bytes(lit))?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Lit { lit: lit.clone() }, mut o))
+        }
+        std.meta.PatNode.Bool { value } => Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Lit { lit: std.meta.Literal.Bool { value } }, mut o))
+        std.meta.PatNode.U64 { value } => Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Lit { lit: std.meta.Literal.U64 { value } }, mut o))
+        std.meta.PatNode.I64 { value } => Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Lit { lit: std.meta.Literal.I64 { value } }, mut o))
+        std.meta.PatNode.Str { value } => {
+            pn_charge_text(mut o, value.len())?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Lit { lit: std.meta.Literal.Str { value: value.clone() } }, mut o))
+        }
+        std.meta.PatNode.Tuple { items } => {
+            if items.len() == 0 { fail Gap { what: "plan empty tuple pattern" } }
+            pn_check_room(o, items.len(), "plan pattern node budget")?
+            let child = items[0]
+            frames.push(PnPatFrame { id, src_id, idx: 0, depth: cur_h, kind: PnPatKind.Tuple { items: [] } })
+            cur_p = child
+            cur_h = cur_h + 1
+            Option.None
+        }
+        std.meta.PatNode.Variant { ty, variant, fields } => {
+            pn_charge_text(mut o, variant.len())?
+            check_plan_name(variant, .Member, "pattern variant name")?
+            pn_pat_enter_fields(b, i, id, src_id, cur_h, ty, move Option.Some { value: variant.clone() }, fields, mut cur_p, mut cur_h, mut frames, mut o)?
+        }
+        std.meta.PatNode.Struct { ty, fields } => {
+            pn_pat_enter_fields(b, i, id, src_id, cur_h, ty, move Option.None, fields, mut cur_p, mut cur_h, mut frames, mut o)?
+        }
+        std.meta.PatNode.Bare { name } => {
+            pn_charge_text(mut o, name.len())?
+            check_plan_name(name, .Member, "bare pattern name")?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Bare { name: name.clone() }, mut o))
+        }
+        std.meta.PatNode.Const { ty, name } => {
+            pn_charge_text(mut o, name.len())?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Const { ty: pn_ref_context(i, ty, o)?, name: name.clone() }, mut o))
+        }
+        std.meta.PatNode.Slice { prefix, rest, suffix } => {
+            pn_check_room2(o, prefix.len(), suffix.len(), "plan pattern node budget")?
+            if prefix.len() > 0 {
+                let child = prefix[0]
+                frames.push(PnPatFrame { id, src_id, idx: 0, depth: cur_h, kind: PnPatKind.Slice { prefix: [], in_suffix: false, rest: Option.None, suffix: [] } })
+                cur_p = child
+                cur_h = cur_h + 1
+                Option.None
+            } else {
+                let bound_rest = pn_bind_slice_rest(rest, mut scope, mut seen, maps, mut o, mut st)?
+                pn_check_room(o, suffix.len(), "plan pattern node budget")?
+                if suffix.len() > 0 {
+                    let child = suffix[0]
+                    frames.push(PnPatFrame { id, src_id, idx: 0, depth: cur_h, kind: PnPatKind.Slice { prefix: [], in_suffix: true, rest: bound_rest, suffix: [] } })
+                    cur_p = child
+                    cur_h = cur_h + 1
+                    Option.None
+                } else {
+                    Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Slice { prefix: [], rest: bound_rest, suffix: [] }, mut o))
+                }
+            }
+        }
+        std.meta.PatNode.Range { lo, hi, inclusive } => {
+            pn_charge_text(mut o, pn_lit_bytes(lo))?
+            pn_charge_text(mut o, pn_lit_bytes(hi))?
+            Option.Some(pn_finish_pat(b, id, src_id, move std.meta.PatNode.Range { lo: lo.clone(), hi: hi.clone(), inclusive }, mut o))
+        }
+        std.meta.PatNode.Or { alts } => {
+            if alts.len() < 2 { fail Gap { what: "plan empty or pattern" } }
+            pn_check_room(o, alts.len(), "plan pattern node budget")?
+            let child = alts[0]
+            frames.push(PnPatFrame { id, src_id, idx: 0, depth: cur_h, kind: PnPatKind.Or { base: scope.len(), bound: scope.len(), first: [], alts: [] } })
+            cur_p = child
+            cur_h = cur_h + 1
+            Option.None
+        }
+    }
+}
+
+priv fn pn_pat_enter_fields(
+    b: std.meta.Builder,
+    i: PlanNodeContext,
+    id: u64,
+    src_id: u64,
+    depth: u64,
+    ty_ref: std.meta.Def,
+    move variant: Option<str>,
+    fields: Vec<std.meta.PatField>,
+    mut cur_p: std.meta.Pat,
+    mut next_h: u64,
+    mut frames: Vec<PnPatFrame>,
+    mut o: PlanNodeOutput,
+) -> Option<std.meta.Pat> fails { Gap } {
+    let ty = pn_ref_context(i, ty_ref, o)?
+    if fields.len() == 0 {
+        let node = match move variant {
+            Option.Some { value } => std.meta.PatNode.Variant { ty, variant: value, fields: [] },
+            Option.None => std.meta.PatNode.Struct { ty, fields: [] },
+        }
+        return Option.Some(pn_finish_pat(b, id, src_id, move node, mut o))
+    }
+    pn_check_room(o, fields.len(), "plan pattern node budget")?
+    pn_charge_text(mut o, fields[0].name.len())?
+    check_plan_name(fields[0].name, .Member, "pattern field name")?
+    let names: Set<str> = [fields[0].name.clone()]
+    let child = fields[0].pat
+    frames.push(PnPatFrame { id, src_id, idx: 0, depth, kind: PnPatKind.Fields { ty, variant, names, fields: [] } })
+    cur_p = child
+    next_h = depth + 1
+    Option.None
+}
+
+priv fn pn_pat_resume(
+    b: std.meta.Builder,
+    done_pat: std.meta.Pat,
+    mut cur_p: std.meta.Pat,
+    mut cur_h: u64,
+    mut scope: Vec<str>,
+    mut seen: Set<str>,
+    mut maps: Vec<PnPatMap>,
+    mut frames: Vec<PnPatFrame>,
+    mut o: PlanNodeOutput,
+    mut st: PnExprState,
+) -> Option<std.meta.Pat> fails { Gap } {
+    let done = done_pat
+    loop {
+        if frames.len() == 0 { return Option.Some(done) }
+        let frame = frames.pop() ?? fail Gap { what: "plan pattern frame underflow" }
+        let frame_id = frame.id
+        let src_id = frame.src_id
+        let idx = frame.idx
+        let depth = frame.depth
+        match move frame.kind {
+            PnPatKind.Tuple { items } => {
+                let source = b.pats[src_id]
+                match source {
+                    std.meta.PatNode.Tuple { items: src_items } => {
+                        items.push(done)
+                        if idx + 1 < src_items.len() {
+                            let child = src_items[idx + 1]
+                            frames.push(PnPatFrame { id: frame_id, src_id, idx: idx + 1, depth, kind: PnPatKind.Tuple { items: move items } })
+                            cur_p = child
+                            cur_h = depth + 1
+                            return Option.None
+                        }
+                        done = pn_finish_pat(b, frame_id, src_id, move std.meta.PatNode.Tuple { items: move items }, mut o)
+                    }
+                    _ => fail Gap { what: "plan pattern source mismatch" },
+                }
+            }
+            PnPatKind.Fields { ty, variant, names, fields } => {
+                let source = b.pats[src_id]
+                match source {
+                    std.meta.PatNode.Variant { fields: src_fields, .. }
+                    | std.meta.PatNode.Struct { fields: src_fields, .. } => {
+                        fields.push(std.meta.PatField { name: src_fields[idx].name.clone(), pat: done })
+                        if idx + 1 < src_fields.len() {
+                            let next = idx + 1
+                            pn_charge_text(mut o, src_fields[next].name.len())?
+                            check_plan_name(src_fields[next].name, .Member, "pattern field name")?
+                            if !names.insert(src_fields[next].name.clone()) {
+                                fail Gap { what: "plan duplicate pattern field ${src_fields[next].name}" }
+                            }
+                            let child = src_fields[next].pat
+                            frames.push(PnPatFrame { id: frame_id, src_id, idx: next, depth, kind: PnPatKind.Fields { ty, variant, names: move names, fields: move fields } })
+                            cur_p = child
+                            cur_h = depth + 1
+                            return Option.None
+                        }
+                        let node = match variant {
+                            Option.Some { value } => std.meta.PatNode.Variant { ty, variant: value, fields: move fields },
+                            Option.None => std.meta.PatNode.Struct { ty, fields: move fields },
+                        }
+                        done = pn_finish_pat(b, frame_id, src_id, move node, mut o)
+                    }
+                    _ => fail Gap { what: "plan pattern source mismatch" },
+                }
+            }
+            PnPatKind.Slice { prefix, in_suffix, rest, suffix } => {
+                let source = b.pats[src_id]
+                match source {
+                    std.meta.PatNode.Slice { prefix: src_prefix, rest: src_rest, suffix: src_suffix } => {
+                        if !in_suffix {
+                            prefix.push(done)
+                            if idx + 1 < src_prefix.len() {
+                                let child = src_prefix[idx + 1]
+                                frames.push(PnPatFrame { id: frame_id, src_id, idx: idx + 1, depth, kind: PnPatKind.Slice { prefix: move prefix, in_suffix, rest: move rest, suffix: move suffix } })
+                                cur_p = child
+                                cur_h = depth + 1
+                                return Option.None
+                            }
+                            let bound_rest = pn_bind_slice_rest(src_rest, mut scope, mut seen, maps, mut o, mut st)?
+                            pn_check_room(o, src_suffix.len(), "plan pattern node budget")?
+                            if src_suffix.len() > 0 {
+                                let child = src_suffix[0]
+                                frames.push(PnPatFrame { id: frame_id, src_id, idx: 0, depth, kind: PnPatKind.Slice { prefix: move prefix, in_suffix: true, rest: move bound_rest, suffix: move suffix } })
+                                cur_p = child
+                                cur_h = depth + 1
+                                return Option.None
+                            }
+                            done = pn_finish_pat(b, frame_id, src_id, move std.meta.PatNode.Slice { prefix: move prefix, rest: move bound_rest, suffix: move suffix }, mut o)
+                        } else {
+                            suffix.push(done)
+                            if idx + 1 < src_suffix.len() {
+                                let child = src_suffix[idx + 1]
+                                frames.push(PnPatFrame { id: frame_id, src_id, idx: idx + 1, depth, kind: PnPatKind.Slice { prefix: move prefix, in_suffix, rest: move rest, suffix: move suffix } })
+                                cur_p = child
+                                cur_h = depth + 1
+                                return Option.None
+                            }
+                            done = pn_finish_pat(b, frame_id, src_id, move std.meta.PatNode.Slice { prefix: move prefix, rest: move rest, suffix: move suffix }, mut o)
+                        }
+                    }
+                    _ => fail Gap { what: "plan pattern source mismatch" },
+                }
+            }
+            PnPatKind.Or { base, bound, first, alts } => {
+                let next = pn_pat_resume_or(b, done, frame_id, src_id, idx, depth, base, bound, move first, move alts, mut cur_p, mut cur_h, mut scope, mut seen, mut maps, mut frames, mut o, mut st)?
+                if next is Option.Some { value: pat } {
+                    done = pat
+                } else {
+                    return Option.None
+                }
+            }
+        }
+    }
+}
+
+priv fn pn_pat_or_len(b: std.meta.Builder, src_id: u64) -> u64 fails { Gap } {
+    match b.pats[src_id] {
+        std.meta.PatNode.Or { alts } => alts.len(),
+        _ => fail Gap { what: "plan pattern source mismatch" },
+    }
+}
+
+priv fn pn_pat_or_alt(b: std.meta.Builder, src_id: u64, idx: u64) -> std.meta.Pat fails { Gap } {
+    match b.pats[src_id] {
+        std.meta.PatNode.Or { alts } => {
+            if idx >= alts.len() { fail Gap { what: "plan pattern source mismatch" } }
+            alts[idx]
+        }
+        _ => fail Gap { what: "plan pattern source mismatch" },
+    }
+}
+
+priv fn pn_pat_resume_or(
+    b: std.meta.Builder,
+    done_pat: std.meta.Pat,
+    frame_id: u64,
+    src_id: u64,
+    idx: u64,
+    depth: u64,
+    base: u64,
+    bound: u64,
+    move first: Vec<str>,
+    move alts: Vec<std.meta.Pat>,
+    mut cur_p: std.meta.Pat,
+    mut cur_h: u64,
+    mut scope: Vec<str>,
+    mut seen: Set<str>,
+    mut maps: Vec<PnPatMap>,
+    mut frames: Vec<PnPatFrame>,
+    mut o: PlanNodeOutput,
+    mut st: PnExprState,
+) -> Option<std.meta.Pat> fails { Gap } {
+    let src_len = pn_pat_or_len(b, src_id)?
+    alts.push(done_pat)
+    if idx == 0 {
+        let new_bound = scope.len()
+        if new_bound == base {
+            maps.push(PnPatMap { slots: Map.new<str, u64>() })
+            let child = pn_pat_or_alt(b, src_id, 1)?
+            frames.push(PnPatFrame { id: frame_id, src_id, idx: 1, depth, kind: PnPatKind.Or { base, bound: new_bound, first: move first, alts: move alts } })
+            cur_p = child
+            cur_h = depth + 1
+            return Option.None
+        }
+        let count = new_bound - base
+        pn_charge(mut o, count, "plan pattern node budget")?
+        let first_names: Vec<str> = [scope[k].clone() for k: u64 in base..new_bound]
+        let slots: Map<str, u64> = Map.with_capacity<str, u64>(count)
+        if maps.len() > 0 {
+            for k: u64 in base..new_bound {
+                let name = scope[k]
+                if maps[maps.len() - 1].slots.lookup_str(name) is Option.Some { value: slot } {
+                    slots.insert(name.clone(), slot)
+                }
+            }
+        } else {
+            for k: u64 in base..new_bound {
+                slots.insert(scope[k].clone(), k)
+            }
+        }
+        maps.push(PnPatMap { slots })
+        for j: u64 in base..scope.len() { let _ = seen.remove(scope[j]) }
+        pn_scope_truncate(mut scope, mut st, base)
+        let child = pn_pat_or_alt(b, src_id, 1)?
+        frames.push(PnPatFrame { id: frame_id, src_id, idx: 1, depth, kind: PnPatKind.Or { base, bound: new_bound, first: move first_names, alts: move alts } })
+        cur_p = child
+        cur_h = depth + 1
+        return Option.None
+    }
+    if bound == base {
+        if scope.len() != base { fail Gap { what: "plan or pattern binders differ" } }
+        if idx + 1 < src_len {
+            let child = pn_pat_or_alt(b, src_id, idx + 1)?
+            frames.push(PnPatFrame { id: frame_id, src_id, idx: idx + 1, depth, kind: PnPatKind.Or { base, bound, first: move first, alts: move alts } })
+            cur_p = child
+            cur_h = depth + 1
+            return Option.None
+        }
+        let _ = maps.pop() ?? fail Gap { what: "plan pattern map underflow" }
+        return Option.Some(pn_finish_pat(b, frame_id, src_id, move std.meta.PatNode.Or { alts: move alts }, mut o))
+    }
+    if scope.len() != bound { fail Gap { what: "plan or pattern binders differ" } }
+    for j: u64 in base..scope.len() { let _ = seen.remove(scope[j]) }
+    pn_scope_truncate(mut scope, mut st, base)
+    if idx + 1 < src_len {
+        let child = pn_pat_or_alt(b, src_id, idx + 1)?
+        frames.push(PnPatFrame { id: frame_id, src_id, idx: idx + 1, depth, kind: PnPatKind.Or { base, bound, first: move first, alts: move alts } })
+        cur_p = child
+        cur_h = depth + 1
+        return Option.None
+    }
+    let _ = maps.pop() ?? fail Gap { what: "plan pattern map underflow" }
+    for item in mut first {
+        let name = std.mem.replace<str>(mut item, "")
+        let _ = seen.insert(name.clone())
+        pn_scope_push(mut scope, mut st, move name)
+    }
+    Option.Some(pn_finish_pat(b, frame_id, src_id, move std.meta.PatNode.Or { alts: move alts }, mut o))
+}
+
+priv fn pn_finish_pat(b: std.meta.Builder, id: u64, src_id: u64, move node: std.meta.PatNode, mut o: PlanNodeOutput) -> std.meta.Pat {
+    o.d.pats[id] = node
+    let source = b.pats[src_id]
+    let show_pat = match (source, o.d.pats[id]) {
+        (std.meta.PatNode.Bind { name }, _) => std.meta.PatNode.Bind { name: name.clone() }
+        (std.meta.PatNode.Slice { rest }, std.meta.PatNode.Slice { prefix, suffix, .. }) => std.meta.PatNode.Slice { prefix: prefix.clone(), rest: rest.clone(), suffix: suffix.clone() }
+        _ => o.d.pats[id].clone()
+    }
+    o.show.pats[id] = show_pat
+    std.meta.Pat { id }
+}
+
+priv fn pn_bind_slice_rest(rest: Option<std.meta.SliceRest>, mut scope: Vec<str>, mut seen: Set<str>, maps: Vec<PnPatMap>, mut o: PlanNodeOutput, mut st: PnExprState) -> Option<std.meta.SliceRest> fails { Gap } {
+    match rest {
+        Option.Some { value: std.meta.SliceRest.Bind { name } } => {
+            pn_charge_text(mut o, name.len())?
+            Option.Some { value: std.meta.SliceRest.Bind { name: pn_bind_cur(name, mut scope, mut seen, maps, mut o, mut st)? } }
+        }
+        Option.Some { value: std.meta.SliceRest.Skip } => Option.Some { value: std.meta.SliceRest.Skip }
+        Option.None => Option.None
+    }
+}
+
+priv fn pn_bind_cur(name: str, mut scope: Vec<str>, mut seen: Set<str>, maps: Vec<PnPatMap>, mut o: PlanNodeOutput, mut st: PnExprState) -> str fails { Gap } {
+    if name == "" { fail Gap { what: "plan empty pattern binder" } }
+    if !seen.insert(name.clone()) { fail Gap { what: "plan duplicate pattern binder $name" } }
+    let restricted = maps.len() > 0
+    let level = if restricted {
+        maps[maps.len() - 1].slots.lookup_str(name) ?? fail Gap { what: "plan or pattern binders differ" }
+    } else {
+        scope.len()
+    }
+    pn_scope_push(mut scope, mut st, name.clone())
+    if !restricted { o.locals.push(name.clone()) }
+    blood.codec.expr_local_name(level)
+}
+
+priv fn quote_prefix_index(s: str) -> Option<u64> {
+    if s.len() < 6 || !s.starts_with("__qq") { return .None }
+    let end = for k in 4..s.len() { if s.byte(k) == '_' { break k } } else { s.len() }
+    if end == s.len() { return .None }
+    let value = try { std.num.parse_u64(s[4..end])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(value)
+}
+
+priv fn quote_prefix_insert(mut used: Set<u64>, s: str) {
+    if quote_prefix_index(s) is .Some(value) { let _ = used.insert(value) }
+}
+
+priv fn quote_fields_insert(mut used: Set<u64>, fs: Vec<std.meta.FieldInit>) {
+    for f in fs { quote_prefix_insert(mut used, f.name) }
+}
+
+priv fn pn_quote_charge(mut visits: u64, limit: u64) fails { Gap } {
+    if visits >= limit { fail Gap { what: "plan expression node budget" } }
+    visits = visits + 1
+}
+
+priv fn pn_quote_push_expr(b: std.meta.Builder, e: std.meta.Expr, mut seen: Set<u64>, mut work: Vec<u64>, mut visits: u64, limit: u64) fails { Gap } {
+    pn_quote_charge(mut visits, limit)?
+    if e.id >= b.exprs.len() || !seen.insert(e.id) { return }
+    work.push(e.id)
+}
+
+priv fn pn_quote_push_pat(b: std.meta.Builder, pid: u64, mut seen: Set<u64>, mut work: Vec<u64>, mut visits: u64, limit: u64) fails { Gap } {
+    pn_quote_charge(mut visits, limit)?
+    if pid >= b.pats.len() || !seen.insert(pid) { return }
+    work.push(pid)
+}
+
+/// Finds the smallest unused quote slot prefix reachable from `root`, charging every visited
+/// expression, pattern, edge attempt and parameter against `visits` / `limit`. Returns None when
+/// no quote is reachable. Unreachable builder nodes are never decoded, so an unused list
+/// comprehension, closure or quote cannot refuse a body, and an unreachable binder cannot bump
+/// the prefix.
+priv fn pn_quote_prefix_find(b: std.meta.Builder, root: std.meta.Expr, params: Vec<str>, mut visits: u64, limit: u64) -> Option<u64> fails { Gap } {
+    if root.id >= b.exprs.len() { return Option.None }
+    let seen_expr: Set<u64> = Set.new()
+    let reachable: Vec<u64> = []
+    let seen_pat: Set<u64> = Set.new()
+    let pat_work: Vec<u64> = []
+    let work: Vec<u64> = []
+    let has_quote = false
+    pn_quote_charge(mut visits, limit)?
+    let _ = seen_expr.insert(root.id)
+    work.push(root.id)
+    while work.len() > 0 {
+        let id = work.pop() ?? break
+        reachable.push(id)
+        match b.exprs[id] {
+            std.meta.ExprNode.QuoteRead { .. } => has_quote = true
+            std.meta.ExprNode.QuoteLet { value, body, .. } => {
+                has_quote = true
+                pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+                pn_quote_push_expr(b, body, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.Lit { .. } | std.meta.ExprNode.Local { .. } | std.meta.ExprNode.Def { .. }
+            | std.meta.ExprNode.Hole { .. } | std.meta.ExprNode.Quote { .. } | std.meta.ExprNode.Unit
+            | std.meta.ExprNode.Bool { .. } | std.meta.ExprNode.Int { .. } | std.meta.ExprNode.Uint { .. }
+            | std.meta.ExprNode.LitU64 { .. } | std.meta.ExprNode.LitI64 { .. } | std.meta.ExprNode.Str { .. }
+            | std.meta.ExprNode.Param { .. } => ()
+            std.meta.ExprNode.Return { value }
+            | std.meta.ExprNode.Break { value }
+            | std.meta.ExprNode.Region { body: value }
+            | std.meta.ExprNode.Field { base: value, .. }
+            | std.meta.ExprNode.Fail { value }
+            | std.meta.ExprNode.Move { value }
+            | std.meta.ExprNode.Propagate { value }
+            | std.meta.ExprNode.ArrayRepeat { value, .. }
+            | std.meta.ExprNode.Assert { cond: value, .. }
+            | std.meta.ExprNode.Scope { body: value, .. }
+            | std.meta.ExprNode.Fork { body: value }
+            | std.meta.ExprNode.Quoted { expr: value, .. }
+            | std.meta.ExprNode.Provide { body: value, .. }
+            | std.meta.ExprNode.Unary { operand: value, .. } => pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+            std.meta.ExprNode.Closure { closure } => pn_quote_push_expr(b, closure.body, mut seen_expr, mut work, mut visits, limit)?
+            std.meta.ExprNode.Let { value: a, body: c, .. }
+            | std.meta.ExprNode.Binary { lhs: a, rhs: c, .. }
+            | std.meta.ExprNode.Assign { place: a, value: c }
+            | std.meta.ExprNode.Index { base: a, index: c }
+            | std.meta.ExprNode.Defer { action: a, body: c }
+            | std.meta.ExprNode.Errdefer { action: a, body: c }
+            | std.meta.ExprNode.WithTimeout { duration: a, body: c, .. } => {
+                pn_quote_push_expr(b, a, mut seen_expr, mut work, mut visits, limit)?
+                pn_quote_push_expr(b, c, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.If { cond: a, then_branch: c, else_branch: d }
+            | std.meta.ExprNode.ByteSlice { base: a, start: c, end: d } => {
+                pn_quote_push_expr(b, a, mut seen_expr, mut work, mut visits, limit)?
+                pn_quote_push_expr(b, c, mut seen_expr, mut work, mut visits, limit)?
+                pn_quote_push_expr(b, d, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.Call { args, .. } | std.meta.ExprNode.CallClosure { args, .. } => {
+                for a in args { pn_quote_push_expr(b, a.value, mut seen_expr, mut work, mut visits, limit)? }
+            }
+            std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
+                for f in fields { pn_quote_push_expr(b, f.value, mut seen_expr, mut work, mut visits, limit)? }
+            }
+            std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+                for f in fields { pn_quote_push_expr(b, f.value, mut seen_expr, mut work, mut visits, limit)? }
+                pn_quote_push_expr(b, base, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                for x in stmts { pn_quote_push_expr(b, x, mut seen_expr, mut work, mut visits, limit)? }
+                if has_tail { pn_quote_push_expr(b, tail, mut seen_expr, mut work, mut visits, limit)? }
+            }
+            std.meta.ExprNode.Tuple { items }
+            | std.meta.ExprNode.Recur { args: items }
+            | std.meta.ExprNode.All { arms: items }
+            | std.meta.ExprNode.Race { arms: items }
+            | std.meta.ExprNode.Buffer { args: items, .. } => {
+                for x in items { pn_quote_push_expr(b, x, mut seen_expr, mut work, mut visits, limit)? }
+            }
+            std.meta.ExprNode.TailLoop { inits, body } => {
+                for init in inits { pn_quote_push_expr(b, init.value, mut seen_expr, mut work, mut visits, limit)? }
+                pn_quote_push_expr(b, body, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.For { each } => {
+                match each.source {
+                    std.meta.ForSource.Range { start, end } => {
+                        pn_quote_push_expr(b, start, mut seen_expr, mut work, mut visits, limit)?
+                        pn_quote_push_expr(b, end, mut seen_expr, mut work, mut visits, limit)?
+                    }
+                    std.meta.ForSource.Seq { seq, .. } => pn_quote_push_expr(b, seq, mut seen_expr, mut work, mut visits, limit)?
+                }
+                if each.else_body is Option.Some { value } { pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)? }
+                pn_quote_push_pat(b, each.binder.id, mut seen_pat, mut pat_work, mut visits, limit)?
+                pn_quote_push_expr(b, each.body, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.Match { scrutinee, arms }
+            | std.meta.ExprNode.Try { body: scrutinee, arms, .. } => {
+                pn_quote_push_expr(b, scrutinee, mut seen_expr, mut work, mut visits, limit)?
+                for arm in arms {
+                    pn_quote_push_pat(b, arm.pat.id, mut seen_pat, mut pat_work, mut visits, limit)?
+                    if arm.has_guard { pn_quote_push_expr(b, arm.guard, mut seen_expr, mut work, mut visits, limit)? }
+                    pn_quote_push_expr(b, arm.body, mut seen_expr, mut work, mut visits, limit)?
+                }
+            }
+            std.meta.ExprNode.Is { base, pattern } => {
+                pn_quote_push_expr(b, base, mut seen_expr, mut work, mut visits, limit)?
+                pn_quote_push_pat(b, pattern.id, mut seen_pat, mut pat_work, mut visits, limit)?
+            }
+            std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+                pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+                if else_body is Option.Some { value: eb } { pn_quote_push_expr(b, eb, mut seen_expr, mut work, mut visits, limit)? }
+                pn_quote_push_pat(b, pattern.id, mut seen_pat, mut pat_work, mut visits, limit)?
+                pn_quote_push_expr(b, body, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.ProvideItems { items, body } => {
+                for item in items {
+                    match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => pn_quote_push_expr(b, arg.value, mut seen_expr, mut work, mut visits, limit)?,
+                        std.meta.ProvideItem.Service { layer, .. } => pn_quote_push_expr(b, layer, mut seen_expr, mut work, mut visits, limit)?
+                    }
+                }
+                pn_quote_push_expr(b, body, mut seen_expr, mut work, mut visits, limit)?
+            }
+            std.meta.ExprNode.List { items, clause } => {
+                for item in items {
+                    match item {
+                        std.meta.ListItem.Value { expr } => pn_quote_push_expr(b, expr, mut seen_expr, mut work, mut visits, limit)?,
+                        std.meta.ListItem.Keyed { key, value } => {
+                            pn_quote_push_expr(b, key, mut seen_expr, mut work, mut visits, limit)?
+                            pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+                        }
+                    }
+                }
+                if clause is Option.Some { value: cl } {
+                    match cl.source {
+                        std.meta.ForSource.Range { start, end } => {
+                            pn_quote_push_expr(b, start, mut seen_expr, mut work, mut visits, limit)?
+                            pn_quote_push_expr(b, end, mut seen_expr, mut work, mut visits, limit)?
+                        }
+                        std.meta.ForSource.Seq { seq, .. } => pn_quote_push_expr(b, seq, mut seen_expr, mut work, mut visits, limit)?
+                    }
+                    if cl.filter is Option.Some { value: flt } { pn_quote_push_expr(b, flt, mut seen_expr, mut work, mut visits, limit)? }
+                    match cl.body {
+                        std.meta.ListItem.Value { expr } => pn_quote_push_expr(b, expr, mut seen_expr, mut work, mut visits, limit)?,
+                        std.meta.ListItem.Keyed { key, value } => {
+                            pn_quote_push_expr(b, key, mut seen_expr, mut work, mut visits, limit)?
+                            pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+                        }
+                    }
+                }
+            }
+            std.meta.ExprNode.FailValue { value, on_fail } => {
+                pn_quote_push_expr(b, value, mut seen_expr, mut work, mut visits, limit)?
+                if on_fail is std.meta.OnFail.Default { fallback } { pn_quote_push_expr(b, fallback, mut seen_expr, mut work, mut visits, limit)? }
+            }
+        }
+    }
+    if !has_quote { return Option.None }
+    let used: Set<u64> = []
+    for p in params {
+        pn_quote_charge(mut visits, limit)?
+        quote_prefix_insert(mut used, p)
+    }
+    while pat_work.len() > 0 {
+        let pid = pat_work.pop() ?? break
+        match b.pats[pid] {
+            std.meta.PatNode.Bind { name } | std.meta.PatNode.Str { value: name } | std.meta.PatNode.Lit { lit: std.meta.Literal.Str { value: name } } => quote_prefix_insert(mut used, name)
+            std.meta.PatNode.Variant { variant, fields, .. } => {
+                quote_prefix_insert(mut used, variant)
+                for f in fields {
+                    quote_prefix_insert(mut used, f.name)
+                    pn_quote_push_pat(b, f.pat.id, mut seen_pat, mut pat_work, mut visits, limit)?
+                }
+            }
+            std.meta.PatNode.Struct { fields, .. } => {
+                for f in fields {
+                    quote_prefix_insert(mut used, f.name)
+                    pn_quote_push_pat(b, f.pat.id, mut seen_pat, mut pat_work, mut visits, limit)?
+                }
+            }
+            std.meta.PatNode.Tuple { items } => {
+                for p in items { pn_quote_push_pat(b, p.id, mut seen_pat, mut pat_work, mut visits, limit)? }
+            }
+            std.meta.PatNode.Or { alts } => {
+                for p in alts { pn_quote_push_pat(b, p.id, mut seen_pat, mut pat_work, mut visits, limit)? }
+            }
+            std.meta.PatNode.Slice { prefix, rest, suffix } => {
+                match rest {
+                    Option.Some { value: std.meta.SliceRest.Bind { name } } => quote_prefix_insert(mut used, name),
+                    _ => ()
+                }
+                for p in prefix { pn_quote_push_pat(b, p.id, mut seen_pat, mut pat_work, mut visits, limit)? }
+                for p in suffix { pn_quote_push_pat(b, p.id, mut seen_pat, mut pat_work, mut visits, limit)? }
+            }
+            _ => ()
+        }
+    }
+    for id in reachable { quote_expr_insert(mut used, b.exprs[id])? }
+    let prefix = loop (n: u64 = 0) {
+        if used.contains(n) { continue(n + 1) } else { break n }
+    }
+    Option.Some { value: prefix }
+}
+
+priv fn pn_quote_prefix_for(b: std.meta.Builder, root: std.meta.Expr, params: Vec<str>, mut visits: u64, limit: u64) -> u64 fails { Gap } {
+    pn_quote_prefix_find(b, root, params, mut visits, limit)? ?? 0u64
+}
+
+priv fn quote_expr_insert(mut used: Set<u64>, e: std.meta.ExprNode) fails { Gap } {
+    match e {
+        std.meta.ExprNode.Local { name } | std.meta.ExprNode.Let { name, .. } | std.meta.ExprNode.Str { value: name } |
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: name } } | std.meta.ExprNode.Quoted { site: name, .. } |
+        std.meta.ExprNode.Field { field: name, .. } | std.meta.ExprNode.Call { member: name, .. } |
+        std.meta.ExprNode.Hole { name, .. } | std.meta.ExprNode.CallClosure { closure: name, .. } => quote_prefix_insert(mut used, name)
+        std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.StructUpdate { fields, .. } => quote_fields_insert(mut used, fields)
+        std.meta.ExprNode.EnumInit { fields, variant, .. } => {
+            quote_prefix_insert(mut used, variant)
+            quote_fields_insert(mut used, fields)
+        }
+        std.meta.ExprNode.TailLoop { inits, .. } => {
+            for init in inits { quote_prefix_insert(mut used, init.name) }
+        }
+        std.meta.ExprNode.List { clause: .Some { .. }, .. } => fail Gap { what: "not yet: plan list comprehension" }
+        std.meta.ExprNode.Closure { .. } | std.meta.ExprNode.Quote { .. } => fail Gap { what: "not yet: quote hygiene in ${pn_missing_expr(e)}" }
+        _ => ()
+    }
+}
+
+// Aggregate, control-flow, loop, and provide-expression lowering for derive plans.
+
+priv fn pn_show_fields(original: Vec<std.meta.FieldInit>, fields: Vec<std.meta.FieldInit>) -> Vec<std.meta.FieldInit> fails { Gap } {
+    if fields.len() <= 8 {
+        return [for c in fields { if c.name == f.name { break c.clone() } } else { fail Gap { what: "plan sidecar field missing" } } for f in original]
+    }
+    let by_name: Map<str, u64> = Map.with_capacity<str, u64>(fields.len())
+    for k: u64 in 0..fields.len() {
+        if !by_name.contains_str(fields[k].name) { by_name.insert(fields[k].name.clone(), k) }
+    }
+    let out: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(original.len())
+    for f in original {
+        let .Some(k) = by_name.get_cloned_str(f.name) else { fail Gap { what: "plan sidecar field missing" } }
+        out.push(fields[k].clone())
+    }
+    out
+}
+
+priv fn pn_missing_expr(n: std.meta.ExprNode) -> str {
+    match n {
+        std.meta.ExprNode.Hole => "Hole", std.meta.ExprNode.Closure => "Closure"
+        .Assert => "Assert"
+        std.meta.ExprNode.Scope { .. } => "Scope", std.meta.ExprNode.All { .. } => "All", std.meta.ExprNode.Race { ok_only, .. } => if ok_only { "RaceOk" } else { "Race" }
+        std.meta.ExprNode.Fork => "Fork", std.meta.ExprNode.WithTimeout => "WithTimeout", std.meta.ExprNode.Quote => "Quote"
+        _ => "wire tag ${blood.codec.Canon_for_expr_split(n).tag}"
+    }
+}
+
+priv fn pn_push_unit(mut o: PlanNodeOutput) -> std.meta.Expr {
+    let id = o.d.exprs.len(); o.d.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit }); o.show.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit }); o.ends.push(id + 1); std.meta.Expr { id }
+}
+
+/// Peels an empty-statement block with a tail to its tail expression. Statement-only blocks
+/// (`has_tail: false`) stay blocks so they evaluate to `()` (or `!` when a statement diverges)
+/// instead of promoting their last statement's value.
+priv fn pn_peel_trivial_block(b: std.meta.Builder, e: std.meta.Expr) -> Option<std.meta.Expr> {
+    match b.exprs[e.id] {
+        .Block { stmts, has_tail: true, tail } if stmts.len() == 0 => .Some(tail)
+        _ => .None
+    }
+}
+
+/// Active `For`/`TailLoop` override when `o.loop_arity` is `Some`; otherwise the caller's input arity.
+priv fn pn_loop_arity(i: PlanNodeContext, o: PlanNodeOutput) -> Option<u64> {
+    if o.loop_arity is .Some { o.loop_arity } else { i.loop_arity }
+}
+
+priv fn pn_show_inits(original: Vec<std.meta.LoopInit>, canonical: Vec<std.meta.LoopInit>) -> Vec<std.meta.LoopInit> {
+    [std.meta.LoopInit { name: original[k].name.clone(), ty: canonical[k].ty, value: canonical[k].value } for k in 0..original.len()]
+}
+
+priv fn pn_ref_key(i: PlanNodeContext, r: std.meta.Def, o: PlanNodeOutput) -> (std.meta.Def, Vec<u8>) fails { Gap } {
+    let ref_ = pn_ref_context(i, r, o)?
+    if o.d.refs[ref_.id] is blood.DefRef.SelfRef { fail Gap { what: "plan provider names self" } }
+    let key: Vec<u8> = []
+    try { blood.codec.put_ref(o.d, ref_, mut key)? } catch {
+        Malformed { at } => fail Gap { what: "plan provider malformed ref at $at" }
+        blood.codec.Unsupported { what } => fail Gap { what: "plan provider ref: $what" }
+    }
+    (ref_, key)
+}
+
+priv fn pn_static_ref(i: PlanNodeInput, e: std.meta.Expr, mut o: PlanNodeOutput) -> Option<std.meta.Def> fails { Gap } {
+    pn_static_ref_in(i.b, e, mut o)?
+}
+
+priv fn pn_static_ref_in(b: std.meta.Builder, e: std.meta.Expr, mut o: PlanNodeOutput) -> Option<std.meta.Def> fails { Gap } {
+    let cur = e
+    let depth: u64 = 0
+    while true {
+        if depth > b.exprs.len() { fail Gap { what: "plan provider expression cycle" } }
+        if depth >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan provider expression depth" } }
+        if cur.id >= b.exprs.len() { fail Gap { what: "plan provider Expr out of bounds" } }
+        pn_charge(mut o, 1, "plan expression node budget")?
+        match b.exprs[cur.id] {
+            std.meta.ExprNode.Def { target } => return .Some(target)
+            std.meta.ExprNode.Quoted { expr, .. } => { cur = expr; depth = depth + 1 }
+            _ => if pn_peel_trivial_block(b, cur) is .Some(next) {
+                cur = next; depth = depth + 1
+            } else { return Option.None }
+        }
+    }
+    Option.None
+}
+

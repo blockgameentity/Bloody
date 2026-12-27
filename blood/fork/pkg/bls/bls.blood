@@ -1,0 +1,776 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Upstream `supranational/blst` is maintained separately; these Blood bindings are unaudited.
+///
+/// Idiomatic Blood BLS12-381 signatures, proof of possession, and aggregation (`namespace bls`).
+///
+/// Implements the IETF `draft-irtf-cfrg-bls-signature-05` minimal-pubkey-size ciphersuites
+/// (`G1` public keys, `G2` signatures) backed by `libblst` through `BlstSys`:
+///
+/// - **Basic (`Scheme.Basic`)**: `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_`
+///   Enforces pairwise distinct messages in `aggregate_verify` (using worst-case `O(n log n)`
+///   index sorting to avoid HashDoS on untrusted inputs).
+/// - **Message Augmentation (`Scheme.MessageAugmentation`)**: `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_AUG_`
+///   Prepends each signer's 48-byte compressed public key to its message before hashing.
+/// - **Proof of Possession (`Scheme.ProofOfPossession`)**: `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`
+///   with `BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` for `pop_prove` / `pop_verify` and
+///   `fast_aggregate_verify` once signers' proofs of possession are verified.
+///
+/// Every `PublicKey`, `Signature`, and `ProofOfPossession` value is validated on construction:
+/// exact wire length, canonical Zcash/IETF compression flags and field coordinates `< p`,
+/// curve membership, prime-order subgroup (`G1` / `G2`) membership, and non-infinity.
+namespace bls;
+
+/// Canonical big-endian secret key length in bytes.
+pub const SECRET_KEY_LEN: u64 = 32
+
+/// Compressed BLS12-381 `G1` public key length in bytes.
+pub const PUBLIC_KEY_LEN: u64 = 48
+
+/// Uncompressed BLS12-381 `G1` public key length in bytes.
+pub const PUBLIC_KEY_UNCOMPRESSED_LEN: u64 = 96
+
+/// Compressed BLS12-381 `G2` signature length in bytes.
+pub const SIGNATURE_LEN: u64 = 96
+
+/// Uncompressed BLS12-381 `G2` signature length in bytes.
+pub const SIGNATURE_UNCOMPRESSED_LEN: u64 = 192
+
+/// Minimum input keying material length required by IETF `KeyGen` (`draft-irtf-cfrg-bls-signature-05` §2.3).
+pub const MIN_KEYGEN_IKM_LEN: u64 = 32
+
+/// Maximum `key_info` length accepted by `SecretKey.keygen` to bound `blst_keygen`'s stack VLA.
+pub const MAX_KEYGEN_INFO_LEN: u64 = 65_535
+
+/// Standard IETF ciphersuite DST for the Basic scheme (`min_pk`).
+pub const DST_BASIC: str = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_"
+
+/// Standard IETF ciphersuite DST for the Message Augmentation scheme (`min_pk`).
+pub const DST_AUG: str = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_AUG_"
+
+/// Standard IETF ciphersuite DST for Proof-of-Possession signing (`min_pk`).
+pub const DST_POP: str = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+
+/// Standard IETF ciphersuite DST for `PopProve` / `PopVerify` (`min_pk`).
+pub const DST_POP_PROOF: str = "BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+
+/// Standard IETF BLS12-381 minimal-pubkey-size signature schemes (`draft-irtf-cfrg-bls-signature-05`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Scheme {
+    /// Basic scheme (`DST_BASIC`): `aggregate_verify` requires all messages to be pairwise distinct.
+    Basic,
+    /// Message augmentation scheme (`DST_AUG`): prepends each signer's compressed public key to its message.
+    MessageAugmentation,
+    /// Proof-of-possession scheme (`DST_POP` / `DST_POP_PROOF`): enables `fast_aggregate_verify`
+    /// and duplicate-message `aggregate_verify` once each signer's `ProofOfPossession` is verified.
+    ProofOfPossession,
+}
+
+/// Returns the standard IETF domain separation tag (DST) for `scheme`.
+pub fn Scheme.dst(scheme: Scheme) -> str {
+    match scheme {
+        .Basic => DST_BASIC,
+        .MessageAugmentation => DST_AUG,
+        .ProofOfPossession => DST_POP,
+    }
+}
+
+/// Returns the standard IETF domain separation tag (DST) bytes for `scheme`.
+pub fn Scheme.dst_bytes(scheme: Scheme) -> [u8] {
+    match scheme {
+        .Basic => b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_",
+        .MessageAugmentation => b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_AUG_",
+        .ProofOfPossession => b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+    }
+}
+
+priv fn pop_proof_dst_bytes() -> [u8] {
+    b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+}
+
+/// Failure reported by BLS12-381 key derivation, decoding, aggregation, or verification.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Error {
+    /// Input byte slice length did not match the expected wire representation.
+    InvalidLength { expected: u64, actual: u64 },
+    /// `SecretKey.keygen` received fewer than `MIN_KEYGEN_IKM_LEN` (32) bytes of input keying material.
+    InsufficientKeyMaterial { min: u64, actual: u64 },
+    /// `SecretKey.keygen` received `key_info` exceeding `MAX_KEYGEN_INFO_LEN`.
+    KeyInfoTooLong { max: u64, actual: u64 },
+    /// Secret key scalar was zero or not reduced below the BLS12-381 subgroup order `r`.
+    InvalidSecretKey,
+    /// Wire bytes failed Zcash/IETF header-flag or base-field range (`< p`) checks.
+    BadEncoding,
+    /// Decoded coordinates do not satisfy the BLS12-381 `E1` or `E2` curve equation.
+    PointNotOnCurve,
+    /// Curve point is outside the prime-order `G1` or `G2` subgroup (non-trivial cofactor component).
+    PointNotInSubgroup,
+    /// Public key decoded or aggregated to the point at infinity (forbidden by IETF `KeyValidate`).
+    PublicKeyIsInfinity,
+    /// Signature decoded or aggregated to the point at infinity.
+    SignatureIsInfinity,
+    /// Pairing check failed: signature does not authenticate the public key(s), message(s), and DST.
+    VerificationFailed,
+    /// Aggregation or aggregate verification received zero inputs.
+    EmptyInput,
+    /// `aggregate_verify` received unequal counts of public keys and messages.
+    CountMismatch { public_keys: u64, messages: u64 },
+    /// Basic-scheme `aggregate_verify` received duplicate messages.
+    DuplicateMessage,
+    /// Domain separation tag (DST) was empty.
+    EmptyDst,
+    /// Native `libblst` returned an unexpected internal status code.
+    NativeFailure { code: u32 },
+}
+
+/// Linear BLS12-381 secret key (`1 <= sk < r`).
+///
+/// Stores the canonical 32-byte little-endian `blst_scalar` inside a heap-boxed linear
+/// `std.crypto.Secret<[u8; 32]>`. Implicit copies and silent drops are forbidden; consume
+/// with [[SecretKey.wipe]] to overwrite key bytes in place with DSE-proof volatile stores.
+pub linear struct SecretKey {
+    priv scalar: std.crypto.Secret<[u8; 32]>,
+}
+
+impl std.Show for SecretKey {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Derives a BLS12-381 secret key from `ikm` and optional `key_info` using IETF `KeyGen`
+/// (HKDF-SHA256, `draft-irtf-cfrg-bls-signature-05` §2.3). Fails `InsufficientKeyMaterial`
+/// when `ikm.len() < 32` or `KeyInfoTooLong` when `key_info.len() > MAX_KEYGEN_INFO_LEN`.
+pub fn SecretKey.keygen(ikm: [u8], key_info: [u8]) -> SecretKey needs { BlstSys } fails { Error } {
+    if ikm.len() < MIN_KEYGEN_IKM_LEN {
+        fail Error.InsufficientKeyMaterial { min: MIN_KEYGEN_IKM_LEN, actual: ikm.len() }
+    }
+    if key_info.len() > MAX_KEYGEN_INFO_LEN {
+        fail Error.KeyInfoTooLong { max: MAX_KEYGEN_INFO_LEN, actual: key_info.len() }
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut raw)
+    BlstSys.keygen(mut raw, ikm, key_info)
+    if BlstSys.sk_check(raw) == 0i32 {
+        fail Error.InvalidSecretKey
+    }
+    SecretKey { scalar: std.crypto.Secret.from_mut<[u8; 32]>(mut raw) }
+}
+
+/// Decodes a canonical 32-byte big-endian secret key, rejecting zero and values `>= r`.
+pub fn SecretKey.from_bytes(bytes: [u8]) -> SecretKey needs { BlstSys } fails { Error } {
+    if bytes.len() != SECRET_KEY_LEN {
+        fail Error.InvalidLength { expected: SECRET_KEY_LEN, actual: bytes.len() }
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut raw)
+    BlstSys.scalar_from_bendian(mut raw, bytes)
+    if BlstSys.sk_check(raw) == 0i32 {
+        fail Error.InvalidSecretKey
+    }
+    SecretKey { scalar: std.crypto.Secret.from_mut<[u8; 32]>(mut raw) }
+}
+
+/// Serializes `sk` as a 32-byte big-endian scalar wrapped in a linear `std.crypto.Secret<[u8; 32]>`.
+/// Callers must consume the returned secret handle with `.wipe()`.
+pub fn SecretKey.to_bytes(sk: SecretKey) -> std.crypto.Secret<[u8; 32]> needs { BlstSys } {
+    let out: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut out)
+    BlstSys.bendian_from_scalar(mut out, sk.scalar.expose_bytes())
+    std.crypto.Secret.from_mut<[u8; 32]>(mut out)
+}
+
+/// Derives the corresponding non-infinity `G1` public key (`PK = sk * G1`).
+pub fn SecretKey.public_key(sk: SecretKey) -> PublicKey needs { BlstSys } {
+    let p1 = raw_p1_zero()
+    BlstSys.sk_to_pk_in_g1(mut p1, sk.scalar.expose_bytes())
+    let aff = raw_p1_affine_zero()
+    BlstSys.p1_to_affine(mut aff, p1)
+    PublicKey { raw: aff }
+}
+
+/// Signs `msg` under the standard IETF `scheme`.
+///
+/// For `Scheme.MessageAugmentation`, automatically prepends the signer's 48-byte compressed
+/// public key to `msg` before hashing to `G2`.
+pub fn SecretKey.sign(sk: SecretKey, scheme: Scheme, msg: [u8]) -> Signature needs { BlstSys } {
+    let dst = scheme.dst_bytes()
+    match scheme {
+        .Basic | .ProofOfPossession => sign_unchecked_dst(sk, msg, dst, []),
+        .MessageAugmentation => {
+            let pk_bytes = sk.public_key().to_bytes()
+            sign_unchecked_dst(sk, msg, dst, pk_bytes)
+        }
+    }
+}
+
+/// Signs `msg` with a caller-supplied non-empty domain separation tag `dst` and optional
+/// augmentation prefix `aug` (`CoreSign`), hashing `aug || msg` to `G2`.
+///
+/// Fails `EmptyDst` when `dst` is empty; DSTs longer than 255 bytes are hashed per RFC 9380 §5.3.3.
+pub fn SecretKey.sign_with_dst(sk: SecretKey, msg: [u8], dst: [u8], aug: [u8]) -> Signature needs { BlstSys } fails { Error } {
+    if dst.len() == 0 {
+        fail Error.EmptyDst
+    }
+    sign_unchecked_dst(sk, msg, dst, aug)
+}
+
+/// Generates a proof of possession (`PopProve`) for `sk`'s compressed public key under `DST_POP_PROOF`.
+pub fn SecretKey.pop_prove(sk: SecretKey) -> ProofOfPossession needs { BlstSys } {
+    let pk_bytes = sk.public_key().to_bytes()
+    let dst = pop_proof_dst_bytes()
+    ProofOfPossession { sig: sign_unchecked_dst(sk, pk_bytes, dst, []) }
+}
+
+/// Overwrites `sk`'s backing bytes with DSE-proof volatile stores and consumes the linear handle.
+pub fn SecretKey.wipe(move sk: SecretKey) {
+    let SecretKey { scalar } = sk
+    scalar.wipe()
+}
+
+priv fn sign_unchecked_dst(sk: SecretKey, msg: [u8], dst: [u8], aug: [u8]) -> Signature needs { BlstSys } {
+    let hashed = raw_p2_zero()
+    BlstSys.hash_to_g2(mut hashed, msg, dst, aug)
+    let sig_proj = raw_p2_zero()
+    BlstSys.sign_pk_in_g1(mut sig_proj, hashed, sk.scalar.expose_bytes())
+    let sig_aff = raw_p2_affine_zero()
+    BlstSys.p2_to_affine(mut sig_aff, sig_proj)
+    Signature { raw: sig_aff }
+}
+
+/// Validated BLS12-381 `G1` public key (guaranteed on-curve, in prime-order `G1`, non-infinity).
+@derive(std.Eq, std.Hash)
+pub struct PublicKey {
+    priv raw: RawP1Affine,
+}
+
+/// Validates and decodes a 48-byte compressed BLS12-381 `G1` public key.
+///
+/// Enforces exact length, canonical Zcash/IETF compression flags and field coordinate `< p`,
+/// curve equation, non-infinity, and prime-order `G1` subgroup membership (`KeyValidate`).
+pub fn PublicKey.from_bytes(bytes: [u8]) -> PublicKey needs { BlstSys } fails { Error } {
+    if bytes.len() != PUBLIC_KEY_LEN {
+        fail Error.InvalidLength { expected: PUBLIC_KEY_LEN, actual: bytes.len() }
+    }
+    if (bytes[0] & 0x80u8) == 0u8 {
+        fail Error.BadEncoding
+    }
+    let raw = raw_p1_affine_zero()
+    let err = BlstSys.p1_uncompress(mut raw, bytes)
+    if err != BLST_SUCCESS {
+        fail error_from_blst(err)
+    }
+    validate_p1_affine(raw)?
+    PublicKey { raw }
+}
+
+/// Validates and decodes a 96-byte uncompressed BLS12-381 `G1` public key.
+///
+/// Rejects inputs with the compression bit (`0x80`) set so compressed encodings cannot smuggle
+/// trailing bytes into `blst_p1_deserialize`. Enforces non-infinity and `G1` subgroup membership.
+pub fn PublicKey.from_uncompressed(bytes: [u8]) -> PublicKey needs { BlstSys } fails { Error } {
+    if bytes.len() != PUBLIC_KEY_UNCOMPRESSED_LEN {
+        fail Error.InvalidLength { expected: PUBLIC_KEY_UNCOMPRESSED_LEN, actual: bytes.len() }
+    }
+    if (bytes[0] & 0x80u8) != 0u8 {
+        fail Error.BadEncoding
+    }
+    let raw = raw_p1_affine_zero()
+    let err = BlstSys.p1_deserialize(mut raw, bytes)
+    if err != BLST_SUCCESS {
+        fail error_from_blst(err)
+    }
+    validate_p1_affine(raw)?
+    PublicKey { raw }
+}
+
+/// Serializes `pk` in canonical 48-byte compressed Zcash/IETF form.
+pub fn PublicKey.to_bytes(pk: PublicKey) -> [u8; 48] needs { BlstSys } {
+    let out: [u8; 48] = [0u8; 48]
+    BlstSys.p1_affine_compress(mut out, pk.raw)
+    out
+}
+
+/// Serializes `pk` in canonical 96-byte uncompressed Zcash/IETF form.
+pub fn PublicKey.to_uncompressed(pk: PublicKey) -> [u8; 96] needs { BlstSys } {
+    let out: [u8; 96] = [0u8; 96]
+    BlstSys.p1_affine_serialize(mut out, pk.raw)
+    out
+}
+
+/// Verifies `sig` over `msg` under `pk` and the standard IETF `scheme`.
+pub fn PublicKey.verify(pk: PublicKey, scheme: Scheme, msg: [u8], sig: Signature) -> () needs { BlstSys } fails { Error } {
+    let dst = scheme.dst_bytes()
+    match scheme {
+        .Basic | .ProofOfPossession => verify_unchecked_dst(pk, msg, dst, [], sig)?,
+        .MessageAugmentation => {
+            let pk_bytes = pk.to_bytes()
+            verify_unchecked_dst(pk, msg, dst, pk_bytes, sig)?
+        }
+    }
+}
+
+/// Verifies `sig` over `msg` under `pk` with a caller-supplied non-empty `dst` and optional
+/// augmentation prefix `aug` (`CoreVerify`), hashing `aug || msg` to `G2`.
+///
+/// Fails `EmptyDst` when `dst` is empty; DSTs longer than 255 bytes are hashed per RFC 9380 §5.3.3.
+pub fn PublicKey.verify_with_dst(
+    pk: PublicKey,
+    msg: [u8],
+    dst: [u8],
+    aug: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    if dst.len() == 0 {
+        fail Error.EmptyDst
+    }
+    verify_unchecked_dst(pk, msg, dst, aug, sig)?
+}
+
+/// Verifies a proof of possession (`PopVerify`) binding `proof` to `pk` under `DST_POP_PROOF`.
+pub fn PublicKey.pop_verify(pk: PublicKey, proof: ProofOfPossession) -> () needs { BlstSys } fails { Error } {
+    let pk_bytes = pk.to_bytes()
+    let dst = pop_proof_dst_bytes()
+    verify_unchecked_dst(pk, pk_bytes, dst, [], proof.sig)?
+}
+
+priv fn validate_p1_affine(raw: RawP1Affine) -> () needs { BlstSys } fails { Error } {
+    if BlstSys.p1_affine_is_inf(raw) != 0i32 {
+        fail Error.PublicKeyIsInfinity
+    }
+    if BlstSys.p1_affine_in_g1(raw) == 0i32 {
+        fail Error.PointNotInSubgroup
+    }
+}
+
+priv fn verify_unchecked_dst(
+    pk: PublicKey,
+    msg: [u8],
+    dst: [u8],
+    aug: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    pairing_verify_one(pk, msg, dst, aug, sig)?
+}
+
+/// Validated BLS12-381 `G2` signature (guaranteed on-curve, in prime-order `G2`, non-infinity).
+@derive(std.Eq, std.Hash)
+pub struct Signature {
+    priv raw: RawP2Affine,
+}
+
+/// Validates and decodes a 96-byte compressed BLS12-381 `G2` signature.
+///
+/// Enforces exact length, canonical Zcash/IETF compression flags and field coordinates `< p`,
+/// curve equation, non-infinity, and prime-order `G2` subgroup membership.
+pub fn Signature.from_bytes(bytes: [u8]) -> Signature needs { BlstSys } fails { Error } {
+    if bytes.len() != SIGNATURE_LEN {
+        fail Error.InvalidLength { expected: SIGNATURE_LEN, actual: bytes.len() }
+    }
+    if (bytes[0] & 0x80u8) == 0u8 {
+        fail Error.BadEncoding
+    }
+    let raw = raw_p2_affine_zero()
+    let err = BlstSys.p2_uncompress(mut raw, bytes)
+    if err != BLST_SUCCESS {
+        fail error_from_blst(err)
+    }
+    validate_p2_affine(raw)?
+    Signature { raw }
+}
+
+/// Validates and decodes a 192-byte uncompressed BLS12-381 `G2` signature.
+///
+/// Rejects inputs with the compression bit (`0x80`) set so compressed encodings cannot smuggle
+/// trailing bytes into `blst_p2_deserialize`. Enforces non-infinity and `G2` subgroup membership.
+pub fn Signature.from_uncompressed(bytes: [u8]) -> Signature needs { BlstSys } fails { Error } {
+    if bytes.len() != SIGNATURE_UNCOMPRESSED_LEN {
+        fail Error.InvalidLength { expected: SIGNATURE_UNCOMPRESSED_LEN, actual: bytes.len() }
+    }
+    if (bytes[0] & 0x80u8) != 0u8 {
+        fail Error.BadEncoding
+    }
+    let raw = raw_p2_affine_zero()
+    let err = BlstSys.p2_deserialize(mut raw, bytes)
+    if err != BLST_SUCCESS {
+        fail error_from_blst(err)
+    }
+    validate_p2_affine(raw)?
+    Signature { raw }
+}
+
+/// Serializes `sig` in canonical 96-byte compressed Zcash/IETF form.
+pub fn Signature.to_bytes(sig: Signature) -> [u8; 96] needs { BlstSys } {
+    let out: [u8; 96] = [0u8; 96]
+    BlstSys.p2_affine_compress(mut out, sig.raw)
+    out
+}
+
+/// Serializes `sig` in canonical 192-byte uncompressed Zcash/IETF form.
+pub fn Signature.to_uncompressed(sig: Signature) -> [u8; 192] needs { BlstSys } {
+    let out: [u8; 192] = [0u8; 192]
+    BlstSys.p2_affine_serialize(mut out, sig.raw)
+    out
+}
+
+priv fn validate_p2_affine(raw: RawP2Affine) -> () needs { BlstSys } fails { Error } {
+    if BlstSys.p2_affine_is_inf(raw) != 0i32 {
+        fail Error.SignatureIsInfinity
+    }
+    if BlstSys.p2_affine_in_g2(raw) == 0i32 {
+        fail Error.PointNotInSubgroup
+    }
+}
+
+/// Validated BLS12-381 Proof of Possession (`G2` point signed under `DST_POP_PROOF`).
+///
+/// Kept as a distinct type from [[Signature]] so a PoP cannot be confused with a message signature.
+@derive(std.Eq, std.Hash)
+pub struct ProofOfPossession {
+    priv sig: Signature,
+}
+
+/// Validates and decodes a 96-byte compressed proof of possession.
+pub fn ProofOfPossession.from_bytes(bytes: [u8]) -> ProofOfPossession needs { BlstSys } fails { Error } {
+    ProofOfPossession { sig: Signature.from_bytes(bytes)? }
+}
+
+/// Validates and decodes a 192-byte uncompressed proof of possession.
+pub fn ProofOfPossession.from_uncompressed(bytes: [u8]) -> ProofOfPossession needs { BlstSys } fails { Error } {
+    ProofOfPossession { sig: Signature.from_uncompressed(bytes)? }
+}
+
+/// Serializes `proof` in canonical 96-byte compressed form.
+pub fn ProofOfPossession.to_bytes(proof: ProofOfPossession) -> [u8; 96] needs { BlstSys } {
+    proof.sig.to_bytes()
+}
+
+/// Serializes `proof` in canonical 192-byte uncompressed form.
+pub fn ProofOfPossession.to_uncompressed(proof: ProofOfPossession) -> [u8; 192] needs { BlstSys } {
+    proof.sig.to_uncompressed()
+}
+
+/// Incremental `G1` public-key aggregator.
+pub struct AggregatePublicKey {
+    priv point: RawP1,
+    priv count: u64,
+}
+
+/// Creates an empty `AggregatePublicKey` accumulator.
+pub fn AggregatePublicKey.new() -> AggregatePublicKey {
+    AggregatePublicKey { point: raw_p1_zero(), count: 0 }
+}
+
+/// Number of public keys added so far.
+pub fn AggregatePublicKey.len(agg: AggregatePublicKey) -> u64 { agg.count }
+
+/// Returns `true` when no public keys have been added to `agg`.
+pub fn AggregatePublicKey.is_empty(agg: AggregatePublicKey) -> bool { agg.count == 0 }
+
+/// Adds a validated `PublicKey` into `agg`.
+pub fn AggregatePublicKey.add(mut agg: AggregatePublicKey, pk: PublicKey) needs { BlstSys } {
+    if agg.count == 0 {
+        BlstSys.p1_from_affine(mut agg.point, pk.raw)
+    } else {
+        let next = raw_p1_zero()
+        BlstSys.p1_add_or_double_affine(mut next, agg.point, pk.raw)
+        agg.point = next
+    }
+    agg.count += 1
+}
+
+/// Finalizes `agg` into a validated `PublicKey`, failing `EmptyInput` if no keys were added or
+/// `PublicKeyIsInfinity` if the final sum canceled to the identity point (intermediate
+/// cancellation followed by non-canceling keys recovers cleanly).
+pub fn AggregatePublicKey.finish(move agg: AggregatePublicKey) -> PublicKey needs { BlstSys } fails { Error } {
+    if agg.count == 0 {
+        fail Error.EmptyInput
+    }
+    let aff = raw_p1_affine_zero()
+    BlstSys.p1_to_affine(mut aff, agg.point)
+    // Every added PublicKey is already validated in prime-order G1, which is closed under
+    // addition; only cancellation to infinity can occur.
+    if BlstSys.p1_affine_is_inf(aff) != 0i32 {
+        fail Error.PublicKeyIsInfinity
+    }
+    PublicKey { raw: aff }
+}
+
+/// Aggregates a non-empty slice of validated public keys into one `PublicKey`.
+///
+/// Fails `EmptyInput` if `pks` is empty or `PublicKeyIsInfinity` if the sum is the point at infinity.
+pub fn aggregate_public_keys(pks: [PublicKey]) -> PublicKey needs { BlstSys } fails { Error } {
+    if pks.len() == 0 {
+        fail Error.EmptyInput
+    }
+    let agg = AggregatePublicKey.new()
+    for i in 0..pks.len() {
+        agg.add(pks[i])
+    }
+    agg.finish()?
+}
+
+/// Incremental `G2` signature aggregator.
+pub struct AggregateSignature {
+    priv point: RawP2,
+    priv count: u64,
+}
+
+/// Creates an empty `AggregateSignature` accumulator.
+pub fn AggregateSignature.new() -> AggregateSignature {
+    AggregateSignature { point: raw_p2_zero(), count: 0 }
+}
+
+/// Number of signatures added so far.
+pub fn AggregateSignature.len(agg: AggregateSignature) -> u64 { agg.count }
+
+/// Returns `true` when no signatures have been added to `agg`.
+pub fn AggregateSignature.is_empty(agg: AggregateSignature) -> bool { agg.count == 0 }
+
+/// Adds a validated `Signature` into `agg`.
+pub fn AggregateSignature.add(mut agg: AggregateSignature, sig: Signature) needs { BlstSys } {
+    if agg.count == 0 {
+        BlstSys.p2_from_affine(mut agg.point, sig.raw)
+    } else {
+        let next = raw_p2_zero()
+        BlstSys.p2_add_or_double_affine(mut next, agg.point, sig.raw)
+        agg.point = next
+    }
+    agg.count += 1
+}
+
+/// Finalizes `agg` into a validated `Signature`, failing `EmptyInput` if no signatures were added
+/// or `SignatureIsInfinity` if the final sum canceled to the identity point (intermediate
+/// cancellation followed by non-canceling signatures recovers cleanly).
+pub fn AggregateSignature.finish(move agg: AggregateSignature) -> Signature needs { BlstSys } fails { Error } {
+    if agg.count == 0 {
+        fail Error.EmptyInput
+    }
+    let aff = raw_p2_affine_zero()
+    BlstSys.p2_to_affine(mut aff, agg.point)
+    // Every added Signature is already validated in prime-order G2, which is closed under
+    // addition; only cancellation to infinity can occur.
+    if BlstSys.p2_affine_is_inf(aff) != 0i32 {
+        fail Error.SignatureIsInfinity
+    }
+    Signature { raw: aff }
+}
+
+/// Aggregates a non-empty slice of validated signatures into one `Signature` (`Aggregate`).
+///
+/// Fails `EmptyInput` if `sigs` is empty or `SignatureIsInfinity` if the sum is the point at infinity.
+pub fn aggregate_signatures(sigs: [Signature]) -> Signature needs { BlstSys } fails { Error } {
+    if sigs.len() == 0 {
+        fail Error.EmptyInput
+    }
+    let agg = AggregateSignature.new()
+    for i in 0..sigs.len() {
+        agg.add(sigs[i])
+    }
+    agg.finish()?
+}
+
+/// Verifies an aggregate signature over one shared `msg` under `Scheme.ProofOfPossession`
+/// (`FastAggregateVerify`, `draft-irtf-cfrg-bls-signature-05` §3.3.4).
+///
+/// **Security precondition:** To prevent rogue-key attacks, the caller MUST verify a
+/// [[ProofOfPossession]] (`pk.pop_verify(proof)?`) for every key in `pks` before accepting
+/// keys into the signer set.
+pub fn fast_aggregate_verify(pks: [PublicKey], msg: [u8], sig: Signature) -> () needs { BlstSys } fails { Error } {
+    let dst = Scheme.ProofOfPossession.dst_bytes()
+    fast_aggregate_verify_unchecked_dst(pks, msg, dst, sig)?
+}
+
+/// `FastAggregateVerify` with a caller-supplied non-empty domain separation tag `dst`.
+///
+/// Same proof-of-possession precondition as [[fast_aggregate_verify]].
+pub fn fast_aggregate_verify_with_dst(
+    pks: [PublicKey],
+    msg: [u8],
+    dst: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    if dst.len() == 0 {
+        fail Error.EmptyDst
+    }
+    fast_aggregate_verify_unchecked_dst(pks, msg, dst, sig)?
+}
+
+priv fn fast_aggregate_verify_unchecked_dst(
+    pks: [PublicKey],
+    msg: [u8],
+    dst: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    let agg_pk = aggregate_public_keys(pks)?
+    verify_unchecked_dst(agg_pk, msg, dst, [], sig)?
+}
+
+/// Verifies an aggregate signature over `(pks[i], msgs[i])` pairs under the standard IETF `scheme`.
+///
+/// - `Scheme.Basic`: rejects duplicate messages (`Error.DuplicateMessage`) per IETF §3.1.1.
+/// - `Scheme.MessageAugmentation`: prepends each `pks[i].to_bytes()` to `msgs[i]` per IETF §3.2.
+/// - `Scheme.ProofOfPossession`: allows repeated messages assuming each signer's PoP was verified.
+pub fn aggregate_verify(
+    scheme: Scheme,
+    pks: [PublicKey],
+    msgs: [[u8]],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    if pks.len() == 0 {
+        fail Error.EmptyInput
+    }
+    if pks.len() != msgs.len() {
+        fail Error.CountMismatch { public_keys: pks.len(), messages: msgs.len() }
+    }
+    if scheme is .Basic {
+        check_messages_distinct(msgs)?
+    }
+    let dst = scheme.dst_bytes()
+    let augment = scheme is .MessageAugmentation
+    pairing_aggregate_verify(pks, msgs, dst, augment, sig)?
+}
+
+/// Core multi-pairing aggregate verification (`CoreAggregateVerify`) with a caller-supplied
+/// non-empty `dst`.
+///
+/// Does not enforce message distinctness or proof-of-possession checks; callers using a custom
+/// DST must apply an appropriate rogue-key defense (distinct messages, message augmentation, or
+/// verified proofs of possession).
+pub fn core_aggregate_verify_with_dst(
+    pks: [PublicKey],
+    msgs: [[u8]],
+    dst: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    if dst.len() == 0 {
+        fail Error.EmptyDst
+    }
+    if pks.len() == 0 {
+        fail Error.EmptyInput
+    }
+    if pks.len() != msgs.len() {
+        fail Error.CountMismatch { public_keys: pks.len(), messages: msgs.len() }
+    }
+    pairing_aggregate_verify(pks, msgs, dst, false, sig)?
+}
+
+/// Stack index-array ceiling for zero-allocation `check_messages_distinct` (`n <= 64`).
+priv const DISTINCT_STACK_MAX: u64 = 64
+
+/// Stack `blst_pairing` buffer capacity in 64-bit words (4,096 B, covering standard `blst`'s
+/// 3,192 B = 399 words with zero heap allocation; larger custom builds fall back to `Vec<u64>`).
+priv const PAIRING_STACK_WORDS: u64 = 512
+
+/// Checks that all messages in `msgs` are pairwise distinct via `O(n log n)` unstable index
+/// sorting, avoiding HashDoS on untrusted inputs and avoiding copying message payloads.
+/// Uses zero heap allocations for `n <= 64`.
+priv fn check_messages_distinct(msgs: [[u8]]) -> () fails { Error } {
+    let n = msgs.len()
+    if n <= 1 {
+        return
+    }
+    if n == 2 {
+        if std.slice.cmp(msgs[0], msgs[1]) is Ordering.Equal {
+            fail Error.DuplicateMessage
+        }
+        return
+    }
+    if n <= DISTINCT_STACK_MAX {
+        let order: [u64; 64] = [0u64; 64]
+        for i in 0..n {
+            order[i] = i
+        }
+        check_order_distinct(msgs, mut order[0..n])?
+    } else {
+        let order: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            order.push(i)
+        }
+        check_order_distinct(msgs, mut order.slice_mut(0, n))?
+    }
+}
+
+priv fn check_order_distinct(msgs: [[u8]], mut order: [u64]) -> () fails { Error } {
+    std.slice.sort_unstable_by(mut order, |a: u64, b: u64| std.slice.cmp(msgs[a], msgs[b]))
+    for i in 1..order.len() {
+        if std.slice.cmp(msgs[order[i - 1]], msgs[order[i]]) is Ordering.Equal {
+            fail Error.DuplicateMessage
+        }
+    }
+}
+
+/// Runs a scoped `blst_pairing` lifecycle (`init` -> `feed` -> `commit` -> `finalverify`).
+/// The `ctx` buffer never escapes this frame, so the borrowed `dst` slice stored by
+/// `blst_pairing_init` remains valid throughout. Uses a stack buffer (zero heap allocations) for
+/// standard `blst` builds (`blst_pairing_sizeof() <= 4096`) and falls back to `Vec<u64>` otherwise.
+priv fn pairing_finalize(mut ctx: [u64], err: u32) -> () needs { BlstSys } fails { Error } {
+    if err != BLST_SUCCESS {
+        fail error_from_blst(err)
+    }
+    BlstSys.pairing_commit(mut ctx)
+    let no_gtsig: Option<[u64]> = .None
+    if BlstSys.pairing_finalverify(ctx, no_gtsig) == 0i32 {
+        fail Error.VerificationFailed
+    }
+}
+
+priv fn run_pairing(
+    dst: [u8],
+    feed: |mut [u64]| -> u32,
+) -> () needs { BlstSys } fails { Error } {
+    let ctx_words = (BlstSys.pairing_sizeof().to_u64() + 7) / 8
+    if ctx_words <= PAIRING_STACK_WORDS {
+        let ctx: [u64; 512] = [0u64; 512]
+        BlstSys.pairing_init(mut ctx[0..ctx_words], 1i32, dst)
+        let err = feed(mut ctx[0..ctx_words])
+        pairing_finalize(mut ctx[0..ctx_words], err)?
+    } else {
+        let ctx: Vec<u64> = Vec.with_capacity(ctx_words)
+        for _ in 0..ctx_words {
+            ctx.push(0u64)
+        }
+        BlstSys.pairing_init(mut ctx.slice_mut(0, ctx_words), 1i32, dst)
+        let err = feed(mut ctx.slice_mut(0, ctx_words))
+        pairing_finalize(mut ctx.slice_mut(0, ctx_words), err)?
+    }
+}
+
+/// Runs a scoped single-pair `blst_pairing` verification on already-validated `pk` and `sig`.
+/// Skips redundant subgroup checks (enforced on construction) while `blst` still checks non-infinity.
+priv fn pairing_verify_one(
+    pk: PublicKey,
+    msg: [u8],
+    dst: [u8],
+    aug: [u8],
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    run_pairing(dst, |mut ctx: [u64]| -> u32 {
+        let no_chk = std.ffi.CSize.from_u64(0)
+        let sig_opt: Option<[u64]> = .Some(sig.raw.words)
+        BlstSys.pairing_chk_n_aggr_pk_in_g1(mut ctx, pk.raw, no_chk, sig_opt, no_chk, msg, aug)
+    })?
+}
+
+/// Runs a scoped `blst_pairing` multi-pairing verification on already-validated `pks` and `sig`.
+priv fn pairing_aggregate_verify(
+    pks: [PublicKey],
+    msgs: [[u8]],
+    dst: [u8],
+    augment_with_pk: bool,
+    sig: Signature,
+) -> () needs { BlstSys } fails { Error } {
+    run_pairing(dst, |mut ctx: [u64]| -> u32 {
+        let no_chk = std.ffi.CSize.from_u64(0)
+        for i in 0..pks.len() {
+            let sig_opt: Option<[u64]> = if i == 0 { .Some(sig.raw.words) } else { .None }
+            let err = if augment_with_pk {
+                let pk_bytes = pks[i].to_bytes()
+                BlstSys.pairing_chk_n_aggr_pk_in_g1(mut ctx, pks[i].raw, no_chk, sig_opt, no_chk, msgs[i], pk_bytes)
+            } else {
+                BlstSys.pairing_chk_n_aggr_pk_in_g1(mut ctx, pks[i].raw, no_chk, sig_opt, no_chk, msgs[i], [])
+            }
+            if err != BLST_SUCCESS {
+                return err
+            }
+        }
+        BLST_SUCCESS
+    })?
+}

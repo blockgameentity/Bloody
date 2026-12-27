@@ -1,0 +1,393 @@
+/// Canonical, deterministic index over a checkout's sealed declarations.
+///
+/// `checkout_index_build` indexes public names, private sibling candidates,
+/// dot-member buckets, `lineage -> row`, and `path -> rows`, and
+/// `checkout_index_freeze` emits a canonical packed `FrozenCheckoutIndex`
+/// backed by `FrozenLookup` slabs. `compiler/drive/` binds directly against
+/// `FrozenCheckoutIndex` through `checkout_bind_indexed`,
+/// `checkout_bind_admit_added_indexed`, and `checkout_bind_finish_frozen`
+/// without scanning untouched rows.
+///
+/// Every lookup matches the streaming `CheckoutBind.include` path in ascending
+/// `row` order (highest `row` wins on duplicate public or `(pkg, ns, short)`
+/// private keys).
+namespace blood.ingest;
+
+/// Domain tag for the whole-index authentication digest.
+pub const CHECKOUT_INDEX_DOMAIN: str = "b2.ingest.checkout-index.v1"
+
+/// Domain tag for each file's canonical entry digest inside `CheckoutIndex`.
+pub const CHECKOUT_INDEX_FILE_DOMAIN: str = "b2.ingest.checkout-index-file.v1"
+
+/// Precomputed digest of `CheckoutIndex {}` (BLAKE3 `derive_key` under
+/// `CHECKOUT_INDEX_DOMAIN` over the packed `0u64` file count `[0u8]`), avoiding per-parse
+/// hasher setup and scratch allocation when validating an empty index (`Blake3.finish` calls
+/// `volatile_zero` and is not const-evaluable). Verified in `checkout_index_tests.blood`.
+priv const EMPTY_CHECKOUT_INDEX_DIGEST: blood.Hash = blood.Hash {
+    a: 0x8282196646477fe3u64,
+    b: 0x4c910243cb2c9242u64,
+    c: 0xddf1ac9195c38953u64,
+    d: 0x2d28774957746be5u64,
+}
+
+/// Qualified `(ns, name)` pair keeping a declaration's namespace split intact,
+/// so a dotted test leaf never collides with a nested namespace.
+@derive(Eq, Ord, std.Hash, bind.Pack)
+pub struct CatalogName {
+    ns: str
+    name: str
+}
+
+/// One sealed declaration row indexed by `CheckoutIndex`.
+@derive(Eq, bind.Pack)
+pub struct CheckoutEntry {
+    row: u64
+    key: BindKey
+    stored: str
+    path: str
+    lineage: Lineage
+    file_only: bool = false
+}
+
+/// One private sibling candidate retained under its `(ns, name)` bucket.
+@derive(Eq, bind.Pack)
+pub struct CheckoutPriv {
+    row: u64
+    unit_path: str
+    path: str
+    lineage: Lineage
+    file_only: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct PublicSlot {
+    row: u64
+    lineage: Lineage
+}
+
+/// Builder index of sealed checkout declarations, frozen into `FrozenCheckoutIndex`.
+pub struct CheckoutIndex {
+    /// Declarations stored contiguously; `by_file`, `privs`, and `dots` hold indices into `rows`
+    /// sorted by ascending `CheckoutEntry.row`, while `by_lineage` maps to `CheckoutEntry.row`.
+    priv rows: Vec<CheckoutEntry> = []
+    priv by_lineage: Map<Lineage, u64> = Map.new()
+    priv by_file: Map<str, Vec<u64>> = Map.new()
+    /// Highest-`row` live public entry per `CatalogName`.
+    priv public: Map<CatalogName, PublicSlot> = Map.new()
+    priv privs: Map<CatalogName, Vec<u64>> = Map.new()
+    priv dots: Map<str, Vec<u64>> = Map.new()
+}
+
+/// Inline `bind.Pack` record cost matching the 7 wire fields of `FrozenCheckoutIndex`:
+/// `1 (struct) + 1 (u64) + 5 (Hash) + 5 * FROZEN_LOOKUP_PACK_COST = 62`.
+priv const FROZEN_CHECKOUT_PACK_COST: u64 = 1u64 + 1u64 + 5u64 + 5u64 * FROZEN_LOOKUP_PACK_COST
+
+@derive(Eq)
+priv struct FrozenCheckoutSpans {
+    payload_lo: u64 = 0u64
+    payload_hi: u64 = 0u64
+    public: FrozenLookupSpan = FrozenLookupSpan {}
+    privs: FrozenLookupSpan = FrozenLookupSpan {}
+    dots: FrozenLookupSpan = FrozenLookupSpan {}
+    by_lineage: FrozenLookupSpan = FrozenLookupSpan {}
+    by_file: FrozenLookupSpan = FrozenLookupSpan {}
+}
+
+priv enum FrozenCheckoutStorage {
+    Owned
+    Backed {
+        backing: std.MmapTableBacking
+        spans: FrozenCheckoutSpans
+    }
+}
+
+/// Canonical, immutable snapshot of a `CheckoutIndex` stored either as five owned
+/// `FrozenLookup` byte slabs or as validated byte spans inside a shared `std.MmapTableBacking`
+/// (OS `ReadView` or single in-memory `Bytes` buffer) without copying the ten slabs.
+pub struct FrozenCheckoutIndex {
+    priv count: u64 = 0
+    priv digest_hash: blood.Hash = blood.zero_hash()
+    priv public: FrozenLookup<CatalogName, Lineage> = FrozenLookup {}
+    priv privs: FrozenLookup<CatalogName, Vec<CheckoutPriv>> = FrozenLookup {}
+    priv dots: FrozenLookup<str, Vec<str>> = FrozenLookup {}
+    priv by_lineage: FrozenLookup<Lineage, u64> = FrozenLookup {}
+    priv by_file: FrozenLookup<str, Vec<CheckoutEntry>> = FrozenLookup {}
+    priv storage: FrozenCheckoutStorage = .Owned
+    priv auth: ChunkAuth = ChunkAuth.empty()
+}
+
+priv fn frozen_lookup_slab<K, V>(t: FrozenLookup<K, V>, is_rows: bool) -> [u8] from { t } {
+    if is_rows { t.rows.view_of() } else { t.slots.view_of() }
+}
+
+/// Return raw slab `idx` of an owned `FrozenCheckoutIndex` in `bind.Pack` order (`slots` then `rows`
+/// for `public`, `privs`, `dots`, `by_lineage`, `by_file`). `checkout_index_tests.blood`
+/// exhaustively destructures owned `FrozenCheckoutIndex` and `FrozenLookup` values so adding a
+/// field or table fails to compile until framing is updated (borrowed non-`Copy` structs cannot be
+/// destructured in place here).
+priv fn frozen_checkout_owned_slab(f: FrozenCheckoutIndex, idx: u64) -> Option<[u8]> from { f } {
+    if !(f.storage is .Owned) { return .None }
+    let is_rows = (idx & 1u64) == 1u64
+    match idx >> 1u64 {
+        0u64 => .Some(frozen_lookup_slab(f.public, is_rows))
+        1u64 => .Some(frozen_lookup_slab(f.privs, is_rows))
+        2u64 => .Some(frozen_lookup_slab(f.dots, is_rows))
+        3u64 => .Some(frozen_lookup_slab(f.by_lineage, is_rows))
+        4u64 => .Some(frozen_lookup_slab(f.by_file, is_rows))
+        _ => .None
+    }
+}
+
+priv fn frozen_checkout_pack_seg_header(f: FrozenCheckoutIndex, idx: u64, slab_len: u64, mut out: buf<u8>) {
+    if idx == 0u64 {
+        bind.Pack.pack(f.count, mut out)
+        bind.Pack.pack(f.digest_hash, mut out)
+    }
+    bind.Pack.pack(slab_len, mut out)
+}
+
+/// Clear `header`, write the `bind.Pack` framing bytes for segment `idx` of an owned index into
+/// `header`, and return the borrowed raw byte slab that immediately follows it. Returns `.None`
+/// past the last segment or when `f` is externally backed (`idx == 0` is always `.Some` for an
+/// owned index, even when empty, so `.None` at `idx == 0` means externally backed). Concatenating
+/// `header` then the returned slice for `idx = 0, 1, ...` until `.None` is byte-identical to
+/// `bind.Pack.pack(f, ...)`.
+pub fn FrozenCheckoutIndex.owned_pack_segment(
+    f: FrozenCheckoutIndex,
+    idx: u64,
+    mut header: Vec<u8>,
+) -> Option<[u8]> from { f } {
+    header.clear()
+    let slab = frozen_checkout_owned_slab(f, idx)?
+    frozen_checkout_pack_seg_header(f, idx, slab.len(), mut header.items)
+    .Some(slab)
+}
+
+impl bind.Pack for FrozenCheckoutIndex {
+    fn pack(x: Self, mut out: buf<u8>) {
+        match x.storage {
+            .Owned => {
+                let idx = 0u64
+                while frozen_checkout_owned_slab(x, idx) is .Some(slab) {
+                    let sl = slab.len()
+                    frozen_checkout_pack_seg_header(x, idx, sl, mut out)
+                    if sl > 0u64 {
+                        let used = out.len()
+                        out.reserve(sl)
+                        out.copy_from_slice(used, slab, 0u64, sl)
+                    }
+                    idx += 1u64
+                }
+            }
+            .Backed { backing, spans } => {
+                let len = spans.payload_hi - spans.payload_lo
+                if len == 0u64 { return }
+                match backing {
+                    .Mem { bytes } => {
+                        let used = out.len()
+                        out.reserve(len)
+                        out.copy_from_slice(used, bytes.view_of(), spans.payload_lo, len)
+                    }
+                    .Mapped { rv } => {
+                        let chunk_cap = std.num.min<u64>(len, 65536u64)
+                        let scratch = Vec.filled<u8>(chunk_cap, 0u8)
+                        let off = 0u64
+                        out.reserve(len)
+                        while off < len {
+                            let take = std.num.min<u64>(len - off, chunk_cap)
+                            assert x.auth.verify_range(rv, spans.payload_lo + off, take)
+                            let ok = {
+                                let dst: [u8] = scratch.items.slice_u8_mut(0u64, take)
+                                rv.read_into(spans.payload_lo + off, mut dst)
+                            }
+                            assert ok
+                            let used = out.len()
+                            out.copy_from_slice(used, scratch.view_of(), 0u64, take)
+                            off += take
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> FrozenCheckoutIndex fails { std.Malformed } {
+        bind.enter_record(mut r, FROZEN_CHECKOUT_PACK_COST)?
+        defer bind.leave(mut r)
+        let count: u64 = bind.Pack.unpack(bytes, mut r)?
+        let digest_hash: blood.Hash = bind.Pack.unpack(bytes, mut r)?
+        let public: FrozenLookup<CatalogName, Lineage> = bind.Pack.unpack(bytes, mut r)?
+        let privs: FrozenLookup<CatalogName, Vec<CheckoutPriv>> = bind.Pack.unpack(bytes, mut r)?
+        let dots: FrozenLookup<str, Vec<str>> = bind.Pack.unpack(bytes, mut r)?
+        let by_lineage: FrozenLookup<Lineage, u64> = bind.Pack.unpack(bytes, mut r)?
+        let by_file: FrozenLookup<str, Vec<CheckoutEntry>> = bind.Pack.unpack(bytes, mut r)?
+        FrozenCheckoutIndex { count, digest_hash, public, privs, dots, by_lineage, by_file, storage: .Owned }
+    }
+}
+
+/// Build a `CheckoutIndex` from `entries`, returning `.None` if any two entries
+/// share a `row` or a `lineage`.
+pub fn checkout_index_build(move entries: Vec<CheckoutEntry>) -> Option<CheckoutIndex> {
+    let n = entries.len()
+    let ix = CheckoutIndex {}
+    if n == 0u64 { return .Some(move ix) }
+    ix.by_lineage.reserve(n)
+    ix.public.reserve(n)
+    ix.by_file.reserve(n / 16u64 + 8u64)
+    ix.privs.reserve(n / 4u64 + 8u64)
+    ix.dots.reserve(n / 4u64 + 8u64)
+    let dense = for i in 0..n {
+        if entries[i].row != i { break false }
+    } else { true }
+    if dense {
+        let last_fi = 0u64
+        for i in 0..n {
+            if !index_entry_dense(mut ix, entries[i], i, mut last_fi) { return .None }
+        }
+    } else {
+        let seen_rows: Set<u64> = Set.with_capacity(n)
+        let view = entries.view_of()
+        for i in 0..n {
+            if !seen_rows.insert(view[i].row) || !index_entry_sparse(mut ix, view, i) { return .None }
+        }
+    }
+    ix.rows = move entries
+    .Some(move ix)
+}
+
+priv fn index_range(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// `by_file` indices in ascending path order.
+priv fn checkout_file_order(ix: CheckoutIndex) -> Vec<u64> {
+    let order = index_range(ix.by_file.len())
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { ix.by_file.keys.get(a).cmp(ix.by_file.keys.get(b)) })
+    order
+}
+
+/// Begin a canonical whole-index digest by hashing the packed `file_count` under
+/// `CHECKOUT_INDEX_DOMAIN`, reusing `buf` as scratch.
+priv fn checkout_digest_begin(file_count: u64, mut buf: Vec<u8>) -> std.hash.Blake3 {
+    let hasher = std.hash.Blake3.derive_key(CHECKOUT_INDEX_DOMAIN)
+    buf.clear()
+    bind.Pack.pack(file_count, mut buf.items)
+    hasher.update(buf.view_of())
+    hasher
+}
+
+/// Append one `(path, digest)` pair in ascending path order to an outer checkout-index digest,
+/// reusing `buf` as scratch.
+priv fn checkout_digest_push_file(mut hasher: std.hash.Blake3, path: str, digest: blood.Hash, mut buf: Vec<u8>) {
+    buf.clear()
+    bind.Pack.pack(path, mut buf.items)
+    bind.Pack.pack(digest, mut buf.items)
+    hasher.update(buf.view_of())
+}
+
+/// Packs a file's `Vec<CheckoutEntry>` value bytes (length then entries in ascending `row`
+/// order) straight into `out` and digests those exact bytes with `file_hasher` (reset before
+/// use) so each entry packs once with no intermediate cloning `Vec`.
+priv fn pack_file_entries(rows: [CheckoutEntry], ids: [u64], mut out: buf<u8>, mut file_hasher: std.hash.Blake3) -> blood.Hash {
+    let start = out.len()
+    bind.Pack.pack(ids.len(), mut out)
+    for idx in ids {
+        bind.Pack.pack(rows[idx], mut out)
+    }
+    file_hasher.reset()
+    file_hasher.update(out.view_of()[start..out.len()])
+    blood.hash_from_bytes(file_hasher.finish())
+}
+
+/// Indexes dense entry `i` (where `e.row == i`, arriving in strictly ascending order), or
+/// returns false on a duplicate `lineage`; the caller then drops `ix`, so no rollback is needed.
+priv fn index_entry_dense(mut ix: CheckoutIndex, e: CheckoutEntry, i: u64, mut last_fi: u64) -> bool {
+    let lin = e.lineage
+    let lins = ix.by_lineage.len()
+    ix.by_lineage.insert(lin, i)
+    if ix.by_lineage.len() == lins { return false }
+    let fi = if ix.by_file.len() > 0u64 && ix.by_file.keys.get(last_fi) == e.path {
+        last_fi
+    } else {
+        let next = ix.by_file.ensure_str<Vec<u64>>(e.path, [])
+        last_fi = next
+        next
+    }
+    ix.by_file.with_value_mut(fi, |mut xs| { xs.push(i) })
+    match e.key {
+        .Impl { .. } => ()
+        .Item { scope: .Private { .. }, ns, name } => {
+            let key = CatalogName { ns: ns.clone(), name: name.clone() }
+            let pi = ix.privs.ensure(move key, [])
+            ix.privs.with_value_mut(pi, |mut xs| { xs.push(i) })
+        }
+        .Item { scope: .Public, ns, name } => {
+            let key = CatalogName { ns: ns.clone(), name: name.clone() }
+            ix.public.insert(move key, PublicSlot { row: i, lineage: lin })
+            if ns != "" {
+                let di = ix.dots.ensure_str<Vec<u64>>(name, [])
+                ix.dots.with_value_mut(di, |mut xs| { xs.push(i) })
+            }
+        }
+    }
+    true
+}
+
+/// Indexes sparse or out-of-order entry `entries[idx]` (whose `row` was already checked unique),
+/// returning false on a duplicate `lineage`; the caller then drops `ix`.
+priv fn index_entry_sparse(mut ix: CheckoutIndex, entries: [CheckoutEntry], idx: u64) -> bool {
+    let e = entries[idx]
+    let row = e.row
+    let lin = e.lineage
+    let lins = ix.by_lineage.len()
+    ix.by_lineage.insert(lin, row)
+    if ix.by_lineage.len() == lins { return false }
+    let fi = ix.by_file.ensure_str<Vec<u64>>(e.path, [])
+    ix.by_file.with_value_mut(fi, |mut xs| { insert_sorted_row_idx(mut xs, entries, idx) })
+    match e.key {
+        .Impl { .. } => ()
+        .Item { scope: .Private { .. }, ns, name } => {
+            let key = CatalogName { ns: ns.clone(), name: name.clone() }
+            let pi = ix.privs.ensure(move key, [])
+            ix.privs.with_value_mut(pi, |mut xs| { insert_sorted_row_idx(mut xs, entries, idx) })
+        }
+        .Item { scope: .Public, ns, name } => {
+            let key = CatalogName { ns: ns.clone(), name: name.clone() }
+            insert_public_row(mut ix.public, move key, PublicSlot { row, lineage: lin })
+            if ns != "" {
+                let di = ix.dots.ensure_str<Vec<u64>>(name, [])
+                ix.dots.with_value_mut(di, |mut xs| { insert_sorted_row_idx(mut xs, entries, idx) })
+            }
+        }
+    }
+    true
+}
+
+priv fn insert_public_row(mut public: Map<CatalogName, PublicSlot>, move key: CatalogName, slot: PublicSlot) {
+    if public.index_of_opt(key) is .Some(pi) && slot.row <= public.values.get(pi).row { return }
+    public.insert(move key, slot)
+}
+
+priv fn lower_bound_row_idx(xs: Vec<u64>, entries: [CheckoutEntry], row: u64) -> u64 {
+    loop (lo: u64 = 0u64, hi: u64 = xs.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2u64
+        if entries[xs[mid]].row < row { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+}
+
+priv fn insert_sorted_row_idx(mut xs: Vec<u64>, entries: [CheckoutEntry], idx: u64) {
+    let row = entries[idx].row
+    let n = xs.len()
+    if n == 0u64 || entries[xs[n - 1u64]].row < row { xs.push(idx); return }
+    let at = lower_bound_row_idx(xs, entries, row)
+    if at < n && entries[xs[at]].row == row { return }
+    xs.push(0u64)
+    let i = n
+    while i > at {
+        xs[i] = xs[i - 1u64]
+        i -= 1u64
+    }
+    xs[at] = idx
+}

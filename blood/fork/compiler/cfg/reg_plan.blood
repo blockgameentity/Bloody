@@ -1,0 +1,857 @@
+/// Register ownership is computed before writing, including the producer's expansion steps.
+namespace blood.cfg
+
+@derive(Eq, Copy)
+pub enum TempStorage { Bits, Counted }
+
+@derive(Eq, Copy)
+pub enum TempOwn { Plain, Owned, Borrowed { loan: LoanId }, Static }
+
+@derive(Eq, Copy)
+pub struct TempKind { own: TempOwn, storage: TempStorage }
+
+/// Whether `Op.Bind` targeting a register of `kind` reads `plan.release` (only `Counted` `Owned`
+/// targets do; `Bits` always copies and other `Counted` targets use `Read` semantics).
+@inline
+pub fn TempKind.bind_uses_release(kind: TempKind) -> bool {
+    kind.storage is .Counted && kind.own is .Owned
+}
+
+@derive(Eq, Copy)
+pub struct TempFlags { kind: TempKind, needs_zero: bool }
+
+/// Expansion registers follow graph temps in the same TempId space. `ty` indexes `WriteEnv.types`
+/// (which also carries lowering-synthesized types appended past `g.types.nodes.len()`), so it is
+/// bounds-checked via `write_type` in `emit_bir_core` rather than against `g.types.nodes`.
+@derive(Eq, Copy)
+pub struct ExpansionTemp { ty: blood.TyId, kind: TempKind }
+
+@derive(Eq)
+pub struct TempOperands { reads: Vec<TempId> = [], def: Option<TempId> = Option.None }
+
+/// What one expanded BIR step does to slot fullness, emitted alongside TempOperands
+/// so slot planning never reconstructs instruction positions by arithmetic.
+@derive(Eq, Copy)
+pub enum StepEffect {
+    None
+    OpTouches
+    OpTakes
+    FillSlot { slot: u32 }
+    DropSlot { slot: u32 }
+}
+
+/// The exact instruction order replacing one graph op. The producer fixes this before planning.
+@derive(Eq)
+pub struct TempExpansion { op: OpId, steps: Vec<TempOperands> }
+
+@derive(Eq)
+pub struct TempLayout {
+    kinds: Vec<TempKind> = []
+    extra: Vec<ExpansionTemp> = []
+    expansions: Vec<TempExpansion> = []
+}
+
+@derive(Eq)
+pub struct OpTempPlan {
+    dead_uses: Vec<TempId> = []
+    single_use_dead: Vec<TempId> = []
+    unused_def: Option<TempId> = Option.None
+}
+
+/// Entry steps materialize Catch.error before the block's graph ops.
+@derive(Eq)
+pub struct BlockTempPlan { dead_on_entry: Vec<TempId> = [], entry: Vec<OpTempPlan> = [], term_kill: Option<TempId> = Option.None }
+
+@derive(Eq)
+pub struct TempPlan {
+    layout: TempLayout = TempLayout {}
+    flags: Vec<TempFlags> = []
+    /// OpId, then expansion-step order; an unexpanded op has one step (zero for `ScopeEnd` and `SpliceMut` markers).
+    ops: Vec<Vec<OpTempPlan>> = []
+    blocks: Vec<BlockTempPlan> = []
+    seal: u64 = 0
+}
+
+/// A static or loaned register is released without a count drop; its own says so.
+pub fn TempKind.borrowed(k: TempKind) -> bool { k.own is TempOwn.Static || k.own is TempOwn.Borrowed }
+
+/// What reads a role's temps: `temp_operands`' row and the plan's flat CSR, one projection each.
+priv trait TempReads {
+    fn read(mut s: Self, t: TempId)
+    fn def(mut s: Self, t: TempId)
+}
+
+/// The temps a place reads: a temp root, and each element index on its path.
+priv fn temp_place_into<S: TempReads>(g: Cfg, place: PlaceId, mut s: S) {
+    let pi = blood.Ordinal.index(place)
+    if g.places.rows[pi].root is Root.Temp { temp } { TempReads.read(mut s, temp) }
+    let sn = g.places.rows[pi].steps.len()
+    for si in 0..sn { if g.places.rows[pi].steps[si] is Step.Element { at } { TempReads.read(mut s, at) } }
+}
+
+/// The one temp projection of an operand role (`Cfg.each_role`): a site or place reads its
+/// place's temps, a defined temp is the def, any other temp is read, a local names no temp.
+priv fn temp_role<S: TempReads>(g: Cfg, r: Role, mut s: S) {
+    match r {
+        Role.AsWritten { site } => temp_place_into(g, g.use_site(site).place, mut s)
+        Role.Stated { touch } => match touch.operand {
+            Operand.Temp { temp } => if touch.access is Access.Define { TempReads.def(mut s, temp) } else { TempReads.read(mut s, temp) }
+            Operand.Site { site } => temp_place_into(g, g.use_site(site).place, mut s)
+            Operand.Place { place } => temp_place_into(g, place, mut s)
+            Operand.Local => ()
+        }
+    }
+}
+
+priv struct TempPlaceReads { priv reads: Vec<TempId> }
+impl TempReads for TempPlaceReads {
+    fn read(mut s: Self, t: TempId) { s.reads.push(t) }
+    fn def(mut s: Self, _t: TempId) {}
+}
+
+pub fn temp_place_reads(g: Cfg, place: PlaceId) -> Vec<TempId> {
+    let out = TempPlaceReads { reads: [] }
+    temp_place_into(g, place, mut out)
+    out.reads
+}
+
+impl TempReads for TempOperands {
+    fn read(mut s: Self, t: TempId) { s.reads.push(t) }
+    fn def(mut s: Self, t: TempId) { s.def = Option.Some(t) }
+}
+impl RoleSink for TempOperands { fn role(mut s: Self, g: Cfg, r: Role) { temp_role(g, r, mut s) } }
+
+/// The operand temps of `op` in touch order and the temp it defines: `Cfg.each_role`'s rows read
+/// straight into the row the fixpoints walk, with no touch row built to walk them again.
+pub fn temp_operands(g: Cfg, op: Op) -> TempOperands {
+    let out = TempOperands {}
+    Cfg.each_role<TempOperands>(g, op, mut out)
+    out
+}
+
+@inline
+pub fn temp_term(term: Term) -> Option<TempId> {
+    match term {
+        Term.Branch { cond, .. } => Option.Some(cond)
+        Term.Switch { on, .. } => Option.Some(on)
+        Term.Return { value } => Option.Some(value)
+        Term.Raise { value, .. } => Option.Some(value)
+        Term.Nonlocal { value, .. } => value
+        Term.Goto | Term.Fallible | Term.Unreachable | Term.Trap | Term.Interrupt | Term.Open => Option.None
+    }
+}
+
+priv struct TempCsr {
+    priv step_off: Vec<u32>
+    priv step_def: Vec<u32>
+    priv read_off: Vec<u32>
+    priv read_ids: Vec<u32>
+}
+
+/// A graph op's step: its reads appended to `read_ids`, its def pushed as the step's `step_def`.
+impl TempReads for TempCsr {
+    fn read(mut c: Self, t: TempId) { c.read_ids.push(blood.Ordinal.index(t).to_u32()) }
+    fn def(mut c: Self, t: TempId) { c.step_def.push(blood.Ordinal.index(t).to_u32()) }
+}
+impl RoleSink for TempCsr { fn role(mut c: Self, g: Cfg, r: Role) { temp_role(g, r, mut c) } }
+
+priv fn temp_build_csr(g: Cfg, layout: TempLayout) -> TempCsr {
+    let nops = g.ops.rows.len()
+    let nexp = layout.expansions.len()
+    let exp_at: Vec<u32> = []
+    let est_steps = nops
+    if nexp != 0 {
+        exp_at = Vec.filled(nops, std.u32.MAX)
+        for ei in 0..nexp {
+            let oi = blood.Ordinal.index(layout.expansions[ei].op)
+            exp_at[oi] = ei.to_u32()
+            est_steps += layout.expansions[ei].steps.len()
+        }
+    }
+    let c = TempCsr {
+        step_off: Vec.with_capacity<u32>(nops + 1), step_def: Vec.with_capacity<u32>(est_steps),
+        read_off: Vec.with_capacity<u32>(est_steps + 1), read_ids: Vec.with_capacity<u32>(est_steps * 2 + 4)
+    }
+    for oi in 0..nops {
+        c.step_off.push(c.step_def.len().to_u32())
+        if nexp != 0 && exp_at[oi] != std.u32.MAX {
+            let ei = exp_at[oi].to_u64()
+            let ns = layout.expansions[ei].steps.len()
+            for si in 0..ns {
+                c.read_off.push(c.read_ids.len().to_u32())
+                let d = match layout.expansions[ei].steps[si].def { .Some(value) => blood.Ordinal.index(value).to_u32(), .None => std.u32.MAX }
+                c.step_def.push(d)
+                let nr = layout.expansions[ei].steps[si].reads.len()
+                for ri in 0..nr { c.read_ids.push(blood.Ordinal.index(layout.expansions[ei].steps[si].reads[ri]).to_u32()) }
+            }
+        } else if !(g.ops.rows[oi] is Op.ScopeEnd | Op.SpliceMut) {
+            // An ownership marker is not an instruction, so it plans no step:
+            // its `step_off` pair stays empty and the writer's per-op count check reads 0 == 0.
+            c.read_off.push(c.read_ids.len().to_u32())
+            let defs = c.step_def.len()
+            Cfg.each_role<TempCsr>(g, g.ops.rows[oi], mut c)
+            if c.step_def.len() == defs { c.step_def.push(std.u32.MAX) }
+        }
+    }
+    c.step_off.push(c.step_def.len().to_u32())
+    c.read_off.push(c.read_ids.len().to_u32())
+    c
+}
+
+@inline
+priv fn temp_bit(words: Vec<u64>, base: u64, i: u64) -> bool { ((words[base + i / 64] >> (i % 64)) & 1u64) != 0u64 }
+
+priv fn temp_or_term_exit(term: Term, entry: Vec<u64>, nw: u64, mut after: Vec<u64>) {
+    match term {
+        Term.Goto { to } => { let tb = blood.Ordinal.index(to) * nw; for w in 0..nw { after[w] = after[w] | entry[tb + w] } }
+        Term.Branch { yes, no, .. } => {
+            let ty = blood.Ordinal.index(yes) * nw; let tn = blood.Ordinal.index(no) * nw
+            for w in 0..nw { after[w] = after[w] | entry[ty + w] | entry[tn + w] }
+        }
+        Term.Switch { arms, default, .. } => {
+            for ai in 0..arms.len() { let tb = blood.Ordinal.index(arms[ai].to) * nw; for w in 0..nw { after[w] = after[w] | entry[tb + w] } }
+            if default is .Some(value) { let tb = blood.Ordinal.index(value) * nw; for w in 0..nw { after[w] = after[w] | entry[tb + w] } }
+        }
+        Term.Fallible { ok, failures, interrupt } => {
+            let to = blood.Ordinal.index(ok) * nw; for w in 0..nw { after[w] = after[w] | entry[to + w] }
+            for fi in 0..failures.len() { let tb = blood.Ordinal.index(failures[fi].to) * nw; for w in 0..nw { after[w] = after[w] | entry[tb + w] } }
+            if interrupt is Option.Some(value) { let tb = blood.Ordinal.index(value) * nw; for w in 0..nw { after[w] = after[w] | entry[tb + w] } }
+        }
+        Term.Return | Term.Raise | Term.Unreachable | Term.Trap | Term.Interrupt | Term.Open | Term.Nonlocal => ()
+    }
+}
+
+priv fn temp_or_term_exit1(term: Term, entry: Vec<u64>) -> u64 {
+    match term {
+        Term.Goto { to } => entry[blood.Ordinal.index(to)]
+        Term.Branch { yes, no, .. } => entry[blood.Ordinal.index(yes)] | entry[blood.Ordinal.index(no)]
+        Term.Switch { arms, default, .. } => {
+            let acc = match default { .Some(value) => entry[blood.Ordinal.index(value)], .None => 0u64 }
+            for ai in 0..arms.len() { acc = acc | entry[blood.Ordinal.index(arms[ai].to)] }
+            acc
+        }
+        Term.Fallible { ok, failures, interrupt } => {
+            let acc = entry[blood.Ordinal.index(ok)]
+            for fi in 0..failures.len() { acc = acc | entry[blood.Ordinal.index(failures[fi].to)] }
+            if interrupt is Option.Some(value) { acc = acc | entry[blood.Ordinal.index(value)] }
+            acc
+        }
+        Term.Return | Term.Raise | Term.Unreachable | Term.Trap | Term.Interrupt | Term.Open | Term.Nonlocal => 0u64
+    }
+}
+
+priv fn temp_add_term_bits(mut live: Vec<u64>, term: Term, tracked: Vec<bool>) {
+    if temp_term(term) is .Some(value) { let i = blood.Ordinal.index(value); if tracked[i] { live[i / 64] = live[i / 64] | (1u64 << (i % 64)) } }
+}
+
+priv struct TempPredCsr { priv off: Vec<u32>, priv ids: Vec<u32> }
+
+priv fn temp_pred_push_unique(to: BlockId, bi: u32, off: Vec<u32>, mut cur: Vec<u32>, mut ids: Vec<u32>) {
+    let k = blood.Ordinal.index(to)
+    let lo = off[k].to_u64(); let hi = cur[k].to_u64()
+    for p in lo..hi { if ids[p] == bi { return } }
+    ids[hi] = bi; cur[k] = (hi + 1).to_u32()
+}
+
+priv fn temp_build_preds(g: Cfg) -> TempPredCsr {
+    let n = g.blocks.rows.len()
+    let deg = Vec.filled(n, 0u32)
+    for bi in 0..n {
+        let _ = term_each_target(g.blocks.rows[bi].term) { to => let k = blood.Ordinal.index(to); deg[k] += 1; true }
+    }
+    let off = Vec.with_capacity<u32>(n + 1)
+    let sum: u32 = 0
+    for bi in 0..n { off.push(sum); sum += deg[bi] }
+    off.push(sum)
+    let cur = Vec.with_capacity<u32>(n)
+    for bi in 0..n { cur.push(off[bi]) }
+    let ids = Vec.filled(sum.to_u64(), 0u32)
+    for bi in 0..n {
+        let bu = bi.to_u32()
+        let _ = term_each_target(g.blocks.rows[bi].term) { to => temp_pred_push_unique(to, bu, off, mut cur, mut ids); true }
+    }
+    // Compact duplicates only when any block had parallel edges.
+    let has_dup = for bi in 0..n { if cur[bi] != off[bi + 1] { break true } } else { false }
+    if !has_dup { return TempPredCsr { off, ids } }
+    let off2 = Vec.with_capacity<u32>(n + 1)
+    let ids2 = Vec.with_capacity<u32>(sum.to_u64())
+    for bi in 0..n {
+        off2.push(ids2.len().to_u32())
+        let lo = off[bi].to_u64(); let hi = cur[bi].to_u64()
+        for p in lo..hi { ids2.push(ids[p]) }
+    }
+    off2.push(ids2.len().to_u32())
+    TempPredCsr { off: off2, ids: ids2 }
+}
+
+priv struct TempFlowBits { priv nw: u64, priv entry: Vec<u64>, priv exit: Vec<u64> }
+
+priv fn temp_flow_csr(g: Cfg, csr: TempCsr, entry_def: Vec<u32>, tracked: Vec<bool>, pred: TempPredCsr) -> TempFlowBits {
+    let has_fallible = entry_def.len() != 0
+    let n = g.blocks.rows.len()
+    let nw = (tracked.len() + 63) / 64
+    if nw == 0 { return TempFlowBits { nw: 0, entry: [], exit: [] } }
+    let entry = Vec.filled(n * nw, 0u64)
+    let exit = Vec.filled(n * nw, 0u64)
+    let work = Vec.with_capacity<u64>(n + n / 2 + 4)
+    for rev in 0..n { work.push(n - rev - 1) }
+    let queued = Vec.filled(n, true)
+    let seen = Vec.filled(n, false)
+    if nw == 1 {
+        let tmask: u64 = 0u64
+        for ti in 0..tracked.len() { if tracked[ti] { tmask = tmask | (1u64 << ti) } }
+        let wi: u64 = 0
+        while wi < work.len() {
+            let bi = work[wi]; wi += 1; queued[bi] = false
+            let after = temp_or_term_exit1(g.blocks.rows[bi].term, entry)
+            let exit_changed = exit[bi] != after
+            if exit_changed { exit[bi] = after }
+            if exit_changed || !seen[bi] {
+                seen[bi] = true
+                if temp_term(g.blocks.rows[bi].term) is .Some(value) {
+                    let ti = blood.Ordinal.index(value)
+                    after = after | ((1u64 << ti) & tmask)
+                }
+                let bops_n = g.blocks.rows[bi].ops.len()
+                let back = bops_n
+                while back > 0 {
+                    back -= 1
+                    let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[back])
+                    let slo = csr.step_off[oi].to_u64()
+                    let si = csr.step_off[oi + 1].to_u64()
+                    while si > slo {
+                        si -= 1
+                        let d = csr.step_def[si]
+                        if d != std.u32.MAX { after = after & (std.u64.MAX ^ (1u64 << d.to_u64())) }
+                        let rlo = csr.read_off[si].to_u64(); let rhi = csr.read_off[si + 1].to_u64()
+                        for ri in rlo..rhi {
+                            after = after | ((1u64 << csr.read_ids[ri].to_u64()) & tmask)
+                        }
+                    }
+                }
+                if has_fallible && entry_def[bi] != std.u32.MAX {
+                    after = after & (std.u64.MAX ^ (1u64 << entry_def[bi].to_u64()))
+                }
+                if entry[bi] != after {
+                    entry[bi] = after
+                    let plo = pred.off[bi].to_u64(); let phi = pred.off[bi + 1].to_u64()
+                    for pi in plo..phi {
+                        let p = pred.ids[pi].to_u64()
+                        if !queued[p] { queued[p] = true; work.push(p) }
+                    }
+                }
+            }
+        }
+        return TempFlowBits { nw: 1, entry, exit }
+    }
+    let after = Vec.filled(nw, 0u64)
+    let wi: u64 = 0
+    while wi < work.len() {
+        let bi = work[wi]; wi += 1; queued[bi] = false
+        let base = bi * nw
+        for word in mut after { word = 0u64 }
+        temp_or_term_exit(g.blocks.rows[bi].term, entry, nw, mut after)
+        let exit_changed = false
+        for w in 0..nw { if exit[base + w] != after[w] { exit[base + w] = after[w]; exit_changed = true } }
+        if exit_changed || !seen[bi] {
+            seen[bi] = true
+            temp_add_term_bits(mut after, g.blocks.rows[bi].term, tracked)
+            let back = g.blocks.rows[bi].ops.len()
+            while back > 0 {
+                back -= 1
+                let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[back])
+                let slo = csr.step_off[oi].to_u64()
+                let si = csr.step_off[oi + 1].to_u64()
+                while si > slo {
+                    si -= 1
+                    let d = csr.step_def[si]
+                    if d != std.u32.MAX { let di = d.to_u64(); after[di / 64] = after[di / 64] & (std.u64.MAX ^ (1u64 << (di % 64))) }
+                    let rlo = csr.read_off[si].to_u64(); let rhi = csr.read_off[si + 1].to_u64()
+                    for ri in rlo..rhi {
+                        let id = csr.read_ids[ri].to_u64()
+                        if tracked[id] { after[id / 64] = after[id / 64] | (1u64 << (id % 64)) }
+                    }
+                }
+            }
+            if has_fallible && entry_def[bi] != std.u32.MAX {
+                let di = entry_def[bi].to_u64()
+                after[di / 64] = after[di / 64] & (std.u64.MAX ^ (1u64 << (di % 64)))
+            }
+            let changed = false
+            for w in 0..nw { if entry[base + w] != after[w] { entry[base + w] = after[w]; changed = true } }
+            if changed {
+                let plo = pred.off[bi].to_u64(); let phi = pred.off[bi + 1].to_u64()
+                for pi in plo..phi {
+                    let p = pred.ids[pi].to_u64()
+                    if !queued[p] { queued[p] = true; work.push(p) }
+                }
+            }
+        }
+    }
+    TempFlowBits { nw, entry, exit }
+}
+
+priv fn temp_kills_csr(csr: TempCsr, si: u64, tracked: Vec<bool>, mut after: Vec<u64>) -> OpTempPlan {
+    let row = OpTempPlan {}
+    let d = csr.step_def[si]
+    if d != std.u32.MAX {
+        let di = d.to_u64()
+        let dw = di / 64; let dbit = 1u64 << (di % 64)
+        if tracked[di] && (after[dw] & dbit) == 0u64 { row.unused_def = Option.Some(blood.Ordinal.of(di)) }
+        after[dw] = after[dw] & (std.u64.MAX ^ dbit)
+    }
+    let rlo = csr.read_off[si].to_u64()
+    let rhi = csr.read_off[si + 1].to_u64()
+    let rn = rhi - rlo
+    if rn == 1 {
+        let i = csr.read_ids[rlo].to_u64()
+        if tracked[i] {
+            let rw = i / 64; let rbit = 1u64 << (i % 64)
+            if (after[rw] & rbit) == 0u64 {
+                let tid: TempId = blood.Ordinal.of(i)
+                row.dead_uses.push(tid)
+                row.single_use_dead.push(tid)
+            }
+            after[rw] = after[rw] | rbit
+        }
+        return row
+    }
+    for ri in rlo..rhi {
+        let i = csr.read_ids[ri].to_u64()
+        if tracked[i] && !temp_bit(after, 0, i) {
+            let tid: TempId = blood.Ordinal.of(i)
+            if !row.dead_uses.contains(tid) {
+                row.dead_uses.push(tid)
+                let dup = for rj in (ri + 1)..rhi { if csr.read_ids[rj].to_u64() == i { break true } } else { false }
+                if !dup { row.single_use_dead.push(tid) }
+            }
+        }
+    }
+    for ri in rlo..rhi {
+        let i = csr.read_ids[ri].to_u64()
+        if tracked[i] { after[i / 64] = after[i / 64] | (1u64 << (i % 64)) }
+    }
+    row
+}
+
+@inline
+priv fn temp_mark_defined(d: u32, mut flags: Vec<TempFlags>, mut tracked: Vec<bool>) {
+    if d == std.u32.MAX { return }
+    let di = d.to_u64()
+    flags[di].needs_zero = false
+    if flags[di].kind.storage is TempStorage.Counted { tracked[di] = true }
+}
+
+/// Initial per-temp flags and the subset tracked by register liveness. Only counted temps defined
+/// by an op/expansion step or a catch edge name a BIR register; undefined `Root.Temp` ids are
+/// join-slot storage lowered to `BirSlot`s in `lower_bir` (`cfg_defined_temps`), so tracking them
+/// would emit phantom `dead_uses`, `single_use_dead`, and `dead_on_entry` kills. Their
+/// `TempFlags.kind.storage` stays `Counted` for callers that inspect type storage.
+priv fn temp_flags_and_tracked(layout: TempLayout, csr: TempCsr, entry_def: Vec<u32>) -> (Vec<TempFlags>, Vec<bool>) {
+    let nk = layout.kinds.len()
+    let ne = layout.extra.len()
+    let n = nk + ne
+    let flags = Vec.with_capacity<TempFlags>(n)
+    for i in 0..nk {
+        let kind = layout.kinds[i]
+        flags.push(TempFlags { kind, needs_zero: kind.storage is TempStorage.Counted })
+    }
+    for i in 0..ne {
+        let kind = layout.extra[i].kind
+        flags.push(TempFlags { kind, needs_zero: kind.storage is TempStorage.Counted })
+    }
+    let tracked = Vec.filled(n, false)
+    for si in 0..csr.step_def.len() { temp_mark_defined(csr.step_def[si], mut flags, mut tracked) }
+    for bi in 0..entry_def.len() { temp_mark_defined(entry_def[bi], mut flags, mut tracked) }
+    (flags, tracked)
+}
+
+priv fn temp_entry_bits_csr(bi: u64, pred: TempPredCsr, flow: TempFlowBits, entry: BlockId, mut flags: Vec<TempFlags>) -> BlockTempPlan {
+    let row = BlockTempPlan {}
+    let plo = pred.off[bi].to_u64(); let phi = pred.off[bi + 1].to_u64()
+    if plo == phi || flow.nw == 0 { return row }
+    let is_entry = bi == blood.Ordinal.index(entry); let base = bi * flow.nw
+    for w in 0..flow.nw {
+        let any = 0u64; let all = if is_entry { 0u64 } else { std.u64.MAX }
+        for pi in plo..phi {
+            let pw = flow.exit[pred.ids[pi].to_u64() * flow.nw + w]
+            any = any | pw; all = all & pw
+        }
+        let dead: u64 = any & (std.u64.MAX ^ flow.entry[base + w])
+        while dead != 0u64 {
+            let b = dead.trailing_zeros(); let r = w * 64 + b
+            if r < flags.len() { row.dead_on_entry.push(blood.Ordinal.of(r)); if ((all >> b) & 1u64) == 0u64 { flags[r].needs_zero = true } }
+            dead = dead & (dead - 1u64)
+        }
+    }
+    row
+}
+
+priv fn temp_occurrences(ids: Vec<TempId>, id: TempId) -> u64 {
+    let n: u64 = 0
+    for i in 0..ids.len() { if ids[i] == id { n += 1 } }
+    n
+}
+
+/// Invalid layouts produce an empty, unsealable plan. Kinds come from the producer's type
+/// storage table; Scalar.Text must explicitly be Static and Counted. No writer calls this.
+pub fn plan_temps(g: Cfg, move layout: TempLayout) -> TempPlan {
+    if !planned_graph(g) || !temp_layout_valid_core(g, layout) { return TempPlan {} }
+    let nb = g.blocks.rows.len()
+    let no = g.ops.rows.len()
+    let csr = temp_build_csr(g, layout)
+    let has_fallible = for bi in 0..nb { if g.blocks.rows[bi].term is Term.Fallible { break true } } else { false }
+    let entry_def: Vec<u32> = []
+    if has_fallible {
+        entry_def = Vec.filled(nb, std.u32.MAX)
+        for bi in 0..nb {
+            if g.blocks.rows[bi].term is Term.Fallible { failures, .. } {
+                for fi in 0..failures.len() {
+                    entry_def[blood.Ordinal.index(failures[fi].to)] = blood.Ordinal.index(failures[fi].error).to_u32()
+                }
+            }
+        }
+    }
+    let (flags, tracked) = temp_flags_and_tracked(layout, csr, entry_def)
+    let pred = temp_build_preds(g)
+    let flow = temp_flow_csr(g, csr, entry_def, tracked, pred)
+    let ops = Vec.with_capacity<Vec<OpTempPlan>>(no)
+    for oi in 0..no {
+        let ns = (csr.step_off[oi + 1] - csr.step_off[oi]).to_u64()
+        ops.push(Vec.filled(ns, OpTempPlan {}))
+    }
+    let after = Vec.filled(flow.nw, 0u64)
+    let blocks = Vec.with_capacity<BlockTempPlan>(nb)
+    for bi in 0..nb {
+        let brow = temp_entry_bits_csr(bi, pred, flow, g.entry, mut flags)
+        let base = bi * flow.nw
+        for w in 0..flow.nw { after[w] = flow.exit[base + w] }
+        temp_add_term_bits(mut after, g.blocks.rows[bi].term, tracked)
+        let back = g.blocks.rows[bi].ops.len()
+        while back > 0 {
+            back -= 1
+            let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[back])
+            let slo = csr.step_off[oi].to_u64()
+            let ns = csr.step_off[oi + 1].to_u64() - slo
+            let rev = ns
+            while rev > 0 {
+                rev -= 1
+                ops[oi][rev] = temp_kills_csr(csr, slo + rev, tracked, mut after)
+            }
+        }
+        if has_fallible && entry_def[bi] != std.u32.MAX {
+            let di = entry_def[bi].to_u64()
+            let erow = OpTempPlan {}
+            if tracked[di] && !temp_bit(after, 0, di) { erow.unused_def = Option.Some(blood.Ordinal.of(di)) }
+            after[di / 64] = after[di / 64] & (std.u64.MAX ^ (1u64 << (di % 64)))
+            brow.entry = [erow]
+        }
+        brow.term_kill = match temp_term(g.blocks.rows[bi].term) {
+            .Some(value) => {
+                let ri = blood.Ordinal.index(value)
+                if ri < tracked.len() && tracked[ri] && !temp_bit(flow.exit, base, ri) { Option.Some(value) } else { Option.None }
+            }
+            .None => Option.None
+        }
+        blocks.push(brow)
+    }
+    let tp = TempPlan { layout, flags, ops, blocks, seal: 0 }
+    tp.seal = temp_plan_seal(g, tp)
+    tp
+}
+
+priv fn seal_mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(std.hash.FNV_PRIME) }
+
+priv fn seal_opt_temp(h: u64, t: Option<TempId>) -> u64 {
+    match t { .Some(value) => seal_mix(seal_mix(h, 1), blood.Ordinal.index(value)), .None => seal_mix(h, 0) }
+}
+
+/// The own tag every seal and layout digest spells the same way.
+priv fn temp_own_tag(own: TempOwn) -> u64 {
+    match own { TempOwn.Plain => 1, TempOwn.Owned => 2, TempOwn.Static => 3, TempOwn.Borrowed { loan } => 4 + blood.Ordinal.index(loan) }
+}
+
+priv fn seal_kind(h: u64, k: TempKind) -> u64 {
+    seal_mix(seal_mix(h, temp_own_tag(k.own)), if k.storage is TempStorage.Counted { 1u64 } else { 0 })
+}
+
+priv fn seal_temp(h: u64, t: TempId) -> u64 { seal_mix(h, blood.Ordinal.index(t) + 1) }
+
+priv fn seal_place_reads(h: u64, g: Cfg, place: PlaceId) -> u64 {
+    let pi = blood.Ordinal.index(place)
+    let x = if g.places.rows[pi].root is Root.Temp { temp } { seal_temp(h, temp) } else { h }
+    let sn = g.places.rows[pi].steps.len()
+    for si in 0..sn { if g.places.rows[pi].steps[si] is Step.Element { at } { x = seal_temp(x, at) } }
+    x
+}
+
+priv fn seal_arg(h: u64, g: Cfg, a: Arg) -> u64 {
+    match a {
+        Arg.Site { site } => seal_place_reads(h, g, g.use_site(site).place)
+        Arg.Temp { temp } => seal_temp(h, temp)
+    }
+}
+
+/// The operands `op` reads and the def it writes, folded straight from the graph: the same rows
+/// `temp_operands` builds, without building them.
+priv fn seal_op(h: u64, g: Cfg, op: Op) -> u64 {
+    let x = seal_mix(h, 1)
+    match op {
+        Op.Read { site } => x = seal_place_reads(x, g, g.use_site(site).place)
+        Op.Bind { site } | Op.SpliceMut { site } => x = seal_place_reads(x, g, g.use_site(site).place)
+        Op.Fill { dst, src } => x = seal_place_reads(seal_temp(x, src), g, dst)
+        Op.Make { parts } => for part in parts { x = seal_temp(x, part) }
+        Op.Call { args } | Op.Intrinsic { args } | Op.Pure { args } => for a in args { x = seal_arg(x, g, a) }
+        Op.Closure { captures } => for uid in captures { x = seal_place_reads(x, g, g.use_site(uid).place) }
+        Op.Assert { cond } => x = seal_temp(x, cond)
+        Op.Enter | Op.Leave | Op.ScopeEnd => ()
+    }
+    seal_opt_temp(seal_mix(x, 2), op.defined_temp())
+}
+
+priv fn seal_operands(h: u64, ids: TempOperands) -> u64 {
+    let x = seal_opt_temp(seal_mix(h, ids.reads.len()), ids.def)
+    for r in ids.reads { x = seal_mix(x, blood.Ordinal.index(r)) }
+    x
+}
+
+/// The layout is producer-supplied, so the seal covers it: otherwise a plan could carry a
+/// layout no producer wrote and still verify.
+priv fn seal_layout(h: u64, layout: TempLayout) -> u64 {
+    let x = seal_mix(h, layout.kinds.len())
+    for k in layout.kinds { x = seal_kind(x, k) }
+    x = seal_mix(x, layout.extra.len())
+    for e in layout.extra { x = seal_mix(seal_kind(x, e.kind), blood.Ordinal.index(e.ty)) }
+    x = seal_mix(x, layout.expansions.len())
+    for e in layout.expansions {
+        x = seal_mix(x, blood.Ordinal.index(e.op))
+        x = seal_mix(x, e.steps.len())
+        for st in e.steps { x = seal_operands(x, st) }
+    }
+    x
+}
+
+priv fn seal_op_plan(h: u64, r: OpTempPlan) -> u64 {
+    let x = seal_mix(h, r.dead_uses.len())
+    for id in r.dead_uses { x = seal_mix(x, blood.Ordinal.index(id)) }
+    x = seal_mix(x, r.single_use_dead.len())
+    for id in r.single_use_dead { x = seal_mix(x, blood.Ordinal.index(id)) }
+    seal_opt_temp(x, r.unused_def)
+}
+
+/// O(N) digest of (g, tp) computed once by plan_temps and verified by planned_temps,
+/// avoiding a second full liveness fixpoint inside Planned.of.
+priv fn temp_plan_seal(g: Cfg, tp: TempPlan) -> u64 {
+    let nb = g.blocks.rows.len()
+    let no = g.ops.rows.len()
+    let h = seal_mix(std.hash.FNV_BASIS, blood.Ordinal.index(g.entry))
+    h = seal_mix(h, nb); h = seal_mix(h, no)
+    h = seal_mix(h, g.temps.rows.len()); h = seal_mix(h, g.uses.rows.len())
+    for bi in 0..nb {
+        let bops_n = g.blocks.rows[bi].ops.len()
+        h = seal_mix(h, bops_n)
+        for k in 0..bops_n { h = seal_mix(h, blood.Ordinal.index(g.blocks.rows[bi].ops[k])) }
+        h = seal_opt_temp(h, temp_term(g.blocks.rows[bi].term))
+        match g.blocks.rows[bi].term {
+            Term.Goto { to } => { h = seal_mix(seal_mix(h, 1), blood.Ordinal.index(to)) }
+            Term.Branch { yes, no: fbb, .. } => { h = seal_mix(seal_mix(seal_mix(h, 2), blood.Ordinal.index(yes)), blood.Ordinal.index(fbb)) }
+            Term.Switch { arms, default, .. } => {
+                let extra: u64 = if default is Option.Some { 1 } else { 0 }
+                h = seal_mix(h, arms.len() + extra)
+                for ai in 0..arms.len() { h = seal_mix(h, blood.Ordinal.index(arms[ai].to)) }
+                if default is .Some(value) { h = seal_mix(h, blood.Ordinal.index(value)) }
+            }
+            Term.Fallible { ok, failures, interrupt } => {
+                let extra: u64 = if interrupt is Option.Some { 1 } else { 0 }
+                h = seal_mix(seal_mix(h, failures.len() + 1 + extra), blood.Ordinal.index(ok))
+                for fi in 0..failures.len() { h = seal_mix(seal_mix(h, blood.Ordinal.index(failures[fi].to)), blood.Ordinal.index(failures[fi].error)) }
+                if interrupt is Option.Some(value) { h = seal_mix(h, blood.Ordinal.index(value)) }
+            }
+            Term.Return | Term.Raise | Term.Unreachable | Term.Trap | Term.Interrupt | Term.Open | Term.Nonlocal => { h = seal_mix(h, 0) }
+        }
+    }
+    for oi in 0..no { h = seal_op(h, g, g.ops.rows[oi]) }
+    h = seal_layout(h, tp.layout)
+    h = seal_mix(h, tp.flags.len())
+    for fi in 0..tp.flags.len() {
+        let fl = tp.flags[fi]
+        h = seal_mix(seal_mix(h, temp_own_tag(fl.kind.own)), (if fl.kind.borrowed() { 1u64 } else { 0 }) | (if fl.needs_zero { 2u64 } else { 0 }) | (if fl.kind.storage is TempStorage.Counted { 4u64 } else { 0 }))
+    }
+    h = seal_mix(h, tp.ops.len())
+    for oi in 0..tp.ops.len() {
+        let sn = tp.ops[oi].len()
+        h = seal_mix(h, sn)
+        for si in 0..sn { h = seal_op_plan(h, tp.ops[oi][si]) }
+    }
+    h = seal_mix(h, tp.blocks.len())
+    for bi in 0..tp.blocks.len() {
+        let dn = tp.blocks[bi].dead_on_entry.len()
+        h = seal_mix(h, dn)
+        for di in 0..dn { h = seal_mix(h, blood.Ordinal.index(tp.blocks[bi].dead_on_entry[di])) }
+        let en = tp.blocks[bi].entry.len()
+        h = seal_mix(h, en)
+        for ei in 0..en { h = seal_op_plan(h, tp.blocks[bi].entry[ei]) }
+        h = seal_opt_temp(h, tp.blocks[bi].term_kill)
+    }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn temp_in(g: Cfg, id: TempId) -> bool { blood.Ordinal.index(id) < g.temps.rows.len() }
+
+priv fn temp_catches_valid(g: Cfg) -> bool {
+    let nb = g.blocks.rows.len()
+    let has_fallible = for bi in 0..nb { if g.blocks.rows[bi].term is Term.Fallible { break true } } else { false }
+    if !has_fallible { return true }
+    let incoming = Vec.filled(nb, 0u64)
+    for bi in 0..nb {
+        if !term_targets_in_bounds(g.blocks.rows[bi].term, nb) { return false }
+        let _ = term_each_target(g.blocks.rows[bi].term) { to => let i = blood.Ordinal.index(to); incoming[i] += 1; true }
+    }
+    for bi in 0..nb {
+        if g.blocks.rows[bi].term is Term.Fallible { failures, .. } {
+            for fi in 0..failures.len() {
+                let err = failures[fi].error
+                let to = failures[fi].to
+                if !temp_in(g, err) || incoming[blood.Ordinal.index(to)] != 1 || to == g.entry { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn temp_ids_valid(ids: TempOperands, count: u64) -> bool {
+    if ids.def is .Some(value) && blood.Ordinal.index(value) >= count { return false }
+    for id in ids.reads { if blood.Ordinal.index(id) >= count { break false } } else { true }
+}
+
+priv fn temp_places_valid(g: Cfg) -> bool {
+    let np = g.places.rows.len()
+    let nt = g.temps.rows.len()
+    for ui in 0..g.uses.rows.len() {
+        if blood.Ordinal.index(g.uses.rows[ui].place) >= np { return false }
+    }
+    for pi in 0..np {
+        if g.places.rows[pi].root is Root.Temp { temp } && blood.Ordinal.index(temp) >= nt { return false }
+        if !cfg_steps_valid(g.places.rows[pi].steps, nt) { return false }
+    }
+    true
+}
+
+priv fn temp_site_valid(g: Cfg, id: UseId) -> bool { blood.Ordinal.index(id) < g.uses.rows.len() }
+
+priv fn temp_arg_valid(g: Cfg, arg: Arg) -> bool {
+    match arg {
+        Arg.Site { site } => temp_site_valid(g, site)
+        Arg.Temp { temp } => temp_in(g, temp)
+    }
+}
+
+priv fn temp_args_valid(g: Cfg, args: Vec<Arg>) -> bool {
+    for arg in args { if !temp_arg_valid(g, arg) { break false } } else { true }
+}
+
+/// Every operand `op` names is in range. The arms are the operand kinds themselves, so
+/// validity reads the op once instead of building its touches to walk them.
+priv fn temp_refs_valid(g: Cfg, op: Op) -> bool {
+    match op {
+        Op.Read { site } | Op.Bind { site } | Op.SpliceMut { site } => temp_site_valid(g, site)
+        Op.Call { args } | Op.Intrinsic { args } | Op.Pure { args } => temp_args_valid(g, args)
+        Op.Closure { captures } => for id in captures { if !temp_site_valid(g, id) { break false } } else { true }
+        Op.Make { parts } => for id in parts { if !temp_in(g, id) { break false } } else { true }
+        Op.Fill { dst, src } => cfg_has_place(g, dst) && temp_in(g, src)
+        Op.Assert { cond } => temp_in(g, cond)
+        Op.Enter | Op.Leave | Op.ScopeEnd => true
+    }
+}
+
+priv fn temp_touches_valid(g: Cfg, op: Op) -> bool {
+    if !temp_refs_valid(g, op) { return false }
+    if op.defined_temp() is .Some(dst) && !temp_in(g, dst) { return false }
+    if op is Op.Call { args, conventions } && args.len() != conventions.len() { return false }
+    true
+}
+
+priv fn temp_expansion_valid(g: Cfg, e: TempExpansion, count: u64) -> bool {
+    if blood.Ordinal.index(e.op) >= g.ops.rows.len() || e.steps.len() == 0 { return false }
+    let is_assert = g.op_view(e.op) is Op.Assert
+    let base = temp_operands(g, g.op_view(e.op))
+    let reads: Vec<TempId> = []
+    let defs: Vec<TempId> = []
+    let valid: bool = for step in e.steps {
+        if !temp_ids_valid(step, count) { break false }
+        let available: bool = for id in step.reads {
+            if !base.reads.contains(id) && !defs.contains(id) && !(is_assert && temp_in(g, id)) { break false }
+        } else { true }
+        if !available { break false }
+        reads.append_copy(step.reads)
+        if step.def is .Some(value) {
+            if defs.contains(value) { break false }
+            defs.push(value)
+        }
+    } else { true }
+    if !valid { return false }
+    if base.def is .Some(value) && temp_occurrences(defs, value) != 1 { return false }
+    let uses: bool = for id in base.reads { if !reads.contains(id) { break false } } else { true }
+    let defines: bool = for id in defs {
+        if blood.Ordinal.index(id) < g.temps.rows.len() && !(base.def is .Some(value) && value == id) { break false }
+    } else { true }
+    uses && defines
+}
+
+/// `extra[i].ty` indexes `WriteEnv.types` (not `g.types.nodes`; `lower_env_ty` / `lower_ty_of_bir`
+/// append only to `env.types`), so `write_type` validates it during `emit_bir_core`.
+priv fn temp_extra_valid(g: Cfg, layout: TempLayout) -> bool {
+    let ne = layout.extra.len()
+    if ne == 0 { return true }
+    let base = g.temps.rows.len()
+    let counts = Vec.filled(ne, 0u64)
+    for ei in 0..layout.expansions.len() {
+        let ns = layout.expansions[ei].steps.len()
+        for si in 0..ns {
+            if layout.expansions[ei].steps[si].def is .Some(value) {
+                let idx = blood.Ordinal.index(value)
+                if idx >= base && idx - base < ne { counts[idx - base] = counts[idx - base] + 1 }
+            }
+        }
+    }
+    for i in 0..ne { if counts[i] != 1 { return false } }
+    true
+}
+
+priv fn temp_layout_valid_core(g: Cfg, layout: TempLayout) -> bool {
+    if layout.kinds.len() != g.temps.rows.len() || !temp_places_valid(g) { return false }
+    let no = g.ops.rows.len()
+    for oi in 0..no {
+        if !temp_touches_valid(g, g.ops.rows[oi]) { return false }
+        if g.ops.rows[oi] is Op.Pure { dst, scalar: Scalar.Text, .. } {
+            let kind = layout.kinds[blood.Ordinal.index(dst)]
+            if !(kind.own is TempOwn.Static) || !(kind.storage is TempStorage.Counted) { return false }
+        }
+    }
+    let nt = g.temps.rows.len()
+    for bi in 0..g.blocks.rows.len() {
+        if temp_term(g.blocks.rows[bi].term) is .Some(value) && blood.Ordinal.index(value) >= nt { return false }
+    }
+    if !temp_catches_valid(g) || !temp_extra_valid(g, layout) { return false }
+    let nexp = layout.expansions.len()
+    let count = layout.kinds.len() + layout.extra.len()
+    if nexp == 0 { return true }
+    if nexp == 1 { return temp_expansion_valid(g, layout.expansions[0], count) }
+    let seen = Vec.filled(no, false)
+    for ei in 0..nexp {
+        let oi = blood.Ordinal.index(layout.expansions[ei].op)
+        if oi >= no || seen[oi] || !temp_expansion_valid(g, layout.expansions[ei], count) { return false }
+        seen[oi] = true
+    }
+    true
+}
+
+priv fn planned_temps_graph_ok(g: Cfg, p: Plan) -> bool {
+    if p.temps.seal == 0 || !temp_layout_valid_core(g, p.temps.layout) { return false }
+    if p.temps.seal != temp_plan_seal(g, p.temps) { return false }
+    let nl = p.loans.rows.len()
+    for i in 0..p.temps.flags.len() {
+        if p.temps.flags[i].kind.own is TempOwn.Borrowed { loan } && blood.Ordinal.index(loan) >= nl { return false }
+    }
+    true
+}

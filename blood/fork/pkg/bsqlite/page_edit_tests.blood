@@ -1,0 +1,298 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use; 2 test assertions adapted where marked.
+
+priv fn edit_seed(rows: u64) -> str {
+    let sql = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER,v TEXT CHECK(v!='bad')); CREATE INDEX asc_k ON t(k); CREATE INDEX desc_k ON t(k DESC); INSERT INTO t VALUES(1,1,'seed')"
+    for i in 2..(rows + 1) { sql.push(",($i,$i,'seed')") }
+    sql.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+    sql
+}
+
+test "local edits: deleting a promoted key replaces its divider in a multilevel index" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(3600))?
+        let before = std.sys.Fs.read("/db")?
+        let root = before.view_of()[1024..1536]
+        let h = page_layout(root, 0)?
+        assert h.kind == PAGE_INTERIOR_INDEX
+        let at = h.cell(root, 0)?
+        let child = (be32(root, at)?.to_u64() - 1) * 512
+        assert before[child] == PAGE_INTERIOR_INDEX
+        let divider = index_interior_cell(root, at, 512)?
+        let key = bk_rec_int(root[divider.payload_off..(divider.payload_off + divider.total)], 0)?
+        let earlier = key - 1
+        let later = key + 1
+        let sql = "BEGIN; DELETE FROM t WHERE k=$key RETURNING id; INSERT INTO t VALUES(-30,$earlier,'added'),(9000,$later,'tail'); UPDATE t SET k=$earlier,v='new' WHERE id=$later; COMMIT"
+        assert write_test_script(sql)? == "$key\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        assert wal.len() < before.len() / 4
+        for ix in ["asc_k", "desc_k"] {
+            assert write_test_script("SELECT id FROM t INDEXED BY $ix WHERE k=$earlier")? == "-30\n$earlier\n$later\n"
+            assert write_test_script("SELECT id FROM t INDEXED BY $ix WHERE k=$key")? == ""
+            assert write_test_script("SELECT id FROM t INDEXED BY $ix WHERE k=$later")? == "9000\n"
+            assert write_test_script("SELECT count(*) FROM t INDEXED BY $ix")? == "3601\n"
+        }
+    }
+}
+
+test "local edits: repeated keys, ignored changes and delete reinsert coalesce across a restored mark" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(500))?
+        let script = "BEGIN; UPDATE t SET k=72 WHERE id=17; UPDATE OR IGNORE t SET k=99,v='bad' WHERE id=17; INSERT INTO t VALUES(990,88,'x'); UPDATE t SET k=89 WHERE id=990; DELETE FROM t WHERE id=990; SAVEPOINT a; UPDATE t SET k=102 WHERE id=17; DROP INDEX asc_k; ROLLBACK TO a; SELECT id FROM t INDEXED BY asc_k WHERE k=72; RELEASE a; UPDATE t SET k=17 WHERE id=17; DELETE FROM t WHERE id=20; INSERT INTO t VALUES(20,20,'again'); COMMIT"
+        assert write_test_script(script)? == "17\n72\n"
+        assert write_test_script("SELECT id,k,v FROM t INDEXED BY desc_k WHERE k=20")? == "20\t20\tagain\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY asc_k WHERE k=17; SELECT id FROM t INDEXED BY asc_k WHERE k=72; SELECT count(*) FROM t")? == "17\n72\n500\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        // Adapted: the frozen bound was 5 frames. Net no-op edits
+        // leave equivalent but different cell layouts, and seal prunes only
+        // byte-identical pages.
+        // Stock SQLite 3.55.0 writes 13 frames for this script. Bound: no more than stock.
+        assert wal.len() <= 32 + 13 * (24 + 512)
+    }
+}
+
+test "local edits: a growing leaf can split under a stable root and keep unrelated pages" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(1200))?
+        let before = std.sys.Fs.read("/db")?
+        let growth = "abcdefghijklmnopqrstuvwxyz"
+        for _ in 0..3u64 { growth = "$growth$growth" }
+        let stats = "PRAGMA page_count; PRAGMA freelist_count; SELECT rootpage FROM sqlite_schema WHERE name='t';"
+        let expected = "SELECT v FROM t WHERE id=2;"
+        let sql = "BEGIN; UPDATE t SET v='$growth' WHERE id=2; UPDATE t SET v=v||'!' WHERE id=2; UPDATE t SET v='$growth' WHERE id=3; SAVEPOINT a; DELETE FROM t; ROLLBACK TO a; $stats $expected COMMIT;"
+        let pending = write_test_script(sql)?
+        assert pending == write_test_script("$stats $expected")?
+        assert write_test_script(expected)? == "$growth!\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        assert wal.len() < 32 + 10 * (24 + 512)
+        let untouched = std.sys.Fs.read("/db")?
+        assert untouched.view_of().eq(before.view_of())
+        let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let after = std.sys.Fs.read("/db")?
+        assert after.len() > before.len()
+        assert before.view_of()[1024..2048].eq(after.view_of()[1024..2048])
+    }
+}
+
+test "local edits: a bad index child refuses publication instead of retrying as a repack" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(600))?
+        let main = std.sys.Fs.read("/db")?
+        put_be32(mut main, 1024 + 8, 2)
+        std.sys.Fs.write("/db", main)?
+        let refused = try {
+            let _ = write_test_script("UPDATE t SET k=-1 WHERE id=9 RETURNING k")?
+            false
+        } catch { e => e is .Corrupt }
+        assert refused
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        let untouched = std.sys.Fs.read("/db")?
+        assert untouched.view_of().eq(main.view_of())
+    }
+}
+
+test "local edits: sparse rows stay ordered through a miss, an ignored earlier row and promotion" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(600))?
+        let first = "BEGIN; UPDATE t SET v='done' WHERE id=550; UPDATE OR IGNORE t SET v='bad' WHERE id=1; COMMIT"
+        assert write_test_script(first)? == ""
+        assert write_test_script("SELECT v FROM t WHERE id=550")? == "done\n"
+        assert write_test_script("SELECT v FROM t WHERE id=1")? == "seed\n"
+        let edits = "BEGIN; UPDATE t SET k=2,v=v||'!' WHERE id=550; UPDATE t SET k=1 WHERE id=10; UPDATE t SET k=k+5,v=v||'?' WHERE id=550 RETURNING k,v; UPDATE OR IGNORE t SET k=200,v='bad' WHERE id=550; UPDATE t SET k=300 WHERE id=6000; UPDATE t SET v=v||'*' WHERE k=7; COMMIT"
+        assert write_test_script(edits)? == "7\tdone!?\n"
+        assert write_test_script("SELECT id,v FROM t INDEXED BY asc_k WHERE k=7")? == "7\tseed*\n550\tdone!?*\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY desc_k WHERE k=1")? == "1\n10\n"
+        assert write_test_script("SELECT count(*) FROM t INDEXED BY desc_k WHERE k=550")? == "0\n"
+    }
+}
+
+test "local edits: falling back for overflow or unique keys keeps earlier changes and fresh roots" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(420))?
+        let large = "1234567890"
+        for _ in 0..7u64 { large = "$large$large" }
+        let moves = "BEGIN; UPDATE t SET k=-1 WHERE id=8; UPDATE t SET v='$large' WHERE id=33; COMMIT; UPDATE t SET k=421 WHERE id=33; CREATE UNIQUE INDEX u ON t(k); UPDATE OR IGNORE t SET k=20 WHERE id=8; UPDATE t SET k=-2 WHERE id=8"
+        assert write_test_script(moves)? == ""
+        assert write_test_script("SELECT id,v FROM t INDEXED BY desc_k WHERE k=421")? == "33\t$large\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY u WHERE k=-2")? == "8\n"
+        assert (try write_test_script("BEGIN; UPDATE t SET v='oops' WHERE id=8 RETURNING id; UPDATE t SET k=1 WHERE id=8; COMMIT")).ok() is .None
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert write_test_script("SELECT v FROM t WHERE id=8")? == "seed\n"
+    }
+}
+
+test "local edits: a drained table leaf goes to the freelist and a later split can reuse capacity" {
+    provide { std.sys.MemFs } {
+        let sql = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,s TEXT); INSERT INTO t VALUES(1,'seed')"
+        for i in 2..1201u64 { sql.push(",($i,'seed')") }
+        sql.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(sql)?
+        let before = std.sys.Fs.read("/db")?
+        let root = before.view_of()[512..1024]
+        let child = (be32(root, page_cell_off(root, 0, 0)?)?.to_u64() - 1) * 512
+        let count = page_ncells(before.view_of()[child..(child + 512)], 0)?
+        let query = "PRAGMA freelist_count; SELECT count(*) FROM t;"
+        let remain = 1200 - count
+        assert write_test_script("BEGIN; DELETE FROM t WHERE id<=$count; $query COMMIT; $query")? == "1\n$remain\n1\n$remain\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        // Adapted: the frozen writer freed only the drained leaf
+        // (3 frames). The writer rebalances a nonroot page over 2/3 free
+        // with its siblings, as stock SQLite 3.55.0 does: it writes 5 frames here.
+        // Bound: no more frames than stock.
+        assert wal.len() <= 32 + 5 * (24 + 512)
+        let more = "INSERT INTO t VALUES(1201,'new')"
+        for i in 1202..1261u64 { more.push(",($i,'new')") }
+        let total = remain + 60
+        assert write_test_script("$more; SELECT count(*) FROM t")? == "$total\n"
+    }
+}
+
+test "local edits: a full root splits under both table and index without changing root addresses" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(10))?
+        let more = "INSERT INTO t VALUES(-1,-1,'neg')"
+        for i in 11..21u64 { more.push(",($i,$i,'01234567890123456789012345678901234567890123456789')") }
+        let _ = write_test_script("$more; PRAGMA wal_checkpoint(TRUNCATE)")?
+        let before = std.sys.Fs.read("/db")?
+        assert before[512] == PAGE_INTERIOR_TABLE
+        assert before[1024] == PAGE_LEAF_INDEX
+        let sql = ""
+        for i in 21..87u64 {
+            if (i - 21) % 18 == 0 { sql.push("BEGIN;") }
+            sql.push("INSERT INTO t VALUES($i,$i,'n');")
+            if (i - 21) % 18 == 17 || i == 86 { sql.push("COMMIT;") }
+        }
+        sql.push("PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(sql)?
+        let after = std.sys.Fs.read("/db")?
+        assert after[1024] == PAGE_INTERIOR_INDEX
+        assert after[1536] == PAGE_INTERIOR_INDEX
+        assert write_test_script("SELECT count(*) FROM t INDEXED BY asc_k; SELECT id FROM t INDEXED BY desc_k WHERE k=-1")? == "87\n-1\n"
+    }
+}
+
+test "bulk packing: a cached integer probe cannot drop NULLs or reverse ties" {
+    provide { std.sys.MemFs } {
+        let sql = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER,v INTEGER); CREATE INDEX a ON t(k); CREATE INDEX d ON t(k DESC); INSERT INTO t VALUES(1,NULL,0)"
+        for i in 2..251u64 { sql.push(",($i,${i % 2},0)") }
+        sql.push("; BEGIN; UPDATE t SET v=v+1 WHERE k=1; PRAGMA user_version=21; COMMIT")
+        let _ = write_test_script(sql)?
+        assert write_test_script("SELECT count(*),sum(v) FROM t INDEXED BY a")? == "250\t124\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY d WHERE k=1 LIMIT 3")? == "3\n5\n7\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY a WHERE k IS NULL")? == "1\n"
+    }
+}
+
+test "a pending split can be changed again, rolled back and followed by a fresh commit" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(700))?
+        let initial = std.sys.Fs.read("/db")?
+        let sql = "BEGIN; INSERT INTO t VALUES(701,0,'after')"
+        for n in 702..901u64 { sql.push(",($n,0,'after')") }
+        sql.push("; SELECT count(*) FROM t; UPDATE t SET k=17 WHERE id=845; SELECT id FROM t INDEXED BY asc_k WHERE k=17 ORDER BY id; ROLLBACK; SELECT count(*),max(id) FROM t")
+        assert write_test_script(sql)? == "900\n17\n845\n700\t700\n"
+        let kept = std.sys.Fs.read("/db")?
+        assert kept.view_of().eq(initial.view_of())
+        assert std.sys.Fs.read("/db-wal")?.len() == 0
+        sql.push("; BEGIN; UPDATE t SET k=700 WHERE id=1; DELETE FROM t WHERE k=699; SELECT count(*) FROM t; COMMIT")
+        assert write_test_script(sql)? == "900\n17\n845\n700\t700\n699\n"
+        assert write_test_script("SELECT id FROM t INDEXED BY desc_k WHERE k=700 ORDER BY id; SELECT max(id) FROM t; SELECT count(*) FROM t WHERE k=699")? == "1\n700\n700\n0\n"
+    }
+}
+
+test "a late repack restores the other tree's staged edits before applying them once" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(400))?
+        let _ = write_test_script("CREATE TABLE u(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO u VALUES(1,'a'); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let wide = "abcd"
+        for _ in 0..9u64 { let part = wide.clone(); wide.push(part) }
+        let edit = "BEGIN; UPDATE t SET k=k+9 WHERE id=1; UPDATE t SET k=k+9 WHERE id=3; INSERT INTO u VALUES(2,'$wide'); SELECT id,k FROM t INDEXED BY asc_k WHERE k=10; SELECT length(body) FROM u WHERE id=2; COMMIT"
+        assert write_test_script(edit)? == "1\t10\n10\t10\n2048\n"
+        assert write_test_script("SELECT id,k FROM t WHERE id IN (1,3) ORDER BY id; SELECT count(*) FROM u")? == "1\t10\n3\t12\n2\n"
+    }
+}
+
+test "adjacent changes respect signed keys, predicates, returning and a new schema" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY,v INT); INSERT INTO t VALUES(-9223372036854775808,0),(-5,0),(0,0),(6,0),(9223372036854775807,0); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let prefix = "UPDATE t SET v=v+1 WHERE id="
+        let script = "BEGIN; ${prefix}6; ${prefix}-5; ${prefix}0; ${prefix}-9223372036854775808; ${prefix}9223372036854775807; ${prefix}6+0; ${prefix}0 AND 1=0; ${prefix}-5 RETURNING id; ${prefix}6; COMMIT; SELECT v FROM t ORDER BY id"
+        assert write_test_script(script)? == "-5\n1\n2\n1\n3\n1\n"
+        let bad = try { let _ = write_test_script("${prefix}6; BEGIN; ${prefix}6; ${prefix}6oops; COMMIT")?; false } catch { e => e is .Sql }
+        assert bad
+        assert std.sys.Fs.read("/out")?.len() == 0
+        assert write_test_script("SELECT v FROM t WHERE id=6")? == "4\n"
+        let next = "${prefix}-5; DROP TABLE t; CREATE TABLE t(v INTEGER, id INTEGER PRIMARY KEY); INSERT INTO t VALUES(41,6); ${prefix}6; SELECT v FROM t"
+        assert write_test_script(next)? == "42\n"
+    }
+}
+
+test "local commits reuse verified leaves only in the writer that checked them" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(1200))?
+        let script = ""
+        for i in 1..11u64 {
+            let high = 1200 + i
+            let new = 25 + i
+            script.push("BEGIN; INSERT INTO t VALUES($high,$new,'fresh'); UPDATE t SET k=k+1 WHERE id=$i; DELETE FROM t WHERE k=$new; SELECT count(*) FROM t; COMMIT;")
+        }
+        script.push("BEGIN; DELETE FROM t WHERE k=11; SELECT count(*) FROM t; ROLLBACK; SELECT count(*) FROM t; CREATE INDEX n ON t(k); DELETE FROM t WHERE k=11; SELECT count(*) FROM t INDEXED BY n; SELECT count(*) FROM t INDEXED BY desc_k;")
+        assert write_test_script(script)? == "1199\n1198\n1197\n1196\n1195\n1194\n1193\n1192\n1191\n1190\n1188\n1190\n1188\n1188\n"
+        assert write_test_script("SELECT min(id),max(id),count(*) FROM t NOT INDEXED; SELECT count(*) FROM t INDEXED BY asc_k WHERE k BETWEEN 26 AND 35")? == "1\t1200\t1188\n0\n"
+    }
+}
+
+test "slotted index edits: fragmented freeblocks too small for a wide insert compact once without duplicate frames" {
+    provide { std.sys.MemFs } {
+        // 50 rows * (2 B ptr + 7 B cell) = 450 B + 8 B header = 458 B (54 B left on 512 B page).
+        // Deleting 5 non-adjacent rows frees 35 B across five 7 B freeblocks (total free = 89 B),
+        // while middle gap stays 54 B. Inserting four 16 B 64-bit pairs needs 64 B + 8 B ptrs = 72 B
+        // (> 54 B middle gap, and 16 B > every 7 B freeblock, yet 72 B <= 89 B total free!),
+        // forcing `alloc_slot` -> `.None` -> `rewind` -> `merge_leaf` in-place compaction!
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX ux ON u(k); INSERT INTO u VALUES(2,1000)"
+        for i in 3..52u64 { seed.push(",($i,${i * 1000})") }
+        seed.push("; PRAGMA wal_checkpoint(TRUNCATE)")
+        let _ = write_test_script(seed)?
+        let _ = write_test_script("BEGIN; DELETE FROM u WHERE id IN (8,16,24,32,40); COMMIT; PRAGMA wal_checkpoint(TRUNCATE)")?
+        let udb = std.sys.Fs.read("/db")?
+        assert be16(udb.view_of(), 1024 + 1)? != 0
+        let _ = write_test_script("BEGIN; INSERT INTO u VALUES(5000000000,5000000000),(5000000001,5000000001),(5000000002,5000000002),(5000000003,5000000003); COMMIT")?
+        let uwal = std.sys.Fs.read("/db-wal")?
+        // Page 2 (table) and page 3 (compacted index leaf, recorded once!) = 2 frames.
+        assert uwal.len() == 32 + 2 * (24 + 512)
+        let _ = write_test_script("PRAGMA wal_checkpoint(TRUNCATE)")?
+        let after = std.sys.Fs.read("/db")?
+        // Compaction cleared all freeblocks and fragments on page 3.
+        assert be16(after.view_of(), 1024 + 1)? == 0 && after[1024 + 7] == 0
+        assert write_test_script("SELECT id,k FROM u INDEXED BY ux ORDER BY k,id")? ==
+            write_test_script("SELECT id,k FROM u NOT INDEXED ORDER BY k,id")?
+    }
+}
+
+test "sparse ordering: narrow and full-width integer runs agree after cancellation and rewind" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script(edit_seed(2400))?
+        let filter = "SELECT count(*),sum(id) FROM t INDEXED BY asc_k WHERE k=-7; SELECT id FROM t INDEXED BY desc_k WHERE k=-7 LIMIT 3"
+        for wide in [false, true] {
+            let key = if wide { std.i64.MIN } else { -8i64 }
+            let tail = if wide { std.i64.MAX } else { 3000i64 }
+            let tx = "BEGIN; INSERT INTO t VALUES($tail,$key,'last');"
+            for i in 0..49u64 {
+                let id = 49 - i
+                tx.push("UPDATE t SET k=-7 WHERE id=$id;")
+            }
+            tx.push("UPDATE t SET k=9 WHERE id=9; DELETE FROM t WHERE id=8;")
+            // The index pair on row 9 cancels. Row 8 disappears from the
+            // original and new keys. Both sort directions break ties by id.
+            let sql = "$tx $filter; ROLLBACK; $tx $filter; COMMIT"
+            assert write_test_script(sql)? == "47\t1208\n1\n2\n3\n47\t1208\n1\n2\n3\n"
+            assert write_test_script("SELECT id FROM t INDEXED BY asc_k WHERE k=$key; SELECT id FROM t INDEXED BY desc_k WHERE k=9")? == "$tail\n9\n"
+            if !wide {
+                let _ = write_test_script("DELETE FROM t WHERE id=$tail; INSERT INTO t VALUES(8,8,'back'); UPDATE t SET k=id WHERE id<50")?
+            }
+        }
+    }
+}

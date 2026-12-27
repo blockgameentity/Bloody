@@ -1,0 +1,2176 @@
+/// The link plan shared by the emitter and test runner. Translate it into driver flags,
+/// package inputs and response files for the destination, independent of staging and publication.
+namespace blood.drive_core;
+
+/// The link half of the emit seam: object paths in link order and the binary they become.
+/// The emitter fills this in; `blood build` and `blood test` link it the same one
+/// way, through `link_objects_with`. `purpose` picks the linker's own inputs, and defaults to the
+/// test link so a caller that names no purpose keeps today's binary. `target` is the concrete
+/// canonical `Target` the objects were emitted for (callers resolve omitted targets to the host at
+/// plan construction). `kind` chooses an executable, an
+/// exporting hot-reload host, a hot-reload dylib that resolves runtime and native symbols from
+/// that host, or a standalone C-callable dynamic library (`CDylib`) that bundles its own hidden
+/// runtime and native objects. `knobs` are the LTO, PGO and relocation switches the link
+/// passes: `link_package` derives them (and the LTO backend's TLS dialect) from the compile's `CcIdentity` (`link_knobs_of_flags`),
+/// `link_objects_with` only narrows them to its driver (`link_knobs_for_driver`), and neither
+/// `link_argv` nor the direct-linker argv built from it reads the environment. The default links
+/// plain. `rt_prefix` is `--rt-prefix`: a `CDylib` or `StaticLib` publishes its five host hooks as
+/// `<rt_prefix>_*` ([[cdylib_host_hooks_for]]); empty keeps the `blood_*` spellings.
+/// `debug_symbols` requests an ELF build ID and asks macOS linked images to run `dsymutil` into a staged `.dSYM` bundle and
+/// publish it atomically beside `out_path` (set only for `--symbols`, never plain `--dev`).
+/// `output_mode` controls POSIX permission tightening on the staged primary output before stamping
+/// or publishing (`blood run` selects `StripGroupOtherWrite` so permissive umasks never leave a
+/// group- or world-writable cached binary without mutating process-wide `umask`).
+pub struct LinkPlan {
+    pub objects: Vec<str>
+    pub out_path: str
+    pub purpose: EmitPurpose = .Test
+    pub target: Target
+    pub keep_syms: bool = false
+    pub debug_symbols: bool = false
+    pub kind: LinkKind = .Executable
+    pub export_symbols: Option<Vec<str>> = .None
+    pub state_abi: Option<compiler.StateAbiHash> = .None
+    pub thinlto_cache_dir: Option<str> = .None
+    pub wasm_lto_features: str = ""
+    pub lto_cpu: str = ""
+    pub lto_features: str = ""
+    pub knobs: LinkKnobs = LinkKnobs {}
+    pub rt_prefix: str = ""
+    pub output_mode: LinkOutputMode = .Default
+}
+
+/// POSIX mode policy applied to the staged primary link output before publication.
+@derive(Eq, bind.Pack, Copy)
+pub enum LinkOutputMode {
+    /// Leave the linker's default mode (as masked by the caller's `umask`).
+    Default
+    /// Clear group/other write and special bits (`mode & 0o755`) via `fchmod` without altering `umask`.
+    StripGroupOtherWrite
+}
+
+@derive(Eq, bind.Pack, Copy)
+pub enum LinkKind { Executable, HostExport, Dylib, CDylib, StaticLib }
+
+/// Whether `kind` links a shared library image (hot-reload `Dylib` or standalone `CDylib`).
+pub fn link_is_shared(kind: LinkKind) -> bool {
+    kind is LinkKind.Dylib || kind is LinkKind.CDylib
+}
+
+/// Whether `kind` carries the library entry ABI: a hot-reload `Dylib`, a standalone `CDylib`
+/// or a `StaticLib` archive all answer `EntryAbi.Library` and skip the stage-id object. The
+/// narrower `link_is_library` names the two `@export`-rooted kinds the header and CLI use.
+pub fn link_is_embedded_library(kind: LinkKind) -> bool {
+    link_is_shared(kind) || link_is_archive(kind)
+}
+
+/// Whether `kind` closes C-callable library roots and bundles the hidden runtime: a standalone
+/// `CDylib` image or a `StaticLib` archive. The header and `@export` classifier are the same
+/// for both; only the linker answer differs.
+pub fn link_is_library(kind: LinkKind) -> bool {
+    kind is LinkKind.CDylib || kind is LinkKind.StaticLib
+}
+
+/// Whether `kind` is an image `ld` writes and `codesign` sees, rather than an archive of
+/// objects no linker signs.
+pub fn link_is_image(kind: LinkKind) -> bool {
+    match kind {
+        LinkKind.Executable => true
+        LinkKind.HostExport => true
+        LinkKind.Dylib => true
+        LinkKind.CDylib => true
+        LinkKind.StaticLib => false
+    }
+}
+
+/// Whether `kind` is a static archive: objects and their symbol table, never a linked image.
+pub fn link_is_archive(kind: LinkKind) -> bool { kind is LinkKind.StaticLib }
+
+/// Everything a package's `Link` adds to a link beyond its objects: the native C/ObjC objects
+/// `compiler/emit/native.blood` built, and the `-L`, `-l`, `-framework` and ld-flag inputs its manifest
+/// declares. Empty links exactly the objects `LinkPlan` names.
+@derive(bind.Pack)
+pub struct LinkInputs {
+    native_objs: Vec<str> = []
+    libs: Vec<str> = []
+    lib_dirs: Vec<str> = []
+    frameworks: Vec<str> = []
+    ld_flags: Vec<str> = []
+    /// Optional resolved Windows PE resource metadata for the entry package (`None` keeps the
+    /// default compiler metadata and embeds no icon).
+    pub win_res: Option<WinResMeta> = .None
+}
+
+/// Whether `target` emits Mach-O (`compiler.ObjFormat.MachO`), whose `ld64` strips dead code with
+/// `-dead_strip` and has no `--gc-sections`.
+pub fn link_is_apple(target: Target) -> bool {
+    target.is_apple()
+}
+
+/// Whether `target` is a Linux ELF target (GNU or musl, excluding Android).
+pub fn link_is_linux_elf(target: Target) -> bool {
+    target.is_elf() && target.is_linux()
+}
+
+/// Whether `target` emits WebAssembly (`compiler.ObjFormat.Wasm`), which links through `wasm-ld`
+/// alone: no C driver, no `-Wl,` prefix, no C library, no ELF section rules.
+pub fn link_is_wasm(target: Target) -> bool {
+    target.is_wasm()
+}
+
+/// The Apple or Windows `--target=` pin: macOS keeps its 15.0 pin, every Apple app destination
+/// spells its own versioned triple, and Windows COFF passes its canonical triple through. ELF and
+/// WebAssembly get `""` here (see [[link_effective_target_flag]]).
+pub fn link_target_flag(target: Target) -> str {
+    match target.obj_format() {
+        compiler.ObjFormat.MachO => "--target=${compiler.apple_link_triple(target.llvm_target())}"
+        compiler.ObjFormat.Coff => "--target=${target.triple()}"
+        compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => ""
+    }
+}
+
+/// Effective `--target=...` flag rendered at the compiler/linker process boundary for `target`:
+/// Darwin's deployment pin on Mach-O, and `--target=<canonical triple>` on COFF, ELF and Wasm.
+pub fn link_effective_target_flag(target: Target) -> str {
+    match target.obj_format() {
+        compiler.ObjFormat.MachO => "--target=${compiler.apple_link_triple(target.llvm_target())}"
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => "--target=${target.triple()}"
+    }
+}
+
+/// Target linker dialect for release-only flags (`ElfIcf` is `lld`, the only ld taking `--icf`;
+/// `Apple` picks ld64's local-strip spelling, making Apple + ELF-ICF unrepresentable).
+@derive(Copy)
+pub enum LinkFlavor { Apple, Elf, ElfIcf }
+
+/// The ELF release link's relative-relocation switch. `BLOOD_NO_RELR=1` emits
+/// `-z nopack-relative-relocs`, so a Linux release tarball carries zero `DT_RELR` and a
+/// pre-2.36 loader (glibc <= 2.34) can start it, with no `BLOOD_CC` wrapper in between. Unset keeps
+/// the packing newer `ld`/`lld` default to on a matching modern GNU/Linux host, and
+/// `pack-relative-relocs` states it outright; an older/unknown host glibc or a cross target keeps
+/// the loader-compatible `nopack-relative-relocs` spelling. The target-less `link_flags` keeps
+/// its historical packed ELF default for callers that name no target.
+priv const NO_RELR_ENV: str = "BLOOD_NO_RELR"
+
+/// First glibc loader release that starts `DT_RELR`: 2.36.
+priv const GLIBC_RELR_VERSION: str = "2.36"
+
+/// The running Linux process's GNU libc version (`"2.35"`), or `""` on musl/non-glibc hosts and
+/// other targets. `gnu_get_libc_version` is glibc-only, so it is resolved through `dlsym` and
+/// called indirectly; no glibc-only symbol is a strong import and musl links stay clean.
+@target(os: "linux")
+priv extern service LinkGlibcVersionSys {
+    fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+    @indirect fn call_gnu_get_libc_version(fp: u64) -> std.ffi.CStr;
+}
+
+priv fn host_glibc_version_text() -> Option<str> {
+    if std.os.target() is .Linux {
+        let fp: u64 = provide { LinkGlibcVersionSys } { LinkGlibcVersionSys.dlsym(0u64, "gnu_get_libc_version") }
+        if fp != 0u64 {
+            let raw: std.ffi.CStr = provide { LinkGlibcVersionSys } { LinkGlibcVersionSys.call_gnu_get_libc_version(fp) }
+            return (try raw.to_str()).ok()
+        }
+    }
+    Option<str>.None
+}
+
+/// Whether `version` is a GNU libc version at least 2.36, the first loader that starts `DT_RELR`.
+/// Empty and non-numeric spellings fail safe to loader-compatible output; `compare_versions`
+/// parses both sides itself.
+priv fn glibc_version_packs_relr(version: str) -> bool {
+    match binfmt.compare_versions(std.text.trim(version), GLIBC_RELR_VERSION) {
+        Option.Some(ord) => ord is Ordering.Greater || ord is Ordering.Equal,
+        Option.None => false,
+    }
+}
+
+/// Whether destination `target` is the same typed GNU/Linux ELF target as `host_target`. The
+/// physical host `Target` is supplied by the caller without `BLOOD_NATIVE_TARGET`,
+/// so a cross-target override never inherits the host loader's packing decision.
+priv fn relr_target_matches_host(target: Target, host_target: Target) -> bool {
+    target == host_target
+        && target.obj_format() is compiler.ObjFormat.Elf
+        && target.os() is compiler.TargetOsKind.Linux
+        && target.env() is compiler.ParsedEnv.Gnu
+}
+
+/// The single Release flag decision, pure over destination, host facts and `BLOOD_NO_RELR`: Apple
+/// keeps ld64's flags, and an ELF flavor packs only on the host's own GNU/Linux target when
+/// glibc >= 2.36 and `BLOOD_NO_RELR` is not 1; cross/musl/old/unknown fail safe to
+/// `nopack-relative-relocs`. ICF and strip stay as `link_flags_for` states them.
+priv fn link_flags_for_target(
+    target: Target, purpose: EmitPurpose, flavor: LinkFlavor, host_target: Target, glibc_version: str, no_relr: bool,
+) -> Vec<str> {
+    if !(purpose is EmitPurpose.Release) { return [] }
+    if flavor is LinkFlavor.Apple { return link_flags(purpose, flavor) }
+    let packs: bool = !no_relr && relr_target_matches_host(target, host_target)
+        && glibc_version_packs_relr(glibc_version)
+    link_flags_for(purpose, flavor, !packs)
+}
+
+/// `link_flags_for_target` for `target` on the physical host: gathers `BLOOD_NO_RELR`, the physical
+/// host `Target` (never `BLOOD_NATIVE_TARGET`), and the running glibc version
+/// only for an eligible Release GNU/Linux link, then calls that exact pure flag decision.
+priv fn link_flags_target(target: Target, purpose: EmitPurpose, flavor: LinkFlavor) -> Vec<str> {
+    let host = physical_host_target()
+    if !(purpose is EmitPurpose.Release) || flavor is LinkFlavor.Apple {
+        return link_flags_for_target(target, purpose, flavor, host, "", false)
+    }
+    let no_relr: bool = provide { std.os.Libc } { env_is_one(NO_RELR_ENV) }
+    let linux: bool = std.os.target() is .Linux
+    let eligible: bool = !no_relr && linux && relr_target_matches_host(target, host)
+    let version: str = if eligible { host_glibc_version_text() ?? "" } else { "" }
+    link_flags_for_target(target, purpose, flavor, host, version, no_relr)
+}
+
+/// Which LTO a native Release build asked for. `Thin` is ThinLTO (parallel backend, an
+/// identity-keyed cache); `Full` is monolithic "fat" LTO (one merged module, no backend cache).
+/// Both make the compile emit bitcode and the link read it, so both keep the Clang children and
+/// a bitcode-reading linker.
+@derive(Eq, bind.Pack, Copy)
+pub enum LtoMode { Off, Thin, Full }
+
+/// The LTO `opt_in` (`BLOOD_LTO`) and `opt_out` (`BLOOD_NO_LTO`) ask for: an opt-out that is on
+/// wins; `full` (any case) is `Full`; `thin` or any on-switch (`1`, `true`, `on`, `yes`) is
+/// `Thin`; anything else is `Off`. The compile flags and the link flags read this one answer, so
+/// a build can never mix bitcode with a linker told not to read it. Ordinary Release builds stay
+/// opt-in and on the faster native-object path; a Release `--cdylib` gets the ThinLTO default
+/// through [[lto_mode_for]].
+pub fn lto_mode_from(opt_in: str, opt_out: str) -> LtoMode {
+    if env_switch_on(opt_out) { return LtoMode.Off }
+    let v = std.text.lower(std.text.trim(opt_in))
+    if v == "full" { return LtoMode.Full }
+    if v == "thin" || env_switch_on(v) { return LtoMode.Thin }
+    LtoMode.Off
+}
+
+/// `lto_mode_from` fed from `BLOOD_LTO` / `BLOOD_NO_LTO` (and their `B2_` spellings).
+pub fn lto_mode() -> LtoMode needs { std.os.Libc } { lto_mode_from(env_text("BLOOD_LTO"), env_text("BLOOD_NO_LTO")) }
+
+/// Whether a Release `--cdylib` for `target` defaults to ThinLTO when the environment names no
+/// LTO mode: native ELF and Mach-O targets only. WebAssembly's `wasm-ld` owns its own `--lto-O3`,
+/// and Windows `lld-link` keeps its existing non-LTO default, so neither is opted in here.
+pub fn lto_default_eligible(target: Target) -> bool {
+    match target.obj_format() {
+        compiler.ObjFormat.Elf | compiler.ObjFormat.MachO => true
+        compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => false
+    }
+}
+
+/// The LTO mode for a build of `purpose` and `kind` for `target`: an explicit `opt_in`
+/// (`BLOOD_LTO`, including `off`/`none`/`0`) or on `opt_out` (`BLOOD_NO_LTO=1`) always wins;
+/// otherwise a Release `--cdylib` on an eligible target defaults to `Thin` and every other build
+/// stays `Off`. The compile flags and the link flags read this one answer, so a build can never
+/// mix bitcode with a linker told not to read it.
+pub fn lto_mode_for(opt_in: str, opt_out: str, purpose: EmitPurpose, kind: LinkKind, target: Target) -> LtoMode {
+    if env_switch_on(opt_out) { return LtoMode.Off }
+    if std.text.trim(opt_in) != "" { return lto_mode_from(opt_in, opt_out) }
+    if purpose is EmitPurpose.Release && kind is LinkKind.CDylib && lto_default_eligible(target) { return LtoMode.Thin }
+    LtoMode.Off
+}
+
+/// `lto_mode_for` fed from `BLOOD_LTO` / `BLOOD_NO_LTO` (and their `B2_` spellings).
+pub fn lto_mode_for_purpose(purpose: EmitPurpose, kind: LinkKind, target: Target) -> LtoMode needs { std.os.Libc } {
+    lto_mode_for(env_text("BLOOD_LTO"), env_text("BLOOD_NO_LTO"), purpose, kind, target)
+}
+
+/// `lto_mode_for_purpose` overridden by an explicit CLI `--lto` mode when supplied.
+pub fn lto_mode_for_override(override_lto: Option<LtoMode>, purpose: EmitPurpose, kind: LinkKind, target: Target) -> LtoMode needs { std.os.Libc } {
+    match override_lto {
+        Option.Some(mode) => mode
+        Option.None => lto_mode_for_purpose(purpose, kind, target)
+    }
+}
+
+/// The Clang driver switch for `mode`: `-flto=thin`, `-flto=full`, or none.
+pub fn lto_clang_flag(mode: LtoMode) -> Option<str> {
+    match mode {
+        LtoMode.Off => Option<str>.None
+        LtoMode.Thin => Option<str>.Some("-flto=thin")
+        LtoMode.Full => Option<str>.Some("-flto=full")
+    }
+}
+
+/// Profile-guided optimization for a native Release build. `Generate` instruments every Blood
+/// shard object (a package's own C sources keep their manifest flags) and links Clang's profile
+/// runtime; an empty `dir` keeps Clang's default `default_%m.profraw` in the working directory,
+/// else raw profiles land in `dir`. `Use` optimizes with the merged `.profdata` at `profdata`
+/// (from `llvm-profdata merge`).
+@derive(Eq, bind.Pack)
+pub enum PgoMode { Off, Generate { dir: str }, Use { profdata: str } }
+
+/// The PGO `generate` (`BLOOD_PGO_GENERATE`) and `use_path` (`BLOOD_PGO_USE`) ask for. A
+/// `use_path` naming a profile wins over `generate`: an instrumented build and a
+/// profile-optimized build are different binaries, and the explicit profile names the one the
+/// caller can measure. An off-switch (`0`, `false`, `off`, `no`) in either is no request.
+/// `generate` that is an on-switch (`1`, `true`, `on`, `yes`) is a bare `Generate`; any other
+/// non-empty text is the raw profile directory.
+pub fn pgo_mode_from(generate: str, use_path: str) -> PgoMode {
+    let profdata = std.text.trim(use_path)
+    if profdata != "" && !pgo_switch_off(profdata) { return PgoMode.Use { profdata: profdata.clone() } }
+    let g = std.text.trim(generate)
+    if g == "" || pgo_switch_off(g) { return PgoMode.Off }
+    if env_switch_on(g) { return PgoMode.Generate { dir: "" } }
+    PgoMode.Generate { dir: g.clone() }
+}
+
+priv fn pgo_switch_off(raw: str) -> bool {
+    let v = std.text.lower(std.text.trim(raw))
+    v == "0" || v == "false" || v == "off" || v == "no"
+}
+
+/// `pgo_mode_from` fed from `BLOOD_PGO_GENERATE` / `BLOOD_PGO_USE` (and their `B2_` spellings).
+pub fn pgo_mode() -> PgoMode needs { std.os.Libc } { pgo_mode_from(env_text("BLOOD_PGO_GENERATE"), env_text("BLOOD_PGO_USE")) }
+
+/// `pgo_mode` overridden by an explicit CLI `--pgo` mode when supplied.
+pub fn pgo_mode_or_env(override_pgo: Option<PgoMode>) -> PgoMode needs { std.os.Libc } {
+    match override_pgo {
+        Option.Some(mode) => mode.clone()
+        Option.None => pgo_mode()
+    }
+}
+
+/// Explicit optimization level override for LLVM/Clang compilation (`0`..`3`, `s`, `z`, matching
+/// Clang's `-O0`..`-O3`, `-Os`, and `-Oz`).
+@derive(Eq, bind.Pack, Copy)
+pub enum OptLevel { O0, O1, O2, O3, Os, Oz }
+
+/// The Clang driver switch for `level` (`-O0`..`-O3`, `-Os`, `-Oz`).
+pub fn opt_level_clang_flag(level: OptLevel) -> str {
+    match level {
+        OptLevel.O0 => "-O0"
+        OptLevel.O1 => "-O1"
+        OptLevel.O2 => "-O2"
+        OptLevel.O3 => "-O3"
+        OptLevel.Os => "-Os"
+        OptLevel.Oz => "-Oz"
+    }
+}
+
+/// Numeric LLD optimization digit (`"0"`..`"3"`) for `level`: `ld.lld`, `wasm-ld`, and
+/// `lld-link` accept only numeric levels (rejecting `s`/`z`), so `Os` and `Oz` map to `"2"`
+/// while per-function `optsize`/`minsize` attributes govern LTO size optimization.
+priv fn opt_level_lld_digit(level: OptLevel) -> str {
+    match level {
+        .O0 => "0"
+        .O1 => "1"
+        .O2 | .Os | .Oz => "2"
+        .O3 => "3"
+    }
+}
+
+/// The `ld.lld` / `wasm-ld` optimization switch (`-O<n>`) for `level`.
+priv fn opt_level_lld_flag(level: OptLevel) -> str {
+    "-O${opt_level_lld_digit(level)}"
+}
+
+/// Parse a Clang optimization switch (`-O0`..`-O3`, `-Os`, `-Oz`), the inverse of [[opt_level_clang_flag]].
+priv fn opt_level_from_clang_flag(flag: str) -> Option<OptLevel> {
+    match flag {
+        "-O0" => .Some(.O0)
+        "-O1" => .Some(.O1)
+        "-O2" => .Some(.O2)
+        "-O3" => .Some(.O3)
+        "-Os" => .Some(.Os)
+        "-Oz" => .Some(.Oz)
+        _ => .None
+    }
+}
+
+/// Whether `level` asks for optimization (`O1`..`O3`, `Os`, or `Oz`), so an unoptimized direct dev
+/// backend cannot answer.
+pub fn opt_level_is_optimized(level: OptLevel) -> bool { !(level is OptLevel.O0) }
+
+/// Explicit CLI overrides for `blood build`. Each `None` field preserves the existing environment
+/// variable (`BLOOD_LTO`/`BLOOD_NO_LTO`, `BLOOD_PGO_*`) or purpose default.
+@derive(Eq, bind.Pack)
+pub struct BuildKnobs {
+    lto: Option<LtoMode> = Option.None
+    pgo: Option<PgoMode> = Option.None
+    opt: Option<OptLevel> = Option.None
+}
+
+/// Whether `knobs` sets any explicit `--lto`, `--pgo`, or `--opt` override.
+pub fn build_knobs_any(knobs: BuildKnobs) -> bool {
+    knobs.lto is Option.Some || knobs.pgo is Option.Some || knobs.opt is Option.Some
+}
+
+/// Whether `target` (trimmed, without defaulting blank to the host) names a WebAssembly triple or
+/// short name (`wasm32*`, `wasm64*`, `wasi`, `wasip1`).
+pub fn target_spelling_is_wasm(target: str) -> bool {
+    let t = std.text.trim(target)
+    if t == "" { return false }
+    let lo = std.text.lower(t)
+    lo.starts_with("wasm32") || lo.starts_with("wasm64") || (try { Target.parse(t)?.is_wasm() } catch { TargetInvalid.Unrecognized { .. } => false })
+}
+
+priv fn lto_mode_name(mode: LtoMode) -> str {
+    match mode {
+        LtoMode.Off => "off"
+        LtoMode.Thin => "thin"
+        LtoMode.Full => "full"
+    }
+}
+
+priv fn pgo_mode_flag_name(mode: PgoMode) -> str {
+    match mode {
+        PgoMode.Off => "--pgo off"
+        PgoMode.Generate { .. } => "--pgo generate"
+        PgoMode.Use { .. } => "--pgo use"
+    }
+}
+
+/// If `knobs` sets an explicit `--lto` or `--pgo` override that WebAssembly does not honor for
+/// `purpose`, returns `Some((flag, reason))`. Omitted overrides (`None`) return `None` so
+/// `BLOOD_LTO`/`BLOOD_PGO_*` environment variables and default Wasm behavior stay unchanged.
+/// Recognized `wasm32` targets (`supported_wasm == true`) require LTO on Release (defaulting to
+/// ThinLTO, so `--lto thin` and `--lto full` match) and no LTO on Dev/Test (so only `--lto off`
+/// matches); unrecognized Wasm spellings (such as `wasm64*`) reject every explicit `--lto` on
+/// Release and every active `--lto` on Dev/Test. Active `--pgo` (`generate`/`use`) is always
+/// rejected on Wasm, while `--pgo off` matches Wasm's no-PGO behavior.
+pub fn wasm_build_knob_error(purpose: EmitPurpose, supported_wasm: bool, knobs: BuildKnobs) -> Option<(str, str)> {
+    if knobs.lto is Option.Some(mode) {
+        let ok = match purpose {
+            .Release => supported_wasm && (mode is .Thin | .Full)
+            .Dev | .Test => mode is .Off
+        }
+        if !ok {
+            let name = lto_mode_name(mode)
+            let reason = match purpose {
+                EmitPurpose.Release =>
+                    if supported_wasm {
+                        "WebAssembly release builds require LTO (--lto thin or --lto full) and do not support --lto $name"
+                    } else {
+                        "WebAssembly target does not support --lto $name"
+                    }
+                EmitPurpose.Dev | EmitPurpose.Test => {
+                    let kind_word = if purpose is EmitPurpose.Dev { "dev" } else { "test" }
+                    "WebAssembly $kind_word builds do not use LTO and do not support --lto $name"
+                }
+            }
+            return Option.Some(("--lto", reason))
+        }
+    }
+    if knobs.pgo is Option.Some(mode) && !(mode is PgoMode.Off) {
+        return Option.Some(("--pgo", "WebAssembly targets do not support PGO (${pgo_mode_flag_name(mode)})"))
+    }
+    Option.None
+}
+
+/// The Clang driver switches `mode` adds to one compile or link: `-fprofile-generate[=dir]` or
+/// `-fprofile-use=<profdata>`. The link takes the same switch the compile did, so the driver links
+/// `libclang_rt.profile` for `Generate` and hands the LTO backend the profile for `Use`: both name
+/// `cc_pgo_snapshot`'s immutable copy, which the link reads back from the compile's flags
+/// (`link_knobs_of_flags`).
+pub fn pgo_clang_flag(mode: PgoMode) -> Option<str> {
+    match mode {
+        PgoMode.Off => Option<str>.None
+        PgoMode.Generate { dir } => if dir == "" { Option<str>.Some("-fprofile-generate") } else { Option<str>.Some("-fprofile-generate=$dir") }
+        PgoMode.Use { profdata } => Option<str>.Some("-fprofile-use=$profdata")
+    }
+}
+
+/// `BLOOD_EMIT_RELOCS=1`: keep static relocations in a Release ELF image so `llvm-bolt` can
+/// rewrite it after the link.
+priv const EMIT_RELOCS_ENV: str = "BLOOD_EMIT_RELOCS"
+
+/// The process-wide switches one link passes, carried on `LinkPlan.knobs` so `link_argv` stays a
+/// pure answer a test can pin without writing the environment every other test shares.
+/// `tls_gnu2` says the compile ran with `-mtls-dialect=gnu2` (a Clang 19+ x86_64 Linux musl
+/// `--cdylib`), so an LTO link, whose backend codegens the bitcode again, asks for the same
+/// TLSDESC dialect ([[link_tls_args_for]]). `lld_tlsdesc` says the linker that link runs reported
+/// LLVM 19 or newer when asked (`link_lld_tlsdesc_for`); `link_objects_staged` sets it for the
+/// link and `link_package` probes the same answer to pick the shared ThinLTO cache partition, so
+/// every other plan keeps the default dialect. `opt` records the compile's explicit
+/// `-O0`..`-O3`, `-Os`, or `-Oz` level so `wasm-ld` matches it on Release links instead of assuming `O3`.
+/// `thinlto_jobs` caps the ThinLTO backend's worker count when the caller sets it; it stays
+/// `None` in pure `link_plan_for` and `link_knobs_of_flags` so the host's worker count never
+/// perturbs pure argv or proof keys. `thinlto_cache_shared` is true when `thinlto_cache_dir` is a
+/// flock-guarded shared host ThinLTO partition; it switches the cache policy to
+/// [[THINLTO_SHARED_CACHE_POLICY]] so `ld.lld` skips unsynchronized pruning while
+/// `blood cache prune` runs under exclusive `flock`. `probed_lld`, `probed_tlsdesc` and
+/// `probed_target` carry the linker and exact ELF driver-triple answers `link_package` resolved
+/// before acquiring a shared ThinLTO ELF lock (including non-runtime links; COFF shared ThinLTO
+/// leaves `probed_target` as `.None`) or by probing `-dumpmachine` on runtime links, so
+/// `link_objects_staged` never re-probes and cannot diverge across the `flock` wait or fallback;
+/// all three stay `None` in pure `link_plan_for` / `link_knobs_of_flags` and are dropped by
+/// `link_knobs_for_driver(..., false)`.
+pub struct LinkKnobs { lto: LtoMode = .Off, pgo: PgoMode = .Off, emit_relocs: bool = false, tls_gnu2: bool = false, lld_tlsdesc: bool = false, sanitizer: compiler.Sanitizer = .None, opt: Option<OptLevel> = .None, thinlto_jobs: Option<u64> = .None, thinlto_cache_shared: bool = false, probed_lld: Option<LinkLld> = .None, probed_tlsdesc: Option<bool> = .None, pub probed_target: Option<str> = .None }
+
+/// Whether `BLOOD_EMIT_RELOCS` asks a Release ELF image to keep its relocations for BOLT.
+pub fn link_emit_relocs() -> bool needs { std.os.Libc } { env_switch_on(env_text(EMIT_RELOCS_ENV)) }
+
+/// The TLS dialect switch the compile takes on a Clang 19+ x86_64 Linux musl `--cdylib`.
+pub const TLS_GNU2_FLAG: str = "-mtls-dialect=gnu2"
+
+/// The two prefixes `pgo_clang_flag` writes a path after.
+priv const PGO_GENERATE_DIR_FLAG: str = "-fprofile-generate="
+priv const PGO_USE_FLAG: str = "-fprofile-use="
+
+/// The `LinkKnobs` a compile's clang `flags` ran with: the last `-flto=thin` / `-flto=full`,
+/// the last `-fprofile-generate[=dir]` / `-fprofile-use=<path>`, and the last `-O0`..`-O3`, `-Os`, or `-Oz` (the
+/// inverse of `lto_clang_flag`, `pgo_clang_flag`, and `opt_level_clang_flag`), whether it took
+/// [[TLS_GNU2_FLAG]], beside `emit_relocs`. A link reads LTO and PGO from the identity its
+/// objects were compiled under, never from the environment: it names the same `.profdata`
+/// snapshot the compile read (the LTO backend opens it again as the CS profile), and a libLLVM
+/// identity or a plain one, whose flags carry neither, links plain whatever `BLOOD_LTO` says.
+pub fn link_knobs_of_flags(flags: Vec<str>, emit_relocs: bool) -> LinkKnobs {
+    let lto = LtoMode.Off
+    let pgo = PgoMode.Off
+    let tls_gnu2 = false
+    let sanitizer = compiler.Sanitizer.None
+    let opt: Option<OptLevel> = Option.None
+    for f in flags {
+        if f == TLS_GNU2_FLAG { tls_gnu2 = true }
+        else if f == "-flto=thin" { lto = LtoMode.Thin }
+        else if f == "-flto=full" { lto = LtoMode.Full }
+        else if f == "-fprofile-generate" { pgo = PgoMode.Generate { dir: "" } }
+        else if f.starts_with(PGO_GENERATE_DIR_FLAG) { pgo = PgoMode.Generate { dir: f[PGO_GENERATE_DIR_FLAG.len..f.len].clone() } }
+        else if f.starts_with(PGO_USE_FLAG) { pgo = PgoMode.Use { profdata: f[PGO_USE_FLAG.len..f.len].clone() } }
+        else if compiler.Sanitizer.from_clang_flag(f) is .Some(s) { sanitizer = s }
+        else if opt_level_from_clang_flag(f) is .Some(level) { opt = Option.Some(level) }
+    }
+    LinkKnobs { lto, pgo, emit_relocs, tls_gnu2, sanitizer, opt }
+}
+
+/// `knobs` as a link through a driver that is (`clang`) or is not a Clang driver takes them: only
+/// Clang links LTO bitcode or runs PGO, the same gate `cc_lto_mode_for` and `cc_pgo_mode_for` put
+/// on the compile, so a `BLOOD_CC=gcc` build never hands `gcc` an `-flto=` or `-fprofile-`
+/// switch on any platform (nor a `-mtls-dialect=` it may reject). `thinlto_jobs`,
+/// `thinlto_cache_shared`, `probed_lld`, `probed_tlsdesc` and `probed_target` are dropped
+/// alongside them, because only a Clang-driven ThinLTO or runtime link reads the worker cap,
+/// shared-cache policy, probed linker answers, and probed ELF driver triple. `--emit-relocs`
+/// is a linker switch every driver forwards; `sanitizer` is also preserved because objects were
+/// already compiled with sanitizer instrumentation (for example under `/usr/bin/cc`), so dropping
+/// `-fsanitize=*` would strip the sanitizer runtime or permit direct `ld`; `opt` is preserved
+/// because `wasm-ld` and native Clang LTO read it (never a non-Clang C driver).
+pub fn link_knobs_for_driver(knobs: LinkKnobs, clang: bool) -> LinkKnobs {
+    if clang { return knobs.clone() }
+    LinkKnobs { emit_relocs: knobs.emit_relocs, sanitizer: knobs.sanitizer, opt: knobs.opt }
+}
+
+/// Whether `kind` under `purpose` and `knobs` links a per-target Clang `compiler-rt` runtime
+/// (`libclang_rt.profile.*` for Release `PgoMode.Generate`, or `libclang_rt.{asan,tsan,ubsan}*`
+/// for `Sanitizer.requires_clang_link()`). Ordinary Dev/Test/Release links (including `PgoMode.Off`
+/// and `PgoMode.Use`) return `false`.
+pub fn link_needs_clang_rt(kind: LinkKind, purpose: EmitPurpose, knobs: LinkKnobs) -> bool {
+    if !link_is_image(kind) { return false }
+    let is_gen = match knobs.pgo {
+        .Generate => true
+        .Off | .Use => false
+    }
+    ((purpose is .Release) && is_gen) || knobs.sanitizer.requires_clang_link()
+}
+
+/// Whether a `kind` link for `target` under `lto` runs through Clang end to end: both the compiler
+/// the build compiled with (`cc_path`) and the program the link starts (`link_cc_program`, which
+/// differs for a non-LTO Apple shared library), so `link_knobs_for_driver` never lets the link ask
+/// for more than the compile could give it.
+pub fn link_driver_is_clang(target: Target, kind: LinkKind, cc_path: str, lto: LtoMode) -> bool {
+    link_cc_is_clang(cc_path) && link_cc_is_clang(link_cc_program(kind, target, cc_path, lto))
+}
+
+/// Only x86_64 Linux musl cdylibs opt into GNU2 TLS. On older glibc the dynamic TLSDESC
+/// resolver can clobber live vector registers on a thread's first access (glibc bug 31372).
+/// The build host cannot tell us which glibc will load the library. Keep the default dialect
+/// for GNU targets in both object compilation and LTO.
+pub fn link_tls_gnu2_needed(kind: LinkKind, target: Target) -> bool {
+    kind is LinkKind.CDylib && target == LINUX_X64_MUSL
+}
+
+/// `plan`'s TLS dialect switch: [[TLS_GNU2_FLAG]] when the compile took it (`knobs.tls_gnu2`, so
+/// only a Clang 19+ driver), the link runs LTO codegen ([[link_lto_flag]] answers a flag) for an
+/// image that uses it ([[link_tls_gnu2_needed]]), and the linker the link runs lowers x86 TLSDESC
+/// (`knobs.lld_tlsdesc`). The LTO backend codegens TLS accesses at link time and otherwise
+/// falls back to the traditional general-dynamic sequence, which links beside gnu2 objects; a
+/// native-object link has nothing to codegen and gets nothing.
+pub fn link_tls_args_for(plan: LinkPlan, lld: LinkLld, knobs: LinkKnobs) -> Vec<str> {
+    if !knobs.tls_gnu2 || !knobs.lld_tlsdesc || !link_tls_gnu2_needed(plan.kind, plan.target) { return [] }
+    if link_lto_flag(plan.target, plan.purpose, lld, knobs.lto) is Option.None { return [] }
+    [TLS_GNU2_FLAG.clone()]
+}
+
+/// The ThinLTO backend cache `plan` links with under `lld` and `knobs`: `plan.thinlto_cache_dir`,
+/// or its `-tlsdesc` sibling when the backend codegens with [[TLS_GNU2_FLAG]]
+/// ([[link_tls_args_for]]). LLVM's cache key omits lld's `-enable-tlsdesc`, so without the
+/// sibling a traditional-TLS object cached by an older Blood or another `ld.lld` of the same
+/// LLVM version would answer a TLSDESC link. Returns `None` outside `Release`, on full LTO, and
+/// on non-WebAssembly links whose mode is not `Thin` (WebAssembly `Release` plans default to
+/// ThinLTO when `knobs.lto` is left at its `Off` default).
+pub fn link_thinlto_cache_dir(plan: LinkPlan, lld: LinkLld, knobs: LinkKnobs) -> Option<str> {
+    if !(plan.purpose is .Release) { return .None }
+    let uses_cache = if plan.target.is_wasm() { !(knobs.lto is .Full) } else { knobs.lto is .Thin }
+    if !uses_cache { return .None }
+    let .Some(dir) = plan.thinlto_cache_dir else { return .None }
+    if dir != "" && link_tls_args_for(plan, lld, knobs).len() > 0 { return .Some("$dir-tlsdesc") }
+    .Some(dir.clone())
+}
+
+/// The LTO switch a Release native link needs for `mode`: `-flto=thin` or `-flto=full` for the
+/// Clang driver, and `None` when `mode` is `Off`, for Dev/Test (native objects, so the inner
+/// loop stays a plain `ld` link), WebAssembly (its `wasm-ld` argv carries `--lto-O3` itself)
+/// and an ELF link with no `ld.lld` (GNU `ld` cannot read bitcode). Apple's `ld64` and Windows'
+/// `lld-link` read both ThinLTO and full-LTO bitcode through the Clang driver; a non-Clang
+/// driver never gets here with `mode` on (`link_knobs_for_driver`).
+pub fn link_lto_flag(target: Target, purpose: EmitPurpose, lld: LinkLld, mode: LtoMode) -> Option<str> {
+    if !(purpose is EmitPurpose.Release) { return Option<str>.None }
+    match target.obj_format() {
+        compiler.ObjFormat.Wasm => Option<str>.None
+        compiler.ObjFormat.MachO | compiler.ObjFormat.Coff => lto_clang_flag(mode)
+        compiler.ObjFormat.Elf => if !(lld is LinkLld.Absent) { lto_clang_flag(mode) } else { Option<str>.None }
+    }
+}
+
+/// The ThinLTO backend's cache-directory switch for `target`'s linker: lld's
+/// `--thinlto-cache-dir`, ld64's `-cache_path_lto`, or lld-link's `/lldltocache:`. Uses
+/// `-Xlinker` so paths containing commas are never split by `-Wl,`. Empty for no directory.
+pub fn link_lto_cache_args(target: Target, cache_dir: str) -> Vec<str> {
+    if cache_dir == "" { return [] }
+    match target.obj_format() {
+        compiler.ObjFormat.Coff => ["-Xlinker", "/lldltocache:$cache_dir"]
+        compiler.ObjFormat.MachO => ["-Xlinker", "-cache_path_lto", "-Xlinker", safe_arg_path(cache_dir)]
+        compiler.ObjFormat.Elf => ["-Xlinker", "--thinlto-cache-dir=$cache_dir"]
+        compiler.ObjFormat.Wasm => []
+    }
+}
+
+/// ThinLTO's linker-side backend cache policy: 4 GiB or 10% of available space (whichever is
+/// smaller), pruning entries unused for 3 days (259200s), checked every 20 minutes (1200s).
+pub const THINLTO_CACHE_POLICY: str = "cache_size_bytes=4g:cache_size=10%:prune_after=259200s:prune_interval=1200s"
+
+/// ThinLTO cache policy for shared host-cache partitions pruned by `blood cache prune` under
+/// exclusive `flock`: keeps `llvmcache.timestamp` fresh so `ld.lld` / `lld-link` does not run
+/// unsynchronized `pruneCache` concurrently (LLVM 23's `pruneCache` can unlink sibling linkers'
+/// in-flight `Thin-*.tmp.o` files when total size exceeds the cap).
+pub const THINLTO_SHARED_CACHE_POLICY: str = "cache_size_bytes=4g:cache_size=10%:prune_after=259200s:prune_interval=87600h"
+
+/// Upper cap on `--thinlto-jobs` / `/opt:lldltojobs`, matching `EMIT_CC_MAX_WIDTH`: an extreme
+/// `BLOOD_JOBS` value such as `u32::MAX` or `>= 2^32` would otherwise hang or fail
+/// `ld.lld`/`lld-link` instead of bounding the backend pool.
+pub const THINLTO_MAX_JOBS: u64 = 64u64
+
+/// The ThinLTO backend's tuning switches for `target`'s linker: the cache policy when
+/// `has_cache` names a ThinLTO cache directory, and the backend worker cap when `jobs` is
+/// positive (clamped to [[THINLTO_MAX_JOBS]]). ELF (`ld.lld`) takes `--thinlto-cache-policy=`
+/// and `--thinlto-jobs=`; Windows (`lld-link`) takes `/lldltocachepolicy:` and
+/// `/opt:lldltojobs=`; ld64 rejects both switches and wasm-ld uses its own direct-argv builder
+/// without `-Xlinker` (relying on its defaults), so Mach-O and Wasm omit them. Uses `-Xlinker` to
+/// match `link_lto_cache_args` and avoid `-Wl,` splitting. `shared_cache` selects
+/// [[THINLTO_SHARED_CACHE_POLICY]] instead of [[THINLTO_CACHE_POLICY]].
+pub fn link_thinlto_tuning_args(target: Target, has_cache: bool, jobs: Option<u64>, shared_cache: bool) -> Vec<str> {
+    let policy: str = if shared_cache { THINLTO_SHARED_CACHE_POLICY } else { THINLTO_CACHE_POLICY }
+    let out: Vec<str> = []
+    if has_cache {
+        match target.obj_format() {
+            compiler.ObjFormat.Elf => {
+                out.push("-Xlinker")
+                out.push("--thinlto-cache-policy=$policy")
+            }
+            compiler.ObjFormat.Coff => {
+                out.push("-Xlinker")
+                out.push("/lldltocachepolicy:$policy")
+            }
+            compiler.ObjFormat.MachO | compiler.ObjFormat.Wasm => ()
+        }
+    }
+    if jobs is Option.Some(n) && n > 0u64 {
+        let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }
+        match target.obj_format() {
+            compiler.ObjFormat.Elf => {
+                out.push("-Xlinker")
+                out.push("--thinlto-jobs=$capped")
+            }
+            compiler.ObjFormat.Coff => {
+                out.push("-Xlinker")
+                out.push("/opt:lldltojobs=$capped")
+            }
+            compiler.ObjFormat.MachO | compiler.ObjFormat.Wasm => ()
+        }
+    }
+    out
+}
+
+/// Whether every object path in `objects` (`plan.objects` or `LinkInputs.native_objs`) is safe
+/// to emit into a shared-ThinLTO response file without invoking Clang flags, recursive `@rsp`
+/// expansion (Clang strips quotes before expanding `"@file"`), or COFF `/`/`\`/`:` switches.
+priv fn link_object_paths_safe_for_shared_thinlto(target: Target, objects: [str]) -> bool {
+    let fmt = target.obj_format()
+    let is_coff = fmt is compiler.ObjFormat.Coff
+    if !(fmt is compiler.ObjFormat.Elf) && !is_coff { return false }
+    for o in objects {
+        if !link_thinlto_lib_dir_safe(is_coff, o) { return false }
+    }
+    true
+}
+
+/// Whether `s` contains byte `needle`.
+priv fn link_thinlto_has_byte(s: str, needle: u8) -> bool {
+    for i: u64 in 0..s.len {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+/// Whether every `LinkPlan` field interpolated into Clang argv, `-Wl,` linker flags, or `@rsp`
+/// (`objects`, `lto_cpu`, `rt_prefix` for `CDylib`, and `out_path` parent directory for staged
+/// COFF `.res` or ELF `CDylib` version scripts) is safe while a shared ThinLTO partition is locked.
+pub fn link_plan_safe_for_shared_thinlto(plan: LinkPlan) -> bool {
+    let fmt = plan.target.obj_format()
+    let is_coff = fmt is compiler.ObjFormat.Coff
+    if !(fmt is compiler.ObjFormat.Elf) && !is_coff { return false }
+    if !link_object_paths_safe_for_shared_thinlto(plan.target, plan.objects.view_of()) { return false }
+    if plan.lto_cpu != "" {
+        if link_thinlto_has_byte(plan.lto_cpu, 44u8)
+            || link_thinlto_has_byte(plan.lto_cpu, 0u8)
+            || plan.lto_cpu.starts_with("@")
+            || (is_coff && (plan.lto_cpu.starts_with("/") || plan.lto_cpu.starts_with("\\") || plan.lto_cpu.starts_with(":")))
+        {
+            return false
+        }
+    }
+    if plan.lto_features != "" && link_thinlto_has_byte(plan.lto_features, 0u8) { return false }
+    if plan.kind is LinkKind.CDylib && plan.rt_prefix != "" && !rt_prefix_ok(plan.rt_prefix) { return false }
+    if link_thinlto_has_byte(plan.out_path, 0u8) { return false }
+    let parent = path_parent_dir(plan.out_path)
+    if is_coff {
+        if parent != "" && !link_thinlto_lib_dir_safe(true, parent) { return false }
+    } else if plan.kind is LinkKind.CDylib {
+        if parent != "" && (link_thinlto_has_byte(parent, 44u8) || !link_thinlto_lib_dir_safe(false, parent)) { return false }
+    }
+    true
+}
+
+/// Whether every package `LinkInputs` field (`native_objs`, `libs`, `lib_dirs`, `frameworks`,
+/// `ld_flags`) stays safe while a shared host ThinLTO partition is locked: only `target`'s
+/// explicit allowlist of plain library, search-path, rpath and driver-safe flags is accepted —
+/// COFF (`lld-link`) admits only `-L`/`-l`, ELF (`ld.lld`) also `-u`, `-rpath` and the
+/// driver-safe switches — with every non-empty `libs` / attached `-l` / `-l <next>` entry
+/// checked by `link_lib_name_ok` / `link_lib_entry_ok` (whose rendered flag must collide with neither a
+/// reserved driver option nor a driver flag that consumes the next argument) and every
+/// `lib_dirs` / `-L` operand checked by `link_thinlto_lib_dir_safe` (which also rejects
+/// `lib_dirs` starting with `/`, `\` or `:` on COFF). Frameworks are never accepted;
+/// Mach-O and Wasm answer false. Anything that could override the backend cache policy/dir, TLS
+/// dialect, linker selection or codegen flags (`-Wl,--thinlto-cache-policy=...`,
+/// `-Wl,-rpath,/x,--thinlto-cache-policy=...`, `/lldltocachepolicy:...`, `@file.rsp`,
+/// `--config`, `-Xlinker`, `-mllvm`, `-fuse-ld=`, `--ld-path=`, `-mtls-dialect=`, `-B`,
+/// `--sysroot`, `--gcc-toolchain`, `-target`, ...) returns false so the link falls back to its
+/// per-DB cache directory. Empty inputs answer true for ELF/COFF in O(1).
+pub fn link_inputs_safe_for_shared_thinlto(target: Target, inputs: LinkInputs) -> bool {
+    let fmt = target.obj_format()
+    if !(fmt is compiler.ObjFormat.Elf || fmt is compiler.ObjFormat.Coff) { return false }
+    let is_coff = fmt is compiler.ObjFormat.Coff
+    if !link_object_paths_safe_for_shared_thinlto(target, inputs.native_objs.view_of()) { return false }
+    if inputs.frameworks.len() > 0u64 { return false }
+    for d in inputs.lib_dirs {
+        if !link_thinlto_lib_dir_safe(is_coff, d) { return false }
+    }
+    for lib in inputs.libs {
+        if !link_lib_entry_ok(lib) { return false }
+    }
+    let ld_flags = inputs.ld_flags.view_of()
+    let i: u64 = 0u64
+    while i < ld_flags.len {
+        let f = ld_flags[i]
+        if is_coff {
+            if f == "-L" || f == "-l" {
+                if i + 1u64 >= ld_flags.len { return false }
+                let next = ld_flags[i + 1u64]
+                if f == "-L" {
+                    if !link_thinlto_lib_dir_safe(true, next) { return false }
+                } else {
+                    if !link_lib_name_ok(next) { return false }
+                }
+                i = i + 2u64
+                continue
+            }
+            if f.len > 2u64 && f.starts_with("-l") {
+                if !link_lib_name_ok(f[2u64..f.len]) { return false }
+                i = i + 1u64
+                continue
+            }
+            if f.len > 2u64 && f.starts_with("-L") {
+                if !link_thinlto_lib_dir_safe(true, f[2u64..f.len]) { return false }
+                i = i + 1u64
+                continue
+            }
+            return false
+        }
+        if f == "-L" || f == "-l" || f == "-u" || f == "-rpath" {
+            if i + 1u64 >= ld_flags.len { return false }
+            let next = ld_flags[i + 1u64]
+            if f == "-l" {
+                if !link_lib_name_ok(next) { return false }
+            } else if f == "-L" {
+                if !link_thinlto_lib_dir_safe(false, next) { return false }
+            } else {
+                if next.len == 0u64 || next.starts_with("@") || next.starts_with("-") { return false }
+            }
+            i = i + 2u64
+            continue
+        }
+        if !link_ld_flag_single_safe_elf(f) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Whether one library search directory (`lib_dirs` entry, `-L` operand or attached `-L`) or
+/// object path (`plan.objects` / `LinkInputs.native_objs`) cannot expand a response file, look
+/// like another flag, or smuggle a COFF `/`/`\`/`:` switch.
+priv fn link_thinlto_lib_dir_safe(is_coff: bool, d: str) -> bool {
+    if d.len == 0u64 || d.starts_with("@") || d.starts_with("-") { return false }
+    if is_coff && (d.starts_with("/") || d.starts_with("\\") || d.starts_with(":")) { return false }
+    true
+}
+
+/// Exact single-dash `-l...` options parsed as linker or compiler-driver switches rather than a
+/// `-l<name>` library lookup (Apple `ld`, `ld64.lld`, `ld.lld`, `ld.gold`, `mold`, `wasm-ld`,
+/// `lld-link`, `link.exe`, and `clang`). Matched in ASCII lowercase so case-insensitive Windows
+/// linker options match too. Separate-operand Clang driver flags are also checked through
+/// [[cc_driver_flag_takes_next_arg]].
+priv const LINK_RESERVED_L_EXACT: [str; 24] = [
+    "-load_hidden",
+    "-lazy_library",
+    "-lazy_framework",
+    "-ld_classic",
+    "-ld_new",
+    "-ld_prime",
+    "-load",
+    "-load-pass-plugin",
+    "-llvm-verify-each",
+    "-library",
+    "-library-path",
+    "-library-directory",
+    "-long-plt",
+    "-ld-generated-unwind-info",
+    "-large-address-aware",
+    "-largeaddressaware",
+    "-lib",
+    "-link",
+    "-ltcg",
+    "-lldmap",
+    "-lldmingw",
+    "-lldignoreenv",
+    "-lldsavetemps",
+    "-lld-allow-duplicate-weak",
+]
+
+/// Prefixes of joined single-dash `-l...` options parsed as linker or driver switches rather than
+/// a `-l<name>` library lookup, matched in ASCII lowercase.
+priv const LINK_RESERVED_L_PREFIXES: [str; 23] = [
+    "-lazy-l",
+    "-lto_",
+    "-lto-",
+    "-lto=",
+    "-load-pass-plugin=",
+    "-load-bool-from-mem=",
+    "-loader-replaceable-function=",
+    "-lifetime-safety-",
+    "-library=",
+    "-library-path=",
+    "-library-directory=",
+    "-libpath:",
+    "-linkrepro:",
+    "-linkreprofullpathrsp:",
+    "-linkreprotarget:",
+    "-ltcg:",
+    "-ltcgout:",
+    "-largeaddressaware:",
+    "-lldmap:",
+    "-lldsavetemps:",
+    "-lldemit:",
+    "-lldlto",
+    "-lld-allow-duplicate-weak:",
+]
+
+/// Whether an attached `-l...` token is a reserved linker or driver option rather than a plain
+/// `-l<name>` library reference. Single source of truth shared by manifest decoding, link
+/// execution, direct-linker argv translation, ThinLTO cache checks, and [[link_ld_flag_no_arg]].
+priv fn link_is_reserved_l_flag(f: str) -> bool {
+    if f.len <= 2u64 || !f.starts_with("-l") { return false }
+    if cc_driver_flag_takes_next_arg(f) { return true }
+    let low = ascii_lower(f)
+    for exact in LINK_RESERVED_L_EXACT {
+        if low == exact { return true }
+    }
+    for prefix in LINK_RESERVED_L_PREFIXES {
+        if low.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Whether `s` is a plain non-empty library or framework name: ASCII `[0-9A-Za-z_+\-.]`, no
+/// leading `-`, not `.` or `..`, and no `..` substring. Rejects `:`, `=`, `/`, `\`, `@`, `,`,
+/// whitespace, and control bytes so it cannot spell a response file, path, literal `-l:file`,
+/// key-value switch, or `-Wl,` / `-framework` suffix separator.
+priv fn link_plain_name_ok(s: str) -> bool {
+    if s.len == 0u64 || s.starts_with("-") || s == "." || s.contains("..") { return false }
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a bare library name (with any `optional=` prefix already stripped) is a plain name
+/// whose rendered `-l<name>` flag does not collide with a reserved linker or driver option.
+pub fn link_lib_name_ok(name: str) -> bool {
+    link_plain_name_ok(name) && !link_is_reserved_l_flag("-l$name")
+}
+
+/// Whether one `libs` entry (a bare library name or `optional=<name>`) is safe to declare and
+/// render as `-l<name>`.
+priv fn link_lib_entry_ok(entry: str) -> bool {
+    if entry.starts_with(OPTIONAL_LIB_PREFIX) {
+        return link_optional_lib_name(entry) is .Some(_)
+    }
+    link_lib_name_ok(entry)
+}
+
+/// Whether one Apple `frameworks` entry is a plain framework name.
+priv fn link_framework_name_ok(name: str) -> bool {
+    link_plain_name_ok(name)
+}
+
+/// The first `libs` or `frameworks` entry in `inputs` rejected by [[link_lib_entry_ok]] or
+/// [[link_framework_name_ok]], labeled with its kind, or `None` when every entry is safe.
+pub fn link_inputs_refused(inputs: LinkInputs) -> Option<str> {
+    for l in inputs.libs {
+        if !link_lib_entry_ok(l) { return .Some("library `$l`") }
+    }
+    for f in inputs.frameworks {
+        if !link_framework_name_ok(f) { return .Some("framework `$f`") }
+    }
+    Option.None
+}
+
+/// The first `-l` or `-framework`/`-weak_framework` token in a flattened driver `args` list that
+/// is dangling, not a plain name, or collides with a reserved `-l...` option, or `None` when all
+/// such tokens are safe. Inspects option-position tokens only; does not unwrap `-Wl,`, `-Xlinker`,
+/// `--for-linker`, or `-Xarch_*`.
+pub fn link_first_bad_lib_arg(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let f = args[i]
+        if f == "-l" {
+            if i + 1u64 >= args.len() { return .Some(f.clone()) }
+            let next = args[i + 1u64]
+            if !link_lib_name_ok(next) { return .Some(next.clone()) }
+            i += 2u64
+            continue
+        }
+        if f == "-framework" || f == "-weak_framework" {
+            if i + 1u64 >= args.len() { return .Some(f.clone()) }
+            let next = args[i + 1u64]
+            if !link_framework_name_ok(next) { return .Some(next.clone()) }
+            i += 2u64
+            continue
+        }
+        if f.len > 2u64 && f.starts_with("-l") {
+            if !link_lib_name_ok(f[2u64..f.len]) { return .Some(f.clone()) }
+            i += 1u64
+            continue
+        }
+        if cc_driver_flag_takes_next_arg(f) && i + 1u64 < args.len() {
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+/// One single-token ELF package `ld_flags` entry that cannot override ThinLTO policy, TLS dialect,
+/// linker selection or codegen flags.
+priv fn link_ld_flag_single_safe_elf(f: str) -> bool {
+    if f == "-pthread" || f == "-rdynamic" || f == "-static-libgcc" || f == "-shared-libgcc" {
+        return true
+    }
+    if f == "-nodefaultlibs" || f == "-nostdlib" || f == "-no-pie" || f == "-pie" { return true }
+    if f == "-Wl,--as-needed" || f == "-Wl,--no-as-needed" { return true }
+    if f == "-Wl,--enable-new-dtags" || f == "-Wl,--disable-new-dtags" { return true }
+    if f == "-Wl,--export-dynamic" || f == "-Wl,--gc-sections" || f == "-Wl,--no-gc-sections" {
+        return true
+    }
+    if f.len > 2u64 && f.starts_with("-l") {
+        return link_lib_name_ok(f[2u64..f.len])
+    }
+    if f.len > 2u64 && f.starts_with("-L") {
+        return link_thinlto_lib_dir_safe(false, f[2u64..f.len])
+    }
+    let rpath_comma = "-Wl,-rpath,"
+    if f.starts_with(rpath_comma) {
+        let rest = f[rpath_comma.len..f.len]
+        return rest.len > 0u64 && !rest.contains(",") && !rest.starts_with("@") && !rest.starts_with("-")
+    }
+    let rpath_eq = "-Wl,-rpath="
+    if f.starts_with(rpath_eq) {
+        let rest = f[rpath_eq.len..f.len]
+        return rest.len > 0u64 && !rest.contains(",") && !rest.starts_with("@") && !rest.starts_with("-")
+    }
+    false
+}
+
+/// The ThinLTO backend's target CPU and feature switches for `target`'s linker:
+/// - ELF (`ld.lld`) and Apple (`ld64`): `-Wl,-mllvm,-mcpu=<cpu>` and
+///   `-Xlinker -mllvm -Xlinker -mattr=<features>` (`-Xlinker` preserves commas in feature lists).
+/// - Windows (`lld-link`): `-Wl,/mllvm:-mcpu=<cpu>` and `-Xlinker /mllvm:-mattr=<features>`.
+/// Empty strings and unresolved literal `"native"` (which linkers do not expand) omit the
+/// corresponding switch.
+pub fn link_lto_target_args(target: Target, cpu: str, features: str) -> Vec<str> {
+    if target.obj_format() is compiler.ObjFormat.Wasm { return [] }
+    let out: Vec<str> = []
+    let c = std.text.trim(cpu)
+    let f = std.text.trim(features)
+    let coff = target.is_coff()
+    if c != "" && !std.text.eq_ignore_ascii_case(c, "native") {
+        if coff { out.push("-Wl,/mllvm:-mcpu=$c") }
+        else { out.push("-Wl,-mllvm,-mcpu=$c") }
+    }
+    if f != "" {
+        if coff {
+            out.push("-Xlinker")
+            out.push("/mllvm:-mattr=$f")
+        } else {
+            out.push("-Xlinker")
+            out.push("-mllvm")
+            out.push("-Xlinker")
+            out.push("-mattr=$f")
+        }
+    }
+    out
+}
+
+/// Optimization level switches for `target`'s LTO backend: ELF Clang forwards `-O<n>` as
+/// `-plugin-opt=O<n>` to `ld.lld`, and Windows `lld-link` ignores driver `-O<n>` so it takes
+/// `/opt:lldlto=<n>` via `-Xlinker`. On Mach-O, Apple Clang forwards `-O<n>` to Apple `ld`
+/// (plus `-no_deduplicate` for `-O0`), whereas upstream/Homebrew Clang drops `-O<n>` at link
+/// time (emitting only `-no_deduplicate` for `-O0`, and neither `-O<n>` nor `ld64.lld`'s
+/// `--lto-O<n>` under `-fuse-ld=lld`); `libLTO.dylib` already defaults `ThinLTOCodeGenerator`
+/// to `OptLevel = 3`, so we keep driver `-O<n>` rather than forcing `-Xlinker -O<n>`.
+/// `None` defaults to `OptLevel.O3` to match Release compilation; `Os` and `Oz` map to `2` via
+/// [[opt_level_lld_digit]].
+priv fn link_lto_opt_args(target: Target, opt: Option<OptLevel>) -> Vec<str> {
+    let digit = opt_level_lld_digit(opt ?? OptLevel.O3)
+    match target.obj_format() {
+        .Elf | .MachO => ["-O$digit"]
+        .Coff => ["-Xlinker", "/opt:lldlto=$digit"]
+        .Wasm => []
+    }
+}
+
+/// `plan`'s LTO arguments for `mode`: the flag, the LTO optimization level
+/// ([[link_lto_opt_args]]), then (ThinLTO only) the identity-keyed backend cache directory, then
+/// `link_thinlto_tuning_args` (the cache policy when a non-empty cache dir is set, shared or
+/// per-build per `plan.knobs.thinlto_cache_shared`, plus `plan.knobs.thinlto_jobs` when
+/// positive), then the target CPU/feature switches the LTO backend codegens with. The cache
+/// switches (`--thinlto-cache-dir`, `-cache_path_lto`, `/lldltocache:`) name ThinLTO's
+/// per-module backend cache, which a full-LTO link never has, so `Full` omits them. Pure, so a
+/// test pins every side of `BLOOD_LTO` without writing the environment.
+pub fn link_lto_args_for(plan: LinkPlan, lld: LinkLld, mode: LtoMode) -> Vec<str> {
+    let target = plan.target
+    let Option.Some(flag) = link_lto_flag(target, plan.purpose, lld, mode) else { return [] }
+    let out: Vec<str> = [flag]
+    for a in link_lto_opt_args(target, plan.knobs.opt) { out.push(a.clone()) }
+    if mode is LtoMode.Thin {
+        let has_cache = if plan.thinlto_cache_dir is Option.Some(dir) && dir != "" {
+            for a in link_lto_cache_args(target, dir) { out.push(a.clone()) }
+            true
+        } else {
+            false
+        }
+        for a in link_thinlto_tuning_args(target, has_cache, plan.knobs.thinlto_jobs, plan.knobs.thinlto_cache_shared) { out.push(a.clone()) }
+    }
+    for a in link_lto_target_args(target, plan.lto_cpu, plan.lto_features) { out.push(a.clone()) }
+    out
+}
+
+/// `plan`'s PGO link switch for `mode`: the same `-fprofile-generate[=dir]` / `-fprofile-use=`
+/// the compile took, on a native Release image only (never Dev/Test, never WebAssembly, never a
+/// static archive no linker runs on).
+pub fn link_pgo_args_for(plan: LinkPlan, mode: PgoMode) -> Vec<str> {
+    if !(plan.purpose is EmitPurpose.Release) || plan.target.obj_format() is compiler.ObjFormat.Wasm || !link_is_image(plan.kind) { return [] }
+    match pgo_clang_flag(mode) {
+        Option.Some(flag) => [flag]
+        Option.None => []
+    }
+}
+
+/// `plan`'s sanitizer driver switches for `sanitizer`, on any native linked image across
+/// Dev, Test, and Release (never WebAssembly, never a static archive). ELF shared libraries
+/// (`Dylib` and `CDylib`) add `-shared-libsan` because Clang omits full static sanitizer runtimes
+/// for `-shared` links (which would leave `__asan_*` / `__tsan_*` / `__ubsan_*` undefined under
+/// `-Wl,--no-undefined`). Direct linker recipes decline `-fsanitize=*`, so the link falls back to
+/// Clang and links `libclang_rt.*`.
+pub fn link_sanitizer_args_for(plan: LinkPlan, sanitizer: compiler.Sanitizer) -> Vec<str> {
+    let fmt = plan.target.obj_format()
+    if !sanitizer.requires_clang_link() || fmt is compiler.ObjFormat.Wasm || !link_is_image(plan.kind) { return [] }
+    match sanitizer.clang_flag() {
+        .Some(flag) => if fmt is compiler.ObjFormat.Elf && link_is_shared(plan.kind) {
+            [flag, "-shared-libsan"]
+        } else {
+            [flag]
+        }
+        .None => [],
+    }
+}
+
+/// Whether `plan` retains debug symbols under `knobs` (or `env_keep_syms` from `BLOOD_KEEP_SYMS`):
+/// true when `plan.keep_syms` or `env_keep_syms` is set, or when `link_sanitizer_args_for` emits
+/// sanitizer link flags (native linked images only, never WebAssembly or static archives).
+/// Single source of truth shared by `link_argv_with_ver`, `link_objects_with`, `link_publish`,
+/// and `link_proof` so emitted Windows managed `.pdb` sidecars and `OutputReceipt`s always agree.
+pub fn link_effective_keep_syms(plan: LinkPlan, knobs: LinkKnobs, env_keep_syms: bool) -> bool {
+    plan.keep_syms || env_keep_syms || link_sanitizer_args_for(plan, knobs.sanitizer).len() > 0u64
+}
+
+/// `-Wl,--emit-relocs` for a Release ELF image when `emit_relocs` (`BLOOD_EMIT_RELOCS=1`) asks
+/// for it, so `llvm-bolt` can rewrite the linked binary. Apple, Windows and WebAssembly links,
+/// Dev/Test links and static archives get nothing.
+pub fn link_emit_relocs_args_for(plan: LinkPlan, emit_relocs: bool) -> Vec<str> {
+    if !emit_relocs || !(plan.purpose is EmitPurpose.Release) || !link_is_image(plan.kind) { return [] }
+    if !(plan.target.obj_format() is compiler.ObjFormat.Elf) { return [] }
+    ["-Wl,--emit-relocs"]
+}
+
+/// The linker's own inputs for `purpose`: a Release binary folds identical functions, packs
+/// its relative relocations (unless `NO_RELR_ENV` is `1`) and drops the symbol table, while a
+/// test binary adds nothing, so `blood test`'s 147 ms link stays the one it has today.
+pub fn link_flags(purpose: EmitPurpose, flavor: LinkFlavor) -> Vec<str> {
+    if !(purpose is EmitPurpose.Release) || flavor is LinkFlavor.Apple {
+        return link_flags_for(purpose, flavor, false)
+    }
+    let no_relr: bool = provide { std.os.Libc } { env_is_one(NO_RELR_ENV) }
+    link_flags_for(purpose, flavor, no_relr)
+}
+
+/// `link_flags` with the `NO_RELR_ENV` decision supplied, so a test pins the default and the
+/// opt-out without writing the process environment every other test shares.
+pub fn link_flags_for(purpose: EmitPurpose, flavor: LinkFlavor, no_relr: bool) -> Vec<str> {
+    if !(purpose is EmitPurpose.Release) { return [] }
+    let relocs: str = if no_relr { "-Wl,-z,nopack-relative-relocs" } else { "-Wl,-z,pack-relative-relocs" }
+    match flavor {
+        LinkFlavor.Apple => ["-Wl,-x"]
+        LinkFlavor.Elf => [relocs, "-Wl,-s"]
+        LinkFlavor.ElfIcf => ["-Wl,--icf=safe", relocs, "-Wl,-s"]
+    }
+}
+
+/// The `ld` this box hands clang for an ELF link: when pairing with a selected Clang, its
+/// compatible sibling `ld.lld` first (`At`), else newest versioned `lld-<ver>` (`23`..`16`),
+/// then `lld`, an explicit path when `ld.lld` sits outside `PATH` (e.g. Homebrew keg-only
+/// `lld@<ver>` or `/usr/lib/llvm-<ver>/bin`), and `Absent` when none is installed.
+@derive(Eq)
+pub enum LinkLld { Absent, Lld, Versioned { ver: u64 }, At { path: str } }
+
+/// The first LLVM whose `ld.lld` LTO backend lowers x86 TLSDESC: 16 and 17 reject
+/// `-enable-tlsdesc` and 18 accepts it without x86 lowering.
+priv const LLD_TLSDESC_MIN_MAJOR: u64 = 19
+
+/// Whether an `ld.lld` that reported LLVM `major` ([[link_parse_lld_major]]) lowers x86 TLSDESC
+/// in its LTO backend. An unknown version keeps the default dialect, which always links.
+pub fn link_lld_major_lowers_tlsdesc(major: Option<u64>) -> bool {
+    match major {
+        Option.Some(value) => value >= LLD_TLSDESC_MIN_MAJOR
+        Option.None => false
+    }
+}
+
+/// The LLVM major an `ld.lld --version` banner names: the version token after the `LLD ` word on
+/// its only line (`Ubuntu LLD 19.1.7`, `LLD 20.1.0 (compatible with GNU linkers)`,
+/// `FreeBSD 14.2 LLD 18.1.8`), up to a blank or the line's end, must be dot-separated decimal
+/// components. GNU `ld`, `gold`, `mold`, `LLD` inside another word, a second non-blank line,
+/// a malformed token (`20.`, `20.bad`, `20.0.0git`) and an overflowing major answer `None`:
+/// an unknown version keeps the default TLS dialect.
+pub fn link_parse_lld_major(version_text: str) -> Option<u64> {
+    let line_end = try { std.text.find(version_text, "\n")? } catch { NotFound {} => version_text.len() }
+    let rest: u64 = line_end
+    while rest < version_text.len() {
+        let b = version_text.byte(rest)
+        if b != '\n' && !link_ascii_blank(b) { return Option<u64>.None }
+        rest = rest + 1u64
+    }
+    let line = version_text[0u64..line_end].clone()
+    let at: u64 = 0
+    while at + 4u64 <= line.len() {
+        let word = line.byte(at) == 'L' && line.byte(at + 1u64) == 'L' && line.byte(at + 2u64) == 'D' && line.byte(at + 3u64) == ' '
+        if word && (at == 0u64 || link_ascii_blank(line.byte(at - 1u64))) {
+            let start = at + 4u64
+            let end = start
+            while end < line.len() && !link_ascii_blank(line.byte(end)) { end = end + 1u64 }
+            return link_parse_dotted_major(line[start..end])
+        }
+        at = at + 1u64
+    }
+    Option<u64>.None
+}
+
+/// Parse the leading `u64` major component of a dotted-decimal token ([[link_dotted_decimal]]),
+/// returning `None` for malformed tokens or overflow.
+priv fn link_parse_dotted_major(tok: str) -> Option<u64> {
+    if !link_dotted_decimal(tok) { return .None }
+    let end: u64 = 0
+    while end < tok.len() && tok.byte(end) != '.' { end += 1 }
+    try { .Some(std.num.parse_u64(tok[0..end])?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Whether `tok` is one or more non-empty runs of ASCII digits joined by single dots.
+priv fn link_dotted_decimal(tok: str) -> bool {
+    let run: u64 = 0
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b == '.' {
+            if run == 0u64 { return false }
+            run = 0u64
+        } else if b >= '0' && b <= '9' {
+            run = run + 1u64
+        } else {
+            return false
+        }
+    }
+    run > 0u64
+}
+
+priv fn link_ascii_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+/// The linker a package's `ld_flags` pick for the Clang driver: `--ld-path=<path>` names the
+/// program itself and `-fuse-ld=<value>` names `ld.<value>` (or an absolute path).
+@derive(Eq)
+pub enum LinkerOverride { LdPath { path: str }, FuseLd { value: str } }
+
+/// What driver flags tell Clang about its linker: nothing (`Default`), one linker for certain
+/// (`Picked`), or `Ambiguous` when a `--ld-path=` or `-fuse-ld=` might be another flag's
+/// operand, carrying every such token in order so a caller can ask what all of them name. An
+/// ambiguous selection is `open` when Clang might also run a linker no candidate names: its
+/// default, when no override was certain before the scan lost track, or whatever an `@file`
+/// response file names.
+pub enum LinkerSelection { Default, Picked { ov: LinkerOverride }, Ambiguous { candidates: Vec<LinkerOverride>, open: bool } }
+
+/// The `--ld-path=` or `-fuse-ld=` that `f` spells, both Joined options that take no operand.
+priv fn link_override_token(f: str) -> Option<LinkerOverride> {
+    if f.starts_with("--ld-path=") { return Option.Some { value: LinkerOverride.LdPath { path: f[10u64..f.len].clone() } } }
+    if f.starts_with("-fuse-ld=") { return Option.Some { value: LinkerOverride.FuseLd { value: f[9u64..f.len].clone() } } }
+    Option.None
+}
+
+/// Whether `f` is a driver flag known to take no separate operand and to only feed the linker: a
+/// `-Wl,` list, a joined `-L<dir>` or `-l<name>`, or a link-mode switch. The one list of such
+/// switches; a separate `-L`, `-l`, `-u` or `-rpath` takes the next token and is not here.
+pub fn link_ld_flag_no_arg(f: str) -> bool {
+    f.starts_with("-Wl,") || (f.starts_with("-L") && f.len() > 2u64) || (f.starts_with("-l") && f.len() > 2u64 && !link_is_reserved_l_flag(f))
+        || f == "-pthread" || f == "-static" || f == "-shared" || f == "-pie" || f == "-no-pie" || f == "-rdynamic" || f == "-s"
+}
+
+/// Static program-proof classification of linker driver `flags` for `ld_flags_scan`: `.Modeled`
+/// when every token is modeled by the scanner, `.EmptyPrefix` when the only gap is an empty
+/// `-B ""` / `--prefix=` directory entry (refused under `.NonEmptyOnly`), and `.Unmodeled` when an
+/// explicit override, indirect source, unknown/driver-path-altering flag, or dangling
+/// operand-taking flag appears.
+@derive(Copy, Eq)
+priv enum LinkProofFlags { Modeled, EmptyPrefix, Unmodeled }
+
+/// Single-pass scan of linker driver `flags`: Clang-precedence linker selection, option-position
+/// search prefixes (`-B` / `--prefix`, excluding ELF linker switches like `-Bstatic` and
+/// `-Bsymbolic*`), whether an indirect flag source (`@file` in any slot, or `--config` /
+/// `--config=` in option position) appears without reading it, and the static program-proof
+/// classification [[LinkProofFlags]].
+priv struct LinkFlagsScan {
+    priv selection: LinkerSelection
+    priv opt_override: Option<LinkerOverride>
+    priv search_dirs: Option<Vec<str>>
+    priv has_indirect: bool
+    priv proof_flags: LinkProofFlags
+}
+
+priv fn link_flag_is_search_prefix(f: str) -> bool {
+    if f == "-B" || f == "--prefix" || f.starts_with("--prefix=") { return true }
+    if !f.starts_with("-B") { return false }
+    let rest = f[2..f.len()]
+    rest != "static" && rest != "dynamic" && rest != "symbolic" && !rest.starts_with("symbolic-")
+        && rest != "no-symbolic" && rest != "group" && rest != "shareable" && rest != "direct" && rest != "local"
+}
+
+/// Shared operand-aware scanner backing [[ld_flags_effective_linker_override]] and ELF linker
+/// resolution. Checks `@file` in every slot (matching Clang's pre-parse response-file expansion)
+/// and uses [[cc_driver_flag_takes_next_arg]] (including `-Xarch_<arch>`, which Clang ignores on
+/// ELF for `-fuse-ld=` / `-B` and rejects for `--config=` or operand-taking flags) so operands do
+/// not trigger `search_dirs`, `has_indirect`, or `opt_override` while leaving conservative
+/// `selection` unchanged.
+priv fn ld_flags_scan(flags: Vec<str>) -> LinkFlagsScan {
+    let ld_path: Option<str> = .None
+    let fuse: Option<str> = .None
+    let opt_ld_path: Option<str> = .None
+    let opt_fuse: Option<str> = .None
+    let candidates: Vec<LinkerOverride> = []
+    let certain = true
+    let synced = true
+    let response = false
+    let has_search = false
+    let search_dirs: Vec<str> = []
+    let has_indirect = false
+    let skip_next = false
+    let take_search_next = false
+    let proof_flags: LinkProofFlags = .Modeled
+    for f in flags {
+        if f.starts_with("@") {
+            response = true
+            has_indirect = true
+            synced = false
+            certain = false
+            proof_flags = .Unmodeled
+            skip_next = false
+            take_search_next = false
+            continue
+        }
+        if link_override_token(f) is .Some(ov) {
+            if !synced { certain = false }
+            else {
+                match ov {
+                    .LdPath { path } => { ld_path = .Some(path.clone()) }
+                    .FuseLd { value } => { fuse = .Some(value.clone()) }
+                }
+            }
+            if !skip_next {
+                match ov {
+                    .LdPath { path } => { opt_ld_path = .Some(path.clone()) }
+                    .FuseLd { value } => { opt_fuse = .Some(value.clone()) }
+                }
+                proof_flags = .Unmodeled
+            }
+            candidates.push(ov)
+            if take_search_next {
+                search_dirs.push(f.clone())
+                take_search_next = false
+            }
+            skip_next = false
+            continue
+        }
+        let is_config = f == "--config" || f.starts_with("--config=")
+        if is_config {
+            response = true
+            synced = false
+            certain = false
+        } else if f == "-Xlinker" || f == "--for-linker" || f.starts_with("--for-linker=") {
+            synced = false
+            certain = false
+        } else if f.starts_with("-") && !link_ld_flag_no_arg(f) {
+            synced = false
+        }
+        if skip_next {
+            if take_search_next {
+                if f != "" {
+                    search_dirs.push(f.clone())
+                } else if proof_flags is .Modeled {
+                    proof_flags = .EmptyPrefix
+                }
+            }
+            take_search_next = false
+            skip_next = false
+            continue
+        }
+        if is_config {
+            has_indirect = true
+            proof_flags = .Unmodeled
+        } else if link_flag_is_search_prefix(f) {
+            has_search = true
+            if f == "-B" || f == "--prefix" {
+                take_search_next = true
+            } else if f.starts_with("--prefix=") {
+                if f.len() > 9 {
+                    search_dirs.push(f[9..f.len()].clone())
+                } else if proof_flags is .Modeled {
+                    proof_flags = .EmptyPrefix
+                }
+            } else {
+                search_dirs.push(f[2..f.len()].clone())
+            }
+        } else if !link_ld_flag_passthrough(f) {
+            proof_flags = .Unmodeled
+        }
+        if cc_driver_flag_takes_next_arg(f) { skip_next = true }
+    }
+    if skip_next { proof_flags = .Unmodeled }
+    let selection: LinkerSelection = if !certain {
+        .Ambiguous { candidates, open: response || (ld_path is .None && fuse is .None) }
+    } else if ld_path is .Some(path) {
+        .Picked { ov: .LdPath { path: path.clone() } }
+    } else if fuse is .Some(value) {
+        .Picked { ov: .FuseLd { value: value.clone() } }
+    } else {
+        .Default
+    }
+    let opt_override: Option<LinkerOverride> = if opt_ld_path is .Some(path) {
+        .Some(.LdPath { path: path.clone() })
+    } else if opt_fuse is .Some(value) {
+        .Some(.FuseLd { value: value.clone() })
+    } else {
+        .None
+    }
+    LinkFlagsScan {
+        selection, opt_override,
+        search_dirs: if has_search { .Some(search_dirs) } else { .None },
+        has_indirect,
+        proof_flags,
+    }
+}
+
+/// Whether `ld_flags` contains any explicit or candidate `--ld-path=` / `-fuse-ld=` token.
+priv fn ld_flags_have_linker_override(ld_flags: Vec<str>) -> bool {
+    match ld_flags_effective_linker_override(ld_flags) {
+        .Default => false
+        .Picked { .. } => true
+        .Ambiguous { candidates, .. } => candidates.len() > 0
+    }
+}
+
+/// The linker `flags` select the way Clang does, decided only where the answer is certain: the
+/// last `--ld-path=` wins over any `-fuse-ld=`, else the last `-fuse-ld=`. A token is known to
+/// start an option only while every token before it is a selection token, a flag known to take
+/// no operand ([[link_ld_flag_no_arg]]) or a non-flag input; any other `-` flag might take later
+/// tokens as its operands (`-I`, `-include`, a separate `-L`, `-Xarch_*`, a multi-argument
+/// Darwin flag), so a selection token after one makes the answer `Ambiguous`. `-Xlinker` hands
+/// its operand to whatever linker runs unread, so any selection beside one is `Ambiguous`, and an
+/// `@file` anywhere (or `--config` / `--config=` in option position) expands to unseen driver
+/// flags, so it makes the answer `Ambiguous` and `open`. Selection certainty relies on the
+/// allowlist [[link_ld_flag_no_arg]] rather than trusting an open-ended operand list, while
+/// `ld_flags_scan`'s separate search-prefix and `--config` tracking consults
+/// [[cc_driver_flag_takes_next_arg]] ([[CC_SEPARATE_ARG_FLAGS]]).
+pub fn ld_flags_effective_linker_override(flags: Vec<str>) -> LinkerSelection {
+    ld_flags_scan(flags).selection
+}
+
+/// Whether `ov` names an `lld` ([[link_linker_name_is_lld]]).
+pub fn link_override_is_lld(ov: LinkerOverride) -> bool {
+    match ov {
+        LinkerOverride.LdPath { path } => link_linker_name_is_lld(path)
+        LinkerOverride.FuseLd { value } => link_linker_name_is_lld(value)
+    }
+}
+
+/// Lowercased program basename after the last `/` or `\`, with an optional ASCII
+/// case-insensitive `.exe` suffix stripped. The one normalizer for tool-name identity checks.
+priv fn tool_basename_stem(prog: str) -> str {
+    ascii_lower(strip_exe_suffix(path_basename(prog)))
+}
+
+/// Whether a linker program or `-fuse-ld=` value's basename names `lld` (`lld`, `lld-17`,
+/// `ld.lld`, `ld.lld-19`; case-insensitive, optional `.exe`, either path separator).
+pub fn link_linker_name_is_lld(name: str) -> bool {
+    let base = tool_basename_stem(name)
+    base == "lld" || base.starts_with("lld-") || base == "ld.lld" || base.starts_with("ld.lld-")
+}
+
+/// Glob matching Blood's reserved `__blood_*` internal runtime namespace.
+priv const CDYLIB_HIDDEN_GLOB: str = "__blood_*"
+
+/// Internal runtime symbols kept local in a standalone `CDylib` on both Mach-O and ELF when a
+/// link carries no explicit `@export` allowlist (the low-level synthetic-plan fallback). Mirrors
+/// [[blood.internal_runtime_symbol]] ([[blood.INTERNAL_EXPORT_HOOKS]] plus the `"__blood_*"`
+/// glob), so the fallback hide list stays in sync with the runtime automatically.
+pub fn cdylib_hidden_syms() -> Vec<str> {
+    let out = Vec.with_capacity<str>(blood.INTERNAL_EXPORT_HOOKS.len() + 1u64)
+    for hook in blood.INTERNAL_EXPORT_HOOKS { out.push(hook.clone()) }
+    out.push(CDYLIB_HIDDEN_GLOB.clone())
+    out
+}
+
+/// The five C entry points a `--cdylib` host may resolve directly beside its `@export` roots
+/// (`compiler/llvm/ffi/cdylib_embed.blood`); the exact export allowlist always keeps them.
+pub const CDYLIB_HOST_HOOKS: [str; 5] = [
+    "blood_thread_enter",
+    "blood_thread_leave",
+    "blood_last_trap_code",
+    "blood_last_trap_msg",
+    "blood_cdylib_last_trap",
+]
+
+/// Platform loader entry points kept visible in every Android `CDylib`. Apps define
+/// `ANativeActivity_onCreate` for `NativeActivity`, and may define the JNI load/unload hooks.
+pub const ANDROID_CDYLIB_ENTRYPOINTS: [str; 3] = [
+    "ANativeActivity_onCreate",
+    "JNI_OnLoad",
+    "JNI_OnUnload",
+]
+
+/// Whether `sym` is an internal runtime hook that must stay unexported from a `CDylib`
+/// (matching `llvm_unit.blood`'s `is_internal_export_sym` and [[blood.internal_runtime_symbol]]).
+priv fn cdylib_internal_sym(sym: str) -> bool { blood.internal_runtime_symbol(sym) }
+
+/// Whether `p` is a usable `--rt-prefix`: an ASCII letter, then up to 31 letters, digits or `_`,
+/// never ending in `_` (the hook names add their own). `blood` itself is the default.
+pub fn rt_prefix_ok(p: str) -> bool {
+    if p.len == 0 || p.len > 32 || !std.text.is_ascii_alpha(p.byte(0)) || p.byte(p.len - 1) == 95 { return false }
+    for i in 1..p.len {
+        let b = p.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 95) { break false }
+    } else { true }
+}
+
+/// The prefix a link renames the host hooks to: empty for none or the default `blood`.
+pub fn rt_prefix_effective(p: str) -> str {
+    if p == "blood" { "" } else { p.clone() }
+}
+
+/// The five host hooks a library with `--rt-prefix pfx` publishes: [[CDYLIB_HOST_HOOKS]] with
+/// `blood_` replaced by `<pfx>_`, in the same order; the plain table when `pfx` is empty or
+/// `blood`. Two Blood libraries in one process (two `RTLD_GLOBAL` `--cdylib`s, or two
+/// `--staticlib`s in one app) each keep their own surface this way.
+pub fn cdylib_host_hooks_for(pfx: str) -> Vec<str> {
+    let p = rt_prefix_effective(pfx)
+    let out: Vec<str> = []
+    for hook in CDYLIB_HOST_HOOKS {
+        out.push(if p == "" { hook.clone() } else { "${p}_${hook[6u64..hook.len]}" })
+    }
+    out
+}
+
+/// The linker arguments that publish the runtime's `blood_*` host hooks under `<pfx>_*`: ELF
+/// `--defsym`, Mach-O `-alias` and COFF `/EXPORT:new=old`. The exact export list names only the
+/// prefixed spellings, so the `blood_*` definitions stay local (ELF, Mach-O); a COFF DLL keeps
+/// exporting both, which no import resolves by accident since DLL symbols never interpose. Empty
+/// when there is no prefix, and for Wasm, whose library has no host hooks.
+pub fn rt_prefix_link_args(target: Target, pfx: str) -> Vec<str> {
+    let p = rt_prefix_effective(pfx)
+    let out: Vec<str> = []
+    if p == "" { return out }
+    let renamed = cdylib_host_hooks_for(p)
+    for i in 0..renamed.len() {
+        let old = CDYLIB_HOST_HOOKS[i]
+        let new = renamed[i]
+        match target.obj_format() {
+            compiler.ObjFormat.Elf => out.push("-Wl,--defsym=${new}=${old}")
+            compiler.ObjFormat.MachO => out.push("-Wl,-alias,_${old},_${new}")
+            compiler.ObjFormat.Coff => { out.push("-Xlinker"); out.push("/EXPORT:${new}=${old}") }
+            compiler.ObjFormat.Wasm => ()
+        }
+    }
+    out
+}
+
+/// The closed linker allowlist for a `--cdylib` built with `--rt-prefix pfx`: every explicit
+/// `@export` C symbol plus the host hooks from [[cdylib_host_hooks_for]] ([[CDYLIB_HOST_HOOKS]]
+/// when `pfx` is `""` or `"blood"`, prefixed otherwise so the `blood_*` spellings stay local),
+/// sorted and unique, with internal runtime hooks kept out.
+pub fn cdylib_export_allowlist_for(exports: Vec<str>, pfx: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    for raw in exports {
+        let sym = std.text.trim(raw)
+        if sym != "" && !cdylib_internal_sym(sym) { let _ = seen.insert_str_view(sym) }
+    }
+    for hook in cdylib_host_hooks_for(pfx) { let _ = seen.insert_str_view(hook) }
+    blood.sorted<str>(seen.items_view())
+}
+
+/// Anonymous ELF version script hiding [[cdylib_hidden_syms]] (`global:` precedes `local:` for
+/// GNU ld). This is the fallback for a plan with no collected export list.
+pub fn cdylib_elf_version_script() -> str {
+    let out: str = "{\n  global:\n    *;\n  local:\n"
+    for sym in cdylib_hidden_syms() {
+        out.push("    $sym;\n")
+    }
+    out.push("};\n")
+    out
+}
+
+/// Exact ELF version script for `exports` with `--rt-prefix pfx`: only the allowlisted `@export`
+/// symbols, host hooks from [[cdylib_host_hooks_for]] and Android loader entry points stay global;
+/// every other definition is local, so lld/ThinLTO internalizes the rest. `None` is a synthetic
+/// fallback plan and writes [[cdylib_elf_version_script]]; `Some([])` is a present empty allowlist
+/// and exports only the host hooks plus [[ANDROID_CDYLIB_ENTRYPOINTS]] on Android, with `local: *;`,
+/// never `global: *;`. Android links allow absent version-script names so optional JNI hooks need
+/// no forwarding Blood exports. Every symbol is double-quoted so keyword-named exports such as
+/// `extern` or `global` parse as exact symbol patterns instead of version-script keywords.
+pub fn cdylib_elf_version_script_prefixed(exports: Option<Vec<str>>, pfx: str, target: Target) -> str {
+    let .Some(list) = exports else { return cdylib_elf_version_script() }
+    let all = list.clone()
+    if target.is_android() {
+        for sym in ANDROID_CDYLIB_ENTRYPOINTS { all.push(sym.clone()) }
+    }
+    let out: str = "{\n  global:\n"
+    for sym in cdylib_export_allowlist_for(all, pfx) {
+        out.push("    \"$sym\";\n")
+    }
+    out.push("  local: *;\n};\n")
+    out
+}
+
+/// Exact Mach-O `-exported_symbols_list` contents for `exports` with `--rt-prefix pfx`: each
+/// allowlisted C symbol and host hook from [[cdylib_host_hooks_for]] ([[CDYLIB_HOST_HOOKS]] when
+/// `pfx` is `""` or `"blood"`) with the Mach-O leading underscore, one per line. ld64's
+/// `-exported_symbols_list` is a strict closed allowlist: every listed name must be a defined
+/// `_`-prefixed symbol in the image (a stale or misspelled name fails the link), and only listed
+/// symbols are exported.
+pub fn cdylib_apple_export_list_for(exports: Vec<str>, pfx: str) -> str {
+    let out: str = ""
+    for sym in cdylib_export_allowlist_for(exports, pfx) {
+        out.push("_$sym\n")
+    }
+    out
+}
+
+/// Default 8 MiB main-thread stack reserve on Windows (matches POSIX and prevents stack
+/// overflows during deep compiler recursion in self-hosted `blood.exe`).
+priv const WINDOWS_STACK_RESERVE_FLAG: str = "-Wl,/STACK:8388608"
+priv const WINDOWS_MAIN_CRT_ENTRY_FLAG: str = "-Wl,/ENTRY:mainCRTStartup"
+
+/// MSVC delay-load helper archive stem (`delayimp.lib`, providing `__delayLoadHelper2`), linked
+/// automatically on Windows when `ld_flags` contains `/DELAYLOAD:` (shared with `link_proof`).
+pub const WINDOWS_DELAYIMP_LIB_STEM: str = "delayimp"
+priv const WINDOWS_DELAYIMP_LIB_FLAG: str = "-ldelayimp"
+
+/// Required Windows system and dynamic UCRT libraries passed when linking via `clang.exe` + `lld-link`.
+priv const WINDOWS_SYSTEM_LIBS: [str; 8] = [
+    "-lkernel32",
+    "-lsynchronization",
+    "-lbcrypt",
+    "-lws2_32",
+    "-llegacy_stdio_definitions",
+    "-lmsvcrt",
+    "-lucrt",
+    "-lvcruntime",
+]
+
+/// The linker's own arguments for `target`: MSVC's `lld-link` (driven directly via
+/// `link_win_lld_argv` when cached `/LIBPATH:` discovery succeeds, or through `clang.exe` with
+/// `-Wl,` prefixes and dynamic UCRT `-fms-runtime-lib=dll`) takes `/Brepro`, `/STACK:8388608`
+/// on executables/hosts, `/OPT:REF` + `/OPT:SAFEICF` on Release (`/OPT:NOREF` on `HostExport`/`Dylib`
+/// since omitting `/OPT:REF` leaves GC on by default), `/OPT:NOREF` + `/INCREMENTAL:NO` on Dev/Test,
+/// and `/DEBUG` + `/pdbaltpath:%_PDB%` when `keep_syms` (else `/DEBUG:NONE` on all profiles); ld64 takes
+/// `-dead_strip` on Release (skipped on `HostExport`/`Dylib`) and `-no_deduplicate` on Dev/Test (never
+/// `-no_uuid`, because Apple `dyld` aborts on executables missing `LC_UUID` and `ld64`'s default
+/// `LC_UUID` is already content-hashed), and an ELF `ld` takes full RELRO on every profile,
+/// `--gc-sections` and `-lm`.
+priv fn link_platform_args(target: Target, kind: LinkKind, purpose: EmitPurpose, lld: LinkLld, keep_syms: bool, debug_symbols: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let release = purpose is EmitPurpose.Release
+    let skip_gc = kind is LinkKind.HostExport || kind is LinkKind.Dylib
+    match target.obj_format() {
+        compiler.ObjFormat.Coff => {
+            // Skips the entire Windows lld-link block (`-fms-runtime-lib=dll`, `-fuse-ld=lld`,
+            // `/Brepro`, `/NODEFAULTLIB:libcmt`, `/STACK:*`, `/OPT:*`, `/INCREMENTAL:NO`,
+            // `/DEBUG*` and PDB flags), not just UCRT, stack reserve and PDB policy.
+            if !target.is_windows() { return out }
+            out.push("-fms-runtime-lib=dll")
+            out.push("-fuse-ld=lld")
+            out.push("-Wl,/Brepro")
+            out.push("-Wl,/NODEFAULTLIB:libcmt")
+            if kind is LinkKind.Executable || kind is LinkKind.HostExport {
+                out.push(WINDOWS_STACK_RESERVE_FLAG.clone())
+            }
+            if release {
+                if skip_gc { out.push("-Wl,/OPT:NOREF") } else { out.push("-Wl,/OPT:REF") }
+                out.push("-Wl,/OPT:SAFEICF")
+            } else {
+                out.push("-Wl,/OPT:NOREF")
+                out.push("-Wl,/INCREMENTAL:NO")
+            }
+            if keep_syms {
+                out.push("-Wl,/DEBUG")
+                out.push("-Wl,/pdbaltpath:%_PDB%")
+            } else {
+                out.push("-Wl,/DEBUG:NONE")
+            }
+            return out
+        }
+        compiler.ObjFormat.MachO => {
+            if release && !skip_gc { out.push("-Wl,-dead_strip") }
+            if !release { out.push("-Wl,-no_deduplicate") }
+            // Only a macOS image may search the host's desktop frameworks. An app slice gets its
+            // frameworks from its own SDK or the linking Xcode project, never from macOS AppKit.
+            if target.os() is compiler.TargetOsKind.MacOs {
+                for d in DARWIN_FRAMEWORK_DIRS { out.push("-F$d") }
+            }
+            let keep = keep_syms || !link_release_strips(kind)
+            for a in link_flags_target(target, purpose, LinkFlavor.Apple) {
+                if !(keep && a == "-Wl,-x") { out.push(a.clone()) }
+            }
+            return out
+        }
+        compiler.ObjFormat.Elf => {
+            match lld {
+                LinkLld.Versioned { ver } => { out.push("-fuse-ld=lld-$ver"); out.push("-Wl,--no-dependent-libraries") }
+                LinkLld.Lld => { out.push("-fuse-ld=lld"); out.push("-Wl,--no-dependent-libraries") }
+                LinkLld.At { path } => { out.push("--ld-path=$path"); out.push("-Wl,--no-dependent-libraries") }
+                LinkLld.Absent => ()
+            }
+            if !skip_gc { out.push("-Wl,--gc-sections") }
+            out.push(if debug_symbols { "-Wl,--build-id=sha1" } else { "-Wl,--build-id=none" })
+            // Resolve the PLT before the loader seals the GOT. Direct ld.lld unwraps this
+            // same flag for both PIE and shared images, regardless of clang's defaults.
+            if link_is_image(kind) {
+                out.push("-Wl,-z,relro,-z,now")
+                // Android 15+ requires 16 KiB PT_LOAD alignment; NDK r27 defaults to 4096.
+                if target.is_android() { out.push("-Wl,-z,max-page-size=16384") }
+            }
+            // Scope as-needed to our implicit base libraries. Package libraries may run
+            // constructors without exporting any referenced symbol, and the caller owns their
+            // policy. Linux GNU adds -ldl and -lpthread so glibc < 2.34 resolves dl* and
+            // pthread_* symbols; glibc 2.34+ folds both into libc and drops the empty stubs.
+            if target.os() is compiler.TargetOsKind.Linux | compiler.TargetOsKind.Android {
+                out.push("-Wl,--push-state")
+                out.push("-Wl,--as-needed")
+                out.push("-lm")
+                if target.os() is compiler.TargetOsKind.Linux && target.env() is compiler.ParsedEnv.Gnu {
+                    out.push("-ldl")
+                    out.push("-lpthread")
+                }
+                out.push("-Wl,--pop-state")
+            } else {
+                out.push("-lm")
+            }
+            let flavor: LinkFlavor = if lld is LinkLld.Absent { LinkFlavor.Elf } else { LinkFlavor.ElfIcf }
+            let keep = keep_syms || !link_release_strips(kind)
+            for a in link_flags_target(target, purpose, flavor) {
+                if !(keep && a == "-Wl,-s") { out.push(a.clone()) }
+            }
+            return out
+        }
+        compiler.ObjFormat.Wasm => out
+    }
+}
+
+/// Whether a Release `kind` image drops its static symbol table (ELF `-Wl,-s`, ld64 `-Wl,-x`)
+/// when `keep_syms` is off: an `Executable` and a standalone `CDylib`, whose callers resolve
+/// only `.dynsym` / exported globals (the `@export` allowlist and host hooks survive both
+/// strips). A `HostExport` host and a hot-reload `Dylib` keep theirs for the patch loader, and a
+/// `StaticLib` archive has no link to strip.
+priv fn link_release_strips(kind: LinkKind) -> bool {
+    kind is LinkKind.Executable || kind is LinkKind.CDylib
+}
+
+/// Canonical Windows `clang.exe` + `lld-link` release executable `(link_flags, system_libs)`
+/// for `target`, derived from `link_platform_args` and `WINDOWS_SYSTEM_LIBS` so `blood build --emit-ir`'s
+/// `bootstrap.ps1` shares one source of truth with `link_argv`.
+pub fn link_win_bootstrap_args(target: Target) -> (Vec<str>, Vec<str>) {
+    let win_target: Target = if target.is_windows() {
+        target
+    } else if target.arch() is compiler.TargetArch.Aarch64 {
+        WINDOWS_ARM64
+    } else {
+        WINDOWS_X64
+    }
+    let flags = link_platform_args(win_target, LinkKind.Executable, EmitPurpose.Release, LinkLld.Absent, false, false)
+    let libs: Vec<str> = [lib.clone() for lib in WINDOWS_SYSTEM_LIBS]
+    (flags, libs)
+}
+
+/// Whether a single `-rpath` operand is safe to pass to a linker for `target`: non-empty, no
+/// empty or bare-relative `:`-separated entry (which `ld.so` resolves against the working
+/// directory), and `@`-prefixed entries only on Mach-O for dyld's loader tokens.
+priv fn link_rpath_value_ok(val: str, target: RpathTarget) -> bool {
+    if val == "" { return false }
+    if val.starts_with("@") {
+        return target is .MachO && !val.contains(":") && rpath_is_apple_token(val)
+    }
+    for part in val.split(":") {
+        if part == "" || part.starts_with("@") { return false }
+        if path_is_abs(part) { continue }
+        if target is .Other && (part == r"$ORIGIN" || part.starts_with(r"$ORIGIN/")) { continue }
+        return false
+    }
+    true
+}
+
+/// Flatten `ld_flags` into `(token, bare_argv)` pairs for `-rpath` inspection, expanding
+/// `-Wl,a,b` (not bare argv, so `clang` does not expand `@file` itself) and `-Xlinker x` (bare
+/// argv, which `clang` expands before option parsing).
+priv fn link_rpath_tokens(ld_flags: Vec<str>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let k: u64 = 0
+    while k < ld_flags.len() {
+        let f = ld_flags[k]
+        if f.starts_with("-Wl,") {
+            let rest = f[4u64..f.len()].clone()
+            for part in rest.split(",") { out.push((part.clone(), false)) }
+            k += 1
+            continue
+        }
+        if f == "-Xlinker" {
+            if k + 1 < ld_flags.len() {
+                out.push((ld_flags[k + 1].clone(), true))
+                k += 2
+                continue
+            }
+            k += 1
+            continue
+        }
+        out.push((f.clone(), true))
+        k += 1
+    }
+    out
+}
+
+/// Every `-rpath` / `--rpath` operand in `ld_flags`, as `(value, bare_argv)`. A trailing `-rpath`
+/// without an operand yields `("", false)`.
+priv fn link_rpath_operands(ld_flags: Vec<str>) -> Vec<(str, bool)> {
+    let toks = link_rpath_tokens(ld_flags)
+    let out: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let (t, _) = toks[i]
+        if t == "-rpath" || t == "--rpath" {
+            if i + 1 < toks.len() {
+                let (v, bare) = toks[i + 1]
+                out.push((v.clone(), bare))
+                i += 2
+            } else {
+                out.push(("", false))
+                i += 1
+            }
+            continue
+        }
+        if t.starts_with("-rpath=") {
+            out.push((t[7u64..t.len()].clone(), false))
+        } else if t.starts_with("--rpath=") {
+            out.push((t[8u64..t.len()].clone(), false))
+        }
+        i += 1
+    }
+    out
+}
+
+/// The first unsafe `-rpath` / `--rpath` operand in `ld_flags` for `target`, or `None` when every
+/// rpath is safe. Refuses `@`-prefixed rpaths on non-Mach-O targets, non-dyld or bare-argv `@`
+/// rpaths on Mach-O (which `clang` expands as response files), and empty or relative entries.
+pub fn link_first_bad_rpath_flag(ld_flags: Vec<str>, target: RpathTarget) -> Option<str> {
+    for (val, bare) in link_rpath_operands(ld_flags) {
+        if val == "" { return .Some("-rpath") }
+        if bare && val.starts_with("@") { return .Some(val.clone()) }
+        if !link_rpath_value_ok(val, target) { return .Some(val.clone()) }
+    }
+    .None
+}
+
+/// All `@`-prefixed `-rpath` / `--rpath` operands in `ld_flags` (for response-file collision
+/// checks before spawning a Mach-O linker).
+pub fn link_at_rpath_tokens(ld_flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (val, _) in link_rpath_operands(ld_flags) {
+        if val.starts_with("@") { out.push(val.clone()) }
+    }
+    out
+}
+
+/// Whether `path` has a directory entry (including a dangling symlink) or cannot be proven absent
+/// via `lstat`. Used to refuse `@`-prefixed linker tokens that collide with a file a driver or
+/// linker could expand as a response file.
+pub fn link_response_file_present(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut st)
+    code != std.os.ENOENT && code != std.os.ENOTDIR
+}
+
+/// Every linker argument `inputs` adds beyond the response-file object list, in the order a
+/// package wrote them: search dirs, then libs, then frameworks, then its own ld flags. Callers
+/// executing a linker must validate `inputs` with [[link_inputs_refused]] first.
+pub fn link_plan_args(inputs: LinkInputs) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in inputs.lib_dirs { out.push("-L${d}") }
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
+    }
+    for f in inputs.frameworks { out.push("-framework"); out.push(f.clone()) }
+    for x in inputs.ld_flags { out.push(x.clone()) }
+    out
+}
+
+/// Every object a link names, deduplicated in first-seen order: `plan.objects` then
+/// `inputs.native_objs`, omitting native objects for a Dylib exactly like `link_rsp_text`.
+/// With `safe_args`, paths are guarded through `safe_arg_path` before deduplication so `-x`
+/// and `./-x` collapse to one entry.
+priv fn link_dedup_objects_for(plan: LinkPlan, inputs: LinkInputs, safe_args: bool) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    if safe_args {
+        for o in plan.objects {
+            let safe = safe_arg_path(o)
+            if seen.insert_str_view(safe) { out.push(move safe) }
+        }
+        if !(plan.kind is LinkKind.Dylib) {
+            for o in inputs.native_objs {
+                let safe = safe_arg_path(o)
+                if seen.insert_str_view(safe) { out.push(move safe) }
+            }
+        }
+        return out
+    }
+    for o in plan.objects {
+        if seen.insert_str_view(o) { out.push(o.clone()) }
+    }
+    if !(plan.kind is LinkKind.Dylib) {
+        for o in inputs.native_objs {
+            if seen.insert_str_view(o) { out.push(o.clone()) }
+        }
+    }
+    out
+}
+
+priv fn link_dedup_objects(plan: LinkPlan, inputs: LinkInputs) -> Vec<str> {
+    link_dedup_objects_for(plan, inputs, false)
+}
+
+/// The response file's contents: every object, the LLVM ones then the native ones, one path a
+/// line, so a binary linking hundreds of objects stays one short command line. A dylib omits all
+/// native objects: the host owns them. Both `clang`/`clang.exe` (GCC-style driver) and `wasm-ld`
+/// (with `--rsp-quoting=posix`) parse `@rsp` with `llvm::cl::TokenizeGNUCommandLine` on every host,
+/// so every word uses POSIX/GNU escaping (`\"` and `\\`), and every path goes through
+/// `safe_arg_path` before tokenization so a leading `-` or `@` is never read as a flag or nested
+/// response file; deduplication runs on that guarded spelling.
+pub fn link_rsp_text(plan: LinkPlan, inputs: LinkInputs) -> str {
+    let lines: str = ""
+    for o in link_dedup_objects_for(plan, inputs, true) {
+        lines.push(rsp_word(o))
+    }
+    lines
+}
+
+/// Response file contents with an optional synthesized Windows `.res` resource file appended
+/// after objects (included for DLLs as well as executables, since `Dylib` omits `native_objs`).
+/// The resource path is guarded with `safe_arg_path` like the object paths.
+pub fn link_rsp_text_with_res(plan: LinkPlan, inputs: LinkInputs, extra_res: Option<str>) -> str {
+    let lines = link_rsp_text(plan, inputs)
+    if extra_res is Option.Some(res_path) && res_path != "" {
+        lines.push(rsp_word(safe_arg_path(res_path)))
+    }
+    lines
+}
+
+/// One GNU/POSIX response-file word and its newline: `path` bare when every byte is read as itself,
+/// else a quoted word with every `"` and `\` escaped by `\`. Empty strings and words starting with
+/// `#` or `@` are always quoted so LLVM response-file tokenization preserves `#` (not a comment)
+/// and keeps the direct rsp_word contract for `@`. Quoting does not stop GNU tokenization: it
+/// strips the quotes before expanding a leading `@` as a nested response file or parsing a
+/// leading `-` as an option, so callers passing literal file paths guard those with
+/// `safe_arg_path` first (`link_rsp_text` and `link_rsp_text_with_res` do); callers sharing a
+/// ThinLTO partition reject leading `@` separately via `link_object_paths_safe_for_shared_thinlto`.
+priv fn rsp_word(path: str) -> str {
+    let needs_quote: bool = if path.len == 0u64 || path.byte(0) == '#' || path.byte(0) == '@' {
+        true
+    } else {
+        for i in 0..path.len {
+            let c = path.byte(i)
+            if c <= ' ' || c == '"' || c == '\'' || c == '\\' { break true }
+        } else { false }
+    }
+    let out: str = ""
+    if needs_quote { std.text.push_byte(mut out, 34u8) }
+    let start: u64 = 0
+    for i in 0..path.len {
+        let c = path.byte(i)
+        if c != '"' && c != '\\' { continue }
+        if i > start { out.push(path[start..i]) }
+        std.text.push_byte(mut out, 92u8)
+        out.push(if c == '"' { "\"" } else { "\\" })
+        start = i + 1
+    }
+    if path.len > start { out.push(path[start..path.len]) }
+    if needs_quote { std.text.push_byte(mut out, 34u8) }
+    out.push("\n")
+    out
+}
+
+/// Every argument after the program name for one link, with the plan's own `knobs` (which
+/// `link_objects_with` resolved once). See `link_argv_with`.
+pub fn link_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lld: LinkLld) -> Vec<str> {
+    link_argv_with(plan, inputs, rsp, tmp, lld, plan.knobs)
+}
+
+/// Every argument after the program name for one link: the response file, the output, the
+/// `--target` rendered from `plan.target`, that target's linker flags, the
+/// `knobs`' LTO, PGO and relocation switches, and the package's own inputs. A pure list, so the
+/// argv a Windows or Apple link gets is a test's answer. `--emit-relocs` drops the release
+/// `-Wl,-s`: `ld.lld` rejects `--strip-all` beside it, and BOLT needs the symbol table anyway.
+pub fn link_argv_with(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lld: LinkLld, knobs: LinkKnobs) -> Vec<str> {
+    link_argv_with_ver(plan, inputs, rsp, tmp, lld, knobs, "")
+}
+
+/// [[link_argv_with]] with the exact version-script / exported-symbols-list path `ver_path`
+/// (the caller's `scratch.ver`). Empty derives `${rsp}.ver` for pure test plans; a direct Darwin
+/// link passes its separate `filelist` as `rsp`, so production links always pass `ver_path` here.
+pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lld: LinkLld, knobs: LinkKnobs, ver_path: str) -> Vec<str> {
+    let target = plan.target
+    let fmt = target.obj_format()
+    let ver = if ver_path != "" { ver_path.clone() } else { "${rsp}.ver" }
+    let out: Vec<str> = Vec.new()
+    out.push("@${rsp}")
+    out.push("-o")
+    out.push(safe_arg_path(tmp))
+    let flag = link_effective_target_flag(target)
+    if flag != "" { out.push(flag) }
+    let relocs = link_emit_relocs_args_for(plan, knobs.emit_relocs)
+    let san_args = link_sanitizer_args_for(plan, knobs.sanitizer)
+    let keep_syms = link_effective_keep_syms(plan, knobs, false)
+    let drop_strip = relocs.len() > 0u64
+    for a in link_platform_args(target, plan.kind, plan.purpose, lld, keep_syms, plan.debug_symbols) {
+        if drop_strip && a == "-Wl,-s" { continue }
+        out.push(a.clone())
+    }
+    let lto_plan = LinkPlan { thinlto_cache_dir: link_thinlto_cache_dir(plan, lld, knobs), knobs: knobs.clone(), ..plan.clone() }
+    for a in link_lto_args_for(lto_plan, lld, knobs.lto) { out.push(a.clone()) }
+    for a in link_tls_args_for(plan, lld, knobs) { out.push(a.clone()) }
+    for a in link_pgo_args_for(plan, knobs.pgo) { out.push(a.clone()) }
+    for a in san_args { out.push(a.clone()) }
+    for a in relocs { out.push(a.clone()) }
+    if keep_syms && WinPdbMode.for_profile(target.profile(), inputs.ld_flags) is .Managed {
+        out.push("-Xlinker")
+        out.push("/PDB:${windows_pdb_path(plan.out_path, tmp, plan.kind)}")
+    }
+    if win_res_should_embed(plan, inputs) {
+        out.push("-Wl,/MANIFEST:NO")
+    }
+    // Blood emits `@main` rather than `WinMain`; under `/SUBSYSTEM:WINDOWS`, `lld-link` and
+    // `link.exe` default to `WinMainCRTStartup` unless `/ENTRY:mainCRTStartup` is explicit.
+    if fmt is .Coff
+        && (plan.kind is .Executable | .HostExport)
+        && win_ld_flags_is_gui_subsystem(inputs.ld_flags)
+        && !win_ld_flags_has_entry(inputs.ld_flags) {
+        out.push(WINDOWS_MAIN_CRT_ENTRY_FLAG.clone())
+    }
+
+    match plan.kind {
+        LinkKind.Executable => ()
+        LinkKind.HostExport => match fmt {
+            compiler.ObjFormat.MachO => out.push("-Wl,-export_dynamic")
+            compiler.ObjFormat.Elf => out.push("-Wl,--export-dynamic")
+            compiler.ObjFormat.Coff | compiler.ObjFormat.Wasm => ()
+        }
+        LinkKind.Dylib => match fmt {
+            compiler.ObjFormat.MachO => {
+                out.push("-dynamiclib")
+                let base = path_basename(plan.out_path)
+                if base != "" { out.push("-Wl,-install_name,@rpath/$base") }
+                out.push("-Wl,-undefined,dynamic_lookup")
+            }
+            compiler.ObjFormat.Coff => {
+                out.push("-shared")
+                out.push("-Xlinker")
+                out.push("/IMPLIB:${windows_implib_path(plan.out_path, tmp)}")
+            }
+            compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => out.push("-shared")
+        }
+        LinkKind.CDylib => match fmt {
+            compiler.ObjFormat.MachO => {
+                out.push("-dynamiclib")
+                let base = path_basename(plan.out_path)
+                if base != "" { out.push("-Wl,-install_name,@rpath/$base") }
+                if plan.export_symbols is Option.Some {
+                    out.push("-Xlinker")
+                    out.push("-exported_symbols_list")
+                    out.push("-Xlinker")
+                    out.push(safe_arg_path(ver))
+                } else {
+                    for sym in cdylib_hidden_syms() { out.push("-Wl,-unexported_symbol,_$sym") }
+                }
+            }
+            compiler.ObjFormat.Coff => {
+                out.push("-shared")
+                out.push("-Xlinker")
+                out.push("/IMPLIB:${windows_implib_path(plan.out_path, tmp)}")
+            }
+            compiler.ObjFormat.Elf | compiler.ObjFormat.Wasm => {
+                out.push("-shared")
+                out.push("-Wl,--no-undefined")
+                out.push("-Wl,--exclude-libs,ALL")
+                if !(lld is LinkLld.Absent) || target.is_android() { out.push("-Wl,--undefined-version") }
+                if target.is_android() {
+                    let base = path_basename(plan.out_path)
+                    if base != "" {
+                        out.push("-Xlinker")
+                        out.push("--soname=${base}")
+                    }
+                }
+                out.push("-Xlinker")
+                out.push("--version-script=${ver}")
+            }
+        }
+        LinkKind.StaticLib => ()
+    }
+    if plan.kind is LinkKind.CDylib {
+        for a in rt_prefix_link_args(target, plan.rt_prefix) { out.push(a.clone()) }
+    }
+    for a in link_plan_args(inputs) { out.push(a.clone()) }
+    if target.is_windows() {
+        // `lld-link` and `link.exe` reference `__delayLoadHelper2` for `/DELAYLOAD:` imports;
+        // append `delayimp` after user objects and libs so a custom helper definition still wins.
+        if win_ld_flags_has_delayload(inputs.ld_flags) && !out.contains(WINDOWS_DELAYIMP_LIB_FLAG) {
+            out.push(WINDOWS_DELAYIMP_LIB_FLAG.clone())
+        }
+        for lib in WINDOWS_SYSTEM_LIBS {
+            if !out.contains(lib) { out.push(lib.clone()) }
+        }
+    }
+    out
+}
+
+/// wasm-ld defaults to a 64 KiB stack, which the resolver walks out of (`expr` -> `expr_value` -> `item_kind` ->
+/// `resolve_moved_with` is about 71 KiB), so a browser traps on an `i64.store` to a valid
+/// caller return slot. `--stack-first` puts the stack at address 0, so an overflow is a trap on
+/// an out-of-bounds address instead of a silent overwrite of data.
+pub const WASM_STACK_SIZE_ARG: str = "stack-size=1048576"
+
+/// Baseline + SIMD128 target features forwarded to `wasm-ld`'s LTO backend when `plan.wasm_lto_features` is empty.
+priv const WASM_DEFAULT_LTO_FEATURES: str = "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint"
+
+/// `wasm-ld`'s own arguments for one module: `--no-entry` for a freestanding module (no crt
+/// names an entry) and for every library, but not for a WASI executable, whose crt's `_start`
+/// is the entry; `--gc-sections` drops what nothing reaches; `--stack-first` with
+/// `WASM_STACK_SIZE_ARG`'s 1 MiB stack traps overflow at page 0; `--export-if-defined=__wasm_call_ctors`
+/// exposes static constructors when present; `@export` symbols anchor themselves via
+/// `"wasm-export-name"` + `@llvm.used` (no `--export-dynamic`); freestanding executables
+/// export `main` if defined; and `CDylib` modules pass `--export-memory` explicitly so hosts can
+/// read `instance.exports.memory` on both freestanding and WASI targets without relying on a
+/// linker default. `--allow-undefined` is never added unconditionally so accidental unresolved
+/// symbols still fail at link time; packages that import host symbols opt in via `ld_flags`. A
+/// release diet then passes `--lto-O<n>` and `-O<n>` for `opt` via [[opt_level_lld_flag]]
+/// (defaulting to `OptLevel.O3`; `Os`/`Oz` map to `-O2` since `wasm-ld` rejects non-numeric levels)
+/// and drops the name section, unless keeping symbols.
+pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep_syms: bool, opt: Option<OptLevel>) -> Vec<str> {
+    let out: Vec<str> = ["--gc-sections", "--stack-first", "-z", WASM_STACK_SIZE_ARG]
+    let wasi = target.os() is compiler.TargetOsKind.Wasi
+    if !(wasi && kind is LinkKind.Executable) { out.push("--no-entry") }
+    out.push("--export-if-defined=__wasm_call_ctors")
+    if kind is LinkKind.Executable && !wasi { out.push("--export-if-defined=main") }
+    if kind is LinkKind.CDylib { out.push("--export-memory") }
+    if purpose is EmitPurpose.Release {
+        let level = opt ?? OptLevel.O3
+        let opt_flag = opt_level_lld_flag(level)
+        out.push("--lto${opt_flag}")
+        out.push(opt_flag)
+        if !keep_syms { out.push("--strip-all") }
+    }
+    out
+}
+
+/// Every argument after `wasm-ld` for one WebAssembly link: the response file of objects, the
+/// output, the linker's own flags, then the search dirs, archives and ld flags a package
+/// declared. Frameworks are Apple's alone, so a wasm link never reads them. Callers executing
+/// `wasm-ld` must validate `inputs` with [[link_inputs_refused]] first.
+pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("--rsp-quoting=posix")
+    out.push("@${rsp}")
+    out.push("-o")
+    out.push(safe_arg_path(tmp))
+    for a in link_wasm_args(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt) { out.push(a.clone()) }
+    if plan.purpose is EmitPurpose.Release {
+        let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
+        out.push("--mllvm=-mattr=${feats}")
+        if link_thinlto_cache_dir(plan, .Absent, plan.knobs) is .Some(cache_dir) && cache_dir != "" {
+            out.push("--thinlto-cache-dir=${cache_dir}")
+        }
+    }
+    for d in inputs.lib_dirs { out.push("-L${d}") }
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is Option.None { out.push("-l${l}") }
+    }
+    for x in inputs.ld_flags { out.push(x.clone()) }
+    out
+}

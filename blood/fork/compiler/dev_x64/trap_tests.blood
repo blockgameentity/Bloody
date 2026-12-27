@@ -1,0 +1,113 @@
+/// Differential negative cases. The ordinary Program executable and the
+/// resident supervisor run separate compilations of exactly the same BIR.
+namespace blood.dev_x64;
+
+fn trap_main(names: Vec<str>) -> str {
+    let ir = ""
+    for name in names { ir.push("declare hidden fastcc i64 @$name()\n") }
+    ir.push("define i32 @main(i32 %n, ptr %argv, ptr %envp) {\n  switch i32 %n, label %invalid [\n")
+    for i in 0..names.len() { ir.push("  i32 ${i + 1}, label %arm$i\n") }
+    ir.push("  ]\ninvalid:\n  ret i32 99\n")
+    for i in 0..names.len() { ir.push("arm$i:\n  %v$i = call fastcc i64 @${names[i]}()\n  ret i32 98\n") }
+    ir.push("}\n")
+    ir
+}
+
+struct TrapCases {
+    kinds: Vec<str> = []
+    driver: Vec<str> = []
+    oracle: Vec<str> = []
+    blames: str = ""
+    functions: Vec<compiler.UnitInput> = []
+    names: Vec<str> = []
+    imports: Set<str> = Set.new()
+    units: Vec<blood.dev.DevUnit> = []
+}
+
+fn trap_cases() -> TrapCases fails { compiler.NativeGap, compiler.BodyGap, std.Malformed, blood.dev.Fallback } {
+    let out = TrapCases {}
+    let symbols = blood.dev.Symbols {}
+    for row in compiler.TRAPS {
+        let .Some(kind) = row.kind else { continue }
+        let i = out.kinds.len()
+        out.kinds.push(row.name.clone())
+        let wire = compiler.x64_trap_wire(kind, i)
+        let syms: Vec<compiler.AsmSymbol> = []
+        for d in 0..2u32 {
+            let unit = compiler.fixture_unit_input(wire, d, .Off, false)?
+            let name = "direct_${i}_$d"
+            let owner = if d == 0 { "driver" } else { "checked" }
+            out.blames.push("${unit.self_sym.blame_sym.raw} = hidden constant [${owner.len + 1} x i8] c\"$owner\\00\"\n")
+            if d == 0 {
+                out.driver.push(name.clone())
+                out.oracle.push(compiler.sym_ident(unit.self_sym.fn_sym.raw))
+            }
+            out.functions.push(unit)
+            syms.push(compiler.AsmSymbol { def: d, symbol: name.clone() })
+            symbols.entries.insert(name.clone(), test_entry(out.names.len().to_u32()))
+            out.names.push(name)
+        }
+        for d in 0..2u32 {
+            let sites = compiler.NativeProgram { owner: if d == 0 { "driver" } else { "checked" } }
+            let obj = compiler.lower_dev_x64(wire.module.clone(), d, syms.clone(), sites, .X86_64Linux)?
+            for r in obj.relocs {
+                if r.kind is .Pc32 || symbols.entries.contains(r.symbol) { continue }
+                let _ = out.imports.insert(r.symbol.clone())
+                symbols.imports.insert(r.symbol.clone(), .Import { provider: .Runtime, name: r.symbol.clone() })
+            }
+            out.units.push(blood.dev.x64_unit(move obj, symbols)?)
+        }
+    }
+    out
+}
+
+test "every BirTrapKind has LLVM exit, blame, origin, stdout and stderr" {
+    if !std.os.linux() || !supported() { return }
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "blood-trap-oracle")?
+        defer { let _ = try std.os.remove_all(root) }
+        let cases = trap_cases()?
+        assert cases.kinds.len() == 15
+        let cc = compiler.ir_judge_cc()
+        let toolchain = try { blood.emit.probe_cc(cc.clone(), blood.drive_core.EmitPurpose.Test)?.version }
+            catch { e => fail blood.dev.Fallback { reason: "probe trap clang" } }
+        let rt = compiler.test_rt_input()
+        let shard = compiler.emit_fn_shard(cases.functions, compiler.ShardConfig { target: rt.target.clone() })?
+        compiler.shard_test_write("$root/bodies.ll", shard)?
+        compiler.shard_test_write("$root/rt.ll", compiler.unit_rt_ir(rt)?)?
+        compiler.shard_test_write("$root/main.ll", "${cases.blames}${trap_main(cases.oracle)}")?
+        let _ = compiler.shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -Wno-override-module -O2 bodies.ll rt.ll main.ll -lm -o oracle", "sh", root.clone(), cc.clone()])?
+        let c = std.sys.command("$root/oracle")
+        c.env = .Some(["BLOOD_BACKTRACE=0"])
+        c.cwd = root.clone()
+        c.timeout_ns = 5000000000
+        let cmds = Vec.filled(cases.kinds.len(), c)
+        for i in 0..cmds.len() { cmds[i].args = Vec.filled(i, "arg") }
+        let reference = std.sys.run_capture_batch(cmds, 4)?
+        rt.mode = .Resident
+        let boundary = boundary_ir(cases.names, compiler.sorted_text(cases.imports.items_view()))?
+        let modules: Vec<str> = [compiler.dev_program_rt_ir(rt)?, trap_main(cases.driver), boundary]
+        let p = provision(root, ProviderInput { modules, clang: cc, toolchain, dependencies: [], link_args: [], workers: 2 })?
+        let worker = start(root, p.provider)?
+        defer stop(worker)
+        // Trace both bodies. The nested callee must not replace the
+        // driver's witness even though the panic never returns to it.
+        let traced = Set.new<u32>()
+        for u in cases.units { assert traced.insert(u.entry.slot) }
+        let stats = install_observed(mut worker.arena, cases.units, traced)?
+        assert stats.added == 2 * cases.kinds.len()
+        let observed = observed_cases_on(worker, cmds, 4, -1, 2)?
+        let direct = observed.reply.results
+        assert reference.len() == cases.kinds.len() && direct.len() == reference.len()
+        for i in 0..direct.len() {
+            assert observed.entered[i] == 2 * i + 1
+            let expected = reference[i]
+            let actual = direct[i]
+            assert expected.status == .Code(101) && actual.status == 101
+            assert !expected.timed_out && !expected.truncated && !actual.timed_out && !actual.truncated
+            assert std.sys.decode_utf8_lossy(expected.stderr).contains(cases.kinds[i])
+            assert actual.stdout == expected.stdout
+            assert actual.stderr == expected.stderr
+        }
+    }
+}

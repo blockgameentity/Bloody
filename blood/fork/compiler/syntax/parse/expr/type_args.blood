@@ -1,0 +1,870 @@
+/// Type-argument lookahead (`expr_type_args_follow`) and its inline delimiter/closure-tail stacks.
+namespace blood;
+
+/// Closing-delimiter codes for `expr_type_args_follow`'s lookahead stack: one byte a level in a
+/// fixed 32-level array, so a `<` comparison allocates nothing. A nest deeper than 32 spills to
+/// `spill`, which keeps delimiter matching exact. The low nibble names the open frame; bit 4
+/// records that the current item started as a pipe closure (`|...|` or `||`, which can collide
+/// with a closure literal); bit 5 records that the frame is past an item separator (`,` or a
+/// newline) or opened after a leading `view` (which can name a value before `|`, `||`, `(`, or `[`),
+/// so an outer pipe closure there cannot swallow a `from { ... }` constructor or a non-type-only,
+/// non-pipe next-line item; bit 6 records an unambiguous type-only frame (inside `fn(...)`, its
+/// return type, or a delimiter opened right after a type prefix); and bit 7 records that the
+/// current item is inside a `fn(...) ->` return type (cleared at the next item separator).
+/// Per-closure `from { ... }` / `fails E` scopes and guard bits live in `ClosureTails` so nested
+/// return closures (such as `|B| -> (C) -> D from { x } fails E fails E`) each own one tail scope.
+priv const TYPE_CLOSE_GT: u8 = 1u8
+priv const TYPE_CLOSE_SIMD: u8 = 2u8
+priv const TYPE_CLOSE_SIMD_DONE: u8 = 3u8
+priv const TYPE_CLOSE_RBRACKET: u8 = 4u8
+priv const TYPE_CLOSE_RBRACKET_DONE: u8 = 5u8
+priv const TYPE_CLOSE_PIPE: u8 = 6u8
+priv const TYPE_CLOSE_FN_RPAREN: u8 = 7u8
+priv const TYPE_CLOSE_RPAREN: u8 = 8u8
+priv const TYPE_CLOSE_RPAREN_ARROW: u8 = 9u8
+priv const TYPE_CLOSE_RPAREN_TUPLE: u8 = 10u8
+priv const TYPE_CLOSE_BUF: u8 = 11u8
+priv const TYPE_CLOSE_KIND_MASK: u8 = 0x0Fu8
+priv const TYPE_CLOSE_PIPE_CLOSURE: u8 = 0x10u8
+priv const TYPE_CLOSE_AFTER_SEP: u8 = 0x20u8
+priv const TYPE_CLOSE_TYPE_ONLY: u8 = 0x40u8
+priv const TYPE_CLOSE_FN_RET: u8 = 0x80u8
+priv const TYPE_CLOSE_TYPE_ONLY_MASK: u8 = 0xC0u8
+priv const TYPE_CLOSE_FLAGS_MASK: u8 = 0xF0u8
+priv const TYPE_TAIL_CAN_FROM: u32 = 1u32
+priv const TYPE_TAIL_ALLOW_FROM: u32 = 2u32
+priv const TYPE_TAIL_ALLOW_NL_FAILS: u32 = 4u32
+priv const TYPE_TAIL_OWNER_SHIFT: u32 = 3u32
+
+/// Active closure-return tail scopes for `expr_type_args_follow`, mirroring `parse_type`'s
+/// recursive `from { ... }` then `fails E` tail parsing (each at most once per closure, no
+/// `needs` clause). Every live entry packs `(owner_depth << 3) | flags`: bit 0 stays set until
+/// `from { ... }` is consumed, bit 1 permits `from { ... }` on this tail, and bit 2 permits a
+/// newline before the literal `E` marker of `fails E` (true for unambiguous inner/parenthesized
+/// closures, false for pipe-head closures that could collide with a closure literal).
+/// `owner_depth` is the enclosing delimiter stack depth (monotonically non-decreasing), so closing
+/// a delimiter or starting a sibling item drops only inner closure tails. Fits 32 levels inline
+/// (zero allocation on ordinary comparisons) and spills to `spill` past 32.
+priv struct ClosureTails {
+    priv items: [u32; 32]
+    priv spill: buf<u32>
+    priv count: u64
+}
+
+/// Grammar position inside `expr_type_args_follow`, mirroring `parse_type` and `type_inputs`.
+@derive(Copy)
+priv enum TypeScanPhase {
+    ItemStart,
+    ItemReq,
+    AfterTypePrefix,
+    AfterView,
+    ExpectDyn,
+    ExpectTypeDyn,
+    ExpectLParen,
+    ExpectLt,
+    ExpectTypeLt,
+    ExpectLen,
+    ExpectMember,
+    ExpectTypeMember,
+    AfterPath,
+    AfterTypePath,
+    AfterClosureHead,
+    AfterFnParen,
+    AfterAtom,
+    /// Completed position that cannot start a bare `->` (SIMD lane/width, array length,
+    /// newline-separated tuple, or a closure's `from { ... }` / `fails E` tail).
+    AfterClosed,
+}
+
+/// Whether `close` delimits a type list that permits newline-separated items (`<...>` or a tuple
+/// `(...)`, never `|...|`, `fn(...)`, or `(...)` once a `mut`/`move` binder requires `->`).
+@inline
+priv fn type_list_allows_newline(close: u8) -> bool {
+    close == TYPE_CLOSE_GT || close == TYPE_CLOSE_RPAREN || close == TYPE_CLOSE_RPAREN_TUPLE
+}
+
+/// Whether `close` accepts `mut` or `move` parameter binders (`type_inputs` in `parse_type`).
+@inline
+priv fn type_frame_allows_binder(close: u8) -> bool {
+    close == TYPE_CLOSE_PIPE || close == TYPE_CLOSE_FN_RPAREN
+        || close == TYPE_CLOSE_RPAREN || close == TYPE_CLOSE_RPAREN_ARROW
+}
+
+/// Whether `close` accepts comma-separated type entries.
+@inline
+priv fn type_frame_allows_comma(close: u8) -> bool {
+    close == TYPE_CLOSE_GT || close == TYPE_CLOSE_PIPE || close == TYPE_CLOSE_FN_RPAREN
+        || close == TYPE_CLOSE_RPAREN || close == TYPE_CLOSE_RPAREN_ARROW || close == TYPE_CLOSE_RPAREN_TUPLE
+}
+
+/// Whether `kind` can begin a type or a `view T` lookahead (matching `eat_view_type`), including
+/// `TypeHead.String` and `TypeHead.Substring` even though `parse_type` later rejects those two as
+/// `WrongPosition` and `expr_type_args_follow` never accepts them. Also used for a newline-separated
+/// sibling after a closure type in `parse_expr_type_args` or a tuple type.
+@inline
+priv fn type_start_follows(kind: Tok, quote_depth: u32) -> bool {
+    match kind {
+        Tok.Word | Tok.ExprHead { .. } | Tok.Context { .. } => true,
+        Tok.TypeHead { .. } => true,
+        Tok.Keyword { k: Keyword.View | Keyword.SelfType | Keyword.Fn } => true,
+        Tok.Punct { p: Punct.LParen | Punct.LBracket | Punct.Pipe | Punct.Or } => true,
+        Tok.Punct { p: Punct.Dollar } => quote_depth > 0,
+        _ => false,
+    }
+}
+
+/// Whether a same-line `kind` after `view` starts `view T` rather than leaving `view` as a bare
+/// type name (matches `eat_view_type` in `parse_type`).
+@inline
+priv fn view_type_start(kind: Tok, quote_depth: u32) -> bool {
+    match kind {
+        Tok.Context { k: ContextWord.From | ContextWord.Needs | ContextWord.Fails
+            | ContextWord.Where | ContextWord.In | ContextWord.Is
+            | ContextWord.As | ContextWord.Catch } => false,
+        _ => type_start_follows(kind, quote_depth),
+    }
+}
+
+/// Whether a same-line token after `view` can also follow a value named `view` (call, index,
+/// bitwise OR, or logical OR), keeping `view` ambiguous outside a type-only context.
+@inline
+priv fn view_value_ambiguous(kind: Tok) -> bool {
+    kind is Tok.Punct { p: .LParen | .LBracket | .Pipe | .Or }
+}
+
+/// Whether the token at `at` starts a type head that cannot begin an expression operand (so a
+/// newline-separated sibling after a potentially infix `||`, such as `f<A\n||\nfn() -> B>(x)`,
+/// stays a type argument while `a < x\n||\nb > (d)` stays a logical OR comparison). For `view`,
+/// this delegates to `view_type_start` (matching `type_start_follows` above, so `TypeHead.String`
+/// and `TypeHead.Substring` return `true` here even though `parse_type` later rejects them as
+/// `WrongPosition`).
+@inline @overflow(wrap)
+priv fn type_only_start(c: ParseCursor, at: u64) -> bool {
+    let n = c.tokens.len()
+    match c.tokens[at].kind {
+        Tok.Keyword { k: Keyword.Fn | Keyword.SelfType } => true,
+        Tok.TypeHead { k: TypeHead.Dyn } => at + 1 < n
+            && !c.tokens[at + 1].newline
+            && !(c.tokens[at + 1].kind is Tok.Context { k: .Is | .As | .Catch })
+            && is_dyn_path_head(
+                c.tokens[at + 1],
+                if at + 2 < n { c.tokens[at + 2].kind } else { Tok.End },
+            ),
+        Tok.Keyword { k: Keyword.View } => at + 1 < n
+            && !c.tokens[at + 1].newline
+            && !view_value_ambiguous(c.tokens[at + 1].kind)
+            && view_type_start(c.tokens[at + 1].kind, c.quote_depth),
+        _ => false,
+    }
+}
+
+/// Whether the token at `at` may start a newline-separated sibling after a guarded pipe closure:
+/// a type-only start, or another `|`/`||` closure head (which cannot end an expression without its
+/// own body and stays guarded on the next item).
+@inline @overflow(wrap)
+priv fn type_or_pipe_start(c: ParseCursor, at: u64) -> bool {
+    type_only_start(c, at) || (c.tokens[at].kind is Tok.Punct { p: Punct.Pipe | Punct.Or })
+}
+
+/// Whether the token after a closing `|` or `||` can continue a closure type in `parse_type`
+/// (`->`, `from { ... }`, `fails E`), delimit it, or begin a newline-separated sibling type in
+/// `enclosing`. `allow_from` and `allow_nl_fails` guard this closure's own tail clauses (so an
+/// inner return-type pipe closure such as `|B| -> |C| from { x }` or `fn() -> || fails\nE` stays
+/// allowed while `g(a < b, |x| from { x }, d > (0))` and `g(a < b, || fails\nE > (0))` stay
+/// expressions); `allow_nl_sibling` guards a next-line sibling in `enclosing` (so
+/// `g(a < b, |x| -> ||\nc > (0))` still keeps `c > (0)` as the outer closure's body).
+@inline @overflow(wrap)
+priv fn closure_type_end_follows(
+    c: ParseCursor,
+    at: u64,
+    enclosing: u8,
+    allow_from: bool,
+    allow_nl_fails: bool,
+    allow_nl_sibling: bool,
+) -> bool {
+    if at + 1 >= c.tokens.len() { return false }
+    let nk = c.tokens[at + 1].kind
+    match nk {
+        Tok.Punct { p: Punct.Arrow | Punct.Comma | Punct.Gt | Punct.Shr | Punct.RParen | Punct.RBracket | Punct.Pipe | Punct.Semi } => true,
+        Tok.Context { k: ContextWord.From } if allow_from && at + 2 < c.tokens.len() && c.tokens[at + 2].kind is Tok.Punct { p: Punct.LBrace } => true,
+        Tok.Context { k: ContextWord.Fails } => at + 2 < c.tokens.len() && (allow_nl_fails || !c.tokens[at + 2].newline) && c.tokens[at + 2].kind is Tok.Word && c.tokens[at + 2].text == "E",
+        _ => if !c.tokens[at + 1].newline || !type_list_allows_newline(enclosing) { false }
+            else if allow_nl_sibling { type_start_follows(nk, c.quote_depth) }
+            else { type_or_pipe_start(c, at + 1) },
+    }
+}
+
+/// Skip a closure type's `from { a, b }` ceiling (matching `type_ceiling` in `parse_type`),
+/// returning the token index after `}` or `None` when the tokens do not form one.
+@inline @overflow(wrap)
+priv fn skip_type_ceiling(c: ParseCursor, from_at: u64) -> Option<u64> {
+    let n = c.tokens.len()
+    if from_at + 2 >= n || !(c.tokens[from_at + 1].kind is Tok.Punct { p: Punct.LBrace }) { return Option.None }
+    let need_ident: bool = true
+    loop (j: u64 = from_at + 2) {
+        if j >= n { break Option.None }
+        let k = c.tokens[j].kind
+        if k is Tok.Punct { p: Punct.RBrace } { break Option.Some(j + 1) }
+        else if !need_ident && k is Tok.Punct { p: Punct.Comma } {
+            need_ident = true
+            continue(j + 1)
+        } else if need_ident || c.tokens[j].newline {
+            let after = if j + 1 < n { c.tokens[j + 1].kind } else { Tok.End }
+            let wn = word_name_kind(c.tokens[j], WordPosition.Name, after)
+            if wn is WordName.Plain || wn is WordName.Escaped {
+                need_ident = false
+                continue(j + 1)
+            } else { break Option.None }
+        } else { break Option.None }
+    }
+}
+
+/// Skip a non-empty `$(...)` splice inside `quote { ... }` using the same balanced delimiters and
+/// type-like token set as pre-closure lookahead, returning the token index after the matching `)`
+/// or `None` when empty, unclosed, containing expression operators such as `+`, or exceeding
+/// `MAX_PARSE_DEPTH`. Keeps `quote { g(a < $(mk(i + 1)), c > (0)) }` as two comparisons; write
+/// `f::<$(...)>(x)` for arbitrary generator expressions in a call's type arguments.
+@inline @overflow(wrap)
+priv fn skip_splice_parens(
+    c: ParseCursor,
+    open_at: u64,
+    mut stack: [u8; 32],
+    mut spill: buf<u8>,
+    mut depth: u64,
+) -> Option<u64> {
+    let n = c.tokens.len()
+    if open_at >= n || !(c.tokens[open_at].kind is Tok.Punct { p: Punct.LParen }) { return Option.None }
+    let base: u64 = depth
+    if !type_stack_push(mut stack, mut spill, mut depth, TYPE_CLOSE_RPAREN) { return Option.None }
+    loop (j: u64 = open_at + 1) {
+        if j >= n { break Option.None }
+        let k = c.tokens[j].kind
+        match k {
+            Tok.Punct { p: Punct.Gt | Punct.Shr | Punct.RParen | Punct.RBracket } => {
+                let close: u8 = match k {
+                    Tok.Punct { p: Punct.RParen } => TYPE_CLOSE_RPAREN,
+                    Tok.Punct { p: Punct.RBracket } => TYPE_CLOSE_RBRACKET,
+                    _ => TYPE_CLOSE_GT,
+                }
+                depth = depth - 1
+                let cur: u8 = if depth < 32 { stack[depth] } else { spill.pop() }
+                if cur != close { break Option.None }
+                if k is Tok.Punct { p: Punct.Shr } {
+                    if depth == base { break Option.None }
+                    depth = depth - 1
+                    let second: u8 = if depth < 32 { stack[depth] } else { spill.pop() }
+                    if second != TYPE_CLOSE_GT { break Option.None }
+                }
+                if depth == base {
+                    if j > open_at + 1 { break Option.Some(j + 1) } else { break Option.None }
+                } else { continue(j + 1) }
+            },
+            Tok.Punct { p: Punct.Lt | Punct.LBracket | Punct.LParen } => {
+                let code: u8 = match k {
+                    Tok.Punct { p: Punct.Lt } => TYPE_CLOSE_GT,
+                    Tok.Punct { p: Punct.LBracket } => TYPE_CLOSE_RBRACKET,
+                    _ => TYPE_CLOSE_RPAREN,
+                }
+                if !type_stack_push(mut stack, mut spill, mut depth, code) { break Option.None }
+                continue(j + 1)
+            },
+            Tok.Word | Tok.Keyword { .. } | Tok.Context { .. }
+            | Tok.ExprHead { .. } | Tok.TypeHead { .. } | Tok.Number => continue(j + 1),
+            Tok.Punct { p: Punct.Comma | Punct.Dot | Punct.Arrow | Punct.Dollar } => continue(j + 1),
+            Tok.Punct { p: Punct.Semi } => {
+                let cur_top: u8 = if depth <= 32 { stack[depth - 1] } else { spill.get(spill.len() - 1) }
+                if cur_top == TYPE_CLOSE_RBRACKET { continue(j + 1) } else { break Option.None }
+            },
+            _ => break Option.None,
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn type_stack_push(mut stack: [u8; 32], mut spill: buf<u8>, mut depth: u64, code: u8) -> bool {
+    if depth >= MAX_PARSE_DEPTH.to_u64() { false } else {
+        if depth < 32 { stack[depth] = code } else { spill.push(code) }
+        depth = depth + 1
+        true
+    }
+}
+
+@inline @overflow(wrap)
+priv fn type_stack_set_top(mut stack: [u8; 32], mut spill: buf<u8>, depth: u64, val: u8) {
+    if depth <= 32 { stack[depth - 1] = val } else { spill.set(depth - 33, val) }
+}
+
+@inline @overflow(wrap)
+priv fn type_stack_get(stack: [u8; 32], spill: buf<u8>, depth: u64) -> u8 {
+    if depth <= 32 { stack[depth - 1] } else { spill.get(depth - 33) }
+}
+
+@inline @overflow(wrap)
+priv fn type_stack_outer(stack: [u8; 32], spill: buf<u8>, depth: u64) -> u8 {
+    if depth <= 33 { stack[depth - 2] } else { spill.get(spill.len() - 2) }
+}
+
+/// Return the 1-based depth of the nearest enclosing `(...)` frame whose `->` makes a guarded
+/// closure tail unambiguous, stopping before a newline-separated tuple or non-container frame.
+@inline @overflow(wrap)
+priv fn type_stack_arrow_frame(stack: [u8; 32], spill: buf<u8>, start: u64) -> u64 {
+    loop (d: u64 = start) {
+        if d == 0u64 { break 0u64 }
+        let fk: u8 = type_stack_get(stack, spill, d) & TYPE_CLOSE_KIND_MASK
+        if fk == TYPE_CLOSE_RPAREN || fk == TYPE_CLOSE_RPAREN_ARROW { break d }
+        if fk != TYPE_CLOSE_GT && fk != TYPE_CLOSE_BUF && fk != TYPE_CLOSE_RBRACKET { break 0u64 }
+        continue(d - 1u64)
+    }
+}
+
+/// Mark the nearest enclosing `(...)` frame as requiring `->` at `)`, returning false when none
+/// encloses `start`.
+@inline @overflow(wrap)
+priv fn type_stack_require_arrow(mut stack: [u8; 32], mut spill: buf<u8>, start: u64) -> bool {
+    let at: u64 = type_stack_arrow_frame(stack, spill, start)
+    if at == 0u64 { false } else {
+        let cur: u8 = type_stack_get(stack, spill, at)
+        if (cur & TYPE_CLOSE_KIND_MASK) == TYPE_CLOSE_RPAREN {
+            type_stack_set_top(mut stack, mut spill, at, (cur & TYPE_CLOSE_FLAGS_MASK) | TYPE_CLOSE_RPAREN_ARROW)
+        }
+        true
+    }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_get(tails: ClosureTails, idx: u64) -> u32 {
+    if idx < 32u64 { tails.items[idx] } else { tails.spill.get(idx - 32u64) }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_set(mut tails: ClosureTails, idx: u64, val: u32) {
+    if idx < 32u64 { tails.items[idx] = val } else { tails.spill.set(idx - 32u64, val) }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_push(mut tails: ClosureTails, owner_depth: u64, allow_from: bool, allow_nl_fails: bool) -> bool {
+    if tails.count >= MAX_PARSE_DEPTH.to_u64() { false } else {
+        let from_bit: u32 = if allow_from { TYPE_TAIL_ALLOW_FROM } else { 0u32 }
+        let nl_bit: u32 = if allow_nl_fails { TYPE_TAIL_ALLOW_NL_FAILS } else { 0u32 }
+        let entry: u32 = (owner_depth.to_u32() << TYPE_TAIL_OWNER_SHIFT) | TYPE_TAIL_CAN_FROM | from_bit | nl_bit
+        let idx = tails.count
+        if idx < 32u64 { tails.items[idx] = entry } else { tails.spill.push(entry) }
+        tails.count = idx + 1u64
+        true
+    }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_truncate(mut tails: ClosureTails, target: u64) {
+    while tails.count > target {
+        let next = tails.count - 1u64
+        tails.count = next
+        if next >= 32u64 { let _ = tails.spill.pop() }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_drop_from(mut tails: ClosureTails, min_owner: u64) {
+    let limit: u32 = min_owner.to_u32()
+    while tails.count > 0u64 {
+        let last = tails.count - 1u64
+        let top: u32 = if last < 32u64 { tails.items[last] } else { tails.spill.get(last - 32u64) }
+        if (top >> TYPE_TAIL_OWNER_SHIFT) < limit { break }
+        tails.count = last
+        if last >= 32u64 { let _ = tails.spill.pop() }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn closure_tails_can_fails(tails: ClosureTails, owner_depth: u64) -> bool {
+    tails.count > 0u64 && (closure_tails_get(tails, tails.count - 1u64) >> TYPE_TAIL_OWNER_SHIFT) == owner_depth.to_u32()
+}
+
+/// Return the innermost active closure tail index at `owner_depth` that still accepts
+/// `from { ... }`, without mutating `tails` when none remains.
+@inline @overflow(wrap)
+priv fn closure_tails_find_from(tails: ClosureTails, owner_depth: u64) -> Option<u64> {
+    let want: u32 = owner_depth.to_u32()
+    loop (idx: u64 = tails.count) {
+        if idx == 0u64 { break Option.None }
+        let at: u64 = idx - 1u64
+        let entry: u32 = closure_tails_get(tails, at)
+        if (entry >> TYPE_TAIL_OWNER_SHIFT) != want { break Option.None }
+        if (entry & TYPE_TAIL_CAN_FROM) != 0u32 { break Option.Some(at) }
+        continue(at)
+    }
+}
+
+/// Drop any active closure-tail scopes on the enclosing frame when starting a newline-separated
+/// sibling item, record that a separator has been seen, and mark an open `(...)` frame as a tuple
+/// so it cannot later accept `mut`/`move` or `->`.
+@inline @overflow(wrap)
+priv fn type_stack_begin_item(
+    mut stack: [u8; 32],
+    mut spill: buf<u8>,
+    mut tails: ClosureTails,
+    depth: u64,
+    top: u8,
+    top_kind: u8,
+    is_newline_sep: bool,
+) -> u8 {
+    if !is_newline_sep { top } else {
+        closure_tails_drop_from(mut tails, depth)
+        let next_kind: u8 = if top_kind == TYPE_CLOSE_RPAREN { TYPE_CLOSE_RPAREN_TUPLE } else { top_kind }
+        let next_top: u8 = next_kind | TYPE_CLOSE_AFTER_SEP | (top & TYPE_CLOSE_TYPE_ONLY)
+        type_stack_set_top(mut stack, mut spill, depth, next_top)
+        next_top
+    }
+}
+
+/// Type arguments are not in Surface.Call. Look ahead over type tokens matching `parse_type` and
+/// `type_inputs`, including nested closing angles and closure types (`A -> B`, `|A| -> B`, `|| -> B`),
+/// so `f<T>(x)` cannot become `(f < T) > x` while `a < b || c > (d)`, literal comparisons like
+/// `a < 1\n||\nc > (0)`, and lone-line `a < x\n||\nb > (d)` stay comparisons.
+@inline
+pub fn expr_type_args_follow(c: ParseCursor) -> bool {
+    if !(peek_kind(c) is Tok.Punct { p: Punct.Lt }) || peek_newline(c) { false } else { expr_type_args_follow_slow(c) }
+}
+
+priv struct TypeScan {
+    priv stack: [u8; 32]
+    priv spill: buf<u8>
+    priv tails: ClosureTails
+    priv depth: u64
+    priv phase: TypeScanPhase
+}
+
+@derive(Copy)
+priv enum TypeScanStep {
+    Next(u64),
+    Done(bool),
+    Fallthrough,
+}
+
+@inline @overflow(wrap)
+priv fn type_scan_top(scan: TypeScan) -> u8 {
+    type_stack_get(scan.stack, scan.spill, scan.depth)
+}
+
+@inline
+priv fn type_scan_expects_type(phase: TypeScanPhase) -> bool {
+    (phase is TypeScanPhase.ItemStart) || (phase is TypeScanPhase.ItemReq)
+        || (phase is TypeScanPhase.AfterTypePrefix) || (phase is TypeScanPhase.AfterView)
+}
+
+@overflow(wrap)
+priv fn type_scan_phase_step(c: ParseCursor, mut scan: TypeScan, i: u64) -> TypeScanStep {
+    let kind = c.tokens[i].kind
+    let top = type_scan_top(scan)
+    let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+    if top_kind == TYPE_CLOSE_SIMD && scan.phase is TypeScanPhase.ItemReq {
+        let wn = word_name_kind(c.tokens[i], WordPosition.Name, c.tokens[i + 1].kind)
+        if wn is WordName.Plain || wn is WordName.Escaped {
+            scan.phase = TypeScanPhase.AfterClosed
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else if scan.phase is TypeScanPhase.ExpectLen {
+        if kind is Tok.Number {
+            scan.phase = TypeScanPhase.AfterClosed
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else if scan.phase is TypeScanPhase.ExpectMember || scan.phase is TypeScanPhase.ExpectTypeMember {
+        let wn = word_name_kind(c.tokens[i], WordPosition.Member, c.tokens[i + 1].kind)
+        if wn is WordName.Plain || wn is WordName.Escaped {
+            scan.phase = if scan.phase is TypeScanPhase.ExpectTypeMember { TypeScanPhase.AfterTypePath } else { TypeScanPhase.AfterPath }
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else if scan.phase is TypeScanPhase.ExpectDyn || scan.phase is TypeScanPhase.ExpectTypeDyn {
+        let path_phase = if scan.phase is TypeScanPhase.ExpectTypeDyn {
+            TypeScanPhase.AfterTypePath
+        } else {
+            TypeScanPhase.AfterPath
+        }
+        let next = c.tokens[i + 1].kind
+        let ambig_is = scan.phase is .ExpectDyn
+            && (top & TYPE_CLOSE_TYPE_ONLY_MASK) == 0u8
+            && kind is Tok.Context { k: .Is }
+        if kind is Tok.Keyword { k: Keyword.SelfType } {
+            scan.phase = TypeScanPhase.AfterAtom
+            TypeScanStep.Next(i + 1)
+        } else if !ambig_is && is_dyn_path_head(c.tokens[i], next) {
+            scan.phase = path_phase
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else if scan.phase is TypeScanPhase.ExpectLParen {
+        if kind is Tok.Punct { p: Punct.LParen } && type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_FN_RPAREN | TYPE_CLOSE_TYPE_ONLY) {
+            scan.phase = TypeScanPhase.ItemStart
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else if scan.phase is TypeScanPhase.ExpectLt || scan.phase is TypeScanPhase.ExpectTypeLt {
+        let child_type_only: u8 = if (top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 || scan.phase is TypeScanPhase.ExpectTypeLt { TYPE_CLOSE_TYPE_ONLY } else { 0u8 }
+        let inherit_sep: u8 = if child_type_only != 0u8 { 0u8 } else { top & TYPE_CLOSE_AFTER_SEP }
+        if kind is Tok.Punct { p: Punct.Lt } && type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_BUF | child_type_only | inherit_sep) {
+            scan.phase = TypeScanPhase.ItemReq
+            TypeScanStep.Next(i + 1)
+        } else { TypeScanStep.Done(false) }
+    } else { TypeScanStep.Fallthrough }
+}
+
+@overflow(wrap)
+priv fn type_scan_close_step(c: ParseCursor, mut scan: TypeScan, i: u64, kind: Tok) -> TypeScanStep {
+    if !(kind is Tok.Punct { p: Punct.Gt | Punct.Shr | Punct.RParen | Punct.RBracket }) {
+        return TypeScanStep.Fallthrough
+    }
+    let top_kind: u8 = type_scan_top(scan) & TYPE_CLOSE_KIND_MASK
+    let after_type: bool = !type_scan_expects_type(scan.phase)
+    let can_close: bool = if kind is Tok.Punct { p: Punct.RParen } {
+        (after_type || scan.phase is TypeScanPhase.ItemStart)
+            && (top_kind == TYPE_CLOSE_FN_RPAREN || top_kind == TYPE_CLOSE_RPAREN
+                || top_kind == TYPE_CLOSE_RPAREN_TUPLE
+                || (top_kind == TYPE_CLOSE_RPAREN_ARROW
+                    && c.tokens[i + 1].kind is .Punct(.Arrow)))
+    } else if kind is Tok.Punct { p: Punct.RBracket } {
+        after_type && (top_kind == TYPE_CLOSE_RBRACKET || top_kind == TYPE_CLOSE_RBRACKET_DONE)
+    } else {
+        (top_kind == TYPE_CLOSE_GT && (after_type || scan.phase is TypeScanPhase.ItemStart))
+            || ((top_kind == TYPE_CLOSE_SIMD_DONE || top_kind == TYPE_CLOSE_BUF) && after_type)
+    }
+    if !can_close { return TypeScanStep.Done(false) }
+    scan.depth = scan.depth - 1
+    if scan.depth >= 32 { let _ = scan.spill.pop() }
+    if kind is Tok.Punct { p: Punct.Shr } {
+        if scan.depth == 0 { return TypeScanStep.Done(false) }
+        scan.depth = scan.depth - 1
+        let second: u8 = if scan.depth < 32 { scan.stack[scan.depth] } else { scan.spill.pop() }
+        let second_kind: u8 = second & TYPE_CLOSE_KIND_MASK
+        if second_kind != TYPE_CLOSE_GT && second_kind != TYPE_CLOSE_BUF { return TypeScanStep.Done(false) }
+    }
+    if scan.depth == 0 {
+        // A call, a construct and a member follow directly; a type-argument list in
+        // value position (`par_map(xs, worker<u64>)`) ends the operand, so it may
+        // also be followed by a closer, a separator, a line break or the end. An
+        // operand token after `>` stays a comparison (`a < b > c`).
+        let next_k = c.tokens[i + 1].kind
+        let ok: bool = next_k is Tok.Punct { p: Punct.LParen | Punct.LBrace | Punct.Dot }
+            || next_k is Tok.Punct { p: Punct.RParen | Punct.RBracket | Punct.RBrace | Punct.Comma | Punct.Semi }
+            || next_k is Tok.End || c.tokens[i + 1].newline
+        return TypeScanStep.Done(ok)
+    }
+    closure_tails_drop_from(mut scan.tails, scan.depth + 1u64)
+    scan.phase = if kind is Tok.Punct { p: Punct.RParen } {
+        if top_kind == TYPE_CLOSE_FN_RPAREN { TypeScanPhase.AfterFnParen }
+        else if top_kind == TYPE_CLOSE_RPAREN_TUPLE { TypeScanPhase.AfterClosed }
+        else { .AfterAtom }
+    } else { TypeScanPhase.AfterAtom }
+    TypeScanStep.Next(i + 1)
+}
+
+@overflow(wrap)
+priv fn type_scan_delim_step(c: ParseCursor, mut scan: TypeScan, i: u64, kind: Tok, is_newline_sep: bool, can_start: bool) -> TypeScanStep {
+    if kind is Tok.Punct { p: Punct.Lt } && (scan.phase is TypeScanPhase.AfterPath || scan.phase is TypeScanPhase.AfterTypePath) {
+        let top = type_scan_top(scan)
+        let child_type_only: u8 = if (top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 || scan.phase is TypeScanPhase.AfterTypePath { TYPE_CLOSE_TYPE_ONLY } else { 0u8 }
+        let inherit_sep: u8 = if child_type_only != 0u8 { 0u8 } else { top & TYPE_CLOSE_AFTER_SEP }
+        if !type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_GT | child_type_only | inherit_sep) { return TypeScanStep.Done(false) }
+        // Leave nested empty `A<>` to `parse_expr_type_args` (outer `<>` stays `ItemReq`).
+        scan.phase = TypeScanPhase.ItemStart
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.LBracket } && can_start {
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let cur_top = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        let child_type_only: u8 = if (cur_top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 || scan.phase is TypeScanPhase.AfterTypePrefix { TYPE_CLOSE_TYPE_ONLY } else { 0u8 }
+        let inherit_sep: u8 = if child_type_only == 0u8 && ((cur_top & TYPE_CLOSE_AFTER_SEP) != 0u8 || scan.phase is TypeScanPhase.AfterView) { TYPE_CLOSE_AFTER_SEP } else { 0u8 }
+        if !type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_RBRACKET | child_type_only | inherit_sep) { return TypeScanStep.Done(false) }
+        scan.phase = TypeScanPhase.ItemReq
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.LParen } && can_start {
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let cur_top = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        let child_type_only: u8 = if (cur_top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 || scan.phase is TypeScanPhase.AfterTypePrefix { TYPE_CLOSE_TYPE_ONLY } else { 0u8 }
+        let inherit_sep: u8 = if child_type_only == 0u8 && ((cur_top & TYPE_CLOSE_AFTER_SEP) != 0u8 || scan.phase is TypeScanPhase.AfterView) { TYPE_CLOSE_AFTER_SEP } else { 0u8 }
+        if !type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_RPAREN | child_type_only | inherit_sep) { return TypeScanStep.Done(false) }
+        scan.phase = TypeScanPhase.ItemStart
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.Or } && can_start {
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let in_type_only: bool = if is_newline_sep { (top & TYPE_CLOSE_TYPE_ONLY) != 0u8 } else { (top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 }
+        let is_unambig: bool = in_type_only || scan.phase is TypeScanPhase.AfterTypePrefix
+        let next_sep: u8 = if is_newline_sep || (!is_unambig && scan.phase is TypeScanPhase.AfterView) || (top & TYPE_CLOSE_AFTER_SEP) != 0u8 { TYPE_CLOSE_AFTER_SEP } else { 0u8 }
+        let pipe_flag: u8 = if is_unambig { 0u8 } else { TYPE_CLOSE_PIPE_CLOSURE }
+        let next_pipe: u8 = if is_newline_sep { pipe_flag } else { (top & TYPE_CLOSE_PIPE_CLOSURE) | pipe_flag }
+        let allow_from: bool = is_unambig || next_sep == 0u8
+        let can_arrow: bool = !is_unambig
+            && !(is_newline_sep && top_kind == TYPE_CLOSE_RPAREN)
+            && type_stack_arrow_frame(scan.stack, scan.spill, scan.depth) != 0u64
+        let allow_nl_sibling: bool = next_pipe == 0u8 || next_sep == 0u8
+        if !closure_type_end_follows(c, i, top_kind, allow_from || can_arrow, is_unambig || can_arrow, allow_nl_sibling) { return TypeScanStep.Done(false) }
+        let cur_top = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        if !closure_tails_push(mut scan.tails, scan.depth, allow_from, is_unambig) { return TypeScanStep.Done(false) }
+        type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, cur_top | next_pipe | next_sep)
+        scan.phase = TypeScanPhase.AfterClosureHead
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.Pipe } {
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let after_type: bool = !type_scan_expects_type(scan.phase)
+        if top_kind == TYPE_CLOSE_PIPE && (after_type || scan.phase is TypeScanPhase.ItemStart) {
+            let outer: u8 = type_stack_outer(scan.stack, scan.spill, scan.depth)
+            let is_unambig: bool = (top & TYPE_CLOSE_TYPE_ONLY) != 0u8
+            let allow_from: bool = is_unambig || (outer & TYPE_CLOSE_AFTER_SEP) == 0u8
+            let can_arrow: bool = !is_unambig && type_stack_arrow_frame(scan.stack, scan.spill, scan.depth - 1u64) != 0u64
+            let allow_nl_sibling: bool = (outer & TYPE_CLOSE_PIPE_CLOSURE) == 0u8 || (outer & TYPE_CLOSE_AFTER_SEP) == 0u8
+            if !closure_type_end_follows(c, i, outer & TYPE_CLOSE_KIND_MASK, allow_from || can_arrow, is_unambig || can_arrow, allow_nl_sibling) { return TypeScanStep.Done(false) }
+            scan.depth = scan.depth - 1
+            if scan.depth >= 32 { let _ = scan.spill.pop() }
+            closure_tails_drop_from(mut scan.tails, scan.depth + 1u64)
+            if !closure_tails_push(mut scan.tails, scan.depth, allow_from, is_unambig) { return TypeScanStep.Done(false) }
+            scan.phase = TypeScanPhase.AfterClosureHead
+            return TypeScanStep.Next(i + 1)
+        } else if can_start {
+            let cur_top = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+            let is_unambig: bool = (cur_top & TYPE_CLOSE_TYPE_ONLY_MASK) != 0u8 || scan.phase is TypeScanPhase.AfterTypePrefix
+            let extra_sep: u8 = if !is_unambig && scan.phase is TypeScanPhase.AfterView { TYPE_CLOSE_AFTER_SEP } else { 0u8 }
+            let extra_pipe: u8 = if is_unambig { 0u8 } else { TYPE_CLOSE_PIPE_CLOSURE }
+            if (extra_sep | extra_pipe) != 0u8 {
+                type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, cur_top | extra_sep | extra_pipe)
+            }
+            let child_type_only: u8 = if is_unambig { TYPE_CLOSE_TYPE_ONLY } else { 0u8 }
+            if !type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_PIPE | child_type_only) { return TypeScanStep.Done(false) }
+            scan.phase = TypeScanPhase.ItemStart
+            return TypeScanStep.Next(i + 1)
+        } else { return TypeScanStep.Done(false) }
+    }
+    TypeScanStep.Fallthrough
+}
+
+@overflow(wrap)
+priv fn type_scan_prefix_step(c: ParseCursor, mut scan: TypeScan, i: u64, kind: Tok, is_newline_sep: bool, can_start: bool) -> TypeScanStep {
+    let top = type_scan_top(scan)
+    let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+    if (kind is Tok.Keyword { k: Keyword.Mut | Keyword.Move }) && scan.phase is TypeScanPhase.ItemStart && type_frame_allows_binder(top_kind) {
+        if top_kind == TYPE_CLOSE_RPAREN {
+            type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, (top & TYPE_CLOSE_FLAGS_MASK) | TYPE_CLOSE_RPAREN_ARROW)
+        }
+        scan.phase = TypeScanPhase.AfterTypePrefix
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Keyword { k: Keyword.View } && can_start {
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        let next = c.tokens[i + 1].kind
+        scan.phase = if !c.tokens[i + 1].newline && view_type_start(next, c.quote_depth) {
+            if scan.phase is .AfterTypePrefix || !view_value_ambiguous(next) {
+                .AfterTypePrefix
+            } else { .AfterView }
+        } else if scan.phase is .AfterTypePrefix { .AfterTypePath }
+        else { .AfterPath }
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Keyword { k: Keyword.Fn } && can_start {
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        scan.phase = TypeScanPhase.ExpectLParen
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Keyword { k: Keyword.SelfType } && can_start {
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        scan.phase = TypeScanPhase.AfterAtom
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.TypeHead { k: TypeHead.Dyn } && can_start {
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        scan.phase = if scan.phase is .AfterTypePrefix {
+            TypeScanPhase.ExpectTypeDyn
+        } else {
+            TypeScanPhase.ExpectDyn
+        }
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.TypeHead { k: TypeHead.Buf } && can_start {
+        let _ = type_stack_begin_item(
+            mut scan.stack,
+            mut scan.spill,
+            mut scan.tails,
+            scan.depth,
+            top,
+            top_kind,
+            is_newline_sep,
+        )
+        let prefixed = scan.phase is TypeScanPhase.AfterTypePrefix
+        if c.tokens[i + 1].kind is Tok.Punct { p: Punct.Lt } {
+            scan.phase = if prefixed { .ExpectTypeLt } else { .ExpectLt }
+        } else {
+            scan.phase = if prefixed { .AfterTypePath } else { .AfterPath }
+        }
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.TypeHead { k: TypeHead.Simd } && can_start {
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        if c.tokens[i + 1].kind is Tok.Punct { p: Punct.Lt } {
+            if i + 2 >= c.tokens.len() || !type_stack_push(mut scan.stack, mut scan.spill, mut scan.depth, TYPE_CLOSE_SIMD) { return TypeScanStep.Done(false) }
+            scan.phase = TypeScanPhase.ItemReq
+            return TypeScanStep.Next(i + 2)
+        }
+        scan.phase = if scan.phase is TypeScanPhase.AfterTypePrefix { TypeScanPhase.AfterTypePath } else { TypeScanPhase.AfterPath }
+        return TypeScanStep.Next(i + 1)
+    }
+    TypeScanStep.Fallthrough
+}
+
+@overflow(wrap)
+priv fn type_scan_atom_step(c: ParseCursor, mut scan: TypeScan, i: u64, kind: Tok, is_newline_sep: bool, can_start: bool) -> TypeScanStep {
+    let after_type: bool = !type_scan_expects_type(scan.phase)
+    if kind is Tok.Context { k: ContextWord.From } && after_type
+        && c.tokens[i + 1].kind is Tok.Punct { p: Punct.LBrace } {
+        match closure_tails_find_from(scan.tails, scan.depth) {
+            Option.Some(tail_idx) => {
+                let entry: u32 = closure_tails_get(scan.tails, tail_idx)
+                if (entry & TYPE_TAIL_ALLOW_FROM) == 0u32 && !type_stack_require_arrow(mut scan.stack, mut scan.spill, scan.depth) { return TypeScanStep.Done(false) }
+                match skip_type_ceiling(c, i) {
+                    Option.Some(after) => {
+                        closure_tails_truncate(mut scan.tails, tail_idx + 1u64)
+                        closure_tails_set(mut scan.tails, tail_idx, entry - TYPE_TAIL_CAN_FROM)
+                        scan.phase = TypeScanPhase.AfterClosed
+                        return TypeScanStep.Next(after)
+                    },
+                    Option.None => return TypeScanStep.Done(false),
+                }
+            },
+            Option.None => return TypeScanStep.Done(false),
+        }
+    } else if kind is Tok.Context { k: ContextWord.Fails } && after_type && closure_tails_can_fails(scan.tails, scan.depth) {
+        let allow_nl_e: bool = (closure_tails_get(scan.tails, scan.tails.count - 1u64) & TYPE_TAIL_ALLOW_NL_FAILS) != 0u32
+        if c.tokens[i + 1].kind is Tok.Word && c.tokens[i + 1].text == "E"
+            && (allow_nl_e || !c.tokens[i + 1].newline || type_stack_require_arrow(mut scan.stack, mut scan.spill, scan.depth)) {
+            let next_count = scan.tails.count - 1u64
+            closure_tails_truncate(mut scan.tails, next_count)
+            scan.phase = TypeScanPhase.AfterClosed
+            return TypeScanStep.Next(i + 2)
+        }
+        return TypeScanStep.Done(false)
+    } else if (kind is Tok.Word || kind is Tok.Context { .. } || kind is Tok.ExprHead { .. }) && can_start {
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+        scan.phase = if scan.phase is TypeScanPhase.AfterTypePrefix { TypeScanPhase.AfterTypePath } else { TypeScanPhase.AfterPath }
+        return TypeScanStep.Next(i + 1)
+    }
+    TypeScanStep.Fallthrough
+}
+
+@overflow(wrap)
+priv fn type_scan_tail_step(c: ParseCursor, mut scan: TypeScan, i: u64, kind: Tok, is_newline_sep: bool, can_start: bool) -> TypeScanStep {
+    let top = type_scan_top(scan)
+    let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+    let after_type: bool = !type_scan_expects_type(scan.phase)
+    if kind is Tok.Punct { p: Punct.Comma } && after_type {
+        if top_kind == TYPE_CLOSE_SIMD {
+            type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, TYPE_CLOSE_SIMD_DONE)
+            scan.phase = TypeScanPhase.ExpectLen
+            return TypeScanStep.Next(i + 1)
+        } else if type_frame_allows_comma(top_kind) {
+            closure_tails_drop_from(mut scan.tails, scan.depth)
+            let sep_flag: u8 = if type_list_allows_newline(top_kind) { TYPE_CLOSE_AFTER_SEP } else { 0u8 }
+            type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, top_kind | sep_flag | (top & TYPE_CLOSE_TYPE_ONLY))
+            scan.phase = TypeScanPhase.ItemStart
+            return TypeScanStep.Next(i + 1)
+        } else { return TypeScanStep.Done(false) }
+    }
+    if kind is Tok.Punct { p: Punct.Semi } && after_type && top_kind == TYPE_CLOSE_RBRACKET {
+        closure_tails_drop_from(mut scan.tails, scan.depth)
+        type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, TYPE_CLOSE_RBRACKET_DONE)
+        scan.phase = TypeScanPhase.ExpectLen
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.Dot } && (scan.phase is TypeScanPhase.AfterPath || scan.phase is TypeScanPhase.AfterTypePath) {
+        scan.phase = if scan.phase is TypeScanPhase.AfterTypePath { TypeScanPhase.ExpectTypeMember } else { TypeScanPhase.ExpectMember }
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.Arrow } && (scan.phase is TypeScanPhase.AfterClosureHead
+        || scan.phase is TypeScanPhase.AfterFnParen
+        || scan.phase is TypeScanPhase.AfterPath
+        || scan.phase is TypeScanPhase.AfterTypePath
+        || scan.phase is TypeScanPhase.AfterAtom) {
+        let pushes_tail = scan.phase is .AfterPath | .AfterTypePath | .AfterAtom
+        if pushes_tail && !closure_tails_push(mut scan.tails, scan.depth, true, true) { return TypeScanStep.Done(false) }
+        if scan.phase is TypeScanPhase.AfterFnParen {
+            type_stack_set_top(mut scan.stack, mut scan.spill, scan.depth, top | TYPE_CLOSE_FN_RET)
+        }
+        scan.phase = TypeScanPhase.AfterTypePrefix
+        return TypeScanStep.Next(i + 1)
+    }
+    if kind is Tok.Punct { p: Punct.Dollar } && can_start && c.quote_depth > 0 {
+        if c.tokens[i + 1].kind is Tok.Punct { p: Punct.LParen } {
+            match skip_splice_parens(c, i + 1, mut scan.stack, mut scan.spill, mut scan.depth) {
+                Option.Some(after) => {
+                    let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+                    scan.phase = TypeScanPhase.AfterAtom
+                    return TypeScanStep.Next(after)
+                },
+                Option.None => return TypeScanStep.Done(false),
+            }
+        }
+        let after_k = if i + 2 < c.tokens.len() { c.tokens[i + 2].kind } else { Tok.End }
+        let wn = word_name_kind(c.tokens[i + 1], WordPosition.Name, after_k)
+        if wn is WordName.Plain || wn is WordName.Escaped {
+            let _ = type_stack_begin_item(mut scan.stack, mut scan.spill, mut scan.tails, scan.depth, top, top_kind, is_newline_sep)
+            scan.phase = TypeScanPhase.AfterAtom
+            return TypeScanStep.Next(i + 2)
+        }
+        return TypeScanStep.Done(false)
+    }
+    TypeScanStep.Fallthrough
+}
+
+@overflow(wrap)
+priv fn expr_type_args_follow_slow(c: ParseCursor) -> bool {
+    let stack: [u8; 32] = [0u8; 32]
+    let spill: buf<u8> = std.buf.new<u8>()
+    let tails = ClosureTails { items: [0u32; 32], spill: std.buf.new<u32>(), count: 0u64 }
+    stack[0] = TYPE_CLOSE_GT
+    let scan = TypeScan { stack: stack, spill: spill, tails: tails, depth: 1u64, phase: TypeScanPhase.ItemReq }
+    let n = c.tokens.len()
+    loop (i: u64 = c.pos + 1) {
+        if i + 1 >= n { break false }
+        let kind = c.tokens[i].kind;
+        match type_scan_phase_step(c, mut scan, i) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        let top = type_scan_top(scan)
+        let top_kind: u8 = top & TYPE_CLOSE_KIND_MASK
+        let expect_type: bool = type_scan_expects_type(scan.phase)
+        let after_type: bool = !expect_type
+        let is_newline_sep: bool = after_type && c.tokens[i].newline && type_list_allows_newline(top_kind)
+        let can_start: bool = expect_type || (is_newline_sep
+            && ((top & TYPE_CLOSE_PIPE_CLOSURE) == 0u8 || (top & TYPE_CLOSE_AFTER_SEP) == 0u8 || type_or_pipe_start(c, i)))
+        match type_scan_close_step(c, mut scan, i, kind) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        match type_scan_delim_step(c, mut scan, i, kind, is_newline_sep, can_start) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        match type_scan_prefix_step(c, mut scan, i, kind, is_newline_sep, can_start) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        match type_scan_atom_step(c, mut scan, i, kind, is_newline_sep, can_start) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        match type_scan_tail_step(c, mut scan, i, kind, is_newline_sep, can_start) {
+            TypeScanStep.Next(next) => continue(next),
+            TypeScanStep.Done(ok) => break ok,
+            TypeScanStep.Fallthrough => (),
+        }
+        break false
+    }
+}

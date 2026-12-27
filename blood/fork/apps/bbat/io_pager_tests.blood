@@ -1,0 +1,950 @@
+/// Regression tests for pager spawning: inheriting the caller's process group (avoiding `SIGTTIN`
+/// in interactive terminals) and standard output/error streams, plus clean close on broken pipe.
+namespace bbat
+
+priv fn pt_read_trimmed(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(path)?
+    text.trim()
+}
+
+priv fn pt_redirect_fd(target_fd: i32, path: str) -> bool needs { std.sys.Fs, std.os.Libc, std.r#test.TrapChild } {
+    if std.os.target() is .Windows | .Wasm { return false }
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let raw: i32 = std.os.into_raw(move fd)
+        if raw == target_fd {
+            let cleared: Result<i32, std.os.Errno> = try { std.os.Libc.fcntl(raw, std.os.F_SETFD, 0i32)? }
+            return cleared is .Ok
+        }
+        let dup_ok: bool = loop {
+            let got: std.os.Attempt<i32> = try {
+                std.os.Attempt.Done { value: std.r#test.TrapChild.dup2(raw, target_fd)? }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            }
+            match got {
+                .Done { .. } => break true,
+                .Again => (),
+                .Err { .. } => break false,
+            }
+        }
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        dup_ok
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// POSIX shell snippet that writes the shell's own process-group ID (or empty when neither `ps`
+/// nor `/proc/$$/stat` is available) to `dest`.
+priv fn pt_pgid_probe(dest: str) -> str {
+    let q: str = std.os.shell_quote(dest)
+    let body: str = r#"if p=$(PATH=/usr/bin:/bin ps -o pgid= -p "$$" 2>/dev/null) && [ -n "$p" ]; then printf '%s\n' "$p" > "#
+    body.push(q)
+    body.push(r#"; elif [ -r /proc/$$/stat ] && IFS= read -r s < /proc/$$/stat; then s=${s##*) }; set -- $s; printf '%s\n' "$3" > "#)
+    body.push(q)
+    body.push("; fi\n")
+    body
+}
+
+priv fn pt_child_pgrp_and_stdout(root: str) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.r#test.TrapChild } {
+    let caller_file: str = "$root/caller.pgid"
+    let child_file: str = "$root/child.pgid"
+    let out_file: str = "$root/stdout.txt"
+    let err_file: str = "$root/stderr.txt"
+    let script: str = "$root/pager.sh"
+    let caller_script: str = "$root/caller.sh"
+    if !pt_redirect_fd(1i32, out_file) || !pt_redirect_fd(2i32, err_file) { return 2i32 }
+    let wrote: bool = try {
+        std.sys.write_text(caller_script, pt_pgid_probe(caller_file))?
+        let p_body: str = pt_pgid_probe(child_file)
+        p_body.push("printf 'err-ok\\n' >&2\nPATH=/usr/bin:/bin cat\n")
+        std.sys.write_text(script, p_body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return 3i32 }
+    let caller_cmd: std.sys.Command = std.sys.command("/bin/sh")
+    caller_cmd.args.push(caller_script)
+    caller_cmd.stdout = std.sys.Stream.Null
+    caller_cmd.stderr = std.sys.Stream.Null
+    let caller_ok: bool = try {
+        let _ = std.sys.Process.run(caller_cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if !caller_ok { return 4i32 }
+    let sink: OutSink = sink_open_pager(.Some("/bin/sh $script"))
+    if !(sink.target is OutTarget.Pager) {
+        let _ = sink_close(move sink)
+        return 5i32
+    }
+    let write_res: Result<(), SinkErr> = try { sink_write(mut sink, b"hello pager\n")? }
+    if !(write_res is .Ok) {
+        let _ = sink_close(move sink)
+        return 6i32
+    }
+    if !sink_close(move sink) { return 7i32 }
+    0i32
+}
+
+priv fn pt_child_broken_pipe(root: str) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let script: str = "$root/exit.sh"
+    let wrote: bool = try {
+        std.sys.write_text(script, "exit 0\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return 2i32 }
+    let sink: OutSink = sink_open_pager(.Some("/bin/sh $script"))
+    if !(sink.target is OutTarget.Pager) {
+        let _ = sink_close(move sink)
+        return 3i32
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(65_536u64)
+    let hit_broken: bool = false
+    for _ in 0..64 {
+        let res: Result<(), SinkErr> = try { sink_write(mut sink, chunk.view_of())? }
+        if res is .Err(SinkErr.BrokenPipe) {
+            hit_broken = true
+            break
+        } else if res is .Err {
+            break
+        }
+    }
+    let closed_ok: bool = sink_close(move sink)
+    if !hit_broken { return 4i32 }
+    if !closed_ok { return 5i32 }
+    0i32
+}
+
+test "pager_command inherits stdout and stderr and keeps caller process group" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+        let .Some(cmd) = pager_command(.Some("sh -c true")) else { assert false; return }
+        assert cmd.stdout is std.sys.Stream.Inherit
+        assert cmd.stderr is std.sys.Stream.Inherit
+        let opts: std.sys.SpawnOptions = pager_spawn_options(cmd)
+        assert opts.stdin is std.sys.StdinMode.Pipe
+        assert opts.stdout is std.sys.Stream.Inherit
+        assert opts.stderr is std.sys.Stream.Inherit
+        assert !opts.own_group
+        assert !opts.reset_sigpipe
+        assert !opts.detached
+    }
+}
+
+test "sink_open_pager shares caller process group and inherits redirected stdio" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.SystemStdio, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        // `pager_command` splits on whitespace, so skip if the host temp root contains spaces.
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.sys.ProcSys._exit(pt_child_pgrp_and_stdout(root))
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+        assert std.sys.Fs.read_text("$root/stdout.txt")? == "hello pager\n"
+        assert std.sys.Fs.read_text("$root/stderr.txt")? == "err-ok\n"
+        assert std.sys.Fs.exists("$root/caller.pgid")?
+        assert std.sys.Fs.exists("$root/child.pgid")?
+        let caller_pgid: str = pt_read_trimmed("$root/caller.pgid")?
+        let child_pgid: str = pt_read_trimmed("$root/child.pgid")?
+        assert caller_pgid.len() > 0u64 && child_pgid == caller_pgid
+    }
+}
+
+test "sink_open_pager maps broken pipe and closes pager cleanly" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.SystemStdio, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-epipe")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.sys.ProcSys._exit(pt_child_broken_pipe(root))
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+priv fn pt_wait_file(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < limit_ms {
+        if (std.sys.Fs.exists(path) ?? false) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10u64
+    }
+    false
+}
+
+priv fn pt_sig_handler(sig: i32) -> u64 needs { std.sys.ProcSys } {
+    if std.os.target() is .MacOs {
+        let cur: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 99u64, mask: 0u32, flags: 0i32 }
+        let _ = std.sys.ProcSys.darwin_sigaction(sig, .None, mut cur) ?? -1i32
+        return cur.handler
+    } else if std.os.linux() {
+        let cur: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 99u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let _ = std.sys.ProcSys.linux_sigaction(sig, .None, mut cur) ?? -1i32
+        return cur.handler
+    }
+    0u64
+}
+
+priv fn pt_sig_is_blocked(sig: i32) -> Option<bool> needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let cur: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut cur) != 0i32 { return .None }
+    let bit: u64 = 1u64 << (sig - 1i32).to_u64()
+    .Some((cur.words[0] & bit) != 0u64)
+}
+
+priv fn pt_child_survives_sigint(root: str) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+    let int_set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    int_set.words[0] = 1u64 << (std.os.SIGINT - 1i32).to_u64()
+    let prev_mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut int_set, mut prev_mask) != 0i32 { return 10i32 }
+    let ready: str = "$root/ready"
+    let go: str = "$root/go"
+    let got_int: str = "$root/got_int"
+    let pager_ready: str = "$root/pager_ready"
+    let script: str = "$root/cat_sink.sh"
+    let wrote: bool = try {
+        let body: str = "trap 'printf got > ${std.os.shell_quote(got_int)}' INT\nprintf 1 > ${std.os.shell_quote(pager_ready)}\nn=0; while [ ! -f ${std.os.shell_quote(go)} ] && "
+        body.push(r#"[ "$n" -lt 250 ]; do PATH=/usr/bin:/bin sleep 0.02; n=$((n+1)); done"#)
+        body.push("\n")
+        std.sys.write_text(script, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return 2i32 }
+    let sink: OutSink = sink_open_pager(.Some("/bin/sh $script"))
+    if !(sink.target is OutTarget.Pager) {
+        let _ = sink_close(move sink)
+        return 3i32
+    }
+    if !pt_wait_file(pager_ready, 5000u64) {
+        let _ = sink_close(move sink)
+        return 6i32
+    }
+    let pager_pid: i32 = sink_pager_pid(sink) ?? 0i32
+    if pager_pid <= 0i32 || std.sys.ProcSys.kill(pager_pid, std.os.SIGINT) != 0i32 {
+        let _ = sink_close(move sink)
+        return 7i32
+    }
+    let got_child_int: bool = pt_wait_file(got_int, 5000u64)
+    let signaled: bool = try {
+        std.sys.write_text(ready, "1")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let waited: bool = signaled && pt_wait_file(go, 5000u64)
+    let ok: bool = sink_close(move sink)
+    if !got_child_int { return 8i32 }
+    if !waited { return 4i32 }
+    if !ok { return 5i32 }
+    if pt_sig_handler(std.os.SIGINT) != std.os.SIG_DFL { return 9i32 }
+    if pt_sig_is_blocked(std.os.SIGINT) != .Some(false) { return 11i32 }
+    0i32
+}
+
+test "sink_open_pager releases SIGINT watcher when spawn fails" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, std.sys.Signals.Test, std.sys.ProcSys } {
+        std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+        let sink: OutSink = sink_open_pager(.Some("/bin/sh -c true"))
+        assert sink.target is OutTarget.Stdout
+        assert std.sys.Signals.Test.open_count() == 0u64
+        assert !std.sys.Signals.Test.is_watching(std.sys.Signal.Int)
+        assert sink_close(move sink)
+    }
+}
+
+test "sink_open_pager guards SIGINT while pager runs and closes cleanly" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Clock.Live, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-int")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.sys.ProcSys._exit(pt_child_survives_sigint(root))
+        }
+        let got_ready: bool = pt_wait_file("$root/ready", 5000u64)
+        let killed_ok: bool = got_ready && std.sys.ProcSys.kill(pid, std.os.SIGINT) == 0i32
+        std.sys.Clock.sleep(std.time.millis(50))
+        let _ = std.sys.write_text("$root/go", "1") ?? ()
+        if !got_ready && !((try std.sys.peek_child_exit(pid)) is .Ok(.Some(_))) {
+            let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert got_ready
+        assert killed_ok
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+test "exec_raw_words propagates non-zero pager exit and keeps 0 on BrokenPipe early quit" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, PagerSigSym, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-rc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let input: str = "$root/in.txt"
+        std.sys.write_text(input, "hello\n")?
+        let fail_pager: str = "$root/fail.sh"
+        std.sys.write_text(fail_pager, "PATH=/usr/bin:/bin cat >/dev/null\nexit 7\n")?
+        let rc_fail: u8 = exec_raw_words(raw_words(["--paging", "always", "--pager", "/bin/sh $fail_pager", "--decorations", "never", "--color", "never", input]))
+        assert rc_fail == 1u8
+
+        let big: str = "$root/big.txt"
+        let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_152u64)
+        std.sys.Fs.write_atomic(big, payload.view_of())?
+        let quit_pager: str = "$root/quit.sh"
+        std.sys.write_text(quit_pager, "exit 0\n")?
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let sigpipe: Option<std.sys.SigpipeGuard> = (try std.sys.ignore_sigpipe_scoped()).ok()
+            let rc: u8 = exec_raw_words(raw_words(["--paging", "always", "--pager", "/bin/sh $quit_pager", "--decorations", "never", "--color", "never", big]))
+            match move sigpipe {
+                .Some(g) => g.restore(),
+                .None => (),
+            }
+            std.sys.ProcSys._exit(rc.to_i32())
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+priv layer FailingSignals: std.sys.Signals needs { std.sys.Signals } {
+    fn open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let _ = signals
+        fail std.sys.io(std.sys.IoKind.Denied, "signals")
+    }
+    ..
+}
+
+test "sink_open_pager falls back to stdout when SIGINT guard cannot be opened" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Test, std.sys.ProcSys } {
+        provide { FailingSignals } {
+            std.sys.Env.Test.set("PATH", "/bin:/usr/bin")
+            let sink: OutSink = sink_open_pager(.Some("/bin/sh -c true"))
+            assert sink.target is OutTarget.Stdout
+            assert sink_close(move sink)
+        }
+    }
+}
+
+priv fn pt_child_wait_readable(root: str) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.sys.ProcSys, PagerSigSym, std.r#test.TrapChild } {
+    let reg_path: str = "$root/reg.txt"
+    let exit_script: str = "$root/exit0.sh"
+    let cat_script: str = "$root/cat.sh"
+    let fifo_path: str = "$root/probe.fifo"
+    let ok_w: bool = try {
+        std.sys.write_text(reg_path, "x")?
+        std.sys.write_text(exit_script, "exit 0\n")?
+        std.sys.write_text(cat_script, "PATH=/usr/bin:/bin cat >/dev/null\n")?
+        let mk: std.sys.Command = std.sys.command("/bin/sh")
+        mk.args.push("-c")
+        mk.args.push("PATH=/usr/bin:/bin mkfifo ${std.os.shell_quote(fifo_path)}")
+        let _ = std.sys.Process.run(mk)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+    }
+    if !ok_w { return 2i32 }
+    // `is_tty_path_operand` must return false for `/dev/null` and never block on a writerless FIFO.
+    let null_os: std.path.OsPath = std.path.OsPath.from_str("/dev/null")
+    let fifo_os: std.path.OsPath = std.path.OsPath.from_str(fifo_path)
+    if is_tty_path_operand(null_os) || is_tty_path_operand(fifo_os) { return 6i32 }
+    // Regular file at EOF must return Eof immediately while a pager stays alive.
+    let reg_ok: bool = try {
+        let rfd: std.os.Fd = std.sys.Fs.open(reg_path, std.sys.OpenHow.Read)?
+        let raw_reg: i32 = std.os.into_raw(move rfd)
+        defer std.sys.close_quiet(std.os.from_raw(raw_reg))
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        let raw_tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let bfd: std.os.Fd = std.os.from_raw(raw_reg)
+        let rr: Result<u64, std.sys.IoError> = try { std.sys.Fs.read_some(bfd, mut buf)? }
+        let _ = std.os.into_raw(move bfd)
+        let _ = rr?
+        let ls: LazySink = LazySink { want_pager: true, opened: true, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_open_pager(.Some("/bin/sh $cat_script")) }
+        let step: ReadStep = read_fd_step(reg_path, false, raw_reg, mut buf, mut raw_tmp, mut ls, InputWait.PollPager)
+        let LazySink { sink: live_sink, watch: live_watch, .. } = move ls
+        pager_watch_stop_opt(move live_watch)
+        let closed: bool = sink_close(move live_sink)
+        (step is ReadStep.Eof) && closed
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return 3i32 }
+    // Idle silent pipe must return PagerExited once the pager exits.
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let piped: bool = try { let _ = std.r#test.TrapChild.pipe(mut pair)?; true } catch { std.os.Errno { .. } => false }
+    if !piped { return 4i32 }
+    let ls2: LazySink = LazySink { want_pager: true, opened: true, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_open_pager(.Some("/bin/sh $exit_script")) }
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw_tmp2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let step2: ReadStep = read_fd_step("pipe", false, pair.read, mut buf2, mut raw_tmp2, mut ls2, InputWait.PollPager)
+    let LazySink { sink: done_sink, watch: done_watch, .. } = move ls2
+    pager_watch_stop_opt(move done_watch)
+    let stopped: bool = (done_sink.target is OutTarget.Pager) && (step2 is ReadStep.PagerExited)
+    let closed: bool = sink_close(move done_sink)
+    std.sys.close_quiet(std.os.from_raw(pair.read))
+    std.sys.close_quiet(std.os.from_raw(pair.write))
+    if stopped && closed { 0i32 } else { 5i32 }
+}
+
+test "read_fd_step handles regular-file EOF, idle pipe on pager exit, and non-blocking TTY probe" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, std.sys.ProcSys, PagerSigSym, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-wait")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(5u32)
+            std.sys.ProcSys._exit(pt_child_wait_readable(root))
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+priv fn pt_probe_emits(data: [u8], opts: RenderOpts, ranges: [LineRange], changes: [ChangeKind]) -> Result<bool, SinkErr> {
+    let (res, probe_stdout_empty, direct_ok, closed_ok, bytes_match): (Result<bool, SinkErr>, bool, bool, bool, bool) =
+        provide { std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sgr: ThemeSgr = if opts.color_enabled { bake_theme_sgr(opts.palette, opts.color_depth) } else { ThemeSgr {} }
+            let scratch: std.bytes.Bytes = if opts.color_enabled || opts.deco_enabled { std.bytes.Bytes.zeroed(SCRATCH_CAP) } else { std.bytes.Bytes.new() }
+            let spans: Vec<TokenSpan> = []
+            let probe: OutSink = sink_probe()
+            let res: Result<bool, SinkErr> = try {
+                render_bytes(data, "t.txt", opts, sgr, ranges, [], changes, mut out, mut scratch, mut spans, mut probe)?
+            }
+            let buf: std.bytes.Bytes = sink_into_probe(move probe)
+            match res {
+                .Ok(_) => {
+                    let empty_before: bool = std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+                    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let sgr2: ThemeSgr = if opts.color_enabled { bake_theme_sgr(opts.palette, opts.color_depth) } else { ThemeSgr {} }
+                    let scratch2: std.bytes.Bytes = if opts.color_enabled || opts.deco_enabled { std.bytes.Bytes.zeroed(SCRATCH_CAP) } else { std.bytes.Bytes.new() }
+                    let spans2: Vec<TokenSpan> = []
+                    let direct: OutSink = sink_stdout()
+                    let res2: Result<bool, SinkErr> = try {
+                        render_bytes(data, "t.txt", opts, sgr2, ranges, [], changes, mut out2, mut scratch2, mut spans2, mut direct)?
+                    }
+                    let closed: bool = sink_close(move direct)
+                    let expected: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+                    let same: bool = std.bytes.eq(buf.view_of(), expected.view_of())
+                    (.Ok(buf.len() > 0u64), empty_before, res2 is .Ok(_), closed, same)
+                }
+                .Err(e) => (.Err(e), true, true, true, true),
+            }
+        }
+    assert probe_stdout_empty
+    assert direct_ok
+    assert closed_ok
+    assert bytes_match
+    res
+}
+
+test "sink_probe matches exact emitted output for diff, ranges, squeeze-limit=0, and overflow" {
+    let data: [u8] = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    // ChangeKind table is 1-based (index 0 unused); lines 2 and 8 are modified.
+    let changes: Vec<ChangeKind> = [.None, .None, .Modified, .None, .None, .None, .None, .None, .Modified, .None]
+    let opts: RenderOpts = bt_opts(style_plain(), false, false, 80)
+    opts.diff_only = true
+    opts.diff_context = 0
+    let gap: Vec<LineRange> = [LineRange { start: 5, end: 5 }]
+    let hit: Vec<LineRange> = [LineRange { start: 8, end: 8 }]
+    assert pt_probe_emits(data, opts, gap.view_of(), changes.view_of()) is .Ok(false)
+    assert pt_probe_emits(data, opts, hit.view_of(), changes.view_of()) is .Ok(true)
+    assert pt_probe_emits(data, opts, [], []) is .Ok(false)
+    opts.diff_only = false
+    let past: Vec<LineRange> = [LineRange { start: 20, end: 30 }]
+    assert pt_probe_emits(data, opts, past.view_of(), []) is .Ok(false)
+    opts.color_enabled = true
+    assert pt_probe_emits(b"\x00", opts, past.view_of(), []) is .Ok(true)
+
+    let num_style = style_plain()
+    num_style.numbers = true
+    let num_opts: RenderOpts = bt_opts(num_style, false, true, 80)
+    assert pt_probe_emits(b"", num_opts, [], []) is .Ok(false)
+    assert pt_probe_emits(b"one\n", num_opts, past.view_of(), []) is .Ok(false)
+    assert pt_probe_emits(b"\x00", num_opts, past.view_of(), []) is .Ok(true)
+
+    // Non-empty all-blank input with `-s --squeeze-limit=0` emits 0 bytes.
+    let sq_opts: RenderOpts = bt_opts(style_plain(), false, false, 80)
+    sq_opts.squeeze_blank = true
+    sq_opts.squeeze_limit = 0
+    assert pt_probe_emits(b"\n\n\n\r\n", sq_opts, [], []) is .Ok(false)
+    assert pt_probe_emits(b"\nx\n", sq_opts, [], []) is .Ok(true)
+
+    // Empty input with `--style=header-filesize` and unknown size emits 0 bytes.
+    let sz_style = style_plain()
+    sz_style.header_filesize = true
+    let sz_opts: RenderOpts = bt_opts(sz_style, false, true, 80)
+    assert pt_probe_emits(b"", sz_opts, [], []) is .Ok(false)
+
+    let plain_opts: RenderOpts = bt_opts(style_plain(), false, false, 80)
+    // IO_BUF_CAP is the exact probe limit; one byte more triggers ProbeOverflow.
+    let exact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IO_BUF_CAP)
+    for _i in 0..IO_BUF_CAP { exact.push_byte('a') }
+    assert pt_probe_emits(exact.view_of(), plain_opts, [], []) is .Ok(true)
+    let over_one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IO_BUF_CAP + 1u64)
+    for _i in 0..(IO_BUF_CAP + 1u64) { over_one.push_byte('a') }
+    assert pt_probe_emits(over_one.view_of(), plain_opts, [], []) is .Err(SinkErr.ProbeOverflow)
+    // Output past IO_BUF_CAP triggers ProbeOverflow rather than buffering unboundedly.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IO_BUF_CAP + 1024u64)
+    for _i in 0..(IO_BUF_CAP + 1024u64) { big.push_byte('a') }
+    assert pt_probe_emits(big.view_of(), plain_opts, [], []) is .Err(SinkErr.ProbeOverflow)
+}
+
+test "should_page_inputs disables paging for TTY stdin and stdin alias paths" {
+    provide { std.sys.Env.Test } {
+        let env: TermEnv = TermEnv { stdout_tty: true, width: 80, color_depth: .Ansi256 }
+        let cfg_stdin: Config = bt_parse_cfg(["--paging=always", "-"])?
+        assert should_page(cfg_stdin, env)
+        assert !should_page_inputs(cfg_stdin, env, true)
+        assert should_page_inputs(cfg_stdin, env, false)
+        let cfg_mixed: Config = bt_parse_cfg(["--paging=always", "a.txt", "-"])?
+        assert !should_page_inputs(cfg_mixed, env, true)
+        assert should_page_inputs(cfg_mixed, env, false)
+        assert parse_fd_alias_path("//dev/fd/5") == .Some(5i32)
+        assert parse_fd_alias_path("/dev/./fd/5") == .Some(5i32)
+        assert parse_fd_alias_path("/dev/fd/5") == .Some(5i32)
+        assert parse_fd_alias_path("/dev/stdin") == .Some(0i32)
+        assert parse_fd_alias_path("/dev/stdout") == .Some(1i32)
+        assert parse_fd_alias_path("/dev/stderr") == .Some(2i32)
+        assert parse_fd_alias_path("/dev/fd/0") == .Some(0i32)
+        assert parse_fd_alias_path("/dev/fd/2147483647") == .Some(2147483647i32)
+        assert parse_fd_alias_path("/proc/self/fd/12") == .Some(12i32)
+        assert parse_fd_alias_path("/proc/thread-self/fd/0") == .Some(0i32)
+        assert parse_fd_alias_path("dev/fd/0") == .None
+        assert parse_fd_alias_path("/dev/fd/") == .None
+        assert parse_fd_alias_path("/dev/fd/+0") == .None
+        assert parse_fd_alias_path("/dev/fd/-1") == .None
+        assert parse_fd_alias_path("/dev/fd/abc") == .None
+        assert parse_fd_alias_path("/dev/fd/2147483648") == .None
+        assert parse_fd_alias_path("/dev/fd/0/extra") == .None
+        assert parse_fd_alias_path("/dev/fd/..") == .None
+        assert parse_fd_alias_path("/dev/stdin/") == .None
+        assert parse_fd_alias_path("/dev/stdout/") == .None
+        assert parse_fd_alias_path("/dev/stderr/") == .None
+        assert parse_fd_alias_path("/dev/fd/0/") == .None
+        assert parse_fd_alias_path("/dev/fd/5/") == .None
+        assert parse_fd_alias_path("/dev/stdin/.") == .None
+        assert parse_fd_alias_path("/dev/fd/5/.") == .None
+        assert parse_fd_alias_path("/proc/self/fd/12/") == .None
+        assert parse_fd_alias_path("/proc/self/fd/0/.") == .None
+        for alias in ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "/proc/thread-self/fd/0"] {
+            let cfg_alias: Config = bt_parse_cfg(["--paging=always", "a.txt", alias.clone()])?
+            assert !should_page_inputs(cfg_alias, env, true)
+            assert should_page_inputs(cfg_alias, env, false)
+        }
+        let cfg_file: Config = bt_parse_cfg(["--paging=always", "a.txt"])?
+        assert should_page_inputs(cfg_file, env, true)
+    }
+}
+
+test "exec_raw_words skips pager on all-blank -s --squeeze-limit=0 input" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, PagerSigSym, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc, std.sys.ProcSys } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-sq0")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let blanks: str = "$root/blanks.txt"
+        std.sys.write_text(blanks, "\n\n\n")?
+        let rc: u8 = exec_raw_words(raw_words(["-s", "--squeeze-limit=0", "--decorations=never", "--color=never", "--paging=always", "--pager", "/usr/bin/false", blanks]))
+        assert rc == 0u8
+    }
+}
+
+test "exec_raw_words propagates non-zero pager exit on BrokenPipe without spurious stderr" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, PagerSigSym, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-epipe-rc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let big: str = "$root/big.txt"
+        let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_152u64)
+        std.sys.Fs.write_atomic(big, payload.view_of())?
+        let fail_early: str = "$root/fail7.sh"
+        std.sys.write_text(fail_early, "exit 7\n")?
+        let err_out: str = "$root/stderr.txt"
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let sigpipe: Option<std.sys.SigpipeGuard> = (try std.sys.ignore_sigpipe_scoped()).ok()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc: u8 = exec_raw_words(raw_words(["--paging", "always", "--pager", "/bin/sh $fail_early", "--decorations", "never", "--color", "never", big]))
+            let err_txt: str = std.sys.Stdio.Capture.stderr_text() ?? "decode-err"
+            let _ = std.sys.write_text(err_out, err_txt) ?? ()
+            match move sigpipe {
+                .Some(g) => g.restore(),
+                .None => (),
+            }
+            std.sys.ProcSys._exit(rc.to_i32())
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 1i32
+        assert std.sys.Fs.read_text(err_out)? == ""
+    }
+}
+
+test "sink_close handles SIGPIPE and inherited SIGCHLD=SIG_IGN, and PollPager restores SIGCHLD mask" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, PagerSigSym, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-sig")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let kill_pipe: str = "$root/sigpipe.sh"
+        std.sys.write_text(kill_pipe, r#"kill -PIPE $$; exit 7"#)?
+        let sp_pid: i32 = std.r#test.TrapChild.fork()?
+        if sp_pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(5u32)
+            let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, std.os.SIG_DFL)
+            let sig_sink: OutSink = sink_open_pager(.Some("/bin/sh $kill_pipe"))
+            let is_pager: bool = sig_sink.target is OutTarget.Pager
+            let closed: bool = sink_close(move sig_sink)
+            let ok: bool = is_pager && closed
+            std.sys.ProcSys._exit(if ok { 0i32 } else { 1i32 })
+        }
+        let sp_status: i32 = std.r#test.wait_status(sp_pid)?
+        assert (sp_status & 127i32) == 0i32
+        assert ((sp_status >> 8) & 255i32) == 0i32
+
+        let first: str = "$root/first.txt"
+        let fifo: str = "$root/never.fifo"
+        let sleeper: str = "$root/sleep.sh"
+        let quick_ok: str = "$root/ok.sh"
+        let ran_marker: str = "$root/ok.ran"
+        std.sys.write_text(first, "one\n")?
+        std.sys.write_text(sleeper, "PATH=/usr/bin:/bin sleep 0.08\n")?
+        std.sys.write_text(quick_ok, "printf ran > ${std.os.shell_quote(ran_marker)}\nexit 0\n")?
+        let mk: std.sys.Command = std.sys.command("/bin/sh")
+        mk.args.push("-c")
+        mk.args.push("PATH=/usr/bin:/bin mkfifo ${std.os.shell_quote(fifo)}")
+        let _ = std.sys.Process.run(mk)?
+
+        // 1. Writerless FIFO with SIGCHLD initially blocked: wakes on pager exit and restores both
+        // SIGCHLD mask and SIG_DFL handler (plus SIGINT unblocked).
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(5u32)
+            let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+            let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_DFL)
+            let int_set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+            int_set.words[0] = 1u64 << (std.os.SIGINT - 1i32).to_u64()
+            let chld_set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+            chld_set.words[0] = 1u64 << (std.os.SIGCHLD - 1i32).to_u64()
+            let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+            if std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut int_set, mut old) != 0i32 { std.sys.ProcSys._exit(10i32) }
+            if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut chld_set, mut old) != 0i32 { std.sys.ProcSys._exit(11i32) }
+            let rc: u8 = exec_raw_words_in(raw_words(["--paging", "always", "--pager", "/bin/sh $sleeper", "-p", "--color", "never", first.clone(), fifo]), InputWait.PollPager)
+            if rc != 0u8 { std.sys.ProcSys._exit(rc.to_i32()) }
+            if pt_sig_is_blocked(std.os.SIGCHLD) != .Some(true) { std.sys.ProcSys._exit(12i32) }
+            if pt_sig_handler(std.os.SIGCHLD) != std.os.SIG_DFL { std.sys.ProcSys._exit(13i32) }
+            if pt_sig_is_blocked(std.os.SIGINT) != .Some(false) { std.sys.ProcSys._exit(14i32) }
+            if pt_sig_handler(std.os.SIGINT) != std.os.SIG_DFL { std.sys.ProcSys._exit(15i32) }
+            std.sys.ProcSys._exit(0i32)
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+
+        // 2. Inherited SIGCHLD = SIG_IGN on both Linux and macOS: pager exit 0 must not auto-reap
+        // into ECHILD / exit 1, and SIG_IGN must be restored on exit.
+        let ign_pid: i32 = std.r#test.TrapChild.fork()?
+        if ign_pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(5u32)
+            let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+            let sp: Option<std.sys.SigpipeGuard> = (try std.sys.ignore_sigpipe_scoped()).ok()
+            let rc: u8 = exec_raw_words_in(raw_words(["--paging", "always", "--pager", "/bin/sh $quick_ok", "-p", "--color", "never", first]), InputWait.PollPager)
+            match move sp {
+                .Some(g) => g.restore(),
+                .None => (),
+            }
+            if rc != 0u8 { std.sys.ProcSys._exit(20i32 + rc.to_i32()) }
+            if pt_sig_handler(std.os.SIGCHLD) != std.os.SIG_IGN { std.sys.ProcSys._exit(25i32) }
+            std.sys.ProcSys._exit(0i32)
+        }
+        let ign_status: i32 = std.r#test.wait_status(ign_pid)?
+        assert (ign_status & 127i32) == 0i32
+        assert ((ign_status >> 8) & 255i32) == 0i32
+        assert std.sys.Fs.read_text(ran_marker)? == "ran"
+    }
+}
+
+test "exec_raw_words_in PollPager reads a delayed second-operand FIFO without dropping it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Signals.Live, PagerSigSym, std.sys.Stdio.Capture, std.sys.Tty.Live, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-fifo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let first: str = "$root/first.txt"
+        let fifo: str = "$root/delayed.fifo"
+        let out_file: str = "$root/out.txt"
+        let pager: str = "$root/pager.sh"
+        let writer: str = "$root/writer.sh"
+        std.sys.write_text(first, "one\n")?
+        let mk: std.sys.Command = std.sys.command("/bin/sh")
+        mk.args.push("-c")
+        mk.args.push("PATH=/usr/bin:/bin mkfifo ${std.os.shell_quote(fifo)}")
+        let _ = std.sys.Process.run(mk)?
+        std.sys.write_text(pager, "PATH=/usr/bin:/bin cat > ${std.os.shell_quote(out_file)}\n")?
+        std.sys.write_text(writer, "PATH=/usr/bin:/bin sleep 0.15; printf 'two\\n' > ${std.os.shell_quote(fifo)}\n")?
+        let wcmd: std.sys.Command = std.sys.command("/bin/sh")
+        wcmd.args.push(writer)
+        wcmd.stdout = std.sys.Stream.Null
+        wcmd.stderr = std.sys.Stream.Null
+        wcmd.timeout_ns = 3_000_000_000u64
+        let wchild: std.sys.PipeChild = std.sys.spawn_stdin(wcmd)?
+        let status: i32 = try {
+            let pid: i32 = std.r#test.TrapChild.fork()?
+            if pid == 0i32 {
+                let _ = std.r#test.TrapChild.alarm(10u32)
+                let rc: u8 = exec_raw_words_in(raw_words(["--paging", "always", "--pager", "/bin/sh $pager", "-p", "--color", "never", first, fifo]), InputWait.PollPager)
+                std.sys.ProcSys._exit(rc.to_i32())
+            }
+            std.r#test.wait_status(pid)?
+        } catch {
+            std.os.Errno { code } => {
+                wchild.abort()
+                fail std.os.Errno { code }
+            },
+        }
+        if (status & 127i32) != 0i32 || ((status >> 8) & 255i32) != 0i32 {
+            wchild.abort()
+            assert false
+        }
+        let _ = wchild.close_exit() ?? std.sys.Exit.Unknown
+        assert std.sys.Fs.read_text(out_file)? == "one\ntwo\n"
+    }
+}
+
+test "read_fd_step retries EAGAIN on a nonblocking pipe with delayed chunks" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, std.sys.ProcSys, PagerSigSym, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-nbpipe")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let cat_script: str = "$root/cat.sh"
+        std.sys.write_text(cat_script, "PATH=/usr/bin:/bin cat >/dev/null\n")?
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.r#test.TrapChild.pipe(mut pair)?
+        std.os.fcntl_nonblocking(pair.read, true)?
+        let wpid: i32 = std.r#test.TrapChild.fork()?
+        if wpid == 0i32 {
+            close_raw_fd(pair.read)
+            let _ = write_all_pipe(pair.write, b"first-")
+            provide { std.sys.SleepSys } { watch_sleep_ms(80i32) }
+            let _ = write_all_pipe(pair.write, b"second")
+            close_raw_fd(pair.write)
+            std.sys.ProcSys._exit(0i32)
+        }
+        close_raw_fd(pair.write)
+        let rpid: i32 = std.r#test.TrapChild.fork()?
+        if rpid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(5u32)
+            let ls: LazySink = LazySink { want_pager: true, opened: true, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_open_pager(.Some("/bin/sh $cat_script")) }
+            let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+            let raw_tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ok: bool = loop {
+                match read_fd_step("nbpipe", false, pair.read, mut acc, mut raw_tmp, mut ls, InputWait.PollPager) {
+                    .Bytes => (),
+                    .Eof => break true,
+                    .PagerExited | .Failed => break false,
+                }
+            }
+            let LazySink { sink, watch, .. } = move ls
+            pager_watch_stop_opt(move watch)
+            let closed: bool = sink_close(move sink)
+            close_raw_fd(pair.read)
+            let text: str = (try acc.to_str()).ok() ?? ""
+            std.sys.ProcSys._exit(if ok && closed && text == "first-second" { 0i32 } else { 1i32 })
+        }
+        close_raw_fd(pair.read)
+        let wst: i32 = std.r#test.wait_status(wpid)?
+        let rst: i32 = std.r#test.wait_status(rpid)?
+        assert (wst & 127i32) == 0i32 && ((wst >> 8) & 255i32) == 0i32
+        assert (rst & 127i32) == 0i32 && ((rst >> 8) & 255i32) == 0i32
+    }
+}
+
+test "read_fd_step rejects pre-pager fallthrough and retries nonblocking PollPager without opening pager" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, std.sys.ProcSys, PagerSigSym, std.r#test.TrapChild } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.r#test.TrapChild.pipe(mut pair)?
+        std.os.fcntl_nonblocking(pair.read, true)?
+        let buf1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raw_tmp1: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ls1: LazySink = LazySink { want_pager: false, opened: false, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_stdout() }
+        let step1: ReadStep = read_fd_step("prepager-noguard", false, pair.read, mut buf1, mut raw_tmp1, mut ls1, InputWait.PollPager)
+        let LazySink { sink: sink1, watch: watch1, .. } = move ls1
+        pager_watch_stop_opt(move watch1)
+        let closed1: bool = sink_close(move sink1)
+        let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raw_tmp2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ls2: LazySink = LazySink { want_pager: true, opened: false, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_stdout() }
+        let step2: ReadStep = read_fd_step("prepager-direct", false, pair.read, mut buf2, mut raw_tmp2, mut ls2, InputWait.Direct)
+        let LazySink { sink: sink2, watch: watch2, .. } = move ls2
+        pager_watch_stop_opt(move watch2)
+        let closed2: bool = sink_close(move sink2)
+        close_raw_fd(pair.read)
+        close_raw_fd(pair.write)
+        let bpair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.r#test.TrapChild.pipe(mut bpair)?
+        std.os.fcntl_nonblocking(bpair.read, true)?
+        let wpid: i32 = std.r#test.TrapChild.fork()?
+        if wpid == 0i32 {
+            close_raw_fd(bpair.read)
+            provide { std.sys.SleepSys } { watch_sleep_ms(50i32) }
+            let _ = write_all_pipe(bpair.write, b"hi\n")
+            close_raw_fd(bpair.write)
+            std.sys.ProcSys._exit(0i32)
+        }
+        close_raw_fd(bpair.write)
+        let buf3: std.bytes.Bytes = std.bytes.Bytes.new()
+        let raw_tmp3: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ls3: LazySink = LazySink { want_pager: true, opened: false, pager_failed: false, watch_failed: false, sigchld: SigchldGuard.None, watch: Option.None, pager_cmd: .None, sink: sink_stdout() }
+        let step3: ReadStep = read_fd_step("prepager-retry", false, bpair.read, mut buf3, mut raw_tmp3, mut ls3, InputWait.PollPager)
+        let opened_after: bool = ls3.opened
+        let LazySink { sink: sink3, watch: watch3, .. } = move ls3
+        pager_watch_stop_opt(move watch3)
+        let closed3: bool = sink_close(move sink3)
+        close_raw_fd(bpair.read)
+        let wst: i32 = std.r#test.wait_status(wpid)?
+        let text3: str = (try buf3.to_str()).ok() ?? ""
+        assert step1 is ReadStep.Failed
+        assert step2 is ReadStep.Failed
+        assert closed1 && closed2
+        assert step3 is ReadStep.Bytes
+        assert text3 == "hi\n"
+        assert !opened_after
+        assert closed3
+        assert (wst & 127i32) == 0i32 && ((wst >> 8) & 255i32) == 0i32
+    }
+}
+
+test "OutSink.needs_abort keeps child parked until sink_close aborts it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.ProcSys } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bbat-pager-abort")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        if std.text.split_whitespace(root).len() != 1u64 { return }
+        let hold_script: str = "$root/hold.sh"
+        std.sys.write_text(hold_script, "PATH=/usr/bin:/bin; exec sleep 10 >/dev/null 2>&1\n")?
+        let sink: OutSink = sink_open_pager(.Some("/bin/sh $hold_script"))
+        assert sink.target is OutTarget.Pager
+        let pid: i32 = sink_pager_pid(sink) ?? 0i32
+        assert pid > 0i32
+        sink.needs_abort = true
+        let wr: Result<(), SinkErr> = try { sink_write(mut sink, b"x")? }
+        assert wr is .Err(SinkErr.Io)
+        // Child remains parked and unreaped (not aborted inside sink_write).
+        assert sink.pager is .Some(_)
+        assert !sink_pid_exited(pid)
+        assert !sink_close(move sink)
+    }
+}
+
+test "open_cloexec_pipe lifts descriptors above stdio and watch_err_signaled observes failure marker" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.ProcSys, std.os.Libc } {
+        let .Some(p) = open_cloexec_pipe() else { assert false; return }
+        assert p.read >= 3i32 && p.write >= 3i32
+        assert !fd_is_nonblocking(p.read)
+        std.os.fcntl_nonblocking(p.read, true)?
+        assert fd_is_nonblocking(p.read)
+        std.os.fcntl_nonblocking(p.write, true)?
+        assert !watch_err_signaled(p.read)
+        watch_signal_failed(p.write)
+        assert watch_err_signaled(p.read)
+        close_raw_fd(p.read)
+        close_raw_fd(p.write)
+    }
+}
+
+priv layer OverrideFdStatFs(
+    dev_a: u64, lo_a: u64, hi_a: u64,
+    dev_b: u64, lo_b: u64, hi_b: u64,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let raw: i32 = fd.borrow().raw_fd()
+        let (dev, inode, inode_hi) = if raw == 10i32 { (dev_a, lo_a, hi_a) } else { (dev_b, lo_b, hi_b) }
+        std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode, inode_hi, dev }
+    }
+    ..
+}
+
+test "fd_same_inode compares full Stat.file_id and rejects unavailable zero inodes" {
+    provide { std.sys.MemFs } {
+        assert !fd_same_inode(-1i32, -1i32)
+        assert fd_same_inode(10i32, 10i32)
+        // Matching 128-bit identity, including dev == 0 with low-only or high-only inode.
+        provide { std.sys.Fs = OverrideFdStatFs(0, 7, 0, 0, 7, 0) } { assert fd_same_inode(10i32, 11i32) }
+        provide { std.sys.Fs = OverrideFdStatFs(0, 0, 5, 0, 0, 5) } { assert fd_same_inode(10i32, 11i32) }
+        // Distinct high word or distinct device.
+        provide { std.sys.Fs = OverrideFdStatFs(3, 7, 1, 3, 7, 2) } { assert !fd_same_inode(10i32, 11i32) }
+        provide { std.sys.Fs = OverrideFdStatFs(3, 7, 0, 4, 7, 0) } { assert !fd_same_inode(10i32, 11i32) }
+        // All-zero inode is unavailable even on a non-zero device, so two absent IDs do not match.
+        provide { std.sys.Fs = OverrideFdStatFs(9, 0, 0, 9, 0, 0) } { assert !fd_same_inode(10i32, 11i32) }
+        provide { std.sys.Fs = OverrideFdStatFs(0, 0, 0, 0, 0, 0) } { assert !fd_same_inode(10i32, 11i32) }
+    }
+}

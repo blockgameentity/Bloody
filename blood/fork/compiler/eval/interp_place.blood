@@ -1,0 +1,538 @@
+/// Aggregate, recursive, and positional place operations for the BIR interpreter.
+namespace blood.eval
+
+/// The record field count past which an indexed store banks its sequence root (see `place_compact`).
+priv const PLACE_BANK_ITEMS: u64 = 64
+
+priv fn place_proj_index(proj: compiler.BirProj, f: EvalFrame) -> u64 fails { Gap } {
+    match proj {
+        .Field { field_idx, .. } | .Variant { field_idx, .. } => field_idx
+        .UnionField => fail Gap { what: "a @repr(C, union) value answers only a native run: the VM cannot overlay its members' bytes" }
+        .Index { index, .. } => eval_bits(eval_reg(f, index)?)?
+        .Deref => fail Gap { what: "a deref has no positional index" }
+    }
+}
+
+@derive(Copy)
+priv enum PlaceCompactTarget {
+    ArrayRoot
+    FieldIndex { field_idx: u64 }
+}
+
+priv fn place_compact_target(p: compiler.BirPlace) -> Option<PlaceCompactTarget> {
+    if p.projections.len() == 0 { return .None }
+    match p.projections[0] {
+        .Index => .Some(.ArrayRoot)
+        .Field { field_idx, .. } if p.projections.len() > 1 && p.projections[1] is .Index =>
+            .Some(.FieldIndex(field_idx))
+        _ => .None
+    }
+}
+
+/// The banking target and its host-byte cost for a place compaction, before any mutation.
+priv fn place_compact_plan(h: Heap, parents: Vec<Val>, p: compiler.BirPlace) -> (Option<u64>, u64) {
+    if parents.len() == 0 || parents.len() < p.projections.len() { return (.None, 0) }
+    match place_compact_target(p) {
+        .Some(.ArrayRoot) => match heap_bank_array_bytes(h, parents[0], PLACE_BANK_ITEMS) {
+            .Some(hb) => (.Some(0), hb)
+            .None => (.None, 0)
+        }
+        .Some(.FieldIndex(field_idx)) => match heap_bank_field_bytes(h, parents[0], field_idx, PLACE_BANK_ITEMS) {
+            .Some(hb) => (.Some(1), hb)
+            .None => (.None, 0)
+        }
+        .None => (.None, 0)
+    }
+}
+
+/// A `LendPlace` stores the pointee itself, so a place reads the same whether it loads or lends.
+priv fn eval_load(p: compiler.BirPlace, f: EvalFrame, h: Heap) -> Val fails { Trap, Gap } {
+    if p.projections.len() == 0 { return place_slot(f, p.root)? }
+    let v = place_slot(f, p.root)?
+    for proj in p.projections { v = place_child(v, proj, f, h)? }
+    v
+}
+
+/// Rejects a dangling id, cyclic `Diff` chain, or cyclic `View` chain at a projection parent
+/// before `place_child` resolves the projection through `heap_newest_checked` and `heap_holder`,
+/// returning the first non-`Diff` `CellId` on the walk. Walks `Diff` and `View` links under one
+/// shared hop limit, including `Diff` tips that are `View`s. Non-cyclic chains pass through so an
+/// `Index` override can still resolve in `heap_holder`.
+priv fn place_parent_checked(h: Heap, id: CellId) -> CellId fails { Gap } {
+    let limit = h.cells.len()
+    let first_non_diff: Option<CellId> = .None
+    loop (at: CellId = id, steps: u64 = 0) {
+        let cid = heap_check_id(h, at)?
+        match h.cells[cid.raw.to_u64()] {
+            .Diff { next, .. } => {
+                if steps == limit { fail Gap { what: "cyclic heap diff chain" } }
+                continue(next, steps + 1)
+            }
+            .View { base, .. } => {
+                if first_non_diff is .None { first_non_diff = .Some(cid) }
+                if steps == limit { fail Gap { what: "cyclic heap view chain" } }
+                continue(base, steps + 1)
+            }
+            _ => break first_non_diff ?? cid,
+        }
+    }
+}
+
+/// Bounded equivalent of `heap_is_bytes_checked` for intermediate parents, rejecting a cyclic
+/// `Diff` or `View` chain (including mixed chains) while inspecting the first non-`Diff` tip.
+priv fn place_bytes_entry_checked(h: Heap, id: CellId) -> bool fails { Gap } {
+    let tip = place_parent_checked(h, id)?
+    heap_is_bytes_checked(h, tip)?
+}
+
+/// Rejects an intermediate byte-backed parent before budget/copy checks in `place_store_preflight`
+/// and `eval_store` so a non-cyclic `Diff` override supplying a container cell reports
+/// `"expected scalar"` regardless of headroom.
+priv fn place_check_intermediate_bytes(h: Heap, parents: Vec<Val>) fails { Gap } {
+    let d = parents.len()
+    if d >= 2 {
+        for k in 0..(d - 1) {
+            if place_bytes_entry_checked(h, heap_id(parents[k])?)? { fail Gap { what: "expected scalar" } }
+        }
+    }
+}
+
+/// Rejects a cyclic `Diff` chain (or `View -> cyclic Diff`) at a projection parent before
+/// `place_child` resolves the projection through `heap_newest_checked` and `heap_holder`.
+/// Non-cyclic chains pass through so an `Index` override can still resolve in `heap_holder`.
+priv fn place_diff_parent_checked(h: Heap, v: Val) fails { Gap } {
+    if v is .Cell(id) && id.raw.to_u64() < h.cells.len() { let _ = place_parent_checked(h, id)? }
+}
+
+/// Runs every fallible `heap_replace_chain` check on the projected store before `place_compact`
+/// mutates the heap or charges the clock. Called only when compaction plans a bank, so every
+/// parent is checked against the post-compaction chain; preserves the `is_bytes` split so a
+/// non-inline string replacement into a byte leaf fails `seq_byte` without being misbilled as
+/// host string bytes.
+priv fn place_store_preflight(h: Heap, parents: Vec<Val>, indices: Vec<u64>, banked_idx: u64, compact_hb: u64, v: Val, clk: EvalClock, f: EvalFrame) fails { Trap, Gap } {
+    let d = parents.len()
+    if d == 0 || d != indices.len() { fail Gap { what: "malformed place replace chain" } }
+    place_check_intermediate_bytes(h, parents)?
+    let leaf_id = heap_check_id(h, heap_id(parents[d - 1])?)?
+    if h.cells[leaf_id.raw.to_u64()] is .Bytes && eval_bits(v)? > 255 { fail Gap { what: "byte place store requires u8 bits" } }
+    if !heap_bank_tables_aligned(h) { fail Gap { what: "missing buffer bank" } }
+    let (chain, steps) = heap_replace_chain_plan_steps(h, parents, indices, .Some(banked_idx))?
+    let pre_plan = ReplacePlan { host_bytes: seq_cap_add(compact_hb, chain.host_bytes), native_allocs: chain.native_allocs, copies: chain.copies }
+    let raw_extra = heap_write_precheck(h, leaf_id, pre_plan, v, clk, f)?
+    if chain.copies > 0 {
+        for k in 0..d {
+            if steps[k].copies > 0 { heap_copy_readable(h, heap_id(parents[k])?)? }
+        }
+    }
+    let is_bytes = heap_is_bytes_checked(h, leaf_id)?
+    if is_bytes { let _ = seq_byte(v)? }
+    let extra_str: u64 = if is_bytes { 0 } else { raw_extra }
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(pre_plan.host_bytes, extra_str), native_allocs: chain.native_allocs })?
+}
+
+priv fn eval_store(p: compiler.BirPlace, v: Val, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    if p.projections.len() == 0 {
+        place_set(mut f, p.root, move v.clone())?
+        return
+    }
+    let cur = place_slot(f, p.root)?
+    let parents: Vec<Val> = []
+    let indices: Vec<u64> = []
+    for proj in p.projections {
+        let at = place_proj_index(proj, f)?
+        let child = place_child(cur, proj, f, h)?
+        heap_check_writable(h, cur)?
+        parents.push(cur)
+        indices.push(at)
+        cur = child
+    }
+    let (compacted, compact_hb) = place_compact_plan(h, parents, p)
+    if compacted is .Some(banked_idx) {
+        place_store_preflight(h, parents, indices, banked_idx, compact_hb, v, clk, f)?
+        // Compact and apply only after every projection, parent, copy, leaf, and byte check validates;
+        // roll back heap and clock if a later apply step still fails so `f.slots[p.root]` is untouched.
+        let hmk = heap_mark(h)
+        let cmk = eval_clock_mark(clk)
+        errdefer {
+            heap_rollback(mut h, hmk)
+            eval_clock_restore(mut clk, move cmk)
+        }
+        place_compact(mut parents, p, f, mut h, mut clk)?
+        let out = heap_replace_chain(mut h, parents, indices, v, mut clk, f)?
+        place_set(mut f, p.root, move out)?
+        return
+    }
+    place_check_intermediate_bytes(h, parents)?
+    let out = heap_replace_chain(mut h, parents, indices, v, mut clk, f)?
+    place_set(mut f, p.root, move out)?
+}
+
+priv fn place_slot(f: EvalFrame, slot: u32) -> Val fails { Gap } {
+    if !in_frame(slot.to_u64(), f.slots.len()) { fail Gap { what: "place root outside frame" } }
+    f.slots[slot.to_u64()].clone()
+}
+priv fn place_set(mut f: EvalFrame, slot: u32, move v: Val) fails { Gap } {
+    if !in_frame(slot.to_u64(), f.slots.len()) { fail Gap { what: "place root outside frame" } }
+    f.slots[slot.to_u64()] = v
+}
+priv fn place_bounds(i: u64, n: u64, bounds: compiler.Bounds, f: EvalFrame) fails { Trap, Gap } {
+    if bounds is .IndexMax(max) && i > max { fail Gap { what: "place index violates index_max proof" } }
+    if i >= n {
+        if bounds is .Proved { fail Gap { what: "unsound proved place bounds" } }
+        fail eval_trap(f, .BoundsCheck)
+    }
+}
+
+priv fn place_child(v: Val, p: compiler.BirProj, f: EvalFrame, h: Heap) -> Val fails { Trap, Gap } {
+    match p {
+        .Field { field_idx, .. } => {
+            place_diff_parent_checked(h, v)?
+            heap_record_at(h, v, field_idx)?
+        }
+        .UnionField => fail Gap { what: "a @repr(C, union) value answers only a native run: the VM cannot overlay its members' bytes" }
+        .Variant { variant_idx, field_idx, .. } => {
+            place_diff_parent_checked(h, v)?
+            heap_enum_at(h, v, variant_idx, field_idx)?
+        }
+        .Index { index, bounds, .. } => {
+            place_diff_parent_checked(h, v)?
+            let i = eval_bits(eval_reg(f, index)?)?
+            place_bounds(i, heap_place_len(h, v)?, bounds, f)?
+            heap_index_at(h, v, i)?
+        }
+        .Deref => v.clone()
+    }
+}
+
+priv fn place_compact(mut parents: Vec<Val>, p: compiler.BirPlace, f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let n = p.projections.len()
+    if n == 0 || parents.len() < n { return }
+    match place_compact_target(p) {
+        .Some(.ArrayRoot) => if heap_bank_array(mut h, parents[0], PLACE_BANK_ITEMS, mut clk, f)? is .Some(bank) { parents[0] = move bank }
+        .Some(.FieldIndex(field_idx)) => {
+            if heap_bank_field(mut h, parents[0], field_idx, PLACE_BANK_ITEMS, mut clk, f)? is .Some(next) {
+                let banked = heap_record_at(h, next, field_idx)?
+                parents[0] = move next
+                parents[1] = move banked
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn place_replace(v: Val, i: u64, x: Val, mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    heap_replace_one(mut h, v, i, x, mut clk, f)?
+}
+
+priv fn eval_aggregate(op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
+    match op {
+        .ExtractEnumTag { dst, src, .. } => {
+            let di = eval_at(f, dst)?
+            let sv = eval_reg(f, src)?
+            place_diff_parent_checked(h, sv)?
+            eval_put(mut f, di, move heap_enum_tag_val(h, sv)?)
+            true
+        }
+        .CheckBounds { place, index } => {
+            let v = eval_load(place, f, h)?
+            place_diff_parent_checked(h, v)?
+            heap_observe_val(mut h, v)
+            let i = eval_bits(eval_reg(f, index)?)?
+            place_bounds(i, heap_place_len(h, v)?, .Checked, f)?
+            true
+        }
+        .TakeRec { dst, owner, variant_idx, field_idx, .. } => {
+            let di = eval_at(f, dst)?
+            let rec = place_slot(f, owner)?
+            place_diff_parent_checked(h, rec)?
+            eval_put(mut f, di, move heap_enum_at(h, rec, variant_idx, field_idx)?)
+            true
+        }
+        .ReadRecTag { dst, place, .. } => {
+            let di = eval_at(f, dst)?
+            let v = eval_load(place, f, h)?
+            place_diff_parent_checked(h, v)?
+            eval_put(mut f, di, move heap_enum_tag_val(h, v)?)
+            true
+        }
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv enum LaneShape { Scalar { scalar: compiler.BirScalar, width: u64 }, Bool { width: u64 } }
+
+priv fn lane_shape(m: view compiler.BirModule, ty: u32) -> LaneShape fails { Gap } {
+    if ty.to_u64() >= m.types.len() { fail Gap { what: "lane type outside module" } }
+    let shape: LaneShape = match m.types[ty.to_u64()] {
+        .Simd { lane, width } => .Scalar { scalar: lane, width: width.to_u64() }
+        .Array { elem, len } if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Bool => .Bool(len.to_u64())
+        _ => fail Gap { what: "expected simd or bool lane type" }
+    }
+    let width = match shape { .Scalar { width, .. } | .Bool(width) => width }
+    if width > SEQ_MAX_ITEMS { fail Gap { what: "lane width exceeds materialization limit" } }
+    shape
+}
+
+/// Checks that `clk` can cover a `width`-lane result `Cell.Record` without charging `clk`.
+priv fn lane_reserve_check(clk: EvalClock, f: EvalFrame, width: u64) fails { Trap, Gap } {
+    heap_check_reserve(clk, f, Spend { host_bytes: heap_cell_bytes(width), native_allocs: 0 })?
+}
+
+/// Declared logical length of cell `cid` after validating its own bank and physical shape.
+priv fn lane_cell_declared_len(h: Heap, cid: CellId) -> u64 fails { Gap } {
+    match h.cells[cid.raw.to_u64()] {
+        .Plain(.Record(fields)) => fields.len(),
+        .Plain(.Buf(items)) => items.len(),
+        .Prefix { bank, kind } => {
+            let bk = bank.raw.to_u64()
+            if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+            let n = bank_view_len(h, bank, kind)
+            if n > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+            n
+        }
+        .Bytes { bank, len } => {
+            let bk = bank.to_u64()
+            if bk >= h.bytes.len() || len > h.bytes[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+            len
+        }
+        .View { len, .. } | .Diff { len, .. } => len,
+        _ => fail Gap { what: "buffer view over a non-buffer cell" },
+    }
+}
+
+/// Logical length of buffer-like cell `at`, validating `View` bounds and `Diff` append
+/// coverage the same way `heap_get_older` does under one shared hop limit. A `View` over a
+/// shorter `Fixed` `Prefix` or a corrupt `Diff` chain fails with `Gap` instead of reading a
+/// hidden tail or an uncovered index.
+priv fn lane_logical_len(h: Heap, at: CellId) -> u64 fails { Gap } {
+    let limit = h.cells.len()
+    let root = heap_check_id(h, at)?
+    let root_len = lane_cell_declared_len(h, root)?
+    loop (cur: CellId = root, hops: u64 = 0) {
+        if hops >= limit { fail Gap { what: "cyclic heap view chain" } }
+        let cid = heap_check_id(h, cur)?
+        let next: Option<CellId> = match h.cells[cid.raw.to_u64()] {
+            .View { base, start, len } => {
+                if len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+                let b = heap_check_id(h, base)?
+                let blen = lane_cell_declared_len(h, b)?
+                if start + len > blen { fail Gap { what: "buffer view outside its bank" } }
+                .Some(base)
+            }
+            .Diff => {
+                let (tip, _) = heap_diff_replay_check(h, cid)?
+                let t = heap_check_id(h, tip)?
+                match h.cells[t.raw.to_u64()] {
+                    .Plain(.Bytes) => fail Gap { what: "buffer view over a non-buffer cell" },
+                    .View => .Some(t),
+                    _ => .None,
+                }
+            }
+            _ => .None,
+        }
+        match next {
+            .Some(nx) => continue(nx, hops + 1),
+            .None => break root_len,
+        }
+    }
+}
+
+priv fn lane_entry_checked(h: Heap, v: Val, width: u64) -> CellId fails { Gap } {
+    let cid = heap_check_id(h, heap_id(v)?)?
+    place_diff_parent_checked(h, v)?
+    match h.cells[cid.raw.to_u64()] {
+        .Plain(.Record(fields)) | .Plain(.Buf(fields)) => {
+            if fields.len() != width { fail Gap { what: "lane width mismatch: expected $width, got ${fields.len()}" } }
+        }
+        .Prefix { bank, kind } => {
+            let bk = bank.raw.to_u64()
+            if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+            let len = bank_view_len(h, bank, kind)
+            if len != width { fail Gap { what: "lane width mismatch: expected $width, got $len" } }
+            if width > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+        }
+        .View { base, start, len } => {
+            if len != width { fail Gap { what: "lane width mismatch: expected $width, got $len" } }
+            let _ = heap_check_id(h, base)?
+            heap_view_copy_readable(h, base, start, len)?
+            let base_len = lane_logical_len(h, base)?
+            if len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+            if start + len > base_len { fail Gap { what: "buffer view outside its bank" } }
+        }
+        .Diff { len, .. } => {
+            if len != width { fail Gap { what: "lane width mismatch: expected $width, got $len" } }
+            let (tip, _) = heap_newest_checked(h, cid)?
+            let ok = match h.cells[tip.raw.to_u64()] {
+                .Plain(.Buf) => true
+                .Prefix { bank, kind } => {
+                    let bk = bank.raw.to_u64()
+                    if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+                    if bank_view_len(h, bank, kind) > h.banks[bk].len() { fail Gap { what: "buffer view outside its bank" } }
+                    true
+                }
+                .View { base, start, len: vlen } => {
+                    let _ = heap_check_id(h, base)?
+                    heap_view_copy_readable(h, base, start, vlen)?
+                    true
+                }
+                _ => false
+            }
+            if !ok { fail Gap { what: "expected lane vector record" } }
+            let _ = heap_diff_replay_check(h, cid)?
+            if h.cells[tip.raw.to_u64()] is .View { let _ = lane_logical_len(h, tip)? }
+        }
+        _ => fail Gap { what: "expected lane vector record" },
+    }
+    cid
+}
+
+priv fn lane_fields(v: Val, width: u64, h: Heap) -> Vec<Val> fails { Gap } {
+    let cid = lane_entry_checked(h, v, width)?
+    let fields: Vec<Val> = match heap_get(h, cid)? {
+        .Record(fields) | .Buf(fields) => fields
+        _ => fail Gap { what: "expected lane vector record" }
+    }
+    fields
+}
+
+priv enum LaneInput { Direct(CellId), Owned(Vec<Val>) }
+
+priv fn lane_is_direct(h: Heap, cid: CellId) -> bool {
+    match h.cells[cid.raw.to_u64()] {
+        .Plain(.Record) | .Plain(.Buf) | .Prefix => true
+        .View { base, .. } => h.cells[base.raw.to_u64()] is .Plain(.Record) | .Plain(.Buf) | .Prefix | .Bytes
+        .Plain(.Enum) | .Plain(.Bytes) | .Plain(.Closure) | .Plain(.StackClosure) | .Bytes | .Diff => false
+    }
+}
+
+priv fn lane_input_open(h: Heap, cid: CellId) -> LaneInput fails { Gap } {
+    if lane_is_direct(h, cid) { return .Direct(cid) }
+    match heap_get(h, cid)? {
+        .Record(fields) | .Buf(fields) => .Owned(fields)
+        .Enum | .Bytes | .Closure | .StackClosure => fail Gap { what: "expected lane vector record" }
+    }
+}
+
+priv fn lane_input_at(h: Heap, inp: LaneInput, i: u64) -> Val fails { Gap } {
+    match inp {
+        .Direct(cid) => lane_item_at(h, cid, i)?
+        .Owned(fields) => fields[i].clone()
+    }
+}
+
+/// Reads lane `i` from a validated vector cell without cloning the whole field vector.
+/// `Diff` and `View` links share one hop limit and every `View` bounds `i` by its stored
+/// length, so a malformed chain fails with `Gap` instead of walking unbounded or trapping.
+priv fn lane_item_at(h: Heap, cid: CellId, i: u64) -> Val fails { Gap } {
+    let limit = h.cells.len()
+    loop (cur: CellId = cid, idx: u64 = i, hops: u64 = 0, in_view: bool = false) {
+        let c = heap_check_id(h, cur)?
+        match h.cells[c.raw.to_u64()] {
+            .Diff { next, index, old, .. } => {
+                if index == idx { break old.clone() }
+                if hops == limit { fail Gap { what: "cyclic heap diff chain" } }
+                continue(next, idx, hops + 1, in_view)
+            }
+            .Prefix { bank, kind } => {
+                let bk = bank.raw.to_u64()
+                if bk >= h.banks.len() { fail Gap { what: "buffer view outside its bank" } }
+                let logical = bank_view_len(h, bank, kind)
+                if idx >= logical || idx >= h.banks[bk].len() { fail Gap { what: "buffer diff length mismatch" } }
+                break h.banks[bk][idx].clone()
+            }
+            .Plain(.Record(fields)) => {
+                if idx >= fields.len() { fail Gap { what: "buffer view outside its bank" } }
+                break fields[idx].clone()
+            }
+            .Plain(.Buf(items)) => {
+                if idx >= items.len() { fail Gap { what: "buffer view outside its bank" } }
+                break items[idx].clone()
+            }
+            .View { base, start, len: vlen } => {
+                if idx >= vlen { fail Gap { what: "buffer view outside its bank" } }
+                if idx > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+                if hops == limit { fail Gap { what: "cyclic heap view chain" } }
+                let _ = heap_check_id(h, base)?
+                continue(base, start + idx, hops + 1, true)
+            }
+            .Bytes { bank, len: blen } => {
+                if !in_view { fail Gap { what: "expected lane vector record" } }
+                let bk = bank.to_u64()
+                if bk >= h.bytes.len() || idx >= blen || idx >= h.bytes[bk].len() {
+                    fail Gap { what: "buffer view outside its bank" }
+                }
+                break .Bits(h.bytes[bk][idx].to_u64())
+            }
+            _ => fail Gap { what: "expected lane vector record" },
+        }
+    }
+}
+
+priv fn lane_bool_bin(op: compiler.BirBinOp, a: bool, b: bool) -> bool fails { Gap } {
+    match op {
+        .Eq => a == b
+        .Ne | .BitXor => a != b
+        .BitOr => a || b
+        .BitAnd => a && b
+        _ => fail Gap { what: "invalid bool lane binary op" }
+    }
+}
+
+/// Pure SIMD lane operations (LaneSplat, LaneBinary, LaneGet) matching LLVM [N x T] semantics.
+priv fn eval_lane(m: view compiler.BirModule, op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    match op {
+        .LaneSplat { dst, ty, src } => {
+            let di = eval_at(f, dst)?
+            let (width, item): (u64, Val) = match lane_shape(m, ty)? {
+                .Scalar { scalar, width } => (width, .Bits(eval_bits(eval_reg(f, src)?)? & scalar_mask(scalar)))
+                .Bool(width) => (width, .Bool(scalar_bool(eval_reg(f, src)?)?))
+            }
+            eval_put(mut f, di, move heap_alloc_record_fill(mut h, width, item, "lane splat materialization limit", mut clk, f)?)
+        }
+        .LaneBinary { dst, ty, op: bin, lhs, rhs } => {
+            let di = eval_at(f, dst)?
+            let shape = lane_shape(m, ty)?
+            let width = match shape { .Scalar { width, .. } | .Bool(width) => width }
+            let lv = eval_reg(f, lhs)?
+            let rv = eval_reg(f, rhs)?
+            lane_reserve_check(clk, f, width)?
+            let lc = lane_entry_checked(h, lv, width)?
+            let rc = lane_entry_checked(h, rv, width)?
+            let scratch_n: u64 = (if lane_is_direct(h, lc) { 0 } else { 1 }) + (if lane_is_direct(h, rc) { 0 } else { 1 })
+            if scratch_n > 0 {
+                let unit = heap_cell_bytes(width)
+                heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(unit, seq_cap_mul(unit, scratch_n)), native_allocs: 0 })?
+            }
+            let li = lane_input_open(h, lc)?
+            let ri = lane_input_open(h, rc)?
+            let out: Vec<Val> = match shape {
+                .Scalar { scalar, .. } => {
+                    // Match LLVM and native asm: any zero divisor traps before MIN / -1 overflow.
+                    if compiler.is_signed_int(scalar) && (bin is .IntDivChecked | .IntRemChecked) {
+                        let mask = scalar_mask(scalar)
+                        for i in 0..width {
+                            if (eval_bits(lane_input_at(h, ri, i)?)? & mask) == 0 { fail eval_trap(f, .DivisionByZero) }
+                        }
+                    }
+                    let elem_ty: compiler.BirTypeNode = .Scalar(scalar)
+                    [scalar_binary(elem_ty, bin, lane_input_at(h, li, i)?, lane_input_at(h, ri, i)?, f)? for i in 0..width]
+                }
+                .Bool => {
+                    [.Bool(lane_bool_bin(bin, scalar_bool(lane_input_at(h, li, i)?)?, scalar_bool(lane_input_at(h, ri, i)?)?)?) for i in 0..width]
+                }
+            }
+            eval_put(mut f, di, move heap_own(mut h, move .Record(out), mut clk, f)?)
+        }
+        .LaneGet { dst, ty, src, index, bounds } => {
+            let di = eval_at(f, dst)?
+            let width = match lane_shape(m, ty)? { .Scalar { width, .. } | .Bool(width) => width }
+            let src_v = eval_reg(f, src)?
+            let cid = lane_entry_checked(h, src_v, width)?
+            let i = eval_bits(eval_reg(f, index)?)?
+            place_bounds(i, width, bounds, f)?
+            eval_put(mut f, di, move lane_item_at(h, cid, i)?)
+        }
+        _ => fail eval_op_gap(op)
+    }
+}

@@ -1,0 +1,496 @@
+namespace bench.conc
+
+/// Mirrors private `std.tasks.PAR_MAX_RUNS` (maximum bounded fan-out concurrency).
+pub const MAX_TASK_CONCURRENCY: u64 = 64u64
+
+/// Prints one line to stdout, ignoring write errors on broken pipes.
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$s\n")
+    match (try std.sys.Stdio.write_out(bytes.view_of())) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Prints one line to stderr.
+pub fn eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Reads `--name=value` or `--name value` from process argv (starting at index 1).
+pub fn arg_str(name: str, default: str) -> str needs { std.sys.Env } {
+    let prefix = "--$name="
+    let flag = "--$name"
+    let i = 1u64
+    while i < 64u64 {
+        let .Some(a) = std.sys.Env.arg(i) else { break }
+        if a.starts_with(prefix) {
+            return a[prefix.len()..a.len()].clone()
+        }
+        if a == flag {
+            if std.sys.Env.arg(i + 1) is .Some(v) { return v }
+        }
+        i += 1
+    }
+    default.clone()
+}
+
+pub fn arg_u64(name: str, default: u64) -> u64 needs { std.sys.Env } {
+    let raw = arg_str(name, "")
+    if raw.len() == 0 { return default }
+    std.num.parse_u64(raw) ?? default
+}
+
+pub fn loopback_ip(shard: u64) -> u32 {
+    0x7f00_0001u32 + (shard % 250u64).to_u32()
+}
+
+pub fn loopback_str(shard: u64) -> str {
+    let last = 1u64 + (shard % 250u64)
+    "127.0.0.$last"
+}
+
+@overflow(wrap)
+pub fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let a = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11ebu64
+    b ^ (b >> 31)
+}
+
+pub fn checksum_tag(id: u64, val: u64) -> u64 {
+    mix64(id ^ mix64(val))
+}
+
+@overflow(wrap)
+pub fn checksum_add(acc: u64, tag: u64) -> u64 {
+    acc + tag
+}
+
+pub fn is_would_block(err: std.sys.IoError) -> bool {
+    if err.kind is std.sys.IoKind.WouldBlock { return true }
+    let c = http.errno_of(err)
+    c == std.os.EAGAIN || c == std.os.EINTR
+}
+
+/// Per-connection accept(2) errors that should skip the aborted handshake instead of stopping the server.
+pub fn is_transient_accept(err: std.sys.IoError) -> bool {
+    let c = http.errno_of(err)
+    c == std.os.ECONNABORTED || c == std.os.EPROTO || c == std.os.ECONNRESET || c == std.os.EINVAL
+}
+
+/// Non-blocking partial send on a borrowed byte slice.
+/// Returns bytes sent (`>= 0`), `-1` for would-block/EINTR, or `-2` for fatal error.
+pub fn send_slice_nb(fd: std.os.Fd, data: [u8]) -> i64 needs { std.sys.Net } {
+    if data.len() == 0 { return 0i64 }
+    let empty: [u8; 0] = []
+    match (try std.sys.Net.send_vectored2(fd, data, empty)) {
+        .Ok(n) => n.to_i64()
+        .Err(err) => if is_would_block(err) { -1i64 } else { -2i64 }
+    }
+}
+
+/// Non-blocking read into `buf`. Returns bytes read (`> 0`), `0` on EOF, `-1` on would-block, `-2` on error.
+pub fn recv_nb(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut buf, max_bytes)) {
+        .Ok(n) => n.to_i64()
+        .Err(err) => if is_would_block(err) { -1i64 } else { -2i64 }
+    }
+}
+
+/// Returns the byte index immediately after the first `\r\n\r\n`, or `None`.
+pub fn find_head_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    if n < 4 { return .None }
+    let i = 0u64
+    let lim = n - 3
+    while i < lim {
+        if data[i] == 13u8 && data[i + 1] == 10u8 && data[i + 2] == 13u8 && data[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Classification of an arena HTTP/1.1 `GET <target> ` request line without heap allocation.
+@derive(Copy, std.Eq)
+pub enum HttpReqKind {
+    Other,
+    Stop,
+    Workflow(u64),
+}
+
+priv fn parse_ascii_u64_or_one(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 { return 1u64 }
+    let acc = 0u64
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return 1u64 }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return 1u64 }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Classifies `GET /__stop ` and `GET /wf/<id> ` directly on raw request-head bytes.
+pub fn classify_http_get(head: [u8]) -> HttpReqKind {
+    if !std.bytes.starts_with(head, b"GET /") { return HttpReqKind.Other }
+    let n = head.len()
+    if n >= 12u64 && head[11] == 32u8 && std.bytes.eq(head[5u64..11u64], b"__stop") {
+        return HttpReqKind.Stop
+    }
+    if n >= 9u64 && std.bytes.eq(head[5u64..8u64], b"wf/") {
+        let sp = 8u64
+        while sp < n && head[sp] != 32u8 {
+            if head[sp] == 13u8 || head[sp] == 10u8 { return HttpReqKind.Other }
+            sp += 1u64
+        }
+        if sp < n {
+            return HttpReqKind.Workflow(parse_ascii_u64_or_one(head[8u64..sp]))
+        }
+    }
+    HttpReqKind.Other
+}
+
+/// Reads an ASCII `GET <target> ` request target from the first line of `head`.
+pub fn parse_get_target(head: str) -> Option<str> {
+    if !head.starts_with("GET ") { return .None }
+    let rest = head[4u64..head.len()]
+    let .Ok(sp) = (try rest.find(" ")) else { return .None }
+    .Some(rest[0u64..sp].clone())
+}
+
+/// Case-insensitive scan for a single HTTP/1.1 header value inside a header block.
+pub fn parse_header_ci(head: str, name_lower: str) -> Option<str> {
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let .Ok(col) = (try line.find(":")) else { continue }
+        let k = line[0u64..col].trim()
+        if std.text.eq_ignore_ascii_case(k, name_lower) {
+            return .Some(line[col + 1..line.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+/// Reads a `Key:\t<num> kB` line from Linux `/proc/self/status` (returns `0` if absent).
+pub fn read_proc_status_kib(key: str) -> u64 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    if raw.len() == 0 { return 0 }
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].trim()
+            let parts = rest.split(" ")
+            if parts.len() > 0 {
+                return std.num.parse_u64(parts[0].trim()) ?? 0
+            }
+        }
+    }
+    0
+}
+
+pub fn read_vm_hwm_kib() -> u64 needs { std.sys.Fs } { read_proc_status_kib("VmHWM:") }
+pub fn read_vm_rss_kib() -> u64 needs { std.sys.Fs } { read_proc_status_kib("VmRSS:") }
+
+/// Process CPU time (utime + stime) in milliseconds on Linux (USER_HZ = 100); `0` elsewhere.
+pub fn read_cpu_ms() -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat") ?? ""
+    let b = std.bytes.of_str(stat)
+    let rp = 0u64
+    let found = false
+    if b.len() >= 2 {
+        let i = b.len() - 2
+        loop {
+            if b[i] == 41u8 && b[i + 1] == 32u8 { rp = i; found = true; break }
+            if i == 0 { break }
+            i -= 1
+        }
+    }
+    if !found { return 0 }
+    let tail = stat[rp + 2..stat.len()].clone()
+    let fields = tail.split(" ")
+    if fields.len() <= 12 { return 0 }
+    let utime = std.num.parse_u64(fields[11]) ?? 0
+    let stime = std.num.parse_u64(fields[12]) ?? 0
+    (utime + stime) * 10u64
+}
+
+/// Linux cgroup v2 `cpu.stat` (`nr_periods`, `nr_throttled`, `throttled_usec`).
+pub fn read_cgroup_cpu_stat() -> (u64, u64, u64) needs { std.sys.Fs } {
+    let cg = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    let path = ""
+    let lines = cg.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("0::") {
+            path = line[3u64..line.len()].trim().clone()
+            break
+        }
+    }
+    let stat_path = if path.len() > 1 { "/sys/fs/cgroup$path/cpu.stat" } else { "/sys/fs/cgroup/cpu.stat" }
+    let raw = std.sys.Fs.read_text(stat_path) ?? ""
+    if raw.len() == 0 { return (0, 0, 0) }
+    let periods = 0u64
+    let throttled = 0u64
+    let usec = 0u64
+    let slines = raw.split("\n")
+    for i in 0..slines.len() {
+        let line = slines[i]
+        if line.starts_with("nr_periods ") { periods = std.num.parse_u64(line[11u64..line.len()].trim()) ?? 0 }
+        else if line.starts_with("nr_throttled ") { throttled = std.num.parse_u64(line[13u64..line.len()].trim()) ?? 0 }
+        else if line.starts_with("throttled_usec ") { usec = std.num.parse_u64(line[15u64..line.len()].trim()) ?? 0 }
+    }
+    (periods, throttled, usec)
+}
+
+/// Nearest-rank percentile from a sorted slice (`num`/`den`, e.g. `99`/`100`).
+pub fn pct_sorted(sorted: [u64], num: u64, den: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    let rank = (n * num + den - 1) / den
+    let idx = if rank == 0 { 0 } else if rank >= n { n - 1 } else { rank - 1 }
+    sorted[idx]
+}
+
+/// Shared atomic counters across server/client shards (one heap allocation).
+pub struct ArenaCounters {
+    pub in_flight: std.sync.Atomic<u64>,
+    pub peak: std.sync.Atomic<u64>,
+    pub released: std.sync.Atomic<u64>,
+    pub completed: std.sync.Atomic<u64>,
+    pub failed: std.sync.Atomic<u64>,
+    pub frames_ok: std.sync.Atomic<u64>,
+    pub bytes_rx: std.sync.Atomic<u64>,
+    pub bytes_tx: std.sync.Atomic<u64>,
+    pub checksum: std.sync.Atomic<u64>,
+    pub stop: std.sync.Atomic<u64>,
+    pub ready_shards: std.sync.Atomic<u64>,
+    pub retries: std.sync.Atomic<u64>,
+    pub branches: std.sync.Atomic<u64>,
+    pub cleaned_up: std.sync.Atomic<u64>,
+    pub cancel_done_ns: std.sync.Atomic<u64>,
+}
+
+pub fn counters_new() -> std.sync.Shared<ArenaCounters> {
+    std.sync.Shared.new<ArenaCounters>(ArenaCounters {
+        in_flight: std.sync.Atomic.new(0u64),
+        peak: std.sync.Atomic.new(0u64),
+        released: std.sync.Atomic.new(0u64),
+        completed: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(0u64),
+        frames_ok: std.sync.Atomic.new(0u64),
+        bytes_rx: std.sync.Atomic.new(0u64),
+        bytes_tx: std.sync.Atomic.new(0u64),
+        checksum: std.sync.Atomic.new(0u64),
+        stop: std.sync.Atomic.new(0u64),
+        ready_shards: std.sync.Atomic.new(0u64),
+        retries: std.sync.Atomic.new(0u64),
+        branches: std.sync.Atomic.new(0u64),
+        cleaned_up: std.sync.Atomic.new(0u64),
+        cancel_done_ns: std.sync.Atomic.new(0u64),
+    })
+}
+
+pub fn atomic_update_max(at: std.sync.Atomic<u64>, val: u64) {
+    loop {
+        let prev = at.load(std.sync.Ordering.Acquire)
+        if val <= prev { break }
+        let (_, won) = at.compare_exchange(prev, val, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break }
+    }
+}
+
+pub fn ctr_enter(c: std.sync.Shared<ArenaCounters>) -> u64 {
+    std.sync.Shared.with<ArenaCounters, u64>(c, |st| {
+        let cur = st.in_flight.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        atomic_update_max(st.peak, cur)
+        cur
+    })
+}
+
+pub fn ctr_leave(c: std.sync.Shared<ArenaCounters>) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.in_flight.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+}
+
+pub fn ctr_release(c: std.sync.Shared<ArenaCounters>) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { st.released.store(1u64, std.sync.Ordering.Release) })
+}
+
+pub fn ctr_is_released(c: std.sync.Shared<ArenaCounters>) -> bool {
+    std.sync.Shared.with<ArenaCounters, bool>(c, |st| { st.released.load(std.sync.Ordering.Acquire) != 0u64 })
+}
+
+pub fn ctr_stop(c: std.sync.Shared<ArenaCounters>) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { st.stop.store(1u64, std.sync.Ordering.Release) })
+}
+
+pub fn ctr_is_stopped(c: std.sync.Shared<ArenaCounters>) -> bool {
+    std.sync.Shared.with<ArenaCounters, bool>(c, |st| { st.stop.load(std.sync.Ordering.Acquire) != 0u64 })
+}
+
+pub fn ctr_add_done(c: std.sync.Shared<ArenaCounters>, n: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.completed.fetch_add(n, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_add_fail(c: std.sync.Shared<ArenaCounters>, n: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.failed.fetch_add(n, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_add_frames(c: std.sync.Shared<ArenaCounters>, n: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.frames_ok.fetch_add(n, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_add_bytes(c: std.sync.Shared<ArenaCounters>, rx: u64, tx: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| {
+        if rx > 0 { let _ = st.bytes_rx.fetch_add(rx, std.sync.Ordering.Relaxed) }
+        if tx > 0 { let _ = st.bytes_tx.fetch_add(tx, std.sync.Ordering.Relaxed) }
+    })
+}
+
+pub fn ctr_add_checksum(c: std.sync.Shared<ArenaCounters>, tag: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.checksum.fetch_add(tag, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_mark_ready(c: std.sync.Shared<ArenaCounters>) -> u64 {
+    std.sync.Shared.with<ArenaCounters, u64>(c, |st| { st.ready_shards.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64 })
+}
+
+pub fn ctr_ready_shards(c: std.sync.Shared<ArenaCounters>) -> u64 {
+    std.sync.Shared.with<ArenaCounters, u64>(c, |st| { st.ready_shards.load(std.sync.Ordering.Acquire) })
+}
+
+priv const WAIT_SHARDS_READY_CAP_NS: u64 = 2_000_000_000u64
+
+/// Updates poll interest for an open slot descriptor; returns `false` if the slot is empty or
+/// `std.sys.Poll.modify_fd` fails so callers can close the slot instead of stalling.
+pub fn poll_modify_slot(
+    mut poller: std.sys.Poller,
+    fds: Vec<Option<std.os.Fd>>,
+    slot: u64,
+    want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if fds[slot] is .Some(ref_fd) {
+        (try std.sys.Poll.modify_fd(mut poller, ref_fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Ok(_)
+    } else {
+        false
+    }
+}
+
+/// Waits until `shards` shards have called `ctr_mark_ready`, or until `ctrs` stops, the
+/// enclosing scope is cancelled, or `min(deadline_ns, now + 2s)` expires (a zero `deadline_ns`
+/// is still capped at `now + 2s` so a carrier cap below `shards` cannot deadlock). Calls
+/// `ctr_stop(ctrs)` on expiry or cancellation so sibling shards wake and exit promptly.
+/// `sleep` enters a blocking section so `PoolTasks` hands off `P` and spawns all shard
+/// carrier threads before dialing begins; `shards <= 1` returns in zero iterations.
+pub fn wait_shards_ready(
+    ctrs: std.sync.Shared<ArenaCounters>,
+    shards: u64,
+    deadline_ns: u64,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    wait_shards_ready_capped(ctrs, shards, deadline_ns, WAIT_SHARDS_READY_CAP_NS)
+}
+
+priv fn wait_shards_ready_capped(
+    ctrs: std.sync.Shared<ArenaCounters>,
+    shards: u64,
+    deadline_ns: u64,
+    cap_ns: u64,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    if shards <= 1u64 || ctr_ready_shards(ctrs) >= shards || ctr_is_stopped(ctrs) { return }
+    let now0 = std.sys.Clock.now()
+    let cap_dl = if now0 <= std.u64.MAX - cap_ns {
+        now0 + cap_ns
+    } else {
+        std.u64.MAX
+    }
+    let eff_dl = if deadline_ns > 0u64 && deadline_ns < cap_dl { deadline_ns } else { cap_dl }
+    while ctr_ready_shards(ctrs) < shards && !ctr_is_stopped(ctrs) {
+        if std.sys.Clock.now() >= eff_dl {
+            ctr_stop(ctrs)
+            break
+        }
+        if (try std.tasks.sleep(std.time.nanos(200_000u64))) is .Err(_) {
+            ctr_stop(ctrs)
+            break
+        }
+    }
+}
+
+pub fn ctr_add_retry(c: std.sync.Shared<ArenaCounters>) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.retries.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_add_branch(c: std.sync.Shared<ArenaCounters>) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| { let _ = st.branches.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+}
+
+pub fn ctr_add_cleanup(c: std.sync.Shared<ArenaCounters>, now_ns: u64) {
+    std.sync.Shared.with<ArenaCounters, ()>(c, |st| {
+        let _ = st.cleaned_up.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        atomic_update_max(st.cancel_done_ns, now_ns)
+    })
+}
+
+pub struct CounterSnap {
+    pub in_flight: u64,
+    pub peak: u64,
+    pub released: bool,
+    pub completed: u64,
+    pub failed: u64,
+    pub frames_ok: u64,
+    pub bytes_rx: u64,
+    pub bytes_tx: u64,
+    pub checksum: u64,
+    pub retries: u64,
+    pub branches: u64,
+    pub cleaned_up: u64,
+    pub cancel_done_ns: u64,
+}
+
+pub fn ctr_snap(c: std.sync.Shared<ArenaCounters>) -> CounterSnap {
+    std.sync.Shared.with<ArenaCounters, CounterSnap>(c, |st| CounterSnap {
+        in_flight: st.in_flight.load(std.sync.Ordering.Acquire),
+        peak: st.peak.load(std.sync.Ordering.Acquire),
+        released: st.released.load(std.sync.Ordering.Acquire) != 0u64,
+        completed: st.completed.load(std.sync.Ordering.Acquire),
+        failed: st.failed.load(std.sync.Ordering.Acquire),
+        frames_ok: st.frames_ok.load(std.sync.Ordering.Acquire),
+        bytes_rx: st.bytes_rx.load(std.sync.Ordering.Acquire),
+        bytes_tx: st.bytes_tx.load(std.sync.Ordering.Acquire),
+        checksum: st.checksum.load(std.sync.Ordering.Acquire),
+        retries: st.retries.load(std.sync.Ordering.Acquire),
+        branches: st.branches.load(std.sync.Ordering.Acquire),
+        cleaned_up: st.cleaned_up.load(std.sync.Ordering.Acquire),
+        cancel_done_ns: st.cancel_done_ns.load(std.sync.Ordering.Acquire),
+    })
+}
+
+/// Sends a single `GET /__stop` to shard 0 to shut down a local arena server.
+pub fn send_stop_request(port: u16) needs { std.sys.Net } {
+    if (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(loopback_ip(0)), port), .None)) is .Ok(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        let req = std.bytes.of_str("GET /__stop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        match (try std.sys.Net.send(fd, req.view_of())) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+}
+
+/// Returns how many connections shard `s` of `shards` handles out of `total`.
+pub fn shard_share(total: u64, shards: u64, s: u64) -> u64 {
+    let base = total / shards
+    let rem = total % shards
+    if s < rem { base + 1 } else { base }
+}

@@ -1,0 +1,1035 @@
+/// Tests for whole-slot drop coalescing of all-dying owned struct and tuple leaf drops.
+namespace blood.own
+
+priv const COALESCE_PAIR_PRE: str = """
+namespace p
+pub struct Pair { pub a: str, pub b: str, pub tag: u64 }
+pub fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), tag: 9 } }
+pub fn peek(r: view Pair) -> u64 { r.tag }
+"""
+
+priv const COALESCE_STRAIGHT_PAIR_SRC: str = """
+namespace p
+pub struct Pair { pub a: str, pub b: str }
+pub fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d") } }
+pub fn peek(r: view Pair) -> u64 { std.text.len(r.a) }
+pub fn probe() -> u64 {
+    let r = mk()
+    peek(r)
+}
+"""
+
+priv const COALESCE_COMBINED_SRC: str = """
+namespace p
+pub struct Span { pub path: str, pub start: u64 }
+pub struct Outer { pub b: view u64, pub s1: Span, pub s2: Span }
+pub struct U64Holder { pub v: view u64 }
+pub fn peek(o: view Outer) -> u64 { o.s1.start + o.s2.start }
+pub fn ignore_u64_unit(mut dst: U64Holder, x: view u64) { let _ = dst.v.to_owned() + x.to_owned() }
+pub fn probe(mut dst: U64Holder, move o: Outer) -> u64 {
+    o.s1.path = std.text.concat("x", "y")
+    ignore_u64_unit(mut dst, o.b)
+    peek(o)
+}
+"""
+
+priv fn coalesce_plan_counts(p: blood.cfg.Plan, slot: u32) -> (u64, u64) {
+    let whole: u64 = 0
+    let proj: u64 = 0
+    for a in p.actions {
+        if a is .Drop(of) && of.slot == slot && of.kind is .Value {
+            if of.steps.len() == 0 { whole += 1 } else { proj += 1 }
+        }
+    }
+    (whole, proj)
+}
+
+priv fn coalesce_prepare(src: str, want: str) -> (CheckedBody, blood.cfg.WriteEnv, blood.cfg.Planned) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let pb = compile_probe_closed("${GATE_STD}${GATE_LINEAR}${src}", want)?
+    let checked = check_body_full(move pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new(), mut env)?
+    (checked, env, planned)
+}
+
+priv fn coalesce_gate(src: str, want: str) -> (GateRun, CheckedBody) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid } {
+    let (checked, env, planned) = coalesce_prepare(src, want)?
+    let f = blood.cfg.emit_bir(env, planned)?
+    compiler.verify_fn(env.module, f)?
+    blood.prove.verify_bir_own(env.module, f)?
+    (GateRun { planned, f, module: env.module }, checked)
+}
+
+priv fn coalesce_run_direct_typed(checked: CheckedBody, mut env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move drops: Vec<blood.cfg.Drop>, ownership: Option<compiler.BirSlotOwn>, mut types: PlanTypeCache) -> blood.cfg.Plan fails { blood.Unsupported } {
+    let p2 = planned.plan
+    p2.actions = []
+    if ownership is .Some(value) && env.header.slots.len() > 0 {
+        env.header.slots[0].ownership = value
+    }
+    let memo = compiler.abi_memo(env.module)
+    let ns = env.header.slots.len()
+    plan_slots(
+        planned.graph, checked.domains.type_own, checked.mode, Vec.filled(ns, false),
+        mut env, PlanActs { drops: move drops, restores: [], unknown: [] }, mut memo,
+        mut types, mut p2,
+    )?
+    p2
+}
+
+priv fn coalesce_run_direct(checked: CheckedBody, mut env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move drops: Vec<blood.cfg.Drop>, ownership: Option<compiler.BirSlotOwn>) -> blood.cfg.Plan fails { blood.Unsupported } {
+    let types = PlanTypeCache {}
+    coalesce_run_direct_typed(checked, mut env, move planned, move drops, ownership, mut types)?
+}
+
+priv fn coalesce_direct_plan(src: str, want: str, move drops: Vec<blood.cfg.Drop>, ownership: Option<compiler.BirSlotOwn>) -> blood.cfg.Plan fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let (checked, env, planned) = coalesce_prepare(src, want)?
+    coalesce_run_direct(checked, mut env, move planned, move drops, ownership)?
+}
+
+priv fn coalesce_two_field_drops(slot: u32, at: blood.cfg.Point) -> Vec<blood.cfg.Drop> {
+    [blood.cfg.Drop { slot, steps: [.Field(idx.to_u32())], at, kind: .Value } for idx in 0..2]
+}
+
+priv fn coalesce_join_branch(g: blood.cfg.Cfg) -> Option<u64> {
+    let preds = g.incoming_edge_counts()
+    let e0 = blood.Ordinal.index(g.entry)
+    for bi in 0..g.blocks.rows.len() {
+        if bi != e0 && preds[bi] == 2 && g.blocks.rows[bi].term is .Branch { return .Some(bi) }
+    }
+    .None
+}
+
+priv fn coalesce_return_succ(g: blood.cfg.Cfg, join: u64) -> Option<u64> {
+    let (off, ids) = plan_build_succs(g)
+    let nb = g.blocks.rows.len()
+    for sk in off[join].to_u64()..off[join + 1].to_u64() {
+        let t = ids[sk].to_u64()
+        if t < nb && g.blocks.rows[t].term is .Return { return .Some(t) }
+    }
+    .None
+}
+
+/// Runs the entry-state fixpoint alone (recording nothing) and reports whether a coalesced drop
+/// became blocked and forced a rewalk.
+priv fn coalesce_entry_rewalk(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, move drops: Vec<blood.cfg.Drop>) -> bool fails { blood.Unsupported } {
+    let acts = PlanActs { drops, restores: [], unknown: [] }
+    let index = plan_build_drop_index(g.blocks.rows.len(), g.ops.rows.len(), acts.drops)
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let ns = env.header.slots.len()
+    let w = PlanWalk {
+        slot_tys: [s.ty for s in env.header.slots],
+        lending: [o is .LendingTemp for o in p.boundary.slot_own],
+        zero: Vec.filled(ns, false), touched: [], lin_ready: false,
+    }
+    plan_init_coalesce(g, env, p, acts, index, mut memo, mut types, mut w)?
+    let (touch_off, touches, _defs) = own_build_op_touches(g)
+    let (succ_off, succ_ids) = plan_build_succs(g)
+    let ctx = PlanSlotCtx { g, env, acts, index, touch_off, touches }
+    let out = PlanOut { steps: [], drops: [], keep: [], stores: [], maybe: [] }
+    let start_states = [plan_start_state(k) for k in p.boundary.slot_kinds]
+    let nb = g.blocks.rows.len()
+    let occ = PlanOcc { states: Vec.filled(start_states.len(), .Uninit) }
+    let front = PlanFrontier {
+        entry: Vec.filled(nb, PlanOcc { states: [] }),
+        reached: Vec.filled(nb, false),
+        dirty: Vec.filled(nb, false),
+    }
+    let e0 = blood.Ordinal.index(g.entry)
+    front.entry[e0].states.append_copy(start_states)
+    front.reached[e0] = true
+    front.dirty[e0] = true
+    plan_solve_slot_entries(ctx, p, PlanSuccs { off: succ_off, ids: succ_ids }, mut front, mut memo, mut occ, mut w, mut out)?
+    w.rewalk && w.coalesce.len() > 0 && w.coalesce[0] is .Blocked
+}
+
+priv fn coalesce_projected_fill_op(g: blood.cfg.Cfg, touch_off: Vec<u32>, touches: Vec<blood.cfg.Touch>) -> Option<u32> {
+    for i in 0..g.ops.rows.len() {
+        let lo = touch_off[i].to_u64()
+        let hi = touch_off[i + 1].to_u64()
+        for ti in lo..hi {
+            let touch = touches[ti]
+            if touch.access is .Fill && touch.operand is .Place(place)
+                && g.place_view(place).steps.len() > 0 {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn coalesce_field_read_op(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, touch_off: Vec<u32>, touches: Vec<blood.cfg.Touch>, slot: u32, field: u32) -> Option<u32> {
+    for i in 0..g.ops.rows.len() {
+        let lo = touch_off[i].to_u64()
+        let hi = touch_off[i + 1].to_u64()
+        for ti in lo..hi {
+            let touch = touches[ti]
+            if touch.access is .Inspect | .Choose {
+                let found: Option<blood.cfg.PlaceId> = match touch.operand {
+                    .Place(place) => .Some(place)
+                    .Site(site) => .Some(g.use_site(site).place)
+                    _ => .None
+                }
+                if found is .Some(place) {
+                    let steps = g.place_view(place).steps
+                    if steps.len() == 1 && steps[0] is .Field(index) && index == field
+                        && plan_place_slot(g, env, place) is .Some(s)
+                        && s == slot.to_u64() {
+                        return .Some(i.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn coalesce_whole_fill_op(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, slot: u32) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            .Fill { dst, .. } => {
+                if g.place_view(dst).steps.len() == 0
+                    && plan_place_slot(g, env, dst) is .Some(s) && s == slot.to_u64() {
+                    found = .Some(i.to_u32())
+                }
+            }
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn coalesce_direct_before_fill(src: str, want: str) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let (checked, env, planned) = coalesce_prepare(src, want)?
+    let (touch_off, touches, _defs) = own_build_op_touches(planned.graph)
+    let .Some(fill_i) = coalesce_projected_fill_op(planned.graph, touch_off, touches) else { fail NotFound {} }
+    let at: blood.cfg.Point = .BeforeOp(blood.Ordinal.of(fill_i.to_u64()))
+    let drops = coalesce_two_field_drops(0, at)
+    let p2 = coalesce_run_direct(checked, mut env, move planned, move drops, .None)?
+    coalesce_plan_counts(p2, 0)
+}
+
+priv fn coalesce_direct_before_field_read(src: str, want: str, slot: u32, field: u32) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let (checked, env, planned) = coalesce_prepare(src, want)?
+    let (touch_off, touches, _defs) = own_build_op_touches(planned.graph)
+    let .Some(read_i) = coalesce_field_read_op(planned.graph, env, touch_off, touches, slot, field) else { fail NotFound {} }
+    let at: blood.cfg.Point = .BeforeOp(blood.Ordinal.of(read_i.to_u64()))
+    let drops = coalesce_two_field_drops(slot, at)
+    let p2 = coalesce_run_direct(checked, mut env, move planned, move drops, .None)?
+    coalesce_plan_counts(p2, slot)
+}
+
+priv fn coalesce_drop_slot(checked: CheckedBody, leaf: LeafId) -> Option<u32> {
+    let lf = checked.domains.leaves[blood.Ordinal.index(leaf)]
+    lf.root_local
+}
+
+/// Most owner drops for `slot` recorded at one point in `checked.live` before `plan_slots`.
+priv fn coalesce_incoming_projected(checked: CheckedBody, slot: u32) -> u64 {
+    let best: u64 = 0
+    for (leaf, at) in checked.live.owner_drops {
+        if !(coalesce_drop_slot(checked, leaf) is .Some(root) && root == slot) { continue }
+        let same: u64 = 0
+        for (other, at2) in checked.live.owner_drops {
+            if at2 == at && coalesce_drop_slot(checked, other) is .Some(root2) && root2 == slot {
+                same += 1
+            }
+        }
+        if same > best { best = same }
+    }
+    best
+}
+
+/// Most projected owner drops for `slot` at one point in `checked.facts.drops`.
+priv fn coalesce_facts_projected(checked: CheckedBody, slot: u32) -> u64 {
+    let best: u64 = 0
+    for d in checked.facts.drops {
+        let pd = checked.cfg.place_view(d.place)
+        if pd.steps.len() == 0 || !(pd.root is .Local(local) && blood.Ordinal.index(local) == slot.to_u64()) { continue }
+        let same: u64 = 0
+        for e in checked.facts.drops {
+            let pe = checked.cfg.place_view(e.place)
+            if e.at == d.at && pe.steps.len() > 0
+                && pe.root is .Local(local) && blood.Ordinal.index(local) == slot.to_u64() {
+                same += 1
+            }
+        }
+        if same > best { best = same }
+    }
+    best
+}
+
+priv fn coalesce_incoming_total(checked: CheckedBody, slot: u32) -> u64 {
+    let n: u64 = 0
+    for item in checked.live.owner_drops {
+        if coalesce_drop_slot(checked, item.0) is .Some(root) && root == slot { n += 1 }
+    }
+    n
+}
+
+test "slots coalesce: struct with owning and copy fields coalesces on early fail and return" {
+    let pre = """
+namespace p
+pub struct Bad { pub c: u64 }
+pub struct Rec { pub a: str, pub b: str, pub c: std.Vec<u64>, pub count: u64 }
+pub fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), c: std.Vec.new<u64>(), count: 42 } }
+pub fn peek(r: view Rec) -> u64 { std.text.len(r.a) + std.text.len(r.b) + r.count }
+"""
+    let fail_src = """
+pub fn probe(c: bool) -> u64 fails { Bad } {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    if c { fail Bad { c: 1 } }
+    let n = peek(r)
+    n
+}
+"""
+    let (fail_run, fail_checked) = coalesce_gate("${pre}${fail_src}", ".probe")?
+    let (fw, fp) = coalesce_plan_counts(fail_run.planned.plan, 1)
+    assert fw >= 2 && fp == 0
+    assert coalesce_incoming_projected(fail_checked, 1) >= 2
+    assert !fail_run.planned.plan.boundary.needs_zero[1]
+    assert gate_frees(fail_run.f, 1) >= 1
+    assert gate_whole_drops_full(fail_run)
+    let ret_src = """
+pub fn probe(c: bool) -> u64 {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    if c { return 0 }
+    let n = peek(r)
+    n
+}
+"""
+    let (ret_run, ret_checked) = coalesce_gate("${pre}${ret_src}", ".probe")?
+    let (rw, rp) = coalesce_plan_counts(ret_run.planned.plan, 1)
+    assert rw >= 2 && rp == 0
+    assert coalesce_incoming_projected(ret_checked, 1) >= 2
+    assert !ret_run.planned.plan.boundary.needs_zero[1]
+    assert gate_frees(ret_run.f, 1) >= 1
+    assert gate_whole_drops_full(ret_run)
+    let refill_src = """
+pub fn probe(c: bool) -> u64 fails { Bad } {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = peek(r)
+    if c { fail Bad { c: n } }
+    n
+}
+"""
+    let (refill_run, refill_checked) = coalesce_gate("${pre}${refill_src}", ".probe")?
+    let (fw2, fp2) = coalesce_plan_counts(refill_run.planned.plan, 1)
+    assert fw2 >= 1 && fp2 == 0
+    assert coalesce_incoming_projected(refill_checked, 1) >= 2
+    assert refill_run.planned.plan.boundary.needs_zero[1]
+    assert gate_frees(refill_run.f, 1) >= 1
+    let parser_src = """
+namespace p
+pub struct Bad { pub c: u64 }
+pub struct Parser { pub src: view str, pub pos: u64 }
+pub struct Rec { pub a: str, pub b: str, pub n: u64 }
+pub fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), n: 7 } }
+pub fn peek(r: view Rec) -> u64 { r.n }
+pub fn parse_step(mut p: Parser, mut r: Rec) -> u64 fails { Bad } {
+    let k = p.pos
+    p.pos = k + 1
+    r.a = std.text.concat("x", "y")
+    if p.pos > 4 { fail Bad { c: p.pos } }
+    peek(r)
+}
+pub fn probe(src: view str) -> u64 fails { Bad } {
+    let q = mk()
+    let p = Parser { src: src, pos: 0 }
+    q.a = std.text.concat("x", "y")
+    let n = parse_step(mut p, mut q)?
+    peek(q) + n
+}
+"""
+    let (parser_run, parser_checked) = coalesce_gate(parser_src, ".probe")?
+    let (bw, bp) = coalesce_plan_counts(parser_run.planned.plan, 1)
+    assert bw >= 1 && bp == 0
+    assert coalesce_incoming_projected(parser_checked, 1) >= 2
+    assert gate_whole_drops_full(parser_run)
+    let fresh_src = """
+namespace p
+pub struct Rec { pub a: str, pub b: str, pub count: u64 }
+pub fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), count: 42 } }
+pub fn peek(r: view Rec) -> u64 { r.count }
+pub fn probe() -> u64 {
+    let r = mk()
+    peek(r)
+}
+"""
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let fresh = coalesce_direct_plan(fresh_src, ".probe", move coalesce_two_field_drops(0, at), .None)?
+    let (dw, dp) = coalesce_plan_counts(fresh, 0)
+    assert dw == 1 && dp == 0
+    assert !fresh.boundary.needs_zero[0]
+}
+
+test "slots coalesce: tuple and nested struct with a non-pure owning child coalesce whole" {
+    let tuple_src = """
+namespace p
+pub fn mk() -> (str, str) { (std.text.concat("a", "b"), std.text.concat("c", "d")) }
+pub fn peek(a: view str, b: view str) -> u64 { std.text.len(a) + std.text.len(b) }
+pub fn probe() -> u64 {
+    let p = mk()
+    p.0 = std.text.concat("x", "y")
+    peek(p.0, p.1)
+}
+"""
+    let (tuple_run, tuple_checked) = coalesce_gate(tuple_src, ".probe")?
+    let (tw, tp) = coalesce_plan_counts(tuple_run.planned.plan, 0)
+    assert tw >= 1 && tp == 0
+    assert coalesce_incoming_projected(tuple_checked, 0) >= 2
+    assert !tuple_run.planned.plan.boundary.needs_zero[0]
+    assert gate_frees(tuple_run.f, 0) >= 1
+    let nested_src = """
+namespace p
+pub struct Span { pub path: str, pub start: u64 }
+pub struct Outer { pub span: Span, pub note: str }
+pub fn mk_span() -> Span { Span { path: std.text.concat("a", "b"), start: 3 } }
+pub fn mk() -> Outer { Outer { span: mk_span(), note: std.text.concat("c", "d") } }
+pub fn peek(o: view Outer) -> u64 { o.span.start }
+pub fn probe() -> u64 {
+    let o = mk()
+    o.span.path = std.text.concat("x", "y")
+    peek(o)
+}
+"""
+    let (nested_run, nested_checked) = coalesce_gate(nested_src, ".probe")?
+    let (nw, np) = coalesce_plan_counts(nested_run.planned.plan, 0)
+    assert nw >= 1 && np == 0
+    assert coalesce_incoming_projected(nested_checked, 0) >= 2
+    assert !nested_run.planned.plan.boundary.needs_zero[0]
+    assert gate_frees(nested_run.f, 0) >= 1
+    let slice_src = """
+namespace p
+pub struct WithView { pub b: view u64, pub a: str, pub c: str }
+pub fn peek(b: view u64, a: view str, c: view str) -> u64 {
+    b.to_owned() + std.text.len(a) + std.text.len(c)
+}
+pub fn probe(outer: view u64) -> u64 {
+    let w = WithView { b: outer, a: std.text.concat("a", "b"), c: std.text.concat("c", "d") }
+    w.a = std.text.concat("x", "y")
+    peek(w.b, w.a, w.c)
+}
+"""
+    let (slice_run, slice_checked) = coalesce_gate(slice_src, ".probe")?
+    let (sw, sp) = coalesce_plan_counts(slice_run.planned.plan, 1)
+    assert sw >= 1 && sp == 0
+    assert coalesce_incoming_projected(slice_checked, 1) >= 2
+    assert gate_frees(slice_run.f, 1) >= 1
+}
+
+test "slots coalesce: plain field read after owning fields die blocks whole coalescing" {
+    let src = """
+${COALESCE_PAIR_PRE}
+pub fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = peek(r)
+    let m = r.tag
+    n + m
+}
+"""
+    let (run, checked) = coalesce_gate(src, ".probe")?
+    let (w, p) = coalesce_plan_counts(run.planned.plan, 0)
+    assert w == 0 && p >= 2
+    assert coalesce_incoming_projected(checked, 0) >= 2
+    assert gate_whole_drops_full(run)
+    let (dw, dp) = coalesce_direct_before_field_read(src, ".probe", 0, 2)?
+    assert dw == 0 && dp == 2
+}
+
+test "slots coalesce: join block plain field read blocks whole coalescing on both branches" {
+    let src = """
+${COALESCE_PAIR_PRE}
+pub fn probe(c: bool) -> u64 {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = if c { peek(r) } else { peek(r) + 1 }
+    n + r.tag
+}
+"""
+    let (run, checked) = coalesce_gate(src, ".probe")?
+    let (w, p) = coalesce_plan_counts(run.planned.plan, 1)
+    assert w == 0 && p >= 2
+    assert coalesce_incoming_projected(checked, 1) >= 2
+    assert gate_whole_drops_full(run)
+}
+
+test "slots coalesce: whole overwrite coalesces while projected refill blocks coalescing" {
+    let over_src = """
+${COALESCE_PAIR_PRE}
+pub fn probe() -> u64 {
+    let r = mk()
+    r = mk()
+    r.tag
+}
+"""
+    let (over_checked, over_env, over_planned) = coalesce_prepare(over_src, ".probe")?
+    let .Some(fill_i) = coalesce_whole_fill_op(over_planned.graph, over_env, 0) else { fail NotFound {} }
+    let over_at: blood.cfg.Point = .BeforeOp(blood.Ordinal.of(fill_i.to_u64()))
+    let over_drops = coalesce_two_field_drops(0, over_at)
+    let over_plan = coalesce_run_direct(over_checked, mut over_env, move over_planned, move over_drops, .None)?
+    let (ow, op) = coalesce_plan_counts(over_plan, 0)
+    assert ow == 1 && op == 0
+    // verify_bir_own end to end: r.tag refilled and read; coalesce_direct_before_fill has no read.
+    let fill_src = """
+${COALESCE_PAIR_PRE}
+pub fn probe() -> u64 {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    let n = peek(r)
+    r.tag = n + 1
+    r.tag
+}
+"""
+    let (fill_run, fill_checked) = coalesce_gate(fill_src, ".probe")?
+    let (fw, fp) = coalesce_plan_counts(fill_run.planned.plan, 0)
+    assert fw == 0 && fp >= 2
+    assert coalesce_incoming_projected(fill_checked, 0) >= 2
+    assert gate_whole_drops_full(fill_run)
+}
+
+test "slots coalesce: partial drops, moved holes, conditional mixed state, and one owning field do not coalesce" {
+    let partial_src = """
+${COALESCE_PAIR_PRE}
+pub fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    let n = std.text.len(s)
+    let m = std.text.len(r.b)
+    n + m
+}
+"""
+    let (partial, _) = coalesce_gate(partial_src, ".probe")?
+    let (pw, pp) = coalesce_plan_counts(partial.planned.plan, 0)
+    assert pw == 0 && pp >= 1
+    assert gate_whole_drops_full(partial)
+    let tri_src = """
+namespace p
+pub struct Tri { pub a: str, pub b: str, pub c: str }
+pub fn mk() -> Tri { Tri { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), c: std.text.concat("e", "f") } }
+pub fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    let n = std.text.len(s)
+    let m = std.text.len(r.b)
+    let k = std.text.len(r.c)
+    n + m + k
+}
+"""
+    let (tri, tri_checked) = coalesce_gate(tri_src, ".probe")?
+    let (tw, tp) = coalesce_plan_counts(tri.planned.plan, 0)
+    assert tw == 0 && tp >= 2
+    assert coalesce_incoming_total(tri_checked, 0) >= 2
+    assert gate_whole_drops_full(tri)
+    let mixed_src = """
+namespace p
+pub struct Rec { pub a: str, pub b: str, pub tag: u64 }
+pub fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), tag: 7 } }
+pub fn eat(move s: str) -> u64 { std.text.len(s) }
+pub fn probe(c: bool) -> u64 {
+    let r = mk()
+    let x = if c { eat(move r.a) } else { 0 }
+    if x > 0 { return 1 } else { return 2 }
+}
+"""
+    let (mixed_run, _) = coalesce_gate(mixed_src, ".probe")?
+    assert gate_whole_drops_full(mixed_run)
+    let (mixed_checked, mixed_env, mixed_planned) = coalesce_prepare(mixed_src, ".probe")?
+    let .Some(mixed_join) = coalesce_join_branch(mixed_planned.graph) else { fail NotFound {} }
+    let mixed_at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(mixed_join))
+    let mixed_drops = coalesce_two_field_drops(1, mixed_at)
+    let mixed_tracked: Vec<bool> = [i == 1 for i in 0..mixed_env.header.slots.len()]
+    let mixed_heads: Vec<bool> = [true, false]
+    let mixed_memo = compiler.abi_memo(mixed_env.module)
+    let mixed_types = PlanTypeCache {}
+    let mixed_allowed = plan_s2_coalesce_allowed(mixed_planned.graph, mixed_env, mixed_planned.plan, mixed_memo, mixed_tracked, mixed_heads, mixed_drops, mut mixed_types)
+    assert mixed_allowed[0] && !mixed_allowed[1]
+    assert coalesce_incoming_total(mixed_checked, 1) >= 2
+    let mixed_plan = coalesce_run_direct(mixed_checked, mut mixed_env, move mixed_planned, move mixed_drops, .None)?
+    let (mw, mp) = coalesce_plan_counts(mixed_plan, 1)
+    // `r.a` hits the hole from the `then` branch; `r.b` is held by `plan_drop_waits` because `r`
+    // is mixed (dropping `r.b` would widen the slot to empty and leak `r.a` on the `else` path).
+    assert mw == 0 && mp == 0
+    assert mixed_plan.boundary.entry[mixed_join][1] is .Init
+    assert mixed_plan.boundary.needs_zero[1]
+    let one_src = """
+namespace p
+pub struct One { pub s: str, pub n: u64 }
+pub fn mk() -> One { One { s: std.text.concat("a", "b"), n: 7 } }
+pub fn peek(o: view One) -> u64 { o.n }
+pub fn probe() -> u64 {
+    let o = mk()
+    let s = move o.s
+    o.s = move s
+    peek(o)
+}
+"""
+    let (one, _) = coalesce_gate(one_src, ".probe")?
+    let (ow, op) = coalesce_plan_counts(one.planned.plan, 0)
+    assert ow == 0 && op >= 1
+    assert gate_whole_drops_full(one)
+}
+
+test "slots coalesce: mut param, borrowed param, live field loan, and linear field do not coalesce" {
+    let rec_pre = """
+namespace p
+pub struct Rec { pub a: str, pub b: str, pub count: u64 }
+"""
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let inout_src = "${rec_pre}pub fn probe(mut r: Rec) -> u64 { r.count }"
+    let mut_plan = coalesce_direct_plan(inout_src, ".probe", move coalesce_two_field_drops(0, at), .None)?
+    let (mw, mp) = coalesce_plan_counts(mut_plan, 0)
+    assert mw == 0 && mp == 2
+    assert mut_plan.boundary.slot_kinds[0] is .ParamInout
+    let view_src = "${rec_pre}pub fn probe(r: view Rec) -> u64 { r.count }"
+    let view_plan = coalesce_direct_plan(view_src, ".probe", move coalesce_two_field_drops(0, at), .None)?
+    let (vw, vp) = coalesce_plan_counts(view_plan, 0)
+    assert vw == 0 && vp == 2
+    assert view_plan.boundary.slot_kinds[0] is .ParamBorrow
+    let loan_pre = """
+namespace p
+pub struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+pub fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+pub fn probe() -> u64 {
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7 }
+    let s = move o.s1
+    o.s1 = move s
+    let vn: view u64 = o.n
+    let k = peek(o)
+    k + vn.to_owned()
+}
+"""
+    let (loan, loan_checked) = coalesce_gate(loan_pre, ".probe")?
+    let (lw, _) = coalesce_plan_counts(loan.planned.plan, 0)
+    assert lw == 0
+    assert coalesce_incoming_projected(loan_checked, 0) >= 2
+    assert gate_whole_drops_full(loan)
+    let lin_src = COALESCE_STRAIGHT_PAIR_SRC
+    for flag in [0u8, 1, 2] {
+        let (lin_checked, lin_env, lin_planned) = coalesce_prepare(lin_src, ".probe")?
+        let rti = lin_env.header.slots[0].ty.to_u64()
+        let nty = lin_env.module.types.len()
+        let lin = Vec.filled(nty, 0u8)
+        lin[rti] = flag
+        let lin_drops = coalesce_two_field_drops(0, at)
+        let lin_memo = compiler.abi_memo(lin_env.module)
+        let lin_w = PlanWalk {
+            slot_tys: [s.ty for s in lin_env.header.slots],
+            lending: [o is .LendingTemp for o in lin_planned.plan.boundary.slot_own],
+            zero: Vec.filled(lin_env.header.slots.len(), false), touched: [],
+            lin: lin.clone(), lin_ready: true,
+        }
+        let eligible = plan_coalesce_slot_eligible(lin_planned.graph, lin_env.module, lin_planned.plan, 0, mut lin_memo, mut lin_w)
+        if flag == 0 { assert eligible is .Some } else { assert eligible is .None }
+        let lin_types = PlanTypeCache { linear_types: .Some(lin) }
+        let lin_plan = coalesce_run_direct_typed(lin_checked, mut lin_env, move lin_planned, move lin_drops, .None, mut lin_types)?
+        let (lw2, lp2) = coalesce_plan_counts(lin_plan, 0)
+        if flag == 0 { assert lw2 == 1 && lp2 == 0 } else { assert lw2 == 0 && lp2 == 2 }
+    }
+}
+
+test "slots coalesce: direct plan_slots rewalk and slot/step exclusions" {
+    let straight_src = COALESCE_STRAIGHT_PAIR_SRC
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let base = coalesce_direct_plan(straight_src, ".probe", move coalesce_two_field_drops(0, at), .None)?
+    let (bw, bp) = coalesce_plan_counts(base, 0)
+    assert bw == 1 && bp == 0
+    assert !base.boundary.needs_zero[0]
+    let cell = coalesce_direct_plan(straight_src, ".probe", move coalesce_two_field_drops(0, at), .Some(.CellDrop))?
+    let (cw, cp) = coalesce_plan_counts(cell, 0)
+    assert cw == 0 && cp == 2
+    let lex = coalesce_direct_plan(straight_src, ".probe", move coalesce_two_field_drops(0, at), .Some(.Lexical))?
+    let (lxw, lxp) = coalesce_plan_counts(lex, 0)
+    assert lxw == 0 && lxp == 2
+    let lending = coalesce_direct_plan(straight_src, ".probe", move coalesce_two_field_drops(0, at), .Some(.LendingTemp(0)))?
+    let (ldw, _) = coalesce_plan_counts(lending, 0)
+    assert ldw == 0
+    let union_drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0, steps: [.UnionField(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.UnionField(1)], at, kind: .Value },
+    ]
+    let uni = coalesce_direct_plan(straight_src, ".probe", move union_drops, .None)?
+    let (uw, up) = coalesce_plan_counts(uni, 0)
+    assert uw == 0 && up == 1
+    let fill_src = """
+namespace p
+pub struct Pair { pub a: str, pub b: str }
+pub fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d") } }
+pub fn probe() -> u64 {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    0
+}
+"""
+    let (dfw, dfp) = coalesce_direct_before_fill(fill_src, ".probe")?
+    assert dfw == 0 && dfp == 2
+    let rewalk_src = """
+namespace p
+pub struct Span { pub path: str, pub start: u64 }
+pub struct Outer { pub s1: Span, pub s2: Span }
+pub fn mk() -> Outer {
+    Outer {
+        s1: Span { path: std.text.concat("a", "b"), start: 1 },
+        s2: Span { path: std.text.concat("c", "d"), start: 2 }
+    }
+}
+pub fn probe(cond: bool) -> u64 {
+    let o = mk()
+    let x = if cond {
+        0
+    } else {
+        let s = move o.s1.path
+        std.text.len(s)
+    }
+    if x > 0 { return 0 } else { return 1 }
+}
+"""
+    let (rw_checked, rw_env, rw_planned) = coalesce_prepare(rewalk_src, ".probe")?
+    let .Some(join) = coalesce_join_branch(rw_planned.graph) else { fail NotFound {} }
+    let .Some(exit2) = coalesce_return_succ(rw_planned.graph, join) else { fail NotFound {} }
+    let join_at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(join))
+    let hdrops = coalesce_two_field_drops(1, join_at)
+    let rw_tracked: Vec<bool> = [i == 1 for i in 0..rw_env.header.slots.len()]
+    let rw_heads: Vec<bool> = [true, false]
+    let rw_memo = compiler.abi_memo(rw_env.module)
+    let rw_types = PlanTypeCache {}
+    let rw_allowed = plan_s2_coalesce_allowed(rw_planned.graph, rw_env, rw_planned.plan, rw_memo, rw_tracked, rw_heads, hdrops, mut rw_types)
+    assert rw_allowed[0] && !rw_allowed[1]
+    assert coalesce_entry_rewalk(rw_planned.graph, rw_env, rw_planned.plan, move coalesce_two_field_drops(1, join_at))?
+    let rw_plan = coalesce_run_direct(rw_checked, mut rw_env, move rw_planned, move hdrops, .None)?
+    let (hw, _) = coalesce_plan_counts(rw_plan, 1)
+    assert hw == 0
+    assert rw_plan.boundary.entry[exit2][1] is .Init
+    assert rw_plan.boundary.needs_zero[1]
+    let (_, tr_env, tr_planned) = coalesce_prepare(straight_src, ".probe")?
+    let tr_drops = coalesce_two_field_drops(0, at)
+    let tr_acts = PlanActs { drops: tr_drops, restores: [], unknown: [] }
+    let tr_index = plan_build_drop_index(tr_planned.graph.blocks.rows.len(), tr_planned.graph.ops.rows.len(), tr_acts.drops)
+    let (tr_touch_off, tr_touches, _tr_defs) = own_build_op_touches(tr_planned.graph)
+    let tr_ns = tr_env.header.slots.len()
+    let tr_slot_tys = [s.ty for s in tr_env.header.slots]
+    let tr_lending = [o is .LendingTemp for o in tr_planned.plan.boundary.slot_own]
+    let tr_ctx = PlanSlotCtx {
+        g: tr_planned.graph, env: tr_env, acts: tr_acts, index: tr_index,
+        touch_off: tr_touch_off, touches: tr_touches,
+    }
+    let tr_w = PlanWalk {
+        slot_tys: tr_slot_tys, lending: tr_lending,
+        zero: Vec.filled(tr_ns, false), touched: [], lin_ready: true,
+    }
+    tr_w.coalesce = [.Untested]
+    let tr_ready = PlanOcc { states: [.Init] }
+    assert plan_decide_coalesce(tr_ctx, 0, tr_ready, mut tr_w)
+    assert tr_w.coalesce[0] is .Active && !tr_w.rewalk
+    let tr_blocked = PlanOcc { states: [.Maybe] }
+    assert !plan_decide_coalesce(tr_ctx, 0, tr_blocked, mut tr_w)
+    assert tr_w.coalesce[0] is .Blocked && tr_w.rewalk
+}
+
+test "slots coalesce: S2 vetoes promoted drops under over-attributed call and inout loans" {
+    let call_src = """
+namespace p
+pub struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+pub fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+pub fn pick_outer_view(outer: view u64, dead: view u64) -> view u64 {
+    let _ = dead.to_owned()
+    outer
+}
+pub fn probe(outer: view u64) -> u64 {
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7 }
+    o.s1 = std.text.concat("x", "y")
+    let vn: view u64 = o.n
+    let h = pick_outer_view(outer, vn)
+    let k = peek(o)
+    k + h.to_owned()
+}
+"""
+    let (call_run, call_checked) = coalesce_gate(call_src, ".probe")?
+    let (cw, cp) = coalesce_plan_counts(call_run.planned.plan, 1)
+    assert cw == 0 && cp >= 2
+    assert coalesce_incoming_projected(call_checked, 1) >= 2
+    let inout_src = """
+namespace p
+pub struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+pub struct U64Holder { pub v: view u64 }
+pub fn ignore_u64_unit(mut dst: U64Holder, x: view u64) { let _ = dst.v.to_owned() + x.to_owned() }
+pub fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+pub fn probe(outer: view u64) -> u64 {
+    let h = U64Holder { v: outer }
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7 }
+    o.s1 = std.text.concat("x", "y")
+    let vn: view u64 = o.n
+    ignore_u64_unit(mut h, vn)
+    let k = peek(o)
+    k + h.v.to_owned()
+}
+"""
+    let (inout_run, inout_checked) = coalesce_gate(inout_src, ".probe")?
+    let (iw, ip) = coalesce_plan_counts(inout_run.planned.plan, 2)
+    assert iw == 0 && ip >= 2
+    assert coalesce_incoming_projected(inout_checked, 2) >= 2
+    let closure_src = """
+namespace p
+pub struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+pub fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+pub fn apply_cl(f: u64 -> u64, a: u64) -> u64 { f(a) }
+pub fn probe(ext: u64 -> u64) -> u64 {
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7 }
+    o.s1 = std.text.concat("x", "y")
+    let a = apply_cl({ z: u64 => o.n + z }, 1)
+    let k = peek(o)
+    a + k + ext(4)
+}
+"""
+    // `plan_cfg` runs S2 and `plan_slots`; skip `verify_bir_own` here because `ext(4)` is already
+    // rejected with `UseUninit` on `o`'s projected drops prior to coalescing.
+    let (closure_checked, _, closure_planned) = coalesce_prepare(closure_src, ".probe")?
+    let (clw, clp) = coalesce_plan_counts(closure_planned.plan, 1)
+    assert clw == 0 && clp >= 2
+    assert coalesce_incoming_projected(closure_checked, 1) >= 2
+}
+
+test "slots coalesce: param sink/inout entry and exit loans veto conflicting whole drops" {
+    let param_src = """
+namespace p
+pub struct Span { pub path: str, pub start: u64 }
+pub struct Outer { pub b: view u64, pub s1: Span, pub s2: Span }
+pub fn peek(o: view Outer) -> u64 { o.s1.start + o.s2.start }
+pub fn probe(move o: Outer) -> u64 {
+    o.s1.path = std.text.concat("x", "y")
+    let r = o.b
+    let k = peek(o)
+    k + r.to_owned()
+}
+"""
+    let (param_run, param_checked) = coalesce_gate(param_src, ".probe")?
+    let (pw, pp) = coalesce_plan_counts(param_run.planned.plan, 0)
+    assert pw == 0 && pp == 1
+    assert coalesce_incoming_projected(param_checked, 0) >= 2
+    // S2 vetoes whole-slot coalescing; one projected drop remains while the facts keep the leaves.
+    assert coalesce_facts_projected(param_checked, 0) >= 2
+    let pos_src = """
+namespace p
+pub struct Pair { pub a: str, pub b: str, pub tag: u64 }
+pub fn peek_pair(r: view Pair) -> u64 { r.tag }
+pub fn probe(move r: Pair) -> u64 {
+    r.a = std.text.concat("x", "y")
+    peek_pair(r)
+}
+"""
+    let (pos_run, pos_checked) = coalesce_gate(pos_src, ".probe")?
+    let (pos_w, pos_p) = coalesce_plan_counts(pos_run.planned.plan, 0)
+    assert pos_run.planned.plan.boundary.slot_kinds[0] is .ParamSink
+    assert pos_w >= 1 && pos_p == 0
+    assert coalesce_incoming_projected(pos_checked, 0) >= 2
+    let inout_src = """
+namespace p
+pub struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+pub struct U64Holder { pub v: view u64 }
+pub fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+pub fn pick_outer_mut(outer: view u64, mut dead: u64) -> view u64 {
+    dead = dead + 1
+    outer
+}
+pub fn ignore_u64_unit(mut dst: U64Holder, x: view u64) { let _ = dst.v.to_owned() + x.to_owned() }
+pub fn probe(mut dst: U64Holder, outer: view u64) -> u64 {
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7 }
+    o.s1 = std.text.concat("x", "y")
+    let h = pick_outer_mut(outer, mut o.n)
+    ignore_u64_unit(mut dst, h)
+    peek(o)
+}
+"""
+    let (inout_run, inout_checked) = coalesce_gate(inout_src, ".probe")?
+    let (iw, ip) = coalesce_plan_counts(inout_run.planned.plan, 2)
+    assert iw == 0 && ip >= 2
+    assert coalesce_incoming_projected(inout_checked, 2) >= 2
+    let combined_src = COALESCE_COMBINED_SRC
+    let (combined_run, combined_checked) = coalesce_gate(combined_src, ".probe")?
+    let (cbw, cbp) = coalesce_plan_counts(combined_run.planned.plan, 1)
+    assert cbw == 0 && cbp == 1
+    assert coalesce_incoming_projected(combined_checked, 1) >= 2
+    // S2 vetoes whole-slot coalescing; one projected drop remains while the facts keep the leaves.
+    assert coalesce_facts_projected(combined_checked, 1) >= 2
+}
+
+test "slots coalesce: same-bucket holder-after-lender blocks lender while sibling still coalesces" {
+    let src = """
+namespace p
+pub struct Outer { pub a: str, pub b: str, pub n: u64 }
+pub struct Pair { pub a: str, pub b: str }
+pub struct Holder { pub x: str, pub v: view u64 }
+pub fn ignore_u64_unit(mut dst: Holder, x: view u64) { let _ = std.text.len(dst.x) + x.to_owned() }
+pub fn probe() -> u64 {
+    let o = Outer { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), n: 7 }
+    let vn: view u64 = o.n
+    let h = Holder { x: std.text.concat("e", "f"), v: vn }
+    let q = Pair { a: std.text.concat("g", "h"), b: std.text.concat("i", "j") }
+    ignore_u64_unit(mut h, vn)
+    o.n + h.v.to_owned() + std.text.len(q.a)
+}
+"""
+    let (checked, env, planned) = coalesce_prepare(src, ".probe")?
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(1)], at, kind: .Value },
+        blood.cfg.Drop { slot: 2, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 3, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 3, steps: [.Field(1)], at, kind: .Value },
+    ]
+    let p2 = coalesce_run_direct(checked, mut env, move planned, move drops, .None)?
+    let (ow, op) = coalesce_plan_counts(p2, 0)
+    assert ow == 0 && op == 2
+    let (hw, hp) = coalesce_plan_counts(p2, 2)
+    assert hw == 0 && hp == 1
+    let (qw, qp) = coalesce_plan_counts(p2, 3)
+    assert qw == 1 && qp == 0
+}
+
+test "slots coalesce: wide flat aggregate coalesces all field drops into one whole drop" {
+    let src = """
+namespace p
+pub struct Wide {
+    pub f0: str, pub f1: str, pub f2: str, pub f3: str,
+    pub f4: str, pub f5: str, pub f6: str, pub f7: str,
+    pub f8: str, pub f9: str, pub f10: str, pub f11: str,
+    pub f12: str, pub f13: str, pub f14: str, pub f15: str
+}
+pub fn probe(move w: Wide) -> u64 { std.text.len(w.f0) }
+"""
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let drops: Vec<blood.cfg.Drop> = [blood.cfg.Drop { slot: 0, steps: [.Field(i.to_u32())], at, kind: .Value } for i in 0..16]
+    let p2 = coalesce_direct_plan(src, ".probe", move drops, .None)?
+    let (w, p) = coalesce_plan_counts(p2, 0)
+    assert w == 1 && p == 0
+}
+
+test "slots coalesce: duplicate single-field drops stay un-coalesced" {
+    let src = """
+namespace p
+pub struct One { pub s: str, pub n: u64 }
+pub fn probe(move o: One) -> u64 { o.n }
+"""
+    let at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(0))
+    let drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+    ]
+    let p2 = coalesce_direct_plan(src, ".probe", move drops, .None)?
+    let (w, p) = coalesce_plan_counts(p2, 0)
+    assert w == 0 && p == 1
+    let pair_drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+    ]
+    let pair_plan = coalesce_direct_plan(COALESCE_STRAIGHT_PAIR_SRC, ".probe", move pair_drops, .None)?
+    let (pw, pp) = coalesce_plan_counts(pair_plan, 0)
+    assert pw == 0 && pp == 1
+}
+
+test "slots coalesce: plan_s2_coalesce_allowed fails closed and vetoes exit-live inout at Interrupt" {
+    let src = COALESCE_STRAIGHT_PAIR_SRC
+    let (_, env, planned) = coalesce_prepare(src, ".probe")?
+    let g0 = planned.graph
+    let e0 = blood.Ordinal.index(g0.entry)
+    let seed_op = g0.blocks.rows[e0].ops[0]
+    let orphan = blood.push_id(mut g0.ops, g0.ops.rows[blood.Ordinal.index(seed_op)].clone())
+    env.set_op(orphan, env.op_at(seed_op))
+    let dead_bb = blood.push_id(mut g0.blocks, blood.cfg.Block { ops: [], term: .Unreachable, loop_head: .None })
+    let ns = env.header.slots.len()
+    let oob_op: blood.cfg.OpId = blood.Ordinal.of(9999)
+    let oob_bb: blood.cfg.BlockId = blood.Ordinal.of(9999)
+    let at: blood.cfg.Point = .BeforeTerm(g0.entry)
+    let drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(1)], at, kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at: .BeforeOp(oob_op), kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at: .BeforeTerm(oob_bb), kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at: .BeforeTerm(dead_bb), kind: .Value },
+        blood.cfg.Drop { slot: 0, steps: [.Field(0)], at: .BeforeOp(orphan), kind: .Value },
+        blood.cfg.Drop { slot: ns.to_u32(), steps: [.Field(0)], at, kind: .Value },
+    ]
+    let heads: Vec<bool> = Vec.filled(drops.len(), true)
+    let tracked: Vec<bool> = Vec.filled(ns, false)
+    tracked[0] = true
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let allowed = plan_s2_coalesce_allowed(g0, env, planned.plan, memo, tracked, heads, drops, mut types)
+    assert allowed.len() == 7
+    assert allowed[0] && allowed[1]
+    assert !allowed[2] && !allowed[3] && !allowed[4] && !allowed[5] && !allowed[6]
+
+    let interrupt_src = COALESCE_COMBINED_SRC
+    let (_, int_env, int_planned) = coalesce_prepare(interrupt_src, ".probe")?
+    let ret_bi: u64 = 0
+    for bi in 0..int_planned.graph.blocks.rows.len() {
+        if int_planned.graph.blocks.rows[bi].term is .Return { ret_bi = bi; break }
+    }
+    assert int_planned.graph.blocks.rows[ret_bi].term is .Return
+    let ret_at: blood.cfg.Point = .BeforeTerm(blood.Ordinal.of(ret_bi))
+    let int_drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 1, steps: [.Field(1)], at: ret_at, kind: .Value },
+        blood.cfg.Drop { slot: 1, steps: [.Field(2)], at: ret_at, kind: .Value },
+    ]
+    let int_heads: Vec<bool> = [true, true]
+    let int_tracked: Vec<bool> = Vec.filled(int_env.header.slots.len(), false)
+    int_tracked[1] = true
+    let int_memo = compiler.abi_memo(int_env.module)
+    let int_types = PlanTypeCache {}
+    let ret_allowed = plan_s2_coalesce_allowed(int_planned.graph, int_env, int_planned.plan, int_memo, int_tracked, int_heads, int_drops, mut int_types)
+    assert !ret_allowed[0] && !ret_allowed[1]
+    let ig = int_planned.graph
+    let ret_vals: Vec<Option<blood.cfg.TempId>> = Vec.filled(ig.blocks.rows.len(), .None)
+    for bi in 0..ig.blocks.rows.len() {
+        if ig.blocks.rows[bi].term is .Return(value) {
+            ret_vals[bi] = .Some(value)
+            let b = ig.blocks.rows[bi].clone()
+            b.term = .Interrupt
+            blood.put(mut ig.blocks, blood.Ordinal.of(bi), move b)?
+        }
+    }
+    let int_types2 = PlanTypeCache {}
+    let int_allowed = plan_s2_coalesce_allowed(ig, int_env, int_planned.plan, int_memo, int_tracked, int_heads, int_drops, mut int_types2)
+    assert !int_allowed[0] && !int_allowed[1]
+    for bi in 0..ig.blocks.rows.len() {
+        if ret_vals[bi] is .Some(value) {
+            let b = ig.blocks.rows[bi].clone()
+            b.term = .Raise {
+                row: blood.Ordinal.of(0), value, trace: .New,
+            }
+            blood.put(mut ig.blocks, blood.Ordinal.of(bi), move b)?
+        }
+    }
+    let int_types3 = PlanTypeCache {}
+    let raise_allowed = plan_s2_coalesce_allowed(ig, int_env, int_planned.plan, int_memo, int_tracked, int_heads, int_drops, mut int_types3)
+    assert !raise_allowed[0] && !raise_allowed[1]
+    for bi in 0..ig.blocks.rows.len() {
+        if ig.blocks.rows[bi].term is .Raise {
+            let b = ig.blocks.rows[bi].clone()
+            b.term = .Unreachable
+            blood.put(mut ig.blocks, blood.Ordinal.of(bi), move b)?
+        }
+    }
+    let int_types4 = PlanTypeCache {}
+    let unr_allowed = plan_s2_coalesce_allowed(ig, int_env, int_planned.plan, int_memo, int_tracked, int_heads, int_drops, mut int_types4)
+    assert unr_allowed[0] && unr_allowed[1]
+    let exit_bits: Vec<u64> = [1]
+    let slive: Vec<u64> = [0]
+    s2_mark_exit_live(.Interrupt, exit_bits, 1, 0, mut slive)
+    assert slive[0] == 1
+    let slive_goto: Vec<u64> = [0]
+    s2_mark_exit_live(.Goto(blood.Ordinal.of(0)), exit_bits, 1, 0, mut slive_goto)
+    assert slive_goto[0] == 0
+    let slive_raise: Vec<u64> = [0]
+    s2_mark_exit_live(.Raise { row: blood.Ordinal.of(0), value: blood.Ordinal.of(0), trace: .New }, exit_bits, 1, 0, mut slive_raise)
+    assert slive_raise[0] == 1
+}

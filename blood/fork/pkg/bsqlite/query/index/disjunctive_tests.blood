@@ -1,0 +1,441 @@
+namespace bsqlite
+
+test "rowid IN and OR seek instead of scanning and keep aggregate and ordered plans" {
+    provide { std.sys.MemFs } {
+        assert std.mem.size_of<IndexProbeResult>() <= 72
+        {
+            let db = Database.open_writer("/disj_rowid.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size = 1024;")?
+            let _ = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, tag INTEGER, body TEXT);")?
+            let body = OwnedVal.text("payload-0123456789abcdef0123456789abcdef0123456789")
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..2001 {
+                let _ = db.exec_params(
+                    "INSERT INTO t VALUES (?, ?, ?)", [.Int(i), .Int(2001 - i), body.clone()],
+                )?
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        // 2,000 rows x ~60 bytes span ~150+ table pages on 1 KB pages.
+        for (sql, want) in [
+            ("SELECT id FROM t WHERE id IN (77)", "77"),
+            ("SELECT id FROM t WHERE id IN (77, 5, 99999) ORDER BY id", "5;77"),
+            ("SELECT id FROM t WHERE id = 77 OR id = 5 ORDER BY id DESC", "77;5"),
+            ("SELECT id FROM t WHERE id = 5 OR id IN (77, 999) ORDER BY id", "5;77;999"),
+            ("SELECT id FROM t WHERE id IN (5, 77) AND id > 10", "77"),
+            ("SELECT COUNT(*) FROM t WHERE id IN (5, 77)", "2"),
+            ("SELECT id FROM t WHERE id IN (5, 77, 999) ORDER BY tag LIMIT 2", "999;77"),
+            ("SELECT id FROM t WHERE id IN (5, 77) ORDER BY tag", "77;5"),
+        ] {
+            let rd = Database.open("/disj_rowid.db")?
+            defer Database.close(move rd)
+            let rs = rd.query(sql)?
+            let pool = rd.session.pager.pool
+            assert pool.ceiling.to_u64() >= 400
+            assert rs.outcome.plan is .RowidSeek
+            assert pool.frames.len() - pool.free < 40
+            assert tpd_fmt(rs) == want
+        }
+        let db = Database.open("/disj_rowid.db")?
+        defer Database.close(move db)
+        assert db.query("SELECT id FROM t WHERE id IN (77)")?.outcome.plan is .RowidSeek(77)
+        let empty = db.query("SELECT id FROM t WHERE id IN ()")?
+        assert empty.outcome.plan is .RowidRange(er) && er.lo > er.hi
+        assert empty.rows.len() == 0
+        let rp = db.query_params(
+            "SELECT id FROM t WHERE id IN (?, ?) ORDER BY id", [.Int(77), .Int(5)],
+        )?
+        assert rp.outcome.plan is .RowidSeek
+        assert tpd_fmt(rp) == "5;77"
+    }
+}
+
+test "rowid IN and OR preserve affinity, intersection, direct gate, and prepared parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/disj_rowid_edge.db", "")?
+        defer Database.close(move db)
+        let ddl = """
+            CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v INTEGER);
+            CREATE INDEX ix_a ON t (a);
+            CREATE UNIQUE INDEX ix_ab ON t (a, b);
+            INSERT INTO t VALUES (-9223372036854775808, 1, 1, 1), (-5, 1, 2, 1),
+                (1, 7, 10, -9223372036854775808), (2, 1, 20, 5), (5, 7, 30, 5),
+                (9223372036854775807, 2, 40, 1);
+            """
+        let _ = db.exec(ddl)?
+        for (pred, want) in [
+            ("id IN ('1', 2.0, 2.5, 'abc', X'01', NULL, -5, 1, 1)", "-5;1;2"),
+            ("id = '1' OR id = 2.0 OR id = 1 OR id = NULL", "1;2"),
+            ("rowid IN (1, 2, 5) AND id IN (2, 5, 9)", "2;5"),
+            ("id = -9223372036854775808 OR id = 9223372036854775808.0", "-9223372036854775808"),
+            ("id IN (-9223372036854775808, 9223372036854775807)",
+                "-9223372036854775808;9223372036854775807"),
+            ("id IN (NULL, 'abc', 1.5)", ""),
+            ("id NOT IN (1, NULL)", ""),
+        ] {
+            assert tpd_fmt(db.query("SELECT id FROM t WHERE $pred ORDER BY id")?) == want
+        }
+        assert db.query("SELECT id FROM t WHERE id NOT IN ()")?.rows.len() == 6
+        // Intersection narrows to the singleton 5 (neither list starts at 5) or an empty range.
+        let one = db.query("SELECT id FROM t WHERE id IN (1, 5) AND id IN (2, 5)")?
+        assert one.outcome.plan is .RowidSeek(5)
+        assert tpd_fmt(one) == "5"
+        let none = db.query("SELECT id FROM t WHERE id IN (1, 2) AND id IN (5, 9)")?
+        assert none.outcome.plan is .RowidRange(nr) && nr.lo > nr.hi
+        assert none.rows.len() == 0
+        let uniq = db.query("SELECT id FROM t WHERE a = 1 AND b = 20 AND id IN (2, 5, 9)")?
+        assert uniq.outcome.plan is .IndexEq
+        assert tpd_fmt(uniq) == "2"
+        let forced = db.query("SELECT id FROM t INDEXED BY ix_a WHERE a = 7 AND id IN (5, 9)")?
+        assert forced.outcome.plan is .IndexEq
+        assert tpd_fmt(forced) == "5"
+        // Direct-read cache admits only compile_direct .RowidEq plans and skips list seeks.
+        for (sql, args, cached) in [
+            ("SELECT id FROM t WHERE id = ?", [OwnedVal.Int(1)][..], true),
+            ("SELECT id FROM t WHERE ? = id AND a = 1", [OwnedVal.Int(2)][..], true),
+            ("SELECT id FROM t WHERE id = ?", [OwnedVal.Null][..], true),
+            ("SELECT id FROM t WHERE id = ? AND id IN (1, 5)", [OwnedVal.Int(5)][..], true),
+            ("SELECT id FROM t WHERE id IN (?)", [OwnedVal.Int(5)][..], false),
+            ("SELECT id FROM t WHERE id IN (?, ?)", [OwnedVal.Int(1), .Int(2)][..], false),
+            ("SELECT id FROM t WHERE id IN (?, ?)", [OwnedVal.Null, .Null][..], false),
+            ("SELECT id FROM t WHERE id = ? OR id = ?", [OwnedVal.Int(1), .Int(2)][..], false),
+            ("SELECT id FROM t WHERE id IN (?, ?) AND a = 1",
+                [OwnedVal.Int(1), .Int(2)][..], false),
+            ("SELECT id FROM t WHERE id = a AND id IN (?, ?)",
+                [OwnedVal.Int(1), .Int(2)][..], false),
+            ("SELECT id FROM t WHERE id > ?", [OwnedVal.Int(1)][..], false),
+        ] {
+            db.reads.clear()
+            let _ = db.query_params(sql, args)?
+            if cached {
+                assert db.reads.len() == 1
+                assert db.reads[0].sql == sql
+            } else {
+                assert db.reads.len() == 0
+            }
+        }
+        let eq_in = "SELECT id FROM t WHERE id = ? AND id IN (1, 5)"
+        assert tpd_fmt(db.query_params(eq_in, [.Int(5)])?) == "5"
+        assert db.reads.len() == 1
+        assert tpd_fmt(db.query_params(eq_in, [.Int(2)])?) == ""
+        // Physical probe marks empty, singleton, and multi-key list seeks as .Optional.
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        for (sql, want_opt) in [
+            ("SELECT id FROM t WHERE id = 5", false),
+            ("SELECT id FROM t WHERE id = NULL", false),
+            ("SELECT id FROM t WHERE id IN (5)", true),
+            ("SELECT id FROM t WHERE id IN (1, 2)", true),
+            ("SELECT id FROM t WHERE id IN (NULL, NULL)", true),
+        ] {
+            let q = statement_with_key(sql, [], db.session.hash_key)?
+            let env = Scope {
+                tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key,
+            }
+            let rel = relation()
+            let out = Output.memory()
+            let mode = Run { destination: .Typed, trusted_indexes: db.session.trusted }
+            let _ = run_query(
+                mut db.session.pager, mut q, cat.schema, mut env, mode, mut rel, mut out,
+            )?
+            assert (rel.rowids_presence is .Optional) == want_opt
+        }
+        // Row 1 overflows abs(v); direct and prepared reads both seek and tolerate absent keys.
+        for sql in [
+            "SELECT id FROM t WHERE a = 7 AND abs(v) > 0 AND id IN (5, 999) ORDER BY rowid",
+            "SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (5, 999) ORDER BY rowid",
+            "SELECT id FROM t WHERE a = 7 AND abs(v) > 0 AND id IN (5, 999)",
+            "SELECT id FROM t WHERE a = 7 AND id IN (2, 5)",
+        ] {
+            assert tpd_fmt(db.query(sql)?) == "5"
+            let got = run_int_rows(mut db, sql)?
+            assert got.len() == 1
+            assert got[0] == 5
+        }
+        let st_one = run_int_rows(
+            mut db,
+            "SELECT id FROM t WHERE a = 7 AND abs(v) > 0 AND id IN (999, NULL) ORDER BY rowid",
+        )?
+        assert st_one.len() == 0
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE a = ? AND id IN (2, 5)", [.Int(7)])?
+            == "5\n"
+        // Unrelated column disjunctions keep their reusable parameterized index plan.
+        assert plan_tag(mut db, "SELECT id FROM t WHERE a = ? AND b IN (10, 20)")? == 4
+        // Negated integer parameters match direct parse-time folding on prepared reads.
+        for (sql, arg) in [
+            ("SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (-?, 999) ORDER BY id",
+                -5i64),
+            ("SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND (id = -? OR id = 999) ORDER BY id",
+                -5i64),
+            ("SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (-(-?), 999) ORDER BY id",
+                5i64),
+            ("SELECT id FROM (SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (-?, 999))",
+                -5i64),
+        ] {
+            assert tpd_fmt(db.query_params(sql, [.Int(arg)])?) == "5"
+            assert fs_prepared(mut db, sql, [.Int(arg)])? == "5\n"
+        }
+        // Mixed negated equality and IN match direct parsing (point-seek row 1 overflows abs(v)).
+        let mixed = "SELECT id FROM t NOT INDEXED WHERE abs(v) > 0"
+        mixed.push(" AND id = -? AND id IN (-?, 999) ORDER BY id")
+        assert (try db.query_params(mixed, [.Int(-1), .Int(-5)])) is .Err(.IntegerOverflow)
+        assert (try fs_prepared(mut db, mixed, [.Int(-1), .Int(-5)])) is .Err(.IntegerOverflow)
+        // Folded (including nested) negated parameters keep operand provenance for BETWEEN checks.
+        let big = OwnedVal.Text(Vec.filled(10 * 1024 * 1024, 'a'))
+        for expr in ["-?1", "-(-?1)"] {
+            let bet = "SELECT count(*) FROM t WHERE $expr BETWEEN 0 AND ('a' || 'b')"
+            bet.push(" AND (?2 || ?2) IS NOT NULL")
+            assert (try fs_prepared(mut db, bet, [.Int(-1), big.clone()])) is .Err(.Unsupported)
+        }
+    }
+}
+
+test "BoundSelect restores folded negated operands and matches query_params and fast_paths = 0" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/disj_bound_neg.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+            INSERT INTO t VALUES (-5, 1), (1, -9223372036854775808), (2, 5), (5, 5);
+            """)?
+        let in_sql = "SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (-?, 999) ORDER BY id"
+        let st = db.prepare(in_sql)?
+        let r_in = try {
+            assert st.plan.body is .Bound
+            assert run_bound_ints(mut st, mut db, [.Int(-5)])? == "5;"
+            assert run_bound_ints(mut st, mut db, [.Int(5)])? == "-5;"
+            assert run_bound_ints(mut st, mut db, [.Int(-2)])? == "2;"
+            for bad in [OwnedVal.Int(std.i64.MIN), .Null, OwnedVal.text("-5")] {
+                assert (try db.query_params(in_sql, [bad.clone()])) is .Err(.IntegerOverflow)
+                assert (try run_bound_ints(mut st, mut db, [bad.clone()]))
+                    is .Err(.IntegerOverflow)
+                assert (try st.reset(mut db)) is .Err(.IntegerOverflow)
+            }
+            assert run_bound_ints(mut st, mut db, [.Int(-5)])? == "5;"
+        }
+        test_close_statement(move st, mut db)
+        r_in?
+
+        // Non-overflowing values including i64.MIN, NULL, and numeric text match query_params.
+        let plain = "SELECT id FROM t NOT INDEXED WHERE id IN (-?, 999) ORDER BY id"
+        assert_bound_cases(mut db, plain, [
+            ([.Int(-5)], "5;"),
+            ([.Int(5)], "-5;"),
+            ([.Int(std.i64.MIN)], ""),
+            ([.Null], ""),
+            ([OwnedVal.text("-5")], "5;"),
+            ([.Int(-2)], "2;"),
+        ])?
+        assert tpd_fmt(db.query_params(plain, [.Int(std.i64.MIN)])?) == ""
+        assert tpd_fmt(db.query_params(plain, [OwnedVal.text("-5")])?) == "5"
+
+        // Nested unary-minus chain (- -?) folds bottom-up and restores cleanly after error.
+        let dbl = "SELECT id FROM t NOT INDEXED WHERE abs(v) > 0 AND id IN (- -?, 999) ORDER BY id"
+        let sd = db.prepare(dbl)?
+        let r_dbl = try {
+            assert sd.plan.body is .Bound
+            assert run_bound_ints(mut sd, mut db, [.Int(5)])? == "5;"
+            assert run_bound_ints(mut sd, mut db, [.Int(-5)])? == "-5;"
+            assert (try run_bound_ints(mut sd, mut db, [.Int(std.i64.MIN)]))
+                is .Err(.IntegerOverflow)
+            assert (try sd.reset(mut db)) is .Err(.IntegerOverflow)
+            assert run_bound_ints(mut sd, mut db, [.Int(2)])? == "2;"
+        }
+        test_close_statement(move sd, mut db)
+        r_dbl?
+
+        // id = -? AND id IN (5, 999) with [-1] seeks row 1 across BoundSelect, direct, and slow.
+        let eq_sql = "SELECT id FROM t NOT INDEXED WHERE abs(v) > 0"
+        eq_sql.push(" AND id = -? AND id IN (5, 999) ORDER BY id")
+        assert (try db.query_params(eq_sql, [.Int(-1)])) is .Err(.IntegerOverflow)
+        assert tpd_fmt(db.query_params(eq_sql, [.Int(std.i64.MIN)])?) == ""
+        let se = db.prepare(eq_sql)?
+        let r_eq = try {
+            assert se.plan.body is .Bound
+            assert (try run_bound_ints(mut se, mut db, [.Int(-1)])) is .Err(.IntegerOverflow)
+            assert (try se.reset(mut db)) is .Err(.IntegerOverflow)
+            assert run_bound_ints(mut se, mut db, [.Int(-5)])? == "5;"
+            assert run_bound_ints(mut se, mut db, [.Int(-2)])? == ""
+            assert run_bound_ints(mut se, mut db, [.Int(std.i64.MIN)])? == ""
+            assert (try run_bound_ints(mut se, mut db, [.Int(-1)])) is .Err(.IntegerOverflow)
+            assert (try se.reset(mut db)) is .Err(.IntegerOverflow)
+        }
+        test_close_statement(move se, mut db)
+        r_eq?
+
+        let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+        assert fs_prepared(mut db, in_sql, [.Int(-5)])? == "5\n"
+        assert (try fs_prepared(mut db, eq_sql, [.Int(-1)])) is .Err(.IntegerOverflow)
+        assert fs_prepared(mut db, eq_sql, [.Int(-5)])? == "5\n"
+        let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+    }
+}
+
+test "resolve_operands folds negated ints for prepared DML and skips annotated nodes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/disj_dml_neg.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+            CREATE TABLE dst (id INTEGER);
+            CREATE TABLE src (x INTEGER);
+            INSERT INTO t VALUES (1, -9223372036854775808), (5, 5);
+            CREATE TRIGGER tr_src AFTER INSERT ON src BEGIN
+                INSERT INTO dst SELECT id FROM t NOT INDEXED
+                    WHERE abs(v) > 0 AND id IN (-NEW.x, 999);
+            END;
+            """)?
+        let ins = "INSERT INTO dst SELECT id FROM t NOT INDEXED"
+        ins.push(" WHERE abs(v) > 0 AND id IN (-?, 999)")
+        let _ = fs_prepared(mut db, ins, [.Int(-5)])?
+        assert tpd_fmt(db.query("SELECT id FROM dst")?) == "5"
+        let del = "DELETE FROM dst WHERE id IN (SELECT id FROM t NOT INDEXED"
+        del.push(" WHERE abs(v) > 0 AND id IN (-?, 999))")
+        let _ = fs_prepared(mut db, del, [.Int(-5)])?
+        assert db.query("SELECT id FROM dst")?.rows.len() == 0
+        // Trigger NEW.x carries from_outer/register_coll, so -NEW.x stays unfolded.
+        assert (try db.exec("INSERT INTO src VALUES (-5)")) is .Err(.IntegerOverflow)
+
+        // Each metadata guard individually prevents folding and leaves operand provenance intact.
+        for (outer, rcoll, aff, coll, want_fold) in [
+            (false, Option<Collation>.None, Affinity.None, Option<Collation>.None, true),
+            (true, .None, .None, .None, false),
+            (false, .Some(.NoCase), .None, .None, false),
+            (false, .None, .Integer, .None, false),
+            (false, .None, .None, .Some(.NoCase), false),
+        ] {
+            let q = empty_query()
+            let inner = push_node(mut q, .Extension(0))
+            q.exprs[inner.raw].from_outer = outer
+            q.exprs[inner.raw].register_coll = rcoll
+            q.exprs[inner.raw].affinity = aff
+            q.exprs[inner.raw].collate = coll
+            q.operands.push(Operand { node: inner, slot: ParamId { raw: 0 } })
+            let neg = push_node(mut q, .Neg(inner))
+            resolve_operands(mut q, [.Int(-5)])?
+            if want_fold {
+                assert q.exprs[neg.raw].kind is .Lit(.Int(5))
+                assert q.operands[0].node == neg
+            } else {
+                assert q.exprs[neg.raw].kind is .Neg
+                assert q.operands[0].node == inner
+            }
+        }
+    }
+}
+
+test "rowid IN list yields to a competing non-unique secondary index above the fixed cap" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/disj_compete.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, v INTEGER);
+            CREATE INDEX ix_a ON t (a);
+            INSERT INTO t VALUES (1, 0, -9223372036854775808);
+            """)?
+        for i in 2i64..32 {
+            let _ = db.exec_params("INSERT INTO t VALUES (?, 0, 1)", [.Int(i)])?
+        }
+        let _ = db.exec("INSERT INTO t VALUES (32, 7, 5)")?
+        // Small (2) and at-cap (16) lists still preempt the non-unique secondary index.
+        let small = db.query("SELECT id FROM t WHERE id IN (31, 32) AND a = 7")?
+        assert small.outcome.plan is .RowidSeek
+        assert tpd_fmt(small) == "32"
+        let at_cap_ids = ""
+        for i in 17i64..33 {
+            if i > 17 { at_cap_ids.push(",") }
+            at_cap_ids.push("$i")
+        }
+        let at_cap = db.query("SELECT id FROM t WHERE id IN ($at_cap_ids) AND a = 7")?
+        assert at_cap.outcome.plan is .RowidSeek
+        assert tpd_fmt(at_cap) == "32"
+        // 17 and 32 keys (well below probe_budget = 256) keep ix_a and never touch row 1.
+        let over_17 = "1,$at_cap_ids"
+        let r17 = db.query("SELECT id FROM t WHERE abs(v) > 0 AND id IN ($over_17) AND a = 7")?
+        assert r17.outcome.plan is .IndexEq
+        assert tpd_fmt(r17) == "32"
+        let all_32 = ""
+        for i in 1i64..33 {
+            if i > 1 { all_32.push(",") }
+            all_32.push("$i")
+        }
+        let r32 = db.query("SELECT id FROM t WHERE abs(v) > 0 AND id IN ($all_32) AND a = 7")?
+        assert r32.outcome.plan is .IndexEq
+        assert tpd_fmt(r32) == "32"
+        // 17-branch OR also yields to ix_a without touching row 1.
+        let or_17 = "id = 1"
+        for i in 17i64..33 { or_17.push(" OR id = $i") }
+        let r_or = db.query("SELECT id FROM t WHERE abs(v) > 0 AND ($or_17) AND a = 7")?
+        assert r_or.outcome.plan is .IndexEq
+        assert tpd_fmt(r_or) == "32"
+        // Over-cap lists keep reusable parameterized index plans; small lists do not.
+        let p_over = "SELECT id FROM t WHERE a = ? AND id IN ($over_17)"
+        assert plan_tag(mut db, p_over)? == 4
+        assert fs_prepared(mut db, p_over, [.Int(7)])? == "32\n"
+        assert db.session.frame.len() == 1
+        assert db.session.frame[0].source.list_probe is .Skip
+        // Reused connection frame refreshes list_probe in both directions (.Skip <-> .Allow).
+        let p_small = "SELECT id FROM t WHERE abs(v) > 0 AND id IN (31, 32)"
+        assert fs_prepared(mut db, p_small, [])? == "31\n32\n"
+        assert db.session.frame[0].source.list_probe is .Allow
+        assert fs_prepared(mut db, p_over, [.Int(7)])? == "32\n"
+        assert db.session.frame[0].source.list_probe is .Skip
+        assert plan_tag(mut db, "SELECT id FROM t WHERE a = ? AND id IN (31, 32)")? != 4
+        // Without a competing secondary index, 32 keys still use rowid seeks.
+        let no_ix = db.query("SELECT id FROM t WHERE id IN ($all_32)")?
+        assert no_ix.outcome.plan is .RowidSeek
+        assert no_ix.rows.len() == 32
+
+        // Exhausted secondary-index probe falls back to a table scan on both direct and prepared.
+        let _ = db.exec("BEGIN; UPDATE t SET a = 7;")?
+        for i in 33i64..301 {
+            let _ = db.exec_params("INSERT INTO t VALUES (?, 7, 1)", [.Int(i)])?
+        }
+        let _ = db.exec("COMMIT")?
+        assert probe_budget(db.session.pager) == INDEX_PROBE_CAP
+        let list_17 = "2,$at_cap_ids"
+        let exh = "SELECT id FROM t WHERE abs(v) > 0 AND id IN ($list_17) AND a = 7 ORDER BY id"
+        assert (try db.query(exh)) is .Err(.IntegerOverflow)
+        assert (try fs_prepared(mut db, exh, [])) is .Err(.IntegerOverflow)
+        let exh_ok = "SELECT id FROM t WHERE id IN ($list_17) AND a = 7 ORDER BY id"
+        let rs_ok = db.query(exh_ok)?
+        assert rs_ok.outcome.plan is .TableScan
+        assert rs_ok.rows.len() == 17
+        assert run_int_rows(mut db, exh_ok)?.len() == 17
+
+        // Explicit secondary index on the rowid alias keeps direct/prepared parity for id > ?.
+        let _ = db.exec("""
+            CREATE TABLE ti (id INTEGER PRIMARY KEY, v INTEGER);
+            CREATE INDEX ix_ti_id ON ti (id);
+            INSERT INTO ti VALUES (1, -9223372036854775808);
+            """)?
+        let or_ti = ""
+        for i in 2i64..19 {
+            let _ = db.exec_params("INSERT INTO ti VALUES (?, 1)", [.Int(i)])?
+            if i > 2 { or_ti.push(" OR ") }
+            or_ti.push("id = $i")
+        }
+        let ti_sql = "SELECT id FROM ti WHERE abs(v) > 0 AND id > ? AND ($or_ti)"
+        assert (try db.query_params(ti_sql, [.Int(0)])) is .Err(.IntegerOverflow)
+        assert (try fs_prepared(mut db, ti_sql, [.Int(0)])) is .Err(.IntegerOverflow)
+        assert db.query_params(ti_sql, [.Int(1)])?.rows.len() == 17
+        assert fs_prepared(mut db, ti_sql, [.Int(1)])?.len() > 0
+    }
+}
+
+test "trigger INSERT SELECT rejects negated subquery window frame offsets alongside NEW" {
+    provide { std.sys.MemFs } {
+        for (i, off) in [("1", "-(SELECT -1)"), ("2", "-EXISTS(SELECT 1 WHERE 0)")] {
+            let db = Database.open_writer("/disj_trig_win_$i.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t (a INT); CREATE TABLE log (x INT, y INT);")?
+            let trig = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT NEW.a,"
+            trig.push(" sum(a) OVER (ORDER BY a ROWS $off PRECEDING) FROM t; END;")
+            let _ = db.exec(trig)?
+            assert (try db.exec("INSERT INTO t VALUES (1)")) is .Err(.Sql)
+            assert db.query("SELECT * FROM log")?.rows.len() == 0
+            assert db.query("SELECT * FROM t")?.rows.len() == 0
+        }
+    }
+}

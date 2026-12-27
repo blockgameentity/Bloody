@@ -1,0 +1,761 @@
+/// Windows toolchain discovery for a native link: the host CPU, the standard LLVM install dirs,
+/// the staged PE, PDB and import-library paths, and the cached `clang.exe -###` probe that finds
+/// `lld-link.exe` and its MSVC/UCRT/Windows SDK `/LIBPATH:` dirs so a link can skip the driver.
+namespace blood.drive_core;
+
+/// Standard Windows LLVM installation roots (Program Files, Scoop, and Visual Studio 18/2026/2022).
+priv const WINDOWS_LLVM_PF_DIR: str = "C:\\Program Files\\LLVM\\bin"
+priv const WINDOWS_LLVM_X86_DIR: str = "C:\\Program Files (x86)\\LLVM\\bin"
+pub const WINDOWS_SCOOP_LLVM_BIN_REL: str = "scoop\\apps\\llvm\\current\\bin"
+
+/// Standard Visual Studio LLVM roots (VS 2026 installs under major version `18`, with `2026` and
+/// `2022` across editions); each expands to `<root>\ARM64\bin` or `<root>\x64\bin` so the native
+/// link and `emit_ir_bootstrap_ps1` share one source of truth.
+priv const WINDOWS_VS_LLVM_ROOTS: [str; 18] = [
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Professional\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\18\\Insiders\\VC\\Tools\\Llvm",
+    "C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2026\\BuildTools\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2026\\Community\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2026\\Professional\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2026\\Enterprise\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2026\\Insiders\\VC\\Tools\\Llvm",
+    "C:\\Program Files (x86)\\Microsoft Visual Studio\\2026\\BuildTools\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\Llvm",
+    "C:\\Program Files\\Microsoft Visual Studio\\2022\\Insiders\\VC\\Tools\\Llvm",
+    "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm",
+]
+
+priv fn windows_llvm_arch_dirs(arch_dir: str) -> Vec<str> {
+    let out: Vec<str> = [WINDOWS_LLVM_PF_DIR.clone()]
+    for root in WINDOWS_VS_LLVM_ROOTS {
+        out.push("$root\\$arch_dir\\bin")
+    }
+    out
+}
+
+priv fn windows_proc_arch() -> str {
+    if std.os.target() is .Windows {
+        if windows_host_cpu() is std.os.CpuArch.Aarch64 { "ARM64" } else { "AMD64" }
+    } else { "" }
+}
+
+/// Standard Windows LLVM bin directories for `proc_arch` (used to locate `clang.exe`/`wasm-ld.exe`).
+pub fn windows_llvm_dirs_for(proc_arch: str) -> Vec<str> {
+    let out: Vec<str> = [WINDOWS_LLVM_PF_DIR.clone()]
+    let is_arm64 = std.bytes.eq_ignore_ascii_case(proc_arch, 0u64, proc_arch.len(), "ARM64")
+    if is_arm64 {
+        for root in WINDOWS_VS_LLVM_ROOTS { out.push("$root\\ARM64\\bin") }
+        for root in WINDOWS_VS_LLVM_ROOTS { out.push("$root\\x64\\bin") }
+    } else {
+        for root in WINDOWS_VS_LLVM_ROOTS { out.push("$root\\x64\\bin") }
+    }
+    out.push(WINDOWS_LLVM_X86_DIR.clone())
+    out
+}
+
+/// Standard Windows LLVM bin directories for `proc_arch` plus `%USERPROFILE%\scoop\apps\llvm\current\bin`
+/// when trimmed `userprofile` is a fully qualified Windows path
+/// ([[std.path.is_fully_qualified_win]]), so vanilla PowerShell discovers Scoop, LLVM, and VS
+/// BuildTools toolchains without `VsDevShell` or probing relative or rooted paths.
+pub fn windows_llvm_dirs_with(proc_arch: str, userprofile: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = userprofile.trim()
+    if std.path.is_fully_qualified_win(trimmed) {
+        out.push(path_join_sep(trimmed, WINDOWS_SCOOP_LLVM_BIN_REL))
+    }
+    for d in move windows_llvm_dirs_for(proc_arch) {
+        if !out.contains(d) { out.push(move d) }
+    }
+    out
+}
+
+/// Host-architecture-matched Windows LLVM bin directories for loading `LLVM-C.dll` in-process
+/// (never probing mismatched ARM64/x64/x86 DLLs).
+pub fn windows_llvm_dll_dirs_for(proc_arch: str) -> Vec<str> {
+    if std.bytes.eq_ignore_ascii_case(proc_arch, 0u64, proc_arch.len(), "ARM64") {
+        windows_llvm_arch_dirs("ARM64")
+    } else {
+        windows_llvm_arch_dirs("x64")
+    }
+}
+
+/// Standard Windows LLVM installation bin directories for the host architecture (including Scoop).
+pub fn windows_llvm_dirs() -> Vec<str> needs { std.os.Libc } {
+    windows_llvm_dirs_with(windows_proc_arch(), env_text("USERPROFILE"))
+}
+
+/// Whether Blood manages staged `<stem>.pdb` publication and stale-PDB retirement for a
+/// PE link, or leaves the file alone ([[WinPdbMode.for_profile]]).
+@derive(Eq, Copy)
+pub enum WinPdbMode { Managed, External }
+
+/// Unified staging paths for any Windows PE image (`Executable`, `HostExport`, `Dylib`,
+/// `CDylib`): links to the final basename inside a private `<parent>/.blood-stage-<pid>-<nonce>/`
+/// directory so PE `IMAGE_EXPORT_DIRECTORY`, the generated `.lib`, CodeView `%_PDB%`, and
+/// the embedded `.res` never bake a `.tmp` suffix or leave sibling scratch files behind.
+pub struct WindowsPeStage {
+    stage_dir: str
+    pe_tmp: str
+    pdb_tmp: str
+    pdb_out: str
+    res_tmp: str
+    implib_tmp: Option<str> = .None
+    implib_out: Option<str> = .None
+    pdb_mode: WinPdbMode = WinPdbMode.Managed
+}
+
+/// Stem of a Windows PE basename (`"foo.dll"` -> `"foo"`, `"app.exe"` -> `"app"`).
+priv fn windows_pe_stem(basename: str, kind: LinkKind) -> str {
+    let shared = link_is_shared(kind)
+    let ext = if shared { ".dll" } else { ".exe" }
+    let raw = if ascii_ends_with_ignore_case(basename, ext) {
+        basename[0u64..(basename.len() - ext.len())].clone()
+    } else {
+        basename.clone()
+    }
+    if raw == "" {
+        if shared { "blood-lib" } else { "blood" }
+    } else {
+        raw
+    }
+}
+
+/// Import library path passed to `-Xlinker /IMPLIB:...` inside the staged DLL's directory.
+pub fn windows_implib_path(out_path: str, staged_dll: str) -> str {
+    let dir = path_parent_dir(staged_dll)
+    let raw_base = path_basename(out_path)
+    let eff_base = if raw_base != "" { raw_base } else { path_basename(staged_dll) }
+    let stem = windows_pe_stem(eff_base, LinkKind.CDylib)
+    if dir == "" { "$stem.lib" } else { path_join_sep(dir, "$stem.lib") }
+}
+
+/// Staged PDB path inside `staged_pe`'s directory using the final output stem (`<dir>/<stem>.pdb`),
+/// so `/pdbaltpath:%_PDB%` embeds deterministic `<stem>.pdb` rather than a `.tmp` name.
+pub fn windows_pdb_path(out_path: str, staged_pe: str, kind: LinkKind) -> str {
+    let dir = path_parent_dir(staged_pe)
+    let raw_base = path_basename(out_path)
+    let eff_base = if raw_base != "" { raw_base } else { path_basename(staged_pe) }
+    let stem = windows_pe_stem(eff_base, kind)
+    if dir == "" { "$stem.pdb" } else { path_join_sep(dir, "$stem.pdb") }
+}
+
+priv fn win_token_is_pdb_flag(tok: str) -> bool {
+    ascii_starts_with_ignore_case(tok, "/pdb:") || ascii_starts_with_ignore_case(tok, "-pdb:")
+}
+
+/// Visits each linker token in `ld_flags` in order (splitting non-empty `-Wl,...` payloads on `,`),
+/// stopping early and returning `true` on the first token for which `stop` returns `true`.
+priv fn win_ld_flags_scan(ld_flags: Vec<str>, stop: str -> bool) -> bool {
+    for f in ld_flags {
+        if f.starts_with("-Wl,") && f.len() > 4 {
+            let rest = f[4..f.len()].clone()
+            for part in rest.split(",") {
+                if stop(part) { return true }
+            }
+        } else if stop(f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any flag in `ld_flags` (splitting non-empty `-Wl,...` payloads on `,`) matches `pred`.
+priv fn win_ld_flags_any(ld_flags: Vec<str>, pred: str -> bool) -> bool {
+    win_ld_flags_scan(ld_flags, pred)
+}
+
+/// Whether `ld_flags` explicitly supplies `/PDB:` or `-PDB:` (directly, via `-Xlinker`, or
+/// inside `-Wl,...`), opting out of Blood's staged `<stem>.pdb` management.
+pub fn win_ld_flags_has_pdb(ld_flags: Vec<str>) -> bool {
+    win_ld_flags_any(ld_flags, |tok| win_token_is_pdb_flag(tok))
+}
+
+priv fn win_token_subsystem_gui(tok: str) -> Option<bool> {
+    if !ascii_starts_with_ignore_case(tok, "/subsystem:") && !ascii_starts_with_ignore_case(tok, "-subsystem:") {
+        return .None
+    }
+    let val = tok[11..tok.len()]
+    .Some(ascii_eq_ignore_case(val, "windows") || ascii_starts_with_ignore_case(val, "windows,"))
+}
+
+/// Whether the effective (last) `/SUBSYSTEM:` or `-SUBSYSTEM:` flag in `ld_flags` (directly,
+/// via `-Xlinker`, or inside `-Wl,...`) selects `WINDOWS` (case-insensitive, optionally followed
+/// by `,major[.minor]`).
+priv fn win_ld_flags_is_gui_subsystem(ld_flags: Vec<str>) -> bool {
+    let gui = false
+    let _ = win_ld_flags_scan(ld_flags, { tok =>
+        if win_token_subsystem_gui(tok) is .Some(v) { gui = v }
+        false
+    })
+    gui
+}
+
+priv fn win_token_is_entry_flag(tok: str) -> bool {
+    ascii_starts_with_ignore_case(tok, "/entry:")
+        || ascii_starts_with_ignore_case(tok, "-entry:")
+        || ascii_eq_ignore_case(tok, "/noentry")
+        || ascii_eq_ignore_case(tok, "-noentry")
+}
+
+/// Whether `ld_flags` explicitly supplies `/ENTRY:` / `-ENTRY:` or `/NOENTRY` / `-NOENTRY`
+/// (directly, via `-Xlinker`, or inside `-Wl,...`).
+priv fn win_ld_flags_has_entry(ld_flags: Vec<str>) -> bool {
+    win_ld_flags_any(ld_flags, { tok => win_token_is_entry_flag(tok) })
+}
+
+priv fn win_token_is_delayload_flag(tok: str) -> bool {
+    ascii_starts_with_ignore_case(tok, "/delayload:") || ascii_starts_with_ignore_case(tok, "-delayload:")
+}
+
+/// Whether `ld_flags` supplies `/DELAYLOAD:` or `-DELAYLOAD:` (directly, via `-Xlinker`, or
+/// inside `-Wl,...`), requiring MSVC's `delayimp.lib` helper archive at link time.
+pub fn win_ld_flags_has_delayload(ld_flags: Vec<str>) -> bool {
+    win_ld_flags_any(ld_flags, { tok => win_token_is_delayload_flag(tok) })
+}
+
+/// Who owns the `<stem>.pdb` beside a COFF image for profile `p`: Blood on Windows unless
+/// `ld_flags` names one ([[win_ld_flags_has_pdb]]). Blood manages no PDB for other COFF targets,
+/// so it neither publishes nor retires the file.
+pub fn WinPdbMode.for_profile(p: compiler.TargetProfile, ld_flags: Vec<str>) -> WinPdbMode {
+    if p.is_windows() && !win_ld_flags_has_pdb(ld_flags) { .Managed } else { .External }
+}
+
+pub fn windows_pe_stage(out_path: str, kind: LinkKind, pid: i32, nonce: u64, pdb_mode: WinPdbMode) -> WindowsPeStage {
+    let shared = link_is_shared(kind)
+    let parent = path_parent_dir(out_path)
+    let raw_base = path_basename(out_path)
+    let base = if raw_base != "" { raw_base } else if shared { "blood.dll" } else { "blood.exe" }
+    let leaf = link_stage_dir_leaf(.WinPe, pid, nonce)
+    let stage_dir = if parent == "" { leaf } else { path_join_sep(parent, leaf) }
+    let pe_tmp = path_join_sep(stage_dir, base)
+    let stem = windows_pe_stem(base, kind)
+    let pdb_tmp = path_join_sep(stage_dir, "$stem.pdb")
+    let pdb_out = if parent == "" { "$stem.pdb" } else { path_join_sep(parent, "$stem.pdb") }
+    let res_tmp = path_join_sep(stage_dir, "blood-embed.res")
+    let implib_tmp: Option<str> = if shared { .Some(windows_implib_path(out_path, pe_tmp)) } else { Option<str>.None }
+    let implib_out: Option<str> = if shared {
+        .Some(if parent == "" { "$stem.lib" } else { path_join_sep(parent, "$stem.lib") })
+    } else {
+        Option<str>.None
+    }
+    WindowsPeStage { stage_dir, pe_tmp, pdb_tmp, pdb_out, res_tmp, implib_tmp, implib_out, pdb_mode }
+}
+
+/// Discovered Windows `lld-link.exe` executable and MSVC/UCRT/WinSDK/LLVM `/LIBPATH:` search
+/// directories parsed once from `clang.exe -###` and cached beside `cc-identity.v5.cache`.
+@derive(Eq, bind.Pack)
+pub struct WinLldToolchain {
+    lld_link: str
+    lib_paths: Vec<str>
+}
+
+/// Cached result of a `clang.exe -###` direct-`lld-link` probe: either a verified
+/// `WinLldToolchain` or an `Unavailable` negative entry recording at least one confirmed-absent
+/// watch path (`sibling_lld`, `winsdk_root`) so repeated links skip `clang -###` yet
+/// self-invalidate as soon as LLVM or the Windows SDK is installed. An entry with no watch path
+/// is neither written nor honored so it cannot latch permanently.
+@derive(Eq, bind.Pack)
+priv enum WinLldProbe {
+    Available { tc: WinLldToolchain }
+    Unavailable { sibling_lld: str, winsdk_root: str }
+}
+
+@derive(Eq, bind.Pack)
+priv struct WinLldCacheEntry {
+    key: str
+    probe: WinLldProbe
+    priv config_guard: Option<ClangConfigGuard>
+}
+
+priv const WIN_SDK_DEFAULT_LIB_ROOT: str = "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
+
+/// Whether direct `lld-link.exe` invocation is enabled for `BLOOD_WIN_DIRECT_LLD` (`"0"`, `"off"`,
+/// or `"false"` disables it and falls back to `clang.exe -fuse-ld=lld`).
+pub fn win_direct_lld_enabled_from(raw: str) -> bool {
+    let v = ascii_lower(raw.trim())
+    v != "0" && v != "off" && v != "false"
+}
+
+priv struct WinLldEnv {
+    path_env: str,
+    lib: str,
+    libpath: str,
+    vc_install: str,
+    vc_tools: str,
+    win_sdk: str,
+    win_sdk_ver: str,
+    ucrt_sdk: str,
+    ucrt_ver: str,
+    priv no_default_config: str = ""
+}
+
+/// Deterministic BLAKE3 digest of Windows PATH/MSVC/SDK environment variables that influence
+/// `clang.exe -###` library search path discovery.
+priv fn win_lld_env_digest(env: WinLldEnv) -> str {
+    let m = std.bytes.Bytes.new()
+    link_cache_field(mut m, env.path_env)
+    link_cache_field(mut m, env.lib)
+    link_cache_field(mut m, env.libpath)
+    link_cache_field(mut m, env.vc_install)
+    link_cache_field(mut m, env.vc_tools)
+    link_cache_field(mut m, env.win_sdk)
+    link_cache_field(mut m, env.win_sdk_ver)
+    link_cache_field(mut m, env.ucrt_sdk)
+    link_cache_field(mut m, env.ucrt_ver)
+    link_cache_field(mut m, env.no_default_config)
+    blood.digest("blood.win.lld-env.v4", m.view_of()).hex()
+}
+
+priv fn win_lld_cache_key(target: Target, clang_stamp: str, env_digest: str) -> str {
+    "win-lld-link.v4|${target.triple()}|$clang_stamp|$env_digest"
+}
+
+priv fn win_token_is_lld_link(prog: str) -> bool {
+    ascii_eq_ignore_case(strip_exe_suffix(path_basename(prog)), "lld-link")
+}
+
+/// Parse `clang.exe -### --target=... -fuse-ld=lld -fms-runtime-lib=dll NUL` output to extract
+/// the resolved `lld-link` executable path and deduplicated `-libpath:` / `/libpath:` directories.
+priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
+    for raw_line in output.split("\n") {
+        let .Some(tokens) = tokenize_clang_dry_run_line(raw_line) else { continue }
+        if tokens.len() < 2 { continue }
+        if !win_token_is_lld_link(tokens[0]) { continue }
+        let lld_link = tokens[0].clone()
+        let lib_paths: Vec<str> = []
+        let seen = Set.new<str>()
+        for idx in 1..tokens.len() {
+            let tok = tokens[idx]
+            if ascii_starts_with_ignore_case(tok, "-libpath:") || ascii_starts_with_ignore_case(tok, "/libpath:") {
+                let dir = tok[9u64..tok.len].trim()
+                if dir != "" && seen.insert(ascii_lower(dir)) {
+                    lib_paths.push(dir)
+                }
+            }
+        }
+        if lib_paths.len() == 0 { return .None }
+        return .Some(WinLldToolchain { lld_link, lib_paths })
+    }
+    .None
+}
+
+priv fn win_lld_resolve_exe(path: str) -> Option<str> needs { std.os.Libc } {
+    for cand in move exe_name_candidates(path, PathStyle.Windows) {
+        let ok: bool = try { std.os.exists(cand)? } catch { std.os.Errno { .. } => false }
+        if ok { return .Some(move cand) }
+    }
+    .None
+}
+
+/// Minimum Windows SDK + UCRT + MSVC CRT libraries required in discovered `/LIBPATH:` dirs
+/// before accepting a direct `lld-link.exe` toolchain discovery.
+priv const WIN_LLD_REQUIRED_LIBS: [str; 3] = ["kernel32.lib", "ucrt.lib", "msvcrt.lib"]
+
+/// Target CPU architecture of `target` on Windows COFF.
+priv fn win_target_cpu_arch(target: Target) -> Option<std.os.CpuArch> {
+    match target.arch() {
+        compiler.TargetArch.Aarch64 => .Some(std.os.CpuArch.Aarch64)
+        compiler.TargetArch.X86_64 => .Some(std.os.CpuArch.X86_64)
+        compiler.TargetArch.Wasm32 => .None
+    }
+}
+
+/// Whether `target` cross-targets a different CPU architecture than `host_arch`.
+priv fn win_is_cross_arch(target: Target, host_arch: std.os.CpuArch) -> bool {
+    if win_target_cpu_arch(target) is .Some(t_arch) {
+        !t_arch.eq(host_arch)
+    } else {
+        false
+    }
+}
+
+/// Drops any `LIB=...` entry (case-insensitively) from an inherited environment vector so an x64
+/// `vcvars64` `%LIB%` does not mask ARM64 SDK/MSVC lib directories during cross-target probing.
+priv fn win_env_without_lib(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(env.len())
+    for entry in env {
+        if ascii_starts_with_ignore_case(entry, "lib=") {
+            continue
+        }
+        out.push(entry.clone())
+    }
+    out
+}
+
+priv fn win_lld_dir_has_lib(dir: str, lib_name: str) -> bool needs { std.os.Libc } {
+    let p = path_join_sep(dir, lib_name)
+    try { std.os.exists(p)? } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether `lib_paths` contains every required base Windows library (`kernel32.lib`, `ucrt.lib`,
+/// `msvcrt.lib`).
+priv fn win_lld_lib_paths_have_required(lib_paths: Vec<str>) -> bool needs { std.os.Libc } {
+    for req in WIN_LLD_REQUIRED_LIBS {
+        let found = for d in lib_paths {
+            if win_lld_dir_has_lib(d, req) {
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn win_lld_toolchain_valid_on_disk(tc: WinLldToolchain) -> bool needs { std.os.Libc } {
+    if tc.lld_link == "" || tc.lib_paths.len() == 0 { return false }
+    let has_lld: bool = try { std.os.exists(tc.lld_link)? } catch { std.os.Errno { .. } => false }
+    if !has_lld { return false }
+    for d in tc.lib_paths {
+        let ok: bool = try { std.os.exists(d)? } catch { std.os.Errno { .. } => false }
+        if !ok { return false }
+    }
+    win_lld_lib_paths_have_required(tc.lib_paths)
+}
+
+priv fn win_lld_cache_path(cache_dir: str, target: Target) -> str {
+    toolchain_derived_cache_path(cache_dir, "win-lld-link-${sanitize_triple(target.triple())}.cache")
+}
+
+/// Whether `path` is confirmed absent on disk (`false` when empty, present, or failing with a
+/// non-`ENOENT` error so unreadable or transient states never latch a negative cache entry).
+priv fn win_lld_path_absent(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    try { !std.os.exists(path)? } catch { std.os.Errno { code } => code == std.os.ENOENT }
+}
+
+/// Build an `Unavailable` negative cache entry only when at least one confirmed-absent watch path
+/// can self-invalidate it once LLVM or the Windows SDK appears. Returns `None` when no path is
+/// provably absent; when `lld_found` is already true (e.g. `lld-link.exe` was resolved outside
+/// `resolved_cc`'s directory), skips watching the unrelated sibling path.
+priv fn win_lld_unavailable_probe(resolved_cc: str, win_sdk_dir: str, lld_found: bool) -> Option<WinLldProbe> needs { std.os.Libc } {
+    let sibling_lld = if lld_found {
+        ""
+    } else {
+        let cc_dir = path_parent_dir(resolved_cc)
+        let cand_lld = if cc_dir != "" { path_join_sep(cc_dir, "lld-link.exe") } else { "" }
+        if win_lld_path_absent(cand_lld) { cand_lld } else { "" }
+    }
+    let trimmed_sdk = trim_trailing_seps(win_sdk_dir.trim())
+    let cand_sdk = if trimmed_sdk != "" { path_join_sep(trimmed_sdk, "Lib") } else { WIN_SDK_DEFAULT_LIB_ROOT.clone() }
+    let winsdk_root = if win_lld_path_absent(cand_sdk) { cand_sdk } else { "" }
+    if sibling_lld == "" && winsdk_root == "" { return .None }
+    .Some(WinLldProbe.Unavailable { sibling_lld, winsdk_root })
+}
+
+priv fn win_lld_cache_read(cache_path: str, key: str) -> Option<WinLldProbe> needs { std.os.Libc } {
+    let .Some(entry) = toolchain_cache_read<WinLldCacheEntry>(cache_path) else { return .None }
+    if entry.key != key { return .None }
+    let .Some(g) = entry.config_guard.clone() else { return .None }
+    let .Ok(.Some(cur)) = (try g.revalidate()) else { return .None }
+    if !(cur is .Absent) { return .None }
+    match entry.probe {
+        WinLldProbe.Available { tc } => {
+            if !win_lld_toolchain_valid_on_disk(tc) { return .None }
+            .Some(WinLldProbe.Available { tc })
+        }
+        WinLldProbe.Unavailable { sibling_lld, winsdk_root } => {
+            if sibling_lld == "" && winsdk_root == "" { return .None }
+            if sibling_lld != "" && !win_lld_path_absent(sibling_lld) { return .None }
+            if winsdk_root != "" && !win_lld_path_absent(winsdk_root) { return .None }
+            .Some(WinLldProbe.Unavailable { sibling_lld, winsdk_root })
+        }
+    }
+}
+
+priv fn win_lld_cache_write(
+    cache_path: str, key: str, probe: WinLldProbe,
+    config_guard: Option<ClangConfigGuard>,
+) -> bool needs { std.os.Libc } {
+    let entry = WinLldCacheEntry {
+        key: key.clone(),
+        probe: probe.clone(),
+        config_guard: config_guard.clone(),
+    }
+    toolchain_cache_write<WinLldCacheEntry>(cache_path, entry)
+}
+
+priv enum WinLldProbeAttempt {
+    Found { tc: WinLldToolchain, config_guard: Option<ClangConfigGuard> }
+    Missing { lld_found: bool, config_guard: Option<ClangConfigGuard> }
+    Incomplete
+    SpawnFailed
+}
+
+priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAttempt needs { std.os.Libc } {
+    let pre = clang_config_pre_probe(cc_prog)
+    let cmd = std.sys.command(cc_prog)
+    std.sys.arg(mut cmd, "-###")
+    std.sys.arg(mut cmd, "-v")
+    let tf = link_effective_target_flag(target)
+    if tf != "" { std.sys.arg(mut cmd, tf) }
+    std.sys.arg(mut cmd, "-fuse-ld=lld")
+    std.sys.arg(mut cmd, "-fms-runtime-lib=dll")
+    std.sys.arg(mut cmd, "NUL")
+    let base_env = cc_scrubbed_env()
+    cmd.env = if std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu()) {
+        .Some(win_env_without_lib(base_env))
+    } else {
+        .Some(base_env)
+    }
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return WinLldProbeAttempt.SpawnFailed }
+    }
+    if exit_code(out.status) != 0 { return WinLldProbeAttempt.Missing { lld_found: false, config_guard: .None } }
+    let combined = "${out.stdout}\n${out.stderr}"
+    let cfg = clang_config_probe_from_output(cc_prog, combined, pre)
+    if !(cfg.state is .Absent) { return WinLldProbeAttempt.Incomplete }
+    let .Some(parsed) = parse_win_clang_dry_run(combined) else {
+        return WinLldProbeAttempt.Missing { lld_found: false, config_guard: cfg.guard.clone() }
+    }
+    let .Some(lld_link) = win_lld_resolve_exe(parsed.lld_link) else {
+        return WinLldProbeAttempt.Missing { lld_found: false, config_guard: cfg.guard.clone() }
+    }
+    let lib_paths = existing_unique_dirs(parsed.lib_paths)
+    if lib_paths.len() == 0 {
+        return WinLldProbeAttempt.Missing { lld_found: true, config_guard: cfg.guard.clone() }
+    }
+    // When lld-link.exe and non-empty lib_paths exist (e.g. x64 SDK is installed) but target-arch
+    // CRT/SDK libs such as VC.Tools.ARM64 are absent, skip writing a permanent Unavailable cache
+    // entry so installing the missing component takes effect immediately.
+    if !win_lld_lib_paths_have_required(lib_paths) { return WinLldProbeAttempt.Incomplete }
+    WinLldProbeAttempt.Found { tc: WinLldToolchain { lld_link, lib_paths }, config_guard: cfg.guard }
+}
+
+pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
+    let path_env = env_text("PATH")
+    let win_sdk_dir = env_text("WindowsSdkDir")
+    let style = host_path_style()
+    let extra = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
+    let resolved = link_resolve_cc_path_in(cc_prog, path_env, extra, style)
+    let before: Option<str> = if resolved is .Some(p) { link_file_stamp(p) } else { .None }
+    let cross_arch = std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu())
+    let env = WinLldEnv {
+        path_env,
+        lib: if cross_arch { "" } else { env_text("LIB") },
+        libpath: env_text("LIBPATH"),
+        vc_install: env_text("VCINSTALLDIR"),
+        vc_tools: env_text("VCToolsInstallDir"),
+        win_sdk: win_sdk_dir,
+        win_sdk_ver: env_text("WindowsSDKVersion"),
+        ucrt_sdk: env_text("UniversalCRTSdkDir"),
+        ucrt_ver: env_text("UCRTVersion"),
+        no_default_config: if clang_default_config_disabled() { "1" } else { "0" },
+    }
+    let env_dig = win_lld_env_digest(env)
+    let cache_path = win_lld_cache_path(cache_dir, target)
+    if before is .Some(stamp) {
+        let key = win_lld_cache_key(target, stamp, env_dig)
+        match win_lld_cache_read(cache_path, key) {
+            .Some(WinLldProbe.Available { tc }) => return .Some(tc)
+            .Some(WinLldProbe.Unavailable { .. }) => return .None
+            .None => ()
+        }
+    }
+    match probe_win_lld_toolchain(cc_prog, target) {
+        WinLldProbeAttempt.Found { tc: probed, config_guard } => {
+            let cacheable = config_guard is .Some(_)
+            if cacheable && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
+                let key = win_lld_cache_key(target, b, env_dig)
+                let _ = win_lld_cache_write(
+                    cache_path, key, WinLldProbe.Available { tc: probed.clone() }, config_guard,
+                )
+            }
+            .Some(probed)
+        }
+        WinLldProbeAttempt.Missing { lld_found, config_guard } => {
+            let cacheable = config_guard is .Some(_)
+            if cacheable && resolved is .Some(p) && before is .Some(b) && link_file_stamp(p) is .Some(a) && a == b {
+                if win_lld_unavailable_probe(p, env.win_sdk, lld_found) is .Some(probe) {
+                    let key = win_lld_cache_key(target, b, env_dig)
+                    let _ = win_lld_cache_write(cache_path, key, probe, config_guard)
+                }
+            }
+            .None
+        }
+        WinLldProbeAttempt.Incomplete | WinLldProbeAttempt.SpawnFailed => .None
+    }
+}
+
+priv fn win_lld_lib_arg(lib: str) -> str {
+    if lib.starts_with(":") && lib.len() > 1 { return lib[1u64..lib.len()].clone() }
+    if ascii_ends_with_ignore_case(lib, ".lib") { return lib.clone() }
+    "$lib.lib"
+}
+
+priv fn win_lld_machine_flag(target: Target) -> Option<str> {
+    match win_target_cpu_arch(target) {
+        .Some(std.os.CpuArch.Aarch64) => .Some("/MACHINE:ARM64")
+        .Some(std.os.CpuArch.X86_64) => .Some("/MACHINE:X64")
+        .None => .None
+    }
+}
+
+priv fn win_lld_is_machine_flag(arg: str) -> bool {
+    ascii_starts_with_ignore_case(arg, "/machine:") || ascii_starts_with_ignore_case(arg, "-machine:")
+}
+
+priv fn win_lld_is_flag_or_rsp(arg: str) -> bool {
+    arg.starts_with("@") || arg.starts_with("-") || arg.starts_with("/")
+}
+
+/// Translate a Windows `clang.exe` link argv into a direct `lld-link.exe` argv, adding
+/// `--rsp-quoting=posix`, `/NOLOGO`, `/DEFAULTLIB:oldnames`, explicit `/MACHINE:ARM64` /
+/// `/MACHINE:X64`, and cached `/LIBPATH:` dirs.
+/// Only the caller's own response-file token `own_rsp` (with a non-empty path) at index 0 is kept;
+/// any other `@...` token (including `own_rsp` repeated later via `ld_flags`), any `-Wl,` segment
+/// or paired `-o` / `-o<path>` / `-Xlinker` / `-L` operand starting with `@`, any empty paired
+/// `-o` or empty/flag-like paired `-L` operand, and any `-l` library resolving to a token starting
+/// with `@`, `-`, or `/` returns `None`.
+/// Returns `None` if an unrecognized clang-only driver flag appears so the caller falls back
+/// cleanly to `clang.exe`.
+priv fn translate_win_clang_argv_to_lld(clang_argv: Vec<str>, own_rsp: str, target: Target, lib_paths: Vec<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = ["--rsp-quoting=posix", "/NOLOGO", "/DEFAULTLIB:oldnames"]
+    let seen_libpaths = Set.new<str>()
+    let saw_out = false
+    let saw_machine = false
+    let i: u64 = 0
+    while i < clang_argv.len() {
+        let a = clang_argv[i]
+        if a == "" { i = i + 1u64; continue }
+        if a.starts_with("@") {
+            if i == 0 && a == own_rsp && a.len() > 1 {
+                out.push(a.clone())
+                i = i + 1u64
+                continue
+            }
+            return .None
+        }
+        if a == "-o" {
+            if i + 1u64 >= clang_argv.len() { return .None }
+            let out_path = clang_argv[i + 1u64]
+            if out_path == "" || out_path.starts_with("@") { return .None }
+            out.push("/OUT:${out_path}")
+            saw_out = true
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("-o") && a.len() > 2 {
+            let out_path = a[2u64..a.len()]
+            if out_path.starts_with("@") { return .None }
+            out.push("/OUT:${out_path}")
+            saw_out = true
+            i = i + 1u64
+            continue
+        }
+        if a.starts_with("--target=") {
+            i = i + 1u64
+            continue
+        }
+        if a == "-fms-runtime-lib=dll" || a == "-fuse-ld=lld" {
+            i = i + 1u64
+            continue
+        }
+        if a == "-shared" {
+            out.push("/DLL")
+            i = i + 1u64
+            continue
+        }
+        if a.starts_with("-Wl,") {
+            let rest = a[4u64..a.len()].clone()
+            if rest == "" { return .None }
+            for part in rest.split(",") {
+                if part != "" {
+                    if part.starts_with("@") { return .None }
+                    if win_lld_is_machine_flag(part) { saw_machine = true }
+                    out.push(part.clone())
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if a == "-Xlinker" {
+            if i + 1u64 >= clang_argv.len() { return .None }
+            let val = clang_argv[i + 1u64]
+            if val.starts_with("@") { return .None }
+            if win_lld_is_machine_flag(val) { saw_machine = true }
+            out.push(val.clone())
+            i = i + 2u64
+            continue
+        }
+        if a == "-L" {
+            if i + 1u64 >= clang_argv.len() { return .None }
+            let dir = clang_argv[i + 1u64]
+            if dir == "" || dir.starts_with("@") || dir.starts_with("-") { return .None }
+            if seen_libpaths.insert(ascii_lower(dir)) {
+                out.push("/LIBPATH:$dir")
+            }
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("-L") && a.len() > 2 {
+            let dir = a[2u64..a.len()]
+            if seen_libpaths.insert(ascii_lower(dir)) {
+                out.push("/LIBPATH:$dir")
+            }
+            i = i + 1u64
+            continue
+        }
+        if a == "-l" {
+            if i + 1u64 >= clang_argv.len() { return .None }
+            let lib = clang_argv[i + 1u64]
+            if lib == "" || link_is_reserved_l_flag("-l$lib") { return .None }
+            let arg = win_lld_lib_arg(lib)
+            if win_lld_is_flag_or_rsp(arg) { return .None }
+            out.push(arg)
+            i = i + 2u64
+            continue
+        }
+        if a.starts_with("-l") && a.len() > 2 {
+            if link_is_reserved_l_flag(a) { return .None }
+            let lib = a[2u64..a.len()].clone()
+            let arg = win_lld_lib_arg(lib)
+            if win_lld_is_flag_or_rsp(arg) { return .None }
+            out.push(arg)
+            i = i + 1u64
+            continue
+        }
+        if a.starts_with("/") || !a.starts_with("-") {
+            if ascii_starts_with_ignore_case(a, "/libpath:") && a.len() > 9 {
+                let dir = a[9u64..a.len()]
+                if seen_libpaths.insert(ascii_lower(dir)) {
+                    out.push(a.clone())
+                }
+            } else {
+                if win_lld_is_machine_flag(a) { saw_machine = true }
+                out.push(a.clone())
+            }
+            i = i + 1u64
+            continue
+        }
+        return .None
+    }
+    if !saw_out { return .None }
+    if !saw_machine {
+        if win_lld_machine_flag(target) is .Some(mflag) {
+            out.push(mflag)
+        }
+    }
+    for dir in lib_paths {
+        if dir != "" && seen_libpaths.insert(ascii_lower(dir)) {
+            out.push("/LIBPATH:$dir")
+        }
+    }
+    .Some(out)
+}
+
+/// Direct `lld-link.exe` argv for a Windows `LinkPlan`, built from `link_argv` and cached
+/// MSVC/SDK `/LIBPATH:` directories. Returns `None` for non-Windows targets or when any
+/// package `ld_flags` entry requires the `clang.exe` driver.
+pub fn link_win_lld_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lib_paths: Vec<str>) -> Option<Vec<str>> {
+    // link_argv wraps a leading @ in tmp to ./@ via safe_arg_path for Clang, so check raw tmp here.
+    if !plan.target.is_windows() || lib_paths.len() == 0 || tmp == "" || tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return .None }
+    let clang_argv = link_argv(plan, inputs, rsp, tmp, LinkLld.Absent)
+    translate_win_clang_argv_to_lld(clang_argv, "@${rsp}", plan.target, lib_paths)
+}

@@ -1,0 +1,1773 @@
+/// RFC 9114 HTTP/3 + RFC 9204 QPACK protocol state machine (`State.with_key` is capability-free; `State.new` requires `std.sys.Random`).
+///
+/// Shared identically by sans-I/O `Connection`, live UDP `Client`, and multi-connection `Server`,
+/// and directly testable against raw byte streams and malformed inputs without QUIC FFI.
+namespace http.h3
+
+priv const BUF_POOL_SMALL_MAX: u64 = 64u64
+priv const BUF_POOL_SMALL_CAP: u64 = 8_192u64
+priv const BUF_POOL_LARGE_MAX: u64 = 8u64
+priv const BUF_POOL_MAX_CAP: u64 = 131_072u64
+priv const BUF_POOL_MAX_BYTES: u64 = 524_288u64
+priv const ZERO_COPY_MIN_CHUNK: u64 = 16_384u64
+priv const BLOCKED_TAIL_MAX: u64 = 1_048_576u64
+
+/// Transport-level control actions emitted by `State` for the owning QUIC wrapper to execute.
+@derive(Eq, Show)
+pub enum TransportAction {
+    ResetStream { stream_id: quic.StreamId, error_code: u64 },
+    StopSending { stream_id: quic.StreamId, error_code: u64 },
+    CloseConn { error_code: u64, reason: str },
+}
+
+@derive(Copy, Eq, Show)
+priv enum UniKind {
+    Identifying,
+    Control,
+    Push,
+    QpackEncoder,
+    QpackDecoder,
+    Ignored,
+}
+
+priv struct PeerUni {
+    kind: UniKind,
+    id_buf: std.bytes.Bytes,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReqPhase {
+    AwaitHeaders,
+    Body,
+    TrailersDone,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DatagramAssoc {
+    Disallowed,
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FrameMode {
+    NeedHeader,
+    InData { rem: u64 },
+    InHeaders { rem: u64 },
+    InSkip { rem: u64 },
+    InPushPromiseHead { rem_payload: u64, rem_id: u64 },
+}
+
+priv struct ReqStream {
+    phase: ReqPhase = .AwaitHeaders,
+    mode: FrameMode = .NeedHeader,
+    hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    payload_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    blocked_headers: Option<std.bytes.Bytes> = .None,
+    blocked_ric: u64 = 0u64,
+    expected_cl: Option<u64> = .None,
+    body_received: u64 = 0u64,
+    is_head: bool = false,
+    request_headers_seen: bool = false,
+    datagram: DatagramAssoc = .Disallowed,
+    no_body_status: bool = false,
+    rx_fin: bool = false,
+    tx_fin: bool = false,
+    has_dynamic_ref: bool = false,
+    aborted: bool = false,
+}
+
+priv struct CriticalTxBuf {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    head: u64 = 0u64,
+}
+
+priv fn critical_tx_new() -> CriticalTxBuf {
+    CriticalTxBuf {}
+}
+
+priv fn critical_tx_len(q: CriticalTxBuf) -> u64 {
+    q.buf.len() - q.head
+}
+
+priv fn critical_tx_is_empty(q: CriticalTxBuf) -> bool {
+    q.head >= q.buf.len()
+}
+
+priv fn critical_tx_view(q: CriticalTxBuf) -> [u8] {
+    q.buf.view_of()[q.head..q.buf.len()]
+}
+
+priv fn critical_tx_clear(mut q: CriticalTxBuf) {
+    q.buf.clear()
+    q.head = 0u64
+}
+
+priv fn critical_tx_prepend(mut q: CriticalTxBuf, move prefix: std.bytes.Bytes) {
+    let out: std.bytes.Bytes = prefix
+    out.push_bytes(critical_tx_view(q))
+    q.buf = move out
+    q.head = 0u64
+}
+
+priv fn critical_tx_advance(mut q: CriticalTxBuf, n: u64) {
+    if n >= critical_tx_len(q) {
+        critical_tx_clear(mut q)
+        return
+    }
+    q.head += n
+    let left: u64 = q.buf.len() - q.head
+    if q.head >= left {
+        q.buf.copy_within(0u64, q.head, left)
+        q.buf.truncate(left)
+        q.head = 0u64
+    }
+}
+
+priv struct PendingTx {
+    buf: std.bytes.Bytes,
+    offset: u64,
+    fin: bool,
+}
+
+/// Pure HTTP/3 connection protocol state machine (RFC 9114 + RFC 9204 + RFC 9297).
+///
+/// `State.new` draws a 128-bit `std.crypto.SipKey` from `std.sys.Random` for its
+/// `std.SecureMap` tables and `QpackEncoder`; `State.with_key` is pure and infallible
+/// with an explicit key.
+pub struct State {
+    priv role: Role,
+    priv config: Config,
+    priv local_streams_ready: bool = false,
+    priv local_ctrl_stream: Option<quic.StreamId> = .None,
+    priv local_qpack_enc_stream: Option<quic.StreamId> = .None,
+    priv local_qpack_dec_stream: Option<quic.StreamId> = .None,
+    priv peer_ctrl_stream: Option<u64> = .None,
+    priv peer_qpack_enc_stream: Option<u64> = .None,
+    priv peer_qpack_dec_stream: Option<u64> = .None,
+    priv peer_settings: Option<Settings> = .None,
+    priv peer_unis: std.SecureMap<u64, PeerUni>,
+    priv ctrl_mode: FrameMode = .NeedHeader,
+    priv ctrl_hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv ctrl_payload_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv ctrl_frame_type: u64 = 0u64,
+    priv ctrl_got_settings: bool = false,
+    priv qpack_enc: QpackEncoder,
+    priv qpack_dec: QpackDecoder,
+    priv local_goaway_id: Option<u64> = .None,
+    priv peer_goaway_id: Option<u64> = .None,
+    priv peer_max_push_id: Option<u64> = .None,
+    priv max_accepted_bidi_id: Option<u64> = .None,
+    priv streams: std.SecureMap<u64, ReqStream>,
+    priv blocked_streams: Vec<u64> = [],
+    priv ctrl_tx: CriticalTxBuf = critical_tx_new(),
+    priv qpack_enc_tx: CriticalTxBuf = critical_tx_new(),
+    priv qpack_dec_tx: CriticalTxBuf = critical_tx_new(),
+    priv pending_tx: std.SecureMap<u64, PendingTx>,
+    priv actions: Vec<TransportAction> = [],
+    priv action_head: u64 = 0u64,
+    priv events: Vec<Event> = [],
+    priv event_head: u64 = 0u64,
+    priv qpack_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64),
+    priv frame_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64),
+    priv buf_pool_small: Vec<std.bytes.Bytes> = [],
+    priv buf_pool_large: Vec<std.bytes.Bytes> = [],
+    priv buf_pool_bytes: u64 = 0u64,
+    priv closed_err: Option<(u64, str)> = .None,
+    priv closed_event_emitted: bool = false,
+    priv in_pending_drain: bool = false,
+}
+
+/// Creates a new HTTP/3 protocol `State` for `role` and `config`, drawing a single 128-bit
+/// `std.crypto.SipKey` from `std.sys.Random` to seed its internal `std.SecureMap` tables and
+/// `QpackEncoder`.
+///
+/// For capability-free deterministic tests or caller-managed keys, use `State.with_key`.
+pub fn State.new(role: Role, config: Config) -> State needs { std.sys.Random } fails { Error } {
+    State.with_key(h3_random_sip_key()?, role, config)
+}
+
+/// Creates a new HTTP/3 protocol `State` for `role` and `config` seeded with an explicit
+/// `std.crypto.SipKey` (pure and infallible).
+pub fn State.with_key(key: std.crypto.SipKey, role: Role, config: Config) -> State {
+    State {
+        role,
+        config: config.clone(),
+        peer_unis: std.SecureMap.with_key<u64, PeerUni>(key),
+        streams: std.SecureMap.with_key<u64, ReqStream>(key),
+        pending_tx: std.SecureMap.with_key<u64, PendingTx>(key),
+        qpack_enc: QpackEncoder.with_key(key, 0u64, 0u64, config.huffman_encode),
+        qpack_dec: QpackDecoder.new(
+            config.settings.qpack_max_table_capacity,
+            config.settings.qpack_blocked_streams,
+            config.settings.max_field_section_size,
+            config.max_header_fields,
+        ),
+    }
+}
+
+pub fn State.role(s: State) -> Role { s.role }
+pub fn State.config(s: State) -> Config { s.config.clone() }
+pub fn State.peer_settings(s: State) -> Option<Settings> { s.peer_settings }
+pub fn State.local_streams_ready(s: State) -> bool { s.local_streams_ready }
+pub fn State.peer_goaway_id(s: State) -> Option<u64> { s.peer_goaway_id }
+pub fn State.local_goaway_id(s: State) -> Option<u64> { s.local_goaway_id }
+pub fn State.is_protocol_closed(s: State) -> bool { s.closed_err is .Some(_) }
+
+priv fn State.ensure_open(s: State) fails { Error } {
+    if s.closed_err is .Some((code, reason)) {
+        fail Error.Closed { is_application: true, code, reason: reason.clone() }
+    }
+}
+
+/// Returns true if both endpoints negotiated RFC 9297 HTTP/3 datagrams.
+pub fn State.datagrams_enabled(s: State) -> bool {
+    if !s.config.settings.enable_datagram { return false }
+    match s.peer_settings {
+        .Some(ps) => ps.enable_datagram,
+        .None => false,
+    }
+}
+
+/// Registers the three locally opened unidirectional streams and queues opening stream types
+/// plus the mandatory initial `SETTINGS` frame on the local control stream.
+pub fn State.init_local_streams(
+    mut s: State,
+    ctrl: quic.StreamId,
+    qpack_enc: quic.StreamId,
+    qpack_dec: quic.StreamId,
+) fails { Error } {
+    s.ensure_open()?
+    if s.local_streams_ready { return }
+
+    // Control stream: stream type 0x00 + SETTINGS frame (RFC 9114 §6.2.1)
+    let ctrl_prefix = std.bytes.Bytes.new()
+    let _ = varint_enc(STREAM_CONTROL, mut ctrl_prefix)?
+    let _ = encode_settings_frame(s.config.settings, s.config.send_grease, mut ctrl_prefix)?
+    // QPACK encoder stream: stream type 0x02 (RFC 9204 §4.2)
+    let enc_prefix = std.bytes.Bytes.new()
+    let _ = varint_enc(STREAM_QPACK_ENCODER, mut enc_prefix)?
+    // QPACK decoder stream: stream type 0x03 (RFC 9204 §4.2)
+    let dec_prefix = std.bytes.Bytes.new()
+    let _ = varint_enc(STREAM_QPACK_DECODER, mut dec_prefix)?
+
+    let limit: u64 = s.config.max_control_tx_buf
+    if ctrl_prefix.len() + critical_tx_len(s.ctrl_tx) > limit
+        || enc_prefix.len() + critical_tx_len(s.qpack_enc_tx) > limit
+        || dec_prefix.len() + critical_tx_len(s.qpack_dec_tx) > limit
+    {
+        s.fail_critical_tx_overflow()
+        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+    }
+    critical_tx_prepend(mut s.ctrl_tx, move ctrl_prefix)
+    critical_tx_prepend(mut s.qpack_enc_tx, move enc_prefix)
+    critical_tx_prepend(mut s.qpack_dec_tx, move dec_prefix)
+
+    s.local_ctrl_stream = .Some(ctrl)
+    s.local_qpack_enc_stream = .Some(qpack_enc)
+    s.local_qpack_dec_stream = .Some(qpack_dec)
+    s.local_streams_ready = true
+}
+
+/// Records a connection-level HTTP/3 error and queues `TransportAction.CloseConn`.
+priv fn State.fail_conn(mut s: State, code: u64, reason: str) {
+    if s.closed_err is .Some(_) { return }
+    s.closed_err = .Some((code, reason.clone()))
+    s.actions.clear()
+    s.action_head = 0u64
+    s.actions.push(.CloseConn { error_code: code, reason: reason.clone() })
+}
+
+priv fn state_fail_conn(mut s: State, code: u64, reason: str) {
+    s.fail_conn(code, reason)
+}
+
+priv fn State.fail_critical_tx_overflow(mut s: State) {
+    s.fail_conn(ERR_EXCESSIVE_LOAD, "critical stream TX buffer exceeded limit")
+    critical_tx_clear(mut s.ctrl_tx)
+    critical_tx_clear(mut s.qpack_enc_tx)
+    critical_tx_clear(mut s.qpack_dec_tx)
+}
+
+priv fn State.enforce_critical_tx_limit(mut s: State) -> bool {
+    let limit: u64 = s.config.max_control_tx_buf
+    if critical_tx_len(s.ctrl_tx) > limit || critical_tx_len(s.qpack_enc_tx) > limit || critical_tx_len(s.qpack_dec_tx) > limit {
+        s.fail_critical_tx_overflow()
+        return false
+    }
+    true
+}
+
+/// Returns a consumed `Event.Data` buffer to this state machine's bounded two-tier recycle pool
+/// (small `<= 8 KiB` up to 64 buffers, large `<= 128 KiB` up to 8 buffers, total `<= 512 KiB`)
+/// to avoid steady-state per-chunk heap allocations.
+pub fn State.recycle_buf(mut s: State, move buf: std.bytes.Bytes) {
+    let cap = buf.cap()
+    if cap == 0u64 || cap > BUF_POOL_MAX_CAP || s.buf_pool_bytes + cap > BUF_POOL_MAX_BYTES {
+        return
+    }
+    buf.clear()
+    if cap <= BUF_POOL_SMALL_CAP {
+        if s.buf_pool_small.len() < BUF_POOL_SMALL_MAX {
+            s.buf_pool_bytes += cap
+            s.buf_pool_small.push(move buf)
+        }
+    } else if s.buf_pool_large.len() < BUF_POOL_LARGE_MAX {
+        s.buf_pool_bytes += cap
+        s.buf_pool_large.push(move buf)
+    }
+}
+
+priv fn State.take_pooled_buf(mut s: State, min_cap: u64) -> std.bytes.Bytes {
+    if min_cap <= BUF_POOL_SMALL_CAP {
+        match (try s.buf_pool_small.pop()) {
+            .Ok(b) => {
+                let cap = b.cap()
+                s.buf_pool_bytes = if s.buf_pool_bytes >= cap { s.buf_pool_bytes - cap } else { 0u64 }
+                b.clear()
+                if cap < min_cap { b.reserve(min_cap) }
+                return b
+            }
+            .Err(_) => return std.bytes.Bytes.with_capacity(min_cap),
+        }
+    }
+    match (try s.buf_pool_large.pop()) {
+        .Ok(b) => {
+            let cap = b.cap()
+            s.buf_pool_bytes = if s.buf_pool_bytes >= cap { s.buf_pool_bytes - cap } else { 0u64 }
+            b.clear()
+            if cap < min_cap { b.reserve(min_cap) }
+            b
+        }
+        .Err(_) => std.bytes.Bytes.with_capacity(min_cap),
+    }
+}
+
+priv fn State.drop_blocked_stream(mut s: State, raw: u64) {
+    let i: u64 = 0u64
+    while i < s.blocked_streams.len() {
+        if s.blocked_streams[i] == raw {
+            match (try s.blocked_streams.swap_remove(i)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Finalizes an already-removed or absent aborted stream once critical TX budget passes.
+/// Inserts an aborted tombstone while `!rx_fin`, queues `ResetStream` and `StopSending`, and
+/// returns `true` when the stream abort was recorded (not suppressed by overflow/closure).
+priv fn State.finish_abort_stream(mut s: State, sid: quic.StreamId, rx_fin: bool, code: u64) -> bool {
+    if !s.enforce_critical_tx_limit() || s.closed_err is .Some(_) { return false }
+    if !rx_fin {
+        s.streams.insert(sid.raw(), ReqStream { aborted: true })
+    }
+    s.actions.push(.ResetStream { stream_id: sid, error_code: code })
+    s.actions.push(.StopSending { stream_id: sid, error_code: code })
+    true
+}
+
+priv fn State.abort_active_stream(
+    mut s: State,
+    sid: quic.StreamId,
+    mut st: ReqStream,
+    fin: bool,
+    code: u64,
+    emit_event: bool,
+) {
+    let raw = sid.raw()
+    let unfinished: bool = !st.rx_fin
+    if st.aborted {
+        if fin {
+            st.rx_fin = true
+            let _ = s.streams.remove(raw)
+        } else if !st.rx_fin {
+            s.streams.insert(raw, ReqStream { aborted: true })
+        }
+        return
+    }
+    s.drop_blocked_stream(raw)
+    let _ = s.pending_tx.remove(raw)
+    if s.closed_err is .None
+        && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
+            || (unfinished && s.config.settings.qpack_max_table_capacity > 0u64))
+    {
+        s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+    }
+    st.has_dynamic_ref = false
+    st.blocked_headers = .None
+    st.payload_buf.clear()
+    st.aborted = true
+    if fin {
+        st.rx_fin = true
+    }
+    if s.finish_abort_stream(sid, st.rx_fin, code) && emit_event {
+        s.events.push(.StreamReset { stream_id: sid, error_code: code })
+    }
+}
+
+priv fn State.abort_untracked_stream(mut s: State, sid: quic.StreamId, fin: bool, code: u64) {
+    let raw = sid.raw()
+    s.drop_blocked_stream(raw)
+    let _ = s.pending_tx.remove(raw)
+    if s.closed_err is .None && sid.is_bidirectional() && s.config.settings.qpack_max_table_capacity > 0u64 {
+        s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+    }
+    let _ = s.finish_abort_stream(sid, fin, code)
+}
+
+/// Aborts a single request stream with `RESET_STREAM` + `STOP_SENDING`.
+priv fn State.abort_stream(mut s: State, sid: quic.StreamId, code: u64) {
+    let raw = sid.raw()
+    if s.streams.remove(raw) is .Some(st) {
+        let fin = st.rx_fin
+        s.abort_active_stream(sid, mut st, fin, code, false)
+    } else {
+        s.abort_untracked_stream(sid, true, code)
+    }
+}
+
+/// Releases any remaining per-stream state once the underlying QUIC stream has fully closed.
+pub fn State.on_stream_closed(mut s: State, stream_id: quic.StreamId) {
+    let raw = stream_id.raw()
+    if stream_id.is_bidirectional() {
+        let _ = s.pending_tx.remove(raw)
+        if s.streams.remove(raw) is .Some(st) {
+            let keep_blocked = !st.aborted && st.blocked_headers is .Some(_) && st.rx_fin
+            if keep_blocked {
+                st.tx_fin = true
+                s.streams.insert(raw, move st)
+                return
+            }
+            if s.closed_err is .None && !st.aborted
+                && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
+                    || (!st.rx_fin && s.config.settings.qpack_max_table_capacity > 0u64))
+            {
+                s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+                let _ = s.enforce_critical_tx_limit()
+            }
+        }
+        s.drop_blocked_stream(raw)
+    } else if !s.is_peer_critical_stream(raw) {
+        let _ = s.peer_unis.remove(raw)
+    }
+}
+
+/// Pops the next queued HTTP/3 `Event` in FIFO order.
+pub fn State.next_event(mut s: State) -> Option<Event> {
+    if s.event_head >= s.events.len() {
+        if s.events.len() > 0u64 {
+            s.events.clear()
+            s.event_head = 0u64
+        }
+        return .None
+    }
+    let idx = s.event_head
+    s.event_head += 1u64
+    let ev = std.mem.replace(mut s.events[idx], .Closed { is_application: true, code: 0u64 })
+    if s.event_head >= s.events.len() {
+        s.events.clear()
+        s.event_head = 0u64
+    } else if s.event_head >= 64u64 && s.event_head * 2u64 >= s.events.len() {
+        s.events.drop_front(s.event_head)
+        s.event_head = 0u64
+    }
+    .Some(ev)
+}
+
+/// Pops the next queued `TransportAction` in FIFO order.
+pub fn State.next_action(mut s: State) -> Option<TransportAction> {
+    if s.action_head >= s.actions.len() {
+        if s.actions.len() > 0u64 {
+            s.actions.clear()
+            s.action_head = 0u64
+        }
+        return .None
+    }
+    let idx = s.action_head
+    s.action_head += 1u64
+    let act = std.mem.replace(mut s.actions[idx], .CloseConn { error_code: 0u64, reason: "" })
+    if s.action_head >= s.actions.len() {
+        s.actions.clear()
+        s.action_head = 0u64
+    } else if s.action_head >= 64u64 && s.action_head * 2u64 >= s.actions.len() {
+        s.actions.drop_front(s.action_head)
+        s.action_head = 0u64
+    }
+    .Some(act)
+}
+
+priv fn protocol_allows_datagram(protocol: str) -> bool {
+    std.text.eq_ignore_ascii_case(protocol, "webtransport")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-udp")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-ip")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-ethernet")
+}
+
+priv fn request_datagram_assoc(headers: Vec<Header>) -> DatagramAssoc {
+    let is_connect = false
+    let has_protocol = false
+    for h in headers {
+        if h.name == ":method" && h.value == "CONNECT" {
+            is_connect = true
+        } else if h.name == ":protocol" && protocol_allows_datagram(h.value) {
+            has_protocol = true
+        }
+    }
+    if is_connect && has_protocol { .Pending } else { .Disallowed }
+}
+
+priv fn transition_datagram_assoc(cur: DatagramAssoc, status: u16) -> DatagramAssoc {
+    if !(cur is .Pending) || status < 200u16 {
+        return cur
+    }
+    if status < 300u16 { .Accepted } else { .Rejected }
+}
+
+/// Tracks a locally initiated request stream on a client (e.g. recording whether it is `HEAD`).
+pub fn State.register_client_request(mut s: State, stream_id: quic.StreamId, headers: Vec<Header>) {
+    let is_head = for h in headers {
+        if h.name == ":method" && h.value == "HEAD" {
+            break true
+        }
+    } else {
+        false
+    }
+    s.streams.insert(stream_id.raw(), ReqStream {
+        is_head,
+        request_headers_seen: true,
+        datagram: request_datagram_assoc(headers),
+    })
+}
+
+priv fn state_register_client_method(mut s: State, stream_id: quic.StreamId, method: str) {
+    s.streams.insert(stream_id.raw(), ReqStream {
+        is_head: method == "HEAD",
+        request_headers_seen: true,
+        // The Request convenience API cannot create Extended CONNECT with :protocol.
+        datagram: .Disallowed,
+    })
+}
+
+/// Encodes a `HEADERS` frame for `stream_id` into `out` (appending any QPACK encoder
+/// instructions to `qpack_enc_tx`).
+pub fn State.encode_headers_into(
+    mut s: State,
+    stream_id: quic.StreamId,
+    headers: Vec<Header>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    s.ensure_open()?
+    s.qpack_scratch.clear()
+    s.qpack_enc.encode_section(stream_id.raw(), headers, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
+    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
+    if !s.enforce_critical_tx_limit() {
+        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+    }
+}
+
+priv fn state_encode_request_headers(
+    mut s: State,
+    stream_id: quic.StreamId,
+    target: RequestTarget,
+    extra: Vec<Header>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    s.ensure_open()?
+    s.qpack_scratch.clear()
+    qpack_encode_request_target(mut s.qpack_enc, stream_id.raw(), target, extra, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
+    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
+    if !s.enforce_critical_tx_limit() {
+        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+    }
+}
+
+priv fn state_encode_response_headers(
+    mut s: State,
+    stream_id: quic.StreamId,
+    status: u16,
+    extra: Vec<Header>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    s.ensure_open()?
+    s.qpack_scratch.clear()
+    qpack_encode_response_status(mut s.qpack_enc, stream_id.raw(), status, extra, mut s.qpack_scratch, mut s.qpack_enc_tx.buf)?
+    let _ = encode_headers_frame(s.qpack_scratch.view_of(), mut out)?
+    if !s.enforce_critical_tx_limit() {
+        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+    }
+}
+
+/// Queues a `GOAWAY` frame on the local control stream (RFC 9114 §5.2 & §7.2.6).
+///
+/// On a server, passing `.None` chooses `max_accepted_bidi_id + 4` (or `0` if none).
+/// On a client, passing `.None` sends push ID `0`.
+pub fn State.queue_goaway(mut s: State, explicit_id: Option<u64>) -> u64 fails { Error } {
+    s.ensure_open()?
+    let id: u64 = match explicit_id {
+        .Some(v) => v,
+        .None => match s.role {
+            .Server => match s.max_accepted_bidi_id {
+                .Some(last) => last + 4u64,
+                .None => 0u64,
+            },
+            .Client => 0u64,
+        },
+    }
+    if s.role is .Server && (id & 3u64) != 0u64 {
+        fail Error.InvalidArgument { detail: "server GOAWAY stream id must be a multiple of 4" }
+    }
+    if s.local_goaway_id is .Some(prev) && id > prev {
+        fail Error.InvalidArgument { detail: "GOAWAY id must not increase" }
+    }
+    let _ = encode_goaway_frame(id, mut s.ctrl_tx.buf)?
+    if !s.enforce_critical_tx_limit() {
+        fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "critical stream TX buffer exceeded limit" }
+    }
+    s.local_goaway_id = .Some(id)
+    id
+}
+
+/// Records a local stream cancellation (`RESET_STREAM` + `STOP_SENDING` + QPACK `StreamCancel`).
+pub fn State.cancel_stream(mut s: State, stream_id: quic.StreamId, error_code: u64) {
+    if s.closed_err is .Some(_) { return }
+    s.abort_stream(stream_id, error_code)
+}
+
+/// Processes a peer `RESET_STREAM` signal on `stream_id`.
+pub fn State.on_stream_reset(mut s: State, stream_id: quic.StreamId, error_code: u64) {
+    if s.closed_err is .Some(_) { return }
+    let raw = stream_id.raw()
+    if s.is_peer_critical_stream(raw) {
+        s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer reset critical unidirectional stream")
+        return
+    }
+    if s.is_local_critical_stream(raw) {
+        s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer stopped critical unidirectional stream")
+        return
+    }
+    if stream_id.is_bidirectional() {
+        s.drop_blocked_stream(raw)
+        let was_aborted: bool = false
+        if s.streams.remove(raw) is .Some(st) {
+            was_aborted = st.aborted
+            if !st.aborted
+                && (st.has_dynamic_ref || st.blocked_headers is .Some(_)
+                    || (!st.rx_fin && s.config.settings.qpack_max_table_capacity > 0u64))
+            {
+                s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+            }
+        } else if stream_id.is_client_initiated() && s.config.settings.qpack_max_table_capacity > 0u64 {
+            s.qpack_dec.emit_stream_cancel(raw, mut s.qpack_dec_tx.buf)
+        }
+        let _ = s.pending_tx.remove(raw)
+        if s.enforce_critical_tx_limit() && !was_aborted {
+            s.events.push(.StreamReset { stream_id, error_code })
+        }
+    } else {
+        let _ = s.peer_unis.remove(raw)
+    }
+}
+
+/// Processes a peer `STOP_SENDING` signal on `stream_id`.
+pub fn State.on_stop_sending(mut s: State, stream_id: quic.StreamId, error_code: u64) {
+    if s.closed_err is .Some(_) { return }
+    let raw = stream_id.raw()
+    if s.is_local_critical_stream(raw) {
+        s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer requested STOP_SENDING on critical stream")
+        return
+    }
+    if stream_id.is_bidirectional() {
+        state_note_stream_tx_fin(mut s, raw)
+        let _ = s.pending_tx.remove(raw)
+    }
+    let _ = error_code
+}
+
+/// Processes an incoming RFC 9221/9297 QUIC datagram payload.
+pub fn State.on_datagram(mut s: State, raw: [u8]) {
+    if s.closed_err is .Some(_) { return }
+    if !s.datagrams_enabled() {
+        return
+    }
+    let dec_res = try decode_h3_datagram(raw)
+    match dec_res {
+        .Err(e) => s.fail_conn(e.wire_code(), "malformed HTTP/3 datagram")
+        .Ok(d) => {
+            let raw_sid = d.stream_id.raw()
+            // RFC 9297 §2.1: datagrams for closed or unknown request streams are dropped.
+            if raw_sid % 4u64 != 0u64 { return }
+            let .Some(st) = s.streams.get_view(raw_sid) else { return }
+            if st.aborted || st.rx_fin || !st.request_headers_seen { return }
+            let assoc = st.datagram
+            match assoc {
+                .Disallowed => {
+                    let .Some(st) = s.streams.remove(raw_sid) else { return }
+                    let fin = st.rx_fin
+                    s.abort_active_stream(d.stream_id, mut st, fin, ERR_DATAGRAM_ERROR, true)
+                    return
+                }
+                // Drop late in-flight datagrams silently after a final non-2xx rejection.
+                .Rejected => return,
+                .Pending => (),
+                .Accepted => (),
+            }
+            let payload = std.bytes.Bytes.with_capacity(raw.len() - d.payload_offset)
+            payload.push_bytes(raw[d.payload_offset..raw.len()])
+            s.events.push(.Datagram { stream_id: d.stream_id, data: move payload })
+        }
+    }
+}
+
+priv fn State.is_peer_critical_stream(s: State, raw: u64) -> bool {
+    if s.peer_ctrl_stream is .Some(c) && c == raw { return true }
+    if s.peer_qpack_enc_stream is .Some(e) && e == raw { return true }
+    if s.peer_qpack_dec_stream is .Some(d) && d == raw { return true }
+    false
+}
+
+priv fn State.is_local_critical_stream(s: State, raw: u64) -> bool {
+    if s.local_ctrl_stream is .Some(c) && c.raw() == raw { return true }
+    if s.local_qpack_enc_stream is .Some(e) && e.raw() == raw { return true }
+    if s.local_qpack_dec_stream is .Some(d) && d.raw() == raw { return true }
+    false
+}
+
+/// Feeds bytes received from QUIC stream `stream_id` (with optional `fin`) into the HTTP/3 state machine.
+pub fn State.on_stream_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], fin: bool) {
+    if s.closed_err is .Some(_) { return }
+    if stream_id.is_unidirectional() {
+        s.on_uni_data(stream_id, chunk, fin)
+    } else {
+        s.on_bidi_data(stream_id, chunk, fin)
+    }
+}
+
+// --------------------------------------------------------------------------
+// Unidirectional stream dispatch (RFC 9114 §6.2 & RFC 9204 §4.2)
+// --------------------------------------------------------------------------
+
+priv fn State.on_uni_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], fin: bool) {
+    let raw = stream_id.raw()
+    let uni = match s.peer_unis.remove(raw) {
+        .Some(u) => u,
+        .None => PeerUni { kind: .Identifying, id_buf: std.bytes.Bytes.new() },
+    }
+    let off: u64 = 0u64
+
+    if uni.kind is .Identifying {
+        if uni.id_buf.len() == 0u64 && chunk.len() > 0u64 {
+            let dec = try varint_dec(chunk, 0u64)
+            match dec {
+                .Ok(v) => {
+                    off = v.len
+                    uni.kind = s.classify_uni_stream(stream_id, v.value)
+                    if s.closed_err is .Some(_) { return }
+                }
+                .Err(.BufferTooSmall { .. }) => {
+                    uni.id_buf.push_bytes(chunk)
+                    if fin {
+                        // RFC 9114 §6.2: closing before sending a stream type is ignored
+                        return
+                    }
+                    s.peer_unis.insert(raw, move uni)
+                    return
+                }
+                .Err(_) => {
+                    s.fail_conn(ERR_GENERAL_PROTOCOL_ERROR, "invalid uni stream type varint")
+                    return
+                }
+            }
+        } else {
+            uni.id_buf.push_bytes(chunk)
+            let dec = try varint_dec(uni.id_buf.view_of(), 0u64)
+            match dec {
+                .Ok(v) => {
+                    let rem_buf = std.bytes.Bytes.new()
+                    if v.len < uni.id_buf.len() {
+                        rem_buf.push_bytes(uni.id_buf.view_of()[v.len..uni.id_buf.len()])
+                    }
+                    uni.id_buf.clear()
+                    uni.kind = s.classify_uni_stream(stream_id, v.value)
+                    if s.closed_err is .Some(_) { return }
+                    let kind = uni.kind
+                    s.peer_unis.insert(raw, move uni)
+                    s.dispatch_uni_body(stream_id, kind, rem_buf.view_of(), fin)
+                    return
+                }
+                .Err(.BufferTooSmall { .. }) => {
+                    if fin { return }
+                    s.peer_unis.insert(raw, move uni)
+                    return
+                }
+                .Err(_) => {
+                    s.fail_conn(ERR_GENERAL_PROTOCOL_ERROR, "invalid uni stream type varint")
+                    return
+                }
+            }
+        }
+    }
+
+    let kind = uni.kind
+    s.peer_unis.insert(raw, move uni)
+    s.dispatch_uni_body(stream_id, kind, chunk[off..chunk.len()], fin)
+}
+
+priv fn State.classify_uni_stream(mut s: State, stream_id: quic.StreamId, stream_type: u64) -> UniKind {
+    let raw = stream_id.raw()
+    if stream_type == STREAM_CONTROL {
+        if s.peer_ctrl_stream is .Some(_) {
+            s.fail_conn(ERR_STREAM_CREATION_ERROR, "duplicate peer control stream")
+            return .Ignored
+        }
+        s.peer_ctrl_stream = .Some(raw)
+        return .Control
+    }
+    if stream_type == STREAM_QPACK_ENCODER {
+        if s.peer_qpack_enc_stream is .Some(_) {
+            s.fail_conn(ERR_STREAM_CREATION_ERROR, "duplicate peer QPACK encoder stream")
+            return .Ignored
+        }
+        s.peer_qpack_enc_stream = .Some(raw)
+        return .QpackEncoder
+    }
+    if stream_type == STREAM_QPACK_DECODER {
+        if s.peer_qpack_dec_stream is .Some(_) {
+            s.fail_conn(ERR_STREAM_CREATION_ERROR, "duplicate peer QPACK decoder stream")
+            return .Ignored
+        }
+        s.peer_qpack_dec_stream = .Some(raw)
+        return .QpackDecoder
+    }
+    if stream_type == STREAM_PUSH {
+        if s.role is .Server {
+            s.fail_conn(ERR_STREAM_CREATION_ERROR, "client opened forbidden server push stream")
+        } else {
+            // We never advertise MAX_PUSH_ID, so any server push stream violates RFC 9114 §7.2.7
+            s.fail_conn(ERR_ID_ERROR, "unexpected server push stream without MAX_PUSH_ID")
+        }
+        return .Push
+    }
+    // RFC 9114 §6.2.3: unknown/GREASE unidirectional stream types MUST be ignored
+    .Ignored
+}
+
+priv fn State.dispatch_uni_body(mut s: State, stream_id: quic.StreamId, kind: UniKind, data: [u8], fin: bool) {
+    match kind {
+        .Control => {
+            if data.len() > 0u64 {
+                s.feed_control_stream(data)
+            }
+            if fin && s.closed_err is .None {
+                s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer closed control stream")
+            }
+        }
+        .QpackEncoder => {
+            if data.len() > 0u64 {
+                let res = try s.qpack_dec.feed_encoder_stream(data)
+                match res {
+                    .Err(e) => {
+                        s.fail_conn(e.wire_code(), "QPACK encoder stream error")
+                        return
+                    }
+                    .Ok(advanced) => {
+                        if advanced {
+                            s.retry_blocked_streams()
+                            let _ = s.enforce_critical_tx_limit()
+                            if s.closed_err is .None {
+                                s.qpack_dec.emit_insert_count_increment(mut s.qpack_dec_tx.buf)
+                                let _ = s.enforce_critical_tx_limit()
+                            }
+                        }
+                    }
+                }
+            }
+            if fin && s.closed_err is .None {
+                s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer closed QPACK encoder stream")
+            }
+        }
+        .QpackDecoder => {
+            if data.len() > 0u64 {
+                let res: Result<(), Error> = try { s.qpack_enc.feed_decoder_stream(data)?; .Ok(()) } catch { e => .Err(e) }
+                if res is .Err(e) {
+                    s.fail_conn(e.wire_code(), "QPACK decoder stream error")
+                    return
+                }
+            }
+            if fin && s.closed_err is .None {
+                s.fail_conn(ERR_CLOSED_CRITICAL_STREAM, "peer closed QPACK decoder stream")
+            }
+        }
+        .Ignored => {
+            if fin {
+                let _ = s.peer_unis.remove(stream_id.raw())
+            }
+        }
+        _ => ()
+    }
+}
+
+// --------------------------------------------------------------------------
+// Control stream frame parser (RFC 9114 §6.2.1 & §7.2)
+// --------------------------------------------------------------------------
+
+priv fn State.feed_control_stream(mut s: State, chunk: [u8]) {
+    let off: u64 = 0u64
+    let n = chunk.len()
+    while off < n && s.closed_err is .None {
+        match s.ctrl_mode {
+            .NeedHeader => {
+                let hdr_res = try consume_frame_header(mut s.ctrl_hdr_buf, chunk, mut off)
+                let hdr_opt = match hdr_res {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        s.fail_conn(ERR_FRAME_ERROR, "invalid control frame header varint")
+                        return
+                    }
+                }
+                let .Some(fh) = hdr_opt else { return }
+                if is_reserved_h2_frame(fh.frame_type) {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "reserved HTTP/2 frame on control stream")
+                    return
+                }
+                if !s.ctrl_got_settings {
+                    if fh.frame_type != FRAME_SETTINGS {
+                        s.fail_conn(ERR_MISSING_SETTINGS, "first frame on control stream was not SETTINGS")
+                        return
+                    }
+                } else if fh.frame_type == FRAME_SETTINGS {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "duplicate SETTINGS frame on control stream")
+                    return
+                }
+                if fh.frame_type == FRAME_DATA || fh.frame_type == FRAME_HEADERS || fh.frame_type == FRAME_PUSH_PROMISE {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "request-stream frame received on control stream")
+                    return
+                }
+                if fh.frame_type == FRAME_MAX_PUSH_ID && s.role is .Client {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "server sent MAX_PUSH_ID on control stream")
+                    return
+                }
+                s.ctrl_frame_type = fh.frame_type
+                if fh.frame_type == FRAME_SETTINGS || fh.frame_type == FRAME_GOAWAY
+                    || fh.frame_type == FRAME_CANCEL_PUSH || fh.frame_type == FRAME_MAX_PUSH_ID
+                {
+                    if fh.payload_len > 65_536u64 {
+                        s.fail_conn(ERR_EXCESSIVE_LOAD, "control frame payload exceeds 64 KiB limit")
+                        return
+                    }
+                    s.ctrl_payload_buf.clear()
+                    if fh.payload_len == 0u64 {
+                        s.process_control_frame()
+                    } else {
+                        s.ctrl_mode = .InHeaders { rem: fh.payload_len }
+                    }
+                } else {
+                    // Unknown / GREASE frame on control stream: skip payload
+                    if fh.payload_len > 0u64 {
+                        s.ctrl_mode = .InSkip { rem: fh.payload_len }
+                    }
+                }
+            }
+            .InHeaders { rem } => {
+                let avail = n - off
+                let take = if avail < rem { avail } else { rem }
+                s.ctrl_payload_buf.push_bytes(chunk[off..off + take])
+                off += take
+                let left = rem - take
+                if left == 0u64 {
+                    s.ctrl_mode = .NeedHeader
+                    s.process_control_frame()
+                } else {
+                    s.ctrl_mode = .InHeaders { rem: left }
+                }
+            }
+            .InSkip { rem } => {
+                let avail = n - off
+                let take = if avail < rem { avail } else { rem }
+                off += take
+                let left = rem - take
+                s.ctrl_mode = if left == 0u64 { .NeedHeader } else { .InSkip { rem: left } }
+            }
+            .InData { .. } => {
+                s.ctrl_mode = .NeedHeader
+            }
+            .InPushPromiseHead { .. } => {
+                s.ctrl_mode = .NeedHeader
+            }
+        }
+    }
+}
+
+priv fn State.process_control_frame(mut s: State) {
+    let ftype = s.ctrl_frame_type
+    let payload = std.mem.take(mut s.ctrl_payload_buf)
+    let pv = payload.view_of()
+
+    if ftype == FRAME_SETTINGS {
+        let dec_res = try decode_settings_payload(pv)
+        match dec_res {
+            .Err(e) => s.fail_conn(e.wire_code(), "invalid SETTINGS frame")
+            .Ok(ps) => {
+                s.ctrl_got_settings = true
+                s.peer_settings = .Some(ps)
+                // Configure QPACK encoder dynamic table if opted in
+                let cfg_res: Result<(), Error> = try {
+                    s.qpack_enc.configure(
+                        ps.qpack_max_table_capacity,
+                        ps.qpack_blocked_streams,
+                        s.config.encoder_max_table_capacity,
+                        s.config.encoder_max_blocked_streams,
+                        mut s.qpack_enc_tx.buf,
+                    )?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                if cfg_res is .Err(e) {
+                    s.fail_conn(e.wire_code(), "QPACK encoder configuration failed")
+                    return
+                }
+                if !s.enforce_critical_tx_limit() {
+                    return
+                }
+                s.events.push(.SettingsReceived { settings: ps })
+            }
+        }
+    } else if ftype == FRAME_GOAWAY {
+        let id_res = try decode_single_varint_payload(pv)
+        match id_res {
+            .Err(e) => s.fail_conn(e.wire_code(), "invalid GOAWAY payload")
+            .Ok(id) => {
+                if s.role is .Client && (id & 3u64) != 0u64 {
+                    s.fail_conn(ERR_ID_ERROR, "server GOAWAY id is not a client-initiated bidi stream id")
+                    return
+                }
+                match s.peer_goaway_id {
+                    .Some(prev) => {
+                        if id > prev {
+                            s.fail_conn(ERR_ID_ERROR, "GOAWAY id increased")
+                            return
+                        }
+                    }
+                    .None => ()
+                }
+                s.peer_goaway_id = .Some(id)
+                s.events.push(.GoAway { id })
+            }
+        }
+    } else if ftype == FRAME_CANCEL_PUSH {
+        let id_res = try decode_single_varint_payload(pv)
+        match id_res {
+            .Err(e) => s.fail_conn(e.wire_code(), "invalid push control frame payload")
+            .Ok(push_id) => {
+                let _ = push_id
+                if s.role is .Client {
+                    s.fail_conn(ERR_ID_ERROR, "server sent CANCEL_PUSH without MAX_PUSH_ID")
+                } else {
+                    s.fail_conn(ERR_ID_ERROR, "CANCEL_PUSH references unpromised push id")
+                }
+            }
+        }
+    } else if ftype == FRAME_MAX_PUSH_ID {
+        let id_res = try decode_single_varint_payload(pv)
+        match id_res {
+            .Err(e) => s.fail_conn(e.wire_code(), "invalid push control frame payload")
+            .Ok(push_id) => {
+                if s.role is .Server {
+                    match s.peer_max_push_id {
+                        .Some(prev) => {
+                            if push_id < prev {
+                                s.fail_conn(ERR_ID_ERROR, "MAX_PUSH_ID decreased")
+                            } else {
+                                s.peer_max_push_id = .Some(push_id)
+                            }
+                        }
+                        .None => s.peer_max_push_id = .Some(push_id)
+                    }
+                }
+            }
+        }
+    }
+    payload.clear()
+    s.ctrl_payload_buf = move payload
+}
+
+// --------------------------------------------------------------------------
+// Bidirectional request/response stream parser (RFC 9114 §4.1 & §7.2)
+// --------------------------------------------------------------------------
+
+priv fn State.advance_push_promise_head(
+    mut s: State,
+    rem_payload: u64,
+    rem_id: u64,
+    chunk: [u8],
+    off: u64,
+    n: u64,
+    fin: bool,
+) -> Option<(u64, u64)> {
+    let avail: u64 = n - off
+    let cur_rem_id: u64 = rem_id
+    if cur_rem_id == 0u64 {
+        if avail == 0u64 {
+            if fin {
+                s.fail_conn(ERR_FRAME_ERROR, "PUSH_PROMISE truncated before push id")
+                return .None
+            }
+            return .Some((rem_payload, 0u64))
+        }
+        let need: u64 = 1u64 << ((chunk[off] >> 6u8).to_u64())
+        if rem_payload < need {
+            s.fail_conn(ERR_FRAME_ERROR, "PUSH_PROMISE truncated push id varint")
+            return .None
+        }
+        cur_rem_id = need
+    }
+    if fin && avail < rem_payload {
+        s.fail_conn(ERR_FRAME_ERROR, "PUSH_PROMISE frame truncated")
+        return .None
+    }
+    if avail < cur_rem_id {
+        return .Some((rem_payload - avail, cur_rem_id - avail))
+    }
+    s.fail_conn(ERR_ID_ERROR, "server sent PUSH_PROMISE without MAX_PUSH_ID")
+    .None
+}
+
+priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], fin: bool) {
+    // RFC 9114 §6.1: only client-initiated bidirectional streams are allowed for requests
+    if stream_id.is_server_initiated() {
+        s.fail_conn(ERR_STREAM_CREATION_ERROR, "server-initiated bidirectional stream forbidden in HTTP/3")
+        return
+    }
+    let raw = stream_id.raw()
+    let existed = s.streams.contains(raw)
+
+    // On a server, check local GOAWAY before accepting a new request stream
+    if s.role is .Server && !existed {
+        if s.local_goaway_id is .Some(gid) && raw >= gid {
+            s.abort_untracked_stream(stream_id, fin, ERR_REQUEST_REJECTED)
+            return
+        }
+        match s.max_accepted_bidi_id {
+            .Some(prev) => if raw > prev { s.max_accepted_bidi_id = .Some(raw) }
+            .None => s.max_accepted_bidi_id = .Some(raw)
+        }
+    }
+
+    let st = match s.streams.remove(raw) {
+        .Some(existing) => existing,
+        .None => ReqStream {},
+    }
+    if st.aborted {
+        if !fin {
+            s.streams.insert(raw, ReqStream { aborted: true })
+        }
+        return
+    }
+    if st.rx_fin {
+        if keep_req_stream(st) {
+            s.streams.insert(raw, move st)
+        }
+        return
+    }
+
+    let off: u64 = 0u64
+    let n = chunk.len()
+
+    while off < n && s.closed_err is .None && !st.aborted {
+        if st.blocked_headers is .Some(_) {
+            let tail_cap = if s.config.max_body_size < BLOCKED_TAIL_MAX {
+                s.config.max_body_size
+            } else {
+                BLOCKED_TAIL_MAX
+            }
+            let max_tail = tail_cap + s.config.max_encoded_header_block
+            if st.payload_buf.len() + (n - off) > max_tail {
+                s.abort_active_stream(stream_id, mut st, fin, ERR_EXCESSIVE_LOAD, true)
+                return
+            }
+            st.payload_buf.push_bytes(chunk[off..n])
+            off = n
+            break
+        }
+
+        match st.mode {
+            .NeedHeader => {
+                let hdr_res = try consume_frame_header(mut st.hdr_buf, chunk, mut off)
+                let hdr_opt = match hdr_res {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        s.fail_conn(ERR_FRAME_ERROR, "invalid request frame header varint")
+                        return
+                    }
+                }
+                let .Some(fh) = hdr_opt else { break }
+                if is_reserved_h2_frame(fh.frame_type) {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "reserved HTTP/2 frame on request stream")
+                    return
+                }
+                if fh.frame_type == FRAME_SETTINGS || fh.frame_type == FRAME_GOAWAY
+                    || fh.frame_type == FRAME_CANCEL_PUSH || fh.frame_type == FRAME_MAX_PUSH_ID
+                {
+                    s.fail_conn(ERR_FRAME_UNEXPECTED, "control-stream frame received on request stream")
+                    return
+                }
+                if fh.frame_type == FRAME_PUSH_PROMISE {
+                    if s.role is .Server {
+                        s.fail_conn(ERR_FRAME_UNEXPECTED, "client sent PUSH_PROMISE on request stream")
+                        return
+                    }
+                    if fh.payload_len == 0u64 {
+                        s.fail_conn(ERR_FRAME_ERROR, "PUSH_PROMISE missing push id varint")
+                        return
+                    }
+                    let next_head = s.advance_push_promise_head(fh.payload_len, 0u64, chunk, off, n, fin)
+                    if next_head is .Some((rem_payload, rem)) {
+                        st.mode = .InPushPromiseHead { rem_payload, rem_id: rem }
+                        off = n
+                        break
+                    }
+                    return
+                }
+
+                if fh.frame_type == FRAME_DATA {
+                    if !(st.phase is .Body) {
+                        s.fail_conn(ERR_FRAME_UNEXPECTED, "DATA frame received outside body phase")
+                        return
+                    }
+                    if fh.payload_len > 0u64 {
+                        st.mode = .InData { rem: fh.payload_len }
+                    }
+                } else if fh.frame_type == FRAME_HEADERS {
+                    if st.phase is .TrailersDone {
+                        s.fail_conn(ERR_FRAME_UNEXPECTED, "HEADERS frame received after trailers")
+                        return
+                    }
+                    if fh.payload_len > s.config.max_encoded_header_block {
+                        s.abort_active_stream(stream_id, mut st, fin, ERR_EXCESSIVE_LOAD, true)
+                        return
+                    }
+                    st.payload_buf.clear()
+                    if fh.payload_len == 0u64 {
+                        s.handle_headers_payload(stream_id, mut st, b"", fin && off == n)
+                    } else if (n - off) >= fh.payload_len {
+                        // Fast path: full HEADERS payload is contiguous in chunk (zero payload_buf alloc/copy)
+                        let end = off + fh.payload_len
+                        let at_fin = fin && end == n
+                        let hslice = chunk[off..end]
+                        off = end
+                        s.handle_headers_payload(stream_id, mut st, hslice, at_fin)
+                    } else {
+                        st.mode = .InHeaders { rem: fh.payload_len }
+                    }
+                } else {
+                    // Unknown / GREASE frame on request stream
+                    if fh.payload_len > 0u64 {
+                        st.mode = .InSkip { rem: fh.payload_len }
+                    }
+                }
+            }
+            .InData { rem } => {
+                let avail = n - off
+                let take = if avail < rem { avail } else { rem }
+                if (st.is_head || st.no_body_status) && take > 0u64 {
+                    s.abort_active_stream(stream_id, mut st, fin, ERR_MESSAGE_ERROR, true)
+                    return
+                }
+                let left = rem - take
+                st.body_received += take
+                if st.expected_cl is .Some(cl) && st.body_received > cl {
+                    s.abort_active_stream(stream_id, mut st, fin, ERR_MESSAGE_ERROR, true)
+                    return
+                }
+                let is_final = fin && (off + take == n) && left == 0u64
+                if is_final {
+                    st.rx_fin = true
+                    if !s.check_content_length_on_fin(stream_id, mut st) {
+                        return
+                    }
+                }
+                let out_data = s.take_pooled_buf(take)
+                out_data.push_bytes(chunk[off..off + take])
+                off += take
+                st.mode = if left == 0u64 { .NeedHeader } else { .InData { rem: left } }
+                s.events.push(.Data { stream_id, data: move out_data, fin: is_final })
+            }
+            .InHeaders { rem } => {
+                let avail = n - off
+                let take = if avail < rem { avail } else { rem }
+                st.payload_buf.push_bytes(chunk[off..off + take])
+                off += take
+                let left = rem - take
+                if left == 0u64 {
+                    st.mode = .NeedHeader
+                    let hbytes = std.mem.take(mut st.payload_buf)
+                    let at_fin = fin && off == n
+                    s.handle_headers_payload(stream_id, mut st, hbytes.view_of(), at_fin)
+                } else {
+                    st.mode = .InHeaders { rem: left }
+                }
+            }
+            .InSkip { rem } => {
+                let avail = n - off
+                let take = if avail < rem { avail } else { rem }
+                off += take
+                let left = rem - take
+                st.mode = if left == 0u64 { .NeedHeader } else { .InSkip { rem: left } }
+            }
+            .InPushPromiseHead { rem_payload, rem_id } => {
+                let next_head = s.advance_push_promise_head(rem_payload, rem_id, chunk, off, n, fin)
+                if next_head is .Some((rem_payload2, rem)) {
+                    st.mode = .InPushPromiseHead { rem_payload: rem_payload2, rem_id: rem }
+                    off = n
+                    break
+                }
+                return
+            }
+        }
+    }
+
+    if s.closed_err is .Some(_) {
+        return
+    }
+    if st.aborted {
+        if fin || st.rx_fin {
+            let _ = s.streams.remove(raw)
+        }
+        return
+    }
+
+    if fin && !st.rx_fin {
+        st.rx_fin = true
+        if st.blocked_headers is .Some(_) {
+            s.streams.insert(raw, move st)
+            return
+        }
+        if st.mode is .InPushPromiseHead { .. } {
+            s.fail_conn(ERR_FRAME_ERROR, "PUSH_PROMISE truncated before push id")
+            return
+        }
+        // Check for mid-frame truncation (RFC 9114 §7.1 -> H3_FRAME_ERROR)
+        if st.hdr_buf.len() > 0u64 || !(st.mode is .NeedHeader) {
+            s.fail_conn(ERR_FRAME_ERROR, "stream ended mid-frame")
+            return
+        }
+        if st.phase is .AwaitHeaders {
+            let code = if s.role is .Server { ERR_REQUEST_INCOMPLETE } else { ERR_MESSAGE_ERROR }
+            s.abort_active_stream(stream_id, mut st, fin, code, true)
+            return
+        }
+        if !s.check_content_length_on_fin(stream_id, mut st) {
+            return
+        }
+        s.events.push(.Finished { stream_id })
+        if keep_req_stream(st) {
+            s.streams.insert(raw, move st)
+        }
+        return
+    }
+
+    if keep_req_stream(st) {
+        s.streams.insert(raw, move st)
+    }
+}
+
+priv fn State.check_content_length_on_fin(mut s: State, stream_id: quic.StreamId, mut st: ReqStream) -> bool {
+    if st.expected_cl is .Some(cl) {
+        if !st.is_head && !st.no_body_status && st.body_received != cl {
+            let fin = st.rx_fin
+            s.abort_active_stream(stream_id, mut st, fin, ERR_MESSAGE_ERROR, true)
+            return false
+        }
+    }
+    true
+}
+
+priv fn State.handle_headers_payload(
+    mut s: State,
+    stream_id: quic.StreamId,
+    mut st: ReqStream,
+    encoded: [u8],
+    at_fin: bool,
+) {
+    let dec_res = try s.qpack_dec.decode_section(encoded)
+    match move dec_res {
+        .Err(.FieldSectionTooLarge { .. }) => {
+            s.abort_active_stream(stream_id, mut st, at_fin, ERR_EXCESSIVE_LOAD, true)
+        }
+        .Err(.MessageError { .. }) => {
+            s.abort_active_stream(stream_id, mut st, at_fin, ERR_MESSAGE_ERROR, true)
+        }
+        .Err(e) => {
+            s.fail_conn(e.wire_code(), "QPACK header section decompression failed")
+        }
+        .Ok(.Blocked { required_insert_count }) => {
+            if s.blocked_streams.len() >= s.config.settings.qpack_blocked_streams {
+                s.fail_conn(ERR_QPACK_DECOMPRESSION_FAILED, "exceeded SETTINGS_QPACK_BLOCKED_STREAMS")
+                return
+            }
+            let saved = std.bytes.Bytes.with_capacity(encoded.len())
+            saved.push_bytes(encoded)
+            st.blocked_headers = .Some(move saved)
+            st.blocked_ric = required_insert_count
+            s.blocked_streams.push(stream_id.raw())
+        }
+        .Ok(.Decoded { headers, required_insert_count }) => {
+            if required_insert_count > 0u64 {
+                st.has_dynamic_ref = true
+                s.qpack_dec.emit_section_ack(stream_id.raw(), required_insert_count, mut s.qpack_dec_tx.buf)
+                if !s.enforce_critical_tx_limit() {
+                    return
+                }
+            }
+            s.deliver_decoded_headers(stream_id, mut st, move headers, at_fin)
+        }
+    }
+}
+
+priv fn State.deliver_decoded_headers(
+    mut s: State,
+    stream_id: quic.StreamId,
+    mut st: ReqStream,
+    move headers: Vec<Header>,
+    at_fin: bool,
+) {
+    if st.phase is .AwaitHeaders {
+        let meta_res = match s.role {
+            .Server => try validate_request_headers(headers, s.config.settings.enable_connect_protocol),
+            .Client => try validate_response_headers(headers),
+        }
+        match meta_res {
+            .Err(_) => {
+                s.abort_active_stream(stream_id, mut st, at_fin, ERR_MESSAGE_ERROR, true)
+                return
+            }
+            .Ok(meta) => {
+                if s.role is .Server {
+                    st.request_headers_seen = true
+                    st.datagram = request_datagram_assoc(headers)
+                }
+                if meta.is_informational {
+                    // 1xx response headers: stay in AwaitHeaders
+                    s.events.push(.InformationalHeaders { stream_id, status: meta.status, headers: move headers })
+                    return
+                }
+                if s.role is .Client {
+                    st.datagram = transition_datagram_assoc(st.datagram, meta.status)
+                }
+                st.phase = .Body
+                st.expected_cl = meta.content_length
+                st.no_body_status = meta.status == 204u16 || meta.status == 205u16 || meta.status == 304u16
+                if at_fin {
+                    st.rx_fin = true
+                    if !s.check_content_length_on_fin(stream_id, mut st) {
+                        return
+                    }
+                }
+                s.events.push(.Headers { stream_id, headers: move headers, fin: at_fin })
+            }
+        }
+    } else if st.phase is .Body {
+        let tr_res: Result<(), Error> = try { validate_trailers(headers)?; .Ok(()) } catch { e => .Err(e) }
+        if tr_res is .Err(_) {
+            s.abort_active_stream(stream_id, mut st, at_fin, ERR_MESSAGE_ERROR, true)
+            return
+        }
+        if !s.check_content_length_on_fin(stream_id, mut st) {
+            return
+        }
+        st.phase = .TrailersDone
+        if at_fin {
+            st.rx_fin = true
+        }
+        s.events.push(.Trailers { stream_id, trailers: move headers })
+        if at_fin {
+            s.events.push(.Finished { stream_id })
+        }
+    }
+}
+
+priv fn State.retry_blocked_streams(mut s: State) {
+    if s.blocked_streams.len() == 0u64 { return }
+    let cur_ic = s.qpack_dec.insert_count()
+    let remaining: Vec<u64> = []
+    let ready: Vec<u64> = []
+    let old = std.mem.take(mut s.blocked_streams)
+    for raw in old {
+        let should_run = match s.streams.remove(raw) {
+            .Some(st) => {
+                let go = st.blocked_ric <= cur_ic
+                s.streams.insert(raw, move st)
+                go
+            }
+            .None => false,
+        }
+        if should_run {
+            ready.push(raw)
+        } else if s.streams.contains(raw) {
+            remaining.push(raw)
+        }
+    }
+    s.blocked_streams = move remaining
+
+    for raw in ready {
+        if s.closed_err is .Some(_) { break }
+        let .Some(st) = s.streams.remove(raw) else { continue }
+        let .Some(bh) = std.mem.take(mut st.blocked_headers) else {
+            s.streams.insert(raw, move st)
+            continue
+        }
+        let trailing = std.mem.take(mut st.payload_buf)
+        let had_fin = st.rx_fin
+        st.rx_fin = false
+        let sid_res = try quic.StreamId.from_raw(raw)
+        let .Ok(sid) = sid_res else { continue }
+        let at_fin = had_fin && trailing.len() == 0u64
+        s.handle_headers_payload(sid, mut st, bh.view_of(), at_fin)
+        if s.closed_err is .Some(_) { continue }
+        if st.aborted {
+            if had_fin || st.rx_fin {
+                let _ = s.streams.remove(raw)
+            }
+            continue
+        }
+        let process_trailing = !st.rx_fin && (trailing.len() > 0u64 || had_fin)
+        if keep_req_stream(st) {
+            s.streams.insert(raw, move st)
+        }
+        if process_trailing {
+            s.on_bidi_data(sid, trailing.view_of(), had_fin)
+        }
+    }
+}
+
+/// Incrementally parses an HTTP/3 frame header (`Type` + `Length` varints) across arbitrary chunk splits.
+priv fn consume_frame_header(
+    mut hdr_buf: std.bytes.Bytes,
+    chunk: [u8],
+    mut off: u64,
+) -> Option<FrameHeader> fails { Error } {
+    if hdr_buf.len() == 0u64 {
+        let dec = try decode_frame_header(chunk, off)
+        match dec {
+            .Ok(fh) => {
+                off += fh.header_len
+                return .Some(fh)
+            }
+            .Err(.BufferTooSmall { .. }) => {
+                // Frame header spans chunk boundary (at most 16 bytes)
+                let avail = chunk.len() - off
+                let take = if avail < 16u64 { avail } else { 16u64 }
+                hdr_buf.push_bytes(chunk[off..off + take])
+                off += take
+                return .None
+            }
+            .Err(e) => fail e,
+        }
+    }
+    // Feed up to 16 bytes total into hdr_buf until a complete header decodes
+    while off < chunk.len() && hdr_buf.len() < 16u64 {
+        hdr_buf.push_byte(chunk[off])
+        off += 1u64
+        let dec = try decode_frame_header(hdr_buf.view_of(), 0u64)
+        match dec {
+            .Ok(fh) => {
+                hdr_buf.clear()
+                return .Some(fh)
+            }
+            .Err(.BufferTooSmall { .. }) => continue
+            .Err(e) => fail e,
+        }
+    }
+    .None
+}
+
+// --------------------------------------------------------------------------
+// Internal TX buffer accessors for transport wrappers
+// --------------------------------------------------------------------------
+
+/// Suggests optimal QUIC `stream_read` chunk size for `stream_id` (4 KiB for small
+/// request/response heads, 64 KiB once a stream is actively transferring a larger DATA body).
+priv fn state_rx_chunk_hint(s: State, stream_id: quic.StreamId) -> u64 {
+    if stream_id.is_bidirectional() {
+        if (try s.streams.get(stream_id.raw())) is .Ok(st) {
+            if st.mode is .InPushPromiseHead { rem_payload, .. } {
+                if rem_payload > 0u64 && rem_payload < RX_CHUNK_BYTES {
+                    return rem_payload
+                }
+                if rem_payload == 0u64 {
+                    return 1u64
+                }
+                return RX_CHUNK_BYTES
+            }
+            if st.body_received >= RX_FIRST_CHUNK_BYTES {
+                return RX_CHUNK_BYTES
+            }
+            if st.mode is .InData { rem } {
+                if rem > RX_FIRST_CHUNK_BYTES {
+                    return RX_CHUNK_BYTES
+                }
+            }
+        }
+    }
+    RX_FIRST_CHUNK_BYTES
+}
+
+/// Zero-copy owned-chunk entry point for QUIC transport wrappers.
+///
+/// When `chunk_buf` belongs entirely to an active `DATA` frame payload on `stream_id`,
+/// ownership of `chunk_buf` moves directly into `Event.Data` without copying or allocating,
+/// and a recycled buffer from `s.buf_pool` is returned to the caller as its next `rx_buf`.
+priv fn state_on_stream_data_owned(
+    mut s: State,
+    stream_id: quic.StreamId,
+    move chunk_buf: std.bytes.Bytes,
+    fin: bool,
+) -> std.bytes.Bytes {
+    if s.closed_err is .None && stream_id.is_bidirectional() && chunk_buf.len() > 0u64 {
+        let raw = stream_id.raw()
+        if s.streams.remove(raw) is .Some(st) {
+            if st.aborted {
+                if !fin && !st.rx_fin {
+                    s.streams.insert(raw, ReqStream { aborted: true })
+                } else {
+                    let _ = s.streams.remove(raw)
+                }
+                chunk_buf.clear()
+                return chunk_buf
+            }
+            if !st.aborted && st.blocked_headers is .None {
+                if st.mode is .InData { rem } {
+                    let take = chunk_buf.len()
+                    if (st.is_head || st.no_body_status) && take > 0u64 {
+                        s.abort_active_stream(stream_id, mut st, fin, ERR_MESSAGE_ERROR, true)
+                        chunk_buf.clear()
+                        return chunk_buf
+                    }
+                    // Hand off the 64 KiB rx_buf zero-copy only for substantial chunks (>= 16 KiB)
+                    // so small multiplexed chunks reuse small_pool without churning 64 KiB buffers.
+                    if (!fin || take == rem) && take <= rem && take >= ZERO_COPY_MIN_CHUNK {
+                        let left = rem - take
+                        st.body_received += take
+                        if st.expected_cl is .Some(cl) && st.body_received > cl {
+                            s.abort_active_stream(stream_id, mut st, fin, ERR_MESSAGE_ERROR, true)
+                            chunk_buf.clear()
+                            return chunk_buf
+                        }
+                        let is_final = fin && left == 0u64
+                        if is_final {
+                            st.rx_fin = true
+                            if !s.check_content_length_on_fin(stream_id, mut st) {
+                                chunk_buf.clear()
+                                return chunk_buf
+                            }
+                        }
+                        st.mode = if left == 0u64 { .NeedHeader } else { .InData { rem: left } }
+                        if keep_req_stream(st) {
+                            s.streams.insert(raw, move st)
+                        }
+                        s.events.push(.Data { stream_id, data: move chunk_buf, fin: is_final })
+                        return s.take_pooled_buf(RX_CHUNK_BYTES)
+                    }
+                }
+            }
+            let drop_chunk = st.aborted || st.rx_fin
+            if keep_req_stream(st) {
+                s.streams.insert(raw, move st)
+            }
+            if drop_chunk {
+                chunk_buf.clear()
+                return chunk_buf
+            }
+        }
+    }
+    s.on_stream_data(stream_id, chunk_buf.view_of(), fin)
+    chunk_buf
+}
+
+/// Returns whether `stream_id` is an active Extended CONNECT association whose send side is
+/// open (servers require a sent 2xx response; clients may send optimistically while pending).
+priv fn state_can_send_datagram(s: State, stream_id: quic.StreamId) -> bool {
+    let raw = stream_id.raw()
+    if raw % 4u64 != 0u64 { return false }
+    let .Some(st) = s.streams.get_view(raw) else { return false }
+    let assoc_ok = match st.datagram {
+        .Accepted => true,
+        .Pending => s.role is .Client,
+        .Disallowed => false,
+        .Rejected => false,
+    }
+    st.request_headers_seen && assoc_ok && !st.aborted && !st.tx_fin
+}
+
+/// Records a server's committed response status on `raw` (`1xx` leaves `Pending` unchanged,
+/// `2xx` accepts, and `>= 300` rejects; non-`Pending` and non-server calls are no-ops).
+priv fn state_note_response_status(mut s: State, raw: u64, status: u16) {
+    if !(s.role is .Server) || status < 200u16 { return }
+    let is_pending = match s.streams.get_view(raw) {
+        .Some(cur) => cur.datagram is .Pending,
+        .None => false,
+    }
+    if !is_pending { return }
+    if s.streams.remove(raw) is .Some(st) {
+        st.datagram = transition_datagram_assoc(st.datagram, status)
+        s.streams.insert(raw, move st)
+    }
+}
+
+/// Returns whether a non-aborted request stream must stay tracked in `State.streams`
+/// (either direction is still open, or a QPACK-blocked header block is awaiting decoding).
+priv fn keep_req_stream(st: ReqStream) -> bool {
+    !st.aborted && (!(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_))
+}
+
+priv fn state_note_stream_tx_fin(mut s: State, raw: u64) {
+    if s.streams.remove(raw) is .Some(st) {
+        st.tx_fin = true
+        // Keep aborted tombstones until peer `rx_fin` so `STOP_SENDING` cannot erase them early.
+        if (st.aborted && !st.rx_fin) || keep_req_stream(st) {
+            s.streams.insert(raw, move st)
+        }
+    }
+}
+
+/// Rolls back a newly opened client stream rejected by `GOAWAY` or failed before its ID was
+/// returned. Returns `true` when the caller should flush control streams before applying queued
+/// actions (neither already closed nor protocol-closed by `cancel_stream`).
+priv fn state_abort_unsent_stream(mut state: State, sid: quic.StreamId, is_closed: bool) -> bool {
+    if is_closed || state.is_protocol_closed() {
+        let raw = sid.raw()
+        let _ = state.pending_tx.remove(raw)
+        let _ = state.streams.remove(raw)
+        return false
+    }
+    state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+    !state.is_protocol_closed()
+}
+
+/// Pushes `Event.Closed` at most once per connection so `Connection` and `Client` share one
+/// single-emission contract when both protocol and transport closes occur.
+priv fn state_emit_closed_once(mut s: State, is_application: bool, code: u64) {
+    if !s.closed_event_emitted {
+        s.closed_event_emitted = true
+        s.events.push(.Closed { is_application, code })
+    }
+}
+
+priv fn state_has_pending_tx(s: State, raw: u64) -> bool {
+    s.pending_tx.contains(raw)
+}
+
+priv fn state_queue_stream_tx(mut s: State, raw: u64, data: [u8], fin: bool) {
+    if s.pending_tx.remove(raw) is .Some(p) {
+        p.buf.push_bytes(data)
+        if fin { p.fin = true }
+        s.pending_tx.insert(raw, move p)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(data.len())
+        b.push_bytes(data)
+        s.pending_tx.insert(raw, PendingTx { buf: move b, offset: 0u64, fin })
+    }
+}

@@ -1,0 +1,662 @@
+/// Tests for shared ThinLTO partition digest inputs (`blood.thinlto.partition.v4`) and fail-closed
+/// linker proving in `cc.blood` and `link_proof/prove.blood`.
+namespace blood.emit
+
+priv fn thinlto_test_hash(seed: u64) -> blood.Hash {
+    blood.Hash { a: seed, b: seed * 3 + 1, c: seed * 7 + 5, d: seed * 13 + 11 }
+}
+
+priv fn thinlto_test_assert_distinct(values: [str]) {
+    for left in 0..values.len() {
+        for right in (left + 1)..values.len() {
+            assert values[left] != values[right]
+        }
+    }
+}
+
+priv fn thinlto_test_env_keys() -> Vec<str> {
+    [
+        "PATH", "HOME", "BLOOD_CACHE_DIR", "COMPILER_PATH", "BLOOD_LD",
+        "BLOOD_DIRECT_LD", "BLOOD_WIN_DIRECT_LLD", "BLOOD_USE_MOLD", "BLOOD_VERIFY",
+        "CCC_OVERRIDE_OPTIONS", "CLANG_CONFIG_PATH", "CLANG_NO_DEFAULT_CONFIG",
+        "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    ]
+}
+
+priv fn thinlto_test_save_env() -> Vec<Option<str>> needs { std.os.Libc } {
+    let keys = thinlto_test_env_keys()
+    [provide { std.sys.SystemEnv } { std.sys.Env.var(key) } for key in keys]
+}
+
+priv fn thinlto_test_restore_env(saved: Vec<Option<str>>) needs { std.os.Libc } {
+    let keys = thinlto_test_env_keys()
+    for index in 0..keys.len() {
+        cc_test_restore_env(keys[index], saved[index])
+    }
+}
+
+priv fn thinlto_test_isolate_env(
+    root: str,
+    path_value: str,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let home = "$root/home"
+    let cache = "$root/cache"
+    std.os.mkdir_all(home)?
+    std.os.mkdir_all(cache)?
+    for key in thinlto_test_env_keys() {
+        blood.drive_core.host_unsetenv(key)
+    }
+    blood.drive_core.host_setenv("PATH", path_value)
+    blood.drive_core.host_setenv("HOME", home)
+    blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+    blood.drive_core.host_setenv("BLOOD_DIRECT_LD", "0")
+    blood.drive_core.host_setenv("BLOOD_USE_MOLD", "0")
+}
+
+priv fn thinlto_test_write_clang(
+    path: str,
+    argv_log: str,
+    prog_name_reply: Option<str>,
+    stderr_line: Option<str>,
+    probe_log: Option<str>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let script = "#!/bin/sh\n"
+    script.push("if [ \"$$1\" = '--version' ]; then echo 'clang version 23.1.0'; exit 0; fi\n")
+    script.push("if [ \"$$1\" = '-dumpmachine' ]; then\n")
+    script.push("  echo 'x86_64-unknown-linux-gnu'; exit 0\nfi\n")
+    script.push("for a in \"$$@\"; do\n")
+    script.push("  case \"$$a\" in -print-prog-name=*)\n")
+    if probe_log is .Some(log_path) {
+        script.push("    echo PP >> '$log_path'\n")
+    }
+    if stderr_line is .Some(line) {
+        script.push("    echo '$line' >&2\n")
+    }
+    if prog_name_reply is .Some(reply) {
+        script.push("    echo '$reply'\n")
+    }
+    script.push("    exit 0 ;;\n  esac\ndone\n")
+    script.push("printf '%s\\n' \"$$*\" >> '$argv_log'\n")
+    script.push("out=\"\"; prev=\"\"\n")
+    script.push("for a in \"$$@\"; do\n")
+    script.push("  if [ \"$$prev\" = '-o' ]; then out=\"$$a\"; fi\n")
+    script.push("  prev=\"$$a\"\ndone\n")
+    script.push("if [ -n \"$$out\" ]; then : > \"$$out\"; fi\nexit 0\n")
+    cc_test_write_script(path, script, true)?
+}
+
+priv fn thinlto_test_write_exec_bytes(
+    path: str,
+    bytes: [u8],
+) needs { std.os.Libc } fails { std.os.Errno } {
+    tool_test_write(path, bytes)?
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755)?
+}
+
+priv fn thinlto_test_read_text(
+    path: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    std.os.read_file(path, mut bytes)?
+    bytes.to_str()?
+}
+
+priv fn thinlto_test_assert_shared_hit(
+    argv_log: str,
+    shared: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno, std.NotFound, blood.drive_core.IoFailed, std.Malformed } {
+    let lines = cc_test_read_log_lines(argv_log)?
+    assert lines.len() == 1
+    assert lines[0].contains("prune_interval=87600h")
+    assert lines[0].contains(shared)
+    let digest = thinlto_test_read_text("$shared/.partition-digest")?.trim()
+    assert digest.len() == 64
+    digest
+}
+
+priv fn thinlto_test_assert_fallback(
+    argv_log: str,
+    hc_root: str,
+) -> str needs { std.os.Libc } fails { std.os.Errno, std.NotFound, blood.drive_core.IoFailed, std.Malformed } {
+    assert !std.os.exists(hc_root)?
+    let lines = cc_test_read_log_lines(argv_log)?
+    assert lines.len() == 1
+    let line = lines.pop() ?? ""
+    assert line.contains("prune_interval=1200s")
+    assert !line.contains(hc_root)
+    line
+}
+
+priv fn thinlto_test_cc() -> CcIdentity {
+    let triple = "x86_64-unknown-linux-gnu"
+    CcIdentity {
+        version: "clang version 23.1.0",
+        target: triple,
+        flags: cc_identity_flags(.Release, triple, "generic", .Thin),
+    }
+}
+
+priv fn thinlto_test_shared_plan(
+    out_path: str,
+    shared_dir: str,
+    target: blood.drive_core.Target,
+) -> blood.drive_core.LinkPlan {
+    blood.drive_core.LinkPlan {
+        objects: [],
+        out_path: out_path.clone(),
+        purpose: .Release,
+        target,
+        thinlto_cache_dir: .Some(shared_dir.clone()),
+        knobs: blood.drive_core.LinkKnobs { thinlto_cache_shared: true },
+    }
+}
+
+test "emit_thinlto_partition_digest uses v4 and binds linker, wasm features, and ld_flags" {
+    let target = blood.drive_core.LINUX_X64
+    let cc = thinlto_test_cc()
+    let base_plan = blood.drive_core.LinkPlan {
+        objects: [],
+        out_path: "out/app",
+        purpose: .Release,
+        target,
+        lto_cpu: "x86-64-v3",
+        lto_features: "+avx2",
+        wasm_lto_features: "+simd128",
+    }
+    let base_linker = ThinLtoLinkerIdentity {
+        lld_tag: lp_lld_tag(.Lld),
+        program: "/opt/llvm/bin/ld.lld",
+        real_path: "/opt/llvm/bin/lld",
+        digest: thinlto_test_hash(1),
+    }
+    let base_flags: Vec<str> = ["-pie", "-Wl,--gc-sections"]
+    let base = emit_thinlto_partition_digest(base_plan, cc, false, base_linker, base_flags)
+    assert base.len() == 64
+
+    // Exact blood.thinlto.partition.v4 encoding and divergence from legacy v1/v2/v3 domains.
+    let expected_key = ThinLtoPartitionKey {
+        cc_digest: cc_identity_digest(cc),
+        target_triple: target.triple(),
+        lto_cpu: "x86-64-v3",
+        lto_features: "+avx2",
+        wasm_lto_features: "+simd128",
+        tlsdesc: false,
+        linker: base_linker.clone(),
+        ld_flags: base_flags.clone(),
+    }
+    let expected_bytes = blood.codec.pack(expected_key)
+    let expected_v4 = blood.digest("blood.thinlto.partition.v4", expected_bytes.view_of())
+    assert base == blood.Hash.hex(expected_v4)
+    assert base != blood.Hash.hex(blood.digest("blood.thinlto.partition.v3", expected_bytes.view_of()))
+    assert base != blood.Hash.hex(blood.digest("blood.thinlto.partition.v2", expected_bytes.view_of()))
+    assert base != blood.Hash.hex(blood.digest("b2.thinlto.partition.v1", expected_bytes.view_of()))
+
+    let legacy_bytes: Vec<u8> = []
+    bind.Pack.pack(cc_identity_digest(cc), mut legacy_bytes.items)
+    bind.Pack.pack(target.triple(), mut legacy_bytes.items)
+    bind.Pack.pack(base_plan.lto_cpu, mut legacy_bytes.items)
+    bind.Pack.pack(base_plan.lto_features, mut legacy_bytes.items)
+    bind.Pack.pack(false, mut legacy_bytes.items)
+    bind.Pack.pack("lld", mut legacy_bytes.items)
+    assert base != blood.Hash.hex(blood.digest("b2.thinlto.partition.v1", legacy_bytes.view_of()))
+
+    // Linker digest, selected path, canonical path, and LinkLld tag.
+    let other_digest = ThinLtoLinkerIdentity {
+        digest: thinlto_test_hash(2), ..base_linker.clone()
+    }
+    let other_program = ThinLtoLinkerIdentity {
+        program: "/opt/llvm/bin/ld.lld-alias", ..base_linker.clone()
+    }
+    let other_real = ThinLtoLinkerIdentity {
+        real_path: "/opt/llvm/bin/lld-23", ..base_linker.clone()
+    }
+    let other_tag = ThinLtoLinkerIdentity {
+        lld_tag: lp_lld_tag(.At { path: "/opt/llvm/bin/ld.lld" }), ..base_linker.clone()
+    }
+    thinlto_test_assert_distinct([
+        base.clone(),
+        emit_thinlto_partition_digest(base_plan, cc, false, other_digest, base_flags),
+        emit_thinlto_partition_digest(base_plan, cc, false, other_program, base_flags),
+        emit_thinlto_partition_digest(base_plan, cc, false, other_real, base_flags),
+        emit_thinlto_partition_digest(base_plan, cc, false, other_tag, base_flags),
+    ])
+
+    // Defensive wasm_lto_features keying and boundary framing against lto_features.
+    let wasm_empty = blood.drive_core.LinkPlan { wasm_lto_features: "", ..base_plan.clone() }
+    let wasm_other = blood.drive_core.LinkPlan {
+        wasm_lto_features: "+simd128,+bulk-memory", ..base_plan.clone()
+    }
+    let wasm_shifted = blood.drive_core.LinkPlan {
+        lto_features: "+avx2+simd", wasm_lto_features: "128", ..base_plan.clone()
+    }
+    thinlto_test_assert_distinct([
+        base.clone(),
+        emit_thinlto_partition_digest(wasm_empty, cc, false, base_linker, base_flags),
+        emit_thinlto_partition_digest(wasm_other, cc, false, base_linker, base_flags),
+        emit_thinlto_partition_digest(wasm_shifted, cc, false, base_linker, base_flags),
+    ])
+
+    // ld_flags preserve presence, order, and element boundaries (no raw concatenation).
+    thinlto_test_assert_distinct([
+        base,
+        emit_thinlto_partition_digest(base_plan, cc, false, base_linker, []),
+        emit_thinlto_partition_digest(
+            base_plan, cc, false, base_linker, ["-Wl,--gc-sections", "-pie"],
+        ),
+        emit_thinlto_partition_digest(
+            base_plan, cc, false, base_linker, ["-no-pie", "-Wl,--gc-sections"],
+        ),
+        emit_thinlto_partition_digest(
+            base_plan, cc, false, base_linker, ["-pie-Wl,--gc-sections"],
+        ),
+        emit_thinlto_partition_digest(base_plan, cc, false, base_linker, ["-L", "/a"]),
+        emit_thinlto_partition_digest(base_plan, cc, false, base_linker, ["-L/a"]),
+    ])
+}
+
+test "shared ThinLTO partition rejects replaced ld.lld, retargeted symlink, and changed ld_flags" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let saved = thinlto_test_save_env()
+        defer thinlto_test_restore_env(saved)
+        let root = blood.drive_core.scratch_work_dir("emit-thinlto-part")?
+        defer { std.os.remove_all(root) ?? () }
+
+        let bin_dir = "$root/bin"
+        let real_dir = "$root/real"
+        std.os.mkdir_all(bin_dir)?
+        std.os.mkdir_all(real_dir)?
+        thinlto_test_isolate_env(root, bin_dir)?
+
+        let argv_log = "$root/argv.log"
+        let probe_log = "$root/probe.log"
+        let clang = "$bin_dir/clang"
+        let lld_a = "$real_dir/lld-a"
+        let lld_b = "$real_dir/lld-b"
+        let lld_link = "$bin_dir/ld.lld"
+        thinlto_test_write_clang(clang, argv_log, .None, .None, .Some(probe_log.clone()))?
+        let lld_v1 = "#!/bin/sh\nif [ \"$$1\" = '--version' ]; then echo 'LLD 23.1.0'; fi\nexit 0\n"
+        cc_test_write_script(lld_a, lld_v1, true)?
+        cc_test_write_script(lld_b, lld_v1, true)?
+        std.os.symlink(lld_a, lld_link)?
+
+        let linux_x64 = blood.drive_core.LINUX_X64
+        let cc = thinlto_test_cc()
+        let disk = blood.drive_core.system_disk()
+        let shared = "$root/hc/thinlto/0123456789abcdef"
+        let pie_spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { ld_flags: ["-pie"] },
+        }
+
+        // 1. First link seeds the shared partition with the v4 digest (pinned sibling ld.lld,
+        //    so no -print-prog-name probe is spawned).
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app1", shared, linux_x64),
+            pie_spec.clone(), "$root/objs1", clang, cc.clone(), linux_x64, mut disk,
+        )?
+        assert !std.os.exists(probe_log)?
+        let digest1 = thinlto_test_assert_shared_hit(argv_log, shared)?
+
+        // 2. Identical repeat reuses the shared partition without spawning -print-prog-name.
+        std.os.unlink_quiet(argv_log)
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app2", shared, linux_x64),
+            pie_spec.clone(), "$root/objs2", clang, cc.clone(), linux_x64, mut disk,
+        )?
+        assert !std.os.exists(probe_log)?
+        assert thinlto_test_assert_shared_hit(argv_log, shared)? == digest1
+
+        // 3. Different allowlisted ld_flags falls back to per-DB without touching shared digest.
+        std.os.unlink_quiet(argv_log)
+        let nopie_spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { ld_flags: ["-no-pie"] },
+        }
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app3", shared, linux_x64),
+            nopie_spec, "$root/objs3", clang, cc.clone(), linux_x64, mut disk,
+        )?
+        let lines3 = cc_test_read_log_lines(argv_log)?
+        assert lines3.len() == 1
+        assert lines3[0].contains("prune_interval=1200s")
+        assert !lines3[0].contains(shared)
+        assert thinlto_test_read_text("$shared/.partition-digest")?.trim() == digest1
+
+        // 4. Retargeting the ld.lld symlink (even to identical bytes) falls back to per-DB.
+        std.os.unlink_quiet(lld_link)
+        std.os.symlink(lld_b, lld_link)?
+        std.os.unlink_quiet(argv_log)
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app4", shared, linux_x64),
+            pie_spec.clone(), "$root/objs4", clang, cc.clone(), linux_x64, mut disk,
+        )?
+        let lines4 = cc_test_read_log_lines(argv_log)?
+        assert lines4.len() == 1
+        assert lines4[0].contains("prune_interval=1200s")
+        assert !lines4[0].contains(shared)
+
+        // 5. Replacing an ID-less ld.lld script in place at the original target falls back.
+        std.os.unlink_quiet(lld_link)
+        std.os.symlink(lld_a, lld_link)?
+        let lld_v2 = "#!/bin/sh\n# patched-lld-build\n"
+        lld_v2.push("if [ \"$$1\" = '--version' ]; then echo 'LLD 23.1.0'; fi\nexit 0\n")
+        cc_test_write_script(lld_a, lld_v2, true)?
+        std.os.unlink_quiet(argv_log)
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app5", shared, linux_x64),
+            pie_spec.clone(), "$root/objs5", clang, cc.clone(), linux_x64, mut disk,
+        )?
+        let lines5 = cc_test_read_log_lines(argv_log)?
+        assert lines5.len() == 1
+        assert lines5[0].contains("prune_interval=1200s")
+        assert !lines5[0].contains(shared)
+
+        // 6. A fresh shared dir records a distinct digest for the replaced ld.lld bytes.
+        let shared_v2 = "$root/hc2/thinlto/0123456789abcdef"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app6", shared_v2, linux_x64),
+            pie_spec, "$root/objs6", clang, cc, linux_x64, mut disk,
+        )?
+        let digest2 = thinlto_test_read_text("$shared_v2/.partition-digest")?.trim()
+        assert digest2.len() == 64
+        assert digest2 != digest1
+    }
+}
+
+test "shared ThinLTO ELF proof follows tool_content build-ID contract and BLOOD_VERIFY=1" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let saved = thinlto_test_save_env()
+        defer thinlto_test_restore_env(saved)
+        let root = blood.drive_core.scratch_work_dir("emit-thinlto-buildid")?
+        defer { std.os.remove_all(root) ?? () }
+
+        let bin_dir = "$root/bin"
+        std.os.mkdir_all(bin_dir)?
+        thinlto_test_isolate_env(root, bin_dir)?
+
+        let clang = "$bin_dir/clang"
+        let lld_path = "$bin_dir/ld.lld"
+        thinlto_test_write_clang(clang, "$root/argv.log", .None, .None, .None)?
+
+        let id_a = tool_test_fill(1u8, 20u64)
+        let id_b = tool_test_patch_first(id_a.view_of(), 0xeeu8)
+        let payload_a = tool_test_bytes(0xa5u8, 64u64)
+        let payload_b = tool_test_patch_first(payload_a.view_of(), 0x3cu8)
+        let elf_a = tool_test_elf_valid(id_a.view_of(), payload_a.view_of())
+        let elf_b_id = tool_test_elf_valid(id_b.view_of(), payload_a.view_of())
+        let elf_a_patched = tool_test_elf_valid(id_a.view_of(), payload_b.view_of())
+
+        let linux_x64 = blood.drive_core.LINUX_X64
+        let tc_cache = emit_toolchain_cache_dir()
+        let choice = blood.drive_core.ElfLinkChoice {
+            target_triple: linux_x64.triple(),
+            lld: .At { path: lld_path.clone() },
+            lld_tlsdesc: false,
+        }
+
+        // Default mode trusts the embedded NT_GNU_BUILD_ID (matching prove_native_inputs/clang).
+        thinlto_test_write_exec_bytes(lld_path, elf_a.view_of())?
+        let .Some(proved_a) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang, clang, choice.clone(), [],
+        ) else { assert false; return }
+        let want_id_a = blood.digest("b2.emit.tool-elf-build-id.v1", id_a.view_of())
+        assert proved_a.digest == want_id_a
+
+        // A changed build ID produces a distinct digest under default mode.
+        thinlto_test_write_exec_bytes(lld_path, elf_b_id.view_of())?
+        let .Some(proved_b_id) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang, clang, choice.clone(), [],
+        ) else { assert false; return }
+        assert proved_b_id.digest != proved_a.digest
+
+        // A same-build-ID payload edit keeps the ID digest by default, and diverges under
+        // BLOOD_VERIFY=1 (full-file BLAKE3).
+        thinlto_test_write_exec_bytes(lld_path, elf_a_patched.view_of())?
+        let .Some(proved_patched) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang, clang, choice.clone(), [],
+        ) else { assert false; return }
+        assert proved_patched.digest == proved_a.digest
+
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
+        let .Some(verify_patched) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang, clang, choice.clone(), [],
+        ) else { assert false; return }
+        thinlto_test_write_exec_bytes(lld_path, elf_a.view_of())?
+        let .Some(verify_a) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang, clang, choice, [],
+        ) else { assert false; return }
+        assert verify_a.digest != verify_patched.digest
+        assert verify_a.digest != proved_a.digest
+    }
+}
+
+test "shared ThinLTO fails closed when ELF linker is unproved, mismatched, empty, or unreadable" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let saved = thinlto_test_save_env()
+        defer thinlto_test_restore_env(saved)
+        let root = blood.drive_core.scratch_work_dir("emit-thinlto-failclosed")?
+        defer { std.os.remove_all(root) ?? () }
+
+        let bin_dir = "$root/bin"
+        let path_dir = "$root/path"
+        std.os.mkdir_all(bin_dir)?
+        std.os.mkdir_all(path_dir)?
+        thinlto_test_isolate_env(root, path_dir)?
+
+        let linux_x64 = blood.drive_core.LINUX_X64
+        let cc = thinlto_test_cc()
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec {}
+        let argv_log = "$root/argv.log"
+        let probe_log = "$root/probe.log"
+
+        // 1. Unpinned PATH ld.lld whose -print-prog-name returns bare name (unproved) falls back
+        //    without creating the shared host cache root.
+        let clang_unproved = "$bin_dir/clang-25"
+        let path_lld = "$path_dir/ld.lld"
+        thinlto_test_write_clang(
+            clang_unproved, argv_log, .Some("ld.lld"), .None, .Some(probe_log.clone()),
+        )?
+        cc_test_write_script(path_lld, "#!/bin/sh\necho 'LLD 23.1.0'\n", true)?
+        let hc_unproved = "$root/hc-unproved"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app-unproved", "$hc_unproved/thinlto/0123456789abcdef", linux_x64,
+            ),
+            spec.clone(), "$root/objs-unproved", clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        assert cc_test_read_log_lines(probe_log)?.len() == 1
+        let unproved_argv = thinlto_test_assert_fallback(argv_log, hc_unproved)?
+        assert unproved_argv.contains("-fuse-ld=lld")
+
+        // 2. Unproved linker with aliasing objs_dir disables the cache entirely (no per-DB dir).
+        std.os.unlink_quiet(argv_log)
+        let alias_objs = "$root/objs-alias"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app-alias", "$alias_objs/thinlto/0123456789abcdef", linux_x64,
+            ),
+            spec.clone(), alias_objs, clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        assert !std.os.exists(alias_objs)?
+        let alias_lines = cc_test_read_log_lines(argv_log)?
+        assert alias_lines.len() == 1
+        assert !alias_lines[0].contains("--thinlto-cache-dir=")
+        assert !alias_lines[0].contains("--thinlto-cache-policy=")
+
+        // 3. Active Clang default config file in -print-prog-name -v stderr fails closed.
+        std.os.unlink_quiet(argv_log)
+        thinlto_test_write_clang(
+            clang_unproved, argv_log, .Some(path_lld.clone()),
+            .Some("Configuration file: /etc/clang/default.cfg"), .None,
+        )?
+        let hc_cfg = "$root/hc-cfg"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app-cfg", "$hc_cfg/thinlto/0123456789abcdef", linux_x64,
+            ),
+            spec.clone(), "$root/objs-cfg", clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        let _ = thinlto_test_assert_fallback(argv_log, hc_cfg)?
+
+        // 4. Zero-byte and dangling-symlink resolved ld.lld fail closed.
+        let zero_lld = "$root/zero-ld.lld"
+        cc_test_write_script(zero_lld, "", true)?
+        thinlto_test_write_clang(clang_unproved, argv_log, .Some(zero_lld), .None, .None)?
+        std.os.unlink_quiet(argv_log)
+        let hc_zero = "$root/hc-zero"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app-zero", "$hc_zero/thinlto/0123456789abcdef", linux_x64,
+            ),
+            spec.clone(), "$root/objs-zero", clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        let _ = thinlto_test_assert_fallback(argv_log, hc_zero)?
+
+        let dangling_lld = "$root/dangling-ld.lld"
+        std.os.symlink("$root/missing-ld.lld", dangling_lld)?
+        thinlto_test_write_clang(clang_unproved, argv_log, .Some(dangling_lld), .None, .None)?
+        std.os.unlink_quiet(argv_log)
+        let hc_dangling = "$root/hc-dangling"
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app-dang", "$hc_dangling/thinlto/0123456789abcdef", linux_x64,
+            ),
+            spec.clone(), "$root/objs-dang", clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        let _ = thinlto_test_assert_fallback(argv_log, hc_dangling)?
+
+        // 5. Unreadable (0o111) resolved ld.lld fails closed for non-root callers.
+        if (try blood.dev.checked_worker_uid()).ok() is .Some(uid) && uid != 0 {
+            let secret_lld = "$root/secret-ld.lld"
+            cc_test_write_script(secret_lld, "#!/bin/sh\nexit 0\n", true)?
+            let fd = std.os.open(secret_lld, std.os.O_RDONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 0o111)?
+            thinlto_test_write_clang(clang_unproved, argv_log, .Some(secret_lld), .None, .None)?
+            std.os.unlink_quiet(argv_log)
+            let hc_secret = "$root/hc-secret"
+            let _ = link_package_with_host(
+                thinlto_test_shared_plan(
+                    "$root/app-secret", "$hc_secret/thinlto/0123456789abcdef", linux_x64,
+                ),
+                spec.clone(), "$root/objs-secret", clang_unproved, cc.clone(), linux_x64, mut disk,
+            )?
+            let _ = thinlto_test_assert_fallback(argv_log, hc_secret)?
+        }
+
+        // 6. Positive control for unpinned PATH ld.lld (1 uncached -print-prog-name probe per
+        //    eligible shared ThinLTO link, including on warm repeat), then choice mismatch
+        //    returns None.
+        let tc_cache = emit_toolchain_cache_dir()
+        std.os.unlink_quiet(probe_log)
+        thinlto_test_write_clang(
+            clang_unproved, argv_log, .Some(path_lld.clone()), .None, .Some(probe_log.clone()),
+        )?
+        let shared_ok = "$root/hc-ok/thinlto/0123456789abcdef"
+        std.os.unlink_quiet(argv_log)
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app-ok1", shared_ok, linux_x64),
+            spec.clone(), "$root/objs-ok1", clang_unproved, cc.clone(), linux_x64, mut disk,
+        )?
+        assert cc_test_read_log_lines(probe_log)?.len() == 1
+        let ok_digest1 = thinlto_test_assert_shared_hit(argv_log, shared_ok)?
+        std.os.unlink_quiet(argv_log)
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan("$root/app-ok2", shared_ok, linux_x64),
+            spec, "$root/objs-ok2", clang_unproved, cc, linux_x64, mut disk,
+        )?
+        assert cc_test_read_log_lines(probe_log)?.len() == 2
+        let ok_digest2 = thinlto_test_assert_shared_hit(argv_log, shared_ok)?
+        assert ok_digest2 == ok_digest1
+
+        let ok_choice = blood.drive_core.ElfLinkChoice {
+            target_triple: linux_x64.triple(),
+            lld: .Lld,
+            lld_tlsdesc: false,
+        }
+        let .Some(proved) = emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang_unproved, clang_unproved, ok_choice, [],
+        ) else { assert false; return }
+        let expected_real = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path_lld)? }
+        assert proved.lld_tag == lp_lld_tag(.Lld)
+        assert proved.program == path_lld
+        assert proved.real_path == expected_real
+        let wrong_choice = blood.drive_core.ElfLinkChoice {
+            target_triple: linux_x64.triple(),
+            lld: .Versioned { ver: 99 },
+            lld_tlsdesc: false,
+        }
+        assert emit_thinlto_prove_linker(
+            tc_cache, linux_x64, clang_unproved, clang_unproved, wrong_choice, [],
+        ) is .None
+    }
+}
+
+test "shared ThinLTO fails closed for COFF even with warm win_lld discovery and clang override" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let saved = thinlto_test_save_env()
+        defer thinlto_test_restore_env(saved)
+        let root = blood.drive_core.scratch_work_dir("emit-thinlto-coff")?
+        defer { std.os.remove_all(root) ?? () }
+
+        let win_dir = "$root/win"
+        let win_lib = "$win_dir/lib"
+        std.os.mkdir_all(win_lib)?
+        thinlto_test_isolate_env(root, win_dir)?
+        for lib_name in ["kernel32.lib", "ucrt.lib", "msvcrt.lib"] {
+            cc_test_write_script("$win_lib/$lib_name", "stub", false)?
+        }
+        let win_lld = "$win_dir/lld-link.exe"
+        let win_clang = "$win_dir/clang"
+        let argv_log = "$root/win-argv.log"
+        cc_test_write_script(win_lld, "lld-link-v1", true)?
+        let win_script = "#!/bin/sh\n"
+        win_script.push("if [ \"$$1\" = '-###' ]; then\n")
+        win_script.push("  printf ' \"%s\" \"-out:a.exe\" \"-libpath:%s\"\\n' ")
+        win_script.push("'$win_lld' '$win_lib' >&2\n  exit 0\nfi\n")
+        win_script.push("printf '%s\\n' \"$$*\" >> '$argv_log'\n")
+        win_script.push("out=\"\"; prev=\"\"\n")
+        win_script.push("for a in \"$$@\"; do\n")
+        win_script.push("  if [ \"$$prev\" = '-o' ]; then out=\"$$a\"; fi\n")
+        win_script.push("  prev=\"$$a\"\ndone\n")
+        win_script.push("if [ -n \"$$out\" ]; then : > \"$$out\"; fi\nexit 0\n")
+        cc_test_write_script(win_clang, win_script, true)?
+
+        let win_target = blood.drive_core.WINDOWS_X64
+        let tc_cache = emit_toolchain_cache_dir()
+        // Warm cached discovery, then disable direct linking and set Clang overrides; the
+        // end-to-end COFF ThinLTO link must still fall back to per-DB without creating hc_win
+        // (win_lld_tests.blood covers link_win_lld_argv rejecting -flto=thin).
+        assert blood.drive_core.discover_win_lld_toolchain_cached(
+            tc_cache, win_clang, win_target,
+        ) is .Some
+        blood.drive_core.host_setenv("BLOOD_WIN_DIRECT_LLD", "0")
+        blood.drive_core.host_setenv("COMPILER_PATH", "$root/override-bin")
+        blood.drive_core.host_setenv("CCC_OVERRIDE_OPTIONS", "s/-fuse-ld=lld/-fuse-ld=other/")
+
+        let hc_win = "$root/hc-win"
+        let win_cc = CcIdentity {
+            version: "clang version 23.1.0",
+            target: win_target.triple(),
+            flags: cc_identity_flags(.Release, win_target.triple(), "generic", .Thin),
+        }
+        let disk = blood.drive_core.system_disk()
+        let _ = link_package_with_host(
+            thinlto_test_shared_plan(
+                "$root/app.exe", "$hc_win/thinlto/0123456789abcdef", win_target,
+            ),
+            NativeLinkSpec {}, "$root/objs-win", win_clang, win_cc,
+            blood.drive_core.LINUX_X64, mut disk,
+        )?
+        assert !std.os.exists(hc_win)?
+        let lines = cc_test_read_log_lines(argv_log)?
+        assert lines.len() == 1
+        assert lines[0].contains("prune_interval=1200s")
+        assert !lines[0].contains(hc_win)
+    }
+}

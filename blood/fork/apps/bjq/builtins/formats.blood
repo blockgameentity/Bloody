@@ -1,0 +1,190 @@
+namespace bjq;
+
+/// The text a formatter works on: a string as it is, everything else as compact JSON.
+priv fn text_of(v: Value) -> str {
+    match v {
+        Value.Str { value } => value.clone(),
+        _ => to_json_text(v),
+    }
+}
+
+/// A format name is an ordinary argument. Even `@unknown` is a
+/// catchable error when evaluated, and `@unknown "plain"` is valid.
+priv fn format_value(input: Value, arg: Value) -> Value fails { Fault } {
+    let .Str(name) = arg else { fail runtime("${describe(arg)} is not a valid format") }
+    let .Some(fmt) = formatter_named(name) else { fail runtime("${name} is not a valid format") }
+    let formatted = std.bytes.Bytes.with_capacity(32)
+    push_formatted(mut formatted, fmt, input)?;
+    .Str(formatted.to_str() ?? "")
+}
+
+/// Appends `v` formatted by `@kind`, matching jq's exact bytes.
+priv fn push_formatted(mut out: std.bytes.Bytes, kind: Formatter, v: Value) fails { Fault } {
+    match kind {
+        Formatter.Text => out.push_str(text_of(v)),
+        Formatter.Json => out.push_str(to_json_text(v)),
+        Formatter.Html => push_html(mut out, text_of(v)),
+        Formatter.Uri => {
+            let s: str = ""
+            std.enc.push_percent(mut s, text_of(v), std.enc.PercentSet.Component)
+            out.push_str(s)
+        },
+        Formatter.Base64 => {
+            let raw: Vec<u8> = std.bytes.of_str(text_of(v))
+            let s: str = ""
+            std.enc.push_base64(mut s, raw.view_of(), raw.len(), std.enc.Base64.Standard)
+            out.push_str(s)
+        },
+        Formatter.Base64d => push_base64d(mut out, text_of(v))?,
+        Formatter.Csv => push_row(mut out, v, false)?,
+        Formatter.Tsv => push_row(mut out, v, true)?,
+        Formatter.Sh => push_sh(mut out, v)?,
+    }
+}
+
+/// `@base64d` matching jq's decoder: stops at the first `=`, accepts unpadded input (JWTs) and
+/// non-zero unused tail bits, rejects a single leftover digit as "trailing base64 byte found",
+/// and turns non-UTF-8 bytes into U+FFFD.
+priv fn push_base64d(mut out: std.bytes.Bytes, s: str) fails { Fault } {
+    let decoded: buf<u8> = std.buf.new<u8>()
+    let _ = try {
+        std.enc.base64_decode_with(s, .StandardNoPad, .Lenient, mut decoded)?
+    } catch {
+        std.Malformed { at } => {
+            let stop: u64 = std.bytes.find_byte(s, 0u64, s.len, 61u8)
+            if at == stop { fail runtime("${describe(Value.Str(s.clone()))} trailing base64 byte found") }
+            fail runtime("${describe(Value.Str(s.clone()))} is not valid base64 data")
+        },
+    }
+    out.push_str(jq_text(decoded.view_of()))
+}
+
+/// `@csv` and `@tsv`: one comma- or tab-separated row, from an array of scalars.
+priv fn push_row(mut out: std.bytes.Bytes, v: Value, tsv: bool) fails { Fault } {
+    let items: buf<Value> = match v {
+        Value.List { items } => items,
+        other => {
+            let name = if tsv { "tsv" } else { "csv" }
+            fail runtime("${describe(other)} cannot be ${name}-formatted, only array")
+        },
+    }
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(if tsv { 9u8 } else { 44u8 }) }
+        push_row_cell(mut out, items.get(i), tsv)?
+    }
+}
+
+priv fn push_row_cell(mut out: std.bytes.Bytes, v: Value, tsv: bool) fails { Fault } {
+    match v {
+        Value.Null => (),
+        Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        Value.Number { value } => if !is_nan_text(value.text) { push_number_text(mut out, value.text) },
+        Value.Str { value } => if tsv { push_tsv_cell(mut out, value) } else { push_csv_cell(mut out, value) },
+        other => fail runtime("${describe(other)} is not valid in a csv row"),
+    }
+}
+
+/// A CSV cell: always quoted, with `"` doubled and NUL escaped as `\0`.
+priv fn push_csv_cell(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let c = s.byte(i)
+        if c == '"' || c == 0 {
+            if i > at { out.push_str(s[at..i]) }
+            out.push_str(if c == '"' { "\"\"" } else { "\\0" })
+            at = i + 1
+        }
+        i = i + 1u64
+    }
+    if at < s.len { out.push_str(s[at..s.len]) }
+    out.push_byte(34u8)
+}
+
+/// A TSV cell: `\\`, tab, newline, CR, and NUL escaped (matching jq), everything else as written.
+priv fn push_tsv_cell(mut out: std.bytes.Bytes, s: str) {
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c == '\\' || c == '\t' || c == '\n' || c == '\r' || c == 0u8 {
+            if i > at { out.push_str(s[at..i]) }
+            if c == '\\' { out.push_str("\\\\") }
+            else if c == '\t' { out.push_str("\\t") }
+            else if c == '\n' { out.push_str("\\n") }
+            else if c == '\r' { out.push_str("\\r") }
+            else { out.push_str("\\0") }
+            at = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if at < s.len { out.push_str(s[at..s.len]) }
+}
+
+/// `@sh`: every scalar shell-quoted, an array's elements separated by one space. Inside the
+/// quotes a `'` closes, escapes and reopens the quotation, and a NUL byte is spelled as jq
+/// spells it: a backslash and a `0`, so no shell word can hold a truncated value.
+priv fn push_sh(mut out: std.bytes.Bytes, v: Value) fails { Fault } {
+    match v {
+        Value.List { items } => {
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(32u8) }
+                push_sh_one(mut out, items.get(i))?
+            }
+        },
+        other => push_sh_one(mut out, other)?,
+    }
+}
+
+priv fn push_sh_one(mut out: std.bytes.Bytes, v: Value) fails { Fault } {
+    match v {
+        Value.Null => out.push_str("null"),
+        Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        Value.Number { value } => push_number_text(mut out, value.text),
+        Value.Str { value } => {
+            out.push_byte(39u8)
+            let at: u64 = 0u64
+            let i: u64 = 0u64
+            while i < value.len {
+                let c: u8 = value.byte(i)
+                if c == '\'' || c == 0u8 {
+                    if i > at { out.push_str(value[at..i]) }
+                    // jq 1.8.2 escapes exactly these two bytes: a quote closes, escapes and
+                    // reopens the word, and a NUL becomes a backslash then a `0` (92u8, 48u8)
+                    // inside the quotes, never a raw NUL. Every other byte is copied verbatim.
+                    if c == '\'' { out.push_str("'\\''") } else { out.push_str("\\0") }
+                    at = i + 1u64
+                }
+                i = i + 1u64
+            }
+            if at < value.len { out.push_str(value[at..value.len]) }
+            out.push_byte(39u8)
+        },
+        other => fail runtime("${describe(other)} can not be escaped for shell"),
+    }
+}
+
+/// `@html`: `&`, `<`, `>`, `'` and `"` become their entities and NUL becomes `\0`;
+/// every other byte is copied.
+priv fn push_html(mut out: std.bytes.Bytes, s: str) {
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        let entity: str = if c == 38u8 { "&amp;" }
+            else if c == 60u8 { "&lt;" }
+            else if c == 62u8 { "&gt;" }
+            else if c == '\'' { "&apos;" }
+            else if c == '"' { "&quot;" }
+            else if c == 0 { "\\0" }
+            else { "" }
+        if entity.len > 0u64 {
+            if i > at { out.push_str(s[at..i]) }
+            out.push_str(entity)
+            at = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if at < s.len { out.push_str(s[at..s.len]) }
+}

@@ -1,0 +1,2104 @@
+/// Semantic idiom rules (see `RULE_META`), all emitted as `Advice` so existing code stays
+/// warning-clean while new regressions surface in `blood lint` and `blood lint --json`:
+/// * `SilentTryDiscard` — discarding the `Result` of a `try` expression (`let _ = try f()` or a
+///   statement-position `try f()`) outside `defer`, `errdefer`, and `layer` cleanup blocks.
+/// * `SwappableStrParams` — 4+ consecutive non-`mut` `str` parameters on a non-test function
+///   (sibling of `BoolParamFlag`; excludes `mut out: str` sinks).
+/// * `RedundantIsBeforeMatch` — `if x is V { match x { ... } }` with no `else` branch.
+/// * `CloneThenClear` — cloning a pure place immediately before assigning `[]` or calling `.clear()`.
+/// * `ManualForElse` — a `let` boolean flag flipped and broken out of a following `for` loop.
+namespace blood.lint;
+
+priv fn id_is_unit(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr) -> bool {
+    if e.id >= exprs.len() { return false }
+    exprs[e.id] is std.meta.ExprNode.Unit || exprs[e.id] is std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit }
+}
+
+priv fn id_peel_block_move(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> std.meta.Expr {
+    let cur = start
+    let n = exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= 16u64 || cur.id >= n { break cur }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Move { value } => { cur = value; continue(steps + 1u64) }
+            std.meta.ExprNode.Block { stmts, has_tail: true, tail } if stmts.len() == 0u64 => {
+                cur = tail
+                continue(steps + 1u64)
+            }
+            _ => break cur,
+        }
+    }
+}
+
+priv fn id_same_binding(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    let n = exprs.len()
+    let pa = id_peel_block_move(exprs, a)
+    let pb = id_peel_block_move(exprs, b)
+    if pa.id >= n || pb.id >= n { return false }
+    match (exprs[pa.id], exprs[pb.id]) {
+        (std.meta.ExprNode.Local { name: na }, std.meta.ExprNode.Local { name: nb }) => na == nb
+        (std.meta.ExprNode.Param { index: ia }, std.meta.ExprNode.Param { index: ib }) => ia == ib
+        _ => false,
+    }
+}
+
+/// Rule: `RedundantIsBeforeMatch` — `if x is .V { match x { ... } }` with no `else` branch.
+priv fn check_redundant_is_before_match(
+    subject: LintSubject,
+    site_id: u32,
+    cond: std.meta.Expr,
+    then_branch: std.meta.Expr,
+    else_branch: std.meta.Expr,
+    mut out: LintReport,
+) {
+    let exprs = subject.def.exprs
+    if cond.id >= exprs.len() || !id_is_unit(exprs, else_branch) { return }
+    let std.meta.ExprNode.Is { base, .. } = exprs[cond.id] else { return }
+    let inner = id_peel_block_move(exprs, then_branch)
+    if inner.id >= exprs.len() { return }
+    let std.meta.ExprNode.Match { scrutinee, .. } = exprs[inner.id] else { return }
+    if id_same_binding(exprs, base, scrutinee) {
+        flag_finding(
+            mut out,
+            RuleId.RedundantIsBeforeMatch,
+            subject.def_name,
+            blood.Site.Expr { id: site_id },
+            "`if x is …` immediately followed by `match x` inspects the same value twice",
+            "bind the variant fields directly in `if x is .Variant { .. }`, or drop the outer `if` and match once",
+        )
+    }
+}
+
+priv fn def_ty_is_str(types: Vec<std.meta.TyNode>, id: std.meta.Ty) -> bool {
+    push_ty_peel(types, id) is .Some(idx) && types[idx] is std.meta.TyNode.Str
+}
+
+/// Rule: `SwappableStrParams` — 4+ consecutive non-`mut` `str` parameters on a non-test function.
+priv fn check_swappable_str_params_fn(subject: LintSubject, func: blood.DefFn, mut out: LintReport) {
+    if func.params.len() < 4u64 || uw_is_test_file(subject.path) { return }
+    let max_run: u64 = match subject.sig {
+        .Some(sig) => match sig.node {
+            blood.SigNode.Fn { params, .. } => {
+                let run: u64 = 0
+                let best: u64 = 0
+                for p in params {
+                    let is_read_str = !(p.binder is blood.Binder.Mut)
+                        && peel_sig_ty_idx(sig.types, p.ty) is .Some(idx)
+                        && sig.types.nodes[idx] is blood.TyNode.Str
+                    if is_read_str {
+                        run += 1u64
+                        if run > best { best = run }
+                    } else {
+                        run = 0u64
+                    }
+                }
+                best
+            }
+            _ => 0u64,
+        }
+        .None => {
+            let run: u64 = 0
+            let best: u64 = 0
+            for p in func.params {
+                let is_read_str = match p.binder {
+                    std.meta.Binder.Mut { .. } => false
+                    std.meta.Binder.View { ty } | std.meta.Binder.Move { ty } => def_ty_is_str(subject.def.types, ty)
+                }
+                if is_read_str {
+                    run += 1u64
+                    if run > best { best = run }
+                } else {
+                    run = 0u64
+                }
+            }
+            best
+        }
+    }
+    if max_run >= 4u64 {
+        flag_finding(
+            mut out,
+            RuleId.SwappableStrParams,
+            subject.def_name,
+            blood.Site.Whole,
+            "function `${subject.label()}` takes $max_run consecutive `str` parameters; adjacent strings are easy to transpose at call sites",
+            "group related string arguments into a named struct or wrap distinct roles in newtypes",
+        )
+    }
+}
+
+/// Whether an expression's own value and the enclosing loop's `break` value are discarded.
+@derive(Copy)
+priv struct DiscardContext {
+    priv value: bool
+    priv loop_exit: bool
+}
+
+priv const DISCARD_USED: DiscardContext = DiscardContext { value: false, loop_exit: false }
+priv const DISCARD_STMT: DiscardContext = DiscardContext { value: true, loop_exit: false }
+
+/// Rule-specific differences in discard propagation shared by `silent_try_discard`,
+/// `unused_pure_result`, and `discarded_allocating_call`: `let _ = ...` counts as a discard for
+/// `SilentTry` and `AllocatingCall`; `defer`/`errdefer` cleanup actions are skipped only for
+/// `SilentTry`; and `FailValue`/`Propagate` operands keep `ctx` only for `AllocatingCall`.
+@derive(Copy)
+priv enum DiscardPolicy { SilentTry, PureResult, AllocatingCall }
+
+priv fn push_discard_id(mut stack: Vec<(u32, DiscardContext)>, e: std.meta.Expr, ctx: DiscardContext) {
+    if e.id <= std.u32.MAX.to_u64() { stack.push((e.id.to_u32(), ctx)) }
+}
+
+/// Push `def.exprs[idx]`'s direct children onto the LIFO `stack` in reverse evaluation order with
+/// their propagated `DiscardContext`. `Closure`, `Fork`, `Race`, `All`, `WithTimeout`, `Quoted`,
+/// and `defer` actions cannot `break` out of an enclosing loop, so they reset `loop_exit` to `false`.
+priv fn push_discard_children(
+    mut stack: Vec<(u32, DiscardContext)>,
+    mut kids: Vec<u32>,
+    def: blood.Def,
+    idx: u64,
+    ctx: DiscardContext,
+    policy: DiscardPolicy,
+) {
+    let used = DiscardContext { value: false, loop_exit: ctx.loop_exit }
+    let stmt = DiscardContext { value: true, loop_exit: ctx.loop_exit }
+    match def.exprs[idx] {
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            if on_fail is std.meta.OnFail.Default { fallback } {
+                push_discard_id(mut stack, fallback, ctx)
+            }
+            let val_ctx = if policy is DiscardPolicy.AllocatingCall { ctx } else { used }
+            push_discard_id(mut stack, value, val_ctx)
+        }
+        std.meta.ExprNode.Propagate { value } => {
+            let val_ctx = if policy is DiscardPolicy.AllocatingCall { ctx } else { used }
+            push_discard_id(mut stack, value, val_ctx)
+        }
+        std.meta.ExprNode.Defer { action, body } | std.meta.ExprNode.Errdefer { action, body } => {
+            push_discard_id(mut stack, body, ctx)
+            // Cleanup blocks cannot fail, so `defer { let _ = try close() }` is intentional.
+            if !(policy is DiscardPolicy.SilentTry) {
+                push_discard_id(mut stack, action, DISCARD_STMT)
+            }
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            if has_tail { push_discard_id(mut stack, tail, ctx) }
+            let si = stmts.len()
+            while si > 0 {
+                si -= 1
+                push_discard_id(mut stack, stmts[si], stmt)
+            }
+        }
+        std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+            let val_discard = !(policy is DiscardPolicy.PureResult)
+                && pattern.id < def.pats.len()
+                && def.pats[pattern.id] is std.meta.PatNode.Wildcard
+            push_discard_id(mut stack, body, ctx)
+            if else_body is .Some(eb) { push_discard_id(mut stack, eb, used) }
+            push_discard_id(mut stack, value, DiscardContext { value: val_discard, loop_exit: ctx.loop_exit })
+        }
+        std.meta.ExprNode.Let { value, body, .. } => {
+            push_discard_id(mut stack, body, ctx)
+            push_discard_id(mut stack, value, used)
+        }
+        std.meta.ExprNode.WithTimeout { duration, body, .. } => {
+            push_discard_id(mut stack, body, DiscardContext { value: ctx.value, loop_exit: false })
+            push_discard_id(mut stack, duration, used)
+        }
+        std.meta.ExprNode.Region { body }
+        | std.meta.ExprNode.Scope { body, .. }
+        | std.meta.ExprNode.Provide { body, .. }
+        | std.meta.ExprNode.Move { value: body } => {
+            push_discard_id(mut stack, body, ctx)
+        }
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            push_discard_id(mut stack, body, ctx)
+            for item in items {
+                let e = match item {
+                    std.meta.ProvideItem.Wiring { item: arg } => arg.value
+                    std.meta.ProvideItem.Service { layer, .. } => layer
+                }
+                push_discard_id(mut stack, e, used)
+            }
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            push_discard_id(mut stack, else_branch, ctx)
+            push_discard_id(mut stack, then_branch, ctx)
+            push_discard_id(mut stack, cond, used)
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            let ai = arms.len()
+            while ai > 0 {
+                ai -= 1
+                push_discard_id(mut stack, arms[ai].body, ctx)
+                if arms[ai].has_guard { push_discard_id(mut stack, arms[ai].guard, used) }
+            }
+            push_discard_id(mut stack, scrutinee, used)
+        }
+        std.meta.ExprNode.Try { body, arms, .. } => {
+            let ai = arms.len()
+            while ai > 0 {
+                ai -= 1
+                push_discard_id(mut stack, arms[ai].body, ctx)
+                if arms[ai].has_guard { push_discard_id(mut stack, arms[ai].guard, used) }
+            }
+            push_discard_id(mut stack, body, ctx)
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            push_discard_id(mut stack, body, DiscardContext { value: ctx.value, loop_exit: ctx.value })
+            for init in inits { push_discard_id(mut stack, init.value, used) }
+        }
+        std.meta.ExprNode.For { each } => {
+            // `else_body` runs after the `for` frame closes, so `break` inside it exits the outer loop.
+            if each.else_body is .Some(eb) { push_discard_id(mut stack, eb, ctx) }
+            push_discard_id(mut stack, each.body, DiscardContext { value: true, loop_exit: ctx.value })
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    push_discard_id(mut stack, end, used)
+                    push_discard_id(mut stack, start, used)
+                }
+                std.meta.ForSource.Seq { seq, .. } => push_discard_id(mut stack, seq, used)
+            }
+        }
+        std.meta.ExprNode.Break { value } => {
+            push_discard_id(mut stack, value, DiscardContext { value: ctx.loop_exit, loop_exit: ctx.loop_exit })
+        }
+        std.meta.ExprNode.Race { arms, .. } | std.meta.ExprNode.All { arms } => {
+            let arm_ctx = DiscardContext { value: ctx.value, loop_exit: false }
+            let ai = arms.len()
+            while ai > 0 {
+                ai -= 1
+                push_discard_id(mut stack, arms[ai], arm_ctx)
+            }
+        }
+        std.meta.ExprNode.Closure { closure } => push_discard_id(mut stack, closure.body, DISCARD_USED)
+        std.meta.ExprNode.Fork { body } | std.meta.ExprNode.Quoted { expr: body, .. } => {
+            push_discard_id(mut stack, body, DISCARD_USED)
+        }
+        std.meta.ExprNode.QuoteLet { slot, value, body, .. } => {
+            push_discard_id(mut stack, body, ctx)
+            push_discard_id(mut stack, value, used)
+            push_discard_id(mut stack, slot, used)
+        }
+        std.meta.ExprNode.Quote => ()
+        node => {
+            kids.clear()
+            blood.push_expr_children(mut kids, node)
+            let ki = kids.len()
+            while ki > 0 {
+                ki -= 1
+                stack.push((kids[ki], used))
+            }
+        }
+    }
+}
+
+priv fn walk_silent_try_expr(subject: LintSubject, root: std.meta.Expr, mut budget: u64, mut out: LintReport) {
+    let en = subject.def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    let stack: Vec<(u32, DiscardContext)> = [(root.id.to_u32(), DISCARD_USED)]
+    let kids: Vec<u32> = []
+    loop {
+        if budget == 0 { break }
+        let (eid, ctx) = stack.pop() ?? break
+        budget -= 1
+        let idx = eid.to_u64()
+        if idx >= en { continue }
+        if ctx.value && subject.def.exprs[idx] is std.meta.ExprNode.FailValue { on_fail: std.meta.OnFail.Result, .. } {
+            flag_finding(
+                mut out,
+                RuleId.SilentTryDiscard,
+                subject.def_name,
+                blood.Site.Expr { id: eid },
+                "discarded `try` result silently swallows any failure",
+                "propagate with `?`, handle expected failures in `catch { ... }`, or log the error",
+            )
+        }
+        push_discard_children(mut stack, mut kids, subject.def, idx, ctx, DiscardPolicy.SilentTry)
+    }
+}
+
+priv fn walk_silent_try_fn(subject: LintSubject, func: blood.DefFn, mut budget: u64, mut out: LintReport) {
+    if func.intrinsic is Option.Some { return }
+    for pre in func.pre { walk_silent_try_expr(subject, pre, mut budget, mut out) }
+    for post in func.post { walk_silent_try_expr(subject, post, mut budget, mut out) }
+    walk_silent_try_expr(subject, func.body, mut budget, mut out)
+}
+
+/// Rule: `SilentTryDiscard` — discard of a `try` expression's `Result` outside cleanup blocks.
+pub fn check_silent_try_discard(subject: LintSubject, mut out: LintReport) {
+    if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return }
+    if subject.def.exprs.len() == 0u64 { return }
+    let budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => walk_silent_try_fn(subject, func, mut budget, mut out)
+        blood.DefKind.Const { value, .. } => walk_silent_try_expr(subject, value, mut budget, mut out)
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops { walk_silent_try_fn(subject, op.func, mut budget, mut out) }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                if step is blood.LayerStep.Let { state } {
+                    walk_silent_try_expr(subject, state.value, mut budget, mut out)
+                }
+            }
+            for op in ops { walk_silent_try_fn(subject, op.func, mut budget, mut out) }
+        }
+        blood.DefKind.Service { ops, defaults: .Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: .Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is .Some(body) {
+                    walk_silent_try_expr(subject, body, mut budget, mut out)
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+@derive(Copy)
+priv struct IdClearTarget {
+    priv place: std.meta.Expr
+    priv preserves_cap: bool
+}
+
+priv struct PerfIdiomCtx {
+    priv check_clone_clear: bool
+    priv check_reverse_pop: bool
+    priv check_while_push: bool
+    priv check_map_double_probe: bool
+    priv check_manual_for_else: bool
+    priv has_synthetic: bool
+    priv reserved_loops: Set<u32> = Set.new<u32>()
+    priv vec_intr_loaded: bool = false
+    priv vec_len_spans: Set<u32> = Set.new<u32>()
+    priv vec_push_spans: Set<u32> = Set.new<u32>()
+    priv dot_members: Option<Map<u32, str>> = .None
+    priv seen_map_reads: Set<u32> = Set.new<u32>()
+    priv perf_idx: Option<PerfIndex> = Option<PerfIndex>.None
+    priv pres_loaded: bool = false
+    priv pres_locals: Option<blood.PresLocalTable> = Option<blood.PresLocalTable>.None
+    priv init_orders: Option<blood.InitOrderIndex> = Option<blood.InitOrderIndex>.None
+    priv scan_stack: Vec<u64> = []
+}
+
+priv fn ensure_idiom_open_dot(subject: LintSubject, mut ctx: PerfIdiomCtx) {
+    if ctx.perf_idx is .None && ctx.dot_members is .None {
+        ctx.dot_members = .Some(perf_build_open_dot(subject.open))
+    }
+}
+
+priv fn id_dot_member_eq(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, want: str) -> bool {
+    if subject.open.len() == 0u64 { return false }
+    ensure_idiom_open_dot(subject, mut ctx)
+    if ctx.perf_idx is .Some(idx) { return idx.open_dot.get_view(eid) is .Some(w) && w == want }
+    ctx.dot_members is .Some(dots) && dots.get_view(eid) is .Some(w) && w == want
+}
+
+priv fn id_env_slot_leaf_eq(subject: LintSubject, slot: u16, want: str) -> bool {
+    let name: view str = perf_env_slot_name_view(subject, slot)
+    name.len() != 0 && leaf_eq(name, want)
+}
+
+priv fn id_place_depth(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<u64> {
+    let cur = start
+    let n = exprs.len()
+    loop (depth: u64 = 0u64) {
+        cur = id_peel_block_move(exprs, cur)
+        if depth >= 16u64 || cur.id >= n { break Option<u64>.None }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Local | std.meta.ExprNode.Param => break Option<u64>.Some(depth)
+            std.meta.ExprNode.Field { base, .. } => { cur = base; continue(depth + 1u64) }
+            _ => break Option<u64>.None,
+        }
+    }
+}
+
+priv fn id_place_peel_fields(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, count: u64) -> std.meta.Expr {
+    let cur = start
+    let rem = count
+    let n = exprs.len()
+    while rem > 0u64 {
+        cur = id_peel_block_move(exprs, cur)
+        if cur.id >= n { return cur }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Field { base, .. } => { cur = base; rem -= 1u64 }
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+priv fn id_is_ascii_digits(s: str, start: u64) -> bool {
+    if start >= s.len { return false }
+    for i in start..s.len {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn id_same_field_name(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !id_is_ascii_digits(a, 0u64) || !id_is_ascii_digits(b, 0u64) { return false }
+    let an = a.len; let bn = b.len
+    let sa = loop (k: u64 = 0u64) {
+        if k + 1u64 < an && a.byte(k) == '0' { continue(k + 1u64) }
+        break k
+    }
+    let sb = loop (k: u64 = 0u64) {
+        if k + 1u64 < bn && b.byte(k) == '0' { continue(k + 1u64) }
+        break k
+    }
+    if an - sa != bn - sb { return false }
+    for i in 0..(an - sa) {
+        if a.byte(sa + i) != b.byte(sb + i) { return false }
+    }
+    true
+}
+
+priv fn id_same_place(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    let cur_a = a
+    let cur_b = b
+    let n = exprs.len()
+    loop (steps: u64 = 0u64) {
+        let pa = id_peel_block_move(exprs, cur_a)
+        let pb = id_peel_block_move(exprs, cur_b)
+        if steps >= 16u64 || pa.id >= n || pb.id >= n { break false }
+        match (exprs[pa.id], exprs[pb.id]) {
+            (std.meta.ExprNode.Local { name: na }, std.meta.ExprNode.Local { name: nb }) => break na == nb
+            (std.meta.ExprNode.Param { index: ia }, std.meta.ExprNode.Param { index: ib }) => break ia == ib
+            (std.meta.ExprNode.Field { base: ba, field: fa }, std.meta.ExprNode.Field { base: bb, field: fb }) => {
+                if !id_same_field_name(fa, fb) { break false }
+                cur_a = ba
+                cur_b = bb
+                continue(steps + 1u64)
+            }
+            _ => break false,
+        }
+    }
+}
+
+priv fn id_places_overlap(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    let Option.Some(da) = id_place_depth(exprs, a) else { return false }
+    let Option.Some(db) = id_place_depth(exprs, b) else { return false }
+    let pa = if da > db { id_place_peel_fields(exprs, a, da - db) } else { a }
+    let pb = if db > da { id_place_peel_fields(exprs, b, db - da) } else { b }
+    id_same_place(exprs, pa, pb)
+}
+
+priv fn id_place_has_local_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, target: str) -> bool {
+    id_place_local_root(exprs, start) is Option.Some(name) && name == target
+}
+
+priv fn id_ensure_pres_locals(subject: LintSubject, mut ctx: PerfIdiomCtx) {
+    if ctx.pres_loaded { return }
+    ctx.pres_loaded = true
+    if subject.presentation is Option.Some {
+        ctx.pres_locals = lint_scoped_pres_locals(subject.def)
+    }
+}
+
+priv fn id_place_display(subject: LintSubject, mut ctx: PerfIdiomCtx, start: std.meta.Expr) -> str {
+    let exprs = subject.def.exprs
+    let n = exprs.len()
+    let field_ids: Vec<u64> = []
+    let cur = start
+    let steps: u64 = 0u64
+    while steps < 16u64 {
+        cur = id_peel_block_move(exprs, cur)
+        if cur.id >= n { break }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Field { base, .. } => {
+                field_ids.push(cur.id)
+                cur = base
+                steps += 1u64
+            }
+            _ => break,
+        }
+    }
+    id_ensure_pres_locals(subject, mut ctx)
+    let shown = ""
+    if cur.id < n {
+        if ctx.pres_locals is Option.Some(tbl) && tbl.expr_at(cur.id) is Option.Some(slot)
+            && subject.presentation is Option.Some(pres) && slot.to_u64() < pres.locals.len() {
+            let written = pres.locals[slot.to_u64()]
+            if written != "" { shown = written.clone() }
+        }
+        if shown == "" {
+            match exprs[cur.id] {
+                std.meta.ExprNode.Local { name } => { if name != "" { shown = name.clone() } }
+                std.meta.ExprNode.Param { index } => { shown = "v$index" }
+                _ => ()
+            }
+        }
+    }
+    if shown == "" { shown = "place" }
+    let fi = field_ids.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        let fid = field_ids[fi]
+        if exprs[fid] is std.meta.ExprNode.Field { field, .. } {
+            shown.push(".")
+            shown.push(field)
+        }
+    }
+    shown
+}
+
+priv fn id_first_stmt(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {
+    let cur = start
+    let n = exprs.len()
+    loop (steps: u64 = 0u64) {
+        if steps >= 16u64 || cur.id >= n { break Option<std.meta.Expr>.None }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                if stmts.len() > 0u64 {
+                    cur = stmts[0]
+                    continue(steps + 1u64)
+                } else if has_tail {
+                    cur = tail
+                    continue(steps + 1u64)
+                } else {
+                    break Option<std.meta.Expr>.None
+                }
+            }
+            _ => break Option<std.meta.Expr>.Some(cur),
+        }
+    }
+}
+
+priv fn id_is_empty_list(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr) -> bool {
+    let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() { return false }
+    exprs[p.id] is std.meta.ExprNode.List { items, clause: Option.None } && items.len() == 0u64
+}
+
+priv fn id_is_std_clear_method(full: str) -> bool {
+    full == "std.Vec.clear"
+        || full == "std.bytes.Bytes.clear"
+        || full == "std.Map.clear"
+        || full == "std.Set.clear" || full == "std.VecDeque.clear"
+}
+
+priv fn id_is_clear_call(
+    subject: LintSubject,
+    mut ctx: PerfIdiomCtx,
+    eid: u32,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+    recv_conv: std.meta.Convention,
+) -> bool {
+    let maybe = if has_member && member != "" {
+        member == "clear"
+    } else if id_dot_member_eq(subject, mut ctx, eid, "clear") {
+        true
+    } else if !(recv_conv is std.meta.Convention.Inout) || callee.id >= subject.def.refs.len() {
+        false
+    } else {
+        match subject.def.refs[callee.id] {
+            blood.DefRef.External { slot } => id_env_slot_leaf_eq(subject, slot, "clear")
+            _ => false,
+        }
+    }
+    if !maybe { return false }
+    let full = id_resolved_call_name(subject, mut ctx, eid, callee, has_member, member)
+    id_is_std_clear_method(full)
+}
+
+priv fn id_clear_target(subject: LintSubject, mut ctx: PerfIdiomCtx, next: std.meta.Expr, has_synthetic: bool, synthetic: Set<u32>) -> Option<IdClearTarget> {
+    let exprs = subject.def.exprs
+    let p = id_peel_block_move(exprs, next)
+    if p.id >= exprs.len() || p.id > std.u32.MAX.to_u64() { return Option<IdClearTarget>.None }
+    let pid = p.id.to_u32()
+    if has_synthetic && synthetic.contains(pid) { return Option<IdClearTarget>.None }
+    match exprs[p.id] {
+        std.meta.ExprNode.Assign { place, value } => {
+            if id_is_empty_list(exprs, value) && id_place_depth(exprs, place) is Option.Some {
+                Option<IdClearTarget>.Some(IdClearTarget { place, preserves_cap: false })
+            } else {
+                Option<IdClearTarget>.None
+            }
+        }
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            if args.len() == 1u64
+                && id_is_clear_call(subject, mut ctx, pid, callee, has_member, member, args[0].convention)
+                && id_place_depth(exprs, args[0].value) is Option.Some {
+                Option<IdClearTarget>.Some(IdClearTarget { place: args[0].value, preserves_cap: true })
+            } else {
+                Option<IdClearTarget>.None
+            }
+        }
+        _ => Option<IdClearTarget>.None,
+    }
+}
+
+priv fn id_clone_receiver(subject: LintSubject, mut ctx: PerfIdiomCtx, expr_id: u64, member: str) -> Option<std.meta.Expr> {
+    if expr_id > std.u32.MAX.to_u64() { return .None }
+    let eid = expr_id.to_u32()
+    let .Some((recv, is_open)) = copy_builtin_receiver_head(subject, eid) else { return .None }
+    let is_clone = if is_open { id_dot_member_eq(subject, mut ctx, eid, "clone") } else { member == "clone" }
+    if is_clone { .Some(recv) } else { .None }
+}
+
+/// Return the single non-synthetic `<target>.clone()` expr id in straight-line `start` when
+/// `target` (or an overlapping prefix/suffix place) appears nowhere else in `start`.
+priv fn id_find_lone_clone(
+    subject: LintSubject,
+    start: std.meta.Expr,
+    target: std.meta.Expr,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    mut ctx: PerfIdiomCtx,
+    mut budget: u64,
+) -> u64 {
+    let exprs = subject.def.exprs
+    let en = exprs.len()
+    ctx.scan_stack.clear()
+    ctx.scan_stack.push(start.id)
+    let clone_eid = std.u64.MAX
+    let clone_count: u64 = 0u64
+    let uses: u64 = 0u64
+    let kids: Vec<u32> = []
+    loop {
+        let cur_raw = ctx.scan_stack.pop() ?? break ()
+        if budget == 0u64 { return std.u64.MAX }
+        budget -= 1u64
+        let cur = id_peel_block_move(exprs, std.meta.Expr { id: cur_raw })
+        let cur_id = cur.id
+        if cur_id >= en { continue }
+        match exprs[cur_id] {
+            std.meta.ExprNode.Local | std.meta.ExprNode.Param => {
+                if id_places_overlap(exprs, cur, target) {
+                    uses += 1u64
+                    if uses > 1u64 { return std.u64.MAX }
+                }
+            }
+            std.meta.ExprNode.Field { base, .. } => {
+                if id_place_depth(exprs, cur) is Option.Some {
+                    if id_places_overlap(exprs, cur, target) {
+                        uses += 1u64
+                        if uses > 1u64 { return std.u64.MAX }
+                    }
+                } else {
+                    ctx.scan_stack.push(base.id)
+                }
+            }
+            std.meta.ExprNode.Binary { op, lhs, rhs } => {
+                if op is std.meta.BinOp.And | std.meta.BinOp.Or { return std.u64.MAX }
+                ctx.scan_stack.push(lhs.id)
+                ctx.scan_stack.push(rhs.id)
+            }
+            std.meta.ExprNode.Call { member, args, .. } => {
+                if args.len() == 1u64 && id_clone_receiver(subject, mut ctx, cur_id, member) is Option.Some(recv)
+                    && id_same_place(exprs, recv, target) {
+                    if cur_id > std.u32.MAX.to_u64() { return std.u64.MAX }
+                    if has_synthetic && synthetic.contains(cur_id.to_u32()) { return std.u64.MAX }
+                    clone_count += 1u64
+                    uses += 1u64
+                    clone_eid = cur_id
+                    if clone_count > 1u64 || uses > 1u64 { return std.u64.MAX }
+                } else {
+                    for a in args { ctx.scan_stack.push(a.value.id) }
+                }
+            }
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                if id_place_has_local_root(exprs, target, closure) {
+                    uses += 1u64
+                    if uses > 1u64 { return std.u64.MAX }
+                }
+                for a in args { ctx.scan_stack.push(a.value.id) }
+            }
+            std.meta.ExprNode.Lit | std.meta.ExprNode.Def | std.meta.ExprNode.Hole | std.meta.ExprNode.Unit
+            | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint | std.meta.ExprNode.LitU64
+            | std.meta.ExprNode.LitI64 | std.meta.ExprNode.Str | std.meta.ExprNode.Unary | std.meta.ExprNode.Assign
+            | std.meta.ExprNode.Index | std.meta.ExprNode.ByteSlice | std.meta.ExprNode.Tuple | std.meta.ExprNode.Buffer
+            | std.meta.ExprNode.StructInit | std.meta.ExprNode.EnumInit | std.meta.ExprNode.StructUpdate
+            | std.meta.ExprNode.List { clause: Option.None, .. } => {
+                kids.clear()
+                blood.push_expr_children(mut kids, exprs[cur_id])
+                for k in kids { ctx.scan_stack.push(k.to_u64()) }
+            }
+            _ => return std.u64.MAX,
+        }
+    }
+    if clone_count == 1u64 && uses == 1u64 { clone_eid } else { std.u64.MAX }
+}
+
+priv fn id_ty_is_std_vec(subject: LintSubject, types: blood.Types, ty: blood.TyId) -> bool {
+    let ki = blood.Ordinal.index(ty)
+    if ki >= types.nodes.len() { return false }
+    match types.nodes[ki] {
+        blood.TyNode.Named { slot, .. } => {
+            if slot.slots.len() == 1 && perf_env_slot_name_view(subject, slot.slots[0]) == "std.Vec" { return true }
+            blood.row_at(subject.env, slot) is Option.Some(row) && row.to_u64() < subject.env.names.len() && subject.env.names[row.to_u64()] == "std.Vec"
+        }
+        _ => false,
+    }
+}
+
+priv fn id_cfg_clone_is_owned_vec(subject: LintSubject, g: blood.cfg.Cfg, clone_eid: u32, depth: u64) -> bool {
+    if depth >= MAX_LINT_DEPTH { return false }
+    for u in 0..g.uses.rows.len() {
+        let site = g.uses.rows[u]
+        if !(site.how is blood.cfg.Use.Copy) { continue }
+        if perf_op_span(g, blood.Ordinal.index(site.op)) is Option.Some(sp) && sp == clone_eid {
+            let pi = blood.Ordinal.index(site.place)
+            if pi < g.places.rows.len() {
+                let p = g.places.rows[pi]
+                if copy_of(g, p) is CopyOf.Value && id_ty_is_std_vec(subject, g.types, p.ty) {
+                    return true
+                }
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        if id_cfg_clone_is_owned_vec(subject, g.closures.rows[ci].body, clone_eid, depth + 1u64) { return true }
+    }
+    false
+}
+
+priv fn id_clone_is_owned_vec(subject: LintSubject, clone_eid: u32) -> bool {
+    let Option.Some(c) = subject.checked else { return false }
+    any_checked_cfg(c, { g => id_cfg_clone_is_owned_vec(subject, g, clone_eid, 0u64) })
+}
+
+/// Rule: `CloneThenClear` — cloning a pure place and immediately clearing or emptying it.
+priv fn id_check_clone_clear_pair(
+    subject: LintSubject,
+    mut ctx: PerfIdiomCtx,
+    prev: std.meta.Expr,
+    next: std.meta.Expr,
+    synthetic: Set<u32>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let has_syn = ctx.has_synthetic
+    let Option.Some(cleared) = id_clear_target(subject, mut ctx, next, has_syn, synthetic) else { return }
+    let clone_eid = id_find_lone_clone(subject, prev, cleared.place, has_syn, synthetic, mut ctx, mut budget)
+    if clone_eid == std.u64.MAX || clone_eid > std.u32.MAX.to_u64() { return }
+    if !cleared.preserves_cap && !id_clone_is_owned_vec(subject, clone_eid.to_u32()) { return }
+    let shown = id_place_display(subject, mut ctx, cleared.place)
+    let fix = if cleared.preserves_cap {
+        "move out with `std.mem.take(mut ${shown})` when you do not need to keep `${shown}`'s reserved capacity (taking resets capacity to 0)"
+    } else {
+        "move out with `std.mem.take(mut ${shown})` instead of cloning and clearing"
+    }
+    flag_finding(
+        mut out,
+        RuleId.CloneThenClear,
+        subject.def_name,
+        blood.Site.Expr { id: clone_eid.to_u32() },
+        "cloning `${shown}` immediately before clearing it copies elements unnecessarily",
+        fix,
+    )
+}
+
+priv fn id_call_dot_leaf(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, has_member: bool, member: str) -> Option<str> {
+    if has_member && member != "" { return .Some(member.clone()) }
+    if subject.open.len() == 0u64 { return .None }
+    ensure_idiom_open_dot(subject, mut ctx)
+    if ctx.perf_idx is .Some(idx) { return idx.open_dot.get_cloned(eid) }
+    if ctx.dot_members is .Some(dots) { dots.get_cloned(eid) } else { .None }
+}
+priv fn id_is_vec_readonly_leaf(w: str) -> bool {
+    w == "len" || w == "len_linear" || w == "is_empty" || w == "cap" || w == "view_of"
+        || w == "first" || w == "last" || w == "get" || w == "get_view" || w == "get_cloned" || w == "contains" || w == "clone"
+}
+priv fn id_is_map_readonly_leaf(w: str) -> bool {
+    w == "len" || w == "is_empty" || w == "cap" || w == "contains" || w == "contains_str"
+        || w == "contains_bytes" || w == "keys" || w == "values" || w == "keys_view" || w == "values_view" || w == "clone"
+}
+priv fn id_place_local_root(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<str> {
+    let cur = start; let n = exprs.len()
+    loop (steps: u64 = 0u64) {
+        cur = id_peel_block_move(exprs, cur)
+        if steps >= 16u64 || cur.id >= n { break Option<str>.None }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Local { name } => break Option<str>.Some(name.clone())
+            std.meta.ExprNode.Field { base, .. } => { cur = base; continue(steps + 1u64) }
+            _ => break Option<str>.None,
+        }
+    }
+}
+priv fn id_pat_shadows(subject: LintSubject, pat: std.meta.Pat, target: std.meta.Expr) -> bool {
+    match id_place_local_root(subject.def.exprs, target) {
+        .Some(name) => blood.pat_binds_name(subject.def.pats, pat, name) ?? true
+        .None => false
+    }
+}
+priv fn id_call_maybe_leaf(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, callee: std.meta.Def, has_member: bool, member: str, want: str) -> bool {
+    if id_call_dot_leaf(subject, mut ctx, eid, has_member, member) is Option.Some(w) { return w == want }
+    if callee.id >= subject.def.refs.len() { return false }
+    match subject.def.refs[callee.id] { blood.DefRef.External { slot } => id_env_slot_leaf_eq(subject, slot, want), _ => false, }
+}
+priv const ID_MAP_READS: [str; 12] = ["get", "get_str", "lookup", "lookup_str", "lookup_bytes", "get_cloned", "get_cloned_str", "get_view", "get_view_str", "index_of", "index_of_str", "index_of_slice"]
+priv fn id_call_maybe_map_probe(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    for w in ID_MAP_READS { if id_call_maybe_leaf(subject, mut ctx, eid, callee, has_member, member, w) { return true } }
+    false
+}
+priv fn id_flag_map_double_probe(subject: LintSubject, mut ctx: PerfIdiomCtx, mp: std.meta.Expr, read_eid: u32, mut out: LintReport) {
+    let shown = id_place_display(subject, mut ctx, mp)
+    flag_finding(mut out, RuleId.MapDoubleProbe, subject.def_name, blood.Site.Expr { id: read_eid },
+        "probing `${shown}` with `contains` before reading the same key hashes and looks it up twice",
+        "use a single `get_view`, `get_cloned`, or `lookup` instead of `contains` followed by a second lookup")
+}
+priv fn id_is_std_map_contains(full: str) -> bool {
+    full == "std.Map.contains" || full == "std.Map.contains_str" || full == "std.Map.contains_bytes"
+}
+priv fn id_is_std_map_read(full: str) -> bool {
+    if !str_starts_with_at(full, 0u64, "std.Map.") { return false }
+    let rest = full[8..full.len]
+    for w in ID_MAP_READS { if rest == w { return true } }
+    false
+}
+priv fn id_is_std_vec_pop(full: str) -> bool { full == "std.Vec.pop" || full == "std.Vec.try_pop" || full == "std.Vec.pop_linear" }
+priv fn id_is_std_vec_len(full: str) -> bool { full == "std.Vec.len" || full == "std.Vec.len_linear" }
+priv fn id_is_std_vec_push(full: str) -> bool { full == "std.Vec.push" || full == "std.Vec.push_linear" }
+priv fn id_is_std_vec_reserve(full: str) -> bool { full == "std.Vec.reserve" || full == "std.Vec.reserve_u8" }
+priv fn id_is_std_vec_with_capacity(full: str) -> bool { full == "std.Vec.with_capacity" || full == "std.Vec.with_capacity_u8" || full == "std.Vec.with_capacity_default" }
+/// Index `std.Vec.{len,push}` lowered to `Op.Intrinsic` by `call_try_container_intrinsic` once per subject in O(|ops|).
+/// Reads `args[0]` (`Arg.Site`) directly because `CfgBuilder.activate` leaves `use.op` pointing at an earlier `Op.Read`.
+priv fn id_index_vec_intr_cfg(subject: LintSubject, g: blood.cfg.Cfg, mut len_s: Set<u32>, mut push_s: Set<u32>, depth: u64) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let nuses = g.uses.rows.len(); let nplaces = g.places.rows.len()
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Intrinsic { row, args, .. } = g.ops.rows[oi] else { continue }
+        let is_len = row is blood.intrinsics.IntrinsicId.BufLen
+        if (!is_len && !(row is blood.intrinsics.IntrinsicId.BufPush)) || args.len() == 0u64 { continue }
+        let blood.cfg.Arg.Site { site } = args[0] else { continue }
+        let Option.Some(sp) = perf_op_span(g, oi) else { continue }
+        let ui = blood.Ordinal.index(site)
+        if ui >= nuses { continue }
+        let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+        if pi < nplaces && g.places.rows[pi].up is Option.Some(parent) {
+            let ppi = blood.Ordinal.index(parent)
+            if ppi < nplaces && id_ty_is_std_vec(subject, g.types, g.places.rows[ppi].ty) {
+                if is_len { let _ = len_s.insert(sp) } else { let _ = push_s.insert(sp) }
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() { id_index_vec_intr_cfg(subject, g.closures.rows[ci].body, mut len_s, mut push_s, depth + 1u64) }
+}
+priv fn id_span_is_vec_intr(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, is_push: bool) -> bool {
+    if !ctx.vec_intr_loaded {
+        ctx.vec_intr_loaded = true
+        if subject.checked is Option.Some(c) {
+            each_checked_cfg(c, { g => id_index_vec_intr_cfg(subject, g, mut ctx.vec_len_spans, mut ctx.vec_push_spans, 0u64) })
+        }
+    }
+    if is_push { ctx.vec_push_spans.contains(eid) } else { ctx.vec_len_spans.contains(eid) }
+}
+priv fn id_expr_is_pure_fill(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, depth: u64) -> bool {
+    if depth >= 12u64 { return false }
+    let p = id_peel_block_move(exprs, start)
+    if p.id >= exprs.len() { return false }
+    match exprs[p.id] {
+        std.meta.ExprNode.Unit | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint
+        | std.meta.ExprNode.LitU64 | std.meta.ExprNode.LitI64 | std.meta.ExprNode.Str | std.meta.ExprNode.Lit
+        | std.meta.ExprNode.Def | std.meta.ExprNode.Local | std.meta.ExprNode.Param => true
+        std.meta.ExprNode.Field { base, .. } => id_expr_is_pure_fill(exprs, base, depth + 1u64)
+        std.meta.ExprNode.Move { value } => id_expr_is_pure_fill(exprs, value, depth + 1u64)
+        std.meta.ExprNode.EnumInit { fields, .. } | std.meta.ExprNode.StructInit { fields, .. } =>
+            for fi in fields { if !id_expr_is_pure_fill(exprs, fi.value, depth + 1u64) { break false } } else { true }
+        std.meta.ExprNode.Tuple { items } =>
+            for it in items { if !id_expr_is_pure_fill(exprs, it, depth + 1u64) { break false } } else { true }
+        std.meta.ExprNode.ArrayRepeat { value, .. } => id_expr_is_pure_fill(exprs, value, depth + 1u64)
+        std.meta.ExprNode.List { items, clause: Option.None } => items.len() == 0u64
+        _ => false,
+    }
+}
+priv fn id_expr_is_pure_bound(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr, depth: u64) -> bool {
+    if depth >= 12u64 { return false }
+    let p = id_peel_block_move(exprs, start)
+    if p.id >= exprs.len() { return false }
+    match exprs[p.id] {
+        std.meta.ExprNode.Binary { lhs, rhs, .. } => id_expr_is_pure_bound(exprs, lhs, depth + 1u64) && id_expr_is_pure_bound(exprs, rhs, depth + 1u64)
+        std.meta.ExprNode.Unary { operand, .. } => id_expr_is_pure_bound(exprs, operand, depth + 1u64)
+        _ => id_expr_is_pure_fill(exprs, p, depth),
+    }
+}
+priv fn id_expr_mentions_overlap(subject: LintSubject, start: std.meta.Expr, target: std.meta.Expr, mut budget: u64) -> bool {
+    if budget == 0u64 || start.id > std.u32.MAX.to_u64() { return true }
+    budget -= 1u64
+    let exprs = subject.def.exprs
+    let en = exprs.len()
+    let stack: Vec<u32> = [start.id.to_u32()]
+    loop {
+        let eid = stack.pop() ?? break false
+        let idx = eid.to_u64()
+        if idx >= en { continue }
+        let e = std.meta.Expr { id: idx }
+        if id_place_depth(exprs, e) is Option.Some { if id_places_overlap(exprs, e, target) { return true } else { continue } }
+        match exprs[idx] {
+            std.meta.ExprNode.Quote | std.meta.ExprNode.Closure => return true
+            std.meta.ExprNode.Let { name, .. } if id_place_has_local_root(exprs, target, name) => return true
+            std.meta.ExprNode.Destructure { pattern, .. } if id_pat_shadows(subject, pattern, target) => return true
+            _ => ()
+        }
+        if !blood.push_expr_children_budgeted(mut stack, exprs[idx], mut budget) { return true }
+    }
+}
+priv fn id_single_while_stmt(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {
+    let cur = start; let en = exprs.len()
+    loop (steps: u64 = 0u64) {
+        if steps >= 8u64 || cur.id >= en { break Option<std.meta.Expr>.None }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                let tail_recur = has_tail && tail.id < en && exprs[tail.id] is std.meta.ExprNode.Recur { args } && args.len() == 0u64
+                if tail_recur && stmts.len() == 1u64 { break Option<std.meta.Expr>.Some(stmts[0]) }
+                if !has_tail && stmts.len() == 1u64 { cur = stmts[0]; continue(steps + 1u64) }
+                if has_tail && stmts.len() == 0u64 { cur = tail; continue(steps + 1u64) }
+                break Option<std.meta.Expr>.None
+            }
+            _ => break Option<std.meta.Expr>.None,
+        }
+    }
+}
+priv fn id_vec_len_receiver(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr, synthetic: Set<u32>) -> Option<std.meta.Expr> {
+    let exprs = subject.def.exprs; let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() || p.id > std.u32.MAX.to_u64() { return Option<std.meta.Expr>.None }
+    let pid = p.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(pid) { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[p.id] else { return Option<std.meta.Expr>.None }
+    if args.len() != 1u64 || !(id_place_depth(exprs, args[0].value) is Option.Some) { return Option<std.meta.Expr>.None }
+    if !id_call_maybe_leaf(subject, mut ctx, pid, callee, has_member, member, "len")
+        && !id_call_maybe_leaf(subject, mut ctx, pid, callee, has_member, member, "len_linear") { return Option<std.meta.Expr>.None }
+    let full = id_resolved_call_name(subject, mut ctx, pid, callee, has_member, member)
+    if id_is_std_vec_len(full) || ((full == "" || full == "len") && id_span_is_vec_intr(subject, mut ctx, pid, false)) {
+        Option<std.meta.Expr>.Some(args[0].value)
+    } else { Option<std.meta.Expr>.None }
+}
+priv fn id_while_push_target(subject: LintSubject, mut ctx: PerfIdiomCtx, loop_eid: u32, body: std.meta.Expr, synthetic: Set<u32>, mut budget: u64) -> Option<std.meta.Expr> {
+    if ctx.has_synthetic && synthetic.contains(loop_eid) { return Option<std.meta.Expr>.None }
+    let exprs = subject.def.exprs; let bp = id_peel_block_move(exprs, body)
+    if bp.id >= exprs.len() { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.If { cond, then_branch, else_branch } = exprs[bp.id] else { return Option<std.meta.Expr>.None }
+    let ep = id_peel_block_move(exprs, else_branch)
+    if ep.id >= exprs.len() || !(exprs[ep.id] is std.meta.ExprNode.Break) { return Option<std.meta.Expr>.None }
+    let cp = id_peel_block_move(exprs, cond)
+    if cp.id >= exprs.len() { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.Binary { op, lhs, rhs } = exprs[cp.id] else { return Option<std.meta.Expr>.None }
+    let (target, bound, inclusive): (std.meta.Expr, std.meta.Expr, bool) = match op {
+        std.meta.BinOp.Le => { let Option.Some(recv) = id_vec_len_receiver(subject, mut ctx, lhs, synthetic) else { return Option<std.meta.Expr>.None }; (recv, rhs, true) }
+        std.meta.BinOp.Lt => { let Option.Some(recv) = id_vec_len_receiver(subject, mut ctx, lhs, synthetic) else { return Option<std.meta.Expr>.None }; (recv, rhs, false) }
+        std.meta.BinOp.Ge => { let Option.Some(recv) = id_vec_len_receiver(subject, mut ctx, rhs, synthetic) else { return Option<std.meta.Expr>.None }; (recv, lhs, true) }
+        std.meta.BinOp.Gt => { let Option.Some(recv) = id_vec_len_receiver(subject, mut ctx, rhs, synthetic) else { return Option<std.meta.Expr>.None }; (recv, lhs, false) }
+        _ => return Option<std.meta.Expr>.None,
+    }
+    if id_const_u64(exprs, bound) is Option.Some(b) && (if inclusive { b == 0u64 } else { b <= 1u64 }) { return Option<std.meta.Expr>.None }
+    if !id_expr_is_pure_bound(exprs, bound, 0u64) || id_expr_mentions_overlap(subject, bound, target, mut budget) { return Option<std.meta.Expr>.None }
+    let Option.Some(stmt) = id_single_while_stmt(exprs, then_branch) else { return Option<std.meta.Expr>.None }
+    let sp = id_peel_block_move(exprs, stmt)
+    if sp.id >= exprs.len() || sp.id > std.u32.MAX.to_u64() { return Option<std.meta.Expr>.None }
+    let sid = sp.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(sid) { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[sp.id] else { return Option<std.meta.Expr>.None }
+    if args.len() != 2u64 || !id_same_place(exprs, args[0].value, target) { return Option<std.meta.Expr>.None }
+    if !id_call_maybe_leaf(subject, mut ctx, sid, callee, has_member, member, "push")
+        && !id_call_maybe_leaf(subject, mut ctx, sid, callee, has_member, member, "push_linear") { return Option<std.meta.Expr>.None }
+    let full = id_resolved_call_name(subject, mut ctx, sid, callee, has_member, member)
+    if !id_is_std_vec_push(full) && !((full == "" || full == "push") && id_span_is_vec_intr(subject, mut ctx, sid, true)) {
+        return Option<std.meta.Expr>.None
+    }
+    let fill = args[1].value
+    if !id_expr_is_pure_fill(exprs, fill, 0u64) || id_expr_mentions_overlap(subject, fill, target, mut budget) { return Option<std.meta.Expr>.None }
+    Option<std.meta.Expr>.Some(target)
+}
+priv fn id_expr_is_vec_with_capacity(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr) -> bool {
+    let exprs = subject.def.exprs; let fp = id_peel_block_move(exprs, e)
+    if fp.id >= exprs.len() || fp.id > std.u32.MAX.to_u64() { return false }
+    let fid = fp.id.to_u32()
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[fp.id] else { return false }
+    if args.len() != 1u64 { return false }
+    if !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "with_capacity")
+        && !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "with_capacity_u8")
+        && !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "with_capacity_default") { return false }
+    if !id_is_std_vec_with_capacity(id_resolved_call_name(subject, mut ctx, fid, callee, has_member, member)) { return false }
+    !(id_const_u64(exprs, args[0].value) is Option.Some(cap) && cap == 0u64)
+}
+priv fn id_note_reserved_while_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, first: std.meta.Expr, next_e: std.meta.Expr, synthetic: Set<u32>, mut budget: u64) {
+    let exprs = subject.def.exprs; let np = id_peel_block_move(exprs, next_e)
+    if np.id >= exprs.len() || np.id > std.u32.MAX.to_u64() { return }
+    let std.meta.ExprNode.TailLoop { inits, body } = exprs[np.id] else { return }
+    if inits.len() != 0u64 { return }
+    let fp = id_peel_block_move(exprs, first)
+    if fp.id >= exprs.len() || fp.id > std.u32.MAX.to_u64() { return }
+    let fid = fp.id.to_u32()
+    let recv: std.meta.Expr = match exprs[fp.id] {
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            if args.len() != 2u64 { return }
+            if !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "reserve")
+                && !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "reserve_u8") { return }
+            if !id_is_std_vec_reserve(id_resolved_call_name(subject, mut ctx, fid, callee, has_member, member)) { return }
+            args[0].value
+        }
+        std.meta.ExprNode.Assign { place, value } => { if !id_expr_is_vec_with_capacity(subject, mut ctx, value) { return }; place }
+        _ => return,
+    }
+    let nid = np.id.to_u32()
+    if id_while_push_target(subject, mut ctx, nid, body, synthetic, mut budget) is Option.Some(target) && id_same_place(exprs, recv, target) {
+        let _ = ctx.reserved_loops.insert(nid)
+    }
+}
+priv fn id_note_with_capacity_while_let(subject: LintSubject, mut ctx: PerfIdiomCtx, name: str, value: std.meta.Expr, let_body: std.meta.Expr, synthetic: Set<u32>, mut budget: u64) {
+    if !id_expr_is_vec_with_capacity(subject, mut ctx, value) { return }
+    let exprs = subject.def.exprs
+    let skipped: Vec<std.meta.Expr> = []
+    let cur = let_body
+    let next_opt: Option<std.meta.Expr> = loop (steps: u64 = 0u64) {
+        let Option.Some(st) = id_first_stmt(exprs, cur) else { break Option<std.meta.Expr>.None }
+        if st.id >= exprs.len() { break Option<std.meta.Expr>.None }
+        if steps < 8u64 && exprs[st.id] is std.meta.ExprNode.Let { name: ln, value: lv, body: lb, .. } {
+            if ln == name { break Option<std.meta.Expr>.None }
+            skipped.push(lv); cur = lb; continue(steps + 1u64)
+        }
+        break Option<std.meta.Expr>.Some(st)
+    }
+    let Option.Some(next_e) = next_opt else { return }
+    let np = id_peel_block_move(exprs, next_e)
+    if np.id >= exprs.len() || np.id > std.u32.MAX.to_u64() { return }
+    let std.meta.ExprNode.TailLoop { inits, body } = exprs[np.id] else { return }
+    if inits.len() != 0u64 { return }
+    let nid = np.id.to_u32()
+    let Option.Some(target) = id_while_push_target(subject, mut ctx, nid, body, synthetic, mut budget) else { return }
+    let tp = id_peel_block_move(exprs, target)
+    if tp.id >= exprs.len() || !(exprs[tp.id] is std.meta.ExprNode.Local { name: tn } && tn == name) { return }
+    for lv in skipped { if id_expr_mentions_overlap(subject, lv, target, mut budget) { return } }
+    let _ = ctx.reserved_loops.insert(nid)
+}
+/// Whether a non-simple lvalue expression (such as `v[0]`, `v[0].field`, or a conditional place)
+/// may alias or overlap `target`. Peels `Field`/`Index`/`Move`/empty `Block` chains and falls back
+/// to `id_expr_mentions_overlap` on control-flow places or depth exhaustion; fresh rvalues return false.
+priv fn id_lvalue_may_overlap(subject: LintSubject, start: std.meta.Expr, target: std.meta.Expr, mut budget: u64) -> bool {
+    let exprs = subject.def.exprs; let n = exprs.len(); let cur = start
+    loop (steps: u64 = 0u64) {
+        cur = id_peel_block_move(exprs, cur)
+        if steps >= 16u64 || cur.id >= n { break true }
+        if id_place_depth(exprs, cur) is Option.Some { break id_places_overlap(exprs, cur, target) }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Field { base, .. } | std.meta.ExprNode.Index { base, .. } => { cur = base; continue(steps + 1u64) }
+            std.meta.ExprNode.Unit | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint
+            | std.meta.ExprNode.LitU64 | std.meta.ExprNode.LitI64 | std.meta.ExprNode.Str | std.meta.ExprNode.Lit
+            | std.meta.ExprNode.Def | std.meta.ExprNode.StructInit | std.meta.ExprNode.EnumInit
+            | std.meta.ExprNode.Tuple | std.meta.ExprNode.ArrayRepeat | std.meta.ExprNode.List
+            | std.meta.ExprNode.Call | std.meta.ExprNode.CallClosure => break false
+            _ => break id_expr_mentions_overlap(subject, cur, target, mut budget),
+        }
+    }
+}
+priv fn id_const_u64(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<u64> {
+    let p = id_peel_block_move(exprs, start)
+    if p.id >= exprs.len() { return Option<u64>.None }
+    match exprs[p.id] {
+        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => Option<u64>.Some(value)
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value } } => Option<u64>.Some(value.to_u64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U16 { value } } => Option<u64>.Some(value.to_u64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U32 { value } } => Option<u64>.Some(value.to_u64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value } } => Option<u64>.Some(value)
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0i64, low } } => Option<u64>.Some(low)
+        _ => Option<u64>.None,
+    }
+}
+priv fn id_const_i64(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<i64> {
+    let p = id_peel_block_move(exprs, start)
+    if p.id >= exprs.len() { return Option<i64>.None }
+    match exprs[p.id] {
+        std.meta.ExprNode.Int { value } | std.meta.ExprNode.LitI64 { value } => Option<i64>.Some(value)
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.I8 { value } } => Option<i64>.Some(value.to_i64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.I16 { value } } => Option<i64>.Some(value.to_i64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.I32 { value } } => Option<i64>.Some(value.to_i64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value } } => Option<i64>.Some(value)
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0i64, low } } if low <= 9223372036854775807u64 => Option<i64>.Some(low.to_i64())
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: -1i64, low } } if low >= 9223372036854775808u64 => Option<i64>.Some(std.i64.MIN + (low - 9223372036854775808u64).to_i64())
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg, operand } => {
+            let op = id_peel_block_move(exprs, operand)
+            if op.id >= exprs.len() { return Option<i64>.None }
+            if id_const_u64(exprs, op) is Option.Some(v) {
+                if v <= 9223372036854775807u64 { Option<i64>.Some(0i64 - v.to_i64()) }
+                else if v == 9223372036854775808u64 { Option<i64>.Some(std.i64.MIN) }
+                else { Option<i64>.None }
+            } else {
+                let sv: Option<i64> = match exprs[op.id] {
+                    std.meta.ExprNode.Int { value } | std.meta.ExprNode.LitI64 { value } => Option<i64>.Some(value)
+                    std.meta.ExprNode.Lit { lit: std.meta.Literal.I8 { value } } => Option<i64>.Some(value.to_i64())
+                    std.meta.ExprNode.Lit { lit: std.meta.Literal.I16 { value } } => Option<i64>.Some(value.to_i64())
+                    std.meta.ExprNode.Lit { lit: std.meta.Literal.I32 { value } } => Option<i64>.Some(value.to_i64())
+                    std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value } } => Option<i64>.Some(value)
+                    std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: -1i64, low } } if low >= 9223372036854775808u64 => Option<i64>.Some(std.i64.MIN + (low - 9223372036854775808u64).to_i64())
+                    _ => Option<i64>.None,
+                }
+                if sv is Option.Some(v) {
+                    if v > std.i64.MIN { Option<i64>.Some(0i64 - v) } else { Option<i64>.None }
+                } else { Option<i64>.None }
+            }
+        }
+        _ => Option<i64>.None,
+    }
+}
+priv fn id_unwrap_inclusive(subject: LintSubject, mut ctx: PerfIdiomCtx, bound: std.meta.Expr) -> (std.meta.Expr, bool) {
+    let exprs = subject.def.exprs
+    let p = id_peel_block_move(exprs, bound)
+    let (limit, inc) = ft_unwrap_inclusive(subject, p)
+    if inc || p.id >= exprs.len() || p.id > std.u32.MAX.to_u64() { return (limit, inc) }
+    match exprs[p.id] {
+        std.meta.ExprNode.Call { callee, args, type_args, has_member, member } if !has_member && args.len() == 1u64 && type_args.len() == 0u64 => {
+            let pid = p.id.to_u32()
+            if id_call_maybe_leaf(subject, mut ctx, pid, callee, false, member, "inclusive_bound")
+                && id_resolved_call_name(subject, mut ctx, pid, callee, false, member) == "std.iter.inclusive_bound" {
+                (args[0].value, true)
+            } else { (limit, false) }
+        }
+        _ => (limit, false),
+    }
+}
+priv fn id_range_at_most_one(subject: LintSubject, mut ctx: PerfIdiomCtx, start: std.meta.Expr, end: std.meta.Expr) -> bool {
+    let exprs = subject.def.exprs
+    let (limit, inclusive) = id_unwrap_inclusive(subject, mut ctx, end)
+    if id_const_u64(exprs, start) is Option.Some(s) {
+        if id_const_u64(exprs, limit) is Option.Some(e) {
+            return if inclusive { e <= s } else { e <= s || e - s <= 1u64 }
+        }
+    }
+    if id_const_i64(exprs, start) is Option.Some(s) {
+        if id_const_i64(exprs, limit) is Option.Some(e) {
+            return if inclusive { e <= s } else { e <= s || (s < std.i64.MAX && e <= s + 1i64) }
+        }
+    }
+    false
+}
+priv fn id_charge_rpd(mut budget: u64, cost: u64) -> bool {
+    if budget <= cost { budget = 0u64; false } else { budget -= cost; true }
+}
+/// Collects call expr spans inside the dominated natural loop of any block tagged with
+/// `loop_head == Some(nid)` in `g` (or its nested closures). A block belongs to `h`'s natural loop
+/// iff it is reachable from `g.entry`, dominated by `h`, and can reach an `h`-dominated back-edge
+/// predecessor of `h` without leaving `h`'s dominated region — so non-unit loop tails,
+/// `Option`/`Result` `?` returns, inner non-returning loops, arbitrary nested aggregates/expressions,
+/// and exiting-only branches are handled directly from the checker's own lowered CFG.
+priv fn id_collect_loop_repeating_spans(
+    g: blood.cfg.Cfg,
+    nid: u32,
+    depth: u64,
+    mut budget: u64,
+    mut out: Set<u32>,
+    mut found: bool,
+) {
+    if depth >= MAX_LINT_DEPTH { budget = 0u64; return }
+    let n = g.blocks.rows.len()
+    if n > std.u32.MAX.to_u64() || !id_charge_rpd(mut budget, n + 1u64) { budget = 0u64; return }
+    let entry = blood.Ordinal.index(g.entry)
+    if entry < n {
+        let has_match = for h in 0..n {
+            if g.blocks.rows[h].loop_head is Option.Some(lh) && lh == nid { break true }
+        } else { false }
+        if has_match {
+            if !id_charge_rpd(mut budget, n) { return }
+            let (succ_off, succ_to, pred_off, pred_to) = cfg_succ_pred_csr(g)
+            let ne = succ_to.len()
+            if !id_charge_rpd(mut budget, ne) { return }
+            let work: Vec<u32> = []
+            for h in 0..n {
+                if !(g.blocks.rows[h].loop_head is Option.Some(lh) && lh == nid) { continue }
+                found = true
+                if !id_charge_rpd(mut budget, n) || !id_charge_rpd(mut budget, ne) { return }
+                let outside: Vec<bool> = Vec.filled(n, false)
+                if entry != h {
+                    outside[entry] = true
+                    work.clear(); work.push(entry.to_u32())
+                    while work.len() > 0u64 {
+                        let u = (work.pop() ?? break ()).to_u64()
+                        for e in succ_off[u].to_u64()..succ_off[u + 1u64].to_u64() {
+                            let v = succ_to[e].to_u64()
+                            if v != h && !outside[v] { outside[v] = true; work.push(v.to_u32()) }
+                        }
+                    }
+                    let h_reach = for e in pred_off[h].to_u64()..pred_off[h + 1u64].to_u64() {
+                        if outside[pred_to[e].to_u64()] { break true }
+                    } else { false }
+                    if !h_reach { continue }
+                }
+                let in_dom: Vec<bool> = Vec.filled(n, false)
+                in_dom[h] = true
+                work.clear(); work.push(h.to_u32())
+                while work.len() > 0u64 {
+                    let u = (work.pop() ?? break ()).to_u64()
+                    for e in succ_off[u].to_u64()..succ_off[u + 1u64].to_u64() {
+                        let v = succ_to[e].to_u64()
+                        if !outside[v] && !in_dom[v] { in_dom[v] = true; work.push(v.to_u32()) }
+                    }
+                }
+                let in_loop: Vec<bool> = Vec.filled(n, false)
+                let has_back = false
+                work.clear()
+                for e in pred_off[h].to_u64()..pred_off[h + 1u64].to_u64() {
+                    let p = pred_to[e].to_u64()
+                    if in_dom[p] {
+                        has_back = true
+                        if !in_loop[p] { in_loop[p] = true; if p != h { work.push(p.to_u32()) } }
+                    }
+                }
+                if !has_back { continue }
+                in_loop[h] = true
+                while work.len() > 0u64 {
+                    let at = (work.pop() ?? break ()).to_u64()
+                    for e in pred_off[at].to_u64()..pred_off[at + 1u64].to_u64() {
+                        let prev = pred_to[e].to_u64()
+                        if in_dom[prev] && !in_loop[prev] { in_loop[prev] = true; work.push(prev.to_u32()) }
+                    }
+                }
+                for bi in 0..n {
+                    if !in_loop[bi] { continue }
+                    if !id_charge_rpd(mut budget, g.blocks.rows[bi].ops.len()) { return }
+                    for op in g.blocks.rows[bi].ops {
+                        let oi = blood.Ordinal.index(op)
+                        if oi < g.ops.rows.len() && g.ops.rows[oi] is blood.cfg.Op.Call {
+                            if perf_op_span(g, oi) is Option.Some(sp) { let _ = out.insert(sp) }
+                        }
+                    }
+                }
+                if !id_charge_rpd(mut budget, g.spliced_calls.len()) { return }
+                for sc in g.spliced_calls {
+                    if sc.entry is Option.Some(eb) {
+                        let ei = blood.Ordinal.index(eb)
+                        if ei < n && in_loop[ei] {
+                            if sc.span is Option.Some(sp) { let _ = out.insert(sp) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        id_collect_loop_repeating_spans(g.closures.rows[ci].body, nid, depth + 1u64, mut budget, mut out, mut found)
+        if budget == 0u64 { return }
+    }
+}
+priv fn id_loop_repeating_spans(chk: blood.Checked, nid: u32, mut budget: u64) -> Option<Set<u32>> {
+    if budget == 0u64 { return .None }
+    let out = Set.new<u32>()
+    let found = false
+    let exhausted = any_checked_cfg(chk, { g =>
+        id_collect_loop_repeating_spans(g, nid, 0u64, mut budget, mut out, mut found)
+        budget == 0u64
+    })
+    if found && !exhausted { Option<Set<u32>>.Some(out) } else { Option<Set<u32>>.None }
+}
+/// Rule: `ReversePopDrain` — `v.reverse()` immediately followed by a loop popping from `v` without pushing/mutating it.
+priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, first: std.meta.Expr, next_e: std.meta.Expr, synthetic: Set<u32>, mut budget: u64, mut out: LintReport) {
+    let exprs = subject.def.exprs; let fp = id_peel_block_move(exprs, first)
+    if fp.id >= exprs.len() || fp.id > std.u32.MAX.to_u64() { return }
+    let fid = fp.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(fid) { return }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[fp.id] else { return }
+    if args.len() != 1u64 || !id_call_maybe_leaf(subject, mut ctx, fid, callee, has_member, member, "reverse") { return }
+    let target = args[0].value
+    if !(id_place_depth(exprs, target) is Option.Some) { return }
+    let np = id_peel_block_move(exprs, next_e)
+    if np.id >= exprs.len() || np.id > std.u32.MAX.to_u64() { return }
+    let nid = np.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(nid) { return }
+    let stack: Vec<u32> = []
+    match exprs[np.id] {
+        std.meta.ExprNode.TailLoop { inits, body } if inits.len() == 0u64 => blood.push_expr_id(mut stack, body)
+        std.meta.ExprNode.For { each } => {
+            if id_pat_shadows(subject, each.binder, target) { return }
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    if id_range_at_most_one(subject, mut ctx, start, end) { return }
+                    let ok_s = !id_expr_mentions_overlap(subject, start, target, mut budget) || id_vec_len_receiver(subject, mut ctx, start, synthetic) is Option.Some
+                    let ok_e = !id_expr_mentions_overlap(subject, end, target, mut budget) || id_vec_len_receiver(subject, mut ctx, end, synthetic) is Option.Some
+                    if !ok_s || !ok_e { return }
+                }
+                std.meta.ForSource.Seq { seq, .. } => { if id_expr_mentions_overlap(subject, seq, target, mut budget) { return } }
+            }
+            blood.push_expr_id(mut stack, each.body)
+        }
+        _ => return,
+    }
+    if id_resolved_call_name(subject, mut ctx, fid, callee, has_member, member) != "std.Vec.reverse" { return }
+    let Option.Some(chk) = subject.checked else { return }
+    let Option.Some(repeat_spans) = id_loop_repeating_spans(chk, nid, mut budget) else { return }
+    if repeat_spans.len() == 0u64 { return }
+    let kids: Vec<u32> = []; let saw_pop = false; let en = exprs.len()
+    loop {
+        let eid = stack.pop() ?? break ()
+        if budget == 0u64 { return }
+        budget -= 1u64
+        let idx = eid.to_u64(); if idx >= en { continue }
+        match exprs[idx] {
+            std.meta.ExprNode.Quote | std.meta.ExprNode.Closure | std.meta.ExprNode.Quoted
+            | std.meta.ExprNode.QuoteRead | std.meta.ExprNode.QuoteLet => return
+            std.meta.ExprNode.Is { base, pattern } => { if id_pat_shadows(subject, pattern, target) { return }; blood.push_expr_id(mut stack, base) }
+            std.meta.ExprNode.TailLoop | std.meta.ExprNode.For
+            | std.meta.ExprNode.Fork | std.meta.ExprNode.Race | std.meta.ExprNode.All => {
+                if id_expr_mentions_overlap(subject, std.meta.Expr { id: idx }, target, mut budget) { return }
+            }
+            std.meta.ExprNode.List { items, clause } => {
+                if clause is Option.Some {
+                    if id_expr_mentions_overlap(subject, std.meta.Expr { id: idx }, target, mut budget) { return }
+                    continue
+                }
+                for it in items {
+                    match it {
+                        std.meta.ListItem.Value { expr } => blood.push_expr_id(mut stack, expr)
+                        std.meta.ListItem.Keyed { key, value } => { blood.push_expr_id(mut stack, key); blood.push_expr_id(mut stack, value) }
+                    }
+                }
+            }
+            std.meta.ExprNode.Let { name, value, body, .. } => {
+                blood.push_expr_id(mut stack, value)
+                if !id_place_has_local_root(exprs, target, name) {
+                    blood.push_expr_id(mut stack, body)
+                }
+            }
+            std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
+                // `let pat = val else { ... }` only runs on mismatch/diverging fallback, not normal flow.
+                if else_body is Option.Some(eb) {
+                    if id_expr_mentions_overlap(subject, eb, target, mut budget) { return }
+                }
+                blood.push_expr_id(mut stack, value)
+                if !id_pat_shadows(subject, pattern, target) { blood.push_expr_id(mut stack, body) }
+            }
+            std.meta.ExprNode.Match { scrutinee: head, arms } => {
+                blood.push_expr_id(mut stack, head)
+                for arm in arms {
+                    if id_pat_shadows(subject, arm.pat, target) { continue }
+                    if arm.has_guard { blood.push_expr_id(mut stack, arm.guard) }
+                    blood.push_expr_id(mut stack, arm.body)
+                }
+            }
+            std.meta.ExprNode.Try { body: head, arms, .. } => {
+                // Error-handler arms run only on failure, so a pop there is rollback rather than a
+                // normal loop drain; also bail if a handler touches `target` (e.g. pushing back).
+                for arm in arms {
+                    if id_pat_shadows(subject, arm.pat, target) { continue }
+                    if arm.has_guard && id_expr_mentions_overlap(subject, arm.guard, target, mut budget) { return }
+                    if id_expr_mentions_overlap(subject, arm.body, target, mut budget) { return }
+                }
+                blood.push_expr_id(mut stack, head)
+            }
+            std.meta.ExprNode.Assign { place, value } => {
+                if !(id_place_depth(exprs, place) is Option.Some) || id_places_overlap(exprs, place, target) { return }
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Call { callee: cc, has_member: hm, member: mm, args: cargs, .. } => {
+                let is_pop = if cargs.len() == 1u64 && !(ctx.has_synthetic && synthetic.contains(eid)) && id_same_place(exprs, cargs[0].value, target)
+                    && (id_call_maybe_leaf(subject, mut ctx, eid, cc, hm, mm, "pop") || id_call_maybe_leaf(subject, mut ctx, eid, cc, hm, mm, "try_pop") || id_call_maybe_leaf(subject, mut ctx, eid, cc, hm, mm, "pop_linear")) {
+                    id_is_std_vec_pop(id_resolved_call_name(subject, mut ctx, eid, cc, hm, mm))
+                } else { false }
+                if is_pop {
+                    if !repeat_spans.contains(eid) { return }
+                    saw_pop = true
+                } else {
+                    for ai in 0..cargs.len() {
+                        let a = cargs[ai]
+                        let is_mut = a.convention is std.meta.Convention.Inout | std.meta.Convention.Move
+                        let dot_w = if ai == 0u64 { id_call_dot_leaf(subject, mut ctx, eid, hm, mm) } else { Option<str>.None }
+                        if !is_mut && dot_w is Option.None { continue }
+                        if id_place_depth(exprs, a.value) is Option.Some {
+                            if !id_places_overlap(exprs, a.value, target) { continue }
+                            if is_mut { return }
+                            if dot_w is Option.Some(w) && (!id_same_place(exprs, a.value, target) || !id_is_vec_readonly_leaf(w)) { return }
+                        } else if id_lvalue_may_overlap(subject, a.value, target, mut budget) {
+                            return
+                        }
+                    }
+                }
+                for a in cargs { blood.push_expr_id(mut stack, a.value) }
+            }
+            std.meta.ExprNode.CallClosure { args: cargs, .. } => {
+                for a in cargs {
+                    if a.convention is std.meta.Convention.Inout | std.meta.Convention.Move {
+                        if id_lvalue_may_overlap(subject, a.value, target, mut budget) { return }
+                    }
+                    blood.push_expr_id(mut stack, a.value)
+                }
+            }
+            std.meta.ExprNode.FailValue { value, on_fail } => {
+                // `??` fallback runs only on failure, so a pop there is rollback rather than a drain.
+                if on_fail is std.meta.OnFail.Default { fallback } {
+                    if id_expr_mentions_overlap(subject, fallback, target, mut budget) { return }
+                }
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Fail { value } => {
+                if id_expr_mentions_overlap(subject, value, target, mut budget) { return }
+            }
+            std.meta.ExprNode.ProvideItems { items, body } => {
+                for item in items {
+                    match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => {
+                            if arg.convention is std.meta.Convention.Inout | std.meta.Convention.Move {
+                                if id_lvalue_may_overlap(subject, arg.value, target, mut budget) { return }
+                            }
+                            blood.push_expr_id(mut stack, arg.value)
+                        }
+                        std.meta.ProvideItem.Service { layer, .. } => {
+                            blood.push_expr_id(mut stack, layer)
+                        }
+                    }
+                }
+                blood.push_expr_id(mut stack, body)
+            }
+            std.meta.ExprNode.Buffer { op, args, .. } => {
+                for a in args {
+                    if !(op is std.meta.BufOp.Len) && id_expr_mentions_overlap(subject, a, target, mut budget) { return }
+                    blood.push_expr_id(mut stack, a)
+                }
+            }
+            std.meta.ExprNode.Errdefer { action, body } => {
+                // `errdefer` runs only on failure, so a pop in `action` is rollback rather than a
+                // normal drain; also bail if `action` touches `target` (e.g. pushing back on error).
+                if id_expr_mentions_overlap(subject, action, target, mut budget) { return }
+                blood.push_expr_id(mut stack, body)
+            }
+            node => { kids.clear(); blood.push_expr_children(mut kids, node); for k in kids { stack.push(k) } }
+        }
+    }
+    if !saw_pop { return }
+    let shown = id_place_display(subject, mut ctx, target)
+    flag_finding(mut out, RuleId.ReversePopDrain, subject.def_name, blood.Site.Expr { id: fid },
+        "`${shown}.reverse()` followed by popping in a loop reverses the buffer in place to consume elements in order",
+        "when draining all elements in order, iterate with `for x in move ${shown}` (or an index loop) instead of reversing and popping")
+}
+priv fn id_is_simple_key(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr) -> bool {
+    let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() { return false }
+    if id_place_depth(exprs, p) is Option.Some { return true }
+    exprs[p.id] is std.meta.ExprNode.Lit | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint | std.meta.ExprNode.LitU64 | std.meta.ExprNode.LitI64 | std.meta.ExprNode.Str
+}
+priv fn id_i64_to_i128(v: i64) -> (i64, u64) {
+    if v >= 0i64 { (0i64, v.to_u64()) } else { (-1i64, 9223372036854775808u64 + (v - std.i64.MIN).to_u64()) }
+}
+priv fn id_literal_int(lit: std.meta.Literal) -> Option<(i64, u64)> {
+    match lit {
+        std.meta.Literal.U8 { value } => Option<(i64, u64)>.Some((0i64, value.to_u64()))
+        std.meta.Literal.U16 { value } => Option<(i64, u64)>.Some((0i64, value.to_u64()))
+        std.meta.Literal.U32 { value } => Option<(i64, u64)>.Some((0i64, value.to_u64()))
+        std.meta.Literal.U64 { value } => Option<(i64, u64)>.Some((0i64, value))
+        std.meta.Literal.I8 { value } => Option<(i64, u64)>.Some(id_i64_to_i128(value.to_i64()))
+        std.meta.Literal.I16 { value } => Option<(i64, u64)>.Some(id_i64_to_i128(value.to_i64()))
+        std.meta.Literal.I32 { value } => Option<(i64, u64)>.Some(id_i64_to_i128(value.to_i64()))
+        std.meta.Literal.I64 { value } => Option<(i64, u64)>.Some(id_i64_to_i128(value))
+        std.meta.Literal.Int { high, low } => Option<(i64, u64)>.Some((high, low))
+        _ => Option<(i64, u64)>.None,
+    }
+}
+priv fn id_expr_int(node: std.meta.ExprNode) -> Option<(i64, u64)> {
+    match node {
+        std.meta.ExprNode.Lit { lit } => id_literal_int(lit)
+        std.meta.ExprNode.Int { value } | std.meta.ExprNode.LitI64 { value } => Option<(i64, u64)>.Some(id_i64_to_i128(value))
+        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => Option<(i64, u64)>.Some((0i64, value))
+        _ => Option<(i64, u64)>.None,
+    }
+}
+priv fn id_same_literal(a: std.meta.Literal, b: std.meta.Literal) -> bool {
+    if id_literal_int(a) is Option.Some((hx, lx)) {
+        return id_literal_int(b) is Option.Some((hy, ly)) && hx == hy && lx == ly
+    }
+    match (a, b) {
+        (std.meta.Literal.Unit, std.meta.Literal.Unit) => true, (std.meta.Literal.Bool { value: x }, std.meta.Literal.Bool { value: y }) => x == y
+        (std.meta.Literal.Char { code: x }, std.meta.Literal.Char { code: y }) => x == y, (std.meta.Literal.Str { value: x }, std.meta.Literal.Str { value: y }) => x == y
+        _ => false,
+    }
+}
+priv fn id_same_key(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    let pa = id_peel_block_move(exprs, a); let pb = id_peel_block_move(exprs, b)
+    if pa.id >= exprs.len() || pb.id >= exprs.len() { return false }
+    if id_same_place(exprs, pa, pb) { return true }
+    if id_expr_int(exprs[pa.id]) is Option.Some((hx, lx)) {
+        return id_expr_int(exprs[pb.id]) is Option.Some((hy, ly)) && hx == hy && lx == ly
+    }
+    match (exprs[pa.id], exprs[pb.id]) {
+        (std.meta.ExprNode.Lit { lit: x }, std.meta.ExprNode.Lit { lit: y }) => id_same_literal(x, y)
+        (std.meta.ExprNode.Bool { value: x }, std.meta.ExprNode.Bool { value: y }) => x == y
+        (std.meta.ExprNode.Str { value: x }, std.meta.ExprNode.Str { value: y }) => x == y
+        _ => false,
+    }
+}
+/// Written-order permutation of `n` aggregate initializer fields for `e`, lazily populating
+/// `cache`. Returns `.Some([])` when `n <= 1` (without inspecting `init_orders`) or when `e` has
+/// no non-empty `init_orders` row (use stored order), `.Some(seq)` (length `n`, including an
+/// explicit identity row) when a matching-length row is present, or `.None` when `n > 1` and a
+/// non-empty row has a mismatched length.
+priv fn lint_init_field_order(
+    def: blood.Def,
+    mut cache: Option<blood.InitOrderIndex>,
+    e: std.meta.Expr,
+    n: u64,
+) -> Option<Vec<u64>> {
+    if n <= 1 || def.init_orders.is_empty() { return .Some([]) }
+    if cache is .None { cache = .Some(blood.InitOrderIndex.build(def)) }
+    let positions = match cache {
+        .Some(index) => blood.init_positions_indexed(def, index, e)
+        .None => []
+    }
+    if positions.is_empty() { return .Some([]) }
+    if positions.len() != n { return .None }
+    .Some(blood.sort_order<u64>(positions))
+}
+priv fn id_push_fields_written_rev(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr, fields: Vec<std.meta.FieldInit>, mut stack: Vec<u32>) -> bool {
+    let .Some(seq) = lint_init_field_order(subject.def, mut ctx.init_orders, e, fields.len()) else { return false }
+    if !seq.is_empty() {
+        let si = seq.len()
+        while si > 0 { si -= 1; blood.push_expr_id(mut stack, fields[seq[si]].value) }
+        return true
+    }
+    let fi = fields.len()
+    while fi > 0 { fi -= 1; blood.push_expr_id(mut stack, fields[fi].value) }
+    true
+}
+priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdiomCtx, roots: Vec<std.meta.Expr>, map_place: std.meta.Expr, key_expr: std.meta.Expr, key_is_place: bool, synthetic: Set<u32>, mut budget: u64) -> Option<u32> {
+    let exprs = subject.def.exprs; let en = exprs.len()
+    let stack: Vec<u32> = []; let ri = roots.len()
+    while ri > 0u64 { ri -= 1u64; blood.push_expr_id(mut stack, roots[ri]) }
+    let kids: Vec<u32> = []; loop {
+        let eid = stack.pop() ?? break Option<u32>.None
+        if budget == 0u64 { return Option<u32>.None }; budget -= 1u64
+        let idx = eid.to_u64(); if idx >= en { continue }
+        match exprs[idx] {
+            std.meta.ExprNode.Quote | std.meta.ExprNode.Closure | std.meta.ExprNode.For | std.meta.ExprNode.TailLoop => return Option<u32>.None
+            std.meta.ExprNode.Is { base, pattern } => {
+                if id_pat_shadows(subject, pattern, map_place) || (key_is_place && id_pat_shadows(subject, pattern, key_expr)) {
+                    return id_branch_has_map_read_before_mut(subject, mut ctx, [base], map_place, key_expr, key_is_place, synthetic, mut budget)
+                }
+                blood.push_expr_id(mut stack, base)
+            }
+            std.meta.ExprNode.Let { name, value, body, .. } => {
+                // Stop scanning past a shadow so a shadowed block cannot hide mutations to the other place.
+                let shadowed = id_place_has_local_root(exprs, map_place, name) || (key_is_place && id_place_has_local_root(exprs, key_expr, name))
+                if shadowed {
+                    return id_branch_has_map_read_before_mut(subject, mut ctx, [value], map_place, key_expr, key_is_place, synthetic, mut budget)
+                }
+                blood.push_expr_id(mut stack, body); blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
+                let shadowed = id_pat_shadows(subject, pattern, map_place) || (key_is_place && id_pat_shadows(subject, pattern, key_expr))
+                if shadowed {
+                    let sub: Vec<std.meta.Expr> = [value]
+                    if else_body is Option.Some(eb) { sub.push(eb) }
+                    return id_branch_has_map_read_before_mut(subject, mut ctx, sub, map_place, key_expr, key_is_place, synthetic, mut budget)
+                }
+                blood.push_expr_id(mut stack, body)
+                if else_body is Option.Some(eb) { blood.push_expr_id(mut stack, eb) }
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Match { scrutinee: head, arms } | std.meta.ExprNode.Try { body: head, arms, .. } => {
+                for arm in arms {
+                    if id_pat_shadows(subject, arm.pat, map_place) || (key_is_place && id_pat_shadows(subject, arm.pat, key_expr)) {
+                        return id_branch_has_map_read_before_mut(subject, mut ctx, [head], map_place, key_expr, key_is_place, synthetic, mut budget)
+                    }
+                }
+                let ai = arms.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, arms[ai].body); if arms[ai].has_guard { blood.push_expr_id(mut stack, arms[ai].guard) } }
+                blood.push_expr_id(mut stack, head)
+            }
+            std.meta.ExprNode.Assign { place, value } => {
+                if !(id_place_depth(exprs, place) is Option.Some) {
+                    // Non-simple LHS places (such as `out[idx]`) may evaluate side-effecting index
+                    // sub-expressions before `value` or alias `map_place`/`key_expr`, so stop here.
+                    return Option<u32>.None
+                }
+                if id_places_overlap(exprs, place, map_place)
+                    || (key_is_place && id_places_overlap(exprs, place, key_expr)) {
+                    stack.clear()
+                }
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Index { base, index } => { if !(ctx.has_synthetic && synthetic.contains(eid)) && id_same_place(exprs, base, map_place) && id_same_key(exprs, index, key_expr) { return Option<u32>.Some(eid) }; blood.push_expr_id(mut stack, index); blood.push_expr_id(mut stack, base) }
+            std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                if args.len() == 2u64 && !(ctx.has_synthetic && synthetic.contains(eid))
+                    && id_same_place(exprs, args[0].value, map_place) && id_same_key(exprs, args[1].value, key_expr)
+                    && id_call_maybe_map_probe(subject, mut ctx, eid, callee, has_member, member)
+                    && id_is_std_map_read(id_resolved_call_name(subject, mut ctx, eid, callee, has_member, member)) {
+                    return Option<u32>.Some(eid)
+                }
+                for ai in 0..args.len() {
+                    let a = args[ai]
+                    let is_mut = a.convention is std.meta.Convention.Inout | std.meta.Convention.Move
+                    let dot_w = if ai == 0u64 { id_call_dot_leaf(subject, mut ctx, eid, has_member, member) } else { Option<str>.None }
+                    if !is_mut && dot_w is Option.None { continue }
+                    if id_place_depth(exprs, a.value) is Option.Some {
+                        let hits_m = id_places_overlap(exprs, a.value, map_place)
+                        let hits_k = key_is_place && id_places_overlap(exprs, a.value, key_expr)
+                        if !hits_m && !hits_k { continue }
+                        if is_mut { return Option<u32>.None }
+                        if dot_w is Option.Some(w) {
+                            if hits_m && (!id_same_place(exprs, a.value, map_place) || (!id_is_map_readonly_leaf(w) && !id_call_maybe_map_probe(subject, mut ctx, eid, callee, has_member, member))) { return Option<u32>.None }
+                            if hits_k { return Option<u32>.None }
+                        }
+                    } else if id_lvalue_may_overlap(subject, a.value, map_place, mut budget)
+                        || (key_is_place && id_lvalue_may_overlap(subject, a.value, key_expr, mut budget)) {
+                        return Option<u32>.None
+                    }
+                }
+                let ai = args.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, args[ai].value) }
+            }
+            std.meta.ExprNode.CallClosure { args, .. } => {
+                for a in args {
+                    if a.convention is std.meta.Convention.Inout | std.meta.Convention.Move {
+                        if id_lvalue_may_overlap(subject, a.value, map_place, mut budget)
+                            || (key_is_place && id_lvalue_may_overlap(subject, a.value, key_expr, mut budget)) {
+                            return Option<u32>.None
+                        }
+                    }
+                }
+                let ai = args.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, args[ai].value) }
+            }
+            std.meta.ExprNode.Defer { action, body } => {
+                // `body` runs before `action` (which runs unconditionally on scope exit), so push `action` first.
+                blood.push_expr_id(mut stack, action)
+                blood.push_expr_id(mut stack, body)
+            }
+            std.meta.ExprNode.Errdefer { body, .. } => {
+                // `errdefer` may mutate on an error exit before any outer `defer` runs, so scan `body`
+                // for an earlier read and stop instead of walking past it into outer deferred actions.
+                stack.clear()
+                blood.push_expr_id(mut stack, body)
+            }
+            std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
+                if !id_push_fields_written_rev(subject, mut ctx, std.meta.Expr { id: idx }, fields, mut stack) { return Option<u32>.None }
+            }
+            std.meta.ExprNode.StructUpdate { fields, base, .. } => {
+                blood.push_expr_id(mut stack, base)
+                if !id_push_fields_written_rev(subject, mut ctx, std.meta.Expr { id: idx }, fields, mut stack) { return Option<u32>.None }
+            }
+            node => { kids.clear(); blood.push_expr_children(mut kids, node); let ki = kids.len(); while ki > 0u64 { ki -= 1u64; stack.push(kids[ki]) } }
+        }
+    }
+}
+priv fn id_map_contains_call(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr, synthetic: Set<u32>) -> Option<(u32, std.meta.Expr, std.meta.Expr)> {
+    let exprs = subject.def.exprs; let p = id_peel_block_move(exprs, e)
+    if p.id >= exprs.len() || p.id > std.u32.MAX.to_u64() { return Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+    let pid = p.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(pid) { return Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = exprs[p.id] else { return Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+    if args.len() != 2u64 || !(id_place_depth(exprs, args[0].value) is Option.Some) || !id_is_simple_key(exprs, args[1].value) { return Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+    if !id_call_maybe_leaf(subject, mut ctx, pid, callee, has_member, member, "contains")
+        && !id_call_maybe_leaf(subject, mut ctx, pid, callee, has_member, member, "contains_str")
+        && !id_call_maybe_leaf(subject, mut ctx, pid, callee, has_member, member, "contains_bytes") { return Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+    if id_is_std_map_contains(id_resolved_call_name(subject, mut ctx, pid, callee, has_member, member)) {
+        Option<(u32, std.meta.Expr, std.meta.Expr)>.Some((pid, args[0].value, args[1].value))
+    } else { Option<(u32, std.meta.Expr, std.meta.Expr)>.None }
+}
+/// Rule: `MapDoubleProbe` — `if m.contains(k)` (or `!m.contains(k)`'s `else`) followed by reading the same key.
+priv fn id_check_map_double_probe(subject: LintSubject, mut ctx: PerfIdiomCtx, if_eid: u32, cond: std.meta.Expr, then_branch: std.meta.Expr, else_branch: std.meta.Expr, synthetic: Set<u32>, mut budget: u64, mut out: LintReport) {
+    if ctx.has_synthetic && synthetic.contains(if_eid) { return }
+    let exprs = subject.def.exprs; let cp = id_peel_block_move(exprs, cond)
+    if cp.id >= exprs.len() { return }
+    if exprs[cp.id] is std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand } {
+        if id_map_contains_call(subject, mut ctx, operand, synthetic) is Option.Some((_, mp, kp)) {
+            if id_branch_has_map_read_before_mut(subject, mut ctx, [else_branch], mp, kp, id_place_depth(exprs, kp) is Option.Some, synthetic, mut budget) is Option.Some(read_eid) && !ctx.seen_map_reads.contains(read_eid) {
+                let _ = ctx.seen_map_reads.insert(read_eid); id_flag_map_double_probe(subject, mut ctx, mp, read_eid, mut out)
+            }
+        }
+        return
+    }
+    let conjuncts: Vec<std.meta.Expr> = []
+    let work: Vec<std.meta.Expr> = [cp]
+    let splits: u64 = 0u64
+    while work.len() > 0u64 {
+        let cur = id_peel_block_move(exprs, work.pop() ?? break ())
+        if cur.id >= exprs.len() { continue }
+        if splits < 64u64 && exprs[cur.id] is std.meta.ExprNode.Binary { op: std.meta.BinOp.And, lhs, rhs } {
+            work.push(rhs); work.push(lhs); splits += 1u64
+        } else { conjuncts.push(cur) }
+    }
+    for ci in 0..conjuncts.len() {
+        if id_map_contains_call(subject, mut ctx, conjuncts[ci], synthetic) is Option.Some((_, mp, kp)) {
+            let roots: Vec<std.meta.Expr> = []
+            for ri in (ci + 1u64)..conjuncts.len() { roots.push(conjuncts[ri]) }
+            roots.push(then_branch)
+            if id_branch_has_map_read_before_mut(subject, mut ctx, roots, mp, kp, id_place_depth(exprs, kp) is Option.Some, synthetic, mut budget) is Option.Some(read_eid) && !ctx.seen_map_reads.contains(read_eid) {
+                let _ = ctx.seen_map_reads.insert(read_eid); id_flag_map_double_probe(subject, mut ctx, mp, read_eid, mut out)
+            }
+        }
+    }
+}
+priv fn id_resolved_call_name(
+    subject: LintSubject,
+    mut ctx: PerfIdiomCtx,
+    eid: u32,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+) -> str {
+    let base = lm_slot_name(subject, callee)
+    if base == "" && subject.checked is Option.Some {
+        if ctx.perf_idx is Option.None {
+            ctx.perf_idx = Option<PerfIndex>.Some(perf_index(subject))
+        }
+        if ctx.perf_idx is Option.Some(idx) {
+            let resolved = perf_call_name(subject, idx, eid, callee, has_member, member)
+            if resolved != "" && resolved.contains(".") { return resolved }
+        }
+    }
+    if base == "" && callee.id < subject.def.refs.len() && subject.def.refs[callee.id] is blood.DefRef.External { slot } {
+        base = perf_env_slot_name(subject, slot)
+    }
+    if base == "" { return "" }
+    if ctx.perf_idx is Option.Some(idx) {
+        return perf_join_call_name(base, perf_dot_member_or_empty(idx.open_dot, eid, has_member, member))
+    }
+    let word = id_call_dot_leaf(subject, mut ctx, eid, has_member, member) ?? ""
+    perf_join_call_name(base, word)
+}
+
+priv fn id_push_scan(mut stack: Vec<(u32, u8)>, e: std.meta.Expr, mode: u8) -> bool {
+    if e.id > std.u32.MAX.to_u64() { return false }
+    stack.push((e.id.to_u32(), mode)); true
+}
+priv fn id_push_source(src: std.meta.ForSource, mode: u8, mut stack: Vec<(u32, u8)>) -> bool {
+    match src {
+        std.meta.ForSource.Range { start, end } => id_push_scan(mut stack, start, mode) && id_push_scan(mut stack, end, mode)
+        std.meta.ForSource.Seq { seq, .. } => id_push_scan(mut stack, seq, mode)
+    }
+}
+priv fn id_push_list_item(item: std.meta.ListItem, mode: u8, mut stack: Vec<(u32, u8)>) -> bool {
+    match item {
+        std.meta.ListItem.Value { expr } => id_push_scan(mut stack, expr, mode)
+        std.meta.ListItem.Keyed { key, value } => id_push_scan(mut stack, key, mode) && id_push_scan(mut stack, value, mode)
+    }
+}
+priv fn id_bool_lit(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<bool> {
+    let p = id_peel_block_move(exprs, start)
+    if p.id >= exprs.len() { return Option<bool>.None }
+    match exprs[p.id] {
+        std.meta.ExprNode.Bool { value } => Option<bool>.Some(value)
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value } } => Option<bool>.Some(value)
+        _ => Option<bool>.None
+    }
+}
+priv fn id_peel_empty_blocks(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> std.meta.Expr {
+    let cur = start; let n = exprs.len()
+    loop (steps: u64 = 0u64) {
+        if steps >= 8u64 || cur.id >= n { break cur }
+        match exprs[cur.id] {
+            std.meta.ExprNode.Block { stmts, has_tail: true, tail } if stmts.len() == 0u64 => { cur = tail; continue(steps + 1u64) }
+            _ => break cur
+        }
+    }
+}
+priv fn id_manual_for_target(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {
+    let n = exprs.len(); let cur = id_peel_empty_blocks(exprs, start)
+    if cur.id >= n { return Option<std.meta.Expr>.None }
+    match exprs[cur.id] {
+        std.meta.ExprNode.For { .. } => Option<std.meta.Expr>.Some(cur)
+        std.meta.ExprNode.Block { stmts, .. } => {
+            if stmts.len() == 0u64 { return Option<std.meta.Expr>.None }
+            let first = id_peel_empty_blocks(exprs, stmts[0])
+            if first.id < n && exprs[first.id] is std.meta.ExprNode.For { Option<std.meta.Expr>.Some(first) } else { Option<std.meta.Expr>.None }
+        }
+        _ => Option<std.meta.Expr>.None
+    }
+}
+priv fn id_manual_assign_break_pair(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta.Expr, name: str, want: bool) -> Option<std.meta.Expr> {
+    let n = exprs.len(); let pa = id_peel_empty_blocks(exprs, a); let pb = id_peel_empty_blocks(exprs, b)
+    if pa.id >= n || pb.id >= n { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.Assign { place, value: rhs } = exprs[pa.id] else { return Option<std.meta.Expr>.None }
+    let pp = id_peel_empty_blocks(exprs, place)
+    if pp.id >= n || !(exprs[pp.id] is std.meta.ExprNode.Local { name: ln } && ln == name) { return Option<std.meta.Expr>.None }
+    let Option.Some(v) = id_bool_lit(exprs, rhs) else { return Option<std.meta.Expr>.None }
+    if v != want { return Option<std.meta.Expr>.None }
+    if !(exprs[pb.id] is std.meta.ExprNode.Break { value: bv } && id_is_unit(exprs, bv)) { return Option<std.meta.Expr>.None }
+    Option<std.meta.Expr>.Some(pp)
+}
+priv fn id_push_kids(exprs: Vec<std.meta.ExprNode>, idx: u64, mode: u8, mut stack: Vec<(u32, u8)>, mut kids: Vec<u32>) -> bool {
+    kids.clear()
+    if !blood.push_expr_children_checked(mut kids, exprs[idx]) { return false }
+    let ki = kids.len()
+    while ki > 0u64 {
+        ki -= 1u64
+        stack.push((kids[ki], mode))
+    }
+    true
+}
+priv fn id_push_scoped_children(pats: Vec<std.meta.PatNode>, exprs: Vec<std.meta.ExprNode>, idx: u64, mode: u8, forbid: str, mut stack: Vec<(u32, u8)>, mut kids: Vec<u32>) -> bool {
+    if idx >= exprs.len() { return false }
+    let defer_body = if mode == 0u8 { 2u8 } else { mode }
+    match exprs[idx] {
+        std.meta.ExprNode.Quote | std.meta.ExprNode.QuoteLet | std.meta.ExprNode.QuoteRead | std.meta.ExprNode.Quoted
+        | std.meta.ExprNode.Hole | std.meta.ExprNode.All | std.meta.ExprNode.Race | std.meta.ExprNode.Fork
+        | std.meta.ExprNode.Scope | std.meta.ExprNode.WithTimeout => false
+        std.meta.ExprNode.Closure { closure } => {
+            for p in closure.params { if p.name != "" && p.name == forbid { return false } }
+            id_push_scan(mut stack, closure.body, 1u8)
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            for init in inits {
+                if (init.name != "" && init.name == forbid) || !id_push_scan(mut stack, init.value, mode) { return false }
+            }
+            id_push_scan(mut stack, body, 1u8)
+        }
+        std.meta.ExprNode.For { each } => {
+            if blood.pat_binds_name(pats, each.binder, forbid) ?? true { return false }
+            if !id_push_source(each.source, mode, mut stack) || !id_push_scan(mut stack, each.body, 1u8) { return false }
+            if each.else_body is .Some(eb) && !id_push_scan(mut stack, eb, mode) { return false }
+            true
+        }
+        std.meta.ExprNode.Defer { action, body: db } =>
+            id_push_scan(mut stack, action, 2u8) && id_push_scan(mut stack, db, defer_body)
+        std.meta.ExprNode.Errdefer { action, body: db } =>
+            id_push_scan(mut stack, action, 2u8) && id_push_scan(mut stack, db, mode)
+        std.meta.ExprNode.ProvideItems | std.meta.ExprNode.Provide =>
+            id_push_kids(exprs, idx, defer_body, mut stack, mut kids)
+        std.meta.ExprNode.List { items, clause } => {
+            if clause is .Some(cl) {
+                if cl.binder != "" && cl.binder == forbid { return false }
+                if !id_push_source(cl.source, mode, mut stack) { return false }
+                if cl.filter is .Some(fl) && !id_push_scan(mut stack, fl, 1u8) { return false }
+                if !id_push_list_item(cl.body, 1u8, mut stack) { return false }
+            }
+            for item in items { if !id_push_list_item(item, mode, mut stack) { return false } }
+            true
+        }
+        std.meta.ExprNode.Match { arms, .. } | std.meta.ExprNode.Try { arms, .. } => {
+            for arm in arms { if blood.pat_binds_name(pats, arm.pat, forbid) ?? true { return false } }
+            id_push_kids(exprs, idx, mode, mut stack, mut kids)
+        }
+        std.meta.ExprNode.Let { name, .. } => {
+            if name != "" && name == forbid { return false }
+            id_push_kids(exprs, idx, mode, mut stack, mut kids)
+        }
+        std.meta.ExprNode.Destructure { pattern, .. } | std.meta.ExprNode.Is { pattern, .. } => {
+            if blood.pat_binds_name(pats, pattern, forbid) ?? true { return false }
+            id_push_kids(exprs, idx, mode, mut stack, mut kids)
+        }
+        _ => id_push_kids(exprs, idx, mode, mut stack, mut kids)
+    }
+}
+priv fn id_check_manual_for_else(subject: LintSubject, mut ctx: PerfIdiomCtx, let_eid: u32, name: str, value: std.meta.Expr, body: std.meta.Expr, synthetic: Set<u32>, mut budget: u64, mut out: LintReport) {
+    if name == "" || name == "_" || (ctx.has_synthetic && synthetic.contains(let_eid)) { return }
+    let exprs = subject.def.exprs; let en = exprs.len(); let pats = subject.def.pats
+    let Option.Some(init_val) = id_bool_lit(exprs, value) else { return }
+    let Option.Some(for_e) = id_manual_for_target(exprs, body) else { return }
+    if for_e.id >= en || for_e.id > std.u32.MAX.to_u64() { return }
+    let for_eid = for_e.id.to_u32()
+    if ctx.has_synthetic && synthetic.contains(for_eid) { return }
+    let std.meta.ExprNode.For { each } = exprs[for_e.id] else { return }
+    if each.else_body is Option.Some { return }
+    if blood.pat_binds_name(pats, each.binder, name) ?? true { return }
+    let stack: Vec<(u32, u8)> = []; let kids: Vec<u32> = []; let items: Vec<std.meta.Expr> = []
+    if !id_push_scan(mut stack, each.body, 0u8) { return }
+    if !id_push_source(each.source, 2u8, mut stack) { return }
+    let fp: Option<std.meta.Expr> = Option<std.meta.Expr>.None
+    loop {
+        if budget == 0u64 { return }
+        let (raw, mode) = stack.pop() ?? break ()
+        budget -= 1u64
+        let idx = raw.to_u64()
+        if idx >= en { return }
+        match exprs[idx] {
+            std.meta.ExprNode.Local { name: ln } => { if ln == name { return } }
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                if closure == name { return }
+                for a in args { if !id_push_scan(mut stack, a.value, mode) { return } }
+            }
+            std.meta.ExprNode.Break { value: bv } => { if mode != 1u8 { return }; if !id_push_scan(mut stack, bv, mode) { return } }
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                items.clear(); for s in stmts { items.push(s) }; if has_tail { items.push(tail) }
+                let count = items.len()
+                let limit = if mode == 0u8 && count >= 2u64 && id_manual_assign_break_pair(exprs, items[count - 2u64], items[count - 1u64], name, !init_val) is Option.Some(pp) {
+                    if fp is Option.None { fp = Option<std.meta.Expr>.Some(pp) }
+                    count - 2u64
+                } else { count }
+                for k in 0..limit { if !id_push_scan(mut stack, items[k], mode) { return } }
+            }
+            _ => {
+                if !id_push_scoped_children(pats, exprs, idx, mode, name, mut stack, mut kids) { return }
+            }
+        }
+    }
+    let Option.Some(fp_expr) = fp else { return }
+    let shown = id_place_display(subject, mut ctx, fp_expr)
+    let flipped = if init_val { "false" } else { "true" }; let init_str = if init_val { "true" } else { "false" }
+    flag_finding(mut out, RuleId.ManualForElse, subject.def_name, blood.Site.Expr { id: for_eid },
+        "manual search loop sets `${shown}` and breaks; use `for ... else`",
+        "write `let ${shown} = for ... { ... break ${flipped} } else { ${init_str} }`")
+}
+priv fn walk_perf_idioms_expr(
+    subject: LintSubject,
+    mut ctx: PerfIdiomCtx,
+    root: std.meta.Expr,
+    synthetic: Set<u32>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let en = subject.def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    let stack: Vec<u32> = [root.id.to_u32()]
+    let kids: Vec<u32> = []
+    loop {
+        if budget == 0u64 { break () }
+        let eid = stack.pop() ?? break ()
+        budget -= 1u64
+        let idx = eid.to_u64()
+        if idx >= en { continue }
+        match subject.def.exprs[idx] {
+            std.meta.ExprNode.Quote => ()
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                if ctx.check_clone_clear || ctx.check_reverse_pop || ctx.check_while_push {
+                    let sn = stmts.len()
+                    for j in 0..sn {
+                        let next_opt = if j + 1u64 < sn {
+                            id_first_stmt(subject.def.exprs, stmts[j + 1u64])
+                        } else if has_tail {
+                            id_first_stmt(subject.def.exprs, tail)
+                        } else {
+                            Option<std.meta.Expr>.None
+                        }
+                        if next_opt is Option.Some(next_e) {
+                            if ctx.check_clone_clear {
+                                id_check_clone_clear_pair(subject, mut ctx, stmts[j], next_e, synthetic, mut budget, mut out)
+                            }
+                            if ctx.check_reverse_pop { let sb = if budget < 2048u64 { budget } else { 2048u64 }; id_check_reverse_pop_pair(subject, mut ctx, stmts[j], next_e, synthetic, mut sb, mut out) }
+                            if ctx.check_while_push { let sb = if budget < 2048u64 { budget } else { 2048u64 }; id_note_reserved_while_pair(subject, mut ctx, stmts[j], next_e, synthetic, mut sb) }
+                        }
+                    }
+                }
+                if has_tail { blood.push_expr_id(mut stack, tail) }
+                let si = stmts.len()
+                while si > 0u64 {
+                    si -= 1u64
+                    blood.push_expr_id(mut stack, stmts[si])
+                }
+            }
+            std.meta.ExprNode.Let { name, value, body, .. } => {
+                if ctx.check_clone_clear {
+                    if id_first_stmt(subject.def.exprs, body) is Option.Some(next_e) {
+                        id_check_clone_clear_pair(subject, mut ctx, value, next_e, synthetic, mut budget, mut out)
+                    }
+                }
+                if ctx.check_manual_for_else {
+                    let sb = if budget < 2048u64 { budget } else { 2048u64 }
+                    id_check_manual_for_else(subject, mut ctx, eid, name, value, body, synthetic, mut sb, mut out)
+                }
+                if ctx.check_while_push {
+                    let sb = if budget < 2048u64 { budget } else { 2048u64 }
+                    id_note_with_capacity_while_let(subject, mut ctx, name, value, body, synthetic, mut sb)
+                }
+                blood.push_expr_id(mut stack, body)
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
+                if ctx.check_clone_clear && else_body is Option.None {
+                    if id_first_stmt(subject.def.exprs, body) is Option.Some(next_e) {
+                        id_check_clone_clear_pair(subject, mut ctx, value, next_e, synthetic, mut budget, mut out)
+                    }
+                }
+                blood.push_expr_id(mut stack, body)
+                if else_body is Option.Some(eb) { blood.push_expr_id(mut stack, eb) }
+                blood.push_expr_id(mut stack, value)
+            }
+            std.meta.ExprNode.TailLoop { inits, body } => {
+                if ctx.check_while_push && inits.len() == 0u64 && !ctx.reserved_loops.contains(eid) {
+                    let sb = if budget < 2048u64 { budget } else { 2048u64 }
+                    if id_while_push_target(subject, mut ctx, eid, body, synthetic, mut sb) is Option.Some(target) {
+                        let shown = id_place_display(subject, mut ctx, target)
+                        flag_finding(
+                            mut out,
+                            RuleId.WhilePushGrow,
+                            subject.def_name,
+                            blood.Site.Expr { id: eid },
+                            "`while ${shown}.len() ... { ${shown}.push(...) }` grows `${shown}` one push at a time without an immediately preceding `reserve`",
+                            "reserve the extra elements before the loop (`if ${shown}.len() < need { ${shown}.reserve(need - ${shown}.len()); ... }`, using `bound + 1` for `<=` / `>=`), construct with `Vec.with_capacity(need)` or `Vec.filled(need, val)`, or for `Vec<u8>` guard `if need > ${shown}.len() { ${shown}.resize_u8(need, val) }` so it never shrinks",
+                        )
+                    }
+                }
+                blood.push_expr_id(mut stack, body)
+                let ii = inits.len()
+                while ii > 0u64 {
+                    ii -= 1u64
+                    blood.push_expr_id(mut stack, inits[ii].value)
+                }
+            }
+            std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                if ctx.check_map_double_probe { let sb = if budget < 2048u64 { budget } else { 2048u64 }; id_check_map_double_probe(subject, mut ctx, eid, cond, then_branch, else_branch, synthetic, mut sb, mut out) }
+                blood.push_expr_id(mut stack, else_branch)
+                blood.push_expr_id(mut stack, then_branch)
+                blood.push_expr_id(mut stack, cond)
+            }
+            std.meta.ExprNode.Call { args, .. } => {
+                let ai = args.len()
+                while ai > 0u64 {
+                    ai -= 1u64
+                    blood.push_expr_id(mut stack, args[ai].value)
+                }
+            }
+            node => {
+                kids.clear()
+                blood.push_expr_children(mut kids, node)
+                let ki = kids.len()
+                while ki > 0u64 {
+                    ki -= 1u64
+                    stack.push(kids[ki])
+                }
+            }
+        }
+    }
+}
+
+priv fn walk_perf_idioms_fn(
+    subject: LintSubject,
+    mut ctx: PerfIdiomCtx,
+    func: blood.DefFn,
+    synthetic: Set<u32>,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    if func.intrinsic is Option.Some { return }
+    for pre in func.pre { walk_perf_idioms_expr(subject, mut ctx, pre, synthetic, mut budget, mut out) }
+    for post in func.post { walk_perf_idioms_expr(subject, mut ctx, post, synthetic, mut budget, mut out) }
+    walk_perf_idioms_expr(subject, mut ctx, func.body, synthetic, mut budget, mut out)
+}
+
+/// Rules `CloneThenClear`, `ReversePopDrain`, `WhilePushGrow`, `MapDoubleProbe`,
+/// and `ManualForElse` in one walk over non-test, non-derived bodies. Reuses (and lazily populates)
+/// `shared_index` so callers do not rebuild `PerfIndex` across lint passes on the same subject.
+priv fn check_perf_idioms(
+    subject: LintSubject,
+    allowed_mask: RuleMask,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    mut shared_index: Option<PerfIndex>,
+    mut out: LintReport,
+) {
+    if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return }
+    if subject.def.exprs.len() == 0u64 { return }
+    let ctx = PerfIdiomCtx {
+        check_clone_clear: rule_on(allowed_mask, RuleId.CloneThenClear),
+        check_reverse_pop: rule_on(allowed_mask, RuleId.ReversePopDrain),
+        check_while_push: rule_on(allowed_mask, RuleId.WhilePushGrow),
+        check_map_double_probe: rule_on(allowed_mask, RuleId.MapDoubleProbe),
+        check_manual_for_else: rule_on(allowed_mask, RuleId.ManualForElse),
+        has_synthetic,
+        perf_idx: std.mem.replace<Option<PerfIndex>>(mut shared_index, .None),
+    }
+    let budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => walk_perf_idioms_fn(subject, mut ctx, func, synthetic, mut budget, mut out)
+        blood.DefKind.Const { value, .. } => walk_perf_idioms_expr(subject, mut ctx, value, synthetic, mut budget, mut out)
+        blood.DefKind.Impl { ops, derive_site, .. } => {
+            if derive_site is Option.None {
+                for op in ops { walk_perf_idioms_fn(subject, mut ctx, op.func, synthetic, mut budget, mut out) }
+            }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    blood.LayerStep.Let { state } => walk_perf_idioms_expr(subject, mut ctx, state.value, synthetic, mut budget, mut out)
+                    blood.LayerStep.Cleanup { action, .. } => walk_perf_idioms_expr(subject, mut ctx, action, synthetic, mut budget, mut out)
+                }
+            }
+            for op in ops { walk_perf_idioms_fn(subject, mut ctx, op.func, synthetic, mut budget, mut out) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is Option.Some(body) {
+                    walk_perf_idioms_expr(subject, mut ctx, body, synthetic, mut budget, mut out)
+                }
+            }
+        }
+        _ => (),
+    }
+    shared_index = std.mem.replace<Option<PerfIndex>>(mut ctx.perf_idx, .None)
+}

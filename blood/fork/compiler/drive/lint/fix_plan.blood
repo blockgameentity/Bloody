@@ -1,0 +1,800 @@
+/// Fix-edit selection, splicing, and rewrite planning for `blood lint --fix`.
+namespace blood.drive;
+
+/// How `lint_select_file_edits` partitioned one file's candidate edits.
+priv struct LintEditSelect {
+    priv kept: Vec<LintFixEdit>
+    priv deferred: Vec<LintFixEdit>
+    priv rejected: Vec<LintFixEdit>
+}
+
+priv struct LintEditCand { priv idx: u64, priv edit: LintFixEdit }
+
+priv fn lint_edit_cand_cmp(a: LintEditCand, b: LintEditCand) -> Ordering {
+    let ae = a.edit.edit
+    let be = b.edit.edit
+    let cs_span = blood.rewrite.compare_spans(ae.lo, ae.hi, be.lo, be.hi)
+    if !(cs_span is .Equal) { return cs_span }
+    let cs = a.edit.symbol.cmp(b.edit.symbol)
+    if !(cs is .Equal) { return cs }
+    let ca = ae.after.cmp(be.after)
+    if !(ca is .Equal) { return ca }
+    a.idx.cmp(b.idx)
+}
+
+/// Partition `candidates` for `text` into valid, non-overlapping `kept` edits (ordered for
+/// forward splicing), overlapping `deferred` edits (retried on the next fix pass), and invalid
+/// `rejected` edits (out-of-bounds, mid-UTF-8, or mid-CRLF). When two edits overlap, the innermost
+/// span (`hi` ascending, then `lo` descending) wins deterministically.
+priv fn lint_select_file_edits(text: str, candidates: [LintFixEdit]) -> LintEditSelect {
+    let valid: Vec<LintEditCand> = []
+    let rejected: Vec<LintFixEdit> = []
+    for i in 0..candidates.len() {
+        let ed = candidates[i].clone()
+        let sp = ed.edit
+        let ok = sp.lo <= sp.hi
+            && blood.rewrite.is_edit_boundary(text, sp.lo)
+            && blood.rewrite.is_edit_boundary(text, sp.hi)
+        if !ok {
+            rejected.push(ed)
+        } else {
+            valid.push(LintEditCand { idx: i, edit: ed })
+        }
+    }
+    valid.sort_by({ a, b => lint_edit_cand_cmp(a, b) })
+    let kept: Vec<LintFixEdit> = []
+    let deferred: Vec<LintFixEdit> = []
+    let last_lo: u64 = 0
+    let last_hi: u64 = 0
+    for cand in move valid {
+        let ed = cand.edit
+        let sp = ed.edit
+        if kept.len() > 0 && blood.rewrite.spans_overlap(last_lo, last_hi, sp.lo, sp.hi) {
+            deferred.push(ed)
+            continue
+        }
+        last_lo = sp.lo
+        last_hi = sp.hi
+        kept.push(ed)
+    }
+    LintEditSelect { kept, deferred, rejected }
+}
+
+/// `edits` sorted by start, none overlapping: `lint_select_file_edits` keeps only such sets.
+priv fn lint_splice(text: str, edits: [LintFixEdit]) -> str {
+    let total = text.len()
+    for e in edits {
+        total = total - (e.edit.hi - e.edit.lo) + e.edit.after.len()
+    }
+    let splicer = blood.rewrite.SpanSplicer.with_capacity(total)
+    for e in edits {
+        splicer.push(text, e.edit)
+    }
+    blood.rewrite.SpanSplicer.finish(move splicer, text)
+}
+
+/// Planned edits and per-file replacement snapshots (with captured `std.sys.FileId`).
+priv struct LintFixPlan {
+    priv edits: Vec<LintFixEdit>
+    priv changes: Vec<FileEditPlan> = []
+}
+
+/// Whether `text` is the very bytes the evaluation checked at `path`. An anchor's offsets are
+/// only meaningful against those bytes; a file edited since then is stale, never re-guessed.
+priv fn lint_fix_observed(read: Qv2Read, path: str, text: str) -> bool {
+    match read.observed.get_cloned(path) {
+        Option.Some(seen) => seen == blood.query.as_digest(blood.ingest.source_digest(text))
+        Option.None => false
+    }
+}
+
+/// Maximum in-memory fixpoint passes when nested or overlapping expression rewrites defer outer edits.
+priv const MAX_FIX_PASSES: u64 = 8u64
+/// Recursion cap when scanning closure CFGs for checked dot-call targets.
+priv const MAX_FIX_CFG_DEPTH: u64 = 128u64
+
+/// An expression rewrite that could not be applied in one pass, carrying its source path so
+/// multi-pass re-linting keeps pass-0 failures for files outside `relint_paths`.
+priv struct LintUnapplied { priv path: str, priv label: str }
+
+/// One checkout path rejected by `check_edit_path` before reading during fix planning.
+priv struct LintPathDenied {
+    priv path: str
+    priv reason: EditPathError
+}
+
+/// Result of planning one pass of expression rewrites.
+priv struct LintFixPass {
+    priv edits: Vec<LintFixEdit>
+    priv overrides: Vec<Qv2Override>
+    priv unapplied: Vec<LintUnapplied>
+    priv stale: Vec<str>
+    priv unreadable: Vec<str>
+    priv denied: Vec<LintPathDenied>
+    priv had_deferred: bool
+}
+
+/// Outcome of loading one checkout file (or reusing an existing in-memory override) for `--fix`.
+@derive(Copy)
+priv enum LintFileLoad { Ready, Skip }
+
+priv fn lint_denied_contains(denied: [LintPathDenied], path: str) -> bool {
+    for d in denied {
+        if d.path == path { return true }
+    }
+    false
+}
+
+priv fn lint_fix_load_file(
+    mut disk: blood.drive_core.Disk,
+    read: Qv2Read,
+    root: str,
+    path: str,
+    cur_overrides: Map<str, str>,
+    mut snaps: Map<str, FileSnapshot>,
+    mut eols: Map<str, str>,
+    mut stale: Vec<str>,
+    mut unreadable: Vec<str>,
+    mut denied: Vec<LintPathDenied>,
+) -> LintFileLoad needs { std.os.Libc, std.sys.Fs } {
+    let skip = stale.contains(path)
+        || unreadable.contains(path)
+        || lint_denied_contains(denied.view_of(), path)
+    if skip {
+        return .Skip
+    }
+    if snaps.contains(path) { return .Ready }
+    match cur_overrides.get_cloned(path) {
+        .Some(prev) => {
+            eols.insert(path.clone(), ws_line_ending(prev))
+            snaps.insert(path.clone(), FileSnapshot { text: prev, identity: .None })
+            .Ready
+        }
+        .None => match read_checkout_snapshot(mut disk, root, path) {
+            .PathDenied { reason } => {
+                denied.push(LintPathDenied { path: path.clone(), reason })
+                .Skip
+            }
+            .Unreadable | .TooBig => {
+                unreadable.push(path.clone())
+                .Skip
+            }
+            .Ready { snap } => {
+                if !lint_fix_observed(read, path, snap.text) {
+                    stale.push(path.clone())
+                    return .Skip
+                }
+                eols.insert(path.clone(), ws_line_ending(snap.text))
+                snaps.insert(path.clone(), snap)
+                .Ready
+            }
+        }
+    }
+}
+
+/// Map the canonical standard-library `get_cloned` names flagged by `NeedlessGetCloned` to their
+/// companion `get_view` names.
+priv fn lint_std_get_view_for(cname: str) -> Option<str> {
+    if cname == "std.Map.get_cloned" { Option.Some("std.Map.get_view") }
+    else if cname == "std.OrderedMap.get_cloned" { Option.Some("std.OrderedMap.get_view") }
+    else if cname == "std.SecureMap.get_cloned" { Option.Some("std.SecureMap.get_view") }
+    else if cname == "std.Vec.get_cloned" { Option.Some("std.Vec.get_view") }
+    else { Option.None }
+}
+
+priv fn lint_std_is_get_view(cname: str) -> bool {
+    cname == "std.Map.get_view" || cname == "std.OrderedMap.get_view"
+        || cname == "std.SecureMap.get_view" || cname == "std.Vec.get_view"
+}
+
+/// Collect the `DefId`s of public, `PackageTrust.Std` (`pkg == "std"`) container `get_cloned`
+/// functions whose companion public trusted `get_view` exists and where neither name is shadowed
+/// by any non-std entry in this session.
+priv fn lint_trusted_std_get_cloned(
+    mut cs: blood.query.QuerySession,
+    entries: [blood_core.DefEntry],
+    program: blood.drive_core.PkgProgram,
+) -> Set<blood_core.DefId> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let trusted = Set.new<blood_core.DefId>()
+    let std_pkgs = Set.new<str>()
+    for p in program.pkgs {
+        if p.trust is blood.PackageTrust.Std {
+            if program.names.get_cloned(p.id) is Option.Some(pn) { let _ = std_pkgs.insert(pn) }
+        }
+    }
+    if std_pkgs.len() == 0u64 { return trusted }
+    let std_cloned: Vec<(blood_core.DefId, str)> = []
+    let std_views = Set.new<str>()
+    let shadowed_cloned = Set.new<str>()
+    let shadowed_views = Set.new<str>()
+    for e in entries {
+        let is_gc_suf = e.name.label.ends_with("get_cloned")
+        let is_gv_suf = !is_gc_suf && e.name.label.ends_with("get_view")
+        if !is_gc_suf && !is_gv_suf { continue }
+        let full = blood.declared_join(e.name.ns, e.name.label)
+        let in_std_pkg = e.name.pkg == "std" && std_pkgs.contains(e.name.pkg)
+        if is_gc_suf && lint_std_get_view_for(full) is Option.Some(_) {
+            match cs.member_at(e.id)? {
+                Option.Some(mi) if in_std_pkg && mi.trust is blood.PackageTrust.Std => {
+                    if mi.visibility is blood.query.Visibility.Public { std_cloned.push((e.id, full)) }
+                }
+                _ => { let _ = shadowed_cloned.insert(full) }
+            }
+        } else if is_gv_suf && lint_std_is_get_view(full) {
+            match cs.member_at(e.id)? {
+                Option.Some(mi) if in_std_pkg && mi.trust is blood.PackageTrust.Std => {
+                    if mi.visibility is blood.query.Visibility.Public { let _ = std_views.insert(full) }
+                }
+                _ => { let _ = shadowed_views.insert(full) }
+            }
+        }
+    }
+    for (id, cname) in std_cloned {
+        if shadowed_cloned.contains(cname) { continue }
+        if lint_std_get_view_for(cname) is Option.Some(vname) && std_views.contains(vname) && !shadowed_views.contains(vname) {
+            let _ = trusted.insert(id)
+        }
+    }
+    trusted
+}
+
+@inline
+priv fn lint_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn lint_span_is_braced(body: str, lo: u64, hi: u64) -> bool {
+    if lo >= hi || hi > body.len() { return false }
+    let a = lo
+    while a < hi && lint_is_ascii_ws(body.byte(a)) { a += 1u64 }
+    let b = hi
+    while b > a && lint_is_ascii_ws(body.byte(b - 1u64)) { b -= 1u64 }
+    b >= a + 2u64 && body.byte(a) == '{' && body.byte(b - 1u64) == '}'
+}
+
+priv fn lint_dead_arena_needs_braces(exprs: [std.meta.ExprNode], start: u64) -> bool {
+    let cur = start
+    let steps = 0u64
+    let limit = exprs.len()
+    while cur < limit && steps < limit {
+        steps += 1u64
+        match exprs[cur] {
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                if stmts.len() > 0u64 || !has_tail { return true }
+                cur = tail.id
+            }
+            std.meta.ExprNode.Let { .. }
+            | std.meta.ExprNode.Destructure { .. }
+            | std.meta.ExprNode.Defer { .. }
+            | std.meta.ExprNode.Errdefer { .. }
+            | std.meta.ExprNode.QuoteLet { .. } => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Keep a block around statements and declarations so bindings and deferred actions stay local.
+/// Comments outside the captured expression need the original braces and surrounding trivia.
+priv fn lint_dead_arena_to(fd: blood.find.FindDef, src: str, eid: u32) -> Option<str> {
+    let idx = eid.to_u64()
+    if idx >= fd.def.exprs.len() { return .None }
+    let std.meta.ExprNode.Region { body } = fd.def.exprs[idx] else { return .None }
+    if body.id >= fd.def.exprs.len() { return .None }
+    let .Some((lo, hi)) = blood.find.span_of(fd.spans, idx, idx) else { return .None }
+    if hi > src.len() { return .None }
+    let .Some((blo, bhi)) = blood.find.span_of(fd.spans, body.id, body.id) else {
+        if src.find_sub_in(lo, hi, "//") is .Some { return .None }
+        if fd.def.exprs[body.id] is std.meta.ExprNode.Unit | std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit } {
+            return .Some("{}")
+        }
+        return .None
+    }
+    if blo < lo || bhi > hi { return .None }
+    if src.find_sub_in(lo, blo, "//") is .Some || src.find_sub_in(bhi, hi, "//") is .Some {
+        // A lone Arena has no nested braces in its service list. Leave comments in
+        // the removed header for the caller to place by hand.
+        let .Some(end) = src.find_sub_in(lo, blo, "}") else { return .None }
+        let .Some(open) = src.find_sub_in(end + 1, blo, "{") else { return .None }
+        if src.find_sub_in(lo, open, "//") is .Some { return .None }
+        return .Some("${src[open..blo]}$$body${src[bhi..hi]}")
+    }
+    if !lint_dead_arena_needs_braces(fd.def.exprs.view_of(), body.id) { return .Some("$$body") }
+    if fd.def.exprs[body.id] is std.meta.ExprNode.Block && lint_span_is_braced(src, blo, bhi) {
+        return .Some("$$body")
+    }
+    if lint_is_ascii_ws(src.byte(bhi - 1u64)) { return .Some("{ $$body}") }
+    .Some("{ $$body }")
+}
+
+/// How `find_build_def` populates `FindDef.dot_sites` from `CheckCore`.
+priv enum FindDotMode {
+    /// Keep untyped `draft.dots` without reading `CheckCore`.
+    Draft
+    /// `lint --fix` `NeedlessGetCloned`: match 2-arg `Callee.Slot` calls in `targets` at `exprs`.
+    TrustedGetCloned { exprs: Set<u32>, targets: Set<blood_core.DefId> }
+    /// `blood rewrite` `.Replace`: resolve open dot calls in `members` strictly from `CheckCore`
+    /// (never falling back to untyped `draft.dots`).
+    CheckedMembers { members: Set<str>, owner_ops: Map<blood_core.DefId, Vec<str>>, scan_all: bool = false }
+}
+
+priv struct FindDotAcc {
+    priv site_idx: Map<u32, u64> = Map.new()
+    priv seen_targets: Set<blood_core.DefId> = Set.new()
+    priv extra_names: Vec<blood.find.NameEntry> = []
+    priv dot_sites: Vec<blood.find.ExprDots> = []
+}
+
+priv fn find_slot_ids(targets: [blood.ingest.Target]) -> Vec<blood_core.DefId> {
+    let out: Vec<blood_core.DefId> = Vec.with_capacity(targets.len())
+    for t in targets {
+        match t {
+            .Follow { lineage } => out.push(blood.query.as_id(lineage))
+            .Pinned { .. } => out.push(blood_core.DefId { hi: 0u64, lo: 0u64 })
+        }
+    }
+    out
+}
+
+priv fn find_slot_target(
+    slot: u16,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    slot_hashes: [blood.Hash],
+) -> Option<(blood_core.DefId, blood.Hash)> {
+    let si = slot.to_u64()
+    if si >= slot_lineages.len() { return .None }
+    let .Some(lin) = slot_lineages[si] else { return .None }
+    let stem = if si < slot_hashes.len() { slot_hashes[si] } else { blood.zero_hash() }
+    .Some((blood.query.as_id(lin), stem))
+}
+
+priv fn find_scan_cfg_dots(
+    g: blood.cfg.Cfg,
+    self_id: blood_core.DefId,
+    self_stem: blood.Hash,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    slot_hashes: [blood.Hash],
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    mode: FindDotMode,
+    want: Map<u32, str>,
+    mut names: Map<blood_core.DefId, str>,
+    mut acc: FindDotAcc,
+    depth: u64,
+) {
+    if depth >= MAX_FIX_CFG_DEPTH { return }
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { callee, args, .. } = g.ops.rows[oi] else { continue }
+        if oi >= g.spans.rows.len() { continue }
+        let .Some(span) = g.spans.rows[oi] else { continue }
+        let .Some(member) = want.get_cloned(span) else { continue }
+        let resolved: Option<(blood_core.DefId, blood.Hash, str)> = match mode {
+            .Draft => .None
+            .TrustedGetCloned { targets, .. } => {
+                if args.len() != 2u64 || acc.site_idx.contains(span) { continue }
+                let .Slot { slot } = callee else { continue }
+                let .Some((tid, tstem)) = find_slot_target(slot, slot_lineages, slot_hashes) else { continue }
+                if !targets.contains(tid) { continue }
+                .Some((tid, tstem, lint_k2_name(entries, entry_at, tid, mut names)))
+            }
+            .CheckedMembers { owner_ops, .. } => match callee {
+                .Slot { slot } => {
+                    let .Some((tid, tstem)) = find_slot_target(slot, slot_lineages, slot_hashes) else { continue }
+                    let cname = lint_k2_name(entries, entry_at, tid, mut names)
+                    if cname != member && !cname.ends_with(".$member") { continue }
+                    .Some((tid, tstem, cname))
+                }
+                .SelfRef => {
+                    let cname = lint_k2_name(entries, entry_at, self_id, mut names)
+                    if cname != member && !cname.ends_with(".$member") { continue }
+                    .Some((self_id, self_stem, cname))
+                }
+                .Op { slot, op } => {
+                    let .Some((tid, tstem)) = find_slot_target(slot, slot_lineages, slot_hashes) else { continue }
+                    let .Some(ops) = owner_ops.get_view(tid) else { continue }
+                    let idx = op.to_u64()
+                    if idx >= ops.len() || ops[idx] != member { continue }
+                    .Some((tid, tstem, lint_k2_name(entries, entry_at, tid, mut names)))
+                }
+                .Member | .Local => .None
+            }
+        }
+        let .Some((tid, tstem, cname)) = resolved else { continue }
+        if acc.seen_targets.insert(tid) {
+            acc.extra_names.push(blood.find.NameEntry { display: cname, id: tid, stem: tstem })
+        }
+        let handle = blood.slot_lineage_handle(tid.hi, tid.lo)
+        let cand = if callee is .Op {
+            blood.resolve.dot_trait_fallback(member, handle)
+        } else {
+            blood.DotCandidate {
+                member,
+                owner: blood.DotOwner.Nominal { hash: blood.zero_hash() },
+                target: handle,
+            }
+        }
+        // Keep distinct targets sharing one span so `ScanMode.Rewrite` fails closed as ambiguous.
+        match acc.site_idx.get_cloned(span) {
+            .Some(di) => {
+                let dup = for c in acc.dot_sites[di].dots { if c.target == handle { break true } } else { false }
+                if !dup { acc.dot_sites[di].dots.push(move cand) }
+            }
+            .None => {
+                acc.site_idx.insert(span, acc.dot_sites.len())
+                acc.dot_sites.push(blood.find.ExprDots { expr: span, dots: [cand] })
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        find_scan_cfg_dots(
+            g.closures.rows[ci].body, self_id, self_stem, slot_lineages, slot_hashes,
+            entries, entry_at, mode, want, mut names, mut acc, depth + 1u64,
+        )
+    }
+}
+
+priv struct FindDefBuilt {
+    priv def: blood.find.FindDef
+    priv path: str
+    priv anchor: blood.ingest.ItemAnchor
+    priv extra_names: Vec<blood.find.NameEntry>
+    priv unchecked_dots: bool = false
+}
+
+/// Build one `blood.find.FindDef` from `cs` and `sites`, optionally enriching `dot_sites` from
+/// `CheckCore` (shared by `blood lint --fix` and `blood rewrite` `.Replace`).
+priv fn find_build_def(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    id: blood_core.DefId,
+    name: blood_core.DefName,
+    display: str,
+    mode: FindDotMode,
+    mut names: Map<blood_core.DefId, str>,
+) -> Option<FindDefBuilt> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(input) = cs.member_at(id)? else { return .None }
+    let .Some(ctx) = sites.context(name) else { return .None }
+    let blood.diag.StoreSpanContext { path: ctx_path, item_text, smap, anchor: ctx_anchor, .. } = move ctx
+    let .Some(anchor) = ctx_anchor else { return .None }
+    if ctx_path == "" { return .None }
+    let blood.ingest.SourceMap { expr_spans, prefix_bytes, .. } = move smap
+    let blood.query.MemberInput { form, visibility, trust, sidecar, targets, .. } = move input
+    let blood.query.FormSidecar { locals, type_params, .. } = move sidecar
+    let slot_ids = find_slot_ids(targets.view_of())
+    let draft = try { blood.ingest.hydrate_slot_draft(form, targets)? } catch {
+        blood.Unsupported { .. } => return .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    let want = Map.new<u32, str>()
+    match mode {
+        .Draft => ()
+        .TrustedGetCloned { exprs, targets: gc } => if gc.len() > 0u64 {
+            for eid in exprs.items_view() { want.insert(eid, "get_cloned") }
+        }
+        .CheckedMembers { members, scan_all, .. } => if scan_all || members.len() > 0u64 {
+            for o in draft.open {
+                if o is .DotCall { expr, member } {
+                    if scan_all || members.contains(member) { want.insert(expr, member.clone()) }
+                }
+            }
+        }
+    }
+    let stem = draft.def.stem
+    let acc = FindDotAcc {}
+    let unchecked_dots = false
+    if want.len() > 0u64 {
+        let checked = false
+        if lint_k2_core(mut cs, id)? is .Some(core) {
+            if core.types is .Checked { cfg, ops, slot_lineages, slot_hashes, step_cfg, .. } {
+                checked = true
+                let sl = slot_lineages.view_of()
+                let sh = slot_hashes.view_of()
+                find_scan_cfg_dots(cfg, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                for op in ops {
+                    find_scan_cfg_dots(op, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                }
+                if step_cfg is .Some(sc) {
+                    find_scan_cfg_dots(sc, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                }
+            }
+        }
+        unchecked_dots = !checked && (match mode {
+            .CheckedMembers { members, .. } => for m in want.values_view() {
+                if members.contains(m) { break true }
+            } else { false }
+            _ => false
+        })
+    }
+    let blood.Draft { def, open, dots } = move draft
+    let leaf = if def.kind is .Test { name.label.clone() } else { "" }
+    let attached = k2_attached(def, slot_ids)
+    let fd_dots: Vec<blood.DotCandidate> = match mode {
+        .CheckedMembers => []
+        .TrustedGetCloned { exprs, .. } => if acc.dot_sites.len() > 0u64 {
+            []
+        } else if exprs.len() > 0u64 {
+            let filtered: Vec<blood.DotCandidate> = []
+            for d in move dots { if d.member != "get_cloned" { filtered.push(move d) } }
+            filtered
+        } else {
+            dots
+        }
+        .Draft => dots
+    }
+    let FindDotAcc { extra_names, dot_sites, .. } = move acc
+    let fd = blood.find.FindDef {
+        id,
+        display: display.clone(),
+        leaf,
+        path: ctx_path.clone(),
+        stem,
+        source: item_text,
+        spans: expr_spans,
+        prefix: prefix_bytes,
+        locals,
+        type_params,
+        def,
+        open,
+        dots: fd_dots,
+        dot_sites,
+        slots: slot_ids,
+        private: visibility is blood.query.Visibility.Private,
+        anchor_lo: .Some(anchor.file_byte_lo),
+        attached,
+        pkg: name.pkg.clone(),
+        trust: .Some(trust),
+    }
+    .Some(FindDefBuilt { def: fd, path: ctx_path, anchor, extra_names, unchecked_dots })
+}
+
+priv struct LintExprScope {
+    priv scope: blood.find.Scope
+    priv path: str
+    priv anchor: blood.ingest.ItemAnchor
+}
+
+/// Build a single-definition `blood.find.Scope` for `id`, enriching `dot_sites` and `names` from
+/// `CheckCore` when `want_get_cloned` requests `NeedlessGetCloned` rewriting.
+priv fn lint_expr_build_scope(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    trusted_gc: Set<blood_core.DefId>,
+    sample: LintExprFix,
+    want_get_cloned: Set<u32>,
+    mut names: Map<blood_core.DefId, str>,
+) -> Option<LintExprScope> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let mode: FindDotMode = if want_get_cloned.len() > 0u64 {
+        .TrustedGetCloned { exprs: want_get_cloned.clone(), targets: trusted_gc.clone() }
+    } else {
+        .Draft
+    }
+    let .Some(built) = find_build_def(
+        mut cs, sites, entries, entry_at, sample.id, sample.name, sample.label, mode, mut names,
+    )? else { return .None }
+    let FindDefBuilt { def: fd, path, anchor, extra_names, .. } = move built
+    let scope = blood.find.Scope.of([fd])
+    if extra_names.len() > 0u64 {
+        let all_names = scope.names.entries.clone()
+        for ne in move extra_names { all_names.push(ne) }
+        scope.names = blood.find.NameSpace.of(all_names)
+    }
+    .Some(LintExprScope { scope, path, anchor })
+}
+
+priv fn lint_fix_plan_pass(
+    mut disk: blood.drive_core.Disk,
+    mut read: Qv2Read,
+    root: str,
+    expr_fixes: Vec<LintExprFix>,
+    entry_at: Map<blood_core.DefId, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    cur_overrides: Map<str, str>,
+    mut base_map: Map<str, FileSnapshot>,
+    mut base_order: Vec<str>,
+) -> LintFixPass needs { std.os.Libc, std.sys.Fs } fails { blood.query.QueryFault } {
+    let found: Vec<LintFixEdit> = []
+    let unapplied: Vec<LintUnapplied> = []
+    let stale: Vec<str> = []
+    let unreadable: Vec<str> = []
+    let denied: Vec<LintPathDenied> = []
+    let had_deferred = false
+    // Each file is read once: every edit in this pass is planned against the same snapshot and
+    // line ending, capturing `std.sys.FileId` from the same descriptor on disk reads.
+    let snaps = Map.new<str, FileSnapshot>()
+    let eols = Map.new<str, str>()
+    if expr_fixes.len() > 0u64 {
+        let has_gc = (for fx in expr_fixes { if fx.rule.eq(blood.lint.RuleId.NeedlessGetCloned) { break true } } else { false })
+        let trusted_gc: Set<blood_core.DefId> = if has_gc {
+            lint_trusted_std_get_cloned(mut read.cs, read.entries.view_of(), read.program)?
+        } else {
+            Set.new<blood_core.DefId>()
+        }
+        // Group expression rewrites by definition (preserving deterministic traversal order) so
+        // each definition is decoded once and `blood.find.plan` runs per rule without cross-rule
+        // overlap aborts.
+        let def_order: Vec<blood_core.DefId> = []
+        let def_groups: Vec<Vec<u64>> = []
+        let def_idx = Map.new<blood_core.DefId, u64>()
+        for i in 0..expr_fixes.len() {
+            let did = expr_fixes[i].id
+            match def_idx.get_cloned(did) {
+                Option.Some(gi) => def_groups[gi].push(i)
+                Option.None => {
+                    def_idx.insert(did, def_order.len())
+                    def_order.push(did)
+                    def_groups.push([i])
+                }
+            }
+        }
+        for gi in 0..def_groups.len() {
+            let idxs = def_groups[gi]
+            let sample = expr_fixes[idxs[0]].clone()
+            let want_gc = Set.new<u32>()
+            let rule_ords: Vec<u32> = []
+            let rule_groups: Vec<Vec<u64>> = []
+            let rule_idx = Map.new<u32, u64>()
+            for fi in idxs {
+                let fx = expr_fixes[fi]
+                if fx.rule.eq(blood.lint.RuleId.NeedlessGetCloned) { let _ = want_gc.insert(fx.expr) }
+                let ord = blood.lint.RuleId.ordinal(fx.rule)
+                match rule_idx.get_cloned(ord) {
+                    Option.Some(ri) => rule_groups[ri].push(fi)
+                    Option.None => {
+                        rule_idx.insert(ord, rule_ords.len())
+                        rule_ords.push(ord)
+                        rule_groups.push([fi])
+                    }
+                }
+            }
+            let built = lint_expr_build_scope(mut read.cs, read.sites, read.entries.view_of(), entry_at, trusted_gc, sample, want_gc, mut names)?
+            let Option.Some(es) = built else {
+                for fi in idxs {
+                    unapplied.push(LintUnapplied { path: expr_fixes[fi].path.clone(), label: expr_fixes[fi].label.clone() })
+                }
+                continue
+            }
+            let LintExprScope { scope: es_scope, path, anchor: es_anchor } = move es
+            let loaded = lint_fix_load_file(
+                mut disk, read, root, path, cur_overrides,
+                mut snaps, mut eols, mut stale, mut unreadable, mut denied,
+            )
+            if loaded is .Skip { continue }
+            let .Some(loaded_snap) = snaps.get_cloned(path) else { continue }
+            let text = loaded_snap.text
+            let eol = eols.get_cloned(path) ?? "\n"
+            // Pass the file's line ending into `blood.find.plan` so only newly synthesized
+            // template and wrapper newlines use `eol`; captured source spans stay verbatim.
+            if eol == "\r\n" && es_scope.defs.len() > 0u64 {
+                es_scope.defs[0].eol = eol
+            }
+            let base = es_anchor.file_byte_lo.to_u64()
+            let def_edits = 0u64
+            let def_unmatched: Vec<str> = []
+            for ri in 0..rule_groups.len() {
+                let ridxs = rule_groups[ri]
+                let head_fx = expr_fixes[ridxs[0]]
+                if head_fx.rule.eq(blood.lint.RuleId.NeedlessGetCloned) && es_scope.defs[0].dot_sites.len() == 0u64 {
+                    for fi in ridxs { def_unmatched.push(expr_fixes[fi].label.clone()) }
+                    continue
+                }
+                let to_keys: Vec<str> = []
+                let to_groups: Vec<Vec<u64>> = []
+                if head_fx.rule.eq(blood.lint.RuleId.DeadProvideArena) {
+                    let fd = es_scope.defs[0]
+                    let fd_body = blood.find.item_body(fd.source, fd.prefix)
+                    let to_idx = Map.new<str, u64>()
+                    for fi in ridxs {
+                        let .Some(want_to) = lint_dead_arena_to(fd, fd_body, expr_fixes[fi].expr) else {
+                            def_unmatched.push(expr_fixes[fi].label.clone())
+                            continue
+                        }
+                        match to_idx.get_cloned(want_to) {
+                            Option.Some(ti) => to_groups[ti].push(fi)
+                            Option.None => {
+                                to_idx.insert(want_to.clone(), to_keys.len())
+                                to_keys.push(want_to)
+                                to_groups.push([fi])
+                            }
+                        }
+                    }
+                } else {
+                    to_keys.push(head_fx.to.clone())
+                    to_groups.push(ridxs.clone())
+                }
+                for ti in 0..to_groups.len() {
+                    let sub_idxs = to_groups[ti]
+                    let anchors = Set.new<u32>()
+                    let anchor_list: Vec<u32> = []
+                    for fi in sub_idxs {
+                        let eid = expr_fixes[fi].expr
+                        if anchors.insert(eid) { anchor_list.push(eid) }
+                    }
+                    let frule = blood.find.Rule {
+                        pattern: head_fx.pattern.clone(),
+                        into: blood.find.Into.Each { to: to_keys[ti].clone() },
+                        paths: [],
+                        only_exprs: Option.Some(anchor_list),
+                    }
+                    let planned: Option<blood.find.Plan> = try {
+                        Option.Some(blood.find.plan(es_scope, [frule], Option.Some([0u64]))?)
+                    } catch {
+                        blood.find.RewriteFault { .. } => Option<blood.find.Plan>.None
+                    }
+                    let matched = Set.new<u32>()
+                    if planned is Option.Some(fplan) {
+                        for pe in fplan.edits {
+                            if pe.expr > std.u32.MAX.to_u64() { continue }
+                            let eid = pe.expr.to_u32()
+                            if !anchors.contains(eid) || matched.contains(eid) { continue }
+                            let lo = base + pe.lo
+                            let hi = base + pe.hi
+                            if lo >= hi
+                                || !blood.rewrite.is_edit_boundary(text, lo)
+                                || !blood.rewrite.is_edit_boundary(text, hi)
+                            {
+                                continue
+                            }
+                            if text[lo..hi] != pe.before { continue }
+                            let _ = matched.insert(eid)
+                            if pe.after == pe.before { continue }
+                            def_edits += 1u64
+                            found.push(LintFixEdit {
+                                path: path.clone(),
+                                symbol: head_fx.key.clone(),
+                                label: head_fx.label.clone(),
+                                edit: blood.rewrite.SpanEdit {
+                                    lo, hi, after: pe.after.clone(),
+                                },
+                                before: pe.before.clone(),
+                                rule: .Some(head_fx.rule),
+                                expr: .Some(eid),
+                            })
+                        }
+                    }
+                    for fi in sub_idxs {
+                        let fx = expr_fixes[fi]
+                        if !matched.contains(fx.expr) {
+                            def_unmatched.push(fx.label.clone())
+                        }
+                    }
+                }
+            }
+            // When `blood.find.plan` kept an innermost nested match (e.g. `x.clone().clone()`),
+            // an enclosing anchored match is deferred to the next fix pass rather than dropped.
+            if def_edits > 0u64 && def_unmatched.len() > 0u64 {
+                had_deferred = true
+            }
+            for lbl in move def_unmatched { unapplied.push(LintUnapplied { path: path.clone(), label: lbl }) }
+        }
+    }
+    let edits: Vec<LintFixEdit> = []
+    let overrides: Vec<Qv2Override> = []
+    let paths: Vec<str> = []
+    for f in found { if !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    for path in paths {
+        let .Some(snap) = snaps.get_cloned(path) else { continue }
+        let mine: Vec<LintFixEdit> = [f.clone() for f in found if f.path == path]
+        let LintEditSelect { kept, deferred, rejected } =
+            lint_select_file_edits(snap.text, mine.view_of())
+        for ed in move rejected {
+            unapplied.push(LintUnapplied { path: ed.path, label: ed.label })
+        }
+        for ed in move deferred {
+            if kept.len() > 0u64 { had_deferred = true }
+            unapplied.push(LintUnapplied { path: ed.path, label: ed.label })
+        }
+        if kept.len() == 0 { continue }
+        let spliced = lint_splice(snap.text, kept.view_of())
+        if !base_map.contains(path) {
+            base_map.insert(path.clone(), move snap)
+            base_order.push(path.clone())
+        }
+        overrides.push(Qv2Override { path: path.clone(), text: spliced })
+        for ed in move kept { edits.push(ed) }
+    }
+    LintFixPass { edits, overrides, unapplied, stale, unreadable, denied, had_deferred }
+}

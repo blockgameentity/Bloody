@@ -1,0 +1,1319 @@
+namespace blood.query
+
+// —— wire conversions ————————————————————————————————————————————————————————
+
+/// The head digest CandidateBucket.Impl is keyed by.
+priv fn qt_head_digest(h: ImplHead) -> blood_core.ContentDigest {
+    as_digest(ImplHead.digest(h))
+}
+
+priv fn qt_lineage(s: blood.DefSubject) -> Option<blood.ingest.Lineage> {
+    match s {
+        .Definition { hi, lo } => .Some(blood.ingest.Lineage { hi, lo })
+        _ => .None
+    }
+}
+
+// —— tolerant reads ——————————————————————————————————————————————————————————
+
+/// One admitted input, where None is a settled absence rather than a demand.
+priv fn qt_input<R: blood_core.Reads>(mut ctx: R, key: blood_core.InputKey) -> Option<Vec<u8>> fails { blood_core.ReadFault } {
+    match blood_core.Reads.observe(mut ctx, .Input(key))? {
+        .Some(.Ready(bytes)) => .Some(bytes)
+        .None => .None
+        _ => fail blood_core.ReadFault.Inconsistent
+    }
+}
+
+/// The definition IDs obtained at this attempt, including an empty answer.
+priv fn qt_candidates<R: FrontReads>(mut ctx: R, bucket: CandidateBucket) -> Vec<blood_core.DefId> fails { blood_core.ReadFault } {
+    FrontReads.candidates(mut ctx, bucket)?
+}
+
+priv fn qt_read_name<R: FrontReads>(mut ctx: R, id: blood_core.DefId) -> Option<blood_core.DefName> fails { blood_core.ReadFault } {
+    FrontReads.binding(mut ctx, id)?
+}
+
+/// The definitions a semantic candidate bucket names. An empty bucket is a settled absence and is
+/// still recorded, so a bucket that becomes nonempty wakes every definition that looked at it.
+priv fn qt_bucket<R: blood_core.Reads>(mut ctx: R, key: blood_core.InputKey) -> Vec<blood_core.DefId> fails { blood_core.ReadFault } {
+    match qt_input(mut ctx, key)? {
+        .Some(bytes) => decode_answer<Vec<blood_core.DefId>>(bytes)?
+        .None => []
+    }
+}
+
+/// A definition's binding, or None when the store settles none for it.
+priv fn qt_binding<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId) -> Option<blood_core.DefName> fails { blood_core.ReadFault } {
+    match qt_input(mut ctx, blood.store_v2.member(id, .Binding))? {
+        .Some(bytes) => .Some(decode_answer<blood_core.DefName>(bytes)?)
+        .None => .None
+    }
+}
+
+// —— package metadata ————————————————————————————————————————————————————————
+
+/// One package's metadata, or None when the host pinned none for it.
+priv fn qt_pkg_meta<R: blood_core.Reads>(mut ctx: R, pkg: str) -> Option<blood.PkgMeta> fails { blood_core.ReadFault } {
+    if pkg == "" { return .None }
+    match qt_input(mut ctx, pkg_meta_key(pkg))? {
+        .Some(bytes) => .Some(decode_answer<blood.PkgMeta>(bytes)?)
+        .None => .None
+    }
+}
+
+/// The package a binding belongs to: its pinned id, else the id its name's root would take.
+priv fn qt_pkg_id(meta: Option<blood.PkgMeta>, pkg: str) -> blood.PackageId {
+    match meta {
+        .Some(m) => m.id
+        .None => blood.PackageId.of_root(pkg)
+    }
+}
+
+/// The trust the load vouched for a binding's package, or `User` when the host pinned none for
+/// it: an unpinned or downgraded `std` package (`pkg_meta_key`) bridges nothing, and a `Compiler`
+/// claim that fails `PkgMeta.is_vouched_compiler` downgrades to `User`.
+priv fn qt_pkg_trust(meta: Option<blood.PkgMeta>) -> blood.PackageTrust {
+    match meta {
+        .Some(m) => if m.trust is blood.PackageTrust.Compiler && !m.is_vouched_compiler() {
+            blood.PackageTrust.User
+        } else {
+            m.trust
+        }
+        .None => blood.PackageTrust.User
+    }
+}
+
+/// Normalize a member's stored trust against its pinned `PkgMeta`: a `Compiler` claim holds only
+/// when a pinned `PkgMeta` satisfies `is_vouched_compiler` (an absent or downgraded pin becomes
+/// `User`, and `Compiler` never promotes to `Std`).
+priv fn qt_own_trust(input: blood.PackageTrust, meta: Option<blood.PkgMeta>) -> blood.PackageTrust {
+    if input is blood.PackageTrust.Compiler && !(meta is .Some(m) && m.is_vouched_compiler()) {
+        blood.PackageTrust.User
+    } else {
+        input
+    }
+}
+
+/// The logical file a binding reads as for the realm rules: its package root, then its namespace.
+/// K2 keeps no physical path, and the realm rules ask only which tree (`std/`, `compiler/`) a
+/// definition lives under, which the package root alone decides.
+priv fn qt_logical_path(meta: Option<blood.PkgMeta>, n: blood_core.DefName) -> str {
+    let root: view str = match meta {
+        .Some(m) => m.root
+        .None => n.pkg
+    }
+    let file = if n.ns == "" { "lib" } else { std.text.join(n.ns.split("."), "/") }
+    if root == "" { "${file}.blood" } else { "${root}/${file}.blood" }
+}
+
+/// The signature row for a slot target, or the sentinel a body-only slot reads as.
+priv fn qt_slot_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, target: blood.Hash) -> u32 fails { blood_core.ReadFault } {
+    let .Some(lin) = blood.ingest.slot_handle_lineage(target) else { return std.u32.MAX }
+    match SigsView.try_row(mut v, mut ctx, as_id(lin))? {
+        .Some(row) => row
+        .None => std.u32.MAX
+    }
+}
+
+/// The def table the checker compares a slot against: every row names its own definition by the
+/// lossless slot handle a followed slot carries, so a followed slot is its row and a pinned one
+/// stays the definition it pinned.
+priv fn qt_bind_handles(mut env: blood.Sigs) {
+    for i in 0..env.defs.len() {
+        if qt_lineage(env.lineages[i]) is .Some(lin) {
+            env.defs[i] = blood.slot_lineage_handle(lin.hi, lin.lo)
+        }
+    }
+}
+
+priv const RULE_KEY: [u8; 4] = b"rule"
+
+/// A deriver can call a refined field's generated `holds` predicate. Its
+/// pinned rule hash denotes the refined definition's own executable graph
+/// (a view of its base -> bool), not a second K2 definition. Keep the
+/// nominal row distinct: the same body can also construct the refinement.
+priv fn qt_rule_slots(mut env: blood.Sigs, d: blood.Def) {
+    let n = env.sig_count()
+    for s in 0..d.slots.len() {
+        if env.slot[s] != std.u32.MAX { continue }
+        let h = d.slots[s].target
+        for i in 0..n {
+            let row_sig = env.sig_view(i)
+            let .Refined { base, .. } = row_sig.node else { continue }
+            if blood.derived_def_hash(env.defs[i], "refine", RULE_KEY) != h { continue }
+            let types = row_sig.types.clone()
+            let ret: blood.TyId = blood.Ordinal.of(types.nodes.len())
+            types.nodes.push(.Bool)
+            let sig = blood.Sig {
+                hash: h, generics: [], types
+                node: .Fn {
+                    params: [blood.SigParam { binder: .View, ty: base }], ret, needs: [], fails: []
+                    has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+                }
+            }
+            let subject = env.lineages[i]
+            let edges = env.edges[i].clone()
+            let row = env.push_row(h, subject, sig, edges)
+            env.slot[s] = row
+            break
+        }
+    }
+}
+
+// —— one evaluation's closure ————————————————————————————————————————————————
+
+@derive(Copy)
+priv enum DotSearch { Heads, Declarations }
+
+/// State of the lazy local-binding scan over a definition's expression arena.
+@derive(Copy, Eq)
+priv enum LocalsScan {
+    Unscanned
+    Scanned
+    Extended
+    Bailed
+}
+
+/// Package-visibility scope for candidate bucket lookups during `Check`.
+/// `StdOnly` keeps `std` self-contained; `Pkg` admits trusted `std`, the calling package, its
+/// direct ordinary `deps`, and (only for test items and `.Test`-marked batches of local packages)
+/// its direct `test_deps`. Nominal `Method` buckets additionally admit the receiver head's own
+/// package when it is transitively reachable along ordinary `deps` from those direct roots;
+/// `Impl` probes and `qt_static_derived_one` conflict checks inspect the head's or trait's own
+/// package directly without exposing it to dot-call buckets.
+priv enum QtScope {
+    All
+    StdOnly
+    Pkg { own: str, deps: Vec<str>, test_deps: Vec<str> }
+}
+
+priv fn qt_scope_of(home: QtHome) -> QtScope {
+    match home.meta {
+        .None => .All
+        .Some(m) => if home.trust is .Std || m.trust is .Std {
+            .StdOnly
+        } else if home.name.pkg == "" && !m.is_external {
+            .All
+        } else {
+            let include_tests = !m.is_external && (home.body_kind is .Some(.Test) || home.batch is .Test)
+            .Pkg {
+                own: home.name.pkg.clone(),
+                deps: m.deps.clone(),
+                test_deps: if include_tests { m.test_deps.clone() } else { [] },
+            }
+        }
+    }
+}
+
+priv fn qt_pkg_in_scope<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, scope: QtScope, pkg: str) -> bool fails { blood_core.ReadFault } {
+    match scope {
+        .All => true
+        .StdOnly => pkg == "std" && v.is_std_trusted(mut ctx)?
+        .Pkg { own, deps, test_deps } => {
+            if pkg == own { return true }
+            if pkg == "std" { return v.is_std_trusted(mut ctx)? }
+            deps.contains(pkg) || test_deps.contains(pkg)
+        }
+    }
+}
+
+priv fn qt_head_origin_pkg<R: blood_core.Reads + FrontReads>(v: SigsView, mut ctx: R, origin: blood.Hash, mut w: QtClosure) -> Option<str> fails { blood_core.ReadFault } {
+    if w.head_pkgs.get_cloned(origin) is .Some(cached) { return cached }
+    if origin.c == 0u64 && origin.d == 1u64 {
+        let lin = blood.ingest.Lineage { hi: origin.a, lo: origin.b }
+        let pkg: Option<str> = match qt_read_name(mut ctx, as_id(lin))? { .Some(n) => .Some(n.pkg), .None => .None }
+        w.head_pkgs.insert(origin, pkg.clone())
+        return pkg
+    }
+    let want = ImplHead.Nominal { origin }
+    let found: Option<str> = .None
+    let n = v.env.sig_count()
+    for r in 0..n {
+        if ImplHead.declaration(v.env.sig_view(r).node) == .Some(want) {
+            if r < v.env.lineages.len() && qt_lineage(v.env.lineages[r]) is .Some(lin) {
+                found = match qt_read_name(mut ctx, as_id(lin))? { .Some(nm) => .Some(nm.pkg), .None => .None }
+                w.head_pkgs.insert(origin, found.clone())
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn qt_trait_origin_pkg<R: blood_core.Reads + FrontReads>(v: SigsView, mut ctx: R, origin: blood.NominalOrigin, mut w: QtClosure) -> Option<str> fails { blood_core.ReadFault } {
+    if w.trait_pkgs.get_cloned(origin) is .Some(cached) { return cached }
+    let found: Option<str> = .None
+    let n = v.env.sig_count()
+    for r in 0..n {
+        if v.env.sig_view(r).node is .Trait { origin: to, .. } && to == origin {
+            if r < v.env.lineages.len() && qt_lineage(v.env.lineages[r]) is .Some(lin) {
+                found = match qt_read_name(mut ctx, as_id(lin))? { .Some(nm) => .Some(nm.pkg), .None => .None }
+                w.trait_pkgs.insert(origin, found.clone())
+                break
+            }
+        }
+    }
+    found
+}
+
+@derive(Copy)
+priv enum QtSigPeek {
+    Missing
+    Present { is_private: bool, kind: QtMethodNode, impl_trait: Option<blood_core.DefId> }
+}
+
+priv fn qt_scope_same_pkg<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, scope: QtScope, pkg: str) -> bool fails { blood_core.ReadFault } {
+    match scope {
+        .All => true
+        .StdOnly => pkg == "std" && v.is_std_trusted(mut ctx)?
+        .Pkg { own, .. } => pkg == own
+    }
+}
+
+priv fn qt_peek_sig<R: FrontReads>(mut ctx: R, id: blood_core.DefId, mut w: QtClosure) -> QtSigPeek fails { blood_core.ReadFault } {
+    if w.sig_peeks.get_cloned(id) is .Some(hit) { return hit }
+    if FrontReads.shared_row(mut ctx, id, .Signature)? is .Some(hit) {
+        if as_id(hit.lin) != id { fail blood_core.ReadFault.Inconsistent }
+        w.priv_peeks.insert(id, hit.is_private)
+        if hit.is_struct {
+            let peek: QtSigPeek = .Present { is_private: hit.is_private, kind: .Other, impl_trait: .None }
+            w.sig_peeks.insert(id, peek)
+            return peek
+        }
+    }
+    let peek: QtSigPeek = match FrontReads.signature(mut ctx, id)? {
+        .None => .Missing
+        .Some(shell) => {
+            if as_id(shell.row.lin) != id { fail blood_core.ReadFault.Inconsistent }
+            let kind: QtMethodNode = match shell.row.sig.node {
+                .Trait { .. } => .Trait
+                .Impl { target, .. } => if target.slots.len() == 1 { .Impl { slot: target.slots[0] } } else { .Other }
+                .Fn { .. } => .Fn
+                _ => .Other
+            }
+            let impl_trait: Option<blood_core.DefId> = match kind {
+                .Impl { slot } => {
+                    let .Some(.Some(lin)) = shell.row.edges.get_cloned(slot.to_u64()) else { fail blood_core.ReadFault.Inconsistent }
+                    .Some(as_id(lin))
+                }
+                _ => .None
+            }
+            .Present { is_private: shell.is_private, kind, impl_trait }
+        }
+    }
+    w.sig_peeks.insert(id, peek)
+    if peek is .Present { is_private, .. } { w.priv_peeks.insert(id, is_private) }
+    peek
+}
+
+priv fn qt_peek_private<R: FrontReads>(mut ctx: R, id: blood_core.DefId, mut w: QtClosure) -> Option<bool> fails { blood_core.ReadFault } {
+    if w.priv_peeks.get_cloned(id) is .Some(p) { return .Some(p) }
+    if FrontReads.shared_row(mut ctx, id, .Signature)? is .Some(hit) {
+        if as_id(hit.lin) != id { fail blood_core.ReadFault.Inconsistent }
+        w.priv_peeks.insert(id, hit.is_private)
+        return .Some(hit.is_private)
+    }
+    match qt_peek_sig(mut ctx, id, mut w)? {
+        .Present { is_private, .. } => .Some(is_private)
+        .Missing => .None
+    }
+}
+
+priv fn qt_id_private_visible<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId, mut w: QtClosure) -> bool fails { blood_core.ReadFault } {
+    if w.scope is .All { return true }
+    let .Some(name) = qt_read_name(mut ctx, id)? else { return false }
+    if qt_scope_same_pkg(mut v, mut ctx, w.scope, name.pkg)? { return true }
+    if blood.ingest.vis_is_private(name.label) { return false }
+    match qt_peek_private(mut ctx, id, mut w)? {
+        .Some(is_private) => !is_private
+        .None => false
+    }
+}
+
+priv fn qt_id_visible<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R, id: blood_core.DefId,
+    head: Option<ImplHead>, trait_origin: Option<blood.NominalOrigin>, mut w: QtClosure,
+) -> bool fails { blood_core.ReadFault } {
+    if w.scope is .All { return true }
+    let .Some(name) = qt_read_name(mut ctx, id)? else { return false }
+    if qt_scope_same_pkg(mut v, mut ctx, w.scope, name.pkg)? { return true }
+    let in_scope = if qt_pkg_in_scope(mut v, mut ctx, w.scope, name.pkg)? {
+        true
+    } else if !(w.scope is .Pkg) {
+        false
+    } else if head is .Some(ImplHead.Nominal { origin }) && qt_head_origin_pkg(v, mut ctx, origin, mut w)? is .Some(hp) && hp == name.pkg {
+        true
+    } else {
+        trait_origin is .Some(to) && qt_trait_origin_pkg(v, mut ctx, to, mut w)? is .Some(tp) && tp == name.pkg
+    }
+    if !in_scope || blood.ingest.vis_is_private(name.label) { return false }
+    match qt_peek_private(mut ctx, id, mut w)? {
+        .Some(is_private) => !is_private
+        .None => false
+    }
+}
+
+/// What one Check evaluation widens as it reads: the heads and traits whose buckets it has asked
+/// for, the dot spellings it already resolved, the fallback candidates those spellings brought,
+/// and the impl rows it added as closing slots.
+priv struct QtClosure {
+    scope: QtScope = .All
+    priv head_pkgs: Map<blood.Hash, Option<str>> = Map.new()
+    priv trait_pkgs: Map<blood.NominalOrigin, Option<str>> = Map.new()
+    priv priv_peeks: Map<blood_core.DefId, bool> = Map.new()
+    priv sig_peeks: Map<blood_core.DefId, QtSigPeek> = Map.new()
+    priv static_derived: Set<blood_core.DefId> = Set.new()
+    priv derived_buckets: Set<CandidateBucket> = Set.new()
+    priv derived_owner_buckets: Set<CandidateBucket> = Set.new()
+    priv reach: QtPkgReach = QtPkgReach {}
+    heads: Set<ImplHead> = Set.new()
+    traits: Set<blood.NominalOrigin> = Set.new()
+    probed_traits: u64 = 0
+    probed_heads: u64 = 0
+    methods: Map<CandidateBucket, Vec<blood_core.DefId>> = Map.new()
+    /// Prefix length of `heads` already probed (after `OpenDot` and `Wildcard`) for each open member.
+    open_spellings: Map<str, u64> = Map.new()
+    lookup: DotSearch = .Heads
+    sites: Map<u32, DotSite> = Map.new()
+    dots: Vec<blood.DotCandidate> = []
+    tail: Vec<u32> = []
+    tail_ids: Set<blood_core.DefId> = Set.new<blood_core.DefId>()
+    base: Set<u32> = Set.new<u32>()
+    priv locals_scan: LocalsScan = .Unscanned
+    priv locals_let: Map<str, u64> = Map.new()
+    priv open_let: Set<u64> = Set.new<u64>()
+}
+
+/// Ask for one (trait, head) bucket and load every impl it names that the def slots do not already
+/// carry. An empty answer is recorded like any other, so a bucket that becomes nonempty wakes this
+/// check and a nearer or removed impl does too.
+priv fn qt_probe<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, origin: blood.NominalOrigin, head: ImplHead, mut w: QtClosure) fails { blood_core.ReadFault } {
+    let bucket = CandidateBucket.Impl { trait_origin: origin, head: FrontReads.head_key(mut ctx, head) }
+    let waiting: Option<blood_core.ReadFault> = .None
+    for cand in qt_candidates(mut ctx, bucket)? {
+        try {
+            if qt_id_visible(mut v, mut ctx, cand, .Some(head), .Some(origin), mut w)? {
+                qt_take_row(mut v, mut ctx, cand, mut w)?
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+/// Resolve `ImplHead` at node index `idx` of `home_row`'s signature, reusing `qt_sig_walk_named`
+/// (which guards empty/forwarded `SlotPath`s) and `qt_lineage`.
+priv fn qt_impl_sig_head(v: SigsView, home_row: u64, idx: u64) -> Option<ImplHead> {
+    let nodes = v.env.sig_view(home_row).types.nodes
+    if idx >= nodes.len() { return .None }
+    match nodes[idx] {
+        .Named { .. } => {
+            let .Some(cur) = qt_sig_walk_named(v, home_row, idx) else { return .None }
+            if cur >= v.env.lineages.len() { return .None }
+            let .Some(nl) = qt_lineage(v.env.lineages[cur]) else { return .None }
+            .Some(ImplHead.referenced(v.env.sig_view(cur).node, nl))
+        }
+        node => ImplHead.typed(node)
+    }
+}
+
+/// When checking an `impl` under a restricted `QtScope`, `qt_probe` filters out foreign `priv impl`s
+/// and out-of-scope packages so normal trait/method resolution cannot see them, and `qt_types_heads`
+/// skips the unfiltered `.ImplFamily` load on headless receivers. Coherence still needs the
+/// unfiltered sibling set so overlapping declarations cannot hide behind visibility. Returns `None`
+/// for structural marker traits (`check_impl_coherence` rejects explicit `impl`s before overlap)
+/// or when no hidden sibling candidate exists, leaving the main `env` untouched.
+priv fn qt_coherence_env<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, v: SigsView, home: QtHome, w: QtClosure,
+) -> Option<blood.Sigs> fails { blood_core.ReadFault } {
+    if w.scope is .All { return .None }
+    let home_row = home.row.to_u64()
+    let own_sig = v.env.sig_view(home_row)
+    let .Impl { target, self_ty, .. } = own_sig.node else { return .None }
+    if target.slots.len() == 0 { return .None }
+    let .Some(trait_row) = body_layout_walk_path(v, home_row, target, 0) else { return .None }
+    let .Trait { origin, .. } = v.env.sig_view(trait_row).node else { return .None }
+    if blood.marker_trait_origin(origin) is .Some(_) { return .None }
+    let stripped_idx = blood.Ordinal.index(blood.ty_strip_view(own_sig.types, self_ty))
+    let stripped_head = qt_impl_sig_head(v, home_row, stripped_idx)
+    let buckets: Vec<CandidateBucket> = []
+    match stripped_head {
+        .Some(sh) => {
+            buckets.push(.Impl { trait_origin: origin, head: FrontReads.head_key(mut ctx, sh) })
+            if sh != .Wildcard {
+                buckets.push(.Impl { trait_origin: origin, head: FrontReads.head_key(mut ctx, .Wildcard) })
+            }
+        }
+        .None => buckets.push(.ImplFamily { trait_origin: origin })
+    }
+    let waiting: Option<blood_core.ReadFault> = .None
+    let extra: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
+    for bucket in buckets {
+        let cands: Vec<blood_core.DefId> = try { qt_candidates(mut ctx, bucket)? } catch {
+            fault => { record_need(mut ctx, mut waiting, fault)?; [] }
+        }
+        for cand in cands {
+            if cand == home.id || w.tail_ids.contains(cand) || !seen.insert(cand) { continue }
+            if v.at.get_cloned(cand) is .Some(existing) && w.base.contains(existing) { continue }
+            extra.push(cand)
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    if extra.len() == 0 { return .None }
+    let coh_v = v.clone()
+    let extra_rows: Vec<u32> = []
+    for cand in extra {
+        try {
+            if SigsView.try_row(mut coh_v, mut ctx, cand)? is .Some(row) {
+                extra_rows.push(row)
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+    if extra_rows.len() == 0 { return .None }
+    coh_v.complete(mut ctx)?
+    let coh_env = SigsView.finish(move coh_v)
+    qt_bind_handles(mut coh_env)
+    for row in extra_rows { coh_env.slot.push(row) }
+    .Some(move coh_env)
+}
+
+/// Load one candidate definition and record it as a closing slot, so the checker reads it as an
+/// impl it may choose rather than as anything this definition owns.
+priv fn qt_take_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId, mut w: QtClosure) fails { blood_core.ReadFault } {
+    if !w.tail_ids.insert(id) { return }
+    let .Some(row) = SigsView.try_row(mut v, mut ctx, id)? else { return }
+    if !w.base.contains(row) { w.tail.push(row) }
+}
+
+/// Cached lookup of one `std` operator target (`Eq`, `Ord`, `Iter`, `Option`) for a single
+/// `front_run_types` call (across closure iterations and `.RetryDeclarations`).
+@derive(Copy)
+priv enum QtStdRow {
+    Unread
+    Absent
+    Present(blood_core.DefId)
+}
+
+priv struct QtStdRows {
+    priv eq: QtStdRow = .Unread
+    priv ord: QtStdRow = .Unread
+    priv iter: QtStdRow = .Unread
+    priv option: QtStdRow = .Unread
+}
+
+/// Add the standard definition a written operator answers through: the trait row of `==`, `<` or
+/// `for`, or the `Option` a refine check reads, as its package binds it. Its row must join the slot
+/// table so the checker's origin probe finds it; its impls arrive from the same buckets.
+priv fn qt_std_rows<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, label: str, mut w: QtClosure, mut cached: QtStdRow) fails { blood_core.ReadFault } {
+    let id = match cached {
+        .Present(id) => id
+        .Absent => return
+        .Unread => {
+            let name = blood.store_v2.named("std", "std", label)
+            let bytes = match qt_input(mut ctx, blood.store_v2.candidate(name))? {
+                .Some(bytes) => bytes
+                .None => {
+                    cached = .Absent
+                    return
+                }
+            }
+            let id = decode_answer<blood_core.DefId>(bytes)?
+            cached = .Present(id)
+            id
+        }
+    }
+    qt_take_row(mut v, mut ctx, id, mut w)?
+}
+
+/// Follow one signature value's slot path (a `SigValue.Call` callee or a `SigValue.Const` path)
+/// from `start` through the loaded rows' edges, and add the row it ends at as a closing slot: the
+/// checker evaluates a constant or default field through that row, so it must be in the table.
+priv fn qt_value_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, start: u64, path: blood.SlotPath, mut w: QtClosure) fails { blood_core.ReadFault } {
+    let cur = start
+    let last: Option<blood_core.DefId> = .None
+    for step in path.slots {
+        let .Some(.Some(lin)) = v.edges[cur].get_cloned(step.to_u64()) else { return }
+        let .Some(row) = SigsView.try_row(mut v, mut ctx, as_id(lin))? else { return }
+        cur = row.to_u64()
+        last = .Some(as_id(lin))
+    }
+    if last is .Some(id) { qt_take_row(mut v, mut ctx, id, mut w)? }
+}
+
+/// One sweep of the loaded rows: collect their heads and traits, follow their nominal hops and
+/// signature values, ask every (trait, head) bucket and each trait's wildcard bucket. Answers the
+/// cursor the next sweep continues from.
+///
+/// Heads come only from what this definition's own body, signature and nominal closure name,
+/// never from the Self type of an impl a bucket brought in: a closing impl answers the heads that
+/// asked for it and cannot widen the set it was chosen from (V1 pushes only its own impl head).
+priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, mut cursor: u64, mut w: QtClosure) fails { blood_core.ReadFault } {
+    // On a page fault, finish requesting this frontier, then retry. No
+    // partial row set is ever passed to the checker or used for negatives.
+    let waiting: Option<blood_core.ReadFault> = .None
+    while cursor < v.edges.len() {
+        let sig = v.env.sig_view(cursor)
+        collect_sig_heads(sig, mut w.heads)
+        // Structural marker traits never accept explicit impls and resolve without `select_impl`.
+        if sig.node is .Trait { origin, .. } && blood.marker_trait_origin(origin) is .None && qt_lineage(v.env.lineages[cursor]) is .Some(_) {
+            let _ = w.traits.insert(origin)
+        }
+        let n = v.edges[cursor].len()
+        for j in 0..n {
+            let .Some(lin) = v.edges[cursor][j] else { continue }
+            try { let _ = SigsView.try_row(mut v, mut ctx, as_id(lin))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        let vals_sig = v.env.sig_view(cursor)
+        let count = vals_sig.values.len()
+        for j in 0..count {
+            let val_sig = v.env.sig_view(cursor)
+            let path: Option<blood.SlotPath> = match val_sig.values[j] {
+                .Call { callee, .. } => .Some(callee.clone())
+                .Const { path } => .Some(path.clone())
+                .AssertMessage { service, .. } => .Some(service.clone())
+                _ => .None
+            }
+            let .Some(sp) = path else { continue }
+            try { qt_value_row(mut v, mut ctx, cursor, sp, mut w)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        cursor = cursor + 1
+    }
+    // Each sweep extends a rectangle of trait origins by receiver heads.
+    // Existing traits need only the new columns. A new trait needs all
+    // heads, then its wildcard, in exactly the original encounter order.
+    let heads = w.heads.len()
+    let traits = w.traits.len()
+    for ti in 0..traits {
+        let origin = w.traits.items_view()[ti]
+        let old = ti < w.probed_traits
+        let start = if old { w.probed_heads } else { 0u64 }
+        let end = if old { heads } else { heads + 1 }
+        for hi in start..end {
+            let h = if hi == heads { ImplHead.Wildcard } else { w.heads.items_view()[hi] }
+            try { qt_probe(mut v, mut ctx, origin, h, mut w)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    w.probed_heads = heads
+    w.probed_traits = traits
+    if waiting is .Some(fault) { fail fault }
+}
+
+priv fn qt_companion_owner_bytes<R: blood_core.Reads>(mut ctx: R, pkg: str, owner: str) -> Option<Vec<u8>> fails { blood_core.ReadFault } {
+    loop (cur: blood_core.DefName = companion_owner(pkg, owner)) {
+        if qt_input(mut ctx, blood.store_v2.candidate(cur))? is .Some(bytes) { break .Some(bytes) }
+        let .Some(next) = companion_owner_fold(cur) else { break .None }
+        continue(next)
+    }
+}
+
+/// A bucket names a prospective target. Reading its name must not load its signature:
+/// that signature can itself be the only path to the owner.
+priv fn qt_companion<R: blood_core.Reads + FrontReads>(mut ctx: R, member: str, id: blood_core.DefId) -> Option<blood.DotCandidate> fails { blood_core.ReadFault } {
+    let .Some(name) = qt_read_name(mut ctx, id)? else { return .None }
+    let .Some((owner, op)) = split_member(display_name(name)) else { return .None }
+    if op != member { return .None }
+    let target = sig_identity(id)
+    let binding: blood.DotOwner = match blood.resolve.dot_owner_class(owner) {
+        .Builtin { head } => .Builtin { head }
+        .Excluded => return .None
+        .NominalCandidate => {
+            let .Some(bytes) = qt_companion_owner_bytes(mut ctx, name.pkg, owner)? else { return .None }
+            .Nominal { hash: sig_identity(decode_answer<blood_core.DefId>(bytes)?) }
+        }
+    }
+    .Some(blood.DotCandidate { member: member.clone(), owner: binding, target })
+}
+
+/// Like V1's stored dots, a trait helper waits for its owner to enter the closure
+/// independently, e.g. through a bound or another dot call. Hold it by handle only.
+priv fn qt_trait_helpers<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, open: Vec<blood.Open>, mut held: Vec<blood.DotCandidate>, mut w: QtClosure) fails { blood_core.ReadFault } {
+    let seen = Set.new<str>()
+    let waiting: Option<blood_core.ReadFault> = .None
+    for site in open {
+        let .DotCall { member, .. } = site else { continue }
+        if blood.builtin_copy_member(member) || !seen.insert(member.clone()) { continue }
+        let helper_bucket = qt_trait_helper_bucket(w.scope, member)
+        let cands: Vec<blood_core.DefId> = try {
+            qt_candidates(mut ctx, helper_bucket)?
+        } catch { fault => { record_need(mut ctx, mut waiting, fault)?; [] } }
+        for id in cands {
+            try {
+                // Keep discovery signature-free so unreachable foreign trait helpers never trigger
+                // `Contract.Signature` reads or block on refused contracts; `qt_release_dots` checks
+                // `SigShellRow.is_private` once the owning trait enters `v.at`.
+                if !(w.scope is .All) {
+                    let .Some(nm) = qt_read_name(mut ctx, id)? else { continue }
+                    if !qt_pkg_in_scope(mut v, mut ctx, w.scope, nm.pkg)? { continue }
+                    if !qt_scope_same_pkg(mut v, mut ctx, w.scope, nm.pkg)? && blood.ingest.vis_is_private(nm.label) { continue }
+                }
+                if qt_companion(mut ctx, member, id)? is .Some(dot) && !blood.resolve.dot_duplicate(held, dot) {
+                    held.push(move dot)
+                }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+priv fn qt_push_unique(mut out: Vec<blood_core.DefId>, items: [blood_core.DefId]) {
+    let empty = out.len() == 0
+    for id in items {
+        if empty || !out.contains(id) { out.push(id) }
+    }
+}
+
+@derive(Copy)
+priv enum QtMethodNode {
+    Trait
+    Impl { slot: u16 }
+    Fn
+    Other
+}
+
+priv fn qt_method_node(v: SigsView, row: u64) -> QtMethodNode {
+    let sig = v.env.sig_view(row)
+    match sig.node {
+        .Trait { .. } => .Trait
+        .Impl { target, .. } => if target.slots.len() == 1 { .Impl { slot: target.slots[0] } } else { .Other }
+        .Fn { .. } => .Fn
+        _ => .Other
+    }
+}
+
+/// Incremental BFS state for transitive ordinary-`deps` reachability inside one `Check` closure.
+priv struct QtPkgReach {
+    priv seeded: bool = false
+    priv seen: Set<str> = Set.new()
+    priv queue: Vec<str> = []
+    priv cursor: u64 = 0
+}
+
+/// Whether `target` (already known not to be directly in `w.scope`) is transitively reachable
+/// from `w.scope`'s allowed direct dependencies along ordinary `PkgMeta.deps` edges, never
+/// traversing another package's `test_deps`.
+priv fn qt_pkg_reachable<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, target: str, mut w: QtClosure,
+) -> bool fails { blood_core.ReadFault } {
+    if !w.reach.seeded {
+        if w.scope is .Pkg { own, deps, test_deps } {
+            let _ = w.reach.seen.insert(own.clone())
+            let _ = w.reach.seen.insert("std")
+            for d in deps {
+                if d != "" && w.reach.seen.insert(d.clone()) { w.reach.queue.push(d.clone()) }
+            }
+            for d in test_deps {
+                if d != "" && w.reach.seen.insert(d.clone()) { w.reach.queue.push(d.clone()) }
+            }
+        }
+        w.reach.seeded = true
+    }
+    if w.reach.seen.contains(target) { return true }
+    let i = w.reach.cursor
+    let blocked = false
+    let waiting: Option<blood_core.ReadFault> = .None
+    while i < w.reach.queue.len() {
+        let cur = w.reach.queue[i].clone()
+        i += 1
+        let meta_opt: Option<blood.PkgMeta> = match (try FrontReads.pkg_meta(mut ctx, cur)) {
+            .Ok(m) => m
+            .Err(fault) => {
+                blocked = true
+                record_need(mut ctx, mut waiting, fault)?
+                continue
+            }
+        }
+        if !blocked { w.reach.cursor = i }
+        let .Some(meta) = meta_opt else { continue }
+        for next in meta.deps {
+            if next == "" || next == "std" { continue }
+            if w.reach.seen.insert(next.clone()) { w.reach.queue.push(next.clone()) }
+        }
+        if !blocked && w.reach.seen.contains(target) { return true }
+    }
+    if waiting is .Some(fault) { fail fault }
+    false
+}
+
+/// Return the owning package of nominal `head` when `w.scope` is `.Pkg` and the package lies
+/// outside the caller's direct scope (excluding `std`, so untrusted `std` is never bypassed).
+priv fn qt_foreign_head_pkg<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R, head: ImplHead, mut w: QtClosure,
+) -> Option<str> fails { blood_core.ReadFault } {
+    let .Nominal { origin } = head else { return .None }
+    if !(w.scope is .Pkg) { return .None }
+    let .Some(hp) = qt_head_origin_pkg(v, mut ctx, origin, mut w)? else { return .None }
+    if hp == "" || hp == "std" || qt_pkg_in_scope(mut v, mut ctx, w.scope, hp)? { return .None }
+    .Some(hp)
+}
+
+/// Admit `head`'s own package for a nominal `Method` bucket only when it lies outside the caller's
+/// direct scope (excluding untrusted `std`) and is transitively reachable along ordinary `deps`.
+priv fn qt_method_extra_head<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R, head: Option<ImplHead>, mut w: QtClosure,
+) -> Option<ImplHead> fails { blood_core.ReadFault } {
+    let .Some(h) = head else { return .None }
+    let .Some(hp) = qt_foreign_head_pkg(mut v, mut ctx, h, mut w)? else { return .None }
+    if qt_pkg_reachable(mut ctx, hp, mut w)? { head } else { .None }
+}
+
+priv fn qt_method_bucket_for<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, member: str, move bucket: CandidateBucket, head: Option<ImplHead>, mut w: QtClosure) -> bool fails { blood_core.ReadFault } {
+    if w.methods.contains(bucket) { return w.derived_buckets.contains(bucket) }
+    let raw_ids = qt_candidates(mut ctx, bucket)?
+    let waiting: Option<blood_core.ReadFault> = .None
+    let ids = if w.scope is .All || raw_ids.len() == 0 {
+        raw_ids
+    } else {
+        let visible = Vec.with_capacity<blood_core.DefId>(raw_ids.len())
+        let extra_head: Option<ImplHead> = if w.scope is .Pkg && bucket is .Method {
+            qt_method_extra_head(mut v, mut ctx, head, mut w)?
+        } else {
+            .None
+        }
+        for id in raw_ids {
+            try {
+                if qt_id_visible(mut v, mut ctx, id, extra_head, .None, mut w)? {
+                    visible.push(id)
+                }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        if waiting is .Some(fault) { fail fault }
+        // Reject impls targeting and helpers owned by a foreign private or out-of-scope trait
+        // before installing rows into `v`, so `qt_sweep` cannot follow their edges or inject
+        // out-of-scope traits into `w.dots`, `w.methods`, or `qt_qualify`.
+        let kept = Vec.with_capacity<blood_core.DefId>(visible.len())
+        for id in move visible {
+            try {
+                match qt_peek_sig(mut ctx, id, mut w)? {
+                    .Present { impl_trait: .Some(tr), .. } => {
+                        if !qt_id_visible(mut v, mut ctx, tr, extra_head, .None, mut w)? { continue }
+                    }
+                    .Present { kind: .Fn, .. } => {
+                        if qt_companion(mut ctx, member, id)? is .Some(dot) && dot.owner is .Nominal { hash } {
+                            let lin = blood.ingest.slot_handle_lineage(hash) ?? fail blood_core.ReadFault.Inconsistent
+                            let owner = as_id(lin)
+                            let owner_is_trait = if v.at.get_cloned(owner) is .Some(orow) {
+                                orow.to_u64() < v.env.sig_count() && v.env.sig_view(orow.to_u64()).node is .Trait
+                            } else {
+                                match qt_peek_sig(mut ctx, owner, mut w)? {
+                                    .Missing => continue
+                                    .Present { kind: .Trait, .. } => true
+                                    .Present { .. } => false
+                                }
+                            }
+                            if owner_is_trait && !qt_id_visible(mut v, mut ctx, owner, extra_head, .None, mut w)? { continue }
+                        }
+                    }
+                    _ => ()
+                }
+                kept.push(id)
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        if waiting is .Some(fault) { fail fault }
+        kept
+    }
+    for id in ids {
+        try { qt_take_row(mut v, mut ctx, id, mut w)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let traits: Vec<blood_core.DefId> = []
+    let matches: Vec<blood_core.DefId> = []
+    let saw_derived = false
+    for id in ids {
+        // A listed definition that published no signature offers nothing to choose.
+        let .Some(row) = v.at.get_cloned(id) else { continue }
+        let kind = qt_method_node(v, row.to_u64())
+        try {
+            match kind {
+                .Trait => if !traits.contains(id) { traits.push(id) }
+                .Impl { slot } => {
+                    let .Some(.Some(lin)) = v.edges[row.to_u64()].get_cloned(slot.to_u64()) else { fail blood_core.ReadFault.Inconsistent }
+                    let tr = as_id(lin)
+                    qt_take_row(mut v, mut ctx, tr, mut w)?
+                    if !traits.contains(tr) { traits.push(tr) }
+                }
+                .Fn => {
+                    let .Some(dot) = qt_companion(mut ctx, member, id)? else { continue }
+                    let is_derived = SigsView.is_derived_companion(v, id)
+                    if dot.owner is .Nominal { hash } {
+                        let lin = blood.ingest.slot_handle_lineage(hash) ?? fail blood_core.ReadFault.Inconsistent
+                        let owner = as_id(lin)
+                        qt_take_row(mut v, mut ctx, owner, mut w)?
+                        if !v.at.contains(owner) { continue }
+                        if !is_derived && !matches.contains(owner) { matches.push(owner) }
+                    }
+                    if is_derived {
+                        dot.derived = true
+                        saw_derived = true
+                    }
+                    if !blood.resolve.dot_duplicate(w.dots, dot) { w.dots.push(move dot) }
+                }
+                .Other => fail blood_core.ReadFault.Inconsistent
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+    if saw_derived && !(bucket is .OpenDot | .StdOpenDot) {
+        let open_wait: Option<blood_core.ReadFault> = .None
+        let open_b = qt_open_dot_bucket(w.scope, member)
+        let _ = qt_probe_method_bucket(
+            mut v, mut ctx, member, move open_b, .None, mut w, mut open_wait,
+        )?
+        if open_wait is .Some(fault) { fail fault }
+    }
+    for tr in traits {
+        let .Some(ti) = v.at.get_cloned(tr) else { continue }
+        if !matches.contains(tr) { matches.push(tr) }
+        let dot = blood.resolve.dot_trait_fallback(member, v.env.defs[ti.to_u64()])
+        if !blood.resolve.dot_duplicate(w.dots, dot) { w.dots.push(move dot) }
+    }
+    if saw_derived { let _ = w.derived_buckets.insert(bucket.clone()) }
+    w.methods.insert(move bucket, move matches)
+    saw_derived
+}
+
+priv fn qt_probe_method_bucket<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, member: str, move bucket: CandidateBucket, head: Option<ImplHead>, mut w: QtClosure, mut waiting: Option<blood_core.ReadFault>) -> bool fails { blood_core.ReadFault } {
+    try { qt_method_bucket_for(mut v, mut ctx, member, move bucket, head, mut w)? }
+    catch { fault => { record_need(mut ctx, mut waiting, fault)?; false } }
+}
+
+priv fn qt_find_derived_owner<R: blood_core.Reads + FrontReads>(v: SigsView, mut ctx: R, home: QtHome, name: blood_core.DefName) -> Option<(blood_core.DefId, str)> fails { blood_core.ReadFault } {
+    let vis_lbl = blood.ingest.vis_label(name.label)
+    let vis_fqn = if name.ns == "" { vis_lbl.clone() } else { "${name.ns}.${vis_lbl}" }
+    let .Some((owner_fqn, member)) = split_member(vis_fqn) else { return .None }
+    if blood.resolve.dot_owner_class(owner_fqn) is .NominalCandidate {
+        if blood.ingest.vis_parts(name.label) is .Some((unit_path, lbl)) && split_member(lbl) is .Some((own_lbl, _)) {
+            let pkey = blood.ingest.vis_private_key(unit_path, own_lbl)
+            if qt_input(mut ctx, blood.store_v2.candidate(blood.store_v2.named(name.pkg, name.ns, pkey)))? is .Some(bytes) {
+                return .Some((decode_answer<blood_core.DefId>(bytes)?, member))
+            }
+        }
+        if qt_companion_owner_bytes(mut ctx, name.pkg, owner_fqn)? is .Some(bytes) {
+            return .Some((decode_answer<blood_core.DefId>(bytes)?, member))
+        }
+        if split_member(vis_lbl) is .Some((own_lbl, _)) && blood.ingest.vis_parts(home.name.label) is .Some((hpath, _)) {
+            let pkey = blood.ingest.vis_private_key(hpath, own_lbl)
+            if qt_input(mut ctx, blood.store_v2.candidate(blood.store_v2.named(name.pkg, name.ns, pkey)))? is .Some(bytes) {
+                return .Some((decode_answer<blood_core.DefId>(bytes)?, member))
+            }
+        }
+        let n = v.env.sig_count()
+        for r in 0..n {
+            if !(v.env.sig_view(r).node is .Struct | .Enum | .Refined) { continue }
+            if r >= v.env.lineages.len() { break }
+            let .Some(lin) = qt_lineage(v.env.lineages[r]) else { continue }
+            let .Some(rn) = qt_read_name(mut ctx, as_id(lin))? else { continue }
+            if rn.pkg != name.pkg { continue }
+            let rl = blood.ingest.vis_label(rn.label)
+            let rfqn = if rn.ns == "" { rl } else { "${rn.ns}.${rl}" }
+            if rfqn == owner_fqn { return .Some((as_id(lin), member)) }
+        }
+    }
+    .None
+}
+
+/// Load public `impl`s (and their target traits) in a nominal head's own package into `v` without
+/// inserting them into `w.dots` or `w.methods`, so `dot_check_derived_static` still rejects
+/// conflicting direct qualified references like `pkg_sib.Type.op` when the owning package is not
+/// reachable for dot-call `extra_head` lookup (even if `w.methods` already cached the bucket empty).
+priv fn qt_probe_derived_owner_impls<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R, move bucket: CandidateBucket, head: ImplHead, mut w: QtClosure, mut waiting: Option<blood_core.ReadFault>,
+) fails { blood_core.ReadFault } {
+    if !(w.scope is .Pkg) || w.derived_owner_buckets.contains(bucket) { return }
+    try {
+        if qt_foreign_head_pkg(mut v, mut ctx, head, mut w)? is .Some(_) {
+            let raw_ids = qt_candidates(mut ctx, bucket)?
+            let local_wait: Option<blood_core.ReadFault> = .None
+            let pairs: Vec<(blood_core.DefId, blood_core.DefId)> = []
+            for id in raw_ids {
+                try {
+                    if !qt_id_visible(mut v, mut ctx, id, .Some(head), .None, mut w)? { continue }
+                    if qt_peek_sig(mut ctx, id, mut w)? is .Present { impl_trait: .Some(tr), .. } {
+                        if qt_id_visible(mut v, mut ctx, tr, .Some(head), .None, mut w)? {
+                            pairs.push((id, tr))
+                        }
+                    }
+                } catch { fault => record_need(mut ctx, mut local_wait, fault)? }
+            }
+            for (id, tr) in pairs {
+                try { qt_take_row(mut v, mut ctx, id, mut w)? } catch { fault => record_need(mut ctx, mut local_wait, fault)? }
+                try { qt_take_row(mut v, mut ctx, tr, mut w)? } catch { fault => record_need(mut ctx, mut local_wait, fault)? }
+            }
+            if local_wait is .Some(fault) { fail fault }
+            let _ = w.derived_owner_buckets.insert(move bucket)
+        }
+    } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+}
+
+/// For any direct slot reference to a derive-generated companion function `Type.op`, load `Type`
+/// and probe the scoped `op` method/open buckets so `Type.op(...)` stays ambiguous when `Type`
+/// also implements a trait declaring `op`.
+priv fn qt_static_derived_one<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, home: QtHome, id: blood_core.DefId, mut w: QtClosure) fails { blood_core.ReadFault } {
+    if w.static_derived.contains(id) { return }
+    let .Some(row) = v.at.get_cloned(id) else { return }
+    if !SigsView.is_derived_companion(v, id) { let _ = w.static_derived.insert(id); return }
+    if !(v.env.sig_view(row.to_u64()).node is .Fn) { let _ = w.static_derived.insert(id); return }
+    let .Some(name) = qt_read_name(mut ctx, id)? else { let _ = w.static_derived.insert(id); return }
+    let vis_lbl = blood.ingest.vis_label(name.label)
+    let vis_fqn = if name.ns == "" { vis_lbl } else { "${name.ns}.${vis_lbl}" }
+    if split_member(vis_fqn) is .None { let _ = w.static_derived.insert(id); return }
+    let .Some((oid, member)) = qt_find_derived_owner(v, mut ctx, home, name)? else { return }
+    qt_take_row(mut v, mut ctx, oid, mut w)?
+    let .Some(orow) = v.at.get_cloned(oid) else { let _ = w.static_derived.insert(id); return }
+    let onode = v.env.sig_view(orow.to_u64()).node
+    if !(onode is .Struct | .Enum | .Refined) { let _ = w.static_derived.insert(id); return }
+    if ImplHead.declaration(onode) is .Some(head) {
+        insert_collected_head(head, mut w.heads)
+        let mwait: Option<blood_core.ReadFault> = .None
+        let open_b = qt_open_dot_bucket(w.scope, member)
+        let _ = qt_probe_method_bucket(
+            mut v, mut ctx, member, move open_b, .None, mut w, mut mwait,
+        )?
+        let wc = qt_method_key(mut ctx, w.scope, member, .Wildcard)
+        let _ = qt_probe_method_bucket(mut v, mut ctx, member, move wc, .None, mut w, mut mwait)?
+        if head != .Wildcard {
+            let hk = qt_method_key(mut ctx, w.scope, member, head)
+            let _ = qt_probe_method_bucket(mut v, mut ctx, member, hk.clone(), .Some(head), mut w, mut mwait)?
+            qt_probe_derived_owner_impls(mut v, mut ctx, move hk, head, mut w, mut mwait)?
+        }
+        if mwait is .Some(fault) { fail fault }
+    }
+    let dot = blood.DotCandidate { member, owner: .Nominal { hash: sig_identity(oid) }, target: sig_identity(id), derived: true }
+    if !blood.resolve.dot_duplicate(w.dots, dot) { w.dots.push(move dot) }
+    let _ = w.static_derived.insert(id)
+}
+
+priv fn qt_static_derived_companions<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, home: QtHome, d: blood.Def, mut w: QtClosure) fails { blood_core.ReadFault } {
+    if v.derived_companions.len() == 0 { return }
+    let waiting: Option<blood_core.ReadFault> = .None
+    if SigsView.is_derived_companion(v, home.id) {
+        try { qt_static_derived_one(mut v, mut ctx, home, home.id, mut w)? }
+        catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    for s in d.slots {
+        let .Some(lin) = blood.ingest.slot_handle_lineage(s.target) else { continue }
+        try { qt_static_derived_one(mut v, mut ctx, home, as_id(lin), mut w)? }
+        catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+@derive(Copy, Eq)
+priv enum DotSiteKind {
+    Known { head: ImplHead }
+    KnownOpen { head: ImplHead }
+    Open { probed: u64 }
+}
+
+/// A known receiver probes its own head and the blanket head (plus `OpenDot` for newly narrowed
+/// receivers so inherited default trait methods stay visible). An unknown one starts with the
+/// full spelling and also probes every head the closure reaches.
+priv struct DotSite { priv member: str, priv kind: DotSiteKind }
+
+priv fn qt_open_dot_bucket(scope: QtScope, member: str) -> CandidateBucket {
+    if scope is .StdOnly { .StdOpenDot { op: member.clone() } }
+    else { .OpenDot { op: member.clone() } }
+}
+
+priv fn qt_trait_helper_bucket(scope: QtScope, member: str) -> CandidateBucket {
+    if scope is .StdOnly { .StdTraitHelper { op: member.clone() } }
+    else { .TraitHelper { op: member.clone() } }
+}
+
+priv fn qt_scoped_method_bucket(
+    scope: QtScope, member: str, head: blood_core.ContentDigest,
+) -> CandidateBucket {
+    if scope is .StdOnly { .StdMethod { op: member.clone(), head } }
+    else { method_bucket(member, head) }
+}
+
+priv fn qt_method_key<R: FrontReads>(
+    mut ctx: R, scope: QtScope, member: str, head: ImplHead,
+) -> CandidateBucket {
+    qt_scoped_method_bucket(scope, member, FrontReads.head_key(mut ctx, head))
+}
+
+priv fn qt_record_site(mut w: QtClosure, expr: u32, site_ix: Option<u64>, member: str, kind: DotSiteKind) {
+    if site_ix is .Some(ix) && w.sites.values_view()[ix].member == member {
+        let vals = w.sites.values_view_mut()
+        vals[ix].kind = kind
+        return
+    }
+    w.sites.insert(expr, DotSite { member: member.clone(), kind })
+}
+
+priv fn qt_collect_bucket(w: QtClosure, bucket: CandidateBucket, mut out: Vec<blood_core.DefId>) {
+    if w.methods.get_view(bucket) is .Some(known) {
+        qt_push_unique(mut out, known.view_of())
+    }
+}
+
+/// Reconstruct the deduplicated candidate owners for one dot site in exact probe order.
+/// Called only when an ambiguous dot call diagnostic needs qualification.
+priv fn qt_site_choices(w: QtClosure, site: DotSite) -> Vec<blood_core.DefId> {
+    let out: Vec<blood_core.DefId> = []
+    let wc = qt_scoped_method_bucket(w.scope, site.member, qt_head_digest(.Wildcard))
+    match site.kind {
+        .Known { head } => {
+            qt_collect_bucket(w, wc, mut out)
+            if head != .Wildcard {
+                let hb = qt_scoped_method_bucket(w.scope, site.member, qt_head_digest(head))
+                qt_collect_bucket(w, hb, mut out)
+            }
+        }
+        .KnownOpen { head } => {
+            qt_collect_bucket(w, qt_open_dot_bucket(w.scope, site.member), mut out)
+            qt_collect_bucket(w, wc, mut out)
+            if head != .Wildcard {
+                let hb = qt_scoped_method_bucket(w.scope, site.member, qt_head_digest(head))
+                qt_collect_bucket(w, hb, mut out)
+            }
+        }
+        .Open { probed } => {
+            qt_collect_bucket(w, qt_open_dot_bucket(w.scope, site.member), mut out)
+            qt_collect_bucket(w, wc, mut out)
+            let heads = w.heads.items_view()
+            let limit = if probed < heads.len() { probed } else { heads.len() }
+            for hi in 0..limit {
+                let h = heads[hi]
+                if h == .Wildcard { continue }
+                let hb = qt_scoped_method_bucket(w.scope, site.member, qt_head_digest(h))
+                qt_collect_bucket(w, hb, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn qt_spelling<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, d: blood.Def, open: Vec<blood.Open>, expr: u32, member: str, mut w: QtClosure) fails { blood_core.ReadFault } {
+    let site_ix: Option<u64> = try { .Some(w.sites.index_of(expr)?) } catch { std.NotFound => .None }
+    if site_ix is .Some(ix) {
+        let .Open { probed } = w.sites.values_view()[ix].kind else { return }
+        if probed >= w.heads.len() { return }
+    }
+    let heads_only = w.lookup is .Heads
+    if heads_only && qt_receiver_info(v, d, open, expr, mut w) is .Some(recv) {
+        let head = recv.head
+        let include_open = recv.include_open
+        let waiting: Option<blood_core.ReadFault> = .None
+        let saw_derived = false
+        if include_open {
+            let open_b = qt_open_dot_bucket(w.scope, member)
+            let _ = qt_probe_method_bucket(
+                mut v, mut ctx, member, move open_b, .None, mut w, mut waiting,
+            )?
+        }
+        let wc = qt_method_key(mut ctx, w.scope, member, .Wildcard)
+        if qt_probe_method_bucket(mut v, mut ctx, member, move wc, .None, mut w, mut waiting)? { saw_derived = true }
+        if head != .Wildcard {
+            let hk = qt_method_key(mut ctx, w.scope, member, head)
+            if qt_probe_method_bucket(mut v, mut ctx, member, move hk, .Some(head), mut w, mut waiting)? { saw_derived = true }
+        }
+        if waiting is .Some(fault) { fail fault }
+        if (include_open || saw_derived) && head != .Wildcard {
+            insert_collected_head(head, mut w.heads)
+        }
+        let kind: DotSiteKind = if include_open || saw_derived { .KnownOpen { head } } else { .Known { head } }
+        qt_record_site(mut w, expr, site_ix, member, kind)
+        return
+    }
+    let head_count = w.heads.len()
+    let prev = w.open_spellings.get_cloned_str(member)
+    let need_base = prev is .None
+    let scanned = prev ?? 0u64
+    if need_base || scanned < head_count {
+        let waiting: Option<blood_core.ReadFault> = .None
+        if need_base {
+            let open_b = qt_open_dot_bucket(w.scope, member)
+            let _ = qt_probe_method_bucket(
+                mut v, mut ctx, member, move open_b, .None, mut w, mut waiting,
+            )?
+            let wc = qt_method_key(mut ctx, w.scope, member, .Wildcard)
+            let _ = qt_probe_method_bucket(mut v, mut ctx, member, move wc, .None, mut w, mut waiting)?
+        }
+        for hi in scanned..head_count {
+            let h = w.heads.items_view()[hi]
+            if h == .Wildcard { continue }
+            let bucket = qt_method_key(mut ctx, w.scope, member, h)
+            let _ = qt_probe_method_bucket(mut v, mut ctx, member, move bucket, .Some(h), mut w, mut waiting)?
+        }
+        if waiting is .Some(fault) { fail fault }
+        w.open_spellings.insert_str_view(member, head_count)
+    }
+    qt_record_site(mut w, expr, site_ix, member, .Open { probed: head_count })
+}
+
+/// Record the `.Impl` def hashes emitted by the same primary derive expansion as each derived
+/// companion dot candidate, so a `@deriver` outputting both `impl Trait for T` and `fn T.op` does
+/// not conflict with itself while still staying ambiguous against any other impl.
+priv fn qt_attach_sibling_impls(v: SigsView, mut dots: Vec<blood.DotCandidate>) {
+    if v.derived_companions.len() == 0 || v.derived_primaries.len() == 0 { return }
+    let has_derived = for d in dots { if d.derived { break true } } else { false }
+    if !has_derived { return }
+    let by_prim = Map.new<blood_core.DefId, Vec<blood.Hash>>()
+    let n = v.env.sig_count()
+    for r in 0..n {
+        if !(v.env.sig_view(r).node is .Impl) { continue }
+        if r >= v.env.lineages.len() || r >= v.env.defs.len() { break }
+        let .Some(lin) = qt_lineage(v.env.lineages[r]) else { continue }
+        if SigsView.derived_primary_of(v, as_id(lin)) is .Some(p) {
+            let h = v.env.defs[r]
+            let slot = by_prim.ensure(p, [])
+            by_prim.with_value_mut<blood_core.DefId, Vec<blood.Hash>>(slot, |mut list: Vec<blood.Hash>| -> () {
+                if !list.contains(h) { list.push(h) }
+            })
+        }
+    }
+    if by_prim.len() == 0 { return }
+    for i in 0..dots.len() {
+        if !dots[i].derived { continue }
+        let .Some(lin) = blood.ingest.slot_handle_lineage(dots[i].target) else { continue }
+        let .Some(p) = SigsView.derived_primary_of(v, as_id(lin)) else { continue }
+        if by_prim.get_cloned(p) is .Some(ihashes) {
+            dots[i].sibling_impls = ihashes
+        }
+    }
+}
+
+/// Release each residual stored dot (`sf.dots`) this definition's own reads reach: a builtin
+/// owner's candidate at once, a nominal owner's once its row is loaded. Its target and owner join
+/// the closing slots and its candidate joins the draft, in V1's `front_release_dots` shape, so a
+/// dot is kept by what this item reads, never by what else happens to be loaded.
+priv fn qt_release_dots<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, mut held: Vec<blood.DotCandidate>, mut released: Vec<blood.DotCandidate>, mut w: QtClosure) fails { blood_core.ReadFault } {
+    let keep: Vec<blood.DotCandidate> = []
+    let waiting: Option<blood_core.ReadFault> = .None
+    for dot in move std.mem.take(mut held) {
+        let owner: Option<blood_core.DefId> = match dot.owner {
+            .Builtin { .. } => .None
+            .Nominal { hash } => match blood.ingest.slot_handle_lineage(hash) {
+                .Some(lin) => .Some(as_id(lin))
+                // A pinned owner is no row this read can reach.
+                .None => continue
+            }
+        }
+        if owner is .Some(oid) && !v.at.contains(oid) { keep.push(move dot); continue }
+        let .Some(tl) = blood.ingest.slot_handle_lineage(dot.target) else { continue }
+        try {
+            if !(w.scope is .All) {
+                if !qt_id_private_visible(mut v, mut ctx, as_id(tl), mut w)? { continue }
+                if owner is .Some(oid) && v.at.get_cloned(oid) is .Some(orow)
+                    && orow.to_u64() < v.env.sig_count() && v.env.sig_view(orow.to_u64()).node is .Trait
+                    && !qt_id_private_visible(mut v, mut ctx, oid, mut w)?
+                { continue }
+            }
+            qt_take_row(mut v, mut ctx, as_id(tl), mut w)?
+            if owner is .Some(oid) { qt_take_row(mut v, mut ctx, oid, mut w)? }
+            if v.at.contains(as_id(tl)) {
+                if !blood.resolve.dot_is_trait_fallback(dot) && SigsView.is_derived_companion(v, as_id(tl)) {
+                    dot.derived = true
+                }
+                released.push(move dot)
+            }
+        } catch { fault => { record_need(mut ctx, mut waiting, fault)?; keep.push(move dot) } }
+    }
+    held = keep
+    if waiting is .Some(fault) { fail fault }
+}
+
+priv fn qt_qualify<R: blood_core.Reads>(mut ctx: R, w: QtClosure, move diags: Vec<blood.Diag>) -> Vec<blood.Diag> fails { blood_core.ReadFault } {
+    for i in 0..diags.len() {
+        if !(diags[i].code is .DotCall) || diags[i].args.len() == 0 { continue }
+        let .Expr { id } = diags[i].site else { continue }
+        let .Some(site) = w.sites.get_view(id) else { continue }
+        let .Word { text } = diags[i].args[0] else { continue }
+        if !text.starts_with("ambiguous dot call") { continue }
+        let choices = qt_site_choices(w, site)
+        let calls: Vec<str> = []
+        for k in 0..choices.len() {
+            let name = close_name(mut ctx, choices[k])?
+            calls.push("${display_name(name)}.${site.member}")
+        }
+        if calls.len() < 2 { continue }
+        calls.sort()
+        let detail = "$text; qualify the call with one of: ${std.text.join(calls, ", ")}"
+        diags[i].args[0] = .Word { text: detail }
+    }
+    diags
+}
+
+priv struct QtSeal { priv at: blood.Site, priv detail: str, priv target: Option<blood_core.DefName> }
+
+/// Attach each seal's home binding. Every row's binding is already read for the checker's names,
+/// so the decision itself needs nothing but names; a row past the named table (a row the checker
+/// added) names nothing, which refuses its seal.
+priv fn qt_seals(raw: Vec<blood.resolve.PrivacySeal>, names: Vec<Option<blood_core.DefName>>) -> Vec<QtSeal> {
+    let out: Vec<QtSeal> = []
+    for seal in raw {
+        let r = seal.row.to_u64()
+        let target: Option<blood_core.DefName> = if r < names.len() { names[r].clone() } else { .None }
+        out.push(QtSeal { at: seal.at, detail: seal.detail.clone(), target })
+    }
+    out
+}
+
+/// Whether this definition may open each seal: a priv variant, field or operation belongs to its
+/// home binding, in the same package, in a realm that may name it, and on the same side of the
+/// platform bridge (V1 `front_check_privacy`). A package that writes another package's namespace
+/// is never home to that package's seals.
+priv fn qt_privacy(own: blood_core.DefName, own_path: str, meta: Option<blood.PkgMeta>, trust: Option<blood.PackageTrust>, seals: Vec<QtSeal>) fails { blood.Rejected } {
+    if seals.len() == 0 { return }
+    let own_home = display_name(own)
+    let own_ns: Option<str> = .Some(own.ns.clone())
+    let own_bridges = blood.resolve.realm_bridges(blood.resolve.realm_def_trusted(own_path, own_home, trust))
+    for seal in seals {
+        let allowed = if seal.target is .Some(target) {
+            // Same package, so the same root and the same vouched trust.
+            let target_home = display_name(target)
+            let target_path = qt_logical_path(meta, target)
+            own.pkg == target.pkg && own_home != "" && target_home != "" &&
+                blood.resolve.privacy_at_home(own_ns, .Some(target.ns.clone())) &&
+                blood.resolve.privacy_name_realm_trusted(own_path, own_home, target_home, trust) &&
+                own_bridges == blood.resolve.realm_bridges(blood.resolve.realm_def_trusted(target_path, target_home, trust))
+        } else { false }
+        if !allowed {
+            fail blood.Rejected {
+                diags: [blood.Diag { code: blood.Code.PrivacyViolation, site: seal.at, args: [blood.DiagArg.Word { text: seal.detail.clone() }] }]
+            }
+        }
+    }
+}
+
+/// The CFG proof takes definition-shaped contracts. Only rows the checked body actually selected
+/// (`closed.slot`) and that are marked has_requires subscribe to the separate effect projection,
+/// never an unchosen candidate and never the callee's source. Every read is asked before failing.
+priv fn qt_preconditions_into<R: blood_core.Reads + FrontReads>(mut ctx: R, closed: blood.Sigs, rows: Vec<blood.ingest.Lineage>, mut defs: Map<blood.ingest.Lineage, blood.Def>) fails { blood_core.ReadFault } {
+    let waiting: Option<blood_core.ReadFault> = .None
+    for row in closed.slot {
+        let r = row.to_u64()
+        if r >= closed.sig_count() || r >= rows.len() { continue }
+        let sig = closed.sig_view(r)
+        if !(sig.node is .Fn { has_requires: true, .. }) { continue }
+        let lin = rows[r]
+        if defs.contains(lin) { continue }
+        try {
+            let key = output_key(member_product(as_id(lin), .Contract), .Effects)
+            let effects = decode_answer<ContractEffects>(required(mut ctx, .Output(key))?)?
+            let target = blood.codec.decode(effects.preconditions) ?? fail blood_core.ReadFault.Inconsistent
+            if !(target.kind is .Fn { func } && func.pre.len() != 0) { fail blood_core.ReadFault.Inconsistent }
+            defs.insert(lin, move target)
+        } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+/// Whether every selected row that states `requires` has the lineage its contract is keyed by.
+/// A row the checker added past the named table cannot be proved, so its call is refused (V1).
+priv fn qt_preconditions_named(closed: blood.Sigs, rows: Vec<blood.ingest.Lineage>) fails { blood.Unsupported } {
+    for row in closed.slot {
+        let r = row.to_u64()
+        if r < closed.sig_count() {
+            let sig = closed.sig_view(r)
+            if sig.node is .Fn { has_requires: true, .. } && r >= rows.len() {
+                fail blood.check.missing(blood.Site.Whole, blood.Construct.Malformed)
+            }
+        }
+    }
+}

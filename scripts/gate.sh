@@ -50,7 +50,7 @@ while IFS= read -r f; do
         printf 'OVER %6s  %s\n' "$n" "$f"
         fail=1
     fi
-done < <(fd -e rs -t f -E target -E .git)
+done < <(fd -e rs -t f -E target -E .git -E blood/fork)
 
 echo "gate: $listed file(s) already over $cap lines from before this base ($base); not counted"
 

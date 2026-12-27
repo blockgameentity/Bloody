@@ -1,0 +1,313 @@
+namespace compiler;
+
+priv fn div_store(slot: u32, src: u32) -> BirOp {
+    .StorePlace { place: BirPlace { root: slot, projections: [] }, src }
+}
+
+/// sum (x+i) / d or (x+i) % d, wrapping at the operand width. Slot 3
+/// holds a local copy of the divisor, register 0 the pre-loop SSA value.
+priv fn div_fixture(sc: BirScalar, bin: BirBinOp) -> ChunkLoop {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(sc), .Bool]
+
+    let names: Vec<str> = ["x", "d", "n"]
+    let params = [BirParam { name: names[i].clone(), slot: i.to_u32(), ty: 1, convention: .Read } for i in 0..3]
+    let slots = [BirSlot { id: p.slot, name: p.name.clone(), ty: 1, kind: .ParamValue } for p in params]
+    for name in ["local", "i", "sum"] { slots.push(BirSlot { id: slots.len().to_u32(), name: name.clone(), ty: 1, kind: .Local }) }
+    let init: Vec<BirOp> = [
+        load_reg(0, 1), div_store(3, 0),
+        .Const { dst: 1, value: .Scalar { scalar: sc, bits: 0 } }, div_store(4, 1), div_store(5, 1),
+    ]
+    let head: Vec<BirOp> = [load_reg(2, 4), load_reg(3, 2), .Binary { dst: 4, operand_ty: 1, op: .Lt, lhs: 2, rhs: 3 }]
+    let body: Vec<BirOp> = [
+        load_reg(5, 0), .Binary { dst: 6, operand_ty: 1, op: .IntAddWrap, lhs: 5, rhs: 2 },
+        load_reg(7, 3), .Binary { dst: 8, operand_ty: 1, op: bin, lhs: 6, rhs: 7 },
+        load_reg(9, 5), .Binary { dst: 10, operand_ty: 1, op: .IntAddWrap, lhs: 9, rhs: 8 }, div_store(5, 10),
+        .Const { dst: 11, value: .Scalar { scalar: sc, bits: 1 } },
+        .Binary { dst: 12, operand_ty: 1, op: .IntAddWrap, lhs: 2, rhs: 11 }, div_store(4, 12),
+    ]
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of(init), term: .Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 1, label: "head", insts: insts_of(head), term: .Branch { cond: 4, then_bb: 2, else_bb: 3, weights: .None }, loop_origin: .None },
+        BirBlock { id: 2, label: "body", insts: insts_of(body), term: .Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 3, label: "exit", insts: insts_of([load_reg(13, 5)]), term: .Return { value: 13, origin: .None }, loop_origin: .None },
+    ]
+    let regs = Vec.filled(14, 1u32)
+    regs[4] = 2
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], 13)
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    f.counted = .Some(FnOwnership {
+        regs: Vec.filled(regs.len(), no_rc), slots: Vec.filled(slots.len(), no_rc),
+        blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(b.insts.len(), InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }) } for b in blocks],
+    })
+    let ops: Vec<BirOp> = []
+    for i in 0..blocks.len() {
+        for j in 0..blocks[i].insts.len() {
+            let inst = blocks[i].insts[j]
+            ops.push(inst.op.clone())
+            if inst.op is .LoadPlace { dst, place } { blocks[i].insts[j].ownership = .Some(OwnershipOp.Copy { dst, access: .Root { at: place.clone() } }) }
+        }
+    }
+    f.blocks = blocks
+    ChunkLoop { f, m, ops }
+}
+
+priv fn div_choice(x: ChunkLoop) -> DivisionPlan {
+    let blocks = [loop_block(successors(b.term), true) for b in x.f.blocks]
+    division_plan(loop_divisions(x.f, x.m, x.ops, blocks), 8)
+}
+
+test "reciprocal recognizes invariant locals, parameters, SSA, and rejects changing or constant divisors" {
+    let x = div_fixture(.U64, .IntDivNonZero)
+    assert div_choice(x) is .Guarded
+    x.ops[10] = load_reg(7, 1)
+    assert div_choice(x) is .Guarded
+    x.ops[10] = .Copy { dst: 7, src: 0 }
+    assert div_choice(x) is .Guarded
+    x.ops[11] = .Binary { dst: 8, operand_ty: 1, op: .IntRemNonZero, lhs: 6, rhs: 0 }
+    assert div_choice(x) is .Guarded
+    x.ops[11] = .Binary { dst: 8, operand_ty: 1, op: .IntRemNonZero, lhs: 6, rhs: 7 }
+    x.ops[10] = load_reg(7, 4)
+    assert div_choice(x) is .Native
+    x.ops[10] = const_u64(7, 7)
+    assert div_choice(x) is .Native
+    x.ops[10] = load_reg(7, 3)
+    x.ops[6] = const_u64(3, 1)
+    assert div_choice(x) is .Native
+    x.ops[6] = const_u64(3, 64)
+    assert div_choice(x) is .Reciprocal
+    x.ops[2] = const_u64(1, 63)
+    assert div_choice(x) is .Native
+    x.ops[2] = const_u64(1, 0)
+    x.ops[14] = div_store(3, 10)
+    assert div_choice(x) is .Native
+    assert div_choice(div_fixture(.I32, .IntDivChecked)) is .Native
+    assert div_choice(div_fixture(.U16, .IntRemChecked)) is .Native
+}
+
+test "reciprocal rejects a rare branch bypassed on the way to one or all latches" {
+    let x = div_fixture(.U32, .IntRemChecked)
+    // Split the body before the counter step. Both paths still increment
+    // exactly once, so the only failed profitability test is dominance.
+    let prefix: Vec<BirOp> = [x.ops[15].clone(), x.ops[16].clone(), .Binary { dst: 14, operand_ty: 1, op: .Eq, lhs: 2, rhs: 1 }]
+    x.f.reg_types.push(2)
+    let work = x.f.blocks[2].insts.clone()
+    work.truncate(7)
+    x.f.blocks[2] = quiet_block(2, insts_of(prefix), .Jump { target: 4 })
+    x.f.blocks.push(quiet_block(4, work, .Jump { target: 5 }))
+    x.f.blocks.push(quiet_block(5, insts_of([div_store(4, 12)]), .Jump { target: 1 }))
+    x.ops = []
+    for b in x.f.blocks { for inst in b.insts { x.ops.push(inst.op.clone()) } }
+    assert div_choice(x) is .Guarded
+    x.f.blocks[2].term = .Branch { cond: 14, then_bb: 4, else_bb: 5, weights: .None }
+    assert div_choice(x) is .Native
+    x.f.blocks[4].term = .Jump { target: 1 }
+    x.f.blocks[4].insts.push(quiet_inst(div_store(4, 12)))
+    x.ops.push(div_store(4, 12))
+    assert div_choice(x) is .Native
+}
+
+priv fn div_ir(sc: BirScalar, bin: BirBinOp, name: str) -> str fails { Malformed, BodyGap } {
+    let x = div_fixture(sc, bin)
+    // A checked counter step makes this a multi-exit kernel. It cannot
+    // overflow below n, but the emitter must plan for the extra exit.
+    if sc is .U64 {
+        x.f.blocks[2].insts[8].op = .Binary { dst: 12, operand_ty: 1, op: .IntAddChecked, lhs: 2, rhs: 11 }
+    }
+    let id = bit_width(sc) + if bin is .IntDivChecked { 1u64 } else { 2u64 }
+    x.m.refs = [tcallee(id)]
+    x.m.functions.push(BirFunctionEntry { def: 0, function: x.f })
+    let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: x.m, library: .None }
+    let ir = emit_fn_unit(ir_probe_unit(wire, [])?)?.replace(" = external hidden constant i8", " = internal constant i8 0")
+    let sym = fn_symbol(tsym(id))
+    let t = llvm_scalar(sc)
+    ir.push("\ndefine $t @$name($t %x, $t %d, $t %n) {\n  %r = call fastcc $t $sym($t %x, $t %d, $t %n)\n  ret $t %r\n}\n")
+    ir
+}
+
+/// Native C division in a separate translation unit, with a volatile divisor.
+/// Unsigned inputs wrap to the tested word size at d+1, 2d and x+i.
+priv fn div_oracle(width: u64) -> str {
+    let t = "uint${width}_t"
+    let src = "extern $t q$width($t,$t,$t), r$width($t,$t,$t);\n"
+    src.push("static void pair$width($t x, volatile $t d, unsigned n) {\n")
+    src.push("  $t q=0,r=0; for(unsigned i=0;i<n;i++){ $t y=x+i; q+=y/d; r+=y%d; }\n")
+    src.push("  assert(q$width(x,d,n)==q); assert(r$width(x,d,n)==r);\n")
+    // Adjacent long prefixes isolate the result at x itself, including
+    // when the preceding eight inputs wrap around the word boundary.
+    src.push("  $t start=x-8; assert(($t)(q$width(start,d,9)-q$width(start,d,8))==x/d);\n")
+    src.push("  assert(($t)(r$width(start,d,9)-r$width(start,d,8))==x%d);\n")
+    src.push("}\n")
+    src.push("static void check$width(void) {\n")
+    src.push("  $t max=UINT${width}_MAX, hi=max/2+1, ds[]={1,2,3,5,7,2147483647u,2147483648u,2147483649u,4294967295u,hi-1,hi,hi+1,max};\n")
+    src.push("  for(unsigned j=0;j<sizeof(ds)/sizeof(*ds);j++){\n")
+    src.push("    $t d=ds[j], xs[]={0,1,d-1,d,d+1,2*d-1,2*d,max-1,max};\n")
+    src.push("    for(unsigned i=0;i<9;i++){ pair$width(xs[i],d,1); pair$width(xs[i],d,9); }\n  }\n")
+    src.push("  for(unsigned i=0;i<120000;i++){ $t x=draw(); $t d=draw(); pair$width(x,d?d:1,9); }\n")
+    src.push("  assert(!q$width(0,0,0) && !r$width(0,0,0));\n")
+    src.push("  for(unsigned rem=0;rem<2;rem++) for(unsigned n=1;n<=9;n+=8){\n")
+    src.push("    pid_t pid=fork(); assert(pid>=0);\n")
+    src.push("    if(!pid){ if(rem) r$width(1,0,n); else q$width(1,0,n); _exit(0); }\n")
+    src.push("    int st; assert(waitpid(pid,&st,0)==pid && WIFEXITED(st) && WEXITSTATUS(st)==73);\n  }\n}\n")
+    src
+}
+
+test "clang-23 executes reciprocal u32 and u64 quotient and remainder against native division and zero traps" {
+    provide { std.os.Libc } {
+        if !std.os.linux() { return }
+        let dir = std.os.temp_dir("/tmp", "blood-div")?
+        defer { std.os.remove_all(dir) ?? () }
+        for (sc, width) in [(BirScalar.U32, 32u64), (BirScalar.U64, 64u64)] {
+            for (op, prefix) in [(BirBinOp.IntDivChecked, "q"), (BirBinOp.IntRemChecked, "r")] {
+                let name = "$prefix$width"
+                let ir = div_ir(sc, op, name)?
+                assert ir.contains("udiv i$width -1,")
+                assert ir.contains("rec_miss_") == (width == 64)
+                assert ir.contains("lshr i${width * 2} ")
+                assert ir.contains("@__blood_trap_division_by_zero")
+                shard_test_write("$dir/$name.ll", ir)?
+            }
+        }
+        let src = "#include <stdint.h>\n#include <assert.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+        src.push("void __blood_trap_integer_overflow(const void *site){_exit(74);}\n")
+        src.push("void __blood_trap_division_by_zero(const void *site){_exit(73);}\n")
+        src.push("static uint64_t draw(void){static uint64_t s=42; s^=s<<13; s^=s>>7; s^=s<<17; return s;}\n")
+        src.push(div_oracle(32))
+        src.push(div_oracle(64))
+        src.push("int main(void){check32(); check64();}\n")
+        shard_test_write("$dir/main.c", src)?
+        let _ = shard_test_command(["-c", "set -e; cd \"$$1\"; \"$$2\" -O3 -Wno-override-module *.ll main.c -o check; ./check", "sh", dir.clone(), ir_judge_cc()])?
+    }
+}
+
+test "loop_divisions caches parked constants, promotes across 128 sites, and handles constant vs conflicting slots" {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64), .Bool]
+    let params: Vec<BirParam> = [
+        BirParam { name: "x", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "d", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "n", slot: 2, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "d", ty: 1, kind: .ParamValue },
+        BirSlot { id: 2, name: "n", ty: 1, kind: .ParamValue },
+        BirSlot { id: 3, name: "dyn_d", ty: 1, kind: .Local },
+        BirSlot { id: 4, name: "i", ty: 1, kind: .Local },
+        BirSlot { id: 5, name: "const_d", ty: 1, kind: .Local },
+        BirSlot { id: 6, name: "mix_d", ty: 1, kind: .Local },
+    ]
+    let init: Vec<BirOp> = [
+        load_reg(0, 1), div_store(3, 0),
+        .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }, div_store(4, 1),
+        .Const { dst: 14, value: .Scalar { scalar: .U64, bits: 7 } }, div_store(5, 14), div_store(5, 14),
+        .Const { dst: 15, value: .Scalar { scalar: .U64, bits: 9 } }, div_store(6, 14), div_store(6, 15),
+    ]
+    let head: Vec<BirOp> = [load_reg(2, 4), load_reg(3, 2), .Binary { dst: 4, operand_ty: 1, op: .Lt, lhs: 2, rhs: 3 }]
+    let body: Vec<BirOp> = [
+        load_reg(5, 0), load_reg(7, 3), load_reg(16, 5), load_reg(17, 6),
+        .Binary { dst: 18, operand_ty: 1, op: .IntDivNonZero, lhs: 5, rhs: 16 }, // const_d -> stays Native
+        .Binary { dst: 19, operand_ty: 1, op: .IntDivNonZero, lhs: 5, rhs: 17 }, // mix_d -> Guarded
+    ]
+    let next_r: u32 = 20u32
+    for _: u64 in 0..128 {
+        body.push(.Binary { dst: next_r, operand_ty: 1, op: .IntDivNonZero, lhs: 5, rhs: 7 })
+        next_r += 1u32
+    }
+    body.push(.Const { dst: 11, value: .Scalar { scalar: .U64, bits: 1 } })
+    body.push(.Binary { dst: 12, operand_ty: 1, op: .IntAddWrap, lhs: 2, rhs: 11 })
+    body.push(div_store(4, 12))
+    let blocks: Vec<BirBlock> = [
+        BirBlock { id: 0, label: "entry", insts: insts_of(init), term: .Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 1, label: "head", insts: insts_of(head), term: .Branch { cond: 4, then_bb: 2, else_bb: 3, weights: .None }, loop_origin: .None },
+        BirBlock { id: 2, label: "body", insts: insts_of(body), term: .Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 3, label: "exit", insts: insts_of([load_reg(13, 4)]), term: .Return { value: 13, origin: .None }, loop_origin: .None },
+    ]
+    let regs = Vec.filled(next_r.to_u64(), 1u32)
+    regs[4] = 2u32
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], 13)
+    let ops: Vec<BirOp> = []
+    for b in blocks { for inst in b.insts { ops.push(inst.op.clone()) } }
+    f.blocks = blocks
+    let dblocks = [loop_block(successors(b.term), true) for b in f.blocks]
+    let sites = loop_divisions(f, m, ops, dblocks)
+    assert division_plan(sites, 18) is .Native
+    assert division_plan(sites, 19) is .Guarded { setup: .Promote, .. }
+    assert division_plan(sites, 20) is .Guarded { setup: .Promote, .. }
+    assert division_plan(sites, 147) is .Guarded { setup: .Promote, .. }
+    assert sites.len() == 129u64
+}
+
+test "loop_divisions reuses pred CSR and slot-write index across 16 sequential loops and skips oob edges" {
+    let oob_blocks: Vec<DebugBlock> = [loop_block([1u32, 99u32], true), loop_block([0u32], true)]
+    let (po, pf) = build_pred_csr(oob_blocks)
+    assert po.get(0) == 0u64 && po.get(1) == 1u64 && po.get(2) == 2u64 && pf.get(0) == 1u32 && pf.get(1) == 0u32
+
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64), .Bool]
+    let params: Vec<BirParam> = [
+        BirParam { name: "x", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "d", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "n", slot: 2, ty: 1, convention: .Read },
+    ]
+    let nl: u64 = 16
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "d", ty: 1, kind: .ParamValue },
+        BirSlot { id: 2, name: "n", ty: 1, kind: .ParamValue },
+    ]
+    for k in 0..nl { slots.push(BirSlot { id: (3u64 + k).to_u32(), name: "i$k", ty: 1, kind: .Local }) }
+    let init: Vec<BirOp> = [load_reg(0, 1), .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } }]
+    for k in 0..nl { init.push(div_store((3u64 + k).to_u32(), 1)) }
+    // Give loop 0's counter a second outside write so loop 0 stays Native while loops 1..16 become Guarded.
+    init.push(div_store(3, 1))
+    let blocks: Vec<BirBlock> = [BirBlock { id: 0, label: "entry", insts: insts_of(init), term: .Jump { target: 1 }, loop_origin: .None }]
+    let regs = Vec.filled(8u64 + nl * 10u64, 1u32)
+    for k in 0..nl {
+        let base_r = (8u64 + k * 10u64).to_u32()
+        let hb = (1u64 + k * 2u64).to_u32()
+        let bb = hb + 1u32
+        let next_b = bb + 1u32
+        let islot = (3u64 + k).to_u32()
+        regs[(base_r + 2u32).to_u64()] = 2u32
+        let head: Vec<BirOp> = [load_reg(base_r, islot), load_reg(base_r + 1u32, 2), .Binary { dst: base_r + 2u32, operand_ty: 1, op: .Lt, lhs: base_r, rhs: base_r + 1u32 }]
+        let body: Vec<BirOp> = [
+            load_reg(base_r + 3u32, 0),
+            .Binary { dst: base_r + 4u32, operand_ty: 1, op: .IntDivNonZero, lhs: base_r + 3u32, rhs: 0 },
+            .Const { dst: base_r + 5u32, value: .Scalar { scalar: .U64, bits: 1 } },
+            .Binary { dst: base_r + 6u32, operand_ty: 1, op: .IntAddWrap, lhs: base_r, rhs: base_r + 5u32 },
+            div_store(islot, base_r + 6u32),
+        ]
+        blocks.push(BirBlock { id: hb, label: "h$k", insts: insts_of(head), term: .Branch { cond: base_r + 2u32, then_bb: bb, else_bb: next_b, weights: .None }, loop_origin: .None })
+        blocks.push(BirBlock { id: bb, label: "b$k", insts: insts_of(body), term: .Jump { target: hb }, loop_origin: .None })
+    }
+    let exit_id = (1u64 + nl * 2u64).to_u32()
+    blocks.push(BirBlock { id: exit_id, label: "exit", insts: insts_of([.Const { dst: 2, value: .Scalar { scalar: .U64, bits: 0 } }]), term: .Return { value: 2, origin: .None }, loop_origin: .None })
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], 2)
+    let ops: Vec<BirOp> = []
+    for b in blocks { for inst in b.insts { ops.push(inst.op.clone()) } }
+    f.blocks = blocks
+    let dblocks = [loop_block(successors(b.term), true) for b in f.blocks]
+    let sites = loop_divisions(f, m, ops, dblocks)
+    assert division_plan(sites, 12) is .Native
+    assert division_plan(sites, 22) is .Guarded { setup: .Promote, .. }
+    assert sites.len() == nl - 1u64
+}
+
+test "dominates_latches reuses DomScratch and dom_memo across non-identity blocks" {
+    let f = ir_probe_fn(0u32, [], [], 0u32, [], [], 0u32)
+    f.blocks = [
+        BirBlock { id: 10u32, label: "b0", insts: [], term: BirTerminator.Jump { target: 20u32 }, loop_origin: Option.None },
+        BirBlock { id: 20u32, label: "b1", insts: [], term: BirTerminator.Jump { target: 30u32 }, loop_origin: Option.None },
+        BirBlock { id: 30u32, label: "b2", insts: [], term: BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None },
+    ]
+    let cache = DivScanCache {}
+    assert dominates_latches(f, 1u64, [2u32], mut cache)
+    assert cache.dom.map_built && cache.dom_memo.len() == 1u64
+    let stamp_after_first = cache.dom.seen.epoch()
+    // Repeat hits dom_memo without advancing DomScratch's stamp.
+    assert dominates_latches(f, 1u64, [2u32], mut cache)
+    assert cache.dom.seen.epoch() == stamp_after_first
+    assert !dominates_latches(f, 2u64, [1u32], mut cache)
+    assert cache.dom_memo.len() == 2u64
+}

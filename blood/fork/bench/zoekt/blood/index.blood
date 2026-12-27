@@ -1,0 +1,209 @@
+namespace zoekt
+
+/// Folded byte trigrams of one field: `keys` ascending, the postings of `keys[k]` are
+/// `posts[starts[k]..starts[k + 1]]`, ascending global byte positions. A global position is
+/// `bases[doc] + offset`; trigrams never cross a document boundary. Total field bytes < 2^32.
+priv struct FieldIndex {
+    priv keys: Vec<u32>,
+    priv starts: Vec<u32>,
+    priv posts: Vec<u32>,
+    priv bases: Vec<u64>,
+    priv wide: Vec<u64>,
+}
+
+/// Positional ASCII-folded trigram index over both fields of a corpus. Document text is not
+/// kept: `search` verifies candidates against the same `docs` passed to `build`.
+priv struct Index {
+    priv content: FieldIndex,
+    priv file: FieldIndex,
+}
+
+/// Patterns shorter than this are answered by a scan.
+priv const MIN_INDEXED: u64 = 3
+
+@inline
+priv fn tri_at(t: [u8], i: u64) -> u64 {
+    (std.text.ascii_lower(t[i]).to_u64() << 16)
+        | (std.text.ascii_lower(t[i + 1]).to_u64() << 8)
+        | std.text.ascii_lower(t[i + 2]).to_u64()
+}
+
+priv fn field_text(d: Document, field: Field) -> view str {
+    match field {
+        .Content => d.content,
+        .File => d.path,
+    }
+}
+
+priv fn build_field(docs: Vec<Document>, field: Field) -> FieldIndex {
+    let bases: Vec<u64> = Vec.with_capacity<u64>(docs.len() + 1)
+    let wide: Vec<u64> = []
+    let total: u64 = 0
+    let grams: u64 = 0
+    for i in 0..docs.len() {
+        if needs_fold(field_text(docs[i], field)) { wide.push(i) }
+        let n: u64 = field_text(docs[i], field).len()
+        bases.push(total)
+        total += n
+        if n >= MIN_INDEXED { grams += n - 2 }
+    }
+    bases.push(total)
+    assert total < 4_294_967_296
+    let packed: Vec<u64> = Vec.with_capacity<u64>(grams)
+    for i in 0..docs.len() {
+        let t: [u8] = field_text(docs[i], field)
+        if t.len() >= MIN_INDEXED {
+            let base: u64 = bases[i]
+            for j in 0..t.len() - 2 {
+                packed.push((tri_at(t, j) << 32) | (base + j))
+            }
+        }
+    }
+    packed.sort_u64()
+    let keys: Vec<u32> = []
+    let starts: Vec<u32> = []
+    let posts: Vec<u32> = Vec.with_capacity<u32>(packed.len())
+    for k in 0..packed.len() {
+        let p: u64 = packed[k]
+        let key: u64 = p >> 32
+        if k == 0 || key != packed[k - 1] >> 32 {
+            keys.push(key.to_u32())
+            starts.push(k.to_u32())
+        }
+        posts.push((p & 0xffff_ffff).to_u32())
+    }
+    starts.push(packed.len().to_u32())
+    FieldIndex { keys, starts, posts, bases, wide }
+}
+
+/// Indexes the paths and contents of `docs`. Each field's total size must be under 4 GiB.
+priv fn build(docs: Vec<Document>) -> Index {
+    Index { content: build_field(docs, .Content), file: build_field(docs, .File) }
+}
+
+/// The key slot of trigram `key`, if it occurs.
+priv fn find_key(fi: FieldIndex, key: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = fi.keys.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if fi.keys[mid].to_u64() < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < fi.keys.len() && fi.keys[lo].to_u64() == key { .Some(lo) } else { .None }
+}
+
+@inline
+priv fn same_at(t: [u8], at: u64, p: [u8], mode: Case) -> bool {
+    match mode {
+        .Exact => {
+            for i in 0..p.len() {
+                if t[at + i] != p[i] { break false }
+            } else {
+                true
+            }
+        },
+        .Fold => {
+            for i in 0..p.len() {
+                if std.text.ascii_lower(t[at + i]) != std.text.ascii_lower(p[i]) { break false }
+            } else {
+                true
+            }
+        },
+    }
+}
+
+/// Return leftmost non-overlapping ranges in source bytes. The caller must
+/// supply the same documents in the same order used to build the index.
+priv fn search(idx: Index, docs: Vec<Document>, field: Field, mode: Case, pattern: str) -> Vec<Hit> {
+    // The pinned regex prefix check depends on the original scalars, even
+    // when the UTF-8 encoding of one scalar already contains a trigram.
+    if pattern.len() < MIN_INDEXED || (mode is .Fold && short_literal(pattern)) {
+        return scan(docs, field, mode, pattern)
+    }
+    if mode is .Fold && needs_fold(pattern) {
+        let key = folded(pattern)
+        return lookup(idx, docs, field, mode, pattern, key)
+    }
+    lookup(idx, docs, field, mode, pattern, pattern)
+}
+
+/// Only the trigram lookup uses the folded key. Verify against the original.
+priv fn lookup(idx: Index, docs: Vec<Document>, field: Field, mode: Case, pattern: str, key: str) -> Vec<Hit> {
+    // An owned match result copies all five posting and metadata vectors per query.
+    let fi: view FieldIndex = match field {
+        .Content => idx.content,
+        .File => idx.file,
+    }
+    let hits = search_field(fi, docs, field, mode, key)
+    if mode is .Fold {
+        merge_folded(fi, docs, field, pattern, move hits)
+    } else {
+        hits
+    }
+}
+
+/// A trigram's position in the needle and its half-open posting range.
+@derive(Copy)
+priv struct Anchor {
+    priv offset: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn anchor(fi: FieldIndex, pattern: [u8], offset: u64) -> Option<Anchor> {
+    let k = find_key(fi, tri_at(pattern, offset))?
+    .Some(Anchor { offset, start: fi.starts[k].to_u64(), end: fi.starts[k + 1].to_u64() })
+}
+
+priv fn rarer(a: Anchor, b: Anchor) -> bool {
+    a.end - a.start < b.end - b.start
+}
+
+/// A missing trigram proves absence. Otherwise pick two shortest lists,
+/// including repeated keys at different offsets. A three-byte query has one.
+priv fn anchors(fi: FieldIndex, pattern: [u8]) -> Option<(Anchor, Option<Anchor>)> {
+    let first = anchor(fi, pattern, 0)?
+    let second: Option<Anchor> = .None
+    for i in 1..pattern.len() - 2 {
+        let candidate = anchor(fi, pattern, i)?
+        if rarer(candidate, first) {
+            second = .Some(first)
+            first = candidate
+        } else if second is .Some(other) {
+            if rarer(candidate, other) { second = .Some(candidate) }
+        } else {
+            second = .Some(candidate)
+        }
+    }
+    .Some((first, second))
+}
+
+/// The primary list yields starts in ascending order, so both the document
+/// cursor and the second posting cursor move only forward.
+priv fn search_field(fi: FieldIndex, docs: Vec<Document>, field: Field, mode: Case, p: [u8]) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(pair) = anchors(fi, p) else { return out }
+    let (first, second) = pair
+    let cursor: u64 = match second { .Some(b) => b.start, .None => 0 }
+    let doc: u64 = 0
+    let next_free: u64 = 0
+    for j in first.start..first.end {
+        let pos = fi.posts[j].to_u64()
+        if pos < first.offset + next_free { continue }
+        let start = pos - first.offset
+        if second is .Some(b) {
+            let want = start + b.offset
+            while cursor < b.end && fi.posts[cursor].to_u64() < want { cursor += 1 }
+            if cursor == b.end { break }
+            if fi.posts[cursor].to_u64() != want { continue }
+        }
+        while fi.bases[doc + 1] <= start { doc += 1 }
+        if start + p.len() > fi.bases[doc + 1] { continue }
+        let offset = start - fi.bases[doc]
+        if same_at(field_text(docs[doc], field), offset, p, mode) {
+            out.push(Hit { doc, offset, length: p.len() })
+            next_free = start + p.len()
+        }
+    }
+    out
+}

@@ -1,0 +1,483 @@
+/// FFV1 version 3 high-bit-depth (`bits_per_raw_sample` in `{10, 12, 16}`,
+/// `colorspace_type = 0` planar YCbCr/grayscale and `colorspace_type = 1`
+/// packed interleaved RGB/RGBA JPEG 2000 RCT) range-coded decoding
+/// (`coder_type` 1 and 2, including the RFC 9043 §3.3.1 16-bit signed median
+/// predictor exception for planar `colorspace_type = 0`) and encoding
+/// (`coder_type` 1, default range coder).
+/// Samples are packed little-endian `u16` in `0..(1 << bits)` with upper unused
+/// bits zero. Kept out-of-line so 8-bit hot paths in `samples.blood` stay unchanged.
+namespace ffv1
+
+@inline(always)
+@overflow(wrap)
+priv fn wide_context(
+    ring: [i32], tables: [i32], prev: u64, cur: u64, x: u64, extended: bool, signed16: bool,
+) -> (i32, i32) {
+    let lt = ring[prev + x - 1]
+    let t = ring[prev + x]
+    let rt = ring[prev + x + 1]
+    let l = ring[cur + x - 1]
+    let pred = if signed16 {
+        // RFC 9043 §3.3.1: 16-bit YCbCr range-coded streams interpret neighbors
+        // as signed two's-complement 16-bit integers for the median predictor.
+        let slt = lt.to_i16().to_i32()
+        let st = t.to_i16().to_i32()
+        let sl = l.to_i16().to_i32()
+        median(sl, st, sl + st - slt)
+    } else {
+        median(l, t, l + t - lt)
+    }
+    let ctx = tables[((l - lt) & 255).to_u64()]
+        + tables[256 + ((lt - t) & 255).to_u64()]
+        + tables[512 + ((t - rt) & 255).to_u64()]
+    if extended {
+        let ll = ring[cur + x - 2]
+        // In the 2-row alternating ring, cur[x] still holds row y - 2 before overwrite.
+        let tt = ring[cur + x]
+        ctx += tables[768 + ((ll - l) & 255).to_u64()]
+            + tables[1024 + ((tt - t) & 255).to_u64()]
+    }
+    (pred, ctx)
+}
+
+priv fn reset_wide_ring(mut ring: Vec<i32>, lw: u64) {
+    let need = 2 * (lw + 6)
+    if ring.len() < need {
+        ring = Vec.filled(need, 0i32)
+    } else {
+        for i in 0..need { ring[i] = 0 }
+    }
+}
+
+@overflow(wrap)
+priv fn decode_wide_plane_range(
+    mut r: RangeReader,
+    data: [u8],
+    coder: Coder,
+    q: Quant,
+    bits: u64,
+    mut states: [u8],
+    mut ring: [i32],
+    area: Region,
+    mut pixels: [u8],
+) fails { Error } {
+    check_plane(q, states, area, pixels.len() / 2)?
+    let tables = q.values.view_of()
+    let extended = uses_five_gradients(tables)
+    let signed16 = bits == 16
+    let half = 1i32 << (bits - 1).to_i32()
+    let mask = (1i32 << bits.to_i32()) - 1
+    let lw = area.width
+    let ps = lw + 6
+    for y in 0..area.height {
+        let prev = (y & 1) * ps + 3
+        let cur = (1 - (y & 1)) * ps + 3
+        let row_off = area.start + y * area.stride
+        ring[cur - 1] = ring[prev]
+        ring[prev + lw] = ring[prev + lw - 1]
+        for x in 0..lw {
+            let (pred, ctx) = wide_context(ring, tables, prev, cur, x, extended, signed16)
+            let idx = std.i32.unsigned_abs(ctx).to_u64()
+            if idx >= q.contexts { fail .Malformed }
+            let base = idx * STATE_SIZE
+            let diff = match coder {
+                .RangeDefault => read_symbol(mut r, data, mut states[base..base + STATE_SIZE], .Signed)?,
+                .RangeCustom(tab) => read_symbol_tab(mut r, data, tab.view_of(), mut states[base..base + STATE_SIZE], .Signed)?,
+                .Rice => fail .Unsupported,
+            }
+            // RFC 9043 §3.8, Figure 10: folded `bits`-bit residuals lie in [-2^(bits-1), 2^(bits-1) - 1].
+            if diff < -half || diff >= half { fail .Malformed }
+            let delta = if ctx < 0 { 0i32 - diff } else { diff }
+            let sample = (pred + delta) & mask
+            ring[cur + x] = sample
+            std.bytes.store_u16_le_slice(mut pixels, (row_off + x) * 2, sample.to_u16())
+        }
+    }
+}
+
+@inline(never)
+priv fn decode_slices_wide(
+    d: Decoder, packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    let footer_len = slice_footer_len(d.crc)
+    let planes = fmt_planes(d.format)
+    let has_chroma = fmt_has_chroma(d.format)
+    let bits = fmt_bits(d.format)
+    let ring: Vec<i32> = []
+    let states: Vec<u8> = []
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let r = h.reader
+        for plane in 0..planes {
+            let area = slice_region_fmt(
+                d.size, d.format, d.cols, d.rows,
+                h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64(), plane,
+            )
+            let idx = plane_quant_index(d.format, plane, h.luma.to_u64(), h.chroma.to_u64(), h.alpha.to_u64())
+            let .Some(table) = d.tables.get_view(idx) else { fail .Malformed }
+            if !(has_chroma && plane == 2) { reset_states(mut states, table)? }
+            reset_wide_ring(mut ring, area.width)
+            decode_wide_plane_range(mut r, data, d.coder, table, bits, mut states, mut ring, area, mut pixels)?
+        }
+        finish_slice(mut r, data)?
+    }
+}
+
+@overflow(wrap)
+priv fn encode_wide_plane(
+    mut w: RangeWriter,
+    q: Quant,
+    bits: u64,
+    mut states: [u8],
+    mut ring: [i32],
+    area: Region,
+    pixels: [u8],
+) fails { Error } {
+    check_plane(q, states, area, pixels.len() / 2)?
+    let tables = q.values.view_of()
+    let signed16 = bits == 16
+    let mask = (1i32 << bits.to_i32()) - 1
+    let lw = area.width
+    let ps = lw + 6
+    for y in 0..area.height {
+        let prev = (y & 1) * ps + 3
+        let cur = (1 - (y & 1)) * ps + 3
+        let row_off = area.start + y * area.stride
+        ring[cur - 1] = ring[prev]
+        ring[prev + lw] = ring[prev + lw - 1]
+        for x in 0..lw {
+            let val = std.bytes.load_u16_le(pixels, (row_off + x) * 2).to_i32()
+            if val > mask { fail .InvalidBuffer }
+            let (pred, ctx) = wide_context(ring, tables, prev, cur, x, false, signed16)
+            let idx = std.i32.unsigned_abs(ctx).to_u64()
+            if idx >= q.contexts { fail .Malformed }
+            let diff = val - pred
+            if ctx < 0 { diff = 0i32 - diff }
+            let folded = fold_signed(diff, bits)
+            let base = idx * STATE_SIZE
+            write_symbol(mut w, mut states[base..base + STATE_SIZE], .Signed, folded)
+            ring[cur + x] = val
+        }
+    }
+}
+
+@inline(never)
+priv fn encode_slices_wide_into(
+    size: Size,
+    format: PixelFormat,
+    cols: u64,
+    rows: u64,
+    crc_enabled: bool,
+    q: Quant,
+    pixels: [u8],
+    mut states: Vec<u8>,
+    mut ring: Vec<i32>,
+    mut bytes: Vec<u8>,
+) fails { Error } {
+    let planes = fmt_planes(format)
+    let has_chroma = fmt_has_chroma(format)
+    let has_alpha = fmt_has_alpha(format)
+    let bits = fmt_bits(format)
+    let qti_count = if has_alpha { 3u64 } else { 2u64 }
+    for sy in 0..rows {
+        for sx in 0..cols {
+            let start = bytes.len()
+            let w = RangeWriter { bytes }
+            let res: Result<u8, Error> = try {
+                write_slice_header(mut w, sx, sy, qti_count, true)
+                for plane in 0..planes {
+                    if !(has_chroma && plane == 2) { reset_states(mut states, q)? }
+                    let area = slice_region_fmt(size, format, cols, rows, sx, sy, 1, 1, plane)
+                    reset_wide_ring(mut ring, area.width)
+                    encode_wide_plane(mut w, q, bits, mut states, mut ring, area, pixels)?
+                }
+                finish_range(mut w, .Slice)
+                .Ok(0u8)
+            } catch { err => .Err(err) }
+            bytes = w.bytes
+            finish_slice_footer(mut bytes, start, crc_enabled, res)?
+        }
+    }
+}
+
+priv fn reset_wide_rct_ring(mut ring: Vec<i32>, lw: u64) {
+    let need = 8 * (lw + 6)
+    if ring.len() < need {
+        ring = Vec.filled(need, 0i32)
+    } else {
+        for i in 0..need { ring[i] = 0 }
+    }
+}
+
+/// Write one decoded high-bit-depth RCT row into packed interleaved little-endian
+/// `Rgb{10,12,16}le` (bpp = 6) or `Rgba{10,12,16}le` (bpp = 8), rejecting any
+/// reconstructed component outside `0..(1 << bits)` as `Error.Malformed`.
+@inline(always)
+@overflow(wrap)
+priv fn store_rct_wide_row(
+    ring: [i32],
+    ps: u64,
+    cur_slot: u64,
+    lw: u64,
+    row_off: u64,
+    bits: u64,
+    has_alpha: bool,
+    mut pixels: [u8],
+) fails { Error } {
+    let c0 = cur_slot * ps + 3
+    let c1 = (2 + cur_slot) * ps + 3
+    let c2 = (4 + cur_slot) * ps + 3
+    let c3 = (6 + cur_slot) * ps + 3
+    let bpp = if has_alpha { 8u64 } else { 6u64 }
+    let offset = 1i32 << bits.to_i32()
+    let comp_mask = offset - 1
+    // RFC 9043 §3.7.2.1 (Figure 9): opaque 9..=15-bit RGB swaps green and blue in RCT.
+    let swap_bg = !has_alpha && bits >= 9 && bits <= 15
+    for x in 0..lw {
+        let yv = ring[c0 + x]
+        let cb = ring[c1 + x] - offset
+        let cr = ring[c2 + x] - offset
+        let mid = yv - ((cb + cr) >> 2)
+        let ch_b = cb + mid
+        let r = cr + mid
+        let g = if swap_bg { ch_b } else { mid }
+        let b = if swap_bg { mid } else { ch_b }
+        let a = if has_alpha { ring[c3 + x] } else { 0i32 }
+        if ((r | g | b | a) & ~comp_mask) != 0 { fail .Malformed }
+        let at = row_off + x * bpp
+        std.bytes.store_u16_le_slice(mut pixels, at, r.to_u16())
+        std.bytes.store_u16_le_slice(mut pixels, at + 2, g.to_u16())
+        std.bytes.store_u16_le_slice(mut pixels, at + 4, b.to_u16())
+        if has_alpha { std.bytes.store_u16_le_slice(mut pixels, at + 6, a.to_u16()) }
+    }
+}
+
+/// Decode one line of an FFV1 v3 high-bit-depth RCT plane (`coded_bits = bits + 1`,
+/// i.e. 11, 13, or 17 bits; RFC 9043 §3.3.1 signed-16 median does not apply to
+/// `colorspace_type = 1`).
+@overflow(wrap)
+priv fn decode_rct_wide_line(
+    mut r: RangeReader,
+    data: [u8],
+    coder: Coder,
+    q: Quant,
+    extended: bool,
+    bits: u64,
+    mut states: [u8],
+    mut ring: [i32],
+    prev: u64,
+    cur: u64,
+    lw: u64,
+) fails { Error } {
+    let tables = q.values.view_of()
+    let half = 1i32 << bits.to_i32()
+    let coded_mask = (1i32 << (bits + 1).to_i32()) - 1
+    ring[cur - 1] = ring[prev]
+    ring[prev + lw] = ring[prev + lw - 1]
+    for x in 0..lw {
+        let (pred, ctx) = wide_context(ring, tables, prev, cur, x, extended, false)
+        let idx = std.i32.unsigned_abs(ctx).to_u64()
+        if idx >= q.contexts { fail .Malformed }
+        let base = idx * STATE_SIZE
+        let diff = match coder {
+            .RangeDefault => read_symbol(mut r, data, mut states[base..base + STATE_SIZE], .Signed)?,
+            .RangeCustom(tab) => read_symbol_tab(mut r, data, tab.view_of(), mut states[base..base + STATE_SIZE], .Signed)?,
+            .Rice => fail .Unsupported,
+        }
+        // RFC 9043 §3.8, Figure 10: (bits + 1)-bit folded residuals lie in [-2^bits, 2^bits - 1].
+        if diff < -half || diff >= half { fail .Malformed }
+        let delta = if ctx < 0 { 0i32 - diff } else { diff }
+        ring[cur + x] = (pred + delta) & coded_mask
+    }
+}
+
+priv fn decode_rct_slice_wide(
+    frame_width: u64,
+    coder: Coder,
+    bits: u64,
+    has_alpha: bool,
+    bounds: SliceBounds,
+    data: [u8],
+    reader: RangeReader,
+    q0: Quant,
+    q1: Quant,
+    q2: Quant,
+    mut s0: [u8],
+    mut s1: [u8],
+    mut s2: [u8],
+    mut ring: Vec<i32>,
+    mut pixels: [u8],
+) fails { Error } {
+    let bpp = if has_alpha { 8u64 } else { 6u64 }
+    let (e0, e1, e2) = rct_extended(q0, q1, q2, has_alpha)
+    let lw = bounds.width
+    reset_wide_rct_ring(mut ring, lw)
+    let ps = lw + 6
+    let r = reader
+    for y in 0..bounds.height {
+        let prev_slot = y & 1
+        let cur_slot = 1 - prev_slot
+        decode_rct_wide_line(mut r, data, coder, q0, e0, bits, mut s0, mut ring, prev_slot * ps + 3, cur_slot * ps + 3, lw)?
+        decode_rct_wide_line(mut r, data, coder, q1, e1, bits, mut s1, mut ring, (2 + prev_slot) * ps + 3, (2 + cur_slot) * ps + 3, lw)?
+        decode_rct_wide_line(mut r, data, coder, q1, e1, bits, mut s1, mut ring, (4 + prev_slot) * ps + 3, (4 + cur_slot) * ps + 3, lw)?
+        if has_alpha {
+            decode_rct_wide_line(mut r, data, coder, q2, e2, bits, mut s2, mut ring, (6 + prev_slot) * ps + 3, (6 + cur_slot) * ps + 3, lw)?
+        }
+        store_rct_wide_row(ring.view_of(), ps, cur_slot, lw, ((bounds.y + y) * frame_width + bounds.x) * bpp, bits, has_alpha, mut pixels)?
+    }
+    finish_slice(mut r, data)?
+}
+
+@inline(never)
+priv fn decode_slices_rct_wide(
+    d: Decoder, packet: [u8], offsets: SliceOffsets, headers: SliceHeaders, mut pixels: [u8],
+) fails { Error } {
+    let has_alpha = fmt_has_alpha(d.format)
+    let bits = fmt_bits(d.format)
+    let bpp = if has_alpha { 8u64 } else { 6u64 }
+    if pixels.len() != d.size.width * d.size.height * bpp { fail .InvalidBuffer }
+    let footer_len = slice_footer_len(d.crc)
+    let s0: Vec<u8> = []
+    let s1: Vec<u8> = []
+    let s2: Vec<u8> = []
+    let ring: Vec<i32> = []
+    for i in 0..offsets.count {
+        let data = packet[offsets.starts[i]..offsets.starts[i + 1] - footer_len]
+        let h = headers.items[i]
+        let bounds = luma_slice_bounds(d.size, d.cols, d.rows, h.x.to_u64(), h.y.to_u64(), h.w.to_u64(), h.h.to_u64())
+        let .Some(q0) = d.tables.get_view(h.luma.to_u64()) else { fail .Malformed }
+        let .Some(q1) = d.tables.get_view(h.chroma.to_u64()) else { fail .Malformed }
+        let .Some(q2) = d.tables.get_view(if has_alpha { h.alpha.to_u64() } else { h.luma.to_u64() }) else { fail .Malformed }
+        reset_states(mut s0, q0)?
+        reset_states(mut s1, q1)?
+        if has_alpha { reset_states(mut s2, q2)? }
+        decode_rct_slice_wide(
+            d.size.width, d.coder, bits, has_alpha, bounds, data, h.reader, q0, q1, q2,
+            mut s0, mut s1, mut s2, mut ring, mut pixels,
+        )?
+    }
+}
+
+@overflow(wrap)
+priv fn encode_rct_wide_line(
+    mut w: RangeWriter,
+    tables: [i32],
+    contexts: u64,
+    bits: u64,
+    mut states: [u8],
+    mut ring: [i32],
+    prev: u64,
+    cur: u64,
+    lw: u64,
+    row_off: u64,
+    bpp: u64,
+    plane: u64,
+    pixels: [u8],
+) fails { Error } {
+    let offset = 1i32 << bits.to_i32()
+    let max_v = offset - 1
+    let coded_bits = bits + 1
+    // RFC 9043 §3.7.2.1 (Figure 8): opaque 9..=15-bit RGB swaps green and blue in RCT.
+    let swap_bg = bpp == 6 && bits >= 9 && bits <= 15
+    ring[cur - 1] = ring[prev]
+    ring[prev + lw] = ring[prev + lw - 1]
+    for x in 0..lw {
+        let at = row_off + x * bpp
+        let val = if plane == 3 {
+            let av = std.bytes.load_u16_le(pixels, at + 6).to_i32()
+            if av > max_v { fail .InvalidBuffer }
+            av
+        } else {
+            let rv = std.bytes.load_u16_le(pixels, at).to_i32()
+            let gv = std.bytes.load_u16_le(pixels, at + 2).to_i32()
+            let bv = std.bytes.load_u16_le(pixels, at + 4).to_i32()
+            if rv > max_v || gv > max_v || bv > max_v { fail .InvalidBuffer }
+            let pg = if swap_bg { bv } else { gv }
+            let pb = if swap_bg { gv } else { bv }
+            let cb = pb - pg
+            let cr = rv - pg
+            if plane == 0 { pg + ((cb + cr) >> 2) }
+            else if plane == 1 { cb + offset }
+            else { cr + offset }
+        }
+        let (pred, ctx) = wide_context(ring, tables, prev, cur, x, false, false)
+        let idx = std.i32.unsigned_abs(ctx).to_u64()
+        if idx >= contexts { fail .Malformed }
+        let diff = val - pred
+        if ctx < 0 { diff = 0i32 - diff }
+        let folded = fold_signed(diff, coded_bits)
+        let base = idx * STATE_SIZE
+        write_symbol(mut w, mut states[base..base + STATE_SIZE], .Signed, folded)
+        ring[cur + x] = val
+    }
+}
+
+priv fn encode_rct_wide_slice_body(
+    mut w: RangeWriter,
+    tables: [i32],
+    contexts: u64,
+    bits: u64,
+    has_alpha: bool,
+    frame_width: u64,
+    b: SliceBounds,
+    pixels: [u8],
+    mut states: [u8],
+    st_stride: u64,
+    mut ring: Vec<i32>,
+) fails { Error } {
+    let bpp = if has_alpha { 8u64 } else { 6u64 }
+    let ps = b.width + 6
+    reset_wide_rct_ring(mut ring, b.width)
+    for y in 0..b.height {
+        let prev_slot = y & 1
+        let cur_slot = 1 - prev_slot
+        let row_off = ((b.y + y) * frame_width + b.x) * bpp
+        encode_rct_wide_line(mut w, tables, contexts, bits, mut states[0..st_stride], mut ring, prev_slot * ps + 3, cur_slot * ps + 3, b.width, row_off, bpp, 0, pixels)?
+        encode_rct_wide_line(mut w, tables, contexts, bits, mut states[st_stride..2 * st_stride], mut ring, (2 + prev_slot) * ps + 3, (2 + cur_slot) * ps + 3, b.width, row_off, bpp, 1, pixels)?
+        encode_rct_wide_line(mut w, tables, contexts, bits, mut states[st_stride..2 * st_stride], mut ring, (4 + prev_slot) * ps + 3, (4 + cur_slot) * ps + 3, b.width, row_off, bpp, 2, pixels)?
+        if has_alpha {
+            encode_rct_wide_line(mut w, tables, contexts, bits, mut states[2 * st_stride..3 * st_stride], mut ring, (6 + prev_slot) * ps + 3, (6 + cur_slot) * ps + 3, b.width, row_off, bpp, 3, pixels)?
+        }
+    }
+}
+
+@inline(never)
+priv fn encode_slices_rct_wide_into(
+    size: Size,
+    format: PixelFormat,
+    cols: u64,
+    rows: u64,
+    crc_enabled: bool,
+    q: Quant,
+    pixels: [u8],
+    mut states: Vec<u8>,
+    mut ring: Vec<i32>,
+    mut bytes: Vec<u8>,
+) fails { Error } {
+    let has_alpha = fmt_has_alpha(format)
+    let bits = fmt_bits(format)
+    let bpp = if has_alpha { 8u64 } else { 6u64 }
+    if pixels.len() != size.width * size.height * bpp { fail .InvalidBuffer }
+    let qti_count = if has_alpha { 3u64 } else { 2u64 }
+    let st_stride = STATE_SIZE * q.contexts
+    let st_total = st_stride * qti_count
+    let tables = q.values.view_of()
+    for sy in 0..rows {
+        for sx in 0..cols {
+            let b = luma_slice_bounds(size, cols, rows, sx, sy, 1, 1)
+            let start = bytes.len()
+            let w = RangeWriter { bytes }
+            let res: Result<u8, Error> = try {
+                write_slice_header(mut w, sx, sy, qti_count, true)
+                states.clear()
+                states.resize_u8(st_total, 128u8)
+                encode_rct_wide_slice_body(mut w, tables, q.contexts, bits, has_alpha, size.width, b, pixels, mut states, st_stride, mut ring)?
+                finish_range(mut w, .Slice)
+                .Ok(0u8)
+            } catch { err => .Err(err) }
+            bytes = w.bytes
+            finish_slice_footer(mut bytes, start, crc_enabled, res)?
+        }
+    }
+}

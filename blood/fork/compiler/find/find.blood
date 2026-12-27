@@ -1,0 +1,993 @@
+/// `find` matching against pinned K2 definitions. A pattern is compared with stored defs, never
+/// text; candidates come from the same catalog `show` and `map` read. Opening spans name K2 ids.
+namespace blood.find;
+
+/// Resolved open dot-call candidates for one `Def.exprs` call expression.
+/// `builtin_intercepted` marks a site resolved to a Tier-1 builtin intrinsic (such as non-slice
+/// `view.to_owned()`), where `dots` is intentionally empty and unrouted `pinned_dots` never attach.
+pub struct ExprDots {
+    expr: u32
+    dots: Vec<blood.DotCandidate>
+    builtin_intercepted: bool = false
+}
+
+/// One pinned definition a query may read.
+pub struct FindDef {
+    id: blood_core.DefId
+    display: str
+    /// Unsplit declaration leaf for dotted test titles; empty for non-tests.
+    leaf: str = ""
+    path: str
+    stem: blood.Hash
+    source: str
+    spans: Vec<blood.ingest.ExprSpan>
+    prefix: u32
+    locals: Vec<str>
+    type_params: Vec<str>
+    def: blood.Def
+    open: Vec<blood.Open>
+    dots: Vec<blood.DotCandidate>
+    dot_sites: Vec<ExprDots> = []
+    slots: Vec<blood_core.DefId>
+    private: bool = false
+    anchor_lo: Option<u32> = Option.None
+    attached: Option<blood_core.DefId> = Option.None
+    pkg: str = ""
+    trust: Option<blood.PackageTrust> = Option.None
+    /// Line ending used for newly synthesized template and wrapper newlines during `plan`
+    /// (`"\n"` or `"\r\n"`). Captured source spans are always copied verbatim.
+    eol: str = "\n"
+}
+
+/// A pinned catalog (or partial subset via `Scope.with_catalog`) and its display-name index.
+pub struct Scope {
+    defs: Vec<FindDef>
+    by_id: Map<blood_core.DefId, u64> = Map.new()
+    by_stem: Set<blood.Hash> = Set.new()
+    static_owners: Set<blood_core.DefId> = Set.new()
+    priv display_by_id: Map<blood_core.DefId, str> = Map.new()
+    names: NameSpace
+}
+
+/// Append `display` (marked `NameEntry.Kind.Const` for `const` definitions) and any
+/// `Trait`/`Service`/`Impl` `NameEntry.Kind.MemberOp` entries for one definition to `entries`, and
+/// insert `id` into `static_owners` when `kind` is a static owner.
+pub fn push_def_names(
+    mut entries: Vec<NameEntry>,
+    mut static_owners: Set<blood_core.DefId>,
+    display: str,
+    id: blood_core.DefId,
+    stem: blood.Hash,
+    kind: blood.DefKind,
+) {
+    let entry_kind: NameEntry.Kind = if kind is .Const { .Const } else { .Item }
+    entries.push(NameEntry { display: display.clone(), id, stem, kind: entry_kind })
+    if blood.check.is_static_owner_kind(kind) { let _ = static_owners.insert(id) }
+    match kind {
+        blood.DefKind.Trait { ops, .. } | blood.DefKind.Service { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, kind: .MemberOp })
+            }
+        }
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, kind: .MemberOp })
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn Scope.of(move defs: Vec<FindDef>) -> Scope {
+    let entries: Vec<NameEntry> = []
+    let by_id: Map<blood_core.DefId, u64> = Map.new()
+    let by_stem = Set.new<blood.Hash>()
+    let static_owners = Set.new<blood_core.DefId>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        push_def_names(mut entries, mut static_owners, d.display, d.id, d.stem, d.def.kind)
+        by_id.insert(d.id, i)
+        let _ = by_stem.insert(d.stem)
+    }
+    Scope { defs, by_id, by_stem, static_owners, names: NameSpace.of(entries) }
+}
+
+/// Build a partial `Scope` whose `defs` are a subset of a pinned catalog, keeping the caller's
+/// `names`, `static_owners`, and catalog-wide `display_by_id` for out-of-subset `DefId` lookups
+/// without rebuilding `names`.
+pub fn Scope.with_catalog(
+    move defs: Vec<FindDef>,
+    move names: NameSpace,
+    move static_owners: Set<blood_core.DefId>,
+    move display_by_id: Map<blood_core.DefId, str>,
+) -> Scope {
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(defs.len())
+    let by_stem = Set.new<blood.Hash>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if blood.check.is_static_owner_kind(d.def.kind) { let _ = static_owners.insert(d.id) }
+        by_id.insert(d.id, i)
+        let _ = by_stem.insert(d.stem)
+    }
+    Scope { defs, by_id, by_stem, static_owners, display_by_id, names }
+}
+
+/// Compile one pattern against `scope`'s name table.
+pub fn Scope.parse(scope: Scope, text: str) -> Pattern fails { PatFault } {
+    Pattern.parse_with(text, scope.names)?
+}
+
+@derive(std.Json, std.Eq)
+pub struct CaptureVal { name: str, code: str }
+
+/// How a pattern scan treats open dot sites, resolved call type arguments, and quotes: `Query`
+/// keeps conservative recall (matching any candidate at an open dot site, any call type arguments
+/// when `Pat.Call.type_args` is empty, and hits inside `quote`), whereas `Rewrite` requires one
+/// unambiguous open dot target, empty resolved call type arguments (including resolver-synthesized
+/// `[self_ty]` on `T.op(..)` / `Self.op(..)`) when `Pat.Call.type_args` is empty, and (in
+/// `scan_with` / `plan`) skips hits inside, equal to, or straddling `quote` expressions (failing
+/// closed when a `Quote` or hit span is missing).
+@derive(Copy)
+pub enum ScanMode {
+    Query
+    Rewrite
+}
+
+/// One definition read for matching: its draft, each reference's K2 id, and its open dot calls.
+pub struct Subject {
+    d: blood.Def
+    refs: Vec<Option<blood_core.DefId>>
+    open: Vec<blood.Open>
+    dots: Vec<blood.DotCandidate>
+    pinned_dots: Vec<blood.DotCandidate> = []
+    dot_sites: Vec<ExprDots> = []
+    open_dot_at: Vec<u32> = []
+    dot_site_at: Vec<u32> = []
+    has_open_dot: bool = false
+    slots: Vec<blood_core.DefId>
+    self_id: Option<blood_core.DefId> = .None
+    spans: Vec<blood.ingest.ExprSpan> = []
+}
+
+/// What one hole took: one expression, or the run `..$xs` took with each one's written access.
+/// `conv` is the unconsumed convention re-emitted into bare template arguments; `matched_conv`
+/// records the call-site convention only on unconstrained positional call-argument holes (`None`
+/// when constrained by `mut $$x` / `move $$x`, on dot receivers, on tuple items, or outside calls).
+pub struct Capture {
+    name: str
+    exprs: Vec<u64>
+    convs: Vec<std.meta.Convention> = []
+    conv: std.meta.Convention = std.meta.Convention.Read
+    matched_conv: Option<std.meta.Convention> = Option.None
+}
+
+/// A match over expressions `first` to `last`, and its holes.
+pub struct Hit { first: u64, last: u64, caps: Vec<Capture> }
+
+/// One definition's matches: its identity, printed form and each hit whose holes agree.
+pub struct Found { id: blood_core.DefId, symbol: str, path: str, source: str, spans: Vec<blood.ingest.ExprSpan>, prefix: u32, printed: blood.Printed, hits: Vec<Hit>, vals: Vec<Vec<CaptureVal>> }
+
+fn dot_cand_eq(a: blood.DotCandidate, b: blood.DotCandidate) -> bool {
+    a.member == b.member && a.target == b.target && a.owner == b.owner
+}
+
+/// Delegates to `blood.check.is_unrouted_pinned_dot` so `find` retains the exact same unrouted
+/// candidates across non-intercepted sites of `c.member` as K2 dot-site routing.
+fn is_unrouted_pinned_dot(c: blood.DotCandidate, by_id: Map<blood_core.DefId, u64>, by_stem: Set<blood.Hash>) -> bool {
+    blood.check.is_unrouted_pinned_dot(c, |hi, lo| by_id.contains(blood_core.DefId { hi, lo }), |h| by_stem.contains(h))
+}
+
+fn open_member_raw(open: Vec<blood.Open>, open_dot_at: Vec<u32>, e: u64) -> str {
+    if open_dot_at.len() > 0 {
+        if e >= open_dot_at.len() { return "" }
+        let oi = open_dot_at[e]
+        if oi == std.u32.MAX { return "" }
+        let idx = oi.to_u64()
+        if idx >= open.len() { return "" }
+        if open[idx] is blood.Open.DotCall { member, .. } { return member.clone() }
+        return ""
+    }
+    for o in open {
+        if o is blood.Open.DotCall { expr, member } && expr.to_u64() == e { break member.clone() }
+    } else { "" }
+}
+
+fn subject_from_scope(scope: Scope, fd: FindDef) -> Subject {
+    let id = fd.id
+    let def = fd.def.clone()
+    let open = fd.open.clone()
+    let dots = fd.dots.clone()
+    let dot_sites = fd.dot_sites.clone()
+    let slots = fd.slots.clone()
+    let refs: Vec<Option<blood_core.DefId>> = []
+    for r in def.refs {
+        refs.push(match r {
+            blood.DefRef.External { slot } => if slot.to_u64() < slots.len() { Option<blood_core.DefId>.Some(slots[slot.to_u64()]) } else { Option<blood_core.DefId>.None }
+            blood.DefRef.SelfRef => Option<blood_core.DefId>.Some(id)
+            blood.DefRef.Member { .. } | blood.DefRef.Open => Option<blood_core.DefId>.None
+        })
+    }
+    let n_exprs = def.exprs.len()
+    let has_open_dot = for o in open {
+        if o is blood.Open.DotCall { break true }
+    } else { false }
+    let open_dot_at: Vec<u32> = if has_open_dot && n_exprs > 0 {
+        let tbl = Vec.filled(n_exprs, std.u32.MAX)
+        for oi in 0..open.len() {
+            if open[oi] is blood.Open.DotCall { expr, .. } && expr.to_u64() < n_exprs && tbl[expr.to_u64()] == std.u32.MAX {
+                tbl[expr.to_u64()] = oi.to_u32()
+            }
+        }
+        tbl
+    } else { [] }
+    // Normalize unsealed static trait/service/impl calls (`Step.step(x)` / `Clock.tick()`) in place
+    // through `blood.check.normalize_dot_owner_call` so matching, printing and `Self` inference
+    // agree with sealed `SealPatch.DotOwner` calls.
+    if has_open_dot {
+        let self_is_static = blood.check.is_static_owner_kind(def.kind)
+        for e in 0..n_exprs {
+            if def.exprs[e] is std.meta.ExprNode.Call { callee, .. } && callee.id < def.refs.len() && def.refs[callee.id] is blood.DefRef.Open {
+                if blood.check.dot_owner_call_ref(def.exprs[e], def.exprs) is .Some(owner_ref) && owner_ref.id < def.refs.len() {
+                    let is_static = (self_is_static && def.refs[owner_ref.id] is blood.DefRef.SelfRef) || (match refs[owner_ref.id] {
+                        .Some(oid) => scope.static_owners.contains(oid)
+                        .None => false
+                    })
+                    if is_static {
+                        let m = open_member_raw(open, open_dot_at, e)
+                        if m != "" {
+                            if blood.check.normalize_dot_owner_call(def.exprs[e], def.exprs, m) is .Some(rewritten) {
+                                def.exprs[e] = rewritten
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dot_site_at: Vec<u32> = if dot_sites.len() > 0 && n_exprs > 0 {
+        let tbl = Vec.filled(n_exprs, std.u32.MAX)
+        for si in 0..dot_sites.len() {
+            let ex = dot_sites[si].expr.to_u64()
+            if ex < n_exprs && tbl[ex] == std.u32.MAX {
+                tbl[ex] = si.to_u32()
+            }
+        }
+        tbl
+    } else { [] }
+    let pinned_dots: Vec<blood.DotCandidate> = if dot_sites.len() > 0 {
+        [c.clone() for c in dots if is_unrouted_pinned_dot(c, scope.by_id, scope.by_stem)]
+    } else { [] }
+    Subject { d: def, refs, open, dots, pinned_dots, dot_sites, open_dot_at, dot_site_at, has_open_dot, slots, self_id: .Some(id), spans: fd.spans.clone() }
+}
+
+fn has(targets: Vec<RefTarget>, l: Option<blood_core.DefId>) -> bool {
+    let .Some(value) = l else { return false }
+    for t in targets { if t.id == value { break true } } else { false }
+}
+
+/// Whether an open dot candidate's target handle names `t`. `hydrate_slot_draft` widens a
+/// followed target slot to its lineage handle (`blood.slot_lineage_handle`: the target's `DefId`
+/// words), never to its form stem; only a pinned slot keeps a definition hash, compared with the stem.
+fn dot_names(t: RefTarget, h: blood.Hash) -> bool {
+    match blood.slot_lineage_words(h) {
+        .Some((hi, lo)) => t.id.hi == hi && t.id.lo == lo
+        .None => t.stem == h
+    }
+}
+
+fn has_dot(targets: Vec<RefTarget>, h: blood.Hash) -> bool {
+    for t in targets { if dot_names(t, h) { break true } } else { false }
+}
+
+fn open_member(s: Subject, e: u64) -> str {
+    if !s.has_open_dot { return "" }
+    open_member_raw(s.open, s.open_dot_at, e)
+}
+
+fn append_pinned_dots(mut out: Vec<blood.DotCandidate>, pinned: Vec<blood.DotCandidate>, member: str) {
+    if pinned.len() == 0 { return }
+    for pd in pinned {
+        if pd.member == member && !(for existing in out { if dot_cand_eq(existing, pd) { break true } } else { false }) {
+            out.push(pd.clone())
+        }
+    }
+}
+
+/// Index into `s.dot_sites` for expression `e`, without cloning the `ExprDots` entry.
+priv fn site_row_at(s: Subject, e: u64) -> Option<u64> {
+    if s.dot_site_at.len() > 0 {
+        if e >= s.dot_site_at.len() { return .None }
+        let si = s.dot_site_at[e]
+        let idx = si.to_u64()
+        if si == std.u32.MAX || idx >= s.dot_sites.len() { .None } else { .Some(idx) }
+    } else {
+        for i in 0..s.dot_sites.len() {
+            if s.dot_sites[i].expr.to_u64() == e { break .Some(i) }
+        } else { .None }
+    }
+}
+
+/// Cloned `ExprDots` entry for expression `e`, delegating to `site_row_at`.
+priv fn site_at(s: Subject, e: u64) -> Option<ExprDots> {
+    let .Some(si) = site_row_at(s, e) else { return .None }
+    .Some(s.dot_sites[si].clone())
+}
+
+/// Candidates for the open dot call at `e`: O(1) per-expression lookup via `dot_site_at` when
+/// `dot_sites` is populated (retaining unrouted `pinned_dots` only on non-intercepted dot sites),
+/// else the definition-wide fallback for synthetic subjects.
+fn dots_at(s: Subject, e: u64, member: str) -> Vec<blood.DotCandidate> {
+    if s.dot_sites.len() > 0 {
+        let .Some(si) = site_row_at(s, e) else { return [] }
+        let site = s.dot_sites[si]
+        if site.builtin_intercepted { return [] }
+        let out = [c.clone() for c in site.dots if c.member == member]
+        append_pinned_dots(mut out, s.pinned_dots, member)
+        return out
+    }
+    [c.clone() for c in s.dots if c.member == member]
+}
+
+/// The single routed target handle agreed on by every candidate for `member` at one dot site.
+/// Unrouted `pinned_dots` are recall-only for `ScanMode.Query`: they may veto an otherwise
+/// single-target site when they disagree, and can never make an empty `site.dots` unambiguous.
+fn dot_site_target(s: Subject, e: u64, cands: Vec<blood.DotCandidate>, member: str) -> Option<blood.Hash> {
+    if s.dot_sites.len() > 0 {
+        let .Some(si) = site_row_at(s, e) else { return Option<blood.Hash>.None }
+        let site = s.dot_sites[si]
+        if site.builtin_intercepted || !(for sc in site.dots { if sc.member == member { break true } } else { false }) {
+            return Option<blood.Hash>.None
+        }
+    }
+    let first: Option<blood.Hash> = Option<blood.Hash>.None
+    for c in cands {
+        if c.member != member { continue }
+        match first {
+            .None => first = Option<blood.Hash>.Some(c.target)
+            .Some(prev) => if prev != c.target { return Option<blood.Hash>.None }
+        }
+    }
+    first
+}
+
+fn dot_site_unambiguous(s: Subject, e: u64, cands: Vec<blood.DotCandidate>, member: str) -> bool {
+    dot_site_target(s, e, cands, member) is .Some(_)
+}
+
+fn callee_is(s: Subject, e: u64, callee: std.meta.Def, call_has_member: bool, call_member: str, targets: Vec<RefTarget>, member: str, mode: ScanMode) -> bool {
+    if callee.id >= s.refs.len() { return false }
+    if s.refs[callee.id] is Option.Some {
+        if call_has_member && (call_member != member || (callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.SelfRef && blood.builtin_self_member(call_member))) { return false }
+        return has(targets, s.refs[callee.id])
+    }
+    if callee.id >= s.d.refs.len() || !(s.d.refs[callee.id] is blood.DefRef.Open) || open_member(s, e) != member { return false }
+    let cands = dots_at(s, e, member)
+    if mode is .Rewrite && !dot_site_unambiguous(s, e, cands, member) { return false }
+    for c in cands { if c.member == member && has_dot(targets, c.target) { break true } } else { false }
+}
+
+fn copy_operand(s: Subject, e: u64) -> Option<std.meta.Expr> {
+    if e >= s.d.exprs.len() { return Option<std.meta.Expr>.None }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = s.d.exprs[e] else { return Option<std.meta.Expr>.None }
+    if args.len() != 1 || callee.id >= s.d.refs.len() { return Option<std.meta.Expr>.None }
+    let builtin = if has_member { blood.builtin_copy_member(member) && s.d.refs[callee.id] is blood.DefRef.SelfRef } else { s.d.refs[callee.id] is blood.DefRef.Open && blood.builtin_copy_member(open_member(s, e)) }
+    if builtin { Option<std.meta.Expr>.Some(args[0].value) } else { Option<std.meta.Expr>.None }
+}
+
+fn conv_eq(a: std.meta.Convention, b: std.meta.Convention) -> bool {
+    (a is std.meta.Convention.Read && b is std.meta.Convention.Read) || (a is std.meta.Convention.Inout && b is std.meta.Convention.Inout) || (a is std.meta.Convention.Move && b is std.meta.Convention.Move)
+}
+
+fn convs_eq(a: Vec<std.meta.Convention>, b: Vec<std.meta.Convention>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !conv_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+enum ArgList {
+    PositionalCall
+    SealedRecvCall
+    OpenRecvCall
+    TupleItems
+}
+
+fn match_args(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std.meta.CallArg>, kind: ArgList, mode: ScanMode, mut caps: Vec<Capture>) -> bool {
+    match_args_depth(p, want, s, got, kind, mode, mut caps, 0u64)
+}
+
+priv fn match_args_depth(p: Pattern, want: Vec<PatArg>, s: Subject, got: Vec<std.meta.CallArg>, kind: ArgList, mode: ScanMode, mut caps: Vec<Capture>, depth: u64) -> bool {
+    if depth > MAX_PATTERN_DEPTH { return false }
+    for i in 0..want.len() { if want[i].pat.raw.to_u64() >= p.nodes.len() { return false } }
+    let rest: u64 = for i in 0..want.len() { if p.nodes[want[i].pat.raw.to_u64()] is Pat.Rest { break i } } else { want.len() }
+    let fixed = if rest < want.len() { want.len() - 1 } else { want.len() }
+    if got.len() < fixed || (rest == want.len() && got.len() != fixed) { return false }
+    let skip = got.len() - fixed
+    for i in 0..want.len() {
+        if i == rest {
+            if p.nodes[want[i].pat.raw.to_u64()] is Pat.Rest { name } {
+                let exprs: Vec<u64> = []
+                let convs: Vec<std.meta.Convention> = []
+                for k in i..i + skip {
+                    let cid = got[k].value.id
+                    let cconv = got[k].convention
+                    exprs.push(cid)
+                    convs.push(cconv)
+                }
+                caps.push(Capture { name: name.clone(), exprs, convs })
+            }
+            continue
+        }
+        let k = if i < rest { i } else { i - 1 + skip }
+        if want[i].access is .Some(value) && !((kind is .OpenRecvCall) && k == 0) && !conv_eq(value, got[k].convention) { break false }
+        let before = caps.len()
+        if !match_expr_depth(p, want[i].pat, s, got[k].value, mode, mut caps, depth + 1u64) { break false }
+        if p.nodes[want[i].pat.raw.to_u64()] is Pat.Hole && caps.len() > before && want[i].access is .None {
+            match kind {
+                .TupleItems => ()
+                .OpenRecvCall => if k > 0 {
+                    caps[before].conv = got[k].convention
+                    caps[before].matched_conv = Option.Some(got[k].convention)
+                }
+                .SealedRecvCall => {
+                    caps[before].conv = got[k].convention
+                    if k > 0 {
+                        caps[before].matched_conv = Option.Some(got[k].convention)
+                    }
+                }
+                .PositionalCall => {
+                    caps[before].conv = got[k].convention
+                    caps[before].matched_conv = Option.Some(got[k].convention)
+                }
+            }
+        }
+    } else { true }
+}
+
+/// Whether two expression spans are both mapped and share at least one byte (e.g. a compound
+/// assignment `n += 1`, whose synthetic `Binary` RHS spans the entire assignment including `n`).
+priv fn spans_overlap(spans: Vec<blood.ingest.ExprSpan>, a: u64, b: u64) -> bool {
+    let .Some((alo, ahi)) = span_of(spans, a, a) else { return false }
+    let .Some((blo, bhi)) = span_of(spans, b, b) else { return false }
+    alo < bhi && blo < ahi
+}
+
+priv fn literal_kind_tag(lit: std.meta.Literal) -> u8 {
+    match lit {
+        std.meta.Literal.Unit => 0u8
+        std.meta.Literal.Bool { .. } => 1u8
+        std.meta.Literal.U8 { .. } => 2u8
+        std.meta.Literal.U16 { .. } => 3u8
+        std.meta.Literal.U32 { .. } => 4u8
+        std.meta.Literal.U64 { .. } => 5u8
+        std.meta.Literal.I8 { .. } => 6u8
+        std.meta.Literal.I16 { .. } => 7u8
+        std.meta.Literal.I32 { .. } => 8u8
+        std.meta.Literal.I64 { .. } => 9u8
+        std.meta.Literal.F32 { .. } => 10u8
+        std.meta.Literal.F64 { .. } => 11u8
+        std.meta.Literal.Float { .. } => 12u8
+        std.meta.Literal.Int { .. } => 13u8
+        std.meta.Literal.Char { .. } => 14u8
+        std.meta.Literal.Str { .. } => 15u8
+    }
+}
+
+/// Whether `raw` parses as a single standalone literal of the same surface kind as `lit`
+/// (rejecting synthetic literals that inherit the span of `"id=$n"`, `s[..2]`, or `c"x"`).
+priv fn is_standalone_literal_source(raw: str, lit: std.meta.Literal) -> bool {
+    let s = try { blood.parse("fn f() { ${raw} }")? } catch { blood.Rejected { .. } => return false }
+    if s.items.len() != 1u64 { return false }
+    let blood.SurfaceItemKind.Fn { body, .. } = s.items[0u64].kind else { return false }
+    let blood.SurfaceExprKind.Block { stmts, tail } = s.exprs[body.index()].kind else { return false }
+    if stmts.len() != 0u64 { return false }
+    let .Some(tv) = tail else { return false }
+    match s.exprs[tv.index()].kind {
+        blood.SurfaceExprKind.Lit { spelling } => {
+            if spelling.len == 0u64 { return false }
+            let b0 = spelling.byte(0u64)
+            let is_signed_num = (b0 >= '0' && b0 <= '9') || (b0 == '-' && spelling.len > 1u64 && spelling.byte(1u64) >= '0' && spelling.byte(1u64) <= '9')
+            match lit {
+                std.meta.Literal.Str { .. } => blood.is_string_literal(spelling)
+                std.meta.Literal.Char { .. } => b0 == '\''
+                std.meta.Literal.Bool { .. } => spelling == "true" || spelling == "false"
+                std.meta.Literal.Unit => spelling == "()"
+                std.meta.Literal.Int { .. } => b0 == '\'' || is_signed_num
+                std.meta.Literal.U8 { .. } | std.meta.Literal.U16 { .. } | std.meta.Literal.U32 { .. } | std.meta.Literal.U64 { .. } => b0 >= '0' && b0 <= '9'
+                _ => is_signed_num
+            }
+        }
+        blood.SurfaceExprKind.Unary { op: std.meta.UnOp.Neg, operand } if operand.index() < s.exprs.len() => {
+            let blood.SurfaceExprKind.Lit { spelling: inner } = s.exprs[operand.index()].kind else { return false }
+            if inner.len == 0u64 || !std.text.is_ascii_digit(inner.byte(0u64)) { return false }
+            let is_hex = inner.starts_with("0x") || inner.starts_with("0X")
+            let is_bin_oct = inner.starts_with("0b") || inner.starts_with("0B") || inner.starts_with("0o") || inner.starts_with("0O")
+            let has_dot = inner.contains(".")
+            let has_exp = !is_hex && !is_bin_oct && (inner.contains("e") || inner.contains("E"))
+            if (is_hex || is_bin_oct) && has_dot { return false }
+            let (_, suf) = blood.codec.numeric_suffix(inner, is_hex)
+            let is_float_lit = match suf {
+                .Some(k) => match k {
+                    std.meta.Scalar.U8 | std.meta.Scalar.U16 | std.meta.Scalar.U32 | std.meta.Scalar.U64 | std.meta.Scalar.F16 | std.meta.Scalar.Bool => return false
+                    std.meta.Scalar.F32 | std.meta.Scalar.F64 => {
+                        if is_bin_oct { return false }
+                        true
+                    }
+                    std.meta.Scalar.I8 | std.meta.Scalar.I16 | std.meta.Scalar.I32 | std.meta.Scalar.I64 => {
+                        if has_dot || has_exp { return false }
+                        false
+                    }
+                }
+                .None => !is_hex && !is_bin_oct && (has_dot || has_exp)
+            }
+            match lit {
+                std.meta.Literal.Int { .. } | std.meta.Literal.I8 { .. } | std.meta.Literal.I16 { .. } | std.meta.Literal.I32 { .. } | std.meta.Literal.I64 { .. } => !is_float_lit
+                std.meta.Literal.F32 { .. } | std.meta.Literal.F64 { .. } | std.meta.Literal.Float { .. } => is_float_lit
+                std.meta.Literal.Str { .. } | std.meta.Literal.Char { .. } | std.meta.Literal.Bool { .. } | std.meta.Literal.Unit
+                | std.meta.Literal.U8 { .. } | std.meta.Literal.U16 { .. } | std.meta.Literal.U32 { .. } | std.meta.Literal.U64 { .. } => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_standalone_literal_cached(body: str, lit: std.meta.Literal, llo: u64, lhi: u64, mut cache: Map<(u64, u64, u8), bool>) -> bool {
+    let key = (llo, lhi, literal_kind_tag(lit))
+    if cache.get_cloned(key) is .Some(hit) { return hit }
+    let ok = match slice_span(body, llo, lhi) {
+        .Some(raw) => is_standalone_literal_source(raw, lit)
+        .None => true
+    }
+    cache.insert(key, ok)
+    ok
+}
+
+priv fn match_call_type_args(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, mode: ScanMode, depth: u64) -> bool {
+    if want.len() == 0 { return (mode is .Query) || got.len() == 0 }
+    match_type_arg_list(p, want, s, got, depth)
+}
+
+priv fn match_type_arg_list(p: Pattern, want: Vec<PatTyId>, s: Subject, got: Vec<std.meta.Ty>, depth: u64) -> bool {
+    if want.len() != got.len() { return false }
+    for i in 0..want.len() {
+        if !match_type_arg(p, want[i], s, got[i], depth) { return false }
+    }
+    true
+}
+
+priv fn match_type_arg(p: Pattern, id: PatTyId, s: Subject, t: std.meta.Ty, depth: u64) -> bool {
+    if depth > MAX_PATTERN_DEPTH || id.raw.to_u64() >= p.types.len() || t.id >= s.d.types.len() {
+        return false
+    }
+    let got_node = s.d.types[t.id]
+    if ty_node_is_self(s.d, got_node) {
+        return match self_owner(s.d) {
+            .Type(st) => match_type_arg(p, id, s, st, depth + 1)
+            .Nominal { generic } => !generic
+                && p.types[id.raw.to_u64()] is .Named { targets, args }
+                && args.len() == 0
+                && has(targets, s.self_id)
+            .Absent => false
+        }
+    }
+    match p.types[id.raw.to_u64()] {
+        .Unit => got_node is .Unit
+        .Bool => got_node is .Bool
+        .Str => got_node is .Str
+        .Scalar { kind } => got_node is .Scalar { kind: got } && kind == got
+        .Named { targets, args: want_args } => got_node is .Named { def, args: got_args }
+            && has(targets, subj_ref_id(s, def))
+            && match_type_arg_list(p, want_args, s, got_args, depth + 1)
+        .Slice { elem } => got_node is .Slice { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+        .Buf { elem } => got_node is .Buf { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+        .Array { elem, len } => got_node is .Array { elem: got, len: got_len } && len == got_len && match_type_arg(p, elem, s, got, depth + 1)
+        .Tuple { items } => got_node is .Tuple { items: got } && match_type_arg_list(p, items, s, got, depth + 1)
+        .View { elem } => got_node is .View { elem: got } && match_type_arg(p, elem, s, got, depth + 1)
+    }
+}
+
+fn match_expr(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>) -> bool {
+    match_expr_depth(p, id, s, e, mode, mut caps, 0u64)
+}
+
+priv fn match_expr_depth(p: Pattern, id: PatId, s: Subject, e: std.meta.Expr, mode: ScanMode, mut caps: Vec<Capture>, depth: u64) -> bool {
+    if depth > MAX_PATTERN_DEPTH || e.id >= s.d.exprs.len() || id.raw.to_u64() >= p.nodes.len() { return false }
+    match p.nodes[id.raw.to_u64()] {
+        Pat.Hole { name, .. } => { caps.push(Capture { name: name.clone(), exprs: [e.id] }); true }
+        Pat.Rest { .. } | Pat.Run { .. } => false
+        Pat.Lit { text } => s.d.exprs[e.id] is std.meta.ExprNode.Lit { lit } && (blood.print.literal_text(lit) ?? return false) == text
+        Pat.Ref { targets } => s.d.exprs[e.id] is std.meta.ExprNode.Def { target, type_args } && type_args.len() == 0 && target.id < s.refs.len() && has(targets, s.refs[target.id])
+        .Call { targets, member, args, recv_dot, type_args } => {
+            if s.d.exprs[e.id] is .Call { callee, type_args: got_targs, has_member, member: call_member, args: got } {
+                let is_open = callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.Open
+                let arg_list: ArgList = if is_open && !has_member {
+                    .OpenRecvCall
+                } else if recv_dot {
+                    .SealedRecvCall
+                } else {
+                    .PositionalCall
+                }
+                !(recv_dot && is_open && has_member)
+                    && callee_is(s, e.id, callee, has_member, call_member, targets, member, mode)
+                    && match_call_type_args(p, type_args, s, got_targs, mode, depth + 1)
+                    && (if depth == 0u64 {
+                        // Depth 0 keeps the bare `match_args` compatibility-preserving wrapper wired.
+                        match_args(p, args, s, got, arg_list, mode, mut caps)
+                    } else {
+                        match_args_depth(p, args, s, got, arg_list, mode, mut caps, depth)
+                    })
+            } else {
+                false
+            }
+        }
+        Pat.Field { base, name } => s.d.exprs[e.id] is std.meta.ExprNode.Field { field, base: b } && field == name && match_expr_depth(p, base, s, b, mode, mut caps, depth + 1u64)
+        Pat.Assign { place, value } => s.d.exprs[e.id] is std.meta.ExprNode.Assign { place: pl, value: va }
+            && (!(mode is ScanMode.Rewrite) || !spans_overlap(s.spans, pl.id, va.id))
+            && match_expr_depth(p, place, s, pl, mode, mut caps, depth + 1u64) && match_expr_depth(p, value, s, va, mode, mut caps, depth + 1u64)
+        Pat.Propagate { operand } => s.d.exprs[e.id] is std.meta.ExprNode.Propagate { value } && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64)
+        Pat.Copy { operand } => copy_operand(s, e.id) is .Some(value) && match_expr_depth(p, operand, s, value, mode, mut caps, depth + 1u64)
+        Pat.Region { body } => s.d.exprs[e.id] is std.meta.ExprNode.Region { body: b } && !(b.id < s.d.exprs.len() && s.d.exprs[b.id] is std.meta.ExprNode.ProvideItems) && match_expr_depth(p, body, s, b, mode, mut caps, depth + 1u64)
+        Pat.Tuple { items } => s.d.exprs[e.id] is std.meta.ExprNode.Tuple { items: got }
+            && (if depth == 0u64 {
+                // Depth 0 keeps the bare `match_args` compatibility-preserving wrapper wired.
+                match_args(p, items, s, [std.meta.CallArg { convention: std.meta.Convention.Read, value: x } for x in got], .TupleItems, mode, mut caps)
+            } else {
+                match_args_depth(p, items, s, [std.meta.CallArg { convention: std.meta.Convention.Read, value: x } for x in got], .TupleItems, mode, mut caps, depth)
+            })
+    }
+}
+
+fn hits_mode(p: Pattern, s: Subject, mode: ScanMode) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if p.root.raw.to_u64() >= p.nodes.len() { return out }
+    for e in 0..s.d.exprs.len() {
+        match p.nodes[p.root.raw.to_u64()] {
+            Pat.Run { stmts } => if stmts.len() > 0 && s.d.exprs[e] is std.meta.ExprNode.Block { stmts: got, has_tail, tail } {
+                let seq: Vec<std.meta.Expr> = got.clone()
+                if has_tail { seq.push(tail) }
+                for i in 0..seq.len() {
+                    if i + stmts.len() > seq.len() { break }
+                    let caps: Vec<Capture> = []
+                    let ok = for j in 0..stmts.len() { if !match_expr(p, stmts[j], s, seq[i + j], mode, mut caps) { break false } } else { true }
+                    if ok { out.push(Hit { first: seq[i].id, last: seq[i + stmts.len() - 1].id, caps }) }
+                }
+            }
+            _ => {
+                let caps: Vec<Capture> = []
+                if match_expr(p, p.root, s, std.meta.Expr { id: e }, mode, mut caps) { out.push(Hit { first: e, last: e, caps }) }
+            }
+        }
+    }
+    out
+}
+
+/// Display name for `id` in `scope`, looked up via `scope.by_id` and then `scope.display_by_id`
+/// (for partial `Scope.with_catalog` scopes) without cloning a catalog-wide name map. Falls back
+/// to a reverse scan of `scope.defs` (last-wins) when the index entry is absent, out of bounds,
+/// or points to a different `DefId` (such as manual `Scope` literals or stale `by_id` maps).
+priv fn scope_def_name(scope: Scope, id: blood_core.DefId) -> str {
+    if scope.by_id.lookup(id) is .Some(row) && row < scope.defs.len() && scope.defs[row].id == id {
+        return scope.defs[row].display.clone()
+    }
+    if scope.display_by_id.get_cloned(id) is .Some(name) {
+        return name
+    }
+    let n = scope.defs.len()
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        if scope.defs[i].id == id { return scope.defs[i].display.clone() }
+    }
+    ""
+}
+
+fn lineage_name(scope: Scope, l: Option<blood_core.DefId>) -> str {
+    let .Some(value) = l else { return "" }
+    scope_def_name(scope, value)
+}
+
+fn print_subject(scope: Scope, display: str, leaf: str, s: Subject, prefer: Vec<RefTarget>, locals: Vec<str>, type_params: Vec<str>) -> blood.Printed fails { blood.Unsupported } {
+    let d = s.d.clone()
+    let slots: Vec<str> = []
+    for id in s.slots { slots.push(scope_def_name(scope, id)) }
+    for e in 0..s.d.exprs.len() {
+        if s.d.exprs[e] is std.meta.ExprNode.Call { callee, type_args, args, .. } && callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.Open {
+            let m = open_member(s, e)
+            if m == "" || blood.builtin_copy_member(m) { continue }
+            let cands = dots_at(s, e, m)
+            if !dot_site_unambiguous(s, e, cands, m) { continue }
+            let picked_id: Option<blood_core.DefId> = .None
+            let picked_trait = false
+            let ambig = false
+            for c in cands {
+                if c.member != m { continue }
+                let is_tr = blood.resolve.dot_is_trait_fallback(c)
+                for t in prefer {
+                    if dot_names(t, c.target) {
+                        match picked_id {
+                            .None => {
+                                picked_id = .Some(t.id)
+                                picked_trait = is_tr
+                            }
+                            .Some(prev) => if prev != t.id { ambig = true }
+                        }
+                    }
+                }
+            }
+            if !ambig && picked_id is .Some(tid) {
+                let tname = scope_def_name(scope, tid)
+                if tname != "" && blood.slot_index_fits(slots.len()) {
+                    let next_ref = std.meta.Def { id: d.refs.len() }
+                    let (next_has_member, next_member): (bool, str) = if picked_trait { (true, m) } else { (false, "") }
+                    let next_call = std.meta.ExprNode.Call { callee: next_ref, type_args: type_args.clone(), has_member: next_has_member, member: next_member, args: args.clone() }
+                    d.refs.push(blood.DefRef.External { slot: slots.len().to_u16() })
+                    slots.push(tname)
+                    d.exprs[e] = next_call
+                }
+            }
+        }
+    }
+    blood.print.print_open(d, blood.Presentation { name: display.clone(), leaf: leaf.clone(), docs: "", locals: locals.clone(), slots, type_params: type_params.clone() }, s.open)?
+}
+
+/// Slice non-empty `text[lo..hi]` only when both offsets sit in bounds on UTF-8 char boundaries.
+fn slice_span(text: str, lo: u64, hi: u64) -> Option<str> {
+    if hi <= lo || hi > text.len || !std.text.is_char_boundary(text, lo) || !std.text.is_char_boundary(text, hi) {
+        Option<str>.None
+    } else {
+        Option<str>.Some { value: text[lo..hi].clone() }
+    }
+}
+
+fn code_of(pr: blood.Printed, ids: Vec<u64>) -> str {
+    if ids.len() == 0 || ids[0] >= pr.spans.len() || ids[ids.len() - 1] >= pr.spans.len() { return "" }
+    let first_sp = pr.spans[ids[0]]
+    let last_sp = pr.spans[ids[ids.len() - 1]]
+    if first_sp.hi <= first_sp.lo || last_sp.hi <= last_sp.lo { return "" }
+    slice_span(pr.text, first_sp.lo.to_u64(), last_sp.hi.to_u64()) ?? ""
+}
+
+/// The captured bytes of expressions `ids` from an item body, when every endpoint has a real span.
+fn source_code(body: str, spans: Vec<blood.ingest.ExprSpan>, ids: Vec<u64>) -> Option<str> {
+    if ids.len() == 0 { return Option<str>.None }
+    let (lo, hi) = span_of(spans, ids[0], ids[ids.len() - 1]) ?? return Option<str>.None
+    slice_span(body, lo, hi)
+}
+
+fn lit_ty(lit: std.meta.Literal) -> str {
+    match blood.check.lit_scalar(lit) {
+        .Some((k, _)) => blood.print.scalar_terminal(k)
+        .None => if lit is std.meta.Literal.Str { "str" } else if lit is std.meta.Literal.Bool { "bool" } else { "" }
+    }
+}
+
+priv const MAX_EXPR_TY_DEPTH: u64 = 64u64
+
+@derive(Copy)
+priv enum SelfOwner {
+    Type(std.meta.Ty)
+    Nominal { generic: bool }
+    Absent
+}
+
+priv fn self_owner(d: blood.Def) -> SelfOwner {
+    match d.kind {
+        .Impl { self_type, .. } => .Type(self_type)
+        .Layer { self_type: .Some(st), .. } => .Type(st)
+        .Struct { type_params, .. } | .Enum { type_params, .. } => .Nominal { generic: type_params.len() > 0 }
+        .Refined => .Nominal { generic: false }
+        .Fn | .Const | .Test | .Service | .Layer { self_type: .None, .. }
+        | .Trait | .Bundle | .Unsupported => .Absent
+    }
+}
+
+priv fn ty_node_is_self(d: blood.Def, node: std.meta.TyNode) -> bool {
+    node is .SelfType
+        || (node is .Named { def, args } && args.len() == 0 && def.id < d.refs.len() && d.refs[def.id] is .SelfRef)
+}
+
+priv fn self_type_name(scope: Scope, d: blood.Def, slots: Vec<blood_core.DefId>, self_id: Option<blood_core.DefId>, depth: u64) -> str {
+    if depth > MAX_EXPR_TY_DEPTH { return "" }
+    match self_owner(d) {
+        .Type(st) => ty_name_at(scope, d, slots, self_id, st, depth + 1u64)
+        .Nominal => lineage_name(scope, self_id)
+        .Absent => ""
+    }
+}
+
+priv fn self_ref_ty_name(scope: Scope, d: blood.Def, slots: Vec<blood_core.DefId>, self_id: Option<blood_core.DefId>, resolved: Option<blood_core.DefId>, depth: u64) -> str {
+    match d.kind {
+        blood.DefKind.Impl { .. } | blood.DefKind.Layer { self_type: .Some(_), .. } => self_type_name(scope, d, slots, self_id, depth + 1u64)
+        _ => {
+            let via_kind = self_type_name(scope, d, slots, self_id, depth + 1u64)
+            if via_kind != "" { via_kind } else { lineage_name(scope, resolved) }
+        }
+    }
+}
+
+priv fn ty_name_at(scope: Scope, d: blood.Def, slots: Vec<blood_core.DefId>, self_id: Option<blood_core.DefId>, t: std.meta.Ty, depth: u64) -> str {
+    if depth > MAX_EXPR_TY_DEPTH || t.id >= d.types.len() { return "" }
+    match d.types[t.id] {
+        std.meta.TyNode.Scalar { kind } => blood.print.scalar_terminal(kind)
+        std.meta.TyNode.Bool => "bool"
+        std.meta.TyNode.Str => "str"
+        std.meta.TyNode.SelfType => self_type_name(scope, d, slots, self_id, depth + 1u64)
+        std.meta.TyNode.Named { def, .. } => {
+            let rid = ref_id(d, slots, self_id, def)
+            if def.id < d.refs.len() && d.refs[def.id] is blood.DefRef.SelfRef {
+                return self_ref_ty_name(scope, d, slots, self_id, rid, depth)
+            }
+            lineage_name(scope, rid)
+        }
+        _ => ""
+    }
+}
+
+fn ref_id(d: blood.Def, slots: Vec<blood_core.DefId>, self_id: Option<blood_core.DefId>, r: std.meta.Def) -> Option<blood_core.DefId> {
+    if r.id >= d.refs.len() { return .None }
+    match d.refs[r.id] {
+        blood.DefRef.External { slot } => if slot.to_u64() < slots.len() { .Some(slots[slot.to_u64()]) } else { .None }
+        blood.DefRef.SelfRef => self_id
+        blood.DefRef.Member { .. } | blood.DefRef.Open => .None
+    }
+}
+
+priv fn subj_ref_id(s: Subject, r: std.meta.Def) -> Option<blood_core.DefId> {
+    if r.id < s.refs.len() { return s.refs[r.id] }
+    ref_id(s.d, s.slots, s.self_id, r)
+}
+
+fn peel_ty_view_mut(d: blood.Def, t: std.meta.Ty) -> std.meta.Ty {
+    let cur = t
+    for _ in 0..8 {
+        if cur.id >= d.types.len() { return cur }
+        match d.types[cur.id] {
+            std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } => cur = elem
+            _ => return cur
+        }
+    }
+    cur
+}
+
+fn binder_ty(b: std.meta.Binder) -> std.meta.Ty {
+    match b {
+        std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty
+    }
+}
+
+fn ty_is_self_in_def(d: blood.Def, t: std.meta.Ty) -> bool {
+    let inner = peel_ty_view_mut(d, t)
+    inner.id < d.types.len() && ty_node_is_self(d, d.types[inner.id])
+}
+
+fn expr_ty(scope: Scope, s: Subject, e: u64) -> str {
+    expr_ty_at(scope, s, e, 0u64)
+}
+
+priv fn expr_ty_at(scope: Scope, s: Subject, e: u64, depth: u64) -> str {
+    if depth > MAX_EXPR_TY_DEPTH || e >= s.d.exprs.len() { return "" }
+    match s.d.exprs[e] {
+        std.meta.ExprNode.Lit { lit } => lit_ty(lit)
+        std.meta.ExprNode.StructInit { ty, .. } | std.meta.ExprNode.EnumInit { ty, .. } => {
+            let rid = subj_ref_id(s, ty)
+            if ty.id < s.d.refs.len() && s.d.refs[ty.id] is blood.DefRef.SelfRef {
+                let owner: Option<blood_core.DefId> = match s.self_id { .Some(v) => .Some(v), .None => rid }
+                return self_ref_ty_name(scope, s.d, s.slots, owner, rid, depth)
+            }
+            lineage_name(scope, rid)
+        }
+        std.meta.ExprNode.Call { callee, type_args, has_member, member: call_member, args } => {
+            if has_member && callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.SelfRef && blood.builtin_self_member(call_member) {
+                return ""
+            }
+            let cid: Option<blood_core.DefId> = match subj_ref_id(s, callee) {
+                .Some(id) => .Some(id)
+                .None => {
+                    if callee.id < s.d.refs.len() && s.d.refs[callee.id] is blood.DefRef.Open {
+                        let m = open_member(s, e)
+                        if m != "" {
+                            let cands = dots_at(s, e, m)
+                            match dot_site_target(s, e, cands, m) {
+                                .Some(target) => match blood.slot_lineage_words(target) {
+                                    .Some((hi, lo)) => Option<blood_core.DefId>.Some(blood_core.DefId { hi, lo })
+                                    .None => Option<blood_core.DefId>.None
+                                }
+                                .None => Option<blood_core.DefId>.None
+                            }
+                        } else { Option<blood_core.DefId>.None }
+                    } else { Option<blood_core.DefId>.None }
+                }
+            }
+            let .Some(id) = cid else { return "" }
+            let .Some(row) = scope.by_id.get_cloned(id) else { return "" }
+            if row >= scope.defs.len() || scope.defs[row].id != id { return "" }
+            let op_name = if has_member { call_member } else { open_member(s, e) }
+            let target_id = Option<blood_core.DefId>.Some(id)
+            match scope.defs[row].def.kind {
+                blood.DefKind.Fn { func } => ty_name_at(scope, scope.defs[row].def, scope.defs[row].slots, target_id, func.ret, depth + 1u64)
+                blood.DefKind.Trait { ops, .. } => {
+                    let tdef = scope.defs[row].def
+                    for op in ops {
+                        if op.name == op_name {
+                            if ty_is_self_in_def(tdef, op.ret) {
+                                if type_args.len() > 0 { return ty_name_at(scope, s.d, s.slots, s.self_id, type_args[0], depth + 1u64) }
+                                let lim = if op.params.len() < args.len() { op.params.len() } else { args.len() }
+                                for pi in 0..lim {
+                                    if ty_is_self_in_def(tdef, binder_ty(op.params[pi].binder)) {
+                                        return expr_ty_at(scope, s, args[pi].value.id, depth + 1u64)
+                                    }
+                                }
+                                return ""
+                            }
+                            return ty_name_at(scope, tdef, scope.defs[row].slots, target_id, op.ret, depth + 1u64)
+                        }
+                    }
+                    ""
+                }
+                blood.DefKind.Service { ops, .. } => {
+                    for op in ops {
+                        if op.name == op_name {
+                            return ty_name_at(scope, scope.defs[row].def, scope.defs[row].slots, target_id, op.ret, depth + 1u64)
+                        }
+                    }
+                    ""
+                }
+                blood.DefKind.Impl { ops, .. } => {
+                    for op in ops {
+                        if op.name == op_name {
+                            return ty_name_at(scope, scope.defs[row].def, scope.defs[row].slots, target_id, op.func.ret, depth + 1u64)
+                        }
+                    }
+                    ""
+                }
+                _ => ""
+            }
+        }
+        _ => ""
+    }
+}
+
+fn hole_types_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>) -> bool {
+    for c in caps {
+        if c.exprs.len() != 1 { continue }
+        for n in p.nodes {
+            if n is Pat.Hole { name, ty } && name == c.name && ty.len() > 0 && !ty.contains(expr_ty(scope, s, c.exprs[0])) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn matched_convs_agree(a: Option<std.meta.Convention>, b: Option<std.meta.Convention>) -> bool {
+    let .Some(ca) = a else { return true }
+    let .Some(cb) = b else { return true }
+    conv_eq(ca, cb)
+}
+
+/// Whether a hit's repeated holes took the same unconstrained call-arg convention and code, and its
+/// typed holes the named types. Two captures of one hole compare by their canonical printed form, so
+/// `a + 1` and `a+1` agree; the raw captured bytes are the fallback only when either capture has no
+/// printed span, and missing spans fail closed instead of matching `"" == ""`.
+fn holes_agree(scope: Scope, p: Pattern, s: Subject, caps: Vec<Capture>, printed: blood.Printed, vals: Vec<CaptureVal>) -> bool {
+    for i in 0..caps.len() {
+        for j in (i + 1)..caps.len() {
+            if caps[i].name != caps[j].name { continue }
+            if !matched_convs_agree(caps[i].matched_conv, caps[j].matched_conv) || !convs_eq(caps[i].convs, caps[j].convs) { return false }
+            if caps[i].exprs.len() == 0 || caps[j].exprs.len() == 0 {
+                if caps[i].exprs.len() != caps[j].exprs.len() { return false }
+                continue
+            }
+            let a = code_of(printed, caps[i].exprs)
+            let b = code_of(printed, caps[j].exprs)
+            let same = if a != "" && b != "" {
+                a == b
+            } else {
+                vals.len() == caps.len() && vals[i].code != "" && vals[j].code != "" && vals[i].code == vals[j].code
+            }
+            if !same { return false }
+        }
+    }
+    hole_types_agree(scope, p, s, caps)
+}

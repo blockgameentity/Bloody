@@ -1,0 +1,318 @@
+/// Platform abstraction layer for recursive filesystem watching (`pkg/watch`), zero C files on
+/// every host.
+///
+/// - **Linux (`target_os() == 0`):** `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`,
+///   `epoll_create1`, `epoll_ctl`, `epoll_wait`, `read`, `close` through `@target(os = "linux")`
+///   `LinuxInotifySys` (signatures match `std.os.Libc` and `std.os.EpollSys` byte-for-byte).
+/// - **Windows (`target_os() == 2`):** Shared kernel32 primitives (`CreateIoCompletionPort`,
+///   `GetQueuedCompletionStatusEx`, `CancelIoEx`, `GetOverlappedResult`,
+///   `GetFinalPathNameByHandleW`, `GetFileInformationByHandle`, `CreateFileW`, `CloseHandle`,
+///   `GetCurrentProcess`, `GetProcessHandleCount`, `GetLastError`) live in `std.rt.WinKernelSys`;
+///   watch-only calls (`ReadDirectoryChangesExW`, `ReadDirectoryChangesW`) live in
+///   `@target(os = "windows")` `WinWatchSys`. Pinned 64-byte-aligned `OVERLAPPED` + 63 KiB notify
+///   buffer cells are allocated via `std.rt.cell_alloc_aligned(64 + 64512, 64)`.
+/// - **Darwin (`target_os() == 1`):** `FSEvents` (`FSEventStreamCreate`,
+///   `FSEventStreamSetDispatchQueue`, `FSEventStreamStart`, `-Stop`, `-Invalidate`, `-Release`,
+///   `-FlushSync`) and the two CoreFoundation calls a stream needs (`CFStringCreateWithBytes`,
+///   `CFArrayCreate`, `CFRelease`), each resolved through `dlopen` of its framework and
+///   `@indirect` calls, so no binary gains a `-framework` flag. The framework's callback runs on
+///   the watcher's serial `dispatch_queue` and only appends to a pinned ring of 4096 slots per
+///   stream (an ordinary 400–2000-file burst arrives whole), then writes one byte to a non-blocking
+///   wakeup pipe; teardown stops every stream and meets the queue with `dispatch_sync_f` before a
+///   ring is freed, so no callback can outlive it.
+///
+/// Every foreign call sits directly inside `if std.os.target_os() == 0u8`,
+/// `if std.os.target_os() == 1u8` or `if std.os.target_os() == 2u8` so `prune_target_blocks`
+/// strips foreign OS symbols cleanly on every target. Every public primitive requires
+/// `needs { std.sys.Fs }`, and every address or handle one answers is opaque
+/// (`DarwinWatchHandles`, `DarwinWatchCtx`, `WinWatchPort`, `WinWatchDir`, `WinWatchCell`), so a
+/// caller can pass back only what the PAL made; `pkg/watch/refusals/` holds what `blood check`
+/// refuses.
+namespace std.sys;
+
+@overflow(trap)
+priv fn pal_watch_u8_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn pal_watch_u16_slice_ptr(s: [u16]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn pal_watch_u64_mut_slice_ptr(mut s: [u64]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn pal_watch_rt_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_store_u64");
+
+@overflow(trap)
+priv fn pal_watch_rt_memcpy(dst: u64, dst_off: u64, src: u64, src_off: u64, len: u64) = @intrinsic("rt_memcpy");
+
+// ============================================================================
+// Shared PAL constants and return structs
+// ============================================================================
+
+/// Pinned cell layout on Windows: `OVERLAPPED` occupies `+0..32`; the 64-byte-aligned notify
+/// buffer (`64512` B = 63 KiB, staying below SMB1/2/3's 64 KiB cap and satisfying 8-byte
+/// `FILE_NOTIFY_EXTENDED_INFORMATION` alignment) starts at `+64`.
+pub const std.sys.PAL_WATCH_WIN_BUF_OFF: u64 = 64u64;
+pub const std.sys.PAL_WATCH_WIN_BUF_CAP: u32 = 64512u32;
+pub const std.sys.PAL_WATCH_WIN_CELL_BYTES: u64 = 64u64 + 64512u64;
+pub const std.sys.PAL_WATCH_WIN_CELL_ALIGN: u64 = 64u64;
+pub const std.sys.PAL_WATCH_WIN_INFINITE: u32 = 0xFFFF_FFFFu32;
+
+/// `FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME | ATTRIBUTES | SIZE | LAST_WRITE | CREATION`.
+pub const std.sys.PAL_WATCH_WIN_NOTIFY_FILTER: u32 = 0x0000_005Fu32;
+
+priv const PAL_WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+priv const PAL_WIN_FILE_LIST_DIRECTORY: u32 = 0x0000_0001u32;
+priv const PAL_WIN_SHARE_ALL: u32 = 0x0000_0007u32;
+priv const PAL_WIN_OPEN_EXISTING: u32 = 3u32;
+/// `FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) | FILE_FLAG_OVERLAPPED (0x4000_0000)`.
+priv const PAL_WIN_DIR_OVERLAPPED_FLAGS: u32 = 0x4200_0000u32;
+priv const PAL_WIN_ATTR_DIRECTORY: u32 = 0x0000_0010u32;
+priv const PAL_WIN_READ_DIR_EXTENDED_INFO: u32 = 2u32;
+priv const PAL_WIN_ERROR_IO_PENDING: u32 = 997u32;
+priv const PAL_WIN_WAIT_TIMEOUT: u32 = 258u32;
+
+priv const PAL_LINUX_IN_NONBLOCK: i32 = 2048i32;
+priv const PAL_LINUX_IN_CLOEXEC: i32 = 524288i32;
+priv const PAL_LINUX_IN_DONT_FOLLOW: u32 = 0x0200_0000u32;
+priv const PAL_LINUX_IN_MASK_CREATE: u32 = 0x1000_0000u32;
+/// `O_PATH` from Linux `asm-generic/fcntl.h` (`010000000` = `0x20_0000`, shared by `x86_64` and `aarch64`).
+priv const PAL_LINUX_O_PATH: i32 = 0x0020_0000i32;
+priv const PAL_POSIX_S_IFMT: u16 = 0xF000u16;
+priv const PAL_POSIX_S_IFDIR: u16 = 0x4000u16;
+
+/// Which Win32 directory-change information class to arm on a root handle.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.WinWatchInfoClass {
+    Extended,
+    Basic,
+}
+
+/// One unpacked Win64 `OVERLAPPED_ENTRY` returned by `GetQueuedCompletionStatusEx`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinWatchCompletion {
+    key: u64,
+    ov_ptr: u64,
+    internal: u64,
+    transferred: u32,
+}
+
+/// Outcome of `GetOverlappedResult(h_dir, cell, &transferred, FALSE)`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinWatchOverlapped {
+    ok: bool,
+    transferred: u32,
+    gle: u32,
+}
+
+/// Outcome of one `GetQueuedCompletionStatusEx` poll.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinWatchPollResult {
+    ok: bool,
+    timed_out: bool,
+    count: u32,
+    gle: u32,
+}
+
+/// Outcome of arming `ReadDirectoryChangesExW` or `ReadDirectoryChangesW`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinWatchArmResult {
+    armed: bool,
+    gle: u32,
+}
+
+/// Outcome of `CancelIoEx(h_dir, cell)`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.WinWatchCancelResult {
+    cancelled: bool,
+    gle: u32,
+}
+
+/// Opened Linux watcher descriptors (`inotify` fd and `epoll` fd).
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.LinuxWatchHandles {
+    ifd: i32,
+    ep: i32,
+}
+
+/// Private `epoll` sentinel watching one Linux watcher's `ifd` (tagged `token`) and `ep`
+/// (tagged `token ^ 1`), verifying exact open file description ownership instead of shared
+/// `anon_inodefs` `(st_ino, st_mode)` metadata.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.LinuxWatchGuard {
+    fd: i32,
+    token: u64,
+}
+
+/// Outcome of [[std.sys.pal_watch_linux_add_watch_checked]] and
+/// [[std.sys.pal_watch_linux_add_watch_batch_checked]].
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.LinuxWatchAddKind {
+    /// `IN_MASK_CREATE` succeeded: `wd` is a freshly allocated kernel watch (any prior slab record
+    /// bound to `wd` belongs to a predecessor the kernel already retired).
+    Created,
+    /// Verified through a pinned directory descriptor that `wd` is an already-existing watch on
+    /// that exact inode.
+    Existing,
+    /// `IN_MASK_CREATE` returned `EEXIST`, `/proc/self/fd` was unavailable, and a lookup while
+    /// pinning the directory descriptor returned `wd` with matching `(st_dev, st_ino)` before and
+    /// after the lookup. Callers must still confirm `wd` matches an already-tracked watch before
+    /// treating it as `Existing`.
+    ExistingUnpinned,
+    /// Pre-mutation pinning failed before any watch-modifying syscall (`inotify_add_watch` without
+    /// `IN_MASK_CREATE` or `inotify_rm_watch`) ran: either `IN_MASK_CREATE` returned `EEXIST` and
+    /// opening the pinned directory descriptor, reading its `fstat` identity, or running a
+    /// pre-mutation `IN_MASK_CREATE` recheck failed with a non-displacement errno, or
+    /// [[std.sys.pal_watch_linux_add_watch_if_id]] could not pin through `/proc/self/fd`.
+    PinFailed,
+    /// `IN_MASK_CREATE` returned `EEXIST`, and verification after a potentially watch-modifying
+    /// lookup (`inotify_add_watch` without `IN_MASK_CREATE`) could not complete, the directory
+    /// changed during the no-`/proc` fallback lookup, or `/proc` was unavailable for
+    /// [[std.sys.pal_watch_linux_add_watch_fd]].
+    Ambiguous,
+    /// Adding or opening the target directory proved displacement (`ENOENT`, `ENOTDIR`, or `ELOOP`).
+    Displaced,
+    /// Initial `IN_MASK_CREATE` failed with a non-displacement errno (e.g. `EACCES`, `EPERM`,
+    /// `EIO`, `EAGAIN`, `ENOSPC`, `ENOMEM`, `EBADF`, `EINTR`, `ENAMETOOLONG`), embedded NUL,
+    /// invalid descriptor, or non-Linux host.
+    Failed,
+}
+
+/// Result of one checked Linux `inotify_add_watch` call. `wd` is non-negative only when `kind` is
+/// `Created`, `Existing`, or `ExistingUnpinned`.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.LinuxWatchAdd {
+    wd: i32,
+    kind: std.sys.LinuxWatchAddKind,
+}
+
+/// Outcome of [[std.sys.pal_watch_linux_handoff_watch]] when transferring one watched root from an
+/// overflowing `inotify` instance to its replacement while pinning the directory inode.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.LinuxWatchHandoffKind {
+    /// Confirmed on a pinned directory descriptor that `old_ifd` watched that exact inode under
+    /// `expected_wd`, and installed or looked up `wd` on `new_ifd` for the same pinned inode.
+    Transferred,
+    /// Confirmed on a pinned directory descriptor that `old_ifd` watched that exact inode under
+    /// `expected_wd`, but installing the watch on `new_ifd` failed (e.g. `ENOSPC` while `old_ifd`
+    /// still holds watches). `pin_fd` stays open so the caller can install via
+    /// [[std.sys.pal_watch_linux_add_watch_fd]] after closing `old_ifd`, then close `pin_fd`.
+    Pinned,
+    /// Proved that `path` no longer names `expected_wd`'s inode on `old_ifd` (fresh
+    /// `IN_MASK_CREATE`, `wd` mismatch, or `ENOENT`/`ENOTDIR`/`ELOOP`).
+    Displaced,
+    /// Could not verify `expected_wd` (any errno other than `ENOENT`/`ENOTDIR`/`ELOOP`, or no
+    /// `/proc`).
+    Ambiguous,
+}
+
+/// Result of [[std.sys.pal_watch_linux_handoff_watch]]. `wd` is non-negative only for
+/// `Transferred`; `pin_fd` is non-negative only for `Pinned` and must be closed by the caller.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.LinuxWatchHandoff {
+    wd: i32,
+    pin_fd: i32,
+    kind: std.sys.LinuxWatchHandoffKind,
+}
+
+/// Outcome of [[std.sys.pal_watch_linux_pin_if_id]] when opening an `O_PATH` directory descriptor
+/// to keep a watched root's inode alive (preventing `(st_dev, st_ino)` recycling) while unbound.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.LinuxPinResult {
+    /// `fd` is an open `O_PATH | O_DIRECTORY | O_CLOEXEC` descriptor verified via `fstat` to be a
+    /// live (`st_nlink > 0`) directory matching `expected`. The caller owns `fd` and must close it.
+    Pinned { fd: i32 },
+    /// Proved `path` is absent or a non-directory/symlink (`ENOENT`/`ENOTDIR`/`ELOOP`), names a
+    /// different `(st_dev, st_ino)`, is not a directory, or is already unlinked (`st_nlink == 0`).
+    Displaced,
+    /// Could not pin `path` (e.g. `EACCES` on an ancestor, `EMFILE`, `ENFILE`, embedded NUL,
+    /// invalid `expected`, `fstat` failure, or non-Linux host).
+    Unavailable,
+}
+
+/// Outcome of [[std.sys.pal_watch_linux_ifd_has_watch]] when verifying in
+/// `/proc/self/fdinfo/<ifd>` that `wd` is still armed on `pin_fd`'s `(s_dev, st_ino)`.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.sys.LinuxWatchLive {
+    /// `/proc/self/fdinfo/<ifd>` lists `inotify wd:<wd>` with matching `ino` and `sdev`.
+    Live,
+    /// `/proc/self/fdinfo/<ifd>` was scanned completely and has no matching `inotify wd:<wd>`
+    /// entry for `pin_fd`'s `(s_dev, st_ino)`.
+    Missing,
+    /// Verification could not be completed (invalid descriptor, `allow_proc` is `false`,
+    /// `fstat(pin_fd)` failure, non-directory `pin_fd`, `/proc/self/fdinfo/<ifd>` open/read
+    /// error, line longer than 4 KiB, or non-Linux host).
+    Unavailable,
+}
+
+/// A private Win32 I/O completion port from [[std.sys.pal_watch_win_iocp_create]]. Opaque and
+/// move-only (non-`Copy`, non-`Shareable`): only the PAL makes one, so no caller can hand it a
+/// forged `HANDLE`.
+@interior_mut
+pub struct std.sys.WinWatchPort {
+    priv raw: u64,
+}
+
+/// An overlapped directory `HANDLE` from [[std.sys.pal_watch_win_open_dir]], checked to be a
+/// directory. Opaque and move-only, like [[std.sys.WinWatchPort]].
+@interior_mut
+pub struct std.sys.WinWatchDir {
+    priv raw: u64,
+}
+
+/// One pinned `OVERLAPPED` + notify-buffer cell from [[std.sys.pal_watch_win_cell_alloc]]. Opaque
+/// and move-only: the kernel writes into it while a request is armed, so only an address the PAL
+/// allocated may reach `ReadDirectoryChangesExW`, `CancelIoEx` or `cell_free`.
+@interior_mut
+pub struct std.sys.WinWatchCell {
+    priv addr: u64,
+}
+
+/// Whether a completion's `OVERLAPPED` address (`WinWatchCompletion.ov_ptr`) is `cell`'s, which
+/// is how a completion is matched to the root whose request it retires.
+pub fn std.sys.WinWatchCell.owns(cell: std.sys.WinWatchCell, ov_ptr: u64) -> bool {
+    cell.addr == ov_ptr
+}
+
+// ============================================================================
+// OS-guarded extern services (zero C files on every host)
+// ============================================================================
+
+@target(os: "linux")
+priv shareable extern service LinuxInotifySys {
+    fn init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1";
+    fn add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch";
+    fn rm_watch(fd: i32, wd: i32) -> i32 fails { std.os.Errno } = "inotify_rm_watch";
+    fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 fails { std.os.Errno } = "epoll_ctl";
+    fn epoll_wait(ep: i32, mut events: std.os.EpollEvents, max: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+/// Watch-specific Win32 `kernel32.dll` calls not shared with other `std/` modules.
+/// All shared kernel32 symbols live in `std.rt.WinKernelSys`.
+@target(os: "windows")
+priv shareable extern service WinWatchSys {
+    fn read_dir_changes_ex_w(
+        h_dir: u64,
+        buf_ptr: Option<std.rt.WinPtr>,
+        buf_len: u32,
+        watch_subtree: i32,
+        notify_filter: u32,
+        bytes_returned_ptr: Option<std.rt.WinPtr>,
+        ov_ptr: Option<std.rt.WinPtr>,
+        completion_routine: Option<std.rt.WinPtr>,
+        info_class: u32,
+    ) -> i32 = "ReadDirectoryChangesExW";
+    fn read_dir_changes_w(
+        h_dir: u64,
+        buf_ptr: Option<std.rt.WinPtr>,
+        buf_len: u32,
+        watch_subtree: i32,
+        notify_filter: u32,
+        bytes_returned_ptr: Option<std.rt.WinPtr>,
+        ov_ptr: Option<std.rt.WinPtr>,
+        completion_routine: Option<std.rt.WinPtr>,
+    ) -> i32 = "ReadDirectoryChangesW";
+}

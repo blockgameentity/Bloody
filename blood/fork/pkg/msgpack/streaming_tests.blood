@@ -1,0 +1,216 @@
+/// Streaming Reader, incremental Framer (1-byte / odd / single-chunk), and streaming Writer tests.
+namespace msgpack;
+
+priv fn build_rich_sample() -> Vec<u8> fails { Error } {
+    let w: Writer = Writer.with_capacity(512u64)
+    w.write_map_len(7u32)
+    w.write_str("int")?
+    w.write_int64(-123_456_789i64)
+    w.write_str("utf8")?
+    w.write_str("αβγ🚀日本語-boundary-test")?
+    w.write_str("bin")?
+    w.write_bin([0x00u8, 0x01u8, 0xc1u8, 0xfeu8, 0xffu8])?
+    w.write_str("arr")?
+    w.write_array_len(4u32)
+    w.write_nil()
+    w.write_bool(true)
+    w.write_f32(2.5f32)
+    w.write_f64(-99.125f64)
+    w.write_str("ext")?
+    w.write_ext(42i8, [10u8, 20u8, 30u8])?
+    w.write_str("ts64")?
+    w.write_timestamp(Timestamp.new(1_700_000_000i64, 123_456_789u32)?)
+    w.write_str("ts96")?
+    w.write_timestamp(Timestamp.new(-500i64, 999_999_999u32)?)
+    w.finish()
+}
+
+priv fn frame_with_chunk_size(stream: [u8], chunk_size: u64, expect_count: u64) -> Vec<Vec<u8>> {
+    let f: Framer = Framer.new()
+    let out: Vec<Vec<u8>> = []
+    let off: u64 = 0u64
+    while off < stream.len {
+        let end: u64 = if off + chunk_size < stream.len { off + chunk_size } else { stream.len }
+        let slice: [u8] = stream[off..end]
+        let pos: u64 = 0u64
+        while pos < slice.len {
+            let sub: [u8] = slice[pos..slice.len]
+            match f.feed(sub) {
+                .Value { span, consumed } => {
+                    let bytes: [u8] = f.value(sub, span)
+                    let copy: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+                    copy.push_bytes(bytes)
+                    out.push(copy)
+                    pos += consumed
+                },
+                .NeedMore => { pos = slice.len },
+                .Invalid { .. } => { assert false; pos = slice.len },
+                .Eof => { assert false; pos = slice.len },
+            }
+        }
+        off = end
+    }
+    assert f.finish() == .Eof
+    assert out.len() == expect_count
+    out
+}
+
+test "Reader streams multiple concatenated MessagePack values with read_raw_value and read_value" {
+    let s1: Vec<u8> = build_rich_sample()?
+    let s2: Vec<u8> = encode_value(.Array([.Uint(1u64), .Str("two"), .Timestamp(Timestamp.from_secs(42i64))]))?
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s1.len() + s2.len() + 1u64)
+    stream.push_bytes(s1.view_of())
+    stream.push_bytes(s2.view_of())
+    stream.push_byte(FMT_NIL)
+
+    let r: Reader = Reader.new(stream.view_of())?
+    let raw1: [u8] = r.read_raw_value()?
+    assert std.bytes.eq(raw1, s1.view_of())
+    let v2: Value = r.read_value()?
+    assert v2 == decode_value(s2.view_of())?
+    assert r.read_value()? == .Nil
+    r.expect_end()?
+}
+
+test "Framer single-chunk zero-copy path and 1/2/3/7-byte chunking produce identical framed values" {
+    let s1: Vec<u8> = build_rich_sample()?
+    let s2: Vec<u8> = encode_value(.Str("second-🚀-value"))?
+    let s3: Vec<u8> = encode_value(.Timestamp(Timestamp.from_secs(1_700_000_000i64)))?
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s1.len() + s2.len() + s3.len())
+    stream.push_bytes(s1.view_of())
+    stream.push_bytes(s2.view_of())
+    stream.push_bytes(s3.view_of())
+    let all: [u8] = stream.view_of()
+
+    // Single-chunk zero-copy path must return ValueSpan.Chunk for all 3 values
+    let f0: Framer = Framer.new()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < all.len {
+        let sub: [u8] = all[pos..all.len]
+        match f0.feed(sub) {
+            .Value { span, consumed } => {
+                assert span is .Chunk { .. }
+                let bytes: [u8] = f0.value(sub, span)
+                validate(bytes)?
+                pos += consumed
+                count += 1u64
+            },
+            _ => assert false,
+        }
+    }
+    assert count == 3u64 && f0.finish() == .Eof && f0.stream_offset() == all.len
+
+    // 1-byte, 2-byte, 3-byte, and 7-byte splits must produce byte-for-byte identical values
+    let sizes: [u64; 4] = [1u64, 2u64, 3u64, 7u64]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let framed: Vec<Vec<u8>> = frame_with_chunk_size(all, sizes[si], 3u64)
+        assert std.bytes.eq(framed[0].view_of(), s1.view_of())
+        assert std.bytes.eq(framed[1].view_of(), s2.view_of())
+        assert std.bytes.eq(framed[2].view_of(), s3.view_of())
+        si += 1u64
+    }
+}
+
+test "Framer rejects invalid UTF-8, invalid timestamp, truncated stream, depth, and value size across splits" {
+    // 1. Invalid UTF-8 split 1 byte at a time
+    let bad_utf8: [u8; 4] = [0xa3u8, 0xedu8, 0xa0u8, 0x80u8]
+    let f1: Framer = Framer.new()
+    assert f1.feed(bad_utf8[0..2]) == .NeedMore
+    match f1.feed(bad_utf8[2..4]) {
+        .Invalid { fault: .InvalidUtf8, .. } => {},
+        _ => assert false,
+    }
+    // Sticky error persists until reset
+    match f1.feed([0x00u8]) {
+        .Invalid { fault: .InvalidUtf8, .. } => {},
+        _ => assert false,
+    }
+    f1.reset()
+    match f1.feed([0x2au8]) {
+        .Value { span: .Chunk { from: 0u64, to: 1u64 }, consumed: 1u64 } => {},
+        _ => assert false,
+    }
+
+    // 2. Invalid timestamp (nanos = 1_000_000_000) split across chunks
+    let bad_ts: [u8; 10] = [0xd7u8, 0xffu8, 0xeeu8, 0x6bu8, 0x28u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let f2: Framer = Framer.new()
+    assert f2.feed(bad_ts[0..5]) == .NeedMore
+    match f2.feed(bad_ts[5..10]) {
+        .Invalid { fault: .InvalidTimestamp, .. } => {},
+        _ => assert false,
+    }
+
+    // 3. Truncated stream reports UnexpectedEof on finish()
+    let f3: Framer = Framer.new()
+    assert f3.feed([0x92u8, 0x01u8]) == .NeedMore
+    assert f3.pending_bytes() == 2u64
+    match f3.finish() {
+        .Invalid { fault: .UnexpectedEof, .. } => {},
+        _ => assert false,
+    }
+
+    // 4. max_value_bytes rejects oversized value before buffering all of it
+    let f4: Framer = Framer.with_options(FramerOptions { max_value_bytes: 4u64 })
+    match f4.feed([0xa5u8, 'a', 'b']) {
+        .Invalid { fault: .InputTooLarge { .. }, .. } => {},
+        _ => assert false,
+    }
+
+    // 5. max_depth enforced across chunks
+    let f5: Framer = Framer.with_options(FramerOptions { decode: Options.standard().with_max_depth(2u32) })
+    assert f5.feed([0x91u8, 0x91u8]) == .NeedMore
+    match f5.feed([0x91u8, 0x00u8]) {
+        .Invalid { fault: .DepthLimit { max: 2u64 }, .. } => {},
+        _ => assert false,
+    }
+}
+
+test "streaming Writer header plus chunked raw payloads match single-shot Writer" {
+    let w: Writer = Writer.new()
+    w.write_array_len(3u32)
+    w.write_str_header(11u32)
+    w.write_raw_bytes("hello ")
+    w.write_raw_bytes("world")
+    w.write_bin_header(4u32)
+    w.write_raw_bytes([1u8, 2u8])
+    w.write_raw_bytes([3u8, 4u8])
+    w.write_ext_header(7i8, 4u32)
+    w.write_raw_bytes([0xdeu8, 0xadu8])
+    w.write_raw_bytes([0xbeu8, 0xefu8])
+
+    let v: Value = decode_value(w.view_of())?
+    assert v == .Array([
+        .Str("hello world"),
+        .Bin([1u8, 2u8, 3u8, 4u8]),
+        .Ext(Ext.from_slice(7i8, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])),
+    ])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_framer_single_chunk(mut f: Framer, chunk: [u8]) -> u64 {
+    let total: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < chunk.len {
+        let sub: [u8] = chunk[pos..chunk.len]
+        match f.feed(sub) {
+            .Value { span, consumed } => {
+                total += f.value(sub, span).len
+                pos += consumed
+            },
+            _ => { break },
+        }
+    }
+    total
+}
+
+test "Framer single-chunk fast path performs zero heap allocations" {
+    let w: Writer = Writer.with_capacity(128u64)
+    w.write_uint64(42u64)
+    w.write_str("hello")?
+    w.write_timestamp(Timestamp.from_secs(1_700_000_000i64))
+    let f: Framer = Framer.new()
+    let total: u64 = zero_alloc_framer_single_chunk(mut f, w.view_of())
+    assert total == w.len()
+}

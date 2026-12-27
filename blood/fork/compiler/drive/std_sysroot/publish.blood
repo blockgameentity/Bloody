@@ -1,0 +1,275 @@
+/// Path normalization, leaf checks, and publishing helpers for K2 stdlib stores.
+namespace blood.drive;
+
+@derive(Copy, Eq)
+priv enum StdStoreLeaf {
+    Dir,
+    Missing,
+}
+
+/// Strip trailing directory separators and trailing `.` segments (`/.`, `/./`, and `\.` on
+/// Windows) from `dir` under `flavor` while preserving roots (`/` on POSIX; `/`, `\`, `C:\`,
+/// `C:/`, and UNC/verbatim/device roots on Windows), bare `.`, `..`, dotfiles, literal POSIX
+/// trailing `\` bytes, and `.` segments in `\\?\` Windows verbatim paths (matching
+/// `std.path.normalize_in`), so `lstat` inspects the path leaf itself rather than following a
+/// symlink leaf.
+priv fn std_store_trim_slashes_in(flavor: std.path.PathFlavor, dir: str) -> str {
+    let cur = std.path.trim_dir_in(flavor, dir)
+    loop {
+        let n = cur.len()
+        if n < 2u64 || cur.byte(n - 1u64) != '.' { return cur }
+        let strip_dot = match flavor {
+            .Posix => cur.byte(n - 2u64) == '/'
+            .Windows => {
+                let wp = std.path.parse_win_prefix(cur)
+                if n <= wp.root_end || std.path.win_kind_seps_literal(wp.kind) {
+                    false
+                } else {
+                    let prev = cur.byte(n - 2u64)
+                    prev == '\\' || prev == '/'
+                }
+            }
+        }
+        if !strip_dot { return cur }
+        cur = std.path.trim_dir_in(flavor, cur[0u64..(n - 1u64)].clone())
+    }
+}
+
+/// [[std_store_trim_slashes_in]] using the host path flavor.
+priv fn std_store_trim_slashes(dir: str) -> str {
+    std_store_trim_slashes_in(std.path.host_flavor(), dir)
+}
+
+/// Inspect `clean` (with trailing separators already trimmed) without following a leaf symlink
+/// (`lstat`). Only an existing directory or `IoKind.NotFound` succeeds; every other error, any
+/// symbolic link, and any non-directory fails closed with a refusal reason.
+priv fn std_store_check_leaf(clean: str) -> Result<StdStoreLeaf, str> {
+    let probed: Result<std.sys.Stat, std.sys.IoKind> = provide { std.sys.SystemFs } {
+        try { Result.Ok(std.sys.Fs.lstat(clean)?) } catch { std.sys.IoError { kind, .. } => Result.Err(kind) }
+    }
+    match probed {
+        Result.Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink { return Result.Err("is a symbolic link") }
+            if st.kind is std.sys.FileKind.Dir { return Result.Ok(.Dir) }
+            Result.Err("not a listable directory")
+        }
+        Result.Err(kind) => {
+            if kind is std.sys.IoKind.NotFound {
+                return Result.Ok(.Missing)
+            }
+            Result.Err(kind.message())
+        }
+    }
+}
+
+/// Refuse a `blood build --std-store` destination unless missing or empty, so `blood build --std-store .` never seals a checkout.
+priv fn std_store_dest_refusal(mut disk: blood.drive_core.Disk, dir: str) -> Option<str> {
+    let clean = std_store_trim_slashes(dir)
+    if clean == "" { return .Some("empty destination path") }
+    let entries: Vec<str> = if disk.is_system() {
+        match std_store_check_leaf(clean) {
+            Result.Ok(.Missing) => return .None
+            Result.Ok(.Dir) => ()
+            Result.Err(why) => return .Some(why.clone())
+        }
+        let listed = provide { std.sys.SystemFs } {
+            try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(clean)?) } catch {
+                std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None
+            }
+        }
+        let .Some(items) = listed else { return .Some("not a listable directory") }
+        [e.name.clone() for e in items]
+    } else {
+        let sz: Option<u64> = try blood.drive_core.disk_size(mut disk, clean); if sz is Option.Some { return .Some("not a directory") }
+        blood.drive_core.disk_entries(mut disk, clean)
+    }
+    if entries.len() == 0 { return .None }
+    let first = entries[0].clone()
+    for name in entries {
+        if name == ".git" || name == "workspace.blood" || name == "package.blood" || name == "Cargo.toml" {
+            return .Some("contains '$name'")
+        }
+    }
+    Option.Some("directory is not empty (found '$first')")
+}
+
+@derive(Copy, Eq)
+priv enum StdStoreChmod {
+    GroupOtherReadable,
+    SealReadOnly,
+}
+
+priv const STD_STORE_SEAL_MAX_DEPTH: u64 = 64u64
+
+priv fn std_store_chmod_file_at(dir: std.os.DirFd, name: [u8], policy: StdStoreChmod) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let f = try { dir.open_at_bytes(name, flags, 0u32)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                return Option<str>.Some("blood build --std-store: refusing to seal symbolic link\n")
+            }
+            return Option<str>.Some("blood build --std-store: chmod failed\n")
+        }
+    }
+    defer std.os.close_quiet(move f)
+    let st = try { f.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+    }
+    let kind = std.sys.stat_meta(st).kind
+    if !(kind is std.sys.FileKind.File) {
+        return Option<str>.Some("blood build --std-store: refusing to seal non-regular entry\n")
+    }
+    let cur = std.sys.stat_mode(st).to_u32() & 4095u32
+    let perm = cur & 511u32
+    let has_exec = (perm & 73u32) != 0u32
+    let target: u32 = match policy {
+        .SealReadOnly => if has_exec { 365u32 } else { 292u32 }
+        .GroupOtherReadable => if has_exec { perm | 45u32 } else { perm | 36u32 }
+    }
+    if cur != target {
+        try { std.os.fchmod(f.borrow().raw_fd(), target)? } catch {
+            std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+        }
+    }
+    Option<str>.None
+}
+
+priv fn std_store_chmod_fd_depth(dir: std.os.DirFd, policy: StdStoreChmod, depth: u64) -> Option<str> needs { std.os.Libc } {
+    if depth >= STD_STORE_SEAL_MAX_DEPTH {
+        return Option<str>.Some("blood build --std-store: refusing to seal directory (nesting too deep)\n")
+    }
+    let st = try { dir.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+        return Option<str>.Some("blood build --std-store: refusing to seal non-directory entry\n")
+    }
+    let cur_mode = std.sys.stat_mode(st).to_u32() & 4095u32
+    let perm_mode = cur_mode & 511u32
+    let target_mode: u32 = match policy {
+        .SealReadOnly => 493u32
+        .GroupOtherReadable => perm_mode | 45u32
+    }
+    if cur_mode != target_mode {
+        try { std.os.fchmod(dir.raw_fd(), target_mode)? } catch {
+            std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+        }
+    }
+    let buf = std.bytes.Bytes.zeroed(4096u64)
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let next_opt = match (try cursor.next(dir, mut buf, 4096u64)) {
+            Result.Ok(opt) => opt
+            Result.Err(_) => return Option<str>.Some("blood build --std-store: chmod failed\n")
+        }
+        let .Some(d) = next_opt else { break }
+        let kind_tag: u8 = if d.dtype != 0u8 {
+            d.dtype
+        } else {
+            let cst = std.sys.zero_stat()
+            try { dir.fstatat_in(buf, d.name_off, d.name_len, mut cst, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+                std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+            }
+            match std.sys.stat_meta(cst).kind {
+                std.sys.FileKind.Dir => 4u8
+                std.sys.FileKind.File => 8u8
+                std.sys.FileKind.Symlink => 10u8
+                std.sys.FileKind.Other => 1u8
+            }
+        }
+        if kind_tag == 10u8 {
+            return Option<str>.Some("blood build --std-store: refusing to seal symbolic link\n")
+        } else if kind_tag == 4u8 {
+            let child = try { dir.open_dir_at_nofollow_in(buf, d.name_off, d.name_len)? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ELOOP {
+                        return Option<str>.Some("blood build --std-store: refusing to seal symbolic link\n")
+                    }
+                    return Option<str>.Some("blood build --std-store: chmod failed\n")
+                }
+            }
+            defer std.os.DirFd.close_quiet(move child)
+            if std_store_chmod_fd_depth(child, policy, depth + 1u64) is Option.Some(why) {
+                return Option<str>.Some(why)
+            }
+        } else if kind_tag == 8u8 {
+            let name = buf.view_range(d.name_off, d.name_off + d.name_len)
+            if std_store_chmod_file_at(dir, name, policy) is Option.Some(why) {
+                return Option<str>.Some(why)
+            }
+        } else {
+            return Option<str>.Some("blood build --std-store: refusing to seal non-regular entry\n")
+        }
+    }
+    Option<str>.None
+}
+
+/// Apply `policy` recursively to `dir` strictly through `O_NOFOLLOW` descriptors and `fchmod`,
+/// never resolving pathnames, following symlinks, or advancing `dir`'s own directory cursor.
+priv fn std_store_chmod_fd(dir: std.os.DirFd, policy: StdStoreChmod) -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return Option<str>.None }
+    let root = try { dir.open_dir_at_nofollow(".")? } catch {
+        std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    std_store_chmod_fd_depth(root, policy, 0u64)
+}
+
+/// Descriptor-bound scoped seal for a published `std-store`: seals only `dest_fd/store_leaf`,
+/// `dest_fd/manifest_leaf`, and `dest_fd` itself (`0755` directories, `0444`/`0555` files),
+/// leaving sibling entries (such as a concurrent writer's active staging directory) untouched.
+priv fn seal_published_std_store_fd(
+    dest_fd: std.os.DirFd,
+    store_leaf: str,
+    manifest_leaf: str,
+) -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return Option<str>.None }
+    let store_bytes = std.bytes.of_str(store_leaf)
+    let man_bytes = std.bytes.of_str(manifest_leaf)
+    let is_win = std.os.windows()
+    if (try std.os.validate_single_leaf_bytes_in(is_win, store_bytes.view_of())).is_err()
+        || (try std.os.validate_single_leaf_bytes_in(is_win, man_bytes.view_of())).is_err()
+    {
+        return Option<str>.Some("blood build --std-store: invalid published entry name\n")
+    }
+    {
+        let store_fd = try { dest_fd.open_dir_at_nofollow(store_leaf)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ELOOP {
+                    return Option<str>.Some("blood build --std-store: refusing to seal symbolic link\n")
+                }
+                return Option<str>.Some("blood build --std-store: chmod failed\n")
+            }
+        }
+        defer std.os.DirFd.close_quiet(move store_fd)
+        if std_store_chmod_fd(store_fd, .SealReadOnly) is Option.Some(why) {
+            return Option<str>.Some(why)
+        }
+    }
+    if std_store_chmod_file_at(dest_fd, man_bytes.view_of(), .SealReadOnly) is Option.Some(why) {
+        return Option<str>.Some(why)
+    }
+    let st = try { dest_fd.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+    }
+    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+        return Option<str>.Some("blood build --std-store: refusing to seal non-directory entry\n")
+    }
+    let cur_mode = std.sys.stat_mode(st).to_u32() & 4095u32
+    if cur_mode != 493u32 {
+        try { std.os.fchmod(dest_fd.raw_fd(), 493u32)? } catch {
+            std.os.Errno { .. } => return Option<str>.Some("blood build --std-store: chmod failed\n")
+        }
+    }
+    Option<str>.None
+}
+
+/// Whether a discovered source ships in the sealed `--std-store`. `std`'s public `testing`
+/// batch (`std.test.*`, `std.sim_*`) is standard-library API and ships alongside the `std` core,
+/// because standalone packages have no local `std/` checkout and mount the sysroot for `check`,
+/// `build` and `test`; `std-tests` is skipped by its `.Test` batch mark on `LoadPurpose.Ordinary`,
+/// and this path predicate rejects test files when verifying sealed manifests.
+pub fn std_store_ships(path: str) -> bool {
+    if !path.starts_with("std/") { return false }
+    !test_file_path(path)
+}

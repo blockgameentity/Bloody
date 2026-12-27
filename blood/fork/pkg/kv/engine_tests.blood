@@ -1,0 +1,2707 @@
+/// Integration tests for Stage 1B engine: WAL, 4-shard MemTable, WiscKey blobs + GC,
+/// versioned MANIFEST/CURRENT, leveled compaction + Zstd at L3+, MVCC snapshots, WriteTx & scan.
+namespace kv
+
+@budget(max_heap_allocs: 0)
+priv fn mem_get_into_50_zero_alloc(mem: MemTable, mut out: std.bytes.Bytes) fails { Error } {
+    for _r in 0u64..50u64 {
+        let _ = mem.get_into(b"k0050", 250u64, mut out)?
+        let _ = mem.get_into(b"missing", 250u64, mut out)?
+    }
+}
+
+priv fn et_key(prefix: str, i: u64) -> Vec<u8> {
+    let s: str = prefix.clone()
+    s.push("${(i / 1000u64) % 10u64}${(i / 100u64) % 10u64}${(i / 10u64) % 10u64}${i % 10u64}")
+    std.bytes.of_str(s)
+}
+
+priv fn et_val(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len { out.push(((seed.wrapping_mul(31u64) + i.wrapping_mul(17u64)) & 255u64).to_u8()) }
+    out
+}
+
+priv fn et_eq(mut db: KvDb, k: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    match db.get(k)? {
+        Option.Some { value } => std.bytes.eq(value.view_of(), want)
+        Option.None => false
+    }
+}
+
+priv fn et_release_ok(mut db: KvDb, move snap: Snapshot) -> bool {
+    match db.release_snapshot(move snap) {
+        Result.Ok { .. } => true
+        Result.Err { error: back } => {
+            let _ = snapshot_unpin(move back)
+            false
+        }
+    }
+}
+
+priv fn et_open_corrupt(dir: str, opts: Config) -> bool needs { std.sys.Fs } {
+    let res: Result<KvDb, Error> = try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
+        catch { e => Result<KvDb, Error>.Err { error: e } }
+    match res {
+        Result.Ok { value: db } => { let _ = (try db.close()).ok(); false }
+        Result.Err { error } => error is Error.Corrupt
+    }
+}
+
+priv fn et_flip_byte(src: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    out.push_bytes(src[0u64..at]); out.push(src[at] ^ 1u8); out.push_bytes(src[at + 1u64..src.len])
+    out
+}
+
+priv fn et_close_res(move db: KvDb, res: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let cerr: Option<Error> = try { db.close()?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+    if res is Option.Some(e) { fail e }
+    if cerr is Option.Some(e) { fail e }
+}
+
+priv fn run_wal_case(dir: str, opts: Config) needs { std.sys.Fs, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let db: KvDb = KvDb.open_with(dir, opts)?
+    let wp: str = ""
+    let e1: Option<Error> = try {
+        db.put(b"a", b"1")?
+        let b1: WriteBatch = WriteBatch.new(); b1.put(b"b", b"2")
+        let b2: WriteBatch = WriteBatch.new(); b2.put(b"c", b"3"); b2.put(b"d", b"4")
+        let grp: Vec<WriteBatch> = [b1, b2]
+        db.write_group(grp.view_of(), Durability.Ordered)?
+        db.put(b"e", b"5")?
+        wp = db.active_wal_path()
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    et_close_res(move db, e1)?
+    let orig: Vec<u8> = std.sys.Fs.read(wp)?
+    let (f2_start, f3_start) = {
+        let s: [u8] = orig.view_of()
+        let Option.Some(f1) = wal_frame_at(s, WAL_SEG_HEADER_LEN) else { fail Error.Corrupt }
+        let Option.Some(f2) = wal_frame_at(s, f1.end) else { fail Error.Corrupt }
+        (f1.end, f2.end)
+    }
+    let holed: Vec<u8> = et_flip_byte(orig.view_of(), f2_start + WAL_HEADER_LEN + 1u64)
+    std.sys.Fs.write(wp, holed)?
+    assert et_open_corrupt(dir, opts)
+    assert std.sys.Fs.read(wp)?.len() == orig.len()
+    std.sys.Fs.write(wp, owned_vec(b"KX"))?
+    assert et_open_corrupt(dir, opts)
+    let fut: Vec<u8> = owned_vec(orig.view_of())
+    fut[4u64] = 9u8
+    std.sys.Fs.write(wp, fut)?
+    assert et_open_corrupt(dir, opts)
+    let cut: Vec<u8> = owned_vec(orig.view_of()[0u64..f3_start + 5u64])
+    std.sys.Fs.write(wp, cut)?
+    let db2: KvDb = KvDb.open_with(dir, opts)?
+    let e2: Option<Error> = try {
+        assert et_eq(mut db2, b"a", b"1")? && et_eq(mut db2, b"d", b"4")?
+        assert !db2.contains(b"e")?
+        kv.internal.poison(mut db2)
+        assert db2.is_poisoned()
+        assert (try { db2.put(b"z", b"9")?; false } catch { e => e is Error.Poisoned })
+        assert (try { db2.flush()?; false } catch { e => e is Error.Poisoned })
+        assert (try { db2.compact()?; false } catch { e => e is Error.Poisoned })
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    et_close_res(move db2, e2)?
+}
+
+test "wal XXH64 and BLAKE3 frames, group commit, hole refusal, torn tail, and fail-closed after a fault" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            run_wal_case("/wal_xxh", Config { checksum: ChecksumKind.Xxh64 })?
+            run_wal_case("/wal_b3", Config { checksum: ChecksumKind.Blake3 })?
+        }
+    }
+}
+
+test "4-shard memtable ordering, MVCC lookup, 0-alloc get_into, and 4-way merge" {
+    let mem: MemTable = MemTable.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..200u64 {
+        let rev: u64 = 199u64 - i
+        let k: Vec<u8> = et_key("k", rev)
+        let v: Vec<u8> = et_val(rev, 32u64)
+        mem.put(k.view_of(), i + 1u64, ValueKind.Put, v.view_of())
+    }
+    mem.put(b"k0050", 250u64, ValueKind.Put, b"newer")
+    mem.put(b"k0051", 251u64, ValueKind.Delete, b"")
+    assert mem.entry_count() == 202u64 && mem.byte_size() > 10_000u64
+    assert mem.get_into(b"k0050", 250u64, mut out)? is LookupHit.Put { .. }
+    assert std.bytes.eq(out.view_of(), b"newer")
+    assert mem.get_into(b"k0050", 200u64, mut out)? is LookupHit.Put { .. }
+    assert out.len() == 32u64
+    assert mem.get_into(b"k0051", 251u64, mut out)? is LookupHit.Deleted { .. }
+    mem_get_into_50_zero_alloc(mem, mut out)?
+    let it: MemIter = MemIter.new()
+    it.seek_first(mem)?
+    let count: u64 = 0u64
+    let prev_k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let prev_seq: u64 = 0u64
+    while it.valid() {
+        if count > 0u64 {
+            let ord: std.Ordering = std.bytes.cmp(prev_k.view_of(), mem.iter_key(it))
+            assert !(ord is std.Ordering.Greater)
+            if ord is std.Ordering.Equal { assert prev_seq > it.seq() }
+        }
+        assign_bytes(mut prev_k, mem.iter_key(it))
+        prev_seq = it.seq(); count = count + 1u64; it.next(mem)?
+    }
+    assert count == 202u64
+}
+
+test "WiscKey blob separation, threshold=0 disable, BLAKE3 seal, and blob_gc" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let opts: Config = Config { blob_threshold: 1024u64, auto_compact: false }
+            let big1: Vec<u8> = et_val(2u64, 4096u64)
+            let db: KvDb = KvDb.open_with("/blobs", opts)?
+            let e1: Option<Error> = try {
+                let small: Vec<u8> = et_val(1u64, 512u64)
+                let big2: Vec<u8> = et_val(3u64, 2048u64)
+                let big3: Vec<u8> = et_val(4u64, 4096u64)
+                {
+                    db.put(b"s", small.view_of())?; db.put(b"b1", big1.view_of())?; db.put(b"b2", big2.view_of())?
+                }
+                db.flush()?
+                assert db.stats().blob_files == 1u32 && db.stats().blob_bytes > 6144u64
+                db.put(b"b1", big3.view_of())?
+                db.delete(b"b2")?; db.flush()?
+                assert db.stats().blob_files == 2u32
+                db.compact()?
+                assert db.stats().blob_files == 1u32
+                db.fsck()?
+                assert et_eq(mut db, b"s", small.view_of())? && et_eq(mut db, b"b1", big3.view_of())?
+                assert !db.contains(b"b2")?
+                let keep_v: Vec<u8> = et_val(9u64, 2048u64)
+                let drop_v: Vec<u8> = et_val(10u64, 8192u64)
+                { db.put(b"keep", keep_v.view_of())?; db.put(b"drop", drop_v.view_of())? }
+                db.flush()?
+                let before_b: u64 = db.stats().blob_bytes
+                db.delete(b"drop")?; db.compact()?
+                assert db.stats().blob_bytes < before_b - 6000u64
+                assert et_eq(mut db, b"keep", keep_v.view_of())?
+                db.fsck()?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e1)?
+            let db_no: KvDb = KvDb.open_with("/no_blobs", Config { blob_threshold: 0u64 })?
+            let e2: Option<Error> = try {
+                db_no.put(b"big", big1.view_of())?
+                db_no.flush()?
+                assert db_no.stats().blob_files == 0u32
+                assert et_eq(mut db_no, b"big", big1.view_of())?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db_no, e2)?
+        }
+    }
+}
+
+test "leveled compaction L0->L1->L3 Zstd, MVCC snapshots, tombstone GC, and multi-level scan" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let opts: Config = Config {
+                l0_trigger: 3u32, l1_max_bytes: 2048u64, level_ratio: 2u64,
+                target_file_bytes: 2048u64, blob_threshold: 0u64, auto_compact: true,
+            }
+            let db: KvDb = KvDb.open_with("/levels", opts)?
+            let mp: str = ""
+            let rel_ok: bool = true
+            let e1: Option<Error> = try {
+                for round in 0u64..4u64 {
+                    for i in 0u64..40u64 {
+                        let k: Vec<u8> = et_key("key:", round * 30u64 + i)
+                        let v: Vec<u8> = et_val(round * 100u64 + i, 80u64)
+                        db.put(k.view_of(), v.view_of())?
+                    }
+                    db.flush()?
+                }
+                let st: Stats = db.stats()
+                assert st.level_counts[0u64] < 3u32
+                assert st.level_counts[1u64] + st.level_counts[2u64] + st.level_counts[3u64] + st.level_counts[4u64] > 0u32
+                let orig_v: Vec<u8> = db.get(b"key:0010")? ?? fail Error.Corrupt
+                let snap: Snapshot = db.snapshot()
+                let se: Option<Error> = try {
+                    db.put(b"key:0010", b"overwritten")?
+                    db.delete(b"key:0011")?
+                    db.compact_to_level(3u8)?
+                    assert db.stats().level_counts[3u64] >= 1u32
+                    let snap_v: Vec<u8> = db.get_at(b"key:0010", snap)? ?? fail Error.Corrupt
+                    assert std.bytes.eq(snap_v.view_of(), orig_v.view_of())
+                    assert db.get_at(b"key:0011", snap)? is Option.Some
+                    let snap_rows: Vec<Entry> = db.scan_at(.Some(b"key:0010"), .Some(b"key:0012"), snap)?
+                    assert snap_rows.len() == 2u64
+                    assert std.bytes.eq(snap_rows[0u64].value.view_of(), orig_v.view_of()) && std.bytes.eq(snap_rows[1u64].key.view_of(), b"key:0011")
+                    assert et_eq(mut db, b"key:0010", b"overwritten")? && !db.contains(b"key:0011")?
+                    db.put(b"key:0012", b"from-mem")?
+                    db.delete(b"key:0013")?
+                    let rows: Vec<Entry> = db.scan(.Some(b"key:0010"), .Some(b"key:0015"))?
+                    assert rows.len() == 3u64
+                    assert std.bytes.eq(rows[0u64].key.view_of(), b"key:0010") && std.bytes.eq(rows[0u64].value.view_of(), b"overwritten")
+                    assert std.bytes.eq(rows[1u64].key.view_of(), b"key:0012") && std.bytes.eq(rows[1u64].value.view_of(), b"from-mem")
+                    assert std.bytes.eq(rows[2u64].key.view_of(), b"key:0014")
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                rel_ok = et_release_ok(mut db, move snap)
+                if se is Option.Some(err) { fail err }
+                db.compact_to_level(3u8)?
+                db.fsck()?
+                mp = db.active_manifest_path()
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e1)?
+            assert rel_ok
+            let mb: Vec<u8> = std.sys.Fs.read(mp)?
+            std.sys.Fs.write(mp, et_flip_byte(mb.view_of(), 20u64))?
+            assert et_open_corrupt("/levels", opts)
+        }
+    }
+}
+
+priv fn et_blob_ref_body(key: [u8], vlen: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_OP_HDR_LEN + key.len + vlen)
+    b.push_byte(3u8)
+    b.push_u32_le(key.len.to_u32())
+    b.push_u32_le(vlen.to_u32())
+    if key.len > 0u64 { b.push_bytes(key) }
+    for i in 0u64..vlen { b.push_byte((i & 255u64).to_u8()) }
+    b
+}
+
+test "wal rejects external BlobRef WriteBatch while replaying internal BlobRef WAL frames" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let db: KvDb = KvDb.open("/blobref_reject")?
+            let e1: Option<Error> = try {
+                let good_ptr: std.bytes.Bytes = et_blob_ref_body(b"k", BLOB_PTR_LEN)
+                let bad_ptr: std.bytes.Bytes = et_blob_ref_body(b"k", BLOB_PTR_LEN - 1u64)
+                assert !wal_body_valid(good_ptr.view_of(), 1u32)
+                assert !wal_body_valid(bad_ptr.view_of(), 1u32)
+                // Internal WAL replay still accepts well-formed BlobRef (tag 3, 16B ptr) and rejects wrong length.
+                let f_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+                wal_encode_frame_into(good_ptr.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut f_ok)
+                assert wal_frame_at(f_ok.view_of(), 0u64) is Option.Some
+                let scan: WalScan = wal_scan_and_check(f_ok.view_of(), 0u64)?
+                assert scan.frame_count == 1u64 && !scan.had_torn_tail
+                let f_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+                wal_encode_frame_into(bad_ptr.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut f_bad)
+                assert wal_frame_at(f_bad.view_of(), 0u64) is Option.None
+                // External WriteBatch submission rejects forged tag == 3u8 before writing WAL/MemTable.
+                let forged: WriteBatch = WriteBatch { buf: good_ptr, op_count: 1u32 }
+                assert (try { db.write_batch(forged)?; false } catch { e => e is Error.KeyTooLarge })
+                assert db.count()? == 0u64 && !db.contains(b"k")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e1)?
+        }
+    }
+}
+
+test "WriteTx.put and delete enforce MAX_KEY_LEN eagerly without mutating staged state" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let max_key: Vec<u8> = et_val(7u64, MAX_KEY_LEN)
+            let big_key: Vec<u8> = et_val(9u64, MAX_KEY_LEN + 1u64)
+            let db: KvDb = KvDb.open("/tx_keylen")?
+            let tx: WriteTx = db.begin()
+            let stage_err: Option<Error> = try {
+                tx.put(b"ok", b"1")?
+                assert tx.op_count() == 1u32
+                let put_rej: bool = try { tx.put(big_key.view_of(), b"nope")?; false } catch { e => e is Error.KeyTooLarge }
+                assert put_rej && tx.op_count() == 1u32
+                let del_rej: bool = try { tx.delete(big_key.view_of())?; false } catch { e => e is Error.KeyTooLarge }
+                assert del_rej && tx.op_count() == 1u32
+                tx.put(max_key.view_of(), b"edge")?
+                assert tx.op_count() == 2u32
+                assert tx.get(max_key.view_of())? is Option.Some
+                tx.delete(max_key.view_of())?
+                assert tx.op_count() == 3u32
+                assert tx.get(max_key.view_of())? is Option.None
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            let db: KvDb = match stage_err {
+                Option.Some(e) => {
+                    et_close_res(tx.rollback(), Option<Error>.Some { value: e })?
+                    fail e
+                }
+                Option.None => match tx.commit() {
+                    TxOutcome.Committed { db: d } => d
+                    TxOutcome.RolledBack { db: d, fault } | TxOutcome.Failed { db: d, fault } => {
+                        et_close_res(move d, Option<Error>.Some { value: fault })?
+                        fail fault
+                    }
+                }
+            }
+            let e2: Option<Error> = try {
+                assert et_eq(mut db, b"ok", b"1")?
+                assert !db.contains(max_key.view_of())?
+                assert db.count()? == 1u64
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e2)?
+        }
+    }
+}
+
+test "write_batch_with supports Async, Ordered, and Stable durability modes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with("/dur", Config { durability: Durability.Stable })?
+            let e1: Option<Error> = try {
+                let ba: WriteBatch = WriteBatch.new(); ba.put(b"k_async", b"1")
+                let bo: WriteBatch = WriteBatch.new(); bo.put(b"k_ord", b"2")
+                let bs: WriteBatch = WriteBatch.new(); bs.put(b"k_stab", b"3")
+                db.write_batch_with(ba, Durability.Async)?
+                db.write_batch_with(bo, Durability.Ordered)?
+                db.write_batch_with(bs, Durability.Stable)?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e1)?
+            let db2: KvDb = KvDb.open("/dur")?
+            let e2: Option<Error> = try {
+                assert et_eq(mut db2, b"k_async", b"1")? && et_eq(mut db2, b"k_ord", b"2")? && et_eq(mut db2, b"k_stab", b"3")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db2, e2)?
+        }
+    }
+}
+
+
+test "adversarial WAL seq overflow, manifest bounds, huge BlobPtr scan, level_bytes, and blob_gc pct" {
+    // 1. Checksum-valid WAL frame with base_seq = u64::MAX must fail Error.Corrupt, never trap.
+    let wb: WriteBatch = WriteBatch.new()
+    wb.put(b"a", b"1"); wb.put(b"b", b"2")
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(wb.view_of(), wb.len(), 0xffff_ffff_ffff_ffffu64, ChecksumKind.Xxh64, mut frame)
+    let wr: Result<WalScan, Error> = try { Result.Ok { value: wal_scan_and_check(frame.view_of(), 0u64)? } }
+    catch { e => Result.Err { error: e } }
+    assert wr is Result.Err { error: Error.Corrupt }
+    // 2. Sealed MANIFEST with next_seq > MAX_SEQ + 1 or min_key > max_key must fail Error.Corrupt.
+    let bad_m: ManifestState = ManifestState.empty()
+    bad_m.version_id = 1u32; bad_m.next_seq = MAX_SEQ + 2u64; bad_m.flushed_seq = 1u64
+    let raw_m: Vec<u8> = encode_manifest(bad_m)
+    assert (try { { let _ = decode_manifest(raw_m.view_of(), 1u32)? }; false } catch { e => e is Error.Corrupt })
+    let inv_m: ManifestState = ManifestState.empty()
+    inv_m.version_id = 1u32; inv_m.next_seq = 10u64; inv_m.flushed_seq = 5u64
+    inv_m.levels[0u64].push(SstFileMeta {
+        id: 2u32, level: 0u8, file_size: 100u64, entries: 1u64, min_seq: 1u64, max_seq: 2u64,
+        min_key: owned_vec(b"z"), max_key: owned_vec(b"a"), seal: [0u8; 32],
+    })
+    let raw_inv: Vec<u8> = encode_manifest(inv_m)
+    assert (try { { let _ = decode_manifest(raw_inv.view_of(), 1u32)? }; false } catch { e => e is Error.Corrupt })
+    // 3. single_sst_collect must NOT pre-allocate 4 GiB for a corrupt BlobPtr before checking file bounds.
+    let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_PTR_LEN)
+    BlobPtr.encode_into(BlobPtr { file_id: 99u32, len: 0xffff_ffffu32, off: 16u64 }, mut pbuf)
+    sb.add(b"boom", 1u64, ValueKind.BlobRef, pbuf.view_of())?
+    let built: BuiltSst = SstBuilder.finish_built(move sb)
+    let built_meta: TableMeta = built.meta
+    let built_seal: [u8; 32] = built.seal
+    let built_raw: Vec<u8> = match BuiltSst.into_memory_bytes(move built) {
+        Option.Some { value } => value
+        Option.None => { assert false; Vec.new<u8>() }
+    }
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    tables.push_linear(OpenTable { id: 1u32, backing: backing_from_mem(move built_raw), meta: built_meta, bit_off: 0u64 })
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let sm: ManifestState = ManifestState.empty()
+    sm.levels[0u64].push(SstFileMeta {
+        id: 1u32, level: 0u8, file_size: 100u64, entries: 1u64, min_seq: 1u64, max_seq: 1u64,
+        min_key: owned_vec(b"boom"), max_key: owned_vec(b"boom"), seal: built_seal,
+    })
+    let sr: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(MemTable.new(), sm, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+    assert sr is Result.Err { error: Error.Corrupt }
+    // 4. Huge file_size sums in compaction saturate instead of trapping; huge block_size rejected.
+    let big_m: ManifestState = ManifestState.empty()
+    big_m.levels[1u64].push(SstFileMeta {
+        id: 2u32, level: 1u8, file_size: 0x9000_0000_0000_0000u64, entries: 1u64,
+        min_seq: 1u64, max_seq: 2u64, min_key: owned_vec(b"a"), max_key: owned_vec(b"b"), seal: [0u8; 32],
+    })
+    big_m.levels[1u64].push(SstFileMeta {
+        id: 3u32, level: 1u8, file_size: 0x9000_0000_0000_0000u64, entries: 1u64,
+        min_seq: 3u64, max_seq: 4u64, min_key: owned_vec(b"c"), max_key: owned_vec(b"d"), seal: [0u8; 32],
+    })
+    assert pick_level_compaction(big_m, Config {}) is Option.Some
+    assert (try { validate_db_options(Config { block_size: 0xffff_ffff_ffff_ffffu64 })?; false } catch { e => e is Error.InvalidOption })
+    // 5. blob_gc with min_dead_pct = u64::MAX does not overflow when tot > live_bytes.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let gopts: Config = Config { memtable_bytes: 2048u64, blob_threshold: 8u64, durability: Durability.Async, auto_compact: false }
+        let db: KvDb = KvDb.open_with("/gc_pct_ovf", gopts)?
+        let err: Option<Error> = try {
+            db.put(b"k1", b"0123456789abcdef")?
+            db.put(b"k2", b"0123456789abcdef")?
+            db.flush()?
+            db.delete(b"k1")?
+            db.flush()?
+            let dirty: bool = false
+            run_compact_all_tracked("/gc_pct_ovf", gopts, mut db.manifest, mut db.tables, 1, MAX_SEQ, db.backing_mode, mut dirty)?
+            assert db.blob_gc(0xffff_ffff_ffff_ffffu64)? == 0u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, err)?
+    }
+}
+
+test "TableBacking.from_map owns linear std.ReadMap and consumes it deterministically on close" {
+    provide { std.sys.Fs.Empty, Arena } {
+        let tb: TableBacking = backing_from_map(std.ReadMap.empty())
+        let is_mapped: bool = !backing_is_pread(tb) && backing_len(tb) == 0u64
+        let bad_footer: bool = match (try sst_parse_footer(tb)) {
+            Result.Err { error: Error.Corrupt } => true
+            _ => false
+        }
+        let closed_ok: bool = (try backing_close(move tb)).is_ok()
+        assert is_mapped && bad_footer && closed_ok
+    }
+}
+
+priv fn exercise_slice_backing_pure(move b: TableBacking, raw: [u8]) -> std.Result<bool, TableBacking> fails { Error } {
+    let ok: std.Result<bool, Error> = try {
+        let total: u64 = raw.len()
+        if backing_len(b) != total || backing_is_pread(b) { fail Error.Corrupt }
+        let .Some(whole) = backing_as_slice(b) else { fail Error.Corrupt }
+        if !std.bytes.eq(whole, raw) { fail Error.Corrupt }
+        let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+        backing_read_exact_slice(b, 2u64, 5u64, mut dst)?
+        let read_ok: bool = std.bytes.eq(dst.view_of(), raw[2u64..7u64])
+        backing_read_exact_slice(b, total, 0u64, mut dst)?
+        let empty_ok: bool = dst.len() == 0u64
+        let h: std.hash.Xxh64 = xxh64_new()
+        backing_read_exact_xxh64_slice(b, 1u64, 6u64, mut dst, mut h)?
+        let xxh_ok: bool = std.bytes.eq(dst.view_of(), raw[1u64..7u64])
+            && h.finish() == xxh64(raw[1u64..7u64])
+            && backing_xxh64_range_slice(b, 1u64, 6u64)? == xxh64(raw[1u64..7u64])
+            && backing_xxh64_range_slice(b, total, 0u64)? == xxh64(b"")
+        let le_ok: bool = backing_read_le_slice(b, 0u64, 1u64)? == raw[0u64].to_u64()
+            && backing_read_le_slice(b, 0u64, 2u64)? == std.bytes.load_u16_le(raw, 0u64).to_u64()
+            && backing_read_le_slice(b, 0u64, 4u64)? == std.bytes.load_u32_le(raw, 0u64).to_u64()
+            && backing_read_le_slice(b, 0u64, 8u64)? == std.bytes.load_u64_le(raw, 0u64)
+            && backing_read_le_slice(b, 1u64, 3u64)? == (raw[1u64].to_u64() | (raw[2u64].to_u64() << 8u64) | (raw[3u64].to_u64() << 16u64))
+        let cmp_ok: bool = (backing_cmp_bytes_slice(b, 2u64, 4u64, raw[2u64..6u64])? is std.Ordering.Equal)
+            && (backing_cmp_bytes_slice(b, 2u64, 3u64, raw[2u64..6u64])? is std.Ordering.Less)
+            && (backing_cmp_bytes_slice(b, 2u64, 5u64, raw[2u64..6u64])? is std.Ordering.Greater)
+        let b3: std.hash.Blake3 = std.hash.Blake3.derive_key("kv.pure.test")
+        backing_blake3_update_slice(b, 0u64, total, mut b3)?
+        let want_b3: std.hash.Blake3 = std.hash.Blake3.derive_key("kv.pure.test")
+        want_b3.update(raw)
+        let want_b3_out: [u8; 32] = want_b3.finish()
+        let dom_out: [u8; 32] = backing_blake3_domain_slice(b, "kv.pure.test", total)?
+        let want_seal: std.hash.Blake3 = std.hash.Blake3.derive_key(SST_SEAL_DOMAIN)
+        want_seal.update(raw[0u64..total - 1u64])
+        let seal_out: [u8; 32] = backing_blake3_seal_slice(b, total - 1u64)?
+        let b3_ok: bool = std.crypto.ct_eq(b3.finish(), want_b3_out)
+            && std.crypto.ct_eq(dom_out, want_b3_out)
+            && std.crypto.ct_eq(seal_out, want_seal.finish())
+        // OOB and invalid-width checks clear `dst` and fail `Corrupt`.
+        dst.push_bytes(b"stale")
+        let oob_read: bool = (try backing_read_exact_slice(b, total, 1u64, mut dst)) is Result.Err { error: Error.Corrupt } && dst.len() == 0u64
+        dst.push_bytes(b"stale")
+        let oob_xxh_read: bool = (try backing_read_exact_xxh64_slice(b, total, 1u64, mut dst, mut h)) is Result.Err { error: Error.Corrupt } && dst.len() == 0u64
+        let bad_w0: bool = (try backing_read_le_slice(b, 0u64, 0u64)) is Result.Err { error: Error.Corrupt }
+        let bad_w9: bool = (try backing_read_le_slice(b, 0u64, 9u64)) is Result.Err { error: Error.Corrupt }
+        let oob_le: bool = (try backing_read_le_slice(b, total - 3u64, 4u64)) is Result.Err { error: Error.Corrupt }
+        let oob_cmp: bool = (try backing_cmp_bytes_slice(b, total, 1u64, b"")) is Result.Err { error: Error.Corrupt }
+        let oob_b3: bool = (try backing_blake3_update_slice(b, total, 1u64, mut b3)) is Result.Err { error: Error.Corrupt }
+        let oob_xxh: bool = (try backing_xxh64_range_slice(b, total, 1u64)) is Result.Err { error: Error.Corrupt }
+        let err_ok: bool = oob_read && oob_xxh_read && bad_w0 && bad_w9 && oob_le && oob_cmp && oob_b3 && oob_xxh
+        .Ok(read_ok && empty_ok && xxh_ok && le_ok && cmp_ok && b3_ok && err_ok)
+    } catch { e => .Err(e) }
+    match backing_close_slice(move b)? {
+        .Ok(_) => match ok {
+            .Ok(v) => .Ok(v)
+            .Err(e) => fail e
+        }
+        .Err(unclosed) => .Err(unclosed)
+    }
+}
+
+priv fn exercise_mem_backing_pure(raw: [u8]) -> std.Result<bool, TableBacking> fails { Error } {
+    exercise_slice_backing_pure(backing_from_mem(owned_vec(raw)), raw)?
+}
+
+priv fn exercise_mapped_backing_pure(raw: [u8]) -> std.Result<bool, TableBacking> fails { Error } {
+    exercise_slice_backing_pure(backing_from_map(std.ReadMap.from_vec(owned_vec(raw))), raw)?
+}
+
+priv fn close_empty_map_pure() -> std.Result<bool, TableBacking> fails { Error } {
+    let tb: TableBacking = backing_from_map(std.ReadMap.empty())
+    let empty_ok: bool = backing_len(tb) == 0u64 && !backing_is_pread(tb) && (backing_as_slice(tb) is .Some(s) && s.len() == 0u64)
+    match backing_close_slice(move tb)? {
+        .Ok(_) => .Ok(empty_ok)
+        .Err(unclosed) => .Err(unclosed)
+    }
+}
+
+test "reads, compares, hashes, and closes Mem and Mapped TableBacking without Fs" {
+    let raw: [u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08abcdef"
+    match exercise_mem_backing_pure(raw)? {
+        .Ok(ok) => assert ok
+        .Err(unclosed) => { provide { std.sys.MemFs } { let _ = (try backing_close(move unclosed)).ok() }; assert false }
+    }
+    match exercise_mapped_backing_pure(raw)? {
+        .Ok(ok) => assert ok
+        .Err(unclosed) => { provide { std.sys.MemFs } { let _ = (try backing_close(move unclosed)).ok() }; assert false }
+    }
+    match close_empty_map_pure()? {
+        .Ok(ok) => assert ok
+        .Err(unclosed) => { provide { std.sys.MemFs } { let _ = (try backing_close(move unclosed)).ok() }; assert false }
+    }
+    // Pread rejects every slice-only operation cleanly and returns itself unconsumed from close_slice.
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/pread_slice.bin", owned_vec(raw))?
+        let pre: TableBacking = open_pread_backing("/pread_slice.bin")?
+        let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+        let h: std.hash.Xxh64 = xxh64_new()
+        let b3: std.hash.Blake3 = std.hash.Blake3.new()
+        let no_slice: bool = backing_is_pread(pre) && (backing_as_slice(pre) is .None)
+        dst.push_bytes(b"stale")
+        let r_io: bool = (try backing_read_exact_slice(pre, 0u64, 0u64, mut dst)) is Result.Err { error: Error.Io } && dst.len() == 0u64
+        let r_oob: bool = (try backing_read_exact_slice(pre, raw.len(), 1u64, mut dst)) is Result.Err { error: Error.Corrupt }
+        dst.push_bytes(b"stale")
+        let rx_io: bool = (try backing_read_exact_xxh64_slice(pre, 0u64, 4u64, mut dst, mut h)) is Result.Err { error: Error.Io } && dst.len() == 0u64
+        let le_io: bool = (try backing_read_le_slice(pre, 0u64, 4u64)) is Result.Err { error: Error.Io }
+        let cmp_io: bool = (try backing_cmp_bytes_slice(pre, 0u64, 4u64, raw[0u64..4u64])) is Result.Err { error: Error.Io }
+        let b3_io: bool = (try backing_blake3_update_slice(pre, 0u64, 4u64, mut b3)) is Result.Err { error: Error.Io }
+        let dom_io: bool = (try backing_blake3_domain_slice(pre, "kv.pure.test", 4u64)) is Result.Err { error: Error.Io }
+        let seal_io: bool = (try backing_blake3_seal_slice(pre, 4u64)) is Result.Err { error: Error.Io }
+        let xxh_io: bool = (try backing_xxh64_range_slice(pre, 0u64, 4u64)) is Result.Err { error: Error.Io }
+        let pre_ok: bool = no_slice && r_io && r_oob && rx_io && le_io && cmp_io && b3_io && dom_io && seal_io && xxh_io
+        let kept_ok: bool = match backing_close_slice(move pre)? {
+            .Ok(_) => false
+            .Err(rest) => {
+                let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+                let readable: bool = match (try backing_read_le(rest, 0u64, 4u64, mut scratch)) {
+                    Result.Ok { value } => value == std.bytes.load_u32_le(raw, 0u64).to_u64()
+                    Result.Err { .. } => false
+                }
+                let closed: bool = (try backing_close(move rest)).is_ok()
+                readable && closed
+            }
+        }
+        assert pre_ok && kept_ok
+    }
+}
+
+test "leveled compaction never drops dst_level tombstones overlapping lower levels (no zombie resurrection)" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let opts: Config = Config {
+            l0_trigger: 1u32, l1_max_bytes: 1_000_000u64, level_ratio: 2u64,
+            target_file_bytes: 1_000_000u64, blob_threshold: 0u64, auto_compact: false,
+        }
+        // High-side overhang: L2=[p..z], L1=[k..z] with Delete(z), L0=[a..m] overlaps L1 only.
+        let db: KvDb = KvDb.open_with("/zombie_hi", opts)?
+        let e1: Option<Error> = try {
+            db.put(b"p", b"live_p")?
+            db.put(b"z", b"RESURRECTED")?
+            db.compact_to_level(2u8)?
+            db.put(b"k", b"live_k")?
+            db.delete(b"z")?
+            db.flush()?
+            assert db.compact_step()?
+            assert db.stats().level_counts[1u64] == 1u32 && db.stats().level_counts[2u64] == 1u32
+            db.put(b"a", b"live_a")?
+            db.put(b"m", b"live_m")?
+            db.flush()?
+            assert db.compact_step()?
+            assert !db.contains(b"z")?
+            assert et_eq(mut db, b"a", b"live_a")? && et_eq(mut db, b"k", b"live_k")? && et_eq(mut db, b"m", b"live_m")? && et_eq(mut db, b"p", b"live_p")?
+            assert db.scan(.None, .None)?.len() == 4u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        // Low-side overhang: L2=[a..c], L1=[a..m] with Delete(a), L0=[k..z] overlaps L1 only.
+        let db2: KvDb = KvDb.open_with("/zombie_lo", opts)?
+        let e2: Option<Error> = try {
+            db2.put(b"a", b"RESURRECTED")?
+            db2.put(b"c", b"live_c")?
+            db2.compact_to_level(2u8)?
+            db2.delete(b"a")?
+            db2.put(b"m", b"live_m")?
+            db2.flush()?
+            assert db2.compact_step()?
+            db2.put(b"k", b"live_k")?
+            db2.put(b"z", b"live_z")?
+            db2.flush()?
+            assert db2.compact_step()?
+            assert !db2.contains(b"a")?
+            assert db2.scan(.None, .None)?.len() == 4u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db2, e2)?
+    }
+}
+
+test "MemTable get_at clamps snap_seq > MAX_SEQ consistently with SST; empty and 65535B keys round-trip across reopen" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let max_k: Vec<u8> = et_val(5u64, MAX_KEY_LEN)
+        let db: KvDb = KvDb.open_with("/seq_edges", Config { auto_compact: false, blob_threshold: 0u64 })?
+        let e1: Option<Error> = try {
+            db.put(b"", b"")?
+            db.put(b"alpha", b"beta")?
+            db.put(max_k.view_of(), b"maxval")?
+            assert db_get_at_seq(mut db, b"alpha", MAX_SEQ + 1u64)? is Option.Some
+            assert db_get_at_seq(mut db, b"alpha", 0xffff_ffff_ffff_ffffu64)? is Option.Some
+            assert db_get_at_seq(mut db, b"alpha", 0u64)? is Option.None
+            assert et_eq(mut db, b"", b"")?
+            db.flush()?
+            assert db_get_at_seq(mut db, b"alpha", MAX_SEQ + 1u64)? is Option.Some
+            assert db_get_at_seq(mut db, b"alpha", 0xffff_ffff_ffff_ffffu64)? is Option.Some
+            assert et_eq(mut db, b"", b"")?
+            assert et_eq(mut db, max_k.view_of(), b"maxval")?
+            let rows: Vec<Entry> = db.scan(.None, .None)?
+            assert rows.len() == 3u64 && rows[0u64].key.len() == 0u64 && rows[0u64].value.len() == 0u64 && rows[2u64].key.len() == MAX_KEY_LEN
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+        let db2: KvDb = KvDb.open_with("/seq_edges", Config { verify_on_open: VerifyMode.Full })?
+        let e2: Option<Error> = try {
+            assert et_eq(mut db2, b"", b"")? && et_eq(mut db2, b"alpha", b"beta")?
+            assert et_eq(mut db2, max_k.view_of(), b"maxval")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db2, e2)?
+    }
+}
+
+test "WAL rejects empty/zero-seq/overlapping-seq frames, huge lengths, zeroed file, and survives every truncation offset" {
+    let wb: WriteBatch = WriteBatch.new()
+    wb.put(b"a", b"1"); wb.put(b"b", b"2")
+    let f_zero_seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(wb.view_of(), wb.len(), 0u64, ChecksumKind.Xxh64, mut f_zero_seq)
+    assert (try { { let _ = wal_scan_and_check(f_zero_seq.view_of(), 0u64)? }; false } catch { e => e is Error.Corrupt })
+
+    let f_empty_ops: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(b"", 0u32, 1u64, ChecksumKind.Xxh64, mut f_empty_ops)
+    assert (try { { let _ = wal_scan_and_check(f_empty_ops.view_of(), 0u64)? }; false } catch { e => e is Error.Corrupt })
+
+    // Overlapping/duplicate sequence ranges across two checksum-valid frames must fail Corrupt (never wedge flush).
+    let f1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    {
+        wal_encode_frame_into(wb.view_of(), 2u32, 1u64, ChecksumKind.Xxh64, mut f1)
+        wal_encode_frame_into(wb.view_of(), 2u32, 2u64, ChecksumKind.Xxh64, mut f2)
+        f1.push_bytes(f2.view_of())
+    }
+    assert (try { { let _ = wal_scan_and_check(f1.view_of(), 0u64)? }; false } catch { e => e is Error.Corrupt })
+
+    // Zeroed WAL and huge body_len (0xFFFF_FFFF_FFFF_FFFF) fail cleanly without OOM.
+    // A zeroed tail is what a lost first append leaves: torn, cut to nothing. One stray non-zero
+    // byte in it is not something a crash writes, so that is damage.
+    let zeros: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let zscan: WalScan = wal_scan_and_check(zeros.view_of(), 0u64)?
+    assert zscan.frame_count == 0u64 && zscan.had_torn_tail && zscan.valid_end == 0u64
+    zeros[40u64] = 1u8
+    assert (try { { let _ = wal_scan_and_check(zeros.view_of(), 0u64)? }; false } catch { e => e is Error.Corrupt })
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    bomb.push_bytes(WAL_MAGIC); bomb.push_u16_le(WAL_VERSION); bomb.push_u16_le(0u16)
+    bomb.push_u64_le(0xffff_ffff_ffff_ffffu64); bomb.push_u64_le(1u64); bomb.push_u32_le(1u32)
+    let hcrc: u32 = (xxh64(bomb.view_range(0u64, 28u64)) & 0xffff_ffffu64).to_u32()
+    bomb.push_u32_le(hcrc)
+    assert wal_frame_at(bomb.view_of(), 0u64) is Option.None
+
+    // Truncating a 2-frame WAL at EVERY single byte offset never crashes and recovers 0, 1, or 2 whole frames.
+    let two: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fb2: std.bytes.Bytes = std.bytes.Bytes.new()
+    {
+        wal_encode_frame_into(wb.view_of(), 2u32, 1u64, ChecksumKind.Xxh64, mut two)
+        let frame0_end: u64 = two.len()
+        wal_encode_frame_into(wb.view_of(), 2u32, 3u64, ChecksumKind.Xxh64, mut fb2)
+        two.push_bytes(fb2.view_of())
+        let full: [u8] = two.view_of()
+        for cut in 0u64..(full.len + 1u64) {
+            let sc: WalScan = wal_scan_and_check(full[0u64..cut], 0u64)?
+            let (want_frames, want_end): (u64, u64) = if cut < frame0_end {
+                (0u64, 0u64)
+            } else if cut < full.len {
+                (1u64, frame0_end)
+            } else {
+                (2u64, full.len)
+            }
+            assert sc.frame_count == want_frames && sc.valid_end == want_end && sc.had_torn_tail == (want_end < cut)
+        }
+        // Flipping any byte in frame 0 (while frame 1 remains intact) refuses mid-log corruption.
+        let Option.Some(first) = wal_frame_at(full, 0u64) else { fail Error.Corrupt }
+        for pos in 0u64..first.end {
+            let bad: Vec<u8> = owned_vec(full)
+            bad[pos] = bad[pos] ^ 0x80u8
+            assert (try { let _ = wal_scan_and_check(bad.view_of(), 0u64)? ; false } catch { e => e is Error.Corrupt })
+        }
+    }
+}
+
+test "manifest_sweep_orphans reports Io when the directory listing fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let st: ManifestState = ManifestState.empty()
+        let reported: bool = try { manifest_sweep_orphans("/no-such-dir", st)?; false }
+            catch { Error.Io => true, other => { let _ = other; false } }
+        assert reported
+    }
+}
+
+test "manifest invariants, orphan future WAL sweep, Fast-mode size/count checks, write_group overflow, options, and mem BlobRef GC" {
+    // 1. Sealed manifests violating next_file_id, duplicate IDs, zero entries, or L1 disjoint order fail Corrupt.
+    let m_nf: ManifestState = ManifestState.empty()
+    m_nf.version_id = 5u32; m_nf.next_file_id = 5u32
+    let r_nf: Vec<u8> = encode_manifest(m_nf)
+    assert (try { { let _ = decode_manifest(r_nf.view_of(), 5u32)? }; false } catch { e => e is Error.Corrupt })
+
+    let m_dup: ManifestState = ManifestState.empty()
+    m_dup.version_id = 2u32; m_dup.next_file_id = 10u32; m_dup.next_seq = 10u64; m_dup.flushed_seq = 5u64
+    let s1: SstFileMeta = SstFileMeta { id: 3u32, level: 0u8, file_size: SST_FOOTER_LEN, entries: 1u64, min_seq: 1u64, max_seq: 1u64, min_key: owned_vec(b"a"), max_key: owned_vec(b"a"), seal: [0u8; 32] }
+    m_dup.levels[0u64].push(dup_sst_meta(s1)); m_dup.levels[0u64].push(s1)
+    let r_dup: Vec<u8> = encode_manifest(m_dup)
+    assert (try { { let _ = decode_manifest(r_dup.view_of(), 2u32)? }; false } catch { e => e is Error.Corrupt })
+
+    let m_ovl: ManifestState = ManifestState.empty()
+    m_ovl.version_id = 2u32; m_ovl.next_file_id = 10u32; m_ovl.next_seq = 10u64; m_ovl.flushed_seq = 5u64
+    m_ovl.levels[1u64].push(SstFileMeta { id: 3u32, level: 1u8, file_size: SST_FOOTER_LEN, entries: 1u64, min_seq: 1u64, max_seq: 1u64, min_key: owned_vec(b"a"), max_key: owned_vec(b"m"), seal: [0u8; 32] })
+    m_ovl.levels[1u64].push(SstFileMeta { id: 4u32, level: 1u8, file_size: SST_FOOTER_LEN, entries: 1u64, min_seq: 2u64, max_seq: 2u64, min_key: owned_vec(b"m"), max_key: owned_vec(b"z"), seal: [0u8; 32] })
+    let r_ovl: Vec<u8> = encode_manifest(m_ovl)
+    assert (try { { let _ = decode_manifest(r_ovl.view_of(), 2u32)? }; false } catch { e => e is Error.Corrupt })
+
+    // 2. Options validation rejects OOM bits_per_key and zero size knobs.
+    assert (try { validate_db_options(Config { bits_per_key: 0xffff_ffffu32 })?; false } catch { e => e is Error.InvalidOption })
+    assert (try { validate_db_options(Config { target_file_bytes: 0u64 })?; false } catch { e => e is Error.InvalidOption })
+    assert (try { validate_db_options(Config { blob_file_max_bytes: 0u64 })?; false } catch { e => e is Error.InvalidOption })
+    assert (try { validate_db_options(Config { l1_max_bytes: 0u64 })?; false } catch { e => e is Error.InvalidOption })
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db: KvDb = KvDb.open_with("/inv_dir", Config { blob_threshold: 8u64, auto_compact: false, verify_on_open: VerifyMode.Fast })?
+        let blob_id: u32 = 0u32
+        let e1: Option<Error> = try {
+            // 3. write_group rejects u32 op_count overflow cleanly without trapping.
+            let fake_a: WriteBatch = WriteBatch { buf: std.bytes.Bytes.new(), op_count: 0xffff_ffffu32 }
+            let fake_b: WriteBatch = WriteBatch { buf: std.bytes.Bytes.new(), op_count: 1u32 }
+            let grp: Vec<WriteBatch> = [fake_a, fake_b]
+            assert (try { db.write_group(grp.view_of(), Durability.Async)?; false } catch { e => e is Error.Exhausted })
+
+            db.put(b"bk", b"0123456789abcdef")?
+            db.flush()?
+            blob_id = db.manifest.blobs[0u64].id
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        // 4. Orphan future WAL (id > st.wal_id) is swept on reopen.
+        let orphan_wal: str = wal_file_path("/inv_dir", 999u32)
+        std.sys.Fs.write(orphan_wal, [1u8, 2u8])?
+        let db2: KvDb = KvDb.open_with("/inv_dir", Config { blob_threshold: 8u64, verify_on_open: VerifyMode.Fast })?
+        et_close_res(move db2, Option<Error>.None)?
+        assert !std.sys.Fs.exists(orphan_wal)?
+
+        // 5. VerifyMode.Fast catches corrupt blob trailer record_count without Full BLAKE3 hashing.
+        let bp: str = blob_file_path("/inv_dir", blob_id)
+        let raw_b: Vec<u8> = std.sys.Fs.read(bp)?
+        let cnt_off: u64 = raw_b.len() - BLOB_TRAILER_LEN + 8u64
+        raw_b[cnt_off] = raw_b[cnt_off] ^ 1u8
+        std.sys.Fs.write(bp, raw_b)?
+        assert et_open_corrupt("/inv_dir", Config { verify_on_open: VerifyMode.Fast })
+    }
+}
+
+test "missing CURRENT refuses open as Corrupt without sweeping MANIFEST, SST, blob, or WAL files" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/no_current_wipe"
+        let opts: Config = Config { blob_threshold: 16u64, auto_compact: false, verify_on_open: VerifyMode.Fast }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let sst_path: str = ""
+        let blob_path: str = ""
+        let man_path: str = ""
+        let wal_path: str = ""
+        let e1: Option<Error> = try {
+            db.put(b"small", b"val")?
+            db.put(b"large", b"0123456789abcdef_large_payload")?
+            db.flush()?
+            db.put(b"unflushed", b"wal_only")?
+            sst_path = sst_file_path(dir, db.manifest.levels[0u64][0u64].id)
+            blob_path = blob_file_path(dir, db.manifest.blobs[0u64].id)
+            man_path = db.active_manifest_path()
+            wal_path = db.active_wal_path()
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        let sst_before: Vec<u8> = std.sys.Fs.read(sst_path)?
+        let blob_before: Vec<u8> = std.sys.Fs.read(blob_path)?
+        let man_before: Vec<u8> = std.sys.Fs.read(man_path)?
+        let wal_before: Vec<u8> = std.sys.Fs.read(wal_path)?
+
+        // Delete CURRENT: open must refuse with Error.Corrupt in both Fast and Full modes
+        // and leave every existing MANIFEST, SST, blob, and WAL file completely untouched!
+        std.sys.Fs.remove(current_file_path(dir))?
+        assert et_open_corrupt(dir, Config { verify_on_open: VerifyMode.Fast })
+        assert et_open_corrupt(dir, Config { verify_on_open: VerifyMode.Full })
+        assert !std.sys.Fs.exists(current_file_path(dir))?
+        let sst_after: Vec<u8> = std.sys.Fs.read(sst_path)?
+        let blob_after: Vec<u8> = std.sys.Fs.read(blob_path)?
+        let man_after: Vec<u8> = std.sys.Fs.read(man_path)?
+        let wal_after: Vec<u8> = std.sys.Fs.read(wal_path)?
+        assert std.bytes.eq(sst_after.view_of(), sst_before.view_of())
+        assert std.bytes.eq(blob_after.view_of(), blob_before.view_of())
+        assert std.bytes.eq(man_after.view_of(), man_before.view_of())
+        assert std.bytes.eq(wal_after.view_of(), wal_before.view_of())
+
+        // Even a WAL-only directory without SST/MANIFEST must refuse open if CURRENT is missing.
+        std.sys.Fs.make_dir_all("/wal_only_orphan")?
+        std.sys.Fs.write(wal_file_path("/wal_only_orphan", 1u32), wal_before)?
+        assert et_open_corrupt("/wal_only_orphan", opts)
+        assert std.sys.Fs.exists(wal_file_path("/wal_only_orphan", 1u32))?
+    }
+}
+
+test "1-byte bit-rot in SST fanout, block index, fence keys, or bloom filter fails Corrupt under VerifyMode.Fast" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/fast_index_bitrot"
+        let opts: Config = Config {
+            block_size: 128u64, auto_compact: false, verify_on_open: VerifyMode.Fast,
+        }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let sp: str = ""
+        let meta: TableMeta = TableMeta {
+            entries: 0u64, min_seq: 0u64, max_seq: 0u64, block_count: 0u32, filter_blocks: 0u32,
+            filter_off: 0u64, index_off: 0u64, file_len: 0u64, checksum: ChecksumKind.Xxh64,
+            compression: CompressionKind.None, has_split_key: false, meta_crc: 0u64, seal: [0u8; 32],
+        }
+        let e1: Option<Error> = try {
+            for i in 0u64..40u64 {
+                let k: Vec<u8> = et_key("idx_", i)
+                let v: Vec<u8> = et_val(i + 1u64, 28u64)
+                db.put(k.view_of(), v.view_of())?
+            }
+            db.flush()?
+            sp = sst_file_path(dir, db.manifest.levels[0u64][0u64].id)
+            meta = db.tables.view_linear()[0u64].meta
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        let clean_sst: Vec<u8> = std.sys.Fs.read(sp)?
+        let fence_off: u64 = meta.index_off + FANOUT_BYTES + meta.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
+        let probe_offsets: [u64; 5] = [
+            meta.filter_off + 7u64,
+            meta.index_off + (105u64 * 4u64),
+            meta.index_off + FANOUT_BYTES + 2u64,
+            meta.index_off + FANOUT_BYTES + 20u64,
+            fence_off + 4u64,
+        ]
+        for p_i in 0u64..5u64 {
+            let corrupted: Vec<u8> = et_flip_byte(clean_sst.view_of(), probe_offsets[p_i])
+            std.sys.Fs.write(sp, corrupted)?
+            // Standalone Pread SstReader under VerifyMode.Fast must fail Corrupt immediately.
+            let pre_res: Result<SstReader, Error> = try {
+                Result<SstReader, Error>.Ok { value: SstReader.open_pread(sp, VerifyMode.Fast)? }
+            } catch { e => Result<SstReader, Error>.Err { error: e } }
+            let pre_bad: bool = match pre_res {
+                Result.Ok { value: r } => { let _ = (try SstReader.close(move r)).ok(); false }
+                Result.Err { error } => error is Error.Corrupt
+            }
+            assert pre_bad
+            // KvDb.open under VerifyMode.Fast must fail Corrupt immediately (never returning None on get).
+            assert et_open_corrupt(dir, opts)
+        }
+        std.sys.Fs.write(sp, clean_sst)?
+        let db_ok: KvDb = KvDb.open_with(dir, opts)?
+        let e2: Option<Error> = try {
+            assert db_ok.get(b"idx_0017")? is Option.Some
+            db_ok.fsck()?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db_ok, e2)?
+
+        // Verify chunked Pread backing_xxh64_range matches xxh64 across > 64 KiB boundaries.
+        let big: Vec<u8> = et_val(99u64, 131_107u64)
+        std.sys.Fs.write("/big_xxh.bin", owned_vec(big.view_of()))?
+        let tb: TableBacking = open_pread_backing("/big_xxh.bin")?
+        let h_ok: bool = false
+        let h_err: Option<Error> = try {
+            let a: bool = backing_xxh64_range(tb, 0u64, 0u64)? == xxh64(b"")
+            let b: bool = backing_xxh64_range(tb, 5u64, 65_536u64)? == xxh64(big.view_of()[5u64..65_541u64])
+            let c: bool = backing_xxh64_range(tb, 11u64, 131_090u64)? == xxh64(big.view_of()[11u64..131_101u64])
+            h_ok = a && b && c
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        let _ = (try backing_close(move tb)).ok()
+        if h_err is Option.Some(e) { fail e }
+        assert h_ok
+    }
+}
+
+test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewinds next_seq" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // 1. Unflushed DB with 21 writes (next_seq = 22): truncating active WAL to 0 bytes must fail Corrupt (never rewind 22 -> 1!).
+        let dir1: str = "/wal_zero_unflushed"
+        let db1: KvDb = KvDb.open(dir1)?
+        let wp1: str = ""
+        let e1: Option<Error> = try {
+            for i in 0u64..21u64 {
+                let k: Vec<u8> = et_key("w_", i)
+                db1.put(k.view_of(), b"durable")?
+            }
+            assert db1.stats().next_seq == 22u64
+            wp1 = db1.active_wal_path()
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db1, e1)?
+
+        let saved_wal1: Vec<u8> = std.sys.Fs.read(wp1)?
+        std.sys.Fs.write(wp1, [])?
+        assert et_open_corrupt(dir1, Config { verify_on_open: VerifyMode.Fast })
+        assert et_open_corrupt(dir1, Config { verify_on_open: VerifyMode.Full })
+
+        // Deleting active WAL on an existing DB also fails Corrupt instead of recreating an empty WAL.
+        std.sys.Fs.remove(wp1)?
+        assert et_open_corrupt(dir1, Config { verify_on_open: VerifyMode.Fast })
+
+        // Restoring the intact WAL recovers all 21 writes and next_seq == 22.
+        std.sys.Fs.write(wp1, saved_wal1)?
+        let db1_ok: KvDb = KvDb.open(dir1)?
+        let e1_ok: Option<Error> = try {
+            assert db1_ok.stats().next_seq == 22u64 && db1_ok.count()? == 21u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db1_ok, e1_ok)?
+
+        // 2. Manifest with next_seq = 22 > flushed_seq + 1 (committed during compaction while MemTable holds 11..=21):
+        // even truncating active WAL back to a valid 32-byte segment header must fail Corrupt so next_seq never rewinds!
+        let dir2: str = "/wal_manifest_seq_floor"
+        let opts2: Config = Config { l0_trigger: 2u32, auto_compact: false }
+        let db2: KvDb = KvDb.open_with(dir2, opts2)?
+        let wp2: str = ""
+        let wid2: u32 = 0u32
+        let fseq2: u64 = 0u64
+        let e2: Option<Error> = try {
+            for i in 0u64..5u64 { let k: Vec<u8> = et_key("a_", i); db2.put(k.view_of(), b"v1")? }
+            db2.flush()?
+            for i in 0u64..5u64 { let k: Vec<u8> = et_key("b_", i); db2.put(k.view_of(), b"v2")? }
+            db2.flush()?
+            assert db2.stats().flushed_seq == 10u64 && db2.stats().next_seq == 11u64
+            for i in 0u64..11u64 { let k: Vec<u8> = et_key("m_", i); db2.put(k.view_of(), b"mem")? }
+            assert db2.stats().next_seq == 22u64
+            // compact_step commits MANIFEST with next_seq = 22 and flushed_seq = 10 while WAL holds 11..=21.
+            assert db2.compact_step()?
+            wp2 = db2.active_wal_path()
+            wid2 = db2.stats().wal_id
+            fseq2 = db2.stats().flushed_seq
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db2, e2)?
+
+        // Truncating to 0 bytes OR replacing with a header-only WAL (missing sequences 11..=21) must fail Corrupt!
+        std.sys.Fs.write(wp2, [])?
+        assert et_open_corrupt(dir2, opts2)
+        std.sys.Fs.write(wp2, wal_encode_seg_header(wid2, fseq2 + 1u64))?
+        assert et_open_corrupt(dir2, opts2)
+    }
+}
+
+priv fn setup_compact_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for i in 0..4 {
+        let k = et_key("s1_", i)
+        db.put(k.view_of(), b"flushed_v1")?
+    }
+    db.flush()?
+    for i in 0..4 {
+        let k = et_key("s2_", i)
+        db.put(k.view_of(), b"flushed_v2")?
+    }
+    db.flush()?
+    if db.wal.needs_stable_sync() { return .Some("setup:flush_needs_sync") }
+
+    let b1 = WriteBatch.new()
+    b1.put(b"async_single", b"v_single")
+    db.write_batch_with(b1, .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_single_clean") }
+
+    let g1 = WriteBatch.new()
+    g1.put(b"async_grp_1", b"vg1")
+    let g2 = WriteBatch.new()
+    g2.put(b"async_grp_2", b"vg2")
+    db.write_group([g1, g2], .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_group_clean") }
+
+    if !db.compact_step()? { return .Some("setup:compact_noop") }
+    if db.wal.needs_stable_sync() { return .Some("setup:post_compact_needs_sync") }
+    return .None
+}
+
+priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> bool needs { std.sim.Disk } {
+    let opts: Config = Config {
+        l0_trigger: 2u32,
+        durability: base_dur,
+        verify_on_open: VerifyMode.Full,
+        auto_compact: false,
+    }
+    let dir: str = "/a16_compact"
+    let failed_stage: Option<str> = .None
+    let setup_error: Option<Error> = .None
+    provide { std.sys.SimFs } {
+        try {
+            let db = KvDb.open_with(dir, opts)?
+            let e: Option<Error> = .None
+            try {
+                failed_stage = setup_compact_crash(mut db)?
+            } catch { err => { e = .Some(err) } }
+            et_close_res(move db, e)?
+        } catch { err => {
+            setup_error = .Some(err)
+            if failed_stage is .None { failed_stage = .Some("setup:error") }
+        } }
+    }
+    if failed_stage is .Some(stage) {
+        t.show("stage", stage)
+        if setup_error is .Some(err) { t.show("error", err) }
+        return false
+    }
+    std.sim.Disk.crash_from(mut t)
+    provide { std.sys.SimFs } {
+        let reopened: Result<bool, Error> = try {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let ok: bool = false
+            let e: Option<Error> = try {
+                db.fsck()?
+                ok = et_eq(mut db, b"async_single", b"v_single")?
+                    && et_eq(mut db, b"async_grp_1", b"vg1")?
+                    && et_eq(mut db, b"async_grp_2", b"vg2")?
+                    && et_eq(mut db, b"s1_0000", b"flushed_v1")?
+                    && et_eq(mut db, b"s2_0003", b"flushed_v2")?
+                Option<Error>.None
+            } catch { err => Option<Error>.Some { value: err } }
+            et_close_res(move db, e)?
+            Result.Ok { value: ok }
+        } catch { err => Result.Err { error: err } }
+        match reopened {
+            Result.Ok { value } => {
+                if !value { t.show("stage", "readback") }
+                value
+            }
+            Result.Err { .. } => {
+                t.show("stage", "reopen")
+                false
+            }
+        }
+    }
+}
+
+priv fn setup_blob_gc_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    db.put(b"keep", b"0123456789abcdef_keep_blob")?
+    db.put(b"dead", b"0123456789abcdef_dead_blob_payload")?
+    db.flush()?
+    db.delete(b"dead")?
+    db.flush()?
+    if !db.compact_step()? { return .Some("setup:compact_noop") }
+
+    let b = WriteBatch.new()
+    b.put(b"async_before_gc", b"survives_power_loss")
+    db.write_batch_with(b, .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_before_gc_clean") }
+
+    let reclaimed = db.blob_gc(1)?
+    if reclaimed < 1 { return .Some("setup:blob_gc_reclaimed_zero") }
+    if db.wal.needs_stable_sync() { return .Some("setup:post_gc_needs_sync") }
+    return .None
+}
+
+priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk } {
+    let opts: Config = Config {
+        blob_threshold: 16u64,
+        l0_trigger: 2u32,
+        durability: Durability.Stable,
+        verify_on_open: VerifyMode.Full,
+        auto_compact: false,
+    }
+    let dir: str = "/a16_bgc"
+    let failed_stage: Option<str> = .None
+    let setup_error: Option<Error> = .None
+    provide { std.sys.SimFs } {
+        try {
+            let db = KvDb.open_with(dir, opts)?
+            let e: Option<Error> = .None
+            try {
+                failed_stage = setup_blob_gc_crash(mut db)?
+            } catch { err => { e = .Some(err) } }
+            et_close_res(move db, e)?
+        } catch { err => {
+            setup_error = .Some(err)
+            if failed_stage is .None { failed_stage = .Some("setup:error") }
+        } }
+    }
+    if failed_stage is .Some(stage) {
+        t.show("stage", stage)
+        if setup_error is .Some(err) { t.show("error", err) }
+        return false
+    }
+    std.sim.Disk.crash_from(mut t)
+    provide { std.sys.SimFs } {
+        let reopened: Result<bool, Error> = try {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let ok: bool = false
+            let e: Option<Error> = try {
+                db.fsck()?
+                ok = et_eq(mut db, b"keep", b"0123456789abcdef_keep_blob")?
+                    && (db.get(b"dead")? is Option.None)
+                    && et_eq(mut db, b"async_before_gc", b"survives_power_loss")?
+                Option<Error>.None
+            } catch { err => Option<Error>.Some { value: err } }
+            et_close_res(move db, e)?
+            Result.Ok { value: ok }
+        } catch { err => Result.Err { error: err } }
+        match reopened {
+            Result.Ok { value } => {
+                if !value { t.show("stage", "readback") }
+                value
+            }
+            Result.Err { .. } => {
+                t.show("stage", "reopen")
+                false
+            }
+        }
+    }
+}
+
+test "A16-P1-1: compact_step and blob_gc sync per-batch Async and Ordered WAL frames before manifest_commit" {
+    let stable_proof: verify.Proof<()> = verify.check(
+        name: "kv_a16_compact_crash_stable",
+        seed: 0xa161u64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        t.show("durability", "stable")
+        provide { std.sim.SimDisk } { run_a16_p1_1_compact_crash(mut t, Durability.Stable) }
+    }
+    stable_proof.assert_ok()
+    let ordered_proof: verify.Proof<()> = verify.check(
+        name: "kv_a16_compact_crash_ordered",
+        seed: 0xa162u64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        t.show("durability", "ordered")
+        provide { std.sim.SimDisk } { run_a16_p1_1_compact_crash(mut t, Durability.Ordered) }
+    }
+    ordered_proof.assert_ok()
+    let bgc_proof: verify.Proof<()> = verify.check(
+        name: "kv_a16_blob_gc_crash",
+        seed: 0xb10bu64,
+        trials: 16u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        provide { std.sim.SimDisk } { run_a16_p1_1_blob_gc_crash(mut t) }
+    }
+    bgc_proof.assert_ok()
+}
+
+/// Writes and flushes a key, then fails after registering a `defer` close: the failing path must
+/// release the exclusive `LOCK` instead of leaking a live `linear KvDb`.
+priv fn lc_fail_after_flush(dir: str) -> () needs { std.sys.Fs } fails { Error } {
+    let db: KvDb = KvDb.open(dir)?
+    defer KvDb.close_quiet(move db)
+    db.put(b"kept", b"across-fail")?
+    db.flush()?
+    fail Error.Usage
+}
+
+test "linear KvDb: mut methods and field borrows compact and scan without destructuring" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let opts: Config = Config { blob_threshold: 1024u64, auto_compact: false }
+            let big: Vec<u8> = et_val(7u64, 4096u64)
+            let db: KvDb = KvDb.open_with("/linear_lifecycle", opts)?
+            let e1: Option<Error> = try {
+                db.put(b"a", b"one")?
+                db.put(b"b", big.view_of())?
+                db.put(b"c", b"three")?
+                assert et_eq(mut db, b"a", b"one")?
+                // A `mut` projection reaches a linear field as a borrow: the handle stays whole.
+                assert db.tables.len_linear() == 0u64 && !db.wal.is_poisoned()
+                db.delete(b"c")?
+                db.compact()?
+                assert db.tables.len_linear() > 0u64 && db.stats().mem_entries == 0u64
+                let rows: Vec<Entry> = db.scan(.Some(b"a"), .Some(b"d"))?
+                assert rows.len() == 2u64
+                assert std.bytes.eq(rows[0u64].key.view_of(), b"a") && std.bytes.eq(rows[1u64].key.view_of(), b"b")
+                assert db.count()? == 2u64 && db.contains(b"b")?
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+                assert db.get_into(b"a", mut out)? && std.bytes.eq(out.view_of(), b"one")
+                db.fsck()?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db, e1)?
+            let again: KvDb = KvDb.open_with("/linear_lifecycle", Config { auto_compact: false, verify_on_open: VerifyMode.Full })?
+            let e2: Option<Error> = try {
+                assert et_eq(mut again, b"b", big.view_of())? && !again.contains(b"c")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move again, e2)?
+        }
+    }
+}
+
+test "linear KvDb: a failing path closes through defer, releases LOCK, and keeps committed writes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let failed: bool = try { lc_fail_after_flush("/linear_fail")?; false } catch { e => e is Error.Usage }
+            assert failed
+            let db: KvDb = KvDb.open("/linear_fail")?
+            let e: Option<Error> = try {
+                assert et_eq(mut db, b"kept", b"across-fail")?
+                Option<Error>.None
+            } catch { x => Option<Error>.Some { value: x } }
+            et_close_res(move db, e)?
+        }
+    }
+}
+
+test "a Pread get never skips future block checksums, and a flipped block byte fails Corrupt" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/block_bitrot"
+        let opts: Config = Config {
+            block_size: 128u64, auto_compact: false, verify_on_open: VerifyMode.Fast,
+        }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let sp: str = ""
+        let tid: u32 = 0u32
+        let k0: Vec<u8> = et_key("v_", 0u64)
+        let e1: Option<Error> = try {
+            for i in 0u64..50u64 {
+                let k: Vec<u8> = et_key("v_", i)
+                let v: Vec<u8> = et_val(i + 1u64, 20u64)
+                db.put(k.view_of(), v.view_of())?
+            }
+            db.flush()?
+            sp = sst_file_path(dir, db.manifest.levels[0u64][0u64].id)
+            tid = db.manifest.levels[0u64][0u64].id
+            // `get_at` on a `Pread` table fetches fresh disk bytes every time, so it must NOT
+            // set the verified skip-bit (only immutable `Mem` and `Mapped` backings skip re-hashing).
+            assert db_get_at_seq(mut db, k0.view_of(), db.manifest.next_seq - 1u64)? is Option.Some
+            let slot: u64 = find_table_slot(db.tables.view_linear(), tid)?
+            assert !bit_test(db.verified.view_of(), db.tables[slot].bit_off)
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        // Flip a byte inside block 0's payload. A fresh open starts with every bit clear, so the
+        // first read of the block must re-hash and refuse it: a block is never trusted blindly.
+        let orig: Vec<u8> = std.sys.Fs.read(sp)?
+        std.sys.Fs.write(sp, et_flip_byte(orig.view_of(), 4u64))?
+        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let got: Result<Option<Vec<u8>>, Error> = try {
+            Result.Ok { value: db_get_at_seq(mut db2, k0.view_of(), db2.manifest.next_seq - 1u64)? }
+        } catch { e => Result.Err { error: e } }
+        let refused: bool = match got {
+            Result.Err { error: Error.Corrupt } => true
+            _ => false,
+        }
+        et_close_res(move db2, Option<Error>.None)?
+        assert refused
+        std.sys.Fs.write(sp, orig)?
+    }
+}
+
+test "scan_each and scan_prefix_each stream exactly the rows and bytes the collecting scans return" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/stream_scan"
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let e1: Option<Error> = try {
+            for i in 0u64..30u64 {
+                let k: Vec<u8> = et_key("s_", i)
+                let v: Vec<u8> = et_val(i + 7u64, 33u64)
+                db.put(k.view_of(), v.view_of())?
+            }
+            db.flush()?
+            let want_p: Vec<Entry> = db.scan_prefix(b"s_000")?
+            let keys: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            let seen_bytes: u64 = 0u64
+            let ps: ScanStats = db.scan_prefix_each(b"s_000", |k: [u8], v: [u8]| {
+                keys.push(owned_vec(k))
+                seen_bytes = seen_bytes + k.len + v.len
+            })?
+            assert ps.rows == want_p.len() && keys.len() == want_p.len() && seen_bytes == ps.bytes
+            for i in 0u64..want_p.len() {
+                assert std.bytes.eq(keys[i].view_of(), want_p[i].key.view_of())
+            }
+            assert ps.bytes == mt_each_bytes(want_p)
+
+            let want_r: Vec<Entry> = db.scan(.Some(b"s_0005"), .Some(b"s_0015"))?
+            let seen: u64 = 0u64
+            let rs: ScanStats = db.scan_each(.Some(b"s_0005"), .Some(b"s_0015"), |_k: [u8], _v: [u8]| { seen = seen + 1u64 })?
+            assert rs.rows == want_r.len() && rs.rows == 10u64 && seen == 10u64
+            assert rs.bytes == mt_each_bytes(want_r)
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+    }
+}
+
+test "packed-leaf memtable splits, seek/MVCC, shared long prefixes and short keys" {
+    let mem: MemTable = MemTable.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let shared: str = "shared/prefix/that/is/long/and/identical/for/every/key/"
+    let kbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..1000u64 {
+        let j: u64 = (i.wrapping_mul(7919u64) + 37u64) % 1000u64
+        kbuf.clear()
+        kbuf.push_str(shared)
+        kbuf.push_str("${j}")
+        mem.put(kbuf.view_of(), j + 1u64, ValueKind.Put, b"v")
+    }
+    assert mem.entry_count() == 1000u64 && mem.byte_size() > 0u64
+    for i in 0u64..1000u64 {
+        kbuf.clear()
+        kbuf.push_str(shared)
+        kbuf.push_str("${i}")
+        assert mem.get_into(kbuf.view_of(), MAX_SEQ, mut out)? is LookupHit.Put { .. }
+        assert out.len() == 1u64
+    }
+    let it: MemIter = MemIter.new()
+    it.seek_first(mem)?
+    let n: u64 = 0u64
+    let prev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    while it.valid() {
+        if n > 0u64 { assert !(std.bytes.cmp(prev.view_of(), mem.iter_key(it)) is std.Ordering.Greater) }
+        assign_bytes(mut prev, mem.iter_key(it))
+        n = n + 1u64
+        it.next(mem)?
+    }
+    assert n == 1000u64
+
+    for v in 0u64..300u64 { mem.put(b"mv", v + 1u64, ValueKind.Put, b"x") }
+    mem.put(b"mv", 400u64, ValueKind.Delete, b"")
+    assert mem.get_into(b"mv", 1u64, mut out)? is LookupHit.Put { .. }
+    assert mem.get_into(b"mv", 2u64, mut out)? is LookupHit.Put { .. }
+    assert mem.get_into(b"mv", 399u64, mut out)? is LookupHit.Put { .. }
+    assert mem.get_into(b"mv", 400u64, mut out)? is LookupHit.Deleted { .. }
+    assert mem.get_into(b"mv", MAX_SEQ, mut out)? is LookupHit.Deleted { .. }
+    let it2: MemIter = MemIter.new()
+    it2.seek(mem, b"mv")?
+    assert it2.valid() && std.bytes.eq(mem.iter_key(it2), b"mv")
+    assert it2.seq() == 400u64 && it2.kind() is ValueKind.Delete
+    it2.next(mem)?
+    assert it2.seq() == 300u64 && it2.kind() is ValueKind.Put
+
+    mem.put(b"", 500u64, ValueKind.Put, b"empty")
+    mem.put(b"a", 501u64, ValueKind.Put, b"A")
+    mem.put(b"ab", 502u64, ValueKind.Put, b"AB")
+    mem.put(b"abc", 503u64, ValueKind.Delete, b"")
+    assert mem.get_into(b"", MAX_SEQ, mut out)? is LookupHit.Put { .. }
+    assert std.bytes.eq(out.view_of(), b"empty")
+    assert mem.get_into(b"ab", MAX_SEQ, mut out)? is LookupHit.Put { .. }
+    assert mem.get_into(b"abc", MAX_SEQ, mut out)? is LookupHit.Deleted { .. }
+    assert mem.get_into(b"abcd", MAX_SEQ, mut out)? is LookupHit.Missing { .. }
+    let it3: MemIter = MemIter.new()
+    it3.seek(mem, b"a")?
+    assert it3.valid() && std.bytes.eq(mem.iter_key(it3), b"a")
+    it3.next(mem)?
+    assert std.bytes.eq(mem.iter_key(it3), b"ab")
+    it3.next(mem)?
+    assert it3.kind() is ValueKind.Delete && std.bytes.eq(mem.iter_key(it3), b"abc")
+    mem.clear()
+    assert mem.is_empty() && mem.get_into(b"a", MAX_SEQ, mut out)? is LookupHit.Missing { .. }
+}
+
+test "MVCC across page splits, an oversize record and arena reuse after clear" {
+    let mem = MemTable.new()
+    let big = std.bytes.Bytes.zeroed(2_097_153u64)
+    let out = std.bytes.Bytes.new()
+    for _pass in 0u64..2u64 {
+        for seq in 1u64..401u64 {
+            if seq == 194u64 {
+                mem.put(b"hot", seq, ValueKind.Put, big.view_of())
+            } else if seq == 195u64 {
+                mem.put(b"hot", seq, ValueKind.Delete, b"")
+            } else {
+                mem.put(b"hot", seq, ValueKind.Put, b"normal")
+            }
+        }
+        assert mem.get_into(b"hot", 0u64, mut out)? is LookupHit.Missing { .. }
+        assert mem.get_into(b"hot", 194u64, mut out)? is LookupHit.Put { .. }
+        assert std.bytes.eq(out.view_of(), big.view_of())
+        assert mem.get_into(b"hot", 195u64, mut out)? is LookupHit.Deleted { .. }
+        let it = MemIter.new()
+        it.seek(mem, b"hot")?
+        for i in 0u64..400u64 {
+            assert it.valid() && it.seq() == 400u64 - i
+            assert std.bytes.eq(mem.iter_key(it), b"hot")
+            if it.seq() == 194u64 { assert std.bytes.eq(mem.iter_val(it), big.view_of()) }
+            if it.seq() > 195u64 { assert std.bytes.eq(mem.iter_val(it), b"normal") }
+            it.next(mem)?
+        }
+        assert !it.valid()
+        mem.clear()
+    }
+}
+
+priv fn et_assert_bad_compact_level(
+    dir: str, opts: Config, mut db: KvDb, level: u8, want_ssts: u64,
+) needs { std.sys.Fs, std.r#test.Asserts } {
+    let dirty: bool = false
+    assert (try {
+        run_compact_all_tracked(dir, opts, mut db.manifest, mut db.tables, level, MAX_SEQ, .Pread, mut dirty)?
+        false
+    } catch { e => e is Error.InvalidOption })
+    assert !dirty && db.manifest.total_sst_count() == want_ssts
+}
+
+test "run_compact_all_tracked rejects target_level >= NUM_LEVELS with InvalidOption" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let opts: Config = Config { durability: Durability.Async, auto_compact: false }
+        let dir: str = "/cmp_bad_lvl"
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let err: Option<Error> = try {
+            et_assert_bad_compact_level(dir, opts, mut db, NUM_LEVELS.to_u8(), 0u64)
+            et_assert_bad_compact_level(dir, opts, mut db, 255u8, 0u64)
+            db.put(b"a", b"1")?
+            db.flush()?
+            et_assert_bad_compact_level(dir, opts, mut db, NUM_LEVELS.to_u8(), 1u64)
+            db.put(b"b", b"2")?
+            db.flush()?
+            et_assert_bad_compact_level(dir, opts, mut db, NUM_LEVELS.to_u8(), 2u64)
+            et_assert_bad_compact_level(dir, opts, mut db, 255u8, 2u64)
+            db.fsck()?
+            assert db.get(b"a")? is Option.Some && db.get(b"b")? is Option.Some
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, err)?
+    }
+}
+
+test "snapshot release compacts pins in place with zero heap allocations" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db: KvDb = KvDb.open_with("/snap_release_alloc", Config { auto_compact: false })?
+        let s1: Snapshot = db.snapshot()
+        let s2: Snapshot = db.snapshot()
+        let s3: Snapshot = db.snapshot()
+        assert db.stats().active_snapshots == 3u64
+        let a0: u64 = std.perf.heap_allocs()
+        let r2: bool = et_release_ok(mut db, move s2)
+        let a1: u64 = std.perf.heap_allocs()
+        assert r2 && a1 == a0 && db.stats().active_snapshots == 2u64
+        assert et_release_ok(mut db, move s1)
+        assert et_release_ok(mut db, move s3)
+        assert db.stats().active_snapshots == 0u64
+        et_close_res(move db, Option<Error>.None)?
+    }
+}
+priv fn et_crash_drop_pending() needs { std.sim.Disk } {
+    let tape: std.Tape = std.Tape.replaying(Vec.filled<u64>(64u64, 0u64))
+    std.sim.Disk.crash_from(mut tape)
+}
+
+priv fn et_lock_free(dir: str) -> bool needs { std.sys.Fs } {
+    match (try lock_dir_acquire(dir)) {
+        Result.Ok { value: fd } => {
+            std.sys.close_quiet(move fd)
+            true
+        }
+        Result.Err { .. } => false
+    }
+}
+
+priv fn et_open_res(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
+    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
+    catch { e => Result<KvDb, Error>.Err { error: e } }
+}
+
+test "reopen syncs directory before sweeping orphans or accepting Stable writes after CURRENT dir-sync EIO" {
+    let opts: Config = Config { durability: Durability.Stable, verify_on_open: VerifyMode.Full, auto_compact: false }
+    let dir: str = "/reopen_dirsync"
+    let dirty_hits: u64 = 0u64
+    let dirty_cut: u64 = 0u64
+    for cut: u64 in 1u64..120u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let cur_before: Vec<u8> = Vec.new<u8>()
+            let old_wal: str = db.active_wal_path()
+            let cur_changed: bool = false
+            let flush_err: bool = false
+            let wal_kept: bool = false
+            let prep: Option<Error> = try {
+                db.put(b"base", b"1")?
+                cur_before = try { std.sys.Fs.read(current_file_path(dir))? } catch { _ => fail Error.Io }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                flush_err = (try db.flush()).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                let cur_after: Vec<u8> = try { std.sys.Fs.read(current_file_path(dir))? } catch { _ => fail Error.Io }
+                cur_changed = !std.bytes.eq(cur_before.view_of(), cur_after.view_of())
+                wal_kept = try { std.sys.Fs.exists(old_wal)? } catch { std.sys.IoError { .. } => fail Error.Io }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            let poisoned: bool = db.is_poisoned()
+            let _ = (try db.close()).ok()
+            if prep is Option.Some(e) { fail e }
+            if flush_err && poisoned {
+                dirty_hits = dirty_hits + 1u64
+                dirty_cut = cut
+                assert cur_changed && wal_kept
+                let db2: KvDb = KvDb.open_with(dir, opts)?
+                let put_err: Option<Error> = try {
+                    db2.put(b"k", b"v")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                et_close_res(move db2, put_err)?
+                et_crash_drop_pending()
+                let db3: KvDb = KvDb.open_with(dir, opts)?
+                let chk: Option<Error> = try {
+                    assert et_eq(mut db3, b"base", b"1")? && et_eq(mut db3, b"k", b"v")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                et_close_res(move db3, chk)?
+            }
+        }
+    }
+    assert dirty_hits == 1u64
+
+    // If fs_sync_dir also fails on reopen, open must fail cleanly without sweeping the old WAL or
+    // old manifest, release LOCK, and keep prior committed keys recoverable after pending drop.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let old_wal: str = db.active_wal_path()
+        let old_man: str = db.active_manifest_path()
+        let cur_before: Vec<u8> = Vec.new<u8>()
+        let flush_err: bool = false
+        let prep: Option<Error> = try {
+            db.put(b"base", b"1")?
+            cur_before = try { std.sys.Fs.read(current_file_path(dir))? } catch { _ => fail Error.Io }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_cut, space: 0u64 })
+            flush_err = (try db.flush()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        let poisoned: bool = db.is_poisoned()
+        let _ = (try db.close()).ok()
+        if prep is Option.Some(e) { fail e }
+        assert flush_err && poisoned
+
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_cut + 1u64, space: 0u64 })
+        let reopen_io: bool = match et_open_res(dir, opts) {
+            Result.Ok { value: d } => { d.close_quiet(); false }
+            Result.Err { error } => error is Error.Io
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        assert reopen_io
+        assert std.sys.Fs.exists(old_wal)? && std.sys.Fs.exists(old_man)?
+        assert et_lock_free(dir)
+
+        et_crash_drop_pending()
+        assert std.bytes.eq(std.sys.Fs.read(current_file_path(dir))?.view_of(), cur_before.view_of())
+        let db3: KvDb = KvDb.open_with(dir, opts)?
+        let chk: Option<Error> = try {
+            assert et_eq(mut db3, b"base", b"1")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db3, chk)?
+    }
+}
+
+test "Async WAL writes survive compact_step sync EIO under drop_dirty_on_sync_eio on clean close" {
+    let opts: Config = Config { durability: Durability.Async, verify_on_open: VerifyMode.Full, auto_compact: false }
+
+    // 1. Staged (< 64 KiB) Async put: pending_buf stays intact across sync EIO and is rewritten on close.
+    let small_failed: u64 = 0u64
+    let small_last_cut: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir: str = "/async_drop_small"
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let step_err: bool = (try db.compact_step()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            if step_err {
+                small_failed = small_failed + 1u64
+                small_last_cut = cut
+            }
+            let close_ok: bool = (try db.close()).is_ok()
+            assert put_ok && close_ok
+            et_crash_drop_pending()
+            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let chk: Option<Error> = try {
+                assert et_eq(mut db2, b"k", b"v")?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db2, chk)?
+        }
+    }
+    assert small_failed >= 2u64
+
+    // If retry write or retry sync also hits EIO during close, close fails and releases LOCK.
+    for delta: u64 in 1u64..3u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir: str = "/async_drop_small_err"
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: small_last_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let step_err: bool = (try db.compact_step()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: small_last_cut + delta, space: 0u64, drop_dirty_on_sync_eio: true })
+            let close_err: bool = (try db.close()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            assert put_ok && step_err && close_err && et_lock_free(dir)
+        }
+    }
+
+    // 2. Large (>= 64 KiB) Async put bypassing pending_buf: sync EIO drops dirty bytes, so close
+    // flushes db.mem to a fresh SST (or fails and releases LOCK when flush cannot complete).
+    let big_val: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+    let big_failed: u64 = 0u64
+    let big_cut: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir: str = "/async_drop_big"
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let wp: str = db.active_wal_path()
+            let put_ok: bool = (try db.put(b"big", big_val.view_of())).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let step_err: bool = put_ok && (try db.compact_step()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            let dropped_res: Result<bool, std.sys.IoError> = if step_err {
+                try { Result.Ok { value: std.sys.Fs.read(wp)?.len() == WAL_SEG_HEADER_LEN } }
+                catch { e => Result.Err { error: e } }
+            } else { Result.Ok { value: true } }
+            if step_err {
+                big_failed = big_failed + 1u64
+                big_cut = cut
+            }
+            let close_ok: bool = (try db.close()).is_ok()
+            let dropped: bool = match dropped_res {
+                Result.Ok { value } => value
+                Result.Err { error } => fail error
+            }
+            assert put_ok && dropped && close_ok
+            et_crash_drop_pending()
+            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let chk: Option<Error> = try {
+                assert et_eq(mut db2, b"big", big_val.view_of())?
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db2, chk)?
+        }
+    }
+    assert big_failed >= 1u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/async_drop_big_stuck"
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let put_ok: bool = (try db.put(b"big", big_val.view_of())).is_ok()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: big_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+        let step_err: bool = (try db.compact_step()).is_err()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64, drop_dirty_on_sync_eio: true })
+        let close_err: bool = (try db.close()).is_err()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+        assert put_ok && step_err && close_err && et_lock_free(dir)
+    }
+
+    // 3. Staged Async put followed by a failing Stable batch under drop_dirty_on_sync_eio: close
+    // preserves the acknowledged Async key and never surfaces the rejected Stable key.
+    let mix_failed: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir: str = "/async_drop_mix"
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let put_ok: bool = (try db.put(b"a", b"1")).is_ok()
+            let b2: WriteBatch = WriteBatch.new()
+            b2.put(b"b", b"2")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let wb_err: bool = (try db.write_batch_with(b2, Durability.Stable)).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            if wb_err { mix_failed = mix_failed + 1u64 }
+            let close_ok: bool = (try db.close()).is_ok()
+            assert put_ok && close_ok
+            et_crash_drop_pending()
+            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let chk: Option<Error> = try {
+                assert et_eq(mut db2, b"a", b"1")?
+                if wb_err { assert db2.get(b"b")? is Option.None } else { assert et_eq(mut db2, b"b", b"2")? }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            et_close_res(move db2, chk)?
+        }
+    }
+    assert mix_failed >= 3u64
+}
+test "close syncs replayed Async WAL even after CURRENT dir-sync EIO poisons the handle" {
+    let opts: Config = Config { durability: Durability.Async, verify_on_open: VerifyMode.Full, auto_compact: false }
+    let dir: str = "/q"
+
+    // Find the first-close WAL sync op that fails under drop_dirty_on_sync_eio while cleanup still
+    // leaves the retained Async frame readable in live storage without syncing it.
+    let c1_fails: u64 = 0u64
+    let close_sync_cut: u64 = 0u64
+    for cut: u64 in 1u64..48u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let put_ok: bool = (try db.put(b"k", b"v")).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let c1_err: bool = (try db.close()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            assert put_ok
+            if c1_err {
+                c1_fails = c1_fails + 1u64
+                close_sync_cut = cut
+            }
+        }
+    }
+    assert c1_fails >= 2u64
+
+    // Reopen, observe k=v, fail flush's trailing CURRENT dir sync (poisoning the old WAL), then
+    // close cleanly and drop all pending names/dirty bytes: k=v must survive on reopen.
+    let dirty_hits: u64 = 0u64
+    let dirty_cut: u64 = 0u64
+    for fcut: u64 in (close_sync_cut + 1u64)..(close_sync_cut + 96u64) {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let db1: KvDb = KvDb.open_with(dir, opts)?
+            let put_ok: bool = (try db1.put(b"k", b"v")).is_ok()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: close_sync_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            let c1_err: bool = (try db1.close()).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            assert put_ok && c1_err
+
+            let db2: KvDb = KvDb.open_with(dir, opts)?
+            let cur_before: Vec<u8> = Vec.new<u8>()
+            let saw_k: bool = false
+            let flush_err: bool = false
+            let cur_changed: bool = false
+            let prep: Option<Error> = try {
+                saw_k = et_eq(mut db2, b"k", b"v")?
+                cur_before = try { std.sys.Fs.read(current_file_path(dir))? } catch { std.sys.IoError { .. } => fail Error.Io }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: fcut, space: 0u64, drop_dirty_on_sync_eio: true })
+                flush_err = (try db2.flush()).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                let cur_after: Vec<u8> = try { std.sys.Fs.read(current_file_path(dir))? } catch { std.sys.IoError { .. } => fail Error.Io }
+                cur_changed = !std.bytes.eq(cur_before.view_of(), cur_after.view_of())
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            let poisoned: bool = db2.is_poisoned()
+            let c2_ok: bool = (try db2.close()).is_ok()
+            if prep is Option.Some(e) { fail e }
+            assert saw_k
+            if flush_err && poisoned {
+                dirty_hits = dirty_hits + 1u64
+                dirty_cut = fcut
+                assert cur_changed && c2_ok
+                et_crash_drop_pending()
+                assert std.bytes.eq(std.sys.Fs.read(current_file_path(dir))?.view_of(), cur_before.view_of())
+                let db3: KvDb = KvDb.open_with(dir, opts)?
+                let chk: Option<Error> = try {
+                    assert et_eq(mut db3, b"k", b"v")?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                et_close_res(move db3, chk)?
+            }
+        }
+    }
+    assert dirty_hits == 1u64
+
+    // If the second close's WAL sync also fails under drop_dirty_on_sync_eio, close must report Io
+    // (never Ok) and still release LOCK.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db1: KvDb = KvDb.open_with(dir, opts)?
+        let put_ok: bool = (try db1.put(b"k", b"v")).is_ok()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: close_sync_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+        let c1_err: bool = (try db1.close()).is_err()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+        assert put_ok && c1_err
+
+        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let flush_err: bool = false
+        let prep: Option<Error> = try {
+            assert et_eq(mut db2, b"k", b"v")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            flush_err = (try db2.flush()).is_err()
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        let poisoned: bool = db2.is_poisoned()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_cut + 1u64, space: 0u64, drop_dirty_on_sync_eio: true })
+        let c2_io: bool = match (try db2.close()) {
+            Result.Ok { .. } => false
+            Result.Err { error } => error is Error.Io
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+        if prep is Option.Some(e) { fail e }
+        assert flush_err && poisoned && c2_io && et_lock_free(dir)
+    }
+}
+
+test "current_ambiguous clears after a confirmed manifest commit following a dirty auto-compaction fault" {
+    let opts: Config = Config {
+        durability: Durability.Async, l0_trigger: 2u32, auto_compact: true, verify_on_open: VerifyMode.Full,
+    }
+    let dir: str = "/ambig_clear"
+
+    let dirty_auto_hits: u64 = 0u64
+    let dirty_auto_cut: u64 = 0u64
+    for acut: u64 in 1u64..160u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let flush_ok: bool = false
+            let prep: Option<Error> = try {
+                db.put(b"a", b"1")?
+                db.flush()?
+                db.put(b"b", b"2")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: acut, space: 0u64, drop_dirty_on_sync_eio: true })
+                flush_ok = (try db.flush()).is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            let ambig: bool = db.current_ambiguous
+            let poisoned: bool = db.is_poisoned()
+            let ac_faults: u64 = db.stats().auto_compact_faults
+            let _ = (try db.close()).ok()
+            if prep is Option.Some(e) { fail e }
+            if flush_ok && ambig {
+                dirty_auto_hits = dirty_auto_hits + 1u64
+                dirty_auto_cut = acut
+                assert !poisoned && ac_faults >= 1u64
+            }
+        }
+    }
+    assert dirty_auto_hits >= 1u64
+
+    // A subsequent flush commits a fresh manifest and clears current_ambiguous, so a later large
+    // Async sync EIO recovers via flush on close instead of failing Io.
+    let big_val: Vec<u8> = Vec.filled<u8>(70_000u64, 0x3cu8)
+    let recovered_hits: u64 = 0u64
+    for scut: u64 in (dirty_auto_cut + 1u64)..(dirty_auto_cut + 120u64) {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let uncertain: bool = false
+            let step_err: bool = false
+            let cleared: bool = false
+            let prep: Option<Error> = try {
+                db.put(b"a", b"1")?
+                db.flush()?
+                db.put(b"b", b"2")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_auto_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+                db.flush()?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                assert db.current_ambiguous
+                db.put(b"c", b"3")?
+                db.flush()?
+                cleared = !db.current_ambiguous
+                db.put(b"big", big_val.view_of())?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: scut, space: 0u64, drop_dirty_on_sync_eio: true })
+                step_err = (try db.compact_step()).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                uncertain = wal_is_durability_uncertain(db.wal)
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            let close_ok: bool = (try db.close()).is_ok()
+            if prep is Option.Some(e) { fail e }
+            assert cleared && close_ok
+            if step_err && uncertain {
+                recovered_hits = recovered_hits + 1u64
+                et_crash_drop_pending()
+                let db2: KvDb = KvDb.open_with(dir, opts)?
+                let chk: Option<Error> = try {
+                    assert et_eq(mut db2, b"a", b"1")?
+                        && et_eq(mut db2, b"b", b"2")?
+                        && et_eq(mut db2, b"c", b"3")?
+                        && et_eq(mut db2, b"big", big_val.view_of())?
+                    Option<Error>.None
+                } catch { e => Option<Error>.Some { value: e } }
+                et_close_res(move db2, chk)?
+            }
+        }
+    }
+    assert recovered_hits >= 1u64
+
+    // A successful compact_step also clears current_ambiguous without needing another flush.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let prep: Option<Error> = try {
+            db.put(b"a", b"1")?
+            db.flush()?
+            db.put(b"b", b"2")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: dirty_auto_cut, space: 0u64, drop_dirty_on_sync_eio: true })
+            db.flush()?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+            assert db.current_ambiguous
+            assert db.compact_step()? && !db.current_ambiguous
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, prep)?
+    }
+}
+test "merge_scan_vec and merge_scan_each_verified handle extra and short manifest levels without trapping" {
+    let extra: ManifestState = ManifestState.empty()
+    extra.levels.push(Vec.new<SstFileMeta>())
+    let short: ManifestState = ManifestState.empty()
+    let _ = short.levels.pop()?
+    assert short.levels.len() == NUM_LEVELS - 1u64
+    let mem: MemTable = MemTable.new()
+    mem.put(b"m", 1u64, ValueKind.Put, b"v")
+
+    let tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let verified: [u64; 0] = []
+
+    // 1. Extra empty 6th level: returns empty (or the memtable row when populated) without trapping.
+    let r_extra: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(MemTable.new(), extra, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let e_extra: Result<(u64, u64), Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_each_verified(MemTable.new(), extra, tables.view_linear(), blobs.view_linear(), verified, b"", b"", ScanBounds.All, MAX_SEQ, |_k: [u8], _v: [u8]| { () })? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let rm_extra: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(mem, extra, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let em_extra: Result<(u64, u64), Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_each_verified(mem, extra, tables.view_linear(), blobs.view_linear(), verified, b"", b"", ScanBounds.All, MAX_SEQ, |_k: [u8], _v: [u8]| { () })? } }
+        catch { e => Result.Err { error: e } }
+    }
+
+    // 2. Extra empty 6th level with a missing referenced table in L0: fails Error.Corrupt.
+    extra.levels[0u64].push(SstFileMeta {
+        id: 99u32, level: 0u8, file_size: 100u64, entries: 1u64, min_seq: 1u64, max_seq: 1u64,
+        min_key: owned_vec(b"a"), max_key: owned_vec(b"b"), seal: [0u8; 32],
+    })
+    let r_missing: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(MemTable.new(), extra, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let e_missing: Result<(u64, u64), Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_each_verified(MemTable.new(), extra, tables.view_linear(), blobs.view_linear(), verified, b"", b"", ScanBounds.All, MAX_SEQ, |_k: [u8], _v: [u8]| { () })? } }
+        catch { e => Result.Err { error: e } }
+    }
+
+    // 3. Fewer than NUM_LEVELS (4 levels): fails Error.Corrupt for both empty and populated memtables.
+    let r_short: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(MemTable.new(), short, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let e_short: Result<(u64, u64), Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_each_verified(MemTable.new(), short, tables.view_linear(), blobs.view_linear(), verified, b"", b"", ScanBounds.All, MAX_SEQ, |_k: [u8], _v: [u8]| { () })? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let rm_short: Result<Vec<Entry>, Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_vec(mem, short, tables.view_linear(), blobs.view_linear(), b"", b"", ScanBounds.All, MAX_SEQ)? } }
+        catch { e => Result.Err { error: e } }
+    }
+    let em_short: Result<(u64, u64), Error> = provide { std.sys.Fs.Empty, Arena } {
+        try { Result.Ok { value: merge_scan_each_verified(mem, short, tables.view_linear(), blobs.view_linear(), verified, b"", b"", ScanBounds.All, MAX_SEQ, |_k: [u8], _v: [u8]| { () })? } }
+        catch { e => Result.Err { error: e } }
+    }
+
+    provide { std.sys.Fs.Empty } {
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+    }
+
+    assert match r_extra { Result.Ok { value } => value.len() == 0u64, Result.Err { .. } => false }
+    assert match e_extra { Result.Ok { value: (rows, bytes) } => rows == 0u64 && bytes == 0u64, Result.Err { .. } => false }
+    assert match rm_extra {
+        Result.Ok { value } => value.len() == 1u64 && std.bytes.eq(value[0u64].key.view_of(), b"m") && std.bytes.eq(value[0u64].value.view_of(), b"v")
+        Result.Err { .. } => false
+    }
+    assert match em_extra { Result.Ok { value: (rows, bytes) } => rows == 1u64 && bytes == 2u64, Result.Err { .. } => false }
+    assert r_missing is Result.Err { error: Error.Corrupt }
+    assert e_missing is Result.Err { error: Error.Corrupt }
+    assert r_short is Result.Err { error: Error.Corrupt }
+    assert e_short is Result.Err { error: Error.Corrupt }
+    assert rm_short is Result.Err { error: Error.Corrupt }
+    assert em_short is Result.Err { error: Error.Corrupt }
+}
+
+test "pack_trailer and MemTable.put accept 0 and MAX_SEQ without aliasing" {
+    // pkg/kv declares no .Ffi, so TrapChild cannot fork here; seq > MAX_SEQ is enforced by
+    // requires seq <= MAX_SEQ on both pack_trailer and MemTable.put.
+    assert unpack_seq(pack_trailer(0u64, ValueKind.Put)) == 0u64
+    assert unpack_seq(pack_trailer(MAX_SEQ, ValueKind.Put)) == MAX_SEQ
+    assert unpack_seq(pack_trailer(MAX_SEQ, ValueKind.Delete)) == MAX_SEQ
+    assert pack_trailer(MAX_SEQ, ValueKind.Put) < pack_trailer(0u64, ValueKind.Put)
+    let mem: MemTable = MemTable.new()
+    mem.put(b"k", MAX_SEQ, ValueKind.Put, b"v_max")
+    mem.put(b"k", 0u64, ValueKind.Put, b"v_zero")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hit_max: LookupHit = mem.get_into(b"k", MAX_SEQ, mut out)?
+    assert hit_max is LookupHit.Put { seq: MAX_SEQ } && std.bytes.eq(out.view_of(), b"v_max")
+    let hit_zero: LookupHit = mem.get_into(b"k", 0u64, mut out)?
+    assert hit_zero is LookupHit.Put { seq: 0u64 } && std.bytes.eq(out.view_of(), b"v_zero")
+}
+
+test "manifest_sweep_orphans and id_in_set_or_slice match linear semantics above KV_INDEX_MIN" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/sweep_idx"
+        std.sys.Fs.create_dir(dir)?
+        let st: ManifestState = ManifestState.empty()
+        st.version_id = 1u32
+        st.wal_id = 2u32
+        st.next_file_id = 200u32
+        for k: u32 in 0u32..24u32 {
+            let sid: u32 = 10u32 + k * 2u32
+            let bid: u32 = 11u32 + k * 2u32
+            let lvl: u64 = (k % 3u32).to_u64()
+            st.levels[lvl].push(SstFileMeta {
+                id: sid, level: lvl.to_u8(), file_size: SST_FOOTER_LEN, entries: 1u64,
+                min_seq: 1u64, max_seq: 1u64, min_key: owned_vec(b"a"), max_key: owned_vec(b"b"), seal: [0u8; 32],
+            })
+            st.blobs.push(BlobFileMeta {
+                id: bid, file_size: 64u64, record_count: 1u64, total_val_bytes: 16u64, seal: [0u8; 32],
+            })
+            std.sys.Fs.write(sst_file_path(dir, sid), b"ok")?
+            std.sys.Fs.write(blob_file_path(dir, bid), b"ok")?
+        }
+        // Orphans + temp + current manifest/WAL + unrelated file.
+        std.sys.Fs.write(sst_file_path(dir, 150u32), b"x")?
+        std.sys.Fs.write(blob_file_path(dir, 151u32), b"x")?
+        std.sys.Fs.write(manifest_file_path(dir, 1u32), b"m")?
+        std.sys.Fs.write(manifest_file_path(dir, 99u32), b"m")?
+        std.sys.Fs.write(wal_file_path(dir, 2u32), b"w")?
+        std.sys.Fs.write(wal_file_path(dir, 98u32), b"w")?
+        let tmp_p: str = "${sst_file_path(dir, 152u32)}.tmp"
+        std.sys.Fs.write(tmp_p, b"t")?
+        std.sys.Fs.write(std.path.join(dir, "README"), b"r")?
+
+        manifest_sweep_orphans(dir, st)?
+        for k: u32 in 0u32..24u32 {
+            assert (try std.sys.Fs.stat(sst_file_path(dir, 10u32 + k * 2u32))).is_ok()
+            assert (try std.sys.Fs.stat(blob_file_path(dir, 11u32 + k * 2u32))).is_ok()
+        }
+        assert (try std.sys.Fs.stat(manifest_file_path(dir, 1u32))).is_ok()
+        assert (try std.sys.Fs.stat(wal_file_path(dir, 2u32))).is_ok()
+        assert (try std.sys.Fs.stat(std.path.join(dir, "README"))).is_ok()
+        assert (try std.sys.Fs.stat(sst_file_path(dir, 150u32))).is_err()
+        assert (try std.sys.Fs.stat(blob_file_path(dir, 151u32))).is_err()
+        assert (try std.sys.Fs.stat(manifest_file_path(dir, 99u32))).is_err()
+        assert (try std.sys.Fs.stat(wal_file_path(dir, 98u32))).is_err()
+        assert (try std.sys.Fs.stat(tmp_p)).is_err()
+    }
+
+    let small: Vec<u32> = [3u32, 7u32, 11u32]
+    let small_set: std.Set<u32> = build_id_set(small.view_of())
+    assert small_set.is_empty() && id_in_set_or_slice(small_set, small.view_of(), 7u32) && !id_in_set_or_slice(small_set, small.view_of(), 8u32)
+
+    let large: Vec<u32> = []
+    for i: u32 in 0u32..32u32 { large.push(i * 3u32) }
+    let large_set: std.Set<u32> = build_id_set(large.view_of())
+    assert !large_set.is_empty()
+    for i: u32 in 0u32..100u32 {
+        assert id_in_set_or_slice(large_set, large.view_of(), i) == id_in_slice(large.view_of(), i)
+    }
+
+    // Exercise lookup_table_slot (parity with find_table_slot and Corrupt on missing) across >= 20 tables.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with("/slot_idx", opts)?
+        let ok: bool = false
+        let err: Option<Error> = try {
+            for i: u64 in 0u64..20u64 {
+                db.put(std.bytes.of_str("k${i}"), b"v")?
+                db.flush()?
+            }
+            let ts: [OpenTable] = db.tables.view_linear()
+            assert ts.len >= 20u64
+            let idx: std.Map<u32, u64> = build_table_slot_index(ts)
+            assert !idx.is_empty()
+            for i: u64 in 0u64..ts.len {
+                let want: u64 = find_table_slot(ts, ts[i].id)?
+                assert lookup_table_slot(ts, idx, ts[i].id)? == want
+            }
+            assert (try { let _ = lookup_table_slot(ts, idx, 0xffff_fffeu32)?; false } catch { e => e is Error.Corrupt })
+            // Stale sparse-map entries (out-of-bounds slot or mismatched table id) fail Corrupt.
+            let oob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+            oob_idx.insert(ts[0u64].id, ts.len)
+            assert (try { let _ = lookup_table_slot(ts, oob_idx, ts[0u64].id)?; false } catch { e => e is Error.Corrupt })
+            assert ts.len >= 2u64 && ts[1u64].id != ts[0u64].id
+            let mism_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+            mism_idx.insert(ts[1u64].id, 0u64)
+            assert (try { let _ = lookup_table_slot(ts, mism_idx, ts[1u64].id)?; false } catch { e => e is Error.Corrupt })
+            let rows = db.scan(.Some(b"k0"), .Some(b"k999"))?
+            ok = rows.len() == 20u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        db.close()?
+        if err is Option.Some { value: e } { fail e }
+        assert ok
+    }
+}
+
+test "blob_slots tracks flushes, lazy lookup, missing blob_id, reopen, and blob_gc across KV_INDEX_MIN" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let opts: Config = Config { auto_compact: false, blob_threshold: 8u64, blob_file_max_bytes: 32u64 }
+        let db: KvDb = KvDb.open_with("/blob_idx_test", opts)?
+        let ok: bool = false
+        let err: Option<Error> = try {
+            // Insert 20 distinct blobs (one per flush) to cross KV_INDEX_MIN incrementally via index_blobs_from.
+            for i: u64 in 0u64..20u64 {
+                db.put(std.bytes.of_str("bk_${i}"), std.bytes.of_str("payload_blob_value_${i}_pad"))?
+                db.flush()?
+            }
+            assert db.blobs.len_linear() >= 20u64
+            assert !db.blob_slots.is_empty()
+            // Verify blob_meta_slot_indexed matches blob_meta_slot (including missing ID).
+            let metas: [BlobFileMeta] = db.manifest.blobs.view_of()
+            let midx: std.Map<u32, u64> = build_blob_meta_index(metas)
+            assert !midx.is_empty()
+            for i: u64 in 0u64..metas.len {
+                assert blob_meta_slot_indexed(metas, midx, metas[i].id) == blob_meta_slot(metas, metas[i].id)
+            }
+            let miss_meta: bool = blob_meta_slot_indexed(metas, midx, 0xffff_fffeu32) is .None
+            assert miss_meta
+            // Missing blob_id clears `out` and fails Corrupt under indexed resolution.
+            {
+                let bs: [OpenBlob] = db.blobs.view_linear()
+                let sc: std.bytes.Bytes = std.bytes.Bytes.new()
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("stale")
+                let bad: BlobPtr = BlobPtr { file_id: 0xffff_fffeu32, off: 0u64, len: 4u32 }
+                let failed: bool = try { resolve_blob_into_indexed(bs, db.blob_slots, bad, mut sc, mut out)?; false } catch { e => e is Error.Corrupt }
+                assert failed && out.len() == 0u64
+                // Stale sparse-map entries (out-of-bounds slot or mismatched blob id) also clear
+                // `out` and fail Corrupt, using real BlobPtrs that resolve cleanly via db.blob_slots
+                // so neither a bad-offset failure nor a linear-scan fallback can mask a missing guard.
+                assert bs.len >= 2u64 && bs[0u64].id != bs[1u64].id
+                let good0: BlobPtr = BlobPtr { file_id: bs[0u64].id, off: BLOB_HEADER_LEN, len: 24u32 }
+                let good1: BlobPtr = BlobPtr { file_id: bs[1u64].id, off: BLOB_HEADER_LEN, len: 24u32 }
+                resolve_blob_into_indexed(bs, db.blob_slots, good0, mut sc, mut out)?
+                assert std.bytes.eq(out.view_of(), std.bytes.of_str("payload_blob_value_0_pad"))
+                resolve_blob_into_indexed(bs, db.blob_slots, good1, mut sc, mut out)?
+                assert std.bytes.eq(out.view_of(), std.bytes.of_str("payload_blob_value_1_pad"))
+                out.push_str("stale")
+                let oob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+                oob_idx.insert(bs[0u64].id, bs.len)
+                let oob_fail: bool = try { resolve_blob_into_indexed(bs, oob_idx, good0, mut sc, mut out)?; false } catch { e => e is Error.Corrupt }
+                assert oob_fail && out.len() == 0u64
+                out.push_str("stale")
+                let mism_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+                mism_idx.insert(bs[1u64].id, 0u64)
+                let mism_fail: bool = try { resolve_blob_into_indexed(bs, mism_idx, good1, mut sc, mut out)?; false } catch { e => e is Error.Corrupt }
+                assert mism_fail && out.len() == 0u64
+            }
+            // blob_meta_slot_indexed rejects stale entries the same way (None instead of a bogus slot).
+            assert metas.len >= 2u64 && metas[0u64].id != metas[1u64].id
+            let oob_meta_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+            oob_meta_idx.insert(metas[0u64].id, metas.len)
+            let oob_meta: bool = blob_meta_slot_indexed(metas, oob_meta_idx, metas[0u64].id) is .None
+            assert oob_meta
+            let mism_meta_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+            mism_meta_idx.insert(metas[1u64].id, 0u64)
+            let mism_meta: bool = blob_meta_slot_indexed(metas, mism_meta_idx, metas[1u64].id) is .None
+            assert mism_meta
+            ok = true
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        db.close()?
+        if err is Option.Some { value: e } { fail e }
+        assert ok
+        // Reopen with 20 blobs to verify `open_locked` rebuilds `blob_slots`.
+        let db2: KvDb = KvDb.open_with("/blob_idx_test", opts)?
+        let ok2: bool = false
+        let err2: Option<Error> = try {
+            assert db2.blobs.len_linear() >= 20u64 && !db2.blob_slots.is_empty()
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i: u64 in 0u64..20u64 {
+                assert db2.get_into(std.bytes.of_str("bk_${i}"), mut got)?
+                assert std.bytes.eq(got.view_of(), std.bytes.of_str("payload_blob_value_${i}_pad"))
+            }
+            let rows = db2.scan(.Some(b"bk_"), .Some(b"bk`"))?
+            assert rows.len() == 20u64
+            // Overwrite 3 keys and compact (runs blob_gc) while staying above KV_INDEX_MIN (17 shifted survivors).
+            for i: u64 in 0u64..3u64 {
+                db2.put(std.bytes.of_str("bk_${i}"), b"sm")?
+            }
+            db2.flush()?
+            db2.compact()?
+            assert db2.blobs.len_linear() == 17u64 && !db2.blob_slots.is_empty()
+            for i: u64 in 0u64..3u64 {
+                assert db2.get_into(std.bytes.of_str("bk_${i}"), mut got)?
+                assert std.bytes.eq(got.view_of(), b"sm")
+            }
+            for i: u64 in 3u64..20u64 {
+                assert db2.get_into(std.bytes.of_str("bk_${i}"), mut got)?
+                assert std.bytes.eq(got.view_of(), std.bytes.of_str("payload_blob_value_${i}_pad"))
+            }
+            // Overwrite 15 more keys and compact to drop below KV_INDEX_MIN (2 blobs left).
+            for i: u64 in 3u64..18u64 {
+                db2.put(std.bytes.of_str("bk_${i}"), b"sm")?
+            }
+            db2.flush()?
+            db2.compact()?
+            assert db2.blobs.len_linear() == 2u64 && db2.blob_slots.is_empty()
+            assert db2.get_into(b"bk_18", mut got)? && std.bytes.eq(got.view_of(), b"payload_blob_value_18_pad")
+            assert db2.get_into(b"bk_19", mut got)? && std.bytes.eq(got.view_of(), b"payload_blob_value_19_pad")
+            ok2 = true
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        db2.close()?
+        if err2 is Option.Some { value: e } { fail e }
+        assert ok2
+    }
+}
+
+test "get_at, get_at_into, and scan_at reject another handle's snapshot with Usage without consuming it" {
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let db1: KvDb = KvDb.open_with("/snap_owner_1", opts)?
+        let db2: KvDb = match et_open_res("/snap_owner_2", opts) {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                KvDb.close_quiet(move db1)
+                fail error
+            }
+        }
+        let setup: Option<Error> = try {
+            db1.put(b"k", b"v1")?
+            db2.put(b"k", b"v2")?
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        if setup is Option.Some { value: err } {
+            KvDb.close_quiet(move db1)
+            KvDb.close_quiet(move db2)
+            fail err
+        }
+        let snap2: Snapshot = db2.snapshot()
+        let e: Option<Error> = try {
+            db2.put(b"k", b"v2_new")?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let bad_get: bool = try { { let _ = db1.get_at(b"k", snap2)? }; false } catch { u => u is Error.Usage }
+            let bad_into: bool = try { { let _ = db1.get_at_into(b"k", snap2, mut buf)? }; false } catch { u => u is Error.Usage }
+            let bad_scan: bool = try { { let _ = db1.scan_at(.None, .None, snap2)? }; false } catch { u => u is Error.Usage }
+            assert bad_get && bad_into && bad_scan
+            let got2: Option<Vec<u8>> = db2.get_at(b"k", snap2)?
+            let get_ok: bool = match got2 {
+                Option.Some { value } => std.bytes.eq(value.view_of(), b"v2")
+                Option.None => false
+            }
+            assert get_ok
+            buf.clear()
+            assert db2.get_at_into(b"k", snap2, mut buf)? && std.bytes.eq(buf.view_of(), b"v2")
+            let rows: Vec<Entry> = db2.scan_at(.None, .None, snap2)?
+            assert rows.len() == 1u64 && std.bytes.eq(rows[0u64].key.view_of(), b"k") && std.bytes.eq(rows[0u64].value.view_of(), b"v2")
+            Option<Error>.None
+        } catch { err => Option<Error>.Some { value: err } }
+        let rel_ok: bool = et_release_ok(mut db2, move snap2)
+        assert db2.stats().active_snapshots == 0u64
+        let c1: Option<Error> = try { db1.close()?; Option<Error>.None } catch { err => Option<Error>.Some { value: err } }
+        let c2: Option<Error> = try { db2.close()?; Option<Error>.None } catch { err => Option<Error>.Some { value: err } }
+        if e is Option.Some { value: err } { fail err }
+        if c1 is Option.Some { value: err } { fail err }
+        if c2 is Option.Some { value: err } { fail err }
+        assert rel_ok
+    }
+}
+
+test "scan, scan_at, and scan_each distinguish None from Some(empty) across memtable and flushed SST" {
+    provide { std.sys.MemFs } {
+        let db: KvDb = KvDb.open_with("/opt_bounds", Config { auto_compact: false })?
+        let rel_ok: bool = true
+        let err: Option<Error> = try {
+            db.put(b"", b"z")?
+            db.put(b"a", b"1")?
+            db.put(b"b", b"2")?
+            for phase in 0u64..2u64 {
+                if phase == 1u64 { db.flush()? }
+                assert db.scan(.None, .None)?.len() == 3u64
+                assert db.scan(.Some(b""), .None)?.len() == 3u64
+                assert db.scan(.None, .Some(b""))?.len() == 0u64
+                assert db.scan(.Some(b""), .Some(b""))?.len() == 0u64
+                assert db.scan(.Some(b"a"), .Some(b""))?.len() == 0u64
+                let only_empty: Vec<Entry> = db.scan(.Some(b""), .Some(b"a"))?
+                assert only_empty.len() == 1u64
+                assert std.bytes.eq(only_empty[0u64].key.view_of(), b"")
+                assert std.bytes.eq(only_empty[0u64].value.view_of(), b"z")
+                let e0: ScanStats = db.scan_each(.None, .None, |_k: [u8], _v: [u8]| { () })?
+                assert e0.rows == 3u64 && e0.bytes == 5u64
+                let e1: ScanStats = db.scan_each(.Some(b""), .None, |_k: [u8], _v: [u8]| { () })?
+                assert e1.rows == 3u64 && e1.bytes == 5u64
+                let e2: ScanStats = db.scan_each(.None, .Some(b""), |_k: [u8], _v: [u8]| { () })?
+                assert e2.rows == 0u64 && e2.bytes == 0u64
+                let e3: ScanStats = db.scan_each(.Some(b""), .Some(b""), |_k: [u8], _v: [u8]| { () })?
+                assert e3.rows == 0u64 && e3.bytes == 0u64
+                let e4: ScanStats = db.scan_each(.Some(b"a"), .Some(b""), |_k: [u8], _v: [u8]| { () })?
+                assert e4.rows == 0u64 && e4.bytes == 0u64
+                let e5: ScanStats = db.scan_each(.Some(b""), .Some(b"a"), |_k: [u8], _v: [u8]| { () })?
+                assert e5.rows == 1u64 && e5.bytes == 1u64
+                let snap: Snapshot = db.snapshot()
+                let s0 = try db.scan_at(.None, .Some(b""), snap)
+                let s1 = try db.scan_at(.Some(b""), .Some(b"a"), snap)
+                let rel_here: bool = et_release_ok(mut db, move snap)
+                rel_ok = rel_ok && rel_here
+                assert s0?.len() == 0u64 && s1?.len() == 1u64
+            }
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, err)?
+        assert rel_ok
+    }
+}
+
+test "sparse table slots handle high u32 SST IDs across KV_INDEX_MIN without dense allocation" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/sparse_slots_test"
+        let opts: Config = Config { auto_compact: false }
+        let high_id: u32 = 0x4000_0000u32
+        let db: KvDb = KvDb.open_with(dir, opts)?
+        let ver: u32 = 0u32
+        let old_id: u32 = 0u32
+        let e1: Option<Error> = try {
+            db.put(b"k0000", b"v0000")?
+            db.flush()?
+            ver = db.manifest.version_id
+            old_id = db.manifest.levels[0u64][0u64].id
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db, e1)?
+
+        let mp: str = manifest_file_path(dir, ver)
+        let raw: Vec<u8> = std.sys.Fs.read(mp)?
+        let st: ManifestState = decode_manifest(raw.view_of(), ver)?
+        std.sys.Fs.rename(sst_file_path(dir, old_id), sst_file_path(dir, high_id))?
+        st.levels[0u64][0u64].id = high_id
+        st.next_file_id = high_id + 1u32
+        std.sys.Fs.write(mp, encode_manifest(st))?
+
+        let db2: KvDb = KvDb.open_with(dir, opts)?
+        let ver2: u32 = 0u32
+        let e2: Option<Error> = try {
+            assert db2.tables.len_linear() == 1u64 && db2.slots.is_empty()
+            assert et_eq(mut db2, b"k0000", b"v0000")?
+            db2.lvl_ready = false
+            assert et_eq(mut db2, b"k0000", b"v0000")?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert db2.get_into(b"k0000", mut buf)? && std.bytes.eq(buf.view_of(), b"v0000")
+            assert db2.scan_stats()?.rows == 1u64
+            assert db2.scan_each(.None, .None, |_k: [u8], _v: [u8]| { () })?.rows == 1u64
+            db2.lvl_ready = true
+            for i: u64 in 1u64..21u64 {
+                db2.put(et_key("k", i).view_of(), et_val(i, 8u64).view_of())?
+                db2.flush()?
+                if db2.tables.len_linear() < KV_INDEX_MIN { assert db2.slots.is_empty() }
+                else { assert !db2.slots.is_empty() }
+            }
+            assert db2.tables.len_linear() == 21u64 && db2.slots.len() == 21u64
+            assert et_eq(mut db2, b"k0000", b"v0000")?
+            for i: u64 in 1u64..21u64 {
+                let v: Vec<u8> = et_val(i, 8u64)
+                assert et_eq(mut db2, et_key("k", i).view_of(), v.view_of())?
+            }
+            assert db2.scan_stats()?.rows == 21u64
+            assert db2.scan_prefix_each(b"k", |_k: [u8], _v: [u8]| { () })?.rows == 21u64
+            db2.lvl_ready = false
+            assert et_eq(mut db2, b"k0000", b"v0000")?
+            let v16: Vec<u8> = et_val(16u64, 8u64)
+            assert et_eq(mut db2, et_key("k", 16u64).view_of(), v16.view_of())?
+            let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let v15: Vec<u8> = et_val(15u64, 8u64)
+            assert db2.get_into(et_key("k", 15u64).view_of(), mut buf2)? && std.bytes.eq(buf2.view_of(), v15.view_of())
+            assert db2.scan_each(.None, .None, |_k: [u8], _v: [u8]| { () })?.rows == 21u64
+            assert db2.scan_prefix_each(b"k", |_k: [u8], _v: [u8]| { () })?.rows == 21u64
+            db2.lvl_ready = true
+            ver2 = db2.manifest.version_id
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db2, e2)?
+
+        // Rewrite the manifest into 4 L0 tables whose key range overlaps one L1 table (k0019), so
+        // compact_step merges 5 tables into 1 and shrinks 21 -> 17 while staying >= KV_INDEX_MIN.
+        let mp2: str = manifest_file_path(dir, ver2)
+        let raw2: Vec<u8> = std.sys.Fs.read(mp2)?
+        let st2: ManifestState = decode_manifest(raw2.view_of(), ver2)?
+        let l0_row: Vec<SstFileMeta> = Vec.new<SstFileMeta>()
+        let l1_row: Vec<SstFileMeta> = Vec.with_capacity<SstFileMeta>(17u64)
+        for i: u64 in 0u64..21u64 {
+            let m: SstFileMeta = dup_sst_meta(st2.levels[0u64][i])
+            let to_l0: bool = i == 16u64 || i == 17u64 || i == 18u64 || i == 20u64
+            if to_l0 {
+                m.level = 0u8
+                l0_row.push(move m)
+            } else {
+                m.level = 1u8
+                l1_row.push(move m)
+            }
+        }
+        st2.levels[0u64] = l0_row
+        st2.levels[1u64] = l1_row
+        std.sys.Fs.write(mp2, encode_manifest(st2))?
+
+        let db3: KvDb = KvDb.open_with(dir, opts)?
+        let e3: Option<Error> = try {
+            assert db3.tables.len_linear() == 21u64 && db3.slots.len() == 21u64
+            assert et_eq(mut db3, b"k0000", b"v0000")?
+            let w16: Vec<u8> = et_val(16u64, 8u64)
+            assert et_eq(mut db3, et_key("k", 16u64).view_of(), w16.view_of())?
+            assert db3.scan_stats()?.rows == 21u64
+            let ran: bool = db3.compact_step()?
+            assert ran
+            assert db3.tables.len_linear() == 17u64 && !db3.slots.is_empty() && db3.slots.len() == 17u64
+            let ts3: [OpenTable] = db3.tables.view_linear()
+            for i: u64 in 0u64..ts3.len {
+                let id: u32 = ts3[i].id
+                assert lookup_table_slot(ts3, db3.slots, id)? == i
+                let mapped: Option<u64> = db3.slots.get_cloned(id)
+                let mapped_ok: bool = match mapped {
+                    Option.Some { value: s } => s == i
+                    Option.None => false
+                }
+                assert mapped_ok
+            }
+            assert et_eq(mut db3, b"k0000", b"v0000")?
+            for i: u64 in 1u64..21u64 {
+                let w: Vec<u8> = et_val(i, 8u64)
+                assert et_eq(mut db3, et_key("k", i).view_of(), w.view_of())?
+            }
+            assert db3.scan_stats()?.rows == 21u64
+            db3.compact()?
+            assert db3.tables.len_linear() < KV_INDEX_MIN && db3.slots.is_empty()
+            assert et_eq(mut db3, b"k0000", b"v0000")?
+            let c16: Vec<u8> = et_val(16u64, 8u64)
+            assert et_eq(mut db3, et_key("k", 16u64).view_of(), c16.view_of())?
+            assert db3.scan_stats()?.rows == 21u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        et_close_res(move db3, e3)?
+    }
+}
+
+priv fn collect_each(
+    db: KvDb, from: Option<[u8]>, to: Option<[u8]>, mut out: Vec<Entry>,
+) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_each(from, to, { k, v =>
+        out.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+    })?
+}
+
+priv fn collect_while(
+    db: KvDb, from: Option<[u8]>, to: Option<[u8]>, limit: Option<u64>, mut out: Vec<Entry>,
+) -> ScanStats needs { std.sys.Fs } fails { Error } {
+    db.scan_each_while(from, to, { k, v =>
+        out.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+        match limit {
+            .Some(n) => out.len() < n,
+            .None => true,
+        }
+    })?
+}
+
+test "scan_each_while matches scan_each counts, early stop, and lazy-blob stepping" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/stream_scan_while"
+        let opts = Config { auto_compact: false, blob_threshold: 8 }
+        let db = KvDb.open_with(dir, opts)?
+        let err: Option<Error> = try {
+            // SST 0: mixed inline (4 B) and lazy-blob (32 B) values.
+            for i in 0..10 {
+                let len: u64 = if i % 2 == 0 { 4 } else { 32 }
+                db.put(et_key("p_", i).view_of(), et_val(i + 1, len).view_of())?
+            }
+            db.flush()?
+            // SST 1: overlapping overwrites, a tombstone, and extra keys across two prefixes.
+            db.put(et_key("p_", 2).view_of(), et_val(200, 40).view_of())?
+            db.put(et_key("p_", 3).view_of(), et_val(201, 4).view_of())?
+            db.delete(et_key("p_", 5).view_of())?
+            for i in 8..16 {
+                let len: u64 = if i % 3 == 0 { 48 } else { 5 }
+                db.put(et_key("p_", i).view_of(), et_val(i + 50, len).view_of())?
+            }
+            db.put(et_key("q_", 0).view_of(), et_val(90, 36).view_of())?
+            db.flush()?
+            // Memtable: overwrite one blob entry and add one fresh inline entry.
+            db.put(et_key("p_", 1).view_of(), et_val(300, 28).view_of())?
+            db.put(et_key("p_", 16).view_of(), et_val(301, 3).view_of())?
+            assert db.tables.len_linear() >= 2 && db.blobs.len_linear() > 0
+
+            // Full scan parity.
+            let ref_entries: Vec<Entry> = []
+            let ref_st = collect_each(db, .None, .None, mut ref_entries)?
+            let got_entries: Vec<Entry> = []
+            let full_st = collect_while(db, .None, .None, .None, mut got_entries)?
+            assert full_st.rows == ref_st.rows && full_st.bytes == ref_st.bytes
+            assert ref_entries.len() == 17 && ref_st.bytes == mt_each_bytes(ref_entries)
+            assert mh_entries_eq(got_entries.view_of(), ref_entries.view_of())
+
+            // Early stop counts the final row where the callback returns false.
+            for limit in [1u64, 4, ref_entries.len()] {
+                let stop_entries: Vec<Entry> = []
+                let st = collect_while(db, .None, .None, .Some(limit), mut stop_entries)?
+                let want = ref_entries.view_of()[0..limit]
+                assert mh_entries_eq(stop_entries.view_of(), want)
+                assert st.rows == limit && st.bytes == mt_each_bytes(stop_entries)
+            }
+
+            // Bounded range parity and early stop.
+            let rng_ref_entries: Vec<Entry> = []
+            let rng_ref = collect_each(
+                db, .Some(b"p_0003"), .Some(b"p_0012"), mut rng_ref_entries,
+            )?
+            let rng_entries: Vec<Entry> = []
+            let rng_full = collect_while(
+                db, .Some(b"p_0003"), .Some(b"p_0012"), .None, mut rng_entries,
+            )?
+            assert rng_full.rows == rng_ref.rows && rng_full.bytes == rng_ref.bytes
+            assert rng_full.rows == 8
+            assert mh_entries_eq(rng_entries.view_of(), rng_ref_entries.view_of())
+            let rng_stop_entries: Vec<Entry> = []
+            let rng_stop = collect_while(
+                db, .Some(b"p_0003"), .Some(b"p_0012"), .Some(3), mut rng_stop_entries,
+            )?
+            assert mh_entries_eq(rng_stop_entries.view_of(), rng_ref_entries.view_of()[0..3])
+            assert rng_stop.rows == 3 && rng_stop.bytes == mt_each_bytes(rng_stop_entries)
+
+            // Prefix scan parity and early stop.
+            let pfx_ref_entries: Vec<Entry> = []
+            let pfx_ref = db.scan_prefix_each(b"p_000", { k, v =>
+                pfx_ref_entries.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+            })?
+            let pfx_entries: Vec<Entry> = []
+            let pfx_full = db.scan_prefix_each_while(b"p_000", { k, v =>
+                pfx_entries.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+                true
+            })?
+            assert pfx_full.rows == pfx_ref.rows && pfx_full.bytes == pfx_ref.bytes
+            assert pfx_full.rows == 9
+            assert mh_entries_eq(pfx_entries.view_of(), pfx_ref_entries.view_of())
+            let pfx_stop_entries: Vec<Entry> = []
+            let pfx_stop = db.scan_prefix_each_while(b"p_000", { k, v =>
+                pfx_stop_entries.push(Entry { key: owned_vec(k), value: owned_vec(v) })
+                pfx_stop_entries.len() < 2
+            })?
+            assert mh_entries_eq(pfx_stop_entries.view_of(), pfx_ref_entries.view_of()[0..2])
+            assert pfx_stop.rows == 2 && pfx_stop.bytes == mt_each_bytes(pfx_stop_entries)
+
+            // Empty range on a live key and unmatched prefix invoke neither callback.
+            let called = false
+            let empty_e = db.scan_each(.Some(b"p_0004"), .Some(b"p_0004"), { _, _ =>
+                called = true
+            })?
+            let empty_w = db.scan_each_while(.Some(b"p_0004"), .Some(b"p_0004"), { _, _ =>
+                called = true
+                true
+            })?
+            let miss_e = db.scan_prefix_each(b"zzz", { _, _ =>
+                called = true
+            })?
+            let miss_w = db.scan_prefix_each_while(b"zzz", { _, _ =>
+                called = true
+                true
+            })?
+            assert !called && empty_e.rows == 0 && empty_e.bytes == 0
+            assert empty_w.rows == 0 && empty_w.bytes == 0
+            assert miss_e.rows == 0 && miss_e.bytes == 0
+            assert miss_w.rows == 0 && miss_w.bytes == 0
+
+            // Flush to an SST-only view and verify defer_advance flag and direct helper parity.
+            db.flush()?
+            let snap = db.manifest.next_seq - 1
+            let tables = db.tables.view_linear()
+            let blobs = db.blobs.view_linear()
+            let eager = merge_iter_open_mode(
+                db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, false,
+            )?
+            let defer_it = merge_iter_open_mode(
+                db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, true,
+            )?
+            assert merge_iter_valid(eager) && !eager.has_pending_sst
+            let stepped: u64 = 0
+            while merge_iter_valid(defer_it) {
+                assert stepped < ref_entries.len() && defer_it.has_pending_sst
+                assert std.bytes.eq(
+                    merge_iter_key_view(defer_it), ref_entries[stepped].key.view_of(),
+                )
+                assert std.bytes.eq(
+                    merge_iter_val_view(defer_it), ref_entries[stepped].value.view_of(),
+                )
+                stepped += 1
+                merge_iter_step(mut defer_it, db.mem, tables, blobs)?
+            }
+            assert stepped == ref_entries.len() && !defer_it.has_pending_sst
+            let (sl_r, sl_b) = merge_scan_each_slots(
+                db.mem, db.manifest, tables, db.slots, blobs, db.verified.view_of(),
+                b"", b"", .All, snap, { _, _ => () },
+            )?
+            let (wh_r, wh_b) = merge_scan_while(
+                db.mem, db.manifest, tables, blobs, b"", b"", .All, snap, { _, _ => true },
+            )?
+            assert sl_r == wh_r && sl_b == wh_b && sl_r == ref_st.rows && sl_b == ref_st.bytes
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move db, err)?
+    }
+}
+
+test "scan_each_while defers reading the next SST block on early stop" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/stream_scan_while_defer"
+        let opts = Config { block_size: 160, auto_compact: false, verify_on_open: .Fast }
+        let db = KvDb.open_with(dir, opts)?
+        let sp = ""
+        let b1_off: u64 = 0
+        let expected: Vec<Entry> = []
+        let e1: Option<Error> = try {
+            for i in 0..8 {
+                let k = et_key("d_", i)
+                let v = et_val(i + 1, 50)
+                db.put(k.view_of(), v.view_of())?
+                expected.push(Entry { key: k, value: v })
+            }
+            db.flush()?
+            let tables = db.tables.view_linear()
+            assert tables.len() == 1
+            let meta = tables[0].meta
+            assert meta.block_count >= 2
+            sp = sst_file_path(dir, tables[0].id)
+            let scratch = std.bytes.Bytes.new()
+            b1_off = sst_read_row_parts(tables[0].backing, meta, 1, mut scratch)?.block_off
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move db, e1)?
+
+        assert b1_off > 0
+        let orig = std.sys.Fs.read(sp)?
+        std.sys.Fs.write(sp, et_flip_byte(orig.view_of(), b1_off))?
+
+        let db2 = KvDb.open_with(dir, opts)?
+        let e2: Option<Error> = try {
+            let snap = db2.manifest.next_seq - 1
+            let tables = db2.tables.view_linear()
+            let blobs = db2.blobs.view_linear()
+            // Eager advance faults on corrupt block 1 while preparing block 0's final row.
+            let eager_rows: u64 = 0
+            let eager_corrupt = false
+            try {
+                let it = merge_iter_open_mode(
+                    db2.mem, db2.manifest, tables, blobs, b"", b"", .All, snap, false,
+                )?
+                while merge_iter_valid(it) {
+                    eager_rows += 1
+                    merge_iter_step(mut it, db2.mem, tables, blobs)?
+                }
+            } catch {
+                Error.Corrupt => eager_corrupt = true,
+                e => fail e,
+            }
+            let b0_rows = eager_rows + 1
+            assert eager_corrupt && eager_rows >= 1 && b0_rows < expected.len()
+
+            // Stopping on block 0's last row via scan_each_while never reads block 1.
+            let got: Vec<Entry> = []
+            let st = collect_while(db2, .None, .None, .Some(b0_rows), mut got)?
+            assert mh_entries_eq(got.view_of(), expected.view_of()[0..b0_rows])
+            assert st.rows == b0_rows && st.bytes == mt_each_bytes(got)
+
+            // Asking for one more row crosses into block 1 and fails Corrupt.
+            let past: Vec<Entry> = []
+            let past_corrupt = false
+            try {
+                let _ = collect_while(db2, .None, .None, .Some(b0_rows + 1), mut past)?
+            } catch {
+                Error.Corrupt => past_corrupt = true,
+                e => fail e,
+            }
+            assert past_corrupt
+            .None
+        } catch { e => .Some(e) }
+        et_close_res(move db2, e2)?
+    }
+}

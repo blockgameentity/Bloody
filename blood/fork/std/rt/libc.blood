@@ -1,0 +1,973 @@
+/// std.rt: the private seam to libc, written in Blood.
+///
+/// Every call the native runtime makes outside its own memory — a clock, an aligned block, a write
+/// — is declared here once, with the symbol C knows it by, and nothing but this namespace calls it.
+/// Clock ops live in `std/rt/sys.blood` and argument ops in `std/rt/args.blood`, so one Blood body
+/// serves every target.
+///
+/// The declarations sit in their own file, apart from `std/rt/sys.blood` and sibling `std/rt/`
+/// helpers, because a fixture store once seeded `std.rt` without `std`: `std/rt/sys.blood` reads
+/// `std.os.linux()` and a real clock id, which a bare store cannot resolve. The file mappings below
+/// keep the property that made the split worth having: they name only libc, this namespace's own
+/// constants, and the shared `std.rt` raw-load intrinsics from `std/rt/mem.blood`.
+namespace std.rt;
+
+/// A C `timespec`: `{ time_t tv_sec; long tv_nsec; }`, two 64-bit integers on every supported
+/// target.
+@derive(Copy)
+@repr(C)
+pub struct std.os.Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+/// A non-null C string pointer; only the runtime constructs one from a process vector.
+@derive(Copy)
+pub enum std.rt.CStrPtr {
+    priv Raw { addr: u64 },
+}
+
+/// The libc calls the runtime makes. `std.rt` is the only namespace that may name them.
+/// `shareable`: the `malloc` family, page calls, `clock_gettime`, `clock_gettime_nsec_np`, `strlen`,
+/// `dlsym`, and `dlerror` are all thread-safe on the supported hosts (`dlerror` is
+/// implementation-defined in POSIX and uses per-thread error state on glibc, musl, and Darwin), and
+/// a worker that grows a buffer or probes an optional symbol reaches them.
+pub shareable extern service std.rt.RtSys {
+    priv fn strlen(p: std.rt.CStrPtr) -> u64 = "strlen";
+    /// Reads clock `clock` into `ts`, returning 0 on success.
+    @target(os: "linux", os: "macos") fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime";
+    /// Reads Darwin clock `clock` directly in nanoseconds (returns `0` on failure), avoiding
+    /// `Timespec` conversion and providing native tick resolution on `CLOCK_UPTIME_RAW`.
+    @target(os: "macos") priv fn clock_gettime_nsec_np(clock: i32) -> u64 = "clock_gettime_nsec_np";
+    /// `bytes` bytes aligned to `align`, at `mem`, returning 0 on success. Buffer blocks carry
+    /// 64-byte-aligned items, so the block's own base has to be 64-byte aligned and `malloc`,
+    /// which promises 16, is not enough.
+    @target(os: "linux", os: "macos", os: "wasm") fn posix_memalign(mut mem: u64, align: u64, bytes: u64) -> i32 = "posix_memalign";
+    /// The `malloc` block at `p` resized to `bytes`, its bytes kept up to the shorter of the two,
+    /// or zero (and `p` untouched) when the host refuses. A large block may move by remapping its
+    /// pages instead of copying them; only [[buf_resize]] calls it.
+    @target(os: "linux", os: "macos", os: "wasm") priv fn realloc(p: u64, bytes: u64) -> u64 = "realloc";
+    /// `count` items of `size` bytes the host has zeroed, or zero when it refuses. A large fresh
+    /// block comes back from pages the host never wrote, so it costs no fill; only
+    /// [[buf_alloc_zeroed_buf]] calls it.
+    @target(os: "linux", os: "macos", os: "wasm") priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    /// `bytes` bytes at `hint` (0: the host chooses) with `prot` protection and `flags`
+    /// mapping, or every address bit set when the host refuses. `fd` backs the mapping,
+    /// or -1 for an anonymous one. Used by the file mappings below and sibling `std` runtime
+    /// helpers (`std/rt/` and `std/hot/rt.blood`).
+    @target(os: "linux", os: "macos") priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    /// `prot` protection over the `bytes` at `addr`, returning 0 on success.
+    @target(os: "linux", os: "macos") priv fn mprotect(addr: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    /// Hands the `bytes` at `addr` back to the host, returning 0 on success.
+    @target(os: "linux", os: "macos") priv fn munmap(addr: u64, bytes: u64) -> i32 = "munmap";
+    /// Tells the host how the `bytes` at `addr` will be used, returning 0 on success; std.rt's
+    /// slabs pass `SLAB_MADV_RELEASE` for a whole slab whose pages may go.
+    @target(os: "linux", os: "macos") priv fn madvise(addr: u64, bytes: u64, advice: i32) -> i32 = "madvise";
+    /// Looks up optional libc symbol `name` in `handle`, returning its address or `0`.
+    @target(os: "linux", os: "macos") priv fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
+    /// Takes this thread's pending dynamic-linker error message (`0` when there is none), clearing it.
+    @target(os: "linux", os: "macos") priv fn dlerror() -> u64 = "dlerror";
+    /// Calls glibc `int malloc_trim(size_t pad)` resolved via [[dlsym]], so macOS and musl links
+    /// carry zero undefined `malloc_trim` symbol.
+    @target(os: "linux") @indirect priv fn call_malloc_trim(fp: u64, pad: u64) -> i32;
+    /// Calls Darwin `size_t malloc_zone_pressure_relief(malloc_zone_t *zone, size_t goal)` resolved
+    /// via [[dlsym]], so Linux links carry zero undefined Darwin symbol.
+    @target(os: "macos") @indirect priv fn call_malloc_zone_pressure_relief(fp: u64, zone: u64, goal: u64) -> u64;
+    /// Thread-local POSIX `errno` pointer on Linux (`__errno_location`).
+    @target(os: "linux") priv fn errno_location() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
+    /// Thread-local POSIX `errno` pointer on macOS (`__error`).
+    @target(os: "macos") priv fn darwin_error() -> Option<std.ffi.Ptr<i32>> = "__error";
+}
+
+/// A read-only private view of a file, `Fd`'s linear shape: one linear root over plain bits
+/// (`Page`'s own rule — a match on a linear copies it), the fields `priv` so the address
+/// crosses only through the ops below, every read field-reading without a move, and
+/// `ReadMap.close` taking the handle by move so no second owner can unmap or read a range
+/// the host has taken back. A zero `bytes` is the empty view: no mapping, nothing to unmap.
+pub linear struct std.rt.ReadMap {
+    priv addr: u64,
+    priv bytes: u64,
+}
+
+/// Reads the thread-local POSIX `errno` after a failed `mmap`/`munmap`, falling back to
+/// `fallback` when the host left `errno == 0` or is not POSIX.
+@overflow(trap)
+priv fn rt_posix_errno(fallback: i32) -> i32 {
+    let ptr_opt: Option<std.ffi.Ptr<i32>> = if std.os.target_os() == 0u8 {
+        provide { std.rt.RtSys } { std.rt.RtSys.errno_location() }
+    } else if std.os.target_os() == 1u8 {
+        provide { std.rt.RtSys } { std.rt.RtSys.darwin_error() }
+    } else {
+        Option<std.ffi.Ptr<i32>>.None
+    };
+    match ptr_opt {
+        Option.Some(p) => {
+            let a: u64 = p.raw();
+            let b0: u32 = rt_load_u8(a, 0u64).to_u32();
+            let b1: u32 = rt_load_u8(a, 1u64).to_u32();
+            let b2: u32 = rt_load_u8(a, 2u64).to_u32();
+            let b3: u32 = rt_load_u8(a, 3u64).to_u32();
+            let code: i32 = (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32();
+            if code > 0 { code } else { fallback }
+        },
+        Option.None => fallback,
+    }
+}
+
+/// Maps `bytes` of the file open as descriptor `fd`, starting at `offset`, as a read-only
+/// private view (`PROT_READ`, `MAP_PRIVATE`), failing `std.os.Errno` (`EBADF` for a closed or
+/// negative descriptor, `EINVAL` when `offset` exceeds `i64::MAX` (the largest signed `off_t`)
+/// or `offset + bytes` exceeds it, including zero-length asks with an out-of-range `offset`),
+/// `ENOSYS` for a non-zero `offset` on Windows or any non-empty mapping on WASM, or the host
+/// `errno` when `mmap(2)` fails, with `ENOMEM` fallback). `offset` must be page-aligned when
+/// `bytes > 0`. A zero-length ask with a valid `offset` is the empty view and returns `(0, 0)`
+/// without mapping. The mapping outlives `fd`, and assumes the file is not concurrently
+/// truncated below `offset + bytes` (touching truncated pages can raise `SIGBUS`).
+/// Raw read-only mapping helper shared by `std.ReadMap` and `std.rt.ReadMap`: returns `(addr, bytes)`.
+@overflow(trap)
+pub fn std.rt.read_map_raw_at(fd: i32, offset: u64, bytes: u64) -> (u64, u64) fails { std.os.Errno } {
+    if fd < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    } else if offset > 0x7fff_ffff_ffff_ffffu64 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    } else if bytes == 0u64 {
+        (0u64, 0u64)
+    } else if bytes > 0x7fff_ffff_ffff_ffffu64 - offset {
+        fail std.os.Errno { code: std.os.EINVAL }
+    } else if std.os.target_os() == 2u8 {
+        if offset != 0u64 { fail std.os.Errno { code: std.os.ENOSYS } };
+        let addr: u64 = wfd_map_ro(fd, bytes)?;
+        (addr, bytes)
+    } else if std.os.target_os() == 3u8 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    } else {
+        provide { std.rt.RtSys } {
+            let addr: u64 = std.rt.RtSys.mmap(0u64, bytes, std.rt.PROT_READ, std.rt.MAP_PRIVATE, fd, offset);
+            if addr == std.rt.MAP_FAILED {
+                fail std.os.Errno { code: rt_posix_errno(std.os.ENOMEM) }
+            } else {
+                (addr, bytes)
+            }
+        }
+    }
+}
+
+/// Maps `bytes` of the file open as descriptor `fd` from offset 0 as a read-only private view
+/// (`PROT_READ`, `MAP_PRIVATE`). Equivalent to [[std.rt.read_map_raw_at]] with `offset = 0`.
+@overflow(trap)
+pub fn std.rt.read_map_raw(fd: i32, bytes: u64) -> (u64, u64) fails { std.os.Errno } {
+    std.rt.read_map_raw_at(fd, 0u64, bytes)?
+}
+
+/// `bytes` of the file open as descriptor `fd` as a read-only shared view (`PROT_READ`,
+/// `MAP_SHARED`), so writes by another process or descriptor stay visible through the mapping.
+/// Fails `std.os.Errno` (`EBADF`, `ENOSYS` on WASM, or the host `errno`/Win32 error with
+/// `ENOMEM` fallback). Checks the raw `u64` address against `MAP_FAILED` instead of relying on a
+/// signed return, so AArch64 TBI/MTE pointers with bit 63 set stay sound. A zero-length ask yields
+/// `0` without mapping; the mapping outlives `fd`.
+@overflow(trap)
+pub fn std.rt.read_map_shared_raw(fd: i32, bytes: u64) -> u64 fails { std.os.Errno } {
+    if fd < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    } else if bytes == 0u64 {
+        0u64
+    } else if std.os.target_os() == 2u8 {
+        wfd_map_ro(fd, bytes)?
+    } else if std.os.target_os() == 3u8 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    } else {
+        provide { std.rt.RtSys } {
+            let addr: u64 = std.rt.RtSys.mmap(0u64, bytes, std.rt.PROT_READ, std.rt.MAP_SHARED, fd, 0u64);
+            if addr == std.rt.MAP_FAILED {
+                fail std.os.Errno { code: rt_posix_errno(std.os.ENOMEM) }
+            } else {
+                addr
+            }
+        }
+    }
+}
+
+/// `bytes` of the file open as descriptor `fd` as a read-write shared view (`PROT_READ |
+/// PROT_WRITE`, `MAP_SHARED`): stores reach the file and every other mapping of it. POSIX only:
+/// Windows and WASM fail `ENOSYS` so callers keep descriptor I/O. Fails `EBADF` for a negative
+/// descriptor or the host `errno` with `ENOMEM` fallback, checking the raw address against
+/// `MAP_FAILED` like [[std.rt.read_map_shared_raw]]. A zero-length ask yields `0` without
+/// mapping; the mapping outlives `fd`.
+@overflow(trap)
+pub fn std.rt.rw_map_shared_raw(fd: i32, bytes: u64) -> u64 fails { std.os.Errno } {
+    if fd < 0 {
+        fail std.os.Errno { code: std.os.EBADF }
+    } else if bytes == 0u64 {
+        0u64
+    } else if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    } else {
+        provide { std.rt.RtSys } {
+            let addr: u64 = std.rt.RtSys.mmap(0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_SHARED, fd, 0u64);
+            if addr == std.rt.MAP_FAILED {
+                fail std.os.Errno { code: rt_posix_errno(std.os.ENOMEM) }
+            } else {
+                addr
+            }
+        }
+    }
+}
+
+@overflow(trap)
+pub fn std.rt.read_map(fd: i32, bytes: u64) -> std.rt.ReadMap fails { std.os.Errno } {
+    let (addr, len): (u64, u64) = std.rt.read_map_raw(fd, bytes)?;
+    std.rt.ReadMap { addr, bytes: len }
+}
+
+/// The mapped byte length: what every read is bounds-checked against.
+pub fn std.rt.ReadMap.len(map: std.rt.ReadMap) -> u64 {
+    map.bytes
+}
+
+@inline
+@overflow(trap)
+pub fn std.rt.read_map_byte_raw(addr: u64, bytes: u64, at: u64) -> Option<u8> {
+    if at >= bytes {
+        Option<u8>.None
+    } else {
+        Option<u8>.Some(rt_load_u8(addr, at))
+    }
+}
+
+/// Copies `buf.len` bytes at `off` from `addr..addr+bytes` into `buf` via `rt_memmove`,
+/// returning `false` when the ask falls past `bytes`.
+@overflow(trap)
+priv fn raw_read_into(addr: u64, bytes: u64, off: u64, mut buf: [u8]) -> bool {
+    if off > bytes || buf.len > bytes - off {
+        false
+    } else {
+        if buf.len > 0u64 {
+            rt_memmove(rt_slice_ptr(buf), 0u64, addr, off, buf.len);
+        };
+        true
+    }
+}
+
+/// The low `width` bytes of one word: the mask a whole-word load keeps for a narrower field.
+@inline
+@overflow(trap)
+priv fn low_bytes_mask(width: u64) -> u64 {
+    if width >= 8u64 { 18446744073709551615u64 } else { (1u64 << (width * 8u64)) - 1u64 }
+}
+
+/// Reads `width` little-endian bytes (`1..=8`) at `off` from `addr..addr+bytes`, or `0` out of range.
+/// One unaligned whole-word load, masked to `width`, whenever those eight bytes lie inside the view;
+/// the byte-at-a-step loop is left for the last `width < 8` bytes of a mapping, where a word load
+/// would read past its end.
+@inline
+@overflow(trap)
+priv fn raw_read_le(addr: u64, bytes: u64, off: u64, width: u64) -> u64 {
+    if width == 0u64 || width > 8u64 || off > bytes || width > bytes - off {
+        0u64
+    } else if 8u64 <= bytes - off {
+        rt_load_u64(addr, off) & low_bytes_mask(width)
+    } else {
+        let out: u64 = 0u64;
+        for i in 0..width {
+            out = out | (rt_load_u8(addr, off + i).to_u64() << (i * 8u64))
+        };
+        out
+    }
+}
+
+@overflow(trap)
+pub fn std.rt.read_map_slice_raw(addr: u64, bytes: u64, off: u64, len: u64, mut buf: [u8]) -> u64 {
+    if len > buf.len || off > bytes || len > bytes - off {
+        0
+    } else if len == 0u64 {
+        0
+    } else if len == buf.len {
+        let _ = raw_read_into(addr, bytes, off, mut buf);
+        len
+    } else {
+        for i in 0..len {
+            buf[i] = rt_load_u8(addr, off + i)
+        };
+        len
+    }
+}
+
+@overflow(trap)
+pub fn std.rt.read_map_into_raw(addr: u64, bytes: u64, off: u64, mut buf: [u8]) -> bool {
+    raw_read_into(addr, bytes, off, mut buf)
+}
+
+@inline
+@overflow(trap)
+pub fn std.rt.read_map_le_raw(addr: u64, bytes: u64, off: u64, width: u64) -> u64 {
+    raw_read_le(addr, bytes, off, width)
+}
+
+/// Hands the `bytes` at `addr` back to the host, failing `std.os.Errno` when it refuses them.
+/// Only `std.rt` names the libc call, so `ReadMap.close`, one namespace in, routes its unmap
+/// through here the way `shm_unmap` and `page_release` do.
+@overflow(trap)
+priv fn munmap_pages(addr: u64, bytes: u64) fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 {
+        wfd_unmap_ro(addr)?
+    } else if std.os.target_os() == 3u8 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    } else {
+        provide { std.rt.RtSys } {
+            let rc: i32 = std.rt.RtSys.munmap(addr, bytes);
+            if rc != 0 {
+                fail std.os.Errno { code: rt_posix_errno(std.os.EINVAL) }
+            }
+        }
+    }
+}
+
+/// Maximum total attempts for `madvise(2)` when the kernel reports transient `EAGAIN`.
+priv const MADVISE_MAX_ATTEMPTS: u64 = 8u64;
+
+/// Gives the kernel a paging hint (`madvise(2)`) for the mapped `bytes` at `addr`, retrying
+/// transient `EAGAIN` up to `MADVISE_MAX_ATTEMPTS` times. Empty ranges, Windows, and WASM are
+/// no-ops. Only `std.rt` names `RtSys.madvise`, matching [[std.rt.read_map_close_raw]].
+@overflow(trap)
+pub fn std.rt.read_map_advise_raw(addr: u64, bytes: u64, advice: i32) fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 {
+        return
+    } else if std.os.target_os() == 3u8 {
+        return
+    };
+    if bytes > 0u64 {
+        provide { std.rt.RtSys } {
+            loop (attempt: u64 = 1u64) {
+                if std.rt.RtSys.madvise(addr, bytes, advice) == 0 {
+                    break
+                };
+                let code: i32 = rt_posix_errno(std.os.EINVAL);
+                if code == std.os.EAGAIN && attempt < MADVISE_MAX_ATTEMPTS {
+                    continue(attempt + 1u64)
+                };
+                fail std.os.Errno { code }
+            }
+        }
+    };
+    ()
+}
+
+@overflow(trap)
+pub fn std.rt.read_map_close_raw(addr: u64, bytes: u64) fails { std.os.Errno } {
+    if bytes > 0u64 {
+        munmap_pages(addr, bytes)?
+    };
+    ()
+}
+
+/// Hands the mapping back to the host and gives the view up: the last op, taking the handle by
+/// move so nothing can unmap it twice. An empty view holds no pages and needs no unmap.
+@overflow(trap)
+pub fn std.rt.ReadMap.close(move map: std.rt.ReadMap) fails { std.os.Errno } {
+    match map {
+        std.rt.ReadMap { addr, bytes } => std.rt.read_map_close_raw(addr, bytes)?,
+    }
+}
+
+/// Process-wide `ReadView` generation-checked slot table (`ROOT_RV_*` in [[RtRoot]]):
+/// each 32-byte slot holds `{ state: (gen << 16) | (closing << 15) | active_readers, addr, bytes, next_free }`.
+priv const RV_MAX_SLOTS: u64 = 65536u64;
+priv const RV_SLOT_SHIFT: u64 = 5u64;
+priv const RV_TABLE_BYTES: u64 = 2097152u64;
+priv const RV_READERS_MASK: u64 = 32767u64;
+priv const RV_CLOSING_BIT: u64 = 32768u64;
+priv const RV_GEN_SHIFT: u64 = 16u64;
+
+@overflow(trap)
+priv fn rv_ensure_table() -> u64 {
+    let state_at: u64 = root_at(ROOT_RV_STATE);
+    loop (spins: u64 = 0u64) {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire);
+        if st == 2u32 {
+            break rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64)
+        } else if st == 0u32 {
+            let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                state_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            );
+            if won {
+                let mapped: u64 = if std.os.target_os() == 2u8 {
+                    win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+                        std.rt.WinRtSys.virtual_alloc(
+                            Option.None,
+                            RV_TABLE_BYTES,
+                            WIN_MEM_RESERVE | WIN_MEM_COMMIT,
+                            WIN_PAGE_READWRITE,
+                        )
+                    })
+                } else if std.os.target_os() == 3u8 {
+                    0u64
+                } else {
+                    provide { std.rt.RtSys } {
+                        std.rt.RtSys.mmap(
+                            0u64,
+                            RV_TABLE_BYTES,
+                            std.rt.PROT_READ | std.rt.PROT_WRITE,
+                            std.rt.MAP_PRIVATE | std.rt.MAP_ANON,
+                            -1,
+                            0u64,
+                        )
+                    }
+                };
+                if mapped == 0u64 || mapped == std.rt.MAP_FAILED {
+                    std.rt.atomic_store_at<u32>(state_at, 0u32, std.sync.Ordering.Release);
+                    std.rt.wake_all_u32(state_at);
+                    break 0u64
+                }
+                rt_atomic_store_u64(root_at(ROOT_RV_BASE), 0u64, mapped);
+                rt_atomic_store_u64(root_at(ROOT_RV_BUMP), 0u64, 1u64);
+                rt_atomic_store_u64(root_at(ROOT_RV_FREE), 0u64, 0u64);
+                std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release);
+                std.rt.wake_all_u32(state_at);
+                break mapped
+            }
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        } else {
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        }
+    }
+}
+
+@overflow(trap)
+priv fn rv_alloc_slot(tbase: u64) -> u64 {
+    let free_at: u64 = root_at(ROOT_RV_FREE);
+    let popped: u64 = loop (head: u64 = std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) {
+        let slot: u64 = head & 0xFFFF_FFFFu64;
+        if slot == 0u64 { break 0u64 }
+        let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+        let next_slot: u64 = std.rt.atomic_load_at<u64>(entry + 24u64, std.sync.Ordering.Relaxed);
+        let next_head: u64 = std.u64.wrapping_add(head & 0xFFFF_FFFF_0000_0000u64, 0x1_0000_0000u64) | next_slot;
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            free_at, head, next_head, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if won { break slot }
+        else { continue(std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) }
+    };
+    if popped != 0u64 { return popped }
+    let bump_at: u64 = root_at(ROOT_RV_BUMP);
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(bump_at, std.sync.Ordering.Acquire)) {
+        if cur >= RV_MAX_SLOTS { break 0u64 }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            bump_at, cur, cur + 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if won { break cur }
+        else { continue(std.rt.atomic_load_at<u64>(bump_at, std.sync.Ordering.Acquire)) }
+    }
+}
+
+@overflow(trap)
+priv fn rv_recycle_slot(tbase: u64, slot: u64) {
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    let free_at: u64 = root_at(ROOT_RV_FREE);
+    loop (head: u64 = std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) {
+        std.rt.atomic_store_at<u64>(entry + 24u64, head & 0xFFFF_FFFFu64, std.sync.Ordering.Relaxed);
+        let next_head: u64 = std.u64.wrapping_add(head & 0xFFFF_FFFF_0000_0000u64, 0x1_0000_0000u64) | slot;
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            free_at, head, next_head, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if won { break }
+        else { continue(std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) }
+    }
+}
+
+/// A non-linear read-only view of mapped pages backed by a generation-checked, reader-pinned slot:
+/// created from a linear `std.ReadMap` via `std.rt.read_map_into_view`, and released once via
+/// `ReadView.close`. Any read after `close` traps `use_after_free`, and any second or aliased
+/// `close` fails `std.os.EINVAL` without calling `munmap`.
+@derive(Copy)
+pub struct std.rt.ReadView {
+    priv slot: u64,
+    priv gen: u64,
+}
+
+/// Constructs an empty `ReadView` inside `std.rt`.
+priv fn make_empty_read_view() -> std.rt.ReadView {
+    std.rt.ReadView { slot: 0u64, gen: 0u64 }
+}
+
+/// Moves `(addr, bytes)` into a fresh slot without trapping: the empty view for zero `bytes`, or
+/// when the table cannot be allocated, every usable slot is live, or the claimed slot's
+/// generation is exhausted.
+@overflow(trap)
+priv fn rv_try_into_view(addr: u64, bytes: u64) -> std.rt.ReadView {
+    if bytes == 0u64 { return make_empty_read_view() }
+    let tbase: u64 = rv_ensure_table();
+    if tbase == 0u64 { return make_empty_read_view() }
+    rv_fill_slot(tbase, rv_alloc_slot(tbase), addr, bytes)
+}
+
+@overflow(trap)
+priv fn rv_into_view(addr: u64, bytes: u64) -> std.rt.ReadView {
+    let v: std.rt.ReadView = rv_try_into_view(addr, bytes);
+    if bytes != 0u64 && v.slot == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) }
+    v
+}
+
+/// Publishes `(addr, bytes)` in claimed `slot` under its next generation, or answers the empty
+/// view for slot `0` (none free) or an exhausted generation, which retires the slot for good.
+@overflow(trap)
+priv fn rv_fill_slot(tbase: u64, slot: u64, addr: u64, bytes: u64) -> std.rt.ReadView {
+    if slot == 0u64 { return make_empty_read_view() }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    let prev_gen: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) >> RV_GEN_SHIFT;
+    let next_gen: u64 = prev_gen + 1u64;
+    if (next_gen >> 48u64) != 0u64 { return make_empty_read_view() }
+    rt_store_u64(entry, 8u64, addr);
+    rt_store_u64(entry, 16u64, bytes);
+    std.rt.atomic_store_at<u64>(entry + 24u64, 0u64, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<u64>(entry, next_gen << RV_GEN_SHIFT, std.sync.Ordering.Release);
+    std.rt.ReadView { slot, gen: next_gen }
+}
+
+@inline
+@overflow(trap)
+priv fn rv_unpin(entry: u64) {
+    if entry != 0u64 {
+        let _ = std.rt.atomic_fetch_sub_at<u64>(entry, 1u64, std.sync.Ordering.Release);
+    }
+}
+
+@overflow(trap)
+priv fn rv_pin(slot: u64, gen: u64) -> (u64, u64, u64) {
+    if slot == 0u64 && gen == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    if slot == 0u64 || slot >= RV_MAX_SLOTS || gen == 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64);
+    }
+    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64);
+    if tbase == 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64);
+    }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) {
+        if (cur >> 15u64) != (gen << 1u64) {
+            rt_trap(TRAP_USE_AFTER_FREE, 0u64);
+        }
+        if (cur & RV_READERS_MASK) == RV_READERS_MASK {
+            continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire))
+        } else {
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                entry, cur, cur + 1u64, std.sync.Ordering.Acquire, std.sync.Ordering.Acquire,
+            );
+            if won { break }
+            else { continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) }
+        }
+    };
+    (entry, rt_load_u64(entry, 8u64), rt_load_u64(entry, 16u64))
+}
+
+@overflow(trap)
+priv fn rv_len(slot: u64, gen: u64) -> u64 {
+    if slot == 0u64 && gen == 0u64 { return 0u64 }
+    if slot == 0u64 || slot >= RV_MAX_SLOTS || gen == 0u64 { return 0u64 }
+    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64);
+    if tbase == 0u64 { return 0u64 }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    let (ep, bytes): (u64, u64) = loop (cur: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) {
+        if (cur >> 15u64) != (gen << 1u64) { break (0u64, 0u64) }
+        if (cur & RV_READERS_MASK) == RV_READERS_MASK {
+            continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire))
+        } else {
+            let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                entry, cur, cur + 1u64, std.sync.Ordering.Acquire, std.sync.Ordering.Acquire,
+            );
+            if won { break (entry, rt_load_u64(entry, 16u64)) }
+            else { continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) }
+        }
+    };
+    rv_unpin(ep);
+    bytes
+}
+
+@overflow(trap)
+priv fn rv_byte(slot: u64, gen: u64, at: u64) -> Option<u8> {
+    let (entry, addr, bytes): (u64, u64, u64) = rv_pin(slot, gen);
+    let out: Option<u8> = if at >= bytes {
+        Option<u8>.None
+    } else {
+        Option<u8>.Some(rt_load_u8(addr, at))
+    };
+    rv_unpin(entry);
+    out
+}
+
+@inline
+@overflow(trap)
+priv fn rv_read_le(slot: u64, gen: u64, off: u64, width: u64) -> u64 {
+    let (entry, addr, bytes): (u64, u64, u64) = rv_pin(slot, gen);
+    let out: u64 = raw_read_le(addr, bytes, off, width);
+    rv_unpin(entry);
+    out
+}
+
+@overflow(trap)
+priv fn rv_read_into(slot: u64, gen: u64, off: u64, mut buf: [u8]) -> bool {
+    let (entry, addr, bytes): (u64, u64, u64) = rv_pin(slot, gen);
+    let ok: bool = raw_read_into(addr, bytes, off, mut buf);
+    rv_unpin(entry);
+    ok
+}
+
+@overflow(trap)
+priv fn rv_close(slot: u64, gen: u64) fails { std.os.Errno } {
+    if slot == 0u64 && gen == 0u64 { return }
+    if slot == 0u64 || slot >= RV_MAX_SLOTS || gen == 0u64 {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64);
+    if tbase == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    loop (cur: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) {
+        if (cur >> 15u64) != (gen << 1u64) { fail std.os.Errno { code: std.os.EINVAL } }
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            entry, cur, cur | RV_CLOSING_BIT, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        );
+        if won { break }
+        else { continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) }
+    };
+    loop (spins: u64 = 0u64) {
+        if (std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) & RV_READERS_MASK) == 0u64 { break }
+        else {
+            if spins >= 32u64 { pool_yield() };
+            continue(if spins < 32u64 { spins + 1u64 } else { spins })
+        }
+    };
+    let addr: u64 = rt_load_u64(entry, 8u64);
+    let bytes: u64 = rt_load_u64(entry, 16u64);
+    rt_store_u64(entry, 8u64, 0u64);
+    rt_store_u64(entry, 16u64, 0u64);
+    let err_code: i32 = try {
+        munmap_pages(addr, bytes)?;
+        0
+    } catch {
+        std.os.Errno { code } => if code != 0 { code } else { std.os.EINVAL },
+    };
+    rv_recycle_slot(tbase, slot);
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Pins `(slot, gen)` without trapping: `(entry, addr, bytes)` while the slot is open, or all
+/// zeros when it is empty, closed, closing, recycled to a newer generation, or its reader count
+/// is saturated. The compare-exchange retries while other pins change the count.
+@overflow(trap)
+priv fn rv_try_pin(slot: u64, gen: u64) -> (u64, u64, u64) {
+    if slot == 0u64 || slot >= RV_MAX_SLOTS || gen == 0u64 { return (0u64, 0u64, 0u64) }
+    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_RV_BASE), 0u64);
+    if tbase == 0u64 { return (0u64, 0u64, 0u64) }
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT);
+    let won: bool = loop (cur: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) {
+        if (cur >> 15u64) != (gen << 1u64) { break false }
+        // A saturated reader count refuses the pin rather than spinning on it.
+        if (cur & RV_READERS_MASK) == RV_READERS_MASK { break false }
+        let (_, ok): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            entry, cur, cur + 1u64, std.sync.Ordering.Acquire, std.sync.Ordering.Acquire,
+        );
+        if ok { break true }
+        else { continue(std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)) }
+    };
+    if !won { return (0u64, 0u64, 0u64) }
+    (entry, rt_load_u64(entry, 8u64), rt_load_u64(entry, 16u64))
+}
+
+/// Moves ownership of a raw `(addr, bytes)` mapping into the generation-checked view table
+/// behind [[std.rt.ReadView]], answering its `(slot, gen)`; only
+/// [[std.rt.shared_view_close_raw]] unmaps it afterwards. A zero `bytes` answers `(0, 0)`. When
+/// the table cannot take it (no table memory, or all 65,535 usable slots live) the pages are
+/// unmapped and this fails `ENOMEM` instead of trapping, so callers keep descriptor I/O.
+pub fn std.rt.shared_view_register_raw(addr: u64, bytes: u64) -> (u64, u64) fails { std.os.Errno } {
+    shared_view_adopt(addr, bytes, rv_try_into_view(addr, bytes))?
+}
+
+/// The `(slot, gen)` of `v`, the registration of `(addr, bytes)`; an empty `v` for a non-empty
+/// mapping means the table refused it, so its pages are unmapped and this fails `ENOMEM`.
+priv fn shared_view_adopt(addr: u64, bytes: u64, v: std.rt.ReadView) -> (u64, u64) fails { std.os.Errno } {
+    if bytes != 0u64 && v.slot == 0u64 {
+        std.rt.read_map_close_raw(addr, bytes)?;
+        fail std.os.Errno { code: std.os.ENOMEM }
+    }
+    (v.slot, v.gen)
+}
+
+/// Pins the registered mapping `(slot, gen)` against [[std.rt.shared_view_close_raw]]:
+/// `(entry, addr, bytes)` while it is open, or `(0, 0, 0)` once it is closed or recycled
+/// (never a trap). Every non-zero `entry` must reach [[std.rt.shared_view_unpin_raw]].
+pub fn std.rt.shared_view_try_pin_raw(slot: u64, gen: u64) -> (u64, u64, u64) {
+    rv_try_pin(slot, gen)
+}
+
+/// Hands back one pin taken by [[std.rt.shared_view_try_pin_raw]]; a zero `entry` is a no-op.
+@inline
+pub fn std.rt.shared_view_unpin_raw(entry: u64) {
+    rv_unpin(entry)
+}
+
+/// Closes the registered mapping `(slot, gen)` once: later pins answer zeros, the close waits
+/// for live pins to drain, then unmaps. A second or stale close fails `std.os.EINVAL`.
+pub fn std.rt.shared_view_close_raw(slot: u64, gen: u64) fails { std.os.Errno } {
+    rv_close(slot, gen)?
+}
+
+/// An empty read-only view holding no mapped pages.
+pub fn std.rt.ReadView.empty() -> std.rt.ReadView {
+    make_empty_read_view()
+}
+
+/// Transfers raw `(addr, bytes)` mapping ownership into a generation-checked `ReadView`.
+pub fn std.rt.read_map_into_view_raw(addr: u64, bytes: u64) -> std.rt.ReadView {
+    rv_into_view(addr, bytes)
+}
+
+/// Mapped byte length of `v` (`0` when empty or closed).
+pub fn std.rt.ReadView.len(v: std.rt.ReadView) -> u64 {
+    rv_len(v.slot, v.gen)
+}
+
+/// The byte at `at`, or `None` when `at` falls past `v`'s length; traps `use_after_free` if closed.
+@overflow(trap)
+pub fn std.rt.ReadView.byte(v: std.rt.ReadView, at: u64) -> Option<u8> {
+    rv_byte(v.slot, v.gen, at)
+}
+
+/// Reads `width` little-endian bytes (`1..=8`) at `off` without allocating; traps `use_after_free` if closed.
+@inline
+@overflow(trap)
+pub fn std.rt.ReadView.read_le(v: std.rt.ReadView, off: u64, width: u64) -> u64 {
+    rv_read_le(v.slot, v.gen, off, width)
+}
+
+/// Copies `buf.len` bytes at `off` into `buf` via bulk `rt_memmove`; `false` when out of bounds; traps `use_after_free` if closed.
+@overflow(trap)
+pub fn std.rt.ReadView.read_into(v: std.rt.ReadView, off: u64, mut buf: [u8]) -> bool {
+    rv_read_into(v.slot, v.gen, off, mut buf)
+}
+
+/// Unmaps `v` once when non-empty; a second or aliased `close` fails `std.os.EINVAL` without calling `munmap`.
+@overflow(trap)
+pub fn std.rt.ReadView.close(v: std.rt.ReadView) fails { std.os.Errno } {
+    rv_close(v.slot, v.gen)?
+}
+
+/// Linux `RTLD_DEFAULT` (`(void *)0` on glibc, musl, and 64-bit Bionic); Darwin uses `DARWIN_RTLD_DEFAULT`.
+priv const LINUX_RTLD_DEFAULT: u64 = 0u64;
+/// Linux `RTLD_LAZY | RTLD_NOLOAD` (`1 | 4`, identical across glibc, musl, and LP64 Bionic).
+priv const LINUX_RTLD_LAZY_NOLOAD: i32 = 5
+/// Darwin `RTLD_DEFAULT` (`(void *)-2`); Linux glibc/musl use `LINUX_RTLD_DEFAULT`.
+priv const DARWIN_RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffe
+
+/// Private Linux `dlopen`/`dlclose` seam for inspecting an already-loaded library without loading
+/// new images (`RTLD_NOLOAD`).
+@target(os: "linux")
+priv shareable extern service LinuxDlSys {
+    fn dlopen(path: str, flags: i32) -> u64 = "dlopen";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+}
+
+/// Looks up an optional symbol via `dlsym(handle, name)` and drains `dlerror()` on miss so later
+/// host or FFI callers never observe a stale dynamic-linker error. Returns `0` when absent or
+/// outside Linux and macOS.
+@cold
+priv fn rt_dlsym_optional(handle: u64, name: str) -> u64 {
+    if std.os.target_os() >= 2 { return 0 }
+    provide { std.rt.RtSys } {
+        let fp = std.rt.RtSys.dlsym(handle, name)
+        if fp == 0 { let _ = std.rt.RtSys.dlerror() }
+        fp
+    }
+}
+
+/// Looks up `name` within an already-loaded Linux shared object `soname` and its `DT_NEEDED`
+/// dependency tree (`RTLD_LAZY | RTLD_NOLOAD`), draining `dlerror()` on miss and releasing the
+/// handle via `dlclose` before returning. Returns `.None` off Linux or when `soname` is not
+/// loaded, and `.Some(addr)` (`0` when absent) when it is. Because `dlclose` runs before
+/// returning, treat a non-zero result as a presence check only and never invoke the pointer.
+@cold
+priv fn rt_linux_lib_symbol(soname: str, name: str) -> Option<u64> {
+    if !std.os.linux() { return .None }
+    let handle = provide { LinuxDlSys } { LinuxDlSys.dlopen(soname, LINUX_RTLD_LAZY_NOLOAD) }
+    if handle == 0 {
+        provide { std.rt.RtSys } { let _ = std.rt.RtSys.dlerror() }
+        return .None
+    }
+    defer {
+        let rc = provide { LinuxDlSys } { LinuxDlSys.dlclose(handle) }
+        if rc != 0 { provide { std.rt.RtSys } { let _ = std.rt.RtSys.dlerror() } }
+    }
+    .Some(rt_dlsym_optional(handle, name))
+}
+
+/// [[rt_dlsym_optional]] over `RTLD_DEFAULT` on Linux (the default global symbol scope, which can
+/// also include the caller's local group on Bionic), for `std.sys`. Returns `0` off Linux.
+priv fn std.sys.linux_symbol(name: str) -> u64 {
+    if !std.os.linux() { return 0 }
+    std.rt.rt_dlsym_optional(LINUX_RTLD_DEFAULT, name)
+}
+
+/// [[rt_linux_lib_symbol]] for `std.sys`: looks up `name` inside an already-loaded Linux shared
+/// object `soname` and its `DT_NEEDED` tree (ignoring symbols interposed by the main executable
+/// or unrelated libraries). Treat a non-zero result as a presence check only (never invoke the
+/// pointer, as `dlclose` runs before returning).
+priv fn std.sys.linux_lib_symbol(soname: str, name: str) -> Option<u64> {
+    std.rt.rt_linux_lib_symbol(soname, name)
+}
+
+/// Caches a non-zero `u32` tag in `RtRoot[off]` via compare-and-swap so steady-state callers skip
+/// dynamic symbol lookup. Racing first callers may each probe once; the first non-zero value wins.
+priv fn rt_root_u32_cached(off: u64, probe: () -> u32) -> u32 {
+    let slot = root_at(off)
+    let cached = std.rt.atomic_load_at<u32>(slot, .Acquire)
+    if cached != 0 { return cached }
+    let val = probe()
+    let (prev, won) = std.rt.atomic_cas_at<u32>(slot, 0, val, .AcqRel, .Acquire)
+    if won { val } else { prev }
+}
+
+/// Caches the non-zero initial Linux poll wait mode in `RtRoot[ROOT_LINUX_WAIT_MODE]`.
+priv fn rt_linux_wait_mode_cached(probe: () -> u32) -> u32 {
+    rt_root_u32_cached(ROOT_LINUX_WAIT_MODE, probe)
+}
+
+/// [[rt_linux_wait_mode_cached]] for `std.sys`.
+priv fn std.sys.linux_wait_mode_cached(probe: () -> u32) -> u32 {
+    std.rt.rt_linux_wait_mode_cached(probe)
+}
+
+/// Process-wide `RtRoot[ROOT_LINUX_PIDFD_STATE]` state tags (shared with `exit_wait.blood`).
+priv const std.LINUX_PIDFD_UNSET: u32 = 0
+priv const std.LINUX_PIDFD_ALLOWED: u32 = 1
+priv const std.LINUX_PIDFD_UNAVAILABLE: u32 = 2
+
+/// Caches the non-zero Linux `pidfd_open` state in `RtRoot[ROOT_LINUX_PIDFD_STATE]`
+/// ([[std.LINUX_PIDFD_ALLOWED]] or [[std.LINUX_PIDFD_UNAVAILABLE]]).
+priv fn std.linux_pidfd_cached(probe: () -> u32) -> u32 {
+    std.rt.rt_root_u32_cached(ROOT_LINUX_PIDFD_STATE, probe)
+}
+
+/// Latches `RtRoot[ROOT_LINUX_PIDFD_STATE]` to [[std.LINUX_PIDFD_UNAVAILABLE]] after
+/// `ENOSYS` or `EPERM`.
+priv fn std.linux_pidfd_disable() {
+    let slot = root_at(ROOT_LINUX_PIDFD_STATE)
+    std.rt.atomic_store_at<u32>(slot, std.LINUX_PIDFD_UNAVAILABLE, .Release)
+}
+
+/// Process-wide 2-bit state tags packed into `RtRoot[ROOT_LINUX_SYSCALL_GATE]`.
+priv const LINUX_SYSCALL_GATE_UNSET: u32 = 0
+priv const LINUX_SYSCALL_GATE_ALLOWED: u32 = 1
+priv const LINUX_SYSCALL_GATE_UNAVAILABLE: u32 = 2
+priv const LINUX_SYSCALL_GATE_MASK: u32 = 3
+
+/// Caches a 2-bit tag (`1` allowed or `2` unavailable) at even bit offset `shift` (`0..=30`) in
+/// the `u32` word at `addr` via compare-and-swap so steady-state callers skip `dlsym`. Racing
+/// first callers for the same slot may each probe once; the first non-zero tag wins, and
+/// concurrent writes to other slots retry without clobbering them. Any probe result other than
+/// `1` or `2` is not cached and returns `0` so callers fail closed.
+@inline
+priv fn rt_linux_syscall_gate_cached_at(addr: u64, shift: u32, probe: () -> u32) -> u32
+    requires shift <= 30 && (shift & 1) == 0
+{
+    let cur = std.rt.atomic_load_at<u32>(addr, .Acquire)
+    let cached = (cur >> shift) & LINUX_SYSCALL_GATE_MASK
+    if cached != 0 { return cached }
+    let tag = probe()
+    if tag != LINUX_SYSCALL_GATE_ALLOWED && tag != LINUX_SYSCALL_GATE_UNAVAILABLE {
+        return LINUX_SYSCALL_GATE_UNSET
+    }
+    let bits = tag << shift
+    loop (seen: u32 = cur) {
+        let existing = (seen >> shift) & LINUX_SYSCALL_GATE_MASK
+        if existing != 0 { break existing }
+        let (prev, won) = std.rt.atomic_cas_at<u32>(addr, seen, seen | bits, .AcqRel, .Acquire)
+        if won { break tag }
+        continue(prev)
+    }
+}
+
+/// [[rt_linux_syscall_gate_cached_at]] over `RtRoot[ROOT_LINUX_SYSCALL_GATE]` for `std.sys`.
+@inline
+priv fn std.sys.linux_syscall_gate_cached(shift: u32, probe: () -> bool) -> bool
+    requires shift <= 30 && (shift & 1) == 0
+{
+    let tag = std.rt.rt_linux_syscall_gate_cached_at(
+        root_at(ROOT_LINUX_SYSCALL_GATE),
+        shift,
+        { => if probe() { LINUX_SYSCALL_GATE_ALLOWED } else { LINUX_SYSCALL_GATE_UNAVAILABLE } },
+    )
+    tag == LINUX_SYSCALL_GATE_ALLOWED
+}
+
+/// Uncached `dlsym(RTLD_DEFAULT, ...)` lookup for the host allocator's optional heap-trim symbol:
+/// glibc `malloc_trim` on Linux, or `malloc_zone_pressure_relief` on Darwin (`0` when absent).
+@overflow(trap)
+priv fn malloc_trim_resolve() -> u64 {
+    if std.os.target_os() == 2u8 {
+        0u64
+    } else if std.os.target_os() == 3u8 {
+        0u64
+    } else if std.os.linux() {
+        rt_dlsym_optional(LINUX_RTLD_DEFAULT, "malloc_trim")
+    } else {
+        rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "malloc_zone_pressure_relief")
+    }
+}
+
+/// Returns the cached host heap-trim symbol pointer (`0` when absent), resolving it once per
+/// process through [[malloc_trim_resolve]]; racing callers park on `ROOT_TRIM_STATE` until resolved.
+@overflow(trap)
+priv fn malloc_trim_fp() -> u64 {
+    let state_at: u64 = root_at(ROOT_TRIM_STATE);
+    loop (spins: u64 = 0u64) {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire);
+        if st == 2u32 {
+            break rt_atomic_load_u64(root_at(ROOT_TRIM_FP), 0u64)
+        } else if st == 0u32 {
+            let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                state_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            );
+            if won {
+                let fp: u64 = malloc_trim_resolve();
+                rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, fp);
+                std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release);
+                std.rt.wake_all_u32(state_at);
+                break fp
+            }
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        } else {
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        }
+    }
+}
+
+/// Best-effort return of free heap pages back to the OS (`malloc_trim(0)` on Linux glibc,
+/// `malloc_zone_pressure_relief(NULL, 0)` on macOS, `HeapCompact(GetProcessHeap(), 0)` on
+/// Windows). Returns `true` when the allocator reported releasing or compacting memory (`!= 0`),
+/// and `false` otherwise (including musl and WASM, where this is a no-op with zero allocations).
+@overflow(trap)
+pub fn std.rt.trim_heap() -> bool {
+    if std.os.target_os() == 2u8 {
+        provide { std.rt.WinRtSys } {
+            let heap: u64 = std.rt.WinRtSys.get_process_heap();
+            heap != 0u64 && std.rt.WinRtSys.heap_compact(heap, 0u32) != 0u64
+        }
+    } else if std.os.target_os() == 3u8 {
+        false
+    } else {
+        let fp: u64 = malloc_trim_fp();
+        if fp == 0u64 {
+            false
+        } else if std.os.linux() {
+            provide { std.rt.RtSys } {
+                std.rt.RtSys.call_malloc_trim(fp, 0u64) != 0i32
+            }
+        } else {
+            provide { std.rt.RtSys } {
+                std.rt.RtSys.call_malloc_zone_pressure_relief(fp, 0u64, 0u64) != 0u64
+            }
+        }
+    }
+}
+
+namespace std;

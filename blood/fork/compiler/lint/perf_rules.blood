@@ -1,0 +1,1159 @@
+/// Deterministic performance rules shared by `blood lint` and the snippet tests:
+/// * `CheckedArithInWrapHelper` — an `@overflow(wrap)` caller invoking an `@inline` same-file
+///   helper whose proved BIR still holds an unproved checked trap operation.
+/// * `LoopTransientBuffer` — a fresh standard `std.Vec`/`std.bytes.Bytes` buffer bound inside a
+///   loop that never escapes its iteration and actually allocates heap storage.
+/// * `DiscardedAllocatingCall` — a genuinely allocating constructor/decoder/Owner clone or a
+///   lowered string interpolation whose result is dropped by `let _ = ...`, a bare statement,
+///   `?`, `try`, or `??`.
+/// * `NeedlessGetCloned` — a standard container's `get_cloned(k)` whose result is only matched
+///   and whose bound payload is only borrowed or read, so `get_view(k)` avoids the clone.
+namespace blood.lint;
+
+@derive(Copy)
+priv enum PerfBufKind { Vec, Bytes }
+
+priv struct FreshBuffer {
+    priv kind: PerfBufKind
+    priv name: str
+    priv needs_growth: bool
+}
+
+/// Facts of one definition declaration that a caller-side perf rule reads. Checked arithmetic is
+/// read from the same planned, emitted and proof-inferred BIR the compiler judges.
+pub fn def_callee_facts(d: blood.Def, checked: Option<blood.Checked>, env: blood.Sigs) -> LintCalleeFacts {
+    match d.kind {
+        blood.DefKind.Fn { func } => {
+            let wrap = func.overflow is std.meta.OverflowMode.Wrap
+            let trap = func.overflow is std.meta.OverflowMode.Trap
+            let inl = func.always_inline || func.inline_hint
+            let eligible = inl && func.overflow is std.meta.OverflowMode.Default
+            LintCalleeFacts {
+                overflow_wrap: wrap,
+                overflow_trap: trap,
+                inline_marked: inl,
+                checked_arith: if eligible { checked_has_bir_trap(checked, env) } else { false },
+            }
+        }
+        _ => LintCalleeFacts { overflow_wrap: false, overflow_trap: false, inline_marked: false, checked_arith: false },
+    }
+}
+
+/// One direct callee summary when the callee is an unmarked `@inline` helper whose proved BIR
+/// still holds a checked arithmetic trap. `@overflow(wrap)` and explicit `@overflow(trap)`
+/// helpers are never summarized and never warned about.
+pub fn def_callee_summary_from_facts(
+    slot: u16,
+    name: str,
+    path: str,
+    f: LintCalleeFacts,
+) -> Option<LintCalleeSummary> {
+    if f.inline_marked && !f.overflow_wrap && !f.overflow_trap && f.checked_arith {
+        Option<LintCalleeSummary>.Some { value: LintCalleeSummary {
+            slot,
+            name: name.clone(),
+            path: path.clone(),
+            overflow_wrap: f.overflow_wrap,
+            inline_marked: f.inline_marked,
+            checked_arith: f.checked_arith,
+        } }
+    } else { Option<LintCalleeSummary>.None }
+}
+
+/// Whether the proof-inferred BIR still has an unproved checked trap operation that the trap
+/// overflow mode inlines into a wrapping caller.
+priv fn bir_has_unproved_trap(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                compiler.BirOp.Binary { op, .. } | compiler.BirOp.LaneBinary { op, .. } => {
+                    if op is compiler.BirBinOp.IntAddChecked || op is compiler.BirBinOp.IntSubChecked
+                        || op is compiler.BirBinOp.IntMulChecked || op is compiler.BirBinOp.ShlChecked
+                        || op is compiler.BirBinOp.ShrChecked { return true }
+                }
+                compiler.BirOp.Unary { op, .. } => if op is compiler.BirUnaryOp.IntNegChecked { return true }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+/// Run one checked CFG through the compiler's own ownership, planning, emission and proof pass.
+priv fn cfg_plan_bir(cfg: blood.cfg.Cfg, env: blood.Sigs) -> Option<compiler.BirFunction> {
+    let callees: Vec<Option<blood.FactsSig>> = []
+    let solved = blood.query.body_solve_own_input(
+        cfg.clone(), env.clone(), callees, Option<u32>.None,
+    )
+    let body: Option<blood.own.CheckedBody> = match solved {
+        Result.Ok(value) => Option<blood.own.CheckedBody>.Some(value),
+        Result.Err { .. } => Option<blood.own.CheckedBody>.None,
+    }
+    let Option.Some(b) = body else { return Option<compiler.BirFunction>.None }
+    blood.link.plan_unit_bir(b, env)
+}
+
+/// Run a definition's root checked CFG through `cfg_plan_bir`.
+priv fn checked_plan_bir(c: blood.Checked, env: blood.Sigs) -> Option<compiler.BirFunction> {
+    cfg_plan_bir(c.cfg, env)
+}
+
+/// Whether `g` holds any `Op.Pure` that `emit_bir` can lower into a checked integer or SIMD
+/// overflow/shift trap (`bir_has_unproved_trap`), or an unbudgeted multi-block CFG that
+/// `hoist_loop_guards` can rewrite with `IntSubChecked`/`IntAddChecked` from `Op.Pure`
+/// `BinOp.Rem` plus `IntrinsicId.WrappingAdd` (or `BinOp.Add` under `OverflowMode.Wrap`). Reuses
+/// `rw_pure_affected_by_wrap`, which fails closed on unresolved, generic, or out-of-range types;
+/// `checked_plan_bir` lowers only `c.cfg` (not `c.ops` or nested closures), and
+/// `infer_and_verify_unit` only proves checked ops safe.
+priv fn checked_cfg_may_trap(g: blood.cfg.Cfg) -> bool {
+    if g.blocks.rows.len() == 0u64 { return false }
+    let wrap_default = g.header.overflow is std.meta.OverflowMode.Wrap
+    let may_hoist = g.header.budget is Option.None && g.blocks.rows.len() >= 2u64
+    let has_rem: bool = false
+    let has_wrap_add: bool = false
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Pure { dst, scalar, traps, .. } => {
+                if (traps || !wrap_default) && rw_pure_affected_by_wrap(g, dst, scalar) { return true }
+                if may_hoist {
+                    match scalar {
+                        blood.cfg.Scalar.Binary { op: std.meta.BinOp.Rem } => { has_rem = true }
+                        blood.cfg.Scalar.Binary { op: std.meta.BinOp.Add } => {
+                            if wrap_default { has_wrap_add = true }
+                        }
+                        _ => ()
+                    }
+                    if has_rem && has_wrap_add { return true }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, .. } => {
+                if may_hoist && row is blood.intrinsics.IntrinsicId.WrappingAdd {
+                    has_wrap_add = true
+                    if has_rem { return true }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Run the checked CFG through the compiler's own ownership, planning, emission and proof pass,
+/// then inspect only the trap operations the proof left unproved.
+priv fn checked_has_bir_trap(checked: Option<blood.Checked>, env: blood.Sigs) -> bool {
+    let Option.Some(c) = checked else { return false }
+    if !checked_cfg_may_trap(c.cfg) { return false }
+    let Option.Some(f) = checked_plan_bir(c, env) else { return false }
+    bir_has_unproved_trap(f)
+}
+
+/// Resolved call slots in one checked definition (`cfg`, `ops`, and `layer` `step_cfg` via
+/// `each_checked_cfg`), in first-call order, unique. Shared by the driver and snippet tests
+/// so every callee summary pair keys the same resolved slot.
+pub fn resolved_callee_slots(checked: blood.Checked) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let seen = Set.new<u16>()
+    each_checked_cfg(checked, { graph =>
+        resolved_slots_cfg(graph, .None, mut seen, mut out)
+    })
+    out
+}
+
+/// Resolved call slots in one CFG (and its nested closures), in first-call order, unique.
+pub fn cfg_callee_slots(g: blood.cfg.Cfg) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let seen = Set.new<u16>()
+    resolved_slots_cfg(g, .None, mut seen, mut out)
+    out
+}
+
+/// Visit every resolved `Op.Call { callee: .Slot { slot } }` in `graph` and its nested closures
+/// below `MAX_LINT_DEPTH`, passing the owning CFG, op index, and slot in first-call order.
+priv fn each_cfg_slot_call(
+    graph: blood.cfg.Cfg,
+    depth: u64,
+    visit: (blood.cfg.Cfg, u64, u16) -> (),
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    for op_index in 0..graph.ops.rows.len() {
+        let .Call { callee: .Slot { slot }, .. } = graph.ops.rows[op_index] else { continue }
+        visit(graph, op_index, slot)
+    }
+    for closure_index in 0..graph.closures.rows.len() {
+        each_cfg_slot_call(graph.closures.rows[closure_index].body, depth + 1, visit)
+    }
+}
+
+/// Collect unique resolved call slots from `graph` (and nested closures), applying `expr_mask`
+/// (when present) to each call's `perf_op_span` before deduplicating into `seen`.
+priv fn resolved_slots_cfg(
+    graph: blood.cfg.Cfg,
+    expr_mask: Option<[bool]>,
+    mut seen: Set<u16>,
+    mut out: Vec<u16>,
+) {
+    each_cfg_slot_call(graph, 0, { owner, op_index, slot =>
+        let keep = match expr_mask {
+            .None => true
+            .Some(mask) => match perf_op_span(owner, op_index) {
+                .Some(expr_id) => expr_id.to_u64() < mask.len() && mask[expr_id.to_u64()]
+                .None => false
+            }
+        }
+        if keep && seen.insert(slot) { out.push(slot) }
+    })
+}
+
+priv fn perf_temp_ty(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<blood.TyId> {
+    let i = blood.Ordinal.index(temp)
+    if i < g.temps.rows.len() { Option<blood.TyId>.Some(g.temps.rows[i]) } else { Option<blood.TyId>.None }
+}
+
+/// Indexes every resolved call slot name once for one subject, linearly over its checked graphs,
+/// so no rule rescans or truncates a CFG. `copy_owner_spans` is populated lazily on the first
+/// discarded `.clone()`/`.to_owned()` query (`perf_copy_owner_contains`).
+priv struct PerfIndex {
+    priv resolved_names: Map<u32, str>
+    priv copy_owner_ready: bool = false
+    priv copy_owner_spans: Set<u32>
+    priv open_dot: Map<u32, str>
+}
+
+priv fn perf_index(subject: LintSubject) -> PerfIndex {
+    let resolved_names = Map.new<u32, str>()
+    let copy_owner_spans = Set.new<u32>()
+    let open_dot = perf_build_open_dot(subject.open)
+    let Option.Some(c) = subject.checked else { return PerfIndex { resolved_names, copy_owner_spans, open_dot } }
+    each_checked_cfg(c, { g => perf_index_cfg(subject, c.def, open_dot, g, mut resolved_names, 0u64) })
+    PerfIndex { resolved_names, copy_owner_spans, open_dot }
+}
+
+priv fn perf_record_resolved_slot(subject: LintSubject, sp: u32, slot: u16, mut resolved_names: Map<u32, str>) -> bool {
+    let name: view str = perf_env_slot_name_view(subject, slot)
+    if name.len == 0u64 { return false }
+    if resolved_names.get_view(sp) is Option.Some(prev) && prev == name { return true }
+    resolved_names.insert(sp, name.to_owned())
+    true
+}
+
+/// Whether `sig` is the non-foreign `std.tasks.Tasks` service.
+priv fn is_std_tasks_service(sig: blood.Sig) -> bool {
+    sig.node is .Service { origin, foreign: false, .. } && origin == blood.own.STD_TASKS_ORIGIN
+}
+
+/// Returns `.Some(is_std_tasks)` when `slot` resolves in `env` to a `Trait` or `Service` whose
+/// operation `op_idx` matches `word`, so synthetic concurrency-wrapper `Callee.Op` calls sharing a
+/// single-call arm's span cannot shadow an unsealed call.
+priv fn perf_op_match(env: blood.Sigs, slot: u16, op_idx: u64, word: view str) -> Option<bool> {
+    if word.len == 0u64 { return .None }
+    let si = slot.to_u64()
+    if si >= env.slot.len() { return .None }
+    let row = env.slot[si].to_u64()
+    if row >= env.sig_count() { return .None }
+    let sig = env.sig_view(row)
+    if sig.node is .Trait { ops, .. } {
+        return if op_idx < ops.len() && ops[op_idx].name == word { .Some(false) } else { .None }
+    }
+    if sig.node is .Service { ops, .. } {
+        if op_idx < ops.len() && ops[op_idx].name == word {
+            return .Some(is_std_tasks_service(sig))
+        }
+    }
+    .None
+}
+
+priv fn perf_index_cfg(subject: LintSubject, sealed: blood.Def, open_dot: Map<u32, str>, g: blood.cfg.Cfg, mut resolved_names: Map<u32, str>, depth: u64) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
+    let sealed_en = sealed.exprs.len()
+    let sealed_rn = sealed.refs.len()
+    let has_prev_sp = false
+    let prev_sp: u32 = 0u32
+    let prev_sealed_hit = false
+    for oi in 0..op_n {
+        let Option.Some(sp) = g.spans.rows[oi] else { continue }
+        if has_prev_sp && sp == prev_sp {
+            if prev_sealed_hit { continue }
+        } else {
+            let sealed_hit = if sp.to_u64() < sealed_en {
+                match sealed.exprs[sp.to_u64()] {
+                    std.meta.ExprNode.Call { callee, .. } => if callee.id < sealed_rn {
+                        match sealed.refs[callee.id] {
+                            blood.DefRef.External { slot } => perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+                            _ => false
+                        }
+                    } else { false }
+                    _ => false
+                }
+            } else { false }
+            has_prev_sp = true
+            prev_sp = sp
+            prev_sealed_hit = sealed_hit
+            if sealed_hit { continue }
+        }
+        match g.ops.rows[oi] {
+            .Call { callee: .Slot { slot }, .. } => {
+                let _ = perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+            }
+            .Call { callee: .Op { slot, op }, .. } => {
+                if sp.to_u64() < sealed_en && sealed.exprs[sp.to_u64()] is .Call { has_member, member, .. } {
+                    let word: view str = perf_dot_member_or_empty(open_dot, sp, has_member, member)
+                    if perf_op_match(subject.env, slot, op.to_u64(), word) is .Some(is_tasks) {
+                        let is_tasks_slot = is_tasks || perf_env_slot_name_view(subject, slot) == "std.tasks.Tasks"
+                        let allow = match resolved_names.get_view(sp) {
+                            .None => true
+                            // Let a matching user trait/service op (e.g. `cancel`, `fork`, `token`)
+                            // replace a synthetic `std.tasks.Tasks` wrapper op sharing its span.
+                            .Some(prev) => !is_tasks_slot && prev == "std.tasks.Tasks"
+                        }
+                        if allow {
+                            let _ = perf_record_resolved_slot(subject, sp, slot, mut resolved_names)
+                        }
+                    }
+                }
+            }
+            .Intrinsic { row: .StrPush, .. } => {
+                if resolved_names.get_view(sp) is .None { resolved_names.insert(sp, "std.text.push") }
+            }
+            _ => ()
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        perf_index_cfg(subject, sealed, open_dot, g.closures.rows[ci].body, mut resolved_names, depth + 1u64)
+    }
+}
+
+priv fn perf_ensure_copy_owners(subject: LintSubject, mut idx: PerfIndex) {
+    if idx.copy_owner_ready { return }
+    idx.copy_owner_ready = true
+    let Option.Some(c) = subject.checked else { return }
+    let spans = Set.new<u32>()
+    each_checked_cfg(c, { g => perf_collect_copy_owners_cfg(subject, g, idx.open_dot, mut spans, 0u64) })
+    idx.copy_owner_spans = spans
+}
+
+priv fn perf_copy_owner_contains(subject: LintSubject, mut idx: PerfIndex, expr_id: u32) -> bool {
+    perf_ensure_copy_owners(subject, mut idx)
+    idx.copy_owner_spans.contains(expr_id)
+}
+
+priv fn perf_collect_copy_owners_cfg(subject: LintSubject, g: blood.cfg.Cfg, open_dot: Map<u32, str>, mut copy_owner_spans: Set<u32>, depth: u64) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let copy_cache = PerfCopyCache {}
+    let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
+    for oi in 0..op_n {
+        let Option.Some(sp) = g.spans.rows[oi] else { continue }
+        if !perf_expr_is_clone_call(subject, open_dot, sp) || copy_owner_spans.contains(sp) { continue }
+        if blood.cfg.op_defines(g.ops.rows[oi]) is Option.Some(dst) {
+            if perf_temp_ty(g, dst) is Option.Some(ty) && perf_copy_ty_is_owner(subject, g, ty, mut copy_cache) {
+                let _ = copy_owner_spans.insert(sp)
+            }
+        }
+    }
+    for u in 0..g.uses.rows.len() {
+        let site = g.uses.rows[u]
+        if !(site.how is blood.cfg.Use.Copy) { continue }
+        let Option.Some(sp) = perf_op_span(g, blood.Ordinal.index(site.op)) else { continue }
+        if !perf_expr_is_clone_call(subject, open_dot, sp) || copy_owner_spans.contains(sp) { continue }
+        let pi = blood.Ordinal.index(site.place)
+        if pi >= g.places.rows.len() { continue }
+        let place_ty = g.places.rows[pi].ty
+        if perf_copy_use_ty(g, site.op, place_ty) is Option.Some(ty) && perf_copy_ty_is_owner(subject, g, ty, mut copy_cache) {
+            let _ = copy_owner_spans.insert(sp)
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        perf_collect_copy_owners_cfg(subject, g.closures.rows[ci].body, open_dot, mut copy_owner_spans, depth + 1u64)
+    }
+}
+
+/// 1 for `.clone()`, 2 for `.to_owned()`, 0 otherwise, without cloning the member word.
+priv fn perf_clone_dot_kind(open_dot: Map<u32, str>, expr_id: u32, has_member: bool, member: str) -> u8 {
+    if has_member && member.len != 0u64 {
+        return if member == "clone" { 1u8 } else if member == "to_owned" { 2u8 } else { 0u8 }
+    }
+    match open_dot.get_view(expr_id) {
+        Option.Some(dot) => if dot == "clone" { 1u8 } else if dot == "to_owned" { 2u8 } else { 0u8 }
+        Option.None => 0u8
+    }
+}
+
+priv fn perf_expr_is_clone_call(subject: LintSubject, open_dot: Map<u32, str>, expr_id: u32) -> bool {
+    if expr_id.to_u64() >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[expr_id.to_u64()] {
+        std.meta.ExprNode.Call { has_member, member, .. } =>
+            perf_clone_dot_kind(open_dot, expr_id, has_member, member) != 0u8
+        _ => false,
+    }
+}
+
+/// The scan half of the perf pass's rules. `DefKind.Test` and test files are skipped for every
+/// perf rule. Returns the `PerfIndex` when constructed so `lint_core` can reuse it.
+priv fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: LintReport) -> Option<PerfIndex> {
+    if !rule_on(allowed_mask, RuleId.CheckedArithInWrapHelper)
+        && !rule_on(allowed_mask, RuleId.LoopTransientBuffer)
+        && !rule_on(allowed_mask, RuleId.DiscardedAllocatingCall)
+        && !rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
+        && !rule_on(allowed_mask, RuleId.EagerFrontCompact)
+        && !rule_on(allowed_mask, RuleId.NeedlessGetCloned) { return .None }
+    if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return .None }
+    if rule_on(allowed_mask, RuleId.CheckedArithInWrapHelper) {
+        match subject.def.kind {
+            blood.DefKind.Fn { func } => if func.overflow is std.meta.OverflowMode.Wrap {
+                check_wrap_helper_calls(subject, mut out)
+            }
+            _ => ()
+        }
+    }
+    if rule_on(allowed_mask, RuleId.NeedlessGetCloned) { check_get_cloned_borrowed(subject, mut out) }
+    let need_walk = rule_on(allowed_mask, RuleId.LoopTransientBuffer) || rule_on(allowed_mask, RuleId.DiscardedAllocatingCall) || rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
+    let check_eager = rule_on(allowed_mask, RuleId.EagerFrontCompact) && efc_may_contain_pair(subject)
+    if !need_walk && !check_eager { return .None }
+    let idx = perf_index(subject)
+    if check_eager {
+        let efc_budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
+        check_eager_front_compact(subject, idx, mut efc_budget, mut out)
+    }
+    if !need_walk { return .Some(idx) }
+    let budget = lint_walk_budget(subject.def.exprs.len(), subject.def.pats.len())
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => perf_walk_fn(subject, allowed_mask, mut idx, func, mut budget, mut out),
+        blood.DefKind.Const { value, .. } => perf_walk(subject, allowed_mask, mut idx, value, 0u64, 0u64, false, mut budget, mut out),
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops { perf_walk_fn(subject, allowed_mask, mut idx, op.func, mut budget, mut out) }
+        }
+        blood.DefKind.Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    blood.LayerStep.Let { state } => perf_walk(subject, allowed_mask, mut idx, state.value, 0u64, 0u64, false, mut budget, mut out)
+                    blood.LayerStep.Cleanup { action, .. } => perf_walk(subject, allowed_mask, mut idx, action, 0u64, 0u64, true, mut budget, mut out)
+                }
+            }
+            for op in ops { perf_walk_fn(subject, allowed_mask, mut idx, op.func, mut budget, mut out) }
+        }
+        blood.DefKind.Service { ops, defaults: Option.Some(methods), .. }
+        | blood.DefKind.Trait { ops, defaults: Option.Some(methods), .. } => {
+            for i in 0..ops.len() {
+                if methods.body(i) is Option.Some(body) {
+                    perf_walk(subject, allowed_mask, mut idx, body, 0u64, 0u64, false, mut budget, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+    .Some(idx)
+}
+
+priv fn perf_walk_fn(subject: LintSubject, allowed_mask: RuleMask, mut idx: PerfIndex, func: blood.DefFn, mut budget: u64, mut out: LintReport) {
+    for pre in func.pre { perf_walk(subject, allowed_mask, mut idx, pre, 0u64, 0u64, false, mut budget, mut out) }
+    for post in func.post { perf_walk(subject, allowed_mask, mut idx, post, 0u64, 0u64, false, mut budget, mut out) }
+    perf_walk(subject, allowed_mask, mut idx, func.body, 0u64, 0u64, false, mut budget, mut out)
+}
+
+/// Whether `name` already ends with `.` plus `member`.
+priv fn perf_name_has_member(name: str, member: str) -> bool {
+    if member.len == 0u64 || name.len <= member.len { return false }
+    let at = name.len - member.len
+    name.byte(at - 1u64) == '.' && str_eq_at(name, at, member)
+}
+
+priv fn perf_dot_member_or_empty(open_dot: Map<u32, str>, expr_id: u32, has_member: bool, member: str) -> view str from { open_dot, member } {
+    if has_member && member.len != 0u64 { return member }
+    if open_dot.get_view(expr_id) is Option.Some(w) { return w }
+    ""
+}
+
+priv fn perf_call_base_view(subject: LintSubject, idx: PerfIndex, expr_id: u32, callee: std.meta.Def) -> view str from { subject, idx } {
+    if slot_name_idx(subject, callee) is Option.Some { value: at } {
+        if subject.presentation is Option.Some { value: pres } {
+            if pres.slots.get_view(at) is Option.Some(name) && name.len != 0u64 {
+                return name
+            }
+        }
+    }
+    if idx.resolved_names.get_view(expr_id) is Option.Some(r) { return r }
+    ""
+}
+
+/// Join a resolved call base name with an optional member word when `base` names only the owner
+/// (`std.Show` + `show` -> `std.Show.show`).
+priv fn perf_join_call_name(base: view str, word: view str) -> str {
+    if base.len() != 0 {
+        if word.len() != 0 && !perf_name_has_member(base, word) { return "${base}.${word}" }
+        return base.to_owned()
+    }
+    if word.len() != 0 { return word.to_owned() }
+    ""
+}
+
+/// The canonical call name: the direct slot name when the call names one, else the checked graph's
+/// resolved slot name (needed for a draft open dot call whose AST callee is still `Open`),
+/// joining a member word that the slot names only as its owner (`std.Show` + `show`).
+priv fn perf_call_name(subject: LintSubject, idx: PerfIndex, expr_id: u32, callee: std.meta.Def, has_member: bool, member: str) -> str {
+    let base: view str = perf_call_base_view(subject, idx, expr_id, callee)
+    let word: view str = perf_dot_member_or_empty(idx.open_dot, expr_id, has_member, member)
+    perf_join_call_name(base, word)
+}
+
+priv fn perf_env_slot_name_view(subject: LintSubject, slot: u16) -> view str from { subject } {
+    let si = slot.to_u64()
+    if si < subject.env.slot.len() {
+        let row = subject.env.slot[si].to_u64()
+        if subject.env.names.get_view(row) is Option.Some(name) && name.len != 0u64 {
+            return name
+        }
+    }
+    if subject.presentation is Option.Some(p) {
+        if p.slots.get_view(si) is Option.Some(name) { return name }
+    }
+    ""
+}
+
+priv fn perf_env_slot_name(subject: LintSubject, slot: u16) -> str {
+    let v: view str = perf_env_slot_name_view(subject, slot)
+    if v.len == 0u64 { "" } else { v.to_owned() }
+}
+
+priv fn perf_op_span(g: blood.cfg.Cfg, oi: u64) -> Option<u32> {
+    if oi < g.spans.rows.len() { g.spans.rows[oi] } else { Option<u32>.None }
+}
+
+priv fn perf_has_dot_from(s: str, off: u64) -> bool {
+    for i in off..s.len { if s.byte(i) == '.' { return true } }
+    false
+}
+
+/// Which standard container a canonical path names, when its method has no further dots.
+priv fn perf_std_buf_method(name: str) -> Option<(PerfBufKind, str)> {
+    if str_starts_with_at(name, 0u64, "std.Vec.") {
+        if name.len > 8u64 && !perf_has_dot_from(name, 8u64) {
+            return Option<(PerfBufKind, str)>.Some((PerfBufKind.Vec, name[8..name.len].clone()))
+        }
+    } else if str_starts_with_at(name, 0u64, "std.bytes.Bytes.") {
+        if name.len > 16u64 && !perf_has_dot_from(name, 16u64) {
+            return Option<(PerfBufKind, str)>.Some((PerfBufKind.Bytes, name[16..name.len].clone()))
+        }
+    }
+    Option<(PerfBufKind, str)>.None
+}
+
+/// Whether the canonical call name formed from `base` and `word` matches `want`, without allocating.
+priv fn perf_joined_eq(base: str, word: str, want: str) -> bool {
+    if base.len == 0u64 { return word == want }
+    if word.len == 0u64 || perf_name_has_member(base, word) { return base == want }
+    want.len > base.len
+        && want.len - base.len - 1u64 == word.len
+        && want.byte(base.len) == '.'
+        && str_starts_with_at(want, 0u64, base)
+        && str_eq_at(want, base.len + 1u64, word)
+}
+
+priv fn perf_is_prefixed_member(s: str, prefix: str, dot: str) -> bool {
+    s.len > prefix.len
+        && s.len - prefix.len - 1u64 == dot.len
+        && s.byte(prefix.len) == '.'
+        && str_starts_with_at(s, 0u64, prefix)
+        && str_eq_at(s, prefix.len + 1u64, dot)
+}
+
+/// Whether the canonical call name formed from `base` and `dot` matches `buf_kind`'s single
+/// member `dot`, without allocating.
+priv fn perf_joined_is_buf_member(base: str, buf_kind: PerfBufKind, dot: str) -> bool {
+    if base.len == 0u64 || dot.len == 0u64 || perf_has_dot_from(dot, 0u64) { return false }
+    let prefix = match buf_kind { PerfBufKind.Vec => "std.Vec", PerfBufKind.Bytes => "std.bytes.Bytes" }
+    if perf_name_has_member(base, dot) { return perf_is_prefixed_member(base, prefix, dot) }
+    base == prefix
+}
+
+priv fn perf_may_be_std_call(base: str, word: str) -> bool {
+    if base.len != 0u64 {
+        str_starts_with_at(base, 0u64, "std.") || base == "std"
+    } else {
+        str_starts_with_at(word, 0u64, "std.")
+    }
+}
+
+/// Canonical buffer constructor `(kind, display_name, is_new)` when `base`/`word` match one.
+priv fn perf_joined_buf_ctor(base: str, word: str) -> Option<(PerfBufKind, str, bool)> {
+    if !perf_may_be_std_call(base, word) { return Option<(PerfBufKind, str, bool)>.None }
+    if perf_joined_eq(base, word, "std.Vec.new") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Vec, "std.Vec.new", true)) }
+    if perf_joined_eq(base, word, "std.Vec.with_capacity") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Vec, "std.Vec.with_capacity", false)) }
+    if perf_joined_eq(base, word, "std.Vec.with_capacity_u8") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Vec, "std.Vec.with_capacity_u8", false)) }
+    if perf_joined_eq(base, word, "std.Vec.with_capacity_default") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Vec, "std.Vec.with_capacity_default", false)) }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.new") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Bytes, "std.bytes.Bytes.new", true)) }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.with_capacity") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Bytes, "std.bytes.Bytes.with_capacity", false)) }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.zeroed") { return Option<(PerfBufKind, str, bool)>.Some((PerfBufKind.Bytes, "std.bytes.Bytes.zeroed", false)) }
+    Option<(PerfBufKind, str, bool)>.None
+}
+
+/// Canonical allocating decoder display name when `base`/`word` match one.
+priv fn perf_joined_decoder_name(base: str, word: str) -> Option<str> {
+    if !perf_may_be_std_call(base, word) { return Option<str>.None }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.to_str") { return Option<str>.Some("std.bytes.Bytes.to_str") }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.to_str_range") { return Option<str>.Some("std.bytes.Bytes.to_str_range") }
+    if perf_joined_eq(base, word, "std.bytes.Bytes.to_str_ascii") { return Option<str>.Some("std.bytes.Bytes.to_str_ascii") }
+    if perf_joined_eq(base, word, "std.bytes.to_str") { return Option<str>.Some("std.bytes.to_str") }
+    if perf_joined_eq(base, word, "std.bytes.to_str_ascii") { return Option<str>.Some("std.bytes.to_str_ascii") }
+    if perf_joined_eq(base, word, "std.text.from_utf8") { return Option<str>.Some("std.text.from_utf8") }
+    if perf_joined_eq(base, word, "std.text.from_utf8_slice") { return Option<str>.Some("std.text.from_utf8_slice") }
+    if perf_joined_eq(base, word, "std.text.from_utf8_lossy") { return Option<str>.Some("std.text.from_utf8_lossy") }
+    Option<str>.None
+}
+
+priv fn perf_const_uint(subject: LintSubject, e: std.meta.Expr, depth: u64) -> Option<u64> {
+    if depth >= MAX_LINT_DEPTH || e.id >= subject.def.exprs.len() { return Option<u64>.None }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Int { value } => if value >= 0i64 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+        std.meta.ExprNode.Uint { value } | std.meta.ExprNode.LitU64 { value } => Option<u64>.Some(value),
+        std.meta.ExprNode.LitI64 { value } => if value >= 0i64 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+        std.meta.ExprNode.Lit { lit } => match lit {
+            std.meta.Literal.Int { high, low } if high == 0 => Option<u64>.Some(low),
+            std.meta.Literal.U8 { value } => Option<u64>.Some(value.to_u64()),
+            std.meta.Literal.U16 { value } => Option<u64>.Some(value.to_u64()),
+            std.meta.Literal.U32 { value } => Option<u64>.Some(value.to_u64()),
+            std.meta.Literal.U64 { value } => Option<u64>.Some(value),
+            std.meta.Literal.I8 { value } => if value >= 0i8 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+            std.meta.Literal.I16 { value } => if value >= 0i16 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+            std.meta.Literal.I32 { value } => if value >= 0i32 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+            std.meta.Literal.I64 { value } => if value >= 0i64 { Option<u64>.Some(value.to_u64()) } else { Option<u64>.None },
+            _ => Option<u64>.None,
+        }
+        std.meta.ExprNode.Unary { op: std.meta.UnOp.Neg, operand } => match perf_const_uint(subject, operand, depth + 1u64) {
+            Option.Some(v) if v == 0u64 => Option<u64>.Some(0u64),
+            _ => Option<u64>.None,
+        }
+        _ => Option<u64>.None,
+    }
+}
+
+priv fn perf_arg_const_zero(subject: LintSubject, args: Vec<std.meta.CallArg>, idx: u64) -> bool {
+    if idx >= args.len() { return false }
+    perf_const_uint(subject, args[idx].value, 0u64) is Option.Some(0u64)
+}
+
+/// Display name and allocation profile when `e` constructs a genuine standard buffer.
+priv fn fresh_buffer_constructor(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr, depth: u64) -> Option<FreshBuffer> {
+    if depth >= MAX_LINT_DEPTH || e.id >= subject.def.exprs.len() { return Option<FreshBuffer>.None }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            let eid = e.id.to_u32()
+            let base: view str = perf_call_base_view(subject, idx, eid, callee)
+            let word: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+            let Option.Some((kind, name, is_new)) = perf_joined_buf_ctor(base, word) else { return Option<FreshBuffer>.None }
+            let needs_growth = is_new || perf_arg_const_zero(subject, args, 0u64)
+            Option<FreshBuffer>.Some(FreshBuffer { kind, name, needs_growth })
+        }
+        std.meta.ExprNode.Let { value, name, body, .. } => {
+            if body.id < subject.def.exprs.len() && subject.def.exprs[body.id] is std.meta.ExprNode.Local { name: shown } && shown == name {
+                fresh_buffer_constructor(subject, idx, value, depth + 1u64)
+            } else { Option<FreshBuffer>.None }
+        }
+        _ => Option<FreshBuffer>.None,
+    }
+}
+
+priv fn perf_member_allowlisted(member: str) -> bool {
+    member == "len" || member == "is_empty" || member == "cap" || member == "capacity" || member == "clear" || member == "truncate"
+        || member == "push" || member == "push_byte" || member == "push_str" || member == "push_bytes"
+        || member == "push_u16_le" || member == "push_u32_le" || member == "push_u64_le"
+        || member == "pop" || member == "reserve" || member == "shrink_to_fit"
+        || member == "as_slice" || member == "view_of" || member == "get" || member == "get_view" || member == "get_cloned"
+        || member == "set" || member == "fill" || member == "extend_from_slice"
+}
+
+priv fn perf_member_borrows_result(member: str) -> bool {
+    member == "as_slice" || member == "view_of" || member == "get" || member == "get_view"
+}
+
+priv fn perf_member_grows(member: str) -> bool {
+    member == "push" || member == "push_byte" || member == "push_str" || member == "push_bytes"
+        || member == "push_u16_le" || member == "push_u32_le" || member == "push_u64_le"
+        || member == "reserve" || member == "extend_from_slice"
+}
+
+/// Whether `eid` is a trusted standard `std.Vec`/`std.bytes.Bytes` dot call on the bare
+/// local `name`, with the resolved non-empty member word `dot`.
+priv fn perf_safe_buf_dot_call(
+    subject: LintSubject,
+    idx: PerfIndex,
+    eid: u32,
+    callee: std.meta.Def,
+    dot: str,
+    args: Vec<std.meta.CallArg>,
+    name: str,
+    buf_kind: PerfBufKind,
+) -> bool {
+    if args.len() == 0u64 { return false }
+    let recv = args[0].value
+    if recv.id >= subject.def.exprs.len() { return false }
+    if !(subject.def.exprs[recv.id] is std.meta.ExprNode.Local { name: n } && n == name) { return false }
+    let base: view str = perf_call_base_view(subject, idx, eid, callee)
+    perf_joined_is_buf_member(base, buf_kind, dot)
+}
+
+/// Whether the empty buffer bound as `name` is grown inside `body` by a tight growth method.
+/// Skipped closures cannot prove a growth happens, so they are ignored.
+priv fn buffer_grown_in_loop(subject: LintSubject, idx: PerfIndex, body: std.meta.Expr, name: str, buf_kind: PerfBufKind) -> bool {
+    if body.id >= subject.def.exprs.len() { return false }
+    let stack: Vec<u32> = [body.id.to_u32()]
+    let seen = Set.new<u32>()
+    while stack.len() != 0u64 {
+        let id: u32 = stack.pop() ?? break
+        if id.to_u64() >= subject.def.exprs.len() || !seen.insert(id) { continue }
+        let node = subject.def.exprs[id.to_u64()]
+        match node {
+            std.meta.ExprNode.Closure { .. } => continue
+            std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                let dot: view str = perf_dot_member_or_empty(idx.open_dot, id, has_member, member)
+                if dot.len != 0u64 && perf_member_grows(dot)
+                    && perf_safe_buf_dot_call(subject, idx, id, callee, dot, args, name, buf_kind) {
+                    let skip_empty = (dot == "reserve" && perf_arg_const_zero(subject, args, 1u64))
+                        || (dot == "push_str" && args.len() > 1u64 && perf_arg_is_empty_str(subject, args[1].value))
+                        || (dot == "push_bytes" && args.len() > 1u64 && perf_arg_is_empty_bytes(subject, args[1].value))
+                        || (dot == "extend_from_slice" && args.len() > 1u64 && perf_arg_is_empty_bytes(subject, args[1].value))
+                    if !skip_empty { return true }
+                }
+            }
+            _ => ()
+        }
+        let kids: Vec<u32> = []
+        blood.push_expr_children(mut kids, node)
+        for kid in kids {
+            if kid.to_u64() >= subject.def.exprs.len() { return false }
+            stack.push(kid)
+        }
+    }
+    false
+}
+
+priv fn perf_arg_is_empty_str(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Str { value } => value.len == 0u64,
+        std.meta.ExprNode.Lit { lit } => lit is std.meta.Literal.Str { value } && value.len == 0u64,
+        _ => false,
+    }
+}
+
+priv fn perf_arg_is_empty_bytes(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.List { items, clause } => items.len() == 0u64 && clause is Option.None,
+        _ => false,
+    }
+}
+
+/// The canonical name of a genuinely allocating discarded call, or None.
+priv fn allocating_call_display(
+    subject: LintSubject,
+    mut idx: PerfIndex,
+    eid: u32,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+    args: Vec<std.meta.CallArg>,
+) -> Option<str> {
+    let clone_kind = perf_clone_dot_kind(idx.open_dot, eid, has_member, member)
+    if clone_kind != 0u8 {
+        if perf_copy_owner_contains(subject, mut idx, eid) {
+            return Option<str>.Some(if clone_kind == 1u8 { ".clone()" } else { ".to_owned()" })
+        }
+        return Option<str>.None
+    }
+    let base: view str = perf_call_base_view(subject, idx, eid, callee)
+    let word: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+    if base.len == 0u64 && word.len == 0u64 { return Option<str>.None }
+    if perf_joined_decoder_name(base, word) is Option.Some(name) { return Option<str>.Some(name) }
+    let Option.Some((_, name, is_new)) = perf_joined_buf_ctor(base, word) else { return Option<str>.None }
+    if !is_new && !perf_arg_const_zero(subject, args, 0u64) {
+        Option<str>.Some(name)
+    } else { Option<str>.None }
+}
+
+priv fn perf_copy_ty_is_owner(subject: LintSubject, g: blood.cfg.Cfg, ty: blood.TyId, mut copy_cache: PerfCopyCache) -> bool {
+    let ki = blood.Ordinal.index(ty)
+    if ki >= g.types.nodes.len() { return false }
+    if fast_copy_brief(g.types, ki) is Option.Some(b) {
+        return b.kind is blood.own.CopyKind.Owner
+    }
+    if perf_copy_brief_cached(subject, g, ty, mut copy_cache) is Option.Some(b) {
+        b.kind is blood.own.CopyKind.Owner
+    } else { false }
+}
+
+priv fn perf_copy_use_ty(g: blood.cfg.Cfg, op: blood.cfg.OpId, fallback: blood.TyId) -> Option<blood.TyId> {
+    let oi = blood.Ordinal.index(op)
+    if oi >= g.ops.rows.len() { return Option<blood.TyId>.None }
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Read { dst, .. } => perf_temp_ty(g, dst),
+        _ => Option<blood.TyId>.Some(fallback),
+    }
+}
+
+priv fn perf_is_text_literal(subject: LintSubject, e: std.meta.Expr) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Str { .. } => true,
+        std.meta.ExprNode.Lit { lit } => lit is std.meta.Literal.Str,
+        _ => false,
+    }
+}
+
+/// Whether `e` is the canonical Show.show call writing into the interpolation buffer `buffer_name`.
+priv fn perf_is_show_into(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr, buffer_name: str) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    let std.meta.ExprNode.Call { callee, has_member, member, args, .. } = subject.def.exprs[e.id] else { return false }
+    if args.len() != 2u64 { return false }
+    let buf = args[1].value
+    if !(buf.id < subject.def.exprs.len() && subject.def.exprs[buf.id] is std.meta.ExprNode.Local { name: n } && n == buffer_name) { return false }
+    let eid = e.id.to_u32()
+    let base: view str = perf_call_base_view(subject, idx, eid, callee)
+    let word: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+    perf_joined_eq(base, word, "std.Show.show")
+}
+
+/// The format-buffer name and block expression id of a lowered string-interpolation `Let`: a
+/// text literal initializer and a block whose tail returns that buffer local.
+priv fn perf_interpolation_body(subject: LintSubject, eid: u64) -> Option<(str, u64)> {
+    if eid >= subject.def.exprs.len() { return .None }
+    let .Let { value, name, body, .. } = subject.def.exprs[eid] else { return .None }
+    if !perf_is_text_literal(subject, value) { return .None }
+    if body.id >= subject.def.exprs.len() { return .None }
+    let .Block { has_tail, tail, .. } = subject.def.exprs[body.id] else { return .None }
+    if !has_tail || tail.id >= subject.def.exprs.len() { return .None }
+    if !(subject.def.exprs[tail.id] is .Local { name: tail_name } && tail_name == name) { return .None }
+    .Some((name.clone(), body.id))
+}
+
+/// The canonical resolver's lowered string interpolation: a `str` Let whose value is the first
+/// text literal, whose body is a Block of Show.show/push statements over that buffer, and whose
+/// tail returns the buffer local.
+priv fn perf_is_interpolation_let(subject: LintSubject, idx: PerfIndex, eid: u32) -> bool {
+    let .Some((name, body_id)) = perf_interpolation_body(subject, eid.to_u64()) else { return false }
+    let .Block { stmts, .. } = subject.def.exprs[body_id] else { return false }
+    for s in stmts {
+        if perf_is_show_into(subject, idx, s, name) { return true }
+    }
+    false
+}
+
+priv fn child_loop_depth(node: std.meta.ExprNode, cid: u64, loop_depth: u64) -> u64 {
+    match node {
+        std.meta.ExprNode.TailLoop { body, .. } => if cid == body.id { loop_depth + 1u64 } else { loop_depth }
+        std.meta.ExprNode.For { each } => if cid == each.body.id { loop_depth + 1u64 } else { loop_depth }
+        std.meta.ExprNode.Closure => 0u64
+        std.meta.ExprNode.List { clause: .Some(cl), .. } => {
+            let in_filter = cl.filter is .Some(flt) && cid == flt.id
+            let in_body = match cl.body {
+                std.meta.ListItem.Value { expr } => cid == expr.id
+                std.meta.ListItem.Keyed { key, value } => cid == key.id || cid == value.id
+            }
+            if in_filter || in_body { loop_depth + 1u64 } else { loop_depth }
+        }
+        _ => loop_depth
+    }
+}
+
+priv fn perf_walk(
+    subject: LintSubject,
+    allowed_mask: RuleMask,
+    mut idx: PerfIndex,
+    root: std.meta.Expr,
+    root_loop_depth: u64,
+    root_depth: u64,
+    root_discard: bool,
+    mut budget: u64,
+    mut out: LintReport,
+) {
+    let en = subject.def.exprs.len()
+    if root_depth >= MAX_LINT_DEPTH || budget == 0 || root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    let check_loop = rule_on(allowed_mask, RuleId.LoopTransientBuffer)
+    let check_discard = rule_on(allowed_mask, RuleId.DiscardedAllocatingCall)
+    let check_remove_front = rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
+    let root_ctx = if root_discard { DISCARD_STMT } else { DISCARD_USED }
+    let stack: Vec<(u32, DiscardContext, u64, u64)> = [(root.id.to_u32(), root_ctx, root_loop_depth, root_depth)]
+    let disc: Vec<(u32, DiscardContext)> = []
+    let kids: Vec<u32> = []
+    loop {
+        if budget == 0 { break }
+        let (eid, ctx, loop_depth, depth) = stack.pop() ?? break
+        let eidx = eid.to_u64()
+        if depth >= MAX_LINT_DEPTH || eidx >= en { continue }
+        budget -= 1
+        match subject.def.exprs[eidx] {
+            std.meta.ExprNode.Let { value, name, body, .. } => {
+                if ctx.value && check_discard && perf_is_interpolation_let(subject, idx, eid) {
+                    flag_finding(mut out, RuleId.DiscardedAllocatingCall, subject.def_name, blood.Site.Expr { id: eid },
+                        "discarded heap allocation from `string interpolation`: the result is built and immediately dropped",
+                        "use the value, or remove the formatting entirely")
+                }
+                if loop_depth > 0u64 && check_loop {
+                    if fresh_buffer_constructor(subject, idx, value, 0u64) is Option.Some(made) {
+                        let allocates = if made.needs_growth { buffer_grown_in_loop(subject, idx, body, name, made.kind) } else { true }
+                        if allocates && !local_escapes_in(subject, idx, body, name, made.kind, mut budget) {
+                            flag_finding(mut out, RuleId.LoopTransientBuffer, subject.def_name, blood.Site.Expr { id: eid },
+                                "`${made.name}` allocates a fresh heap buffer on every loop iteration and never escapes it",
+                                "allocate one buffer before the loop and clear or refill it in place each iteration")
+                        }
+                    }
+                }
+            }
+            std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+                if loop_depth > 0u64 && check_remove_front && args.len() == 2u64 && perf_arg_const_zero(subject, args, 1u64) {
+                    let base: view str = perf_call_base_view(subject, idx, eid, callee)
+                    let word: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+                    if perf_joined_eq(base, word, "std.Vec.remove") {
+                        flag_finding(mut out, RuleId.RemoveFrontInLoop, subject.def_name, blood.Site.Expr { id: eid },
+                            "`std.Vec.remove(0)` inside a loop shifts every remaining element (O(n^2))",
+                            "iterate by index, drain from the back, use `swap_remove(0)` when order does not matter, or use a ring buffer")
+                    }
+                }
+                if ctx.value && check_discard {
+                    if allocating_call_display(subject, mut idx, eid, callee, has_member, member, args) is Option.Some(made) {
+                        flag_finding(mut out, RuleId.DiscardedAllocatingCall, subject.def_name, blood.Site.Expr { id: eid },
+                            "discarded heap allocation from `$made`: the result is built and immediately dropped",
+                            "use the result, or validate without allocating a decoded copy")
+                    }
+                }
+            }
+            _ => ()
+        }
+        if depth + 1u64 >= MAX_LINT_DEPTH { continue }
+        disc.clear()
+        push_discard_children(mut disc, mut kids, subject.def, eidx, ctx, DiscardPolicy.AllocatingCall)
+        for (cid, cctx) in disc {
+            let cld = child_loop_depth(subject.def.exprs[eidx], cid.to_u64(), loop_depth)
+            stack.push((cid, cctx, cld, depth + 1u64))
+        }
+    }
+}
+
+priv fn check_wrap_helper_calls(subject: LintSubject, mut out: LintReport) {
+    if subject.callees.len() == 0u64 { return }
+    let Option.Some(c) = subject.checked else { return }
+    let caller = subject.label()
+    let seen = Set.new<u32>()
+    wrap_scan_cfg(subject, c.cfg, caller, mut seen, mut out, 0u64)
+    for op in c.ops { wrap_scan_cfg(subject, op, caller, mut seen, mut out, 0u64) }
+}
+
+priv fn wrap_scan_cfg(subject: LintSubject, g: blood.cfg.Cfg, caller: str, mut seen: Set<u32>, mut out: LintReport, depth: u64) {
+    if depth >= MAX_LINT_DEPTH { return }
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } = g.ops.rows[oi] else { continue }
+        if perf_op_span(g, oi) is Option.Some(sp) {
+            if sp.to_u64() >= subject.def.exprs.len() || !seen.insert(sp) { continue }
+            for c in subject.callees {
+                if c.slot == slot && c.path == subject.path && c.inline_marked && !c.overflow_wrap && c.checked_arith {
+                    flag_finding(mut out, RuleId.CheckedArithInWrapHelper, subject.def_name, blood.Site.Expr { id: sp },
+                        "`@overflow(wrap)` function `$caller` calls `@inline` helper `${c.name}`, which performs checked arithmetic without `@overflow(wrap)`",
+                        "mark `${c.name}` `@overflow(wrap)` if wrapping is intended, or `@overflow(trap)` if checked overflow is intended")
+                    break ()
+                }
+            }
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        let closure = g.closures.rows[ci]
+        wrap_scan_cfg(subject, closure.body, caller, mut seen, mut out, depth + 1u64)
+    }
+}
+
+priv fn local_escapes_in(subject: LintSubject, idx: PerfIndex, body: std.meta.Expr, name: str, kind: PerfBufKind, mut budget: u64) -> bool {
+    let depth: u64 = 0u64
+    expr_escapes(subject, idx, body, name, kind, true, depth, mut budget)
+}
+
+priv fn expr_touches_local(subject: LintSubject, root: std.meta.Expr, name: str) -> bool {
+    if root.id >= subject.def.exprs.len() { return true }
+    let stack: Vec<u32> = [root.id.to_u32()]
+    let seen = Set.new<u32>()
+    while stack.len() != 0u64 {
+        let id: u32 = stack.pop() ?? return true
+        if id.to_u64() >= subject.def.exprs.len() { return true }
+        if !seen.insert(id) { continue }
+        let node = subject.def.exprs[id.to_u64()]
+        if node is std.meta.ExprNode.Local { name: n } {
+            if n == name { return true }
+            continue
+        }
+        let kids: Vec<u32> = []
+        blood.push_expr_children(mut kids, node)
+        for kid in kids {
+            if kid.to_u64() >= subject.def.exprs.len() { return true }
+            stack.push(kid)
+        }
+    }
+    false
+}
+
+priv fn args_escape_after_first(subject: LintSubject, idx: PerfIndex, args: Vec<std.meta.CallArg>, name: str, kind: PerfBufKind, depth: u64, mut budget: u64) -> bool {
+    for i in 1..args.len() {
+        if expr_escapes(subject, idx, args[i].value, name, kind, true, depth, mut budget) { return true }
+    }
+    false
+}
+
+priv fn perf_arms_escape(subject: LintSubject, idx: PerfIndex, arms: Vec<std.meta.MatchArm>, name: str, kind: PerfBufKind, result_used: bool, depth: u64, mut budget: u64) -> bool {
+    for arm in arms {
+        if arm.has_guard && expr_escapes(subject, idx, arm.guard, name, kind, true, depth, mut budget) { return true }
+        if expr_escapes(subject, idx, arm.body, name, kind, result_used, depth, mut budget) { return true }
+    }
+    false
+}
+
+priv fn place_escapes(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr, name: str, kind: PerfBufKind, depth: u64, mut budget: u64) -> bool {
+    if depth >= MAX_LINT_DEPTH || budget == 0 || e.id >= subject.def.exprs.len() { return true }
+    budget = budget - 1
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Local { .. } => false,
+        std.meta.ExprNode.Field { base, .. } => place_escapes(subject, idx, base, name, kind, depth + 1u64, mut budget),
+        std.meta.ExprNode.Index { base, index } => {
+            if place_escapes(subject, idx, base, name, kind, depth + 1u64, mut budget) { return true }
+            expr_escapes(subject, idx, index, name, kind, true, depth + 1u64, mut budget)
+        }
+        _ => expr_escapes(subject, idx, e, name, kind, false, depth + 1u64, mut budget),
+    }
+}
+
+priv fn expr_escapes(subject: LintSubject, idx: PerfIndex, e: std.meta.Expr, name: str, kind: PerfBufKind, result_used: bool, depth: u64, mut budget: u64) -> bool {
+    if depth >= MAX_LINT_DEPTH || budget == 0 || e.id >= subject.def.exprs.len() { return true }
+    budget = budget - 1
+    let next = depth + 1u64
+    match subject.def.exprs[e.id] {
+        // A leaf here, though `push_expr_children` would visit the slot.
+        std.meta.ExprNode.QuoteRead { .. } => false,
+        std.meta.ExprNode.Local { name: n } => result_used && n == name,
+        std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
+            let eid = e.id.to_u32()
+            let dot: view str = perf_dot_member_or_empty(idx.open_dot, eid, has_member, member)
+            if dot.len != 0u64 {
+                if args.len() == 0u64 { return true }
+                let recv = args[0].value
+                if expr_touches_local(subject, recv, name) {
+                    if !perf_safe_buf_dot_call(subject, idx, eid, callee, dot, args, name, kind) { return true }
+                    if !perf_member_allowlisted(dot) { return true }
+                    if args_escape_after_first(subject, idx, args, name, kind, next, mut budget) { return true }
+                    if result_used && perf_member_borrows_result(dot) { return true }
+                    false
+                } else {
+                    for a in args {
+                        if expr_escapes(subject, idx, a.value, name, kind, true, next, mut budget) { return true }
+                    }
+                    false
+                }
+            } else {
+                for a in args {
+                    if expr_escapes(subject, idx, a.value, name, kind, true, next, mut budget) { return true }
+                }
+                false
+            }
+        }
+        std.meta.ExprNode.Let { value, name: binder, body, .. } => {
+            if expr_escapes(subject, idx, value, name, kind, true, next, mut budget) { return true }
+            if binder == name { return false }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            for s in stmts {
+                if expr_escapes(subject, idx, s, name, kind, false, next, mut budget) { return true }
+            }
+            has_tail && expr_escapes(subject, idx, tail, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Assign { place, value } => {
+            if place_escapes(subject, idx, place, name, kind, next, mut budget) { return true }
+            expr_escapes(subject, idx, value, name, kind, true, next, mut budget)
+        }
+        std.meta.ExprNode.Field { base, .. } => {
+            if expr_escapes(subject, idx, base, name, kind, false, next, mut budget) { return true }
+            result_used && expr_touches_local(subject, base, name)
+        }
+        std.meta.ExprNode.Index { base, index } => {
+            if expr_escapes(subject, idx, index, name, kind, true, next, mut budget) { return true }
+            if expr_escapes(subject, idx, base, name, kind, false, next, mut budget) { return true }
+            result_used && expr_touches_local(subject, base, name)
+        }
+        std.meta.ExprNode.ByteSlice { base, start, end } => {
+            if expr_escapes(subject, idx, start, name, kind, true, next, mut budget) || expr_escapes(subject, idx, end, name, kind, true, next, mut budget) { return true }
+            if expr_escapes(subject, idx, base, name, kind, false, next, mut budget) { return true }
+            result_used && expr_touches_local(subject, base, name)
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+            if expr_escapes(subject, idx, cond, name, kind, true, next, mut budget) { return true }
+            expr_escapes(subject, idx, then_branch, name, kind, result_used, next, mut budget) || expr_escapes(subject, idx, else_branch, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            // The scrutinee's value flows into the arm patterns' bindings, like `Is` and `Destructure`.
+            if expr_escapes(subject, idx, scrutinee, name, kind, true, next, mut budget) { return true }
+            perf_arms_escape(subject, idx, arms, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Try { body, arms, .. } => {
+            // Arms catch the body's failures; its success value is the `try`'s own result.
+            if expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget) { return true }
+            perf_arms_escape(subject, idx, arms, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.TailLoop { inits, body } => {
+            for init in inits {
+                if expr_escapes(subject, idx, init.value, name, kind, true, next, mut budget) { return true }
+            }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.For { each } => {
+            match each.source {
+                std.meta.ForSource.Range { start, end } => {
+                    if expr_escapes(subject, idx, start, name, kind, true, next, mut budget) || expr_escapes(subject, idx, end, name, kind, true, next, mut budget) { return true }
+                }
+                std.meta.ForSource.Seq { seq, .. } => if expr_escapes(subject, idx, seq, name, kind, true, next, mut budget) { return true }
+            }
+            if each.else_body is Option.Some(eb) {
+                if expr_escapes(subject, idx, eb, name, kind, result_used, next, mut budget) { return true }
+            }
+            expr_escapes(subject, idx, each.body, name, kind, false, next, mut budget)
+        }
+        std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
+            if expr_escapes(subject, idx, value, name, kind, true, next, mut budget) { return true }
+            if else_body is Option.Some(eb) {
+                if expr_escapes(subject, idx, eb, name, kind, result_used, next, mut budget) { return true }
+            }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Closure { closure } => expr_touches_local(subject, closure.body, name),
+        std.meta.ExprNode.Region { body } | std.meta.ExprNode.Scope { body, .. }
+        | std.meta.ExprNode.Provide { body, .. } => expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget),
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            if expr_escapes(subject, idx, value, name, kind, result_used, next, mut budget) { return true }
+            match on_fail {
+                std.meta.OnFail.Default { fallback } => expr_escapes(subject, idx, fallback, name, kind, result_used, next, mut budget),
+                std.meta.OnFail.Result { .. } => false
+            }
+        }
+        std.meta.ExprNode.Quoted { expr, .. } => expr_escapes(subject, idx, expr, name, kind, result_used, next, mut budget),
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            for item in items {
+                match item {
+                    std.meta.ProvideItem.Wiring { item: arg } => if expr_escapes(subject, idx, arg.value, name, kind, true, next, mut budget) { return true }
+                    std.meta.ProvideItem.Service { layer, .. } => if expr_escapes(subject, idx, layer, name, kind, true, next, mut budget) { return true }
+                }
+            }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.Defer { action, body } | std.meta.ExprNode.Errdefer { action, body } | std.meta.ExprNode.WithTimeout { duration: action, body, .. } => {
+            if expr_touches_local(subject, action, name) { return true }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        std.meta.ExprNode.QuoteLet { slot, value, body, .. } => {
+            if expr_escapes(subject, idx, slot, name, kind, true, next, mut budget) { return true }
+            if expr_escapes(subject, idx, value, name, kind, true, next, mut budget) { return true }
+            expr_escapes(subject, idx, body, name, kind, result_used, next, mut budget)
+        }
+        // Every other child is a used operand.
+        node => {
+            let kids: Vec<u32> = []
+            blood.push_expr_children(mut kids, node)
+            for k in kids {
+                if expr_escapes(subject, idx, std.meta.Expr { id: k.to_u64() }, name, kind, true, next, mut budget) { return true }
+            }
+            false
+        }
+    }
+}

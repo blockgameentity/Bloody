@@ -1,0 +1,692 @@
+/// 3-Band Parallel Biquad Bandpass Formant Vocal Resonator (`FormantFilter`, `VocalVoice`):
+/// - Authentic human/choir F1/F2/F3 center frequencies, bandwidths, and relative gains across all 5
+///   sung vowels (`Vowel.A`, `Vowel.E`, `Vowel.I`, `Vowel.O`, `Vowel.U`).
+/// - Smooth log-frequency `vowel_morph(a, b, t)` interpolation between any two vowels.
+/// - SIMD-vectorized 3-band parallel constant-0-dB-peak RBJ biquad bandpass filter with Klatt
+///   alternating polarity (`+F1, -F2, +F3`) so inter-formant skirts sum in-phase without notches, and
+///   convex Schur-Cohn per-sample coefficient smoothing so rapid morphs stay unconditionally stable.
+/// - `VocalVoice`: stereo micro-detuned glottal pulse + phase-locked aspiration breath + delayed lyric
+///   vibrato + continuous per-voice pitch glide (`glide_st`, `glide_ms`) for Meredith Monk choirs & sirens.
+namespace audio
+
+pub const VOCAL_MIN_FRAMES: u64 = 64
+priv const VOCAL_MIN_HZ: f32 = 35.0
+priv const VOCAL_MAX_HZ: f32 = 6000.0
+
+@derive(Eq, Show, Copy)
+pub enum Vowel {
+    A
+    E
+    I
+    O
+    U
+}
+
+/// F1, F2, F3 center frequencies (Hz), -3 dB bandwidths (Hz), and linear peak gains for a vocal tract state.
+@derive(Copy)
+pub struct FormantShape {
+    freqs: [f32; 3] = [730.0, 1090.0, 2440.0]
+    bws: [f32; 3] = [80.0, 90.0, 120.0]
+    gains: [f32; 3] = [1.00, 0.65, 0.36]
+}
+
+/// Canonical sung human/choir formant table (F1, F2, F3 Hz + bandwidths + relative band weights).
+pub fn vowel_formants(v: Vowel) -> FormantShape {
+    match v {
+        Vowel.A => FormantShape {
+            freqs: [730.0, 1090.0, 2440.0]
+            bws: [80.0, 90.0, 120.0]
+            gains: [1.00, 0.65, 0.36]
+        }
+        Vowel.E => FormantShape {
+            freqs: [530.0, 1840.0, 2480.0]
+            bws: [70.0, 100.0, 120.0]
+            gains: [1.00, 0.55, 0.34]
+        }
+        Vowel.I => FormantShape {
+            freqs: [270.0, 2290.0, 3010.0]
+            bws: [60.0, 95.0, 125.0]
+            gains: [1.00, 0.45, 0.32]
+        }
+        Vowel.O => FormantShape {
+            freqs: [450.0, 840.0, 2410.0]
+            bws: [70.0, 80.0, 115.0]
+            gains: [1.00, 0.55, 0.24]
+        }
+        Vowel.U => FormantShape {
+            freqs: [300.0, 870.0, 2240.0]
+            bws: [65.0, 80.0, 110.0]
+            gains: [1.00, 0.38, 0.20]
+        }
+    }
+}
+
+/// Smoothly interpolates between `a` (`t = 0.0`) and `b` (`t = 1.0`): center frequencies move
+/// geometrically (log-pitch space) while bandwidths and band gains blend linearly.
+pub fn vowel_morph(a: Vowel, b: Vowel, t: f32) -> FormantShape {
+    let u = clamp_f32(t, 0.0, 1.0)
+    if a == b || u <= 0.0 { return vowel_formants(a) }
+    if u >= 1.0 { return vowel_formants(b) }
+    let sa = vowel_formants(a)
+    let sb = vowel_formants(b)
+    let freqs: [f32; 3] = [0.0; 3]
+    let bws: [f32; 3] = [0.0; 3]
+    let gains: [f32; 3] = [0.0; 3]
+    for k in 0..3 {
+        let fa = sa.freqs[k]
+        let fb = sb.freqs[k]
+        freqs[k] = fa * fast_exp2(u * std.f32.log2(fb / fa))
+        bws[k] = sa.bws[k] + (sb.bws[k] - sa.bws[k]) * u
+        gains[k] = sa.gains[k] + (sb.gains[k] - sa.gains[k]) * u
+    }
+    FormantShape { freqs, bws, gains }
+}
+
+priv fn formant_scale_freqs(shape: FormantShape, scale: f32) -> FormantShape {
+    FormantShape {
+        freqs: [shape.freqs[0] * scale, shape.freqs[1] * scale, shape.freqs[2] * scale]
+        bws: shape.bws
+        gains: shape.gains
+    }
+}
+
+/// 3-band parallel RBJ biquad bandpass vocal resonator vectorized on `simd<f32, 4>` (lanes 0..2 = F1..F3).
+@derive(Copy)
+pub struct FormantFilter {
+    priv x1: f32 = 0.0
+    priv x2: f32 = 0.0
+    priv y1: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv y2: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv cur_b0: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv cur_na1: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv cur_na2: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv cur_w: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv tgt_b0: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv tgt_na1: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv tgt_na2: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    priv tgt_w: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+}
+
+priv fn FormantFilter.zero() -> FormantFilter {
+    FormantFilter {}
+}
+
+priv fn formant_biquad_vecs(shape: FormantShape) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let b0: [f32; 4] = [0.0; 4]
+    let na1: [f32; 4] = [0.0; 4]
+    let na2: [f32; 4] = [0.0; 4]
+    // Alternating Klatt residue polarity (+F1, -F2, +F3) eliminates anti-resonance notches between bands.
+    let signs: [f32; 3] = [1.0, -1.0, 1.0]
+    let w: [f32; 4] = [0.0; 4]
+    for k in 0..3 {
+        let (cb0, cna1, cna2, cw) = rb_band_coeffs(shape.freqs[k], shape.bws[k], shape.gains[k], signs[k])
+        b0[k] = cb0; na1[k] = cna1; na2[k] = cna2; w[k] = cw
+    }
+    (
+        std.simd.f32x4.from_array(b0),
+        std.simd.f32x4.from_array(na1),
+        std.simd.f32x4.from_array(na2),
+        std.simd.f32x4.from_array(w),
+    )
+}
+
+pub fn FormantFilter.from_shape(shape: FormantShape) -> FormantFilter {
+    let (b0, na1, na2, w) = formant_biquad_vecs(shape)
+    FormantFilter {
+        cur_b0: b0
+        cur_na1: na1
+        cur_na2: na2
+        cur_w: w
+        tgt_b0: b0
+        tgt_na1: na1
+        tgt_na2: na2
+        tgt_w: w
+    }
+}
+
+pub fn FormantFilter.new(v: Vowel) -> FormantFilter {
+    FormantFilter.from_shape(vowel_formants(v))
+}
+
+/// Snaps filter targets & active biquad coefficients immediately (use at note trigger).
+pub fn FormantFilter.snap_formants(mut f: FormantFilter, shape: FormantShape) {
+    let (b0, na1, na2, w) = formant_biquad_vecs(shape)
+    f.cur_b0 = b0
+    f.cur_na1 = na1
+    f.cur_na2 = na2
+    f.cur_w = w
+    f.tgt_b0 = b0
+    f.tgt_na1 = na1
+    f.tgt_na2 = na2
+    f.tgt_w = w
+}
+
+/// Updates target formant shape; coefficients glide smoothly (~1.4 ms) inside the convex stability triangle.
+pub fn FormantFilter.set_formants(mut f: FormantFilter, shape: FormantShape) {
+    let (b0, na1, na2, w) = formant_biquad_vecs(shape)
+    f.tgt_b0 = b0
+    f.tgt_na1 = na1
+    f.tgt_na2 = na2
+    f.tgt_w = w
+}
+
+pub fn FormantFilter.set_vowel(mut f: FormantFilter, v: Vowel) {
+    f.set_formants(vowel_formants(v))
+}
+
+pub fn FormantFilter.set_morph(mut f: FormantFilter, a: Vowel, b: Vowel, t: f32) {
+    f.set_formants(vowel_morph(a, b, t))
+}
+
+pub fn FormantFilter.reset(mut f: FormantFilter) {
+    f.x1 = 0.0
+    f.x2 = 0.0
+    f.y1 = std.simd.f32x4.splat(0.0)
+    f.y2 = std.simd.f32x4.splat(0.0)
+}
+
+/// Steps one sample through all 3 parallel formant biquad resonators in SIMD (zero-allocation).
+pub fn FormantFilter.step(mut f: FormantFilter, x: f32) -> f32 {
+    let slew = std.simd.f32x4.splat(0.015)
+    f.cur_b0 = f.cur_b0 + (f.tgt_b0 - f.cur_b0) * slew
+    f.cur_na1 = f.cur_na1 + (f.tgt_na1 - f.cur_na1) * slew
+    f.cur_na2 = f.cur_na2 + (f.tgt_na2 - f.cur_na2) * slew
+    f.cur_w = f.cur_w + (f.tgt_w - f.cur_w) * slew
+
+    let dx = std.simd.f32x4.splat(x - f.x2)
+    f.x2 = f.x1
+    f.x1 = x
+
+    let y = std.simd.f32x4.fma(f.cur_b0, dx, std.simd.f32x4.fma(f.cur_na1, f.y1, f.cur_na2 * f.y2)) + denorm_bias4()
+    f.y2 = f.y1
+    f.y1 = y
+    std.simd.f32x4.reduce_add(y * f.cur_w)
+}
+
+/// Choral SATB voice part selecting calibrated 5-formant (F1–F5) tables with the 2.8–4.2 kHz
+/// singer's formant presence and air cluster.
+@derive(Eq, Show, Copy)
+pub enum VoicePart {
+    Soprano
+    Alto
+    Tenor
+    Bass
+}
+
+/// 5-band vocal-tract formant shape (F1–F5 center frequencies, -3 dB bandwidths, peak gains;
+/// `60` bytes, `@derive(Copy)`).
+@derive(Copy)
+pub struct FormantShape5 {
+    freqs: [f32; 5] = [650.0, 1080.0, 2650.0, 2950.0, 3850.0]
+    bws: [f32; 5] = [80.0, 90.0, 120.0, 130.0, 140.0]
+    gains: [f32; 5] = [1.00, 0.66, 0.38, 0.28, 0.14]
+}
+
+priv fn fs5(freqs: [f32; 5], bws: [f32; 5], gains: [f32; 5]) -> FormantShape5 {
+    FormantShape5 { freqs, bws, gains }
+}
+
+/// Calibrated 5-formant (F1–F5) SATB choir table for `part` and `v`.
+pub fn satb_formants(part: VoicePart, v: Vowel) -> FormantShape5 {
+    match part {
+        .Soprano => match v {
+            .A => fs5([800.0, 1150.0, 2900.0, 3450.0, 4350.0], [80.0, 90.0, 120.0, 130.0, 150.0], [1.00, 0.62, 0.34, 0.24, 0.14])
+            .E => fs5([400.0, 2000.0, 2800.0, 3400.0, 4300.0], [70.0, 100.0, 120.0, 130.0, 150.0], [1.00, 0.54, 0.32, 0.22, 0.13])
+            .I => fs5([350.0, 2700.0, 3200.0, 3750.0, 4500.0], [60.0, 95.0, 125.0, 135.0, 155.0], [1.00, 0.44, 0.30, 0.20, 0.12])
+            .O => fs5([450.0, 800.0, 2830.0, 3400.0, 4300.0], [70.0, 80.0, 115.0, 130.0, 150.0], [1.00, 0.54, 0.24, 0.18, 0.11])
+            .U => fs5([325.0, 700.0, 2700.0, 3350.0, 4250.0], [65.0, 80.0, 110.0, 125.0, 145.0], [1.00, 0.38, 0.20, 0.16, 0.10])
+        }
+        .Alto => match v {
+            .A => fs5([760.0, 1120.0, 2750.0, 3250.0, 4150.0], [80.0, 90.0, 120.0, 130.0, 145.0], [1.00, 0.64, 0.35, 0.24, 0.14])
+            .E => fs5([460.0, 1880.0, 2650.0, 3200.0, 4100.0], [70.0, 100.0, 120.0, 130.0, 145.0], [1.00, 0.54, 0.32, 0.22, 0.13])
+            .I => fs5([300.0, 2400.0, 3050.0, 3550.0, 4300.0], [60.0, 95.0, 125.0, 135.0, 150.0], [1.00, 0.45, 0.30, 0.20, 0.12])
+            .O => fs5([450.0, 820.0, 2600.0, 3200.0, 4100.0], [70.0, 80.0, 115.0, 125.0, 145.0], [1.00, 0.54, 0.24, 0.18, 0.11])
+            .U => fs5([310.0, 740.0, 2480.0, 3150.0, 4050.0], [65.0, 80.0, 110.0, 125.0, 140.0], [1.00, 0.38, 0.20, 0.16, 0.10])
+        }
+        .Tenor => match v {
+            .A => fs5([650.0, 1080.0, 2650.0, 2950.0, 3850.0], [80.0, 90.0, 120.0, 130.0, 140.0], [1.00, 0.66, 0.38, 0.28, 0.14])
+            .E => fs5([400.0, 1700.0, 2600.0, 3000.0, 3900.0], [70.0, 95.0, 120.0, 130.0, 140.0], [1.00, 0.56, 0.36, 0.26, 0.13])
+            .I => fs5([290.0, 1870.0, 2800.0, 3200.0, 4050.0], [60.0, 90.0, 120.0, 130.0, 145.0], [1.00, 0.46, 0.34, 0.24, 0.12])
+            .O => fs5([400.0, 800.0, 2600.0, 2900.0, 3800.0], [70.0, 80.0, 115.0, 125.0, 140.0], [1.00, 0.56, 0.28, 0.22, 0.11])
+            .U => fs5([350.0, 600.0, 2450.0, 2850.0, 3750.0], [65.0, 80.0, 110.0, 120.0, 135.0], [1.00, 0.40, 0.24, 0.18, 0.10])
+        }
+        .Bass => match v {
+            .A => fs5([600.0, 1040.0, 2250.0, 2600.0, 3450.0], [65.0, 75.0, 110.0, 120.0, 135.0], [1.00, 0.64, 0.36, 0.26, 0.13])
+            .E => fs5([400.0, 1620.0, 2400.0, 2800.0, 3550.0], [60.0, 80.0, 110.0, 120.0, 135.0], [1.00, 0.54, 0.34, 0.24, 0.12])
+            .I => fs5([250.0, 1750.0, 2600.0, 3000.0, 3650.0], [55.0, 85.0, 115.0, 125.0, 140.0], [1.00, 0.44, 0.32, 0.22, 0.11])
+            .O => fs5([400.0, 750.0, 2400.0, 2700.0, 3400.0], [60.0, 75.0, 110.0, 120.0, 135.0], [1.00, 0.54, 0.26, 0.20, 0.10])
+            .U => fs5([300.0, 600.0, 2250.0, 2600.0, 3350.0], [55.0, 70.0, 105.0, 115.0, 130.0], [1.00, 0.38, 0.22, 0.16, 0.09])
+        }
+    }
+}
+
+/// Geometrically interpolates F1–F5 center frequencies and linearly blends bandwidths and gains
+/// between `a` (`t = 0.0`) and `b` (`t = 1.0`) for SATB `part`.
+pub fn satb_morph(part: VoicePart, a: Vowel, b: Vowel, t: f32) -> FormantShape5 {
+    let u = clamp_f32(t, 0.0, 1.0)
+    if a == b || u <= 0.0 { return satb_formants(part, a) }
+    if u >= 1.0 { return satb_formants(part, b) }
+    let sa = satb_formants(part, a)
+    let sb = satb_formants(part, b)
+    let freqs: [f32; 5] = [0.0; 5]
+    let bws: [f32; 5] = [0.0; 5]
+    let gains: [f32; 5] = [0.0; 5]
+    for k in 0..5 {
+        freqs[k] = sa.freqs[k] * fast_exp2(u * std.f32.log2(sb.freqs[k] / sa.freqs[k]))
+        bws[k] = sa.bws[k] + (sb.bws[k] - sa.bws[k]) * u
+        gains[k] = sa.gains[k] + (sb.gains[k] - sa.gains[k]) * u
+    }
+    FormantShape5 { freqs, bws, gains }
+}
+
+/// Single smoothed RBJ bandpass resonator holding F5 alongside `FormantFilter`'s 4 SIMD lanes
+/// (`48` bytes, `@derive(Copy)`).
+@derive(Copy)
+struct FormantBand {
+    x1: f32 = 0.0
+    x2: f32 = 0.0
+    y1: f32 = 0.0
+    y2: f32 = 0.0
+    cur_b0: f32 = 0.0
+    cur_na1: f32 = 0.0
+    cur_na2: f32 = 0.0
+    cur_w: f32 = 0.0
+    tgt_b0: f32 = 0.0
+    tgt_na1: f32 = 0.0
+    tgt_na2: f32 = 0.0
+    tgt_w: f32 = 0.0
+}
+
+priv fn rb_band_coeffs(fc_in: f32, bw_in: f32, gain_in: f32, sign: f32) -> (f32, f32, f32, f32) {
+    let fc = clamp_f32(fc_in, 90.0, SR_F32 * 0.42)
+    let bw = clamp_f32(bw_in, 20.0, 1200.0)
+    let u = fc / SR_F32
+    let sin_w = fast_sin01(u)
+    let cos_w = fast_sin01(wrap01(u + 0.25))
+    let alpha = clamp_f32(sin_w * bw / (2.0 * fc), 0.0002, 0.95)
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    (alpha * inv_a0, (2.0 * cos_w) * inv_a0, -(1.0 - alpha) * inv_a0, sign * clamp_f32(gain_in, 0.0, 2.0))
+}
+
+fn FormantBand.set(mut b: FormantBand, fc: f32, bw: f32, gain: f32, snap: bool) {
+    let (b0, na1, na2, w) = rb_band_coeffs(fc, bw, gain, 1.0)
+    b.tgt_b0 = b0; b.tgt_na1 = na1; b.tgt_na2 = na2; b.tgt_w = w
+    if snap {
+        b.cur_b0 = b0; b.cur_na1 = na1; b.cur_na2 = na2; b.cur_w = w
+    }
+}
+
+fn FormantBand.reset(mut b: FormantBand) {
+    b.x1 = 0.0; b.x2 = 0.0; b.y1 = 0.0; b.y2 = 0.0
+}
+
+/// Steps the optional F5 band while SATB is active or while it is still fading out to 0.
+/// Snaps coefficients to their target and clears delay state once gain decays below 1e-5.
+@inline
+priv fn step_f5(mut b: FormantBand, x: f32, is_satb: bool) -> f32 {
+    if is_satb { return b.step(x) }
+    if b.cur_w == 0.0 && b.tgt_w == 0.0 { return 0.0 }
+    let out = b.step(x)
+    if b.tgt_w == 0.0 && b.cur_w.abs() < 1.0e-5 {
+        b.cur_b0 = b.tgt_b0; b.cur_na1 = b.tgt_na1; b.cur_na2 = b.tgt_na2; b.cur_w = 0.0
+        b.reset()
+    }
+    out
+}
+
+@inline
+fn FormantBand.step(mut b: FormantBand, x: f32) -> f32 {
+    let slew: f32 = 0.015
+    b.cur_b0 += (b.tgt_b0 - b.cur_b0) * slew
+    b.cur_na1 += (b.tgt_na1 - b.cur_na1) * slew
+    b.cur_na2 += (b.tgt_na2 - b.cur_na2) * slew
+    b.cur_w += (b.tgt_w - b.cur_w) * slew
+    let dx = x - b.x2
+    b.x2 = b.x1
+    b.x1 = x
+    let y = denorm_guard(b.cur_b0 * dx + b.cur_na1 * b.y1 + b.cur_na2 * b.y2)
+    b.y2 = b.y1
+    b.y1 = y
+    y * b.cur_w
+}
+
+/// Applies F1–F4 into `flt`'s 4 SIMD lanes (`+F1, -F2, +F3, -F4`) and F5 (`+F5`) into `f5`.
+priv fn apply_formants5(mut flt: FormantFilter, mut f5: FormantBand, shape: FormantShape5, scale: f32, snap: bool) {
+    let b0: [f32; 4] = [0.0; 4]
+    let na1: [f32; 4] = [0.0; 4]
+    let na2: [f32; 4] = [0.0; 4]
+    let w: [f32; 4] = [0.0; 4]
+    let signs: [f32; 4] = [1.0, -1.0, 1.0, -1.0]
+    for k in 0..4 {
+        let (cb0, cna1, cna2, cw) = rb_band_coeffs(shape.freqs[k] * scale, shape.bws[k], shape.gains[k], signs[k])
+        b0[k] = cb0; na1[k] = cna1; na2[k] = cna2; w[k] = cw
+    }
+    let vb0 = std.simd.f32x4.from_array(b0)
+    let vna1 = std.simd.f32x4.from_array(na1)
+    let vna2 = std.simd.f32x4.from_array(na2)
+    let vw = std.simd.f32x4.from_array(w)
+    flt.tgt_b0 = vb0; flt.tgt_na1 = vna1; flt.tgt_na2 = vna2; flt.tgt_w = vw
+    if snap {
+        flt.cur_b0 = vb0; flt.cur_na1 = vna1; flt.cur_na2 = vna2; flt.cur_w = vw
+    }
+    f5.set(shape.freqs[4] * scale, shape.bws[4], shape.gains[4], snap)
+}
+/// Complete polyphonic choir / solo vocal voice: glottal folds + aspiration breath + stereo `FormantFilter`.
+@derive(Copy)
+pub struct VocalVoice {
+    priv active: bool = false
+    priv gate: bool = false
+    priv age: u32 = 0u32
+    priv rem_frames: u64 = 0
+    priv total_frames: u64 = 1
+
+    priv base_hz: f32 = 220.0
+    priv detune_l: f32 = 1.0
+    priv detune_r: f32 = 1.0
+    priv glide_ratio: f64 = 1.0
+    priv glide_step: f64 = 1.0
+    priv glide_rem: u64 = 0
+
+    priv osc_l: PolyBlepOsc = PolyBlepOsc {}
+    priv osc_r: PolyBlepOsc = PolyBlepOsc {}
+    priv pls_l: PolyBlepOsc = PolyBlepOsc {}
+    priv pls_r: PolyBlepOsc = PolyBlepOsc {}
+    priv tilt_l: f32 = 0.0
+    priv tilt_r: f32 = 0.0
+    priv tilt_c: f32 = 0.35
+
+    priv vib_phase: f32 = 0.0
+    priv vib_dt: f32 = 0.0
+    priv vib_cents: f32 = 0.0
+    priv vib_bloom: f32 = 0.0
+
+    priv vowel_a: Vowel = Vowel.A
+    priv vowel_b: Vowel = Vowel.A
+    priv morph_end: f32 = 1.0
+    priv part: Option<VoicePart> = .None
+    priv flt_l: FormantFilter = FormantFilter.zero()
+    priv flt_r: FormantFilter = FormantFilter.zero()
+    priv f5_l: FormantBand = FormantBand {}
+    priv f5_r: FormantBand = FormantBand {}
+    priv breath_tilt: f32 = 0.55
+    priv breath_lp_c: f32 = 0.52
+    priv breath_hp_l: f32 = 0.0
+    priv breath_hp_r: f32 = 0.0
+    priv breath_lp_l: f32 = 0.0
+    priv breath_lp_r: f32 = 0.0
+
+    priv amp_env: f32 = 0.0
+    priv att_c: f32 = 0.002
+    priv rel_c: f32 = 0.0005
+    priv breath: f32 = 0.12
+    priv pan_l: f32 = 1.0
+    priv pan_r: f32 = 1.0
+    priv room_send: f32 = 0.45
+    priv dly_send: f32 = 0.14
+    priv rng: u64 = 0x70CA_1001u64
+}
+
+pub fn VocalVoice.new() -> VocalVoice {
+    VocalVoice {}
+}
+
+/// Silences the voice and resets its filter and playback state without allocating.
+pub fn VocalVoice.reset(mut v: VocalVoice) {
+    v.active = false
+    v.gate = false
+    v.age = 0u32
+    v.rem_frames = 0
+    v.amp_env = 0.0
+    v.flt_l.reset()
+    v.flt_r.reset()
+    v.f5_l.reset()
+    v.f5_r.reset()
+}
+
+/// Creates an idle [[VocalVoice]] configured for 5-formant SATB `part`.
+pub fn VocalVoice.new_part(part: VoicePart) -> VocalVoice {
+    let v = VocalVoice {}
+    v.set_part(.Some(part))
+    v
+}
+
+priv fn VocalVoice.update_morph(mut v: VocalVoice, clear_f5: bool) {
+    let elapsed = if v.total_frames > v.rem_frames { v.total_frames - v.rem_frames } else { 0 }
+    let prog = if v.total_frames > 0 {
+        clamp_f32(elapsed.to_f32() / v.total_frames.to_f32(), 0.0, 1.0) * v.morph_end
+    } else {
+        0.0
+    }
+    if v.part is .Some(p) {
+        let sh = satb_morph(p, v.vowel_a, v.vowel_b, prog)
+        apply_formants5(mut v.flt_l, mut v.f5_l, sh, 0.988, false)
+        apply_formants5(mut v.flt_r, mut v.f5_r, sh, 1.012, false)
+    } else {
+        let sh = vowel_morph(v.vowel_a, v.vowel_b, prog)
+        v.flt_l.set_formants(formant_scale_freqs(sh, 0.988))
+        v.flt_r.set_formants(formant_scale_freqs(sh, 1.012))
+        if clear_f5 {
+            v.f5_l.set(3800.0, 140.0, 0.0, false)
+            v.f5_r.set(3800.0, 140.0, 0.0, false)
+        }
+    }
+}
+
+/// Selects a 5-formant SATB [[VoicePart]] (`.Some(part)`) or the 3-formant default (`.None`).
+/// Persists across subsequent `trigger` calls; updates targets smoothly if the voice is active.
+pub fn VocalVoice.set_part(mut v: VocalVoice, part: Option<VoicePart>) {
+    v.part = part
+    if v.active { v.update_morph(true) }
+}
+
+/// Adjusts the 5-formant aspiration breath-noise brightness tilt (`0.0` warm ~2.4 kHz .. `1.0`
+/// airy ~8.2 kHz).
+pub fn VocalVoice.set_breath_tilt(mut v: VocalVoice, tilt: f32) {
+    let t = finite_clamp_f32(tilt, 0.0, 1.0, 0.55)
+    v.breath_tilt = t
+    let fc = 2400.0 + 5800.0 * t
+    v.breath_lp_c = 1.0 - fast_exp(-TAU_F32 * fc / SR_F32)
+}
+
+/// Picks the first free `VocalVoice` slot, or steals the oldest active voice (`age` maximal).
+pub fn pick_vocal_voice(voices: [VocalVoice]) -> u64 {
+    pick_voice_slot(voices, { v => v.active }, { v => v.age })
+}
+
+pub fn VocalVoice.trigger(
+    mut v: VocalVoice,
+    freq_hz: f32,
+    dur_frames: u64,
+    vel: f32,
+    pan: f32,
+    vowel: Vowel,
+    vowel_end: Vowel,
+    morph: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    breath: f32,
+    bright: f32,
+    vib_cents: f32,
+    vib_hz: f32,
+    detune_cents: f32,
+    glide_st: f32,
+    glide_ms: f32,
+    room: f32,
+    seed: u64,
+) {
+    if dur_frames == 0 { return }
+    v.active = true
+    v.gate = true
+    v.age = 0u32
+    let dur = if dur_frames < VOCAL_MIN_FRAMES { VOCAL_MIN_FRAMES } else { dur_frames }
+    v.rem_frames = dur
+    v.total_frames = dur
+    v.base_hz = clamp_f32(freq_hz, 45.0, 2400.0)
+
+    let det = clamp_f32(detune_cents, -40.0, 40.0) * (1.0 / 1200.0)
+    v.detune_l = fast_exp2(-det)
+    v.detune_r = fast_exp2(det)
+
+    let st = clamp_f32(glide_st, -72.0, 72.0)
+    if st.abs() > 0.0005 && glide_ms > 0.05 {
+        let g_frames = (clamp_f32(glide_ms, 0.1, 60000.0).to_f64() * 0.001 * SR_F64 + 0.5).to_u64()
+        let gf = if g_frames < 1 { 1 } else { g_frames }
+        v.glide_ratio = 1.0
+        v.glide_rem = gf
+        v.glide_step = std.f64.pow(2.0, (st.to_f64() / 12.0) / gf.to_f64())
+    } else {
+        v.glide_ratio = 1.0
+        v.glide_step = 1.0
+        v.glide_rem = 0
+    }
+
+    v.rng = seed
+    let p0 = rng_u01(mut v.rng)
+    let p1 = rng_u01(mut v.rng)
+    v.osc_l = PolyBlepOsc.new(p0)
+    v.osc_r = PolyBlepOsc.new(p1)
+    v.pls_l = PolyBlepOsc.new(p0)
+    v.pls_r = PolyBlepOsc.new(p1)
+    v.tilt_l = 0.0
+    v.tilt_r = 0.0
+    let br = clamp_f32(bright, 0.0, 1.0)
+    // Glottal tilt cutoff ~900 Hz (dark alto) .. ~7500 Hz (bright soprano).
+    let fc_tilt = 900.0 + 6600.0 * br * br
+    v.tilt_c = 1.0 - fast_exp(-TAU_F32 * fc_tilt / SR_F32)
+
+    v.vib_phase = rng_u01(mut v.rng)
+    v.vib_dt = clamp_f32(vib_hz, 0.1, 14.0) / SR_F32
+    v.vib_cents = clamp_f32(vib_cents, 0.0, 60.0)
+    v.vib_bloom = 0.0
+
+    v.vowel_a = vowel
+    v.vowel_b = vowel_end
+    v.morph_end = clamp_f32(morph, 0.0, 1.0)
+    v.flt_l.reset()
+    v.flt_r.reset()
+    v.f5_l.reset()
+    v.f5_r.reset()
+    v.breath_hp_l = 0.0
+    v.breath_hp_r = 0.0
+    v.breath_lp_l = 0.0
+    v.breath_lp_r = 0.0
+    if v.part is .Some(part) {
+        let init5 = satb_formants(part, vowel)
+        apply_formants5(mut v.flt_l, mut v.f5_l, init5, 0.988, true)
+        apply_formants5(mut v.flt_r, mut v.f5_r, init5, 1.012, true)
+    } else {
+        let init_shape = vowel_formants(vowel)
+        v.flt_l.snap_formants(formant_scale_freqs(init_shape, 0.988))
+        v.flt_r.snap_formants(formant_scale_freqs(init_shape, 1.012))
+        v.f5_l.set(3800.0, 140.0, 0.0, true)
+        v.f5_r.set(3800.0, 140.0, 0.0, true)
+    }
+
+    v.amp_env = 0.0
+    v.att_c = 1.0 - fast_exp(-1.0 / clamp_f32(attack_ms * 0.001 * SR_F32, 32.0, 240000.0))
+    v.rel_c = 1.0 - fast_exp(-1.0 / clamp_f32(release_ms * 0.001 * SR_F32, 64.0, 384000.0))
+    v.breath = clamp_f32(breath, 0.0, 1.0)
+
+    let (gl, gr) = equal_power_pan(pan)
+    let v_amp = clamp_f32(vel, 0.0, 1.25)
+    v.pan_l = gl * v_amp
+    v.pan_r = gr * v_amp
+    let rm = clamp_f32(room, 0.0, 1.0)
+    v.room_send = clamp_f32(0.14 + 0.62 * rm, 0.0, 0.85)
+    v.dly_send = clamp_f32(0.04 + 0.24 * rm, 0.0, 0.40)
+}
+
+/// Instantaneous center pitch in Hz including glide and vibrato, before stereo detuning.
+pub fn VocalVoice.current_hz(v: VocalVoice) -> f32 {
+    let vib_mul = if v.vib_cents > 0.05 {
+        fast_exp2((fast_sin01(v.vib_phase) * v.vib_cents * v.vib_bloom) * (1.0 / 1200.0))
+    } else {
+        1.0
+    }
+    clamp_f32(v.base_hz * v.glide_ratio.to_f32() * vib_mul, VOCAL_MIN_HZ, VOCAL_MAX_HZ)
+}
+
+/// Steps one stereo sample `(l, r)` from `VocalVoice` (zero-allocation).
+pub fn VocalVoice.step(mut v: VocalVoice) -> (f32, f32) {
+    if !v.active { return (0.0, 0.0) }
+    if v.rem_frames > 0 {
+        v.rem_frames -= 1
+        if v.rem_frames == 0 { v.gate = false }
+    }
+    if v.gate {
+        v.amp_env = v.amp_env + v.att_c * (1.0 - v.amp_env)
+    } else {
+        v.amp_env = denorm_guard(v.amp_env * (1.0 - v.rel_c))
+        if v.amp_env < 0.00012 {
+            v.active = false
+            v.amp_env = 0.0
+            return (0.0, 0.0)
+        }
+    }
+
+    if v.glide_rem > 0 {
+        v.glide_ratio = v.glide_ratio * v.glide_step
+        v.glide_rem -= 1
+    }
+
+    // Update morphed formant targets every 32 samples across the note's gated span.
+    if (v.age & 31u32) == 0u32 && v.vowel_a != v.vowel_b {
+        v.update_morph(false)
+    }
+    if v.age < std.u32.MAX { v.age += 1u32 }
+
+    // Natural delayed singer vibrato (~180 ms bloom).
+    v.vib_bloom = v.vib_bloom + 0.00012 * (1.0 - v.vib_bloom)
+    v.vib_phase = wrap01(v.vib_phase + v.vib_dt)
+    let inst_hz = v.current_hz()
+    let hz_l = inst_hz * v.detune_l
+    let hz_r = inst_hz * v.detune_r
+
+    // Glottal source: asymmetric saw + 28% glottal pulse + fundamental chest sine + phase-gated breath.
+    let ph_l0 = v.osc_l.phase
+    let ph_r0 = v.osc_r.phase
+    let saw_l = v.osc_l.step(OscShape.Saw, hz_l, 0.5)
+    let saw_r = v.osc_r.step(OscShape.Saw, hz_r, 0.5)
+    let pls_l = v.pls_l.step(OscShape.Pulse, hz_l, 0.28)
+    let pls_r = v.pls_r.step(OscShape.Pulse, hz_r, 0.28)
+
+    let n_l = rng_bipolar(mut v.rng)
+    let n_r = rng_bipolar(mut v.rng)
+    let sin_l = fast_sin01(ph_l0)
+    let sin_r = fast_sin01(ph_r0)
+    let puff_l = 0.45 + 0.55 * (0.5 + 0.5 * sin_l)
+    let puff_r = 0.45 + 0.55 * (0.5 + 0.5 * sin_r)
+
+    let is_satb = v.part is .Some(_)
+    let bn_l = if is_satb {
+        v.breath_hp_l = denorm_guard(v.breath_hp_l + 0.12 * (n_l - v.breath_hp_l))
+        let hp = n_l - v.breath_hp_l
+        v.breath_lp_l = denorm_guard(v.breath_lp_l + v.breath_lp_c * (hp - v.breath_lp_l))
+        v.breath_lp_l * 1.35
+    } else { n_l }
+    let bn_r = if is_satb {
+        v.breath_hp_r = denorm_guard(v.breath_hp_r + 0.12 * (n_r - v.breath_hp_r))
+        let hp = n_r - v.breath_hp_r
+        v.breath_lp_r = denorm_guard(v.breath_lp_r + v.breath_lp_c * (hp - v.breath_lp_r))
+        v.breath_lp_r * 1.35
+    } else { n_r }
+
+    let glot_l = 0.62 * saw_l + 0.28 * pls_l + bn_l * v.breath * 0.42 * puff_l
+    let glot_r = 0.62 * saw_r + 0.28 * pls_r + bn_r * v.breath * 0.42 * puff_r
+
+    v.tilt_l = denorm_guard(v.tilt_l + v.tilt_c * (glot_l - v.tilt_l))
+    v.tilt_r = denorm_guard(v.tilt_r + v.tilt_c * (glot_r - v.tilt_r))
+
+    // Resonant vocal tract + subtle warm chest fundamental underneath low-F1 vowels (`I`, `U`).
+    let chest_l = sin_l * 0.14
+    let chest_r = sin_r * 0.14
+    let in_l = v.tilt_l * 1.65
+    let in_r = v.tilt_r * 1.65
+    let f5_out_l = step_f5(mut v.f5_l, in_l, is_satb)
+    let f5_out_r = step_f5(mut v.f5_r, in_r, is_satb)
+    let tract_l = v.flt_l.step(in_l) + f5_out_l + chest_l
+    let tract_r = v.flt_r.step(in_r) + f5_out_r + chest_r
+
+    let env = v.amp_env * 0.92
+    (tanh7(tract_l * 1.15) * env * v.pan_l, tanh7(tract_r * 1.15) * env * v.pan_r)
+}

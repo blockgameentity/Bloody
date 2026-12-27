@@ -1,0 +1,507 @@
+namespace bsqlite;
+
+priv fn empty_info() -> WalInfo { WalInfo { page_size: 0, frames: 0, last_db_size: 0, valid: false } }
+
+test "wal header and checksum respect byte order, complete pairs, version and salt" {
+    let data: [u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07\xff"
+    let (a, b) = wal_cksum(data, 7, 9, true)
+    assert a == 0x00010213 && b == 0x04060823
+    let h = parse_wal_header(FIXTURE_WAL)?
+    assert h.page_size == 4096 && h.checkpoint_seq == 1 && !h.big_endian
+    assert h.salt1 == 0x162a3965 && h.salt2 == 0x06710ef2
+    assert h.cksum1 == 0x3b202d29 && h.cksum2 == 0xe61675d4
+    let broken = test_bytes(FIXTURE_WAL[0..32])
+    broken[16] ^= 1
+    assert try { let _ = parse_wal_header(broken.view_of())?; false } catch { e => e is .Corrupt }
+    assert try { let _ = parse_wal_header(FIXTURE_WAL[0..31])?; false } catch { e => e is .Truncated }
+}
+
+test "wal newest commit wins but a bad middle salt, changed payload or torn final page stops the chain" {
+    let index: std.SecureMap<u32, u64> = std.SecureMap.with_key<u32, u64>(default_hash_key())
+    let info = empty_info()
+    assert build_index(FIXTURE_WAL, 4096, mut index, mut info)?
+    assert info.valid && info.frames == 3 && info.last_db_size == 2 && index.len() == 1
+    assert index.get_cloned(2) == .Some(3)
+    assert build_index(FIXTURE_WAL[0..12391], 4096, mut index, mut info)?
+    assert info.frames == 2 && index.get_cloned(2) == .Some(2)
+    for at in [4160u64, 4200] {
+        let log = test_bytes(FIXTURE_WAL)
+        log[at] ^= 1
+        assert build_index(log.view_of(), 4096, mut index, mut info)?
+        assert info.frames == 1 && index.get_cloned(2) == .Some(1)
+    }
+    assert !build_index(FIXTURE_WAL[0..32], 4096, mut index, mut info)?
+    assert !info.valid && info.frames == 0 && index.len() == 0
+}
+
+test "wal a valid uncommitted suffix advances the rolling sum without mutating the committed map" {
+    let log = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))
+    // Replace frame three's dbSize with zero and independently recompute
+    // its chain from 79135bf6:ce24b79e. It must validate, not disappear as torn.
+    log.put_u32_le(8276, 0)
+    log.put_u32_le(8288, 0xe1138dcf)
+    log.put_u32_le(8292, 0x0c3ba7ab)
+    let h = parse_wal_header(log.view_of())?
+    let sum = Pair { a: h.cksum1, b: h.cksum2 }
+    let r = Rolling { header: h, checked: 0, sum, committed: Frontier { frames: 0, pages: 0, sum } }
+    for i in 0..3 {
+        let start = 32 + i * 4120
+        let .Some(f) = check_frame(mut r, log.view_range(start, start + 4120))? else { fail Error.Corrupt }
+        assert f.page == pg(2)
+    }
+    assert r.checked == 3 && r.sum.a == 0xcf8d13e1 && r.sum.b == 0xaba73b0c
+    assert r.committed.frames == 2 && r.committed.pages == 2 && r.committed.sum.a == 0x79135bf6
+    let index: std.SecureMap<u32, u64> = std.SecureMap.with_key<u32, u64>(default_hash_key())
+    let info = empty_info()
+    assert build_index(log.view_of(), 4096, mut index, mut info)?
+    assert info.frames == 2 && index.get_cloned(2) == .Some(2)
+}
+
+// Exercise the scanner on the actual pinned file descriptions. The
+// synthetic private lease isolates the WAL leaf from stock lock sampling.
+priv fn open_test_log() -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager("/wal", .Exclusive, "/")?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot("/wal")?)
+    p.files.wal = .Some(test_slot("/wal-wal")?)
+    p.lease.guard = .Private
+    finish_open(mut p)?
+    limit_frames(mut p, 4)?
+    p
+}
+
+test "wal a frame supersedes partial main and stops a proof window before the override" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB[0..4101]))?
+        std.sys.Fs.write("/wal-wal", test_bytes(FIXTURE_WAL))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        assert page_count(p) == 2 && wal_pages(p) == 3 && reachable_pages(p) == 2
+        let .Log(f) = resolve(mut p, pg(2), .Committed)? else { fail Error.Corrupt }
+        assert f.raw == 3
+        p.proof = .Checking
+        let first = proof_page(mut p, pg(1))?
+        assert first is .Window && p.io.read.len() == 4096
+        let second = proof_page(mut p, pg(2))?
+        assert proof_view(p, second)?.eq(FIXTURE_WAL[8296..12392])
+        assert p.pool.slabs.len() == 0 && p.bytes_read == 8192
+    }
+}
+
+test "private WAL writer rejects rewritten frames on seek and read-ahead misses after main replacement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/wal-wal", test_bytes(FIXTURE_WAL))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        begin(mut p, .Explicit)?
+        let tag = resolve_tag(mut p, pg(2), .Current)?
+        assert tag.version is .Wal && resident(p.pool, tag) is .None
+
+        // A new owner can reuse the same WAL file while our lock follows the old main.
+        std.sys.Fs.rename("/wal", "/old")?
+        std.sys.Fs.write("/wal", [])?
+        let wal = std.sys.Fs.open("/wal-wal", .ReadWrite)?
+        defer std.sys.close_quiet(move wal)
+        write_exact(wal, stored_at(p, tag)?.offset, b"changed")?
+        assert (try fetch(mut p, pg(2), .Current, .Seek)) is .Err(.Busy)
+        p.pool.prior = .Last(pg(1))
+        assert (try fetch(mut p, pg(2), .Current, .Scan)) is .Err(.Busy)
+        std.sys.Fs.truncate(wal, 0)?
+        assert (try fetch(mut p, pg(2), .Current, .Seek)) is .Err(.Busy)
+        assert (try fetch(mut p, pg(2), .Current, .Scan)) is .Err(.Busy)
+        assert resident(p.pool, tag) is .None && p.io.proof_run is .None
+        std.sys.Fs.remove("/wal")?
+        std.sys.Fs.rename("/old", "/wal")?
+        assert (try fetch(mut p, pg(2), .Current, .Seek)) is .Err(.Truncated)
+    }
+}
+
+test "wal aligned main plus one distinct old-page override cannot cover a missing third page" {
+    provide { std.sys.MemFs } {
+        let main = test_bytes(FIXTURE_WAL_DB)
+        main[92] ^= 1
+        let log = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))
+        // A checksum-valid commit of three pages with no frame for page 3.
+        log.put_u32_le(8276, 0x03000000)
+        log.put_u32_le(8288, 0xe1138d80)
+        log.put_u32_le(8292, 0x0c3ba702)
+        std.sys.Fs.write("/wal", main)?
+        std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move log))?
+        assert try { let p = open_test_log()?; Pager.close(move p); false } catch { e => e is .Truncated }
+    }
+}
+
+/// A 32-byte WAL header (checkpoint sequence 1) with a valid checksum.
+priv fn wal_header(magic: u32, version: u32, page_size: u32, salt1: u32, salt2: u32) -> Vec<u8> {
+    let b = Vec.filled<u8>(WAL_HEADER_LEN, 0u8)
+    b.put_u32_be(0, magic)
+    b.put_u32_be(4, version)
+    b.put_u32_be(8, page_size)
+    b.put_u32_be(12, 1)
+    b.put_u32_be(16, salt1)
+    b.put_u32_be(20, salt2)
+    let (c1, c2) = wal_cksum(b.view_of()[0..24], 0, 0, magic == WAL_MAGIC_BIG)
+    b.put_u32_be(24, c1)
+    b.put_u32_be(28, c2)
+    b
+}
+
+test "wal header rejects an unknown magic, an unsupported version and an invalid page size" {
+    let magic = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+    magic.set(3, 0x80)
+    assert try { let _ = parse_wal_header(magic.view_of())?; false } catch { e => e is .InvalidHeader }
+    let version = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+    version.set(7, 0x19)
+    assert (try parse_wal_header(version.view_of())) is .Err(.Corrupt)
+    let shaped = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+    shaped.set(8, 0)
+    shaped.set(9, 0)
+    shaped.set(10, 3)
+    shaped.set(11, 0)
+    assert try { let _ = parse_wal_header(shaped.view_of())?; false } catch { e => e is .InvalidHeader }
+    let (s1, s2) = (be32(FIXTURE_WAL, 16)?, be32(FIXTURE_WAL, 20)?)
+    for m in [WAL_MAGIC_NATIVE, WAL_MAGIC_BIG] {
+        for v in [WAL_VERSION + 1, 0u32] {
+            let hdr = wal_header(m, v, 4096, s1, s2)
+            assert (try parse_wal_header(hdr.view_of())) is .Err(.Unsupported)
+        }
+        let bad_ps = wal_header(m, WAL_VERSION + 1, 768, s1, s2)
+        assert (try parse_wal_header(bad_ps.view_of())) is .Err(.InvalidHeader)
+        for cut in [4u64, 5, 6, 7, 8, 10, 11, 12, 24, 28] {
+            let torn = wal_header(m, WAL_VERSION, 4096, s1, s2)
+            for i in cut..32 { torn[i] = 0 }
+            let got = try parse_wal_header(torn.view_of())
+            assert if cut < 11 { got is .Err(.InvalidHeader) } else { got is .Err(.Corrupt) }
+        }
+    }
+    // A trailing partial pair is not part of the chain: 20 bytes prove what 16 do.
+    let (a4, b4) = wal_cksum(FIXTURE_WAL[0..16], 0, 0, false)
+    let (a5, b5) = wal_cksum(FIXTURE_WAL[0..20], 0, 0, false)
+    let (c1, c2) = wal_cksum(FIXTURE_WAL[0..24], 0, 0, false)
+    assert a4 == a5 && b4 == b5
+    assert c1 == 0x3b202d29 && c2 == 0xe61675d4
+}
+
+test "wal torn header recovers as empty log for readers and writers and stays typed when pinned" {
+    provide { std.sys.MemFs } {
+        {
+            let b = Database.open_writer("/seed", "/")?
+            defer Database.close(move b)
+            let _ = b.exec("CREATE TABLE t(v); INSERT INTO t VALUES(10); PRAGMA journal_mode=WAL")?
+        }
+        let main = std.sys.Fs.read("/seed")?
+        let (s1, s2) = (be32(FIXTURE_WAL, 16)?, be32(FIXTURE_WAL, 20)?)
+        let cases: Vec<Vec<u8>> = [wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 4096, s1, s2)]
+        cases[0][7] ^= 1
+        for (m, total) in [(WAL_MAGIC_NATIVE, 32u64), (WAL_MAGIC_NATIVE, 4152),
+            (WAL_MAGIC_BIG, 32), (WAL_MAGIC_BIG, 4152)] {
+            let raw = std.bytes.Bytes.zeroed(total)
+            raw.put_u32_be(0, m)
+            cases.push(std.bytes.Bytes.into_vec(move raw))
+        }
+        for i in 0..cases.len() {
+            let path = "/db${i}"
+            std.sys.Fs.write(path, main)?
+            std.sys.Fs.write("${path}-wal", cases[i])?
+            let r = Database.open(path)?
+            let rv = try connection_int(mut r, "SELECT v FROM t")
+            Database.close(move r)
+            assert rv? == 10
+            let _ = try std.sys.Fs.remove("${path}-shm")
+            std.sys.Fs.write("${path}-wal", cases[i])?
+            {
+                let w = Database.open_writer(path, "/")?
+                defer Database.close(move w)
+                assert connection_int(mut w, "SELECT v FROM t")? == 10
+                let _ = w.exec("INSERT INTO t VALUES(20)")?
+            }
+            let again = Database.open(path)?
+            defer Database.close(move again)
+            assert connection_int(mut again, "SELECT sum(v) FROM t")? == 30
+        }
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/wal-wal", test_bytes(FIXTURE_WAL[0..32]))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        let pubd = Published { change: 1, end: 1, pages: 2, size: 4096, big: false,
+            salt1: 0, salt2: 0, sum1: 0, sum2: 0 }
+        let pin = LivePin { published: pubd, slot: .Zero, backfill: 0, attempted: 0 }
+        let fd = std.sys.Fs.open("/wal-wal", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        write_exact(fd, 0, cases[1].view_of())?
+        assert (try scan_wal(mut p, WAL_HEADER_LEN, .Some(pin))) is .Err(.InvalidHeader)
+        write_exact(fd, 0, cases[0].view_of())?
+        assert (try scan_wal(mut p, WAL_HEADER_LEN, .Some(pin))) is .Err(.Corrupt)
+        write_exact(fd, 0, wal_header(WAL_MAGIC_NATIVE, WAL_VERSION + 1, 4096, s1, s2).view_of())?
+        assert (try scan_wal(mut p, WAL_HEADER_LEN, .Some(pin))) is .Err(.Unsupported)
+    }
+}
+
+test "wal a rejected frame never advances the checked chain or the committed frontier" {
+    let log = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))
+    let h = parse_wal_header(log.view_of())?
+    let sum = Pair { a: h.cksum1, b: h.cksum2 }
+    let r = Rolling { header: h, checked: 0, sum: sum, committed: Frontier { frames: 0, pages: 0, sum: sum } }
+    let .Some(first) = check_frame(mut r, log.view_range(32, 4152))? else { fail Error.Corrupt }
+    assert first.page == pg(2) && first.pages == 2
+    assert r.checked == 1 && r.committed.frames == 1 && r.committed.pages == 2
+    let kept = r.sum
+    let flipped = log.view_of()[4160] ^ 1
+    log.set(4160, flipped)
+    match check_frame(mut r, log.view_range(4152, 8272))? {
+        .None => ()
+        .Some(_) => fail Error.Corrupt
+    }
+    assert r.checked == 1 && r.committed.frames == 1 && r.sum == kept
+}
+
+test "wal zero-frame log keeps the main projection and probes no frame directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/wal-wal", test_bytes(FIXTURE_WAL[0..32]))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 0 && page_count(p) == 2 && reachable_pages(p) == 2
+        assert p.work.source.slots.len() == 0 && p.work.source.ordered.len() == 0
+        assert resolve(mut p, pg(1), .Current)? is .Main
+        assert resolve(mut p, pg(2), .Committed)? is .Main
+    }
+}
+
+test "wal a torn suffix past the last commit leaves the newest committed frame visible" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/wal-wal", test_bytes(FIXTURE_WAL[0..9272]))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 2 && page_count(p) == 2 && reachable_pages(p) == 3
+        let .Log(f) = resolve(mut p, pg(2), .Committed)? else { fail Error.Corrupt }
+        assert f.raw == 2
+    }
+}
+
+test "wal a valid uncommitted suffix keeps its newer bytes out of the committed view" {
+    provide { std.sys.MemFs } {
+        let log = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))
+        // Frame three stays checksum-valid but stops committing: dbSize zero, chain
+        // recomputed from 79135bf6:ce24b79e.
+        log.put_u32_le(8276, 0)
+        log.put_u32_le(8288, 0xe1138dcf)
+        log.put_u32_le(8292, 0x0c3ba7ab)
+        std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move log))?
+        let p = open_test_log()?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 2 && page_count(p) == 2
+        let .Log(f) = resolve(mut p, pg(2), .Committed)? else { fail Error.Corrupt }
+        assert f.raw == 2
+        p.proof = .Checking
+        let hit = proof_page(mut p, pg(2))?
+        assert hit is .Window
+        assert proof_view(p, hit)?.eq(FIXTURE_WAL[4176..8272])
+        assert !proof_view(p, hit)?.eq(FIXTURE_WAL[8296..12392])
+    }
+}
+
+/// Synthetic little-endian checksums with ten distinct page numbers, a
+/// replacement at the flat limit, and a committed last write of page two.
+priv fn pressure_wal() -> Vec<u8> {
+    let out = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
+    out.put_u32_le(8, 512u32.swap_bytes())
+    let (x, y) = wal_cksum(out.view_range(0, 24), 0, 0, false)
+    out.put_u32_le(24, x.swap_bytes())
+    out.put_u32_le(28, y.swap_bytes())
+    for i in 0..12 {
+        let k = if i == 8 || i == 11 { 2u32 } else if i < 8 { (i + 2).to_u32() } else { (i + 1).to_u32() }
+        let start = out.len()
+        out.push_u32_le(k.swap_bytes())
+        out.push_u32_le(if i == 11 { 11u32.swap_bytes() } else { 0 })
+        out.push_bytes(FIXTURE_WAL[16..24])
+        out.resize(start + 24, 0)
+        out.resize(start + 536, i.to_u8())
+        let seed = wal_cksum(out.view_range(start, start + 8), x, y, false)
+        let sum = wal_cksum(out.view_range(start + 24, start + 536), seed.0, seed.1, false)
+        x = sum.0
+        y = sum.1
+        out.put_u32_le(start + 16, x.swap_bytes())
+        out.put_u32_le(start + 20, y.swap_bytes())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "wal pressure read-only replay and spill-backed views agree after the ninth distinct key" {
+    provide { std.sys.MemFs } {
+        let b = numbered_pages(11)?
+        b[18] = 2
+        b[19] = 2
+        std.sys.Fs.write("/tail", test_bytes(b.view_of()[0..512]))?
+        std.sys.Fs.write("/tail-wal", pressure_wal())?
+        for access in [Access.Reader, Access.Exclusive] {
+            let p = opening_pager("/tail", access, "/")?
+            defer Pager.close(move p)
+            p.files.main = .Some(test_slot("/tail")?)
+            p.files.wal = .Some(test_slot("/tail-wal")?)
+            p.lease.guard = .Private
+            p.work.limits = pressure_limits()
+            finish_open(mut p)?
+            limit_frames(mut p, 4)?
+            let .Wal(log) = p.snap.base else { fail Error.Corrupt }
+            assert wal_pages(p) == 12 && page_count(p) == 11 && reachable_pages(p) == 11
+            if access is .Reader {
+                let .Replay(n) = log.map else { fail Error.Corrupt }
+                assert n == 10 && p.work.meta_file is .None && p.work.meta.bytes.len() == 0
+            } else {
+                let .Indexed(dir) = log.map else { fail Error.Corrupt }
+                assert dir.mode is .Tiled && dir.count == 10 && p.work.meta.bytes.len() <= 4
+            }
+            assert p.work.source.slots.len() == 0 && p.work.source.ordered.len() == 0
+            for k in 2..12 {
+                let t = fetch(mut p, pg(k.to_u32()), .Current, .Scan)?
+                let expected = if k == 2 { 11u8 } else if k <= 9 { (k - 2).to_u8() } else { (k - 1).to_u8() }
+                let bytes = page_view(p, t)?
+                assert bytes.len == 512 && bytes[0] == expected && bytes[511] == expected
+            }
+        }
+    }
+}
+
+test "wal pressure rejects the lock page and an impossible commit without advancing the chain" {
+    let frame = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[32..4152]))
+    let h = parse_wal_header(FIXTURE_WAL)?
+    let seed = Pair { a: h.cksum1, b: h.cksum2 }
+    let r = Rolling { header: h, checked: 0, sum: seed, committed: Frontier { frames: 0, pages: 0, sum: seed } }
+    // Both frames have valid checksums. At S=4096 the lock page is 262145.
+    frame.put_u32_le(0, 262145u32.swap_bytes())
+    frame.put_u32_le(16, 0x811a9275)
+    frame.put_u32_le(20, 0x2d96c33c)
+    assert check_frame(mut r, frame.view_of())? is .None
+    frame.put_u32_le(0, 2u32.swap_bytes())
+    frame.put_u32_le(4, 0xffff_ffff)
+    frame.put_u32_le(16, 0x46cc7e02)
+    frame.put_u32_le(20, 0x10755a64)
+    assert try { let _ = check_frame(mut r, frame.view_of())?; false } catch { e => e is .Corrupt }
+    assert r.checked == 0 && r.sum == seed && r.committed.frames == 0
+}
+
+priv fn wal_peer_int(value: OwnedVal) -> i64 fails { Error } {
+    let .Int(v) = value else { fail Error.Corrupt }
+    v
+}
+
+/// Row 1's value through a prepared point read and through a query.
+priv fn wal_peer_v(mut db: Database, mut st: Statement) -> i64 needs { std.sys.Fs } fails { Error } {
+    st.bind(1, .Int(1))?
+    if !(st.step(mut db)? is .Row) { fail Error.Corrupt }
+    let point = wal_peer_int(st.column(0)?)?
+    st.reset(mut db)?
+    let rows = db.query("SELECT v FROM t WHERE id=1")?
+    let .Some(cell) = rows.cell(0, 0) else { fail Error.Corrupt }
+    let v = wal_peer_int(cell)?
+    if v != point { fail Error.Corrupt }
+    v
+}
+
+priv fn wal_peer_full(path: str) needs { std.sys.Fs } fails { Error } {
+    let b = Database.open_writer(path, "/")?
+    defer Database.close(move b)
+    let _ = b.exec("PRAGMA wal_checkpoint(FULL)")?
+}
+
+test "wal a peer's completed backfill retires stale main frames when this writer truncates or restarts" {
+    provide { std.sys.MemFs } {
+        // A caches row 1 from main and updates it in its log, a peer
+        // backfills the whole log, and A then retires the log with each mode.
+        for mode in ["TRUNCATE", "RESTART"] {
+            let path = "/${mode}"
+            let a = Database.open_writer(path, "/")?
+            defer Database.close(move a)
+            let _ = a.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10); PRAGMA wal_checkpoint(TRUNCATE)")?
+            let st = a.prepare("SELECT v FROM t WHERE id=?1")?
+            let run: Result<(), Error> = try {
+                assert wal_peer_v(mut a, mut st)? == 10
+                let _ = a.exec("UPDATE t SET v=20 WHERE id=1")?
+                assert wal_peer_v(mut a, mut st)? == 20
+                wal_peer_full(path)?
+                let _ = a.exec("PRAGMA wal_checkpoint(${mode})")?
+                assert wal_peer_v(mut a, mut st)? == 20
+            }
+            match Statement.finish(move st, mut a) {
+                .Closed => (),
+                .Failed(e) => fail e,
+                .WrongOwner(still) => { release_statement(move still); fail Error.Usage }
+            }
+            if run is .Err(e) { fail e }
+        }
+    }
+}
+
+priv fn wal_cksum_scalar_ref(data: [u8], s1_in: u32, s2_in: u32, big_endian: bool) -> (u32, u32) {
+    let s1 = s1_in
+    let s2 = s2_in
+    let i: u64 = 0
+    while i + 8 <= data.len {
+        let x0 = std.bytes.load_u32_le(data, i)
+        let x1 = std.bytes.load_u32_le(data, i + 4)
+        if big_endian { x0 = x0.swap_bytes(); x1 = x1.swap_bytes() }
+        s1 = s1.wrapping_add(x0).wrapping_add(s2)
+        s2 = s2.wrapping_add(x1).wrapping_add(s1)
+        i += 8
+    }
+    (s1, s2)
+}
+
+test "wal_cksum unrolled loop matches scalar reference across endianness, tails and 4096B frames" {
+    let buf: Vec<u8> = Vec.with_capacity(4104)
+    let state: u32 = 0x1357_9bdf
+    for _ in 0..4104u64 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        buf.push(((state >> 24) & 0xff).to_u8())
+    }
+    let raw = buf.view_of()
+    for big in [false, true] {
+        for len in 0..42u64 {
+            assert wal_cksum(raw[0..len], 0, 0, big) == wal_cksum_scalar_ref(raw[0..len], 0, 0, big)
+            assert wal_cksum(raw[1..1 + len], 0xffff_fffd, 0x8000_0005, big) ==
+                wal_cksum_scalar_ref(raw[1..1 + len], 0xffff_fffd, 0x8000_0005, big)
+        }
+        for len in [512u64, 515, 4088, 4095, 4096, 4097, 4103] {
+            assert wal_cksum(raw[0..len], 0xdead_beef, 0xcafe_babe, big) ==
+                wal_cksum_scalar_ref(raw[0..len], 0xdead_beef, 0xcafe_babe, big)
+        }
+    }
+}
+
+test "count_cells memo keeps WAL snapshot isolation, warms hits, and bypasses uncommitted edits" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/cnt-iso", "/")?
+        defer Database.close(move a)
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
+        for i in 0..160u64 { seed.push(" INSERT INTO t VALUES(${i}, zeroblob(180));") }
+        seed.push(" COMMIT")
+        let _ = a.exec(seed)?
+        let b = Database.open("/cnt-iso")?
+        defer Database.close(move b)
+        let _ = b.exec("BEGIN")?
+        // Three passes warm the memo, promote leaves to Referenced, and drain via the memoized fast loop.
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 160
+        assert b.session.pager.memo.pages.len() > 0
+        let reads = b.session.pager.bytes_read
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 160
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 160
+        assert b.session.pager.bytes_read == reads
+        // Peer writes new WAL frames; reader stays isolated on its frozen snapshot.
+        let _ = a.exec("INSERT INTO t VALUES(200, zeroblob(180)); INSERT INTO t VALUES(201, zeroblob(180)); DELETE FROM t WHERE k=0")?
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 160
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 160
+        let _ = b.exec("COMMIT")?
+        assert connection_int(mut b, "SELECT count(*) FROM t")? == 161
+        // Uncommitted edits on the writer bypass the memo and revert cleanly on rollback.
+        let _ = a.exec("BEGIN; INSERT INTO t VALUES(202, zeroblob(180))")?
+        assert a.session.pager.edits.heads.count != 0
+        assert connection_int(mut a, "SELECT count(*) FROM t")? == 162
+        let _ = a.exec("ROLLBACK")?
+        assert connection_int(mut a, "SELECT count(*) FROM t")? == 161
+    }
+}

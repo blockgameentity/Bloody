@@ -1,0 +1,523 @@
+/// Memoized single-source shortest-path cache and dense/sparse difference solvers over `DiffScratch`.
+namespace blood.prove;
+
+/// One memoized single-source shortest path: `from - v <= dist[v]` for every reached `v`. A dense
+/// row holds the swapped stamp and distance buffers `diff_bounds_dense_into` filled; a sparse row
+/// keeps the renumbered map instead. `ok == false` records a reachable negative cycle, answered as
+/// "no bound" without re-running the relaxation.
+/// `ver` ties the row to `DiffScratch.sssp_ver` (which names the single shared `sssp_edges` copy),
+/// so a row is valid only while `ver == sc.sssp_ver`. `has_out` rides in the row so the no-out fast
+/// path stays certified by the same edge generation. `stamp` is a `compiler.StampBuf` carrying
+/// its own exclusive upper-bound epoch (matching `DiffScratch.bell_stamp`); it swaps alongside
+/// `dist` with `bell_stamp`/`bell_dist`, so a buffer holding an older epoch's stamps can never leak
+/// back in under a lower or rolled-over epoch.
+/// `edges_bounded` records whether every edge endpoint lay strictly below this row's solved `n`
+/// (`sc.sssp_min_n <= n`); when true, newly minted vertices `>= n` are isolated (degree 0), so the
+/// row stays valid as `n` grows (within the same `dense` solver representation), answering `None`
+/// for any `to >= n`.
+pub struct SsspRow {
+    from: u32 = std.u32.MAX
+    n: u64 = 0u64
+    base: u32 = 0u32
+    ver: u64 = 0u64
+    dense: bool = false
+    ok: bool = false
+    has_out: bool = false
+    edges_bounded: bool = false
+    tick: u64 = 0u64
+    stamp: compiler.StampBuf = compiler.StampBuf.new()
+    dist: buf<i64> = std.buf.new<i64>()
+    sparse: Map<u32, i64> = Map.new()
+}
+
+pub const DENSE_DIFF_LIMIT: u64 = 4096
+priv const DENSE_SPFA_MIN_EDGES: u64 = 24u64
+pub const SSSP_WAYS: u64 = 16u64
+
+/// Solver strategy for a difference-constraint graph of `n` vertices and `ne` edges.
+@derive(Copy, Eq)
+priv enum DiffPlan {
+    DenseBf
+    DenseSpfa
+    Sparse
+}
+
+/// Choose a `DiffPlan` from counts alone, returning `.None` when `diff_edges_overflow_free`
+/// decides between `.DenseSpfa` and `.Sparse`.
+@inline priv fn diff_plan_by_size(n: u64, ne: u64) -> Option<DiffPlan> {
+    if n > DENSE_DIFF_LIMIT || ne >= DIFF_DENSE_MAX_EDGES { return .Some(.Sparse) }
+    if ne < DENSE_SPFA_MIN_EDGES { return .Some(.DenseBf) }
+    .None
+}
+
+/// Choose a `DiffPlan`, scanning edge weights only when dense SPFA could apply.
+@inline priv fn diff_plan(n: u64, edges: Vec<DiffEdge>) -> DiffPlan {
+    match diff_plan_by_size(n, edges.len()) {
+        .Some(plan) => plan
+        .None => if diff_edges_overflow_free(edges) { .DenseSpfa } else { .Sparse }
+    }
+}
+
+/// Single-source shortest paths `from - v <= dist[v]` via checked i64 Bellman-Ford over dense
+/// `0..n`. Returns `None` on a reachable negative cycle.
+priv fn diff_bounds_dense_core(
+    n: u64,
+    edges: Vec<DiffEdge>,
+    from: u32,
+) -> Option<(buf<bool>, buf<i64>)> {
+    let has = std.buf.filled<bool>(n, false)
+    let dist = std.buf.filled<i64>(n, 0)
+    if from.to_u64() >= n { return .Some((has, dist)) }
+    has.set(from.to_u64(), true)
+    let moved = true
+    let ne = edges.len()
+    for pass in 0..(ne + 1) {
+        if !moved { break () }
+        moved = false
+        for ei in 0..ne {
+            let e = edges[ei]
+            let au = e.a.to_u64()
+            let bu = e.b.to_u64()
+            if au >= n || bu >= n || !has.get(au) { continue }
+            let .Some(cand) = add_i64(dist.get(au), e.c) else { continue }
+            if !has.get(bu) || cand < dist.get(bu) {
+                has.set(bu, true)
+                dist.set(bu, cand)
+                moved = true
+            }
+        }
+        if pass == ne && moved { return .None }
+    }
+    .Some((has, dist))
+}
+
+/// Renumber `from` (to `0`) and every vertex appearing in an in-range edge to `0..back.len()`,
+/// keeping out-of-range edges as sentinels so Bellman-Ford pass counts and edge order stay intact.
+priv fn diff_renumber_edges(n: u64, edges: Vec<DiffEdge>, from: u32) -> (Map<u32, u32>, Vec<u32>, Vec<DiffEdge>) {
+    let local: Map<u32, u32> = Map.new()
+    let back: Vec<u32> = [from]
+    local.insert(from, 0u32)
+    let near: Vec<DiffEdge> = []
+    for e in edges {
+        if e.a.to_u64() >= n || e.b.to_u64() >= n { near.push(DiffEdge { a: std.u32.MAX, b: std.u32.MAX, c: e.c }) }
+        else { near.push(DiffEdge { a: diff_local(mut local, mut back, e.a), b: diff_local(mut local, mut back, e.b), c: e.c }) }
+    }
+    (local, back, near)
+}
+
+/// `diff_bounds_dense_core` for an `n` too wide to index: renumbers the values `edges` name to
+/// `0..k`, runs the one loop there, and keeps only reached values. An edge outside `0..n` stays
+/// out of range rather than dropped, so the loop runs as many passes over the same edge order.
+/// A reachable negative cycle returns an empty map.
+pub fn diff_bounds_from(n: u64, edges: Vec<DiffEdge>, from: u32) -> Map<u32, i64> {
+    let dist: Map<u32, i64> = Map.new()
+    if from.to_u64() >= n { return dist }
+    let (_, back, near) = diff_renumber_edges(n, edges, from)
+    let .Some((has, d)) = diff_bounds_dense_core(back.len(), near, 0) else { return dist }
+    for i in 0..back.len() { if has.get(i) { dist.insert(back[i], d.get(i)) } }
+    dist
+}
+
+priv fn diff_local(mut local: Map<u32, u32>, mut back: Vec<u32>, v: u32) -> u32 {
+    if local.get_cloned(v) is .Some(id) { return id }
+    let id = back.len().to_u32()
+    local.insert(v, id)
+    back.push(v)
+    id
+}
+
+/// Build an outgoing adjacency list for `edges` into `sc.adj_{stamp,head,next}` and return its active stamp.
+pub fn diff_build_adj(n: u64, edges: Vec<DiffEdge>, mut sc: DiffScratch) -> u32 {
+    let ne = edges.len()
+    let mark = sc.adj_stamp.alloc(n, 1, DENSE_DIFF_LIMIT)
+    if sc.adj_head.len() < n {
+        let cap = compiler.stamp_pow2_at_least(sc.adj_head.len(), n, DENSE_DIFF_LIMIT)
+        sc.adj_head = std.buf.filled<u32>(cap, std.u32.MAX)
+    }
+    if sc.adj_next.len() < ne {
+        let cap = compiler.stamp_pow2_at_least(sc.adj_next.len(), ne, DENSE_DIFF_LIMIT)
+        sc.adj_next = std.buf.filled<u32>(cap, std.u32.MAX)
+    }
+    for ei in 0..ne {
+        let au = edges.items.get(ei).a.to_u64()
+        if au < n {
+            let prev = if sc.adj_stamp.get(au) == mark { sc.adj_head.get(au) } else { sc.adj_stamp.set(au, mark); std.u32.MAX }
+            sc.adj_next.set(ei, prev)
+            sc.adj_head.set(au, ei.to_u32())
+        }
+    }
+    mark
+}
+
+pub fn diff_bounds_spfa_with_adj(n: u64, edges: Vec<DiffEdge>, from: u32, adj_mark: u32, mut sc: DiffScratch) -> Option<u32> {
+    let ne = edges.len()
+    let base = sc.bell_stamp.alloc(n, 1, DENSE_DIFF_LIMIT)
+    if sc.bell_dist.len() < n {
+        let cap = compiler.stamp_pow2_at_least(sc.bell_dist.len(), n, DENSE_DIFF_LIMIT)
+        sc.bell_dist = std.buf.filled<i64>(cap, 0i64)
+    }
+    let fu = from.to_u64()
+    if fu >= n || sc.adj_stamp.get(fu) != adj_mark {
+        if fu < n {
+            sc.bell_stamp.set(fu, base); sc.bell_dist.set(fu, 0)
+        }
+        return Option<u32>.Some(base)
+    }
+    let qmark = sc.spfa_in.alloc(n, 1, DENSE_DIFF_LIMIT)
+    if sc.spfa_len.len() < n {
+        let cap = compiler.stamp_pow2_at_least(sc.spfa_len.len(), n, DENSE_DIFF_LIMIT)
+        sc.spfa_len = std.buf.filled<u32>(cap, 0u32)
+    }
+    if sc.spfa_q.len() <= n {
+        let qcap = compiler.stamp_pow2_at_least(sc.spfa_q.len(), n + 1u64, DENSE_DIFF_LIMIT)
+        sc.spfa_q = std.buf.filled<u32>(qcap, 0u32)
+    }
+    let qlen = sc.spfa_q.len()
+    if qlen == 0u64 || (qlen & (qlen - 1u64)) != 0u64 {
+        return Option<u32>.None
+    }
+    let qmask = qlen - 1u64
+    let limit: u64 = if ne < n { ne } else { n }
+    sc.bell_stamp.set(fu, base); sc.bell_dist.set(fu, 0)
+    sc.spfa_len.set(fu, 0u32); sc.spfa_in.set(fu, qmark); sc.spfa_q.set(0, from)
+    let qh: u64 = 0; let qt: u64 = 1
+    while qh != qt {
+        let u = sc.spfa_q.get(qh).to_u64()
+        qh = (qh + 1) & qmask
+        sc.spfa_in.set(u, 0u32)
+        if sc.adj_stamp.get(u) != adj_mark { continue }
+        let du = sc.bell_dist.get(u); let lu = sc.spfa_len.get(u)
+        let ei = sc.adj_head.get(u)
+        while ei != std.u32.MAX {
+            let cur_ei = ei
+            let e = edges.items.get(cur_ei.to_u64())
+            ei = sc.adj_next.get(cur_ei.to_u64())
+            let bu = e.b.to_u64()
+            if bu >= n { continue }
+            let .Some(cand) = add_i64(du, e.c) else { continue }
+            if sc.bell_stamp.get(bu) < base || cand < sc.bell_dist.get(bu) {
+                let nlen: u64 = lu.to_u64() + 1u64
+                if nlen > limit || nlen > std.u32.MAX.to_u64() {
+                    return Option<u32>.None
+                }
+                sc.bell_stamp.set(bu, base); sc.bell_dist.set(bu, cand)
+                sc.spfa_len.set(bu, nlen.to_u32())
+                if sc.spfa_in.get(bu) != qmark {
+                    sc.spfa_in.set(bu, qmark); sc.spfa_q.set(qt, e.b); qt = (qt + 1) & qmask
+                }
+            }
+        }
+    }
+    Option<u32>.Some(base)
+}
+
+/// Stamp-reusing `diff_bounds_dense_core` into `sc.bell_stamp` / `sc.bell_dist`, delegating to
+/// `diff_bounds_spfa_with_adj` when `edges.len() >= DENSE_SPFA_MIN_EDGES`. That delegation calls
+/// raw `diff_bounds_spfa_with_adj` without checking `diff_edges_overflow_free(edges)`, so callers
+/// needing `n`- or `DENSE_DIFF_LIMIT`-invariant results on potentially overflowing weights must
+/// gate with `diff_edges_overflow_free` or use `diff_bound_with`.
+/// Returns `Some(base)` where `v` is reached iff `sc.bell_stamp.get(v) >= base`, or `None` on negative cycle.
+pub fn diff_bounds_dense_into(n: u64, edges: Vec<DiffEdge>, from: u32, mut sc: DiffScratch) -> Option<u32> {
+    if n == 0 { return Option<u32>.Some(sc.bell_stamp.epoch()) }
+    if edges.len() >= DENSE_SPFA_MIN_EDGES {
+        let adj_mark = diff_build_adj(n, edges, mut sc)
+        return diff_bounds_spfa_with_adj(n, edges, from, adj_mark, mut sc)
+    }
+    let ne = edges.len()
+    let step = ne + 2
+    let base = sc.bell_stamp.alloc(n, step, DENSE_DIFF_LIMIT)
+    if sc.bell_dist.len() < n {
+        let cap = compiler.stamp_pow2_at_least(sc.bell_dist.len(), n, DENSE_DIFF_LIMIT)
+        sc.bell_dist = std.buf.filled<i64>(cap, 0i64)
+    }
+    let fu = from.to_u64()
+    if fu >= n { return Option<u32>.Some(base) }
+    sc.bell_stamp.set(fu, base); sc.bell_dist.set(fu, 0)
+    let moved = true
+    for pass in 0..(ne + 1) {
+        if !moved { break () }
+        moved = false
+        let need_mark = base + pass.to_u32()
+        let next_mark = need_mark + 1u32
+        for ei in 0..ne {
+            let e = edges.items.get(ei)
+            let au = e.a.to_u64(); let bu = e.b.to_u64()
+            if au >= n || bu >= n || sc.bell_stamp.get(au) < need_mark { continue }
+            let .Some(cand) = add_i64(sc.bell_dist.get(au), e.c) else { continue }
+            if sc.bell_stamp.get(bu) < base || cand < sc.bell_dist.get(bu) {
+                sc.bell_stamp.set(bu, next_mark); sc.bell_dist.set(bu, cand)
+                moved = true
+            }
+        }
+        if pass == ne && moved {
+            return Option<u32>.None
+        }
+    }
+    Option<u32>.Some(base)
+}
+
+/// Whether `edges` has any edge leaving `from`. Certified by the shared edge generation and cached
+/// per row so the no-bound fast path cannot go stale across same-count branch rewrites.
+priv fn diff_has_out(n: u64, edges: Vec<DiffEdge>, from: u32) -> bool {
+    if from.to_u64() >= n { return false }
+    let ne = edges.len()
+    return for ei in 0..ne { if edges.items.get(ei).a == from { break true } } else { false }
+}
+
+priv fn sssp_key(from: u32, dense: bool) -> u64 {
+    (from.to_u64() << 1) | (if dense { 1u64 } else { 0u64 })
+}
+
+pub const DIFF_DENSE_MAX_EDGES: u64 = 0x3fff_fff0u64
+
+@inline(always)
+priv fn diff_abs_add_ok(c: i64, sum_limit: u64, mut abs_sum: u64) -> bool {
+    if c == std.i64.MIN { return false }
+    let ac: u64 = if c < 0i64 { (0i64 - c).to_u64() } else { c.to_u64() }
+    if ac > sum_limit - abs_sum { return false }
+    abs_sum += ac
+    true
+}
+
+/// Whether `(ne + 2) * sum(|e.c|) <= i64.MAX`, eliminating every `add_i64` overflow skip across up
+/// to `ne + 1` in-place Bellman-Ford passes or `<= min(ne, n) + 1` SPFA relaxations (even with
+/// negative cycles) so dense SPFA, dense Bellman-Ford, and sparse Bellman-Ford agree identically.
+pub fn diff_edges_overflow_free(edges: Vec<DiffEdge>) -> bool {
+    let ne = edges.len()
+    if ne == 0u64 { return true }
+    if ne >= DIFF_DENSE_MAX_EDGES { return false }
+    let sum_limit = std.i64.MAX.to_u64() / (ne + 2u64)
+    let abs_sum: u64 = 0u64
+    for ei in 0u64..ne {
+        if !diff_abs_add_ok(edges.items.get(ei).c, sum_limit, mut abs_sum) { return false }
+    }
+    true
+}
+
+priv fn sssp_row_covers(row_n: u64, edges_bounded: bool, n: u64, ne: u64, fu: u64, dense: bool) -> bool {
+    row_n == n || (edges_bounded && row_n <= n && fu < row_n && (!dense || ne < DENSE_SPFA_MIN_EDGES || row_n >= ne))
+}
+
+/// Whether `cached` holds the exact same `(a, b, c)` triples in the exact same order as `edges`.
+priv fn diff_bound_same_edges(edges: Vec<DiffEdge>, cached: Vec<DiffEdge>) -> bool {
+    let ne = edges.len()
+    if cached.len() != ne { return false }
+    let ei = ne
+    while ei > 0 {
+        ei -= 1
+        if cached.items.get(ei) != edges.items.get(ei) { return false }
+    }
+    true
+}
+
+/// Synchronize `sc.sssp_edges` with `edges` and return its 64-bit FNV-1a hash.
+/// Reuses the current generation only after exact element-for-element equality (never on a hash
+/// alone). On mismatch, bumps `sc.sssp_ver`, clears `sc.sssp_index`, copies `edges` once, and
+/// computes `sc.sssp_min_n` (smallest `n` strictly above every edge endpoint) so each solved row
+/// records `edges_bounded` for its own `n`.
+priv fn sc_sync_sssp_edges(edges: Vec<DiffEdge>, mut sc: DiffScratch) -> u64 {
+    let ne = edges.len()
+    if sc.sssp_ver > 0u64 && sc.sssp_edges.len() == ne && diff_bound_same_edges(edges, sc.sssp_edges) {
+        return sc.sssp_edges_hash
+    }
+    if sc.sssp_ver == std.u64.MAX {
+        sc.sssp_ver = 1u64
+        for item in mut sc.sssp { item.ver = 0u64 }
+    } else {
+        sc.sssp_ver = sc.sssp_ver + 1u64
+    }
+    sc.sssp_index.clear()
+    sc.sssp_edges.clear()
+    let h: u64 = (std.hash.FNV_BASIS ^ ne).wrapping_mul(std.hash.FNV_PRIME)
+    let min_n: u64 = 0u64
+    let overflow_free = ne < DIFF_DENSE_MAX_EDGES
+    let sum_limit = if overflow_free { std.i64.MAX.to_u64() / (ne + 2u64) } else { 0u64 }
+    let abs_sum: u64 = 0u64
+    for ei in 0..ne {
+        let e = edges.items.get(ei)
+        let ab: u64 = (e.a.to_u64() << 32) | e.b.to_u64()
+        h = (h ^ ab).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ e.c.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+        let a1 = e.a.to_u64() + 1u64
+        let b1 = e.b.to_u64() + 1u64
+        if a1 > min_n { min_n = a1 }
+        if b1 > min_n { min_n = b1 }
+        if overflow_free && !diff_abs_add_ok(e.c, sum_limit, mut abs_sum) { overflow_free = false }
+        sc.sssp_edges.push(e)
+    }
+    sc.sssp_edges_hash = h
+    sc.sssp_min_n = min_n
+    sc.sssp_overflow_free = overflow_free
+    h
+}
+
+/// Whether a row at the current `ver` matches `(from, dense)` and covers `n`.
+@inline
+priv fn sssp_row_matches(row: SsspRow, ver: u64, from: u32, dense: bool, n: u64, ne: u64, fu: u64) -> bool {
+    row.ver == ver && row.from == from && row.dense == dense
+        && sssp_row_covers(row.n, row.edges_bounded, n, ne, fu, dense)
+}
+
+/// Look up `key` in `sc.sssp_index` and verify the indexed row matches; on an index miss or
+/// non-matching entry, scan every row once for the first live match and the best victim slot
+/// (`(!live && slot_live) || (live == slot_live && tick < slot_tick)`), repairing the index on a
+/// fallback hit. Returns `(hit, slot)`, where `slot` is the victim slot on a miss (`0` on a
+/// fast-path hit).
+@inline
+priv fn sssp_lookup_or_victim(mut sc: DiffScratch, key: u64, ver: u64, from: u32, dense: bool, n: u64, ne: u64, fu: u64) -> (Option<u64>, u64) {
+    let hit: Option<u64> = Option<u64>.None
+    if sc.sssp_index.get_cloned(key) is .Some(i)
+        && i < sc.sssp.len()
+        && sssp_row_matches(sc.sssp[i], ver, from, dense, n, ne, fu) {
+        hit = Option<u64>.Some(i)
+    }
+    let slot: u64 = 0u64
+    if hit is .None {
+        let slot_live = true
+        let slot_tick: u64 = std.u64.MAX
+        for i in 0..sc.sssp.len() {
+            let live = sc.sssp[i].ver == ver
+            if hit is .None && live && sssp_row_matches(sc.sssp[i], ver, from, dense, n, ne, fu) {
+                hit = Option<u64>.Some(i)
+            }
+            let tick = sc.sssp[i].tick
+            if (!live && slot_live) || (live == slot_live && tick < slot_tick) {
+                slot = i
+                slot_live = live
+                slot_tick = tick
+            }
+        }
+        if hit is .Some(i) {
+            sc.sssp_index.insert(key, i)
+        }
+    }
+    (hit, slot)
+}
+
+/// Answer a hit row `i`: refresh its tick, reject `!ok`/`!has_out`/`to >= row.n`, and read the
+/// dense stamp/dist or sparse map answer.
+@inline
+priv fn sssp_answer_hit(mut sc: DiffScratch, i: u64, to: u32, tu: u64) -> Option<i64> {
+    sc.sssp[i].tick = sc.sssp_tick
+    if !sc.sssp[i].ok || !sc.sssp[i].has_out || tu >= sc.sssp[i].n {
+        return Option<i64>.None
+    }
+    if sc.sssp[i].dense {
+        if sc.sssp[i].stamp.get(tu) >= sc.sssp[i].base {
+            return .Some(sc.sssp[i].dist.get(tu))
+        }
+        return Option<i64>.None
+    }
+    sc.sssp[i].sparse.get_cloned(to)
+}
+
+/// Install `key` into the caller-chosen `slot`: drop the previous occupant's `old_key` entry when
+/// it still points here, record the new row header/tick, and insert `(key, slot)`.
+@inline
+priv fn sssp_install_row(mut sc: DiffScratch, slot: u64, key: u64, ver: u64, from: u32, n: u64, dense: bool, has_out: bool, edges_bounded: bool) {
+    if sc.sssp[slot].ver == ver {
+        let old_key = sssp_key(sc.sssp[slot].from, sc.sssp[slot].dense)
+        if sc.sssp_index.get_cloned(old_key) is .Some(cur) && cur == slot {
+            let _ = sc.sssp_index.remove(old_key)
+        }
+    }
+    sc.sssp[slot].from = from
+    sc.sssp[slot].n = n
+    sc.sssp[slot].dense = dense
+    sc.sssp[slot].has_out = has_out
+    sc.sssp[slot].edges_bounded = edges_bounded
+    sc.sssp[slot].ver = ver
+    sc.sssp[slot].tick = sc.sssp_tick
+    sc.sssp_index.insert(key, slot)
+}
+
+/// Fill sparse row `slot` via `diff_bounds_from`.
+priv fn sssp_fill_sparse(
+    mut sc: DiffScratch,
+    slot: u64,
+    n: u64,
+    edges: Vec<DiffEdge>,
+    from: u32,
+    to: u32,
+) -> Option<i64> {
+    sc.sssp[slot].sparse = diff_bounds_from(n, edges, from)
+    sc.sssp[slot].ok = true
+    sc.sssp[slot].sparse.get_cloned(to)
+}
+
+/// Fill dense row `slot` via `diff_bounds_dense_into`, swapping the solved stamp/dist scratch into
+/// the row.
+priv fn sssp_fill_dense(
+    mut sc: DiffScratch,
+    slot: u64,
+    n: u64,
+    edges: Vec<DiffEdge>,
+    from: u32,
+    tu: u64,
+) -> Option<i64> {
+    let .Some(base) = diff_bounds_dense_into(n, edges, from, mut sc) else {
+        sc.sssp[slot].ok = false
+        return Option<i64>.None
+    }
+    let ans = if sc.bell_stamp.get(tu) >= base { Option<i64>.Some(sc.bell_dist.get(tu)) } else { Option<i64>.None }
+    // Swap solved scratch buffers into `sc.sssp[slot]` along with their stamp epochs so a buffer
+    // holding higher stamps can never return under a smaller or rolled-over `row.base`.
+    let new_stamp = std.mem.replace<compiler.StampBuf>(mut sc.bell_stamp, compiler.StampBuf.new())
+    let old_stamp = std.mem.replace<compiler.StampBuf>(mut sc.sssp[slot].stamp, move new_stamp)
+    sc.bell_stamp = move old_stamp
+    let new_dist: buf<i64> = std.mem.replace<buf<i64>>(mut sc.bell_dist, std.buf.new<i64>())
+    let old_dist: buf<i64> = std.mem.replace<buf<i64>>(mut sc.sssp[slot].dist, move new_dist)
+    sc.bell_dist = move old_dist
+    sc.sssp[slot].base = base
+    sc.sssp[slot].ok = true
+    ans
+}
+
+/// Answer `from - to <= c` against `sc`'s already-synchronized edge generation (`sc.sssp_ver > 0`,
+/// `sc.sssp_edges == edges`, `from != to`, `edges.len() > 0`, `from < n`, `to < n`).
+priv fn diff_bound_synced(n: u64, edges: Vec<DiffEdge>, from: u32, to: u32, mut sc: DiffScratch) -> Option<i64> {
+    let ne = edges.len()
+    let fu = from.to_u64()
+    let tu = to.to_u64()
+    let dense = match diff_plan_by_size(n, ne) {
+        .Some(plan) => plan != .Sparse
+        .None => sc.sssp_overflow_free
+    }
+    if sc.sssp.len() == 0 { for _i in 0..SSSP_WAYS { sc.sssp.push(SsspRow {}) } }
+    sc.sssp_tick = sc.sssp_tick.wrapping_add(1u64)
+    let ver = sc.sssp_ver
+    let key = sssp_key(from, dense)
+    let (hit, slot) = sssp_lookup_or_victim(mut sc, key, ver, from, dense, n, ne, fu)
+    if hit is .Some(i) {
+        return sssp_answer_hit(mut sc, i, to, tu)
+    }
+    let has_out = diff_has_out(n, edges, from)
+    let edges_bounded = sc.sssp_min_n <= n
+    sssp_install_row(mut sc, slot, key, ver, from, n, dense, has_out, edges_bounded)
+    if !has_out {
+        // Nothing leaves `from`, so no other value is reached (`to != from` here already). The row's
+        // buffers are stale from an earlier occupant and are never read: `has_out` is checked first,
+        // while `stamp`'s internal epoch stays paired with `stamp` for any later swap back to `bell_stamp`.
+        sc.sssp[slot].ok = true
+        return Option<i64>.None
+    }
+    if !dense {
+        return sssp_fill_sparse(mut sc, slot, n, edges, from, to)
+    }
+    sssp_fill_dense(mut sc, slot, n, edges, from, tu)
+}
+
+/// Least `c` with `from - to <= c`, memoized `SSSP_WAYS` ways in `sc` behind one shared
+/// `sssp_edges` snapshot and a `(from, dense)` index. Always verifies exact edge equality once
+/// against `sc.sssp_edges` (`sc_sync_sssp_edges`), so it is safe across distinct `DiffScratch`es
+/// and same-count edge rewrites without trusting a 64-bit hash alone. When `edges_bounded` holds
+/// (every edge endpoint was `< row.n`), growing `n` introduces only isolated vertices, so a row
+/// with `from < row.n <= n` is reused within the same `dense` solver representation, returning
+/// `None` for `to >= row.n`. Dense SPFA (`ne >= DENSE_SPFA_MIN_EDGES`) also requires
+/// `row.n >= ne` so its `min(ne, n)` cutoff matches.
+pub fn diff_bound_with(n: u64, edges: Vec<DiffEdge>, from: u32, to: u32, mut sc: DiffScratch) -> Option<i64> {
+    if from == to { return Option<i64>.Some(0) }
+    if edges.len() == 0 || from.to_u64() >= n || to.to_u64() >= n { return Option<i64>.None }
+    let _ = sc_sync_sssp_edges(edges, mut sc)
+    diff_bound_synced(n, edges, from, to, mut sc)
+}

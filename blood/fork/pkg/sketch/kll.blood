@@ -1,0 +1,1241 @@
+/// KLL quantile sketch (Karnin, Lang, Liberty 2016) for streaming rank and quantile estimation.
+///
+/// Stores all levels in a single contiguous `buf<f64>` with level 0 growing downward into the
+/// free prefix `[0..levels[0]]`, giving O(1) amortized updates, precomputed integer `(2/3)^depth`
+/// level capacities (`min_m = 8`), tiered zero-allocation compaction merges, linear multi-level
+/// sorted-view construction, exact min/max tracking, deterministic seeded compaction, and full
+/// mergeability across arbitrary `k`.
+///
+/// Normalized rank error (99% confidence) is approximately `1.65 / k` (e.g. `~0.825%` at the
+/// standard `k = 200`, matching Apache DataSketches KLL).
+namespace sketch
+
+priv const KLL_MAGIC_0: u8 = 0x4bu8 // 'K'
+priv const KLL_MAGIC_1: u8 = 0x4cu8 // 'L'
+priv const KLL_MAGIC_2: u8 = 0x4cu8 // 'L'
+priv const KLL_MAGIC_3: u8 = 0x31u8 // '1'
+priv const KLL_VERSION: u8 = 1u8
+priv const KLL_HEADER_LEN: u64 = 56u64
+
+pub const KLL_MIN_K: u16 = 8u16
+pub const KLL_DEFAULT_K: u16 = 200u16
+priv const KLL_MIN_M: u64 = 8u64
+/// Maximum reachable level count: weight conservation bounds level 63 to at most 1 item, so
+/// level 63 can never reach the minimum capacity of 8 and compaction never creates level 64.
+priv const KLL_MAX_LEVELS: u32 = 64u32
+
+/// Exact powers of 3 (`3^0 .. 3^30`) for rounding-exact integer `(2/3)^depth` level capacities.
+priv const POWERS_OF_THREE: [u64; 31] = [
+    1u64,
+    3u64,
+    9u64,
+    27u64,
+    81u64,
+    243u64,
+    729u64,
+    2_187u64,
+    6_561u64,
+    19_683u64,
+    59_049u64,
+    177_147u64,
+    531_441u64,
+    1_594_323u64,
+    4_782_969u64,
+    14_348_907u64,
+    43_046_721u64,
+    129_140_163u64,
+    387_420_489u64,
+    1_162_261_467u64,
+    3_486_784_401u64,
+    10_460_353_203u64,
+    31_381_059_609u64,
+    94_143_178_827u64,
+    282_429_536_481u64,
+    847_288_609_443u64,
+    2_541_865_828_329u64,
+    7_625_597_484_987u64,
+    22_876_792_454_961u64,
+    68_630_377_364_883u64,
+    205_891_132_094_649u64,
+]
+
+/// Rank comparison convention for [[Kll.rank]], [[Kll.cdf]], and [[KllView]].
+@derive(Copy, Eq, Show)
+pub enum RankKind {
+    /// Fraction of items `<= value` (matches Apache DataSketches `INCLUSIVE`).
+    Inclusive,
+    /// Fraction of items `< value` (matches Apache DataSketches `EXCLUSIVE`).
+    Exclusive,
+}
+
+/// KLL streaming quantile sketch over `f64` values (NaNs are ignored on `add`).
+pub struct Kll {
+    priv items: buf<f64>,
+    priv levels: Vec<u32>,
+    priv level_caps: Vec<u32>,
+    priv total_cap: u64,
+    priv num_levels: u32,
+    priv k: u16,
+    priv n: u64,
+    priv min_val: f64,
+    priv max_val: f64,
+    priv level0_sorted: bool,
+    priv seed: u64,
+    priv rng_state: u64,
+}
+
+/// Precomputed sorted weighted view of a [[Kll]] sketch for fast repeated quantile/rank queries.
+pub struct KllView {
+    priv values: buf<f64>,
+    priv cum_weights: buf<u64>,
+    priv total_weight: u64,
+    priv min_val: f64,
+    priv max_val: f64,
+}
+
+// --- Exact integer KLL capacity math ---
+
+priv fn kll_cap_aux_small(k: u64, depth: u64) -> u64 {
+    let twok: u64 = k << 1u64
+    let tmp: u64 = (twok << depth) / POWERS_OF_THREE[depth]
+    (tmp + 1u64) >> 1u64
+}
+
+priv fn kll_cap_aux(k: u64, depth: u64) -> u64 {
+    if depth <= 30u64 {
+        kll_cap_aux_small(k, depth)
+    } else if depth <= 60u64 {
+        let half: u64 = depth >> 1u64
+        let rest: u64 = depth - half
+        kll_cap_aux_small(kll_cap_aux_small(k, half), rest)
+    } else {
+        0u64
+    }
+}
+
+/// Exact capacity of level `height` (`0..num_levels`) in a sketch with parameter `k`.
+@inline
+priv fn kll_level_capacity(k: u16, num_levels: u32, height: u32) -> u64 {
+    let depth: u64 = (num_levels - height - 1u32).to_u64()
+    let cap: u64 = kll_cap_aux(k.to_u64(), depth)
+    if cap < KLL_MIN_M { KLL_MIN_M } else { cap }
+}
+
+priv fn kll_rebuild_caps(mut s: Kll) -> u64 {
+    s.level_caps.clear()
+    let total: u64 = 0u64
+    let h: u32 = 0u32
+    while h < s.num_levels {
+        let c: u64 = kll_level_capacity(s.k, s.num_levels, h)
+        s.level_caps.push(c.to_u32())
+        total += c
+        h += 1u32
+    }
+    s.total_cap = total
+    total
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kll_rng_bit(mut s: Kll) -> u64 {
+    s.rng_state = s.rng_state + std.rand.SPLITMIX_GAMMA
+    std.rand.splitmix_mix(s.rng_state) & 1u64
+}
+
+/// Creates an empty KLL sketch with accuracy parameter `k` (`k >= 8`; default `200`) and
+/// deterministic compaction `seed`.
+pub fn Kll.new(k: u16, seed: u64) -> Kll fails { Error } {
+    if k < KLL_MIN_K {
+        fail Error.InvalidParameter
+    }
+    let init_cap: u64 = if k < 20u16 { k.to_u64() } else { 20u64 }
+    let items: buf<f64> = std.buf.filled<f64>(init_cap, 0.0)
+    let levels: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    levels.push(init_cap.to_u32())
+    levels.push(init_cap.to_u32())
+    let level_caps: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    level_caps.push(k.to_u32())
+    Kll {
+        items,
+        levels,
+        level_caps,
+        total_cap: k.to_u64(),
+        num_levels: 1u32,
+        k,
+        n: 0u64,
+        min_val: std.f64.INFINITY,
+        max_val: std.f64.NEG_INFINITY,
+        level0_sorted: true,
+        seed,
+        rng_state: seed ^ HASH_C3,
+    }
+}
+
+/// Creates a KLL sketch sized for normalized rank error `<= rank_error` (99% confidence,
+/// `k = ceil(1.65 / rank_error)`, clamped below to `KLL_MIN_K` (`8`)).
+///
+/// Fails [[Error.InvalidParameter]] if `rank_error` is `NaN`, outside `(0.0, 1.0)`, or requires
+/// `k > 65535`.
+pub fn Kll.with_error(rank_error: f64, seed: u64) -> Kll fails { Error } {
+    if rank_error.is_nan() || !(rank_error > 0.0 && rank_error < 1.0) {
+        fail Error.InvalidParameter
+    }
+    let k_f: f64 = (1.65 / rank_error).ceil()
+    if !k_f.is_finite() || k_f > 65535.0 {
+        fail Error.InvalidParameter
+    }
+    let k_u: u64 = if k_f < KLL_MIN_K.to_f64() { KLL_MIN_K.to_u64() } else { k_f.to_u64() }
+    Kll.new(k_u.to_u16(), seed)?
+}
+
+@inline
+pub fn Kll.k(s: Kll) -> u16 { s.k }
+
+@inline
+pub fn Kll.count(s: Kll) -> u64 { s.n }
+
+@inline
+pub fn Kll.is_empty(s: Kll) -> bool { s.n == 0u64 }
+
+@inline
+pub fn Kll.num_levels(s: Kll) -> u32 { s.num_levels }
+
+@inline
+pub fn Kll.seed(s: Kll) -> u64 { s.seed }
+
+/// Number of sample items currently retained across all levels.
+@inline
+pub fn Kll.retained_count(s: Kll) -> u64 {
+    (s.levels[s.num_levels.to_u64()] - s.levels[0u64]).to_u64()
+}
+
+/// Approximate heap memory used by the sketch buffers in bytes.
+@inline
+pub fn Kll.memory_bytes(s: Kll) -> u64 {
+    s.items.len() * 8u64 + (s.levels.len() + s.level_caps.len()) * 4u64
+}
+
+/// Approximate 99%-confidence normalized rank error (`1.65 / k`, or `0.0` while exact).
+pub fn Kll.normalized_rank_error(s: Kll) -> f64 {
+    if s.num_levels <= 1u32 { 0.0 } else { 1.65 / s.k.to_f64() }
+}
+
+/// Exact minimum observed value, failing [[Error.EmptySketch]] if empty.
+pub fn Kll.min(s: Kll) -> f64 fails { Error } {
+    if s.n == 0u64 { fail Error.EmptySketch }
+    s.min_val
+}
+
+/// Exact maximum observed value, failing [[Error.EmptySketch]] if empty.
+pub fn Kll.max(s: Kll) -> f64 fails { Error } {
+    if s.n == 0u64 { fail Error.EmptySketch }
+    s.max_val
+}
+
+/// Resets the sketch to empty while keeping its `k` and `seed`.
+pub fn Kll.clear(mut s: Kll) {
+    let cap: u64 = s.items.len()
+    s.levels.clear()
+    s.levels.push(cap.to_u32())
+    s.levels.push(cap.to_u32())
+    s.level_caps.clear()
+    s.level_caps.push(s.k.to_u32())
+    s.total_cap = s.k.to_u64()
+    s.num_levels = 1u32
+    s.n = 0u64
+    s.min_val = std.f64.INFINITY
+    s.max_val = std.f64.NEG_INFINITY
+    s.level0_sorted = true
+    s.rng_state = s.seed ^ HASH_C3
+}
+
+// --- Fast sorting & merging primitives for compaction ---
+
+/// Branchless compare-and-swap on two `f64` locals (lowers to ARM64 `fminnm`/`fmaxnm` or `fcsel`).
+@inline(always)
+priv fn cswap_f64(mut a: f64, mut b: f64) {
+    let lo: f64 = if a < b { a } else { b }
+    let hi: f64 = if a < b { b } else { a }
+    a = lo
+    b = hi
+}
+
+/// Optimal 19-comparator branchless sorting network for 8 non-NaN `f64` elements (the exact
+/// level-0 compaction size `min_m = 8` for large streams).
+@inline
+priv fn sort_f64_8(mut xs: [f64]) requires xs.len == 8u64 {
+    let a0: f64 = xs[0u64]
+    let a1: f64 = xs[1u64]
+    let a2: f64 = xs[2u64]
+    let a3: f64 = xs[3u64]
+    let a4: f64 = xs[4u64]
+    let a5: f64 = xs[5u64]
+    let a6: f64 = xs[6u64]
+    let a7: f64 = xs[7u64]
+    cswap_f64(mut a0, mut a1); cswap_f64(mut a2, mut a3); cswap_f64(mut a4, mut a5); cswap_f64(mut a6, mut a7)
+    cswap_f64(mut a0, mut a2); cswap_f64(mut a1, mut a3); cswap_f64(mut a4, mut a6); cswap_f64(mut a5, mut a7)
+    cswap_f64(mut a1, mut a2); cswap_f64(mut a5, mut a6); cswap_f64(mut a0, mut a4); cswap_f64(mut a3, mut a7)
+    cswap_f64(mut a1, mut a5); cswap_f64(mut a2, mut a6)
+    cswap_f64(mut a1, mut a4); cswap_f64(mut a3, mut a6)
+    cswap_f64(mut a2, mut a4); cswap_f64(mut a3, mut a5)
+    cswap_f64(mut a3, mut a4)
+    xs[0u64] = a0; xs[1u64] = a1; xs[2u64] = a2; xs[3u64] = a3
+    xs[4u64] = a4; xs[5u64] = a5; xs[6u64] = a6; xs[7u64] = a7
+}
+
+/// Fast inline insertion sort for small non-NaN `f64` slices (`len <= 24`).
+@inline
+priv fn sort_f64_small(mut xs: [f64]) {
+    let n: u64 = xs.len
+    let i: u64 = 1u64
+    while i < n {
+        let key: f64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+@inline
+priv fn sort_f64_range(mut items: buf<f64>, beg: u64, end: u64) {
+    if end <= beg + 1u64 { return }
+    let slice: [f64] = items.slice_mut(beg, end)
+    let len: u64 = end - beg
+    if len == 8u64 {
+        sort_f64_8(mut slice)
+    } else if len <= 24u64 {
+        sort_f64_small(mut slice)
+    } else {
+        std.slice.sort_f64(mut slice)
+    }
+}
+
+/// Tiny 16-slot stack merge for lower-level compactions (`a_len <= 16`, 95%+ of all compactions).
+@inline
+priv fn merge_adjacent_tiny16(mut dst: [f64], a_len: u64) requires a_len <= 16u64 && a_len <= dst.len {
+    let tmp: [f64; 16] = [0.0; 16]
+    for i in 0u64..a_len { tmp[i] = dst[i] }
+    let i: u64 = 0u64
+    let j: u64 = a_len
+    let out: u64 = 0u64
+    let total: u64 = dst.len
+    while i < a_len && j < total {
+        if tmp[i] <= dst[j] {
+            dst[out] = tmp[i]
+            i += 1u64
+        } else {
+            dst[out] = dst[j]
+            j += 1u64
+        }
+        out += 1u64
+    }
+    while i < a_len {
+        dst[out] = tmp[i]
+        i += 1u64
+        out += 1u64
+    }
+}
+
+/// Medium 256-slot stack merge for top-level compactions and `k <= 256` merges (zero heap allocs).
+@cold
+priv fn merge_adjacent_med256(mut dst: [f64], a_len: u64) requires a_len <= 256u64 && a_len <= dst.len {
+    let tmp: [f64; 256] = [0.0; 256]
+    for i in 0u64..a_len { tmp[i] = dst[i] }
+    let i: u64 = 0u64
+    let j: u64 = a_len
+    let out: u64 = 0u64
+    let total: u64 = dst.len
+    while i < a_len && j < total {
+        if tmp[i] <= dst[j] {
+            dst[out] = tmp[i]
+            i += 1u64
+        } else {
+            dst[out] = dst[j]
+            j += 1u64
+        }
+        out += 1u64
+    }
+    while i < a_len {
+        dst[out] = tmp[i]
+        i += 1u64
+        out += 1u64
+    }
+}
+
+/// Heap fallback merge when `a_len > 256` (very large `k`).
+@cold
+priv fn merge_adjacent_heap(mut dst: [f64], a_len: u64) requires a_len <= dst.len {
+    let tmp: buf<f64> = std.buf.filled<f64>(a_len, 0.0)
+    for i in 0u64..a_len { tmp[i] = dst[i] }
+    let i: u64 = 0u64
+    let j: u64 = a_len
+    let out: u64 = 0u64
+    let total: u64 = dst.len
+    while i < a_len && j < total {
+        if tmp[i] <= dst[j] {
+            dst[out] = tmp[i]
+            i += 1u64
+        } else {
+            dst[out] = dst[j]
+            j += 1u64
+        }
+        out += 1u64
+    }
+    while i < a_len {
+        dst[out] = tmp[i]
+        i += 1u64
+        out += 1u64
+    }
+}
+
+/// Merges two adjacent sorted subarrays `items[a_beg..a_end]` and `items[a_end..b_end]` in place
+/// into `items[a_beg..b_end]`.
+@inline
+priv fn merge_adjacent_sorted(mut items: buf<f64>, a_beg: u64, a_end: u64, b_end: u64) {
+    let a_len: u64 = a_end - a_beg
+    if a_len == 0u64 || a_end == b_end { return }
+    let dst: [f64] = items.slice_mut(a_beg, b_end)
+    if a_len <= 16u64 {
+        merge_adjacent_tiny16(mut dst, a_len)
+    } else if a_len <= 256u64 {
+        merge_adjacent_med256(mut dst, a_len)
+    } else {
+        merge_adjacent_heap(mut dst, a_len)
+    }
+}
+
+/// Grows `s.items` to `new_cap` (`> old_cap`), shifting all live levels to the right end.
+@cold
+priv fn kll_grow_items(mut s: Kll, new_cap: u64) {
+    let old_cap: u64 = s.items.len()
+    if new_cap <= old_cap { return }
+    let delta: u64 = new_cap - old_cap
+    let old_beg: u64 = s.levels[0u64].to_u64()
+    let live: u64 = old_cap - old_beg
+    let new_items: buf<f64> = std.buf.filled<f64>(new_cap, 0.0)
+    if live > 0u64 {
+        new_items.copy_from_slice(old_beg + delta, s.items.slice(old_beg, old_cap), 0u64, live)
+    }
+    s.items = move new_items
+    let nl: u64 = s.levels.len()
+    for i in 0u64..nl {
+        s.levels[i] = s.levels[i] + delta.to_u32()
+    }
+}
+
+/// Zero-buffer in-place compaction of level `lvl` into level `lvl + 1`.
+///
+/// When level `lvl + 1` is non-empty, halves downward into `[adj_beg .. adj_beg + half]` and
+/// merges forward into the vacated gap `[adj_beg + half .. next_end]` with zero stack or heap
+/// scratch for any `k`.
+priv fn kll_compact_level(mut s: Kll, lvl: u32) {
+    let l: u64 = lvl.to_u64()
+    if lvl == s.num_levels - 1u32 {
+        let end_u32: u32 = s.items.len().to_u32()
+        s.levels.push(end_u32)
+        s.num_levels += 1u32
+        let need_cap: u64 = kll_rebuild_caps(mut s)
+        if s.items.len() < need_cap {
+            kll_grow_items(mut s, need_cap)
+        }
+    }
+    let raw_beg: u64 = s.levels[l].to_u64()
+    let raw_end: u64 = s.levels[l + 1u64].to_u64()
+    let raw_len: u64 = raw_end - raw_beg
+    if raw_len < 2u64 { return }
+    if lvl == 0u32 && !s.level0_sorted {
+        sort_f64_range(mut s.items, raw_beg, raw_end)
+        s.level0_sorted = true
+    }
+    let odd: u64 = raw_len & 1u64
+    let half: u64 = raw_len >> 1u64
+    let adj_beg: u64 = raw_beg + odd
+    let offset: u64 = kll_rng_bit(mut s)
+    let dst_beg: u64 = raw_end - half
+    let next_end: u64 = s.levels[l + 2u64].to_u64()
+    if next_end == raw_end {
+        // Level above is empty: halve upward in place (backward loop guarantees src <= dst).
+        let lvl_slice: [f64] = s.items.slice_mut(adj_beg, raw_end)
+        let j: u64 = half
+        while j > 0u64 {
+            j -= 1u64
+            lvl_slice[half + j] = lvl_slice[offset + (j << 1u64)]
+        }
+    } else {
+        // Level above is non-empty: halve downward into [0..half], then merge forward into [half..total].
+        let span: [f64] = s.items.slice_mut(adj_beg, next_end)
+        for j in 0u64..half {
+            span[j] = span[offset + (j << 1u64)]
+        }
+        let a: u64 = 0u64
+        let b: u64 = half << 1u64
+        let b_end: u64 = span.len
+        let out: u64 = half
+        while a < half && b < b_end {
+            let av: f64 = span[a]
+            let bv: f64 = span[b]
+            if av <= bv {
+                span[out] = av
+                a += 1u64
+            } else {
+                span[out] = bv
+                b += 1u64
+            }
+            out += 1u64
+        }
+        while a < half {
+            span[out] = span[a]
+            a += 1u64
+            out += 1u64
+        }
+    }
+    let old_l0: u64 = s.levels[0u64].to_u64()
+    let shift_len: u64 = adj_beg - old_l0
+    if shift_len > 0u64 {
+        s.items.copy_within(old_l0 + half, old_l0, shift_len)
+    }
+    let h_u32: u32 = half.to_u32()
+    for i in 0u64..(l + 1u64) {
+        s.levels[i] = s.levels[i] + h_u32
+    }
+    s.levels[l + 1u64] = dst_beg.to_u32()
+}
+
+/// Compaction/growth path invoked when `levels[0] == 0`.
+priv fn kll_compress_while_updating(mut s: Kll) {
+    if s.num_levels == 1u32 {
+        let cur_cap: u64 = s.items.len()
+        let max_l0: u64 = s.k.to_u64()
+        if cur_cap < max_l0 {
+            let grown: u64 = cur_cap + (cur_cap >> 1u64) + 8u64
+            let target: u64 = if grown > max_l0 { max_l0 } else { grown }
+            kll_grow_items(mut s, target)
+            return
+        }
+    }
+    let need: u64 = s.total_cap
+    if s.items.len() < need {
+        // Lazily decoded sketches hold only the retained items; restore full level slack
+        // before any compaction checks so continuation stays bit-identical.
+        kll_grow_items(mut s, need)
+        return
+    }
+    let nl: u64 = s.num_levels.to_u64()
+    for lvl in 0u64..nl {
+        let sz: u32 = s.levels[lvl + 1u64] - s.levels[lvl]
+        if sz >= s.level_caps[lvl] {
+            kll_compact_level(mut s, lvl.to_u32())
+            return
+        }
+    }
+    let target: u64 = s.items.len() + KLL_MIN_M
+    kll_grow_items(mut s, target)
+}
+
+/// Inserts a single `f64` observation into the sketch. NaN values are ignored, including when
+/// `s.count() == u64.MAX`. Fails [[Error.CountOverflow]] without modifying the sketch when a
+/// non-NaN observation would push the count past `u64.MAX`.
+@inline(always)
+pub fn Kll.add(mut s: Kll, value: f64) fails { Error } {
+    if value.is_nan() { return }
+    if s.n == std.u64.MAX { fail Error.CountOverflow }
+    if value < s.min_val { s.min_val = value }
+    if value > s.max_val { s.max_val = value }
+    if s.levels[0u64] == 0u32 {
+        kll_compress_while_updating(mut s)
+    }
+    let pos: u32 = s.levels[0u64] - 1u32
+    s.levels[0u64] = pos
+    s.items[pos.to_u64()] = value
+    s.n += 1u64
+    s.level0_sorted = false
+}
+
+/// Inserts every non-NaN observation in `values` into the sketch.
+///
+/// Atomic: fails [[Error.CountOverflow]] without modifying the sketch when the non-NaN entries
+/// would push the count past `u64.MAX`.
+pub fn Kll.add_slice(mut s: Kll, values: [f64]) fails { Error } {
+    let room: u64 = std.u64.MAX - s.n
+    if values.len > room {
+        let non_nan: u64 = 0u64
+        for i in 0u64..values.len {
+            if !values[i].is_nan() {
+                if non_nan == room { fail Error.CountOverflow }
+                non_nan += 1u64
+            }
+        }
+    }
+    for i in 0u64..values.len {
+        s.add(values[i])?
+    }
+}
+
+/// Merges `other` into `s` in place, preserving the KLL rank error guarantee.
+///
+/// Works across arbitrary `k` values (retaining `s.k`). Fails [[Error.CountOverflow]] without
+/// modifying `s` when `s.count() + other.count()` would exceed `u64.MAX`.
+pub fn Kll.merge(mut s: Kll, other: Kll) fails { Error } {
+    if other.n == 0u64 { return }
+    if other.n > std.u64.MAX - s.n { fail Error.CountOverflow }
+    if s.n == 0u64 && other.k == s.k {
+        let copy: Kll = other.clone()
+        s.items = move copy.items
+        s.levels = move copy.levels
+        s.level_caps = move copy.level_caps
+        s.total_cap = copy.total_cap
+        s.num_levels = copy.num_levels
+        s.n = copy.n
+        s.min_val = copy.min_val
+        s.max_val = copy.max_val
+        s.level0_sorted = copy.level0_sorted
+        return
+    }
+    if other.min_val < s.min_val { s.min_val = other.min_val }
+    if other.max_val > s.max_val { s.max_val = other.max_val }
+    s.n += other.n
+    let max_lvls: u32 = if s.num_levels > other.num_levels { s.num_levels } else { other.num_levels }
+    let self_ret: u64 = s.retained_count()
+    let other_ret: u64 = other.retained_count()
+    let combined_ret: u64 = self_ret + other_ret
+    s.num_levels = max_lvls
+    let min_cap: u64 = kll_rebuild_caps(mut s)
+    let init_lazy: u64 = if s.k < 20u16 { s.k.to_u64() } else { 20u64 }
+    let target_cap: u64 = if max_lvls == 1u32 && combined_ret < s.k.to_u64() {
+        if combined_ret > init_lazy { combined_ret } else { init_lazy }
+    } else {
+        min_cap
+    }
+    let buf_cap: u64 = if combined_ret > target_cap { combined_ret } else { target_cap }
+    let new_items: buf<f64> = std.buf.filled<f64>(buf_cap, 0.0)
+    let new_levels: Vec<u32> = Vec.with_capacity<u32>((max_lvls + 2u32).to_u64())
+    let cursor: u64 = buf_cap - combined_ret
+    new_levels.push(cursor.to_u32())
+    let h: u32 = 0u32
+    while h < max_lvls {
+        let lvl_beg: u64 = cursor
+        let self_len: u64 = 0u64
+        if h.to_u64() + 1u64 < s.levels.len() {
+            let a_beg: u64 = s.levels[h.to_u64()].to_u64()
+            let a_end: u64 = s.levels[h.to_u64() + 1u64].to_u64()
+            self_len = a_end - a_beg
+            if self_len > 0u64 {
+                new_items.copy_from_slice(cursor, s.items.slice(a_beg, a_end), 0u64, self_len)
+                cursor += self_len
+            }
+        }
+        let other_len: u64 = 0u64
+        if h < other.num_levels {
+            let b_beg: u64 = other.levels[h.to_u64()].to_u64()
+            let b_end: u64 = other.levels[h.to_u64() + 1u64].to_u64()
+            other_len = b_end - b_beg
+            if other_len > 0u64 {
+                new_items.copy_from_slice(cursor, other.items.slice(b_beg, b_end), 0u64, other_len)
+                cursor += other_len
+            }
+        }
+        if h >= 1u32 && self_len > 0u64 && other_len > 0u64 {
+            merge_adjacent_sorted(mut new_items, lvl_beg, lvl_beg + self_len, cursor)
+        }
+        new_levels.push(cursor.to_u32())
+        h += 1u32
+    }
+    s.items = move new_items
+    s.levels = move new_levels
+    s.level0_sorted = false
+    while s.retained_count() > s.total_cap {
+        let compacted: bool = false
+        let nl: u64 = s.num_levels.to_u64()
+        for lvl in 0u64..nl {
+            let sz: u32 = s.levels[lvl + 1u64] - s.levels[lvl]
+            if sz >= s.level_caps[lvl] {
+                kll_compact_level(mut s, lvl.to_u32())
+                compacted = true
+                break
+            }
+        }
+        if !compacted { break }
+    }
+    // Reclaim temporary merge slack so post-merge heap stays strictly bounded by O(k + m log(n/k)).
+    let live: u64 = s.retained_count()
+    let post_min: u64 = kll_rebuild_caps(mut s)
+    let bound_cap: u64 = if s.num_levels == 1u32 && live < s.k.to_u64() {
+        if live > init_lazy { live } else { init_lazy }
+    } else if live > post_min {
+        live
+    } else {
+        post_min
+    }
+    if s.items.len() > bound_cap {
+        let old_beg: u64 = s.levels[0u64].to_u64()
+        let old_end: u64 = s.levels[s.num_levels.to_u64()].to_u64()
+        let new_beg: u64 = bound_cap - live
+        let shrunk: buf<f64> = std.buf.filled<f64>(bound_cap, 0.0)
+        if live > 0u64 {
+            shrunk.copy_from_slice(new_beg, s.items.slice(old_beg, old_end), 0u64, live)
+        }
+        let shift: u32 = (old_beg - new_beg).to_u32()
+        let nl_len: u64 = s.levels.len()
+        for i in 0u64..nl_len {
+            s.levels[i] = s.levels[i] - shift
+        }
+        s.items = move shrunk
+    }
+}
+
+// --- Zero-scratch in-place SortedView & branchless binary search queries ---
+
+/// Merges sorted prefix `vals[0..na]` / `wts[0..na]` with sorted level `lvl[0..nb]` (uniform
+/// weight `lvl_w`) backward in place into `vals[0..na + nb]` / `wts[0..na + nb]`.
+///
+/// Requires zero scratch buffers: `out >= i` always holds while `j > 0`, and once `j == 0` the
+/// remaining prefix `0..i` is already in place.
+@inline
+priv fn merge_level_backward_inplace(
+    mut vals: [f64], mut wts: [u64], na: u64,
+    lvl: [f64], nb: u64, lvl_w: u64,
+) requires na + nb <= vals.len && na + nb <= wts.len && nb <= lvl.len {
+    let i: u64 = na
+    let j: u64 = nb
+    let out: u64 = na + nb
+    while i > 0u64 && j > 0u64 {
+        out -= 1u64
+        let av: f64 = vals[i - 1u64]
+        let bv: f64 = lvl[j - 1u64]
+        if av >= bv {
+            i -= 1u64
+            vals[out] = av
+            wts[out] = wts[i]
+        } else {
+            j -= 1u64
+            vals[out] = bv
+            wts[out] = lvl_w
+        }
+    }
+    while j > 0u64 {
+        out -= 1u64
+        j -= 1u64
+        vals[out] = lvl[j]
+        wts[out] = lvl_w
+    }
+}
+
+/// Builds a reusable sorted weighted view of all retained items across all levels using only
+/// two buffers (`values` + `cum_weights`, zero temporary allocations) via in-place backward
+/// merges of the already-sorted levels `1..num_levels`.
+pub fn Kll.sorted_view(s: Kll) -> KllView {
+    let total_ret: u64 = s.retained_count()
+    if total_ret == 0u64 {
+        return KllView {
+            values: std.buf.new<f64>(),
+            cum_weights: std.buf.new<u64>(),
+            total_weight: 0u64,
+            min_val: s.min_val,
+            max_val: s.max_val,
+        }
+    }
+    let vals: buf<f64> = std.buf.filled<f64>(total_ret, 0.0)
+    let wts: buf<u64> = std.buf.filled<u64>(total_ret, 0u64)
+
+    let acc_len: u64 = 0u64
+    let nl: u64 = s.num_levels.to_u64()
+    for h in 0u64..nl {
+        let beg: u64 = s.levels[h].to_u64()
+        let end: u64 = s.levels[h + 1u64].to_u64()
+        let cnt: u64 = end - beg
+        if cnt == 0u64 { continue }
+        let w: u64 = 1u64 << h
+        if acc_len == 0u64 {
+            vals.copy_from_slice(0u64, s.items.slice(beg, end), 0u64, cnt)
+            if h == 0u64 && !s.level0_sorted {
+                sort_f64_range(mut vals, 0u64, cnt)
+            }
+            let ws: [u64] = wts.slice_mut(0u64, cnt)
+            for i in 0u64..cnt { ws[i] = w }
+            acc_len = cnt
+        } else {
+            let v_slice: [f64] = vals.slice_mut(0u64, acc_len + cnt)
+            let w_slice: [u64] = wts.slice_mut(0u64, acc_len + cnt)
+            let lvl_slice: [f64] = s.items.slice(beg, end)
+            merge_level_backward_inplace(mut v_slice, mut w_slice, acc_len, lvl_slice, cnt, w)
+            acc_len += cnt
+        }
+    }
+
+    let running: u64 = 0u64
+    let ws: [u64] = wts.slice_mut(0u64, total_ret)
+    for i in 0u64..total_ret {
+        running += ws[i]
+        ws[i] = running
+    }
+    KllView {
+        values: move vals,
+        cum_weights: move wts,
+        total_weight: running,
+        min_val: s.min_val,
+        max_val: s.max_val,
+    }
+}
+
+/// Branchless lower-bound index: first `i in 0..xs.len` where `xs[i] >= want` (or `xs.len - 1`
+/// if all entries are `< want`).
+@inline(always)
+priv fn lower_bound_u64_branchless(xs: [u64], want: u64) -> u64 requires xs.len > 0u64 {
+    let base: u64 = 0u64
+    let rem: u64 = xs.len
+    while rem > 1u64 {
+        let half: u64 = rem >> 1u64
+        let mid: u64 = base + half
+        base = if xs[mid] < want { mid } else { base }
+        rem -= half
+    }
+    if xs[base] < want && base + 1u64 < xs.len { base + 1u64 } else { base }
+}
+
+/// Branchless count of elements `<= value` (inclusive) or `< value` (exclusive) in sorted `xs`.
+@inline(always)
+priv fn count_sorted_f64_branchless(xs: [f64], value: f64, kind: RankKind) -> u64 {
+    let len: u64 = xs.len
+    if len == 0u64 { return 0u64 }
+    let base: u64 = 0u64
+    let rem: u64 = len
+    match kind {
+        .Inclusive => {
+            while rem > 1u64 {
+                let half: u64 = rem >> 1u64
+                let mid: u64 = base + half
+                base = if xs[mid] <= value { mid } else { base }
+                rem -= half
+            }
+            if xs[base] <= value { base + 1u64 } else { base }
+        },
+        .Exclusive => {
+            while rem > 1u64 {
+                let half: u64 = rem >> 1u64
+                let mid: u64 = base + half
+                base = if xs[mid] < value { mid } else { base }
+                rem -= half
+            }
+            if xs[base] < value { base + 1u64 } else { base }
+        },
+    }
+}
+
+@inline
+pub fn KllView.is_empty(v: KllView) -> bool { v.total_weight == 0u64 }
+
+@inline
+pub fn KllView.count(v: KllView) -> u64 { v.total_weight }
+
+@inline
+pub fn KllView.retained_count(v: KllView) -> u64 { v.values.len() }
+
+/// Returns the approximate quantile at normalized rank `q` (`0.0 <= q <= 1.0`).
+///
+/// Exact endpoints: `q == 0.0` returns `min_val`, `q == 1.0` returns `max_val`.
+@inline
+pub fn KllView.quantile(v: KllView, q: f64) -> f64 fails { Error } {
+    if v.total_weight == 0u64 { fail Error.EmptySketch }
+    if q.is_nan() || q < 0.0 || q > 1.0 { fail Error.InvalidQuantile }
+    if q == 0.0 { return v.min_val }
+    if q == 1.0 { return v.max_val }
+    let target: u64 = (q * v.total_weight.to_f64()).ceil().to_u64()
+    let want: u64 = if target == 0u64 { 1u64 } else if target > v.total_weight { v.total_weight } else { target }
+    let len: u64 = v.cum_weights.len()
+    let ws: [u64] = v.cum_weights.slice(0u64, len)
+    let idx: u64 = lower_bound_u64_branchless(ws, want)
+    v.values[idx]
+}
+
+/// Returns the approximate normalized rank in `[0.0, 1.0]` of `value` under `kind`.
+@inline
+pub fn KllView.rank(v: KllView, value: f64, kind: RankKind) -> f64 fails { Error } {
+    if v.total_weight == 0u64 { fail Error.EmptySketch }
+    if value.is_nan() { fail Error.InvalidParameter }
+    let len: u64 = v.values.len()
+    let vs: [f64] = v.values.slice(0u64, len)
+    let cnt: u64 = count_sorted_f64_branchless(vs, value, kind)
+    if cnt == 0u64 {
+        0.0
+    } else {
+        v.cum_weights[cnt - 1u64].to_f64() / v.total_weight.to_f64()
+    }
+}
+
+/// Computes the cumulative distribution function at strictly increasing `split_points`,
+/// returning `split_points.len + 1` values (ending with `1.0`).
+pub fn KllView.cdf(v: KllView, split_points: [f64], kind: RankKind) -> Vec<f64> fails { Error } {
+    if v.total_weight == 0u64 { fail Error.EmptySketch }
+    let m: u64 = split_points.len
+    for i in 0u64..m {
+        if split_points[i].is_nan() { fail Error.InvalidSplitPoints }
+        if i > 0u64 && !(split_points[i] > split_points[i - 1u64]) {
+            fail Error.InvalidSplitPoints
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(m + 1u64)
+    for i in 0u64..m {
+        out.push(v.rank(split_points[i], kind)?)
+    }
+    out.push(1.0)
+    out
+}
+
+/// Computes the probability mass function across the `split_points.len + 1` bins defined by
+/// strictly increasing `split_points` (entries sum to `1.0`).
+pub fn KllView.pmf(v: KllView, split_points: [f64], kind: RankKind) -> Vec<f64> fails { Error } {
+    let cdf: Vec<f64> = v.cdf(split_points, kind)?
+    let n: u64 = cdf.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let prev: f64 = 0.0
+    for i in 0u64..n {
+        let cur: f64 = cdf[i]
+        out.push(cur - prev)
+        prev = cur
+    }
+    out
+}
+
+/// Convenience single-quantile query (builds a [[KllView]] once). Use [[Kll.sorted_view]] or
+/// [[Kll.quantiles]] for multiple queries.
+pub fn Kll.quantile(s: Kll, q: f64) -> f64 fails { Error } {
+    if s.n == 0u64 { fail Error.EmptySketch }
+    if q.is_nan() || q < 0.0 || q > 1.0 { fail Error.InvalidQuantile }
+    if q == 0.0 { return s.min_val }
+    if q == 1.0 { return s.max_val }
+    let view: KllView = s.sorted_view()
+    view.quantile(q)?
+}
+
+/// Batch quantile query building one [[KllView]] for all requested ranks `qs`.
+pub fn Kll.quantiles(s: Kll, qs: [f64]) -> Vec<f64> fails { Error } {
+    let view: KllView = s.sorted_view()
+    let out: Vec<f64> = Vec.with_capacity<f64>(qs.len)
+    for i in 0u64..qs.len {
+        out.push(view.quantile(qs[i])?)
+    }
+    out
+}
+
+/// Zero-allocation normalized rank query directly across KLL levels.
+///
+/// Scans level 0 (or binary-searches it if sorted) and branchlessly binary-searches each
+/// already-sorted level `1..num_levels`, returning the exact same value as
+/// `s.sorted_view().rank(value, kind)` with zero heap allocations.
+pub fn Kll.rank(s: Kll, value: f64, kind: RankKind) -> f64 fails { Error } {
+    if s.n == 0u64 { fail Error.EmptySketch }
+    if value.is_nan() { fail Error.InvalidParameter }
+    let weight_sum: u64 = 0u64
+    let nl: u64 = s.num_levels.to_u64()
+    // Level 0 (weight 1): linear scan when unsorted, binary search when sorted.
+    let l0_beg: u64 = s.levels[0u64].to_u64()
+    let l0_end: u64 = s.levels[1u64].to_u64()
+    if l0_end > l0_beg {
+        let l0: [f64] = s.items.slice(l0_beg, l0_end)
+        if s.level0_sorted {
+            weight_sum += count_sorted_f64_branchless(l0, value, kind)
+        } else {
+            let cnt0: u64 = 0u64
+            match kind {
+                .Inclusive => {
+                    for i in 0u64..l0.len {
+                        if l0[i] <= value { cnt0 += 1u64 }
+                    }
+                },
+                .Exclusive => {
+                    for i in 0u64..l0.len {
+                        if l0[i] < value { cnt0 += 1u64 }
+                    }
+                },
+            }
+            weight_sum += cnt0
+        }
+    }
+    // Levels 1..nl are guaranteed sorted: branchless binary search per level.
+    for h in 1u64..nl {
+        let beg: u64 = s.levels[h].to_u64()
+        let end: u64 = s.levels[h + 1u64].to_u64()
+        if end > beg {
+            let lvl: [f64] = s.items.slice(beg, end)
+            let cnt: u64 = count_sorted_f64_branchless(lvl, value, kind)
+            weight_sum += cnt << h
+        }
+    }
+    weight_sum.to_f64() / s.n.to_f64()
+}
+
+/// Cumulative distribution function at strictly increasing `split_points`.
+pub fn Kll.cdf(s: Kll, split_points: [f64], kind: RankKind) -> Vec<f64> fails { Error } {
+    if s.n == 0u64 { fail Error.EmptySketch }
+    let m: u64 = split_points.len
+    if m <= 8u64 {
+        for i in 0u64..m {
+            if split_points[i].is_nan() { fail Error.InvalidSplitPoints }
+            if i > 0u64 && !(split_points[i] > split_points[i - 1u64]) {
+                fail Error.InvalidSplitPoints
+            }
+        }
+        let out: Vec<f64> = Vec.with_capacity<f64>(m + 1u64)
+        for i in 0u64..m {
+            out.push(s.rank(split_points[i], kind)?)
+        }
+        out.push(1.0)
+        return out
+    }
+    let view: KllView = s.sorted_view()
+    view.cdf(split_points, kind)?
+}
+
+/// Probability mass function across bins defined by strictly increasing `split_points`.
+pub fn Kll.pmf(s: Kll, split_points: [f64], kind: RankKind) -> Vec<f64> fails { Error } {
+    let cdf: Vec<f64> = s.cdf(split_points, kind)?
+    let n: u64 = cdf.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let prev: f64 = 0.0
+    for i in 0u64..n {
+        let cur: f64 = cdf[i]
+        out.push(cur - prev)
+        prev = cur
+    }
+    out
+}
+
+// --- Compact canonical binary serialization ---
+
+priv const KLL_FLAG_SORTED: u8 = 1u8
+priv const KLL_FLAG_U16_OFFS: u8 = 2u8
+priv const KLL_FLAG_EMPTY: u8 = 4u8
+priv const KLL_EMPTY_WIRE_LEN: u64 = 24u64
+
+/// Serializes the KLL sketch into its compact canonical little-endian binary format:
+/// - Empty sketch (`n == 0`): 24 bytes (`magic`, `version`, `flags`, `k`, `seed`, `rng_state`).
+/// - Non-empty sketch: 56-byte header + `(num_levels - 1)` interior offsets (`u16` when
+///   `retained <= 65535`, else `u32`, omitting redundant `levels[0] = 0` and `levels[nl] = ret`)
+///   + `retained` `f64` items.
+pub fn Kll.to_bytes(s: Kll) -> Vec<u8> {
+    if s.n == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(KLL_EMPTY_WIRE_LEN)
+        out.push(KLL_MAGIC_0)
+        out.push(KLL_MAGIC_1)
+        out.push(KLL_MAGIC_2)
+        out.push(KLL_MAGIC_3)
+        out.push(KLL_VERSION)
+        out.push(KLL_FLAG_SORTED | KLL_FLAG_EMPTY)
+        out.push_u16_le(s.k)
+        out.push_u64_le(s.seed)
+        out.push_u64_le(s.rng_state)
+        return out
+    }
+    let ret: u64 = s.retained_count()
+    let nl: u64 = s.num_levels.to_u64()
+    let use_u16: bool = ret <= 65_535u64
+    let flags: u8 = (if s.level0_sorted { KLL_FLAG_SORTED } else { 0u8 })
+        | (if use_u16 { KLL_FLAG_U16_OFFS } else { 0u8 })
+    let off_stride: u64 = if use_u16 { 2u64 } else { 4u64 }
+    let interior: u64 = if nl > 1u64 { nl - 1u64 } else { 0u64 }
+    let total_bytes: u64 = KLL_HEADER_LEN + interior * off_stride + ret * 8u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    out.push(KLL_MAGIC_0)
+    out.push(KLL_MAGIC_1)
+    out.push(KLL_MAGIC_2)
+    out.push(KLL_MAGIC_3)
+    out.push(KLL_VERSION)
+    out.push(flags)
+    out.push_u16_le(s.k)
+    out.push(s.num_levels.to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(ret.to_u32())
+    out.push_u64_le(s.n)
+    wire_push_f64(mut out, s.min_val)
+    wire_push_f64(mut out, s.max_val)
+    out.push_u64_le(s.seed)
+    out.push_u64_le(s.rng_state)
+    let base: u32 = s.levels[0u64]
+    for i in 1u64..nl {
+        let rel: u32 = s.levels[i] - base
+        if use_u16 {
+            out.push_u16_le(rel.to_u16())
+        } else {
+            out.push_u32_le(rel)
+        }
+    }
+    let start: u64 = base.to_u64()
+    for i in 0u64..ret {
+        wire_push_f64(mut out, s.items[start + i])
+    }
+    out
+}
+
+/// Deserializes a KLL sketch from bytes produced by [[Kll.to_bytes]].
+pub fn Kll.from_bytes(bytes: [u8]) -> Kll fails { Error } {
+    wire_check_magic(bytes, KLL_MAGIC_0, KLL_MAGIC_1, KLL_MAGIC_2, KLL_MAGIC_3, KLL_VERSION)?
+    if bytes.len < 8u64 {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let flags: u8 = bytes[5u64]
+    if (flags & (~(KLL_FLAG_SORTED | KLL_FLAG_U16_OFFS | KLL_FLAG_EMPTY))) != 0u8 {
+        fail Error.MalformedEncoding { at: 5u64 }
+    }
+    let k: u16 = wire_read_u16(bytes, 6u64)?
+    if k < KLL_MIN_K {
+        fail Error.MalformedEncoding { at: 6u64 }
+    }
+    if (flags & KLL_FLAG_EMPTY) != 0u8 {
+        if flags != (KLL_FLAG_SORTED | KLL_FLAG_EMPTY) {
+            fail Error.MalformedEncoding { at: 5u64 }
+        }
+        if bytes.len != KLL_EMPTY_WIRE_LEN {
+            fail Error.MalformedEncoding { at: bytes.len }
+        }
+        let seed: u64 = wire_read_u64(bytes, 8u64)?
+        let rng_state: u64 = wire_read_u64(bytes, 16u64)?
+        let init_cap: u64 = if k < 20u16 { k.to_u64() } else { 20u64 }
+        let items: buf<f64> = std.buf.filled<f64>(init_cap, 0.0)
+        let levels: Vec<u32> = Vec.with_capacity<u32>(8u64)
+        levels.push(init_cap.to_u32())
+        levels.push(init_cap.to_u32())
+        let level_caps: Vec<u32> = Vec.with_capacity<u32>(8u64)
+        level_caps.push(k.to_u32())
+        return Kll {
+            items,
+            levels,
+            level_caps,
+            total_cap: k.to_u64(),
+            num_levels: 1u32,
+            k,
+            n: 0u64,
+            min_val: std.f64.INFINITY,
+            max_val: std.f64.NEG_INFINITY,
+            level0_sorted: true,
+            seed,
+            rng_state,
+        }
+    }
+    if bytes.len < KLL_HEADER_LEN {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let num_levels_u8: u8 = bytes[8u64]
+    if bytes[9u64] != 0u8 || bytes[10u64] != 0u8 || bytes[11u64] != 0u8 {
+        fail Error.MalformedEncoding { at: 9u64 }
+    }
+    let num_levels: u32 = num_levels_u8.to_u32()
+    let ret: u64 = wire_read_u32(bytes, 12u64)?.to_u64()
+    let n: u64 = wire_read_u64(bytes, 16u64)?
+    let raw_min: f64 = wire_read_f64(bytes, 24u64)?
+    let raw_max: f64 = wire_read_f64(bytes, 32u64)?
+    let seed: u64 = wire_read_u64(bytes, 40u64)?
+    let rng_state: u64 = wire_read_u64(bytes, 48u64)?
+    if num_levels == 0u32 || num_levels > KLL_MAX_LEVELS || ret == 0u64 || ret > 16_777_216u64 || n == 0u64 {
+        fail Error.MalformedEncoding { at: 8u64 }
+    }
+    let use_u16: bool = (flags & KLL_FLAG_U16_OFFS) != 0u8
+    if use_u16 && ret > 65_535u64 {
+        fail Error.MalformedEncoding { at: 5u64 }
+    }
+    let nl: u64 = num_levels.to_u64()
+    let interior: u64 = nl - 1u64
+    let off_stride: u64 = if use_u16 { 2u64 } else { 4u64 }
+    let items_off: u64 = KLL_HEADER_LEN + interior * off_stride
+    let want_len: u64 = items_off + ret * 8u64
+    if bytes.len != want_len {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let levels: Vec<u32> = Vec.with_capacity<u32>(nl + 1u64)
+    levels.push(0u32)
+    let prev_off: u32 = 0u32
+    let weight_sum: u64 = 0u64
+    for i in 1u64..=nl {
+        let off: u32 = if i < nl {
+            let at: u64 = KLL_HEADER_LEN + (i - 1u64) * off_stride
+            if use_u16 { wire_read_u16(bytes, at)?.to_u32() } else { wire_read_u32(bytes, at)? }
+        } else {
+            ret.to_u32()
+        }
+        if off < prev_off || off.to_u64() > ret {
+            fail Error.MalformedEncoding { at: KLL_HEADER_LEN }
+        }
+        let cnt: u64 = (off - prev_off).to_u64()
+        let w: u64 = 1u64 << (i - 1u64)
+        let prod: std.u64.Wide = cnt.mul_wide(w)
+        if prod.hi != 0u64 {
+            fail Error.MalformedEncoding { at: KLL_HEADER_LEN }
+        }
+        let next_sum: u64 = weight_sum.wrapping_add(prod.lo)
+        if next_sum < weight_sum {
+            fail Error.MalformedEncoding { at: KLL_HEADER_LEN }
+        }
+        weight_sum = next_sum
+        levels.push(off)
+        prev_off = off
+    }
+    if weight_sum != n {
+        fail Error.MalformedEncoding { at: 16u64 }
+    }
+    if nl > 1u64 && levels[nl] == levels[nl - 1u64] {
+        fail Error.MalformedEncoding { at: KLL_HEADER_LEN }
+    }
+    if raw_min.is_nan() || raw_max.is_nan() || raw_min > raw_max {
+        fail Error.MalformedEncoding { at: 24u64 }
+    }
+    // Validate every item directly against the wire bytes before allocating any item storage.
+    for i in 0u64..ret {
+        let at: u64 = items_off + i * 8u64
+        let v: f64 = wire_read_f64(bytes, at)?
+        if v.is_nan() || v < raw_min || v > raw_max {
+            fail Error.MalformedEncoding { at }
+        }
+    }
+    let start_h: u64 = if (flags & KLL_FLAG_SORTED) != 0u8 { 0u64 } else { 1u64 }
+    let h: u64 = start_h
+    while h < nl {
+        let beg: u64 = levels[h].to_u64()
+        let end: u64 = levels[h + 1u64].to_u64()
+        if beg + 1u64 < end {
+            let prev: f64 = wire_read_f64(bytes, items_off + beg * 8u64)?
+            let j: u64 = beg + 1u64
+            while j < end {
+                let cur: f64 = wire_read_f64(bytes, items_off + j * 8u64)?
+                if cur < prev {
+                    fail Error.MalformedEncoding { at: items_off + j * 8u64 }
+                }
+                prev = cur
+                j += 1u64
+            }
+        }
+        h += 1u64
+    }
+    let level_caps: Vec<u32> = Vec.with_capacity<u32>(nl)
+    let total_cap: u64 = 0u64
+    let lh: u32 = 0u32
+    while lh < num_levels {
+        let lc: u64 = kll_level_capacity(k, num_levels, lh)
+        level_caps.push(lc.to_u32())
+        total_cap += lc
+        lh += 1u32
+    }
+    // Decode only the retained items; growth stays lazy until the first mutation needs slack.
+    let items: buf<f64> = std.buf.filled<f64>(ret, 0.0)
+    for i in 0u64..ret {
+        items[i] = wire_read_f64(bytes, items_off + i * 8u64)?
+    }
+    Kll {
+        items,
+        levels,
+        level_caps,
+        total_cap,
+        num_levels,
+        k,
+        n,
+        min_val: raw_min,
+        max_val: raw_max,
+        level0_sorted: (flags & KLL_FLAG_SORTED) != 0u8,
+        seed,
+        rng_state,
+    }
+}

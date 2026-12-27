@@ -1,0 +1,734 @@
+/// Dot-read analysis, owned-input evaluation, and object constructors for `eval.blood`.
+namespace bjq;
+
+/// Whether `id` never reads the input value `.`: literals, variables, and operators over them.
+/// Walks iteratively (checking `right` before `left` so left-nested chains stay O(1) stack/heap).
+priv fn input_free(ast: Ast, id: NodeId) -> bool {
+    let todo: Vec<NodeId> = []
+    let cur = id
+    loop {
+        match ast.nodes[cur.raw] {
+            .Literal | .Var | .EnvVar => (),
+            .Pipe { left, .. } => { cur = left; continue },
+            .Comma { left, right } | .Binary { left, right, .. } => {
+                todo.push(left)
+                cur = right
+                continue
+            },
+            .If { cond, then, els } => {
+                todo.push(els)
+                todo.push(then)
+                cur = cond
+                continue
+            },
+            .Object { entries } => {
+                for i in 0..entries.len() {
+                    if entries[i].key is .Expr { node } { todo.push(node) }
+                    todo.push(entries[i].value)
+                }
+            },
+            .Array { body: .Some(value) } => { cur = value; continue },
+            .Array { body: .None } => (),
+            _ => return false,
+        }
+        if todo.len() == 0 { return true }
+        cur = todo.items.pop()
+    }
+}
+
+/// Conservative per-node analysis: can evaluating node id inspect its input dot?
+priv fn node_reads_dot(ast: Ast, id: NodeId, reads: [bool]) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Identity | Node.Recurse | Node.Field { .. } | Node.Index { .. }
+        | Node.Slice { .. } | Node.Iterate { .. } | Node.Regex { .. } => true,
+        Node.Literal { .. } | Node.Var { .. } | Node.EnvVar { .. } | Node.FreshLabel => false,
+        Node.Pipe { left, .. } => reads[left.raw],
+        Node.Comma { left, right } | Node.Binary { left, right, .. } => reads[left.raw] || reads[right.raw],
+        Node.Negate { operand } => reads[operand.raw],
+        Node.Array { body } => match body {
+            Option.Some { value } => reads[value.raw],
+            Option.None => false,
+        },
+        Node.Object { entries } => {
+            for i in 0..entries.len() {
+                let entry: Entry = entries[i]
+                if entry.key is Key.Expr { node } && reads[node.raw] { return true }
+                if reads[entry.value.raw] { return true }
+            }
+            false
+        },
+        Node.If { cond, then, els } => reads[cond.raw] || reads[then.raw] || reads[els.raw],
+        Node.DynIndex { target, key, .. } => reads[target.raw] || reads[key.raw],
+        Node.DynSlice { target, from, to, .. } => {
+            if reads[target.raw] { return true }
+            if from is Option.Some(node) && reads[node.raw] { return true }
+            if to is Option.Some(node) && reads[node.raw] { return true }
+            false
+        },
+        Node.Call { .. } | Node.Call2 { .. } | Node.Call3 { .. } | Node.Call4 { .. } => true,
+        Node.CallParam { .. } => true,
+        Node.CallUser { func, args, .. } => {
+            if reads[ast.funcs[func].body.raw] { return true }
+            for i in 0..args.len() {
+                if reads[args[i].raw] { return true }
+            }
+            false
+        },
+        Node.Try { body, handler } => {
+            if reads[body.raw] { return true }
+            match handler {
+                Option.Some(node) => reads[node.raw],
+                Option.None => false,
+            }
+        },
+        Node.Bind { expr, body, .. } => reads[expr.raw] || reads[body.raw],
+        Node.Reduce { expr, init, update, .. } => reads[expr.raw] || reads[init.raw] || reads[update.raw],
+        Node.Foreach { expr, init, update, extract, .. } => {
+            if reads[expr.raw] || reads[init.raw] || reads[update.raw] { return true }
+            match extract {
+                Option.Some(node) => reads[node.raw],
+                Option.None => false,
+            }
+        },
+        Node.Assign { .. } | Node.Del { .. } => true,
+    }
+}
+
+/// Fixed-point precomputation of node_reads_dot for every node of the query.
+priv fn plan_reads_dot(ast: Ast) -> Vec<bool> {
+    let n: u64 = ast.nodes.len()
+    let reads: Vec<bool> = Vec.filled(n, false)
+    let changed: bool = true
+    while changed {
+        changed = false
+        let i: u64 = 0u64
+        while i < n {
+            let flag: bool = node_reads_dot(ast, NodeId { raw: i }, reads.view_of())
+            if !reads[i] && flag {
+                reads[i] = true
+                changed = true
+            }
+            i += 1u64
+        }
+    }
+    reads
+}
+
+@inline
+priv fn reads_dot_at(ast: Ast, id: NodeId) -> bool {
+    if id.raw < ast.reads_dot.len() { ast.reads_dot[id.raw] } else { true }
+}
+
+/// Whether any remaining continuation at or after at evaluates an expression that reads dot.
+priv fn conts_read_dot(ast: Ast, conts: Vec<Cont>, at: u64) -> bool {
+    let i: u64 = at
+    while i < conts.len() {
+        let cont: Cont = conts[i]
+        if cont.kind is .Step {
+            if reads_dot_at(ast, cont.id) { return true }
+        } else {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Precomputation for container-identity Eq/Ne comparisons (same_read_eq[node]).
+priv fn plan_same_read_eq(ast: Ast) -> Vec<bool> {
+    let n: u64 = ast.nodes.len()
+    let flags: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if ast.nodes[i] is Node.Binary { op, left, right } {
+            if (op is BinOp.Eq || op is BinOp.Ne) && compares_same_read(ast, op, left, right) {
+                flags[i] = true
+            }
+        }
+    }
+    flags
+}
+
+/// Evaluates `id` against an owned `input`, moving `input` (or sorting/reversing its buffer in
+/// place) when `id` consumes ownership instead of cloning.
+priv fn eval_borrowed_drop_owned(mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let err_opt: Option<Fault> = try {
+        eval_into(mut ast, id, input, mut out)?
+        Option.None
+    } catch { err => Option.Some(err) }
+    drop_value_iter(move input)
+    if err_opt is Option.Some(err) { fail err }
+}
+
+priv fn eval_limited_drop_owned(mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let holder = std.buf.one<Value>(move input)
+    defer { drain_buf_iter(mut holder) }
+    eval_limited_buf(mut ast, id, holder.get(0), .None, mut out)?
+}
+
+priv fn eval_owned_into(mut ast: Ast, id: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    if ast.flow[id.raw] is .Product {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    match ast.nodes[id.raw] {
+        Node.Identity => out.push(move input),
+        Node.Field { name, optional } => field_owned_into(move input, name, optional, mut out)?,
+        Node.Index { index, optional } => index_owned_into(move input, index, optional, mut out)?,
+        Node.Array { body: .Some(b) } => {
+            let items: buf<Value> = std.buf.new<Value>()
+            eval_owned_into(mut ast, b, move input, mut items)?
+            out.push(guard_container_depth(mut ast, Value.List { items }, 1)?)
+        },
+        Node.Object { entries } => object_owned_into(mut ast, entries, move input, mut out)?,
+        Node.If { .. } => eval_if_owned_into(mut ast, id, move input, mut out)?,
+        Node.Iterate { optional } => iterate_owned_into(move input, optional, mut out)?,
+        Node.Call { op, arg } => builtin_owned_into(mut ast, op, arg, move input, mut out)?,
+        Node.Call2 { op: .Setpath, a, b } => setpath_owned_into(mut ast, a, b, move input, mut out)?,
+        Node.Call2 { .. } | Node.Call3 { .. } | Node.Call4 { .. } => eval_borrowed_drop_owned(mut ast, id, move input, mut out)?,
+        Node.CallUser { func, holder, args } => eval_user_call_owned_into(mut ast, id, func, holder, args, move input, mut out)?,
+        Node.CallParam { holder, slot, .. } => eval_call_param_owned_into(mut ast, id, holder, slot, move input, mut out)?,
+        Node.Bind { expr, pattern, body } => eval_bind_owned_into(mut ast, id, expr, pattern, body, move input, mut out)?,
+        Node.Try { body, handler } => eval_try_owned_into(mut ast, id, body, handler, move input, mut out)?,
+        Node.Assign { path, op, rhs } => eval_assign_owned_into(mut ast, path, op, rhs, move input, mut out)?,
+        Node.Del { path } => eval_del_owned_into(mut ast, path, move input, mut out)?,
+        Node.Binary { op: .Add, left, .. } => {
+            let keep_borrowed = match ast.nodes[left.raw] {
+                .Identity => !(input is .List | .Object | .Str),
+                .Literal | .Var | .EnvVar => true,
+                .Field | .Index => !(input is .List | .Object),
+                _ => false,
+            }
+            if keep_borrowed {
+                eval_borrowed_drop_owned(mut ast, id, move input, mut out)?
+                return
+            }
+            eval_bin_owned_into(mut ast, .Add, id, move input, mut out)?
+        },
+        Node.Binary { op: .Mul, left, right }
+            if input is .Object && mul_chain_starts_at_dot(ast, left) =>
+        {
+            if ast.nodes[left.raw] is .Identity
+                && ast.nodes[right.raw] is .Literal | .Var | .EnvVar
+            {
+                out.push(mul_owned_direct(ast, move input, right)?)
+                return
+            }
+            if mul_keeps_borrowed(ast, left, right, input)? {
+                eval_borrowed_drop_owned(mut ast, id, move input, mut out)?
+                return
+            }
+            eval_bin_owned_into(mut ast, .Mul, id, move input, mut out)?
+        },
+        Node.Pipe { left, right } => {
+            if multiple(ast.flow, id) {
+                eval_limited_drop_owned(mut ast, id, move input, mut out)?
+                return
+            }
+            if !(ast.nodes[left.raw] is Node.Pipe) && !(ast.nodes[right.raw] is Node.Pipe) {
+                if ast.nodes[left.raw] is Node.Identity {
+                    eval_owned_into(mut ast, right, move input, mut out)?
+                    return
+                }
+                if wants_owned_step(mut ast, left) && !(!ast.effects && is_fused_pipe_pair(ast, left, right)) {
+                    let firsts: buf<Value> = std.buf.new<Value>()
+                    eval_owned_into(mut ast, left, move input, mut firsts)?
+                    drain_step(mut ast, right, move firsts, mut out)?
+                    return
+                }
+                let err_opt: Option<Fault> = try {
+                    eval_pipe_pair(mut ast, left, right, input, mut out)?
+                    Option.None
+                } catch { err => Option.Some(err) }
+                drop_value_iter(move input)
+                if err_opt is Option.Some(err) { fail err }
+                return
+            }
+            let steps: Vec<NodeId> = flatten_pipe(ast, id)
+            eval_pipe_steps_owned_into(mut ast, steps.view_of(), move input, mut out)?
+        },
+        _ => eval_borrowed_drop_owned(mut ast, id, move input, mut out)?,
+    }
+}
+
+@derive(Copy)
+priv enum OwnedBinOp { Add, Mul }
+
+@derive(Copy)
+priv enum OwnedRhs { Pooled(Span), Direct(NodeId) }
+
+/// Whether `id` is a frame-pure atom whose borrowed value always fails as the RHS of `op`
+/// against an `.Object` LHS. Caller ensures `input is .Object`.
+priv fn is_borrowed_obj_rhs_mismatch(
+    ast: Ast,
+    op: OwnedBinOp,
+    id: NodeId,
+    input: Value,
+) -> bool fails { Fault } {
+    if !lhs_atom_frame_pure(ast, id) { return false }
+    // `with_borrowed_atom` returns `Option<Value>`; `.Some(.Null)` encodes `true`.
+    with_borrowed_atom(ast, id, input) { rv =>
+        let ok = match op {
+            .Mul => rv is .Object,
+            .Add => rv is .Object | .Null,
+        }
+        if ok { .None } else { .Some(.Null) }
+    }? is .Some
+}
+
+/// Whether a depth-1 or depth-2 `.Mul` node rooted at `.` should stay on [[eval_binary_node_one]]
+/// so a mismatched `.Field` RHS, an inner `.Add` mismatch, or an inner `.Mul` mismatch beneath an
+/// outer `.`/`.Field` RHS (which aliases `input`) is rejected without cloning. Direct `.Mul`
+/// atoms are borrowed by [[mul_owned_direct]] instead.
+priv fn mul_keeps_borrowed(
+    ast: Ast,
+    left: NodeId,
+    right: NodeId,
+    input: Value,
+) -> bool fails { Fault } {
+    match ast.nodes[left.raw] {
+        .Identity => ast.nodes[right.raw] is .Field
+            && is_borrowed_obj_rhs_mismatch(ast, .Mul, right, input)?,
+        .Binary { op: inner_op, left: ll, right: inner_r } if ast.nodes[ll.raw] is .Identity => {
+            if ast.nodes[right.raw] is .Field
+                && is_borrowed_obj_rhs_mismatch(ast, .Mul, right, input)?
+            {
+                return true
+            }
+            match inner_op {
+                .Add => is_borrowed_obj_rhs_mismatch(ast, .Add, inner_r, input)?,
+                .Mul => (ast.nodes[inner_r.raw] is .Field
+                    || ast.nodes[right.raw] is .Identity | .Field)
+                    && is_borrowed_obj_rhs_mismatch(ast, .Mul, inner_r, input)?,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Multiplies an owned `a` by a borrowed direct atom (`.Literal`, `.Var`, `.EnvVar`) without
+/// cloning the atom.
+priv fn mul_owned_direct(ast: Ast, move a: Value, id: NodeId) -> Value fails { Fault } {
+    let slot = move a
+    let got = with_borrowed_atom(ast, id, .Null) { rv =>
+        .Some(value_mul_owned_borrowed(std.mem.replace(mut slot, .Null), rv)?)
+    }?
+    match move got {
+        .Some(res) => move res,
+        .None => fail runtime("internal: direct mul atom yielded empty"),
+    }
+}
+
+/// Lazily records prior single-value `r_pool` entries once a chain needs `r_steps`.
+priv fn backfill_pooled(mut r_steps: Vec<OwnedRhs>, count: u64) {
+    if r_steps.is_empty() {
+        for i in 0..count { r_steps.push(.Pooled(Span { start: i, end: i + 1 })) }
+    }
+}
+
+/// Whether `id` is a direct atom (`.Literal`, `.Var`, `.EnvVar`) holding a non-empty container
+/// or non-SSO string or number (`> 23` bytes), so deferring it borrows instead of cloning.
+priv fn is_heap_direct_rhs(ast: Ast, id: NodeId) -> bool fails { Fault } {
+    if !(ast.nodes[id.raw] is .Literal | .Var | .EnvVar) { return false }
+    // `with_borrowed_atom` returns `Option<Value>`; `.Some(.Null)` encodes `true`.
+    with_borrowed_atom(ast, id, .Null) { rv =>
+        let heap = match rv {
+            .Object(JsonObj { keys, .. }) => keys.len() > 0,
+            .List { items } => items.len() > 0,
+            .Str { value } => value.len() > 23,
+            .Number { value } => value.text.len() > 23,
+            .Null | .Bool => false,
+        }
+        if heap { .Some(.Null) } else { .None }
+    }? is .Some
+}
+
+/// Folds single-valued `.Add` or `.Mul` RHS steps inner-to-outer into `seed`, keeping `match op`
+/// hoisted when `r_steps` is empty and borrowing deferred `.Mul` direct atoms via
+/// [[mul_owned_direct]].
+@inline
+priv fn fold_single_bin_rhs(
+    ast: Ast,
+    op: OwnedBinOp,
+    move seed: Value,
+    mut r_pool: buf<Value>,
+    r_steps: [OwnedRhs],
+) -> Value fails { Fault } {
+    let acc = move seed
+    if r_steps.is_empty() {
+        match op {
+            .Add => while r_pool.len() > 0 { acc = value_add_owned(move acc, r_pool.pop())? },
+            .Mul => while r_pool.len() > 0 { acc = value_mul_owned(move acc, r_pool.pop())? },
+        }
+        return move acc
+    }
+    // `all_single && !r_steps.is_empty()` only holds when a `.Mul` step pushed `.Direct`.
+    let k = r_steps.len()
+    while k > 0 {
+        k -= 1
+        acc = match r_steps[k] {
+            .Pooled => value_mul_owned(move acc, r_pool.pop())?,
+            .Direct(id) => mul_owned_direct(ast, move acc, id)?,
+        }
+    }
+    move acc
+}
+
+/// Evaluates a left-nested `.Add` or `.Mul` chain against an owned `input` in O(1) call stack.
+/// Right operands run outer-to-inner against borrowed `input` (matching jq's RHS-outer order and
+/// returning early on `empty`), except on `.Mul` chains a heap-backed direct atom (`.Literal`,
+/// `.Var`, `.EnvVar`) is deferred and merged or rejected while borrowed in [[fold_single_bin_rhs]].
+/// `input` then moves into the base `left` once, and the fold loop combines inner-to-outer so
+/// container appends and merges reuse buffers.
+priv fn eval_bin_owned_into(
+    mut ast: Ast,
+    op: OwnedBinOp,
+    start: NodeId,
+    move input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let r_pool = std.buf.new<Value>()
+    defer { drain_buf_iter(mut r_pool) }
+    let r_steps: Vec<OwnedRhs> = []
+    let all_single = true
+    let cur = start
+    loop {
+        let .Binary { op: node_op, left, right } = ast.nodes[cur.raw] else { break }
+        let same_op = match op { .Add => node_op is .Add, .Mul => node_op is .Mul }
+        if !same_op || ast.flow[cur.raw] is .Product { break }
+        let s = r_pool.len()
+        if op is .Mul && is_heap_direct_rhs(ast, right)? {
+            backfill_pooled(mut r_steps, s)
+            r_steps.push(.Direct(right))
+            cur = left
+            continue
+        }
+        try { eval_into(mut ast, right, input, mut r_pool)? } catch {
+            err => { drop_value_iter(move input); fail err },
+        }
+        let e = r_pool.len()
+        if e == s {
+            drop_value_iter(move input)
+            return
+        }
+        if e - s != 1 || !r_steps.is_empty() {
+            backfill_pooled(mut r_steps, s)
+            if e - s != 1 { all_single = false }
+            r_steps.push(.Pooled(Span { start: s, end: e }))
+        }
+        cur = left
+    }
+    if all_single && ast.nodes[cur.raw] is .Identity {
+        out.push(fold_single_bin_rhs(ast, op, move input, mut r_pool, r_steps.view_of())?)
+        return
+    }
+    let lefts = std.buf.new<Value>()
+    defer { drain_buf_iter(mut lefts) }
+    eval_owned_into(mut ast, cur, move input, mut lefts)?
+    if lefts.len() == 0 { return }
+    if all_single && lefts.len() == 1 {
+        out.push(fold_single_bin_rhs(ast, op, lefts.pop(), mut r_pool, r_steps.view_of())?)
+        return
+    }
+    // Defensive fallback matching eval_strict_chain_into if a non-.Product node yields >1 value.
+    backfill_pooled(mut r_steps, r_pool.len())
+    let bin_op: BinOp = match op { .Add => .Add, .Mul => .Mul }
+    let k = r_steps.len()
+    while k > 0 {
+        k -= 1
+        let sp = match r_steps[k] {
+            .Pooled(span) => span,
+            .Direct(id) => {
+                let s = r_pool.len()
+                r_pool.push(read_direct(ast, id)?)
+                Span { start: s, end: s + 1 }
+            },
+        }
+        if k == 0 {
+            apply_strict_span_into(bin_op, lefts, r_pool, sp, mut out)?
+            return
+        }
+        let next = std.buf.new<Value>()
+        try { apply_strict_span_into(bin_op, lefts, r_pool, sp, mut next)? } catch {
+            err => { drain_buf_iter(mut next); fail err },
+        }
+        drain_buf_iter(mut lefts)
+        lefts = next
+    }
+}
+
+/// Whether descending left through non-`.Product` `.Add`/`.Mul` nodes from `start` reaches `.`.
+@inline
+priv fn mul_chain_starts_at_dot(ast: Ast, start: NodeId) -> bool {
+    let cur = start
+    loop {
+        match ast.nodes[cur.raw] {
+            .Identity => return true,
+            .Binary { op: .Add | .Mul, left, .. } if !(ast.flow[cur.raw] is .Product) => {
+                cur = left
+            },
+            _ => return false,
+        }
+    }
+}
+
+priv fn eval_if_owned_into(mut ast: Ast, start: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let cur: NodeId = start
+    loop {
+        match ast.nodes[cur.raw] {
+            .If { cond, then, els } if !(ast.flow[cur.raw] is .Product) => {
+                let conds: buf<Value> = std.buf.new<Value>()
+                defer { drain_buf_iter(mut conds) }
+                try { eval_into(mut ast, cond, input, mut conds)? } catch {
+                    err => { drop_value_iter(move input); fail err },
+                }
+                if conds.len() == 0 {
+                    drop_value_iter(move input)
+                    return
+                }
+                if conds.len() == 1 {
+                    cur = if truthy(conds.get(0)) { then } else { els }
+                    continue
+                }
+                let last: u64 = conds.len() - 1
+                for i in 0..last {
+                    let branch: NodeId = if truthy(conds.get(i)) { then } else { els }
+                    try { eval_into(mut ast, branch, input, mut out)? } catch {
+                        err => { drop_value_iter(move input); fail err },
+                    }
+                }
+                cur = if truthy(conds.get(last)) { then } else { els }
+            },
+            _ => {
+                eval_owned_into(mut ast, cur, move input, mut out)?
+                return
+            },
+        }
+    }
+}
+
+priv fn eval_bind_owned_into(
+    mut ast: Ast, id: NodeId, expr: NodeId, pattern: Pattern, body: NodeId,
+    move input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if ast.nodes[expr.raw] is Node.Identity && pattern is Pattern.Var { slot } {
+        let prev = ast.cur
+        if !reads_dot_at(ast, body) {
+            let frame = push_frame(mut ast, prev, single_var_frame_owned(slot, move input), [])
+            defer { pop_frame(mut ast, frame, prev) }
+            eval_owned_into(mut ast, body, .Null, mut out)?
+            return
+        }
+        let memo_mark: u64 = ast.bind_memo.len()
+        defer { ast.bind_memo.truncate(memo_mark) }
+        let vars = bind_id_vars(mut ast, slot, body, input)
+        let frame = push_frame(mut ast, prev, move vars, [])
+        defer { pop_frame(mut ast, frame, prev) }
+        eval_owned_into(mut ast, body, move input, mut out)?
+        return
+    }
+    let .Var { slot } = pattern else {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    if multiple(ast.flow, expr) {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    let vals: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut vals) }
+    try { eval_into(mut ast, expr, input, mut vals)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    if vals.len() == 0 {
+        drop_value_iter(move input)
+        return
+    }
+    let prev = ast.cur
+    let frame = push_frame(mut ast, prev, single_var_frame_owned(slot, vals.pop()), [])
+    defer { pop_frame(mut ast, frame, prev) }
+    eval_owned_into(mut ast, body, move input, mut out)?
+}
+
+priv fn eval_try_owned_into(
+    mut ast: Ast, id: NodeId, body: NodeId, handler: Option<NodeId>,
+    move input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if multiple(ast.flow, id) {
+        eval_limited_drop_owned(mut ast, id, move input, mut out)?
+        return
+    }
+    let caught: Option<str> = try {
+        eval_owned_into(mut ast, body, move input, mut out)?;
+        .None
+    } catch {
+        Fault { kind: FaultKind.Runtime, msg, .. } => .Some(msg.clone()),
+        other => fail other,
+    }
+    if caught is .Some(err_msg) {
+        let payload: Option<Value> = take_error_value(mut ast)
+        if handler is .Some(h) {
+            let arg: Value = match move payload {
+                Option.Some(v) => move v,
+                Option.None => Value.Str { value: err_msg },
+            }
+            eval_owned_into(mut ast, h, move arg, mut out)?
+        } else if payload is .Some(v) {
+            drop_value_iter(move v)
+        }
+    }
+}
+
+priv fn is_fused_count_step(ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Call { op: .Map, arg: .Some(_) } => true,
+        Node.Array { .. } => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn is_fused_pipe_pair(ast: Ast, left: NodeId, right: NodeId) -> bool {
+    (is_fused_count_step(ast, left) && is_length_call(ast, right)) || is_fused_array_add(ast, left, right)
+}
+
+priv fn wants_owned_step(mut ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Call { op: .Sort | .Unique | .Reverse | .Values, arg: .None } => true,
+        Node.Call { op: .Map | .MapValues | .Walk | .SortBy | .UniqueBy | .GroupBy, arg: .Some(_) } => true,
+        Node.Assign { .. } | Node.Del { .. } => true,
+        Node.CallUser { .. } | Node.CallParam { .. } => true,
+        Node.Bind { .. } | Node.If { .. } | Node.Try { .. } => true,
+        Node.Object { .. } | Node.Array { body: .Some(_) } => true,
+        Node.Binary { op: .Add, .. } => true,
+        Node.Binary { op: .Mul, left, .. } => mul_chain_starts_at_dot(ast, left),
+        _ => false,
+    }
+}
+
+/// Evaluates a pre-flattened reverse-order pipe chain against an owned input.
+priv fn eval_pipe_steps_owned_into(
+    mut ast: Ast,
+    steps: [NodeId],
+    move input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if steps.len == 0u64 { out.push(move input); return }
+    if steps.len == 1u64 { eval_owned_into(mut ast, steps[0u64], move input, mut out)?; return }
+    let top: u64 = steps.len - 1u64
+    if wants_owned_step(mut ast, steps[top])
+        && !(!ast.effects && is_fused_pipe_pair(ast, steps[top], steps[top - 1]))
+    {
+        let current: buf<Value> = std.buf.new<Value>()
+        eval_owned_into(mut ast, steps[top], move input, mut current)?
+        eval_pipe_tail(mut ast, steps, top - 1u64, move current, mut out)?
+        return
+    }
+    let err_opt: Option<Fault> = try {
+        eval_pipe_slice(mut ast, steps, top, 0u64, input, mut out)?
+        Option.None
+    } catch { err => Option.Some(err) }
+    drop_value_iter(move input)
+    if err_opt is Option.Some(err) { fail err }
+}
+
+/// One node of the query, run against one owned input, answering every value it makes in order.
+priv fn eval(mut ast: Ast, id: NodeId, move input: Value) -> buf<Value> needs { QueryHost } fails { Fault } {
+    let decoded = check_owned_depth_tracked(mut ast, move input, MAX_TREE_DEPTH)?
+    let out: buf<Value> = std.buf.new<Value>()
+    eval_owned_into(mut ast, id, move decoded, mut out)?
+    out
+}
+
+/// A computed key is checked only once its value exists. For example,
+/// `{(.): empty}` on null emits nothing, and the key never faults.
+priv fn insert_field(mut row: ObjAccum, key: Value, move value: Value) fails { Fault } {
+    let .Str(name) = key else { fail runtime("Cannot use ${describe(key)} as object key") }
+    row.set(name, move value)
+}
+
+priv fn fixed_field(
+    mut ast: Ast, entry: Entry, input: Value, mut row: ObjAccum,
+) -> bool needs { QueryHost } fails { Fault } {
+    if entry.key is .Name { text } && !multiple(ast.flow, entry.value) && row.keys.len() < OBJ_MAP_THRESHOLD && (row.keys.len() == 0u64 || row.find_pos(text) is .None) {
+        let before = row.values.len()
+        eval_into(mut ast, entry.value, input, mut row.values)?
+        if row.values.len() == before { return false }
+        row.keys.push(text.clone())
+        return true
+    }
+    let key = std.buf.new<Value>()
+    if entry.key is .Expr { node } {
+        eval_into(mut ast, node, input, mut key)?
+        if key.len() == 0 { return false }
+    }
+    let value = std.buf.new<Value>()
+    eval_into(mut ast, entry.value, input, mut value)?
+    if value.len() == 0 { return false }
+    match entry.key {
+        .Name { text } => row.set(text, value.pop()),
+        .Expr => insert_field(mut row, key.get(0), value.pop())?,
+    }
+    true
+}
+
+priv fn object_into(
+    mut ast: Ast, entries: Vec<Entry>, input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let row = ObjAccum.new()
+    if entries.len() > 0u64 { row.keys.reserve(entries.len()); row.values.reserve(entries.len()) }
+    for entry in entries {
+        if !fixed_field(mut ast, entry, input, mut row)? { return }
+    }
+    out.push(guard_container_depth(mut ast, row.into_value(), 1)?)
+}
+
+/// Moves `input` into the sole non-`input_free` entry value so `reduce ... ({}; {a: .})` stays
+/// O(1) per step instead of cloning the growing accumulator.
+priv fn object_owned_into(
+    mut ast: Ast, entries: Vec<Entry>, move input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let uses_input = 0u64
+    for entry in entries {
+        if entry.key is .Expr { node } && !input_free(ast, node) {
+            object_into(mut ast, entries, input, mut out)?
+            return
+        }
+        if !input_free(ast, entry.value) { uses_input += 1 }
+    }
+    if uses_input > 1 {
+        object_into(mut ast, entries, input, mut out)?
+        return
+    }
+    let carried: Option<Value> = .Some(move input)
+    let row = ObjAccum.new()
+    if entries.len() > 0u64 { row.keys.reserve(entries.len()); row.values.reserve(entries.len()) }
+    for entry in entries {
+        let key = std.buf.new<Value>()
+        if entry.key is .Expr { node } {
+            eval_into(mut ast, node, .Null, mut key)?
+            if key.len() == 0 {
+                if carried is .Some(rem) { drop_value_iter(move rem) }
+                return
+            }
+        }
+        let value = std.buf.new<Value>()
+        if input_free(ast, entry.value) {
+            eval_into(mut ast, entry.value, .Null, mut value)?
+        } else {
+            let .Some(owned_in) = move carried else { fail runtime("internal: missing owned input") }
+            carried = .None
+            eval_owned_into(mut ast, entry.value, move owned_in, mut value)?
+        }
+        if value.len() == 0 {
+            if carried is .Some(rem) { drop_value_iter(move rem) }
+            return
+        }
+        match entry.key {
+            .Name { text } => row.set(text, value.pop()),
+            .Expr => insert_field(mut row, key.get(0), value.pop())?,
+        }
+    }
+    if carried is .Some(rem) { drop_value_iter(move rem) }
+    out.push(guard_container_depth(mut ast, row.into_value(), 1)?)
+}

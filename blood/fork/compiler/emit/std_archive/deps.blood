@@ -1,0 +1,396 @@
+/// LLVM IR symbol definition/reference scanning, bucket dependency closure, and per-member
+/// link-dependency resolution for `std_archive.blood` (`std_archive_resolve_member_deps`).
+namespace blood.emit;
+
+priv fn std_archive_sorted_u32_set(s: Set<u32>, exclude: Option<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for v in s.items_view() {
+        if exclude is Option.Some(ex) && v == ex { continue }
+        out.push(v)
+    }
+    out.sort()
+    out
+}
+
+priv fn std_archive_close_bucket_deps(
+    mut fn_deps: Vec<Set<u32>>,
+    bucket_edges: Vec<Vec<u32>>,
+) {
+    let n = fn_deps.len()
+    let changed = true
+    while changed {
+        changed = false
+        for i: u64 in 0..n {
+            for j in bucket_edges[i] {
+                let ju = j.to_u64()
+                if ju >= n || ju == i { continue }
+                let add: Vec<u32> = [v for v in fn_deps[ju].items_view()]
+                for v in add {
+                    if fn_deps[i].insert(v) { changed = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn std_archive_skip_hws(text: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = text.byte(i)
+        if b != 32u8 && b != 9u8 && b != 13u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn std_archive_skip_parens(text: str, start: u64, end: u64) -> u64 {
+    if start >= end || text.byte(start) != 40u8 { return start }
+    let i = start + 1u64
+    let depth: u64 = 1u64
+    let quoted = false
+    while i < end && depth > 0u64 {
+        let b = text.byte(i)
+        if quoted {
+            if b == 92u8 && i + 1u64 < end && text.byte(i + 1u64) != 10u8 { i += 2u64; continue }
+            if b == 34u8 { quoted = false }
+        } else if b == 34u8 {
+            quoted = true
+        } else if b == 40u8 {
+            depth += 1u64
+        } else if b == 41u8 {
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn std_archive_is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+priv fn std_archive_is_global_modifier(w: str) -> bool {
+    w == "external" || w == "extern_weak" || w == "available_externally"
+        || w == "internal" || w == "private" || w == "appending"
+        || w == "common" || w == "linkonce" || w == "linkonce_odr"
+        || w == "weak" || w == "weak_odr"
+        || w == "default" || w == "hidden" || w == "protected"
+        || w == "dllimport" || w == "dllexport"
+        || w == "dso_local" || w == "dso_preemptable"
+        || w == "thread_local" || w == "local_unnamed_addr" || w == "unnamed_addr"
+        || w == "addrspace" || w == "externally_initialized" || w == "code_model"
+}
+
+/// Normalize an LLVM global symbol token `text[start..end]` (starting with `@`) by stripping `@`
+/// and optional quotes, decoding LLVM `\XX` hex escapes and `\\`. Allocates only when escapes are
+/// present; otherwise returns `Option.None` so callers borrow `text[lo..hi]` directly.
+priv fn std_archive_ir_sym_span(text: str, start: u64, end: u64) -> (u64, u64, Option<str>) {
+    if end <= start + 1u64 { return (end, end, Option.None) }
+    if text.byte(start + 1u64) != 34u8 {
+        return (start + 1u64, end, Option.None)
+    }
+    if end < start + 3u64 || text.byte(end - 1u64) != 34u8 {
+        return (end, end, Option.None)
+    }
+    let lo = start + 2u64
+    let hi = end - 1u64
+    let has_esc = for k in lo..hi { if text.byte(k) == 92u8 { break true } } else { false }
+    if !has_esc { return (lo, hi, Option.None) }
+    let bytes: Vec<u8> = Vec.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        let b = text.byte(i)
+        if b == 92u8 && i + 1u64 < hi {
+            if text.byte(i + 1u64) == 92u8 {
+                bytes.push(92u8)
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < hi {
+                if std.enc.hex_nibble(text.byte(i + 1u64)) is Option.Some(hn) {
+                    if std.enc.hex_nibble(text.byte(i + 2u64)) is Option.Some(ln) {
+                        bytes.push((hn << 4u8) | ln)
+                        i += 3u64
+                        continue
+                    }
+                }
+            }
+        }
+        bytes.push(b)
+        i += 1u64
+    }
+    let decoded = (try std.text.from_utf8_slice(bytes.view_of())).ok()
+    (lo, hi, decoded)
+}
+
+priv fn std_archive_record_ir_def(
+    sym: str,
+    mod_idx: u32,
+    is_local: bool,
+    mut local_defs: Set<str>,
+    mut sym_to_members: Map<str, Vec<u32>>,
+) {
+    if sym.len == 0u64 || sym.starts_with("llvm.") { return }
+    if !local_defs.insert_str_view(sym) || is_local { return }
+    let slot = sym_to_members.ensure_str(sym, Vec.new<u32>())
+    sym_to_members.push_at(slot, mod_idx)
+}
+
+priv fn std_archive_scan_ir_defs(
+    ir: str,
+    mod_idx: u32,
+    mut local_defs: Set<str>,
+    mut sym_to_members: Map<str, Vec<u32>>,
+) {
+    let n = ir.len
+    let ls: u64 = 0u64
+    while ls < n {
+        let le = ls
+        while le < n && ir.byte(le) != 10u8 { le += 1u64 }
+        let p = std_archive_skip_hws(ir, ls, le)
+        if p + 7u64 < le && std.text.matches_at(ir, p, "define") && (ir.byte(p + 6u64) == 32u8 || ir.byte(p + 6u64) == 9u8) {
+            let k = p + 7u64
+            let is_local = false
+            let is_avail_ext = false
+            let brace_depth: u64 = 0u64
+            let quoted = false
+            while k < le {
+                let b = ir.byte(k)
+                if !quoted && b == 59u8 { break }
+                if quoted {
+                    if b == 92u8 && k + 1u64 < le { k += 2u64; continue }
+                    if b == 34u8 { quoted = false }
+                    k += 1u64
+                    continue
+                }
+                if b == 34u8 { quoted = true; k += 1u64; continue }
+                if b == 123u8 { brace_depth += 1u64; k += 1u64; continue }
+                if b == 125u8 {
+                    if brace_depth > 0u64 { brace_depth -= 1u64 }
+                    k += 1u64
+                    continue
+                }
+                if b == 40u8 {
+                    k = std_archive_skip_parens(ir, k, le)
+                    continue
+                }
+                if b == 37u8 {
+                    k = compiler.shard_token_end(ir, k)
+                    continue
+                }
+                if brace_depth == 0u64 && b == 64u8 {
+                    let end = compiler.shard_token_end(ir, k)
+                    if !is_avail_ext && end <= le {
+                        let (lo, hi, decoded) = std_archive_ir_sym_span(ir, k, end)
+                        match decoded {
+                            Option.Some(s) => std_archive_record_ir_def(s, mod_idx, is_local, mut local_defs, mut sym_to_members)
+                            Option.None => std_archive_record_ir_def(ir[lo..hi], mod_idx, is_local, mut local_defs, mut sym_to_members)
+                        }
+                    }
+                    break
+                }
+                if brace_depth == 0u64 && std_archive_is_word_byte(b) {
+                    let ws = k
+                    while k < le && std_archive_is_word_byte(ir.byte(k)) { k += 1u64 }
+                    let w = ir[ws..k]
+                    if w == "internal" || w == "private" { is_local = true }
+                    else if w == "available_externally" { is_avail_ext = true }
+                    continue
+                }
+                k += 1u64
+            }
+        } else if p < le && ir.byte(p) == 64u8 {
+            let end = compiler.shard_token_end(ir, p)
+            if end <= le {
+                let q = std_archive_skip_hws(ir, end, le)
+                if q < le && ir.byte(q) == 61u8 {
+                    let k = std_archive_skip_hws(ir, q + 1u64, le)
+                    let is_extern = false
+                    let is_local = false
+                    let is_def_kw = false
+                    while k < le && std_archive_is_word_byte(ir.byte(k)) {
+                        let ws = k
+                        while k < le && std_archive_is_word_byte(ir.byte(k)) { k += 1u64 }
+                        let w = ir[ws..k]
+                        if w == "external" || w == "extern_weak" || w == "available_externally" || w == "dllimport" {
+                            is_extern = true
+                        } else if w == "internal" || w == "private" || w == "appending" {
+                            is_local = true
+                        } else if w == "global" || w == "constant" || w == "alias" || w == "ifunc" {
+                            is_def_kw = true
+                            break
+                        } else if !std_archive_is_global_modifier(w) {
+                            break
+                        }
+                        if k < le && ir.byte(k) == 40u8 { k = std_archive_skip_parens(ir, k, le) }
+                        k = std_archive_skip_hws(ir, k, le)
+                    }
+                    if is_def_kw && !is_extern {
+                        let (lo, hi, decoded) = std_archive_ir_sym_span(ir, p, end)
+                        match decoded {
+                            Option.Some(s) => std_archive_record_ir_def(s, mod_idx, is_local, mut local_defs, mut sym_to_members)
+                            Option.None => std_archive_record_ir_def(ir[lo..hi], mod_idx, is_local, mut local_defs, mut sym_to_members)
+                        }
+                    }
+                }
+            }
+        }
+        ls = if le < n { le + 1u64 } else { n }
+    }
+}
+
+priv fn std_archive_record_ir_ref(
+    sym: str,
+    self_u: u32,
+    local_defs: Set<str>,
+    sym_to_members: Map<str, Vec<u32>>,
+    mut adj: Set<u32>,
+) {
+    if sym.len == 0u64 || sym.starts_with("llvm.") || local_defs.contains(sym) { return }
+    if sym_to_members.get_view(sym) is Option.Some(providers) {
+        for target in providers.view_of() {
+            if target != self_u { let _ = adj.insert(target) }
+        }
+    }
+}
+
+priv fn std_archive_scan_ir_refs(
+    ir: str,
+    self_u: u32,
+    local_defs: Set<str>,
+    sym_to_members: Map<str, Vec<u32>>,
+    mut adj: Set<u32>,
+) {
+    let n = ir.len
+    let i: u64 = 0u64
+    let quoted = false
+    let comment = false
+    while i < n {
+        let b = ir.byte(i)
+        if b == 10u8 {
+            quoted = false
+            comment = false
+            i += 1u64
+            continue
+        }
+        if comment {
+            i += 1u64
+            continue
+        }
+        if quoted {
+            if b == 92u8 && i + 1u64 < n && ir.byte(i + 1u64) != 10u8 {
+                i += 2u64
+                continue
+            }
+            if b == 34u8 { quoted = false }
+            i += 1u64
+            continue
+        }
+        if b == 59u8 {
+            comment = true
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            quoted = true
+            i += 1u64
+            continue
+        }
+        if b == 64u8 {
+            let end = compiler.shard_token_end(ir, i)
+            let (lo, hi, decoded) = std_archive_ir_sym_span(ir, i, end)
+            match decoded {
+                Option.Some(s) => std_archive_record_ir_ref(s, self_u, local_defs, sym_to_members, mut adj)
+                Option.None => std_archive_record_ir_ref(ir[lo..hi], self_u, local_defs, sym_to_members, mut adj)
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// Resolve a structured `CalleeEdge.Runtime { sym }` edge through `RT_HELPERS` and
+/// `rt_member_by_name`. If `sym` is outside `RT_HELPERS`, conservatively depend on every archived
+/// runtime member (`!= self_m`) so an unknown runtime edge cannot be dropped.
+priv fn std_archive_add_runtime_callee_dep(
+    mut deps: Set<u32>,
+    self_m: u32,
+    sym: u16,
+    rt_member_by_name: Map<str, u32>,
+) {
+    let idx = sym.to_u64()
+    if idx < blood.link.RT_HELPERS.len {
+        if rt_member_by_name.lookup(blood.link.RT_HELPERS[idx].name) is Option.Some(q) && q != self_m {
+            let _ = deps.insert(q)
+        }
+        return
+    }
+    for q in rt_member_by_name.values_view() {
+        if q != self_m { let _ = deps.insert(q) }
+    }
+}
+
+/// Compute sorted, deduplicated per-`fn`-member dependency lists by combining `seed_fn_deps`
+/// (structured call/ref edges) with external `@` symbol references scanned from every rendered
+/// archive IR module (`modules[0..fn_count]` are strong `fn_XX.o` buckets; `modules[fn_count..]`
+/// are `weak_odr` `const_XX.o`, `glue_XX.o`, and `blame.o` members). Walks transitively through
+/// non-`fn` members and projects edges `fn_p -> fn_m` (`m != p`); `plan_std_archive_filter` then
+/// closes `fn -> fn` edges via reverse-BFS.
+priv fn std_archive_resolve_member_deps(
+    fn_count: u64,
+    modules: Vec<(str, EmittedUnit)>,
+    seed_fn_deps: Vec<Set<u32>>,
+) -> Vec<Vec<u32>> {
+    let total = modules.len()
+    let nm = if fn_count < total { fn_count } else { total }
+    let local_defs: Vec<Set<str>> = [Set.new<str>() for _: u64 in 0..total]
+    let sym_to_members = Map.new<str, Vec<u32>>()
+    let dm: u64 = 0u64
+    for (_, unit) in modules {
+        std_archive_scan_ir_defs(unit.ir, dm.to_u32(), mut local_defs[dm], mut sym_to_members)
+        dm += 1u64
+    }
+    let adj: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..total]
+    for m: u64 in 0..nm {
+        if m < seed_fn_deps.len() {
+            let self_u = m.to_u32()
+            for q in seed_fn_deps[m].items_view() {
+                if q.to_u64() < nm && q != self_u { let _ = adj[m].insert(q) }
+            }
+        }
+    }
+    let rm: u64 = 0u64
+    for (_, unit) in modules {
+        std_archive_scan_ir_refs(unit.ir, rm.to_u32(), local_defs[rm], sym_to_members, mut adj[rm])
+        rm += 1u64
+    }
+    let out: Vec<Vec<u32>> = Vec.with_capacity(nm)
+    let aux_work = std.Worklist.with_capacity(if nm == 0u64 { 0u64 } else { total - nm })
+    for p: u64 in 0..nm {
+        let p_u = p.to_u32()
+        let reached = Set.new<u32>()
+        aux_work.clear()
+        for nxt in adj[p].items_view() {
+            let nu = nxt.to_u64()
+            if nu < nm {
+                if nxt != p_u { let _ = reached.insert(nxt) }
+            } else if nu < total {
+                let _ = aux_work.push(nu - nm)
+            }
+        }
+        while aux_work.pop() is Option.Some(ai) {
+            let cur = nm + ai
+            for nxt in adj[cur].items_view() {
+                let nu = nxt.to_u64()
+                if nu < nm {
+                    if nxt != p_u { let _ = reached.insert(nxt) }
+                } else if nu < total {
+                    let _ = aux_work.push(nu - nm)
+                }
+            }
+        }
+        out.push(std_archive_sorted_u32_set(reached, Option.Some(p_u)))
+    }
+    out
+}

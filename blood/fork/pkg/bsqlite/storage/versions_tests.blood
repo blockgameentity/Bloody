@@ -1,0 +1,690 @@
+namespace bsqlite;
+
+// Spine witnesses for private versions. Bodies spill to a real
+// unlinked scratch file, so these run on SystemFs in a temporary directory.
+
+priv fn vt_pager(path: str, dir: str, frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(path, .Exclusive, dir)?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot(path)?)
+    p.files.main_rw = true
+    p.lease.guard = .Private
+    p.main_lock = .Exclusive
+    finish_open(mut p)?
+    limit_frames(mut p, frames)?
+    p.proof = .Closed(p.lease.id, p.snap.id)
+    p
+}
+
+priv fn vt_put(mut p: Pager, n: u32, at: u32, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let permit = permit_page(p, pg(n), .Existing)?
+    let w = writable(mut p, move permit)?
+    patch_page(mut p, move w, .Replace(at, bytes))?
+}
+
+priv fn vt_has(mut p: Pager, n: u32, at: VisibilityAt, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, pg(n), at, .Seek)?
+    page_view(p, t)?[8..8 + want.len].eq(want)
+}
+
+priv fn vt_head(mut p: Pager, n: u32) -> VersionId needs { std.sys.Fs } fails { Error } {
+    let .Some(v) = head_of(mut p, pg(n))? else { fail Error.Corrupt }
+    v
+}
+
+priv fn vt_spilled(mut p: Pager, v: VersionId) -> Option<BodyId> needs { std.sys.Fs } fails { Error } {
+    match get_version(mut p.work, v)?.body {
+        .Spilled(b) => .Some(b)
+        .Resident(_) => .None
+    }
+}
+
+/// Fill all four frames with clean, nonadjacent committed pages.
+priv fn vt_flush(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    for n in [14u32, 17, 20, 23, 26] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
+}
+
+/// Consume a seal that must be empty; a real batch is aborted and reported.
+priv fn vt_noop(mut p: Pager) -> bool needs { std.sys.Fs } fails { Error } {
+    match seal(mut p)? {
+        .Some(batch) => {
+            abort_sealed(mut p, move batch)
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn vt_untouched(path: str, original: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let now = try { std.sys.Fs.read(path)? } catch { e => fail Error.Io }
+    let journal = try { std.sys.Fs.exists("$path-journal")? } catch { e => fail Error.Io }
+    let wal = try { std.sys.Fs.exists("$path-wal")? } catch { e => fail Error.Io }
+    now.view_of().eq(original) && !journal && !wal
+}
+
+test "versions cold records round-trip prior, next, spilled bodies and free spares; slot 0 is never a version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-cold")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(tmp)))
+        defer close_workspace(move w)
+        w.limits = WorkLimits { flat_keys: 8, hot_versions: 2, claim_blocks: 4, meta_tiles: 4 }
+        let store = VersionStore { tail: .None, used: 0, recycled: .None }
+        let ids: Vec<VersionId> = []
+        for i in 0..700 {
+            let n = VersionNode {
+                page: pg((i + 2).to_u32()), owner: LevelId { raw: (i % 7).to_u32() },
+                prior: if i == 0 { .None } else { .Some(ids[i - 1]) }, next: .None, body: .Resident(.None),
+            }
+            ids.push(add_version(mut w, mut store, n)?)
+        }
+        assert ids[0].raw == 1 && ids[1].raw == 2 && ids[2].raw == 4 && w.nodes.len() == 2
+        assert ids[128].raw == 130 && ids[129].raw == 132
+        let deep = get_version(mut w, ids[200])?
+        assert deep.page == pg(202) && deep.owner.raw == 4 && deep.prior == .Some(ids[199])
+        deep.body = .Spilled(BodyId { raw: 0x7fff_ffff_ffff_fffe })
+        deep.next = .Some(ids[3])
+        put_version(mut w, ids[200], deep)?
+        let again = get_version(mut w, ids[200])?
+        assert again.next == .Some(ids[3]) && again.body is .Spilled
+        recycle_version(mut w, mut store, ids[200])?
+        assert store.recycled == .Some(ids[200])
+        assert try { let _ = get_version(mut w, ids[200])?; false } catch { e => e is .Corrupt }
+        let reborn = add_version(mut w, mut store, VersionNode {
+            page: pg(9), owner: LevelId { raw: 0 }, prior: .None, next: .None, body: .Resident(.None),
+        })?
+        assert reborn == ids[200] && store.recycled is .None
+        let .Resident(spare) = get_version(mut w, reborn)?.body else { fail Error.Corrupt }
+        assert spare == .Some(BodyId { raw: 0x7fff_ffff_ffff_fffe })
+        assert try { let _ = get_version(mut w, VersionId { raw: 3 })?; false } catch { e => e is .Corrupt }
+        assert w.io.tile_writes > 0 && w.io.tile_reads > 0
+        vs_drop_tiles(mut w, mut store)?
+        assert store.tail is .None
+    }
+}
+
+test "versions hot fork, reuse and ROLLBACK leave the committed snapshot and every durable name untouched" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-fork")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(30)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        assert p.phase is .Editing && current_head(p) == p.snap.head
+        vt_put(mut p, 3, 8, b"AAAA")?
+        vt_put(mut p, 3, 12, b"BBBB")?
+        assert p.work.nodes.len() == 1 && p.edits.heads.count == 1
+        assert vt_has(mut p, 3, .Current, b"AAAABBBB")? && vt_has(mut p, 3, .Committed, b"\x00\x00\x00\x00")?
+        assert resolve(mut p, pg(3), .Current)? is .Private && resolve(mut p, pg(3), .Committed)? is .Main
+        abort(mut p)?
+        assert p.phase is .Snapshot && p.edits.live is .None && p.edits.heads.count == 0
+        assert p.work.nodes.len() == 0 && p.work.body_high == 0 && p.edits.levels.len() == 0
+        assert vt_has(mut p, 3, .Current, b"\x00\x00\x00\x00")?
+        assert vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+test "versions spill keeps the sole private body in the private file and faults it back verified" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(30)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        for n in 2..10 {
+            let mark = std.bytes.Bytes.zeroed(4)
+            mark.put_u32_le(0, (n * 1111).to_u32().swap_bytes())
+            vt_put(mut p, n.to_u32(), 8, mark.view_of())?
+        }
+        assert p.work.io.body_writes >= 4 && p.pool.frames.len() == 4
+        assert p.work.bodies is .Some(f) && p.files.main is .Some(m) && f.id != m.id
+        for n in [9u64, 2, 5, 3, 8] {
+            let t = fetch(mut p, pg(n.to_u32()), .Current, .Seek)?
+            assert be32(page_view(p, t)?, 8)? == (n * 1111).to_u32() && be32(page_view(p, t)?, 0)? == n.to_u32()
+        }
+        assert p.work.io.body_reads >= 4
+        assert vt_untouched("$dir/db", original.view_of())?
+        abort(mut p)?
+        assert vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+priv fn vt_restart(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    abort(mut p)?
+    begin(mut p, .Explicit)?
+}
+
+test "P03 stale read tickets, write tickets and permits never revive after ROLLBACK TO, RELEASE or a no-op seal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$dir/db", numbered_pages(30)?)?
+        let p = vt_pager("$dir/db", dir, 8)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        let a = push_mark(mut p, .Named("a"))?
+        vt_put(mut p, 2, 8, b"1111")?
+        let old = fetch(mut p, pg(2), .Current, .Seek)?
+        let v = vt_head(mut p, 2)?
+        rollback_to(mut p, a)?
+        assert stale_ticket(p, old) && head_of(mut p, pg(2))? is .None
+        vt_put(mut p, 2, 8, b"2222")?
+        let fresh = fetch(mut p, pg(2), .Current, .Seek)?
+        assert vt_head(mut p, 2)? == v && fresh.tag == old.tag && stale_ticket(p, old)
+        let permit = permit_page(p, pg(4), .Existing)?
+        let bumped = try vt_put(mut p, 5, 8, b"5555")
+        let refused = try {
+            let w = writable(mut p, move permit)?
+            abort_write(mut p, move w)
+            false
+        } catch { e => e is .Corrupt }
+        assert bumped is .Ok && refused && p.phase is .Editing
+        let b = push_mark(mut p, .Named("b"))?
+        vt_put(mut p, 2, 8, b"3333")?
+        let child = fetch(mut p, pg(2), .Current, .Seek)?
+        assert release_to(mut p, b)? is .Continue
+        assert stale_ticket(p, child) && vt_has(mut p, 2, .Current, b"3333")?
+        abort(mut p)?
+        assert stale_ticket(p, fresh)
+        begin(mut p, .Auto)?
+        assert vt_noop(mut p)?
+        assert p.phase is .Snapshot && p.edits.levels.len() == 0
+        begin(mut p, .Explicit)?
+        let held = writable(mut p, permit_page(p, pg(6), .Existing)?)?
+        let ready = try vt_restart(mut p)
+        let refused = try { patch_page(mut p, move held, .Replace(8, b"9999"))?; false } catch { e => e is .Corrupt }
+        assert ready is .Ok && refused && p.phase is .Poisoned
+        assert try { let _ = fetch(mut p, pg(6), .Current, .Seek)?; false } catch { e => e is .Io }
+    }
+}
+
+test "P03 RELEASE moves a spilled child into its spilled parent with zero body I/O and the same locator" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-release")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(30)?
+        for hot in [8u32, 1] {
+            std.sys.Fs.write("$dir/db", numbered_pages(30)?)?
+            let p = vt_pager("$dir/db", dir, 4)?
+            defer Pager.close(move p)
+            p.work.limits = WorkLimits { flat_keys: 8, hot_versions: hot, claim_blocks: 4, meta_tiles: 4 }
+            begin(mut p, .Explicit)?
+            vt_put(mut p, 2, 8, b"2222")?
+            let v1 = vt_head(mut p, 2)?
+            vt_flush(mut p)?
+            let .Some(b1) = vt_spilled(mut p, v1)? else { fail Error.Corrupt }
+            let mark = push_mark(mut p, .Named("b"))?
+            vt_put(mut p, 2, 8, b"5555")?
+            let v2 = vt_head(mut p, 2)?
+            assert v2 != v1 && (hot == 8 || v2.raw > 1)
+            vt_flush(mut p)?
+            let .Some(big) = vt_spilled(mut p, v2)? else { fail Error.Corrupt }
+            assert vt_spilled(mut p, v1)? == .Some(b1) && big != b1
+            let before = p.work.io
+            let bytes = p.bytes_read
+            assert release_to(mut p, mark)? is .Continue
+            assert p.work.io.body_reads == before.body_reads && p.work.io.body_writes == before.body_writes
+            assert p.bytes_read == bytes
+            if hot == 8 { assert p.work.io == before }
+            assert vt_head(mut p, 2)? == v1 && vt_spilled(mut p, v1)? == .Some(big)
+            let parent = get_version(mut p.work, v1)?
+            assert parent.prior is .None && parent.owner.raw == 0 && p.edits.levels.len() == 1
+            assert p.edits.store.recycled == .Some(v2)
+            let .Free(_, spare) = vs_read(mut p.work, v2)? else { fail Error.Corrupt }
+            assert spare == .Some(b1)
+            assert vt_has(mut p, 2, .Current, b"5555")?
+            assert p.work.io.body_reads == before.body_reads + 1
+            abort(mut p)?
+            assert vt_has(mut p, 2, .Current, b"\x00\x00\x00\x00")?
+            assert vt_untouched("$dir/db", original.view_of())?
+        }
+    }
+}
+
+test "P03 a damaged private body envelope fails Io and is never replaced by an older or committed page" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-damage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$dir/db", numbered_pages(30)?)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        vt_put(mut p, 2, 8, b"2222")?
+        vt_flush(mut p)?
+        let v = vt_head(mut p, 2)?
+        let .Some(body) = vt_spilled(mut p, v)? else { fail Error.Corrupt }
+        let file = ws_need(p.work, .Bodies)?
+        ws_write(file, (body.raw - 1) * (32 + 512) + 16, b"\x03\x00\x00\x00")?
+        assert try { let _ = fetch(mut p, pg(2), .Current, .Seek)?; false } catch { e => e is .Io }
+        assert p.phase is .Poisoned
+    }
+}
+
+test "P04 nested ROLLBACK TO restores live by value, extent and pages; RELEASE retargets the outer mark" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-nested")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(12)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        let committed = p.snap.head
+        begin(mut p, .Explicit)?
+        vt_put(mut p, 2, 8, b"a111")?
+        let a = push_mark(mut p, .Named("a"))?
+        let at_a = current_head(p)
+        vt_put(mut p, 2, 8, b"a222")?
+        let grow = writable(mut p, permit_page(p, pg(13), .Extend)?)?
+        patch_page(mut p, move grow, .Replace(8, b"ix13"))?
+        let h = header(p)
+        h.schema_cookie += 1
+        edit_header(mut p, h)?
+        let inner = push_mark(mut p, .Named("A"))?
+        let at_inner = current_head(p)
+        vt_put(mut p, 3, 8, b"A333")?
+        let h8 = header(p)
+        h8.user_version = 8
+        edit_header(mut p, h8)?
+        assert page_count(p) == 13 && header(p).user_version == 8 && reachable_pages(p) == 13
+        // SAVEPOINT a ... SAVEPOINT A: ROLLBACK TO a names the latest, inner A.
+        assert mark_named(p, "a")? == inner && mark_named(p, "A")? == inner
+        rollback_to(mut p, mark_named(p, "a")?)?
+        assert current_head(p) == at_inner && header(p).user_version == 0 && header(p).schema_cookie == 1
+        assert page_count(p) == 13 && p.edits.levels.len() == 3
+        assert vt_has(mut p, 3, .Current, b"\x00\x00\x00\x00")? && vt_has(mut p, 2, .Current, b"a222")?
+        assert vt_has(mut p, 13, .Current, b"ix13")?
+        assert release_to(mut p, inner)? is .Continue && p.edits.levels.len() == 2
+        assert mark_named(p, "A")? == a
+        rollback_to(mut p, a)?
+        assert current_head(p) == at_a && page_count(p) == 12 && header(p).schema_cookie == 0
+        assert vt_has(mut p, 2, .Current, b"a111")?
+        assert try { let _ = fetch(mut p, pg(13), .Current, .Seek)?; false } catch { e => e is .Corrupt }
+        vt_put(mut p, 2, 8, b"a333")?
+        rollback_to(mut p, a)?
+        assert vt_has(mut p, 2, .Current, b"a111")? && p.edits.levels.len() == 2
+        assert release_to(mut p, a)? is .Continue
+        assert vt_has(mut p, 2, .Current, b"a111")? && p.edits.heads.count == 1
+        abort(mut p)?
+        assert current_head(p) == committed && vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+test "P04 marks: latest name wins, 64 named marks cost no version, the 65th and invalid controls refuse" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-marks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.write("$dir/db", numbered_pages(12)?)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        assert try { push_mark(mut p, .Named("x"))?; false } catch { e => e is .Transaction }
+        assert try { rollback_to(mut p, LevelId { raw: 0 })?; false } catch { e => e is .Transaction }
+        begin(mut p, .Explicit)?
+        assert try { begin(mut p, .Explicit)?; false } catch { e => e is .Transaction }
+        let x = push_mark(mut p, .Named("x"))?
+        let upper = push_mark(mut p, .Named("X"))?
+        assert mark_named(p, "x")? == upper && upper != x
+        assert try { let _ = mark_named(p, "y")?; false } catch { e => e is .Transaction }
+        assert try { let _ = release_to(mut p, LevelId { raw: 0 })?; false } catch { e => e is .Transaction }
+        for i in 2..64 { let _ = push_mark(mut p, .Named("m$i"))? }
+        assert p.edits.levels.len() == 65 && p.work.nodes.len() == 0 && p.edits.heads.count == 0
+        assert try { let _ = push_mark(mut p, .Named("over"))?; false } catch { e => e is .ResourceLimit }
+        let _ = push_mark(mut p, .Statement)?
+        abort(mut p)?
+        begin(mut p, .OuterSavepoint)?
+        let outer = push_mark(mut p, .Named("outer"))?
+        let inside = push_mark(mut p, .Named("inside"))?
+        assert release_to(mut p, inside)? is .Continue
+        assert release_to(mut p, outer)? is .Commit
+    }
+}
+
+priv fn vt_header_only(mut p: Pager, batch: Sealed) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(p.phase is .Sealed) || sealed_changed(batch) != 1 || sealed_from(batch) != p.snap.head { return false }
+    let to = sealed_to(batch)
+    if to.header.user_version != 9 || to.header.change_counter != p.snap.head.header.change_counter + 1 { return false }
+    let scan = dirty_scan(p, batch)?
+    if next_dirty(mut p, batch, mut scan)? != .Some(pg(1)) || next_dirty(mut p, batch, mut scan)? is .Some { return false }
+    let t = fetch(mut p, pg(1), .Current, .Seek)?
+    let one = page_view(p, t)?
+    be32(one, 60)? == 9 && be32(one, 96)? == 3_055_000 && be32(one, 24)? == be32(one, 92)? && be32(one, 28)? == 12
+}
+
+test "P04 seal: no edit and a byte-identical dirty page emit nothing; a header-only change emits exactly page 1" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-seal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(12)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Auto)?
+        assert vt_noop(mut p)?
+        begin(mut p, .Auto)?
+        vt_put(mut p, 4, 0, b"\x00\x00\x00\x04")?
+        assert p.edits.heads.count == 1
+        assert vt_noop(mut p)?
+        assert p.phase is .Snapshot && p.work.nodes.len() == 0 && vt_untouched("$dir/db", original.view_of())?
+        begin(mut p, .Auto)?
+        let h = header(p)
+        h.user_version = 9
+        edit_header(mut p, h)?
+        let batch = match seal(mut p)? {
+            .Some(b) => b
+            .None => fail Error.Corrupt
+        }
+        let ok = try vt_header_only(mut p, batch)
+        abort_sealed(mut p, move batch)
+        assert ok == .Ok(true)
+        assert p.phase is .Poisoned && vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+priv fn vt_ordered(mut p: Pager, batch: Sealed) -> bool needs { std.sys.Fs } fails { Error } {
+    let to = sealed_to(batch)
+    if sealed_changed(batch) != 5 || to.extent != .Stored(11) || to.header.page_count != 11 { return false }
+    let scan = dirty_scan(p, batch)?
+    let got: Vec<u32> = []
+    loop {
+        let .Some(id) = next_dirty(mut p, batch, mut scan)? else { break }
+        got.push(id.raw)
+    }
+    got.len() == 5 && got[0] == 3 && got[1] == 5 && got[2] == 9 && got[3] == 11 && got[4] == 1 &&
+        vt_has(mut p, 11, .Current, b"new!")?
+}
+
+test "seal orders the dirty set, page 1 last, drops versions above a shrunk extent and extends with zero pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(12)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        for n in [9u32, 3, 11, 5, 12] { vt_put(mut p, n, 8, b"dddd")? }
+        set_extent(mut p, 10)?
+        assert page_count(p) == 10
+        assert try {
+            let bad = permit_page(p, pg(12), .Existing)?
+            abort_permit(mut p, move bad)
+            false
+        } catch { e => e is .Corrupt }
+        let w = writable(mut p, permit_page(p, pg(11), .Extend)?)?
+        patch_page(mut p, move w, .Replace(8, b"new!"))?
+        let fresh = fetch(mut p, pg(11), .Current, .Seek)?
+        let zeros = std.bytes.Bytes.zeroed(512)
+        assert page_view(p, fresh)?[12..512].eq(zeros.view_range(12, 512)) && page_view(p, fresh)?[0..8].eq(zeros.view_range(0, 8))
+        let batch = match seal(mut p)? {
+            .Some(b) => b
+            .None => fail Error.Corrupt
+        }
+        let ok = try vt_ordered(mut p, batch)
+        abort_sealed(mut p, move batch)
+        assert ok == .Ok(true)
+        assert vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+priv fn vt_genesis_batch(mut p: Pager, batch: Sealed) -> bool needs { std.sys.Fs } fails { Error } {
+    if sealed_changed(batch) != 1 || sealed_to(batch).extent != .Stored(1) { return false }
+    let buf = std.bytes.Bytes.new()
+    let n = page_into(mut p, 1, mut buf)?
+    let absent = try { !std.sys.Fs.exists("/new")? } catch { e => fail Error.Io }
+    n == 512 && parse_header(buf.view_of())?.page_count == 1 && absent
+}
+
+test "a virtual genesis materializes only through a persistent seal and never by geometry alone" {
+    provide { std.sys.MemFs } {
+        let p = opening_pager("/new", .Exclusive, "/")?
+        defer Pager.close(move p)
+        finish_open(mut p)?
+        virtual_geometry(mut p, 512, 0)?
+        assert page_size(p) == 512 && !std.sys.Fs.exists("/new")?
+        begin(mut p, .Explicit)?
+        assert vt_noop(mut p)?
+        begin(mut p, .Explicit)?
+        assert try { virtual_geometry(mut p, 1024, 0)?; false } catch { e => e is .Transaction }
+        let w = writable(mut p, permit_page(p, pg(1), .FirstPage)?)?
+        patch_page(mut p, move w, .Fill(400, 4, 0))?
+        assert page_count(p) == 1 && p.edits.live is .Some
+        let batch = match seal(mut p)? {
+            .Some(b) => b
+            .None => fail Error.Corrupt
+        }
+        let ok = try vt_genesis_batch(mut p, batch)
+        abort_sealed(mut p, move batch)
+        assert ok == .Ok(true)
+    }
+}
+
+priv fn vt_swap(dir: str, original: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.rename("$dir/db", "$dir/moved")?
+        std.sys.Fs.write("$dir/db", test_bytes(original))?
+    } catch { e => fail Error.Io }
+}
+
+test "publish rechecks the lease first and a replaced main name poisons with the files unchanged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-publish")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(12)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Auto)?
+        vt_put(mut p, 4, 8, b"pppp")?
+        let batch = match seal(mut p)? {
+            .Some(b) => b
+            .None => fail Error.Corrupt
+        }
+        let swapped = try vt_swap(dir, original.view_of())
+        let refused = try { publish(mut p, move batch, Settings {})?; false } catch { e => e is .Busy }
+        assert swapped is .Ok && refused
+        assert p.phase is .Poisoned
+        assert try { let _ = fetch(mut p, pg(4), .Current, .Seek)?; false } catch { e => e is .Io }
+        assert vt_untouched("$dir/db", original.view_of())? && vt_untouched("$dir/moved", original.view_of())?
+    }
+}
+
+test "P03 repeated child save, edit and RELEASE keeps one root version and bounded slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-cycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let original = numbered_pages(30)?
+        std.sys.Fs.write("$dir/db", original)?
+        let p = vt_pager("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Explicit)?
+        for n in 2..19 { vt_put(mut p, n.to_u32(), 8, b"2222")? }
+        let roots = p.work.nodes.len()
+        assert roots == 17
+        for i in 0..250 {
+            let m = push_mark(mut p, .Named("c"))?
+            vt_put(mut p, 2, 8, if i % 2 == 0 { b"5556" } else { b"5555" })?
+            if i % 50 == 0 { vt_flush(mut p)? }
+            assert release_to(mut p, m)? is .Continue
+            assert p.edits.levels.len() == 1 && p.edits.heads.count == 17 && p.work.nodes.len() <= roots + 1
+        }
+        assert vt_has(mut p, 2, .Current, b"5555")? && vt_has(mut p, 18, .Current, b"2222")?
+        assert p.work.body_high <= roots + 1
+        abort(mut p)?
+        assert vt_untouched("$dir/db", original.view_of())?
+    }
+}
+
+// ---- shared page-level helpers for the leaf acceptance suites ---------------
+
+/// Attach every existing name the way pin_files would leave them, under a
+/// private guard. The leaf tests run the real bootstrap, scan_hot and WAL scan.
+priv fn lp_open(path: str, scratch: str, frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = opening_pager(path, .Exclusive, scratch)?
+    errdefer Pager.close(move p)
+    p.files.main = .Some(test_slot(path)?)
+    p.files.main_rw = true
+    if try { std.sys.Fs.exists("$path-wal")? } catch { e => fail Error.Io } {
+        p.files.wal = .Some(test_slot("$path-wal")?)
+    }
+    if try { std.sys.Fs.exists("$path-journal")? } catch { e => fail Error.Io } {
+        p.files.journal = .Some(test_slot("$path-journal")?)
+    }
+    p.lease.guard = .Private
+    p.main_lock = .Exclusive
+    finish_open(mut p)?
+    limit_frames(mut p, frames)?
+    p.proof = .Closed(p.lease.id, p.snap.id)
+    p
+}
+
+/// One auto transaction writing bytes into page n at offset at, published with cfg.
+priv fn lp_commit(mut p: Pager, n: u32, at: u32, bytes: [u8], cfg: Settings) needs { std.sys.Fs } fails { Error } {
+    begin(mut p, .Auto)?
+    vt_put(mut p, n, at, bytes)?
+    match seal(mut p)? {
+        .Some(batch) => publish(mut p, move batch, cfg)?
+        .None => fail Error.Corrupt
+    }
+}
+
+priv fn lp_is(mut p: Pager, n: u32, at: u64, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let t = fetch(mut p, pg(n), .Current, .Seek)?
+    page_view(p, t)?[at..at + want.len].eq(want)
+}
+
+priv fn lp_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read(path)? } catch { e => fail Error.Io }
+}
+
+priv fn lp_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io }
+}
+
+priv fn lp_seed(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.write(path, test_bytes(bytes))? } catch { e => fail Error.Io }
+}
+
+/// numbered_pages at any geometry: page 1 an empty table leaf, page n > 1
+/// starts with BE32 n.
+priv fn lp_pages(size: u64, n: u64) -> Vec<u8> fails { Error } {
+    let h = virtual_head()
+    h.header.page_size = size
+    h.header.page_count = n
+    let b = std.bytes.Bytes.zeroed(n * size)
+    encode_head(h, mut b)?
+    b.set(100, PAGE_LEAF_TABLE)
+    if size != 65536 { b.put_u16_le(105, size.to_u16().swap_bytes()) }
+    for i in 1..n {
+        b.put_u32_le(i * size, (i + 1).to_u32().swap_bytes())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Trace lines from index from, keeping only events on the named paths.
+priv fn lp_events(from: u64, names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let all = trace_lines()?
+    let out: Vec<str> = []
+    for i in from..all.len() {
+        let line = all[i]
+        for name in names {
+            if line == "sync $name" || line == "remove $name" || line.starts_with("write $name ") ||
+                line.starts_with("trunc $name ") || line.starts_with("EIO ") {
+                out.push(line.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn lp_count(lines: [str], want: str) -> u64 {
+    let n = 0u64
+    for line in lines { if line == want { n += 1 } }
+    n
+}
+
+/// A pattern ending in a space is a prefix ("write /db " is any write of
+/// /db); otherwise it must equal the whole line, so "sync /db" never matches
+/// "sync /db-wal" and "sync /" names only the root directory drain.
+priv fn lp_match(line: str, pat: str) -> bool {
+    if pat.ends_with(" ") { return line.starts_with(pat) }
+    line == pat
+}
+
+priv fn lp_first(lines: [str], pat: str) -> u64 {
+    for i in 0..lines.len { if lp_match(lines[i], pat) { return i } }
+    lines.len
+}
+
+priv fn lp_last(lines: [str], pat: str) -> u64 {
+    let at = lines.len
+    for i in 0..lines.len { if lp_match(lines[i], pat) { at = i } }
+    at
+}
+
+test "trace disk logs durable effects by opened path and counts faults from the request" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let fd = std.sys.Fs.open("/f", .CreateNew)?
+            defer std.sys.close_quiet(move fd)
+            write_exact(fd, 0, b"abc")?
+            std.sys.Fs.sync(fd, .Stable)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 2, space: 0 })
+            write_exact(fd, 3, b"d")?
+            assert try { std.sys.Fs.sync(fd, .Stable)?; false } catch { e => e.kind is .Other }
+            sync_parent("/f")?
+            let lines = trace_lines()?
+            assert lines.len() == 5 && lines[0] == "write /f 0 3" && lines[1] == "sync /f"
+            assert lines[2] == "write /f 3 1" && lines[3] == "EIO sync /f" && lines[4] == "sync /"
+            let only = lp_events(0, ["/f"])?
+            assert only.len() == 4 && lp_count(only.view_of(), "sync /f") == 1
+        }
+    }
+}
+
+test "a header-only change on a virtual database materializes page 1 and publishes a one-page file" {
+    provide { std.sys.MemFs } {
+        let p = acquire("/new", .Exclusive, "/")?
+        let published = try {
+            begin(mut p, .Auto)?
+            let h = header(p)
+            h.user_version = 7
+            edit_header(mut p, h)?
+            match seal(mut p)? {
+                .Some(batch) => publish(mut p, move batch, Settings {})?
+                .None => fail Error.Corrupt
+            }
+        }
+        let pages = page_count(p)
+        let real = !(is_virtual(p))
+        // The creator holds main's lock like any exclusive owner: a second
+        // exclusive pager waits for it.
+        let second = try acquire("/new", .Exclusive, "/")
+        let refused = second is .Err(.Busy)
+        if second is .Ok(other) { Pager.close(move other) }
+        Pager.close(move p)
+        assert published is .Ok && pages == 1 && real && refused
+        let main = lp_read("/new")?
+        assert main.len() == 4096 && !lp_exists("/new-journal")?
+        let got = parse_header(main.view_of())?
+        assert got.user_version == 7 && got.page_count == 1 && got.change_counter == 1 && main[100] == PAGE_LEAF_TABLE
+        assert be32(main.view_of(), 92)? == 1
+        let q = acquire("/new", .Exclusive, "/")?
+        defer Pager.close(move q)
+        assert header(q).user_version == 7 && page_count(q) == 1
+    }
+}

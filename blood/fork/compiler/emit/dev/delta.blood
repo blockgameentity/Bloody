@@ -1,0 +1,208 @@
+/// Dependency stamps and a narrow, store-independent image delta. Identity is
+/// the full request for an instance, not its location in an emission shard.
+namespace blood.emit;
+
+priv const DEV_BODY_DOMAIN: str = "b2.dev.body.v3"
+priv const DEV_BODY_CV: [u32; 8] = std.hash.derive_key_cv_short(DEV_BODY_DOMAIN)
+
+// Only lines, not columns or byte offsets, can appear in a native trap.
+priv fn dev_source_stamp_view_into(
+    hash: blood.Hash,
+    flag: bool,
+    arena_cone: bool,
+    frame_cone: bool,
+    elide_heap_deadline: bool,
+    source: Option<view compiler.UnitSource>,
+    mut buf: Vec<u8>,
+    mut hasher: std.hash.Blake3,
+) -> blood.Hash {
+    buf.clear()
+    hasher.reset()
+    bind.Pack.pack(hash, mut buf.items)
+    bind.Pack.pack(flag, mut buf.items)
+    bind.Pack.pack(arena_cone, mut buf.items)
+    bind.Pack.pack(frame_cone, mut buf.items)
+    bind.Pack.pack(elide_heap_deadline, mut buf.items)
+    if source is .Some(s) {
+        bind.Pack.pack(s.file, mut buf.items)
+        bind.Pack.pack(s.line, mut buf.items)
+        for loc in s.expr_locs { bind.Pack.pack(loc.line, mut buf.items) }
+    }
+    hasher.update(buf.view_of())
+    blood.hash_from_bytes(hasher.finish())
+}
+
+priv fn dev_bind_symbols(mut dir: DevDirectory, symbols: Map<blood.Hash, (str, u8)>, inlined: Map<blood.Hash, Vec<str>>) -> Set<blood.Hash> {
+    if dir.bodies.len() == 0u64 || symbols.len() == 0u64 { return Set.new<blood.Hash>() }
+    let direct_cap = if symbols.len() < dir.bodies.len() { symbols.len() } else { dir.bodies.len() }
+    let direct = Set.with_capacity<blood.Hash>(direct_cap)
+    let sym_keys = symbols.keys_view()
+    let sym_vals = symbols.values_view()
+    let has_inlined = inlined.len() != 0u64
+    for i in 0u64..sym_keys.len() {
+        let memo = sym_keys[i]
+        let .Some(body) = dir.bodies.remove(memo) else { continue }
+        let _ = direct.insert(memo)
+        let inlined_deps: Vec<str> = if has_inlined { inlined.get_cloned(memo) ?? [] } else { [] }
+        dir.bodies.insert(memo, DevBody { symbol: sym_vals[i].0.clone(), uses: sym_vals[i].1, inlined_deps, ..body })
+    }
+    direct
+}
+
+priv fn dev_dep_stale(dir: DevDirectory, graph: DevGraphStamps, dep: str) -> bool {
+    let dep_id = blood.Hash.from_hex(dep) ?? return true
+    let .Some(bi) = dir.bodies.index_of_opt(dep_id) else { return true }
+    let .Some(now_dep) = graph.callees.lookup(dep_id) else { return true }
+    let body_vals = dir.bodies.values_view()
+    body_vals[bi].stamp != now_dep.stamp || body_vals[bi].signature != now_dep.signature
+}
+
+priv fn dev_obj_sym_of_raw(raw: str, is_macho: bool) -> str {
+    let ident = compiler.sym_ident(raw)
+    if is_macho { "_$ident" } else { ident }
+}
+
+priv fn dev_sym_hash_insert(mut map: Map<str, Option<blood.Hash>>, sym: str, id: blood.Hash) {
+    match map.lookup(sym) {
+        .Some(prev) => {
+            if prev is .Some(prev_id) && prev_id != id {
+                map.insert_str_view(sym, .None)
+            }
+        }
+        .None => map.insert_str_view(sym, .Some(id))
+    }
+}
+
+priv fn dev_sym_owner_insert(mut map: Map<str, str>, sym: str, owner: str) {
+    match map.index_of_opt(sym) {
+        .Some(idx) => {
+            if map.values_view()[idx] != "" && map.values_view()[idx] != owner {
+                map.insert_str_view(sym, "")
+            }
+        }
+        .None => map.insert_str_view(sym, owner.clone())
+    }
+}
+
+priv fn dev_resolve_inlined_dep_hashes(inlined_syms: Vec<str>, sym_to_id: Map<str, Option<blood.Hash>>, is_macho: bool) -> Option<Vec<str>> {
+    let dep_set = Set.new<blood.Hash>()
+    for sym in inlined_syms {
+        match sym_to_id.lookup(dev_obj_sym_of_raw(sym, is_macho)) {
+            .Some(.Some(dep_id)) => { let _ = dep_set.insert(dep_id) }
+            _ => return .None
+        }
+    }
+    let ordered = dev_sorted_hashes(dep_set.items_view())
+    .Some([id.hex() for id in ordered])
+}
+
+priv fn dev_delta_fits(dir: DevDirectory, graph: DevGraphStamps) -> bool {
+    if dir.provider != graph.provider_stamp { return false }
+    let seen = Set.with_capacity<blood.Hash>(graph.changes.len())
+    let count = dir.bodies.len()
+    let body_vals = dir.bodies.values_view()
+    for c in graph.changes {
+        if !seen.insert(c.id) || !graph.callees.contains(c.id) { return false }
+        if dir.bodies.index_of_opt(c.id) is .Some(bi) {
+            if body_vals[bi].owner != c.owner || body_vals[bi].symbol == "" { return false }
+        } else { count += 1 }
+    }
+    if count != graph.callees.len() { return false }
+    let body_keys = dir.bodies.keys_view()
+    let has_changes = seen.len() != 0u64
+    for i in 0u64..body_keys.len() {
+        let .Some(now) = graph.callees.lookup(body_keys[i]) else { return false }
+        if body_vals[i].signature != now.signature { return false }
+        let stamp_changed = body_vals[i].stamp != now.stamp
+        let has_inlined = body_vals[i].inlined_deps.len() > 0u64
+        if !stamp_changed && !has_inlined { continue }
+        if has_changes && seen.contains(body_keys[i]) { continue }
+        if stamp_changed { return false }
+        for dep in body_vals[i].inlined_deps {
+            if dev_dep_stale(dir, graph, dep) { return false }
+        }
+    }
+    true
+}
+
+/// The sealed provider can contain more glue than a delta requires, not less.
+priv fn dev_glue_fits(dir: DevDirectory, required: Vec<ParGlueRef>) -> bool {
+    for g in required { if dir.glue.lookup(g.sym) != .Some(g.def) { return false } }
+    true
+}
+
+/// Shared by the planner-facing cold entry and deltas. Verify inputs in the
+/// order declared by the planner: these ordinals also select the body veneers.
+priv fn dev_stage_units<V>(move changed_units: Vec<compiler.UnitInput>, graph: DevGraphStamps, dir: DevDirectory, existing: Map<str, V>, cold: bool) -> Option<(DevUnits, Map<blood.Hash, DevBody>)> fails { EmitFault } {
+    if changed_units.len() != graph.changes.len() || !dev_delta_fits(dir, graph) { return .None }
+    let plan = DevUnits {}
+    plan.objects.reserve(changed_units.len())
+    let seen = Set.new<str>()
+    let any_leaves = for u in changed_units {
+        if u.leaves.len() > 0u64 { break true }
+    } else { false }
+    let sym_to_id = Map.new<str, Option<blood.Hash>>()
+    let sym_to_id_ready = false
+    let body_keys = dir.bodies.keys_view()
+    let body_vals = dir.bodies.values_view()
+    let sym_to_owner = if any_leaves { Map.with_capacity<str, str>(dir.bodies.len() + changed_units.len()) } else { Map.new<str, str>() }
+    let changed_syms: Vec<(str, blood.Hash)> = if any_leaves { Vec.with_capacity(changed_units.len()) } else { [] }
+    if any_leaves {
+        for bi in 0..body_vals.len() {
+            if body_vals[bi].symbol != "" && body_vals[bi].owner != "" {
+                dev_sym_owner_insert(mut sym_to_owner, body_vals[bi].symbol, body_vals[bi].owner)
+            }
+        }
+        for i in 0..changed_units.len() {
+            let is_macho = compiler.target_from_triple(changed_units[i].target) is .Some(.Aarch64MacOs)
+            let obj_sym = dev_obj_sym_of_raw(changed_units[i].self_sym.fn_sym.raw, is_macho)
+            if obj_sym != "" && graph.changes[i].owner != "" {
+                dev_sym_owner_insert(mut sym_to_owner, obj_sym, graph.changes[i].owner)
+            }
+            changed_syms.push((obj_sym, graph.changes[i].id))
+        }
+    }
+    let staged = Map.with_capacity<blood.Hash, DevBody>(changed_units.len())
+    let names = Set.with_capacity<str>(changed_units.len())
+    // Move rather than clone compact type tables.
+    for input in move changed_units {
+        let c = graph.changes[plan.objects.len()]
+        let now = graph.callees.lookup(c.id) ?? return .None
+        let leaf_owners: Vec<str> = if input.leaves.len() > 0 {
+            let is_macho = compiler.target_from_triple(input.target) is .Some(.Aarch64MacOs)
+            [sym_to_owner.get(dev_obj_sym_of_raw(lf.sym, is_macho)) ?? "" for lf in input.leaves]
+        } else { [] }
+        let .Ok((obj, uses, inlined_syms)) = dev_lower_input(move input, c.owner, c.process, mut plan.pool, mut seen, leaf_owners)? else { return .None }
+        if obj.symbols.len() == 0 { return .None }
+        let symbol = obj.symbols[0].name.clone()
+        if !names.insert_str_view(symbol) { return .None }
+        if dir.bodies.index_of_opt(c.id) is .Some(bi) {
+            if body_vals[bi].symbol != symbol || body_vals[bi].uses != uses || !existing.contains_str(symbol) { return .None }
+        } else {
+            // `names.insert_str_view` above already rejects duplicate symbols within this batch.
+            if (!cold && uses != 0) || existing.contains_str(symbol) { return .None }
+        }
+        let inlined_deps: Vec<str> = if inlined_syms.len() > 0u64 {
+            if any_leaves && !sym_to_id_ready {
+                sym_to_id = Map.with_capacity<str, Option<blood.Hash>>(dir.bodies.len() + changed_syms.len())
+                for pair in changed_syms {
+                    let (sym, cid) = pair
+                    dev_sym_hash_insert(mut sym_to_id, sym, cid)
+                }
+                for bi in 0u64..body_keys.len() {
+                    if body_vals[bi].symbol != "" {
+                        dev_sym_hash_insert(mut sym_to_id, body_vals[bi].symbol, body_keys[bi])
+                    }
+                }
+                sym_to_id_ready = true
+            }
+            dev_resolve_inlined_dep_hashes(inlined_syms, sym_to_id, obj.target is .Aarch64) ?? return .None
+        } else { [] }
+        staged.insert(c.id, DevBody { symbol, uses, owner: c.owner.clone(), stamp: now.stamp, signature: now.signature, inlined_deps })
+        plan.objects.push(obj)
+    }
+    if plan.objects.len() > 0 && plan.objects[0].target is .Aarch64 {
+        dev_crossings(mut plan, existing, names, move Set.new<str>())
+    }
+    .Some((plan, staged))
+}

@@ -1,0 +1,190 @@
+namespace shader
+
+// A loaded shader: the assembled module (host + prelude + source + entry, exactly
+// what a GPU host compiles), the parsed program and the schema.
+
+/// Where a shader renders: anywhere (the CPU reference runs it too), or only on a GPU because its
+/// body is outside the interpreter's subset.
+@derive(Eq, Show, Copy)
+pub enum Runs { Anywhere, GpuOnly }
+
+/// A loaded shader. A `GpuOnly` shader's `prog` holds only the Params fields.
+pub struct Shader {
+    priv id: str
+    priv wgsl: str
+    priv prog: Prog
+    priv schema: Schema
+    priv key: u64
+    priv runs: Runs
+    priv head_lines: u64
+    priv body_lines: u64
+}
+
+/// The bounded WGSL module a GPU host compiles.
+@inline
+pub fn Shader.wgsl(sh: Shader) -> view str from { sh } { sh.wgsl }
+
+/// The FNV-1a hash of `wgsl()`, a pipeline cache key.
+@inline
+pub fn Shader.key(sh: Shader) -> u64 { sh.key }
+
+/// The controls and the uniform layout.
+@inline
+pub fn Shader.schema(sh: Shader) -> view Schema from { sh } { sh.schema }
+
+/// Where the shader renders. `render_cpu` refuses a `GpuOnly` one.
+@inline
+pub fn Shader.runs(sh: Shader) -> Runs { sh.runs }
+
+/// Largest shader source accepted (bytes).
+pub const MAX_SOURCE: u64 = 65536
+
+/// The identifier the loop guard reserves in the bounded module.
+pub const BUDGET_VAR: str = "shaderIterationBudget"
+
+/// Loop iterations one fragment or CPU pixel may run, shared by every loop.
+pub const GPU_LOOP_BUDGET: u64 = 256
+
+/// The assembled module with one shared iteration counter per fragment (not a fresh allowance
+/// per nested loop) guarding every `loop`/`for`/`while` body. It inserts no newlines, so GPU
+/// compiler diagnostics still index the shader's own lines.
+priv fn bounded_module_with(src: str, toks: [Tok], has_params: bool) -> str fails { Error } {
+    let out: str = "var<private> $BUDGET_VAR: u32; "
+    let start: u64 = 0
+    let pending: bool = false
+    for i in 0..toks.len() {
+        let t: Tok = toks[i]
+        if t.kind == T_IDENT {
+            let name: str = src[t.a..t.b]
+            if name == BUDGET_VAR { fail serr("reserved shader identifier `$BUDGET_VAR`", 0) }
+            if name == "loop" || name == "for" || name == "while" { pending = true }
+        }
+        if pending && t.kind == T_PUNCT && src.byte(t.a) == '{' {
+            out.push(src[start..t.b])
+            out.push(" if ($BUDGET_VAR >= ${GPU_LOOP_BUDGET}u) { break; } $BUDGET_VAR++; ")
+            start = t.b
+            pending = false
+        }
+    }
+    out.push(src[start..src.len()])
+    // Keep the two-binding ABI. WGSL declarations are module-scoped, so a
+    // trailing padding type leaves every authored line number intact.
+    if !has_params { out.push("\nstruct Params { shaderPadding: vec4f, }\n") }
+    out
+}
+
+pub fn bounded_module(source: str, has_params: bool) -> str fails { Error } {
+    if source.len() > MAX_SOURCE { fail serr("WGSL exceeds 64 KiB", 0) }
+    let src = assemble(source)
+    let toks = lex(src)?
+    bounded_module_with(src, toks.view_of(), has_params)?
+}
+
+/// Loads `source` for a GPU host only: the schema comes from `Params` and the annotations, but
+/// the body is not checked against the interpreter's subset (a GPU compiler judges it). It
+/// never synthesizes a body or reads declarations inside comments.
+pub fn gpu_source(id: str, source: str) -> Shader fails { Error } {
+    if source.len() > MAX_SOURCE { fail serr("WGSL exceeds 64 KiB", 0) }
+    let p = index_module(source)?
+    if !p.fn_names.contains("shade") { fail serr("missing fn shade", 0) }
+    while p.peek().kind != T_EOF {
+        if p.accept("struct") {
+            if p.is("Params") { p.parse_struct()? }
+        } else {
+            p.pos += 1
+        }
+    }
+    let schema = derive_schema(source, p.prog, 0)?
+    let wgsl = bounded_module(source, p.prog.params_line != 0)?
+    Shader { id: id.clone(), key: std.hash.fnv1a(wgsl), wgsl, prog: p.prog, schema, runs: .GpuOnly, head_lines: 0, body_lines: line_count(source) }
+}
+
+/// Loads `source` for the CPU reference when its body is in the subset, else for a GPU host only.
+pub fn load_module(id: str, source: str) -> Shader fails { Error } {
+    try { load_source(id, source)? } catch { _ => gpu_source(id, source)? }
+}
+
+/// The full WGSL module for `source`: the host block, the prelude, the shader, the entry points.
+pub fn assemble(source: str) -> str {
+    let s: str = WGSL_HOST.clone()
+    s.push(WGSL_PRELUDE)
+    s.push(source)
+    s.push("\n")
+    s.push(WGSL_ENTRY)
+    s
+}
+
+/// Loads shader source `source` under `id`: assembles, parses, evaluates constants, derives the
+/// schema. Lines in errors are relative to `source` itself.
+pub fn load_source(id: str, source: str) -> Shader fails { Error } {
+    if source.len() > MAX_SOURCE { fail serr("WGSL exceeds 64 KiB", 0) }
+    let head_lines: u64 = line_count(WGSL_HOST) + line_count(WGSL_PRELUDE)
+    let body_lines: u64 = line_count(source)
+    let assembled: str = assemble(source)
+    let log = SwizzleLog {}
+    let (prog, toks) = try {
+        parse_with_tokens(assembled, mut log)?
+    } catch { e => fail rebase(e, head_lines, body_lines) }
+    if !log.edits.is_empty() {
+        assembled = try {
+            lower_swizzle_writes(assembled, toks.view_of(), log)?
+        } catch { e => fail rebase(e, head_lines, body_lines) }
+        toks = try { lex(assembled)? } catch { e => fail rebase(e, head_lines, body_lines) }
+    }
+    try { eval_consts(mut prog)? } catch { e => fail rebase(e, head_lines, body_lines) }
+    let schema: Schema = derive_schema(source, prog, head_lines)?
+    let wgsl = bounded_module_with(assembled, toks.view_of(), prog.params_line != 0)?
+    Shader { id: id.clone(), key: std.hash.fnv1a(wgsl), wgsl, prog, schema, runs: .Anywhere, head_lines, body_lines }
+}
+
+/// How many newlines `s` holds.
+pub fn line_count(s: str) -> u64 {
+    std.bytes.count_byte(s, 10u8)
+}
+
+/// Maps an assembled-module line back to the shader's own source (or names the prelude/entry).
+priv fn rebase(e: Error, head: u64, body: u64) -> Error {
+    if e.line == 0 { return serr(e.msg.clone(), 0) }
+    if e.line > head && e.line <= head + body + 1 { return serr(e.msg.clone(), e.line - head) }
+    serr("(prelude/entry line ${e.line}) ${e.msg}", 0)
+}
+
+/// A library shader by id.
+pub fn load(id: str) -> Shader fails { Error } {
+    let .Some(src) = library_source(id) else {
+        fail serr("no shader `$id` in the library (${std.text.join(library_ids(), ", ")})", 0)
+    }
+    load_source(id, src)?
+}
+
+/// Default values of every param. A token-bound default (`var(--x)`) takes the control's
+/// inferred default; `bind_values` resolves real tokens.
+pub fn default_values(s: Schema) -> Vec<V> {
+    let out: Vec<V> = []
+    for p in s.params {
+        let txt: str = if p.default.starts_with("var(") { infer_default(p) } else { p.default.clone() }
+        out.push(value_of(p, txt) ?? vzero())
+    }
+    out
+}
+
+/// CPU render: `w` x `h` straight-alpha RGBA8 into `out` at `time` seconds (pointer centred,
+/// dpr 1, seed 0).
+pub fn Shader.render_cpu(sh: Shader, vals: Vec<V>, w: u64, h: u64, time: f32, mut out: Vec<u8>) fails { Error } {
+    sh.render_frame(vals, frame_values(w, h, time, 1.0, 0.5, 0.5, 0.0), mut out)?
+}
+
+/// CPU render with explicit frame uniforms (`frame_values`); the frame's resolution sets the
+/// image size.
+pub fn Shader.render_frame(sh: Shader, vals: Vec<V>, frame: Vec<V>, mut out: Vec<u8>) fails { Error } {
+    if sh.runs is .GpuOnly { fail serr("shader `${sh.id}` requires a GPU", 0) }
+    if vals.len() != sh.schema.params.len() { fail serr("shader `${sh.id}` takes ${sh.schema.params.len()} param value(s), got ${vals.len()}", 0) }
+    if frame.len() != FRAME_FIELDS.len() { fail serr("frame takes ${FRAME_FIELDS.len()} value(s), got ${frame.len()}", 0) }
+    let res: V = frame[0]
+    if !(res.f0 >= 0.0 && res.f1 >= 0.0 && res.f0 <= MAX_CPU_SIDE.to_f32() && res.f1 <= MAX_CPU_SIDE.to_f32()) {
+        fail serr("frame resolution must be 0..$MAX_CPU_SIDE on each side", 0)
+    }
+    let w: u64 = res.f0.to_u64()
+    let h: u64 = res.f1.to_u64()
+    try { render_prog(sh.prog, frame, vals, w, h, mut out)? } catch { e => fail rebase(e, sh.head_lines, sh.body_lines) }
+}

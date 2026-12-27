@@ -1,0 +1,388 @@
+/// Per-op IR emission helpers dispatched from `push_place_op` in `compiler/llvm/body/places.blood`.
+/// Covers place stores, lends, slice lengths, bounds checks, swaps, recursive tag reads,
+/// field extraction, and aggregate construction (`MakeStruct`, `MakeArrayRepeat`).
+namespace compiler;
+
+@derive(Copy)
+priv struct PlaceCtx {
+    priv c: view FnCtx
+    priv m: view BirModule
+}
+
+priv fn push_store_place(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, place: BirPlace, src: u32) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    if staged_whole(ctx.c, place) { return }
+    if place.projections.len() == 0 {
+        match fe.frame.slots[place.root.to_u64()] {
+            SlotStorage.IndirectPtr => {
+                if reg_borrow_place_slot(fe, src) is Option.Some(value) {
+                    if value == place.root { return }
+                }
+                fail BodyGap { reason: "non-borrow store into indirect borrowed pointer slot" }
+            }
+            SlotStorage.Ptr { name } => {
+                if !owns_buf(ctx.m, body_reg_ty(ctx.c, src), mut memo.abi) || ctx.c.ownership.slots[place.root.to_u64()].borrowed {
+                    push_store(mut out, mut fe, ctx.c, ctx.m, mut memo, src, name)?
+                    return
+                }
+            }
+            _ => ()
+        }
+    }
+    let (ptr, _, compact) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, place, true)?
+    if compact is .Some(count) {
+        copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", src.to_u64()))
+        return
+    }
+    let ty = body_reg_ty(ctx.c, src)
+    if !owns_buf(ctx.m, ty, mut memo.abi) || ctx.c.ownership.slots[place.root.to_u64()].borrowed {
+        push_store(mut out, mut fe, ctx.c, ctx.m, mut memo, src, ptr)?
+    } else {
+        let uninit_whole = if place.projections.len() == 0 {
+            fe.states[place.root.to_u64()] is SlotState.Uninit
+        } else { false }
+        if uninit_whole {
+            init_value(mut out, mut fe, ctx.c, ctx.m, mut memo, src, ptr, CopyMode.Move)?
+        } else {
+            let take = moving(fe, ctx.c, ctx.m, mut memo.abi, src)
+            replace_value(mut out, mut fe, ctx.c, ctx.m, mut memo, ty, src, ptr, ReplaceOld.Drop, if take { ReplaceSrc.Move } else { ReplaceSrc.Clone })?
+        }
+    }
+    if (place_has_union_field(place) || place_targets_union_slice(fe, place)) && ty_may_have_padding(ctx.m, mut memo.abi, ty, 0) {
+        let sa = type_size_align(ctx.m, mut memo.abi, ty)
+        if sa.size > 0 { push_frozen_copy(mut out, mut fe, ptr, sa.align, ptr, sa.align, sa.size) }
+    }
+}
+
+/// `LendPlace` does not copy a union field into a local alloca (unsound when the resulting
+/// `view` escapes, e.g. `fn id(u: view U) -> view u64 { u.b }`) and cannot write back into a
+/// shared `view` (data race with concurrent readers). Every live `@repr(C, union)` in Blood
+/// memory is kept free of `undef`/`poison` bytes at creation (`MakeStruct`), exclusive
+/// writes (`StorePlace`, `SwapPlaces`, `Inout` calls), and C-entry boundaries.
+priv fn push_lend_place(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, place: BirPlace) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let BirTypeNode.View { elem } = ctx.m.types[body_reg_ty(ctx.c, dst).to_u64()] else { fail BodyGap { reason: "lend_place requires a view destination" } }
+    if place_is_whole_or_deref(place) {
+        if fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr, len } {
+            if !view_is_pair(ctx.m, elem) { fail BodyGap { reason: "SSA slice cannot lend a thin view" } }
+            let n = fresh_tmp(mut fe)
+            emit_ir3(mut out, fe, "  %llp0_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %llp0_~n, i64 ~2, 1\n", n, ptr, reg_ssa(fe, dst), len)
+            return
+        }
+    }
+    let (ptr, pty): (str, u32) = place_ptr(mut out, mut fe, ctx.c, ctx.m, mut memo, place)?
+    if place_is_str(ctx.m, place, pty) {
+        let s = str_ptr_len_at(mut out, mut fe, ptr)
+        let n = fresh_tmp(mut fe)
+        emit_ir3(mut out, fe, "  %llps_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %llps_~n, i64 ~2, 1\n", n, s.ptr, reg_ssa(fe, dst), s.len)
+    } else if view_is_pair(ctx.m, elem) {
+        if fe.ptr_width is PtrWidth.B32 {
+            let n = fresh_tmp(mut fe)
+            emit_slice_pair_load(mut out, fe, ctx.m, mut memo.abi, "llp", "llp", n, ptr, pty)
+            emit_ir1(mut out, fe, "  %llpv_~n = insertvalue { ptr, i64 } poison, ptr %llpp_~n, 0\n  ~0 = insertvalue { ptr, i64 } %llpv_~n, i64 %llpl_~n, 1\n", n, reg_ssa(fe, dst))
+        } else {
+            emit_ir2(mut out, fe, "  ~0 = load { ptr, i64 }, ptr ~1, align 8\n", 0, reg_ssa(fe, dst), ptr)
+        }
+    } else { push_select(mut out, fe, reg_ssa(fe, dst), "ptr", ptr) }
+}
+
+priv fn push_slice_len(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, place: BirPlace) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    if place_is_whole_or_deref(place) {
+        if fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { return }
+    }
+    let (ptr, pty): (str, u32) = place_ptr(mut out, mut fe, ctx.c, ctx.m, mut memo, place)?
+    let n = fresh_tmp(mut fe)
+    emit_slice_len_load(mut out, fe, ctx.m, mut memo.abi, ir_id("%sllp_", n), reg_ssa(fe, dst), ptr, pty)
+}
+
+priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, base_ty: u32, base: u32, field_idx: u64) fails { BodyGap } {
+    if staged_const_reg_of(ctx.c, dst) is Option.Some { return }
+    let (fp, base_at): (str, Option<str>) = match staged_const_reg_of(ctx.c, base) {
+        .Some(sr) => {
+            let sym = memo_const_symbol(ctx.m, memo, sr.def)?
+            let n = fresh_tmp(mut fe)
+            let ptr: str = match field_offset(ctx.m, mut memo.abi, base_ty, field_idx) {
+                .Some(off) => match checked_add(sr.offset, off) {
+                    .Some(total) => byte_gep(mut out, fe, ir_id("%exf_", n), sym, total)
+                    .None => {
+                        let bp = byte_gep(mut out, fe, ir_id("%exfb_", n), sym, sr.offset)
+                        byte_gep(mut out, fe, ir_id("%exf_", n), bp, off)
+                    }
+                }
+                .None => {
+                    let bp = byte_gep(mut out, fe, ir_id("%exfb_", n), sym, sr.offset)
+                    field_gep(mut out, fe, ctx.m, mut memo, base_ty, field_idx, ir_id("%exf_", n), bp)
+                }
+            }
+            (ptr, .None)
+        }
+        .None => {
+            let n = fresh_tmp(mut fe)
+            let reg_at = ir_id("%areg_", base.to_u64())
+            let ptr = field_gep(mut out, fe, ctx.m, mut memo, base_ty, field_idx, ir_id("%exf_", n), reg_at)
+            (ptr, .Some(reg_at))
+        }
+    }
+    let dst_ty = body_reg_ty(ctx.c, dst)
+    if compact_field(ctx.m, memo.abi, base_ty, dst_ty) is .Some(count) {
+        copy_c_words(mut out, mut fe, .Load, count, fp, ir_id("%areg_", dst.to_u64()))
+        return
+    }
+    let .Some(at) = base_at else {
+        if !owns_buf(ctx.m, dst_ty, mut memo.abi) {
+            push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        } else if ctx.m.types[dst_ty.to_u64()] is BirTypeNode.Str {
+            emit_staged_const_str_load(mut out, mut fe, ctx.m, mut memo, dst, fp, dst_ty)
+        } else {
+            retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        }
+        return
+    }
+    if ty_is_union(ctx.m, memo.abi, base_ty) {
+        push_frozen_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        if owns_buf(ctx.m, dst_ty, mut memo.abi) { glue_retain(mut out, mut fe, ctx.c, ctx.m, mut memo, dst_ty, ir_id("%areg_", dst.to_u64()))? }
+        return
+    }
+    if !owns_buf(ctx.m, dst_ty, mut memo.abi) { push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
+    if !moving(fe, ctx.c, ctx.m, mut memo.abi, base) { retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?; return }
+    match ctx.m.types[base_ty.to_u64()] {
+        BirTypeNode.Struct { def } => match memo_struct_row(memo.abi, def) {
+            Option.Some(value) => {
+                let fs = ctx.m.structs[value.to_u64()].fields
+                let out_tys: Vec<u32> = Vec.with_capacity(fs.len())
+                for j in 0..fs.len() { let ft = fs[j].ty; out_tys.push(ft) }
+                push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
+                take_or_retain_field(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, base, at, out_tys, field_idx, Option<(u32, u32, u64)>.None)?
+            }
+            Option.None => retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+        }
+        BirTypeNode.Tuple { items } => {
+            push_load(mut out, fe, ctx.c, ctx.m, mut memo, dst, fp)?
+            take_or_retain_field(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, base, at, items, field_idx, Option<(u32, u32, u64)>.None)?
+        }
+        _ => retained_load(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fp)?
+    }
+}
+
+priv fn place_inst_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
+    let .Some((bi, ii)) = inst_block_pos(c, fe) else { return .None }
+    if ii >= c.f.blocks[bi].insts.len() { return .None }
+    .Some((bi, ii))
+}
+
+priv fn place_with_proved_leaf_index(p: BirPlace) -> BirPlace {
+    let n = p.projections.len()
+    if n == 0u64 { return p.clone() }
+    let BirProj.Index { index, elem_ty, .. } = p.projections[n - 1u64] else { return p.clone() }
+    let projs = p.projections.clone()
+    projs[n - 1u64] = BirProj.Index { index, elem_ty, bounds: Bounds.Proved }
+    BirPlace { root: p.root, projections: projs }
+}
+
+priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, place: BirPlace, index: u32) fails { BodyGap } {
+    if place_inst_pos(ctx.c, fe) is .Some((bi, ii)) {
+        let insts = ctx.c.f.blocks[bi].insts
+        if bir_swap_triple_bounds(insts, ii) is .Some((.Proved, _)) { return }
+        if ii >= 1 && bir_swap_triple_bounds(insts, ii - 1) is .Some((_, .Proved)) { return }
+    }
+    invalidate_union_caps(mut out, fe, place)
+    if place_is_whole_or_deref(place) {
+        if fe.frame.slots[place.root.to_u64()] is SlotStorage.SsaSlice { ptr: _, len } {
+            let idx = reg_ssa(fe, index)
+            bounds_branch(mut out, mut fe, idx, len)
+            return
+        }
+    }
+    let (ptr, ty, _) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, place, false)?
+    let len: str = match ctx.m.types[ty.to_u64()] {
+        BirTypeNode.Array { elem: _, len } => ir_id("", len.to_u64())
+        BirTypeNode.Slice { elem: _ } | BirTypeNode.Buf { elem: _ } => {
+            let n = fresh_tmp(mut fe)
+            emit_slice_len_load(mut out, fe, ctx.m, mut memo.abi, ir_id("%cblp_", n), ir_id("%cbll_", n), ptr, ty)
+            ir_id("%cbll_", n)
+        }
+        _ => fail BodyGap { reason: "non-indexable place" }
+    }
+    let idx = reg_ssa(fe, index)
+    bounds_branch(mut out, mut fe, idx, len)
+}
+
+/// Storage size and alignment of one `SwapPlaces` operand, honoring compact 32-bit C handle
+/// storage (`count * 4` bytes at `align 4`). Shared with [[fn_allocas]] frame accounting.
+priv fn swap_storage_layout(
+    m: BirModule, mut abi: AbiMemo, ty: u32, compact: Option<u64>,
+) -> TypeLayout fails { BodyGap } {
+    match compact {
+        .Some(count) => {
+            let size = checked_mul(count, 4) ?? fail BodyGap { reason: "swap temporary: stack frame size overflow" }
+            TypeLayout { size, align: 4 }
+        }
+        .None => layout_or_gap(m, mut abi, ty, "swap temporary")?
+    }
+}
+
+priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, a: BirPlace, b: BirPlace) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, a)
+    invalidate_union_caps(mut out, fe, b)
+    let pre_checked = match place_inst_pos(ctx.c, fe) {
+        .Some((bi, ii)) if ii >= 2 => bir_swap_triple_bounds(ctx.c.f.blocks[bi].insts, ii - 2) is .Some(_)
+        _ => false
+    }
+    let wa = if pre_checked { place_with_proved_leaf_index(a) } else { a.clone() }
+    let wb = if pre_checked { place_with_proved_leaf_index(b) } else { b.clone() }
+    let (pa, ty_a, ca) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wa, true)?
+    let (pb, _, cb) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wb, true)?
+    if ca != cb { fail BodyGap { reason: "cannot swap C pointer storage with a Blood handle; use a local copy" } }
+    let sa = swap_storage_layout(ctx.m, mut memo.abi, ty_a, ca)?
+    if sa.size == 0 { return }
+    let n = fresh_tmp(mut fe)
+    let fa = place_has_union_field(a) || place_targets_union_slice(fe, a)
+    let fb = place_has_union_field(b) || place_targets_union_slice(fe, b)
+    if !fa && !fb && uses_reg_cell(ctx.m, mut memo.abi, ty_a) {
+        // Byte-copy aggregates through a lifetime-scoped entry-block temp so pointer provenance
+        // (such as tagged-enum `[N x i64]` carriers) and padding stay intact, and use `memmove`
+        // for `pb -> pa` so self-swaps (`pa == pb`) stay defined.
+        let tmp = ir_id("%swtmp_", n)
+        let bytes = ir_id("", sa.size)
+        let align = ir_id("", sa.align)
+        c_push_entry_alloca(mut fe, tmp, "[$bytes x i8]", sa.align)
+        push_lifetime_decls(mut fe.traps.sites)
+        emit_ir2(mut out, fe, "  call void @llvm.lifetime.start.p0(i64 ~0, ptr ~1)\n", n, bytes, tmp)
+        push_memcpy(mut out, fe, tmp, sa.align, pa, sa.align, sa.size)
+        emit_ir4(mut out, fe, "  call void @llvm.memmove.p0.p0.i64(ptr nonnull align ~3 ~0, ptr nonnull align ~3 ~1, i64 ~2, i1 false)\n", n, pa, pb, bytes, align)
+        push_memcpy(mut out, fe, pb, sa.align, tmp, sa.align, sa.size)
+        emit_ir2(mut out, fe, "  call void @llvm.lifetime.end.p0(i64 ~0, ptr ~1)\n", n, bytes, tmp)
+        return
+    }
+    let lty = match ca {
+        .Some(count) => "[$count x i32]"
+        .None => mem_ty(ctx.m, mut memo, ty_a)
+    }
+    if !fa && !fb {
+        emit_ir4(mut out, fe, "  %swa_~n = load ~0, ptr ~1, align ~3\n  %swb_~n = load ~0, ptr ~2, align ~3\n  store ~0 %swb_~n, ptr ~1, align ~3\n  store ~0 %swa_~n, ptr ~2, align ~3\n", n, lty, pa, pb, ir_id("", sa.align))
+    } else if ctx.m.types[ty_a.to_u64()] is BirTypeNode.Bool {
+        // Load raw `i8` (no `!range`/`!noundef`), freeze, and mask union-sourced bytes
+        // to `0..=1` so later `push_bool_load` `!range !{i8 0, i8 2}` stays valid.
+        let swa = ir_id("%swa_", n)
+        let swb = ir_id("%swb_", n)
+        push_ir_load(mut out, fe, swa, "i8", pa, sa.align)
+        push_ir_load(mut out, fe, swb, "i8", pb, sa.align)
+        let va: str = if fa {
+            let swaf = ir_id("%swaf_", n)
+            inst_ir2(mut out, fe, "  ~0 = freeze i8 ~1", swaf, swa)
+            let swam = ir_id("%swam_", n)
+            inst_ir2(mut out, fe, "  ~0 = and i8 ~1, 1", swam, swaf)
+            swam
+        } else { swa }
+        let vb: str = if fb {
+            let swbf = ir_id("%swbf_", n)
+            inst_ir2(mut out, fe, "  ~0 = freeze i8 ~1", swbf, swb)
+            let swbm = ir_id("%swbm_", n)
+            inst_ir2(mut out, fe, "  ~0 = and i8 ~1, 1", swbm, swbf)
+            swbm
+        } else { swb }
+        push_ir_store(mut out, fe, "i8", vb, pa, sa.align)
+        push_ir_store(mut out, fe, "i8", va, pb, sa.align)
+    } else if uses_reg_cell(ctx.m, mut memo.abi, ty_a) {
+        // Copy aggregates chunk-by-chunk via an entry-block temp so implicit padding
+        // bytes are frozen instead of skipped by an LLVM aggregate load/store.
+        let tmp = ir_id("%swtmp_", n)
+        c_push_entry_alloca(mut fe, tmp, lty, sa.align)
+        push_frozen_copy(mut out, mut fe, tmp, sa.align, pa, sa.align, sa.size)
+        push_frozen_copy(mut out, mut fe, pa, sa.align, pb, sa.align, sa.size)
+        push_memcpy(mut out, fe, pb, sa.align, tmp, sa.align, sa.size)
+    } else {
+        emit_ir4(mut out, fe, "  %swa_~n = load ~0, ptr ~1, align ~3\n  %swb_~n = load ~0, ptr ~2, align ~3\n", n, lty, pa, pb, ir_id("", sa.align))
+        let swa = ir_id("%swa_", n)
+        let swb = ir_id("%swb_", n)
+        let va: str = if fa {
+            let swaf = ir_id("%swaf_", n)
+            inst_ir3(mut out, fe, "  ~0 = freeze ~1 ~2", swaf, lty, swa)
+            swaf
+        } else { swa }
+        let vb: str = if fb {
+            let swbf = ir_id("%swbf_", n)
+            inst_ir3(mut out, fe, "  ~0 = freeze ~1 ~2", swbf, lty, swb)
+            swbf
+        } else { swb }
+        push_ir_store(mut out, fe, lty, vb, pa, sa.align)
+        push_ir_store(mut out, fe, lty, va, pb, sa.align)
+    }
+}
+
+priv fn push_read_rec_tag(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, enum_hash: u32, place: BirPlace) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, ctx.c, ctx.m, mut memo, place)?
+    let layout = body_layout(ctx.m, mut memo.abi, enum_hash)?
+    let e = ctx.m.enums[body_enum_row(memo.abi, enum_hash)?]
+    let ty = llvm_scalar(layout.tag)
+    let d = reg_ssa(fe, dst)
+    if layout_is_niche(layout) {
+        if place_has_union_field(place) {
+            let n = load_niche_raw(mut out, mut fe, layout, ptr)
+            let nid = ir_id("", n)
+            let frz = ir_id("%frz_", n)
+            inst_ir3(mut out, fe, "  ~0 = freeze ~1 %rrt_~2", frz, ty, nid)
+            push_niche_tag(mut out, mut fe, layout, enum_tag_scalar(e), e.variants.len(), frz, d)?
+        } else if is_cell_niche(ctx.m, memo.abi, enum_hash, layout)
+            || is_ptr_niche(layout)
+        {
+            push_cell_niche_tag(mut out, mut fe, layout, enum_tag_scalar(e), ptr, ptr_bytes(memo.abi.ptr), d)?
+        } else {
+            push_niche_tag_at(mut out, mut fe, layout, enum_tag_scalar(e), e.variants.len(), ptr, d)?
+        }
+    } else if place_has_union_field(place) {
+        let n = fresh_tmp(mut fe)
+        emit_ir4(mut out, fe, "  %frz_~n = load ~1, ptr ~2, align ~3\n  ~0 = freeze ~1 %frz_~n\n", n, d, ty, ptr, ir_id("", layout.tag_size))
+    } else { emit_ir4(mut out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, d, ty, ptr, ir_id("", layout.tag_size)) }
+}
+
+priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, fields: Vec<u32>) fails { BodyGap } {
+    let dty = body_reg_ty(ctx.c, dst)
+    let is_union = ty_is_union(ctx.m, memo.abi, dty)
+    let u_align: u64 = if is_union {
+        let sa = type_size_align(ctx.m, mut memo.abi, dty)
+        if sa.size > 0 {
+            out.push("  store "); push_ty_fast(mut out, ctx.m, mut memo, dty); out.push(" zeroinitializer, ptr %areg_"); out.push_u64(dst.to_u64()); out.push(", align "); out.push_u64(sa.align); push_inst_end(mut out, fe)
+        }
+        sa.align
+    } else { 1u64 }
+    push_fields(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fields, "msf")?
+    if is_union && fields.len() > 0 {
+        // `zeroinitializer` covers inactive bytes; freeze the stored member's span in place
+        // when its type can carry unwritten padding or inactive variant bytes.
+        let reg_ty = body_reg_ty(ctx.c, fields[0])
+        if compact_field(ctx.m, memo.abi, dty, reg_ty) is .None && ty_may_have_padding(ctx.m, mut memo.abi, reg_ty, 0) {
+            let reg_sa = type_size_align(ctx.m, mut memo.abi, reg_ty)
+            if reg_sa.size > 0 {
+                let cell = ir_id("%areg_", dst.to_u64())
+                push_frozen_copy(mut out, mut fe, cell, u_align, cell, u_align, reg_sa.size)
+            }
+        }
+    }
+}
+
+priv fn push_make_array_repeat(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, len: u32, elem: u32) fails { BodyGap } {
+    if type_size_align(ctx.m, mut memo.abi, body_reg_ty(ctx.c, elem)).size == 0 { return }
+    let ty = llvm_ty(ctx.m, mut memo, body_reg_ty(ctx.c, dst))
+    let idx_ty = ptr_idx_ty(fe.ptr_width)
+    // Keep signed `inbounds` (`nusw`) and LLVM 19+ `nuw` off 32-bit `i32` array GEPs (matches `push_ir_unsigned_gep`).
+    let gep_op = unsigned_gep_op(fe.ptr_width)
+    if len <= 8 {
+        for i: u32 in 0..len {
+            let n = fresh_tmp(mut fe)
+            out.push("  %mar_"); out.push_u64(n); out.push(" = "); out.push(gep_op); out.push(ty); out.push(", ptr %areg_"); out.push_u64(dst.to_u64()); out.push(", "); out.push(idx_ty); out.push(" 0, "); out.push(idx_ty); out.push(" "); out.push_u64(i.to_u64()); push_inst_end(mut out, fe)
+            init_value(mut out, mut fe, ctx.c, ctx.m, mut memo, elem, ir_id("%mar_", n), CopyMode.Deep)?
+        }
+    } else {
+        fe.looped = true
+        let n = fresh_tmp(mut fe)
+        let at = ir_id("%areg_", dst.to_u64())
+        emit_ir4(mut out, fe, "  br label %arr_pre_~n\narr_pre_~:  br label %arr_hdr_~n\narr_hdr_~:  %ari_~n = phi ~3 [ 0, %arr_pre_~n ], [ %arn_~n, %arr_latch_~n ]\n  %arc_~n = icmp ult ~3 %ari_~n, ~0\n  br i1 %arc_~n, label %arr_body_~n, label %arr_done_~n\narr_body_~:  ", n, ir_id("", len.to_u64()), ty, at, idx_ty)
+        out.push("%arp_"); out.push_u64(n); out.push(" = "); out.push(gep_op); out.push(ty); out.push(", ptr "); out.push(at); out.push(", "); out.push(idx_ty); out.push(" 0, "); out.push(idx_ty); out.push(" %ari_"); out.push_u64(n); push_inst_end(mut out, fe)
+        init_value(mut out, mut fe, ctx.c, ctx.m, mut memo, elem, ir_id("%arp_", n), CopyMode.Deep)?
+        emit_ir0(mut out, fe, "  br label %arr_latch_~n\narr_latch_~:", n)
+        emit_ir1(mut out, fe, "  %arn_~n = add nuw ~0 %ari_~n, 1\n  br label %arr_hdr_~n\narr_done_~:", n, idx_ty)
+    }
+}

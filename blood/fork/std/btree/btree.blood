@@ -1,0 +1,919 @@
+/// An ordered map (`std.BTreeMap<K, V>`) and ordered set (`std.BTreeSet<T>`) backed by an
+/// arena-indexed B-tree (`B = 16`, `MIN_KEYS = 15`, `MAX_KEYS = 31`).
+///
+/// Nodes live in a compact 32-byte `buf<BTreeNode<K>>` addressed by `u32` indices, with freed
+/// slots recycled through `free: buf<u32>` (keeping each node's `keys` capacity for reuse).
+/// Parallel 4-byte value indices live in a flat slab `node_vals: buf<u32>` indexed at
+/// `nid * BTREE_STRIDE + i`, and child indices for internal nodes live in a flat slab
+/// `node_children: buf<u32>` indexed at `child_off + i` (recycled via `free_children: buf<u32>`).
+/// Live values live in a flat dense `values: buf<V>` directly on `BTreeMap` (paired with
+/// `val_node: buf<u32>` back-pointers for O(1) swap-remove).
+///
+/// Keeping `values` as a direct field of `BTreeMap` (never behind a nested `buf` or enum variant)
+/// lets [[std.BTreeMap.get_view]] project `Option<view V>` directly in place without
+/// `view_escapes` and keeps node shifts to compact 4-byte indices even for large `V`. The entire
+/// implementation is zero-`unsafe`, avoids recursive heap boxes and reference-count atomics, and
+/// requires no `Clone`, `Default`, or `Storable` bound on `K` or `V` for storage, lookup, insert,
+/// remove, or iteration.
+///
+/// `insert` and `remove` rebalance bottom-up using a fixed-depth stack (`BTREE_MAX_DEPTH = 16`),
+/// so duplicate inserts never split and missing removes never mutate the tree. Iteration, range
+/// queries, `Eq`, and `Show` walk the tree via a fixed-depth stack cursor with zero heap
+/// allocations for traversal state.
+namespace std;
+
+/// Minimum degree `B` of the B-tree: every non-root node holds `[B - 1, 2 * B - 1]` keys.
+priv const BTREE_B: u64 = 16;
+/// Minimum number of keys in any non-root node (`B - 1`).
+priv const BTREE_MIN_KEYS: u64 = BTREE_B - 1;
+/// Maximum number of keys in any node (`2 * B - 1`).
+priv const BTREE_MAX_KEYS: u64 = (2 * BTREE_B) - 1;
+/// Fixed per-node slot count in `node_vals` and `node_children` (`2 * B`, power of two).
+priv const BTREE_STRIDE: u64 = 2 * BTREE_B;
+/// Zero-initialized slab slot used to append one `node_vals` or `node_children` block in one copy.
+priv const BTREE_ZERO_SLOT: [u32; 32] = [0u32; 32];
+/// Sentinel `u32` index representing an empty tree or a leaf's absent `node_children` slot.
+priv const BTREE_NO_NODE: u32 = 0xffff_ffff;
+/// Fixed stack capacity for root-to-leaf paths and cursors. With `B = 16`, the full `u32`
+/// value-index space fits within depth 8 and the `u32` node-index space fits within depth 9, so 16
+/// levels leaves ample headroom with zero heap allocation.
+priv const BTREE_MAX_DEPTH: u64 = 16;
+
+/// One endpoint of an ordered range query on [[std.BTreeMap]] or [[std.BTreeSet]].
+@derive(Copy, Eq, Hash, Show)
+pub enum std.Bound<T> {
+    /// No limit on this side of the range.
+    Unbounded,
+    /// Includes the endpoint key `value`.
+    Included { value: T },
+    /// Excludes the endpoint key `value`.
+    Excluded { value: T },
+}
+
+/// One node in a [[std.BTreeMap]] arena (32 bytes). `child_off` is [[BTREE_NO_NODE]] for leaves
+/// or the starting index in `BTreeMap.node_children` for internal nodes.
+priv struct BTreeNode<K> {
+    priv keys: buf<K>,
+    priv child_off: u32,
+}
+
+/// An empty, unallocated leaf node used as a zero-cost placeholder during arena moves.
+@inline(always)
+priv fn BTreeNode.empty<K>() -> BTreeNode<K> {
+    BTreeNode<K> { keys: std.buf.new<K>(), child_off: BTREE_NO_NODE }
+}
+
+/// An ordered map from keys `K` to values `V` sorted by `std.Ord`.
+///
+/// Lookup, insert, and remove run in `O(log N)` time with zero element clones (keys and values
+/// are moved in place on insert/remove and borrowed on read). Callers needing owned copies of
+/// stored entries invoke the explicit `*_cloned` methods.
+pub struct std.BTreeMap<K, V> {
+    priv nodes: buf<BTreeNode<K>>,
+    priv free: buf<u32>,
+    priv node_vals: buf<u32>,
+    priv node_children: buf<u32>,
+    priv free_children: buf<u32>,
+    priv values: buf<V>,
+    priv val_node: buf<u32>,
+    priv root: u32,
+}
+
+/// Fixed-depth `(node, index)` stack shared by bottom-up mutation paths and in-order cursors.
+priv struct BTreeStack {
+    priv nodes: [u32; 16],
+    priv indices: [u8; 16],
+    priv depth: u64,
+}
+
+@inline(always)
+priv fn BTreeStack.new() -> BTreeStack {
+    BTreeStack { nodes: [0u32; 16], indices: [0u8; 16], depth: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn BTreeStack.push(mut s: BTreeStack, node: u32, index: u64) requires s.depth < BTREE_MAX_DEPTH {
+    let d: u64 = s.depth
+    s.nodes[d] = node
+    s.indices[d] = index.to_u8()
+    s.depth = d + 1
+}
+
+/// Reverses `b[from..b.len()]` in place via element swaps with zero clones.
+@overflow(wrap)
+priv fn btree_buf_reverse_from<T>(mut b: buf<T>, from: u64) {
+    let n: u64 = b.len()
+    if from + 1 >= n { return }
+    let s: [T] = b.slice_mut(0, n)
+    let lo: u64 = from
+    let hi: u64 = n - 1
+    while lo < hi {
+        s.swap(lo, hi)
+        lo += 1
+        hi -= 1
+    }
+}
+
+/// Inserts `x` into `b` at `idx` by moving the tail up one slot via swaps (zero clones).
+@inline
+@overflow(wrap)
+priv fn btree_buf_insert_at<T>(mut b: buf<T>, idx: u64, move x: T) requires idx <= b.len() {
+    let n: u64 = b.len()
+    b.push(move x)
+    if idx < n {
+        let s: [T] = b.slice_mut(0, n + 1)
+        let k: u64 = n
+        while k > idx {
+            s.swap(k - 1, k)
+            k -= 1
+        }
+    }
+}
+
+/// Removes and returns `b[idx]`, shifting the tail down one slot via swaps (zero clones).
+@inline
+@overflow(wrap)
+priv fn btree_buf_remove_at<T>(mut b: buf<T>, idx: u64) -> T requires idx < b.len() {
+    let n: u64 = b.len()
+    let last: u64 = n - 1
+    if idx < last {
+        let s: [T] = b.slice_mut(0, n)
+        let k: u64 = idx
+        while k < last {
+            s.swap(k, k + 1)
+            k += 1
+        }
+    }
+    b.pop()
+}
+
+/// Replaces `b[idx]` with `x` and returns the previous value without cloning or requiring
+/// `Storable`.
+priv fn btree_buf_replace_at<T>(mut b: buf<T>, idx: u64, move x: T) -> T requires idx < b.len() {
+    let last: u64 = b.len()
+    b.push(move x)
+    b.swap(idx, last)
+    b.pop()
+}
+
+/// Moves `src[at..]` into `dst` preserving order, with zero clones.
+@overflow(wrap)
+priv fn btree_buf_split_off<T>(mut src: buf<T>, at: u64, mut dst: buf<T>) requires at <= src.len() {
+    let count: u64 = src.len() - at
+    if count == 0 { return }
+    let start: u64 = dst.len()
+    dst.reserve(count)
+    for _i in 0..count { dst.push(src.pop()) }
+    btree_buf_reverse_from<T>(mut dst, start)
+}
+
+/// Inserts `x` at `base + idx` inside a `len`-item prefix of a fixed-stride `u32` slab.
+@inline(always)
+@overflow(wrap)
+priv fn btree_slab_insert(mut b: buf<u32>, base: u64, len: u64, idx: u64, x: u32) {
+    if idx < len { b.copy_within(base + idx + 1, base + idx, len - idx) }
+    b.set(base + idx, x)
+}
+
+/// Removes and returns `b[base + idx]` from a `len`-item prefix of a fixed-stride `u32` slab.
+@inline(always)
+@overflow(wrap)
+priv fn btree_slab_remove(mut b: buf<u32>, base: u64, len: u64, idx: u64) -> u32 {
+    let out: u32 = b.get(base + idx)
+    let last: u64 = len - 1
+    if idx < last { b.copy_within(base + idx, base + idx + 1, last - idx) }
+    out
+}
+
+/// Replaces `b[base + idx]` with `x` and returns the previous value.
+@overflow(wrap)
+priv fn btree_slab_replace(mut b: buf<u32>, base: u64, idx: u64, x: u32) -> u32 {
+    let old: u32 = b.get(base + idx)
+    b.set(base + idx, x)
+    old
+}
+
+/// Moves `nodes[id]` out and leaves an empty placeholder at `id` so multiple nodes' `keys` can be
+/// mutated side by side without aliasing borrows.
+priv fn btree_take_node<K>(mut nodes: buf<BTreeNode<K>>, id: u32) -> BTreeNode<K> {
+    btree_buf_replace_at<BTreeNode<K>>(mut nodes, id.to_u64(), BTreeNode.empty<K>())
+}
+
+/// Writes `node` back into arena slot `id`.
+priv fn btree_put_node<K>(mut nodes: buf<BTreeNode<K>>, id: u32, move node: BTreeNode<K>) {
+    nodes.set(id.to_u64(), move node)
+}
+
+/// Allocates a `BTREE_STRIDE`-slot block in `m.node_children`, returning its starting offset.
+@cold
+@overflow(wrap)
+priv fn btree_alloc_children<K, V>(mut m: BTreeMap<K, V>) -> u32 {
+    if m.free_children.len() > 0 { return m.free_children.pop() }
+    let off: u64 = m.node_children.len()
+    assert off + BTREE_STRIDE < BTREE_NO_NODE.to_u64()
+    m.node_children.reserve(BTREE_STRIDE)
+    m.node_children.copy_from_slice(off, BTREE_ZERO_SLOT, 0, BTREE_STRIDE)
+    off.to_u32()
+}
+
+/// Allocates a node slot, popping from the free list (reusing its empty `keys` buffer and
+/// `node_vals` slab) when available, or appending a fresh slot.
+@overflow(wrap)
+priv fn btree_alloc_node<K, V>(mut m: BTreeMap<K, V>, pre_reserve: bool) -> (u32, BTreeNode<K>) {
+    if m.free.len() > 0 {
+        let id: u32 = m.free.pop()
+        return (id, btree_take_node<K>(mut m.nodes, id))
+    }
+    let raw: u64 = m.nodes.len()
+    assert raw < BTREE_NO_NODE.to_u64()
+    // Keep one spare slot beyond `len` so `btree_take_node` avoids reallocating on the hot path.
+    m.nodes.reserve(2)
+    m.nodes.push(BTreeNode.empty<K>())
+    m.node_vals.reserve(BTREE_STRIDE)
+    m.node_vals.copy_from_slice(raw * BTREE_STRIDE, BTREE_ZERO_SLOT, 0, BTREE_STRIDE)
+    let node: BTreeNode<K> = BTreeNode.empty<K>()
+    if pre_reserve { node.keys.reserve(BTREE_STRIDE) }
+    (raw.to_u32(), move node)
+}
+
+/// Clears `node` while keeping its `keys` capacity, recycles its `node_children` block if internal,
+/// stores it back in slot `id`, and pushes `id` onto `m.free`.
+priv fn btree_free_node<K, V>(mut m: BTreeMap<K, V>, id: u32, move node: BTreeNode<K>) {
+    let slot: BTreeNode<K> = move node
+    slot.keys.truncate(0)
+    if slot.child_off != BTREE_NO_NODE {
+        m.free_children.push(slot.child_off)
+        slot.child_off = BTREE_NO_NODE
+    }
+    m.nodes.set(id.to_u64(), move slot)
+    m.free.push(id)
+}
+
+/// Appends `v` to the dense `values` arena, recording `owner` as the node currently referencing it.
+@inline(always)
+priv fn btree_alloc_val<K, V>(mut m: BTreeMap<K, V>, owner: u32, move v: V) -> u32 {
+    let raw: u64 = m.values.len()
+    assert raw <= std.u32.MAX.to_u64()
+    // Keep one spare slot beyond `len` so duplicate-key replacement avoids reallocating.
+    m.values.reserve(2)
+    m.values.push(move v)
+    m.val_node.push(owner)
+    raw.to_u32()
+}
+
+/// Updates `val_node` for every value index in `node_vals[base .. base + count]` to `owner`.
+@overflow(wrap)
+priv fn btree_set_vals_owner(mut val_node: buf<u32>, node_vals: buf<u32>, base: u64, count: u64, owner: u32) {
+    if count == 0 { return }
+    let vs: [u32] = node_vals.slice(base, base + count)
+    let vn: [u32] = val_node.slice_mut(0, val_node.len())
+    let i: u64 = 0
+    while i < count {
+        vn[vs[i].to_u64()] = owner
+        i += 1
+    }
+}
+
+/// Removes and returns `m.values[vid]` via O(1) swap-remove, repointing the moved tail value's
+/// entry in its owning node (32-lane `u32x8` scan; `last_u32` is unique in `ov[0..nvals]`, so
+/// `trailing_zeros` ignores any stale tail copy in `ov[nvals..BTREE_STRIDE]`). Every live node
+/// must be stored back in `m.nodes` and `vid` must already be detached from its former node.
+@inline
+@overflow(wrap)
+priv fn btree_remove_val<K, V>(mut m: BTreeMap<K, V>, vid: u32) -> V {
+    let idx: u64 = vid.to_u64()
+    let last: u64 = m.values.len() - 1
+    if idx != last {
+        let owner_nid: u64 = m.val_node.get(last).to_u64()
+        let last_u32: u32 = last.to_u32()
+        let nvals: u64 = m.nodes.get(owner_nid).keys.len()
+        let voff: u64 = owner_nid * BTREE_STRIDE
+        let ov: [u32] = m.node_vals.slice(voff, voff + BTREE_STRIDE)
+        let needle: simd<u32, 8> = std.simd.u32x8.splat(last_u32)
+        let m0: u32 = (std.simd.u32x8.load_slice(ov, 0) == needle).bitmask()
+        let m1: u32 = (std.simd.u32x8.load_slice(ov, 8) == needle).bitmask()
+        let m2: u32 = (std.simd.u32x8.load_slice(ov, 16) == needle).bitmask()
+        let m3: u32 = (std.simd.u32x8.load_slice(ov, 24) == needle).bitmask()
+        let mask: u32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+        let pos: u64 = mask.trailing_zeros().to_u64()
+        assert pos < nvals
+        m.node_vals.set(voff + pos, vid)
+        m.values.swap(idx, last)
+        m.val_node.set(idx, owner_nid.to_u32())
+    }
+    m.val_node.truncate(last)
+    m.values.pop()
+}
+
+/// Binary-searches `keys` (strictly ascending, `len <= BTREE_MAX_KEYS`) for `k`, returning
+/// `(found, index)` where `index` is the matching slot on hit or the first slot greater than `k`
+/// on miss. Uses straight-line branchless Shar steps for `<= 8`-byte keys (targets conditional
+/// moves; ThinLTO or custom `Ord` may still emit branches) and clean two-way `is` dispatch for
+/// wider keys.
+@inline(always)
+@overflow(wrap)
+priv fn btree_search_keys<K: std.Ord>(keys: buf<K>, k: K) -> (bool, u64) {
+    let s: [K] = keys.slice(0, keys.len())
+    let n: u64 = s.len
+    if n == 0 { return (false, 0) }
+    if std.mem.size_of<K>() <= 8 {
+        let base: u64 = 0
+        if n >= 16 {
+            let d: u64 = n - 16
+            if !(std.Ord.cmp(s[d], k) is Ordering.Greater) { base = d }
+            if !(std.Ord.cmp(s[base + 8], k) is Ordering.Greater) { base += 8 }
+            if !(std.Ord.cmp(s[base + 4], k) is Ordering.Greater) { base += 4 }
+            if !(std.Ord.cmp(s[base + 2], k) is Ordering.Greater) { base += 2 }
+            if !(std.Ord.cmp(s[base + 1], k) is Ordering.Greater) { base += 1 }
+        } else if n >= 8 {
+            let d: u64 = n - 8
+            if !(std.Ord.cmp(s[d], k) is Ordering.Greater) { base = d }
+            if !(std.Ord.cmp(s[base + 4], k) is Ordering.Greater) { base += 4 }
+            if !(std.Ord.cmp(s[base + 2], k) is Ordering.Greater) { base += 2 }
+            if !(std.Ord.cmp(s[base + 1], k) is Ordering.Greater) { base += 1 }
+        } else if n >= 4 {
+            let d: u64 = n - 4
+            if !(std.Ord.cmp(s[d], k) is Ordering.Greater) { base = d }
+            if !(std.Ord.cmp(s[base + 2], k) is Ordering.Greater) { base += 2 }
+            if !(std.Ord.cmp(s[base + 1], k) is Ordering.Greater) { base += 1 }
+        } else if n >= 2 {
+            let d: u64 = n - 2
+            if !(std.Ord.cmp(s[d], k) is Ordering.Greater) { base = d }
+            if !(std.Ord.cmp(s[base + 1], k) is Ordering.Greater) { base += 1 }
+        }
+        let o: Ordering = std.Ord.cmp(s[base], k)
+        if o is Ordering.Equal { return (true, base) }
+        return (false, if o is Ordering.Less { base + 1 } else { base })
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let o: Ordering = std.Ord.cmp(s[mid], k)
+        if o is Ordering.Less { lo = mid + 1 } else if o is Ordering.Greater { hi = mid } else { return (true, mid) }
+    }
+    (false, lo)
+}
+
+/// Searches non-empty `m` for `k`, returning its `u32` value index into `m.values`, or `None` when
+/// absent. Callers check `m.root != BTREE_NO_NODE` inline first.
+@overflow(wrap)
+priv fn btree_find_val<K: std.Ord, V>(m: BTreeMap<K, V>, k: K) -> Option<u32> {
+    let nodes: [BTreeNode<K>] = m.nodes.slice(0, m.nodes.len())
+    let cur: u32 = m.root
+    loop {
+        let nid: u64 = cur.to_u64()
+        let (found, idx): (bool, u64) = btree_search_keys<K>(nodes[nid].keys, k)
+        if found { return .Some(m.node_vals.get(nid * BTREE_STRIDE + idx)) }
+        let coff: u32 = nodes[nid].child_off
+        if coff == BTREE_NO_NODE { return .None }
+        cur = m.node_children.get(coff.to_u64() + idx)
+    }
+}
+
+/// Walks down the leftmost (`last == false`) or rightmost (`last == true`) spine of a non-empty
+/// tree, returning `(leaf_nid, key_index)`.
+@inline(always)
+@overflow(wrap)
+priv fn btree_edge_leaf<K>(nodes: [BTreeNode<K>], children: [u32], root: u32, last: bool) -> (u64, u64) {
+    let cur: u32 = root
+    loop {
+        let nid: u64 = cur.to_u64()
+        let coff: u32 = nodes[nid].child_off
+        if coff == BTREE_NO_NODE {
+            return (nid, if last { nodes[nid].keys.len() - 1 } else { 0 })
+        }
+        let step: u64 = if last { nodes[nid].keys.len() } else { 0 }
+        cur = children[coff.to_u64() + step]
+    }
+}
+
+/// Pushes `(nid, 0)` along the leftmost spine starting at `start` down to a leaf.
+@inline(always)
+priv fn btree_cursor_push_leftmost<K>(nodes: [BTreeNode<K>], children: [u32], mut c: BTreeStack, start: u32) {
+    let cur: u32 = start
+    loop {
+        let nid: u64 = cur.to_u64()
+        c.push(cur, 0)
+        let coff: u32 = nodes[nid].child_off
+        if coff == BTREE_NO_NODE { break }
+        cur = children[coff.to_u64()]
+    }
+}
+
+/// Positions a cursor at the first entry of a tree in ascending order, or empty when absent.
+priv fn btree_cursor_init<K>(nodes: [BTreeNode<K>], children: [u32], root: u32) -> BTreeStack {
+    let c: BTreeStack = BTreeStack.new()
+    if root != BTREE_NO_NODE { btree_cursor_push_leftmost<K>(nodes, children, mut c, root) }
+    c
+}
+
+/// Positions a cursor at the first entry satisfying the lower bound `lo`.
+@inline(always)
+@overflow(wrap)
+priv fn btree_cursor_init_lower<K: std.Ord>(nodes: [BTreeNode<K>], children: [u32], root: u32, lo: Bound<K>) -> BTreeStack {
+    let c: BTreeStack = BTreeStack.new()
+    if root == BTREE_NO_NODE { return c }
+    if lo is Bound.Unbounded {
+        btree_cursor_push_leftmost<K>(nodes, children, mut c, root)
+        return c
+    }
+    let excl: bool = lo is Bound.Excluded
+    let cur: u32 = root
+    loop {
+        let nid: u64 = cur.to_u64()
+        let (found, pos): (bool, u64) = match lo {
+            Bound.Included { value } => btree_search_keys<K>(nodes[nid].keys, value),
+            Bound.Excluded { value } => btree_search_keys<K>(nodes[nid].keys, value),
+            Bound.Unbounded => (false, 0),
+        }
+        if found && !excl {
+            c.push(cur, pos)
+            return c
+        }
+        let next_pos: u64 = if found { pos + 1 } else { pos }
+        if next_pos < nodes[nid].keys.len() { c.push(cur, next_pos) }
+        let coff: u32 = nodes[nid].child_off
+        if coff == BTREE_NO_NODE { return c }
+        cur = children[coff.to_u64() + next_pos]
+    }
+}
+
+/// Pops the next contiguous in-order slice `(nid, idx, end)` from `c` (an entire remaining leaf
+/// run or a single internal entry) and advances `c` past it.
+@inline(always)
+@overflow(wrap)
+priv fn btree_cursor_chunk<K>(nodes: [BTreeNode<K>], children: [u32], mut c: BTreeStack) -> (u64, u64, u64) requires c.depth > 0 {
+    let top: u64 = c.depth - 1
+    let nid: u64 = c.nodes[top].to_u64()
+    let idx: u64 = c.indices[top].to_u64()
+    let klen: u64 = nodes[nid].keys.len()
+    let coff: u32 = nodes[nid].child_off
+    let is_leaf: bool = coff == BTREE_NO_NODE
+    let end: u64 = if is_leaf { klen } else { idx + 1 }
+    if end < klen { c.indices[top] = end.to_u8() } else { c.depth = top }
+    if !is_leaf { btree_cursor_push_leftmost<K>(nodes, children, mut c, children[coff.to_u64() + end]) }
+    (nid, idx, end)
+}
+
+/// Advances `c` past its current top entry and returns `(nid, index)` of that consumed entry.
+@inline(always)
+@overflow(wrap)
+priv fn btree_cursor_next<K>(nodes: [BTreeNode<K>], children: [u32], mut c: BTreeStack) -> (u64, u64) requires c.depth > 0 {
+    let top: u64 = c.depth - 1
+    let nid: u64 = c.nodes[top].to_u64()
+    let idx: u64 = c.indices[top].to_u64()
+    let next_idx: u64 = idx + 1
+    if next_idx < nodes[nid].keys.len() { c.indices[top] = next_idx.to_u8() } else { c.depth = top }
+    let coff: u32 = nodes[nid].child_off
+    if coff != BTREE_NO_NODE {
+        btree_cursor_push_leftmost<K>(nodes, children, mut c, children[coff.to_u64() + next_idx])
+    }
+    (nid, idx)
+}
+
+/// Whether `key` still lies within the upper bound `hi`.
+@inline(always)
+priv fn btree_within_upper<K: std.Ord>(key: K, hi: Bound<K>) -> bool {
+    match hi {
+        Bound.Unbounded => true,
+        Bound.Included { value } => !(std.Ord.cmp(key, value) is Ordering.Greater),
+        Bound.Excluded { value } => std.Ord.cmp(key, value) is Ordering.Less,
+    }
+}
+
+/// Splits an overfull node `left_id` (holding `BTREE_STRIDE` keys and vals) into `left`
+/// (`BTREE_MIN_KEYS` keys), a promoted median `(pk, pv_id)`, and a new `right` node (`BTREE_B` keys).
+@cold
+@overflow(wrap)
+priv fn btree_split_node<K, V>(
+    mut m: BTreeMap<K, V>,
+    left_id: u32,
+    move left_in: BTreeNode<K>,
+    ins_child_pos: u64,
+    ins_child_id: u32,
+) -> (K, u32, u32) {
+    let left: BTreeNode<K> = move left_in
+    let (right_id, right_init): (u32, BTreeNode<K>) = btree_alloc_node<K, V>(mut m, true)
+    let right: BTreeNode<K> = move right_init
+    let right_start: u64 = BTREE_MIN_KEYS + 1
+    let right_count: u64 = BTREE_STRIDE - right_start
+    btree_buf_split_off<K>(mut left.keys, right_start, mut right.keys)
+    let promoted_k: K = left.keys.pop()
+    let lv: u64 = left_id.to_u64() * BTREE_STRIDE
+    let rv: u64 = right_id.to_u64() * BTREE_STRIDE
+    m.node_vals.copy_within(rv, lv + right_start, right_count)
+    let promoted_vid: u32 = m.node_vals.get(lv + BTREE_MIN_KEYS)
+    if left.child_off != BTREE_NO_NODE {
+        let rc_u32: u32 = btree_alloc_children<K, V>(mut m)
+        right.child_off = rc_u32
+        let lc: u64 = left.child_off.to_u64()
+        let rc: u64 = rc_u32.to_u64()
+        if ins_child_pos < right_start {
+            m.node_children.copy_within(rc, lc + BTREE_MIN_KEYS, right_count + 1)
+            btree_slab_insert(mut m.node_children, lc, BTREE_MIN_KEYS, ins_child_pos, ins_child_id)
+        } else {
+            m.node_children.copy_within(rc, lc + right_start, right_count)
+            btree_slab_insert(mut m.node_children, rc, right_count, ins_child_pos - right_start, ins_child_id)
+        }
+    }
+    btree_set_vals_owner(mut m.val_node, m.node_vals, rv, right_count, right_id)
+    btree_put_node<K>(mut m.nodes, left_id, move left)
+    btree_put_node<K>(mut m.nodes, right_id, move right)
+    (move promoted_k, promoted_vid, right_id)
+}
+
+/// Inserts the first entry into an empty `BTreeMap`.
+@cold
+@overflow(wrap)
+priv fn btree_insert_empty<K, V>(mut m: BTreeMap<K, V>, move k: K, move v: V) {
+    let (root_id, root_init): (u32, BTreeNode<K>) = btree_alloc_node<K, V>(mut m, false)
+    let vid: u32 = btree_alloc_val<K, V>(mut m, root_id, move v)
+    let root: BTreeNode<K> = move root_init
+    root.keys.push(move k)
+    m.node_vals.set(root_id.to_u64() * BTREE_STRIDE, vid)
+    btree_put_node<K>(mut m.nodes, root_id, move root)
+    m.root = root_id
+}
+
+/// Splits an overfull leaf `cur_id` and propagates promoted medians up `path`.
+@cold
+@overflow(wrap)
+priv fn btree_finish_split<K, V>(mut m: BTreeMap<K, V>, cur_id: u32, mut path: BTreeStack) {
+    let leaf: BTreeNode<K> = btree_take_node<K>(mut m.nodes, cur_id)
+    let (pk0, pv0, r0): (K, u32, u32) = btree_split_node<K, V>(mut m, cur_id, move leaf, 0, BTREE_NO_NODE)
+    let left_id: u32 = cur_id
+    let promo_k: K = move pk0
+    let promo_vid: u32 = pv0
+    let right_id: u32 = r0
+    loop {
+        if path.depth == 0 {
+            let (new_root_id, nr_init): (u32, BTreeNode<K>) = btree_alloc_node<K, V>(mut m, true)
+            let nr_coff: u32 = btree_alloc_children<K, V>(mut m)
+            let nr: BTreeNode<K> = move nr_init
+            nr.child_off = nr_coff
+            nr.keys.push(move promo_k)
+            m.node_vals.set(new_root_id.to_u64() * BTREE_STRIDE, promo_vid)
+            let rc: u64 = nr_coff.to_u64()
+            m.node_children.set(rc, left_id)
+            m.node_children.set(rc + 1, right_id)
+            m.val_node.set(promo_vid.to_u64(), new_root_id)
+            btree_put_node<K>(mut m.nodes, new_root_id, move nr)
+            m.root = new_root_id
+            return
+        }
+        let d: u64 = path.depth - 1
+        let parent_id: u32 = path.nodes[d]
+        let pidx: u64 = path.indices[d].to_u64()
+        path.depth = d
+        let p_nid: u64 = parent_id.to_u64()
+        let p_klen: u64 = m.nodes.get(p_nid).keys.len()
+        btree_buf_insert_at<K>(mut m.nodes[p_nid].keys, pidx, move promo_k)
+        btree_slab_insert(mut m.node_vals, p_nid * BTREE_STRIDE, p_klen, pidx, promo_vid)
+        m.val_node.set(promo_vid.to_u64(), parent_id)
+        if p_klen < BTREE_MAX_KEYS {
+            let p_coff: u64 = m.nodes.get(p_nid).child_off.to_u64()
+            btree_slab_insert(mut m.node_children, p_coff, p_klen + 1, pidx + 1, right_id)
+            return
+        }
+        let parent: BTreeNode<K> = btree_take_node<K>(mut m.nodes, parent_id)
+        let (npk, npv, nr_id): (K, u32, u32) = btree_split_node<K, V>(mut m, parent_id, move parent, pidx + 1, right_id)
+        left_id = parent_id
+        promo_k = move npk
+        promo_vid = npv
+        right_id = nr_id
+    }
+}
+
+/// Restores the `>= BTREE_MIN_KEYS` invariant along `path` starting at `start_id` after removing
+/// one entry from a leaf, collapsing an emptied root when its sole child rises.
+@cold
+@overflow(wrap)
+priv fn btree_rebalance_after_remove<K, V>(mut m: BTreeMap<K, V>, start_id: u32, mut path: BTreeStack) {
+    let cur_id: u32 = start_id
+    while path.depth > 0 {
+        let cur_nid: u64 = cur_id.to_u64()
+        let cur_len: u64 = m.nodes.get(cur_nid).keys.len()
+        if cur_len >= BTREE_MIN_KEYS { return }
+        let d: u64 = path.depth - 1
+        let parent_id: u32 = path.nodes[d]
+        let cidx: u64 = path.indices[d].to_u64()
+        path.depth = d
+        let p_nid: u64 = parent_id.to_u64()
+        let p_keys: u64 = m.nodes.get(p_nid).keys.len()
+        let p_coff: u64 = m.nodes.get(p_nid).child_off.to_u64()
+        let p_voff: u64 = p_nid * BTREE_STRIDE
+        let cur_voff: u64 = cur_nid * BTREE_STRIDE
+        // Case 1: borrow the largest entry from the left sibling.
+        if cidx > 0 {
+            let left_id: u32 = m.node_children.get(p_coff + cidx - 1)
+            let left_nid: u64 = left_id.to_u64()
+            let left_len: u64 = m.nodes.get(left_nid).keys.len()
+            if left_len > BTREE_MIN_KEYS {
+                let lk: K = m.nodes[left_nid].keys.pop()
+                let lv: u32 = m.node_vals.get(left_nid * BTREE_STRIDE + left_len - 1)
+                let pk: K = btree_buf_replace_at<K>(mut m.nodes[p_nid].keys, cidx - 1, move lk)
+                let pv: u32 = btree_slab_replace(mut m.node_vals, p_voff, cidx - 1, lv)
+                btree_buf_insert_at<K>(mut m.nodes[cur_nid].keys, 0, move pk)
+                btree_slab_insert(mut m.node_vals, cur_voff, cur_len, 0, pv)
+                m.val_node.set(lv.to_u64(), parent_id)
+                m.val_node.set(pv.to_u64(), cur_id)
+                let l_coff: u32 = m.nodes.get(left_nid).child_off
+                if l_coff != BTREE_NO_NODE {
+                    let lc: u32 = m.node_children.get(l_coff.to_u64() + left_len)
+                    let c_coff: u64 = m.nodes.get(cur_nid).child_off.to_u64()
+                    btree_slab_insert(mut m.node_children, c_coff, cur_len + 1, 0, lc)
+                }
+                return
+            }
+        }
+        // Case 2: borrow the smallest entry from the right sibling.
+        if cidx < p_keys {
+            let right_id: u32 = m.node_children.get(p_coff + cidx + 1)
+            let right_nid: u64 = right_id.to_u64()
+            let right_len: u64 = m.nodes.get(right_nid).keys.len()
+            if right_len > BTREE_MIN_KEYS {
+                let rk: K = btree_buf_remove_at<K>(mut m.nodes[right_nid].keys, 0)
+                let rv: u32 = btree_slab_remove(mut m.node_vals, right_nid * BTREE_STRIDE, right_len, 0)
+                let pk: K = btree_buf_replace_at<K>(mut m.nodes[p_nid].keys, cidx, move rk)
+                let pv: u32 = btree_slab_replace(mut m.node_vals, p_voff, cidx, rv)
+                m.nodes[cur_nid].keys.push(move pk)
+                m.node_vals.set(cur_voff + cur_len, pv)
+                m.val_node.set(rv.to_u64(), parent_id)
+                m.val_node.set(pv.to_u64(), cur_id)
+                let r_coff: u32 = m.nodes.get(right_nid).child_off
+                if r_coff != BTREE_NO_NODE {
+                    let rc: u32 = btree_slab_remove(mut m.node_children, r_coff.to_u64(), right_len + 1, 0)
+                    let c_coff: u64 = m.nodes.get(cur_nid).child_off.to_u64()
+                    m.node_children.set(c_coff + cur_len + 1, rc)
+                }
+                return
+            }
+        }
+        // Case 3: merge the right node into the left node (unified separator index).
+        let sep: u64 = if cidx > 0 { cidx - 1 } else { 0 }
+        let left_id: u32 = m.node_children.get(p_coff + sep)
+        let right_id: u32 = m.node_children.get(p_coff + sep + 1)
+        let left_nid: u64 = left_id.to_u64()
+        let right_nid: u64 = right_id.to_u64()
+        let left_len: u64 = m.nodes.get(left_nid).keys.len()
+        let right_len: u64 = m.nodes.get(right_nid).keys.len()
+        let lv: u64 = left_nid * BTREE_STRIDE
+        let rv: u64 = right_nid * BTREE_STRIDE
+        let pk: K = btree_buf_remove_at<K>(mut m.nodes[p_nid].keys, sep)
+        let pv: u32 = btree_slab_remove(mut m.node_vals, p_voff, p_keys, sep)
+        let _ = btree_slab_remove(mut m.node_children, p_coff, p_keys + 1, sep + 1)
+        m.val_node.set(pv.to_u64(), left_id)
+        btree_set_vals_owner(mut m.val_node, m.node_vals, rv, right_len, left_id)
+        m.node_vals.set(lv + left_len, pv)
+        if right_len > 0 { m.node_vals.copy_within(lv + left_len + 1, rv, right_len) }
+        let l_coff: u32 = m.nodes.get(left_nid).child_off
+        if l_coff != BTREE_NO_NODE {
+            let r_coff: u64 = m.nodes.get(right_nid).child_off.to_u64()
+            m.node_children.copy_within(l_coff.to_u64() + left_len + 1, r_coff, right_len + 1)
+        }
+        let left: BTreeNode<K> = btree_take_node<K>(mut m.nodes, left_id)
+        let right: BTreeNode<K> = btree_take_node<K>(mut m.nodes, right_id)
+        left.keys.push(move pk)
+        btree_buf_split_off<K>(mut right.keys, 0, mut left.keys)
+        btree_put_node<K>(mut m.nodes, left_id, move left)
+        btree_free_node<K, V>(mut m, right_id, move right)
+        cur_id = parent_id
+    }
+    if m.nodes.get(cur_id.to_u64()).keys.len() == 0 {
+        let root: BTreeNode<K> = btree_take_node<K>(mut m.nodes, cur_id)
+        m.root = if root.child_off != BTREE_NO_NODE {
+            m.node_children.get(root.child_off.to_u64())
+        } else {
+            BTREE_NO_NODE
+        }
+        btree_free_node<K, V>(mut m, cur_id, move root)
+    }
+}
+
+/// Returns an empty `BTreeMap`. Allocates nothing until the first insertion.
+pub fn std.BTreeMap.new<K, V>() -> BTreeMap<K, V> {
+    BTreeMap<K, V> {
+        nodes: std.buf.new<BTreeNode<K>>(),
+        free: std.buf.new<u32>(),
+        node_vals: std.buf.new<u32>(),
+        node_children: std.buf.new<u32>(),
+        free_children: std.buf.new<u32>(),
+        values: std.buf.new<V>(),
+        val_node: std.buf.new<u32>(),
+        root: BTREE_NO_NODE,
+    }
+}
+
+/// Returns the number of entries stored in `m`.
+@inline
+pub fn std.BTreeMap.len<K, V>(m: BTreeMap<K, V>) -> u64 { m.values.len() }
+
+/// Returns `true` when `m` holds zero entries.
+@inline
+pub fn std.BTreeMap.is_empty<K, V>(m: BTreeMap<K, V>) -> bool { m.values.len() == 0 }
+
+/// Removes every entry from `m`, dropping all keys and values while keeping the outer arena
+/// buffer capacities for reuse.
+pub fn std.BTreeMap.clear<K, V>(mut m: BTreeMap<K, V>) {
+    m.nodes.truncate(0)
+    m.free.truncate(0)
+    m.node_vals.truncate(0)
+    m.node_children.truncate(0)
+    m.free_children.truncate(0)
+    m.values.truncate(0)
+    m.val_node.truncate(0)
+    m.root = BTREE_NO_NODE
+}
+
+/// Borrows the value stored for `k` in place as `view V` without cloning, or `None` when `k` is
+/// absent.
+@inline(always)
+pub fn std.BTreeMap.get_view<K: std.Ord, V>(m: BTreeMap<K, V>, k: K) -> Option<view V> {
+    if m.root == BTREE_NO_NODE { return Option<view V>.None }
+    let .Some(vid) = btree_find_val<K, V>(m, k) else { return .None }
+    Option<view V>.Some(m.values.get(vid.to_u64()))
+}
+
+/// Returns an owned clone of the value stored for `k`, or `None` when `k` is absent. Prefer
+/// [[std.BTreeMap.get_view]] when a read borrow suffices.
+@inline(always)
+pub fn std.BTreeMap.get_cloned<K: std.Ord, V: std.Clone>(m: BTreeMap<K, V>, k: K) -> Option<V> {
+    if m.root == BTREE_NO_NODE { return Option<V>.None }
+    let .Some(vid) = btree_find_val<K, V>(m, k) else { return .None }
+    Option<V>.Some(m.values.get(vid.to_u64()).clone())
+}
+
+/// Returns `true` when `m` contains an entry equal to `k` under `std.Ord`.
+@inline(always)
+pub fn std.BTreeMap.contains<K: std.Ord, V>(m: BTreeMap<K, V>, k: K) -> bool {
+    if m.root == BTREE_NO_NODE { return false }
+    btree_find_val<K, V>(m, k) is .Some
+}
+
+/// Shared insert/replace core; writes the previous value to `out_old` only when `keep_old` is true.
+@inline
+@overflow(wrap)
+priv fn btree_upsert<K: std.Ord, V>(mut m: BTreeMap<K, V>, move k: K, move v: V, keep_old: bool, mut out_old: Option<V>) {
+    if m.root == BTREE_NO_NODE {
+        btree_insert_empty<K, V>(mut m, move k, move v)
+        return
+    }
+    let path: BTreeStack = BTreeStack.new()
+    let cur_id: u32 = m.root
+    let insert_idx: u64 = 0
+    loop {
+        let nid: u64 = cur_id.to_u64()
+        let (found, idx): (bool, u64) = btree_search_keys<K>(m.nodes.get(nid).keys, k)
+        if found {
+            let vid: u64 = m.node_vals.get(nid * BTREE_STRIDE + idx).to_u64()
+            if keep_old {
+                out_old = Option<V>.Some(btree_buf_replace_at<V>(mut m.values, vid, move v))
+            } else {
+                m.values.set(vid, move v)
+            }
+            return
+        }
+        let coff: u32 = m.nodes.get(nid).child_off
+        if coff == BTREE_NO_NODE {
+            insert_idx = idx
+            break
+        }
+        let child: u32 = m.node_children.get(coff.to_u64() + idx)
+        path.push(cur_id, idx)
+        cur_id = child
+    }
+    let leaf_nid: u64 = cur_id.to_u64()
+    let klen: u64 = m.nodes.get(leaf_nid).keys.len()
+    let vid: u32 = btree_alloc_val<K, V>(mut m, cur_id, move v)
+    btree_buf_insert_at<K>(mut m.nodes[leaf_nid].keys, insert_idx, move k)
+    btree_slab_insert(mut m.node_vals, leaf_nid * BTREE_STRIDE, klen, insert_idx, vid)
+    if klen == BTREE_MAX_KEYS {
+        btree_finish_split<K, V>(mut m, cur_id, mut path)
+    }
+}
+
+/// Sets the value at `k`: inserts `(k, v)` when absent, or overwrites its value in place without
+/// cloning or splitting (keeping the existing key instance) and discards the previous value. Use
+/// [[std.BTreeMap.replace]] when the previous value is needed.
+@inline
+pub fn std.BTreeMap.insert<K: std.Ord, V>(mut m: BTreeMap<K, V>, move k: K, move v: V) {
+    let drop_old: Option<V> = Option<V>.None
+    btree_upsert<K, V>(mut m, move k, move v, false, mut drop_old)
+}
+
+/// Replaces the value at `k` in place (inserting `(k, v)` when absent) without cloning or
+/// splitting, keeping the existing key instance. Returns `Some(old_value)` when `k` was already
+/// present, or `None` otherwise.
+pub fn std.BTreeMap.replace<K: std.Ord, V>(mut m: BTreeMap<K, V>, move k: K, move v: V) -> Option<V> {
+    let out_old: Option<V> = Option<V>.None
+    btree_upsert<K, V>(mut m, move k, move v, true, mut out_old)
+    out_old
+}
+
+/// Removes the entry matching `k` from `m` and returns its value without cloning, or `None` when
+/// `k` is absent (leaving the tree untouched).
+@overflow(wrap)
+pub fn std.BTreeMap.remove<K: std.Ord, V>(mut m: BTreeMap<K, V>, k: K) -> Option<V> {
+    if m.root == BTREE_NO_NODE { return Option<V>.None }
+    let path: BTreeStack = BTreeStack.new()
+    let cur_id: u32 = m.root
+    let hit_idx: u64 = 0
+    loop {
+        let nid: u64 = cur_id.to_u64()
+        let (found, idx): (bool, u64) = btree_search_keys<K>(m.nodes.get(nid).keys, k)
+        if found { hit_idx = idx; break }
+        let coff: u32 = m.nodes.get(nid).child_off
+        if coff == BTREE_NO_NODE { return Option<V>.None }
+        let child: u32 = m.node_children.get(coff.to_u64() + idx)
+        path.push(cur_id, idx)
+        cur_id = child
+    }
+    let hit_nid: u64 = cur_id.to_u64()
+    let hit_coff: u32 = m.nodes.get(hit_nid).child_off
+    if hit_coff == BTREE_NO_NODE {
+        let klen: u64 = m.nodes.get(hit_nid).keys.len()
+        let _ = btree_buf_remove_at<K>(mut m.nodes[hit_nid].keys, hit_idx)
+        let old_vid: u32 = btree_slab_remove(mut m.node_vals, hit_nid * BTREE_STRIDE, klen, hit_idx)
+        let old_v: V = btree_remove_val<K, V>(mut m, old_vid)
+        let rem: u64 = klen - 1
+        if (path.depth > 0 && rem < BTREE_MIN_KEYS) || rem == 0 {
+            btree_rebalance_after_remove<K, V>(mut m, cur_id, mut path)
+        }
+        return Option<V>.Some(move old_v)
+    }
+    // Internal match: swap with the in-order predecessor from the rightmost leaf of `children[hit_idx]`.
+    let target_id: u32 = cur_id
+    let first_left: u32 = m.node_children.get(hit_coff.to_u64() + hit_idx)
+    path.push(target_id, hit_idx)
+    let leaf_id: u32 = first_left
+    loop {
+        let lnid: u64 = leaf_id.to_u64()
+        let lcoff: u32 = m.nodes.get(lnid).child_off
+        if lcoff == BTREE_NO_NODE { break }
+        let last_c: u64 = m.nodes.get(lnid).keys.len()
+        let next_c: u32 = m.node_children.get(lcoff.to_u64() + last_c)
+        path.push(leaf_id, last_c)
+        leaf_id = next_c
+    }
+    let leaf_nid: u64 = leaf_id.to_u64()
+    let rem: u64 = m.nodes.get(leaf_nid).keys.len() - 1
+    let pred_k: K = m.nodes[leaf_nid].keys.pop()
+    let pred_vid: u32 = m.node_vals.get(leaf_nid * BTREE_STRIDE + rem)
+    m.nodes[hit_nid].keys.set(hit_idx, move pred_k)
+    let old_vid: u32 = btree_slab_replace(mut m.node_vals, hit_nid * BTREE_STRIDE, hit_idx, pred_vid)
+    m.val_node.set(pred_vid.to_u64(), target_id)
+    let old_v: V = btree_remove_val<K, V>(mut m, old_vid)
+    if rem < BTREE_MIN_KEYS { btree_rebalance_after_remove<K, V>(mut m, leaf_id, mut path) }
+    Option<V>.Some(move old_v)
+}
+
+/// Returns an owned clone of the smallest `(key, value)` pair in `m`, or `None` when empty.
+pub fn std.BTreeMap.first_key_value_cloned<K: std.Clone, V: std.Clone>(m: BTreeMap<K, V>) -> Option<(K, V)> {
+    if m.root == BTREE_NO_NODE { return Option<(K, V)>.None }
+    let (nid, idx): (u64, u64) = btree_edge_leaf<K>(m.nodes.slice(0, m.nodes.len()), m.node_children.slice(0, m.node_children.len()), m.root, false)
+    let vid: u64 = m.node_vals.get(nid * BTREE_STRIDE + idx).to_u64()
+    Option<(K, V)>.Some((m.nodes.get(nid).keys.get(idx).clone(), m.values.get(vid).clone()))
+}
+
+/// Returns an owned clone of the largest `(key, value)` pair in `m`, or `None` when empty.
+pub fn std.BTreeMap.last_key_value_cloned<K: std.Clone, V: std.Clone>(m: BTreeMap<K, V>) -> Option<(K, V)> {
+    if m.root == BTREE_NO_NODE { return Option<(K, V)>.None }
+    let (nid, idx): (u64, u64) = btree_edge_leaf<K>(m.nodes.slice(0, m.nodes.len()), m.node_children.slice(0, m.node_children.len()), m.root, true)
+    let vid: u64 = m.node_vals.get(nid * BTREE_STRIDE + idx).to_u64()
+    Option<(K, V)>.Some((m.nodes.get(nid).keys.get(idx).clone(), m.values.get(vid).clone()))
+}
+
+/// Removes and returns the smallest (`last == false`) or largest (`last == true`) key from `m`,
+/// writing the paired value into `out_v` (left `None` when empty). Returning `Option<K>` with an
+/// out-slot for `V` lets `BTreeSet.pop_first` / `pop_last` share this body without unpacking
+/// `Option<(T, ())>` (which triggers `view_escapes` in the access checker because `buf.pop` ties
+/// generic returns to the mutable container).
+@inline
+@overflow(wrap)
+priv fn btree_pop_edge<K, V>(mut m: BTreeMap<K, V>, last: bool, mut out_v: Option<V>) -> Option<K> {
+    if m.root == BTREE_NO_NODE { return Option<K>.None }
+    let path: BTreeStack = BTreeStack.new()
+    let cur_id: u32 = m.root
+    loop {
+        let nid: u64 = cur_id.to_u64()
+        let coff: u32 = m.nodes.get(nid).child_off
+        if coff == BTREE_NO_NODE { break }
+        let idx: u64 = if last { m.nodes.get(nid).keys.len() } else { 0 }
+        let child: u32 = m.node_children.get(coff.to_u64() + idx)
+        path.push(cur_id, idx)
+        cur_id = child
+    }
+    let lnid: u64 = cur_id.to_u64()
+    let klen: u64 = m.nodes.get(lnid).keys.len()
+    let rem: u64 = klen - 1
+    let voff: u64 = lnid * BTREE_STRIDE
+    let k: K = if last { m.nodes[lnid].keys.pop() } else { btree_buf_remove_at<K>(mut m.nodes[lnid].keys, 0) }
+    let vid: u32 = if last { m.node_vals.get(voff + rem) } else { btree_slab_remove(mut m.node_vals, voff, klen, 0) }
+    out_v = Option<V>.Some(btree_remove_val<K, V>(mut m, vid))
+    if (path.depth > 0 && rem < BTREE_MIN_KEYS) || rem == 0 {
+        btree_rebalance_after_remove<K, V>(mut m, cur_id, mut path)
+    }
+    Option<K>.Some(move k)
+}

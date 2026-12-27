@@ -1,0 +1,315 @@
+/// k-means clustering over row-major samples: `values[i * dims + j]` is feature `j` of sample `i`.
+/// [[fit]] (`f64`) and [[fit_f32]] (`f32`) run Lloyd or mini-batch k-means from k-means++, a
+/// random sample, a random partition or given centroids, under squared Euclidean or cumulative
+/// (histogram) L1 distance. Every random choice comes from `Options.seed`, and the result does not
+/// depend on how many threads ran it. See `pkg/kmeans/README.md` for the contract and how it
+/// differs from the Rust `kmeans` crate.
+namespace kmeans
+
+/// Which k-means variant runs.
+@derive(Eq, Show, Copy)
+pub enum Algorithm {
+    /// Full-batch Lloyd: every sample is reassigned and every centroid recomputed per iteration.
+    Lloyd
+    /// Mini-batch k-means (Sculley 2010) over contiguous `batch`-row windows of one seeded
+    /// shuffle, with per-centroid learning rate `1 / count`. `1 <= batch <= rows`.
+    MiniBatch { batch: u64 }
+}
+
+/// Where the first centroids come from.
+@derive(Eq, Show, Copy)
+pub enum Init {
+    /// k-means++ (Arthur and Vassilvitskii 2007): each next centroid is a sample drawn with
+    /// probability proportional to its distance to the nearest centroid so far.
+    PlusPlus
+    /// `k` distinct samples drawn uniformly (Forgy).
+    RandomSample
+    /// Every sample labelled uniformly in `0..k`; each centroid is its part's mean (zero when
+    /// the part is empty, as the Rust crate leaves it).
+    RandomPartition
+    /// The `k * dims` row-major centroids passed to [[fit_from]] / [[fit_from_f32]].
+    Given
+}
+
+/// The distance a sample keeps to a centroid.
+@derive(Eq, Show, Copy)
+pub enum Metric {
+    /// Squared Euclidean distance.
+    Euclidean
+    /// L1 distance between the running sums (cumulative histograms) of the two rows. The Rust
+    /// crate pads rows to a multiple of its SIMD lane count and so counts the last cumulative
+    /// difference once more per padding slot; `pad_to: 8` reproduces `KMeans<_, 8, _>`, and the
+    /// default `1` is the plain metric.
+    Histogram { pad_to: u64 = 1 }
+}
+
+/// When the iteration stops before `max_iter`. `improvement` is the previous iteration's
+/// distance sum minus this one's (`+inf` before the first).
+@derive(Eq, Show, Copy)
+pub enum Stop {
+    /// Stop after the first iteration whose `improvement <= threshold`.
+    NoImprovement { threshold: f64 }
+    /// Stop after `x` consecutive iterations with `improvement <= threshold`, or at once on a
+    /// negative improvement when `abort_on_negative`.
+    NoImprovementFor { x: u64, threshold: f64, abort_on_negative: bool }
+    /// Run exactly `max_iter` iterations.
+    Never
+}
+
+/// One fit's knobs. Defaults follow the Rust crate's `KMeansConfig::default()`.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub k: u64
+    pub algorithm: Algorithm = .Lloyd
+    pub init: Init = .PlusPlus
+    pub metric: Metric = .Euclidean
+    pub max_iter: u64 = 100
+    pub stop: Stop = .NoImprovement { threshold: 0.0005 }
+    pub seed: u64 = 0
+    /// Worker budget: `0` uses every pool thread, `1` runs on the calling thread.
+    pub threads: u64 = 0
+}
+
+/// Why the iteration ended.
+@derive(Eq, Show, Copy)
+pub enum Stopped {
+    /// `Options.stop` ended it after `iterations` iterations.
+    Converged
+    /// Reached `max_iter` or exhausted the supplied replay.
+    MaxIter
+}
+
+/// The input element type a fit ran in.
+@derive(Eq, Show, Copy)
+pub enum Precision { F32, F64 }
+
+/// A fitted clustering. `centroids` is row-major `k * dims`; an `f32` fit's values are exact
+/// `f32` values widened to `f64`.
+pub struct Model {
+    pub k: u64
+    pub dims: u64
+    pub precision: Precision
+    pub metric: Metric
+    pub centroids: Vec<f64>
+    /// Samples per centroid at the end (Lloyd: after empty-cluster recovery).
+    pub counts: Vec<u64>
+    /// Each sample's centroid. Lloyd keeps the last assignment step's labels (the centroids then
+    /// moved to their means); mini-batch reassigns every sample to the final centroids.
+    pub labels: Vec<u32>
+    /// Each sample's distance to its labelled centroid, measured against the final centroids.
+    pub distances: Vec<f64>
+    /// The sum of `distances`.
+    pub inertia: f64
+    pub iterations: u64
+    /// The distance sum each iteration reported to `Options.stop`, in order.
+    pub history: Vec<f64>
+    pub stopped: Stopped
+}
+
+/// Nearest-centroid labels for new samples ([[predict]]).
+pub struct Assignment {
+    pub labels: Vec<u32>
+    pub distances: Vec<f64>
+}
+
+/// Why a fit or prediction was refused. Nothing is computed for refused input.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// `dims == 0`, or `len` is not a multiple of `dims`, or there are no rows.
+    Shape { len: u64, dims: u64 }
+    /// `k == 0`, `k > rows` or `k >= 2^32`.
+    BadK { k: u64, rows: u64 }
+    /// Mini-batch `batch` outside `1..=rows`.
+    BadBatch { batch: u64, rows: u64 }
+    /// The value at flat `index` is NaN or infinite.
+    NonFinite { index: u64 }
+    /// Given centroids hold `len` values, not `k * dims`, or `Init.Given` came without them.
+    BadCentroids { len: u64, want: u64 }
+    /// Invalid options, model shape or replay. Histogram strides are 1..=64.
+    BadOption
+    /// A distance or centroid left the finite range during iteration `iteration`.
+    Overflow { iteration: u64 }
+}
+
+/// Fits `opts.k` clusters to `values` (`rows * dims`, row-major) from `opts.init`.
+pub fn fit(values: [f64], dims: u64, opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let none: Vec<f64> = []
+    fit_from(values, dims, none, opts)?
+}
+
+/// [[fit]] in `f32`: distances run in `f32`, partial centroid sums reduce in `f64`.
+pub fn fit_f32(values: [f32], dims: u64, opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let none: Vec<f32> = []
+    fit_from_f32(values, dims, none, opts)?
+}
+
+/// [[fit]] starting from `centroids` (`k * dims`) when `opts.init` is `Init.Given`; other inits
+/// ignore `centroids`.
+pub fn fit_from(values: [f64], dims: u64, centroids: [f64], opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_input(values.len(), dims, opts)?
+    check_finite_f64(values, 0)?
+    if opts.metric is .Histogram { .. } { check_prefix_f64(values, shape.d)? }
+    let start = start_rows_f64(values, centroids, shape, opts)?
+    match opts.algorithm {
+        .Lloyd => lloyd_f64(values, shape, move start, opts)?,
+        .MiniBatch { batch } => {
+            let sched = schedule_seeded(shape.n, batch, opts)
+            minibatch_f64(values, shape, move start, move sched, opts)?
+        },
+    }
+}
+
+/// [[fit_from]] in `f32`.
+pub fn fit_from_f32(values: [f32], dims: u64, centroids: [f32], opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_input(values.len(), dims, opts)?
+    check_finite_f32(values, 0)?
+    if opts.metric is .Histogram { .. } { check_prefix_f32(values, shape.d)? }
+    let start = start_rows_f32(values, centroids, shape, opts)?
+    match opts.algorithm {
+        .Lloyd => lloyd_f32(values, shape, move start, opts)?,
+        .MiniBatch { batch } => {
+            let sched = schedule_seeded(shape.n, batch, opts)
+            minibatch_f32(values, shape, move start, move sched, opts)?
+        },
+    }
+}
+
+/// Mini-batch [[fit_from]] that replays a recorded sampling schedule instead of drawing one:
+/// `order` is the shuffle (`order[p]` is the sample at shuffled position `p`, a permutation of
+/// `0..rows`) and `starts[t]` the first shuffled position of iteration `t + 1`'s window. Runs
+/// `min(opts.max_iter, starts.len())` iterations at most. Used to compare against another
+/// implementation step for step.
+pub fn fit_replay(values: [f64], dims: u64, centroids: [f64], order: [u32], starts: [u64], opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_input(values.len(), dims, opts)?
+    check_finite_f64(values, 0)?
+    if opts.metric is .Histogram { .. } { check_prefix_f64(values, shape.d)? }
+    let sched = schedule_replay(shape.n, order, starts, opts)?
+    let start = start_rows_f64(values, centroids, shape, opts)?
+    minibatch_f64(values, shape, move start, move sched, opts)?
+}
+
+/// [[fit_replay]] in `f32`.
+pub fn fit_replay_f32(values: [f32], dims: u64, centroids: [f32], order: [u32], starts: [u64], opts: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_input(values.len(), dims, opts)?
+    check_finite_f32(values, 0)?
+    if opts.metric is .Histogram { .. } { check_prefix_f32(values, shape.d)? }
+    let sched = schedule_replay(shape.n, order, starts, opts)?
+    let start = start_rows_f32(values, centroids, shape, opts)?
+    minibatch_f32(values, shape, move start, move sched, opts)?
+}
+
+/// Labels every row of `values` with its nearest centroid of `m` (lowest index on a tie).
+pub fn predict(m: Model, values: [f64]) -> Assignment needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_rows(values.len(), m.dims)?
+    if m.k == 0 || m.k >= 4_294_967_296 || m.centroids.len() % m.dims != 0 || m.centroids.len() / m.dims != m.k { fail Error.BadOption }
+    check_metric(m.metric)?
+    check_finite_f64(m.centroids, 0)?
+    check_finite_f64(values, 0)?
+    if m.metric is .Histogram { .. } { check_prefix_f64(values, shape.d)? }
+    let c = cent64_from(m.centroids.view_of(), m.k, m.dims, m.metric, 0)?
+    let blocks = blocks_plan(shape.n, m.k, m.dims, 0)
+    assign_all_f64(values, Shape { n: shape.n, d: m.dims, k: m.k }, c, mut blocks, false)
+    if !blocks_inertia(blocks).is_finite() { fail Error.Overflow { iteration: 0 } }
+    blocks_to_assignment(blocks)
+}
+
+/// [[predict]] in `f32`: `m`'s centroids narrow back to `f32` exactly when `m` is an `f32` fit.
+pub fn predict_f32(m: Model, values: [f32]) -> Assignment needs { std.tasks.Tasks } fails { Error } {
+    let shape = check_rows(values.len(), m.dims)?
+    if m.k == 0 || m.k >= 4_294_967_296 || m.centroids.len() % m.dims != 0 || m.centroids.len() / m.dims != m.k { fail Error.BadOption }
+    check_metric(m.metric)?
+    check_finite_f64(m.centroids, 0)?
+    check_finite_f32(values, 0)?
+    if m.metric is .Histogram { .. } { check_prefix_f32(values, shape.d)? }
+    for value in m.centroids {
+        if !value.to_f32().is_finite() { fail Error.Overflow { iteration: 0 } }
+    }
+    let c = cent32_from(m.centroids.view_of(), m.k, m.dims, m.metric, 0)?
+    let blocks = blocks_plan(shape.n, m.k, m.dims, 0)
+    assign_all_f32(values, Shape { n: shape.n, d: m.dims, k: m.k }, c, mut blocks, false)
+    if !blocks_inertia(blocks).is_finite() { fail Error.Overflow { iteration: 0 } }
+    blocks_to_assignment(blocks)
+}
+
+/// Rows, dims and clusters of one fit.
+@derive(Eq, Show, Copy)
+priv struct Shape { priv n: u64, priv d: u64, priv k: u64 }
+
+priv fn check_rows(len: u64, dims: u64) -> Shape fails { Error } {
+    if dims == 0 || len == 0 || len % dims != 0 { fail Error.Shape { len, dims } }
+    Shape { n: len / dims, d: dims, k: 0 }
+}
+
+priv fn check_input(len: u64, dims: u64, opts: Options) -> Shape fails { Error } {
+    let s = check_rows(len, dims)?
+    // A mini-batch permutation stores u32 row indices. Keep size arithmetic
+    // representable even for caller-provided extreme option values.
+    if opts.max_iter == std.u64.MAX || (opts.algorithm is .MiniBatch { .. } && s.n > 4_294_967_296) { fail Error.BadOption }
+    if opts.k == 0 || opts.k > s.n || opts.k >= 4_294_967_296 { fail Error.BadK { k: opts.k, rows: s.n } }
+    if opts.algorithm is .MiniBatch { batch } {
+        if batch == 0 || batch > s.n { fail Error.BadBatch { batch, rows: s.n } }
+    }
+    check_metric(opts.metric)?
+    match opts.stop {
+        .NoImprovement { threshold } => if !threshold.is_finite() || threshold < 0.0 { fail Error.BadOption },
+        .NoImprovementFor { x, threshold, .. } => if x == 0 || !threshold.is_finite() || threshold < 0.0 { fail Error.BadOption },
+        .Never => (),
+    }
+    Shape { n: s.n, d: dims, k: opts.k }
+}
+
+priv fn check_finite_f64(values: [f64], base: u64) fails { Error } {
+    if values.len() > 0 && base > std.u64.MAX - (values.len() - 1) { fail Error.BadOption }
+    // `x - x` is 0 for every finite x and NaN otherwise, so one vector sum finds any bad value;
+    // only then does the scalar scan name it.
+    let w = values.len() / 4 * 4
+    let acc = std.simd.f64x4.splat(0.0)
+    let j: u64 = 0
+    while j < w {
+        let v = std.simd.f64x4.load_slice(values, j)
+        acc = acc + (v - v)
+        j += 4
+    }
+    if acc.reduce_add() != 0.0 { j = 0 }
+    for i in j..values.len() {
+        if !values[i].is_finite() { fail Error.NonFinite { index: base + i } }
+    }
+}
+
+priv fn check_finite_f32(values: [f32], base: u64) fails { Error } {
+    if values.len() > 0 && base > std.u64.MAX - (values.len() - 1) { fail Error.BadOption }
+    // `x - x` is 0 for every finite x and NaN otherwise, so one vector sum finds any bad value;
+    // only then does the scalar scan name it.
+    let w = values.len() / 8 * 8
+    let acc = std.simd.f32x8.splat(0.0)
+    let j: u64 = 0
+    while j < w {
+        let v = std.simd.f32x8.load_slice(values, j)
+        acc = acc + (v - v)
+        j += 8
+    }
+    if acc.reduce_add() != 0.0 { j = 0 }
+    for i in j..values.len() {
+        if !values[i].is_finite() { fail Error.NonFinite { index: base + i } }
+    }
+}
+
+priv fn check_prefix_f32(x: [f32], d: u64) fails { Error } {
+    for i in 0..x.len() / d {
+        let sum: f32 = 0.0
+        for j in 0..d {
+            sum += x[i*d + j]
+            if !sum.is_finite() { fail Error.Overflow { iteration: 0 } }
+        }
+    }
+}
+
+priv fn check_prefix_f64(x: [f64], d: u64) fails { Error } {
+    for i in 0..x.len() / d {
+        let sum: f64 = 0.0
+        for j in 0..d {
+            sum += x[i*d + j]
+            if !sum.is_finite() { fail Error.Overflow { iteration: 0 } }
+        }
+    }
+}

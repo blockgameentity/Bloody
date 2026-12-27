@@ -1,0 +1,837 @@
+/// Tests for dynamic parallel striping, exact segment merging, seekable stdin, and file batches.
+namespace bwc
+
+priv fn assert_same_counts(got: Counts, want: Counts) {
+    assert got.lines == want.lines
+    assert got.words == want.words
+    assert got.bytes == want.bytes
+    assert got.chars == want.chars
+    assert got.max_line == want.max_line
+}
+
+priv fn align_cut(d: [u8], pos: u64, enc: Encoding) -> u64 {
+    if pos == 0u64 || pos >= d.len() || enc is .Single { return pos }
+    pos + leading_utf8_cont(d[pos..d.len()])
+}
+
+priv fn merge_by_tile(d: [u8], tile: u64, feed_step: u64, w: Wants, enc: Encoding) -> Counts {
+    let n: u64 = d.len()
+    let acc: Counts = Counts.new(enc)
+    let orig_lo: u64 = 0u64
+    let first: bool = true
+    while orig_lo < n {
+        let orig_hi: u64 = std.num.min(n, orig_lo + tile)
+        let lo: u64 = if first { 0u64 } else { align_cut(d, orig_lo, enc) }
+        let hi: u64 = align_cut(d, orig_hi, enc)
+        let s: SegmentScan = segment_scan_new(enc, if first { .Origin } else { .Interior }, w)
+        let at: u64 = lo
+        while at < hi {
+            let stop: u64 = std.num.min(hi, at + feed_step)
+            segment_scan_feed(mut s, d[at..stop], w)
+            at = stop
+        }
+        merge_segment(mut acc, segment_scan_finish(move s, lo, hi, w), w)
+        orig_lo = orig_hi
+        first = false
+    }
+    finish(mut acc, w)
+}
+
+priv fn tricky_payload() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(b"ab\tcd\te\x0bf\x08g\rhi\x0cjk ")
+    out.push_str("\u{00a0}\u{1680}\u{2000}\u{2003}\u{2007}\u{200a}\u{2028}\u{2029}")
+    out.push_str("\u{202f}\u{205f}\u{2060}\u{3000}x\u{4e16}\u{754c}e\u{0301}\t\u{1f680}\t\t\nend")
+    // 7 lone continuations (> MAX_UTF8_CONT), truncated leads before word/space/tab/CR, overlongs,
+    // surrogate, impossible bytes, Linux 5/6-byte extended sequences, and a trailing lead.
+    out.push_bytes(b"\x80\x80\x80\x80\x80\x80\x80\xe2a\xe2 \xe2\t\xe2\r\xf0\x9f\x98 ")
+    out.push_bytes(b"\xc0\xaf\xe0\x80\x80\xed\xa0\x80\xfe\xff\xf8\x88\x80\x80\x80")
+    out.push_bytes(b"\xfc\x84\x80\x80\x80\x80\x80\xc2\xa0z\xe2\x80")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn file_input(path: [u8]) -> Input {
+    Input { path: std.path.OsPath.from_bytes(path), stdin: false }
+}
+
+priv fn reg_sized(len: u64) -> Sized {
+    Sized { statted: true, regular: true, len, rest: len }
+}
+
+priv fn run_sh_arg(script: str, arg: str) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "_")
+    std.sys.arg(mut cmd, arg)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        out.status is std.sys.Exit.Code { code } && code == 0u8
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn child_check_stdio_isolation(raw: i32, total_len: u64) -> i32
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+        std.os.Libc, std.tasks.Tasks, std.r#test.TrapChild,
+    }
+{
+    let dup_ok: bool = try {
+        let _ = std.r#test.TrapChild.dup2(raw, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !dup_ok { return 2i32 }
+    std.sys.Stdio.Capture.feed_text("hi there\n")
+    let got = try count_source(Source.Stdin, Wants.standard(), .Utf8, Sized.missing())
+    let .Ok(c) = got else { return 3i32 }
+    if c.lines != 1u64 || c.words != 2u64 || c.bytes != 9u64 { return 4i32 }
+    std.sys.Stdio.Capture.feed_text("abc\n")
+    let got_c = try count_source(Source.Stdin, bytes_only(), .Utf8, reg_sized(total_len))
+    let .Ok(cc) = got_c else { return 5i32 }
+    if cc.bytes != 4u64 { return 6i32 }
+    std.sys.Stdio.Capture.feed_text("one\n")
+    if count_all_with(Options { want: Wants.standard(), inputs: [] }, .Service) != 0u8 {
+        return 7i32
+    }
+    let out = try std.sys.Stdio.Capture.stdout_text()
+    if !(out is .Ok(txt) && txt == "      1       1       4\n") { return 8i32 }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed_text("two three\n")
+    if exec_words(["-c", "-"]) != 0u8 { return 9i32 }
+    let out2 = try std.sys.Stdio.Capture.stdout_text()
+    if !(out2 is .Ok(t2) && t2 == "10 -\n") { return 10i32 }
+    if try_native_stdin(bytes_only(), .Utf8, reg_sized(total_len), true, .Service) is .Some {
+        return 11i32
+    }
+    if !(seek_raw(0i32, 0i64, std.os.SEEK_CUR) is .Some(off) && off == 0u64) { return 12i32 }
+    // Confirm fd 0 is genuinely eligible when NativeFd is enabled.
+    let nat = try_native_stdin(bytes_only(), .Utf8, reg_sized(total_len), true, .NativeFd)
+    if !(nat is .Some(nc) && nc.bytes == total_len) { return 13i32 }
+    if !(seek_raw(0i32, 0i64, std.os.SEEK_CUR) is .Some(end) && end == total_len) { return 14i32 }
+    0i32
+}
+
+/// Child exit sentinel when `RLIMIT_NOFILE` stays above 65,536 because `prlimit` could not lower it.
+priv const EMFILE_SKIP_EXIT: i32 = 77i32
+
+priv fn child_check_emfile(path: str, want_bytes: u64) -> i32
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    if std.os.linux() && std.os.nofile_soft_limit() > 4096u64 {
+        let pid: u32 = std.sys.Process.pid()
+        let _ = run_sh_arg("PATH=/usr/bin:/bin prlimit --pid=\"$1\" --nofile=64", "$pid")
+    }
+    if std.os.nofile_soft_limit() > 65_536u64 { return EMFILE_SKIP_EXIT }
+    let opened = try open_read_path(path)
+    let .Ok(fd) = move opened else { return 2i32 }
+    defer std.os.close_quiet(move fd)
+    let raw: i32 = fd.borrow().raw_fd()
+    let f_dupfd_cloexec: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+    let spare1: i32 = -1i32
+    let spare2: i32 = -1i32
+    loop {
+        match try std.os.Libc.fcntl(raw, f_dupfd_cloexec, 3i32) {
+            .Ok(d) => { spare2 = spare1; spare1 = d },
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EMFILE { return 3i32 }
+                break
+            },
+        }
+    }
+    if spare1 < 0i32 || spare2 < 0i32 { return 4i32 }
+    let w: Wants = Wants.standard()
+    let inps: Vec<Input> = [file_input(path)]
+    let slots: Vec<FileWorkerSlot> = []
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // 0 free fds: O_PATH pin hits EMFILE; 1 free fd: /proc reopen hits EMFILE without leaking.
+        let res0 = count_file_batch(inps.view_of(), w, .Single, 2u64, mut slots)
+        if res0.len() != 1u64 || !(res0[0u64] is .None) { return 5i32 }
+        let ser0 = try count_file_bytes(path, w, .Single, Sized.missing(), false, mut rbuf)
+        let kept_emfile: bool = match ser0 {
+            .Err(std.sys.IoError { kind: .Other { code }, .. }) => code == std.os.EMFILE,
+            _ => false,
+        }
+        if !kept_emfile { return 6i32 }
+        std.os.close_quiet(std.os.from_raw(spare1))
+        let res1 = count_file_batch(inps.view_of(), w, .Single, 2u64, mut slots)
+        if res1.len() != 1u64 || !(res1[0u64] is .None) { return 7i32 }
+        let ser1 = try count_file_bytes(path, w, .Single, Sized.missing(), false, mut rbuf)
+        if !(ser1 is .Ok(c1) && c1.bytes == want_bytes) { return 8i32 }
+        // 2 free fds: O_PATH pin plus /proc/self/fd reopen succeeds inside the batch.
+        std.os.close_quiet(std.os.from_raw(spare2))
+        let res2 = count_file_batch(inps.view_of(), w, .Single, 2u64, mut slots)
+        if !(res2.len() == 1u64 && res2[0u64] is .Some(.Ok(c2)) && c2.bytes == want_bytes) {
+            return 9i32
+        }
+    }
+    0i32
+}
+
+test "tile_plan scales across workers and caps huge sparse spans" {
+    assert MAX_STRIPES == 8u64
+    let (t8, n8) = tile_plan(STRIPE_MIN, 8u64)
+    assert n8 >= 2u64
+    assert t8 >= STRIPE_TILE_MIN
+    let (t64, n64) = tile_plan(64u64 * 1_048_576u64, 8u64)
+    assert t64 == STRIPE_TILE
+    assert n64 == 16u64
+    let (t128, n128) = tile_plan(128u64 * 1_048_576u64, 8u64)
+    assert t128 == STRIPE_TILE
+    assert n128 == 32u64
+    let (_th, nh) = tile_plan(std.sys.MAX_FILE_LEN, MAX_STRIPES)
+    assert nh <= MAX_STRIPE_TILES
+    assert nh >= 2u64
+}
+
+test "segment merge matches byte-by-byte reference across UTF-8, invalid bytes, and tab phases" {
+    let data: Vec<u8> = tricky_payload()
+    let d: [u8] = data.view_of()
+    let ml: Wants = Wants { lines: false, words: false, bytes: false, chars: false, max_line: true }
+    let wo: Wants = Wants { lines: false, words: true, bytes: false, chars: false, max_line: false }
+    for enc in [Encoding.Utf8, Encoding.Single] {
+        for w in [all_wants(), Wants.standard(), wo, ml] {
+            let want: Counts = ref_counts(d, w, enc)
+            for tile in [1u64, 2u64, 3u64, 5u64, 7u64, 19u64, 64u64] {
+                assert_same_counts(merge_by_tile(d, tile, 3u64, w, enc), want)
+            }
+            for cut in 0u64..=d.len() {
+                let cp: u64 = align_cut(d, cut, enc)
+                let s0: SegmentScan = segment_scan_new(enc, .Origin, w)
+                segment_scan_feed(mut s0, d[0u64..cp], w)
+                let s1: SegmentScan = segment_scan_new(enc, .Interior, w)
+                segment_scan_feed(mut s1, d[cp..d.len()], w)
+                let acc: Counts = Counts.new(enc)
+                merge_segment(mut acc, segment_scan_finish(move s0, 0u64, cp, w), w)
+                merge_segment(mut acc, segment_scan_finish(move s1, cp, d.len(), w), w)
+                assert_same_counts(finish(mut acc, w), want)
+            }
+        }
+    }
+    let tail: [u8] = b"ab\tcd\t\te\xe4\xb8\x96\tf"
+    for pad in 0u64..8u64 {
+        let line: Vec<u8> = Vec.filled<u8>(pad, 'p')
+        for b in tail { line.push(b) }
+        let want: Counts = ref_counts(line.view_of(), ml, .Utf8)
+        let got: Counts = merge_by_tile(line.view_of(), std.num.max(1u64, pad), 64u64, ml, .Utf8)
+        assert_same_counts(got, want)
+    }
+}
+
+test "count_range_segments handles tiny tiles, mid-scalar base offsets, and size mismatches" {
+    if std.os.target() is .Windows { return }
+    let all: Wants = all_wants()
+    let data: Vec<u8> = tricky_payload()
+    let d: [u8] = data.view_of()
+    let n: u64 = d.len()
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-seg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(std.r#test.TempDir.path(td), "mix.bin")
+        std.sys.Fs.write(path, data)?
+        let fd: std.os.Fd = open_read_path(path)?
+        defer std.sys.close_quiet(move fd)
+        let raw: i32 = fd.borrow().raw_fd()
+        assert count_range_segments(-1i32, 0u64, n, all, .Utf8, 4u64, 7u64) is .None
+        assert count_range_segments(raw, 10u64, 5u64, all, .Utf8, 4u64, 7u64) is .None
+        assert count_range_segments(raw, 0u64, n, all, .Utf8, 4u64, 0u64) is .None
+        assert count_range_segments(raw, 0u64, n + 8u64, all, .Utf8, 4u64, 7u64) is .None
+        assert count_range_segments(raw, 0u64, n - 1u64, all, .Utf8, 4u64, 7u64) is .None
+        // Offset 19 lands on the continuation byte of U+00A0 (C2 A0).
+        assert d[19u64] == 0xa0u8
+        for base in [0u64, 19u64] {
+            let want: Counts = ref_counts(d[base..n], all, .Utf8)
+            for tile in [1u64, 3u64, 17u64] {
+                let got = count_range_segments(raw, base, n, all, .Utf8, 4u64, tile)
+                assert got is .Some
+                if got is .Some(c) { assert_same_counts(c, want) }
+            }
+        }
+        assert fd.lseek(0i64, std.os.SEEK_CUR)? == 0u64
+    }
+}
+
+test "count_seekable_fd_parallel counts from current offset, advances to EOF, and rejects EOF" {
+    if std.os.target() is .Windows { return }
+    let all: Wants = all_wants()
+    let total_len: u64 = STRIPE_MIN + 4096u64
+    let blk: Vec<u8> = Vec.filled<u8>(65_536u64, 'a')
+    blk[7u64] = '\t'
+    blk[100u64] = ' '
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-stdin-par")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(root, "big.bin")
+        {
+            let wf: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.close_quiet(move wf)
+            for _i in 0u64..(STRIPE_MIN / 65_536u64) { std.os.write_all(wf, blk.view_of())? }
+            std.os.write_all(wf, blk.view_of()[0u64..4096u64])?
+        }
+        let fd: std.os.Fd = open_read_path(path)?
+        defer std.sys.close_quiet(move fd)
+        let raw: i32 = fd.borrow().raw_fd()
+        let dfd: std.os.Fd = open_read_path(root)?
+        defer std.sys.close_quiet(move dfd)
+        let mid: u64 = 123u64
+        let _ = fd.lseek(mid.to_i64(), std.os.SEEK_SET)?
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            assert count_seekable_fd_parallel(raw, all, .Utf8) is .None
+        }
+        assert fd.lseek(0i64, std.os.SEEK_CUR)? == mid
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            assert count_seekable_fd_parallel(dfd.borrow().raw_fd(), all, .Utf8) is .None
+            if std.os.cpu_count() > 1u64 && std.tasks.Tasks.width() > 1u64 {
+                let got = count_seekable_fd_parallel(raw, all, .Utf8)
+                let want = count_stripe(raw, mid, total_len, total_len, all, .Utf8)
+                assert got is .Some
+                assert want is .Some
+                if got is .Some(gc) && want is .Some(wc) { assert_same_counts(gc, wc) }
+                assert fd.lseek(0i64, std.os.SEEK_CUR)? == total_len
+                assert count_seekable_fd_parallel(raw, all, .Utf8) is .None
+                assert fd.lseek(0i64, std.os.SEEK_CUR)? == total_len
+            }
+            let near_end: u64 = total_len - 100u64
+            let _ = fd.lseek(near_end.to_i64(), std.os.SEEK_SET)?
+            assert count_seekable_fd_parallel(raw, all, .Utf8) is .None
+            assert fd.lseek(0i64, std.os.SEEK_CUR)? == near_end
+        }
+    }
+}
+
+test "count_source and count_all_with read injected Stdio instead of large regular fd 0" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let total_len: u64 = STRIPE_MIN + 4096u64
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-stdio-iso")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(std.r#test.TempDir.path(td), "big.bin")
+        {
+            let wf: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+            defer std.sys.close_quiet(move wf)
+            std.os.ftruncate(mut wf, total_len - 1u64)?
+            let _ = wf.lseek((total_len - 1u64).to_i64(), std.os.SEEK_SET)?
+            std.os.write_all(wf, b"\n")?
+        }
+        let fd: std.os.Fd = open_read_path(path)?
+        defer std.sys.close_quiet(move fd)
+        let raw: i32 = fd.borrow().raw_fd()
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let rc: i32 = provide {
+                std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks,
+            } { child_check_stdio_isolation(raw, total_len) }
+            std.sys.ProcSys._exit(rc)
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32
+        assert ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+test "plan_file_batch stops at stdin, fd aliases, missing, non-regular, and large barriers" {
+    let barriers: Vec<Input> = [
+        Input { path: std.path.OsPath.from_str("-"), stdin: true },
+        file_input(b"/dev/stdin"),
+        file_input(b"/dev/stdout"),
+        file_input(b"/dev/stderr"),
+        file_input(b"/dev/fd/0"),
+        file_input(b"/dev/fd/3"),
+        file_input(b"/dev/fd/\xff"),
+        file_input(b"/proc/self/fd/0"),
+        file_input(b"/proc/thread-self/fd/0"),
+    ]
+    for bar in move barriers {
+        let inps: Vec<Input> = [file_input(b"a"), file_input(b"b"), move bar, file_input(b"c")]
+        let szs: Vec<Sized> = [reg_sized(10u64), reg_sized(20u64), reg_sized(5u64), reg_sized(7u64)]
+        let (end_i, bytes) = plan_file_batch(inps.view_of(), szs.view_of(), 0u64)
+        assert end_i == 2u64
+        assert bytes == 30u64
+        let (at_bar, bar_bytes) = plan_file_batch(inps.view_of(), szs.view_of(), 2u64)
+        assert at_bar == 2u64
+        assert bar_bytes == 0u64
+    }
+    let bad_sizes: [Sized; 3] = [
+        Sized.missing(),
+        Sized { statted: true, regular: false, len: 0u64, rest: 0u64 },
+        reg_sized(STRIPE_MIN),
+    ]
+    for bs in bad_sizes {
+        let inps: Vec<Input> = [file_input(b"a"), file_input(b"stop"), file_input(b"b")]
+        let szs: Vec<Sized> = [reg_sized(12u64), bs, reg_sized(8u64)]
+        let (end_i, bytes) = plan_file_batch(inps.view_of(), szs.view_of(), 0u64)
+        assert end_i == 1u64
+        assert bytes == 12u64
+    }
+    // Literal `-- -`, non-prefix `/dev/fdextra`, and `STRIPE_MIN - 1` remain batchable.
+    let ok_inps: Vec<Input> = [file_input(b"-"), file_input(b"/dev/fdextra"), file_input(b"big")]
+    let ok_szs: Vec<Sized> = [reg_sized(1u64), reg_sized(2u64), reg_sized(STRIPE_MIN - 1u64)]
+    let (ok_end, ok_bytes) = plan_file_batch(ok_inps.view_of(), ok_szs.view_of(), 0u64)
+    assert ok_end == 3u64
+    assert ok_bytes == STRIPE_MIN + 2u64
+    // Bounded by BATCH_MAX_BYTES and BATCH_MAX_FILES.
+    let cap_inps: Vec<Input> = []
+    let cap_szs: Vec<Sized> = []
+    for _i in 0u64..10u64 {
+        cap_inps.push(file_input(b"x"))
+        cap_szs.push(reg_sized(STRIPE_MIN / 2u64))
+    }
+    let (b_end, b_bytes) = plan_file_batch(cap_inps.view_of(), cap_szs.view_of(), 0u64)
+    assert b_end == BATCH_MAX_BYTES / (STRIPE_MIN / 2u64)
+    assert b_bytes == BATCH_MAX_BYTES
+    let many_inps: Vec<Input> = []
+    let many_szs: Vec<Sized> = []
+    for _i in 0u64..(BATCH_MAX_FILES + 5u64) {
+        many_inps.push(file_input(b"y"))
+        many_szs.push(reg_sized(1u64))
+    }
+    let (m_end, m_bytes) = plan_file_batch(many_inps.view_of(), many_szs.view_of(), 0u64)
+    assert m_end == BATCH_MAX_FILES
+    assert m_bytes == BATCH_MAX_FILES
+}
+
+test "count_file_batch preserves distinct counts and defers dirs and writerless FIFOs" {
+    assert supports_file_batch(.Linux) && !supports_file_batch(.MacOs)
+    assert !supports_file_batch(.Windows) && !supports_file_batch(.Wasm)
+    if std.os.target() is .Windows | .Wasm {
+        provide { std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let slots: Vec<FileWorkerSlot> = []
+            let inps: Vec<Input> = [file_input(b"missing")]
+            let res = count_file_batch(inps.view_of(), Wants.standard(), .Single, 2u64, mut slots)
+            assert res.len() == 1u64 && res[0u64] is .None
+        }
+        return
+    }
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-batch-dir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let sub: str = std.path.join(root, "dir")
+        std.sys.Fs.make_dir_all(sub)?
+        let fifo: str = std.path.join(root, "pipe")
+        assert run_sh_arg("PATH=/usr/bin:/bin mkfifo \"$1\"", fifo)
+        let w: Wants = Wants.standard()
+        let inps: Vec<Input> = []
+        let wants: Vec<Counts> = []
+        for i in 0u64..6u64 {
+            let p: str = std.path.join(root, "f$i.txt")
+            let body: str = ""
+            for j in 0u64..=i { body.push("tok$i-$j extra\n") }
+            std.sys.write_text(p, body)?
+            inps.push(file_input(p))
+            wants.push(counts_of(body, w, .Single))
+        }
+        inps.push(file_input(std.path.join(root, "nope.txt")))
+        inps.push(file_input(sub))
+        inps.push(file_input(fifo))
+        let slots: Vec<FileWorkerSlot> = []
+        let res = count_file_batch(inps.view_of(), w, .Single, 4u64, mut slots)
+        assert res.len() == 9u64
+        if !(std.os.target() is .Linux) {
+            for entry in res { assert entry is .None }
+            let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert count_file_bytes_batch(inps[0u64].path.view_of(), w, .Single, mut rbuf) is .None
+            return
+        }
+        for i in 0u64..6u64 {
+            assert res[i] is .Some(.Ok(_))
+            if res[i] is .Some(.Ok(c)) { assert_same_counts(c, wants[i]) }
+        }
+        assert res[6u64] is .None
+        let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let mp: [u8] = inps[6u64].path.view_of()
+        let miss = try count_file_bytes(mp, w, .Single, Sized.missing(), false, mut rbuf)
+        assert miss is .Err(std.sys.IoError { kind: .NotFound, .. })
+        assert res[7u64] is .None
+        assert res[8u64] is .None
+        // Reuse slots on a reversed slice to verify no stale outcomes leak across batches.
+        let rev: Vec<Input> = [
+            file_input(inps[5u64].path.view_of()), file_input(inps[0u64].path.view_of()),
+        ]
+        let res2 = count_file_batch(rev.view_of(), w, .Single, 2u64, mut slots)
+        assert res2.len() == 2u64
+        assert res2[0u64] is .Some(.Ok(_))
+        if res2[0u64] is .Some(.Ok(c0)) { assert_same_counts(c0, wants[5u64]) }
+        assert res2[1u64] is .Some(.Ok(_))
+        if res2[1u64] is .Some(.Ok(c1)) { assert_same_counts(c1, wants[0u64]) }
+    }
+}
+
+test "count_file_batch defers EMFILE to serial retry in an isolated child" {
+    if !(std.os.target() is .Linux) { return }
+    // Return status out of the block so `td`'s `defer` runs before `std.r#test.skip` (which does not unwind).
+    let status: i32 = provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
+        std.sys.ProcSys, std.r#test.TrapChild,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-emfile")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(std.r#test.TempDir.path(td), "one.txt")
+        let body: str = "alpha beta\n"
+        std.sys.write_text(path, body)?
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.sys.ProcSys._exit(child_check_emfile(path, body.len()))
+        }
+        std.r#test.wait_status(pid)?
+    }
+    assert (status & 127i32) == 0i32
+    let code: i32 = (status >> 8) & 255i32
+    if code == EMFILE_SKIP_EXIT {
+        std.r#test.skip("RLIMIT_NOFILE > 65536 and prlimit could not lower it")
+    }
+    assert code == 0i32
+}
+
+test "multi-file parallel batch covers 64+ operands, errors, stdin barrier, and broken pipe" {
+    if std.os.target() is .Windows { return }
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-batch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let sub: str = std.path.join(root, "dir")
+        std.sys.Fs.make_dir_all(sub)?
+        let args: Vec<str> = []
+        let want_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let total: Counts = Counts.new(.Single)
+        let w: Wants = Wants.standard()
+        let stdin_body: str = "in one\n"
+        for i in 0u64..64u64 {
+            let p: str = std.path.join(root, "f$i.txt")
+            let body: str = ""
+            for _r in 0u64..=(i % 5u64) { body.push("w$i ") }
+            for _l in 0u64..=(i % 3u64) { body.push("x\n") }
+            std.sys.write_text(p, body)?
+            let c: Counts = counts_of(body, w, .Single)
+            add(mut total, c)
+            push_row(mut want_out, w, c, 7u64, p)
+            args.push(p)
+            if i == 29u64 {
+                args.push(std.path.join(root, "missing.txt"))
+                args.push(sub.clone())
+                push_row(mut want_out, w, Counts.new(.Single), 7u64, sub)
+                args.push("-")
+                let sc: Counts = counts_of(stdin_body, w, .Single)
+                add(mut total, sc)
+                push_row(mut want_out, w, sc, 7u64, "-")
+            }
+        }
+        assert args.len() >= PAR_STAT_MIN_FILES
+        push_row(mut want_out, w, total, 7u64, "total")
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_body)
+            assert exec_words(args) == 1u8
+            assert std.sys.Stdio.Capture.stdout_text()? == want_out.to_str()?
+            let err: str = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
+            assert err.find("missing.txt")? < err.find(sub)?
+        }
+        provide { std.sys.Stdio.BrokenPipe } {
+            assert exec_words(args) == 0u8
+        }
+        // Let f0.txt's initial flush succeed, then fail the second write_out (f1..f29 batch flush)
+        // with EPIPE: must return 0 without reporting missing.txt or sub, or reading stdin.
+        let st1 = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+        defer std.sync.Shared.release_mutex(move st1)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_body)
+            let rc: u8 = provide { BreakPipeAfterStdio(1u64, st1) } { exec_words(args) }
+            assert rc == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("f0.txt") && !out.contains("f1.txt")
+            assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+            assert std.sys.Stdio.Capture.stdin_left() == stdin_body.len()
+        }
+        let (w1, rej1): (u64, str) = pipe_break_snapshot(st1)
+        assert w1 == 2u64 && rej1.contains("f1.txt") && rej1.contains("f29.txt") && !rej1.contains("f30.txt")
+        // After missing.txt sets `bad`, a later EPIPE on the post-stdin batch (f30..f63) preserves exit 1.
+        let st_bad = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+        defer std.sync.Shared.release_mutex(move st_bad)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_body)
+            let rc: u8 = provide { BreakPipeAfterStdio(3u64, st_bad) } { exec_words(args) }
+            assert rc == 1u8
+        }
+        let (wb, rejb): (u64, str) = pipe_break_snapshot(st_bad)
+        assert wb == 4u64 && rejb.contains("f30.txt")
+        // All-valid run exceeding BATCH_MAX_FILES (no error operand to trigger a pre-error flush):
+        // on multi-worker Linux, write #2 must be the end-of-batch flush of the first 256 f1.txt rows,
+        // stopping strictly before the trailing f2.txt.
+        if supports_file_batch(std.os.target()) && std.os.cpu_count() > 1u64 && std.tasks.Tasks.width() > 1u64 {
+            let f0: str = std.path.join(root, "f0.txt")
+            let f1: str = std.path.join(root, "f1.txt")
+            let f2: str = std.path.join(root, "f2.txt")
+            // Each rendered f1 row is `f1.len() + 16` bytes (width 4 for 2,580 total bytes);
+            // ensure the whole 256-row batch fits under OUT_BUF_BYTES so line-449 end-of-batch flush fires.
+            if (f1.len() + 16u64) * BATCH_MAX_FILES < OUT_BUF_BYTES {
+                let valid_args: Vec<str> = [f0]
+                for _k in 0u64..BATCH_MAX_FILES { valid_args.push(f1.clone()) }
+                valid_args.push(f2.clone())
+                let st2 = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+                defer std.sync.Shared.release_mutex(move st2)
+                provide { std.sys.Stdio.Capture } {
+                    let rc: u8 = provide { BreakPipeAfterStdio(1u64, st2) } { exec_words(valid_args) }
+                    assert rc == 0u8
+                    assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+                }
+                let (w2, rej2): (u64, str) = pipe_break_snapshot(st2)
+                assert w2 == 2u64 && std.text.count(rej2, f1) == BATCH_MAX_FILES && !rej2.contains(f2)
+            }
+        }
+    }
+}
+
+priv fn proc_state(pid: i32) -> u8 needs { std.os.Libc } {
+    let .Ok(fd) = open_read_flags("/proc/$pid/stat", std.os.O_RDONLY) else { return 0u8 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let got: u64 = (try buf.read_from_fd(fd, 256u64)).ok() ?? 0u64
+    std.os.close_quiet(move fd)
+    let rp: u64 = got
+    for k in 0u64..got { if buf.byte(k) == ')' { rp = k } }
+    if rp + 2u64 < got { buf.byte(rp + 2u64) } else { 0u8 }
+}
+
+priv fn wait_proc_sleeping(pid: i32) -> bool needs { std.os.Libc, std.sys.Clock } {
+    for _i in 0u64..2500u64 {
+        let st: u8 = proc_state(pid)
+        if st == 'S' { return true }
+        if st == 0u8 || st == 'Z' || st == 'X' { return false }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    false
+}
+
+priv fn child_check_fd0_aliases(raw: i32, first: str, sym: str) -> i32
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+        std.os.Libc, std.tasks.Tasks, std.r#test.TrapChild,
+    }
+{
+    if (try std.r#test.TrapChild.dup2(raw, 0i32)) is .Err { return 2i32 }
+    let lw: Wants = Wants { lines: true, words: false, bytes: false, chars: false, max_line: false }
+    let (second, tot) = if std.os.target() is .Linux { ("16", "33") } else { (" 0", "17") }
+    for alias in ["/dev/./fd/0", sym.clone()] {
+        if !(seek_raw(0i32, 0i64, std.os.SEEK_SET) is .Some(0u64)) { return 3i32 }
+        std.sys.Stdio.Capture.clear_stdout()
+        let inps: Vec<Input> = [file_input(first), file_input(alias), file_input(alias)]
+        if count_all_with(Options { want: lw, inputs: inps }, .Service) != 0u8 { return 4i32 }
+        let want: str = "      1 $first\n     16 $alias\n     $second $alias\n     $tot total\n"
+        if !((try std.sys.Stdio.Capture.stdout_text()) is .Ok(txt) && txt == want) { return 5i32 }
+    }
+    0i32
+}
+
+test "alternate fd 0 spellings and symlinks match platform open-file-description semantics" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let data: Vec<u8> = Vec.filled<u8>(1_048_576u64, 'a')
+    for k in 0u64..16u64 { data[(k + 1u64) * 65_536u64 - 1u64] = '\n' }
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-fd0-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let first: str = std.path.join(root, "first.txt")
+        let big: str = std.path.join(root, "big.bin")
+        let sym: str = std.path.join(root, "fd0_link")
+        std.sys.write_text(first, "head\n")?
+        std.sys.Fs.write(big, data)?
+        std.sys.Fs.symlink("/dev/fd/0", sym)?
+        let fd: std.os.Fd = open_read_path(big)?
+        defer std.sys.close_quiet(move fd)
+        let raw: i32 = fd.borrow().raw_fd()
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let rc: i32 = provide {
+                std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks,
+            } { child_check_fd0_aliases(raw, first, sym) }
+            std.sys.ProcSys._exit(rc)
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        assert (status & 127i32) == 0i32 && ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+test "count_file_batch does not complete a waiting FIFO writer rendezvous" {
+    if !(std.os.target() is .Linux) { return }
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bwc-fifo-wait")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fifo: str = std.path.join(std.r#test.TempDir.path(td), "pipe")
+        assert run_sh_arg("PATH=/usr/bin:/bin mkfifo \"$1\"", fifo)
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            let rc: i32 = match open_read_flags(fifo, std.os.O_WRONLY) {
+                .Ok(wf) => {
+                    let wr = try std.os.write_all(wf, b"alpha beta\ngamma\n")
+                    std.os.close_quiet(move wf)
+                    if wr is .Ok { 0i32 } else { 3i32 }
+                },
+                .Err(_) => 2i32,
+            }
+            std.sys.ProcSys._exit(rc)
+        }
+        let reaped: bool = false
+        defer {
+            let _ = std.r#test.TrapChild.alarm(0u32)
+            if !reaped {
+                let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+                let _ = try std.r#test.wait_status(pid)
+            }
+        }
+        let _ = std.r#test.TrapChild.alarm(15u32)
+        assert wait_proc_sleeping(pid)
+        let w: Wants = Wants.standard()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let inps: Vec<Input> = [file_input(fifo)]
+            let slots: Vec<FileWorkerSlot> = []
+            let res = count_file_batch(inps.view_of(), w, .Single, 2u64, mut slots)
+            assert res.len() == 1u64 && res[0u64] is .None
+            let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+            let alive: i32 = std.r#test.TrapChild.wait(pid, mut st, std.sys.WNOHANG)?
+            if alive > 0i32 { reaped = true }
+            assert alive == 0i32 && proc_state(pid) == 'S'
+            let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let c: Counts = count_file_bytes(fifo, w, .Single, Sized.missing(), false, mut rbuf)?
+            assert c.lines == 2u64 && c.words == 3u64 && c.bytes == 17u64
+        }
+        let status: i32 = std.r#test.wait_status(pid)?
+        reaped = true
+        assert (status & 127i32) == 0i32 && ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+/// Waits until the parent clears `O_NONBLOCK` on the shared pipe read description (Linux has no
+/// pollable event for `F_SETFL`), then writes the trailing chunk and closes `write_fd`.
+priv fn child_write_after_blocking(read_fd: i32, write_fd: i32) -> i32
+    needs { std.os.Libc, std.sys.Clock }
+{
+    let rc: i32 = 2i32
+    for _i in 0u64..4000u64 {
+        let fl: i32 = match try std.os.Libc.fcntl(read_fd, std.os.F_GETFL, 0i32) {
+            .Ok(v) => v,
+            .Err(_) => { rc = 3i32; break },
+        }
+        if (fl & std.os.O_NONBLOCK) == 0i32 {
+            let wr = try std.os.write_raw_all(write_fd, b"gamma\n")
+            rc = if wr is .Ok { 0i32 } else { 4i32 }
+            break
+        }
+        std.time.sleep(std.time.millis(1i64))
+    }
+    std.os.close_quiet(std.os.from_raw(write_fd))
+    rc
+}
+
+test "count_batch_fd defers initial WouldBlock and clears O_NONBLOCK mid-stream" {
+    if !(std.os.target() is .Linux) { return }
+    provide {
+        std.sys.Clock.Live, std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild,
+    } {
+        let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
+        let _ = std.r#test.TrapChild.pipe(mut pair)?
+        let rfd: std.os.Fd = std.os.from_raw(pair.read)
+        defer std.os.close_quiet(move rfd)
+        let w_open: bool = true
+        defer {
+            if w_open { std.os.close_quiet(std.os.from_raw(pair.write)) }
+        }
+        std.os.fcntl_nonblocking(pair.read, true)?
+        let w: Wants = Wants.standard()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CHUNK)
+
+        // Initial EAGAIN before any byte is read defers to serial retry and keeps O_NONBLOCK.
+        assert count_batch_fd(rfd, w, .Single, mut buf) is .None
+        assert (std.os.Libc.fcntl(pair.read, std.os.F_GETFL, 0i32)? & std.os.O_NONBLOCK) != 0i32
+
+        // Mid-stream EAGAIN clears O_NONBLOCK once and finishes reading without losing bytes.
+        std.os.write_raw_all(pair.write, b"alpha beta\n")?
+        let pid: i32 = std.r#test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.r#test.TrapChild.alarm(10u32)
+            std.sys.ProcSys._exit(child_write_after_blocking(pair.read, pair.write))
+        }
+        w_open = false
+        std.os.close_quiet(std.os.from_raw(pair.write))
+        let reaped: bool = false
+        defer {
+            let _ = std.r#test.TrapChild.alarm(0u32)
+            if !reaped {
+                let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+                let _ = try std.r#test.wait_status(pid)
+            }
+        }
+        let _ = std.r#test.TrapChild.alarm(15u32)
+        let got = count_batch_fd(rfd, w, .Single, mut buf)
+        let .Some(.Ok(c)) = got else {
+            assert false
+            return
+        }
+        assert c.lines == 2u64 && c.words == 3u64 && c.bytes == 17u64
+        assert (std.os.Libc.fcntl(pair.read, std.os.F_GETFL, 0i32)? & std.os.O_NONBLOCK) == 0i32
+        let status: i32 = std.r#test.wait_status(pid)?
+        reaped = true
+        assert (status & 127i32) == 0i32 && ((status >> 8) & 255i32) == 0i32
+    }
+}
+
+priv struct PipeBreakState {
+    priv writes: u64,
+    priv rejected: str,
+}
+
+priv fn pipe_break_snapshot(state: std.sync.Shared<std.sync.Mutex<PipeBreakState>>) -> (u64, str) {
+    std.sync.Shared.with_mutex<PipeBreakState, (u64, str)>(state, |mut st: PipeBreakState| {
+        (st.writes, st.rejected.clone())
+    })
+}
+
+/// Forwards the first `allow` `write_out` calls to the outer `Stdio`, then fails with `EPIPE`
+/// while recording the first rejected payload so tests can verify exact flush boundaries.
+priv layer BreakPipeAfterStdio(allow: u64, state: std.sync.Shared<std.sync.Mutex<PipeBreakState>>): std.sys.Stdio
+    needs { std.sys.Stdio }
+{
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let reject: bool = std.sync.Shared.with_mutex<PipeBreakState, bool>(state, |mut st: PipeBreakState| {
+            st.writes += 1u64
+            if st.writes > allow {
+                if st.writes == allow + 1u64 { st.rejected = std.text.from_utf8_lossy(bytes) }
+                true
+            } else {
+                false
+            }
+        })
+        if reject { fail std.sys.io_of(std.os.EPIPE, "<stdout>") }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}

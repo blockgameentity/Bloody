@@ -1,0 +1,1408 @@
+/// Function preparation, slice-length assumptions, inlining predicates, and block-walk emission.
+/// Drives `prepare_function`, `emit_function_blocks`, step deferral, and `emit_function`.
+namespace compiler;
+
+pub fn function_subprogram(mut e: Emit, run: FnEmit, m: BirModule) -> u64 fails { BodyGap } {
+    let c = run.ctx
+    let f = c.f
+    if e.md.debug {
+        match run.source {
+            .Some(src) => profile_subprogram_in(mut e.md, src.file, src.dir, if src.name.len() > 0 { src.name.clone() } else { sym_ident(memo_fn_symbol(m, e.memo, f.def)?) }, src.line)
+            .None => profile_subprogram(mut e.md, "", sym_ident(memo_fn_symbol(m, e.memo, f.def)?), 0u32)
+        }
+    } else { 0 }
+}
+
+/// The largest length a slice of this target can carry. A zero-sized element (such as `[u8; 0]`)
+/// spans no bytes, so `emit_rt_slice_from_parts`, `ArenaAllocSlice`, and `tramp_slice_bytes` take
+/// no byte-length gate for one, yet every slice producer (`RtSliceFromParts`, `ArenaAllocSlice`,
+/// `buf<T>` via `BUF_CAP_LIMIT`, `u32`-length arrays, and foreign-slice trampolines) enforces
+/// `len < [[compiler.CAP_LIMIT]]` on both 64-bit and 32-bit targets. A non-zero-sized slice stays
+/// bounded by `isize::MAX` on 64-bit targets and `u32::MAX` on 32-bit targets. Every answer fits an
+/// `i64`, which is how every GEP index and bounds test spells a length, so the assume also says it
+/// is non-negative.
+pub fn slice_len_max(ptr: PtrWidth, elem_size: u64) -> u64 {
+    if elem_size == 0 { return CAP_LIMIT - 1u64 }
+    match ptr {
+        PtrWidth.B64 => SLICE_NICHE_FIRST - 1u64
+        PtrWidth.B32 => 4294967295u64
+    }
+}
+
+/// Tell LLVM every slice parameter's length is in range once, in the entry block: `blood` lengths
+/// are `u64` and LLVM's GEPs, `sdiv`s and vector trip counts read them as signed, so a value past
+/// `i64::MAX` would be a negative distance. Each parameter states its own bound
+/// ([[compiler.slice_len_max]]), because a zero-sized element's length is not an address-space
+/// distance. A `!range` record cannot sit on an argument or an `extractvalue`, so the one place the
+/// fact is stated is this assume; ValueTracking then carries it to every length use, and a length
+/// that is already provably in range folds away. The temporary is named by its parameter instead of
+/// `fresh_tmp` so nothing after it renumbers, and every unit's fixed declaration list already
+/// declares `@llvm.assume`.
+pub fn slice_len_assumes(mut out: str, mut fe: FnEmitter, abi: FnAbi, ptr: PtrWidth) {
+    for i in 0..abi.params.len() {
+        match abi.params[i] {
+            ParamAbi.UnpackedSlice { elem_size, .. } => {
+                let max = slice_len_max(ptr, elem_size)
+                let len_name: str = "%arg_"
+                len_name.push_u64(i)
+                len_name.push("_len")
+                let slen = ir_id("%slen_", i)
+                inst_ir3(mut out, fe, "  ~0 = icmp ule i64 ~1, ~2", slen, len_name, ir_id("", max))
+                inst_ir1(mut out, fe, "  call void @llvm.assume(i1 ~0)", slen)
+            }
+            ParamAbi.Scalar { .. } | ParamAbi.Coerced | ParamAbi.AggregateByMovePtr { .. } | ParamAbi.RefPtr { .. } => ()
+        }
+    }
+}
+
+/// A scalar constant's register is bound to its literal's text before the walk, exactly as
+/// `value_frame` binds a `BirOp.Const`'s: every use site spells the immediate and no
+/// `@qconst_val_*` load remains. A float keeps `%r_<dst>` for the bitcast its own op emits.
+priv fn bind_static_scalars(mut fe: FnEmitter, c: FnCtx, m: BirModule, memo: EmitMemo, ops: Vec<BirOp>) {
+    if m.consts.len() == 0 { return }
+    if memo.mode is LlvmEmitMode.Unit && memo.syms.const_literals.len() == 0 { return }
+    for oi in 0..ops.len() {
+        if ops[oi] is BirOp.LoadConstDef { dst, def_hash } {
+            if memo_static_const_literal(m, memo, body_reg_ty(c, dst), def_hash) is .Some(lit) {
+                bind_frame_const(mut fe.frame, dst, lit)
+            }
+        }
+    }
+}
+
+/// Whether the caller hands `f` a fixed-length array by pointer. That array escapes into the call,
+/// so SROA cannot split the caller's array into registers until this body is inlined, and an
+/// `inlinehint` is not enough once LLVM unrolls the body past its hint threshold (`nbody_energy`).
+/// A body that calls out is never forced in (a mutual cycle would never finish inlining), and a
+/// parameter the ABI never described is skipped.
+pub fn takes_array_place(f: BirFunction, m: BirModule, abi: FnAbi) -> bool {
+    if calls_out(f) { return false }
+    for i in 0..f.params.len() {
+        if i >= abi.params.len() || f.params[i].ty.to_u64() >= m.types.len() { continue }
+        let by_ptr: bool = abi.params[i] is ParamAbi.RefPtr || abi.params[i] is ParamAbi.AggregateByMovePtr
+        if by_ptr && m.types[f.params[i].ty.to_u64()] is BirTypeNode.Array { return true }
+    }
+    false
+}
+
+/// Advances one single-field non-union struct wrapper at `row` to its sole field type.
+priv fn unwrap_buf_struct_field(m: BirModule, row: Option<u32>) -> Option<u32> {
+    let .Some(si) = row else { return Option.None }
+    let sd = m.structs[si.to_u64()]
+    if !(sd.repr is BirRepr.Default || sd.repr is BirRepr.Transparent || sd.repr is BirRepr.C) || sd.fields.len() != 1u64 { return Option.None }
+    Option.Some(sd.fields[0].ty)
+}
+
+/// Unwrap up to 4 single-field non-union struct wrappers (such as `std.Vec<T>`) around a
+/// `buf<T>`, returning the buffer's element type id.
+pub fn unwrap_buf_elem(m: BirModule, ty: u32) -> Option<u32> {
+    let cur = ty
+    for _ in 0u64..4u64 {
+        if cur.to_u64() >= m.types.len() { return Option.None }
+        match m.types[cur.to_u64()] {
+            BirTypeNode.Buf { elem } => return Option.Some(elem)
+            BirTypeNode.Struct { def } => match unwrap_buf_struct_field(m, struct_at(m, def)) {
+                .Some(next) => cur = next
+                .None => return Option.None
+            }
+            _ => return Option.None
+        }
+    }
+    if cur.to_u64() < m.types.len() {
+        if m.types[cur.to_u64()] is BirTypeNode.Buf { elem } { return Option.Some(elem) }
+    }
+    Option.None
+}
+
+/// Indexed counterpart to [[unwrap_buf_elem]] using `memo`'s struct-row lookup.
+priv fn unwrap_buf_elem_in(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u32> {
+    let cur = ty
+    for _ in 0u64..4u64 {
+        if cur.to_u64() >= m.types.len() { return Option.None }
+        match m.types[cur.to_u64()] {
+            BirTypeNode.Buf { elem } => return Option.Some(elem)
+            BirTypeNode.Struct { def } => match unwrap_buf_struct_field(m, memo_struct_row(memo, def)) {
+                .Some(next) => cur = next
+                .None => return Option.None
+            }
+            _ => return Option.None
+        }
+    }
+    if cur.to_u64() < m.types.len() {
+        if m.types[cur.to_u64()] is BirTypeNode.Buf { elem } { return Option.Some(elem) }
+    }
+    Option.None
+}
+
+/// Whether `f` is a leaf taking a `buf<T>` or single-field non-union `buf<T>` wrapper struct
+/// (such as `std.Vec<T>`, up to 4 wrapper levels deep) by reference (`RefPtr`, e.g.
+/// `mut a: Vec<T>` or `a: buf<T>`). A body that calls out is never forced in, and a parameter the
+/// ABI never described is skipped.
+priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnAbi) -> bool {
+    if calls_out(f) { return false }
+    for i in 0..f.params.len() {
+        if i >= abi.params.len() || f.params[i].ty.to_u64() >= m.types.len() { continue }
+        if abi.params[i] is ParamAbi.RefPtr && unwrap_buf_elem_in(m, memo, f.params[i].ty) is Option.Some { return true }
+    }
+    false
+}
+
+/// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
+/// Answers the definition's typed header; `e.out` then holds the body from its first line.
+pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
+    let (staged, staged_regs) = plan_staged_consts(run.ctx.f, m, mut e.memo)?
+    run.ctx.staged = move staged
+    run.ctx.staged_regs = move staged_regs
+    let flags_now = e.flags
+    let saves_heap = saves_heap_deadline(m, mut e.memo, run.ctx.f, flags_now)
+    let saves_copies = saves_copy_deadline(run.ctx.f, flags_now)
+    run.ctx.hoist_buf_grow = (run.steps is StepCount.Off) && !saves_heap && !saves_copies
+    let c = run.ctx
+    let key = run.key
+    let steps = run.steps
+    let ops = run.ops
+    let f = c.f
+    // `@cold` outranks every size tier: the body stays out of line and LLVM lays its callers'
+    // paths into it as unlikely. `IrFnDef.cold` writes `cold noinline` (`push_ir_fn_def`).
+    let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
+        InlineAttr.Always => "alwaysinline "
+        InlineAttr.Hint => "inlinehint "
+        InlineAttr.Auto => if f.always_inline { "alwaysinline " } else if f.inline_hint { "inlinehint " } else {
+            let weight: u64 = leaf_weight(f)
+            let has_budget_frame: bool = budget_saves_deadline(m, mut e.memo, f)
+            let small_buf: bool = run.linkage is IrLinkage.Internal && run.call_sites > 0u64 && run.call_sites <= BUF_PLACE_INLINE_MAX_CALLERS
+            if weight <= ARRAY_PLACE_INLINE_LINE && !has_budget_frame && (takes_array_place(f, m, c.abi) || (small_buf && takes_buf_place_in(f, m, e.memo.abi, c.abi))) { "alwaysinline " }
+            else if weight <= INLINE_LINE && !has_budget_frame { "inlinehint " }
+            else { "" }
+        }
+    } }
+    let fn_sym: str = memo_fn_symbol(m, e.memo, f.def)?
+    let sp = function_subprogram(mut e, run, m)?
+    let blocks = function_debug_blocks(f)
+    if e.md.debug { attach_profile_loop_locs(mut blocks, f, run.source) }
+    let unroll = unroll_full_headers(f, m, ops, blocks)
+    let latch = loop_attachments(mut e.md, sp, blocks, unroll)
+    let prof = if run.linkage is IrLinkage.AvailableExternally { inline_branch_profs(f.blocks) } else { branch_profs(mut e.md, f.blocks) }
+    // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
+    for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
+    let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
+    let mem: str = fn_effect_attrs(
+        m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage,
+    )
+    let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
+    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
+    let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
+    let strip_blame = e.md.mode is LocateMode.Strip
+    let traps = trap_table()
+    traps.strip_blame = strip_blame
+    traps.compact_wasm = wasm_compact_traps_on(c.target, e.md.mode)
+    let blame_sym: str = if strip_blame { intern_anon_fn(mut traps, c.target) } else { memo_blame_symbol(m, e.memo, f.def)? }
+    let chk_prefix: str = memo_chk_prefix(m, e.memo, f.def)?
+    let fe = FnEmitter {
+        steps, monotonic_contracts: c.monotonic_contracts, saves_heap, saves_copies,
+        traps: move traps, glue: take_glue(mut e), states: Vec.new(), moved: Vec.new(),
+        frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 },
+        at: Option<InstPosition>.None, key, bounds: e.bounds,
+        debug: if e.md.debug { DebugInfo.Dwarfd { location: dbg0 } } else { DebugInfo.Off },
+        blame_sym, chk_prefix, strip_blame, ptr_width: e.memo.abi.ptr, target: c.target,
+        rt_mode: c.rt_mode, simd_isa: c.simd_isa, target_attrs: c.target_attrs.clone(),
+        source: run.source.clone(), signal_safe: f.signal_safe,
+        clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
+    }
+    if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
+    run.state = fe
+    let homes = home_function(m, mut e.memo, c, ops)
+    let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
+    run.state.frame = value_frame(f, slots, ops, c.strings)
+    bind_static_scalars(mut run.state, c, m, e.memo, ops)
+    let pre_cycles = std.mem.replace<Option<BlockCycles>>(mut run.precomputed_cycles, .None)
+    run.state.cycles = match pre_cycles {
+        .Some(cs) => cs
+        .None => function_block_cycles(f)
+    }
+    if c.switch_inline_defs.len() > 0u64 && (steps is StepCount.Off) && !(run.linkage is IrLinkage.AvailableExternally) {
+        let sw_blocks = large_switch_arm_blocks_in(f, e.memo)
+        if sw_blocks.len() > 0u64 {
+            let sw_callees = Set.with_capacity<u32>(c.switch_inline_defs.len())
+            for d in c.switch_inline_defs { let _ = sw_callees.insert(d) }
+            run.state.switch_inline_blocks = move sw_blocks
+            run.state.switch_inline_callees = move sw_callees
+        }
+    }
+    call_allocas(mut e, mut run, m)?
+    run.state.frame.homes = homes.regs
+    step_entry(mut e.out, mut run.state, steps, ops)
+    let cache_glue = unit_glue_cache_ready(m, e.memo)
+    for i in 0..f.slots.len() {
+        let s = f.slots[i]
+        let at = s.id.to_u64()
+        let zero_slot = at < homes.slots.len() && at < c.ownership.slots.len() && homes.slots[at] is SlotHome.Own && !(s.ownership is BirSlotOwn.Lexical) && (s.kind is BirSlotKind.Local || s.kind is BirSlotKind.Temp) && c.ownership.slots[at].needs_zero
+        let warm_slot = cache_glue && at < c.ownership.slots.len() && (!c.ownership.slots[at].borrowed || s.kind is BirSlotKind.ParamInout)
+        if (zero_slot || warm_slot) && owns_buf(m, s.ty, mut e.memo.abi) {
+            if warm_slot { cache_unit_glue_tag(m, mut e.memo, s.ty) }
+            if zero_slot { zero_value(mut e.out, run.state, c, m, mut e.memo, s.ty, "%slot_${s.id}", ValueStorage.Slot) }
+        }
+    }
+    for i in 0..f.reg_types.len() {
+        let ty = f.reg_types[i]
+        let zero_reg = i < c.ownership.regs.len() && c.ownership.regs[i].needs_zero && !reg_dead(run.state, i.to_u32())
+        let warm_reg = cache_glue && i < c.ownership.regs.len() && !c.ownership.regs[i].borrowed
+        if (zero_reg || warm_reg) && owns_buf(m, ty, mut e.memo.abi) {
+            if warm_reg { cache_unit_glue_tag(m, mut e.memo, ty) }
+            if zero_reg { zero_value(mut e.out, run.state, c, m, mut e.memo, ty, "%areg_$i", ValueStorage.Register) }
+        }
+    }
+    deadline_entry(mut e.out, mut run.state, f)
+    // The entry block ends after parameter binding and any debug declarations.
+    division_entry(mut e.out, mut run.state, f, m)
+    slice_len_assumes(mut e.out, mut run.state, c.abi, e.memo.abi.ptr)
+    let cscan = bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs)
+    let nofull_pushes = cscan.nofull_pushes
+    mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes)
+    let vec_lits: Vec<VecLitPlan> = plan_vec_literals(
+        c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes,
+    )
+    let tri = if !(run.linkage is IrLinkage.AvailableExternally)
+        && (steps is StepCount.Off)
+        && allow_noalias_decl
+    {
+        plan_triangular_noalias(
+            c, m, ops, run.state.frame, homes.slots, blocks,
+            mut e.memo.abi, mut e.md,
+        )
+    } else {
+        TriangularNoaliasPlan {}
+    }
+    let wide_muls: Vec<WideMulSite> = plan_wide_muls(
+        f, m, c.ownership, ops, run.state.frame, homes.slots,
+    )
+    // Skip loop idioms and CoW hoists when tracking union fn caps to keep invalidation stores.
+    let has_union_fn_caps = run.state.union_fn_caps.len() != 0
+    let loop_idioms: Vec<LoopIdiom> = if has_union_fn_caps {
+        []
+    } else {
+        plan_loop_idioms(
+            c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds,
+        )
+    }
+    let cow_hoists: Vec<CowHoist> = plan_cow_hoists(
+        c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits,
+        steps, e.bounds, loop_idioms, has_union_fn_caps,
+    )
+    let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
+    let tre_gates = TreGates {
+        steps,
+        saves_heap: run.state.saves_heap,
+        saves_copies: run.state.saves_copies,
+        has_lifetimes: homes.lifetimes.len() != 0u64,
+        has_loop_idioms: has_loop_pre,
+        has_buf_pushes: homes.buf_pushes.len() != 0u64 || vec_lits.len() != 0u64,
+        has_divisions: !run.state.divisions.is_empty() || !tri.preheaders.is_empty(),
+    }
+    let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
+    if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
+    fn_bind_params(mut e.out, run.state, m, mut e.memo.abi, f, c.abi, slots)
+    bind_trivial_reg_aliases(mut run.state, c, m, mut e.memo, ops)
+    let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
+        dwarf_variables(mut e, m, c, run.state.frame.slots, homes.slots, src, sp)
+    } else { [] }
+    inst_push(mut e.out, run.state, "  br label %bb_0")
+    if homes.lifetimes.len() > 0 {
+        push_lifetime_decls(mut run.state.traps.sites)
+    }
+    if tri.preheaders.len() > 0u64 {
+        run.state.traps.sites.push(c_decl("llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL))
+    }
+    run.flow = FnFlow {
+        sp, scopes,
+        prof,
+        latch,
+        lifetimes: homes.lifetimes,
+        nowrap_adds: cscan.bits,
+        nofull_pushes,
+        wide_muls,
+        loop_idioms,
+        buf_pushes: homes.buf_pushes,
+        cow_hoists,
+        vec_lits,
+        tri_preheaders: tri.preheaders,
+        tri_insts: tri.insts,
+    }
+    head
+}
+
+/// Declares `@llvm.lifetime.start.p0` and `@llvm.lifetime.end.p0` in `sites` (deduplicated by
+/// [[sorted_defs]]). LLVM 16-21 require the size operand; LLVM 22+ upgrades these declarations
+/// and calls to the pointer-only form, including for cross-emitted IR.
+priv fn push_lifetime_decls(mut sites: Vec<EmitRow>) {
+    for edge in ["start", "end"] {
+        let name = "llvm.lifetime.${edge}.p0"
+        sites.push(c_decl(name, "declare void @$name(i64 immarg, ptr nocapture)"))
+    }
+}
+
+priv fn push_lifetimes(mut out: str, fe: FnEmitter, marks: Vec<LifetimeMark>, mut cursor: u64, inst: u64, edge: LifetimeEdge) fails { BodyGap } {
+    while cursor < marks.len() && marks[cursor].inst == inst && marks[cursor].edge == edge {
+        let mark = marks[cursor]
+        let pfx = if edge is .Start { "  call void @llvm.lifetime.start.p0(i64 " } else { "  call void @llvm.lifetime.end.p0(i64 " }
+        match mark.target {
+            .Slot { id } => { let ptr = slot_ptr(fe, id)?; out.push(pfx); out.push_u64(mark.bytes); out.push(", ptr "); out.push(ptr) }
+            .Reg { id } => { out.push(pfx); out.push_u64(mark.bytes); out.push(", ptr %areg_"); out.push_u64(id.to_u64()) }
+        }
+        out.push(")"); push_inst_end(mut out, fe)
+        cursor += 1
+    }
+}
+
+/// The walk reads the function's facts in place (`run.ctx`, `run.ops`, `run.scan`) beside the one
+/// emitter it writes (`run.state`), so no block, op list or ownership row is copied.
+priv struct ActiveVecLit {
+    priv plan: VecLitPlan,
+    priv tmp: u64,
+    priv slot_ptr: str,
+    priv data_ptr: str,
+    priv cap_ssa: str,
+    priv elem_mem_ty: str,
+    priv elem_owns: bool,
+}
+
+priv fn push_noalias_scope_decl(mut out: str, fe: FnEmitter, list_id: u64) {
+    out.push("  call void @llvm.experimental.noalias.scope.decl(metadata !")
+    out.push_u64(list_id)
+    out.push(")")
+    push_inst_end(mut out, fe)
+}
+
+priv fn emit_vec_lit_step(
+    mut e: Emit, mut run: FnEmit, m: BirModule, vl: ActiveVecLit, next: u64,
+) -> bool fails { BodyGap } {
+    let base = vl.plan.buf_new_inst
+    if next == base {
+        return false
+    }
+    if next == base + 1u64 {
+        let BirOp.StorePlace { place, src } = run.ops[next] else {
+            fail BodyGap { reason: "VecLit expected StorePlace" }
+        }
+        invalidate_union_caps(mut e.out, run.state, place)
+        run.state.moved.push(src)
+        let esa = type_size_align(m, mut e.memo.abi, vl.plan.elem_ty)
+        let site = rt_site(mut e.out, mut run.state)
+        let (sym, wide) = buf_rt_symbol(m, e.memo, "std.rt.buf_grow_val", esa.size, esa.align)?
+        let nid = ir_id("", vl.tmp)
+        let prev_len = ir_id("", vl.plan.count - 1u64)
+        let esz = ir_id("", esa.size)
+        emit_ir4(mut e.out, run.state, "  %vlv_~n = call fastcc { i64, i64 } ~0(i64 0, i64 ~1, i64 0, i64 ~2, ~3", vl.tmp, sym, prev_len, esz, wide)
+        e.out.push("i64 "); e.out.push(site); e.out.push(") noinline"); push_inst_end(mut e.out, run.state)
+        inst_ir1(mut e.out, run.state, "  %vld_~0 = extractvalue { i64, i64 } %vlv_~0, 0", nid)
+        inst_ir1(mut e.out, run.state, "  %vlc_~0 = extractvalue { i64, i64 } %vlv_~0, 1", nid)
+        inst_ir1(mut e.out, run.state, "  %vlp_~0 = inttoptr i64 %vld_~0 to ptr", nid)
+        inst_ir2(mut e.out, run.state, "  %vlok_~0 = icmp uge i64 %vlc_~0, ~1", nid, ir_id("", vl.plan.count))
+        inst_ir1(mut e.out, run.state, "  call void @llvm.assume(i1 %vlok_~0)", nid)
+        inst_ir1(mut e.out, run.state, "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %vlp_~0) ]", nid)
+        if place_is_stack_handle(m, run.ctx.f, run.state, place) {
+            inst_ir2(mut e.out, run.state, "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr ~0, ptr ~1) ]", vl.data_ptr, vl.slot_ptr)
+        }
+        if vl.elem_owns {
+            let htag = "%vlh0_${vl.tmp}"
+            buf_handle_store(mut e.out, run.state, BufHandleSpec { tag: htag, p: vl.slot_ptr, ptr: vl.data_ptr, len: "0", cap: vl.cap_ssa })
+        }
+        return false
+    }
+    let idx = next - (base + 2u64)
+    let BirOp.BufPush { place, elem } = run.ops[next] else {
+        fail BodyGap { reason: "VecLit expected BufPush" }
+    }
+    invalidate_union_caps(mut e.out, run.state, place)
+    let ep = "%vlep_${vl.tmp}_${idx}"
+    emit_unsigned_gep(mut e.out, run.state, ep, "%vlepi_${vl.tmp}_${idx}", vl.elem_mem_ty, vl.data_ptr, ir_id("", idx))
+    init_value(mut e.out, mut run.state, run.ctx, m, mut e.memo, elem, ep, CopyMode.Move)?
+    let done = idx + 1u64 == vl.plan.count
+    if vl.elem_owns {
+        let lp = "%vllp_${vl.tmp}_${idx}"
+        inst_ir2(mut e.out, run.state, "  ~0 = getelementptr inbounds ~h, ptr ~1, i64 0, i32 1", lp, vl.slot_ptr)
+        inst_ir2(mut e.out, run.state, "  store i64 ~0, ptr ~1, align 8", ir_id("", idx + 1u64), lp)
+    } else if done {
+        let htag = "%vlh_${vl.tmp}"
+        let final_len = ir_id("", vl.plan.count)
+        buf_handle_store(mut e.out, run.state, BufHandleSpec { tag: htag, p: vl.slot_ptr, ptr: vl.data_ptr, len: final_len, cap: vl.cap_ssa })
+    }
+    done
+}
+
+pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
+    let next: u64 = 0
+    let marker: u64 = 0
+    let buf_cursor: u64 = 0
+    let veclit_cursor: u64 = 0u64
+    let active_veclit: Option<ActiveVecLit> = Option.None
+    let tri_pre_cursor: u64 = 0u64
+    let tri_inst_cursor: u64 = 0u64
+    let active_buf: Option<BufReserve> = Option.None
+    let active_push_inst: u64 = std.u64.MAX
+    let active_push_elem: u32 = 0u32
+    let est = run.ops.len() * 112u64 + run.ctx.f.blocks.len() * 64u64 + 256u64
+    let seeded_bb = false
+    if e.out.len() > 0 {
+        if est > e.out.len() + 256u64 { e.out = str_cap_seed(e.out.len() + est, e.out) }
+    } else if run.ctx.f.blocks.len() > 0 && est > 128u64 {
+        e.out = str_cap_seed(est, "bb_")
+        seeded_bb = true
+    }
+    let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
+    let has_tri = !run.flow.tri_preheaders.is_empty()
+    let tre_gates = TreGates {
+        steps: run.state.steps,
+        saves_heap: run.state.saves_heap,
+        saves_copies: run.state.saves_copies,
+        has_lifetimes: run.flow.lifetimes.len() != 0u64,
+        has_loop_idioms: has_loop_pre,
+        has_buf_pushes: run.flow.buf_pushes.len() != 0u64 || run.flow.vec_lits.len() != 0u64,
+        has_divisions: run.state.divisions.len() != 0u64 || has_tri,
+    }
+    let tre = plan_checked_add_tre(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, tre_gates)
+    let tre_ret = tre_ret_of(tre)
+    let ret = RetEmit { plan: return_epilogue(m, mut e.memo.abi, run.ctx) }
+    let cm = coerced_merge_plan(run, ret)
+    let steps_on = !(run.state.steps is StepCount.Off)
+    let batch_steps = steps_on && run.state.monotonic_contracts
+    let tail_fail = plan_tail_fail_calls(
+        m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
+        if tre.active || has_loop_pre || steps_on || has_tri { .Off } else { .Enabled },
+    )
+    let jt_gate = if tre.active || has_loop_pre || steps_on || batch_steps
+        || tail_fail.active || has_tri
+    {
+        JtGate.Off
+    } else {
+        JtGate.Enabled
+    }
+    let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
+    if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
+    let cow_local_ok = run.ctx.hoist_buf_grow && !steps_on && (e.bounds is BoundsPolicy.Checked)
+        && (run.ctx.f.budget is Option.None) && !run.ctx.recoverable_handles && !run.ctx.f.signal_safe
+        && run.state.union_fn_caps.len() == 0u64
+        && run.ctx.f.slots.len() > 0u64 && run.ctx.f.slots.len() == run.state.frame.slots.len()
+        && cow_slots_identity(run.ctx.f)
+        && cow_ops_match_blocks(run.ctx.f, run.ops.len())
+    let cow_exposed: buf<bool> = std.buf.new()
+    let cow_exposed_ready = false
+    let cow_defs: Vec<u32> = Vec.new()
+    let cow_reads: Vec<u32> = Vec.new()
+    let cow_slots: Vec<u32> = Vec.new()
+    let dbg_on = e.md.debug; let last_line: u64 = 18446744073709551615u64; let last_col: u64 = 18446744073709551615u64; let last_loc: u64 = 0
+    for b in 0..run.ctx.f.blocks.len() {
+        if tail_fail.active && tail_fail.skip_blocks[b] {
+            next = next + run.ctx.f.blocks[b].insts.len()
+            while marker < run.flow.lifetimes.len() && run.flow.lifetimes[marker].inst < next { marker += 1 }
+            while veclit_cursor < run.flow.vec_lits.len() && run.flow.vec_lits[veclit_cursor].buf_new_inst < next { veclit_cursor += 1u64 }
+            continue
+        }
+        let id = run.ctx.f.blocks[b].id
+        if run.flow.loop_idioms.len() > 0u64 {
+            if find_loop_idiom(run.flow.loop_idioms, id) is Option.Some(ii) {
+                if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+                let idiom_exit = run.flow.loop_idioms[ii].exit_bb
+                let idiom_kind = run.flow.loop_idioms[ii].kind
+                push_loop_idiom_precheck(mut e.out, mut run.state, run.ctx, m, e.memo, id, idiom_exit, idiom_kind, run.flow.loop_idioms, run.flow.cow_hoists)?
+            }
+        }
+        if run.flow.cow_hoists.len() > 0u64 {
+            if find_cow_hoist(run.flow.cow_hoists, id) is Option.Some(ci) {
+                if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+                push_cow_hoist_precheck(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.cow_hoists, ci, run.flow.loop_idioms, run.ops, next, mut e.md, run.flow.sp, run.source)?
+            }
+            refresh_cow_active(mut run.state.cow_active, run.flow.cow_hoists, id)
+        } else if run.state.cow_active.len() > 0u64 {
+            run.state.cow_active.clear()
+        }
+        if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
+        for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
+        while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
+            tri_pre_cursor += 1u64
+        }
+        while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx == b {
+            if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+            let ph = run.flow.tri_preheaders[tri_pre_cursor]
+            push_noalias_scope_decl(mut e.out, run.state, ph.list_i)
+            push_noalias_scope_decl(mut e.out, run.state, ph.list_j)
+            tri_pre_cursor += 1u64
+        }
+        run.state.states.clear()
+        let ne = run.ctx.ownership.blocks[b].entry.len()
+        for si in 0..ne { run.state.states.push(run.ctx.ownership.blocks[b].entry[si]) }
+        let bstart = next
+        let pending_steps: u64 = 0u64
+        let tail_jumped = for j in 0..run.ctx.f.blocks[b].insts.len() {
+            let origin = run.ctx.f.blocks[b].insts[j].origin
+            if dbg_on {
+                let scope = dwarf_origin_scope(run.flow, origin)
+                let (ln, col) = profile_origin_loc(run.source, origin)
+                run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+            }
+            if tre.active && b == tre.block_idx && j == tre.call_inst_j {
+                emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
+                next = bstart + run.ctx.f.blocks[b].insts.len()
+                break true
+            }
+            if tail_fail.active && tail_fail.tail_blocks[b] && j + 2 == run.ctx.f.blocks[b].insts.len() {
+                if active_buf is .Some { fail BodyGap { reason: "uncommitted DestBuf reservation at tail-fail call" } }
+                if active_veclit is .Some { fail BodyGap { reason: "uncommitted VecLit plan at tail-fail call" } }
+                run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
+                run.state.call_slots = CallSlots { block: id, inst: j, next: 0 }
+                if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .Start)? }
+                let BirOp.Call { dst, callee, args } = run.ops[next] else { fail BodyGap { reason: "tail-fail plan expected Call" } }
+                let (ret_ty, ret_val) = push_direct_call_tail_ret(mut e, mut run.state, run.ctx, m, dst, callee, args)?
+                if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0 { step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j]) }
+                if run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
+                if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
+                next = bstart + run.ctx.f.blocks[b].insts.len()
+                while marker < run.flow.lifetimes.len() && run.flow.lifetimes[marker].inst < next { marker += 1 }
+                run.state.at = Option<InstPosition>.None
+                let pred: str = "bb_"
+                pred.push_u64(id.to_u64())
+                push_return(mut e.out, mut run.state, run.ctx, m, mut e.memo, pred, ret_val, ret_ty, mut ret)?
+                break true
+            }
+            run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: j, origin })
+            run.state.call_slots = CallSlots { block: id, inst: j, next: 0 }
+            if batch_steps {
+                let op = run.ops[next]
+                if !(op is BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.InterruptTake { .. }) {
+                    pending_steps += 1u64
+                    if !inst_step_deferrable(m, op, run.ctx.f.blocks[b].insts[j].ownership, run.ctx.ownership.blocks[b].insts[j], run.ctx.f.slots, run.ctx.f.reg_types) {
+                        step_charge_n(mut e.out, mut run.state, pending_steps, origin)
+                        pending_steps = 0u64
+                    }
+                }
+            } else if steps_on { step_inst(mut e.out, mut run.state, run.ops[next], origin) }
+            if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .Start)? }
+            if buf_cursor < run.flow.buf_pushes.len() && run.flow.buf_pushes[buf_cursor].reserve_inst == next {
+                if active_buf is Option.Some { fail BodyGap { reason: "overlapping DestBuf reservation" } }
+                let plan = run.flow.buf_pushes[buf_cursor]
+                buf_cursor += 1u64
+                if plan.push_inst <= next || plan.push_inst >= bstart + run.ctx.f.blocks[b].insts.len() {
+                    fail BodyGap { reason: "DestBuf commit outside reservation block" }
+                }
+                let BirOp.BufPush { place, elem } = run.ops[plan.push_inst] else {
+                    fail BodyGap { reason: "DestBuf target is not BufPush" }
+                }
+                let push_j = plan.push_inst - bstart
+                let push_origin = run.ctx.f.blocks[b].insts[push_j].origin
+                let saved_at = run.state.at
+                let saved_dbg = run.state.debug
+                run.state.at = Option<InstPosition>.Some(InstPosition { block: id, index: push_j, origin: push_origin })
+                if dbg_on {
+                    let (pln, pcol) = profile_origin_loc(run.source, push_origin)
+                    run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, run.flow.sp, pln, pcol) }
+                }
+                let dst_name = ir_id("%areg_", elem.to_u64())
+                let res = push_buf_reserve(mut e.out, mut run.state, run.ctx, m, mut e.memo, place, elem, dst_name, is_nofull_push(run.flow.nofull_pushes, plan.push_inst))?
+                run.state.debug = saved_dbg
+                run.state.at = saved_at
+                for fi in 0..plan.fields.len() {
+                    let fr = plan.fields[fi]
+                    let RegHome.DestField { parent, gep_slot, byte_offset, .. } = run.state.frame.homes[fr.to_u64()] else {
+                        fail BodyGap { reason: "DestBuf deferred child is not DestField" }
+                    }
+                    push_dest_field_gep(mut e.out, run.state, m, mut e.memo, fr, parent, gep_slot, byte_offset, run.ctx.f.reg_types[parent.to_u64()])
+                }
+                active_buf = Option.Some(move res)
+                active_push_inst = plan.push_inst
+                active_push_elem = elem
+                if run.state.cow_active.len() > 0u64 {
+                    cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[push_j], run.ops[plan.push_inst], false, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
+                }
+            }
+            if active_veclit is Option.None && veclit_cursor < run.flow.vec_lits.len() && run.flow.vec_lits[veclit_cursor].buf_new_inst == next {
+                let vplan = run.flow.vec_lits[veclit_cursor]
+                veclit_cursor += 1u64
+                let SlotStorage.Ptr { name: sptr } = run.state.frame.slots[vplan.slot.to_u64()] else {
+                    fail BodyGap { reason: "VecLit target slot is not SlotStorage.Ptr" }
+                }
+                let vn = fresh_tmp(mut run.state)
+                let v_owns = owns_buf(m, vplan.elem_ty, mut e.memo.abi)
+                let v_mty = mem_ty(m, mut e.memo, vplan.elem_ty)
+                active_veclit = Option.Some(ActiveVecLit {
+                    plan: vplan,
+                    tmp: vn,
+                    slot_ptr: sptr.clone(),
+                    data_ptr: "%vlp_$vn",
+                    cap_ssa: "%vlc_$vn",
+                    elem_mem_ty: v_mty,
+                    elem_owns: v_owns,
+                })
+            }
+            if active_veclit is Option.Some(vl_now) {
+                let finished = emit_vec_lit_step(mut e, mut run, m, vl_now, next)?
+                if finished { active_veclit = Option.None }
+            } else if active_push_inst == next {
+                let Option.Some(res) = std.mem.replace(mut active_buf, Option<BufReserve>.None) else { fail BodyGap { reason: "missing DestBuf reservation at commit" } }
+                push_buf_commit(mut e.out, mut run.state, run.ctx, m, mut e.memo, res, active_push_elem)?
+                active_push_inst = std.u64.MAX
+            } else {
+                while tri_inst_cursor < run.flow.tri_insts.len() && run.flow.tri_insts[tri_inst_cursor].inst < next {
+                    tri_inst_cursor += 1u64
+                }
+                let had_alias = if tri_inst_cursor < run.flow.tri_insts.len() && run.flow.tri_insts[tri_inst_cursor].inst == next {
+                    run.state.active_alias_md = run.flow.tri_insts[tri_inst_cursor].md.clone()
+                    tri_inst_cursor += 1u64
+                    true
+                } else {
+                    false
+                }
+                match run.ctx.f.blocks[b].insts[j].ownership {
+                    Option.None => if !(
+                        run.ops[next] is BirOp.LoadPlace { dst, .. }
+                            && def_elided(run.state, dst)
+                    ) {
+                        push_walk_op(mut e, mut run, m, next)?
+                    }
+                    Option.Some(value) => if !elided_read(run.state, value) {
+                        emit_solved_op(mut e.out, mut run.state, run.ctx, m, mut e.memo, value)?
+                    }
+                }
+                if had_alias { run.state.active_alias_md = "" }
+            }
+            if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0 { step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j]) }
+            if run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
+            if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
+            if run.state.cow_active.len() > 0u64 || cow_local_ok {
+                let step_local_ok = cow_local_ok && (active_veclit is Option.None)
+                cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[j], run.ops[next], step_local_ok, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
+            }
+            next = next + 1
+        } else { false }
+        if tail_jumped {
+            run.state.at = Option<InstPosition>.None
+            continue
+        }
+        if active_buf is Option.Some { fail BodyGap { reason: "uncommitted DestBuf reservation at end of block" } }
+        if active_veclit is Option.Some { fail BodyGap { reason: "uncommitted VecLit plan at end of block" } }
+        run.state.at = Option<InstPosition>.None
+        if dbg_on {
+            let origin = block_end_origin(run.source, run.ctx.f.blocks[b])
+            let scope = dwarf_origin_scope(run.flow, origin)
+            let (ln, col) = profile_origin_loc(run.source, origin)
+            run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+        }
+        if batch_steps {
+            step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
+        } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
+        if jt.active && jt.edge_start[b] < jt.edge_end[b] {
+            let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
+            if term_branches_back(term, id) { run.state.looped = true }
+            push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, term, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, Option<u64>.Some(b))?
+        } else {
+            if term_branches_back(run.ctx.f.blocks[b].term, id) { run.state.looped = true }
+            let pred: str = if run.ctx.f.blocks[b].term is BirTerminator.Return {
+                let p: str = "bb_"
+                p.push_u64(id.to_u64())
+                p
+            } else {
+                ""
+            }
+            if has_loop_pre {
+                push_term_with_idioms(mut e.out, mut run.state, mut e.memo, TermEmitCtx { c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b), pred, targets: TermTarget.LoopGuards { from_bb: id, idioms: run.flow.loop_idioms, cow_hoists: run.flow.cow_hoists }, block: Option<u64>.Some(b) }, run.ctx.f.blocks[b].term, mut ret, mut cm)?
+            } else if tre_ret.active {
+                push_term_tre(mut e.out, mut run.state, mut e.memo, TermEmitCtx { c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b), pred, targets: TermTarget.Plain, block: Option<u64>.Some(b) }, run.ctx.f.blocks[b].term, tre_ret, mut ret, mut cm)?
+            } else {
+                push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.f.blocks[b].term, run.flow.prof.get(b), run.flow.latch.get(b), pred, mut ret, mut cm, Option<u64>.Some(b))?
+            }
+        }
+    }
+    if buf_cursor != run.flow.buf_pushes.len() { fail BodyGap { reason: "unconsumed DestBuf plan at end of function" } }
+    if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
+    push_coerced_merge_epilogue(mut e.out, mut run.state, cm)
+    push_return_epilogue(mut e.out, mut run.state, run.ctx, m, mut e.memo, ret)?
+}
+
+priv fn place_step_pure(place: BirPlace, slots: Vec<BirSlot>) -> bool {
+    let r = place.root.to_u64()
+    if r >= slots.len() || slots[r].guarded { return false }
+    for p in place.projections { if !(p is BirProj.Field { .. }) { return false } }
+    true
+}
+
+priv fn reg_step_scalar(m: BirModule, reg_types: Vec<u32>, reg: u32) -> bool {
+    let ri = reg.to_u64()
+    if ri >= reg_types.len() { return false }
+    let ti = reg_types[ri].to_u64()
+    if ti >= m.types.len() { return false }
+    m.types[ti] is BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
+}
+
+/// Whether `op` cannot trap, call any function, allocate/retain/drop heap storage, or observe
+/// `@__blood_steps_left`, so its comptime step charge may be coalesced into the next flush point
+/// (`call fastcc void @__blood_step_n`) with identical step count, trap kind, and callee visibility.
+/// Aggregate constructors and non-scalar copies/extractions flush eagerly because live owning
+/// sources can invoke retain/copy glue (and trigger copy/heap budget traps) even when `own_op` is `None`.
+priv fn inst_step_deferrable(m: BirModule, op: BirOp, own_op: Option<OwnershipOp>, own_inst: InstOwnership, slots: Vec<BirSlot>, reg_types: Vec<u32>) -> bool {
+    if own_inst.dead_uses.len() != 0 || own_inst.unused_def is Option.Some { return false }
+    match own_op {
+        Option.None | Option.Some(OwnershipOp.End { .. }) => (),
+        _ => return false,
+    }
+    match op {
+        BirOp.Const { .. } | BirOp.ExtractEnumTag { .. }
+        | BirOp.Cast { kind: BirCastKind.Bitcast, .. }
+        | BirOp.ContractBegin | BirOp.ContractEnd => true,
+        BirOp.Copy { dst, .. } | BirOp.ExtractField { dst, .. } | BirOp.ExtractEnumField { dst, .. } => {
+            reg_step_scalar(m, reg_types, dst)
+        },
+        BirOp.LoadPlace { dst, place } => place_step_pure(place, slots) && reg_step_scalar(m, reg_types, dst),
+        BirOp.LendPlace { place, .. } => place_step_pure(place, slots),
+        BirOp.Unary { op: uo, .. } => is_pure_scalar_unary(uo),
+        BirOp.Binary { op: bo, .. } => is_pure_scalar_binary(bo),
+        _ => false,
+    }
+}
+
+priv fn is_pure_scalar_unary(uo: BirUnaryOp) -> bool {
+    match uo {
+        BirUnaryOp.BoolNot | BirUnaryOp.BitNot | BirUnaryOp.IntNegWrap | BirUnaryOp.IntNegNoWrap
+        | BirUnaryOp.FloatNeg | BirUnaryOp.TrailingZeros | BirUnaryOp.LeadingZeros
+        | BirUnaryOp.PopCount | BirUnaryOp.SwapBytes => true
+        _ => false
+    }
+}
+
+priv fn is_pure_scalar_binary(bo: BirBinOp) -> bool {
+    match bo {
+        BirBinOp.IntAddWrap | BirBinOp.IntSubWrap | BirBinOp.IntMulWrap | BirBinOp.IntMulHigh
+        | BirBinOp.IntAddNoWrap | BirBinOp.IntSubNoWrap | BirBinOp.IntMulNoWrap
+        | BirBinOp.BitAnd | BirBinOp.BitOr | BirBinOp.BitXor
+        | BirBinOp.ShlWrap | BirBinOp.ShrWrap | BirBinOp.ShlInRange | BirBinOp.ShrInRange
+        | BirBinOp.RotateLeft | BirBinOp.RotateRight
+        | BirBinOp.Eq | BirBinOp.Ne | BirBinOp.Lt | BirBinOp.Le | BirBinOp.Gt | BirBinOp.Ge => true
+        _ => false
+    }
+}
+
+/// One op the ownership plan left to the core emitters: every op borrows the emitter beside the
+/// function's read-only facts (`run.ctx`, `run.ops`, `run.scan`), so calls borrow `args` in place.
+pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
+    match run.ops[at] {
+        BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
+        BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?
+        BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
+            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {
+            if wide_mul_role(run.flow.wide_muls, at) is .Some(role) {
+                let sc = body_scalar(m, operand_ty)
+                emit_wide_mul(mut e.out, run.state, llvm_scalar(sc), bit_width(sc), reg_ssa(run.state, lhs), reg_ssa(run.state, rhs), reg_ssa(run.state, dst), role)
+            } else {
+                push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
+            }
+        }
+        _ => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
+    }
+}
+
+/// Emits one function as its typed definition: the header, the entry cells the walk took and
+/// whether the body loops are fields, so the shard that takes it never reads its text back.
+/// The body moves out of `e.out`, which is left empty.
+pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
+    let def = prepare_function(mut e, mut run, m)?
+    emit_function_blocks(mut e, mut run, m)?
+    if run.ctx.target is LlvmTarget.Wasm32Unknown && (run.ctx.rt_mode is RtMode.Library || run.ctx.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe {
+        record_wasm_host_export_demands(mut e.traps, def.sym, m, mut e.memo, run.ctx.f, run.ops, run.state.traps.trap_interns > 0u64)
+    }
+    merge_traps(mut e.traps, move run.state.traps); run.state.traps = trap_table()
+    track_tls(mut e.memo, run.state.tls_refs)
+    e.glue = move run.state.glue; run.state.glue = Vec.new()
+    cache_unit_glue_tags(m, mut e.memo, e.glue)
+    e.out.push("}\n")
+    def.allocas = take_entry_allocas(mut run.state)
+    def.body = e.out
+    e.out = ""
+    def.looped = run.state.looped
+    def
+}
+
+/// Inline `!prof` branch weights for `available_externally` leaves so mirrored copies emitted
+/// under differing `metadata_base` offsets stay byte-identical for shard deduplication.
+priv fn inline_branch_profs(blocks: Vec<BirBlock>) -> buf<str> {
+    let result = std.buf.filled(blocks.len(), "")
+    for i in 0..blocks.len() {
+        if blocks[i].term is BirTerminator.Branch { weights: Option.Some(w), .. } {
+            result.set(i, ", !prof !{!\"branch_weights\", i32 ${w.then_ppm}, i32 ${w.else_ppm}}")
+        }
+    }
+    result
+}
+
+
+priv enum TreParamKind {
+    ScalarVal { target_ptr: str, llvm_ty: str, align: u64 },
+    BorrowPtr { cell_ptr: str },
+}
+
+priv enum TreArgSrc {
+    Reg { reg: u32 },
+    SlotPtr { cell: str },
+}
+
+priv struct TreParamUpdate {
+    param_idx: u64,
+    slot_id: u32,
+    kind: TreParamKind,
+    arg: TreArgSrc,
+}
+
+priv struct TrePlan {
+    active: bool = false,
+    block_idx: u64 = 0u64,
+    call_inst_j: u64 = 0u64,
+    add_origin: Option<u32> = Option<u32>.None,
+    other_reg: u32 = 0u32,
+    llvm_ty: str = "",
+    align: u64 = 1u64,
+    updates: Vec<TreParamUpdate> = Vec.new(),
+}
+
+@derive(Copy)
+priv struct TreGates {
+    steps: StepCount,
+    saves_heap: bool,
+    saves_copies: bool,
+    has_lifetimes: bool,
+    has_loop_idioms: bool,
+    has_buf_pushes: bool,
+    has_divisions: bool,
+}
+
+priv fn tre_ret_of(tre: TrePlan) -> TreRet {
+    if tre.active {
+        TreRet { active: true, llvm_ty: tre.llvm_ty.clone(), align: tre.align, origin: tre.add_origin }
+    } else {
+        TreRet {}
+    }
+}
+
+priv fn tre_unsigned_scalar(m: BirModule, ty: u32) -> Option<str> {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return Option.None }
+    match m.types[tu] {
+        BirTypeNode.Scalar { scalar: BirScalar.U8 } => Option.Some("i8")
+        BirTypeNode.Scalar { scalar: BirScalar.U16 } => Option.Some("i16")
+        BirTypeNode.Scalar { scalar: BirScalar.U32 } => Option.Some("i32")
+        BirTypeNode.Scalar { scalar: BirScalar.U64 } => Option.Some("i64")
+        _ => Option.None
+    }
+}
+
+priv fn tre_mark_slot(mut written: Vec<bool>, slot: u32) {
+    let su = slot.to_u64()
+    if su < written.len() { written[su] = true }
+}
+
+priv fn tre_is_param_borrow(f: BirFunction, slot: u32) -> bool {
+    let su = slot.to_u64()
+    su < f.slots.len() && f.slots[su].kind is BirSlotKind.ParamBorrow
+}
+
+priv fn tre_borrow_place_ok(f: BirFunction, frame: ValueFrame, place: BirPlace) -> bool {
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() || ru >= frame.slots.len() { return false }
+    let root_ok = f.slots[ru].kind is BirSlotKind.ParamBorrow
+        || ((f.slots[ru].kind is BirSlotKind.Local || f.slots[ru].kind is BirSlotKind.Temp) && frame.slots[ru] is SlotStorage.IndirectPtr { .. })
+    if !root_ok { return false }
+    for pr in place.projections {
+        if pr is BirProj.Deref { .. } { return false }
+    }
+    true
+}
+
+priv fn tre_scan_op(f: BirFunction, frame: ValueFrame, inst: BirInst, op: BirOp, mut writes: Vec<u32>, mut written: Vec<bool>, mut bad_borrow_src: bool) -> bool {
+    match op {
+        BirOp.MakeStackFn { .. } | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.InterruptTake { .. }
+        | BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } | BirOp.ArenaAllocSlice { .. }
+        | BirOp.ArenaEmptySlice { .. } | BirOp.CCall { .. } => return false
+        BirOp.LendPlace { place, .. } | BirOp.AtomicAddr { place, .. }
+        | BirOp.BufSlice { place, .. } | BirOp.BufStrView { place, .. }
+        | BirOp.RtSliceFromParts { place, .. } | BirOp.RtBindBorrow { place, .. } => {
+            if !tre_is_param_borrow(f, place.root) { return false }
+            if op is BirOp.AtomicAddr { .. } { tre_mark_slot(mut written, place.root) }
+        }
+        BirOp.LoadPlace { dst, place } => {
+            let du = dst.to_u64()
+            if du < frame.homes.len() && frame.homes[du] is RegHome.BorrowPlace { .. } {
+                let ok = match inst.ownership {
+                    Option.Some(OwnershipOp.Read { access, .. }) => tre_borrow_place_ok(f, frame, access_place(access))
+                    _ => tre_borrow_place_ok(f, frame, place)
+                }
+                if !ok { bad_borrow_src = true }
+            }
+        }
+        _ => ()
+    }
+    writes.clear()
+    op_push_writes(op, mut writes)
+    for ws in writes { tre_mark_slot(mut written, ws) }
+    match inst.ownership {
+        Option.Some(OwnershipOp.LendValue { .. }) => return false
+        Option.Some(OwnershipOp.Lend { access, kind, .. }) => {
+            if !(kind is BirLoanKind.View) { tre_mark_slot(mut written, access_place(access).root) }
+        }
+        Option.Some(OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. }
+            | OwnershipOp.Drop { access, .. } | OwnershipOp.Take { access, .. }
+            | OwnershipOp.BeginEdit { access, .. } | OwnershipOp.CommitEdit { access, .. }) => {
+            tre_mark_slot(mut written, access_place(access).root)
+        }
+        Option.Some(OwnershipOp.ScopeEnd { slots }) => {
+            for s in slots { tre_mark_slot(mut written, s) }
+        }
+        _ => ()
+    }
+    true
+}
+
+priv fn tre_reg_owning_or_zero(m: BirModule, mut abi: AbiMemo, c: FnCtx, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= c.f.reg_types.len() || ru >= c.ownership.regs.len() { return true }
+    let flags = c.ownership.regs[ru]
+    !flags.borrowed && (flags.needs_zero || owns_buf_or_unknown(m, c.f.reg_types[ru], mut abi))
+}
+
+priv fn tre_no_cleanup(m: BirModule, mut abi: AbiMemo, c: FnCtx) -> bool {
+    let f = c.f
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if c.ownership.slots.len() < ns || c.ownership.regs.len() < nr || c.ownership.blocks.len() != f.blocks.len() {
+        return false
+    }
+    for si in 0u64..ns {
+        let s = f.slots[si]
+        if s.id.to_u64() != si || s.guarded || s.ty.to_u64() >= m.types.len() { return false }
+        let slot_borrowed = c.ownership.slots[si].borrowed || s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout
+        if !slot_borrowed && owns_buf_or_unknown(m, s.ty, mut abi) { return false }
+    }
+    for ri in 0u64..nr {
+        if f.reg_types[ri].to_u64() >= m.types.len() { return false }
+        if !c.ownership.regs[ri].borrowed && c.ownership.regs[ri].needs_zero { return false }
+    }
+    for bi in 0u64..f.blocks.len() {
+        let bo = c.ownership.blocks[bi]
+        if bo.insts.len() != f.blocks[bi].insts.len() { return false }
+        for r in bo.dead_on_entry {
+            if tre_reg_owning_or_zero(m, mut abi, c, r) { return false }
+        }
+        for io in bo.insts {
+            for r in io.dead_uses {
+                if tre_reg_owning_or_zero(m, mut abi, c, r) { return false }
+            }
+            if io.unused_def is Option.Some(r) && tre_reg_owning_or_zero(m, mut abi, c, r) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn tre_store_own_ok(own: Option<OwnershipOp>, slot: u32, src_reg: u32) -> bool {
+    match own {
+        Option.None => true
+        Option.Some(OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src }) => {
+            operand_reg(src) == src_reg && root_whole(access) is Option.Some(s) && s == slot
+        }
+        _ => false
+    }
+}
+
+priv fn tre_load_own_ok(own: Option<OwnershipOp>, slot: u32, dst_reg: u32) -> bool {
+    match own {
+        Option.None => true
+        Option.Some(OwnershipOp.Copy { dst, access } | OwnershipOp.Take { dst, access }
+            | OwnershipOp.Read { dst, access, .. }) => {
+            dst == dst_reg && root_whole(access) is Option.Some(s) && s == slot
+        }
+        _ => false
+    }
+}
+
+priv fn tre_regs_isolated(f: BirFunction, ops: Vec<BirOp>, b: u64, j: u64, r_rec: u32, r_sum: u32, case_b: bool) -> bool {
+    let defs: Vec<u32> = Vec.with_capacity(4u64)
+    let reads: Vec<u32> = Vec.with_capacity(8u64)
+    let slots: Vec<u32> = Vec.with_capacity(4u64)
+    let own_lo = LocalOperands {
+        defs: Vec.with_capacity(2u64),
+        reads: Vec.with_capacity(4u64),
+        slots: Vec.with_capacity(2u64),
+        writes: Vec.with_capacity(2u64),
+        places: Vec.with_capacity(2u64),
+    }
+    let idx: u64 = 0u64
+    for ob in 0u64..f.blocks.len() {
+        let blk = f.blocks[ob]
+        for oj in 0u64..blk.insts.len() {
+            defs.clear(); reads.clear(); slots.clear()
+            home_push_operands(ops[idx], mut defs, mut reads, mut slots)
+            if blk.insts[oj].ownership is Option.Some(own) {
+                own_lo.defs.clear(); own_lo.reads.clear(); own_lo.slots.clear()
+                own_lo.writes.clear(); own_lo.places.clear()
+                BirIds.push_locals(own, mut own_lo)
+                for d in own_lo.defs { defs.push(d) }
+                for r in own_lo.reads { reads.push(r) }
+            }
+            for d in defs {
+                if d == r_rec && !(ob == b && oj == j) { return false }
+                if d == r_sum && !(ob == b && oj == j + 1u64) { return false }
+            }
+            for r in reads {
+                if r == r_rec && !(ob == b && oj == j + 1u64) { return false }
+                if r == r_sum && !(case_b && ob == b && oj == j + 2u64) { return false }
+            }
+            idx += 1u64
+        }
+        match blk.term {
+            BirTerminator.Branch { cond, .. } | BirTerminator.Switch { discr: cond, .. } => {
+                if cond == r_rec || cond == r_sum { return false }
+            }
+            BirTerminator.Return { value, .. } => {
+                if value == r_rec { return false }
+                if value == r_sum && !(!case_b && ob == b) { return false }
+            }
+            BirTerminator.Jump { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+        }
+    }
+    true
+}
+
+priv fn tre_is_slot_copy(f: BirFunction, ops: Vec<BirOp>, slot_id: u32, reg: u32) -> bool {
+    let cur = reg
+    let defs: Vec<u32> = Vec.with_capacity(2u64)
+    let reads: Vec<u32> = Vec.with_capacity(4u64)
+    let slots: Vec<u32> = Vec.with_capacity(2u64)
+    for _hop in 0u64..4u64 {
+        let count: u64 = 0u64
+        let def_b: u64 = 0u64
+        let def_j: u64 = 0u64
+        let def_idx: u64 = 0u64
+        let idx: u64 = 0u64
+        for ob in 0u64..f.blocks.len() {
+            for oj in 0u64..f.blocks[ob].insts.len() {
+                defs.clear(); reads.clear(); slots.clear()
+                home_push_operands(ops[idx], mut defs, mut reads, mut slots)
+                for d in defs {
+                    if d == cur { count += 1u64; def_b = ob; def_j = oj; def_idx = idx }
+                }
+                idx += 1u64
+            }
+        }
+        if count != 1u64 { return false }
+        let own = f.blocks[def_b].insts[def_j].ownership
+        match ops[def_idx] {
+            BirOp.LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 && place.root == slot_id => {
+                return tre_load_own_ok(own, slot_id, cur)
+            }
+            BirOp.Copy { dst, src } if dst == cur && src != cur => {
+                let ok = match own {
+                    Option.None => true
+                    Option.Some(OwnershipOp.CopyReg { dst: cd, src: u }) => cd == cur && operand_reg(u) == src
+                    _ => false
+                }
+                if !ok { return false }
+                cur = src
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn tre_exit_matches(c: FnCtx, ops: Vec<BirOp>, starts: Vec<u64>, b: u64, exit_id: u32, ret_slot: u32) -> bool {
+    let f = c.f
+    for eb in 0u64..f.blocks.len() {
+        if f.blocks[eb].id != exit_id { continue }
+        if eb == b || f.blocks[eb].insts.len() != 1u64 || c.ownership.blocks[eb].dead_on_entry.len() != 0u64 {
+            return false
+        }
+        let r_out = match ops[starts[eb]] {
+            BirOp.LoadPlace { dst, place } if place.root == ret_slot && place.projections.len() == 0u64 => dst
+            BirOp.TakeSlot { dst, slot } if slot == ret_slot => dst
+            _ => return false
+        }
+        if !tre_load_own_ok(f.blocks[eb].insts[0].ownership, ret_slot, r_out) { return false }
+        return f.blocks[eb].term is BirTerminator.Return { value, .. } && value == r_out
+    }
+    false
+}
+
+priv fn tre_classify_params(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, frame: ValueFrame, written: Vec<bool>, args: Vec<BirCallArg>, mut updates: Vec<TreParamUpdate>, mut has_borrow: bool) -> bool {
+    let f = c.f
+    for i in 0u64..f.params.len() {
+        let param = f.params[i]
+        let sid = param.slot
+        let su = sid.to_u64()
+        if su >= f.slots.len() || su >= frame.slots.len() || param.ty.to_u64() >= m.types.len() { return false }
+        let skind = f.slots[su].kind
+        let inv_place = args[i] is BirCallArg.ByPlace { place, convention }
+            && place.root == sid && place.projections.len() == 0u64
+            && !written[su]
+            && param.convention is ParamConvention.Read && convention is ParamConvention.Read
+            && (skind is BirSlotKind.ParamBorrow || skind is BirSlotKind.ParamValue)
+        if inv_place { continue }
+        if !written[su] && skind is BirSlotKind.ParamValue {
+            if args[i] is BirCallArg.ByValue { reg, .. } && tre_is_slot_copy(f, ops, sid, reg) { continue }
+        }
+        if (skind is BirSlotKind.ParamValue || skind is BirSlotKind.ParamSink)
+            && (param.convention is ParamConvention.Read || param.convention is ParamConvention.Move) {
+            if c.abi.params[i] is ParamAbi.Scalar { value: av }
+                && (av is AbiValue.Bool || av is AbiValue.Scalar { .. })
+                && !owns_buf_or_unknown(m, param.ty, mut abi) && !uses_reg_cell(m, mut abi, param.ty) {
+                if frame.slots[su] is SlotStorage.Ptr { name } && name.len() > 0u64 {
+                    if args[i] is BirCallArg.ByValue { reg, .. } {
+                        let ru = reg.to_u64()
+                        if ru < f.reg_types.len() && f.reg_types[ru] == param.ty && !uses_reg_cell(m, mut abi, f.reg_types[ru]) {
+                            let sa = type_size_align(m, mut abi, param.ty)
+                            if sa.size == 0u64 || m.types[param.ty.to_u64()] is BirTypeNode.Unit { continue }
+                            updates.push(TreParamUpdate {
+                                param_idx: i,
+                                slot_id: sid,
+                                kind: TreParamKind.ScalarVal { target_ptr: name.clone(), llvm_ty: llvm_value_ty(av), align: sa.align },
+                                arg: TreArgSrc.Reg { reg },
+                            })
+                            continue
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        if param.convention is ParamConvention.Read && skind is BirSlotKind.ParamBorrow && !written[su] {
+            if c.abi.params[i] is ParamAbi.RefPtr { via: RefVia.Place, .. } && !interior_mut(m, mut abi, param.ty) {
+                let cell_name = "%__tre_p_${i}"
+                let slot_ok = match frame.slots[su] {
+                    SlotStorage.Ptr { name } => name == static_arg_name(i)
+                    SlotStorage.IndirectPtr { cell } => cell == cell_name
+                    _ => false
+                }
+                if slot_ok && args[i] is BirCallArg.ByPlace { place, convention }
+                    && convention is ParamConvention.Read && place.projections.len() == 0u64 {
+                    let ar = place.root.to_u64()
+                    if ar < f.slots.len() && ar < frame.slots.len()
+                        && (f.slots[ar].kind is BirSlotKind.Local || f.slots[ar].kind is BirSlotKind.Temp)
+                        && f.slots[ar].ty == param.ty {
+                        if frame.slots[ar] is SlotStorage.IndirectPtr { cell } {
+                            updates.push(TreParamUpdate {
+                                param_idx: i,
+                                slot_id: sid,
+                                kind: TreParamKind.BorrowPtr { cell_ptr: cell_name },
+                                arg: TreArgSrc.SlotPtr { cell: cell.clone() },
+                            })
+                            has_borrow = true
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Plans unsigned checked-add accumulator tail-recursion elimination deterministically from `c`,
+/// `ops`, and `frame` so `prepare_function` and `emit_function_blocks` agree without altering the
+/// public emitter signatures. Unsigned addition overflow is strictly associative, and deferring
+/// the overflow check to `Return` via `%__tre_ovf` preserves exact trap ordering (a later
+/// iteration's bounds/overflow trap fires before the eliminated outer addition's trap).
+priv fn plan_checked_add_tre(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, frame: ValueFrame, g: TreGates) -> TrePlan {
+    if !(g.steps is StepCount.Off) || g.saves_heap || g.saves_copies
+        || g.has_lifetimes || g.has_loop_idioms || g.has_buf_pushes || g.has_divisions {
+        return TrePlan {}
+    }
+    let f = c.f
+    if f.uses_arena || c.abi.caller_site || !(f.fails is Option.None) || !(f.export_name is Option.None)
+        || !(f.budget is Option.None) || f.wired.len() != 0u64 || f.call_caps.len() != 0u64
+        || f.blocks.len() == 0u64 || f.blocks[0].id != 0u32 {
+        return TrePlan {}
+    }
+    if !(c.abi.ret is RetAbi.Scalar { value: AbiValue.Scalar { .. } }) { return TrePlan {} }
+    let Option.Some(llvm_ty) = tre_unsigned_scalar(m, f.return_type) else { return TrePlan {} }
+    let has_self = for oi in 0u64..ops.len() {
+        if ops[oi] is BirOp.Call { callee, .. } && callee == f.def { break true }
+    } else { false }
+    if !has_self { return TrePlan {} }
+    if c.abi.params.len() != f.params.len() || !params_in_slot_order(f) { return TrePlan {} }
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if frame.slots.len() != ns || frame.homes.len() != nr { return TrePlan {} }
+    if !tre_no_cleanup(m, mut abi, c) { return TrePlan {} }
+
+    let starts: Vec<u64> = Vec.with_capacity(f.blocks.len())
+    let total: u64 = 0u64
+    for b in 0u64..f.blocks.len() {
+        starts.push(total)
+        total += f.blocks[b].insts.len()
+    }
+    if total != ops.len() { return TrePlan {} }
+
+    let writes: Vec<u32> = Vec.with_capacity(4u64)
+    let written = Vec.filled<bool>(ns, false)
+    let bad_borrow_src = false
+    for b in 0u64..f.blocks.len() {
+        // Unlike Trap, Interrupt returns a zero value after setting TLS_CONT_STATE; declining keeps its exit semantics.
+        if f.blocks[b].term is BirTerminator.Interrupt { return TrePlan {} }
+        let bs = starts[b]
+        for j in 0u64..f.blocks[b].insts.len() {
+            if !tre_scan_op(f, frame, f.blocks[b].insts[j], ops[bs + j], mut writes, mut written, mut bad_borrow_src) {
+                return TrePlan {}
+            }
+        }
+    }
+
+    let sites: u64 = 0u64
+    let hit_b: u64 = 0u64
+    let hit_j: u64 = 0u64
+    let hit_other: u32 = 0u32
+    let hit_origin: Option<u32> = Option<u32>.None
+    let hit_r_rec: u32 = 0u32
+    let hit_r_sum: u32 = 0u32
+    let hit_case_b = false
+    for b in 0u64..f.blocks.len() {
+        let blk = f.blocks[b]
+        let ni = blk.insts.len()
+        let bs = starts[b]
+        for j in 0u64..ni {
+            let BirOp.Call { dst: r_rec, callee, args } = ops[bs + j] else { continue }
+            if callee != f.def || args.len() != f.params.len() || j + 1u64 >= ni { continue }
+            if !(blk.insts[j].ownership is Option.None) || !(blk.insts[j + 1u64].ownership is Option.None) { continue }
+            let BirOp.Binary { dst: r_sum, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } = ops[bs + j + 1u64] else { continue }
+            if operand_ty != f.return_type || (lhs == r_rec) == (rhs == r_rec) || r_rec == r_sum { continue }
+            let other_reg = if lhs == r_rec { rhs } else { lhs }
+            if r_rec.to_u64() >= nr || r_sum.to_u64() >= nr || other_reg.to_u64() >= nr { continue }
+            let matched = false
+            let is_case_b = false
+            if j + 2u64 == ni {
+                if blk.term is BirTerminator.Return { value, .. } && value == r_sum { matched = true }
+            } else if j + 3u64 == ni {
+                if ops[bs + j + 2u64] is BirOp.StorePlace { place, src }
+                    && src == r_sum && place.projections.len() == 0u64
+                    && place.root.to_u64() < ns
+                    && (f.slots[place.root.to_u64()].kind is BirSlotKind.Local || f.slots[place.root.to_u64()].kind is BirSlotKind.Temp)
+                    && f.slots[place.root.to_u64()].ty == f.return_type
+                    && tre_store_own_ok(blk.insts[j + 2u64].ownership, place.root, r_sum) {
+                    if blk.term is BirTerminator.Jump { target } && tre_exit_matches(c, ops, starts, b, target, place.root) {
+                        matched = true
+                        is_case_b = true
+                    }
+                }
+            }
+            if !matched { continue }
+            sites += 1u64
+            if sites > 1u64 { return TrePlan {} }
+            hit_b = b
+            hit_j = j
+            hit_other = other_reg
+            hit_origin = blk.insts[j + 1u64].origin
+            hit_r_rec = r_rec
+            hit_r_sum = r_sum
+            hit_case_b = is_case_b
+        }
+    }
+    if sites != 1u64 { return TrePlan {} }
+    if !tre_regs_isolated(f, ops, hit_b, hit_j, hit_r_rec, hit_r_sum, hit_case_b) { return TrePlan {} }
+
+    let BirOp.Call { args, .. } = ops[starts[hit_b] + hit_j] else { return TrePlan {} }
+    let updates: Vec<TreParamUpdate> = Vec.with_capacity(f.params.len())
+    let has_borrow = false
+    if !tre_classify_params(m, mut abi, c, ops, frame, written, args, mut updates, mut has_borrow) {
+        return TrePlan {}
+    }
+    if has_borrow {
+        if bad_borrow_src { return TrePlan {} }
+        for ri in 0u64..frame.homes.len() {
+            let target_slot: Option<u32> = match frame.homes[ri] {
+                RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } | RegHome.BorrowPlace { slot } => Option.Some(slot)
+                _ => Option.None
+            }
+            if target_slot is Option.Some(ts) {
+                for u in updates {
+                    if u.slot_id == ts && u.kind is TreParamKind.BorrowPtr { .. } { return TrePlan {} }
+                }
+            }
+        }
+    }
+    let align = type_size_align(m, mut abi, f.return_type).align
+    TrePlan {
+        active: true,
+        block_idx: hit_b,
+        call_inst_j: hit_j,
+        add_origin: hit_origin,
+        other_reg: hit_other,
+        llvm_ty,
+        align,
+        updates,
+    }
+}
+
+/// Emits entry-block accumulator and varying-borrow cells for `tre` right before `fn_bind_params`.
+/// `@llvm.uadd.with.overflow.<ty>` and `@__blood_trap_integer_overflow` are already declared from
+/// the matched `BirBinOp.IntAddChecked` op via `collect_unit_c_decls_isa` and `rt_decls`.
+priv fn emit_tre_entry(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: PtrWidth) {
+    let pal = ptr_bytes(ptr_w)
+    let al_s = ir_id("", tre.align)
+    inst_ir2(mut out, fe, "  %__tre_acc = alloca ~0, align ~1", tre.llvm_ty, al_s)
+    inst_ir2(mut out, fe, "  store ~0 0, ptr %__tre_acc, align ~1", tre.llvm_ty, al_s)
+    inst_push(mut out, fe, "  %__tre_ovf = alloca i1, align 1")
+    inst_push(mut out, fe, "  store i1 false, ptr %__tre_ovf, align 1")
+    for u in tre.updates {
+        if u.kind is TreParamKind.BorrowPtr { cell_ptr } {
+            let pal_s = ir_id("", pal)
+            inst_ir2(mut out, fe, "  ~0 = alloca ptr, align ~1", cell_ptr, pal_s)
+            inst_ir3(mut out, fe, "  store ptr %arg_~0, ptr ~1, align ~2", ir_id("", u.param_idx), cell_ptr, pal_s)
+            fe.frame.slots[u.slot_id.to_u64()] = SlotStorage.IndirectPtr { cell: cell_ptr.clone() }
+        }
+    }
+    fe.looped = true
+}
+
+/// Emits the accumulator fold, two-phase parameter update, and back-edge branch to `%bb_0` at the
+/// eliminated recursive tail-add site.
+priv fn emit_tre_latch(mut out: str, mut fe: FnEmitter, tre: TrePlan, ptr_w: PtrWidth) {
+    let n = fresh_tmp(mut fe)
+    let ty = tre.llvm_ty
+    let al = tre.align
+    let other = reg_ssa(fe, tre.other_reg)
+    let nid = ir_id("", n)
+    let al_s = ir_id("", al)
+    inst_ir3(mut out, fe, "  %tre_a0_~0 = load ~1, ptr %__tre_acc, align ~2", nid, ty, al_s)
+    inst_ir3(mut out, fe, "  %tre_p_~0 = call { ~1, i1 } @llvm.uadd.with.overflow.~1(~1 %tre_a0_~0, ~1 ~2)", nid, ty, other)
+    inst_ir2(mut out, fe, "  %tre_a1_~0 = extractvalue { ~1, i1 } %tre_p_~0, 0", nid, ty)
+    inst_ir2(mut out, fe, "  %tre_b_~0 = extractvalue { ~1, i1 } %tre_p_~0, 1", nid, ty)
+    inst_ir1(mut out, fe, "  %tre_o0_~0 = load i1, ptr %__tre_ovf, align 1", nid)
+    inst_ir1(mut out, fe, "  %tre_o1_~0 = or i1 %tre_o0_~0, %tre_b_~0", nid)
+    inst_ir3(mut out, fe, "  store ~0 %tre_a1_~1, ptr %__tre_acc, align ~2", ty, nid, al_s)
+    inst_ir1(mut out, fe, "  store i1 %tre_o1_~0, ptr %__tre_ovf, align 1", nid)
+    let pal = ptr_bytes(ptr_w)
+    let vals: Vec<str> = Vec.with_capacity(tre.updates.len())
+    for u in tre.updates {
+        match u.arg {
+            TreArgSrc.Reg { reg } => vals.push(reg_ssa(fe, reg))
+            TreArgSrc.SlotPtr { cell } => {
+                let pv = ir_id("%tre_pv_", fresh_tmp(mut fe))
+                push_ir_load(mut out, fe, pv, "ptr", cell, pal)
+                vals.push(pv)
+            }
+        }
+    }
+    for k in 0u64..tre.updates.len() {
+        match tre.updates[k].kind {
+            TreParamKind.ScalarVal { target_ptr, llvm_ty, align } => {
+                let ztmp: str = if llvm_ty == "i1" {
+                    let zn = fresh_tmp(mut fe)
+                    "%tre_z_${zn}"
+                } else { "" }
+                push_scalar_store(mut out, fe, llvm_ty, vals[k], target_ptr, align, ztmp)
+            }
+            TreParamKind.BorrowPtr { cell_ptr } => {
+                push_ir_store(mut out, fe, "ptr", vals[k], cell_ptr, pal)
+            }
+        }
+    }
+    inst_push(mut out, fe, "  br label %bb_0")
+}

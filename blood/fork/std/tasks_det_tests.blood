@@ -1,0 +1,1004 @@
+/// Pure deterministic BIR-VM tests for structured concurrency (`all`, `race`, `scope`, `fork`,
+/// `std.tasks.Tasks`, linear `Task<T, E>`, `CancelToken`, `ScopeFrame`, `Tasks.Deterministic`).
+namespace std.tasks;
+
+@derive(Copy)
+priv struct DetErrA { code: u64 }
+@derive(Copy)
+priv struct DetErrB { tag: u64 }
+
+priv fn conc_add(x: u64, y: u64) -> u64 needs { Tasks } {
+    let (a, b) = all { x * 2u64, y + 3u64 }
+    a + b
+}
+
+priv fn may_fail_a(should: bool, val: u64) -> u64 fails { DetErrA } {
+    if should { fail DetErrA { code: val } }
+    val
+}
+
+priv fn may_fail_b(should: bool, val: u64) -> u64 fails { DetErrB } {
+    if should { fail DetErrB { tag: val } }
+    val
+}
+
+/// Alternate-seed deterministic scheduler layer proving schedule permutation is controlled by seed.
+priv layer AltSeedTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x1u64) }
+    fn scope_exit(frame: ScopeFrame) { provide { Tasks = Tasks.Deterministic } { Tasks.scope_exit(frame) } }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { det_task_done(cell_addr(frame.cancel_cell), det_fork_id(frame, job)) }
+    fn join(task_id: u64, cell: TaskCell) { let _ = cell; fiber_join(task_id) }
+    fn join_raw(move task: Task<(), NoError>) { provide { Tasks = Tasks.Deterministic } { Tasks.join_raw(move task) } }
+    fn cancel(token: CancelToken) { provide { Tasks = Tasks.Deterministic } { Tasks.cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { provide { Tasks = Tasks.Deterministic } { Tasks.is_cancelled(token) } }
+    fn yield_now(frame: ScopeFrame) -> u64 { provide { Tasks = Tasks.Deterministic } { Tasks.yield_now(frame) } }
+    fn width() -> u64 { 1u64 }
+    fn carrier_limit() -> u64 { 64u64 }
+}
+
+test "all returns mixed-type tuple and forwards needs { Tasks } helpers" {
+    provide { Tasks.Deterministic } {
+        let (n, s, ok) = all {
+            conc_add(10u64, 4u64),
+            "hello",
+            true,
+        }
+        assert n == 27u64 && s == "hello" && ok
+    }
+}
+
+test "all ? error cancels sibling, runs sibling defer cleanup, and joins before unwind" {
+    provide { Tasks.Deterministic } {
+        let sibling_defer = ScopeCell { cell: 0u64 }
+        let sibling_defer_at = cell_addr(sibling_defer)
+        let failed = try {
+            let _ = all {
+                {
+                    defer { let _ = std.rt.atomic_fetch_add_at<u64>(sibling_defer_at, 1u64, std.sync.Ordering.AcqRel) }
+                    may_fail_a(true, 77u64)?
+                },
+                {
+                    defer { let _ = std.rt.atomic_fetch_add_at<u64>(sibling_defer_at, 10u64, std.sync.Ordering.AcqRel) }
+                    may_fail_b(false, 9u64)?
+                },
+            }
+            0u64
+        } catch {
+            DetErrA { code } => code
+            DetErrB { tag } => tag
+        }
+        assert failed == 77u64
+        assert cell_load(sibling_defer, std.sync.Ordering.Acquire) == 11u64
+    }
+}
+
+test "race returns winner, runs loser defer, and drops loser owned value cleanly" {
+    provide { Tasks.Deterministic } {
+        let defers = ScopeCell { cell: 0u64 }
+        let defers_at = cell_addr(defers)
+        let winner: Vec<u64> = race {
+            {
+                defer { let _ = std.rt.atomic_fetch_add_at<u64>(defers_at, 1u64, std.sync.Ordering.AcqRel) }
+                [10u64, 20u64]
+            },
+            {
+                defer { let _ = std.rt.atomic_fetch_add_at<u64>(defers_at, 10u64, std.sync.Ordering.AcqRel) }
+                [30u64, 40u64, 50u64]
+            },
+        }
+        assert winner.len() == 2u64 || winner.len() == 3u64
+        assert cell_load(defers, std.sync.Ordering.Acquire) == 11u64
+    }
+}
+
+test "race propagates an error when both arms fail and permits a local fallback" {
+    provide { Tasks.Deterministic } {
+        let err_seen = try {
+            let _ = race {
+                may_fail_a(true, 55u64)?,
+                may_fail_a(true, 66u64)?,
+            }
+            0u64
+        } catch {
+            DetErrA { code } => code
+        }
+        assert err_seen == 55u64 || err_seen == 66u64
+
+        let recovered: u64 = race {
+            try { may_fail_a(true, 1u64)? } catch { DetErrA { .. } => 99u64 },
+            88u64,
+        }
+        assert recovered == 99u64 || recovered == 88u64
+    }
+}
+
+@derive(Copy)
+struct DetRaceProblem { number: u64 }
+
+fn det_race_problem(n: u64) -> u64 fails { DetRaceProblem } {
+    fail DetRaceProblem { number: n }
+}
+
+test "race_fast_left: a value published by the left arm wins" {
+    provide { Tasks.Deterministic } {
+        scope {
+            for _ in 0..8u64 {
+                let t = fiber_now()
+                let winner: u64 = race {
+                    { assert fiber_now() == t; 1u64 },
+                    { fiber_sleep(1000000u64); 99u64 },
+                }
+                // Natively the sleep is a no-op, so only the VM can show the join waited it out.
+                if std.rt.fibers_active() { assert fiber_now() >= t + 1000000u64 }
+                assert winner == 1u64
+            }
+        }
+    }
+}
+
+test "race_fast_right: a value published by the right arm wins" {
+    // Only a VM interleaving can finish the right arm first; inline forks run the left one first.
+    if std.rt.fibers_active() {
+        provide { Tasks.Deterministic } {
+            scope {
+                for _ in 0..8u64 {
+                    let t = fiber_now()
+                    let winner: u64 = race {
+                        { fiber_sleep(1000000u64); 99u64 },
+                        { assert fiber_now() == t; 1u64 },
+                    }
+                    assert fiber_now() >= t + 1000000u64
+                    assert winner == 1u64
+                }
+            }
+        }
+    } else {
+        provide { Tasks.Deterministic } {
+            scope {
+                let winner: u64 = race { { fiber_sleep(1000000u64); 99u64 }, 1u64 }
+                assert winner == 99u64
+            }
+        }
+    }
+}
+
+test "race_fast_success_beats_late_failure: a value first wins over a later error" {
+    // The value must publish before the sleeping failure's error; inline forks run it after.
+    if std.rt.fibers_active() {
+        provide { Tasks.Deterministic } {
+            scope {
+                for _ in 0..8u64 {
+                    let winner: u64 = try {
+                        race {
+                            { fiber_sleep(1000000u64); det_race_problem(99u64)? },
+                            1u64,
+                        }
+                    } catch { DetRaceProblem { number } => number }
+                    assert winner == 1u64
+                }
+            }
+        }
+    } else {
+        provide { Tasks.Deterministic } {
+            scope {
+                let winner: u64 = try {
+                    race { { fiber_sleep(1000000u64); det_race_problem(99u64)? }, 1u64 }
+                } catch { DetRaceProblem { number } => number }
+                assert winner == 99u64
+            }
+        }
+    }
+}
+
+test "race_fast_failure_beats_late_success: an error first wins over a later value" {
+    provide { Tasks.Deterministic } {
+        scope {
+            for _ in 0..8u64 {
+                let winner: u64 = try {
+                    race {
+                        det_race_problem(41u64)?,
+                        { fiber_sleep(1000000u64); 99u64 },
+                    }
+                } catch { DetRaceProblem { number } => number }
+                assert winner == 41u64
+            }
+        }
+    }
+}
+
+fn det_race_middle_run(visits: std.sync.Atomic<u64>) -> Vec<u64> needs { Tasks } {
+    race {
+        {
+            defer { let _ = visits.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+            fiber_sleep(100u64)
+            [7u64]
+        },
+        {
+            defer { let _ = visits.fetch_add(10u64, std.sync.Ordering.AcqRel) }
+            [1u64, 2u64]
+        },
+        {
+            defer { let _ = visits.fetch_add(100u64, std.sync.Ordering.AcqRel) }
+            fiber_sleep(200u64)
+            [3u64]
+        },
+    }
+}
+
+test "race_middle_wins_and_every_defer_runs: the middle arm wins and all three cleanups run" {
+    // Only a VM interleaving finishes the middle arm before both sleeping neighbours.
+    if std.rt.fibers_active() {
+        provide { Tasks.Deterministic } {
+            scope {
+                for _ in 0..8u64 {
+                    let visits = std.sync.Atomic.new<u64>(0u64)
+                    let outcome = det_race_middle_run(visits)
+                    let cleaned = std.sync.Atomic.into_inner(move visits)
+                    assert cleaned == 111u64
+                    assert outcome.len() == 2u64
+                    assert outcome[0] == 1u64 && outcome[1] == 2u64
+                }
+            }
+        }
+    } else {
+        // Inline forks run the first arm to its end, and every arm's defer still runs.
+        provide { Tasks.Deterministic } {
+            let visits = std.sync.Atomic.new<u64>(0u64)
+            let outcome = det_race_middle_run(visits)
+            let cleaned = std.sync.Atomic.into_inner(move visits)
+            assert cleaned == 111u64 && outcome.len() == 1u64 && outcome[0] == 7u64
+        }
+    }
+}
+
+/// A race opened from inside another race's arm: an inline nested race there is refused
+/// unsupported:closure, but the same nesting through a helper runs nested.
+fn det_race_inner() -> u64 needs { Tasks } {
+    race { 1u64, { fiber_sleep(1000000u64); 2u64 } }
+}
+
+test "a nested race decides its own winner and the outer race keeps it" {
+    provide { Tasks.Deterministic } {
+        scope {
+            for _ in 0..8u64 {
+                let winner: u64 = race {
+                    { det_race_inner() },
+                    { fiber_sleep(2000000u64); 9u64 },
+                }
+                assert winner == 1u64
+            }
+        }
+    }
+}
+
+test "same-typed competing errors: the first failure publishes and a later one cannot replace it" {
+    provide { Tasks.Deterministic } {
+        scope {
+            for _ in 0..8u64 {
+                let winner: u64 = try {
+                    race {
+                        det_race_problem(11u64)?,
+                        { fiber_sleep(1000000u64); det_race_problem(22u64)? },
+                    }
+                } catch { DetRaceProblem { number } => number }
+                assert winner == 11u64
+            }
+        }
+    }
+}
+
+test "an error win still joins the loser and runs its cleanup exactly once" {
+    provide { Tasks.Deterministic } {
+        let defers = ScopeCell { cell: 0u64 }
+        let defers_at = cell_addr(defers)
+        let seen: u64 = try {
+            race {
+                det_race_problem(7u64)?,
+                {
+                    defer { let _ = std.rt.atomic_fetch_add_at<u64>(defers_at, 10u64, std.sync.Ordering.AcqRel) }
+                    fiber_sleep(1000000u64)
+                    let _loser: Vec<u64> = [5u64, 6u64]
+                    det_race_problem(8u64)?
+                },
+            }
+        } catch { DetRaceProblem { number } => number }
+        assert seen == 7u64
+        assert cell_load(defers, std.sync.Ordering.Acquire) == 10u64
+    }
+}
+
+test "scope(max_concurrency) + linear Task join_ok, join Result.Err, cancel, and defer" {
+    provide { Tasks.Deterministic } {
+        let exited = ScopeCell { cell: 0u64 }
+        let sum = scope(max_concurrency = 4) {
+            defer { let _ = cell_add(exited, 1u64, std.sync.Ordering.AcqRel) }
+            let t1 = fork { 20u64 + 22u64 }
+            let t2 = fork { may_fail_a(true, 9u64)? }
+            let t3 = fork { 999u64 }
+            let v2: u64 = match Task.join(move t2) {
+                Result.Ok(value) => value
+                Result.Err(error) => error.code
+            }
+            Task.cancel(move t3)
+            let v1 = Task.join_ok(move t1)
+            v1 + v2
+        }
+        assert sum == 51u64
+        assert cell_load(exited, std.sync.Ordering.Acquire) == 1u64
+    }
+}
+
+/// Bumps the scope's live-children peak and yields at least once, holding its slot (bounded to
+/// 64 yields) until `peak_at` reaches `want_peak` so capped-concurrency tests do not race the
+/// scheduler's seed order.
+priv fn det_bump(active_at: u64, peak_at: u64, want_peak: u64) {
+    let now = std.rt.atomic_fetch_add_at<u64>(active_at, 1u64, std.sync.Ordering.AcqRel) + 1u64
+    if now > std.rt.atomic_load_at<u64>(peak_at, std.sync.Ordering.Acquire) { std.rt.atomic_store_at<u64>(peak_at, now, std.sync.Ordering.Release) }
+    fiber_yield()
+    for _ in 0u64..64u64 {
+        if std.rt.atomic_load_at<u64>(peak_at, std.sync.Ordering.Acquire) >= want_peak { break }
+        fiber_yield()
+    }
+    std.rt.atomic_store_at<u64>(active_at, std.rt.atomic_load_at<u64>(active_at, std.sync.Ordering.Acquire) - 1u64, std.sync.Ordering.Release)
+}
+
+test "scope(max_concurrency = 1) runs one child at a time, queueing the rest" {
+    provide { Tasks.Deterministic } {
+        let active = ScopeCell { cell: 0u64 }
+        let peak = ScopeCell { cell: 0u64 }
+        let active_at = cell_addr(active)
+        let peak_at = cell_addr(peak)
+        scope(max_concurrency = 1) {
+            let t1 = fork { det_bump(active_at, peak_at, 1u64) }
+            let t2 = fork { det_bump(active_at, peak_at, 1u64) }
+            let t3 = fork { det_bump(active_at, peak_at, 1u64) }
+            let _ = Task.join(move t1)
+            let _ = Task.join(move t2)
+            let _ = Task.join(move t3)
+        }
+        assert cell_load(peak, std.sync.Ordering.Acquire) == 1u64 && cell_load(active, std.sync.Ordering.Acquire) == 0u64
+    }
+}
+
+test "cancelling a long sleeping task via Task.cancel does not wait for it" {
+    provide { Tasks.Deterministic } {
+        let root_tok = CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }
+        let frame = Tasks.scope_enter(root_tok, Option<u64>.None)
+        let tok = Tasks.token(frame)
+        let done = ScopeCell { cell: 0u64 }
+        let done_at = cell_addr(done)
+        let t = Tasks.fork(frame, || -> () {
+            fiber_sleep(3600000000000u64)
+            std.rt.atomic_store_at<u64>(done_at, 1u64, std.sync.Ordering.Release)
+        })
+        assert !CancelToken.is_cancelled(tok)
+        Task.cancel(move t)
+        assert CancelToken.is_cancelled(tok) && !CancelToken.is_cancelled(root_tok)
+        if std.rt.fibers_active() { assert cell_load(done, std.sync.Ordering.Acquire) == 0u64 }
+        Tasks.scope_exit(frame)
+    }
+}
+
+test "CancelToken parent-to-child propagation" {
+    provide { Tasks.Deterministic } {
+        let root_tok = CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }
+        let parent = Tasks.scope_enter(root_tok, Option<u64>.None)
+        let ptok = Tasks.token(parent)
+        let child = Tasks.scope_enter(ptok, Option<u64>.Some(2u64))
+        let ctok = Tasks.token(child)
+        assert !CancelToken.is_cancelled(ptok) && !CancelToken.is_cancelled(ctok)
+        CancelToken.cancel(ptok)
+        assert CancelToken.is_cancelled(ptok) && CancelToken.is_cancelled(ctok)
+        Tasks.scope_exit(child)
+        Tasks.scope_exit(parent)
+    }
+}
+
+test "cancelling a scope reaches every scope nested below it, three levels down" {
+    provide { Tasks.Deterministic } {
+        let root_tok = CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }
+        let outer = Tasks.scope_enter(root_tok, Option<u64>.None)
+        let otok = Tasks.token(outer)
+        let mid = Tasks.scope_enter(otok, Option<u64>.None)
+        let mtok = Tasks.token(mid)
+        let inner = Tasks.scope_enter(mtok, Option<u64>.None)
+        let itok = Tasks.token(inner)
+        let leaf = Tasks.scope_enter(itok, Option<u64>.None)
+        let ltok = Tasks.token(leaf)
+        assert !CancelToken.is_cancelled(ltok) && !CancelToken.is_cancelled(otok)
+        CancelToken.cancel(mtok)
+        assert !CancelToken.is_cancelled(otok)
+        assert CancelToken.is_cancelled(mtok) && CancelToken.is_cancelled(itok) && CancelToken.is_cancelled(ltok)
+        CancelToken.cancel(otok)
+        assert CancelToken.is_cancelled(otok)
+        Tasks.scope_exit(leaf)
+        Tasks.scope_exit(inner)
+        Tasks.scope_exit(mid)
+        Tasks.scope_exit(outer)
+    }
+}
+
+priv fn run_det_pair() -> (u64, u64) {
+    provide { Tasks.Deterministic } {
+        scope {
+            let r1: u64 = race { 1u64, 2u64 }
+            let r2: u64 = race { 1u64, 2u64 }
+            (r1, r2)
+        }
+    }
+}
+
+/// Both arms publish the order they ran in: the arm whose `fetch_add` saw 0 ran first, and its
+/// value must be the one the race returns however the scheduler interleaved the arms.
+fn det_race_order(order: std.sync.Atomic<u64>) -> u64 needs { Tasks } {
+    race {
+        order.fetch_add(1u64, std.sync.Ordering.SeqCst),
+        order.fetch_add(1u64, std.sync.Ordering.SeqCst),
+    }
+}
+
+test "deterministic scheduling replays identically and winner selection follows completion order" {
+    let a = run_det_pair()
+    let b = run_det_pair()
+    assert a.0 == b.0 && a.1 == b.1
+
+    // Only a VM interleaving can finish either arm first; inline forks always run the left one.
+    if std.rt.fibers_active() {
+        provide { Tasks.Deterministic } {
+            scope {
+                // Both possible winners, each named by a controlled completion order.
+                let left: u64 = race { 1u64, { fiber_sleep(1000000u64); 2u64 } }
+                let right: u64 = race { { fiber_sleep(1000000u64); 1u64 }, 2u64 }
+                assert left == 1u64 && right == 2u64
+                // A tie schedule: both arms are ready at once, so the arm that actually ran first
+                // (its fetch_add saw 0) must be the one that returns, on every seed.
+                for seed in 1..8u64 {
+                    fiber_seed(seed)
+                    let gate = std.sync.Atomic.new<u64>(0u64)
+                    let w = det_race_order(gate)
+                    let total = std.sync.Atomic.into_inner(move gate)
+                    assert w == 0u64 && total == 2u64
+                }
+            }
+        }
+    } else {
+        // Inline forks always run the left arm first, so a sleeping left arm still wins.
+        provide { Tasks.Deterministic } {
+            scope {
+                let left: u64 = race { 1u64, { fiber_sleep(1000000u64); 2u64 } }
+                let right: u64 = race { { fiber_sleep(1000000u64); 1u64 }, 2u64 }
+                assert left == 1u64 && right == 1u64
+            }
+        }
+    }
+    // A different scheduler seed changes the yield stream but not who ran first.
+    provide { Tasks = AltSeedTasks } {
+        scope {
+            let gate = std.sync.Atomic.new<u64>(0u64)
+            let w = det_race_order(gate)
+            let total = std.sync.Atomic.into_inner(move gate)
+            assert w == 0u64 && total == 2u64
+        }
+    }
+}
+
+test "contextual keywords scope/all/race/fork remain valid identifiers" {
+    let scope: u64 = 1u64
+    let all: u64 = 2u64
+    let race: u64 = 3u64
+    let fork: u64 = 4u64
+    if all > 0u64 {
+        assert scope + all + race + fork == 10u64
+    } else {
+        assert false
+    }
+}
+
+
+/// One schedule of a bounded two-way actor exchange (three requests, each answered), a `Mutex` both
+/// actors hold across a yield, and a virtual hour the client sleeps: the server's sum, the client's
+/// sum, the hour the clock moved, and the mutex word, whose value records which actor took it in
+/// which order.
+priv fn det_actor_round(seed: u64) -> (u64, u64, u64, u64) {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic, SimClock } {
+        let req = std.sync.Channel.new<u64>(1u64)
+        let resp = std.sync.Channel.new<u64>(1u64)
+        let order = std.sync.Mutex.new<u64>(0u64)
+        let (sent, got, slept) = scope {
+            let server = fork {
+                let sum = 0u64
+                for _ in 0..3 {
+                    let x = try { req.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                    order.with(|mut v: u64| -> () { v = v * 3u64 + 1u64; fiber_yield() })
+                    sum = sum + x
+                    let _ = resp.send(x * 2u64)
+                }
+                sum
+            }
+            let client = fork {
+                let start = fiber_now()
+                std.sys.Clock.sleep(std.time.seconds(3600))
+                let woke = fiber_now() - start
+                let back = 0u64
+                for i in 1..4 {
+                    let _ = req.send(i)
+                    fiber_yield()
+                    order.with(|mut v: u64| -> () { v = v * 3u64 + 2u64; fiber_yield() })
+                    back = back + try { resp.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                }
+                (back, woke)
+            }
+            let s = match Task.join(move server) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            let (b, w) = match Task.join(move client) { Result.Ok(value) => value, Result.Err { .. } => (0u64, 0u64) }
+            (s, b, w)
+        }
+        let _ = std.sync.Channel.into_vec<u64>(move req)
+        let _ = std.sync.Channel.into_vec<u64>(move resp)
+        (sent, got, slept, std.sync.Mutex.into_inner<u64>(move order))
+    }
+}
+
+test "500 seeded schedules of a bounded actor ping-pong, a contended Mutex and a virtual hour all agree" {
+    if std.rt.fibers_active() {
+        let orders: Vec<u64> = []
+        for seed in 1..501 {
+            let (sent, got, slept, order) = det_actor_round(seed)
+            assert sent == 6u64 && got == 12u64 && slept == 3600000000000u64
+            if !orders.contains(order) { orders.push(order) }
+        }
+        assert orders.len() >= 2u64
+        let (_, _, _, once) = det_actor_round(7u64)
+        let (_, _, _, again) = det_actor_round(7u64)
+        assert once == again
+    } else {
+        let req = std.sync.Channel.new<u64>(1u64)
+        let resp = std.sync.Channel.new<u64>(1u64)
+        let sent = 0u64
+        let got = 0u64
+        for i in 1..4u64 {
+            let _ = req.send(i)
+            let x = try { req.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+            sent = sent + x
+            let _ = resp.send(x * 2u64)
+            got = got + try { resp.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+        }
+        let _ = std.sync.Channel.into_vec<u64>(move req)
+        let _ = std.sync.Channel.into_vec<u64>(move resp)
+        assert sent == 6u64 && got == 12u64 && fiber_now() == 0u64
+    }
+}
+
+/// Two forks that take one `Mutex` across a yield, the second after sleeping a virtual hour through
+/// `SimClock` and timing it through `SimClock`: the hour it measured and the mutex word.
+priv fn det_lock_round(seed: u64) -> (u64, u64) {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic, SimClock } {
+        let order = std.sync.Mutex.new<u64>(0u64)
+        let slept = scope {
+            let first = fork { order.with(|mut v: u64| -> () { v = v * 3u64 + 1u64; fiber_yield() }) }
+            let second = fork {
+                let start = std.sys.Clock.now()
+                std.sys.Clock.sleep(std.time.seconds(3600))
+                order.with(|mut v: u64| -> () { v = v * 3u64 + 2u64; fiber_yield() })
+                std.sys.Clock.now() - start
+            }
+            let _ = Task.join(move first)
+            match Task.join(move second) { Result.Ok(value) => value, Result.Err { .. } => 1u64 }
+        }
+        (slept, std.sync.Mutex.into_inner<u64>(move order))
+    }
+}
+
+test "Tasks.Deterministic forks share a Mutex and sleep through SimClock and SimClock, natively and as VM fibers" {
+    let (slept, order) = det_lock_round(3u64)
+    assert order == 5u64
+    assert slept == if std.rt.fibers_active() { 3600000000000u64 } else { 0u64 }
+}
+
+/// One schedule of a fork that steps, yields through `Tasks.yield_now` and steps again, beside a
+/// fork that steps once: the mutex word records the order (16 when the second ran in between).
+priv fn det_yield_round(seed: u64) -> u64 {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic } {
+        let order = std.sync.Mutex.new<u64>(0u64)
+        scope {
+            let first = fork {
+                let frame = det_scope_enter(CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }, Option<u64>.None, seed)
+                order.with(|mut v: u64| -> () { v = v * 3u64 + 1u64 })
+                let _ = Tasks.yield_now(frame)
+                order.with(|mut v: u64| -> () { v = v * 3u64 + 1u64 })
+            }
+            let second = fork { order.with(|mut v: u64| -> () { v = v * 3u64 + 2u64 }) }
+            let _ = Task.join(move first)
+            let _ = Task.join(move second)
+        }
+        std.sync.Mutex.into_inner<u64>(move order)
+    }
+}
+
+/// `Tasks.Deterministic.yield_now` drew a schedule word and kept the CPU, so a fork's two steps
+/// around it always ran back to back.
+test "Tasks.Deterministic.yield_now lets a ready sibling run between two steps on some seed" {
+    if std.rt.fibers_active() {
+        let between = false
+        for seed in 1..65 { if det_yield_round(seed) == 16u64 { between = true } }
+        assert between
+    } else {
+        assert det_yield_round(1u64) == 14u64
+    }
+}
+
+/// One schedule of a cap-2 scope: a child that finishes at once, one that sleeps a virtual hour,
+/// then a third. The elapsed clock when the third fork gets its slot says whether the finished
+/// child's slot was recycled or the fork queued behind the newest child; the sum says which children ran.
+priv fn det_slot_round(seed: u64) -> (u64, u64) {
+    fiber_seed(seed)
+    provide { Tasks.Deterministic, SimClock } {
+        let ran = ScopeCell { cell: 0u64 }
+        let ran_at = cell_addr(ran)
+        let start = std.sys.Clock.now()
+        scope(max_concurrency = 2) {
+            let quick = fork { let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+            let slow = fork { fiber_sleep(3600000000000u64) }
+            let third = fork { let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 10u64, std.sync.Ordering.AcqRel) }
+            let at = std.sys.Clock.now() - start
+            let _ = Task.join(move quick)
+            let _ = Task.join(move slow)
+            let _ = Task.join(move third)
+            (at, cell_load(ran, std.sync.Ordering.Acquire))
+        }
+    }
+}
+
+/// The child below: forks onto its own scope, joins that, then counts itself. The nested job
+/// records how many children the scope holds while it runs.
+priv fn det_nested_child(frame: ScopeFrame, ran: ScopeCell, seen: ScopeCell) {
+    let inner = det_fork(frame, || -> () { cell_store(seen, cell_load(frame.live, std.sync.Ordering.SeqCst), std.sync.Ordering.SeqCst); let _ = cell_add(ran, 1u64, std.sync.Ordering.AcqRel) })
+    det_join_raw(move inner)
+    let _ = cell_add(ran, 10u64, std.sync.Ordering.AcqRel)
+}
+
+/// A child forking onto its own scope under a cap of one holds the scope's one slot (natively it
+/// runs inside the fork), so the nested fork takes a slot over the cap instead of waiting for its
+/// own to free. As VM fibers the child parked on that slot while the owner joined it: a deadlock.
+/// The cap bounds the owner's forks only: the nested job runs with 2 children held under a cap of 1.
+test "a child forking onto its own capped scope takes a slot over the cap instead of parking on its own" (seed: u64) {
+    fiber_seed(seed)
+    let ran = ScopeCell { cell: 0u64 }
+    let seen = ScopeCell { cell: 0u64 }
+    let frame = det_scope_enter(CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }, Option<u64>.Some(1u64), seed)
+    let outer = det_fork(frame, || -> () { det_nested_child(frame, ran, seen) })
+    det_join_raw(move outer)
+    det_scope_exit(frame)
+    assert cell_load(ran, std.sync.Ordering.Acquire) == 11u64 && cell_load(frame.live, std.sync.Ordering.Acquire) == 0u64
+    assert cell_load(seen, std.sync.Ordering.Acquire) == 2u64
+}
+
+/// A child that has finished holds no slot: the fork past it takes the freed slot without waiting
+/// for the newest child, so the cap is never exceeded and a finished child never stalls the scope.
+test "scope(max_concurrency = 2) recycles a finished child's slot instead of queueing behind the newest" {
+    for seed in 1..9u64 {
+        let (at, ran) = det_slot_round(seed)
+        assert at == 0u64 && ran == 11u64
+    }
+}
+
+/// Six yielding children under a cap of four, each counted while it runs: the peak says the scope
+/// really runs four at once, and six ran because each finishing child hands its slot on.
+test "scope(max_concurrency = 4) runs four yielding children at once and queues the rest" {
+    let want_peak = if std.rt.fibers_active() { 4u64 } else { 1u64 }
+    for seed in 1..9u64 {
+        fiber_seed(seed)
+        let (peak, ran) = provide { Tasks.Deterministic } {
+            let active = ScopeCell { cell: 0u64 }
+            let peak = ScopeCell { cell: 0u64 }
+            let ran = ScopeCell { cell: 0u64 }
+            let active_at = cell_addr(active)
+            let peak_at = cell_addr(peak)
+            let ran_at = cell_addr(ran)
+            scope(max_concurrency = 4) {
+                let t1 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let t2 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let t3 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let t4 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let t5 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let t6 = fork { det_bump(active_at, peak_at, want_peak); let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
+                let _ = Task.join(move t1)
+                let _ = Task.join(move t2)
+                let _ = Task.join(move t3)
+                let _ = Task.join(move t4)
+                let _ = Task.join(move t5)
+                let _ = Task.join(move t6)
+            }
+            (cell_load(peak, std.sync.Ordering.Acquire), cell_load(ran, std.sync.Ordering.Acquire))
+        }
+        assert peak == want_peak && ran == 6u64
+    }
+}
+
+/// A failed child spawn leaves its slot counted but never reaped: the rollback frees that slot and
+/// wakes the owner's scope exit parked on `live`, so the scope drains instead of waiting forever.
+/// The exit returns only after the release (`released` is 1 by then); natively it runs at once.
+test "a child spawn that answered 0 frees its slot and wakes the closing scope" (seed: u64) {
+    fiber_seed(seed)
+    let frame = det_scope_enter(CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }, Option<u64>.None, seed)
+    let released = ScopeCell { cell: 0u64 }
+    let released_at = cell_addr(released)
+    let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
+    let releaser = fiber_spawn(|| -> () { fiber_yield(); std.rt.atomic_store_at<u64>(released_at, 1u64, std.sync.Ordering.SeqCst); det_release(cell_addr(frame.live)) })
+    det_scope_exit(frame)
+    assert cell_load(released, std.sync.Ordering.SeqCst) == 1u64 && cell_load(frame.live, std.sync.Ordering.Acquire) == 0u64
+    fiber_join(releaser)
+}
+
+/// A fork past the cap parks on the frame's `live` count ([[det_take_slot]]) with the value it saw,
+/// and a reaper's release moves it down and wakes the parked fork into the slot. A park on a stale
+/// count, or a release that never woke, leaves this scope one fiber short of drained.
+test "a capped fork parks on live and a child's release wakes it into the slot" (seed: u64) {
+    fiber_seed(seed)
+    let frame = det_scope_enter(CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }, Option<u64>.Some(1u64), seed)
+    det_take_slot(frame, 1u64)
+    let released = ScopeCell { cell: 0u64 }
+    let released_at = cell_addr(released)
+    let child = fiber_spawn(|| -> () { fiber_yield(); std.rt.atomic_store_at<u64>(released_at, 1u64, std.sync.Ordering.SeqCst); det_release(cell_addr(frame.live)) })
+    det_take_slot(frame, 1u64)
+    assert cell_load(released, std.sync.Ordering.SeqCst) == 1u64 && cell_load(frame.live, std.sync.Ordering.Acquire) == 1u64
+    det_release(cell_addr(frame.live))
+    det_scope_exit(frame)
+    assert cell_load(frame.live, std.sync.Ordering.Acquire) == 0u64
+    fiber_join(child)
+}
+
+test "OffPoolTasks falls back cleanly to deterministic fibers under the BIR VM" {
+    provide { Tasks = std.rt.OffPoolTasks } {
+        let out: u64 = scope {
+            let a = fork { 20u64 }
+            let b = fork { 22u64 }
+            let va: u64 = match Task.join(move a) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            let vb: u64 = match Task.join(move b) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            va + vb
+        }
+        assert out == 42u64
+    }
+}
+
+priv fn det_wait_cancelled() needs { Tasks } {
+    scope {
+        let local = scope_token()
+        local.wait()
+    }
+}
+
+test "nested Tasks.Deterministic providers join and cancel independently on VM fibers" (seed: u64) {
+    fiber_seed(seed)
+    provide { Tasks = Tasks.Deterministic } {
+        let outer_sum: u64 = scope {
+            let outer_tok = scope_token()
+            let outer_t = fork {
+                fiber_yield()
+                10u64
+            }
+            let combined: u64 = provide { Tasks = AltSeedTasks } {
+                scope {
+                    let inner_t = fork {
+                        fiber_yield()
+                        32u64
+                    }
+                    let a: u64 = match Task.join(move outer_t) { Result.Ok(v) => v, Result.Err { .. } => 0u64 }
+                    let b: u64 = match Task.join(move inner_t) { Result.Ok(v) => v, Result.Err { .. } => 0u64 }
+                    a + b
+                }
+            }
+            let outer_c = fork {
+                fiber_yield()
+                det_wait_cancelled()
+            }
+            let inner_was_cancelled: bool = provide { Tasks = Tasks.Deterministic } {
+                let inner_f = det_scope_enter(CancelToken { cancel_addr: 0u64, parent_addr: 0u64 }, Option<u64>.None, 2u64)
+                let inner_tok = ScopeFrame.token(inner_f)
+                Task.cancel(move outer_c)
+                let flag = CancelToken.is_cancelled(inner_tok)
+                det_scope_exit(inner_f)
+                flag
+            }
+            assert CancelToken.is_cancelled(outer_tok) && !inner_was_cancelled
+            combined
+        }
+        assert outer_sum == 42u64
+    }
+}
+
+priv fn det_sleep_ok(d: std.time.Duration) -> bool needs { Tasks } {
+    try { sleep(d)?; true } catch { Cancelled {} => false }
+}
+
+priv fn det_nested_sleep_ok(d: std.time.Duration) -> bool needs { Tasks } {
+    scope { det_sleep_ok(d) }
+}
+
+test "std.tasks.sleep, scope_cancelled, and scope_watches under Tasks.Deterministic" (seed: u64) {
+    fiber_seed(seed)
+    provide { Tasks = Tasks.Deterministic } {
+        let on_vm = std.rt.fibers_active()
+        assert !scope_cancelled()
+        assert !scope_watches(make_cancel_token(0u64, 0u64))
+
+        // Outside a scope: non-positive and short positive durations succeed.
+        assert det_sleep_ok(std.time.millis(0))
+        assert det_sleep_ok(std.time.Duration { ns: -5 })
+        assert det_sleep_ok(std.time.millis(1))
+
+        // Inside a scope: matches cancel_scope_state() (false under VM fibers),
+        // and sleep fails Cancelled immediately once cancelled.
+        scope {
+            let tok = scope_token()
+            assert !scope_cancelled()
+            assert scope_watches(tok) == !on_vm
+            let t0 = fiber_now()
+            assert det_sleep_ok(std.time.millis(0))
+            assert det_sleep_ok(std.time.Duration { ns: -5 })
+            assert det_sleep_ok(std.time.millis(1))
+            if on_vm { assert fiber_now() >= t0 + 1_000_000u64 }
+            tok.cancel()
+            assert scope_cancelled() == !on_vm
+            let tc = fiber_now()
+            assert !det_sleep_ok(std.time.seconds(0))
+            assert !det_sleep_ok(std.time.Duration { ns: -5 })
+            assert !det_sleep_ok(std.time.seconds(30))
+            if on_vm { assert fiber_now() == tc }
+        }
+
+        // Sibling/parent cancel wakes a 10 s virtual-clock sleep early under VM fibers.
+        if on_vm {
+            let (ok, elapsed) = scope {
+                let tok = scope_token()
+                let t0 = fiber_now()
+                let sleeper = fork { det_nested_sleep_ok(std.time.seconds(10)) }
+                let canceler = fork {
+                    fiber_sleep(20_000_000u64)
+                    tok.cancel()
+                }
+                canceler.join_ok()
+                (sleeper.join_ok(), fiber_now() - t0)
+            }
+            assert !ok && elapsed >= 20_000_000u64 && elapsed < 1_000_000_000u64
+        }
+    }
+    if std.rt.fibers_active() {
+        fiber_sleep(10_500_000_000u64)
+    }
+}
+
+test "CancelSource lifecycle and virtual-clock waits under Tasks.Deterministic" (seed: u64) {
+    fiber_seed(seed)
+    provide { Tasks = Tasks.Deterministic } {
+        let on_vm = std.rt.fibers_active()
+        let src = CancelSource.new()
+        let peer = src.share()
+        assert !src.is_cancelled() && !peer.is_cancelled()
+        CancelSource.close(move peer)
+        assert !src.is_cancelled()
+
+        let tok = src.token()
+        assert !tok.is_cancelled()
+        assert !tok.wait_timeout(0u64)
+        let t0 = fiber_now()
+        assert !tok.wait_timeout(1_000_000u64)
+        if on_vm { assert fiber_now() >= t0 + 1_000_000u64 }
+
+        if on_vm {
+            let (w1, w2, elapsed) = scope {
+                let start = fiber_now()
+                let f1 = fork {
+                    let s_w = src.share()
+                    defer CancelSource.close(move s_w)
+                    let t = s_w.token()
+                    t.wait()
+                    t.is_cancelled()
+                }
+                let f2 = fork {
+                    tok.wait_timeout(10_000_000_000u64)
+                }
+                let fc = fork {
+                    let s_c = src.share()
+                    defer CancelSource.close(move s_c)
+                    fiber_sleep(20_000_000u64)
+                    s_c.cancel()
+                }
+                fc.join_ok()
+                (f1.join_ok(), f2.join_ok(), fiber_now() - start)
+            }
+            assert w1 && w2
+            assert elapsed >= 20_000_000u64 && elapsed < 1_000_000_000u64
+        } else {
+            src.cancel()
+        }
+
+        assert src.is_cancelled() && tok.is_cancelled()
+        let tc = fiber_now()
+        tok.wait()
+        assert tok.wait_timeout(0u64)
+        assert tok.wait_timeout(30_000_000_000u64)
+        if on_vm { assert fiber_now() == tc }
+        CancelSource.close(move src)
+
+        // Child ScopeFrame inherits CancelSource cancellation and unlinks cleanly.
+        let root = CancelSource.new()
+        let child = det_scope_enter(root.token(), Option<u64>.None, seed)
+        let child_tok = ScopeFrame.token(child)
+        assert !child_tok.is_cancelled()
+        root.cancel()
+        assert child_tok.is_cancelled()
+        det_scope_exit(child)
+        CancelSource.close(move root)
+    }
+    if std.rt.fibers_active() {
+        fiber_sleep(10_500_000_000u64)
+    }
+}
+
+test "vm_wait_arm skips spawning a timer fiber for saturated timeouts and stays wakeable" {
+    if !std.rt.fibers_active() { return }
+    let wake_a = std.rt.cell_alloc(4)
+    assert wake_a != 0
+    defer std.rt.cell_free(wake_a)
+    let p0 = fiber_spawn({ => () })
+    fiber_join(p0)
+    let base_slot = p0 & 0xFF_FFFF
+    let gen0 = p0 >> 24
+
+    let t_max = std.rt.vm_wait_arm(wake_a, std.u64.MAX)
+    assert t_max == VM_TIMER_UNTIMED
+    std.rt.atomic_store_at<u32>(wake_a, 0, .Release)
+    let w1 = fiber_spawn({ =>
+        fiber_sleep(1)
+        std.rt.atomic_store_at<u32>(wake_a, 1, .Release)
+        std.rt.wake_all_u32(wake_a)
+    })
+    assert w1 & 0xFF_FFFF == base_slot
+    assert (w1 >> 24) == gen0 + 1
+    assert std.rt.vm_wait_park(t_max, wake_a, 0)
+    assert fiber_now() == 1
+    assert std.rt.atomic_load_at<u32>(wake_a, .Acquire) == 1
+    fiber_join(w1)
+    std.rt.vm_wait_disarm(t_max)
+
+    fiber_sleep(99)
+    assert fiber_now() == 100
+    let t_exact = std.rt.vm_wait_arm(wake_a, std.u64.MAX - 100)
+    assert t_exact == VM_TIMER_UNTIMED
+    std.rt.vm_wait_disarm(t_exact)
+    let t_over = std.rt.vm_wait_arm(wake_a, std.u64.MAX - 50)
+    assert t_over == VM_TIMER_UNTIMED
+    std.rt.atomic_store_at<u32>(wake_a, 0, .Release)
+    let w2 = fiber_spawn({ =>
+        fiber_sleep(1)
+        std.rt.atomic_store_at<u32>(wake_a, 2, .Release)
+        std.rt.wake_all_u32(wake_a)
+    })
+    assert w2 & 0xFF_FFFF == base_slot
+    assert (w2 >> 24) == gen0 + 2
+    assert std.rt.vm_wait_park(t_over, wake_a, 0)
+    assert fiber_now() == 101
+    assert std.rt.atomic_load_at<u32>(wake_a, .Acquire) == 2
+    fiber_join(w2)
+    std.rt.vm_wait_disarm(t_over)
+
+    std.rt.atomic_store_at<u32>(wake_a, 0, .Release)
+    let t_fin = std.rt.vm_wait_arm(wake_a, std.u64.MAX - 1 - 101)
+    assert t_fin != 0
+    assert t_fin != VM_TIMER_UNTIMED
+    while std.rt.vm_wait_park(t_fin, wake_a, 0) {}
+    std.rt.vm_wait_disarm(t_fin)
+    assert fiber_now() == std.u64.MAX - 1
+    let p_end = fiber_spawn({ => () })
+    fiber_join(p_end)
+    assert p_end & 0xFF_FFFF == base_slot
+    assert (p_end >> 24) == gen0 + 4
+    let t_top = std.rt.vm_wait_arm(wake_a, 1)
+    assert t_top == VM_TIMER_UNTIMED
+    std.rt.vm_wait_disarm(t_top)
+}

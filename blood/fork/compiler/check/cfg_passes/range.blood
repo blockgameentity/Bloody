@@ -1,0 +1,728 @@
+namespace blood.check;
+
+priv fn cfg_range_named_sig(env: Env, sig: blood.Sig, path: blood.SlotPath, no_args: bool, depth: u32) -> RangeFact fails { blood.Unsupported } {
+    let blood.SigNode.Refined { base, law, .. } = sig.node else { return RangeFact.Unknown }
+    let base_fact = cfg_range_type(env, sig.types, base, path, depth + 1)?
+    let RangeFact.Span { span } = base_fact else { return base_fact }
+    let cur = span
+    if no_args {
+        for c in law.clauses {
+            if c is blood.SigLawClause.InSpan { lo, hi } {
+                cur = range_meet(cur, IntSpan { lo, hi }) ?? return RangeFact.Empty
+            }
+        }
+    }
+    RangeFact.Span { span: cur }
+}
+
+priv fn cfg_range_type(env: Env, types: blood.Types, t: blood.TyId, prefix: blood.SlotPath, depth: u32) -> RangeFact fails { blood.Unsupported } {
+    if depth > 32 || blood.Ordinal.index(t) >= types.nodes.len() { return RangeFact.Unknown }
+    match types.nodes[blood.Ordinal.index(t)] {
+        blood.TyNode.Int { signed: false, bits } => RangeFact.Span { span: IntSpan { lo: 0, hi: law_word_max(bits) } }
+        blood.TyNode.Named { slot, args } => {
+            let path = sig_rebase_path(env.sigs, prefix, slot, blood.Site.Whole)?
+            cfg_range_named_sig(env, nominal_sig_view(env, path, blood.Site.Whole)?, path, args.len() == 0, depth)?
+        }
+        _ => RangeFact.Unknown
+    }
+}
+
+priv fn cfg_range_whole(env: Env, g: blood.cfg.Cfg, t: blood.TyId) -> RangeFact fails { blood.Unsupported } {
+    cfg_range_type(env, g.types, t, blood.SlotPath { slots: [] }, 0)?
+}
+
+/// A read-only pattern guard's view local paired with the arm-body local bound from the same
+/// place once the guard holds.
+@derive(Copy)
+priv struct GuardBindAlias {
+    priv view_local: u32
+    priv arm_local: u32
+}
+
+/// Each temp is evaluated at its definition, each block from the same seed facts.
+/// Use-site facts narrow local reads separately; a cached value never captures a caller's path.
+pub struct CfgRangeMemo {
+    values: Vec<Option<RangeFact>>
+    blocks: Vec<Option<Vec<Fact>>>
+    active_values: Vec<bool>
+    active_blocks: Vec<bool>
+    seed: Vec<Fact>
+    priv guard_aliases: Map<u32, u32> = Map.new()
+}
+
+/// Result of querying a temp or operand without pushing a new frame onto the iterative work stack.
+@derive(Copy)
+priv enum RangeNow {
+    Ready { fact: RangeFact },
+    Need { temp: blood.cfg.TempId, whole: IntSpan },
+}
+
+/// Memo active-flag slot owned by a `RangeFrame`, cleared on unwind if evaluation fails.
+@derive(Copy)
+priv enum RangeActive {
+    Block { index: u64 },
+    Value { index: u64 },
+}
+
+/// Progress of an in-flight temp evaluation on `cfg_range_eval`'s explicit stack.
+priv enum RangeEvalPhase {
+    Start,
+    Join { inputs: Vec<(blood.cfg.BlockId, blood.cfg.TempId)>, ii: u64, joined: RangeFact },
+    Binary { op: std.meta.BinOp, a0: blood.cfg.Arg, a1: blood.cfg.Arg, facts: Vec<Fact>, left: Option<RangeFact> },
+    Read { src: blood.cfg.TempId },
+}
+
+/// One suspended frame on `cfg_range_eval`'s explicit DFS stack: predecessor-block fact gathering,
+/// branch-condition narrowing, or temp-definition evaluation.
+priv enum RangeFrame {
+    Block { bb: blood.cfg.BlockId, pi: u64, incoming: Option<Vec<Fact>> },
+    Cond { temp: blood.cfg.TempId, truth: CondTruth, facts: Vec<Fact>, depth: u32 },
+    Eval { temp: blood.cfg.TempId, whole: IntSpan, phase: RangeEvalPhase },
+}
+
+priv fn cfg_range_block_now(g: blood.cfg.Cfg, memo: CfgRangeMemo, bb: blood.cfg.BlockId) -> Option<Vec<Fact>> {
+    let i = blood.Ordinal.index(bb)
+    if memo.blocks[i] is .Some(value) { return .Some(value.clone()) }
+    if bb == g.entry || memo.active_blocks[i] || g.blocks.rows[i].loop_head is .Some(_) { return .Some(memo.seed.clone()) }
+    .None
+}
+
+priv fn cfg_range_temp_now(env: Env, g: blood.cfg.Cfg, memo: CfgRangeMemo, temp: blood.cfg.TempId) -> RangeNow fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(temp)
+    if i >= g.temps.rows.len() { return .Ready { fact: .Unknown } }
+    if memo.values[i] is .Some(fact) { return .Ready { fact } }
+    let whole_fact = cfg_range_whole(env, g, g.temp_ty(temp))?
+    let .Span { span: whole } = whole_fact else { return .Ready { fact: whole_fact } }
+    if memo.active_values[i] { return .Ready { fact: .Span { span: whole } } }
+    .Need { temp, whole }
+}
+
+priv fn cfg_range_arg_now(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, memo: CfgRangeMemo, a: blood.cfg.Arg, facts: Vec<Fact>) -> RangeNow fails { blood.Unsupported } {
+    let base = match a {
+        .Temp { temp } => {
+            let now = cfg_range_temp_now(env, g, memo, temp)?
+            let .Ready { fact } = now else { return now }
+            fact
+        }
+        .Site { .. } => cfg_range_whole(env, g, cfg_arg_ty(g, a))?
+    }
+    let .Span { .. } = base else { return .Ready { fact: base } }
+    let fact = if cfg_range_local(g, ix, a) is .Some(local) && !ix.written_locals.contains(local) {
+        range_fact_meet(base, range_fact(facts, blood.Ordinal.index(local).to_u32()))
+    } else { base }
+    .Ready { fact }
+}
+
+/// Record the bound `x <op> y` adds to `x` once both operands are ready, or return the first
+/// operand temp that must be evaluated first (leaving `facts` untouched when suspending).
+priv fn cfg_range_compare_now(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, memo: CfgRangeMemo, op: std.meta.BinOp, x: blood.cfg.Arg, y: blood.cfg.Arg, mut facts: Vec<Fact>) -> Option<(blood.cfg.TempId, IntSpan)> fails { blood.Unsupported } {
+    let local = cfg_range_local(g, ix, x) ?? return .None
+    if ix.written_locals.contains(local) { return .None }
+    let .Some(cop) = law_cmp_op(op) else { return .None }
+    let whole = match cfg_range_arg_now(env, g, ix, memo, x, facts)? {
+        .Ready { fact: .Span { span } } => span
+        .Ready { .. } => return .None
+        .Need { temp, whole } => return .Some((temp, whole))
+    }
+    let other = match cfg_range_arg_now(env, g, ix, memo, y, facts)? {
+        .Ready { fact: .Span { span } } => span
+        .Ready { .. } => return .None
+        .Need { temp, whole } => return .Some((temp, whole))
+    }
+    let span = if cop is .Ne {
+        if other.lo != other.hi { return .None }
+        let k = other.lo
+        if whole.lo == k && whole.hi == k {
+            range_empty_span()
+        } else if whole.lo == k && whole.lo < whole.hi {
+            IntSpan { lo: whole.lo + 1, hi: whole.hi }
+        } else if whole.hi == k && whole.lo < whole.hi {
+            IntSpan { lo: whole.lo, hi: whole.hi - 1 }
+        } else {
+            return .None
+        }
+    } else {
+        let bound = law_from_uspan(blood.prove.uspan_cmp_bound(cop, law_to_uspan(other), whole.hi))
+        match bound {
+            .Some(value) => range_meet(value, whole) ?? range_empty_span()
+            .None => range_empty_span()
+        }
+    }
+    let lid = blood.Ordinal.index(local).to_u32()
+    facts.push(Fact { local: lid, span })
+    if memo.guard_aliases.get_cloned(lid) is .Some(arm_local) {
+        facts.push(Fact { local: arm_local, span })
+    }
+    .None
+}
+
+/// Both representations of a join expose the same incoming values.
+priv fn cfg_range_inputs(g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId) -> Vec<(blood.cfg.BlockId, blood.cfg.TempId)> {
+    if ix.joins[blood.Ordinal.index(temp)].len() != 0 { return ix.joins[blood.Ordinal.index(temp)].clone() }
+    if ix.defs[blood.Ordinal.index(temp)] is .Some(id) && g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Read { site } {
+        let p = g.use_site(site).place
+        if g.places.rows[blood.Ordinal.index(p)].root is blood.cfg.Root.Temp { temp: slot } && ix.defs[blood.Ordinal.index(slot)] is .None {
+            let out: Vec<(blood.cfg.BlockId, blood.cfg.TempId)> = []
+            for fill in ix.fills[blood.Ordinal.index(p)] {
+                if g.ops.rows[blood.Ordinal.index(fill)] is blood.cfg.Op.Fill { src } { out.push((ix.blocks[blood.Ordinal.index(fill)], src)) }
+            }
+            return out
+        }
+    }
+    []
+}
+
+priv fn cfg_range_join_facts(a: Vec<Fact>, b: Vec<Fact>) -> Vec<Fact> {
+    let out: Vec<Fact> = Vec.with_capacity(a.len())
+    let seen = Set.with_capacity<u32>(a.len())
+    for f in a {
+        if !seen.insert(f.local) { continue }
+        match range_fact_join(range_fact(a, f.local), range_fact(b, f.local)) {
+            RangeFact.Span { span } => out.push(Fact { local: f.local, span })
+            RangeFact.Empty => out.push(Fact { local: f.local, span: range_empty_span() })
+            RangeFact.Unknown => ()
+        }
+    }
+    out
+}
+
+priv fn cfg_range_push_block(mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>, bb: blood.cfg.BlockId) {
+    memo.active_blocks[blood.Ordinal.index(bb)] = true
+    stack.push(.Block { bb, pi: 0, incoming: .None })
+}
+
+priv fn cfg_range_push_eval(mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>, temp: blood.cfg.TempId, whole: IntSpan) {
+    memo.active_values[blood.Ordinal.index(temp)] = true
+    stack.push(.Eval { temp, whole, phase: .Start })
+}
+
+priv fn cfg_range_frame_active(frame: RangeFrame) -> Option<RangeActive> {
+    match frame {
+        .Block { bb, .. } => .Some(.Block { index: blood.Ordinal.index(bb) })
+        .Eval { temp, .. } => .Some(.Value { index: blood.Ordinal.index(temp) })
+        .Cond { .. } => .None
+    }
+}
+
+priv fn cfg_range_clear_active(mut memo: CfgRangeMemo, active: Option<RangeActive>) {
+    match active {
+        .Some(.Block { index }) => { memo.active_blocks[index] = false }
+        .Some(.Value { index }) => { memo.active_values[index] = false }
+        .None => ()
+    }
+}
+
+priv fn cfg_range_finish_eval(mut memo: CfgRangeMemo, temp: blood.cfg.TempId, whole: IntSpan, span: RangeFact) {
+    let i = blood.Ordinal.index(temp)
+    memo.values[i] = .Some(range_fact_meet(.Span { span: whole }, span))
+    memo.active_values[i] = false
+}
+
+priv fn cfg_range_eval_follow(env: Env, g: blood.cfg.Cfg, temp: blood.cfg.TempId, whole: IntSpan, src: blood.cfg.TempId, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+    match cfg_range_temp_now(env, g, memo, src)? {
+        .Ready { fact } => cfg_range_finish_eval(mut memo, temp, whole, fact)
+        .Need { whole: nw, .. } => {
+            stack.push(.Eval { temp, whole, phase: .Read { src } })
+            cfg_range_push_eval(mut memo, mut stack, src, nw)
+        }
+    }
+}
+
+priv fn cfg_range_merge_facts(move incoming: Option<Vec<Fact>>, move next: Vec<Fact>) -> Vec<Fact> {
+    match move incoming {
+        .Some(value) => cfg_range_join_facts(value, next)
+        .None => next
+    }
+}
+
+priv fn cfg_range_step_block(g: blood.cfg.Cfg, ix: CfgPassIndex, bb: blood.cfg.BlockId, pi: u64, move incoming: Option<Vec<Fact>>, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) {
+    let i = blood.Ordinal.index(bb)
+    let preds = ix.predecessors[i]
+    let cur_pi = pi
+    let cur_in = incoming
+    while cur_pi < preds.len() {
+        let from = preds[cur_pi]
+        let .Some(next) = cfg_range_block_now(g, memo, from) else {
+            stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
+            cfg_range_push_block(mut memo, mut stack, from)
+            return
+        }
+        match g.blocks.rows[blood.Ordinal.index(from)].term {
+            .Branch { cond, yes, no } if yes != no => {
+                stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
+                stack.push(.Cond { temp: cond, truth: if yes == bb { .True } else { .False }, facts: move next, depth: 0 })
+                return
+            }
+            _ => ()
+        }
+        cur_in = .Some(cfg_range_merge_facts(move cur_in, move next))
+        cur_pi += 1
+    }
+    memo.blocks[i] = .Some(move cur_in ?? memo.seed.clone())
+    memo.active_blocks[i] = false
+}
+
+/// Narrow `facts` for `temp == truth` (up to depth 32), suspending onto `stack` when a
+/// short-circuit predecessor block or comparison operand has not been evaluated yet.
+/// In the `Binary` arm, if the first comparison appends to `cur_facts`, both operands are already
+/// ready, so the flipped comparison cannot suspend after mutating `cur_facts`.
+priv fn cfg_range_step_cond(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, truth: CondTruth, move facts: Vec<Fact>, depth: u32, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+    let cur_temp = temp
+    let cur_truth = truth
+    let cur_facts = facts
+    let cur_depth = depth
+    let done_facts: Vec<Fact> = loop {
+        if cur_depth > 32 { break cur_facts }
+        let inputs = cfg_range_inputs(g, ix, cur_temp)
+        if inputs.len() == 2 {
+            let short: Option<(blood.cfg.BlockId, blood.cfg.TempId)> = .None
+            for k in 0..2 {
+                if ix.defs[blood.Ordinal.index(inputs[k].1)] is .Some(literal) &&
+                    g.ops.rows[blood.Ordinal.index(literal)] is .Pure { scalar: .Lit { bits }, .. } &&
+                    ((cur_truth is .True && bits == 0) || (cur_truth is .False && bits == 1)) {
+                    short = .Some(inputs[1 - k])
+                    break
+                }
+            }
+            if short is .Some((other_bb, other_temp)) {
+                let .Some(path) = cfg_range_block_now(g, memo, other_bb) else {
+                    stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
+                    cfg_range_push_block(mut memo, mut stack, other_bb)
+                    return
+                }
+                path.append_copy(cur_facts)
+                cur_temp = other_temp
+                cur_facts = move path
+                cur_depth += 1
+                continue
+            }
+        }
+        let .Some(id) = ix.defs[blood.Ordinal.index(cur_temp)] else { break cur_facts }
+        match g.ops.rows[blood.Ordinal.index(id)] {
+            .Pure { scalar: .Unary { op: .Not }, args, .. } if args.len() == 1 => {
+                if args[0] is .Temp { temp: inner } {
+                    cur_temp = inner
+                    cur_truth = if cur_truth is .True { .False } else { .True }
+                    cur_depth += 1
+                    continue
+                }
+                break cur_facts
+            }
+            .Pure { scalar: .Binary { op }, args, .. } if args.len() == 2 => {
+                let cmp: Option<std.meta.BinOp> = match cur_truth { .True => .Some(op), .False => range_negate(op) }
+                if cmp is .Some(value) {
+                    let need: Option<(blood.cfg.TempId, IntSpan)> = match cfg_range_compare_now(env, g, ix, memo, value, args[0], args[1], mut cur_facts)? {
+                        .Some(item) => .Some(item)
+                        .None => match law_flip(value) {
+                            .Some(flip) => cfg_range_compare_now(env, g, ix, memo, flip, args[1], args[0], mut cur_facts)?
+                            .None => .None
+                        }
+                    }
+                    if need is .Some((nt, nw)) {
+                        stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+                break cur_facts
+            }
+            _ => break cur_facts
+        }
+    }
+    let parent = stack.pop() ?? fail emit_malformed()
+    let .Block { bb, pi, incoming } = move parent else { fail emit_malformed() }
+    stack.push(.Block { bb, pi: pi + 1, incoming: .Some(cfg_range_merge_facts(move incoming, move done_facts)) })
+}
+
+priv fn cfg_range_step_eval_start(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, whole: IntSpan, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(temp)
+    let .Some(facts) = cfg_range_block_now(g, memo, ix.temp_blocks[i]) else {
+        stack.push(.Eval { temp, whole, phase: .Start })
+        cfg_range_push_block(mut memo, mut stack, ix.temp_blocks[i])
+        return
+    }
+    let inputs = cfg_range_inputs(g, ix, temp)
+    if inputs.len() != 0 {
+        stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: 0, joined: .Empty } })
+        return
+    }
+    let .Some(id) = ix.defs[i] else {
+        cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+        return
+    }
+    match g.ops.rows[blood.Ordinal.index(id)] {
+        .Pure { scalar: .Lit { bits }, .. } => cfg_range_finish_eval(mut memo, temp, whole, .Span { span: IntSpan { lo: bits, hi: bits } })
+        .Pure { scalar: .Const { target: .Slot { slot } }, .. } => {
+            let span: RangeFact = match law_const_bits(env.sigs, slot, whole.hi) {
+                .Some(bits) => .Span { span: IntSpan { lo: bits, hi: bits } }
+                .None => .Unknown
+            }
+            cfg_range_finish_eval(mut memo, temp, whole, span)
+        }
+        .Pure { scalar: .Binary { op }, args, .. } if args.len() == 2 => {
+            stack.push(.Eval { temp, whole, phase: .Binary { op, a0: args[0], a1: args[1], facts: move facts, left: .None } })
+        }
+        .Read { site, .. } => {
+            let p = g.use_site(site).place
+            let pi = blood.Ordinal.index(p)
+            let place = g.places.rows[pi]
+            if place.steps.len() != 0 {
+                cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+                return
+            }
+            match place.root {
+                .Local { local } => {
+                    if ix.written_locals.contains(local) {
+                        cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+                    } else {
+                        match range_fact(facts, blood.Ordinal.index(local).to_u32()) {
+                            .Span { span: value } => cfg_range_finish_eval(mut memo, temp, whole, .Span { span: value })
+                            .Empty => cfg_range_finish_eval(mut memo, temp, whole, .Empty)
+                            .Unknown => {
+                                if ix.fills[pi].len() == 1 && g.ops.rows[blood.Ordinal.index(ix.fills[pi][0])] is .Fill { src, .. } {
+                                    cfg_range_eval_follow(env, g, temp, whole, src, mut memo, mut stack)?
+                                } else {
+                                    cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Temp { temp: base } => cfg_range_eval_follow(env, g, temp, whole, base, mut memo, mut stack)?
+                .Arena { .. } => cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+            }
+        }
+        _ => cfg_range_finish_eval(mut memo, temp, whole, .Unknown)
+    }
+}
+
+priv fn cfg_range_step_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, whole: IntSpan, move phase: RangeEvalPhase, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { blood.Unsupported } {
+    match move phase {
+        .Start => cfg_range_step_eval_start(env, g, ix, temp, whole, mut memo, mut stack)?
+        .Join { inputs, ii, joined } => {
+            let cur_ii = ii
+            let cur_joined = joined
+            while cur_ii < inputs.len() {
+                let (pbb, ptemp) = inputs[cur_ii]
+                let block = g.blocks.rows[blood.Ordinal.index(pbb)]
+                if block.term_span is .Some(e) && e.to_u64() < env.d.exprs.len() &&
+                    (env.d.exprs[e.to_u64()] is .Break { .. } || env.d.exprs[e.to_u64()] is .For { .. }) {
+                    // `range_fact_join` absorbs `.Unknown` (including against `.Empty`), while
+                    // keeping traversal of remaining inputs intact.
+                    cur_joined = .Unknown
+                }
+                let .Some(path) = cfg_range_block_now(g, memo, pbb) else {
+                    stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: cur_ii, joined: cur_joined } })
+                    cfg_range_push_block(mut memo, mut stack, pbb)
+                    return
+                }
+                match cfg_range_arg_now(env, g, ix, memo, .Temp { temp: ptemp }, path)? {
+                    .Ready { fact: next } => {
+                        cur_joined = range_fact_join(cur_joined, next)
+                        cur_ii += 1
+                    }
+                    .Need { temp: nt, whole: nw } => {
+                        stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: cur_ii, joined: cur_joined } })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+            }
+            cfg_range_finish_eval(mut memo, temp, whole, cur_joined)
+        }
+        .Binary { op, a0, a1, facts, left } => {
+            let lhs = match left {
+                .Some(value) => value
+                .None => match cfg_range_arg_now(env, g, ix, memo, a0, facts)? {
+                    .Ready { fact } => fact
+                    .Need { temp: nt, whole: nw } => {
+                        stack.push(.Eval { temp, whole, phase: .Binary { op, a0, a1, facts: move facts, left: .None } })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+            }
+            let rhs = match cfg_range_arg_now(env, g, ix, memo, a1, facts)? {
+                .Ready { fact } => fact
+                .Need { temp: nt, whole: nw } => {
+                    stack.push(.Eval { temp, whole, phase: .Binary { op, a0, a1, facts: move facts, left: .Some(lhs) } })
+                    cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                    return
+                }
+            }
+            let span: RangeFact = match (lhs, rhs) {
+                (.Empty, _) | (_, .Empty) => .Empty
+                (.Span { span: a }, .Span { span: b }) => match range_arith(op, a, b, whole.hi) {
+                    .Some(value) => .Span { span: value }
+                    .None => .Unknown
+                }
+                _ => .Unknown
+            }
+            cfg_range_finish_eval(mut memo, temp, whole, span)
+        }
+        .Read { src } => cfg_range_eval_follow(env, g, temp, whole, src, mut memo, mut stack)?
+    }
+}
+
+/// Evaluate `temp`'s unsigned range iteratively using an explicit DFS stack so arbitrarily deep
+/// acyclic predecessor chains, branch-condition chains, and temp/fill definitions never overflow
+/// the native stack. Preserves cycle cutoffs via `memo.active_blocks` / `memo.active_values` and
+/// clears active flags for every frame pushed by this call if `blood.Unsupported` is raised.
+priv fn cfg_range_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood.cfg.TempId, mut memo: CfgRangeMemo) -> RangeFact fails { blood.Unsupported } {
+    let whole = match cfg_range_temp_now(env, g, memo, temp)? {
+        .Ready { fact } => return fact
+        .Need { whole, .. } => whole
+    }
+    let stack = Vec.new<RangeFrame>()
+    cfg_range_push_eval(mut memo, mut stack, temp, whole)
+    loop {
+        let frame = stack.pop() ?? break
+        let active = cfg_range_frame_active(frame)
+        errdefer {
+            cfg_range_clear_active(mut memo, active)
+            for i in 0..stack.len() { cfg_range_clear_active(mut memo, cfg_range_frame_active(stack[i])) }
+        }
+        match move frame {
+            .Block { bb, pi, incoming } => cfg_range_step_block(g, ix, bb, pi, move incoming, mut memo, mut stack)
+            .Cond { temp: ct, truth, facts, depth } => cfg_range_step_cond(env, g, ix, ct, truth, move facts, depth, mut memo, mut stack)?
+            .Eval { temp: et, whole: ew, phase } => cfg_range_step_eval(env, g, ix, et, ew, move phase, mut memo, mut stack)?
+        }
+    }
+    memo.values[blood.Ordinal.index(temp)] ?? fail emit_malformed()
+}
+
+priv fn cfg_range_memo_new(g: blood.cfg.Cfg, ix: CfgPassIndex, facts: Vec<Fact>) -> CfgRangeMemo {
+    let seed = [f for f in facts if !ix.written_locals.contains(blood.Ordinal.of(f.local.to_u64()))]
+    CfgRangeMemo {
+        values: Vec.filled(g.temps.rows.len(), .None),
+        blocks: Vec.filled(g.blocks.rows.len(), .None),
+        active_values: Vec.filled(g.temps.rows.len(), false),
+        active_blocks: Vec.filled(g.blocks.rows.len(), false),
+        seed,
+    }
+}
+
+priv fn range_of_cfg(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    facts: Vec<Fact>,
+) -> Option<IntSpan> fails { blood.Unsupported } {
+    let memo = cfg_range_memo_new(g, ix, facts)
+    match cfg_range_eval(env, g, ix, temp, mut memo)? {
+        .Span { span } => .Some(span)
+        .Unknown => .None
+        .Empty => .None
+    }
+}
+
+/// The graph written so far, the builder's pending block and use tables included, without
+/// sealing or changing the builder, its edges read from CfgBuilder.successors. An Open gap or defer
+/// run entry goes on to its continuation (open_cont), as its fill will, so what held before an
+/// operand's gap or a scope's defer still holds after it (`M { id: i, x }` proves `x` as
+/// `M { x, id: i }` does). A fill or defer action only adds code: every write it may make is
+/// the source's, which cfg_source_writes counts, so no fact on a written local stands. Each side
+/// successor (CfgBuilder.side_successors: a block literal's stubs, a block formal's exit chains
+/// and loop step, a defer run's raise stubs and outer chains) is reached from a fresh block of its
+/// own that nothing reaches and so proves nothing: the join at its target keeps only what every
+/// way in proves, never a guard one of them skipped.
+priv fn CfgBuilder.snapshot(b: CfgBuilder) -> blood.cfg.Cfg {
+    // Every column but blocks and uses comes from b.g; those two come from the builder's pending
+    // tables, so they are never cloned from b.g only to be dropped.
+    let snapshot = blood.cfg.Cfg {
+        header: b.g.header.clone(), types: b.g.types.clone(), locals: b.g.locals.clone(), evidence: b.g.evidence.clone(),
+        closures: b.g.closures.clone(), entry: b.g.entry, ops: b.g.ops.clone(), spans: b.g.spans.clone(),
+        temps: b.g.temps.clone(), places: b.g.places.clone(), paths: b.g.paths.clone(),
+        uses: blood.Column.from_rows<blood.cfg.UseId, blood.cfg.UseSite>(b.uses.clone()),
+        block_calls: b.g.block_calls.clone(), spliced_calls: b.g.spliced_calls.clone(), capture_facts: b.g.capture_facts.clone(),
+        suppressed_calls: b.g.suppressed_calls.clone()
+    }
+    blood.Column.reserve(mut snapshot.blocks, b.blocks.len())
+    for i in 0..b.blocks.len() {
+        let block = b.blocks[i].clone()
+        if block.term is blood.cfg.Term.Open && b.open_cont(i) is .Some(cont) {
+            block.term = blood.cfg.Term.Goto { to: cont }
+            block.edge_args = snapshot_top_args(mut snapshot, b.blocks[blood.Ordinal.index(cont)].params)
+        }
+        blood.Column.append(mut snapshot.blocks, block)
+    }
+    for i in 0..b.blocks.len() {
+        for to in b.side_successors(i) {
+            let args = snapshot_top_args(mut snapshot, b.blocks[blood.Ordinal.index(to)].params)
+            blood.Column.append(mut snapshot.blocks, blood.cfg.Block { ops: [], term: blood.cfg.Term.Goto { to }, loop_head: .None, edge_args: args })
+        }
+    }
+    snapshot
+}
+
+priv fn cfg_builder_snapshot(b: CfgBuilder) -> blood.cfg.Cfg { b.snapshot() }
+
+/// What an edge the snapshot adds passes to its target's params: a fresh temp per param, which
+/// no op defines, so each reads as its type's whole range.
+priv fn snapshot_top_args(mut g: blood.cfg.Cfg, params: Vec<blood.cfg.BlockParam>) -> Vec<blood.cfg.EdgeArgs> {
+    if params.len() == 0 { return [] }
+    let args: Vec<blood.cfg.TempId> = []
+    for p in params { args.push(blood.push_id(mut g.temps, g.temp_ty(p.temp))) }
+    [blood.cfg.EdgeArgs { edge: 0, args }]
+}
+
+/// Builder edits advance the epoch. Dot patches and the shared type arena grow
+/// independently; switching or rolling back a body also discards its snapshot.
+@derive(Copy, Eq)
+pub struct RefineKey { epoch: u64, patches: u64, types: u64, cur: u32 }
+
+pub struct RefineSnapshot {
+    priv key: RefineKey
+    priv infer_epoch: u64 = 0
+    priv graph: blood.cfg.Cfg
+    priv index: CfgPassIndex
+    priv memo: CfgRangeMemo
+}
+
+/// Seed exact spans for deferred bare integer literals whose type variable has already closed
+/// to an unsigned (or unsigned-refined) type before `elab_finalize` fills their gap.
+priv fn refine_seed_pending_lits(
+    s: State,
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    mut memo: CfgRangeMemo,
+) fails { blood.Unsupported } {
+    for pl in s.elab.lits {
+        if pl.body != s.cur { continue }
+        let .Int { high: 0, low: bits } = pl.lit else { continue }
+        let ti = blood.Ordinal.index(pl.gap.dst_temp)
+        if ti >= g.temps.rows.len() || ix.defs[ti] is .Some(_) { continue }
+        let .Span { span: whole } = cfg_range_whole(env, g, g.temps.rows[ti])? else { continue }
+        if bits >= whole.lo && bits <= whole.hi {
+            memo.values[ti] = .Some(.Span { span: IntSpan { lo: bits, hi: bits } })
+        }
+    }
+}
+
+pub fn state_refine_range(mut s: State, env: Env, temp: blood.cfg.TempId, expected: blood.TyId, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let key = RefineKey { epoch: s.b.epoch, patches: s.elab.patches.len(), types: s.b.g.types.nodes.len(), cur: s.cur }
+    let infer_epoch = s.elab.inf.epoch
+    if !(s.refine_cache is .Some(cached) && cached.key == key && cached.infer_epoch == infer_epoch) {
+        let fresh = refine_snapshot(s, env, key)
+        refine_seed_pending_lits(s, env, fresh.graph, fresh.index, mut fresh.memo)?
+        s.refine_cache = .Some(move fresh)
+    }
+    let .Some(cache) = std.mem.take(mut s.refine_cache) else { fail missing(at, .Malformed) }
+    let res = try {
+        refine_range_cfg_memo(env, cache.graph, cache.index, temp, expected, mut cache.memo, at)?
+    } catch {
+        blood.Rejected { diags } => {
+            s.refine_cache = .Some(move cache)
+            fail blood.Rejected { diags }
+        }
+        _ => ?
+    }
+    s.refine_cache = .Some(move cache)
+    res
+}
+
+/// Include settled dot-call receiver writes, mut call arguments and closure mutations in open bodies.
+priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
+    let snapshot = s.b.snapshot()
+    if s.elab.inf.slots.len() != 0 {
+        for i in 0..snapshot.temps.rows.len() {
+            let cur = snapshot.temps.rows[i]
+            let peeled = state_peel_infer(s, cur)
+            if blood.Ordinal.index(peeled) != blood.Ordinal.index(cur) {
+                blood.put(mut snapshot.temps, blood.Ordinal.of(i), peeled) ?? ()
+            }
+        }
+        for i in 0..snapshot.places.rows.len() {
+            let cur = snapshot.places.rows[i].ty
+            let peeled = state_peel_infer(s, cur)
+            if blood.Ordinal.index(peeled) != blood.Ordinal.index(cur) {
+                let fixed = snapshot.places.rows[i].clone()
+                fixed.ty = peeled
+                blood.put(mut snapshot.places, blood.Ordinal.of(i), move fixed) ?? ()
+            }
+        }
+    }
+    let ix = cfg_pass_index_with_source(snapshot, env.d, SourceDotMode.Live, s.elab.patches, false)
+    for j in 0..s.bodies.len() {
+        if j == s.cur.to_u64() { continue }
+        let ob_meta = s.bodies[j]
+        let .Some(ob) = ob_meta.b else { continue }
+        let body_init: Set<blood.LocalId> = []
+        for op in ob.g.ops.rows {
+            match op {
+                blood.cfg.Op.Bind { local } =>
+                    if blood.Ordinal.index(local) < ob_meta.boundary || ob_meta.outer.contains(local) || !body_init.insert(local) {
+                        let _ = ix.written_locals.insert(local)
+                    }
+                blood.cfg.Op.Fill { dst } =>
+                    if ob.g.places.rows[blood.Ordinal.index(dst)].root is blood.cfg.Root.Local { local } &&
+                        (blood.Ordinal.index(local) < ob_meta.boundary || ob_meta.outer.contains(local) || !body_init.insert(local)) {
+                        let _ = ix.written_locals.insert(local)
+                    }
+                _ => ()
+            }
+        }
+        blood.cfg.collect_body_mutations(ob.g, ob.uses, [], mut ix.written_locals)
+        if ob.g.closures.rows.len() != 0 {
+            let known = body_init.clone()
+            for li in 0..snapshot.locals.rows.len() { let _ = known.insert(blood.Ordinal.of(li)) }
+            for li in 0..ob_meta.boundary { let _ = known.insert(blood.Ordinal.of(li)) }
+            for l in ob_meta.outer { let _ = known.insert(l) }
+            blood.cfg.collect_closures_writes(ob.g, known, mut ix.written_locals)
+        }
+    }
+    let memo = cfg_range_memo_new(snapshot, ix, [])
+    for alias in s.guard_aliases {
+        if !ix.written_locals.contains(blood.Ordinal.of(alias.view_local.to_u64()))
+            && !ix.written_locals.contains(blood.Ordinal.of(alias.arm_local.to_u64()))
+        {
+            memo.guard_aliases.insert(alias.view_local, alias.arm_local)
+        }
+    }
+    RefineSnapshot { key, infer_epoch: s.elab.inf.epoch, graph: snapshot, index: ix, memo }
+}
+
+priv fn refine_range_cfg_memo(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    expected: blood.TyId,
+    mut memo: CfgRangeMemo,
+    at: blood.Site,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let ei = blood.Ordinal.index(expected)
+    if ei >= g.types.nodes.len() { fail missing(at, .Malformed) }
+    let .Named { args, .. } = g.types.nodes[ei] else { return false }
+    if args.len() != 0 { return false }
+    let types = g.types.clone()
+    let ty_ix = type_interner_new()
+    let law = match refine_range_law_in(
+        env, mut types, mut ty_ix, g.temp_ty(temp), expected, at,
+    )? {
+        .Eligible { span } => span
+        .AlreadyBelow => return true
+        .Ineligible => return false
+    }
+    match cfg_range_eval(env, g, ix, temp, mut memo)? {
+        .Empty => true
+        .Unknown => false
+        .Span { span } => refine_check_span(g.types, expected, span, law, .Unsigned, at)?
+    }
+}
+
+/// The proof result, before the emitter retags the value with its refined type.
+priv fn refine_range_cfg(
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: blood.cfg.TempId,
+    expected: blood.TyId,
+    facts: Vec<Fact>,
+    at: blood.Site,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let memo = cfg_range_memo_new(g, ix, facts)
+    refine_range_cfg_memo(env, g, ix, temp, expected, mut memo, at)?
+}

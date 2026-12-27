@@ -1,0 +1,303 @@
+/// Deterministic scheduler trace ring, event formatting, and `DetBackend` handoff state.
+namespace std.rt;
+
+/// Event kind stored in `DetTraceEntry`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DetEventKind {
+    Spawn,
+    Run,
+    Yield,
+    Park,
+    Wake,
+    WakeAll,
+    Timeout,
+    Sleep,
+    ClockJump,
+    Finish,
+    PriorityDrop,
+    Reseed,
+    Deadlock,
+    Livelock,
+}
+
+/// Stable short ASCII label for `kind`.
+pub fn DetEventKind.label(kind: DetEventKind) -> str {
+    match kind {
+        .Spawn => "spawn",
+        .Run => "run",
+        .Yield => "yield",
+        .Park => "park",
+        .Wake => "wake",
+        .WakeAll => "wake_all",
+        .Timeout => "timeout",
+        .Sleep => "sleep",
+        .ClockJump => "clock_jump",
+        .Finish => "finish",
+        .PriorityDrop => "priority_drop",
+        .Reseed => "reseed",
+        .Deadlock => "deadlock",
+        .Livelock => "livelock",
+    }
+}
+
+priv fn event_kind_tag(kind: DetEventKind) -> u64 {
+    match kind {
+        .Spawn => 1u64,
+        .Run => 2u64,
+        .Yield => 3u64,
+        .Park => 4u64,
+        .Wake => 5u64,
+        .WakeAll => 6u64,
+        .Timeout => 7u64,
+        .Sleep => 8u64,
+        .ClockJump => 9u64,
+        .Finish => 10u64,
+        .PriorityDrop => 11u64,
+        .Reseed => 12u64,
+        .Deadlock => 13u64,
+        .Livelock => 14u64,
+    }
+}
+
+/// One trace record emitted by `DetSchedCore`.
+@derive(Copy, Eq, Show)
+pub struct DetTraceEntry {
+    pub turn: u64,
+    pub task_id: DetTaskId,
+    pub kind: DetEventKind,
+    pub detail: u64,
+}
+
+/// Fixed-capacity ring buffer of `DetTraceEntry` records plus a running 64-bit digest over every
+/// recorded event (including evicted events and when `cap == 0`).
+pub struct DetTraceRing {
+    priv entries: Vec<DetTraceEntry>,
+    priv cap: u64,
+    priv head: u64,
+    priv total: u64,
+    priv digest: u64,
+}
+
+/// Creates an empty trace ring retaining up to the most recent `cap` entries (`0` disables entry
+/// storage while keeping the running digest and total count intact).
+pub fn DetTraceRing.new(cap: u64) -> DetTraceRing {
+    DetTraceRing {
+        entries: [],
+        cap,
+        head: 0u64,
+        total: 0u64,
+        digest: TRACE_DIGEST_INIT,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mix_trace_word(h: u64, w: u64) -> u64 {
+    splitmix_mix(h ^ (w + std.rand.SPLITMIX_GAMMA))
+}
+
+/// Appends `entry` to the ring (evicting the oldest retained entry when full) and folds all four
+/// fields into the running 64-bit digest.
+pub fn DetTraceRing.record(mut r: DetTraceRing, entry: DetTraceEntry) {
+    let h0 = mix_trace_word(r.digest, entry.turn)
+    let h1 = mix_trace_word(h0, entry.task_id.raw())
+    let h2 = mix_trace_word(h1, event_kind_tag(entry.kind))
+    r.digest = mix_trace_word(h2, entry.detail)
+    r.total = add_sat_u64(r.total, 1)
+    if r.cap == 0u64 { return }
+    if r.entries.len() < r.cap {
+        r.entries.push(entry)
+    } else {
+        r.entries[r.head] = entry
+        let next_head = r.head + 1u64
+        r.head = if next_head == r.cap { 0u64 } else { next_head }
+    }
+}
+
+/// Number of entries currently retained in `r` (`<= r.cap()`).
+@inline
+pub fn DetTraceRing.len(r: DetTraceRing) -> u64 { r.entries.len() }
+
+/// Maximum number of entries retained by `r`.
+@inline
+pub fn DetTraceRing.cap(r: DetTraceRing) -> u64 { r.cap }
+
+/// Total number of events recorded since creation or the last `clear`.
+@inline
+pub fn DetTraceRing.total(r: DetTraceRing) -> u64 { r.total }
+
+/// Number of recorded events no longer retained because of ring wrap-around (or `cap == 0`).
+@inline
+pub fn DetTraceRing.dropped(r: DetTraceRing) -> u64 { sub_sat_u64(r.total, r.entries.len()) }
+
+/// Deterministic 64-bit digest covering every event ever recorded into `r` in order.
+@inline
+pub fn DetTraceRing.digest(r: DetTraceRing) -> u64 { r.digest }
+
+/// Returns the `index`-th retained entry (`0` is oldest, `len - 1` is newest).
+pub fn DetTraceRing.get(r: DetTraceRing, index: u64) -> Option<DetTraceEntry> {
+    let n = r.entries.len()
+    if index >= n { return .None }
+    let pos = if n < r.cap {
+        index
+    } else {
+        let tail = r.cap - r.head
+        if index < tail { r.head + index } else { index - tail }
+    }
+    .Some(r.entries[pos])
+}
+
+/// Copies all retained entries into a `Vec` ordered from oldest to newest.
+pub fn DetTraceRing.to_vec(r: DetTraceRing) -> Vec<DetTraceEntry> {
+    let n = r.entries.len()
+    let out: Vec<DetTraceEntry> = Vec.with_capacity<DetTraceEntry>(n)
+    for i in 0..n {
+        if r.get(i) is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+/// Resets retained entries, counts, and running digest.
+pub fn DetTraceRing.clear(mut r: DetTraceRing) {
+    r.entries.clear()
+    r.head = 0u64
+    r.total = 0u64
+    r.digest = TRACE_DIGEST_INIT
+}
+
+/// Formats the trace summary header and retained entries (oldest to newest) deterministically.
+pub fn DetTraceRing.format(r: DetTraceRing) -> str {
+    let n = r.entries.len()
+    let out: str = std.text.with_capacity(64u64 + std.u64.saturating_mul(n, 48u64))
+    out.push("trace total=")
+    std.text.push_u64(mut out, r.total)
+    out.push(" dropped=")
+    std.text.push_u64(mut out, r.dropped())
+    out.push(" digest=0x")
+    std.text.push_hex_u64(mut out, r.digest, 16u64)
+    out.push("\n")
+    for i in 0..n {
+        let .Some(e) = r.get(i) else { continue }
+        out.push("  t=")
+        std.text.push_u64(mut out, e.turn)
+        out.push(" ")
+        if e.task_id == DET_NO_TASK {
+            out.push("sys")
+        } else {
+            out.push("#")
+            std.text.push_u64(mut out, e.task_id.slot.to_u64())
+            out.push(".")
+            std.text.push_u64(mut out, e.task_id.gen.to_u64())
+        }
+        out.push(" ")
+        out.push(e.kind.label())
+        out.push(" detail=")
+        std.text.push_u64(mut out, e.detail)
+        out.push("\n")
+    }
+    out
+}
+
+/// Pure token-passing handoff directive emitted by `DetBackend.begin_handoff`.
+///
+/// The pooled OS-thread backend executes each directive under `DetSched`'s internal raw lock
+/// using `park_u32_raw` / `wake_one_u32_raw` (never hooked `park_u32` or an instrumented `Mutex`)
+/// so exactly one thread holds `turn == 1` at any instant:
+/// - `Continue`: caller keeps the token; release the raw lock without parking or waking.
+/// - `Switch { from, to }`: clear `from.turn = 0`, store `to.turn = 1` (`Release`), call
+///   `wake_one_u32_raw(&to.turn)`, release the raw lock, and loop `park_u32_raw(&from.turn, 0)`
+///   until `from.turn == 1` (`Acquire`), then call `ack_wake(from)`.
+/// - `Dispatch { to }`: store `to.turn = 1` (`Release`), call `wake_one_u32_raw(&to.turn)`, and
+///   release the raw lock (used for initial dispatch or immediately after `from` finished).
+/// - `Halt`: all tasks finished, deadlocked, or reached `max_turns`; release the raw lock and
+///   return control to the root driver / park idle pool workers.
+@derive(Copy, Eq, Show)
+pub enum DetHandoff {
+    Continue,
+    Switch { from: DetTaskId, to: DetTaskId },
+    Dispatch { to: DetTaskId },
+    Halt,
+}
+
+/// Backend-agnostic token-passing state paired with `DetSchedCore`.
+///
+/// Tracks `current_runner` (the sole task currently holding the execution token), `wake_target`
+/// (the task woken and not yet acknowledged via `ack_wake`), and `active_count` (live, unfinished
+/// tasks). Designed for zero recursion and zero reliance on OS synchronization primitives.
+@derive(Copy, Eq, Show)
+pub struct DetBackend {
+    pub current_runner: Option<DetTaskId> = .None,
+    pub wake_target: Option<DetTaskId> = .None,
+    pub active_count: u64 = 0u64,
+}
+
+/// Creates an idle `DetBackend`.
+@inline
+pub fn DetBackend.new() -> DetBackend {
+    DetBackend {}
+}
+
+/// Records one newly spawned live task.
+@inline
+pub fn DetBackend.on_spawn(mut b: DetBackend) {
+    b.active_count = add_sat_u64(b.active_count, 1)
+}
+
+/// Records completion of `id`, decrementing `active_count` and clearing `current_runner` or
+/// `wake_target` when it matches `id`.
+pub fn DetBackend.on_finish(mut b: DetBackend, id: DetTaskId) {
+    b.active_count = sub_sat_u64(b.active_count, 1)
+    if b.current_runner is .Some(cur) && cur == id {
+        b.current_runner = .None
+    }
+    if b.wake_target is .Some(tgt) && tgt == id {
+        b.wake_target = .None
+    }
+}
+
+/// Computes the next token handoff from `b.current_runner` to `next` and updates `current_runner`
+/// and `wake_target` accordingly.
+pub fn DetBackend.begin_handoff(mut b: DetBackend, next: Option<DetTaskId>) -> DetHandoff {
+    let .Some(to) = next else {
+        b.current_runner = .None
+        b.wake_target = .None
+        return .Halt
+    }
+    if b.current_runner is .Some(from) {
+        if from == to {
+            b.wake_target = .None
+            .Continue
+        } else {
+            b.current_runner = .Some(to)
+            b.wake_target = .Some(to)
+            .Switch { from, to }
+        }
+    } else {
+        b.current_runner = .Some(to)
+        b.wake_target = .Some(to)
+        .Dispatch { to }
+    }
+}
+
+/// Clears `wake_target` once `id` resumes and observes its turn token. Returns `true` when `id`
+/// was the pending wake target.
+pub fn DetBackend.ack_wake(mut b: DetBackend, id: DetTaskId) -> bool {
+    if b.wake_target is .Some(tgt) && tgt == id {
+        b.wake_target = .None
+        true
+    } else {
+        false
+    }
+}
+
+/// Rebases an absolute virtual deadline `deadline_ns` when `reseed` resets the virtual clock from
+/// `old_now_ns` back to `0`: preserves remaining durations, pins saturated `std.u64.MAX` deadlines,
+/// and clamps already-due deadlines (`<= old_now_ns`) to `0` without underflow.
+@inline
+pub fn det_rebase_deadline(deadline_ns: u64, old_now_ns: u64) -> u64 {
+    if deadline_ns == std.u64.MAX {
+        std.u64.MAX
+    } else {
+        sub_sat_u64(deadline_ns, old_now_ns)
+    }
+}

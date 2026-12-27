@@ -1,0 +1,878 @@
+/// The precision-free half of a fit: row blocks with their labels and partial sums, the stop
+/// rule, empty-cluster recovery, centroid means and the mini-batch schedule.
+namespace kmeans
+
+/// The rows `lo..hi` and what the last pass wrote for them. `sums`/`counts` are this block's
+/// share of the centroid update, and `const_val`/`const_left` track per-(cluster, feature)
+/// coordinates that stayed equal to one nonzero finite value across every assigned row (`NaN`
+/// once values differ or are zero; empty when the pass did not accumulate).
+priv struct Block {
+    priv lo: u64
+    priv hi: u64
+    priv labels: Vec<u32>
+    priv dists: Vec<f64>
+    priv sums: Vec<f64>
+    priv counts: Vec<u64>
+    priv const_val: Vec<f64>
+    priv const_left: Vec<u64>
+    priv inertia: f64
+}
+
+/// Every row, split into blocks whose bounds depend only on the shape: the per-block partial
+/// sums reduce in block order, so a fit's bits do not depend on the thread count. `group` blocks
+/// form one unit of parallel work (`1`: blocks are stolen one at a time).
+priv struct Blocks {
+    priv rows_per: u64
+    priv group: u64
+    priv serial: bool
+    priv items: Vec<Block>
+}
+
+/// At most this many blocks; past that, partial sums cost more than they balance.
+priv const MAX_BLOCKS: u64 = 192
+/// Rows a block holds at least, so per-block overhead stays small.
+priv const MIN_BLOCK_ROWS: u64 = 512
+/// Partial-sum values every block together may hold (32 MiB of `f64`).
+priv const PARTIAL_BUDGET: u64 = 4_194_304
+
+/// Splits `n` rows for `k * d` partial sums under a `threads` budget (`0`: the whole pool).
+priv fn blocks_plan(n: u64, k: u64, d: u64, threads: u64) -> Blocks {
+    if n == 0 { return Blocks { rows_per: 1, group: 1, serial: true, items: [] } }
+    let by_rows = (n + MIN_BLOCK_ROWS - 1) / MIN_BLOCK_ROWS
+    let by_mem = if k == 0 || d == 0 { MAX_BLOCKS } else { PARTIAL_BUDGET / k / d }
+    let want = std.num.max<u64>(std.num.min<u64>(std.num.min<u64>(by_rows, MAX_BLOCKS), by_mem), 1)
+    let rows_per = (n + want - 1) / want
+    let count = (n + rows_per - 1) / rows_per
+    let items: Vec<Block> = Vec.with_capacity(count)
+    for b in 0..count {
+        let lo = b * rows_per
+        let hi = std.num.min<u64>(lo + rows_per, n)
+        items.push(Block { lo, hi, labels: Vec.filled(hi - lo, 0u32), dists: Vec.filled(hi - lo, 0.0), sums: [], counts: [], const_val: [], const_left: [], inertia: 0.0 })
+    }
+    let group = if threads <= 1 { count } else { 1 + (count - 1) / threads }
+    Blocks { rows_per, group: if threads == 0 { 1 } else { group }, serial: threads == 1 || count == 1, items }
+}
+
+priv fn blocks_label(b: Blocks, i: u64) -> u32 { b.items[i / b.rows_per].labels[i % b.rows_per] }
+priv fn blocks_dist(b: Blocks, i: u64) -> f64 { b.items[i / b.rows_per].dists[i % b.rows_per] }
+
+priv fn blocks_set(mut b: Blocks, i: u64, label: u32, dist: f64) {
+    let at = i % b.rows_per
+    let bi = i / b.rows_per
+    b.items[bi].labels[at] = label
+    b.items[bi].dists[at] = dist
+}
+
+priv fn blocks_labels(b: Blocks) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.items.len() * b.rows_per)
+    for bi in 0..b.items.len() {
+        out.append_copy(b.items[bi].labels)
+    }
+    out
+}
+
+priv fn blocks_dists(b: Blocks) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(b.items.len() * b.rows_per)
+    for bi in 0..b.items.len() {
+        out.append_copy(b.items[bi].dists)
+    }
+    out
+}
+
+/// The blocks' distance sum, in block order.
+priv fn blocks_inertia(b: Blocks) -> f64 {
+    let s: f64 = 0.0
+    for bi in 0..b.items.len() { s += b.items[bi].inertia }
+    s
+}
+
+/// Recomputes each block's `inertia` from its stored distances and returns their sum in block order.
+priv fn blocks_recompute_inertia(mut b: Blocks) -> f64 {
+    let total: f64 = 0.0
+    for item in mut b.items {
+        let subtotal: f64 = 0.0
+        for v in item.dists { subtotal += v }
+        item.inertia = subtotal
+        total += subtotal
+    }
+    total
+}
+
+priv fn blocks_to_assignment(b: Blocks) -> Assignment {
+    Assignment { labels: blocks_labels(b), distances: blocks_dists(b) }
+}
+
+/// The centroid update one Lloyd step reduces to. `const_val` holds the shared value of each
+/// `(cluster, feature)` coordinate when every assigned row agreed on one nonzero finite value,
+/// and `NaN` otherwise (empty when a caller supplies raw sums without constant tracking).
+priv struct Totals {
+    priv sums: Vec<f64>
+    priv counts: Vec<u64>
+    priv distsum: f64
+    priv const_val: Vec<f64> = []
+}
+
+/// Adds every block's partial sums in block order.
+priv fn blocks_reduce(b: Blocks, k: u64, d: u64) -> Totals {
+    let sums: Vec<f64> = Vec.filled(k * d, 0.0)
+    let counts: Vec<u64> = Vec.filled(k, 0u64)
+    let const_val: Vec<f64> = Vec.filled(k * d, std.f64.NAN)
+    let const_left: Vec<u64> = Vec.filled(k, 0u64)
+    let distsum: f64 = 0.0
+    let items = b.items.view_of()
+    let ss = sums.view_of_mut(); let cs = counts.view_of_mut(); let cvs = const_val.view_of_mut(); let cls = const_left.view_of_mut()
+    for bi in 0..items.len() {
+        distsum += items[bi].inertia
+        if items[bi].counts.len() == 0 { continue }
+        let bs = items[bi].sums.view_of(); let bc = items[bi].counts.view_of(); let bcv = items[bi].const_val.view_of(); let bcl = items[bi].const_left.view_of()
+        for c in 0..k {
+            let m = bc[c]
+            if m == 0 { continue }
+            let first_block = cs[c] == 0
+            cs[c] += m
+            let at = c * d
+            for j in 0..d { ss[at + j] = ss[at + j] + bs[at + j] }
+            if first_block {
+                cls[c] = bcl[c]
+                for j in 0..d { cvs[at + j] = bcv[at + j] }
+            } else if cls[c] > 0 {
+                if bcl[c] == 0 {
+                    for j in 0..d { cvs[at + j] = std.f64.NAN }
+                    cls[c] = 0
+                } else {
+                    let left = cls[c]
+                    for j in 0..d {
+                        let cur = cvs[at + j]
+                        if cur.is_finite() && cur != bcv[at + j] {
+                            cvs[at + j] = std.f64.NAN
+                            left -= 1
+                        }
+                    }
+                    cls[c] = left
+                }
+            }
+        }
+    }
+    Totals { sums, counts, distsum, const_val }
+}
+
+/// One row moved into an empty cluster by [[recover_empty]].
+@derive(Eq, Show, Copy)
+priv struct Move { priv row: u64, priv from: u32, priv to: u32 }
+
+/// One row that may donate a slot to an empty cluster; the max-heap orders by `dist`, then row.
+@derive(Copy)
+priv struct RecoverCand { priv dist: f64, priv row: u64, priv lab: u32 }
+
+/// `a` ranks above `b` when it is farther, or equally far on a higher row index.
+priv fn cand_above(a: RecoverCand, b: RecoverCand) -> bool {
+    a.dist > b.dist || (a.dist == b.dist && a.row > b.row)
+}
+
+/// Puts `start` in place in the max-heap `h[0..len]`, iteratively.
+priv fn sift_down(mut h: Vec<RecoverCand>, start: u64, len: u64) {
+    let i: u64 = start
+    while true {
+        let l: u64 = 2 * i + 1
+        if l >= len { break }
+        let r: u64 = l + 1
+        let best: u64 = if r < len && cand_above(h[r], h[l]) { r } else { l }
+        if !cand_above(h[best], h[i]) { break }
+        h.swap(i, best)
+        i = best
+    }
+}
+
+/// The exact linear recovery scan: used for fewer than 8 empty clusters and as the NaN fallback (caller reduces distsum).
+priv fn recover_empty_linear(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> {
+    let moves: Vec<Move> = []
+    for c in 0..t.counts.len() {
+        if t.counts[c] != 0 { continue }
+        let pick = loop (i: u64 = 0, best: Option<u64> = .None, far: f64 = 0.0) {
+            if i == n { break best }
+            let lab = blocks_label(b, i)
+            let dist = blocks_dist(b, i)
+            if t.counts[lab.to_u64()] > 1 && (best is .None || dist >= far) { continue(i + 1, .Some(i), dist) }
+            continue(i + 1, best, far)
+        }
+        let .Some(row) = pick else { break }
+        let from = blocks_label(b, row)
+        t.counts[from.to_u64()] = t.counts[from.to_u64()] - 1
+        t.counts[c] = 1
+        blocks_set(mut b, row, c.to_u32(), 0.0)
+        moves.push(Move { row, from, to: c.to_u32() })
+    }
+    moves
+}
+
+/// Gives each empty cluster, lowest first, the row farthest from its centroid among rows whose
+/// cluster keeps at least one other row; equal distances go to the highest row index. The row's
+/// distance becomes `0` and `t.distsum` (and each block's `inertia`) is re-reduced from the
+/// surviving distances in block order. Returns the moves so the caller can move the row's values
+/// between `t.sums` entries.
+priv fn recover_empty(mut b: Blocks, mut t: Totals, n: u64) -> Vec<Move> {
+    let empty: u64 = 0u64
+    for c in 0..t.counts.len() {
+        if t.counts[c] == 0 { empty += 1 }
+    }
+    if empty == 0 { return [] }
+    let moves: Vec<Move> = []
+    if empty < 8 {
+        moves = recover_empty_linear(mut b, mut t, n)
+    } else {
+        assert n == 0 || (b.rows_per > 0 && n <= b.items.len() * b.rows_per)
+        let cands: Vec<RecoverCand> = Vec.with_capacity(n)
+        let saw_nan: bool = false
+        let seen: u64 = 0u64
+        for bi in 0..b.items.len() {
+            if saw_nan || seen >= n { break }
+            let base: u64 = bi * b.rows_per
+            let blk = b.items.view_of()[bi]
+            let want: u64 = std.num.min<u64>(b.rows_per, n - seen)
+            assert base == seen && blk.labels.len() >= want && blk.dists.len() >= want
+            for j in 0..want {
+                let row = base + j
+                seen += 1
+                let lab = blk.labels[j]
+                if t.counts[lab.to_u64()] > 1 {
+                    let dist = blk.dists[j]
+                    if std.f64.is_nan(dist) {
+                        saw_nan = true
+                        break
+                    }
+                    cands.push(RecoverCand { dist, row, lab })
+                }
+            }
+        }
+        if saw_nan {
+            moves = recover_empty_linear(mut b, mut t, n)
+        } else {
+            assert seen == n
+            let len: u64 = cands.len()
+            if len > 1 {
+                let i: u64 = len / 2
+                while i > 0 {
+                    i -= 1
+                    sift_down(mut cands, i, len)
+                }
+            }
+            let heap_len: u64 = len
+            for c in 0..t.counts.len() {
+                if t.counts[c] != 0 { continue }
+                let found: RecoverCand = RecoverCand { dist: 0.0, row: 0u64, lab: 0u32 }
+                let has: bool = false
+                while heap_len > 0 && !has {
+                    let top = cands[0]
+                    heap_len -= 1
+                    if heap_len > 0 {
+                        cands[0] = cands[heap_len]
+                        sift_down(mut cands, 0, heap_len)
+                    }
+                    if t.counts[top.lab.to_u64()] > 1 {
+                        found = top
+                        has = true
+                    }
+                }
+                if !has { break }
+                t.counts[found.lab.to_u64()] = t.counts[found.lab.to_u64()] - 1
+                t.counts[c] = 1
+                blocks_set(mut b, found.row, c.to_u32(), 0.0)
+                moves.push(Move { row: found.row, from: found.lab, to: c.to_u32() })
+            }
+        }
+    }
+    // Subtracting squared outliers can erase all remaining error, or even go
+    // negative. Reduce the surviving distances in the original block order.
+    if moves.len() > 0 { t.distsum = blocks_recompute_inertia(mut b) }
+    moves
+}
+
+/// `cent = sums / counts` row by row (a centroid with no rows keeps its value). Coordinates where
+/// every assigned row agreed on one nonzero finite value keep that exact value instead of
+/// drifting by rounding or overflowing the intermediate sum. `narrow` rounds each mean to `f32`.
+/// Fails when a mean is not finite.
+priv fn means_into(
+    t: Totals, d: u64, narrow: bool, mut cent: Vec<f64>, iteration: u64,
+) fails { Error } {
+    let has_const = t.const_val.len() > 0 && t.const_val.len() == t.sums.len()
+    for c in 0..t.counts.len() {
+        let m = t.counts[c]
+        if m == 0 { continue }
+        let inv = 1.0 / m.to_f64()
+        let at = c * d
+        for j in 0..d {
+            let cv = if has_const { t.const_val[at + j] } else { std.f64.NAN }
+            let v = if cv.is_finite() && cv != 0.0 { cv } else { t.sums[at + j] * inv }
+            let w = if narrow { v.to_f32().to_f64() } else { v }
+            if !w.is_finite() { fail Error.Overflow { iteration } }
+            cent[at + j] = w
+        }
+    }
+}
+
+/// Where the stop rule stands: the last distance sum and the run of non-improving iterations.
+@derive(Copy)
+priv struct StopState { priv prev: f64 = std.f64.INFINITY, priv misses: u64 = 0 }
+
+/// Feeds one iteration's distance sum; `false` ends the iteration.
+priv fn stop_state_next(mut s: StopState, rule: Stop, err: f64) -> bool {
+    let improvement = s.prev - err
+    s.prev = err
+    match rule {
+        .NoImprovement { threshold } => improvement > threshold,
+        .NoImprovementFor { x, threshold, abort_on_negative } => {
+            if abort_on_negative && improvement < 0.0 { return false }
+            s.misses = if improvement > threshold { 0 } else { s.misses + 1 }
+            s.misses < x
+        },
+        .Never => true,
+    }
+}
+
+/// The centroids a fit starts from, as `f64` (exact `f32` values for an `f32` fit), with the
+/// counts the init left (random partition) or empty.
+priv struct Start {
+    priv rows: Vec<f64>
+    priv counts: Vec<u64>
+}
+
+/// Which mini-batch window comes next: drawn from a seeded stream or replayed from a record.
+priv enum Starts {
+    Drawn { seed: u64 }
+    Replayed { at: Vec<u64> }
+}
+
+/// A mini-batch run's sampling: the shuffle and the window starts.
+priv struct Schedule {
+    priv batch: u64
+    priv order: Vec<u32>
+    priv starts: Starts
+}
+
+/// Separate streams for the init and the schedule, so changing one never shifts the other.
+priv const SCHEDULE_STREAM: u64 = 0x5eed_5c4e_d01e_0001
+priv fn stream(seed: u64, tag: u64) -> std.rand.Rng {
+    std.rand.seeded(std.rand.splitmix_mix(seed ^ tag))
+}
+
+/// A Fisher-Yates shuffle of `0..n` and uniform window starts in `0..=n - batch`, from `opts.seed`.
+priv fn schedule_seeded(n: u64, batch: u64, opts: Options) -> Schedule {
+    let rng = stream(opts.seed, SCHEDULE_STREAM)
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    rng.shuffle(mut order.slice_mut(0u64, order.len()))
+    Schedule { batch, order, starts: .Drawn(rng.next()) }
+}
+
+/// A recorded schedule: `order` must permute `0..n` and every start must leave a full window.
+priv fn schedule_replay(
+    n: u64, order: [u32], starts: [u64], opts: Options,
+) -> Schedule fails { Error } {
+    let .MiniBatch { batch } = opts.algorithm else { fail Error.BadOption }
+    if batch == 0 || batch > n { fail Error.BadBatch { batch, rows: n } }
+    if order.len() != n { fail Error.BadOption }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for p in 0..n {
+        let r = order[p].to_u64()
+        if r >= n || seen[r] { fail Error.BadOption }
+        seen[r] = true
+    }
+    let at: Vec<u64> = Vec.with_capacity(starts.len())
+    for t in 0..starts.len() {
+        if starts[t] > n - batch { fail Error.BadOption }
+        at.push(starts[t])
+    }
+    Schedule { batch, order: order.to_vec(), starts: .Replayed { at } }
+}
+
+/// The first shuffled position of iteration `it` (1-based), or `.None` past a replayed record.
+/// hand: derive each window from its iteration until enum payloads can be mutated in place.
+priv fn schedule_next_start(s: Schedule, n: u64, it: u64) -> Option<u64> {
+    let batch = s.batch
+    match s.starts {
+        .Drawn(seed) => {
+            let rng = stream(seed, it)
+            .Some(rng.below(n - batch + 1))
+        },
+        .Replayed { at } => at.get_cloned(it - 1),
+    }
+}
+
+/// Labels per cluster.
+priv fn count_labels(labels: [u32], k: u64) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(k, 0u64)
+    for i in 0..labels.len() {
+        let c = labels[i].to_u64()
+        counts[c] += 1
+    }
+    counts
+}
+
+/// Rejects histogram metrics whose `pad_to` lies outside `1..=64` with `Error.BadOption`.
+priv fn check_metric(metric: Metric) -> () fails { Error } {
+    if metric is .Histogram { pad_to } && (pad_to == 0 || pad_to > 64) { fail Error.BadOption }
+}
+
+@derive(Copy)
+priv struct CentLayout {
+    priv expected: u64
+    priv kp: u64
+    priv col_len: u64
+    priv hist: bool
+}
+
+/// Validates a centroid table's metric, row count, 4-lane padded width `kp`, and column-major
+/// buffer length without overflow for [[cent32_from]] and [[cent64_from]].
+priv fn check_cent_layout(rows_len: u64, k: u64, d: u64, metric: Metric, narrow_dims: u64) -> CentLayout fails { Error } {
+    check_metric(metric)?
+    let expected = k.checked_mul(d) catch { std.Overflow {} => fail Error.BadOption }
+    if rows_len != expected { fail Error.BadCentroids { len: rows_len, want: expected } }
+    let narrow = metric is .Euclidean && d <= narrow_dims
+    let hist = metric is .Histogram { .. }
+    let kp: u64 = if narrow || hist {
+        let padded = k.checked_add(3) catch { std.Overflow {} => fail Error.BadOption }
+        (padded / 4) * 4
+    } else {
+        0
+    }
+    let col_len = kp.checked_mul(d) catch { std.Overflow {} => fail Error.BadOption }
+    CentLayout { expected, kp, col_len, hist }
+}
+
+/// The padding slots a histogram distance adds for `d` features (`0` for `Euclidean` or `pad_to <= 1`).
+priv fn hist_pad(metric: Metric, d: u64) -> u64 {
+    match metric {
+        .Euclidean => 0,
+        .Histogram { pad_to } => if pad_to <= 1 { 0 } else { (pad_to - d % pad_to) % pad_to },
+    }
+}
+priv const INIT_STREAM: u64 = 0x5eed_1417_0000_0001
+
+/// `k` distinct rows of `0..n`, each `k`-subset equally likely (Floyd's algorithm), in draw order.
+priv fn sample_rows(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u64> {
+    let picked: Set<u64> = []
+    let out: Vec<u64> = Vec.with_capacity(k)
+    for j in n - k..n {
+        let t = rng.below(j + 1)
+        let r = if picked.contains(t) { j } else { t }
+        picked.insert(r)
+        out.push(r)
+    }
+    out
+}
+
+/// One uniform label in `0..k` per row, drawn in row order.
+priv fn partition_labels(n: u64, k: u64, mut rng: std.rand.Rng) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(rng.below(k).to_u32()) }
+    out
+}
+
+/// Rescaled fallback when `blocks_inertia(bs)` overflows to `+inf` (or contains `+inf` weights).
+@cold
+priv fn weighted_row_overflow(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 {
+    let max_w: f64 = 0.0
+    let inf_cnt: u64 = 0
+    for bi in 0..bs.items.len() {
+        for w in bs.items[bi].dists {
+            if w > 0.0 {
+                if !w.is_finite() { inf_cnt += 1 }
+                else if w > max_w { max_w = w }
+            }
+        }
+    }
+    if inf_cnt > 0 {
+        let pick: u64 = rng.below(inf_cnt)
+        let seen: u64 = 0
+        for bi in 0..bs.items.len() {
+            let lo = bs.items[bi].lo; let ds = bs.items[bi].dists.view_of()
+            for r in 0..ds.len() {
+                if ds[r] > 0.0 && !ds[r].is_finite() {
+                    if seen == pick { return lo + r }
+                    seen += 1
+                }
+            }
+        }
+    }
+    if !(max_w > 0.0) { return rng.below(n) }
+    let stotal: f64 = 0.0
+    for bi in 0..bs.items.len() {
+        for w in bs.items[bi].dists {
+            if w > 0.0 { stotal += w / max_w }
+        }
+    }
+    let target: f64 = rng.unit() * stotal
+    let acc: f64 = 0.0
+    let last: u64 = 0
+    for bi in 0..bs.items.len() {
+        let lo = bs.items[bi].lo; let ds = bs.items[bi].dists.view_of()
+        for r in 0..ds.len() {
+            let w = ds[r]
+            if w > 0.0 {
+                acc += w / max_w
+                last = lo + r
+                if acc > target { return last }
+            }
+        }
+    }
+    last
+}
+
+/// A row drawn with probability proportional to its kept distance (uniform when all are zero).
+priv fn weighted_row(bs: Blocks, n: u64, mut rng: std.rand.Rng) -> u64 {
+    let total = blocks_inertia(bs)
+    if !(total > 0.0) { return rng.below(n) }
+    if !total.is_finite() { return weighted_row_overflow(bs, n, mut rng) }
+    let target = rng.unit() * total
+    let acc: f64 = 0.0
+    let last: u64 = 0
+    for bi in 0..bs.items.len() {
+        let inr = bs.items[bi].inertia
+        if acc + inr <= target {
+            acc += inr
+            if inr > 0.0 { last = bs.items[bi].hi - 1 }
+            continue
+        }
+        let lo = bs.items[bi].lo; let ds = bs.items[bi].dists.view_of()
+        for r in 0..ds.len() {
+            let w = ds[r]
+            if w > 0.0 {
+                acc += w
+                last = lo + r
+                if acc > target { return last }
+            }
+        }
+    }
+    // Rounding left `target` past the running sum: take the last row with weight.
+    loop (i: u64 = n) {
+        if i == 0 { break last }
+        if blocks_dist(bs, i - 1) > 0.0 { break i - 1 }
+        continue(i - 1)
+    }
+}
+
+/// Assembles the model once the iteration is over: distances and inertia come from `bs`.
+priv fn finish(
+    s: Shape, opts: Options, precision: Precision, move cent: Vec<f64>,
+    move counts: Vec<u64>, bs: Blocks, move history: Vec<f64>, stopped: Stopped,
+) -> Model fails { Error } {
+    let inertia = blocks_inertia(bs)
+    if !inertia.is_finite() { fail Error.Overflow { iteration: history.len() } }
+    Model {
+        k: s.k
+        dims: s.d
+        precision
+        metric: opts.metric
+        centroids: cent
+        counts
+        labels: blocks_labels(bs)
+        distances: blocks_dists(bs)
+        inertia
+        iterations: history.len()
+        history
+        stopped
+    }
+}
+
+/// One row's nearest centroid and its distance.
+@derive(Copy)
+priv struct Hit { priv label: u32, priv dist: f64 }
+
+/// Cached distance sum for mini-batch iterations: tracks subtracted distance and updated rows so
+/// cancellation, non-finite intermediates or drift trigger a fresh block-order sum.
+@derive(Copy)
+priv struct RunningSum {
+    priv total: f64
+    priv dropped: f64 = 0.0
+    priv edits: u64 = 0
+}
+
+/// Applies `hits` over `w..w + hits.len()` and returns the updated distance sum, recomputing in
+/// block order whenever subtractions risk cancellation, the sum leaves the finite range, or at
+/// least `n` distance updates have accumulated since the last fresh sum.
+priv fn running_sum_apply(mut s: RunningSum, mut bs: Blocks, w: u64, hits: [Hit], n: u64) -> f64 {
+    for q in 0..hits.len() {
+        let h = hits[q]
+        let old = blocks_dist(bs, w + q)
+        if h.dist != old {
+            if h.dist < old { s.dropped += old - h.dist }
+            s.total += h.dist - old
+            s.edits += 1
+        }
+        blocks_set(mut bs, w + q, h.label, h.dist)
+    }
+    if !s.total.is_finite() || !(s.dropped <= s.total * 0.5) || s.edits >= n {
+        s.total = blocks_recompute_inertia(mut bs)
+        s.dropped = 0.0
+        s.edits = 0
+    }
+    s.total
+}
+
+/// A mini-batch window is split across the pool once its distance work (rows * k * dims) reaches
+/// this, in pieces of `WINDOW_ROWS` rows.
+priv const WINDOW_PAR_WORK: u64 = 131_072
+priv const WINDOW_ROWS: u64 = 256
+
+/// Statically monomorphized precision hooks shared by `f32` and `f64` drivers (zero dynamic
+/// dispatch; every method stays pure so `std.tasks.Tasks` stays inside the shared helpers).
+priv trait Kernel<P> {
+    fn to_f64(v: Self) -> f64 from {}
+    fn is_finite(v: Self) -> bool from {}
+    fn precision(z: Self) -> Precision from {}
+    fn narrow_dims(z: Self) -> u64 from {}
+    fn screen_bound(x: [Self], d: u64) -> f64 from {}
+    fn step_coord(z: Self, cur: f64, val: f64, keep: f64, rate: f64) -> f64 from {}
+    fn note_const(mut cv: [f64], xr: [Self], prev: u64, left: u64) -> u64
+    fn accumulate_partition(x: [Self], s: Shape, labels: [u32], mut sums: [f64], mut counts: [u64], mut const_val: [f64], mut const_left: [u64])
+    fn seed_block_euc(x: [Self], d: u64, cr: [Self], narrow: bool, first: bool, mut b: Block)
+    fn make_plan(z: Self, rows: [f64], k: u64, d: u64, metric: Metric, iteration: u64, pack_cols: bool) -> P from {} fails { Error }
+    fn plan_assign(rows: [f64], x: [Self], s: Shape, metric: Metric, iteration: u64) -> P from {} fails { Error }
+    fn plan_lloyd(z: Self, rows: [f64], s: Shape, metric: Metric, iteration: u64, try_interiors: bool, screen: bool, bound: f64, prev: f64) -> P from {} fails { Error }
+    fn assign_block(x: [Self], s: Shape, plan: P, acc: bool, mut b: Block)
+    fn settle_block(x: [Self], s: Shape, plan: P, mut b: Block)
+    fn dist_at(xr: [Self], plan: P, ci: u64) -> f64 from {}
+    fn window_part(xs: [Self], d: u64, lo: u64, hi: u64, plan: P) -> Vec<Hit>
+}
+
+/// Assigns every block using `plan`, in parallel chunks unless the plan is serial.
+priv fn assign_all<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(x: [T], s: Shape, plan: P, acc: bool, mut bs: Blocks) needs { std.tasks.Tasks } {
+    if bs.serial { for item in mut bs.items { Kernel.assign_block(x, s, plan, acc, mut item) }; return }
+    std.tasks.par_for_chunks_mut<Block>(mut bs.items.view_of_mut(), bs.group, { _g: u64, mut part: [Block] => {
+        for item in mut part { Kernel.assign_block(x, s, plan, acc, mut item) }
+    } })
+}
+
+/// Recomputes each row's distance to its labelled centroid across every block.
+priv fn settle_all<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(x: [T], s: Shape, plan: P, mut bs: Blocks) needs { std.tasks.Tasks } {
+    if bs.serial { for item in mut bs.items { Kernel.settle_block(x, s, plan, mut item) }; return }
+    std.tasks.par_for_chunks_mut<Block>(mut bs.items.view_of_mut(), bs.group, { _g: u64, mut part: [Block] => {
+        for item in mut part { Kernel.settle_block(x, s, plan, mut item) }
+    } })
+}
+
+/// Runs one k-means++ seeding round across every block.
+priv fn seed_all<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(x: [T], s: Shape, plan: P, first: bool, mut bs: Blocks) needs { std.tasks.Tasks } {
+    if bs.serial { for item in mut bs.items { seed_block<T, P>(x, s, plan, first, mut item) }; return }
+    std.tasks.par_for_chunks_mut<Block>(mut bs.items.view_of_mut(), bs.group, { _g: u64, mut part: [Block] => {
+        for item in mut part { seed_block<T, P>(x, s, plan, first, mut item) }
+    } })
+}
+
+/// One k-means++ round: each row's distance to the one centroid in `plan` replaces its kept
+/// distance when strictly smaller, or always when `first`.
+priv fn seed_block<T: std.Copy + Kernel<P>, P>(x: [T], s: Shape, plan: P, first: bool, mut b: Block) {
+    let inertia: f64 = 0.0
+    for i in b.lo..b.hi {
+        let r = i - b.lo
+        let dd = Kernel.dist_at(x[i * s.d..(i + 1) * s.d], plan, 0)
+        if first || dd < b.dists[r] { b.dists[r] = dd }
+        inertia += b.dists[r]
+    }
+    b.inertia = inertia
+}
+
+priv fn copy_row<T: std.Copy + Kernel<P>, P>(x: [T], row: u64, d: u64, mut out: Vec<f64>, at: u64) {
+    let xo = row * d
+    for j in 0..d { out[at + j] = Kernel.to_f64(x[xo + j]) }
+}
+
+/// The centroids `options.init` starts from.
+priv fn start_rows<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(zero: T, x: [T], given: [T], s: Shape, options: Options) -> Start needs { std.tasks.Tasks } fails { Error } {
+    let rng = stream(options.seed, INIT_STREAM)
+    let rows: Vec<f64> = Vec.filled(s.k * s.d, 0.0)
+    let none = Vec.filled(s.k, 0u64)
+    match options.init {
+        .Given => {
+            if given.len() != s.k * s.d { fail Error.BadCentroids { len: given.len(), want: s.k * s.d } }
+            for i in 0..given.len() {
+                if !Kernel.is_finite(given[i]) { fail Error.BadCentroids { len: given.len(), want: s.k * s.d } }
+                rows[i] = Kernel.to_f64(given[i])
+            }
+            Start { rows, counts: none }
+        },
+        .RandomSample => {
+            let picks = sample_rows(s.n, s.k, mut rng)
+            for c in 0..s.k { copy_row<T, P>(x, picks[c], s.d, mut rows, c * s.d) }
+            Start { rows, counts: none }
+        },
+        .RandomPartition => {
+            let labels = partition_labels(s.n, s.k, mut rng)
+            let d = s.d
+            let counts: Vec<u64> = Vec.filled(s.k, 0u64)
+            let sums: Vec<f64> = Vec.filled(s.k * d, 0.0)
+            let const_val: Vec<f64> = Vec.filled(s.k * d, std.f64.NAN)
+            let const_left: Vec<u64> = Vec.filled(s.k, 0u64)
+            Kernel.accumulate_partition(x, s, labels.view_of(), mut sums.view_of_mut(), mut counts.view_of_mut(), mut const_val.view_of_mut(), mut const_left.view_of_mut())
+            let t = Totals { sums, counts, distsum: 0.0, const_val }
+            means_into(t, d, Kernel.precision(zero) == .F32, mut rows, 0)?
+            Start { rows, counts: t.counts }
+        },
+        .PlusPlus => {
+            plus_plus<T, P>(zero, x, s, options, mut rng, mut rows)?
+            Start { rows, counts: none }
+        },
+    }
+}
+
+/// k-means++: a uniform first row, then each next row drawn with probability proportional to
+/// its distance to the nearest centroid so far (uniformly when every distance is zero).
+priv fn plus_plus<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(zero: T, x: [T], s: Shape, options: Options, mut rng: std.rand.Rng, mut rows: Vec<f64>) needs { std.tasks.Tasks } fails { Error } {
+    let bs = blocks_plan(s.n, 1, s.d, options.threads)
+    let euc = options.metric is .Euclidean
+    let narrow = s.d <= Kernel.narrow_dims(zero)
+    let pick = rng.below(s.n)
+    copy_row<T, P>(x, pick, s.d, mut rows, 0)
+    for c in 0..s.k {
+        if c > 0 { pick = weighted_row(bs, s.n, mut rng); copy_row<T, P>(x, pick, s.d, mut rows, c * s.d) }
+        if c + 1 < s.k {
+            let first = c == 0
+            if euc {
+                let cr = x[pick * s.d..(pick + 1) * s.d]
+                if bs.serial { for item in mut bs.items { Kernel.seed_block_euc(x, s.d, cr, narrow, first, mut item) } }
+                else {
+                    std.tasks.par_for_chunks_mut<Block>(mut bs.items.view_of_mut(), bs.group, { _g: u64, mut part: [Block] => {
+                        for item in mut part { Kernel.seed_block_euc(x, s.d, cr, narrow, first, mut item) }
+                    } })
+                }
+            } else {
+                let plan: P = Kernel.make_plan(zero, rows.view_of()[c * s.d..(c + 1) * s.d], 1, s.d, options.metric, 0, false)?
+                seed_all<T, P>(x, s, plan, first, mut bs)
+            }
+            if !blocks_inertia(bs).is_finite() { fail Error.Overflow { iteration: 0 } }
+        }
+    }
+}
+
+/// Fits Lloyd's algorithm from `start`.
+priv fn lloyd<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(zero: T, x: [T], s: Shape, move start: Start, options: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let prec = Kernel.precision(zero)
+    let narrow = prec == .F32
+    let cent = start.rows
+    let bs = blocks_plan(s.n, s.k, s.d, options.threads)
+    let counts = start.counts
+    let history: Vec<f64> = []
+    let stop = StopState {}
+    let stopped = Stopped.MaxIter
+    if options.max_iter == 0 {
+        let plan: P = Kernel.plan_assign(cent.view_of(), x, s, options.metric, 0)?
+        assign_all<T, P>(x, s, plan, false, mut bs)
+        counts = count_labels(blocks_labels(bs), s.k)
+        return finish(s, options, prec, move cent, move counts, bs, move history, stopped)?
+    }
+    // A panel must be at least half full to repay packing and
+    // verification. Small inputs and very wide rows favor direct scans.
+    let euc = options.metric is .Euclidean
+    let screen = s.k >= 8 && s.k <= 512 && s.d > Kernel.narrow_dims(zero) && s.d <= 1024 && s.n >= 512 && euc
+    let bound = if screen { Kernel.screen_bound(x, s.d) } else { 0.0 }
+    // `f32`'s `interiors` also rejects non-Euclidean metrics (and `Histogram` with `k > 1` sets `kp > 0`).
+    let can_interiors = euc && s.k > 1 && s.k <= 128 && s.d <= 4096 && s.n >= 8 * s.k
+    for it in 1..options.max_iter + 1 {
+        let plan: P = Kernel.plan_lloyd(zero, cent.view_of(), s, options.metric, it, it > 1 && can_interiors, screen, bound, stop.prev)?
+        assign_all<T, P>(x, s, plan, true, mut bs)
+        let t = blocks_reduce(bs, s.k, s.d)
+        // Before recovery: it would move an overflowed row and re-sum the rest to a finite total.
+        if !t.distsum.is_finite() { fail Error.Overflow { iteration: it } }
+        let moves = recover_empty(mut bs, mut t, s.n)
+        if moves.len() > 0 { resum<T, P>(x, s, bs, moves, mut t) }
+        means_into(t, s.d, narrow, mut cent, it)?
+        history.push(t.distsum)
+        counts = t.counts
+        if !stop_state_next(mut stop, options.stop, t.distsum) { stopped = .Converged; break }
+    }
+    let final_plan: P = Kernel.make_plan(zero, cent.view_of(), s.k, s.d, options.metric, history.len(), false)?
+    settle_all<T, P>(x, s, final_plan, mut bs)
+    finish(s, options, prec, move cent, move counts, bs, move history, stopped)?
+}
+
+/// Recomputes, in row order, the sums and constant coordinates of every cluster a recovery move
+/// touched: subtracting a far row from its old cluster's sum would cancel catastrophically.
+priv fn resum<T: std.Copy + Kernel<P>, P>(x: [T], s: Shape, bs: Blocks, moves: [Move], mut t: Totals) {
+    let d = s.d
+    let touched: Vec<bool> = Vec.filled(s.k, false)
+    for m in moves { touched[m.from.to_u64()] = true; touched[m.to.to_u64()] = true }
+    let seen: Vec<u64> = Vec.filled(s.k, 0u64)
+    let const_left: Vec<u64> = Vec.filled(s.k, 0u64)
+    for c in 0..s.k {
+        if touched[c] {
+            let at = c * d
+            for j in 0..d { t.sums[at + j] = 0.0; t.const_val[at + j] = std.f64.NAN }
+        }
+    }
+    for i in 0..s.n {
+        let l = blocks_label(bs, i).to_u64()
+        if touched[l] {
+            let at = l * d
+            let xr = x[i * d..(i + 1) * d]
+            for j in 0..d { t.sums[at + j] = t.sums[at + j] + Kernel.to_f64(xr[j]) }
+            let prev = seen[l]
+            seen[l] = prev + 1
+            if prev == 0 || const_left[l] > 0 {
+                let cur_left = const_left[l]
+                const_left[l] = Kernel.note_const(mut t.const_val.slice_mut(l * d, (l + 1) * d), xr, prev, cur_left)
+            }
+        }
+    }
+}
+
+/// Nearest centroids for the mini-batch window `w..w + batch` of the shuffled rows, split
+/// across the pool when the window is big enough to repay it.
+priv fn window<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(xs: [T], k: u64, d: u64, w: u64, batch: u64, plan: P, threads: u64) -> Vec<Hit> needs { std.tasks.Tasks } {
+    if threads == 1 || batch * d <= (WINDOW_PAR_WORK - 1) / k { return Kernel.window_part(xs, d, w, w + batch, plan) }
+    let chunk = if threads == 0 { WINDOW_ROWS }
+        else { std.num.max<u64>(WINDOW_ROWS, 1 + (batch - 1) / threads) }
+    let starts: Vec<u64> = []
+    let a = w
+    while a < w + batch { starts.push(a); a += chunk }
+    let parts = std.tasks.par_map<u64, Vec<Hit>>(starts, { lo: u64 =>
+        Kernel.window_part(xs, d, lo, std.num.min<u64>(lo + chunk, w + batch), plan)
+    })
+    let out: Vec<Hit> = Vec.with_capacity(batch)
+    for part in parts { for h in part { out.push(h) } }
+    out
+}
+
+/// Fits mini-batch k-means from `start` over `sched`.
+priv fn minibatch<T: std.Copy + std.Shareable + Kernel<P>, P: std.Shareable>(move zero: T, x: [T], s: Shape, move start: Start, move sched: Schedule, options: Options) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let d = s.d
+    let fill: T = zero
+    let xs: Vec<T> = Vec.filled(s.n * d, move fill); let dst = xs.view_of_mut(); let ord = sched.order.view_of()
+    for p in 0..s.n { let xo = ord[p].to_u64() * d; let _ = std.slice.copy_from(mut dst[p * d..(p + 1) * d], x[xo..xo + d]) }
+    let cent = start.rows
+    let counts = start.counts
+    let bs = blocks_plan(s.n, s.k, d, options.threads)
+    let init_plan: P = Kernel.plan_assign(cent.view_of(), xs.view_of(), s, options.metric, 0)?
+    assign_all<T, P>(xs.view_of(), s, init_plan, false, mut bs)
+    let distsum = blocks_inertia(bs)
+    if !distsum.is_finite() { fail Error.Overflow { iteration: 0 } }
+    let sum = RunningSum { total: distsum }
+    let history: Vec<f64> = []
+    let stop = StopState {}
+    let stopped = Stopped.MaxIter
+    for it in 1..options.max_iter + 1 {
+        let .Some(w) = schedule_next_start(sched, s.n, it) else { break }
+        let plan: P = Kernel.make_plan(zero, cent.view_of(), s.k, d, options.metric, it, true)?
+        let hits = window<T, P>(xs.view_of(), s.k, d, w, sched.batch, plan, options.threads)
+        distsum = running_sum_apply(mut sum, mut bs, w, hits.view_of(), s.n)
+        for p in w..w + sched.batch {
+            let l = blocks_label(bs, p).to_u64()
+            counts[l] += 1
+            let rate = 1.0 / counts[l].to_f64()
+            let keep = 1.0 - rate
+            let at = l * d
+            let xo = p * d
+            for j in 0..d {
+                let cur = cent[at + j]
+                let val = Kernel.to_f64(xs[xo + j])
+                if cur != val || val == 0.0 { cent[at + j] = Kernel.step_coord(zero, cur, val, keep, rate) }
+            }
+        }
+        if !distsum.is_finite() { fail Error.Overflow { iteration: it } }
+        history.push(distsum)
+        if !stop_state_next(mut stop, options.stop, distsum) { stopped = .Converged; break }
+    }
+    let final_plan: P = Kernel.plan_assign(cent.view_of(), x, s, options.metric, history.len())?
+    assign_all<T, P>(x, s, final_plan, false, mut bs)
+    let final_counts = count_labels(blocks_labels(bs), s.k)
+    finish(s, options, Kernel.precision(zero), move cent, move final_counts, bs, move history, stopped)?
+}

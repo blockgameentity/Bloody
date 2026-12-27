@@ -1,0 +1,309 @@
+/// Streaming `-z`: every decoded 64 KiB chunk feeds the same `stream_part` / `finish_stream_ok`
+/// loop a plain file uses, so a decompression bomb costs one chunk of memory instead of its whole
+/// output, a late checksum/truncation failure still reports every match decoded before it, and
+/// `-E`/BOM transcoding applies to the decoded bytes exactly as it does to a plain file.
+namespace bgrep
+
+/// How a NUL byte in decoded output is treated: an explicit root takes ripgrep's binary verdict, a
+/// walked file stops at its first NUL, and a piped `-z` stream is skipped like `rg -z` does.
+@derive(Copy)
+pub enum ZipBinary {
+    Explicit,
+    Walked,
+    Skip,
+}
+
+/// One resumable decoded step; a decoder refusal is recorded in `err` as its [[zip_err_code]] so
+/// the caller can flush the matches it already found before it reports the failure.
+priv fn zip_next_step(mut s: DecompressStream, mut chunk: Vec<u8>, mut err: Option<i32>) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        stream_next(mut s, mut chunk, STREAM_CHUNK)?
+    } catch {
+        std.os.Errno { code } => fail std.os.Errno { code },
+        DecompressError.BadMagic => { err = .Some { value: zip_err_code(DecompressError.BadMagic) }; .None },
+        DecompressError.Corrupt => { err = .Some { value: zip_err_code(DecompressError.Corrupt) }; .None },
+        DecompressError.Truncated => { err = .Some { value: zip_err_code(DecompressError.Truncated) }; .None },
+        DecompressError.ChecksumMismatch => { err = .Some { value: zip_err_code(DecompressError.ChecksumMismatch) }; .None },
+        DecompressError.OutputTooLarge => { err = .Some { value: zip_err_code(DecompressError.OutputTooLarge) }; .None },
+        DecompressError.ToolMissing => { err = .Some { value: zip_err_code(DecompressError.ToolMissing) }; .None },
+        DecompressError.ToolFailed => { err = .Some { value: zip_err_code(DecompressError.ToolFailed) }; .None },
+        DecompressError.ToolRequired => { err = .Some { value: zip_err_code(DecompressError.ToolRequired) }; .None },
+    }
+}
+
+/// Searches one decoded stream: complete decoded lines go through [[stream_part]] as they arrive,
+/// `carry` holds the incomplete tail, and `tc` applies `-E`/BOM decoding to the decoded bytes.
+/// A decode failure after valid output finalizes the prefix first (exit 2 still reports it).
+pub fn zip_stream_search(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, bin_mode: ZipBinary,
+    mut s: DecompressStream, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode, start_ns: u64,
+) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let paint: Paint = make_paint(path, opts, color, shape)
+    if shape is Shape.Context { Ctx.begin_file(mut ctx) }
+    let full_scan: bool = binary_scans_full(opts)
+    let st: StreamState = StreamState {
+        base: 0, line_no: 1, remaining: file_limit(opts), matched_lines: 0, matches: 0,
+        started: false, stopped: .None, stop_line: 0, done: false, binary_offset: .None,
+        bytes_printed: 0, start_ns,
+    }
+    let carry: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_BLOCK)
+    let chunk: Vec<u8> = Vec.with_capacity_u8(STREAM_CHUNK)
+    let tc: Transcoder = Transcoder.passthrough()
+    let sniffed: bool = false
+    let walked_truncated: bool = false
+    let binary_at: Option<u64> = .None
+    let decode_err: Option<i32> = .None
+    let from: u64 = 0
+    let decoded: u64 = 0
+    // Once an explicit binary stream hits its first NUL, a human/list/quiet scan keeps counting
+    // matches but never prints another line: its output goes to this throwaway sink instead.
+    let suppress: bool = false
+    let drop_sink: std.bytes.Bytes = std.bytes.Bytes.new()
+    let drop_ctx: Ctx = Ctx.new(opts.before, opts.after)
+    while true {
+        if st.remaining is .Some { value: left } {
+            let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+            if left == 0 && st.stop_line == 0 && (!passthru_on || budget_spent(opts.limit)) { st.done = true }
+        }
+        if st.done { break }
+        let cut: u64 = last_line_end(carry.view_of(), from)
+        if cut > 0 {
+            if suppress {
+                {
+                    let part: [u8] = carry.view_of()
+                    stream_part(path, opts, e, mut st, mut drop_sink, mut drop_ctx, paint, shape, part[0..cut])?
+                }
+                drop_sink.clear()
+            } else {
+                {
+                    let part: [u8] = carry.view_of()
+                    stream_part(path, opts, e, mut st, mut sink, mut ctx, paint, shape, part[0..cut])?
+                }
+                if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+            }
+            carry.consume(cut)
+        }
+        from = carry.len()
+        if st.done { break }
+        chunk.clear()
+        let step: Option<u64> = zip_next_step(mut s, mut chunk, mut decode_err)?
+        let got: u64 = chunk.len()
+        if got > 0 {
+            decoded = decoded + got
+            let prev: u64 = carry.len()
+            if !sniffed {
+                sniffed = true
+                let sniff: (Transcoder, u64) = Transcoder.sniff(opts.encoding, chunk.view_of()[0..got])
+                tc = sniff.0
+                let skip: u64 = sniff.1
+                if skip < got { tc.decode_chunk(chunk.view_of()[skip..got], false, mut carry) }
+            } else {
+                tc.decode_chunk(chunk.view_of()[0..got], false, mut carry)
+            }
+            if !opts.text {
+                if binary_at is .None {
+                    let nul: u64 = find_nul_range(carry.view_of(), prev, carry.len())
+                    if nul < carry.len() {
+                        let at: u64 = st.base + nul
+                        binary_at = .Some { value: at }
+                        st.binary_offset = .Some { value: at }
+                        if bin_mode is ZipBinary.Skip {
+                            carry.clear()
+                            return skipped_binary_hit(opts)
+                        }
+                        if bin_mode is ZipBinary.Walked {
+                            // A walked binary file stops at its first NUL (BinaryDetection::quit):
+                            // the complete decoded lines before it are searched, no raw NUL prints.
+                            carry.truncate(nul)
+                            walked_truncated = true
+                            break
+                        }
+                        // An explicit full `-c`/`--count-matches`/`--json` scan keeps raw NULs
+                        // as line content, exactly like a plain explicit binary file: only a
+                        // newline breaks a line and every match past the first NUL counts. A
+                        // human line/context, -l or -q scan never prints a post-NUL line: it keeps
+                        // counting matches (NUL reads as a line break) so -l and the binary notice
+                        // answer exactly as the plain-file path does.
+                        if !full_scan {
+                            suppress = true
+                            replace_nul_with_nl(mut carry, prev)
+                        }
+                    }
+                } else if !full_scan {
+                    replace_nul_with_nl(mut carry, prev)
+                }
+            }
+        }
+        if decode_err is .Some { break }
+        if step is .None { break }
+    }    // `-l` stops at its first match, but `-z` still runs the decoder to its end so a late
+    // checksum/truncation failure is reported (exit 2) after the path was found.
+    if st.done && (opts.mode is Mode.List) && decode_err is .None {
+        loop {
+            chunk.clear()
+            let step: Option<u64> = zip_next_step(mut s, mut chunk, mut decode_err)?
+            if decode_err is .Some { break }
+            if step is .None { break }
+        }
+    }
+    if sniffed && !walked_truncated { tc.decode_chunk(chunk.view_of()[0..0], true, mut carry) }
+    if carry.len() > 0 {
+        if suppress {
+            {
+                let part: [u8] = carry.view_of()
+                stream_part(path, opts, e, mut st, mut drop_sink, mut drop_ctx, paint, shape, part[0..part.len])?
+            }
+            drop_sink.clear()
+        } else {
+            {
+                let part: [u8] = carry.view_of()
+                stream_part(path, opts, e, mut st, mut sink, mut ctx, paint, shape, part[0..part.len])?
+            }
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+        }
+        carry.clear()
+    }
+    // A full binary scan searched the whole decoded document, which is what `rg -z` reports as
+    // bytes_searched. The plain-file rule reports the first-NUL prefix, so a real budget stop
+    // wins; otherwise `st.stopped` is the one field [[hit_search]] consults before the NUL offset.
+    if full_scan && binary_at is .Some && st.stopped is .None {
+        st.stopped = .Some { value: decoded }
+    }
+    let size: u64 = if full_scan && binary_at is .Some { decoded } else { st.base }
+    let hit: FileHit = finish_stream_ok(path, opts, e, st, size, mut sink, mut ctx, paint, shape, sink_mode)?
+    if binary_at is .Some { value: at } {
+        if hit.matched_lines > 0 && !opts.json && !opts.quiet && (opts.mode is Mode.Lines) {
+            let nb0: u64 = if opts.stats { sink.len() } else { 0 }
+            let fmt: Format = fmt_for(opts, color)
+            fmt.show_path = opts.with_filename
+            let notice: BinaryNotice = if bin_mode is ZipBinary.Walked { BinaryNotice.StoppedAfterMatch } else { BinaryNotice.Matches }
+            let notice_path: std.bytes.Bytes = shown_path_bytes(path, opts.path_separator)
+            push_binary_notice(mut sink, notice_path.view_of(), fmt, notice, at)
+            if opts.stats { hit.bytes_printed += stats_visible_len(sink.view_of()[nb0..sink.len()], color) }
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+        }
+    }
+    match decode_err {
+        .Some { value: code } => fail std.os.Errno { code },
+        .None => hit,
+    }
+}
+
+
+/// Hard decoded-output ceiling (128 MiB) for whole-document `-z` modes (`-U` / `--null-data`),
+/// matching `std.sys.MAX_CAPTURE_BYTES` so a small high-ratio archive bomb fails cleanly with
+/// `OutputTooLarge` instead of exhausting memory.
+pub const ZIP_WHOLE_MAX_BYTES: u64 = 134_217_728u64
+
+/// `--null-data` and `-U` need the whole decoded document, exactly as a plain file gets it: a
+/// record may span any chunk and a multiline match may cross line boundaries, so the decoded bytes
+/// are collected once (capped at [[ZIP_WHOLE_MAX_BYTES]]) and handed to [[finish_zip_search]].
+priv fn zip_whole_search(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape, origin: PathOrigin,
+    mut s: DecompressStream, mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode, start_ns: u64,
+) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let raw: Vec<u8> = Vec.with_capacity(READ_BLOCK)
+    let chunk: Vec<u8> = Vec.with_capacity_u8(STREAM_CHUNK)
+    let decode_err: Option<i32> = .None
+    let too_large_code: i32 = zip_err_code(DecompressError.OutputTooLarge)
+    while true {
+        chunk.clear()
+        let step: Option<u64> = zip_next_step(mut s, mut chunk, mut decode_err)?
+        if chunk.len() > 0 {
+            if chunk.len() > ZIP_WHOLE_MAX_BYTES || raw.len() > ZIP_WHOLE_MAX_BYTES - chunk.len() {
+                fail std.os.Errno { code: too_large_code }
+            }
+            raw.push_bytes(chunk.view_of())
+        }
+        if decode_err is .Some { value: code } {
+            if code == too_large_code { fail std.os.Errno { code } }
+            break
+        }
+        if step is .None { break }
+    }
+    let data: Vec<u8> = zip_transcode_all(opts, move raw)
+    let hit: FileHit = finish_zip_search(path, opts, e, color, shape, data.view_of(), origin, mut sink, mut ctx, sink_mode, start_ns)?
+    match decode_err {
+        .Some { value: code } => fail std.os.Errno { code },
+        .None => hit,
+    }
+}
+
+/// Applies `-E`/BOM transcoding to a whole decoded buffer: sniff once, decode every chunk, flush.
+pub fn zip_transcode_all(opts: Options, move raw: Vec<u8>) -> Vec<u8> {
+    let total: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let sniff: (Transcoder, u64) = Transcoder.sniff(opts.encoding, raw.view_of())
+    let tc: Transcoder = sniff.0
+    let skip: u64 = sniff.1
+    if skip < total { tc.decode_chunk(raw.view_of()[skip..total], false, mut out) }
+    tc.decode_chunk(raw.view_of()[0..0], true, mut out)
+    out.into_vec()
+}
+/// `-z` on one explicit file: opens it, decodes one streaming pass and searches the decoded chunks.
+/// `O_NONBLOCK` is a no-op on a regular file and keeps a planted FIFO from blocking this open
+/// forever; the `fstat` below then refuses every non-regular root instead of decoding it.
+pub fn search_compressed_path(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc, std.sys.Process } fails { std.os.Errno, NotFound } {
+    if budget_spent(opts.limit) { return no_hit() }
+    let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+    let fd: std.os.Fd = open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK)?
+    defer std.os.close_quiet(move fd)
+    let st: std.sys.CStat = fd.fstat()?
+    if (std.sys.stat_mode(st) & 0xF000u16) != 0x8000u16 {
+        fail std.os.Errno { code: ZIP_ERR_NOT_REGULAR }
+    }
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    let _got: u64 = read_append(fd, mut head, 16, 16)?
+    let _ = (try fd.lseek(0, std.os.SEEK_SET)).ok()
+    let whole: bool = opts.null_data || opts.multiline
+    let max_out: u64 = if whole { ZIP_WHOLE_MAX_BYTES } else { 0u64 }
+    let s: DecompressStream = open_zip_stream_fd(fd.borrow(), head.view_of(), path_lossy(path), max_out)?
+    defer zip_stream_close(mut s)
+    if whole {
+        return zip_whole_search(path, opts, e, color, shape, PathOrigin.Explicit, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+    }
+    zip_stream_search(path, opts, e, color, shape, ZipBinary.Explicit, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+}
+
+/// The walked variant: gzip/zstd decode in process and a tool-only format forks its tool through
+/// the shareable `ProcSys` the worker provides for this call, so `.bz2`/`.xz`/`.lz4`/`.Z` decode
+/// inside a walk too instead of being refused.
+pub fn search_compressed_in_dir(
+    path: [u8], name: [u8], opts: Options, e: Engine, color: bool, shape: Shape, fd: std.os.Fd,
+    mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno, NotFound } {
+    if budget_spent(opts.limit) { return no_hit() }
+    let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    let _got: u64 = read_append(fd, mut head, 16, 16)?
+    let _ = (try fd.lseek(0, std.os.SEEK_SET)).ok()
+    let whole: bool = opts.null_data || opts.multiline
+    let max_out: u64 = if whole { ZIP_WHOLE_MAX_BYTES } else { 0u64 }
+    let s: DecompressStream = open_zip_stream_fd_worker(fd.borrow(), head.view_of(), path_lossy(name), max_out)?
+    defer zip_stream_close(mut s)
+    if whole {
+        return zip_whole_search(path, opts, e, color, shape, PathOrigin.Walked, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+    }
+    zip_stream_search(path, opts, e, color, shape, ZipBinary.Walked, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+}
+
+/// `-z` on standard input: the pipe's bytes are already in memory, so gzip/zstd stream from that
+/// cursor and a tool-only format streams its tool over a private temporary file. A binary pipe is
+/// skipped, exactly as `rg -z` treats one.
+pub fn search_compressed_stdin(
+    path: [u8], opts: Options, e: Engine, color: bool, shape: Shape,
+    move bytes: std.bytes.Bytes, head: [u8], mut sink: std.bytes.Bytes, mut ctx: Ctx, sink_mode: SinkMode,
+) -> FileHit needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno, NotFound } {
+    let start_ns: u64 = if opts.json || opts.stats { std.perf.now_ns() } else { 0 }
+    let whole: bool = opts.null_data || opts.multiline
+    let max_out: u64 = if whole { ZIP_WHOLE_MAX_BYTES } else { 0u64 }
+    let s: DecompressStream = open_zip_stream_bytes(move bytes, head, path_lossy(path), max_out)?
+    defer zip_stream_close(mut s)
+    if whole {
+        return zip_whole_search(path, opts, e, color, shape, PathOrigin.Walked, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+    }
+    zip_stream_search(path, opts, e, color, shape, ZipBinary.Skip, mut s, mut sink, mut ctx, sink_mode, start_ns)?
+}

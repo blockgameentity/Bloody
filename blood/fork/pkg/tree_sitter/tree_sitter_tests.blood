@@ -1,0 +1,2331 @@
+/// Unit, contract, and seeded tests for `tree_sitter`, pure throughout (no `provide` blocks):
+/// - Helper types, zero-allocation `@budget` guards, shared `.bstb` builders, and data tables.
+/// - Points, saturating `i32` math, and UTF-8 decoding.
+/// - `.bstb` loader validation and RLE table decoding.
+/// - Table/DFA descriptor bounds, lexer fast paths, `js` external scanner, and selection.
+/// - Trees, external state, node guards, summarization, compaction, and alias-skipping.
+/// - GSS version guards, `dyn_prec` saturation, cycles, deduplication, and pops.
+/// - Deterministic and GLR parsing, balancing, COW edits, and incremental reuse.
+/// - Formatting and overflow/EOF-alias edge cases.
+/// - Pure native seeded differential and invariant tests.
+namespace tree_sitter
+
+// Helper types and zero-allocation budgets
+@derive(Copy)
+priv enum TableLayout { Large, Small }
+
+@derive(Copy)
+priv enum AliasLayout { Omitted, ZeroPair }
+
+@derive(Copy)
+priv enum EofMode { Halt, Accept }
+
+@derive(Copy)
+priv enum Utf8Kind { Invalid, Valid }
+
+@derive(Copy)
+priv enum NodeVis { Hidden, Anon, Named }
+
+@derive(Copy)
+priv enum KeywordFlag { Plain, Keyword }
+
+@derive(Copy)
+priv enum WsConsume { Skip, Consume }
+
+@derive(Copy)
+priv enum WsComment { Absent, Seen }
+
+@derive(Copy)
+priv enum WsEof { Active, AtEof }
+
+@derive(Copy)
+priv enum LexMatch { Miss, Hit }
+
+@derive(Copy)
+priv enum BomMode { Keep, Skip }
+
+@derive(Eq)
+priv enum LangProbe {
+    Ok { abi: u32, symbols: u32, states: u32 },
+    Err(str),
+}
+
+priv struct FmtPair { priv sexp: std.bytes.Bytes, priv pts: std.bytes.Bytes }
+
+priv struct FmtBufs { priv a: FmtPair, priv b: FmtPair }
+
+priv const META_VIS_NAMED: u8 = META_VISIBLE | META_NAMED
+
+priv const HDR_VERSION: u64 = 4
+priv const HDR_ABI: u64 = 8
+priv const HDR_SYMBOLS: u64 = 12
+priv const HDR_ALIASES: u64 = 16
+priv const HDR_TOKENS: u64 = 20
+priv const HDR_EXT_TOKENS: u64 = 24
+priv const HDR_EXT_STATES: u64 = 28
+priv const HDR_STATES: u64 = 32
+priv const HDR_LARGE_STATES: u64 = 36
+priv const HDR_FIELDS: u64 = 40
+priv const HDR_PROD_IDS: u64 = 44
+priv const HDR_MAX_ALIAS: u64 = 48
+priv const HDR_LEX_STATES: u64 = 52
+priv const HDR_LEX_ASCII: u64 = 56
+priv const HDR_LEX_RANGES: u64 = 60
+priv const HDR_KW_STATES: u64 = 64
+priv const HDR_KW_ASCII: u64 = 68
+priv const HDR_KW_CAPTURE: u64 = 76
+priv const HDR_ACTION_ENTRIES: u64 = 88
+priv const HDR_ACTION_ITEMS: u64 = 92
+priv const HDR_FME: u64 = 96
+priv const HDR_SMALL_LEN: u64 = 100
+priv const HDR_RLE_LEN: u64 = 104
+priv const HDR_FLAGS: u64 = 108
+
+@budget(max_heap_allocs: 0)
+priv fn budget_point_add(a: Point, b: Point) -> Point { point_add(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_point_sub(a: Point, b: Point) -> Point { point_sub(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_point_sat_sub(ab: u32, a: Point, bb: u32, b: Point) -> Point { point_sat_sub(ab, a, bb, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_point_for_offset(src: [u8], offset: u32) -> Point { point_for_offset(src, offset) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_decode_utf8(src: [u8], pos: u64) -> Utf8Char { decode_utf8(src, pos) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_sat_add_i32(a: i32, b: i32) -> i32 { sat_add_i32(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_sat_sub_i32(a: i32, b: i32) -> i32 { sat_sub_i32(a, b) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_dfa_range_action(dfa: LexDfa, ls: LexState, cp: u32) -> u16 { dfa_range_action(dfa, ls, cp) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_js_ext_valid_mask(lang: Language, st: u16) -> u8 { js_ext_valid_mask(lang, st) }
+
+@budget(max_heap_allocs: 0)
+priv fn budget_lang_next_state(lang: Language, state: u16, sym: u16) -> u16 { lang_next_state(lang, state, sym) }
+
+// Shared .bstb builders and helpers
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn push_len_strs(mut out: std.bytes.Bytes, xs: [str]) { for s in xs { push_len_str(mut out, s) } }
+
+priv fn push_u16s(mut out: std.bytes.Bytes, xs: [u16]) { for x in xs { out.push_u16_le(x) } }
+
+priv fn push_u32s(mut out: std.bytes.Bytes, xs: [u32]) { for x in xs { out.push_u32_le(x) } }
+
+priv fn push_action_entry(mut out: std.bytes.Bytes, start: u32, count: u8, reusable: u8) {
+    out.push_u32_le(start)
+    out.push_bytes([count, reusable, 0, 0])
+}
+
+priv fn push_entries(mut out: std.bytes.Bytes, rows: [(u32, u8, u8)]) { for (s, c, r) in rows { push_action_entry(mut out, s, c, r) } }
+
+priv fn push_single_entries(mut out: std.bytes.Bytes, count: u32, reusable: u8) {
+    push_action_entry(mut out, 0, 0, 0)
+    for ai in 0..count { push_action_entry(mut out, ai, 1, reusable) }
+}
+
+priv fn push_shift(mut out: std.bytes.Bytes, state: u16) {
+    out.push_bytes([WIRE_SHIFT, 0])
+    push_u16s(mut out, [state, 0, 0])
+}
+
+priv fn push_reduce(mut out: std.bytes.Bytes, sym: u16, cc: u8, prod_id: u16, dp_raw: u16) {
+    out.push_bytes([WIRE_REDUCE, cc])
+    push_u16s(mut out, [sym, prod_id, dp_raw])
+}
+
+priv fn push_accept(mut out: std.bytes.Bytes) {
+    out.push_bytes([WIRE_ACCEPT, 0])
+    push_u16s(mut out, [0u16, 0, 0])
+}
+
+priv fn push_zero_lex_modes(mut out: std.bytes.Bytes, count: u32) { for _ in 0..count { push_u16s(mut out, [0u16, 0, 0]) } }
+
+priv fn push_lex_state(mut out: std.bytes.Bytes, acc: u16, eof: u16, na: u16, rs: u32, rl: u32, as0: u32, al: u32) {
+    push_u16s(mut out, [acc, eof, na, 0])
+    push_u32s(mut out, [rs, rl, as0, al])
+}
+
+priv fn push_eof_lex(mut out: std.bytes.Bytes) { push_lex_state(mut out, SYM_EOF, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0) }
+
+priv fn push_lex_states(mut out: std.bytes.Bytes, rows: [(u16, u16, u16, u32, u32, u32, u32)]) { for (acc, eof, na, rs, rl, as0, al) in rows { push_lex_state(mut out, acc, eof, na, rs, rl, as0, al) } }
+
+priv fn push_ascii_runs(mut out: std.bytes.Bytes, runs: [(u8, u8, u16)]) {
+    for (lo, hi, act) in runs {
+        out.push_bytes([lo, hi])
+        out.push_u16_le(act)
+    }
+}
+
+priv fn push_lex_range(mut out: std.bytes.Bytes, lo: u32, hi: u32, act: u16) {
+    push_u32s(mut out, [lo, hi])
+    push_u16s(mut out, [act, 0])
+}
+
+priv fn push_rle_zeros(mut out: std.bytes.Bytes, cells: [u16]) -> u32 {
+    let words: u32 = 0
+    let i: u64 = 0
+    while i < cells.len() {
+        if cells[i] == 0 {
+            let cnt: u16 = 0
+            while i < cells.len() && cells[i] == 0 && cnt < std.u16.MAX {
+                cnt += 1
+                i += 1
+            }
+            push_u16s(mut out, [0u16, cnt])
+            words += 2
+        } else {
+            out.push_u16_le(cells[i])
+            words += 1
+            i += 1
+        }
+    }
+    words
+}
+
+priv fn new_header(abi: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(BSTB_HEADER_BYTES)
+    out.push_str("BSTB")
+    push_u32s(mut out, [BSTB_VERSION, abi])
+    out.resize(BSTB_HEADER_BYTES, 0)
+    out
+}
+
+priv fn set_u32s(pairs: [(u64, u32)], mut out: std.bytes.Bytes) { for (off, v) in pairs { out.put_u32_le(off, v) } }
+
+priv fn set_counts(syms: u32, toks: u32, st: u32, lst: u32, ls: u32, ae: u32, mut out: std.bytes.Bytes) {
+    set_u32s([(HDR_SYMBOLS, syms), (HDR_TOKENS, toks), (HDR_STATES, st), (HDR_LARGE_STATES, lst), (HDR_LEX_STATES, ls), (HDR_ACTION_ENTRIES, ae)], mut out)
+}
+
+priv fn start_grammar(name: str, cells: [u16], meta: [u8], names: [str], toks: u32, st: u32, ls: u32, ae: u32, ai: u32) -> std.bytes.Bytes {
+    let out = new_header(15)
+    set_counts(meta.len().to_u32(), toks, st, st, ls, ae, mut out)
+    out.put_u32_le(HDR_ACTION_ITEMS, ai)
+    push_len_str(mut out, name)
+    let rle_len = push_rle_zeros(mut out, cells)
+    out.put_u32_le(HDR_RLE_LEN, rle_len)
+    out.push_bytes(meta)
+    push_len_strs(mut out, names)
+    push_len_str(mut out, "")
+    push_zero_lex_modes(mut out, st)
+    out
+}
+
+priv fn build_empty_grammar(abi: u32, name: str) -> std.bytes.Bytes {
+    let out = start_grammar(name, [0u16, 0], [0u8], ["end"], 1, 2, 1, 1, 0)
+    out.put_u32_le(HDR_ABI, abi)
+    push_action_entry(mut out, 0, 0, 0)
+    push_eof_lex(mut out)
+    out
+}
+
+/// Builds `sum -> num | left:sum '+' right:num` (0=end, 1=num, 2='+', 3=sum).
+/// Under `.Small`, states 2..=5 (plus state 6 sharing state 2's row) use `small_parse_table`.
+/// Under `.ZeroPair`, sets `max_alias_seq_len = 2` with four zero `u16` alias entries.
+priv fn build_sum_grammar(abi: u32, layout: TableLayout, aliases: AliasLayout = .Omitted) -> std.bytes.Bytes {
+    let small = layout is .Small
+    let st: u32 = if small { 7 } else { 6 }
+    let lst: u32 = if small { 2 } else { 6 }
+    let out = new_header(abi)
+    set_counts(4, 3, st, lst, 4, 7, mut out)
+    set_u32s([(HDR_FIELDS, 2u32), (HDR_PROD_IDS, 2), (HDR_LEX_ASCII, 5), (HDR_ACTION_ITEMS, 6), (HDR_FME, 2)], mut out)
+    if small { out.put_u32_le(HDR_SMALL_LEN, SUM_SMALL_TABLE.len().to_u32()) }
+    if aliases is .ZeroPair { out.put_u32_le(HDR_MAX_ALIAS, 2) }
+    push_len_str(mut out, "sum")
+    let rle_len = if small { push_rle_zeros(mut out, SUM_SMALL_CELLS) } else { push_rle_zeros(mut out, SUM_LARGE_CELLS) }
+    out.put_u32_le(HDR_RLE_LEN, rle_len)
+    if small {
+        push_u32s(mut out, SUM_SMALL_MAP)
+        push_u16s(mut out, SUM_SMALL_TABLE)
+    }
+    out.push_bytes([0u8, META_VIS_NAMED, META_VISIBLE, META_VIS_NAMED])
+    push_len_strs(mut out, ["end", "num", "+", "sum", "", "left", "right"])
+    push_u16s(mut out, [0u16, 0, 0, 2])
+    out.push_u16_le(1)
+    out.push_bytes([0u8, 0])
+    out.push_u16_le(2)
+    out.push_bytes([2u8, 0])
+    if aliases is .ZeroPair { push_u16s(mut out, [0, 0, 0, 0]) }
+    push_zero_lex_modes(mut out, st)
+    push_single_entries(mut out, 6, 1)
+    push_shift(mut out, 2)
+    push_reduce(mut out, 3, 1, 0, 0)
+    push_accept(mut out)
+    for s in [4u16, 5] { push_shift(mut out, s) }
+    push_reduce(mut out, 3, 3, 1, 0)
+    push_lex_states(mut out, [(LEX_NO_ACCEPT, 1u16, LEX_NO_TRANS, 0u32, 0u32, 0u32, 5u32), (SYM_EOF, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0), (1, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 4, 1), (2, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0)])
+    push_ascii_runs(mut out, SUM_ASCII_RUNS)
+    out
+}
+
+priv fn build_min_ext_grammar(name: str, tok_name: str) -> std.bytes.Bytes {
+    let out = new_header(15)
+    set_counts(2, 2, 2, 2, 1, 1, mut out)
+    set_u32s([(HDR_EXT_TOKENS, 1u32), (HDR_EXT_STATES, 1), (HDR_RLE_LEN, 2)], mut out)
+    push_len_str(mut out, name)
+    push_u16s(mut out, [0u16, 4])
+    out.push_bytes([0u8, 0])
+    push_len_str(mut out, "end")
+    push_len_str(mut out, tok_name)
+    push_len_str(mut out, "")
+    push_zero_lex_modes(mut out, 2)
+    push_action_entry(mut out, 0, 0, 0)
+    push_eof_lex(mut out)
+    out.push_u16_le(1)
+    out.push_byte(1)
+    out
+}
+
+/// Builds a `steps`-long zero-width GLR chain (0=end, 1=step, 2=alt, 3=doc).
+/// State 1 forks on EOF: `[Reduce(alt, 0) -> dead, Reduce(step, 0) -> 2]`.
+/// States `2..=steps` reduce `step(0)` to `s + 1`; state `steps + 1` reduces `doc(0)` -> accept.
+priv fn build_glr_zero_width_chain(steps: u32) -> std.bytes.Bytes {
+    let acc = steps + 2
+    let st = steps + 4
+    let cells: Vec<u16> = Vec.filled((st * 4).to_u64(), 0)
+    for (idx, v) in [(4u64, 1u16), (5, 2), (6, (steps + 3).to_u16())] { cells[idx] = v }
+    for s in 2..=steps {
+        cells[s.to_u64() * 4] = 2
+        cells[s.to_u64() * 4 + 1] = (s + 1).to_u16()
+    }
+    cells[(steps + 1).to_u64() * 4] = 3
+    cells[(steps + 1).to_u64() * 4 + 3] = acc.to_u16()
+    cells[acc.to_u64() * 4] = 4
+    let out = start_grammar("glrchain", cells.view_of(), [0u8, META_VIS_NAMED, META_VIS_NAMED, META_VIS_NAMED], ["end", "step", "alt", "doc"], 1, st, 1, 5, 5)
+    push_entries(mut out, [(0u32, 0u8, 0u8), (0, 2, 0), (2, 1, 0), (3, 1, 0), (4, 1, 0)])
+    for sym in [2u16, 1, 1, 3] { push_reduce(mut out, sym, 0, 0, 0) }
+    push_accept(mut out)
+    push_eof_lex(mut out)
+    out
+}
+
+/// 4-symbol, 5-state grammar whose GLR shift/reduce conflict merges a zero-width chain
+/// `C --e1--> X --e3--> A --e1--> P --e1--> R` back into `A --e1--> P --e1--> R`.
+priv fn build_gss_merge_cycle_grammar(mode: EofMode) -> std.bytes.Bytes {
+    // Symbols: 0=end, 1=x, 2=e1, 3=e3 (token_count=2, state_count=5).
+    // State 1 on x -> Reduce(e1, 0), goto 2; state 2 on x -> Reduce(e1, 0), goto 3.
+    // State 3 on x -> [Reduce(e3, 0), Shift(4)], goto e3 -> 2.
+    // State 4 on end -> Accept (`.Accept`) or empty (`.Halt`, pauses without clearing GSS).
+    let accept_eof = mode is .Accept
+    let cells: Vec<u16> = Vec.filled(20, 0)
+    for (idx, val) in [(5u64, 1u16), (6, 2), (9, 1), (10, 3), (13, 2), (15, 2)] { cells[idx] = val }
+    if accept_eof { cells[16] = 3 }
+    let n_act: u32 = if accept_eof { 4 } else { 3 }
+    let out = start_grammar("gsscyc", cells.view_of(), [0u8, META_VIS_NAMED, META_VIS_NAMED, META_VIS_NAMED], ["end", "x", "e1", "e3"], 2, 5, 2, n_act, n_act)
+    out.put_u32_le(HDR_LEX_ASCII, 1)
+    push_entries(mut out, [(0u32, 0u8, 0u8), (0, 1, 0), (1, 2, 0)])
+    if accept_eof { push_action_entry(mut out, 3, 1, 0) }
+    for sym in [2u16, 3] { push_reduce(mut out, sym, 0, 0, 0) }
+    push_shift(mut out, 4)
+    if accept_eof { push_accept(mut out) }
+    push_lex_state(mut out, SYM_EOF, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 1)
+    push_lex_state(mut out, 1, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0)
+    push_ascii_runs(mut out, [('x', 'x', 1)])
+    out
+}
+
+/// SLR(1) grammar: `doc -> _r`, `_r -> 'a' | _r 'b' | _r '(' _r ')' | '(' _r ')'`.
+/// Symbols: 0=end, 1=a (named), 2=b (named), 3='(' (vis), 4=')' (vis), 5=_r (hidden), 6=doc (named).
+/// Action entries: 0=empty, 1=S2, 2=S3, 3=S7, 4=S8, 5=S9, 6=S11, 7=R(doc,1), 8=R(_r,1), 9=R(_r,2), 10=R(_r,4), 11=R(_r,3), 12=ACC.
+priv fn build_nested_repeat_grammar() -> std.bytes.Bytes {
+    let cells: Vec<u16> = Vec.filled(84, 0)
+    for (st, sym, val) in NREP_CELLS { cells[st * 7 + sym] = val }
+    let out = start_grammar("nrep", cells.view_of(), [0u8, META_VIS_NAMED, META_VIS_NAMED, META_VISIBLE, META_VISIBLE, 0, META_VIS_NAMED], ["end", "a", "b", "(", ")", "_r", "doc"], 5, 12, 6, 13, 12)
+    out.put_u32_le(HDR_LEX_ASCII, 4)
+    push_single_entries(mut out, 12, 1)
+    for st in [2u16, 3, 7, 8, 9, 11] { push_shift(mut out, st) }
+    for (sym, cc) in [(6u16, 1u8), (5, 1), (5, 2), (5, 4), (5, 3)] { push_reduce(mut out, sym, cc, 0, 0) }
+    push_accept(mut out)
+    push_lex_state(mut out, LEX_NO_ACCEPT, 1, LEX_NO_TRANS, 0, 0, 0, 4)
+    push_eof_lex(mut out)
+    for sym in [1u16, 2, 3, 4] { push_lex_state(mut out, sym, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0) }
+    push_ascii_runs(mut out, [('(', '(', 4), (')', ')', 5), ('a', 'a', 2), ('b', 'b', 3)])
+    out
+}
+
+/// Keyword grammar: `doc -> id | if`, `id = [a-z]+`, `if` via `kw_lex`.
+priv fn build_keyword_grammar() -> std.bytes.Bytes {
+    let cells: Vec<u16> = Vec.filled(20, 0)
+    for (idx, val) in [(5u64, 1u16), (6, 2), (7, 4), (8, 3), (12, 3), (16, 4)] { cells[idx] = val }
+    let out = start_grammar("kw", cells.view_of(), [0u8, META_VIS_NAMED, META_VIS_NAMED, META_VIS_NAMED], ["end", "id", "if", "doc"], 3, 5, 3, 5, 4)
+    set_u32s([(HDR_LEX_ASCII, 2u32), (HDR_KW_STATES, 3), (HDR_KW_ASCII, 2), (HDR_KW_CAPTURE, 1)], mut out)
+    push_single_entries(mut out, 4, 1)
+    for s in [2u16, 3] { push_shift(mut out, s) }
+    push_reduce(mut out, 3, 1, 0, 0)
+    push_accept(mut out)
+    push_lex_states(mut out, [(LEX_NO_ACCEPT, 1u16, LEX_NO_TRANS, 0u32, 0u32, 0u32, 1u32), (SYM_EOF, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0), (1, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 1, 1)])
+    push_ascii_runs(mut out, [('a', 'z', 2), ('a', 'z', 2)])
+    push_lex_states(mut out, [(LEX_NO_ACCEPT, LEX_NO_TRANS, LEX_NO_TRANS, 0u32, 0u32, 0u32, 1u32), (LEX_NO_ACCEPT, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 1, 1), (2, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0)])
+    push_ascii_runs(mut out, [('i', 'i', 1), ('f', 'f', 2)])
+    out
+}
+
+priv fn build_alias_eof_lang() -> Language fails { BadTable } {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    lang.symbol_meta[2] = 0
+    lang.production_id_count = 2
+    lang.max_alias_seq_len = 2
+    lang.alias_sequences = std.slice.to_vec([0u16, 0, 1, 0])
+    lang
+}
+
+priv fn extent(pad_row: u32, pad_col: u32, size_row: u32, size_col: u32) -> PointExtent { PointExtent { pad_row, pad_col, size_row, size_col } }
+
+priv fn edit_raw(sb: u32, oe: u32, ne: u32, sp: Point, op: Point, np: Point) -> InputEdit { InputEdit { start_byte: sb, old_end_byte: oe, new_end_byte: ne, start_point: sp, old_end_point: op, new_end_point: np } }
+
+priv fn edit_between(old_src: [u8], new_src: [u8], s: u32, oe: u32, ne: u32) -> InputEdit { edit_raw(s, oe, ne, budget_point_for_offset(old_src, s), budget_point_for_offset(old_src, oe), budget_point_for_offset(new_src, ne)) }
+
+priv fn push_children(mut t: Tree, kids: [u32]) -> u32 {
+    let cs = t.children.len().to_u32()
+    for kid in kids { t.children.push(kid) }
+    cs
+}
+
+priv fn new_node_with(sym: u16, prod: u16, st: u16, kids: [u32], flags: u16, dp: i32, lang: Language, mut t: Tree) -> u32 {
+    let cs = push_children(mut t, kids)
+    tree_new_node(mut t, lang, sym, prod, st, cs, kids.len().to_u32(), flags, dp)
+}
+
+priv fn add_link(target: u32, prev: u32, subtree: u32, tree: Tree, mut g: Gss) { stack_node_add_link(mut g, tree, target, StackLink { node: prev, subtree, is_pending: false }) }
+
+priv fn set_link2(nid: u32, prev: u32, subtree: u32, pos: u32, mut g: Gss) {
+    g.links[nid.to_u64() * MAX_LINK_COUNT + 1] = StackLink { node: prev, subtree, is_pending: false }
+    let sn = g.nodes[nid.to_u64()]
+    sn.link_count = 2
+    sn.pos = pos
+    g.nodes[nid.to_u64()] = sn
+}
+
+priv fn push_active_head(mut g: Gss, node: u32) -> u32 {
+    let idx = g.heads.len().to_u32()
+    g.heads.push(StackHead { node, node_count_at_last_error: 0, last_ext_token: NODE_NONE, lookahead_paused: NODE_NONE, status: STATUS_ACTIVE })
+    idx
+}
+
+priv fn new_fmt_pair(cap: u64) -> FmtPair { FmtPair { sexp: std.bytes.Bytes.with_capacity(cap), pts: std.bytes.Bytes.with_capacity(cap) } }
+
+priv fn new_fmt_bufs(cap: u64) -> FmtBufs { FmtBufs { a: new_fmt_pair(cap), b: new_fmt_pair(cap) } }
+
+priv fn capture_pair(tree: Tree, root: u32, lang: Language, mut pair: FmtPair) {
+    pair.sexp.clear()
+    pair.pts.clear()
+    write_sexp_root(tree, root, lang, mut pair.sexp)
+    write_points_root(tree, root, lang, mut pair.pts)
+}
+
+priv fn sexp_of_root(tree: Tree, root: u32, lang: Language) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_sexp_root(tree, root, lang, mut out)
+    out
+}
+
+priv fn points_of_root(tree: Tree, root: u32, lang: Language) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_points_root(tree, root, lang, mut out)
+    out
+}
+
+priv fn probe_language(data: [u8]) -> LangProbe {
+    match (try load_language(data)) {
+        .Ok(lang) => .Ok { abi: lang.abi_version, symbols: lang.symbol_count, states: lang.state_count },
+        .Err(err) => .Err(err.msg),
+    }
+}
+
+priv fn bad_table_msg(data: [u8]) -> Option<str> { (try load_language(data)).err().map { move err => err.msg } }
+
+priv fn rle_err_msg(data: [u8], rle_len: u64, expected: u64, mut pos: u64) -> Option<str> {
+    (try read_large_table_rle(data, mut pos, rle_len, expected)).err().map { move err => err.msg }
+}
+
+priv fn fnv_mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(std.hash.FNV_PRIME) }
+
+priv fn hash_tree_prefix(tree: Tree, n_nodes: u64, n_children: u64) -> u64 {
+    let h = std.hash.FNV_BASIS
+    h = fnv_mix(fnv_mix(h, n_nodes), n_children)
+    for n in tree.nodes.view_of()[0..n_nodes] {
+        h = fnv_mix(fnv_mix(fnv_mix(fnv_mix(h, n.symbol.to_u64()), n.parse_state.to_u64()), n.first_leaf_sym.to_u64()), n.first_leaf_state.to_u64())
+        h = fnv_mix(fnv_mix(fnv_mix(fnv_mix(h, n.production_id.to_u64()), n.child_count.to_u64()), n.flags.to_u64()), n.repeat_depth.to_u64())
+        h = fnv_mix(fnv_mix(fnv_mix(fnv_mix(h, n.pad_bytes.to_u64()), n.size_bytes.to_u64()), n.lookahead_bytes.to_u64()), n.children_start.to_u64())
+    }
+    for ch in tree.children.view_of()[0..n_children] { h = fnv_mix(h, ch.to_u64()) }
+    h
+}
+
+priv fn tree_max_repeat_depth(tree: Tree, root: u32) -> u16 {
+    if root == NODE_NONE { return 0 }
+    let st: Vec<u32> = Vec.with_capacity(32)
+    st.push(root)
+    let best: u16 = 0
+    while st.len() > 0 {
+        let top = st.len() - 1
+        let n = tree.nodes[st[top].to_u64()]
+        st.truncate(top)
+        best = std.num.max(best, n.repeat_depth)
+        if n.child_count > 0 {
+            let cs = node_children_start(n)
+            for cid in tree.children.view_of()[cs..cs + node_child_count(tree, n).to_u64()] { st.push(cid) }
+        }
+    }
+    best
+}
+
+priv fn stack_graph_has_cycle(g: Gss) -> bool {
+    let n = g.nodes.len()
+    let color: Vec<u8> = Vec.filled(n, 0)
+    let stk_node: Vec<u32> = Vec.new()
+    let stk_idx: Vec<u16> = Vec.new()
+    let start: u64 = 0
+    while start < n {
+        if color[start] == 0 {
+            color[start] = 1
+            stk_node.push(start.to_u32())
+            stk_idx.push(0)
+            while stk_node.len() > 0 {
+                let top = stk_node.len() - 1
+                let u = stk_node[top]
+                let idx = stk_idx[top]
+                if idx < g.nodes[u.to_u64()].link_count {
+                    stk_idx[top] = idx + 1
+                    let v = g.links[u.to_u64() * MAX_LINK_COUNT + idx.to_u64()].node
+                    if v.to_u64() < n {
+                        let c = color[v.to_u64()]
+                        if c == 1 { return true }
+                        if c == 0 {
+                            color[v.to_u64()] = 1
+                            stk_node.push(v)
+                            stk_idx.push(0)
+                        }
+                    }
+                } else {
+                    color[u.to_u64()] = 2
+                    stk_node.truncate(top)
+                    stk_idx.truncate(top)
+                }
+            }
+        }
+        start += 1
+    }
+    false
+}
+
+priv fn ref_point_for_offset(src: [u8], offset: u32) -> Point {
+    let lim = std.num.min(offset.to_u64(), src.len())
+    let row: u32 = 0
+    let col: u32 = 0
+    for b in src[0..lim] {
+        if b == '\n' {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    Point { row, col }
+}
+
+priv fn ref_sat_i32(v: i64) -> i32 { std.num.max(std.i32.MIN.to_i64(), std.num.min(std.i32.MAX.to_i64(), v)).to_i32() }
+
+priv fn is_utf8_cont(b: u8) -> bool { b >= 0x80 && b <= 0xBF }
+
+priv fn ref_decode_utf8(src: [u8], pos: u64) -> Utf8Char {
+    let len = src.len()
+    if pos >= len { return Utf8Char { cp: 0xFFFD, width: 0, valid: false } }
+    let b0 = src[pos]
+    if b0 < 0x80 { return Utf8Char { cp: b0.to_u32(), width: 1, valid: true } }
+    let bad = Utf8Char { cp: 0xFFFD, width: 1, valid: false }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if pos + 1 >= len || !is_utf8_cont(src[pos + 1]) { return bad }
+        return Utf8Char { cp: ((b0 & 0x1F).to_u32() << 6) | (src[pos + 1] & 0x3F).to_u32(), width: 2, valid: true }
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if pos + 2 >= len { return bad }
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) || (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 > 0x9F) { return bad }
+        return Utf8Char { cp: ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32(), width: 3, valid: true }
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if pos + 3 >= len { return bad }
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        let b3 = src[pos + 3]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) || !is_utf8_cont(b3) || (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) { return bad }
+        return Utf8Char { cp: ((b0 & 0x07).to_u32() << 18) | ((b1 & 0x3F).to_u32() << 12) | ((b2 & 0x3F).to_u32() << 6) | (b3 & 0x3F).to_u32(), width: 4, valid: true }
+    }
+    bad
+}
+
+priv fn is_asi_stop(b: u64) -> bool {
+    for sb in JS_ASI_STOPS { if sb.to_u64() == b { return true } }
+    false
+}
+
+priv fn reuse_probe(root: u32, reuse_ext: u32, cur_ext: u32, tree: Tree, lang: Language, mut entry: ActionEntry) -> (u32, u16) {
+    let p = parser_new()
+    p.stack.push(StackSlot { state: 1, pending: false, subtree: NODE_NONE })
+    p.reuse.push(ReuseEntry { node_id: root, child_index: 0, byte_offset: 0 })
+    p.reuse_last_ext = reuse_ext
+    let st: u16 = 1
+    let reused = try_reuse_with_entry(mut p, tree, lang, 0, mut st, cur_ext, false, 0, mut entry)
+    (reused, st)
+}
+
+priv fn assert_point(got: Point, row: u32, col: u32) needs { std.r#test.Asserts } {
+    assert got.row == row
+    assert got.col == col
+}
+
+priv fn assert_point_eq(got: Point, want: Point) needs { std.r#test.Asserts } { assert_point(got, want.row, want.col) }
+
+priv fn assert_utf8(got: Utf8Char, cp: u32, width: u32, kind: Utf8Kind) needs { std.r#test.Asserts } {
+    assert got.valid == (kind is .Valid)
+    assert got.width == width
+    assert got.cp == cp
+}
+
+priv fn assert_bad_table(data: [u8], want: str) needs { std.r#test.Asserts } { assert bad_table_msg(data) == .Some(want.clone()) }
+
+priv fn assert_patch_u8_bad(off: u64, val: u8, want: str, mut buf: std.bytes.Bytes) needs { std.r#test.Asserts } {
+    let prev = buf.byte(off)
+    buf.set(off, val)
+    assert_bad_table(buf.view_of(), want)
+    buf.set(off, prev)
+}
+
+priv fn assert_patch_u16_bad(off: u64, val: u16, want: str, mut buf: std.bytes.Bytes) needs { std.r#test.Asserts } {
+    let prev = std.bytes.load_u16_le(buf.view_of(), off)
+    buf.put_u16_le(off, val)
+    assert_bad_table(buf.view_of(), want)
+    buf.put_u16_le(off, prev)
+}
+
+priv fn assert_patch_u32_bad(off: u64, val: u32, want: str, mut buf: std.bytes.Bytes) needs { std.r#test.Asserts } {
+    let prev = std.bytes.load_u32_le(buf.view_of(), off)
+    buf.put_u32_le(off, val)
+    assert_bad_table(buf.view_of(), want)
+    buf.put_u32_le(off, prev)
+}
+
+priv fn assert_rle_err(words: [u16], rle_len: u64, expected: u64, want: str) needs { std.r#test.Asserts } {
+    let buf = std.bytes.Bytes.with_capacity(words.len() * 2)
+    push_u16s(mut buf, words)
+    let pos: u64 = 0
+    assert rle_err_msg(buf.view_of(), rle_len, expected, mut pos) == .Some(want.clone())
+}
+
+priv fn assert_rle_ok(words: [u16], expected: u64, first: u16, second: u16, last: u16) needs { std.r#test.Asserts } fails { BadTable } {
+    let buf = std.bytes.Bytes.with_capacity(words.len() * 2)
+    push_u16s(mut buf, words)
+    let pos: u64 = 0
+    let out = read_large_table_rle(buf.view_of(), mut pos, words.len(), expected)?
+    assert pos == words.len() * 2
+    assert out.len() == expected
+    assert out.len() >= 2
+    assert out[0] == first
+    assert out[1] == second
+    assert out[out.len() - 1] == last
+}
+
+priv fn assert_rle_padded(words: [u16], expected: u64, mid_idx: u64, mid_val: u16, first: u16, last: u16) needs { std.r#test.Asserts } fails { BadTable } {
+    let buf = std.bytes.Bytes.with_capacity(words.len() * 2 + 4)
+    buf.push_bytes(b"\xaa\xbb")
+    push_u16s(mut buf, words)
+    buf.push_bytes(b"\xcc\xdd")
+    let pos: u64 = 2
+    let out = read_large_table_rle(buf.view_of(), mut pos, words.len(), expected)?
+    assert pos == 2 + words.len() * 2
+    assert out.len() == expected
+    assert out.len() > mid_idx
+    assert out[0] == first
+    assert out[mid_idx] == mid_val
+    assert out[out.len() - 1] == last
+}
+
+priv fn assert_stats(st: TreeStats, visible: u64, named: u64) needs { std.r#test.Asserts } {
+    assert st.visible == visible
+    assert st.named == named
+}
+
+priv fn assert_node_vis(n: Node, vis: NodeVis) needs { std.r#test.Asserts } {
+    assert node_is_visible(n) == !(vis is .Hidden)
+    assert node_is_named(n) == (vis is .Named)
+}
+
+priv fn assert_sexp(tree: Tree, root: u32, lang: Language, want: str) needs { std.r#test.Asserts } { assert std.bytes.eq(sexp_of_root(tree, root, lang).view_of(), want) }
+
+priv fn assert_points(tree: Tree, root: u32, lang: Language, want: str) needs { std.r#test.Asserts } { assert std.bytes.eq(points_of_root(tree, root, lang).view_of(), want) }
+
+priv fn assert_action_entry_empty(e: ActionEntry) needs { std.r#test.Asserts } {
+    assert e.start == 0
+    assert e.count == 0
+    assert e.reusable == 0
+}
+
+priv fn assert_action_entry_eq(got: ActionEntry, want: ActionEntry) needs { std.r#test.Asserts } {
+    assert got.start == want.start
+    assert got.count == want.count
+    assert got.reusable == want.reusable
+}
+
+priv fn assert_js_ws(src: [u8], consume: WsConsume, want_res: u8, want_sc: WsComment, want_eof: WsEof, want_la: Option<u32>, want_line: Option<(u32, u32)>) needs { std.r#test.Asserts } {
+    let sc = false
+    let lex = ext_lexer_start(src, 0)
+    let res = js_scan_ws_and_comments(mut lex, src, mut sc, consume is .Consume)
+    assert res == want_res
+    assert sc == (want_sc is .Seen)
+    assert lex.at_eof == (want_eof is .AtEof)
+    if want_la is .Some(la) { assert lex.lookahead == la }
+    if want_line is .Some(ln) {
+        assert lex.row == ln.0
+        assert lex.line_start == ln.1
+    }
+}
+
+priv fn assert_lex_case(dfa: LexDfa, src: [u8], bom: BomMode, kind: LexMatch, sym: u16, start: u32, end: u32, la: Option<u32>) needs { std.r#test.Asserts } {
+    let r = run_lex_dfa(dfa, src, 0, 0, bom is .Skip)
+    assert r.found == (kind is .Hit)
+    if kind is .Hit { assert r.symbol == sym }
+    assert r.token_start == start
+    assert r.token_end == end
+    if la is .Some(v) { assert r.lookahead_end == v }
+}
+
+priv fn assert_gss_links_unique(g: Gss) needs { std.r#test.Asserts } {
+    let n = g.nodes.len()
+    assert g.links.len() >= n * MAX_LINK_COUNT
+    for u in 0..n {
+        let lc = g.nodes[u].link_count.to_u64()
+        assert lc <= MAX_LINK_COUNT
+        let base = u * MAX_LINK_COUNT
+        for i in 0..lc {
+            let li = g.links[base + i]
+            assert li.node.to_u64() < n
+            let j = i + 1
+            while j < lc {
+                let lj = g.links[base + j]
+                assert li.node != lj.node || li.subtree != lj.subtree
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn assert_prefix_unchanged(tree: Tree, n_nodes: u64, n_children: u64, want_hash: u64) needs { std.r#test.Asserts } {
+    assert tree.nodes.len() >= n_nodes
+    assert tree.children.len() >= n_children
+    assert hash_tree_prefix(tree, n_nodes, n_children) == want_hash
+}
+
+priv fn assert_tree_format_eq(a: Tree, ra: u32, la: Language, b: Tree, rb: u32, lb: Language, mut bufs: FmtBufs) needs { std.r#test.Asserts } {
+    capture_pair(a, ra, la, mut bufs.a)
+    capture_pair(b, rb, lb, mut bufs.b)
+    assert std.bytes.eq(bufs.a.sexp.view_of(), bufs.b.sexp.view_of())
+    assert std.bytes.eq(bufs.a.pts.view_of(), bufs.b.pts.view_of())
+}
+
+priv fn assert_fresh_fallback(tree: Tree, root: u32, reused: u64, lang: Language, want: str) needs { std.r#test.Asserts } {
+    assert root != NODE_NONE
+    assert reused == 0
+    assert_sexp(tree, root, lang, want)
+}
+
+priv fn assert_root_ok(tree: Tree) needs { std.r#test.Asserts } {
+    assert tree.root != NODE_NONE
+    assert !node_has_error(tree.nodes[tree.root.to_u64()])
+}
+
+priv fn assert_size_extent(pe: PointExtent, sr: u32, sc: u32) needs { std.r#test.Asserts } {
+    assert pe.size_row == sr
+    assert pe.size_col == sc
+}
+
+// Data-driven contract tables
+priv const SUM_SMALL_CELLS: [u16; 8] = [0, 0, 0, 0, 0, 1, 0, 3]
+
+priv const SUM_LARGE_CELLS: [u16; 24] = [0, 0, 0, 0, 0, 1, 0, 3, 2, 0, 2, 0, 3, 0, 4, 0, 0, 5, 0, 0, 6, 0, 6, 0]
+
+priv const SUM_SMALL_MAP: [u32; 5] = [0, 5, 12, 16, 0]
+
+priv const SUM_SMALL_TABLE: [u16; 21] = [1, 2, 2, 0, 2, 2, 3, 1, 0, 4, 1, 2, 1, 5, 1, 1, 1, 6, 2, 0, 2]
+
+priv const SUM_ASCII_RUNS: [(u8, u8, u16); 5] = [('\t', '\n', LEX_SKIP_FLAG), ('\r', '\r', LEX_SKIP_FLAG), (' ', ' ', LEX_SKIP_FLAG), ('+', '+', 3), ('0', '9', 2)]
+
+/// Sparse `(state, sym, value)` triples for `build_nested_repeat_grammar` (states 1..=11, symbols 0..=6).
+/// Terminals 0..=4 (0=end, 1=a, 2=b, 3='(', 4=')') store action IDs (0=empty, 1..=6 shift, 7..=11 reduce, 12=ACC); nonterminals 5..=6 (5=_r, 6=doc) store goto states.
+priv const NREP_CELLS: [(u64, u64, u16); 36] = [
+    (1, 1, 1), (1, 3, 2), (1, 5, 4), (1, 6, 5), (2, 0, 8), (2, 2, 8), (2, 3, 8), (2, 4, 8),
+    (3, 1, 1), (3, 3, 2), (3, 5, 6), (4, 0, 7), (4, 2, 3), (4, 3, 4), (5, 0, 12),
+    (6, 2, 3), (6, 3, 4), (6, 4, 5), (7, 0, 9), (7, 2, 9), (7, 3, 9), (7, 4, 9),
+    (8, 1, 1), (8, 3, 2), (8, 5, 10), (9, 0, 11), (9, 2, 11), (9, 3, 11), (9, 4, 11),
+    (10, 2, 3), (10, 3, 4), (10, 4, 6), (11, 0, 10), (11, 2, 10), (11, 3, 10), (11, 4, 10),
+]
+
+priv const POINT_BASIC_OFFSETS: [(u32, u32, u32); 6] = [(0, 0, 0), (2, 0, 2), (3, 1, 0), (6, 1, 3), (7, 2, 0), (999, 2, 1)]
+
+priv const POINT_OFFSET_SAMPLES: [str; 3] = [
+    "0123456789abcdefghijklmnopqrstuvwxyzABCD",
+    "0123456789abcde\n\n0123456789abcde\n01234",
+    "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nabcdefghijklmnop\n",
+]
+
+priv const POINT_OFFSETS: [u32; 11] = [0, 15, 16, 17, 31, 32, 33, 39, 40, 41, 999]
+
+priv const SAT_ADD_CASES: [(i32, i32, i32); 5] = [(std.i32.MAX, 1, std.i32.MAX), (std.i32.MAX, 0, std.i32.MAX), (std.i32.MIN, -1, std.i32.MIN), (std.i32.MIN, 0, std.i32.MIN), (10, -3, 7)]
+
+priv const SAT_SUB_CASES: [(i32, i32, i32); 6] = [(0, std.i32.MIN, std.i32.MAX), (std.i32.MIN, 1, std.i32.MIN), (std.i32.MAX, -1, std.i32.MAX), (std.i32.MAX, std.i32.MAX, 0), (std.i32.MIN, std.i32.MIN, 0), (10, 3, 7)]
+
+priv const UTF8_VALID_CASES: [(str, u32, u32); 4] = [("A", 'A', 1), ("é", 0xE9, 2), ("€", 0x20AC, 3), ("😀", 0x1F600, 4)]
+
+priv const UTF8_EOF_EMPTY: [u64; 3] = [0, 1, std.u64.MAX]
+
+priv const UTF8_EOF_ABC: [u64; 4] = [3, 4, 100, std.u64.MAX]
+
+priv const BAD_HEADER_U32_CASES: [(u64, u32, str); 7] = [
+    (HDR_VERSION, 1, "unsupported BSTB format version (expected v2)"),
+    (HDR_ABI, 13, "unsupported tree-sitter ABI version"),
+    (HDR_ABI, 16, "unsupported tree-sitter ABI version"),
+    (HDR_SYMBOLS, 0, "invalid symbol_count or token_count"),
+    (HDR_STATES, 1, "invalid state_count"),
+    (HDR_ACTION_ENTRIES, 0, "action_entry_count must be positive"),
+    (HDR_FLAGS, 2, "unknown BSTB header flags"),
+]
+
+priv const BAD_EMPTY_RLE_CASES: [(u16, str); 3] = [
+    (0, "invalid zero run length in large_table"),
+    (5, "invalid zero run length in large_table"),
+    (1, "large_table RLE length mismatch"),
+]
+
+priv const BAD_TABLE_CELL_CASES: [(u64, u16, str); 4] = [
+    (121, 99, "parse table action entry id out of bounds"),
+    (127, 99, "parse table goto state out of bounds"),
+    (151, 99, "parse table action entry id out of bounds"),
+    (155, 99, "small_parse_table symbol out of bounds"),
+]
+
+priv const LANG_LOOKUP_OK: [(u16, u16, u16); 4] = [(1, 1, 1), (1, 3, 3), (2, 0, 2), (6, 2, 2)]
+
+priv const LANG_LOOKUP_OOB: [(u16, u16); 10] = [(0, 5), (1, 4), (2, 4), (7, 0), (7, 4), (65534, 0), (std.u16.MAX, 0), (1, std.u16.MAX), (2, std.u16.MAX), (std.u16.MAX, std.u16.MAX)]
+
+priv const LANG_ACTION_OOB: [(u16, u16); 5] = [(7, 0), (std.u16.MAX, 1), (1, 3), (1, 4), (1, std.u16.MAX)]
+
+priv const BAD_DFA_RANGES: [(u32, u32); 6] = [(0, 2), (1, 1), (10, 1), (std.u32.MAX, 0), (std.u32.MAX, 1), (std.u32.MAX, std.u32.MAX)]
+
+priv const JS_ASI_STOPS: [u8; 16] = ['`', ',', ':', ';', '*', '%', '>', '<', '=', '[', '(', '?', '^', '|', '&', '/']
+
+priv const KW_PARSE_CASES: [(str, str, KeywordFlag); 3] = [("if", "(doc (if))", .Keyword), ("iff", "(doc (id))", .Plain), ("foo", "(doc (id))", .Plain)]
+
+priv const I32_EDGE_POOL: [i32; 9] = [std.i32.MIN, std.i32.MIN + 1, -100, -1, 0, 1, 100, std.i32.MAX - 1, std.i32.MAX]
+
+// Points, saturation math, and UTF-8 decoding
+test "point math and saturating i32 helpers match exact bounds" {
+    assert_point(point_zero(), 0, 0)
+    assert_point(budget_point_add(Point { row: 2, col: 3 }, Point { row: 0, col: 4 }), 2, 7)
+    assert_point(budget_point_add(Point { row: 2, col: 9 }, Point { row: 1, col: 4 }), 3, 4)
+    assert_point(budget_point_sub(Point { row: 2, col: 7 }, Point { row: 2, col: 3 }), 0, 4)
+    assert_point(budget_point_sub(Point { row: 2, col: 3 }, Point { row: 2, col: 9 }), 0, 0)
+    assert_point(budget_point_sub(Point { row: 5, col: 2 }, Point { row: 2, col: 9 }), 3, 2)
+    assert_point(budget_point_sat_sub(10, Point { row: 1, col: 2 }, 10, Point { row: 0, col: 1 }), 0, 0)
+    assert_point(budget_point_sat_sub(12, Point { row: 1, col: 5 }, 10, Point { row: 1, col: 3 }), 0, 2)
+    for (a, b, want) in SAT_ADD_CASES { assert budget_sat_add_i32(a, b) == want }
+    for (a, b, want) in SAT_SUB_CASES { assert budget_sat_sub_i32(a, b) == want }
+}
+
+test "point_for_offset matches scalar reference across newline edges, 16-byte cutoff, and clamping" {
+    let src = "ab\ncde\nf"
+    for (off, row, col) in POINT_BASIC_OFFSETS { assert_point(budget_point_for_offset(src, off), row, col) }
+    for sample in POINT_OFFSET_SAMPLES {
+        for off in POINT_OFFSETS { assert_point_eq(budget_point_for_offset(sample, off), ref_point_for_offset(sample, off)) }
+    }
+}
+
+test "decode_utf8 decodes 1- to 4-byte scalars and returns U+FFFD on invalid bytes or EOF" {
+    for (s, cp, width) in UTF8_VALID_CASES { assert_utf8(budget_decode_utf8(s, 0), cp, width, .Valid) }
+    assert_utf8(budget_decode_utf8("abc", 2), 'c', 1, .Valid)
+    let bad = b"\xC0\xAF\xED\xA0\x80\x80"
+    for pos in [0u64, 2, 5] { assert_utf8(budget_decode_utf8(bad, pos), 0xFFFD, 1, .Invalid) }
+    for pos in UTF8_EOF_EMPTY { assert_utf8(budget_decode_utf8("", pos), 0xFFFD, 0, .Invalid) }
+    for pos in UTF8_EOF_ABC { assert_utf8(budget_decode_utf8("abc", pos), 0xFFFD, 0, .Invalid) }
+}
+
+// .bstb loader validation and RLE table decoding
+test "load_language accepts minimal ABI 14 and 15 tables and rejects malformed headers" {
+    let lang14 = load_language(build_empty_grammar(14, "mini14").view_of())?
+    assert lang14.abi_version == 14
+    assert lang_name_eq(lang14, "mini14")
+    assert !lang_name_eq(lang14, "mini15")
+    let lang15 = load_language(build_empty_grammar(15, "mini15").view_of())?
+    assert lang15.abi_version == 15
+    assert lang_name_eq(lang15, "mini15")
+    assert lang15.has_dense_all
+    assert !lang15.has_dyn_prec
+    assert_bad_table(std.bytes.Bytes.new().view_of(), "file too short for BSTB header")
+    let base = build_empty_grammar(15, "ok")
+    assert_bad_table(base.view_range(0, BSTB_HEADER_BYTES - 1), "file too short for BSTB header")
+    assert_patch_u8_bad(3, 'X', "invalid BSTB magic", mut base)
+    for (off, val, want) in BAD_HEADER_U32_CASES { assert_patch_u32_bad(off, val, want, mut base) }
+    base.push_byte(0)
+    assert_bad_table(base.view_of(), "trailing bytes after BSTB table")
+}
+
+test "load_language rejects RLE size bombs, expansion mismatch, and malformed zero runs" {
+    let bomb = new_header(15)
+    set_counts(20_000, 1, 1_024, 1_024, 0, 1, mut bomb)
+    assert_bad_table(bomb.view_of(), "large_table exceeds size limit")
+    let under = new_header(15)
+    set_counts(10_000, 1, 7, 7, 0, 1, mut under)
+    under.put_u32_le(HDR_RLE_LEN, 2)
+    push_len_str(mut under, "")
+    push_u16s(mut under, [0u16, std.u16.MAX])
+    let under_len = under.len()
+    under.resize(under_len + 32_000, 0)
+    assert_bad_table(under.view_of(), "large_table RLE cannot expand to expected length")
+
+    // RLE starts at 112 + 2 + 1 = 115; zero-run count is at 117..119.
+    let base = build_empty_grammar(15, "a")
+    for (cnt, want) in BAD_EMPTY_RLE_CASES { assert_patch_u16_bad(117, cnt, want, mut base) }
+}
+
+test "load_language rejects empty non-EOF start accept, bad ASCII runs, and touching Unicode ranges" {
+    let sum = build_sum_grammar(15, .Large)
+    let total = sum.len()
+    assert total >= 116
+    let runs_off = total - 20
+    assert_patch_u16_bad(runs_off - 96, 1, "lex_mode start state accepts empty non-EOF token", mut sum)
+    assert_patch_u8_bad(runs_off + 4, '\n', "lex_state ascii runs must be strictly increasing and non-overlapping", mut sum)
+    assert_patch_u8_bad(runs_off + 17, 128, "invalid ascii run bounds", mut sum)
+    let bad_uni = start_grammar("u", [0u16, 0], [0u8], ["end"], 1, 2, 1, 1, 0)
+    bad_uni.put_u32_le(HDR_LEX_RANGES, 2)
+    push_action_entry(mut bad_uni, 0, 0, 0)
+    push_lex_state(mut bad_uni, SYM_EOF, LEX_NO_TRANS, LEX_USE_RANGES, 0, 2, 0, 0)
+    push_lex_range(mut bad_uni, 200, 300, 0)
+    push_lex_range(mut bad_uni, 300, 400, 0)
+    assert_bad_table(bad_uni.view_of(), "lex_state unicode ranges must be strictly increasing and non-overlapping")
+}
+
+test "load_language validates small_parse_table rows, cell bounds, lexer targets, aliases, and external headers" {
+    // Header 112 + name 5 + RLE 12 = 129; state 3 small_map entry sits at 133.
+    let small = build_sum_grammar(15, .Small)
+    assert_patch_u32_bad(133, 1, "overlapping small_parse_table rows", mut small)
+    assert_patch_u32_bad(133, 999, "small_parse_table_map index out of bounds", mut small)
+    for (off, val, want) in BAD_TABLE_CELL_CASES { assert_patch_u16_bad(off, val, want, mut small) }
+    small.put_u16_le(151, 99)
+    small.put_u16_le(155, 3)
+    assert_bad_table(small.view_of(), "parse table goto state out of bounds")
+    let large = build_sum_grammar(15, .Large)
+    let lex_off = large.len() - 2
+    assert_patch_u16_bad(lex_off, 99, "lexer transition targets out-of-range state", mut large)
+    let bad_ext = build_empty_grammar(15, "javascript")
+    assert_patch_u32_bad(HDR_EXT_TOKENS, 1, "external_token_count > 0 without external_lex_state_count", mut bad_ext)
+
+    // All-zero alias_sequences collapse max_alias_seq_len to 0; out-of-bounds alias is rejected.
+    let za = new_header(15)
+    set_counts(1, 1, 2, 2, 1, 1, mut za)
+    set_u32s([(HDR_PROD_IDS, 1u32), (HDR_MAX_ALIAS, 2), (HDR_RLE_LEN, 2)], mut za)
+    push_len_str(mut za, "za")
+    push_u16s(mut za, [0u16, 2])
+    za.push_byte(0)
+    push_len_strs(mut za, ["end", ""])
+    push_u16s(mut za, [0u16, 0])
+    let alias_off = za.len()
+    push_u16s(mut za, [0u16, 0])
+    push_zero_lex_modes(mut za, 2)
+    push_action_entry(mut za, 0, 0, 0)
+    push_eof_lex(mut za)
+    let za_lang = load_language(za.view_of())?
+    assert za_lang.max_alias_seq_len == 0
+    assert za_lang.alias_sequences.len() == 0
+    assert za_lang.prod_has_alias.len() == 0
+    assert_patch_u16_bad(alias_off + 2, 1, "alias_sequence symbol out of bounds", mut za)
+}
+
+test "read_large_table_rle crosses single-pass and two-pass boundary and rejects malformed streams" {
+    let empty_rle = std.bytes.Bytes.new()
+    let p0: u64 = 0
+    let z_out = read_large_table_rle(empty_rle.view_of(), mut p0, 0, 0)?
+    assert p0 == 0
+    assert z_out.len() == 0
+    assert rle_err_msg(empty_rle.view_of(), 0, 1, mut p0) == .Some("large_table RLE cannot expand to expected length")
+    assert p0 == 0
+    assert_rle_ok([0u16, 4104], 4104, 0, 0, 0)?
+    assert_rle_err([0u16, 4104], 2, 4105, "large_table RLE length mismatch")
+    assert_rle_ok([0u16, 4105], 4105, 0, 0, 0)?
+    assert_rle_err([0u16, 4105], 2, 4104, "invalid zero run length in large_table")
+    assert_rle_ok([7u16, 0, 4110, 9], 4112, 7, 0, 9)?
+    assert_rle_ok([7u16, 0, 4111, 9], 4113, 7, 0, 9)?
+    assert_rle_err([7u16, 0, 4111, 9], 4, 5000, "large_table RLE length mismatch")
+    assert_rle_ok([7u16, 0, 4998, 9], 5000, 7, 0, 9)?
+    assert_rle_err([0u16], 1, 1, "truncated zero run in large_table")
+    assert_rle_err([0u16, 10, 0], 3, 5000, "truncated zero run in large_table")
+    assert_rle_err([0u16, 0], 2, 4, "invalid zero run length in large_table")
+    assert_rle_err([0u16, 0], 2, 5000, "invalid zero run length in large_table")
+    assert_rle_err([0u16, 5000, 3], 3, 5000, "large_table RLE overflows expected length")
+    assert_rle_err([1u16, 2], 2, 1, "large_table RLE overflows expected length")
+    assert_rle_err([7u16, 0, 4998, 9], 4, 4999, "large_table RLE overflows expected length")
+    assert_rle_err([7u16, 0, 4998, 9], 4, 5001, "large_table RLE length mismatch")
+    assert_rle_padded([5u16, 0, 3, 8], 5, 2, 0, 5, 8)?
+    assert_rle_padded([5u16, 0, 4111, 8], 4113, 4111, 0, 5, 8)?
+    let short_buf = std.bytes.Bytes.with_capacity(10)
+    short_buf.push_bytes(b"\xaa\xbb")
+    push_u16s(mut short_buf, [5u16, 0, 3, 8])
+    let pt: u64 = 2
+    assert rle_err_msg(short_buf.view_range(0, 9), 4, 5, mut pt) == .Some("unexpected EOF in BSTB table")
+    assert pt == 2
+}
+
+// DFA lexer, js external scanner, and descriptor bounds
+test "table lookup, dfa_range_action, and lang_ext_valid guard descriptor bounds" {
+    let lang = load_language(build_sum_grammar(15, .Small).view_of())?
+    assert lang.has_dense_all
+    assert lang.state_count == 7
+    assert lang.large_state_count == 2
+    assert lang.symbol_count == 4
+    assert lang.token_count == 3
+    for dense in [true, false] {
+        lang.has_dense_all = dense
+        for (st, sym, want) in LANG_LOOKUP_OK { assert lang_lookup(lang, st, sym) == want }
+        assert lang_action_entry(lang, 1, 1).count == 1
+        assert lang_has_actions(lang, 1, 1)
+        assert budget_lang_next_state(lang, 1, 1) == 2
+        assert budget_lang_next_state(lang, 1, 3) == 3
+        for (st, sym) in LANG_LOOKUP_OOB { assert lang_lookup(lang, st, sym) == 0 }
+        for (st, sym) in LANG_ACTION_OOB {
+            assert_action_entry_empty(lang_action_entry(lang, st, sym))
+            assert !lang_has_actions(lang, st, sym)
+        }
+    }
+    let ranges: Vec<LexRange> = [LexRange { lo: 0x100, hi: 0x1FF, action: 7 }]
+    let dfa = LexDfa { state_count: 1, states: Vec.new(), accept: Vec.new(), ascii: Vec.new(), ranges: move ranges }
+    let ok = LexState { accept_symbol: LEX_NO_ACCEPT, eof_action: LEX_NO_TRANS, non_ascii_default: LEX_USE_RANGES, range_start: 0, range_len: 1 }
+    for (cp, want) in [(0xFFu32, LEX_NO_TRANS), (0x100, 7), (0x150, 7), (0x1FF, 7), (0x200, LEX_NO_TRANS)] {
+        assert budget_dfa_range_action(dfa, ok, cp) == want
+    }
+    for (rs, rl) in BAD_DFA_RANGES {
+        let bad = LexState { accept_symbol: LEX_NO_ACCEPT, eof_action: LEX_NO_TRANS, non_ascii_default: LEX_USE_RANGES, range_start: rs, range_len: rl }
+        assert budget_dfa_range_action(dfa, bad, 0x150) == LEX_NO_TRANS
+    }
+    let ext_lang = load_language(build_empty_grammar(15, "extbounds").view_of())?
+    ext_lang.external_token_count = 4
+    ext_lang.external_lex_state_count = 4
+    ext_lang.ext_states = std.slice.to_vec([0u8, 1, 0])
+    assert lang_ext_valid(ext_lang, 0, 1)
+    for (st, ti) in [(0u16, 2u16), (0, 3), (1, 0)] { assert !lang_ext_valid(ext_lang, st, ti) }
+    ext_lang.external_token_count = std.u32.MAX
+    ext_lang.external_lex_state_count = std.u32.MAX
+    assert !lang_ext_valid(ext_lang, std.u16.MAX, std.u16.MAX)
+}
+
+test "run_lex_dfa handles whitespace newlines, invalid UTF-8 lookahead, BOM skipping, and lang_next_state" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let lr_nl = run_lex_dfa(lang.main_lex, "\n\n42", 0, 0, false)
+    assert lr_nl.found
+    assert lr_nl.symbol == 1
+    assert lr_nl.pe.pad_row == 2
+    assert lr_nl.pe.size_col == 2
+    assert_lex_case(lang.main_lex, "  ", .Keep, .Hit, SYM_EOF, 2, 2, .None)
+    assert_lex_case(lang.main_lex, "é", .Keep, .Miss, 0, 0, 0, .Some(1))
+    assert_lex_case(lang.main_lex, b"\xff", .Keep, .Miss, 0, 0, 0, .Some(5))
+    assert_lex_case(lang.main_lex, b"\xc3", .Keep, .Miss, 0, 0, 0, .Some(5))
+    assert_lex_case(lang.main_lex, b"42\xc3", .Keep, .Hit, 1, 0, 2, .Some(7))
+    assert budget_lang_next_state(lang, 1, 1) == 2
+    assert budget_lang_next_state(lang, 1, 3) == 3
+    let states: Vec<LexState> = [
+        LexState { accept_symbol: LEX_NO_ACCEPT, eof_action: LEX_NO_TRANS, non_ascii_default: 0, range_start: 0, range_len: 0 },
+        LexState { accept_symbol: 1, eof_action: LEX_NO_TRANS, non_ascii_default: LEX_NO_TRANS, range_start: 0, range_len: 0 },
+    ]
+    let ascii: Vec<u16> = Vec.filled(256, LEX_NO_TRANS)
+    ascii['a'] = 1
+    ascii[128 + 'a'] = 1
+    let accept: Vec<u32> = [LEX_NO_ACCEPT.to_u32(), 1]
+    let dfa = LexDfa { state_count: 2, states: move states, accept: move accept, ascii: move ascii, ranges: Vec.new() }
+    assert_lex_case(dfa, b"aa", .Keep, .Hit, 1, 0, 2, .None)
+    assert_lex_case(dfa, b"\xffa", .Keep, .Hit, 1, 0, 2, .None)
+    assert !run_lex_dfa(dfa, b"\xff", 0, 0, false).found
+    assert_lex_case(dfa, b"\xef\xbb\xbfa", .Skip, .Hit, 1, 3, 4, .None)
+    assert_lex_case(dfa, b"a!", .Keep, .Hit, 1, 0, 1, .Some(2))
+    assert_lex_case(dfa, b"!", .Keep, .Miss, 0, 0, 0, .Some(1))
+    let r_inv_dead = run_lex_dfa(dfa, b"\xff!", 0, 0, false)
+    assert !r_inv_dead.found
+    assert r_inv_dead.token_end == 1
+    assert r_inv_dead.lookahead_end == 2
+}
+
+test "read_dfa packs single-hole self-loop stop byte and lex_skip_ascii_1 handles boundaries" {
+    let raw = std.bytes.Bytes.with_capacity(256)
+    push_lex_state(mut raw, LEX_NO_ACCEPT, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 6)
+    push_lex_state(mut raw, LEX_NO_ACCEPT, LEX_NO_TRANS, 1, 0, 0, 6, 3)
+    for (as0, al) in [(9u32, 2u32), (11, 1), (12, 1), (13, 2), (15, 1)] {
+        push_lex_state(mut raw, 2, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, as0, al)
+    }
+    push_lex_state(mut raw, 1, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 16, 0)
+    push_ascii_runs(mut raw, [
+        ('!', '!', 5), ('#', '#', 2), ('$', '$', 4), ('*', '*', 1), ('@', '@', 3), ('~', '~', 6 | LEX_SKIP_FLAG),
+        (1, '*' - 1, 1), ('*', '*', 7), ('*' + 1, 127, 1), (1, '\n' - 1, 2), ('\n' + 1, 127, 2), (1, 126, 3), (1, 127, 4),
+        (1, 'a' - 1, 5), ('b' + 1, 127, 5), (1, 127, 6 | LEX_SKIP_FLAG),
+    ])
+    let pos: u64 = 0
+    let dfa = read_dfa(raw.view_of(), mut pos, 8, 16, 0, 4)?
+    assert dfa.accept.len() == 8
+    for (idx, stop) in [(0u64, 0u32), (1, '*'), (2, '\n'), (3, 127), (4, 128), (5, 0), (6, 0)] {
+        assert (dfa.accept[idx] >> 16) == stop
+    }
+    assert (dfa.accept[1] & std.u16.MAX.to_u32()) == LEX_NO_ACCEPT.to_u32()
+    assert (dfa.accept[2] & std.u16.MAX.to_u32()) == 2
+    let span_cases: [([u8], u16, u32, u32, u32); 6] = [
+        (b"**", 1, 2, 0, 2), (b"*abc*", 1, 5, 0, 5), (b"*0123456789abcdef*", 1, 18, 0, 18),
+        (b"*012345\n89abcdef*trailing", 1, 17, 1, 9), (b"*0123*6789\nbcdefghij", 1, 6, 0, 6),
+        (b"#hello world\nnext123", 2, 12, 0, 12),
+    ]
+    for (src, sym, end, sr, sc) in span_cases {
+        let r = run_lex_dfa(dfa, src, 0, 0, false)
+        assert r.found
+        assert r.symbol == sym
+        assert r.token_end == end
+        assert_size_extent(r.pe, sr, sc)
+    }
+    let r_nul = run_lex_dfa(dfa, b"*0123456789\x0001234567*", 0, 0, false)
+    assert !r_nul.found
+    assert r_nul.end_pos == 11
+    assert_lex_case(dfa, b"*0123456789\xc3\xa90123456789abcdef*", .Keep, .Hit, 1, 0, 30, .None)
+    let r_inv = run_lex_dfa(dfa, b"*\xff0123456789abcdef01*", 0, 0, false)
+    assert r_inv.found
+    assert r_inv.lookahead_end == r_inv.end_pos + 1
+    assert_lex_case(dfa, b"$0123456789abcdef0123456789abcdef", .Keep, .Hit, 2, 0, 33, .None)
+    assert_lex_case(dfa, b"@0123456789\x7f01234567", .Keep, .Hit, 2, 0, 11, .None)
+    assert_lex_case(dfa, b"~0123456789abcdef0123", .Keep, .Hit, 2, 21, 21, .None)
+}
+
+test "ext_scanner_for_lang selects built-in scanners and parser_set_scanner clears on unsupported language" {
+    let plain = load_language(build_empty_grammar(15, "plain").view_of())?
+    assert ext_scanner_is_supported(plain)
+    assert ext_scanner_for_lang(plain).kind is .None
+    let js_asi = load_language(build_min_ext_grammar("javascript", "asi").view_of())?
+    assert ext_scanner_is_supported(js_asi)
+    assert ext_scanner_for_lang(js_asi).kind is .JavaScript
+    assert lang_ext_valid(js_asi, 0, 0)
+    let p = parser_new()
+    assert parser_set_scanner(mut p, js_asi)
+    let py_indent = load_language(build_min_ext_grammar("python", "indent").view_of())?
+    assert !ext_scanner_is_supported(py_indent)
+    assert !parser_set_scanner(mut p, py_indent)
+    let js_ext = load_language(build_min_ext_grammar("javascript", "ext0").view_of())?
+    let py_ext = load_language(build_min_ext_grammar("python", "ext0").view_of())?
+    assert parser_set_scanner(mut p, js_ext)
+    assert p.scanner.kind is .JavaScript
+    let js_lex = ext_lexer_start("", 0)
+    assert ext_scanner_scan(mut p.scanner, js_ext, 0, mut js_lex, "")
+    assert !parser_set_scanner(mut p, py_ext)
+    assert p.scanner.kind is .None
+    let py_lex = ext_lexer_start("", 0)
+    assert !ext_scanner_scan(mut p.scanner, py_ext, 0, mut py_lex, "")
+}
+
+test "js scanner whitespace, comments, ASI stop bitmask, and ext_valid_mask handle edge cases" {
+    assert_js_ws(b"  \t\r\x0b\x0c/*/*///line\xe2\x80\xa8x", .Skip, WS_ACCEPT, .Seen, .Active, .None, .None)
+    assert_js_ws(b"//abc\xe2\x80\xa8z", .Consume, WS_ACCEPT, .Seen, .Active, .Some(0x2028), .None)
+    assert_js_ws(b"/*a\xe2\x80\xa9b*/x", .Skip, WS_ACCEPT, .Seen, .Active, .Some('x'), .None)
+    assert_js_ws(b"/**/x", .Skip, WS_NO_NEWLINE, .Seen, .Active, .Some('x'), .None)
+    assert_js_ws(b"//ab\x00cd", .Consume, WS_ACCEPT, .Seen, .Active, .Some(0), .None)
+    assert_js_ws(b"/*ab\x00*/", .Consume, WS_ACCEPT, .Absent, .Active, .Some(0), .None)
+    assert_js_ws(b"  \n\t\nx", .Consume, WS_ACCEPT, .Absent, .Active, .Some('x'), .Some((2, 5)))
+    assert_js_ws(b"/*a\nb\n*/x", .Skip, WS_ACCEPT, .Seen, .Active, .Some('x'), .Some((2, 6)))
+    assert_js_ws(b"//", .Consume, WS_ACCEPT, .Seen, .AtEof, .Some(0), .None)
+    assert_js_ws(b"/x", .Consume, WS_REJECT, .Absent, .Active, .None, .None)
+    assert_js_ws(b"//a\rb", .Consume, WS_ACCEPT, .Seen, .AtEof, .None, .Some((0, 0)))
+    assert_js_ws(b"/*a\rb*/x", .Skip, WS_NO_NEWLINE, .Seen, .Active, .Some('x'), .Some((0, 0)))
+    assert_js_ws(b"//a\xffb", .Consume, WS_ACCEPT, .Seen, .AtEof, .None, .None)
+    assert_js_ws(b"/*a\xff*/x", .Skip, WS_NO_NEWLINE, .Seen, .Active, .Some('x'), .None)
+    for b in 0..128 {
+        let got = if b < 64 { ((JS_ASI_STOP_LO >> b) & 1) != 0 } else { ((JS_ASI_STOP_HI >> (b - 64)) & 1) != 0 }
+        assert got == is_asi_stop(b)
+    }
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    assert budget_js_ext_valid_mask(lang, 0) == 0
+    lang.external_token_count = 3
+    lang.external_lex_state_count = 1
+    lang.ext_states = std.slice.to_vec([1u8, 0, 1])
+    assert budget_js_ext_valid_mask(lang, 0) == 5
+    assert budget_js_ext_valid_mask(lang, 1) == 0
+    lang.external_token_count = 8
+    lang.ext_states = std.slice.to_vec([1u8, 0, 1, 0, 1, 0, 0, 1])
+    assert budget_js_ext_valid_mask(lang, 0) == (1 | 4 | 16 | 128)
+}
+
+// Trees, ext state, alias-skipping, summarization, and compaction
+test "tree_store_ext_state handles empty, small, and exact u16 max boundary spans" {
+    // pkg/tree_sitter declares no .Ffi; bytes.len() > u16.MAX and ext_blob overflow are enforced by `requires`.
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let tree = tree_new(4, 0, false)
+    assert tree_store_ext_state(mut tree, b"") == NODE_NONE
+    assert tree.ext_spans.len() == 0
+    assert tree.ext_blob.len() == 0
+    assert tree_store_ext_state(mut tree, b"abc") == 0
+    assert tree.ext_spans.len() == 1
+    assert tree.ext_blob.len() == 3
+    assert tree.ext_spans[0].off == 0
+    assert tree.ext_spans[0].len == 3
+    let max_len = std.u16.MAX.to_u64()
+    let max_buf: Vec<u8> = Vec.filled(max_len, 0x5A)
+    max_buf[0] = 0x11
+    max_buf[32767] = 0x77
+    max_buf[max_len - 1] = 0xEE
+    let max_idx = tree_store_ext_state(mut tree, max_buf.view_of())
+    assert max_idx == 1
+    assert tree.ext_spans.len() == 2
+    assert tree.ext_spans[1].off == 3
+    assert tree.ext_spans[1].len == std.u16.MAX
+    assert tree.ext_blob.len() == 3 + max_len
+    assert tree.ext_blob[3] == 0x11
+    assert tree.ext_blob[3 + 32767] == 0x77
+    assert tree.ext_blob[3 + max_len - 1] == 0xEE
+    let leaf = tree_new_leaf(mut tree, lang, 1, 0, 0, 1, 1, extent(0, 0, 0, 1), FLAG_HAS_EXT_TOKEN | FLAG_IS_EXT_LEAF, max_idx)
+    assert tree_ext_span_of(tree, leaf) == max_idx
+    assert tree_ext_state_eq_bytes(tree, leaf, max_buf.view_of())
+    assert !tree_ext_state_eq_bytes(tree, leaf, max_buf.view_of()[0..max_len - 1])
+    max_buf[max_len - 1] = 0xEF
+    assert !tree_ext_state_eq_bytes(tree, leaf, max_buf.view_of())
+    max_buf[max_len - 1] = 0xEE
+    max_buf.push(0)
+    assert max_buf.len() == max_len + 1
+    assert !tree_ext_state_eq_bytes(tree, leaf, max_buf.view_of())
+    tree.root = leaf
+    tree_compact(mut tree, 1)
+    assert tree.ext_spans.len() == 1
+    assert tree.ext_spans[0].off == 0
+    assert tree.ext_spans[0].len == std.u16.MAX
+    assert tree.ext_blob.len() == max_len
+    assert tree_ext_state_eq_bytes(tree, tree.root, max_buf.view_of()[0..max_len])
+}
+
+test "tree_new_node and tree_clone_leaf_symbol guard symbol_meta, leaf_id, and dyn_prec length" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let tree = tree_new(8, 8, true)
+    let pe = extent(0, 0, 0, 1)
+    for bad_id in [0u32, NODE_NONE, 42] { assert tree_clone_leaf_symbol(mut tree, lang, bad_id, 1) == NODE_NONE }
+    assert tree.nodes.len() == 0
+    assert tree.dyn_prec.len() == 0
+    let leaf = tree_new_leaf(mut tree, lang, 1, 0, 0, 1, 1, pe, 0, NODE_NONE)
+    tree.dyn_prec[leaf.to_u64()] = 7
+    assert_node_vis(tree.nodes[leaf.to_u64()], .Named)
+    let cloned_ok = tree_clone_leaf_symbol(mut tree, lang, leaf, 2)
+    assert cloned_ok != NODE_NONE
+    assert tree.nodes.len() == tree.dyn_prec.len()
+    assert node_dyn_prec(tree, cloned_ok) == 7
+    assert_node_vis(tree.nodes[cloned_ok.to_u64()], .Anon)
+    let cloned_oob = tree_clone_leaf_symbol(mut tree, lang, leaf, 4)
+    assert cloned_oob != NODE_NONE
+    assert node_dyn_prec(tree, cloned_oob) == 7
+    assert_node_vis(tree.nodes[cloned_oob.to_u64()], .Hidden)
+    let cloned_max = tree_clone_leaf_symbol(mut tree, lang, leaf, std.u16.MAX)
+    assert cloned_max != NODE_NONE
+    assert !node_is_visible(tree.nodes[cloned_max.to_u64()])
+    let cur_len = tree.nodes.len().to_u32()
+    assert tree_clone_leaf_symbol(mut tree, lang, cur_len, 1) == NODE_NONE
+    for sym in [4u16, 60000] {
+        let nid = tree_new_node(mut tree, lang, sym, 0, 0, 0, 0, 0, 0)
+        assert_node_vis(tree.nodes[nid.to_u64()], .Hidden)
+    }
+    lang.symbol_meta.clear()
+    lang.symbol_count = std.u32.MAX
+    lang.alias_count = std.u32.MAX
+    let l2 = tree_new_leaf(mut tree, lang, 1, 0, 0, 1, 1, pe, 0, NODE_NONE)
+    let c2 = tree_clone_leaf_symbol(mut tree, lang, leaf, 1)
+    let n2 = tree_new_node(mut tree, lang, 1, 0, 0, 0, 0, 0, 0)
+    for id in [l2, c2, n2] { assert_node_vis(tree.nodes[id.to_u64()], .Hidden) }
+    assert (try tree.dyn_prec.pop()).ok() is .Some(_)
+    let n_trunc = tree.nodes.len()
+    let dp_trunc = tree.dyn_prec.len()
+    assert dp_trunc + 1 == n_trunc
+    assert tree_clone_leaf_symbol(mut tree, lang, leaf, 1) == NODE_NONE
+    assert tree.nodes.len() == n_trunc
+    assert tree.dyn_prec.len() == dp_trunc
+    tree.dyn_prec.push(0)
+    tree.dyn_prec.push(0)
+    let n_over = tree.nodes.len()
+    let dp_over = tree.dyn_prec.len()
+    assert dp_over == n_over + 1
+    assert tree_clone_leaf_symbol(mut tree, lang, leaf, 1) == NODE_NONE
+    assert tree.nodes.len() == n_over
+    assert tree.dyn_prec.len() == dp_over
+}
+
+test "tree_new_node fast path preserves flags, masks extras, handles errors, and tracks dep-col and hidden aliases" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let t = tree_new(16, 32, true)
+    let pe0 = extent(0, 0, 0, 2)
+    let l_ok = tree_new_leaf(mut t, lang, 1, 1, 0, 2, 1, pe0, FLAG_DEPENDS_ON_COL | FLAG_FRAGILE_LEFT, NODE_NONE)
+    let l_err = tree_new_leaf(mut t, lang, 1, 1, 0, 2, 0, pe0, FLAG_IS_ERROR, NODE_NONE)
+    let l_nl = tree_new_leaf(mut t, lang, 1, 1, 1, 2, 3, extent(1, 0, 0, 2), 0, NODE_NONE)
+    let l_dep = tree_new_leaf(mut t, lang, 1, 1, 0, 1, 0, extent(0, 0, 0, 1), FLAG_DEPENDS_ON_COL, NODE_NONE)
+    t.dyn_prec[l_ok.to_u64()] = 4
+    let n1 = new_node_with(3, 0, 7, [l_ok], 0, 5, lang, mut t)
+    let snap1 = t.nodes[n1.to_u64()]
+    let want_mask = FLAG_VISIBLE | FLAG_NAMED | FLAG_DEPENDS_ON_COL | FLAG_FRAGILE_LEFT
+    assert (snap1.flags & want_mask) == want_mask
+    assert t.dyn_prec[n1.to_u64()] == 9
+    tree_summarize_node(mut t, lang, n1)
+    assert t.nodes[n1.to_u64()].flags == snap1.flags
+    assert t.nodes[n1.to_u64()].lookahead_bytes == snap1.lookahead_bytes
+    let nm = new_node_with(3, 0, 7, [l_ok], FLAG_IS_MISSING | FLAG_EXTRA, 0, lang, mut t)
+    assert (t.nodes[nm.to_u64()].flags & (FLAG_IS_MISSING | FLAG_HAS_ERROR)) == 0
+    assert (t.nodes[nm.to_u64()].flags & FLAG_EXTRA) != 0
+    let ns = new_node_with(3, 0, 7, [l_ok], FLAG_HAS_NEWLINE, 0, lang, mut t)
+    assert (t.nodes[ns.to_u64()].flags & FLAG_HAS_NEWLINE) == 0
+    let ne = new_node_with(3, 0, 7, [l_err], 0, 0, lang, mut t)
+    assert (t.nodes[ne.to_u64()].flags & FLAG_FRAGILE) == FLAG_FRAGILE
+    assert t.nodes[ne.to_u64()].parse_state == STATE_NONE
+    let nd1 = new_node_with(3, 0, 7, [l_nl, l_dep], 0, 0, lang, mut t)
+    assert (t.nodes[nd1.to_u64()].flags & FLAG_DEPENDS_ON_COL) != 0
+    assert t.nodes[nd1.to_u64()].lookahead_bytes == 2
+    let l_snl = tree_new_leaf(mut t, lang, 1, 1, 0, 2, 0, extent(0, 0, 1, 1), 0, NODE_NONE)
+    let nd2 = new_node_with(3, 0, 7, [l_snl, l_dep], 0, 0, lang, mut t)
+    assert (t.nodes[nd2.to_u64()].flags & FLAG_DEPENDS_ON_COL) == 0
+    lang.symbol_meta[2] = 0
+    lang.symbol_meta[3] = 0
+    lang.production_id_count = 2
+    lang.max_alias_seq_len = 1
+    lang.alias_sequences = std.slice.to_vec([0u16, 1])
+    lang.prod_has_alias = std.slice.to_vec([0u8, 1])
+    assert !prod_aliased(lang, 0)
+    assert prod_aliased(lang, 1)
+    let hid = tree_new_leaf(mut t, lang, 2, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    let nh0 = new_node_with(3, 0, 1, [hid], 0, 0, lang, mut t)
+    let nh1 = new_node_with(3, 1, 1, [hid], 0, 0, lang, mut t)
+    assert hidden_vis_child_count(t, t.nodes[nh0.to_u64()]) == 0
+    assert hidden_vis_child_count(t, t.nodes[nh1.to_u64()]) == 1
+}
+
+test "summarize_into handles newline transitions, dep-col, in-place suffix updates, and relocation" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let t = tree_new(16, 64, false)
+    let pe_sl = extent(0, 0, 0, 2)
+    let pe_nl = extent(0, 0, 2, 3)
+    let a = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 1, pe_sl, 0, NODE_NONE)
+    let b = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 1, pe_sl, FLAG_DEPENDS_ON_COL, NODE_NONE)
+    let c = tree_new_leaf(mut t, lang, 1, 0, 0, 5, 1, pe_nl, 0, NODE_NONE)
+    let d = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 1, pe_sl, FLAG_DEPENDS_ON_COL, NODE_NONE)
+    let h1 = new_node_with(0, 0, 1, [a, c, d], 0, 0, lang, mut t)
+    let n1 = t.nodes[h1.to_u64()]
+    assert !node_depends_on_col(n1)
+    assert (n1.flags & (FLAG_HAS_NEWLINE | FLAG_HAS_VIS_COUNT)) == (FLAG_HAS_NEWLINE | FLAG_HAS_VIS_COUNT)
+    assert hidden_vis_child_count(t, n1) == 3
+    assert_size_extent(node_point_extent(t, n1), 2, 5)
+    let cs2 = push_children(mut t, [b, c])
+    let h2 = tree_new_node(mut t, lang, 0, 0, 1, cs2, 2, 0, 0)
+    assert node_depends_on_col(t.nodes[h2.to_u64()])
+    assert hidden_vis_child_count(t, t.nodes[h2.to_u64()]) == 2
+    let orig_cs2 = t.nodes[h2.to_u64()].children_start
+    t.children[cs2.to_u64()] = h1
+    tree_summarize_node(mut t, lang, h2)
+    let n2 = t.nodes[h2.to_u64()]
+    assert n2.children_start == orig_cs2
+    assert hidden_vis_child_count(t, n2) == 4
+    assert_size_extent(node_point_extent(t, n2), 4, 3)
+    let rt = tree_new(8, 16, false)
+    let pe1 = extent(0, 0, 0, 1)
+    let r_a = tree_new_leaf(mut rt, lang, 1, 1, 0, 1, 1, pe1, 0, NODE_NONE)
+    let r_b = tree_new_leaf(mut rt, lang, 1, 1, 0, 1, 1, pe1, 0, NODE_NONE)
+    let r_cs = push_children(mut rt, [r_a, r_b])
+    let r_par = tree_new_node(mut rt, lang, 3, 0, 1, r_cs, 2, 0, 0)
+    let r_nl = tree_new_leaf(mut rt, lang, 1, 1, 1, 1, 1, extent(1, 0, 0, 1), 0, NODE_NONE)
+    rt.children[r_cs.to_u64() + 1] = r_nl
+    tree_summarize_node(mut rt, lang, r_par)
+    let r_pn = rt.nodes[r_par.to_u64()]
+    assert r_pn.children_start > r_cs
+    assert (r_pn.flags & FLAG_HAS_NEWLINE) != 0
+    assert_size_extent(node_point_extent(rt, r_pn), 1, 1)
+}
+
+test "tree_stats skips aliases on EOF children and counts DAG-shared subtrees per parent edge" {
+    let lang = build_alias_eof_lang()?
+    let tree = tree_new(8, 8, false)
+    let pe = extent(0, 0, 0, 0)
+    let eof_id = tree_new_leaf(mut tree, lang, SYM_EOF, 0, 0, 0, 0, pe, 0, NODE_NONE)
+    let hid_id = tree_new_leaf(mut tree, lang, 2, 0, 0, 0, 0, pe, 0, NODE_NONE)
+    let root_id = new_node_with(3, 1, 0, [eof_id, hid_id], 0, 0, lang, mut tree)
+    tree.root = root_id
+    let work: Vec<u32> = Vec.new()
+    assert_stats(tree_stats(tree, lang), 1, 1)
+    assert tree_visible_child_count_with(tree, lang, tree.root, mut work) == 0
+    lang.alias_sequences[2] = 0
+    lang.alias_sequences[3] = 1
+    assert_stats(tree_stats(tree, lang), 2, 2)
+    assert tree_visible_child_count_with(tree, lang, tree.root, mut work) == 1
+    let sum_lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let p = parser_new()
+    let it = parse_fresh(mut p, sum_lang, "1 + 2 + 3")
+    let old_r = it.root
+    let ied_r = parser_edit_tree(mut p, mut it, old_r, edit_between("1 + 2 + 3", "1 + 2 + 4", 8, 9, 9))
+    let new_r = parse_incremental_from(mut p, mut it, sum_lang, "1 + 2 + 4", ied_r)
+    assert p.last_reused_nodes > 0
+    assert_stats(tree_stats(it, sum_lang), 8, 6)
+    it.root = new_r
+    assert_stats(tree_stats(it, sum_lang), 8, 6)
+    let dag_root = new_node_with(3, 0, 1, [new_r, new_r], 0, 0, sum_lang, mut it)
+    it.root = dag_root
+    assert_stats(tree_stats(it, sum_lang), 17, 13)
+}
+
+test "tree_compact preserves leaf-only and multi-level trees after appending dead leaves" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let dt = tree_new(8, 8, false)
+    let pe1 = extent(0, 0, 0, 1)
+    let leaf_num = tree_new_leaf(mut dt, lang, 1, 1, 0, 1, 1, pe1, 0, NODE_NONE)
+    let leaf_plus = tree_new_leaf(mut dt, lang, 2, 1, 1, 1, 1, extent(1, 0, 0, 1), 0, NODE_NONE)
+    dt.root = leaf_num
+    assert_stats(tree_stats(dt, lang), 1, 1)
+    assert_sexp(dt, leaf_num, lang, "(num)")
+    assert_points(dt, leaf_num, lang, "num 0:0-0:1\n")
+    dt.root = leaf_plus
+    assert_stats(tree_stats(dt, lang), 1, 0)
+    assert_sexp(dt, leaf_plus, lang, "(\"+\")")
+    assert points_of_root(dt, leaf_plus, lang).view_of().len() == 0
+    tree_compact(mut dt, 0)
+    assert dt.nodes.len() == 1
+    assert_sexp(dt, dt.root, lang, "(\"+\")")
+    let p = parser_new()
+    let mt = parse_fresh(mut p, lang, "1 +\n2 + 3")
+    let mt_sexp = sexp_of_root(mt, mt.root, lang)
+    let mt_pts = points_of_root(mt, mt.root, lang)
+    let mt_st = tree_stats(mt, lang)
+    for _ in 0..3 { let _ = tree_new_leaf(mut mt, lang, 1, 1, 0, 1, 1, pe1, 0, NODE_NONE) }
+    tree_compact(mut mt, 0)
+    assert std.bytes.eq(sexp_of_root(mt, mt.root, lang).view_of(), mt_sexp.view_of())
+    assert std.bytes.eq(points_of_root(mt, mt.root, lang).view_of(), mt_pts.view_of())
+    assert_stats(tree_stats(mt, lang), mt_st.visible, mt_st.named)
+}
+
+// GSS version management, cycles, deduplication, and dyn_prec
+test "gss version helpers guard empty and out-of-range version indices" {
+    let g = gss_new()
+    let tree = tree_new(4, 0, false)
+    gss_remove_version(mut g, 0)
+    gss_remove_version(mut g, GSS_NONE)
+    gss_renumber_version(mut g, 0, 1)
+    gss_renumber_version(mut g, 0, 0)
+    gss_swap_versions(mut g, 0, 1)
+    assert !gss_can_merge(g, tree, 0, 0)
+    assert !gss_merge(mut g, tree, 0, 1)
+    gss_push(mut g, tree, 0, NODE_NONE, false, 1)
+    gss_pop_count(mut g, tree, 0, 1)
+    gss_pop_pending(mut g, tree, 0)
+    gss_pop_all(mut g, tree, 0)
+    gss_pause(mut g, 0, NODE_NONE)
+    gss_halt(mut g, 0)
+    assert gss_error_cost(g, 0) == 0
+    assert gss_node_count_since_error(mut g, 0) == 0
+    assert !gss_has_advanced_since_error(g, tree, 0)
+    assert g.heads.len() == 0
+    let n0 = gss_alloc_node(mut g, tree, GSS_NONE, NODE_NONE, false, 1)
+    let n1 = gss_alloc_node(mut g, tree, GSS_NONE, NODE_NONE, false, 2)
+    let n2 = gss_alloc_node(mut g, tree, GSS_NONE, NODE_NONE, false, 3)
+    let _ = push_active_head(mut g, n0)
+    let _ = push_active_head(mut g, n1)
+    for bad in [2u32, GSS_NONE] { gss_remove_version(mut g, bad) }
+    gss_renumber_version(mut g, 2, 0)
+    gss_renumber_version(mut g, 0, 2)
+    gss_renumber_version(mut g, 5, 6)
+    gss_swap_versions(mut g, 0, 2)
+    assert !gss_can_merge(g, tree, 0, 2)
+    assert !gss_merge(mut g, tree, 2, 0)
+    assert g.heads.len() == 2
+    assert g.heads[0].node == n0
+    assert g.heads[1].node == n1
+    gss_remove_version(mut g, 0)
+    assert g.heads.len() == 1
+    assert g.heads[0].node == n1
+    let _ = push_active_head(mut g, n2)
+    gss_renumber_version(mut g, 1, 0)
+    assert g.heads.len() == 1
+    assert g.heads[0].node == n2
+}
+
+test "dyn_prec keeps max on equivalent link upgrades and saturates across tree nodes and GSS links" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let t = tree_new(32, 64, true)
+    let pe0 = extent(0, 0, 0, 1)
+    let sub_hi = tree_new_leaf(mut t, lang, 1, 0, 0, 1, 1, pe0, 0, NODE_NONE)
+    let sub_lo1 = tree_new_leaf(mut t, lang, 2, 0, 0, 1, 1, pe0, 0, NODE_NONE)
+    let sub_lo2 = tree_new_leaf(mut t, lang, 2, 0, 0, 1, 1, pe0, 0, NODE_NONE)
+    let sub_lo3 = tree_new_leaf(mut t, lang, 2, 0, 0, 1, 1, pe0, 0, NODE_NONE)
+    let sub_lo4 = tree_new_leaf(mut t, lang, 2, 0, 0, 1, 1, pe0, 0, NODE_NONE)
+    for (id, dp) in [(sub_hi, 20i32), (sub_lo1, 1), (sub_lo2, 5), (sub_lo3, 25), (sub_lo4, 10)] { t.dyn_prec[id.to_u64()] = dp }
+    let g = gss_new()
+    let prev = gss_alloc_node(mut g, t, GSS_NONE, NODE_NONE, false, 1)
+    let target = gss_alloc_node(mut g, t, prev, sub_hi, false, 2)
+    let slot1 = target.to_u64() * MAX_LINK_COUNT + 1
+    assert g.nodes[target.to_u64()].dyn_prec == 20
+    for (sub, want_sub, want_dp) in [(sub_lo1, sub_lo1, 20i32), (sub_lo2, sub_lo2, 20), (sub_lo3, sub_lo3, 25), (sub_lo4, sub_lo3, 25)] {
+        add_link(target, prev, sub, t, mut g)
+        assert g.nodes[target.to_u64()].link_count == 2
+        assert g.links[slot1].subtree == want_sub
+        assert g.nodes[target.to_u64()].dyn_prec == want_dp
+    }
+    let l_max = tree_new_leaf(mut t, lang, 1, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    let l_min = tree_new_leaf(mut t, lang, 1, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    let l_pos = tree_new_leaf(mut t, lang, 1, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    let l_nl = tree_new_leaf(mut t, lang, 1, 1, 1, 1, 0, extent(1, 0, 0, 1), 0, NODE_NONE)
+    for (id, dp) in [(l_max, std.i32.MAX), (l_min, std.i32.MIN), (l_pos, 100), (l_nl, 50)] { t.dyn_prec[id.to_u64()] = dp }
+    let n1_hi = new_node_with(3, 0, 1, [l_max], 0, 7, lang, mut t)
+    assert node_dyn_prec(t, n1_hi) == std.i32.MAX
+    let n1_lo = new_node_with(3, 0, 1, [l_min], 0, -7, lang, mut t)
+    assert node_dyn_prec(t, n1_lo) == std.i32.MIN
+    let n2_hi = new_node_with(3, 0, 1, [l_max, l_pos], 0, 12, lang, mut t)
+    assert node_dyn_prec(t, n2_hi) == std.i32.MAX
+    let n2_nl = new_node_with(3, 0, 1, [l_max, l_nl], 0, 12, lang, mut t)
+    assert node_dyn_prec(t, n2_nl) == std.i32.MAX
+    let n2_lo = new_node_with(3, 0, 1, [l_min, l_min], 0, -12, lang, mut t)
+    assert node_dyn_prec(t, n2_lo) == std.i32.MIN
+    let gs = gss_new()
+    let base = gss_alloc_node(mut gs, t, GSS_NONE, NODE_NONE, false, 1)
+    let hi = gss_alloc_node(mut gs, t, base, l_max, false, 2)
+    let hi2 = gss_alloc_node(mut gs, t, hi, l_pos, false, 3)
+    let lo = gss_alloc_node(mut gs, t, base, l_min, false, 2)
+    let lo2 = gss_alloc_node(mut gs, t, lo, l_min, false, 3)
+    assert gs.nodes[hi2.to_u64()].dyn_prec == std.i32.MAX
+    assert gs.nodes[lo2.to_u64()].dyn_prec == std.i32.MIN
+    let l_hi_a = tree_new_leaf(mut t, lang, 2, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    let l_hi_b = tree_new_leaf(mut t, lang, 2, 1, 0, 1, 0, pe0, 0, NODE_NONE)
+    t.dyn_prec[l_hi_a.to_u64()] = 1
+    t.dyn_prec[l_hi_b.to_u64()] = 9
+    let tgt = gss_alloc_node(mut gs, t, hi, l_hi_a, false, 4)
+    let alt = gss_alloc_node(mut gs, t, base, l_max, false, 5)
+    let dup = gss_alloc_node(mut gs, t, base, l_max, false, 5)
+    assert gs.nodes[tgt.to_u64()].dyn_prec == std.i32.MAX
+    for (p_id, sub) in [(hi, l_hi_b), (alt, l_pos), (dup, l_pos)] {
+        add_link(tgt, p_id, sub, t, mut gs)
+        assert gs.nodes[tgt.to_u64()].dyn_prec == std.i32.MAX
+    }
+}
+
+test "stack_node_add_link rejects zero-width cycles, inverted positions, and self-merges" {
+    let lang = load_language(build_gss_merge_cycle_grammar(.Accept).view_of())?
+    let tree = tree_new(16, 16, false)
+    let pe0 = extent(0, 0, 0, 0)
+    let e1_a = tree_new_leaf(mut tree, lang, 2, 1, 0, 0, 0, pe0, 0, NODE_NONE)
+    let e1_b = tree_new_leaf(mut tree, lang, 2, 2, 0, 0, 0, pe0, 0, NODE_NONE)
+    let e1_c = tree_new_leaf(mut tree, lang, 2, 2, 0, 0, 0, pe0, 0, NODE_NONE)
+    let e3 = tree_new_leaf(mut tree, lang, 3, 3, 0, 0, 0, pe0, 0, NODE_NONE)
+    let tok_x = tree_new_leaf(mut tree, lang, 1, 3, 0, 1, 1, extent(0, 0, 0, 1), 0, NODE_NONE)
+    let g = gss_new()
+    let r = gss_alloc_node(mut g, tree, GSS_NONE, NODE_NONE, false, 1)
+    let p_node = gss_alloc_node(mut g, tree, r, e1_a, false, 2)
+    let a_node = gss_alloc_node(mut g, tree, p_node, e1_b, false, 3)
+    let x_node = gss_alloc_node(mut g, tree, a_node, e3, false, 2)
+    let c_node = gss_alloc_node(mut g, tree, x_node, e1_c, false, 3)
+    let b1 = gss_alloc_node(mut g, tree, a_node, tok_x, false, 4)
+    let b2 = gss_alloc_node(mut g, tree, c_node, tok_x, false, 4)
+    let _ = push_active_head(mut g, b1)
+    let _ = push_active_head(mut g, b2)
+    assert !gss_can_merge(g, tree, 0, 0)
+    assert !gss_merge(mut g, tree, 0, 0)
+    assert g.heads.len() == 2
+    assert gss_merge(mut g, tree, 0, 1)
+    assert g.heads.len() == 1
+    assert g.nodes[p_node.to_u64()].link_count == 1
+    assert_gss_links_unique(g)
+    assert !stack_graph_has_cycle(g)
+    gss_pop_all(mut g, tree, 0)
+    assert g.slices.len() == 1
+    add_link(p_node, c_node, e3, tree, mut g)
+    assert g.nodes[p_node.to_u64()].link_count == 1
+    add_link(r, b1, e3, tree, mut g)
+    assert g.nodes[r.to_u64()].link_count == 0
+    add_link(9999, r, e3, tree, mut g)
+    add_link(r, 9999, e3, tree, mut g)
+    assert_gss_links_unique(g)
+    assert !stack_graph_has_cycle(g)
+    let sib = gss_alloc_node(mut g, tree, r, e3, false, 2)
+    g.visit_gen = std.u32.MAX
+    add_link(p_node, sib, e3, tree, mut g)
+    assert g.nodes[p_node.to_u64()].link_count == 2
+    assert_gss_links_unique(g)
+    assert !stack_graph_has_cycle(g)
+    assert g.visit_gen == 1
+    add_link(b1, sib, e3, tree, mut g)
+    assert g.visit_gen == 1
+    assert g.nodes[b1.to_u64()].link_count == 2
+    assert_gss_links_unique(g)
+    assert !stack_graph_has_cycle(g)
+}
+
+test "gss_merge deduplicates depth-40 parallel chains and revisits ancestor pairs on append" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let t = tree_new(32, 32, true)
+    let pe = extent(0, 0, 0, 1)
+    let syms: Vec<u32> = Vec.with_capacity(7)
+    for sym in 1u16..=7 { syms.push(tree_new_leaf(mut t, lang, sym, 0, 0, 1, 1, pe, 0, NODE_NONE)) }
+    let g = gss_new()
+    let tail_a = gss_alloc_node(mut g, t, GSS_NONE, NODE_NONE, false, 1)
+    let tail_b = gss_alloc_node(mut g, t, GSS_NONE, NODE_NONE, false, 1)
+    let sink = gss_alloc_node(mut g, t, GSS_NONE, NODE_NONE, false, 9)
+    g.links[tail_b.to_u64() * MAX_LINK_COUNT] = StackLink { node: sink, subtree: syms[2], is_pending: false }
+    let tbn = g.nodes[tail_b.to_u64()]
+    tbn.link_count = 1
+    g.nodes[tail_b.to_u64()] = tbn
+    let cur_a = tail_a
+    let cur_b = tail_b
+    for k in 1u32..=40 {
+        let na = gss_alloc_node(mut g, t, cur_a, syms[0], false, 1)
+        let nb = gss_alloc_node(mut g, t, cur_b, syms[0], false, 1)
+        set_link2(na, cur_a, syms[1], k, mut g)
+        set_link2(nb, cur_b, syms[1], k, mut g)
+        cur_a = na
+        cur_b = nb
+    }
+    let v0 = push_active_head(mut g, cur_a)
+    let v1 = push_active_head(mut g, cur_b)
+    assert gss_merge(mut g, t, v0, v1)
+    assert g.nodes[tail_a.to_u64()].link_count == 1
+    assert g.links[tail_a.to_u64() * MAX_LINK_COUNT].node == sink
+    assert g.links[tail_a.to_u64() * MAX_LINK_COUNT].subtree == syms[2]
+    let gr = gss_new()
+    let r = gss_alloc_node(mut gr, t, GSS_NONE, NODE_NONE, false, 1)
+    let j = gss_alloc_node(mut gr, t, r, syms[0], false, 2)
+    let k = gss_alloc_node(mut gr, t, r, syms[1], false, 2)
+    let w = gss_alloc_node(mut gr, t, r, syms[2], false, 2)
+    for nid in [j, k, w] {
+        let sn = gr.nodes[nid.to_u64()]
+        sn.pos = 1
+        gr.nodes[nid.to_u64()] = sn
+    }
+    let na = gss_alloc_node(mut gr, t, j, syms[3], false, 3)
+    set_link2(na, k, syms[4], 2, mut gr)
+    let nm = gss_alloc_node(mut gr, t, k, syms[3], false, 3)
+    set_link2(nm, w, syms[4], 2, mut gr)
+    let n1 = gss_alloc_node(mut gr, t, na, syms[5], false, 4)
+    set_link2(n1, na, syms[6], 3, mut gr)
+    let n2 = gss_alloc_node(mut gr, t, nm, syms[5], false, 4)
+    set_link2(n2, nm, syms[6], 3, mut gr)
+    let rv0 = push_active_head(mut gr, n1)
+    let rv1 = push_active_head(mut gr, n2)
+    assert gss_merge(mut gr, t, rv0, rv1)
+    assert gr.nodes[j.to_u64()].link_count == 3
+    assert gr.links[j.to_u64() * MAX_LINK_COUNT + 2].subtree == syms[2]
+}
+
+test "gss_pop_count handles linear extra-skipping path and forked fallback" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let dt = tree_new(8, 8, false)
+    let leaf = tree_new_leaf(mut dt, lang, 2, 1, 0, 1, 1, extent(0, 0, 0, 1), 0, NODE_NONE)
+    let ext_id = tree_new_leaf(mut dt, lang, 2, 1, 0, 0, 0, extent(0, 0, 0, 0), FLAG_EXTRA, NODE_NONE)
+    let g = gss_new()
+    let r0 = gss_alloc_node(mut g, dt, GSS_NONE, NODE_NONE, false, 1)
+    let r1 = gss_alloc_node(mut g, dt, r0, leaf, false, 2)
+    let r2 = gss_alloc_node(mut g, dt, r1, ext_id, false, 2)
+    let _ = push_active_head(mut g, r2)
+    gss_pop_count(mut g, dt, 0, 1)
+    assert g.slices.len() == 1
+    assert g.slices[0].len == 2
+    assert g.slice_trees.len() >= 2
+    assert g.slice_trees[0] == leaf
+    assert g.slice_trees[1] == ext_id
+    let alt = gss_alloc_node(mut g, dt, r0, leaf, false, 3)
+    add_link(r2, alt, leaf, dt, mut g)
+    gss_pop_count(mut g, dt, 0, 1)
+    assert g.slices.len() == 2
+}
+
+// Deterministic and GLR parsing, incremental reuse, and COW edits
+test "parse_fresh matches across large and small sum tables and formats NODE_NONE" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let lang_small = load_language(build_sum_grammar(15, .Small).view_of())?
+    let p = parser_new()
+    assert parser_set_scanner(mut p, lang)
+    let t1 = parse_fresh(mut p, lang, "42")
+    assert_root_ok(t1)
+    assert_sexp(t1, t1.root, lang, "(sum (num))")
+    let t2 = parse_fresh(mut p, lang, "1 + 2 + 3")
+    let expected = "(sum left: (sum left: (sum (num)) right: (num)) right: (num))"
+    assert_sexp(t2, t2.root, lang, expected)
+    assert !node_has_error(t2.nodes[t2.root.to_u64()])
+    assert_stats(tree_stats(t2, lang), 8, 6)
+    for dense in [true, false] {
+        lang_small.has_dense_all = dense
+        let t2_small = parse_fresh(mut p, lang_small, "1 + 2 + 3")
+        assert_sexp(t2_small, t2_small.root, lang_small, expected)
+        assert std.bytes.eq(points_of_root(t2_small, t2_small.root, lang_small).view_of(), points_of_root(t2, t2.root, lang).view_of())
+    }
+    assert_sexp(t1, NODE_NONE, lang, "(NULL)")
+    assert points_of_root(t1, NODE_NONE, lang).view_of().len() == 0
+}
+
+test "parse_fresh distinguishes exact keywords from prefixes via keyword capture DFA" {
+    let kw_lang = load_language(build_keyword_grammar().view_of())?
+    let p = parser_new()
+    for (src, want_sexp, flag) in KW_PARSE_CASES {
+        let tree = parse_fresh(mut p, kw_lang, src)
+        assert tree.root != NODE_NONE
+        assert_sexp(tree, tree.root, kw_lang, want_sexp)
+        let rn = tree.nodes[tree.root.to_u64()]
+        assert rn.child_count >= 1
+        let cid = tree.children[rn.children_start.to_u64()]
+        assert node_is_keyword(tree.nodes[cid.to_u64()]) == (flag is .Keyword)
+    }
+}
+
+test "det_do_reduce preserves trailing extras and reduces all-extra stacks" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let dt = tree_new(8, 8, false)
+    let pe1 = extent(0, 0, 0, 1)
+    let leaf_num = tree_new_leaf(mut dt, lang, 1, 1, 0, 1, 1, pe1, 0, NODE_NONE)
+    let leaf_ext = tree_new_leaf(mut dt, lang, 2, 1, 0, 1, 1, pe1, FLAG_EXTRA, NODE_NONE)
+    let dp = parser_new()
+    for (st, sub) in [(1u16, NODE_NONE), (2, leaf_num), (2, leaf_ext)] { dp.stack.push(StackSlot { state: st, pending: false, subtree: sub }) }
+    assert det_do_reduce(mut dp, mut dt, lang, 3, 1, 0, 0) == 3
+    assert dp.stack.len() == 3
+    assert dp.stack[2].subtree == leaf_ext
+    dp.stack.clear()
+    for (st, sub) in [(1u16, NODE_NONE), (2, leaf_ext)] { dp.stack.push(StackSlot { state: st, pending: false, subtree: sub }) }
+    let _ = det_do_reduce(mut dp, mut dt, lang, 3, 1, 0, 0)
+    assert dp.stack.len() == 3
+    assert dt.nodes[dp.stack[1].subtree.to_u64()].child_count == 0
+    assert dp.stack[2].subtree == leaf_ext
+}
+
+test "repeat balancing bounds depth on hidden left-recursive and nested repetitions" {
+    let sum_lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    sum_lang.symbol_meta[3] = 0
+    let p = parser_new()
+    let t_rep = parse_fresh(mut p, sum_lang, "1 + 2 +\n3 + 4 + 5 + 6 + 7 + 8 + 9 + 10")
+    assert t_rep.root != NODE_NONE
+    assert_stats(tree_stats(t_rep, sum_lang), 20, 10)
+    assert t_rep.nodes[t_rep.root.to_u64()].repeat_depth <= 6
+    let lang = load_language(build_nested_repeat_grammar().view_of())?
+    let b20 = std.text.repeat("b", 20)
+    let cases: [(str, u64, u64); 4] = [("a$b20", 22, 22), ("(a$b20)", 24, 22), ("a(a$b20)", 25, 23), ("abb(a$b20)b", 28, 26)]
+    for (src, vis, named) in cases {
+        let tr = parse_fresh(mut p, lang, src)
+        assert_root_ok(tr)
+        assert_stats(tree_stats(tr, lang), vis, named)
+        assert tree_max_repeat_depth(tr, tr.root) <= 6
+    }
+    let s_ce1 = "a(a$b20)"
+    let s_ce1_ext = "a(a$b20)b"
+    let t_ce1 = parse_fresh(mut p, lang, s_ce1)
+    let ce1_root = t_ce1.root
+    let epos = s_ce1.len().to_u32()
+    let edited = parser_edit_tree(mut p, mut t_ce1, ce1_root, edit_between(s_ce1, s_ce1_ext, epos, epos, epos + 1))
+    let new_root = parse_incremental_from(mut p, mut t_ce1, lang, s_ce1_ext, edited)
+    let t_fresh = parse_fresh(mut p, lang, s_ce1_ext)
+    assert std.bytes.eq(sexp_of_root(t_ce1, new_root, lang).view_of(), sexp_of_root(t_fresh, t_fresh.root, lang).view_of())
+    assert tree_max_repeat_depth(t_ce1, new_root) <= 6
+}
+
+test "deterministic and GLR parsers stop zero-width cycles, allow chains below cap, and keep GSS acyclic" {
+    // Symbols: 0=end, 1=loop. State 1 on EOF reduces loop(0), goto state 1.
+    let det_raw = start_grammar("cyc", [0u16, 0, 1, 1], [0u8, META_VIS_NAMED], ["end", "loop"], 1, 2, 1, 2, 1)
+    push_single_entries(mut det_raw, 1, 1)
+    push_reduce(mut det_raw, 1, 0, 0, 0)
+    push_eof_lex(mut det_raw)
+    let p = parser_new()
+    let det_tree = parse_fresh(mut p, load_language(det_raw.view_of())?, "")
+    assert det_tree.root == NODE_NONE || node_has_error(det_tree.nodes[det_tree.root.to_u64()])
+    // Symbols: 0=end, 1=a, 2=b. State 1 on EOF forks [Reduce(a, 0), Reduce(b, 0)], both goto state 1.
+    let glr_raw = start_grammar("glrcyc", [0u16, 0, 0, 1, 1, 1], [0u8, META_VIS_NAMED, META_VIS_NAMED], ["end", "a", "b"], 1, 2, 1, 2, 2)
+    push_entries(mut glr_raw, [(0u32, 0u8, 0u8), (0, 2, 0)])
+    for sym in [1u16, 2] { push_reduce(mut glr_raw, sym, 0, 0, 0) }
+    push_eof_lex(mut glr_raw)
+    let cyc_tree = parse_fresh(mut p, load_language(glr_raw.view_of())?, "")
+    assert cyc_tree.root == NODE_NONE || node_has_error(cyc_tree.nodes[cyc_tree.root.to_u64()])
+    let chain_lang = load_language(build_glr_zero_width_chain(12).view_of())?
+    let chain_tree = parse_fresh(mut p, chain_lang, "")
+    assert_root_ok(chain_tree)
+    assert chain_tree.nodes[chain_tree.root.to_u64()].symbol == 3
+    let p2 = parser_new()
+    let dt = tree_new(16, 16, false)
+    let base = gss_alloc_node(mut p2.gss, dt, GSS_NONE, NODE_NONE, false, 1)
+    let _ = push_active_head(mut p2.gss, base)
+    let steps = MAX_ZERO_WIDTH_STEPS - 2
+    gss_advance(mut p2, mut dt, chain_lang, "", 0, false, NODE_NONE, false, false, false, mut steps)
+    assert steps == MAX_ZERO_WIDTH_STEPS
+    assert p2.gss.heads.len() >= 1
+    assert p2.gss.heads[0].status == STATUS_PAUSED
+    let p_no_acc = parser_new()
+    let t_no_acc = parse_fresh(mut p_no_acc, load_language(build_gss_merge_cycle_grammar(.Halt).view_of())?, "x")
+    assert t_no_acc.root != NODE_NONE
+    assert node_has_error(t_no_acc.nodes[t_no_acc.root.to_u64()])
+    assert_gss_links_unique(p_no_acc.gss)
+    assert !stack_graph_has_cycle(p_no_acc.gss)
+    let acc = load_language(build_gss_merge_cycle_grammar(.Accept).view_of())?
+    let p_acc = parser_new()
+    let t_acc = parse_fresh(mut p_acc, acc, "x")
+    assert_root_ok(t_acc)
+    assert_sexp(t_acc, t_acc.root, acc, "(x (e1) (e1))")
+}
+
+test "GLR reduce/reduce conflict resolves using signed dynamic precedence" {
+    // Symbols: 0=end, 1=num, 2=low, 3=high, 4=doc (all named except end).
+    // State 1: num -> Shift 2, goto low -> 3, high -> 4, doc -> 5.
+    // State 2: EOF -> conflict [Reduce(low, 1, dp=-5), Reduce(high, 1, dp=10)].
+    // States 3, 4: EOF -> Reduce(doc, 1); state 5: EOF -> Accept.
+    let cells: Vec<u16> = Vec.filled(30, 0)
+    for (idx, val) in [(6u64, 1u16), (7, 3), (8, 4), (9, 5), (10, 2), (15, 3), (20, 3), (25, 4)] { cells[idx] = val }
+    let out = start_grammar("glr", cells.view_of(), [0u8, META_VIS_NAMED, META_VIS_NAMED, META_VIS_NAMED, META_VIS_NAMED], ["end", "num", "low", "high", "doc"], 2, 6, 3, 5, 5)
+    out.put_u32_le(HDR_LEX_ASCII, 1)
+    push_entries(mut out, [(0u32, 0u8, 0u8), (0, 1, 1), (1, 2, 0), (3, 1, 1), (4, 1, 1)])
+    push_shift(mut out, 2)
+    for (sym, dp) in [(2u16, 65531u16), (3, 10), (4, 0)] { push_reduce(mut out, sym, 1, 0, dp) } // 65531 = -5 in two's-complement i16
+    push_accept(mut out)
+    push_lex_states(mut out, [(LEX_NO_ACCEPT, 1u16, LEX_NO_TRANS, 0u32, 0u32, 0u32, 1u32), (SYM_EOF, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 0), (1, LEX_NO_TRANS, LEX_NO_TRANS, 0, 0, 0, 1)])
+    push_ascii_runs(mut out, [('0', '9', 2)])
+    let lang = load_language(out.view_of())?
+    assert lang.has_dyn_prec
+    let p = parser_new()
+    let tree = parse_fresh(mut p, lang, "7")
+    assert tree.root != NODE_NONE
+    assert_sexp(tree, tree.root, lang, "(doc (high (num)))")
+}
+
+test "tree_edit_cow_with preserves frozen prefix across tail-descent, multi-child spill, and column shift" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let t = tree_new(16, 64, false)
+    let pe1 = extent(0, 0, 0, 2)
+    let c0 = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 2, pe1, 0, NODE_NONE)
+    let c1 = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 0, pe1, 0, NODE_NONE)
+    let c2 = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 0, extent(0, 0, 1, 1), FLAG_DEPENDS_ON_COL, NODE_NONE)
+    let cs = push_children(mut t, [c0, c1, c2])
+    let root = tree_new_node(mut t, lang, 3, 0, 1, cs, 3, 0, 0)
+    assert node_depends_on_col(t.nodes[root.to_u64()])
+    let c3 = tree_new_leaf(mut t, lang, 1, 0, 0, 2, 0, pe1, 0, NODE_NONE)
+    let pcs = push_children(mut t, [root, c3])
+    let top = tree_new_node(mut t, lang, 3, 0, 1, pcs, 2, 0, 0)
+    let stack: Vec<CowEditEntry> = Vec.new()
+    let edited = tree_edit_cow_with(mut t, mut stack, top, edit_raw(3, 4, 6, Point { row: 0, col: 3 }, Point { row: 0, col: 4 }, Point { row: 0, col: 6 }))
+    assert edited != top
+    let tn = t.nodes[top.to_u64()]
+    assert !node_has_changes(tn)
+    assert tn.size_bytes == 8
+    assert tn.children_start == pcs
+    assert t.children[pcs.to_u64()] == root
+    assert t.children[pcs.to_u64() + 1] == c3
+    let rn = t.nodes[root.to_u64()]
+    assert !node_has_changes(rn)
+    assert rn.size_bytes == 6
+    assert rn.children_start == cs
+    assert t.children[cs.to_u64()] == c0
+    assert t.children[cs.to_u64() + 1] == c1
+    assert t.children[cs.to_u64() + 2] == c2
+    for cid in [c0, c1, c2] { assert !node_has_changes(t.nodes[cid.to_u64()]) }
+    assert t.nodes[edited.to_u64()].size_bytes == 10
+    let e_pcs = t.nodes[edited.to_u64()].children_start.to_u64()
+    let e_root = t.children[e_pcs]
+    assert t.children[e_pcs + 1] == c3
+    let e_cs = t.nodes[e_root.to_u64()].children_start.to_u64()
+    for cid in t.children.view_of()[e_cs..e_cs + 3] { assert node_has_changes(t.nodes[cid.to_u64()]) }
+    let edited_leaf = tree_edit_cow_with(mut t, mut stack, c1, edit_raw(1, 1, 2, Point { row: 0, col: 1 }, Point { row: 0, col: 1 }, Point { row: 1, col: 0 }))
+    assert edited_leaf != c1
+    assert node_point_extent(t, t.nodes[edited_leaf.to_u64()]).size_row == 1
+    assert node_point_extent(t, t.nodes[c1.to_u64()]).size_row == 0
+    assert tree_edit_cow_with(mut t, mut stack, c1, edit_raw(10, 10, 10, Point { row: 0, col: 10 }, Point { row: 0, col: 10 }, Point { row: 0, col: 10 })) == c1
+    let et = tree_new(8, 16, false)
+    let pe_one = extent(0, 0, 0, 1)
+    let s0 = tree_new_leaf(mut et, lang, 1, 0, 2, 1, 1, extent(2, 0, 0, 1), 0, NODE_NONE)
+    let s1 = tree_new_leaf(mut et, lang, 1, 0, 0, 1, 1, pe_one, 0, NODE_NONE)
+    let s2 = tree_new_leaf(mut et, lang, 1, 0, 0, 1, 1, pe_one, FLAG_DEPENDS_ON_COL, NODE_NONE)
+    let eroot = new_node_with(3, 0, 1, [s0, s1, s2], 0, 0, lang, mut et)
+    let new_root = tree_edit_cow_with(mut et, mut stack, eroot, edit_raw(0, 2, 3, Point { row: 0, col: 0 }, Point { row: 2, col: 0 }, Point { row: 0, col: 3 }))
+    let new_s2 = et.children[et.nodes[new_root.to_u64()].children_start.to_u64() + 2]
+    assert node_has_changes(et.nodes[new_s2.to_u64()])
+}
+
+test "parse_incremental matches fresh parse, keeps COW prefix immutable, and falls back on bad roots" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let p = parser_new()
+    let bufs = new_fmt_bufs(64)
+    let src_old = "1 + 2 + 3"
+    let src_new = "1 + 200 + 3 + 4"
+    let tree = parse_fresh(mut p, lang, src_old)
+    let old_root = tree.root
+    let n_nodes = tree.nodes.len()
+    let n_children = tree.children.len()
+    let prefix_hash = hash_tree_prefix(tree, n_nodes, n_children)
+    let old_sexp = "(sum left: (sum left: (sum (num)) right: (num)) right: (num))"
+    let edited_root = parser_edit_tree(mut p, mut tree, old_root, edit_between(src_old, src_new, 4, 9, 15))
+    assert_prefix_unchanged(tree, n_nodes, n_children, prefix_hash)
+    let new_root = parse_incremental_from(mut p, mut tree, lang, src_new, edited_root)
+    assert new_root != NODE_NONE
+    assert_prefix_unchanged(tree, n_nodes, n_children, prefix_hash)
+    assert_sexp(tree, old_root, lang, old_sexp)
+    let fresh = parse_fresh(mut p, lang, src_new)
+    assert_tree_format_eq(tree, new_root, lang, fresh, fresh.root, lang, mut bufs)
+    let ml_old = "1 +\n  2"
+    let ml_new = "1 +\n  23\n+ 456"
+    let mt = parse_fresh(mut p, lang, ml_old)
+    let mt_root0 = mt.root
+    let ml_edited = parser_edit_tree(mut p, mut mt, mt_root0, edit_between(ml_old, ml_new, 6, 7, 14))
+    parse_incremental(mut p, mut mt, lang, ml_new, ml_edited, 32)
+    tree_compact(mut mt, 16)
+    let ml_fresh = parse_fresh(mut p, lang, ml_new)
+    assert_tree_format_eq(mt, mt.root, lang, ml_fresh, ml_fresh.root, lang, mut bufs)
+    assert_points(mt, mt.root, lang, "sum 0:0-2:5\nsum 0:0-1:4\nsum 0:0-0:1\nnum 0:0-0:1\nnum 1:2-1:4\nnum 2:2-2:5\n")
+    let fb = parse_fresh(mut p, lang, "1 + 2")
+    let orig_root = fb.root
+    let orig_len = fb.nodes.len().to_u32()
+    let pair_sexp = "(sum left: (sum (num)) right: (num))"
+    for bad_root in [orig_len, 9999, NODE_NONE - 1] {
+        let r = parse_incremental_from(mut p, mut fb, lang, "3 + 4", bad_root)
+        assert_fresh_fallback(fb, r, p.last_reused_nodes, lang, pair_sexp)
+    }
+    assert_sexp(fb, orig_root, lang, pair_sexp)
+    tree_clear(mut fb)
+    let stale_r = parse_incremental_from(mut p, mut fb, lang, "7", orig_root)
+    assert_fresh_fallback(fb, stale_r, p.last_reused_nodes, lang, "(sum (num))")
+    let fb_len = fb.nodes.len().to_u32()
+    parse_incremental(mut p, mut fb, lang, "8 + 9", fb_len, 16)
+    assert_fresh_fallback(fb, fb.root, p.last_reused_nodes, lang, pair_sexp)
+    let stale_mt = fb.root
+    tree_clear(mut fb)
+    parse_incremental(mut p, mut fb, lang, "5 + 6", stale_mt, 16)
+    assert_fresh_fallback(fb, fb.root, p.last_reused_nodes, lang, pair_sexp)
+}
+
+test "try_reuse_with_entry returns matching ActionEntry, enforces ext state, and skips changed nodes" {
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let p = parser_new()
+    let t = parse_fresh(mut p, lang, b"1+2")
+    let root = t.root
+    assert root != NODE_NONE
+    assert !node_has_error(t.nodes[root.to_u64()])
+    let ext_a = tree_store_ext_state(mut t, b"a")
+    let ext_b = tree_store_ext_state(mut t, b"b")
+    let ext_a2 = tree_store_ext_state(mut t, b"a")
+    let pe0 = extent(0, 0, 0, 0)
+    let eflags = FLAG_HAS_EXT_TOKEN | FLAG_IS_EXT_LEAF
+    let leaf_a = tree_new_leaf(mut t, lang, 1, 1, 0, 0, 0, pe0, eflags, ext_a)
+    let leaf_b = tree_new_leaf(mut t, lang, 1, 1, 0, 0, 0, pe0, eflags, ext_b)
+    let leaf_a2 = tree_new_leaf(mut t, lang, 1, 1, 0, 0, 0, pe0, eflags, ext_a2)
+    let got_entry = ActionEntry { start: 99, count: 99, reusable: 99 }
+    let (reused, st) = reuse_probe(root, leaf_a, leaf_a, t, lang, mut got_entry)
+    assert reused != NODE_NONE
+    assert_action_entry_eq(got_entry, lang_action_entry(lang, st, t.nodes[reused.to_u64()].first_leaf_sym))
+    let e3 = ActionEntry { start: 88, count: 8, reusable: 2 }
+    let (r3, _) = reuse_probe(root, leaf_a, leaf_a2, t, lang, mut e3)
+    assert r3 == reused
+    let e4 = ActionEntry { start: 66, count: 6, reusable: 1 }
+    let (r4, _) = reuse_probe(root, leaf_a, leaf_b, t, lang, mut e4)
+    assert r4 == NODE_NONE
+    let estack: Vec<CowEditEntry> = Vec.new()
+    let ed_root = tree_edit_cow_with(mut t, mut estack, root, edit_between(b"1+2", b"1+2", 0, 1, 1))
+    let e5 = ActionEntry { start: 77, count: 7, reusable: 3 }
+    let (r5, _) = reuse_probe(ed_root, NODE_NONE, NODE_NONE, t, lang, mut e5)
+    assert r5 == NODE_NONE
+    assert_action_entry_eq(e5, ActionEntry { start: 77, count: 7, reusable: 3 })
+}
+
+// Formatting and overflow/EOF-alias edge cases
+test "write_sexp and write_points skip EOF-child aliases and avoid u32 column overflow" {
+    let lang = build_alias_eof_lang()?
+    let tree = tree_new(8, 8, false)
+    let eof_id = tree_new_leaf(mut tree, lang, SYM_EOF, 0, 0, 0, 0, extent(0, 0, 0, 0), 0, NODE_NONE)
+    let hid_id = tree_new_leaf(mut tree, lang, 2, 0, 1, 2, 0, extent(0, 1, 0, 2), 0, NODE_NONE)
+    let root_id = new_node_with(3, 1, 0, [eof_id, hid_id], 0, 0, lang, mut tree)
+    tree.root = root_id
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_sexp(tree, lang, mut out)
+    assert std.bytes.eq(out.view_of(), "(sum)")
+    assert_points(tree, tree.root, lang, "sum 0:0-0:3\n")
+    lang.alias_sequences[2] = 0
+    lang.alias_sequences[3] = 1
+    assert_sexp(tree, tree.root, lang, "(sum (num))")
+    assert_points(tree, tree.root, lang, "sum 0:0-0:3\nnum 0:1-0:3\n")
+    let sum_lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let umax = std.u32.MAX
+    let dt = tree_new(8, 16, false)
+    let c0 = tree_new_leaf(mut dt, sum_lang, 1, 1, 0, 1, 0, extent(0, 0, 1, umax), 0, NODE_NONE)
+    let c1 = tree_new_leaf(mut dt, sum_lang, 1, 1, 1, 1, 0, extent(1, 0, 0, 1), 0, NODE_NONE)
+    let c2 = tree_new_leaf(mut dt, sum_lang, 1, 1, 1, 1, 0, extent(1, umax, 1, 2), 0, NODE_NONE)
+    let droot = new_node_with(3, 0, 1, [c0, c1, c2], 0, 0, sum_lang, mut dt)
+    assert_points(dt, droot, sum_lang, "sum 0:0-4:2\nnum 0:0-1:4294967295\nnum 2:0-2:1\nnum 3:4294967295-4:2\n")
+    let max_leaf = tree_new_leaf(mut dt, sum_lang, 1, 1, 0, 0, 0, extent(umax, umax, 0, 0), 0, NODE_NONE)
+    out.clear()
+    write_points_root(dt, max_leaf, sum_lang, mut out)
+    assert std.bytes.eq(out.view_of(), "num 4294967295:4294967295-4294967295:4294967295\n")
+}
+
+// Seeded differential and invariant tests
+priv fn pick_point(mut t: std.Tape) -> Point {
+    let row = if t.pick(2) == 0 { t.pick(3).to_u32() } else { t.pick(1_000_000_000).to_u32() }
+    Point { row, col: t.pick(1_000_000_000).to_u32() }
+}
+
+priv fn pick_i32_edge(mut t: std.Tape) -> i32 { if t.pick(2) == 0 { I32_EDGE_POOL[t.pick(I32_EDGE_POOL.len())] } else { t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32() } }
+
+priv fn push_sum_ws(mut out: std.bytes.Bytes, mut t: std.Tape) {
+    let ws: [u8; 4] = [' ', '\t', '\n', '\r']
+    let n = t.pick(4)
+    for _ in 0..n { out.push_byte(ws[t.pick(ws.len())]) }
+}
+
+priv fn push_sum_num(mut out: std.bytes.Bytes, mut t: std.Tape) {
+    let digits = 1 + t.pick(4)
+    for _ in 0..digits { out.push_byte('0' + t.pick(10).to_u8()) }
+}
+
+priv fn push_sum_term(mut out: std.bytes.Bytes, mut t: std.Tape) {
+    push_sum_ws(mut out, mut t)
+    out.push_byte('+')
+    push_sum_ws(mut out, mut t)
+    push_sum_num(mut out, mut t)
+}
+
+priv fn gen_sum_expr(terms: u64, mut t: std.Tape, mut out: std.bytes.Bytes) {
+    out.clear()
+    push_sum_ws(mut out, mut t)
+    push_sum_num(mut out, mut t)
+    for _ in 1..terms { push_sum_term(mut out, mut t) }
+    push_sum_ws(mut out, mut t)
+}
+
+test "seeded point laws, point_for_offset, and saturating i32 helpers match scalar references" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let buf = std.bytes.Bytes.with_capacity(96)
+    let alphabet: [u8; 6] = ['a', '\n', '\r', 0, 0xFF, 0xC3]
+    let edges: [u32; 10] = [0, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+    for _ in 0..48 {
+        let a = pick_point(mut t)
+        let b = pick_point(mut t)
+        let c = pick_point(mut t)
+        assert_point_eq(budget_point_add(a, point_zero()), a)
+        assert_point_eq(budget_point_add(point_zero(), a), a)
+        assert_point_eq(budget_point_add(budget_point_add(a, b), c), budget_point_add(a, budget_point_add(b, c)))
+        assert_point_eq(budget_point_sub(budget_point_add(a, b), a), b)
+        let ab = t.pick(10_000).to_u32()
+        let db = (1 + t.pick(10_000)).to_u32()
+        assert_point_eq(budget_point_sat_sub(ab, a, ab, b), point_zero())
+        assert_point_eq(budget_point_sat_sub(ab, a, ab + db, b), point_zero())
+        assert_point_eq(budget_point_sat_sub(ab + db, budget_point_add(a, b), ab, a), b)
+        let len = t.pick(97)
+        buf.clear()
+        for _ in 0..len { buf.push_byte(alphabet[t.pick(alphabet.len())]) }
+        let view = buf.view_of()
+        for off in edges { assert_point_eq(budget_point_for_offset(view, off), ref_point_for_offset(view, off)) }
+        let len32 = len.to_u32()
+        if len > 0 {
+            assert_point_eq(budget_point_for_offset(view, len32 - 1), ref_point_for_offset(view, len32 - 1))
+            let bb_o = t.pick(len)
+            let db_o = 1 + t.pick(len - bb_o)
+            let ab_o = bb_o + db_o
+            let pa = ref_point_for_offset(view, ab_o.to_u32())
+            let pb = ref_point_for_offset(view, bb_o.to_u32())
+            let pd = ref_point_for_offset(view[bb_o..len], db_o.to_u32())
+            assert_point_eq(budget_point_add(pb, pd), pa)
+            assert_point_eq(budget_point_sub(pa, pb), pd)
+            assert_point_eq(budget_point_sat_sub(ab_o.to_u32(), pa, bb_o.to_u32(), pb), pd)
+        }
+        let roff = t.pick(len + 16).to_u32()
+        for off in [len32, len32 + 1, len32 + 50, std.u32.MAX, roff] {
+            assert_point_eq(budget_point_for_offset(view, off), ref_point_for_offset(view, off))
+        }
+        let x = pick_i32_edge(mut t)
+        let y = pick_i32_edge(mut t)
+        assert budget_sat_add_i32(x, y) == ref_sat_i32(x.to_i64() + y.to_i64())
+        assert budget_sat_sub_i32(x, y) == ref_sat_i32(x.to_i64() - y.to_i64())
+    }
+}
+
+test "seeded decode_utf8 matches RFC 3629 scalar reference decoder" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let buf = std.bytes.Bytes.with_capacity(8)
+    let hot: [u8; 18] = [0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xED, 0xF0, 0xF4, 0xF5]
+    for _ in 0..256 {
+        let len = t.pick(7)
+        buf.clear()
+        for _ in 0..len {
+            let b = if t.pick(3) == 0 { hot[t.pick(hot.len())] } else { t.pick(256).to_u8() }
+            buf.push_byte(b)
+        }
+        let view = buf.view_of()
+        for pos in 0..(len + 2) {
+            let got = budget_decode_utf8(view, pos)
+            let want = ref_decode_utf8(view, pos)
+            assert got.valid == want.valid
+            assert got.width == want.width
+            assert got.cp == want.cp
+        }
+        assert_utf8(budget_decode_utf8(view, std.u64.MAX), 0xFFFD, 0, .Invalid)
+    }
+}
+
+test "seeded read_large_table_rle round-trips encoded tables and load_language stays deterministic under corruption" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let cells: Vec<u16> = Vec.with_capacity(6000)
+    let wire = std.bytes.Bytes.with_capacity(512)
+    for trial in 0..48 {
+        cells.clear()
+        let mode = trial % 3
+        if mode == 0 {
+            let n = t.pick(48)
+            for _ in 0..n { cells.push(if t.pick(4) == 0 { (1 + t.pick(65534)).to_u16() } else { 0 }) }
+        } else {
+            cells.push((1 + t.pick(50)).to_u16())
+            let zrun = 4094 + t.pick(40)
+            for _ in 0..zrun { cells.push(0) }
+            if mode == 2 { cells.push((1 + t.pick(50)).to_u16()) }
+        }
+        wire.clear()
+        wire.push_bytes(b"\xde\xad")
+        let rle_len = push_rle_zeros(mut wire, cells.view_of()).to_u64()
+        wire.push_bytes(b"\xbe\xef")
+        let pos: u64 = 2
+        let got = read_large_table_rle(wire.view_of(), mut pos, rle_len, cells.len())?
+        assert pos == 2 + rle_len * 2
+        assert got.view_of().eq(cells.view_of())
+    }
+    let base_large = build_sum_grammar(15, .Large)
+    let base_small = build_sum_grammar(15, .Small)
+    let base_empty = build_empty_grammar(15, "seed")
+    let corrupt = std.bytes.Bytes.with_capacity(512)
+    let hdr_vals: [u32; 6] = [0, 1, 2, 13, 16, 999]
+    let err_count: u64 = 0
+    for _ in 0..96 {
+        corrupt.clear()
+        match t.pick(3) {
+            0 => corrupt.push_bytes(base_large.view_of()),
+            1 => corrupt.push_bytes(base_small.view_of()),
+            _ => corrupt.push_bytes(base_empty.view_of()),
+        }
+        let n = corrupt.len()
+        assert n >= BSTB_HEADER_BYTES
+        match t.pick(3) {
+            0 => corrupt.truncate(t.pick(n + 1)),
+            1 => {
+                let flips = 1 + t.pick(4)
+                for _ in 0..flips {
+                    let idx = t.pick(n)
+                    let mask = (1 + t.pick(255)).to_u8()
+                    let cur_b = corrupt.byte(idx)
+                    corrupt.set(idx, cur_b ^ mask)
+                }
+            },
+            _ => {
+                let off = t.pick(BSTB_HEADER_BYTES / 4) * 4
+                let hv = hdr_vals[t.pick(hdr_vals.len())]
+                corrupt.put_u32_le(off, hv)
+            },
+        }
+        let p1 = probe_language(corrupt.view_of())
+        assert p1 == probe_language(corrupt.view_of())
+        if p1 is .Err(_) { err_count += 1 }
+    }
+    assert err_count > 0
+}
+
+test "seeded incremental parse, COW edits, and tree_compact match parse_fresh on sum grammar" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let p = parser_new()
+    let src_old = std.bytes.Bytes.with_capacity(256)
+    let src_new = std.bytes.Bytes.with_capacity(256)
+    let ins = std.bytes.Bytes.with_capacity(64)
+    let bufs = new_fmt_bufs(256)
+    let snap = new_fmt_bufs(256)
+    let estack: Vec<CowEditEntry> = Vec.new()
+    let raw_alpha: [u8; 7] = ['0', '5', '9', '+', ' ', '\n', 'x']
+    let matched: u64 = 0
+    for _ in 0..20 {
+        let terms = 1 + t.pick(7)
+        gen_sum_expr(terms, mut t, mut src_old)
+        let tree = parse_fresh(mut p, lang, src_old.view_of())
+        let mt = parse_fresh(mut p, lang, src_old.view_of())
+        let cur_root = tree.root
+        for _ in 0..4 {
+            let old_len = src_old.len()
+            let start = t.pick(old_len + 1)
+            let old_end = start + t.pick(old_len - start + 1)
+            ins.clear()
+            match t.pick(4) {
+                0 => {},
+                1 => push_sum_ws(mut ins, mut t),
+                2 => {
+                    push_sum_ws(mut ins, mut t)
+                    push_sum_num(mut ins, mut t)
+                    let add_t = t.pick(2) == 0
+                    if add_t { push_sum_term(mut ins, mut t) }
+                },
+                _ => {
+                    let k = t.pick(8)
+                    for _ in 0..k { ins.push_byte(raw_alpha[t.pick(raw_alpha.len())]) }
+                },
+            }
+            src_new.clear()
+            src_new.push_bytes(src_old.view_range(0, start))
+            src_new.push_bytes(ins.view_of())
+            src_new.push_bytes(src_old.view_range(old_end, old_len))
+            let ed = edit_between(src_old.view_of(), src_new.view_of(), start.to_u32(), old_end.to_u32(), (start + ins.len()).to_u32())
+            let n_nodes = tree.nodes.len()
+            let n_children = tree.children.len()
+            let p_hash = hash_tree_prefix(tree, n_nodes, n_children)
+            snap.a.sexp.clear()
+            write_sexp_root(tree, cur_root, lang, mut snap.a.sexp)
+            let edited = tree_edit_cow_with(mut tree, mut estack, cur_root, ed)
+            assert_prefix_unchanged(tree, n_nodes, n_children, p_hash)
+            let next_root = parse_incremental_from(mut p, mut tree, lang, src_new.view_of(), edited)
+            assert_prefix_unchanged(tree, n_nodes, n_children, p_hash)
+            snap.b.sexp.clear()
+            write_sexp_root(tree, cur_root, lang, mut snap.b.sexp)
+            assert std.bytes.eq(snap.b.sexp.view_of(), snap.a.sexp.view_of())
+            let mt_root0 = mt.root
+            let mt_ed = parser_edit_tree(mut p, mut mt, mt_root0, ed)
+            parse_incremental(mut p, mut mt, lang, src_new.view_of(), mt_ed, 16)
+            capture_pair(mt, mt.root, lang, mut snap.a)
+            let st_mt_before = tree_stats(mt, lang)
+            tree_compact(mut mt, 16)
+            assert_stats(tree_stats(mt, lang), st_mt_before.visible, st_mt_before.named)
+            capture_pair(mt, mt.root, lang, mut snap.b)
+            assert std.bytes.eq(snap.b.sexp.view_of(), snap.a.sexp.view_of())
+            assert std.bytes.eq(snap.b.pts.view_of(), snap.a.pts.view_of())
+            let fresh = parse_fresh(mut p, lang, src_new.view_of())
+            if fresh.root != NODE_NONE && !node_has_error(fresh.nodes[fresh.root.to_u64()]) {
+                assert next_root != NODE_NONE
+                assert !node_has_error(tree.nodes[next_root.to_u64()])
+                assert_root_ok(mt)
+                assert_tree_format_eq(tree, next_root, lang, fresh, fresh.root, lang, mut bufs)
+                assert_tree_format_eq(mt, mt.root, lang, fresh, fresh.root, lang, mut bufs)
+                let saved_root = tree.root
+                tree.root = next_root
+                let st_inc = tree_stats(tree, lang)
+                tree.root = saved_root
+                let st_fr = tree_stats(fresh, lang)
+                assert_stats(st_inc, st_fr.visible, st_fr.named)
+                assert_stats(tree_stats(mt, lang), st_fr.visible, st_fr.named)
+                matched += 1
+            }
+            cur_root = next_root
+            src_old.clear()
+            src_old.push_bytes(src_new.view_of())
+        }
+    }
+    assert matched > 0
+}
+
+test "seeded parse_fresh small-table and large-table outputs match and repeat parses are deterministic" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang_large = load_language(build_sum_grammar(15, .Large).view_of())?
+    let lang_small = load_language(build_sum_grammar(15, .Small).view_of())?
+    let lang_small_dense = load_language(build_sum_grammar(15, .Small).view_of())?
+    lang_large.has_dense_all = false
+    lang_small.has_dense_all = false
+    let p = parser_new()
+    let src = std.bytes.Bytes.with_capacity(128)
+    let bufs = new_fmt_bufs(256)
+    let alpha: [u8; 10] = ['0', '1', '7', '9', '+', ' ', '\t', '\n', 'x', 0xFF]
+    for _ in 0..64 {
+        if t.pick(2) == 0 {
+            let terms = 1 + t.pick(8)
+            gen_sum_expr(terms, mut t, mut src)
+        } else {
+            src.clear()
+            let n = t.pick(24)
+            for _ in 0..n { src.push_byte(alpha[t.pick(alpha.len())]) }
+        }
+        let view = src.view_of()
+        let tl = parse_fresh(mut p, lang_large, view)
+        let ts = parse_fresh(mut p, lang_small, view)
+        let td = parse_fresh(mut p, lang_small_dense, view)
+        let ts2 = parse_fresh(mut p, lang_small, view)
+        assert_tree_format_eq(tl, tl.root, lang_large, ts, ts.root, lang_small, mut bufs)
+        assert_tree_format_eq(tl, tl.root, lang_large, td, td.root, lang_small_dense, mut bufs)
+        assert_tree_format_eq(ts, ts.root, lang_small, ts2, ts2.root, lang_small, mut bufs)
+        let stl = tree_stats(tl, lang_large)
+        assert_stats(tree_stats(ts, lang_small), stl.visible, stl.named)
+        assert_stats(tree_stats(ts2, lang_small), stl.visible, stl.named)
+        assert_stats(tree_stats(td, lang_small_dense), stl.visible, stl.named)
+    }
+}
+
+test "seeded GSS operations preserve acyclicity, unique links, monotonic dyn_prec, and safe OOB queries" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let lang = load_language(build_sum_grammar(15, .Large).view_of())?
+    let tree = tree_new(64, 64, true)
+    let leaves: Vec<u32> = Vec.with_capacity(16)
+    let dps: [i32; 6] = [std.i32.MIN, -10, 0, 7, 50, std.i32.MAX]
+    for i in 0..16 {
+        let width: u32 = if (i & 1) == 0 { 0 } else { 1 }
+        let lid = tree_new_leaf(mut tree, lang, (1 + (i % 3)).to_u16(), 1, 0, width, width, extent(0, 0, 0, width), 0, NODE_NONE)
+        tree.dyn_prec[lid.to_u64()] = dps[i % dps.len()]
+        leaves.push(lid)
+    }
+    for _ in 0..32 {
+        let g = gss_new()
+        let root_n = gss_alloc_node(mut g, tree, GSS_NONE, NODE_NONE, false, 1)
+        let _ = push_active_head(mut g, root_n)
+        for _ in 0..20 {
+            let hlen = g.heads.len()
+            let op = t.pick(7)
+            if op == 0 && hlen < 6 && g.nodes.len() < 20 {
+                let base = t.pick(g.nodes.len()).to_u32()
+                let lf = leaves[t.pick(leaves.len())]
+                let st = (1 + t.pick(3)).to_u16()
+                let nid = gss_alloc_node(mut g, tree, base, lf, false, st)
+                let _ = push_active_head(mut g, nid)
+            } else if op == 1 {
+                let v = t.pick(hlen).to_u32()
+                let lf = leaves[t.pick(leaves.len())]
+                let st = (1 + t.pick(3)).to_u16()
+                gss_push(mut g, tree, v, lf, false, st)
+            } else if op == 2 && hlen >= 2 {
+                let v1 = t.pick(hlen).to_u32()
+                let v2 = t.pick(hlen).to_u32()
+                let _ = gss_merge(mut g, tree, v1, v2)
+            } else if op == 3 {
+                let nlen = g.nodes.len()
+                let tid = t.pick(nlen).to_u32()
+                let prev = t.pick(nlen).to_u32()
+                let lf = leaves[t.pick(leaves.len())]
+                let dp_before = g.nodes[tid.to_u64()].dyn_prec
+                add_link(tid, prev, lf, tree, mut g)
+                assert g.nodes[tid.to_u64()].dyn_prec >= dp_before
+            } else if op == 4 && hlen >= 2 {
+                let v1 = t.pick(hlen).to_u32()
+                let v2 = t.pick(hlen).to_u32()
+                let n1 = g.heads[v1.to_u64()].node
+                let n2 = g.heads[v2.to_u64()].node
+                gss_swap_versions(mut g, v1, v2)
+                assert g.heads[v1.to_u64()].node == n2
+                assert g.heads[v2.to_u64()].node == n1
+            } else if op == 5 && hlen >= 2 {
+                let v = t.pick(hlen).to_u32()
+                gss_remove_version(mut g, v)
+                assert g.heads.len() + 1 == hlen
+            } else {
+                let v = t.pick(hlen).to_u32()
+                if t.pick(2) == 0 {
+                    let cnt = (1 + t.pick(3)).to_u32()
+                    gss_pop_count(mut g, tree, v, cnt)
+                } else {
+                    gss_pop_all(mut g, tree, v)
+                }
+                let st_len = g.slice_trees.len()
+                for sl in g.slices.view_of() {
+                    assert sl.version.to_u64() < g.heads.len()
+                    assert sl.start.to_u64() + sl.len.to_u64() <= st_len
+                }
+                g.heads.truncate(hlen)
+            }
+            assert_gss_links_unique(g)
+            assert !stack_graph_has_cycle(g)
+        }
+        let oob = g.heads.len().to_u32()
+        for bad in [oob, oob + 3, GSS_NONE] {
+            assert !gss_can_merge(g, tree, bad, 0)
+            assert !gss_merge(mut g, tree, bad, 0)
+            assert gss_error_cost(g, bad) == 0
+            assert !gss_has_advanced_since_error(g, tree, bad)
+            gss_remove_version(mut g, bad)
+        }
+        assert g.heads.len() == oob.to_u64()
+    }
+}

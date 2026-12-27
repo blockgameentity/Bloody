@@ -1,0 +1,665 @@
+/// Precomputed 256-bit byte membership set with automatic SIMD fast-path dispatch (`const`-compatible
+/// builders and zero-allocation scanning over `[u8]`).
+///
+/// Every builder constructs a canonical 256-bit `bitmap: [u64; 4]` and derives `lo_lut`, `hi_lut`,
+/// `mode`, `b0`, and `b1` deterministically via [[std.bytes.ByteSet.from_bitmap]]. All fields are
+/// private so callers cannot construct an inconsistent set, and `std.Eq` compares the 4 canonical
+/// bitmap words directly.
+namespace std;
+
+/// Fast-path scan strategy derived automatically from a [[std.bytes.ByteSet]]'s 256-bit bitmap.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.bytes.ByteSetMode {
+    Empty,
+    Single,
+    Dual,
+    NibbleLut,
+    Bitmap,
+}
+
+/// A precomputed 256-bit byte set with 16-byte nibble lookup tables (`lo_lut`, `hi_lut`) for
+/// `std.simd` `swizzle` (`vpshufb` / `tbl1` / `i8x16.swizzle`) character-class scanning.
+///
+/// Any ASCII subset (at most 8 high-nibble rows) and any full-byte set whose non-zero high-nibble
+/// rows or low-nibble columns partition into at most 8 equivalence classes automatically takes
+/// [[std.bytes.ByteSetMode.NibbleLut]]; arbitrary >8-class byte sets fall back cleanly to
+/// [[std.bytes.ByteSetMode.Bitmap]].
+@derive(Copy)
+pub struct std.bytes.ByteSet {
+    priv bitmap: [u64; 4],
+    priv lo_lut: [u8; 16],
+    priv hi_lut: [u8; 16],
+    priv mode: std.bytes.ByteSetMode,
+    priv has_exact_lo: bool,
+    priv b0: u8,
+    priv b1: u8,
+}
+
+impl std.Eq for std.bytes.ByteSet {
+    fn eq(a: Self, b: Self) -> bool {
+        a.bitmap[0] == b.bitmap[0]
+            && a.bitmap[1] == b.bitmap[1]
+            && a.bitmap[2] == b.bitmap[2]
+            && a.bitmap[3] == b.bitmap[3]
+    }
+}
+
+/// The public classification mode selected for `set`. Sets with `<= 16` members and distinct
+/// low nibbles (including some [[std.bytes.ByteSetMode.Bitmap]] sets) internally reuse `lo_lut`
+/// for a single-swizzle exact-match fast path without changing `mode()` or struct size (72 B).
+@inline
+pub fn std.bytes.ByteSet.mode(set: std.bytes.ByteSet) -> std.bytes.ByteSetMode {
+    set.mode
+}
+
+/// The canonical 256-bit membership bitmap of `set` (`4 x u64` little-endian bit words).
+@inline
+pub fn std.bytes.ByteSet.bitmap(set: std.bytes.ByteSet) -> [u64; 4] {
+    set.bitmap
+}
+
+/// The 16-byte low- and high-nibble lookup tables `(lo_lut, hi_lut)` for
+/// `set.mode()` != [[std.bytes.ByteSetMode.Bitmap]].
+@inline
+pub fn std.bytes.ByteSet.nibble_luts(set: std.bytes.ByteSet) -> ([u8; 16], [u8; 16]) {
+    if set.has_exact_lo {
+        if set.mode == std.bytes.ByteSetMode.NibbleLut {
+            // Distinct low nibbles force all non-zero rows to be pairwise disjoint, so row packing
+            // succeeds whenever column packing does (both require <= 8 active high nibbles).
+            let (_, r_lo, r_hi): (bool, [u8; 16], [u8; 16]) = try_pack_rows(set.bitmap)
+            return (r_lo, r_hi)
+        }
+        return ([0u8; 16], [0u8; 16])
+    }
+    (set.lo_lut, set.hi_lut)
+}
+
+/// Sets bit `b` in `bitmap`.
+@inline
+priv fn bitmap_set(mut bitmap: [u64; 4], b: u8) {
+    let word: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = (b & 63u8).to_u64()
+    bitmap[word] = bitmap[word] | (1u64 << bit)
+}
+
+/// Returns whether bit `b` is set in `bitmap`.
+@inline
+priv fn bitmap_has(bitmap: [u64; 4], b: u8) -> bool {
+    let word: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = (b & 63u8).to_u64();
+    ((bitmap[word] >> bit) & 1u64) != 0u64
+}
+
+/// Scalar fallback scan over `data[from..]` for the first byte with `bitmap_has(bitmap, b) != invert`.
+@inline(always)
+@overflow(wrap)
+priv fn find_bitmap_scalar(bitmap: [u64; 4], data: [u8], from: u64, invert: bool) -> Option<u64>
+    requires from <= data.len
+{
+    let at: u64 = from
+    while at < data.len {
+        if bitmap_has(bitmap, data[at]) != invert {
+            return .Some(at)
+        }
+        at += 1u64
+    };
+    .None
+}
+
+/// Extracts the 16-bit low-nibble mask for high nibble `hi` (`0..16`).
+@inline
+priv fn bitmap_row(bitmap: [u64; 4], hi: u64) -> u64 requires hi < 16u64 {
+    let word: u64 = hi >> 2u64
+    let shift: u64 = (hi & 3u64) * 16u64;
+    (bitmap[word] >> shift) & 0xffffu64
+}
+
+/// Groups identical non-zero 16-bit `slices` into up to 8 bit classes, returning
+/// `(ok, member_lut, index_lut)`.
+priv fn try_pack_slices(slices: [u64; 16]) -> (bool, [u8; 16], [u8; 16]) {
+    let member_lut: [u8; 16] = [0u8; 16]
+    let index_lut: [u8; 16] = [0u8; 16]
+    let classes: [u64; 8] = [0u64; 8]
+    let num_classes: u64 = 0u64
+    for idx in 0..16 {
+        let mask: u64 = slices[idx]
+        if mask == 0u64 { continue }
+        let slot: u64 = num_classes
+        for k in 0..num_classes {
+            if classes[k] == mask { slot = k; break }
+        }
+        if slot == num_classes {
+            if num_classes >= 8u64 { return (false, [0u8; 16], [0u8; 16]) }
+            classes[num_classes] = mask
+            let mask_bit: u8 = (1u64 << num_classes).to_u8()
+            let bits: u64 = mask
+            while bits != 0u64 {
+                let bit: u64 = bits.trailing_zeros()
+                member_lut[bit] = member_lut[bit] | mask_bit
+                bits = bits & (bits - 1u64)
+            }
+            num_classes += 1u64
+        }
+        index_lut[idx] = (1u64 << slot).to_u8()
+    }
+    (true, member_lut, index_lut)
+}
+
+/// Packs `bitmap` into 16-byte nibble LUTs by grouping identical non-zero high-nibble rows into
+/// up to 8 bit classes. Always succeeds for every ASCII subset (`hi < 8`).
+priv fn try_pack_rows(bitmap: [u64; 4]) -> (bool, [u8; 16], [u8; 16]) {
+    let rows: [u64; 16] = [0u64; 16]
+    for hi in 0..16 { rows[hi] = bitmap_row(bitmap, hi) }
+    try_pack_slices(rows)
+}
+
+/// Packs `bitmap` into 16-byte nibble LUTs by grouping identical non-zero low-nibble columns into
+/// up to 8 bit classes. Handles wide non-ASCII sets that exceed 8 distinct rows.
+priv fn try_pack_cols(bitmap: [u64; 4]) -> (bool, [u8; 16], [u8; 16]) {
+    let cols: [u64; 16] = [0u64; 16]
+    for lo in 0..16 {
+        let col: u64 = 0u64
+        for hi in 0..16 {
+            if bitmap_has(bitmap, ((hi << 4u64) | lo).to_u8()) { col = col | (1u64 << hi) }
+        }
+        cols[lo] = col
+    }
+    let (ok, hi_lut, lo_lut) = try_pack_slices(cols)
+    (ok, lo_lut, hi_lut)
+}
+
+/// Finds the first two set byte values in ascending order when `count` is 1 or 2.
+priv fn first_two_bytes(bitmap: [u64; 4]) -> (u8, u8) {
+    let found: u64 = 0u64
+    let b0: u8 = 0u8
+    let b1: u8 = 0u8
+    for w in 0..4 {
+        let bits: u64 = bitmap[w]
+        while bits != 0u64 {
+            let tz: u64 = bits.trailing_zeros()
+            let val: u8 = (w * 64u64 + tz).to_u8()
+            if found == 0u64 {
+                b0 = val
+            } else if found == 1u64 {
+                b1 = val
+            }
+            found += 1u64
+            bits = bits.clear_lowest()
+        }
+    };
+    (b0, b1)
+}
+
+/// Packs `bitmap` into a single 16-byte exact-match table when every member has a distinct low
+/// nibble (`b & 15`), so membership simplifies to `lut[b & 15] == b` (one swizzle, zero shifts).
+/// Empty slot 0 holds sentinel `1u8` so `0x00` cannot match unless `0x00` is in `bitmap`; all
+/// other empty slots hold `0u8` (no byte with low nibble `!= 0` equals `0u8`).
+priv fn try_pack_exact_lo(bitmap: [u64; 4]) -> (bool, [u8; 16]) {
+    let lut: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let seen: u32 = 0u32
+    for w: u64 in 0..4 {
+        let bits: u64 = bitmap[w]
+        while bits != 0u64 {
+            let tz: u64 = bits.trailing_zeros()
+            let val: u8 = (w * 64u64 + tz).to_u8()
+            let lo: u32 = (tz & 15u64).to_u32()
+            let bit: u32 = 1u32 << lo
+            if (seen & bit) != 0u32 {
+                return (false, [0u8; 16])
+            }
+            seen = seen | bit
+            lut[lo.to_u64()] = val
+            bits = bits.clear_lowest()
+        }
+    };
+    (true, lut)
+}
+
+/// Builds a canonical [[std.bytes.ByteSet]] directly from a 256-bit membership bitmap.
+pub fn std.bytes.ByteSet.from_bitmap(bitmap: [u64; 4]) -> std.bytes.ByteSet {
+    let empty_lut: [u8; 16] = [0u8; 16]
+    let count: u64 = bitmap[0].popcount() + bitmap[1].popcount() + bitmap[2].popcount() + bitmap[3].popcount()
+    if count == 0u64 {
+        return std.bytes.ByteSet {
+            bitmap,
+            lo_lut: empty_lut,
+            hi_lut: empty_lut,
+            mode: std.bytes.ByteSetMode.Empty,
+            has_exact_lo: false,
+            b0: 0u8,
+            b1: 0u8,
+        }
+    }
+    if count == 1u64 {
+        let (b0, _): (u8, u8) = first_two_bytes(bitmap)
+        let lo_lut: [u8; 16] = [0u8; 16]
+        let hi_lut: [u8; 16] = [0u8; 16]
+        lo_lut[(b0 & 15u8).to_u64()] = 1u8
+        hi_lut[(b0 >> 4u8).to_u64()] = 1u8
+        return std.bytes.ByteSet {
+            bitmap,
+            lo_lut,
+            hi_lut,
+            mode: std.bytes.ByteSetMode.Single,
+            has_exact_lo: false,
+            b0,
+            b1: 0u8,
+        }
+    }
+    if count == 2u64 {
+        let (b0, b1): (u8, u8) = first_two_bytes(bitmap)
+        let lo_lut: [u8; 16] = [0u8; 16]
+        let hi_lut: [u8; 16] = [0u8; 16]
+        let lo0: u64 = (b0 & 15u8).to_u64()
+        let hi0: u64 = (b0 >> 4u8).to_u64()
+        let lo1: u64 = (b1 & 15u8).to_u64()
+        let hi1: u64 = (b1 >> 4u8).to_u64()
+        if lo0 == lo1 || hi0 == hi1 {
+            lo_lut[lo0] = 1u8
+            lo_lut[lo1] = 1u8
+            hi_lut[hi0] = 1u8
+            hi_lut[hi1] = 1u8
+        } else {
+            lo_lut[lo0] = 1u8
+            hi_lut[hi0] = 1u8
+            lo_lut[lo1] = 2u8
+            hi_lut[hi1] = 2u8
+        }
+        return std.bytes.ByteSet {
+            bitmap,
+            lo_lut,
+            hi_lut,
+            mode: std.bytes.ByteSetMode.Dual,
+            has_exact_lo: false,
+            b0,
+            b1,
+        }
+    }
+    let (has_exact_lo, exact_lo): (bool, [u8; 16]) = if count <= 16u64 {
+        try_pack_exact_lo(bitmap)
+    } else {
+        (false, empty_lut)
+    }
+    let (row_ok, r_lo, r_hi): (bool, [u8; 16], [u8; 16]) = try_pack_rows(bitmap)
+    let (lut_ok, p_lo, p_hi): (bool, [u8; 16], [u8; 16]) = if row_ok || has_exact_lo {
+        (row_ok, r_lo, r_hi)
+    } else {
+        try_pack_cols(bitmap)
+    }
+    std.bytes.ByteSet {
+        bitmap,
+        lo_lut: if has_exact_lo { exact_lo } else if lut_ok { p_lo } else { empty_lut },
+        hi_lut: if !has_exact_lo && lut_ok { p_hi } else { empty_lut },
+        mode: if lut_ok { std.bytes.ByteSetMode.NibbleLut } else { std.bytes.ByteSetMode.Bitmap },
+        has_exact_lo,
+        b0: 0u8,
+        b1: 0u8,
+    }
+}
+
+/// An empty byte set matching no byte.
+pub fn std.bytes.ByteSet.new() -> std.bytes.ByteSet {
+    std.bytes.ByteSet.from_bitmap([0u64; 4])
+}
+
+/// A byte set containing every byte in `bytes` (`const`-compatible).
+pub fn std.bytes.ByteSet.of(bytes: [u8]) -> std.bytes.ByteSet {
+    let bm: [u64; 4] = [0u64; 4]
+    for i in 0..bytes.len {
+        bitmap_set(mut bm, bytes[i])
+    }
+    std.bytes.ByteSet.from_bitmap(bm)
+}
+
+/// A byte set containing the inclusive byte range `lo..=hi` (empty when `lo > hi`, `const`-compatible).
+pub fn std.bytes.ByteSet.range(lo: u8, hi: u8) -> std.bytes.ByteSet {
+    if lo > hi {
+        return std.bytes.ByteSet.new()
+    }
+    let bm: [u64; 4] = [0u64; 4]
+    for v in lo.to_u64()..(hi.to_u64() + 1u64) {
+        bitmap_set(mut bm, v.to_u8())
+    }
+    std.bytes.ByteSet.from_bitmap(bm)
+}
+
+/// The set union of `a` and `b` (`const`-compatible).
+pub fn std.bytes.ByteSet.union(a: std.bytes.ByteSet, b: std.bytes.ByteSet) -> std.bytes.ByteSet {
+    std.bytes.ByteSet.from_bitmap([
+        a.bitmap[0] | b.bitmap[0],
+        a.bitmap[1] | b.bitmap[1],
+        a.bitmap[2] | b.bitmap[2],
+        a.bitmap[3] | b.bitmap[3],
+    ])
+}
+
+/// A byte set containing all ASCII control bytes `0x00..=0x1F` plus every byte in `extra`
+/// (`const`-compatible: ideal for Windows invalid path characters `<>:"/\|?*`, JSON escapes `"\`,
+/// and HTTP/URI control+delimiter sets).
+pub fn std.bytes.ByteSet.ascii_ctrl_or(extra: [u8]) -> std.bytes.ByteSet {
+    let bm: [u64; 4] = [0x0000_0000_ffff_ffffu64, 0u64, 0u64, 0u64]
+    for i in 0..extra.len {
+        bitmap_set(mut bm, extra[i])
+    }
+    std.bytes.ByteSet.from_bitmap(bm)
+}
+
+/// Duplicates a 16-byte nibble table across both 128-bit lanes of a `simd<u8, 32>` vector for
+/// in-lane `u8x32.swizzle` (`vpshufb` / 2x `tbl1` / 2x `i8x16.swizzle`).
+@inline
+priv fn dup_lut32(lut: [u8; 16]) -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        lut[0], lut[1], lut[2], lut[3], lut[4], lut[5], lut[6], lut[7],
+        lut[8], lut[9], lut[10], lut[11], lut[12], lut[13], lut[14], lut[15],
+        lut[0], lut[1], lut[2], lut[3], lut[4], lut[5], lut[6], lut[7],
+        lut[8], lut[9], lut[10], lut[11], lut[12], lut[13], lut[14], lut[15],
+    ])
+}
+
+/// Whether `b` is a member of `set`.
+@inline
+pub fn std.bytes.ByteSet.contains(set: std.bytes.ByteSet, b: u8) -> bool {
+    bitmap_has(set.bitmap, b)
+}
+
+/// Shared single-swizzle, zero-shift 4x-unrolled SIMD scan for sets whose members all have
+/// distinct low nibbles (`exact_lo[b & 15] == b`), matching bytes (or non-matching when `invert`).
+@inline(always)
+@overflow(wrap)
+priv fn find_exact_lo(exact_lo: [u8; 16], bitmap: [u64; 4], data: [u8], from: u64, invert: bool) -> std.Option<u64>
+    requires from <= data.len
+{
+    let len: u64 = data.len
+    let at: u64 = from
+    if len - at >= 32u64 {
+        let lut32: simd<u8, 32> = dup_lut32(exact_lo)
+        let mask32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        while len - at >= 128u64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, at + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(data, at + 64u64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(data, at + 96u64)
+            let m0: simd<bool, 32> = if invert { lut32.swizzle(v0 & mask32) != v0 } else { lut32.swizzle(v0 & mask32) == v0 }
+            let m1: simd<bool, 32> = if invert { lut32.swizzle(v1 & mask32) != v1 } else { lut32.swizzle(v1 & mask32) == v1 }
+            let m2: simd<bool, 32> = if invert { lut32.swizzle(v2 & mask32) != v2 } else { lut32.swizzle(v2 & mask32) == v2 }
+            let m3: simd<bool, 32> = if invert { lut32.swizzle(v3 & mask32) != v3 } else { lut32.swizzle(v3 & mask32) == v3 }
+            if ((m0 | m1) | (m2 | m3)).bitmask() != 0u32 {
+                let lo: u64 = m0.bitmask().to_u64() | (m1.bitmask().to_u64() << 32u64)
+                if lo != 0u64 {
+                    return .Some(at + lo.trailing_zeros())
+                }
+                let hi: u64 = m2.bitmask().to_u64() | (m3.bitmask().to_u64() << 32u64)
+                return .Some(at + 64u64 + hi.trailing_zeros())
+            }
+            at += 128u64
+        }
+        if len - at >= 64u64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(data, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(data, at + 32u64)
+            let m0: simd<bool, 32> = if invert { lut32.swizzle(v0 & mask32) != v0 } else { lut32.swizzle(v0 & mask32) == v0 }
+            let m1: simd<bool, 32> = if invert { lut32.swizzle(v1 & mask32) != v1 } else { lut32.swizzle(v1 & mask32) == v1 }
+            if (m0 | m1).bitmask() != 0u32 {
+                let lo: u64 = m0.bitmask().to_u64() | (m1.bitmask().to_u64() << 32u64)
+                return .Some(at + lo.trailing_zeros())
+            }
+            at += 64u64
+        }
+        if len - at >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+            let bm: u32 = (if invert { lut32.swizzle(v & mask32) != v } else { lut32.swizzle(v & mask32) == v }).bitmask()
+            if bm != 0u32 {
+                return .Some(at + bm.trailing_zeros().to_u64())
+            }
+            at += 32u64
+        }
+    }
+    if len - at >= 16u64 {
+        let lut16: simd<u8, 16> = std.simd.u8x16.from_array(exact_lo)
+        let mask16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, at)
+        let bm: u32 = (if invert { lut16.swizzle(v & mask16) != v } else { lut16.swizzle(v & mask16) == v }).bitmask()
+        if bm != 0u32 {
+            return .Some(at + bm.trailing_zeros().to_u64())
+        }
+        at += 16u64
+    }
+    find_bitmap_scalar(bitmap, data, at, invert)
+}
+
+/// Single-swizzle, zero-shift 4x-unrolled SIMD scan for sets whose members all have distinct low
+/// nibbles (`exact_lo[b & 15] == b`). Covers HTML escapes, CSV delimiters, and ASCII whitespace.
+@overflow(wrap)
+priv fn find_first_exact_lo(exact_lo: [u8; 16], bitmap: [u64; 4], data: [u8], from: u64) -> std.Option<u64>
+    requires from <= data.len
+{
+    find_exact_lo(exact_lo, bitmap, data, from, false)
+}
+
+/// Single-swizzle, zero-shift 4x-unrolled SIMD scan for the first byte NOT belonging to `set`.
+@overflow(wrap)
+priv fn find_first_not_exact_lo(exact_lo: [u8; 16], bitmap: [u64; 4], data: [u8], from: u64) -> std.Option<u64>
+    requires from <= data.len
+{
+    find_exact_lo(exact_lo, bitmap, data, from, true)
+}
+
+/// Nibble-LUT SIMD scan for the first byte in `data[from..]` matching (or, when `invert` is true,
+/// not matching) `set`.
+@inline(always)
+@overflow(wrap)
+priv fn find_nibble_lut(set: std.bytes.ByteSet, data: [u8], from: u64, invert: bool) -> Option<u64>
+    requires from <= data.len
+{
+    let len: u64 = data.len
+    let at: u64 = from
+    if len - at >= 32u64 {
+        let lo_v: simd<u8, 32> = dup_lut32(set.lo_lut)
+        let hi_v: simd<u8, 32> = dup_lut32(set.hi_lut)
+        let mask_0f: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        if len >= 64u64 {
+            let lim64: u64 = len - 64u64
+            while at <= lim64 {
+                let v0: simd<u8, 32> = std.simd.u8x32.load(data, at)
+                let v1: simd<u8, 32> = std.simd.u8x32.load(data, at + 32u64)
+                let r0: simd<u8, 32> = lo_v.swizzle(v0 & mask_0f) & hi_v.swizzle(v0 >> sh4)
+                let r1: simd<u8, 32> = lo_v.swizzle(v1 & mask_0f) & hi_v.swizzle(v1 >> sh4)
+                let hit: u32 = if invert { ((r0 == 0u8) | (r1 == 0u8)).bitmask() } else { ((r0 | r1) != 0u8).bitmask() }
+                if hit != 0u32 {
+                    let b0: u32 = if invert { (r0 == 0u8).bitmask() } else { (r0 != 0u8).bitmask() }
+                    if b0 != 0u32 {
+                        return .Some(at + b0.trailing_zeros().to_u64())
+                    }
+                    let b1: u32 = if invert { (r1 == 0u8).bitmask() } else { (r1 != 0u8).bitmask() }
+                    return .Some(at + 32u64 + b1.trailing_zeros().to_u64())
+                }
+                at += 64u64
+            }
+        }
+        if len - at >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+            let r: simd<u8, 32> = lo_v.swizzle(v & mask_0f) & hi_v.swizzle(v >> sh4)
+            let m: u32 = if invert { (r == 0u8).bitmask() } else { (r != 0u8).bitmask() }
+            if m != 0u32 {
+                return .Some(at + m.trailing_zeros().to_u64())
+            }
+            at += 32u64
+        }
+    }
+    if len - at >= 16u64 {
+        let lo16: simd<u8, 16> = std.simd.u8x16.from_array(set.lo_lut)
+        let hi16: simd<u8, 16> = std.simd.u8x16.from_array(set.hi_lut)
+        let mask_0f16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+        let sh4_16: simd<u8, 16> = std.simd.u8x16.splat(4u8)
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, at)
+        let r: simd<u8, 16> = lo16.swizzle(v & mask_0f16) & hi16.swizzle(v >> sh4_16)
+        let m: u32 = if invert { (r == 0u8).bitmask() } else { (r != 0u8).bitmask() }
+        if m != 0u32 {
+            return .Some(at + m.trailing_zeros().to_u64())
+        }
+        at += 16u64
+    }
+    find_bitmap_scalar(set.bitmap, data, at, invert)
+}
+
+/// Nibble-LUT SIMD scan for the first byte in `data[from..]` belonging to `set`.
+@overflow(wrap)
+priv fn find_first_nibble_lut(set: std.bytes.ByteSet, data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    find_nibble_lut(set, data, from, false)
+}
+
+/// Nibble-LUT SIMD scan for the first byte in `data[from..]` NOT belonging to `set`.
+@overflow(wrap)
+priv fn find_first_not_nibble_lut(set: std.bytes.ByteSet, data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    find_nibble_lut(set, data, from, true)
+}
+
+/// Shared SIMD scan core for the first byte in `data[from..]` equal to neither `a` nor `b`.
+/// Passing `a == b` specializes to a single-byte scan after inlining.
+@inline(always)
+@overflow(wrap)
+priv fn find_not_dual(a: u8, b: u8, data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    let len: u64 = data.len
+    let at: u64 = from
+    if len >= 64u64 {
+        let lim64: u64 = len - 64u64
+        while at <= lim64 {
+            let v: simd<u8, 64> = std.simd.u8x64.load(data, at)
+            let m: u64 = ((v != a) & (v != b)).bitmask()
+            if m != 0u64 {
+                return .Some(at + m.trailing_zeros())
+            }
+            at += 64u64
+        }
+    }
+    if len - at >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, at)
+        let m: u32 = ((v != a) & (v != b)).bitmask()
+        if m != 0u32 {
+            return .Some(at + m.trailing_zeros().to_u64())
+        }
+        at += 32u64
+    }
+    if len - at >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(data, at)
+        let m: u32 = ((v != a) & (v != b)).bitmask()
+        if m != 0u32 {
+            return .Some(at + m.trailing_zeros().to_u64())
+        }
+        at += 16u64
+    }
+    while at < len {
+        let x: u8 = data[at]
+        if x != a && x != b {
+            return .Some(at)
+        }
+        at += 1u64
+    };
+    .None
+}
+
+/// SIMD scan for the first byte in `data[from..]` that is not equal to `c`.
+@overflow(wrap)
+priv fn find_first_not_single(c: u8, data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    find_not_dual(c, c, data, from)
+}
+
+/// SIMD scan for the first byte in `data[from..]` equal to neither `a` nor `b`.
+@overflow(wrap)
+priv fn find_first_not_dual(a: u8, b: u8, data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    find_not_dual(a, b, data, from)
+}
+
+/// 4x-unrolled 256-bit bitmap scan fallback for arbitrary >8-equivalence-class byte sets.
+@overflow(wrap)
+priv fn find_first_bitmap(bitmap: [u64; 4], data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    let len: u64 = data.len
+    let at: u64 = from
+    if len >= 4u64 {
+        let lim: u64 = len - 4u64
+        while at <= lim {
+            let h0: bool = bitmap_has(bitmap, data[at])
+            let h1: bool = bitmap_has(bitmap, data[at + 1u64])
+            let h2: bool = bitmap_has(bitmap, data[at + 2u64])
+            let h3: bool = bitmap_has(bitmap, data[at + 3u64])
+            if h0 || h1 || h2 || h3 {
+                if h0 { return .Some(at) }
+                if h1 { return .Some(at + 1u64) }
+                if h2 { return .Some(at + 2u64) }
+                return .Some(at + 3u64)
+            }
+            at += 4u64
+        }
+    }
+    find_bitmap_scalar(bitmap, data, at, false)
+}
+
+/// 4x-unrolled negated 256-bit bitmap scan fallback via bitwise-inverted 256-bit mask.
+@inline(always)
+priv fn find_first_not_bitmap(bitmap: [u64; 4], data: [u8], from: u64) -> Option<u64>
+    requires from <= data.len
+{
+    find_first_bitmap([~bitmap[0], ~bitmap[1], ~bitmap[2], ~bitmap[3]], data, from)
+}
+
+/// The offset of the first byte in `data[from..]` belonging to `set`, or `None` when none match
+/// or `from >= data.len`.
+@inline(always)
+pub fn std.bytes.ByteSet.find_first(set: std.bytes.ByteSet, data: [u8], from: u64) -> Option<u64> {
+    if from >= data.len {
+        return .None
+    }
+    if data.len - from < 16u64 {
+        return find_bitmap_scalar(set.bitmap, data, from, false)
+    }
+    match set.mode {
+        std.bytes.ByteSetMode.Empty => .None,
+        std.bytes.ByteSetMode.Single => {
+            let hit: u64 = std.bytes.find_byte(data, from, data.len, set.b0)
+            if hit < data.len { .Some(hit) } else { .None }
+        },
+        std.bytes.ByteSetMode.Dual => {
+            let hit: u64 = std.bytes.find_byte2(data, from, data.len, set.b0, set.b1)
+            if hit < data.len { .Some(hit) } else { .None }
+        },
+        std.bytes.ByteSetMode.NibbleLut => if set.has_exact_lo { find_first_exact_lo(set.lo_lut, set.bitmap, data, from) } else { find_first_nibble_lut(set, data, from) },
+        std.bytes.ByteSetMode.Bitmap => if set.has_exact_lo { find_first_exact_lo(set.lo_lut, set.bitmap, data, from) } else { find_first_bitmap(set.bitmap, data, from) },
+    }
+}
+
+/// The offset of the first byte in `data[from..]` NOT belonging to `set`, or `None` when every
+/// byte in `data[from..]` belongs to `set` or `from >= data.len`.
+@inline(always)
+pub fn std.bytes.ByteSet.find_first_not(set: std.bytes.ByteSet, data: [u8], from: u64) -> Option<u64> {
+    if from >= data.len {
+        return .None
+    }
+    if data.len - from < 16u64 {
+        return find_bitmap_scalar(set.bitmap, data, from, true)
+    }
+    match set.mode {
+        std.bytes.ByteSetMode.Empty => .Some(from),
+        std.bytes.ByteSetMode.Single => find_first_not_single(set.b0, data, from),
+        std.bytes.ByteSetMode.Dual => find_first_not_dual(set.b0, set.b1, data, from),
+        std.bytes.ByteSetMode.NibbleLut => if set.has_exact_lo { find_first_not_exact_lo(set.lo_lut, set.bitmap, data, from) } else { find_first_not_nibble_lut(set, data, from) },
+        std.bytes.ByteSetMode.Bitmap => if set.has_exact_lo { find_first_not_exact_lo(set.lo_lut, set.bitmap, data, from) } else { find_first_not_bitmap(set.bitmap, data, from) },
+    }
+}
+
+/// Whether `data` contains any byte in `set`.
+@inline
+pub fn std.bytes.ByteSet.contains_any(set: std.bytes.ByteSet, data: [u8]) -> bool {
+    set.find_first(data, 0u64) is .Some(_)
+}

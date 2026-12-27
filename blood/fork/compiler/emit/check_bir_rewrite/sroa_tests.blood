@@ -1,0 +1,666 @@
+/// Unit tests for SROA slot blocking and per-block death indexing in `check_bir_rewrite`.
+namespace blood.emit;
+
+priv fn cbr_sroa_t_rc() -> compiler.RcFlags {
+    compiler.RcFlags { borrowed: false, needs_zero: false }
+}
+
+priv fn cbr_sroa_t_io() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+}
+
+priv fn cbr_sroa_t_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn cbr_sroa_t_const(dst: u32, bits: u64) -> compiler.BirInst {
+    cbr_sroa_t_inst(.Const { dst, value: .Scalar { scalar: .I64, bits } })
+}
+
+priv fn cbr_sroa_t_slot(id: u32, move name: str, ty: u32, kind: compiler.BirSlotKind) -> compiler.BirSlot {
+    compiler.BirSlot { id, name, ty, kind }
+}
+
+priv fn cbr_sroa_t_place(root: u32) -> compiler.BirPlace {
+    compiler.BirPlace { root, projections: [] }
+}
+
+/// Minimal module: types 0 = (), 1 = i64, 2 = struct Pair { x: i64, y: i64 } (def 1).
+priv fn cbr_sroa_t_module() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.entry = 0u32
+    m.refs.push(.Callee { sym: compiler.SymbolHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.refs.push(.Layout { id: compiler.LayoutHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 } })
+    m.types = [
+        .Unit,
+        .Scalar { scalar: .I64 },
+        .Struct { def: 1u32 },
+    ]
+    m.structs.push(compiler.BirStructDef {
+        def: 1u32,
+        fields: [
+            compiler.BirField { name: "x", ty: 1u32 },
+            compiler.BirField { name: "y", ty: 1u32 },
+        ],
+        field_ranges: [.None, .None],
+    })
+    m.struct_order = [1u32]
+    m
+}
+
+priv fn cbr_sroa_t_fn(
+    move params: Vec<compiler.BirParam>,
+    move wired: Vec<compiler.BirWiredEntry>,
+    move slots: Vec<compiler.BirSlot>,
+    move reg_types: Vec<u32>,
+    move blocks: Vec<compiler.BirBlock>,
+    move blk_owns: Vec<compiler.BlockOwnership>,
+) -> compiler.BirFunction {
+    let rc = cbr_sroa_t_rc()
+    let nr = reg_types.len()
+    let ns = slots.len()
+    compiler.BirFunction {
+        counted: .Some(compiler.FnOwnership {
+            regs: Vec.filled(nr, rc),
+            slots: Vec.filled(ns, rc),
+            blocks: blk_owns,
+        }),
+        def: 0u32,
+        always_inline: false,
+        budget: .None,
+        overflow: .None,
+        params,
+        return_type: 1u32,
+        slots,
+        reg_types,
+        blocks,
+        uses_arena: false,
+        fails: .None,
+        wired,
+        needs: [],
+        call_caps: [],
+        export_name: .None,
+    }
+}
+
+priv fn cbr_sroa_t_pair_fn(
+    n_slots: u64,
+    move params: Vec<compiler.BirParam>,
+    move wired: Vec<compiler.BirWiredEntry>,
+) -> compiler.BirFunction {
+    let slots: Vec<compiler.BirSlot> = Vec.with_capacity(n_slots)
+    let entry: Vec<compiler.SlotState> = Vec.filled(n_slots, .Uninit)
+    for s in 0..n_slots {
+        slots.push(cbr_sroa_t_slot(s.to_u32(), "p", 2u32, .Local))
+    }
+    let blk = compiler.BirBlock {
+        id: 0u32,
+        label: "",
+        insts: [cbr_sroa_t_const(0u32, 0u64)],
+        term: .Return { value: 0u32, origin: .None },
+        loop_origin: .None,
+    }
+    let bo = compiler.BlockOwnership { dead_on_entry: [], entry, insts: [cbr_sroa_t_io()] }
+    cbr_sroa_t_fn(move params, move wired, move slots, [1u32], [blk], [bo])
+}
+
+priv fn cbr_sroa_t_append_pair_fields(before: compiler.BirFunction, count: u64) -> compiler.BirFunction {
+    let after = before.clone()
+    let base = after.slots.len()
+    for i in 0..count {
+        after.slots.push(cbr_sroa_t_slot((base + i).to_u32(), "f", 1u32, .Local))
+    }
+    if after.counted is .Some {
+        if std.mem.replace<Option<compiler.FnOwnership>>(mut after.counted, .None) is .Some(o) {
+            for _ in 0..count {
+                o.slots.push(cbr_sroa_t_rc())
+            }
+            for bi in 0..o.blocks.len() {
+                for _ in 0..count {
+                    o.blocks[bi].entry.push(.Uninit)
+                }
+            }
+            after.counted = .Some(o)
+        }
+    }
+    after
+}
+
+priv fn cbr_sroa_t_run_slots(
+    m: compiler.BirModule,
+    before: compiler.BirFunction,
+    after: compiler.BirFunction,
+    witnesses: Vec<RewriteWitness>,
+) -> Option<RewriteRefusal> {
+    let vm = try { blood.prove.VerifiedModule.new(m)? } catch {
+        blood.prove.BirFault { .. } => return .Some(.VerifierFailed)
+    }
+    if !vm.simd_widths_ok() { return .Some(.VerifierFailed) }
+    let sc = CbrPackScratch {}
+    let plan = CbrSroaPlan {
+        old_to_w: Vec.filled(before.slots.len(), std.u32.MAX),
+        shapes: Vec.with_capacity(witnesses.len()),
+    }
+    cbr_check_sroa_slots(m, before, after, witnesses, vm, mut sc, mut plan)
+}
+
+/// Builds a single-block function with `n_insts` instructions where `r0` and `r1` are
+/// defined at `0` and `1`, `r2 = MakeStruct(Pair, r0, r1)` is at `make_ii`, and
+/// `StorePlace(slot 0, r2)` is at `store_ii`.
+priv fn cbr_sroa_t_make_fn(
+    n_insts: u64,
+    extra_regs: u64,
+    make_ii: u64,
+    store_ii: u64,
+    move ios: Vec<compiler.InstOwnership>,
+    move dead_on_entry: Vec<u32>,
+) -> compiler.BirFunction {
+    let insts: Vec<compiler.BirInst> = Vec.with_capacity(n_insts)
+    let reg_types: Vec<u32> = Vec.with_capacity(n_insts + extra_regs)
+    let next_r: u32 = 3u32
+    reg_types.push(1u32)
+    reg_types.push(1u32)
+    reg_types.push(2u32)
+    for ii in 0..n_insts {
+        if ii == 0u64 {
+            insts.push(cbr_sroa_t_const(0u32, 10u64))
+        } else if ii == 1u64 {
+            insts.push(cbr_sroa_t_const(1u32, 20u64))
+        } else if ii == make_ii {
+            insts.push(cbr_sroa_t_inst(.MakeStruct { dst: 2u32, struct_hash: 1u32, fields: [0u32, 1u32] }))
+        } else if ii == store_ii {
+            insts.push(cbr_sroa_t_inst(.StorePlace { place: cbr_sroa_t_place(0u32), src: 2u32 }))
+        } else {
+            let dst = next_r
+            next_r += 1u32
+            reg_types.push(1u32)
+            insts.push(cbr_sroa_t_const(dst, ii))
+        }
+    }
+    for _ in 0..extra_regs {
+        reg_types.push(1u32)
+    }
+    let blk = compiler.BirBlock {
+        id: 0u32,
+        label: "",
+        insts,
+        term: .Return { value: 0u32, origin: .None },
+        loop_origin: .None,
+    }
+    let bo = compiler.BlockOwnership { dead_on_entry, entry: [.Uninit], insts: ios }
+    cbr_sroa_t_fn([], [], [cbr_sroa_t_slot(0u32, "p", 2u32, .Local)], move reg_types, [blk], [bo])
+}
+
+priv fn cbr_sroa_t_mark(
+    before: compiler.BirFunction,
+    bi: u64,
+    mut elided: Vec<bool>,
+    mut store_make: Vec<u32>,
+    mut deaths: CbrBlockDeaths,
+) -> Option<RewriteRefusal> {
+    let loc = compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+    let stats = cbr_collect_reg_stats(before, mut loc)
+    let plan = CbrSroaPlan {
+        old_to_w: [0u32],
+        shapes: [CbrAggShape { agg_ty: 2u32, is_struct: true, struct_def: 1u32, field_tys: [1u32, 1u32] }],
+    }
+    cbr_mark_elided_makes(before, bi, plan, stats, mut elided, mut store_make, mut deaths)
+}
+
+priv fn cbr_sroa_t_naive_dead_between(
+    b_io: Vec<compiler.InstOwnership>,
+    make_ii: u64,
+    store_ii: u64,
+    fields: Vec<u32>,
+) -> bool {
+    if store_ii <= make_ii || store_ii - make_ii <= 1u64 { return false }
+    for mid in (make_ii + 1u64)..store_ii {
+        let io = b_io[mid]
+        for fr in fields {
+            if cbr_u32_vec_contains(io.dead_uses, fr) || cbr_u32_vec_contains(io.single_use_dead, fr) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "cbr sroa slots: blocked via params and wired, unblocked, and out-of-range" {
+    let m = cbr_sroa_t_module()
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "p", slot: 1u32, ty: 2u32, convention: .Read },
+        compiler.BirParam { name: "oob", slot: 99u32, ty: 2u32, convention: .Read },
+    ]
+    let wired: Vec<compiler.BirWiredEntry> = [
+        compiler.BirWiredEntry {
+            key: 0u32,
+            wired: compiler.BirWired {
+                callee: 0u32,
+                levels: [
+                    compiler.BirWiredLevel {
+                        slots: [(2u32, 3u32), (100u32, 101u32)],
+                        states: [
+                            compiler.BirWiredStateEntry {
+                                key: 0u32,
+                                state: compiler.BirWiredState {
+                                    carrier: 0u32,
+                                    ty: 2u32,
+                                    convention: .Inout,
+                                    place: cbr_sroa_t_place(4u32),
+                                },
+                            },
+                            compiler.BirWiredStateEntry {
+                                key: 0u32,
+                                state: compiler.BirWiredState {
+                                    carrier: 0u32,
+                                    ty: 2u32,
+                                    convention: .Inout,
+                                    place: cbr_sroa_t_place(102u32),
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    ]
+    // 6 local slots: 0 and 5 are unblocked; 1 is in params; 2, 3, 4 are in wired.
+    let before = cbr_sroa_t_pair_fn(6u64, move params, move wired)
+    let after2 = cbr_sroa_t_append_pair_fields(before, 2u64)
+
+    // Unblocked slot 0 (metadata keys/carrier == 0 must not spuriously block it).
+    let w0: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 0u32, field_slots: [6u32, 7u32] })]
+    assert cbr_sroa_t_run_slots(m, before, after2, w0) is .None
+
+    // Blocked via params (1), wired slot pair (2, 3), wired state root (4).
+    let blocked_ids: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    for bid in blocked_ids {
+        let wb: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: bid, field_slots: [6u32, 7u32] })]
+        assert cbr_sroa_t_run_slots(m, before, after2, wb) == .Some(.InvalidWitness)
+    }
+
+    // Out-of-range witness slots (including 99 which also appears in params).
+    let oob_ids: Vec<u32> = [6u32, 99u32, 100u32, std.u32.MAX]
+    for oid in oob_ids {
+        let wo: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: oid, field_slots: [6u32, 7u32] })]
+        assert cbr_sroa_t_run_slots(m, before, after2, wo) == .Some(.InvalidWitness)
+    }
+
+    // Multiple unblocked witnesses succeed; mixing an unblocked and a blocked witness fails.
+    let after4 = cbr_sroa_t_append_pair_fields(before, 4u64)
+    let w_both: Vec<RewriteWitness> = [
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [6u32, 7u32] }),
+        .Sroa(SroaWitness { old_slot: 5u32, field_slots: [8u32, 9u32] }),
+    ]
+    assert cbr_sroa_t_run_slots(m, before, after4, w_both) is .None
+    let w_mix: Vec<RewriteWitness> = [
+        .Sroa(SroaWitness { old_slot: 0u32, field_slots: [6u32, 7u32] }),
+        .Sroa(SroaWitness { old_slot: 4u32, field_slots: [8u32, 9u32] }),
+    ]
+    assert cbr_sroa_t_run_slots(m, before, after4, w_mix) == .Some(.InvalidWitness)
+
+    // Empty witness list with non-empty params/wired succeeds without checking blocked slots.
+    let w_empty: Vec<RewriteWitness> = []
+    assert cbr_sroa_t_run_slots(m, before, before, w_empty) is .None
+
+    // Empty params and wired (fast unallocated path) accepts slot 0.
+    let plain = cbr_sroa_t_pair_fn(1u64, [], [])
+    let plain_after = cbr_sroa_t_append_pair_fields(plain, 2u64)
+    let w_plain: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 0u32, field_slots: [1u32, 2u32] })]
+    assert cbr_sroa_t_run_slots(m, plain, plain_after, w_plain) is .None
+
+    // Zero old slots with a witness and non-empty params rejects cleanly.
+    let zero_before = cbr_sroa_t_pair_fn(
+        0u64,
+        [compiler.BirParam { name: "p", slot: 0u32, ty: 2u32, convention: .Read }],
+        [],
+    )
+    let zero_after = cbr_sroa_t_append_pair_fields(zero_before, 2u64)
+    let w_zero: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 0u32, field_slots: [0u32, 1u32] })]
+    assert cbr_sroa_t_run_slots(m, zero_before, zero_after, w_zero) == .Some(.InvalidWitness)
+}
+
+test "cbr sroa mark elided makes: exact death boundaries" {
+    let n: u64 = 10u64
+    let mi: u64 = 3u64
+    let ii: u64 = 7u64
+    let deaths = cbr_new_block_deaths()
+
+    // Live throughout, plus unrelated death, dead_on_entry, and unused_def inside window.
+    let ios_ok = Vec.filled(n, cbr_sroa_t_io())
+    ios_ok[4].dead_uses = [3u32]
+    ios_ok[5].single_use_dead = [3u32]
+    ios_ok[6].unused_def = .Some(0u32)
+    let f_ok = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_ok, [0u32, 1u32])
+    let elided = Vec.filled(n, false)
+    let store_make = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_ok, 0u64, mut elided, mut store_make, mut deaths) is .None
+    for k in 0..n {
+        assert elided[k] == (k == mi)
+        let want = if k == ii { mi.to_u32() } else { std.u32.MAX }
+        assert store_make[k] == want
+    }
+
+    // Dead strictly before `mi` (0, 1, 2), at `ii` (7), and after `ii` (8, 9) are ignored by
+    // `cbr_mark_elided_makes` (a death at the store is rejected by whole-store verification).
+    let safe_pos: Vec<u64> = [0u64, 1u64, 2u64, 7u64, 8u64, 9u64]
+    for pos in safe_pos {
+        let ios = Vec.filled(n, cbr_sroa_t_io())
+        ios[pos].dead_uses = [0u32]
+        ios[pos].single_use_dead = [1u32]
+        let f = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios, [])
+        let el = Vec.filled(n, false)
+        let sm = Vec.filled(n, std.u32.MAX)
+        assert cbr_sroa_t_mark(f, 0u64, mut el, mut sm, mut deaths) is .None
+        assert el[mi] && sm[ii] == mi.to_u32()
+    }
+
+    // Dead strictly inside (mi + 1)..ii (4, 5, 6) in either dead_uses or single_use_dead is refused.
+    let bad_pos: Vec<u64> = [4u64, 5u64, 6u64]
+    for pos in bad_pos {
+        let ios_du = Vec.filled(n, cbr_sroa_t_io())
+        ios_du[pos].dead_uses = [0u32]
+        let f_du = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_du, [])
+        let el_du = Vec.filled(n, false)
+        let sm_du = Vec.filled(n, std.u32.MAX)
+        assert cbr_sroa_t_mark(f_du, 0u64, mut el_du, mut sm_du, mut deaths) == .Some(.OwnershipMismatch)
+        assert !el_du[mi] && sm_du[ii] == std.u32.MAX
+
+        let ios_su = Vec.filled(n, cbr_sroa_t_io())
+        ios_su[pos].single_use_dead = [1u32]
+        let f_su = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_su, [])
+        let el_su = Vec.filled(n, false)
+        let sm_su = Vec.filled(n, std.u32.MAX)
+        assert cbr_sroa_t_mark(f_su, 0u64, mut el_su, mut sm_su, mut deaths) == .Some(.OwnershipMismatch)
+        assert !el_su[mi] && sm_su[ii] == std.u32.MAX
+    }
+
+    // Adjacent MakeStruct (2) and StorePlace (3): empty (mi + 1)..ii skips block death load
+    // (the death at the store is ignored only by the marking helper; whole-store verification rejects it).
+    let ios_adj = Vec.filled(6u64, cbr_sroa_t_io())
+    ios_adj[1].dead_uses = [0u32]
+    ios_adj[3].single_use_dead = [0u32]
+    ios_adj[4].dead_uses = [1u32]
+    let f_adj = cbr_sroa_t_make_fn(6u64, 0u64, 2u64, 3u64, move ios_adj, [])
+    let deaths_adj = cbr_new_block_deaths()
+    let el_adj = Vec.filled(6u64, false)
+    let sm_adj = Vec.filled(6u64, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_adj, 0u64, mut el_adj, mut sm_adj, mut deaths_adj) is .None
+    assert el_adj[2] && sm_adj[3] == 2u32
+    assert deaths_adj.first.len() == 0u64
+
+    // Uncounted function skips death checks altogether.
+    let f_unc = cbr_sroa_t_make_fn(n, 0u64, mi, ii, Vec.filled(n, cbr_sroa_t_io()), [])
+    f_unc.counted = .None
+    let el_unc = Vec.filled(n, false)
+    let sm_unc = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_unc, 0u64, mut el_unc, mut sm_unc, mut deaths) is .None
+    assert el_unc[mi] && sm_unc[ii] == mi.to_u32()
+}
+
+test "cbr sroa mark elided makes: multiple deaths, duplicates, and cross-block reuse" {
+    let n: u64 = 12u64
+    let mi: u64 = 4u64
+    let ii: u64 = 8u64
+    let deaths = cbr_new_block_deaths()
+
+    // Two deaths straddling (mi + 1)..ii = [5, 8) without landing inside -> allowed.
+    let ios_two = Vec.filled(n, cbr_sroa_t_io())
+    ios_two[2].dead_uses = [0u32]
+    ios_two[8].single_use_dead = [0u32]
+    let f_two = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_two, [])
+    let el_two = Vec.filled(n, false)
+    let sm_two = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_two, 0u64, mut el_two, mut sm_two, mut deaths) is .None
+    assert el_two[mi] && sm_two[ii] == mi.to_u32()
+
+    // Interleaved multi-death regs and duplicate entries at the same instruction, all outside [5, 8).
+    let ios_multi = Vec.filled(n, cbr_sroa_t_io())
+    ios_multi[0].dead_uses = [0u32, 0u32]
+    ios_multi[0].single_use_dead = [0u32]
+    ios_multi[1].single_use_dead = [1u32]
+    ios_multi[2].dead_uses = [0u32]
+    ios_multi[2].single_use_dead = [0u32]
+    ios_multi[3].dead_uses = [1u32]
+    ios_multi[5].dead_uses = [3u32]
+    ios_multi[6].single_use_dead = [3u32]
+    ios_multi[7].dead_uses = [3u32]
+    ios_multi[8].dead_uses = [0u32]
+    ios_multi[8].single_use_dead = [0u32]
+    ios_multi[9].dead_uses = [1u32]
+    ios_multi[10].single_use_dead = [0u32]
+    ios_multi[11].dead_uses = [1u32]
+    let f_multi = cbr_sroa_t_make_fn(n, 0u64, mi, ii, ios_multi.clone(), [])
+    let el_m = Vec.filled(n, false)
+    let sm_m = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_multi, 0u64, mut el_m, mut sm_m, mut deaths) is .None
+
+    // Adding a single death inside [5, 8) to a straddling multi-death reg must be caught.
+    let inside_pos: Vec<u64> = [5u64, 6u64, 7u64]
+    for pos in inside_pos {
+        let ios_hit = ios_multi.clone()
+        ios_hit[pos].single_use_dead.push(0u32)
+        let f_hit = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_hit, [])
+        let el_h = Vec.filled(n, false)
+        let sm_h = Vec.filled(n, std.u32.MAX)
+        assert cbr_sroa_t_mark(f_hit, 0u64, mut el_h, mut sm_h, mut deaths) == .Some(.OwnershipMismatch)
+    }
+
+    // Reusing `deaths` across a clean block, a single-death block, and a larger register file
+    // must not leak stale multi-death entries from previous blocks.
+    let f_clean = cbr_sroa_t_make_fn(n, 0u64, mi, ii, Vec.filled(n, cbr_sroa_t_io()), [])
+    let el_c = Vec.filled(n, false)
+    let sm_c = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_clean, 0u64, mut el_c, mut sm_c, mut deaths) is .None
+
+    let ios_one = Vec.filled(n, cbr_sroa_t_io())
+    ios_one[2].dead_uses = [0u32]
+    let f_one = cbr_sroa_t_make_fn(n, 0u64, mi, ii, move ios_one, [])
+    let el_o = Vec.filled(n, false)
+    let sm_o = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_one, 0u64, mut el_o, mut sm_o, mut deaths) is .None
+
+    let ios_grow = Vec.filled(n, cbr_sroa_t_io())
+    ios_grow[1].dead_uses = [1u32]
+    ios_grow[6].dead_uses = [1u32]
+    ios_grow[10].dead_uses = [1u32]
+    let f_grow = cbr_sroa_t_make_fn(n, 16u64, mi, ii, move ios_grow, [])
+    let el_g = Vec.filled(n, false)
+    let sm_g = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_grow, 0u64, mut el_g, mut sm_g, mut deaths) == .Some(.OwnershipMismatch)
+
+    // Exhaustive pair parity against the naive scan on a multi-death block.
+    let oracle_ios = Vec.filled(n, cbr_sroa_t_io())
+    oracle_ios[0].dead_uses = [0u32, 0u32]
+    oracle_ios[1].single_use_dead = [1u32]
+    oracle_ios[2].dead_uses = [0u32]
+    oracle_ios[4].single_use_dead = [2u32]
+    oracle_ios[5].dead_uses = [0u32]
+    oracle_ios[5].single_use_dead = [1u32]
+    oracle_ios[7].dead_uses = [1u32]
+    oracle_ios[9].single_use_dead = [0u32]
+    oracle_ios[11].dead_uses = [0u32, 1u32]
+    oracle_ios[3].dead_uses = [10u32]
+    assert deaths.first.len() > 10u64
+    cbr_load_block_deaths(mut deaths, oracle_ios, 6u64)
+    // Reusing a larger buffer with a smaller `nr` must ignore out-of-range `ru >= nr`.
+    assert !cbr_reg_dead_in_range(deaths, 10u32, 0u64, n)
+    let empty_fs: Vec<u32> = []
+    let field_sets: Vec<Vec<u32>> = [empty_fs, [0u32], [1u32], [2u32], [4u32], [0u32, 1u32], [2u32, 4u32]]
+    for fs in field_sets {
+        for a in 0u64..(n + 1u64) {
+            for b in 0u64..(n + 1u64) {
+                assert cbr_field_regs_dead_between(deaths, a, b, fs) == cbr_sroa_t_naive_dead_between(oracle_ios, a, b, fs)
+            }
+        }
+    }
+}
+
+test "cbr sroa mark elided makes: multiple make-store pairs in one block" {
+    let n: u64 = 12u64
+    let insts: Vec<compiler.BirInst> = [
+        cbr_sroa_t_const(0u32, 1u64),
+        cbr_sroa_t_const(1u32, 2u64),
+        cbr_sroa_t_inst(.MakeStruct { dst: 2u32, struct_hash: 1u32, fields: [0u32, 1u32] }),
+        cbr_sroa_t_const(4u32, 3u64),
+        cbr_sroa_t_const(5u32, 4u64),
+        cbr_sroa_t_inst(.StorePlace { place: cbr_sroa_t_place(0u32), src: 2u32 }),
+        cbr_sroa_t_inst(.MakeStruct { dst: 3u32, struct_hash: 1u32, fields: [0u32, 1u32] }),
+        cbr_sroa_t_const(6u32, 5u64),
+        cbr_sroa_t_const(7u32, 6u64),
+        cbr_sroa_t_const(8u32, 7u64),
+        cbr_sroa_t_inst(.StorePlace { place: cbr_sroa_t_place(0u32), src: 3u32 }),
+        cbr_sroa_t_const(9u32, 8u64),
+    ]
+    let reg_types: Vec<u32> = [1u32, 1u32, 2u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let ios = Vec.filled(n, cbr_sroa_t_io())
+    ios[0].dead_uses = [0u32]
+    ios[5].dead_uses = [0u32]
+    ios[10].single_use_dead = [0u32]
+    let blk = compiler.BirBlock {
+        id: 0u32,
+        label: "",
+        insts: insts.clone(),
+        term: .Return { value: 9u32, origin: .None },
+        loop_origin: .None,
+    }
+    let bo = compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: ios.clone() }
+    let f_ok = cbr_sroa_t_fn([], [], [cbr_sroa_t_slot(0u32, "p", 2u32, .Local)], reg_types.clone(), [blk], [bo])
+    let deaths = cbr_new_block_deaths()
+    let el = Vec.filled(n, false)
+    let sm = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_ok, 0u64, mut el, mut sm, mut deaths) is .None
+    assert el[2] && el[6] && sm[5] == 2u32 && sm[10] == 6u32
+
+    // Death of `r1` at 8 falls inside the second pair (7..10) only.
+    ios[8].dead_uses = [1u32]
+    let blk2 = compiler.BirBlock {
+        id: 0u32,
+        label: "",
+        insts,
+        term: .Return { value: 9u32, origin: .None },
+        loop_origin: .None,
+    }
+    let bo2 = compiler.BlockOwnership { dead_on_entry: [], entry: [.Uninit], insts: ios }
+    let f_bad = cbr_sroa_t_fn([], [], [cbr_sroa_t_slot(0u32, "p", 2u32, .Local)], move reg_types, [blk2], [bo2])
+    let el2 = Vec.filled(n, false)
+    let sm2 = Vec.filled(n, std.u32.MAX)
+    assert cbr_sroa_t_mark(f_bad, 0u64, mut el2, mut sm2, mut deaths) == .Some(.OwnershipMismatch)
+}
+
+test "cbr sroa block deaths: wide u64 endpoints and u32.MAX sentinel safety" {
+    let u32_max: u64 = std.u32.MAX.to_u64()
+    let hi_wrap: u64 = 1u64 << 32u64
+    let hi_past: u64 = hi_wrap + 5u64
+    let hi_far: u64 = 1u64 << 33u64
+
+    // Synthetic table: r0 dies once at 5, r1 dies once at u32.MAX (must not collide with
+    // the std.u64.MAX unseen sentinel), r2 dies at 2, u32.MAX, and 2^33 (CSR path), r3 unseen.
+    let wide = CbrBlockDeaths {
+        first: [5u64, u32_max, 2u64, std.u64.MAX],
+        last: [5u64, u32_max, hi_far, 0u64],
+        touched: [0u32, 1u32, 2u32],
+        multi: [2u32],
+        ev_reg: [],
+        ev_pos: [],
+        csr_start: [0u64, 0u64, 0u64, 0u64],
+        csr_len: [0u64, 0u64, 2u64, 0u64],
+        csr: [u32_max, hi_far],
+    }
+
+    // make = 3, store = 1 << 32 (would wrap to 0 in u32): query [4, 1 << 32).
+    assert cbr_reg_dead_in_range(wide, 0u32, 4u64, hi_wrap)
+    assert cbr_field_regs_dead_between(wide, 3u64, hi_wrap, [0u32])
+
+    // make = 3, death at u32.MAX, store = (1 << 32) + 5: query [4, (1 << 32) + 5).
+    assert cbr_reg_dead_in_range(wide, 1u32, 4u64, hi_past)
+    assert cbr_field_regs_dead_between(wide, 3u64, hi_past, [1u32])
+    assert !cbr_reg_dead_in_range(wide, 1u32, 4u64, u32_max)
+    assert !cbr_reg_dead_in_range(wide, 1u32, hi_wrap, hi_past)
+
+    // Multi-death CSR binary search across u32 boundary and unseen sentinel register.
+    assert cbr_reg_dead_in_range(wide, 2u32, 4u64, hi_past)
+    assert !cbr_reg_dead_in_range(wide, 2u32, hi_wrap, hi_far)
+    assert cbr_reg_dead_in_range(wide, 2u32, hi_wrap, hi_far + 1u64)
+    assert !cbr_reg_dead_in_range(wide, 2u32, hi_wrap, hi_wrap)
+    assert !cbr_reg_dead_in_range(wide, 3u32, 0u64, std.u64.MAX)
+}
+
+priv fn cbr_sroa_t_simd_ok(width: u32) -> bool {
+    let m = cbr_sroa_t_module()
+    m.types.push(compiler.BirTypeNode.Simd { lane: .U8, width })
+    let vm = try { blood.prove.VerifiedModule.new(m)? } catch {
+        blood.prove.BirFault { .. } => return false
+    }
+    vm.simd_widths_ok()
+}
+
+test "VerifiedModule.simd_widths_ok flags invalid Simd width and queries stay sealed (b2140)" {
+    let ok_m = cbr_sroa_t_module()
+    ok_m.refs.push(.Layout { id: compiler.LayoutHash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 } })
+    ok_m.refs.push(.Layout { id: compiler.LayoutHash { a: 3u64, b: 0u64, c: 0u64, d: 0u64 } })
+    ok_m.types.push(compiler.BirTypeNode.Buf { elem: 1u32 })
+    ok_m.types.push(compiler.BirTypeNode.Simd { lane: .U8, width: 16u32 })
+    ok_m.types.push(compiler.BirTypeNode.Fn { params: [], ret: 0u32 })
+    ok_m.types.push(compiler.BirTypeNode.Closure { params: [], ret: 0u32 })
+    ok_m.types.push(compiler.BirTypeNode.View { elem: 1u32 })
+    ok_m.types.push(compiler.BirTypeNode.Struct { def: 2u32 })
+    ok_m.types.push(compiler.BirTypeNode.Struct { def: 3u32 })
+    ok_m.types.push(compiler.BirTypeNode.Enum { def: 1u32 })
+    ok_m.structs.push(compiler.BirStructDef {
+        def: 2u32,
+        fields: [compiler.BirField { name: "x", ty: 1u32 }],
+        field_ranges: [.None],
+        linear: true,
+    })
+    ok_m.structs.push(compiler.BirStructDef {
+        def: 3u32,
+        fields: [compiler.BirField { name: "x", ty: 1u32 }],
+        field_ranges: [.None],
+        interior_mut: true,
+    })
+    ok_m.struct_order = [1u32, 2u32, 3u32]
+    ok_m.enums.push(compiler.BirEnumDef {
+        def: 1u32,
+        variants: [compiler.BirVariantDef { name: "A", fields: [], field_ranges: [] }],
+        group: [],
+    })
+    ok_m.enum_order = [1u32]
+    let ok_vm = try { blood.prove.VerifiedModule.new(ok_m)? } catch {
+        blood.prove.BirFault { .. } => { assert false; return }
+    }
+    assert ok_vm.simd_widths_ok()
+    assert ok_vm.struct_row(1u32) is .Some(0u32) && ok_vm.struct_row(99u32) is .None
+    assert ok_vm.enum_row(1u32) is .Some(0u32) && ok_vm.enum_row(99u32) is .None
+    assert ok_vm.is_plain_ty(2u32) && !ok_vm.is_plain_ty(3u32) && !ok_vm.is_plain_ty(99u32)
+    // Fn 5 is plain (non-owning); Closure 6, View 7, linear 8, and interior_mut 9 are not.
+    assert ok_vm.is_plain_ty(5u32) && !ok_vm.is_plain_ty(6u32) && !ok_vm.is_plain_ty(7u32)
+    assert !ok_vm.is_plain_ty(8u32) && !ok_vm.is_plain_ty(9u32)
+
+    // SIMD width boundaries: accepted 1..=64.
+    assert cbr_sroa_t_simd_ok(1u32) && cbr_sroa_t_simd_ok(64u32)
+    assert !cbr_sroa_t_simd_ok(0u32) && !cbr_sroa_t_simd_ok(65u32)
+
+    // Valid body passes infer_unit through the sealed handle.
+    let f_ok = cbr_sroa_t_pair_fn(1u64, [], [])
+    assert try { let _ = ok_vm.infer_unit(mut f_ok)?; true } catch {
+        blood.prove.BirFault { .. } => false
+    }
+
+    let bad_m = cbr_sroa_t_module()
+    bad_m.types.push(compiler.BirTypeNode.Simd { lane: .U8, width: 0u32 })
+    let bad_vm = try { blood.prove.VerifiedModule.new(bad_m)? } catch {
+        blood.prove.BirFault { .. } => { assert false; return }
+    }
+    assert !bad_vm.simd_widths_ok()
+
+    // Precedence: bad SIMD width must yield VerifierFailed ahead of InvalidWitness.
+    let before = cbr_sroa_t_pair_fn(1u64, [], [])
+    let after = cbr_sroa_t_pair_fn(1u64, [], [])
+    let bad_w: Vec<RewriteWitness> = [.Sroa(SroaWitness { old_slot: 99u32, field_slots: [] })]
+    assert check_bir_rewrite(ok_m, before, after, bad_w) == .Some(.InvalidWitness)
+    assert check_bir_rewrite(bad_m, before, after, bad_w) == .Some(.VerifierFailed)
+    let bad_jtm: Vec<RewriteWitness> = [.JumpToMatch(JumpToMatchWitness { pred_bb: 0u32, join_bb: 0u32, target_bb: 0u32, variant_idx: 0u32 })]
+    assert check_bir_rewrite(ok_m, before, after, bad_jtm) == .Some(.InvalidWitness)
+    assert check_bir_rewrite(bad_m, before, after, bad_jtm) == .Some(.VerifierFailed)
+}

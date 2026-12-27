@@ -1,0 +1,2333 @@
+/// Shortest-path algorithms:
+/// - Single-source and single-pair Dijkstra (`u64` and `f64` weights, plus generic callback forms)
+/// - Bidirectional Dijkstra (`u64` weights) using a compact Fibonacci-hashed `SparseDistMap` on
+///   large graphs (starting at `O(sqrt(V))` initial capacity and growing up to `O(V)` visited
+///   nodes, alongside `ceil(V / 16)` 64-bit words of 4-bit-per-node state flags) and dense arrays
+///   on small graphs
+/// - A* heuristic search (`u64` weights)
+/// - Active-bitset Gauss-Seidel Bellman-Ford (`i64` and `f64`) with negative-cycle detection
+///
+/// Kernels are parameterized over `WeightedAdj<W>` with exactly two implementations (linked with
+/// a runtime `edge_shift` for `DiGraph`/`UnGraph`, and CSR for `CsrDiGraph`/`CsrUnGraph`), an
+/// inline 4-ary hole-sifting SoA `MinHeap<K>`, and a zero-cost `PredecessorSink` policy.
+namespace graph
+
+/// Graphs above this node count switch bidirectional Dijkstra from dense `O(V)` arrays to
+/// `SparseDistMap` backed by 4-bit-per-node state flags.
+priv const BIDIRECTIONAL_SPARSE_THRESHOLD: u64 = 2_048
+priv const MIN_HEAP_CAPACITY: u64 = 8
+priv const MAX_SSSP_HEAP_CAPACITY: u64 = 32_768
+priv const MAX_PAIR_HEAP_CAPACITY: u64 = 2_048
+priv const FIBONACCI_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15
+
+// ============================================================================
+// Weighted adjacency views (linked and CSR)
+// ============================================================================
+
+/// Borrowed weighted outgoing-adjacency view shared by linked and CSR shortest-path kernels.
+///
+/// Callers iterate `e` from `first_edge(u)` while `e != edge_end(u)`, advancing via `next_edge(e)`.
+/// Exposing `edge_end(u)` once per node hoists `offsets[u + 1]` out of the CSR inner loop while
+/// keeping `NONE_IDX` as the linked sentinel.
+priv trait WeightedAdj<W> {
+    fn node_count(g: Self) -> u64
+    fn first_edge(g: Self, u: u64) -> u32
+    fn edge_end(g: Self, u: u64) -> u32
+    fn next_edge(g: Self, e: u32) -> u32
+    fn edge_target(g: Self, e: u32) -> u32
+    fn edge_weight(g: Self, e: u32) -> view W from { g }
+    fn edge_id(g: Self, e: u32) -> EdgeId
+    fn reaches(g: Self, from: NodeId, to: NodeId) -> bool fails { Error }
+}
+
+/// Weighted view over `LinkedAdj`. `edge_shift` is `0` for `DiGraph` and `1` for `UnGraph`
+/// (two half-edges per edge weight), keeping both graphs on one monomorphized kernel.
+@derive(Copy)
+priv struct LinkedWeightedAdj<W> {
+    priv adj: LinkedAdj,
+    priv weights: [W],
+    priv edge_shift: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn LinkedWeightedAdj.edge_slot<W>(g: LinkedWeightedAdj<W>, e: u32) -> u64 {
+    e.to_u64() >> g.edge_shift
+}
+
+impl<W> WeightedAdj<W> for LinkedWeightedAdj<W> {
+    @inline(always)
+    fn node_count(g: LinkedWeightedAdj<W>) -> u64 { g.adj.node_count() }
+
+    @inline(always)
+    fn first_edge(g: LinkedWeightedAdj<W>, u: u64) -> u32 { g.adj.first_edge(u) }
+
+    @inline(always)
+    fn edge_end(g: LinkedWeightedAdj<W>, u: u64) -> u32 { g.adj.edge_end(u) }
+
+    @inline(always)
+    fn next_edge(g: LinkedWeightedAdj<W>, e: u32) -> u32 { g.adj.next_edge(e) }
+
+    @inline(always)
+    fn edge_target(g: LinkedWeightedAdj<W>, e: u32) -> u32 { g.adj.edge_target(e) }
+
+    @inline(always)
+    fn edge_weight(g: LinkedWeightedAdj<W>, e: u32) -> view W {
+        g.weights[g.edge_slot(e)]
+    }
+
+    @inline(always)
+    fn edge_id(g: LinkedWeightedAdj<W>, e: u32) -> EdgeId {
+        EdgeId { raw: g.edge_slot(e).to_u32() }
+    }
+
+    @cold
+    fn reaches(g: LinkedWeightedAdj<W>, from: NodeId, to: NodeId) -> bool fails { Error } {
+        has_path(g.adj, from, to)?
+    }
+}
+
+/// Weighted view over `CsrAdj` with contiguous targets and weights and no index shift.
+@derive(Copy)
+priv struct CsrWeightedAdj<W> {
+    priv adj: CsrAdj,
+    priv weights: [W],
+}
+
+impl<W> WeightedAdj<W> for CsrWeightedAdj<W> {
+    @inline(always)
+    fn node_count(g: CsrWeightedAdj<W>) -> u64 { g.adj.node_count() }
+
+    @inline(always)
+    fn first_edge(g: CsrWeightedAdj<W>, u: u64) -> u32 { g.adj.first_edge(u) }
+
+    @inline(always)
+    fn edge_end(g: CsrWeightedAdj<W>, u: u64) -> u32 { g.adj.edge_end(u) }
+
+    @inline(always)
+    fn next_edge(g: CsrWeightedAdj<W>, e: u32) -> u32 { g.adj.next_edge(e) }
+
+    @inline(always)
+    fn edge_target(g: CsrWeightedAdj<W>, e: u32) -> u32 { g.adj.edge_target(e) }
+
+    @inline(always)
+    fn edge_weight(g: CsrWeightedAdj<W>, e: u32) -> view W { g.weights[e.to_u64()] }
+
+    @inline(always)
+    fn edge_id(_g: CsrWeightedAdj<W>, e: u32) -> EdgeId { EdgeId { raw: e } }
+
+    @cold
+    fn reaches(g: CsrWeightedAdj<W>, from: NodeId, to: NodeId) -> bool fails { Error } {
+        has_path(g.adj, from, to)?
+    }
+}
+
+@inline(always)
+priv fn digraph_weighted_out<N, W>(g: DiGraph<N, W>) -> LinkedWeightedAdj<W> {
+    LinkedWeightedAdj { adj: digraph_out_adj(g), weights: g.edges.view_of(), edge_shift: 0 }
+}
+
+@inline(always)
+priv fn digraph_weighted_in<N, W>(g: DiGraph<N, W>) -> LinkedWeightedAdj<W> {
+    let adj = LinkedAdj { adj: g.in_adj.view_of(), links: g.in_links.view_of() }
+    LinkedWeightedAdj { adj, weights: g.edges.view_of(), edge_shift: 0 }
+}
+
+@inline(always)
+priv fn ungraph_weighted<N, W>(g: UnGraph<N, W>) -> LinkedWeightedAdj<W> {
+    LinkedWeightedAdj { adj: ungraph_out_adj(g), weights: g.edges.view_of(), edge_shift: 1 }
+}
+
+@inline(always)
+priv fn csr_digraph_weighted<N, W>(g: CsrDiGraph<N, W>) -> CsrWeightedAdj<W> {
+    CsrWeightedAdj { adj: csr_digraph_out_adj(g), weights: g.weights.view_of() }
+}
+
+@inline(always)
+priv fn csr_ungraph_weighted<N, W>(g: CsrUnGraph<N, W>) -> CsrWeightedAdj<W> {
+    CsrWeightedAdj { adj: csr_ungraph_out_adj(g), weights: g.weights.view_of() }
+}
+
+// ============================================================================
+// Inline 4-ary SoA min-heap
+// ============================================================================
+
+/// Strict `<` for finite heap keys, avoiding `std.Ord`'s NaN-ordering branches on `f64`
+/// because callers validate finiteness before pushing.
+priv trait HeapKey {
+    fn less(a: Self, b: Self) -> bool
+}
+
+impl HeapKey for u64 {
+    @inline(always)
+    fn less(a: u64, b: u64) -> bool { a < b }
+}
+
+impl HeapKey for f64 {
+    @inline(always)
+    fn less(a: f64, b: f64) -> bool { a < b }
+}
+
+/// 4-ary hole-sifting min-heap storing keys and `u32` node indices in parallel SoA buffers.
+priv struct MinHeap<K> {
+    priv keys: Vec<K>,
+    priv nodes: Vec<u32>,
+}
+
+@inline
+priv fn MinHeap.with_capacity<K>(capacity: u64) -> MinHeap<K> {
+    MinHeap {
+        keys: Vec.with_capacity(capacity),
+        nodes: Vec.with_capacity(capacity),
+    }
+}
+
+@inline(always)
+priv fn MinHeap.is_empty<K>(h: MinHeap<K>) -> bool {
+    h.keys.len() == 0
+}
+
+@inline(always)
+priv fn MinHeap.peek_key<K: Copy + Storable>(h: MinHeap<K>) -> K {
+    h.keys[0]
+}
+
+@cold
+@overflow(wrap)
+priv fn MinHeap.sift_up<K: Copy + Storable + HeapKey>(mut h: MinHeap<K>, start: u64, key: K, node: u32) {
+    let n = h.keys.len()
+    let keys = h.keys.slice_mut(0, n)
+    let nodes = h.nodes.slice_mut(0, n)
+    let i = start
+    while i > 0 {
+        let parent = (i - 1) >> 2
+        let parent_key = keys[parent]
+        if !key.less(parent_key) {
+            break
+        }
+        keys[i] = parent_key
+        nodes[i] = nodes[parent]
+        i = parent
+    }
+    keys[i] = key
+    nodes[i] = node
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MinHeap.push<K: Copy + Storable + HeapKey>(mut h: MinHeap<K>, key: K, node: u32) {
+    let i = h.keys.len()
+    h.keys.push(key.clone())
+    h.nodes.push(node)
+    if i > 0 {
+        let parent = (i - 1) >> 2
+        if key.less(h.keys[parent]) {
+            h.sift_up(i, key, node)
+        }
+    }
+}
+
+/// Returns the `(index, key)` of the smallest among four contiguous children starting at `c0`,
+/// breaking ties toward the lowest index.
+@inline(always)
+@overflow(wrap)
+priv fn min_of_four<K: Copy + Storable + HeapKey>(keys: [K], c0: u64) -> (u64, K) {
+    let k0 = keys[c0]
+    let k1 = keys[c0 + 1]
+    let (a, ka) = if k1.less(k0) { (c0 + 1, k1) } else { (c0, k0) }
+    let k2 = keys[c0 + 2]
+    let k3 = keys[c0 + 3]
+    let (b, kb) = if k3.less(k2) { (c0 + 3, k3) } else { (c0 + 2, k2) }
+    if kb.less(ka) { (b, kb) } else { (a, ka) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MinHeap.pop<K: Copy + Storable + HeapKey>(mut h: MinHeap<K>) -> (K, u32) {
+    let top_key = h.keys[0].clone()
+    let top_node = h.nodes[0]
+    let n = h.keys.len() - 1
+    let last_key = h.keys[n].clone()
+    let last_node = h.nodes[n]
+    h.keys.truncate(n)
+    h.nodes.truncate(n)
+    if n == 0 {
+        return (top_key, top_node)
+    }
+    let keys = h.keys.slice_mut(0, n)
+    let nodes = h.nodes.slice_mut(0, n)
+    let i: u64 = 0
+    let c0: u64 = 1
+    while c0 + 3 < n {
+        let (best, best_key) = min_of_four(keys, c0)
+        if !best_key.less(last_key) {
+            keys[i] = last_key
+            nodes[i] = last_node
+            return (top_key, top_node)
+        }
+        keys[i] = best_key
+        nodes[i] = nodes[best]
+        i = best
+        c0 = (i << 2) + 1
+    }
+    if c0 < n {
+        let best = c0
+        let best_key = keys[c0]
+        if c0 + 1 < n {
+            let k1 = keys[c0 + 1]
+            if k1.less(best_key) {
+                best = c0 + 1
+                best_key = k1
+            }
+            if c0 + 2 < n {
+                let k2 = keys[c0 + 2]
+                if k2.less(best_key) {
+                    best = c0 + 2
+                    best_key = k2
+                }
+            }
+        }
+        if best_key.less(last_key) {
+            keys[i] = best_key
+            nodes[i] = nodes[best]
+            i = best
+        }
+    }
+    keys[i] = last_key
+    nodes[i] = last_node
+    (top_key, top_node)
+}
+
+@inline(always)
+priv fn clamp_heap_capacity(n: u64, limit: u64) -> u64 {
+    if n < MIN_HEAP_CAPACITY {
+        MIN_HEAP_CAPACITY
+    } else if n > limit {
+        limit
+    } else {
+        n
+    }
+}
+
+// ============================================================================
+// Shared policies, overflow tracking, and weight validation
+// ============================================================================
+
+/// Zero-cost policy selecting distance-only vs predecessor-recording single-source Dijkstra.
+priv trait PredecessorSink {
+    fn record(mut sink: Self, node: u64, pred: u32)
+}
+
+@derive(Copy)
+priv struct NoPredecessors {}
+
+impl PredecessorSink for NoPredecessors {
+    @inline(always)
+    fn record(mut _sink: NoPredecessors, _node: u64, _pred: u32) {}
+}
+
+impl PredecessorSink for PredecessorTable {
+    @inline(always)
+    fn record(mut sink: PredecessorTable, node: u64, pred: u32) {
+        sink.entries[node] = pred
+    }
+}
+
+/// Lazily allocated bitset tracking `u64` SSSP nodes reached via an overflowing edge.
+priv struct OverflowSet {
+    priv bits: Vec<u64>,
+}
+
+@inline(always)
+priv fn OverflowSet.new() -> OverflowSet {
+    OverflowSet { bits: [] }
+}
+
+/// Lazily marks `v` as reached only via an overflowing `u64` edge so far.
+@cold
+priv fn OverflowSet.record(mut set: OverflowSet, dist: [u64], v: u64) {
+    if dist[v] != U64_INF {
+        return
+    }
+    if set.bits.len() == 0 {
+        set.bits = Vec.filled(bitset_words(dist.len()), 0)
+    }
+    let bits = set.bits.slice_mut(0, set.bits.len())
+    let _ = bit_test_and_set(mut bits, v)
+}
+
+@cold
+priv fn OverflowSet.check_marked(bits: [u64], dist: [u64]) fails { Error } {
+    for v in 0..dist.len() {
+        if bit_test(bits, v) && dist[v] == U64_INF {
+            fail .DistanceOverflow
+        }
+    }
+}
+
+/// Fails [[Error.DistanceOverflow]] if any marked node stayed without a finite distance.
+@inline(always)
+priv fn OverflowSet.check(set: OverflowSet, dist: [u64]) fails { Error } {
+    if set.bits.len() != 0 {
+        OverflowSet.check_marked(set.bits.view_of(), dist)?
+    }
+}
+
+/// Fails [[Error.DistanceOverflow]] when an overflowed single-pair search can still reach `goal`.
+@cold
+priv fn fail_if_overflow_reaches<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+    goal: NodeId,
+) fails { Error } {
+    if g.reaches(start, goal)? {
+        fail .DistanceOverflow
+    }
+}
+
+/// Termination state of a single-pair `u64` shortest-path search.
+@derive(Copy, Eq)
+priv enum PairOutcome {
+    Unreached,
+    Overflowed,
+    Found,
+}
+
+priv fn finish_single_pair_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+    goal: NodeId,
+    cost: u64,
+    pred: [u32],
+    outcome: PairOutcome,
+) -> Option<PathU64> fails { Error } {
+    match outcome {
+        .Unreached => .None,
+        .Overflowed => {
+            fail_if_overflow_reaches(g, start, goal)?
+            .None
+        },
+        .Found => {
+            let .Some(nodes) = reconstruct_path(start, goal, pred, true) else {
+                return .None
+            }
+            .Some(PathU64 { cost, nodes })
+        },
+    }
+}
+
+@inline(always)
+priv fn validate_finite_f64(w: f64, edge: EdgeId) fails { Error } {
+    if !std.f64.is_finite(w) {
+        fail .NonFiniteWeight(edge)
+    }
+}
+
+@inline(always)
+priv fn checked_step_f64(d: f64, w: f64, edge: EdgeId) -> f64 fails { Error } {
+    validate_finite_f64(w, edge)?
+    if w < 0.0 {
+        fail .NegativeWeight(edge)
+    }
+    let nd = d + w
+    if !std.f64.is_finite(nd) {
+        fail .DistanceOverflow
+    }
+    nd
+}
+
+// ============================================================================
+// Single-source and single-pair Dijkstra (u64, f64, and callback) and A*
+// ============================================================================
+
+/// Force-inlined into the three wrappers below so `{ w => w }` compiles with no indirect call
+/// while each wrapper stays a single shared body across directed and undirected graphs.
+@inline(always)
+@overflow(wrap)
+priv fn dijkstra_single_source_u64<E, G: WeightedAdj<E>, P: PredecessorSink>(
+    g: G,
+    start: NodeId,
+    start_index: u64,
+    mut predecessors: P,
+    weight_of: (view E) -> u64 from { weight_of },
+) -> Vec<u64> fails { Error } {
+    let n = g.node_count()
+    let dist_vec = Vec.filled(n, U64_INF)
+    let overflowed = OverflowSet.new()
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        dist[start_index] = 0
+        let heap = MinHeap.with_capacity<u64>(clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY))
+        heap.push(0, start.raw)
+        while !heap.is_empty() {
+            let (d, u_raw) = heap.pop()
+            let u = u_raw.to_u64()
+            if d > dist[u] {
+                continue
+            }
+            let e = g.first_edge(u)
+            let end = g.edge_end(u)
+            while e != end {
+                let v_raw = g.edge_target(e)
+                let next = g.next_edge(e)
+                let w = weight_of(g.edge_weight(e))
+                if w >= U64_INF - d {
+                    overflowed.record(dist, v_raw.to_u64())
+                } else {
+                    let nd = d + w
+                    let v = v_raw.to_u64()
+                    if nd < dist[v] {
+                        dist[v] = nd
+                        predecessors.record(v, u_raw)
+                        heap.push(nd, v_raw)
+                    }
+                }
+                e = next
+            }
+        }
+    }
+    overflowed.check(dist_vec.view_of())?
+    dist_vec
+}
+
+priv fn dijkstra_distances_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+) -> DistancesU64 fails { Error } {
+    let start_index = check_node(start, g.node_count())?
+    let predecessors = NoPredecessors {}
+    let dist = dijkstra_single_source_u64(g, start, start_index, mut predecessors, { w => w })?
+    DistancesU64 { start, dist }
+}
+
+priv fn dijkstra_paths_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsU64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let dist = {
+        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
+        dijkstra_single_source_u64(g, start, start_index, mut predecessors, { w => w })?
+    }
+    ShortestPathsU64 { start, dist, pred: pred_vec }
+}
+
+priv fn dijkstra_u64_by<E>(
+    g: LinkedWeightedAdj<E>,
+    start: NodeId,
+    weight_of: (view E) -> u64 from { weight_of },
+) -> ShortestPathsU64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let dist = {
+        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
+        dijkstra_single_source_u64(g, start, start_index, mut predecessors, weight_of)?
+    }
+    ShortestPathsU64 { start, dist, pred: pred_vec }
+}
+
+@overflow(wrap)
+priv fn dijkstra_to_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let goal_index = check_node(goal, n)?
+    if start_index == goal_index {
+        return .Some(PathU64 { cost: 0, nodes: [start] })
+    }
+    let dist_vec = Vec.filled(n, U64_INF)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let outcome = PairOutcome.Unreached
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        let pred = pred_vec.slice_mut(0, n)
+        dist[start_index] = 0
+        let heap = MinHeap.with_capacity<u64>(clamp_heap_capacity(n, MAX_PAIR_HEAP_CAPACITY))
+        heap.push(0, start.raw)
+        while !heap.is_empty() {
+            let (d, u_raw) = heap.pop()
+            let u = u_raw.to_u64()
+            if d > dist[u] {
+                continue
+            }
+            if u == goal_index {
+                outcome = .Found
+                break
+            }
+            let e = g.first_edge(u)
+            let end = g.edge_end(u)
+            while e != end {
+                let v_raw = g.edge_target(e)
+                let next = g.next_edge(e)
+                let w = g.edge_weight(e)
+                if w >= U64_INF - d {
+                    outcome = .Overflowed
+                } else {
+                    let nd = d + w
+                    let v = v_raw.to_u64()
+                    if nd < dist[v] {
+                        dist[v] = nd
+                        pred[v] = u_raw
+                        heap.push(nd, v_raw)
+                    }
+                }
+                e = next
+            }
+        }
+    }
+    finish_single_pair_u64(g, start, goal, dist_vec[goal_index], pred_vec.view_of(), outcome)?
+}
+
+@overflow(wrap)
+priv fn astar_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+    goal: NodeId,
+    heuristic: NodeId -> u64 from { heuristic },
+) -> Option<PathU64> fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let goal_index = check_node(goal, n)?
+    if start_index == goal_index {
+        return .Some(PathU64 { cost: 0, nodes: [start] })
+    }
+    let g_score_vec = Vec.filled(n, U64_INF)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let closed_vec = Vec.filled(n, 0u8)
+    let outcome = PairOutcome.Unreached
+    {
+        let g_score = g_score_vec.slice_mut(0, n)
+        let pred = pred_vec.slice_mut(0, n)
+        let closed = closed_vec.slice_mut(0, n)
+        g_score[start_index] = 0
+        let heap = MinHeap.with_capacity<u64>(clamp_heap_capacity(n, MAX_PAIR_HEAP_CAPACITY))
+        heap.push(heuristic(start), start.raw)
+        while !heap.is_empty() {
+            let (_, u_raw) = heap.pop()
+            let u = u_raw.to_u64()
+            if closed[u] != 0 {
+                continue
+            }
+            if u == goal_index {
+                outcome = .Found
+                break
+            }
+            closed[u] = 1
+            let d = g_score[u]
+            let e = g.first_edge(u)
+            let end = g.edge_end(u)
+            while e != end {
+                let v_raw = g.edge_target(e)
+                let next = g.next_edge(e)
+                let v = v_raw.to_u64()
+                let w = g.edge_weight(e)
+                if w >= U64_INF - d {
+                    if closed[v] == 0 {
+                        outcome = .Overflowed
+                    }
+                } else {
+                    let nd = d + w
+                    if nd < g_score[v] {
+                        g_score[v] = nd
+                        pred[v] = u_raw
+                        closed[v] = 0
+                        let h = heuristic(NodeId { raw: v_raw })
+                        let f = if h >= U64_INF - nd { U64_INF - 1 } else { nd + h }
+                        heap.push(f, v_raw)
+                    }
+                }
+                e = next
+            }
+        }
+    }
+    finish_single_pair_u64(g, start, goal, g_score_vec[goal_index], pred_vec.view_of(), outcome)?
+}
+
+@overflow(wrap)
+priv fn dijkstra_single_source_f64<G: WeightedAdj<f64>, P: PredecessorSink>(
+    g: G,
+    start: NodeId,
+    start_index: u64,
+    mut predecessors: P,
+) -> Vec<f64> fails { Error } {
+    let n = g.node_count()
+    let dist_vec = Vec.filled(n, std.f64.INFINITY)
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        dist[start_index] = 0.0
+        let heap = MinHeap.with_capacity<f64>(clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY))
+        heap.push(0.0, start.raw)
+        while !heap.is_empty() {
+            let (d, u_raw) = heap.pop()
+            let u = u_raw.to_u64()
+            if d > dist[u] {
+                continue
+            }
+            let e = g.first_edge(u)
+            let end = g.edge_end(u)
+            while e != end {
+                let v_raw = g.edge_target(e)
+                let next = g.next_edge(e)
+                let nd = checked_step_f64(d, g.edge_weight(e), g.edge_id(e))?
+                let v = v_raw.to_u64()
+                if nd < dist[v] {
+                    dist[v] = nd
+                    predecessors.record(v, u_raw)
+                    heap.push(nd, v_raw)
+                }
+                e = next
+            }
+        }
+    }
+    dist_vec
+}
+
+@inline
+priv fn dijkstra_distances_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+) -> DistancesF64 fails { Error } {
+    let start_index = check_node(start, g.node_count())?
+    let predecessors = NoPredecessors {}
+    let dist = dijkstra_single_source_f64(g, start, start_index, mut predecessors)?
+    DistancesF64 { start, dist }
+}
+
+@inline
+priv fn dijkstra_paths_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsF64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let dist = {
+        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
+        dijkstra_single_source_f64(g, start, start_index, mut predecessors)?
+    }
+    ShortestPathsF64 { start, dist, pred: pred_vec }
+}
+
+@overflow(wrap)
+priv fn dijkstra_to_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathF64> fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let goal_index = check_node(goal, n)?
+    if start_index == goal_index {
+        return .Some(PathF64 { cost: 0.0, nodes: [start] })
+    }
+    let dist_vec = Vec.filled(n, std.f64.INFINITY)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let found = false
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        let pred = pred_vec.slice_mut(0, n)
+        dist[start_index] = 0.0
+        let heap = MinHeap.with_capacity<f64>(clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY))
+        heap.push(0.0, start.raw)
+        while !heap.is_empty() {
+            let (d, u_raw) = heap.pop()
+            let u = u_raw.to_u64()
+            if d > dist[u] {
+                continue
+            }
+            if u == goal_index {
+                found = true
+                break
+            }
+            let e = g.first_edge(u)
+            let end = g.edge_end(u)
+            while e != end {
+                let v_raw = g.edge_target(e)
+                let next = g.next_edge(e)
+                let nd = checked_step_f64(d, g.edge_weight(e), g.edge_id(e))?
+                let v = v_raw.to_u64()
+                if nd < dist[v] {
+                    dist[v] = nd
+                    pred[v] = u_raw
+                    heap.push(nd, v_raw)
+                }
+                e = next
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let .Some(nodes) = reconstruct_path(start, goal, pred_vec.view_of(), true) else {
+        return .None
+    }
+    .Some(PathF64 { cost: dist_vec[goal_index], nodes })
+}
+
+// ============================================================================
+// Compact Fibonacci-hashed SparseDistMap and bidirectional Dijkstra (u64)
+// ============================================================================
+
+/// Open-addressed linear-probing table mapping `node: u32 -> (dist: u64, pred: u32)`.
+///
+/// Invariant: `slots.len()` is a power of two `>= 4` (`initial_capacity` returns at least 256),
+/// `NONE_IDX` marks empty slots, and load stays at most 75% (growing before insert when
+/// `len * 4 >= capacity * 3`, so a 1,024-slot map holds up to 768 entries before the next insert
+/// grows). At least one `NONE_IDX` slot always remains, so every probe sequence terminates.
+priv struct SparseDistMap {
+    priv slots: Vec<SparseDistMap.Slot>,
+    priv len: u64,
+}
+
+/// Packed 16-byte slot keeping key, predecessor, and distance in one cache line.
+@derive(Copy, Eq)
+priv struct SparseDistMap.Slot {
+    priv key: u32,
+    priv pred: u32,
+    priv dist: u64,
+}
+
+@inline(always)
+priv fn SparseDistMap.Slot.empty() -> SparseDistMap.Slot {
+    SparseDistMap.Slot { key: NONE_IDX, pred: NONE_IDX, dist: U64_INF }
+}
+
+@inline(always)
+priv fn SparseDistMap.Slot.new(key: u32, pred: u32, dist: u64) -> SparseDistMap.Slot {
+    SparseDistMap.Slot { key, pred, dist }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SparseDistMap.hash(key: u32, mask: u64) -> u64 {
+    ((key.to_u64() * FIBONACCI_HASH_MULTIPLIER) >> 32) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn SparseDistMap.probe(slots: [SparseDistMap.Slot], key: u32) -> Option<u64> {
+    let capacity = slots.len()
+    if capacity == 0 {
+        return .None
+    }
+    let mask = capacity - 1
+    let i = SparseDistMap.hash(key, mask)
+    while i < capacity {
+        let slot_key = slots[i].key
+        if slot_key == key {
+            return .Some(i)
+        }
+        if slot_key == NONE_IDX {
+            return .None
+        }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+/// Returns the first empty slot along `key`'s probe chain. Requires `slots.len()` to be a power
+/// of two `>= 4` with at least one `NONE_IDX` slot (guaranteed by the `<= 75%` load invariant).
+@inline(always)
+@overflow(wrap)
+priv fn SparseDistMap.probe_empty(slots: [SparseDistMap.Slot], key: u32) -> u64 {
+    let mask = slots.len() - 1
+    let i = SparseDistMap.hash(key, mask)
+    while i < slots.len() && slots[i].key != NONE_IDX {
+        i = (i + 1) & mask
+    }
+    i
+}
+
+@inline
+priv fn SparseDistMap.with_capacity(pow2_capacity: u64) -> SparseDistMap {
+    SparseDistMap {
+        slots: Vec.filled(pow2_capacity, SparseDistMap.Slot.empty()),
+        len: 0,
+    }
+}
+
+/// Initial nonzero power-of-two capacity sized for `O(sqrt(V))` settled entries on `n` nodes.
+@inline
+@overflow(wrap)
+priv fn SparseDistMap.initial_capacity(n: u64) -> u64 {
+    let target = std.u64.isqrt(n) * 16
+    let capacity: u64 = 256
+    while capacity < target && capacity < n {
+        capacity = capacity << 1
+    }
+    capacity
+}
+
+@inline
+priv fn SparseDistMap.get_dist(m: SparseDistMap, key: u32) -> u64 {
+    let slots = m.slots.view_of()
+    match SparseDistMap.probe(slots, key) {
+        .Some(i) => slots[i].dist,
+        .None => U64_INF,
+    }
+}
+
+@inline
+priv fn SparseDistMap.get_pred(m: SparseDistMap, key: u32) -> u32 {
+    let slots = m.slots.view_of()
+    match SparseDistMap.probe(slots, key) {
+        .Some(i) => slots[i].pred,
+        .None => NONE_IDX,
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn SparseDistMap.grow(mut m: SparseDistMap) {
+    let new_capacity = m.slots.len() << 1
+    let next_vec = Vec.filled(new_capacity, SparseDistMap.Slot.empty())
+    {
+        let old_slots = m.slots.view_of()
+        let new_slots = next_vec.slice_mut(0, new_capacity)
+        for entry in old_slots {
+            if entry.key != NONE_IDX {
+                let slot = SparseDistMap.probe_empty(new_slots, entry.key)
+                if slot < new_slots.len() {
+                    new_slots[slot] = entry
+                }
+            }
+        }
+    }
+    m.slots = move next_vec
+}
+
+/// Inserts a key guaranteed to be absent (caller checked the seen bit).
+@inline
+@overflow(wrap)
+priv fn SparseDistMap.insert_new(mut m: SparseDistMap, key: u32, new_dist: u64, pred: u32) {
+    if m.len * 4 >= m.slots.len() * 3 {
+        m.grow()
+    }
+    let capacity = m.slots.len()
+    if capacity == 0 {
+        return
+    }
+    let slots = m.slots.slice_mut(0, capacity)
+    let slot = SparseDistMap.probe_empty(slots, key)
+    if slot < slots.len() {
+        slots[slot] = SparseDistMap.Slot.new(key, pred, new_dist)
+        m.len += 1
+    }
+}
+
+/// Relaxes an already-present key (caller checked the seen bit); returns `true` on improvement.
+@inline
+priv fn SparseDistMap.relax_existing(mut m: SparseDistMap, key: u32, new_dist: u64, pred: u32) -> bool {
+    let capacity = m.slots.len()
+    let slots = m.slots.slice_mut(0, capacity)
+    let .Some(i) = SparseDistMap.probe(slots, key) else {
+        return false
+    }
+    if new_dist < slots[i].dist {
+        slots[i] = SparseDistMap.Slot.new(key, pred, new_dist)
+        return true
+    }
+    false
+}
+
+/// 4-bit-per-node state flags: bit 0 forward seen, bit 1 forward closed,
+/// bit 2 backward seen, bit 3 backward closed.
+priv const FLAG_FORWARD_SEEN: u64 = 1
+priv const FLAG_FORWARD_CLOSED: u64 = 2
+priv const FLAG_BACKWARD_SEEN: u64 = 4
+priv const FLAG_BACKWARD_CLOSED: u64 = 8
+
+@derive(Copy)
+priv struct SideBits {
+    priv own_seen: u64,
+    priv own_closed: u64,
+    priv other_seen: u64,
+}
+
+@inline(always)
+priv fn SideBits.forward() -> SideBits {
+    SideBits {
+        own_seen: FLAG_FORWARD_SEEN,
+        own_closed: FLAG_FORWARD_CLOSED,
+        other_seen: FLAG_BACKWARD_SEEN,
+    }
+}
+
+@inline(always)
+priv fn SideBits.backward() -> SideBits {
+    SideBits {
+        own_seen: FLAG_BACKWARD_SEEN,
+        own_closed: FLAG_BACKWARD_CLOSED,
+        other_seen: FLAG_FORWARD_SEEN,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn flag_words(n: u64) -> u64 {
+    (n + 15) >> 4
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn flag_get(flags: [u64], node: u64) -> u64 {
+    let word = node >> 4
+    if word >= flags.len() {
+        return 0
+    }
+    (flags[word] >> ((node & 15) << 2)) & 15
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn flag_set(mut flags: [u64], node: u64, bit: u64) {
+    let word = node >> 4
+    if word < flags.len() {
+        flags[word] = flags[word] | (bit << ((node & 15) << 2))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PathMode {
+    CostOnly,
+    WithPath,
+}
+
+/// Best meeting node and overflow state shared across both sides of bidirectional Dijkstra.
+@derive(Copy)
+priv struct MeetingPoint {
+    priv cost: u64,
+    priv node: u32,
+    priv saw_overflow: bool,
+}
+
+@inline(always)
+priv fn MeetingPoint.new() -> MeetingPoint {
+    MeetingPoint { cost: U64_INF, node: NONE_IDX, saw_overflow: false }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MeetingPoint.should_stop(m: MeetingPoint, forward_min: u64, backward_min: u64) -> bool {
+    forward_min >= m.cost || backward_min >= m.cost || forward_min >= m.cost - backward_min
+}
+
+@inline(always)
+priv fn MeetingPoint.record_overflow_if_unmet(mut m: MeetingPoint) {
+    if m.cost == U64_INF {
+        m.saw_overflow = true
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn MeetingPoint.consider(mut m: MeetingPoint, own_dist: u64, other_dist: u64, node: u32) {
+    if other_dist == U64_INF {
+        return
+    }
+    if other_dist >= U64_INF - own_dist {
+        m.saw_overflow = true
+        return
+    }
+    let total = own_dist + other_dist
+    if total < m.cost {
+        m.cost = total
+        m.node = node
+    }
+}
+
+impl PredecessorLookup for SparseDistMap {
+    @inline(always)
+    fn predecessor_of(table: SparseDistMap, node: u32) -> u32 {
+        table.get_pred(node)
+    }
+}
+
+/// Joins the forward path `start -> meet` with the backward predecessor chain `meet -> goal`.
+priv fn reconstruct_bidirectional<P: PredecessorLookup>(
+    start: NodeId,
+    goal: NodeId,
+    meet: u32,
+    forward_pred: P,
+    backward_pred: P,
+    n: u64,
+) -> Option<Vec<NodeId>> {
+    let .Some(path) = reconstruct_path_with(start, NodeId { raw: meet }, forward_pred, n) else {
+        return .None
+    }
+    let backward_node = backward_pred.predecessor_of(meet)
+    let backward_steps: u64 = 0
+    while backward_node != NONE_IDX && backward_steps < n {
+        path.push(NodeId { raw: backward_node })
+        if backward_node == goal.raw {
+            break
+        }
+        backward_node = backward_pred.predecessor_of(backward_node)
+        backward_steps += 1
+    }
+    .Some(move path)
+}
+
+priv fn finish_bidirectional<G: WeightedAdj<u64>, P: PredecessorLookup>(
+    forward: G,
+    start: NodeId,
+    goal: NodeId,
+    meeting: MeetingPoint,
+    forward_pred: P,
+    backward_pred: P,
+    mode: PathMode,
+) -> Option<PathU64> fails { Error } {
+    if meeting.node == NONE_IDX || meeting.cost == U64_INF {
+        if meeting.saw_overflow {
+            fail_if_overflow_reaches(forward, start, goal)?
+        }
+        return .None
+    }
+    if mode is .CostOnly {
+        return .Some(PathU64 { cost: meeting.cost, nodes: [] })
+    }
+    let .Some(nodes) = reconstruct_bidirectional(
+        start, goal, meeting.node, forward_pred, backward_pred, forward.node_count(),
+    ) else {
+        return .None
+    }
+    .Some(PathU64 { cost: meeting.cost, nodes })
+}
+
+/// Expands one frontier node on either side of sparse bidirectional Dijkstra.
+@overflow(wrap)
+priv fn expand_bidirectional_sparse<G: WeightedAdj<u64>>(
+    g: G,
+    mut own_heap: MinHeap<u64>,
+    mut own_map: SparseDistMap,
+    other_map: SparseDistMap,
+    mut flags: [u64],
+    bits: SideBits,
+    mut meeting: MeetingPoint,
+) {
+    let (d, u_raw) = own_heap.pop()
+    let u = u_raw.to_u64()
+    if (flag_get(flags, u) & bits.own_closed) != 0 {
+        return
+    }
+    flag_set(mut flags, u, bits.own_closed)
+    let e = g.first_edge(u)
+    let end = g.edge_end(u)
+    while e != end {
+        let v_raw = g.edge_target(e)
+        let next = g.next_edge(e)
+        let v = v_raw.to_u64()
+        let state = flag_get(flags, v)
+        if (state & bits.own_closed) == 0 {
+            let w = g.edge_weight(e)
+            if w >= U64_INF - d {
+                meeting.saw_overflow = true
+            } else {
+                let nd = d + w
+                let improved = if (state & bits.own_seen) == 0 {
+                    flag_set(mut flags, v, bits.own_seen)
+                    own_map.insert_new(v_raw, nd, u_raw)
+                    true
+                } else {
+                    own_map.relax_existing(v_raw, nd, u_raw)
+                }
+                if improved {
+                    own_heap.push(nd, v_raw)
+                    if (state & bits.other_seen) != 0 {
+                        meeting.consider(nd, other_map.get_dist(v_raw), v_raw)
+                    }
+                }
+            }
+        }
+        e = next
+    }
+}
+
+@overflow(wrap)
+priv fn bidirectional_dijkstra_sparse_u64<G: WeightedAdj<u64>>(
+    forward: G,
+    backward: G,
+    start: NodeId,
+    goal: NodeId,
+    mode: PathMode,
+) -> Option<PathU64> fails { Error } {
+    let n = forward.node_count()
+    let map_capacity = SparseDistMap.initial_capacity(n)
+    let heap_capacity = map_capacity >> 1
+    let forward_map = SparseDistMap.with_capacity(map_capacity)
+    let backward_map = SparseDistMap.with_capacity(map_capacity)
+    let forward_heap = MinHeap.with_capacity<u64>(heap_capacity)
+    let backward_heap = MinHeap.with_capacity<u64>(heap_capacity)
+    let words = flag_words(n)
+    let flags_vec = Vec.filled(words, 0u64)
+    let meeting = MeetingPoint.new()
+    {
+        let flags = flags_vec.slice_mut(0, words)
+        flag_set(mut flags, start.raw.to_u64(), FLAG_FORWARD_SEEN)
+        flag_set(mut flags, goal.raw.to_u64(), FLAG_BACKWARD_SEEN)
+        forward_map.insert_new(start.raw, 0, NONE_IDX)
+        backward_map.insert_new(goal.raw, 0, NONE_IDX)
+        forward_heap.push(0, start.raw)
+        backward_heap.push(0, goal.raw)
+
+        while !forward_heap.is_empty() && !backward_heap.is_empty() {
+            let forward_min = forward_heap.peek_key()
+            let backward_min = backward_heap.peek_key()
+            if meeting.should_stop(forward_min, backward_min) {
+                meeting.record_overflow_if_unmet()
+                break
+            }
+            if forward_min <= backward_min {
+                expand_bidirectional_sparse(
+                    forward,
+                    mut forward_heap,
+                    mut forward_map,
+                    backward_map,
+                    mut flags,
+                    SideBits.forward(),
+                    mut meeting,
+                )
+            } else {
+                expand_bidirectional_sparse(
+                    backward,
+                    mut backward_heap,
+                    mut backward_map,
+                    forward_map,
+                    mut flags,
+                    SideBits.backward(),
+                    mut meeting,
+                )
+            }
+        }
+    }
+    finish_bidirectional(forward, start, goal, meeting, forward_map, backward_map, mode)?
+}
+
+/// Expands one frontier node on either side of dense bidirectional Dijkstra.
+@overflow(wrap)
+priv fn expand_bidirectional_dense<G: WeightedAdj<u64>>(
+    g: G,
+    mut own_heap: MinHeap<u64>,
+    mut own_dist: [u64],
+    mut own_pred: [u32],
+    other_dist: [u64],
+    mut meeting: MeetingPoint,
+) {
+    let (d, u_raw) = own_heap.pop()
+    let u = u_raw.to_u64()
+    if d > own_dist[u] {
+        return
+    }
+    let e = g.first_edge(u)
+    let end = g.edge_end(u)
+    while e != end {
+        let v_raw = g.edge_target(e)
+        let next = g.next_edge(e)
+        let w = g.edge_weight(e)
+        if w >= U64_INF - d {
+            meeting.saw_overflow = true
+        } else {
+            let nd = d + w
+            let v = v_raw.to_u64()
+            if nd < own_dist[v] {
+                own_dist[v] = nd
+                own_pred[v] = u_raw
+                own_heap.push(nd, v_raw)
+                meeting.consider(nd, other_dist[v], v_raw)
+            }
+        }
+        e = next
+    }
+}
+
+/// Bidirectional Dijkstra on paired forward and backward weighted views (directed or symmetric).
+@overflow(wrap)
+priv fn bidirectional_dijkstra_u64<G: WeightedAdj<u64>>(
+    forward: G,
+    backward: G,
+    start: NodeId,
+    goal: NodeId,
+    mode: PathMode,
+) -> Option<PathU64> fails { Error } {
+    let n = forward.node_count()
+    let start_index = check_node(start, n)?
+    let goal_index = check_node(goal, n)?
+    if start_index == goal_index {
+        let nodes: Vec<NodeId> = if mode is .WithPath { [start] } else { [] }
+        return .Some(PathU64 { cost: 0, nodes })
+    }
+    if n > BIDIRECTIONAL_SPARSE_THRESHOLD {
+        return bidirectional_dijkstra_sparse_u64(forward, backward, start, goal, mode)?
+    }
+    let forward_dist_vec = Vec.filled(n, U64_INF)
+    let backward_dist_vec = Vec.filled(n, U64_INF)
+    let forward_pred_vec = Vec.filled(n, NONE_IDX)
+    let backward_pred_vec = Vec.filled(n, NONE_IDX)
+    let meeting = MeetingPoint.new()
+    {
+        let forward_dist = forward_dist_vec.slice_mut(0, n)
+        let backward_dist = backward_dist_vec.slice_mut(0, n)
+        let forward_pred = forward_pred_vec.slice_mut(0, n)
+        let backward_pred = backward_pred_vec.slice_mut(0, n)
+        let capacity = clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY)
+        let forward_heap = MinHeap.with_capacity<u64>(capacity)
+        let backward_heap = MinHeap.with_capacity<u64>(capacity)
+        forward_dist[start_index] = 0
+        backward_dist[goal_index] = 0
+        forward_heap.push(0, start.raw)
+        backward_heap.push(0, goal.raw)
+
+        while !forward_heap.is_empty() && !backward_heap.is_empty() {
+            let forward_min = forward_heap.peek_key()
+            let backward_min = backward_heap.peek_key()
+            if meeting.should_stop(forward_min, backward_min) {
+                meeting.record_overflow_if_unmet()
+                break
+            }
+            if forward_min <= backward_min {
+                expand_bidirectional_dense(
+                    forward,
+                    mut forward_heap,
+                    mut forward_dist,
+                    mut forward_pred,
+                    backward_dist,
+                    mut meeting,
+                )
+            } else {
+                expand_bidirectional_dense(
+                    backward,
+                    mut backward_heap,
+                    mut backward_dist,
+                    mut backward_pred,
+                    forward_dist,
+                    mut meeting,
+                )
+            }
+        }
+    }
+    finish_bidirectional(
+        forward,
+        start,
+        goal,
+        meeting,
+        PredecessorTable { entries: forward_pred_vec.view_of() },
+        PredecessorTable { entries: backward_pred_vec.view_of() },
+        mode,
+    )?
+}
+
+@inline
+priv fn bidirectional_dijkstra_cost_u64<G: WeightedAdj<u64>>(
+    forward: G,
+    backward: G,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<u64> fails { Error } {
+    match bidirectional_dijkstra_u64(forward, backward, start, goal, .CostOnly)? {
+        .Some(path) => .Some(path.cost),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Active-bitset Gauss-Seidel Bellman-Ford (i64, f64, and exact f64 fallback)
+// ============================================================================
+
+/// Active-bitset scheduler for Gauss-Seidel Bellman-Ford, storing two adjacent `words`-wide halves
+/// in one flat mutable slice (keeping slice-level writes with no per-write `Vec` copy-on-write
+/// checks) so `advance` swaps `current_base` and `next_base` in `O(1)` instead of copying and
+/// clearing `words` entries each round.
+///
+/// Relaxing `u -> v` with `v > u` activates `v` in the current round (either in the caller's
+/// in-flight `word` or a strictly later word of the current half); `v <= u` defers `v` to the next
+/// half. Because every word of the current half is cleared by `take_word` and never rewritten at or
+/// behind the scan cursor, the finished half is already zeroed when `advance` swaps the bases.
+@derive(Copy)
+priv struct ActiveFrontier {
+    priv bits: [u64],
+    priv current_base: u64,
+    priv next_base: u64,
+    priv has_next: bool,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ActiveFrontier.new(mut bits: [u64], words: u64, start: u64) -> ActiveFrontier {
+    bits[start >> 6] = 1 << (start & 63)
+    ActiveFrontier { bits, current_base: 0, next_base: words, has_next: false }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ActiveFrontier.take_word(mut f: ActiveFrontier, word_index: u64) -> u64 {
+    let index = f.current_base + word_index
+    let word = f.bits[index]
+    f.bits[index] = 0
+    word
+}
+
+/// Schedules `v` after relaxing `u -> v` during word `word_index`, returning the updated
+/// in-flight bitmask `word`.
+@inline(always)
+@overflow(wrap)
+priv fn ActiveFrontier.mark(
+    mut f: ActiveFrontier,
+    u: u64,
+    v: u64,
+    word_index: u64,
+    word: u64,
+) -> u64 {
+    let target_word = v >> 6
+    let target_mask = 1u64 << (v & 63)
+    if v > u {
+        if target_word == word_index {
+            return word | target_mask
+        }
+        let index = f.current_base + target_word
+        f.bits[index] = f.bits[index] | target_mask
+    } else {
+        let index = f.next_base + target_word
+        f.bits[index] = f.bits[index] | target_mask
+        f.has_next = true
+    }
+    word
+}
+
+@inline(always)
+priv fn ActiveFrontier.advance(mut f: ActiveFrontier) -> bool {
+    if !f.has_next {
+        return false
+    }
+    let cleared = f.current_base
+    f.current_base = f.next_base
+    f.next_base = cleared
+    f.has_next = false
+    true
+}
+
+/// Number of 64-bit two's-complement limbs in the exact binary64 superaccumulator
+/// (2240 bits, bit 0 = 2^-1074; holds exact sums of up to `n * A <= (2^32 - 1)^2` finite `f64`
+/// weights, covering single cycles and all `n` rounds of exact Gauss-Seidel Bellman-Ford
+/// across `A` stored adjacency entries, since max shift is 2045 -> limb 32 and sign bit sits
+/// at bit 2239).
+priv const F64_ACC_LIMBS: u64 = 35
+priv const F64_FRACTION_MASK: u64 = 0x000F_FFFF_FFFF_FFFF
+
+/// Adds finite `val` to the two's-complement superaccumulator at `acc[base..base + 35]`.
+@cold
+@overflow(wrap)
+priv fn f64_acc_add(mut acc: [u64], base: u64, val: f64) {
+    let bits = val.to_bits()
+    let is_negative = (bits >> 63) != 0
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & F64_FRACTION_MASK
+    let (mant, shift) = if exp == 0 {
+        if frac == 0 {
+            return
+        }
+        (frac, 0u64)
+    } else {
+        ((1 << 52) | frac, exp - 1)
+    }
+    let w = shift >> 6
+    let b = shift & 63
+    let lo = mant << b
+    let hi = if b != 0 { mant >> (64 - b) } else { 0 }
+    if !is_negative {
+        let a0 = acc[base + w]
+        let s0 = a0 + lo
+        let carry: u64 = if s0 < a0 { 1 } else { 0 }
+        acc[base + w] = s0
+        let a1 = acc[base + w + 1]
+        let s1a = a1 + hi
+        let c1: u64 = if s1a < a1 { 1 } else { 0 }
+        let s1b = s1a + carry
+        carry = c1 + (if s1b < s1a { 1 } else { 0 })
+        acc[base + w + 1] = s1b
+        let i = w + 2
+        while carry != 0 && i < F64_ACC_LIMBS {
+            let ai = acc[base + i]
+            let si = ai + carry
+            carry = if si < ai { 1 } else { 0 }
+            acc[base + i] = si
+            i += 1
+        }
+    } else {
+        let a0 = acc[base + w]
+        let borrow: u64 = if a0 < lo { 1 } else { 0 }
+        acc[base + w] = a0 - lo
+        let a1 = acc[base + w + 1]
+        let d1a = a1 - hi
+        let b1: u64 = if a1 < hi { 1 } else { 0 }
+        let d1b = d1a - borrow
+        borrow = b1 + (if d1a < borrow { 1 } else { 0 })
+        acc[base + w + 1] = d1b
+        let i = w + 2
+        while borrow != 0 && i < F64_ACC_LIMBS {
+            let ai = acc[base + i]
+            let next_borrow: u64 = if ai < borrow { 1 } else { 0 }
+            acc[base + i] = ai - borrow
+            borrow = next_borrow
+            i += 1
+        }
+    }
+}
+
+@cold
+priv fn f64_acc_is_negative(acc: [u64], base: u64) -> bool {
+    (acc[base + F64_ACC_LIMBS - 1] >> 63) != 0
+}
+
+@cold
+priv fn f64_acc_lt(a: [u64], a_base: u64, b: [u64], b_base: u64) -> bool {
+    let a_negative = f64_acc_is_negative(a, a_base)
+    let b_negative = f64_acc_is_negative(b, b_base)
+    if a_negative != b_negative {
+        return a_negative
+    }
+    for step in 0..F64_ACC_LIMBS {
+        let i = F64_ACC_LIMBS - 1 - step
+        let av = a[a_base + i]
+        let bv = b[b_base + i]
+        if av != bv {
+            return av < bv
+        }
+    }
+    false
+}
+
+/// Converts the exact two's-complement accumulator at `acc[base..base + 35]` to the nearest
+/// binary64 value (ties to even). Returns `.None` when the magnitude rounds to `>= 2^1024`.
+@cold
+@overflow(wrap)
+priv fn f64_acc_to_f64(acc: [u64], base: u64) -> Option<f64> {
+    let is_negative = f64_acc_is_negative(acc, base)
+    let mag: [u64; 35] = [0; 35]
+    if !is_negative {
+        for i in 0..F64_ACC_LIMBS {
+            mag[i] = acc[base + i]
+        }
+    } else {
+        let carry: u64 = 1
+        for i in 0..F64_ACC_LIMBS {
+            let v = ~acc[base + i]
+            let s = v + carry
+            carry = if s < v { 1 } else { 0 }
+            mag[i] = s
+        }
+    }
+    let top: u64 = 0
+    let any = false
+    let k = F64_ACC_LIMBS
+    while k > 0 {
+        k -= 1
+        if mag[k] != 0 {
+            top = k
+            any = true
+            break
+        }
+    }
+    if !any {
+        return .Some(0.0)
+    }
+    let sign_bit: u64 = if is_negative { 1 << 63 } else { 0 }
+    let msb = top * 64 + (63 - mag[top].leading_zeros())
+    if msb <= 52 {
+        return .Some(std.f64.from_bits(sign_bit | mag[0]))
+    }
+    let shift = msb - 52
+    let lw = shift >> 6
+    let lb = shift & 63
+    let lo_word = mag[lw]
+    let hi_word = if lw + 1 < F64_ACC_LIMBS { mag[lw + 1] } else { 0 }
+    let sig = (lo_word >> lb) | (if lb != 0 { hi_word << (64 - lb) } else { 0 })
+    let half_bit = shift - 1
+    let half = ((mag[half_bit >> 6] >> (half_bit & 63)) & 1) != 0
+    let sticky = false
+    if shift > 1 {
+        let full = half_bit >> 6
+        let rem = half_bit & 63
+        for i in 0..full {
+            if mag[i] != 0 {
+                sticky = true
+            }
+        }
+        if rem != 0 && (mag[full] & ((1 << rem) - 1)) != 0 {
+            sticky = true
+        }
+    }
+    let sig_rounded = sig
+    let exp_rounded = msb - 51
+    if half && (sticky || (sig_rounded & 1) != 0) {
+        sig_rounded += 1
+        if sig_rounded == (1 << 53) {
+            sig_rounded = 1 << 52
+            exp_rounded += 1
+        }
+    }
+    if exp_rounded >= 2047 {
+        return .None
+    }
+    .Some(std.f64.from_bits(sign_bit | (exp_rounded << 52) | (sig_rounded & F64_FRACTION_MASK)))
+}
+
+/// Walks `pred` (treating `v_raw`'s predecessor as `u_raw` without mutating `pred`) for
+/// `pred.len()` steps starting at `u_raw`. For non-empty `pred`, requires `u_raw < pred.len()` and
+/// every non-`NONE_IDX` entry of `pred` to be `< pred.len()`. In a `pred.len()`-vertex functional
+/// graph, hitting `NONE_IDX` means the chain is acyclic; otherwise the node reached after
+/// `pred.len()` steps is guaranteed to lie on the cycle.
+@cold
+priv fn bellman_ford_cycle_node(pred: [u32], u_raw: u32, v_raw: u32) -> Option<NodeId> {
+    if pred.len() == 0 {
+        return .None
+    }
+    let cur = u_raw
+    for _ in 0..pred.len() {
+        if cur == NONE_IDX {
+            return .None
+        }
+        cur = if cur == v_raw { u_raw } else { pred[cur.to_u64()] }
+    }
+    if cur == NONE_IDX { .None } else { .Some(NodeId { raw: cur }) }
+}
+
+/// Returns a node guaranteed to lie on the cycle detected on round `n - 1` when relaxing
+/// `u_raw -> v_raw`. Falls back to `v_raw` only if the predecessor chain ended at
+/// `NONE_IDX` (unreachable on round `n - 1` under monotonic relaxation).
+@cold
+priv fn bellman_ford_cycle_witness(pred: [u32], u_raw: u32, v_raw: u32) -> NodeId {
+    bellman_ford_cycle_node(pred, u_raw, v_raw) ?? NodeId { raw: v_raw }
+}
+
+/// Minimum finite weight among edges `from -> to`.
+@cold
+priv fn min_edge_weight_f64<G: WeightedAdj<f64>>(
+    g: G,
+    from: u32,
+    to: u32,
+) -> Option<f64> fails { Error } {
+    let best: Option<f64> = .None
+    let u = from.to_u64()
+    let e = g.first_edge(u)
+    let end = g.edge_end(u)
+    while e != end {
+        let v_raw = g.edge_target(e)
+        let next = g.next_edge(e)
+        if v_raw == to {
+            let w = g.edge_weight(e)
+            validate_finite_f64(w, g.edge_id(e))?
+            best = match best {
+                .Some(prev) if prev <= w => .Some(prev),
+                .Some(_) | .None => .Some(w.to_owned()),
+            }
+        }
+        e = next
+    }
+    best
+}
+
+/// Checks the exact cycle weight of the cycle reached from `u_raw` in `pred` (with `pred[v_raw]`
+/// treated as `u_raw`; the cycle need not include the virtual `v_raw -> u_raw` link), starting
+/// at `node`.
+@cold
+priv fn f64_cycle_is_negative<G: WeightedAdj<f64>>(
+    g: G,
+    pred: [u32],
+    u_raw: u32,
+    v_raw: u32,
+    node: NodeId,
+) -> bool fails { Error } {
+    let acc: [u64; 35] = [0; 35]
+    let cur = node.raw
+    for _ in 0..pred.len() {
+        let prev = if cur == v_raw { u_raw } else { pred[cur.to_u64()] }
+        if prev == NONE_IDX {
+            return false
+        }
+        let .Some(w) = min_edge_weight_f64(g, prev, cur)? else {
+            return false
+        }
+        f64_acc_add(mut acc, 0, w)
+        cur = prev
+        if cur == node.raw {
+            return f64_acc_is_negative(acc, 0)
+        }
+    }
+    false
+}
+
+@cold
+priv fn find_negative_cycle_f64<G: WeightedAdj<f64>>(
+    g: G,
+    pred: [u32],
+    u_raw: u32,
+    v_raw: u32,
+) -> Option<NodeId> fails { Error } {
+    let .Some(node) = bellman_ford_cycle_node(pred, u_raw, v_raw) else {
+        return .None
+    }
+    if f64_cycle_is_negative(g, pred, u_raw, v_raw, node)? {
+        .Some(node)
+    } else {
+        .None
+    }
+}
+
+/// Direction of a signed `i64` addition overflow (`du + w`).
+@derive(Copy)
+priv enum OverflowSign {
+    Negative,
+    Positive,
+}
+
+/// Classifies an overflowing `du + w` on `i64` edge `u_raw -> v_raw`: when `sign` is
+/// `.Negative` (both operands negative) and walking `pred` from `u_raw` (with `pred[v_raw]`
+/// treated as `u_raw`) reaches a cycle, returns [[Error.NegativeCycle]] naming a node on that
+/// cycle; otherwise returns [[Error.DistanceOverflow]].
+@cold
+priv fn bellman_ford_overflow_error_i64(
+    pred: [u32],
+    u_raw: u32,
+    v_raw: u32,
+    sign: OverflowSign,
+) -> Error {
+    if sign is .Negative {
+        if bellman_ford_cycle_node(pred, u_raw, v_raw) is .Some(node) {
+            return .NegativeCycle(node)
+        }
+    }
+    .DistanceOverflow
+}
+
+@cold
+priv fn bellman_ford_overflow_error_f64<G: WeightedAdj<f64>>(
+    g: G,
+    pred: [u32],
+    u_raw: u32,
+    v_raw: u32,
+    du: f64,
+    w: f64,
+) -> Error fails { Error } {
+    if du < 0.0 && w < 0.0 {
+        if find_negative_cycle_f64(g, pred, u_raw, v_raw)? is .Some(node) {
+            return .NegativeCycle(node)
+        }
+    }
+    .DistanceOverflow
+}
+
+/// Runs exact 2240-bit superaccumulator Bellman-Ford when rounded `f64` relaxation cannot
+/// distinguish a genuine negative cycle from floating-point rounding drift.
+@cold
+@overflow(wrap)
+priv fn bellman_ford_exact_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsF64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let total = n * F64_ACC_LIMBS
+    let exact_vec = Vec.filled(total, 0u64)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let reached_vec = Vec.filled(n, 0u8)
+    let words = bitset_words(n)
+    let active_vec = Vec.filled(words * 2, 0u64)
+    let trial: [u64; 35] = [0; 35]
+    {
+        let exact = exact_vec.slice_mut(0, total)
+        let pred = pred_vec.slice_mut(0, n)
+        let reached = reached_vec.slice_mut(0, n)
+        let active = active_vec.slice_mut(0, words * 2)
+        let frontier = ActiveFrontier.new(mut active, words, start_index)
+        reached[start_index] = 1
+        for round in 0..n {
+            for word_index in 0..words {
+                let word = frontier.take_word(word_index)
+                while word != 0 {
+                    let tz = std.u64.trailing_zeros(word)
+                    word = word & (word - 1)
+                    let u = (word_index << 6) + tz
+                    let u_raw = u.to_u32()
+                    let u_base = u * F64_ACC_LIMBS
+                    let e = g.first_edge(u)
+                    let end = g.edge_end(u)
+                    while e != end {
+                        let v_raw = g.edge_target(e)
+                        let next = g.next_edge(e)
+                        let w = g.edge_weight(e)
+                        validate_finite_f64(w, g.edge_id(e))?
+                        for j in 0..F64_ACC_LIMBS {
+                            trial[j] = exact[u_base + j]
+                        }
+                        f64_acc_add(mut trial, 0, w)
+                        let v = v_raw.to_u64()
+                        let v_base = v * F64_ACC_LIMBS
+                        if reached[v] == 0 || f64_acc_lt(trial, 0, exact, v_base) {
+                            if round == n - 1 {
+                                fail .NegativeCycle(bellman_ford_cycle_witness(pred, u_raw, v_raw))
+                            }
+                            for j in 0..F64_ACC_LIMBS {
+                                exact[v_base + j] = trial[j]
+                            }
+                            pred[v] = u_raw
+                            reached[v] = 1
+                            word = frontier.mark(u, v, word_index, word)
+                        }
+                        e = next
+                    }
+                }
+            }
+            if !frontier.advance() {
+                break
+            }
+        }
+    }
+    let dist_vec = Vec.filled(n, std.f64.INFINITY)
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        let reached = reached_vec.view_of()
+        let exact = exact_vec.view_of()
+        for v in 0..n {
+            if reached[v] != 0 {
+                let .Some(d) = f64_acc_to_f64(exact, v * F64_ACC_LIMBS) else {
+                    fail .DistanceOverflow
+                }
+                dist[v] = d
+            }
+        }
+    }
+    ShortestPathsF64 { start, dist: dist_vec, pred: pred_vec }
+}
+
+@cold
+priv fn bellman_ford_resolve_cycle_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+    pred: [u32],
+    u_raw: u32,
+    v_raw: u32,
+) -> ShortestPathsF64 fails { Error } {
+    if find_negative_cycle_f64(g, pred, u_raw, v_raw)? is .Some(node) {
+        fail .NegativeCycle(node)
+    }
+    bellman_ford_exact_f64(g, start)?
+}
+
+@overflow(wrap)
+priv fn bellman_ford_i64<G: WeightedAdj<i64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsI64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let dist_vec = Vec.filled(n, I64_INF)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let reached_vec = Vec.filled(n, 0u8)
+    let words = bitset_words(n)
+    let active_vec = Vec.filled(words * 2, 0u64)
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        let pred = pred_vec.slice_mut(0, n)
+        let reached = reached_vec.slice_mut(0, n)
+        let active = active_vec.slice_mut(0, words * 2)
+        let frontier = ActiveFrontier.new(mut active, words, start_index)
+        dist[start_index] = 0
+        reached[start_index] = 1
+        for round in 0..n {
+            for word_index in 0..words {
+                let word = frontier.take_word(word_index)
+                while word != 0 {
+                    let tz = std.u64.trailing_zeros(word)
+                    word = word & (word - 1)
+                    let u = (word_index << 6) + tz
+                    let u_raw = u.to_u32()
+                    let du = dist[u]
+                    let e = g.first_edge(u)
+                    let end = g.edge_end(u)
+                    while e != end {
+                        let v_raw = g.edge_target(e)
+                        let next = g.next_edge(e)
+                        let w = g.edge_weight(e)
+                        let nd = du.checked_add(w) catch {
+                            std.Overflow => {
+                                let sign: OverflowSign = if du < 0 && w < 0 { .Negative } else { .Positive }
+                                fail bellman_ford_overflow_error_i64(pred, u_raw, v_raw, sign)
+                            },
+                        }
+                        let v = v_raw.to_u64()
+                        if reached[v] == 0 || nd < dist[v] {
+                            if round == n - 1 {
+                                fail .NegativeCycle(bellman_ford_cycle_witness(pred, u_raw, v_raw))
+                            }
+                            dist[v] = nd
+                            pred[v] = u_raw
+                            reached[v] = 1
+                            word = frontier.mark(u, v, word_index, word)
+                        }
+                        e = next
+                    }
+                }
+            }
+            if !frontier.advance() {
+                break
+            }
+        }
+    }
+    ShortestPathsI64 { start, dist: dist_vec, pred: pred_vec, reached: reached_vec }
+}
+
+/// Scans `pred` in `O(V)` with zero allocation for any cycle, reusing `scratch` (length
+/// `words * 2`, where `words == bitset_words(pred.len())`): the first half tracks seen nodes
+/// (current walk union `done`) and the second half tracks already-verified acyclic nodes (`done`).
+/// Expects every non-`NONE_IDX` entry of `pred` to be `< pred.len()`. Returns `(pred[v], v)` for
+/// a node `v` on the cycle.
+@overflow(wrap)
+priv fn find_pred_cycle_edge(pred: [u32], mut scratch: [u64], words: u64) -> Option<(u32, u32)> {
+    for word in mut scratch {
+        word = 0
+    }
+    let done_offset = words << 6
+    let n = pred.len()
+    for seed in 0..n {
+        if pred[seed] == NONE_IDX || bit_test(scratch, done_offset + seed) {
+            continue
+        }
+        let cur = seed
+        while pred[cur] != NONE_IDX && !bit_test(scratch, done_offset + cur) {
+            if bit_test_and_set(mut scratch, cur) {
+                return .Some((pred[cur], cur.to_u32()))
+            }
+            cur = pred[cur].to_u64()
+        }
+        let mark = seed
+        while mark != cur {
+            let _ = bit_test_and_set(mut scratch, done_offset + mark)
+            mark = pred[mark].to_u64()
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn bellman_ford_f64<G: WeightedAdj<f64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsF64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let dist_vec = Vec.filled(n, std.f64.INFINITY)
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let words = bitset_words(n)
+    let active_vec = Vec.filled(words * 2, 0u64)
+    let saw_neg_relax = false
+    {
+        let dist = dist_vec.slice_mut(0, n)
+        let pred = pred_vec.slice_mut(0, n)
+        let active = active_vec.slice_mut(0, words * 2)
+        let frontier = ActiveFrontier.new(mut active, words, start_index)
+        dist[start_index] = 0.0
+        for round in 0..n {
+            for word_index in 0..words {
+                let word = frontier.take_word(word_index)
+                while word != 0 {
+                    let tz = std.u64.trailing_zeros(word)
+                    word = word & (word - 1)
+                    let u = (word_index << 6) + tz
+                    let u_raw = u.to_u32()
+                    let du = dist[u]
+                    let e = g.first_edge(u)
+                    let end = g.edge_end(u)
+                    while e != end {
+                        let v_raw = g.edge_target(e)
+                        let next = g.next_edge(e)
+                        let w = g.edge_weight(e)
+                        validate_finite_f64(w, g.edge_id(e))?
+                        let nd = du + w
+                        if !std.f64.is_finite(nd) {
+                            fail bellman_ford_overflow_error_f64(g, pred, u_raw, v_raw, du, w)?
+                        }
+                        let v = v_raw.to_u64()
+                        if nd < dist[v] {
+                            if round == n - 1 {
+                                return bellman_ford_resolve_cycle_f64(g, start, pred, u_raw, v_raw)?
+                            }
+                            if w < 0.0 { saw_neg_relax = true }
+                            dist[v] = nd
+                            pred[v] = u_raw
+                            word = frontier.mark(u, v, word_index, word)
+                        }
+                        e = next
+                    }
+                }
+            }
+            if !frontier.advance() {
+                break
+            }
+        }
+    }
+    // A negative cycle can relax into `pred` and then stall at a binary64 rounding boundary
+    // before round `n - 1` (e.g. `-(2^53 - 1) + (-1.0) = -2^53`, then `-2^53 + (-1.0) = -2^53`).
+    // Non-negative relaxations alone cannot create a cycle in `pred`.
+    if saw_neg_relax {
+        let pred = pred_vec.view_of()
+        let scratch = active_vec.slice_mut(0, words * 2)
+        if find_pred_cycle_edge(pred, mut scratch, words) is .Some((u_raw, v_raw)) {
+            return bellman_ford_resolve_cycle_f64(g, start, pred, u_raw, v_raw)?
+        }
+    }
+    ShortestPathsF64 { start, dist: dist_vec, pred: pred_vec }
+}
+
+// ============================================================================
+// Public shortest-path APIs on DiGraph, UnGraph, CsrDiGraph, CsrUnGraph
+// ============================================================================
+
+pub fn DiGraph.dijkstra_distances_u64<N>(g: DiGraph<N, u64>, start: NodeId) -> DistancesU64 fails { Error } {
+    dijkstra_distances_u64(digraph_weighted_out(g), start)?
+}
+
+pub fn DiGraph.dijkstra_u64<N>(g: DiGraph<N, u64>, start: NodeId) -> ShortestPathsU64 fails { Error } {
+    dijkstra_paths_u64(digraph_weighted_out(g), start)?
+}
+
+pub fn DiGraph.dijkstra_u64_to<N>(g: DiGraph<N, u64>, start: NodeId, goal: NodeId) -> Option<PathU64> fails { Error } {
+    dijkstra_to_u64(digraph_weighted_out(g), start, goal)?
+}
+
+pub fn DiGraph.bidirectional_dijkstra_u64<N>(
+    g: DiGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    bidirectional_dijkstra_u64(digraph_weighted_out(g), digraph_weighted_in(g), start, goal, .WithPath)?
+}
+
+/// Cost-only bidirectional Dijkstra on `DiGraph<N, u64>` (skips path reconstruction).
+pub fn DiGraph.bidirectional_dijkstra_cost_u64<N>(
+    g: DiGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<u64> fails { Error } {
+    bidirectional_dijkstra_cost_u64(digraph_weighted_out(g), digraph_weighted_in(g), start, goal)?
+}
+
+/// Finds a shortest `u64`-weighted path from `start` to `goal` using A*.
+///
+/// Guarantees optimality when `heuristic` is deterministic and admissible (never overestimates
+/// the true remaining distance to `goal`). Closed nodes are reopened whenever a strictly shorter
+/// `g`-score is discovered, so inconsistent admissible heuristics still return an optimal path;
+/// with a consistent heuristic, nodes reopen only when `g + h` saturates at `u64.MAX - 1` and
+/// creates a priority tie. Fails [[Error.DistanceOverflow]] only when `goal` is reachable and
+/// every path overflows `u64.MAX - 1`.
+pub fn DiGraph.astar_u64<N>(
+    g: DiGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+    heuristic: NodeId -> u64 from { heuristic },
+) -> Option<PathU64> fails { Error } {
+    astar_u64(digraph_weighted_out(g), start, goal, heuristic)?
+}
+
+pub fn DiGraph.dijkstra_distances_f64<N>(g: DiGraph<N, f64>, start: NodeId) -> DistancesF64 fails { Error } {
+    dijkstra_distances_f64(digraph_weighted_out(g), start)?
+}
+
+pub fn DiGraph.dijkstra_f64<N>(g: DiGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    dijkstra_paths_f64(digraph_weighted_out(g), start)?
+}
+
+/// Finds a shortest `f64`-weighted path from `start` to `goal` assuming non-negative finite
+/// weights, stopping early when `start == goal` or as soon as `goal` is popped.
+///
+/// Only edges scanned before stopping are checked for [[Error.NegativeWeight]],
+/// [[Error.NonFiniteWeight]], and [[Error.DistanceOverflow]]; negative or non-finite edges outside
+/// the settled prefix are not inspected. Use `dijkstra_f64` to validate the full reachable
+/// subgraph, or `bellman_ford_f64` when negative weights may be present.
+pub fn DiGraph.dijkstra_f64_to<N>(g: DiGraph<N, f64>, start: NodeId, goal: NodeId) -> Option<PathF64> fails { Error } {
+    dijkstra_to_f64(digraph_weighted_out(g), start, goal)?
+}
+
+pub fn DiGraph.dijkstra_u64_by<N, E>(
+    g: DiGraph<N, E>,
+    start: NodeId,
+    weight_of: (view E) -> u64 from { weight_of },
+) -> ShortestPathsU64 fails { Error } {
+    dijkstra_u64_by(digraph_weighted_out(g), start, weight_of)?
+}
+
+pub fn DiGraph.bellman_ford_i64<N>(g: DiGraph<N, i64>, start: NodeId) -> ShortestPathsI64 fails { Error } {
+    bellman_ford_i64(digraph_weighted_out(g), start)?
+}
+
+/// Computes single-source `f64` shortest paths via Bellman-Ford. Relaxations run in rounded
+/// binary64 first; a reachable negative cycle completely absorbed by rounding (so `dist[u] + w`
+/// never strictly decreases `dist[v]`, such as `2^60 + (-1.0)`) does not trigger the exact
+/// cycle-resolution fallback.
+pub fn DiGraph.bellman_ford_f64<N>(g: DiGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    bellman_ford_f64(digraph_weighted_out(g), start)?
+}
+
+// --- UnGraph shortest paths ---
+
+pub fn UnGraph.dijkstra_distances_u64<N>(g: UnGraph<N, u64>, start: NodeId) -> DistancesU64 fails { Error } {
+    dijkstra_distances_u64(ungraph_weighted(g), start)?
+}
+
+pub fn UnGraph.dijkstra_u64<N>(g: UnGraph<N, u64>, start: NodeId) -> ShortestPathsU64 fails { Error } {
+    dijkstra_paths_u64(ungraph_weighted(g), start)?
+}
+
+pub fn UnGraph.dijkstra_u64_to<N>(g: UnGraph<N, u64>, start: NodeId, goal: NodeId) -> Option<PathU64> fails { Error } {
+    dijkstra_to_u64(ungraph_weighted(g), start, goal)?
+}
+
+pub fn UnGraph.bidirectional_dijkstra_u64<N>(
+    g: UnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    let adj = ungraph_weighted(g)
+    bidirectional_dijkstra_u64(adj, adj, start, goal, .WithPath)?
+}
+
+/// Cost-only bidirectional Dijkstra on `UnGraph<N, u64>` (skips path reconstruction).
+pub fn UnGraph.bidirectional_dijkstra_cost_u64<N>(
+    g: UnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<u64> fails { Error } {
+    let adj = ungraph_weighted(g)
+    bidirectional_dijkstra_cost_u64(adj, adj, start, goal)?
+}
+
+/// Finds a shortest `u64`-weighted path from `start` to `goal` using A*.
+///
+/// Guarantees optimality when `heuristic` is deterministic and admissible (never overestimates
+/// the true remaining distance to `goal`). Closed nodes are reopened whenever a strictly shorter
+/// `g`-score is discovered, so inconsistent admissible heuristics still return an optimal path;
+/// with a consistent heuristic, nodes reopen only when `g + h` saturates at `u64.MAX - 1` and
+/// creates a priority tie. Fails [[Error.DistanceOverflow]] only when `goal` is reachable and
+/// every path overflows `u64.MAX - 1`.
+pub fn UnGraph.astar_u64<N>(
+    g: UnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+    heuristic: NodeId -> u64 from { heuristic },
+) -> Option<PathU64> fails { Error } {
+    astar_u64(ungraph_weighted(g), start, goal, heuristic)?
+}
+
+pub fn UnGraph.dijkstra_distances_f64<N>(g: UnGraph<N, f64>, start: NodeId) -> DistancesF64 fails { Error } {
+    dijkstra_distances_f64(ungraph_weighted(g), start)?
+}
+
+pub fn UnGraph.dijkstra_f64<N>(g: UnGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    dijkstra_paths_f64(ungraph_weighted(g), start)?
+}
+
+/// Finds a shortest `f64`-weighted path from `start` to `goal` assuming non-negative finite
+/// weights, stopping early when `start == goal` or as soon as `goal` is popped.
+///
+/// Only edges scanned before stopping are checked for [[Error.NegativeWeight]],
+/// [[Error.NonFiniteWeight]], and [[Error.DistanceOverflow]]; negative or non-finite edges outside
+/// the settled prefix are not inspected. Use `dijkstra_f64` to validate the full reachable
+/// subgraph, or `bellman_ford_f64` when negative weights may be present.
+pub fn UnGraph.dijkstra_f64_to<N>(g: UnGraph<N, f64>, start: NodeId, goal: NodeId) -> Option<PathF64> fails { Error } {
+    dijkstra_to_f64(ungraph_weighted(g), start, goal)?
+}
+
+pub fn UnGraph.dijkstra_u64_by<N, E>(
+    g: UnGraph<N, E>,
+    start: NodeId,
+    weight_of: (view E) -> u64 from { weight_of },
+) -> ShortestPathsU64 fails { Error } {
+    dijkstra_u64_by(ungraph_weighted(g), start, weight_of)?
+}
+
+pub fn UnGraph.bellman_ford_i64<N>(g: UnGraph<N, i64>, start: NodeId) -> ShortestPathsI64 fails { Error } {
+    bellman_ford_i64(ungraph_weighted(g), start)?
+}
+
+/// Computes single-source `f64` shortest paths via Bellman-Ford. Relaxations run in rounded
+/// binary64 first; a reachable negative cycle completely absorbed by rounding (so `dist[u] + w`
+/// never strictly decreases `dist[v]`, such as `2^60 + (-1.0)`) does not trigger the exact
+/// cycle-resolution fallback.
+pub fn UnGraph.bellman_ford_f64<N>(g: UnGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    bellman_ford_f64(ungraph_weighted(g), start)?
+}
+
+// --- CsrDiGraph shortest paths ---
+
+pub fn CsrDiGraph.dijkstra_distances_u64<N>(g: CsrDiGraph<N, u64>, start: NodeId) -> DistancesU64 fails { Error } {
+    dijkstra_distances_u64(csr_digraph_weighted(g), start)?
+}
+
+pub fn CsrDiGraph.dijkstra_u64<N>(g: CsrDiGraph<N, u64>, start: NodeId) -> ShortestPathsU64 fails { Error } {
+    dijkstra_paths_u64(csr_digraph_weighted(g), start)?
+}
+
+pub fn CsrDiGraph.dijkstra_u64_to<N>(
+    g: CsrDiGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    dijkstra_to_u64(csr_digraph_weighted(g), start, goal)?
+}
+
+/// Finds a shortest `u64`-weighted path from `start` to `goal` using A*.
+///
+/// Guarantees optimality when `heuristic` is deterministic and admissible (never overestimates
+/// the true remaining distance to `goal`). Closed nodes are reopened whenever a strictly shorter
+/// `g`-score is discovered, so inconsistent admissible heuristics still return an optimal path;
+/// with a consistent heuristic, nodes reopen only when `g + h` saturates at `u64.MAX - 1` and
+/// creates a priority tie. Fails [[Error.DistanceOverflow]] only when `goal` is reachable and
+/// every path overflows `u64.MAX - 1`.
+pub fn CsrDiGraph.astar_u64<N>(
+    g: CsrDiGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+    heuristic: NodeId -> u64 from { heuristic },
+) -> Option<PathU64> fails { Error } {
+    astar_u64(csr_digraph_weighted(g), start, goal, heuristic)?
+}
+
+/// Computes single-source `f64` Dijkstra distances; weight errors report the CSR slot index in `edge`.
+pub fn CsrDiGraph.dijkstra_distances_f64<N>(g: CsrDiGraph<N, f64>, start: NodeId) -> DistancesF64 fails { Error } {
+    dijkstra_distances_f64(csr_digraph_weighted(g), start)?
+}
+
+/// Computes single-source `f64` Dijkstra paths; weight errors report the CSR slot index in `edge`.
+pub fn CsrDiGraph.dijkstra_f64<N>(g: CsrDiGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    dijkstra_paths_f64(csr_digraph_weighted(g), start)?
+}
+
+/// Finds a shortest `f64`-weighted path from `start` to `goal` assuming non-negative finite
+/// weights, stopping early when `start == goal` or as soon as `goal` is popped.
+///
+/// Only edges scanned before stopping are checked for [[Error.NegativeWeight]],
+/// [[Error.NonFiniteWeight]], and [[Error.DistanceOverflow]]; negative or non-finite edges outside
+/// the settled prefix are not inspected. Use `dijkstra_f64` to validate the full reachable
+/// subgraph, or `bellman_ford_f64` when negative weights may be present. Weight errors report
+/// the CSR adjacency slot index in `edge`.
+pub fn CsrDiGraph.dijkstra_f64_to<N>(
+    g: CsrDiGraph<N, f64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathF64> fails { Error } {
+    dijkstra_to_f64(csr_digraph_weighted(g), start, goal)?
+}
+
+pub fn CsrDiGraph.bellman_ford_i64<N>(g: CsrDiGraph<N, i64>, start: NodeId) -> ShortestPathsI64 fails { Error } {
+    bellman_ford_i64(csr_digraph_weighted(g), start)?
+}
+
+/// Computes single-source `f64` shortest paths via Bellman-Ford. Relaxations run in rounded
+/// binary64 first; a reachable negative cycle completely absorbed by rounding (so `dist[u] + w`
+/// never strictly decreases `dist[v]`, such as `2^60 + (-1.0)`) does not trigger the exact
+/// cycle-resolution fallback.
+/// [[Error.NonFiniteWeight]] reports the CSR adjacency slot index in `edge`.
+pub fn CsrDiGraph.bellman_ford_f64<N>(g: CsrDiGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    bellman_ford_f64(csr_digraph_weighted(g), start)?
+}
+
+// --- CsrUnGraph shortest paths ---
+
+pub fn CsrUnGraph.dijkstra_distances_u64<N>(g: CsrUnGraph<N, u64>, start: NodeId) -> DistancesU64 fails { Error } {
+    dijkstra_distances_u64(csr_ungraph_weighted(g), start)?
+}
+
+pub fn CsrUnGraph.dijkstra_u64<N>(g: CsrUnGraph<N, u64>, start: NodeId) -> ShortestPathsU64 fails { Error } {
+    dijkstra_paths_u64(csr_ungraph_weighted(g), start)?
+}
+
+pub fn CsrUnGraph.dijkstra_u64_to<N>(
+    g: CsrUnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    dijkstra_to_u64(csr_ungraph_weighted(g), start, goal)?
+}
+
+pub fn CsrUnGraph.bidirectional_dijkstra_u64<N>(
+    g: CsrUnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathU64> fails { Error } {
+    let adj = csr_ungraph_weighted(g)
+    bidirectional_dijkstra_u64(adj, adj, start, goal, .WithPath)?
+}
+
+/// Cost-only bidirectional Dijkstra on `CsrUnGraph<N, u64>` (skips path reconstruction).
+pub fn CsrUnGraph.bidirectional_dijkstra_cost_u64<N>(
+    g: CsrUnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<u64> fails { Error } {
+    let adj = csr_ungraph_weighted(g)
+    bidirectional_dijkstra_cost_u64(adj, adj, start, goal)?
+}
+
+/// Finds a shortest `u64`-weighted path from `start` to `goal` using A*.
+///
+/// Guarantees optimality when `heuristic` is deterministic and admissible (never overestimates
+/// the true remaining distance to `goal`). Closed nodes are reopened whenever a strictly shorter
+/// `g`-score is discovered, so inconsistent admissible heuristics still return an optimal path;
+/// with a consistent heuristic, nodes reopen only when `g + h` saturates at `u64.MAX - 1` and
+/// creates a priority tie. Fails [[Error.DistanceOverflow]] only when `goal` is reachable and
+/// every path overflows `u64.MAX - 1`.
+pub fn CsrUnGraph.astar_u64<N>(
+    g: CsrUnGraph<N, u64>,
+    start: NodeId,
+    goal: NodeId,
+    heuristic: NodeId -> u64 from { heuristic },
+) -> Option<PathU64> fails { Error } {
+    astar_u64(csr_ungraph_weighted(g), start, goal, heuristic)?
+}
+
+/// Computes single-source `f64` Dijkstra distances; weight errors report the CSR slot index in
+/// `edge` (which can be `>= edge_count()`).
+pub fn CsrUnGraph.dijkstra_distances_f64<N>(g: CsrUnGraph<N, f64>, start: NodeId) -> DistancesF64 fails { Error } {
+    dijkstra_distances_f64(csr_ungraph_weighted(g), start)?
+}
+
+/// Computes single-source `f64` Dijkstra paths; weight errors report the CSR slot index in
+/// `edge` (which can be `>= edge_count()`).
+pub fn CsrUnGraph.dijkstra_f64<N>(g: CsrUnGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    dijkstra_paths_f64(csr_ungraph_weighted(g), start)?
+}
+
+/// Finds a shortest `f64`-weighted path from `start` to `goal` assuming non-negative finite
+/// weights, stopping early when `start == goal` or as soon as `goal` is popped.
+///
+/// Only edges scanned before stopping are checked for [[Error.NegativeWeight]],
+/// [[Error.NonFiniteWeight]], and [[Error.DistanceOverflow]]; negative or non-finite edges outside
+/// the settled prefix are not inspected. Use `dijkstra_f64` to validate the full reachable
+/// subgraph, or `bellman_ford_f64` when negative weights may be present. Weight errors report
+/// the CSR adjacency slot index in `edge` (which can be `>= edge_count()`).
+pub fn CsrUnGraph.dijkstra_f64_to<N>(
+    g: CsrUnGraph<N, f64>,
+    start: NodeId,
+    goal: NodeId,
+) -> Option<PathF64> fails { Error } {
+    dijkstra_to_f64(csr_ungraph_weighted(g), start, goal)?
+}
+
+pub fn CsrUnGraph.bellman_ford_i64<N>(g: CsrUnGraph<N, i64>, start: NodeId) -> ShortestPathsI64 fails { Error } {
+    bellman_ford_i64(csr_ungraph_weighted(g), start)?
+}
+
+/// Computes single-source `f64` shortest paths via Bellman-Ford. Relaxations run in rounded
+/// binary64 first; a reachable negative cycle completely absorbed by rounding (so `dist[u] + w`
+/// never strictly decreases `dist[v]`, such as `2^60 + (-1.0)`) does not trigger the exact
+/// cycle-resolution fallback.
+/// [[Error.NonFiniteWeight]] reports the CSR adjacency slot index in `edge` (which can be
+/// `>= edge_count()`).
+pub fn CsrUnGraph.bellman_ford_f64<N>(g: CsrUnGraph<N, f64>, start: NodeId) -> ShortestPathsF64 fails { Error } {
+    bellman_ford_f64(csr_ungraph_weighted(g), start)?
+}

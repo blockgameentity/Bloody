@@ -1,0 +1,384 @@
+/// Declarative `Migration` data-file schema and `blood.parse_data_expr` loader.
+namespace blood.rewrite
+
+/// Supported `Migration { schema_version?: 1, to?, bridge?, rules: [...] }` format version.
+priv const MIGRATION_SCHEMA_VERSION: u64 = 1
+
+/// Where a target symbol's defining package originates, matching `DepSource` vocabulary.
+@derive(Copy, Eq, Ord)
+pub enum Migration.Origin {
+    Std
+    Blood
+    Workspace
+    Git
+}
+
+priv const ALL_ORIGINS: [Migration.Origin; 4] = [.Std, .Blood, .Workspace, .Git]
+
+@derive(Eq, Ord)
+priv struct RenameKey {
+    priv from: str
+    priv origin: Migration.Origin
+}
+
+/// One declarative rule inside a `Migration` data file.
+/// Symbol paths (`from`, `to`, `symbol`) are stored in canonical form without `r#` prefixes;
+/// callers emitting source text format them with `blood.print.escape_path`.
+@derive(Eq)
+pub enum Migration.Rule {
+    Rename { from: str, to: str, origin: Option<Migration.Origin> }
+    Replace { pattern: str, to: str }
+    Note { symbol: str, message: str, origin: Option<Migration.Origin> }
+    Pass { pass: Pass, from_before: Option<str> = .None }
+}
+
+/// A parsed declarative migration file (`Migration { schema_version?: 1, to?, bridge?, rules }`).
+/// `to` names the target release version (optional for ad-hoc files; required and matched to the
+/// filename on bundled `to-*.blood` files). When `bridge` is `true`, `blood rewrite --to` stops at
+/// this release before crossing to newer releases (and likewise isolates any `.Replace` step,
+/// stopping before and after it). In `blood rewrite`, rules always execute in phase order
+/// regardless of their order in `rules`: `.Rename` (and `.Note`), then `.Replace` (via
+/// `blood.find.plan` on the post-`.Rename` snapshot), then resolve-backed `.Pass` rules
+/// (`leading-dot`, type-checked), then syntax-only `.Pass` rules (not re-staged). Ad-hoc
+/// syntax-only pass files stream and commit one file at a time; planned (including `leading-dot`)
+/// and `--to` runs commit as one batch.
+@derive(Eq)
+pub struct Migration {
+    pub schema_version: u64
+    pub to: Option<str> = .None
+    pub bridge: bool = false
+    pub rules: Vec<Migration.Rule>
+}
+
+/// One non-editing diagnostic note or blocker. `at` is a byte offset in the scanned source file,
+/// or `.None` for rule-level findings that have no source site.
+@derive(Eq, Ord)
+pub struct Migration.Note {
+    pub at: Option<u64>
+    pub symbol: str
+    pub message: str
+}
+
+/// Parse and validate one `Migration { ... }` data file using `blood.parse_data_expr`.
+/// `schema_version` defaults to `1` when omitted and fails closed on any other value; `bridge`
+/// defaults to `false`. Rejects interpolation, struct updates, unknown or duplicate fields,
+/// empty or whitespace-only `to`/`from_before`/`pattern` strings, invalid symbol paths,
+/// self-renames, and
+/// overlapping `.Rename` rules, recording `Error.at` when a span is known. SemVer 2.0 validation
+/// of `to` and `from_before` is performed by the driver via `blood.drive_core.lock_semver` to
+/// keep `compiler/rewrite` layered below `drive-workspace`.
+pub fn Migration.parse(source: str) -> Migration fails { Error } {
+    let (tree, root) = try { blood.parse_data_expr(source)? } catch {
+        blood.Rejected { diags } => {
+            if diags.len() > 0 {
+                let d = diags[0]
+                let at: Option<u64> = match d.site {
+                    .Text { lo, .. } => .Some(lo.to_u64())
+                    _ => .None
+                }
+                fail Error {
+                    kind: .InvalidMigration,
+                    message: first_diag_text(d, "syntax error"),
+                    at,
+                }
+            }
+            fail invalid_migration("migration file has syntax errors")
+        }
+    }
+    let fields = expect_root_migration(tree, root)?
+    let fv = fields.view_of()
+    check_fields(tree, fv, "Migration", ["schema_version", "to", "bridge", "rules"])?
+    let schema_version = match blood.resolve.data_field(fv, "schema_version") {
+        .Some(id) => parse_schema_version(tree, id)?
+        .None => MIGRATION_SCHEMA_VERSION
+    }
+    let to = parse_optional_nonempty_text(tree, fv, "to", "Migration")?
+    let bridge = match blood.resolve.data_field(fv, "bridge") {
+        .Some(id) => read_bool(tree, id, "bridge")?
+        .None => false
+    }
+    let rules_id = require_field(tree, root, fv, "Migration", "rules")?
+    let rule_ids = read_list(tree, rules_id, "rules")?
+    let rules: Vec<Migration.Rule> = Vec.with_capacity(rule_ids.len())
+    let seen_renames: std.BTreeSet<RenameKey> = std.BTreeSet.new()
+    for id in rule_ids {
+        let rule = parse_rule(tree, id)?
+        if rule is .Rename { from, origin, .. } {
+            record_rename_origin(mut seen_renames, from, origin, tree.exprs[id.index()].span)?
+        }
+        rules.push(move rule)
+    }
+    Migration { schema_version, to, bridge, rules }
+}
+
+/// Whether running `m` requires name resolution (`.Rename`, `.Replace`, `.Note`, or any `.Pass`
+/// where `pass.needs_resolve()`).
+pub fn Migration.needs_resolve(m: Migration) -> bool {
+    for rule in m.rules {
+        match rule {
+            .Rename | .Replace | .Note => return true
+            .Pass { pass, .. } if pass.needs_resolve() => return true
+            .Pass => ()
+        }
+    }
+    false
+}
+
+priv fn invalid_migration(message: str) -> Error {
+    Error { kind: .InvalidMigration, message: message.clone() }
+}
+
+priv fn invalid_at(span: blood.TextSpan, message: str) -> Error {
+    Error { kind: .InvalidMigration, message: message.clone(), at: .Some(span.lo.to_u64()) }
+}
+
+priv fn first_diag_text(d: blood.Diag, fallback: str) -> str {
+    for arg in d.args {
+        if arg is .Word { text } {
+            if text != "" { return text.clone() }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn map_data_error(err: blood.resolve.DataError, label: str) -> Error {
+    match err {
+        .UnknownField { at, name } => invalid_at(at, "unknown field `$name` in `$label`")
+        .DuplicateField { at, name } => invalid_at(at, "duplicate field `$name` in `$label`")
+        .MissingField { at, name } => invalid_at(at, "missing required field `$name` in `$label`")
+        .Interpolated { at } => invalid_at(
+            at, "field `$label` cannot use string interpolation; use a raw string `r\"...\"`",
+        )
+        .WrongShape { at, want } => invalid_at(at, "field `$label` must be $want")
+    }
+}
+
+priv fn check_fields(tree: blood.Surface, fields: [blood.SurfaceExprField], tag: str, allow: [str]) fails { Error } {
+    try { blood.resolve.data_check_fields(tree, fields, allow)? } catch { err => fail map_data_error(err, tag) }
+}
+priv fn require_field(tree: blood.Surface, id: blood.SurfaceExprId, fields: [blood.SurfaceExprField], tag: str, name: str) -> blood.SurfaceExprId fails { Error } {
+    try { blood.resolve.data_require(tree, id, fields, name)? } catch { err => fail map_data_error(err, tag) }
+}
+priv fn read_text(tree: blood.Surface, id: blood.SurfaceExprId, field: str) -> str fails { Error } {
+    try { blood.resolve.data_text(tree, id)? } catch { err => fail map_data_error(err, field) }
+}
+priv fn read_list(tree: blood.Surface, id: blood.SurfaceExprId, field: str) -> Vec<blood.SurfaceExprId> fails { Error } {
+    try { blood.resolve.data_list(tree, id)? } catch { err => fail map_data_error(err, field) }
+}
+priv fn read_bool(tree: blood.Surface, id: blood.SurfaceExprId, field: str) -> bool fails { Error } {
+    try { blood.resolve.data_bool(tree, id)? } catch { err => fail map_data_error(err, field) }
+}
+priv fn read_nonempty_text(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    field: str,
+    owner: str,
+) -> str fails { Error } {
+    let value = read_text(tree, id, field)?
+    if value.trim() == "" {
+        fail invalid_at(tree.exprs[id.index()].span, "field `$field` in `$owner` must not be empty")
+    }
+    value
+}
+priv fn parse_optional_nonempty_text(
+    tree: blood.Surface,
+    fields: [blood.SurfaceExprField],
+    field: str,
+    owner: str,
+) -> Option<str> fails { Error } {
+    let .Some(id) = blood.resolve.data_field(fields, field) else { return .None }
+    .Some(read_nonempty_text(tree, id, field, owner)?)
+}
+
+priv fn record_rename_origin(
+    mut seen: std.BTreeSet<RenameKey>,
+    from: str,
+    origin: Option<Migration.Origin>,
+    at: blood.TextSpan,
+) fails { Error } {
+    match origin {
+        .Some(o) => {
+            if !seen.insert(RenameKey { from: from.clone(), origin: o }) {
+                fail invalid_at(at, "duplicate or overlapping .Rename rule for `$from`")
+            }
+        }
+        .None => {
+            for o in ALL_ORIGINS {
+                if !seen.insert(RenameKey { from: from.clone(), origin: o }) {
+                    fail invalid_at(at, "duplicate or overlapping .Rename rule for `$from`")
+                }
+            }
+        }
+    }
+}
+
+priv fn expect_root_migration(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> Vec<blood.SurfaceExprField> fails { Error } {
+    let e = tree.exprs[id.index()]
+    let .Construct { head, fields, update } = e.kind else {
+        fail invalid_at(e.span, "expected `Migration { ... }` at top level")
+    }
+    if update is .Some {
+        fail invalid_at(e.span, "`Migration` cannot use `..` struct update syntax")
+    }
+    if !(tree.exprs[head.index()].kind is .Path { name } && name == "Migration") {
+        fail invalid_at(e.span, "expected `Migration { ... }` at top level")
+    }
+    fields.clone()
+}
+
+priv fn parse_rule(tree: blood.Surface, id: blood.SurfaceExprId) -> Migration.Rule fails { Error } {
+    let e = tree.exprs[id.index()]
+    let .Construct { head, fields, update } = e.kind else {
+        fail invalid_at(e.span, "expected a rule constructor (`.Rename`, `.Replace`, `.Note`, or `.Pass`)")
+    }
+    if update is .Some {
+        fail invalid_at(e.span, "migration rules cannot use `..` struct update syntax")
+    }
+    let .ImplicitVariant { name: tag } = tree.exprs[head.index()].kind else {
+        fail invalid_at(e.span, "migration rule must use a leading dot (`.Rename`, `.Replace`, `.Note`, or `.Pass`)")
+    }
+    let fv = fields.view_of()
+    match tag {
+        "Rename" => {
+            check_fields(tree, fv, ".Rename", ["from", "to", "origin"])?
+            let from_id = require_field(tree, id, fv, ".Rename", "from")?
+            let to_id = require_field(tree, id, fv, ".Rename", "to")?
+            let from = validate_symbol_path(read_text(tree, from_id, "from")?, "from", tree.exprs[from_id.index()].span)?
+            let to = validate_symbol_path(read_text(tree, to_id, "to")?, "to", tree.exprs[to_id.index()].span)?
+            if from == to {
+                fail invalid_at(e.span, ".Rename rule for `$from` maps a symbol to itself")
+            }
+            .Rename { from, to, origin: parse_optional_origin(tree, fv)? }
+        }
+        "Replace" => {
+            check_fields(tree, fv, ".Replace", ["pattern", "to"])?
+            let pat_id = require_field(tree, id, fv, ".Replace", "pattern")?
+            let to_id = require_field(tree, id, fv, ".Replace", "to")?
+            let pattern = read_nonempty_text(tree, pat_id, "pattern", ".Replace")?
+            let to = read_nonempty_text(tree, to_id, "to", ".Replace")?
+            .Replace { pattern, to }
+        }
+        "Note" => {
+            check_fields(tree, fv, ".Note", ["symbol", "message", "origin"])?
+            let sym_id = require_field(tree, id, fv, ".Note", "symbol")?
+            let msg_id = require_field(tree, id, fv, ".Note", "message")?
+            let symbol = validate_symbol_path(read_text(tree, sym_id, "symbol")?, "symbol", tree.exprs[sym_id.index()].span)?
+            let message = read_nonempty_text(tree, msg_id, "message", ".Note")?
+            .Note { symbol, message, origin: parse_optional_origin(tree, fv)? }
+        }
+        "Pass" => {
+            check_fields(tree, fv, ".Pass", ["name", "from_before"])?
+            let name_id = require_field(tree, id, fv, ".Pass", "name")?
+            let name = read_text(tree, name_id, "name")?
+            let .Some(pass) = Pass.from_name(name) else {
+                fail invalid_at(
+                    tree.exprs[name_id.index()].span,
+                    "unknown pass `$name`; expected one of: ${Pass.names()}",
+                )
+            }
+            let from_before = parse_optional_nonempty_text(tree, fv, "from_before", ".Pass")?
+            .Pass { pass, from_before }
+        }
+        _ => fail invalid_at(e.span, "unknown migration rule `.$tag`; expected `.Rename`, `.Replace`, `.Note`, or `.Pass`")
+    }
+}
+
+priv fn parse_schema_version(tree: blood.Surface, id: blood.SurfaceExprId) -> u64 fails { Error } {
+    let e = tree.exprs[id.index()]
+    let .Lit { spelling } = e.kind else {
+        fail invalid_at(e.span, "field `schema_version` must be the integer $MIGRATION_SCHEMA_VERSION")
+    }
+    if spelling.len() == 0 || (spelling.len() > 1 && spelling.byte(0) == '0') {
+        fail invalid_at(e.span, "field `schema_version` must be an unsuffixed integer without leading zeros (expected $MIGRATION_SCHEMA_VERSION)")
+    }
+    for i in 0..spelling.len() {
+        let b = spelling.byte(i)
+        if b < '0' || b > '9' {
+            fail invalid_at(e.span, "field `schema_version` must be an unsuffixed integer (expected $MIGRATION_SCHEMA_VERSION)")
+        }
+    }
+    let ver = try { std.num.parse_u64(spelling)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail invalid_at(e.span, "field `schema_version` is out of range (expected $MIGRATION_SCHEMA_VERSION)")
+        }
+    }
+    if ver != MIGRATION_SCHEMA_VERSION {
+        fail invalid_at(e.span, "unsupported migration schema_version $ver; expected $MIGRATION_SCHEMA_VERSION")
+    }
+    ver
+}
+
+priv fn parse_optional_origin(
+    tree: blood.Surface,
+    fields: [blood.SurfaceExprField],
+) -> Option<Migration.Origin> fails { Error } {
+    let .Some(id) = blood.resolve.data_field(fields, "origin") else { return .None }
+    let e = tree.exprs[id.index()]
+    let .ImplicitVariant { name } = e.kind else {
+        fail invalid_at(e.span, "field `origin` must be one of `.Std`, `.Blood`, `.Workspace`, or `.Git`")
+    }
+    match name {
+        "Std" => .Some(.Std)
+        "Blood" => .Some(.Blood)
+        "Workspace" => .Some(.Workspace)
+        "Git" => .Some(.Git)
+        _ => fail invalid_at(e.span, "unknown origin `.$name`; expected `.Std`, `.Blood`, `.Workspace`, or `.Git`")
+    }
+}
+
+/// Validate a dotted Blood symbol path (no whitespace, comments, or tuple indices) and return its
+/// canonical store spelling with any `r#` raw-identifier prefixes stripped.
+priv fn validate_symbol_path(raw: str, field: str, at: blood.TextSpan) -> str fails { Error } {
+    if raw.len() == 0 {
+        fail invalid_at(at, "field `$field` must be a non-empty dotted symbol path")
+    }
+    let toks = try { blood.parse_lex_hole(raw)? } catch {
+        blood.Rejected { .. } => fail invalid_at(at, "field `$field` (`$raw`) is not a valid symbol path")
+    }
+    let n = non_end_len(toks.view_of())
+    if n == 0 || n % 2 == 0 || toks[0].span.lo != 0 || toks[n - 1].span.hi.to_u64() != raw.len() {
+        fail invalid_at(at, "field `$field` (`$raw`) is not a valid symbol path")
+    }
+    let canon = std.text.with_capacity(raw.len())
+    for i in 0..n {
+        if i > 0 && toks[i - 1].span.hi != toks[i].span.lo {
+            fail invalid_at(at, "field `$field` (`$raw`) must not contain whitespace or comments")
+        }
+        if i % 2 == 1 {
+            if !(toks[i].kind is .Punct { p: .Dot }) {
+                fail invalid_at(at, "field `$field` (`$raw`) is not a valid symbol path")
+            }
+            canon.push(".")
+            continue
+        }
+        let pos: blood.WordPosition = if i == 0 { .Name } else { .Member }
+        let next: blood.Tok = if i + 1 < n { toks[i + 1].kind } else { .End }
+        let .Some(seg) = path_segment_canon(toks[i], pos, next) else {
+            fail invalid_at(at, "field `$field` (`$raw`) has an invalid identifier segment")
+        }
+        if seg == "_" || (i == 0 && (seg == "self" || seg == "Self")) {
+            fail invalid_at(at, "field `$field` (`$raw`) cannot use reserved segment `$seg`")
+        }
+        canon.push(seg)
+    }
+    canon
+}
+
+priv fn path_segment_canon(
+    tok: blood.LexToken,
+    pos: blood.WordPosition,
+    next: blood.Tok,
+) -> Option<str> {
+    if tok.kind is .Number { return .None }
+    match blood.word_name_kind(tok, pos, next) {
+        .Plain => {
+            let text = if tok.kind is .Word { tok.text.clone() } else { blood.tok_kind_text(tok.kind) }
+            if text.len() > 0 { .Some(text) } else { .None }
+        }
+        .Escaped => .Some(blood.return_escaped(tok.text))
+        .NotIdentifier | .WrongPosition => .None
+    }
+}

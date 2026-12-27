@@ -1,0 +1,128 @@
+/// Apple's embedded ad-hoc signature, CodeDirectory v0x20400. Offsets in
+/// the SuperBlob are relative to the blob; those in the directory are relative
+/// to the directory. All integers here (unlike Mach-O) are big endian.
+namespace blood.dev_arm64;
+
+pub const HASH_PAGE: u64 = binfmt.CS_PAGE_BYTES
+pub const HASH_SIZE: u64 = 32
+pub const SIGN_HEADER: u64 = 128
+/// SHA-256 of one 4 KiB page of zero bytes. `codesig_tests` pins it to
+/// `std.crypto.sha256` byte for byte.
+pub const ZERO_PAGE_SHA256: [u8; 32] = b"\xad\x7f\xac\xb2\x58\x6f\xc6\xe9\x66\xc0\x04\xd7\xd1\xd1\x6b\x02\x4f\x58\x05\xff\x7c\xb4\x7c\x7a\x85\xda\xbd\x8b\x48\x89\x2c\xa7"
+
+/// Byte offsets `[lo, hi)` the emitter proves are zero and never written.
+/// Only whole hash pages inside it skip SHA-256; a page holding even one
+/// byte outside it is hashed. `ZeroSpan {}` hashes every page.
+@derive(Copy)
+pub struct ZeroSpan {
+    lo: u64 = 0
+    hi: u64 = 0
+}
+
+priv fn signed_pages(limit: u64) -> u64 { binfmt.code_page_count(limit) }
+priv fn signature_size(limit: u64) -> u64 { SIGN_HEADER + signed_pages(limit) * HASH_SIZE }
+priv fn hash_offset(limit: u64, index: u64) -> u64 { limit + SIGN_HEADER + index * HASH_SIZE }
+
+priv fn sign_header(mut b: std.bytes.Bytes, limit: u64, text_end: u64) {
+    let size = signature_size(limit)
+    let sb_len = binfmt.CS_SUPERBLOB_HEADER_LEN
+    let sb = binfmt.encode_superblob_header(size)
+    let cd = binfmt.encode_code_directory(binfmt.DirHeader {
+        hash_offset: SIGN_HEADER - sb_len, ident_offset: binfmt.CS_CD_HEADER_LEN,
+        ident: "blood-dev-backend", n_code: signed_pages(limit), code_limit: limit,
+        exec_base: 0, exec_limit: text_end, exec_flags: binfmt.CS_EXECSEG_MAIN_BINARY,
+    }, size - sb_len)
+    b.copy_from_slice(limit, sb.view(), 0, sb.len())
+    b.copy_from_slice(limit + sb_len, cd.view(), 0, cd.len())
+}
+
+/// Page indices `[first, end)` wholly inside `zero` and below `limit`:
+/// `lo` rounds up and `min(hi, limit)` rounds down to a page boundary, so a
+/// partial page (including a short final page) is never in the range.
+priv fn zero_pages(limit: u64, zero: ZeroSpan) -> (u64, u64) {
+    let first = zero.lo / HASH_PAGE + if zero.lo % HASH_PAGE == 0 { 0 } else { 1 }
+    let end = smaller(zero.hi, limit) / HASH_PAGE
+    if first < end { (first, end) } else { (0, 0) }
+}
+
+/// Minimum hashed pages before spreading SHA-256 over `std.rt.OffPoolTasks`: 64 pages
+/// is 256 KiB, below which pool overhead outweighs parallelism.
+priv const SIGN_PAR_MIN_PAGES: u64 = 64u64
+
+/// Hashed pages per worker task when signing in parallel: 16 pages is 64 KiB.
+priv const SIGN_PAR_CHUNK_PAGES: u64 = 16u64
+
+/// Hash each `(lo, hi)` page range of `payload` through the scoped `std.tasks.Tasks`
+/// provider, one digest per page.
+priv fn sign_hash_ranges_with(payload: [u8], limit: u64, ranges: [(u64, u64)]) -> Vec<Vec<[u8; 32]>> needs { std.tasks.Tasks } {
+    std.tasks.par_map(ranges, |rng: (u64, u64)| -> Vec<[u8; 32]> {
+        let (lo, hi) = rng
+        let out: Vec<[u8; 32]> = Vec.with_capacity(hi - lo)
+        for i in lo..hi {
+            let at = i * HASH_PAGE
+            out.push(std.crypto.sha256(payload[at..smaller(at + HASH_PAGE, limit)]))
+        }
+        out
+    })
+}
+
+/// Hash each `(lo, hi)` page range of `payload`, one digest per page.
+priv fn sign_hash_ranges(payload: [u8], limit: u64, ranges: [(u64, u64)]) -> Vec<Vec<[u8; 32]>> {
+    // Callers (e.g. `dev_cold`) hold an exclusive `dev_lock` flock; `std.rt.OffPoolTasks` only
+    // helps jobs from its own scope while lending back the caller's pool token, avoiding
+    // unrelated-sibling lock-reentry deadlocks under pool saturation (matching `comptime/emit_lib`).
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        sign_hash_ranges_with(payload, limit, ranges)
+    }
+}
+
+/// Signs every page below `limit` and returns how many were hashed. Pages
+/// inside `zero` get `ZERO_PAGE_SHA256`, which is the digest hashing them
+/// would produce; the signature is byte-identical to hashing every page.
+priv fn sign_image(mut b: std.bytes.Bytes, limit: u64, text_end: u64, zero: ZeroSpan) -> u64 {
+    sign_header(mut b, limit, text_end)
+    let total = signed_pages(limit)
+    let (first, end) = zero_pages(limit, zero)
+    let hashed = total - (end - first)
+    for i in first..end {
+        b.copy_from_slice(hash_offset(limit, i), ZERO_PAGE_SHA256, 0, HASH_SIZE)
+    }
+    if hashed < SIGN_PAR_MIN_PAGES {
+        for i in 0..first {
+            let at = i * HASH_PAGE
+            let digest = std.crypto.sha256(b.view_range(at, smaller(at + HASH_PAGE, limit)))
+            b.copy_from_slice(hash_offset(limit, i), digest, 0, HASH_SIZE)
+        }
+        for i in end..total {
+            let at = i * HASH_PAGE
+            let digest = std.crypto.sha256(b.view_range(at, smaller(at + HASH_PAGE, limit)))
+            b.copy_from_slice(hash_offset(limit, i), digest, 0, HASH_SIZE)
+        }
+        return hashed
+    }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(
+        (first + SIGN_PAR_CHUNK_PAGES - 1) / SIGN_PAR_CHUNK_PAGES
+            + (total - end + SIGN_PAR_CHUNK_PAGES - 1) / SIGN_PAR_CHUNK_PAGES
+    )
+    let lo: u64 = 0u64
+    while lo < first {
+        let hi = smaller(lo + SIGN_PAR_CHUNK_PAGES, first)
+        ranges.push((lo, hi))
+        lo = hi
+    }
+    let lo: u64 = end
+    while lo < total {
+        let hi = smaller(lo + SIGN_PAR_CHUNK_PAGES, total)
+        ranges.push((lo, hi))
+        lo = hi
+    }
+    let chunks = sign_hash_ranges(b.view_range(0u64, limit), limit, ranges.view_of())
+    for c in 0..chunks.len() {
+        let (lo, _) = ranges[c]
+        let digests = chunks[c]
+        for k in 0..digests.len() {
+            b.copy_from_slice(hash_offset(limit, lo + k), digests[k], 0, HASH_SIZE)
+        }
+    }
+    hashed
+}

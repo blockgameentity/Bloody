@@ -1,0 +1,542 @@
+/// Standalone bounded LaTeX macro expander for `math.tex`.
+namespace math.tex
+
+priv const MAX_MACRO_DEFINITIONS: u64 = 256
+priv const MAX_MACRO_DEFINITION_BYTES: u64 = 65_536
+priv const MAX_MACRO_ARITY: u8 = 9
+
+priv struct Macro.Entry {
+    priv arity: u8
+    priv body: str
+}
+
+priv fn Macro.Entry.new(arity: u8, move body: str) -> Macro.Entry {
+    Macro.Entry { arity, body }
+}
+
+@derive(Copy, Eq)
+priv enum Macro.BodyToken {
+    LiteralHash
+    Argument { slot: u64 }
+    End
+}
+
+@derive(Copy, Eq)
+priv struct Macro.BodyStep {
+    priv run_end: u64
+    priv next: u64
+    priv token: Macro.BodyToken
+}
+
+priv struct MacroExpander {
+    priv table: std.BTreeMap<str, Macro.Entry>
+    priv max_depth: u64
+    priv max_expansions: u64
+    priv max_macro_depth: u64
+    priv max_expanded_bytes: u64
+    priv expansions: u64
+    priv substituted_bytes: u64
+    priv definition_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv enum MacroExpander.DefinitionMode {
+    Create
+    Replace
+}
+
+priv fn remap_parse_error(error: ParseError, origin: Option<u64>) -> ParseError {
+    ParseError { kind: error.kind, offset: origin ?? error.offset }
+}
+
+priv fn step_macro_scalar(data: [u8], at: u64, origin: Option<u64>) -> u64 fails { ParseError } {
+    step_scalar_end(data, at, data.len()) catch {
+        error => fail remap_parse_error(error, origin)
+    }
+}
+
+priv fn step_macro_escape(
+    data: [u8],
+    slash_at: u64,
+    eof_kind: ParseErrorKind,
+    eof_offset: u64,
+    origin: Option<u64>,
+) -> u64 fails { ParseError } {
+    step_escape_end(data, slash_at, data.len(), eof_kind, eof_offset) catch {
+        error => fail remap_parse_error(error, origin)
+    }
+}
+
+priv fn scan_macro_comment_line(data: [u8], start: u64, origin: Option<u64>) -> (u64, bool) fails { ParseError } {
+    let cursor = Lexer { pos: start, end: data.len(), emitted: 0 }
+    let terminated = skip_comment_line(data, mut cursor) catch {
+        error => fail remap_parse_error(error, origin)
+    }
+    (cursor.pos, terminated)
+}
+
+priv fn skip_macro_trivia(data: [u8], start: u64, origin: Option<u64>) -> u64 fails { ParseError } {
+    let cursor = Lexer { pos: start, end: data.len(), emitted: 0 }
+    skip_ws_and_comments(data, mut cursor) catch {
+        error => fail remap_parse_error(error, origin)
+    }
+    cursor.pos
+}
+
+priv fn scan_macro_group(
+    data: [u8],
+    open_offset: u64,
+    max_depth: u64,
+    origin: Option<u64>,
+    unclosed_kind: ParseErrorKind,
+) -> u64 fails { ParseError } {
+    scan_balanced_group_end(data, open_offset, data.len(), max_depth, unclosed_kind) catch {
+        error => fail remap_parse_error(error, origin)
+    }
+}
+
+priv fn charge_definition_bytes(
+    name_len: u64,
+    body_len: u64,
+    offset: u64,
+    mut used_bytes: u64,
+) fails { ParseError } {
+    parse_fail_if(name_len > MAX_MACRO_DEFINITION_BYTES - used_bytes, .MacroLimitExceeded, offset)?
+    used_bytes += name_len
+    parse_fail_if(body_len > MAX_MACRO_DEFINITION_BYTES - used_bytes, .MacroLimitExceeded, offset)?
+    used_bytes += body_len
+}
+
+priv fn scan_macro_body_step(
+    body: [u8],
+    start: u64,
+    arity: u8,
+    max_depth: u64,
+    offset: u64,
+    mut brace_depth: u64,
+) -> Macro.BodyStep fails { ParseError } {
+    let cursor = start
+    while cursor < body.len() {
+        let byte = body[cursor]
+        if byte == '#' {
+            parse_fail_if(cursor + 1 >= body.len(), .InvalidMacro, offset)?
+            let next_byte = body[cursor + 1]
+            if next_byte == '#' {
+                return Macro.BodyStep { run_end: cursor, next: cursor + 2, token: .LiteralHash }
+            }
+            if next_byte >= '1' && next_byte <= '9' {
+                let digit = next_byte - '0'
+                parse_fail_if(digit > arity, .InvalidMacro, offset)?
+                return Macro.BodyStep {
+                    run_end: cursor,
+                    next: cursor + 2,
+                    token: .Argument((digit - 1).to_u64()),
+                }
+            }
+            fail ParseError { kind: .InvalidMacro, offset }
+        } else if byte == '\\' {
+            cursor = step_macro_escape(body, cursor, .InvalidMacro, offset, .Some(offset))?
+        } else if byte == '%' {
+            let (comment_end, terminated) = scan_macro_comment_line(body, cursor, .Some(offset))?
+            parse_fail_if(!terminated, .InvalidMacro, offset)?
+            cursor = comment_end
+        } else if byte == '{' {
+            parse_fail_if(brace_depth >= max_depth, .DepthExceeded, offset)?
+            brace_depth += 1
+            cursor += 1
+        } else if byte == '}' {
+            parse_fail_if(brace_depth == 0, .InvalidMacro, offset)?
+            brace_depth -= 1
+            cursor += 1
+        } else {
+            cursor = step_macro_scalar(body, cursor, .Some(offset))?
+        }
+    }
+    parse_fail_if(brace_depth != 0, .InvalidMacro, offset)?
+    Macro.BodyStep { run_end: cursor, next: cursor, token: .End }
+}
+
+priv fn validate_macro_definition(
+    name: [u8],
+    arity: u8,
+    body: [u8],
+    max_depth: u64,
+    offset: u64,
+) fails { ParseError } {
+    parse_fail_if(name.len() == 0, .InvalidMacro, offset)?
+    for byte in name {
+        parse_fail_if(!std.text.is_ascii_alpha(byte), .InvalidMacro, offset)?
+    }
+    parse_fail_if(
+        bytes_eq_str(name, "newcommand") || bytes_eq_str(name, "renewcommand"),
+        .InvalidMacro,
+        offset,
+    )?
+    parse_fail_if(arity > MAX_MACRO_ARITY, .InvalidMacro, offset)?
+    let cursor: u64 = 0
+    let brace_depth: u64 = 0
+    loop {
+        let step = scan_macro_body_step(body, cursor, arity, max_depth, offset, mut brace_depth)?
+        if step.token is .End {
+            break
+        }
+        cursor = step.next
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MacroExpander.Tail {
+    Other
+    OddBackslash
+    ControlWord
+}
+
+priv struct MacroExpander.Buffer {
+    priv text: str
+    priv tail: MacroExpander.Tail = .Other
+}
+
+priv fn advance_tail(initial: MacroExpander.Tail, chunk: [u8]) -> MacroExpander.Tail {
+    let tail = initial
+    for i in 0..chunk.len() {
+        let byte = chunk[i]
+        if byte == '\\' {
+            tail = if tail is .OddBackslash { .Other } else { .OddBackslash }
+        } else if std.text.is_ascii_alpha(byte) {
+            tail = if tail is .OddBackslash | .ControlWord { .ControlWord } else { .Other }
+        } else {
+            tail = .Other
+        }
+    }
+    tail
+}
+
+priv fn MacroExpander.Buffer.append_charged(
+    mut out: MacroExpander.Buffer,
+    chunk: str,
+    max_bytes: u64,
+    offset: u64,
+    mut used_bytes: u64,
+) fails { ParseError } {
+    let bytes: [u8] = chunk
+    if bytes.len() == 0 {
+        return
+    }
+    if (out.tail is .ControlWord) && std.text.is_ascii_alpha(bytes[0]) {
+        parse_fail_if(1 > max_bytes - used_bytes, .MacroLimitExceeded, offset)?
+        used_bytes += 1
+        std.text.push_byte(mut out.text, ' ')
+        out.tail = .Other
+    }
+    parse_fail_if(bytes.len() > max_bytes - used_bytes, .MacroLimitExceeded, offset)?
+    used_bytes += bytes.len()
+    std.text.push(mut out.text, chunk)
+    out.tail = advance_tail(out.tail, bytes)
+}
+
+priv fn MacroExpander.Buffer.append_bounded(
+    mut out: MacroExpander.Buffer,
+    chunk: str,
+    max_bytes: u64,
+    offset: u64,
+) fails { ParseError } {
+    let used_bytes = out.text.len()
+    out.append_charged(chunk, max_bytes, offset, mut used_bytes)?
+}
+
+priv fn substitute_macro_body(
+    body: str,
+    arity: u8,
+    input: str,
+    arguments: Vec<(u64, u64)>,
+    max_depth: u64,
+    max_bytes: u64,
+    offset: u64,
+    mut substituted_bytes: u64,
+) -> str fails { ParseError } {
+    let body_bytes: [u8] = body
+    let result = MacroExpander.Buffer { text: std.text.with_capacity(if body.len() <= max_bytes { body.len() } else { 0 }) }
+    let cursor: u64 = 0
+    let brace_depth: u64 = 0
+    loop {
+        let step = scan_macro_body_step(body_bytes, cursor, arity, max_depth, offset, mut brace_depth)?
+        if step.run_end > cursor {
+            result.append_charged(body[cursor..step.run_end], max_bytes, offset, mut substituted_bytes)?
+        }
+        match step.token {
+            .LiteralHash => result.append_charged("#", max_bytes, offset, mut substituted_bytes)?
+            .Argument(slot) => {
+                let (argument_start, argument_end) = arguments[slot]
+                result.append_charged(input[argument_start..argument_end], max_bytes, offset, mut substituted_bytes)?
+            }
+            .End => break
+        }
+        cursor = step.next
+    }
+    result.text
+}
+
+priv fn read_macro_arguments(
+    data: [u8],
+    start: u64,
+    arity: u8,
+    max_depth: u64,
+    call_origin: u64,
+    mut arguments: Vec<(u64, u64)>,
+) -> u64 fails { ParseError } {
+    let cursor = start
+    for _ in 0..arity.to_u64() {
+        cursor = skip_macro_trivia(data, cursor, .Some(call_origin))?
+        parse_fail_if(cursor >= data.len() || data[cursor] == '}', .InvalidMacro, call_origin)?
+        if data[cursor] == '{' {
+            let group_end = scan_macro_group(data, cursor, max_depth, .Some(call_origin), .UnclosedGroup)?
+            arguments.push((cursor + 1, group_end - 1))
+            cursor = group_end
+        } else if data[cursor] == '\\' {
+            parse_fail_if(cursor + 1 >= data.len(), .InvalidMacro, call_origin)?
+            if std.text.is_ascii_alpha(data[cursor + 1]) {
+                let word_end = scan_control_word_end(data, cursor + 1, data.len())
+                arguments.push((cursor, word_end))
+                cursor = word_end
+            } else {
+                let escape_end = step_macro_escape(data, cursor, .InvalidMacro, call_origin, .Some(call_origin))?
+                arguments.push((cursor, escape_end))
+                cursor = escape_end
+            }
+        } else {
+            let scalar_end = step_macro_scalar(data, cursor, .Some(call_origin))?
+            arguments.push((cursor, scalar_end))
+            cursor = scalar_end
+        }
+    }
+    cursor
+}
+
+priv fn MacroExpander.parse_inline_definition(
+    mut expander: MacroExpander,
+    input: str,
+    after_command: u64,
+    mode: MacroExpander.DefinitionMode,
+    call_origin: u64,
+) -> u64 fails { ParseError } {
+    parse_fail_if(expander.max_expansions == 0, .MacroLimitExceeded, call_origin)?
+    let data: [u8] = input
+    let origin = Option.Some(call_origin)
+    let cursor = skip_macro_trivia(data, after_command, origin)?
+    let name_start: u64 = 0
+    let name_end: u64 = 0
+    if cursor < data.len() && data[cursor] == '{' {
+        cursor = skip_macro_trivia(data, cursor + 1, origin)?
+        parse_fail_if(cursor >= data.len() || data[cursor] != '\\', .InvalidMacro, call_origin)?
+        name_start = cursor + 1
+        name_end = scan_control_word_end(data, name_start, data.len())
+        parse_fail_if(name_end == name_start, .InvalidMacro, call_origin)?
+        cursor = skip_macro_trivia(data, name_end, origin)?
+        parse_fail_if(cursor >= data.len() || data[cursor] != '}', .InvalidMacro, call_origin)?
+        cursor += 1
+    } else if cursor < data.len() && data[cursor] == '\\' {
+        name_start = cursor + 1
+        name_end = scan_control_word_end(data, name_start, data.len())
+        parse_fail_if(name_end == name_start, .InvalidMacro, call_origin)?
+        cursor = name_end
+    } else {
+        fail ParseError { kind: .InvalidMacro, offset: call_origin }
+    }
+
+    cursor = skip_macro_trivia(data, cursor, origin)?
+    let arity: u8 = 0
+    if cursor < data.len() && data[cursor] == '[' {
+        cursor = skip_macro_trivia(data, cursor + 1, origin)?
+        parse_fail_if(cursor >= data.len() || !std.text.is_ascii_digit(data[cursor]), .InvalidMacro, call_origin)?
+        arity = data[cursor] - '0'
+        cursor = skip_macro_trivia(data, cursor + 1, origin)?
+        parse_fail_if(cursor >= data.len() || data[cursor] != ']', .InvalidMacro, call_origin)?
+        cursor = skip_macro_trivia(data, cursor + 1, origin)?
+    }
+
+    parse_fail_if(cursor >= data.len() || data[cursor] != '{', .InvalidMacro, call_origin)?
+    let body_end = scan_macro_group(data, cursor, expander.max_depth, origin, .InvalidMacro)?
+    let body_start = cursor + 1
+    let body_limit = body_end - 1
+    charge_definition_bytes(name_end - name_start, body_limit - body_start, call_origin, mut expander.definition_bytes)?
+    validate_macro_definition(
+        data[name_start..name_end],
+        arity,
+        data[body_start..body_limit],
+        expander.max_depth,
+        call_origin,
+    )?
+
+    let name_owned = input[name_start..name_end].clone()
+    let exists = expander.table.contains(name_owned)
+    match mode {
+        .Create => {
+            parse_fail_if(exists, .InvalidMacro, call_origin)?
+            parse_fail_if(expander.table.len() >= MAX_MACRO_DEFINITIONS, .MacroLimitExceeded, call_origin)?
+        }
+        .Replace => {
+            parse_fail_if(!exists, .InvalidMacro, call_origin)?
+        }
+    }
+    let body_owned = input[body_start..body_limit].clone()
+    expander.table.insert(move name_owned, Macro.Entry.new(arity, move body_owned))
+    body_end
+}
+
+priv fn MacroExpander.expand_into(
+    mut expander: MacroExpander,
+    input: str,
+    depth: u64,
+    origin: Option<u64>,
+    mut out: MacroExpander.Buffer,
+) fails { ParseError } {
+    let data: [u8] = input
+    let arguments: Vec<(u64, u64)> = []
+    let cursor: u64 = 0
+    while cursor < data.len() {
+        let byte = data[cursor]
+        if byte == '%' {
+            let (comment_end, _) = scan_macro_comment_line(data, cursor, origin)?
+            out.append_bounded(input[cursor..comment_end], expander.max_expanded_bytes, origin ?? cursor)?
+            cursor = comment_end
+        } else if byte == '\\' {
+            let start = cursor
+            let call_origin = origin ?? start
+            if start + 1 >= data.len() {
+                out.append_bounded(input[start..data.len()], expander.max_expanded_bytes, call_origin)?
+                cursor = data.len()
+            } else if !std.text.is_ascii_alpha(data[start + 1]) {
+                let escape_end = step_macro_escape(data, start, .UnexpectedEof, start, origin)?
+                out.append_bounded(input[start..escape_end], expander.max_expanded_bytes, call_origin)?
+                cursor = escape_end
+            } else {
+                let name_start = start + 1
+                let name_end = scan_control_word_end(data, name_start, data.len())
+                let name_bytes = data[name_start..name_end]
+                if bytes_eq_str(name_bytes, "newcommand") {
+                    cursor = expander.parse_inline_definition(input, name_end, .Create, call_origin)?
+                } else if bytes_eq_str(name_bytes, "renewcommand") {
+                    cursor = expander.parse_inline_definition(input, name_end, .Replace, call_origin)?
+                } else {
+                    let name_view = input[name_start..name_end]
+                    let max_depth = expander.max_depth
+                    let max_macro_depth = expander.max_macro_depth
+                    let max_expansions = expander.max_expansions
+                    let max_expanded_bytes = expander.max_expanded_bytes
+                    let expansions = expander.expansions
+                    let substituted_bytes = expander.substituted_bytes
+                    let invocation: Option<(str, u64)> = if expander.table.get_view(name_view) is .Some(entry) {
+                        parse_fail_if(
+                            depth >= max_macro_depth || expansions >= max_expansions,
+                            .MacroLimitExceeded,
+                            call_origin,
+                        )?
+                        let after_name = skip_ascii_space(data, name_end, data.len())
+                        arguments.clear()
+                        let after_arguments = read_macro_arguments(
+                            data,
+                            after_name,
+                            entry.arity,
+                            max_depth,
+                            call_origin,
+                            mut arguments,
+                        )?
+                        let substituted = substitute_macro_body(
+                            entry.body,
+                            entry.arity,
+                            input,
+                            arguments,
+                            max_depth,
+                            max_expanded_bytes,
+                            call_origin,
+                            mut substituted_bytes,
+                        )?
+                        .Some((move substituted, after_arguments))
+                    } else {
+                        .None
+                    }
+                    if invocation is .Some((substituted, after_arguments)) {
+                        expander.expansions = expansions + 1
+                        expander.substituted_bytes = substituted_bytes
+                        expander.expand_into(substituted, depth + 1, .Some(call_origin), mut out)?
+                        cursor = after_arguments
+                    } else if is_text_group_command(name_bytes) {
+                        let after_space = skip_macro_trivia(data, name_end, origin)?
+                        if after_space < data.len() && data[after_space] == '{' {
+                            let group_end = scan_macro_group(data, after_space, max_depth, origin, .UnclosedGroup)?
+                            out.append_bounded(input[start..group_end], max_expanded_bytes, call_origin)?
+                            cursor = group_end
+                        } else {
+                            out.append_bounded(input[start..name_end], max_expanded_bytes, call_origin)?
+                            cursor = name_end
+                        }
+                    } else {
+                        out.append_bounded(input[start..name_end], max_expanded_bytes, call_origin)?
+                        cursor = name_end
+                    }
+                }
+            }
+        } else {
+            let run_start = cursor
+            while cursor < data.len() {
+                let current = data[cursor]
+                if current == '\\' || current == '%' {
+                    break
+                }
+                cursor = step_macro_scalar(data, cursor, origin)?
+            }
+            out.append_bounded(input[run_start..cursor], expander.max_expanded_bytes, origin ?? run_start)?
+        }
+    }
+}
+
+/// Expands caller-supplied `macros` and inline `\newcommand`/`\renewcommand` definitions in `src`
+/// under `limits.clamped()`.
+///
+/// At most 256 caller-supplied entries (including duplicates, which follow last-wins order within
+/// the cap) and 256 stored definitions are allowed, and total `name` plus `body` bytes across all
+/// caller-supplied entries (including duplicates) and inline definitions must not exceed 65,536
+/// bytes. Caller-supplied validation or limit failures report `offset: 0`. Inline definitions take
+/// effect globally from the point of definition for the remainder of the `expand_macros` call (not
+/// scoped to `{...}` groups); `\def` and optional default macro arguments (`[n][default]`) are not
+/// supported.
+///
+/// `%` line comments in math text, escaped bytes, and text-group commands (`\text`, `\textrm`,
+/// unless shadowed by a macro) are copied verbatim without expanding macros inside them; `%`
+/// comments separating macro arguments or `\newcommand`/`\renewcommand` components are skipped as
+/// trivia. Across both substitution and expansion boundaries, a single space is inserted (and
+/// charged against `max_expanded_bytes`) when appending an ASCII letter immediately after a control
+/// word. Setting `max_macro_expansions` to `0` rejects both macro invocations and inline
+/// definitions with `ParseErrorKind.MacroLimitExceeded` while leaving macro-free input intact;
+/// positive values count invocations only. Setting `max_macro_depth` to `0` rejects any invocation.
+/// Every returned `ParseError.offset` points into `src` (nested failures report the outermost `\`).
+pub fn expand_macros(src: str, macros: [Macro], limits: Limits = Limits {}) -> str fails { ParseError } {
+    let clamped = limits.clamped()
+    parse_fail_if(src.len() > clamped.max_input_bytes, .InputTooLarge, clamped.max_input_bytes)?
+    parse_fail_if(macros.len() > MAX_MACRO_DEFINITIONS, .MacroLimitExceeded, 0)?
+
+    let table: std.BTreeMap<str, Macro.Entry> = std.BTreeMap.new()
+    let definition_bytes: u64 = 0
+    for item in macros {
+        charge_definition_bytes(item.name.len(), item.body.len(), 0, mut definition_bytes)?
+        let name_bytes: [u8] = item.name
+        let body_bytes: [u8] = item.body
+        validate_macro_definition(name_bytes, item.arity, body_bytes, clamped.max_depth, 0)?
+        table.insert(item.name.clone(), Macro.Entry.new(item.arity, item.body.clone()))
+    }
+
+    let expander = MacroExpander {
+        table: move table,
+        max_depth: clamped.max_depth,
+        max_expansions: clamped.max_macro_expansions,
+        max_macro_depth: clamped.max_macro_depth,
+        max_expanded_bytes: clamped.max_expanded_bytes,
+        expansions: 0,
+        substituted_bytes: 0,
+        definition_bytes,
+    }
+    let initial_capacity = if src.len() <= clamped.max_expanded_bytes { src.len() } else { clamped.max_expanded_bytes }
+    let out = MacroExpander.Buffer { text: std.text.with_capacity(initial_capacity) }
+    expander.expand_into(src, 0, .None, mut out)?
+    out.text
+}

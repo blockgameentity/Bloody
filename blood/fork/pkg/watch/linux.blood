@@ -1,0 +1,683 @@
+/// Linux `inotify` + `epoll` backend for `pkg/watch`. Uses `std/sys/pal/watch.blood` and `std/sys/pal/watch/{linux,linux_guard}.blood` primitives
+/// under `std.sys.Fs` (zero C files, zero foreign symbols on non-Linux targets) and `DirSlab`
+/// (`slab.blood`) so a 50k-directory tree keeps names in one contiguous byte slab.
+namespace watch
+
+priv const IN_MODIFY: u32 = 0x00000002u32
+priv const IN_ATTRIB: u32 = 0x00000004u32
+priv const IN_CLOSE_WRITE: u32 = 0x00000008u32
+priv const IN_MOVED_FROM: u32 = 0x00000040u32
+priv const IN_MOVED_TO: u32 = 0x00000080u32
+priv const IN_CREATE: u32 = 0x00000100u32
+priv const IN_DELETE: u32 = 0x00000200u32
+priv const IN_DELETE_SELF: u32 = 0x00000400u32
+priv const IN_MOVE_SELF: u32 = 0x00000800u32
+priv const IN_UNMOUNT: u32 = 0x00002000u32
+priv const IN_Q_OVERFLOW: u32 = 0x00004000u32
+priv const IN_IGNORED: u32 = 0x00008000u32
+priv const IN_ISDIR: u32 = 0x40000000u32
+
+priv const IN_ONLYDIR: u32 = 0x01000000u32
+priv const IN_DONT_FOLLOW: u32 = 0x02000000u32
+priv const IN_EXCL_UNLINK: u32 = 0x04000000u32
+
+/// What every Linux directory watch subscribes to. `IN_EXCL_UNLINK` stops wakeups for
+/// unlinked-but-open files; `IN_DONT_FOLLOW | IN_ONLYDIR` keeps a symlinked path from escaping.
+priv const WATCH_MASK: u32 = IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MODIFY | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO | IN_DONT_FOLLOW | IN_ONLYDIR | IN_EXCL_UNLINK
+
+/// Fixed header of one `struct inotify_event`: four 4-byte fields, then a NUL-padded name.
+priv const INOTIFY_HDR: u64 = 16u64
+
+/// One parsed Linux `inotify_event`. `name_off..name_off + name_len` is the name without its NUL
+/// padding; `total` is the padded record length that advances the read buffer.
+@derive(Copy)
+priv struct InotifyEvent {
+    priv wd: i32,
+    priv mask: u32,
+    priv cookie: u32,
+    priv name_off: u32,
+    priv name_len: u32,
+    priv total: u32,
+}
+
+/// Parses the `inotify_event` starting at `at`. The caller guarantees `at + 16 <= buf.len`.
+priv fn parse_event(buf: [u8], at: u64) -> InotifyEvent {
+    let wd: i32 = std.bytes.load_u32_le(buf, at).to_i32()
+    let mask: u32 = std.bytes.load_u32_le(buf, at + 4u64)
+    let cookie: u32 = std.bytes.load_u32_le(buf, at + 8u64)
+    let len: u64 = std.bytes.load_u32_le(buf, at + 12u64).to_u64()
+    let start: u64 = at + INOTIFY_HDR
+    let n: u64 = 0u64
+    while n < len && start + n < buf.len && buf[start + n] != 0u8 {
+        n += 1u64
+    }
+    InotifyEvent {
+        wd,
+        mask,
+        cookie,
+        name_off: start.to_u32(),
+        name_len: n.to_u32(),
+        total: if INOTIFY_HDR + len > std.u32.MAX.to_u64() { std.u32.MAX } else { (INOTIFY_HDR + len).to_u32() },
+    }
+}
+
+/// Whether a root saw a directory arrival or gap in the current batch (or a preceding
+/// `flush_reconcile` / `flush_deferred_new` / `rescan` / shared-`wd` deferral) that prevents
+/// proving a suppressed suspended event stayed outside it.
+@derive(Copy)
+priv enum RootBlind {
+    /// No unwatched or ambiguous directory arrival seen in this root.
+    Clear,
+    /// Saw a `direct_confirmed` unpaired arrival with no new subdirs added; reports overflow for
+    /// this root's own suppressed suspended events and when a foreign root's suspended event
+    /// overflows while this root lacks a live non-moving watch on `ev.wd`.
+    Direct,
+    /// Saw an unwatched, failed, deferred, or ambiguously occupied directory (or an incomplete
+    /// foreign subtree clone); reports overflow on any suppressed suspended event in this root or
+    /// any foreign root while this root lacks a live non-moving watch on `ev.wd`.
+    Unwatched,
+}
+
+/// Maps one non-reused public `root_id` to its `DirSlab` root record id and initial file identity.
+@derive(Copy)
+priv struct LinuxRoot {
+    priv pub_id: u32,
+    priv slab_id: u32,
+    priv blind: RootBlind,
+    priv blind_overflowed: bool,
+    /// Open `O_PATH` (or handoff) directory fd pinning this root's inode while `wd < 0`, or `-1`.
+    /// Read and written only through `root_pin_fd`, `set_root_pin`, `close_root_pin`, `retire_root`,
+    /// and `close` so `snap` copies never read or overwrite a stale descriptor.
+    priv unbound_pin_fd: i32,
+    priv file_id: Option<std.sys.FileId>,
+}
+
+/// Lifecycle of a suspended `Renamed` entry in `LinuxWatch.renamed`.
+@derive(Copy)
+priv enum RenameState {
+    /// Ordinary `MOVED_FROM` (or detached child awaiting reclamation/drop); does not buffer events.
+    Moving,
+    /// `Moving` entry rediscovered while `watch_many` deferred or rotated a watch in the same root;
+    /// keeps its `cookie` for live `MOVED_TO` pairing and reports overflow on suppressed content events.
+    MovingSeen,
+    /// Displaced from `(parent, name)` (`cookie == 0`) by an earlier rename in the same batch (such
+    /// as the first half of `RENAME_EXCHANGE` or an empty-directory overwrite); buffers subtree
+    /// events and waits for its own `MOVED_FROM`, teardown, or end-of-batch drop.
+    Parked,
+    /// Previously `Parked` and now paired with its own `MOVED_FROM` cookie; keeps buffering subtree
+    /// events until `MOVED_TO` consumes it so events between the exchange's second `MOVED_FROM` and
+    /// `MOVED_TO` are not dropped.
+    Claimed,
+    /// Intact child promoted when its `DIR_MOVING` parent was detached and replaced by a returning
+    /// record at the same parent/name; may be reclaimed directly during that parent's `Reconcile`
+    /// walk without letting independently departed records bypass suspension.
+    Carried,
+    /// `MOVED_FROM` observed inside a `Moving`, `InnerMoving`, or `Carried` subtree; tracks renames while detached
+    /// without pairing against live `MOVED_TO` events. A `cookie` of `0` marks an unresolved or
+    /// rediscovered entry so later suppressed events report overflow.
+    InnerMoving,
+    /// Record displaced by an `InnerMoving` rename inside a `Moving` subtree (e.g. an exchange or
+    /// empty-directory overwrite while detached); neither buffers events nor triggers overflow.
+    InnerParked,
+}
+
+/// A pending rename paired by inotify cookie: `MOVED_FROM` records it, `MOVED_TO` consumes it,
+/// and a leftover at the end of a batch means the directory moved out of the watched tree.
+/// `overflowed` records that buffered events for a `Parked`/`Claimed` subtree exceeded the
+/// per-watcher cap and requires a full subtree sync + prune + overflow report if reclaimed.
+@derive(Copy)
+priv struct Renamed {
+    priv cookie: u32,
+    priv slab_root: u32,
+    priv dir: u32,
+    priv gen: u32,
+    priv state: RenameState,
+    priv overflowed: bool,
+}
+
+/// One inotify event arriving on a parked subtree while waiting for the second half of an exchange.
+/// Replayed under the reclaimed record's new path if paired, or discarded if dropped.
+@derive(Copy)
+priv struct ParkedEvent {
+    priv parked_dir: u32,
+    priv parked_gen: u32,
+    priv dir: u32,
+    priv dir_gen: u32,
+    priv wd: i32,
+    priv mask: u32,
+    priv cookie: u32,
+    priv name_off: u32,
+    priv name_len: u32,
+}
+
+priv const PARKED_EV_CAP: u64 = 256u64
+priv const PARKED_NAME_CAP: u64 = 16384u64
+
+/// A record placed at `parent` by a rename in the current batch, tracked so a following
+/// `IN_MOVED_FROM` of an unrecorded `RENAME_EXCHANGE` partner does not steal the newly arrived
+/// record back.
+@derive(Copy)
+priv struct Landed {
+    priv dir: u32,
+    priv gen: u32,
+    priv parent: u32,
+    priv saw_move_self: bool,
+}
+
+/// Result of checking the remaining unread slice for `IN_MOVE_SELF` on a candidate directory.
+@derive(Copy)
+priv enum MoveSelfCheck {
+    Yes,
+    No,
+    Unknown,
+    Overflow,
+}
+
+/// Whether a record `cid` still occupies `(dir, name)` on disk after following queued ancestor
+/// renames in the unread tail when `dir` itself is no longer at its slab path.
+@derive(Copy)
+priv enum SlotCheck {
+    Same,
+    Moved,
+    Unknown,
+}
+
+@derive(Copy)
+priv struct TrackedNode {
+    priv wd: i32,
+    priv parent_idx: i32,
+    priv name_off: u32,
+    priv name_len: u32,
+    priv moving_cookie: u32,
+    priv moved_out: bool,
+}
+
+@derive(Copy)
+priv struct ClonePair {
+    priv src: u32,
+    priv dst: u32,
+    priv depth: u64,
+}
+
+/// Outcome of peeking past an `IN_MOVED_FROM|IN_ISDIR` whose candidate owner is `landed` or
+/// `DIR_OVERFLOW_SYNCED`.
+@derive(Copy)
+priv enum MovedFromLookahead {
+    /// No suspect candidate, or every suspect candidate already resolved to `Yes` or `No`.
+    Ready,
+    /// Reached the end of the current buffer before seeing a decisive event.
+    NeedMore,
+    /// Hit `IN_Q_OVERFLOW` before resolving a suspect candidate; recover immediately instead of
+    /// guessing with `wd_still_at_path` and emitting events ahead of the marker.
+    Overflow,
+}
+
+/// How `flush_deferred_new` revisits a queued directory at batch end.
+@derive(Copy)
+priv enum DeferredKind {
+    /// Discover children skipped during mid-batch walks because their `wd` was shared across roots.
+    Grow,
+    /// Re-sync and prune a reclaimed subtree whose parked-event buffer overflowed (already reported).
+    SyncPrune,
+    /// Same as `SyncPrune`, reporting overflow only if the directory ends the batch non-ignored.
+    SyncPruneNotify,
+}
+
+/// A directory queued for end-of-batch deferred discovery or parked-overflow subtree sync/prune.
+@derive(Copy)
+priv struct DeferredNew {
+    priv slab_root: u32,
+    priv pub_root: u32,
+    priv dir: u32,
+    priv gen: u32,
+    priv kind: DeferredKind,
+}
+
+/// A paired-rename directory queued for end-of-batch ignore reconciliation, once every queued
+/// rename has been applied and without detaching watches mid-batch.
+@derive(Copy)
+priv struct PendingReconcile {
+    priv slab_root: u32,
+    priv pub_root: u32,
+    priv dir: u32,
+    priv gen: u32,
+}
+
+/// Generation-checked directory record reference used to protect surviving watches discovered at
+/// non-ignored paths from being pruned under their pre-rename path before queued moves replay.
+@derive(Copy)
+priv struct DirRef {
+    priv id: u32,
+    priv gen: u32,
+}
+
+/// How `grow_tree` walks a subtree and handles a `wd` already owned by another live, non-moving
+/// record in the same `slab_root`.
+@derive(Copy)
+priv enum WalkMode {
+    /// Initial root attach: skip duplicate `wd`s (bind-mount aliases) without relocating or rotating.
+    Attach,
+    /// Newly watched subtree (`new_dir`): `start` had no watch before this walk, so any rename into
+    /// it emitted no `IN_MOVED_TO` on `start`.
+    NewSubtree,
+    /// Already-watched subtree (`flush_reconcile`, `rescan`): reuse existing children and keep
+    /// already-watched records at their pre-rename path so queued events replay in order.
+    Reconcile,
+    /// Recovery after `IN_Q_OVERFLOW`: queued renames were dropped by the kernel, so relocate
+    /// existing records onto their current disk path immediately.
+    Overflow,
+}
+
+/// How `wd_shared_foreign_elsewhere` treats a live foreign `DIR_ROOT` bound to `wd`.
+@derive(Copy)
+priv enum ForeignRootPolicy {
+    /// Reject every foreign root (used while walking a freshly watched parent that may have
+    /// missed `IN_MOVED_FROM` for a foreign root's detour).
+    Reject,
+    /// Allow a foreign root only when its attached path matches `(parent, name)`.
+    SamePath,
+    /// Allow any foreign root (used during end-of-batch deferred flush after pending renames drop).
+    Allow,
+}
+
+/// Per-child state inside one `grow_tree` directory expansion.
+@derive(Copy)
+priv enum KidKind {
+    /// Already present in `DirSlab` with a valid `wd` (or relocated from one in this batch).
+    Existing,
+    /// Already present in `DirSlab` with `wd >= 0`, queued to confirm its on-disk `wd` still matches.
+    Verify,
+    /// Already present in `DirSlab` with `wd < 0`, queued for `watch_many`.
+    Rearm,
+    /// Newly inserted placeholder with `wd < 0`, queued for `watch_many`.
+    Fresh,
+    /// Received a fresh (or rotated) `wd >= 0` in this batch, so it missed prior `IN_MOVED_TO`s.
+    Armed,
+    /// Already watched at its pre-rename path; descend at the discovered disk path without moving it.
+    Deferred,
+}
+
+/// One queued directory in a `grow_tree` walk (raw OS path bytes).
+priv struct WalkFrame {
+    priv id: u32,
+    priv gen: u32,
+    priv depth: u64,
+    priv path: std.bytes.Bytes,
+    priv fresh: bool,
+    priv deferred: bool,
+}
+
+/// One kernel watch whose removal `detach_all` deferred during an active `watch_many` batch
+/// because a batch entry still references `wd`.
+@derive(Copy)
+priv struct DeferredWatchRm {
+    priv wd: i32,
+    priv record_pub: u32,
+}
+
+/// Owned Linux backend state: one `inotify` fd, one `epoll` fd, `DirSlab`, and scratch buffers.
+pub struct LinuxWatch {
+    priv ifd: i32,
+    priv ep: i32,
+    /// Private `epoll` sentinel that tracks the exact kernel open file descriptions of `ifd`
+    /// (tagged `guard_token`) and `ep` (tagged `guard_token ^ 1`), so a closed fd reused by an
+    /// unrelated `inotify` or `epoll` instance never matches via shared `anon_inodefs` metadata.
+    priv guard_ep: i32,
+    priv guard_token: u64,
+    /// Whether checked watch lookups and overflow handoffs may probe `/proc/self/fd`. Defaults to
+    /// `true`; tests set `false` to exercise the no-`/proc` pinned-`FileId` fallback directly.
+    priv allow_proc: bool,
+    /// Whether overflow recovery may open a replacement `inotify`/`epoll` pair. Defaults to
+    /// `true`; tests set `false` to exercise failed reopen recovery directly.
+    priv allow_reopen: bool,
+    priv dirs: DirSlab,
+    priv roots: Vec<LinuxRoot>,
+    priv scratch: std.bytes.Bytes,
+    priv full: std.bytes.Bytes,
+    priv rel: std.bytes.Bytes,
+    priv tmp: std.bytes.Bytes,
+    priv renamed: Vec<Renamed>,
+    /// Paired-rename directories awaiting end-of-batch ignore reconciliation.
+    priv reconcile: Vec<PendingReconcile>,
+    /// Parents whose discovery hit a `wd` shared with another root, or reclaimed subtrees whose
+    /// parked-event buffer overflowed; revisited once pending renames are dropped.
+    priv deferred_new: Vec<DeferredNew>,
+    /// Kernel read buffer for `pump`, empty until the first pump fills it to `READ_BUF_LEN`.
+    priv read_buf: Vec<u8>,
+    /// Reusable buffer for records sharing one `wd` across nested roots.
+    priv wd_hits: Vec<u32>,
+    /// Buffered events on parked/claimed subtrees awaiting reclamation or drop in the current batch.
+    priv parked_evs: Vec<ParkedEvent>,
+    /// Contiguous raw name bytes backing `parked_evs`.
+    priv parked_names: std.bytes.Bytes,
+    /// Records moved into a slot during the current batch, for exchange disambiguation.
+    priv landed: Vec<Landed>,
+    /// Raw unread tail held across chunk boundaries within a batch when an `IN_MOVED_FROM|IN_ISDIR`
+    /// cannot be disambiguated without seeing its following `IN_MOVE_SELF` or next `IN_MOVED_FROM`.
+    priv ambig_buf: std.bytes.Bytes,
+    /// Whether any live record may carry `DIR_FROM_RECONCILE`.
+    priv has_reconcile_fresh: bool,
+    /// Whether any live record may carry `DIR_OVERFLOW_SYNCED`.
+    priv has_overflow_synced: bool,
+    /// Whether any live record may carry `DIR_SYNC_PENDING`.
+    priv has_sync_pending: bool,
+    /// Whether any live record may carry `DIR_INNER_UNTRACKED`.
+    priv has_inner_untracked: bool,
+    /// Policy for foreign `DIR_ROOT` watches on non-fresh parents during `flush_deferred_new`.
+    priv deferred_root_policy: ForeignRootPolicy,
+    /// Gates dispatch and requests queue replacement after `mark_renamed`, ambiguous lookups, deferred watch removal, or failed recovery.
+    priv need_overflow: bool,
+    /// True when any `LinuxRoot` carries non-`Clear` `blind` or `blind_overflowed`.
+    priv has_blind_root: bool,
+    /// Kernel `wd`s removed by `rescan()`, root `IN_MOVE_SELF`, or `IN_IGNORED` -> owning `pub_id`, kept until `IN_IGNORED`
+    /// or batch end so queued writes on a vanished directory still notify blind roots.
+    priv pruned_wds: WdTable,
+    /// Non-reused `pub_id`s that observed a directory arrival in this batch while `pruned_wds` was live.
+    priv pruned_arrived: Vec<u32>,
+    /// Count of un-drained stale `IN_IGNORED` events per `wd` from watches detached by `remove_watch`
+    /// (or rotated onto a recycled `wd`), kept across batch boundaries until drained or overflowed
+    /// so a recycled descriptor is never detached by its predecessor's queued `IN_IGNORED`.
+    priv pending_ignored: WdTable,
+    /// Non-negative `wd`s returned by the active `watch_many` batch whose kernel watches stay
+    /// alive until the batch loop finishes binding (`detach_all` defers removing them).
+    priv batch_keep_wds: Vec<i32>,
+    /// Deferred removals queued by `detach_all` during the active `watch_many` batch and flushed
+    /// once the batch loop ends if still unowned (or left with only `DIR_ROTATED` records).
+    priv batch_deferred_rm: Vec<DeferredWatchRm>,
+    /// Direct `slab_id -> index in lw.roots` table (`NO_DIR` when absent), populated lazily once
+    /// `lw.roots.len() > 16` so root lookups stay O(1) worst-case without hash collisions.
+    priv root_slots: Vec<u32>,
+}
+
+priv const READ_BUF_LEN: u64 = 65536u64
+priv const AMBIG_BUF_CAP: u64 = 262144u64
+
+pub fn LinuxWatch.open() -> LinuxWatch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h: std.sys.LinuxWatchHandles = std.sys.pal_watch_linux_open()?
+    let g_res: Result<std.sys.LinuxWatchGuard, std.sys.IoError> = try std.sys.pal_watch_linux_guard_open(h.ifd, h.ep)
+    let g: std.sys.LinuxWatchGuard = match move g_res {
+        .Ok(guard) => guard,
+        .Err(err) => {
+            std.sys.pal_watch_linux_close(h.ifd, h.ep)
+            fail err
+        },
+    }
+    LinuxWatch {
+        ifd: h.ifd,
+        ep: h.ep,
+        guard_ep: g.fd,
+        guard_token: g.token,
+        allow_proc: true,
+        allow_reopen: true,
+        dirs: DirSlab.new(),
+        roots: Vec.with_capacity(4u64),
+        scratch: std.bytes.Bytes.with_capacity(256u64),
+        full: std.bytes.Bytes.with_capacity(256u64),
+        rel: std.bytes.Bytes.with_capacity(256u64),
+        tmp: std.bytes.Bytes.with_capacity(256u64),
+        renamed: Vec.with_capacity(4u64),
+        reconcile: Vec.new<PendingReconcile>(),
+        deferred_new: Vec.new<DeferredNew>(),
+        read_buf: Vec.new<u8>(),
+        wd_hits: Vec.new<u32>(),
+        parked_evs: Vec.new<ParkedEvent>(),
+        parked_names: std.bytes.Bytes.new(),
+        landed: Vec.new<Landed>(),
+        ambig_buf: std.bytes.Bytes.new(),
+        has_reconcile_fresh: false,
+        has_overflow_synced: false,
+        has_sync_pending: false,
+        has_inner_untracked: false,
+        deferred_root_policy: ForeignRootPolicy.SamePath,
+        need_overflow: false,
+        has_blind_root: false,
+        pruned_wds: empty_wd_table(),
+        pruned_arrived: Vec.new<u32>(),
+        pending_ignored: empty_wd_table(),
+        batch_keep_wds: Vec.new<i32>(),
+        batch_deferred_rm: Vec.new<DeferredWatchRm>(),
+        root_slots: Vec.new<u32>(),
+    }
+}
+
+@inline
+pub fn LinuxWatch.count(lw: LinuxWatch) -> u64 { lw.dirs.count() }
+
+@inline
+pub fn LinuxWatch.needs_recovery(lw: LinuxWatch) -> bool { lw.need_overflow }
+
+priv fn LinuxWatch.set_root_slot(mut lw: LinuxWatch, slab_id: u32, pos: u32) {
+    let si: u64 = slab_id.to_u64()
+    if lw.root_slots.len() <= si { lw.root_slots.reserve(si - lw.root_slots.len() + 1u64) }
+    while lw.root_slots.len() <= si { lw.root_slots.push(NO_DIR) }
+    lw.root_slots[si] = pos
+}
+
+priv fn index_root_slot(mut lw: LinuxWatch, slab_id: u32, pos: u32) {
+    if lw.root_slots.len() > 0u64 {
+        lw.set_root_slot(slab_id, pos)
+    } else if lw.roots.len() > 16u64 {
+        let i: u64 = 0u64
+        while i < lw.roots.len() {
+            lw.set_root_slot(lw.roots[i].slab_id, i.to_u32())
+            i += 1u64
+        }
+    }
+}
+
+priv fn root_index_of_slab(lw: LinuxWatch, slab_root: u32) -> Option<u64> {
+    if lw.root_slots.len() > 0u64 {
+        let si: u64 = slab_root.to_u64()
+        if si < lw.root_slots.len() {
+            let idx: u32 = lw.root_slots[si]
+            if idx != NO_DIR { return .Some(idx.to_u64()) }
+        }
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < lw.roots.len() {
+        if lw.roots[i].slab_id == slab_root { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pub_id_of_slab(lw: LinuxWatch, slab_root: u32) -> Option<u32> {
+    match root_index_of_slab(lw, slab_root) {
+        .Some(i) => .Some(lw.roots[i].pub_id),
+        .None => .None,
+    }
+}
+
+priv fn root_pin_fd(lw: LinuxWatch, slab_root: u32, pub_id: u32) -> i32 {
+    match root_index_of_slab(lw, slab_root) {
+        .Some(i) => {
+            let r: LinuxRoot = lw.roots[i]
+            if r.pub_id == pub_id { r.unbound_pin_fd } else { -1i32 }
+        },
+        .None => -1i32,
+    }
+}
+
+priv fn set_root_pin(mut lw: LinuxWatch, slab_root: u32, pub_id: u32, fd: i32) needs { std.sys.Fs } {
+    if fd < 0i32 { return }
+    if root_index_of_slab(lw, slab_root) is .Some(i) {
+        let r: LinuxRoot = lw.roots[i]
+        if r.pub_id == pub_id {
+            let prev: i32 = r.unbound_pin_fd
+            lw.roots[i] = LinuxRoot {
+                pub_id: r.pub_id,
+                slab_id: r.slab_id,
+                blind: r.blind,
+                blind_overflowed: r.blind_overflowed,
+                unbound_pin_fd: fd,
+                file_id: r.file_id,
+            }
+            if prev >= 0i32 && prev != fd {
+                std.sys.pal_watch_linux_pin_close(prev)
+            }
+            return
+        }
+    }
+    std.sys.pal_watch_linux_pin_close(fd)
+}
+
+priv fn close_root_pin(mut lw: LinuxWatch, slab_root: u32) needs { std.sys.Fs } {
+    if root_index_of_slab(lw, slab_root) is .Some(i) {
+        let r: LinuxRoot = lw.roots[i]
+        if r.unbound_pin_fd >= 0i32 {
+            lw.roots[i] = LinuxRoot {
+                pub_id: r.pub_id,
+                slab_id: r.slab_id,
+                blind: r.blind,
+                blind_overflowed: r.blind_overflowed,
+                unbound_pin_fd: -1i32,
+                file_id: r.file_id,
+            }
+            std.sys.pal_watch_linux_pin_close(r.unbound_pin_fd)
+        }
+    }
+}
+
+priv fn mark_root_blind(mut lw: LinuxWatch, slab_root: u32, unwatched: bool) {
+    if root_index_of_slab(lw, slab_root) is .Some(i) {
+        let r: LinuxRoot = lw.roots[i]
+        let next: RootBlind = if unwatched || (r.blind is RootBlind.Unwatched) {
+            RootBlind.Unwatched
+        } else {
+            RootBlind.Direct
+        }
+        lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: next, blind_overflowed: r.blind_overflowed, unbound_pin_fd: r.unbound_pin_fd, file_id: r.file_id }
+        lw.has_blind_root = true
+    }
+    if lw.renamed.len() > 0u64 { mark_inner_moving_seen(mut lw, slab_root, NO_DIR, true) }
+}
+
+priv fn root_blind(lw: LinuxWatch, slab_root: u32) -> RootBlind {
+    if !lw.has_blind_root { return RootBlind.Clear }
+    match root_index_of_slab(lw, slab_root) {
+        .Some(i) => lw.roots[i].blind,
+        .None => RootBlind.Clear,
+    }
+}
+
+priv fn is_root_blind(lw: LinuxWatch, slab_root: u32) -> bool {
+    !(root_blind(lw, slab_root) is RootBlind.Clear)
+}
+
+priv fn clear_blind_roots(mut lw: LinuxWatch) {
+    if !lw.has_blind_root { return }
+    let i: u64 = 0u64
+    while i < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[i]
+        if !(r.blind is RootBlind.Clear) || r.blind_overflowed {
+            lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: RootBlind.Clear, blind_overflowed: false, unbound_pin_fd: r.unbound_pin_fd, file_id: r.file_id }
+        }
+        i += 1u64
+    }
+    lw.has_blind_root = false
+}
+
+priv fn reset_blind_overflowed(mut lw: LinuxWatch) {
+    if !lw.has_blind_root { return }
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[i]
+        if !(r.blind is RootBlind.Clear) { any = true }
+        if r.blind_overflowed {
+            lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: r.blind, blind_overflowed: false, unbound_pin_fd: r.unbound_pin_fd, file_id: r.file_id }
+        }
+        i += 1u64
+    }
+    lw.has_blind_root = any
+}
+
+priv fn push_root_blind_overflow(mut lw: LinuxWatch, mut core: Core, slab_root: u32) {
+    if root_index_of_slab(lw, slab_root) is .Some(i) {
+        let r: LinuxRoot = lw.roots[i]
+        if !r.blind_overflowed {
+            lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: r.blind, blind_overflowed: true, unbound_pin_fd: r.unbound_pin_fd, file_id: r.file_id }
+            lw.has_blind_root = true
+            core.push_overflow(r.pub_id)
+        }
+    }
+}
+
+priv fn notify_foreign_blind_overflow(
+    mut lw: LinuxWatch,
+    mut core: Core,
+    src_root: u32,
+    wd: i32,
+    src_overflowed: bool,
+) {
+    if !lw.has_blind_root || (src_root != NO_DIR && lw.roots.len() <= 1u64) { return }
+    let i: u64 = 0u64
+    while i < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[i]
+        if r.slab_id != src_root && !r.blind_overflowed {
+            let hit: bool = match r.blind {
+                RootBlind.Clear => false,
+                RootBlind.Direct => src_overflowed,
+                RootBlind.Unwatched => true,
+            }
+            if hit && (wd < 0i32 || (slab_find_wd_in_root(lw.dirs, r.slab_id, wd, NO_DIR, true) is .None)) {
+                lw.roots[i] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: r.blind, blind_overflowed: true, unbound_pin_fd: r.unbound_pin_fd, file_id: r.file_id }
+                core.push_overflow(r.pub_id)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn empty_wd_table() -> WdTable {
+    WdTable { slots: Vec.new<WdSlot>(), count: 0u64, used: 0u64 }
+}
+
+priv fn mark_pruned_arrived(mut lw: LinuxWatch, pub_root: u32) {
+    let i: u64 = 0u64
+    while i < lw.pruned_arrived.len() {
+        if lw.pruned_arrived[i] == pub_root { return }
+        i += 1u64
+    }
+    lw.pruned_arrived.push(pub_root)
+}
+
+priv fn pruned_root_arrived(lw: LinuxWatch, pub_root: u32) -> bool {
+    let i: u64 = 0u64
+    while i < lw.pruned_arrived.len() {
+        if lw.pruned_arrived[i] == pub_root { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn clear_pruned_wds(mut lw: LinuxWatch) {
+    if lw.pruned_wds.len() > 0u64 || lw.pruned_wds.slots.len() > 0u64 {
+        lw.pruned_wds = empty_wd_table()
+    }
+    lw.pruned_arrived.clear()
+}
+pub fn LinuxWatch.close(mut lw: LinuxWatch) needs { std.sys.Fs } {
+    let old_ifd: i32 = lw.ifd
+    let old_ep: i32 = lw.ep
+    let old_guard: i32 = lw.guard_ep
+    let old_tok: u64 = lw.guard_token
+    lw.ifd = -1i32
+    lw.ep = -1i32
+    lw.guard_ep = -1i32
+    lw.guard_token = 0u64
+    let ri: u64 = 0u64
+    while ri < lw.roots.len() {
+        let r: LinuxRoot = lw.roots[ri]
+        if r.unbound_pin_fd >= 0i32 {
+            lw.roots[ri] = LinuxRoot { pub_id: r.pub_id, slab_id: r.slab_id, blind: r.blind, blind_overflowed: r.blind_overflowed, unbound_pin_fd: -1i32, file_id: r.file_id }
+            std.sys.pal_watch_linux_pin_close(r.unbound_pin_fd)
+        }
+        ri += 1u64
+    }
+    clear_pending_ignored(mut lw)
+    clear_pruned_wds(mut lw)
+    if lw.root_slots.len() > 0u64 { lw.root_slots = Vec.new<u32>() }
+    close_guarded_handles(old_ifd, old_ep, old_guard, old_tok, -1i32, -1i32, -1i32)
+}

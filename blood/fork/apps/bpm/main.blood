@@ -1,0 +1,129 @@
+/// `bpm`: a pulse check for your machine. On a terminal it is one live, sortable, filterable
+/// process list you move through and signal; anywhere else it prints one snapshot in the same
+/// columns and order, as plain text or JSON. Exits `0` ok, `1` when the process table cannot be
+/// read, `2` on bad arguments or an unsupported platform.
+namespace bpm
+
+pub const VERSION_TRIPLE: str = "0.1.3"
+pub const VERSION: str = "bpm ${VERSION_TRIPLE}"
+
+/// How far apart a snapshot's two readings are: CPU% is the rate between them.
+pub const SAMPLE_GAP_NS: u64 = 200_000_000
+/// Minimum interactive refresh period in milliseconds; smaller positive values clamp here.
+pub const MIN_INTERVAL_MS: u64 = 100
+/// Maximum interactive refresh period in milliseconds (24 hours).
+pub const MAX_INTERVAL_MS: u64 = 86_400_000
+
+/// A process list that shows everything, sorts, filters and kills. Interactive on a terminal,
+/// one snapshot otherwise.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(last_wins: true, default: "cpu", value_name: "KEY", help: "sort by cpu, mem, pid, name or start") sort: str,
+    @cli.Command(help: "reverse the sort order") reverse: bool,
+    @cli.Command(last_wins: true, default: "", value_name: "TEXT", help: "only processes whose name, command, user or pid matches TEXT") filter: str,
+    @cli.Command(help: "show processes under their parents") tree: bool,
+    @cli.Command(help: "print a JSON snapshot") json: bool,
+    @cli.Command(help: "print one snapshot even on a terminal") once: bool,
+    @cli.Command(help: "run the interactive view even when stdout is not a terminal") tui: bool,
+    @cli.Command(last_wins: true, default: "1500", value_name: "MS", help: "refresh period of the interactive view") interval: u64,
+    @cli.Command(help: "list kernel threads") kernel: bool,
+    @cli.Command(help: "hide kernel threads (the default)") no_kernel: bool,
+}
+
+/// What a command line asks for, decoded.
+pub struct Plan {
+    view: ViewOpts,
+    out: Output,
+    interval_ms: u64,
+    /// What `--kernel` / `--no-kernel` asked for; `None` keeps `ViewOpts.kernel`'s default (`Hide`).
+    kernel: Option<KernelView>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Output { Auto, Plain, Json, Tui }
+
+@derive(Copy)
+pub enum Fault { Usage }
+
+/// The plan `c` asks for; a sort key that names nothing, or `--json` with `--tui`, is a usage
+/// error.
+pub fn plan_of(c: Cli) -> Plan fails { Fault } {
+    let sort: SortKey = sort_key_named(c.sort) ?? fail Fault.Usage
+    if c.json && c.tui { fail Fault.Usage }
+    if c.once && c.tui { fail Fault.Usage }
+    if c.kernel && c.no_kernel { fail Fault.Usage }
+    if c.interval == 0 || c.interval > MAX_INTERVAL_MS { fail Fault.Usage }
+    let out: Output = if c.json { .Json } else if c.tui { .Tui } else if c.once { .Plain } else { .Auto }
+    let interval: u64 = if c.interval < MIN_INTERVAL_MS { MIN_INTERVAL_MS } else { c.interval }
+    let kernel: Option<KernelView> = if c.kernel { .Some(.Show) } else if c.no_kernel { .Some(.Hide) } else { .None }
+    let view: ViewOpts = ViewOpts { sort, reverse: c.reverse, filter: c.filter.clone(), layout: if c.tree { .Tree } else { .Flat } }
+    if kernel is .Some(k) { view.kernel = k }
+    Plan { view, out, interval_ms: interval, kernel }
+}
+
+/// Two readings `SAMPLE_GAP_NS` apart, as rows.
+pub fn sample_rows() -> (procs.Reading, Vec<procs.Row>, Map<u64, str>) needs { procs.Procs, std.sys.Clock } fails { std.sys.IoError } {
+    let users: Map<u64, str> = procs.Procs.users()
+    let first: procs.Reading = procs.Procs.read()?
+    std.sys.Clock.sleep(std.time.nanos(SAMPLE_GAP_NS))
+    let second: procs.Reading = procs.Procs.read()?
+    let rows: Vec<procs.Row> = procs.rows_of(first, second, users)
+    (second, rows, users)
+}
+
+fn write_stdout(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    // A closed reader is a quiet success; any other failed write (a full disk) says why.
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?; 0 } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bpm: <stdout>: $kind"); 1 },
+    }
+}
+
+/// One snapshot, plain or JSON, written to stdout.
+pub fn run_snapshot(p: Plan) -> u8 needs { procs.Procs, std.sys.Clock, std.sys.Stdio } {
+    let (_r, rows, _u) = try { sample_rows()? } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bpm: ${visible(path)}: $kind"); return 1 },
+    }
+    let lines: Vec<Line> = arrange(rows.view_of(), p.view)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 * 1024)
+    if p.out is .Json { render_json(rows.view_of(), lines.view_of(), mut out) } else { render_plain(rows.view_of(), lines.view_of(), mut out) }
+    write_stdout(out.view_of())
+}
+
+pub fn exec_words(words: Vec<str>) -> u8
+    needs { procs.Procs, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let c: Cli = try { cli.parse_versioned<Cli>("bpm", VERSION, words)? } catch {
+        u => return match u.kind {
+            .Version | .Help { .. } | .Completion { .. } => write_stdout(u.message),
+            .Error { .. } => { let code = u.code; std.sys.Stdio.eprintln(cli.show(move u)); code },
+        },
+    }
+    let p: Plan = try { plan_of(c)? } catch {
+        Fault.Usage => { std.sys.Stdio.eprintln("bpm: --sort takes cpu, mem, pid, name or start; --json and --once can't go with --tui; --kernel can't go with --no-kernel; --interval must be 1..=${MAX_INTERVAL_MS} ms"); return 2 },
+    }
+    // --help and --version answer everywhere; reading processes needs Linux, macOS or Windows.
+    if !(std.os.target() is .Linux | .MacOs | .Windows) {
+        std.sys.Stdio.eprintln("bpm: only Linux, macOS and Windows are supported; this platform has no process table bpm can read")
+        return 2
+    }
+    let interactive: bool = match p.out { .Tui => true, .Auto => std.sys.Stdio.is_tty(1), .Plain | .Json => false }
+    p.view.own = std.os.current_pid()
+    if interactive { run_tui(p) } else { run_snapshot(p) }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, procs.DarwinProcSys,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let words: Vec<str> = std.os.args()
+        // `WindowsProcSys` calls `ntdll.dll` and System32 `advapi32.dll` through `@indirect` so
+        // Windows links only the default `kernel32` and CRT libraries; wiring an `@indirect`
+        // extern service requires an enclosing `std.Unsafe` at this local FFI root.
+        provide { std.Unsafe } {
+            provide { procs.WindowsProcSys } {
+                provide { procs.SystemProcs } { exec_words(words) }
+            }
+        }
+    }
+}

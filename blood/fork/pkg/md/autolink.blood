@@ -1,0 +1,382 @@
+namespace md
+
+/// Email and Www need a scheme added; Address keeps the explicit
+/// mailto: or xmpp: prefix and has no generic URL path to extend.
+@derive(Copy, Eq, Show)
+pub enum AutoKind {
+    Uri
+    Email
+    Address
+    Www
+}
+
+/// Packed `Option<AutoSpan>` in 16 bytes (`rax:rdx`, no SRET). `st == AUTO_NONE_ST` means absent;
+/// otherwise `en_kind == (en << 2) | kind_tag`.
+priv const AUTO_NONE_ST: u64 = 0xffff_ffff_ffff_ffffu64
+
+@derive(Copy)
+priv struct AutoHit {
+    priv st: u64
+    priv en_kind: u64
+}
+
+priv const AUTO_NONE: AutoHit = AutoHit { st: AUTO_NONE_ST, en_kind: 0u64 }
+
+@inline(always) @overflow(wrap)
+priv fn auto_pack(kind: AutoKind, st: u64, en: u64) -> AutoHit {
+    let k: u64 = match kind {
+        .Uri => 0u64,
+        .Email => 1u64,
+        .Address => 2u64,
+        .Www => 3u64,
+    }
+    AutoHit { st, en_kind: (en << 2u64) | k }
+}
+
+@inline(always)
+priv fn auto_is_some(a: AutoHit) -> bool { a.st != AUTO_NONE_ST }
+
+@inline(always) @overflow(wrap)
+priv fn auto_end(a: AutoHit) -> u64 { a.en_kind >> 2u64 }
+
+@inline(always)
+priv fn auto_kind(a: AutoHit) -> AutoKind {
+    match a.en_kind & 3u64 {
+        0u64 => .Uri,
+        1u64 => .Email,
+        2u64 => .Address,
+        _ => .Www,
+    }
+}
+
+@inline(always)
+priv fn auto_start(a: AutoHit, end: u64) -> u64 {
+    if a.st < end { a.st } else { end }
+}
+
+/// One scheme byte: ASCII letter, digit, `+`, `.` or `-` (CommonMark §6.5).
+@inline
+priv fn auto_scheme_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '.' || b == '-'
+}
+
+/// CommonMark §6.5 URI autolink body: a 2--32 byte scheme, `:`, then bytes that are not ASCII
+/// whitespace, control, or `<`. Uppercase schemes are legal and kept verbatim.
+@overflow(wrap)
+priv fn angle_uri_b(inner: [u8]) -> bool {
+    let n: u64 = inner.len
+    if n < 3 { return false }
+    if !std.text.is_ascii_alpha(inner[0]) { return false }
+    let k: u64 = 1
+    while k < n && auto_scheme_byte(inner[k]) { k += 1 }
+    if k < 2 || k > 32 || k >= n || inner[k] != ':' { return false }
+    let rest: u64 = k + 1
+    for i in rest..n {
+        let b: u8 = inner[i]
+        if (b > 0 && b <= 32) || b == 127 || b == '<' { return false }
+    }
+    true
+}
+
+/// One HTML5 email local-part byte (§6.5 non-normative regex from the HTML spec).
+@inline
+priv fn angle_local_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '!' || b == '#' || b == '$' || b == '%'
+        || b == '&' || b == '\'' || b == '*' || b == '+' || b == '/' || b == '='
+        || b == '?' || b == '^' || b == '_' || b == '`' || b == '{' || b == '|'
+        || b == '}' || b == '~' || b == '-'
+}
+
+/// CommonMark §6.5 email autolink body: one HTML5 local part, `@`, then dot-separated labels of
+/// 1--63 alphanumerics/hyphens that start and end alphanumeric.
+@overflow(wrap)
+priv fn angle_email_b(inner: [u8]) -> bool {
+    let n: u64 = inner.len
+    let at: u64 = std.bytes.find_byte(inner, 0, n, '@')
+    if at >= n { return false }
+    if std.bytes.find_byte(inner, at + 1, n, '@') < n { return false }
+    if at == 0 || at + 1 >= n || inner[n - 1] == '.' { return false }
+    for i in 0..at {
+        if !angle_local_byte(inner[i]) { return false }
+    }
+    let st: u64 = at + 1
+    while st < n {
+        let en: u64 = std.bytes.find_byte(inner, st, n, '.')
+        let len: u64 = en - st
+        if len == 0 || len > 63 { return false }
+        if !std.text.is_ascii_alnum(inner[st]) { return false }
+        if !std.text.is_ascii_alnum(inner[en - 1]) { return false }
+        if len > 2 {
+            for i in (st + 1)..(en - 1) {
+                let b: u8 = inner[i]
+                if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+            }
+        }
+        st = en + 1
+    }
+    true
+}
+
+/// CommonMark §6.5 autolink body between `<` and `>`: an absolute URI or an email address.
+@inline
+priv fn angle_link(inner: [u8]) -> Option<AutoKind> {
+    if angle_uri_b(inner) { return .Some(.Uri) }
+    if angle_email_b(inner) { return .Some(.Email) }
+    .None
+}
+
+/// True when `inner` (the bytes between `<` and `>`) is a valid CommonMark §6.5 URI or email
+/// autolink body. Matches `EventStream` and `parse_events` under `CommonMark` and `Gfm`
+/// (`Document` flavor additionally rejects empty-target `http://`, `https://`, and `mailto:`).
+@inline
+pub fn is_angle_autolink(inner: [u8]) -> bool {
+    if std.bytes.find_byte(inner, 0, inner.len, '>') < inner.len { return false }
+    angle_link(inner) is .Some(_)
+}
+
+/// The first GFM email local-part byte accepted by cmark-gfm: alphanumeric or `. + - _`.
+@inline(always)
+priv fn auto_local_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '+' || b == '-' || b == '_'
+}
+
+/// Return the first byte that cannot be in a host and whether the two
+/// rightmost segments are free of underscores. Invalid hosts can contain
+/// another `_www.`; all such suffixes share the same failed final segments.
+@overflow(wrap)
+priv fn auto_domain(s: [u8], from: u64, kind: AutoKind) -> (u64, bool) {
+    let i = from
+    let dots: u64 = 0
+    let underscore = s.len
+    let previous = false
+    let segment = from
+    while i < s.len {
+        let b = s[i]
+        if b == '.' {
+            if i == segment || i + 1 >= s.len || !host_byte(s[i + 1]) { break }
+            previous = underscore < i
+            underscore = s.len
+            dots += 1
+            segment = i + 1
+        } else if !host_byte(b) { break }
+        else if b == '_' && underscore == s.len { underscore = i }
+        i += 1
+    }
+    // A trailing emphasis marker isn't part of the domain. A URL with
+    // an explicit scheme may name an intranet host without a dot.
+    while i > segment && s[i - 1] == '_' { i -= 1 }
+    (i, i > segment && (dots != 0 || kind is .Uri) && !previous && underscore >= i)
+}
+
+@inline(always)
+priv fn host_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b >= 128 || b == '-' || b == '_'
+}
+
+@inline(always)
+priv fn auto_boundary(b: u8) -> bool {
+    ascii_whitespace(b) || b == '*' || b == '_' || b == '~' || b == '('
+}
+
+@inline
+priv fn url_start(s: [u8], from: u64, colon: u64) -> Option<u64> {
+    if colon + 3 >= s.len || s[colon + 1] != '/' || s[colon + 2] != '/' { return .None }
+    let n = colon - from
+    let st = if n >= 5 && inl_ci_prefix_b(s[colon - 5..colon], "https") { colon - 5 }
+        else if n >= 4 && inl_ci_prefix_b(s[colon - 4..colon], "http") { colon - 4 }
+        else if n >= 3 && inl_ci_prefix_b(s[colon - 3..colon], "ftp") { colon - 3 }
+        else { return .None }
+    if st > 0 && !auto_boundary(s[st - 1]) && s[st - 1] != '"' && s[st - 1] != '\''
+        && s[st - 1] != '<' { return .None }
+    .Some(st)
+}
+
+/// An explicit mailto: or xmpp: prefix belongs to the displayed address.
+/// Never claim the end of a longer word such as "notmailto:".
+@inline(always) @overflow(wrap)
+priv fn address_prefix(s: [u8], from: u64, at: u64, prefix: [u8]) -> bool {
+    if at - from < prefix.len { return false }
+    let start = at - prefix.len
+    if start > from && std.text.is_ascii_alnum(s[start - 1]) { return false }
+    for i in 0..prefix.len {
+        if s[start + i] != prefix[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn auto_email_at(s: [u8], mail: u64, from: u64) -> AutoHit {
+    let st = mail
+    while st > from && auto_local_byte(s[st - 1]) { st -= 1 }
+    if st == mail { return AUTO_NONE }
+    let i = mail + 1
+    let segment = i
+    let dot = false
+    while i < s.len {
+        let b = s[i]
+        if b == '.' {
+            if i == segment || i + 1 >= s.len || !email_domain_byte(s[i + 1]) { break }
+            dot = true
+            segment = i + 1
+        } else if !email_domain_byte(b) { break }
+        i += 1
+    }
+    if !dot || i == segment || !std.text.is_ascii_alnum(s[i - 1]) { return AUTO_NONE }
+    if address_prefix(s, from, st, b"mailto:") {
+        return auto_pack(.Address, st - 7, i)
+    }
+    if address_prefix(s, from, st, b"xmpp:") {
+        if i < s.len && s[i] == '/' {
+            i += 1
+            // GFM §6.9: a single resource segment, which can itself look like an address.
+            // A dot needs a following alphanumeric byte, so trailing punctuation stays out.
+            while i < s.len {
+                let b = s[i]
+                if std.text.is_ascii_alnum(b) || b == '@' { i += 1 }
+                else if b == '.' && i + 1 < s.len && std.text.is_ascii_alnum(s[i + 1]) { i += 1 }
+                else { break }
+            }
+        }
+        return auto_pack(.Address, st - 5, i)
+    }
+    auto_pack(.Email, st, i)
+}
+
+@inline(always)
+priv fn email_domain_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+/// A lone 'w' or a ':' not followed by '/' never starts a bare URL (`mailto:`/`xmpp:` trigger
+/// on '@'). Keep lane 31 as a candidate because the second byte may sit in the next vector.
+@inline(always) @overflow(wrap)
+priv fn auto_mask32(s: [u8], i: u64) -> u64 {
+    let v = std.simd.u8x32.load(s, i)
+    let w = (v == 119u8).bitmask().to_u64()
+    let c = (v == 58u8).bitmask().to_u64()
+    let sl = (v == 47u8).bitmask().to_u64()
+    (v == 64u8).bitmask().to_u64() | (w & ((w >> 1) | (1u64 << 31))) | (c & ((sl >> 1) | (1u64 << 31)))
+}
+
+@overflow(wrap)
+priv fn auto_probe(s: [u8], from: u64) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = from
+    if n >= 64u64 {
+        let lim64: u64 = n - 64u64
+        while i <= lim64 {
+            let h0 = auto_mask32(s, i)
+            if h0 != 0 { return i + h0.trailing_zeros() }
+            let h1 = auto_mask32(s, i + 32u64)
+            if h1 != 0 { return i + 32u64 + h1.trailing_zeros() }
+            i += 64u64
+        }
+    }
+    if n >= 32u64 && i <= n - 32u64 {
+        let h = auto_mask32(s, i)
+        if h != 0 { return i + h.trailing_zeros() }
+        i += 32u64
+    }
+    if n >= 16u64 && i <= n - 16u64 {
+        let v = std.simd.u8x16.load(s, i)
+        let w = (v == 119u8).bitmask().to_u64()
+        let c = (v == 58u8).bitmask().to_u64()
+        let sl = (v == 47u8).bitmask().to_u64()
+        let hits = (v == 64u8).bitmask().to_u64() | (w & ((w >> 1) | (1u64 << 15))) | (c & ((sl >> 1) | (1u64 << 15)))
+        if hits != 0 { return i + hits.trailing_zeros() }
+        i += 16u64
+    }
+    while i < n {
+        let b = s[i]
+        if b == '@' || (b == 'w' && i + 1u64 < n && s[i + 1u64] == 'w') || (b == ':' && i + 2u64 < n && s[i + 1u64] == '/' && s[i + 2u64] == '/') { break }
+        i += 1u64
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn bare_next_from(s: [u8], from: u64, first_t: u64) -> AutoHit {
+    let i = first_t
+    let skip_www = from
+    let first = true
+    while i < s.len {
+        let t = if first { first = false; i } else { auto_probe(s, i) }
+        if t == s.len { break }
+        i = t + 1
+        if s[t] == '@' { continue }
+        let st = t
+        let host = t
+        let kind = AutoKind.Www
+        if s[t] == ':' {
+            let .Some(start) = url_start(s, from, t) else { continue }
+            st = start
+            host = t + 3
+            kind = .Uri
+        } else {
+            if t < skip_www || (t > 0 && !auto_boundary(s[t - 1])) { continue }
+            if t + 4 > s.len || s[t + 1] != 'w' || s[t + 2] != 'w' || s[t + 3] != '.' { continue }
+            host = t + 4
+        }
+        let (end, valid) = auto_domain(s, host, kind)
+        if valid { return auto_pack(kind, st, end) }
+        skip_www = end
+    }
+    AUTO_NONE
+}
+
+@inline(always) @overflow(wrap)
+priv fn auto_probe_min_start(s: [u8], from: u64, probe: u64) -> u64 {
+    if probe >= s.len { return s.len }
+    let b: u8 = s[probe]
+    if b == 'w' {
+        let st: u64 = probe
+        while st > from && auto_local_byte(s[st - 1u64]) { st -= 1u64 }
+        if st > from && s[st - 1u64] == ':' { st = if st - from >= 7u64 { st - 7u64 } else { from } }
+        st
+    }
+    else if b == ':' { if probe >= from + 6u64 { probe - 6u64 } else { from } } else { from }
+}
+
+/// Locate just the host. A candidate can be hidden in a code span or link
+/// destination; extending through a whole unbroken path *before* that decision
+/// would rescan the suffix of every `[x](https://x.y)` in a chain.
+@inline(always) @overflow(wrap)
+priv fn bare_next(s: [u8], from: u64) -> AutoHit {
+    let t = auto_probe(s, from)
+    if t == s.len { return AUTO_NONE }
+    bare_next_from(s, from, t)
+}
+
+/// Only a committed bare URL consumes its path. Trim punctuation, unmatched
+/// right parentheses and a trailing entity-like suffix (§6.9 of the GFM spec).
+@overflow(wrap)
+priv fn bare_finish(s: [u8], head: AutoHit) -> AutoHit {
+    let kind = auto_kind(head)
+    let head_en = auto_end(head)
+    let open: u64 = 0
+    let close: u64 = 0
+    let end = head_en
+    while end < s.len && !ascii_whitespace(s[end]) && s[end] != '<' {
+        if s[end] == '(' { open += 1 }
+        if s[end] == ')' { close += 1 }
+        end += 1
+    }
+    while end > head_en {
+        match s[end - 1] {
+            '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' | '"' | '\'' => { end -= 1 }
+            ')' => {
+                if close <= open { break }
+                close -= 1
+                end -= 1
+            }
+            ';' => {
+                let k = end - 1
+                while k > head_en && std.text.is_ascii_alnum(s[k - 1]) { k -= 1 }
+                if k == head_en || k == end - 1 || s[k - 1] != '&' { break }
+                end = k - 1
+            }
+            _ => break,
+        }
+    }
+    auto_pack(kind, head.st, end)
+}

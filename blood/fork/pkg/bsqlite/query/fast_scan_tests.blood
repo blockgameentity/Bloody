@@ -1,0 +1,1963 @@
+namespace bsqlite
+
+// Independent pins for the borrowed-scan fast paths: typed COUNT(*), exact rowid
+// bounds, bound point projections and register aggregates. Every expected answer
+// is written out here, never read back through the scan under test.
+
+/// Which way `fast_agg` answers `sql` over "/db".
+priv fn fs_route(sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let .Some(ti) = s.table_index(q.sources[0].name) else { fail Error.NotFound }
+    let tbl = s.tables[ti]
+    let t = TableRef { cols: tbl.cols.view_of(), rowid_alias: tbl.rowid_alias, root: tbl.root, without_rowid: tbl.without_rowid }
+    bind_query(mut q, t)?
+    let rel = relation()
+    let out = Output.memory()
+    match fast_agg(mut p, q, t, Run { destination: .Typed }, mut rel, mut out)? {
+        .Done(_) => "done",
+        .Ineligible => "ineligible",
+        .BailToGeneric => "bail",
+    }
+}
+
+/// The page requests and plan of one execution of `sql` over "/db".
+priv fn fs_run(sql: str) -> (u64, Plan) needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open("/db")?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    let q: Query = parse_select(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let before = p.requests
+    let outcome = execute(mut p, mut q, s, mut out)?
+    (p.requests - before, outcome.plan)
+}
+
+priv fn fs_cell(v: OwnedVal, mut text: std.bytes.Bytes) {
+    if v is .Int(n) { text.push_i64(n) }
+    else if v is .Real(f) { fmt_real(f, mut text) }
+    else if v is .Text(b) { text.push_bytes(b.view_of()) }
+    else if v is .Blob(b) { text.push_bytes(b.view_of()) }
+}
+
+/// Every row of one prepared execution, as TSV.
+priv fn fs_prepared(mut db: Database, sql: str, params: [OwnedVal]) -> str needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let text = std.bytes.Bytes.new()
+    let run = try {
+        for i in 0..params.len { st.bind((i + 1).to_u32(), params[i].clone())? }
+        while st.step(mut db)? == .Row {
+            for c in 0..st.column_count() {
+                if c > 0 { text.push_byte('\t') }
+                fs_cell(st.column(c)?, mut text)
+            }
+            text.push_byte('\n')
+        }
+    }
+    checked_finish(move st, mut db)?
+    if run is .Err(e) { fail e }
+    text.to_str() ?? "<bad>"
+}
+
+/// A script that fills `id` 1..=n of an empty table by doubling.
+priv fn fs_fill(table: str, n: u64) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_bytes("INSERT INTO $table(id) VALUES(1);")
+    let step = 1u64
+    while step < n {
+        s.push_bytes("INSERT INTO $table(id) SELECT id + $step FROM $table;")
+        step *= 2
+    }
+    s.push_bytes("DELETE FROM $table WHERE id > $n;")
+    s.to_str() ?? ""
+}
+
+priv fn fs_is_point(mut db: Database, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let point = st.plan.body is .Point
+    checked_finish(move st, mut db)?
+    point
+}
+
+test "typed COUNT(*) counts borrowed leaves on empty, one-leaf and multi-level tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE e(id INTEGER PRIMARY KEY); CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        let _ = db.exec("CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO w VALUES('a',1),('b',2)")?
+        let empty = db.query("SELECT COUNT(*) FROM e")?
+        assert empty.outcome.plan is .CountStar && empty.outcome.peak_rows == 1 && integer_cell(empty.rows[0].vals[0])? == 0
+        let _ = db.exec(fs_fill("t", 2000))?
+        let _ = db.exec("UPDATE t SET v = 'row ' || id")?
+        let full = db.query("SELECT COUNT(*) FROM t")?
+        assert full.outcome.plan is .CountStar && integer_cell(full.rows[0].vals[0])? == 2000
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM t", [])? == "2000\n"
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM sqlite_schema", [])? == "3\n"
+        let _ = db.exec("BEGIN; DELETE FROM t WHERE id > 1500")?
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM t", [])? == "1500\n"
+        let _ = db.exec("ROLLBACK")?
+        let wr = db.query("SELECT COUNT(*) FROM w")?
+        assert wr.outcome.plan is .CountStar
+        assert integer_cell(wr.rows[0].vals[0])? == 2
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM w", [])? == "2\n"
+        // Each excluded shape still counts exactly, through the general executor.
+        for (sql, want) in [("SELECT COUNT(*) FROM t WHERE id > 1990", "10\n"), ("SELECT COUNT(*) FROM t HAVING COUNT(*) > 5000", ""),
+                            ("SELECT COUNT(*) + 1 FROM t", "2001\n"), ("SELECT COUNT(*) FROM t LIMIT 1 OFFSET 1", ""),
+                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n")] {
+            assert fs_prepared(mut db, sql, [])? == want
+            assert !(db.query(sql)?.outcome.plan is .CountStar)
+        }
+    }
+}
+
+test "rowid bounds fold fractional, textual, NULL and extreme operands exactly" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(-9223372036854775808,'min'),(-1,'m'),(0,'z'),(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(9223372036854775807,'max')")?
+        for (filter, want) in [
+            ("id > 2.5 AND id < 4.5", "c,d"), ("id >= -0.5 AND id <= 1.5", "z,a"), ("id BETWEEN '2' AND '4.0'", "b,c,d"),
+            ("id BETWEEN 1.5 AND 3", "b,c"), ("id < 'x'", "min,m,z,a,b,c,d,e,max"), ("id > x'00'", ""), ("id = 2.0", "b"),
+            ("id = 2.5", ""), ("id > NULL", ""), ("id BETWEEN NULL AND 3", ""), ("id >= 9223372036854775807", "max"),
+            ("id > 9223372036854775807", ""), ("id <= -9223372036854775808", "min"), ("id < -9223372036854775808", ""),
+            ("id > 9.3e18", ""), ("id < -9.3e18", ""), ("id > -9.3e18 AND id < -0.5", "min,m"), ("id > 4 AND id < 2", ""),
+        ] {
+            assert write_test_script("SELECT group_concat(v) FROM t WHERE $filter")? == "$want\n"
+        }
+        let (_, inner) = fs_run("SELECT v FROM t WHERE id > 1.5 AND id <= 3")?
+        assert inner is .RowidRange(r) && r.lo == 2 && r.hi == 3
+        let (_, empty) = fs_run("SELECT v FROM t WHERE id BETWEEN 4 AND 2")?
+        assert empty is .RowidRange(r) && r.lo > r.hi
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let range = "SELECT v FROM t WHERE id > ?1 AND id <= ?2"
+        assert fs_prepared(mut db, range, [.Real(1.5), .Text(own_bytes(b"3"))])? == "b\nc\n"
+        assert fs_prepared(mut db, range, [.Null, .Int(3)])? == ""
+        assert fs_prepared(mut db, range, [.Int(4), .Blob(own_bytes(b"1"))])? == "e\nmax\n"
+        assert fs_prepared(mut db, "SELECT v FROM t WHERE id BETWEEN ?1 AND ?2", [.Real(-1e300), .Real(-0.5)])? == "min\nm\n"
+    }
+}
+
+test "bound point projections of two to eight columns decode one record header" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE p(id INTEGER PRIMARY KEY, a, b REAL, c TEXT, d, e, f, g); INSERT INTO p VALUES(1, 10, 2, 'x', NULL, x'0102', -7, 3.5), (2, 'big', 1, 'y', 1, 2, 3, 4)")?
+        let _ = write_test_script("UPDATE p SET a = zeroblob(5000) WHERE id = 2; ALTER TABLE p ADD COLUMN h; ALTER TABLE p ADD COLUMN k DEFAULT 5")?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let eight = "SELECT id, a, b, c, d, e, f, g FROM p WHERE id = ?1"
+        assert fs_is_point(mut db, eight)?
+        assert fs_prepared(mut db, eight, [.Int(1)])? == "1\t10\t2.0\tx\t\t\x01\x02\t-7\t3.5\n"
+        assert fs_prepared(mut db, eight, [.Text(own_bytes(b"1.0"))])? == "1\t10\t2.0\tx\t\t\x01\x02\t-7\t3.5\n"
+        assert fs_prepared(mut db, eight, [.Int(3)])? == ""
+        assert fs_prepared(mut db, eight, [.Real(1.5)])? == ""
+        // A short record reads the column added without a DEFAULT as NULL.
+        assert fs_is_point(mut db, "SELECT h, id FROM p WHERE id = ?1")?
+        assert fs_prepared(mut db, "SELECT h, id FROM p WHERE id = ?1", [.Int(1)])? == "\t1\n"
+        // An overflowing record hands the read to the full cursor.
+        assert fs_prepared(mut db, "SELECT length(a), c FROM p WHERE id = ?1", [.Int(2)])? == "5000\ty\n"
+        assert fs_prepared(mut db, "SELECT c, f FROM p WHERE id = ?1", [.Int(2)])? == "y\t3\n"
+        for sql in ["SELECT k, id FROM p WHERE id = ?1", "SELECT id, a FROM p WHERE id = ?1 AND c = 'x'",
+                    "SELECT a, b FROM p WHERE id > ?1", "SELECT id, a+1 FROM p WHERE id = ?1"] {
+            assert !fs_is_point(mut db, sql)?
+        }
+        assert fs_prepared(mut db, "SELECT k, id FROM p WHERE id = ?1", [.Int(1)])? == "5\t1\n"
+    }
+}
+
+test "register aggregates match SQLite on empty, NULL, mixed, overflowing and filtered inputs" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE e(id INTEGER PRIMARY KEY, v INT); CREATE TABLE n(id INTEGER PRIMARY KEY, v INT); INSERT INTO n VALUES(1,NULL),(2,NULL)")?
+        let _ = write_test_script("CREATE TABLE m(id INTEGER PRIMARY KEY, k INT, v); INSERT INTO m VALUES(1,1,10),(2,2,-3),(3,1,NULL),(4,2,2.5),(5,3,'7'),(6,1,'abc'),(7,3,4)")?
+        let _ = write_test_script("CREATE TABLE o(id INTEGER PRIMARY KEY, v); INSERT INTO o VALUES(1,9223372036854775807),(2,1),(3,-5)")?
+        let all = "COUNT(*), COUNT(v), SUM(v), TOTAL(v), AVG(v), MIN(v), MAX(v)"
+        assert write_test_script("SELECT $all FROM e")? == "0\t0\t\t0.0\t\t\t\n"
+        assert write_test_script("SELECT $all FROM n")? == "2\t0\t\t0.0\t\t\t\n"
+        assert write_test_script("SELECT $all FROM m")? == "7\t6\t20.5\t20.5\t3.4166666666666665\t-3\tabc\n"
+        assert write_test_script("SELECT $all FROM m WHERE k = 1")? == "3\t2\t10.0\t10.0\t5.0\t10\tabc\n"
+        assert write_test_script("SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM m WHERE id BETWEEN 2 AND 4 AND v IS NOT NULL")? == "2\t-0.5\t-3\t2.5\n"
+        assert write_test_script("SELECT SUM(id), MAX(id) FROM m WHERE id > 5")? == "13\t7\n"
+        assert write_test_script("SELECT TOTAL(v), AVG(v) FROM o")? == "9.2233720368547758e+18\t3.0744573456182584e+18\n"
+        let overflow: bool = try { let _ = write_test_script("SELECT SUM(v) FROM o")?; false } catch { e => e is .IntegerOverflow }
+        assert overflow
+        for sql in ["SELECT $all FROM m", "SELECT TOTAL(v), AVG(v) FROM o", "SELECT COUNT(*), SUM(v) FROM m WHERE k = 1 AND id < 6"] {
+            assert fs_route(sql)? == "done"
+        }
+        // Integer overflow leaves the register to `add_agg`, which reports it as the general path does.
+        let routed: bool = try { let _ = fs_route("SELECT SUM(v) FROM o")?; false } catch { e => e is .IntegerOverflow }
+        assert routed
+        // Only an integer register decides a predicate; text meets the general executor.
+        assert fs_route("SELECT COUNT(*) FROM m WHERE v > 0")? == "bail"
+        assert write_test_script("SELECT COUNT(*) FROM m WHERE v > 0")? == "5\n"
+        assert fs_route("SELECT SUM(v+0) FROM m")? == "done"
+        assert write_test_script("SELECT SUM(v+0) FROM m")? == "20.5\n"
+        for sql in ["SELECT SUM(v/1) FROM m", "SELECT COUNT(DISTINCT v) FROM m", "SELECT SUM(v) FILTER (WHERE k=1) FROM m",
+                    "SELECT k, SUM(v) FROM m", "SELECT SUM(v) FROM m HAVING SUM(v) > 0", "SELECT group_concat(v) FROM m"] {
+            assert fs_route(sql)? == "ineligible"
+        }
+    }
+}
+
+test "register grouping keeps NULL and negative keys, ordering and unbounded group counts" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE g(id INTEGER PRIMARY KEY, k INT, v INT); INSERT INTO g VALUES(1,2,5),(2,NULL,1),(3,-4,7),(4,2,NULL),(5,-4,-1),(6,NULL,3),(7,0,0)")?
+        let sql = "SELECT k, COUNT(*), SUM(v), MIN(v) FROM g GROUP BY k"
+        assert fs_route(sql)? == "done"
+        assert write_test_script("$sql ORDER BY k")? == "\t2\t4\t1\n-4\t2\t6\t-1\n0\t1\t0\t0\n2\t2\t5\t5\n"
+        assert write_test_script("$sql ORDER BY k DESC")? == "2\t2\t5\t5\n0\t1\t0\t0\n-4\t2\t6\t-1\n\t2\t4\t1\n"
+        assert write_test_script("$sql ORDER BY k NULLS LAST")? == "-4\t2\t6\t-1\n0\t1\t0\t0\n2\t2\t5\t5\n\t2\t4\t1\n"
+        assert write_test_script("$sql ORDER BY k DESC NULLS FIRST LIMIT 2")? == "\t2\t4\t1\n2\t2\t5\t5\n"
+        assert write_test_script("SELECT k, COUNT(*) FROM g WHERE id >= 3 AND v IS NOT NULL GROUP BY k ORDER BY COUNT(*) DESC, k")? == "-4\t2\n\t1\n0\t1\n"
+        let _ = write_test_script("CREATE TABLE many(id INTEGER PRIMARY KEY, k INT)")?
+        let _ = write_test_script(fs_fill("many", 1200))?
+        let _ = write_test_script("UPDATE many SET k = id % 600 - 300")?
+        assert fs_route("SELECT k, COUNT(*) FROM many GROUP BY k")? == "done"
+        assert write_test_script("SELECT COUNT(*), MIN(c), MAX(c) FROM (SELECT k, COUNT(*) AS c FROM many GROUP BY k)")? == "600\t2\t2\n"
+        assert write_test_script("SELECT k, COUNT(*) FROM many GROUP BY k ORDER BY k LIMIT 2")? == "-300\t2\n-299\t2\n"
+    }
+}
+
+test "a late TEXT group key goes straight to the general executor with exact rows" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE x(id INTEGER PRIMARY KEY, k, v INT)")?
+        let _ = write_test_script(fs_fill("x", 3000))?
+        let _ = write_test_script("UPDATE x SET k = id % 3, v = id; INSERT INTO x VALUES(3001, 'z', 1)")?
+        let sql = "SELECT k, COUNT(*), SUM(v) FROM x GROUP BY k"
+        assert fs_route(sql)? == "bail"
+        assert write_test_script("$sql ORDER BY k")? == "0\t1000\t1501500\n1\t1000\t1499500\n2\t1000\t1500500\nz\t1\t1\n"
+        // One borrowed scan up to the late key, then one general scan: never a third.
+        let (late, _) = fs_run(sql)?
+        let (general, _) = fs_run("SELECT k, COUNT(*), SUM(v) FROM x GROUP BY k || ''")?
+        assert late > general && late <= 2 * general + 2
+    }
+}
+
+test "an overflowing row in a filtered aggregate hands the whole scan back" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE o(id INTEGER PRIMARY KEY, v INT, s TEXT); INSERT INTO o VALUES(1,4,'a'),(2,5,zeroblob(5000)),(3,6,'c')")?
+        let sql = "SELECT COUNT(*), SUM(v) FROM o WHERE v > 4"
+        assert fs_route(sql)? == "bail"
+        assert write_test_script(sql)? == "2\t11\n"
+        // The range skips the overflowing row without reading it.
+        assert fs_route("SELECT SUM(v) FROM o WHERE id <> 2 AND id >= 3")? == "done"
+        assert write_test_script("SELECT SUM(v) FROM o WHERE id >= 3")? == "6\n"
+    }
+}
+
+/// "/db" with its stored 1.5 rewritten in place to the IEEE NaN 0x7ff8....
+priv fn fs_nan_fixture() needs { std.sys.Fs } fails { Error } {
+    let _ = write_test_script("CREATE TABLE r(id INTEGER PRIMARY KEY, a INT, x); INSERT INTO r VALUES(1, 7, 1.5), (2, 8, 2.25), (3, 9, NULL)")?
+    let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { e => fail Error.Io }
+    // 1.5 is 0x3ff8 followed by six zero bytes, the only 0x3ff8 in this file.
+    let found = 0u64
+    for at in 0..(file.len() - 1) {
+        if file[at] == 0x3f && file[at + 1] == 0xf8 {
+            file[at] = 0x7f
+            found += 1
+        }
+    }
+    assert found == 1
+    try { std.sys.Fs.write("/db", file)? } catch { e => fail Error.Io }
+}
+
+test "a stored IEEE NaN reads as NULL in point projections and aggregates" {
+    provide { std.sys.MemFs } {
+        fs_nan_fixture()?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let point = "SELECT a, x FROM r WHERE id = ?1"
+        assert fs_is_point(mut db, point)?
+        assert fs_prepared(mut db, point, [.Int(1)])? == "7\t\n"
+        assert fs_prepared(mut db, point, [.Int(2)])? == "8\t2.25\n"
+        let sql = "SELECT COUNT(x), SUM(x), MIN(x), MAX(x) FROM r"
+        assert fs_route(sql)? == "done"
+        assert fs_prepared(mut db, sql, [])? == "1\t2.25\t2.25\t2.25\n"
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM r WHERE x IS NULL AND a > 0", [])? == "2\n"
+        assert fs_route("SELECT a, COUNT(*) FROM r WHERE x IS NULL GROUP BY a")? == "done"
+        assert fs_route("SELECT x, COUNT(*) FROM r GROUP BY x")? == "bail"
+        assert fs_prepared(mut db, "SELECT x, COUNT(*) FROM r GROUP BY x ORDER BY x", [])? == "\t2\n2.25\t1\n"
+    }
+}
+
+test "borrowed pull serves local, overflow, index, generated and clock-default rows" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE loc(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX loc_k ON loc(k); INSERT INTO loc VALUES(1,1,10),(2,2,20),(3,2,30),(4,3,40); CREATE TABLE p(id INTEGER PRIMARY KEY, k INT, s TEXT, g INT GENERATED ALWAYS AS (k * 10 + 1) VIRTUAL); CREATE INDEX p_k ON p(k); INSERT INTO p(id,k,s) VALUES(1,2,'small'),(2,2,hex(zeroblob(800))),(3,3,'tail'),(4,2,'mid');")?
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        // Local ordered scan and indexed equality never copy a 4 KiB/512 B page into buf.page.
+        assert fs_prepared(mut db, "SELECT id, v FROM loc ORDER BY id", [])? == "1\t10\n2\t20\n3\t30\n4\t40\n"
+        assert db.session.frame.len() == 1 && db.session.frame[0].buf.page.len() == 0
+        assert fs_prepared(mut db, "SELECT id, v FROM loc WHERE k = 2", [])? == "2\t20\n3\t30\n"
+        assert db.session.frame.len() == 1 && db.session.frame[0].buf.page.len() == 0
+        // Mid-scan window reset and pool eviction fall back cleanly to page_into.
+        let st = db.prepare("SELECT id, v FROM loc ORDER BY id")?
+        let run = try {
+            assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 1
+            db.session.pager.io.proof_run = .None
+            assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 2
+            assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 3
+            assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 4
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        // Overflow row mixed with local rows in .Ordered (forward, reverse, range) and .Index, plus virtual generated col.
+        assert fs_prepared(mut db, "SELECT id, length(s), g FROM p ORDER BY id", [])? == "1\t5\t21\n2\t1600\t21\n3\t4\t31\n4\t3\t21\n"
+        assert fs_prepared(mut db, "SELECT id, length(s), g FROM p ORDER BY id DESC", [])? == "4\t3\t21\n3\t4\t31\n2\t1600\t21\n1\t5\t21\n"
+        assert fs_prepared(mut db, "SELECT id, length(s) FROM p WHERE id BETWEEN 2 AND 3", [])? == "2\t1600\n3\t4\n"
+        assert fs_prepared(mut db, "SELECT id, length(s), g FROM p WHERE k = 2", [])? == "1\t5\t21\n2\t1600\t21\n4\t3\t21\n"
+        // Clock default on a prepared pull statement exercises pull_next_clocked.
+        db.set_clock_wall_ns(1704164645i64 * 1_000_000_000i64)
+        let _ = db.exec("CREATE TABLE clk(id INTEGER PRIMARY KEY); ALTER TABLE clk ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk(id) VALUES(1)")?
+        assert fs_prepared(mut db, "SELECT id, ts FROM clk", [])? == "1\t2024-01-02 03:04:05\n"
+    }
+}
+
+test "COUNT(*) stays exact across committed and uncommitted WAL pages" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE w(id INTEGER PRIMARY KEY);")?
+        let _ = db.exec(fs_fill("w", 100))?
+        let c1 = db.query("SELECT COUNT(*) FROM w")?
+        assert c1.outcome.plan is .CountStar && integer_cell(c1.rows[0].vals[0])? == 100
+        let _ = db.exec("BEGIN; INSERT INTO w SELECT id + 1000 FROM w WHERE id <= 50; DELETE FROM w WHERE id <= 10;")?
+        let c2 = db.query("SELECT COUNT(*) FROM w")?
+        assert c2.outcome.plan is .CountStar && integer_cell(c2.rows[0].vals[0])? == 140
+        let _ = db.exec("ROLLBACK;")?
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM w", [])? == "100\n"
+        let _ = db.exec("BEGIN; INSERT INTO w SELECT id + 2000 FROM w WHERE id <= 20; COMMIT;")?
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM w", [])? == "120\n"
+    }
+}
+
+test "proven range scan reuses LocalFields, skips out-of-range cells, and survives mid-leaf eviction" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, r REAL);")?
+        let _ = db.exec("BEGIN")?
+        for i in 1i64..121 {
+            if i == 15 {
+                let _ = db.exec("INSERT INTO t VALUES(15, NULL, NULL, 2.5)")?
+            } else if i % 5 != 0 {
+                let _ = db.exec("INSERT INTO t VALUES($i, ${i * 3}, 's$i', ${i}.5)")?
+            }
+        }
+        let _ = db.exec("ALTER TABLE t ADD extra INT")?
+        let _ = db.exec("INSERT INTO t VALUES(200, 7, 'hi', 1.25, 99)")?
+        let _ = db.exec("COMMIT")?
+        // Mid-leaf bounded range spanning NULL, ints, text, real, and short-record trailing NULL.
+        assert fs_prepared(mut db, "SELECT id, a, extra FROM t WHERE id BETWEEN 13 AND 17", [])? == "13\t39\t\n14\t42\t\n15\t\t\n16\t48\t\n17\t51\t\n"
+        // Empty range, extreme bounds, and LIMIT ending mid-leaf.
+        assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 500 AND 600", [])? == ""
+        assert fs_prepared(mut db, "SELECT id, extra FROM t WHERE id >= 200", [])? == "200\t99\n"
+        assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id <= 3", [])? == "1\t3\n2\t6\n3\t9\n"
+        assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 10 AND 100 LIMIT 3", [])? == "11\t33\n12\t36\n13\t39\n"
+        assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 13 AND 16 ORDER BY id DESC", [])? == "16\t48\n15\t\n14\t42\n13\t39\n"
+        // Mid-leaf pooled eviction falls back cleanly to Owned without losing or repeating rows.
+        let st = db.prepare("SELECT id, a FROM t WHERE id BETWEEN 40 AND 52")?
+        let got: Vec<i64> = []
+        let evicted = false
+        let run = try {
+            while st.step(mut db)? == .Row {
+                let id = integer_cell(st.column(0)?)?
+                assert integer_cell(st.column(1)?)? == id * 3
+                got.push(id)
+                if got.len() == 2 {
+                    assert db.session.frame.len() == 1
+                    if db.session.frame[0].leaf is .Some(leaf) && leaf.src is .Pooled(tk) {
+                        invalidate(mut db.session.pager.pool, tk.tag)
+                        evicted = true
+                    }
+                }
+            }
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert evicted
+        let want: Vec<i64> = [41, 42, 43, 44, 46, 47, 48, 49, 51, 52]
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i] == want[i] }
+    }
+}
+
+test "index equality stripping preserves NULL, affinity, collation, DESC, point-seek and partial-index semantics" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, val INT, pad TEXT, k INT, s TEXT COLLATE NOCASE, r REAL); CREATE INDEX ik_desc ON t(k DESC); CREATE INDEX is_nc ON t(s COLLATE NOCASE); CREATE INDEX ir ON t(r); CREATE INDEX ipart ON t(k) WHERE val > 100;")?
+        let _ = db.exec("INSERT INTO t VALUES(1,10,'a',1,'abc',5.0),(2,20,'b',2,'ABC',5.0),(3,200,'c',2,'Abc',6.5),(4,40,'d',NULL,'xyz',NULL),(5,50,'e',2,'abc',9007199254740992.0);")?
+        // Basic literal and parameterized equality where key sits after projected column (DESC index).
+        let checks: Vec<(str, str)> = [
+            ("SELECT id, val FROM t WHERE k = 2", "2\t20\n3\t200\n5\t50\n"),
+            ("SELECT id FROM t WHERE k = NULL", ""),
+            ("SELECT id FROM t WHERE k IS NULL", "4\n"),
+            ("SELECT id FROM t WHERE k = 2 AND k = 3", ""),
+            ("SELECT id FROM t WHERE k = 2 AND k = 2", "2\n3\n5\n"),
+            ("SELECT id FROM t WHERE id = 1 AND k = 2", ""),
+            ("SELECT id FROM t WHERE id = 2 AND k = 2", "2\n"),
+            ("SELECT id, val FROM t WHERE k = 2 AND val = 200", "3\t200\n"),
+            ("SELECT id FROM t WHERE k = 2 LIMIT 10 OFFSET 1", "3\n5\n"),
+            ("SELECT id FROM t WHERE k = 2 ORDER BY id", "2\n3\n5\n"),
+            ("SELECT id FROM t WHERE k = '2'", "2\n3\n5\n"),
+            ("SELECT id FROM t WHERE s = 'abc'", "1\n2\n3\n5\n"),
+            ("SELECT id FROM t WHERE s = 'abc' AND s = 'abc' COLLATE BINARY", "1\n5\n"),
+            ("SELECT id FROM t WHERE r = 5", "1\n2\n"),
+            ("SELECT id FROM t WHERE r = 9007199254740993", ""),
+        ]
+        for i in 0..checks.len() {
+            assert fs_prepared(mut db, checks[i].0, [])? == checks[i].1
+        }
+        assert fs_prepared(mut db, "SELECT id, val FROM t WHERE k = ?", [OwnedVal.Int(2)])? == "2\t20\n3\t200\n5\t50\n"
+        assert fs_prepared(mut db, "SELECT id, val FROM t WHERE k = ?", [OwnedVal.Int(99)])? == ""
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE k = ?", [OwnedVal.Null])? == ""
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE id = ? AND k = 2", [OwnedVal.Int(1)])? == ""
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE id = ? AND k = 2", [OwnedVal.Int(2)])? == "2\n"
+        // Verify select_plan stripped the single matching equality for the prepared literal plan.
+        let st = db.prepare("SELECT id, val FROM t WHERE k = 2")?
+        assert st.plan.body is .Select(pl) && pl.view().query.filter is .None && pl.view().range.count == 2
+        checked_finish(move st, mut db)?
+        // Partial index alone must never suppress rows excluded by its predicate.
+        let _ = db.exec("DROP INDEX ik_desc")?
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE k = 2", [])? == "2\n3\n5\n"
+        // Clock default and WITHOUT ROWID secondary index remain exact.
+        db.set_clock_wall_ns(1704164645i64 * 1_000_000_000i64)
+        let _ = db.exec("CREATE TABLE tc(id INTEGER PRIMARY KEY, k INT); CREATE INDEX itc ON tc(k); ALTER TABLE tc ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO tc(id, k) VALUES(1, 7);")?
+        assert fs_prepared(mut db, "SELECT id, ts FROM tc WHERE k = 7", [])? == "1\t2024-01-02 03:04:05\n"
+        let _ = db.exec("CREATE TABLE wr(a INT PRIMARY KEY, k INT, v INT) WITHOUT ROWID; CREATE INDEX iwr ON wr(k); INSERT INTO wr VALUES(1,2,10),(2,2,20),(3,5,30);")?
+        assert fs_prepared(mut db, "SELECT a, v FROM wr WHERE k = 2", [])? == "1\t10\n2\t20\n"
+    }
+}
+/// Build a two-leaf 512-byte table where leaf 1 holds `[15, 20, 100]` (with row
+/// 20 overflowing when `overflow_mid` is true) and leaf 2 holds a corrupt `59`,
+/// with the interior divider lowered to `50` so `BETWEEN 10 AND 60` visits both.
+priv fn fs_corrupt_two_leaf(overflow_mid: bool) needs { std.sys.Fs } fails { Error } {
+    let mid = if overflow_mid { "zeroblob(600)" } else { "zeroblob(40)" }
+    let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(15, zeroblob(40)), (20, $mid), (100, zeroblob(40)), (110, zeroblob(380));")?
+    let p: Pager = Pager.open("/db")?
+    let s: Schema = load_schema(mut p)?
+    let .Some(ti) = s.table_index("t") else { Pager.close(move p); fail Error.NotFound }
+    let root: u64 = s.tables[ti].root.to_u64()
+    Pager.close(move p)
+    let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { _ => fail Error.Io }
+    let rbase: u64 = (root - 1) * 512
+    assert file[rbase] == PAGE_INTERIOR_TABLE
+    assert ((file[rbase + 3].to_u64() << 8) | file[rbase + 4].to_u64()) == 1
+    let roff: u64 = rbase + ((file[rbase + 12].to_u64() << 8) | file[rbase + 13].to_u64())
+    let left: u64 = (file[roff].to_u64() << 24) | (file[roff + 1].to_u64() << 16) | (file[roff + 2].to_u64() << 8) | file[roff + 3].to_u64()
+    let right: u64 = (file[rbase + 8].to_u64() << 24) | (file[rbase + 9].to_u64() << 16) | (file[rbase + 10].to_u64() << 8) | file[rbase + 11].to_u64()
+    let lbase: u64 = (left - 1) * 512
+    let pbase: u64 = (right - 1) * 512
+    assert file[lbase] == PAGE_LEAF_TABLE && ((file[lbase + 3].to_u64() << 8) | file[lbase + 4].to_u64()) == 3
+    assert file[pbase] == PAGE_LEAF_TABLE && ((file[pbase + 3].to_u64() << 8) | file[pbase + 4].to_u64()) == 1
+    assert file[roff + 4] == 100
+    file[roff + 4] = 50
+    let coff: u64 = pbase + ((file[pbase + 8].to_u64() << 8) | file[pbase + 9].to_u64())
+    let (_, key_at) = page_varint(file.view_of(), coff)
+    assert key_at != 0 && file[key_at] == 110
+    file[key_at] = 59
+    try { std.sys.Fs.write("/db", file)? } catch { _ => fail Error.Io }
+}
+
+test "bounded scan rejects corrupt next leaf after mid-leaf eviction or overflow spill" {
+    for sql in [
+        "SELECT id, v FROM t WHERE id BETWEEN 10 AND 60",
+        "SELECT id, length(v) FROM t WHERE id BETWEEN 10 AND 60",
+    ] {
+        for evict in [true, false] {
+            provide { std.sys.MemFs } {
+                fs_corrupt_two_leaf(!evict)?
+                let db = Database.open("/db")?
+                defer Database.close(move db)
+                assert fs_prepared(mut db, "SELECT id FROM t WHERE id = 15", [])? == "15\n"
+                let st = db.prepare(sql)?
+                let hit = false
+                let run = try {
+                    assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 15
+                    assert db.session.frame.len() == 1
+                    let .Some(first) = db.session.frame[0].leaf else { fail Error.NotFound }
+                    assert first.proven && first.end == 2 && first.layout.count == 3
+                    let .Pooled(tk) = first.src else { fail Error.NotFound }
+                    if evict { invalidate(mut db.session.pager.pool, tk.tag) }
+                    assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 20
+                    let .Some(second) = db.session.frame[0].leaf else { fail Error.NotFound }
+                    assert second.src is .Owned && !second.proven && second.end == 3
+                    hit = try { let _ = st.step(mut db)?; false } catch { e => e is .Corrupt }
+                }
+                let closed = try checked_finish(move st, mut db)
+                assert closed is .Ok | .Err(.Corrupt)
+                if run is .Err(e) { fail e }
+                assert hit
+            }
+        }
+    }
+}
+
+test "specialized ASCII LIKE filters match SQLite on case, NUL, mixed types, limits, and overflow" {
+    assert std.mem.size_of<LikeArg>() <= std.mem.size_of<CmpCol>()
+    assert std.mem.size_of<ExprNode>() == 72
+    assert std.mem.size_of<LocalArith>() <= 64
+    assert std.mem.size_of<ArithPred>() <= 64
+    assert std.mem.size_of<LikePred>() <= 64
+    // Direct SIMD boundary pins for single-pass NUL-aware contains (16/32-byte lanes).
+    let (fn_, fm) = like_byte_mask('n')
+    let (le, lm) = like_byte_mask('e')
+    assert like_contains_ci_nul(b"abc\0def", b"bc", 'b', 0x20, 'c', 0x20)
+    assert !like_contains_ci_nul(b"abc\0def", b"def", 'd', 0x20, 'f', 0x20)
+    assert like_contains_ci_nul(b"a", b"a", 'a', 0x20, 'a', 0x20)
+    assert !like_contains_ci_nul(b"", b"a", 'a', 0x20, 'a', 0x20)
+    assert !like_contains_ci_nul(b"\0a", b"a", 'a', 0x20, 'a', 0x20)
+    assert like_contains_ci_nul(b"a\0", b"a", 'a', 0x20, 'a', 0x20)
+    assert like_contains_ci_nul(b"0123456789abcdefNeEdLe", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"0123456789abcdef\0needle", b"needle", fn_, fm, le, lm)
+    assert like_contains_ci_nul(b"0123456789abcdef0123456789abcdefneedle", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"0123456789abcdef0123456789abcdef\0needle", b"needle", fn_, fm, le, lm)
+    assert like_contains_ci_nul(b"xxneedle\0xxneedle0123456789012345678901234", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"xxnxxxxe\0xxneedle0123456789012345678901234", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"needl\0e", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"need\0e", b"needle", fn_, fm, le, lm)
+    assert like_contains_ci_nul(b"0123456789abcdefNxxxxE0123456789needle", b"needle", fn_, fm, le, lm)
+    assert !like_contains_ci_nul(b"0123456789abcdefN\0xxxE0123456789needle", b"needle", fn_, fm, le, lm)
+
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c); CREATE TABLE rf(id INTEGER PRIMARY KEY, r REAL);")?
+        let _ = write_test_script("INSERT INTO t VALUES (1, 10, 'hello NEEDLE world'), (2, 20, 'no match here'), (3, 30, 'a'), (4, 40, ''), (5, 50, NULL), (6, 60, 'abc' || char(0) || 'def'), (7, 70, char(0) || 'needle'), (8, 80, 'prefix_needle' || char(0) || 'tail'), (9, 90, 12345), (10, 100, 1.5), (11, 110, X'616263'), (12, 120, X'610062'), (13, 130, 'café'), (14, 140, 'CAFÉ'), (15, 150, 'a_b%c'); INSERT INTO rf VALUES (1, 12), (2, 1.5), (3, NULL), (4, '12');")?
+        // Routing checks: pure ASCII unescaped literal LIKE enters fast_agg; unsupported shapes decline.
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%needle%'")? == "done"
+        assert fs_route("SELECT sum(a) FROM t WHERE c LIKE '%needle%'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c NOT LIKE '%needle%'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%%'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE ''")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE 'hello%'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%world'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE 'a'")? == "done"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%a_b%'")? == "ineligible"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%a%b%'")? == "ineligible"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE 'a!_%' ESCAPE '!'")? == "ineligible"
+        assert fs_route("SELECT count(*) FROM t WHERE c LIKE '%é%'")? == "ineligible"
+
+        // Value parity: hits, misses, case, empty needle, boundary, NUL, NULL, numeric, REAL, BLOB, UTF-8.
+        assert write_test_script("SELECT count(*), sum(a) FROM t WHERE c LIKE '%needle%'")? == "2\t90\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%zzzzz%'")? == "0\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c NOT LIKE '%needle%'")? == "12\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%%'")? == "14\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c NOT LIKE '%%'")? == "0\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE ''")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%a%' AND id IN (3, 4)")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%def%' AND id = 6")? == "0\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%bc%' AND id = 6")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%tail%' AND id = 8")? == "0\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%needle' AND id = 8")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%234%'")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%5%'")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%b%' AND id = 11")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%b%' AND id = 12")? == "0\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%a' AND id = 12")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%af%'")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%é%'")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE 'a!_b!%%' ESCAPE '!'")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%_%' AND id = 15")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM t WHERE c LIKE '%a%c%'")? == "4\n"
+        // REAL column reads stored integer 12 as 12.0.
+        assert fs_route("SELECT count(*) FROM rf WHERE r LIKE '12.0'")? == "done"
+        assert write_test_script("SELECT count(*) FROM rf WHERE r LIKE '12.0'")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM rf WHERE r LIKE '%5%'")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM rf WHERE r LIKE '%%'")? == "3\n"
+        // Pattern with embedded NUL and non-aggregate eval_like_fast.
+        assert write_test_script("SELECT 'abc' LIKE ('a' || char(0) || 'z'), 'a' LIKE ('a' || char(0) || 'z')")? == "0\t1\n"
+        assert write_test_script("SELECT id FROM t WHERE c LIKE '%needle%' ORDER BY id")? == "1\n8\n"
+        // Pattern length limit (50,000 ok; 50,001 raises ResourceLimit) and prepared reset with bound params.
+        let p50k = Vec.filled(50_000, 'a')
+        let p50k1 = Vec.filled(50_001, 'a')
+        let pnul = own_bytes(b"a\0z")
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            let st = db.prepare("SELECT count(*) FROM t WHERE c LIKE ?1")?
+            let run = try {
+                st.bind(1, .Text(std.bytes.of_str("%needle%")))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 2
+                st.reset(mut db)?
+                st.bind(1, .Text(std.bytes.of_str("%zzzzz%")))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 0
+                st.reset(mut db)?
+                st.bind(1, .Text(std.bytes.of_str("%a_b%")))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
+                st.reset(mut db)?
+                st.bind(1, .Null)?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 0
+                st.reset(mut db)?
+                st.bind(1, .Text(move pnul))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 2
+                st.reset(mut db)?
+                st.bind(1, .Text(move p50k))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 0
+                st.reset(mut db)?
+                st.bind(1, .Text(move p50k1))?
+                let too_big: bool = try { let _ = st.step(mut db)?; false } catch { e => e is .ResourceLimit }
+                assert too_big
+            }
+            let closed = try checked_finish(move st, mut db)
+            assert closed is .Ok | .Err(.ResourceLimit)
+            if run is .Err(e) { fail e }
+        }
+        // Overflow row bails cleanly to generic and still matches SQLite via eval_like_fast.
+        let _ = write_test_script("CREATE TABLE ov(id INTEGER PRIMARY KEY, c TEXT); INSERT INTO ov VALUES (1, hex(zeroblob(3000)) || 'NeEdLe'), (2, hex(zeroblob(3000)) || char(0) || 'needle');")?
+        assert fs_route("SELECT count(*) FROM ov WHERE c LIKE '%needle%'")? == "bail"
+        assert write_test_script("SELECT count(*) FROM ov WHERE c LIKE '%needle%'")? == "1\n"
+    }
+}
+
+test "specialized arithmetic scans and eval leaves match SQLite on overflow, NULL, TEXT, REAL, and overflow rows" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(id INTEGER PRIMARY KEY, x, y, r REAL, k INT);")?
+        let _ = write_test_script("INSERT INTO a VALUES (1, 10, 3, 2, 1), (2, -4, 7, 1.5, 1), (3, NULL, 5, 3, 2), (4, 2, NULL, NULL, 2), (5, '12', 3, 4, 1), (6, 1.5, 2, 5, 2);")?
+        assert fs_route("SELECT sum(x + y) FROM a WHERE id <= 4")? == "done"
+        assert fs_route("SELECT sum(x - y), sum(x * 2 + 1), sum(10 - x * 2) FROM a WHERE id <= 4")? == "done"
+        assert fs_route("SELECT count(*) FROM a WHERE x + y > 5 AND id <= 4")? == "done"
+        assert fs_route("SELECT count(*) FROM a WHERE 5 < x + y AND id <= 4")? == "done"
+        assert write_test_script("SELECT sum(x + y), sum(x - y), sum(x * y) FROM a WHERE id <= 4")? == "16\t-4\t2\n"
+        assert write_test_script("SELECT sum(x * 2 + 1), sum(10 - x * 2) FROM a WHERE id <= 2")? == "14\t8\n"
+        assert write_test_script("SELECT count(x + y) FROM a WHERE id <= 4")? == "2\n"
+        assert write_test_script("SELECT sum(x + y) FROM a")? == "34.5\n"
+        assert write_test_script("SELECT count(*) FROM a WHERE x + y > 10")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM a WHERE 10 < x + y")? == "2\n"
+        assert write_test_script("SELECT count(*) FROM a WHERE x * 2 + 1 = 21")? == "1\n"
+        assert write_test_script("SELECT k, sum(x + y) FROM a WHERE id <= 2 GROUP BY k")? == "1\t16\n"
+        assert write_test_script("SELECT typeof(r + 1), r + 1 FROM a WHERE id = 1")? == "real\t3.0\n"
+        // Overflow promotions: i64::MAX + 1, i64::MIN - 1, i64::MIN * -1 -> REAL.
+        let _ = write_test_script("CREATE TABLE ovn(id INTEGER PRIMARY KEY, x, y); INSERT INTO ovn VALUES (1, 9223372036854775807, 1), (2, -9223372036854775808, -1), (3, -9223372036854775808, 1);")?
+        assert fs_route("SELECT sum(x + y) FROM ovn WHERE id = 1")? == "done"
+        assert fs_route("SELECT count(*) FROM ovn WHERE x + y > 9223372036854775807")? == "done"
+        assert write_test_script("SELECT typeof(x + y) FROM ovn WHERE id = 1")? == "real\n"
+        assert write_test_script("SELECT typeof(x - y) FROM ovn WHERE id = 3")? == "real\n"
+        assert write_test_script("SELECT typeof(x * y) FROM ovn WHERE id = 2")? == "real\n"
+        assert write_test_script("SELECT typeof(sum(x + y)), sum(x + y) > 0 FROM ovn WHERE id = 1")? == "real\t1\n"
+        assert write_test_script("SELECT typeof(sum(x - y)), sum(x - y) < 0 FROM ovn WHERE id = 3")? == "real\t1\n"
+        assert write_test_script("SELECT typeof(sum(x * y)), sum(x * y) > 0 FROM ovn WHERE id = 2")? == "real\t1\n"
+        assert write_test_script("SELECT count(*) FROM ovn WHERE x + y > 9223372036854775807")? == "1\n"
+        // Overflow in SUM accumulation when each row's x + y fits i64 still reports IntegerOverflow.
+        assert write_test_script("SELECT sum(x + 0) FROM ovn WHERE id = 1")? == "9223372036854775807\n"
+        let _ = write_test_script("CREATE TABLE ovs(id INTEGER PRIMARY KEY, x INT); INSERT INTO ovs VALUES (1, 9223372036854775807), (2, 1);")?
+        let int_ov: bool = try { let _ = write_test_script("SELECT sum(x + 0) FROM ovs")?; false } catch { e => e is .IntegerOverflow }
+        assert int_ov
+        // Non-aggregate arithmetic over TEXT, NULL, REAL, and overflow rows.
+        let _ = write_test_script("CREATE TABLE ovr(id INTEGER PRIMARY KEY, x INT, y INT, pad TEXT); INSERT INTO ovr VALUES (1, 4, 5, hex(zeroblob(3000)));")?
+        assert fs_route("SELECT sum(x + y) FROM ovr")? == "bail"
+        assert write_test_script("SELECT sum(x + y), sum(x * 2 + 1) FROM ovr")? == "9\t9\n"
+        assert write_test_script("SELECT '12' + 3, 1.5 + 2, NULL + 5, 5 - NULL, 9223372036854775807 + 1 > 9223372036854775807")? == "15\t3.5\t\t\t1\n"
+    }
+}
+
+/// Run `sql` on `db` with `bsqlite_fast_paths` set to `fast` and return TSV.
+priv fn fs_query_mode(mut db: Database, fast: bool, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    db.session.pager.fast_paths = fast
+    fs_prepared(mut db, sql, [])?
+}
+
+/// Assert `sql` produces `want` under both `fast_paths = 1` and `fast_paths = 0`.
+priv fn fs_assert_unary(mut db: Database, sql: str, want: str) needs { std.sys.Fs } fails { Error } {
+    let fast = fs_query_mode(mut db, true, sql)?
+    let slow = fs_query_mode(mut db, false, sql)?
+    assert fast == slow && fast == want
+}
+
+test "text_len_fast matches text_len_nul_slow across all lengths 0..=97 and special bytes" {
+    let buf: Vec<u8> = []
+    for n in 0u64..=97u64 {
+        buf.clear()
+        for i in 0u64..n { buf.push((1u64 + (i % 126u64)).to_u8()) }
+        assert text_len_fast(buf.view_of()) == n.to_i64()
+        assert text_len_fast(buf.view_of()) == text_len_nul_slow(buf.view_of())
+        if n > 0 {
+            for pos in [0u64, n / 2, n - 1] {
+                for special in [0x00u8, 0x01u8, 0x7fu8, 0x80u8, 0xc2u8, 0xe0u8, 0xf0u8, 0xffu8] {
+                    let saved = buf[pos]
+                    buf[pos] = special
+                    assert text_len_fast(buf.view_of()) == text_len_nul_slow(buf.view_of())
+                    buf[pos] = saved
+                }
+            }
+        }
+    }
+    // Exhaustive single-position placement at SIMD/SWAR boundary length 65 and malformed lead + NUL.
+    let b65: Vec<u8> = Vec.filled(65, 'a')
+    for pos in 0u64..65u64 {
+        b65[pos] = 0x00u8
+        assert text_len_fast(b65.view_of()) == pos.to_i64()
+        b65[pos] = 0x80u8
+        assert text_len_fast(b65.view_of()) == 65
+        b65[pos] = 0x01u8
+        assert text_len_fast(b65.view_of()) == 65
+        b65[pos] = 0x7fu8
+        assert text_len_fast(b65.view_of()) == 65
+        b65[pos] = 'a'
+    }
+    let bad_seq: [u8; 4] = [0x61u8, 0xc0u8, 0x00u8, 0x62u8]
+    assert text_len_fast(bad_seq) == text_len_nul_slow(bad_seq)
+}
+
+test "fast_agg unary length, octet_length and abs route cleanly and match generic on edge cases" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE e(id INTEGER PRIMARY KEY, k INT, pad TEXT, grp INT); CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, pad TEXT, grp INT); INSERT INTO t VALUES (1, -10, 'alpha', 1), (2, 20, 'abCde', 2), (3, -5, 'zzabc', 1), (4, NULL, NULL, NULL), (5, 0, '', NULL), (6, 7, char(1, 127), 2);")?
+        // Routing checks: ungrouped, grouped, filtered LIKE, combined arith, >8 terms.
+        for sql in [
+            "SELECT count(*), sum(k), sum(length(pad)) FROM t",
+            "SELECT sum(octet_length(pad)), sum(abs(k)) FROM t",
+            "SELECT count(length(pad)), sum(length(pad)), total(length(pad)), avg(length(pad)), min(length(pad)), max(length(pad)) FROM t",
+            "SELECT grp, count(*), sum(length(pad)), sum(octet_length(pad)), sum(abs(k)) FROM t GROUP BY grp",
+            "SELECT count(*), sum(length(pad)) FROM t WHERE pad LIKE '%abc%'",
+            "SELECT count(*), sum(k), sum(length(pad)), sum(k * 2) FROM t",
+            "SELECT count(*), count(length(pad)), sum(length(pad)), total(length(pad)), min(length(pad)), max(length(pad)), sum(octet_length(pad)), sum(abs(k)), max(abs(k)) FROM t",
+            "SELECT count(length(pad)), sum(length(pad)), total(length(pad)), avg(length(pad)), min(length(pad)), max(length(pad)) FROM e",
+        ] {
+            assert fs_route(sql)? == "done"
+        }
+        // Ineligible shapes stay declined.
+        for sql in [
+            "SELECT count(DISTINCT length(pad)) FROM t",
+            "SELECT sum(length(pad)) FILTER (WHERE k > 0) FROM t",
+            "SELECT sum(length(pad)) FROM t HAVING sum(length(pad)) > 0",
+        ] {
+            assert fs_route(sql)? == "ineligible"
+        }
+        // Non-NULL ALTER TABLE DEFAULT declines; NULL default stays in fast_agg.
+        let _ = write_test_script("CREATE TABLE alt(id INTEGER PRIMARY KEY, x INT); INSERT INTO alt VALUES (1, 10), (2, -3); ALTER TABLE alt ADD COLUMN opt_s TEXT; ALTER TABLE alt ADD COLUMN def_s TEXT DEFAULT 'abc'; INSERT INTO alt VALUES (3, 4, 'hi', 'z');")?
+        assert fs_route("SELECT count(length(opt_s)), sum(length(opt_s)), sum(octet_length(opt_s)) FROM alt")? == "done"
+        assert fs_route("SELECT sum(length(def_s)) FROM alt")? == "ineligible"
+        // WITHOUT ROWID declines.
+        let _ = write_test_script("CREATE TABLE wr(k TEXT PRIMARY KEY, pad TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('a', 'hello'), ('b', 'xy');")?
+        assert fs_route("SELECT sum(length(pad)) FROM wr")? == "ineligible"
+        assert fs_route("SELECT pad, sum(length(pad)) FROM t GROUP BY pad")? == "bail"
+        // ASCII lengths 0..=65 covering SWAR/SIMD boundaries (7,8,9,15,16,17,31,32,33,63,64,65).
+        let _ = write_test_script("CREATE TABLE lens(id INTEGER PRIMARY KEY, s TEXT);")?
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("BEGIN")?
+            let ins = w.prepare("INSERT INTO lens VALUES(?1, ?2)")?
+            let run = try {
+                for n in 0u64..=65u64 {
+                    let s: Vec<u8> = Vec.with_capacity(n)
+                    for i in 0u64..n { s.push(if i % 2 == 0 { 1u8 } else { 127u8 }) }
+                    ins.bind(1, .Int(n.to_i64()))?
+                    ins.bind(2, .Text(move s))?
+                    assert ins.step(mut w)? == .Done
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if run is .Err(e) { fail e }
+            let _ = w.exec("COMMIT")?
+        }
+        // Embedded NUL, multi-byte UTF-8, invalid UTF-8, BLOB with NULs, mixed classes.
+        let _ = write_test_script("CREATE TABLE mix(id INTEGER PRIMARY KEY, v); INSERT INTO mix VALUES (1, char(97, 0, 98)), (2, char(233)), (3, char(8364)), (4, char(128512)), (5, CAST(X'80' AS TEXT)), (6, CAST(X'ff' AS TEXT)), (7, X'0000'), (8, X'6100ff'), (9, 1234), (10, 1.5), (11, NULL), (12, CAST(X'61c00062' AS TEXT));")?
+        // REAL affinity column with stored integer, float, negative int, text, NULL.
+        let _ = write_test_script("CREATE TABLE rf(id INTEGER PRIMARY KEY, r REAL); INSERT INTO rf VALUES (1, 1), (2, -5), (3, -0.0), (4, 'hello'), (5, NULL);")?
+        // ABS edge values (non-overflow) + numeric text coercion + -0.0.
+        let _ = write_test_script("CREATE TABLE ab(id INTEGER PRIMARY KEY, v); INSERT INTO ab VALUES (-5, -1), (0, 0), (3, NULL), (4, '-5'), (5, 'abc'), (6, -0.0);")?
+        let _ = write_test_script("CREATE TABLE abmax(id INTEGER PRIMARY KEY, v INT); INSERT INTO abmax VALUES (1, 9223372036854775807), (2, 9223372036854775807);")?
+        let _ = write_test_script("CREATE TABLE abmin(id INTEGER PRIMARY KEY, v INT); INSERT INTO abmin VALUES (0, 5), (1, -9223372036854775808);")?
+        let _ = write_test_script("CREATE TABLE abmin_id(id INTEGER PRIMARY KEY, v INT); INSERT INTO abmin_id VALUES (-9223372036854775808, 1);")?
+        // Negative group key fixture for grouped unary parity.
+        let _ = write_test_script("CREATE TABLE tg(id INTEGER PRIMARY KEY, k INT, pad TEXT, grp INT); INSERT INTO tg VALUES (1, -3, 'xyz', -5), (2, 4, 'a', -5), (3, -9, 'ok', 1), (4, NULL, NULL, NULL);")?
+        // Bounded rowid unary queries decline to canonical scans (.Ineligible).
+        let direct_checks: [(str, str); 11] = [
+            ("SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id = 1", "1\t3\n"),
+            ("SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id >= 2 AND id <= 4", "3\t9\n"),
+            ("SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id >= 5 AND id <= 6", "2\t2\n"),
+            ("SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id >= 7 AND id <= 8", "5\t5\n"),
+            ("SELECT count(length(v)), sum(length(v)), sum(octet_length(v)) FROM mix WHERE id <= 11", "10\t18\t26\n"),
+            ("SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id = 12", "3\t4\n"),
+            ("SELECT sum(length(r)), sum(octet_length(r)) FROM rf WHERE id = 1", "3\t3\n"),
+            ("SELECT sum(length(r)), sum(octet_length(r)) FROM rf WHERE id = 4", "5\t5\n"),
+            ("SELECT sum(abs(r)), min(abs(r)) FROM rf WHERE id = 2", "5.0\t5.0\n"),
+            ("SELECT sum(abs(v)) FROM ab WHERE id = 4", "5.0\n"),
+            ("SELECT sum(abs(v)) FROM ab WHERE id = 5", "0.0\n"),
+        ]
+        for (sql, _) in direct_checks { assert fs_route(sql)? == "ineligible" }
+        // Unbounded unary queries (including non-range rowid != and grouped scans) stay .Done.
+        let unbounded_checks: [str; 5] = [
+            "SELECT grp, count(*), sum(length(pad)), sum(octet_length(pad)), sum(abs(k)) FROM tg GROUP BY grp ORDER BY grp",
+            "SELECT count(length(v)), sum(length(v)), sum(octet_length(v)) FROM mix",
+            "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id <> 12",
+            "SELECT count(length(r)), sum(length(r)), sum(octet_length(r)), sum(abs(r)) FROM rf",
+            "SELECT sum(abs(v)), sum(abs(id)), sum(length(id)), sum(octet_length(id)) FROM ab",
+        ]
+        for sql in unbounded_checks { assert fs_route(sql)? == "done" }
+        // Overflow rows bail cleanly to generic.
+        let _ = write_test_script("CREATE TABLE ov(id INTEGER PRIMARY KEY, b BLOB, s TEXT); INSERT INTO ov VALUES (1, zeroblob(8192), replace(hex(zeroblob(4096)), '0', 'a'));")?
+        assert fs_route("SELECT sum(length(b)), sum(length(s)), sum(octet_length(s)) FROM ov")? == "bail"
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            fs_assert_unary(mut db, "SELECT count(*), count(length(pad)), sum(length(pad)), total(length(pad)), avg(length(pad)), min(length(pad)), max(length(pad)) FROM e", "0\t0\t\t0.0\t\t\t\n")?
+            fs_assert_unary(mut db, "SELECT count(*), sum(k), sum(length(pad)) FROM t", "6\t12\t17\n")?
+            fs_assert_unary(mut db, "SELECT sum(octet_length(pad)), sum(abs(k)) FROM t", "17\t42\n")?
+            fs_assert_unary(mut db, "SELECT count(length(pad)), sum(length(pad)), total(length(pad)), avg(length(pad)), min(length(pad)), max(length(pad)) FROM t", "5\t17\t17.0\t3.4\t0\t5\n")?
+            fs_assert_unary(mut db, "SELECT grp, count(*), sum(length(pad)), sum(octet_length(pad)), sum(abs(k)) FROM t GROUP BY grp ORDER BY grp", "\t2\t0\t0\t0\n1\t2\t10\t10\t15\n2\t2\t7\t7\t27\n")?
+            fs_assert_unary(mut db, "SELECT count(*), sum(length(pad)) FROM t WHERE pad LIKE '%abc%'", "2\t10\n")?
+            fs_assert_unary(mut db, "SELECT count(*), sum(k), sum(length(pad)), sum(k * 2) FROM t", "6\t12\t17\t24\n")?
+            fs_assert_unary(mut db, "SELECT count(*), count(length(pad)), sum(length(pad)), total(length(pad)), min(length(pad)), max(length(pad)), sum(octet_length(pad)), sum(abs(k)), max(abs(k)) FROM t", "6\t5\t17\t17.0\t0\t5\t17\t42\t20\n")?
+            fs_assert_unary(mut db, "SELECT count(length(opt_s)), sum(length(opt_s)), sum(octet_length(opt_s)) FROM alt", "1\t2\t2\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(def_s)) FROM alt", "7\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(pad)) FROM wr", "7\n")?
+            // Sum of 0..=65 = 65 * 66 / 2 = 2145.
+            fs_assert_unary(mut db, "SELECT count(length(s)), sum(length(s)), sum(octet_length(s)), min(length(s)), max(length(s)) FROM lens", "66\t2145\t2145\t0\t65\n")?
+            // Embedded NUL & UTF-8 & invalid UTF-8 & BLOB & INT & REAL & NULL.
+            fs_assert_unary(mut db, "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id = 1", "1\t3\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id IN (2, 3, 4)", "3\t9\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id IN (5, 6)", "2\t2\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id IN (7, 8)", "5\t5\n")?
+            fs_assert_unary(mut db, "SELECT count(length(v)), sum(length(v)), sum(octet_length(v)) FROM mix WHERE id <= 11", "10\t18\t26\n")?
+            fs_assert_unary(mut db, "SELECT sum(length(v)), sum(octet_length(v)) FROM mix WHERE id = 12", "3\t4\n")?
+            // REAL affinity: 1 -> "1.0" (3), -5 -> "-5.0" (4), -0.0 -> "-0.0" or "0.0" (match slow), 'hello' -> 5 (integer!).
+            fs_assert_unary(mut db, "SELECT sum(length(r)), sum(octet_length(r)) FROM rf WHERE id = 1", "3\t3\n")?
+            fs_assert_unary(mut db, "SELECT typeof(sum(length(r))), sum(length(r)) FROM rf WHERE id = 4", "integer\t5\n")?
+            fs_assert_unary(mut db, "SELECT typeof(sum(abs(r))), sum(abs(r)), typeof(min(abs(r))) FROM rf WHERE id = 2", "real\t5.0\treal\n")?
+            let rf_slow = fs_query_mode(mut db, false, "SELECT count(length(r)), sum(length(r)), sum(octet_length(r)), sum(abs(r)) FROM rf")?
+            assert fs_query_mode(mut db, true, "SELECT count(length(r)), sum(length(r)), sum(octet_length(r)), sum(abs(r)) FROM rf")? == rf_slow
+            // ABS values & rowid.
+            fs_assert_unary(mut db, "SELECT sum(abs(v)), sum(abs(id)), sum(length(id)), sum(octet_length(id)) FROM ab", "6.0\t23\t7\t7\n")?
+            fs_assert_unary(mut db, "SELECT typeof(sum(abs(v))), sum(abs(v)) FROM ab WHERE id = 4", "real\t5.0\n")?
+            fs_assert_unary(mut db, "SELECT typeof(sum(abs(v))), sum(abs(v)) FROM ab WHERE id = 5", "real\t0.0\n")?
+            for (sql, want) in direct_checks { fs_assert_unary(mut db, sql, want)? }
+            fs_assert_unary(mut db, "SELECT grp, count(*), sum(length(pad)), sum(octet_length(pad)), sum(abs(k)) FROM tg GROUP BY grp ORDER BY grp", "\t1\t\t\t\n-5\t2\t4\t4\t7\n1\t1\t2\t2\t9\n")?
+            fs_assert_unary(mut db, "SELECT count(length(v)), sum(length(v)), sum(octet_length(v)) FROM mix", "11\t21\t30\n")?
+            fs_assert_unary(mut db, "SELECT sum(abs(v)) FROM abmax WHERE id = 1", "9223372036854775807\n")?
+            let tot_slow = fs_query_mode(mut db, false, "SELECT total(abs(v)), avg(abs(v)) FROM abmax")?
+            assert fs_query_mode(mut db, true, "SELECT total(abs(v)), avg(abs(v)) FROM abmax")? == tot_slow
+            fs_assert_unary(mut db, "SELECT sum(length(b)), sum(length(s)), sum(octet_length(s)) FROM ov", "8192\t8192\t8192\n")?
+            // Overflow errors on abs(i64::MIN), abs(rowid = i64::MIN), and sum(abs(i64::MAX) * 2).
+            for sql in [
+                "SELECT sum(abs(v)) FROM abmin",
+                "SELECT sum(abs(id)) FROM abmin_id",
+                "SELECT sum(abs(v)) FROM abmax",
+            ] {
+                for fast in [true, false] {
+                    let ov: bool = try { let _ = fs_query_mode(mut db, fast, sql)?; false } catch { e => e is .IntegerOverflow }
+                    assert ov
+                }
+            }
+        }
+    }
+}
+
+test "fast_agg unary treats stored IEEE NaN as NULL" {
+    provide { std.sys.MemFs } {
+        fs_nan_fixture()?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let sql = "SELECT count(length(x)), sum(length(x)), count(octet_length(x)), sum(octet_length(x)), count(abs(x)), sum(abs(x)) FROM r"
+        assert fs_route(sql)? == "done"
+        fs_assert_unary(mut db, sql, "1\t4\t1\t4\t1\t2.25\n")?
+    }
+}
+
+test "fast_agg declines sampled grouped unary MIN/MAX and matches retention limits" {
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=65536")?
+            let _ = w.exec("CREATE TABLE t(g INT, k INT, b BLOB)")?
+            let _ = w.exec("CREATE TABLE abov(id INTEGER PRIMARY KEY, g INT, v INT, b BLOB)")?
+            let _ = w.exec("BEGIN")?
+            let ins = w.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
+            let run = try {
+                for g in 0i64..2048i64 {
+                    let big: Vec<u8> = Vec.filled(65_200, 0u8)
+                    ins.bind(1, .Int(g))?
+                    ins.bind(2, .Int(0))?
+                    ins.bind(3, .Blob(move big))?
+                    assert ins.step(mut w)? == .Done
+                    ins.reset(mut w)?
+                    ins.bind(1, .Int(g))?
+                    ins.bind(2, .Int(-1))?
+                    ins.bind(3, .Blob([]))?
+                    assert ins.step(mut w)? == .Done
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if run is .Err(e) { fail e }
+            let _ = w.exec("INSERT INTO abov VALUES(1, 0, -9223372036854775808, X''), (2, 1, 1, zeroblob(65520))")?
+            let _ = w.exec("COMMIT")?
+        }
+        // Every row in `t` fits locally on a 65536-byte page (max local payload 65501).
+        // Sampled grouped unary MIN/MAX is declined so generic winner replacement runs directly;
+        // grouped unary SUM stays eligible and bails to generic on ResourceLimit exhaustion.
+        let q_min = "SELECT g, MIN(length(b)) FROM t GROUP BY g ORDER BY g"
+        let q_max = "SELECT g, MAX(abs(k)) FROM t GROUP BY g ORDER BY g"
+        let q_sum = "SELECT g, SUM(length(b)) FROM t GROUP BY g ORDER BY g"
+        let q_ov = "SELECT g, MAX(abs(v)) FROM abov GROUP BY g"
+        let q_ov_sum = "SELECT g, SUM(abs(v)) FROM abov GROUP BY g"
+        assert fs_route("SELECT g, MIN(length(b)) FROM t GROUP BY g")? == "ineligible"
+        assert fs_route("SELECT g, MAX(abs(k)) FROM t GROUP BY g")? == "ineligible"
+        assert fs_route(q_min)? == "ineligible"
+        assert fs_route(q_max)? == "ineligible"
+        assert fs_route("SELECT g, SUM(length(b)) FROM t GROUP BY g")? == "bail"
+        assert fs_route(q_sum)? == "bail"
+        assert fs_route(q_ov)? == "ineligible"
+        // Non-ResourceLimit errors on eligible queries still propagate directly before later overflow rows.
+        assert (try fs_route(q_ov_sum)) is .Err(.IntegerOverflow)
+        let want_min = std.bytes.Bytes.new()
+        let want_max = std.bytes.Bytes.new()
+        for g in 0i64..2048i64 {
+            want_min.push_i64(g)
+            want_min.push_bytes("\t0\n")
+            want_max.push_i64(g)
+            want_max.push_bytes("\t1\n")
+        }
+        let exp_min = want_min.to_str() ?? "<bad>"
+        let exp_max = want_max.to_str() ?? "<bad>"
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            let fast_min = fs_query_mode(mut db, true, q_min)?
+            let slow_min = fs_query_mode(mut db, false, q_min)?
+            assert fast_min == slow_min && fast_min == exp_min
+            let fast_max = fs_query_mode(mut db, true, q_max)?
+            let slow_max = fs_query_mode(mut db, false, q_max)?
+            assert fast_max == slow_max && fast_max == exp_max
+            // SUM never replaces the initial sample, so both paths hit ResourceLimit.
+            for fast in [true, false] {
+                assert (try fs_query_mode(mut db, fast, q_sum)) is .Err(.ResourceLimit)
+                assert (try fs_query_mode(mut db, fast, q_ov)) is .Err(.IntegerOverflow)
+                assert (try fs_query_mode(mut db, fast, q_ov_sum)) is .Err(.IntegerOverflow)
+            }
+        }
+    }
+    // Inverse fixture: small first sample, large winning second sample (2048 * >65648 > 134,217,728),
+    // followed by a group whose abs(k) overflows. Must fail ResourceLimit, not succeed or IntegerOverflow.
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=65536")?
+            let _ = w.exec("CREATE TABLE tinv(g INT, k INT, b BLOB, kn INT)")?
+            let _ = w.exec("BEGIN")?
+            let ins = w.prepare("INSERT INTO tinv VALUES(?1, ?2, ?3, NULL)")?
+            let run = try {
+                for g in 0i64..2048i64 {
+                    ins.bind(1, .Int(g))?
+                    ins.bind(2, .Int(0))?
+                    ins.bind(3, .Blob([]))?
+                    assert ins.step(mut w)? == .Done
+                    ins.reset(mut w)?
+                    let big: Vec<u8> = Vec.filled(65_200, 0u8)
+                    ins.bind(1, .Int(g))?
+                    ins.bind(2, .Int(-1))?
+                    ins.bind(3, .Blob(move big))?
+                    assert ins.step(mut w)? == .Done
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if run is .Err(e) { fail e }
+            let _ = w.exec("INSERT INTO tinv VALUES(2048, -9223372036854775808, X'', NULL)")?
+            let _ = w.exec("COMMIT")?
+        }
+        let q_inv = "SELECT g, MAX(abs(k)) FROM tinv GROUP BY g"
+        let q_inv_ord = "SELECT g, MAX(abs(k)) FROM tinv GROUP BY g ORDER BY g"
+        let q_min = "SELECT g, MIN(k) FROM tinv GROUP BY g"
+        let q_min_ord = "SELECT g, MIN(k) FROM tinv GROUP BY g ORDER BY g"
+        assert fs_route(q_inv)? == "ineligible"
+        assert fs_route(q_inv_ord)? == "ineligible"
+        assert fs_route(q_min)? == "bail"
+        assert fs_route(q_min_ord)? == "bail"
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for fast in [true, false] {
+                assert (try fs_query_mode(mut db, fast, q_inv)) is .Err(.ResourceLimit)
+                assert (try fs_query_mode(mut db, fast, q_inv_ord)) is .Err(.ResourceLimit)
+                assert (try fs_query_mode(mut db, fast, q_min)) is .Err(.ResourceLimit)
+                assert (try fs_query_mode(mut db, fast, q_min_ord)) is .Err(.ResourceLimit)
+            }
+        }
+        // NULL MIN/MAX rows also replace the retained sample while best_tag == BEST_NONE (aggregate.blood:406).
+        for q_null in ["SELECT g, MIN(kn) FROM tinv GROUP BY g", "SELECT g, MAX(kn) FROM tinv GROUP BY g", "SELECT g, MIN(kn + 0) FROM tinv GROUP BY g"] {
+            assert fs_route(q_null)? == "bail"
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for fast in [true, false] {
+                assert (try fs_query_mode(mut db, fast, q_null)) is .Err(.ResourceLimit)
+            }
+        }
+    }
+    // Mixed unary + bare MIN/MAX (sampled -> ineligible) vs unsampled grouped unary MIN/MAX (done).
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE mixm(g INT, k INT, b BLOB); INSERT INTO mixm VALUES (1, 5, X'01'), (1, -2, X'010203'), (2, -9, X''), (2, 4, X'0102'), (NULL, 3, X'aa'), (NULL, -7, X'bbbb');")?
+        let q_mixed = "SELECT g, SUM(length(b)), MIN(k) FROM mixm GROUP BY g"
+        let q_mixed_ord = "SELECT g, SUM(length(b)), MIN(k) FROM mixm GROUP BY g ORDER BY g"
+        let q_mixed_max = "SELECT g, SUM(length(b)), MAX(k) FROM mixm GROUP BY g"
+        // Without an explicit ORDER BY, bind_query appends GROUP BY `g` to ORDER BY
+        // (setting q.needs_sample = true), so omitted-SELECT GROUP BY `g` is also declined.
+        let q_impl_ord = "SELECT MAX(abs(k)) FROM mixm GROUP BY g"
+        let q_unsampled_agg = "SELECT MAX(abs(k)) FROM mixm GROUP BY g ORDER BY MAX(abs(k))"
+        let q_unsampled_ord1 = "SELECT MAX(abs(k)) FROM mixm GROUP BY g ORDER BY 1"
+        let q_unsampled_rowid = "SELECT MAX(abs(k)) FROM mixm GROUP BY rowid"
+        assert fs_route(q_mixed)? == "ineligible"
+        assert fs_route(q_mixed_ord)? == "ineligible"
+        assert fs_route(q_mixed_max)? == "ineligible"
+        assert fs_route(q_impl_ord)? == "ineligible"
+        assert fs_route(q_unsampled_agg)? == "done"
+        assert fs_route(q_unsampled_ord1)? == "done"
+        assert fs_route(q_unsampled_rowid)? == "done"
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            fs_assert_unary(mut db, q_mixed_ord, "\t3\t-7\n1\t4\t-2\n2\t2\t-9\n")?
+            assert fs_query_mode(mut db, true, q_mixed)? == fs_query_mode(mut db, false, q_mixed)?
+            assert fs_query_mode(mut db, true, q_mixed_max)? == fs_query_mode(mut db, false, q_mixed_max)?
+            fs_assert_unary(mut db, q_impl_ord, "7\n5\n9\n")?
+            fs_assert_unary(mut db, q_unsampled_agg, "5\n7\n9\n")?
+            fs_assert_unary(mut db, q_unsampled_ord1, "5\n7\n9\n")?
+            fs_assert_unary(mut db, q_unsampled_rowid, "5\n2\n9\n4\n3\n7\n")?
+        }
+    }
+}
+
+test "fast_agg declines bounded unary scans and matches baseline error semantics" {
+    provide { std.sys.MemFs } {
+        let root: u32 = 0
+        let page_size: u64 = 0
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(-9223372036854775808)")?
+            let s = load_schema(mut w.session.pager)?
+            let .Some(ti) = s.table_index("t") else { fail Error.NotFound }
+            root = s.tables[ti].root
+            page_size = w.session.pager.pool.geometry.size
+        }
+        assert root >= 2
+        let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { e => fail Error.Io }
+        let frag_off = (root.to_u64() - 1u64) * page_size + 7u64
+        assert file[frag_off] == 0u8
+        file[frag_off] = 1u8
+        try { std.sys.Fs.write("/db", file)? } catch { e => fail Error.Io }
+
+        // Cold reader: exact-point unary scan must decline and hit Corrupt via scan_point.
+        let q_point = "SELECT SUM(abs(rowid)) FROM t WHERE rowid = 1"
+        assert fs_route(q_point)? == "ineligible"
+        for fast in [true, false] {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            assert (try fs_query_mode(mut db, fast, q_point)) is .Err(.Corrupt)
+        }
+
+        // Pooled reader: after COUNT(*) pools the unchecked leaf, non-point bounded unary
+        // scan must decline and hit IntegerOverflow sequentially via scan_table, not Corrupt.
+        let q_range = "SELECT SUM(abs(x)) FROM t WHERE rowid >= 1"
+        assert fs_route(q_range)? == "ineligible"
+        for fast in [true, false] {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            assert fs_query_mode(mut db, true, "SELECT COUNT(*) FROM t")? == "1\n"
+            let tag = Tag { page: PageId { raw: root }, version: .Main(db.session.pager.snap.main_epoch) }
+            assert resident(db.session.pager.pool, tag) is .Some
+            assert (try fs_query_mode(mut db, fast, q_range)) is .Err(.IntegerOverflow)
+        }
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            assert (try fs_query_mode(mut db, false, q_range)) is .Err(.IntegerOverflow)
+        }
+    }
+    // Bounded rowid shapes decline for unary length/octet_length/abs while matching generic;
+    // unbounded unary and non-unary bounded scans remain .Done.
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE u(x INT, s TEXT); INSERT INTO u VALUES(-3, 'ab'), (4, 'xyz'), (NULL, NULL)")?
+        }
+        let declined: [str; 12] = [
+            "SELECT SUM(length(s)) FROM u WHERE rowid <= 1",
+            "SELECT SUM(octet_length(s)) FROM u WHERE rowid <= 1",
+            "SELECT SUM(abs(x)) FROM u WHERE rowid <= 1",
+            "SELECT SUM(length(s)) FROM u WHERE rowid BETWEEN 1 AND 2",
+            "SELECT SUM(octet_length(s)) FROM u WHERE rowid BETWEEN 1 AND 2",
+            "SELECT SUM(abs(x)) FROM u WHERE rowid BETWEEN 1 AND 2",
+            "SELECT SUM(length(s)) FROM u WHERE rowid >= 2",
+            "SELECT SUM(abs(x)) FROM u WHERE rowid = 1",
+            "SELECT SUM(length(s)) FROM u WHERE rowid > 2 AND rowid < 1",
+            "SELECT SUM(abs(x)) FROM u WHERE rowid = -9223372036854775808",
+            "SELECT SUM(abs(x)) FROM u WHERE rowid = 9223372036854775807",
+            "SELECT x, SUM(length(s)) FROM u WHERE rowid BETWEEN 1 AND 2 GROUP BY x ORDER BY x",
+        ]
+        for sql in declined { assert fs_route(sql)? == "ineligible" }
+        let kept: [str; 5] = [
+            "SELECT SUM(length(s)), SUM(octet_length(s)), SUM(abs(x)) FROM u",
+            "SELECT SUM(length(s)) FROM u WHERE rowid >= -9223372036854775808",
+            "SELECT SUM(x) FROM u WHERE rowid <= 2",
+            "SELECT SUM(x) FROM u WHERE rowid BETWEEN 1 AND 2",
+            "SELECT COUNT(x) FROM u WHERE rowid = 1",
+        ]
+        for sql in kept { assert fs_route(sql)? == "done" }
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for sql in declined {
+                assert fs_query_mode(mut db, true, sql)? == fs_query_mode(mut db, false, sql)?
+            }
+            for sql in kept {
+                assert fs_query_mode(mut db, true, sql)? == fs_query_mode(mut db, false, sql)?
+            }
+        }
+    }
+}
+
+test "fast_agg propagates pager-originated ResourceLimit without retrying" {
+    let sql = "SELECT SUM(abs(x)) FROM t"
+    for fast in [true, false] {
+        provide { std.sys.MemFs } {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=4; CREATE TABLE t(x INT); BEGIN; INSERT INTO t VALUES(-1), (2), (-3)")?
+            let s = load_schema(mut db.session.pager)?
+            let .Some(ti) = s.table_index("t") else { fail Error.NotFound }
+            let root = s.tables[ti].root
+            let st = db.prepare(sql)?
+            let evicted = false
+            let run = try {
+                for slot in 0u64..db.session.pager.pool.frames.len() {
+                    if db.session.pager.pool.frames[slot] is .Some(fr) && fr.tag.page.raw == root && fr.tag.version is .Private {
+                        evict(mut db.session.pager, std.arena.Ordinal.of(slot))?
+                        evicted = true
+                    }
+                }
+                assert evicted
+                db.session.pager.fast_paths = fast
+                db.session.pager.clock.raw = std.u64.MAX
+                let _ = st.step(mut db)?
+            }
+            let _ = try checked_finish(move st, mut db)
+            assert evicted
+            assert run is .Err(.ResourceLimit)
+            assert db.session.pager.phase is .Poisoned
+        }
+    }
+    // Verify fast_agg itself propagates .ResourceLimit directly (not .BailToGeneric or .Ineligible).
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=4; CREATE TABLE t(x INT); BEGIN; INSERT INTO t VALUES(-1), (2), (-3)")?
+        let s = load_schema(mut db.session.pager)?
+        let .Some(ti) = s.table_index("t") else { fail Error.NotFound }
+        let tbl = s.tables[ti]
+        let t = TableRef { cols: tbl.cols.view_of(), rowid_alias: tbl.rowid_alias, root: tbl.root, without_rowid: tbl.without_rowid }
+        let q: Query = parse_select(sql)?
+        bind_query(mut q, t)?
+        let evicted = false
+        for slot in 0u64..db.session.pager.pool.frames.len() {
+            if db.session.pager.pool.frames[slot] is .Some(fr) && fr.tag.page.raw == tbl.root && fr.tag.version is .Private {
+                evict(mut db.session.pager, std.arena.Ordinal.of(slot))?
+                evicted = true
+            }
+        }
+        assert evicted
+        db.session.pager.clock.raw = std.u64.MAX
+        let rel = relation()
+        let out = Output.memory()
+        let res = try fast_agg(mut db.session.pager, q, t, Run { destination: .Typed }, mut rel, mut out)
+        assert res is .Err(.ResourceLimit)
+        assert db.session.pager.phase is .Poisoned
+    }
+}
+test "WITHOUT ROWID FastPoint matches full scan across ASC, DESC, interior pages, coercion and collations" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = Database.open_writer("/wr_fp", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE w(k TEXT PRIMARY KEY, v INT, pad TEXT) WITHOUT ROWID; CREATE TABLE wd(k TEXT, v INT, PRIMARY KEY(k DESC)) WITHOUT ROWID; CREATE TABLE wn(a INT, k TEXT, b TEXT, PRIMARY KEY(k)) WITHOUT ROWID; CREATE TABLE wnc(k TEXT COLLATE NOCASE, v INT, PRIMARY KEY(k COLLATE BINARY)) WITHOUT ROWID;")?
+        let _ = db.exec("BEGIN;")?
+        let ins = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
+        let seed_r: Result<(), Error> = try {
+            let insd = db.prepare("INSERT INTO wd VALUES(?1, ?2)")?
+            let inner: Result<(), Error> = try {
+                for i in 0i64..220i64 {
+                    let k = own_bytes(b"key_")
+                    k.push((48 + (i / 100) % 10).to_u8())
+                    k.push((48 + (i / 10) % 10).to_u8())
+                    k.push((48 + i % 10).to_u8())
+                    let pad = own_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                    ins.bind(1, .Text(k.clone()))?; ins.bind(2, .Int(i * 3))?; ins.bind(3, .Text(move pad))?
+                    assert ins.step(mut db)? == .Done; ins.reset(mut db)?
+                    if i < 40 {
+                        insd.bind(1, .Text(move k))?; insd.bind(2, .Int(i))?
+                        assert insd.step(mut db)? == .Done; insd.reset(mut db)?
+                    }
+                }
+            }
+            checked_finish(move insd, mut db)?
+            if inner is .Err(e) { fail e }
+        }
+        checked_finish(move ins, mut db)?
+        if seed_r is .Err(e) { fail e }
+        let _ = db.exec("INSERT INTO w VALUES('123', 999, 'num'); INSERT INTO wn VALUES(7, 'mid', 'ok'); INSERT INTO wnc VALUES('AbC', 42); COMMIT;")?
+
+        assert fs_is_point(mut db, "SELECT v FROM w WHERE k = ?1")?
+        assert fs_is_point(mut db, "SELECT v, pad FROM w WHERE k = ?1")?
+        assert fs_is_point(mut db, "SELECT v FROM wd WHERE k = ?1")?
+        assert fs_is_point(mut db, "SELECT a, b FROM wn WHERE k = ?1")?
+        assert !fs_is_point(mut db, "SELECT v FROM wnc WHERE k = ?1")?
+        // `Error` has no message string; unresolved `rowid` on WITHOUT ROWID fails with `NotFound`.
+        match (try db.prepare("SELECT rowid FROM w WHERE k = ?1")) {
+            .Ok(bad) => { checked_finish(move bad, mut db)?; assert false }
+            .Err(e) => assert e is .NotFound,
+        }
+
+        let _ = db.exec("BEGIN;")?
+        for sql in ["SELECT v FROM w WHERE k = ?1", "SELECT v, pad FROM w WHERE k = ?1"] {
+            let probes: [OwnedVal; 6] = [
+                .Text(own_bytes(b"key_000")), .Text(own_bytes(b"key_109")), .Text(own_bytes(b"key_219")),
+                .Text(own_bytes(b"key_999")), .Null, .Int(123),
+            ]
+            for pi in 0u64..6u64 {
+                db.session.pager.fast_paths = true
+                let fast_out = fs_prepared(mut db, sql, [probes[pi].clone()])?
+                db.session.pager.fast_paths = false
+                let slow_out = fs_prepared(mut db, sql, [probes[pi].clone()])?
+                db.session.pager.fast_paths = true
+                assert fast_out == slow_out
+            }
+        }
+        let dprobes: [OwnedVal; 4] = [
+            .Text(own_bytes(b"key_000")), .Text(own_bytes(b"key_020")), .Text(own_bytes(b"key_039")), .Text(own_bytes(b"zzz")),
+        ]
+        for pi in 0u64..4u64 {
+            db.session.pager.fast_paths = true
+            let fo = fs_prepared(mut db, "SELECT v FROM wd WHERE k = ?1", [dprobes[pi].clone()])?
+            db.session.pager.fast_paths = false
+            let so = fs_prepared(mut db, "SELECT v FROM wd WHERE k = ?1", [dprobes[pi].clone()])?
+            db.session.pager.fast_paths = true
+            assert fo == so
+        }
+        assert fs_prepared(mut db, "SELECT a, b FROM wn WHERE k = ?1", [.Text(own_bytes(b"mid"))])? == "7\tok\n"
+        assert fs_prepared(mut db, "SELECT v FROM wnc WHERE k = ?1", [.Text(own_bytes(b"abc"))])? == "42\n"
+        let _ = db.exec("COMMIT;")?
+
+        let h = 0u64
+        let hdb = Database.open("/wr_fp")?
+        assert publish_db(move hdb, mut h) == ABI_OK
+        assert api_exec(h, b"BEGIN;") == ABI_OK
+        let q = api_prepare(h, b"SELECT v, pad FROM w WHERE k = ?1")?
+        let b1 = Vec<u8>.new(); bas_rec_bytes(mut b1, 1u32, ABI_TEXT, b"key_055")
+        let out = 0u32
+        assert bind_and_step_child(q, BAS_FLAG_STEP, b1.view_of(), mut out) == ABI_ROW
+        let iv = 0i64
+        assert c_bs_column_int64(q, 0, mut iv) == ABI_OK && iv == 165i64
+        assert call_child(q, .Step) == ABI_DONE
+        assert bind_and_step_child(q, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, b1.view_of(), mut out) == ABI_ROW
+        assert call_child(q, .Step) == ABI_DONE
+        assert call_child(q, .Finish) == ABI_OK
+        assert api_exec(h, b"COMMIT;") == ABI_OK
+        assert close_handle(h) == ABI_OK
+    }
+}
+
+test "WITHOUT ROWID FastPoint runs plan_rules when promoting non-text ClusterTextBin bindings" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let db = Database.open_writer("/wr_pr", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE wd(k TEXT, v INT, PRIMARY KEY(k DESC)) WITHOUT ROWID; INSERT INTO w VALUES('123', 10),('1.5', 20); INSERT INTO wd VALUES('123', 30);")?
+
+        let st_asc = db.prepare("SELECT k, v FROM w WHERE k = ?1")?
+        let r_asc: Result<(), Error> = try {
+            assert st_asc.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(false)
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
+            assert db.session.rules.defer_all
+            db.session.rules.schema_used = false
+            st_asc.bind(1, .Int(123))?
+            assert st_asc.step(mut db)? == .Row
+            assert !db.session.rules.defer_all
+            assert db.session.rules.schema_used
+            assert st_asc.column(1)? is .Int(10i64)
+            assert st_asc.step(mut db)? == .Done
+        }
+        checked_finish(move st_asc, mut db)?
+        if r_asc is .Err(e) { fail e }
+
+        let st_desc = db.prepare("SELECT k, v FROM wd WHERE k = ?1")?
+        let r_desc: Result<(), Error> = try {
+            assert st_desc.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(true)
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
+            assert db.session.rules.defer_all
+            db.session.rules.schema_used = false
+            st_desc.bind(1, .Blob(own_bytes(b"123")))?
+            assert st_desc.step(mut db)? == .Done
+            assert !db.session.rules.defer_all
+            assert db.session.rules.schema_used
+        }
+        checked_finish(move st_desc, mut db)?
+        if r_desc is .Err(e) { fail e }
+
+        let st_real = db.prepare("SELECT v FROM w WHERE k = ?1")?
+        let r_real: Result<(), Error> = try {
+            assert st_real.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(false)
+            let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
+            assert db.session.rules.defer_all
+            st_real.bind(1, .Real(1.5))?
+            assert st_real.step(mut db)? == .Row
+            assert !db.session.rules.defer_all
+            assert st_real.column(0)? is .Int(20i64)
+            assert st_real.step(mut db)? == .Done
+        }
+        checked_finish(move st_real, mut db)?
+        if r_real is .Err(e) { fail e }
+
+        assert !db.session.rules.defer_all
+    }
+}
+
+test "eval_unary SIMD upper/lower, write_spare hex, text_len_fast length, stack int, and typeof" {
+    // Mixed-case ASCII + boundary/high bytes across every scalar, 16-byte, 32-byte, and overlap-tail length.
+    let lens: [u64; 12] = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 48u64, 63u64, 64u64, 256u64]
+    let pat: [u8; 10] = [64u8, 65u8, 90u8, 91u8, 96u8, 97u8, 122u8, 123u8, 0u8, 0xc3u8]
+    for n in lens {
+        let src_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for k in 0u64..n {
+            let b: u8 = if n == 256u64 { k.to_u8() } else { pat[k % 10u64] }
+            src_b.push_byte(b)
+        }
+        let src: [u8] = src_b.view_of()
+        let lo_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let hi_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        lo_out.push_bytes(src); hi_out.push_bytes(src)
+        { let dl: [u8] = lo_out.slice_mut(0u64, n); fold_ascii_case_into(src, mut dl, false) }
+        { let dh: [u8] = hi_out.slice_mut(0u64, n); fold_ascii_case_into(src, mut dh, true) }
+        let gl: [u8] = lo_out.view_of(); let gh: [u8] = hi_out.view_of()
+        for k in 0u64..n {
+            let c: u8 = src[k]
+            let exp_l: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+            let exp_h: u8 = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+            assert gl[k] == exp_l && gh[k] == exp_h
+        }
+        if n == 256u64 {
+            let hx: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_hex_upper_bytes(src, mut hx)
+            let hs: str = hx.to_str()?
+            assert hs.len() == 512u64 && hs.starts_with("000102030405060708090A0B0C0D0E0F10") && hs.ends_with("FCFDFEFF")
+        }
+    }
+    // End-to-end SQLite semantics including nested AggText (upper(lower(...))), blob, UTF-8, NUL, i64.MIN, and NULL.
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT typeof(NULL), typeof(1), typeof(1.5), typeof('a'), typeof(x'01')")? == "null\tinteger\treal\ttext\tblob\n"
+        assert write_test_script("SELECT upper('@AZ[`az{café'), lower('@AZ[`az{CAFÉ')")? == "@AZ[`AZ{CAFé\t@az[`az{cafÉ\n"
+        assert write_test_script("SELECT upper(x'6162'), upper(NULL), lower(NULL), upper(NULL) IS NULL, lower(NULL) IS NULL")? == "AB\t\t\t1\t1\n"
+        assert write_test_script("SELECT upper(lower('0123456789ABCDEFabcdef_short')), lower(upper('0123456789012345678901234567890123456789012345678901234567890123_long_AbCd'))")? == "0123456789ABCDEFABCDEF_SHORT\t0123456789012345678901234567890123456789012345678901234567890123_long_abcd\n"
+        assert write_test_script("SELECT length('0123456789012345678901234567890123456789'), length('a' || char(0) || 'bcd'), length('café'), length(-9223372036854775808)")? == "40\t1\t4\t20\n"
+        assert write_test_script("SELECT hex(NULL), hex(x'00090A0F10FF'), hex(-42)")? == "\t00090A0F10FF\t2D3432\n"
+    }
+}
+
+test "eval_quote stack/SIMD paths, eval_zeroblob direct fill, and printf bulk pad" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT quote(NULL), quote(0), quote(-9223372036854775808), quote(x''), quote(x'000aFF')")? == "NULL\t0\t-9223372036854775808\tX''\tX'000AFF'\n"
+        // 62 B (stack boundary) and 63 B (heap boundary) plain text, embedded NUL, and doubled quotes.
+        let s62: str = "01234567890123456789012345678901234567890123456789012345678901"
+        let s63: str = "${s62}2"
+        assert write_test_script("SELECT quote('${s62}'), quote('${s63}')")? == "'${s62}'\t'${s63}'\n"
+        assert write_test_script("SELECT quote(''), quote('a''b''''c'), quote('''' || '${s62}' || '''')")? == "''\t'a''b''''c'\t'''${s62}'''\n"
+        assert write_test_script("SELECT quote('ab' || char(0) || 'cd')")? == "'ab'\n"
+        // Nested AggText (quote(quote(...))) checks alias safety against tmp.
+        assert write_test_script("SELECT quote(quote('hi'))")? == "'''hi'''\n"
+        // zeroblob direct fill: negative, 0, 1, 1000, and non-zero tmp offset via concatenation/multi-col.
+        assert write_test_script("SELECT hex(zeroblob(-5)), hex(zeroblob(0)), hex(zeroblob(3)), length(zeroblob(4096)), hex(zeroblob(2))")? == "\t\t000000\t4096\t0000\n"
+        // printf left/right/zero padding via push_repeat_byte.
+        assert write_test_script("SELECT printf('[%5d][%-5d][%05d][%6s][%-6s]', 42, 42, 42, 'hi', 'hi')")? == "[   42][42   ][00042][    hi][hi    ]\n"
+    }
+}
+
+test "eval_replace, eval_trim, sqlite_version, and randomblob fast paths preserve edge semantics" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT sqlite_version()")? == "3.55.0\n"
+        // replace: no-match (text, int->text, blob->text, embedded NUL, nested AggText), empty pat, and matched.
+        assert write_test_script("SELECT replace('hello', 'z', 'X'), replace('hello', '', 'X'), typeof(replace(123, 'z', 'X')), replace(123, 'z', 'X'), typeof(replace(x'6162', 'z', 'X')), hex(replace(x'6162', 'z', 'X'))")? == "hello\thello\ttext\t123\ttext\t6162\n"
+        assert write_test_script("SELECT hex(replace('ab' || char(0) || 'cd', 'z', 'X')), replace(upper('hello'), 'Z', 'X'), replace(trim('  hi  '), 'z', 'X'), replace('a-b-c', '-', '--'), replace('aaaa', 'a', '')")? == "6162006364\tHELLO\thi\ta--b--c\t\n"
+        let s70: str = "0123456789012345678901234567890123456789012345678901234567890123456789"
+        assert write_test_script("SELECT replace('${s70}', 'z', 'X'), replace('a' || '${s70}', 'a', 'BB')")? == "${s70}\tBB${s70}\n"
+        // trim/ltrim/rtrim: untouched, single-byte fast path (space & '0', including UTF-8 café), empty result, multi-char UTF-8 set, blob, embedded NUL.
+        assert write_test_script("SELECT trim('  hi  '), ltrim('  hi  '), rtrim('  hi  '), trim('hi'), trim('   '), trim('00café00', '0')")? == "hi\thi  \t  hi\thi\t\tcafé\n"
+        assert write_test_script("SELECT trim('ééhiéé', 'é'), trim('xy', ''), typeof(trim(x'206120')), hex(trim(x'206120')), typeof(trim(x'61')), hex(trim(' ab' || char(0) || 'cd '))")? == "hi\txy\ttext\t61\ttext\t6162006364\n"
+        assert write_test_script("SELECT trim('   ' || '${s70}' || '   '), trim(upper('  hi  '))")? == "${s70}\tHI\n"
+        // randomblob: clamped <=0 -> 1, 7 (tail), 8 (exact), 100 (mixed), 4096 (large).
+        assert write_test_script("SELECT typeof(randomblob(7)), length(randomblob(-5)), length(randomblob(0)), length(randomblob(7)), length(randomblob(8)), length(randomblob(100)), length(randomblob(4096)), length(randomblob(length('abc') || ''))")? == "blob\t1\t1\t7\t8\t100\t4096\t3\n"
+    }
+}
+
+test "SQLite scalar results: trim treats blob edges as text" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT quote(trim(x'2061')), quote(ltrim(x'')), quote(rtrim(x'c3a9', 'é'))")? == "'a'\t''\t''\n"
+        assert write_test_script("SELECT quote(ltrim(x'c3a961c3a9', 'é')), quote(rtrim(x'c3a961c3a9', x'c3a9')), quote(trim(x'e78cab61c3a9', 'é猫'))")? == "'aé'\t'éa'\t'a'\n"
+        assert write_test_script("SELECT hex(trim(x'20ff0020')), quote(trim(NULL)), quote(trim(x'61', NULL))")? == "FF00\tNULL\tNULL\n"
+        assert write_test_script("SELECT hex(rtrim(x'61c3a9', x'a9')), quote(trim(120, '0')), quote(trim(CAST(' é ' AS BLOB)))")? == "61C3\t'12'\t'é'\n"
+    }
+}
+
+test "SQLite scalar results: sign and math functions accept numeric text but reject blobs" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT quote(sign(x'31')), quote(sign(CAST('-2' AS BLOB))), quote(sign(' -2e1 ')), quote(sign('2x')), quote(sign(NULL))")? == "NULL\tNULL\t-1\tNULL\tNULL\n"
+        assert write_test_script("SELECT quote(sign(char(49, 0, 50))), quote(sin(x'31')), quote(pow(2, x'33')), quote(pow('2', 3))")? == "1\tNULL\tNULL\t8.0\n"
+    }
+}
+
+test "SQLite scalar results: replace ignores a NULL replacement only for an empty or NUL-leading pattern" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT quote(replace('ab', '', NULL)), quote(replace(42, x'', NULL)), quote(replace(x'c3a9', '', NULL))")? == "'ab'\t'42'\t'é'\n"
+        assert write_test_script("SELECT quote(replace(NULL, '', 'x')), quote(replace('ab', NULL, 'x')), quote(replace('ab', 'z', NULL))")? == "NULL\tNULL\tNULL\n"
+        assert write_test_script("SELECT hex(replace(x'610062', '', NULL)), hex(replace(x'610062', x'0062', NULL))")? == "610062\t610062\n"
+    }
+}
+
+test "SQLite scalar results: replace uses full byte lengths except for a leading NUL in the pattern" {
+    provide { std.sys.MemFs } {
+        let s = "'a' || char(0) || 'b'"
+        assert write_test_script("SELECT hex(replace($s, '', 'x')), hex(replace($s, char(0), '-')), hex(replace($s, 'x', char(0)))")? == "610062\t610062\t610062\n"
+        assert write_test_script("SELECT hex(replace($s, 'a', 'A')), hex(replace($s, 'b', 'B'))")? == "410062\t610042\n"
+        assert write_test_script("SELECT hex(replace($s, 'b', char(0) || 'c'))")? == "61000063\n"
+        assert write_test_script("SELECT hex(replace(x'61006261610062', x'610062', x'630064'))")? == "63006461630064\n"
+    }
+}
+
+test "SQLite scalar results: an UPDATE using replace preserves bytes after a NUL" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(s); INSERT INTO t VALUES (x'4869005468657265'), ('a' || char(0) || 'b'); UPDATE t SET s = replace(s, 'There', 'World')")?
+        assert write_test_script("SELECT typeof(s), hex(s) FROM t ORDER BY rowid")? == "text\t486900576F726C64\ntext\t610062\n"
+    }
+}
+
+test "SQLite scalar results: printf and format preserve the prefix before an incomplete conversion" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("SELECT quote(printf('abc%')), quote(printf('abc%5')), quote(printf('abc%kd'))")? == "'abc%'\t'abc'\t'abc'\n"
+        assert write_test_script("SELECT quote(format('%%%')), quote(format('%s%.*', 'é', 2)), quote(printf('%d:%k tail', 7))")? == "'%%'\t'é'\t'7:'\n"
+        assert write_test_script("SELECT quote(printf('%')), quote(printf('%5')), quote(format('%k')), quote(format(NULL))")? == "'%'\t''\t''\tNULL\n"
+        assert write_test_script("SELECT hex(printf('a%cb', NULL))")? == "610062\n"
+        assert write_test_script("SELECT quote(printf('x%!', 2)), quote(format('x%ll')), quote(printf('x%hd', 7)), quote(printf('x%lld', 7)), quote(printf('%3%:%d', 7))")? == "'x'\t'x'\t'x'\t'x7'\t'  %:7'\n"
+    }
+}
+
+test "eval_substr and eval_instr SIMD find_non_ascii paths preserve UTF-8, NUL, blob, and zero-copy semantics" {
+    provide { std.sys.MemFs } {
+        // Empty, ASCII short & long (> 256 B), negative start/length, out-of-range, identity return, int/blob, embedded NUL.
+        assert write_test_script("SELECT substr('', 1, 5), substr('hello', 2, 0), substr('hello', 1), substr('hello', 1, 5), substr('hello', -3, 2), substr('hello', 4, -2), substr('hello', 99)")? == "\t\thello\thello\tll\tel\t\n"
+        assert write_test_script("SELECT typeof(substr(12345, 2, 3)), substr(12345, 2, 3), typeof(substr(x'6162c3a9', 2, 2)), hex(substr(x'6162c3a9', 2, 2)), substr('ab' || char(0) || 'cd', 1), substr(upper('hello'), 1)")? == "text\t234\tblob\t62C3\tab\tHELLO\n"
+        assert write_test_script("SELECT typeof(substr(12345, 1)), typeof(substr(1.25, 1)), typeof(substr(x'6162c3a9', 1)), hex(substr(x'6162c3a9', 1)), substr(upper('hello'), 2, 3)")? == "text\ttext\tblob\t6162C3A9\tELL\n"
+        // Malformed UTF-8 distinguishes utf8_step (substr counts stray continuation) from utf8_noncont_count (instr skips it).
+        assert write_test_script("SELECT substr(CAST(x'418042' AS TEXT), 3, 1), instr(CAST(x'418042' AS TEXT), 'B')")? == "B\t2\n"
+        // Mixed ASCII + multi-byte UTF-8 (2-, 3-, and 4-byte scalars), short, offset 40, and > 256-byte ASCII.
+        assert write_test_script("SELECT substr('café', 3, 2), substr('café', -2, 2), substr('aéb🔥c中d', 2, 4), substr('aéb🔥c中d', 4, 3), substr('ééé', 2, 1)")? == "fé\tfé\téb🔥c\t🔥c中\té\n"
+        let pad: str = "0123456789012345678901234567890123456789"
+        let p280: str = "${pad}${pad}${pad}${pad}${pad}${pad}${pad}"
+        assert write_test_script("SELECT substr('${pad}é${pad}', 40, 3), substr('${pad}é${pad}', 41, 1), substr('${pad}${pad}', 79, 2), substr('${p280}', 279, 2), substr('${p280}é', 281, 1)")? == "9é0\té\t89\t89\té\n"
+        // instr on ASCII, multi-byte UTF-8 prefix, empty needle, missing, and blob.
+        assert write_test_script("SELECT instr('hello', ''), instr('hello', 'll'), instr('hello', 'z'), instr('café!', '!'), instr('${pad}🔥xyz', 'xyz'), instr(x'00c3a901', x'01')")? == "1\t3\t0\t5\t42\t4\n"
+        // printf %!s uses utf8_noncont_count for character width.
+        assert write_test_script("SELECT printf('[%!5s][%!5s]', 'café', 'hi')")? == "[ café][   hi]\n"
+    }
+}
+
+/// Whether the clocked `Query` caches `want` as the default literal for `col`.
+priv fn clocked_default_eq(q: Query, col: u32, want: [u8]) -> bool {
+    for i in 0..q.defaults.len() {
+        if q.defaults[i].col == col {
+            match q.defaults[i].val {
+                .LitText { off, len } => {
+                    let o: u64 = off.to_u64()
+                    let n: u64 = len.to_u64()
+                    if o + n > q.lits.len() { return false }
+                    return q.lits.view_of()[o..(o + n)].eq(want)
+                }
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+test "pull_next_clocked caches cloned Query across rows, refreshes on clock change, and clears on reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let t1: i64 = 1704164645i64 * 1_000_000_000i64
+        let t2: i64 = t1 + 3600i64 * 1_000_000_000i64
+        db.set_clock_wall_ns(t1)
+        let _ = db.exec("CREATE TABLE clk(id INTEGER PRIMARY KEY); ALTER TABLE clk ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk(id) VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12);")?
+        let st = db.prepare("SELECT id, ts FROM clk")?
+        let run = try {
+            assert st.step(mut db)? == .Row
+            assert integer_cell(st.column(0)?)? == 1
+            assert st.column(1)? is .Text(a) && a.view_of().eq(b"2024-01-02 03:04:05")
+            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
+            assert db.session.frame[0].clocked_query[0].sql.now_ns == t1
+            assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 03:04:05")
+            let a0 = std.perf.heap_allocs()
+            for i in 2i64..13 {
+                assert st.step(mut db)? == .Row
+                assert integer_cell(st.column(0)?)? == i
+                assert st.column(1)? is .Text(b) && b.view_of().eq(b"2024-01-02 03:04:05")
+                assert db.session.frame[0].clocked_query.len() == 1
+            }
+            // <= 4 allocs/row for owned Text cell; a full Query clone would exceed this per row.
+            assert std.perf.heap_allocs() - a0 <= 44u64
+            assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 03:04:05")
+            assert st.step(mut db)? == .Done
+            assert db.session.frame[0].clocked_query.len() == 0
+            // Completion already dropped the cache; post-completion reset keeps it empty, and mid-scan reset drops it too.
+            st.reset(mut db)?
+            assert db.session.frame[0].clocked_query.len() == 0
+            assert st.step(mut db)? == .Row
+            assert integer_cell(st.column(0)?)? == 1
+            assert db.session.frame[0].clocked_query.len() == 1
+            assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 03:04:05")
+            // Mid-scan clock change refreshes the cached Query defaults in place.
+            st.clock = .Some(SqlClock { now_ns: t2, now_set: true, zone_offset_s: 0 })
+            let a_ref = std.perf.heap_allocs()
+            assert st.step(mut db)? == .Row
+            assert integer_cell(st.column(0)?)? == 2
+            assert st.column(1)? is .Text(c) && c.view_of().eq(b"2024-01-02 03:04:05")
+            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
+            assert db.session.frame[0].clocked_query[0].sql.now_ns == t2
+            assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 04:04:05")
+            // Refresh allocates one timestamp string; row 2's stored Text is one cell; no Query clone.
+            assert std.perf.heap_allocs() - a_ref <= 8u64
+            // Mid-scan reset drops the cache; the same statement prepared at t1 then picks up t2.
+            st.reset(mut db)?
+            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
+            db.set_clock_wall_ns(t2)
+            assert st.step(mut db)? == .Row
+            assert integer_cell(st.column(0)?)? == 1
+            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
+            assert db.session.frame[0].clocked_query[0].sql.now_ns == t2
+            assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 04:04:05")
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
+        // Unreferenced clock-default column skips pull_next_clocked, including non-bare exprs.
+        for sql in ["SELECT id FROM clk", "SELECT id + 0 FROM clk"] {
+            let plain_ids = db.prepare(sql)?
+            let plain_run = try {
+                for i in 1i64..13 {
+                    assert plain_ids.step(mut db)? == .Row
+                    assert integer_cell(plain_ids.column(0)?)? == i
+                    assert db.session.frame[0].clocked_query.len() == 0
+                }
+                assert plain_ids.step(mut db)? == .Done
+            }
+            checked_finish(move plain_ids, mut db)?
+            if plain_run is .Err(e) { fail e }
+        }
+        // A scalar-only projection referencing ts enters pull_next_clocked and reuses one clone.
+        let ids = db.prepare("SELECT id FROM clk WHERE ts IS NOT NULL")?
+        let ids_run = try {
+            assert ids.step(mut db)? == .Row
+            assert integer_cell(ids.column(0)?)? == 1
+            assert db.session.frame.len() == 1
+            assert db.session.frame[0].clocked_query.len() == 1
+            let a1 = std.perf.heap_allocs()
+            for i in 2i64..13 {
+                assert ids.step(mut db)? == .Row
+                assert integer_cell(ids.column(0)?)? == i
+                assert db.session.frame[0].clocked_query.len() == 1
+            }
+            assert std.perf.heap_allocs() == a1
+            assert ids.step(mut db)? == .Done
+            assert db.session.frame[0].clocked_query.len() == 0
+        }
+        checked_finish(move ids, mut db)?
+        if ids_run is .Err(e) { fail e }
+        // A second table prepared at a later clock never reuses the first table's cached Query.
+        db.set_clock_wall_ns(t2)
+        let _ = db.exec("CREATE TABLE clk2(id INTEGER PRIMARY KEY); ALTER TABLE clk2 ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk2(id) VALUES(1),(2);")?
+        assert fs_prepared(mut db, "SELECT id, ts FROM clk2", [])? == "1\t2024-01-02 04:04:05\n2\t2024-01-02 04:04:05\n"
+        assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
+    }
+}
+
+test "fill_range_buf2_slices and decode_local_int2 pin need_end, varint, and page-tail boundaries" {
+    let sent = -999_999i64
+    // Main leaf page (u=128): slot 0 is skipped by start=1; slots 1..3 are A, B, C.
+    let pg: Vec<u8> = Vec.filled(128u64, 0xeeu8)
+    pg[0] = 0xffu8; pg[1] = 0xffu8
+    pg[2] = 0u8; pg[3] = 16u8
+    pg[4] = 0u8; pg[5] = 32u8
+    pg[6] = 0u8; pg[7] = 112u8
+    // Row A: 1-byte rowid 42, [5,0,1,2,4], total 12, warms Int2HdrCache.
+    pg[16] = 12u8; pg[17] = 42u8
+    pg[18] = 5u8; pg[19] = 0u8; pg[20] = 1u8; pg[21] = 2u8; pg[22] = 4u8
+    pg[23] = 0x11u8; pg[24] = 0xffu8; pg[25] = 0xfeu8
+    pg[26] = 0x00u8; pg[27] = 0x12u8; pg[28] = 0xd6u8; pg[29] = 0x87u8
+    // Row B: 2-byte varint rowid 133, same header shape (cache hit).
+    pg[32] = 12u8; pg[33] = 0x81u8; pg[34] = 0x05u8
+    pg[35] = 5u8; pg[36] = 0u8; pg[37] = 1u8; pg[38] = 2u8; pg[39] = 4u8
+    pg[40] = 0x11u8; pg[41] = 0xffu8; pg[42] = 0xfeu8
+    pg[43] = 0x00u8; pg[44] = 0x12u8; pg[45] = 0xd6u8; pg[46] = 0x87u8
+    // Row C: 3-byte varint rowid 16386 flush to u=128 (u-body=12 < need_end=16).
+    pg[112] = 12u8; pg[113] = 0x81u8; pg[114] = 0x80u8; pg[115] = 0x02u8
+    pg[116] = 5u8; pg[117] = 0u8; pg[118] = 1u8; pg[119] = 2u8; pg[120] = 4u8
+    pg[121] = 0x11u8; pg[122] = 0xffu8; pg[123] = 0xfeu8
+    pg[124] = 0x00u8; pg[125] = 0x12u8; pg[126] = 0xd6u8; pg[127] = 0x87u8
+
+    // Direct guards return 0 without touching sentinels.
+    let gv: Vec<i64> = Vec.filled(16u64, sent)
+    let gi: Vec<i64> = Vec.filled(2u64, sent)
+    assert fill_range_buf2_slices(pg.view_of(), 0u64, 1u64, 3u64, 2u8, 3u8, 4u64, mut gv.view_of_mut(), mut gi.view_of_mut()) == 0u32
+    let gv3: Vec<i64> = Vec.filled(3u64, sent)
+    assert fill_range_buf2_slices(pg.view_of(), 0u64, 1u64, 2u64, 2u8, 3u8, 4u64, mut gv3.view_of_mut(), mut gi.view_of_mut()) == 0u32
+    let gp: Vec<u8> = Vec.filled(8u64, 0xeeu8)
+    assert fill_range_buf2_slices(gp.view_of(), 5u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut gv.view_of_mut(), mut gi.view_of_mut()) == 0u32
+    assert fill_range_buf2_slices(pg.view_of(), 0u64, 1u64, 0u64, 2u8, 3u8, 4u64, mut gv.view_of_mut(), mut gi.view_of_mut()) == 0u32
+    assert gv[0] == sent && gv[1] == sent && gv[2] == sent && gv[3] == sent
+    assert gv3[0] == sent && gv3[1] == sent && gv3[2] == sent
+    assert gi[0] == sent && gi[1] == sent
+
+    // Multi-row decode: A warms the cache, B hits, C hits via fast_page_int_short.
+    let vals: Vec<i64> = Vec.filled(16u64, sent)
+    let ids: Vec<i64> = Vec.filled(8u64, sent)
+    assert fill_range_buf2_slices(pg.view_of(), 0u64, 1u64, 3u64, 2u8, 3u8, 4u64, mut vals.view_of_mut(), mut ids.view_of_mut()) == 3u32
+    assert vals[0] == -2i64 && vals[1] == 1_234_567i64
+    assert vals[2] == -2i64 && vals[3] == 1_234_567i64
+    assert vals[4] == -2i64 && vals[5] == 1_234_567i64
+    assert ids[0] == 42i64 && ids[1] == 133i64 && ids[2] == 16_386i64
+    for k in 6u64..16u64 { assert vals[k] == sent }
+    for k in 3u64..8u64 { assert ids[k] == sent }
+
+    // Row D: tiny total=5 record flush at u=64 (u-body=5 < 8, uncached miss).
+    let dp: Vec<u8> = Vec.filled(64u64, 0xeeu8)
+    dp[2] = 0u8; dp[3] = 57u8
+    dp[57] = 5u8; dp[58] = 7u8
+    dp[59] = 5u8; dp[60] = 0u8; dp[61] = 8u8; dp[62] = 8u8; dp[63] = 9u8
+    let dv: Vec<i64> = Vec.filled(4u64, sent)
+    let di: Vec<i64> = Vec.filled(2u64, sent)
+    assert fill_range_buf2_slices(dp.view_of(), 0u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut dv.view_of_mut(), mut di.view_of_mut()) == 1u32
+    assert dv[0] == 0i64 && dv[1] == 1i64 && di[0] == 7i64
+    assert dv[2] == sent && dv[3] == sent && di[1] == sent
+
+    // RANGE_ROWID + 2-byte varint rowid 133 with 1-byte payload 42 (s1=2).
+    let rp: Vec<u8> = Vec.filled(40u64, 0u8)
+    rp[2] = 0u8; rp[3] = 16u8
+    rp[16] = 6u8; rp[17] = 0x81u8; rp[18] = 0x05u8
+    rp[19] = 4u8; rp[20] = 0u8; rp[21] = 1u8; rp[22] = 1u8; rp[23] = 0x11u8; rp[24] = 0x2au8
+    let rv: Vec<i64> = Vec.filled(2u64, sent)
+    let ri: Vec<i64> = Vec.filled(1u64, sent)
+    assert fill_range_buf2_slices(rp.view_of(), 0u64, 1u64, 1u64, RANGE_ROWID, 2u8, 3u64, mut rv.view_of_mut(), mut ri.view_of_mut()) == 1u32
+    assert rv[0] == 133i64 && rv[1] == 42i64 && ri[0] == 133i64
+
+    // Stop rows: each returns 0 and leaves sentinels untouched.
+    let sv: Vec<i64> = Vec.filled(4u64, sent)
+    let si: Vec<i64> = Vec.filled(2u64, sent)
+    let stp: Vec<u8> = Vec.filled(32u64, 0u8)
+    stp[2] = 0u8; stp[3] = 13u8
+    assert fill_range_buf2_slices(stp.view_of()[0u64..16u64], 0u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut sv.view_of_mut(), mut si.view_of_mut()) == 0u32
+    stp[2] = 0u8; stp[3] = 8u8; stp[8] = 0u8
+    assert fill_range_buf2_slices(stp.view_of(), 0u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut sv.view_of_mut(), mut si.view_of_mut()) == 0u32
+    stp[8] = 0x80u8
+    assert fill_range_buf2_slices(stp.view_of(), 0u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut sv.view_of_mut(), mut si.view_of_mut()) == 0u32
+    stp[8] = 12u8; stp[9] = 0x81u8; stp[10] = 0x81u8; stp[11] = 0x81u8; stp[12] = 0x01u8
+    assert fill_range_buf2_slices(stp.view_of(), 0u64, 1u64, 1u64, 2u8, 3u8, 4u64, mut sv.view_of_mut(), mut si.view_of_mut()) == 0u32
+    stp[8] = 12u8; stp[9] = 5u8
+    stp[10] = 5u8; stp[11] = 0u8; stp[12] = 1u8; stp[13] = 2u8; stp[14] = 4u8
+    stp[15] = 0x11u8; stp[16] = 0xffu8; stp[17] = 0xfeu8
+    stp[18] = 0x00u8; stp[19] = 0x12u8; stp[20] = 0xd6u8; stp[21] = 0x87u8
+    assert fill_range_buf2_slices(stp.view_of(), 0u64, 1u64, 1u64, 0u8, 2u8, 3u64, mut sv.view_of_mut(), mut si.view_of_mut()) == 0u32
+    assert sv[0] == sent && sv[1] == sent && sv[2] == sent && sv[3] == sent
+    assert si[0] == sent && si[1] == sent
+
+    // decode_local_int2 exact need_end boundary: need_end=16, short at u=15, int8 at u=16.
+    let ep: Vec<u8> = Vec.filled(32u64, 0xeeu8)
+    ep[0] = 5u8; ep[1] = 0u8; ep[2] = 1u8; ep[3] = 2u8; ep[4] = 4u8
+    ep[5] = 0x11u8; ep[6] = 0xffu8; ep[7] = 0xfeu8
+    ep[8] = 0x00u8; ep[9] = 0x12u8; ep[10] = 0xd6u8; ep[11] = 0x87u8
+    let hc = Int2HdrCache {}
+    let ev0 = 0i64
+    let ev1 = 0i64
+    assert decode_local_int2(ep.view_of(), 20u64, 0u64, 12u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut ev0, mut ev1)
+    assert ev0 == -2i64 && ev1 == 1_234_567i64
+    let ek = hdr_cache_key(std.bytes.load_u64_le(ep.view_of(), 0u64))
+    let es = hdr_cache_slot(ek)
+    assert ek != 0u64 && hc.keys[es] == ek && (hc.meta[es] >> 40) == 16u64
+    ev0 = 777i64; ev1 = -888i64
+    assert decode_local_int2(ep.view_of()[0u64..15u64], 15u64, 0u64, 12u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut ev0, mut ev1)
+    assert ev0 == -2i64 && ev1 == 1_234_567i64
+    ev0 = 777i64; ev1 = -888i64
+    assert decode_local_int2(ep.view_of()[0u64..16u64], 16u64, 0u64, 12u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut ev0, mut ev1)
+    assert ev0 == -2i64 && ev1 == 1_234_567i64
+
+    // hdr_tail_matches=false corrupt tail suppresses cache fill while still decoding.
+    let cor: Vec<u8> = Vec.filled(24u64, 0xeeu8)
+    cor[0] = 5u8; cor[1] = 1u8; cor[2] = 1u8; cor[3] = 0u8; cor[4] = 0u8
+    cor[5] = 0x11u8; cor[6] = 0xfeu8
+    assert !hdr_tail_matches(cor.view_of(), 0u64, 10u64, 5u64, 3u64, 7u64)
+    let hcc = Int2HdrCache {}
+    let ck = hdr_cache_key(std.bytes.load_u64_le(cor.view_of(), 0u64))
+    let cs = hdr_cache_slot(ck)
+    let cv0 = 777i64
+    let cv1 = -888i64
+    assert decode_local_int2(cor.view_of(), 24u64, 0u64, 10u64, 7i64, 0u8, 1u8, 2u64, mut hcc, mut cv0, mut cv1)
+    assert cv0 == 17i64 && cv1 == -2i64
+    assert ck != 0u64 && hcc.keys[cs] == 0u64 && hcc.meta[cs] == 0u64
+    for sk in 0u64..8u64 { assert hcc.keys[sk] == 0u64 }
+}
+
+test "fast_agg singleton rowid range validates interior sibling child pointers like scan_point" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE sb(id INTEGER PRIMARY KEY, pad TEXT)")?
+        let _ = write_test_script(fs_fill("sb", 80))?
+        let _ = write_test_script("UPDATE sb SET pad = hex(zeroblob(150))")?
+        let sql = "SELECT COUNT(*), SUM(id) FROM sb WHERE id = 1"
+        assert fs_route(sql)? == "done"
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            assert fs_query_mode(mut db, true, sql)? == "1\t1\n"
+            assert fs_query_mode(mut db, false, sql)? == "1\t1\n"
+        }
+        let root: u32 = 0
+        let page_size: u64 = 0
+        {
+            let p: Pager = Pager.open("/db")?
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("sb") else { Pager.close(move p); fail Error.NotFound }
+            root = s.tables[ti].root
+            page_size = p.pool.geometry.size
+            Pager.close(move p)
+        }
+        let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { e => fail Error.Io }
+        assert root >= 2
+        let rbase: u64 = (root.to_u64() - 1u64) * page_size
+        assert file[rbase] == PAGE_INTERIOR_TABLE
+        let count: u64 = (file[rbase + 3].to_u64() << 8) | file[rbase + 4].to_u64()
+        assert count >= 2
+        let c1ptr: u64 = (file[rbase + 14].to_u64() << 8) | file[rbase + 15].to_u64()
+        let c1off: u64 = rbase + c1ptr
+        file[c1off] = 0u8
+        file[c1off + 1] = 0u8
+        file[c1off + 2] = 0u8
+        file[c1off + 3] = 1u8
+        try { std.sys.Fs.write("/db", file)? } catch { e => fail Error.Io }
+        for fast in [true, false] {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            assert (try fs_query_mode(mut db, fast, sql)) is .Err(.Corrupt)
+        }
+    }
+}
+test "fast_topk singleton rowid range matches scan_point on corrupt interior sibling and leaf extent overlap" {
+    // 1. Corrupt interior sibling child pointer (c1 -> page 1): covers unbounded General and
+    // IntOnly ORDER BY (deliver_flat, no fast_materialize re-seek), LIMIT 1 OFFSET 1 (no winner
+    // fetched), and LIMIT 1 as control.
+    provide { std.sys.MemFs } {
+        // Include a non-rowid integer column `k` so `ORDER BY k` stays in `q.order` (IntOnly)
+        // instead of folding into `q.row_order` like `ORDER BY id`.
+        let _ = write_test_script("CREATE TABLE sb(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")?
+        let _ = write_test_script(fs_fill("sb", 80))?
+        let _ = write_test_script("UPDATE sb SET k = id, pad = hex(zeroblob(150))")?
+        let queries: Vec<str> = [
+            "SELECT pad FROM sb WHERE id = 1 ORDER BY pad",
+            "SELECT id FROM sb WHERE id = 1 ORDER BY k",
+            "SELECT pad FROM sb WHERE id = 1 ORDER BY pad LIMIT 1 OFFSET 1",
+            "SELECT pad FROM sb WHERE id = 1 ORDER BY pad LIMIT 1",
+        ]
+        assert b7_route("SELECT pad FROM sb ORDER BY pad")? == "topk"
+        assert b7_route("SELECT id FROM sb ORDER BY k")? == "topk"
+        for q in queries { assert b7_route(q)? == "generic" }
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for q in queries {
+                assert fs_query_mode(mut db, true, q)? == fs_query_mode(mut db, false, q)?
+            }
+            assert fs_query_mode(mut db, true, queries[1])? == "1\n"
+            assert fs_query_mode(mut db, true, queries[2])? == ""
+        }
+        let root: u32 = 0
+        let page_size: u64 = 0
+        {
+            let p: Pager = Pager.open("/db")?
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("sb") else { Pager.close(move p); fail Error.NotFound }
+            root = s.tables[ti].root
+            page_size = p.pool.geometry.size
+            Pager.close(move p)
+        }
+        let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { e => fail Error.Io }
+        assert root >= 2
+        let rbase: u64 = (root.to_u64() - 1u64) * page_size
+        assert file[rbase] == PAGE_INTERIOR_TABLE
+        let count: u64 = (file[rbase + 3].to_u64() << 8) | file[rbase + 4].to_u64()
+        assert count >= 2
+        let c1ptr: u64 = (file[rbase + 14].to_u64() << 8) | file[rbase + 15].to_u64()
+        let c1off: u64 = rbase + c1ptr
+        file[c1off] = 0u8
+        file[c1off + 1] = 0u8
+        file[c1off + 2] = 0u8
+        file[c1off + 3] = 1u8
+        try { std.sys.Fs.write("/db", file)? } catch { e => fail Error.Io }
+        for fast in [true, false] {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for q in queries {
+                assert (try fs_query_mode(mut db, fast, q)) is .Err(.Corrupt)
+            }
+        }
+    }
+
+    // 2. Landing-leaf freeblock overlapping an unvisited sibling cell (id = 4): passes
+    // page_layout's basic freeblock chain checks, yet seek_cell's extent walk rejects it.
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE lf(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")?
+        let _ = write_test_script(fs_fill("lf", 4))?
+        let _ = write_test_script("UPDATE lf SET k = id, pad = hex(zeroblob(40))")?
+        let queries: Vec<str> = [
+            "SELECT pad FROM lf WHERE id = 1 ORDER BY pad",
+            "SELECT id FROM lf WHERE id = 1 ORDER BY k",
+            "SELECT pad FROM lf WHERE id = 1 ORDER BY pad LIMIT 1 OFFSET 1",
+            "SELECT pad FROM lf WHERE id = 1 ORDER BY pad LIMIT 1",
+        ]
+        assert b7_route("SELECT pad FROM lf ORDER BY pad")? == "topk"
+        assert b7_route("SELECT id FROM lf ORDER BY k")? == "topk"
+        for q in queries { assert b7_route(q)? == "generic" }
+        {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for q in queries {
+                assert fs_query_mode(mut db, true, q)? == fs_query_mode(mut db, false, q)?
+            }
+        }
+        let root: u32 = 0
+        let page_size: u64 = 0
+        {
+            let p: Pager = Pager.open("/db")?
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("lf") else { Pager.close(move p); fail Error.NotFound }
+            root = s.tables[ti].root
+            page_size = p.pool.geometry.size
+            Pager.close(move p)
+        }
+        let file: Vec<u8> = try { std.sys.Fs.read("/db")? } catch { e => fail Error.Io }
+        assert root >= 2
+        let rbase: u64 = (root.to_u64() - 1u64) * page_size
+        assert file[rbase] == PAGE_LEAF_TABLE
+        let count: u64 = (file[rbase + 3].to_u64() << 8) | file[rbase + 4].to_u64()
+        assert count == 4
+        let content: u64 = (file[rbase + 5].to_u64() << 8) | file[rbase + 6].to_u64()
+        // Cell index 3 holds id = 4 (80-byte hex payload); plant a valid 4-byte freeblock inside it.
+        let c3ptr: u64 = (file[rbase + 14].to_u64() << 8) | file[rbase + 15].to_u64()
+        let fb: u64 = c3ptr + 20u64
+        assert fb >= content && fb + 4u64 <= page_size
+        file[rbase + 1] = ((fb >> 8) & 0xffu64).to_u8()
+        file[rbase + 2] = (fb & 0xffu64).to_u8()
+        file[rbase + fb] = 0u8
+        file[rbase + fb + 1] = 0u8
+        file[rbase + fb + 2] = 0u8
+        file[rbase + fb + 3] = 4u8
+        assert (try page_layout(file.view_range(rbase, rbase + page_size), 0)).is_ok()
+        try { std.sys.Fs.write("/db", file)? } catch { e => fail Error.Io }
+        for fast in [true, false] {
+            let db = Database.open("/db")?
+            defer Database.close(move db)
+            for q in queries {
+                assert (try fs_query_mode(mut db, fast, q)) is .Err(.Corrupt)
+            }
+        }
+    }
+}
+
+test "point_cells_fast decodes all integer serial widths across the 8-byte payload boundary" {
+    let f1 = [PointField.Rowid; 8]
+    f1[0] = .Stored { slot: 0u64, affinity: .Integer }
+    let p1 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 1u64, need: 1u64, fields: f1 }
+    let cells: Vec<OwnedVal> = []
+
+    // Single-column exact-length records spanning plen = 2..=6 (< 8, page_int fallback),
+    // plen = 8 (exact fast_page_int_short threshold, tail-aligned 6-byte int at off = 2),
+    // and plen = 10 (8-byte int at off = 2 == plen - 8, fast_page_int8 branch).
+    let single: [([u8], i64); 15] = [
+        (b"\x02\x08", 0i64),
+        (b"\x02\x09", 1i64),
+        (b"\x02\x01\x80", -128i64),
+        (b"\x02\x01\xff", -1i64),
+        (b"\x02\x01\x7f", 127i64),
+        (b"\x02\x02\x80\x00", -32_768i64),
+        (b"\x02\x02\x7f\xff", 32_767i64),
+        (b"\x02\x03\x80\x00\x00", -8_388_608i64),
+        (b"\x02\x03\x7f\xff\xff", 8_388_607i64),
+        (b"\x02\x04\x80\x00\x00\x00", -2_147_483_648i64),
+        (b"\x02\x04\x7f\xff\xff\xff", 2_147_483_647i64),
+        (b"\x02\x05\x80\x00\x00\x00\x00\x00", -140_737_488_355_328i64),
+        (b"\x02\x05\x7f\xff\xff\xff\xff\xff", 140_737_488_355_327i64),
+        (b"\x02\x06\x80\x00\x00\x00\x00\x00\x00\x00", std.i64.MIN),
+        (b"\x02\x06\x7f\xff\xff\xff\xff\xff\xff\xff", std.i64.MAX),
+    ]
+    for (rec, want) in single {
+        cells.clear()
+        assert point_cells_fast(p1, rec, 1i64, mut cells)?
+        assert cells.len() == 1u64
+        assert cells[0] is .Int(v) && v == want
+    }
+
+    // Real affinity promotion on the plen < 8 fallback (plen = 3).
+    let fr = [PointField.Rowid; 8]
+    fr[0] = .Stored { slot: 0u64, affinity: .Real }
+    let pr = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 1u64, need: 1u64, fields: fr }
+    cells.clear()
+    assert point_cells_fast(pr, b"\x02\x01\xfc", 1i64, mut cells)?
+    assert cells.len() == 1u64
+    assert cells[0] is .Real(r) && r == -4.0
+
+    // Exact plen = 7 (below threshold) and plen = 8 (at threshold, max tail shift off = 7).
+    let f2 = [PointField.Rowid; 8]
+    f2[0] = .Stored { slot: 0u64, affinity: .Integer }
+    f2[1] = .Stored { slot: 1u64, affinity: .Integer }
+    let p2 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 2u64, need: 2u64, fields: f2 }
+    let rec7: [u8] = b"\x03\x01\x03\xfe\xff\xff\xfd"
+    assert rec7.len() == 7u64
+    cells.clear()
+    assert point_cells_fast(p2, rec7, 1i64, mut cells)?
+    assert cells.len() == 2u64
+    assert cells[0] is .Int(a7) && a7 == -2i64
+    assert cells[1] is .Int(b7) && b7 == -3i64
+
+    let rec8: [u8] = b"\x03\x04\x01\x12\x34\x56\x78\x80"
+    assert rec8.len() == 8u64
+    cells.clear()
+    assert point_cells_fast(p2, rec8, 1i64, mut cells)?
+    assert cells.len() == 2u64
+    assert cells[0] is .Int(a8) && a8 == 0x1234_5678i64
+    assert cells[1] is .Int(b8) && b8 == -128i64
+
+    // plen = 13 (base = 5): 4-byte int decoded with an 8-byte load at off = 4,
+    // plus tail-aligned 3-byte (off = 8) and 2-byte with Real affinity (off = 11).
+    let f3 = [PointField.Rowid; 8]
+    f3[0] = .Stored { slot: 0u64, affinity: .Integer }
+    f3[1] = .Stored { slot: 1u64, affinity: .Integer }
+    f3[2] = .Stored { slot: 2u64, affinity: .Real }
+    let p3 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 3u64, need: 3u64, fields: f3 }
+    let rec13: [u8] = b"\x04\x04\x03\x02\xff\xff\xff\xec\xff\xff\xf6\xff\xfb"
+    assert rec13.len() == 13u64
+    cells.clear()
+    assert point_cells_fast(p3, rec13, 1i64, mut cells)?
+    assert cells.len() == 3u64
+    assert cells[0] is .Int(a13) && a13 == -20i64
+    assert cells[1] is .Int(b13) && b13 == -10i64
+    assert cells[2] is .Real(c13) && c13 == -5.0
+
+    // plen = 16 (base = 8): 1-byte (off = 6) and 3-byte (off = 7) ints decoded with
+    // 8-byte loads, inline 0/1, and tail-aligned 6-byte (off = 10).
+    let f5 = [PointField.Rowid; 8]
+    for i in 0..5u64 { f5[i] = .Stored { slot: i, affinity: .Integer } }
+    let p5 = FastPoint { slot: 0u32, root: 2u32, table: 0u64, budget: 1024u64, count: 5u64, need: 5u64, fields: f5 }
+    let rec16: [u8] = b"\x06\x01\x08\x09\x03\x05\xfb\xfe\xdc\xba\xff\xff\xff\xff\xff\xf9"
+    assert rec16.len() == 16u64
+    cells.clear()
+    assert point_cells_fast(p5, rec16, 1i64, mut cells)?
+    assert cells.len() == 5u64
+    assert cells[0] is .Int(v0) && v0 == -5i64
+    assert cells[1] is .Int(v1) && v1 == 0i64
+    assert cells[2] is .Int(v2) && v2 == 1i64
+    assert cells[3] is .Int(v3) && v3 == -74_566i64
+    assert cells[4] is .Int(v4) && v4 == -7i64
+}

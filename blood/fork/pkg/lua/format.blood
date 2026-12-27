@@ -1,0 +1,941 @@
+/// Lua 5.1 number parsing (`tonumber`), number formatting (`%.14g`), and `string.format`.
+namespace lua
+
+/// Maximum exact significant decimal digits of any finite IEEE-754 binary64 value.
+/// `2^-1074` (`5e-324`) has 751 exact significant digits and the widest finite values
+/// (such as `(2^52 + 1) * 2^-1074`) have 767; every digit past 768 is guaranteed to be zero.
+priv const MAX_SIGNIFICANT_DIGITS: u64 = 768
+priv const MAX_FORMAT_FLAGS: u64 = 5
+priv const MAX_FORMAT_WIDTH_DIGITS: u64 = 6
+priv const MAX_FORMAT_WIDTH: u64 = 100_000
+
+@derive(Copy, Eq)
+priv enum HexCase {
+    Lower
+    Upper
+}
+
+@derive(Copy, Eq)
+priv enum AltForm {
+    Plain
+    Alternate
+}
+
+@derive(Copy, Eq)
+priv enum PadAlign {
+    Left
+    RightSpace
+    RightZero
+}
+
+@derive(Copy, Eq)
+priv enum FloatStyle {
+    Fixed
+    General
+}
+
+@derive(Copy)
+priv struct FloatFmt {
+    pub upper: bool
+    pub alt: bool
+    pub strip_zeros: bool
+}
+
+/// Trims ASCII whitespace via `std.bytes.trim_ascii` (space and bytes 9 through 13,
+/// including vertical tab and form feed), strips one optional leading `+` or `-`, and
+/// returns `(negative, rest)` with non-empty `rest`, or `.None` when blank or sign-only.
+priv fn trim_signed(bytes: [u8]) -> Option<(bool, [u8])> {
+    let trimmed = bytes.trim_ascii()
+    if trimmed.is_empty() { return .None }
+    let negative = trimmed[0] == '-'
+    let start = if negative || trimmed[0] == '+' { 1 } else { 0 }
+    if start == trimmed.len() { return .None }
+    .Some((negative, trimmed[start..trimmed.len()]))
+}
+
+priv fn parse_lua_num(bs: [u8]) -> Option<f64> {
+    let .Some((negative, rest)) = trim_signed(bs) else { return .None }
+    let .Some((value, next_index)) = scan_lua_num(rest, 0, rest.len()) else { return .None }
+    if next_index != rest.len() { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+/// Round a non-zero unsigned integer in `limb_count` little-endian `u32` limbs
+/// (`3..=32`, top limb non-zero, so `65..=1024` bits) to IEEE-754 binary64, ties to even.
+priv fn limbs_to_f64(limbs: [u32], limb_count: u64) -> f64 {
+    let top_index = limb_count - 1
+    let top_bits = 64 - limbs[top_index].to_u64().leading_zeros()
+    let bit_length = top_index * 32 + top_bits
+    let shift_bottom = bit_length - 53
+    let word_index = shift_bottom >> 5
+    let bit_offset = shift_bottom & 31
+    let low = limbs[word_index].to_u64()
+    let middle = limbs[word_index + 1].to_u64()
+    let combined = (low >> bit_offset) | (middle << (32 - bit_offset))
+    let significand = if bit_offset <= 11 {
+        combined & 0x001f_ffff_ffff_ffff
+    } else {
+        let high = limbs[word_index + 2].to_u64()
+        (combined | (high << (64 - bit_offset))) & 0x001f_ffff_ffff_ffff
+    }
+    let round_bit_index = shift_bottom - 1
+    let full_limbs = round_bit_index >> 5
+    let remainder_bits = round_bit_index & 31
+    let round = ((limbs[full_limbs].to_u64() >> remainder_bits) & 1) != 0
+    let sticky = false
+    let index: u64 = 0
+    while index < full_limbs {
+        if limbs[index] != 0 {
+            sticky = true
+            break
+        }
+        index += 1
+    }
+    if !sticky && remainder_bits != 0 {
+        let mask = (1u64 << remainder_bits) - 1
+        if (limbs[full_limbs].to_u64() & mask) != 0 {
+            sticky = true
+        }
+    }
+    let exponent = bit_length - 1
+    if round && (sticky || (significand & 1) != 0) {
+        significand += 1
+        if significand == (1u64 << 53) {
+            significand = significand >> 1
+            exponent += 1
+        }
+    }
+    if exponent >= 1024 {
+        return std.f64.INFINITY
+    }
+    std.f64.from_bits(((exponent + 1023) << 52) | (significand & 0x000f_ffff_ffff_ffff))
+}
+
+/// Scan an unsigned integer in `base` (`2..=36`) from `bytes[start..end]` with a single
+/// IEEE-754 round-to-nearest-even conversion and no heap allocation.
+priv fn scan_radix_uint(bytes: [u8], start: u64, end: u64, base: u8) -> Option<(f64, u64)> {
+    let radix = base.to_u64()
+    let index = start
+    let value: u64 = 0
+    let overflowed = false
+    let limbs: [u32; 32] = [0; 32]
+    let limb_count: u64 = 0
+    while index < end {
+        let .Some(raw_digit) = digit_value(bytes[index]) else { break }
+        if raw_digit >= base { break }
+        let digit = raw_digit.to_u64()
+        index += 1
+        if overflowed {
+            continue
+        }
+        if limb_count == 0 {
+            if value <= (std.u64.MAX - digit) / radix {
+                value = value * radix + digit
+                continue
+            }
+            limbs[0] = (value & 0xffff_ffff).to_u32()
+            limbs[1] = (value >> 32).to_u32()
+            limb_count = 2
+        }
+        let carry = digit
+        let limb_index: u64 = 0
+        while limb_index < limb_count {
+            let product = limbs[limb_index].to_u64() * radix + carry
+            limbs[limb_index] = (product & 0xffff_ffff).to_u32()
+            carry = product >> 32
+            limb_index += 1
+        }
+        if carry != 0 {
+            if limb_count == 32 {
+                overflowed = true
+            } else {
+                limbs[limb_count] = carry.to_u32()
+                limb_count += 1
+            }
+        }
+    }
+    if index == start {
+        return .None
+    }
+    if overflowed {
+        return .Some((std.f64.INFINITY, index))
+    }
+    if limb_count == 0 {
+        return .Some((value.to_f64(), index))
+    }
+    .Some((limbs_to_f64(limbs, limb_count), index))
+}
+
+priv fn parse_radix(bs: [u8], base: u8) -> Option<f64> {
+    let .Some((negative, rest)) = trim_signed(bs) else { return .None }
+    let start: u64 = 0
+    if base == 16 && rest.len() >= 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') {
+        start = 2
+    }
+    let .Some((value, next_index)) = scan_radix_uint(rest, start, rest.len(), base) else {
+        return .None
+    }
+    if next_index != rest.len() { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+priv fn value_to_num(
+    mut budget: Budget, strings: Vec<Vec<u8>>, v: Val,
+) -> Option<f64> fails { LuaErr } {
+    match v {
+        .Num(x) => .Some(x),
+        .Str(sid) => {
+            let len = strings[sid.to_u64()].len()
+            budget_charge_byte_steps(mut budget, len)?
+            parse_lua_num(strings[sid.to_u64()])
+        },
+        _ => .None,
+    }
+}
+
+/// Unpack a positive finite `f64` into `(significand, e2, floor_log2)` with `ax == m * 2^e2`.
+priv fn unpack_f64(ax: f64) -> (u64, i64, i64) {
+    let bits: u64 = ax.to_bits()
+    let raw_exp: u64 = (bits >> 52) & 0x7ffu64
+    let raw_frac: u64 = bits & ((1u64 << 52) - 1)
+    let m: u64 = if raw_exp == 0 { raw_frac } else { (1u64 << 52) | raw_frac }
+    let e2: i64 = if raw_exp == 0 { -1074 } else { raw_exp.to_i64() - 1075 }
+    let e2_floor: i64 = if raw_exp == 0 {
+        let f: i64 = -1074
+        let tmp: u64 = m
+        while tmp > 1 {
+            tmp = tmp >> 1
+            f += 1
+        }
+        f
+    } else {
+        raw_exp.to_i64() - 1023
+    }
+    (m, e2, e2_floor)
+}
+
+priv fn approx_exp10(e2_floor: i64) -> i64 {
+    let prod: i64 = e2_floor * 315653
+    if prod >= 0 { prod / 1_048_576 } else { (prod - 1_048_575) / 1_048_576 }
+}
+
+/// Scale `m * 2^e2 * 10^shift` into an exact rational pair `(num, den)`.
+priv fn scale_rational(m: u64, e2: i64, shift: i64) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let s2: i64 = e2 + shift
+    let five: std.bigint.BigInt = std.bigint.BigInt.from_u64(5)
+    let num: std.bigint.BigInt = std.bigint.BigInt.from_u64(m)
+    let den: std.bigint.BigInt = std.bigint.BigInt.one()
+    if shift > 0 {
+        num = std.bigint.BigInt.mul(num, five.pow(shift.to_u32()))
+    } else if shift < 0 {
+        den = std.bigint.BigInt.mul(den, five.pow((-shift).to_u32()))
+    }
+    if s2 > 0 {
+        num = num.shl(s2.to_u64())
+    } else if s2 < 0 {
+        den = den.shl((-s2).to_u64())
+    }
+    (move num, move den)
+}
+
+/// Exact unrounded `floor(log10(ax))` for a positive finite `f64`, satisfying
+/// `10^exp10 <= ax < 10^(exp10 + 1)`.
+priv fn exact_f64_exp10(ax: f64) -> i64 {
+    let (m, e2, e2_floor) = unpack_f64(ax)
+    let exp10: i64 = approx_exp10(e2_floor)
+    let (num, den) = scale_rational(m, e2, -exp10)
+    let ten: std.bigint.BigInt = std.bigint.BigInt.from_u64(10)
+    while !(std.Ord.cmp(num, std.bigint.BigInt.mul(den, ten)) is .Less) {
+        exp10 += 1
+        den = std.bigint.BigInt.mul(den, ten)
+    }
+    while std.Ord.cmp(num, den) is .Less {
+        exp10 -= 1
+        num = std.bigint.BigInt.mul(num, ten)
+    }
+    exp10
+}
+
+/// Exact IEEE-754 binary64 decimal rounding into `(mantissa_digits, exp10)` with `sig` significant
+/// digits (`1..=MAX_SIGNIFICANT_DIGITS`), round-to-nearest ties-to-even, so
+/// `x ~ d[0].d[1]... * 10^exp10` and `digs.len() == want`.
+priv fn f64_digits(ax: f64, sig: u64) -> (Vec<u8>, i64) {
+    let want: u64 = if sig == 0 {
+        1
+    } else if sig > MAX_SIGNIFICANT_DIGITS {
+        MAX_SIGNIFICANT_DIGITS
+    } else {
+        sig
+    }
+    if ax == 0.0 {
+        let zs: Vec<u8> = Vec.with_capacity(want)
+        for _ in 0..want { zs.push('0') }
+        return (move zs, 0)
+    }
+    let (m, e2, e2_floor) = unpack_f64(ax)
+    let exp10: i64 = approx_exp10(e2_floor)
+    let (num, den) = scale_rational(m, e2, (want.to_i64() - 1) - exp10)
+    let ten: std.bigint.BigInt = std.bigint.BigInt.from_u64(10)
+    let ten_lo: std.bigint.BigInt = ten.pow((want - 1).to_u32())
+    let ten_hi: std.bigint.BigInt = std.bigint.BigInt.mul(ten_lo, ten)
+    while !(std.Ord.cmp(num, std.bigint.BigInt.mul(den, ten_hi)) is .Less) {
+        exp10 += 1
+        den = std.bigint.BigInt.mul(den, ten)
+    }
+    while std.Ord.cmp(num, std.bigint.BigInt.mul(den, ten_lo)) is .Less {
+        exp10 -= 1
+        num = std.bigint.BigInt.mul(num, ten)
+    }
+    let (q_bi, r_bi): (std.bigint.BigInt, std.bigint.BigInt) = try {
+        num.div_rem(den)?
+    } catch {
+        std.DivByZero {} => (ten_lo.clone(), std.bigint.BigInt.zero()),
+    }
+    let r2: std.bigint.BigInt = r_bi.shl(1)
+    let is_odd: bool = (q_bi.to_u64_wrapping() & 1u64) == 1
+    let round_up: bool = match std.Ord.cmp(r2, den) {
+        .Greater => true,
+        .Equal => is_odd,
+        .Less => false,
+    }
+    if round_up {
+        q_bi = std.bigint.BigInt.add(q_bi, std.bigint.BigInt.one())
+        if !(std.Ord.cmp(q_bi, ten_hi) is .Less) {
+            q_bi = move ten_lo
+            exp10 += 1
+        }
+    }
+    (std.bytes.of_str(q_bi.to_str()), exp10)
+}
+
+/// Returns `true` iff positive finite `ax` is strictly greater than `0.5 * 10^(-prec)`.
+priv fn f64_gt_half_pow10(ax: f64, prec: u64) -> bool {
+    let (m, e2, _) = unpack_f64(ax)
+    if m == 0 { return false }
+    let (num, den) = scale_rational(m, e2 + 1, prec.to_i64())
+    std.Ord.cmp(num, den) is .Greater
+}
+
+priv fn push_exponent(mut out: std.bytes.Bytes, exp: i64, letter: HexCase) {
+    out.push_byte(if letter is .Upper { 'E' } else { 'e' })
+    let ae: u64 = if exp < 0 {
+        out.push_byte('-')
+        (-exp).to_u64()
+    } else {
+        out.push_byte('+')
+        exp.to_u64()
+    }
+    if ae < 10 { out.push_byte('0') }
+    out.push_u64(ae)
+}
+
+priv fn render_fixed(ax: f64, prec: u64, form: AltForm) -> Vec<u8> {
+    let alt: bool = form is .Alternate
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if ax == 0.0 {
+        out.push_byte('0')
+        if prec > 0 || alt {
+            out.push_byte('.')
+            for _ in 0..prec { out.push_byte('0') }
+        }
+        return out.into_vec()
+    }
+    let exact_exp: i64 = exact_f64_exp10(ax)
+    let want_i: i64 = (exact_exp + 1) + prec.to_i64()
+    if want_i <= 0 {
+        // Preceding digit is 0 (even): ties-to-even rounds up only when strictly > 0.5 * 10^-prec.
+        let round_up: bool = want_i == 0 && f64_gt_half_pow10(ax, prec)
+        if prec == 0 {
+            out.push_byte(if round_up { '1' } else { '0' })
+            if alt { out.push_byte('.') }
+        } else {
+            out.push_byte('0')
+            out.push_byte('.')
+            for _ in 0..(prec - 1) { out.push_byte('0') }
+            out.push_byte(if round_up { '1' } else { '0' })
+        }
+        return out.into_vec()
+    }
+    let want_u: u64 = want_i.to_u64()
+    let sig: u64 = if want_u > MAX_SIGNIFICANT_DIGITS { MAX_SIGNIFICANT_DIGITS } else { want_u }
+    let (digs, exp) = f64_digits(ax, sig)
+    if exp >= 0 {
+        let int_len: u64 = (exp + 1).to_u64()
+        let i: u64 = 0
+        while i < int_len {
+            out.push_byte(if i < digs.len() { digs[i] } else { '0' })
+            i += 1
+        }
+        if prec > 0 || alt {
+            out.push_byte('.')
+            for f in 0..prec {
+                let idx: u64 = int_len + f
+                out.push_byte(if idx < digs.len() { digs[idx] } else { '0' })
+            }
+        }
+    } else {
+        out.push_byte('0')
+        if prec > 0 || alt {
+            out.push_byte('.')
+            let lead_z: u64 = (-exp - 1).to_u64()
+            let written: u64 = 0
+            while written < lead_z && written < prec {
+                out.push_byte('0')
+                written += 1
+            }
+            let di: u64 = 0
+            while written < prec {
+                if di < digs.len() {
+                    out.push_byte(digs[di])
+                    di += 1
+                } else {
+                    out.push_byte('0')
+                }
+                written += 1
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn render_sci_from(digs: [u8], exp: i64, sig: u64, f: FloatFmt) -> Vec<u8> {
+    let alt: bool = f.alt
+    let strip_zeros: bool = f.strip_zeros
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(digs[0])
+    let frac_end: u64 = digs.len()
+    if strip_zeros && !alt {
+        while frac_end > 1 && digs[frac_end - 1] == '0' {
+            frac_end -= 1
+        }
+    }
+    if frac_end > 1 || alt {
+        out.push_byte('.')
+        let i: u64 = 1
+        while i < frac_end {
+            out.push_byte(digs[i])
+            i += 1
+        }
+        if !strip_zeros || alt {
+            while i < sig {
+                out.push_byte('0')
+                i += 1
+            }
+        }
+    }
+    push_exponent(mut out, exp, if f.upper { .Upper } else { .Lower })
+    out.into_vec()
+}
+
+priv fn render_sci(ax: f64, prec: u64, f: FloatFmt) -> Vec<u8> {
+    let sig: u64 = prec + 1
+    let (digs, exp) = f64_digits(ax, sig)
+    render_sci_from(digs, exp, sig, f)
+}
+
+priv fn render_general(ax: f64, prec_in: u64, f: FloatFmt) -> Vec<u8> {
+    let alt: bool = f.alt
+    let prec: u64 = if prec_in == 0 { 1 } else { prec_in }
+    let (digs, exp) = f64_digits(ax, prec)
+    if exp < -4 || exp >= prec.to_i64() {
+        let sf: FloatFmt = FloatFmt { upper: f.upper, alt: f.alt, strip_zeros: true }
+        return render_sci_from(digs, exp, prec, sf)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last: u64 = digs.len()
+    if !alt {
+        while last > 1 && digs[last - 1] == '0' {
+            last -= 1
+        }
+    }
+    if exp >= 0 {
+        let int_len: u64 = (exp + 1).to_u64()
+        let i: u64 = 0
+        while i < int_len {
+            out.push_byte(if i < digs.len() { digs[i] } else { '0' })
+            i += 1
+        }
+        if last > int_len || alt {
+            out.push_byte('.')
+            let j: u64 = int_len
+            while j < last {
+                out.push_byte(digs[j])
+                j += 1
+            }
+            if alt {
+                while j < prec {
+                    out.push_byte('0')
+                    j += 1
+                }
+            }
+        }
+    } else {
+        out.push_byte('0')
+        let lead_z: u64 = (-exp - 1).to_u64()
+        if last > 0 && !(last == 1 && digs[0] == '0' && !alt) {
+            out.push_byte('.')
+            for _ in 0..lead_z { out.push_byte('0') }
+            for j in 0..last { out.push_byte(digs[j]) }
+            if alt {
+                let j: u64 = last
+                while j < prec {
+                    out.push_byte('0')
+                    j += 1
+                }
+            }
+        } else if alt {
+            out.push_byte('.')
+            for _ in 0..(if prec > 1 { prec - 1 } else { 0 }) { out.push_byte('0') }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn format_num_general(x: f64, int_limit: f64, prec: u64) -> Vec<u8> {
+    if std.f64.is_nan(x) {
+        return std.bytes.of_str("nan")
+    }
+    let neg_bit: bool = (x.to_bits() >> 63) != 0
+    if std.f64.is_infinite(x) {
+        return if neg_bit { std.bytes.of_str("-inf") } else { std.bytes.of_str("inf") }
+    }
+    if x == 0.0 {
+        return if neg_bit { std.bytes.of_str("-0") } else { std.bytes.of_str("0") }
+    }
+    let ax: f64 = std.f64.abs(x)
+    if ax < int_limit && std.f64.trunc(ax) == ax {
+        let s: str = ""
+        if neg_bit { s.push("-") }
+        std.text.push_u64(mut s, ax.to_u64())
+        return std.bytes.of_str(s)
+    }
+    let gf: FloatFmt = FloatFmt { upper: false, alt: false, strip_zeros: false }
+    let body: Vec<u8> = render_general(ax, prec, gf)
+    if neg_bit {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 1)
+        out.push_byte('-')
+        out.push_bytes(body)
+        out.into_vec()
+    } else {
+        body
+    }
+}
+
+/// Charge float formatting steps proportional to binary exponent magnitude and output digits.
+/// Fixed (`%f`/`%F`) also charges integer digits and the `exact_f64_exp10` pass.
+priv fn charge_float_steps(mut b: Budget, ax: f64, prec: u64, style: FloatStyle) fails { LuaErr } {
+    if ax == 0.0 || !std.f64.is_finite(ax) {
+        budget_charge_steps(mut b, 1 + prec / 4)?
+        return
+    }
+    let (_, e2, e2_floor) = unpack_f64(ax)
+    let exponent_magnitude = if e2 < 0 { (-e2).to_u64() } else { e2.to_u64() }
+    let exponent_steps = exponent_magnitude / 64
+    let (digits, extra_exponent_steps): (u64, u64) = match style {
+        .Fixed => {
+            let integer_digits = std.num.clamp(approx_exp10(e2_floor) + 2, 0, 309).to_u64()
+            (std.u64.saturating_add(prec, integer_digits), 1 + exponent_steps)
+        },
+        .General => (prec, 0),
+    }
+    budget_charge_steps(mut b, 1 + exponent_steps + extra_exponent_steps + digits / 4)?
+}
+
+/// Unmetered Lua 5.1 default number formatting (`%.14g`).
+priv fn format_num_lua_raw(x: f64) -> Vec<u8> {
+    format_num_general(x, 1e14, 14)
+}
+
+/// Lua 5.1 default number formatting (`%.14g`), metered against `b`.
+priv fn format_num_lua(mut b: Budget, x: f64) -> Vec<u8> fails { LuaErr } {
+    let ax: f64 = std.f64.abs(x)
+    if std.f64.is_finite(ax) && ax < 1e14 && std.f64.trunc(ax) == ax {
+        budget_charge_steps(mut b, 1)?
+    } else {
+        charge_float_steps(mut b, ax, 14, .General)?
+    }
+    format_num_lua_raw(x)
+}
+
+priv fn value_to_bytes_raw(strings: Vec<Vec<u8>>, v: Val) -> Vec<u8> {
+    match v {
+        .Nil => std.bytes.of_str("nil"),
+        .Bool(b) => std.bytes.of_str(if b { "true" } else { "false" }),
+        .Num(x) => format_num_lua_raw(x),
+        .Str(sid) => strings[sid.to_u64()].clone(),
+        .Table(id) => {
+            let s: str = "table: 0x"
+            std.text.push_hex_u64(mut s, id.to_u64(), 1)
+            std.bytes.of_str(s)
+        },
+        .Closure(id) => {
+            let s: str = "function: 0x"
+            std.text.push_hex_u64(mut s, id.to_u64(), 1)
+            std.bytes.of_str(s)
+        },
+        .Native(n) => std.bytes.of_str("function: builtin#${native_name(n)}"),
+    }
+}
+
+priv fn format_u64_base(v: u64, base: u64, letter: HexCase) -> Vec<u8> {
+    if v == 0 {
+        return std.bytes.of_str("0")
+    }
+    let upper: bool = letter is .Upper
+    let rev: Vec<u8> = []
+    let x: u64 = v
+    while x > 0 {
+        let d: u8 = (x % base).to_u8()
+        let ch: u8 = if d < 10 { '0' + d } else if upper { 'A' + (d - 10) } else { 'a' + (d - 10) }
+        rev.push(ch)
+        x = x / base
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i: u64 = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+priv fn write_padded(
+    mut vm: VmState,
+    mut out: OutBuf,
+    prefix: [u8],
+    body: [u8],
+    width: u64,
+    align: PadAlign,
+) fails { LuaErr } {
+    write_padded_int(mut vm.budget, mut out, prefix, body, 0, width, align)?
+}
+
+priv fn write_padded_int(
+    mut budget: Budget,
+    mut out: OutBuf,
+    prefix: [u8],
+    digits: [u8],
+    extra_zeros: u64,
+    width: u64,
+    align: PadAlign,
+) fails { LuaErr } {
+    let total = std.u64.saturating_add(std.u64.saturating_add(prefix.len(), extra_zeros), digits.len())
+    let pad: u64 = if width > total { width - total } else { 0 }
+    match align {
+        .Left => {
+            buf_push_bytes(mut budget, mut out, prefix)?
+            buf_push_repeat(mut budget, mut out, '0', extra_zeros)?
+            buf_push_bytes(mut budget, mut out, digits)?
+            buf_push_repeat(mut budget, mut out, ' ', pad)?
+        },
+        .RightZero => {
+            buf_push_bytes(mut budget, mut out, prefix)?
+            buf_push_repeat(mut budget, mut out, '0', pad + extra_zeros)?
+            buf_push_bytes(mut budget, mut out, digits)?
+        },
+        .RightSpace => {
+            buf_push_repeat(mut budget, mut out, ' ', pad)?
+            buf_push_bytes(mut budget, mut out, prefix)?
+            buf_push_repeat(mut budget, mut out, '0', extra_zeros)?
+            buf_push_bytes(mut budget, mut out, digits)?
+        },
+    }
+}
+
+priv fn write_padded_str(
+    mut vm: VmState,
+    mut out: OutBuf,
+    sid: u32,
+    take_len: u64,
+    width: u64,
+    align: PadAlign,
+) fails { LuaErr } {
+    let pad: u64 = if width > take_len { width - take_len } else { 0 }
+    match align {
+        .Left => {
+            buf_charge(mut vm.budget, mut out, take_len)?
+            budget_charge_byte_steps(mut vm.budget, take_len)?
+            out.bytes.push_bytes(vm.strings[sid.to_u64()][0..take_len])
+            buf_push_repeat(mut vm.budget, mut out, ' ', pad)?
+        },
+        .RightZero | .RightSpace => {
+            let fill: u8 = if align is .RightZero { '0' } else { ' ' }
+            buf_push_repeat(mut vm.budget, mut out, fill, pad)?
+            buf_charge(mut vm.budget, mut out, take_len)?
+            budget_charge_byte_steps(mut vm.budget, take_len)?
+            out.bytes.push_bytes(vm.strings[sid.to_u64()][0..take_len])
+        },
+    }
+}
+
+priv fn write_quoted_str(
+    mut budget: Budget, strings: Vec<Vec<u8>>, mut out: OutBuf, sid: u32,
+) fails { LuaErr } {
+    let n = strings[sid.to_u64()].len()
+    buf_push_byte(mut budget, mut out, '"')?
+    budget_charge_byte_steps(mut budget, n)?
+    for i in 0..n {
+        let b = strings[sid.to_u64()][i]
+        if b == '"' || b == '\\' || b == '\n' {
+            buf_charge(mut budget, mut out, 2)?
+            out.bytes.push_byte('\\')
+            out.bytes.push_byte(b)
+        } else if b == '\r' {
+            buf_charge(mut budget, mut out, 2)?
+            out.bytes.push_str("\\r")
+        } else if b == 0u8 {
+            buf_charge(mut budget, mut out, 4)?
+            out.bytes.push_str("\\000")
+        } else {
+            buf_push_byte(mut budget, mut out, b)?
+        }
+    }
+    buf_push_byte(mut budget, mut out, '"')?
+}
+
+priv fn need_format_num(mut vm: VmState, args: [Val], idx: u64) -> f64 fails { LuaErr } {
+    if idx >= args.len() {
+        fail runtime_err("bad argument to 'format' (no value)")
+    }
+    match value_to_num(mut vm.budget, vm.strings, args[idx])? {
+        .Some(x) => x,
+        .None => fail runtime_err("bad argument to 'format' (number expected)"),
+    }
+}
+
+priv fn scan_format_uint(
+    mut vm: VmState,
+    fmt_id: u32,
+    mut i: u64,
+    n: u64,
+    init_digits: u64,
+) -> u64 fails { LuaErr } {
+    let val: u64 = 0
+    let digits: u64 = init_digits
+    while i < n && std.text.is_ascii_digit(vm.strings[fmt_id.to_u64()][i]) {
+        budget_charge_steps(mut vm.budget, 1)?
+        digits += 1
+        if digits > MAX_FORMAT_WIDTH_DIGITS {
+            fail runtime_err("invalid format (width or precision too long)")
+        }
+        val = val * 10 + (vm.strings[fmt_id.to_u64()][i] - '0').to_u64()
+        if val > MAX_FORMAT_WIDTH {
+            fail runtime_err("invalid format (width or precision too long)")
+        }
+        i += 1
+    }
+    val
+}
+
+priv fn format_string(
+    mut vm: VmState,
+    fmt_id: u32,
+    args: [Val],
+) -> u32 needs { Host } fails { LuaErr } {
+    let out: OutBuf = buf_new()
+    let n: u64 = vm.strings[fmt_id.to_u64()].len()
+    let i: u64 = 0
+    let arg_i: u64 = 0
+    let run_res: Result<(), LuaErr> = try {
+        while i < n {
+            budget_charge_steps(mut vm.budget, 1)?
+            let fb: u8 = vm.strings[fmt_id.to_u64()][i]
+            if fb != '%' {
+                buf_push_byte(mut vm.budget, mut out, fb)?
+                i += 1
+            } else {
+                i += 1
+                if i >= n {
+                    fail runtime_err("invalid option '%' to 'format'")
+                }
+                if vm.strings[fmt_id.to_u64()][i] == '%' {
+                    buf_push_byte(mut vm.budget, mut out, '%')?
+                    i += 1
+                } else {
+                    let left: bool = false
+                    let plus: bool = false
+                    let space: bool = false
+                    let alt: bool = false
+                    let zero: bool = false
+                    let flag_count: u64 = 0
+                    let zero_flags: u64 = 0
+                    while i < n {
+                        let c: u8 = vm.strings[fmt_id.to_u64()][i]
+                        if c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' {
+                            budget_charge_steps(mut vm.budget, 1)?
+                            flag_count += 1
+                            if flag_count > MAX_FORMAT_FLAGS {
+                                fail runtime_err("invalid format (repeated flags)")
+                            }
+                            if c == '-' { left = true }
+                            else if c == '+' { plus = true }
+                            else if c == ' ' { space = true }
+                            else if c == '#' { alt = true }
+                            else {
+                                zero = true
+                                zero_flags += 1
+                            }
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let width: u64 = scan_format_uint(mut vm, fmt_id, mut i, n, zero_flags)?
+                    let has_prec: bool = false
+                    let prec: u64 = 0
+                    if i < n && vm.strings[fmt_id.to_u64()][i] == '.' {
+                        has_prec = true
+                        i += 1
+                        prec = scan_format_uint(mut vm, fmt_id, mut i, n, 0)?
+                    }
+                    if i >= n {
+                        fail runtime_err("invalid conversion in 'format'")
+                    }
+                    let spec: u8 = vm.strings[fmt_id.to_u64()][i]
+                    i += 1
+                    let int_align: PadAlign = if left {
+                        .Left
+                    } else if zero && !has_prec {
+                        .RightZero
+                    } else {
+                        .RightSpace
+                    }
+                    let str_align: PadAlign = if left { .Left } else { .RightSpace }
+                    if spec == 'd' || spec == 'i' {
+                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        arg_i += 1
+                        let iv: i64 = f64_to_i64(x)
+                        let neg: bool = iv < 0
+                        let mag: u64 = iv.unsigned_abs()
+                        let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if neg { pfx.push_byte('-') }
+                        else if plus { pfx.push_byte('+') }
+                        else if space { pfx.push_byte(' ') }
+                        let digits: Vec<u8> = if has_prec && prec == 0 && mag == 0 {
+                            []
+                        } else {
+                            format_u64_base(mag, 10, .Lower)
+                        }
+                        let dlen: u64 = digits.len()
+                        let extra_z: u64 = if has_prec && prec > dlen { prec - dlen } else { 0 }
+                        write_padded_int(
+                            mut vm.budget, mut out, pfx, digits, extra_z, width, int_align,
+                        )?
+                    } else if spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X' {
+                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        arg_i += 1
+                        let uv: u64 = if x >= 0.0 && x < 18446744073709551616.0 {
+                            std.f64.trunc(x).to_u64()
+                        } else {
+                            f64_to_i64(x).to_u64()
+                        }
+                        let base: u64 = if spec == 'u' { 10 } else if spec == 'o' { 8 } else { 16 }
+                        let letter: HexCase = if spec == 'X' { .Upper } else { .Lower }
+                        let digits: Vec<u8> = if has_prec && prec == 0 && uv == 0 {
+                            []
+                        } else {
+                            format_u64_base(uv, base, letter)
+                        }
+                        let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if alt && uv != 0 {
+                            if spec == 'o' { pfx.push_byte('0') }
+                            else if spec == 'x' { pfx.push_str("0x") }
+                            else if spec == 'X' { pfx.push_str("0X") }
+                        } else if alt && spec == 'o' && digits.len() == 0 {
+                            pfx.push_byte('0')
+                        }
+                        let eff_prec: u64 = if has_prec { prec } else { 0 }
+                        let dlen: u64 = digits.len()
+                        let extra_z: u64 = if eff_prec > dlen { eff_prec - dlen } else { 0 }
+                        if spec == 'o' && alt && pfx.len() > 0 && extra_z > 0 {
+                            extra_z -= 1
+                        }
+                        write_padded_int(
+                            mut vm.budget, mut out, pfx, digits, extra_z, width, int_align,
+                        )?
+                    } else if spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E'
+                        || spec == 'g' || spec == 'G'
+                    {
+                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        arg_i += 1
+                        let upper: bool = spec == 'F' || spec == 'E' || spec == 'G'
+                        let neg_bit: bool = (x.to_bits() >> 63) != 0
+                        let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if !std.f64.is_nan(x) {
+                            if neg_bit { pfx.push_byte('-') }
+                            else if plus { pfx.push_byte('+') }
+                            else if space { pfx.push_byte(' ') }
+                        }
+                        if std.f64.is_nan(x) {
+                            let tag: [u8] = std.bytes.of_str(if upper { "NAN" } else { "nan" })
+                            write_padded(mut vm, mut out, pfx, tag, width, str_align)?
+                        } else if std.f64.is_infinite(x) {
+                            let tag: [u8] = std.bytes.of_str(if upper { "INF" } else { "inf" })
+                            write_padded(mut vm, mut out, pfx, tag, width, str_align)?
+                        } else {
+                            let ax: f64 = std.f64.abs(x)
+                            let p: u64 = if has_prec { prec } else { 6 }
+                            let style: FloatStyle = if spec == 'f' || spec == 'F' { .Fixed } else { .General }
+                            charge_float_steps(mut vm.budget, ax, p, style)?
+                            let tmp_bytes = std.u64.saturating_add(p, 320)
+                            budget_charge_mem(mut vm.budget, tmp_bytes)?
+                            let wres: Result<(), LuaErr> = try {
+                                let ff: FloatFmt = FloatFmt { upper, alt, strip_zeros: false }
+                                let body: Vec<u8> = if style is .Fixed {
+                                    let form: AltForm = if alt { .Alternate } else { .Plain }
+                                    render_fixed(ax, p, form)
+                                } else if spec == 'e' || spec == 'E' {
+                                    render_sci(ax, p, ff)
+                                } else {
+                                    render_general(ax, p, ff)
+                                }
+                                let flt_align: PadAlign = if left {
+                                    .Left
+                                } else if zero {
+                                    .RightZero
+                                } else {
+                                    .RightSpace
+                                }
+                                write_padded(mut vm, mut out, pfx, body, width, flt_align)?
+                            }
+                            budget_release_mem(mut vm.budget, tmp_bytes)
+                            wres?
+                        }
+                    } else if spec == 'c' {
+                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        arg_i += 1
+                        let empty: Vec<u8> = []
+                        let body: Vec<u8> = [f64_to_u32_bit(x).to_u8()]
+                        write_padded(mut vm, mut out, empty, body, width, str_align)?
+                    } else if spec == 's' {
+                        if arg_i >= args.len() {
+                            fail runtime_err("bad argument to 'format' (no value)")
+                        }
+                        let v: Val = args[arg_i]
+                        arg_i += 1
+                        let sid: u32 = lua_tostring(mut vm, v)?
+                        let slen: u64 = vm.strings[sid.to_u64()].len()
+                        let take_len: u64 = if has_prec && prec < slen { prec } else { slen }
+                        write_padded_str(mut vm, mut out, sid, take_len, width, str_align)?
+                    } else if spec == 'q' {
+                        if arg_i >= args.len() {
+                            fail runtime_err("bad argument to 'format' (no value)")
+                        }
+                        let sid: u32 = match args[arg_i] {
+                            .Str(s) => s,
+                            .Num(x) => intern_vec(mut vm, format_num_lua(mut vm.budget, x)?)?,
+                            _ => fail runtime_err("bad argument to 'format' (string expected)"),
+                        }
+                        arg_i += 1
+                        write_quoted_str(mut vm.budget, vm.strings, mut out, sid)?
+                    } else {
+                        fail runtime_err("invalid option to 'format'")
+                    }
+                }
+            }
+        }
+    }
+    budget_release_mem(mut vm.budget, out.charged)
+    run_res?
+    intern_vec(mut vm, out.bytes.into_vec())?
+}

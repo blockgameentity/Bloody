@@ -1,0 +1,473 @@
+/// Tests for `std.test.skip` out-of-band `BLOOD_TEST_SKIP1` sentinel decoding, `c3_exit_outcome`,
+/// VM `SymbolHash` recognition, anti-spoofing, and runner handling across single, seed-range,
+/// property, and strict-replay executions.
+namespace blood.runner
+
+priv fn encode_skip_record(case_index: u64, raw_len: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(compiler.TEST_SKIP_HEADER_BYTES + body.len())
+    let magic = std.bytes.of_str(compiler.TEST_SKIP_MAGIC)
+    out.push_bytes(magic.view_of())
+    out.push_u64_le(case_index)
+    out.push_u64_le(raw_len)
+    out.push_bytes(body)
+    out
+}
+
+priv fn consume_skip_bytes(dir: str, name: str, payload: Vec<u8>) -> TestCompletion needs { std.os.Libc, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let file = "${dir}/${name}"
+    std.sys.Fs.write(file, payload)?
+    let got = consume_test_done_file(file)
+    assert !(std.sys.Fs.exists(file) ?? true)
+    got
+}
+
+priv fn skip_exit_outcome(code: u8, stdout: str, stderr: str, completion: TestCompletion) -> blood.drive_core.TestOutcome {
+    let out = std.sys.Output {
+        status: .Code(code),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        timed_out: false,
+        elapsed_ms: 11,
+    }
+    let combined = "${stdout}${stderr}"
+    c3_exit_outcome(out, combined, 11, 5000, completion)
+}
+
+@derive(Copy, Eq)
+priv enum VmSkipMode {
+    Immediate,
+    AfterReject,
+    AfterPick,
+    HeaderReason,
+    BlankInSkip,
+    OtherFnAssert,
+    FakeSiteSpoof,
+}
+
+priv fn skip_taped_module(mode: VmSkipMode) -> compiler.BirModule {
+    let reason = match mode {
+        .HeaderReason => "previous blood failure: assert failed in dependency\nblood failure: assert failed in std.test.skip (x.blood:1)",
+        .BlankInSkip => "  \t\r\n\x0c ",
+        _ => "no daemon",
+    }
+    let with_pick = mode is .AfterPick
+    let skip_def: u32 = if with_pick { 4 } else { 3 }
+    let skip_func_idx: u64 = if with_pick { 4 } else { 3 }
+    let lead_ops: Vec<compiler.BirOp> = match mode {
+        .AfterReject => [ste_reject_call(0, 2)],
+        .AfterPick => [
+            blood.eval.interp_u(0, 4),
+            .Call {
+                dst: 1,
+                callee: 2,
+                args: [
+                    .ByPlace { place: blood.eval.interp_root(1), convention: .Inout },
+                    .ByValue { reg: 0, convention: .Read },
+                ],
+            },
+        ],
+        _ => [],
+    }
+    let body_ops: Vec<compiler.BirOp> = match mode {
+        .OtherFnAssert | .FakeSiteSpoof => {
+            let site_bits: u64 = if mode is .FakeSiteSpoof { ((skip_func_idx + 1) << 32) | 7 } else { 7 }
+            [
+                .StrConst { dst: 2, value: reason.clone() },
+                .StrConst { dst: 3, value: "" },
+                .StrEq { dst: 4, lhs: 2, rhs: 3 },
+                blood.eval.interp_u(6, site_bits),
+                .TestCheck { site: 6, ok: 4 },
+            ]
+        }
+        _ => [
+            .Call { dst: 2, callee: skip_def, args: [] },
+        ],
+    }
+    let b0 = blood.eval.interp_block(0, lead_ops, .Jump(1))
+    let b1 = blood.eval.interp_block(1, body_ops, .Jump(2))
+    let m = ste_reject_module_base(move b0, move b1, 7, "sim.skip_case", with_pick)
+    let str_ty = m.types.len().to_u32()
+    m.types.push(.Str)
+    if mode is .OtherFnAssert | .FakeSiteSpoof {
+        m.functions[1].function.reg_types[2] = str_ty
+        m.functions[1].function.reg_types[3] = str_ty
+        m.functions[1].function.reg_types[4] = 1
+    }
+    let skip_block = blood.eval.interp_block(0, [
+        .StrConst { dst: 0, value: reason },
+        .StrConst { dst: 1, value: "" },
+        .StrEq { dst: 2, lhs: 0, rhs: 1 },
+        blood.eval.interp_u(3, 9),
+        .TestCheck { site: 3, ok: 2 },
+        .Const { dst: 4, value: .Unit },
+    ], blood.eval.interp_ret(4))
+    let skip_entry = blood.eval.interp_function(skip_def, [skip_block], [str_ty, str_ty, 1, 0, 0], [], [])
+    m.functions.push(skip_entry)
+    // sim_t_attach_canonical_tape pads m.refs to 8 with Layout placeholders; overwrite skip_def (3 or 4).
+    m.refs[skip_def.to_u64()] = .Callee(compiler.TEST_SKIP_SYM)
+    m
+}
+
+priv fn build_skip_stub(mut disk: blood.drive_core.Disk, dir: str, cc: str) -> str needs { std.os.Libc } fails { std.sys.IoError, blood.drive_core.IoFailed } {
+    let skip_magic = compiler.TEST_SKIP_MAGIC
+    let skip_magic_len = skip_magic.len()
+    let skip_len_off = skip_magic_len + 8
+    let skip_hdr = compiler.TEST_SKIP_HEADER_BYTES
+    let skip_max = compiler.TEST_SKIP_MAX_REASON_BYTES
+    let c_src = std.text.join([
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "#include <unistd.h>",
+        prop_slot_c_preamble(),
+        "static int emit_skip(uint64_t case_idx, const char *reason) { const char *dp = getenv(\"BLOOD_TEST_DONE\"); if (!dp || !*dp) return 1; size_t n = strlen(reason); size_t stored = n > ${skip_max} ? ${skip_max} : n; uint8_t hdr[${skip_hdr}]; memcpy(hdr, \"${skip_magic}\", ${skip_magic_len}); put64(hdr, ${skip_magic_len}, case_idx); put64(hdr, ${skip_len_off}, (uint64_t)n); FILE *f = fopen(dp, \"wb\"); if (f) { fwrite(hdr, 1, ${skip_hdr}, f); fwrite(reason, 1, stored, f); fclose(f); } return ${compiler.TEST_SKIP_EXIT_CODE}; }",
+        "static void log_line(const char *path, const char *tag) { FILE *f = fopen(path, \"a\"); if (f) { fprintf(f, \"%s\\n\", tag); fclose(f); } }",
+        "int main(int argc, char **argv) {",
+        "  if (argc >= 10 && strcmp(argv[1], \"-p\") == 0) {",
+        "    uint64_t disp = strtoull(argv[2], NULL, 10);",
+        "    uint64_t seed = strtoull(argv[3], NULL, 10);",
+        "    uint64_t target = strtoull(argv[4], NULL, 10);",
+        "    uint64_t max = strtoull(argv[5], NULL, 10);",
+        "    uint64_t zp = strtoull(argv[7], NULL, 10);",
+        "    uint64_t nonce = strtoull(argv[8], NULL, 10);",
+        "    const char *slot = argv[9];",
+        "    uint64_t t2_seed = zp ? (seed + 1) : (seed + 2);",
+        "    if (disp == 0) { write_slot(slot, 1, 1, nonce, 0, 0, 0, 0); return emit_skip(0, \"no docker\"); }",
+        "    if (disp == 1) { log_line(\"${dir}/prop_t2.log\", max > 1 ? \"batch\" : \"iso\"); write_slot(slot, 1, 0, nonce, 2, t2_seed, 2, 0); return emit_skip(0, \"late skip\"); }",
+        "    if (disp == 2) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, t2_seed, 2, 0); fprintf(stderr, \"real batch boom\\n\"); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return emit_skip(0, \"flaky skip\"); }",
+        "    if (disp == 3) { write_slot(slot, 2, 0, nonce, target, seed, target, 0); return emit_skip(0, \"after done\"); }",
+        "    if (disp == 4) { return emit_skip(0, \"no slot\"); }",
+        "    if (disp == 5) { write_slot(slot, 1, 1, nonce, 0, 0, 0, 0); return emit_skip(1, \"bad idx\"); }",
+        "    if (disp == 6) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, t2_seed, 2, 0); sleep(5); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return emit_skip(0, \"timeout iso skip\"); }",
+        "    if (disp == 7) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, t2_seed, 2, 0); sleep(5); return 1; } return emit_skip(0, \"timeout no slot\"); }",
+        "    if (disp == 8) { if (max > 1) { write_slot(slot, 1, 0, nonce, 2, t2_seed, 2, 0); sleep(5); return 1; } write_slot(slot, 1, 0, nonce, 0, seed, 0, 0); return emit_skip(1, \"timeout oob\"); }",
+        "    return 3;",
+        "  }",
+        "  if (argc == 5 && strcmp(argv[1], \"-r\") == 0) {",
+        "    uint64_t disp = strtoull(argv[2], NULL, 10);",
+        "    uint64_t count = strtoull(argv[4], NULL, 10);",
+        "    if (disp == 10) { log_line(\"${dir}/range.log\", \"r\"); return emit_skip(6, \"range skip\"); }",
+        "    if (disp == 11) { if (count > 1) { fprintf(stderr, \"range boom\\n\"); return 1; } return emit_skip(0, \"flaky range skip\"); }",
+        "    if (disp == 13) { return emit_skip(count, \"oob range skip\"); }",
+        "    if (disp == 16) { uint64_t start = strtoull(argv[3], NULL, 10); if (start == 0) return finish_ok(); return emit_skip(2, \"bisect skip\"); }",
+        "    return 3;",
+        "  }",
+        "  if (argc >= 2) {",
+        "    uint64_t disp = strtoull(argv[1], NULL, 10);",
+        "    if (disp == 11) { return emit_skip(0, \"flaky range skip\"); }",
+        "    if (disp == 12) { printf(\"hello out\\n\"); fflush(stdout); return emit_skip(0, \"single skip\"); }",
+        "    if (disp == 14) { return emit_skip(1, \"oob single skip\"); }",
+        "    if (disp == 15) { fprintf(stderr, \"${skip_magic}\\nblood failure: assert failed in std.test.skip (a.blood:1)\\n\"); return ${compiler.TEST_SKIP_EXIT_CODE}; }",
+        "    if (disp == 17) { (void)emit_skip(0, \"close failed\"); fprintf(stderr, \"blood failure: assert failed\\n\"); return 1; }",
+        "  }",
+        "  return 3;",
+        "}",
+    ], "\n")
+    let source_path = "${dir}/skip_stub.c"
+    let bin_path = "${dir}/skip_stub"
+    blood.drive_core.disk_replace(mut disk, source_path, std.bytes.of_str(c_src))?
+    let cmd = std.sys.command(cc)
+    std.sys.arg(mut cmd, "-O1")
+    std.sys.arg(mut cmd, source_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin_path)
+    let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    assert built.status is .Code(0)
+    let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+    abs_against(bin_path, cwd)
+}
+
+test "consume_test_done_file decodes BLOOD_TEST_SKIP1, matches VM truncation, and rejects malformed records" {
+    // Keep the llvm-batch sentinel cap aligned with the ir-batch message formatter cap.
+    assert compiler.TEST_SKIP_MAX_REASON_BYTES == blood.FAIL_MSG_MAX_OUT_BYTES
+    assert compiler.TEST_SKIP_MAGIC.len() == 16
+    assert compiler.TEST_SKIP_HEADER_BYTES == 32
+    let cap = compiler.TEST_SKIP_MAX_REASON_BYTES
+
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("blood-skip-done")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        let header_reason = "previous blood failure: assert failed in dependency\nblood failure: assert failed in std.test.skip (x.blood:1)\n\"q\"\\end"
+        let header_bytes = std.bytes.of_str(header_reason)
+        assert consume_skip_bytes(dir, "hdr", encode_skip_record(6, header_bytes.len(), header_bytes.view_of()))?
+            == .Skipped { reason: header_reason, case_index: 6 }
+
+        // Control bytes are escaped and vertical tab (0x0b) is non-blank, matching @skip and str.trim.
+        let ctrl = std.bytes.of_str("bad\x1b[31m\x1e\x7f\u{0085}end")
+        assert consume_skip_bytes(dir, "ctrl", encode_skip_record(0, ctrl.len(), ctrl.view_of()))?
+            == .Skipped { reason: "bad\\x1b[31m\\x1e\\x7f\\x85end", case_index: 0 }
+        let vtab = std.bytes.of_str("\x0b")
+        assert consume_skip_bytes(dir, "vtab", encode_skip_record(0, 1, vtab.view_of()))?
+            == .Skipped { reason: "\\x0b", case_index: 0 }
+
+        // Truncated >16 KiB records match blood.format_fail_msg byte-for-byte, including split
+        // multi-byte UTF-8 scalars, split C1 controls, trailing C0 escapes, and 20,000 spaces + 'x'.
+        let long_cases: Vec<str> = [
+            "a".repeat(cap + 500),
+            "${"a".repeat(cap - 3)}🚀tail",
+            "${"a".repeat(cap - 2)}🚀tail",
+            "${"a".repeat(cap - 1)}🚀tail",
+            "${"a".repeat(cap - 2)}€tail",
+            "${"a".repeat(cap - 1)}€tail",
+            "${"a".repeat(cap - 1)}étail",
+            "${"a".repeat(cap - 1)}\u{0085}tail",
+            "${"a".repeat(cap - 1)}\x01b",
+            "${" ".repeat(20_000)}x",
+        ]
+        for idx in 0..long_cases.len() {
+            let full = long_cases[idx]
+            let full_bytes = std.bytes.of_str(full)
+            let got = consume_skip_bytes(dir, "long_${idx}", encode_skip_record(idx, full_bytes.len(), full_bytes.view_of()[0..cap]))?
+            assert got == .Skipped { reason: blood.format_fail_msg(full), case_index: idx }
+        }
+
+        // u64.MAX raw_len does not overflow format_fail_msg_prefix's capacity math.
+        let max_prefix = std.bytes.of_str("a".repeat(cap))
+        let max_got = consume_skip_bytes(dir, "umax", encode_skip_record(0, std.u64.MAX, max_prefix.view_of()))?
+        assert max_got == .Skipped { reason: "${"a".repeat(cap)}… (truncated, ${std.u64.MAX} bytes total)", case_index: 0 }
+
+        // Reject zero raw_len, short header, wrong magic, short/long payload, and blank <= cap.
+        assert consume_skip_bytes(dir, "zero", encode_skip_record(0, 0, []))? is .Missing
+        assert consume_skip_bytes(dir, "short_hdr", std.bytes.of_str("BLOOD_TEST_SKIP1"))? is .Missing
+        let bad_magic = encode_skip_record(0, 2, std.bytes.of_str("ok").view_of())
+        bad_magic[15] = '2'
+        assert consume_skip_bytes(dir, "bad_magic", bad_magic)? is .Missing
+        assert consume_skip_bytes(dir, "short_body", encode_skip_record(0, 5, std.bytes.of_str("abcd").view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "long_body", encode_skip_record(0, 2, std.bytes.of_str("abc").view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "over_cap", encode_skip_record(0, cap + 1, std.bytes.of_str("a".repeat(cap + 1)).view_of()))? is .Missing
+        for blank in [" ", "   ", "\t\n", " \r\x0c ", " ".repeat(cap)] {
+            let blank_bytes = std.bytes.of_str(blank)
+            assert consume_skip_bytes(dir, "blank", encode_skip_record(0, blank_bytes.len(), blank_bytes.view_of()))? is .Missing
+        }
+
+        // Reject invalid UTF-8 and untruncated incomplete trailing scalars.
+        let bad_mid: Vec<u8> = [0x61, 0xff, 0x62]
+        assert consume_skip_bytes(dir, "bad_mid", encode_skip_record(0, 3, bad_mid.view_of()))? is .Missing
+        let untrunc_split: Vec<u8> = [0x61, 0xc3]
+        assert consume_skip_bytes(dir, "untrunc", encode_skip_record(0, 2, untrunc_split.view_of()))? is .Missing
+        let bad_tails: Vec<Vec<u8>> = [
+            [0xc0], [0xff], [0xe0, 0x80], [0xed, 0xa0], [0xf0, 0x80], [0xf4, 0x90], [0x80, 0x80],
+        ]
+        for tail_index in 0..bad_tails.len() {
+            let tail = bad_tails[tail_index]
+            let body: Vec<u8> = Vec.filled(cap - tail.len(), 'a')
+            body.push_bytes(tail.view_of())
+            assert consume_skip_bytes(dir, "bad_tail_${tail_index}", encode_skip_record(0, cap + 4, body.view_of()))? is .Missing
+        }
+
+        // Reject truncated records whose declared raw_len cannot finish the cut trailing scalar.
+        let split_four_one: Vec<u8> = Vec.filled(cap - 1, 'a')
+        split_four_one.push(0xf0)
+        assert consume_skip_bytes(dir, "short_4_1", encode_skip_record(0, cap + 1, split_four_one.view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "short_4_2", encode_skip_record(0, cap + 2, split_four_one.view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "ok_4_3", encode_skip_record(0, cap + 3, split_four_one.view_of()))? is .Skipped
+        let split_four_two: Vec<u8> = Vec.filled(cap - 2, 'a')
+        split_four_two.push_bytes([0xf0, 0x9f])
+        assert consume_skip_bytes(dir, "short_4_2b", encode_skip_record(0, cap + 1, split_four_two.view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "ok_4_2b", encode_skip_record(0, cap + 2, split_four_two.view_of()))? is .Skipped
+        let split_three_one: Vec<u8> = Vec.filled(cap - 1, 'a')
+        split_three_one.push(0xe2)
+        assert consume_skip_bytes(dir, "short_3_1", encode_skip_record(0, cap + 1, split_three_one.view_of()))? is .Missing
+        assert consume_skip_bytes(dir, "ok_3_2", encode_skip_record(0, cap + 2, split_three_one.view_of()))? is .Skipped
+
+        // Reject symlinks without modifying their target.
+        if !(std.os.target() is .Windows) {
+            let target_file = "${dir}/target"
+            let link_file = "${dir}/link"
+            let ok_rec = encode_skip_record(0, 2, std.bytes.of_str("ok").view_of())
+            std.sys.Fs.write(target_file, ok_rec)?
+            std.os.symlink(target_file, link_file)?
+            assert consume_test_done_file(link_file) is .Missing
+            assert std.sys.Fs.read(target_file)? == ok_rec
+        }
+    }
+}
+
+test "c3_exit_outcome accepts Skipped only on TEST_SKIP_EXIT_CODE with a Skipped sentinel" {
+    let skip_code = compiler.TEST_SKIP_EXIT_CODE
+    let skip = TestCompletion.Skipped { reason: "no Docker daemon", case_index: 6 }
+    let noisy = "blood failure: assert failed in std.test.skip (std/asserts.blood:1)\nBLOOD_TEST_SKIP1\n"
+    assert match skip_exit_outcome(skip_code, "", noisy, skip) {
+        .Skipped { reason, elapsed_ms, case_index } => reason == "no Docker daemon" && elapsed_ms == 11 && case_index == 6,
+        _ => false,
+    }
+
+    // Stderr/stdout text or bare TEST_SKIP_EXIT_CODE alone never produces a skip without a Skipped sentinel.
+    assert skip_exit_outcome(skip_code, noisy, noisy, .Missing) is .Fail
+    assert skip_exit_outcome(skip_code, "", noisy, .Returned) is .Fail
+    assert skip_exit_outcome(1, noisy, noisy, .Missing) is .Fail
+
+    // Exit 0, exit 1 (e.g. failed close or racing assertion after write), other codes, signals, and
+    // timeouts never decode as Skipped even when a valid Skipped sentinel exists.
+    assert skip_exit_outcome(0, "", "", skip) is .Fail
+    assert skip_exit_outcome(1, "", noisy, skip) is .Fail
+    assert skip_exit_outcome(2, "", "", skip) is .Fail
+    assert skip_exit_outcome(101, "", "", skip) is .Fail
+    let signal_out = std.sys.Output { status: .Signal(9), stdout: "", stderr: "", timed_out: false, elapsed_ms: 5 }
+    assert c3_exit_outcome(signal_out, "", 5, 5000, skip) is .Crash
+    let timeout_out = std.sys.Output { status: .Code(skip_code), stdout: "", stderr: "", timed_out: true, elapsed_ms: 5000 }
+    assert c3_exit_outcome(timeout_out, "", 5000, 5000, skip) is .Timeout
+
+    // SimEnd / fuzz_end_of projection.
+    let end = fuzz_end_of(.Skipped { reason: "no gpu", steps: 9 }, 42, [])
+    let answer = sim_answer_on("vm", "app.gpu", SimRun { ran: 1, steps: 9, end })
+    assert answer.verdict == "skip" && answer.seed == .Some(42) && answer.detail == "no gpu" && answer.token == ""
+}
+
+test "real std.test.skip falls back to assert exit 1 in a forked child and rejects blank reasons" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // A forked child has a different pid from the parent test process, so it must not write
+        // the parent's sentinel (this test itself still returns and passes) and instead prints
+        // the fallback assertion diagnostic and exits 1.
+        let (ok_status, ok_err) = std.test.child_report({ =>
+            provide { std.test.RecordAsserts } {
+                std.test.skip("no Docker daemon")
+            }
+        })?
+        assert std.sys.wait_exit(ok_status) is .Code(1)
+        assert ok_err.contains("no Docker daemon")
+        assert skip_exit_outcome(1, "", ok_err, .Missing) is .Fail
+
+        let (empty_status, empty_err) = std.test.child_report({ =>
+            provide { std.test.RecordAsserts } {
+                std.test.skip("  \t\r\n\x0c ")
+            }
+        })?
+        assert std.sys.wait_exit(empty_status) is .Code(1)
+        assert match skip_exit_outcome(1, "", empty_err, .Missing) {
+            .Fail { message, .. } => message.contains("std.test.skip requires a non-empty reason"),
+            _ => false,
+        }
+    }
+}
+
+test "VM observe_vm_cases matches std.test.skip by executing SymbolHash and rejects spoofs" {
+    let policy = TestPolicy { engine: .Vm, trusted_tape: true }
+    let prop_test = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(8), seed: .Some(5) }), policy)?
+
+    let immediate = pw_observe(prop_test, policy, skip_taped_module(.Immediate))
+    assert immediate.stop is .Skipped && immediate.ran == 1 && immediate.detail == "no daemon"
+    assert immediate.original == "" && immediate.rerun == "" && immediate.frames.len() == 0
+
+    let after_reject = pw_observe(prop_test, policy, skip_taped_module(.AfterReject))
+    assert after_reject.stop is .Skipped && after_reject.ran == 1 && after_reject.detail == "no daemon"
+
+    let header_obs = pw_observe(prop_test, policy, skip_taped_module(.HeaderReason))
+    assert header_obs.stop is .Skipped
+    assert header_obs.detail == "previous blood failure: assert failed in dependency\nblood failure: assert failed in std.test.skip (x.blood:1)"
+
+    assert pw_observe(prop_test, policy, skip_taped_module(.BlankInSkip)).stop is .Failed
+    assert pw_observe(prop_test, policy, skip_taped_module(.OtherFnAssert)).stop is .Failed
+    // Caller-supplied site with hi > 0 pointing t.func at std.rt.test_skip must not forge a skip.
+    assert pw_observe(prop_test, policy, skip_taped_module(.FakeSiteSpoof)).stop is .Failed
+
+    // Skipping before consuming a strict-replay witness stays Skipped (does not drift on unread draws).
+    let unread_policy = TestPolicy {
+        engine: .Vm,
+        trusted_tape: true,
+        source: .Replay(std.tape.Replay { suite: "sim.case", seed: 5, draws: [2, 3] }),
+    }
+    let unread_test = ste_prop_resolve(.Some(blood.PropMeta {}), unread_policy)?
+    let unread = pw_observe(unread_test, unread_policy, skip_taped_module(.Immediate))
+    assert unread.stop is .Skipped && unread.detail == "no daemon"
+
+    // An out-of-range draw before calling skip still reports Drift.
+    let bad_policy = TestPolicy {
+        engine: .Vm,
+        trusted_tape: true,
+        source: .Replay(std.tape.Replay { suite: "sim.case", seed: 5, draws: [99] }),
+    }
+    let bad_test = ste_prop_resolve(.Some(blood.PropMeta {}), bad_policy)?
+    let bad = pw_observe(bad_test, bad_policy, skip_taped_module(.AfterPick))
+    assert bad.stop is .Drift
+}
+
+test "native runner handles skip in prop, seed-range, and single-case batches without masking failures" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("blood-native-skip")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let disk = blood.drive_core.system_disk()
+        let cc = blood.drive_core.cc_program()
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let stub = build_skip_stub(mut disk, dir, cc)?
+
+        let prop_policy = TestPolicy { engine: .Native, trusted_tape: true }
+        let prop_test = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(5), seed: .Some(20) }), prop_policy)?
+
+        // Zero-probe Active skip: stops on trial 1 without setting rerun.
+        let zero_probe_obs = run_prop_stub(prop_test, prop_policy, 0, stub, cwd)
+        assert zero_probe_obs.stop is .Skipped && zero_probe_obs.ran == 1 && zero_probe_obs.detail == "no docker" && zero_probe_obs.rerun == ""
+
+        // Later Active skip: stops immediately with no isolated rerun.
+        let late_obs = run_prop_stub(prop_test, prop_policy, 1, stub, cwd)
+        assert late_obs.stop is .Skipped && late_obs.ran == 3 && late_obs.detail == "late skip" && late_obs.rerun == ""
+        let prop_log = provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read_text("${dir}/prop_t2.log")? }
+        assert prop_log == "batch\n"
+
+        // Batch failure whose isolated rerun skips keeps the original failure.
+        let iso_skip_obs = run_prop_stub(prop_test, prop_policy, 2, stub, cwd)
+        assert iso_skip_obs.stop is .Failed && iso_skip_obs.detail.contains("real batch boom")
+
+        // Cumulative batch timeout whose isolated rerun skips with an Active slot reports Skipped;
+        // missing slot preserves Timeout and out-of-range case_index fails closed.
+        let to_test = ste_prop_resolve(.Some(blood.PropMeta { trials: .Some(5), seed: .Some(20) }), prop_policy)?
+        to_test.limit_ms = 250
+        let to_skip_obs = run_prop_stub(to_test, prop_policy, 6, stub, cwd)
+        assert to_skip_obs.stop is .Skipped && to_skip_obs.ran == 3 && to_skip_obs.detail == "timeout iso skip" && to_skip_obs.rerun == ""
+        let to_no_slot_obs = run_prop_stub(to_test, prop_policy, 7, stub, cwd)
+        assert to_no_slot_obs.stop is .Timeout && to_no_slot_obs.ran == 3
+        let to_oob_obs = run_prop_stub(to_test, prop_policy, 8, stub, cwd)
+        assert to_oob_obs.stop is .Failed && to_oob_obs.detail.contains("out-of-range case index 1")
+
+        // Skip after Done, without a progress slot, or with non-zero case_index fails closed.
+        let done_obs = run_prop_stub(prop_test, prop_policy, 3, stub, cwd)
+        assert done_obs.stop is .Failed && done_obs.detail == "skipped: after done (after completing progress slot)"
+        let no_slot_obs = run_prop_stub(prop_test, prop_policy, 4, stub, cwd)
+        assert no_slot_obs.stop is .Failed && no_slot_obs.detail == "skipped: no slot (no progress slot written)"
+        let prop_oob = run_prop_stub(prop_test, prop_policy, 5, stub, cwd)
+        assert prop_oob.stop is .Failed && prop_oob.detail.contains("out-of-range case index 1")
+
+        // Seed-range skip reports exact case_index + 1 progress without bisecting; OOB fails closed.
+        let range_policy = TestPolicy { engine: .Native, jobs: 1, source: .Seeds(SimSpan { start: 0, count: 8 }) }
+        let range_test = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], false)), range_policy)?
+        let batch_dir = ""
+        defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+        let host_env: Option<Vec<str>> = .None
+        let range_skip = run_native_seed_ranges(TestObservation { engine: .Native, stop: .Complete }, range_test, range_policy, 10, stub, .Pure, 8, cwd, mut batch_dir, mut host_env)
+        assert range_skip.stop is .Skipped && range_skip.ran == 7 && range_skip.detail == "range skip" && range_skip.rerun == ""
+        let range_log = provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read_text("${dir}/range.log")? }
+        assert range_log == "r\n"
+
+        let range_oob = run_native_seed_ranges(TestObservation { engine: .Native, stop: .Complete }, range_test, range_policy, 13, stub, .Pure, 8, cwd, mut batch_dir, mut host_env)
+        assert range_oob.stop is .Failed && range_oob.detail.contains("out-of-range case index 8")
+
+        let range_flake = run_native_seed_ranges(TestObservation { engine: .Native, stop: .Complete }, range_test, range_policy, 11, stub, .Pure, 8, cwd, mut batch_dir, mut host_env)
+        assert range_flake.stop is .Failed && range_flake.detail.contains("range boom") && range_flake.detail.contains("skipped")
+
+        // Timeout-triggered bisection: [0, 4) passes and [4, 8) skips at index 2 -> ran == 7.
+        let bisect_obs = TestObservation { engine: .Native, stop: .Complete }
+        let bisect_done = bisect_native_range(mut bisect_obs, range_test, range_policy, 16, stub, .Pure, 0, 8, .Timeout { elapsed_ms: 5000, limit_ms: 5000 }, cwd, mut batch_dir, mut host_env)
+        assert bisect_done && bisect_obs.stop is .Skipped && bisect_obs.ran == 7 && bisect_obs.detail == "bisect skip"
+
+        // Seeded run_tests_batch (with output enabled) records no replay token or rerun command.
+        let single_policy = TestPolicy { engine: .Native, output: true, source: .Seeds(SimSpan { start: 0, count: 2 }) }
+        let single_test = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([16], false)), single_policy)?
+        let single_obs = run_tests_batch(single_test, single_policy, ValidatedNativeCase { test_def: single_test.cone.test_def, dispatch: 12 }, .Binary(stub.clone()))
+        assert single_obs.stop is .Skipped && single_obs.ran == 1 && single_obs.detail == "single skip"
+        assert single_obs.original == "" && single_obs.rerun == "" && single_obs.stdout == "hello out\n" && single_obs.stderr == ""
+
+        let single_oob = run_tests_batch(single_test, single_policy, ValidatedNativeCase { test_def: single_test.cone.test_def, dispatch: 14 }, .Binary(stub.clone()))
+        assert single_oob.stop is .Failed && single_oob.detail.contains("out-of-range case index 1")
+
+        let stderr_spoof = run_tests_batch(single_test, single_policy, ValidatedNativeCase { test_def: single_test.cone.test_def, dispatch: 15 }, .Binary(stub.clone()))
+        assert stderr_spoof.stop is .Failed
+
+        // A full skip record followed by exit 1 (failed close or racing assertion) fails closed.
+        let close_fail = run_tests_batch(single_test, single_policy, ValidatedNativeCase { test_def: single_test.cone.test_def, dispatch: 17 }, .Binary(stub))
+        assert close_fail.stop is .Failed && close_fail.detail.contains("assert failed")
+    }
+}

@@ -1,0 +1,681 @@
+namespace diff
+
+/// How a conflicting hunk renders: `Merge` writes only `<<<<<<<` / `=======` / `>>>>>>>`,
+/// `Diff3` adds the `|||||||` base section, and `Zdiff3` peels the lines both sides already
+/// agree on out of the hunk before marking what is left.
+@derive(Copy)
+pub enum ConflictStyle { Merge, Diff3, Zdiff3 }
+
+/// One 3-way line merge's knobs: the marker width (Git's `%L`), the style, the labels Git hands
+/// a driver, and whether a one-line list conflict may resolve by set union.
+pub struct Merge3Options {
+    /// `0` means 7, and anything over 64 counts as 64.
+    pub marker_size: u64 = 7
+    pub style: ConflictStyle = ConflictStyle.Merge
+    pub base_label: str = ""
+    pub ours_label: str = ""
+    pub theirs_label: str = ""
+    /// Resolve a 1-line list conflict (`@derive(Eq, Show)`, `needs { a, b }`) by union when the
+    /// prefix, the suffix and every element are pure atoms. The caller re-parses the result.
+    pub union_lists: bool = false
+    /// Optional explicit EOL (`\r\n` or `\n`) for conflict markers and synthesized line breaks.
+    /// Empty means auto-detect from `ours` / `base` / `theirs`.
+    pub eol: str = ""
+}
+
+/// A merged file's bytes and how many hunks conflicted.
+pub struct Merge3Out {
+    pub bytes: std.bytes.Bytes
+    pub conflicts: u64
+}
+
+/// One side's changed run: base lines `[b0, b1)` became that side's `[s0, s1)`.
+@derive(Copy)
+priv struct Change { priv b0: u64, priv b1: u64, priv s0: u64, priv s1: u64 }
+
+/// One side's changed runs, a `Delete` and the `Insert` that touches it coalesced into one
+/// replacement: left apart, the other side's edit at the seam reads as independent and lands
+/// between the halves.
+priv fn changes_of(edits: Vec<Edit>) -> Vec<Change> {
+    let out: Vec<Change> = Vec.with_capacity<Change>(edits.len())
+    for e in edits {
+        if e.op is EditOp.Equal { continue }
+        let c = Change { b0: e.a_start, b1: e.a_start + e.a_len, s0: e.b_start, s1: e.b_start + e.b_len }
+        let n = out.len()
+        if n > 0 && out[n - 1].b1 == c.b0 && out[n - 1].s1 == c.s0 {
+            out[n - 1] = Change { b0: out[n - 1].b0, b1: c.b1, s0: out[n - 1].s0, s1: c.s1 }
+            continue
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The line ending `d` uses when it contains a newline: CRLF when any `\r\n` is present, LF
+/// when only bare `\n` is present, or `None` when `d` holds no line break.
+priv fn detect_eol(d: [u8]) -> Option<Ending> {
+    if contains_crlf(d) { return .Some(.Crlf) }
+    if std.bytes.find_byte(d, 0, d.len(), '\n') < d.len() { .Some(.Lf) } else { .None }
+}
+
+/// Selects the marker EOL: a non-empty `explicit` wins; otherwise the first of `ours`, `base`,
+/// and `theirs` (deliberately matching `Merge3Options.eol`) with a line break picks CRLF or LF,
+/// defaulting to LF.
+priv fn resolve_eol(explicit: str, ours: [u8], base: [u8], theirs: [u8]) -> view str {
+    if explicit.len() > 0 { return explicit }
+    let found: Ending = detect_eol(ours) ?? detect_eol(base) ?? detect_eol(theirs) ?? .Lf
+    match found {
+        .Crlf => "\r\n",
+        .Lf => "\n",
+    }
+}
+
+/// Ends `out` with `eol` unless it is empty or already ends a line, so a marker never glues
+/// onto a code line whose file had no final newline.
+priv fn ensure_eol(mut out: std.bytes.Bytes, eol: str) {
+    if out.len() > 0 && out.byte(out.len() - 1) != '\n' { out.push_str(eol) }
+}
+
+priv fn push_range(mut out: std.bytes.Bytes, d: [u8], l: Lines, from: u64, to: u64) {
+    if from >= to || to > l.len() { return }
+    out.push_bytes(d[l.starts[from]..l.starts[to]])
+}
+
+priv fn push_marker(mut out: std.bytes.Bytes, ch: u8, width: u64, label: str, eol: str) {
+    ensure_eol(mut out, eol)
+    let k: u64 = 0
+    while k < width {
+        out.push_byte(ch)
+        k += 1
+    }
+    if label != "" {
+        out.push_byte(' ')
+        out.push_str(label)
+    }
+    out.push_str(eol)
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, d: [u8], eol: str) {
+    if d.len == 0 { return }
+    out.push_bytes(d)
+    if d[d.len - 1] != '\n' { out.push_str(eol) }
+}
+
+/// Git's `conflict-marker-size`: `0` means its default, and anything past 64 clamps.
+priv fn marker_width(n: u64) -> u64 {
+    if n == 0 { 7 } else if n > 64 { 64 } else { n }
+}
+
+/// Whether `d` is exactly one line (its only `\n`, if any, is its last byte).
+priv fn one_line(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len {
+        if d[i] == '\n' { return i + 1 == d.len }
+        i += 1
+    }
+    true
+}
+
+/// The order-preserving set union of one list line's elements over `(ours, base, theirs)`: start
+/// from ours' written order, drop what theirs deleted, append what theirs added. Elements are byte
+/// ranges of the line they came from, so nothing but the answer allocates.
+priv fn union_list_line(base: str, ours: str, theirs: str) -> Option<str> {
+    let ob = match union_bounds(base) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let oa = match union_bounds(ours) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ot = match union_bounds(theirs) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // The prefix and the suffix are the same text on all three lines, or this is no list.
+    if !std.bytes.eq(base[0u64..ob.0], ours[0u64..oa.0]) || !std.bytes.eq(theirs[0u64..ot.0], ours[0u64..oa.0]) { return .None }
+    if !std.bytes.eq(base[ob.1..base.len], ours[oa.1..ours.len]) || !std.bytes.eq(theirs[ot.1..theirs.len], ours[oa.1..ours.len]) { return .None }
+    let eo = match atom_ranges(base, 2u8, ob.0, ob.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ea = match atom_ranges(ours, 0u8, oa.0, oa.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let et = match atom_ranges(theirs, 1u8, ot.0, ot.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sorted_inputs: bool = atoms_sorted(ours, ea) && atoms_sorted(base, eo)
+    let out: Vec<AtomRef> = Vec.with_capacity(ea.len() + et.len())
+    if eo.len() + ea.len() + et.len() <= 16u64 {
+        for x in ea {
+            if atoms_hold_mixed(eo, base, x, ours) && !atoms_hold_mixed(et, theirs, x, ours) { continue }
+            if !atom_refs_hold(ours, ours, out, x) { out.push(x) }
+        }
+        for y in et {
+            if !atoms_hold_mixed(eo, base, y, theirs) && !atom_refs_hold(ours, theirs, out, y) {
+                out.push(y)
+            }
+        }
+    } else {
+        let base_set: Set<str> = Set.new()
+        for r in eo { let _ = base_set.insert(base[r.lo..r.hi].clone()) }
+        let theirs_set: Set<str> = Set.new()
+        for r in et { let _ = theirs_set.insert(theirs[r.lo..r.hi].clone()) }
+        let out_set: Set<str> = Set.new()
+        for x in ea {
+            let s: str = ours[x.lo..x.hi]
+            if base_set.contains_str(s) && !theirs_set.contains_str(s) { continue }
+            if !out_set.contains_str(s) {
+                let _ = out_set.insert(s.clone())
+                out.push(x)
+            }
+        }
+        for y in et {
+            let s: str = theirs[y.lo..y.hi]
+            if !base_set.contains_str(s) && !out_set.contains_str(s) {
+                let _ = out_set.insert(s.clone())
+                out.push(y)
+            }
+        }
+    }
+    if out.len() == 0u64 { return .None }
+    if sorted_inputs && out.len() > 1u64 {
+        if out.len() <= 16u64 {
+            let i: u64 = 1u64
+            while i < out.len() {
+                let j: u64 = i
+                while j > 0u64 && atom_ref_lt(ours, theirs, out[j], out[j - 1u64]) {
+                    let tmp = out[j]
+                    out[j] = out[j - 1u64]
+                    out[j - 1u64] = tmp
+                    j -= 1u64
+                }
+                i += 1u64
+            }
+        } else {
+            out.sort_by(|a: AtomRef, b: AtomRef| -> std.Ordering {
+                let la = atom_line(ours, theirs, a)
+                let lb = atom_line(ours, theirs, b)
+                std.text.cmp(la[a.lo..a.hi], lb[b.lo..b.hi])
+            })
+        }
+    }
+    let line: str = ours[0u64..oa.0].clone()
+    let k: u64 = 0u64
+    while k < out.len() {
+        if k > 0u64 { line.push(", ") }
+        let r = out[k]
+        let src_line = atom_line(ours, theirs, r)
+        line.push(src_line[r.lo..r.hi])
+        k += 1u64
+    }
+    line.push(ours[oa.1..ours.len])
+    Option.Some(line)
+}
+
+/// One list element as a byte range of the line it was read from: `src` 0 is ours, 1 is theirs,
+/// 2 is base. Only ours' and theirs' elements reach `atom_line`; base's are read through
+/// their own line (`atoms_sorted`, `atoms_hold_mixed`).
+@derive(Copy)
+priv struct AtomRef {
+    priv src: u8
+    priv lo: u64
+    priv hi: u64
+}
+
+priv fn atom_line(ours: str, theirs: str, a: AtomRef) -> view str {
+    if a.src == 0u8 { ours } else { theirs }
+}
+
+priv fn atom_ref_eq(ours: str, theirs: str, a: AtomRef, b: AtomRef) -> bool {
+    let la = atom_line(ours, theirs, a)
+    let lb = atom_line(ours, theirs, b)
+    std.bytes.eq(la[a.lo..a.hi], lb[b.lo..b.hi])
+}
+
+/// Lexicographic byte order of two elements.
+priv fn atom_ref_lt(ours: str, theirs: str, a: AtomRef, b: AtomRef) -> bool {
+    atom_lt(atom_line(ours, theirs, a), a, atom_line(ours, theirs, b), b)
+}
+
+/// Lexicographic byte order of element `a` of line `la` against element `b` of line `lb`.
+priv fn atom_lt(la: str, a: AtomRef, lb: str, b: AtomRef) -> bool {
+    let n = a.hi - a.lo
+    let m = b.hi - b.lo
+    let lim = if n < m { n } else { m }
+    let i: u64 = 0u64
+    while i < lim {
+        let ba = la.byte(a.lo + i)
+        let bb = lb.byte(b.lo + i)
+        if ba < bb { return true }
+        if ba > bb { return false }
+        i += 1u64
+    }
+    n < m
+}
+
+priv fn atom_refs_hold(ours: str, theirs: str, rs: Vec<AtomRef>, x: AtomRef) -> bool {
+    for r in rs {
+        if atom_ref_eq(ours, theirs, r, x) { return true }
+    }
+    false
+}
+
+/// Whether `rs` (elements of `rs_line`) holds `x`, comparing element bytes only.
+priv fn atoms_hold_mixed(rs: Vec<AtomRef>, rs_line: str, x: AtomRef, x_line: str) -> bool {
+    for r in rs {
+        if std.bytes.eq(rs_line[r.lo..r.hi], x_line[x.lo..x.hi]) { return true }
+    }
+    false
+}
+
+/// A list element's first byte after leading spaces.
+priv fn atom_lo(line: str, lo: u64, hi: u64) -> u64 {
+    let i: u64 = lo
+    while i < hi && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1u64 }
+    i
+}
+
+/// A list element's last byte before trailing spaces.
+priv fn atom_hi(line: str, lo: u64, hi: u64) -> u64 {
+    let i: u64 = hi
+    while i > lo && (line.byte(i - 1u64) == ' ' || line.byte(i - 1u64) == '\t') { i -= 1u64 }
+    i
+}
+
+/// A pure list atom: an identifier or a dotted path, and nothing else. A quoted string, a call,
+/// a nested delimiter, an operator or a number makes the line ordinary code, which keeps the
+/// ordinary conflict: a positional argument is not a set member.
+priv fn atom_bytes_ok(line: str, lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let first = line.byte(lo)
+    let lead = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_' || first == '.'
+    if !lead { return false }
+    for i in lo..hi {
+        let b = line.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The byte ranges one `,`-separated list body holds, or `None` when an element is no atom.
+priv fn atom_ranges(line: str, src: u8, lo: u64, hi: u64) -> Option<Vec<AtomRef>> {
+    let out: Vec<AtomRef> = []
+    let start: u64 = lo
+    let i: u64 = lo
+    while i <= hi {
+        if i == hi || line.byte(i) == ',' {
+            let a = atom_lo(line, start, i)
+            let b = atom_hi(line, a, i)
+            if !atom_bytes_ok(line, a, b) { return .None }
+            out.push(AtomRef { src: src, lo: a, hi: b })
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+/// Whether `rs`, every one an element of `line`, are in ascending byte order.
+priv fn atoms_sorted(line: str, rs: Vec<AtomRef>) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < rs.len() {
+        if atom_lt(line, rs[i + 1u64], line, rs[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Where a set-like declaration clause's elements start and end. Only two shapes qualify: an
+/// `@derive(...)` attribute line and a `needs { ... }` / `fails { ... }` clause line, each the
+/// whole trimmed line with one matching close right before its newline. Any other line is
+/// ordinary code, so a list-looking expression in a body keeps the ordinary conflict.
+priv fn union_bounds(line: str) -> Option<(u64, u64)> {
+    let lb: [u8] = line
+    let end: u64 = std.bytes.find_byte(lb, 0u64, lb.len, 10u8)
+    let i: u64 = 0
+    while i < end && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    let open: u64 = if clause_starts(line, i, end, "@derive(") {
+        i + 8u64
+    } else if clause_starts(line, i, end, "needs {") {
+        i + 7u64
+    } else if clause_starts(line, i, end, "fails {") {
+        i + 7u64
+    } else {
+        return .None
+    }
+    let opener: u8 = line.byte(open - 1u64)
+    let hi: u64 = end
+    while hi > open && (line.byte(hi - 1u64) == ' ' || line.byte(hi - 1u64) == '\t' || line.byte(hi - 1u64) == '\r') { hi -= 1u64 }
+    if hi <= open { return .None }
+    let want: u8 = if opener == '(' { ')' } else { '}' }
+    if line.byte(hi - 1u64) != want { return .None }
+    let start: u64 = open
+    let body_hi: u64 = hi - 1u64
+    let stop: u64 = body_hi
+    while start < body_hi && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1u64 }
+    while stop > start && (line.byte(stop - 1u64) == ' ' || line.byte(stop - 1u64) == '\t') { stop -= 1u64 }
+    if start == stop { return .None }
+    Option.Some { value: (start, stop) }
+}
+
+/// Whether `line[at..end]` opens with `pat`.
+priv fn clause_starts(line: str, at: u64, end: u64, pat: str) -> bool {
+    if at + pat.len > end { return false }
+    let k: u64 = 0
+    while k < pat.len {
+        if line.byte(at + k) != pat.byte(k) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Render one side over a base region with `n` of its own changes consumed: unchanged base
+/// lines come from the side's own bytes, so nothing the writer shaped is reformatted.
+priv fn render_cluster(mut out: std.bytes.Bytes, side: [u8], ls: Lines, changes: Vec<Change>, ci: u64, n: u64, region_b0: u64, region_b1: u64, mut side_at: u64) -> u64 {
+    let at = region_b0
+    let k: u64 = 0
+    while k < n {
+        let c = changes[ci + k]
+        push_range(mut out, side, ls, side_at, side_at + (c.b0 - at))
+        side_at += c.b0 - at
+        push_range(mut out, side, ls, c.s0, c.s1)
+        side_at = c.s1
+        at = c.b1
+        k += 1
+    }
+    push_range(mut out, side, ls, side_at, side_at + (region_b1 - at))
+    side_at + (region_b1 - at)
+}
+
+/// Reconstructs changed-line masks from `diff_prepared` and runs `slide` across the shared merge
+/// window, letting changed runs move across pair-local trim and patience-anchor boundaries.
+priv fn aligned_changes(base: [u8], lb: Lines, side: [u8], ls: Lines) -> Vec<Change> {
+    let edits = diff_prepared(base, lb, side, ls)
+    let left = Vec.filled(lb.len(), KEEP)
+    let right = Vec.filled(ls.len(), KEEP)
+    for e in edits {
+        match e.op {
+            .Equal => {},
+            .Delete => {
+                for k in e.a_start..e.a_start + e.a_len { left[k] = DROP }
+            },
+            .Insert => {
+                for k in e.b_start..e.b_start + e.b_len { right[k] = DROP }
+            },
+        }
+    }
+    slide(base, lb.starts.view_of(), mut left, right.view_of())
+    slide(side, ls.starts.view_of(), mut right, left.view_of())
+    let slid: Vec<Edit> = Vec.with_capacity(edits.len())
+    append_script(mut slid, left.view_of(), right.view_of(), 0, 0)
+    changes_of(slid)
+}
+
+/// Bytes of `tail` matching repeated cycles of `src` lines `[from, from + span)`.
+priv fn slide_tail_bytes(src: [u8], starts: [u64], from: u64, span: u64, tail: [u8]) -> u64 {
+    if span == 0 { return 0 }
+    let at: u64 = 0
+    let step: u64 = 0
+    while at < tail.len() {
+        let nl = std.bytes.find_byte(tail, at, tail.len(), '\n')
+        let next = if nl < tail.len() { nl + 1 } else { tail.len() }
+        let idx = from + (step % span)
+        if !bytes_eq_inline(src[starts[idx]..starts[idx + 1]], tail[at..next]) { break }
+        at = next
+        step += 1
+    }
+    at
+}
+
+/// Bytes of the shared suffix `tail` that a trailing pure insertion or deletion can slide across,
+/// matching `slide` on the untrimmed file without indexing the rest of `tail`.
+priv fn trailing_slide_bytes(
+    changes: Vec<Change>,
+    base: [u8],
+    lb: Lines,
+    side: [u8],
+    ls: Lines,
+    tail: [u8],
+) -> u64 {
+    if changes.is_empty() || tail.len() == 0 { return 0 }
+    let last = changes[changes.len() - 1]
+    if last.b1 != lb.len() || last.s1 != ls.len() { return 0 }
+    if last.b0 == last.b1 {
+        return slide_tail_bytes(side, ls.starts.view_of(), last.s0, last.s1 - last.s0, tail)
+    }
+    if last.s0 == last.s1 {
+        return slide_tail_bytes(base, lb.starts.view_of(), last.b0, last.b1 - last.b0, tail)
+    }
+    0
+}
+
+/// Whether a single-side edit window `[p, base.len - s)` -> `[p, side.len - s)` trimmed by maximal
+/// common prefix `p` and complete-line suffix `s > 0` cannot slide past `base.len - s` under
+/// `slide`: a pure insertion or deletion is already at its rightmost anchor by maximality of `p`,
+/// and a one-line replacement stays pinned to its opposite changed line.
+priv fn pinned_window(base: [u8], side: [u8], p: u64, s: u64) -> bool {
+    let e = base.len() - s
+    let f = side.len() - s
+    if e == p || f == p { return true }
+    one_line(base[p..e]) && one_line(side[p..f])
+}
+
+/// Splice two strictly disjoint single-side edit windows around an unchanged middle slice of `base`.
+priv fn disjoint_merge(base: [u8], first: [u8], p1: u64, s1: u64, second: [u8], p2: u64, s2: u64) -> Merge3Out {
+    let e1 = base.len - s1
+    let out = std.bytes.Bytes.with_capacity((first.len - s1) + (p2 - e1) + (second.len - p2))
+    out.push_bytes(base[0..p1]); out.push_bytes(first[p1..first.len - s1])
+    out.push_bytes(base[e1..p2]); out.push_bytes(second[p2..second.len - s2]); out.push_bytes(base[base.len - s2..base.len])
+    Merge3Out { bytes: out, conflicts: 0 }
+}
+
+/// The whole of `ours` against `theirs` with `base` as the ancestor, as Git's 3-way text merge
+/// would answer it. Every byte the two sides agree on is copied verbatim; a hunk only one side
+/// changed is that side's own bytes; a hunk both changed is theirs when the two agree, else the
+/// `%L`-wide conflict block (one count per hunk).
+pub fn merge_lines_3way(base: [u8], ours: [u8], theirs: [u8], opts: Merge3Options) -> Merge3Out {
+    let p_bo = common_prefix_bytes(base, ours)
+    if p_bo == base.len && p_bo == ours.len { return Merge3Out { bytes: copy_bytes(theirs), conflicts: 0 } }
+    let p_bt = common_prefix_bytes(base, theirs)
+    if p_bt == base.len && p_bt == theirs.len { return Merge3Out { bytes: copy_bytes(ours), conflicts: 0 } }
+    if ours.len == theirs.len && std.bytes.eq(ours, theirs) {
+        return Merge3Out { bytes: copy_bytes(ours), conflicts: 0 }
+    }
+    let pref_bo = snap_prefix_line(base, p_bo)
+    let pref_bt = snap_prefix_line(base, p_bt)
+    let suf_bo = common_suffix_lines(base, ours, pref_bo)
+    let suf_bt = common_suffix_lines(base, theirs, pref_bt)
+    if base.len() - suf_bo < pref_bt && base[pref_bt - 1] == '\n'
+       && pinned_window(base, ours, pref_bo, suf_bo) {
+        return disjoint_merge(base, ours, pref_bo, suf_bo, theirs, pref_bt, suf_bt)
+    }
+    if base.len() - suf_bt < pref_bo && base[pref_bo - 1] == '\n'
+       && pinned_window(base, theirs, pref_bt, suf_bt) {
+        return disjoint_merge(base, theirs, pref_bt, suf_bt, ours, pref_bo, suf_bo)
+    }
+    let pref = std.num.min(pref_bo, pref_bt)
+    let suf = std.num.min(suf_bo, suf_bt)
+    let mb = base[pref..base.len - suf]
+    let mo = ours[pref..ours.len - suf]
+    let mt = theirs[pref..theirs.len - suf]
+    let eol_set = false
+    let eol: view str = ""
+    let width = marker_width(opts.marker_size)
+    let cap = std.num.max(base.len, std.num.max(ours.len, theirs.len)) + 64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    if pref > 0 { out.push_bytes(base[0..pref]) }
+    let lb = split_lines(mb)
+    let la = split_lines(mo)
+    let lt = split_lines(mt)
+    let ca = aligned_changes(mb, lb, mo, la)
+    let cb = aligned_changes(mb, lb, mt, lt)
+    if suf > 0 {
+        let tail = base[base.len() - suf..base.len()]
+        let extra = std.num.max(
+            trailing_slide_bytes(ca, mb, lb, mo, la, tail),
+            trailing_slide_bytes(cb, mb, lb, mt, lt, tail),
+        )
+        if extra > 0 {
+            suf -= extra
+            mb = base[pref..base.len() - suf]
+            mo = ours[pref..ours.len() - suf]
+            mt = theirs[pref..theirs.len() - suf]
+            lb = split_lines(mb)
+            la = split_lines(mo)
+            lt = split_lines(mt)
+            ca = aligned_changes(mb, lb, mo, la)
+            cb = aligned_changes(mb, lb, mt, lt)
+        }
+    }
+    let ours_slice = std.bytes.Bytes.new()
+    let theirs_slice = std.bytes.Bytes.new()
+    let conflicts: u64 = 0
+    let cur: u64 = 0
+    let side_a: u64 = 0
+    let side_b: u64 = 0
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < ca.len() || ib < cb.len() {
+        let a_start = if ia < ca.len() { ca[ia].b0 } else { std.u64.MAX }
+        let a_end = if ia < ca.len() { ca[ia].b1 } else { std.u64.MAX }
+        let b_start = if ib < cb.len() { cb[ib].b0 } else { std.u64.MAX }
+        let b_end = if ib < cb.len() { cb[ib].b1 } else { std.u64.MAX }
+        // One side's run is independent only when at least one unchanged base line separates it
+        // from the other's start (strict `<`, matching Git's `xdiff`). Touching changes coalesce
+        // into one conflict region below unless both sides wrote identical bytes.
+        let has_a: bool = ia < ca.len()
+        let has_b: bool = ib < cb.len()
+        let a_only: bool = has_a && (!has_b || a_end < b_start)
+        let b_only: bool = has_b && (!has_a || b_end < a_start)
+        if a_only {
+            let a = ca[ia]
+            // Theirs kept base `[cur, a.b1)` unchanged, so its cursor moves past all of it.
+            push_range(mut out, mb, lb, cur, a.b0)
+            side_b += a.b1 - cur
+            push_range(mut out, mo, la, a.s0, a.s1)
+            side_a = a.s1
+            cur = a.b1
+            ia += 1
+            continue
+        }
+        if b_only {
+            let b = cb[ib]
+            push_range(mut out, mb, lb, cur, b.b0)
+            side_a += b.b1 - cur
+            push_range(mut out, mt, lt, b.s0, b.s1)
+            side_b = b.s1
+            cur = b.b1
+            ib += 1
+            continue
+        }
+        // Both sides changed one region: coalesce every change that touches it.
+        let region_b0 = if a_start < b_start { a_start } else { b_start }
+        let region_b1 = if a_end > b_end { a_end } else { b_end }
+        let na: u64 = 0
+        let nb: u64 = 0
+        loop {
+            let grew = false
+            while ia + na < ca.len() && ca[ia + na].b0 <= region_b1 {
+                let c = ca[ia + na]
+                if c.b1 > region_b1 { region_b1 = c.b1 }
+                na += 1
+                grew = true
+            }
+            while ib + nb < cb.len() && cb[ib + nb].b0 <= region_b1 {
+                let c = cb[ib + nb]
+                if c.b1 > region_b1 { region_b1 = c.b1 }
+                nb += 1
+                grew = true
+            }
+            if !grew { break }
+        }
+        push_range(mut out, mb, lb, cur, region_b0)
+        side_a += region_b0 - cur
+        side_b += region_b0 - cur
+        cur = region_b1
+        ours_slice.clear()
+        theirs_slice.clear()
+        let next_a = render_cluster(mut ours_slice, mo, la, ca, ia, na, region_b0, region_b1, mut side_a)
+        let next_b = render_cluster(mut theirs_slice, mt, lt, cb, ib, nb, region_b0, region_b1, mut side_b)
+        side_a = next_a
+        side_b = next_b
+        ia += na
+        ib += nb
+        let base_lo = lb.starts[region_b0]
+        let base_hi = lb.starts[region_b1]
+        let base_slice = mb[base_lo..base_hi]
+        if std.bytes.eq(ours_slice.view_of(), theirs_slice.view_of()) {
+            out.push_bytes(ours_slice.view_of())
+        } else {
+            let merged_line: Option<str> = Option.None
+            if opts.union_lists && one_line(ours_slice.view_of()) && one_line(theirs_slice.view_of()) && one_line(base_slice) {
+                let bs: str = std.bytes.to_str(base_slice) ?? ""
+                let os: str = std.bytes.to_str(ours_slice.view_of()) ?? ""
+                let ts: str = std.bytes.to_str(theirs_slice.view_of()) ?? ""
+                if os.len > 0 && ts.len > 0 && bs.len > 0 {
+                    merged_line = union_list_line(bs, os, ts)
+                }
+            }
+            match merged_line {
+                .Some(line) => out.push_str(line),
+                .None => {
+                    if !eol_set { eol = resolve_eol(opts.eol, ours, base, theirs); eol_set = true }
+                    conflicts += push_conflict(mut out, base_slice, ours_slice.view_of(), theirs_slice.view_of(), opts, eol, width)
+                },
+            }
+        }
+    }
+    push_range(mut out, mb, lb, cur, lb.len())
+    if suf > 0 { out.push_bytes(base[base.len - suf..base.len]) }
+    Merge3Out { bytes: out, conflicts: conflicts }
+}
+
+/// A conflict block around three whole slices, the shape a caller uses when it must give up on a
+/// finer merge and keep every byte of both sides.
+pub fn conflict_block(base: [u8], ours: [u8], theirs: [u8], opts: Merge3Options) -> Merge3Out {
+    let eol = resolve_eol(opts.eol, ours, base, theirs)
+    let width = marker_width(opts.marker_size)
+    let out = std.bytes.Bytes.with_capacity(base.len + ours.len + theirs.len + 64)
+    let count = push_conflict(mut out, base, ours, theirs, opts, eol, width)
+    Merge3Out { bytes: out, conflicts: count }
+}
+
+/// Write one hunk's conflict markers. `Zdiff3` moves the lines both sides agree on outside the
+/// markers, so a reviewer sees only what actually differs.
+priv fn push_conflict(mut out: std.bytes.Bytes, base: [u8], ours: [u8], theirs: [u8], opts: Merge3Options, eol: str, width: u64) -> u64 {
+    if !(opts.style is ConflictStyle.Zdiff3) {
+        push_marker(mut out, '<', width, opts.ours_label, eol)
+        push_section(mut out, ours, eol)
+        if opts.style is ConflictStyle.Diff3 {
+            push_marker(mut out, '|', width, opts.base_label, eol)
+            push_section(mut out, base, eol)
+        }
+        push_marker(mut out, '=', width, "", eol)
+        push_section(mut out, theirs, eol)
+        push_marker(mut out, '>', width, opts.theirs_label, eol)
+        return 1
+    }
+    let raw_p = common_prefix_bytes(ours, theirs)
+    let p_end = if raw_p == ours.len && raw_p == theirs.len { raw_p } else { snap_prefix_line(ours, raw_p) }
+    let s_len = common_suffix_lines(ours, theirs, p_end)
+    let shared_pref = ours[0u64..p_end]
+    let shared_suf = ours[ours.len - s_len..ours.len]
+    let raw_bp = common_prefix_bytes(base, shared_pref)
+    let bp_end = if raw_bp == base.len && raw_bp == shared_pref.len { raw_bp } else { snap_prefix_line(base, raw_bp) }
+    let bs_len = common_suffix_lines(base[bp_end..base.len], shared_suf, 0u64)
+    out.push_bytes(shared_pref)
+    push_marker(mut out, '<', width, opts.ours_label, eol)
+    push_section(mut out, ours[p_end..ours.len - s_len], eol)
+    push_marker(mut out, '|', width, opts.base_label, eol)
+    push_section(mut out, base[bp_end..base.len - bs_len], eol)
+    push_marker(mut out, '=', width, "", eol)
+    push_section(mut out, theirs[p_end..theirs.len - s_len], eol)
+    push_marker(mut out, '>', width, opts.theirs_label, eol)
+    out.push_bytes(shared_suf)
+    1
+}

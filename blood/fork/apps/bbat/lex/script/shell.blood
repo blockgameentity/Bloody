@@ -1,0 +1,385 @@
+/// POSIX/Bash shell line lexer, heredoc tracking, and keyword helpers.
+namespace bbat
+
+// ---------------------------------------------------------------------------
+// Shell / Bash
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sh_word_break(b: u8) -> bool {
+    is_space(b) || b == ';' || b == '&' || b == '|' || b == '<' || b == '>' || b == '('
+        || b == ')' || b == '`'
+}
+
+@inline
+priv fn script_delimiter_len(n: u64) -> u8 {
+    if n > std.u8.MAX.to_u64() { std.u8.MAX } else { n.to_u8() }
+}
+
+/// Parse a heredoc opener starting at the first `<` of `<<`, recording the delimiter hash,
+/// its length and the tab-strip flag in `state`. Returns the index after the word.
+priv fn sh_heredoc_open(line: [u8], at: u64, mut state: LexState) -> u64 {
+    let n: u64 = line.len()
+    let p = at + 2
+    let strip = p < n && line[p] == '-'
+    let start = scan_hspace(line, if strip { p + 1 } else { p })
+    if start == n || sh_word_break(line[start]) || line[start] == '#' { return start }
+
+    // Hash the quote-removed word as we go. Quoted and unquoted parts concatenate;
+    // inside double quotes only shell-special bytes lose their backslash.
+    let i = start
+    let q: u8 = 0
+    let len: u64 = 0
+    let hash = FNV_OFFSET_32
+    while i < n {
+        let b = line[i]
+        if q == 0 && sh_word_break(b) { break }
+        i += 1
+        if q == 0 && (b == '\'' || b == '"') {
+            q = b
+            continue
+        }
+        if q != 0 && b == q {
+            q = 0
+            continue
+        }
+        if b == '\\' && q != '\'' {
+            if i == n { return n }
+            let next = line[i]
+            if q == 0 || next == '$' || next == '"' || next == '\\' || next == '`' {
+                b = next
+                i += 1
+            }
+        }
+        hash = fnv1a_byte(hash, b)
+        len += 1
+    }
+    if q != 0 { return i }
+    state.depth = 1
+    state.delim = if strip { 1 } else { 0 }
+    state.heredoc_len = script_delimiter_len(len)
+    state.extra = hash
+    i
+}
+
+/// True when `line[start..]` is the active heredoc delimiter.
+priv fn sh_heredoc_matches(line: [u8], start: u64, st: LexState) -> bool {
+    let n: u64 = line.len()
+    if script_delimiter_len(n - start) != st.heredoc_len {
+        return false
+    }
+    fnv1a_32(line, start, n) == st.extra
+}
+
+/// A literal `$` ends before the next byte so the caller still sees quotes and escapes.
+priv fn sh_var_end(line: [u8], at: u64) -> u64 {
+    let n: u64 = line.len()
+    let i: u64 = at + 1
+    if i >= n {
+        return n
+    }
+    let b: u8 = line[i]
+    if b == '{' {
+        let close: u64 = std.bytes.find_byte(line, i + 1, n, '}')
+        if close >= n {
+            return n
+        }
+        return close + 1
+    }
+    if is_ident_start(b) {
+        return scan_ident(line, i)
+    }
+    if is_digit(b) || b == '?' || b == '$' || b == '!' || b == '#' || b == '*' || b == '@' || b == '-' {
+        return i + 1
+    }
+    i
+}
+
+/// Ordinary single quotes are literal. ANSI-C quotes allow escapes but no expansions;
+/// locale quotes have the same rules as ordinary double quotes.
+@overflow(wrap)
+priv fn sh_quote_scan(line: [u8], from: u64, mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) -> u64 {
+    let n = line.len()
+    let double = state.mode == .ShellDouble
+    let single = state.mode == .ShellSingle
+    let delim: u8 = if double { '"' } else { '\'' }
+    let i = from
+    while i < n {
+        let hit: u64 = if single {
+            std.bytes.find_byte(line, i, n, delim)
+        } else if double {
+            std.bytes.find_byte3(line, i, n, delim, '\\', '$')
+        } else {
+            std.bytes.find_byte2(line, i, n, delim, '\\')
+        }
+        if hit >= n { break }
+        let b = line[hit]
+        if b == delim {
+            emit_span(mut spans, hit + 1, .StringLit, emit)
+            state.mode = .Normal
+            return hit + 1
+        }
+        if b == '\\' {
+            emit_span(mut spans, hit, .StringLit, emit)
+            i = if hit + 1 < n { hit + 2 } else { n }
+            emit_span(mut spans, i, .Escape, emit)
+        } else {
+            if hit + 1 < n && line[hit + 1] == '(' {
+                emit_span(mut spans, hit, .StringLit, emit)
+                return hit
+            }
+            let end = sh_var_end(line, hit)
+            if end > hit + 1 {
+                emit_span(mut spans, hit, .StringLit, emit)
+                emit_span(mut spans, end, .Variable, emit)
+            }
+            i = end
+        }
+    }
+    emit_span(mut spans, n, .StringLit, emit)
+    n
+}
+
+/// Classify a shell word by length bucket.
+/// Classify a shell word into `'K'` (Keyword), `'C'` (Control), `'O'` (Control that opens a
+/// command position for the next word), or `0` (Plain).
+@overflow(wrap)
+priv fn sh_ident_tag(line: [u8], from: u64, to: u64) -> u8 {
+    match to - from {
+        2 => kw_tag_2(line, from, b"doOfiCifOinC"),
+        3 => kw_tag_3(line, from, b"forCsetK"),
+        4 => kw_tag_4(line, from, b"caseCdoneCechoKelifOelseOesacCevalKexecKexitCtestKthenOtimeOtrapKtrueK"),
+        5 => kw_tag_n(line, from, 5, b"breakCfalseKlocalKshiftCunsetKuntilOwhileO"),
+        6 => kw_tag_n(line, from, 6, b"coprocOexportKprintfKreturnCselectCsourceK"),
+        7 => kw_tag_n(line, from, 7, b"declareKtypesetK"),
+        8 => kw_tag_n(line, from, 8, b"continueCfunctionCreadonlyK"),
+        _ => 0u8,
+    }
+}
+
+/// Byte length of a shell operator starting at `at`, or 0 for a single byte.
+priv fn sh_operator_len(line: [u8], at: u64) -> u64 {
+    let n: u64 = line.len()
+    if at + 2 <= n {
+        let a: u8 = line[at]
+        let b: u8 = line[at + 1]
+        if a == '&' && (b == '&' || b == '>') {
+            return 2
+        }
+        if a == '|' && (b == '|' || b == '&') {
+            return 2
+        }
+        if a == '>' && (b == '>' || b == '&' || b == '|') {
+            return 2
+        }
+        if a == '<' && (b == '<' || b == '&') {
+            return 2
+        }
+        if a == ';' && (b == ';' || b == '&') {
+            return 2
+        }
+        if (a == '=' || a == '!') && b == '=' {
+            return 2
+        }
+        if (a == '[' && b == '[') || (a == ']' && b == ']') {
+            return 2
+        }
+    }
+    0
+}
+
+/// A bare '((' can also start two subshells. Adjacent command words or a
+/// quoted heredoc are evidence of shell syntax before the first ')' arrives.
+priv fn sh_arithmetic_pair(line: [u8], from: u64) -> bool {
+    let first = scan_hspace(line, from)
+    if first >= line.len() || !is_ident_start(line[first]) { return true }
+    let end = scan_ident(line, first)
+    let next = scan_hspace(line, end)
+    if next >= line.len() { return true }
+    if next > end && is_ident_cont(line[next]) { return false }
+    if slice_starts_with(line, next, "<<") {
+        let start = if slice_starts_with(line, next, "<<-") { next + 3 } else { next + 2 }
+        let word = scan_hspace(line, start)
+        if word < line.len() && (line[word] == '\'' || line[word] == '"' || line[word] == '\\') { return false }
+    }
+    true
+}
+
+/// Lex one shell source line, carrying multi-line quotes and heredoc state.
+pub fn lex_shell_line(line: [u8], mut state: LexState, mut spans: Vec<TokenSpan>, emit: bool) {
+    let n: u64 = line.len()
+    if state.mode == LexMode.Normal && state.depth == 1 {
+        state.depth = 0
+        state.mode = LexMode.Heredoc
+    }
+    if state.mode == LexMode.Heredoc {
+        let start: u64 = if (state.delim & 1) != 0 { script_skip_tabs(line, 0) } else { 0 }
+        if sh_heredoc_matches(line, start, state) {
+            if start > 0 {
+                emit_span(mut spans, start, .Plain, emit)
+            }
+            emit_span(mut spans, n, .Tag, emit)
+            state.mode = .Normal
+            state.delim = 0
+            state.heredoc_len = 0
+            state.extra = 0
+        } else {
+            emit_span(mut spans, n, .StringLit, emit)
+        }
+        return
+    }
+    let i: u64 = 0
+    let cmd: bool = true
+    if state.mode is .ShellDouble | .ShellSingle | .ShellAnsi {
+        i = sh_quote_scan(line, 0, mut state, mut spans, emit)
+        cmd = false
+    }
+    while i < n {
+        let b: u8 = line[i]
+        if b == ' ' || b == '\t' {
+            let e: u64 = scan_hspace(line, i)
+            emit_span(mut spans, e, .Plain, emit)
+            i = e
+            continue
+        }
+        if b == '#' {
+            if i == 0 || is_space(line[i - 1]) || line[i - 1] == ';' || line[i - 1] == '&'
+                || line[i - 1] == '|' || line[i - 1] == '(' {
+                let shebang = i == 0 && n > 1 && line[1] == '!'
+                emit_span(mut spans, n, if shebang { .Attribute } else { .Comment }, emit)
+                return
+            }
+            emit_span(mut spans, i + 1, .Plain, emit)
+            i += 1
+            continue
+        }
+        let prefixed = b == '$' && i + 1 < n && (line[i + 1] == '"' || line[i + 1] == '\'')
+        if b == '"' || b == '\'' || prefixed {
+            if prefixed { i += 1 }
+            state.mode = if line[i] == '"' { .ShellDouble } else if prefixed { .ShellAnsi } else { .ShellSingle }
+            i = sh_quote_scan(line, i + 1, mut state, mut spans, emit)
+            cmd = false
+            continue
+        }
+        if b == '`' {
+            i = lex_quoted_string(line, i, '`', mut spans, emit)
+            cmd = false
+            continue
+        }
+        if b == '\\' {
+            i = if i + 1 < n { i + 2 } else { n }
+            emit_span(mut spans, i, .Escape, emit)
+            continue
+        }
+        // Lex substitutions as shell code, not an opaque variable. Each '(' gets
+        // a frame: the inner one of a bare '((' may be arithmetic, but its single
+        // ')' also ends that interpretation in '((cmd) || cat <<EOF ...)'.
+        let substitution = b == '$' && i + 1 < n && line[i + 1] == '('
+        if substitution || b == '(' {
+            let paren = if substitution { i + 1 } else { i }
+            let pair = paren + 1 < n && line[paren + 1] == '('
+            let outer_math = !substitution && (state.shell_math & 1) != 0
+            state.shell_math <<= 1
+            state.shell_quoted <<= 1
+            if outer_math { state.shell_math |= 1 }
+            if state.mode == .ShellDouble {
+                state.shell_quoted |= 1
+                state.mode = .Normal
+            }
+            i = paren + 1
+            if pair {
+                state.shell_math <<= 1
+                state.shell_quoted <<= 1
+                i += 1
+                if substitution || outer_math || sh_arithmetic_pair(line, i) { state.shell_math |= 1 }
+            }
+            emit_span(mut spans, i, .Punctuation, emit)
+            cmd = (state.shell_math & 1) == 0
+            continue
+        }
+        if b == ')' {
+            let resume_double = (state.shell_quoted & 1) != 0
+            state.shell_math >>= 1
+            state.shell_quoted >>= 1
+            i += 1
+            emit_span(mut spans, i, .Punctuation, emit)
+            if resume_double {
+                state.mode = .ShellDouble
+                i = sh_quote_scan(line, i, mut state, mut spans, emit)
+            }
+            cmd = false
+            continue
+        }
+        if b == '$' {
+            let e: u64 = sh_var_end(line, i)
+            emit_span(mut spans, e, if e > i + 1 { .Variable } else { .Plain }, emit)
+            i = e
+            cmd = false
+            continue
+        }
+        if (state.shell_math & 1) == 0 && b == '<' && i + 1 < n && line[i + 1] == '<' && (i + 2 >= n || line[i + 2] != '<') {
+            let e: u64 = sh_heredoc_open(line, i, mut state)
+            emit_span(mut spans, e, .Operator, emit)
+            i = e
+            cmd = false
+            continue
+        }
+        if is_ident_start(b) {
+            let e: u64 = scan_ident(line, i)
+            let tag: u8 = sh_ident_tag(line, i, e)
+            if tag != 0u8 {
+                emit_span(mut spans, e, if tag == 'K' { .Keyword } else { .Control }, emit)
+                cmd = tag == 'O'
+                i = e
+                continue
+            }
+            if e < n && line[e] == '=' && (e + 1 >= n || (line[e + 1] != '=' && line[e + 1] != '~')) {
+                emit_span(mut spans, e, .Variable, emit)
+                emit_span(mut spans, e + 1, .Operator, emit)
+                i = e + 1
+                cmd = false
+                continue
+            }
+            emit_span(mut spans, e, if cmd { .Function } else { .Plain }, emit)
+            i = e
+            cmd = false
+            continue
+        }
+        if is_digit(b) {
+            let e: u64 = scan_number(line, i)
+            emit_span(mut spans, e, .Number, emit)
+            i = e
+            cmd = false
+            continue
+        }
+        if b >= 0x80 {
+            emit_span(mut spans, i + 1, .Plain, emit)
+            i += 1
+            continue
+        }
+        let oplen: u64 = sh_operator_len(line, i)
+        if oplen > 1 {
+            emit_span(mut spans, i + oplen, .Operator, emit)
+            if b == ';' || b == '|' || b == '&' {
+                cmd = true
+            }
+            i += oplen
+            continue
+        }
+        if b == '{' || b == '}' {
+            emit_span(mut spans, i + 1, .Punctuation, emit)
+            if b == '{' { cmd = true }
+            i += 1
+            continue
+        }
+        if b == ';' || b == '|' || b == '&' {
+            emit_span(mut spans, i + 1, .Operator, emit)
+            cmd = true
+            i += 1
+            continue
+        }
+        emit_span(mut spans, i + 1, .Operator, emit)
+        i += 1
+    }
+    emit_span(mut spans, n, .Plain, emit)
+}

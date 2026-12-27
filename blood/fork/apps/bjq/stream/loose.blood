@@ -1,0 +1,207 @@
+namespace bjq;
+
+/// A document takes the strict zero-copy path until `Framer` refuses it.
+/// Then only that document switches to jq tokens. Preserve the first
+/// chunk's coordinates and the already-buffered prefix across the switch.
+priv struct Fallback {
+    priv reader: JsonReader,
+    priv active: bool = false,
+    priv line: u64 = 1,
+    priv col: u64 = 1,
+}
+
+@derive(Copy)
+priv enum ReadFrame {
+    Value { span: std.json.ValueSpan, consumed: u64 },
+    Relaxed { consumed: u64 },
+    NeedMore,
+    Eof,
+    TooLarge { at: u64 },
+}
+
+priv fn dangling_scalar(doc: [u8], data: [u8], end: u64) -> bool {
+    if end == data.len || doc.len == 0 || doc[0] == '{' || doc[0] == '[' || doc[0] == '"' { return false }
+    !is_json_space(data[end]) && data[end] != '{' && data[end] != '[' && data[end] != '"'
+}
+
+/// Resume the strict reader after a relaxed value, even for adjacent
+/// documents such as `+1{}`. A comma or close belonging to the surrounding
+/// root array ends a scalar, but remains for the outer iterator to consume.
+priv fn read_record(
+    mut r: JsonReader, data: [u8], eof: bool, row_end: bool,
+) -> ReadFrame fails { Fault } {
+    let at = 0u64
+    while r.ready.len() == 0 {
+        if at == data.len {
+            if row_end && r.state is .Bare {
+                r.col += 1
+                finish_atom(mut r, false)?
+            } else if eof { reader_end(mut r)? }
+            else { return .NeedMore }
+            if r.ready.len() == 0 { return .Eof }
+            break
+        }
+        let c = data[at]
+        if r.levels.len() == 0 && r.state is .Bare && (c == '[' || c == '{' || c == '"') {
+            finish_atom(mut r, false)?
+            break
+        }
+        reader_byte(mut r, c)?
+        at += 1
+    }
+    .Relaxed { consumed: at }
+}
+
+priv fn read_frame(
+    mut f: std.json.Framer, mut fallback: Fallback, data: [u8], eof: bool, row_end: bool,
+    preceding: [u8], line: u64, col: u64, cap: u64,
+) -> ReadFrame fails { Fault } {
+    if !fallback.active {
+        let idle = f.is_idle()
+        let seen = f.buffered_len()
+        match f.feed_eof(data, eof || row_end) {
+            .Value { span, consumed } => {
+                if dangling_scalar(f.value(data, span), data, consumed) {
+                    let (ln, start) = advance_pos(preceding, line, col)
+                    let (end_line, end_col) = advance_pos(data[0..consumed], ln, start)
+                    let sep = data[consumed]
+                    let what = if sep == ',' { "Expected value before ','" }
+                        else if sep == ':' { "Expected string key before ':'" }
+                        else if sep == ']' { "Unmatched ']'" }
+                        else if sep == '}' { "Unmatched '}'" }
+                        else { "Invalid numeric literal" }
+                    fail parse_fault("${what} at line ${end_line}, column ${end_col}")
+                }
+                return .Value { span, consumed }
+            },
+            .NeedMore => {
+                if idle {
+                    let (ln, start) = advance_pos(preceding, line, col)
+                    fallback.line = ln
+                    fallback.col = start
+                }
+                return .NeedMore
+            },
+            .Eof => return .Eof,
+            .Invalid { at, reason } => {
+                if reason is .ValueTooLarge { return .TooLarge { at } }
+            },
+        }
+        let (ln, start) = if idle {
+            let (p_ln, p_col) = advance_pos(preceding, line, col)
+            fallback.line = p_ln
+            fallback.col = p_col;
+            (p_ln, p_col)
+        } else { (fallback.line, fallback.col) }
+        fallback.reader.line = ln
+        fallback.reader.col = start - 1
+        fallback.reader.ended = false
+        fallback.reader.cap = cap
+        if !idle && seen > 0 {
+            let prefix = f.value(data, .Buffered { len: seen })
+            let _ = read_record(mut fallback.reader, prefix, false, false)?
+        }
+        f.reset()
+        fallback.active = true
+    }
+    let frame = read_record(mut fallback.reader, data, eof, row_end)?
+    fallback.active = frame is .NeedMore
+    frame
+}
+
+priv fn loose_fail() -> Fault {
+    Fault { kind: FaultKind.Parse, msg: "invalid JSON", path: "" }
+}
+
+priv fn loose_nan_word(body: str) -> bool {
+    let start = if body.len > 0 && std.text.ascii_lower(body.byte(0)) == 's' { 1u64 } else { 0u64 }
+    if body.len < start + 3 { return false }
+    if std.text.ascii_lower(body.byte(start)) != 'n' || std.text.ascii_lower(body.byte(start + 1)) != 'a'
+        || std.text.ascii_lower(body.byte(start + 2)) != 'n' { return false }
+    let i = start + 3
+    while i < body.len {
+        if body.byte(i) != '0' { return false }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn loose_cont(c: u8) -> bool { c >= 0x80u8 && c <= 0xbfu8 }
+
+/// One UTF-8 scalar read at "i" the way jq's jv_unicode.c reads it: the lead byte fixes the
+/// length, and the run must then hold that many continuation bytes spelling a non-surrogate
+/// scalar. The answer is (bytes consumed, valid). An invalid run consumes its lead and every
+/// continuation byte that followed, and one U+FFFD stands for the whole run, so a<E2><82>b
+/// loses two bytes to one replacement while a<ED><A0><80>b loses three.
+priv fn loose_utf8_run(data: [u8], i: u64) -> (u64, bool) {
+    let c: u8 = data[i]
+    let want: u64 = if c >= 0xc2u8 && c <= 0xdfu8 { 2u64 }
+        else if c >= 0xe0u8 && c <= 0xefu8 { 3u64 }
+        else if c >= 0xf0u8 && c <= 0xf4u8 { 4u64 }
+        else { 1u64 }
+    if want == 1u64 { return (1u64, false) }
+    if want > data.len - i { return (data.len - i, false) }
+    let j: u64 = i + 1u64
+    let got: u64 = 1u64
+    while got < want && j < data.len && loose_cont(data[j]) {
+        j += 1u64
+        got += 1u64
+    }
+    if got < want { return (got, false) }
+    let cp: u32 = if want == 2u64 {
+        ((c & 0x1fu8).to_u32() << 6u32) | (data[i + 1u64] & 0x3fu8).to_u32()
+    } else if want == 3u64 {
+        ((c & 0x0fu8).to_u32() << 12u32) | ((data[i + 1u64] & 0x3fu8).to_u32() << 6u32)
+            | (data[i + 2u64] & 0x3fu8).to_u32()
+    } else {
+        ((c & 0x07u8).to_u32() << 18u32) | ((data[i + 1u64] & 0x3fu8).to_u32() << 12u32)
+            | ((data[i + 2u64] & 0x3fu8).to_u32() << 6u32) | (data[i + 3u64] & 0x3fu8).to_u32()
+    }
+    let floor: u32 = if want == 2u64 { 0x80u32 } else if want == 3u64 { 0x800u32 } else { 0x1_0000u32 }
+    if cp < floor || is_surrogate(cp) || cp > 0x10_ffffu32 {
+        return (want, false)
+    }
+    (want, true)
+}
+
+/// jq consumes an ill-formed sequence up to the first non-continuation,
+/// or the entire remaining tail if it is shorter than the lead byte promises.
+priv fn jq_text(data: [u8]) -> str {
+    std.text.from_utf8_slice(data) ?? replace_invalid(data)
+}
+
+priv fn replace_invalid(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    let i = 0u64
+    while i < data.len {
+        if data[i] < 128 { out.push_byte(data[i]); i += 1; continue }
+        let (length, valid) = loose_utf8_run(data, i)
+        if valid { out.push_bytes(data[i..i + length]) }
+        else { let _ = out.push_scalar(0xfffd) }
+        i += length
+    }
+    out.to_str() ?? ""
+}
+
+priv fn loose_number(tok: str) -> Value fails { Fault } {
+    let n: u64 = tok.len
+    if n == 0u64 { fail loose_fail() }
+    let first: u8 = tok.byte(0u64)
+    let sign: u8 = if first == '+' || first == '-' { first } else { 0u8 }
+    let cut: u64 = if sign == 0u8 { 0u64 } else { 1u64 }
+    if cut >= n { fail loose_fail() }
+    let body: str = tok[cut..n]
+    let negative: bool = sign == '-'
+    if loose_nan_word(body) { return number_of(0.0 / 0.0) }
+    if word_ignoring_case(body, "inf") || word_ignoring_case(body, "infinity") {
+        return number_of(if negative { -1.0 / 0.0 } else { 1.0 / 0.0 })
+    }
+    let head: u8 = body.byte(0u64)
+    if head == '+' || head == '-' { fail loose_fail() }
+    let text: str = if negative { tok } else { body }
+    let p = parser(text.clone(), [])
+    let norm: str = try { p.number_text()? } catch { Fault { .. } => fail loose_fail() }
+    if p.at != text.len { fail loose_fail() }
+    Value.Number { value: std.json.Number { text: norm } }
+}

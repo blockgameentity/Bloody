@@ -1,0 +1,447 @@
+namespace diff
+
+/// Header blocks a jsdiff patch may carry, the bits `formatPatch` takes as `headerOptions`:
+/// the Index line when both names agree, the 67 '=' underline, and the ---/+++ pair.
+pub const JSF_INDEX: u32 = 1u32
+pub const JSF_UNDERLINE: u32 = 2u32
+pub const JSF_FILE_HEADERS: u32 = 4u32
+pub const JSF_ALL: u32 = 7u32
+
+/// The deepest exact search: the trace is one `i32` per diagonal, `(D+1)(D+2)/2` of them, so
+/// `4096` is ~33 MiB at worst, and it is only reached by a rewrite jsdiff itself would take
+/// minutes over, which is exactly the case the bounded fallback exists for.
+priv const JS_MAX_D: u64 = 4096
+
+/// Work one exact diff may spend before the bounded patience-Myers fallback answers.
+/// Every live diagonal costs two steps plus one per matching line after its edit.
+priv const JS_WORK_BUDGET: u64 = 8000000
+
+/// Lines one exact search may hold, so an `i32` trace slot can name any position.
+priv const JS_MAX_LINES: u64 = 0x3fff_ffffu64
+
+/// A jsdiff-compatible diff: the runs in jsdiff's own order, and whether the exact search
+/// answered them. `exact == false` means the budget ran out and the bounded patience-Myers
+/// diff supplied a valid script instead (same round trip, not the same tie-break).
+pub struct JsDiff {
+    pub runs: Vec<Edit>
+    pub exact: bool
+}
+
+/// What a formatted jsdiff patch is: its bytes and the counts `fileDiff` reports.
+pub struct JsPatch {
+    pub patch: std.bytes.Bytes
+    pub additions: u64
+    pub deletions: u64
+    pub hunks: u64
+}
+
+/// `jsdiff 8.0.4`'s line diff: a forward Myers search with its exact tie-break ("branch from the
+/// path whose old position is farther along, an insertion when they tie"), its diagonal-window
+/// pruning at the edges, and its run order. Everything here is deterministic, so the hunks come
+/// out byte for byte what `diff@8.0.4` writes whenever the search stays inside `JS_MAX_D`.
+pub fn jsdiff_runs(a: [u8], la: Lines, b: [u8], lb: Lines) -> JsDiff {
+    let work = JsScratch {}
+    let runs: Vec<Edit> = []
+    if js_exact(a, la.starts, b, lb.starts, mut work, mut runs) {
+        JsDiff { runs, exact: true }
+    } else {
+        JsDiff { runs: diff_prepared(a, la, b, lb), exact: false }
+    }
+}
+
+priv struct JsScratch {
+    priv vf: Vec<i32> = []
+    priv row: Vec<i32> = []
+    priv ta: Vec<u32> = []
+    priv tb: Vec<u32> = []
+    priv trace: Vec<i32> = []
+    priv rev: Vec<Edit> = []
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn js_step_row(a: [u8], sa: [u64], b: [u8], sb: [u64], ta: [u32], tb: [u32],
+                    n: u64, m: u64, dd: i64, lo: i64, hi: i64, off: i64,
+                    mut vf: [i32], mut tr: [i32], mut min_k: i64, mut max_k: i64,
+                    mut steps: u64) -> Option<i64> {
+    let ni = n.to_i32(); let mi = m.to_i32()
+    let mk = min_k; let xk = max_k; let st = steps
+    let k: i64 = lo
+    let ridx = (lo + off).to_u64()
+    let slot = ((lo + dd) >> 1i64).to_u64()
+    let cnt = (((hi - lo) >> 1i64) + 1i64).to_u64()
+    if ridx == 0 || ridx + cnt * 2 - 1 >= vf.len || slot + cnt > tr.len { return .None }
+    let lv = vf[ridx - 1]
+    for _ in 0..cnt {
+        let rv = vf[ridx + 1]
+        let ki = k.to_i32()
+        let add_pos = rv - 1i32 - ki
+        let can_add = rv >= 0i32 && add_pos >= 0i32 && add_pos < mi
+        let can_remove = lv >= 0i32 && lv < ni
+        if !can_add && !can_remove {
+            vf[ridx] = -1i32; tr[slot] = std.i32.MIN
+            lv = rv; k += 2i64; ridx += 2; slot += 1; continue
+        }
+        let take_add = !can_remove || (can_add && lv < rv)
+        let base: i32 = if take_add { rv } else { lv + 1i32 }
+        lv = rv
+        tr[slot] = if take_add { base } else { (0i32 - base) - 1i32 }
+        let bu = base.to_u64(); let yu = (base - ki).to_u64()
+        let x: i32 = if ta.len == n && tb.len == m {
+            if bu < n && yu < m && ta[bu] == tb[yu] { snake_exact(a, sa, bu, b, sb, yu).to_i32() } else { base }
+        } else {
+            snake(a, sa, bu, b, sb, yu).to_i32()
+        }
+        let y = x - ki
+        st += (x - base).to_u64() + 2
+        vf[ridx] = x
+        if x >= ni && y >= mi { min_k = mk; max_k = xk; steps = st; return .Some(k) }
+        if x >= ni && k - 1i64 < xk { xk = k - 1i64 }
+        if y >= mi && k + 1i64 > mk { mk = k + 1i64 }
+        k += 2i64; ridx += 2; slot += 1
+    }
+    min_k = mk; max_k = xk; steps = st
+    .None
+}
+
+/// Retain the same jsdiff diagonal bounds, tie-break and work accounting.
+/// Search line offsets directly; equal snakes skip whole byte runs.
+@overflow(wrap)
+priv fn js_exact(a: [u8], sa: [u64], b: [u8], sb: [u64], mut work: JsScratch, mut out: Vec<Edit>) -> bool {
+    let n = sa.len - 1
+    let m = sb.len - 1
+    out.clear()
+    if n > JS_MAX_LINES || m > JS_MAX_LINES {
+        return false
+    }
+    // d = 0: the opening snake, which is the whole answer when the files already agree.
+    let x0 = snake(a, sa, 0, b, sb, 0)
+    if x0 == n && x0 == m {
+        if n > 0 { out.push(Edit { op: EditOp.Equal, a_start: 0, a_len: n, b_start: 0, b_len: n }) }
+        return true
+    }
+    let total = n + m
+    let cap_d = if total < JS_MAX_D { total } else { JS_MAX_D }
+    let span = cap_d * 2 + 3
+    let off: i64 = cap_d.to_i64() + 1i64
+    if work.vf.len() < span {
+        work.vf = Vec.filled(span, -1i32)
+    } else {
+        let clr = work.vf.slice_mut(0, span)
+        for item in mut clr { item = -1i32 }
+    }
+    work.trace.clear()
+    work.trace.push(x0.to_i32())
+    work.row.clear()
+    work.row.reserve(cap_d + 1)
+    work.row.push(std.i32.MIN)
+    let vf = work.vf.slice_mut(0, span)
+    vf[off.to_u64()] = x0.to_i32()
+    let empty: [u32; 0] = []
+    let use_tags = total <= 262144 && cap_d >= 32
+    let split = if use_tags { 32u64 } else { cap_d + 1 }
+    let steps: u64 = 0
+    let min_k: i64 = -off
+    let max_k: i64 = off
+    let d: u64 = 1; let fin_d: u64 = 0; let fin_k: i64 = 0; let found = false
+    while d < split && !found {
+        let dd = d.to_i64(); work.row.push(std.i32.MIN)
+        let tr = work.row.slice_mut(0, d + 1)
+        let lo = if min_k > 0i64 - dd { min_k } else { 0i64 - dd }; let hi = if max_k < dd { max_k } else { dd }
+        let hit: Option<i64> = if lo <= hi { js_step_row(a, sa, b, sb, empty, empty, n, m, dd, lo, hi, off, mut vf, mut tr, mut min_k, mut max_k, mut steps) } else { .None }
+        work.trace.append_copy(work.row)
+        if hit is .Some(hk) { fin_d = d; fin_k = hk; found = true } else if steps > JS_WORK_BUDGET { return false }
+        d += 1
+    }
+    if !found && d <= cap_d {
+        build_line_tags_into(a, sa, mut work.ta); build_line_tags_into(b, sb, mut work.tb)
+        let ta = work.ta.view_of()[0..n]; let tb = work.tb.view_of()[0..m]
+        while d <= cap_d && !found {
+            let dd = d.to_i64(); work.row.push(std.i32.MIN)
+            let tr = work.row.slice_mut(0, d + 1)
+            let lo = if min_k > 0i64 - dd { min_k } else { 0i64 - dd }; let hi = if max_k < dd { max_k } else { dd }
+            let hit: Option<i64> = if lo <= hi { js_step_row(a, sa, b, sb, ta, tb, n, m, dd, lo, hi, off, mut vf, mut tr, mut min_k, mut max_k, mut steps) } else { .None }
+            work.trace.append_copy(work.row)
+            if hit is .Some(hk) { fin_d = d; fin_k = hk; found = true } else if steps > JS_WORK_BUDGET { return false }
+            d += 1
+        }
+    }
+    if !found {
+        return false
+    }
+    // Walk the trace back from the meeting point, one move at a time, then turn the reversed
+    // sequence the right way round and join runs that touch.
+    work.rev.clear()
+    work.rev.reserve((fin_d + 1) * 2)
+    let dd = fin_d
+    let kk = fin_k
+    let xe = n.to_i64()
+    while dd > 0 {
+        let row = dd * (dd + 1) / 2
+        let slot = row + ((kk + dd.to_i64()) / 2i64).to_u64()
+        let val = work.trace[slot]
+        if val == std.i32.MIN {
+            return false
+        }
+        let remove = val < 0i32
+        let xb: i64 = if remove { (0i32 - val - 1i32).to_i64() } else { val.to_i64() }
+        let ye = xe - kk
+        let snake = xe - xb
+        if snake > 0 {
+            work.rev.push(Edit {
+                op: EditOp.Equal,
+                a_start: xb.to_u64(),
+                a_len: snake.to_u64(),
+                b_start: (ye - snake).to_u64(),
+                b_len: snake.to_u64(),
+            })
+        }
+        if remove {
+            work.rev.push(Edit {
+                op: EditOp.Delete,
+                a_start: (xb - 1i64).to_u64(),
+                a_len: 1,
+                b_start: (xb - kk).to_u64(),
+                b_len: 0,
+            })
+            kk -= 1i64
+            xe = xb - 1i64
+        } else {
+            // An insertion branches from diagonal k + 1, so the line it adds is the one at
+            // y = x - (k + 1): the position before the move incremented it.
+            work.rev.push(Edit {
+                op: EditOp.Insert,
+                a_start: xb.to_u64(),
+                a_len: 0,
+                b_start: (xb - kk - 1i64).to_u64(),
+                b_len: 1,
+            })
+            kk += 1i64
+            xe = xb
+        }
+        dd -= 1
+    }
+    if xe > 0 {
+        work.rev.push(Edit { op: EditOp.Equal, a_start: 0, a_len: xe.to_u64(), b_start: 0, b_len: xe.to_u64() })
+    }
+    out.reserve(work.rev.len())
+    let i = work.rev.len()
+    while i > 0 {
+        i -= 1
+        let e = work.rev[i]
+        let len = out.len()
+        if len > 0 && out[len - 1].op == e.op {
+            let last = len - 1
+            out[last].a_len += e.a_len
+            out[last].b_len += e.b_len
+        } else {
+            out.push(e)
+        }
+    }
+    true
+}
+
+/// Only needed when jsdiff exceeds its exact budget. Keep this cold state
+/// out of the handle's common take/put path, including both hash arrays.
+priv struct JsFallback {
+    priv left: Lines
+    priv right: Lines
+    priv ranges: RangeScratch = RangeScratch {}
+    priv raw: Vec<Edit> = []
+}
+
+priv fn js_bounded_runs(mut d: Differ, mut saved: Vec<JsFallback>, revision: [u8]) {
+    if saved.len() == 0 {
+        saved.push(JsFallback {
+            left: split_lines(d.base),
+            right: Lines { starts: [], hashes: [] },
+        })
+    }
+    solve_js_bounded(mut d, mut saved[0], revision)
+}
+
+priv fn solve_js_bounded(mut d: Differ, mut scratch: JsFallback, revision: [u8]) {
+    scratch.right.starts.clear()
+    scratch.right.starts.append_copy(d.right)
+    scratch.right.hashes.clear()
+    scratch.right.hashes.reserve(d.right.len() - 1)
+    for i in 0..d.right.len() - 1 {
+        scratch.right.hashes.push(hash_line(revision[d.right[i]..d.right[i + 1]]))
+    }
+    let work = Work { steps: WORK_BUDGET }
+    scratch.raw.clear()
+    diff_range(d.base, scratch.left, revision, scratch.right, 0, d.left.len() - 1, 0, d.right.len() - 1,
+               mut scratch.raw, mut work, MAX_DEPTH, mut d.scratch.vf, mut d.scratch.vb, mut scratch.ranges)
+    merge_into(scratch.raw, mut d.scratch.edits)
+}
+
+/// A `@@` field the way jsdiff always writes it: `12,3` and `12,1`, never bare `12`.
+priv fn push_field(mut out: std.bytes.Bytes, start: u64, count: u64) {
+    out.push_u64(start)
+    out.push_byte(',')
+    out.push_u64(count)
+}
+
+@derive(Copy)
+priv struct PatchCounts { priv additions: u64, priv deletions: u64, priv hunks: u64 }
+
+/// `structuredPatch` + `formatPatch` over `runs`, byte for byte: the same hunk grouping (a gap
+/// of more than `2 * context` equal lines splits two hunks), the same context windows, the same
+/// `\ No newline at end of file` placement, and the same `Index:` / `===` / `---` / `+++` header
+/// block when `flags` asks for it.
+pub fn jsdiff_patch(a: [u8], la: Lines, b: [u8], lb: Lines, runs: [Edit], flags: u32,
+                file_a: [u8], file_b: [u8], hdr_a: [u8], hdr_b: [u8], context: u64) -> JsPatch {
+    let ctx = std.num.min(context, std.num.max(la.len(), lb.len()))
+    let patch = std.bytes.Bytes.with_capacity(estimate_jsdiff_bytes(la, lb, runs, flags, file_a, file_b, hdr_a, hdr_b, ctx))
+    let cur = std.bytes.Bytes.new()
+    let counts = jsdiff_patch_into(a, la.starts, b, lb.starts, runs, flags, file_a, file_b, hdr_a, hdr_b,
+                                  ctx, mut patch, mut cur)
+    JsPatch { patch, additions: counts.additions, deletions: counts.deletions, hunks: counts.hunks }
+}
+
+/// Share the jsdiff header, grouping and missing-newline rules across both ABIs.
+/// Clear the two buffers without releasing their high-water capacity.
+priv fn jsdiff_patch_into(a: [u8], sa: [u64], b: [u8], sb: [u64], runs: [Edit], flags: u32,
+                     file_a: [u8], file_b: [u8], hdr_a: [u8], hdr_b: [u8], context: u64,
+                     mut out: std.bytes.Bytes, mut cur: std.bytes.Bytes) -> PatchCounts {
+    jsdiff_patch_into_at(a, sa, b, sb, runs, flags, file_a, file_b, hdr_a, hdr_b, context, 0u64, mut out, mut cur)
+}
+
+priv fn jsdiff_patch_into_at(a: [u8], sa: [u64], b: [u8], sb: [u64], runs: [Edit], flags: u32,
+                             file_a: [u8], file_b: [u8], hdr_a: [u8], hdr_b: [u8], context: u64, line_base: u64,
+                             mut out: std.bytes.Bytes, mut cur: std.bytes.Bytes) -> PatchCounts {
+    let max_s = std.num.max(sa.len, sb.len)
+    let ctx = if max_s > 0 { std.num.min(context, max_s - 1) } else { 0u64 }
+    out.clear()
+    cur.clear()
+    if (flags & JSF_INDEX) != 0u32 && std.bytes.eq(file_a, file_b) {
+        out.push_str("Index: ")
+        out.push_bytes(file_a)
+        out.push_byte('\n')
+    }
+    if (flags & JSF_UNDERLINE) != 0u32 {
+        out.push_str("===================================================================\n")
+    }
+    if (flags & JSF_FILE_HEADERS) != 0u32 {
+        out.push_str("--- ")
+        out.push_bytes(file_a)
+        if hdr_a.len > 0 {
+            out.push_byte('\t')
+            out.push_bytes(hdr_a)
+        }
+        out.push_byte('\n')
+        out.push_str("+++ ")
+        out.push_bytes(file_b)
+        if hdr_b.len > 0 {
+            out.push_byte('\t')
+            out.push_bytes(hdr_b)
+        }
+        out.push_byte('\n')
+    }
+    let add: u64 = 0
+    let del: u64 = 0
+    let hunks: u64 = 0
+    let old_line: u64 = 1 + line_base
+    let new_line: u64 = 1 + line_base
+    let open = false
+    let old_start: u64 = 0
+    let new_start: u64 = 0
+    let count_a: u64 = 0
+    let count_b: u64 = 0
+    let n = runs.len
+    // The virtual empty equal run at the end is jsdiff's `diff.push({value: '', lines: []})`:
+    // it is what closes a hunk that is still open when the last change is the last run.
+    let i: u64 = 0
+    while i <= n {
+        let last_run = i == n
+        let e = if last_run {
+            Edit { op: EditOp.Equal, a_start: 0, a_len: 0, b_start: 0, b_len: 0 }
+        } else {
+            runs[i]
+        }
+        if e.op == EditOp.Equal {
+            if open {
+                let overlapping = e.a_len <= ctx * 2 && i + 1 < n
+                if overlapping {
+                    push_lines(mut cur, a, sa, e.a_start, e.a_len, " ")
+                    count_a += e.a_len
+                    count_b += e.a_len
+                } else {
+                    let keep = if e.a_len < ctx { e.a_len } else { ctx }
+                    push_lines(mut cur, a, sa, e.a_start, keep, " ")
+                    count_a += keep
+                    count_b += keep
+                    // Unified-diff quirk jsdiff keeps: a zero-length side names the line before
+                    // it, which is what /bin/patch expects from a pure insertion or deletion.
+                    let a_at = if count_a == 0 { old_start - 1 } else { old_start }
+                    let b_at = if count_b == 0 { new_start - 1 } else { new_start }
+                    out.push_str("@@ -")
+                    push_field(mut out, a_at, count_a)
+                    out.push_str(" +")
+                    push_field(mut out, b_at, count_b)
+                    out.push_str(" @@\n")
+                    out.push_bytes(cur.view_of())
+                    cur.clear()
+                    hunks += 1
+                    open = false
+                    count_a = 0
+                    count_b = 0
+                }
+            }
+            old_line += e.a_len
+            new_line += e.a_len
+        } else {
+            if !open {
+                open = true
+                old_start = old_line
+                new_start = new_line
+                if i > 0 {
+                    let prev = runs[i - 1]
+                    let lead = if ctx == 0 { 0 } else if prev.a_len < ctx { prev.a_len } else { ctx }
+                    old_start -= lead
+                    new_start -= lead
+                    push_lines(mut cur, a, sa, prev.a_start + prev.a_len - lead, lead, " ")
+                    count_a += lead
+                    count_b += lead
+                }
+            }
+            if e.op == EditOp.Delete {
+                push_lines(mut cur, a, sa, e.a_start, e.a_len, "-")
+                old_line += e.a_len
+                count_a += e.a_len
+                del += e.a_len
+            } else {
+                push_lines(mut cur, b, sb, e.b_start, e.b_len, "+")
+                new_line += e.b_len
+                count_b += e.b_len
+                add += e.b_len
+            }
+        }
+        i += 1
+    }
+    // `formatPatch` ends in `lines.join("\n") + "\n"`, and a patch with no header option and no
+    // hunk has no lines at all: two identical files, formatted headerless, are one newline.
+    if out.len() == 0 { out.push_byte('\n') }
+    PatchCounts { additions: add, deletions: del, hunks }
+}
+
+/// Upper bound on `jsdiff_patch`'s output: the header block, every changed line's bytes, and a
+/// generous allowance for context lines, so the buffer is allocated once.
+pub fn estimate_jsdiff_bytes(la: Lines, lb: Lines, runs: [Edit], flags: u32, file_a: [u8], file_b: [u8],
+                         hdr_a: [u8], hdr_b: [u8], context: u64) -> u64 {
+    let total: u64 = 128 + file_a.len * 2 + file_b.len * 2 + hdr_a.len + hdr_b.len
+    for k in 0..runs.len {
+        let e = runs[k]
+        match e.op {
+            EditOp.Equal => total += 2 * (e.a_len + 32),
+            EditOp.Delete => total += e.a_len + 32,
+            EditOp.Insert => total += e.b_len + 32,
+        }
+        if e.op == EditOp.Delete {
+            total += la.starts[e.a_start + e.a_len] - la.starts[e.a_start]
+        } else if e.op == EditOp.Insert {
+            total += lb.starts[e.b_start + e.b_len] - lb.starts[e.b_start]
+        }
+    }
+    total + 64 * (context + 4)
+}

@@ -1,0 +1,255 @@
+/// Loop-operand resolution and expression pattern matchers for guarded byte-loop idioms.
+/// Matches invariants, `offset + i`, unit steps, `8 * i` shifts, parked constants, and zero init.
+namespace compiler;
+
+priv fn idiom_seq_pos(flats: Vec<u64>, flat: u64) -> Option<u64> {
+    for i: u64 in 0u64..flats.len() {
+        if flats[i] == flat { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn idiom_temp_pos(temps: Vec<u32>, temp_wpos: Vec<u64>, slot: u32) -> Option<u64> {
+    for i: u64 in 0u64..temps.len() {
+        if temps[i] == slot { return Option<u64>.Some(temp_wpos[i]) }
+    }
+    Option<u64>.None
+}
+
+priv fn idiom_resolve(ctx: IdiomCtx, reg: u32, use_pos: u64) -> IdiomResolved {
+    loop (cur: u32 = reg, limit: u64 = use_pos, depth: u32 = 0u32) {
+        if depth >= IDIOM_MAX_DEPTH || cur.to_u64() >= ctx.defs.len() { break IdiomResolved.Outside }
+        let .Some(d) = ctx.defs[cur.to_u64()] else { break IdiomResolved.Outside }
+        if ctx.ops[d.flat] is BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } {
+            break IdiomResolved.Const { scalar, bits }
+        }
+        if ctx.body_mark.get(d.block) != ctx.h_gen { break IdiomResolved.Outside }
+        let .Some(pos) = idiom_seq_pos(ctx.seq.steps.flat, d.flat) else { break IdiomResolved.Outside }
+        if pos >= limit { break IdiomResolved.Outside }
+        match ctx.ops[d.flat] {
+            BirOp.Copy { src, .. } => continue(src, pos, depth + 1u32)
+            BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 => {
+                match idiom_temp_pos(ctx.temps, ctx.temp_wpos, place.root) {
+                    .Some(wpos) if wpos < pos => match ctx.ops[ctx.seq.steps.flat[wpos]] {
+                        BirOp.StorePlace { src, .. } => continue(src, wpos, depth + 1u32)
+                        _ => break IdiomResolved.InLoop { pos }
+                    }
+                    _ => break IdiomResolved.InLoop { pos }
+                }
+            }
+            _ => break IdiomResolved.InLoop { pos }
+        }
+    }
+}
+
+priv fn idiom_is_uconst(res: IdiomResolved, bw: u64, want: u64) -> bool {
+    match res {
+        IdiomResolved.Const { scalar, bits } => unroll_unsigned_scalar(scalar) && bit_width(scalar) == bw && bits == want
+        _ => false
+    }
+}
+
+priv fn idiom_is_idx_load(ctx: IdiomCtx, reg: u32, use_pos: u64, idx_slot: u32) -> bool {
+    match idiom_resolve(ctx, reg, use_pos) {
+        IdiomResolved.InLoop { pos } => ctx.ops[ctx.seq.steps.flat[pos]] is BirOp.LoadPlace { place, .. } && place.projections.len() == 0u64 && place.root == idx_slot
+        _ => false
+    }
+}
+
+priv fn idiom_match_invar_u64(ctx: IdiomCtx, written: Vec<u32>, reg: u32, use_pos: u64) -> Option<IdiomScalar> {
+    match idiom_resolve(ctx, reg, use_pos) {
+        IdiomResolved.Const { scalar: BirScalar.U64, bits } => Option<IdiomScalar>.Some(IdiomScalar.Const { val: bits })
+        IdiomResolved.InLoop { pos } => match ctx.ops[ctx.seq.steps.flat[pos]] {
+            BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 => {
+                let s = place.root
+                let su = s.to_u64()
+                if su < ctx.plain_kind.len() && ctx.plain_kind.get(su) != 0u8 && !written.contains(s) && idiom_is_u64_ty(ctx.m, ctx.f.slots[su].ty) {
+                    Option<IdiomScalar>.Some(IdiomScalar.Slot { slot: s })
+                } else { Option<IdiomScalar>.None }
+            }
+            .SliceLen | .BufLen => {
+                let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+                idiom_classify_len(ctx.m, ctx.f, ctx.env, inst, ctx.ops[ctx.seq.steps.flat[pos]])
+            }
+            _ => Option<IdiomScalar>.None
+        }
+        _ => Option<IdiomScalar>.None
+    }
+}
+
+priv fn idiom_match_offset_plus_idx(ctx: IdiomCtx, written: Vec<u32>, idx_slot: u32, reg: u32, use_pos: u64) -> Option<IdiomOffset> {
+    let .InLoop { pos } = idiom_resolve(ctx, reg, use_pos) else { return Option<IdiomOffset>.None }
+    match ctx.ops[ctx.seq.steps.flat[pos]] {
+        // Header loads (`pos < seq.hdr_end`) are safe here (matching `idiom_is_idx_load`): `h` is
+        // store-free and re-runs each iteration, while the sole `idx_slot` write is at `iw_pos >= hdr_end`.
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 && place.root == idx_slot =>
+            Option<IdiomOffset>.Some(IdiomOffset { base: IdiomScalar.Const { val: 0u64 }, add_flat: Option<u64>.None })
+        BirOp.Binary { operand_ty, op, lhs, rhs, .. } if pos >= ctx.seq.hdr_end && idiom_is_add(op) && idiom_is_u64_ty(ctx.m, operand_ty) => {
+            if idiom_is_idx_load(ctx, lhs, pos, idx_slot) {
+                if idiom_match_invar_u64(ctx, written, rhs, pos) is .Some(b) {
+                    return Option<IdiomOffset>.Some(IdiomOffset { base: b, add_flat: Option<u64>.Some(ctx.seq.steps.flat[pos]) })
+                }
+            }
+            if idiom_is_idx_load(ctx, rhs, pos, idx_slot) {
+                if idiom_match_invar_u64(ctx, written, lhs, pos) is .Some(b) {
+                    return Option<IdiomOffset>.Some(IdiomOffset { base: b, add_flat: Option<u64>.Some(ctx.seq.steps.flat[pos]) })
+                }
+            }
+            Option<IdiomOffset>.None
+        }
+        _ => Option<IdiomOffset>.None
+    }
+}
+
+priv fn idiom_match_unit_step(ctx: IdiomCtx, idx_slot: u32, src: u32, write_pos: u64) -> Option<u64> {
+    let .InLoop { pos } = idiom_resolve(ctx, src, write_pos) else { return Option<u64>.None }
+    if pos < ctx.seq.hdr_end { return Option<u64>.None }
+    let BirOp.Binary { operand_ty, op, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return Option<u64>.None }
+    if !idiom_is_add(op) || !idiom_is_u64_ty(ctx.m, operand_ty) { return Option<u64>.None }
+    let lr = idiom_resolve(ctx, lhs, pos)
+    let rr = idiom_resolve(ctx, rhs, pos)
+    let ok = (idiom_is_idx_load(ctx, lhs, pos, idx_slot) && idiom_is_uconst(rr, 64u64, 1u64))
+        || (idiom_is_idx_load(ctx, rhs, pos, idx_slot) && idiom_is_uconst(lr, 64u64, 1u64))
+    if ok { Option<u64>.Some(ctx.seq.steps.flat[pos]) } else { Option<u64>.None }
+}
+
+priv fn idiom_match_unit_dec(ctx: IdiomCtx, idx_slot: u32, src: u32, write_pos: u64) -> Option<u64> {
+    let .InLoop { pos } = idiom_resolve(ctx, src, write_pos) else { return Option<u64>.None }
+    if pos < ctx.seq.hdr_end { return Option<u64>.None }
+    let BirOp.Binary { operand_ty, op, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return Option<u64>.None }
+    if !idiom_is_sub(op) || !idiom_is_u64_ty(ctx.m, operand_ty) { return Option<u64>.None }
+    let rr = idiom_resolve(ctx, rhs, pos)
+    let ok = idiom_is_idx_load(ctx, lhs, pos, idx_slot) && idiom_is_uconst(rr, 64u64, 1u64)
+    if ok { Option<u64>.Some(ctx.seq.steps.flat[pos]) } else { Option<u64>.None }
+}
+
+/// Matches `i` at width `bw` (either `u64` directly or `IntTrunc` from `u64` to `acc_bits`).
+priv fn idiom_match_i_at_bw(ctx: IdiomCtx, idx_slot: u32, bw: u64, acc_bits: u64, reg: u32, use_pos: u64) -> (bool, Option<u64>) {
+    if bw == 64u64 {
+        (idiom_is_idx_load(ctx, reg, use_pos, idx_slot), Option<u64>.None)
+    } else if bw == acc_bits {
+        let .InLoop { pos } = idiom_resolve(ctx, reg, use_pos) else { return (false, Option<u64>.None) }
+        if pos >= ctx.seq.hdr_end {
+            match ctx.ops[ctx.seq.steps.flat[pos]] {
+                BirOp.Cast { src_ty, dst_ty, kind: BirCastKind.IntTrunc, src, .. } if idiom_is_u64_ty(ctx.m, src_ty) && idiom_acc_bits(ctx.m, dst_ty) == acc_bits => {
+                    if idiom_is_idx_load(ctx, src, pos, idx_slot) {
+                        return (true, Option<u64>.Some(ctx.seq.steps.flat[pos]))
+                    }
+                }
+                _ => ()
+            }
+        }
+        (false, Option<u64>.None)
+    } else { (false, Option<u64>.None) }
+}
+
+/// Matches `8 * i`, `i * 8`, or `i << 3`, optionally masked by `acc_bits - 1` and/or truncated from
+/// `u64` to `acc_bits`, recording each consumed flat op index into `used_flats`.
+priv fn idiom_match_shift_8i(ctx: IdiomCtx, idx_slot: u32, acc_bits: u64, reg: u32, use_pos: u64, mut used_flats: Vec<u64>) -> bool {
+    let cur_reg = reg
+    let cur_pos = use_pos
+    let want_bw = acc_bits
+    let mask = acc_bits - 1u64
+    let stripped_mask = false
+    let stripped_trunc = false
+    let step: u64 = 0u64
+    while step < 3u64 {
+        step += 1u64
+        let .InLoop { pos } = idiom_resolve(ctx, cur_reg, cur_pos) else { return false }
+        if pos < ctx.seq.hdr_end { return false }
+        match ctx.ops[ctx.seq.steps.flat[pos]] {
+            BirOp.Binary { operand_ty, op: BirBinOp.BitAnd, lhs, rhs, .. } if !stripped_mask => {
+                let .Some(sc) = unsigned_scalar_of(ctx.m, operand_ty) else { return false }
+                if bit_width(sc) != want_bw { return false }
+                let lr = idiom_resolve(ctx, lhs, pos)
+                let rr = idiom_resolve(ctx, rhs, pos)
+                if idiom_is_uconst(rr, want_bw, mask) {
+                    used_flats.push(ctx.seq.steps.flat[pos]); cur_reg = lhs; cur_pos = pos; stripped_mask = true; continue
+                }
+                if idiom_is_uconst(lr, want_bw, mask) {
+                    used_flats.push(ctx.seq.steps.flat[pos]); cur_reg = rhs; cur_pos = pos; stripped_mask = true; continue
+                }
+                return false
+            }
+            BirOp.Cast { src_ty, dst_ty, kind: BirCastKind.IntTrunc, src, .. } if !stripped_trunc && want_bw == acc_bits && acc_bits < 64u64 => {
+                if !idiom_is_u64_ty(ctx.m, src_ty) || idiom_acc_bits(ctx.m, dst_ty) != acc_bits { return false }
+                used_flats.push(ctx.seq.steps.flat[pos]); cur_reg = src; cur_pos = pos; want_bw = 64u64; stripped_trunc = true; continue
+            }
+            _ => break
+        }
+    }
+    let .InLoop { pos } = idiom_resolve(ctx, cur_reg, cur_pos) else { return false }
+    if pos < ctx.seq.hdr_end { return false }
+    let BirOp.Binary { operand_ty, op, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return false }
+    let .Some(sc) = unsigned_scalar_of(ctx.m, operand_ty) else { return false }
+    let bw = bit_width(sc)
+    if bw != want_bw || (bw != 64u64 && bw != acc_bits) { return false }
+    if idiom_is_mul(op) {
+        let rr = idiom_resolve(ctx, rhs, pos)
+        if idiom_is_uconst(rr, bw, 8u64) {
+            let (ok, tf) = idiom_match_i_at_bw(ctx, idx_slot, bw, acc_bits, lhs, pos)
+            if ok {
+                used_flats.push(ctx.seq.steps.flat[pos])
+                if tf is .Some(fidx) { used_flats.push(fidx) }
+                return true
+            }
+        }
+        let lr = idiom_resolve(ctx, lhs, pos)
+        if idiom_is_uconst(lr, bw, 8u64) {
+            let (ok, tf) = idiom_match_i_at_bw(ctx, idx_slot, bw, acc_bits, rhs, pos)
+            if ok {
+                used_flats.push(ctx.seq.steps.flat[pos])
+                if tf is .Some(fidx) { used_flats.push(fidx) }
+                return true
+            }
+        }
+        false
+    } else if idiom_is_shl(op) {
+        let rr = idiom_resolve(ctx, rhs, pos)
+        if !idiom_is_uconst(rr, bw, 3u64) { return false }
+        let (ok, tf) = idiom_match_i_at_bw(ctx, idx_slot, bw, acc_bits, lhs, pos)
+        if ok {
+            used_flats.push(ctx.seq.steps.flat[pos])
+            if tf is .Some(fidx) { used_flats.push(fidx) }
+            true
+        } else { false }
+    } else { false }
+}
+
+priv fn idiom_parked_u64_const(ctx: IdiomCtx, start: buf<u64>, slot: u32) -> Option<u64> {
+    let found = false
+    let val: u64 = 0u64
+    for b: u64 in 0u64..ctx.f.blocks.len() {
+        let base = start.get(b)
+        for j: u64 in 0u64..ctx.f.blocks[b].insts.len() {
+            match ctx.ops[base + j] {
+                BirOp.StorePlace { place, src } if place.projections.len() == 0u64 && place.root == slot => {
+                    if ctx.body_mark.get(b) == ctx.h_gen { return Option<u64>.None }
+                    let .Some(c) = reg_uconst_bw(ctx.ops, ctx.defs, src, 64u64) else { return Option<u64>.None }
+                    if !found { found = true; val = c } else if val != c { return Option<u64>.None }
+                }
+                _ => ()
+            }
+        }
+    }
+    if found { Option<u64>.Some(val) } else { Option<u64>.None }
+}
+
+priv fn idiom_slot_init_zero(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, defs: Vec<Option<CounterDef>>, entry_preds: Vec<u64>, slot: u32) -> bool {
+    let rem = IDIOM_MAX_PRED_SCAN
+    for p in entry_preds {
+        let base = start.get(p)
+        let len = f.blocks[p].insts.len()
+        let ok = loop (k: u64 = len) {
+            if k == 0u64 || rem == 0u64 { break false }
+            rem -= 1u64
+            let flat = base + (k - 1u64)
+            if ops[flat] is BirOp.StorePlace { place, src } && place.projections.len() == 0u64 && place.root == slot {
+                break reg_uconst_bw(ops, defs, src, 64u64) is Option.Some(0)
+            }
+            continue(k - 1u64)
+        }
+        if !ok { return false }
+    }
+    true
+}

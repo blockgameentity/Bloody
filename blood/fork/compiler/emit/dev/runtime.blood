@@ -1,0 +1,233 @@
+/// Solve the provider with the ordinary conductor. No LLVM names, layouts or
+/// serialized helper declarations are scraped out of a compiler binary.
+namespace blood.emit;
+
+/// Subdirectory beneath an `objs` root holding provisioned arm64 dev runtime providers.
+pub const DEV_PROVIDER_LEAF: str = "dev-provider"
+/// Subdirectory beneath `DEV_X64_LEAF` holding provisioned x86_64 dev runtime providers.
+pub const DEV_X64_PROVIDER_LEAF: str = "provider"
+
+/// Solve provider helper bridges from an already-built [[DirectWorkerCtx]] so callers do not retain
+/// the `ClosedBundle` or rebuild the whole-program label map. Reads `worker.rt_by_name` (copied 1:1
+/// from `prog.rt_by_name`), not `worker.env.rt_by_name` (from `rt_bindings`).
+priv fn dev_solve_bridges(worker: DirectWorkerCtx) -> Vec<blood.dev.HelperBridge> fails { EmitFault } {
+    let out: Vec<blood.dev.HelperBridge> = []
+    for r in blood.link.RT_HELPERS {
+        let id = worker.rt_by_name.lookup(r.name) ?? continue
+        let abi = worker.env.callee_by_id.get_cloned(id) ?? fail .BodyGap { item: r.name.clone(), reason: "unresolved provider root" }
+        let failure = worker.env.failure_by_id.get_cloned(id)
+        let callee = ResolvedCallee { abi, failure }
+        let st = entry_shim_new()
+        let d = entry_unit_row(mut st, id)
+        let row = emit_entry_stub(d, callee, worker.env.nominal_by_id, mut st)?
+        let m = entry_shim_module(st)?
+        let memo = compiler.abi_memo_at(m, .B64)
+        let sym = emit_unit_syms(id, worker.env.label_by_id)?.fn_sym
+        let bridge = try { blood.dev.solved_helper(m, mut memo, row.function, r.name, sym, callee.abi.caller_site)? }
+            catch { e => fail .BodyGap { item: "dev-runtime", reason: blood.dev.fault_text(e) } }
+        out.push(bridge)
+    }
+    out
+}
+
+priv fn dev_provision_root() -> str needs { std.os.Libc } { blood.drive_core.env_text("BLOOD_DEV_PROVISION") }
+
+/// Resolve the verified Linux x64 Layer 1 runtime for a dev build:
+/// 1. Check `std_ref` (bundled `std-store` uses `require_private = false`; private cache refs
+///    require `access is .ReadWrite` and `require_private = true`), requiring matching `target`.
+/// 2. Otherwise, when `access is .ReadWrite` and verify/cold-oracle knobs are off, probe
+///    `cache_root` and lazily build via `ensure_dev_layer1_x64` when `std_key` and `lazy_prog` are provided.
+/// 3. Otherwise return `.None` without creating `cache_root` or `BLOOD_DEV_PROVISION`.
+pub fn dev_resolve_layer1_x64(
+    std_ref: Option<blood.dev.Layer1Ref>,
+    std_key: Option<blood_core.ContentDigest>,
+    move lazy_prog: Option<blood.query.ClosedBundle>,
+    cache_root: str,
+    cc_path: str,
+    target: str,
+    emitter: compiler.UnitEmitterId,
+    workers: u64,
+    access: HostCacheAccess,
+) -> Option<ResolvedLayer1> needs { std.os.Libc, std.sys.Fs } {
+    if !blood.dev_x64.supported() || !(compiler.target_from_triple(target) is .Some(.X86_64Linux)) {
+        return .None
+    }
+    if std_ref is .Some(r) && (r.from_std_store || access is .ReadWrite) {
+        let require_private = !r.from_std_store
+        if load_verified_layer1(r.dir, .Some(r.exports_digest), require_private, r.from_std_store) is .Some(hit) && hit.manifest.target == target {
+            return .Some(hit)
+        }
+    }
+    if !(access is .ReadWrite) || verify_knob_on() || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") {
+        return .None
+    }
+    if cache_root == "" { return .None }
+    let .Some(sk) = std_key else { return .None }
+    if probe_dev_layer1_x64(sk, cache_root, cc_path, target, emitter) is .Some(hit) {
+        return .Some(hit)
+    }
+    let .Some(prog) = lazy_prog else { return .None }
+    let built: Option<ResolvedLayer1> = try ensure_dev_layer1_x64(move prog, sk, cache_root, cc_path, emitter, workers)
+    match built {
+        .Some(hit) if hit.manifest.target == target => .Some(hit)
+        _ => .None
+    }
+}
+
+/// Resolve the provider cache root for `x64` or `arm64`. Never selects a shared
+/// `BLOOD_DEV_PROVISION` or `host_cache` directory when host-cache access is `ReadOnly`
+/// (such as `--frozen`), `BLOOD_VERIFY` is active, or `BLOOD_QUERY_V2_COLD=1` is set; for `x64`,
+/// also keeps builds with no `host_cache` (such as `blood test --frozen`) inside `objs_dir` so
+/// they cannot write into an external `BLOOD_DEV_PROVISION` directory. Otherwise prefers explicit
+/// `BLOOD_DEV_PROVISION`, then a dedicated subdirectory of `host_cache` (`BLOOD_OBJ_CACHE`
+/// or default `~/.cache/blood/objs`), falling back to the build's own `objs_dir`.
+pub fn dev_provider_cache_dir(x64: bool, objs_dir: str, host_cache: Option<str>, access: HostCacheAccess) -> str needs { std.os.Libc } {
+    let sub = if x64 { "$DEV_X64_LEAF/$DEV_X64_PROVIDER_LEAF" } else { DEV_PROVIDER_LEAF }
+    let fallback = if objs_dir == "/" { "/$sub" } else { "$objs_dir/$sub" }
+    if access is .ReadOnly || verify_knob_on() || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") { return fallback }
+    let base: str = if host_cache is .Some(hc) { hc.trim() } else { "" }
+    if x64 && base == "" { return fallback }
+    let explicit = dev_provision_root().trim()
+    if explicit != "" { return explicit }
+    while base.len > 1u64 && base.ends_with("/") { base = base[0u64..(base.len - 1u64)].clone() }
+    if base != "" {
+        return if base == "/" { "/$sub" } else { "$base/$sub" }
+    }
+    fallback
+}
+
+pub fn dev_provider_cc(path: str, target: str) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    if compiler.target_from_triple(target) is .Some(.X86_64Linux) {
+        cc_identity_from_digest(emit_cc_digest(path, target, .Dev)?)
+    } else {
+        cc_identity_from_digest(emit_cc_digest_clang(path, target, .Dev)?)
+    }
+}
+
+/// Keep optimized std modules independent of the user companion.
+priv fn dev_provider_buckets(move units: Map<blood.query.CloseNode, DirectFnUnit>, optimized: Set<blood.link.UnitId>, move sources: Map<blood.link.UnitId, compiler.UnitSource>) -> Map<u8, DirectBucketJob> {
+    let std_count: u64 = 0u64
+    for u in units.values_view() {
+        if optimized.contains(u.id) { std_count += 1u64 }
+    }
+    let user_count = units.len() - std_count
+    let std_width = dev_module_count(std_count)
+    let user_width = dev_module_count(user_count)
+    let jobs = Map.new<u8, DirectBucketJob>()
+    for key in units.keys() {
+        let .Some(u) = units.remove(key) else { continue }
+        // Both closes render against the same checkout, independent of direct routing.
+        u.source = sources.remove(u.id)
+        let bucket = if optimized.contains(u.id) { compiler.shard_index(u.fname, std_width).to_u8() }
+            else { (128 + compiler.shard_index(u.fname, user_width)).to_u8() }
+        let job = jobs.remove(bucket) ?? DirectBucketJob { bucket: ShardBucket.body(bucket), spec_digest: blood.zero_hash(), units: [] }
+        job.units.push(u)
+        jobs.insert(bucket, job)
+    }
+    jobs
+}
+
+/// Move `table`'s entry rows into a `DirectWorkerCtx`, leaving its header-only shell behind so
+/// callers that no longer read `table` avoid cloning the full frozen corpus.
+priv fn emit_direct_worker_ctx_take(mut table: EmitFrozenTable) -> DirectWorkerCtx fails { EmitFault } {
+    let empty = emit_empty_frozen_table(table)
+    let owned = std.mem.replace<EmitFrozenTable>(mut table, move empty)
+    emit_direct_worker_ctx_from_table(move owned)?
+}
+
+/// Reuse the direct writer's proof verification, function glue extraction,
+/// constants and metadata. Only provisioning ever gives these bytes to clang.
+priv fn dev_provider_request(ctx: DirectWorkerCtx, move inp: DirectEmitInput, optimized: Set<blood.link.UnitId>, move sources: Map<blood.link.UnitId, compiler.UnitSource>, move bridges: Vec<blood.dev.HelperBridge>, root: str, move pool: GluePool) -> (DevCold, Vec<ParGlueRef>) fails { EmitFault } {
+    let pending = inp.pending ?? fail EmitFault.BodyGap { item: "rt", reason: "missing runtime input" }
+    let modules: Vec<str> = [inp.entry_unit.ir]
+    let glue = dev_render_provider_modules(
+        ctx,
+        DevProviderRenderCtx { consts: pending.consts, optimized, workers: inp.workers, label: "rt", missing_msg: "missing provider module" },
+        move inp.fn_units, move sources, move pool, mut modules,
+    )?
+    let source = blood.dev.RuntimeSource {
+        rt: pending.rt, helpers: modules, dependencies: blood.codec.pack(ctx.emitter), bridges
+    }
+    let cache = if root == "" { "${inp.objs_dir}/$DEV_PROVIDER_LEAF" } else { root.clone() }
+    (DevCold { source, emitter: ctx.emitter.clone(), cache, clang: inp.cc_path, toolchain: inp.cc.version, workers: inp.workers }, glue)
+}
+
+/// Shard inputs, worker cap, and fault labels for `dev_render_provider_modules`.
+priv struct DevProviderRenderCtx {
+    priv consts: view Map<u8, Vec<ConstShardRow>>
+    priv optimized: view Set<blood.link.UnitId>
+    priv workers: u64
+    priv label: str
+    priv missing_msg: str
+}
+
+/// Render constant shards, function buckets (in sorted bucket/name order), and their merged
+/// glue shard into `modules`. Shared between the dev runtime provider and Layer 1 emission.
+priv fn dev_render_provider_modules(
+    ctx: DirectWorkerCtx,
+    render: DevProviderRenderCtx,
+    move fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    move sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    move pool: GluePool,
+    mut modules: Vec<str>,
+) -> Vec<ParGlueRef> fails { EmitFault } {
+    let buckets = render.consts.keys()
+    buckets.sort()
+    for bucket in buckets {
+        let rows = render.consts.get_view(bucket) ?? fail EmitFault.BodyGap { item: render.label.clone(), reason: "missing constant shard" }
+        let shard = emit_render_const_shard(bucket, rows, ctx.target, ctx.emitter)?
+        modules.push(move shard.ir)
+    }
+    let jobs = dev_provider_buckets(move fn_units, render.optimized, move sources)
+    let indexes = jobs.keys()
+    indexes.sort()
+    // Reuse the caller's already-built `ctx` across the wave lanes; `DirectEmitEnv` is only
+    // looked up by the ids each bucket names, matching the serial branch below.
+    // Preserve bucket order in the provider hash.
+    let batch: Vec<DirectBucketJob> = []
+    for bucket in indexes {
+        if jobs.remove(bucket) is .Some(job) {
+            // The same std members can arrive in different root traversal orders.
+            job.units.sort_by(|a: DirectFnUnit, b: DirectFnUnit| -> Ordering { a.fname.cmp(b.fname) })
+            batch.push(job)
+        }
+    }
+    let results: Vec<DirectBuiltShard> = if render.workers > 1u64 && batch.len() > 1u64 {
+        emit_direct_run_jobs(ctx, move batch, render.workers)?
+    } else {
+        let out: Vec<DirectBuiltShard> = Vec.with_capacity(batch.len())
+        while batch.len() != 0u64 {
+            let job = batch.pop() ?? break
+            out.push(emit_direct_run_bucket(ctx, move job)?)
+        }
+        out
+    }
+    let ordered = Map.new<u8, DirectBuiltShard>()
+    while results.len() != 0u64 {
+        let built = results.pop() ?? break
+        ordered.insert(built.bucket.index, built)
+    }
+    for bucket in indexes {
+        let built = ordered.remove(bucket) ?? fail EmitFault.BodyGap { item: render.label.clone(), reason: render.missing_msg.clone() }
+        emit_record_glue_pool(mut pool, built.glue_defs, built.glue_support)?
+        modules.push(built.ir)
+    }
+    dev_render_glue(mut modules, move pool, ctx.target, ctx.emitter)?
+}
+
+priv fn dev_render_glue(mut modules: Vec<str>, move pool: GluePool, target: str, emitter: compiler.UnitEmitterId) -> Vec<ParGlueRef> fails { EmitFault } {
+    let glue = emit_glue_refs(pool.defs.values_view())
+    if pool.defs.len() != 0 {
+        let defs: Vec<compiler.IrGlueDef> = []
+        for key in compiler.sorted_text(pool.defs.keys_view()) {
+            if pool.defs.remove(key) is .Some(d) { defs.push(d) }
+        }
+        let glue_shard = emit_assemble_one_glue_shard(0, defs, pool.types, pool.decls, pool.attrs, target, emitter)?
+        modules.push(move glue_shard.ir)
+    }
+    glue
+}
+
+priv fn dev_module_count(count: u64) -> u32 {
+    if count <= 64 { 1 } else if count <= 256 { 4 } else if count <= 1024 { 16 } else if count <= 4096 { 64 } else { 128 }
+}

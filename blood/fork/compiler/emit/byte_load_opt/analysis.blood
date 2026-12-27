@@ -1,0 +1,325 @@
+/// Shared byte-load merge types (`BlIdxKind`, `BlLane`, `BlMatch`, `BlBlockDeaths`),
+/// scalar/ownership predicates, index parsers, and liveness helpers for `byte_load_opt.blood`.
+namespace blood.emit;
+
+@derive(Copy)
+priv enum BlIdxKind {
+    Const { val: u64 }
+    RegPlus { base: u32, off: u64 }
+    SlotPlus { slot: u32, off: u64, base_load_ii: u64 }
+}
+
+priv struct BlLane {
+    priv shl_ii: u64 = std.u64.MAX
+    priv cast_ii: u64 = std.u64.MAX
+    priv load_ii: u64 = std.u64.MAX
+    priv shl_dst: u32 = std.u32.MAX
+    priv cast_dst: u32 = std.u32.MAX
+    priv byte_dst: u32 = std.u32.MAX
+    priv is_str_byte: bool = false
+    priv src_reg: u32 = std.u32.MAX
+    priv src_slot: u32 = std.u32.MAX
+    priv src_load_ii: u64 = std.u64.MAX
+    priv copy_own: bool = false
+    priv index_reg: u32 = std.u32.MAX
+    priv idx_ty: u32 = std.u32.MAX
+    priv idx_kind: BlIdxKind = .Const { val: 0u64 }
+}
+
+priv struct BlMatch {
+    priv block: u32
+    priv root_ii: u64
+    priv root_dst: u32
+    priv is_u64: bool
+    priv needs_src_load: bool
+    priv copy_own: bool
+    priv src_reg: u32
+    priv src_slot: u32
+    priv index_reg: u32
+    priv elided: Vec<u64>
+    priv kept: Vec<u64>
+    priv root_dead: Vec<u32>
+    priv root_sud: Vec<u32>
+}
+
+priv fn bl_scalar_eq(a: compiler.BirScalar, b: compiler.BirScalar) -> bool {
+    compiler.scalar_tag(a) == compiler.scalar_tag(b)
+}
+
+priv fn bl_is_u8(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len() && types[ti] is .Scalar { scalar: .U8 }
+}
+
+/// Only bare `[u8]` is matched for indexed `LoadPlace`: `verify_bir_domain`'s `vb_place_cur` only
+/// tracks `Field` projections, so `view [u8]` `[.Deref, .Index]` cannot prove `LoadLe` bounds.
+priv fn bl_node_is_slice_u8_src(types: Vec<compiler.BirTypeNode>, node: compiler.BirTypeNode) -> bool {
+    node is .Slice { elem } && bl_is_u8(types, elem)
+}
+
+priv fn bl_node_is_utf8_src(types: Vec<compiler.BirTypeNode>, node: compiler.BirTypeNode) -> bool {
+    match node {
+        .Str => true
+        .Slice { elem } => bl_is_u8(types, elem)
+        .View { elem } => elem.to_u64() < types.len() && match types[elem.to_u64()] {
+            .Slice { elem: e } => bl_is_u8(types, e)
+            .Str => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn bl_is_word_scalar(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len() && types[ti] is .Scalar { scalar: .U32 | .U64 }
+}
+
+priv fn bl_op_is_readonly(op: compiler.BirOp) -> bool {
+    op is .Const | .Copy | .Unary | .Binary | .Cast | .StrByte | .LoadLe | .StrLen | .SliceLen | .LoadPlace
+}
+
+priv fn bl_own_is_read_or_none(own: Option<compiler.OwnershipOp>) -> bool {
+    own is .None | .Some(.Copy) | .Some(.Read)
+}
+
+priv fn bl_place_load_own_ok(
+    own: Option<compiler.OwnershipOp>,
+    dst: u32,
+    place: compiler.BirPlace,
+    mut sc: CbrPackScratch,
+) -> (bool, bool) {
+    match own {
+        .None => (true, false)
+        .Some(.Copy { dst: d, access: .Root { at } }) => (d == dst && cbr_pack_eq(at, place, mut sc), true)
+        .Some(.Read { dst: d, access: .Root { at }, .. }) => (d == dst && cbr_pack_eq(at, place, mut sc), false)
+        _ => (false, false)
+    }
+}
+
+priv fn bl_plain_slot_load(
+    f: compiler.BirFunction,
+    bo_io: Vec<compiler.InstOwnership>,
+    stats: CbrRegStats,
+    bi: u64,
+    limit_ii: u64,
+    reg: u32,
+) -> Option<(u32, u64)> {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() || stats.def_count[ru] != 1u32 || stats.def_block[ru].to_u64() != bi {
+        return .None
+    }
+    let di = stats.def_inst[ru].to_u64()
+    if di >= limit_ii { return .None }
+    let inst = f.blocks[bi].insts[di]
+    let .LoadPlace { dst, place } = inst.op else { return .None }
+    if dst != reg || place.projections.len() != 0u64 || !cbr_io_empty(bo_io[di]) { return .None }
+    let own_ok = match inst.ownership {
+        .None => true
+        .Some(.Copy { dst: d, access: .Root { at } }) | .Some(.Read { dst: d, access: .Root { at }, .. }) =>
+            d == reg && at.root == place.root && at.projections.len() == 0u64
+        _ => false
+    }
+    if own_ok { .Some((place.root, di)) } else { .None }
+}
+
+priv fn bl_const_uint(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    stats: CbrRegStats,
+    bi: u64,
+    limit_ii: u64,
+    reg: u32,
+    want: compiler.BirScalar,
+) -> Option<u64> {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() || stats.def_count[ru] != 1u32 { return .None }
+    let db = stats.def_block[ru].to_u64()
+    let di = stats.def_inst[ru].to_u64()
+    if db >= f.blocks.len() || di >= f.blocks[db].insts.len() { return .None }
+    if db == bi && di >= limit_ii { return .None }
+    let rt = f.reg_types[ru].to_u64()
+    if rt >= types.len() { return .None }
+    let .Scalar { scalar: rsc } = types[rt] else { return .None }
+    if !bl_scalar_eq(rsc, want) { return .None }
+    let inst = f.blocks[db].insts[di]
+    if !(inst.ownership is .None) { return .None }
+    let .Const { dst, value: .Scalar { scalar, bits } } = inst.op else { return .None }
+    if dst != reg || !bl_scalar_eq(scalar, want) || bits > compiler.mask_scalar(std.u64.MAX, want) { return .None }
+    .Some(bits)
+}
+
+priv fn bl_parse_base(
+    f: compiler.BirFunction,
+    bo_io: Vec<compiler.InstOwnership>,
+    stats: CbrRegStats,
+    bi: u64,
+    limit_ii: u64,
+    reg: u32,
+    off: u64,
+) -> Option<BlIdxKind> {
+    if bl_plain_slot_load(f, bo_io, stats, bi, limit_ii, reg) is .Some((slot, bli)) {
+        return .Some(.SlotPlus { slot, off, base_load_ii: bli })
+    }
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() || stats.def_count[ru] != 1u32 { return .None }
+    .Some(.RegPlus { base: reg, off })
+}
+
+priv fn bl_parse_index(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    bo_io: Vec<compiler.InstOwnership>,
+    stats: CbrRegStats,
+    bi: u64,
+    load_ii: u64,
+    idx_reg: u32,
+    idx_ty: u32,
+    idx_sc: compiler.BirScalar,
+) -> Option<BlIdxKind> {
+    let ru = idx_reg.to_u64()
+    if ru >= f.reg_types.len() || stats.def_count[ru] != 1u32 { return .None }
+    if bl_const_uint(types, f, stats, bi, load_ii, idx_reg, idx_sc) is .Some(val) {
+        return .Some(.Const { val })
+    }
+    if stats.def_block[ru].to_u64() == bi {
+        let di = stats.def_inst[ru].to_u64()
+        if di < load_ii {
+            let inst = f.blocks[bi].insts[di]
+            if inst.ownership is .None
+                && cbr_io_empty(bo_io[di])
+                && inst.op is .Binary { dst, operand_ty, op: bop, lhs, rhs }
+                && dst == idx_reg
+                && operand_ty == idx_ty
+                && (bop is .IntAddNoWrap | .IntAddChecked)
+            {
+                if bl_const_uint(types, f, stats, bi, di, rhs, idx_sc) is .Some(k) {
+                    return bl_parse_base(f, bo_io, stats, bi, di, lhs, k)
+                }
+                if bl_const_uint(types, f, stats, bi, di, lhs, idx_sc) is .Some(k) {
+                    return bl_parse_base(f, bo_io, stats, bi, di, rhs, k)
+                }
+            }
+        }
+    }
+    bl_parse_base(f, bo_io, stats, bi, load_ii, idx_reg, 0u64)
+}
+
+priv fn bl_only_reg_list(xs: Vec<u32>, reg: u32) -> bool {
+    for x in xs {
+        if x != reg { break false }
+    } else { true }
+}
+
+priv fn bl_can_elide_pure(stats: CbrRegStats, bo: compiler.FnOwnership, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    ru < bo.regs.len()
+        && stats.use_count[ru] == 1u32
+        && !stats.own_reg_used[ru]
+        && !bo.regs[ru].borrowed
+        && !bo.regs[ru].needs_zero
+}
+
+/// Per-block earliest two distinct death sites per register (`0` = `dead_on_entry`,
+/// `ii + 1` = instruction `ii`, `std.u32.MAX` = none). Reset via `touched` between blocks.
+priv struct BlBlockDeaths {
+    priv first: Vec<u32>
+    priv second: Vec<u32>
+    priv touched: Vec<u32>
+}
+
+priv fn bl_new_block_deaths(nr: u64) -> BlBlockDeaths {
+    BlBlockDeaths { first: Vec.filled(nr, std.u32.MAX), second: Vec.filled(nr, std.u32.MAX), touched: [] }
+}
+
+priv fn bl_record_death(mut d: BlBlockDeaths, r: u32, pos: u32) {
+    let ru = r.to_u64()
+    if ru >= d.first.len() { return }
+    if d.first[ru] == std.u32.MAX {
+        d.first[ru] = pos
+        d.touched.push(r)
+    } else if d.first[ru] != pos && d.second[ru] == std.u32.MAX {
+        d.second[ru] = pos
+    }
+}
+
+priv fn bl_load_block_deaths(mut d: BlBlockDeaths, bo_blk: compiler.BlockOwnership) {
+    for r in d.touched {
+        let ru = r.to_u64()
+        d.first[ru] = std.u32.MAX
+        d.second[ru] = std.u32.MAX
+    }
+    d.touched.clear()
+    for r in bo_blk.dead_on_entry { bl_record_death(mut d, r, 0u32) }
+    for ii in 0..bo_blk.insts.len() {
+        let pos = (ii + 1u64).to_u32()
+        let io = bo_blk.insts[ii]
+        for r in io.dead_uses { bl_record_death(mut d, r, pos) }
+        for r in io.single_use_dead { bl_record_death(mut d, r, pos) }
+    }
+}
+
+priv fn bl_reg_dead_before(deaths: BlBlockDeaths, root_ii: u64, reg: u32, skip_ii: u64) -> bool {
+    let ru = reg.to_u64()
+    if ru >= deaths.first.len() { return false }
+    let first = deaths.first[ru]
+    let limit = (root_ii + 1u64).to_u32()
+    if first == std.u32.MAX || first >= limit { return false }
+    if skip_ii != std.u64.MAX && first == (skip_ii + 1u64).to_u32() {
+        return deaths.second[ru] < limit
+    }
+    true
+}
+
+priv fn bl_count_own_mentions(bo: compiler.FnOwnership, nr: u64) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.filled(nr, 0u32)
+    for ob in bo.blocks {
+        for r in ob.dead_on_entry {
+            if r.to_u64() < nr { counts[r.to_u64()] = std.u32.saturating_add(counts[r.to_u64()], 1u32) }
+        }
+        for io in ob.insts {
+            for r in io.dead_uses {
+                if r.to_u64() < nr { counts[r.to_u64()] = std.u32.saturating_add(counts[r.to_u64()], 1u32) }
+            }
+            for r in io.single_use_dead {
+                if r.to_u64() < nr { counts[r.to_u64()] = std.u32.saturating_add(counts[r.to_u64()], 1u32) }
+            }
+            if io.unused_def is .Some(r) && r.to_u64() < nr {
+                counts[r.to_u64()] = std.u32.saturating_add(counts[r.to_u64()], 1u32)
+            }
+        }
+    }
+    counts
+}
+
+priv fn bl_reg_own_mentioned_outside(own_mentions: Vec<u32>, skip_io: compiler.InstOwnership, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= own_mentions.len() { return false }
+    let total = own_mentions[ru]
+    if total == std.u32.MAX { return true }
+    let here: u32 = 0u32
+    for r in skip_io.dead_uses {
+        if r == reg { here = std.u32.saturating_add(here, 1u32) }
+    }
+    for r in skip_io.single_use_dead {
+        if r == reg { here = std.u32.saturating_add(here, 1u32) }
+    }
+    if skip_io.unused_def is .Some(r) && r == reg { here = std.u32.saturating_add(here, 1u32) }
+    total > here
+}
+
+priv fn bl_idx_off(kind: BlIdxKind) -> u64 {
+    match kind {
+        .Const { val } => val
+        .RegPlus { off, .. } | .SlotPlus { off, .. } => off
+    }
+}
+
+priv fn bl_idx_same_base(a: BlIdxKind, b: BlIdxKind) -> bool {
+    match (a, b) {
+        (.Const, .Const) => true
+        (.RegPlus { base: ba, .. }, .RegPlus { base: bb, .. }) => ba == bb
+        (.SlotPlus { slot: sa, .. }, .SlotPlus { slot: sb, .. }) => sa == sb
+        _ => false
+    }
+}

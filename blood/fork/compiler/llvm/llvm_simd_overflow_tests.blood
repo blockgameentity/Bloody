@@ -1,0 +1,528 @@
+/// Tests for AArch64 checked SIMD integer arithmetic lowering, which avoids LLVM's
+/// pre-23.1.1 `vectorToScalarBitmask` miscompile (llvm/llvm-project#218717).
+namespace compiler
+
+priv fn checked_lane_wire_with(
+    lane: BirScalar,
+    width: u32,
+    insts: Vec<BirInst>,
+    regs: Vec<u32>,
+    ret_reg: u32,
+    target: str,
+    sym_id: u64,
+) -> BirWire {
+    let m = empty_module()
+    m.types = [.Unit, .Simd { lane, width }]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "out", slot: 2, ty: 1, convention: .Inout },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 1, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamBorrow },
+        BirSlot { id: 2, name: "out", ty: 1, kind: .ParamBorrow },
+    ]
+    let f = ir_probe_fn(0, params, slots, 0, regs, insts, ret_reg)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target: target.clone(),
+        entry_abi: .Program,
+        arena_capacity_bytes: 0,
+        unchecked_bounds: false,
+        module: m,
+        library: .None,
+    }
+}
+
+priv fn checked_lane_wire(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    target: str,
+    sym_id: u64,
+) -> BirWire {
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.LaneBinary { dst: 2, ty: 1, op, lhs: 0, rhs: 1 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 2 }),
+        ir_probe_const(3, .Unit),
+    ]
+    checked_lane_wire_with(lane, width, insts, [1, 1, 1, 0], 3, target, sym_id)
+}
+
+priv fn checked_mixed_decls_wire(target: str, sym_id: u64) -> BirWire {
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.LaneOp {
+            dst: .Some(2),
+            ty: 1,
+            kind: .SatAdd,
+            args: [0, 1],
+            place: .None,
+            bounds: .Proved,
+        }),
+        ir_probe_inst(.LaneBinary { dst: 3, ty: 1, op: .IntAddChecked, lhs: 2, rhs: 1 }),
+        ir_probe_inst(.LaneBinary { dst: 4, ty: 1, op: .ShlChecked, lhs: 3, rhs: 1 }),
+        ir_probe_inst(.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 4 }),
+        ir_probe_const(5, .Unit),
+    ]
+    checked_lane_wire_with(.U8, 32, insts, [1, 1, 1, 1, 1, 0], 5, target, sym_id)
+}
+
+priv fn checked_lane_ir(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    target: str,
+    isa: SimdIsa,
+    sym_id: u64,
+) -> str fails { Malformed, BodyGap } {
+    let u = ir_probe_unit(checked_lane_wire(lane, width, op, target, sym_id), [])?
+    u.simd_isa = isa
+    emit_fn_unit(u)?
+}
+
+priv fn checked_lane_wrap_unit(
+    lane: BirScalar,
+    width: u32,
+    op: BirBinOp,
+    target: str,
+    sym_id: u64,
+    cname: str,
+) -> str fails { Malformed, BodyGap } {
+    let raw = checked_lane_ir(lane, width, op, target, .NeonCrypto, sym_id)?
+    let ir = std.text.replace(raw, " = external hidden constant i8", " = internal constant i8 0")
+    let sym = fn_symbol(tsym(sym_id))
+    ir.push("\ndefine void @$cname(ptr %a, ptr %b, ptr %out) nounwind {\n")
+    ir.push("entry:\n  call fastcc void $sym(ptr %a, ptr %b, ptr %out)\n  ret void\n}\n")
+    ir
+}
+
+/// Builds a single function combining the emitted `v16i8` overflow predicate with `x != 0`
+/// via `or i1` before the result store, targeting the exact same trap block. With the old
+/// `uadd.with.overflow.v16i8` lowering, `DAGCombiner` folds the pair into
+/// `setcc(or(bitcast(UADDO:1), x), 0, ne)` and hits `vectorToScalarBitmask` on pre-23.1.1 LLVM.
+priv fn checked_lane_merged_guard_ir(
+    target: LlvmTarget,
+    triple: str,
+) -> str needs { std.test.Asserts } fails { BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, .Simd { lane: .U8, width: 16 }]
+    let decls: Vec<EmitRow> = []
+    push_lane_decls(m, target, 1, .IntAddChecked, mut decls)
+    let .Some(parts) = lane_emit_parts(m, 1) else {
+        fail BodyGap { reason: "expected simd<u8, 16> parts" }
+    }
+    let fe = plain_frame()
+    fe.target = target
+    fe.strip_blame = true
+    let body = ""
+    emit_lane_binary_full(mut body, mut fe, parts, .IntAddChecked, 2, 0, 1)?
+    let needle = "  br i1 %lnb_any_2, label %lnb_trap_2, label %lnb_ok_2"
+    assert body.contains(needle)
+    let merged = "  %extra_bad = icmp ne i16 %x, 0\n"
+    merged.push("  %either = or i1 %lnb_any_2, %extra_bad\n")
+    merged.push("  br i1 %either, label %lnb_trap_2, label %lnb_ok_2")
+    let patched = std.text.replace(body, needle, merged)
+    let ir = "target triple = \"$triple\"\n"
+    ir.push("@.site_anon = internal constant i8 0\n")
+    ir.push("declare void @__blood_trap_integer_overflow(ptr) cold noreturn noinline nounwind\n")
+    for row in decls {
+        ir.push(row.text)
+        ir.push("\n")
+    }
+    ir.push("define void @c_uadd_u8x16_guard(ptr noalias %areg_0, ptr noalias %areg_1, ")
+    ir.push("i16 %x, ptr noalias %areg_2) noinline nounwind {\nentry:\n")
+    ir.push(patched)
+    ir.push("  ret void\n}\n")
+    ir.push("attributes #1 = { cold noreturn }\n")
+    ir.push("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n")
+    ir
+}
+
+priv fn checked_lane_c_driver() -> str {
+    r#"#include <stdint.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef void (*lane_fn)(const void *, const void *, void *);
+extern void c_uadd_u8x32(const void *, const void *, void *);
+extern void c_usub_u8x32(const void *, const void *, void *);
+extern void c_umul_u8x32(const void *, const void *, void *);
+extern void c_sadd_i8x32(const void *, const void *, void *);
+extern void c_ssub_i8x32(const void *, const void *, void *);
+extern void c_smul_i8x32(const void *, const void *, void *);
+extern void c_uadd_u8x64(const void *, const void *, void *);
+extern void c_uadd_u8x24(const void *, const void *, void *);
+extern void c_uadd_u8x16_guard(const void *, const void *, uint16_t, void *);
+extern void c_uadd_u16x8(const void *, const void *, void *);
+extern void c_sadd_i32x4(const void *, const void *, void *);
+extern void c_umul_u64x2(const void *, const void *, void *);
+extern void c_smul_i64x2(const void *, const void *, void *);
+
+void __blood_trap_integer_overflow(const void *site) { (void)site; _exit(74); }
+
+static int expect_trap(lane_fn fn, const void *a, const void *b) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        _Alignas(64) uint8_t out[64];
+        fn(a, b, out);
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return 0;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 74;
+}
+
+static int expect_guard_trap(const void *a, const void *b, uint16_t x) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        _Alignas(64) uint8_t out[16];
+        c_uadd_u8x16_guard(a, b, x, out);
+        _exit(0);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return 0;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 74;
+}
+
+int main(void) {
+    _Alignas(64) uint8_t ua[64], ub[64], uo[64], ue[64];
+    _Alignas(64) int8_t sa[32], sb[32], so[32], se[32];
+
+    memset(ua, 1, 32); memset(ub, 2, 32); memset(ue, 3, 32);
+    c_uadd_u8x32(ua, ub, uo);
+    if (memcmp(uo, ue, 32) != 0) return 1;
+    memset(ua, 255, 32); memset(ub, 1, 32);
+    if (!expect_trap(c_uadd_u8x32, ua, ub)) return 2;
+    memset(ua, 0, 32); memset(ub, 0, 32); ua[0] = 255; ub[0] = 1;
+    if (!expect_trap(c_uadd_u8x32, ua, ub)) return 3;
+    memset(ua, 0, 32); memset(ub, 0, 32); ua[31] = 255; ub[31] = 1;
+    if (!expect_trap(c_uadd_u8x32, ua, ub)) return 4;
+
+    memset(ua, 3, 32); memset(ub, 1, 32); memset(ue, 2, 32);
+    c_usub_u8x32(ua, ub, uo);
+    if (memcmp(uo, ue, 32) != 0) return 5;
+    memset(ua, 0, 32); memset(ub, 0, 32); ub[17] = 1;
+    if (!expect_trap(c_usub_u8x32, ua, ub)) return 6;
+
+    memset(ua, 2, 32); memset(ub, 3, 32); memset(ue, 6, 32);
+    c_umul_u8x32(ua, ub, uo);
+    if (memcmp(uo, ue, 32) != 0) return 7;
+    memset(ua, 128, 32); memset(ub, 2, 32);
+    if (!expect_trap(c_umul_u8x32, ua, ub)) return 8;
+
+    memset(sa, 1, 32); memset(sb, 2, 32); memset(se, 3, 32);
+    c_sadd_i8x32(sa, sb, so);
+    if (memcmp(so, se, 32) != 0) return 9;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[0] = 127; sb[0] = 1;
+    if (!expect_trap(c_sadd_i8x32, sa, sb)) return 10;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[31] = -128; sb[31] = -1;
+    if (!expect_trap(c_sadd_i8x32, sa, sb)) return 11;
+
+    memset(sa, 3, 32); memset(sb, 1, 32); memset(se, 2, 32);
+    c_ssub_i8x32(sa, sb, so);
+    if (memcmp(so, se, 32) != 0) return 12;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[15] = -128; sb[15] = 1;
+    if (!expect_trap(c_ssub_i8x32, sa, sb)) return 13;
+
+    for (int i = 0; i < 32; i++) { sa[i] = -128; sb[i] = 1; se[i] = -128; }
+    c_smul_i8x32(sa, sb, so);
+    if (memcmp(so, se, 32) != 0) return 14;
+    for (int i = 0; i < 32; i++) { sa[i] = -3; sb[i] = -7; se[i] = 21; }
+    c_smul_i8x32(sa, sb, so);
+    if (memcmp(so, se, 32) != 0) return 15;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[16] = -128; sb[16] = -1;
+    if (!expect_trap(c_smul_i8x32, sa, sb)) return 16;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[3] = 127; sb[3] = 2;
+    if (!expect_trap(c_smul_i8x32, sa, sb)) return 17;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[7] = -128; sb[7] = 2;
+    if (!expect_trap(c_smul_i8x32, sa, sb)) return 18;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[19] = -65; sb[19] = 2;
+    if (!expect_trap(c_smul_i8x32, sa, sb)) return 19;
+    memset(sa, 0, 32); memset(sb, 0, 32); sa[30] = -128; sb[30] = -128;
+    if (!expect_trap(c_smul_i8x32, sa, sb)) return 20;
+
+    memset(ua, 254, 64); memset(ub, 1, 64); memset(ue, 255, 64); memset(uo, 0, 64);
+    c_uadd_u8x64(ua, ub, uo);
+    if (memcmp(uo, ue, 64) != 0) return 21;
+    memset(ua, 0, 64); memset(ub, 0, 64); ua[63] = 255; ub[63] = 1;
+    if (!expect_trap(c_uadd_u8x64, ua, ub)) return 22;
+
+    memset(ua, 254, 24); memset(ub, 1, 24); memset(ue, 255, 24); memset(uo, 0, 24);
+    c_uadd_u8x24(ua, ub, uo);
+    if (memcmp(uo, ue, 24) != 0) return 23;
+    memset(ua, 0, 24); memset(ub, 0, 24); ua[23] = 255; ub[23] = 1;
+    if (!expect_trap(c_uadd_u8x24, ua, ub)) return 24;
+
+    memset(ua, 254, 16); memset(ub, 1, 16); memset(ue, 255, 16); memset(uo, 0, 16);
+    c_uadd_u8x16_guard(ua, ub, 0, uo);
+    if (memcmp(uo, ue, 16) != 0) return 25;
+    memset(ua, 255, 16); memset(ub, 1, 16);
+    if (!expect_guard_trap(ua, ub, 0)) return 26;
+    memset(ua, 1, 16); memset(ub, 1, 16);
+    if (!expect_guard_trap(ua, ub, 1)) return 27;
+
+    _Alignas(64) uint16_t h0[8] = {65534, 1, 2, 3, 4, 5, 6, 7};
+    _Alignas(64) uint16_t h1[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    _Alignas(64) uint16_t ho[8];
+    c_uadd_u16x8(h0, h1, ho);
+    if (ho[0] != 65535 || ho[7] != 8) return 28;
+    h0[0] = 65535;
+    if (!expect_trap(c_uadd_u16x8, h0, h1)) return 29;
+
+    _Alignas(64) int32_t w0[4] = {INT32_MAX - 1, -1, 0, 5};
+    _Alignas(64) int32_t w1[4] = {1, 0, 0, -5};
+    _Alignas(64) int32_t wo[4];
+    c_sadd_i32x4(w0, w1, wo);
+    if (wo[0] != INT32_MAX || wo[1] != -1 || wo[3] != 0) return 30;
+    w0[0] = INT32_MAX;
+    if (!expect_trap(c_sadd_i32x4, w0, w1)) return 31;
+
+    _Alignas(64) uint64_t q0[2] = {UINT64_MAX, 3};
+    _Alignas(64) uint64_t q1[2] = {1, 7};
+    _Alignas(64) uint64_t qo[2];
+    c_umul_u64x2(q0, q1, qo);
+    if (qo[0] != UINT64_MAX || qo[1] != 21) return 32;
+    q0[0] = UINT64_C(1) << 63; q1[0] = 2;
+    if (!expect_trap(c_umul_u64x2, q0, q1)) return 33;
+    q0[0] = UINT64_MAX; q1[0] = UINT64_MAX;
+    if (!expect_trap(c_umul_u64x2, q0, q1)) return 34;
+
+    _Alignas(64) int64_t d0[2] = {INT64_MIN, -3};
+    _Alignas(64) int64_t d1[2] = {1, 7};
+    _Alignas(64) int64_t do_[2];
+    c_smul_i64x2(d0, d1, do_);
+    if (do_[0] != INT64_MIN || do_[1] != -21) return 35;
+    d0[0] = INT64_MAX; d1[0] = 1; d0[1] = INT64_MIN; d1[1] = 0;
+    c_smul_i64x2(d0, d1, do_);
+    if (do_[0] != INT64_MAX || do_[1] != 0) return 36;
+    d0[0] = INT64_MIN; d1[0] = -1;
+    if (!expect_trap(c_smul_i64x2, d0, d1)) return 37;
+    d0[0] = INT64_MIN; d1[0] = INT64_MIN;
+    if (!expect_trap(c_smul_i64x2, d0, d1)) return 38;
+    d0[0] = INT64_MIN; d1[0] = 2;
+    if (!expect_trap(c_smul_i64x2, d0, d1)) return 39;
+    return 0;
+}
+"#
+}
+
+test "AArch64 checked SIMD arithmetic avoids vector with.overflow while other targets keep it" {
+    let arm_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-android28",
+        "aarch64-pc-windows-msvc",
+    ]
+    let id: u64 = 0x9400
+    for triple in arm_triples {
+        let ir = checked_lane_ir(.U8, 32, .IntAddChecked, triple, .Neon, id)?
+        id += 1
+        assert !ir.contains("with.overflow.v")
+        assert !ir.contains("vector.reduce.or.v32i1(")
+        assert std.text.count(ir, "declare <32 x i8> @llvm.uadd.sat.v32i8(") == 1
+        assert std.text.count(ir, "declare i8 @llvm.vector.reduce.or.v32i8(") == 1
+        assert ir.contains("call <32 x i8> @llvm.uadd.sat.v32i8(")
+        assert ir.contains("call i8 @llvm.vector.reduce.or.v32i8(")
+    }
+
+    let add_sub_cases: [(BirScalar, u32, BirBinOp, str)] = [
+        (.U8, 1, .IntAddChecked, "uadd"),
+        (.U8, 16, .IntAddChecked, "uadd"),
+        (.U8, 24, .IntAddChecked, "uadd"),
+        (.U8, 64, .IntSubChecked, "usub"),
+        (.I8, 32, .IntAddChecked, "sadd"),
+        (.I8, 32, .IntSubChecked, "ssub"),
+        (.U16, 8, .IntAddChecked, "uadd"),
+        (.I32, 4, .IntSubChecked, "ssub"),
+        (.I64, 2, .IntAddChecked, "sadd"),
+    ]
+    for (lane, width, op, prefix) in add_sub_cases {
+        let t = llvm_scalar(lane)
+        let ir = checked_lane_ir(lane, width, op, "aarch64-unknown-linux-gnu", .Neon, id)?
+        id += 1
+        assert !ir.contains("with.overflow.v")
+        assert !ir.contains("vector.reduce.or.v${width}i1(")
+        assert ir.contains("call <$width x $t> @llvm.$prefix.sat.v${width}${t}(")
+        assert ir.contains("call $t @llvm.vector.reduce.or.v${width}${t}(")
+    }
+
+    let mul_cases: [(BirScalar, u32, str, str)] = [
+        (.U8, 32, "zext", "i16"),
+        (.I8, 32, "sext", "i16"),
+        (.U64, 2, "zext", "i128"),
+        (.I64, 2, "sext", "i128"),
+    ]
+    for (lane, width, ext, wt) in mul_cases {
+        let t = llvm_scalar(lane)
+        let ir = checked_lane_ir(
+            lane, width, .IntMulChecked, "aarch64-unknown-linux-gnu", .Neon, id,
+        )?
+        id += 1
+        assert !ir.contains("with.overflow.v")
+        assert !ir.contains(".sat.v")
+        assert !ir.contains("vector.reduce.or.v${width}i1(")
+        assert ir.contains("$ext <$width x $t>")
+        assert ir.contains("mul <$width x $wt>")
+        assert ir.contains("lshr <$width x $wt>")
+        assert ir.contains("call $t @llvm.vector.reduce.or.v${width}${t}(")
+        if is_signed_int(lane) {
+            assert ir.contains("ashr <$width x $t>")
+        }
+    }
+
+    let u_mixed = ir_probe_unit(checked_mixed_decls_wire("aarch64-unknown-linux-gnu", id), [])?
+    u_mixed.simd_isa = .Neon
+    let ir_mixed = emit_fn_unit(u_mixed)?
+    assert std.text.count(ir_mixed, "declare <32 x i8> @llvm.uadd.sat.v32i8(") == 1
+    assert std.text.count(ir_mixed, "call <32 x i8> @llvm.uadd.sat.v32i8(") == 2
+    assert std.text.count(ir_mixed, "declare i8 @llvm.vector.reduce.or.v32i8(") == 1
+    assert std.text.count(ir_mixed, "declare i1 @llvm.vector.reduce.or.v32i1(") == 1
+    id += 1
+
+    for (triple, isa) in [
+        ("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2),
+        ("wasm32-unknown-unknown", SimdIsa.WasmSimd128),
+    ] {
+        let ir = checked_lane_ir(.U8, 32, .IntAddChecked, triple, isa, id)?
+        id += 1
+        assert ir.contains("call { <32 x i8>, <32 x i1> } @llvm.uadd.with.overflow.v32i8(")
+        assert ir.contains("call i1 @llvm.vector.reduce.or.v32i1(")
+        assert !ir.contains("uadd.sat.v32i8")
+        assert !ir.contains("vector.reduce.or.v32i8")
+    }
+}
+
+test "clang compiles AArch64 checked SIMD IR at O3, Oz, and SVE without reforming with.overflow" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let triple = "aarch64-unknown-linux-gnu"
+        let cases: [(str, BirScalar, u32, BirBinOp)] = [
+            ("uadd32", .U8, 32, .IntAddChecked),
+            ("sadd32", .I8, 32, .IntAddChecked),
+            ("usub32", .U8, 32, .IntSubChecked),
+            ("ssub32", .I8, 32, .IntSubChecked),
+            ("umul32", .U8, 32, .IntMulChecked),
+            ("smul32", .I8, 32, .IntMulChecked),
+            ("uadd64", .U8, 64, .IntAddChecked),
+            ("uadd24", .U8, 24, .IntAddChecked),
+            ("umul2x64", .U64, 2, .IntMulChecked),
+            ("smul2x64", .I64, 2, .IntMulChecked),
+        ]
+        let modes: [(str, Vec<str>)] = [
+            ("o3", ["-O3"]),
+            ("oz", ["-Oz"]),
+            ("sve", ["-O3", "-march=armv8-a+sve"]),
+        ]
+        let id: u64 = 0x9480
+        for (name, lane, width, op) in cases {
+            let ir = checked_lane_ir(lane, width, op, triple, .Neon, id)?
+            id += 1
+            for (tag, flags) in modes {
+                let ir_flags = flags.clone()
+                ir_flags.push("-emit-llvm")
+                let opt_ir = simd_compile_asm(cc, "${name}_${tag}_ir", triple, ir_flags, ir)?
+                // LLVM 23 can fold the integer reduction into a vector `icmp` followed
+                // by `bitcast <W x i1>`. That reads SETCC result 0, unlike the overflow
+                // mask (result 1) implicated in llvm/llvm-project#218717. Allow this
+                // fold while checking that vector overflow intrinsics are not reformed.
+                let has_vec_ovf = opt_ir.contains("with.overflow.v") ||
+                    opt_ir.contains("with.overflow.nxv") ||
+                    opt_ir.contains("extractvalue { <")
+                if has_vec_ovf {
+                    std.os.print("unexpected overflow IR in ${name}_${tag}:\n${opt_ir}\n")?
+                }
+                assert !opt_ir.contains("with.overflow.v")
+                assert !opt_ir.contains("with.overflow.nxv")
+                assert !opt_ir.contains("extractvalue { <")
+                let asm = simd_compile_asm(cc, "${name}_${tag}", triple, flags, ir)?
+                if asm.contains("__multi3") {
+                    std.os.print("unexpected __multi3 in ${name}_${tag}\n")?
+                }
+                assert !asm.contains("__multi3")
+            }
+        }
+    }
+}
+
+test "AArch64 checked SIMD arithmetic traps on overflow and returns valid results at O3 and Oz" {
+    provide { std.os.Libc } {
+        if !(std.os.macos() || std.os.linux()) { return }
+        if !(std.os.host_cpu() is .Aarch64) { return }
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let (target, triple): (LlvmTarget, str) = if std.os.macos() {
+            (.Aarch64MacOs, "aarch64-apple-darwin")
+        } else {
+            (.Aarch64Linux, "aarch64-unknown-linux-gnu")
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-simd-ovf-run")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno => false }
+        }
+        let specs: [(str, BirScalar, u32, BirBinOp)] = [
+            ("c_uadd_u8x32", .U8, 32, .IntAddChecked),
+            ("c_usub_u8x32", .U8, 32, .IntSubChecked),
+            ("c_umul_u8x32", .U8, 32, .IntMulChecked),
+            ("c_sadd_i8x32", .I8, 32, .IntAddChecked),
+            ("c_ssub_i8x32", .I8, 32, .IntSubChecked),
+            ("c_smul_i8x32", .I8, 32, .IntMulChecked),
+            ("c_uadd_u8x64", .U8, 64, .IntAddChecked),
+            ("c_uadd_u8x24", .U8, 24, .IntAddChecked),
+            ("c_uadd_u16x8", .U16, 8, .IntAddChecked),
+            ("c_sadd_i32x4", .I32, 4, .IntAddChecked),
+            ("c_umul_u64x2", .U64, 2, .IntMulChecked),
+            ("c_smul_i64x2", .I64, 2, .IntMulChecked),
+        ]
+        let files: Vec<str> = []
+        let id: u64 = 0x9500
+        for (cname, lane, width, op) in specs {
+            let ir = checked_lane_wrap_unit(lane, width, op, triple, id, cname)?
+            id += 1
+            let path = "$dir/$cname.ll"
+            shard_test_write(path, ir)?
+            files.push(path)
+        }
+        let g_ir = checked_lane_merged_guard_ir(target, triple)?
+        let g_path = "$dir/c_uadd_u8x16_guard.ll"
+        shard_test_write(g_path, g_ir)?
+        files.push(g_path)
+        shard_test_write("$dir/main.c", checked_lane_c_driver())?
+
+        for opt in ["-O3", "-Oz"] {
+            let exe = "$dir/run$opt"
+            let cmd = std.sys.command(cc)
+            std.sys.arg(mut cmd, opt)
+            std.sys.arg(mut cmd, "-Wno-override-module")
+            for f in files { std.sys.arg(mut cmd, f) }
+            std.sys.arg(mut cmd, "$dir/main.c")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, exe)
+            let build = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+            if !(build.status is .Code { code: 0 }) {
+                std.os.print("clang build failed ($opt):\n${build.stderr}\n")?
+                fail std.sys.Nonzero { output: build }
+            }
+            let run = provide { std.sys.SystemProcess } {
+                std.sys.Process.run_status(std.sys.command(exe))?
+            }
+            if !(run.status is .Code { code: 0 }) {
+                if run.status is .Code { code } {
+                    std.os.print("checked SIMD driver failed ($opt): exit $code\n")?
+                } else {
+                    std.os.print("checked SIMD driver failed ($opt): non-code exit\n")?
+                }
+            }
+            assert run.status is .Code { code: 0 }
+        }
+    }
+}

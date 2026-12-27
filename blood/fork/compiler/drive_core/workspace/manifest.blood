@@ -1,0 +1,2359 @@
+/// The one way in: the loader's plan for a checkout, and the pure
+/// selection that turns plans and a walked path list into source files in load order with the
+/// batch each loads in. Plans come from a checkout's own `workspace.blood` and `package.blood`
+/// files (`pkg_discover`); such a file is data the loader reads, never a module it loads.
+///
+/// Selection: plans load in the order the workspace names them; a batch's files load per include
+/// line in sorted order; a file two batches of one plan name is claimed once, by the earlier one.
+/// An `include` or `unloaded` pathspec that names no walked file is refused, and so is a path two
+/// plans claim; a batch `exclude` that names no walked file is a no-op.
+///
+/// package.blood, workspace.blood, package.lock and .blood/local.blood are plain Blood values:
+/// one `Package { .. }` in a file, read by `blood.parse_data_expr` with the compiler's own lexer and
+/// no item grammar. This module names the shapes such a value may hold, refuses a field it does
+/// not know (so a typo is never dropped), canonicalises the lock so it cannot merge-conflict, and
+/// resolves a whole dependency graph in one pass: highest minimum within a line, one mount per
+/// line, and a capability/FFI edge check that makes escalation through a dependency impossible.
+namespace blood.drive_core;
+
+/// A batch's marks: `early` a generator batch, `group` a recursive group, `leaf` code no
+/// other batch needs loaded first, `test` test-harness code only a test or tool load stages.
+@derive(Copy)
+pub enum ManifestMark { Early, Group, Leaf, Test }
+
+/// What a load is for: `Ordinary` is a program build, which skips `.Test` batches and workspace
+/// `test_deps`; `Test` and `Tool` are test-bearing loads. A batch marked `.Test` loads only for
+/// the last two.
+@derive(Copy, Eq, bind.Pack)
+pub enum LoadPurpose { Ordinary, Test, Tool }
+
+/// How discovery chooses its [[LoadPurpose]]: `Checkout` always selects `Ordinary` (including on a
+/// `.Compiler` root, since `std`'s `testing` batch is non-`.Test`), `CheckoutWithTests` selects
+/// `Tool` for a `.Compiler` root and `Test` otherwise, and `Exact` forces one exact purpose.
+@derive(Copy, Eq)
+pub enum DiscoveryPurpose {
+    Checkout
+    CheckoutWithTests
+    Exact(LoadPurpose),
+}
+
+/// Whether a load for `purpose` stages a batch marked `.Test`.
+pub fn load_purpose_takes_tests(purpose: LoadPurpose) -> bool {
+    match purpose {
+        LoadPurpose.Ordinary => false,
+        LoadPurpose.Test => true,
+        LoadPurpose.Tool => true,
+    }
+}
+
+/// One pathspec, with the line it came from when its file has lines (`0` when not). `implicit`
+/// marks only the synthetic pathspec for default `src` discovery.
+pub struct PathSpec { spec: str, line: u64, implicit: bool = false }
+
+/// One batch: its name, its marks, and its pathspecs in file order.
+pub struct ManifestBatch {
+    name: str
+    marks: Vec<ManifestMark> = []
+    include: Vec<PathSpec> = []
+    exclude: Vec<PathSpec> = []
+}
+
+/// Whether `batch` carries the `.Test` mark: test-harness code an ordinary build neither
+/// parses nor binds, so `LoadPurpose.Ordinary` omits its files (and never refuses an unmatched
+/// pathspec in it), while still reserving its matched files so later overlapping batches cannot
+/// claim them as production code.
+pub fn manifest_batch_is_test(batch: ManifestBatch) -> bool {
+    for m in batch.marks {
+        if m is ManifestMark.Test { return true }
+    }
+    false
+}
+
+/// One package's plan: walk roots, batches in load order and `unloaded` pathspecs.
+pub struct ManifestPlan {
+    name: str = ""
+    roots: Vec<str> = []
+    batches: Vec<ManifestBatch> = []
+    unloaded: Vec<PathSpec> = []
+}
+
+/// One selected source file, with the name of the batch it loads in and whether that batch is
+/// marked `.Test` (explicitly or inferred).
+@derive(bind.Pack)
+pub struct ManifestFile { path: str, batch: str, is_test: bool = false }
+
+@derive(Copy)
+priv enum GlobBacktrack { Absent, AnyByte { pi: u64, ti: u64 }, DirPrefix { pi: u64, ti: u64 } }
+
+/// Whether `pat[i..]` starts a segment-aligned `**/` (at index 0 or right after `/`).
+priv fn is_globstar_dir(pat: str, i: u64) -> bool {
+    let pn = pat.len()
+    pn >= 3 && i <= pn - 3
+        && (i == 0 || pat.byte(i - 1) == '/')
+        && pat.byte(i) == '*' && pat.byte(i + 1) == '*' && pat.byte(i + 2) == '/'
+}
+
+/// Git-style `*` wildcard match (`*` crosses `/`; segment-aligned `**/` matches zero or more
+/// directories), iterative with no recursion or allocation.
+pub fn manifest_glob(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    loop (pi: u64 = 0, ti: u64 = 0, back: GlobBacktrack = .Absent) {
+        if ti == tn {
+            break loop (k: u64 = pi) {
+                if k == pn { break true }
+                if is_globstar_dir(pat, k) { continue(k + 3) }
+                if pat.byte(k) == '*' { continue(k + 1) } else { break false }
+            }
+        }
+        if is_globstar_dir(pat, pi) {
+            let next = loop (k: u64 = pi + 3) {
+                if is_globstar_dir(pat, k) { continue(k + 3) } else { break k }
+            }
+            continue(next, ti, .DirPrefix { pi: next, ti })
+        } else if pi < pn && pat.byte(pi) == '*' {
+            continue(pi + 1, ti, .AnyByte { pi: pi + 1, ti })
+        } else if pi < pn && pat.byte(pi) == text.byte(ti) {
+            continue(pi + 1, ti + 1, back)
+        } else {
+            match back {
+                .AnyByte { pi: bpi, ti: bti } => continue(bpi, bti + 1, .AnyByte { pi: bpi, ti: bti + 1 })
+                .DirPrefix { pi: bpi, ti: bti } => {
+                    let slash = for j in bti..tn { if text.byte(j) == '/' { break j } } else { tn }
+                    if slash == tn { break false }
+                    continue(bpi, slash + 1, .DirPrefix { pi: bpi, ti: slash + 1 })
+                }
+                .Absent => break false
+            }
+        }
+    }
+}
+
+/// Whether `path` matches one manifest pathspec (literal file/dir prefix or `*` glob).
+pub fn manifest_match(spec: str, path: str) -> bool {
+    if spec.contains("*") {
+        manifest_glob(spec, path)
+    } else {
+        let base: view str = if spec.ends_with("/") { spec[0u64..spec.len() - 1] } else { spec }
+        path == base || (path.len() > base.len() && path.starts_with(base) && path.byte(base.len()) == '/')
+    }
+}
+
+/// What has been claimed so far: every claimed path, and the plan that first claimed it (a path
+/// two plans name is refused).
+priv struct Claims { owners: Map<str, str> }
+
+/// Claim one path for one batch: a path another plan claimed is refused with both plan names; a
+/// path this plan claimed earlier keeps its first batch. When `emit` is false (a `.Test` batch
+/// under `LoadPurpose.Ordinary`), the path is still reserved in `claims` without appending to
+/// `out` so a later overlapping batch in the same plan cannot steal it as production code.
+priv fn claim_one(manifest: str, batch: str, is_test: bool, emit: bool, p: str, mut claims: Claims, mut out: Vec<ManifestFile>) fails { blood.drive.ManifestRefusal } {
+    match claims.owners.lookup_str(p) {
+        .Some(first) => {
+            if first != manifest { fail blood.drive.ManifestRefusal.ClaimedTwice { path: p.clone(), first: first.clone(), second: manifest.clone() } }
+        }
+        .None => {
+            claims.owners.insert_str_view(p, manifest.clone())
+            if emit { out.push(ManifestFile { path: p.clone(), batch: batch.clone(), is_test }) }
+        }
+    }
+}
+
+/// First index `i` in `sorted` with `sorted[i] >= target`, or `sorted.len()`.
+priv fn sorted_lower_bound(sorted: Vec<str>, target: str) -> u64 {
+    loop (lo: u64 = 0u64, hi: u64 = sorted.len()) {
+        if lo >= hi { break lo }
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if std.Ord.cmp(sorted[mid], target) is Ordering.Less {
+            continue(mid + 1u64, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// A pathspec split once into its mandatory literal prefix and starting offset in `sorted`:
+/// because `std.Ord` on `str` is byte-lexicographical, every match lies contiguously from `lo`
+/// while `p.starts_with(prefix)` (or across `0..sorted.len()` when `prefix` is empty).
+priv struct CompiledSpec { has_star: bool, prefix: str, lo: u64 }
+
+priv fn compile_spec(sorted: Vec<str>, spec: str) -> CompiledSpec {
+    let star: u64 = for i in 0..spec.len() { if spec.byte(i) == '*' { break i } } else { spec.len() }
+    let has_star: bool = star < spec.len()
+    let prefix: str = if has_star {
+        spec[0u64..star].clone()
+    } else if spec.ends_with("/") {
+        spec[0u64..spec.len() - 1u64].clone()
+    } else {
+        spec.clone()
+    }
+    let lo: u64 = if prefix.len() == 0u64 { 0u64 } else { sorted_lower_bound(sorted, prefix) }
+    CompiledSpec { has_star, prefix, lo }
+}
+
+/// Whether `p` (already known to start with `cs.prefix`) matches `spec`.
+priv fn compiled_matches(cs: CompiledSpec, spec: str, p: str) -> bool {
+    if cs.has_star { manifest_glob(spec, p) } else { p.len() == cs.prefix.len() || p.byte(cs.prefix.len()) == '/' }
+}
+
+/// Claim one plan's files in batch order: every `unloaded` pathspec and batch include that names
+/// no walked file is refused with its manifest line (a batch exclude that matches nothing is a
+/// no-op); a batch's files load per include line in sorted order, minus that batch's excludes and
+/// that manifest's unloaded.
+priv fn claim_plan(plan: ManifestPlan, purpose: LoadPurpose, sorted: Vec<str>, mut claims: Claims, mut out: Vec<ManifestFile>) fails { blood.drive.ManifestRefusal } {
+    let unloaded: Set<str> = Set.new<str>()
+    for spec in plan.unloaded {
+        let cs = compile_spec(sorted, spec.spec)
+        let hits: u64 = 0
+        for i in cs.lo..sorted.len() {
+            let p = sorted[i]
+            if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
+            if compiled_matches(cs, spec.spec, p) { hits = hits + 1; unloaded.insert_str_view(p); () }
+        }
+        if hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone(), implicit: spec.implicit } }
+    }
+    let has_unloaded: bool = unloaded.len() > 0u64
+    let takes_tests: bool = load_purpose_takes_tests(purpose)
+    for b in plan.batches {
+        let is_test = manifest_batch_is_test(b)
+        let emit = takes_tests || !is_test
+        let omit: Set<str> = Set.new<str>()
+        for spec in b.exclude {
+            let cs = compile_spec(sorted, spec.spec)
+            for i in cs.lo..sorted.len() {
+                let p = sorted[i]
+                if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
+                if compiled_matches(cs, spec.spec, p) { omit.insert_str_view(p); () }
+            }
+        }
+        let has_omit: bool = omit.len() > 0u64
+        for spec in b.include {
+            let cs = compile_spec(sorted, spec.spec)
+            let hits: u64 = 0
+            for i in cs.lo..sorted.len() {
+                let p = sorted[i]
+                if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
+                if compiled_matches(cs, spec.spec, p) {
+                    hits = hits + 1
+                    if !(has_omit && omit.contains_str(p)) && !(has_unloaded && unloaded.contains_str(p)) {
+                        claim_one(plan.name, b.name, is_test, emit, p, mut claims, mut out)?
+                    }
+                }
+            }
+            if emit && hits == 0 { fail blood.drive.ManifestRefusal.NamesNothing { manifest: plan.name.clone(), line: spec.line, spec: spec.spec.clone(), implicit: spec.implicit } }
+        }
+    }
+}
+
+/// Claim one plan's files from `walked` (sorted) into shared `claims` and `out`.
+priv fn manifest_files_into(plan: ManifestPlan, walked: Vec<str>, purpose: LoadPurpose, mut claims: Claims, mut out: Vec<ManifestFile>) fails { blood.drive.ManifestRefusal } {
+    let order = blood.sort_order<str>(walked)
+    let sorted = blood.permute<str>(walked, order)
+    claim_plan(plan, purpose, sorted, mut claims, mut out)?
+}
+
+/// Select files from the walked `.blood` paths in load order: each manifest's batches in order,
+/// each include line's files sorted, minus that batch's excludes and that manifest's unloaded.
+/// A `.Test` batch is omitted unless `purpose` carries the harness (`Test`, `Tool`), while still
+/// reserving its matched files so later overlapping batches cannot claim them as production code.
+priv fn manifest_files(plans: Vec<ManifestPlan>, walked: Vec<str>, purpose: LoadPurpose) -> Vec<ManifestFile> fails { blood.drive.ManifestRefusal } {
+    let claims = Claims { owners: Map.with_capacity<str, str>(walked.len()) }
+    let out: Vec<ManifestFile> = Vec.with_capacity<ManifestFile>(walked.len())
+    for plan in plans { manifest_files_into(plan, walked, purpose, mut claims, mut out)? }
+    out
+}
+
+/// Whether [[is_test_file_path]] also treats `*_fixtures` source files as test files.
+@derive(Copy, Eq)
+pub enum TestFileScope {
+    TestsOnly,
+    IncludeFixtures,
+}
+
+priv fn is_test_file_slash_path(path: str, scope: TestFileScope) -> bool {
+    let start: u64 = 0u64
+    while start + 2u64 <= path.len() && path.byte(start) == '.' && path.byte(start + 1u64) == '/' {
+        start = start + 2u64
+    }
+    let rel: view str = path[start..path.len()]
+    if blood.host.strip_blood_source_ext(rel) is .Some(stem) {
+        if stem.ends_with("_tests")
+            || stem.ends_with("_test")
+            || stem.ends_with("_spec")
+            || (scope is .IncludeFixtures && stem.ends_with("_fixtures"))
+            || stem == "tests"
+            || stem.ends_with("/tests")
+        {
+            return true
+        }
+    }
+    rel.starts_with("tests/") || rel.contains("/tests/")
+}
+
+/// Whether a module path holds tests (`*_tests`, `*_test`, `*_spec`, `tests`, and optionally
+/// `*_fixtures` under either Blood source extension, or anything under a `tests/` directory).
+/// Zero-alloc when `path` contains no backslash. Shared by inferred `.Test` batches, test
+/// selection, lint, cdylib export filtering, and driver queries.
+pub fn is_test_file_path(path: str, scope: TestFileScope = .TestsOnly) -> bool {
+    if !path.contains("\\") { return is_test_file_slash_path(path, scope) }
+    is_test_file_slash_path(path_to_slashes(path), scope)
+}
+
+/// Whether a single path segment starts with `.` (hidden directory or dotfile skipped by package
+/// discovery and confined checkout edits).
+@inline
+pub fn is_dot_segment(seg: str) -> bool {
+    seg.starts_with(".")
+}
+
+/// Whether checkout-relative `path` is always a manifest data file rather than a module:
+/// `workspace.blood` at the checkout root, or `package.blood` at any directory depth (package root
+/// or nested sub-package boundary). A source file named `workspace.blood` inside a package or
+/// subdirectory (such as `pkg/repro/workspace.blood` or `src/workspace.blood`) is a module;
+/// genuine nested or external-package `Workspace { ... }` manifests are excluded during discovery.
+pub fn manifest_data_file(path: str) -> bool {
+    let start = if path.starts_with("./") { pkg_rel_prefix_start(path, 2) } else { 0 }
+    let norm = path[start..path.len()]
+    norm == "package.blood" || norm == "workspace.blood" || norm.ends_with("/package.blood")
+}
+
+priv const PKG_MANIFEST_ALIAS_MSG: str = "manifests must use the .blood extension (rename to package.blood)"
+priv const WS_MANIFEST_ALIAS_MSG: str = "manifests must use the .blood extension (rename to workspace.blood)"
+
+@derive(Copy, Eq)
+priv enum ManifestAliasScope {
+    PackageOnly,
+    Root,
+    Nested,
+}
+
+priv fn pkg_is_pkg_alias_leaf(name: str) -> bool {
+    let ext = blood.host.BLOOD_SOURCE_EXT_ALIAS
+    name.len() == "package".len() + ext.len() && name.starts_with("package") && name.ends_with(ext)
+}
+
+priv fn pkg_is_ws_alias_leaf(name: str) -> bool {
+    let ext = blood.host.BLOOD_SOURCE_EXT_ALIAS
+    name.len() == "workspace".len() + ext.len() && name.starts_with("workspace") && name.ends_with(ext)
+}
+
+priv fn pkg_manifest_alias_leaf(stem: str) -> str {
+    "${stem}${blood.host.BLOOD_SOURCE_EXT_ALIAS}"
+}
+
+priv fn pkg_manifest_alias_reason(path: str) -> Option<str> {
+    let start = if path.starts_with("./") { pkg_rel_prefix_start(path, 2) } else { 0 }
+    let norm = path[start..path.len()]
+    if !norm.ends_with(blood.host.BLOOD_SOURCE_EXT_ALIAS) { return .None }
+    let .Some(stem) = blood.host.strip_blood_source_ext(norm) else { return .None }
+    if stem == "package" || stem.ends_with("/package") {
+        return .Some(PKG_MANIFEST_ALIAS_MSG.clone())
+    }
+    if stem == "workspace" {
+        return .Some(WS_MANIFEST_ALIAS_MSG.clone())
+    }
+    .None
+}
+
+/// Refuses a non-directory `package` alias manifest (and, under `Root` or `Nested`, a `workspace`
+/// alias manifest) inside `dir` (`""` for the checkout root).
+priv fn pkg_reject_manifest_aliases(mut disk: Disk, root: str, dir: str, scope: ManifestAliasScope) needs { std.os.Libc } fails { WorkspaceFault } {
+    let pkg_leaf = pkg_manifest_alias_leaf("package")
+    let pkg_rel = if pkg_at_root(dir) { pkg_leaf } else { "$dir/$pkg_leaf" }
+    if pkg_has_root_manifest(mut disk, join_root_rel(root, pkg_rel))? {
+        fail WorkspaceFault.Malformed { path: pkg_rel, at: PKG_MANIFEST_ALIAS_MSG.clone() }
+    }
+    if scope is .PackageOnly { return }
+    let ws_leaf = pkg_manifest_alias_leaf("workspace")
+    let ws_rel = if pkg_at_root(dir) { ws_leaf } else { "$dir/$ws_leaf" }
+    let ws_full = join_root_rel(root, ws_rel)
+    let bad_ws = match scope {
+        .Root => pkg_has_root_manifest(mut disk, ws_full)?
+        .Nested => pkg_has_workspace_manifest(mut disk, ws_full)
+        .PackageOnly => false
+    }
+    if bad_ws {
+        fail WorkspaceFault.Malformed { path: ws_rel, at: WS_MANIFEST_ALIAS_MSG.clone() }
+    }
+}
+
+/// The kind `lstat` reports at `path` (`Other` when it cannot be looked up). A symbolic link is
+/// reported as itself, never as what it points at: no walker or reader here follows one.
+priv fn pkg_kind_at(path: str) -> std.sys.FileKind needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) == 0 {
+        std.sys.stat_meta(st).kind
+    } else {
+        std.sys.FileKind.Other
+    }
+}
+
+/// Whether `path` is a directory (an open on it with O_DIRECTORY succeeds). Only the load root
+/// uses this: everything below it asks [[pkg_kind_at]] so no entry is followed.
+priv fn path_is_dir(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let fd = std.os.open(path, std.os.O_RDONLY | std.os.o_directory(), 0)?
+        std.os.close_quiet(move fd)
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// One package the workspace found: the directory it owns and the manifest read there.
+pub struct PkgFound { dir: str, manifest: PackageManifest }
+
+/// A workspace read from disk: the root package when the checkout has one, every module its
+/// member packages name, in load order, the packages as `Dir`'s `PKG1` stamps them, and every
+/// `.blood` entry a member holds whose name is not UTF-8 (`unnameable`, each a checkout-relative
+/// path with its raw bytes escaped `\xNN`), which no `str` path can stage: the load reports it.
+pub struct PkgProgram {
+    root: Option<PackageManifest>
+    files: Vec<ManifestFile>
+    /// What this selection was for (a `.Test` batch is in `files` only for `Test`/`Tool`).
+    purpose: LoadPurpose = LoadPurpose.Ordinary
+    pkgs: Vec<blood.PkgMeta>
+    /// Direct dependency edges for the selected load purpose, including local test dependencies.
+    pub dependencies: Vec<(blood.PackageId, blood.PackageId)> = []
+    /// A manifest's package name can differ from its source directory.
+    names: Map<blood.PackageId, str> = Map.new()
+    unnameable: Vec<str> = []
+    /// Includes empty directories, which cannot be recovered from selected files.
+    walk_dirs: Vec<str> = []
+    /// Directories holding package.blood. PkgMeta.root instead names
+    /// the selected source tree, which can be nested inside that directory.
+    member_dirs: Vec<str> = []
+    /// Wildcard parents matter even when no package matched.
+    wildcard_dirs: Vec<str> = []
+    /// Checkout-relative paths of genuine nested `Workspace { ... }` manifests excluded during
+    /// discovery (such as a dual-workspace member or nested standalone workspace), sorted.
+    pub nested_manifests: Vec<str> = []
+    /// Validated per-user package cache root used for external dependencies, when resolved.
+    pub package_cache: Option<str> = .None
+}
+
+/// Whether `disk` holds `path`: `lstat` for a system checkout, so a link or a FIFO standing at a
+/// manifest's name is present without being opened, and the value's file table for a `Mem` one.
+priv fn pkg_has_file(mut disk: Disk, path: str) -> bool needs { std.os.Libc } fails { WorkspaceFault } {
+    if disk.is_system() {
+        return std.os.exists(path) catch { std.os.Errno { .. } => fail WorkspaceFault.Unreadable { path: path.clone() } }
+    }
+    try { disk_read(mut disk, path)?; true } catch {
+        NotFound {} => false
+        IoFailed { .. } => fail WorkspaceFault.Unreadable { path: path.clone() }
+    }
+}
+
+/// The working directory, or `None` when the host will not say.
+pub fn call_cwd() -> Option<str> {
+    try { Option<str>.Some(provide { std.sys.FsSys } { std.sys.cwd()? }) } catch { std.sys.IoError { .. } => Option<str>.None }
+}
+
+/// Whether `path` holds a manifest entry (`package.blood` or `workspace.blood`) that is not a
+/// directory (skipping directories literally named `package.blood/` or `workspace.blood/`, matching
+/// [[pkg_is_nested_manifest]], while keeping symlinks and special files so they are still surfaced
+/// and refused rather than silently bypassed).
+priv fn pkg_has_manifest_entry(mut disk: Disk, path: str) -> bool needs { std.os.Libc } {
+    pkg_has_root_manifest(mut disk, path) ?? false
+}
+
+/// Whether checkout `root` holds a non-directory `package.blood` or `workspace.blood` entry
+/// under the same [[pkg_has_root_manifest]] contract as `pkg_shape`, returning `false` when a
+/// probe fails.
+pub fn pkg_root_has_manifest(mut disk: Disk, root: str) -> bool needs { std.os.Libc } {
+    let clean = pkg_clean(root)
+    pkg_has_manifest_entry(mut disk, join_root_rel(clean, "package.blood"))
+        || pkg_has_manifest_entry(mut disk, join_root_rel(clean, "workspace.blood"))
+}
+
+/// Select the root manifest path in `root`, preferring `workspace.blood` over `package.blood` and
+/// skipping absent paths and directories literally bearing either name (via
+/// [[pkg_has_root_manifest]]). Symlinks and special files stay selected so callers refuse them.
+pub fn pkg_root_manifest_path(mut disk: Disk, root: str) -> Option<str> needs { std.os.Libc } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    for leaf in ["workspace.blood", "package.blood"] {
+        let path = join_root_rel(clean, leaf)
+        if pkg_has_root_manifest(mut disk, path)? {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// Whether checkout-root `path` holds a manifest entry (regular file, symlink, or special file;
+/// never a directory literally named `workspace.blood/` or `package.blood/`). Shared across all
+/// checkout-root manifest checks so `pkg_shape`, `pkg_manifest_hash`, `pkg_check_cached_inner`,
+/// `tc_read_manifest_pin`, and `toolchain_use` enforce one root contract.
+priv fn pkg_has_root_manifest(mut disk: Disk, path: str) -> bool needs { std.os.Libc } fails { WorkspaceFault } {
+    if !disk.is_system() { return pkg_has_file(mut disk, path)? }
+    pkg_lstat_meta(path)? is .Some(meta) && !(meta.kind is .Dir)
+}
+
+/// Whether `path` holds a `workspace.blood` manifest entry rather than an absent path, a directory
+/// literally named `workspace.blood/`, or a Blood source file named `workspace.blood` (including
+/// empty, comment-only, or syntactically incomplete source files). Symlinks, special files,
+/// lookup/read errors, oversized files, non-UTF-8 files, and valid or malformed `Workspace { ... }`
+/// manifests stay visible (return `true`) without following links or opening non-regular entries.
+pub fn pkg_has_workspace_manifest(mut disk: Disk, path: str) -> bool needs { std.os.Libc } {
+    if disk.is_system() {
+        let st = std.sys.zero_stat()
+        let code = std.os.lstat_code(path, mut st)
+        if code == std.os.ENOENT || code == std.os.ENOTDIR { return false }
+        if code != 0 { return true }
+        match std.sys.stat_meta(st).kind {
+            .Dir => return false,
+            .File => (),
+            .Symlink | .Other => return true,
+        }
+    }
+    let text = try {
+        pkg_file_text(mut disk, path)?
+    } catch {
+        WorkspaceFault.Missing { .. } => return disk.is_system()
+        WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => return true
+    }
+    blood.is_workspace_manifest_text(text)
+}
+
+/// Whether `path` holds a readable UTF-8 regular file classified as a `Workspace { ... }`
+/// manifest by [[blood.is_workspace_manifest_text]]. Non-regular entries (symlinks, FIFOs,
+/// directories) and unreadable, oversized, or non-UTF-8 files return `false` so downward walks
+/// never silently skip a broken source file or subtree.
+priv fn pkg_is_regular_workspace_manifest(mut disk: Disk, path: str) -> bool needs { std.os.Libc } {
+    if disk.is_system() && !(pkg_kind_at(path) is .File) { return false }
+    let text = try {
+        pkg_file_text(mut disk, path)?
+    } catch {
+        WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => return false
+    }
+    blood.is_workspace_manifest_text(text)
+}
+
+/// Whether checkout-relative `rel` (ending in `/workspace.blood`) stays confined inside `root`
+/// with no traversal, backslash, drive prefix, or symlinked parent directory (reusing
+/// [[pkg_no_symlink_prefix]]), and names a regular `Workspace { ... }` manifest file.
+pub fn pkg_is_confined_workspace_manifest(mut disk: Disk, root: str, rel: str) -> bool needs { std.os.Libc } {
+    if !rel.ends_with("/workspace.blood") || rel.len() <= 16 || pkg_external_dir(rel) { return false }
+    let parent = rel[0..rel.len() - 16].clone()
+    if !pkg_no_symlink_prefix(mut disk, root, parent) { return false }
+    pkg_is_regular_workspace_manifest(mut disk, join_root_rel(root, rel))
+}
+
+/// Whether `child/workspace.blood` under `root` is a nested `Workspace { ... }` manifest
+/// boundary (rather than a Blood source file named `workspace.blood`).
+priv fn pkg_is_nested_workspace(mut disk: Disk, root: str, child: str) -> bool needs { std.os.Libc } {
+    pkg_is_regular_workspace_manifest(mut disk, join_root_rel(root, "$child/workspace.blood"))
+}
+
+priv fn pkg_resolve_canon(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" { return Option.None }
+    let .Some(resolved) = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(path)).ok() } else {
+        return Option.None
+    }
+    if resolved == "" { Option.None } else { Option.Some(resolved) }
+}
+
+/// Non-following directory identity via `lstat`, or `None` when `path` is missing, unreadable,
+/// not a real directory (including symlinks), or carries no valid `FileId`.
+priv fn pkg_dir_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return Option.None }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.Dir) { return Option.None }
+    meta.file_id()
+}
+
+priv fn pkg_no_symlink_prefix(mut disk: Disk, root: str, rel: str) -> bool needs { std.os.Libc } {
+    try { pkg_check_dir_prefixes(mut disk, root, rel)?; true } catch {
+        WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => false
+    }
+}
+
+priv fn pkg_join_posix_parts(is_abs: bool, segs: Vec<str>) -> str {
+    let body = std.text.join(segs, "/")
+    if is_abs { "/$body" } else if body == "" { "." } else { body }
+}
+
+/// Fold a live POSIX path strictly on `/` while tracking symlink status per uncollapsed segment.
+/// Popping an ordinary directory (`link/child/..`) stays lexical (leaving `link` unexpanded so it
+/// matches `link`); popping an actual symlink component (`link/..`) resolves only that symlink
+/// prefix physically (and returns `None` if it cannot resolve to a directory, rather than falling
+/// back to lexical folding across a broken symlink into an unrelated parent).
+priv fn pkg_fold_dir_posix_sys(dir: str) -> Option<str> needs { std.os.Libc } {
+    if !dir.contains("..") { return Option.Some(std.path.normalize_in(.Posix, dir)) }
+    let is_abs = dir.len() > 0u64 && dir.byte(0u64) == '/'
+    let segs: Vec<str> = []
+    let links: Vec<bool> = []
+    for seg in dir.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                if links[links.len() - 1u64] {
+                    let prefix = pkg_join_posix_parts(is_abs, segs)
+                    let .Some(resolved) = pkg_resolve_canon(prefix) else { return Option.None }
+                    if !(pkg_kind_at(resolved) is std.sys.FileKind.Dir) { return Option.None }
+                    is_abs = resolved.len() > 0u64 && resolved.byte(0u64) == '/'
+                    segs = []
+                    links = []
+                    for rseg in resolved.split("/") {
+                        if rseg == "" || rseg == "." { continue }
+                        segs.push(rseg.clone())
+                        links.push(false)
+                    }
+                    if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                        let _ = segs.pop() ?? ""
+                        let _ = links.pop() ?? false
+                    } else if !is_abs {
+                        segs.push("..")
+                        links.push(false)
+                    }
+                    continue
+                }
+                let _ = segs.pop() ?? ""
+                let _ = links.pop() ?? false
+                continue
+            }
+            if is_abs { continue }
+            segs.push("..")
+            links.push(false)
+            continue
+        }
+        segs.push(seg.clone())
+        let probe = pkg_join_posix_parts(is_abs, segs)
+        links.push(pkg_kind_at(probe) is std.sys.FileKind.Symlink)
+    }
+    Option.Some(pkg_join_posix_parts(is_abs, segs))
+}
+
+priv fn pkg_parent_dir_posix(dir: str, depth: u64) -> Option<str> {
+    if dir == "" || dir == "/" { return Option.None }
+    let segs = dir.split("/")
+    let all_up = segs.len() > 0u64
+    for seg in segs { if seg != ".." { all_up = false; break } }
+    let ups: u64 = if all_up { segs.len() } else { 0u64 }
+    if dir == "." || ups > 0u64 {
+        return if ups < depth { Option.Some(if dir == "." { ".." } else { "$dir/.." }) } else { Option.None }
+    }
+    let trimmed = trim_trailing_slash(dir)
+    if trimmed == "" || trimmed == "/" { return Option.None }
+    let cut: Option<u64> = Option.None
+    for i in 0u64..trimmed.len() { if trimmed.byte(i) == '/' { cut = Option.Some(i) } }
+    match cut {
+        .None => Option.Some(".")
+        .Some(0u64) => Option.Some("/")
+        .Some(k) => Option.Some(trimmed[0u64..k].clone())
+    }
+}
+
+priv fn pkg_seg_count_posix(path: str) -> u64 {
+    let n: u64 = 0u64
+    for seg in path.split("/") { if seg != "" { n += 1u64 } }
+    n
+}
+
+priv fn pkg_rel_under_ws(ws_norm: str, pkg_norm: str, is_system: bool) -> Option<str> needs { std.os.Libc } {
+    if ws_norm == "." { return Option.Some(pkg_norm.clone()) }
+    if ws_norm.ends_with("/") {
+        if pkg_norm.starts_with(ws_norm) {
+            return Option.Some(pkg_norm[ws_norm.len()..pkg_norm.len()].clone())
+        }
+    } else {
+        let prefix = "${ws_norm}/"
+        if pkg_norm.starts_with(prefix) {
+            return Option.Some(pkg_norm[prefix.len()..pkg_norm.len()].clone())
+        }
+    }
+    if !is_system { return Option.None }
+    // On case-insensitive POSIX filesystems, `ws_norm` and `pkg_norm` can spell the same workspace
+    // root with different casing (e.g. via a symlink) because `Fs.resolve` keeps input spelling on
+    // non-link components. Verify exact directory identity via `lstat` `FileId`.
+    let ws_base = trim_trailing_slash(ws_norm)
+    let ws_segs: Vec<str> = [s.clone() for s in ws_base.split("/")]
+    let pkg_segs: Vec<str> = [s.clone() for s in pkg_norm.split("/")]
+    if pkg_segs.len() <= ws_segs.len() { return Option.None }
+    let head: Vec<str> = [pkg_segs[i].clone() for i in 0u64..ws_segs.len()]
+    let joined_head = std.text.join(head, "/")
+    let cand_ws = if joined_head == "" { "/" } else { joined_head }
+    let .Some(ws_id) = pkg_dir_file_id(ws_norm) else { return Option.None }
+    let .Some(cand_id) = pkg_dir_file_id(cand_ws) else { return Option.None }
+    if ws_id != cand_id { return Option.None }
+    let tail: Vec<str> = [pkg_segs[i].clone() for i in ws_segs.len()..pkg_segs.len()]
+    Option.Some(std.text.join(tail, "/"))
+}
+
+priv fn pkg_win_verbatim_invalid(path: str) -> bool {
+    if win_verbatim_has_dots_or_slash(path) { return true }
+    let tail = path[4u64..path.len()]
+    tail.starts_with("\\") || tail.contains("\\\\")
+}
+
+priv fn pkg_win_unc_root(path: str, pp: std.path.WinPrefix) -> Option<str> {
+    let verb = pp.kind is .VerbatimUnc
+    let start: u64 = if verb { 8u64 } else { 2u64 }
+    if pp.prefix_end <= start { return Option.None }
+    let i: u64 = start
+    while i < pp.prefix_end {
+        let b = path.byte(i)
+        if b == '\\' || (!verb && b == '/') { break }
+        i += 1u64
+    }
+    if i == start || i + 1u64 >= pp.prefix_end { return Option.None }
+    let srv = path[start..i]
+    let shr = path[i + 1u64..pp.prefix_end]
+    if srv == "" || srv == "." || srv == ".." || shr == "" || shr == "." || shr == ".." || shr.contains("\\") || shr.contains("/") {
+        return Option.None
+    }
+    Option.Some("\\\\${srv}\\${shr}")
+}
+
+priv fn pkg_win_fold_segs(rest: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let raw_segs = path_split_seps(rest)
+    for seg in move raw_segs {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0u64 { let _ = segs.pop() ?? "" }
+            continue
+        }
+        segs.push(move seg)
+    }
+    segs
+}
+
+/// Split an absolute Windows path into its canonical OS root (`C:\` or `\\server\share`, never
+/// collapsed to `/server/share`) and folded relative segments. Strips clean `\\?\C:\...` and
+/// `\\?\UNC\srv\sh\...` prefixes to their ordinary equivalent (matching `k2_win_strip_verbatim`),
+/// and returns `None` for device paths (`\\.\...`), drive-relative paths (`C:foo`), root-relative
+/// or bare paths, incomplete or `.`/`..` UNC shares, bare `\\?\C:`, `\\?\Volume{...}`, and
+/// verbatim paths containing `/`, `.`, `..`, or consecutive `\\`.
+priv fn pkg_win_split_canon(raw: str) -> Option<(str, Vec<str>)> {
+    let pp = std.path.parse_win_prefix(raw)
+    let (root, rest): (str, str) = match pp.kind {
+        .DriveAbs => ("${raw[0u64..2u64]}\\", raw[pp.root_end..raw.len()].clone()),
+        .Unc => {
+            let .Some(r) = pkg_win_unc_root(raw, pp) else { return Option.None }
+            (r, raw[pp.root_end..raw.len()].clone())
+        },
+        .VerbatimDrive => {
+            if pp.root_end <= pp.prefix_end || pkg_win_verbatim_invalid(raw) { return Option.None }
+            ("${raw[4u64..6u64]}\\", raw[pp.root_end..raw.len()].clone())
+        },
+        .VerbatimUnc => {
+            if pkg_win_verbatim_invalid(raw) { return Option.None }
+            let .Some(r) = pkg_win_unc_root(raw, pp) else { return Option.None }
+            (r, raw[pp.root_end..raw.len()].clone())
+        },
+        _ => return Option.None,
+    }
+    Option.Some((root, pkg_win_fold_segs(rest)))
+}
+
+priv fn pkg_win_join(root: str, segs: Vec<str>) -> str {
+    let body = std.text.join(segs, "\\")
+    if root.ends_with("\\") { "$root$body" }
+    else if body == "" { "${root}\\" }
+    else { "${root}\\$body" }
+}
+
+priv fn pkg_win_drive_root_eq(a: str, b: str) -> bool {
+    a.len() == 3u64 && b.len() == 3u64 && path_is_drive_abs(a) && path_is_drive_abs(b)
+        && (a.byte(0u64) | 32u8) == (b.byte(0u64) | 32u8)
+}
+
+priv fn pkg_win_strip_verbatim_cwd(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    match pp.kind {
+        .DriveAbs => Option.Some(path.clone()),
+        .Unc => if pkg_win_unc_root(path, pp) is .Some(_) { Option.Some(path.clone()) } else { Option.None },
+        .VerbatimDrive | .VerbatimUnc => {
+            // `strip_win_verbatim` checks `/`, `.`, and `..`; keep only the empty-segment rule.
+            if path[4..path.len()].contains("\\\\") { .None } else { strip_win_verbatim(path) }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Anchor a Windows logical path against `base_cwd` without resolving reparse points first,
+/// matching `k2_win_anchor_logical`.
+priv fn pkg_win_anchor_logical(base_cwd: str, path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    match pp.kind {
+        .DriveAbs => Option.Some(path.clone()),
+        .Unc => if pkg_win_unc_root(path, pp) is .Some(_) { Option.Some(path.clone()) } else { Option.None },
+        .Rooted | .Relative => {
+            let cwd_ord = pkg_win_strip_verbatim_cwd(base_cwd) ?? return Option.None
+            let bp = std.path.parse_win_prefix(cwd_ord)
+            if pp.kind is .Rooted {
+                Option.Some("${cwd_ord[0u64..bp.prefix_end]}$path")
+            } else {
+                Option.Some(path_join_sep(cwd_ord, path))
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Validate clean verbatim paths strictly and fold ordinary Windows paths lexically against
+/// `call_cwd()` before calling `std.sys.Fs.resolve`, so `..` across a junction matches Win32's
+/// lexical `..` semantics instead of expanding the junction first.
+priv fn pkg_win_resolve_logical(raw: str) -> Option<str> needs { std.os.Libc } {
+    let pp = std.path.parse_win_prefix(raw)
+    match pp.kind {
+        .VerbatimDrive => {
+            if pp.root_end <= pp.prefix_end || pkg_win_verbatim_invalid(raw) { return Option.None }
+            pkg_resolve_canon(raw)
+        },
+        .VerbatimUnc => {
+            if pkg_win_verbatim_invalid(raw) || !(pkg_win_unc_root(raw, pp) is .Some(_)) { return Option.None }
+            pkg_resolve_canon(raw)
+        },
+        .Device | .DriveRel | .Verbatim => Option.None,
+        _ => {
+            let anchored = if pp.kind is .DriveAbs {
+                raw.clone()
+            } else if pp.kind is .Unc {
+                if !(pkg_win_unc_root(raw, pp) is .Some(_)) { return Option.None }
+                raw.clone()
+            } else {
+                let cwd = call_cwd() ?? return Option.None
+                pkg_win_anchor_logical(cwd, raw) ?? return Option.None
+            }
+            let folded = std.path.normalize_in(std.path.PathFlavor.Windows, anchored)
+            pkg_resolve_canon(folded)
+        },
+    }
+}
+
+/// Validate and normalize a raw Windows starting directory for `pkg_root_above`, preserving
+/// `\\?\` verbatim spelling strictly (no `/` rewrites or dot folding) and keeping `//server/share`
+/// UNC roots intact instead of collapsing them to `/server/share`.
+priv fn pkg_win_start_dir(dir: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(dir)
+    match pp.kind {
+        .VerbatimDrive => {
+            if pp.root_end <= pp.prefix_end || pkg_win_verbatim_invalid(dir) { Option.None }
+            else { Option.Some(dir[0u64..std.path.win_trim_end(dir, pp)].clone()) }
+        },
+        .VerbatimUnc => {
+            if pkg_win_verbatim_invalid(dir) || !(pkg_win_unc_root(dir, pp) is .Some(_)) { Option.None }
+            else { Option.Some(dir[0u64..std.path.win_trim_end(dir, pp)].clone()) }
+        },
+        .DriveAbs => Option.Some(pkg_win_join("${dir[0u64..2u64]}\\", pkg_win_fold_segs(dir[pp.root_end..dir.len()].clone()))),
+        .Unc => {
+            let .Some(r) = pkg_win_unc_root(dir, pp) else { return Option.None }
+            Option.Some(pkg_win_join(r, pkg_win_fold_segs(dir[pp.root_end..dir.len()].clone())))
+        },
+        .Rooted => Option.Some(pkg_win_join("\\", pkg_win_fold_segs(dir[pp.root_end..dir.len()].clone()))),
+        .Relative => Option.Some(pkg_fold_dir(dir)),
+        _ => Option.None,
+    }
+}
+
+priv fn pkg_win_parent_dir(at: str, depth: u64) -> Option<str> {
+    let pp = std.path.parse_win_prefix(at)
+    match pp.kind {
+        .VerbatimDrive | .VerbatimUnc => {
+            let trimmed = at[0u64..std.path.win_trim_end(at, pp)].clone()
+            if trimmed.len() <= pp.root_end { return Option.None }
+            let cut: Option<u64> = Option.None
+            for i in pp.root_end..trimmed.len() { if trimmed.byte(i) == '\\' { cut = Option.Some(i) } }
+            match cut {
+                .None => Option.Some(trimmed[0u64..pp.root_end].clone())
+                .Some(k) => Option.Some(trimmed[0u64..k].clone())
+            }
+        },
+        .Unc => {
+            let .Some(r) = pkg_win_unc_root(at, pp) else { return Option.None }
+            let end: u64 = at.len()
+            while end > pp.prefix_end && path_is_sep(at.byte(end - 1u64)) { end -= 1u64 }
+            if end <= pp.prefix_end { return Option.None }
+            let cut: Option<u64> = Option.None
+            for i in pp.root_end..end { if path_is_sep(at.byte(i)) { cut = Option.Some(i) } }
+            match cut {
+                .None => Option.Some("${r}\\")
+                .Some(k) => Option.Some(at[0u64..k].clone())
+            }
+        },
+        .DriveAbs => {
+            let end: u64 = at.len()
+            while end > 3u64 && path_is_sep(at.byte(end - 1u64)) { end -= 1u64 }
+            if end <= 3u64 { return Option.None }
+            let cut: Option<u64> = Option.None
+            for i in 3u64..end { if path_is_sep(at.byte(i)) { cut = Option.Some(i) } }
+            match cut {
+                .None => Option.Some("${at[0u64..2u64]}\\")
+                .Some(k) => Option.Some(at[0u64..k].clone())
+            }
+        },
+        .Rooted | .Relative => pkg_parent_dir(at, depth),
+        _ => Option.None,
+    }
+}
+
+priv fn pkg_win_seg_count(path: str) -> u64 {
+    let pp = std.path.parse_win_prefix(path)
+    pkg_win_fold_segs(path[pp.root_end..path.len()].clone()).len()
+}
+
+/// Which path flavor a manifest walk uses: a `Mem` checkout folds with the host's portable rules,
+/// while a system disk follows the running OS's exact separator rules so a POSIX directory with a
+/// literal `\` stays distinct and a Windows UNC or `\\?\` verbatim root keeps its prefix.
+@derive(Copy, Eq)
+priv enum PkgWalkMode { PosixSys, WinSys, Portable }
+
+priv fn pkg_walk_mode(disk: Disk) -> PkgWalkMode {
+    if !disk.is_system() { PkgWalkMode.Portable }
+    else if host_path_style() is PathStyle.Windows { PkgWalkMode.WinSys }
+    else { PkgWalkMode.PosixSys }
+}
+
+priv fn pkg_walk_depth(mode: PkgWalkMode) -> u64 {
+    match mode {
+        PkgWalkMode.Portable => 0u64,
+        PkgWalkMode.PosixSys => pkg_seg_count_posix(call_cwd() ?? ""),
+        PkgWalkMode.WinSys => pkg_win_seg_count(call_cwd() ?? ""),
+    }
+}
+
+priv fn pkg_walk_start_in(mode: PkgWalkMode, dir: str) -> Option<str> needs { std.os.Libc } {
+    match mode {
+        PkgWalkMode.PosixSys => pkg_fold_dir_posix_sys(dir),
+        PkgWalkMode.WinSys => pkg_win_start_dir(dir),
+        PkgWalkMode.Portable => Option.Some(pkg_fold_dir(dir)),
+    }
+}
+
+priv fn pkg_walk_parent_in(mode: PkgWalkMode, at: str, depth: u64) -> Option<str> {
+    match mode {
+        PkgWalkMode.PosixSys => pkg_parent_dir_posix(at, depth),
+        PkgWalkMode.WinSys => pkg_win_parent_dir(at, depth),
+        PkgWalkMode.Portable => pkg_parent_dir(at, depth),
+    }
+}
+
+priv fn pkg_join_manifest(at: str, leaf: str, mode: PkgWalkMode) -> str {
+    match mode {
+        PkgWalkMode.PosixSys => join_root_rel_for(at, leaf, PathStyle.Posix),
+        PkgWalkMode.WinSys => join_root_rel_for(at, leaf, PathStyle.Windows),
+        PkgWalkMode.Portable => join_root_rel(at, leaf),
+    }
+}
+
+/// Fallback for case-insensitive or Unicode-normalizing filesystems (e.g. APFS/NTFS) where
+/// `members` names `app` or `pkg/*` while the on-disk spelling is `App` or `Pkg/Sub`. Because
+/// `std.sys.Fs.resolve` preserves input casing and Unicode case folding is filesystem-defined,
+/// this matches by host directory identity (`std.sys.FileId` from `lstat`) and rejects any
+/// symlinked component via [[pkg_no_symlink_prefix]].
+priv fn pkg_workspace_covers_case_id(
+    mut disk: Disk,
+    ws_canon: str,
+    members: Vec<str>,
+    rel: str,
+    pkg_canon: str,
+) -> bool needs { std.os.Libc } {
+    if rel == "" || pkg_has_nul(rel) || rel.contains("//") || rel.contains("\\") || pkg_member_escapes(rel) || pkg_member_cache(rel) {
+        return false
+    }
+    let .Some(pkg_id) = pkg_dir_file_id(pkg_canon) else { return false }
+    let r_segs: Vec<str> = [s.clone() for s in rel.split("/")]
+    for member in members {
+        if pkg_has_nul(member) || member.contains("//") || member.contains("\\") || pkg_member_escapes(member) || pkg_member_cache(member) {
+            continue
+        }
+        let is_deep = member == "**" || member.ends_with("/**")
+        let is_wild = is_deep || member.ends_with("/*")
+        if !is_wild {
+            let m = pkg_fold_dir(member)
+            if m == "" || m == "." || m == rel { continue }
+            let m_segs: Vec<str> = [s.clone() for s in m.split("/")]
+            if m_segs.len() != r_segs.len() { continue }
+            if pkg_no_symlink_prefix(mut disk, ws_canon, m)
+                && pkg_dir_file_id(join_root_rel(ws_canon, m)) == Option.Some(pkg_id)
+            {
+                return true
+            }
+            continue
+        }
+        if member == "**" { continue }
+        let raw_parent = if is_deep { member[0u64..member.len() - 3u64].clone() } else { member[0u64..member.len() - 2u64].clone() }
+        let parent = pkg_fold_dir(raw_parent)
+        if parent == "" || parent == "." { continue }
+        let p_segs: Vec<str> = [s.clone() for s in parent.split("/")]
+        if r_segs.len() <= p_segs.len() { continue }
+        if !is_deep && r_segs.len() != p_segs.len() + 1u64 { continue }
+        let tail_ok = for i in p_segs.len()..r_segs.len() {
+            if r_segs[i] == "" || r_segs[i].starts_with(".") { break false }
+        } else {
+            true
+        }
+        if !tail_ok { continue }
+        let rel_parent_segs: Vec<str> = [r_segs[i].clone() for i in 0u64..p_segs.len()]
+        let rel_parent = std.text.join(rel_parent_segs, "/")
+        if parent == rel_parent { continue }
+        if !pkg_no_symlink_prefix(mut disk, ws_canon, parent)
+            || !pkg_no_symlink_prefix(mut disk, ws_canon, rel_parent)
+        {
+            continue
+        }
+        let .Some(pid) = pkg_dir_file_id(join_root_rel(ws_canon, parent)) else { continue }
+        let .Some(rpid) = pkg_dir_file_id(join_root_rel(ws_canon, rel_parent)) else { continue }
+        if pid == rpid { return true }
+    }
+    false
+}
+
+/// Return the slash-joined tail of canonical Windows path `(pk_r, pk_s)` under `(ws_r, ws_s)`
+/// (`""` when equal depth and same workspace root), or `.None` when outside. Exact root and
+/// segment matches skip `FileId` lookup so `FileId`-less volumes keep working; differing
+/// spellings compare non-following `FileId` against `ws_id` (or `lstat` of `ws_r`/`ws_s`).
+priv fn pkg_win_rel_under_ws(
+    ws_r: str,
+    ws_s: Vec<str>,
+    pk_r: str,
+    pk_s: Vec<str>,
+    ws_id: Option<std.sys.FileId>,
+) -> Option<str> needs { std.os.Libc } {
+    if pk_s.len() < ws_s.len() { return .None }
+    let root_same = ws_r == pk_r || pkg_win_drive_root_eq(ws_r, pk_r)
+    let exact = root_same && for i in 0..ws_s.len() {
+        if ws_s[i] != pk_s[i] { break false }
+    } else {
+        true
+    }
+    if !exact {
+        let head: Vec<str> = [pk_s[i].clone() for i in 0..ws_s.len()]
+        let wid = match ws_id {
+            .Some(id) => id,
+            .None => pkg_dir_file_id(pkg_win_join(ws_r, ws_s)) ?? return .None,
+        }
+        if pkg_dir_file_id(pkg_win_join(pk_r, head)) != .Some(wid) { return .None }
+    }
+    let tail: Vec<str> = [pk_s[i].clone() for i in ws_s.len()..pk_s.len()]
+    .Some(std.text.join(tail, "/"))
+}
+
+/// Whether `ws_root`'s `workspace.blood` covers the package directory `pkg` below it. Returns
+/// `true` when `workspace.blood` is non-regular (e.g. a symlink or FIFO, without opening or
+/// blocking), unreadable, or malformed, or when path resolution fails on a live disk, so callers
+/// stay anchored to `ws_root` and report the workspace error instead of masking it. Returns `false`
+/// only when `workspace.blood` parses cleanly and does not declare `pkg` in `members` (including
+/// a symlinked `pkg` that resolves outside `ws_root`, or a POSIX directory containing a literal
+/// `\`).
+priv fn pkg_workspace_owns_pkg(mut disk: Disk, ws_root: str, pkg: str) -> bool needs { std.os.Libc } {
+    let mode = pkg_walk_mode(disk)
+    let win_sys = mode is PkgWalkMode.WinSys
+    let ws_path = pkg_join_manifest(ws_root, "workspace.blood", mode)
+    if disk.is_system() && !(pkg_kind_at(ws_path) is std.sys.FileKind.File) { return true }
+    let ws = try {
+        pkg_read_workspace(mut disk, ws_path)?
+    } catch {
+        WorkspaceFault.Missing { .. } | WorkspaceFault.Unreadable { .. } | WorkspaceFault.Malformed { .. } => return true
+    }
+    if win_sys {
+        let .Some(wr) = pkg_win_resolve_logical(ws_root) else { return true }
+        let .Some(pr) = pkg_win_resolve_logical(pkg) else { return true }
+        let .Some((ws_r, ws_s)) = pkg_win_split_canon(wr) else { return true }
+        let .Some((pk_r, pk_s)) = pkg_win_split_canon(pr) else { return true }
+        if pk_s.len() <= ws_s.len() { return false }
+        let .Some(rel) = pkg_win_rel_under_ws(ws_r, ws_s, pk_r, pk_s, .None) else { return false }
+        if pkg_workspace_member_covers(ws.members, rel) { return true }
+        let ws_os = pkg_win_join(ws_r, ws_s)
+        let pk_os = pkg_win_join(pk_r, pk_s)
+        return pkg_workspace_covers_case_id(mut disk, ws_os, ws.members, rel, pk_os)
+    }
+    let ws_canon = ""
+    let pkg_canon = ""
+    let (ws_norm, pkg_norm): (str, str) = if disk.is_system() {
+        let .Some(wr) = pkg_resolve_canon(ws_root) else { return true }
+        let .Some(pr) = pkg_resolve_canon(pkg) else { return true }
+        let wn = trim_trailing_slash(wr)
+        let pn = trim_trailing_slash(pr)
+        ws_canon = wn.clone()
+        pkg_canon = pn.clone()
+        (wn, pn)
+    } else {
+        (pkg_fold_dir(path_to_slashes(ws_root)), pkg_fold_dir(path_to_slashes(pkg)))
+    }
+    let .Some(rel) = pkg_rel_under_ws(ws_norm, pkg_norm, disk.is_system()) else { return false }
+    if disk.is_system() && rel.contains("\\") { return false }
+    if pkg_workspace_member_covers(ws.members, rel) { return true }
+    disk.is_system() && pkg_workspace_covers_case_id(mut disk, ws_canon, ws.members, rel, pkg_canon)
+}
+
+/// Whether any segment ends with ASCII `.` or space, which Win32 trims on an ordinary leaf while
+/// preserving some intermediate forms (so probing a prefix as a leaf can open a different entry).
+priv fn pkg_win_has_trailing_dot_or_space(segs: [str]) -> bool {
+    for seg in segs {
+        if seg.ends_with(".") || seg.ends_with(" ") { return true }
+    }
+    false
+}
+
+/// Verify the root and every prefix of a split Windows path are real directories under
+/// non-following `lstat`, preserving any `\\?\` or `\\?\UNC\` root from `raw`, and return the
+/// joined ordinary path plus its `FileId` (matching the verbatim path when `raw` is verbatim,
+/// since stripping `\\?\` can change which entry Win32 opens). Rejects segments ending in `.` or
+/// space before probing so ordinary-path prefix checks cannot diverge from intermediate traversal.
+priv fn pkg_win_canon_dir(
+    raw: str,
+    root: str,
+    segs: Vec<str>,
+) -> Option<(str, std.sys.FileId)> needs { std.os.Libc } {
+    if pkg_win_has_trailing_dot_or_space(segs) { return .None }
+    let verbatim = std.path.win_is_verbatim_path(raw)
+    let walk_root = if !verbatim {
+        root.clone()
+    } else if root.starts_with("\\\\") {
+        "\\\\?\\UNC\\${root[2..]}"
+    } else {
+        "\\\\?\\$root"
+    }
+    let cur = pkg_win_join(walk_root, [])
+    if !(pkg_kind_at(cur) is .Dir) { return .None }
+    for seg in segs {
+        cur = if cur.ends_with("\\") { "$cur$seg" } else { "$cur\\$seg" }
+        if !(pkg_kind_at(cur) is .Dir) { return .None }
+    }
+    let id = pkg_dir_file_id(cur) ?? return .None
+    if !verbatim { return .Some((cur, id)) }
+    let os_path = pkg_win_join(root, segs)
+    if pkg_dir_file_id(os_path) != .Some(id) { return .None }
+    .Some((os_path, id))
+}
+
+/// Whether `path` is a lexically normalized absolute POSIX path whose root and every component is
+/// a real directory under non-following `lstat`. Checks host ancestors directly because
+/// `pkg_no_symlink_prefix` rejects literal backslashes and drive-like prefixes.
+priv fn pkg_posix_canon_dir_chain(path: str) -> bool needs { std.os.Libc } {
+    if !path.starts_with("/") || std.path.normalize_in(.Posix, path) != path { return false }
+    if !(pkg_kind_at("/") is .Dir) { return false }
+    let cur = ""
+    for seg in path.split("/") {
+        if seg == "" { continue }
+        cur = "$cur/$seg"
+        if !(pkg_kind_at(cur) is .Dir) { return false }
+    }
+    true
+}
+
+/// Map a canonical directory `phys` at or under canonical `ws_phys` to its unique declared
+/// `PkgFound.dir` with matching segment count, without following symlinks. Matches `.` (or `""`)
+/// only when `phys` is `ws_phys` itself, and returns `.None` when either path contains NUL, is
+/// unnormalized on POSIX (after trimming trailing slashes), or has a segment ending in `.` or
+/// space on Windows; when `phys` lies outside `ws_phys`; when either path has a symlinked, missing,
+/// or non-directory prefix or leaf; when `lstat` fails with an error other than `ENOENT`/`ENOTDIR`
+/// on either path or on any same-depth candidate prefix or leaf, or a same-depth candidate
+/// directory carries no `FileId` (so an unreadable or identity-less candidate cannot hide a
+/// duplicate); or when multiple distinct declared `dir` entries match. Missing,
+/// non-directory, malformed, and symlinked candidates are skipped.
+pub fn pkg_declared_member_dir(
+    ws_phys: str,
+    members: Vec<PkgFound>,
+    phys: str,
+) -> Option<str> needs { std.os.Libc } {
+    if members.len() == 0 || pkg_has_nul(ws_phys) || pkg_has_nul(phys) { return .None }
+    let disk = system_disk()
+    let win_sys = pkg_walk_mode(disk) is .WinSys
+    let (ws_os, rel, is_root, ws_id, want_id) = if win_sys {
+        let .Some((ws_r, ws_s)) = pkg_win_split_canon(ws_phys) else { return .None }
+        let .Some((pk_r, pk_s)) = pkg_win_split_canon(phys) else { return .None }
+        if pk_s.len() < ws_s.len() { return .None }
+        let (w, wid) = pkg_win_canon_dir(ws_phys, ws_r, ws_s) ?? return .None
+        let pid = if phys == ws_phys {
+            wid
+        } else {
+            let (_, id) = pkg_win_canon_dir(phys, pk_r, pk_s) ?? return .None
+            id
+        }
+        let .Some(r) = pkg_win_rel_under_ws(ws_r, ws_s, pk_r, pk_s, .Some(wid)) else {
+            return .None
+        }
+        (w, r, pk_s.len() == ws_s.len(), wid, pid)
+    } else {
+        let wn = trim_trailing_slash(ws_phys)
+        let pn = trim_trailing_slash(phys)
+        if !pkg_posix_canon_dir_chain(wn) || (pn != wn && !pkg_posix_canon_dir_chain(pn)) {
+            return .None
+        }
+        let (r, at_root) = if wn == pn || pkg_seg_count_posix(wn) == pkg_seg_count_posix(pn) {
+            ("", true)
+        } else {
+            let .Some(sub) = pkg_rel_under_ws(wn, pn, true) else { return .None }
+            (sub, false)
+        }
+        let wid = pkg_dir_file_id(wn) ?? return .None
+        let pid = if wn == pn { wid } else { pkg_dir_file_id(pn) ?? return .None }
+        (wn, r, at_root, wid, pid)
+    }
+    if is_root {
+        if ws_id != want_id { return .None }
+    } else if rel == "" || rel == "." || pkg_has_nul(rel) || rel.contains("//")
+        || pkg_member_escapes(rel) || pkg_member_cache(rel) || pkg_fold_dir(rel) != rel
+        || !((try pkg_walk_dir_prefixes(mut disk, ws_os, rel, .Lenient)) is .Ok(.Allowed { .. }))
+    {
+        return .None
+    }
+    let r_depth = if is_root { 0 } else { pkg_seg_count_posix(rel) }
+    let matched: Option<str> = .None
+    for entry in members {
+        if pkg_has_nul(entry.dir) || entry.dir.contains("//")
+            || pkg_member_escapes(entry.dir) || pkg_member_cache(entry.dir)
+        {
+            continue
+        }
+        let m = pkg_fold_dir(entry.dir)
+        if is_root {
+            if !pkg_at_root(m) { continue }
+        } else {
+            if pkg_at_root(m) || pkg_seg_count_posix(m) != r_depth { continue }
+            if win_sys && pkg_win_has_trailing_dot_or_space(m.split("/")) { continue }
+            let cand_id = match (try pkg_walk_dir_prefixes(mut disk, ws_os, m, .Lenient)) {
+                .Ok(.Allowed { leaf_id: .Some(id) }) => id
+                .Ok(.Allowed { leaf_id: .None }) | .Err(.Unreadable { .. }) => return .None
+                .Ok(.NonDir | .Excluded) | .Err(.Missing { .. } | .Malformed { .. }) => continue
+            }
+            if cand_id != want_id { continue }
+        }
+        if matched is .Some(prev) && prev != entry.dir { return .None }
+        matched = .Some(entry.dir.clone())
+    }
+    matched
+}
+
+/// Whether upward workspace-root discovery may cross a `.git` repository boundary. `.GitRepo`
+/// still checks `workspace.blood` and `package.blood` in the `.git`-holding directory before
+/// stopping (matching `pkg_enclosing_package`).
+@derive(Copy, Eq, Show)
+pub enum PkgRootBoundary {
+    Unbounded
+    GitRepo
+}
+
+/// The checkout root `dir` sits in, as a path from the working directory: the nearest ancestor
+/// holding `workspace.blood` when either no non-directory `package.blood` lies below it or that
+/// workspace's `members` covers the nearest `package.blood` (stopping at the nearest
+/// `package.blood` when an enclosing `workspace.blood` parses cleanly and excludes it), else the
+/// nearest holding `package.blood`, else None. `workspace.blood` is probed with
+/// [[pkg_has_workspace_manifest]] and `package.blood` with [[pkg_has_manifest_entry]], so
+/// directories literally named `workspace.blood/` or `package.blood/` and Blood source modules
+/// named `workspace.blood` are skipped while symlink entries stay visible. On a system disk a
+/// relative
+/// `dir` climbs past the working directory (`..`, `../..`), so a verb run inside a member
+/// (`cd src`) keys its files from the workspace root instead of the member. Pass
+/// `PkgRootBoundary.GitRepo` to stop climbing after inspecting the directory holding `.git`.
+pub fn pkg_root_above(
+    mut disk: Disk,
+    dir: str,
+    boundary: PkgRootBoundary = .Unbounded,
+) -> Option<str> needs { std.os.Libc } {
+    let mode = pkg_walk_mode(disk)
+    let depth = pkg_walk_depth(mode)
+    let pkg: str = ""
+    let .Some(folded) = pkg_walk_start_in(mode, dir) else { return Option<str>.None }
+    let at: str = folded
+    loop {
+        if pkg_has_workspace_manifest(mut disk, pkg_join_manifest(at, "workspace.blood", mode)) {
+            if pkg == "" || pkg_workspace_owns_pkg(mut disk, at, pkg) {
+                return Option<str>.Some(at.clone())
+            }
+            return Option<str>.Some(pkg.clone())
+        }
+        if pkg == "" && pkg_has_manifest_entry(mut disk, pkg_join_manifest(at, "package.blood", mode)) { pkg = at.clone() }
+        if boundary is .GitRepo && pkg_has_git_root(mut disk, at, mode) { break }
+        let .Some(up) = pkg_walk_parent_in(mode, at, depth) else { break }
+        at = up
+    }
+    if pkg == "" { Option<str>.None } else { Option<str>.Some(pkg.clone()) }
+}
+
+/// What manifest anchors a directory when a command needs the nearest package rather than the
+/// enclosing workspace root: `Package` holds the nearest `package.blood` at or below any
+/// `workspace.blood` or `.git` repository boundary; `WorkspaceOnly` marks a `workspace.blood`
+/// reached before any `package.blood` (stopping the walk so it never climbs into an unrelated
+/// parent package); `None` means neither was found before hitting a `.git` boundary or the top.
+@derive(std.Eq, std.Show)
+pub enum EnclosingPkg {
+    Package { dir: str }
+    WorkspaceOnly { dir: str }
+    None
+}
+
+/// Whether `dir` carries a `.git` repository marker (a directory, a regular file for a linked
+/// worktree or submodule, or a symlink). Uses `lstat` on a system disk via `pkg_has_file` so
+/// entries are never opened or followed, reports `WorkspaceFault.Unreadable` when probing `.git`
+/// fails (see `pkg_has_git_root` for the fail-closed wrapper), and also checks `.git/` prefixes on
+/// a `Mem` disk (which stores files only). Joins `.git` with the walk's own path flavor so POSIX
+/// literal `\` directories and Windows verbatim/UNC roots stay exact.
+priv fn pkg_probe_git_root(
+    mut disk: Disk,
+    dir: str,
+    mode: PkgWalkMode,
+) -> bool needs { std.os.Libc } fails { WorkspaceFault } {
+    let git = pkg_join_manifest(dir, ".git", mode)
+    if pkg_has_file(mut disk, git)? { return true }
+    !disk.is_system() && pkg_dir_in(mut disk, git)
+}
+
+/// Fail-closed wrapper around `pkg_probe_git_root` (treats probe failure as present).
+priv fn pkg_has_git_root(
+    mut disk: Disk,
+    dir: str,
+    mode: PkgWalkMode,
+) -> bool needs { std.os.Libc } {
+    pkg_probe_git_root(mut disk, dir, mode) ?? true
+}
+
+/// The nearest directory at or above `dir` holding a `.git` marker (reusing `pkg_has_git_root`,
+/// which fails closed when probing `.git` errors).
+pub fn pkg_nearest_git_root(mut disk: Disk, dir: str) -> Option<str> needs { std.os.Libc } {
+    let mode = pkg_walk_mode(disk)
+    let depth = pkg_walk_depth(mode)
+    let .Some(folded) = pkg_walk_start_in(mode, dir) else { return .None }
+    let at: str = folded
+    loop {
+        if pkg_has_git_root(mut disk, at, mode) { return .Some(at) }
+        let .Some(up) = pkg_walk_parent_in(mode, at, depth) else { return .None }
+        at = up
+    }
+}
+
+/// The nearest enclosing `package.blood` directory at or above `dir`, stopping at the first
+/// `workspace.blood` or `.git` boundary (directory or file) so a workspace root, non-package
+/// subdirectory, or nested repository/worktree never climbs past it into an unrelated parent
+/// directory's `package.blood`. Probes `package.blood` with [[pkg_has_manifest_entry]] and
+/// `workspace.blood` with [[pkg_has_workspace_manifest]], so a directory literally named
+/// `package.blood/` or `workspace.blood/` or a Blood source module named `workspace.blood` never
+/// stops the walk, and follows the host path flavor: POSIX keeps a literal `\` inside segment
+/// names and resolves a symlinked
+/// `..` physically, while Windows keeps UNC and `\\?\` verbatim roots intact.
+pub fn pkg_enclosing_package(mut disk: Disk, dir: str) -> EnclosingPkg needs { std.os.Libc } {
+    let mode = pkg_walk_mode(disk)
+    let depth = pkg_walk_depth(mode)
+    pkg_enclosing_package_in(mut disk, mode, dir, depth)
+}
+
+/// [[pkg_enclosing_package]]'s walk under an explicit [[PkgWalkMode]] and working-directory
+/// segment count, so Windows UNC and verbatim paths stay testable on every host.
+priv fn pkg_enclosing_package_in(mut disk: Disk, mode: PkgWalkMode, dir: str, depth: u64) -> EnclosingPkg needs { std.os.Libc } {
+    let .Some(start) = pkg_walk_start_in(mode, dir) else { return EnclosingPkg.None }
+    let at: str = start
+    loop {
+        if pkg_has_manifest_entry(mut disk, pkg_join_manifest(at, "package.blood", mode)) {
+            return EnclosingPkg.Package { dir: at }
+        }
+        if pkg_has_workspace_manifest(mut disk, pkg_join_manifest(at, "workspace.blood", mode)) {
+            return EnclosingPkg.WorkspaceOnly { dir: at }
+        }
+        if pkg_has_git_root(mut disk, at, mode) {
+            return EnclosingPkg.None
+        }
+        let .Some(up) = pkg_walk_parent_in(mode, at, depth) else { return EnclosingPkg.None }
+        at = up
+    }
+}
+
+/// Whether `path` is absolute on POSIX or Windows (`/...`, `\...`, `\\...`, `C:\...`, `C:/...`).
+pub fn path_is_abs(path: str) -> bool {
+    path.len() > 0 && (path_is_sep(path.byte(0)) || path_is_drive_abs(path))
+}
+
+/// Executable extension for temporary/runner binaries targeting `target`: `.exe` on Windows
+/// hosts or Windows target triples, `.bin` elsewhere.
+pub fn runner_bin_ext(target: str) -> str {
+    if std.os.target() is .Windows {
+        return compiler.target_profile(compiler.LlvmTarget.X86_64Windows).test_bin_ext()
+    }
+    match (try Target.parse_or_host(target)).ok() {
+        .Some(value) => value.profile().test_bin_ext(),
+        .None => ".bin",
+    }
+}
+
+/// Temporary/runner binary filename (`<stem>.exe` on Windows, `<stem>.bin` elsewhere).
+pub fn runner_bin_name(stem: str, target: str) -> str { "$stem${runner_bin_ext(target)}" }
+
+/// `path` with any `\` separators converted to `/`.
+pub fn path_to_slashes(path: str) -> str {
+    std.text.replace(path, "\\", "/")
+}
+
+/// Split `s` on either `/` or `\`, preserving empty segments like `std.text.split`.
+pub fn path_split_seps(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if path_is_sep(s.byte(i)) {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+/// Root prefix and remaining relative tail of a POSIX or Windows path.
+pub struct PathRoot { root: str, rest: str, is_abs: bool }
+
+pub fn path_split_root(path: str) -> PathRoot {
+    if path_is_drive_abs(path) {
+        return PathRoot { root: path[0u64..3u64].clone(), rest: path[3u64..path.len()].clone(), is_abs: true }
+    }
+    if path_is_unc(path) {
+        let n = path_unc_root_len(path)
+        let after = if n < path.len() && path_is_sep(path.byte(n)) { n + 1 } else { n }
+        return PathRoot { root: path[0u64..n].clone(), rest: path[after..path.len()].clone(), is_abs: true }
+    }
+    if path.len() > 0 && path_is_sep(path.byte(0)) {
+        return PathRoot { root: path[0u64..1u64].clone(), rest: path[1u64..path.len()].clone(), is_abs: true }
+    }
+    PathRoot { root: "", rest: path.clone(), is_abs: false }
+}
+
+/// Non-empty path segments of `path` below its root (`/`, `C:\`, `C:/`, `\\server\share`).
+pub fn path_rel_segments(path: str) -> Vec<str> {
+    let pr = path_split_root(path)
+    let out: Vec<str> = []
+    let segs = path_split_seps(pr.rest)
+    for seg in move segs {
+        if seg != "" { out.push(move seg) }
+    }
+    out
+}
+
+/// Join an absolute `root` with a folded `/`-joined relative `body`.
+priv fn path_join_root_body(root: str, body: str) -> str {
+    join_root_rel_for(root, body, PathStyle.Windows)
+}
+
+/// How many non-empty path segments `path` has below its root (`/`, `C:\`, `\\server\share`).
+priv fn pkg_seg_count(path: str) -> u64 {
+    let pr = path_split_root(path)
+    let rest = if !pr.is_abs && path_is_drive_prefix(pr.rest) { pr.rest[2u64..pr.rest.len()].clone() } else { pr.rest }
+    let n: u64 = 0
+    let in_seg = false
+    for i in 0..rest.len() {
+        let sep = path_is_sep(rest.byte(i))
+        if !sep && !in_seg { n = n + 1 }
+        in_seg = !sep
+    }
+    n
+}
+
+/// `dir`'s parent as a path from the same place: `.` above a bare name, `..` above `.`, one more
+/// `..` above a run of them while fewer than `depth` (the working directory's segment count), and
+/// None at `/`, a Windows drive root (`C:\`, `C:/`), a UNC root (`\\server\share`), or the top.
+priv fn pkg_parent_dir(dir: str, depth: u64) -> Option<str> {
+    if dir == "" || dir == "/" || dir == "\\" || path_is_drive_root(dir) || path_is_unc_root(dir) {
+        return Option<str>.None
+    }
+    let ups = pkg_climb_count(dir)
+    if dir == "." || ups > 0 {
+        return if ups < depth { Option<str>.Some(if dir == "." { ".." } else { "$dir/.." }) } else { Option<str>.None }
+    }
+    let trimmed: view str = if dir.len() > 1 && path_is_sep(dir.byte(dir.len() - 1)) { dir[0u64..dir.len() - 1] } else { dir }
+    if trimmed == "" || trimmed == "/" || trimmed == "\\" || path_is_drive_root(trimmed) || path_is_unc_root(trimmed) {
+        return Option<str>.None
+    }
+    let cut: Option<u64> = Option<u64>.None
+    for i in 0..trimmed.len() { if path_is_sep(trimmed.byte(i)) { cut = Option<u64>.Some(i) } }
+    match cut {
+        .None => Option<str>.Some(".")
+        .Some(c) => {
+            if c == 0 { Option<str>.Some { value: trimmed[0u64..1u64].clone() } }
+            else if path_is_drive_prefix(trimmed) && c == 2 { Option<str>.Some { value: trimmed[0u64..3u64].clone() } }
+            else if path_is_unc(trimmed) && c <= path_unc_root_len(trimmed) {
+                Option<str>.Some { value: trimmed[0u64..path_unc_root_len(trimmed)].clone() }
+            } else {
+                Option<str>.Some { value: trimmed[0u64..c].clone() }
+            }
+        }
+    }
+}
+
+/// How many `..` segments `dir` is made of when it is nothing but them (`../..` or `..\..` is 2), else 0.
+pub fn pkg_climb_count(dir: str) -> u64 {
+    if dir == "" { return 0 }
+    let segs: Vec<str> = path_split_seps(dir)
+    for seg in segs { if seg != ".." { return 0 } }
+    segs.len()
+}
+
+/// `dir` with empty and `.` segments dropped and each `..` folding the segment before it; a leading
+/// root (`/`, `C:\`, `C:/`, `\\server\share`) stays, a `..` with nothing to fold stays on relative
+/// paths, and nothing left is `.`.
+priv fn pkg_fold_dir(dir: str) -> str {
+    let pr = path_split_root(dir)
+    let parts: Vec<str> = []
+    let segs = path_split_seps(pr.rest)
+    for seg in move segs {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." { let _ = parts.pop() ?? ""; continue }
+            if pr.is_abs { continue }
+        }
+        parts.push(move seg)
+    }
+    let body = std.text.join(parts, "/")
+    if pr.is_abs { path_join_root_body(pr.root, body) } else if body == "" { "." } else { body }
+}
+
+/// Whether `path` is a directory as `disk` sees it for `style`: the machine's own entry kind, or
+/// any key strictly below `path` for a `Mem` tree, whose directories are the first segments of
+/// its file paths. `disk_mem_strip_child_in` guards the boundary for both `/` and, on Windows,
+/// `\`, rejecting empty segments, UNC leads and Windows drive designators under the empty root.
+priv fn pkg_dir_in_style(mut disk: Disk, style: PathStyle, path: str) -> bool needs { std.os.Libc } {
+    if disk.is_system() { return path_is_dir(disk_host_path(path)) }
+    for k in disk.mem_paths() {
+        if disk_mem_strip_child_in(style, path, k) is Option.Some(_) { return true }
+    }
+    false
+}
+
+/// Whether `path` is a directory as `disk` sees it on the running host's path style.
+pub fn pkg_dir_in(mut disk: Disk, path: str) -> bool needs { std.os.Libc } {
+    pkg_dir_in_style(mut disk, host_path_style(), path)
+}
+
+/// The kind at `path` as `disk` holds it: the machine's own `lstat` kind, or None for a `Mem`
+/// tree, whose table holds files only, so one check serves both.
+priv fn pkg_disk_kind(mut disk: Disk, path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    if disk.is_system() { .Some(pkg_kind_at(path)) } else { .None }
+}
+
+/// Non-following `lstat` metadata at `path`: `.None` only when absent (`ENOENT` or `ENOTDIR`),
+/// failing `WorkspaceFault.Unreadable` on any other non-zero errno so callers never treat an
+/// unreadable entry as absent or non-symlink.
+priv fn pkg_lstat_meta(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { WorkspaceFault } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_code(path, mut st)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR { return .None }
+    if code != 0 { fail WorkspaceFault.Unreadable { path: path.clone() } }
+    .Some(std.sys.stat_meta(st))
+}
+
+@derive(Copy)
+priv enum PkgPrefixState {
+    Allowed { leaf_id: Option<std.sys.FileId> }
+    NonDir
+    Excluded
+}
+
+/// Every path component of `rel` below `root`, each `lstat`ed before anything descends through
+/// it: no component may be a symbolic link, so `a/b` with `a -> /outside` never reads the other
+/// tree. `root` itself is not checked, because it may be a filesystem mount or link (macOS `/tmp`
+/// is one); only the path inside the checkout is ours to guard.
+priv fn pkg_check_dir_prefixes(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+) -> () needs { std.os.Libc } fails { WorkspaceFault } {
+    let _ = pkg_walk_dir_prefixes(mut disk, root, rel, .Lenient)?
+}
+
+/// Single-pass prefix check shared by `pkg_check_dir_prefixes` and `pkg_walk_names`. In `.Strict`
+/// mode, rejects `..` before any early skip and returns `.Excluded` once a prefix hits root
+/// `target/` or a non-root `.git` marker (after verifying each non-target prefix is not a link).
+priv fn pkg_walk_dir_prefixes(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+    list_mode: PkgListMode,
+) -> PkgPrefixState needs { std.os.Libc } fails { WorkspaceFault } {
+    if rel.starts_with("/") || rel.contains("//") || rel.contains("\\")
+        || path_is_drive_prefix(rel)
+    {
+        fail .Malformed { path: rel.clone(), at: "package path must stay inside the checkout" }
+    }
+    let segs = rel.split("/")
+    let strict = list_mode is .Strict
+    if strict {
+        for seg in segs {
+            if seg == ".." {
+                fail .Malformed {
+                    path: rel.clone(),
+                    at: "package path must stay inside the checkout",
+                }
+            }
+        }
+    }
+    let walk_mode = pkg_walk_mode(disk)
+    let all_dirs = true
+    let leaf_id: Option<std.sys.FileId> = .None
+    let sub: str = ""
+    for seg in move segs {
+        if seg == ".." {
+            fail .Malformed { path: rel.clone(), at: "package path must stay inside the checkout" }
+        }
+        if seg == "" || seg == "." { continue }
+        if strict && sub == "" && seg == "target" { return .Excluded }
+        sub = if sub == "" { move seg } else { "$sub/$seg" }
+        let full = join_root_rel(root, sub)
+        if disk.is_system() && all_dirs {
+            match pkg_lstat_meta(full)? {
+                .Some(meta) => match meta.kind {
+                    .Dir => { leaf_id = meta.file_id() }
+                    .Symlink => {
+                        let msg = "is a symbolic link, and a package path is a real directory"
+                        fail .Malformed { path: sub.clone(), at: "$msg inside the checkout" }
+                    }
+                    .File | .Other => { all_dirs = false; leaf_id = .None }
+                }
+                .None => { all_dirs = false; leaf_id = .None }
+            }
+        }
+        if strict && all_dirs && pkg_probe_git_root(mut disk, full, walk_mode)? { return .Excluded }
+    }
+    if all_dirs { .Allowed { leaf_id } } else { .NonDir }
+}
+
+/// Append entries from `src` to `dst` that are not already present, preserving order.
+priv fn pkg_append_unique_dirs(mut dst: Vec<str>, move src: Vec<str>) {
+    if dst.len() == 0u64 {
+        dst.append_move(move src)
+        return
+    }
+    let seen = Set.new<str>()
+    for w in dst { let _ = seen.insert(w.clone()) }
+    for w in move src {
+        if seen.insert(w.clone()) { dst.push(move w) }
+    }
+}
+
+/// Whether a `Workspace.members` entry expands via a wildcard (`**`, `/**`, or `/*`).
+priv fn pkg_member_is_wildcard(member: str) -> bool {
+    member == "**" || member.ends_with("/**") || member.ends_with("/*")
+}
+
+/// Whether `child/package.blood` under `root` is a nested package manifest: a regular file marks a
+/// nested package boundary, a directory named `package.blood` does not, and a symlink or special
+/// file (FIFO, socket, device) is refused via `lstat` without opening it.
+priv fn pkg_is_nested_manifest(mut disk: Disk, root: str, child: str) -> bool needs { std.os.Libc } fails { WorkspaceFault } {
+    let path = join_root_rel(root, "$child/package.blood")
+    if disk.is_system() {
+        match pkg_lstat_meta(path)? {
+            .None => false,
+            .Some(meta) => match meta.kind {
+                .Dir => false,
+                .File => true,
+                .Symlink | .Other => fail pkg_walk_fault("$child/package.blood", meta.kind),
+            },
+        }
+    } else {
+        pkg_has_file(mut disk, path)?
+    }
+}
+
+/// Expand one workspace member to package directories, listed through `disk`: a plain member
+/// names itself; a trailing `/*` names every directory one level under it that holds a
+/// `package.blood`, sorted; `**` or a trailing `/**` names every non-dot descendant directory
+/// under it (including nested packages) that holds a `package.blood`, sorted. A member that is a
+/// symbolic link, or that walks through one, is refused: its manifest and modules are read through
+/// that directory, so a link would reach another tree's code.
+pub fn pkg_expand_in(mut disk: Disk, root: str, member: str) -> Vec<str> needs { std.os.Libc } fails { WorkspaceFault } {
+    let wildcard_dirs: Vec<str> = []
+    pkg_expand_with_wildcards(mut disk, root, member, mut wildcard_dirs)?
+}
+
+priv fn pkg_expand_with_wildcards(mut disk: Disk, root: str, member: str, mut wildcard_dirs: Vec<str>) -> Vec<str> needs { std.os.Libc } fails { WorkspaceFault } {
+    if pkg_member_cache(member) { fail WorkspaceFault.Malformed { path: member.clone(), at: "names the package cache; a workspace member lives outside `.blood`" } }
+    let out: Vec<str> = []
+    if member == "**" || member.ends_with("/**") {
+        let raw_parent: str = if member == "**" { "." } else { member[0u64..member.len() - 3u64].clone() }
+        pkg_check_dir_prefixes(mut disk, root, raw_parent)?
+        let folded_parent = pkg_fold_dir(raw_parent)
+        let parent: str = if folded_parent == "." { "" } else { folded_parent }
+        let local_wildcards: Vec<str> = []
+        let queue: Vec<str> = [parent]
+        loop (qi: u64 = 0u64) {
+            if qi >= queue.len() { break }
+            let cur = queue[qi].clone()
+            local_wildcards.push(cur.clone())
+            let names = disk_entries(mut disk, join_root_rel(root, cur))
+            for nm in names {
+                if is_dot_segment(nm) { continue }
+                let dir: str = if cur == "" { nm.clone() } else { "$cur/$nm" }
+                match pkg_disk_kind(mut disk, join_root_rel(root, dir)) {
+                    .Some(kind) => {
+                        if kind is std.sys.FileKind.Symlink { fail WorkspaceFault.Malformed { path: dir.clone(), at: "is a symbolic link, and a workspace member is a real directory inside the checkout" } }
+                        if !(kind is std.sys.FileKind.Dir) { continue }
+                    }
+                    .None => {
+                        if !pkg_dir_in(mut disk, join_root_rel(root, dir)) { continue }
+                    }
+                }
+                let is_pkg = pkg_is_nested_manifest(mut disk, root, dir)?
+                pkg_reject_manifest_aliases(mut disk, root, dir, .PackageOnly)?
+                if is_pkg {
+                    if pkg_invalid_rel_reason(dir) is .Some(reason) {
+                        fail WorkspaceFault.Malformed { path: dir.clone(), at: reason }
+                    }
+                    out.push(dir.clone())
+                }
+                if queue.len() >= 65536u64 {
+                    fail WorkspaceFault.Malformed { path: member.clone(), at: "recursive workspace member exceeds directory limit (65536)" }
+                }
+                queue.push(move dir)
+            }
+            continue(qi + 1u64)
+        }
+        out.sort()
+        local_wildcards.sort()
+        pkg_append_unique_dirs(mut wildcard_dirs, move local_wildcards)
+    } else if member.ends_with("/*") {
+        let raw_parent = member[0u64..member.len() - 2].clone()
+        pkg_check_dir_prefixes(mut disk, root, raw_parent)?
+        let folded_parent = pkg_fold_dir(raw_parent)
+        let parent: str = if folded_parent == "." { "" } else { folded_parent }
+        if !wildcard_dirs.contains(parent) { wildcard_dirs.push(parent.clone()) }
+        let at = join_root_rel(root, parent)
+        let names = disk_entries(mut disk, at)
+        for nm in names {
+            if is_dot_segment(nm) { continue }
+            let dir: str = if parent == "" { nm.clone() } else { "$parent/$nm" }
+            match pkg_disk_kind(mut disk, join_root_rel(root, dir)) {
+                .Some(kind) => {
+                    if kind is std.sys.FileKind.Symlink { fail WorkspaceFault.Malformed { path: dir.clone(), at: "is a symbolic link, and a workspace member is a real directory inside the checkout" } }
+                    if !(kind is std.sys.FileKind.Dir) { continue }
+                }
+                .None => (),
+            }
+            let is_pkg = pkg_is_nested_manifest(mut disk, root, dir)?
+            pkg_reject_manifest_aliases(mut disk, root, dir, .PackageOnly)?
+            if is_pkg {
+                if pkg_invalid_rel_reason(dir) is .Some(at) {
+                    fail WorkspaceFault.Malformed { path: dir.clone(), at }
+                }
+                out.push(dir)
+            }
+        }
+        out.sort()
+    } else {
+        pkg_check_dir_prefixes(mut disk, root, member)?
+        let folded = pkg_fold_dir(member)
+        match pkg_disk_kind(mut disk, join_root_rel(root, folded)) {
+            .Some(kind) => {
+                if !(kind is std.sys.FileKind.Dir) {
+                    fail WorkspaceFault.Malformed {
+                        path: join_root_rel(root, "workspace.blood"),
+                        at: "member `${member}` is not a directory inside the checkout",
+                    }
+                }
+            }
+            .None => (),
+        }
+        out.push(folded)
+    }
+    out
+}
+
+/// Expanded local member directories and wildcard parent directories in load order, matching
+/// `PkgProgram.member_dirs` and `PkgProgram.wildcard_dirs`.
+pub fn pkg_member_dirs(mut disk: Disk, root: str) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
+    let shape = pkg_shape(mut disk, pkg_clean(root))?
+    (move shape.dirs, move shape.wildcard_dirs)
+}
+
+/// Whether a `Workspace.members` entry reaches outside the checkout: an absolute path, a `\`
+/// separator, or a `..` step. A member names a package directory inside the tree, and a step above
+/// the root would read another tree's `package.blood` as this one's.
+priv fn pkg_member_escapes(member: str) -> bool {
+    member.starts_with("/") || member.contains("\\") || path_is_drive_prefix(member)
+        || member == ".." || member.starts_with("../") || member.ends_with("/..")
+        || member.contains("/../")
+}
+
+/// Whether a checkout-relative path enters the reserved `.blood` directory (including the virtual
+/// `.blood/pkgs` prefix for fetched dependencies), so no local member or source root claims it.
+/// The folded path's first segment decides, trimming trailing ASCII `.` and `' '` and
+/// folding ASCII case so `./.blood/pkgs`, `.blood/./pkgs`, `.BLOOD/pkgs`, and Windows spellings
+/// like `.blood./pkgs` or `.blood /pkgs` are refused too.
+priv fn pkg_member_cache(member: str) -> bool {
+    let folded = pkg_fold_dir(member)
+    let slash: u64 = for i in 0u64..folded.len() { if folded.byte(i) == '/' { break i } } else { folded.len() }
+    let end: u64 = slash
+    while end > 0u64 && (folded.byte(end - 1u64) == '.' || folded.byte(end - 1u64) == ' ') {
+        end = end - 1u64
+    }
+    ascii_eq_ignore_case(folded[0u64..end], ".blood")
+}
+
+/// Whether `dir` is the checkout root itself, which a package owning the root writes `.`.
+priv fn pkg_at_root(dir: str) -> bool { dir == "." || dir == "" }
+
+/// `root` and a package `dir` as one path for `style`: the root's own package is spelled without
+/// a `.` step, and trailing separators on `dir` never double the separator before
+/// `package.blood`.
+priv fn pkg_file_of_in(style: PathStyle, root: str, dir: str) -> str {
+    if pkg_at_root(dir) { join_root_rel_for(root, "package.blood", style) }
+    else { join_root_rel_for(join_root_rel_for(root, dir, style), "package.blood", style) }
+}
+
+/// `root` and a package `dir` as one path for the running host's separator style.
+priv fn pkg_file_of(root: str, dir: str) -> str {
+    pkg_file_of_in(host_path_style(), root, dir)
+}
+
+/// Whether a package walk is anchored at the checkout root (where root `workspace.blood` is
+/// always the checkout's own workspace manifest) or at a read-only fetched external dependency
+/// tree (where a root `workspace.blood` may be either a `Workspace { ... }` manifest or a Blood
+/// source module, matching virtual `.blood/pkgs/<hash>/workspace.blood`).
+@derive(Copy, Eq)
+priv enum PkgWalkRoot {
+    Checkout,
+    ExternalTree,
+}
+
+/// Whether `pkg_walk_names` tolerates unreadable/missing directories or fails closed.
+@derive(Copy, Eq)
+priv enum PkgListMode {
+    Lenient,
+    Strict,
+}
+
+/// Every `.blood` path under `root/rel`, skipping dot-entries and descending only real
+/// directories. `rel`'s own components are `lstat`ed first, so a `src` that names a link is
+/// refused before it is listed. A symbolic link entry is refused wherever it stands (it points
+/// another tree's code or files into the load), and a name ending `.blood` is a module only when
+/// it is a regular file (a FIFO, socket or device would block the load or read something no
+/// module is), so a cloned checkout can neither escape nor wedge a load. Manifest data files
+/// ([[manifest_data_file]]: root `workspace.blood` and `package.blood`) and genuine nested or
+/// external-package `Workspace { ... }` manifests are left out so no load ever stages one as a
+/// module, while package source files named `workspace.blood` are walked like any other module.
+/// `Mem` trees hold files only, so their kind is their path's presence.
+priv fn pkg_walk_in(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+    package_root: str,
+    walk_root: PkgWalkRoot,
+) -> Vec<str> needs { std.os.Libc } fails { WorkspaceFault } {
+    let (paths, _, _, _) = pkg_walk_names(mut disk, root, rel, package_root, walk_root)?
+    paths
+}
+
+/// `pkg_walk_in`'s paths plus every `.blood` entry no `str` can name, visited directories, and
+/// nested `Workspace { ... }` manifest paths excluded during the walk: a listing that holds a name
+/// which is not UTF-8 reports the file instead of losing it, since the package would otherwise load
+/// without a module it visibly holds. `unnameable` spells each one checkout-relatively with its raw
+/// bytes escaped (`pkg_escape_name`); every other entry, whatever its bytes, stays the ignored leaf
+/// it always was (a `.bin`, an object file, a lock), and a dot-entry is skipped here for the same
+/// reason the `str` names below skip it. In `PkgListMode.Strict`, listing errors fail closed and
+/// root `target/` or non-root `.git` subtrees (including prefixes of `rel`) are skipped
+/// (returning an empty `visited` list iff `rel` itself starts inside an excluded subtree).
+priv fn pkg_walk_names(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+    package_root: str,
+    walk_root: PkgWalkRoot,
+    list_mode: PkgListMode = .Lenient,
+) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
+    let out: Vec<str> = []
+    let unnameable: Vec<str> = []
+    let walk_mode = pkg_walk_mode(disk)
+    let start: str = if pkg_at_root(rel) { "" } else { rel.clone() }
+    if pkg_walk_dir_prefixes(mut disk, root, start, list_mode)?
+        is .Excluded
+    {
+        return ([], [], [], [])
+    }
+    let pkg_base: str = if pkg_at_root(package_root) { "" } else { pkg_fold_dir(package_root) }
+    let pkg_prefix: str = if pkg_base == "" { "" } else { "${pkg_base}/" }
+    if start != "" && start != pkg_base && (pkg_prefix == "" || start.starts_with(pkg_prefix)) {
+        let cur_p: str = pkg_base.clone()
+        let tail = start[pkg_prefix.len()..start.len()].clone()
+        for seg in tail.split("/") {
+            if seg == "" || seg == "." { continue }
+            cur_p = if cur_p == "" { seg.clone() } else { "${cur_p}/${seg}" }
+            if pkg_is_nested_manifest(mut disk, root, cur_p)? {
+                fail WorkspaceFault.Malformed {
+                    path: pkg_manifest_name(package_root),
+                    at: "src '${start}' enters nested package '${cur_p}'",
+                }
+            }
+            let alias_scope: ManifestAliasScope = if cur_p != start { .Nested } else { .PackageOnly }
+            pkg_reject_manifest_aliases(mut disk, root, cur_p, alias_scope)?
+            if cur_p != start && pkg_is_nested_workspace(mut disk, root, cur_p) {
+                fail .Malformed {
+                    path: pkg_manifest_name(package_root),
+                    at: "src '${start}' enters nested workspace '${cur_p}'",
+                }
+            }
+        }
+    }
+    let visited: Vec<str> = [start.clone()]
+    let nested_manifests: Vec<str> = []
+    let queue: Vec<str> = [start.clone()]
+    loop (qi: u64 = 0) {
+        if qi >= queue.len() { break }
+        let cur = queue[qi].clone()
+        let cur_path = join_root_rel(root, cur)
+        let (names, invalid) = match list_mode {
+            .Lenient => disk_list(mut disk, cur_path)
+            .Strict => match disk_try_list(mut disk, cur_path) {
+                .Some(pair) => pair
+                .None => fail .Unreadable { path: cur_path }
+            }
+        }
+        let ws_rel = if cur == "" { "workspace.blood" } else { "$cur/workspace.blood" }
+        let cur_is_ws = if cur != "" || walk_root is .ExternalTree {
+            names.contains("workspace.blood") && pkg_is_regular_workspace_manifest(mut disk, join_root_rel(root, ws_rel))
+        } else {
+            false
+        }
+        if cur_is_ws {
+            if cur == start && start != pkg_base {
+                fail .Malformed {
+                    path: pkg_manifest_name(package_root),
+                    at: "src '${start}' enters nested workspace '${cur}'",
+                }
+            }
+            if cur != "" { nested_manifests.push(ws_rel.clone()) }
+            if cur != start { continue(qi + 1) }
+        }
+        for raw in invalid {
+            if raw.len() == 0u64 || raw[0] == '.' { continue }
+            if !pkg_blood_name(raw.view_of()) { continue }
+            let leaf: str = pkg_escape_name(raw.view_of())
+            unnameable.push(if cur == "" { leaf } else { "$cur/$leaf" })
+        }
+        for nm in names {
+            if is_dot_segment(nm) { continue }
+            if list_mode is .Strict && cur == "" && nm == "target" { continue }
+            let child: str = if cur == "" { nm.clone() } else { "$cur/$nm" }
+            let held: Option<std.sys.FileKind> = pkg_disk_kind(mut disk, join_root_rel(root, child))
+            match held {
+                .Some(kind) => if kind is std.sys.FileKind.Symlink { fail pkg_walk_fault(child, kind) },
+                .None => (),
+            }
+            if blood.host.ends_with_blood_source_ext(nm) {
+                if (walk_root is .Checkout && manifest_data_file(child)) || nm == "package.blood" { continue }
+                match held {
+                    .Some(kind) => if !(kind is std.sys.FileKind.File) { fail pkg_walk_fault(child, kind) },
+                    .None => (),
+                }
+                if pkg_is_pkg_alias_leaf(nm) {
+                    fail .Malformed { path: child, at: PKG_MANIFEST_ALIAS_MSG.clone() }
+                }
+                if pkg_is_ws_alias_leaf(nm) && ((walk_root is .Checkout && cur == "") || pkg_is_regular_workspace_manifest(mut disk, join_root_rel(root, child))) {
+                    fail .Malformed { path: child, at: WS_MANIFEST_ALIAS_MSG.clone() }
+                }
+                if nm == "workspace.blood" && cur_is_ws { continue }
+                out.push(child)
+            } else {
+                let descend: bool = match held {
+                    .Some(kind) => kind is std.sys.FileKind.Dir,
+                    .None => pkg_dir_in(mut disk, join_root_rel(root, child)),
+                }
+                if descend {
+                    if list_mode is .Strict
+                        && pkg_probe_git_root(mut disk, join_root_rel(root, child), walk_mode)?
+                    {
+                        continue
+                    }
+                    visited.push(child.clone())
+                    if pkg_is_nested_manifest(mut disk, root, child)? {
+                        if pkg_is_nested_workspace(mut disk, root, child) {
+                            nested_manifests.push("$child/workspace.blood")
+                        }
+                    } else {
+                        queue.push(move child)
+                    }
+                }
+            }
+        }
+        continue(qi + 1)
+    }
+    unnameable.sort()
+    (out, unnameable, visited, nested_manifests)
+}
+
+/// Merges eligible unsaved checkout-relative `.blood` paths (such as open LSP buffers not yet
+/// written to disk) into one local package's walked file list before batch planning.
+///
+/// Mirrors `pkg_walk_names` confinement strictly: rejects empty, rooted, backslash, drive-prefixed,
+/// traversal (`..`), dot-segment, non-`.blood`, and manifest data ([[manifest_data_file]])
+/// paths; restricts candidates to paths strictly beneath this package's `src`
+/// tree; skips any path already present on disk (so disk files, symlinks, directories, and special
+/// files remain owned by `pkg_walk_names`); and verifies every existing ancestor below `src` is a
+/// real directory rather than a symlink, file, or nested package boundary.
+priv fn pkg_merge_virtual_paths(
+    mut disk: Disk,
+    root: str,
+    rel: str,
+    overlays: [str],
+    mut paths: Vec<str>,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    if overlays.len() == 0u64 { return }
+    let start: str = if pkg_at_root(rel) { "" } else { rel.clone() }
+    let seen = Set.with_capacity<str>(paths.len() + overlays.len())
+    for p in paths { let _ = seen.insert(p.clone()) }
+    for raw in overlays {
+        if raw.len() == 0u64 || raw == "." || raw.starts_with("/") || raw.ends_with("/") || raw.contains("//") {
+            continue
+        }
+        if pkg_invalid_rel_reason(raw) is .Some(_) { continue }
+        if !blood.host.has_blood_source_ext(raw) || manifest_data_file(raw) { continue }
+        let tail: str = if start == "" {
+            raw.clone()
+        } else {
+            if raw.len() <= start.len() + 1u64 || !raw.starts_with(start) || raw.byte(start.len()) != '/' {
+                continue
+            }
+            raw[start.len() + 1u64..raw.len()].clone()
+        }
+        let segs_ok = true
+        let tail_segs: Vec<str> = []
+        for seg in tail.split("/") {
+            if seg == "" || seg == "." || seg == ".." || is_dot_segment(seg) {
+                segs_ok = false
+                break
+            }
+            tail_segs.push(seg.clone())
+        }
+        if !segs_ok || tail_segs.len() == 0u64 { continue }
+        if seen.contains_str(raw) { continue }
+        if disk.is_system() {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let code: i32 = std.os.lstat_code(join_root_rel(root, raw), mut st)
+            if code != std.os.ENOENT { continue }
+        } else {
+            if pkg_has_file(mut disk, join_root_rel(root, raw))? { continue }
+        }
+        let cur: str = start.clone()
+        let parent_ok = true
+        let dir_count = tail_segs.len() - 1u64
+        for si in 0u64..dir_count {
+            let seg = tail_segs[si]
+            cur = if cur == "" { seg.clone() } else { "$cur/$seg" }
+            if disk.is_system() {
+                let dst: std.sys.CStat = std.sys.zero_stat()
+                let dcode: i32 = std.os.lstat_code(join_root_rel(root, cur), mut dst)
+                if dcode == 0 {
+                    if !(std.sys.stat_meta(dst).kind is std.sys.FileKind.Dir) {
+                        parent_ok = false
+                        break
+                    }
+                    if pkg_is_nested_manifest(mut disk, root, cur)? || pkg_is_nested_workspace(mut disk, root, cur) {
+                        parent_ok = false
+                        break
+                    }
+                } else if dcode == std.os.ENOENT {
+                    break
+                } else {
+                    parent_ok = false
+                    break
+                }
+            } else {
+                if pkg_has_file(mut disk, join_root_rel(root, cur))? {
+                    parent_ok = false
+                    break
+                }
+                if pkg_is_nested_manifest(mut disk, root, cur)? || pkg_is_nested_workspace(mut disk, root, cur) {
+                    parent_ok = false
+                    break
+                }
+            }
+        }
+        if !parent_ok { continue }
+        if pkg_manifest_alias_reason(raw) is .Some(at) {
+            fail .Malformed { path: raw.clone(), at }
+        }
+        let _ = seen.insert(raw.clone())
+        paths.push(raw.clone())
+    }
+}
+
+/// Whether raw entry bytes name a Blood source module (either accepted extension).
+priv fn pkg_blood_name(raw: [u8]) -> bool {
+    blood.host.ends_with_blood_source_ext(raw)
+}
+
+/// `raw` as a diagnostic spells a name no `str` can hold: a printable ASCII byte (except `\`)
+/// stands for itself, and every other byte as `\xNN`, so the path a load rejects is one a
+/// person can read and type back.
+priv fn pkg_escape_name(raw: [u8]) -> str {
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b >= ' ' && b <= '~' && b != '\\' {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("\\x")
+            std.enc.push_hex(mut out, raw[i..i + 1u64], 1u64)
+        }
+    }
+    out
+}
+
+/// The walk's unnameable `.blood` entries a plan would really load for `purpose`: an `unloaded`
+/// pathspec, or every one of a batch's `exclude` specs, takes one away exactly as it takes away a
+/// spellable file, so a vendored, generated or hidden directory's bytes are no fault either.
+/// Mirroring `claim_plan`, the first batch that includes (and does not exclude) an entry claims
+/// it: when `!load_purpose_takes_tests(purpose)`, a `.Test` batch reserves the entry without
+/// keeping it so a later overlapping batch cannot claim it as production code. A name no batch
+/// includes was never a module the load owed, the same as a spellable one nothing names.
+priv fn pkg_unnameable_kept(plan: ManifestPlan, unnamed: Vec<str>, purpose: LoadPurpose) -> Vec<str> {
+    if unnamed.is_empty() { return [] }
+    let takes_tests: bool = load_purpose_takes_tests(purpose)
+    let escaped_alias = pkg_escape_name(blood.host.BLOOD_SOURCE_EXT_ALIAS)
+    let out: Vec<str> = []
+    for p in unnamed {
+        // Literal backslash is escaped as \x5c, so restoring a trailing escaped alias is exact.
+        let match_p: str = if p.ends_with(escaped_alias) {
+            "${p[0u64..p.len() - escaped_alias.len()]}${blood.host.BLOOD_SOURCE_EXT_ALIAS}"
+        } else {
+            p.clone()
+        }
+        let unloaded: bool = false
+        for spec in plan.unloaded { if manifest_match(spec.spec, match_p) { unloaded = true; () } }
+        if unloaded { continue }
+        for b in plan.batches {
+            let included: bool = false
+            for spec in b.include { if manifest_match(spec.spec, match_p) { included = true; () } }
+            if !included { continue }
+            let excluded: bool = false
+            for spec in b.exclude { if manifest_match(spec.spec, match_p) { excluded = true; () } }
+            if !excluded {
+                if takes_tests || !manifest_batch_is_test(b) { out.push(p.clone()) }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The refusal a load gives an entry it cannot read: a link would load another tree's code, and a
+/// FIFO, socket or device would block the load or read something no module is.
+priv fn pkg_walk_fault(path: str, kind: std.sys.FileKind) -> WorkspaceFault {
+    let what: str = if kind is std.sys.FileKind.Symlink { "is a symbolic link" } else { "is not a regular file" }
+    WorkspaceFault.Malformed { path: path.clone(), at: "$what, and a load reads only a package's own regular files" }
+}
+
+/// Refusal reason when a checkout-relative package or module path carries a literal `\` (which
+/// POSIX allows inside filenames, but `pkg_fold_dir` and cross-platform path rules treat as a
+/// separator) or a leading Windows drive prefix (`C:`).
+priv fn pkg_invalid_rel_reason(path: str) -> Option<str> {
+    if path.contains("\\") {
+        return .Some("contains a literal backslash (`\\`); paths must use `/` separators")
+    }
+    if path_is_drive_prefix(path) {
+        return .Some("starts with a drive prefix; checkout-relative paths must not be drive-qualified")
+    }
+    .None
+}
+
+/// Refuse any selected module path containing a literal `\` or a leading Windows drive prefix
+/// (`C:`). Checked after `manifest_files` so `unloaded` and excluded paths are skipped, matching
+/// [[pkg_unnameable_kept]].
+priv fn pkg_check_selected_paths(files: Vec<ManifestFile>) fails { WorkspaceFault } {
+    let has_alias = false
+    for f in files {
+        if pkg_invalid_rel_reason(f.path) is .Some(at) {
+            fail WorkspaceFault.Malformed { path: f.path.clone(), at }
+        }
+        if f.path.ends_with(blood.host.BLOOD_SOURCE_EXT_ALIAS) { has_alias = true }
+    }
+    if !has_alias { return }
+    let stems: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for f in files {
+        if blood.host.strip_blood_source_ext(f.path) is .Some(stem) {
+            let key = stem.to_owned()
+            if stems.get_view(key) is .Some(prev) {
+                if prev != f.path {
+                    let primary = "${key}${blood.host.BLOOD_SOURCE_EXT}"
+                    let alias = "${key}${blood.host.BLOOD_SOURCE_EXT_ALIAS}"
+                    fail WorkspaceFault.Malformed {
+                        path: f.path.clone(),
+                        at: "duplicate source file: both '${primary}' and '${alias}' exist; keep one",
+                    }
+                }
+            } else {
+                stems.insert(move key, f.path.clone())
+            }
+        }
+    }
+}
+
+/// A package's module directory, spelled as a folded checkout-relative path so `PkgMeta.root`,
+/// `PackageId.of_root`, the walk, and default batch specs agree on normalized segments (`.` and
+/// trailing `/` dropped). A declared `src` is written relative to the package's own directory
+/// (`.` or none names that directory itself); the checkout itself is `""`.
+priv fn pkg_src(dir: str, declared: str) -> str {
+    let own: str = if pkg_at_root(dir) { "" } else { dir.clone() }
+    let raw: str = if pkg_at_root(declared) { own } else if own == "" { declared.clone() } else { "$own/$declared" }
+    let folded: str = pkg_fold_dir(raw)
+    if folded == "." { "" } else { folded }
+}
+
+/// `path` stripped of a package's own `src` prefix so a package living under a `tests/` parent
+/// directory is not misclassified as a test file of itself.
+priv fn pkg_rel_to_src(src: str, path: str) -> str {
+    if src != "" && path.len() > src.len() + 1u64 && path.starts_with(src) && path.byte(src.len()) == '/' {
+        path[src.len() + 1u64..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// A package's batches as the loader's plan: one pathspec per include and exclude, in file order,
+/// each read against `base` ([[pkg_spec_base]]). A package that omits `batches:` loads its
+/// production modules under `src` in a batch named after it, and — when `walked` contains any
+/// file matching [[is_test_file_path]] — splits those files into an inferred `[.Test, .Leaf]`
+/// batch so ordinary builds and external consumers skip them while test/check/lint loads stage
+/// them (and packages with zero test files never fail `NamesNothing`).
+priv fn pkg_plan(f: PkgFound, base: str, walked: [str]) -> ManifestPlan {
+    let src = pkg_src(f.dir, f.manifest.src)
+    let roots: Vec<str> = [src.clone()]
+    let name = pkg_manifest_name(f.dir)
+    let plan = ManifestPlan { name, roots }
+    plan.unloaded = pkg_specs(base, f.manifest.unloaded)
+    if f.manifest.batches.len() == 0 {
+        let spec: str = if src == "" { "*" } else { "$src/" }
+        let test_paths: Vec<str> = []
+        for p in walked {
+            if is_test_file_path(pkg_rel_to_src(src, p)) { test_paths.push(p.clone()) }
+        }
+        if test_paths.len() == 0u64 {
+            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0, implicit: true }] })
+        } else {
+            test_paths.sort()
+            let test_specs: Vec<PathSpec> = [PathSpec { spec: p.clone(), line: 0 } for p in test_paths]
+            let test_name: str = if f.manifest.name == "tests" { "tests-tests" } else { "tests" }
+            plan.batches.push(ManifestBatch { name: f.manifest.name.clone(), include: [PathSpec { spec, line: 0, implicit: true }], exclude: test_specs.clone() })
+            plan.batches.push(ManifestBatch { name: test_name, marks: [ManifestMark.Test, ManifestMark.Leaf], include: test_specs })
+        }
+    }
+    for b in f.manifest.batches {
+        plan.batches.push(ManifestBatch { name: b.name.clone(), marks: b.marks.clone(), include: pkg_specs(base, b.include), exclude: pkg_specs(base, b.exclude) })
+    }
+    plan
+}
+
+/// The root a package's pathspecs are read against: a lone package that owns the load root may wear
+/// its trailing path; a workspace member's walk already matches, so it reads them as written.
+priv fn pkg_spec_base(load_root: str, vouched: bool, dir: str) -> str {
+    if vouched || !pkg_at_root(dir) { "" } else { load_root.clone() }
+}
+
+/// Written pathspecs as the loader's, which carry no line: a `package.blood` names no line.
+priv fn pkg_specs(base: str, specs: Vec<str>) -> Vec<PathSpec> {
+    [PathSpec { spec: pkg_spec_at(base, s), line: 0 } for s in specs]
+}
+
+/// Byte offset past repeated leading `./` and `/` separators in `spec[from..]`, so stripping a
+/// relative prefix never turns `.//a` or `pkg/http//a` into a rooted `/a` spec.
+priv fn pkg_rel_prefix_start(spec: str, from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = spec.len()
+    while i < n {
+        if spec.byte(i) == '/' {
+            i = i + 1u64
+        } else if i + 1u64 < n && spec.byte(i) == '.' && spec.byte(i + 1u64) == '/' {
+            i = i + 2u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// One spec as the walk under `base` reads it: the longest tail of the load root that it opens with
+/// drops once, so `pkg/http/*.blood` never reads `pkg/http/pkg/http/...`. A `./` spec is already
+/// the package's own, repeated leading `./` and `/` separators after a stripped prefix are dropped,
+/// and an absolute, drive-prefixed, or climbing root/spec is left as written ([[pkg_home_of]]
+/// refuses it).
+priv fn pkg_spec_at(base: str, spec: str) -> str {
+    if spec.starts_with("./") { return spec[pkg_rel_prefix_start(spec, 2u64)..spec.len()].clone() }
+    if path_is_abs(spec) || path_is_drive_prefix(spec) { return spec.clone() }
+    let cut: u64 = 0u64
+    if base.len() > 0u64 && spec.len() > 1u64 && !base.contains("..") {
+        for i in 1u64..spec.len() {
+            if i > base.len() { break }
+            if spec.byte(i) != '/' { continue }
+            let tail = spec[0u64..i]
+            let hit: bool = base == tail || (base.len() > i && base.ends_with(tail) && base.byte(base.len() - i - 1u64) == '/')
+            if hit { cut = i + 1u64 }
+        }
+    }
+    if cut == 0u64 { spec.clone() } else { spec[pkg_rel_prefix_start(spec, cut)..spec.len()].clone() }
+}
+
+/// The largest file `package.blood`, `workspace.blood` or `package.lock` may be: all three are
+/// small, so a sparse multi-GiB manifest is refused before its `st_size` sizes a read buffer.
+pub const PKG_MANIFEST_MAX_BYTES: u64 = 16_777_216
+
+/// The package that holds `path`: the one whose module directory is the longest prefix of it,
+/// the checkout's own package last. A leading `./` (plus repeated `./` and `/` after it) is
+/// stripped via [[pkg_rel_prefix_start]] so ownership checks agree with [[pkg_spec_at]]. None when
+/// `path` is rooted, drive-prefixed, climbs, or no package's modules reach it.
+priv fn pkg_home_of(found: Vec<PkgFound>, path: str) -> Option<u64> {
+    let start: u64 = if path.starts_with("./") { pkg_rel_prefix_start(path, 2u64) } else { 0u64 }
+    let norm = path[start..path.len()]
+    if pkg_member_escapes(norm) { return .None }
+    let best: Option<u64> = Option<u64>.None
+    let best_len: u64 = 0
+    for i in 0..found.len() {
+        let src = pkg_src(found[i].dir, found[i].manifest.src)
+        let holds = src == "" || norm == src || norm.starts_with("$src/")
+        if holds && (best is .None || src.len() > best_len) {
+            best = Option<u64>.Some(i)
+            best_len = src.len()
+        }
+    }
+    best
+}
+
+/// `rel` joined under `dir` with `.` and `..` steps folded away, so `pkg/app` and `../ui` name `pkg/ui`.
+priv fn pkg_join(dir: str, rel: str) -> str {
+    let whole: str = if path_is_abs(rel) || pkg_at_root(dir) { rel.clone() } else { "$dir/$rel" }
+    let folded = pkg_fold_dir(whole)
+    if folded == "." { "" } else { folded }
+}
+
+/// Whether a `Dep { path }` edge stays inside the workspace (no POSIX/Windows absolute path,
+/// drive prefix, rooted backslash, UNC prefix, or escape above the checkout root).
+priv fn pkg_dep_path_confined(from: str, path: str) -> Option<str> {
+    if path_is_abs(path) || path_is_drive_prefix(path) || path_is_unc(path) { return Option<str>.None }
+    let want = pkg_join(from, path)
+    if want == ".." || want.starts_with("../") { return Option<str>.None }
+    Option<str>.Some(want)
+}
+
+/// The member a dependency edge names: by its `path` when it writes one, else by package name.
+priv fn pkg_dep_index(found: Vec<PkgFound>, from: str, d: DepSpec) -> Option<u64> {
+    match d.source {
+        DepSource.Path { path } => {
+            let .Some(want) = pkg_dep_path_confined(from, path) else { return Option<u64>.None }
+            for i in 0..found.len() {
+                if pkg_join(found[i].dir, ".") == want { return Option<u64>.Some(i) }
+            }
+            Option<u64>.None
+        }
+        _ => {
+            for i in 0..found.len() {
+                if found[i].manifest.name == d.name { return Option<u64>.Some(i) }
+            }
+            Option<u64>.None
+        }
+    }
+}
+
+/// A path a package at `dir` wrote, as the build reads it: under the checkout at `root`, which
+/// `.` leaves checkout-relative. `pkg_link_ok` confined `p` to the package when it was read, so
+/// the join never leaves `dir`.
+priv fn pkg_link_path(root: str, dir: str, p: str) -> str {
+    let rel = pkg_join(dir, p)
+    if rel == "" { return if root == "" { "." } else { root.clone() } }
+    if root == "." || root == "" { rel } else { join_root_rel(root, rel) }
+}
+
+/// One flag as the build reads it: a relative `-I`/`-L` path is the declaring package's (`-Ivendor`
+/// in `pkg/ui` is `pkg/ui/vendor`), never the consumer's working directory.
+priv fn pkg_flag_at(root: str, dir: str, flag: str) -> str {
+    let prefix: str = if flag.starts_with("-I") { "-I" } else if flag.starts_with("-L") { "-L" } else { "" }
+    if prefix == "" || flag.len() <= 2 { return flag.clone() }
+    let val = flag[2u64..flag.len()].clone()
+    if path_is_abs(val) { return flag.clone() }
+    "$prefix${pkg_link_path(root, dir, val)}"
+}

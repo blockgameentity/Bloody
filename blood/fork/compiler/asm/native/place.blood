@@ -1,0 +1,333 @@
+/// Place addressing, copy-on-write preparation, and aggregate or enum
+/// construction for the shared native backend.
+namespace compiler
+
+/// Address calculation has a small fixed footprint: Ptr is the cursor,
+/// Acc and Tmp are the bounds operands and A3 the sequence length. No
+/// implicit calls. Walks that may first require copy-on-write are prepared
+/// separately, before any live machine argument is committed.
+fn NativeCode.offset(mut c: NativeCode, b: NativeBody, ty: u32, vi: Option<u32>, i: u64) -> i32 fails { NativeGap } {
+    let off = if vi is .Some(v) {
+        variant_field_offset(b.m, mut c.memo, ty, v, i) ?? fail NativeGap.Layout(ty)
+    } else if b.m.types[ty.to_u64()] is .Array { elem, len } && i < len.to_u64() { c.size(b, elem)? * i }
+    else { field_offset(b.m, mut c.memo, ty, i) ?? fail NativeGap.Layout(ty) }
+    if off > 0x7fff_ffff { fail NativeGap.Place(.FieldDisplacement) }
+    off.to_i32()
+}
+fn NativeCode.variant(mut c: NativeCode, b: NativeBody, ty: u32, vi: u32, fi: u64) fails { NativeGap } {
+    let .Enum { def } = b.m.types[ty.to_u64()] else { fail NativeGap.Layout(ty) }
+    let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+    let ed = b.m.enums[row.to_u64()]
+    let off = c.offset(b, ty, .Some(vi), fi)?.to_u64()
+    if is_cell(ed, b.m, vi) {
+        let layout = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+        let voff = enum_variant_payload_offset(b.m, mut c.memo, def, vi) ?? fail NativeGap.Layout(ty)
+        if (!(layout.encoding is .Tagged) && !is_cell_niche(b.m, c.memo, def, layout)) || off < voff { fail NativeGap.Place(.CellPointer) }
+        c.ld(.Ptr, .Ptr, voff.to_i32())
+        off = off - voff
+    }
+    if off > 0x7fff_ffff { fail NativeGap.Frame(.CellFieldDisplacement) }
+    if off > 0 { c.addr(.Ptr, .Ptr, off.to_i32()) }
+}
+fn NativeCode.place(mut c: NativeCode, b: NativeBody, p: BirPlace) fails { NativeGap } {
+    c.place_with(b, p, false)?
+}
+fn NativeCode.place_with(mut c: NativeCode, b: NativeBody, p: BirPlace, buf_checked: bool) fails { NativeGap } {
+    if p.root.to_u64() >= b.f.slots.len() { fail NativeGap.Place(.RootNotASlot) }
+    let ty = b.f.slots[p.root.to_u64()].ty
+    c.slot_addr(b, .Ptr, p.root)
+    for step in p.projections {
+        match step {
+            .Field { field_idx, .. } => {
+                let off = c.offset(b, ty, .None, field_idx)?
+                if off != 0 { c.addr(.Ptr, .Ptr, off) }
+            }
+            .UnionField { .. } => ()
+            .Variant { variant_idx, field_idx, .. } => c.variant(b, ty, variant_idx, field_idx)?
+            .Index { index, bounds, .. } => {
+                let cell = match b.m.types[ty.to_u64()] {
+                    .View { elem } | .Mut { elem } if view_is_pair(b.m, elem) => elem
+                    _ => ty
+                }
+                let stride = match b.m.types[cell.to_u64()] {
+                    .Array { elem, .. } | .Slice { elem } | .Buf { elem } => c.size(b, elem)?
+                    .Str => 1u64
+                    _ => fail NativeGap.Place(.NotASequence)
+                }
+                c.sequence_at(b, ty)?
+                let check = if buf_checked && b.m.types[ty.to_u64()] is .Buf { Bounds.Proved } else { bounds }
+                c.element(b, index, check, 1, stride)?
+            }
+            .Deref { elem_ty, .. } => {
+                if view_is_pair(b.m, elem_ty) { continue }
+                c.ld(.Ptr, .Ptr, 0)
+            }
+        }
+        ty = proj_ty(step)
+    }
+}
+fn NativeCode.load_place(mut c: NativeCode, b: NativeBody, dst: u32, p: BirPlace) fails { NativeGap } {
+    c.place(b, p)?
+    if native_deref_str(b.m, p) && b.m.types[b.ty(dst).to_u64()] is .Str {
+        c.parts(false)
+        c.borrowed(.Fp, b.reg(dst))
+    } else { c.copy_from(b, dst, .Ptr, 0)? }
+}
+fn NativeCode.lend(mut c: NativeCode, b: NativeBody, dst: u32, p: BirPlace) fails { NativeGap } {
+    match b.m.types[b.ty(dst).to_u64()] {
+        .View { elem } | .Mut { elem } => if view_is_pair(b.m, elem) {
+            c.sequence(b, p)?
+            c.pair(.Fp, b.reg(dst))
+        } else { c.place(b, p)?; c.put(b, dst, .Ptr)? }
+        _ => fail NativeGap.Place(.LendDestination)
+    }
+}
+priv fn NativeCode.swap_chunk(mut c: NativeCode, off: i32, width: u64) requires width == 1 || width == 2 || width == 4 || width == 8 {
+    c.read(.Acc, .Ptr, off, width)
+    c.read(.Tmp, .A0, off, width)
+    c.write(.Ptr, off, .Tmp, width)
+    c.write(.A0, off, .Acc, width)
+}
+fn NativeCode.exchange(mut c: NativeCode, b: NativeBody, lhs: BirPlace, rhs: BirPlace) fails { NativeGap } {
+    let n = c.size(b, place_ty(b.f, lhs))?
+    if c.size(b, place_ty(b.f, rhs))? != n { fail NativeGap.Place(.SwapSize) }
+    c.place(b, lhs)?
+    c.mov(.A0, .Ptr)
+    c.place(b, rhs)?
+    if n == 0 { return }
+    if n == 1 || n == 2 || n == 4 || n == 8 {
+        c.swap_chunk(0, n)
+        return
+    }
+    if n > 8 {
+        c.imm(.A3, n / 8)
+        let again = c.label()
+        c.bind(again)
+        c.swap_chunk(0, 8)
+        c.addr(.Ptr, .Ptr, 8)
+        c.addr(.A0, .A0, 8)
+        c.addr(.A3, .A3, -1)
+        c.zero_flags(.A3)
+        c.branch(.Ne, again)
+    }
+    let off = 0i32
+    for w in [4u64, 2, 1] {
+        if (n & w) != 0 {
+            c.swap_chunk(off, w)
+            off += w.to_i32()
+        }
+    }
+}
+
+/// Static literals are immutable even when reached through a writable
+/// slot. Resolve from the outside in; an invalid subscript traps first.
+fn NativeCode.cow(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
+    if !b.sites.glue.contains(ty) { fail NativeGap.Ownership(.MissingBufferGlue) }
+    c.mov(.A2, .A1)
+    c.site(b.sites, .A3)
+    c.glue(b, ty, "buf_cow")
+}
+fn NativeCode.writable(mut c: NativeCode, b: NativeBody, place: BirPlace) fails { NativeGap } {
+    let ty = place_ty(b.f, place)
+    if !(b.m.types[ty.to_u64()] is .Buf) { return }
+    let done = c.label()
+    c.place(b, place)?
+    c.ld(.Acc, .Ptr, 16)
+    c.zero_flags(.Acc)
+    c.branch(.Ne, done)
+    c.ld(.A1, .Ptr, 8)
+    c.zero_flags(.A1)
+    c.branch(.Eq, done)
+    c.mov(.A0, .Ptr)
+    c.cow(b, ty)?
+    c.bind(done)
+}
+priv fn NativeCode.writable_path(mut c: NativeCode, b: NativeBody, place: BirPlace) fails { NativeGap } {
+    let prefix = BirPlace { root: place.root, projections: [] }
+    for p in place.projections {
+        if p is .Index { index, bounds, .. } && b.m.types[place_ty(b.f, prefix).to_u64()] is .Buf {
+            if !(bounds is .Proved) { c.check_bounds(b, prefix, index)? }
+            c.writable(b, prefix)?
+        }
+        prefix.projections.push(p)
+    }
+}
+/// Complete all preparatory calls before populating argument registers.
+fn NativeCode.prepare(mut c: NativeCode, b: NativeBody, inst: BirInst) fails { NativeGap } {
+    if inst.ownership is .Some(row) {
+        match row {
+            .Fill { access, .. } | .Replace { access, .. } | .Take { access, .. }
+            | .Drop { access, .. } | .Lend { access, kind: .Mut, .. } | .BeginEdit { access, .. } =>
+                c.writable_path(b, access_place(access))?
+            _ => ()
+        }
+        return
+    }
+    match inst.op {
+        .StorePlace { place, .. } | .StrPush { place, .. } | .BufSet { place, .. } | .BufPush { place, .. }
+        | .BufPushWithinCap { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } | .BufDropFrom { place, .. } | .BufCopyBytes { place, .. }
+        | .BufGrowU8 { place, .. } | .VolatileZero { place } =>
+            c.writable_path(b, place)?
+        // Match LLVM (`llvm_places/ops.blood`): read-only `.View` borrows must not COW a static
+        // `cap == 0` buffer path (only `.Mut` lends require writable parents). `c.place` still runs
+        // bounds checks on `.Index` projections.
+        .LendPlace { dst, place } if b.m.types[b.ty(dst).to_u64()] is .Mut =>
+            c.writable_path(b, place)?
+        .BufSlice { place, writable: true, .. } | .StoreLe { place, .. } => {
+            c.writable_path(b, place)?
+            c.writable(b, place)?
+        }
+        .SwapPlaces { a: lhs, b: rhs } => {
+            c.writable_path(b, lhs)?
+            c.writable_path(b, rhs)?
+        }
+        .Call { args, .. } | .CCall { args, .. } | .CallFn { args, .. } => for arg in args {
+            if arg is .ByPlace { place, convention: .Inout } {
+                c.writable_path(b, place)?
+                if inst.op is .CCall { c.writable(b, place)? }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The byte layout is the ABI memo's. Do not synthesize offsets by adding
+/// sizes: explicit field alignments, tagged payloads and niches differ.
+fn NativeCode.fields(mut c: NativeCode, b: NativeBody, dst: u32, vi: Option<u32>, fields: Vec<u32>) fails { NativeGap } {
+    let ty = b.ty(dst)
+    c.reg_addr(b, .Ptr, dst)
+    for i in 0..fields.len() {
+        let off = c.offset(b, ty, vi, i)?
+        c.copy_to(b, .Ptr, off, fields[i])?
+    }
+}
+fn NativeCode.record(mut c: NativeCode, b: NativeBody, dst: u32, fields: Vec<u32>) fails { NativeGap } {
+    let ty = b.ty(dst)
+    let count = match b.m.types[ty.to_u64()] {
+        .Struct { def } => {
+            let row = memo_struct_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+            let sdef = b.m.structs[row.to_u64()]
+            if sdef.repr is BirRepr.Union {
+                if fields.len() != 1 || fields[0].to_u64() >= b.f.reg_types.len() { fail NativeGap.Layout(ty) }
+                let src = fields[0]
+                if c.bytes(b, src)? > c.bytes(b, dst)? { fail NativeGap.Layout(ty) }
+                c.clear_reg(b, dst)
+                c.reg_addr(b, .Ptr, dst)
+                c.copy_to(b, .Ptr, 0, src)?
+                return
+            }
+            sdef.fields.len()
+        }
+        .Tuple { items } => items.len()
+        .Array { len, .. } => len.to_u64()
+        _ => fail NativeGap.Layout(ty)
+    }
+    if count != fields.len() { fail NativeGap.Layout(ty) }
+    c.clear_reg(b, dst)
+    c.fields(b, dst, .None, fields)?
+}
+fn NativeCode.repeat(mut c: NativeCode, b: NativeBody, dst: u32, ty: u32, len: u32, elem: u32) fails { NativeGap } {
+    let size = c.size(b, ty)?
+    if size > 0x7fff_ffff || size * len.to_u64() > c.bytes(b, dst)? { fail NativeGap.Layout(ty) }
+    if len == 0 || size == 0 { c.clear_reg(b, dst); return }
+    c.reg_addr(b, .Ptr, dst)
+    c.reg_addr(b, .A1, elem)
+    c.imm(.A2, len.to_u64())
+    let top = c.label()
+    c.bind(top)
+    c.copy_bytes(.Ptr, 0, .A1, 0, size)
+    c.addr(.Ptr, .Ptr, size.to_i32())
+    c.addr(.A2, .A2, -1)
+    c.zero_flags(.A2)
+    c.branch(.Ne, top)
+}
+fn NativeCode.make_enum_tag(mut c: NativeCode, b: NativeBody, dst: u32, def: u32, vi: u32, expected_fields: u64) fails { NativeGap } {
+    let ty = b.ty(dst)
+    let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+    let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+    let e = b.m.enums[row.to_u64()]
+    if vi.to_u64() >= e.variants.len() || expected_fields != e.variants[vi.to_u64()].fields.len() { fail NativeGap.Layout(ty) }
+    if is_cell(e, b.m, vi) { fail NativeGap.Place(.RecursiveCellConstruction) }
+    c.clear_reg(b, dst)
+    c.reg_addr(b, .Ptr, dst)
+    match l.encoding {
+        .Uninhabited => fail NativeGap.Layout(ty)
+        .Niche { niche } => if vi != niche.dataful_variant {
+            let raw = encoded_unit(l, vi) ?? fail NativeGap.Layout(ty)
+            c.imm(.Acc, raw)
+            c.write(.Ptr, niche.offset.to_i32(), .Acc, l.tag_size)
+        }
+        .Fieldless | .Tagged => {
+            c.imm(.Acc, vi.to_u64())
+            c.write(.Ptr, 0, .Acc, l.tag_size)
+        }
+    }
+}
+fn NativeCode.make_enum(mut c: NativeCode, b: NativeBody, dst: u32, def: u32, vi: u32, fields: Vec<u32>) fails { NativeGap } {
+    c.make_enum_tag(b, dst, def, vi, fields.len())?
+    // A shared niche can carry a field even in the sentinel variant.
+    c.fields(b, dst, .Some(vi), fields)?
+}
+fn NativeCode.tag(mut c: NativeCode, b: NativeBody, dst: u32, def: u32) fails { NativeGap } {
+    let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(b.ty(dst))
+    if l.encoding is .Uninhabited { fail NativeGap.Place(.UninhabitedEnum) }
+    c.read(.Acc, .Ptr, niche_offset(l).to_i32(), l.tag_size)
+    if l.encoding is .Niche { niche } {
+        let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(b.ty(dst))
+        let n = b.m.enums[row.to_u64()].variants.len()
+        // Read and compare *unsigned* raw bits, including narrow signed tags. Each unit value is
+        // matched exactly (`.Eq`), so a niche at 0, in a gap or wrapping past the top never takes
+        // a payload word for a unit.
+        c.imm(.A3, niche.dataful_variant.to_u64())
+        for i in 0..n {
+            if encoded_unit(l, i.to_u32()) is .Some(raw) {
+                c.imm(.Tmp, raw)
+                c.imm(.A2, i)
+                c.cmp(.Acc, .Tmp)
+                c.take_if(.Eq, .A3, .A2)
+            }
+        }
+        c.put(b, dst, .A3)?
+    } else { c.canon(.Acc, l.tag); c.put(b, dst, .Acc)? }
+}
+fn NativeCode.construct(mut c: NativeCode, b: NativeBody, dst: u32, def: u32, vi: u32, fields: Vec<u32>) fails { NativeGap } {
+    let ty = b.ty(dst)
+    let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+    let plan = variant_plan(b.m, mut c.memo, def, vi) ?? fail NativeGap.Layout(ty)
+    let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+    let cell_niche = is_cell_niche(b.m, c.memo, def, l)
+    if (!(l.encoding is .Tagged) && !cell_niche) || !is_cell(b.m.enums[row.to_u64()], b.m, vi) || fields.len() != plan.offsets.len() {
+        fail NativeGap.Place(.CellVariant)
+    }
+    let align = if plan.total.align > 1 { plan.total.align } else { 1u64 }
+    c.clear_reg(b, dst)
+    c.alloc_cell(b, plan.total.size, align)?
+    c.reg_addr(b, .Ptr, dst)
+    if !cell_niche {
+        c.imm(.Tmp, vi.to_u64())
+        c.write(.Ptr, 0, .Tmp, l.tag_size)
+    }
+    let voff = if cell_niche { 0u64 } else { enum_variant_payload_offset(b.m, mut c.memo, def, vi) ?? fail NativeGap.Layout(ty) }
+    let ret = c.result()
+    c.st(.Ptr, voff.to_i32(), ret)
+    c.fill_cell(b, dst, voff.to_i32(), 0u64, plan, fields)?
+}
+fn NativeCode.take_field(mut c: NativeCode, b: NativeBody, dst: u32, owner: u32, def: u32, vi: u32, fi: u64) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.RecursiveFieldRuntime) }
+    let ty = b.ty(dst)
+    let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+    let plan = variant_plan(b.m, mut c.memo, def, vi) ?? fail NativeGap.Layout(ty)
+    let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+    let cell_niche = is_cell_niche(b.m, c.memo, def, l)
+    if (!(l.encoding is .Tagged) && !cell_niche) || !is_cell(b.m.enums[row.to_u64()], b.m, vi) { fail NativeGap.Place(.CellVariant) }
+    if fi >= plan.offsets.len() { fail NativeGap.Place(.CellFieldIndex) }
+    let off = plan.offsets[fi]
+    if off > 0x7fff_ffff { fail NativeGap.Place(.CellDisplacement) }
+    let voff = if cell_niche { 0u64 } else { enum_variant_payload_offset(b.m, mut c.memo, def, vi) ?? fail NativeGap.Layout(ty) }
+    c.slot_addr(b, .Ptr, owner)
+    c.ld(.Ptr, .Ptr, voff.to_i32())
+    c.copy_from(b, dst, .Ptr, off.to_i32())?
+    if !b.sites.glue.contains(ty) { return }
+    let n = c.size(b, ty)?
+    c.zero(.Ptr, off.to_i32(), n)
+}

@@ -1,0 +1,349 @@
+/// Value, SQLSTATE error, transaction mode, and placeholder conversions between `pkg/sql` and `pkg/pg`.
+namespace sql.pg
+
+/// Maximum parameter count accepted by `pkg/pg`'s extended-query wire encoder (signed 16-bit max).
+/// Matches `sql.Dialect.Postgres.caps().max_bind_params` (32,767 until `pkg/pg` widens to `u16`).
+priv const MAX_PARAMS: u64 = sql.Dialect.Postgres.caps().max_bind_params
+
+/// Map a PostgreSQL 5-character SQLSTATE code and optional 1-based `position` (`0` when absent)
+/// onto the uniform `sql.Error` taxonomy.
+///
+/// Full SQLSTATE codes and server diagnostic fields (`message`, `detail`, `hint`, `constraint`,
+/// `table`, `column`, `schema`) remain available via `Pg.last_server_error` because
+/// `sql.Error` is a payload-free `Copy` enum.
+priv fn map_sqlstate(code: str, position: u32) -> sql.Error {
+    let cb: [u8] = code
+    if cb.len < 2u64 { return .Internal }
+    let pfx: u16 = std.bytes.load_u16_le(cb, 0u64)
+    match pfx {
+        0x3332u16 => if code == "23505" { .UniqueViolation }
+            else if code == "23503" { .ForeignKeyViolation }
+            else { .Constraint },
+        0x3034u16 => if code == "40001" || code == "40P01" { .Busy } else { .Transaction },
+        0x3535u16 => if code == "55P03" { .Busy } else { .Internal },
+        0x3735u16 => if code == "57014" { .Timeout }
+            else if code == "57P01" || code == "57P02" || code == "57P03" { .Connection }
+            else { .Internal },
+        0x3234u16 => if code == "42601" {
+            let at: u64 = if position > 0u32 { (position - 1u32).to_u64() } else { 0u64 }
+            .Syntax { at }
+        } else { .Usage },
+        0x3335u16 => if code == "53300" { .Busy } else { .Internal },
+        0x3830u16 | 0x3832u16 => .Connection,
+        0x3532u16 => .Transaction,
+        0x3232u16 => .Decode,
+        0x4130u16 => .Usage,
+        _ => .Internal,
+    }
+}
+
+/// Map a `pg.ServerError` onto `sql.Error` via its SQLSTATE code and position.
+priv fn map_server_error(srv: pg.ServerError) -> sql.Error {
+    if srv.is_unique() { return .UniqueViolation }
+    if srv.is_foreign_key() { return .ForeignKeyViolation }
+    if srv.is_not_null() || srv.is_check() { return .Constraint }
+    if srv.is_serialization_failure() || srv.is_deadlock() { return .Busy }
+    if srv.is_invalid_password() { return .Connection }
+    map_sqlstate(srv.code, srv.position)
+}
+
+priv fn is_timeout_text(msg: str) -> bool {
+    msg.contains("timed out") || msg.contains("TimedOut")
+}
+
+/// Map a `pg.Error` onto the uniform `sql.Error` taxonomy.
+priv fn map_pg_error(e: pg.Error) -> sql.Error {
+    match e {
+        .Config(_) => .Usage,
+        .Io(msg) => if is_timeout_text(msg) { .Timeout } else { .Connection },
+        .Protocol(_) => .Internal,
+        .Auth(_) => .Connection,
+        .Tls(msg) => if is_timeout_text(msg) { .Timeout } else { .Connection },
+        .Server(srv) => map_server_error(srv),
+        .Codec(_) => .Decode,
+        .Closed => .Connection,
+        .Unsupported(_) => .Usage,
+    }
+}
+
+/// Map `sql.TxMode` to a PostgreSQL `BEGIN` statement.
+///
+/// PostgreSQL has no eager write-lock `BEGIN IMMEDIATE` mode; `Immediate` starts a standard
+/// `READ COMMITTED` read-write transaction, `Exclusive` starts `SERIALIZABLE`, and `ReadOnly`
+/// starts `READ COMMITTED READ ONLY`. For explicit PostgreSQL isolation or `DEFERRABLE` options,
+/// use `Pg.begin_with`.
+priv fn tx_begin_sql(mode: sql.TxMode) -> str {
+    match mode {
+        .Deferred => "BEGIN",
+        .Immediate => pg.format_begin_sql(pg.TxOptions { isolation: .ReadCommitted, read_only: false }),
+        .Exclusive => pg.format_begin_sql(pg.TxOptions { isolation: .Serializable, read_only: false }),
+        .ReadOnly => pg.format_begin_sql(pg.TxOptions { isolation: .ReadCommitted, read_only: true }),
+    }
+}
+
+priv fn contains_qmark(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    std.bytes.find_byte(bs, 0u64, n, '?') < n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_pg_sql_special(bs: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    if n >= 32u64 {
+        let vq = std.simd.u8x32.splat('\'')
+        let vd = std.simd.u8x32.splat('"')
+        let vm = std.simd.u8x32.splat('-')
+        let vs = std.simd.u8x32.splat('/')
+        let vdl = std.simd.u8x32.splat('$')
+        let vqm = std.simd.u8x32.splat('?')
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v = std.simd.u8x32.load(bs, i)
+            let m: u32 = (((v == vq) | (v == vd))
+                | ((v == vm) | (v == vs))
+                | ((v == vdl) | (v == vqm))).bitmask()
+            if m != 0u32 { return i + m.to_u64().trailing_zeros() }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '\'' || b == '"' || b == '-' || b == '/' || b == '$' || b == '?' { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Rewrite unquoted `?` (and numbered `?1`, `?2`, ...) placeholders outside string literals
+/// (`'...'`, PostgreSQL `E'...'`), double-quoted identifiers (`"..."`), `$tag$...$tag$`
+/// dollar-quoted literals, `--` line comments, and nested `/* ... */` block comments into
+/// PostgreSQL positional parameters `$1`, `$2`, ...
+///
+/// Follows the `pkg/sql` contract: if `src` already contains any unquoted positional `$1`..`$N`
+/// placeholder outside literals and comments (or contains no `?` byte at all), it is returned
+/// unchanged so PostgreSQL JSONB `?` / `?|` / `?&` operators in `$N` queries stay intact.
+/// Fails with `sql.Error.Syntax { at }` on unterminated literals/comments and `sql.Error.Usage` on
+/// `?0` or numeric overflow.
+priv fn translate_placeholders(src: str) -> str fails { sql.Error } {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    if !contains_qmark(bs) {
+        return src.clone()
+    }
+    // Single lexical pass: validate all literals/comments first (preserving Syntax-before-Usage
+    // and `$N`-passthrough precedence) and record unquoted `?` offsets in `q_pos`.
+    let has_dollar: bool = false
+    let q_pos: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        i = find_pg_sql_special(bs, i, n)
+        if i >= n { break }
+        let b: u8 = bs[i]
+        if b == '?' {
+            if !has_dollar { q_pos.push(i) }
+            i += 1u64
+        } else {
+            let end: u64 = sql.internal.skip_sql_span(src, i, .Postgres)?
+            if end > i {
+                i = end
+            } else {
+                if b == '$' && sql.internal.can_start_dollar_token(src, i) && i + 1u64 < n && bs[i + 1u64] >= '1' && bs[i + 1u64] <= '9' {
+                    has_dollar = true
+                }
+                i += 1u64
+            }
+        }
+    }
+    if has_dollar || q_pos.len() == 0u64 {
+        return src.clone()
+    }
+    // Rewrite only the recorded unquoted `?` / `?N` offsets without re-scanning literals/comments.
+    let out: str = std.text.with_capacity(n + q_pos.len() * 2u64)
+    let seg_start: u64 = 0u64
+    let next_idx: u64 = 1u64
+    for j in q_pos {
+        if j > seg_start {
+            out.push(src[seg_start..j])
+        }
+        if j + 1u64 < n && std.text.is_ascii_digit(bs[j + 1u64]) {
+            let dstart: u64 = j + 1u64
+            let dend: u64 = dstart
+            while dend < n && std.text.is_ascii_digit(bs[dend]) {
+                dend += 1u64
+            }
+            let num: u64 = try {
+                std.num.parse_u64(src[dstart..dend])?
+            } catch {
+                std.Malformed { .. } => fail sql.Error.Usage,
+                std.Overflow { .. } => fail sql.Error.Usage,
+            }
+            if num == 0u64 || num > MAX_PARAMS {
+                fail sql.Error.Usage
+            }
+            if num >= next_idx {
+                next_idx = num + 1u64
+            }
+            out.push("$")
+            std.text.push_u64(mut out, num)
+            seg_start = dend
+        } else {
+            if next_idx > MAX_PARAMS {
+                fail sql.Error.Usage
+            }
+            out.push("$")
+            std.text.push_u64(mut out, next_idx)
+            next_idx += 1u64
+            seg_start = j + 1u64
+        }
+    }
+    if seg_start < n {
+        out.push(src[seg_start..n])
+    }
+    out
+}
+
+/// Rewrite `src` only when `params` is non-empty, leaving parameterless SQL (including JSONB
+/// `?` / `?|` / `?&` operators without bind arguments) untouched.
+priv fn prepare_sql_for_pg(src: str, param_count: u64) -> str fails { sql.Error } {
+    if param_count == 0u64 {
+        return src.clone()
+    }
+    translate_placeholders(src)?
+}
+
+priv fn format_f64_pg(f: f64) -> str {
+    let s: str = std.text.show(f)
+    if s == "nan" || s == "-nan" || s == "NaN" { return "NaN" }
+    if s == "inf" || s == "+inf" || s == "Infinity" { return "Infinity" }
+    if s == "-inf" || s == "-Infinity" { return "-Infinity" }
+    s
+}
+
+/// Convert an application-level `sql.Val` to a `pg.Param`.
+///
+/// - `Text` uses `pg.UNSPECIFIED` OID (via `pg.Param.text`) so PostgreSQL infers `text`,
+///   `varchar`, `uuid`, `jsonb`, `numeric`, `timestamptz`, `date`, and enums naturally.
+/// - `Bytes` encodes in PostgreSQL hex `bytea` text format (`\x...`) tagged with `pg.BYTEA`.
+/// - `Ext` is forwarded verbatim when `dialect == sql.Dialect.Postgres`, and rejected with
+///   `sql.Error.Usage` for any other dialect.
+priv fn val_to_pg_param(v: sql.Val) -> pg.Param fails { sql.Error } {
+    match v {
+        sql.Val.Null => pg.Param.null(),
+        sql.Val.Bool(b) => pg.Param.ext(pg.BOOL, false, .Some(std.bytes.of_str(pg.encode_bool(b)))),
+        sql.Val.Int(i) => pg.Param.ext(pg.INT8, false, .Some(std.bytes.of_str(std.text.show(i)))),
+        sql.Val.Real(f) => pg.Param.ext(pg.FLOAT8, false, .Some(std.bytes.of_str(format_f64_pg(f)))),
+        sql.Val.Text(s) => pg.Param.text(s),
+        sql.Val.Bytes(b) => pg.Param.ext(pg.BYTEA, false, .Some(std.bytes.of_str(pg.encode_bytea_hex(b.view_of())))),
+        sql.Val.Ext { dialect, tag, binary, bytes } => {
+            if dialect != sql.Dialect.Postgres {
+                fail sql.Error.Usage
+            }
+            pg.Param.ext(tag, binary, .Some(bytes.clone()))
+        }
+    }
+}
+
+/// Convert a slice of `sql.Val` parameters into `Vec<pg.Param>`, checking `MAX_PARAMS`.
+/// Fails with `sql.Error.Usage` when `params.len() > MAX_PARAMS` (32,767).
+priv fn vals_to_pg_params(params: [sql.Val]) -> Vec<pg.Param> fails { sql.Error } {
+    let n: u64 = params.len()
+    if n > MAX_PARAMS {
+        fail sql.Error.Usage
+    }
+    let out: Vec<pg.Param> = Vec.with_capacity<pg.Param>(n)
+    for i in 0u64..n {
+        out.push(val_to_pg_param(params[i])?)
+    }
+    out
+}
+
+/// Decode one PostgreSQL result cell described by `field` into a `sql.Val`.
+///
+/// Text-format columns (`format == 0`) map `BOOL` -> `Bool`, `INT2`/`INT4`/`INT8`/`OID` -> `Int`,
+/// `FLOAT4`/`FLOAT8` -> `Real`, `BYTEA` -> `Bytes` (hex `\x...` or octal/text), and all other OIDs (including
+/// `TEXT`, `VARCHAR`, `JSON`, `JSONB`, `UUID`, `NUMERIC`, temporal, array, range, and enum types)
+/// -> UTF-8-validated `Text` so `@derive(sql.Row)` and `pkg/pg` parsers interoperate directly.
+/// Binary-format columns (`format == 1`) decode `BYTEA` -> `Bytes` and other OIDs ->
+/// `Val.Ext { dialect: .Postgres, tag: field.type_oid, binary: true, bytes }`.
+priv fn pg_cell_to_val(field: pg.FieldDesc, move cell: Option<Vec<u8>>) -> sql.Val fails { sql.Error } {
+    let raw: Vec<u8> = match move cell {
+        .None => return .Null,
+        .Some(b) => b,
+    }
+    if field.format == 1u16 {
+        if field.type_oid == pg.BYTEA {
+            return .Bytes(move raw)
+        }
+        return .Ext { dialect: .Postgres, tag: field.type_oid, binary: true, bytes: move raw }
+    }
+    if field.format != 0u16 {
+        fail sql.Error.Decode
+    }
+    let s: str = try {
+        std.Vec.into_str(move raw)?
+    } catch {
+        std.Malformed { .. } => fail sql.Error.Decode
+    }
+    let oid: u32 = field.type_oid
+    if oid == pg.BOOL {
+        let b: bool = try { pg.decode_bool(s)? } catch { e => fail map_pg_error(e) }
+        return .Bool(b)
+    }
+    if oid == pg.INT2 {
+        let v: i16 = try { pg.decode_i16(s)? } catch { e => fail map_pg_error(e) }
+        return .Int(v.to_i64())
+    }
+    if oid == pg.INT4 {
+        let v: i32 = try { pg.decode_i32(s)? } catch { e => fail map_pg_error(e) }
+        return .Int(v.to_i64())
+    }
+    if oid == pg.INT8 {
+        let v: i64 = try { pg.decode_i64(s)? } catch { e => fail map_pg_error(e) }
+        return .Int(v)
+    }
+    if oid == pg.OID {
+        let v: u32 = try { std.num.parse_u32(s)? } catch {
+            std.Malformed { .. } => fail sql.Error.Decode,
+            std.Overflow { .. } => fail sql.Error.Decode,
+        }
+        return .Int(v.to_i64())
+    }
+    if oid == pg.FLOAT4 {
+        let v: f32 = try { pg.decode_f32(s)? } catch { e => fail map_pg_error(e) }
+        return .Real(v.to_f64())
+    }
+    if oid == pg.FLOAT8 {
+        let v: f64 = try { pg.decode_f64(s)? } catch { e => fail map_pg_error(e) }
+        return .Real(v)
+    }
+    if oid == pg.BYTEA {
+        let b: Vec<u8> = try { pg.decode_bytea_text(s)? } catch { e => fail map_pg_error(e) }
+        return .Bytes(move b)
+    }
+    .Text(move s)
+}
+
+/// Convert an owned `pg.QueryResult` into `sql.Rows`, validating row width against `fields`.
+priv fn pg_result_to_rows(move res: pg.QueryResult) -> sql.Rows fails { sql.Error } {
+    let pg.QueryResult { fields, rows, .. } = move res
+    let ncols: u64 = fields.len()
+    let columns: Vec<str> = Vec.with_capacity<str>(ncols)
+    for c in 0u64..ncols {
+        columns.push(fields[c].name.clone())
+    }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(rows.len())
+    for row in move rows {
+        if row.len() != ncols {
+            fail sql.Error.Decode
+        }
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(ncols)
+        let c: u64 = 0u64
+        for cell in move row {
+            vals.push(pg_cell_to_val(fields[c], move cell)?)
+            c += 1u64
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}

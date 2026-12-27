@@ -1,0 +1,282 @@
+namespace bsqlite
+
+priv fn run_bound_ints(
+    mut st: Statement, mut db: Database, params: [OwnedVal],
+) -> str needs { std.sys.Fs } fails { Error } {
+    st.reset(mut db)?
+    st.clear_bindings()?
+    for i in 0..params.len() { st.bind((i + 1).to_u32(), params[i])? }
+    let out = ""
+    while st.step(mut db)? == .Row {
+        for c in 0..st.column_count() {
+            if c > 0 { out.push(",") }
+            match st.column(c)? {
+                .Int(n) => out.push("$n"),
+                .Null => out.push("NULL"),
+                .Real | .Text | .Blob => out.push("?"),
+            }
+        }
+        out.push(";")
+    }
+    st.reset(mut db)?
+    out
+}
+
+priv fn assert_bound_cases(
+    mut db: Database, sql: str, cases: [([OwnedVal], str)],
+) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let res = try {
+        assert st.plan.body is .Bound
+        for (params, want) in cases {
+            assert run_bound_ints(mut st, mut db, params)? == want
+        }
+    }
+    test_close_statement(move st, mut db)
+    res?
+}
+
+test "prepared ORDER BY, LIMIT ?, and aggregate SELECTs reuse BoundSelect safely" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bound.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, v INT, s TEXT);
+            CREATE INDEX ix_v ON t(v);
+            INSERT INTO t VALUES(1,1,30,'b'),(2,1,10,'A'),(3,2,20,'c'),(4,2,NULL,'ab');
+        """)?
+        // LIMIT ? / OFFSET ? across 0, 1, N, -1, huge, NULL, and non-int (clearing sticky error).
+        let lim = db.prepare("SELECT id FROM t ORDER BY v ASC NULLS LAST LIMIT ?1 OFFSET ?2")?
+        let r_lim = try {
+            assert lim.plan.body is .Bound
+            assert run_bound_ints(mut lim, mut db, [.Int(0), .Int(0)])? == ""
+            assert run_bound_ints(mut lim, mut db, [.Int(1), .Int(0)])? == "2;"
+            assert run_bound_ints(mut lim, mut db, [.Int(2), .Int(1)])? == "3;1;"
+            assert run_bound_ints(mut lim, mut db, [.Int(-1), .Int(0)])? == "2;3;1;4;"
+            assert run_bound_ints(mut lim, mut db, [.Int(100000), .Int(3)])? == "4;"
+            for bad in [OwnedVal.Null, OwnedVal.text("abc")] {
+                assert (try run_bound_ints(mut lim, mut db, [bad.clone(), .Int(0)])) is .Err(.Sql)
+                assert (try lim.reset(mut db)) is .Err(.Sql)
+            }
+            assert run_bound_ints(mut lim, mut db, [.Int(1), .Int(0)])? == "2;"
+        }
+        test_close_statement(move lim, mut db)
+        r_lim?
+
+        assert_bound_cases(mut db, "SELECT id FROM t LIMIT ?1",
+            [([.Int(0)], ""), ([.Int(2)], "1;2;"), ([.Int(-1)], "1;2;3;4;")])?
+        // row_order reuse branch + Dynamic secondary-index probe (incl. NULL and empty).
+        assert_bound_cases(mut db, "SELECT id FROM t WHERE v >= ?1 ORDER BY id DESC",
+            [([.Int(20)], "3;1;"), ([.Null], ""), ([.Int(99)], "")])?
+        // Single-key ORDER BY + LIKE ? fold/restore; 'ab' > 'A' under NOCASE (no tie).
+        assert_bound_cases(mut db,
+            "SELECT id FROM t WHERE s LIKE ?1 ORDER BY s COLLATE NOCASE DESC",
+            [([OwnedVal.text("a%")], "4;2;"), ([.Null], ""), ([OwnedVal.text("c%")], "3;")])?
+        assert_bound_cases(mut db, """
+            SELECT g, count(*), sum(v), min(v), max(v), count(DISTINCT v)
+            FROM t WHERE id >= ?1 GROUP BY g HAVING count(*) >= ?2 ORDER BY g
+        """, [([.Int(1), .Int(2)], "1,2,40,10,30,2;2,2,20,20,20,1;"), ([.Int(99), .Int(1)], "")])?
+
+        // Fixed(.Some(ix)) index reuse and schema-change invalidation.
+        let fix = db.prepare("SELECT * FROM t WHERE v = 20 ORDER BY s")?
+        let r_fix = try {
+            assert fix.plan.body is .Bound(ps) && ps[0].index is .Fixed(.Some)
+            assert run_bound_ints(mut fix, mut db, [])? == "3,2,20,?;"
+            let _ = db.exec("ALTER TABLE t ADD COLUMN extra INT DEFAULT 7")?
+            assert run_bound_ints(mut fix, mut db, [])? == "3,2,20,?,7;"
+        }
+        test_close_statement(move fix, mut db)
+        r_fix?
+
+        // Shared projection alias with and without an unrelated operand stays Fixed and linear.
+        let vals = ""
+        let refs = ""
+        for i in 0..200 {
+            if i > 0 {
+                vals.push(",")
+                refs.push(",")
+            }
+            vals.push("$i")
+            refs.push("a")
+        }
+        let no_params: [OwnedVal] = []
+        let one_param: [OwnedVal] = [OwnedVal.Int(5)]
+        for (sql, params) in [
+            ("SELECT DISTINCT v IN ($vals) AS a FROM t WHERE v IN ($refs)", no_params),
+            ("SELECT DISTINCT v IN ($vals) AS a, ?1 FROM t WHERE v IN ($refs)", one_param),
+        ] {
+            let al = db.prepare(sql)?
+            let r_al = try {
+                assert al.plan.body is .Bound(ps) && ps[0].index is .Fixed
+                assert run_bound_ints(mut al, mut db, params)? == ""
+            }
+            test_close_statement(move al, mut db)
+            r_al?
+        }
+    }
+}
+
+test "BoundSelect keeps ORDER BY LIMIT projection operands dynamic" {
+    provide { std.sys.MemFs } {
+        let path = "/bound_wr.db"
+        let pad = ""
+        for _ in 0..180 { pad.push("p") }
+        let big = ""
+        for _ in 0..16384 { big.push("x") }
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE wr(k INT PRIMARY KEY, v INT, pad TEXT) WITHOUT ROWID;
+                CREATE INDEX ix_wr_v ON wr(v);
+                CREATE TABLE ot(id INTEGER PRIMARY KEY, a INT, v INT, pad TEXT);
+                CREATE INDEX ix_a ON ot(a);
+                CREATE INDEX ix_av ON ot(a, v);
+                BEGIN;
+                INSERT INTO wr VALUES(1, 10, 'ok');
+                INSERT INTO wr VALUES(2, 20, '$big');
+            """)?
+            let ins_ot = "INSERT INTO ot VALUES"
+            for i in 1..=60 {
+                if i > 1 { ins_ot.push(",") }
+                ins_ot.push("($i, 1, ${100 - i}, '$pad')")
+            }
+            let _ = db.exec("$ins_ot; COMMIT;")?
+
+            // Projection operand on WITHOUT ROWID ORDER BY LIMIT must stay Dynamic so
+            // ix_wr_v trims to 1 hit instead of reading the oversized overflow row.
+            let top = db.prepare("SELECT k, pad, ?1 FROM wr ORDER BY v LIMIT 1")?
+            let r_top = try {
+                assert top.plan.body is .Bound(ps) && ps[0].index is .Dynamic
+                let r0 = db.session.pager.requests
+                assert run_bound_ints(mut top, mut db, [.Int(9)])? == "1,?,9;"
+                assert db.session.pager.requests - r0 < 10
+                let saved = db.session.pager.requests
+                db.session.pager.requests = std.u64.MAX - 10
+                let tight = try run_bound_ints(mut top, mut db, [.Int(9)])
+                db.session.pager.requests = saved
+                assert tight is .Ok(s) && s == "1,?,9;"
+            }
+            test_close_statement(move top, mut db)
+            r_top?
+
+            let scan = db.prepare("SELECT k, pad, ?1 FROM wr NOT INDEXED ORDER BY v LIMIT 1")?
+            let saved = db.session.pager.requests
+            db.session.pager.requests = std.u64.MAX - 10
+            let tight = try run_bound_ints(mut scan, mut db, [.Int(9)])
+            db.session.pager.requests = saved
+            assert tight is .Err(.ResourceLimit)
+            let _ = try scan.reset(mut db)
+            test_close_statement(move scan, mut db)
+
+            // Unfolded comparison in projection also stays Dynamic; unbounded stays Fixed.
+            let cmp = db.prepare("SELECT k, v = ?1 FROM wr ORDER BY v LIMIT 1")?
+            let r_cmp = try {
+                assert cmp.plan.body is .Bound(ps) && ps[0].index is .Dynamic
+                assert run_bound_ints(mut cmp, mut db, [.Int(10)])? == "1,1;"
+                assert run_bound_ints(mut cmp, mut db, [.Int(99)])? == "1,0;"
+            }
+            test_close_statement(move cmp, mut db)
+            r_cmp?
+
+            // ix_av keeps its order bonus over ix_a when a projection carries ?1.
+            let ord = db.prepare("SELECT id, ?1 FROM ot WHERE a = 1 ORDER BY v LIMIT 1")?
+            let r_ord = try {
+                assert ord.plan.body is .Bound(ps) && ps[0].index is .Dynamic
+                let r0 = db.session.pager.requests
+                assert run_bound_ints(mut ord, mut db, [.Int(7)])? == "60,7;"
+                assert db.session.pager.requests - r0 < 12
+            }
+            test_close_statement(move ord, mut db)
+            r_ord?
+
+            let unb = db.prepare("SELECT id, ?1 FROM ot WHERE a = 1 ORDER BY v")?
+            assert unb.plan.body is .Bound(ps) && ps[0].index is .Fixed(.Some)
+            test_close_statement(move unb, mut db)
+
+            // Also test finish_bound_select directly with a pre-resolved literal LIMIT
+            // (q.bounds empty), bypassing parse_limit's deferred LimitPlan for slots.
+            let bp = {
+                let raw_sql = b"SELECT k, pad, ?1 FROM wr ORDER BY v LIMIT 1"
+                let params = inline_number_slots_with_key(raw_sql, db.session.hash_key)?
+                let slots = SlotSource { uses: params.view(), base: .Some(0) }
+                let dq = parse_read(raw_sql, [], .Some(slots))?
+                let frags: Vec<ReadFragment> = []
+                let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+                let _ = describe_bound_read(
+                    mut db.session.pager, cat.schema, mut dq, slots.uses, false, mut frags,
+                )?
+                dq.bounds.clear()
+                dq.limit = .Some(1)
+                let .Some(built) = finish_bound_select(
+                    db.session.pager, cat.schema, move dq, .Eager,
+                )? else { fail Error.Corrupt }
+                move built
+            }
+            assert bp.index is .Dynamic
+            let reading: Vec<PendingRead> = []
+            let saved_d = db.session.pager.requests
+            db.session.pager.requests = std.u64.MAX - 10
+            let tight_d = try start_bound_select(
+                mut db.session, mut bp, [.Int(9)], mut reading,
+            )
+            db.session.pager.requests = saved_d
+            assert tight_d is .Ok
+            assert reading.len() == 1
+        }
+    }
+}
+
+test "prepared WITHOUT ROWID COUNT(*) uses CountStar and rebinds when fast_paths is 0" {
+    provide { std.sys.MemFs } {
+        let path = "/bound_wr_cnt.db"
+        let pad = ""
+        for _ in 0..80 { pad.push("p") }
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let ins = "INSERT INTO wm VALUES"
+            for i in 1..=240 {
+                if i > 1 { ins.push(",") }
+                ins.push("($i, $i, '$pad')")
+            }
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE wm(k INT PRIMARY KEY, v INT, pad TEXT) WITHOUT ROWID;
+                CREATE INDEX ix_wm_v ON wm(v);
+                BEGIN; $ins; COMMIT;
+            """)?
+        }
+        {
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            assert ro.query("SELECT COUNT(*) FROM wm")?.outcome.plan is .CountStar
+            assert_bound_cases(mut ro, "SELECT COUNT(*) FROM wm", [([], "240;")])?
+        }
+        let tw = Database.open_writer_trusted(path, "")?
+        defer Database.close(move tw)
+        let cnt = tw.prepare("SELECT COUNT(*) FROM wm")?
+        let r_cnt = try {
+            assert cnt.plan.body is .Bound
+            let r0 = tw.session.pager.requests
+            assert run_bound_ints(mut cnt, mut tw, [])? == "240;"
+            assert tw.session.pager.requests - r0 < 15
+            let _ = tw.exec("PRAGMA bsqlite_fast_paths = 0")?
+            assert run_bound_ints(mut cnt, mut tw, [])? == "240;"
+            assert !(cnt.plan.body is .Bound)
+            let _ = tw.exec("PRAGMA bsqlite_fast_paths = 1")?
+        }
+        test_close_statement(move cnt, mut tw)
+        r_cnt?
+
+        let ni = tw.prepare("SELECT COUNT(*) FROM wm NOT INDEXED")?
+        let r_ni = try {
+            let r0 = tw.session.pager.requests
+            assert run_bound_ints(mut ni, mut tw, [])? == "240;"
+            assert tw.session.pager.requests - r0 > 30
+        }
+        test_close_statement(move ni, mut tw)
+        r_ni?
+    }
+}

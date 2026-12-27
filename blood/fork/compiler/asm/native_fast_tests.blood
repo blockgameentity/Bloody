@@ -1,0 +1,1667 @@
+/// Targeted unit tests for Track D PR-3 fast-path native codegen tweaks:
+/// pow2 `scale`, word-sized `SwapPlaces`, fallthrough terminator drop,
+/// `cmp`-flag carry into `Branch`, direct `fp_in`/`fp_put`, and `buf[i]`
+/// store bounds-check deduplication.
+namespace compiler;
+
+priv fn nft_has_seq(bytes: Vec<u8>, pat: [u8]) -> bool {
+    if pat.len == 0 || pat.len > bytes.len() { return false }
+    for i in 0..(bytes.len() - pat.len + 1) {
+        let ok = true
+        for j in 0..pat.len {
+            if bytes[i + j] != pat[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn nft_seq_at(bytes: Vec<u8>, pat: [u8], limit: u64) -> Option<u64> {
+    if pat.len == 0 || pat.len > bytes.len() || limit > bytes.len() || limit < pat.len { return .None }
+    for i in 0..(limit - pat.len + 1) {
+        let ok = true
+        for j in 0..pat.len {
+            if bytes[i + j] != pat[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn nft_find_bytes_in_range(text: Vec<u8>, pat: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if pat.len() == 0 || hi > text.len() || lo > hi || hi - lo < pat.len() { return .None }
+    for i in lo..(hi - pat.len() + 1) {
+        let ok = true
+        for j in 0..pat.len() {
+            if text[i + j] != pat[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn nft_find_a64_words(text: Vec<u8>, pat: [u32], lo: u64, hi: u64) -> Option<u64> {
+    if pat.len() == 0 || hi > text.len() { return .None }
+    let n = text.len() / 4
+    for i in 0..n {
+        let at = i * 4
+        if at <= lo || at + pat.len() * 4 > hi { continue }
+        let ok = true
+        for j in 0..pat.len() {
+            if nft_a64_word(text, i + j) != pat[j] { ok = false; break }
+        }
+        if ok { return .Some(at) }
+    }
+    .None
+}
+
+priv fn nft_has_setcc(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 2 { return false }
+    for i in 0..(bytes.len() - 1) {
+        if bytes[i] == 0x0Fu8 && bytes[i + 1] >= 0x90u8 && bytes[i + 1] <= 0x9Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nft_a64_word(bytes: Vec<u8>, i: u64) -> u32 {
+    let at = i * 4
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+/// Decodes an AArch64 `imm19`/`imm26` forward branch displacement from `pc`:
+/// returns `.None` when `imm <= 0` or `pc + imm * 4` overflows `u64`; callers check exact
+/// targets and emitted-image bounds.
+priv fn nft_a64_forward_target(pc: u64, imm: i64) -> Option<u64> {
+    if imm <= 0 { return .None }
+    let delta = checked_mul(imm.to_u64(), 4u64)?
+    checked_add(pc, delta)
+}
+
+priv fn nft_a64_has_masked(bytes: Vec<u8>, mask: u32, want: u32) -> bool {
+    for i in 0..(bytes.len() / 4) {
+        if (nft_a64_word(bytes, i) & mask) == want { return true }
+    }
+    false
+}
+
+priv fn nft_count_x64_back_jne(bytes: Vec<u8>) -> u64 {
+    let n = 0u64
+    if bytes.len() < 6 { return 0 }
+    for i in 0..(bytes.len() - 5) {
+        if bytes[i] == 0x0Fu8 && bytes[i + 1] == 0x85u8 && bytes[i + 5] >= 0x80u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn nft_count_a64_back_bne(bytes: Vec<u8>) -> u64 {
+    let n = 0u64
+    for i in 0..(bytes.len() / 4) {
+        let w = nft_a64_word(bytes, i)
+        if (w & 0xFF00_001Fu32) == 0x5400_0001u32 && (w & 0x0080_0000u32) != 0u32 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn nft_counts(f: BirFunction) -> FnOwnership {
+    let blocks: Vec<BlockOwnership> = []
+    for blk in f.blocks {
+        let entry: Vec<SlotState> = []
+        for _ in f.slots { entry.push(.Init) }
+        let insts: Vec<InstOwnership> = []
+        for _ in blk.insts {
+            insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+        }
+        blocks.push(BlockOwnership { dead_on_entry: [], entry, insts })
+    }
+    let regs: Vec<RcFlags> = []
+    for _ in f.reg_types { regs.push(RcFlags { borrowed: false, needs_zero: false }) }
+    let slots: Vec<RcFlags> = []
+    for _ in f.slots { slots.push(RcFlags { borrowed: false, needs_zero: false }) }
+    FnOwnership { regs, slots, blocks }
+}
+
+priv fn nft_lower_both(m: BirModule) -> (ObjImage, ObjImage) fails { NativeGap } {
+    let x = lower_x64_image(m.clone(), [0], [])?
+    let a = a64l_objects(m, [0], .Aapcs64, [], .None)?
+    (x, a)
+}
+
+priv fn nft_lower_dev_both(m: BirModule, sites: NativeProgram) -> (ObjImage, ObjImage) fails { NativeGap } {
+    let x = lower_dev_x64(m.clone(), 0, [], sites.clone(), .X86_64Linux)?
+    let a = lower_dev_arm64(m, 0, [], sites.clone())?
+    (x, a)
+}
+
+priv fn nft_code(on: LlvmTarget) -> NativeCode {
+    let m = empty_module()
+    NativeCode { on, memo: abi_memo_at(m, .B64) }
+}
+
+test "native scale: power-of-two strides use shift-left without imul/mul or Tmp" {
+    let cx1 = nft_code(.X86_64Linux)
+    cx1.scale(.Acc, 1)
+    assert cx1.x.bytes.len() == 0
+
+    let ca1 = nft_code(.Aarch64Linux)
+    ca1.scale(.Acc, 1)
+    assert ca1.a.bytes.len() == 0
+
+    for (stride, x_imm, a_word) in [
+        (2u64, 1u8, 0xD37F_F929u32),
+        (4u64, 2u8, 0xD37E_F529u32),
+        (8u64, 3u8, 0xD37D_F129u32),
+        (64u64, 6u8, 0xD37A_E529u32),
+        (1u64 << 63, 63u8, 0xD341_0129u32),
+    ] {
+        let cx = nft_code(.X86_64Linux)
+        cx.scale(.Acc, stride)
+        let xb = cx.x.bytes.into_vec()
+        assert xb.len() == 4
+        assert xb[0] == 0x48u8 && xb[1] == 0xC1u8 && xb[2] == 0xE0u8 && xb[3] == x_imm
+        assert !nft_has_seq(xb, [0x0Fu8, 0xAFu8])
+
+        let ca = nft_code(.Aarch64Linux)
+        ca.scale(.Acc, stride)
+        let ab = ca.a.bytes.into_vec()
+        assert ab.len() == 4
+        assert nft_a64_word(ab, 0) == a_word
+        assert !nft_a64_has_masked(ab, 0xFFE0_FC00u32, 0x9B00_7C00u32)
+    }
+
+    for stride in [0u64, 3u64, 5u64, 24u64] {
+        let cx = nft_code(.X86_64Linux)
+        cx.scale(.Acc, stride)
+        let xb = cx.x.bytes.into_vec()
+        assert nft_has_seq(xb, [0x49u8, 0x0Fu8, 0xAFu8, 0xC2u8])
+
+        let ca = nft_code(.Aarch64Linux)
+        ca.scale(.Acc, stride)
+        let ab = ca.a.bytes.into_vec()
+        assert nft_a64_word(ab, ab.len() / 4 - 1) == 0x9B0A_7D29u32
+    }
+}
+
+priv fn nft_swap_image(n: u32) -> (ObjImage, ObjImage) fails { NativeGap } {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U8 }) // 3
+    m.types.push(.Array { elem: 3, len: n }) // 4
+    let lhs = BirPlace { root: 0, projections: [] }
+    let rhs = BirPlace { root: 1, projections: [] }
+    let f = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "a", 4, .Local),
+        xt_slot(1, "b", 4, .Local),
+    ], [1], [xt_res([
+        xt_inst(.SwapPlaces { a: lhs, b: rhs }),
+        xt_const(0, .U64, 0),
+    ], 0)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    nft_lower_both(m)?
+}
+
+test "native exchange: direct branchless swaps up to 8 bytes and 8-byte loop plus tail above" {
+    let (x0, a0) = nft_swap_image(0)?
+    assert nft_count_x64_back_jne(x0.text) == 0 && nft_count_a64_back_bne(a0.text) == 0
+
+    for n in [1u32, 2, 3, 4, 5, 6, 7, 8] {
+        let (x, a) = nft_swap_image(n)?
+        assert x.text.len() > x0.text.len()
+        assert a.text.len() > a0.text.len()
+        assert nft_count_x64_back_jne(x.text) == 0
+        assert nft_count_a64_back_bne(a.text) == 0
+    }
+
+    let (x16, a16) = nft_swap_image(16)?
+    let (x24, a24) = nft_swap_image(24)?
+    let (x35, a35) = nft_swap_image(35)?
+    assert nft_count_x64_back_jne(x16.text) == 1 && nft_count_a64_back_bne(a16.text) == 1
+    assert nft_count_x64_back_jne(x24.text) == 1 && nft_count_a64_back_bne(a24.text) == 1
+    assert nft_count_x64_back_jne(x35.text) == 1 && nft_count_a64_back_bne(a35.text) == 1
+    assert x16.text.len() == x24.text.len()
+    assert a16.text.len() == a24.text.len()
+    assert x35.text.len() > x24.text.len()
+    assert a35.text.len() > a24.text.len()
+}
+
+priv fn nft_branch_mod(then_bb: u32, else_bb: u32) -> BirModule {
+    let m = xt_base()
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "c", 2, .Local)], [2, 1, 1, 1], [
+        xt_block(0, [xt_load(0, 0)], .Branch { cond: 0, then_bb, else_bb, weights: .None }),
+        xt_res([xt_const(1, .U64, 1)], 1),
+        xt_res([xt_const(2, .U64, 2)], 2),
+        xt_res([xt_const(3, .U64, 3)], 3),
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+priv fn nft_switch_mod(default_bb: u32) -> BirModule {
+    let m = xt_base()
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "k", 1, .Local)], [1, 1, 1, 1], [
+        xt_block(0, [xt_load(0, 0)], .Switch { discr: 0, discr_ty: .U64, cases: [BirSwitchCase { case: 7, block: 2 }], default_bb }),
+        xt_res([xt_const(1, .U64, 1)], 1),
+        xt_res([xt_const(2, .U64, 2)], 2),
+        xt_res([xt_const(3, .U64, 3)], 3),
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+test "native terminator: drops redundant fallthrough jump for Jump, Branch, and Switch" {
+    // Jump fallthrough vs non-fallthrough.
+    let m_jf = xt_base()
+    let f_jf = xt_fn(0, .None, [], 1, [], [1, 1], [
+        xt_block(0, [], .Jump { target: 1 }),
+        xt_res([xt_const(0, .U64, 1)], 0),
+        xt_res([xt_const(1, .U64, 2)], 1),
+    ])
+    m_jf.functions.push(BirFunctionEntry { def: 0, function: f_jf })
+    let m_jn = xt_base()
+    let f_jn = xt_fn(0, .None, [], 1, [], [1, 1], [
+        xt_block(0, [], .Jump { target: 2 }),
+        xt_res([xt_const(0, .U64, 1)], 0),
+        xt_res([xt_const(1, .U64, 2)], 1),
+    ])
+    m_jn.functions.push(BirFunctionEntry { def: 0, function: f_jn })
+    let (xjf, ajf) = nft_lower_both(m_jf)?
+    let (xjn, ajn) = nft_lower_both(m_jn)?
+    assert xjn.text.len() == xjf.text.len() + 5
+    assert ajn.text.len() == ajf.text.len() + 4
+
+    // Branch with loaded bool cond (so cmp fusion does not apply): else-fallthrough, then-fallthrough, neither.
+    let (xbe, abe) = nft_lower_both(nft_branch_mod(2, 1))?
+    let (xbt, abt) = nft_lower_both(nft_branch_mod(1, 2))?
+    let (xbn, abn) = nft_lower_both(nft_branch_mod(2, 3))?
+    assert xbn.text.len() == xbe.text.len() + 5
+    assert xbn.text.len() == xbt.text.len() + 5
+    assert abn.text.len() == abe.text.len() + 4
+    assert abn.text.len() == abt.text.len() + 4
+    // then-fallthrough emits `je` (0F 84) on x64 and `b.eq` (0x5400_0000) on arm64.
+    assert nft_has_seq(xbt.text, [0x0Fu8, 0x84u8])
+    assert nft_a64_has_masked(abt.text, 0xFF00_001Fu32, 0x5400_0000u32)
+
+    // Switch default fallthrough vs non-fallthrough.
+    let (xsf, asf) = nft_lower_both(nft_switch_mod(1))?
+    let (xsn, asn) = nft_lower_both(nft_switch_mod(3))?
+    assert xsn.text.len() == xsf.text.len() + 5
+    assert asn.text.len() == asf.text.len() + 4
+}
+
+priv fn nft_cmp_branch_mod(scalar: BirScalar, op: BirBinOp, then_bb: u32, else_bb: u32, live_out: bool, cached: bool) -> BirModule {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar }) // 3
+    let insts: Vec<BirInst> = if cached {
+        [xt_const(0, scalar, 1), xt_const(1, scalar, 2), xt_bin(2, 3, op, 0, 1)]
+    } else {
+        [xt_load(0, 0), xt_load(1, 1), xt_bin(2, 3, op, 0, 1)]
+    }
+    let b1 = if live_out {
+        xt_block(1, [], .Return { value: 2, origin: .None })
+    } else {
+        xt_block(1, [xt_inst(.Const { dst: 3, value: .Bool { value: true } })], .Return { value: 3, origin: .None })
+    }
+    let f = xt_fn(0, .None, [], 2, [
+        xt_slot(0, "a", 3, .Local),
+        xt_slot(1, "b", 3, .Local),
+    ], [3, 3, 2, 2, 2, 2], [
+        xt_block(0, move insts, .Branch { cond: 2, then_bb, else_bb, weights: .None }),
+        move b1,
+        xt_block(2, [xt_inst(.Const { dst: 4, value: .Bool { value: false } })], .Return { value: 4, origin: .None }),
+        xt_block(3, [xt_inst(.Const { dst: 5, value: .Bool { value: false } })], .Return { value: 5, origin: .None }),
+    ])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    m
+}
+
+test "native cmp-branch fusion: respects steps, live-out cond, F16, and NaN-safe float branches" {
+    // Integer: fuses when steps is Off (both home and cached operands), skips when steps is Own/Shared or live-out.
+    for cached in [false, true] {
+        let (xf, af) = nft_lower_dev_both(nft_cmp_branch_mod(.I64, .Lt, 2, 1, false, cached), NativeProgram { owner: "off" })?
+        assert !nft_has_setcc(xf.text)
+        assert !nft_a64_has_masked(af.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+
+        let (xs, as_) = nft_lower_dev_both(nft_cmp_branch_mod(.I64, .Lt, 2, 1, false, cached), NativeProgram { owner: "own", steps: .Own { limit: 100 } })?
+        assert nft_has_setcc(xs.text)
+        assert nft_a64_has_masked(as_.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+        assert xs.text.len() > xf.text.len()
+
+        let (xl, al) = nft_lower_dev_both(nft_cmp_branch_mod(.I64, .Lt, 2, 1, true, cached), NativeProgram { owner: "live" })?
+        assert nft_has_setcc(xl.text)
+        assert nft_a64_has_masked(al.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+    }
+
+    let (xsh, ash) = nft_lower_dev_both(nft_cmp_branch_mod(.U64, .Gt, 2, 1, false, false), NativeProgram { owner: "shared", steps: .Shared })?
+    assert nft_has_setcc(xsh.text)
+    assert nft_a64_has_masked(ash.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+
+    // TestCheck `.Full` referencing `cond` prevents fusion.
+    let mtc = xt_base()
+    let ftc = xt_fn(0, .None, [], 1, [xt_slot(0, "a", 1, .Local), xt_slot(1, "b", 1, .Local)], [1, 1, 2, 2, 1, 1], [
+        xt_block(0, [xt_load(0, 0), xt_load(1, 1), xt_bin(2, 1, .Eq, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [xt_inst(.Const { dst: 3, value: .Bool { value: true } }), xt_inst(.TestCheck { site: 1, ok: 3 }), xt_const(4, .U64, 1)], .Return { value: 4, origin: .None }),
+        xt_block(2, [xt_const(5, .U64, 0)], .Return { value: 5, origin: .None }),
+    ])
+    mtc.functions.push(BirFunctionEntry { def: 0, function: ftc })
+    let stc = NativeProgram { owner: "tc" }
+    stc.checks.state.insert(CheckKey { block: 1, index: 1 }, .Full { arm: CheckFull { site: 1, ty: 2, l: 2, r: 3, op: .Eq } })
+    let (xtc, atc) = nft_lower_dev_both(mtc, stc)?
+    assert nft_has_setcc(xtc.text)
+    assert nft_a64_has_masked(atc.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+
+    // F16 never fuses and lowers cleanly.
+    let (xh, ah) = nft_lower_dev_both(nft_cmp_branch_mod(.F16, .Lt, 2, 1, false, false), NativeProgram { owner: "f16" })?
+    assert nft_has_setcc(xh.text)
+    assert nft_a64_has_masked(ah.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+
+    // F32 and F64 fuse across all 6 comparison ops and all 3 fallthrough orientations.
+    for scalar in [BirScalar.F32, BirScalar.F64] {
+        for op in [BirBinOp.Eq, BirBinOp.Ne, BirBinOp.Lt, BirBinOp.Le, BirBinOp.Gt, BirBinOp.Ge] {
+            for (tbb, ebb) in [(2u32, 1u32), (1u32, 2u32), (2u32, 3u32)] {
+                let (x, a) = nft_lower_dev_both(nft_cmp_branch_mod(scalar, op, tbb, ebb, false, false), NativeProgram { owner: "fp" })?
+                assert !nft_has_setcc(x.text)
+                assert !nft_a64_has_masked(a.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+                if op is .Eq | .Ne {
+                    // x64 Eq/Ne must emit `jp` (0F 8A) for unordered NaN safety.
+                    assert nft_has_seq(x.text, [0x0Fu8, 0x8Au8])
+                }
+            }
+        }
+    }
+
+    // Counted mode: `needs_zero` on a dead_use blocks fusion; plain scalar dead_use allows it.
+    let mc1 = nft_cmp_branch_mod(.U64, .Lt, 2, 1, false, false)
+    let own1 = nft_counts(mc1.functions[0].function)
+    own1.blocks[0].insts[2].dead_uses = [0]
+    own1.regs[0].needs_zero = true
+    mc1.functions[0].function.counted = .Some(move own1)
+    let (xc1, ac1) = nft_lower_dev_both(mc1, NativeProgram { owner: "cz" })?
+    assert nft_has_setcc(xc1.text)
+    assert nft_a64_has_masked(ac1.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+
+    let mc2 = nft_cmp_branch_mod(.U64, .Lt, 2, 1, false, false)
+    let own2 = nft_counts(mc2.functions[0].function)
+    own2.blocks[0].insts[2].dead_uses = [0]
+    mc2.functions[0].function.counted = .Some(move own2)
+    let (xc2, ac2) = nft_lower_dev_both(mc2, NativeProgram { owner: "cp" })?
+    assert !nft_has_setcc(xc2.text)
+    assert !nft_a64_has_masked(ac2.text, 0xFFFF_0FFFu32, 0x9A9F_07E9u32)
+}
+
+test "native fp_in/fp_put: direct XMM/D moves for F64 and F32, preserving F16 and large offsets" {
+    // Chained `(a + b) + (c + d)` exercises both `.Home` (from `LoadPlace`) and `.Fp(i)` (from `native_scan`).
+    for scalar in [BirScalar.F64, BirScalar.F32] {
+        let single = scalar is .F32
+        let m = xt_base()
+        m.types.push(.Scalar { scalar }) // 3
+        let f = xt_fn(0, .None, [], 1, [
+            xt_slot(0, "a", 3, .Local),
+            xt_slot(1, "b", 3, .Local),
+            xt_slot(2, "c", 3, .Local),
+            xt_slot(3, "d", 3, .Local),
+            xt_slot(4, "out", 3, .Local),
+        ], [3, 3, 3, 3, 3, 3, 3, 1], [xt_res([
+            xt_load(0, 0),
+            xt_load(1, 1),
+            xt_load(2, 2),
+            xt_load(3, 3),
+            xt_bin(4, 3, .FloatAdd, 0, 1),
+            xt_bin(5, 3, .FloatAdd, 2, 3),
+            xt_bin(6, 3, .FloatAdd, 4, 5),
+            xt_store(4, 6),
+            xt_const(7, .U64, 0),
+        ], 7)])
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let (x, a) = nft_lower_both(m)?
+        // Zero GPR<->FP `movq` (x64) and `fmov d,x`/`fmov x,d` (arm64).
+        assert !nft_has_seq(x.text, [0x66u8, 0x48u8, 0x0Fu8, 0x6Eu8])
+        assert !nft_has_seq(x.text, [0x66u8, 0x48u8, 0x0Fu8, 0x7Eu8])
+        assert !nft_a64_has_masked(a.text, 0xFFFF_FC00u32, 0x9E67_0000u32)
+        assert !nft_a64_has_masked(a.text, 0xFFFF_FC00u32, 0x9E66_0000u32)
+        // Cached `.Fp(i)` uses `movsd_rr` on x64 and `fmov dd` on arm64.
+        assert nft_a64_has_masked(a.text, 0xFFFF_FC00u32, 0x1E60_4000u32)
+        if single {
+            // F32 uses 4-byte `movss` (F3 0F 10 / 11), `movsd_rr` (F2 0F 10) for cached lanes, and `ldur s`/`stur s` (BC40 / BC00), never 8-byte `movsd`/`ldr d`/`str d` memory ops.
+            assert nft_has_seq(x.text, [0xF3u8, 0x0Fu8, 0x10u8])
+            assert nft_has_seq(x.text, [0xF3u8, 0x0Fu8, 0x11u8])
+            assert nft_has_seq(x.text, [0xF2u8, 0x0Fu8, 0x10u8])
+            assert !nft_has_seq(x.text, [0xF2u8, 0x0Fu8, 0x11u8])
+            assert nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xBC40_0000u32)
+            assert nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xBC00_0000u32)
+            assert !nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xFC40_0000u32)
+            assert !nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xFC00_0000u32)
+        } else {
+            assert nft_has_seq(x.text, [0xF2u8, 0x0Fu8, 0x10u8])
+            assert nft_has_seq(x.text, [0xF2u8, 0x0Fu8, 0x11u8])
+            assert nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xFC40_0000u32)
+            assert nft_a64_has_masked(a.text, 0xFFE0_0C00u32, 0xFC00_0000u32)
+        }
+    }
+
+    // F16 add lowers cleanly via the existing GPR/half path.
+    let mh = xt_base()
+    mh.types.push(.Scalar { scalar: .F16 }) // 3
+    let fh = xt_fn(0, .None, [], 1, [xt_slot(0, "a", 3, .Local), xt_slot(1, "b", 3, .Local)], [3, 3, 3, 1], [xt_res([
+        xt_load(0, 0), xt_load(1, 1), xt_bin(2, 3, .FloatAdd, 0, 1), xt_const(3, .U64, 0),
+    ], 3)])
+    mh.functions.push(BirFunctionEntry { def: 0, function: fh })
+    let (xh, ah) = nft_lower_both(mh)?
+    assert xh.text.len() > 0 && ah.text.len() > 0
+
+    // Large negative frame offset (< -256) for F32 and F64 lowers cleanly on both targets.
+    let mb = xt_base()
+    mb.types.push(.Scalar { scalar: .U8 }) // 3
+    mb.types.push(.Array { elem: 3, len: 512 }) // 4
+    mb.types.push(.Scalar { scalar: .F64 }) // 5
+    mb.types.push(.Scalar { scalar: .F32 }) // 6
+    let fb = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "pad", 4, .Local),
+        xt_slot(1, "d", 5, .Local),
+        xt_slot(2, "s", 6, .Local),
+    ], [4, 5, 5, 6, 6, 1], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_bin(2, 5, .FloatAdd, 1, 1),
+        xt_load(3, 2),
+        xt_bin(4, 6, .FloatAdd, 3, 3),
+        xt_store(1, 2),
+        xt_store(2, 4),
+        xt_store(0, 0),
+        xt_const(5, .U64, 0),
+    ], 5)])
+    mb.functions.push(BirFunctionEntry { def: 0, function: fb })
+    let (xb, ab) = nft_lower_both(mb)?
+    assert xb.text.len() > 0 && ab.text.len() > 0
+}
+
+test "native store_owner: deduplicates buf[i] bounds check already run by writable_path" {
+    let m = xt_base()
+    m.types.push(.Buf { elem: 1 }) // 3
+    let place = BirPlace { root: 0, projections: [BirProj.Index { index: 0, elem_ty: 1, bounds: .Checked }] }
+    let f = xt_fn(0, .None, [BirParam { name: "b", slot: 0, ty: 3, convention: .Inout }], 1, [
+        xt_slot(0, "b", 3, .ParamInout),
+    ], [1, 1, 1], [xt_res([
+        xt_const(0, .U64, 0),
+        xt_const(1, .U64, 42),
+        xt_inst(.StorePlace { place, src: 1 }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    f.counted = .Some(nft_counts(f))
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let sites = NativeProgram { owner: "buf" }
+    sites.glue.insert(3, "u64")
+    let (x, a) = nft_lower_dev_both(m, sites)?
+    let x_bounds_n = 0u64
+    let x_cow_n = 0u64
+    for r in x.relocs {
+        if r.symbol == "__blood_trap_bounds" { x_bounds_n += 1 }
+        if r.symbol == "__blood_buf_cow_u64" { x_cow_n += 1 }
+    }
+    let a_bounds_n = 0u64
+    let a_cow_n = 0u64
+    for r in a.relocs {
+        if r.symbol == "_blood_dev_trap_bounds" { a_bounds_n += 1 }
+        if r.symbol == "___blood_buf_cow_u64" || r.symbol == "__blood_buf_cow_u64" { a_cow_n += 1 }
+    }
+    assert x_bounds_n == 1 && x_cow_n == 1
+    assert a_bounds_n == 1 && a_cow_n == 1
+}
+
+test "native fast-path x64 runtime: SwapPlaces sizes and self-swap, NaN float cmp-branch, and F32/F64 fp_in/fp_put" {
+    if !std.os.linux() || !(provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) { return }
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U8 })  // 3
+    m.types.push(.Scalar { scalar: .F64 }) // 4
+    m.types.push(.Scalar { scalar: .F32 }) // 5
+    m.types.push(.Scalar { scalar: .I64 }) // 6
+    let defs: Vec<u32> = []
+    let syms: Vec<AsmSymbol> = []
+    let next_def = 0u32
+
+    // 1. SwapPlaces(inout [u8; n], inout [u8; n]) for all boundary sizes.
+    for n in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 35] {
+        let arr_ty = m.types.len().to_u32()
+        m.types.push(.Array { elem: 3, len: n })
+        let d = next_def
+        next_def += 1
+        let f = xt_fn(d, .None, [
+            BirParam { name: "a", slot: 0, ty: arr_ty, convention: .Inout },
+            BirParam { name: "b", slot: 1, ty: arr_ty, convention: .Inout },
+        ], 0, [
+            xt_slot(0, "a", arr_ty, .ParamInout),
+            xt_slot(1, "b", arr_ty, .ParamInout),
+        ], [0], [xt_res([
+            xt_inst(.SwapPlaces { a: BirPlace { root: 0, projections: [] }, b: BirPlace { root: 1, projections: [] } }),
+            xt_inst(.Const { dst: 0, value: .Unit }),
+        ], 0)])
+        m.functions.push(BirFunctionEntry { def: d, function: f })
+        defs.push(d)
+        syms.push(AsmSymbol { def: d, symbol: "nft_swap_${n}" })
+    }
+
+    // 2. Fused float cmp + Branch for F64/F32 x all 6 ops x all 3 fallthrough layouts (0=else, 1=then, 2=neither).
+    let ops: Vec<(BirBinOp, str)> = [
+        (.Eq, "eq"), (.Ne, "ne"), (.Lt, "lt"), (.Le, "le"), (.Gt, "gt"), (.Ge, "ge"),
+    ]
+    for (ty, tag) in [(4u32, "f64"), (5u32, "f32")] {
+        for (op, oname) in ops {
+            for (layout, tbb, ebb) in [(0u32, 2u32, 1u32), (1u32, 1u32, 2u32), (2u32, 2u32, 3u32)] {
+                let d = next_def
+                next_def += 1
+                let b1_val: u64 = if tbb == 1 { 1 } else { 0 }
+                let b2_val: u64 = if tbb == 2 { 1 } else { 0 }
+                let f = xt_fn(d, .None, [
+                    BirParam { name: "a", slot: 0, ty, convention: .Read },
+                    BirParam { name: "b", slot: 1, ty, convention: .Read },
+                ], 1, [
+                    xt_slot(0, "a", ty, .ParamValue),
+                    xt_slot(1, "b", ty, .ParamValue),
+                ], [ty, ty, 2, 1, 1, 1], [
+                    xt_block(0, [xt_load(0, 0), xt_load(1, 1), xt_bin(2, ty, op, 0, 1)], .Branch { cond: 2, then_bb: tbb, else_bb: ebb, weights: .None }),
+                    xt_block(1, [xt_const(3, .U64, b1_val)], .Return { value: 3, origin: .None }),
+                    xt_block(2, [xt_const(4, .U64, b2_val)], .Return { value: 4, origin: .None }),
+                    xt_block(3, [xt_const(5, .U64, 0)], .Return { value: 5, origin: .None }),
+                ])
+                m.functions.push(BirFunctionEntry { def: d, function: f })
+                defs.push(d)
+                syms.push(AsmSymbol { def: d, symbol: "nft_${tag}_${oname}_${layout}" })
+            }
+        }
+    }
+
+    // 3. Chained F64/F32 `(a + b) + (c + d)` exercising `.Home` and `.Fp(i)` in `fp_in` and `fp_put`.
+    for (ty, tag) in [(4u32, "f64"), (5u32, "f32")] {
+        let d = next_def
+        next_def += 1
+        let f = xt_fn(d, .None, [
+            BirParam { name: "a", slot: 0, ty, convention: .Read },
+            BirParam { name: "b", slot: 1, ty, convention: .Read },
+            BirParam { name: "c", slot: 2, ty, convention: .Read },
+            BirParam { name: "d", slot: 3, ty, convention: .Read },
+        ], ty, [
+            xt_slot(0, "a", ty, .ParamValue),
+            xt_slot(1, "b", ty, .ParamValue),
+            xt_slot(2, "c", ty, .ParamValue),
+            xt_slot(3, "d", ty, .ParamValue),
+        ], [ty, ty, ty, ty, ty, ty, ty], [xt_res([
+            xt_load(0, 0), xt_load(1, 1), xt_load(2, 2), xt_load(3, 3),
+            xt_bin(4, ty, .FloatAdd, 0, 1),
+            xt_bin(5, ty, .FloatAdd, 2, 3),
+            xt_bin(6, ty, .FloatAdd, 4, 5),
+        ], 6)])
+        m.functions.push(BirFunctionEntry { def: d, function: f })
+        defs.push(d)
+        syms.push(AsmSymbol { def: d, symbol: "nft_sum4_${tag}" })
+    }
+
+    // 4. Fused signed i64 cmp-branch with then-fallthrough, plus live-out cond preserving store.
+    let di = next_def
+    next_def += 1
+    let fi = xt_fn(di, .None, [
+        BirParam { name: "a", slot: 0, ty: 6, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 6, convention: .Read },
+    ], 1, [xt_slot(0, "a", 6, .ParamValue), xt_slot(1, "b", 6, .ParamValue)], [6, 6, 2, 1, 1], [
+        xt_block(0, [xt_load(0, 0), xt_load(1, 1), xt_bin(2, 6, .Lt, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [xt_const(3, .U64, 1)], .Return { value: 3, origin: .None }),
+        xt_block(2, [xt_const(4, .U64, 0)], .Return { value: 4, origin: .None }),
+    ])
+    m.functions.push(BirFunctionEntry { def: di, function: fi })
+    defs.push(di)
+    syms.push(AsmSymbol { def: di, symbol: "nft_i64_lt" })
+
+    let dl = next_def
+    let fl = xt_fn(dl, .None, [
+        BirParam { name: "a", slot: 0, ty: 6, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 6, convention: .Read },
+    ], 2, [xt_slot(0, "a", 6, .ParamValue), xt_slot(1, "b", 6, .ParamValue)], [6, 6, 2], [
+        xt_block(0, [xt_load(0, 0), xt_load(1, 1), xt_bin(2, 6, .Le, 0, 1)], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [], .Return { value: 2, origin: .None }),
+        xt_block(2, [], .Return { value: 2, origin: .None }),
+    ])
+    m.functions.push(BirFunctionEntry { def: dl, function: fl })
+    defs.push(dl)
+    syms.push(AsmSymbol { def: dl, symbol: "nft_i64_le_live" })
+
+    let obj = elf64_object(native_image(m, defs, syms, .X86_64Linux, .None)?) ?? fail NativeGap.Inst(.Elf64WriteRefused)
+    let cc_src = """
+        #include <math.h>
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #define DECL_SWAP(N) extern void nft_swap_##N(void *, void *);
+        DECL_SWAP(0) DECL_SWAP(1) DECL_SWAP(2) DECL_SWAP(3) DECL_SWAP(4)
+        DECL_SWAP(5) DECL_SWAP(6) DECL_SWAP(7) DECL_SWAP(8) DECL_SWAP(9)
+        DECL_SWAP(12) DECL_SWAP(16) DECL_SWAP(24) DECL_SWAP(35)
+        static void check_swap(void (*fn)(void *, void *), size_t n) {
+            uint8_t a[64], b[64];
+            memset(a, 0xAA, sizeof(a));
+            memset(b, 0x55, sizeof(b));
+            for (size_t i = 0; i < n; i++) { a[8 + i] = (uint8_t)(i + 1); b[8 + i] = (uint8_t)(200 - i); }
+            fn(a + 8, b + 8);
+            for (size_t i = 0; i < 8; i++) if (a[i] != 0xAA || b[i] != 0x55 || a[8 + n + i] != 0xAA || b[8 + n + i] != 0x55) exit(10 + (int)n);
+            for (size_t i = 0; i < n; i++) if (a[8 + i] != (uint8_t)(200 - i) || b[8 + i] != (uint8_t)(i + 1)) exit(50 + (int)n);
+            fn(a + 8, a + 8); // self-swap
+            for (size_t i = 0; i < n; i++) if (a[8 + i] != (uint8_t)(200 - i)) exit(90 + (int)n);
+        }
+        #define DECL_CMP(T, TAG, OP) extern uint64_t nft_##TAG##_##OP##_0(T, T); extern uint64_t nft_##TAG##_##OP##_1(T, T); extern uint64_t nft_##TAG##_##OP##_2(T, T);
+        #define DECL_ALL(T, TAG) DECL_CMP(T, TAG, eq) DECL_CMP(T, TAG, ne) DECL_CMP(T, TAG, lt) DECL_CMP(T, TAG, le) DECL_CMP(T, TAG, gt) DECL_CMP(T, TAG, ge)
+        DECL_ALL(double, f64)
+        DECL_ALL(float, f32)
+        extern double nft_sum4_f64(double, double, double, double);
+        extern float nft_sum4_f32(float, float, float, float);
+        extern uint64_t nft_i64_lt(int64_t, int64_t);
+        extern uint8_t nft_i64_le_live(int64_t, int64_t);
+        int main(void) {
+            check_swap(nft_swap_0, 0); check_swap(nft_swap_1, 1); check_swap(nft_swap_2, 2);
+            check_swap(nft_swap_3, 3); check_swap(nft_swap_4, 4); check_swap(nft_swap_5, 5);
+            check_swap(nft_swap_6, 6); check_swap(nft_swap_7, 7); check_swap(nft_swap_8, 8);
+            check_swap(nft_swap_9, 9); check_swap(nft_swap_12, 12); check_swap(nft_swap_16, 16);
+            check_swap(nft_swap_24, 24); check_swap(nft_swap_35, 35);
+            double ds[] = { -INFINITY, -1.5, -0.0, 0.0, 1.5, INFINITY, NAN };
+            int nd = (int)(sizeof(ds) / sizeof(ds[0]));
+            for (int i = 0; i < nd; i++) for (int j = 0; j < nd; j++) {
+                double x = ds[i], y = ds[j];
+                if (nft_f64_eq_0(x, y) != (uint64_t)(x == y) || nft_f64_eq_1(x, y) != (uint64_t)(x == y) || nft_f64_eq_2(x, y) != (uint64_t)(x == y)) return 101;
+                if (nft_f64_ne_0(x, y) != (uint64_t)(x != y) || nft_f64_ne_1(x, y) != (uint64_t)(x != y) || nft_f64_ne_2(x, y) != (uint64_t)(x != y)) return 102;
+                if (nft_f64_lt_0(x, y) != (uint64_t)(x <  y) || nft_f64_lt_1(x, y) != (uint64_t)(x <  y) || nft_f64_lt_2(x, y) != (uint64_t)(x <  y)) return 103;
+                if (nft_f64_le_0(x, y) != (uint64_t)(x <= y) || nft_f64_le_1(x, y) != (uint64_t)(x <= y) || nft_f64_le_2(x, y) != (uint64_t)(x <= y)) return 104;
+                if (nft_f64_gt_0(x, y) != (uint64_t)(x >  y) || nft_f64_gt_1(x, y) != (uint64_t)(x >  y) || nft_f64_gt_2(x, y) != (uint64_t)(x >  y)) return 105;
+                if (nft_f64_ge_0(x, y) != (uint64_t)(x >= y) || nft_f64_ge_1(x, y) != (uint64_t)(x >= y) || nft_f64_ge_2(x, y) != (uint64_t)(x >= y)) return 106;
+                float fx = (float)x, fy = (float)y;
+                if (nft_f32_eq_0(fx, fy) != (uint64_t)(fx == fy) || nft_f32_eq_1(fx, fy) != (uint64_t)(fx == fy) || nft_f32_eq_2(fx, fy) != (uint64_t)(fx == fy)) return 111;
+                if (nft_f32_ne_0(fx, fy) != (uint64_t)(fx != fy) || nft_f32_ne_1(fx, fy) != (uint64_t)(fx != fy) || nft_f32_ne_2(fx, fy) != (uint64_t)(fx != fy)) return 112;
+                if (nft_f32_lt_0(fx, fy) != (uint64_t)(fx <  fy) || nft_f32_lt_1(fx, fy) != (uint64_t)(fx <  fy) || nft_f32_lt_2(fx, fy) != (uint64_t)(fx <  fy)) return 113;
+                if (nft_f32_le_0(fx, fy) != (uint64_t)(fx <= fy) || nft_f32_le_1(fx, fy) != (uint64_t)(fx <= fy) || nft_f32_le_2(fx, fy) != (uint64_t)(fx <= fy)) return 114;
+                if (nft_f32_gt_0(fx, fy) != (uint64_t)(fx >  fy) || nft_f32_gt_1(fx, fy) != (uint64_t)(fx >  fy) || nft_f32_gt_2(fx, fy) != (uint64_t)(fx >  fy)) return 115;
+                if (nft_f32_ge_0(fx, fy) != (uint64_t)(fx >= fy) || nft_f32_ge_1(fx, fy) != (uint64_t)(fx >= fy) || nft_f32_ge_2(fx, fy) != (uint64_t)(fx >= fy)) return 116;
+            }
+            if (nft_sum4_f64(1.25, 2.5, 3.75, -0.5) != 7.0) return 120;
+            if (nft_sum4_f32(1.25f, 2.5f, 3.75f, -0.5f) != 7.0f) return 121;
+            if (nft_i64_lt(-5, 3) != 1 || nft_i64_lt(3, 3) != 0 || nft_i64_lt(5, -3) != 0) return 122;
+            if ((nft_i64_le_live(-5, 3) & 1) != 1 || (nft_i64_le_live(3, 3) & 1) != 1 || (nft_i64_le_live(5, -3) & 1) != 0) return 123;
+            return 0;
+        }
+        """
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-nft")?
+        defer { let _ = try std.os.remove_all(dir) }
+        std.sys.Fs.write("${dir}/nft.o", obj)?
+        shard_test_write("${dir}/main.c", cc_src)?
+        let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -no-pie nft.o main.c -o check && ./check", "sh", dir.clone(), ir_judge_cc()])?
+    }
+}
+
+priv fn nft_barrier_check(barrier: BirInst, want_kept: bool, dst_is_u64: bool) {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .F64 })     // 3
+    m.types.push(.Scalar { scalar: .F32 })     // 4
+    m.types.push(.Str)                         // 5
+    m.types.push(.Array { elem: 1, len: 4 })   // 6
+    let rhs_gp: u32 = if dst_is_u64 { 3 } else { 0 }
+    let insts: Vec<BirInst> = [
+        xt_const(0, .U64, 17),
+        xt_const(1, .F64, 0x4022_0000_0000_0000u64), // 9.0
+        xt_const(2, .F32, 0x4180_0000u64),           // 16.0
+        barrier.clone(),
+        xt_bin(6, 1, .IntAddWrap, 0, rhs_gp),
+        xt_bin(7, 3, .FloatAdd, 1, 1),
+        xt_bin(8, 4, .FloatAdd, 2, 2),
+    ]
+    let f = xt_fn(0, .None, [], 1, [
+        xt_slot(0, "su", 1, .Local),
+        xt_slot(1, "sf", 3, .Local),
+        xt_slot(2, "sa", 6, .Local),
+        xt_slot(3, "ss", 5, .Local),
+    ], [1, 3, 4, 1, 3, 4, 1, 3, 4, 5], [xt_res(move insts, 6)])
+    let scan = native_scan(m, f, 0)
+    assert check_alloc(m, f, 0, scan) is .None
+    assert scan.rows[3].dst is .Home
+    assert scan.phys[scan.rows[3].left.interval] is .Home
+    assert scan.phys[scan.rows[3].right.interval] is .Home
+    if dst_is_u64 {
+        assert scan.phys[scan.rows[4].right.interval] is .Home
+    }
+    if want_kept {
+        assert scan.rows[0].dst is .Gp
+        assert scan.phys[scan.rows[4].left.interval] is .Gp
+        assert scan.rows[1].dst is .Fp
+        assert scan.phys[scan.rows[5].left.interval] is .Fp
+        assert scan.rows[2].dst is .Fp
+        assert scan.phys[scan.rows[6].left.interval] is .Fp
+    } else {
+        assert scan.rows[0].dst is .Home
+        assert scan.phys[scan.rows[4].left.interval] is .Home
+        assert scan.rows[1].dst is .Home
+        assert scan.phys[scan.rows[5].left.interval] is .Home
+        assert scan.rows[2].dst is .Home
+        assert scan.phys[scan.rows[6].left.interval] is .Home
+    }
+}
+
+priv fn nft_redef_check(rinst: BirInst, fp: bool) {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .F64 }) // 3
+    let ty: u32 = if fp { 3 } else { 1 }
+    let insts: Vec<BirInst> = if fp {
+        [
+            xt_const(0, .F64, 0x4059_0000_0000_0000u64), // 100.0
+            xt_const(1, .F64, 0x4014_0000_0000_0000u64), // 5.0
+            rinst.clone(),
+            xt_bin(2, 3, .FloatAdd, 0, 1),
+        ]
+    } else {
+        [
+            xt_const(0, .U64, 111),
+            xt_const(1, .U64, 222),
+            rinst.clone(),
+            xt_bin(2, 1, .IntAddWrap, 0, 1),
+        ]
+    }
+    let f = xt_fn(0, .None, [], ty, [xt_slot(0, "s", ty, .Local)], [ty, ty, ty, ty], [xt_res(move insts, 2)])
+    let scan = native_scan(m, f, 0)
+    assert check_alloc(m, f, 0, scan) is .None
+    assert scan.rows[0].dst is .Home
+    assert scan.phys[scan.rows[3].left.interval] is .Home
+    if fp {
+        assert scan.rows[1].dst is .Fp
+        assert scan.phys[scan.rows[3].right.interval] is .Fp
+    } else {
+        assert scan.rows[1].dst is .Gp
+        assert scan.phys[scan.rows[3].right.interval] is .Gp
+    }
+}
+
+priv fn nft_counted_scan_check(mode: u8) fails { NativeGap } {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .F64 }) // 3
+    m.types.push(.Str)                     // 4
+    let guard_slot = BirSlot { id: 0, name: "g", ty: 1, kind: .Local, guarded: true }
+    let mid = if mode == 2u8 {
+        let inst = xt_load(2, 0)
+        inst.ownership = .Some(.Read { dst: 2, access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, loan: 0 })
+        inst
+    } else {
+        xt_store(0, 0)
+    }
+    let f = xt_fn(0, .None, [], 1, [guard_slot], [1, 3, 1, 4, 1, 3], [xt_res([
+        xt_const(0, .U64, 7),
+        xt_const(1, .F64, 0x4010_0000_0000_0000u64),
+        xt_const(2, .U64, 9),
+        mid,
+        xt_bin(4, 1, .IntAddWrap, 0, 0),
+        xt_bin(5, 3, .FloatAdd, 1, 1),
+    ], 4)])
+    let own = nft_counts(f)
+    if mode == 0u8 {
+        own.blocks[0].insts[3].dead_uses = [2]
+        own.regs[2].needs_zero = true
+    } else if mode == 1u8 {
+        own.blocks[0].insts[3].dead_uses = [3]
+    }
+    f.counted = .Some(move own)
+    let scan = native_scan(m, f, 0)
+    assert check_alloc(m, f, 0, scan) is .None
+    if mode == 0u8 {
+        assert scan.rows[0].dst is .Gp && scan.rows[1].dst is .Fp
+        m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+        let (xo, ao) = nft_lower_dev_both(m, NativeProgram { owner: "own", steps: .Own { limit: 100 } })?
+        assert xo.text.len() > 0 && ao.text.len() > 0
+        let (xs, as_) = nft_lower_dev_both(m, NativeProgram { owner: "shared", steps: .Shared })?
+        assert xs.text.len() > 0 && as_.text.len() > 0
+    } else {
+        assert scan.rows[0].dst is .Home && scan.rows[1].dst is .Home
+    }
+}
+
+test "native_scan: preserves live GP/FP lanes across audited ops and evicts on clobbers and defs" {
+    // Audited call-free scalar barriers preserve live GP, F64, and F32 lanes.
+    nft_barrier_check(xt_load(3, 0), true, true)
+    nft_barrier_check(xt_load(4, 1), true, false)
+    nft_barrier_check(xt_store(0, 0), true, false)
+    nft_barrier_check(xt_store(1, 1), true, false)
+    nft_barrier_check(xt_inst(.Copy { dst: 3, src: 0 }), true, true)
+    nft_barrier_check(xt_inst(.BlackBox { dst: 3, ty: 1, src: 0 }), true, true)
+    nft_barrier_check(xt_inst(.MathUnary { dst: 4, scalar: .F64, op: .Sqrt, src: 1 }), true, false)
+    nft_barrier_check(xt_inst(.MathUnary { dst: 5, scalar: .F32, op: .Sqrt, src: 2 }), true, false)
+    nft_barrier_check(xt_inst(.MathUnary { dst: 4, scalar: .F64, op: .Abs, src: 1 }), true, false)
+    nft_barrier_check(xt_inst(.MathUnary { dst: 5, scalar: .F32, op: .Abs, src: 2 }), true, false)
+    nft_barrier_check(xt_inst(.AtomicFence { order: 0 }), true, false)
+    nft_barrier_check(xt_inst(.ContractBegin), true, false)
+    nft_barrier_check(xt_inst(.ContractEnd), true, false)
+    nft_barrier_check(xt_inst(.TraceFail { step: .Raise }), true, false)
+
+    // Calls, libm ops, and non-plain/non-scalar places evict both banks to .Home.
+    nft_barrier_check(xt_inst(.UnwindEnd { prev: 0 }), false, false)
+    nft_barrier_check(xt_call(3, 1, 0), false, false)
+    nft_barrier_check(xt_bin(4, 3, .FloatRem, 1, 1), false, false)
+    nft_barrier_check(xt_inst(.MathUnary { dst: 4, scalar: .F64, op: .Floor, src: 1 }), false, false)
+    nft_barrier_check(xt_inst(.LoadPlace {
+        dst: 3,
+        place: BirPlace { root: 2, projections: [BirProj.Index { index: 0, elem_ty: 1, bounds: .Checked }] },
+    }), false, false)
+    nft_barrier_check(xt_load(9, 3), false, false)
+
+    // Non-SSA GP redefinition evicts only the redefined reg; an unrelated live GP stays in its lane.
+    nft_redef_check(xt_load(0, 0), false)
+    nft_redef_check(xt_inst(.Copy { dst: 0, src: 3 }), false)
+    nft_redef_check(xt_inst(.BlackBox { dst: 0, ty: 1, src: 3 }), false)
+
+    // Non-SSA FP redefinition evicts only the redefined reg; an unrelated live FP stays in its lane.
+    nft_redef_check(xt_load(0, 0), true)
+    nft_redef_check(xt_inst(.Copy { dst: 0, src: 3 }), true)
+    nft_redef_check(xt_inst(.BlackBox { dst: 0, ty: 3, src: 3 }), true)
+    nft_redef_check(xt_inst(.MathUnary { dst: 0, scalar: .F64, op: .Sqrt, src: 3 }), true)
+    nft_redef_check(xt_inst(.MathUnary { dst: 0, scalar: .F64, op: .Abs, src: 3 }), true)
+
+    // Counted mode: scalar dead_uses and guarded plain scalar slots keep lanes; non-scalar dead_uses
+    // and ownership-annotated instructions evict lanes; steps Own/Shared lower cleanly on both targets.
+    nft_counted_scan_check(0u8)?
+    nft_counted_scan_check(1u8)?
+    nft_counted_scan_check(2u8)?
+}
+
+test "native_scan x64 runtime: GP/FP values survive audited ops and redefined dst reads from home" {
+    if !std.os.linux() || !(provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) }) { return }
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .F64 }) // 3
+    m.types.push(.Scalar { scalar: .F32 }) // 4
+    let defs: Vec<u32> = []
+    let syms: Vec<AsmSymbol> = []
+
+    // 0: Helper that uses all 4 GP lanes and 4 FP lanes so calls overwrite caller-saved lanes.
+    let f_clob = xt_fn(0, .None, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }], 1, [
+        xt_slot(0, "x", 1, .ParamValue),
+    ], [1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .U64, 0x1111_1111_1111_1111u64),
+        xt_const(2, .U64, 0x2222_2222_2222_2222u64),
+        xt_const(3, .U64, 0x3333_3333_3333_3333u64),
+        xt_const(4, .U64, 0x4444_4444_4444_4444u64),
+        xt_const(8, .F64, 0x4059_0000_0000_0000u64),
+        xt_const(9, .F64, 0x4069_0000_0000_0000u64),
+        xt_const(10, .F64, 0x4079_0000_0000_0000u64),
+        xt_const(11, .F64, 0x4089_0000_0000_0000u64),
+        xt_bin(5, 1, .BitXor, 1, 2),
+        xt_bin(6, 1, .BitXor, 3, 4),
+        xt_bin(7, 1, .IntAddWrap, 5, 6),
+        xt_bin(12, 3, .FloatAdd, 8, 9),
+        xt_bin(13, 3, .FloatAdd, 10, 11),
+        xt_bin(14, 3, .FloatAdd, 12, 13),
+    ], 7)])
+    let s_clob = native_scan(m, f_clob, 0)
+    assert check_alloc(m, f_clob, 0, s_clob) is .None
+    assert s_clob.rows[1].dst is .Gp && s_clob.rows[2].dst is .Gp && s_clob.rows[3].dst is .Gp && s_clob.rows[4].dst is .Gp
+    assert s_clob.rows[5].dst is .Fp && s_clob.rows[6].dst is .Fp && s_clob.rows[7].dst is .Fp && s_clob.rows[8].dst is .Fp
+    m.functions.push(BirFunctionEntry { def: 0, function: f_clob })
+    defs.push(0)
+    syms.push(AsmSymbol { def: 0, symbol: "nft_clobber_lanes" })
+
+    // 1: All 4 GP lanes survive StorePlace, LoadPlace (local & inout), Copy, BlackBox,
+    //    MathUnary(Sqrt/Abs for F64/F32), AtomicFence, and ContractBegin/End.
+    let f_gp = xt_fn(1, .None, [
+        BirParam { name: "x", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "io", slot: 1, ty: 1, convention: .Inout },
+        BirParam { name: "out_cp", slot: 2, ty: 1, convention: .Inout },
+        BirParam { name: "out_bb", slot: 3, ty: 1, convention: .Inout },
+    ], 1, [
+        xt_slot(0, "x", 1, .ParamValue),
+        xt_slot(1, "io", 1, .ParamInout),
+        xt_slot(2, "out_cp", 1, .ParamInout),
+        xt_slot(3, "out_bb", 1, .ParamInout),
+        xt_slot(4, "tmp", 1, .Local),
+    ], [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 4, 4, 4], [xt_res([
+        xt_load(0, 0),
+        xt_const(1, .U64, 10),
+        xt_const(2, .U64, 20),
+        xt_const(3, .U64, 30),
+        xt_const(4, .U64, 40),
+        xt_const(17, .F64, 0xC039_0000_0000_0000u64), // -25.0
+        xt_const(20, .F32, 0xC110_0000u64),           // -9.0f32
+        xt_bin(5, 1, .IntAddWrap, 0, 1),              // ii=7:  g0 = x + 10
+        xt_bin(6, 1, .IntAddWrap, 5, 5),              // ii=8:  g1 = g0 + g0
+        xt_bin(7, 1, .IntAddWrap, 5, 6),              // ii=9:  g2 = g0 + g1
+        xt_bin(8, 1, .IntAddWrap, 6, 7),              // ii=10: g3 = g1 + g2
+        xt_store(4, 5),                               // tmp = g0
+        xt_load(9, 4),                                // r_ld = g0
+        xt_load(10, 1),                               // r_io = *io
+        xt_inst(.Copy { dst: 11, src: 7 }),           // r_cp = g2
+        xt_inst(.BlackBox { dst: 12, ty: 1, src: 8 }),// r_bb = g3
+        xt_store(2, 11),                              // *out_cp = g2
+        xt_store(3, 12),                              // *out_bb = g3
+        xt_inst(.MathUnary { dst: 18, scalar: .F64, op: .Abs, src: 17 }),
+        xt_inst(.MathUnary { dst: 19, scalar: .F64, op: .Sqrt, src: 18 }),
+        xt_inst(.MathUnary { dst: 21, scalar: .F32, op: .Abs, src: 20 }),
+        xt_inst(.MathUnary { dst: 22, scalar: .F32, op: .Sqrt, src: 21 }),
+        xt_inst(.AtomicFence { order: 0 }),
+        xt_inst(.ContractBegin),
+        xt_inst(.ContractEnd),
+        xt_bin(13, 1, .IntAddWrap, 5, 6),             // ii=25: g0 + g1 (from lanes)
+        xt_bin(14, 1, .IntAddWrap, 7, 8),             // ii=26: g2 + g3 (from lanes)
+        xt_bin(15, 1, .IntAddWrap, 13, 14),
+        xt_bin(16, 1, .IntAddWrap, 15, 9),
+        xt_bin(16, 1, .IntAddWrap, 16, 10),
+    ], 16)])
+    let s_gp = native_scan(m, f_gp, 0)
+    assert check_alloc(m, f_gp, 0, s_gp) is .None
+    assert s_gp.rows[7].dst is .Gp && s_gp.rows[8].dst is .Gp && s_gp.rows[9].dst is .Gp && s_gp.rows[10].dst is .Gp
+    assert s_gp.phys[s_gp.rows[25].left.interval] is .Gp && s_gp.phys[s_gp.rows[25].right.interval] is .Gp
+    assert s_gp.phys[s_gp.rows[26].left.interval] is .Gp && s_gp.phys[s_gp.rows[26].right.interval] is .Gp
+    assert s_gp.phys[s_gp.rows[28].right.interval] is .Home && s_gp.phys[s_gp.rows[29].right.interval] is .Home
+    m.functions.push(BirFunctionEntry { def: 1, function: f_gp })
+    defs.push(1)
+    syms.push(AsmSymbol { def: 1, symbol: "nft_survive_gp" })
+
+    // 2: 4 live F64 lanes survive LoadPlace, StorePlace, Copy, BlackBox, Sqrt, Abs, and AtomicFence.
+    let f_fp64 = xt_fn(2, .None, [
+        BirParam { name: "a", slot: 0, ty: 3, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 3, convention: .Read },
+        BirParam { name: "neg", slot: 2, ty: 3, convention: .Read },
+        BirParam { name: "sq", slot: 3, ty: 3, convention: .Read },
+    ], 3, [
+        xt_slot(0, "a", 3, .ParamValue),
+        xt_slot(1, "b", 3, .ParamValue),
+        xt_slot(2, "neg", 3, .ParamValue),
+        xt_slot(3, "sq", 3, .ParamValue),
+        xt_slot(4, "tmp", 3, .Local),
+    ], [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_load(2, 2),
+        xt_load(3, 3),
+        xt_const(4, .F64, 0x3FF8_0000_0000_0000u64), // 1.5
+        xt_const(5, .F64, 0x4004_0000_0000_0000u64), // 2.5
+        xt_bin(6, 3, .FloatAdd, 0, 4),               // ii=6: f0 = a + 1.5
+        xt_bin(7, 3, .FloatAdd, 1, 5),               // ii=7: f1 = b + 2.5
+        xt_bin(8, 3, .FloatMul, 6, 5),               // ii=8: f2 = f0 * 2.5
+        xt_bin(9, 3, .FloatSub, 7, 4),               // ii=9: f3 = f1 - 1.5
+        xt_store(4, 6),                              // tmp = f0
+        xt_load(10, 4),                              // ld = f0
+        xt_inst(.Copy { dst: 11, src: 7 }),          // cp = f1
+        xt_inst(.BlackBox { dst: 12, ty: 3, src: 8 }),
+        xt_inst(.MathUnary { dst: 13, scalar: .F64, op: .Abs, src: 2 }),
+        xt_inst(.MathUnary { dst: 14, scalar: .F64, op: .Sqrt, src: 3 }),
+        xt_inst(.AtomicFence { order: 0 }),
+        xt_bin(15, 3, .FloatAdd, 6, 7),              // ii=17
+        xt_bin(15, 3, .FloatAdd, 15, 8),
+        xt_bin(15, 3, .FloatAdd, 15, 9),
+        xt_bin(15, 3, .FloatAdd, 15, 10),
+        xt_bin(15, 3, .FloatAdd, 15, 11),
+        xt_bin(15, 3, .FloatAdd, 15, 12),
+        xt_bin(15, 3, .FloatAdd, 15, 13),
+        xt_bin(15, 3, .FloatAdd, 15, 14),
+    ], 15)])
+    let s_fp64 = native_scan(m, f_fp64, 0)
+    assert check_alloc(m, f_fp64, 0, s_fp64) is .None
+    assert s_fp64.rows[6].dst is .Fp && s_fp64.rows[7].dst is .Fp && s_fp64.rows[8].dst is .Fp && s_fp64.rows[9].dst is .Fp
+    assert s_fp64.phys[s_fp64.rows[17].left.interval] is .Fp && s_fp64.phys[s_fp64.rows[17].right.interval] is .Fp
+    m.functions.push(BirFunctionEntry { def: 2, function: f_fp64 })
+    defs.push(2)
+    syms.push(AsmSymbol { def: 2, symbol: "nft_survive_fp64" })
+
+    // 3: Live F32 lanes survive audited ops (including Sqrt/Abs).
+    let f_fp32 = xt_fn(3, .None, [
+        BirParam { name: "a", slot: 0, ty: 4, convention: .Read },
+        BirParam { name: "neg", slot: 1, ty: 4, convention: .Read },
+        BirParam { name: "sq", slot: 2, ty: 4, convention: .Read },
+    ], 4, [
+        xt_slot(0, "a", 4, .ParamValue),
+        xt_slot(1, "neg", 4, .ParamValue),
+        xt_slot(2, "sq", 4, .ParamValue),
+        xt_slot(3, "tmp", 4, .Local),
+    ], [4, 4, 4, 4, 4, 4, 4, 4, 4], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_load(2, 2),
+        xt_const(3, .F32, 0x4000_0000u64),           // 2.0f32
+        xt_bin(4, 4, .FloatAdd, 0, 3),               // ii=4: f0 = a + 2.0f32
+        xt_store(3, 4),
+        xt_load(5, 3),
+        xt_inst(.MathUnary { dst: 6, scalar: .F32, op: .Abs, src: 1 }),
+        xt_inst(.MathUnary { dst: 7, scalar: .F32, op: .Sqrt, src: 2 }),
+        xt_bin(8, 4, .FloatAdd, 4, 5),               // ii=9
+        xt_bin(8, 4, .FloatAdd, 8, 6),
+        xt_bin(8, 4, .FloatAdd, 8, 7),
+    ], 8)])
+    let s_fp32 = native_scan(m, f_fp32, 0)
+    assert check_alloc(m, f_fp32, 0, s_fp32) is .None
+    assert s_fp32.rows[4].dst is .Fp && s_fp32.phys[s_fp32.rows[9].left.interval] is .Fp
+    m.functions.push(BirFunctionEntry { def: 3, function: f_fp32 })
+    defs.push(3)
+    syms.push(AsmSymbol { def: 3, symbol: "nft_survive_fp32" })
+
+    // 4: Non-SSA GP redefinition by LoadPlace, Copy, and BlackBox must reload from home while
+    //    keeping `keep` in a GP lane.
+    let f_rgp = xt_fn(4, .None, [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "p", slot: 2, ty: 1, convention: .Inout },
+    ], 1, [
+        xt_slot(0, "a", 1, .ParamValue),
+        xt_slot(1, "b", 1, .ParamValue),
+        xt_slot(2, "p", 1, .ParamInout),
+    ], [1, 1, 1, 1, 1, 1], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_const(2, .U64, 100),
+        xt_bin(3, 1, .IntAddWrap, 0, 2),             // ii=3: keep = a + 100
+        xt_const(4, .U64, 0xDEAD_BEEFu64),           // ii=4: stale r4
+        xt_load(4, 2),                               // r4 = *p
+        xt_bin(5, 1, .IntAddWrap, 4, 3),             // ii=6: *p + keep
+        xt_const(4, .U64, 0xCAFE_BABEu64),           // ii=7: stale r4
+        xt_inst(.Copy { dst: 4, src: 1 }),           // r4 = b
+        xt_bin(5, 1, .IntAddWrap, 5, 4),             // ii=9
+        xt_const(4, .U64, 0xBAD0_F00Du64),           // ii=10: stale r4
+        xt_inst(.BlackBox { dst: 4, ty: 1, src: 1 }),// r4 = b
+        xt_bin(5, 1, .IntAddWrap, 5, 4),             // ii=12
+        xt_bin(5, 1, .IntAddWrap, 5, 3),             // ii=13: + keep
+    ], 5)])
+    let s_rgp = native_scan(m, f_rgp, 0)
+    assert check_alloc(m, f_rgp, 0, s_rgp) is .None
+    assert s_rgp.rows[3].dst is .Gp && s_rgp.phys[s_rgp.rows[13].right.interval] is .Gp
+    assert s_rgp.rows[4].dst is .Home && s_rgp.phys[s_rgp.rows[6].left.interval] is .Home
+    assert s_rgp.rows[7].dst is .Home && s_rgp.phys[s_rgp.rows[9].right.interval] is .Home
+    assert s_rgp.rows[10].dst is .Home && s_rgp.phys[s_rgp.rows[12].right.interval] is .Home
+    m.functions.push(BirFunctionEntry { def: 4, function: f_rgp })
+    defs.push(4)
+    syms.push(AsmSymbol { def: 4, symbol: "nft_redef_gp" })
+
+    // 5: Non-SSA FP redefinition by Sqrt, Abs, LoadPlace, Copy, and BlackBox reloads from home.
+    let f_rfp = xt_fn(5, .None, [
+        BirParam { name: "sq", slot: 0, ty: 3, convention: .Read },
+        BirParam { name: "neg", slot: 1, ty: 3, convention: .Read },
+        BirParam { name: "k", slot: 2, ty: 3, convention: .Read },
+    ], 3, [
+        xt_slot(0, "sq", 3, .ParamValue),
+        xt_slot(1, "neg", 3, .ParamValue),
+        xt_slot(2, "k", 3, .ParamValue),
+    ], [3, 3, 3, 3, 3, 3, 3], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_load(2, 2),
+        xt_const(3, .F64, 0x3FF0_0000_0000_0000u64), // 1.0
+        xt_bin(4, 3, .FloatAdd, 2, 3),               // ii=4: keep = k + 1.0
+        xt_const(5, .F64, 0x408F_4000_0000_0000u64), // 1000.0
+        xt_inst(.MathUnary { dst: 5, scalar: .F64, op: .Sqrt, src: 0 }),
+        xt_bin(6, 3, .FloatAdd, 5, 4),               // ii=7
+        xt_const(5, .F64, 0x409F_4000_0000_0000u64), // 2000.0
+        xt_inst(.MathUnary { dst: 5, scalar: .F64, op: .Abs, src: 1 }),
+        xt_bin(6, 3, .FloatAdd, 6, 5),               // ii=10
+        xt_const(5, .F64, 0x40A7_7000_0000_0000u64), // 3000.0
+        xt_load(5, 0),
+        xt_bin(6, 3, .FloatAdd, 6, 5),               // ii=13
+        xt_const(5, .F64, 0x40AF_4000_0000_0000u64), // 4000.0
+        xt_inst(.Copy { dst: 5, src: 1 }),
+        xt_bin(6, 3, .FloatAdd, 6, 5),               // ii=16
+        xt_const(5, .F64, 0x40B3_8800_0000_0000u64), // 5000.0
+        xt_inst(.BlackBox { dst: 5, ty: 3, src: 0 }),
+        xt_bin(6, 3, .FloatAdd, 6, 5),               // ii=19
+        xt_bin(6, 3, .FloatAdd, 6, 4),               // ii=20
+    ], 6)])
+    let s_rfp = native_scan(m, f_rfp, 0)
+    assert check_alloc(m, f_rfp, 0, s_rfp) is .None
+    assert s_rfp.rows[4].dst is .Fp && s_rfp.phys[s_rfp.rows[20].right.interval] is .Fp
+    assert s_rfp.phys[s_rfp.rows[7].left.interval] is .Home
+    assert s_rfp.phys[s_rfp.rows[10].right.interval] is .Home
+    assert s_rfp.phys[s_rfp.rows[13].right.interval] is .Home
+    assert s_rfp.phys[s_rfp.rows[16].right.interval] is .Home
+    assert s_rfp.phys[s_rfp.rows[19].right.interval] is .Home
+    m.functions.push(BirFunctionEntry { def: 5, function: f_rfp })
+    defs.push(5)
+    syms.push(AsmSymbol { def: 5, symbol: "nft_redef_fp" })
+
+    // 6: Call to `nft_clobber_lanes` evicts both GP and FP lanes so post-call uses reload from home.
+    let f_call = xt_fn(6, .None, [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "f", slot: 1, ty: 3, convention: .Read },
+        BirParam { name: "out_f", slot: 2, ty: 3, convention: .Inout },
+    ], 1, [
+        xt_slot(0, "a", 1, .ParamValue),
+        xt_slot(1, "f", 3, .ParamValue),
+        xt_slot(2, "out_f", 3, .ParamInout),
+    ], [1, 3, 1, 3, 1, 3, 1, 1, 3], [xt_res([
+        xt_load(0, 0),
+        xt_load(1, 1),
+        xt_const(2, .U64, 7),
+        xt_const(3, .F64, 0x400C_0000_0000_0000u64), // 3.5
+        xt_bin(4, 1, .IntAddWrap, 0, 2),             // ii=4: g_live = a + 7
+        xt_bin(5, 3, .FloatAdd, 1, 3),               // ii=5: f_live = f + 3.5
+        xt_call(6, 0, 4),                            // clobbers all caller-saved GP/FP lanes
+        xt_bin(7, 1, .IntAddWrap, 4, 4),             // ii=7
+        xt_bin(8, 3, .FloatAdd, 5, 5),               // ii=8
+        xt_store(2, 8),
+    ], 7)])
+    let s_call = native_scan(m, f_call, 0)
+    assert check_alloc(m, f_call, 0, s_call) is .None
+    assert s_call.rows[4].dst is .Home && s_call.rows[5].dst is .Home
+    assert s_call.phys[s_call.rows[7].left.interval] is .Home && s_call.phys[s_call.rows[8].left.interval] is .Home
+    m.functions.push(BirFunctionEntry { def: 6, function: f_call })
+    defs.push(6)
+    syms.push(AsmSymbol { def: 6, symbol: "nft_evict_call" })
+
+    // 7: Live GP survives LoadPlace directly feeding a fused compare-branch.
+    let f_br = xt_fn(7, .None, [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+    ], 1, [
+        xt_slot(0, "a", 1, .ParamValue),
+        xt_slot(1, "b", 1, .ParamValue),
+    ], [1, 1, 1, 1, 2, 1, 1], [
+        xt_block(0, [
+            xt_load(0, 0),
+            xt_const(1, .U64, 10),
+            xt_bin(2, 1, .IntAddWrap, 0, 1),         // ii=2: a + 10 (cached GP)
+            xt_load(3, 1),                           // b (LoadPlace right before fused cmp)
+            xt_bin(4, 1, .Lt, 2, 3),                 // ii=4: (a + 10) < b
+        ], .Branch { cond: 4, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [xt_const(5, .U64, 1)], .Return { value: 5, origin: .None }),
+        xt_block(2, [xt_const(6, .U64, 0)], .Return { value: 6, origin: .None }),
+    ])
+    let s_br = native_scan(m, f_br, 0)
+    assert check_alloc(m, f_br, 0, s_br) is .None
+    assert s_br.rows[2].dst is .Gp && s_br.phys[s_br.rows[4].left.interval] is .Gp
+    assert s_br.phys[s_br.rows[4].right.interval] is .Home
+    m.functions.push(BirFunctionEntry { def: 7, function: f_br })
+    defs.push(7)
+    syms.push(AsmSymbol { def: 7, symbol: "nft_fused_after_load" })
+
+    // 8: skip_home on both operands of fused Lt+Branch, duplicate operand (x+x), and F64/F32 fp_put.
+    let f_sk = xt_fn(8, .None, [
+        BirParam { name: "x", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "d", slot: 1, ty: 3, convention: .Read },
+        BirParam { name: "s", slot: 2, ty: 4, convention: .Read },
+    ], 1, [
+        xt_slot(0, "x", 1, .ParamValue),
+        xt_slot(1, "d", 3, .ParamValue),
+        xt_slot(2, "s", 4, .ParamValue),
+    ], [1, 1, 1, 1, 1, 2, 3, 3, 3, 4, 4, 4, 1, 1, 1, 1, 1], [
+        xt_block(0, [
+            xt_load(0, 0),
+            xt_const(1, .U64, 3),
+            xt_bin(2, 1, .IntAddWrap, 0, 1),     // x + 3 (skip_home, dup)
+            xt_bin(3, 1, .IntAddWrap, 2, 2),     // 2x + 6 (skip_home, fused lhs)
+            xt_const(4, .U64, 15),               // 15 (skip_home, fused rhs)
+            xt_bin(5, 1, .Lt, 3, 4),             // fused cmp-branch
+        ], .Branch { cond: 5, then_bb: 1, else_bb: 2, weights: .None }),
+        xt_block(1, [
+            xt_load(6, 1),
+            xt_bin(7, 3, .FloatAdd, 6, 6),       // 2d (fp_put skip_home)
+            xt_bin(8, 3, .FloatAdd, 7, 7),       // 4d (fp_put skip_home)
+            xt_load(9, 2),
+            xt_bin(10, 4, .FloatAdd, 9, 9),      // 2s (fp_put skip_home)
+            xt_bin(11, 4, .FloatAdd, 10, 10),    // 4s (fp_put skip_home)
+            xt_inst(.Cast { dst: 12, src_ty: 3, dst_ty: 1, kind: .FloatToIntSatUnsigned, src: 8 }),
+            xt_inst(.Cast { dst: 13, src_ty: 4, dst_ty: 1, kind: .FloatToIntSatUnsigned, src: 11 }),
+            xt_bin(14, 1, .IntAddWrap, 12, 13),
+        ], .Return { value: 14, origin: .None }),
+        xt_block(2, [xt_const(15, .U64, 999)], .Return { value: 15, origin: .None }),
+    ])
+    let u_sk: Vec<u8> = [1, 1, 2, 1, 1, 1, 2, 2, 1, 2, 2, 1, 1, 1, 1, 1, 0]
+    let d_sk: Vec<u8> = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]
+    let s_sk0 = native_scan_full(m, f_sk, 0, [], u_sk, d_sk)
+    assert check_alloc_full(m, f_sk, 0, s_sk0, [], u_sk, d_sk) is .None
+    assert s_sk0.rows[2].skip_home && s_sk0.rows[3].skip_home && s_sk0.rows[4].skip_home
+    let s_sk1 = native_scan_full(m, f_sk, 1, [], u_sk, d_sk)
+    assert check_alloc_full(m, f_sk, 1, s_sk1, [], u_sk, d_sk) is .None
+    assert s_sk1.rows[1].skip_home && s_sk1.rows[2].skip_home
+    assert s_sk1.rows[4].skip_home && s_sk1.rows[5].skip_home
+    // Verify fp_put skip_home shrinks emitted code on both x64 and ARM64.
+    let s_sk1_no = native_scan_with_promoted(m, f_sk, 1, [])
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        assert spt_emit_block_len(m, f_sk, 1, on, [], s_sk1)?.len()
+            < spt_emit_block_len(m, f_sk, 1, on, [], s_sk1_no)?.len()
+    }
+    m.functions.push(BirFunctionEntry { def: 8, function: f_sk })
+    defs.push(8)
+    syms.push(AsmSymbol { def: 8, symbol: "nft_skip_dup_fp_br" })
+
+    let obj = elf64_object(native_image(m, defs, syms, .X86_64Linux, .None)?) ?? fail NativeGap.Inst(.Elf64WriteRefused)
+    let cc_src = """
+        #include <stdint.h>
+        extern uint64_t nft_survive_gp(uint64_t x, uint64_t *io, uint64_t *out_cp, uint64_t *out_bb);
+        extern double nft_survive_fp64(double a, double b, double neg, double sq);
+        extern float nft_survive_fp32(float a, float neg, float sq);
+        extern uint64_t nft_redef_gp(uint64_t a, uint64_t b, uint64_t *p);
+        extern double nft_redef_fp(double sq, double neg, double k);
+        extern uint64_t nft_evict_call(uint64_t a, double f, double *out_f);
+        extern uint64_t nft_fused_after_load(uint64_t a, uint64_t b);
+        extern uint64_t nft_skip_dup_fp_br(uint64_t x, double d, float s);
+        int main(void) {
+            uint64_t io = 77, out_cp = 0, out_bb = 0;
+            uint64_t x = 5;
+            uint64_t g_got = nft_survive_gp(x, &io, &out_cp, &out_bb);
+            uint64_t g0 = x + 10, g1 = g0 + g0, g2 = g0 + g1, g3 = g1 + g2;
+            uint64_t g_want = g0 + g1 + g2 + g3 + g0 + 77;
+            if (g_got != g_want || out_cp != g2 || out_bb != g3) return 1;
+
+            // f0=4.0, f1=6.0, f2=10.0, f3=4.5; +ld(4.0)+cp(6.0)+bb(10.0)+abs(-12.5)+sqrt(81.0) = 66.0
+            if (nft_survive_fp64(2.5, 3.5, -12.5, 81.0) != 66.0) return 2;
+
+            // f0=3.5; +ld(3.5)+abs(-4.25)+sqrt(25.0) = 16.25
+            if (nft_survive_fp32(1.5f, -4.25f, 25.0f) != 16.25f) return 3;
+
+            uint64_t p = 7;
+            // keep = 13 + 100 = 113; (7 + 113) + 19 + 19 + 113 = 271
+            if (nft_redef_gp(13, 19, &p) != 271) return 4;
+
+            // keep = 4.0; sqrt(81)=9 + 4 + abs(-12)=12 + 81 + (-12) + 81 + 4 = 179.0
+            if (nft_redef_fp(81.0, -12.0, 3.0) != 179.0) return 5;
+
+            double out_f = 0.0;
+            uint64_t c_got = nft_evict_call(35, 1.25, &out_f);
+            if (c_got != 84 || out_f != 9.5) return 6;
+
+            if (nft_fused_after_load(5, 16) != 1) return 7;
+            if (nft_fused_after_load(5, 15) != 0) return 8;
+            if (nft_fused_after_load(5, 14) != 0) return 9;
+            // x=4 -> 2*4+6=14 < 15 -> 4*2.5 + 4*1.5 = 16; x=5 -> 16 >= 15 -> 999.
+            if (nft_skip_dup_fp_br(4, 2.5, 1.5f) != 16) return 10;
+            if (nft_skip_dup_fp_br(5, 2.5, 1.5f) != 999) return 11;
+            return 0;
+        }
+        """
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood-nft-clob")?
+        defer { let _ = try std.os.remove_all(dir) }
+        std.sys.Fs.write("${dir}/nft.o", obj)?
+        shard_test_write("${dir}/main.c", cc_src)?
+        let _ = shard_test_command(["-c", "cd \"$$1\" && \"$$2\" -no-pie nft.o main.c -o check && ./check", "sh", dir.clone(), ir_judge_cc()])?
+    }
+}
+
+test "native buf_pop and buf_truncate: skip COW on non-owning buf<u8>, keep COW guard on owning buf<str>" {
+    let m = xt_base()
+    m.types.push(.Scalar { scalar: .U8 }) // 3
+    m.types.push(.Buf { elem: 3 })        // 4: buf<u8>
+    m.types.push(.Str)                    // 5: str
+    m.types.push(.Buf { elem: 5 })        // 6: buf<str>
+    let p0 = BirPlace { root: 0, projections: [] }
+    let f_u8 = xt_fn(0, .None, [BirParam { name: "b", slot: 0, ty: 4, convention: .Inout }], 1, [
+        xt_slot(0, "b", 4, .ParamInout),
+    ], [3, 1, 1], [xt_res([
+        xt_inst(.BufPop { dst: 0, place: p0.clone(), bounds: .Checked }),
+        xt_const(1, .U64, 0),
+        xt_inst(.BufTruncate { place: p0.clone(), len: 1 }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    f_u8.counted = .Some(nft_counts(f_u8))
+    m.functions.push(BirFunctionEntry { def: 0, function: f_u8 })
+    let sites_u8 = NativeProgram { owner: "buf_u8" }
+    sites_u8.glue.insert(4, "u8")
+    let (xu, au) = nft_lower_dev_both(m.clone(), sites_u8)?
+    for r in xu.relocs { assert !r.symbol.contains("buf_cow") }
+    for r in au.relocs { assert !r.symbol.contains("buf_cow") }
+
+    let f_str = xt_fn(0, .None, [BirParam { name: "b", slot: 0, ty: 6, convention: .Inout }], 1, [
+        xt_slot(0, "b", 6, .ParamInout),
+    ], [1, 1], [xt_res([
+        xt_const(0, .U64, 0),
+        xt_inst(.BufTruncate { place: p0, len: 0 }),
+        xt_const(1, .U64, 0),
+    ], 1)])
+    f_str.counted = .Some(nft_counts(f_str))
+    m.functions[0] = BirFunctionEntry { def: 0, function: f_str }
+    let sites_str = NativeProgram { owner: "buf_str" }
+    sites_str.glue.insert(5, "str")
+    sites_str.glue.insert(6, "bstr")
+    let (xs, as_) = nft_lower_dev_both(m, sites_str)?
+    let xs_cow = false
+    for r in xs.relocs { if r.symbol.contains("buf_cow_bstr") { xs_cow = true } }
+    let as_cow = false
+    for r in as_.relocs { if r.symbol.contains("buf_cow_bstr") { as_cow = true } }
+    assert xs_cow && as_cow
+}
+
+test "native lend_place: read-only view over indexed buf skips COW, mut lend keeps COW" {
+    let m = xt_base()
+    m.types.push(.Buf { elem: 1 })  // 3: buf<u64>
+    m.types.push(.View { elem: 1 }) // 4: view u64
+    m.types.push(.Mut { elem: 1 })  // 5: mut u64
+    let idx_p = BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 1, bounds: .Checked }] }
+    let f_view = xt_fn(0, .None, [BirParam { name: "b", slot: 0, ty: 3, convention: .Inout }], 1, [
+        xt_slot(0, "b", 3, .ParamInout),
+    ], [1, 4, 1], [xt_res([
+        xt_const(0, .U64, 0),
+        xt_inst(.LendPlace { dst: 1, place: idx_p.clone() }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    f_view.counted = .Some(nft_counts(f_view))
+    m.functions.push(BirFunctionEntry { def: 0, function: f_view })
+    let sites = NativeProgram { owner: "lend_u64" }
+    sites.glue.insert(3, "bu64")
+    let (xv, av) = nft_lower_dev_both(m.clone(), sites.clone())?
+    for r in xv.relocs { assert !r.symbol.contains("buf_cow") }
+    for r in av.relocs { assert !r.symbol.contains("buf_cow") }
+
+    let f_mut = xt_fn(0, .None, [BirParam { name: "b", slot: 0, ty: 3, convention: .Inout }], 1, [
+        xt_slot(0, "b", 3, .ParamInout),
+    ], [1, 5, 1], [xt_res([
+        xt_const(0, .U64, 0),
+        xt_inst(.LendPlace { dst: 1, place: idx_p }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    f_mut.counted = .Some(nft_counts(f_mut))
+    m.functions[0] = BirFunctionEntry { def: 0, function: f_mut }
+    let (xm, am) = nft_lower_dev_both(m, sites)?
+    let xm_cow = false
+    for r in xm.relocs { if r.symbol.contains("buf_cow_bu64") { xm_cow = true } }
+    let am_cow = false
+    for r in am.relocs { if r.symbol.contains("buf_cow_bu64") { am_cow = true } }
+    assert xm_cow && am_cow
+}
+
+priv fn nft_packet_module() -> BirModule {
+    let m = xt_base()
+    let buf_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Buf { elem: 1 })
+    let fn_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [], ret: 0 })
+    let cp = BirParam { name: "buf", slot: 0, ty: buf_ty, convention: .Read }
+    let callee = xt_fn(1, .None, [cp], 0, [xt_slot(0, "buf", buf_ty, .ParamValue)], [0], [
+        xt_res([xt_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], 0),
+    ])
+    m.functions.push(BirFunctionEntry { def: 1, function: callee })
+    let caller = xt_fn(0, .None, [], 1, [], [buf_ty, fn_ty, 1], [xt_res([
+        xt_inst(BirOp.MakeStackFn { dst: 1, code: 1, captures: [xt_byval(0)] }),
+        xt_const(2, .U64, 0),
+    ], 2)])
+    caller.counted = .Some(nft_counts(caller))
+    m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    m
+}
+
+test "native stack closure packet snapshot gates malloc on heap_deadline and charges heap counters (b2017)" {
+    let m = nft_packet_module()
+    let packet_sites = NativeProgram { owner: "packet" }
+    packet_sites.glue.insert(3, "probe")
+    packet_sites.thunks.insert(1, .Adapter("probe_thunk"))
+    packet_sites.packets.insert(1)
+    let lookup = abi_memo(m)
+    let row = fn_row(lookup.functions, 0) ?? return assert false
+    let caller = m.functions[row].function
+    let probe = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sig = probe.fn_sig(m, caller)?
+    let frame = probe.frame(m, caller, sig, .Some(packet_sites.clone()))?
+    assert frame.snapshots.len() == 1 && frame.snapshots[0].chain
+    let snap_bytes = frame.snapshots[0].bytes
+    assert snap_bytes == 40u64
+    let (x, a) = nft_lower_dev_both(m, packet_sites)?
+    for img in [move x, move a] {
+        let allocs: Vec<u64> = []
+        let deadlines: Vec<u64> = []
+        let bytes: Vec<u64> = []
+        let mallocs: Vec<u64> = []
+        let traps: Vec<u64> = []
+        let prefix = if img.target is .Aarch64 { "_" } else { "" }
+        let want_malloc = if img.target is .Aarch64 { "_malloc" } else { "${X64_C_IMPORT}malloc" }
+        let want_trap = if img.target is .Aarch64 { "_blood_dev_trap_heap_budget_exceeded" } else { "__blood_trap_heap_budget_exceeded" }
+        for r in img.relocs {
+            let at = r.at
+            if r.symbol == "${prefix}blood_dev_heap_allocs_address" { allocs.push(at) }
+            else if r.symbol == "${prefix}blood_dev_heap_deadline_address" { deadlines.push(at) }
+            else if r.symbol == "${prefix}blood_dev_heap_bytes_address" { bytes.push(at) }
+            else if r.symbol == want_malloc { mallocs.push(at) }
+            else if r.symbol == want_trap { traps.push(at) }
+        }
+        assert allocs.len() == 2 && deadlines.len() == 1 && bytes.len() == 1
+        assert mallocs.len() == 1 && traps.len() == 1
+        let first_alloc = if allocs[0] < allocs[1] { allocs[0] } else { allocs[1] }
+        let second_alloc = if allocs[0] < allocs[1] { allocs[1] } else { allocs[0] }
+        assert first_alloc < deadlines[0] && deadlines[0] < mallocs[0]
+        assert mallocs[0] < second_alloc && second_alloc < bytes[0]
+        if img.target is .X86_64 {
+            let xtext = img.text.view_of()
+            // cmp rax, r10; jae rel32 (0F 83) strictly between the deadline call and malloc call.
+            // x64 GOT call relocs point at disp32 of `FF 15 <disp32>` ([at - 2, at + 4)).
+            let Option.Some(jat) = nft_find_bytes_in_range(img.text, [0x4Cu8, 0x39, 0xD0, 0x0Fu8, 0x83], deadlines[0] + 4, mallocs[0] - 2) else { assert false; return }
+            assert jat >= deadlines[0] + 4 && jat + 9 <= mallocs[0] - 2 && jat + 9 <= xtext.len()
+            let rel32 = native_le_u32(xtext, jat + 5).to_i32().to_i64()
+            let tgt = (jat + 9).to_i64() + rel32
+            assert rel32 > 0 && tgt >= 0 && tgt.to_u64() + 9 == traps[0]
+
+            // malloc == NULL: test rax, rax; je rel32 strictly between malloc and the alloc counter call.
+            let Option.Some(oat) = nft_find_bytes_in_range(img.text, [0x48u8, 0x85, 0xC0, 0x0Fu8, 0x84], mallocs[0] + 4, second_alloc - 2) else { assert false; return }
+            assert oat >= mallocs[0] + 4 && oat + 9 <= second_alloc - 2 && oat + 9 <= xtext.len()
+            let oom_rel = native_le_u32(xtext, oat + 5).to_i32().to_i64()
+            let oom_tgt = (oat + 9).to_i64() + oom_rel
+            assert oom_rel > 0 && oom_tgt >= 0 && oom_tgt.to_u64() + 2 <= img.text.len()
+            assert img.text[oom_tgt.to_u64()] == 0x0Fu8 && img.text[oom_tgt.to_u64() + 1] == 0x0Bu8
+            assert tgt != oom_tgt
+
+            // Contiguous bump_heap_counter: mov r11, rax; mov rax, [r11]; movabs r10, delta; add rax, r10; mov [r11], rax.
+            let Option.Some(xa) = nft_find_bytes_in_range(img.text, [
+                0x49u8, 0x89, 0xC3, 0x49, 0x8B, 0x03,
+                0x49, 0xBA, 1, 0, 0, 0, 0, 0, 0, 0,
+                0x4C, 0x01, 0xD0, 0x49, 0x89, 0x03,
+            ], second_alloc + 4, bytes[0] - 2) else { assert false; return }
+            assert xa == second_alloc + 4
+            let Option.Some(xb) = nft_find_bytes_in_range(img.text, [
+                0x49u8, 0x89, 0xC3, 0x49, 0x8B, 0x03,
+                0x49, 0xBA, 0x28, 0, 0, 0, 0, 0, 0, 0,
+                0x4C, 0x01, 0xD0, 0x49, 0x89, 0x03,
+            ], bytes[0] + 4, img.text.len()) else { assert false; return }
+            assert xb == bytes[0] + 4
+        } else {
+            // subs xzr, x9, x10; b.hs imm19 strictly between the deadline call and malloc call.
+            let Option.Some(cmp_at) = nft_find_a64_words(img.text, [0xEB0A_013Fu32], deadlines[0], mallocs[0]) else { assert false; return }
+            let b_at = cmp_at + 4
+            assert b_at + 4 <= mallocs[0] && b_at + 4 <= img.text.len()
+            let b_hs = nft_a64_word(img.text, b_at / 4)
+            assert (b_hs & 0xFF00_001Fu32) == 0x5400_0002u32
+            let imm19 = ((((b_hs >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+            let tgt = match nft_a64_forward_target(b_at, imm19) {
+                Option.Some(v) => v,
+                Option.None => { assert false; return }
+            }
+            assert tgt + 24 == traps[0]
+            assert (nft_a64_word(img.text, tgt / 4) & 0x9F00_0000u32) == 0x1000_0000u32
+            let skip_b = nft_a64_word(img.text, tgt / 4 + 1)
+            assert (skip_b & 0xFC00_0000u32) == 0x1400_0000u32
+            let skip_imm = (((skip_b & 0x03FF_FFFFu32) << 6).to_i32() >> 6).to_i64()
+            match nft_a64_forward_target(tgt + 4, skip_imm) {
+                Option.Some(end) => assert end == traps[0],
+                Option.None => assert false,
+            }
+
+            // malloc == NULL: subs xzr, x0, #0; b.eq imm19 to brk #1 strictly between malloc and the alloc counter call.
+            let Option.Some(cmp0_at) = nft_find_a64_words(img.text, [0xF100_001Fu32], mallocs[0], second_alloc) else { assert false; return }
+            let eq_at = cmp0_at + 4
+            assert eq_at + 4 <= second_alloc && eq_at + 4 <= img.text.len()
+            let b_eq = nft_a64_word(img.text, eq_at / 4)
+            assert (b_eq & 0xFF00_001Fu32) == 0x5400_0000u32
+            let oom_imm = ((((b_eq >> 5) & 0x7_FFFFu32) << 13).to_i32() >> 13).to_i64()
+            let oom_tgt = match nft_a64_forward_target(eq_at, oom_imm) {
+                Option.Some(v) => v,
+                Option.None => { assert false; return }
+            }
+            assert oom_tgt + 4 <= img.text.len()
+            assert nft_a64_word(img.text, oom_tgt / 4) == 0xD420_0020u32
+            assert tgt != oom_tgt
+
+            // bump_heap_counter: mov x11, x0; ldr x9, [x11]; movz x10, #delta; adds x9, x9, x10; str x9, [x11].
+            let Option.Some(alloc_at) = nft_find_a64_words(img.text, [
+                0xAA00_03EBu32, 0xF940_0169u32, 0xD280_002Au32, 0xAB0A_0129u32, 0xF900_0169u32,
+            ], second_alloc, bytes[0]) else { assert false; return }
+            assert alloc_at == second_alloc + 4
+            let Option.Some(byte_at) = nft_find_a64_words(img.text, [
+                0xAA00_03EBu32, 0xF940_0169u32, 0xD280_050Au32, 0xAB0A_0129u32, 0xF900_0169u32,
+            ], bytes[0], img.text.len()) else { assert false; return }
+            assert byte_at == bytes[0] + 4
+            let a_probe = NativeCode { on: .Aarch64MacOs, memo: abi_memo(m) }
+            let a_sig = a_probe.fn_sig(m, caller)?
+            let a_frame = a_probe.frame(m, caller, a_sig, .Some(packet_sites.clone()))?
+            let a_scratch = a_frame.snapshots[0].scratch
+            assert byte_at + 24 <= img.text.len()
+            let reload = nft_a64_word(img.text, byte_at / 4 + 5)
+            assert (reload & 0xFFE0_0FFFu32) == 0xF840_03A9u32
+            let reload_off = ((((reload >> 12) & 0x1FFu32) << 23).to_i32() >> 23)
+            assert reload_off == a_scratch
+        }
+    }
+
+    let sync_sites = NativeProgram { owner: "sync" }
+    sync_sites.glue.insert(3, "probe")
+    sync_sites.thunks.insert(1, .Adapter("probe_thunk"))
+    let (x2, a2) = nft_lower_dev_both(m, sync_sites)?
+    for img in [move x2, move a2] {
+        let prefix = if img.target is .Aarch64 { "_" } else { "" }
+        let want_malloc = if img.target is .Aarch64 { "_malloc" } else { "${X64_C_IMPORT}malloc" }
+        let want_trap = if img.target is .Aarch64 { "_blood_dev_trap_heap_budget_exceeded" } else { "__blood_trap_heap_budget_exceeded" }
+        for r in img.relocs {
+            assert r.symbol != "${prefix}blood_dev_heap_allocs_address"
+            assert r.symbol != "${prefix}blood_dev_heap_deadline_address"
+            assert r.symbol != "${prefix}blood_dev_heap_bytes_address"
+            assert r.symbol != want_malloc
+            assert r.symbol != want_trap
+        }
+    }
+}
+
+test "native stack closure packet snapshot rejects non-dev builds" {
+    let m = nft_packet_module()
+    let lookup = abi_memo(m)
+    let row = fn_row(lookup.functions, 0) ?? return assert false
+    let caller = m.functions[row].function
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux, .Aarch64MacOs] {
+        let sites = NativeProgram { owner: "packet" }
+        sites.glue.insert(3, "probe")
+        sites.thunks.insert(1, .Adapter("probe_thunk"))
+        sites.packets.insert(1)
+        let c = NativeCode { on, memo: abi_memo(m) }
+        let sig = c.fn_sig(m, caller)?
+        let frame = c.frame(m, caller, sig, .Some(sites.clone()))?
+        assert frame.snapshots.len() == 1 && frame.snapshots[0].chain
+        let syms: Vec<AsmSymbol> = []
+        let entries: Vec<Label> = []
+        let defs: Vec<u32> = [0]
+        let b = NativeBody { m, f: caller, sites, syms, entries, defs, frame, dev: false }
+        assert try { c.stack_fn(b, 1, 1, [xt_byval(0)])?; false } catch {
+            NativeGap.Place(.MissingBudgetOrArenaRuntime) => true
+            other => fail other
+        }
+    }
+}
+
+test "native stack closure environment rejects duplicate dst before mutating snapshots (b2017)" {
+    let m = nft_packet_module()
+    let sites = NativeProgram { owner: "dup" }
+    sites.glue.insert(3, "probe")
+    sites.thunks.insert(1, .Adapter("probe_thunk"))
+    sites.packets.insert(1)
+    let lookup = abi_memo(m)
+    let row = fn_row(lookup.functions, 0) ?? return assert false
+    let caller = m.functions[row].function
+    let c = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let sig = c.fn_sig(m, caller)?
+    let frame = c.frame(m, caller, sig, .Some(sites))?
+    assert frame.snapshots.len() == 1
+    let memo = abi_memo(m)
+    let res = try frame.environment(m, mut memo, caller, 1, 1, [xt_byval(0)], true)
+    assert res is .Err(.Call(.StackClosureExtent))
+    assert frame.snapshots.len() == 1
+}
+
+test "native closure extent arithmetic guards reject overflow and i32 overflow (b2017)" {
+    assert align_up(0xffff_ffff_ffff_ffffu64, 16u64) is .None
+    assert align_up(17u64, 16u64) is .Some(32u64)
+    assert align_up(16u64, 16u64) is .Some(16u64)
+    assert align_up(5u64, 1u64) is .Some(5u64)
+    assert align_up(5u64, 0u64) is .Some(5u64)
+    assert checked_i32(0x8000_0000u64) is .None
+    assert checked_i32(0x7fff_ffffu64) is .Some(0x7fff_ffffi32)
+    assert checked_i32(0u64) is .Some(0)
+}
+
+test "native traps: ARM64 trap symbol omits leading underscore on Linux" {
+    let sites = NativeProgram { owner: "t" }
+    let linux = nft_code(.Aarch64Linux)
+    let _ = linux.edge(.BoundsWithIndex)
+    linux.traps(sites)
+    assert linux.a.relocs.len() == 1
+    assert linux.a.relocs[0].symbol == "blood_dev_trap_bounds"
+
+    let mac = nft_code(.Aarch64MacOs)
+    let _ = mac.edge(.BoundsWithIndex)
+    mac.traps(sites)
+    assert mac.a.relocs.len() == 1
+    assert mac.a.relocs[0].symbol == "_blood_dev_trap_bounds"
+}
+
+test "native TypeSize FieldOffset matches Const bytes on x64 and arm64 and rejects tuple or OOB field" {
+    let base = xt_base()
+    if base.refs.len() == 0 { base.refs.push(.Callee { sym: SymbolHash { a: 1, b: 0, c: 0, d: 0 } }) }
+    let dep_def = base.refs.len().to_u32()
+    base.refs.push(.Layout { id: LayoutHash { a: 10, b: 0, c: 0, d: 0 } })
+    let reord_def = base.refs.len().to_u32()
+    base.refs.push(.Layout { id: LayoutHash { a: 11, b: 0, c: 0, d: 0 } })
+    let u8_ty = base.types.len().to_u32()
+    base.types.push(.Scalar { scalar: .U8 })
+    let u32_ty = base.types.len().to_u32()
+    base.types.push(.Scalar { scalar: .U32 })
+    let view_ty = base.types.len().to_u32()
+    base.types.push(.View { elem: 1 })
+    let dep_ty = base.types.len().to_u32()
+    base.types.push(.Struct { def: dep_def })
+    let reord_ty = base.types.len().to_u32()
+    base.types.push(.Struct { def: reord_def })
+    let tup_ty = base.types.len().to_u32()
+    base.types.push(.Tuple { items: [1, 1] })
+    base.structs = [
+        BirStructDef {
+            def: dep_def,
+            fields: [BirField { name: "p", ty: view_ty }, BirField { name: "n", ty: u32_ty }],
+            field_ranges: [.None, .None],
+            repr: .C { nopad: false },
+            align: 0,
+        },
+        BirStructDef {
+            def: reord_def,
+            fields: [
+                BirField { name: "a", ty: u8_ty },
+                BirField { name: "b", ty: 1 },
+                BirField { name: "c", ty: u32_ty },
+            ],
+            field_ranges: [.None, .None, .None],
+            repr: .Default,
+            align: 0,
+        },
+    ]
+    base.struct_order = [dep_def, reord_def]
+    let sites = NativeProgram { owner: "offset_of" }
+    let ok_cases: Vec<(u32, u32, u64)> = [(dep_ty, 1, 8), (reord_ty, 0, 12), (reord_ty, 1, 0), (reord_ty, 2, 8)]
+    for (ty, field, want) in ok_cases {
+        let mq = base.clone()
+        let fq = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_inst(.TypeSize { dst: 0, ty, query: .FieldOffset { field } })], 0)])
+        fq.counted = .Some(nft_counts(fq))
+        mq.functions.push(BirFunctionEntry { def: 0, function: fq })
+        let mc = base.clone()
+        let fc = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_const(0, .U64, want)], 0)])
+        fc.counted = .Some(nft_counts(fc))
+        mc.functions.push(BirFunctionEntry { def: 0, function: fc })
+        let (xq, aq) = nft_lower_dev_both(mq, sites)?
+        let (xc, ac) = nft_lower_dev_both(mc, sites)?
+        assert xq.text == xc.text && aq.text == ac.text
+    }
+    let bad_cases: Vec<(u32, u32)> = [(tup_ty, 0), (dep_ty, 2)]
+    for (bad_ty, bad_field) in bad_cases {
+        let mb = base.clone()
+        let fb = xt_fn(0, .None, [], 1, [], [1], [xt_res([xt_inst(.TypeSize { dst: 0, ty: bad_ty, query: .FieldOffset { field: bad_field } })], 0)])
+        fb.counted = .Some(nft_counts(fb))
+        mb.functions.push(BirFunctionEntry { def: 0, function: fb })
+        assert try { let _ = lower_dev_x64(mb.clone(), 0, [], sites.clone(), .X86_64Linux)?; false } catch {
+            NativeGap.Layout(got) => got == bad_ty
+            other => fail other
+        }
+        assert try { let _ = lower_dev_arm64(mb, 0, [], sites.clone())?; false } catch {
+            NativeGap.Layout(got) => got == bad_ty
+            other => fail other
+        }
+    }
+}

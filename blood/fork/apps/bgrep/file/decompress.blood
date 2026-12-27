@@ -1,0 +1,897 @@
+/// Compression detection and streaming decompression for `bgrep -z`: gzip and zstd decode in
+/// process through the pure-Blood codecs (zero forks), and bzip2 / xz / lz4 / compress fall back
+/// to their system tool, with a clear error when a tool is absent. On POSIX the tool's stdout is a
+/// pipe read in the same bounded steps as an in-process codec, so a tool-only archive of any
+/// decoded size streams too. `DecompressStream` hands decoded bytes to its caller in bounded
+/// chunks, so a huge compressed log never becomes one allocation.
+namespace bgrep
+
+/// Bytes one input read or one bounded output step carries.
+pub const STREAM_CHUNK: u64 = 65_536
+
+/// The largest zstd window `-z` keeps as history: the reference `zstd` tool's default decode
+/// limit (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`, 2^27 = 128 MiB), which `rg -z` inherits by running that
+/// tool. `std.compress.zstd`'s 8 MiB default would refuse every `zstd --long` or `--ultra -20..-22`
+/// archive whose matches reach further back; a match past 128 MiB (`--long=28..31`) is still
+/// refused, as the tool refuses it without `--memory`. History costs memory only when a frame
+/// declares a window that large.
+pub const ZSTD_MAX_WINDOW: u64 = 134_217_728
+
+/// What a file's leading bytes (or failing that, its name) say it is.
+@derive(Eq, Show, Copy)
+pub enum Compression {
+    None,
+    Gzip,
+    Zstd,
+    Bzip2,
+    Xz,
+    Lz4,
+    Compress,
+}
+
+/// Why decompression stopped. `ToolMissing` and `ToolFailed` name the fallback path (the caller
+/// prints the tool's name); everything else is the codec's own refusal.
+@derive(Eq, Show, Copy)
+pub enum DecompressError {
+    BadMagic,
+    Corrupt,
+    Truncated,
+    ChecksumMismatch,
+    OutputTooLarge,
+    ToolMissing,
+    ToolFailed,
+    ToolRequired,
+}
+
+pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b]
+pub const BZIP2_MAGIC: [u8; 3] = [0x42, 0x5a, 0x68]
+pub const XZ_MAGIC: [u8; 6] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]
+pub const LZ4_MAGIC: [u8; 4] = [0x04, 0x22, 0x4d, 0x18]
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd]
+pub const COMPRESS_MAGIC: [u8; 2] = [0x1f, 0x9d]
+
+priv fn starts_with_magic(head: [u8], magic: [u8]) -> bool {
+    std.bytes.starts_with(head, magic)
+}
+
+/// Case-insensitive suffix match: `B.GZ` and `a.Gz` are as compressed as `a.gz`.
+priv fn ends_with(path: [u8], suffix: str) -> bool {
+    if path.len < suffix.len { return false }
+    std.bytes.eq_ignore_ascii_case(path, path.len - suffix.len, path.len, suffix)
+}
+
+/// Reads a file's kind from its magic bytes first (what `rg -z` does), then from a well-known
+/// suffix, then reports plain text.
+priv fn detect_compression(head: [u8], path: [u8]) -> Compression {
+    if starts_with_magic(head, GZIP_MAGIC) { return Compression.Gzip }
+    if starts_with_magic(head, ZSTD_MAGIC) { return Compression.Zstd }
+    // Both Zstd (RFC 8878) and the LZ4 frame format share the skippable-frame magic range
+    // 0x184D2A50..=0x184D2A5F (little endian) followed by a 4-byte LE payload length. Walk past
+    // any complete skippable frames in `head` to inspect the following frame magic, falling back
+    // to an `.lz4` suffix before defaulting to Zstd when the skippable payload extends past `head`.
+    if head.len >= 4 && head[0] >= 0x50 && head[0] <= 0x5f && head[1] == 0x2a && head[2] == 0x4d && head[3] == 0x18 {
+        let off: u64 = 0u64
+        while off + 8u64 <= head.len
+            && head[off] >= 0x50 && head[off] <= 0x5f
+            && head[off + 1u64] == 0x2a && head[off + 2u64] == 0x4d && head[off + 3u64] == 0x18
+        {
+            let sz: u64 = head[off + 4u64].to_u64()
+                | (head[off + 5u64].to_u64() << 8u64)
+                | (head[off + 6u64].to_u64() << 16u64)
+                | (head[off + 7u64].to_u64() << 24u64)
+            let rem: u64 = head.len - off - 8u64
+            if sz > rem { break }
+            off = off + 8u64 + sz
+        }
+        let tail: [u8] = head[off..head.len]
+        if starts_with_magic(tail, LZ4_MAGIC) { return Compression.Lz4 }
+        if starts_with_magic(tail, ZSTD_MAGIC) { return Compression.Zstd }
+        if compression_from_suffix(path) is Compression.Lz4 { return Compression.Lz4 }
+        return Compression.Zstd
+    }
+    if starts_with_magic(head, BZIP2_MAGIC) { return Compression.Bzip2 }
+    if starts_with_magic(head, XZ_MAGIC) { return Compression.Xz }
+    if starts_with_magic(head, LZ4_MAGIC) { return Compression.Lz4 }
+    if starts_with_magic(head, COMPRESS_MAGIC) { return Compression.Compress }
+    compression_from_suffix(path)
+}
+
+priv fn compression_from_suffix(path: [u8]) -> Compression {
+    if ends_with(path, ".gz") || ends_with(path, ".tgz") { return Compression.Gzip }
+    if ends_with(path, ".zst") || ends_with(path, ".zstd") { return Compression.Zstd }
+    if ends_with(path, ".bz2") || ends_with(path, ".tbz2") { return Compression.Bzip2 }
+    if ends_with(path, ".xz") || ends_with(path, ".txz") { return Compression.Xz }
+    if ends_with(path, ".lz4") { return Compression.Lz4 }
+    if path.len >= 2u64 && path[path.len - 2u64] == '.' && path[path.len - 1u64] == 'Z' { return Compression.Compress }
+    Compression.None
+}
+
+/// The name a fallback tool is run by (`""` for the in-process kinds).
+priv fn tool_name(kind: Compression) -> str {
+    match kind {
+        Compression.Bzip2 => "bzip2",
+        Compression.Xz => "xz",
+        Compression.Lz4 => "lz4",
+        Compression.Compress => "uncompress",
+        _ => "",
+    }
+}
+
+priv fn tool_flag(kind: Compression) -> str {
+    match kind {
+        Compression.Compress => "-c",
+        _ => "-dc",
+    }
+}
+
+/// The command a fallback kind runs on `path`: the tool's decompress-to-stdout flag, then `--` so a
+/// name like `-f.bz2` or `--force.xz` is always an operand, never an option, then the path.
+priv fn tool_command(kind: Compression, path: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(tool_name(kind))
+    std.sys.arg(mut cmd, tool_flag(kind))
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, path)
+    cmd
+}
+
+/// Runs the decompression tool on `path` and captures its stdout as exact bytes (a binary payload
+/// stays byte-for-byte; no UTF-8 decoding stands in the way). A missing tool is `ToolMissing` (the
+/// caller names it), a nonzero exit is `ToolFailed`, and more output than `max_out` is
+/// `OutputTooLarge` — the read stops there and the tool is killed, so an oversized stream never
+/// fills memory. `0` leaves the count uncapped up to the capture ceiling `std.sys` itself keeps.
+priv fn decompress_tool(kind: Compression, path: str, max_out: u64) -> Vec<u8> needs { std.sys.Process } fails { DecompressError } {
+    let cmd: std.sys.Command = tool_command(kind, path)
+    cmd.stderr = std.sys.Stream.Null
+    let output: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, max_out)?
+    } catch {
+        std.sys.IoError { kind: io_kind, .. } => {
+            match io_kind {
+                std.sys.IoKind.NotFound => fail DecompressError.ToolMissing,
+                _ => fail DecompressError.ToolFailed,
+            }
+        },
+    }
+    if output.truncated { fail DecompressError.OutputTooLarge }
+    match output.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0 { fail DecompressError.ToolFailed }
+        },
+        _ => fail DecompressError.ToolFailed,
+    }
+    output.stdout
+}
+
+/// The gzip error set folded into this module's one error type.
+priv fn gz_push(mut s: DecompressStream, chunk: [u8], budget: u64, mut out: Vec<u8>) -> (u64, u64) fails { DecompressError } {
+    try {
+        s.gz.push_bounded(chunk, budget, mut out)?
+    } catch {
+        std.compress.gzip.Error.BadMagic => fail DecompressError.BadMagic,
+        std.compress.gzip.Error.Corrupt => fail DecompressError.Corrupt,
+        std.compress.gzip.Error.Truncated => fail DecompressError.Truncated,
+        std.compress.gzip.Error.ChecksumMismatch => fail DecompressError.ChecksumMismatch,
+        std.compress.gzip.Error.OutputTooLarge => fail DecompressError.OutputTooLarge,
+    }
+}
+
+priv fn gz_finish_bounded(mut s: DecompressStream, budget: u64, mut out: Vec<u8>) -> u64 fails { DecompressError } {
+    try {
+        s.gz.finish_bounded(budget, mut out)?
+    } catch {
+        std.compress.gzip.Error.BadMagic => fail DecompressError.BadMagic,
+        std.compress.gzip.Error.Corrupt => fail DecompressError.Corrupt,
+        std.compress.gzip.Error.Truncated => fail DecompressError.Truncated,
+        std.compress.gzip.Error.ChecksumMismatch => fail DecompressError.ChecksumMismatch,
+        std.compress.gzip.Error.OutputTooLarge => fail DecompressError.OutputTooLarge,
+    }
+}
+
+priv fn zstd_to_decompress_err(e: std.compress.zstd.Error) -> DecompressError {
+    match e {
+        .BadMagic => DecompressError.BadMagic,
+        .Corrupt => DecompressError.Corrupt,
+        .Truncated => DecompressError.Truncated,
+        .ChecksumMismatch => DecompressError.ChecksumMismatch,
+        .OutputTooLarge => DecompressError.OutputTooLarge,
+        .UnsupportedDict | .DictMismatch | .WindowTooLarge => DecompressError.Corrupt,
+    }
+}
+
+priv fn zs_push(mut s: DecompressStream, chunk: [u8], budget: u64, mut out: Vec<u8>) -> (u64, u64) fails { DecompressError } {
+    try {
+        s.zs.push_bounded(chunk, budget, mut out)?
+    } catch {
+        e => fail zstd_to_decompress_err(e),
+    }
+}
+
+priv fn zs_finish(mut s: DecompressStream, mut out: Vec<u8>) -> u64 fails { DecompressError } {
+    let decoder: std.compress.zstd.Decoder = move s.zs
+    s.zs = std.compress.zstd.Decoder.new()
+    try {
+        decoder.finish(mut out)?
+    } catch {
+        e => fail zstd_to_decompress_err(e),
+    }
+}
+
+/// A tool-only format's decoder process on POSIX: the read end of its stdout pipe and its pid.
+/// `pid == 0` means no process (an in-process codec, or a tool already reaped).
+@derive(Copy)
+priv struct ToolChild { priv pipe: i32, priv pid: i32 }
+
+priv fn no_tool() -> ToolChild { ToolChild { pipe: -1, pid: 0 } }
+
+/// A decompressing reader over a borrowed descriptor. gzip and zstd decode in process chunk by
+/// chunk; bzip2/xz/lz4/compress stream their tool's stdout through a pipe on POSIX (Windows runs
+/// the tool once and replays its captured output); plain files pass through. `next` appends at
+/// most max_step decoded bytes to the caller's buffer and returns how many, or `.None` at the end.
+/// A caller that stops before the end closes it with [[zip_stream_close]].
+pub struct DecompressStream {
+    priv kind: Compression
+    priv buffered: bool
+    priv fd: Option<std.os.BorrowedFd>
+    /// Compressed bytes already in memory (a piped stream), replayed `STREAM_CHUNK` at a time; a
+    /// descriptor document leaves this empty and reads `fd` instead.
+    priv mem: std.bytes.Bytes
+    priv mem_at: u64
+    priv mem_src: bool
+    priv src: std.bytes.Bytes
+    priv have: u64
+    priv at: u64
+    priv eof: bool
+    priv done: bool
+    priv tool: ToolChild
+    /// Bytes a streaming tool has produced, held against `max_out` (`0`: no cap).
+    priv tool_out: u64
+    priv max_out: u64
+    priv gz: std.compress.gzip.Decoder
+    priv zs: std.compress.zstd.Decoder
+}
+
+/// bgrep's own `max_out` reads `0` as "the caller named no cap"; `std.compress` has no such
+/// sentinel (`0` is a hard zero-byte budget for every codec), so a zero becomes the widest legal
+/// bound here, in the one place the streaming decoders are built. Tool capture keeps its own
+/// meaning of `0`.
+priv fn stream_cap(max_out: u64) -> u64 {
+    if max_out == 0u64 { std.u64.MAX } else { max_out }
+}
+
+priv fn zstd_options(max_out: u64) -> std.compress.zstd.DecodeOptions {
+    std.compress.zstd.DecodeOptions { max_out: stream_cap(max_out), max_window: ZSTD_MAX_WINDOW }
+}
+
+priv fn is_tool_kind(kind: Compression) -> bool {
+    kind is Compression.Bzip2 || kind is Compression.Xz || kind is Compression.Lz4 || kind is Compression.Compress
+}
+
+/// The one constructor: a stream of `kind` that reads `fd` (if any) in `STREAM_CHUNK` steps.
+priv fn new_stream(kind: Compression, move fd: Option<std.os.BorrowedFd>, max_out: u64) -> DecompressStream {
+    DecompressStream {
+        kind: kind,
+        buffered: false,
+        fd: fd,
+        mem: std.bytes.Bytes.new(),
+        mem_at: 0,
+        mem_src: false,
+        src: std.bytes.Bytes.zeroed(STREAM_CHUNK),
+        have: 0,
+        at: 0,
+        eof: false,
+        done: false,
+        tool: no_tool(),
+        tool_out: 0,
+        max_out: max_out,
+        gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: stream_cap(max_out) }),
+        zs: std.compress.zstd.Decoder.with_options(zstd_options(max_out)),
+    }
+}
+
+/// A stream that replays a tool's whole captured output (Windows, which has no pipe handoff).
+priv fn replay_stream(kind: Compression, move fd: Option<std.os.BorrowedFd>, move data: Vec<u8>, max_out: u64) -> DecompressStream {
+    let s: DecompressStream = new_stream(kind, move fd, max_out)
+    s.src = std.bytes.Bytes.from_vec(move data)
+    s.have = s.src.len()
+    s.buffered = true
+    s.eof = true
+    s
+}
+
+/// A stream that reads a running tool's stdout pipe.
+priv fn tool_stream(kind: Compression, child: ToolChild, max_out: u64) -> DecompressStream {
+    let s: DecompressStream = new_stream(kind, .None, max_out)
+    s.tool = child
+    s
+}
+
+/// A stream over a borrowed descriptor. gzip and zstd decode in process; bzip2/xz/lz4/compress
+/// stream their tool with the same open file as its stdin (Windows: run once on `path` and
+/// replay); plain files pass through.
+priv fn stream_from_fd(move fd: std.os.BorrowedFd, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.Process } fails { DecompressError } {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let kind: Compression = detect_compression(head, path_bytes.view_of())
+    if is_tool_kind(kind) {
+        if std.os.target_os() == 2u8 {
+            let data: Vec<u8> = decompress_tool(kind, path, max_out)?
+            return replay_stream(kind, .Some { value: fd }, move data, max_out)
+        }
+        let child: ToolChild = provide { std.sys.ProcSys } { spawn_tool(kind, fd.raw_fd())? }
+        return tool_stream(kind, child, max_out)
+    }
+    new_stream(kind, .Some { value: fd }, max_out)
+}
+
+/// A stream over compressed bytes already in memory (a pipe): gzip and zstd decode in process
+/// from a 64 KiB cursor, a tool-only format writes its bytes to a private temporary file and
+/// streams (Windows: replays) that tool's exact stdout, and plain bytes pass through.
+priv fn stream_from_bytes(move bytes: std.bytes.Bytes, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { DecompressError } {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let kind: Compression = detect_compression(head, path_bytes.view_of())
+    if is_tool_kind(kind) {
+        if std.os.target_os() == 2u8 {
+            let data: Vec<u8> = stdin_tool_bytes(kind, bytes.into_vec(), max_out)?
+            return replay_stream(kind, .None, move data, max_out)
+        }
+        let child: ToolChild = stdin_tool_child(kind, bytes.into_vec())?
+        return tool_stream(kind, child, max_out)
+    }
+    let have: u64 = bytes.len()
+    let s: DecompressStream = new_stream(kind, .None, max_out)
+    s.mem = bytes
+    s.mem_src = have > 0
+    s
+}
+
+/// Starts `kind`'s tool over an in-memory stream on POSIX: the bytes go to a private temporary
+/// file, the tool gets that file as its stdin, and the directory is removed as soon as the tool
+/// holds it (on success and failure), so nothing is left behind however the stream ends.
+priv fn stdin_tool_child(kind: Compression, bytes: Vec<u8>) -> ToolChild needs { std.os.Libc, std.sys.Fs } fails { DecompressError } {
+    let dir: str = try { std.os.temp_dir("/tmp", "bgrep-zip")? } catch { std.os.Errno { .. } => fail DecompressError.ToolFailed }
+    let path: str = std.path.join(dir, "stdin")
+    defer {
+        let _removed: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let wrote: bool = try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { fail DecompressError.ToolFailed }
+    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { std.os.Errno { .. } => fail DecompressError.ToolFailed }
+    defer std.os.close_quiet(move fd)
+    provide { std.sys.ProcSys } { spawn_tool(kind, fd.borrow().raw_fd())? }
+}
+
+/// Runs `kind`'s tool over an in-memory stream on Windows: the bytes go to a private temporary file
+/// (the tools read a path), the tool decodes that path exactly, and the directory is removed on
+/// both success and failure.
+priv fn stdin_tool_bytes(kind: Compression, bytes: Vec<u8>, max_out: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { DecompressError } {
+    // `"/tmp"` is std.os's portable sentinel, not a hardcoded POSIX path: on Windows the same
+    // `std.os.temp_dir` call reads TEMP/TMP and creates the scratch folder there instead.
+    let dir: str = try { std.os.temp_dir("/tmp", "bgrep-zip")? } catch { std.os.Errno { .. } => fail DecompressError.ToolFailed }
+    let path: str = std.path.join(dir, "stdin")
+    defer {
+        let _removed: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let wrote: bool = try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { fail DecompressError.ToolFailed }
+    decompress_tool(kind, path, max_out)?
+}
+
+/// Reads the next compressed block into `src`, resetting the cursor; `0` is end of stream. A
+/// piped stream replays its in-memory bytes first; a descriptor document reads the descriptor.
+priv fn refill(mut s: DecompressStream) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if s.mem_src {
+        let left: u64 = s.mem.len() - s.mem_at
+        if left == 0 { s.have = 0; s.at = 0; return 0 }
+        let n: u64 = std.num.min<u64>(STREAM_CHUNK, left)
+        let _win: [u8] = s.src.slice_mut(0, STREAM_CHUNK)
+        let from: [u8] = s.mem.view_of()[s.mem_at..s.mem_at + n]
+        for i in 0..n { _win[i] = from[i] }
+        s.mem_at += n
+        s.have = n
+        s.at = 0
+        return n
+    }
+    match s.fd {
+        .None => { s.have = 0; s.at = 0; 0 },
+        .Some { value: fd } => {
+            let win: [u8] = s.src.slice_mut(0, STREAM_CHUNK)
+            let got: u64 = fd.read(mut win)?
+            s.have = got
+            s.at = 0
+            got
+        },
+    }
+}
+
+/// Pass-through (plain files) or replay (fallback tool output) in bounded steps.
+priv fn next_plain(mut s: DecompressStream, mut out: Vec<u8>, budget: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    while true {
+        if s.at < s.have {
+            let n: u64 = std.num.min<u64>(budget, s.have - s.at)
+            out.push_bytes(s.src.view_of()[s.at..s.at + n])
+            s.at += n
+            return .Some(n)
+        }
+        if s.buffered { s.done = true; return .None }
+        if !s.eof {
+            let got: u64 = refill(mut s)?
+            if got == 0 {
+                s.eof = true
+                s.done = true
+                return .None
+            }
+            continue
+        }
+        s.done = true
+        return .None
+    }
+    .None
+}
+
+/// Reads the tool's next stdout block into `src`; `0` is end of stream. A failed read ends the
+/// tool and refuses the stream rather than passing a short read off as the whole output.
+priv fn tool_read(mut s: DecompressStream) -> u64 needs { std.os.Libc } fails { DecompressError } {
+    // No tool is ever spawned on Windows, and its libc has no read(2) to link.
+    if std.os.target_os() == 2u8 {
+        s.done = true
+        fail DecompressError.ToolFailed
+    }
+    s.at = 0
+    s.have = 0
+    loop {
+        let win: [u8] = s.src.slice_mut(0, STREAM_CHUNK)
+        let got: Option<i64> = try {
+            .Some { value: std.os.Libc.read(s.tool.pipe, mut win)? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { .None } else { .Some { value: -1i64 } },
+        }
+        match got {
+            .None => continue,
+            .Some { value } => {
+                if value < 0 {
+                    s.done = true
+                    let _ = tool_end(mut s, true)
+                    fail DecompressError.ToolFailed
+                }
+                s.have = value.to_u64()
+                return s.have
+            },
+        }
+    }
+    0
+}
+
+/// Closes the tool's pipe and reaps it (after `SIGKILL` when `kill`: the caller stopped early or
+/// the stream failed); answers whether it exited 0. Idempotent: a reaped tool answers `true`.
+/// Windows never spawns one ([[spawn_tool]]), and the OS branch lets `prune_target_blocks` cut
+/// the POSIX process calls from that target.
+priv fn tool_end(mut s: DecompressStream, kill: bool) -> bool needs { std.os.Libc } {
+    if std.os.target_os() == 2u8 { return true }
+    if s.tool.pipe >= 0 {
+        std.sys.close_raw(s.tool.pipe)
+        s.tool.pipe = -1
+    }
+    if s.tool.pid == 0 { return true }
+    let pid: i32 = s.tool.pid
+    s.tool.pid = 0
+    provide { std.sys.ProcSys } {
+        if kill { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+        let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+        loop {
+            let reaped: bool = try {
+                let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { false } else { return false },
+            }
+            if reaped { break }
+        }
+        match std.sys.wait_exit(status.value) {
+            std.sys.Exit.Code { code } => code == 0,
+            _ => false,
+        }
+    }
+}
+
+/// A streaming tool's stdout in bounded steps. The end of the pipe reaps the tool, and a nonzero
+/// exit (a truncated or corrupt archive) is `ToolFailed` after the bytes it did decode, like a
+/// late gzip checksum failure. More than `max_out` bytes stops the tool (`OutputTooLarge`).
+priv fn next_tool(mut s: DecompressStream, mut out: Vec<u8>, budget: u64) -> Option<u64> needs { std.os.Libc } fails { DecompressError } {
+    while true {
+        if s.at < s.have {
+            let n: u64 = std.num.min<u64>(budget, s.have - s.at)
+            out.push_bytes(s.src.view_of()[s.at..s.at + n])
+            s.at += n
+            return .Some(n)
+        }
+        let got: u64 = tool_read(mut s)?
+        if got == 0 {
+            s.done = true
+            if !tool_end(mut s, false) { fail DecompressError.ToolFailed }
+            return .None
+        }
+        s.tool_out += got
+        if s.max_out > 0 && s.tool_out > s.max_out {
+            s.done = true
+            let _ = tool_end(mut s, true)
+            fail DecompressError.OutputTooLarge
+        }
+    }
+    .None
+}
+
+/// Ends a stream its caller stops reading early (`-m`, `-q`, a binary skip, an error): a
+/// streaming tool is killed and reaped, so no decoder process outlives its search. Safe to call
+/// on any stream, any number of times.
+pub fn zip_stream_close(mut s: DecompressStream) needs { std.os.Libc } {
+    s.done = true
+    let _ = tool_end(mut s, true)
+}
+
+/// In-process gzip, one bounded step at a time. Every step first drains what the decoder already
+/// staged, so a small step over a high-ratio stream never stacks a new 64 KiB chunk on top of
+/// undrained input, and the end of the stream is reached under the same step cap (a trailing
+/// block smaller than a 4 KiB block-header window used to be dropped instead).
+priv fn next_gzip(mut s: DecompressStream, mut out: Vec<u8>, budget: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno, DecompressError } {
+    while true {
+        let (_, staged) = gz_push(mut s, s.src.view_of()[0..0], budget, mut out)?
+        if staged > 0 { return .Some(staged) }
+        if s.at < s.have {
+            let chunk: [u8] = s.src.view_of()[s.at..s.have]
+            let (used, made) = gz_push(mut s, chunk, budget, mut out)?
+            s.at += used
+            if made > 0 { return .Some(made) }
+            continue
+        }
+        if s.eof {
+            let fin: u64 = gz_finish_bounded(mut s, budget, mut out)?
+            if fin > 0 { return .Some(fin) }
+            if !s.gz.is_finished() { fail DecompressError.Truncated }
+            s.done = true
+            return .None
+        }
+        let got: u64 = refill(mut s)?
+        if got == 0 {
+            s.eof = true
+            s.have = 0
+            s.at = 0
+        }
+    }
+    .None
+}
+
+/// In-process zstd, one bounded step at a time (handles concatenated and skippable frames). Like
+/// gzip, a step drains staged output before it reads more input.
+priv fn next_zstd(mut s: DecompressStream, mut out: Vec<u8>, budget: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno, DecompressError } {
+    while true {
+        let (_, staged) = zs_push(mut s, s.src.view_of()[0..0], budget, mut out)?
+        if staged > 0 { return .Some(staged) }
+        if s.at < s.have {
+            let chunk: [u8] = s.src.view_of()[s.at..s.have]
+            let (used, made) = zs_push(mut s, chunk, budget, mut out)?
+            s.at += used
+            if made > 0 { return .Some(made) }
+            continue
+        }
+        if s.eof {
+            let _total: u64 = zs_finish(mut s, mut out)?
+            s.done = true
+            return .None
+        }
+        let got: u64 = refill(mut s)?
+        if got == 0 {
+            s.eof = true
+            s.have = 0
+            s.at = 0
+        }
+    }
+    .None
+}
+
+/// Appends up to max_step decoded bytes to `out` (`0` means a whole 64 KiB step) and returns how
+/// many, or `.None` at the end of the stream. The descriptor and the buffer stay the caller's.
+priv fn stream_next(mut s: DecompressStream, mut out: Vec<u8>, max_step: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno, DecompressError } {
+    if s.done { return .None }
+    let budget: u64 = if max_step == 0 { STREAM_CHUNK } else { max_step }
+    if s.kind is Compression.Gzip { return next_gzip(mut s, mut out, budget)? }
+    if s.kind is Compression.Zstd { return next_zstd(mut s, mut out, budget)? }
+    if s.tool.pid != 0 || s.tool.pipe >= 0 { return next_tool(mut s, mut out, budget)? }
+    next_plain(mut s, mut out, budget)?
+}
+
+/// Decodes the whole stream into `out`, honoring the lifetime cap the stream was opened with.
+priv fn stream_read_all(mut s: DecompressStream, mut out: Vec<u8>) -> u64 needs { std.os.Libc } fails { std.os.Errno, DecompressError } {
+    let total: u64 = 0
+    while true {
+        match stream_next(mut s, mut out, STREAM_CHUNK)? {
+            .Some(n) => { total += n },
+            .None => break,
+        }
+    }
+    total
+}
+
+/// Decodes an in-memory gzip or zstd buffer (magic detection decides), for callers that already
+/// hold the bytes. Tool-only formats refuse with `ToolRequired`: their tool reads a path.
+priv fn decompress_bytes(move bytes: Vec<u8>, head: [u8], path: str, max_out: u64) -> Vec<u8> fails { DecompressError } {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let kind: Compression = detect_compression(head, path_bytes.view_of())
+    if kind is Compression.Gzip {
+        return try {
+            std.compress.gzip.decompress(bytes.view_of(), stream_cap(max_out))?
+        } catch {
+            std.compress.gzip.Error.BadMagic => fail DecompressError.BadMagic,
+            std.compress.gzip.Error.Corrupt => fail DecompressError.Corrupt,
+            std.compress.gzip.Error.Truncated => fail DecompressError.Truncated,
+            std.compress.gzip.Error.ChecksumMismatch => fail DecompressError.ChecksumMismatch,
+            std.compress.gzip.Error.OutputTooLarge => fail DecompressError.OutputTooLarge,
+        }
+    }
+    if kind is Compression.Zstd {
+        // The one-shot path stays bounded: bgrep's `0` (no caller cap) resolves to the default
+        // 64 MiB budget here instead of becoming zstd's zero-byte cap.
+        let limit: u64 = if max_out == 0 { std.compress.zstd.DEFAULT_MAX_OUT } else { max_out }
+        return try {
+            std.compress.zstd.decompress(bytes.view_of(), limit)?
+        } catch {
+            e => fail zstd_to_decompress_err(e),
+        }
+    }
+    if kind is Compression.None { return bytes }
+    fail DecompressError.ToolRequired
+}
+/// Synthetic internal error codes for a `-z` refusal. Every explicit root, sequential walk and
+/// parallel walk already carries an `errno` code to one formatter and one `had_error`, so a decode
+/// failure travels that same path and reports (exit 2) identically everywhere.
+pub const ZIP_ERR_BASE: i32 = 7000
+
+pub fn zip_err_code(reason: DecompressError) -> i32 {
+    match reason {
+        DecompressError.BadMagic => ZIP_ERR_BASE,
+        DecompressError.Corrupt => ZIP_ERR_BASE + 1,
+        DecompressError.Truncated => ZIP_ERR_BASE + 2,
+        DecompressError.ChecksumMismatch => ZIP_ERR_BASE + 3,
+        DecompressError.OutputTooLarge => ZIP_ERR_BASE + 4,
+        DecompressError.ToolMissing => ZIP_ERR_BASE + 5,
+        DecompressError.ToolFailed => ZIP_ERR_BASE + 6,
+        DecompressError.ToolRequired => ZIP_ERR_BASE + 7,
+    }
+}
+
+/// A `-z` root that is not a regular file (a FIFO, socket, or device): opening it must never block
+/// and decoding it would never end, so it is refused like a decode failure.
+pub const ZIP_ERR_NOT_REGULAR: i32 = ZIP_ERR_BASE + 8
+
+@inline
+pub fn is_zip_err(code: i32) -> bool { code >= ZIP_ERR_BASE && code <= ZIP_ERR_BASE + 8 }
+
+/// The message `fmt_errno_msg` prints for a code [[zip_err_code]] produced.
+pub fn zip_err_message(code: i32) -> str {
+    if code == ZIP_ERR_BASE { "not a valid compressed file" }
+    else if code == ZIP_ERR_BASE + 1 { "invalid compressed data" }
+    else if code == ZIP_ERR_BASE + 2 { "truncated compressed file" }
+    else if code == ZIP_ERR_BASE + 3 { "compressed file checksum mismatch" }
+    else if code == ZIP_ERR_BASE + 4 { "decompressed output exceeds the size cap" }
+    else if code == ZIP_ERR_BASE + 5 { "the decompression tool is not installed" }
+    else if code == ZIP_ERR_BASE + 6 { "the decompression tool failed" }
+    else if code == ZIP_ERR_BASE + 7 { "this compressed input needs a file path" }
+    else if code == ZIP_ERR_NOT_REGULAR { "not a regular file" }
+    else { "could not decompress" }
+}
+
+/// A decode refusal folded into the walkers' `errno` channel, where [[zip_err_message]] renders it.
+priv fn zip_errno(reason: DecompressError) -> std.os.Errno { std.os.Errno { code: zip_err_code(reason) } }
+
+/// Whether `-z` should route `path` to [[search_compressed_path]]: a case-insensitive compressed
+/// suffix is the cheap hint, and otherwise `O_RDONLY | O_NONBLOCK` + `fstat` refuses non-regular
+/// files (a suffix-less FIFO routes into [[search_compressed_path]]'s `ZIP_ERR_NOT_REGULAR` guard
+/// instead of blocking forever) while regular files are sniffed for compression magic bytes.
+pub fn zip_file_is_compressed(path: [u8]) -> bool needs { std.os.Libc } {
+    if name_is_compressed(path) { return true }
+    let opened: Option<std.os.Fd> = try {
+        .Some(open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match opened {
+        .None => false,
+        .Some { value: fd } => {
+            defer std.os.close_quiet(move fd)
+            let st: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return true }
+            if (std.sys.stat_mode(st) & 0xF000u16) != 0x8000u16 {
+                return true
+            }
+            let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+            let got: u64 = try { read_append(fd, mut head, 8, 8)? } catch { std.os.Errno { .. } => return true }
+            !(detect_compression(head.view_of()[0..got], path) is Compression.None)
+        },
+    }
+}
+
+/// The walk variant of [[zip_file_is_compressed]]: the file opens through its directory handle, so
+/// a walked `B.GZ` or extensionless archive decodes exactly like an explicit path.
+pub fn zip_dir_file_is_compressed(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, shown: [u8]) -> bool needs { std.os.Libc } {
+    if name_is_compressed(shown) { return true }
+    let opened: Option<std.os.Fd> = try { .Some(dir.open_file_at_in(names, off, len)?) } catch { std.os.Errno { .. } => .None }
+    match opened {
+        .None => false,
+        .Some { value: fd } => {
+            defer std.os.close_quiet(move fd)
+            let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+            let got: u64 = try { read_append(fd, mut head, 8, 8)? } catch { std.os.Errno { .. } => return true }
+            !(detect_compression(head.view_of()[0..got], shown) is Compression.None)
+        },
+    }
+}
+
+
+/// `fcntl`'s duplicate-above command with `FD_CLOEXEC` set (`F_DUPFD_CLOEXEC`).
+priv const F_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+
+/// A close-on-exec duplicate of `raw` numbered `>= 3`. The child's `dup2(dup, 0/1)` actions then
+/// never self-dup (a Darwin self-`dup2` leaves `FD_CLOEXEC` set, so exec closed the descriptor)
+/// and never collide with the `/dev/null` stderr open when the parent runs with stdin, stdout or
+/// stderr closed. POSIX-only: Windows refuses (`ENOSYS`), and the branch keeps the foreign
+/// `fcntl` off that target.
+priv fn dup_above_stdio(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 { fail std.os.Errno { code: std.os.ENOSYS } }
+    std.os.Libc.fcntl(raw, F_DUPFD_CLOEXEC, 3)?
+}
+
+/// [[dup_above_stdio]] for a descriptor this module owns: a pipe end below `3` moves up and the
+/// original closes; one already above stdio stays.
+priv fn lift_above_stdio(raw: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if raw >= 3 { return raw }
+    let moved: i32 = dup_above_stdio(raw)?
+    std.sys.close_raw(raw)
+    moved
+}
+
+/// Starts a tool-only format's tool on an open archive and returns its stdout pipe, unread. On
+/// POSIX this only makes a pipe and spawns a child (`std.sys.ProcSys` is `shareable`), so an
+/// explicit root, a scoped walk worker and stdin all use it. The archive is the tool's stdin
+/// (`xz -dc`, `bzip2 -dc`, `lz4 -dc`, `uncompress -c` with no operand, as `rg -z` runs them),
+/// so no `/dev/fd` or `/proc` path is needed and BSD `uncompress` never appends `.Z` to one; the
+/// tool reads the file the caller already opened, never a display path. `raw` stays the
+/// caller's: the child gets a fresh duplicate. Windows has no such handoff, so this refuses with
+/// `ToolRequired` there (an explicit path or stdin decodes through `std.sys.run_bytes` instead).
+/// The OS branch sits in this one function so `prune_target_blocks` cuts the foreign calls of
+/// the other target before LLVM sees them.
+priv fn spawn_tool(kind: Compression, raw: i32) -> ToolChild needs { std.os.Libc, std.sys.ProcSys } fails { DecompressError } {
+    if std.os.target_os() == 2u8 {
+        let _ = raw;
+        fail DecompressError.ToolRequired
+    } else {
+    let input: i32 = try { dup_above_stdio(raw)? } catch { std.os.Errno { .. } => fail DecompressError.ToolFailed }
+    defer std.sys.close_raw(input)
+    let pair: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    let piped: bool = try {
+        if std.os.linux() {
+            let _rc: i32 = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?
+        } else {
+            let _rc: i32 = std.sys.ProcSys.pipe(mut pair)?
+            std.sys.close_on_exec(pair.read)?
+            std.sys.close_on_exec(pair.write)?
+        }
+        pair.read = lift_above_stdio(pair.read)?
+        pair.write = lift_above_stdio(pair.write)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !piped {
+        if pair.read >= 0 { std.sys.close_raw(pair.read) }
+        if pair.write >= 0 { std.sys.close_raw(pair.write) }
+        fail DecompressError.ToolFailed
+    }
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
+    let init: i32 = std.sys.ProcSys.actions_init(mut actions)
+    if init != 0 {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail DecompressError.ToolFailed
+    }
+    // Every source is `>= 3` and distinct from its target, so each dup clears close-on-exec and
+    // the stderr open cannot overwrite a descriptor a later action still reads.
+    let in_dup: i32 = std.sys.ProcSys.actions_dup(mut actions, input, 0)
+    let out_dup: i32 = std.sys.ProcSys.actions_dup(mut actions, pair.write, 1)
+    let null_err: i32 = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0)
+    let actions_rc: i32 = if in_dup != 0 { in_dup } else if out_dup != 0 { out_dup } else { null_err }
+    if actions_rc != 0 {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail DecompressError.ToolFailed
+    }
+    let argv: Vec<str> = Vec.with_capacity(2u64)
+    argv.push(tool_name(kind).clone())
+    argv.push(tool_flag(kind).clone())
+    let envp: Vec<str> = std.sys.inherited_env()
+    // Darwin lacks atomic pipe2(O_CLOEXEC), so concurrent -z workers can race a sibling spawn
+    // between pipe() and close_on_exec(): POSIX_SPAWN_CLOEXEC_DEFAULT (0x4000) closes every
+    // non-file-action FD in the child atomically inside posix_spawnp.
+    let darwin_attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let has_attrs: bool = false
+    if std.os.target_os() == 1u8 {
+        if std.sys.ProcSys.attrs_init(mut darwin_attrs) != 0 {
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail DecompressError.ToolFailed
+        }
+        if std.sys.ProcSys.attrs_flags(mut darwin_attrs, 0x4000i16) != 0 {
+            let _ = std.sys.ProcSys.attrs_destroy(mut darwin_attrs)
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+            std.sys.close_raw(pair.read)
+            std.sys.close_raw(pair.write)
+            fail DecompressError.ToolFailed
+        }
+        has_attrs = true
+    }
+    let attrs_opt: Option<std.sys.SpawnAttrs> = if has_attrs {
+        Option.Some(darwin_attrs)
+    } else {
+        Option.None
+    }
+    let acts: Option<std.sys.SpawnActions> = Option.Some(actions)
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
+    let spawned: i32 = try {
+        std.sys.ProcSys.spawn_attrs(mut pid, tool_name(kind), acts, attrs_opt, argv, envp)?
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if has_attrs { let _ = std.sys.ProcSys.attrs_destroy(mut darwin_attrs) }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    std.sys.close_raw(pair.write)
+    if spawned != 0 {
+        std.sys.close_raw(pair.read)
+        if spawned == std.os.ENOENT { fail DecompressError.ToolMissing }
+        fail DecompressError.ToolFailed
+    }
+    ToolChild { pipe: pair.read, pid: pid.value }
+    }
+}
+
+/// Opens a `-z` stream over `fd`, folding every decoder refusal into the walkers' errno channel.
+pub fn open_zip_stream_fd(move fd: std.os.BorrowedFd, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.Process } fails { std.os.Errno } {
+    try {
+        stream_from_fd(move fd, head, path, max_out)?
+    } catch {
+        e => fail zip_errno(e),
+    }
+}
+
+/// A gzip/zstd/in-process stream for a walk worker: a tool-only format streams the exact stdout of
+/// its tool (forked through the shareable `ProcSys`), and plain bytes pass through.
+priv fn stream_from_fd_worker(move fd: std.os.BorrowedFd, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.ProcSys } fails { DecompressError } {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let kind: Compression = detect_compression(head, path_bytes.view_of())
+    if is_tool_kind(kind) {
+        let child: ToolChild = spawn_tool(kind, fd.raw_fd())?
+        return tool_stream(kind, child, max_out)
+    }
+    new_stream(kind, .Some { value: fd }, max_out)
+}
+
+/// [[open_zip_stream_fd]] for a walk worker: the same errno channel, with `ProcSys` instead of the
+/// full process layer.
+pub fn open_zip_stream_fd_worker(move fd: std.os.BorrowedFd, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    try {
+        stream_from_fd_worker(move fd, head, path, max_out)?
+    } catch {
+        e => fail zip_errno(e),
+    }
+}
+
+/// Opens a `-z` stream over in-memory compressed bytes (a pipe), with the same errno mapping.
+pub fn open_zip_stream_bytes(move bytes: std.bytes.Bytes, head: [u8], path: str, max_out: u64) -> DecompressStream needs { std.os.Libc, std.sys.Process, std.sys.Fs } fails { std.os.Errno } {
+    try {
+        stream_from_bytes(move bytes, head, path, max_out)?
+    } catch {
+        e => fail zip_errno(e),
+    }
+}
+
+/// Whether a path's *name* promises compression: the zero-I/O gate `-z` runs before it opens a
+/// file, so a plain file pays one suffix compare and nothing else. The compare is case-insensitive
+/// (`B.GZ` is gzip), and magic still decides — the head [[detect_compression]] reads selects codec.
+pub fn name_is_compressed(name: [u8]) -> bool {
+    !(compression_from_suffix(name) is Compression.None)
+}

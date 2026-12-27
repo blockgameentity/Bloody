@@ -1,0 +1,700 @@
+/// Tests for `std.sync.WaitFlag`: 0-FD timed timeout, immediate notify wakeup, idempotency,
+/// multi-waiter wake_all, scope-cancelled waits, and deterministic VM timer-raced waits.
+namespace std.sync;
+
+priv fn wf_open_fd_count() -> u64 {
+    if !std.os.linux() { return 0u64 }
+    let res: Result<u64, std.os.Errno> = try {
+        provide { std.os.Libc } {
+            let dir: std.os.DirFd = std.os.DirFd.open_dir("/proc/self/fd")?;
+            defer std.os.DirFd.close_quiet(move dir);
+            let entries: Vec<std.sys.DirEntry> = [];
+            dir.list_dir_into(mut entries)?;
+            .Ok(entries.len())
+        }
+    } catch { std.os.Errno { code } => .Err(std.os.Errno { code }) };
+    match res { .Ok(n) => n, .Err(_) => { assert false; 0u64 } }
+}
+
+test "WaitFlag: zero-timeout, already-set fast path, and idempotent notify_all" {
+    let f = WaitFlag.new();
+    assert !f.is_set();
+    assert !f.wait_timeout(0u64);
+    f.notify_all();
+    assert f.is_set();
+    assert f.wait_timeout(0u64);
+    assert f.wait_timeout(1_000_000_000u64);
+    f.notify_all();
+    assert f.is_set();
+    WaitFlag.close(move f);
+}
+
+test "WaitFlag: timed wait returns false near deadline with zero extra FDs" {
+    if std.rt.fibers_active() {
+        let t0: u64 = std.tasks.fiber_now();
+        let f = WaitFlag.new();
+        assert !f.wait_timeout(50_000_000u64);
+        assert std.tasks.fiber_now() - t0 >= 50_000_000u64;
+        WaitFlag.close(move f);
+        return
+    }
+    let fd_before: u64 = wf_open_fd_count();
+    let f = WaitFlag.new();
+    let t0: u64 = std.rt.monotonic_ns();
+    let got: bool = f.wait_timeout(25_000_000u64);
+    let elapsed: u64 = std.rt.monotonic_ns() - t0;
+    let fd_during: u64 = wf_open_fd_count();
+    WaitFlag.close(move f);
+    assert !got;
+    assert elapsed >= 20_000_000u64 && elapsed < 500_000_000u64;
+    if std.os.linux() { assert fd_before > 0u64 && fd_during == fd_before }
+}
+
+test "WaitFlag: notify_all from PoolTasks worker wakes waiter immediately (< 50 ms on 2 s timeout)" {
+    let done = WaitFlag.new();
+    let wake_ns = Atomic.new<u64>(0u64);
+    let waited_ok: bool = false;
+    let after_ns: u64 = 0u64;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork {
+                if std.rt.fibers_active() {
+                    std.tasks.fiber_sleep(10_000_000u64);
+                } else {
+                    let gate = WaitFlag.new();
+                    let _ = gate.wait_timeout(15_000_000u64);
+                    WaitFlag.close(move gate);
+                    wake_ns.store(std.rt.monotonic_ns(), Ordering.Release);
+                }
+                done.notify_all();
+            };
+            waited_ok = done.wait_timeout(2_000_000_000u64);
+            after_ns = std.rt.monotonic_ns();
+            let _ = std.tasks.Task.join(move t);
+        }
+    }
+    let notified_at: u64 = Atomic.into_inner<u64>(move wake_ns);
+    WaitFlag.close(move done);
+    assert waited_ok;
+    if !std.rt.fibers_active() && after_ns > notified_at {
+        assert after_ns - notified_at < 50_000_000u64;
+    }
+}
+
+test "WaitFlag: notify_all wakes multiple concurrent waiters" {
+    let go = WaitFlag.new();
+    let ready = Atomic.new<u32>(0u32);
+    let woke = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); }
+            };
+            let b = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); }
+            };
+            let c = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if go.wait_timeout(2_000_000_000u64) { let _ = woke.fetch_add(1u32, Ordering.AcqRel); }
+            };
+            if std.rt.fibers_active() {
+                std.tasks.fiber_yield();
+            } else {
+                let spin_gate = WaitFlag.new();
+                for _ in 0..200u64 {
+                    if ready.load(Ordering.Acquire) == 3u32 { break }
+                    let _ = spin_gate.wait_timeout(1_000_000u64);
+                }
+                WaitFlag.close(move spin_gate);
+            }
+            go.notify_all();
+            let _ = std.tasks.Task.join(move a);
+            let _ = std.tasks.Task.join(move b);
+            let _ = std.tasks.Task.join(move c);
+        }
+    }
+    let _ = Atomic.into_inner<u32>(move ready);
+    let n: u32 = Atomic.into_inner<u32>(move woke);
+    WaitFlag.close(move go);
+    assert n == 3u32;
+}
+
+test "WaitFlag: spurious wake_all_u32/wake_one_u32 storms do not cause premature false return before deadline" {
+    if std.rt.fibers_active() { return }
+    let f = WaitFlag.new();
+    let f_addr: u64 = atomic_addr_of(f.state);
+    let stop = Atomic.new<u32>(0u32);
+    let stop_addr: u64 = atomic_addr_of(stop);
+    let wakes = Atomic.new<u64>(0u64);
+    let wakes_addr: u64 = atomic_addr_of(wakes);
+    let got_false: bool = false;
+    let elapsed: u64 = 0u64;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let spammer = fork {
+                while std.rt.atomic_load_at<u32>(stop_addr, Ordering.Acquire) == 0u32 {
+                    std.rt.wake_one_u32(f_addr);
+                    std.rt.wake_all_u32(f_addr);
+                    let _ = std.rt.atomic_fetch_add_at<u64>(wakes_addr, 1u64, Ordering.Relaxed);
+                };
+            };
+            let t0: u64 = std.rt.monotonic_ns();
+            got_false = !f.wait_timeout(35_000_000u64);
+            elapsed = std.rt.monotonic_ns() - t0;
+            stop.store(1u32, Ordering.Release);
+            let _ = std.tasks.Task.join(move spammer);
+        }
+    }
+    let fired: u64 = Atomic.into_inner<u64>(move wakes);
+    let _ = Atomic.into_inner<u32>(move stop);
+    WaitFlag.close(move f);
+    assert got_false;
+    assert fired > 0u64;
+    assert elapsed >= 25_000_000u64 && elapsed < 1_000_000_000u64;
+}
+
+test "WaitFlag: spurious wakeups followed by concurrent notify_all and u64.MAX timeout deliver release payload" {
+    let f = WaitFlag.new();
+    let f_addr: u64 = atomic_addr_of(f.state);
+    let payload = Atomic.new<u64>(0u64);
+    let payload_addr: u64 = atomic_addr_of(payload);
+    let ready = Atomic.new<u32>(0u32);
+    let woke_ok = Atomic.new<u32>(0u32);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w1 = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if f.wait_timeout(std.u64.MAX) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 {
+                    let _ = woke_ok.fetch_add(1u32, Ordering.AcqRel);
+                }
+            };
+            let w2 = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if f.wait_timeout(2_000_000_000u64) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 {
+                    let _ = woke_ok.fetch_add(1u32, Ordering.AcqRel);
+                }
+            };
+            let w3 = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if f.wait_timeout(std.u64.MAX) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 {
+                    let _ = woke_ok.fetch_add(1u32, Ordering.AcqRel);
+                }
+            };
+            let w4 = fork {
+                let _ = ready.fetch_add(1u32, Ordering.AcqRel);
+                if f.wait_timeout(2_000_000_000u64) && std.rt.atomic_load_at<u64>(payload_addr, Ordering.Relaxed) == 0xCAFE_BABEu64 {
+                    let _ = woke_ok.fetch_add(1u32, Ordering.AcqRel);
+                }
+            };
+            if std.rt.fibers_active() {
+                std.tasks.fiber_yield();
+                payload.store(0xCAFE_BABEu64, Ordering.Relaxed);
+                f.notify_all();
+            } else {
+                let gate = WaitFlag.new();
+                for _ in 0u64..200u64 {
+                    if ready.load(Ordering.Acquire) == 4u32 { break }
+                    let _ = gate.wait_timeout(1_000_000u64);
+                }
+                // Fire spurious wakes before setting state/payload.
+                for _ in 0u64..32u64 { std.rt.wake_all_u32(f_addr); }
+                let _ = gate.wait_timeout(5_000_000u64);
+                WaitFlag.close(move gate);
+                // Publish payload before racing 3 concurrent notify_all callers.
+                payload.store(0xCAFE_BABEu64, Ordering.Relaxed);
+                let n1 = fork { f.notify_all() };
+                let n2 = fork { f.notify_all() };
+                f.notify_all();
+                let _ = std.tasks.Task.join(move n1);
+                let _ = std.tasks.Task.join(move n2);
+            }
+            let _ = std.tasks.Task.join(move w1);
+            let _ = std.tasks.Task.join(move w2);
+            let _ = std.tasks.Task.join(move w3);
+            let _ = std.tasks.Task.join(move w4);
+        }
+    }
+    let _ = Atomic.into_inner<u64>(move payload);
+    let _ = Atomic.into_inner<u32>(move ready);
+    let ok_n: u32 = Atomic.into_inner<u32>(move woke_ok);
+    WaitFlag.close(move f);
+    assert ok_n == 4u32;
+}
+
+test "WaitFlag: spurious wake_all_u32 waits for real notify_all, native fast path, and max u64 immediate set" {
+    if std.perf.steps() == 0u64 { assert !std.rt.fibers_active() }
+    let f = WaitFlag.new();
+    let f_addr: u64 = atomic_addr_of(f.state);
+    let max_f = WaitFlag.new();
+    let notify_ns = Atomic.new<u64>(0u64);
+    let notify_ns_addr: u64 = atomic_addr_of(notify_ns);
+    let woke: bool = false;
+    let max_ok: bool = false;
+    let after_ns: u64 = 0u64;
+    let fibers: bool = std.rt.fibers_active();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let p_max = fork { max_f.notify_all() };
+            max_ok = max_f.wait_timeout(0xffff_ffff_ffff_ffffu64);
+            let _ = std.tasks.Task.join(move p_max);
+            if !fibers {
+                let peer = fork {
+                    let gate = WaitFlag.new();
+                    let _ = gate.wait_timeout(5_000_000u64);
+                    assert std.rt.atomic_load_at<u32>(f_addr, Ordering.Acquire) == 0u32;
+                    std.rt.wake_all_u32(f_addr);
+                    let _ = gate.wait_timeout(15_000_000u64);
+                    assert std.rt.atomic_load_at<u32>(f_addr, Ordering.Acquire) == 0u32;
+                    WaitFlag.close(move gate);
+                    std.rt.atomic_store_at<u64>(notify_ns_addr, std.rt.monotonic_ns(), Ordering.Release);
+                    f.notify_all();
+                };
+                woke = f.wait_timeout(2_000_000_000u64);
+                after_ns = std.rt.monotonic_ns();
+                let _ = std.tasks.Task.join(move peer);
+            }
+        }
+    }
+    let notified_at: u64 = Atomic.into_inner<u64>(move notify_ns);
+    WaitFlag.close(move max_f);
+    WaitFlag.close(move f);
+    assert max_ok;
+    if !fibers {
+        assert woke;
+        assert after_ns >= notified_at;
+    }
+}
+
+test "WaitFlag: VM timed wait wakes promptly on notify_all, ignores spurious wakes, and matches fibers_active" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    assert chan_fibers_on() == std.rt.fibers_active();
+
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // Already-set and unset 0 ms fast paths without advancing virtual time.
+        let fast = WaitFlag.new();
+        let t_fast: u64 = std.tasks.fiber_now();
+        assert !fast.wait_timeout(0u64);
+        fast.notify_all();
+        assert fast.wait_timeout(0u64);
+        assert std.tasks.fiber_now() == t_fast;
+        WaitFlag.close(move fast);
+
+        // Long 2000 ms timeout woken by sibling after 20 ms finishes well before 500 ms.
+        let done = WaitFlag.new();
+        let t0: u64 = std.tasks.fiber_now();
+        let (ok, dt) = scope {
+            let w = fork {
+                std.tasks.fiber_sleep(20_000_000u64);
+                done.notify_all();
+            };
+            let got: bool = done.wait_timeout(2_000_000_000u64);
+            let elapsed: u64 = std.tasks.fiber_now() - t0;
+            let _ = std.tasks.Task.join(move w);
+            (got, elapsed)
+        };
+        WaitFlag.close(move done);
+        assert ok && dt >= 20_000_000u64 && dt < 500_000_000u64;
+
+        // Immediate notify after yield wakes at 0 elapsed virtual time.
+        let yflag = WaitFlag.new();
+        let ty: u64 = std.tasks.fiber_now();
+        let (yok, ydt) = scope {
+            let w = fork {
+                std.tasks.fiber_yield();
+                yflag.notify_all();
+            };
+            let got: bool = yflag.wait_timeout(2_000_000_000u64);
+            let elapsed: u64 = std.tasks.fiber_now() - ty;
+            let _ = std.tasks.Task.join(move w);
+            (got, elapsed)
+        };
+        WaitFlag.close(move yflag);
+        assert yok && ydt < 500_000_000u64;
+
+        // Spurious wake at 10 ms does not terminate wait early before notify at 30 ms.
+        let sp = WaitFlag.new();
+        let sp_addr: u64 = atomic_addr_of(sp.state);
+        let ts: u64 = std.tasks.fiber_now();
+        let (sp_ok, sp_dt) = scope {
+            let w = fork {
+                std.tasks.fiber_sleep(10_000_000u64);
+                std.rt.wake_all_u32(sp_addr);
+                std.tasks.fiber_sleep(20_000_000u64);
+                sp.notify_all();
+            };
+            let got: bool = sp.wait_timeout(2_000_000_000u64);
+            let elapsed: u64 = std.tasks.fiber_now() - ts;
+            let _ = std.tasks.Task.join(move w);
+            (got, elapsed)
+        };
+        WaitFlag.close(move sp);
+        assert sp_ok && sp_dt >= 30_000_000u64 && sp_dt < 500_000_000u64;
+
+        // Spurious wake at 10 ms with no notify still waits until the 30 ms timeout.
+        let sp_to = WaitFlag.new();
+        let sp_to_addr: u64 = atomic_addr_of(sp_to.state);
+        let tt: u64 = std.tasks.fiber_now();
+        let (to_ok, to_dt) = scope {
+            let w = fork {
+                std.tasks.fiber_sleep(10_000_000u64);
+                std.rt.wake_all_u32(sp_to_addr);
+            };
+            let got: bool = sp_to.wait_timeout(30_000_000u64);
+            let elapsed: u64 = std.tasks.fiber_now() - tt;
+            let _ = std.tasks.Task.join(move w);
+            (got, elapsed)
+        };
+        WaitFlag.close(move sp_to);
+        assert !to_ok && to_dt >= 30_000_000u64;
+
+        // Advance virtual time past the disarmed 2000 ms timers after WaitFlag.close to verify
+        // each exits cleanly without touching a closed flag's wake word.
+        std.tasks.fiber_sleep(2_200_000_000u64);
+    }
+}
+
+/// Naps for about `ns` nanoseconds (virtual time under VM fibers).
+priv fn wf_nap(ns: u64) {
+    let gate = WaitFlag.new();
+    let _ = gate.wait_timeout(ns);
+    WaitFlag.close(move gate);
+}
+
+/// `f.wait_cancel(.None)` as an `@export` frame runs it: re-checking its scope in short slices.
+priv fn wf_wait_exported(f: WaitFlag) -> bool {
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+    f.wait_cancel(.None)
+}
+
+/// Parks one task on `f` and cancels its scope about 20 ms later. Answers the nanoseconds from the
+/// cancel to the wait's `false` (`None` if the task never started, or ended before or with `true`),
+/// and whether the cancel bumped the `wake` word of a flag some waiter armed. Only a linked wait node
+/// makes that bump: a wait that polls its scope leaves the word alone.
+priv fn wf_cancel_round(f: WaitFlag, exported: bool, timeout_ns: Option<u64>) -> (Option<u64>, bool) needs { std.tasks.Tasks } {
+    let ready = WaitFlag.new();
+    let (was_ready, took, bumped): (bool, Option<u64>, bool) = scope {
+        let tok = std.tasks.scope_token();
+        let waiter = fork {
+            ready.notify_all();
+            let got: bool = if exported { wf_wait_exported(f) } else { f.wait_cancel(timeout_ns) };
+            (got, wait_clock_ns())
+        };
+        let was_ready: bool = ready.wait_timeout(2_000_000_000u64);
+        wf_nap(20_000_000u64);
+        let armed_wake: bool = (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32;
+        let armed_line: bool = f.line.load(Ordering.Acquire) != 0u64;
+        let armed_seq: u32 = f.wake.load(Ordering.Acquire);
+        let cancelled_at: u64 = wait_clock_ns();
+        tok.cancel();
+        let took: Option<u64> = match std.tasks.Task.join(move waiter) {
+            .Ok(v) => if !v.0 && v.1 >= cancelled_at { .Some(v.1 - cancelled_at) } else { .None },
+            .Err(_) => .None,
+        };
+        // Native armed waits link onto f.line and wake only the cancelled waiter (f.wake stays quiet).
+        let linked_ok: bool = if armed_line { f.wake.load(Ordering.Acquire) == armed_seq } else { armed_wake && f.wake.load(Ordering.Acquire) != armed_seq };
+        (was_ready, took, linked_ok)
+    };
+    WaitFlag.close(move ready);
+    let delay: Option<u64> = if was_ready { took } else { .None };
+    (delay, bumped)
+}
+
+/// `f.wait_cancel(.None)` inside a `defer`, which masks a native scope's cancellation.
+priv fn wf_wait_in_defer(f: WaitFlag) -> bool {
+    let got: bool = false;
+    {
+        defer { got = f.wait_cancel(.None); };
+    }
+    got
+}
+
+/// Waits in a `defer` once a sibling has cancelled the scope. Answers whether the wait was still
+/// parked 20 ms after the cancel, and whether the sibling's notify then ended it with `true`.
+priv fn wf_masked_round() -> (bool, bool) needs { std.tasks.Tasks } {
+    let f = WaitFlag.new();
+    let cancelled = WaitFlag.new();
+    let done = WaitFlag.new();
+    let (held, got): (bool, bool) = scope {
+        let tok = std.tasks.scope_token();
+        let sibling = fork {
+            tok.cancel();
+            cancelled.notify_all();
+            let held: bool = !done.wait_timeout(20_000_000u64);
+            f.notify_all();
+            held
+        };
+        let was_cancelled: bool = cancelled.wait_timeout(2_000_000_000u64);
+        let got: bool = wf_wait_in_defer(f);
+        done.notify_all();
+        let held: bool = match std.tasks.Task.join(move sibling) { .Ok(v) => v, .Err(_) => false };
+        (was_cancelled && held, got)
+    };
+    WaitFlag.close(move done);
+    WaitFlag.close(move cancelled);
+    WaitFlag.close(move f);
+    (held, got)
+}
+
+test "WaitFlag.wait_cancel: a set flag answers true, a zero timeout or a cancelled scope false" {
+    if std.os.target_os() == 3u8 { return }
+    let f = WaitFlag.new();
+    assert !f.wait_cancel(.Some(0u64));
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (unbounded, timed, took, was_set, armed, set_wins): (bool, bool, u64, bool, bool, bool) = scope {
+            std.tasks.scope_token().cancel();
+            let t0: u64 = wait_clock_ns();
+            let unbounded: bool = f.wait_cancel(.None);
+            let timed: bool = f.wait_cancel(.Some(2_000_000_000u64));
+            let took: u64 = wait_clock_ns() - t0;
+            let was_set: bool = f.is_set();
+            let armed: bool = (f.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_WAKE) != 0u32;
+            // A set flag wins over the cancelled scope.
+            f.notify_all();
+            let set_wins: bool = f.wait_cancel(.None);
+            (unbounded, timed, took, was_set, armed, set_wins)
+        };
+        assert !unbounded && !timed;
+        assert took < 100_000_000u64;
+        assert !was_set;
+        // Neither wait got as far as arming `wake`.
+        assert !armed;
+        assert set_wins;
+    }
+    assert f.wait_cancel(.Some(0u64));
+    assert f.wait_cancel(.None);
+    WaitFlag.close(move f);
+}
+
+test "WaitFlag.wait_cancel: a live scope honors the timeout and wakes on notify_all" {
+    if std.os.target_os() == 3u8 { return }
+    let f = WaitFlag.new();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (early, elapsed, woke, woke_dt): (bool, u64, bool, u64) = scope {
+            let t0: u64 = wait_clock_ns();
+            let early: bool = f.wait_cancel(.Some(25_000_000u64));
+            let elapsed: u64 = wait_clock_ns() - t0;
+            let t = fork {
+                wf_nap(10_000_000u64);
+                f.notify_all();
+            };
+            let woke: bool = f.wait_cancel(.Some(2_000_000_000u64));
+            let woke_dt: u64 = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (early, elapsed, woke, woke_dt)
+        };
+        assert !early;
+        assert elapsed >= 20_000_000u64 && elapsed < 500_000_000u64;
+        assert woke;
+        assert woke_dt < 1_000_000_000u64;
+    }
+    WaitFlag.close(move f);
+}
+
+test "WaitFlag.wait_cancel: cancelling the scope ends an unbounded wait in under 100 ms and leaves the flag unset" {
+    if std.os.target_os() == 3u8 { return }
+    let f = WaitFlag.new();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, false, .None);
+        assert took is .Some(ns) && ns < 100_000_000u64;
+        assert bumped;
+        assert !f.is_set();
+        // A trap would skip the unlink in an `@export` frame, so that wait re-checks every 20 ms.
+        if !std.rt.fibers_active() {
+            let (sliced, sliced_bumped): (Option<u64>, bool) = wf_cancel_round(f, true, .None);
+            assert sliced is .Some(sliced_ns) && sliced_ns < 200_000_000u64;
+            assert !sliced_bumped;
+            assert !f.is_set();
+        }
+    }
+    WaitFlag.close(move f);
+}
+
+/// One waiter outside the cancelled scope and one inside it share a flag, each waiting at most
+/// `timeout_ns`: only the inner one ends on the cancel, and the outer one still gets its notify.
+priv fn wf_shared_flag_round(timeout_ns: Option<u64>) needs { std.tasks.Tasks } {
+    let f = WaitFlag.new();
+    let b_ready = WaitFlag.new();
+    let b_done = WaitFlag.new();
+    let (ready_seen, cancel_ok, still_unset, b_parked, b_got, b_finished): (bool, bool, bool, bool, bool, bool) = scope {
+        let b = fork {
+            b_ready.notify_all();
+            let got: bool = f.wait_cancel(timeout_ns);
+            b_done.notify_all();
+            got
+        };
+        let ready_seen: bool = b_ready.wait_timeout(2_000_000_000u64);
+        let (took, bumped): (Option<u64>, bool) = wf_cancel_round(f, false, timeout_ns);
+        let cancel_ok: bool = bumped && took is .Some(ns) && ns < 100_000_000u64;
+        let still_unset: bool = !f.is_set();
+        let b_parked: bool = !b_done.wait_timeout(20_000_000u64);
+        f.notify_all();
+        let b_got: bool = match std.tasks.Task.join(move b) { .Ok(v) => v, .Err(_) => false };
+        let b_finished: bool = b_done.is_set();
+        (ready_seen, cancel_ok, still_unset, b_parked, b_got, b_finished)
+    };
+    assert ready_seen;
+    assert cancel_ok;
+    assert still_unset;
+    assert b_parked;
+    assert b_got && b_finished;
+    WaitFlag.close(move b_done);
+    WaitFlag.close(move b_ready);
+    WaitFlag.close(move f);
+}
+
+test "WaitFlag.wait_cancel: cancelling one waiter leaves a shared flag unset and its other waiter parked" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { wf_shared_flag_round(.None) }
+}
+
+test "WaitFlag.wait_cancel: timed waits outlive a sibling's cancel but not their own, and a defer waits for the notify" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        wf_shared_flag_round(.Some(2_000_000_000u64));
+        wf_shared_flag_round(.Some(std.u64.MAX));
+        // VM fibers do not mask cancellation inside a `defer`.
+        if !std.rt.fibers_active() {
+            let (held, got): (bool, bool) = wf_masked_round();
+            assert held && got;
+        }
+    }
+}
+
+test "WaitFlag.wait_cancel: VM fibers wake at the cancel, keep other waiters parked, and honor the virtual timeout" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed);
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        wf_shared_flag_round(.None);
+
+        let f = WaitFlag.new();
+        let t0: u64 = std.tasks.fiber_now();
+        assert !f.wait_cancel(.Some(30_000_000u64));
+        assert std.tasks.fiber_now() - t0 >= 30_000_000u64;
+        let t1: u64 = std.tasks.fiber_now();
+        let woke: bool = scope {
+            let w = fork {
+                std.tasks.fiber_sleep(20_000_000u64);
+                f.notify_all();
+            };
+            let woke: bool = f.wait_cancel(.Some(2_000_000_000u64));
+            let _ = std.tasks.Task.join(move w);
+            woke
+        };
+        assert woke;
+        assert std.tasks.fiber_now() - t1 < 500_000_000u64;
+        WaitFlag.close(move f);
+
+        // Run past the disarmed timers so each exits without touching a closed flag's words.
+        std.tasks.fiber_sleep(2_200_000_000u64);
+    }
+}
+
+/// Naps until a `wait_cancel` waiter has armed `f.wake`, for about 1 s at most.
+priv fn wf_await_armed(f: WaitFlag) -> bool {
+    for _ in 0u64..1000u64 {
+        if (f.state.load(Ordering.Acquire) & (WAIT_FLAG_HAS_WAKE | WAIT_FLAG_HAS_LINE)) != 0u32 { return true }
+        wf_nap(1_000_000u64);
+    }
+    false
+}
+
+test "WaitFlag: notify_all wakes wait_cancel after wake counter wraps back to 0" {
+    let f = WaitFlag.new();
+    f.wake.store(std.u32.MAX, Ordering.SeqCst);
+    let _ = f.wake.fetch_add(1u32, Ordering.SeqCst);
+    assert wait_flag_wake_seq(f) == 0u32;
+    assert !f.is_set();
+    assert f.state.load(Ordering.Acquire) == WAIT_FLAG_HAS_WAKE;
+    f.notify_all();
+    assert f.is_set();
+    assert f.wake.load(Ordering.Acquire) == 1u32;
+    WaitFlag.close(move f);
+
+    if std.os.target_os() == 3u8 { return }
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    // A live waiter armed while `wake` reads `0`: a lost wake would park it for the full 2 s.
+    let g = WaitFlag.new();
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (armed, woke, took): (bool, bool, u64) = scope {
+            let t = fork {
+                let armed: bool = wf_await_armed(g);
+                g.notify_all();
+                armed
+            };
+            let t0: u64 = wait_clock_ns();
+            let woke: bool = g.wait_cancel(.Some(2_000_000_000u64));
+            let took: u64 = wait_clock_ns() - t0;
+            let armed: bool = match std.tasks.Task.join(move t) { .Ok(v) => v, .Err(_) => false };
+            (armed, woke, took)
+        };
+        assert armed;
+        assert woke;
+        assert took < 1_500_000_000u64;
+    }
+    if std.rt.fibers_active() {
+        assert g.wake.load(Ordering.Acquire) == 1u32;
+    } else {
+        assert (g.state.load(Ordering.Acquire) & WAIT_FLAG_HAS_LINE) != 0u32;
+        assert g.wake.load(Ordering.Acquire) == 0u32;
+    }
+    WaitFlag.close(move g);
+}
+
+test "WaitFlag: wait_flag_wake_seq keeps is_set false and notify_all sets both bits cleanly" {
+    let f = WaitFlag.new();
+    assert wait_flag_wake_seq(f) == 0u32;
+    assert wait_flag_wake_seq(f) == 0u32;
+    assert !f.is_set();
+    f.notify_all();
+    f.notify_all();
+    assert f.is_set();
+    assert f.state.load(Ordering.Acquire) == (WAIT_FLAG_SET | WAIT_FLAG_HAS_WAKE);
+    assert f.wake.load(Ordering.Acquire) == 1u32;
+    WaitFlag.close(move f);
+
+    // With no cancellable waiter, a notify leaves `wake` alone.
+    let g = WaitFlag.new();
+    g.notify_all();
+    assert g.state.load(Ordering.Acquire) == WAIT_FLAG_SET;
+    assert g.wake.load(Ordering.Acquire) == 0u32;
+    WaitFlag.close(move g);
+}
+
+test "WaitFlag: wait_timeout does not exit early when WAIT_FLAG_HAS_WAKE flips state 0 to 2" {
+    let f = WaitFlag.new();
+    let _ = wait_flag_wake_seq(f);
+    assert !f.wait_timeout(1_000_000u64);
+    f.notify_all();
+    assert f.wait_timeout(1_000_000u64);
+    WaitFlag.close(move f);
+
+    if std.os.target_os() == 3u8 { return }
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let g = WaitFlag.new();
+    let g_addr: u64 = atomic_addr_of(g.state);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (woke, took): (bool, u64) = scope {
+            let t = fork {
+                wf_nap(10_000_000u64);
+                // The wake makes the parked waiter look at the flipped word.
+                let _ = wait_flag_wake_seq(g);
+                std.rt.wake_all_u32(g_addr);
+                wf_nap(10_000_000u64);
+                g.notify_all();
+            };
+            let t0: u64 = wait_clock_ns();
+            let woke: bool = g.wait_timeout(2_000_000_000u64);
+            let took: u64 = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (woke, took)
+        };
+        assert woke;
+        assert took < 1_500_000_000u64;
+    }
+    WaitFlag.close(move g);
+}

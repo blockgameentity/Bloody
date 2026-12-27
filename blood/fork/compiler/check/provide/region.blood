@@ -1,0 +1,246 @@
+namespace blood.check;
+
+/// Bit width of `RegionWalk.Step.deps` (`u64` bitmask over `RegionWalk.trail` indices).
+priv const REGION_DEPS_BITS: u64 = 64
+
+/// Nominal recursion cap matching the `facts.height()` budget in `region_nominal_sig`.
+/// Must stay `<= REGION_DEPS_BITS`: `RegionWalk.Step.deps` is a `u64` bitmask over trail indices.
+priv const REGION_MAX_DEPTH: u64 = 64
+
+/// Per-call memo state for `payload_can_leave`. `trail` holds active canonical nominal keys (at
+/// most `REGION_MAX_DEPTH` deep), `nom_memo` caches completed nominal bodies keyed by `row_of` or
+/// `blocker_shape` (`call/type_rule.blood`), `ty_memo` caches stored non-nominal `TyId`s, and
+/// `scoped[d]` holds LIFO undo records evicted when `trail[d]` pops.
+priv struct RegionWalk {
+    priv trail: Vec<u64> = []
+    priv nom_memo: Map<u64, RegionWalk.Step> = Map.new()
+    priv ty_memo: Map<u64, RegionWalk.Step> = Map.new()
+    priv scoped: Vec<Vec<RegionWalk.Undo>> = []
+    priv shapes: BlockerContext
+}
+
+/// Whether a completed `RegionWalk.Step` closed at least one cycle back-edge (either inside its
+/// own subtree or to an outer ancestor). Kept separate from `deps` because clearing bit `d` when a
+/// self-contained cycle pops leaves `deps == 0` while an active ancestor can still cut it short.
+@derive(Copy)
+priv enum RegionWalk.Cycle { Acyclic, Cyclic }
+
+/// Memoized `can leave` summary for a node within one `payload_can_leave` walk. `height` is the
+/// max nominal steps strictly below this node (`0` for a leaf nominal body or scalar); `deps` is
+/// the bitmask of `RegionWalk.trail` indices (`0..64`) reached by cycle back-edges (`0` when self-
+/// contained); `cycle` marks whether an overflowing cached hit must re-walk in case an active
+/// ancestor on the current trail cuts the cycle short.
+@derive(Copy)
+priv struct RegionWalk.Step { priv height: u64, priv deps: u64, priv cycle: RegionWalk.Cycle }
+
+priv const REGION_LEAF: RegionWalk.Step = RegionWalk.Step { height: 0, deps: 0, cycle: .Acyclic }
+
+@derive(Copy)
+priv enum RegionWalk.Cache { Nominal, Ty }
+
+@derive(Copy)
+priv struct RegionWalk.Undo { priv cache: RegionWalk.Cache, priv key: u64, priv prev: Option<RegionWalk.Step> }
+
+priv fn region_merge(acc: RegionWalk.Step, child: RegionWalk.Step) -> RegionWalk.Step {
+    let cycle: RegionWalk.Cycle = if acc.cycle is .Cyclic || child.cycle is .Cyclic { .Cyclic } else { .Acyclic }
+    RegionWalk.Step {
+        height: std.num.max(acc.height, child.height),
+        deps: acc.deps | child.deps,
+        cycle,
+    }
+}
+
+priv fn region_scope_level(deps: u64) -> u64 {
+    if deps == 0 { 0 } else { REGION_DEPS_BITS - deps.leading_zeros() }
+}
+
+priv fn region_memo_put(mut w: RegionWalk, cache: RegionWalk.Cache, key: u64, entry: RegionWalk.Step) {
+    let level = region_scope_level(entry.deps)
+    let prev = match cache {
+        .Nominal => w.nom_memo.get_cloned(key)
+        .Ty => w.ty_memo.get_cloned(key)
+    }
+    // Keep undo stacks strictly nested: never overwrite an inner-scoped entry with an outer one.
+    if prev is .Some(old) && region_scope_level(old.deps) > level { return }
+    if level != 0 {
+        let top = level - 1
+        if w.scoped.len() <= top {
+            w.scoped.reserve(top + 1 - w.scoped.len())
+            while w.scoped.len() <= top { w.scoped.push([]) }
+        }
+        w.scoped[top].push(RegionWalk.Undo { cache, key, prev })
+    }
+    match cache {
+        .Nominal => { let _ = w.nom_memo.insert(key, entry) }
+        .Ty => { let _ = w.ty_memo.insert(key, entry) }
+    }
+}
+
+priv fn region_memo_unwind(mut w: RegionWalk, depth: u64) {
+    if depth >= w.scoped.len() { return }
+    loop {
+        let undo = w.scoped[depth].pop() ?? break
+        match (undo.cache, undo.prev) {
+            (.Nominal, .Some(prev)) => { let _ = w.nom_memo.insert(undo.key, prev) }
+            (.Nominal, .None) => { let _ = w.nom_memo.remove(undo.key) }
+            (.Ty, .Some(prev)) => { let _ = w.ty_memo.insert(undo.key, prev) }
+            (.Ty, .None) => { let _ = w.ty_memo.remove(undo.key) }
+        }
+    }
+}
+
+/// Inspect each instantiated field in its owner's signature, rebased to the subject.
+priv fn region_fields(env: Env, mut s: State, fields: Vec<blood.SigField>, sig: blood.Sig, path: blood.SlotPath, sub: Subst, at: blood.Site, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    let acc = REGION_LEAF
+    for field in fields {
+        let t = import_inst(env, mut s, sig.types, path, field.ty, sub, at)?
+        let .Some(step) = region_payload(env, mut s, t, at, mut w)? else { return .None }
+        acc = region_merge(acc, step)
+    }
+    .Some(acc)
+}
+
+/// Skip a recursive back edge only after comparing the entire nominal instance: a row can be
+/// reached by different slot paths, and at different type arguments. Keys come from
+/// `nominal_walk_key` (`call/type_rule.blood`), shared with `blocker_nominal`, so forwarded
+/// callback-row markers fail `Malformed` instead of aliasing self (`0`). Changing instances
+/// without a repeated key stay a gap rather than recursing without bound.
+priv fn region_nominal(env: Env, mut s: State, t: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>, at: blood.Site, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    let (key, row) = nominal_walk_key(env, s, mut w.shapes, t, slot, args)?
+    let d = w.trail.len()
+    for idx in 0..d {
+        if w.trail[idx] == key {
+            return .Some(RegionWalk.Step { height: 0, deps: 1u64 << idx, cycle: .Cyclic })
+        }
+    }
+    if d >= REGION_MAX_DEPTH { fail missing(at, .Region) }
+    if w.nom_memo.get_cloned(key) is .Some(hit) {
+        if d + 1 + hit.height <= REGION_MAX_DEPTH {
+            return .Some(RegionWalk.Step { height: 1 + hit.height, deps: hit.deps, cycle: hit.cycle })
+        }
+        if hit.cycle is .Acyclic { fail missing(at, .Region) }
+    }
+    let sub = nominal_subst(env, s, t, at)?
+    w.trail.push(key)
+    let res = match row {
+        .Some(r) => region_nominal_sig(env, mut s, env.sigs.sig_view(r), slot, row, sub, at, mut w)?
+        .None => region_nominal_sig(env, mut s, env.own, slot, row, sub, at, mut w)?
+    }
+    w.trail.truncate(d)
+    region_memo_unwind(mut w, d)
+    let .Some(step) = res else { return .None }
+    let outer_deps = step.deps & ~(1u64 << d)
+    let entry = RegionWalk.Step { height: step.height, deps: outer_deps, cycle: step.cycle }
+    region_memo_put(mut w, .Nominal, key, entry)
+    .Some(RegionWalk.Step { height: 1 + step.height, deps: outer_deps, cycle: step.cycle })
+}
+
+priv fn region_nominal_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, row: Option<u64>, sub: Subst, at: blood.Site, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    if env.sigs.shells.len() != 0 && row is .Some(r) && env.sigs.shell(r) is .Some(facts) {
+        let h = facts.height().to_u64()
+        if w.trail.len() + h > REGION_MAX_DEPTH { fail missing(at, .Region) }
+        if facts.has(blood.SHELL_HAS_REGION_SLICE) || facts.has(blood.SHELL_HOLDS_REF | blood.SHELL_LINEAR) {
+            return .None
+        }
+        return .Some(RegionWalk.Step { height: h, deps: 0, cycle: .Acyclic })
+    }
+    match sig.node {
+        .Struct { fields, ownership, .. } => if ownership.is_linear() { .None } else { region_fields(env, mut s, fields, sig, slot, sub, at, mut w)? }
+        .Enum { variants, ownership, .. } => {
+            if ownership.is_linear() { return .None }
+            let acc = REGION_LEAF
+            for v in variants {
+                let .Some(step) = region_fields(env, mut s, v.fields, sig, slot, sub, at, mut w)? else { return .None }
+                acc = region_merge(acc, step)
+            }
+            .Some(acc)
+        }
+        .Refined { base, .. } => {
+            let plain = import_inst(env, mut s, sig.types, slot, base, sub, at)?
+            region_payload(env, mut s, plain, at, mut w)?
+        }
+        _ => fail missing(at, .Malformed)
+    }
+}
+
+/// Slices are region-bound. The parts a value holds itself (`ty_stored`: tuple items, array and
+/// owned buffer elements) and instantiated nominal payloads are walked, so a buffer of slices is
+/// region-bound too (`region_tests`). A stored function stops the walk: capturing a live loan is
+/// a separate failure. A `view T` or `mut T` never rides on a failure. A rigid parameter stops
+/// the walk here; generic failure types are rejected upfront in `failure_type_sig`.
+priv fn region_payload(env: Env, mut s: State, t: blood.TyId, at: blood.Site, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    let n = pat_node(s.b.g.types, t, at)?
+    match n {
+        .Slice | .View | .Mut => .None
+        .Named { slot, args } => region_nominal(env, mut s, t, slot, args, at, mut w)?
+        .Variant => fail missing(at, .VariantType)
+        .Closure => fail gap(at, .Closure)
+        _ => {
+            let parts = blood.ty_stored(n)
+            if parts.len() == 0 { return .Some(REGION_LEAF) }
+            let ti = blood.Ordinal.index(t)
+            if w.ty_memo.get_cloned(ti) is .Some(hit) {
+                if w.trail.len() + hit.height <= REGION_MAX_DEPTH { return .Some(hit) }
+                if hit.cycle is .Acyclic { fail missing(at, .Region) }
+            }
+            let acc = REGION_LEAF
+            for part in parts {
+                let .Some(step) = region_payload(env, mut s, below(t, part, at)?, at, mut w)? else { return .None }
+                acc = region_merge(acc, step)
+            }
+            region_memo_put(mut w, .Ty, ti, acc)
+            .Some(acc)
+        }
+    }
+}
+
+/// True if a failure's error payload of this type can leave: no slices held anywhere in the
+/// value, linear values, views or mutable references. A `provide { Arena }` block's *value* is
+/// judged on provenance instead, in `compiler/own` (see `r#region`). Field types imported only
+/// to answer this query are cut from the arena again, so the emitted Core keeps nothing they
+/// minted.
+/// Never is vacuously safe: values carried by break, recur or a write to an outer place are
+/// checked by access, not here.
+priv fn payload_can_leave(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
+    // Reuses `blocker_shape` (`call/type_rule.blood`) for canonical row-based shape numbering;
+    // `blocker_shape` reads only `at`, `shapes`, and `shape_of`, so `rule` is unused here.
+    let w = RegionWalk { shapes: BlockerContext { rule: .NoReferences, at } }
+    region_payload(env, mut s, t, at, mut w)? is .Some(_)
+}
+
+/// Check the body once, in the enclosing scope and expected type. Only its *result* must
+/// survive resetting the arena: intermediate slices and buffer views remain ordinary Core.
+/// Spec: region_spec checks the literal hint, local scope and region_escape_return site.
+pub fn r#region(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let arena = region_enter(env, mut s, r)?
+    let inner = child_mode(r, body, r.ctx.elab)
+    inner.in_region = true
+    let n = expr(env, mut s, inner)?
+    region_leave(env, mut s, r, arena, n)?
+}
+
+/// The arena's Enter at `r`: what the block allocates from here dies at `region_leave`. A
+/// `provide` that names a layer for `Arena` opens its region through the same pair.
+pub fn region_enter(env: Env, mut s: State, r: Request) -> blood.cfg.BlockId fails { blood.Rejected, blood.Unsupported } {
+    if env.own.node is blood.SigNode.Const || env.own.node is blood.SigNode.Refined { fail reject(site(r.expr), blood.Code.InvalidConstExpression, []) }
+    v_at(mut s, r.expr.id.to_u32())
+    s.b.begin_region()?
+}
+
+/// The arena's Leave, after the block's value `n` is read.
+pub fn region_leave(env: Env, mut s: State, r: Request, arena: blood.cfg.BlockId, n: u32) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    let t = known_ty(mut s, n, at)?
+    // The value's *type* decides nothing here: a `[T]` may be a caller's slice as well as this
+    // arena's, so the judge is provenance in `compiler/own` — the block's `Op.Leave` and every
+    // `Return` that still holds a loan on this arena are refused `RegionEscapeReturn` — and a
+    // `needs { Arena }` helper's arena memory travels as `OriginSource.ScopedService` until a
+    // caller maps it to its own block. A region that allocates nothing it returns now
+    // leaves cleanly, whatever shape its value has.
+    let value = v_value(env, mut s, n)?
+    v_at(mut s, r.expr.id.to_u32())
+    s.b.pop_region(arena)?
+    match value { .Some(temp) => v_temp(mut s, temp, t, r.expr), .None => v_dead(mut s, t, r.expr) }
+}

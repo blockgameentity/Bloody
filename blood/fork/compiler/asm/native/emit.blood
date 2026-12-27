@@ -1,0 +1,962 @@
+/// Shared native backend emitter: scratch register roles, labels, cold
+/// traps, budget/arena helpers, local register bank, and byte transfers.
+namespace compiler
+
+/// Site index for block `bi` (`0` = the enclosing unit, `k > 0` = `inlined_sites[k - 1]`).
+priv fn native_block_site(sites: NativeProgram, bi: u64) -> u32 {
+    if bi < sites.block_sites.len() { sites.block_sites[bi] } else { 0 }
+}
+
+/// Index into `sites.inlined_sites` for `site_idx`, or `.None` for the enclosing unit.
+priv fn native_inlined_site_index(sites: NativeProgram, site_idx: u32) -> Option<u64> {
+    if site_idx == 0 { return .None }
+    let idx = (site_idx - 1).to_u64()
+    if idx < sites.inlined_sites.len() { .Some(idx) } else { .None }
+}
+
+/// Blame/trap owner string for `site_idx`.
+priv fn native_site_owner(sites: NativeProgram, site_idx: u32) -> str {
+    match native_inlined_site_index(sites, site_idx) {
+        .Some(idx) => sites.inlined_sites[idx].owner.clone()
+        .None => sites.owner.clone()
+    }
+}
+
+/// Look up `origin` in `locations`, falling back to `fallback`.
+priv fn native_lookup_loc(locations: Map<u32, str>, fallback: str, origin: Option<u32>) -> str {
+    match origin {
+        .Some(id) => locations.get(id) ?? fallback.clone()
+        .None => fallback.clone()
+    }
+}
+
+/// `file:line` text (or empty when unlocated) for `(site_idx, origin)`.
+priv fn native_site_loc(sites: NativeProgram, site_idx: u32, origin: Option<u32>) -> str {
+    match native_inlined_site_index(sites, site_idx) {
+        .Some(idx) => {
+            let s = sites.inlined_sites[idx]
+            native_lookup_loc(s.locations, s.fallback, origin)
+        }
+        .None => native_lookup_loc(sites.locations, sites.fallback, origin)
+    }
+}
+
+/// Position independent in both a text island and a separate literal pool.
+priv fn native_site_record(mut out: binfmt.ByteSink, site_idx: u32, origin: Option<u32>, site: NativeProgram) {
+    let owner_text = native_site_owner(site, site_idx)
+    let loc = native_site_loc(site, site_idx, origin)
+    if loc == "" {
+        out.push_u32_le(SITE_RECORD_BYTES_UNLOCATED.to_u32())
+        out.push_u32_le(site_expr_word(origin).to_u32())
+    } else {
+        out.push_u32_le(SITE_RECORD_BYTES_LOCATED.to_u32())
+        out.push_u32_le(SITE_LOCATED_EXPR.to_u32())
+        out.push_u32_le((SITE_RECORD_BYTES_LOCATED + owner_text.len() + 1).to_u32())
+    }
+    let owner = std.bytes.of_str(owner_text)
+    out.push_bytes(owner.view_of())
+    out.push_u8(0)
+    if loc != "" { let text = std.bytes.of_str(loc); out.push_bytes(text.view_of()); out.push_u8(0) }
+    let _ = out.align(SITE_RECORD_ALIGN, 0)
+}
+
+/// Labels are local to one object. Forward references are resolved once,
+/// after the last block and the cold failure paths have been emitted.
+@derive(Copy)
+pub struct Label { raw: u32 }
+
+/// Fixed scratch roles, not a virtual instruction set. Each operation writes
+/// directly into the selected machine's code buffer, including relocations.
+/// A0..5 are the common C arguments; Acc:Tmp:Ptr survive argument setup.
+@derive(Copy, Eq)
+enum G { Acc, Tmp, Ptr, A0, A1, A2, A3, A4, A5, Fp, Sp }
+
+/// Carry after addition differs from unsigned-below after subtraction on ARM.
+@derive(Copy)
+enum When { Eq, Ne, Lt, Le, Gt, Ge, Lo, Ls, Hi, Hs, Overflow, Carry }
+
+/// Cold trap target emitted after the hot blocks. `BoundsWithIndex` calls the
+/// `bounds` symbol with index and length live in `Acc` and `Tmp`, unlike
+/// `Kind(.BoundsCheck)` which calls the 1-arg `bounds_check` symbol.
+@derive(Copy, Eq)
+enum NativeTrap { Kind(BirTrapKind), BoundsWithIndex }
+
+fn NativeTrap.symbol(t: NativeTrap) -> str {
+    match t {
+        .Kind(kind) => trap_name(kind)
+        .BoundsWithIndex => "bounds"
+    }
+}
+
+fn NativeTrap.loads_bounds_args(t: NativeTrap) -> bool {
+    match t {
+        .Kind => false
+        .BoundsWithIndex => true
+    }
+}
+
+struct NativeCold { label: Label, origin: Option<u32>, priv site_idx: u32, trap: NativeTrap }
+
+struct NativeCode {
+    memo: AbiMemo
+    trap: Label = native_unbound()
+    bi: u64 = 0
+    ii: u64 = 0
+    scan: NativeScan = native_empty_scan()
+    on: LlvmTarget
+    x: X64Asm = x64_new()
+    a: Arm64Asm = a64_new()
+    pool_entries: Vec<ObjSymDef> = []
+    origin: Option<u32> = .None
+    priv site_idx: u32 = 0
+    cold: Vec<NativeCold> = []
+    /// Lazily built first-match index (`def -> row`) over `NativeBody.syms`, scoped to one
+    /// `native_image` call so repeated symbol lookups stay O(1) without cloning every symbol name.
+    sym_index: Option<Map<u32, u64>> = .None
+    /// Lazily built `ConstIndex` over `NativeBody.m.consts` (with cached trap state), populated on
+    /// the first `LoadConstDef` or constant buffer lookup so constant-free bodies pay no scan or
+    /// allocation.
+    consts: Option<ConstIndex> = .None
+    /// Single deferred ARM64 sentinel stub emitted after all bodies and traps.
+    arm64_sentinel: Label = native_unbound()
+    arm64_sentinel_bytes: u64 = 0
+}
+
+/// First-match row index (`def -> index`) over `syms`, matching `asm_symbol_lookup`.
+priv fn native_symbol_index(syms: Vec<AsmSymbol>) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.with_capacity<u32, u64>(syms.len())
+    for i in 0..syms.len() {
+        let def = syms[i].def
+        if !out.contains(def) { out.insert(def, i) }
+    }
+    out
+}
+
+/// Looks up `def` in `syms` with first-match semantics, indexing `syms` once per `NativeCode`.
+priv fn native_lookup_sym(mut c: NativeCode, syms: Vec<AsmSymbol>, def: u32) -> Option<str> {
+    if syms.len() == 0 { return .None }
+    if c.sym_index is .None { c.sym_index = .Some(native_symbol_index(syms)) }
+    let at: Option<u64> = match c.sym_index { .Some(index) => index.get_cloned(def), .None => .None }
+    match at {
+        .Some(i) => .Some(syms[i].symbol.clone())
+        .None => .None
+    }
+}
+
+/// Populates `c.consts` once when `m.consts` is non-empty; leaves it `.None` for empty modules.
+priv fn native_ensure_consts(mut c: NativeCode, m: BirModule) -> bool {
+    if m.consts.len() == 0 { return false }
+    if c.consts is .None { c.consts = .Some(const_index(m)) }
+    true
+}
+
+fn NativeCode.x86(c: NativeCode) -> bool { c.on is .X86_64Linux }
+fn NativeCode.result(c: NativeCode) -> G { if c.x86() { .Acc } else { .A0 } }
+fn NativeCode.label(mut c: NativeCode) -> Label { if c.x86() { x64_label(mut c.x) } else { a64_label(mut c.a) } }
+fn NativeCode.bind(mut c: NativeCode, l: Label) {
+    let _ = if c.x86() { x64_bind(mut c.x, l) } else { a64_bind(mut c.a, l) }
+}
+fn NativeCode.jump(mut c: NativeCode, l: Label) {
+    if c.x86() { jmp(mut c.x, l) } else { b(mut c.a, l) }
+}
+fn NativeCode.branch(mut c: NativeCode, cond: When, l: Label) {
+    if c.x86() { jcc(mut c.x, cond.x(), l) } else { b_cond(mut c.a, cond.arm(), l) }
+}
+fn NativeCode.imm(mut c: NativeCode, d: G, n: u64) {
+    if c.x86() { mov_ri64(mut c.x, d.x(), n) } else { mov_imm64(mut c.a, d.arm(), n) }
+}
+fn NativeCode.mov(mut c: NativeCode, d: G, s: G) {
+    if d == s { return }
+    if c.x86() { mov_rr(mut c.x, d.x(), s.x()) } else { mov_reg(mut c.a, d.arm(), s.arm()) }
+}
+fn NativeCode.addr(mut c: NativeCode, d: G, base: G, off: i32) {
+    if c.x86() { lea(mut c.x, d.x(), mem_operand(base.x(), off)) }
+    else { add_imm_any(mut c.a, d.arm(), base.arm(), off) }
+}
+fn NativeCode.ld(mut c: NativeCode, d: G, base: G, off: i32) {
+    if c.x86() { mov_r_mem(mut c.x, d.x(), mem_operand(base.x(), off)) }
+    else { ldr_x(mut c.a, d.arm(), base.arm(), off) }
+}
+fn NativeCode.st(mut c: NativeCode, base: G, off: i32, s: G) {
+    if c.x86() { mov_mem_r(mut c.x, mem_operand(base.x(), off), s.x()) }
+    else { str_x(mut c.a, s.arm(), base.arm(), off) }
+}
+fn NativeCode.add(mut c: NativeCode, d: G, s: G) {
+    if c.x86() { add_rr(mut c.x, d.x(), s.x()) } else { a64_adds(mut c.a, d.arm(), d.arm(), s.arm()) }
+}
+fn NativeCode.sub(mut c: NativeCode, d: G, s: G) {
+    if c.x86() { sub_rr(mut c.x, d.x(), s.x()) } else { a64_subs(mut c.a, d.arm(), d.arm(), s.arm()) }
+}
+fn NativeCode.cmp(mut c: NativeCode, l: G, r: G) {
+    if c.x86() { cmp_rr(mut c.x, l.x(), r.x()) } else { cmp_reg(mut c.a, l.arm(), r.arm()) }
+}
+fn NativeCode.zero_flags(mut c: NativeCode, r: G) {
+    if c.x86() { test_rr(mut c.x, r.x(), r.x()) } else { cmp_imm(mut c.a, r.arm(), 0) }
+}
+fn NativeCode.take_if(mut c: NativeCode, cond: When, d: G, s: G) {
+    if c.x86() { cmovcc(mut c.x, cond.x(), d.x(), s.x()) }
+    else { csel(mut c.a, d.arm(), s.arm(), d.arm(), cond.arm()) }
+}
+fn NativeCode.call_sym(mut c: NativeCode, move name: str) {
+    if c.x86() { x64_call_got(mut c.x, move name) }
+    else { bl_sym(mut c.a, if c.on is .Aarch64MacOs { "_$name" } else { name }) }
+}
+fn NativeCode.pool(mut c: NativeCode, d: G, at: u64) {
+    let name = "x64data${c.pool_entries.len()}"
+    c.pool_entries.push(ObjSymDef { name: name.clone(), kind: .Local, section: .Rodata, at })
+    lea_sym(mut c.x, d.x(), move name)
+}
+fn NativeCode.site(mut c: NativeCode, sites: NativeProgram, d: G) {
+    if c.x86() {
+        let _ = c.x.consts.align(SITE_RECORD_ALIGN, 0)
+        let at = c.x.consts.len()
+        native_site_record(mut c.x.consts, c.site_idx, c.origin, sites)
+        c.pool(d, at)
+    } else {
+        let next = c.label()
+        require_arm64_fit(adr_offset(mut c.a, d.arm(), 8))
+        c.jump(next)
+        native_site_record(mut c.a.bytes, c.site_idx, c.origin, sites)
+        c.bind(next)
+    }
+}
+fn NativeCode.helper(mut c: NativeCode, sites: NativeProgram, d: G, name: str) {
+    c.site(sites, d)
+    c.call_sym("blood_dev_$name")
+}
+fn NativeCode.edge(mut c: NativeCode, trap: NativeTrap) -> Label {
+    let label = c.label()
+    c.cold.push(NativeCold { label, trap, origin: c.origin, site_idx: c.site_idx })
+    label
+}
+
+/// Failure paths are emitted after the hot blocks. Preserve the original
+/// expression and inlined-callee site table, not the last site visited in
+/// emission order. Bounds failures additionally carry the index and length
+/// live in Acc and Tmp on the edge.
+fn NativeCode.traps(mut c: NativeCode, sites: NativeProgram) {
+    while (try c.cold.pop()) is .Ok(edge) {
+        c.bind(edge.label)
+        if edge.trap.loads_bounds_args() { c.mov(.A1, .Acc); c.mov(.A2, .Tmp) }
+        c.origin = edge.origin
+        c.site_idx = edge.site_idx
+        c.site(sites, .A0)
+        let name = edge.trap.symbol()
+        if c.x86() { x64_call_got(mut c.x, "__blood_trap_$name"); ud2(mut c.x) }
+        else { c.call_sym("blood_dev_trap_$name"); brk(mut c.a, 1) }
+    }
+}
+
+/// Six words in a budgeted frame: old heap and copy deadlines, this
+/// thread's step counter address, unspent outer steps, the suspended
+/// contract counter, and a scratch pointer across the second TLS lookup.
+priv fn NativeCode.limit(mut c: NativeCode, at: i32, cell: str, counter: str, saved: i32, limit: u64) {
+    let ret = c.result()
+    c.call_sym("blood_dev_${cell}_address")
+    c.st(.Fp, at + 40, ret)
+    c.ld(.Tmp, ret, 0)
+    c.st(.Fp, at + saved, .Tmp)
+    c.call_sym("blood_dev_${counter}_address")
+    c.ld(.Acc, ret, 0)
+    c.ld(.Tmp, .Fp, at + saved)
+    c.imm(.Ptr, limit)
+    c.add(.Acc, .Ptr)
+    c.take_if(.Carry, .Acc, .Tmp)
+    c.cmp(.Acc, .Tmp)
+    c.take_if(.Hi, .Acc, .Tmp)
+    c.ld(.Ptr, .Fp, at + 40)
+    c.st(.Ptr, 0, .Acc)
+}
+
+fn NativeCode.enter_limits(mut c: NativeCode, at: i32, f: BirFunction, steps: StepCount) {
+    if f.budget is .Some(budget) {
+        if budget.max_heap_allocs is .Some(n) { c.limit(at, "heap_deadline", "heap_allocs", 0, n) }
+        if budget.max_buffer_copies is .Some(n) { c.limit(at, "copy_deadline", "buffer_copies", 8, n) }
+    }
+    if steps is .Off { return }
+    let ret = c.result()
+    c.call_sym("blood_dev_steps_left_address")
+    c.st(.Fp, at + 16, ret)
+    if steps is .Own { limit } {
+        c.ld(.Ptr, ret, 0)
+        c.imm(.Tmp, limit)
+        c.cmp(.Ptr, .Tmp)
+        c.take_if(.Lo, .Tmp, .Ptr)
+        c.st(ret, 0, .Tmp)
+        c.sub(.Ptr, .Tmp)
+        c.st(.Fp, at + 24, .Ptr)
+    }
+}
+
+/// Only Acc and Tmp are clobbered on the fast path. This is deliberately
+/// not a call barrier for the last-use register scan.
+fn NativeCode.charge(mut c: NativeCode, at: i32) {
+    c.ld(.Acc, .Fp, at + 16)
+    c.ld(.Tmp, .Acc, 0)
+    c.zero_flags(.Tmp)
+    let exhausted = c.edge(.Kind(.StepBudgetExceeded))
+    c.branch(.Eq, exhausted)
+    c.addr(.Tmp, .Tmp, -1)
+    c.st(.Acc, 0, .Tmp)
+}
+fn NativeCode.step(mut c: NativeCode, at: i32, op: BirOp) {
+    match op {
+        .ContractBegin => {
+            c.ld(.Acc, .Fp, at + 16)
+            c.ld(.Tmp, .Acc, 0)
+            c.st(.Fp, at + 32, .Tmp)
+            c.imm(.Tmp, 0xffff_ffff_ffff_ffff)
+            c.st(.Acc, 0, .Tmp)
+        }
+        .ContractEnd => {
+            c.ld(.Acc, .Fp, at + 16)
+            c.ld(.Tmp, .Fp, at + 32)
+            c.st(.Acc, 0, .Tmp)
+        }
+        .UnwindBegin | .UnwindEnd | .InterruptTake => ()
+        _ => c.charge(at)
+    }
+}
+priv fn NativeCode.restore_limit(mut c: NativeCode, at: i32, cell: str) {
+    let ret = c.result()
+    c.call_sym("blood_dev_${cell}_address")
+    c.ld(.Tmp, .Fp, at)
+    c.st(ret, 0, .Tmp)
+}
+fn NativeCode.leave_limits(mut c: NativeCode, at: i32, f: BirFunction, steps: StepCount) {
+    if steps is .Own {
+        c.ld(.Acc, .Fp, at + 16)
+        c.ld(.Tmp, .Acc, 0)
+        c.ld(.Ptr, .Fp, at + 24)
+        c.add(.Tmp, .Ptr)
+        c.st(.Acc, 0, .Tmp)
+    }
+    if f.budget is .Some(budget) {
+        if budget.max_heap_allocs is .Some { c.restore_limit(at, "heap_deadline") }
+        if budget.max_buffer_copies is .Some { c.restore_limit(at + 8, "copy_deadline") }
+    }
+}
+
+/// The watermark and drop node live in the same arena as the elements.
+/// Publish the node only for a nonempty, fully initialized slice. Both
+/// allocation calls carry the original expression's site record.
+fn NativeCode.watermark(mut c: NativeCode) {
+    let ret = c.result()
+    c.call_sym("blood_dev_arena_wm_address")
+    c.ld(.A0, ret, 0)
+}
+priv fn NativeCode.arena_space(mut c: NativeCode, b: NativeBody, saved: i32, count: i32, size: u64, align: u64, owned: bool) {
+    let ret = c.result()
+    c.ld(.Acc, .Fp, count)
+    c.imm(.Tmp, CAP_LIMIT)
+    c.cmp(.Acc, .Tmp)
+    c.guard(b, .Hs, .Kind(.ArenaOutOfMemory))
+    c.watermark()
+    if owned {
+        c.st(.Fp, saved + 16, .A0)
+        c.imm(.A1, 40)
+        c.imm(.A2, 8)
+        c.imm(.A3, 0)
+        c.helper(b.sites, .A4, "arena_alloc")
+        c.st(.Fp, saved + 24, ret)
+        c.watermark()
+    }
+    c.ld(.Acc, .Fp, count)
+    c.imm(.Tmp, size)
+    if c.x86() {
+        mul_r(mut c.x, .R10)
+        setcc(mut c.x, .O, .Rcx)
+        movzx8(mut c.x, .Rcx, .Rcx)
+        mov_rr(mut c.x, .Rsi, .Rax)
+    } else {
+        mul(mut c.a, .X1, .X9, .X10)
+        a64_umulh(mut c.a, .X11, .X9, .X10)
+        cmp_imm(mut c.a, .X11, 0)
+        cset(mut c.a, .X3, .Ne)
+    }
+    c.imm(.A2, if align < 8 { 8u64 } else { align })
+    c.helper(b.sites, .A4, "arena_alloc")
+}
+priv fn NativeCode.link_drop(mut c: NativeCode, saved: i32, dst: i32, tag: str) {
+    if c.x86() { x64_mov_got(mut c.x, .R8, "__blood_drop_slice_$tag") }
+    else {
+        bl_sym(mut c.a, "${ARM64_CONST_GETTER}___blood_drop_slice_$tag")
+        c.mov(.A4, .A0)
+    }
+    c.ld(.A0, .Fp, saved + 24)
+    c.ld(.A1, .Fp, saved + 16)
+    c.ld(.A2, .Fp, dst)
+    c.ld(.A3, .Fp, dst + 8)
+    c.call_sym("blood_dev_arena_link_drop")
+}
+
+/// Frame slot offsets and element layout for `NativeCode.fill`.
+@derive(Copy)
+priv struct SliceFillSpec {
+    priv arena: bool
+    priv saved: i32
+    priv dst: i32
+    priv count: i32
+    priv init: i32
+    priv ty: u32
+    priv size: u64
+    priv align: u64
+}
+
+/// One fill loop for both backing stores. The prototype stays live. Commit
+/// each copy to its final address before retaining, across which only the
+/// frame's cursor and remaining count survive.
+fn NativeCode.fill(mut c: NativeCode, b: NativeBody, spec: SliceFillSpec) {
+    let SliceFillSpec { arena, saved, dst, count, init, ty, size, align } = spec
+    let ret = c.result()
+    let done = c.label()
+    // Zero-sized elements hold no owned buffers; skip both fill and drop-node work (e.g. `[str; 0]`).
+    let tag: Option<view str> = if size == 0 { Option<view str>.None } else { b.sites.glue.get_view(ty) }
+    if arena {
+        if size != 0 {
+            let alloc = c.label()
+            c.ld(.Tmp, .Fp, count)
+            c.zero_flags(.Tmp)
+            c.branch(.Ne, alloc)
+            c.empty_slice(dst, align)
+            c.jump(done)
+            c.bind(alloc)
+        }
+        c.arena_space(b, saved, count, size, align, tag is .Some)
+    } else {
+        let alloc = c.label()
+        c.ld(.A0, .Fp, count)
+        c.zero_flags(.A0)
+        c.branch(.Ne, alloc)
+        c.st(.Fp, dst, .A0)
+        c.st(.Fp, dst + 8, .A0)
+        c.st(.Fp, dst + 16, .A0)
+        c.jump(done)
+        c.bind(alloc)
+        c.imm(.A1, size)
+        c.imm(.A2, align)
+        c.helper(b.sites, .A3, "buf_alloc_exact_buf_aligned")
+    }
+    c.st(.Fp, dst, ret)
+    c.ld(.Tmp, .Fp, count)
+    c.st(.Fp, dst + 8, .Tmp)
+    if !arena { c.st(.Fp, dst + 16, .Tmp) }
+    if size != 0 {
+        let again = c.label()
+        c.mov(.A0, ret)
+        c.bind(again)
+        c.st(.Fp, saved, .A0)
+        c.st(.Fp, saved + 8, .Tmp)
+        c.home(.A1, .Fp, init, align)
+        c.copy_bytes(.A0, 0, .A1, 0, size)
+        if tag is .Some(t) { c.call_sym("__blood_retain_$t") }
+        c.ld(.A0, .Fp, saved)
+        c.addr(.A0, .A0, size.to_i32())
+        c.ld(.Tmp, .Fp, saved + 8)
+        c.addr(.Tmp, .Tmp, -1)
+        c.zero_flags(.Tmp)
+        c.branch(.Ne, again)
+        if arena && tag is .Some(t) { c.link_drop(saved, dst, t) }
+    }
+    c.bind(done)
+}
+fn NativeCode.empty_slice(mut c: NativeCode, dst: i32, align: u64) {
+    c.imm(.Acc, if align == 0 { 1u64 } else { align })
+    c.st(.Fp, dst, .Acc)
+    c.imm(.Acc, 0)
+    c.st(.Fp, dst + 8, .Acc)
+}
+
+priv fn native_unbound() -> Label { Label { raw: 0 } }
+priv fn native_empty_scan() -> NativeScan { NativeScan { rows: [], phys: [.Home] } }
+
+@derive(Copy)
+enum NativePhys { Home, Gp(G), Fp(u64) }
+
+@derive(Copy)
+struct NativeUse { reg: u32 = 0, interval: u64 = 0 }
+
+@derive(Copy)
+struct NativeAllocation {
+    left: NativeUse = NativeUse {}
+    right: NativeUse = NativeUse {}
+    dst: NativePhys = .Home
+    skip_home: bool = false
+}
+
+struct NativeScan {
+    rows: Vec<NativeAllocation>
+    /// Index zero and intervals evicted before their definition always
+    /// read from home. A register is only promised at the defining write.
+    phys: Vec<NativePhys>
+}
+
+@derive(Copy)
+priv struct NativeBank {
+    priv fp: bool
+    priv busy: u16 = 0
+    priv live: [NativeUse; 16]
+    priv next: [u64; 16]
+}
+
+/// A single lookup finds a match or chooses a free lane (then the one
+/// whose next use is farthest away). Since we walk backwards, this is LRU.
+priv fn native_bank(mut bank: NativeBank, mut scan: NativeScan, reg: u32, at: u64, define: bool) -> NativeUse {
+    let avail = if bank.fp { NATIVE_FP_ALLOC_MASK } else { NATIVE_GP_ALLOC_MASK }
+    let open = avail & (0xffffu16 ^ bank.busy)
+    let cursor = bank.busy
+    let far = 0u64
+    let choice = 0u64
+    while cursor != 0 {
+        let i = cursor.trailing_zeros().to_u64()
+        cursor &= cursor - 1
+        let r = bank.live[i]
+        if r.reg == reg {
+            if define {
+                bank.busy ^= 1u16 << i.to_u16()
+                scan.phys[r.interval] = native_bank_reg(bank.fp, i)
+            } else { bank.next[i] = at }
+            return r
+        }
+        if bank.next[i] >= far { far = bank.next[i]; choice = i }
+    }
+    if define { return NativeUse {} }
+    if open != 0 { choice = open.trailing_zeros().to_u64() }
+    let r = NativeUse { reg, interval: scan.phys.len() }
+    scan.phys.push(.Home)
+    bank.busy |= 1u16 << choice.to_u16()
+    bank.live[choice] = r
+    bank.next[choice] = at
+    r
+}
+
+priv fn native_interval(mut gp: NativeBank, mut fp: NativeBank, mut scan: NativeScan, m: BirModule, f: BirFunction, r: u32, at: u64, define: bool) -> NativeUse {
+    if m.types[f.reg_types[r.to_u64()].to_u64()] is .Scalar { scalar: .F32 | .F64 } {
+        native_bank(mut fp, mut scan, r, at, define)
+    } else { native_bank(mut gp, mut scan, r, at, define) }
+}
+
+priv fn native_type_supported(m: BirModule, ty_id: u32) -> bool {
+    let ti = ty_id.to_u64()
+    if ti >= m.types.len() { return false }
+    let ty = m.types[ti]
+    (ty is .Scalar | .Bool) && !(ty is .Scalar { scalar: .F16 })
+}
+
+priv fn native_counted_ok(m: BirModule, f: BirFunction, bi: u64, ii: u64, def: Option<u32>) -> bool {
+    let .Some(own) = f.counted else { return true }
+    if bi >= own.blocks.len() || ii >= own.blocks[bi].insts.len() { return false }
+    let info = own.blocks[bi].insts[ii]
+    for r in info.dead_uses {
+        let ri = r.to_u64()
+        if ri >= f.reg_types.len() { return false }
+        let ti = f.reg_types[ri].to_u64()
+        if ti >= m.types.len() || !(m.types[ti] is .Scalar | .Bool) { return false }
+    }
+    match info.unused_def {
+        .Some(reg) => def is .Some(d) && reg == d
+        .None => true
+    }
+}
+
+priv fn native_promoted_candidate(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    ii: u64,
+    promoted: Vec<NativeSlotLoc>,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if promoted.len() == 0 { return .None }
+    let inst = f.blocks[bi].insts[ii]
+    let (is_load, reg, root, whole_ok): (bool, u32, u32, bool) = match inst.op {
+        .LoadPlace { dst, place } if native_load_copy_ok(inst.ownership, dst, place) =>
+            (true, dst, place.root, slot_whole_access_ok(f, false, place, dst))
+        .StorePlace { place, src } if inst.ownership is .None =>
+            (false, src, place.root, slot_whole_access_ok(f, false, place, src))
+        _ => return .None
+    }
+    if !whole_ok { return .None }
+    let loc = native_promoted_at(promoted, root)
+    if loc is .Stack { return .None }
+    let ty = f.reg_types[reg.to_u64()]
+    if !native_type_supported(m, ty) { return .None }
+    let is_fp = m.types[ty.to_u64()] is .Scalar { scalar: .F32 | .F64 }
+    let bank_ok = match loc {
+        .Gp => !is_fp
+        .Fp => is_fp
+        .Stack => false
+    }
+    if !bank_ok { return .None }
+    if f.counted is .Some(own) && root.to_u64() >= own.slots.len() { return .None }
+    let def: Option<u32> = if is_load { .Some(reg) } else { .None }
+    if !native_counted_ok(m, f, bi, ii, def) { return .None }
+    if is_load { .Some((.Some(reg), .None)) } else { .Some((.None, .Some(reg))) }
+}
+
+priv fn native_candidate(m: BirModule, f: BirFunction, bi: u64, ii: u64) -> Option<(u32, Option<u32>, Option<u32>)> {
+    let inst = f.blocks[bi].insts[ii]
+    if inst.ownership is .Some { return .None }
+    let (d, a, b, aux0, aux1): (u32, Option<u32>, Option<u32>, Option<u32>, Option<u32>) = match inst.op {
+        .Const { dst, .. } => (dst, .None, .None, .None, .None)
+        .Binary { dst, operand_ty, op, lhs, rhs } if !(op is .FloatRem) =>
+            (dst, .Some(lhs), .Some(rhs), .Some(operand_ty), .None)
+        .Unary { dst, ty, src, .. } => (dst, .Some(src), .None, .Some(ty), .None)
+        .Cast { dst, src_ty, dst_ty, src, .. } => (dst, .Some(src), .None, .Some(src_ty), .Some(dst_ty))
+        _ => return .None
+    }
+    if !native_type_supported(m, f.reg_types[d.to_u64()]) { return .None }
+    if a is .Some(x) && !native_type_supported(m, f.reg_types[x.to_u64()]) { return .None }
+    if b is .Some(y) && !native_type_supported(m, f.reg_types[y.to_u64()]) { return .None }
+    if aux0 is .Some(ty) && !native_type_supported(m, ty) { return .None }
+    if aux1 is .Some(ty) && !native_type_supported(m, ty) { return .None }
+    if f.counted is .Some(own) {
+        let info = own.blocks[bi].insts[ii]
+        for r in info.dead_uses {
+            if !(m.types[f.reg_types[r.to_u64()].to_u64()] is .Scalar | .Bool) { return .None }
+        }
+        if info.unused_def is .Some(reg) && reg != d { return .None }
+    }
+    .Some((d, a, b))
+}
+
+priv fn native_bank_evict(mut bank: NativeBank, reg: u32) {
+    let cursor = bank.busy
+    while cursor != 0u16 {
+        let i = cursor.trailing_zeros().to_u64()
+        cursor &= cursor - 1u16
+        if bank.live[i].reg == reg {
+            bank.busy &= 0xffffu16 ^ (1u16 << i.to_u16())
+        }
+    }
+}
+
+/// Scratch registers are distinct from cached values. A dying input's
+/// register may be published as the result after both inputs are loaded.
+/// Non-candidates evict only lanes in `op_clobber_mask` plus any register
+/// they define, leaving those intervals `.Home` so later uses reload from home.
+priv fn native_scan(m: BirModule, f: BirFunction, bi: u64) -> NativeScan {
+    native_scan_with_promoted(m, f, bi, [])
+}
+
+priv fn native_bump_lane_read(mut lane_reads: Vec<u8>, iv: u64) {
+    if iv == 0u64 { return }
+    while lane_reads.len() <= iv { lane_reads.push(0u8) }
+    if lane_reads[iv] < 255u8 { lane_reads[iv] += 1u8 }
+}
+
+priv fn native_can_skip_home(
+    lane_reads: Vec<u8>,
+    uses: Vec<u8>,
+    defs: Vec<u8>,
+    d: u32,
+    dst: NativePhys,
+    iv: u64,
+) -> bool {
+    if dst is .Home || iv == 0u64 || iv >= lane_reads.len() { return false }
+    let di = d.to_u64()
+    if di >= uses.len() || di >= defs.len() { return false }
+    let u = uses[di]
+    defs[di] == 1u8 && u > 0u8 && u < 255u8 && lane_reads[iv] == u
+}
+
+/// Like `native_scan`, and also forwards promoted whole-slot `LoadPlace`
+/// definitions (via `row.dst`) and `StorePlace` operands (via `row.left`)
+/// directly through cached lanes without clobbering unrelated live lanes.
+priv fn native_scan_with_promoted(m: BirModule, f: BirFunction, bi: u64, promoted: Vec<NativeSlotLoc>) -> NativeScan {
+    native_scan_full(m, f, bi, promoted, [], [])
+}
+
+/// Like `native_scan_with_promoted`, and when function-wide `uses` and `defs`
+/// counts (sized to `f.reg_types.len()`) are supplied, sets `row.skip_home` on
+/// single-definition, non-`.Home` rows whose allocated lane interval serves
+/// every read of that register across the entire function.
+priv fn native_scan_full(
+    m: BirModule,
+    f: BirFunction,
+    bi: u64,
+    promoted: Vec<NativeSlotLoc>,
+    uses: Vec<u8>,
+    defs: Vec<u8>,
+) -> NativeScan {
+    let gp = NativeBank { fp: false, live: [NativeUse {}; 16], next: [0u64; 16] }
+    let fp = NativeBank { fp: true, live: [NativeUse {}; 16], next: [0u64; 16] }
+    let ii = f.blocks[bi].insts.len()
+    let scan = NativeScan { phys: [.Home], rows: Vec.filled(ii, NativeAllocation {}) }
+    let track_skip = uses.len() == f.reg_types.len() && defs.len() == f.reg_types.len() && uses.len() > 0u64
+    let lane_reads: Vec<u8> = if track_skip { [0u8] } else { [] }
+    while ii > 0 {
+        ii -= 1
+        if native_candidate(m, f, bi, ii) is .Some((d, a, b)) {
+            let def = native_interval(mut gp, mut fp, mut scan, m, f, d, ii, true)
+            let dst = scan.phys[def.interval]
+            let skip_home = track_skip && native_can_skip_home(lane_reads, uses, defs, d, dst, def.interval)
+            let row = NativeAllocation { dst, skip_home }
+            if a is .Some(r) {
+                row.left = native_interval(mut gp, mut fp, mut scan, m, f, r, ii, false)
+                if track_skip { native_bump_lane_read(mut lane_reads, row.left.interval) }
+            }
+            if b is .Some(r) {
+                row.right = native_interval(mut gp, mut fp, mut scan, m, f, r, ii, false)
+                if track_skip { native_bump_lane_read(mut lane_reads, row.right.interval) }
+            }
+            scan.rows[ii] = row
+            continue
+        }
+        if native_promoted_candidate(m, f, bi, ii, promoted) is .Some((def_opt, use_opt)) {
+            if def_opt is .Some(dst) {
+                let def = native_interval(mut gp, mut fp, mut scan, m, f, dst, ii, true)
+                let phys = scan.phys[def.interval]
+                let skip_home = track_skip && native_can_skip_home(lane_reads, uses, defs, dst, phys, def.interval)
+                scan.rows[ii] = NativeAllocation { dst: phys, skip_home }
+            } else if use_opt is .Some(src) {
+                let use_src = native_interval(mut gp, mut fp, mut scan, m, f, src, ii, false)
+                if track_skip { native_bump_lane_read(mut lane_reads, use_src.interval) }
+                scan.rows[ii] = NativeAllocation { left: use_src }
+            }
+            continue
+        }
+        if gp.busy == 0u16 && fp.busy == 0u16 { continue }
+        let (gp_kill, fp_kill) = op_clobber_mask(m, f, bi, ii)
+        gp.busy &= 0xffffu16 ^ gp_kill
+        fp.busy &= 0xffffu16 ^ fp_kill
+        if gp.busy != 0u16 || fp.busy != 0u16 {
+            let (d0, d1) = op_defs(f.blocks[bi].insts[ii].op)
+            if d0 is .Some(r) {
+                native_bank_evict(mut gp, r)
+                native_bank_evict(mut fp, r)
+            }
+            if d1 is .Some(r) {
+                native_bank_evict(mut gp, r)
+                native_bank_evict(mut fp, r)
+            }
+        }
+    }
+    scan
+}
+
+/// Canonical allocatable lane bitsets shared between `native_bank` and the
+/// independent `check_alloc` validator: GP indices `6..=9` (`.A1, .A0, .A4, .A5`)
+/// and FP indices `2..=13` (`Xmm2..13` on x64, `D18..29` on arm64).
+priv const NATIVE_GP_ALLOC_MASK: u16 = 0x03c0u16
+priv const NATIVE_FP_ALLOC_MASK: u16 = 0x3ffcu16
+priv const NATIVE_FP_LANE_LO: u64 = 2u64
+priv const NATIVE_FP_LANE_HI: u64 = 13u64
+
+priv fn native_gp_lane_index(g: G) -> Option<u64> {
+    match g {
+        .A1 => .Some(6u64)
+        .A0 => .Some(7u64)
+        .A4 => .Some(8u64)
+        .A5 => .Some(9u64)
+        _ => .None
+    }
+}
+
+/// Four integer lanes and twelve floating lanes. The scratch set used by
+/// straight-line integer/FP patterns is disjoint on both architectures.
+/// GP lanes are canonicalized for `I*`/`U*` scalars (zero-extended for unsigned,
+/// sign-extended for signed); `Bool` lanes are masked to bit 0 on read by `c.get`.
+priv fn native_bank_reg(fp: bool, i: u64) -> NativePhys {
+    if fp { .Fp(i) } else { .Gp(match i { 6 => .A1, 7 => .A0, 8 => .A4, _ => .A5 }) }
+}
+priv fn native_xmm(i: u64) -> Xmm {
+    match i {
+        0 => .Xmm0, 1 => .Xmm1, 2 => .Xmm2, 3 => .Xmm3, 4 => .Xmm4, 5 => .Xmm5, 6 => .Xmm6, 7 => .Xmm7,
+        8 => .Xmm8, 9 => .Xmm9, 10 => .Xmm10, 11 => .Xmm11, 12 => .Xmm12, _ => .Xmm13,
+    }
+}
+fn NativeCode.allocated(c: NativeCode, reg: u32) -> NativePhys {
+    if c.ii >= c.scan.rows.len() { return .Home }
+    let row = c.scan.rows[c.ii]
+    if row.left.reg == reg {
+        let phys = c.scan.phys[row.left.interval]
+        if !(phys is .Home) { return phys }
+    }
+    if row.right.reg == reg { return c.scan.phys[row.right.interval] }
+    .Home
+}
+fn NativeBody.scalar_size(b: NativeBody, r: u32) -> u64 fails { NativeGap } {
+    let n = b.frame.homes.cells[r.to_u64()].size
+    if n != 1 && n != 2 && n != 4 && n != 8 { fail NativeGap.Layout(b.ty(r)) }
+    n
+}
+fn NativeCode.get(mut c: NativeCode, b: NativeBody, d: G, reg: u32) fails { NativeGap } {
+    match c.allocated(reg) {
+        .Home => c.read(d, .Fp, b.reg(reg), b.scalar_size(reg)?)
+        .Gp(r) => c.mov(d, r)
+        .Fp(i) => if c.x86() { x64_movq_gpr(mut c.x, d.x(), native_xmm(i)) }
+            else { a64_fmov_x_d(mut c.a, d.arm(), arm64_dreg(i.to_u32() + 16)) }
+    }
+    match b.m.types[b.ty(reg).to_u64()] {
+        .Scalar { scalar } => if is_signed_int(scalar) { c.canon(d, scalar) }
+        .Bool => c.mask(d, 1)
+        _ => ()
+    }
+}
+/// True when the current instruction's allocated lane serves every read of its
+/// destination register in the function, so its `.Home` store may be omitted.
+fn NativeCode.skip_home(c: NativeCode) -> bool {
+    c.ii < c.scan.rows.len() && c.scan.rows[c.ii].skip_home
+}
+fn NativeCode.put(mut c: NativeCode, b: NativeBody, reg: u32, s: G) fails { NativeGap } {
+    let size = b.scalar_size(reg)?
+    let dst = if c.ii < c.scan.rows.len() { c.scan.rows[c.ii].dst } else { NativePhys.Home }
+    if !(c.skip_home() && !(dst is .Home)) {
+        c.write(.Fp, b.reg(reg), s, size)
+    }
+    match dst {
+        .Home => ()
+        .Gp(d) => {
+            c.mov(d, s)
+            if b.m.types[b.ty(reg).to_u64()] is .Scalar { scalar } { c.canon(d, scalar) }
+        }
+        .Fp(i) => if c.x86() { x64_movq_xmm(mut c.x, native_xmm(i), s.x()) }
+            else { a64_fmov_d_x(mut c.a, arm64_dreg(i.to_u32() + 16), s.arm()) }
+    }
+}
+
+/// A power-of-two transfer. Wider records and odd-sized coercions go through
+/// copy and word respectively, never through an over-wide scalar load.
+fn NativeCode.read(mut c: NativeCode, d: G, base: G, at: i32, size: u64) requires size == 1 || size == 2 || size == 4 || size == 8 {
+    if c.x86() { x64_load_sized(mut c.x, d.x(), base.x(), at, size) }
+    else { match size {
+        1 => ldrb(mut c.a, d.arm(), base.arm(), at)
+        2 => a64_ldrh(mut c.a, d.arm(), base.arm(), at)
+        4 => ldr_w(mut c.a, d.arm(), base.arm(), at)
+        8 => ldr_x(mut c.a, d.arm(), base.arm(), at)
+        _ => () // unreachable: the contract above rejects every other width
+    } }
+}
+fn NativeCode.write(mut c: NativeCode, base: G, at: i32, s: G, size: u64) {
+    if c.x86() { x64_store_sized(mut c.x, base.x(), at, s.x(), size) }
+    else { arm_store_sized(mut c.a, base.arm(), at, s.arm(), size) }
+}
+fn NativeCode.shl(mut c: NativeCode, r: G, bits: u32) {
+    if c.x86() { shift_imm(mut c.x, .Shl, r.x(), bits.to_u8()) }
+    else { lsl_imm(mut c.a, r.arm(), r.arm(), bits) }
+}
+fn NativeCode.shr(mut c: NativeCode, d: G, s: G, bits: u32) {
+    if c.x86() { c.mov(d, s); shift_imm(mut c.x, .Shr, d.x(), bits.to_u8()) }
+    else { lsr_imm(mut c.a, d.arm(), s.arm(), bits) }
+}
+fn NativeCode.or_bits(mut c: NativeCode, d: G, s: G) {
+    if c.x86() { or_rr(mut c.x, d.x(), s.x()) } else { orr_reg(mut c.a, d.arm(), d.arm(), s.arm()) }
+}
+priv fn require_native_mask(ok: bool) requires ok { () }
+fn NativeCode.mask(mut c: NativeCode, d: G, n: u64) {
+    if n == 0 { c.imm(d, 0); return }
+    if n == std.u64.MAX { return }
+    if c.x86() {
+        if n <= 0xffff_ffffu64 { x64_and32_imm(mut c.x, d.x(), n.to_u32()) }
+        else {
+            require_native_mask(n >= 0xffff_ffff_8000_0000u64)
+            and_ri(mut c.x, d.x(), n.to_i32())
+        }
+    } else { require_native_mask(and_imm(mut c.a, d.arm(), d.arm(), n)) }
+}
+fn NativeCode.canon(mut c: NativeCode, d: G, ty: BirScalar) {
+    if c.x86() { x64_canon(mut c.x, d.x(), ty) } else { a64l_norm(mut c.a, d.arm(), ty) }
+}
+
+/// A three-byte cell occupying two ABI lanes still contains just three
+/// bytes. Split the tail in descending powers of two; the second lane is
+/// zero when loading and is ignored when storing. Tmp is the only scratch.
+fn NativeCode.word(mut c: NativeCode, r: G, base: G, at: i32, width: u64, store: bool) {
+    if width == 0 { if !store { c.imm(r, 0) }; return }
+    if width == 8 || width == 4 || width == 2 || width == 1 {
+        if store { c.write(base, at, r, width) } else { c.read(r, base, at, width) }
+        return
+    }
+    let off = 0i32
+    for n in [4u64, 2, 1] {
+        if (width & n) == 0 { continue }
+        let part = if off == 0 { r } else { G.Tmp }
+        if store {
+            if off != 0 { c.shr(.Tmp, r, (off * 8).to_u32()) }
+            c.write(base, at + off, part, n)
+        } else {
+            c.read(part, base, at + off, n)
+            if off != 0 { c.shl(.Tmp, (off * 8).to_u32()); c.or_bits(r, .Tmp) }
+        }
+        off += n.to_i32()
+    }
+}
+
+/// Each over-aligned home has its own worst-case slack; the actual frame
+/// pointer remains the ABI frame pointer. In particular incoming stack
+/// arguments do not move when a local requires 32- or 64-byte alignment.
+fn NativeCode.home(mut c: NativeCode, d: G, base: G, off: i32, align: u64) requires align <= 0x8000_0000u64 {
+    if align <= 16 { c.addr(d, base, off); return }
+    c.addr(d, base, off + (align - 1).to_i32())
+    c.mask(d, 0u64.wrapping_sub(align))
+}
+fn NativeCode.reg_addr(mut c: NativeCode, b: NativeBody, d: G, r: u32) {
+    c.home(d, .Fp, b.reg(r), b.frame.homes.cells[r.to_u64()].align)
+}
+fn NativeCode.slot_addr(mut c: NativeCode, b: NativeBody, d: G, i: u32) {
+    if b.frame.indirect[i.to_u64()] { c.ld(d, .Fp, b.local(i)) }
+    else { c.home(d, .Fp, b.local(i), b.slot(i).align) }
+}
+
+/// Preserve both bases. Copies use Tmp, with A4, A5 and A3 as loop
+/// cursors on large copies. No call, and no aliasing of live argument
+/// registers: outgoing lanes are staged until all copies have finished.
+fn NativeCode.copy_bytes(mut c: NativeCode, dst: G, dd: i32, src: G, sd: i32, size: u64) {
+    c.transfer(dst, dd, src, sd, size, false)
+}
+fn NativeCode.zero(mut c: NativeCode, dst: G, off: i32, size: u64) {
+    if size == 0 { return }
+    c.imm(.Tmp, 0)
+    c.transfer(dst, off, .Fp, 0, size, true)
+}
+priv fn NativeCode.transfer(mut c: NativeCode, dst: G, dd: i32, src: G, sd: i32, size: u64, clear: bool) {
+    let n = size
+    let d = dst
+    let s = src
+    let to = dd
+    let from = sd
+    if n > 64 {
+        c.addr(.A4, dst, dd)
+        if !clear { c.addr(.A5, src, sd) }
+        c.imm(.A3, n / 8)
+        let top = c.label()
+        c.bind(top)
+        if !clear { c.ld(.Tmp, .A5, 0); c.addr(.A5, .A5, 8) }
+        c.st(.A4, 0, .Tmp)
+        c.addr(.A4, .A4, 8)
+        c.addr(.A3, .A3, -1)
+        c.zero_flags(.A3)
+        c.branch(.Ne, top)
+        n %= 8
+        d = .A4
+        s = .A5
+        to = 0
+        from = 0
+    }
+    let width = 8u64
+    while n > 0 {
+        if n < width { width /= 2; continue }
+        if !clear { c.read(.Tmp, s, from, width) }
+        c.write(d, to, .Tmp, width)
+        to += width.to_i32()
+        from += width.to_i32()
+        n -= width
+    }
+}
+fn NativeCode.copy_to(mut c: NativeCode, b: NativeBody, dst: G, off: i32, src: u32) fails { NativeGap } {
+    let size = c.bytes(b, src)?
+    let h = b.frame.homes.cells[src.to_u64()]
+    if h.align <= 16 { c.copy_bytes(dst, off, .Fp, b.reg(src), size) }
+    else { c.reg_addr(b, .A1, src); c.copy_bytes(dst, off, .A1, 0, size) }
+}
+fn NativeCode.copy_from(mut c: NativeCode, b: NativeBody, dst: u32, src: G, off: i32) fails { NativeGap } {
+    let size = c.bytes(b, dst)?
+    let h = b.frame.homes.cells[dst.to_u64()]
+    if h.align <= 16 { c.copy_bytes(.Fp, b.reg(dst), src, off, size) }
+    else { c.reg_addr(b, .A0, dst); c.copy_bytes(.A0, 0, src, off, size) }
+}
+fn NativeCode.clear_reg(mut c: NativeCode, b: NativeBody, dst: u32) {
+    let h = b.frame.homes.cells[dst.to_u64()]
+    if h.align <= 16 { c.zero(.Fp, b.reg(dst), h.size) }
+    else { c.reg_addr(b, .A0, dst); c.zero(.A0, 0, h.size) }
+}

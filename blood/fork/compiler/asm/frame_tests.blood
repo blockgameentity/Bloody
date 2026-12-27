@@ -1,0 +1,1183 @@
+/// Unit tests for `SpillLife` optional endpoints/definitions, untouched home
+/// accounting in `native_homes`, and ARM64 `.Tail` closure thunk lowering.
+namespace compiler
+
+priv fn frt_some(got: Option<u64>, want: u64) -> bool {
+    match got {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+test "SpillLife tracks empty, write, read-only, write-after-read and u64.MAX without sentinels" {
+    let empty = SpillLife {}
+    assert empty.first is .None && empty.written is .None
+    assert empty.last == 0 && !empty.pin
+    assert empty.other_defs.len() == 0 && empty.entries.len() == 0
+
+    // Single write kills later reads and duplicate writes in the same block.
+    let single = SpillLife {}
+    single.touch(0, 5, true)
+    assert frt_some(single.first, 5) && single.last == 5
+    assert frt_some(single.written, 0) && single.other_defs.len() == 0 && single.entries.len() == 0
+    single.touch(0, 8, false)
+    single.touch(0, 9, true)
+    assert frt_some(single.first, 5) && single.last == 9
+    assert frt_some(single.written, 0) && single.other_defs.len() == 0 && single.entries.len() == 0
+
+    // Out-of-order touch lowers `first` down to 0 without shrinking `last`.
+    single.touch(0, 0, false)
+    assert frt_some(single.first, 0) && single.last == 9
+
+    // A write in another block records the previous writer in `other_defs`.
+    single.touch(2, 12, true)
+    assert frt_some(single.written, 2) && single.other_defs == [0u64]
+    assert single.entries.len() == 0
+
+    // Read-only touches leave `written` as None and coalesce adjacent reads per block.
+    let read_only = SpillLife {}
+    read_only.touch(1, 10, false)
+    read_only.touch(1, 11, false)
+    assert read_only.written is .None
+    assert frt_some(read_only.first, 10) && read_only.last == 11
+    assert read_only.entries == [1u64]
+
+    // Write-after-read keeps the incoming block entry and skips recording incoming entries for reads after the write (while still extending `last`).
+    let war = SpillLife {}
+    war.touch(1, 10, false)
+    war.touch(1, 15, true)
+    war.touch(1, 18, false)
+    assert frt_some(war.written, 1) && war.entries == [1u64]
+    assert frt_some(war.first, 10) && war.last == 18
+
+    // `std.u64.MAX` is a valid index and block id, never confused with `.None`.
+    let edge = SpillLife {}
+    edge.touch(std.u64.MAX, std.u64.MAX, true)
+    assert frt_some(edge.first, std.u64.MAX) && frt_some(edge.written, std.u64.MAX)
+    assert edge.last == std.u64.MAX && edge.entries.len() == 0
+    edge.touch(std.u64.MAX, std.u64.MAX, false)
+    assert edge.entries.len() == 0
+    edge.touch(3, std.u64.MAX, true)
+    assert frt_some(edge.written, 3) && edge.other_defs == [std.u64.MAX]
+}
+
+test "SpillLife.extend stops at written and other_defs and populates unset first" {
+    // 0 -> 1 -> 2 -> 3, with a back edge 2 -> 1.
+    let cfg: Vec<SpillBlock> = [
+        SpillBlock { first: 0, last: 2, preds: [] },
+        SpillBlock { first: 3, last: 5, preds: [0, 2] },
+        SpillBlock { first: 6, last: 8, preds: [1] },
+        SpillBlock { first: 9, last: 11, preds: [2] },
+    ]
+    let seen = Vec.filled(4, 0u64)
+
+    // Written in 1 and 0, read in 3: stops at 1 so `first` never pulls back into block 0.
+    let r = SpillLife {}
+    r.touch(0, 1, true)
+    r.touch(1, 4, true)
+    r.touch(3, 10, false)
+    r.first = .None
+    r.extend(cfg, mut seen, 1)
+    assert frt_some(r.first, 6) && r.last == 10
+    assert seen[0] == 0 && seen[1] == 0 && seen[2] == 1 && seen[3] == 1
+
+    // Written only in block 0 (moved into `other_defs` after a write in 3), read in 2 across back edge.
+    let loop_r = SpillLife {}
+    loop_r.touch(0, 1, true)
+    loop_r.touch(3, 10, true)
+    loop_r.touch(2, 7, false)
+    loop_r.extend(cfg, mut seen, 2)
+    assert frt_some(loop_r.first, 1) && loop_r.last == 10
+    assert seen[0] == 0 && seen[1] == 2 && seen[2] == 2
+
+    // Read in 2 with no definition propagates through the loop to entry block 0.
+    let open = SpillLife { entries: [2] }
+    open.extend(cfg, mut seen, 3)
+    assert frt_some(open.first, 0) && open.last == 8
+    assert seen[0] == 3 && seen[1] == 3 && seen[2] == 3
+}
+
+test "spill_lives and native_homes keep untouched homes out of peak and pin params at 0" {
+    let m = xt_base()
+    let memo = abi_memo(m)
+    let param = BirParam { name: "p", slot: 0, ty: 1, convention: .Read }
+    let slots: Vec<BirSlot> = [xt_slot(0, "p", 1, .ParamValue), xt_slot(1, "dead", 1, .Local)]
+    let f = xt_fn(0, .None, [param], 1, move slots, [1, 1], [xt_res([xt_const(0, .U64, 1)], 0)])
+    let lives = spill_lives(m, mut memo, f, .None)?
+    assert lives.len() == 4
+    assert frt_some(lives[0].first, 1) && frt_some(lives[0].written, 0)
+    assert lives[1].first is .None && lives[1].written is .None
+    assert lives[2].pin && frt_some(lives[2].first, 0)
+    assert lives[3].first is .None && lives[3].written is .None
+
+    let raw = native_homes(m, mut memo, f, [false, false], .None)?
+    assert raw.used == 32 && raw.peak == 16
+    assert raw.cells[1].depth > 0 && raw.cells[3].depth > 0
+
+    let fc = xt_fn(0, .None, [], 1, [], [1, 1], [xt_res([xt_const(0, .U64, 1)], 0)])
+    fc.counted = .Some(xt_counts(fc))
+    let counted = native_homes(m, mut memo, fc, [], .None)?
+    assert counted.used == 8 && counted.peak == 8
+    assert counted.cells[1].size == 0 && counted.cells[1].depth == 0
+}
+
+priv fn frt_disjoint(a: NativeHome, b: NativeHome) -> bool {
+    a.depth <= b.depth - b.extent() || b.depth <= a.depth - a.extent()
+}
+
+priv fn frt_unit(dst: u32) -> BirInst {
+    xt_inst(BirOp.Const { dst, value: BirLiteral.Unit })
+}
+
+priv fn frt_place(root: u32) -> BirPlace {
+    BirPlace { root, projections: [] }
+}
+
+priv fn frt_counts(f: BirFunction) -> FnOwnership {
+    let c = xt_counts(f)
+    for s in f.slots {
+        c.slots.push(RcFlags { borrowed: s.kind is .ParamBorrow, needs_zero: false })
+        c.blocks[0].entry.push(if s.kind is .Local | .Temp { SlotState.Uninit } else { SlotState.Init })
+    }
+    c
+}
+
+priv fn frt_callee(def: u32, param_ty: u32, conv: ParamConvention, ret_ty: u32, handle_def: Option<u32>, escapes: bool) -> BirFunction {
+    let slot_kind = if conv is .Move { BirSlotKind.ParamValue } else { BirSlotKind.ParamBorrow }
+    let param = BirParam { name: "x", slot: 0, ty: param_ty, convention: conv }
+    let slots: Vec<BirSlot> = [xt_slot(0, "x", param_ty, slot_kind)]
+    let insts: Vec<BirInst> = []
+    let regs: Vec<u32> = []
+    if escapes {
+        regs.push(1)
+        regs.push(1)
+        insts.push(xt_inst(BirOp.AtomicAddr { dst: 0, place: frt_place(0) }))
+        insts.push(xt_const(1, .U64, 0))
+        insts.push(xt_inst(BirOp.RtStateSet { slot: 1, val: 0 }))
+    }
+    let ret_reg = regs.len().to_u32()
+    if handle_def is .Some(hdef) {
+        let raw = ret_reg
+        regs.push(1)
+        regs.push(ret_ty)
+        insts.push(xt_const(raw, .U64, 7))
+        insts.push(xt_inst(BirOp.MakeStruct { dst: raw + 1, struct_hash: hdef, fields: [raw] }))
+        ret_reg = raw + 1
+    } else if ret_ty == 0 {
+        regs.push(0)
+        insts.push(frt_unit(ret_reg))
+    } else {
+        regs.push(1)
+        insts.push(xt_const(ret_reg, .U64, 7))
+    }
+    let f = xt_fn(def, .None, [param], ret_ty, move slots, move regs, [xt_res(move insts, ret_reg)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_stub(def: u32, param_ty: u32, ret_ty: u32) -> BirFunction {
+    let param = BirParam { name: "x", slot: 0, ty: param_ty, convention: .Read }
+    let f = xt_fn(def, .None, [param], ret_ty, [], [], [])
+    f.counted = .None
+    f
+}
+
+priv fn frt_arr_caller_place(callee: u32, ret_ty: u32, arr_ty: u32, conv: ParamConvention) -> BirFunction {
+    let insts: Vec<BirInst> = [
+        xt_const(0, .U64, 1),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 4, elem: 0 }),
+        xt_store(0, 1),
+        xt_inst(BirOp.Call { dst: 2, callee, args: [BirCallArg.ByPlace { place: frt_place(0), convention: conv }] }),
+        xt_const(3, .U64, 2),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 4, elem_ty: 1, len: 4, elem: 3 }),
+        xt_store(1, 4),
+        xt_const(5, .U64, 9),
+    ]
+    let slots: Vec<BirSlot> = [xt_slot(0, "a", arr_ty, .Local), xt_slot(1, "b", arr_ty, .Local)]
+    let f = xt_fn(0, .None, [], 1, move slots, [1, arr_ty, ret_ty, 1, arr_ty, 1], [xt_res(move insts, 5)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_arr_caller_val(callee: u32, ret_ty: u32, arr_ty: u32, conv: ParamConvention) -> BirFunction {
+    let insts: Vec<BirInst> = [
+        xt_const(0, .U64, 1),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 4, elem: 0 }),
+        xt_inst(BirOp.Call { dst: 2, callee, args: [BirCallArg.ByValue { reg: 1, convention: conv }] }),
+        xt_const(3, .U64, 2),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 4, elem_ty: 1, len: 4, elem: 3 }),
+        xt_const(5, .U64, 9),
+    ]
+    let f = xt_fn(0, .None, [], 1, [], [1, arr_ty, ret_ty, 1, arr_ty, 1], [xt_res(move insts, 5)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_str_caller(callee: u32, str_ty: u32, conv: ParamConvention) -> BirFunction {
+    let insts: Vec<BirInst> = [
+        xt_inst(BirOp.StrConst { dst: 0, value: "hi" }),
+        xt_inst(BirOp.Call { dst: 1, callee, args: [BirCallArg.ByValue { reg: 0, convention: conv }] }),
+        xt_inst(BirOp.StrConst { dst: 2, value: "ok" }),
+        xt_const(3, .U64, 0),
+    ]
+    let f = xt_fn(0, .None, [], 1, [], [str_ty, 0, str_ty, 1], [xt_res(move insts, 3)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_proj_caller(callee: u32, arr_ty: u32, outer_def: u32, outer_ty: u32) -> BirFunction {
+    let field = BirPlace { root: 0, projections: [BirProj.Field { field_idx: 1, field_ty: arr_ty }] }
+    let insts: Vec<BirInst> = [
+        xt_const(0, .U64, 1),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 4, elem: 0 }),
+        xt_inst(BirOp.MakeStruct { dst: 2, struct_hash: outer_def, fields: [0, 1] }),
+        xt_store(0, 2),
+        xt_inst(BirOp.Call { dst: 3, callee, args: [BirCallArg.ByPlace { place: field, convention: .Read }] }),
+        xt_const(4, .U64, 2),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 5, elem_ty: 1, len: 4, elem: 4 }),
+        xt_inst(BirOp.MakeStruct { dst: 6, struct_hash: outer_def, fields: [4, 5] }),
+        xt_store(1, 6),
+        xt_const(7, .U64, 3),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 8, elem_ty: 1, len: 4, elem: 7 }),
+        xt_store(2, 8),
+        xt_const(9, .U64, 0),
+    ]
+    let slots: Vec<BirSlot> = [xt_slot(0, "s", outer_ty, .Local), xt_slot(1, "t", outer_ty, .Local), xt_slot(2, "u", arr_ty, .Temp)]
+    let f = xt_fn(0, .None, [], 1, move slots, [1, arr_ty, outer_ty, 0, 1, arr_ty, outer_ty, 1, arr_ty, 1], [xt_res(move insts, 9)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+test "spill_lenders pins ByPlace and non-scalar ByValue on escaping, stub, missing, and truncated calls" {
+    let m = xt_base()
+    let arr_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Array { elem: 1, len: 4 })
+    let str_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Str)
+    let handle_def = xt_record(mut m, [1], .Default)
+    m.structs[m.structs.len() - 1].copy = true
+    let handle_ty = (m.types.len() - 1).to_u32()
+
+    let esc_unit = 10u32
+    let esc_u64 = 11u32
+    let esc_handle = 12u32
+    let stub_unit = 13u32
+    let stub_u64 = 14u32
+    let missing_callee = 15u32
+    let trunc_callee = 16u32
+    let clean_unit = 17u32
+    let esc_move_arr = 18u32
+    let clean_move_arr = 19u32
+    let esc_str = 20u32
+    let clean_str = 21u32
+    let esc_move_str = 22u32
+
+    m.functions.push(BirFunctionEntry { def: esc_unit, function: frt_callee(esc_unit, arr_ty, .Read, 0, .None, true) })
+    m.functions.push(BirFunctionEntry { def: esc_u64, function: frt_callee(esc_u64, arr_ty, .Read, 1, .None, true) })
+    m.functions.push(BirFunctionEntry { def: esc_handle, function: frt_callee(esc_handle, arr_ty, .Read, handle_ty, .Some(handle_def), true) })
+    m.functions.push(BirFunctionEntry { def: stub_unit, function: frt_stub(stub_unit, arr_ty, 0) })
+    m.functions.push(BirFunctionEntry { def: stub_u64, function: frt_stub(stub_u64, arr_ty, 1) })
+    m.functions.push(BirFunctionEntry { def: trunc_callee, function: frt_stub(trunc_callee, arr_ty, 0) })
+    m.functions.push(BirFunctionEntry { def: clean_unit, function: frt_callee(clean_unit, arr_ty, .Read, 0, .None, false) })
+    m.functions.push(BirFunctionEntry { def: esc_move_arr, function: frt_callee(esc_move_arr, arr_ty, .Move, 0, .None, true) })
+    m.functions.push(BirFunctionEntry { def: clean_move_arr, function: frt_callee(clean_move_arr, arr_ty, .Move, 0, .None, false) })
+    m.functions.push(BirFunctionEntry { def: esc_str, function: frt_callee(esc_str, str_ty, .Read, 0, .None, true) })
+    m.functions.push(BirFunctionEntry { def: clean_str, function: frt_callee(clean_str, str_ty, .Read, 0, .None, false) })
+    m.functions.push(BirFunctionEntry { def: esc_move_str, function: frt_callee(esc_move_str, str_ty, .Move, 0, .None, true) })
+
+    let memo = abi_memo(m)
+    let seen: Vec<u32> = []
+    assert !type_carries_pointer(m, mut memo, handle_ty, mut seen)
+    // Pre-seed a cached FnAbi with an empty escape vector to verify out-of-bounds fails closed.
+    let trunc_row = fn_row(memo.functions, trunc_callee) ?? return assert false
+    let trunc_base = callee_abi(m, mut memo, trunc_callee, m.functions[trunc_row].function)
+    memo.fn_abis.insert(trunc_callee, FnAbi { ret: trunc_base.ret, params: trunc_base.params, escape: [], caller_site: trunc_base.caller_site })
+
+    for (cid, rty) in [
+        (esc_unit, 0u32), (esc_u64, 1u32), (esc_handle, handle_ty),
+        (stub_unit, 0u32), (stub_u64, 1u32), (missing_callee, 0u32), (trunc_callee, 0u32),
+    ] {
+        if fn_row(memo.functions, cid) is .Some(row) && cid != trunc_callee {
+            let abi = callee_abi(m, mut memo, cid, m.functions[row].function)
+            assert abi.escape == [PtrEscape.May]
+        }
+        let fp = frt_arr_caller_place(cid, rty, arr_ty, .Read)
+        let lp = spill_lives(m, mut memo, fp, .None)?
+        let hp = native_homes(m, mut memo, fp, [false, false], .None)?.cells
+        assert lp[6].pin
+        assert frt_disjoint(hp[6], hp[7])
+
+        let fv = frt_arr_caller_val(cid, rty, arr_ty, .Read)
+        let lv = spill_lives(m, mut memo, fv, .None)?
+        let hv = native_homes(m, mut memo, fv, [], .None)?.cells
+        assert lv[1].pin
+        assert frt_disjoint(hv[1], hv[4])
+    }
+
+    // Clean PtrEscape.Cannot callee with non-pointer return and no Inout: reuse stays intact.
+    let clean_row = fn_row(memo.functions, clean_unit) ?? return assert false
+    assert callee_abi(m, mut memo, clean_unit, m.functions[clean_row].function).escape == [PtrEscape.Cannot]
+    let fcp = frt_arr_caller_place(clean_unit, 0, arr_ty, .Read)
+    let lcp = spill_lives(m, mut memo, fcp, .None)?
+    let hcp = native_homes(m, mut memo, fcp, [false, false], .None)?.cells
+    assert !lcp[6].pin
+    assert hcp[6].depth == hcp[7].depth
+
+    let fcv = frt_arr_caller_val(clean_unit, 0, arr_ty, .Read)
+    let lcv = spill_lives(m, mut memo, fcv, .None)?
+    let hcv = native_homes(m, mut memo, fcv, [], .None)?.cells
+    assert !lcv[1].pin
+    assert hcv[1].depth == hcv[4].depth
+
+    // Indirect-move (AggregateByMovePtr) follows escape; direct 3-word moved str is never pinned.
+    let fmp_esc = frt_arr_caller_val(esc_move_arr, 0, arr_ty, .Move)
+    assert spill_lives(m, mut memo, fmp_esc, .None)?[1].pin
+    let fmp_clean = frt_arr_caller_val(clean_move_arr, 0, arr_ty, .Move)
+    assert !spill_lives(m, mut memo, fmp_clean, .None)?[1].pin
+
+    let fs_esc = frt_str_caller(esc_str, str_ty, .Read)
+    assert spill_lives(m, mut memo, fs_esc, .None)?[0].pin
+    let fs_clean = frt_str_caller(clean_str, str_ty, .Read)
+    assert !spill_lives(m, mut memo, fs_clean, .None)?[0].pin
+    let fs_move = frt_str_caller(esc_move_str, str_ty, .Move)
+    assert !spill_lives(m, mut memo, fs_move, .None)?[0].pin
+
+    // ByValue Inout on a scalar passes the register cell address and must pin it.
+    let f_inout = xt_fn(0, .None, [], 1, [], [1, 0, 1], [xt_res([
+        xt_const(0, .U64, 5),
+        xt_inst(BirOp.Call { dst: 1, callee: missing_callee, args: [BirCallArg.ByValue { reg: 0, convention: .Inout }] }),
+        xt_const(2, .U64, 9),
+    ], 2)])
+    f_inout.counted = .Some(frt_counts(f_inout))
+    assert spill_lives(m, mut memo, f_inout, .None)?[0].pin
+}
+
+test "spill_lenders pins CallFn ByPlace and non-scalar ByValue unconditionally" {
+    let m = xt_base()
+    let arr_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Array { elem: 1, len: 4 })
+    let str_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Str)
+    let fn_read = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: arr_ty, convention: .Read }], ret: 0 })
+    let fn_move_arr = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: arr_ty, convention: .Move }], ret: 0 })
+    let fn_move_str = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: str_ty, convention: .Move }], ret: 0 })
+    let fn_str_arr = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: str_ty, convention: .Read }, BirFnParam { ty: arr_ty, convention: .Read }], ret: 0 })
+    let fn_u64 = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: 1, convention: .Read }], ret: 0 })
+    let memo = abi_memo(m)
+
+    for (fty, conv) in [(fn_read, ParamConvention.Read), (fn_move_arr, ParamConvention.Move)] {
+        let insts: Vec<BirInst> = [
+            xt_inst(BirOp.MakeFn { dst: 0, code: 1, captures: [] }),
+            xt_const(1, .U64, 1),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 4, elem: 1 }),
+            xt_store(0, 2),
+            xt_inst(BirOp.CallFn { dst: 3, callee: 0, args: [BirCallArg.ByPlace { place: frt_place(0), convention: conv }] }),
+            xt_const(4, .U64, 2),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 5, elem_ty: 1, len: 4, elem: 4 }),
+            xt_store(1, 5),
+            xt_const(6, .U64, 0),
+        ]
+        let f = xt_fn(0, .None, [], 1, [xt_slot(0, "a", arr_ty, .Local), xt_slot(1, "b", arr_ty, .Local)], [fty, 1, arr_ty, 0, 1, arr_ty, 1], [xt_res(move insts, 6)])
+        f.counted = .Some(frt_counts(f))
+        let l = spill_lives(m, mut memo, f, .None)?
+        let h = native_homes(m, mut memo, f, [false, false], .None)?.cells
+        assert l[7].pin && frt_disjoint(h[7], h[8])
+    }
+
+    let fv = xt_fn(0, .None, [], 1, [], [fn_str_arr, str_ty, 1, arr_ty, 0, str_ty, arr_ty, 1], [xt_res([
+        xt_inst(BirOp.MakeFn { dst: 0, code: 1, captures: [] }),
+        xt_inst(BirOp.StrConst { dst: 1, value: "abc" }),
+        xt_const(2, .U64, 3),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 3, elem_ty: 1, len: 4, elem: 2 }),
+        xt_inst(BirOp.CallFn { dst: 4, callee: 0, args: [xt_byval(1), xt_byval(3)] }),
+        xt_inst(BirOp.StrConst { dst: 5, value: "xyz" }),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 6, elem_ty: 1, len: 4, elem: 2 }),
+        xt_const(7, .U64, 0),
+    ], 7)])
+    fv.counted = .Some(frt_counts(fv))
+    let lv = spill_lives(m, mut memo, fv, .None)?
+    let hv = native_homes(m, mut memo, fv, [], .None)?.cells
+    assert lv[1].pin && lv[3].pin
+    assert frt_disjoint(hv[1], hv[5]) && frt_disjoint(hv[3], hv[6])
+
+    // Scalar ByValue Read to CallFn stays unpinned and reusable.
+    let fs = xt_fn(0, .None, [], 1, [], [1, fn_u64, 0, 1], [xt_res([
+        xt_const(0, .U64, 11),
+        xt_inst(BirOp.MakeFn { dst: 1, code: 1, captures: [] }),
+        xt_inst(BirOp.CallFn { dst: 2, callee: 1, args: [xt_byval(0)] }),
+        xt_const(3, .U64, 22),
+    ], 3)])
+    fs.counted = .Some(frt_counts(fs))
+    let ls = spill_lives(m, mut memo, fs, .None)?
+    let hs = native_homes(m, mut memo, fs, [], .None)?.cells
+    assert !ls[0].pin && hs[0].depth == hs[3].depth
+
+    // CallFn ByValue Move: indirect 32B array pins; direct 3-word str stays unpinned.
+    let fma = xt_fn(0, .None, [], 1, [], [fn_move_arr, 1, arr_ty, 0, arr_ty, 1], [xt_res([
+        xt_inst(BirOp.MakeFn { dst: 0, code: 1, captures: [] }),
+        xt_const(1, .U64, 1),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 4, elem: 1 }),
+        xt_inst(BirOp.CallFn { dst: 3, callee: 0, args: [BirCallArg.ByValue { reg: 2, convention: .Move }] }),
+        xt_inst(BirOp.MakeArrayRepeat { dst: 4, elem_ty: 1, len: 4, elem: 1 }),
+        xt_const(5, .U64, 0),
+    ], 5)])
+    fma.counted = .Some(frt_counts(fma))
+    let lma = spill_lives(m, mut memo, fma, .None)?
+    let hma = native_homes(m, mut memo, fma, [], .None)?.cells
+    assert lma[2].pin && frt_disjoint(hma[2], hma[4])
+
+    let fms = xt_fn(0, .None, [], 1, [], [str_ty, fn_move_str, 0, str_ty, 1], [xt_res([
+        xt_inst(BirOp.StrConst { dst: 0, value: "hi" }),
+        xt_inst(BirOp.MakeFn { dst: 1, code: 1, captures: [] }),
+        xt_inst(BirOp.CallFn { dst: 2, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: .Move }] }),
+        xt_inst(BirOp.StrConst { dst: 3, value: "ok" }),
+        xt_const(4, .U64, 0),
+    ], 4)])
+    fms.counted = .Some(frt_counts(fms))
+    let lms = spill_lives(m, mut memo, fms, .None)?
+    assert !lms[0].pin
+}
+
+test "spill_lenders pins projected field root on escaping Call, keeps per-arg precision, and honors lend ownership" {
+    let m = xt_base()
+    let arr_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Array { elem: 1, len: 4 })
+    let outer_def = xt_record(mut m, [1, arr_ty], .Default)
+    let outer_ty = (m.types.len() - 1).to_u32()
+    let _ = xt_record(mut m, [1], .Default)
+    m.structs[m.structs.len() - 1].interior_mut = true
+    let cell_ty = (m.types.len() - 1).to_u32()
+
+    let esc_arr = 10u32
+    let clean_arr = 11u32
+    let mixed = 12u32
+    let scalar_and_arr = 13u32
+    m.functions.push(BirFunctionEntry { def: esc_arr, function: frt_callee(esc_arr, arr_ty, .Read, 0, .None, true) })
+    m.functions.push(BirFunctionEntry { def: clean_arr, function: frt_callee(clean_arr, arr_ty, .Read, 0, .None, false) })
+
+    let mixed_fn = xt_fn(
+        mixed,
+        .None,
+        [BirParam { name: "c", slot: 0, ty: cell_ty, convention: .Read }, BirParam { name: "a", slot: 1, ty: arr_ty, convention: .Read }],
+        0,
+        [xt_slot(0, "c", cell_ty, .ParamBorrow), xt_slot(1, "a", arr_ty, .ParamBorrow)],
+        [0],
+        [xt_res([frt_unit(0)], 0)],
+    )
+    mixed_fn.counted = .Some(frt_counts(mixed_fn))
+    m.functions.push(BirFunctionEntry { def: mixed, function: mixed_fn })
+
+    let sa_fn = xt_fn(
+        scalar_and_arr,
+        .None,
+        [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }, BirParam { name: "a", slot: 1, ty: arr_ty, convention: .Read }],
+        0,
+        [xt_slot(0, "n", 1, .ParamBorrow), xt_slot(1, "a", arr_ty, .ParamBorrow)],
+        [0],
+        [xt_res([frt_unit(0)], 0)],
+    )
+    sa_fn.counted = .Some(frt_counts(sa_fn))
+    m.functions.push(BirFunctionEntry { def: scalar_and_arr, function: sa_fn })
+
+    let memo = abi_memo(m)
+    let mixed_row = fn_row(memo.functions, mixed) ?? return assert false
+    assert callee_abi(m, mut memo, mixed, m.functions[mixed_row].function).escape == [PtrEscape.May, PtrEscape.Cannot]
+
+    let fe = frt_proj_caller(esc_arr, arr_ty, outer_def, outer_ty)
+    let le = spill_lives(m, mut memo, fe, .None)?
+    let he = native_homes(m, mut memo, fe, [false, false, false], .None)?.cells
+    assert le[10].pin && frt_disjoint(he[10], he[11]) && frt_disjoint(he[10], he[12])
+
+    let fc = frt_proj_caller(clean_arr, arr_ty, outer_def, outer_ty)
+    let lc = spill_lives(m, mut memo, fc, .None)?
+    let hc = native_homes(m, mut memo, fc, [false, false, false], .None)?.cells
+    assert !lc[10].pin && hc[10].depth == hc[11].depth
+
+    // Per-argument precision: @interior_mut param 0 pins while clean param 1 stays reusable.
+    let cell_def = m.structs[m.structs.len() - 1].def
+    let fm = xt_fn(
+        0,
+        .None,
+        [],
+        1,
+        [xt_slot(0, "c0", cell_ty, .Local), xt_slot(1, "a0", arr_ty, .Local), xt_slot(2, "c1", cell_ty, .Local), xt_slot(3, "a1", arr_ty, .Local)],
+        [1, cell_ty, arr_ty, 0, 1, cell_ty, arr_ty, 1],
+        [xt_res([
+            xt_const(0, .U64, 1),
+            xt_inst(BirOp.MakeStruct { dst: 1, struct_hash: cell_def, fields: [0] }),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 4, elem: 0 }),
+            xt_store(0, 1),
+            xt_store(1, 2),
+            xt_inst(BirOp.Call { dst: 3, callee: mixed, args: [
+                BirCallArg.ByPlace { place: frt_place(0), convention: .Read },
+                BirCallArg.ByPlace { place: frt_place(1), convention: .Read },
+            ] }),
+            xt_const(4, .U64, 2),
+            xt_inst(BirOp.MakeStruct { dst: 5, struct_hash: cell_def, fields: [4] }),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 6, elem_ty: 1, len: 4, elem: 4 }),
+            xt_store(2, 5),
+            xt_store(3, 6),
+            xt_const(7, .U64, 0),
+        ], 7)],
+    )
+    fm.counted = .Some(frt_counts(fm))
+    let lm = spill_lives(m, mut memo, fm, .None)?
+    let hm = native_homes(m, mut memo, fm, [false, false, false, false], .None)?.cells
+    assert lm[8].pin && !lm[9].pin
+    assert frt_disjoint(hm[8], hm[10]) && hm[9].depth == hm[11].depth
+
+    // Leading scalar param with PtrEscape.May must not pin a following PtrEscape.Cannot place.
+    let fsa = xt_fn(
+        0,
+        .None,
+        [],
+        1,
+        [xt_slot(0, "a0", arr_ty, .Local), xt_slot(1, "a1", arr_ty, .Local)],
+        [1, arr_ty, 0, 1, arr_ty, 1],
+        [xt_res([
+            xt_const(0, .U64, 1),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 1, elem_ty: 1, len: 4, elem: 0 }),
+            xt_store(0, 1),
+            xt_inst(BirOp.Call { dst: 2, callee: scalar_and_arr, args: [xt_byval(0), BirCallArg.ByPlace { place: frt_place(0), convention: .Read }] }),
+            xt_const(3, .U64, 2),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 4, elem_ty: 1, len: 4, elem: 3 }),
+            xt_store(1, 4),
+            xt_const(5, .U64, 0),
+        ], 5)],
+    )
+    fsa.counted = .Some(frt_counts(fsa))
+    let lsa = spill_lives(m, mut memo, fsa, .None)?
+    assert !lsa[0].pin && !lsa[6].pin
+
+    // OwnershipOp.Lend / LendValue pin their targets just like home.blood.
+    let lend_slot = frt_unit(1)
+    lend_slot.ownership = .Some(OwnershipOp.Lend { loan: 0, access: BirMem.Root { at: frt_place(0) }, kind: BirLoanKind.View, parent: .None })
+    let lend_val = frt_unit(2)
+    lend_val.ownership = .Some(OwnershipOp.LendValue { loan: 1, src: 0, parent: .None })
+    let fl = xt_fn(0, .None, [], 1, [xt_slot(0, "s", 1, .Local)], [1, 0, 0, 1], [xt_res([
+        xt_const(0, .U64, 4),
+        xt_store(0, 0),
+        lend_slot,
+        lend_val,
+        xt_const(3, .U64, 0),
+    ], 3)])
+    let ll = spill_lives(m, mut memo, fl, .None)?
+    assert ll[0].pin && ll[4].pin
+}
+
+priv fn frt_scalar_const(dst: u32, scalar_ty: u32, alt: bool) -> BirInst {
+    if scalar_ty == 0 { frt_unit(dst) }
+    else if scalar_ty == 2 { xt_inst(BirOp.Const { dst, value: BirLiteral.Bool { value: alt } }) }
+    else { xt_const(dst, .U64, if alt { 2 } else { 1 }) }
+}
+
+priv fn frt_scalar_call(callee: u32, scalar_ty: u32, ret_ty: u32) -> BirFunction {
+    let f = xt_fn(0, .None, [], scalar_ty, [], [scalar_ty, ret_ty, scalar_ty], [xt_res([
+        frt_scalar_const(0, scalar_ty, false),
+        xt_inst(BirOp.Call { dst: 1, callee, args: [xt_byval(0)] }),
+        frt_scalar_const(2, scalar_ty, true),
+    ], 2)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_scalar_callfn(fn_ty: u32, scalar_ty: u32) -> BirFunction {
+    let f = xt_fn(0, .None, [], scalar_ty, [], [scalar_ty, fn_ty, 0, scalar_ty], [xt_res([
+        frt_scalar_const(0, scalar_ty, false),
+        xt_inst(BirOp.MakeFn { dst: 1, code: 1, captures: [] }),
+        xt_inst(BirOp.CallFn { dst: 2, callee: 1, args: [xt_byval(0)] }),
+        frt_scalar_const(3, scalar_ty, true),
+    ], 3)])
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_wrap_move_caller(callee: u32, elem_ty: u32, elem_scalar: BirScalar, wrap_def: u32, wrap_ty: u32) -> BirFunction {
+    let f = xt_fn(
+        0,
+        .None,
+        [],
+        1,
+        [],
+        [elem_ty, wrap_ty, 0, elem_ty, wrap_ty, 1],
+        [xt_res([
+            xt_const(0, elem_scalar, 1),
+            xt_inst(BirOp.MakeStruct { dst: 1, struct_hash: wrap_def, fields: [0] }),
+            xt_inst(BirOp.Call { dst: 2, callee, args: [BirCallArg.ByValue { reg: 1, convention: .Move }] }),
+            xt_const(3, elem_scalar, 2),
+            xt_inst(BirOp.MakeStruct { dst: 4, struct_hash: wrap_def, fields: [3] }),
+            xt_const(5, .U64, 0),
+        ], 5)],
+    )
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+priv fn frt_wrap_arr_caller(callee: u32, elem_ty: u32, elem_scalar: BirScalar, arr_ty: u32, wrap_def: u32, wrap_ty: u32, with_inout: bool) -> BirFunction {
+    if with_inout {
+        let f = xt_fn(
+            0,
+            .None,
+            [],
+            1,
+            [xt_slot(0, "out", 1, .Local)],
+            [1, elem_ty, arr_ty, wrap_ty, 0, elem_ty, arr_ty, wrap_ty, 1],
+            [xt_res([
+                xt_const(0, .U64, 0),
+                xt_store(0, 0),
+                xt_const(1, elem_scalar, 1),
+                xt_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty, len: 3, elem: 1 }),
+                xt_inst(BirOp.MakeStruct { dst: 3, struct_hash: wrap_def, fields: [2] }),
+                xt_inst(BirOp.Call { dst: 4, callee, args: [
+                    BirCallArg.ByValue { reg: 3, convention: .Move },
+                    BirCallArg.ByPlace { place: frt_place(0), convention: .Inout },
+                ] }),
+                xt_const(5, elem_scalar, 2),
+                xt_inst(BirOp.MakeArrayRepeat { dst: 6, elem_ty, len: 3, elem: 5 }),
+                xt_inst(BirOp.MakeStruct { dst: 7, struct_hash: wrap_def, fields: [6] }),
+                xt_const(8, .U64, 0),
+            ], 8)],
+        )
+        f.counted = .Some(frt_counts(f))
+        return f
+    }
+    let f = xt_fn(
+        0,
+        .None,
+        [],
+        1,
+        [],
+        [elem_ty, arr_ty, wrap_ty, 0, elem_ty, arr_ty, wrap_ty, 1],
+        [xt_res([
+            xt_const(0, elem_scalar, 1),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 1, elem_ty, len: 3, elem: 0 }),
+            xt_inst(BirOp.MakeStruct { dst: 2, struct_hash: wrap_def, fields: [1] }),
+            xt_inst(BirOp.Call { dst: 3, callee, args: [BirCallArg.ByValue { reg: 2, convention: .Move }] }),
+            xt_const(4, elem_scalar, 2),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 5, elem_ty, len: 3, elem: 4 }),
+            xt_inst(BirOp.MakeStruct { dst: 6, struct_hash: wrap_def, fields: [5] }),
+            xt_const(7, .U64, 0),
+        ], 7)],
+    )
+    f.counted = .Some(frt_counts(f))
+    f
+}
+
+test "spill_lenders pins scalar ByValue Read passed to thin view T while keeping scalar-to-scalar reuse" {
+    let m = xt_base()
+    let v_unit = m.types.len().to_u32(); m.types.push(BirTypeNode.View { elem: 0 })
+    let v_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.View { elem: 1 })
+    let v_bool = m.types.len().to_u32(); m.types.push(BirTypeNode.View { elem: 2 })
+    let fn_v_unit = m.types.len().to_u32(); m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: v_unit, convention: .Read }], ret: 0 })
+    let fn_v_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: v_u64, convention: .Read }], ret: 0 })
+    let fn_ptr_v_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Fn { params: [BirFnParam { ty: v_u64, convention: .Read }], ret: 0 })
+    let fn_v_bool = m.types.len().to_u32(); m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: v_bool, convention: .Read }], ret: 0 })
+    let fn_plain_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Closure { params: [BirFnParam { ty: 1, convention: .Read }], ret: 0 })
+
+    // Per scalar (Unit, u64, bool): identity (lends == true), escaping (May), stub, and clean (Cannot).
+    let defs: Vec<(u32, u32, u32, u32, u32, u32, u32)> = [
+        (0u32, v_unit, 10u32, 11u32, 12u32, 13u32, fn_v_unit),
+        (1u32, v_u64, 20u32, 21u32, 22u32, 23u32, fn_v_u64),
+        (2u32, v_bool, 30u32, 31u32, 32u32, 33u32, fn_v_bool),
+    ]
+    for (_, vty, id_def, esc_def, stub_def, clean_def, _) in defs {
+        let id_fn = xt_fn(
+            id_def,
+            .None,
+            [BirParam { name: "v", slot: 0, ty: vty, convention: .Read }],
+            vty,
+            [xt_slot(0, "v", vty, .ParamBorrow)],
+            [vty],
+            [xt_res([xt_load(0, 0)], 0)],
+        )
+        id_fn.counted = .Some(frt_counts(id_fn))
+        m.functions.push(BirFunctionEntry { def: id_def, function: id_fn })
+        m.functions.push(BirFunctionEntry { def: esc_def, function: frt_callee(esc_def, vty, .Read, 0, .None, true) })
+        m.functions.push(BirFunctionEntry { def: stub_def, function: frt_stub(stub_def, vty, 0) })
+        m.functions.push(BirFunctionEntry { def: clean_def, function: frt_callee(clean_def, vty, .Read, 0, .None, false) })
+    }
+
+    let plain_esc = 40u32
+    let plain_stub = 41u32
+    let plain_clean = 42u32
+    let missing_callee = 43u32
+    m.functions.push(BirFunctionEntry { def: plain_esc, function: frt_callee(plain_esc, 1, .Read, 0, .None, true) })
+    m.functions.push(BirFunctionEntry { def: plain_stub, function: frt_stub(plain_stub, 1, 0) })
+    m.functions.push(BirFunctionEntry { def: plain_clean, function: frt_callee(plain_clean, 1, .Read, 0, .None, false) })
+
+    let memo = abi_memo(m)
+    for (sty, vty, id_def, esc_def, stub_def, clean_def, cfty) in defs {
+        for (cid, rty) in [(id_def, vty), (esc_def, 0u32), (stub_def, 0u32)] {
+            let f = frt_scalar_call(cid, sty, rty)
+            let l = spill_lives(m, mut memo, f, .None)?
+            let h = native_homes(m, mut memo, f, [], .None)?.cells
+            assert l[0].pin && frt_disjoint(h[0], h[2])
+        }
+        let fc = frt_scalar_call(clean_def, sty, 0)
+        let lc = spill_lives(m, mut memo, fc, .None)?
+        let hc = native_homes(m, mut memo, fc, [], .None)?.cells
+        assert !lc[0].pin && hc[0].depth == hc[2].depth
+
+        let fi = frt_scalar_callfn(cfty, sty)
+        let li = spill_lives(m, mut memo, fi, .None)?
+        let hi = native_homes(m, mut memo, fi, [], .None)?.cells
+        assert li[0].pin && frt_disjoint(hi[0], hi[3])
+    }
+
+    // Bare `fn(view u64)` indirect call also pins unconditionally.
+    let fp = frt_scalar_callfn(fn_ptr_v_u64, 1)
+    let lp = spill_lives(m, mut memo, fp, .None)?
+    let hp = native_homes(m, mut memo, fp, [], .None)?.cells
+    assert lp[0].pin && frt_disjoint(hp[0], hp[3])
+
+    // Missing callee fails closed even for a scalar ByValue Read.
+    let fm = frt_scalar_call(missing_callee, 1, 0)
+    let lm = spill_lives(m, mut memo, fm, .None)?
+    assert lm[0].pin
+
+    // Regular u64 -> u64 stays unpinned and reuses the exact same stack home (Call and CallFn).
+    for cid in [plain_esc, plain_stub, plain_clean] {
+        let f = frt_scalar_call(cid, 1, 0)
+        let l = spill_lives(m, mut memo, f, .None)?
+        let h = native_homes(m, mut memo, f, [], .None)?.cells
+        assert !l[0].pin && h[0].depth == h[2].depth
+    }
+    let fpi = frt_scalar_callfn(fn_plain_u64, 1)
+    let lpi = spill_lives(m, mut memo, fpi, .None)?
+    let hpi = native_homes(m, mut memo, fpi, [], .None)?.cells
+    assert !lpi[0].pin && hpi[0].depth == hpi[3].depth
+}
+
+test "spill_lenders pins ARM64 exported 24B transparent Move aggregates, isolated ByValue Inout, and recursive callees" {
+    let m = xt_base()
+    let f64_ty = m.types.len().to_u32(); m.types.push(BirTypeNode.Scalar { scalar: BirScalar.F64 })
+    let arr3_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: 1, len: 3 })
+    let arr3_f64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: f64_ty, len: 3 })
+    let arr4_u64 = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: 1, len: 4 })
+    let w_def = xt_record(mut m, [arr3_u64], .Transparent)
+    let w_ty = (m.types.len() - 1).to_u32()
+    let hfa_def = xt_record(mut m, [arr3_f64], .Transparent)
+    let hfa_ty = (m.types.len() - 1).to_u32()
+    let s1_def = xt_record(mut m, [1], .Transparent)
+    m.structs[m.structs.len() - 1].copy = true
+    let s1_ty = (m.types.len() - 1).to_u32()
+
+    let exp_w = 10u32
+    let exp_w_inout = 11u32
+    let exp_w_nocap = 12u32
+    let int_w = 13u32
+    let exp_hfa = 14u32
+    let exp_s1 = 15u32
+    let clean_inout = 16u32
+    let clean_inout_u64 = 17u32
+    let rec_def = 18u32
+
+    let f_exp_w = frt_callee(exp_w, w_ty, .Move, 0, .None, true)
+    f_exp_w.export_name = .Some("exp_w")
+    m.functions.push(BirFunctionEntry { def: exp_w, function: f_exp_w })
+
+    let f_exp_wi = xt_fn(
+        exp_w_inout,
+        .Some("exp_w_inout"),
+        [BirParam { name: "w", slot: 0, ty: w_ty, convention: .Move }, BirParam { name: "out", slot: 1, ty: 1, convention: .Inout }],
+        0,
+        [xt_slot(0, "w", w_ty, .ParamValue), xt_slot(1, "out", 1, .ParamBorrow)],
+        [0],
+        [xt_res([frt_unit(0)], 0)],
+    )
+    f_exp_wi.counted = .Some(frt_counts(f_exp_wi))
+    m.functions.push(BirFunctionEntry { def: exp_w_inout, function: f_exp_wi })
+
+    let f_exp_nc = frt_callee(exp_w_nocap, w_ty, .Move, 0, .None, false)
+    f_exp_nc.export_name = .Some("exp_w_nocap")
+    m.functions.push(BirFunctionEntry { def: exp_w_nocap, function: f_exp_nc })
+
+    m.functions.push(BirFunctionEntry { def: int_w, function: frt_callee(int_w, w_ty, .Move, 0, .None, true) })
+
+    let f_exp_hfa = frt_callee(exp_hfa, hfa_ty, .Move, 0, .None, true)
+    f_exp_hfa.export_name = .Some("exp_hfa")
+    m.functions.push(BirFunctionEntry { def: exp_hfa, function: f_exp_hfa })
+
+    let f_exp_s1 = frt_callee(exp_s1, s1_ty, .Move, 0, .None, true)
+    f_exp_s1.export_name = .Some("exp_s1")
+    m.functions.push(BirFunctionEntry { def: exp_s1, function: f_exp_s1 })
+
+    let f_ci = xt_fn(
+        clean_inout,
+        .None,
+        [BirParam { name: "x", slot: 0, ty: 1, convention: .Inout }, BirParam { name: "a", slot: 1, ty: arr4_u64, convention: .Read }],
+        0,
+        [xt_slot(0, "x", 1, .ParamBorrow), xt_slot(1, "a", arr4_u64, .ParamBorrow)],
+        [0],
+        [xt_res([frt_unit(0)], 0)],
+    )
+    f_ci.counted = .Some(frt_counts(f_ci))
+    m.functions.push(BirFunctionEntry { def: clean_inout, function: f_ci })
+
+    let f_ciu = xt_fn(
+        clean_inout_u64,
+        .None,
+        [BirParam { name: "x", slot: 0, ty: 1, convention: .Inout }, BirParam { name: "y", slot: 1, ty: 1, convention: .Read }],
+        0,
+        [xt_slot(0, "x", 1, .ParamBorrow), xt_slot(1, "y", 1, .ParamBorrow)],
+        [0],
+        [xt_res([frt_unit(0)], 0)],
+    )
+    f_ciu.counted = .Some(frt_counts(f_ciu))
+    m.functions.push(BirFunctionEntry { def: clean_inout_u64, function: f_ciu })
+
+    let f_rec = xt_fn(
+        rec_def,
+        .None,
+        [BirParam { name: "a", slot: 0, ty: arr4_u64, convention: .Read }],
+        0,
+        [xt_slot(0, "a", arr4_u64, .ParamBorrow)],
+        [0],
+        [xt_res([xt_inst(BirOp.Call { dst: 0, callee: rec_def, args: [BirCallArg.ByPlace { place: frt_place(0), convention: .Read }] })], 0)],
+    )
+    f_rec.counted = .Some(frt_counts(f_rec))
+    m.functions.push(BirFunctionEntry { def: rec_def, function: f_rec })
+
+    let memo = abi_memo(m)
+    assert param_abi(m, mut memo, w_ty, .Move) is ParamAbi.Scalar
+    assert arm_record(m, mut memo, w_ty, .Aarch64MacOs)?.sret
+    assert !arm_record(m, mut memo, hfa_ty, .Aarch64MacOs)?.sret
+
+    // Pre-seed PtrEscape.Cannot for exp_w_nocap to confirm explicit nocapture stays unpinned.
+    let nc_row = fn_row(memo.functions, exp_w_nocap) ?? return assert false
+    let nc_base = callee_abi(m, mut memo, exp_w_nocap, m.functions[nc_row].function)
+    memo.fn_abis.insert(exp_w_nocap, FnAbi { ret: nc_base.ret, params: nc_base.params, escape: [PtrEscape.Cannot], caller_site: nc_base.caller_site })
+
+    // Exported 24B non-HFA transparent Move struct crosses by indirect pointer on ARM64 -> pinned.
+    let fw_exp = frt_wrap_arr_caller(exp_w, 1, .U64, arr3_u64, w_def, w_ty, false)
+    let lw_exp = spill_lives(m, mut memo, fw_exp, .None)?
+    let hw_exp = native_homes(m, mut memo, fw_exp, [], .None)?.cells
+    assert lw_exp[2].pin && frt_disjoint(hw_exp[2], hw_exp[6])
+
+    // Same when `lends == true` (abi is skipped, must still consult exported formal).
+    let fw_expi = frt_wrap_arr_caller(exp_w_inout, 1, .U64, arr3_u64, w_def, w_ty, true)
+    let lw_expi = spill_lives(m, mut memo, fw_expi, .None)?
+    let hw_expi = native_homes(m, mut memo, fw_expi, [false], .None)?.cells
+    assert lw_expi[3].pin && frt_disjoint(hw_expi[3], hw_expi[7])
+
+    // Non-exported 24B, explicit nocapture export, 24B HFA export, and 8B export stay unpinned.
+    let fw_int = frt_wrap_arr_caller(int_w, 1, .U64, arr3_u64, w_def, w_ty, false)
+    let lw_int = spill_lives(m, mut memo, fw_int, .None)?
+    let hw_int = native_homes(m, mut memo, fw_int, [], .None)?.cells
+    assert !lw_int[2].pin && hw_int[2].depth == hw_int[6].depth
+
+    let fw_nc = frt_wrap_arr_caller(exp_w_nocap, 1, .U64, arr3_u64, w_def, w_ty, false)
+    assert !spill_lives(m, mut memo, fw_nc, .None)?[2].pin
+
+    let fh_exp = frt_wrap_arr_caller(exp_hfa, f64_ty, .F64, arr3_f64, hfa_def, hfa_ty, false)
+    assert !spill_lives(m, mut memo, fh_exp, .None)?[2].pin
+
+    let fs_exp = frt_wrap_move_caller(exp_s1, 1, .U64, s1_def, s1_ty)
+    assert !spill_lives(m, mut memo, fs_exp, .None)?[1].pin
+
+    // Isolated ByValue Inout on a PtrEscape.Cannot callee pins both the Inout reg and Read place sibling.
+    let ci_row = fn_row(memo.functions, clean_inout) ?? return assert false
+    assert callee_abi(m, mut memo, clean_inout, m.functions[ci_row].function).escape == [PtrEscape.Cannot, PtrEscape.Cannot]
+    let fci_caller = xt_fn(
+        0,
+        .None,
+        [],
+        1,
+        [xt_slot(0, "a0", arr4_u64, .Local), xt_slot(1, "a1", arr4_u64, .Local)],
+        [1, 1, arr4_u64, 0, 1, arr4_u64, 1],
+        [xt_res([
+            xt_const(0, .U64, 5),
+            xt_const(1, .U64, 1),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 2, elem_ty: 1, len: 4, elem: 1 }),
+            xt_store(0, 2),
+            xt_inst(BirOp.Call { dst: 3, callee: clean_inout, args: [
+                BirCallArg.ByValue { reg: 0, convention: .Inout },
+                BirCallArg.ByPlace { place: frt_place(0), convention: .Read },
+            ] }),
+            xt_const(4, .U64, 2),
+            xt_inst(BirOp.MakeArrayRepeat { dst: 5, elem_ty: 1, len: 4, elem: 4 }),
+            xt_store(1, 5),
+            xt_const(6, .U64, 0),
+        ], 6)],
+    )
+    fci_caller.counted = .Some(frt_counts(fci_caller))
+    let lci = spill_lives(m, mut memo, fci_caller, .None)?
+    let hci = native_homes(m, mut memo, fci_caller, [false, false], .None)?.cells
+    assert lci[0].pin && lci[7].pin && frt_disjoint(hci[7], hci[8])
+
+    // Even when `lends == true` from a sibling Inout, a plain `u64 -> u64` Read reg stays reusable.
+    let fciu_caller = xt_fn(0, .None, [], 1, [], [1, 1, 0, 1], [xt_res([
+        xt_const(0, .U64, 1),
+        xt_const(1, .U64, 2),
+        xt_inst(BirOp.Call { dst: 2, callee: clean_inout_u64, args: [
+            BirCallArg.ByValue { reg: 0, convention: .Inout },
+            xt_byval(1),
+        ] }),
+        xt_const(3, .U64, 3),
+    ], 3)])
+    fciu_caller.counted = .Some(frt_counts(fciu_caller))
+    let lciu = spill_lives(m, mut memo, fciu_caller, .None)?
+    let hciu = native_homes(m, mut memo, fciu_caller, [], .None)?.cells
+    assert lciu[0].pin && !lciu[1].pin && hciu[1].depth == hciu[3].depth
+
+    // Self-recursive callee cycles to PtrEscape.May and pins its ByPlace Read argument.
+    let rec_row = fn_row(memo.functions, rec_def) ?? return assert false
+    assert callee_abi(m, mut memo, rec_def, m.functions[rec_row].function).escape == [PtrEscape.May]
+    let frec_caller = frt_arr_caller_place(rec_def, 0, arr4_u64, .Read)
+    let lrec = spill_lives(m, mut memo, frec_caller, .None)?
+    let hrec = native_homes(m, mut memo, frec_caller, [false, false], .None)?.cells
+    assert lrec[6].pin && frt_disjoint(hrec[6], hrec[7])
+}
+
+test "lower_dev_arm64 emits Tail closure thunk with Jump26 reloc and lower_dev_x64 refuses it" {
+    let m = xt_base()
+    m.types.push(.Closure { params: [], ret: 1 })
+    let block = xt_res([
+        xt_inst(.MakeFn { dst: 0, code: 1, captures: [] }),
+        xt_const(1, .U64, 7),
+    ], 1)
+    let f = xt_fn(0, .None, [], 1, [], [3, 1], [block])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "maker" }]
+    let sites = NativeProgram { owner: "maker" }
+    assert (try lower_dev_arm64(m, 0, syms, sites.clone())) is .Err(.Call(.MissingClosureThunk))
+
+    sites.thunks.insert(1, .Tail("_callee"))
+    let obj = lower_dev_arm64(m, 0, syms, sites.clone())?
+    assert obj.relocs.len() == 1
+    let r = obj.relocs[0]
+    assert r.section == .Text && r.kind == .Jump26 && r.symbol == "_callee" && r.addend == 0
+    assert r.at >= 8 && r.at % 4 == 0
+    assert std.bytes.load_u32_le(obj.text.view_of(), r.at - 8) == 0x1000_0049u32
+    assert std.bytes.load_u32_le(obj.text.view_of(), r.at - 4) == 0x1400_0002u32
+    assert std.bytes.load_u32_le(obj.text.view_of(), r.at) == 0x1400_0000u32
+    assert (try lower_dev_x64(move m, 0, move syms, move sites, .X86_64Linux)) is .Err(.Call(.MissingClosureAdapter))
+}
+
+priv fn frt_assert_linear_parity(lives: Vec<SpillLife>, fixed: u64, init_peak: u64, got: NativeHomes) fails { NativeGap } {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..lives.len() {
+        if !lives[i].pin && lives[i].first is .Some(first) {
+            order.push((first, i))
+        }
+    }
+    order.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let want = Vec.filled(got.cells.len(), 0u64)
+    let want_used = fixed
+    let want_peak = init_peak
+    let used = init_peak
+    let active: Vec<u64> = []
+    for (first, i) in order {
+        let h = got.cells[i]
+        let depth = h.below(fixed)?
+        let count = 0u64
+        let before = 0u64
+        for j in 0..active.len() {
+            let k = active[j]
+            let other = got.cells[k]
+            if lives[k].last < first { used -= other.size; continue }
+            if depth > want[k] - other.extent() {
+                depth = h.below(want[k])?
+                before = count + 1
+            }
+            active.items.set(count, k)
+            count += 1
+        }
+        active.items.truncate(count)
+        active.insert_copy(before, i) ?? fail NativeGap.Extent(depth)
+        used += h.size
+        if used > want_peak { want_peak = used }
+        if depth > want_used { want_used = depth }
+        want[i] = depth
+        assert got.cells[i].depth == depth
+    }
+    assert got.used == want_used
+    assert got.peak == want_peak
+    for a in 0..order.len() {
+        let (fa, ia) = order[a]
+        let la = lives[ia].last
+        for b in (a + 1)..order.len() {
+            let (fb, ib) = order[b]
+            if fb > la { break }
+            if fa <= lives[ib].last {
+                assert frt_disjoint(got.cells[ia], got.cells[ib])
+            }
+        }
+    }
+}
+
+priv fn frt_push_sink(mut m: BirModule, mut reg_tys: Vec<u32>, mut insts: Vec<BirInst>, move elems: Vec<u32>, move tys: Vec<u32>) -> u32 {
+    let ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Tuple { items: move tys })
+    let dst = reg_tys.len().to_u32()
+    reg_tys.push(ty)
+    insts.push(xt_inst(BirOp.MakeTuple { dst, ty, elems: move elems }))
+    dst
+}
+
+test "native_homes heap and hole tree reuse exact offsets with tied expirations and zero overlap" {
+    // 1. 72 overlapping u64 intervals (> 64, well past HOME_LINEAR_LIMIT): 36 even regs expire at
+    // tied `last = 73`, 36 fresh regs refill their exact holes in ascending depth order, then 72
+    // regs expire at tied `last = 110` and coalesce back to 0 for 32-byte arrays.
+    let m = xt_base()
+    let arr4_ty = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: 1, len: 4 })
+    let arr36_ty = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: 1, len: 36 })
+    let arr72_ty = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: 1, len: 72 })
+    let arr17_ty = m.types.len().to_u32(); m.types.push(BirTypeNode.Array { elem: arr4_ty, len: 17 })
+    let reg_tys: Vec<u32> = []
+    let insts: Vec<BirInst> = []
+    let evens: Vec<u32> = []
+    let odds: Vec<u32> = []
+    for j in 0..72u64 {
+        reg_tys.push(1)
+        insts.push(xt_const(j.to_u32(), .U64, j))
+        if j % 2u64 == 0u64 { evens.push(j.to_u32()) } else { odds.push(j.to_u32()) }
+    }
+    reg_tys.push(arr36_ty)
+    insts.push(xt_inst(BirOp.MakeTuple { dst: 72, ty: arr36_ty, elems: move evens }))
+    for j in 0..36u64 {
+        let r = (73u64 + j).to_u32()
+        reg_tys.push(1)
+        insts.push(xt_const(r, .U64, j))
+        odds.push(r)
+    }
+    reg_tys.push(arr72_ty)
+    insts.push(xt_inst(BirOp.MakeTuple { dst: 109, ty: arr72_ty, elems: move odds }))
+    reg_tys.push(1)
+    insts.push(xt_const(110, .U64, 1))
+    let wave3: Vec<u32> = []
+    for j in 0..17u64 {
+        let r = (111u64 + j).to_u32()
+        reg_tys.push(arr4_ty)
+        insts.push(xt_inst(BirOp.MakeArrayRepeat { dst: r, elem_ty: 1, len: 4, elem: 110 }))
+        wave3.push(r)
+    }
+    reg_tys.push(arr17_ty)
+    insts.push(xt_inst(BirOp.MakeTuple { dst: 128, ty: arr17_ty, elems: move wave3 }))
+    reg_tys.push(1)
+    insts.push(xt_const(129, .U64, 0))
+    let f = xt_fn(0, .None, [], 1, [], move reg_tys, [xt_res(move insts, 129)])
+    let memo = abi_memo(m)
+    let lives = spill_lives(m, mut memo, f, .None)?
+    let homes = native_homes(m, mut memo, f, [], .None)?
+    for j in 0..36u64 {
+        assert lives[2u64 * j].last == 73u64
+        assert lives[2u64 * j + 1u64].last == 110u64
+        assert lives[73u64 + j].last == 110u64
+        assert homes.cells[2u64 * j].depth == (2u64 * j + 1u64) * 8u64
+        assert homes.cells[73u64 + j].depth == homes.cells[2u64 * j].depth
+    }
+    assert lives[72].last == 73u64 && homes.cells[72].depth == 864u64
+    assert lives[109].last == 110u64 && homes.cells[109].depth == 1152u64
+    assert homes.cells[110].depth == 8u64
+    for j in 0..17u64 {
+        assert homes.cells[111u64 + j].depth == 8u64 + (j + 1u64) * 32u64
+    }
+    assert homes.cells[128].depth == 1096u64 && homes.cells[129].depth == 8u64
+    assert homes.used == 1152u64 && homes.peak == 1152u64
+    frt_assert_linear_parity(lives, 0u64, 0u64, homes)?
+    let sig = NativeSig { on: .X86_64Linux, ret: NativeShape {} }
+    let c = NativeCode { on: .X86_64Linux, memo: abi_memo(m) }
+    let frame = c.frame(m, f, sig, .None)?
+    assert frame.homes.used == homes.used && frame.homes.peak == homes.peak
+    assert check_stack_slots(m, mut memo, f, sig, .None, frame, true) is .None
+
+    // 2. Mixed sizes and alignments (u32, u64, [u64; 2], align-16, align-32) above a pinned 8B
+    // param, exercising tied expirations, left/right padding splits, and over-16 slack.
+    let m2 = xt_base()
+    let u32_ty = m2.types.len().to_u32(); m2.types.push(BirTypeNode.Scalar { scalar: BirScalar.U32 })
+    let arr2_ty = m2.types.len().to_u32(); m2.types.push(BirTypeNode.Array { elem: 1, len: 2 })
+    let a16_def = 9101u32
+    m2.structs.push(BirStructDef { def: a16_def, fields: [BirField { name: "x", ty: 1 }], field_ranges: [.None], align: 16 })
+    let a16_ty = m2.types.len().to_u32(); m2.types.push(BirTypeNode.Struct { def: a16_def })
+    let a32_def = 9102u32
+    m2.structs.push(BirStructDef { def: a32_def, fields: [BirField { name: "x", ty: 1 }], field_ranges: [.None], align: 32 })
+    let a32_ty = m2.types.len().to_u32(); m2.types.push(BirTypeNode.Struct { def: a32_def })
+    let reg_tys2: Vec<u32> = [1]
+    let insts2: Vec<BirInst> = [xt_const(0, .U64, 1)]
+    let t1_elems: Vec<u32> = []
+    let t1_tys: Vec<u32> = []
+    let t2_elems: Vec<u32> = []
+    let t2_tys: Vec<u32> = []
+    let t3_elems: Vec<u32> = []
+    let t3_tys: Vec<u32> = []
+    for j in 0..72u64 {
+        let r = reg_tys2.len().to_u32()
+        let rem = j % 4u64
+        if rem == 0u64 {
+            reg_tys2.push(1)
+            insts2.push(xt_const(r, .U64, j))
+            t1_elems.push(r); t1_tys.push(1)
+        } else if rem == 1u64 {
+            reg_tys2.push(arr2_ty)
+            insts2.push(xt_inst(BirOp.MakeArrayRepeat { dst: r, elem_ty: 1, len: 2, elem: 0 }))
+            t1_elems.push(r); t1_tys.push(arr2_ty)
+        } else if rem == 2u64 {
+            reg_tys2.push(u32_ty)
+            insts2.push(xt_const(r, .U32, j))
+            t3_elems.push(r); t3_tys.push(u32_ty)
+        } else {
+            reg_tys2.push(1)
+            insts2.push(xt_const(r, .U64, j))
+            t2_elems.push(r); t2_tys.push(1)
+        }
+    }
+    let _ = frt_push_sink(mut m2, mut reg_tys2, mut insts2, move t1_elems, move t1_tys)
+    for _ in 0..36u64 {
+        let r = reg_tys2.len().to_u32()
+        reg_tys2.push(a16_ty)
+        insts2.push(xt_inst(BirOp.MakeStruct { dst: r, struct_hash: a16_def, fields: [0] }))
+        t2_elems.push(r); t2_tys.push(a16_ty)
+    }
+    for j in 0..24u64 {
+        let r = reg_tys2.len().to_u32()
+        reg_tys2.push(u32_ty)
+        insts2.push(xt_const(r, .U32, j))
+        t2_elems.push(r); t2_tys.push(u32_ty)
+    }
+    for j in 0..12u64 {
+        let r = reg_tys2.len().to_u32()
+        reg_tys2.push(1)
+        insts2.push(xt_const(r, .U64, j))
+        t2_elems.push(r); t2_tys.push(1)
+    }
+    let _ = frt_push_sink(mut m2, mut reg_tys2, mut insts2, move t2_elems, move t2_tys)
+    for _ in 0..8u64 {
+        let r = reg_tys2.len().to_u32()
+        reg_tys2.push(a32_ty)
+        insts2.push(xt_inst(BirOp.MakeStruct { dst: r, struct_hash: a32_def, fields: [0] }))
+        t3_elems.push(r); t3_tys.push(a32_ty)
+    }
+    let _ = frt_push_sink(mut m2, mut reg_tys2, mut insts2, move t3_elems, move t3_tys)
+    let n2 = reg_tys2.len()
+    let param = BirParam { name: "p", slot: 0, ty: 1, convention: .Read }
+    let f2 = xt_fn(0, .None, [param], 1, [xt_slot(0, "p", 1, .ParamValue)], move reg_tys2, [xt_res(move insts2, 0)])
+    f2.counted = .Some(frt_counts(f2))
+    let memo2 = abi_memo(m2)
+    let lives2 = spill_lives(m2, mut memo2, f2, .None)?
+    let homes2 = native_homes(m2, mut memo2, f2, [false], .None)?
+    assert homes2.cells[n2].depth == 8u64
+    for i in 0..n2 {
+        assert homes2.cells[i].depth - homes2.cells[i].extent() >= 8u64
+    }
+    for j in 0..18u64 {
+        assert lives2[1u64 + 4u64 * j].last == 74u64 && lives2[2u64 + 4u64 * j].last == 74u64
+    }
+    // `r74` splits `[16, 40)` leaving right `[32, 40)`; `r75` skips to `[56, 80)` and aligns to
+    // `[64, 80)` leaving left pad `[56, 64)`; `r110..r112` refill those exact split remainders.
+    assert homes2.cells[74].depth == 32u64 && homes2.cells[75].depth == 80u64
+    assert homes2.cells[110].depth == 36u64 && homes2.cells[111].depth == 40u64 && homes2.cells[112].depth == 60u64
+    frt_assert_linear_parity(lives2, 8u64, 8u64, homes2)?
+    let sig2 = NativeSig { on: .X86_64Linux, ret: NativeShape {}, args: [NativeArg { ty: 1, shape: NativeShape {} }] }
+    let c2 = NativeCode { on: .X86_64Linux, memo: abi_memo(m2) }
+    let frame2 = c2.frame(m2, f2, sig2, .None)?
+    assert frame2.homes.used == homes2.used && frame2.homes.peak == homes2.peak
+    assert check_stack_slots(m2, mut memo2, f2, sig2, .None, frame2, true) is .None
+    let bump2 = native_homes_bump(m2, mut memo2, f2, [false], .None)?
+    assert bump2.cells.len() == homes2.cells.len() && bump2.used > homes2.used
+}

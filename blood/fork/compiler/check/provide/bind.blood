@@ -1,0 +1,655 @@
+/// Provide execution binding: parameter and value binding, inline-cell and immutability
+/// checks, `provide_run`, layer state initialization/cleanup, and `service_call`.
+namespace blood.check;
+
+pub fn provide_is_plain_bits(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    call_type_ok(env, mut s, t, .PlainBits, at)?
+}
+
+priv fn provide_param_move_val(env: Env, mut s: State, n: u32, arg: std.meta.CallArg, pty: blood.TyId) -> u32 fails { blood.Unsupported } {
+    let explicit = arg.convention is std.meta.Convention.Move
+    let move_it = if explicit { true } else { !provide_is_plain_bits(env, mut s, pty, site(arg.value))? }
+    if !move_it { return n }
+    match s.vals[n.to_u64()].shape {
+        VShape.Use { place, access: blood.Binder.View, copy: false } => {
+            s.vals[n.to_u64()].shape = VShape.Use { place, access: blood.Binder.Move, copy: false }
+            n
+        }
+        VShape.Place => v_like(mut s, VShape.Use { place: n, access: blood.Binder.Move, copy: false }, n, arg.value)
+        _ => n
+    }
+}
+
+priv fn provide_is_immutable_view_place(s: State, r: Request, place: blood.cfg.PlaceId) -> bool {
+    let pl = s.b.g.place(place)
+    if pl.indexes() { return false }
+    let blood.cfg.Root.Local { local: rloc } = pl.root else { return false }
+    let ridx = blood.Ordinal.index(rloc)
+    if ridx >= s.param_count.to_u64() || ridx >= s.b.g.locals.rows.len() { return false }
+    if !(s.b.g.locals.rows[ridx].binder is blood.Binder.View) { return false }
+    for b in r.scope {
+        if b.local.to_u64() == ridx && !(b.binder is blood.Binder.View) { return false }
+    }
+    true
+}
+
+/// A `view` parameter holding an inline `@interior_mut` cell aliases an immutable `view` place
+/// directly instead of emitting a non-taking `Op.Read`, which `blood.own` rejects as `NotCopyable`.
+/// Leading `view` layers are peeled down to `pty` so lifted captures match the local's type.
+priv fn provide_param_bind_view(env: Env, mut s: State, r: Request, n: u32, pty: blood.TyId, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let id = new_view_local(mut s, pty)
+    if pat_view_has_inline_cell(env, s.b.g.types, pty, false) {
+        if v_lent(env, s, n) is Option.Some(p) {
+            let Option.Some(place) = v_place_of(env, mut s, p, VForming.Hold)? else { return id }
+            if !provide_is_immutable_view_place(s, r, place) {
+                fail reject(at, blood.Code.LayerCapturesBorrow, [blood.DiagArg.Word { text: "a `view` layer parameter containing `@interior_mut` cannot alias a local or `mut` parameter directly because `alias_local` holds no borrow across the `provide` body: pass a `view` parameter, pass the value by `move`, or share it through `Shared`" }])
+            }
+            let peeled = for_peel_place(env, mut s, place, pty, at)?
+            s.b.alias_local(blood.Ordinal.of(id.to_u64()), peeled)
+            return id
+        }
+    }
+    let _ = v_bind_view(env, mut s, id, n)?
+    id
+}
+
+priv fn provide_bind_one_param(env: Env, mut s: State, r: Request, owner: Target, p: blood.SigParam, arg: std.meta.CallArg, param: u64, pty: blood.TyId, arg_at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let inf = infer_start(env, mut s, owner.sig, [], MatchSelf.Closed, arg_at)?
+    let checked = call_arg_access(env, mut s, r, owner, mut inf, p, arg, param, ArgPos.Last, Option.None)?
+    match p.binder {
+        blood.Binder.Move => {
+            let val = provide_param_move_val(env, mut s, checked.value, arg, pty)?
+            let id = new_local(mut s, pty, blood.Binder.Move)
+            let _ = v_bind(env, mut s, id, val)?
+            id
+        }
+        blood.Binder.View => provide_param_bind_view(env, mut s, r, checked.value, pty, arg_at)?
+        blood.Binder.Mut => fail reject(arg_at, blood.Code.LayerCapturesBorrow, [blood.DiagArg.Word { text: LAYER_STATE_FIX }])
+    }
+}
+
+/// Whether a block terminator leaves the enclosing argument directly.
+priv fn provide_term_exits(term: blood.cfg.Term) -> bool {
+    match term {
+        blood.cfg.Term.Raise | blood.cfg.Term.Return | blood.cfg.Term.Nonlocal | blood.cfg.Term.Interrupt => true
+        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Fallible
+        | blood.cfg.Term.Unreachable | blood.cfg.Term.Trap | blood.cfg.Term.Open => false
+    }
+}
+
+/// Whether evaluating a layer constructor argument starting at `start_bb` / `first_op` can leave
+/// the argument early (raise, return, break, continue, interrupt, or land on an enclosing open handler).
+priv fn provide_arg_exited(s: State, start_bb: Option<blood.cfg.BlockId>, first_block: u64, first_op: u64, prev_unrouted: u32, prev_open_arms: Vec<u64>, was_dead: bool) -> bool {
+    if was_dead { return false }
+    if s.b.is_dead() || s.b.unrouted > prev_unrouted { return true }
+    for h in 0..prev_open_arms.len() {
+        if h < s.b.open_arms.len() && s.b.open_arms[h].len() > prev_open_arms[h] { return true }
+    }
+    let Option.Some(sbb) = start_bb else { return false }
+    let sbi = blood.Ordinal.index(sbb)
+    let outer = v_outer_exits(s)
+    if provide_term_exits(s.b.blocks[sbi].term) { return true }
+    let seen: Vec<bool> = Vec.filled(s.b.blocks.len(), false)
+    let seeds: Vec<blood.cfg.BlockId> = blood.cfg.term_targets(s.b.blocks[sbi].term)
+    if s.b.blocks[sbi].term is blood.cfg.Term.Open && !(s.b.at is .Some(cur) && cur == sbb) {
+        if s.b.open_cont(sbi) is Option.Some(to) { seeds.push(to) }
+    }
+    for k in first_op..s.b.blocks[sbi].ops.len() {
+        let oid = s.b.blocks[sbi].ops[k]
+        match s.b.g.op(oid) {
+            blood.cfg.Op.Closure { closure, .. } => if s.b.g.closure(closure).inline is Option.Some(meta) {
+                for st in meta.stubs { seeds.push(st.to) }
+            }
+            blood.cfg.Op.Call => for bc in s.b.g.block_calls {
+                if bc.op != oid { continue }
+                if bc.leave is Option.Some(c) { seeds.push(c.entry); seeds.push(c.last) }
+                if bc.fail_leave is Option.Some(c) { seeds.push(c.entry); seeds.push(c.last) }
+                if bc.step is Option.Some(step) {
+                    if step.brk is Option.Some(value) { seeds.push(value) }
+                    if step.cont is Option.Some(value) { seeds.push(value) }
+                }
+            }
+            _ => ()
+        }
+    }
+    let work: Vec<u64> = []
+    for to in seeds {
+        let ti = blood.Ordinal.index(to)
+        if ti >= seen.len() || ti < first_block || outer.contains(to) { return true }
+        if !seen[ti] { seen[ti] = true; work.push(ti) }
+    }
+    loop {
+        let bi = work.pop() ?? break
+        if provide_term_exits(s.b.blocks[bi].term) { return true }
+        for to in s.b.successors(bi) {
+            let ti = blood.Ordinal.index(to)
+            if ti >= seen.len() || ti < first_block || outer.contains(to) { return true }
+            if !seen[ti] { seen[ti] = true; work.push(ti) }
+        }
+    }
+    false
+}
+
+/// The steps from `at` on, then the body (`inner.expr`). A cleanup's scope is everything after
+/// it, as a `defer`'s is the rest of its block: a later step that fails, and the body however it
+/// is left, run the cleanups registered before it, last one first.
+priv fn provide_run(env: Env, mut s: State, r: Request, inner: Request, plan: ProvidePlan, at: u64, pending_linear: Option<u64>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let here = site(r.expr)
+    if at >= plan.steps.len() { return expr(env, mut s, inner)? }
+    // A layer's place among the providers in reach: its steps run before it is one of them.
+    let index = inner.provided.len()
+    match plan.steps[at] {
+        ProvideStep.Reach { entry, lazy_unconfirmed } => {
+            let next = inner.clone()
+            next.provided.push(entry.clone())
+            if lazy_unconfirmed { next.lazy_unconfirmed.push(index.to_u32()) }
+            provide_run(env, mut s, r, next, plan, at + 1, Option<u64>.None)?
+        }
+        ProvideStep.BindParam { owner: of, param, call } => {
+            let ProvideOwner.Bound { target: owner } = plan.owners[of] else { fail missing(here, blood.Construct.Malformed) }
+            let blood.SigNode.Layer { params, state, .. } = owner.sig.node else { fail missing(here, blood.Construct.Malformed) }
+            if param >= params.len() || call.id >= env.d.exprs.len() { fail missing(here, blood.Construct.Malformed) }
+            let std.meta.ExprNode.Call { args, .. } = env.d.exprs[call.id] else { fail missing(here, blood.Construct.Malformed) }
+            if param >= args.len() { fail missing(here, blood.Construct.Malformed) }
+            let p = params[param]
+            let arg = args[param]
+            let arg_at = site(arg.value)
+            let pty = import_inst(env, mut s, owner.sig.types, owner.path, p.ty, args_subst([]), arg_at)?
+            let prior_linear: Option<u64> = if param == 0 { Option<u64>.None } else { pending_linear }
+            let lid: u32 = if prior_linear is Option.Some(lp) {
+                let try_depth = s.tries.len()
+                let was_dead = s.b.is_dead()
+                let start_bb = s.b.at
+                let first_block = s.b.blocks.len()
+                let first_op: u64 = match start_bb {
+                    Option.Some(bb) => s.b.blocks[blood.Ordinal.index(bb)].ops.len()
+                    Option.None => 0
+                }
+                let prev_unrouted = s.b.unrouted
+                let prev_open_arms: Vec<u64> = [arms.len() for arms in s.b.open_arms]
+                s.tries.push(TryFrame { raised: [] })
+                errdefer { s.tries.truncate(try_depth) }
+                let bound_id: u32 = provide_bind_one_param(env, mut s, r, owner, p, arg, param, pty, arg_at)?
+                let frame = s.tries.pop() ?? fail missing(arg_at, blood.Construct.Malformed)
+                for rp in frame.raised { raise_path(env, mut s, rp, arg_at)? }
+                if frame.raised.len() != 0 || provide_arg_exited(s, start_bb, first_block, first_op, prev_unrouted, prev_open_arms, was_dead) {
+                    fail reject(arg_at, blood.Code.LinearNotConsumed, [blood.DiagArg.Word { text: "param $lp" }, blood.DiagArg.Word { text: "an argument that may fail or exit early cannot follow an earlier `move` linear parameter in a layer constructor call: evaluate this argument before the `provide`" }])
+                }
+                bound_id
+            } else {
+                provide_bind_one_param(env, mut s, r, owner, p, arg, param, pty, arg_at)?
+            }
+            let next = inner.clone()
+            next.scope.push(Binding { name: layer_param_key(index, param), local: lid, binder: p.binder })
+            let live = layer_param_state_index(state, param)
+            if live is Option.Some(fi) {
+                next.scope.push(Binding { name: layer_state_key(index, fi), local: lid, binder: blood.Binder.View })
+            }
+            let depth = s.b.unwinds.len()
+            let released: Option<DeferId> = if p.binder is blood.Binder.Move && live is Option.Some {
+                if layer_state_takers(env, owner.path, owner.sig, param.to_u32(), here)?.len() != 0 { Option.None } else { provide_state_defer(env, mut s, lid, r.expr)? }
+            } else { Option.None }
+            let next_linear: Option<u64> = if prior_linear is Option.Some { prior_linear }
+                else if p.binder is blood.Binder.Move && released is Option.None && ref_linear(env, mut s, pty, arg_at)? { Option<u64>.Some(param) }
+                else { Option<u64>.None }
+            let b = provide_run(env, mut s, r, next, plan, at + 1, next_linear)?
+            match released {
+                Option.Some(id) => flow_cleanup_leave(env, mut s, depth, id, [], b, r.expr, here)?
+                Option.None => b
+            }
+        }
+        ProvideStep.Let { owner: of, field, slot } => match plan.owners[of] {
+            ProvideOwner.Bound { target } => provide_run_let(env, mut s, r, inner, plan, at, index, target.path, target.sig, field, slot, here)?
+            ProvideOwner.Path { path, sig } => provide_run_let(env, mut s, r, inner, plan, at, index, path, sig, field, slot, here)?
+        }
+        ProvideStep.Cleanup { owner: of, kind, call } => {
+            let depth = s.b.unwinds.len()
+            let save = defer_action_enter(mut s, kind, DeferErrMode.Keep)
+            let _ = try {
+                let a = match plan.owners[of] {
+                    ProvideOwner.Bound { target } => provide_step_call(env, mut s, inner, target.path, target.sig, index, call, Option.None, r.expr)?
+                    ProvideOwner.Path { path, sig } => provide_step_call(env, mut s, inner, path, sig, index, call, Option.None, r.expr)?
+                }
+                v_value(env, mut s, a)?
+            } catch {
+                blood.Rejected { diags } => {
+                    defer_action_abort(mut s, move save)
+                    fail blood.Rejected { diags }
+                }
+                blood.Unsupported { feature, site: blame, rule } => {
+                    defer_action_abort(mut s, move save)
+                    fail blood.Unsupported { feature, site: blame, rule }
+                }
+            }
+            let (id, raised) = defer_action_finish(mut s, move save, kind, here)?
+            let b = provide_run(env, mut s, r, inner, plan, at + 1, Option<u64>.None)?
+            flow_cleanup_leave(env, mut s, depth, id, raised, b, r.expr, here)?
+        }
+    }
+}
+
+priv fn provide_run_let(env: Env, mut s: State, r: Request, inner: Request, plan: ProvidePlan, at: u64, index: u64, owner_path: blood.SlotPath, owner_sig: blood.Sig, field: u64, slot: u64, here: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let fields = blood.layer_state_fields(owner_sig)
+    let f = fields[field]
+    let fty = import_inst(env, mut s, owner_sig.types, owner_path, f.ty, args_subst([]), here)?
+    // The layer's own check names the step it could not put in its signature.
+    let vid = f.init ?? fail blood.Unsupported { feature: .Construct { what: .LayerStep }, site: here, rule: blood.LAYER_STEP_CALLER }
+    let init_val = provide_state_init(env, mut s, inner, owner_path, owner_sig, index, vid, fty, r.expr)?
+    let _ = elab_expect(env, mut s, init_val, fty, Rel.Write, ExpectOrigin.Binding { site: here }, blood.Code.TypeMismatch)?
+    let lid = new_local(mut s, fty, blood.Binder.Move)
+    let _ = v_bind(env, mut s, lid, init_val)?
+    let next = inner.clone()
+    next.scope.push(Binding { name: layer_state_key(index, field), local: lid, binder: blood.Binder.View })
+    // A field no cleanup of the layer takes is released here when it is a linear sync
+    // holder, before the next is made: a later step that fails still releases it.
+    let depth = s.b.unwinds.len()
+    let released: Option<DeferId> = if layer_state_takers(env, owner_path, owner_sig, slot.to_u32(), here)?.len() != 0 { Option.None } else { provide_state_defer(env, mut s, lid, r.expr)? }
+    let b = provide_run(env, mut s, r, next, plan, at + 1, Option<u64>.None)?
+    match released {
+        Option.Some(id) => flow_cleanup_leave(env, mut s, depth, id, [], b, r.expr, here)?
+        Option.None => b
+    }
+}
+
+@derive(Copy)
+priv enum LayerCallShape { Resolved, Malformed, NotFn }
+
+/// The canonical state slots cleanup call `call` of layer `owner` names, each with whether the
+/// call takes it by `move`, along with the call's signature shape.
+priv fn layer_call_state_slots(env: Env, owner_path: blood.SlotPath, owner_sig: blood.Sig, call: u32, at: blood.Site) -> (LayerCallShape, Vec<(u32, bool)>) fails { blood.Unsupported } {
+    if call.to_u64() >= owner_sig.values.len() { return (LayerCallShape.Malformed, []) }
+    let inner = match owner_sig.values[call.to_u64()] {
+        .AssertMessage { call: tag, .. } => if tag < call { tag } else { return (.Malformed, []) }
+        _ => call
+    }
+    let .Call { callee, args } = owner_sig.values[inner.to_u64()] else { return (.Malformed, []) }
+    let blood.SigNode.Fn { params, .. } = target_path(env, owner_path, callee, at)?.sig.node else { return (LayerCallShape.NotFn, []) }
+    let out: Vec<(u32, bool)> = []
+    for i in 0..args.len() {
+        if args[i].to_u64() < owner_sig.values.len() && owner_sig.values[args[i].to_u64()] is blood.SigValue.State { index } {
+            out.push((index, i < params.len() && params[i].binder is blood.Binder.Move))
+        }
+    }
+    (LayerCallShape.Resolved, out)
+}
+
+/// Whether cleanup call `call` of layer `owner` takes canonical state slot `slot` by `move`.
+pub fn layer_call_takes_slot(env: Env, owner_path: blood.SlotPath, owner_sig: blood.Sig, call: u32, slot: u32, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let (shape, uses) = layer_call_state_slots(env, owner_path, owner_sig, call, at)?
+    if !(shape is LayerCallShape.Resolved) { return false }
+    for (named, taken) in uses { if named == slot && taken { return true } }
+    false
+}
+
+/// Each time a cleanup of layer `owner` names state field `field`, in written order: the
+/// cleanup's kind, and whether it takes the field (by `move`) or only reads it.
+pub fn layer_state_uses(env: Env, owner_path: blood.SlotPath, owner_sig: blood.Sig, field: u32, at: blood.Site) -> Vec<(blood.DeferKind, bool)> fails { blood.Unsupported } {
+    let out: Vec<(blood.DeferKind, bool)> = []
+    let blood.SigNode.Layer { cleanups, .. } = owner_sig.node else { return out }
+    for c in cleanups {
+        let (_, call, kind) = blood.SigCleanup.parts(c)
+        let (shape, uses) = layer_call_state_slots(env, owner_path, owner_sig, call, at)?
+        match shape {
+            LayerCallShape.Malformed => fail missing(at, blood.Construct.Malformed),
+            LayerCallShape.NotFn => fail missing(at, blood.Construct.Layer),
+            LayerCallShape.Resolved => ()
+        }
+        for (named, taken) in uses { if named == field { out.push((kind, taken)) } }
+    }
+    out
+}
+
+/// The cleanups of layer `owner` that take state field `field` by `move`, each by its kind: such
+/// a cleanup ends the field, so a provider writes no release of its own for it.
+pub fn layer_state_takers(env: Env, owner_path: blood.SlotPath, owner_sig: blood.Sig, field: u32, at: blood.Site) -> Vec<blood.DeferKind> fails { blood.Unsupported } {
+    let out: Vec<blood.DeferKind> = []
+    for (kind, taken) in layer_state_uses(env, owner_path, owner_sig, field, at)? { if taken { out.push(kind) } }
+    out
+}
+
+/// The linear sync holder type `t` is, when a provider releases one on its own: whether it is a
+/// `Shared` cell (else an inline `Atomic` or `Mutex`), and its type arguments. Heap-boxed
+/// refcounted handles with close/wake state (`Channel`, `Sink`) are ended by the layer's own
+/// `defer` cleanup rather than unwrapped here.
+priv fn provide_sync_holder_sig(sig: blood.Sig, arity: u64) -> Option<bool> {
+    let blood.SigNode.Struct { origin, fields, ownership, .. } = sig.node else { return Option.None }
+    let shared = origin == blood.STD_SYNC_SHARED_ORIGIN && arity == 1
+    if !ownership.is_linear() || fields.len() == 0 || (!shared && !provide_linear_sync(origin)) { return Option.None }
+    Option.Some(shared)
+}
+
+pub fn provide_sync_holder(env: Env, types: blood.Types, t: blood.TyId, at: blood.Site) -> Option<(bool, Vec<blood.TyId>)> fails { blood.Unsupported } {
+    let blood.TyNode.Named { slot, args } = pat_node(types, t, at)? else { return Option.None }
+    // Automatic cleanup opens private storage and, for Shared, mutates and frees its referent.
+    if !std_backing_vouched(env, slot) { return .None }
+    let ok: Option<bool> = provide_sync_holder_sig(nominal_sig_view(env, slot, at)?, args.len())
+    match ok { Option.Some(shared) => Option.Some((shared, args.clone())), Option.None => Option.None }
+}
+
+/// Whether `t` names `std.sync.Channel<..>`, whose refcounted `ChanCell<T>` requires an explicit
+/// `defer std.sync.Channel.into_vec(move <field>)` cleanup instead of `atomic_into_inner`.
+priv fn provide_is_channel(env: Env, types: blood.Types, t: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let blood.TyNode.Named { slot, .. } = pat_node(types, t, at)? else { return false }
+    nominal_sig_view(env, slot, at)?.node is blood.SigNode.Struct { origin, .. } && origin == blood.STD_SYNC_CHANNEL_ORIGIN
+}
+
+/// `n`'s temp: code this file writes in one straight run, where a value always has one.
+priv fn provide_temp(env: Env, mut s: State, n: u32, at: blood.Site) -> blood.cfg.TempId fails { blood.Unsupported } {
+    v_value(env, mut s, n)? ?? fail missing(at, blood.Construct.Malformed)
+}
+
+priv fn provide_binary(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32, rhs: u32, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let a = provide_temp(env, mut s, lhs, site(origin))?
+    let b = provide_temp(env, mut s, rhs, site(origin))?
+    v_pure(mut s, blood.cfg.Scalar.Binary { op }, [a, b], t, origin)?
+}
+
+/// Inline linear sync wrappers whose first field owns the entire payload (`atomic_into_inner`
+/// drops no separate heap allocation). `Shared<T>` uses [[provide_release_shared]]; `Channel<T>`
+/// and `Sink<T>` hold a refcounted `ChanCell<T>` pointer (`priv ptr: u64`) with lock/close/wake
+/// semantics, so unwrapping to `u64` would leak the block and buffered items.
+priv fn provide_linear_sync(o: blood.NominalOrigin) -> bool {
+    o == blood.STD_SYNC_ATOMIC_ORIGIN || o == blood.STD_SYNC_MUTEX_ORIGIN
+}
+
+priv fn provide_unwrap_linear(env: Env, mut s: State, cur: u32, cur_ty: blood.TyId, origin: std.meta.Expr) -> (u32, blood.TyId) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    loop (c: u32 = cur, ct: blood.TyId = cur_ty, depth: u64 = 0) {
+        if depth >= 4 { break (c, ct) }
+        let blood.TyNode.Named { slot, args } = pat_node(s.b.g.types, ct, at)? else { break (c, ct) }
+        let st_sig = nominal_sig_view(env, slot, at)?
+        let blood.SigNode.Struct { origin: so, fields, ownership, .. } = st_sig.node else { break (c, ct) }
+        if !ownership.is_linear() || fields.len() == 0 || !provide_linear_sync(so) { break (c, ct) }
+        if !std_backing_vouched(env, slot) { break (c, ct) }
+        let next_ty = import_inst(env, mut s, st_sig.types, slot, fields[0].ty, args_subst(args), at)?
+        let next_c = v_intrinsic(env, mut s, "atomic_into_inner", [CArg { value: c, access: blood.Binder.Move }], [], next_ty, origin)?
+        continue(next_c, next_ty, depth + 1)
+    }
+}
+
+/// Drops this holder's count of a `Shared` cell (`moved`, its pointer): the last holder acquires,
+/// takes the value out of the cell (unwrapping any inline linear sync wrapper), drops it and frees
+/// the cell matching `std.rt.cell_free_aligned(ptr, align_of<elem_ty>())`.
+priv fn provide_release_shared(env: Env, mut s: State, moved: u32, elem_ty: blood.TyId, unit_ty: blood.TyId, origin: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let u64_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, at)?
+    let bool_ty = ty(mut s, blood.TyNode.Bool, at)?
+    let ptr_l = new_view_local(mut s, u64_ty)
+    let ptr_v = v_intrinsic(env, mut s, "atomic_into_inner", [CArg { value: moved, access: blood.Binder.Move }], [], u64_ty, origin)?
+    let _ = v_bind(env, mut s, ptr_l, ptr_v)?
+    let pr0 = v_local_use(mut s, ptr_l, [], u64_ty, origin)
+    let one0 = v_lit(mut s, 1, u64_ty, origin)?
+    let rel = v_lit(mut s, C_ORD_RELEASE, u64_ty, origin)?
+    let prev = v_intrinsic_vals(env, mut s, "atomic_fetch_sub_at", [pr0, one0, rel], [], u64_ty, origin)?
+    let one1 = v_lit(mut s, 1, u64_ty, origin)?
+    let is_last = provide_binary(env, mut s, std.meta.BinOp.Eq, prev, one1, bool_ty, origin)?
+    let Option.Some(f) = v_if_start(env, mut s, is_last, unit_ty, origin)? else { return }
+    // Acquire the zero in every prior holder's release sequence with a load, matching `shared_dec`,
+    // since ThreadSanitizer does not model standalone fences.
+    let pr_acq = v_local_use(mut s, ptr_l, [], u64_ty, origin)
+    let acq = v_lit(mut s, C_ORD_ACQUIRE, u64_ty, origin)?
+    let _ = v_intrinsic_vals(env, mut s, "atomic_load_at", [pr_acq, acq], [u64_ty], u64_ty, origin)?
+    let al_l = new_view_local(mut s, u64_ty)
+    let al_v = v_intrinsic_vals(env, mut s, "align_of", [], [elem_ty], u64_ty, origin)?
+    let _ = v_bind(env, mut s, al_l, al_v)?
+    let al_r0 = v_local_use(mut s, al_l, [], u64_ty, origin)
+    let e8a = v_lit(mut s, std.rt.SHARED_BOX_COUNT, u64_ty, origin)?
+    let gt8 = provide_binary(env, mut s, std.meta.BinOp.Gt, al_r0, e8a, bool_ty, origin)?
+    let off = match v_if_start(env, mut s, gt8, u64_ty, origin)? {
+        Option.Some(g) => {
+            let al_r1 = v_local_use(mut s, al_l, [], u64_ty, origin)
+            v_if_else(env, mut s, g, al_r1)?
+            let e8b = v_lit(mut s, std.rt.SHARED_BOX_COUNT, u64_ty, origin)?
+            v_if_end(env, mut s, g, e8b, origin)?
+        }
+        Option.None => return
+    }
+    let pr1 = v_local_use(mut s, ptr_l, [], u64_ty, origin)
+    let addr = provide_binary(env, mut s, std.meta.BinOp.Add, pr1, off, u64_ty, origin)?
+    let loaded = v_intrinsic_vals(env, mut s, "cell_load_at", [addr], [], elem_ty, origin)?
+    let (val, val_ty) = provide_unwrap_linear(env, mut s, loaded, elem_ty, origin)?
+    let tmp = new_local(mut s, val_ty, blood.Binder.Move)
+    let _ = v_bind(env, mut s, tmp, val)?
+    // Match `std.rt.cell_free_aligned(ptr, align_of<elem_ty>())`: cells aligned past
+    // `std.rt.CELL_DIRECT_ALIGN` keep malloc's base address in the `std.rt.CELL_BASE_WORD` bytes
+    // immediately before `ptr`.
+    let al_r2 = v_local_use(mut s, al_l, [], u64_ty, origin)
+    let e16 = v_lit(mut s, std.rt.CELL_DIRECT_ALIGN, u64_ty, origin)?
+    let gt16 = provide_binary(env, mut s, std.meta.BinOp.Gt, al_r2, e16, bool_ty, origin)?
+    let free_ptr = match v_if_start(env, mut s, gt16, u64_ty, origin)? {
+        Option.Some(h) => {
+            let pr2 = v_local_use(mut s, ptr_l, [], u64_ty, origin)
+            let e8c = v_lit(mut s, std.rt.CELL_BASE_WORD, u64_ty, origin)?
+            let back = provide_binary(env, mut s, std.meta.BinOp.Sub, pr2, e8c, u64_ty, origin)?
+            // This word is aligned to 8 and belongs to the same Shared allocation.
+            // Use a typed cell read so the VM need not prove a raw pointer across calls.
+            let base = v_intrinsic_vals(env, mut s, "cell_load_at", [back], [], u64_ty, origin)?
+            v_if_else(env, mut s, h, base)?
+            let pr3 = v_local_use(mut s, ptr_l, [], u64_ty, origin)
+            v_if_end(env, mut s, h, pr3, origin)?
+        }
+        Option.None => return
+    }
+    // Route through `std.rt.rt_free` (`rt_free_guarded`) so `Shared` boxes allocated via
+    // `cell_alloc_aligned` -> `std.rt.rt_alloc` return guarded vault pointers to `rt_guard_free`
+    // under `BLOOD_RT_GUARD=1` instead of passing them to raw libc `free`.
+    let freed = v_intrinsic_vals(env, mut s, "rt_free_guarded", [free_ptr], [], unit_ty, origin)?
+    v_if_else(env, mut s, f, freed)?
+    let none = v_unit(mut s, unit_ty, origin)?
+    let _ = v_if_end(env, mut s, f, none, origin)?
+}
+
+/// Defers the release of layer state `lid` when its type is a linear sync holder: a `Shared`
+/// cell's count dropped, any other holder unwrapped to its value and that dropped.
+priv fn provide_state_defer(env: Env, mut s: State, lid: u32, origin: std.meta.Expr) -> Option<DeferId> fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let cur_ty = s.b.g.locals.rows[lid.to_u64()].ty
+    let Option.Some((is_shared, a0)) = provide_sync_holder(env, s.b.g.types, cur_ty, at)? else { return Option.None }
+    let unit_ty = ty(mut s, blood.TyNode.Unit, at)?
+    let scope = s.b.begin_defer()
+    let place = v_new(mut s, VShape.Place { local: lid, path: [] }, cur_ty, origin)
+    let moved = v_new(mut s, VShape.Use { place, access: blood.Binder.Move, copy: false }, cur_ty, origin)
+    if is_shared {
+        provide_release_shared(env, mut s, moved, a0[0], unit_ty, origin)?
+    } else {
+        let (cur, drop_ty) = provide_unwrap_linear(env, mut s, moved, cur_ty, origin)?
+        let tmp = new_local(mut s, drop_ty, blood.Binder.Move)
+        let _ = v_bind(env, mut s, tmp, cur)?
+    }
+    Option.Some(s.b.end_defer(scope)?)
+}
+
+/// State field initializer `vid` of layer `owner` (provider `index`), written here: closed data
+/// in place, and any step call (including pure calls with explicit `move CONST`) through
+/// `provide_step_call`.
+priv fn provide_state_init(env: Env, mut s: State, r: Request, owner_path: blood.SlotPath, owner_sig: blood.Sig, index: u64, vid: u32, expected: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    if vid.to_u64() < owner_sig.values.len() {
+        match owner_sig.values[vid.to_u64()] {
+            blood.SigValue.State { index: slot } => {
+                let su = slot.to_u64()
+                let (is_moved_param, is_param): (bool, bool) = match owner_sig.node {
+                    blood.SigNode.Layer { params, state, .. } =>
+                        (su < params.len() && params[su].binder is blood.Binder.Move && layer_param_state_index(state, su) is Option.None, su < params.len())
+                    _ => (false, false)
+                }
+                let plain = provide_is_plain_bits(env, mut s, expected, at)?
+                if !is_moved_param && !plain {
+                    if is_param { fail reject(at, blood.Code.MovedReadParam, [blood.DiagArg.Num { n: su }]) }
+                    fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "cannot initialize an owned layer `let` field from a non-`Copy` borrowed slot" }])
+                }
+                let binder = if is_moved_param && !plain { blood.Binder.Move } else { blood.Binder.View }
+                let loaded = provide_state_arg(env, mut s, r, owner_sig, index, slot, binder, origin)?
+                let loaded_ty = known_ty(mut s, loaded, at)?
+                if !is_moved_param && !provide_is_plain_bits(env, mut s, loaded_ty, at)? {
+                    if is_param { fail reject(at, blood.Code.MovedReadParam, [blood.DiagArg.Num { n: su }]) }
+                    fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "cannot initialize an owned layer `let` field from a non-`Copy` borrowed slot" }])
+                }
+                let _ = elab_expect(env, mut s, loaded, expected, Rel.Write, ExpectOrigin.Slot { site: at }, blood.Code.TypeMismatch)?
+                return loaded
+            }
+            blood.SigValue.Call { .. } | .AssertMessage { .. } => {
+                let wired = provide_step_call(env, mut s, r, owner_path, owner_sig, index, vid, .Some(expected), origin)?
+                let mode: Mode = .Check { expected, origin: .Slot { site: at } }
+                let wired = expr_finish_step(env, mut s, mode, origin, wired)?
+                let _ = elab_expect(env, mut s, wired, expected, .Write, .Slot { site: at }, .TypeMismatch)?
+                return wired
+            }
+            _ => ()
+        }
+    }
+    agg_default(env, mut s, child_mode(r, origin, Mode.Synth), owner_path, owner_sig, args_subst([]), vid, expected, owner_sig.values.len())?
+}
+
+/// Step call `call` of layer `owner` (provider `index`), written in this body: its callee
+/// reached through the layer, each argument closed data or one of the layer's state fields made
+/// so far (read, or moved where the parameter takes it), and the services it needs wired as
+/// this body holds them here, before the layer's own are in reach. Its failures are this
+/// frame's: the `provide`'s, or the cleanup's it is the action of.
+priv fn provide_step_call(env: Env, mut s: State, r: Request, owner_path: blood.SlotPath, owner_sig: blood.Sig, index: u64, call: u32, expected: Option<blood.TyId>, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    if call.to_u64() >= owner_sig.values.len() { fail missing(at, blood.Construct.Malformed) }
+    if owner_sig.values[call.to_u64()] is .AssertMessage { service, call: tag } {
+        if tag >= call || !(owner_sig.values[tag.to_u64()] is .Call { .. }) { fail missing(at, .Malformed) }
+        let dest = target_path(env, owner_path, service, at)?
+        if !test_asserts_sig(dest.sig) { fail missing(at, .Assert) }
+        let text = ty(mut s, .Str, at)?
+        let boolean = ty(mut s, .Bool, at)?
+        let unit = ty(mut s, .Unit, at)?
+        let value = provide_step_call(env, mut s, r, owner_path, owner_sig, index, tag, .Some(text), origin)?
+        expect_node(env, mut s, value, text, at, .TypeMismatch)?
+        let empty = v_text(mut s, "", text, origin)?
+        let cond = v_binary(env, mut s, .Eq, value, empty, boolean, origin)?
+        return assert_value(env, mut s, child_mode(r, origin, .Synth), dest.path, cond, unit, .Checked)?
+    }
+    let blood.SigValue.Call { callee, args } = owner_sig.values[call.to_u64()] else { fail missing(at, blood.Construct.Malformed) }
+    let ct = target_path(env, owner_path, callee, at)?
+    let blood.SigNode.Fn { params, fails: row, defaults, .. } = ct.sig.node else { fail missing(at, blood.Construct.Layer) }
+    let req_mode: Mode = match expected {
+        .Some(exp) => if ty_open(mut s, exp) { .Synth } else { .Check { expected: exp, origin: .Slot { site: at } } }
+        .None => .Synth
+    }
+    let req = child_mode(r, origin, req_mode)
+    if row.len() != 0 { req.ctx.mode = FailureMode.Propagate }
+    if !cstr_static_sig_args_ok(env, owner_sig, ct, args) {
+        fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "`std.ffi.cstr_static` requires a NUL-free string literal (`c\"...\"`); convert runtime strings with `CStr.from_str` or `CStr.from_bytes`" }])
+    }
+    let inf = fn_call_start(env, mut s, req, ct, [], expected)?
+    if args.len() > params.len() || args.len() < call_required_params(defaults, params.len()) {
+        fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: args.len() }])
+    }
+    let checked: Vec<CArg> = []
+    for i in 0..args.len() {
+        let p = params[i]
+        if args[i].to_u64() >= call.to_u64() { fail missing(at, blood.Construct.Malformed) }
+        if !(owner_sig.values[args[i].to_u64()] is .State) { agg_reject_mut_stored_arg(ct.path, i, p.binder, at)? }
+        let hint = infer_hint(env, mut s, ct.sig, ct.path, inf, p.ty, at)?
+        let arg_mode = sig_value_arg_mode(env, mut s, owner_path, owner_sig, ct, mut inf, p, hint, args[i], call.to_u64(), i, at)?
+        let m = v_mark(s)
+        let arg_n = match owner_sig.values[args[i].to_u64()] {
+            .State { index: slot } => provide_state_arg(env, mut s, r, owner_sig, index, slot, p.binder, origin)?
+            _ => if p.binder is .View && call_sig_site_arg(env, mut s, ct, i, owner_path, owner_sig, args[i], call.to_u64(), origin)? is .Some(filled) { filled }
+                else { agg_default_value(env, mut s, req, owner_path, owner_sig, args_subst([]), args[i], arg_mode, p.binder, call.to_u64())? }
+        }
+        // Layer step signing accepts explicit `move CONST` and `SigValue.Call` drops the written
+        // convention; `layer_check_steps` rejects omitted `move` at the layer declaration.
+        checked.push(call_arg_checked(env, mut s, req, ct, mut inf, p, m, arg_n, p.binder, hint, origin)?)
+    }
+    if args.len() < params.len() {
+        call_append_defaults(env, mut s, req, ct, params, mut inf, ct.path, ct.sig, defaults, params.len(), Option.None, mut checked)?
+    }
+    // Step calls have no AST node of their own and reuse `origin` for spans, so suppress
+    // `SealPatch` writes (including any deferred `PendingCall` queued by `fn_call_finish`).
+    let wired = {
+        s.elab.suppress_patches += 1
+        defer { s.elab.suppress_patches -= 1 }
+        fn_call_finish(env, mut s, req, ct, inf, checked)?
+    }
+    for p in failure_row(s, wired) { raise_path(env, mut s, p, at)? }
+    wired
+}
+
+/// Canonical layer slot `slot` (constructor parameter or earlier `let` field) of provider `index`
+/// as a step call's argument: read through a `view` parameter, taken whole by a `move` one when
+/// the slot is owned and not `PlainBits`. No step changes a field in place: its operations read it
+/// for as long as the `provide` lasts.
+priv fn provide_state_arg(env: Env, mut s: State, r: Request, owner_sig: blood.Sig, index: u64, slot: u32, binder: blood.Binder, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let blood.SigNode.Layer { params, state, .. } = owner_sig.node else { fail missing(at, blood.Construct.Malformed) }
+    let su = slot.to_u64()
+    let (key, slot_is_owned): (str, bool) = if su < params.len() {
+        (layer_param_key(index, su), params[su].binder is blood.Binder.Move)
+    } else {
+        let pcount = layer_state_param_count(state)
+        (layer_state_key(index, pcount + (su - params.len())), true)
+    }
+    let lid = local(r.scope, key, at)?
+    match binder {
+        blood.Binder.View => scalar_read(mut s, lid, origin)?
+        blood.Binder.Move => {
+            let t = s.b.g.locals.rows[lid.to_u64()].ty
+            if provide_is_plain_bits(env, mut s, t, at)? {
+                scalar_read(mut s, lid, origin)?
+            } else if !slot_is_owned {
+                fail reject(at, blood.Code.MovedReadParam, [blood.DiagArg.Num { n: su }])
+            } else {
+                let place = v_new(mut s, VShape.Place { local: lid, path: [] }, t, origin)
+                let place = v_typed(mut s, place, t)
+                let taken = v_new(mut s, VShape.Use { place, access: blood.Binder.Move, copy: false }, t, origin)
+                v_typed(mut s, taken, t)
+            }
+        }
+        blood.Binder.Mut => fail reject(at, blood.Code.LayerCapturesBorrow, [blood.DiagArg.Word { text: "a layer's step cannot change its state in place: its operations read the state for as long as the `provide` lasts" }])
+    }
+}
+
+pub fn service_call(env: Env, mut s: State, r: Request, move t: Target, member: str, written: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if written.len() != 0 { fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Num { n: 0 }, blood.DiagArg.Num { n: written.len() }, blood.DiagArg.Word { text: "a service op takes no type arguments: drop them" }]) }
+    let (op, index, foreign): (blood.SigOp, u32, bool) = match t.sig.node {
+        blood.SigNode.Service { origin, ops, foreign } => {
+            let index: u32 = for i in 0..ops.len() {
+                if ops[i].name == member { break i.to_u32() }
+            } else {
+                // Without `std`, a package could declare a `std.sys.Fs` of its own.
+                let cap = if provide_row_trusted(env, t.path, true) { blood.service_cap(origin, foreign) } else { 0u32 }
+                fail missing_member_diag(env, at, t.path, member, ops, service_guess(cap, member))
+            }
+            (ops[index.to_u64()].clone(), index, foreign)
+        }
+        _ => fail missing(at, blood.Construct.DefKind)
+    }
+    if foreign != (op.symbol is Option.Some) { fail missing(at, blood.Construct.ForeignOpMix) }
+    provide_require(env, s, r, t.path, at)?
+    let slot = match t.callee {
+        blood.Callee.Slot { slot } => slot
+        _ => fail missing(at, blood.Construct.DefKind)
+    }
+    t.callee = .Op { slot, op: index }
+    if !foreign { t.receiver = .Some(service_evidence(env, mut s, r.provided, r.provided.len(), t.path, at)?) }
+    let inf = infer_start(env, mut s, t.sig, written, MatchSelf.Closed, at)?
+    let checked = call_args(env, mut s, r, t, op.params, mut inf, args)?
+    if foreign {
+        foreign_check_callback_args(env, s, t.sig.types, op, args, checked)?
+        let row = (row_of(env, t.path, at)?).to_u32()
+        try { let _ = foreign_signature(env.sigs, row, op)? } catch {
+            refusal => {
+                let text = foreign_refusal_text(sig_name(env, t.path), op, refusal)
+                let arg_site = match refusal.at {
+                    ForeignAt.Param { index } if index.to_u64() < args.len() => site(args[index.to_u64()].value)
+                    _ => at
+                }
+                fail reject(arg_site, blood.Code.ExternSignature, [blood.DiagArg.Word { text }])
+            }
+        }
+    }
+    let expected = Mode.closed(mut s, r.ctx.elab)?
+    let sub = infer_finish(env, mut s, t.sig, t.path, inf, op.ret, expected, at)?
+    let raised = op_raised(env, r.ctx.mode, t.path, op, at)?
+    let out = import_inst(env, mut s, t.sig.types, t.path, op.ret, sub, at)?
+    let evidence: Vec<blood.EvidenceId> = if t.receiver is .Some(root) {
+        collect_evidence_state_args(env, mut s, r, r.provided, r.provided.len(), t.path, r.expr, mut checked)?
+        [root]
+    } else { [] }
+    v_call(env, mut s, t.callee, checked, raised, [], evidence, out, r.expr)?
+}

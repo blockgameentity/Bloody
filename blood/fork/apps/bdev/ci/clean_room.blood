@@ -1,0 +1,1181 @@
+/// `bdev ci clean-room`: validates external consumption of official workspace packages from an
+/// isolated local Git mirror tagged `v<BLOOD_VERSION>`, with isolated `HOME` and optional
+/// `ld.bfd` linker enforcement and warning verification.
+namespace bdev;
+
+priv const CI_CLEAN_ROOM_USAGE: str = "usage: blood-dev ci clean-room --blood BIN [--std-store DIR] [--root DIR] [--pkgs LIST] [--linker ld.bfd|default] [--check-all-pkgs|--no-check-all-pkgs] [--keep-temp]\n\nCopies pkg/ into a temporary Git mirror tagged v<version>, adds each curated package to a fresh\nexternal consumer project via `blood pkg add`, runs `blood check`, `blood build --dev`, and executes\nthe compiled binary. On non-Windows hosts when `--pkgs` is omitted (or whenever `--check-all-pkgs`\nis passed), also locks and `blood check`s every publishable `pkg/**` package as a fetched external\n`.Blood` dependency against its own manifest `caps` ceiling (this pass checks `caps`, not an\nallowlist of new callback symbols).\n\nExit codes: 0 ok, 1 pkg add/update/check/build/run/linker failure, 2 usage/setup error.\n"
+
+priv const CI_CLEAN_ROOM_CC_CANDIDATES: [str; 10] = [
+    "clang-23", "clang-22", "clang-21", "clang-20",
+    "clang-19", "clang-18", "clang-17", "clang-16",
+    "clang", "cc",
+]
+
+/// Default curated official package set covering pure-Blood packages and FFI/callback `pkg/ui`.
+pub fn ci_clean_room_default_pkgs() -> Vec<str> {
+    ["toml", "csv", "ui"]
+}
+
+priv fn ci_clean_room_is_word_byte(b: u8) -> bool { kz_isword(b) || b == '.' }
+
+priv fn ci_clean_room_line_has_tag(line: str, needle: str) -> bool {
+    if needle.len == 0u64 || needle.len > line.len { return false }
+    let from: u64 = 0u64
+    while from <= line.len - needle.len {
+        match std.text.find_sub_in(line, from, line.len, needle) {
+            .None => return false,
+            .Some(pos) => {
+                if pos == 0u64 || !ci_clean_room_is_word_byte(line.byte(pos - 1u64)) {
+                    return true
+                }
+                from = pos + 1u64
+            },
+        }
+    }
+    false
+}
+
+/// Whether linker `stderr` contains an unexpected `ld: warning:` or `ld.bfd: warning:` diagnostic.
+pub fn ci_clean_room_has_ld_warning(stderr: str) -> bool {
+    for raw in std.text.lines(stderr) {
+        if ci_clean_room_line_has_tag(raw, "ld: warning:")
+            || ci_clean_room_line_has_tag(raw, "ld.bfd: warning:")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Extra `blood pkg add` flags required when an external consumer adds official package `pkg_name`.
+pub fn ci_clean_room_pkg_args(pkg_name: str) -> Vec<str> {
+    if pkg_name == "ui" {
+        return ["--allow-ffi", "--allow-callback", "blood_ui_live_relayout_cb"]
+    }
+    []
+}
+
+/// Whether `name` matches `[a-z][a-z0-9_.]*` (rejecting leading `-`, digits, quotes, newlines).
+pub fn ci_clean_room_valid_pkg_name(name: str) -> bool {
+    if name.len == 0u64 { return false }
+    let first: u8 = name.byte(0u64)
+    if first < 'a' || first > 'z' { return false }
+    let i: u64 = 1u64
+    while i < name.len {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates `--linker` against the target host OS (`ld.bfd` is rejected on non-Linux hosts).
+pub fn ci_clean_room_check_linker_host(linker: str, is_linux: bool) -> Result<(), str> {
+    if linker != "default" && linker != "ld.bfd" {
+        return .Err("--linker must be 'default' or 'ld.bfd', got '${linker}'")
+    }
+    if linker == "ld.bfd" && !is_linux {
+        return .Err("--linker ld.bfd is only supported on Linux")
+    }
+    .Ok(())
+}
+
+/// Parses the bare `X.Y.Z` version from `blood --version` output (e.g. `blood 0.0.19 (#...)`).
+pub fn ci_clean_room_parse_version(version_out: str) -> Option<str> {
+    let first_line: str = std.text.trim(version_out.split("\n")[0u64].clone())
+    let tokens: Vec<str> = []
+    let i: u64 = 0u64
+    while i < first_line.len {
+        while i < first_line.len && (first_line.byte(i) == ' ' || first_line.byte(i) == '\t') { i += 1u64 }
+        let s: u64 = i
+        while i < first_line.len && first_line.byte(i) != ' ' && first_line.byte(i) != '\t' { i += 1u64 }
+        if i > s { tokens.push(first_line[s..i].clone()) }
+    }
+    for tok in tokens {
+        let cand: str = if tok.starts_with("v") && tok.len > 1u64 { tok[1u64..tok.len].clone() } else { tok.clone() }
+        while cand.len > 0u64 {
+            let last: u8 = cand.byte(cand.len - 1u64)
+            if last == ',' || last == ')' || last == ';' {
+                cand = cand[0u64..cand.len - 1u64].clone()
+            } else {
+                break
+            }
+        }
+        if cand.len > 0u64 && cand.byte(0u64) >= '0' && cand.byte(0u64) <= '9' && cand.contains(".") {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Validates that a staging directory path is non-empty and free of whitespace, control bytes,
+/// quotes, and URI-reserved characters (`%`, `#`, `?`).
+pub fn ci_clean_room_validate_staging_dir(dir: str) -> Result<(), str> {
+    if dir.len == 0u64 { return .Err("staging directory path is empty") }
+    for i in 0u64..dir.len {
+        let b: u8 = dir.byte(i)
+        if b <= 32u8 || b == 127u8 || b == '%' || b == '#' || b == '?' || b == '\'' || b == '"' {
+            return .Err("staging directory '${dir}' contains unsafe whitespace or URI character")
+        }
+    }
+    .Ok(())
+}
+
+/// Converts a validated absolute directory path into a host-specific `file://` URL
+/// (`file:///C:/...` on Windows, `file:///...` on POSIX).
+pub fn ci_clean_room_file_url_for(dir: str, is_windows: bool) -> Result<str, str> {
+    if ci_clean_room_validate_staging_dir(dir) is .Err(e) { return .Err(e) }
+    if is_windows {
+        let norm: str = dir.replace("\\", "/")
+        let has_drive: bool = norm.len >= 3u64
+            && ((norm.byte(0u64) >= 'A' && norm.byte(0u64) <= 'Z')
+                || (norm.byte(0u64) >= 'a' && norm.byte(0u64) <= 'z'))
+            && norm.byte(1u64) == ':'
+            && norm.byte(2u64) == '/'
+        if !has_drive {
+            return .Err("Windows staging directory must be a drive-letter absolute path: '${dir}'")
+        }
+        return .Ok("file:///${norm}")
+    }
+    if dir.contains("\\") {
+        return .Err("POSIX staging directory must not contain backslashes: '${dir}'")
+    }
+    if !dir.starts_with("/") {
+        return .Err("POSIX staging directory must be absolute: '${dir}'")
+    }
+    .Ok("file://${dir}")
+}
+
+/// Converts a validated absolute directory path into a `file://` URL for the current host OS.
+pub fn ci_clean_room_file_url(dir: str) -> Result<str, str> {
+    ci_clean_room_file_url_for(dir, std.os.windows())
+}
+
+/// Inherited `BLOOD_*` host-toolchain and concurrency variables retained in clean-room child
+/// invocations. Every other inherited `BLOOD_*` variable (including `BLOOD_OFFLINE`, caches,
+/// daemons, dev-backend and linker overrides, `BLOOD_GIT`, `BLOOD_RT_*`, and future knobs) is
+/// stripped before applying the pinned clean-room overrides. `BLOOD_LIBLLVM` and `BLOOD_LLVM_DLL`
+/// stay allowed because Windows CI exports them for `LLVM-C.dll` discovery.
+priv const CI_CLEAN_ROOM_BLOOD_ENV_ALLOW: [str; 7] = [
+    "BLOOD_CC", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_LLVM_BIN",
+    "BLOOD_JOBS", "BLOOD_THREADS", "BLOOD_CPU",
+]
+
+/// Non-`BLOOD_*` environment variables stripped from clean-room child invocations.
+priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 2] = ["FORCE_COLOR", "CLICOLOR_FORCE"]
+
+/// Whether `entry` (`KEY=VALUE`) defines a `BLOOD_`-prefixed key under `casing`.
+priv fn ci_clean_room_is_blood_env(entry: str, casing: EnvCase) -> bool {
+    let eb: [u8] = entry
+    let pb: [u8] = "BLOOD_"
+    if eb.len <= pb.len { return false }
+    let ci: bool = casing is EnvCase.Insensitive
+    for i in 0u64..pb.len {
+        if ci {
+            if std.text.ascii_lower(eb[i]) != std.text.ascii_lower(pb[i]) { return false }
+        } else if eb[i] != pb[i] {
+            return false
+        }
+    }
+    (try std.text.find_from(entry, "=", pb.len)) is .Ok(_)
+}
+
+/// Drops every inherited `BLOOD_*` entry outside [[CI_CLEAN_ROOM_BLOOD_ENV_ALLOW]] under `casing`.
+priv fn ci_clean_room_filter_blood_env(base_env: [str], casing: EnvCase) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len)
+    for entry in base_env {
+        if !ci_clean_room_is_blood_env(entry, casing) {
+            out.push(entry.clone())
+            continue
+        }
+        for k in CI_CLEAN_ROOM_BLOOD_ENV_ALLOW {
+            if env_entry_matches_key(entry, k, casing) {
+                out.push(entry.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
+/// and pinning `BLOOD_CACHE_DIR` under the temp cache directory so Windows never falls through
+/// to inherited `LOCALAPPDATA`.
+priv struct CiCleanRoomEnv {
+    home: str,
+    xdg: str,
+    cache_dir: str,
+    mirror_url: str,
+    std_store: Option<str>,
+    bfd_wrapper: Option<str>,
+}
+
+priv fn ci_clean_room_build_env_from(base_env: [str], casing: EnvCase, spec: CiCleanRoomEnv) -> Vec<str> {
+    let keys: Vec<str> = [
+        "HOME", "USERPROFILE", "XDG_CACHE_HOME", "BLOOD_CACHE_DIR",
+        "BLOOD_TOOLCHAIN", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_PKG_OFFICIAL_REPO", "NO_COLOR",
+    ]
+    let vals: Vec<str> = [
+        spec.home.clone(), spec.home.clone(), spec.xdg.clone(), spec.cache_dir.clone(),
+        "local", "1", spec.mirror_url.clone(), "1",
+    ]
+    if spec.std_store is .Some(sd) {
+        keys.push("BLOOD_STD_STORE")
+        vals.push(sd.clone())
+    }
+    if spec.bfd_wrapper is .Some(wrapper) {
+        keys.push("BLOOD_CC")
+        vals.push(wrapper.clone())
+        keys.push("BLOOD_DIRECT_LD")
+        vals.push("0")
+        keys.push("BLOOD_USE_MOLD")
+        vals.push("0")
+    }
+    let filtered: Vec<str> = ci_clean_room_filter_blood_env(base_env, casing)
+    merge_env_overrides(filtered.view_of(), CI_CLEAN_ROOM_ENV_UNSETS, keys.view_of(), vals.view_of(), casing)
+}
+
+/// Output executable path for the compiled clean-room consumer (`<tmp>/bin/consumer[.exe]`),
+/// distinct from the `<tmp>/consumer` source directory.
+pub fn ci_clean_room_out_bin(tmp: str, flavor: std.path.PathFlavor) -> str {
+    let bin_dir: str = std.path.join_in(flavor, tmp, "bin")
+    let out_name: str = if flavor is std.path.PathFlavor.Windows { "consumer.exe" } else { "consumer" }
+    std.path.join_in(flavor, bin_dir, out_name)
+}
+
+/// Generates a minimal `main.blood` containing a concrete import/usage fixture for every package.
+/// Rejects invalid package names and packages without a concrete fixture.
+pub fn ci_clean_room_main_source(pkgs: [str]) -> Result<str, str> {
+    let out: str = "namespace consumer;\n\npub fn main() {\n"
+    for p in pkgs {
+        if !ci_clean_room_valid_pkg_name(p) {
+            return .Err("invalid package name '${p}' (expected [a-z][a-z0-9_.]*)")
+        }
+        if p == "toml" {
+            out.push("    let _t: Option<toml.Value> = .None\n")
+        } else if p == "csv" {
+            out.push("    let _c: csv.Options = csv.Options.rfc4180()\n")
+        } else if p == "ui" {
+            out.push("    let _u: ui.Rect = ui.Rect.zero()\n")
+        } else {
+            return .Err("unsupported clean-room package '${p}': no concrete usage fixture defined")
+        }
+    }
+    out.push("}\n")
+    .Ok(out)
+}
+
+/// Whether `ld.bfd --version` output identifies GNU ld (rejecting `compatible with GNU ld`
+/// banners emitted by non-BFD linkers such as mold).
+pub fn ci_clean_room_is_gnu_ld_version(stdout: str, stderr: str) -> bool {
+    let has_gnu: bool = stdout.contains("GNU ld") || stderr.contains("GNU ld")
+    let is_compat: bool = stdout.contains("compatible with GNU ld") || stderr.contains("compatible with GNU ld")
+    has_gnu && !is_compat
+}
+
+priv fn ci_clean_room_check_shell_path(label: str, path: str) -> Result<(), str> {
+    if path.len == 0u64 { return .Err("${label} is empty") }
+    for i in 0u64..path.len {
+        let b: u8 = path.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            return .Err("${label} contains invalid control byte")
+        }
+    }
+    .Ok(())
+}
+
+/// Renders a POSIX `#!/bin/sh` wrapper script for `BLOOD_CC` that strips any `-fuse-ld=...`,
+/// `--ld-path=...`, and `-Wl,--no-dependent-libraries` flags from Blood's link policy and pins
+/// the linker on link invocations to `ld_target`: via `--ld-path=<ld_target>` when `use_ld_path`
+/// is true, or `-fuse-ld=bfd -B<ld_target>` (where `ld_target` holds `ld.bfd`) when false.
+pub fn ci_clean_room_bfd_wrapper(real_cc: str, ld_target: str, use_ld_path: bool, stamp_path: Option<str> = .None) -> Result<str, str> {
+    if ci_clean_room_check_shell_path("C compiler path", real_cc) is .Err(e) { return .Err(e) }
+    if ci_clean_room_check_shell_path("linker path", ld_target) is .Err(e) { return .Err(e) }
+    let stamp_line: str = match stamp_path {
+        .Some(sp) => {
+            if ci_clean_room_check_shell_path("ld.bfd stamp path", sp) is .Err(e) { return .Err(e) }
+            "    printf 'ok\\n' > ${std.os.shell_quote(sp)}\n"
+        },
+        .None => "",
+    }
+    let quoted_cc: str = std.os.shell_quote(real_cc)
+    let link_flag: str = if use_ld_path {
+        std.os.shell_quote("--ld-path=${ld_target}")
+    } else {
+        "-fuse-ld=bfd ${std.os.shell_quote("-B${ld_target}")}"
+    }
+    let script: str = "#!/bin/sh\nset -eu\nlink=1\nskip_next=0\nif [ \"$$#\" -eq 0 ]; then link=0; fi\nn=$$#\ni=0\nwhile [ \"$$i\" -lt \"$$n\" ]; do\n    a=$$1\n    shift\n    i=$$((i + 1))\n    if [ \"$$skip_next\" -eq 1 ]; then\n        skip_next=0\n        continue\n    fi\n    case \"$$a\" in\n        -fuse-ld=*|--ld-path=*|-Wl,--no-dependent-libraries)\n            continue\n            ;;\n        -fuse-ld|--ld-path)\n            skip_next=1\n            continue\n            ;;\n        -c|-S|-E|-fsyntax-only|--version|-v|-V|-###|-dumpmachine|-dumpversion|-M|-MM|-print-*|--print-*)\n            link=0\n            ;;\n    esac\n    set -- \"$$@\" \"$$a\"\ndone\nif [ \"$$link\" -eq 1 ]; then\n${stamp_line}    exec ${quoted_cc} \"$$@\" ${link_flag}\nfi\nexec ${quoted_cc} \"$$@\"\n"
+    .Ok(script)
+}
+
+priv fn ci_clean_room_find_cc() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_CC") is .Some(env_cc) {
+        let trimmed: str = std.text.trim(env_cc)
+        if trimmed.len > 0u64 {
+            return ci_resolve_tool_bin(trimmed)
+        }
+    }
+    for cand in CI_CLEAN_ROOM_CC_CANDIDATES {
+        if std.sys.which(cand, std.sys.WhichMode.AllowScripts) is .Some(found) {
+            return ci_resolve_canonical(found)
+        }
+    }
+    .Err("cannot find clang or cc on PATH for --linker ld.bfd wrapper")
+}
+
+priv fn ci_clean_room_setup_bfd(bin_dir: str) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ld_bfd_raw: str = match std.sys.which("ld.bfd", std.sys.WhichMode.BinaryOnly) {
+        .Some(p) => p,
+        .None => match std.sys.which("/usr/bin/ld.bfd", std.sys.WhichMode.BinaryOnly) {
+            .Some(p) => p,
+            .None => return .Err("ld.bfd not found on PATH or at /usr/bin/ld.bfd"),
+        },
+    }
+    let ld_bfd: str = match ci_resolve_canonical(ld_bfd_raw) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("cannot resolve ld.bfd: ${e}"),
+    }
+    let ld_ver: CiRun = ci_exec(ld_bfd, ["--version"], ".", .None)
+    if !ld_ver.spawned || ld_ver.code != 0u64 {
+        return .Err("ld.bfd --version failed: ${ci_first_output(ld_ver.stderr, ld_ver.stdout)}")
+    }
+    if !ci_clean_room_is_gnu_ld_version(ld_ver.stdout, ld_ver.stderr) {
+        return .Err("ld.bfd at '${ld_bfd}' is not GNU ld: ${ci_first_output(ld_ver.stderr, ld_ver.stdout)}")
+    }
+    let real_cc: str = match ci_clean_room_find_cc() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let ld_probe: CiRun = ci_exec(real_cc, ["--ld-path=${ld_bfd}", "--version"], ".", .None)
+    let use_ld_path: bool = ld_probe.spawned
+        && ld_probe.code == 0u64
+        && !ld_probe.stderr.contains("--ld-path")
+        && !ld_probe.stderr.contains("unrecognized")
+        && !ld_probe.stderr.contains("unsupported")
+        && !ld_probe.stderr.contains("unknown argument")
+        && !ld_probe.stderr.contains("error:")
+    let ld_target: str = if use_ld_path {
+        ld_bfd
+    } else {
+        let bfd_dir: str = std.path.join_in(flavor, bin_dir, "bfd-ld")
+        let bfd_link: str = std.path.join_in(flavor, bfd_dir, "ld.bfd")
+        let mk: Result<(), str> = try {
+            std.sys.Fs.make_dir_all(bfd_dir)?
+            std.sys.Fs.symlink(ld_bfd, bfd_link)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => .Err("failed staging ld.bfd symlink at ${path}: ${kind}"),
+        }
+        if mk is .Err(e) { return .Err(e) }
+        bfd_dir
+    }
+    let stamp_path: str = std.path.join_in(flavor, bin_dir, "ld-bfd.used")
+    let script: str = match ci_clean_room_bfd_wrapper(real_cc, ld_target, use_ld_path, .Some(stamp_path.clone())) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let wrapper: str = std.path.join_in(flavor, bin_dir, "cc-bfd")
+    if ci_write_executable(wrapper, script) is .Err(e) {
+        return .Err(e)
+    }
+    let cc_ver: CiRun = ci_exec(wrapper, ["--version"], ".", .None)
+    if !cc_ver.spawned || cc_ver.code != 0u64 {
+        return .Err("cc-bfd wrapper --version failed: ${ci_first_output(cc_ver.stderr, cc_ver.stdout)}")
+    }
+    .Ok((wrapper, stamp_path))
+}
+
+priv fn ci_clean_room_skip_name(name: str) -> bool {
+    name == ".blood" || name == "target" || name == ".git" || name == "node_modules"
+}
+
+priv fn ci_clean_room_copy_rec(
+    src: str,
+    dst: str,
+    rel_prefix: str,
+    in_hidden: bool,
+    depth: u64,
+    mut active: Vec<std.sys.FileId>,
+    mut manifests: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 64u64 { fail std.sys.io(std.sys.IoKind.Invalid, src) }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        if ci_clean_room_skip_name(entry.name) { continue }
+        let s_path: str = std.path.join_in(flavor, src, entry.name)
+        let d_path: str = std.path.join_in(flavor, dst, entry.name)
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                let st: std.sys.Stat = std.sys.Fs.stat(s_path)?
+                let fid: Option<std.sys.FileId> = std.sys.Stat.file_id(st)
+                if fid is .Some(id) {
+                    for a in active.view_of() {
+                        if a.dev == id.dev && a.low == id.low && a.high == id.high {
+                            fail std.sys.io(std.sys.IoKind.Invalid, s_path)
+                        }
+                    }
+                    active.push(id)
+                }
+                let child_hidden: bool = in_hidden || entry.name.starts_with(".")
+                let next_rel: str = if rel_prefix.len == 0u64 { entry.name.clone() } else { "${rel_prefix}/${entry.name}" }
+                ci_clean_room_copy_rec(s_path, d_path, next_rel, child_hidden, depth + 1u64, mut active, mut manifests)?
+                if fid is .Some(_) && active.len() > 0u64 { active.truncate(active.len() - 1u64) }
+            },
+            std.sys.FileKind.File => {
+                let _ = std.sys.Fs.copy_file(s_path, d_path)?
+                if !in_hidden && entry.name == "package.blood" && rel_prefix.len > 0u64 {
+                    manifests.push(("pkg/${rel_prefix}", d_path))
+                }
+            },
+            std.sys.FileKind.Symlink => {
+                if !in_hidden && entry.name == "package.blood" && rel_prefix.len > 0u64 {
+                    fail std.sys.io(std.sys.IoKind.Invalid, s_path)
+                }
+                let link_target: str = std.sys.Fs.read_link(s_path)?
+                std.sys.Fs.symlink(link_target, d_path)?
+            },
+            _ => {
+                if !in_hidden && entry.name == "package.blood" && rel_prefix.len > 0u64 {
+                    fail std.sys.io(std.sys.IoKind.Invalid, s_path)
+                }
+            },
+        }
+    }
+}
+
+priv fn ci_clean_room_init_mirror(mirror: str, tag: str) -> Result<(), str> needs { std.sys.Process } {
+    let init: CiRun = ci_exec("git", ["init", "-q", "-b", "main"], mirror, .None)
+    if !init.spawned { return .Err(init.stderr) }
+    if init.code != 0u64 {
+        let fb: CiRun = ci_exec("git", ["init", "-q"], mirror, .None)
+        if !fb.spawned || fb.code != 0u64 {
+            return .Err("git init failed: ${ci_first_output(fb.stderr, fb.stdout)}")
+        }
+    }
+    let add: CiRun = ci_exec("git", ["add", "-A"], mirror, .None)
+    if !add.spawned || add.code != 0u64 {
+        return .Err("git add failed: ${ci_first_output(add.stderr, add.stdout)}")
+    }
+    let commit: CiRun = ci_exec(
+        "git",
+        ["-c", "user.name=clean-room", "-c", "user.email=clean-room@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "mirror"],
+        mirror,
+        .None,
+    )
+    if !commit.spawned || commit.code != 0u64 {
+        return .Err("git commit failed: ${ci_first_output(commit.stderr, commit.stdout)}")
+    }
+    let tg: CiRun = ci_exec("git", ["tag", "--", tag.clone()], mirror, .None)
+    if !tg.spawned || tg.code != 0u64 {
+        return .Err("git tag failed: ${ci_first_output(tg.stderr, tg.stdout)}")
+    }
+    .Ok(())
+}
+
+priv fn ci_clean_room_finish(tmp: str, keep_temp: bool, code: u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if keep_temp {
+        std.sys.Stdio.eprintln("clean-room: kept temp dir ${tmp}")
+    } else {
+        ci_remove_tree_quiet(tmp)
+    }
+    code
+}
+
+/// Workspace packages under `pkg/` that are standalone C-ABI cdylib roots, test/example/oracle
+/// harnesses, or local-only `std.Unsafe` bindings (or depend on them) and therefore cannot be
+/// imported as fetched external `.Blood` dependencies.
+priv const CI_CLEAN_ROOM_NON_EXTERNAL_PKGS: [str; 7] = [
+    "abi.export_tests",
+    "bsqlite.acid",
+    "bsqlite.cabi",
+    "jni",
+    "objc",
+    "ui.examples",
+    "watch.cabi",
+]
+
+/// Pure-Blood `pkg/**` wrappers (no `ffi:` block of their own) that forward a direct FFI
+/// dependency's `extern service` in their declared `needs` (`http.h3` -> `quic.Native`,
+/// `ui.android` and `ui.app` -> `ui.WindowHost`). Because that FFI dependency is also a direct
+/// root `Dep` in `<tmp>/all-pkgs`, `provide_external_needs_ok` requires `allow_ffi: true` on the
+/// wrapper's own `Dep` (a `Grant` cannot apply). Other 1-hop dependents of FFI packages (such as
+/// `git` and `ui.web`) stay `allow_ffi: false` so undeclared `extern service` `needs` fail closed
+/// and 2-hop sibling `Dep` edges without `allow_ffi: true` do not trip `pkg update`.
+priv const CI_CLEAN_ROOM_FFI_WRAPPER_PKGS: [str; 3] = [
+    "http.h3",
+    "ui.android",
+    "ui.app",
+]
+
+@derive(Copy, std.Eq)
+priv enum CiCleanRoomAllPkgsMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// One publishable `pkg/**` package's direct `.Blood` dependency entry for the all-packages check.
+priv struct CiCleanRoomPkgSpec {
+    name: str,
+    deps: Vec<str>,
+    caps: Vec<str>,
+    allow_ffi: bool,
+    allow_callbacks: Vec<str>,
+}
+
+priv fn ci_clean_room_should_check_all(mode: CiCleanRoomAllPkgsMode, has_explicit_pkgs: bool, is_windows: bool) -> bool {
+    match mode {
+        .Always => true,
+        .Never => false,
+        .Auto => !has_explicit_pkgs && !is_windows,
+    }
+}
+
+priv fn ci_clean_room_spec_order(a: CiCleanRoomPkgSpec, b: CiCleanRoomPkgSpec) -> std.Ordering {
+    kz_str_order(a.name, b.name)
+}
+
+priv fn ci_clean_room_safe_ident(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    for i in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        let is_alpha: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+        let is_digit: bool = b >= '0' && b <= '9'
+        if i == 0u64 {
+            if !is_alpha { return false }
+        } else if !is_alpha && !is_digit {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves publishable `pkg/**` package names from the manifests recorded during
+/// `ci_clean_room_copy_rec`, rejecting malformed manifests, invalid/duplicate names, or empty sets.
+priv fn ci_clean_room_publishable_specs(manifests: [(str, str)]) -> Result<Vec<CiCleanRoomPkgSpec>, str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new<str>()
+    let specs: Vec<CiCleanRoomPkgSpec> = []
+    for pair in manifests {
+        let rel_dir: str = pair.0
+        let manifest_path: str = pair.1
+        let text: str = match release_read_text(manifest_path) {
+            .Ok(t) => t,
+            .Err(e) => return .Err("failed reading ${rel_dir}/package.blood: ${e}"),
+        }
+        let m: KaizenManifest = kaizen_parse_manifest(rel_dir, text)
+        if m.errors.len() > 0u64 {
+            return .Err("malformed manifest ${rel_dir}/package.blood: ${m.errors[0u64]}")
+        }
+        let pkg_name: str = match m.name {
+            .Some(n) => n,
+            .None => return .Err("missing package name in ${rel_dir}/package.blood"),
+        }
+        if !ci_clean_room_valid_pkg_name(pkg_name) {
+            return .Err("invalid package name '${pkg_name}' in ${rel_dir}/package.blood")
+        }
+        if !seen.insert(pkg_name.clone()) {
+            return .Err("duplicate package name '${pkg_name}' at ${rel_dir}/package.blood")
+        }
+        if ci_vec_contains(CI_CLEAN_ROOM_NON_EXTERNAL_PKGS, pkg_name) { continue }
+        specs.push(CiCleanRoomPkgSpec {
+            name: pkg_name,
+            deps: m.deps,
+            caps: [],
+            allow_ffi: false,
+            allow_callbacks: [],
+        })
+    }
+    if specs.len() == 0u64 {
+        return .Err("no publishable packages discovered under pkg/")
+    }
+    specs.sort_by(ci_clean_room_spec_order)
+    .Ok(specs)
+}
+
+/// Renders the synthetic consumer `package.blood` listing every publishable `pkg/**` package
+/// as a direct `.Blood` external dependency.
+priv fn ci_clean_room_all_pkgs_manifest(specs: [CiCleanRoomPkgSpec]) -> str {
+    let out: str = "Package {\n    name: \"clean_room_all_pkgs\"\n    version: \"0.1.0\"\n    entry: \"clean_room_all_pkgs.main\"\n    deps: [\n"
+    for sp in specs {
+        out.push("        Dep { name: \"${sp.name}\", source: .Blood")
+        if sp.caps.len() > 0u64 {
+            let dot_caps: Vec<str> = []
+            for c in sp.caps.view_of() { dot_caps.push(".${c}") }
+            out.push(", caps: [${std.text.join(dot_caps, ", ")}]")
+        }
+        if sp.allow_ffi {
+            out.push(", allow_ffi: true")
+        }
+        if sp.allow_callbacks.len() > 0u64 {
+            let quoted: Vec<str> = []
+            for cb in sp.allow_callbacks.view_of() { quoted.push("\"${cb}\"") }
+            out.push(", allow_callbacks: [${std.text.join(quoted, ", ")}]")
+        }
+        out.push(" }\n")
+    }
+    out.push("    ]\n}\n")
+    out
+}
+
+@derive(std.Json)
+priv struct CiCleanRoomAuthorityItem {
+    name: str,
+    direct: bool,
+    test_only: bool,
+    reason: str = "",
+    via: Vec<str> = [],
+    caps: Vec<str> = [],
+    allow_ffi: bool = false,
+    allow_callbacks: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CiCleanRoomAuthorityError {
+    code: str,
+    required: Vec<CiCleanRoomAuthorityItem>,
+}
+
+@derive(std.Json)
+priv struct CiCleanRoomPkgInfo {
+    ok: bool,
+    command: str,
+    name: str,
+    caps: Vec<str>,
+    allow_ffi: bool,
+}
+
+/// Parses structured `PkgAuthorityErrJson` emitted by `blood --json pkg update` (exit 3) via
+/// `@derive(std.Json)` + `std.json.decode`. Accepts only direct, non-test, non-escalated items
+/// for known publishable packages (failing closed on any transitive `Grant`, test escalation,
+/// unknown/duplicate package, unsafe manifest identifier, or non-`authority_required` response).
+/// `blood`'s own `pkg_decode` remains the single validator of manifest caps, FFI, and callbacks.
+priv fn ci_clean_room_parse_authority_json(
+    json_text: str,
+    known_names: [str],
+) -> Result<Vec<CiCleanRoomPkgSpec>, str> {
+    let parsed: Result<CiCleanRoomAuthorityError, str> = try {
+        .Ok(std.json.decode<CiCleanRoomAuthorityError>(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid authority JSON from `blood --json pkg update`"),
+    }
+    let err: CiCleanRoomAuthorityError = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if err.code != "authority_required" {
+        return .Err("unexpected pkg update JSON code '${err.code}'")
+    }
+    if err.required.len() == 0u64 {
+        return .Err("empty 'required' array in authority JSON")
+    }
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<CiCleanRoomPkgSpec> = []
+    for item in err.required {
+        if !item.direct {
+            return .Err("transitive authority item '${item.name}' is not allowed in all-pkgs clean-room")
+        }
+        if item.test_only {
+            return .Err("test-only authority item '${item.name}' is not allowed in all-pkgs clean-room")
+        }
+        if item.reason.len > 0u64 {
+            return .Err("unexpected authority reason '${item.reason}' for '${item.name}'")
+        }
+        if item.via.len() > 0u64 {
+            return .Err("unexpected transitive 'via' chain for '${item.name}'")
+        }
+        if !ci_vec_contains(known_names, item.name) {
+            return .Err("unknown package '${item.name}' in authority JSON")
+        }
+        if !seen.insert(item.name.clone()) {
+            return .Err("duplicate package '${item.name}' in authority JSON")
+        }
+        for c in item.caps.view_of() {
+            if !ci_clean_room_safe_ident(c) { return .Err("${item.name}: unsafe identifier in 'caps'") }
+        }
+        for cb in item.allow_callbacks.view_of() {
+            if !ci_clean_room_safe_ident(cb) { return .Err("${item.name}: unsafe identifier in 'allow_callbacks'") }
+        }
+        out.push(CiCleanRoomPkgSpec {
+            name: item.name.clone(),
+            deps: [],
+            caps: item.caps.clone(),
+            allow_ffi: item.allow_ffi,
+            allow_callbacks: item.allow_callbacks.clone(),
+        })
+    }
+    .Ok(out)
+}
+
+/// Decodes `blood --json pkg info <name>` output from the staged `mirror` workspace (no
+/// `package.lock`), returning that workspace member's own declared `(manifest.caps, has_ffi)`.
+/// Used to verify that `PkgAuthorityItemJson.caps` and `allow_ffi` (which `pkg_edge_authority`
+/// unions from incoming sibling `Dep` edges) never widen a package's own `caps` ceiling or grant
+/// `allow_ffi: true` (and seed `ffi_pkgs`) for a package that declares no `ffi:` block of its own.
+priv fn ci_clean_room_parse_pkg_info(json_text: str, expected_name: str) -> Result<(Vec<str>, bool), str> {
+    let parsed: Result<CiCleanRoomPkgInfo, str> = try {
+        .Ok(std.json.decode<CiCleanRoomPkgInfo>(json_text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON from `blood --json pkg info ${expected_name}`"),
+    }
+    let info: CiCleanRoomPkgInfo = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !info.ok || info.command != "info" || info.name != expected_name {
+        return .Err("unexpected `blood --json pkg info` response for '${expected_name}'")
+    }
+    for c in info.caps.view_of() {
+        if !ci_clean_room_safe_ident(c) { return .Err("${expected_name}: unsafe identifier in `pkg info` caps") }
+    }
+    .Ok((info.caps, info.allow_ffi))
+}
+
+/// Promotes allowlisted pure-Blood `extern service` wrappers (`CI_CLEAN_ROOM_FFI_WRAPPER_PKGS`)
+/// to `allow_ffi: true` when they directly depend on a package in `ffi_pkgs` (does not widen any
+/// host capability and never seeds `ffi_pkgs` for 2-hop callers).
+priv fn ci_clean_room_propagate_wrapper_ffi(mut specs: Vec<CiCleanRoomPkgSpec>, ffi_pkgs: Set<str>) {
+    if ffi_pkgs.len() == 0u64 { return }
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if !specs[i].allow_ffi && ci_vec_contains(CI_CLEAN_ROOM_FFI_WRAPPER_PKGS, specs[i].name) {
+            for dep_name in specs[i].deps.view_of() {
+                if ffi_pkgs.contains(dep_name) {
+                    specs[i].allow_ffi = true
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Locks and `blood check`s every publishable `pkg/**` package as a fetched external `.Blood`
+/// dependency in `<tmp>/all-pkgs`. `blood --json pkg update` computes required authority entries
+/// via `pkg_decode` (returning exit 3 `PkgAuthorityErrJson`); because `pkg_cli_collect_authority`
+/// unions incoming sibling `Dep.caps` and direct-root child/grandchild caps onto direct root
+/// entries, every non-empty `required[].caps`, `allow_callbacks`, and `allow_ffi == true` is
+/// cross-checked against `blood --json pkg info` in `mirror` (which reports each workspace
+/// member's own `manifest.caps ?? []` and `manifest.ffi is .Some`). `ffi_pkgs` is seeded strictly
+/// from packages with `manifest.ffi is .Some`; `allow_ffi: true` on a `!declared_ffi` package is
+/// accepted only if 1-hop `ci_clean_room_propagate_wrapper_ffi` promotes it (allowlisted in
+/// `CI_CLEAN_ROOM_FFI_WRAPPER_PKGS`, never seeding callers).
+/// `blood check` then enforces `provide_external_needs_ok` under `locked_cache`'s external policy.
+priv fn ci_clean_room_run_all_pkgs_check(
+    blood_bin: str,
+    mirror: str,
+    manifests: [(str, str)],
+    all_pkgs_dir: str,
+    env: [str],
+) -> Result<u64, (u8, str)> needs { std.sys.Fs, std.sys.Process } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let specs: Vec<CiCleanRoomPkgSpec> = match ci_clean_room_publishable_specs(manifests) {
+        .Ok(s) => s,
+        .Err(e) => return .Err((1u8, "all-pkgs discovery failed: ${e}")),
+    }
+    let mk: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(all_pkgs_dir)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed creating all-pkgs dir ${path}: ${kind}"),
+    }
+    if mk is .Err(e) { return .Err((2u8, e)) }
+    let main_path: str = std.path.join_in(flavor, all_pkgs_dir, "main.blood")
+    if release_write(main_path, "namespace clean_room_all_pkgs;\n\npub fn main() {\n}\n") is .Err(e) {
+        return .Err((2u8, e))
+    }
+    let manifest_path: str = std.path.join_in(flavor, all_pkgs_dir, "package.blood")
+    if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
+        return .Err((2u8, e))
+    }
+    let upd1: CiRun = ci_exec(blood_bin, ["--json", "pkg", "update"], all_pkgs_dir, .Some(env))
+    if !upd1.spawned {
+        return .Err((2u8, "all-pkgs `blood --json pkg update` failed to spawn: ${ci_first_output(upd1.stderr, upd1.stdout)}"))
+    }
+    if upd1.code != 0u64 {
+        if upd1.code != 3u64 {
+            let detail: str = ci_first_output(upd1.stderr, upd1.stdout)
+            return .Err((1u8, "all-pkgs `blood --json pkg update` failed (exit=${upd1.code}): ${detail}"))
+        }
+        let known: Vec<str> = []
+        for sp in specs.view_of() { known.push(sp.name.clone()) }
+        let updates: Vec<CiCleanRoomPkgSpec> = match ci_clean_room_parse_authority_json(upd1.stdout, known.view_of()) {
+            .Ok(u) => u,
+            .Err(e) => {
+                let detail: str = ci_first_output(upd1.stderr, upd1.stdout)
+                return .Err((1u8, "all-pkgs authority check failed (${e}): ${detail}"))
+            },
+        }
+        let ffi_pkgs: Set<str> = Set.new<str>()
+        let deferred_ffi: Vec<str> = []
+        for up in updates {
+            let declared_ffi: bool = false
+            if up.caps.len() > 0u64 || up.allow_ffi || up.allow_callbacks.len() > 0u64 {
+                let info_run: CiRun = ci_exec(blood_bin, ["--json", "pkg", "info", up.name.clone()], mirror, .Some(env))
+                if !info_run.spawned || info_run.code != 0u64 {
+                    let detail: str = ci_first_output(info_run.stderr, info_run.stdout)
+                    return .Err((if info_run.spawned { 1u8 } else { 2u8 }, "all-pkgs `blood --json pkg info ${up.name}` failed (exit=${info_run.code}): ${detail}"))
+                }
+                let (declared_caps, pkg_ffi): (Vec<str>, bool) = match ci_clean_room_parse_pkg_info(info_run.stdout, up.name) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err((1u8, "all-pkgs authority check failed (${e})")),
+                }
+                declared_ffi = pkg_ffi
+                for cap in up.caps.view_of() {
+                    if !ci_vec_contains(declared_caps.view_of(), cap) {
+                        return .Err((1u8, "all-pkgs authority check failed: package '${up.name}' received cap '.${cap}' not declared in its own manifest caps"))
+                    }
+                }
+                if up.allow_callbacks.len() > 0u64 && !declared_ffi {
+                    return .Err((1u8, "all-pkgs authority check failed: package '${up.name}' received 'allow_callbacks' without declaring an 'ffi:' block in its own manifest"))
+                }
+            }
+            let seed_ffi: bool = up.allow_ffi && declared_ffi
+            if seed_ffi {
+                let _ = ffi_pkgs.insert(up.name.clone())
+            } else if up.allow_ffi {
+                deferred_ffi.push(up.name.clone())
+            }
+            let i: u64 = 0u64
+            while i < specs.len() {
+                if specs[i].name == up.name {
+                    specs[i].caps = up.caps.clone()
+                    specs[i].allow_ffi = seed_ffi
+                    specs[i].allow_callbacks = up.allow_callbacks.clone()
+                    break
+                }
+                i += 1u64
+            }
+        }
+        ci_clean_room_propagate_wrapper_ffi(mut specs, ffi_pkgs)
+        for name in deferred_ffi.view_of() {
+            let promoted: bool = false
+            for sp in specs.view_of() {
+                if sp.name == name {
+                    promoted = sp.allow_ffi
+                    break
+                }
+            }
+            if !promoted {
+                return .Err((1u8, "all-pkgs authority check failed: package '${name}' received 'allow_ffi: true' without declaring an 'ffi:' block or being an allowlisted direct FFI wrapper"))
+            }
+        }
+        if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
+            return .Err((2u8, e))
+        }
+        let upd2: CiRun = ci_exec(blood_bin, ["--json", "pkg", "update"], all_pkgs_dir, .Some(env))
+        if !upd2.spawned || upd2.code != 0u64 {
+            let detail: str = ci_first_output(upd2.stderr, upd2.stdout)
+            return .Err((if upd2.spawned { 1u8 } else { 2u8 }, "all-pkgs `blood --json pkg update` failed after manifest sync (exit=${upd2.code}): ${detail}"))
+        }
+    }
+    let chk: CiRun = ci_exec(blood_bin, ["check"], all_pkgs_dir, .Some(env))
+    if !chk.spawned || chk.code != 0u64 {
+        let detail: str = ci_first_output(chk.stderr, chk.stdout)
+        return .Err((if chk.spawned { 1u8 } else { 2u8 }, "all-pkgs external-dep `blood check` failed (exit=${chk.code}):\n${detail}"))
+    }
+    .Ok(specs.len())
+}
+
+/// Runs `bdev ci clean-room`.
+pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let blood_opt: Option<str> = .None
+    let std_store_opt: Option<str> = .None
+    let root: str = "."
+    let pkgs_opt: Option<str> = .None
+    let linker: str = "default"
+    let all_pkgs_mode: CiCleanRoomAllPkgsMode = .Auto
+    let keep_temp: bool = false
+    let i: u64 = 0u64
+    while i < args.len {
+        let tok: str = args[i]
+        if tok == "-h" || tok == "--help" { return ci_write_out(CI_CLEAN_ROOM_USAGE) }
+        if tok == "--blood" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci clean-room: --blood requires a value"); return 2u8 }
+            blood_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--blood") is .Some(v) {
+            blood_opt = .Some(v)
+            i += 1u64
+        } else if tok == "--std-store" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci clean-room: --std-store requires a value"); return 2u8 }
+            std_store_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--std-store") is .Some(v) {
+            std_store_opt = .Some(v)
+            i += 1u64
+        } else if tok == "--root" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci clean-room: --root requires a value"); return 2u8 }
+            root = args[i + 1u64].clone()
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--root") is .Some(v) {
+            root = v
+            i += 1u64
+        } else if tok == "--pkgs" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci clean-room: --pkgs requires a value"); return 2u8 }
+            pkgs_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--pkgs") is .Some(v) {
+            pkgs_opt = .Some(v)
+            i += 1u64
+        } else if tok == "--linker" {
+            if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci clean-room: --linker requires a value"); return 2u8 }
+            linker = args[i + 1u64].clone()
+            i += 2u64
+        } else if ci_split_flag_eq(tok, "--linker") is .Some(v) {
+            linker = v
+            i += 1u64
+        } else if tok == "--check-all-pkgs" {
+            if all_pkgs_mode == .Never {
+                std.sys.Stdio.eprintln("blood-dev ci clean-room: --check-all-pkgs conflicts with --no-check-all-pkgs")
+                return 2u8
+            }
+            all_pkgs_mode = .Always
+            i += 1u64
+        } else if tok == "--no-check-all-pkgs" {
+            if all_pkgs_mode == .Always {
+                std.sys.Stdio.eprintln("blood-dev ci clean-room: --no-check-all-pkgs conflicts with --check-all-pkgs")
+                return 2u8
+            }
+            all_pkgs_mode = .Never
+            i += 1u64
+        } else if tok == "--keep-temp" {
+            keep_temp = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: unknown argument '${tok}'")
+            return 2u8
+        }
+    }
+    let blood_raw: str = match blood_opt {
+        .Some(b) => b,
+        .None => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: --blood is required")
+            return 2u8
+        },
+    }
+    if ci_clean_room_check_linker_host(linker, std.os.linux()) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return 2u8
+    }
+    let pkgs: Vec<str> = match pkgs_opt {
+        .Some(spec) => {
+            let list: Vec<str> = []
+            for part in spec.split(",") {
+                let p: str = std.text.trim(part)
+                if p.len == 0u64 {
+                    std.sys.Stdio.eprintln("blood-dev ci clean-room: --pkgs contains an empty entry")
+                    return 2u8
+                }
+                if !ci_clean_room_valid_pkg_name(p) {
+                    std.sys.Stdio.eprintln("blood-dev ci clean-room: invalid package name '${p}' (expected [a-z][a-z0-9_.]*)")
+                    return 2u8
+                }
+                list.push(p)
+            }
+            if list.len() == 0u64 {
+                std.sys.Stdio.eprintln("blood-dev ci clean-room: --pkgs must list at least one package")
+                return 2u8
+            }
+            list
+        },
+        .None => ci_clean_room_default_pkgs(),
+    }
+    let main_src: str = match ci_clean_room_main_source(pkgs.view_of()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+            return 2u8
+        },
+    }
+
+    let blood_bin: str = match ci_resolve_tool_bin(blood_raw) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+            return 2u8
+        },
+    }
+    let root_abs: str = match ci_resolve_canonical(root) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+            return 2u8
+        },
+    }
+    let ver_env: Vec<str> = env_with_overrides(
+        ["FORCE_COLOR", "CLICOLOR_FORCE"],
+        ["BLOOD_TOOLCHAIN", "NO_COLOR"],
+        ["local", "1"],
+    )
+    let ver_run: CiRun = ci_exec(blood_bin, ["--version"], ".", .Some(ver_env.view_of()))
+    if !ver_run.spawned || ver_run.code != 0u64 {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: failed to query blood --version: ${ci_first_output(ver_run.stderr, ver_run.stdout)}")
+        return 2u8
+    }
+    let version: str = match ci_clean_room_parse_version(ver_run.stdout) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: cannot parse version from '${std.text.trim(ver_run.stdout)}'")
+            return 2u8
+        },
+    }
+    let tag: str = "v${version}"
+
+    let tmp: str = match ci_make_temp_dir("bdev-clean-room") {
+        .Ok(d) => d,
+        .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}"); return 2u8 },
+    }
+    if ci_clean_room_validate_staging_dir(tmp) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let src_pkg: str = std.path.join_in(flavor, root_abs, "pkg")
+    let mirror: str = std.path.join_in(flavor, tmp, "mirror")
+    let mirror_pkg: str = std.path.join_in(flavor, mirror, "pkg")
+    let consumer: str = std.path.join_in(flavor, tmp, "consumer")
+    let bin_dir: str = std.path.join_in(flavor, tmp, "bin")
+    let home: str = std.path.join_in(flavor, tmp, "home")
+    let xdg: str = std.path.join_in(flavor, home, ".cache")
+    let mirror_url: str = match ci_clean_room_file_url(mirror) {
+        .Ok(u) => u,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+            return ci_clean_room_finish(tmp, keep_temp, 2u8)
+        },
+    }
+
+    let pkg_manifests: Vec<(str, str)> = []
+    let setup: Result<(), str> = try {
+        let active: Vec<std.sys.FileId> = []
+        ci_clean_room_copy_rec(src_pkg, mirror_pkg, "", false, 0u64, mut active, mut pkg_manifests)?
+        std.sys.Fs.make_dir_all(consumer)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(xdg)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed staging clean-room tree at ${path}: ${kind}"),
+    }
+    if setup is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+    if release_write(std.path.join_in(flavor, mirror, "workspace.blood"), "Workspace { members: [\"pkg/**\"] }\n") is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+    if ci_clean_room_init_mirror(mirror, tag) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+    let manifest: str = "Package {\n    name: \"consumer\"\n    version: \"0.1.0\"\n    entry: \"consumer.main\"\n}\n"
+    if release_write(std.path.join_in(flavor, consumer, "package.blood"), manifest) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+
+    let std_store_abs: Option<str> = match std_store_opt {
+        .Some(sd) => .Some(ci_resolve_abs(sd)),
+        .None => .None,
+    }
+    let bfd_wrapper_opt: Option<str> = .None
+    let bfd_stamp: Option<str> = .None
+    if linker == "ld.bfd" {
+        let (wrapper, stamp_path) = match ci_clean_room_setup_bfd(bin_dir) {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+                return ci_clean_room_finish(tmp, keep_temp, 2u8)
+            },
+        }
+        bfd_wrapper_opt = .Some(wrapper)
+        bfd_stamp = .Some(stamp_path)
+    }
+    let cache_dir: str = std.path.join_in(flavor, xdg, "blood")
+    let inherited: Vec<str> = std.sys.inherited_env()
+    let env: Vec<str> = ci_clean_room_build_env_from(
+        inherited.view_of(),
+        host_env_case(),
+        CiCleanRoomEnv {
+            home,
+            xdg,
+            cache_dir,
+            mirror_url,
+            std_store: std_store_abs,
+            bfd_wrapper: bfd_wrapper_opt,
+        },
+    )
+
+    for pkg in pkgs.view_of() {
+        let add_args: Vec<str> = ["pkg", "add"]
+        for extra in ci_clean_room_pkg_args(pkg) { add_args.push(extra.clone()) }
+        add_args.push("--")
+        add_args.push(pkg.clone())
+        let run: CiRun = ci_exec(blood_bin, add_args.view_of(), consumer, .Some(env.view_of()))
+        if !run.spawned || run.code != 0u64 {
+            std.sys.Stdio.eprintln("clean-room: `blood pkg add ${pkg}` failed (exit=${run.code})")
+            let detail: str = ci_first_output(run.stderr, run.stdout)
+            if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
+            return ci_clean_room_finish(tmp, keep_temp, if run.spawned { 1u8 } else { 2u8 })
+        }
+    }
+    if release_write(std.path.join_in(flavor, consumer, "main.blood"), main_src) is .Err(e) {
+        std.sys.Stdio.eprintln("blood-dev ci clean-room: ${e}")
+        return ci_clean_room_finish(tmp, keep_temp, 2u8)
+    }
+
+    let chk: CiRun = ci_exec(blood_bin, ["check"], consumer, .Some(env.view_of()))
+    if !chk.spawned || chk.code != 0u64 {
+        std.sys.Stdio.eprintln("clean-room: `blood check` failed (exit=${chk.code})")
+        let detail: str = ci_first_output(chk.stderr, chk.stdout)
+        if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
+        return ci_clean_room_finish(tmp, keep_temp, if chk.spawned { 1u8 } else { 2u8 })
+    }
+    let out_bin: str = ci_clean_room_out_bin(tmp, flavor)
+    let bld: CiRun = ci_exec(blood_bin, ["build", "--dev", "consumer.main", "-o", out_bin.clone()], consumer, .Some(env.view_of()))
+    if !bld.spawned || bld.code != 0u64 {
+        std.sys.Stdio.eprintln("clean-room: `blood build --dev` failed (exit=${bld.code})")
+        let detail: str = ci_first_output(bld.stderr, bld.stdout)
+        if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
+        return ci_clean_room_finish(tmp, keep_temp, if bld.spawned { 1u8 } else { 2u8 })
+    }
+    if linker == "ld.bfd" && ci_clean_room_has_ld_warning(bld.stderr) {
+        std.sys.Stdio.eprintln("clean-room: unexpected linker warning with --linker ld.bfd")
+        std.sys.Stdio.eprintln(std.text.trim(bld.stderr))
+        return ci_clean_room_finish(tmp, keep_temp, 1u8)
+    }
+    if bfd_stamp is .Some(sp) {
+        let stamped: bool = try { std.sys.Fs.exists(sp)? } catch { std.sys.IoError { .. } => false }
+        if !stamped {
+            std.sys.Stdio.eprintln("clean-room: --linker ld.bfd wrapper was not invoked during link")
+            return ci_clean_room_finish(tmp, keep_temp, 1u8)
+        }
+    }
+    let exec_bin: CiRun = ci_exec(out_bin, [], consumer, .Some(env.view_of()))
+    if !exec_bin.spawned || exec_bin.code != 0u64 {
+        std.sys.Stdio.eprintln("clean-room: compiled binary failed (exit=${exec_bin.code})")
+        let detail: str = ci_first_output(exec_bin.stderr, exec_bin.stdout)
+        if detail.len > 0u64 { std.sys.Stdio.eprintln(detail) }
+        return ci_clean_room_finish(tmp, keep_temp, if exec_bin.spawned { 1u8 } else { 2u8 })
+    }
+    let run_all_pkgs: bool = ci_clean_room_should_check_all(all_pkgs_mode, pkgs_opt is .Some(_), std.os.windows())
+    let joined: str = std.text.join(pkgs, ",")
+    if run_all_pkgs {
+        let all_pkgs_dir: str = std.path.join_in(flavor, tmp, "all-pkgs")
+        match ci_clean_room_run_all_pkgs_check(blood_bin, mirror, pkg_manifests.view_of(), all_pkgs_dir, env.view_of()) {
+            .Ok(checked_count) => {
+                let _ = ci_write_out("clean-room: ok (tag=${tag}, pkgs=${joined}, checked_all=${checked_count}, linker=${linker})\n")
+                return ci_clean_room_finish(tmp, keep_temp, 0u8)
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("clean-room: ${err.1}")
+                return ci_clean_room_finish(tmp, keep_temp, err.0)
+            },
+        }
+    }
+    let _ = ci_write_out("clean-room: ok (tag=${tag}, pkgs=${joined}, linker=${linker})\n")
+    ci_clean_room_finish(tmp, keep_temp, 0u8)
+}

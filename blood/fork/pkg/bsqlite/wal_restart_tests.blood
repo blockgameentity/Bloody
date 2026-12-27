@@ -1,0 +1,526 @@
+namespace bsqlite
+
+test "WAL restart: repeated PASSIVE and FULL checkpoints bound the log across writers" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/db", "/")?
+        defer Database.close(move peer)
+        let _ = writer.exec("PRAGMA wal_autocheckpoint=0")?
+        let update = "UPDATE t SET v=v+1 WHERE k=1"
+        let _ = writer.exec("PRAGMA wal_checkpoint(TRUNCATE); $update")?
+        let first = wc_read("/db-wal")?
+        let old = parse_wal_header(first.view_of())?
+        let frames = wal_pages(writer.session.pager)
+        assert frames > 0
+        for mode in ["PASSIVE", "FULL", "PASSIVE", "FULL"] {
+            let (busy, log, installed) = wc_checkpoint(mut peer, "PRAGMA wal_checkpoint($mode)")?
+            assert busy == 0 && log == frames.to_i64() && installed == log
+            let _ = writer.exec("BEGIN; UPDATE t SET v=-1; ROLLBACK")?
+            assert parse_wal_header(wc_read("/db-wal")?.view_of())? == old
+            let _ = writer.exec(update)?
+            let bytes = wc_read("/db-wal")?
+            let now = parse_wal_header(bytes.view_of())?
+            assert now.salt1 == old.salt1.wrapping_add(1)
+            assert now.checkpoint_seq == old.checkpoint_seq.wrapping_add(1)
+            assert bytes.len() == first.len()
+            let shm = wc_read("/db-shm")?
+            let index = inspect_index(shm.view_of())?
+            assert index.end.to_u64() == frames && index.salt1 == now.salt1 && index.salt2 == now.salt2
+            assert le32(shm.view_of(), GUARD_SHM_BACKFILL)? == 0
+            assert le32(shm.view_of(), GUARD_SHM_ATTEMPTED)? == 0
+            old = now
+        }
+        assert wc_int(mut peer, "SELECT sum(v) FROM t")? == 5
+    }
+}
+
+test "WAL restart: a reader at the backfilled end still pins the generation" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let writer = Database.open_writer("/db", "/")?
+        defer Database.close(move writer)
+        let reader = Database.open_writer("/db", "/")?
+        defer Database.close(move reader)
+        let _ = writer.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=1 WHERE k=1")?
+        let _ = reader.exec("BEGIN")?
+        let query = "SELECT sum(v) FROM t"
+        assert wc_int(mut reader, query)? == 1
+        let cp = "PRAGMA wal_checkpoint(PASSIVE)"
+        let (busy, log, installed) = wc_checkpoint(mut writer, cp)?
+        assert busy == 0 && installed == log && log > 0
+        let before = wc_read("/db-wal")?
+        let update = "UPDATE t SET v=v+1 WHERE k=1"
+        let _ = writer.exec(update)?
+        assert ww_file_is("/db-wal", 0, before.view_of())?
+        let (_, end, partial) = wc_checkpoint(mut writer, cp)?
+        assert partial == log && end > log
+        assert wc_int(mut reader, query)? == 1
+        let _ = reader.exec("ROLLBACK")?
+        let _ = writer.exec(update)?
+        assert wal_pages(writer.session.pager) > end.to_u64()
+        let _ = writer.exec("$cp; $update")?
+        assert wal_pages(writer.session.pager) < end.to_u64()
+        assert wc_int(mut reader, query)? == 4
+    }
+}
+
+test "WAL restart: a busy checkpoint lock allows an immediate append" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA busy_timeout=5000; PRAGMA wal_autocheckpoint=0")?
+        let (_, log, installed) = wc_checkpoint(mut db, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert log > 0 && installed == log
+        let before = wc_read("/db-wal")?
+        let shm = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move shm)
+        assert guard_try_lock(shm, .RangeExclusive { start: GUARD_WAL_CKPT_LOCK, len: 1 })?
+        let start = std.perf.now_ns()
+        let _ = db.exec("UPDATE t SET v=1 WHERE k=1")?
+        assert std.perf.now_ns() - start < 1_000_000_000
+        assert wal_pages(db.session.pager) > log.to_u64()
+        assert ww_file_is("/db-wal", 0, before.view_of())?
+    }
+}
+
+test "WAL restart: a slot zero reader permits restart but blocks truncation" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0")?
+        let (_, log, installed) = wc_checkpoint(mut db, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert log > 0 && installed == log
+        let before = parse_wal_header(wc_read("/db-wal")?.view_of())?
+        let shm = std.sys.Fs.open("/db-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move shm)
+        assert guard_try_lock(shm, .RangeShared { start: GUARD_WAL_READ_LOCK, len: 1 })?
+        assert !(try_truncate_after_passive(mut db.session.pager)?)
+        let _ = db.exec("UPDATE t SET v=1 WHERE k=1")?
+        let after = parse_wal_header(wc_read("/db-wal")?.view_of())?
+        assert after.salt1 == before.salt1.wrapping_add(1)
+        assert wal_pages(db.session.pager) < log.to_u64()
+    }
+}
+
+/// A peer with synchronous=OFF can publish nBackfill while main is volatile.
+priv fn publish_volatile_backfill(mut p: Pager) -> u32 needs { std.sys.Fs } fails { Error } {
+    let log = ww_log(p)?
+    assert log.handoff is .Adopted
+    let .Some(gen) = log.generation else { fail .Corrupt }
+    let frames = log.committed.frames
+    assert frames > 0
+    let buf = std.bytes.Bytes.new()
+    ww_backfill_safe(mut p, log, gen, 0, frames, mut buf)?
+    write_shm_u32(p, GUARD_SHM_BACKFILL, frames)?
+    gen.header.salt1
+}
+
+test "WAL restart: an adopted writer drains a foreign backfill before retiring the log" {
+    if !shared_wal_supported() { return }
+    for prefix in ["", "PRAGMA wal_checkpoint(RESTART);", "PRAGMA wal_checkpoint(TRUNCATE);"] {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            wc_seed("/db", "/")?
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA wal_autocheckpoint=0")?
+                let _ = db.exec("CREATE TABLE other(v INT); PRAGMA wal_checkpoint(TRUNCATE); UPDATE t SET v=7 WHERE k=1")?
+                let salt = publish_volatile_backfill(mut db.session.pager)?
+                // Write a different page so the new WAL cannot repair a lost backfill.
+                let _ = db.exec("$prefix INSERT INTO other VALUES(9)")?
+                let after = parse_wal_header(wc_read("/db-wal")?.view_of())?
+                assert after.salt1 == salt.wrapping_add(1)
+            }
+            dr_crash_drop_all()
+            let reopened = Database.open("/db")?
+            defer Database.close(move reopened)
+            assert wc_int(mut reopened, "SELECT v FROM t WHERE k=1")? == 7
+            assert wc_int(mut reopened, "SELECT v FROM other")? == 9
+            assert wc_integrity_ok(mut reopened)?
+        }
+    }
+}
+
+test "WAL restart: exclusive checkpoint re-copies volatile peer backfill after sync EIO" {
+    if !shared_wal_supported() { return }
+    let saw_eio = false
+    let saw_main_sync_eio = false
+    let saw_ok = false
+    for k in 1u64..12u64 {
+        provide { TraceDisk, std.sys.SimFs } {
+            wc_seed("/db", "/")?
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE); UPDATE t SET v=7 WHERE k=1")?
+                let _ = publish_volatile_backfill(mut db.session.pager)?
+                // Shared FULL records installed=.Through with restart=.Continuing without draining main.
+                let _ = db.exec("PRAGMA wal_checkpoint(FULL); PRAGMA locking_mode=EXCLUSIVE")?
+                let .Wal(before) = db.session.pager.snap.base else { fail Error.Corrupt }
+                assert before.installed is .Through && before.restart is .Continuing
+                let t0 = trace_lines()?.len()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, drop_dirty_on_sync_eio: true })
+                let res = try db.exec("PRAGMA wal_checkpoint(PASSIVE)")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let lines = trace_lines()?
+                let tail = lines.view_of()[t0..lines.len()]
+                if res is .Err(.Io) {
+                    saw_eio = true
+                    if lp_first(tail, "EIO sync /db") < tail.len() {
+                        assert !db.is_poisoned()
+                        saw_main_sync_eio = true
+                    }
+                    if !db.is_poisoned() {
+                        let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+                    }
+                } else {
+                    assert res is .Ok
+                    saw_ok = true
+                }
+            }
+            dr_crash_drop_all()
+            let reopened = Database.open("/db")?
+            defer Database.close(move reopened)
+            assert wc_int(mut reopened, "SELECT v FROM t WHERE k=1")? == 7
+            assert wc_integrity_ok(mut reopened)?
+        }
+    }
+    assert saw_eio && saw_main_sync_eio && saw_ok
+}
+
+test "WAL restart: power loss after a FULL commit preserves main and the new generation" {
+    for seed in 0..6 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            wc_seed("/db", "/")?
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON")?
+                let _ = db.exec("UPDATE t SET v=7 WHERE k=1; PRAGMA wal_checkpoint(FULL)")?
+                let before = wal_pages(db.session.pager)
+                let _ = db.exec("UPDATE t SET v=9 WHERE k=2")?
+                let after = wal_pages(db.session.pager)
+                assert after > 0 && after < before
+            }
+            std.sim.Disk.crash(seed)
+            let reopened = Database.open("/db")?
+            defer Database.close(move reopened)
+            assert wc_int(mut reopened, "SELECT sum(v) FROM t")? == 16
+            assert wc_integrity_ok(mut reopened)?
+        }
+    }
+}
+
+test "WAL restart: stock SQLite can checkpoint before a restart and read the new frames" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        wc_seed(path, dir)?
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA wal_autocheckpoint=0; UPDATE t SET v=7 WHERE k=1")?
+        let frames = wal_pages(db.session.pager)
+        assert b8_stock(path, "PRAGMA wal_checkpoint(PASSIVE)")? == "0\t$frames\t$frames\n"
+        let _ = db.exec("UPDATE t SET v=9 WHERE k=2")?
+        assert wal_pages(db.session.pager) < frames
+        assert b8_stock(path, "SELECT sum(v) FROM t; PRAGMA integrity_check;")? == "16\nok\n"
+    }
+}
+
+priv fn wal_close_run_script(path: str, out_path: str, sql: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(out_path, .Truncate)?
+    let raw = std.os.into_raw(move fd)
+    let ran = try execute_script(path, sql, false, raw)
+    std.sys.close_quiet(std.os.from_raw(raw))
+    let _ = ran?
+    let bytes = std.sys.Fs.read(out_path)?
+    std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+test "wal close: last writable close checkpoints into main and removes -wal and -shm" {
+    provide { std.sys.MemFs } {
+        // Exact #2854 flow via execute_script: WAL commit, close, copy only main.
+        assert wal_close_run_script("/shop.db", "/out", "PRAGMA journal_mode=WAL; CREATE TABLE fruit(name TEXT); INSERT INTO fruit VALUES('apple');")? == "wal\n"
+        assert !std.sys.Fs.exists("/shop.db-wal")?
+        assert !std.sys.Fs.exists("/shop.db-shm")?
+        let main = std.sys.Fs.read("/shop.db")?
+        assert main.len() >= 8192 && main[18] == 2 && main[19] == 2
+        std.sys.Fs.write("/copy.db", main)?
+        assert wal_close_run_script("/copy.db", "/out", "SELECT name FROM fruit")? == "apple\n"
+
+        // Database.open_rw / Database.close also removes sidecars, including after
+        // aborting an open uncommitted transaction while keeping committed rows.
+        {
+            let db = Database.open_rw("/rw.db")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(10); BEGIN; INSERT INTO t VALUES(99)")?
+        }
+        assert !std.sys.Fs.exists("/rw.db-wal")?
+        assert !std.sys.Fs.exists("/rw.db-shm")?
+        std.sys.Fs.write("/rw-copy.db", std.sys.Fs.read("/rw.db")?)?
+        assert wal_close_run_script("/rw-copy.db", "/out", "SELECT x FROM t")? == "10\n"
+
+        // Enabling WAL with no writes removes -shm without creating -wal.
+        {
+            let db = Database.open_rw("/empty-wal.db")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+        }
+        assert !std.sys.Fs.exists("/empty-wal.db-wal")?
+        assert !std.sys.Fs.exists("/empty-wal.db-shm")?
+        let em = std.sys.Fs.read("/empty-wal.db")?
+        assert em.len() == 4096 && em[18] == 2 && em[19] == 2
+
+        // Already-checkpointed logs (TRUNCATE, RESTART, FULL) also remove sidecars on close.
+        for mode in ["TRUNCATE", "RESTART", "FULL"] {
+            let p = "/ckpt-$mode.db"
+            {
+                let db = Database.open_rw(p)?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(5); PRAGMA wal_checkpoint($mode)")?
+            }
+            assert !std.sys.Fs.exists("$p-wal")?
+            assert !std.sys.Fs.exists("$p-shm")?
+            assert wal_close_run_script(p, "/out", "SELECT x FROM t")? == "5\n"
+        }
+
+        // locking_mode=EXCLUSIVE checkpoints and removes sidecars on close.
+        {
+            let db = Database.open_rw("/excl.db")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(42)")?
+        }
+        assert !std.sys.Fs.exists("/excl.db-wal")?
+        assert !std.sys.Fs.exists("/excl.db-shm")?
+        std.sys.Fs.write("/excl-copy.db", std.sys.Fs.read("/excl.db")?)?
+        assert wal_close_run_script("/excl-copy.db", "/out", "SELECT x FROM t")? == "42\n"
+    }
+    if shared_wal_supported() {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-wal-close")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir/shop.db"
+            {
+                let db = Database.open_rw(path)?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE fruit(name TEXT); INSERT INTO fruit VALUES('pear')")?
+            }
+            assert !std.sys.Fs.exists("$path-wal")?
+            assert !std.sys.Fs.exists("$path-shm")?
+            let copy = "$dir/copy.db"
+            std.sys.Fs.write(copy, std.sys.Fs.read(path)?)?
+            assert wal_close_run_script(copy, "$dir/out", "SELECT name FROM fruit")? == "pear\n"
+            assert !std.sys.Fs.exists("$copy-wal")?
+            if b8_has_stock() {
+                let sql = "SELECT name FROM fruit; PRAGMA integrity_check;"
+                assert b8_stock(copy, sql)? == "pear\nok\n"
+            }
+        }
+    }
+}
+
+/// Open `w1`, enable WAL, open `w2` before `-wal` exists, commit via `w1`, and
+/// close `w1` on return while keeping `w2` alive.
+priv fn wal_close_pair_close_first(path: str, scratch: str) -> (Database, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w1 = Database.open_writer(path, scratch)?
+    defer Database.close(move w1)
+    let _ = w1.exec("PRAGMA journal_mode=WAL")?
+    let w2 = Database.open_writer(path, scratch)?
+    errdefer Database.close(move w2)
+    if !(w2.session.pager.files.wal is .None) { fail Error.Corrupt }
+    let _ = w1.exec("CREATE TABLE t(x INT); INSERT INTO t VALUES(1),(2)")?
+    let wal_before = std.sys.Fs.read("$path-wal")?
+    if wal_before.len() <= WAL_HEADER_LEN { fail Error.Corrupt }
+    (move w2, wal_before)
+}
+
+/// Commit a WAL row via a writer, open a read-only connection, and close the
+/// writer on return while keeping the reader alive.
+priv fn wal_close_writer_under_reader(path: str) -> (Database, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w = Database.open_writer(path, "/")?
+    defer Database.close(move w)
+    let _ = w.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(7)")?
+    let r = Database.open(path)?
+    errdefer Database.close(move r)
+    let wal_bytes = std.sys.Fs.read("$path-wal")?
+    if wal_bytes.len() <= WAL_HEADER_LEN { fail Error.Corrupt }
+    (move r, wal_bytes)
+}
+
+/// Commit a WAL row, take a shared `-shm` byte lock at `lock_byte`, and close
+/// the writer on return while keeping the `-shm` lock descriptor alive.
+priv fn wal_close_writer_under_shm_lock(path: str, lock_byte: u64) -> (std.os.Fd, Vec<u8>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let w = Database.open_writer(path, "/")?
+    defer Database.close(move w)
+    let _ = w.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(8)")?
+    let saved_wal = std.sys.Fs.read("$path-wal")?
+    let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
+    errdefer std.sys.close_quiet(move shm_fd)
+    if !guard_try_lock(shm_fd, .RangeShared { start: lock_byte, len: 1 })? { fail Error.Busy }
+    (move shm_fd, saved_wal)
+}
+
+test "wal close: two open connections keep -wal until the last writable connection closes" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        {
+            let (w2, wal_before) = wal_close_pair_close_first("/db", "/")?
+            defer Database.close(move w2)
+            assert std.sys.Fs.exists("/db-wal")?
+            assert std.sys.Fs.exists("/db-shm")?
+            assert std.sys.Fs.read("/db-wal")?.len() == wal_before.len()
+            // Exiting the block closes w2 without reading/writing; it must still checkpoint w1's rows.
+        }
+        assert !std.sys.Fs.exists("/db-wal")?
+        assert !std.sys.Fs.exists("/db-shm")?
+        std.sys.Fs.write("/copy.db", std.sys.Fs.read("/db")?)?
+        assert wal_close_run_script("/copy.db", "/out", "SELECT sum(x) FROM t")? == "3\n"
+    }
+}
+
+test "wal close: read-only connection and external -shm holder leave -wal intact" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        // 1. Writer closes while read-only connection is open; then reader closes.
+        let wal_bytes: Vec<u8> = []
+        {
+            let (r, saved) = wal_close_writer_under_reader("/ro.db")?
+            defer Database.close(move r)
+            wal_bytes = saved
+            assert std.sys.Fs.read("/ro.db-wal")? == wal_bytes
+        }
+        assert std.sys.Fs.read("/ro.db-wal")? == wal_bytes
+        // Opening a read-only script does not remove or checkpoint -wal either.
+        assert wal_close_run_script("/ro.db", "/out", "SELECT x FROM t")? == "7\n"
+        assert std.sys.Fs.read("/ro.db-wal")? == wal_bytes
+
+        // 2. External holder holding only shared DMS or read lock on -shm (no main lock) blocks wal_close.
+        for lock_byte in [GUARD_SQLITE_SHM_DMS, GUARD_WAL_READ_LOCK] {
+            let p = "/shm-${lock_byte}.db"
+            let (shm_fd, saved_wal) = wal_close_writer_under_shm_lock(p, lock_byte)?
+            defer std.sys.close_quiet(move shm_fd)
+            assert std.sys.Fs.exists("$p-shm")?
+            assert std.sys.Fs.read("$p-wal")? == saved_wal
+        }
+    }
+}
+
+test "wal close: renamed or replaced paths and poisoned pager leave -wal intact" {
+    provide { std.sys.MemFs } {
+        // 1. Renamed/replaced database before close never unlinks replacement sidecars.
+        {
+            let w3 = Database.open_writer("/ren.db", "/")?
+            defer Database.close(move w3)
+            let _ = w3.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(9)")?
+            std.sys.Fs.rename("/ren.db", "/ren-old.db")?
+            std.sys.Fs.write("/ren.db", [1u8, 2u8, 3u8])?
+            std.sys.Fs.write("/ren.db-wal", [4u8, 5u8])?
+            std.sys.Fs.write("/ren.db-shm", [6u8, 7u8])?
+        }
+        assert std.sys.Fs.read("/ren.db")? == [1u8, 2u8, 3u8]
+        assert std.sys.Fs.read("/ren.db-wal")? == [4u8, 5u8]
+        assert std.sys.Fs.read("/ren.db-shm")? == [6u8, 7u8]
+
+        // 2. Replaced -wal alone (with main and -shm untouched) is never unlinked.
+        {
+            let w4 = Database.open_writer("/renw.db", "/")?
+            defer Database.close(move w4)
+            let _ = w4.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(11)")?
+            std.sys.Fs.rename("/renw.db-wal", "/renw-old.db-wal")?
+            std.sys.Fs.write("/renw.db-wal", [9u8, 8u8, 7u8])?
+        }
+        assert std.sys.Fs.read("/renw.db-wal")? == [9u8, 8u8, 7u8]
+
+        // 3. A poisoned pager skips wal_close and leaves -wal intact for recovery.
+        let saved_poison: Vec<u8> = []
+        {
+            let wp = Database.open_writer("/poison.db", "/")?
+            defer Database.close(move wp)
+            let _ = wp.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(13)")?
+            saved_poison = std.sys.Fs.read("/poison.db-wal")?
+            wp.session.pager.phase = .Poisoned
+        }
+        assert std.sys.Fs.read("/poison.db-wal")? == saved_poison
+    }
+}
+
+test "wal close: failed checkpoint on disk full leaves -wal and committed rows intact" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        {
+            let w = Database.open_writer("/full.db", "/")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x TEXT); INSERT INTO t VALUES(hex(zeroblob(40000)))")?
+            let used = std.sys.Fs.stat("/full.db")?.len + std.sys.Fs.stat("/full.db-wal")?.len +
+                (if std.sys.Fs.exists("/full.db-shm")? { std.sys.Fs.stat("/full.db-shm")?.len } else { 0u64 })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + 4096 })
+        }
+        assert std.sys.Fs.exists("/full.db-wal")?
+        assert std.sys.Fs.stat("/full.db-wal")?.len > WAL_HEADER_LEN
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert wal_close_run_script("/full.db", "/out", "SELECT length(x) FROM t")? == "80000\n"
+    }
+    // synchronous=NORMAL and OFF still drain -wal and main before unlinking on close.
+    for mode in ["NORMAL", "OFF"] {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            {
+                let w = Database.open_writer("/sync.db", "/")?
+                defer Database.close(move w)
+                let _ = w.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=$mode; CREATE TABLE t(x INT); INSERT INTO t VALUES(17),(25)")?
+            }
+            assert !std.sys.Fs.exists("/sync.db-wal")?
+            assert !std.sys.Fs.exists("/sync.db-shm")?
+            dr_crash_drop_all()
+            assert !std.sys.Fs.exists("/sync.db-wal")?
+            assert !std.sys.Fs.exists("/sync.db-shm")?
+            assert wal_close_run_script("/sync.db", "/out", "SELECT sum(x) FROM t")? == "42\n"
+        }
+    }
+}
+
+test "wal close: keep mode zeroes idle -shm headers and preserves rest of region" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let src = "/persist-src.db"
+        let p = "/persist-shm.db"
+        {
+            let s = Database.open_writer(src, "/")?
+            defer Database.close(move s)
+            let setup = "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(1)"
+            let _ = s.exec(setup)?
+            std.sys.Fs.write(p, std.sys.Fs.read(src)?)?
+            std.sys.Fs.write("$p-wal", std.sys.Fs.read("$src-wal")?)?
+            std.sys.Fs.write("$p-shm", std.sys.Fs.read("$src-shm")?)?
+        }
+        let before: Vec<u8> = []
+        {
+            let w = Database.open_writer(p, "/")?
+            defer close_database_with(move w, .Keep)
+            assert !w.session.pager.files.made_shm
+            before = std.sys.Fs.read("$p-shm")?
+            assert before.len() == GUARD_SHM_REGION
+            assert !wr_headers_zero(p)?
+            assert before[108] == 0xff
+            let _ = w.exec("PRAGMA locking_mode=EXCLUSIVE; UPDATE t SET x = 2")?
+        }
+        let after = std.sys.Fs.read("$p-shm")?
+        assert after.len() == GUARD_SHM_REGION
+        assert wr_headers_zero(p)?
+        let tail_before = before.view_of()[96..GUARD_SHM_REGION]
+        let tail_after = after.view_of()[96..GUARD_SHM_REGION]
+        assert tail_before.eq(tail_after)
+        assert wal_close_run_script(p, "/out", "SELECT x FROM t")? == "2\n"
+    }
+}

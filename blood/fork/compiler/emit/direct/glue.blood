@@ -1,0 +1,819 @@
+/// Receipt glue-index packing, bucket spec and support hashing, hit-glue `.k2g` prefetch
+/// merging, sealing, publishing, and parallel glue-bundle release for `direct.blood`.
+namespace blood.emit;
+
+/// The key a shard's receipt names its glue by: the digest of its packed index.
+priv fn emit_direct_glue_index_key(raw: [u8]) -> blood.Hash {
+    blood.digest("b2.shard.glue-index.v1", raw)
+}
+
+priv fn emit_direct_glue_pack_map(m: Map<str, str>, mut buf: Vec<u8>) {
+    let ks = compiler.sorted_text(m.keys_view()); bind.Pack.pack(ks.len(), mut buf.items)
+    for k in ks { if m.get_view(k) is Option.Some { value: v } { bind.Pack.pack(k, mut buf.items); bind.Pack.pack(v, mut buf.items) } }
+}
+
+/// Pack only the entries of `m` whose keys appear in `want`, in key order, byte-identical to
+/// [[emit_direct_glue_pack_map]] over the filtered map without cloning keys or values.
+priv fn emit_direct_glue_pack_subset(m: Map<str, str>, want: Set<str>, mut buf: Vec<u8>) {
+    if want.len() == 0u64 || m.len() == 0u64 {
+        bind.Pack.pack(0u64, mut buf.items)
+        return
+    }
+    let items = want.items_view()
+    let idxs: Vec<u64> = Vec.with_capacity(items.len())
+    for i: u64 in 0..items.len() {
+        if m.contains(items[i]) { idxs.push(i) }
+    }
+    idxs.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { items[a].cmp(items[b]) })
+    bind.Pack.pack(idxs.len(), mut buf.items)
+    for i in idxs {
+        if m.get_view(items[i]) is Option.Some { value: v } {
+            bind.Pack.pack(items[i], mut buf.items)
+            bind.Pack.pack(v, mut buf.items)
+        }
+    }
+}
+
+/// Digest of the support rows one glue bucket's IR actually holds, computed directly from its
+/// referenced symbol and type sets: the declarations and named types its own bodies name (matching
+/// the subset [[emit_glue_bucket_support]] selects for the emitter), plus every pooled attribute
+/// group ([[emit_assemble_one_glue_shard]] adds exactly those and nothing transitively). Hashing
+/// only them keeps a change to some other bucket's support rows out of this bucket's receipt key.
+priv fn emit_receipt_glue_support_digest_names(want_syms: Set<str>, want_types: Set<str>, sup_types: Map<str, str>, sup_decls: Map<str, str>, sup_attrs: Map<str, str>) -> blood.Hash {
+    let sup_buf: Vec<u8> = []
+    emit_direct_glue_pack_subset(sup_types, want_types, mut sup_buf)
+    emit_direct_glue_pack_subset(sup_decls, want_syms, mut sup_buf)
+    emit_direct_glue_pack_map(sup_attrs, mut sup_buf)
+    blood.digest("b2.shard.glue-support.v1", sup_buf.view_of())
+}
+
+/// Partition `glue_refs`'s entry indices into `EMIT_GLUE_SHARD_COUNT` buckets in one pass over
+/// `keys_view()`, without hash probes or cloning keys on the calling thread.
+priv fn emit_receipt_partition_glue_refs(glue_refs: Map<str, blood.Hash>) -> Vec<Vec<u64>> {
+    let keys = glue_refs.keys_view()
+    let bucket_cap = keys.len() / EMIT_GLUE_SHARD_COUNT.to_u64()
+    let buckets: Vec<Vec<u64>> = [Vec.with_capacity<u64>(bucket_cap) for _b: u64 in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]
+    for i: u64 in 0..keys.len() {
+        let gb = compiler.shard_index(keys[i], EMIT_GLUE_SHARD_COUNT)
+        buckets[gb.to_u64()].push(i)
+    }
+    buckets
+}
+
+/// The receipt key and the ordered bodies of every `GlueShard` bucket: the bodies pooled from the
+/// function shards (hits read back from their receipts, misses from the bucket jobs), the support
+/// rows those bodies name, and the target, emitter and locate mode that render them. Assembling
+/// the same inputs writes the same object, so the receipt's own object binding is what a hit
+/// trusts, and a glue bucket whose bodies did not change keeps its receipt.
+priv fn emit_receipt_glue_specs(specs: Vec<ShardSpec>, glue_refs: Map<str, blood.Hash>, defs: Map<str, compiler.IrGlueDef>, sup_types: Map<str, str>, sup_decls: Map<str, str>, sup_attrs: Map<str, str>, target: str, emitter: compiler.UnitEmitterId, locate: compiler.LocateMode) -> Map<u8, (blood.Hash, Vec<ParGlueRef>)> {
+    let glue_buckets: Vec<u8> = []
+    for spec in specs {
+        if spec.kind is ShardKind.GlueShard { bucket } { glue_buckets.push(bucket) }
+    }
+    if glue_buckets.len() == 0u64 { return Map.new<u8, (blood.Hash, Vec<ParGlueRef>)>() }
+    let buckets = emit_receipt_partition_glue_refs(glue_refs)
+    let prefix = obj_receipt_glue_prefix(target, emitter, locate)
+    if glue_buckets.len() == 1u64 {
+        let out = Map.with_capacity<u8, (blood.Hash, Vec<ParGlueRef>)>(1u64)
+        for bucket in glue_buckets {
+            out.insert(bucket, emit_receipt_glue_bucket_key(bucket, buckets, glue_refs, prefix, defs, sup_types, sup_decls, sup_attrs))
+        }
+        return out
+    }
+    // Each bucket's key reads only shared, read-only inputs: the buckets sort and key at once
+    // across `PoolTasks` and land in `specs` order, so a repeated bucket keeps the last answer.
+    let keyed = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(glue_buckets.view_of(), |bucket: u8| -> (blood.Hash, Vec<ParGlueRef>) {
+            emit_receipt_glue_bucket_key(bucket, buckets, glue_refs, prefix, defs, sup_types, sup_decls, sup_attrs)
+        })
+    }
+    let out = Map.with_capacity<u8, (blood.Hash, Vec<ParGlueRef>)>(glue_buckets.len())
+    let bi: u64 = 0u64
+    for one in move keyed {
+        if bi >= glue_buckets.len() { break }; out.insert(glue_buckets[bi], one); bi += 1u64
+    }
+    out
+}
+
+/// One glue bucket's receipt key and sorted refs ([[emit_receipt_glue_specs]]): the bucket's refs
+/// read from `glue_refs` and sorted ascending by `sym` (matching [[compiler.sorted_text]]), the
+/// support rows its own bodies name, and the build's shared prefix.
+priv fn emit_receipt_glue_bucket_key(
+    bucket: u8,
+    buckets: Vec<Vec<u64>>,
+    glue_refs: Map<str, blood.Hash>,
+    prefix: Vec<u8>,
+    defs: Map<str, compiler.IrGlueDef>,
+    sup_types: Map<str, str>,
+    sup_decls: Map<str, str>,
+    sup_attrs: Map<str, str>,
+) -> (blood.Hash, Vec<ParGlueRef>) {
+    let grefs: Vec<ParGlueRef> = if bucket.to_u32() < EMIT_GLUE_SHARD_COUNT {
+        let idxs = buckets[bucket.to_u64()]
+        let keys = glue_refs.keys_view()
+        let vals = glue_refs.values_view()
+        let out: Vec<ParGlueRef> = Vec.with_capacity(idxs.len())
+        for idx in idxs {
+            out.push(ParGlueRef { sym: keys[idx].clone(), def: vals[idx] })
+        }
+        out.sort_by(|a: ParGlueRef, b: ParGlueRef| -> std.Ordering { a.sym.cmp(b.sym) })
+        out
+    } else { [] }
+    let want_syms = Set.new<str>()
+    let want_types = Set.new<str>()
+    for r in grefs {
+        if defs.get_view(r.sym) is Option.Some { value: d } {
+            for s in d.used_syms { want_syms.insert_str_view(s); () }
+            for t in d.used_types { want_types.insert_str_view(t); () }
+        }
+    }
+    let support_digest = emit_receipt_glue_support_digest_names(want_syms, want_types, sup_types, sup_decls, sup_attrs)
+    let key = obj_receipt_glue_spec(prefix.view_of(), support_digest, bucket, grefs)
+    (key, grefs)
+}
+
+/// One bucket's glue bodies, in the cold assembler's symbol order, looked up by the refs that key
+/// the bucket: a ref whose body is missing is no partial glue at all, so the caller rebuilds cold.
+priv fn emit_receipt_glue_bucket_defs(mut defs: Map<str, compiler.IrGlueDef>, refs: Vec<ParGlueRef>) -> Option<Vec<compiler.IrGlueDef>> {
+    let out: Vec<compiler.IrGlueDef> = Vec.with_capacity(refs.len())
+    for r in refs {
+        let Option.Some { value: d } = defs.remove(r.sym) else { return Option.None }
+        out.push(move d)
+    }
+    Option.Some { value: out }
+}
+
+/// Outcome of validating one shard `(ParGlueRef, IrGlueDef)` pair against `glue_refs`.
+priv enum ReceiptGlueCheck {
+    Conflict
+    Seen
+    Fresh
+}
+
+/// Verify one `(r, def)` pair against `glue_refs` and its packed digest, recording a fresh
+/// symbol in `glue_refs` and reusing `pack_buf` across entries.
+priv fn emit_receipt_check_glue_def(
+    mut glue_refs: Map<str, blood.Hash>,
+    mut pack_buf: Vec<u8>,
+    r: ParGlueRef,
+    def: compiler.IrGlueDef,
+) -> ReceiptGlueCheck {
+    if r.sym != def.sym { return ReceiptGlueCheck.Conflict }
+    if glue_refs.lookup(r.sym) is Option.Some { value: prev } {
+        return if prev.eq(r.def) { ReceiptGlueCheck.Seen } else { ReceiptGlueCheck.Conflict }
+    }
+    pack_buf.clear()
+    bind.Pack.pack(def, mut pack_buf.items)
+    if !emit_glue_def_key(pack_buf.view_of()).eq(r.def) { return ReceiptGlueCheck.Conflict }
+    glue_refs.insert(r.sym.clone(), r.def)
+    ReceiptGlueCheck.Fresh
+}
+
+/// Move verified fresh glue bodies and record `support` into `pool`, mapping `BodyGap` to `false`.
+priv fn emit_receipt_commit_glue_fresh(
+    mut pool: GluePool,
+    move fresh: Vec<compiler.IrGlueDef>,
+    support: ParGlueSupport,
+) -> bool fails { EmitFault } {
+    try {
+        for def in move fresh { emit_pool_glue_def_owned(mut pool, move def)? }
+        emit_record_glue_support(mut pool, support)?
+        true
+    } catch {
+        EmitFault.BodyGap { .. } => false
+        err => fail err
+    }
+}
+
+/// Add one freshly lowered shard's hoisted glue to the pool the glue buckets are keyed and
+/// rendered from (a receipt hit goes through [[emit_receipt_merge_hit_glue]]). Two shards that
+/// hoist different bodies under one symbol, or one symbol whose body and support rows disagree,
+/// answer `false`: the caller rebuilds the whole program cold rather than link glue that no single
+/// build ever produced.
+///
+/// A shard's refs name its bodies by content (`emit_glue_refs`, one per body, in body order), so a
+/// body is verified against its ref the first time its symbol is pooled, and a later shard naming
+/// the same symbol under the same hash carries that same body: it is neither copied nor rendered
+/// to text again. Refs that do not line up with their bodies came from no build this compiler ran,
+/// so the caller rebuilds cold.
+priv fn emit_receipt_merge_glue(mut pool: GluePool, mut glue_refs: Map<str, blood.Hash>, defs: Vec<compiler.IrGlueDef>, refs: Vec<ParGlueRef>, support: ParGlueSupport) -> bool fails { EmitFault } {
+    if defs.len() != refs.len() { return false }
+    let pack_buf: Vec<u8> = []
+    let fresh: Vec<compiler.IrGlueDef> = []
+    for i: u64 in 0..refs.len() {
+        match emit_receipt_check_glue_def(mut glue_refs, mut pack_buf, refs[i], defs[i]) {
+            ReceiptGlueCheck.Conflict => return false
+            ReceiptGlueCheck.Seen => {}
+            ReceiptGlueCheck.Fresh => fresh.push(defs[i].clone())
+        }
+    }
+    emit_receipt_commit_glue_fresh(mut pool, move fresh, support)?
+}
+
+/// Like [[emit_receipt_merge_glue]], taking ownership of a freshly unpacked [[ObjShardGlue]] so
+/// unseen glue bodies move straight into `pool.defs` instead of cloning.
+priv fn emit_receipt_merge_glue_owned(mut pool: GluePool, mut glue_refs: Map<str, blood.Hash>, move g: ObjShardGlue) -> bool fails { EmitFault } {
+    let ObjShardGlue { refs, defs, support } = move g
+    if defs.len() != refs.len() { return false }
+    let pack_buf: Vec<u8> = []
+    let fresh: Vec<compiler.IrGlueDef> = []
+    let i: u64 = 0u64
+    for def in move defs {
+        let status = emit_receipt_check_glue_def(mut glue_refs, mut pack_buf, refs[i], def)
+        i += 1u64
+        match status {
+            ReceiptGlueCheck.Conflict => return false
+            ReceiptGlueCheck.Seen => {}
+            ReceiptGlueCheck.Fresh => fresh.push(move def)
+        }
+    }
+    emit_receipt_commit_glue_fresh(mut pool, move fresh, support)?
+}
+
+/// What pooling one receipt hit's glue found.
+priv enum ReceiptGlueMerge {
+    /// Every body is pooled (or was already, under the same key).
+    Pooled
+    /// The shard's glue bundle is missing or damaged: this shard is a miss.
+    Missing
+    /// The hit disagrees with glue already pooled: the whole program rebuilds cold.
+    Conflict
+}
+
+/// Distinct `.k2g` bundles read in one prefetch wave by [[emit_receipt_merge_hit_glues]],
+/// keeping peak RAM bounded while feeding `PoolTasks`.
+priv const EMIT_GLUE_READ_CHUNK: u64 = 32u64
+
+/// Merge every hitting function shard's glue bundle into `pool` and `glue_refs` in plan order,
+/// recording each verified bundle's `(key, path)` in `verified_glue`. Each distinct `.k2g` key
+/// is read and verified at most once, in bounded `EMIT_GLUE_READ_CHUNK` waves (across `PoolTasks`
+/// when `workers > 1` from `OBJ_RECEIPT_GLUE_READ_PAR_MIN` unique keys). A shard whose bundle is
+/// missing or corrupt becomes a miss (`ShardMissCause.Evicted`) appended to `miss_fn_idxs`; a
+/// bundle whose contents disagree with its refs or the pool answers `false` for a cold rebuild.
+priv fn emit_receipt_merge_hit_glues(
+    shards: Vec<ShardSpec>,
+    mut answered: Vec<Option<(ObjReceipt, str)>>,
+    receipts: ObjectReceipts,
+    workers: u64,
+    mut pool: GluePool,
+    mut glue_refs: Map<str, blood.Hash>,
+    mut verified_glue: Map<blood.Hash, str>,
+    mut miss_fn_idxs: Vec<u64>,
+    mut bd: blood.drive_core.EmitProfile,
+    seed_rcpts: Option<ObjectReceipts> = .None,
+    host_rcpts: Option<ObjectReceipts> = .None,
+    touch_host: HostTouch = .Skip,
+) -> bool needs { std.os.Libc } fails { EmitFault } {
+    let n = shards.len()
+    let pooled_blobs = Set.new<blood.Hash>()
+    let missing_blobs = Set.new<blood.Hash>()
+    let todo: Vec<blood.Hash> = Vec.with_capacity(EMIT_GLUE_READ_CHUNK)
+    let todo_at = Map.with_capacity<blood.Hash, u64>(EMIT_GLUE_READ_CHUNK)
+    let lo: u64 = 0u64
+    while lo < n {
+        todo.clear()
+        todo_at.clear()
+        let hi: u64 = lo
+        while hi < n && todo.len() < EMIT_GLUE_READ_CHUNK {
+            if shards[hi].kind is ShardKind.FnShard { .. } {
+                if answered[hi] is Option.Some { value: hit } {
+                    if hit.0.glue_blob is Option.Some { value: key } {
+                        if !pooled_blobs.contains(key) && !missing_blobs.contains(key) && !todo_at.contains(key) {
+                            todo_at.insert(key, todo.len())
+                            todo.push(key)
+                        }
+                    }
+                }
+            }
+            hi += 1u64
+        }
+        let fetched: Vec<Option<(Option<ObjShardGlue>, GlueStore)>> = if todo.len() > 0u64 {
+            obj_receipt_read_shard_glue_many(
+                receipts, todo.view_of(), workers, seed_rcpts, host_rcpts,
+            )
+        } else { [] }
+        for i: u64 in lo..hi {
+            if !(shards[i].kind is ShardKind.FnShard { .. }) { continue }
+            let prev = std.mem.replace<Option<(ObjReceipt, str)>>(mut answered[i], Option.None)
+            let Option.Some { value: hit } = prev else {
+                miss_fn_idxs.push(i)
+                continue
+            }
+            let (r, path) = move hit
+            let outcome: ReceiptGlueMerge = match r.glue_blob {
+                Option.None => ReceiptGlueMerge.Pooled
+                Option.Some { value: key } => if pooled_blobs.contains(key) {
+                    ReceiptGlueMerge.Pooled
+                } else if missing_blobs.contains(key) {
+                    ReceiptGlueMerge.Missing
+                } else if todo_at.lookup(key) is Option.Some { value: ki } {
+                    let slot = std.mem.replace<Option<(Option<ObjShardGlue>, GlueStore)>>(
+                        mut fetched[ki], .None,
+                    )
+                    let loaded: Option<(ObjShardGlue, GlueStore)> = match move slot {
+                        .Some((g_opt, store)) => match move g_opt {
+                            .Some(g) => .Some((move g, store))
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    match move loaded {
+                        .None => {
+                            missing_blobs.insert(key); ()
+                            ReceiptGlueMerge.Missing
+                        }
+                        .Some((g, store)) => {
+                            if emit_receipt_merge_glue_owned(mut pool, mut glue_refs, move g)? {
+                                pooled_blobs.insert(key); ()
+                                emit_receipt_mark_glue_store(
+                                    store, key, receipts, seed_rcpts, host_rcpts, touch_host,
+                                    mut verified_glue,
+                                )
+                                ReceiptGlueMerge.Pooled
+                            } else {
+                                ReceiptGlueMerge.Conflict
+                            }
+                        }
+                    }
+                } else {
+                    ReceiptGlueMerge.Missing
+                }
+            }
+            match outcome {
+                ReceiptGlueMerge.Pooled => {
+                    let slim = emit_receipt_fence_stub(r)
+                    answered[i] = Option.Some { value: (slim, path) }
+                }
+                ReceiptGlueMerge.Missing => {
+                    shard_miss_charge(mut bd, ShardMissCause.Evicted)
+                    miss_fn_idxs.push(i)
+                }
+                ReceiptGlueMerge.Conflict => return false
+            }
+        }
+        lo = hi
+    }
+    true
+}
+
+/// One shard's bundle sealed ([[obj_shard_glue_seal]]), or `None` when it hoisted nothing.
+priv fn emit_receipt_seal_one(g: ObjShardGlue) -> Option<(blood.Hash, Vec<u8>)> {
+    if g.is_empty() { return Option.None }
+    Option.Some { value: obj_shard_glue_seal(g) }
+}
+
+/// [[emit_receipt_seal_one]] for every bundle, in order: across `PoolTasks` from
+/// `OBJ_RECEIPT_PUBLISH_PAR_MIN` bundles, on the calling thread below that.
+priv fn emit_receipt_seal_glue(bundles: [ObjShardGlue]) -> Vec<Option<(blood.Hash, Vec<u8>)>> {
+    let n = bundles.len
+    if n < OBJ_RECEIPT_PUBLISH_PAR_MIN {
+        let out: Vec<Option<(blood.Hash, Vec<u8>)>> = Vec.with_capacity(n)
+        for i: u64 in 0..n { out.push(emit_receipt_seal_one(bundles[i])) }
+        return out
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(bundles, emit_receipt_seal_one) }
+}
+
+/// Move hoisted glue out of each shard in `built`, record whether its refs and defs stay in step
+/// ([[obj_shard_glue_in_step]]), seal every non-empty bundle via [[emit_receipt_seal_glue]], and
+/// release the moved bundles across `workers` without touching disk. Shared by
+/// [[emit_receipt_publish_glue]] and `BLOOD_VERIFY_INCREMENTAL` hit verification.
+priv fn emit_receipt_seal_built_glue(
+    mut built: Vec<DirectBuiltShard>,
+    workers: u64,
+) -> (Vec<Option<(blood.Hash, Vec<u8>)>>, Vec<bool>) {
+    let (items, in_step) = emit_receipt_take_built_glue(mut built)
+    let sealed = emit_receipt_seal_glue(items.view_of())
+    emit_receipt_release_glue(mut items, workers)
+    (sealed, in_step)
+}
+
+priv fn emit_receipt_take_built_glue(mut built: Vec<DirectBuiltShard>) -> (Vec<ObjShardGlue>, Vec<bool>) {
+    let count = built.len()
+    let in_step: Vec<bool> = Vec.with_capacity(count)
+    let items: Vec<ObjShardGlue> = Vec.with_capacity(count)
+    for shard in mut built {
+        in_step.push(obj_shard_glue_in_step(shard.glue_refs.view_of(), shard.glue_defs.view_of()))
+        let refs = std.mem.replace<Vec<ParGlueRef>>(mut shard.glue_refs, [])
+        let defs = std.mem.replace<Vec<compiler.IrGlueDef>>(mut shard.glue_defs, [])
+        let support = std.mem.replace<ParGlueSupport>(mut shard.glue_support, emit_glue_empty_support())
+        items.push(ObjShardGlue { refs: move refs, defs: move defs, support: move support })
+    }
+    (items, in_step)
+}
+
+/// Pre-sealed `.k2g` frames for `built`, reused across `.glueset` lookup and publish so freshly
+/// lowered function shards are compressed once.
+priv struct SealedBuiltGlue {
+    priv sealed: Vec<Option<(blood.Hash, Vec<u8>)>>
+    priv in_step: Vec<bool>
+}
+
+/// Seal each built function shard's hoisted glue without cloning or discarding it, restoring
+/// `built`'s glue fields so a `.glueset` miss can still merge and render normally.
+priv fn emit_receipt_seal_built_glue_keep(mut built: Vec<DirectBuiltShard>) -> SealedBuiltGlue {
+    let count = built.len()
+    let (items, in_step) = emit_receipt_take_built_glue(mut built)
+    let sealed = emit_receipt_seal_glue(items.view_of())
+    let idx: u64 = 0
+    for item in move items {
+        if idx >= count { break }
+        let ObjShardGlue { refs, defs, support } = move item
+        built[idx].glue_refs = move refs
+        built[idx].glue_defs = move defs
+        built[idx].glue_support = move support
+        idx += 1
+    }
+    SealedBuiltGlue { sealed, in_step }
+}
+
+/// Release hoisted glue from `built` across `workers` once pre-sealed frames are retained.
+priv fn emit_receipt_release_built_glue(mut built: Vec<DirectBuiltShard>, workers: u64) {
+    let (items, _) = emit_receipt_take_built_glue(mut built)
+    emit_receipt_release_glue(mut items, workers)
+}
+
+/// Record a verified `.k2g` hit in `verified_glue` and refresh stale host mtimes when requested.
+priv fn emit_receipt_mark_glue_store(
+    store: GlueStore,
+    key: blood.Hash,
+    receipts: ObjectReceipts,
+    seed_rcpts: Option<ObjectReceipts>,
+    host_rcpts: Option<ObjectReceipts>,
+    touch_host: HostTouch,
+    mut verified_glue: Map<blood.Hash, str>,
+) needs { std.os.Libc } {
+    match store {
+        .Local => obj_receipt_glue_mark_verified(receipts, key, mut verified_glue)
+        .Seed => if seed_rcpts is .Some(sr) {
+            obj_receipt_glue_mark_verified(sr, key, mut verified_glue)
+        }
+        .Host => if host_rcpts is .Some(hr) {
+            obj_receipt_glue_mark_verified(hr, key, mut verified_glue)
+            if touch_host is .TouchStale {
+                emit_touch_host_hit(obj_receipt_glue_path(hr, key))
+            }
+        }
+    }
+}
+
+/// Verify only the outer `.k2g` seal of every hitting function shard in one deduplicated pass
+/// (retaining only `GlueStore`, not unpacked payloads), demoting missing or bad-seal hits
+/// (`ShardMissCause.Evicted`) into `miss_fn_idxs` while leaving surviving `answered` entries'
+/// `glue_blob` intact and `verified_glue` untouched until a `.glueset` memo and all `GlueShard`
+/// receipts hit.
+priv fn emit_receipt_probe_hit_glues(
+    shards: Vec<ShardSpec>,
+    mut answered: Vec<Option<(ObjReceipt, str)>>,
+    receipts: ObjectReceipts,
+    workers: u64,
+    mut probed: Map<blood.Hash, GlueStore>,
+    mut miss_fn_idxs: Vec<u64>,
+    mut bd: blood.drive_core.EmitProfile,
+    seed_rcpts: Option<ObjectReceipts>,
+    host_rcpts: Option<ObjectReceipts>,
+) needs { std.os.Libc } {
+    let seen = Set.new<blood.Hash>()
+    let todo: Vec<blood.Hash> = []
+    for i in 0..shards.len() {
+        if shards[i].kind is .FnShard && answered[i] is .Some(hit) && hit.0.glue_blob is .Some(key) {
+            if !probed.contains(key) && seen.insert(key) { todo.push(key) }
+        }
+    }
+    if todo.len() > 0 {
+        let fetched = obj_receipt_read_shard_glue_many(
+            receipts, todo.view_of(), workers, seed_rcpts, host_rcpts, .Probe,
+        )
+        for ki in 0..todo.len() {
+            if fetched[ki] is .Some((_, store)) { probed.insert(todo[ki], store) }
+        }
+    }
+    for i in 0..shards.len() {
+        if !(shards[i].kind is .FnShard) { continue }
+        let blob: Option<blood.Hash> = match answered[i] {
+            .Some(hit) => hit.0.glue_blob
+            .None => { miss_fn_idxs.push(i); continue }
+        }
+        if blob is .Some(key) && !probed.contains(key) {
+            answered[i] = .None
+            shard_miss_charge(mut bd, .Evicted)
+            miss_fn_idxs.push(i)
+        }
+    }
+}
+
+/// Commit probed `.k2g` hits into `verified_glue` and strip `glue_blob` from surviving hitting
+/// function-shard receipts once a `.glueset` memo and every `GlueShard` receipt have hit.
+priv fn emit_receipt_commit_probed_glues(
+    shards: [ShardSpec],
+    mut answered: Vec<Option<(ObjReceipt, str)>>,
+    probed: Map<blood.Hash, GlueStore>,
+    receipts: ObjectReceipts,
+    seed_rcpts: Option<ObjectReceipts>,
+    host_rcpts: Option<ObjectReceipts>,
+    touch_host: HostTouch,
+    mut verified_glue: Map<blood.Hash, str>,
+) needs { std.os.Libc } {
+    let keys = probed.keys_view()
+    let stores = probed.values_view()
+    for i in 0..keys.len() {
+        emit_receipt_mark_glue_store(
+            stores[i], keys[i], receipts, seed_rcpts, host_rcpts, touch_host, mut verified_glue,
+        )
+    }
+    for i in 0..shards.len() {
+        if !(shards[i].kind is .FnShard { .. }) { continue }
+        let prev = std.mem.replace<Option<(ObjReceipt, str)>>(mut answered[i], .None)
+        if prev is .Some(hit) {
+            let (r, path) = move hit
+            answered[i] = .Some((emit_receipt_fence_stub(r), path))
+        }
+    }
+}
+
+/// Collect the non-empty `.k2g` keys across every surviving hitting and freshly lowered function
+/// shard, returning `None` if no `GlueShard` exists, a `GlueShard` bucket is out of range, a
+/// freshly lowered shard is missing, out of step, or oversized, or no shard hoisted glue.
+priv fn emit_receipt_glue_set_blobs(
+    shards: [ShardSpec],
+    answered: [Option<(ObjReceipt, str)>],
+    hit_glues: [Option<blood.Hash>],
+    miss_fn_idxs: [u64],
+    built_at: Map<ShardBucket, u64>,
+    sealed_built: Option<SealedBuiltGlue>,
+) -> Option<Vec<blood.Hash>> {
+    let has_glue = false
+    let blobs: Vec<blood.Hash> = []
+    let use_captured = hit_glues.len() == shards.len()
+    for i in 0..shards.len() {
+        match shards[i].kind {
+            .GlueShard { bucket } => {
+                if bucket.to_u32() >= EMIT_GLUE_SHARD_COUNT { return .None }
+                has_glue = true
+            }
+            .FnShard { .. } => {
+                if answered[i] is .Some(hit) {
+                    let blob = if use_captured { hit_glues[i] } else { hit.0.glue_blob }
+                    if blob is .Some(key) { blobs.push(key) }
+                }
+            }
+            _ => ()
+        }
+    }
+    if !has_glue { return .None }
+    if miss_fn_idxs.len() > 0 {
+        let .Some(sb) = sealed_built else { return .None }
+        for si in miss_fn_idxs {
+            if si >= shards.len() { return .None }
+            let .FnShard { bucket } = shards[si].kind else { return .None }
+            let at = built_at.lookup(bucket) ?? return .None
+            if at >= sb.sealed.len() || at >= sb.in_step.len() || !sb.in_step[at] { return .None }
+            if sb.sealed[at] is .Some(kf) {
+                let flen = kf.1.len()
+                if flen <= OBJ_RECEIPT_HEAD_BYTES || flen > OBJ_RECEIPT_MAX_BYTES { return .None }
+                blobs.push(kf.0)
+            }
+        }
+    }
+    if blobs.len() == 0 { return .None }
+    .Some(blobs)
+}
+
+priv fn emit_receipt_glue_set_lookup(buckets: [ObjGlueSetEntry], want: u8) -> Option<blood.Hash> {
+    for entry in buckets {
+        if entry.bucket == want { return .Some(entry.spec) }
+    }
+    .None
+}
+
+priv fn emit_receipt_glue_set_covers(shards: [ShardSpec], buckets: [ObjGlueSetEntry]) -> bool {
+    let saw_glue = false
+    for spec in shards {
+        if spec.kind is .GlueShard { bucket } {
+            if emit_receipt_glue_set_lookup(buckets, bucket) is .None { return false }
+            saw_glue = true
+        }
+    }
+    saw_glue
+}
+
+/// Record one `GlueShard` bucket digest into `slots`, rejecting out-of-range or conflicting rows.
+priv fn emit_receipt_glue_set_put_slot(mut slots: Vec<Option<blood.Hash>>, bucket: u8, digest: blood.Hash) -> bool {
+    if bucket.to_u32() >= EMIT_GLUE_SHARD_COUNT { return false }
+    let idx = bucket.to_u64()
+    if slots[idx] is .Some(prev) { return prev.eq(digest) }
+    slots[idx] = .Some(digest)
+    true
+}
+
+/// Compute the `.glueset` key for `(target, emitter, locate)` and `blobs`.
+priv fn emit_receipt_glue_set_key_for(
+    target: str,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+    blobs: [blood.Hash],
+) -> blood.Hash {
+    let prefix = obj_receipt_glue_prefix(target, emitter, locate)
+    obj_receipt_glue_set_key(prefix.view_of(), blobs)
+}
+
+/// Canonical strictly ascending `.glueset` bucket entries for every `GlueShard` in `shards`.
+priv fn emit_receipt_glue_set_entries(
+    shards: [ShardSpec],
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+) -> Option<Vec<ObjGlueSetEntry>> {
+    let slots: Vec<Option<blood.Hash>> = Vec.filled(EMIT_GLUE_SHARD_COUNT.to_u64(), .None)
+    for spec in shards {
+        if spec.kind is .GlueShard { bucket } {
+            let glue = glue_specs.get_view(bucket) ?? return .None
+            if !emit_receipt_glue_set_put_slot(mut slots, bucket, glue.0) { return .None }
+        }
+    }
+    emit_receipt_glue_set_from_slots(slots.view_of())
+}
+
+priv fn emit_receipt_glue_set_from_slots(slots: [Option<blood.Hash>]) -> Option<Vec<ObjGlueSetEntry>> {
+    let out: Vec<ObjGlueSetEntry> = []
+    for i in 0..slots.len() {
+        if slots[i] is .Some(digest) {
+            out.push(ObjGlueSetEntry { bucket: i.to_u8(), spec: digest })
+        }
+    }
+    if !obj_receipt_glue_set_buckets_ok(out.view_of()) { return .None }
+    .Some(out)
+}
+
+priv fn emit_receipt_all_glue_landed(glue_keys: [Option<blood.Hash>], written: Set<blood.Hash>) -> bool {
+    for key in glue_keys {
+        if !emit_receipt_glue_landed(key, written) { return false }
+    }
+    true
+}
+
+/// Seal each built function shard's hoisted glue (its refs, bodies and support rows, moved out of
+/// `built`, which is read no more) as one [[ObjShardGlue]] bundle, and publish each distinct bundle
+/// once, before any receipt that names it. Answers each shard's bundle key in `built` order
+/// (`None` when it hoisted nothing) and adds to `written` exactly the keys that now stand. A shard
+/// whose refs and bodies are out of step keeps a key that is never written, so no receipt naming
+/// it is published. Each distinct key is one job: from `OBJ_RECEIPT_PUBLISH_PAR_MIN` jobs they run
+/// across `PoolTasks`; every key owns its own `.k2g` path and [[std.os.replace_file]] stages each
+/// write in its own `O_EXCL` temp file, so no two workers share a file. Once sealed, the bundles
+/// free across `workers` ([[emit_receipt_release_glue]]).
+priv fn emit_receipt_publish_glue(
+    receipts: ObjectReceipts,
+    mut built: Vec<DirectBuiltShard>,
+    mut written: Set<blood.Hash>,
+    mut verified: Map<blood.Hash, str>,
+    workers: u64,
+    host_rcpts: Option<ObjectReceipts> = .None,
+) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>) needs { std.os.Libc } {
+    let (sealed, in_step) = emit_receipt_seal_built_glue(mut built, workers)
+    emit_receipt_publish_sealed_glue(
+        receipts, SealedBuiltGlue { sealed, in_step }, mut written, mut verified, host_rcpts,
+    )
+}
+
+priv fn emit_receipt_publish_sealed_glue(
+    receipts: ObjectReceipts,
+    move presealed: SealedBuiltGlue,
+    mut written: Set<blood.Hash>,
+    mut verified: Map<blood.Hash, str>,
+    host_rcpts: Option<ObjectReceipts>,
+) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>) needs { std.os.Libc } {
+    let SealedBuiltGlue { sealed, in_step } = move presealed
+    let n = sealed.len()
+    let keys: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
+    let host_written = Set.new<blood.Hash>()
+    let job_keys: Vec<blood.Hash> = []
+    let job_frames: Vec<Vec<u8>> = []
+    let queued = Set.new<blood.Hash>()
+    let bi_next: u64 = 0u64
+    for one in move sealed {
+        if bi_next >= n { break }; let bi = bi_next; bi_next += 1u64
+        match move one {
+            Option.Some { value: kf } => {
+                let (key, frame) = move kf
+                keys.push(Option.Some { value: key })
+                if !in_step[bi] { continue }
+                if host_rcpts is .Some(hr) {
+                    if host_written.contains(key) { continue }
+                    let hp = obj_receipt_glue_path(hr, key)
+                    if obj_receipt_glue_verified_hit(hp, key, verified) {
+                        let _ = host_written.insert(key)
+                        let _ = written.insert(key)
+                    } else if queued.insert(key) {
+                        job_keys.push(key)
+                        job_frames.push(move frame)
+                    }
+                } else if !written.contains(key) {
+                    let lp = obj_receipt_glue_path(receipts, key)
+                    if obj_receipt_glue_verified_hit(lp, key, verified) {
+                        let _ = written.insert(key)
+                    } else if queued.insert(key) {
+                        job_keys.push(key)
+                        job_frames.push(move frame)
+                    }
+                }
+            }
+            Option.None => keys.push(Option.None)
+        }
+    }
+    for _ in bi_next..n { keys.push(Option.None) }
+    if host_rcpts is .Some(hr) {
+        let landed = emit_receipt_publish_glue_jobs(
+            hr, job_keys, job_frames, mut verified, .Host,
+        )
+        for j: u64 in 0..job_keys.len() {
+            let key = job_keys[j]
+            if landed[j] {
+                let _ = host_written.insert(key)
+                let _ = written.insert(key)
+            } else if !written.contains(key) && obj_receipt_publish_shard_glue_cached(
+                receipts, key, job_frames[j].view_of(), mut verified, .Local,
+            ) {
+                let _ = written.insert(key)
+            }
+        }
+    } else {
+        let landed = emit_receipt_publish_glue_jobs(
+            receipts, job_keys, job_frames, mut verified, .Local,
+        )
+        for j: u64 in 0..job_keys.len() {
+            if landed[j] { let _ = written.insert(job_keys[j]) }
+        }
+    }
+    (keys, host_written)
+}
+
+/// [[ObjectReceipts.publish_shard_glue]] for every job `j` (`keys[j]`, `frames[j]`), answered in job order.
+priv fn emit_receipt_publish_glue_jobs(
+    receipts: ObjectReceipts,
+    keys: Vec<blood.Hash>,
+    frames: Vec<Vec<u8>>,
+    mut verified: Map<blood.Hash, str>,
+    tier: BlobTier,
+) -> Vec<bool> needs { std.os.Libc } {
+    let n = keys.len()
+    if n < OBJ_RECEIPT_PUBLISH_PAR_MIN {
+        let out: Vec<bool> = Vec.with_capacity(n)
+        for j: u64 in 0..n {
+            out.push(obj_receipt_publish_shard_glue_cached(
+                receipts, keys[j], frames[j].view_of(), mut verified, tier,
+            ))
+        }
+        return out
+    }
+    let ix: Vec<u64> = [j for j: u64 in 0..n]
+    let landed = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ix.view_of(), |j: u64| -> bool {
+            match tier {
+                .Local => receipts.publish_shard_glue(keys[j], frames[j].view_of())
+                .Host => obj_receipt_publish_shard_glue_mode(
+                    receipts, keys[j], frames[j].view_of(), .Host,
+                )
+            }
+        })
+    }
+    for j: u64 in 0..n {
+        if landed[j] { obj_receipt_glue_mark_verified(receipts, keys[j], mut verified) }
+    }
+    landed
+}
+
+/// Whether the glue bundle a receipt names (if any) landed in this build's receipt directory.
+priv fn emit_receipt_glue_landed(glue_blob: Option<blood.Hash>, written: Set<blood.Hash>) -> bool {
+    let Option.Some { value: key } = glue_blob else { return true }
+    written.contains(key)
+}
+
+/// The bundle key [[emit_receipt_publish_glue]] answered for the function shard `kind` names, or
+/// `None` for any other shard and for a bucket this batch did not lower.
+priv fn emit_receipt_shard_glue_key(kind: ShardKind, built_at: Map<ShardBucket, u64>, glue_keys: Vec<Option<blood.Hash>>) -> Option<blood.Hash> {
+    let ShardKind.FnShard { bucket } = kind else { return Option.None }
+    let at = built_at.lookup(bucket) ?? return Option.None
+    if at < glue_keys.len() && glue_keys[at] is Option.Some { value: key } { return Option.Some { value: key } }
+    Option.None
+}
+
+/// Drop every sealed glue bundle, leaving `bundles` empty. From `OBJ_RECEIPT_PUBLISH_PAR_MIN`
+/// bundles and two workers their refs, bodies and support rows free across `PoolTasks` in
+/// `workers` contiguous chunks instead of one serial free on the caller.
+priv fn emit_receipt_release_glue(mut bundles: Vec<ObjShardGlue>, workers: u64) {
+    let n = bundles.len()
+    if workers > 1u64 && n >= OBJ_RECEIPT_PUBLISH_PAR_MIN {
+        let parts_n: u64 = if workers > n { n } else { workers }
+        let per = (n + parts_n - 1u64) / parts_n
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut<ObjShardGlue>(mut bundles.view_of_mut(), per, |_ci: u64, mut part: [ObjShardGlue]| -> () {
+                emit_receipt_release_glue_part(mut part)
+            })
+        }
+    }
+    bundles = []
+}
+
+priv fn emit_receipt_release_glue_part(mut part: [ObjShardGlue]) {
+    for slot in mut part {
+        let _dead: ObjShardGlue = std.mem.replace<ObjShardGlue>(mut slot, ObjShardGlue { refs: [], defs: [], support: emit_glue_empty_support() })
+    }
+}

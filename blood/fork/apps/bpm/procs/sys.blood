@@ -1,0 +1,158 @@
+/// The `Procs` service: the one door to the machine's process table. `SystemProcs` reads
+/// Linux's `/proc` through `std.sys.Fs`, asks Darwin's kernel through `DarwinProcSys` and
+/// Windows through `WindowsProcSys`, and sends signals through `std.sys.Process`; a test provides
+/// its own layer and never touches the host.
+namespace bpm.procs
+
+pub service Procs {
+    /// One reading of every process this user can see.
+    fn read() -> Reading fails { std.sys.IoError };
+    /// Every known uid's name.
+    fn users() -> Map<u64, str>;
+    /// Sends `sig` to `pid`; `EPERM` and `ESRCH` come back as they are.
+    fn signal(pid: u32, sig: Signal) fails { std.os.Errno };
+    /// What the detail pane shows for `pid`: whatever of it this user may see.
+    fn detail(pid: u32) -> Detail;
+    /// When `pid` started (matching `Proc.start()`), read fresh; `None` once it is gone. A pid
+    /// and its start together name one process: a reused pid starts later, even in the same second.
+    fn start_time(pid: u32) -> Option<StartTime>;
+}
+
+pub layer SystemProcs: Procs needs { std.sys.Fs, std.sys.Clock, std.sys.Process, DarwinProcSys, WindowsProcSys } {
+    fn read() -> Reading fails { std.sys.IoError } {
+        let taken: u64 = std.sys.Clock.now()
+        let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+        match std.os.target() {
+            .Linux => linux_reading(taken, now)?,
+            .MacOs => try { darwin_reading(taken, now)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "sysctl(KERN_PROC_ALL)") },
+            .Windows => windows_reading(taken, now)?,
+            .Wasm => fail std.sys.io_of(std.os.ENOSYS, "process table"),
+        }
+    }
+    fn users() -> Map<u64, str> {
+        if std.os.target() is .Windows { return windows_users() }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+        try { std.sys.Fs.read_into("/etc/passwd", mut b)? } catch { std.sys.IoError { .. } => b.clear() }
+        let m: Map<u64, str> = parse_passwd(b.view_of())
+        // Darwin keeps people in Directory Services, not /etc/passwd: ask `dscl` once.
+        if std.os.target() is .MacOs {
+            let cmd: std.sys.Command = std.sys.Command {
+                program: "/usr/bin/dscl", args: [".", "-list", "/Users", "UniqueID"], cwd: "/",
+                stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000,
+            }
+            let listed: str = try { std.sys.Process.run(cmd)?.stdout } catch {
+                // Without Directory Services a uid shows as its number; nothing else depends on it.
+                std.sys.IoError { .. } => return m,
+                std.sys.Nonzero { .. } => return m,
+            }
+            let ds: Map<u64, str> = parse_dscl(listed)
+            ds.for_each(|uid: u64, name: str| { if !m.contains(uid) { m.insert(uid, name.clone()) } })
+        }
+        m
+    }
+    fn signal(pid: u32, sig: Signal) fails { std.os.Errno } {
+        if std.os.target() is .Windows {
+            windows_signal(pid, sig)?
+            return
+        }
+        std.sys.Process.kill(pid.to_u64(), sig.number())?
+    }
+    fn detail(pid: u32) -> Detail {
+        match std.os.target() {
+            .Linux => linux_detail(pid),
+            .MacOs => darwin_detail(pid),
+            .Windows => windows_detail(pid),
+            .Wasm => Detail {},
+        }
+    }
+    fn start_time(pid: u32) -> Option<StartTime> {
+        match std.os.target() {
+            .Linux => linux_start_time(pid),
+            .MacOs => match darwin_kinfo_of(pid.to_i32()) { .Some(p) => .Some(p.start()), .None => .None },
+            .Windows => windows_start_time(pid),
+            .Wasm => .None,
+        }
+    }
+}
+
+/// `pid`'s start from `/proc/<pid>/stat` and the boot time, the way `linux_reading` computes it.
+pub fn linux_start_time(pid: u32) -> Option<StartTime> needs { std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    if !slurp("/proc/$pid/stat", mut buf) { return .None }
+    let st: LinuxStat = parse_linux_stat(buf.view_of())?
+    if st.pid != pid || !slurp("/proc/stat", mut buf) { return .None }
+    let (boot, _n) = parse_proc_stat(buf.view_of())
+    let boot_unix: i64 = boot?
+    .Some(linux_start_of(boot_unix, st.start_ticks))
+}
+
+/// The most descriptors the detail pane looks at, and how many open files it names.
+priv const DETAIL_FD_CAP: u64 = 4096
+priv const DETAIL_FILES: u64 = 8
+
+/// `/proc/<pid>/{cwd,exe,fd}` and the socket tables, joined on socket inode.
+pub fn linux_detail(pid: u32) -> Detail needs { std.sys.Fs } {
+    let dir: str = "/proc/$pid"
+    let d: Detail = Detail {}
+    d.cwd = try { .Some(std.sys.Fs.read_link("$dir/cwd")?) } catch { std.sys.IoError { .. } => .None }
+    d.exe = try { .Some(std.sys.Fs.read_link("$dir/exe")?) } catch { std.sys.IoError { .. } => .None }
+    let fds: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("$dir/fd")? } catch { std.sys.IoError { .. } => return d }
+    d.fds = .Some(fds.len())
+    let inodes: Map<u64, bool> = Map.new()
+    for k in 0..(if fds.len() < DETAIL_FD_CAP { fds.len() } else { DETAIL_FD_CAP }) {
+        let link: str = try { std.sys.Fs.read_link("$dir/fd/${fds[k].name}")? } catch { std.sys.IoError { .. } => continue }
+        match socket_inode(link) {
+            .Some(ino) => { inodes.insert(ino, true) },
+            .None => if link.starts_with("/") && d.files.len() < DETAIL_FILES && !(for f in d.files { if f == link { break true } } else { false }) { d.files.push(link) },
+        }
+    }
+    if inodes.len() == 0 { return d }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16 * 1024)
+    for proto in PROTOS {
+        if !slurp("/proc/net/${proto.name()}", mut buf) { continue }
+        for sock in parse_net(buf.view_of(), proto) {
+            if inodes.contains(sock.inode) { d.listening.push(sock.clone()) }
+        }
+    }
+    d
+}
+
+/// Reads `path` into `buf` (cleared first); `false` when it is gone or unreadable, which for a
+/// process that exited mid-reading is the ordinary case.
+priv fn slurp(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    try { std.sys.Fs.read_into(path, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// One reading of Linux's `/proc`. A process that exits between the listing and its files is
+/// left out; one whose `cmdline` this user may not read keeps empty arguments. Fails when
+/// `/proc/stat` (`btime`) or `/proc/meminfo` (`MemTotal`) is missing or unreadable.
+pub fn linux_reading(taken_ns: u64, now_unix: i64) -> Reading needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    std.sys.Fs.read_into("/proc/stat", mut buf)?
+    let (b, n) = parse_proc_stat(buf.view_of())
+    let .Some(boot) = b else { fail std.sys.io(std.sys.IoKind.Invalid, "/proc/stat") }
+    let ncpu: u32 = if n > 0 { n } else { 1 }
+    buf.clear()
+    std.sys.Fs.read_into("/proc/meminfo", mut buf)?
+    let .Some(mem_total) = key_number(buf.view_of(), "MemTotal") else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "/proc/meminfo")
+    }
+    let mem_available: Option<u64> = key_number(buf.view_of(), "MemAvailable")
+    let load: Option<(u64, u64, u64)> = if slurp("/proc/loadavg", mut buf) { parse_loadavg(buf.view_of()) } else { .None }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/proc")?
+    let procs: Vec<Proc> = Vec.with_capacity(entries.len())
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    for e in entries {
+        let name: [u8] = e.name
+        if dec_of(name, 0, name.len) is .None { continue }
+        let dir: str = "/proc/${e.name}"
+        if !slurp("$dir/stat", mut buf) { continue }
+        let .Some(st) = parse_linux_stat(buf.view_of()) else { continue }
+        if !slurp("$dir/status", mut sbuf) { continue }
+        let status: LinuxStatus = parse_linux_status(sbuf.view_of())
+        let args: Vec<str> = if slurp("$dir/cmdline", mut buf) { parse_cmdline(buf.view_of()) } else { [] }
+        procs.push(linux_proc(st, status, move args, boot))
+    }
+    Reading { procs, taken_ns, now_unix, ncpu, mem_total, mem_available, load, boot_unix: boot }
+}

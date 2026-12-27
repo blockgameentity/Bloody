@@ -1,0 +1,366 @@
+/// Plain, dictionary, and selection-bitset column-chunk summation.
+namespace parquet
+
+/// 4-way unrolled overflow-proof `PLAIN` `INT64` summation into `acc`.
+@overflow(wrap)
+priv fn sum_plain_i64(payload: [u8], count: u64, mut acc: I128) fails { Error } {
+    if count > payload.len() / 8 {
+        fail .Truncated
+    }
+    let a0 = I128.zero()
+    let a1 = I128.zero()
+    let a2 = I128.zero()
+    let a3 = I128.zero()
+    let s: [u8] = payload[0..count * 8]
+    let j: u64 = 0u64
+    while s.len() - j >= 32u64 {
+        a0.add_i64(std.bytes.load_i64_le(s, j))
+        a1.add_i64(std.bytes.load_i64_le(s, j + 8))
+        a2.add_i64(std.bytes.load_i64_le(s, j + 16))
+        a3.add_i64(std.bytes.load_i64_le(s, j + 24))
+        j += 32u64
+    }
+    acc.add_assign(a0)
+    acc.add_assign(a1)
+    acc.add_assign(a2)
+    acc.add_assign(a3)
+    while j < s.len() {
+        acc.add_i64(std.bytes.load_i64_le(s, j))
+        j += 8u64
+    }
+}
+
+/// 4-way unrolled overflow-proof `PLAIN` `INT32` summation into `acc`.
+@overflow(wrap)
+priv fn sum_plain_i32(payload: [u8], count: u64, mut acc: I128) fails { Error } {
+    if count > payload.len() / 4 {
+        fail .Truncated
+    }
+    // Split each i32 into exact unsigned low 16 bits + arithmetic signed high 16 bits:
+    // 65,536-byte chunks (<= 1,024 steps of 16 i32s) never overflow u32/i32 lane accumulators.
+    let s: [u8] = payload[0..count * 4]
+    let total_lo: u64 = 0
+    let total_hi: i64 = 0
+    let vmask = std.simd.u32x8.splat(0xffffu32)
+    let vsh = std.simd.i32x8.splat(16i32)
+    let at: u64 = 0u64
+    let bulk_end: u64 = s.len() & 0xffff_ffff_ffff_ffc0u64
+    while at < bulk_end {
+        let take: u64 = if bulk_end - at > 65536u64 { 65536u64 } else { bulk_end - at }
+        let c: [u8] = s[at..at + take]
+        let lo0 = std.simd.u32x8.splat(0u32); let lo1 = std.simd.u32x8.splat(0u32)
+        let hi0 = std.simd.i32x8.splat(0i32); let hi1 = std.simd.i32x8.splat(0i32)
+        let j: u64 = 0u64
+        while c.len() - j >= 64u64 {
+            lo0 = lo0 + (std.simd.u32x8.load(c, j) & vmask)
+            hi0 = hi0 + (std.simd.i32x8.load(c, j) >> vsh)
+            lo1 = lo1 + (std.simd.u32x8.load(c, j + 32) & vmask)
+            hi1 = hi1 + (std.simd.i32x8.load(c, j + 32) >> vsh)
+            j += 64u64
+        }
+        let la: [u32; 8] = std.simd.u32x8.to_array(lo0 + lo1)
+        let ha: [i32; 8] = std.simd.i32x8.to_array(hi0 + hi1)
+        for lane in 0..8u64 { total_lo += la[lane].to_u64(); total_hi += ha[lane].to_i64() }
+        at += take
+    }
+    let tail: i64 = 0
+    while at < s.len() { tail += std.bytes.load_i32_le(s, at).to_i64(); at += 4u64 }
+    acc.add_i64(total_hi * 65536i64 + total_lo.to_i64() + tail)
+}
+
+/// Decode `RLE_DICTIONARY` / `PLAIN_DICTIONARY` codes (with 1-byte leading `bit_width`) into `sc.codes`.
+priv fn decode_dict_codes(payload: [u8], count: u64, mut codes: Vec<u32>) fails { Error } {
+    if count == 0 {
+        return
+    }
+    if payload.len() == 0 {
+        fail .Truncated
+    }
+    let bw: u64 = payload[0].to_u64()
+    let _ = decode_rle_u32(payload[1..payload.len()], bw, count, mut codes)?
+}
+
+/// Sum all values in one column chunk (`chunk` slice) for an `INT32` or `INT64` column.
+priv fn sum_column_chunk(
+    chunk: [u8],
+    codec: CompressionCodec,
+    pt: PhysicalType,
+    is_optional: bool,
+    total_vals: u64,
+    mut sc: QueryScratch,
+    mut res: SumResult,
+) fails { Error } {
+    let pos: u64 = 0
+    let seen: u64 = 0
+    let has_dict: bool = false
+    let dict_len: u64 = 0
+    while seen < total_vals {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        let body: [u8] = chunk[body_off..body_off + comp_len]
+        pos = body_off + comp_len
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            has_dict = true
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        let page_nv: u64 = data_page_num_values(hdr)?
+        if page_nv > total_vals - seen {
+            fail .InvalidPage
+        }
+        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        res.count += pp.non_null
+        res.nulls += pp.num_values - pp.non_null
+        seen += pp.num_values
+        if pp.non_null == 0 {
+            continue
+        }
+        let pay: [u8] = page_payload(pp, body, sc.page_buf.view_of())
+        if pp.encoding == .Plain {
+            if pt == .Int64 { sum_plain_i64(pay, pp.non_null, mut res.sum)? }
+            else { sum_plain_i32(pay, pp.non_null, mut res.sum)? }
+        } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+            if !has_dict {
+                fail .InvalidDictionary
+            }
+            sum_rle_dict_all(pay, pp.non_null, pt == .Int64, sc.dict_i64, sc.dict_i32, dict_len, mut res.sum)?
+        } else if pp.encoding == .DeltaBinaryPacked {
+            decode_delta_binary_packed_i64(pay, pp.non_null, pt == .Int32, mut sc.delta_vals)?
+            let dv: [i64] = sc.delta_vals.view_of()[0..pp.non_null]
+            let a0 = I128.zero(); let a1 = I128.zero(); let i: u64 = 0u64
+            while dv.len() - i >= 2u64 { a0.add_i64(dv[i]); a1.add_i64(dv[i + 1]); i += 2u64 }
+            if i < dv.len() { a0.add_i64(dv[i]) }
+            res.sum.add_assign(a0); res.sum.add_assign(a1)
+        } else {
+            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+        }
+    }
+}
+
+/// Sum only the rows selected by `sc.sel_bits` in one `INT32` or `INT64` column chunk, skipping
+/// decompression of any page with zero selected rows.
+@overflow(wrap)
+priv fn sum_selected_chunk(
+    chunk: [u8],
+    codec: CompressionCodec,
+    pt: PhysicalType,
+    is_optional: bool,
+    rg_rows: u64,
+    mut sc: QueryScratch,
+    mut acc: I128,
+    mut any_val: bool,
+) fails { Error } {
+    let pos: u64 = 0
+    let row_pos: u64 = 0
+    let has_dict: bool = false
+    let dict_len: u64 = 0
+    while row_pos < rg_rows {
+        let (hdr, body_off) = parse_page_header(chunk, pos)?
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        let body: [u8] = chunk[body_off..body_off + comp_len]
+        pos = body_off + comp_len
+        if hdr.page_type == .DictionaryPage {
+            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            has_dict = true
+            continue
+        }
+        if hdr.page_type == .IndexPage {
+            continue
+        }
+        let page_nv: u64 = data_page_num_values(hdr)?
+        if page_nv > rg_rows - row_pos {
+            fail .InvalidPage
+        }
+        if !bitset_any_in_range(sc.sel_bits, row_pos, page_nv) {
+            row_pos += page_nv
+            continue
+        }
+        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        if pp.non_null == 0 {
+            row_pos += page_nv
+            continue
+        }
+        let pay: [u8] = page_payload(pp, body, sc.page_buf.view_of())
+        let pw_cnt: u64 = bitset_words(page_nv)
+        if pp.encoding == .Plain {
+            let width: u64 = if pt == .Int64 { 8 } else { 4 }
+            if pp.non_null > pay.len() / width { fail .Truncated }
+            if pp.all_valid {
+                let full_words: u64 = page_nv / 64
+                if pt == .Int64 {
+                    let loc = I128.zero()
+                    let pw: u64 = 0
+                    while pw < full_words {
+                        let base: u64 = pw * 64
+                        let w: u64 = bitset_load_word(sc.sel_bits, row_pos + base, 64)
+                        if w == 0 { pw += 1; continue }
+                        any_val = true
+                        if w == std.u64.MAX {
+                            let run_end: u64 = pw + 1
+                            while run_end < full_words && bitset_load_word(sc.sel_bits, row_pos + run_end * 64, 64) == std.u64.MAX {
+                                run_end += 1
+                            }
+                            let run_cnt: u64 = (run_end - pw) * 64
+                            sum_plain_i64(pay[base * 8..], run_cnt, mut loc)?
+                            pw = run_end
+                            continue
+                        }
+                        while w != 0 {
+                            let tz: u64 = w.trailing_zeros()
+                            w &= w - 1
+                            loc.add_i64(std.bytes.load_i64_le(pay, (base + tz) * 8))
+                        }
+                        pw += 1
+                    }
+                    acc.add_assign(loc)
+                    let tail_base: u64 = full_words * 64
+                    if tail_base < page_nv {
+                        let w: u64 = bitset_load_word(sc.sel_bits, row_pos + tail_base, page_nv - tail_base)
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                acc.add_i64(std.bytes.load_i64_le(pay, (tail_base + tz) * 8))
+                            }
+                        }
+                    }
+                } else {
+                    // page_nv <= MAX_PAGE_VALUES (2^24), so summing i32 into i64 cannot overflow.
+                    let local_i32: i64 = 0
+                    let pw: u64 = 0
+                    while pw < full_words {
+                        let base: u64 = pw * 64
+                        let w: u64 = bitset_load_word(sc.sel_bits, row_pos + base, 64)
+                        if w == 0 { pw += 1; continue }
+                        any_val = true
+                        if w == std.u64.MAX {
+                            let run_end: u64 = pw + 1
+                            while run_end < full_words && bitset_load_word(sc.sel_bits, row_pos + run_end * 64, 64) == std.u64.MAX {
+                                run_end += 1
+                            }
+                            let run_cnt: u64 = (run_end - pw) * 64
+                            sum_plain_i32(pay[base * 4..], run_cnt, mut acc)?
+                            pw = run_end
+                            continue
+                        }
+                        if popcount64(w) >= 16 {
+                            let c: [u8] = pay[base * 4..(base + 64) * 4]
+                            for k in 0..64u64 {
+                                let m: i64 = 0i64 - ((w >> k) & 1).to_i64()
+                                local_i32 += std.bytes.load_i32_le(c, k * 4).to_i64() & m
+                            }
+                        } else {
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                local_i32 += std.bytes.load_i32_le(pay, (base + tz) * 4).to_i64()
+                            }
+                        }
+                        pw += 1
+                    }
+                    let tail_base: u64 = full_words * 64
+                    if tail_base < page_nv {
+                        let w: u64 = bitset_load_word(sc.sel_bits, row_pos + tail_base, page_nv - tail_base)
+                        if w != 0 {
+                            any_val = true
+                            while w != 0 {
+                                let tz: u64 = w.trailing_zeros()
+                                w &= w - 1
+                                local_i32 += std.bytes.load_i32_le(pay, (tail_base + tz) * 4).to_i64()
+                            }
+                        }
+                    }
+                    if local_i32 != 0 { acc.add_i64(local_i32) }
+                }
+            } else {
+                let vi: u64 = 0
+                for pw in 0..pw_cnt {
+                    let base: u64 = pw * 64
+                    let nb: u64 = if page_nv - base < 64 { page_nv - base } else { 64 }
+                    let dm: u64 = sc.def_bits[pw]
+                    let w: u64 = dm & bitset_load_word(sc.sel_bits, row_pos + base, nb)
+                    while w != 0 {
+                        let tz: u64 = w.trailing_zeros()
+                        w &= w - 1
+                        let rank: u64 = popcount64(dm & ((1u64 << tz) - 1))
+                        let idx: u64 = vi + rank
+                        let xv: i64 = if pt == .Int64 {
+                            std.bytes.load_i64_le(pay, idx * 8)
+                        } else {
+                            std.bytes.load_i32_le(pay, idx * 4).to_i64()
+                        }
+                        acc.add_i64(xv)
+                        any_val = true
+                    }
+                    vi += popcount64(dm)
+                }
+            }
+        } else if pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary {
+            if !has_dict { fail .InvalidDictionary }
+            if pp.all_valid {
+                if pay.len() == 0 { fail .Truncated }
+                let hit: bool = sum_selected_rle_dict_dense(pay[1..pay.len()], pay[0].to_u64(), pp.non_null, pt == .Int64, sc.dict_i64, sc.dict_i32, dict_len, row_pos, sc.sel_bits, mut acc)?
+                if hit { any_val = true }
+                row_pos += page_nv
+                continue
+            }
+            decode_dict_codes(pay, pp.non_null, mut sc.codes)?
+            let vi: u64 = 0
+            for pw in 0..pw_cnt {
+                let base: u64 = pw * 64
+                let nb: u64 = if page_nv - base < 64 { page_nv - base } else { 64 }
+                let dm: u64 = sc.def_bits[pw]
+                let w: u64 = dm & bitset_load_word(sc.sel_bits, row_pos + base, nb)
+                while w != 0 {
+                    let tz: u64 = w.trailing_zeros()
+                    w &= w - 1
+                    let rank: u64 = popcount64(dm & ((1 << tz) - 1))
+                    let code: u64 = sc.codes[vi + rank].to_u64()
+                    if code >= dict_len { fail .InvalidDictionary }
+                    let xv: i64 = if pt == .Int64 { sc.dict_i64[code] } else { sc.dict_i32[code].to_i64() }
+                    acc.add_i64(xv)
+                    any_val = true
+                }
+                vi += popcount64(dm)
+            }
+        } else if pp.encoding == .DeltaBinaryPacked {
+            decode_delta_binary_packed_i64(pay, pp.non_null, pt == .Int32, mut sc.delta_vals)?
+            if pp.all_valid {
+                for pw in 0..pw_cnt {
+                    let base: u64 = pw * 64
+                    let nb: u64 = if page_nv - base < 64 { page_nv - base } else { 64 }
+                    let w: u64 = bitset_load_word(sc.sel_bits, row_pos + base, nb)
+                    while w != 0 {
+                        let tz: u64 = w.trailing_zeros()
+                        w &= w - 1
+                        acc.add_i64(sc.delta_vals[base + tz])
+                        any_val = true
+                    }
+                }
+            } else {
+                let vi: u64 = 0
+                for pw in 0..pw_cnt {
+                    let base: u64 = pw * 64
+                    let nb: u64 = if page_nv - base < 64 { page_nv - base } else { 64 }
+                    let dm: u64 = sc.def_bits[pw]
+                    let w: u64 = dm & bitset_load_word(sc.sel_bits, row_pos + base, nb)
+                    while w != 0 {
+                        let tz: u64 = w.trailing_zeros()
+                        w &= w - 1
+                        let rank: u64 = popcount64(dm & ((1u64 << tz) - 1))
+                        acc.add_i64(sc.delta_vals[vi + rank])
+                        any_val = true
+                    }
+                    vi += popcount64(dm)
+                }
+            }
+        } else {
+            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+        }
+        row_pos += page_nv
+    }
+}

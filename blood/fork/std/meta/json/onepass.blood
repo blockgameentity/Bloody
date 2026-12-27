@@ -1,0 +1,600 @@
+/// Encoded key/type lookup tables, type-group helpers, and `json_onepass_struct` codegen.
+namespace std;
+
+priv fn json_match_u64(mut b: std.meta.Builder, scrut: std.meta.Expr, mut arms: std.Vec<std.meta.MatchArm>, fallback: std.meta.Expr) -> std.meta.Expr {
+    if arms.len() == 0 { return fallback }
+    let wp = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, wp, fallback))
+    std.meta.match_expr(mut b, scrut, arms)
+}
+
+priv fn json_u64_arm(mut b: std.meta.Builder, value: u64, body: std.meta.Expr) -> std.meta.MatchArm {
+    let p = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value })
+    std.meta.arm(mut b, p, body)
+}
+
+/// Encodes participating wire names, aliases, and an optional `skip_key` for
+/// [[json_derive_next_field]] and [[json_derive_bad_in_slot]]. Each primary wire name precedes
+/// its alias so slot-to-name lookup always reports the primary name.
+priv fn json_key_table(slots: Vec<JsonSlot>, skip_key: str, skip_slot: u64) -> str {
+    let spare: u64 = if skip_key.len() > 0 { skip_key.len() + 4 } else { 0 }
+    for ws in slots {
+        if ws.slot is .None { continue }
+        spare += ws.policy.name.len() + 4
+        if ws.policy.alias.len() > 0 { spare += ws.policy.alias.len() + 4 }
+    }
+    let out = std.text.with_capacity(spare)
+    for ws in slots {
+        let .Some(slot) = ws.slot else { continue }
+        json_derive_table_push(mut out, slot, ws.policy.name)
+        if ws.policy.alias.len() > 0 {
+            json_derive_table_push(mut out, slot, ws.policy.alias)
+        }
+    }
+    if skip_key.len() > 0 {
+        json_derive_table_push(mut out, skip_slot, skip_key)
+    }
+    json_derive_table_index(move out)
+}
+
+/// Encodes expected type names for the required slots covered by `req_mask`.
+priv fn json_type_table(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    slots: Vec<JsonSlot>,
+    req_mask: u64,
+) -> str {
+    let out = std.text.with_capacity(slots.len() * 16)
+    for ws in slots {
+        let .Some(slot) = ws.slot else { continue }
+        if (req_mask & (1u64 << slot)) == 0 { continue }
+        let tname = json_expected_type_name(s, b, ws.field)
+        json_derive_table_push(mut out, slot, tname)
+    }
+    out
+}
+
+/// Conservative check for whether a slot of type `ty` (or `Option<ty>`) may emit drop glue.
+priv fn json_ty_can_drop(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> bool {
+    if json_b_ty_node(b, ty) is .Bool | .Unit | .Scalar { return false }
+    match json_b_instance_item(s, b, ty, "std.Option") {
+        .Some(inner) => json_ty_can_drop(s, b, inner),
+        .None => true,
+    }
+}
+
+priv fn json_ty_eq(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty) -> bool {
+    if a.id == c.id { return true }
+    match json_b_ty_node(b, a) {
+        std.meta.TyNode.Bool => json_b_ty_node(b, c) is std.meta.TyNode.Bool,
+        std.meta.TyNode.Str => json_b_ty_node(b, c) is std.meta.TyNode.Str,
+        std.meta.TyNode.Unit => json_b_ty_node(b, c) is std.meta.TyNode.Unit,
+        std.meta.TyNode.Scalar { kind: k1 } => match json_b_ty_node(b, c) {
+            std.meta.TyNode.Scalar { kind: k2 } => scalar_name(k1) == scalar_name(k2),
+            _ => false,
+        },
+        std.meta.TyNode.Param { index: i1 } => match json_b_ty_node(b, c) {
+            std.meta.TyNode.Param { index: i2 } => i1 == i2,
+            _ => false,
+        },
+        std.meta.TyNode.Named { def: d1, args: a1 } => match json_b_ty_node(b, c) {
+            std.meta.TyNode.Named { def: d2, args: a2 } => {
+                if d1.id != d2.id || a1.len() != a2.len() { return false }
+                for i: u64 in 0..a1.len() {
+                    if !json_ty_eq(b, a1[i], a2[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv struct JsonTypeGroup {
+    priv ty: std.meta.Ty,
+    priv raw: bool,
+    priv idxs: std.Vec<u64>,
+}
+
+priv fn json_is_leaf_scalar(b: std.meta.Builder, ty: std.meta.Ty) -> bool {
+    match json_b_ty_node(b, ty) {
+        std.meta.TyNode.Str | std.meta.TyNode.Bool => true,
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U8 | std.meta.Scalar.U16 | std.meta.Scalar.U32 | std.meta.Scalar.U64
+                | std.meta.Scalar.I8 | std.meta.Scalar.I16 | std.meta.Scalar.I32 | std.meta.Scalar.I64
+                | std.meta.Scalar.F32 | std.meta.Scalar.F64 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Reads a member value without a per-field `try/catch`. Leaf primitives (`bool`, `str`, numeric
+/// scalars) ignore `depth` and always skip leading whitespace before recording `Bad.at`, so
+/// skip a single post-colon space inline and call `std.json.get_str` / `from_json` directly.
+priv fn json_read_value_plain(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, ty: std.meta.Ty, policy: JsonFieldPolicy, depth: std.meta.Expr) -> std.meta.Expr {
+    if policy.raw { return json_read_raw(mut b, depth) }
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (tr, name) = (cx.trait_def, cx.dec_name.clone())
+    if json_is_leaf_scalar(b, ty) {
+        let call = if json_b_ty_node(b, ty) is std.meta.TyNode.Str {
+            quote { std.json.get_str($bytes, mut $at)? }
+        } else {
+            quote { $tr.$name($bytes, mut $at)? }
+        }
+        return quote { if $at < $bytes.len && $bytes[$at] == ' ' { $at = $at + 1u64 }; $call }
+    }
+    if json_b_instance_item(s, b, ty, "std.Option") is std.Option.Some { value: inner } {
+        if json_is_leaf_scalar(b, inner) {
+            let call = json_read_at(mut b, cx, depth)
+            return quote { if $at < $bytes.len && $bytes[$at] == ' ' { $at = $at + 1u64 }; $call }
+        }
+    }
+    json_read_at(mut b, cx, depth)
+}
+
+priv fn json_store_slot(mut b: std.meta.Builder, opt: std.meta.Def, ty: std.meta.Ty, slot: u64, is_unboxed: bool, bool_mask: u64, bool_init: u64, val: std.meta.Expr) -> std.meta.Expr {
+    let bit_v: u64 = 1u64 << slot
+    if is_unboxed && (bool_mask & bit_v) != 0u64 {
+        let jb = std.meta.local(mut b, "j_bools")
+        let bit = quote { $bit_v }
+        if (bool_init & bit_v) != 0u64 {
+            return quote { if !$val { $jb = $jb ^ $bit } }
+        }
+        return quote { if $val { $jb = $jb | $bit } }
+    }
+    if is_unboxed {
+        let place = std.meta.local(mut b, std.meta.numbered("j_f", slot))
+        quote { $place = $val }
+    } else {
+        let place = std.meta.local(mut b, std.meta.numbered("j_o", slot))
+        let some = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ty], variant: "Some", fields: [std.meta.FieldInit { name: "value", value: val }] })
+        quote { $place = $some }
+    }
+}
+
+/// Infallible absent expression for `std.Option<T>`, `std.Vec<T>`, and `str`, avoiding a
+/// `Result<T, Bad>` wrapper.
+priv fn json_direct_absent(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    field: std.meta.Field,
+) -> Option<std.meta.Expr> {
+    if json_b_instance_item(s, b, field.ty, "std.Option") is .Some(inner) {
+        let none = std.meta.ExprNode.EnumInit {
+            ty: cx.opt, type_args: [inner], variant: "None", fields: [],
+        }
+        return .Some(std.meta.push_expr(mut b, none))
+    }
+    if json_b_instance_item(s, b, field.ty, "std.Vec") is .Some {
+        let empty = std.meta.ExprNode.List { items: [], clause: .None }
+        return .Some(std.meta.push_expr(mut b, empty))
+    }
+    if json_b_is_str(b, field.ty) {
+        return .Some(quote { "" })
+    }
+    .None
+}
+
+/// Initializer for an unboxed one-pass slot when `j_seen` tracks presence separately.
+priv fn json_unboxed_init(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    ws: JsonSlot,
+) -> Option<std.meta.Expr> {
+    if ws.policy.presence is .DefaultTrait | .Computed {
+        return .None
+    }
+    if ws.policy.presence is .Literal { value: lit } {
+        if json_b_ty_node(b, ws.field.ty) is .Bool | .Str | .Scalar {
+            return .Some(std.meta.push_expr(mut b, .Lit { lit: lit.clone() }))
+        }
+        return .None
+    }
+    if json_direct_absent(mut b, s, cx, ws.field) is .Some(init) {
+        return .Some(init)
+    }
+    let node = json_b_ty_node(b, ws.field.ty)
+    if node is .Bool { return .Some(quote { false }) }
+    if node is .Scalar { kind } {
+        return match kind {
+            .U8 => .Some(quote { 0u8 }),
+            .U16 => .Some(quote { 0u16 }),
+            .U32 => .Some(quote { 0u32 }),
+            .U64 => .Some(quote { 0u64 }),
+            .I8 => .Some(quote { 0i8 }),
+            .I16 => .Some(quote { 0i16 }),
+            .I32 => .Some(quote { 0i32 }),
+            .I64 => .Some(quote { 0i64 }),
+            .F32 => .Some(quote { 0.0f32 }),
+            .F64 => .Some(quote { 0.0f64 }),
+            .F16 | .Bool => .None,
+        }
+    }
+    .None
+}
+
+/// Decodes the validated JSON key starting at `ks` and fails `Bad` naming it as unknown.
+priv fn json_fail_unknown(mut b: std.meta.Builder, ks: std.meta.Expr) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    quote { fail json_derive_bad_unknown($bytes, mut $at, $ks) }
+}
+
+/// Opens and walks one JSON object via [[json_scan_loop]] ([[json_derive_scan_next_field]]),
+/// saving or decoding each matched slot according to `mode`.
+priv fn json_scan_members(
+    mut b: std.meta.Builder,
+    cx: JsonCx,
+    slots: Vec<JsonSlot>,
+    base_depth: u64,
+    mode: JsonMemberMode,
+    deny_unknown: bool,
+    skip_key: str,
+) -> std.meta.Expr {
+    let ks = std.meta.local(mut b, "j_ks")
+    let hit = std.meta.local(mut b, "j_hit")
+    let skip = json_skip(mut b, cx, base_depth)
+    let count: u64 = slots.len()
+    let has_skip: bool = skip_key.len() > 0
+    let key_table = json_key_table(slots, skip_key, count)
+    let store_arms: std.Vec<std.meta.MatchArm> = []
+    for ws in slots {
+        let .Some(slot) = ws.slot else { continue }
+        let save = match mode {
+            .Save => json_save_offset(mut b, cx, ws, slot),
+            .Decode => json_decode_store(mut b, cx, cx.opt, ws, slot, base_depth),
+        }
+        store_arms.push(json_u64_arm(mut b, slot, save))
+    }
+    let noop = quote { () }
+    if has_skip {
+        let skip_arm = if mode is .Decode { skip } else { noop }
+        store_arms.push(json_u64_arm(mut b, count, skip_arm))
+    }
+    let store = json_match_u64(mut b, hit, mut store_arms, noop)
+    let on_match = if mode is .Decode { store } else { quote { $store; $skip } }
+    let on_unknown = if deny_unknown { json_fail_unknown(mut b, ks) } else { skip }
+    json_scan_loop(mut b, cx, key_table, on_match, on_unknown, base_depth)
+}
+
+/// The single-pass record reader for a struct the fast scanner may read (no `flatten`, refined
+/// or computed-default member, not recursive). For structs with `<= 64` slots, keeps all field
+/// locals outside a single `try/catch` (collapsing per-field error/drop blocks and `Result`
+/// stack allocas), tracks seen/duplicate/required slots in one `u64` bitmask, and stores
+/// scalars, `str`, `Option<T>`, and `Vec<T>` directly without an extra `Option` wrapper.
+priv fn json_onepass_struct(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, plan: JsonPlan, deny_unknown: bool, mut steps: std.Vec<std.meta.Step>) -> std.meta.Expr fails { std.meta.Refused } {
+    let count: u64 = plan.slots.len()
+    let opt = cx.opt
+    if count > 64u64 {
+        for k: u64 in 0..count {
+            let ws: JsonSlot = plan.slots[k]
+            if ws.slot is std.Option.Some { value: slot } {
+                let oty: std.meta.Ty = json_opt_ty(mut b, opt, ws.field.ty)
+                let none: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ws.field.ty], variant: "None", fields: [] })
+                steps.push(std.meta.Step.Let { name: std.meta.numbered("j_o", slot), ty: oty, value: none })
+            }
+        }
+        let scan = json_scan_members(mut b, cx, plan.slots, 1, .Decode, deny_unknown, "")
+        steps.push(.Do { expr: scan })
+        for k: u64 in 0..count {
+            let ws: JsonSlot = plan.slots[k]
+            if ws.slot is std.Option.Some { value: slot } {
+                let missing: std.meta.Expr = json_missing(mut b, s, cx, ws.field, ws.policy)?
+                let o = std.meta.local(mut b, std.meta.numbered("j_o", slot))
+                let pick = quote { match move $o { $opt.Some { value: v } => v, _ => $missing } }
+                steps.push(std.meta.Step.Let { name: std.meta.numbered("j_f", slot), ty: ws.field.ty, value: pick })
+            }
+        }
+        return json_build_record(mut b, s, cx, s.target, "", std.Option<std.meta.Ty>.None, plan.slots, plan.nodes, 1u64)?
+    }
+    let (u, bad, skip_ws) = (cx.u64_ty, cx.bad, cx.skip)
+    let (bytes, at, depth) = (
+        std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2),
+    )
+    let limit = std.json.MAX_DEPTH
+    let name = cx.name.clone()
+    let open_expr = quote {
+        let j_n: $(u) = std.slice.len($bytes)
+        let j_op: $(u) = if !(std.os.target() is std.os.Os.Wasm) {
+            if $at < j_n && $bytes[$at] > ' ' { $at } else { $(skip_ws)($bytes, $at) }
+        } else {
+            $at
+        }
+        if j_op < j_n && $bytes[j_op] == '{' && $depth < $limit {
+            $at = j_op + 1u64
+        } else {
+            json_derive_open_object($bytes, mut $at, $depth, $name)?
+        }
+    }
+    steps.push(.Do { expr: open_expr })
+    steps.push(std.meta.Step.Let { name: "j_d1", ty: u, value: quote { $depth + 1u64 } })
+    let d1 = std.meta.local(mut b, "j_d1")
+    let unboxed: std.Vec<bool> = []
+    let req_mask: u64 = 0u64
+    let bool_mask: u64 = 0u64
+    let bool_init: u64 = 0u64
+    let seen_fallible_absent: bool = false
+    let has_drop_slot = false
+    for k: u64 in 0..count {
+        let ws: JsonSlot = plan.slots[k]
+        if ws.slot is std.Option.Some { value: slot } {
+            if json_ty_can_drop(s, b, ws.field.ty) { has_drop_slot = true }
+            let bit_v: u64 = 1u64 << slot
+            if ws.policy.presence is JsonPresence.Required {
+                if !seen_fallible_absent { req_mask = req_mask | bit_v }
+            } else if ws.policy.presence is JsonPresence.Absent {
+                if json_direct_absent(mut b, s, cx, ws.field) is std.Option.None {
+                    seen_fallible_absent = true
+                }
+            }
+            match json_unboxed_init(mut b, s, cx, ws) {
+                std.Option.Some { value: init } => {
+                    if json_b_ty_node(b, ws.field.ty) is std.meta.TyNode.Bool {
+                        bool_mask = bool_mask | bit_v
+                        if ws.policy.presence is JsonPresence.Literal { value: lit } {
+                            if lit is std.meta.Literal.Bool { value: true } {
+                                bool_init = bool_init | bit_v
+                            }
+                        }
+                    } else {
+                        steps.push(std.meta.Step.Let { name: std.meta.numbered("j_f", slot), ty: ws.field.ty, value: init })
+                    }
+                    unboxed.push(true)
+                },
+                std.Option.None => {
+                    let oty: std.meta.Ty = json_opt_ty(mut b, opt, ws.field.ty)
+                    let none: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ws.field.ty], variant: "None", fields: [] })
+                    steps.push(std.meta.Step.Let { name: std.meta.numbered("j_o", slot), ty: oty, value: none })
+                    unboxed.push(false)
+                },
+            }
+        } else {
+            unboxed.push(false)
+        }
+    }
+    if bool_mask != 0u64 {
+        let bi = quote { $bool_init }
+        steps.push(std.meta.Step.Let { name: "j_bools", ty: u, value: bi })
+    }
+    let end = quote { $count }
+    steps.push(std.meta.Step.Let { name: "j_seen", ty: u, value: quote { 0u64 } })
+    steps.push(std.meta.Step.Let { name: "j_ef", ty: u, value: end })
+    let seen = std.meta.local(mut b, "j_seen")
+    let ef = std.meta.local(mut b, "j_ef")
+    let start0 = std.meta.local(mut b, "j_start")
+    let ks = std.meta.local(mut b, "j_ks")
+    let hit = std.meta.local(mut b, "j_hit")
+    let key_tbl = std.meta.str_lit(mut b, json_key_table(plan.slots, "", 0u64))
+    // Group slots sharing the same (type, raw) so the general fallback loop emits one decode call
+    // and one `?` unwind path per distinct field type instead of one per field.
+    let groups: std.Vec<JsonTypeGroup> = []
+    let part_idxs: std.Vec<u64> = []
+    for k: u64 in 0..count {
+        let ws: JsonSlot = plan.slots[k]
+        if !(ws.slot is std.Option.Some) { continue }
+        part_idxs.push(k)
+        let gi: u64 = groups.len()
+        for g: u64 in 0..groups.len() {
+            if groups[g].raw == ws.policy.raw && json_ty_eq(b, groups[g].ty, ws.field.ty) {
+                gi = g; break
+            }
+        }
+        if gi == groups.len() {
+            groups.push(JsonTypeGroup { ty: ws.field.ty, raw: ws.policy.raw, idxs: [k] })
+        } else {
+            groups[gi].idxs.push(k)
+        }
+    }
+    let decode_arms: std.Vec<std.meta.MatchArm> = []
+    let noop = quote { () }
+    for grp in groups {
+        let k0 = grp.idxs[0]
+        let ws0: JsonSlot = plan.slots[k0]
+        let read_v = json_read_value_plain(mut b, s, cx, grp.ty, ws0.policy, d1)
+        if grp.idxs.len() == 1u64 {
+            let .Some(slot) = ws0.slot else { continue }
+            let assign = json_store_slot(mut b, opt, grp.ty, slot, unboxed[k0], bool_mask, bool_init, read_v)
+            decode_arms.push(json_u64_arm(mut b, slot, assign))
+        } else {
+            let alts: std.Vec<std.meta.Pat> = []
+            let store_arms: std.Vec<std.meta.MatchArm> = []
+            for k in grp.idxs {
+                let ws: JsonSlot = plan.slots[k]
+                let .Some(slot) = ws.slot else { continue }
+                alts.push(std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: slot }))
+                let jv = std.meta.local(mut b, "j_v")
+                let assign = json_store_slot(mut b, opt, grp.ty, slot, unboxed[k], bool_mask, bool_init, jv)
+                store_arms.push(json_u64_arm(mut b, slot, assign))
+            }
+            let inner = json_match_u64(mut b, hit, mut store_arms, noop)
+            let body = std.meta.let_expr(mut b, "j_v", grp.ty, read_v, inner)
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Or { alts })
+            decode_arms.push(std.meta.arm(mut b, pat, body))
+        }
+    }
+    let decode_match = json_match_u64(mut b, hit, mut decode_arms, noop)
+    let skip_val = cx.skip_val
+    let np: u64 = part_idxs.len()
+    let unknown_expr = if deny_unknown {
+        json_fail_unknown(mut b, ks)
+    } else {
+        quote { $(skip_val)($bytes, mut $at, $d1)? }
+    }
+    let on_match = if np > 0u64 {
+        quote {
+            let j_bit: $(u) = 1u64 << $hit
+            if ($seen & j_bit) != 0u64 {
+                $ef = $hit
+                fail json_derive_bad_duplicate($ks)
+            }
+            $ef = $hit
+            $decode_match
+            $seen = $seen | j_bit
+            $ef = $end
+        }
+    } else {
+        noop
+    }
+    let req_check = if req_mask != 0u64 {
+        let rm = quote { $req_mask }
+        let type_tbl = std.meta.str_lit(mut b, json_type_table(s, b, plan.slots, req_mask))
+        quote {
+            if ($seen & $rm) != $rm {
+                $ef = std.u64.trailing_zeros($rm ^ ($seen & $rm))
+                fail json_derive_bad_missing($start0, $type_tbl, $ef)
+            }
+        }
+    } else {
+        quote { () }
+    }
+    let first_init = quote { $seen == 0u64 }
+    let scan_loop = json_field_loop(mut b, cx, key_tbl, first_init, .Keep, on_match, unknown_expr)
+    let fallback_loop = quote {
+        $scan_loop
+        $req_check
+    }
+    // Zero-rewind declaration-order fast prefix (pruned on wasm32 by `prune_target_blocks`):
+    // writes straight into `j_f`/`j_o` and `j_seen`. On any mismatch or trailing
+    // unknown/duplicate key, leaves `at` untouched at the delimiter and falls straight into
+    // `fallback_loop` without discarding any decoded field.
+    let try_inner = if np > 0u64 && np <= 64u64 {
+        let jdone = std.meta.local(mut b, "j_done")
+        let p0 = std.meta.local(mut b, "j_p0")
+        let kp = std.meta.local(mut b, "j_kp")
+        let first_req: u64 = for idx: u64 in 0..np {
+            if plan.slots[part_idxs[idx]].policy.presence is JsonPresence.Required { break idx }
+        } else { np }
+        let cont: std.meta.Expr = quote {
+            let j_ce: $(u) = $(skip_ws)($bytes, $at);
+            if j_ce < $bytes.len && $bytes[j_ce] == '}' { $at = j_ce + 1u64; $jdone = true }
+        }
+        for r: u64 in 0..np {
+            let idx = np - 1u64 - r
+            let k = part_idxs[idx]
+            let ws: JsonSlot = plan.slots[k]
+            let .Some(slot) = ws.slot else { continue }
+            let key_lit = json_lit(ws.policy.name).concat(":")
+            let fl = quote { $(key_lit.len) }
+            let sl = quote { $slot }
+            let bit_v: u64 = 1u64 << slot
+            let bit = quote { $bit_v }
+            let is_req = ws.policy.presence is JsonPresence.Required
+            let fixed = idx == 0u64 || idx > first_req
+            let base_p = if idx == 0u64 { p0 } else { kp }
+            let m = json_match_lit(mut b, base_p, key_lit)
+            let read_v = json_read_value_plain(mut b, s, cx, ws.field.ty, ws.policy, d1)
+            let store = json_store_slot(mut b, opt, ws.field.ty, slot, unboxed[k], bool_mask, bool_init, read_v)
+            let decode_and_mark = quote {
+                $at = $base_p + $fl;
+                $ef = $sl;
+                $store;
+                $seen = $seen | $bit
+            }
+            cont = if idx == 0u64 {
+                if is_req {
+                    quote { if $m { $decode_and_mark; $cont } }
+                } else {
+                    quote { if $m { $decode_and_mark }; $cont }
+                }
+            } else if fixed && is_req {
+                let inner = quote { if $m { $decode_and_mark; $cont } }
+                let kv = quote { $(skip_ws)($bytes, $at + 1u64) }
+                let with_kp = std.meta.let_expr(mut b, "j_kp", u, kv, inner)
+                quote { if $at < $bytes.len && $bytes[$at] == ',' { $with_kp } }
+            } else if fixed {
+                let inner = quote { if $m { $decode_and_mark } }
+                let kv = quote { $(skip_ws)($bytes, $at + 1u64) }
+                let with_kp = std.meta.let_expr(mut b, "j_kp", u, kv, inner)
+                quote { if $at < $bytes.len && $bytes[$at] == ',' { $with_kp }; $cont }
+            } else {
+                let kv = quote { if $seen != 0u64 { if $at < $bytes.len && $bytes[$at] == ',' { $(skip_ws)($bytes, $at + 1u64) } else { $bytes.len } } else { $p0 } }
+                let inner = if is_req {
+                    quote { if $m { $decode_and_mark; $cont } }
+                } else {
+                    quote { if $m { $decode_and_mark }; $cont }
+                }
+                std.meta.let_expr(mut b, "j_kp", u, kv, inner)
+            }
+        }
+        let p0_val = quote { $(skip_ws)($bytes, $at) }
+        let prefix = std.meta.let_expr(mut b, "j_p0", u, p0_val, cont)
+        let body = quote {
+            if !(std.os.target() is std.os.Os.Wasm) {
+                $prefix
+                $ef = $end
+            }
+            if !$jdone { $fallback_loop }
+        }
+        let df = quote { false }
+        std.meta.let_expr(mut b, "j_done", cx.bool_ty, df, body)
+    } else {
+        fallback_loop
+    }
+    // Capture failure into `j_err` on wide structs or whenever a slot may drop, keeping outer
+    // `j_f`/`j_o` locals live across `try` so they drop once at the single `fail` below instead
+    // of at every `?` site. Small trivially-copied structs skip the `Option<Bad>` slot.
+    let walk = if count > 8u64 || has_drop_slot {
+        let bad_ty = std.meta.push_ty(mut b, .Named { def: bad, args: [] })
+        let err_ty = json_opt_ty(mut b, opt, bad_ty)
+        let err_none = std.meta.push_expr(
+            mut b,
+            .EnumInit { ty: opt, type_args: [bad_ty], variant: "None", fields: [] },
+        )
+        let jerr = std.meta.local(mut b, "j_err")
+        let walk_inner = quote {
+            try { $try_inner } catch {
+                e => { $jerr = $opt.Some { value: e } },
+            }
+            match move $jerr {
+                $opt.Some { value: e } => {
+                    fail json_derive_bad_in_slot(move e, $key_tbl, $ef)
+                },
+                $opt.None => (),
+            }
+        }
+        std.meta.let_expr(mut b, "j_err", err_ty, err_none, walk_inner)
+    } else if np > 0u64 {
+        quote {
+            try { $try_inner } catch {
+                e => fail json_derive_bad_in_slot(move e, $key_tbl, $ef),
+            }
+        }
+    } else {
+        try_inner
+    }
+    steps.push(std.meta.Step.Do { expr: walk })
+    for k: u64 in 0..count {
+        let ws: JsonSlot = plan.slots[k]
+        if ws.slot is std.Option.Some { value: slot } {
+            let bit_v: u64 = 1u64 << slot
+            if unboxed[k] {
+                // Required slots after a fallible-absent field stay out of `req_mask` so
+                // field-order error precedence with earlier `absent()` calls is preserved.
+                if ws.policy.presence is JsonPresence.Required && (req_mask & bit_v) == 0u64 {
+                    let bit = quote { $bit_v }
+                    let miss: std.meta.Expr = json_missing(mut b, s, cx, ws.field, ws.policy)?
+                    steps.push(std.meta.Step.Do { expr: quote { if ($seen & $bit) == 0u64 { $miss } } })
+                }
+                if (bool_mask & bit_v) != 0u64 {
+                    let jb = std.meta.local(mut b, "j_bools")
+                    let bit = quote { $bit_v }
+                    let bv = quote { ($jb & $bit) != 0u64 }
+                    steps.push(std.meta.Step.Let { name: std.meta.numbered("j_f", slot), ty: ws.field.ty, value: bv })
+                }
+                continue
+            }
+            let missing: std.meta.Expr = if (req_mask & (1u64 << slot)) != 0u64 {
+                json_fail(mut b, cx, start0, std.Option.None, "", "Missing")
+            } else {
+                json_missing(mut b, s, cx, ws.field, ws.policy)?
+            }
+            let o = std.meta.local(mut b, std.meta.numbered("j_o", slot))
+            let pick = quote { match move $o { $opt.Some { value: v } => v, _ => $missing } }
+            steps.push(std.meta.Step.Let { name: std.meta.numbered("j_f", slot), ty: ws.field.ty, value: pick })
+        }
+    }
+    json_build_record(mut b, s, cx, s.target, "", std.Option<std.meta.Ty>.None, plan.slots, plan.nodes, 1u64)?
+}

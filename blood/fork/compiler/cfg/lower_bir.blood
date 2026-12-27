@@ -1,0 +1,421 @@
+namespace blood.cfg;
+
+/// Lowering a checked graph toward BIR, reading no ownership facts. `lower_bir` rewrites `g`, a
+/// copy of `source`: named closures become slot refs, `fails` becomes a result enum, a repeat's
+/// length is checked; then every slot and constant ref is declared. Returns each source block's
+/// tail, the last part when a block was split. `blood.own.plan_cfg` runs it first, and the stage
+/// and control-register passes below while it plans what each slot owns.
+pub fn lower_bir(source: Cfg, sigs: blood.Sigs, extern_sigs: Map<OpId, compiler.CSignature>, mut g: Cfg, mut env: WriteEnv) -> Vec<BlockId> fails { blood.Unsupported } {
+    // Project only the emission copy, after ownership has seen the complete
+    // service call and before either ordinary or fallible call ABI lowering.
+    for (id, target) in env.forwarded_calls {
+        let call = forward_call(sigs, g.evidence, g.op_view(id), target)?
+        blood.put(mut g.ops, id, move call) ?? fail cfg_malformed()
+    }
+    let nb = source.blocks.rows.len()
+    let tails: Vec<BlockId> = [blood.Ordinal.of(i) for i in 0..nb]
+    let owner: Vec<u64> = [i for i in 0..nb]
+    lower_closures(source, sigs, extern_sigs, mut g, mut env)?
+    lower_failures_with_owner(source, sigs, extern_sigs, mut g, mut env, mut tails, mut owner)?
+    lower_repeat_checks_with_owner(mut g, mut env, mut tails, mut owner)?
+    lower_assert_checks(mut g, mut env)?
+    lower_local_declarations(source, g, mut env)?
+    lower_const_refs(sigs, g, mut env)
+    tails
+}
+
+priv fn lower_call_temp_needs_place(env: WriteEnv, ty: blood.TyId, binder: blood.Binder) -> bool fails { blood.Unsupported } {
+    match binder {
+        blood.Binder.Move => false
+        blood.Binder.Mut => true
+        blood.Binder.View => !compiler.reads_by_value(env.module, lower_type(env, ty)?)
+    }
+}
+
+pub fn lower_type(env: WriteEnv, ty: blood.TyId) -> u32 fails { blood.Unsupported } {
+    env_bir_ty(env, ty) ?? fail cfg_malformed()
+}
+
+pub fn lower_storage(env: WriteEnv, ty: blood.TyId, mut memo: compiler.AbiMemo) -> TempStorage fails { blood.Unsupported } {
+    lower_storage_bir(env, lower_type(env, ty)?, mut memo)
+}
+
+priv fn lower_storage_bir(env: WriteEnv, bir_ty: u32, mut memo: compiler.AbiMemo) -> TempStorage {
+    if compiler.owns_buf(env.module, bir_ty, mut memo) { TempStorage.Counted } else { TempStorage.Bits }
+}
+
+priv fn lower_slot_kind(binder: blood.Binder) -> compiler.BirSlotKind {
+    match binder { blood.Binder.View => compiler.BirSlotKind.ParamBorrow, blood.Binder.Mut => compiler.BirSlotKind.ParamInout, blood.Binder.Move => compiler.BirSlotKind.ParamSink }
+}
+
+priv fn lower_local_name(i: u64) -> str {
+    match i {
+        0 => "local0", 1 => "local1", 2 => "local2", 3 => "local3", 4 => "local4", 5 => "local5", 6 => "local6", 7 => "local7",
+        8 => "local8", 9 => "local9", 10 => "local10", 11 => "local11", 12 => "local12", 13 => "local13", 14 => "local14", 15 => "local15",
+        16 => "local16", 17 => "local17", 18 => "local18", 19 => "local19", 20 => "local20", 21 => "local21", 22 => "local22", 23 => "local23",
+        24 => "local24", 25 => "local25", 26 => "local26", 27 => "local27", 28 => "local28", 29 => "local29", 30 => "local30", 31 => "local31",
+        _ => "local$i",
+    }
+}
+
+priv fn lower_local_declarations(source: Cfg, g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    if env.header.slots.len() != 0 || env.temp_slots.len() != 0 { fail cfg_malformed() }
+    let n_locals = source.locals.rows.len()
+    let params = source.header.param_count.to_u64()
+    if params > n_locals { fail cfg_malformed() }
+    env.defined_temps = cfg_defined_temps(g)
+    env.header.slots = Vec.with_capacity(n_locals + 4)
+    env.header.params = Vec.with_capacity(params)
+    for i in 0..n_locals {
+        let local = source.local_at(i)
+        let ty = lower_type(env, local.ty)?
+        let kind = if i >= params { compiler.BirSlotKind.Local }
+            else if local.binder is blood.Binder.View && compiler.reads_by_value(env.module, ty) { compiler.BirSlotKind.ParamValue }
+            else { lower_slot_kind(local.binder) }
+        let lname = lower_local_name(i)
+        env.header.slots.push(compiler.BirSlot { id: i.to_u32(), name: lname.clone(), ty, kind, pres_local: local.pres_local, ownership: compiler.BirSlotOwn.Ordinary })
+        if i < params { env.header.params.push(compiler.BirParam { slot: i.to_u32(), name: lname, ty, convention: blood.binder_convention(local.binder) }) }
+    }
+    for pi in 0..g.places.rows.len() {
+        if g.places.rows[pi].root is Root.Temp { temp } && !cfg_defines(env, temp) && !env.temp_slots.contains(temp) {
+            let id = env.header.slots.len().to_u32()
+            env.temp_slots.insert(temp, id)
+            env.header.slots.push(compiler.BirSlot { id, name: "temp$id", ty: lower_type(env, g.temp_ty(temp))?, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+        }
+    }
+}
+
+@inline
+priv fn lower_site_place(g: Cfg, site: UseId) -> u64 fails { blood.Unsupported } {
+    blood.Ordinal.index(write_site_place(g, site) ?? fail cfg_malformed())
+}
+
+/// Staging and slot-borrow policy for an `Op.Intrinsic` whose `args[0]` may be staged into an
+/// ordinary temporary slot. Shared by `lower_stage_declarations` and `staged_intrinsic_borrows` so
+/// staging membership and in-place `DropSlot` eligibility stay in one table keyed by `IntrinsicId`.
+@derive(Eq, Copy)
+priv enum StagedIntrinsic {
+    /// Stages `args[0]` whenever it resolves to a defined temp; result never borrows the slot.
+    NoBorrow
+    /// Stages `args[0]` whenever it resolves to a defined temp; result always borrows the slot.
+    AlwaysBorrows
+    /// Stages `args[0]` whenever it resolves to a defined temp; borrows when `dst` is a view or borrowed temp.
+    StrView
+    /// Stages `args[0]` whenever it resolves to a defined temp; borrows when `dst` is `view T` of `buf<T>`.
+    BufGet
+    /// Stages `args[0]` only for a `Deref`-rooted `Arg.Site`; borrows when `dst` is `view T`.
+    LendDeref
+}
+
+/// Classify `row`'s `args[0]` staging rule. Returns `Option.None` for intrinsics that do not stage
+/// `args[0]` into an ordinary temp slot (including `CellDropAt`, which stages `type_args[0]` as
+/// `BirSlotOwn.CellDrop`); `staged_intrinsic_borrows` treats `Option.None` as `true` (fail closed).
+@inline
+priv fn staged_intrinsic_kind(row: blood.intrinsics.IntrinsicId) -> Option<StagedIntrinsic> {
+    match row {
+        blood.intrinsics.IntrinsicId.BufLen
+        | blood.intrinsics.IntrinsicId.SliceLen
+        | blood.intrinsics.IntrinsicId.BufDropFrom => Option.Some(StagedIntrinsic.NoBorrow)
+        blood.intrinsics.IntrinsicId.BufSlice
+        | blood.intrinsics.IntrinsicId.RtSliceFromParts
+        | blood.intrinsics.IntrinsicId.RtBindBorrow
+        | blood.intrinsics.IntrinsicId.SliceSplitAtMut => Option.Some(StagedIntrinsic.AlwaysBorrows)
+        blood.intrinsics.IntrinsicId.BufStrView => Option.Some(StagedIntrinsic.StrView)
+        blood.intrinsics.IntrinsicId.BufGet => Option.Some(StagedIntrinsic.BufGet)
+        blood.intrinsics.IntrinsicId.Lend => Option.Some(StagedIntrinsic.LendDeref)
+        _ => Option.None
+    }
+}
+
+pub fn lower_stage_declarations(g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
+    let drop_memo: Option<compiler.AbiMemo> = Option.None
+    for i in 0..g.ops.rows.len() {
+        let oi: OpId = blood.Ordinal.of(i)
+        match g.ops.rows[i] {
+            Op.Make { dst, shape: Shape.Array, parts } => {
+                let dt = lower_type(env, g.temp_ty(dst))?
+                if bir_vec_backing(env.module, dt) is Option.Some((_, backing_ty, _)) {
+                    let id = env.header.slots.len().to_u32()
+                    let ei = env_ensure_op(mut env, oi)
+                    env.ops[ei].slot = Option.Some(id)
+                    env.header.slots.push(compiler.BirSlot { id, name: "vec$id", ty: backing_ty, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                } else if env.module.types[dt.to_u64()] is compiler.BirTypeNode.Slice && parts.len() > 1 {
+                    let id = env.header.slots.len().to_u32()
+                    let ei = env_ensure_op(mut env, oi)
+                    env.ops[ei].slot = Option.Some(id)
+                    env.header.slots.push(compiler.BirSlot { id, name: "slice$id", ty: dt, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                }
+            }
+            Op.Intrinsic { row, args, type_args } => match staged_intrinsic_kind(row) {
+                Option.Some(kind) => match kind {
+                    StagedIntrinsic.NoBorrow | StagedIntrinsic.AlwaysBorrows | StagedIntrinsic.StrView | StagedIntrinsic.BufGet => {
+                        if args.len() > 0 {
+                            match args[0] {
+                                Arg.Site { site } => { let _ = lower_site_place(g, site)? }
+                                Arg.Temp => ()
+                            }
+                            if lower_staged_arg_temp(env, g, args[0]) is Option.Some(temp) {
+                                let id = env.header.slots.len().to_u32()
+                                let ei = env_ensure_op(mut env, oi)
+                                env.ops[ei].slot = Option.Some(id)
+                                env.header.slots.push(compiler.BirSlot { id, name: "stage$id", ty: lower_type(env, g.temp_ty(temp))?, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                            }
+                        }
+                    }
+                    StagedIntrinsic.LendDeref => {
+                        if args.len() == 1 && args[0] is Arg.Site { site } {
+                            // A lend through a computed view planning could not root at a local
+                            // (`take_view(env.program.files[i], rebind(mut env))`): the view is staged and
+                            // the lend steps through it, so it never lends the staged slot itself.
+                            let pi = lower_site_place(g, site)?
+                            if g.places.rows[pi].root is Root.Temp { temp } && cfg_defines(env, temp) && g.places.rows[pi].steps.len() > 0 && g.places.rows[pi].steps[0] is Step.Deref {
+                                let id = env.header.slots.len().to_u32()
+                                let ei = env_ensure_op(mut env, oi)
+                                env.ops[ei].slot = Option.Some(id)
+                                env.header.slots.push(compiler.BirSlot { id, name: "stage$id", ty: lower_type(env, g.temp_ty(temp))?, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                            }
+                        }
+                    }
+                }
+                Option.None => if row is blood.intrinsics.IntrinsicId.CellDropAt && type_args.len() == 1 {
+                    let bir_ty = lower_type(env, type_args[0])?
+                    let m = std.mem.take(mut drop_memo) ?? compiler.abi_memo(env.module)
+                    let owned = compiler.owns_buf(env.module, bir_ty, mut m)
+                    drop_memo = Option.Some(move m)
+                    if owned {
+                        let id = env.header.slots.len().to_u32()
+                        let ei = env_ensure_op(mut env, oi)
+                        env.ops[ei].slot = Option.Some(id)
+                        env.header.slots.push(compiler.BirSlot { id, name: "stage$id", ty: bir_ty, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.CellDrop })
+                    }
+                }
+            }
+            Op.Read { site } | Op.Bind { site } => {
+                let pi = lower_site_place(g, site)?
+                if g.places.rows[pi].root is Root.Temp { temp } && cfg_defines(env, temp) && write_place_needs_stage(g.places.rows[pi].steps) {
+                    let id = env.header.slots.len().to_u32()
+                    let ei = env_ensure_op(mut env, oi)
+                    env.ops[ei].slot = Option.Some(id)
+                    env.header.slots.push(compiler.BirSlot { id, name: "stage$id", ty: lower_type(env, g.temp_ty(temp))?, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                }
+            }
+            Op.Call { args, conventions } => {
+                let has_ext = op_has_extern(env, oi)
+                let ext: Option<ExternCall> = if has_ext { env.ops[i].extern_call.clone() } else { Option.None }
+                let staged: Vec<StagedArg> = []
+                for j in 0..args.len() {
+                    let stage_temp: Option<TempId> = match args[j] {
+                        Arg.Site { site } => {
+                            let pi = lower_site_place(g, site)?
+                            match g.places.rows[pi].root {
+                                Root.Temp { temp } => {
+                                    if !cfg_defines(env, temp) || (g.places.rows[pi].steps.len() == 0 && j < conventions.len() && call_site_needs_value(env, ext, g.places.rows[pi].ty, conventions[j], j)) {
+                                        Option.None
+                                    } else {
+                                        Option.Some(temp)
+                                    }
+                                }
+                                Root.Local | Root.Arena => Option.None
+                            }
+                        }
+                        Arg.Temp { temp } => match ext {
+                            Option.Some(e) => match extern_cparam_at(e.sig, j) {
+                                // A capture crosses as its binder says: a moved owner stays by value (`c_capture`).
+                                Option.Some { value: compiler.CParam.Callback { .. } | compiler.CParam.Block { .. } } =>
+                                    if j >= conventions.len() || lower_call_temp_needs_place(env, g.temp_ty(temp), conventions[j])? { Option.Some(temp) } else { Option.None }
+                                Option.Some(cp) => if lower_cparam_needs_place(cp) { Option.Some(temp) } else { Option.None }
+                                Option.None => Option.None
+                            }
+                            Option.None => if j < conventions.len() && lower_call_temp_needs_place(env, g.temp_ty(temp), conventions[j])? { Option.Some(temp) } else { Option.None }
+                        }
+                    }
+                    if stage_temp is Option.Some(temp) {
+                        let id = env.header.slots.len().to_u32()
+                        env.header.slots.push(compiler.BirSlot { id, name: "arg$id", ty: lower_type(env, g.temp_ty(temp))?, kind: compiler.BirSlotKind.Temp, ownership: compiler.BirSlotOwn.Ordinary })
+                        staged.push(StagedArg { index: j, slot: id })
+                    }
+                }
+                if staged.len() > 0 {
+                    let ei = env_ensure_op(mut env, oi)
+                    env.ops[ei].staged = staged
+                }
+            }
+            Op.Fill | Op.Make | Op.Pure | Op.Closure | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => ()
+        }
+    }
+}
+
+priv fn lower_const_refs(sigs: blood.Sigs, g: Cfg, mut env: WriteEnv) {
+    for i in 0..g.ops.rows.len() {
+        let oi: OpId = blood.Ordinal.of(i)
+        let slot = match g.ops.rows[i] {
+            Op.Pure { scalar: Scalar.Const { target: blood.Callee.Slot { slot } } } => Option.Some(slot)
+            Op.Pure { scalar: Scalar.QuoteDef { slot } } => Option.Some(slot)
+            Op.Pure | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Call | Op.Intrinsic
+            | Op.Closure | Op.Assert | Op.Enter | Op.Leave | Op.ScopeEnd | Op.SpliceMut => Option<u16>.None
+        }
+        if slot is Option.Some(slot) && !env.const_refs.contains(oi) {
+            if slot.to_u64() < sigs.slot.len() {
+                let def = sigs.slot[slot.to_u64()]
+                if def.to_u64() < env.module.refs.len() { env.const_refs.insert(oi, def) }
+            }
+        }
+    }
+}
+
+pub fn lower_switch_tags(g: Cfg, temps: TempPlan, mut env: WriteEnv) -> u32 fails { blood.Unsupported } {
+    if temps.blocks.len() < g.blocks.rows.len() { fail cfg_malformed() }
+    let next_reg = temps.flags.len().to_u32()
+    for bi in 0..g.blocks.rows.len() {
+        if g.blocks.rows[bi].term is Term.Switch { on } {
+            let ty = lower_type(env, g.temp_ty(on))?
+            let viewed = if env.module.types[ty.to_u64()] is compiler.BirTypeNode.View { elem } { elem } else { ty }
+            if viewed.to_u64() >= env.module.types.len() { fail cfg_malformed() }
+            if env.module.types[viewed.to_u64()] is compiler.BirTypeNode.Enum { def } {
+                let ei = compiler.enum_at(env.module, def) ?? fail cfg_malformed()
+                let scalar = compiler.enum_tag_reg_scalar(env.module.enums[ei.to_u64()])
+                let tag_ty = env.module.types.len().to_u32()
+                env.module.types.push(compiler.BirTypeNode.Scalar { scalar })
+                let bid: BlockId = blood.Ordinal.of(bi)
+                env.set_block(bid, BlockEmit { switch_tag: Option.Some(SwitchTag { reg: next_reg, ty: tag_ty, enum_def: def, scalar, kill: temps.blocks[bi].term_kill }), ..env.block_at(bid) })
+                next_reg += 1
+            }
+        }
+    }
+    next_reg
+}
+
+/// Keep small per-function tables on a zero-allocation scan before allocating `WriteEnv.Index`.
+priv const LOWER_LINEAR_LIMIT: u64 = 32
+
+priv fn lower_index_take(mut idx: WriteEnv.Index) -> std.Box<LowerIndex> {
+    match std.mem.replace(mut idx.inner, Option.None) {
+        .Some(b) => b
+        .None => std.Box.new(LowerIndex {})
+    }
+}
+
+priv fn lower_intern_linear<T: std.Eq>(mut table: Vec<T>, move value: T) -> u32 {
+    for i in 0..table.len() {
+        if std.Eq.eq(table[i], value) { return i.to_u32() }
+    }
+    let id = table.len().to_u32()
+    table.push(move value)
+    id
+}
+
+priv fn lower_ty_of_bir(mut env: WriteEnv, bir_ty: u32) -> blood.TyId {
+    let spilled = env.index.inner is .Some(b) && !b.view().types.is_empty()
+    let id = if !spilled && env.types.len() <= LOWER_LINEAR_LIMIT {
+        lower_intern_linear<u32>(mut env.types, bir_ty)
+    } else {
+        let b = lower_index_take(mut env.index)
+        let got = { let s = b.view_of_mut(); s[0].types.intern<u32>(mut env.types, bir_ty).to_u32() }
+        env.index.inner = .Some(move b)
+        got
+    }
+    blood.Ordinal.of(id.to_u64())
+}
+
+priv fn lower_env_ty(mut env: WriteEnv, move node: compiler.BirTypeNode) -> blood.TyId {
+    let bir_ty = lower_module_prim_bir(mut env, move node)
+    lower_ty_of_bir(mut env, bir_ty)
+}
+
+priv fn lower_word(mut env: WriteEnv) -> blood.TyId {
+    if env.word_ty is Option.Some(id) {
+        let ti = blood.Ordinal.index(id)
+        if ti < env.types.len() {
+            let bi = env.types[ti].to_u64()
+            if bi < env.module.types.len() && env.module.types[bi] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 } {
+                return id
+            }
+        }
+    }
+    let id = lower_env_ty(mut env, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 })
+    env.word_ty = Option.Some(id)
+    id
+}
+priv fn lower_bool(mut env: WriteEnv) -> blood.TyId {
+    if env.bool_ty is Option.Some(id) {
+        let ti = blood.Ordinal.index(id)
+        if ti < env.types.len() {
+            let bi = env.types[ti].to_u64()
+            if bi < env.module.types.len() && env.module.types[bi] is compiler.BirTypeNode.Bool {
+                return id
+            }
+        }
+    }
+    let id = lower_env_ty(mut env, compiler.BirTypeNode.Bool)
+    env.bool_ty = Option.Some(id)
+    id
+}
+
+pub fn lower_temp_own(st: TempStorage) -> TempOwn {
+    match st { TempStorage.Bits => TempOwn.Plain, TempStorage.Counted => TempOwn.Owned }
+}
+
+pub fn lower_fresh_temp(g: Cfg, mut layout: TempLayout, ty: blood.TyId, kind: TempKind) -> TempId {
+    let reg: TempId = blood.Ordinal.of(g.temps.rows.len() + layout.extra.len())
+    layout.extra.push(ExpansionTemp { ty, kind })
+    reg
+}
+
+/// Single source of truth shared by `lower_bir` (step count) and `emit_bir_ops` (BIR emission):
+/// true when `SliceSwap` targets an unprojected `[T]` place so `SwapPlaces` bounds-checks both
+/// indices directly with zero CoW side effect and no eager `CheckBounds` pair.
+priv fn is_unprojected_slice_swap(row: blood.intrinsics.IntrinsicId, g: Cfg, arg0: Arg) -> bool {
+    if !(row is blood.intrinsics.IntrinsicId.SliceSwap) { return false }
+    let Arg.Site { site } = arg0 else { return false }
+    if blood.Ordinal.index(site) >= g.uses.rows.len() { return false }
+    let pid = g.use_site(site).place
+    blood.Ordinal.index(pid) < g.places.rows.len() && g.place_view(pid).steps.len() == 0
+}
+
+priv fn lower_intrinsic_unit(row: blood.intrinsics.IntrinsicId) -> bool {
+    match row {
+        blood.intrinsics.IntrinsicId.BufSet | blood.intrinsics.IntrinsicId.BufPush | blood.intrinsics.IntrinsicId.BufTruncate | blood.intrinsics.IntrinsicId.StrPush
+        | blood.intrinsics.IntrinsicId.StoreU16Le | blood.intrinsics.IntrinsicId.StoreU32Le | blood.intrinsics.IntrinsicId.StoreU64Le
+        | blood.intrinsics.IntrinsicId.VolatileZeroBytes | blood.intrinsics.IntrinsicId.VolatileZeroSlice | blood.intrinsics.IntrinsicId.SimdStore | blood.intrinsics.IntrinsicId.SimdStoreSlice | blood.intrinsics.IntrinsicId.CryptoSha256Blocks
+        | blood.intrinsics.IntrinsicId.BufCopyBytes | blood.intrinsics.IntrinsicId.BufGrowU8
+        | blood.intrinsics.IntrinsicId.RtStoreU8 | blood.intrinsics.IntrinsicId.RtStoreU64 | blood.intrinsics.IntrinsicId.RtMemcpy | blood.intrinsics.IntrinsicId.RtMemmove
+        | blood.intrinsics.IntrinsicId.RtFree | blood.intrinsics.IntrinsicId.RtFreeGuarded | blood.intrinsics.IntrinsicId.RtStateSet | blood.intrinsics.IntrinsicId.RtTrap | blood.intrinsics.IntrinsicId.RtAtomicStoreU64
+        | blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt | blood.intrinsics.IntrinsicId.AtomicFence
+        | blood.intrinsics.IntrinsicId.CellStoreAt | .VolatileStoreAt | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.WakeOneU32 | blood.intrinsics.IntrinsicId.WakeAllU32
+        | blood.intrinsics.IntrinsicId.TestCheck | blood.intrinsics.IntrinsicId.UnwindEnd => true
+        _ => false
+    }
+}
+
+priv fn lower_temp_kind(layout: TempLayout, temp: TempId) -> Option<TempKind> {
+    let i = blood.Ordinal.index(temp)
+    if i < layout.kinds.len() { return Option.Some(layout.kinds[i]) }
+    let j: u64 = i - layout.kinds.len()
+    if j >= layout.extra.len() { return Option.None }
+    Option.Some(layout.extra[j].kind)
+}
+
+pub fn lower_staged_lending(layout: TempLayout, temp: TempId) -> bool {
+    match lower_temp_kind(layout, temp) {
+        Option.Some(kind) => lower_own_lends(kind.own)
+        Option.None => false
+    }
+}
+
+priv fn lower_own_lends(own: TempOwn) -> bool {
+    match own { TempOwn.Borrowed { .. } => true, TempOwn.Plain | TempOwn.Owned | TempOwn.Static => false }
+}
+
+/// The use site an argument reads: its own, or the read that defined its temp (a scalar forwarded
+/// by value still names its read site).
+pub fn Cfg.arg_site(g: Cfg, arg: Arg) -> Option<UseId> {
+    match arg {
+        Arg.Site { site } => Option.Some(site)
+        Arg.Temp { temp } => {
+            for i in 0..g.ops.rows.len() {
+                if g.ops.rows[i] is Op.Read { dst, site } && dst == temp { return Option.Some(site) }
+            }
+            Option<UseId>.None
+        }
+    }
+}

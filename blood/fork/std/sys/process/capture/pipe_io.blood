@@ -1,0 +1,604 @@
+/// `PipeChild` streaming write/read loops and `pipe_close_posix_status` helpers.
+namespace std;
+
+/// The OS process ID of `c` while running (`0` otherwise).
+pub fn std.sys.PipeChild.pid(c: std.sys.PipeChild) -> u32 {
+    if std.os.target() is .Windows {
+        if c.win.active { c.win.child.pid } else { 0u32 }
+    } else {
+        match c.child.phase {
+            std.sys.ChildPhase.Spawned { pid } => if pid.value > 0 { pid.value.to_u32() } else { 0u32 },
+            _ => 0u32,
+        }
+    }
+}
+
+/// Shared non-blocking POSIX `stdin` write loop: writes `bytes` in bounded chunks, interleaving
+/// non-blocking drains of `stdout`/`stderr` whenever `stdin` fills (and waiting on `poller` when
+/// neither pipe has ready bytes). When `check_cancel` is `true`, checks [[io_scope_cancelled]]
+/// before each write attempt and right after each poller wait, failing `EINTR` on cancellation.
+priv fn pipe_write_all_nonblock_posix(
+    in_fd: i32,
+    mut child: std.sys.Child,
+    mut poller: std.Vec<std.sys.Poller>,
+    mut events: std.Vec<std.sys.PollEvent>,
+    mut scratch: buf<u8>,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    bytes: [u8],
+    check_cancel: bool,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    let total: u64 = bytes.len;
+    loop (at: u64 = 0u64) {
+        if at >= total { break };
+        let _ = poll_wait_ns(child.budget, program)?;
+        if check_cancel && io_scope_cancelled() {
+            fail std.sys.io_of(std.os.EINTR, program)
+        };
+        let res: std.Result<u64, i32> = provide { Arena, std.os.FdAtSys } {
+            let tail: [u8] = bytes[at..std.os.io_end(at, total)];
+            try {
+                let rc: i64 = std.os.FdAtSys.write(in_fd, tail)?;
+                if rc <= 0 { std.Result.Err(std.os.EPIPE) } else { std.Result.Ok(rc.to_u64()) }
+            } catch {
+                std.os.Errno { code } => std.Result.Err(code),
+            }
+        };
+        match res {
+            std.Result.Ok(step) => continue(at + step),
+            std.Result.Err(code) => if code == std.os.EINTR {
+                continue(at)
+            } else if code == std.os.EAGAIN {
+                let drained: u64 = pipe_drain_ready_stream(mut child.out, mut scratch, mut out_bytes, program)?
+                    + pipe_drain_ready_stream(mut child.err, mut scratch, mut err_bytes, program)?;
+                if drained == 0u64 {
+                    let wait_ns: std.Option<u64> = drain_wait_ns(child.budget, program)?;
+                    pipe_wait_poller(mut poller, mut events, wait_ns)?;
+                    if check_cancel && io_scope_cancelled() {
+                        fail std.sys.io_of(std.os.EINTR, program)
+                    };
+                    let _ = pipe_drain_ready_stream(mut child.out, mut scratch, mut out_bytes, program)?;
+                    let _ = pipe_drain_ready_stream(mut child.err, mut scratch, mut err_bytes, program)?;
+                };
+                continue(at)
+            } else {
+                fail std.sys.io_of(code, program)
+            },
+        }
+    }
+}
+
+/// Streams all of `bytes` into `c`'s `stdin` pipe, interleaving non-blocking drains of any
+/// captured `stdout`/`stderr` pipes whenever `stdin` fills so bidirectional filters never deadlock.
+/// Fails `IoKind.BrokenPipe` on non-empty `bytes` when `stdin` is closed or the child has closed
+/// its read end, without raising `SIGPIPE` on POSIX (while `stdin` stays open, `c` holds a scoped
+/// [[std.sys.SigpipeGuard]]). Empty `bytes` return immediately without writing.
+pub fn std.sys.PipeChild.write_all(mut c: std.sys.PipeChild, bytes: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    };
+    if std.os.target() is .Windows {
+        win_pipe_write_all(mut c.win, c.program, mut c.out_bytes, mut c.err_bytes, bytes)?;
+        return
+    };
+    let in_fd: i32 = raw_of(c.stdin.write);
+    if in_fd < 0 {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, c.program)
+    };
+    provide { std.os.Libc } {
+        if !c.nonblock_in {
+            try {
+                std.os.write_raw_all(in_fd, bytes)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, c.program),
+            };
+            return
+        };
+        pipe_write_all_nonblock_posix(
+            in_fd, mut c.child, mut c.poller, mut c.events, mut c.scratch,
+            c.program, mut c.out_bytes, mut c.err_bytes, bytes, false,
+        )?
+    }
+}
+
+priv fn pipe_deadline_from(now: u64, timeout_ns: u64) -> u64 {
+    if std.u64.MAX - now < timeout_ns { std.u64.MAX } else { now + timeout_ns }
+}
+
+priv fn pipe_effective_deadline(budget: std.sys.RunBudget, timeout_ns: std.Option<u64>) -> std.Option<u64> {
+    let call_dl: std.Option<u64> = match timeout_ns {
+        std.Option.Some { value } => std.Option.Some { value: pipe_deadline_from(std.rt.monotonic_ns(), value) },
+        std.Option.None => std.Option.None,
+    };
+    if budget.limit_ns == 0u64 {
+        return call_dl
+    };
+    let budget_dl: u64 = pipe_deadline_from(budget.started, budget.limit_ns);
+    match call_dl {
+        std.Option.Some { value } => std.Option.Some { value: if value < budget_dl { value } else { budget_dl } },
+        std.Option.None => std.Option.Some { value: budget_dl },
+    }
+}
+
+priv fn pipe_take_buffered(mut buffered: std.Vec<u8>, mut into: std.bytes.Bytes) -> u64 {
+    let n: u64 = buffered.len();
+    if n > 0u64 {
+        into.push_bytes(buffered.view_of());
+        buffered.clear()
+    };
+    n
+}
+
+priv fn pipe_try_read_into(raw: i32, mut scratch: buf<u8>, mut into: std.bytes.Bytes) -> std.Result<u64, i32> needs { std.os.Libc } {
+    let buf: [u8] = std.buf.slice_u8_mut(mut scratch, 0u64, std.sys.READ_CHUNK);
+    let got: std.Result<u64, i32> = try {
+        std.Result.Ok(std.sys.read_raw(raw, mut buf)?)
+    } catch {
+        std.os.Errno { code } => std.Result.Err(code),
+    };
+    match got {
+        std.Result.Ok(n) => {
+            if n > 0u64 {
+                into.push_bytes(buf[0u64..n])
+            };
+            std.Result.Ok(n)
+        },
+        std.Result.Err(code) => std.Result.Err(code),
+    }
+}
+
+priv fn pipe_poll_read(target_fd: i32, sibling_fd: i32, ms: i32, deadline: std.Option<u64>, program: str) -> (bool, bool) needs { std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    let fds: std.os.PollBatch = std.os.poll_batch(target_fd, std.os.POLLIN);
+    let nfds: u64 = if sibling_fd >= 0 {
+        fds.items[1] = std.os.PollFd { fd: sibling_fd, events: std.os.POLLIN, revents: 0i16 };
+        2u64
+    } else {
+        1u64
+    };
+    let ready: i32 = {
+        let tok: std.rt.BlockToken = if ms != 0 { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() };
+        defer std.rt.exit_blocking(tok);
+        // While the pool has no confirmed-running rescue thread the wait is cut to a bounded slice
+        // ([[std.rt.pool_host_wait_slice_ns]]) and an empty slice re-runs the scheduler handoff; the
+        // caller polls again, re-reading the slice, so no indefinite `-1` wait is made then.
+        let s: u64 = if ms != 0 { std.rt.pool_host_wait_slice_ns() } else { 0 };
+        // A finite wait is re-measured after the handoff and the slice query, so neither stretches
+        // it past `deadline`: an expired one polls once without waiting.
+        let left: i32 = match deadline {
+            std.Option.None => ms,
+            std.Option.Some { value: end } => if ms != 0 { std.os.remaining_ms(end, std.rt.monotonic_ns()) } else { 0 },
+        };
+        let step: i32 = if s == 0 { left } else {
+            let cap: i32 = std.sys.poll_timeout_ms(std.Option.Some { value: s });
+            if left < 0 || left > cap { cap } else { left }
+        };
+        let r: i32 = try {
+            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), step)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail std.sys.io_of(code, program) },
+        };
+        if r == 0 && step != left { std.rt.pool_block_hint() };
+        r
+    };
+    if ready <= 0i32 {
+        (false, false)
+    } else {
+        (fds.items[0].revents != 0i16, sibling_fd >= 0 && fds.items[1].revents != 0i16)
+    }
+}
+
+/// Wait policy for [[pipe_read_posix_loop]].
+@derive(Copy)
+priv enum PipeReadMode {
+    /// `PipeChild`: wait without cancel-scope slicing or the single-fd deadline shortcut, and
+    /// check `deadline` after `poll(2)` only when a sibling stream was drained while the target
+    /// remained unreadable (so a bare poll wake gets one final non-blocking read attempt).
+    Plain,
+    /// `IoChild`: slice waits to `IO_CANCEL_SLICE_NS` under a live cancel scope, fail `EINTR` on
+    /// cancellation, take the [[io_read_single_fd_within]] shortcut when no sibling pipe is open
+    /// and a deadline is set, and fail `TimedOut` after `poll(2)` whenever the target is not ready
+    /// and `deadline` has passed.
+    Cancellable,
+}
+
+priv fn pipe_read_posix_loop(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    program: str,
+    stream: PipeStream,
+    mut into: std.bytes.Bytes,
+    deadline: std.Option<u64>,
+    mode: PipeReadMode,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let cancel_slice: bool = mode is PipeReadMode.Cancellable;
+    // Enforce the command's own run budget before returning buffered or ready bytes, while
+    // leaving a caller's `timeout_ns == 0` single-poll check separate.
+    let _ = poll_wait_ns(child.budget, program)?;
+    let buffered: u64 = match stream {
+        PipeStream.Stdout => pipe_take_buffered(mut out_bytes, mut into),
+        PipeStream.Stderr => pipe_take_buffered(mut err_bytes, mut into),
+    };
+    if buffered > 0u64 {
+        return buffered
+    };
+    if cancel_slice {
+        let init_target: i32 = match stream {
+            PipeStream.Stdout => raw_of(child.out.read),
+            PipeStream.Stderr => raw_of(child.err.read),
+        };
+        if init_target < 0 {
+            return 0u64
+        };
+        if io_scope_cancelled() {
+            fail std.sys.io_of(std.os.EINTR, program)
+        };
+        let init_sibling: i32 = match stream {
+            PipeStream.Stdout => raw_of(child.err.read),
+            PipeStream.Stderr => raw_of(child.out.read),
+        };
+        if init_sibling < 0 && deadline is std.Option.Some { value: end } {
+            let closed: bool = false;
+            let n: u64 = io_read_single_fd_within(init_target, program, mut into, end, mut closed)?;
+            if closed {
+                io_close_stream_read(mut poller, mut child, stream)
+            };
+            return n
+        }
+    };
+    // Poll the read ends directly with `poll(2)` rather than `poller`: `poller` keeps `stdin`
+    // registered with `.Writable`, so waiting on it while idle would wake immediately on stdin.
+    loop {
+        let _ = poll_wait_ns(child.budget, program)?;
+        let live_scope: bool = if cancel_slice {
+            let scope_state: u8 = std.rt.cancel_scope_state();
+            if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
+                fail std.sys.io_of(std.os.EINTR, program)
+            };
+            scope_state == std.rt.CANCEL_SCOPE_LIVE
+        } else {
+            false
+        };
+        let target_fd: i32 = match stream {
+            PipeStream.Stdout => raw_of(child.out.read),
+            PipeStream.Stderr => raw_of(child.err.read),
+        };
+        if target_fd < 0 {
+            break 0u64
+        };
+        match pipe_try_read_into(target_fd, mut scratch, mut into) {
+            std.Result.Ok(n) => {
+                if n == 0u64 {
+                    io_close_stream_read(mut poller, mut child, stream)
+                };
+                break n
+            },
+            std.Result.Err(code) => if code != std.os.EAGAIN {
+                fail std.sys.io_of(code, program)
+            },
+        };
+        let (ms, step_dl): (i32, std.Option<u64>) = match deadline {
+            std.Option.None => if live_scope {
+                let now: u64 = std.rt.monotonic_ns();
+                let slice_end: u64 = pipe_deadline_from(now, IO_CANCEL_SLICE_NS);
+                (std.os.remaining_ms(slice_end, now), std.Option.Some { value: slice_end })
+            } else {
+                (-1i32, std.Option.None)
+            },
+            std.Option.Some { value: end } => {
+                let now: u64 = std.rt.monotonic_ns();
+                let rem: i32 = std.os.remaining_ms(end, now);
+                if rem == 0i32 {
+                    fail std.sys.io(std.sys.IoKind.TimedOut, program)
+                };
+                if live_scope {
+                    let slice_end: u64 = pipe_deadline_from(now, IO_CANCEL_SLICE_NS);
+                    if slice_end < end {
+                        (std.os.remaining_ms(slice_end, now), std.Option.Some { value: slice_end })
+                    } else {
+                        (rem, deadline)
+                    }
+                } else {
+                    (rem, deadline)
+                }
+            },
+        };
+        let sibling_fd: i32 = match stream {
+            PipeStream.Stdout => raw_of(child.err.read),
+            PipeStream.Stderr => raw_of(child.out.read),
+        };
+        let (target_ready, sibling_ready): (bool, bool) = pipe_poll_read(target_fd, sibling_fd, ms, step_dl, program)?;
+        if sibling_ready && !target_ready {
+            match stream {
+                PipeStream.Stdout => pipe_drain_sibling(mut poller, mut child.err, mut scratch, mut err_bytes, program)?,
+                PipeStream.Stderr => pipe_drain_sibling(mut poller, mut child.out, mut scratch, mut out_bytes, program)?,
+            }
+        };
+        if cancel_slice && io_scope_cancelled() {
+            fail std.sys.io_of(std.os.EINTR, program)
+        };
+        let check_post_deadline: bool = if cancel_slice { !target_ready } else { sibling_ready && !target_ready };
+        if check_post_deadline && deadline is std.Option.Some { value: end } && std.rt.monotonic_ns() >= end {
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        };
+        continue
+    }
+}
+
+priv fn pipe_read_posix(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    program: str,
+    stream: PipeStream,
+    mut into: std.bytes.Bytes,
+    deadline: std.Option<u64>,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    pipe_read_posix_loop(
+        mut poller, mut child, mut out_bytes, mut err_bytes, mut scratch,
+        program, stream, mut into, deadline, PipeReadMode.Plain,
+    )?
+}
+
+priv fn win_pipe_target_done(wp: WinPipeChild, stream: PipeStream) -> bool {
+    match stream {
+        PipeStream.Stdout => wp.child.out_pipe.closed_eof || !wp.child.out_pipe.in_flight,
+        PipeStream.Stderr => wp.child.err_pipe.closed_eof || !wp.child.err_pipe.in_flight,
+    }
+}
+
+priv fn win_pipe_read_stream(
+    mut wp: WinPipeChild,
+    program: str,
+    stream: PipeStream,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut into: std.bytes.Bytes,
+    deadline: std.Option<u64>,
+) -> u64 fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    let _ = poll_wait_ns(wp.child.budget, program)?;
+    let initial: u64 = match stream {
+        PipeStream.Stdout => pipe_take_buffered(mut out_bytes, mut into),
+        PipeStream.Stderr => pipe_take_buffered(mut err_bytes, mut into),
+    };
+    if initial > 0u64 {
+        return initial
+    };
+    if !wp.active || wp.iocp == 0u64 || wp.entries_ptr == 0u64 {
+        return 0u64
+    };
+    if io_scope_cancelled() {
+        winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+        fail std.sys.io_of(std.os.EINTR, program)
+    };
+    // Ensure both captured pipes are armed (a prior timed-out read on the sibling may have
+    // cancelled its overlapped read), so the sibling cannot stall while waiting on `stream`.
+    winp_arm_read(mut wp.child.out_pipe, program)?;
+    winp_arm_read(mut wp.child.err_pipe, program)?;
+    let cancel_ms: u32 = std.sys.poll_timeout_ms(std.Option.Some { value: IO_CANCEL_SLICE_NS }).to_u32();
+    loop {
+        if winp_budget_wait_ms(wp.child.budget) is .Some(0u32) {
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        };
+        let scope_state: u8 = std.rt.cancel_scope_state();
+        if scope_state == std.rt.CANCEL_SCOPE_CANCELLED {
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail std.sys.io_of(std.os.EINTR, program)
+        };
+        if win_pipe_target_done(wp, stream) {
+            break 0u64
+        };
+        let raw_ms: u32 = match deadline {
+            std.Option.None => WINP_INFINITE,
+            std.Option.Some { value: end } => std.os.remaining_ms(end, std.rt.monotonic_ns()).to_u32(),
+        };
+        let live_scope: bool = scope_state == std.rt.CANCEL_SCOPE_LIVE;
+        let full_ms: u32 = if live_scope && (raw_ms == WINP_INFINITE || raw_ms > cancel_ms) { cancel_ms } else { raw_ms };
+        let (wait_ms, sliced): (u32, bool) = winp_slice_wait_ms(full_ms);
+        let removed: u32 = 0u32;
+        let (got_iocp, err): (i32, u32) = winp_poll_completions(wp.iocp, wp.entries_ptr, mut removed, wait_ms, deadline, sliced);
+        if got_iocp == 0 {
+            if err == WINP_WAIT_TIMEOUT {
+                if io_scope_cancelled() {
+                    winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+                    fail std.sys.io_of(std.os.EINTR, program)
+                };
+                if deadline is std.Option.Some { value: end } {
+                    if std.rt.monotonic_ns() < end { continue };
+                    winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+                    fail std.sys.io(std.sys.IoKind.TimedOut, program)
+                };
+                continue
+            };
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail std.sys.win_error_to_io(err, program)
+        };
+        let step_err: std.Option<std.sys.IoError> = std.Option.None;
+        for i: u64 in 0u64..removed.to_u64() {
+            let off: u64 = i * WINP_OV_BYTES;
+            let key: u64 = winp_rt_load_u64(wp.entries_ptr, off + WINP_OV_ENTRY_OFF_KEY);
+            if key == 0u64 {
+                let r_err: std.Option<std.sys.IoError> = try {
+                    winp_on_read_completion(mut wp.child.out_pipe, mut out_bytes, program, ReadDrain.Capture)?;
+                    std.Option.None
+                } catch {
+                    e => std.Option.Some { value: e },
+                };
+                if r_err is .Some(_) && step_err is .None {
+                    step_err = r_err
+                }
+            } else if key == 1u64 {
+                let r_err: std.Option<std.sys.IoError> = try {
+                    winp_on_read_completion(mut wp.child.err_pipe, mut err_bytes, program, ReadDrain.Capture)?;
+                    std.Option.None
+                } catch {
+                    e => std.Option.Some { value: e },
+                };
+                if r_err is .Some(_) && step_err is .None {
+                    step_err = r_err
+                }
+            } else if key == 2u64 {
+                winp_on_job_notification(mut wp.child, wp.entries_ptr, off)
+            } else if key == 3u64 {
+                winp_on_write_drained_completion(mut wp.stdin_pipe)
+            }
+        };
+        if step_err is std.Option.Some { value } {
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail value
+        };
+        if winp_budget_wait_ms(wp.child.budget) is .Some(0u32) {
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        };
+        let got_n: u64 = match stream {
+            PipeStream.Stdout => pipe_take_buffered(mut out_bytes, mut into),
+            PipeStream.Stderr => pipe_take_buffered(mut err_bytes, mut into),
+        };
+        if got_n > 0u64 {
+            break got_n
+        };
+        if io_scope_cancelled() {
+            winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+            fail std.sys.io_of(std.os.EINTR, program)
+        };
+        if win_pipe_target_done(wp, stream) {
+            break 0u64
+        };
+        if deadline is std.Option.Some { value: end } {
+            if std.rt.monotonic_ns() >= end {
+                winp_cancel_and_drain_read(mut wp, stream, program, mut out_bytes, mut err_bytes);
+                fail std.sys.io(std.sys.IoKind.TimedOut, program)
+            }
+        };
+        continue
+    }
+}
+
+priv fn pipe_read_stream(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut child: std.sys.Child,
+    mut win: WinPipeChild,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+    mut scratch: buf<u8>,
+    program: str,
+    stream: PipeStream,
+    mut into: std.bytes.Bytes,
+    timeout_ns: std.Option<u64>,
+) -> u64 fails { std.sys.IoError } {
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Windows {
+        let deadline: std.Option<u64> = pipe_effective_deadline(win.child.budget, timeout_ns);
+        return win_pipe_read_stream(mut win, program, stream, mut out_bytes, mut err_bytes, mut into, deadline)?
+    };
+    let deadline: std.Option<u64> = pipe_effective_deadline(child.budget, timeout_ns);
+    provide { std.os.Libc } {
+        pipe_read_posix(mut poller, mut child, mut out_bytes, mut err_bytes, mut scratch, program, stream, mut into, deadline)?
+    }
+}
+
+/// Reads once from `c`'s captured `stdout` pipe, appending raw bytes onto `into` (flushing any
+/// bytes already buffered during an earlier [[std.sys.PipeChild.write_all]] or stderr wait first).
+/// Returns the number of bytes appended, or `0` at end of file (or when `stdout` was not opened
+/// with `Stream.Capture`). While waiting, any captured `stderr` pipe is drained into `c`'s buffer
+/// so a child writing `stderr` before `stdout` cannot deadlock; bytes read here are not repeated
+/// by [[std.sys.PipeChild.close]]. Retries `EINTR` on POSIX and honors any `Command` timeout with
+/// `IoKind.TimedOut`. Does not decode UTF-8.
+pub fn std.sys.PipeChild.read_some(mut c: std.sys.PipeChild, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    pipe_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stdout, mut into, std.Option.None)?
+}
+
+/// Like [[std.sys.PipeChild.read_some]], but waits at most `timeout_ns` for `stdout` (also bounded
+/// by any `Command` timeout). Zero polls once. A timeout fails with `IoKind.TimedOut`, leaving
+/// `into` unchanged and the child and its pipes open for subsequent reads or writes. A successful
+/// zero-byte read means end of file.
+pub fn std.sys.PipeChild.read_within(mut c: std.sys.PipeChild, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    pipe_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stdout, mut into, std.Option.Some { value: timeout_ns })?
+}
+
+/// Reads once from `c`'s captured `stderr` pipe, appending raw bytes onto `into` (flushing any
+/// bytes already buffered during an earlier [[std.sys.PipeChild.write_all]] or stdout wait first).
+/// Returns the number of bytes appended, or `0` at end of file (or when `stderr` was not opened
+/// with `Stream.Capture`). While waiting, any captured `stdout` pipe is drained into `c`'s buffer
+/// so a child writing `stdout` before `stderr` cannot deadlock; bytes read here are not repeated
+/// by [[std.sys.PipeChild.close]]. Retries `EINTR` on POSIX and honors any `Command` timeout with
+/// `IoKind.TimedOut`. Does not decode UTF-8.
+pub fn std.sys.PipeChild.read_stderr_some(mut c: std.sys.PipeChild, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    pipe_read_stream(mut c.poller, mut c.child, mut c.win, mut c.out_bytes, mut c.err_bytes, mut c.scratch, c.program, PipeStream.Stderr, mut into, std.Option.None)?
+}
+
+/// Closes `c`'s `stdin` write end to signal EOF to the child while keeping any captured
+/// `stdout`/`stderr` pipes open for streaming reads, and releases `c`'s scoped `SIGPIPE` guard.
+/// Safe to call more than once; subsequent non-empty [[std.sys.PipeChild.write_all]] calls fail
+/// with `IoKind.BrokenPipe`.
+pub fn std.sys.PipeChild.close_stdin(mut c: std.sys.PipeChild) needs { std.sys.Process } {
+    io_close_stdin(mut c.win, mut c.poller, mut c.stdin, mut c.sigpipe)
+}
+
+/// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, and reaps the child.
+priv fn pipe_close_posix_status(
+    mut child: std.sys.Child,
+    mut stdin: std.sys.PipeEnds,
+    mut poller: std.Vec<std.sys.Poller>,
+    program: str,
+    mut out_bytes: std.Vec<u8>,
+    mut err_bytes: std.Vec<u8>,
+) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    pipe_close_poller_quiet(mut poller);
+    close_write(mut stdin);
+    close_read(mut stdin);
+    let out_fd: i32 = raw_of(child.out.read);
+    let err_fd: i32 = raw_of(child.err.read);
+    let drain_err: Option<std.sys.IoError> = if out_fd >= 0 || err_fd >= 0 {
+        try {
+            if out_fd >= 0 { std.os.fcntl_nonblocking(out_fd, false)? };
+            if err_fd >= 0 { std.os.fcntl_nonblocking(err_fd, false)? };
+            drain(mut child, program, std.sys.MAX_CAPTURE_BYTES, mut out_bytes, mut err_bytes)?;
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(std.sys.io_of(code, program)),
+            std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+        }
+    } else {
+        .None
+    };
+    match drain_err {
+        .Some(value) => {
+            kill_child_phase(mut child);
+            let _ = abandon(mut child);
+            fail value
+        },
+        .None => {
+            let status: std.sys.Exit = abandon(mut child);
+            if child.spent {
+                fail std.sys.io(std.sys.IoKind.TimedOut, program)
+            };
+            status
+        },
+    }
+}

@@ -1,0 +1,921 @@
+namespace blood.query;
+
+// Contract publishes one member's signature. The edges and def_hash are identities, never a
+// content digest: a caller's contract names its dependencies rather than embedding their bytes,
+// so docs, binder spellings and body-only edits stop at the definition they changed. Recursive
+// peers are ordinary ordered observations; when a peer has no settled answer yet its slot takes
+// a stable identity stand-in, so a ring has one deterministic fixed point instead of a feedback
+// loop over hashes.
+
+/// The row space one Contract evaluation builds. Direct interface slots are local rows; each
+/// dependency row carries its definition handle as its Sig.hash, so sig_edges folds identity
+/// and never a foreign signature digest.
+struct SigArena {
+    env: blood.Sigs = blood.Sigs.empty()
+    facts: Vec<Option<blood.NominalShellFacts>> = []
+    follows: Map<blood_core.DefId, u32> = Map.new()
+    pins: Map<blood.Hash, u32> = Map.new()
+    rows: Map<blood.ingest.Lineage, u32> = Map.new()
+    edge_lins: Vec<Vec<Option<blood.ingest.Lineage>>> = []
+}
+
+/// The stable handle a slot for id carries. The store's follow handles use this exact layout,
+/// so it is the identity sig_edges compares and the only digest a caller contract may hold.
+fn sig_identity(id: blood_core.DefId) -> blood.Hash {
+    blood.slot_lineage_handle(id.hi, id.lo)
+}
+
+/// A not-yet-settled dependency: its identity answers for this round, and the next round reads
+/// the real signature without changing this member's own hash.
+priv fn sig_identity_row(h: blood.Hash) -> blood.Sig {
+    blood.Sig { hash: h, generics: [], types: blood.Types { nodes: [] }, node: blood.SigNode.Test { params: [] } }
+}
+
+priv fn sig_push(mut a: SigArena, def: blood.Hash, subject: blood.DefSubject, move sig: blood.Sig, move edges: Vec<Option<blood.ingest.Lineage>>) -> u32 {
+    let at = a.env.push_owned_row(def, subject, move sig, [])
+    a.facts.push(.None)
+    a.edge_lins.push(move edges)
+    at
+}
+
+/// Load (or stand in for) the Contract row of one followed dependency. A
+/// nominal signer needs the checked fields for inline-size and default checks;
+/// ordinary function headers consume only names, bounds and declaration flags.
+priv fn sig_follow<R: blood_core.Reads + FrontReads>(mut a: SigArena, mut ctx: R, id: blood_core.DefId, own: blood_core.DefId, layout: bool) -> u32 fails { blood_core.ReadFault } {
+    if a.follows.get_cloned(id) is .Some(at) { return at }
+    let handle = sig_identity(id)
+    let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    let shell: Option<SigShellRow> = if id == own { .None } else { FrontReads.signature(mut ctx, id)? }
+    let at = match move shell {
+        .Some(signed) => {
+            let dep = if layout && signed.facts is .Some(_) { SigsView.require_fields(mut ctx, id, signed.row)? } else { move signed.row }
+            dep.sig.hash = handle
+            let pos = sig_push(mut a, handle, subject, move dep.sig, move dep.edges)
+            a.facts[pos.to_u64()] = move signed.facts
+            pos
+        }
+        .None => sig_push(mut a, handle, subject, sig_identity_row(handle), [])
+    }
+    a.follows.insert(id, at)
+    a.rows.insert(as_lineage(id), at)
+    at
+}
+
+/// A pinned interface slot (a recursive-group sibling or an unbound target) names its handle.
+priv fn sig_pin(mut a: SigArena, h: blood.Hash) -> u32 {
+    if a.pins.get_cloned(h) is .Some(at) { return at }
+    let at = a.env.push_row(h, .Instance { id: h }, sig_identity_row(h), [])
+    a.facts.push(.None)
+    a.edge_lins.push([])
+    a.pins.insert(h, at)
+    at
+}
+
+/// The slot a non-generic stacked `SigNode.Refined` row names as its base, if its base is a
+/// plain named type: `type R2 = R1 where ..` names `R1`, `type R1 = u8 where ..` names none.
+priv fn sig_refined_base_slot(sig: blood.Sig) -> Option<u64> {
+    let blood.SigNode.Refined { base, .. } = sig.node else { return Option.None }
+    if sig.generics.len() != 0 { return Option.None }
+    let bi = blood.Ordinal.index(base)
+    if bi < sig.types.nodes.len() && sig.types.nodes[bi] is blood.TyNode.Named { slot, args }
+        && args.len() == 0 && !slot.forwarded && slot.slots.len() == 1 {
+        Option.Some(slot.slots[0].to_u64())
+    } else { Option.None }
+}
+
+/// How far a Contract loads nominal dependencies:
+/// - `Shell`: direct interface slots read nominal shells only; `sig_close` expands bundles,
+///   layers, and stacked refined bases.
+/// - `Layout`: direct interface slots read full `.Fields` (nominals, traits, impls, services,
+///   layers, intrinsics), keeping nominal ladders direct-only.
+/// - `Export`: `Layout` plus transitive closure through struct/enum fields and refined bases so
+///   `export_signature` sees every nested C-ABI type (such as `std.ffi.CSize` or nested `@repr(C)`
+///   records) and records exact `.Fields` invalidation reads for them.
+@derive(Copy)
+priv enum SigLoad { Shell, Layout, Export }
+
+/// Direct slot indices named in `sig.types` reachable from `roots`, in encounter order.
+priv fn sig_type_slots(sig: blood.Sig, roots: Vec<blood.TyId>) -> Vec<u64> {
+    let nodes = sig.types.nodes
+    let seen = Vec.filled<bool>(nodes.len(), false)
+    let stack: Vec<u64> = [blood.Ordinal.index(ty) for ty in roots]
+    let out: Vec<u64> = []
+    let k: u64 = 0
+    while k < stack.len() {
+        let id = stack[k]
+        k += 1
+        if id >= nodes.len() || seen[id] { continue }
+        seen[id] = true
+        match nodes[id] {
+            .Named { slot, args } => {
+                if !slot.forwarded && slot.slots.len() == 1 { out.push(slot.slots[0].to_u64()) }
+                for a in args { stack.push(blood.Ordinal.index(a)) }
+            }
+            .Variant { slot, .. } => {
+                if !slot.forwarded && slot.slots.len() == 1 { out.push(slot.slots[0].to_u64()) }
+            }
+            .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => {
+                stack.push(blood.Ordinal.index(elem))
+            }
+            .Simd { lane, .. } => stack.push(blood.Ordinal.index(lane))
+            .Tuple { items } => { for it in items { stack.push(blood.Ordinal.index(it)) } }
+            .Fn { params, ret } | .Closure { params, ret, .. } => {
+                for p in params { stack.push(blood.Ordinal.index(p.ty)) }
+                stack.push(blood.Ordinal.index(ret))
+            }
+            .Unit | .Never | .Bool | .Int | .Float | .Str | .Param | .Infer => ()
+        }
+    }
+    out
+}
+
+/// Follow only the interface edges a `needs { .. }` expansion can walk: a bundle's member
+/// slots, nested bundles, and a member layer's target-service slots, stopping at services, plus
+/// every stacked `SigNode.Refined` base ([[sig_refined_base_slot]]), so any reader of
+/// `type R2 = R1 where ..` (a copy derive, a foreign classification, an ABI) reaches `R1`.
+/// For non-export contracts, a refined chain ends at its first non-refined row, so unrelated
+/// nominal rows stay direct-only and a ladder of nominal declarations does not grow a transitive
+/// row set or record transitive Fields dependencies. When `load` is `SigLoad.Export`, also follow
+/// every nominal type named in `Struct` fields, `Enum` variant fields, and `Refined` bases so
+/// `blood.check.export_signature` validates nested C-ABI types and records their `.Fields` reads.
+/// A cycle (`type A = B where ..; type B = A where ..` or pointer-mediated `@repr(C)` structs)
+/// cannot grow the table past its distinct definition ids, as [[sig_follow]] answers a followed id
+/// with its existing row; every missed row has already recorded its own demand, so one retry
+/// admits a whole frontier level.
+priv fn sig_close<R: blood_core.Reads + FrontReads>(mut a: SigArena, mut ctx: R, own: blood_core.DefId, load: SigLoad, mut waiting: Option<blood_core.ReadFault>) fails { blood_core.ReadFault } {
+    let layout = !(load is .Shell)
+    let i = 0u64
+    while i < a.edge_lins.len() {
+        let targets: Option<Vec<u64>> = {
+            let sig = a.env.sig_view(i)
+            match sig.node {
+                blood.SigNode.Bundle => {
+                    let all: Vec<u64> = []
+                    for j in 0..a.edge_lins[i].len() { all.push(j) }
+                    Option.Some(all)
+                }
+                blood.SigNode.Layer { services, .. } => {
+                    let out: Vec<u64> = []
+                    for svc in services {
+                        if !svc.forwarded && svc.slots.len() == 1 { out.push(svc.slots[0].to_u64()) }
+                    }
+                    Option.Some(out)
+                }
+                blood.SigNode.Refined { base, .. } => if load is .Export {
+                    Option.Some(sig_type_slots(sig, [base]))
+                } else {
+                    match sig_refined_base_slot(sig) {
+                        Option.Some(k) => Option.Some([k])
+                        Option.None => Option.None
+                    }
+                }
+                blood.SigNode.Struct { fields, .. } if load is .Export => {
+                    let roots: Vec<blood.TyId> = [f.ty for f in fields]
+                    Option.Some(sig_type_slots(sig, roots))
+                }
+                blood.SigNode.Enum { variants, .. } if load is .Export => {
+                    let roots: Vec<blood.TyId> = []
+                    for v in variants { for f in v.fields { roots.push(f.ty) } }
+                    Option.Some(sig_type_slots(sig, roots))
+                }
+                _ => Option.None
+            }
+        }
+        let default_slots: Option<Vec<u64>> = {
+            let sig = a.env.sig_view(i)
+            let roots: Vec<blood.TyId> = []
+            for g in sig.generics {
+                if g.default is .Some(dty) { roots.push(dty) }
+            }
+            if roots.len() == 0 { Option<Vec<u64>>.None } else { Option<Vec<u64>>.Some(sig_type_slots(sig, roots)) }
+        }
+        if default_slots is Option.Some(dslots) {
+            targets = match move targets {
+                Option.Some(existing) => {
+                    existing.append_copy(dslots)
+                    Option.Some(move existing)
+                }
+                Option.None => Option.Some(move dslots)
+            }
+        }
+        if targets is Option.Some(slots) {
+            for k in slots {
+                if k >= a.edge_lins[i].len() { continue }
+                let edge = a.edge_lins[i][k]
+                if edge is Option.Some(lin) {
+                    try { let _ = sig_follow(mut a, mut ctx, as_id(lin), own, layout)? } catch {
+                        fault => record_need(mut ctx, mut waiting, fault)?
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn sig_follow_path_rows<R: blood_core.Reads + FrontReads>(mut a: SigArena, mut ctx: R, start: u32, path: blood.SlotPath, skip: u64, own: blood_core.DefId, mut waiting: Option<blood_core.ReadFault>, mut missed: Set<blood_core.DefId>) -> Option<u32> fails { blood_core.ReadFault } {
+    if path.forwarded { return Option<u32>.None }
+    let cur = start
+    for i in skip..path.slots.len() {
+        let step = path.slots[i]
+        let cu = cur.to_u64()
+        let k = step.to_u64()
+        if cu >= a.edge_lins.len() || k >= a.edge_lins[cu].len() { return Option<u32>.None }
+        let edge = a.edge_lins[cu][k]
+        let Option.Some(lin) = edge else { return Option<u32>.None }
+        let target = as_id(lin)
+        if missed.contains(target) { return Option<u32>.None }
+        let next: Option<u32> = Option<u32>.None
+        try { next = Option.Some(sig_follow(mut a, mut ctx, target, own, true)?) } catch {
+            fault => { let _ = missed.insert(target); record_need(mut ctx, mut waiting, fault)? }
+        }
+        let Option.Some(nr) = next else { return Option<u32>.None }
+        cur = nr
+    }
+    Option.Some(cur)
+}
+
+/// Close each row's lineage edges into dense local row indices once every direct slot is known.
+priv fn sig_seal(mut a: SigArena) {
+    for i in 0..a.edge_lins.len() {
+        let n = a.edge_lins[i].len()
+        let mapped: Vec<Option<u32>> = Vec.with_capacity(n)
+        for j in 0..n {
+            let edge = a.edge_lins[i][j]
+            match edge {
+                .Some(lin) => mapped.push(a.rows.get_cloned(lin))
+                .None => mapped.push(Option<u32>.None)
+            }
+        }
+        a.env.edges[i] = move mapped
+    }
+}
+
+/// The effects a caller must honour and the impl-index row a signature states, both read from
+/// the one owned node. Only a callable header states effects; a nominal, const or test carries none.
+priv fn sig_contract(node: blood.SigNode) -> (ContractEffects, Option<(blood.SlotPath, blood.TyId)>) {
+    match node {
+        .Fn { needs, fails, from, .. } => (ContractEffects { needs: needs.clone(), fails_row: fails.clone(), from_row: from.clone() }, .None)
+        .Layer { fails, .. } => (ContractEffects { needs: [], fails_row: fails.clone(), from_row: [] }, .None)
+        .Impl { target, self_ty, .. } => (ContractEffects { needs: [], fails_row: [], from_row: [] }, .Some((target.clone(), self_ty)))
+        .Struct { .. } | .Enum { .. } | .Const { .. } | .Test { .. } | .Service { .. }
+        | .Trait { .. } | .Refined { .. } | .Bundle => (ContractEffects { needs: [], fails_row: [], from_row: [] }, .None)
+    }
+}
+
+/// Re-encode only the decoded calling contract. The codec visits expressions from the
+/// selected roots, so even body-only slots, literal changes and locals cannot leak in.
+priv fn sig_preconditions(d: blood.Def) -> Vec<u8> fails { blood_core.ReadFault } {
+    let .Fn { func } = d.kind else { return [] }
+    if func.pre.len() == 0 { return [] }
+    let header = d.clone()
+    let empty = std.meta.Expr { id: header.exprs.len() }
+    header.exprs.push(.Lit { lit: .Unit })
+    let f = blood.DefFn { body: empty, post: [], ..func.clone() }
+    let out: Vec<u8> = []
+    try { blood.codec.put_fn_at(header, f, mut out, 0)? }
+        catch { _ => fail blood_core.ReadFault.Inconsistent }
+    out
+}
+/// Populate the target trait's display name on a rejected `impl` contract so `sn_impl_ops`
+/// names the trait without reading bindings on the accepted contract path.
+priv fn sig_fill_impl_target_name<R: blood_core.Reads + FrontReads>(mut ctx: R, def: blood.Def, mut env: blood.Sigs) -> bool fails { blood_core.ReadFault } {
+    if env.names.len() != 0 { return false }
+    let .Impl { target, .. } = def.kind else { return false }
+    if target.id >= def.refs.len() { return false }
+    let blood.DefRef.External { slot } = def.refs[target.id] else { return false }
+    let sidx = slot.to_u64()
+    if sidx >= env.slot.len() { return false }
+    let trow = env.slot[sidx].to_u64()
+    if trow >= env.lineages.len() || trow >= env.sig_count() { return false }
+    let .Some(lin) = qt_lineage(env.lineages[trow]) else { return false }
+    let .Some(binding) = qt_binding(mut ctx, as_id(lin))? else { return false }
+    env.names = Vec.filled(env.lineages.len(), "")
+    env.names[trow] = display_name(binding)
+    true
+}
+
+/// A layer can sign the resolver's message assertion only when its tag call belongs to std.
+/// Read bindings only for calls in that shape, leaving ordinary layer contracts name-free.
+priv fn sig_layer_message_names<R: blood_core.Reads + FrontReads>(mut ctx: R, def: blood.Def, mut env: blood.Sigs) fails { blood_core.ReadFault } {
+    let .Layer { steps, .. } = def.kind else { return }
+    for step in steps {
+        let e = match step {
+            .Let { state } => state.value
+            .Cleanup { action, .. } => action
+        }
+        let .Some((_, tag)) = blood.check.layer_message_assert(def, e) else { continue }
+        let .Call { callee, .. } = def.exprs[tag.id] else { continue }
+        if callee.id >= def.refs.len() { continue }
+        let .External { slot } = def.refs[callee.id] else { continue }
+        if slot.to_u64() >= env.slot.len() { continue }
+        let row = env.slot[slot.to_u64()].to_u64()
+        if row >= env.lineages.len() { continue }
+        let .Some(lin) = qt_lineage(env.lineages[row]) else { continue }
+        if qt_binding(mut ctx, as_id(lin))? is .Some(binding) && binding.pkg == "std" && std_pkg_trusted(mut ctx)? {
+            while env.names.len() < env.lineages.len() { env.names.push("") }
+            env.names[row] = display_name(binding)
+        }
+    }
+}
+
+priv fn sig_fault(fault: blood.drive_core.Fault) -> blood_core.Output {
+    blood_core.Output { facet: .Diagnostics, answer: .Rejected(blood_core.packed(fault)) }
+}
+
+priv fn sig_subject_lineage(s: blood.DefSubject) -> Option<blood.ingest.Lineage> {
+    match s {
+        .Definition { hi, lo } => .Some(blood.ingest.Lineage { hi, lo })
+        .Lifted { .. } | .Instance { .. } => .None
+    }
+}
+
+/// Builds a first-match lookup index from definition lineage to row index.
+priv fn sig_row_index(env: view blood.Sigs) -> Map<blood.ingest.Lineage, u32> {
+    let rows = Map.with_capacity<blood.ingest.Lineage, u32>(env.lineages.len())
+    for i in 0..env.lineages.len() {
+        if env.lineages[i] is .Definition { hi, lo } {
+            let lin = blood.ingest.Lineage { hi, lo }
+            if !rows.contains(lin) { rows.insert(lin, i.to_u32()) }
+        }
+    }
+    rows
+}
+
+priv fn sig_row_of(rows: Map<blood.ingest.Lineage, u32>, lin: blood.ingest.Lineage) -> Option<u32> {
+    rows.get_cloned(lin)
+}
+
+/// Walk a slot path from this member's own interface edges, then through dependency rows.
+priv fn sig_follow_path(env: view blood.Sigs, rows: Map<blood.ingest.Lineage, u32>, own_edges: [Option<blood.ingest.Lineage>], path: blood.SlotPath) -> Option<blood.ingest.Lineage> {
+    if path.forwarded || path.slots.len() == 0 { return .None }
+    let first = path.slots[0].to_u64()
+    if first >= own_edges.len() { return .None }
+    let start = match own_edges[first] {
+        .Some(lin) => lin
+        .None => return .None
+    }
+    let cur = start
+    for i in 1..path.slots.len() {
+        let row = sig_row_of(rows, cur) ?? return .None
+        let slots = env.edges[row.to_u64()].get(path.slots[i].to_u64()) ?? return .None
+        let .Some(next) = slots else { return .None }
+        let .Some(lin) = sig_subject_lineage(env.lineages[next.to_u64()]) else { return .None }
+        cur = lin
+    }
+    .Some(cur)
+}
+
+/// The impl-index contribution an impl's own signature carries. Callers add it to the index
+/// from the returned row, so nothing here invents a second identity.
+priv fn sig_impl_entry(env: blood.Sigs, rows: Map<blood.ingest.Lineage, u32>, own_edges: [Option<blood.ingest.Lineage>], lin: blood.ingest.Lineage, impl_shape: Option<(blood.SlotPath, blood.TyId)>, nodes: [blood.TyNode], generics: u64) -> Option<ImplEntry> {
+    let .Some((target, self_ty)) = impl_shape else { return .None }
+    let .Some(trait_id) = sig_follow_path(env, rows, own_edges, target) else { return .None }
+    let idx = blood.Ordinal.index(self_ty)
+    if idx >= nodes.len() { return .None }
+    let head = match nodes[idx] {
+        .Named { slot, .. } => match sig_follow_path(env, rows, own_edges, slot) {
+            .Some(nl) => match sig_row_of(rows, nl) {
+                .Some(row) => { let sig = env.sig_view(row.to_u64()); ImplHead.referenced(sig.node, nl) }
+                .None => ImplHead.Wildcard
+            }
+            .None => ImplHead.Wildcard
+        }
+        node => ImplHead.typed(node) ?? .Wildcard
+    }
+    .Some(ImplEntry { impl_id: lin, trait_id, head, generic: generics != 0 })
+}
+
+/// The callable ABI this signature fixes, when the signature is concrete. A generic signature
+/// has no single ABI and answers None; the host may still ask Link for one after instantiation.
+priv fn sig_abi(mut env: blood.Sigs, sig: blood.Sig, id: blood_core.DefId) -> Option<blood.link.CalleeAbi> {
+    if sig.generics.len() != 0 { return .None }
+    if !(sig.node is blood.SigNode.Fn { .. }) { return .None }
+    // The ABI walk starts at this definition's own row, so its edges are the slot table the
+    // signature's paths index; a dependency row index is exactly what env.slot already holds.
+    let own: Vec<Option<u32>> = []
+    for j in 0..env.slot.len() {
+        let row = env.slot[j]
+        if row == std.u32.MAX { own.push(.None) } else { own.push(.Some(row)) }
+    }
+    let at = env.push_row(sig_identity(id), .Definition { hi: id.hi, lo: id.lo }, sig, own)
+    let unit = blood.link.unit_id_content(sig_identity(id))
+    try { .Some(blood.link.callee_abi_from_sig(unit, at.to_u64(), env)?) } catch { blood.Unsupported { .. } => .None }
+}
+
+priv fn sig_push_visit(mut stack: Vec<u64>, mut visited: Vec<bool>, id: u64) {
+    if id < visited.len() && !visited[id] {
+        visited[id] = true
+        stack.push(id)
+    }
+}
+
+/// Which of a generic target's `n` type parameters its fields mention, mirroring
+/// `blood.eval.schema_params_used` over the target's published signature.
+priv fn sig_params_used(target_sig: blood.Sig, n: u64) -> Vec<bool> {
+    let used = Vec.filled<bool>(n, false)
+    if n == 0 { return used }
+    let nodes = target_sig.types.nodes
+    let visited = Vec.filled<bool>(nodes.len(), false)
+    let stack: Vec<u64> = []
+    match target_sig.node {
+        .Struct { fields, .. } => { for f in fields { sig_push_visit(mut stack, mut visited, blood.Ordinal.index(f.ty)) } }
+        .Enum { variants, .. } => { for v in variants { for f in v.fields { sig_push_visit(mut stack, mut visited, blood.Ordinal.index(f.ty)) } } }
+        _ => return used
+    }
+    let i: u64 = 0
+    while i < stack.len() {
+        let id = stack[i]
+        i += 1
+        match nodes[id] {
+            .Param { index } => { if index.to_u64() < n { used[index.to_u64()] = true } }
+            .Named { args, .. } => { for a in args { sig_push_visit(mut stack, mut visited, blood.Ordinal.index(a)) } }
+            .Tuple { items } => { for a in items { sig_push_visit(mut stack, mut visited, blood.Ordinal.index(a)) } }
+            .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem } => sig_push_visit(mut stack, mut visited, blood.Ordinal.index(elem))
+            // `ClosureFrom` shares `.Closure` in published signatures (matching `schema_params_used`).
+            .Fn { params, ret } | .Closure { params, ret, .. } => {
+                for p in params { sig_push_visit(mut stack, mut visited, blood.Ordinal.index(p.ty)) }
+                sig_push_visit(mut stack, mut visited, blood.Ordinal.index(ret))
+            }
+            .Simd | .Variant | .Infer | .Unit | .Never | .Bool | .Int | .Float | .Str => ()
+        }
+    }
+    used
+}
+
+/// Whether a resolved bound row implies `Discard`, is not a trait (e.g. a pinned stand-in), or
+/// is generic (defaulted/parameterized bounds may constrain `Self` indirectly), failing closed
+/// symmetrically with `plan_trait_may_imply_discard`.
+priv fn sig_row_may_imply_discard(sig: blood.Sig) -> bool {
+    if !(sig.node is .Trait) || sig.generics.len() != 0 { return true }
+    blood.marker_trait_sig(sig) is .Some(m) && m.implies(.Discard)
+}
+
+priv fn sig_bounds_may_imply_discard(
+    env: blood.Sigs,
+    rows: Map<blood.ingest.Lineage, u32>,
+    own_edges: [Option<blood.ingest.Lineage>],
+    bounds: [blood.SigBound],
+) -> bool {
+    for b in bounds {
+        if b.args.len() != 0 { return true }
+        let .Some(lin) = sig_follow_path(env, rows, own_edges, b.target) else { return true }
+        let .Some(row) = sig_row_of(rows, lin) else { return true }
+        if sig_row_may_imply_discard(env.sig_view(row.to_u64())) { return true }
+    }
+    false
+}
+
+priv fn sig_target_param_may_imply_discard(
+    env: blood.Sigs,
+    target_row: u32,
+    k: u64,
+) -> bool {
+    let trow = target_row.to_u64()
+    if trow >= env.sig_count() || trow >= env.edges.len() { return true }
+    let target_sig = env.sig_view(trow)
+    if k >= target_sig.generics.len() { return true }
+    for b in target_sig.generics[k].bounds {
+        if b.args.len() != 0 { return true }
+        if b.target.forwarded || b.target.slots.len() != 1 { return true }
+        let .Some(brow) = blood.sig_hop(env, target_row, b.target.slots[0].to_u64()) else { return true }
+        if brow.to_u64() >= env.sig_count() { return true }
+        if sig_row_may_imply_discard(env.sig_view(brow.to_u64())) { return true }
+    }
+    false
+}
+
+/// Follow the derive target's own 1-hop generic bound slots so a detached `@derive impl<T>` whose
+/// target declares `<T: std.Discard>` still observes that bound when signing the stub.
+priv fn sig_close_derived_target_bounds<R: blood_core.Reads + FrontReads>(
+    mut a: SigArena,
+    mut ctx: R,
+    def: blood.Def,
+    self_type: std.meta.Ty,
+    slot: [u32],
+    own: blood_core.DefId,
+    mut waiting: Option<blood_core.ReadFault>,
+) fails { blood_core.ReadFault } {
+    if self_type.id >= def.types.len() { return }
+    let .Named { def: self_def_ref, .. } = def.types[self_type.id] else { return }
+    if self_def_ref.id >= def.refs.len() { return }
+    let .External(self_slot) = def.refs[self_def_ref.id] else { return }
+    let sidx = self_slot.to_u64()
+    if sidx >= slot.len() || slot[sidx] == std.u32.MAX { return }
+    let trow = slot[sidx].to_u64()
+    if trow >= a.env.sig_count() || trow >= a.edge_lins.len() { return }
+    let bound_slots: Vec<u64> = []
+    {
+        let tsig = a.env.sig_view(trow)
+        if !(tsig.node is .Struct | .Enum) { return }
+        for g in tsig.generics {
+            for b in g.bounds {
+                if b.args.len() == 0 && !b.target.forwarded && b.target.slots.len() == 1 {
+                    bound_slots.push(b.target.slots[0].to_u64())
+                }
+            }
+        }
+    }
+    for bs in bound_slots {
+        if bs >= a.edge_lins[trow].len() { continue }
+        if a.edge_lins[trow][bs] is .Some(lin) {
+            try { let _ = sig_follow(mut a, mut ctx, as_id(lin), own, false)? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+    }
+}
+
+/// Match the bounds and phantom `?Discard` relaxation `blood.eval.plan_type_params` writes, in
+/// the order the codec gives them.
+priv fn sig_derived_generics(
+    env: blood.Sigs,
+    rows: Map<blood.ingest.Lineage, u32>,
+    own_edges: [Option<blood.ingest.Lineage>],
+    sig: blood.Sig,
+    target: blood.SlotPath,
+    args: [blood.TyId],
+    self_ty: blood.TyId,
+    slots: [blood.Slot],
+) -> Vec<blood.SigGeneric> fails { blood_core.ReadFault } {
+    if sig.generics.len() == 0 || args.len() != 0 { return sig.generics.clone() }
+    let self_idx = blood.Ordinal.index(self_ty)
+    if self_idx >= sig.types.nodes.len() { return sig.generics.clone() }
+    let .Named { slot: self_slot, args: ts } = sig.types.nodes[self_idx] else { return sig.generics.clone() }
+    if ts.len() != sig.generics.len() { return sig.generics.clone() }
+    for i in 0..ts.len() {
+        let a_idx = blood.Ordinal.index(ts[i])
+        if a_idx >= sig.types.nodes.len() { return sig.generics.clone() }
+        if !(sig.types.nodes[a_idx] is .Param { index } && index.to_u64() == i) { return sig.generics.clone() }
+    }
+    let .Some(target_lin) = sig_follow_path(env, rows, own_edges, self_slot) else { return sig.generics.clone() }
+    let .Some(target_row) = sig_row_of(rows, target_lin) else { return sig.generics.clone() }
+    let target_sig = env.sig_view(target_row.to_u64())
+    let is_nominal_data = target_sig.node is .Struct | .Enum && target_sig.generics.len() == sig.generics.len()
+    let used = sig_params_used(target_sig, sig.generics.len())
+    let out: Vec<blood.SigGeneric> = []
+    for k in 0..sig.generics.len() {
+        let g = sig.generics[k]
+        let relax_phantom = is_nominal_data && !used[k] && !g.linear
+            && !sig_bounds_may_imply_discard(env, rows, own_edges, g.bounds.view_of())
+            && !sig_target_param_may_imply_discard(env, target_row, k)
+        let param = sig_derived_param_bounds(slots, g, target, used[k])?
+        if relax_phantom { param.linear = true }
+        out.push(move param)
+    }
+    out
+}
+
+priv fn sig_bound_handle(slots: [blood.Slot], path: blood.SlotPath) -> blood.Hash fails { blood_core.ReadFault } {
+    if path.forwarded || path.slots.len() != 1 { fail blood_core.ReadFault.Inconsistent }
+    let i = path.slots[0].to_u64()
+    if i >= slots.len() || !slots[i].iface { fail blood_core.ReadFault.Inconsistent }
+    slots[i].target
+}
+
+/// Evidence.Bound indexes the decoded impl's bound list. Sort by the codec's wire keys,
+/// retaining the stub's own paths. A target occurs at most once, regardless of its args.
+priv fn sig_derived_param_bounds(slots: [blood.Slot], g: blood.SigGeneric, target: blood.SlotPath, add_derived: bool) -> blood.SigGeneric fails { blood_core.ReadFault } {
+    let trait_handle = sig_bound_handle(slots, target)?
+    let all = g.bounds.clone()
+    let keys: Vec<(blood.Hash, u64)> = []
+    let present = false
+    for i in 0..all.len() {
+        let handle = sig_bound_handle(slots, all[i].target)?
+        if handle == trait_handle { present = true }
+        keys.push((handle, i))
+    }
+    if add_derived && !present {
+        keys.push((trait_handle, all.len()))
+        all.push(blood.SigBound { target: target.clone(), args: [] })
+    }
+    keys.sort_unstable_by(|a: (blood.Hash, u64), b: (blood.Hash, u64)| -> Ordering {
+        blood.codec.external_ref_cmp(a.0, b.0)
+    })
+    let bounds: Vec<blood.SigBound> = []
+    for i in 0..keys.len() {
+        if i > 0 && keys[i - 1].0 == keys[i].0 { fail blood_core.ReadFault.Inconsistent }
+        bounds.push(all[keys[i].1].clone())
+    }
+    blood.SigGeneric { bounds, linear: g.linear }
+}
+
+/// A `@derive` stub advertises every declared trait op in the trait's order, with the needs the
+/// trait's ops declare (none: a trait op states no `needs`), with the derived trait bound added
+/// to each type parameter the target's fields mention, and with `?Discard` (`linear: true`)
+/// relaxed on unused phantom parameters of `struct` and `enum` targets unless a declared impl or
+/// target bound may imply `Discard` (matching `blood.eval.plan_type_params`). A caller then sees
+/// the full op table and bound evidence without asking for `Expand(stub)`; if the expanded impl
+/// omits defaulted trait ops on a non-generic `@deriver` trait, `Check` records the subset in
+/// `impl_written_ops` and `Access`/`Instance` inherit those defaults from the declaring trait. A
+/// stub with written methods, a structural marker trait (e.g. `std.Clone`, which has no deriver),
+/// or a stub whose trait row is absent keeps the checker's own signature.
+priv fn sig_derived_stub_in(def: blood.Def, env: blood.Sigs, rows: Map<blood.ingest.Lineage, u32>, own_edges: [Option<blood.ingest.Lineage>], move sig: blood.Sig) -> blood.Sig fails { blood_core.ReadFault } {
+    let .Impl { target, args, self_ty, ops: written, op_inline, .. } = sig.node else { return sig }
+    if written.len() != 0 { return sig }
+    if def.kind is .Impl { derive_site: .Some(site), .. }
+        && blood.ingest.parse_primary_derive_site(site) is .Some(ps)
+        && ps.companions.len() >= ps.total
+    {
+        return sig
+    }
+    let .Some(trait_lin) = sig_follow_path(env, rows, own_edges, target) else { return sig }
+    let .Some(row) = sig_row_of(rows, trait_lin) else { return sig }
+    let trait_sig = env.sig_view(row.to_u64())
+    let .Trait { origin, ops: declared, .. } = trait_sig.node else { return sig }
+    if blood.marker_trait_origin(origin) is .Some(_) { return sig }
+    let generics = sig_derived_generics(env, rows, own_edges, sig, target, args.view_of(), self_ty, def.slots.view_of())?
+    let node = blood.SigNode.Impl {
+        target: target.clone(), args: args.clone(), self_ty, ops: [i.to_u32() for i in 0..declared.len()], op_needs: [], op_inline: op_inline.clone()
+    }
+    let hash = try { blood.check.signature_hash(def, env, generics, sig.types, node, sig.values)? }
+        catch { _ => fail blood_core.ReadFault.Inconsistent }
+    blood.Sig { hash, generics, types: move sig.types, node, values: move sig.values }
+}
+
+/// One member's contract. Only this member's Binding and Form are decoded; every other member
+/// is reached through its published Signature row, which is why a doc or local edit stops here.
+///
+/// A `@derive(Trait)` stub's contract is its own header, `impl Trait for Target` with the stub's
+/// written generics and no `requires`, read from its own form through the Trait's and Target's
+/// signatures. It never asks for `Expand(stub)`: only a reader of the stub's body (its Check,
+/// Access or Instance) needs the deriver to have run, so a check that merely selects the impl
+/// cannot close `Contract -> Expand -> Behavior -> Instance -> Check` back onto the deriver's own
+/// check.
+pub fn front_run_sig<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
+    if !(product.phase is .Contract) { fail blood_core.ReadFault.Inconsistent }
+    let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
+    let member = front_load_own(mut ctx, id)?
+    // A synthetic companion stub resolves its declaration from the owning primary stub's `Expand`
+    // batch so callers and forwarded derives observe its real signature.
+    let is_companion = false
+    let derived_primary: Option<blood_core.DefId> = .None
+    if member_companion_stub(member) is .Some((_, primary_id, out_idx)) {
+        member = resolve_companion_member(mut ctx, move member, primary_id, out_idx)?
+        is_companion = true
+        derived_primary = .Some(primary_id)
+    }
+    // Capture visibility after resolving any companion stub and before a generated primary replaces `member`.
+    let is_private = member.visibility is .Private
+    // A derive attached to a function or service can generate a function
+    // (`DerivePlan.Define`), not an impl. Its callers need that generated contract.
+    let attached = if is_companion { Option<blood_core.DefId>.None } else { attached_target(member) }
+    let replaced_primary_derive = false
+    if attached is .Some(target) {
+        let target_row = inst_contract(mut ctx, target)?
+        if derive_contract_reads_expand(target_row.sig.node) {
+            let bytes = required(mut ctx, .Output(output_key(member_product(id, .Expand), .Generated)))?
+            if decode_generated_primary(member.name.clone(), bytes.view_of())? is .Some(gen) {
+                replaced_primary_derive = true
+                member = move gen
+            }
+        }
+    }
+    let MemberInput { name: member_name, form: member_form, targets: member_targets, .. } = member
+    let def = try { blood.ingest.hydrate_slot_def(member_form, member_targets)? } catch {
+        blood.drive_core.Corrupt { .. } => fail blood_core.ReadFault.Inconsistent
+        blood.Unsupported { .. } => fail blood_core.ReadFault.Inconsistent
+    }
+    if member_targets.len() < def.slots.len() { fail blood_core.ReadFault.Inconsistent }
+    let n = def.slots.len()
+    let edges: Vec<Option<blood.ingest.Lineage>> = []
+    for j in 0..n {
+        if !def.slots[j].iface { edges.push(.None) } else {
+            match member_targets[j] {
+                .Follow { lineage } => edges.push(.Some(lineage))
+                .Pinned { .. } => edges.push(.None)
+            }
+        }
+    }
+    let load: SigLoad = match def.kind {
+        .Fn { func } if func.export_name is .Some(_) => .Export
+        .Fn { func } if func.intrinsic is .None => {
+            let has_defaults = for p in func.params { if p.default is .Some { break true } } else { false }
+            if has_defaults { .Layout } else { .Shell }
+        }
+        _ => .Layout
+    }
+    let layout = !(load is .Shell)
+    let arena = SigArena {}
+    let slot: Vec<u32> = []
+    // Ask for every interface dependency before failing, so a cold contract settles its whole
+    // frontier in one retry instead of one per slot.
+    let waiting: Option<blood_core.ReadFault> = .None
+    for j in 0..n {
+        if !def.slots[j].iface { slot.push(std.u32.MAX) } else {
+            let target = def.slots[j].target
+            if target.eq(blood.zero_hash()) { fail blood_core.ReadFault.Inconsistent }
+            match blood.ingest.slot_handle_lineage(target) {
+                .Some(lin) => {
+                    let at: u32 = std.u32.MAX
+                    try { at = sig_follow(mut arena, mut ctx, as_id(lin), id, layout)? } catch {
+                        fault => record_need(mut ctx, mut waiting, fault)?
+                    }
+                    slot.push(at)
+                }
+                .None => slot.push(sig_pin(mut arena, target))
+            }
+        }
+    }
+    sig_close(mut arena, mut ctx, id, load, mut waiting)?
+    if def.kind is .Impl { type_params, ops, self_type, derive_site: .Some(_), .. }
+        && ops.len() == 0
+        && type_params.len() != 0
+    {
+        sig_close_derived_target_bounds(mut arena, mut ctx, def, self_type, slot.view_of(), id, mut waiting)?
+    }
+    if waiting is .Some(fault) { fail fault }
+    arena.env.slot = move slot
+    sig_layer_message_names(mut ctx, def, mut arena.env)?
+    let is_intrinsic = def.kind is .Fn { func } && func.intrinsic is .Some(_)
+    let sig_out: Option<blood.Sig> = .None
+    let rej_out: Option<Vec<blood.Diag>> = .None
+    let unsup_out: Option<blood.Unsupported> = .None
+    loop {
+        sig_seal(mut arena)
+        // Intrinsic validation checks the realm of the operand's defining binding.
+        // A private or linear field may only be unwrapped in a trusted realm.
+        if is_intrinsic {
+            for idx in arena.env.names.len()..arena.env.lineages.len() {
+                let subject = arena.env.lineages[idx]
+                let label = ""
+                if qt_lineage(subject) is .Some(lin) {
+                    try {
+                        if qt_binding(mut ctx, as_id(lin))? is .Some(binding) &&
+                            qt_pkg_meta(mut ctx, binding.pkg)? is .Some(meta) && meta.trust is .Std | .Compiler {
+                            label = display_name(binding)
+                        }
+                    } catch {
+                        fault => record_need(mut ctx, mut waiting, fault)?
+                    }
+                }
+                arena.env.names.push(label)
+            }
+            if waiting is .Some(fault) { fail fault }
+        }
+        let wants: Vec<blood.SlotPath> = []
+        sig_out = .None
+        rej_out = .None
+        unsup_out = .None
+        try {
+            sig_out = .Some(blood.check.sig_single_in_mut_wants(def, mut arena.env, .None, mut wants)?)
+        } catch {
+            blood.Rejected { diags } => rej_out = .Some(diags)
+            blood.Unsupported { feature, site, rule } => unsup_out = .Some(blood.Unsupported { feature, site, rule })
+        }
+        if wants.len() == 0 { break }
+        let before = arena.env.sig_count()
+        let missed = Set.new<blood_core.DefId>()
+        for p in wants.view_of() {
+            if p.forwarded || p.slots.len() < 2 { continue }
+            let s0 = p.slots[0].to_u64()
+            if s0 >= arena.env.slot.len() { continue }
+            let start = arena.env.slot[s0]
+            if start.to_u64() >= before { continue }
+            let _ = sig_follow_path_rows(mut arena, mut ctx, start, p, 1u64, id, mut waiting, mut missed)?
+        }
+        if waiting is .Some(fault) { fail fault }
+        if arena.env.sig_count() == before { break }
+    }
+    let env = move arena.env
+    let sig: blood.Sig = match sig_out {
+        Option.Some(ready) => ready
+        Option.None => {
+            if rej_out is Option.Some(diags) {
+                let out_diags = if diags.len() > 0 && diags[0].code is .TypeMismatch | .DuplicateDefinition && sig_fill_impl_target_name(mut ctx, def, mut env)? {
+                    try { let _ = blood.check.sig_single_in_mut(def, mut env, .None)?; diags } catch {
+                        blood.Rejected { diags: named } => named
+                        blood.Unsupported { feature, site } => return [sig_fault(blood.drive_core.Fault.unsupported(.Contract, member_name.label, blood.Unsupported { feature, site }))]
+                    }
+                } else { diags }
+                return [sig_fault(blood.drive_core.Fault.rejected(.Contract, member_name.label, out_diags))]
+            }
+            let Option.Some(gap) = unsup_out else { fail blood_core.ReadFault.Inconsistent }
+            return [sig_fault(blood.drive_core.Fault.unsupported(.Contract, member_name.label, gap))]
+        }
+    }
+    if def.kind is .Impl { derive_site: .Some(_), .. } { sig = sig_derived_stub_in(def, env, arena.rows, edges.view_of(), move sig)? }
+    let (effects, impl_shape) = sig_contract(sig.node)
+    effects.preconditions = sig_preconditions(def)?
+    if def.kind is .Service { default_layer: .Some(_), .. } {
+        let all_targets: Vec<Option<blood.ingest.Lineage>> = [
+            match t { .Follow { lineage } => .Some(lineage), .Pinned { .. } => .None }
+            for t in member_targets
+        ]
+        effects.default_layer = match entry_service_default_layer(def, all_targets) {
+            .Some(lin) => .Some(as_id(lin))
+            .None => .None
+        }
+    }
+    // Slot indices stay stable, but trailing body slots are not contract edges.
+    while edges.len() > 0 && edges[edges.len() - 1] is .None { let _ = edges.pop() ?? break }
+    let entry = sig_impl_entry(env, arena.rows, edges.view_of(), as_lineage(id), impl_shape, sig.types.nodes.view_of(), sig.generics.len())
+    // Gate std nominal shell facts on root-vouched `PackageTrust.Std` via `std_pkg_trusted`
+    // (recording `pkg_meta_key("std")` through `Reads` only for nominal `"std"` members).
+    let standard = (sig.node is .Struct | .Enum) && member_name.pkg == "std" && std_pkg_trusted(mut ctx)?
+    let facts = blood.own.nominal_shell_facts(sig, env, arena.facts, standard)
+    let abi = sig_abi(mut env, sig, id)
+    // Check reads its own form unless a derive attached here expands it (`front_expand_own`).
+    let unexpanded_stub = !is_companion && expand_stub_trait(def) is .Some
+    let check_reads = attached is .None && !unexpanded_stub && qt_reads_every_slot(sig, front_body_kind_of(def.kind), def.kind is blood.DefKind.Const)
+    let row = FrontSigRow { lin: as_lineage(id), def_hash: sig_identity(id), sig, edges, impl_entry: entry }
+    if derived_primary is .None && (replaced_primary_derive || primary_derive_trait_of(def)? is .Some) {
+        derived_primary = .Some(id)
+    }
+    let is_interp = def.kind is .Fn { func } && func.interpolator
+    let mask = if def.kind is .Fn { func } { func.target_mask } else { 255u8 }
+    let out = sig_outputs(move row, move facts, is_interp, mask, is_companion, derived_primary, is_private)
+    out.push(blood_core.Output { facet: .Effects, answer: .Ready(blood_core.packed(effects)) })
+    out.push(blood_core.Output { facet: .Abi, answer: .Ready(blood_core.packed(abi)) })
+    if check_reads { sig_check_hints(mut ctx, def, id) }
+    out
+}
+
+/// A member whose Check checks a body (`qt_reads_every_slot`: a function, test, impl, layer,
+/// service with method bodies, refined type, constant, or type with field defaults, union, or `@repr(C, nopad)`)
+/// reads the header of every slot its own form names on each full pass (`qt_types_start`). The
+/// interface slots are this contract's own reads, so name the body-only ones.
+priv fn sig_check_hints<R: FrontReads>(mut ctx: R, def: blood.Def, id: blood_core.DefId) {
+    let seen = Set.new<blood_core.DefId>()
+    for s in def.slots {
+        if s.iface { continue }
+        let .Some(lin) = blood.ingest.slot_handle_lineage(s.target) else { continue }
+        let dep = as_id(lin)
+        if dep == id || !seen.insert(dep) { continue }
+        FrontReads.hint(mut ctx, member_product(dep, .Contract))
+    }
+}
+
+// Nominal declarations have two observations. Signature states identity, bounds,
+// declaration properties and the answers to structural *value* queries. Fields
+// states the complete, signed layout including defaults and their slot paths.
+// A projected row must never carry a field-only edge, even a trailing None.
+
+priv fn shell_edge(source: Vec<Option<blood.ingest.Lineage>>, path: blood.SlotPath, mut edges: Vec<Option<blood.ingest.Lineage>>) {
+    if path.forwarded || path.slots.len() == 0 { return }
+    let slot = path.slots[0].to_u64()
+    if slot >= source.len() { return }
+    while edges.len() <= slot { edges.push(.None) }
+    edges[slot] = source[slot]
+}
+
+/// sn_node interns bounds first, in postorder. Retaining their prefix preserves
+/// every TyId and original slot number without signing a field's type table.
+/// Struct/Enum header `attrs` are intentionally omitted here (matching `fields: []`; `Contract.Fields` retains them).
+priv fn shell_row(row: FrontSigRow, move facts: blood.NominalShellFacts) -> SigShellRow {
+    let node: blood.SigNode = match row.sig.node {
+        .Struct { origin, ownership, repr, align, interior_mut, lang, .. } =>
+            .Struct { origin, fields: [], ownership, repr, align, interior_mut, lang: lang.clone() }
+        .Enum { origin, variants, ownership, repr, align, lang, .. } => {
+            let names = [blood.SigVariant { name: v.name.clone(), fields: [], private: v.private, attrs: v.attrs } for v in variants]
+            .Enum { origin, variants: names, ownership, repr, align, lang: lang.clone() }
+        }
+        _ => return SigShellRow { row: row.clone() }
+    }
+    let edges: Vec<Option<blood.ingest.Lineage>> = []
+    let end: u64 = 0
+    for g in row.sig.generics {
+        for bound in g.bounds {
+            shell_edge(row.edges, bound.target, mut edges)
+            for ty in bound.args {
+                let n = blood.Ordinal.index(ty) + 1
+                if n > end { end = n }
+            }
+        }
+        if g.default is .Some(dty) {
+            let n = blood.Ordinal.index(dty) + 1
+            if n > end { end = n }
+        }
+    }
+    let types = blood.Types { nodes: [] }
+    for i in 0..end {
+        match row.sig.types.nodes[i] {
+            .Named { slot, .. } | .Variant { slot, .. } => shell_edge(row.edges, slot, mut edges)
+            _ => ()
+        }
+        types.nodes.push(row.sig.types.nodes[i].clone())
+    }
+    let handles: Vec<blood.Hash> = []
+    for edge in edges {
+        handles.push(match edge { .Some(lin) => sig_identity(as_id(lin)), .None => blood.zero_hash() })
+    }
+    let hash = blood.check.sig_shell_digest(row.sig.generics, types, node, handles, facts)
+    let sig = blood.Sig { hash, generics: row.sig.generics.clone(), types, node }
+    let shell = FrontSigRow { lin: row.lin, def_hash: row.def_hash, sig, edges, impl_entry: .None }
+    SigShellRow { row: shell, facts: .Some(move facts) }
+}
+
+priv fn sig_outputs(move row: FrontSigRow, move facts: blood.NominalShellFacts, interpolator: bool, target_mask: u8 = 255, derived_companion: bool = false, derived_primary: Option<blood_core.DefId> = .None, is_private: bool = false) -> Vec<blood_core.Output> {
+    let out = Vec.with_capacity<blood_core.Output>(4)
+    if row.sig.node is .Struct | .Enum {
+        let shell = shell_row(row, move facts)
+        shell.derived_primary = derived_primary
+        shell.is_private = is_private
+        out.push(blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(shell)) })
+        out.push(blood_core.Output { facet: .Fields, answer: .Ready(blood_core.packed(row)) })
+    } else {
+        let shell = SigShellRow { row: move row, interpolator, target_mask, derived_companion, derived_primary, is_private }
+        out.push(blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(shell)) })
+    }
+    out
+}

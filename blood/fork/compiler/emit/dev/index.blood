@@ -1,0 +1,1020 @@
+/// One development stream per requested output (or ordered batch of test
+/// lineages). The mutable image, static link context and dynamic body index
+/// are all prerequisites of the receipt, never answers in their own right.
+namespace blood.emit;
+
+priv const DEV_INDEX_SCHEMA: str = "b2.arm64.image.v10"
+/// The development image's own digest domain for its static link table
+/// (`.meta` file), so the dev stream shares no identity with V1 link receipts.
+pub const DEV_STATIC_DOMAIN: str = "b2.dev.static.v1"
+/// Subdirectory beneath an `objs` root holding arm64 direct-dev state.
+pub const DEV_ARM64_LEAF: str = "dev-arm64"
+/// Subdirectory beneath an `objs` root holding x86_64 direct-dev state.
+pub const DEV_X64_LEAF: str = "dev-x64"
+/// Subdirectory beneath `DEV_ARM64_LEAF` or `DEV_X64_LEAF` holding incremental dev streams.
+pub const DEV_STREAMS_LEAF: str = "streams"
+/// Sibling lock-file suffix appended to a dev stream base path.
+pub const DEV_STREAM_LOCK_SUFFIX: str = ".lock"
+
+/// `planner_stamp` names one accepted graph. The other fields are optional
+/// accelerators; the image writer knows nothing about their planner meaning.
+@derive(Copy, Eq, bind.Pack)
+pub struct DevVersion {
+    planner_stamp: blood.Hash
+    checkout: blood.Hash = blood.zero_hash()
+    metadata: Option<blood.Hash> = .None
+}
+
+@derive(bind.Pack, Copy)
+pub struct DevEmpty {}
+
+/// Planner-specific payload travels atomically with the image, without a
+/// dependency on a store schema. Use `DevEmpty` for a planner with its own index.
+@derive(bind.Pack)
+pub struct DevIndex<T> {
+    image: blood.dev_arm64.Image
+    directory: DevDirectory
+    version: DevVersion
+    state: T
+}
+
+@derive(bind.Pack)
+pub struct DevReceipt {
+    priv request: blood.Hash
+    version: DevVersion
+    key: blood.Hash
+    priv index: blood.Hash
+    priv index_file: ToolGeneration
+    functions: u64
+    pages: u64
+    priv meta_file: Option<ToolGeneration>
+    priv executable: ToolGeneration
+    priv runtime: ToolGeneration
+    priv provider: str
+    tool: str
+    priv generation: ToolGeneration
+}
+
+/// The receipt binds a target and toolchain to this stream. A different
+/// executable with the same spelling (even with a restored mtime) is stale.
+pub struct DevStream {
+    base: str
+    testing: bool
+    path: str
+    request: blood.Hash
+    standalone: bool = false
+    /// True when this Linux x64 executable stream carries a Layer 1 runtime ref so direct
+    /// dynamic PIE emission can proceed without probing `clang` or `ld.lld`.
+    no_cc_layer1: bool = false
+}
+
+priv fn dev_generation(path: str) -> Option<ToolGeneration> needs { std.os.Libc } {
+    let st = std.os.lstat(path) ?? return .None
+    if !(std.sys.stat_meta(st).kind is .File) { return .None }
+    let gen = tool_generation(st)
+    if gen.ino == 0 || gen.changed == 0 || gen.len == 0 { return .None }
+    .Some(gen)
+}
+
+priv fn dev_tool_file(name: str) -> Option<str> needs { std.os.Libc } {
+    let path = cc_resolve_path(name) ?? return .None
+    provide { std.sys.SystemFs } { .Some(std.sys.Fs.resolve(path) ?? return .None) }
+}
+
+priv fn dev_path_generation(path: str) -> Option<(str, ToolGeneration)> needs { std.os.Libc } {
+    let resolved = provide { std.sys.SystemFs } { std.sys.Fs.resolve(path) ?? return .None }
+    let gen = dev_generation(resolved) ?? return .None
+    .Some((resolved, gen))
+}
+
+/// Resolve a located `libLLVM` to `(canonical_path, ToolGeneration)`. Returns `.Some(.None)` when
+/// no `libLLVM` was located (host falls back to clang), and `.None` (fail closed) when a located
+/// library cannot be resolved or lacks a usable `ToolGeneration`.
+priv fn dev_libllvm_gen_from(loc: Option<LibllvmLocated>) -> Option<Option<(str, ToolGeneration)>> needs { std.os.Libc } {
+    let .Some(found) = loc else { return .Some(.None) }
+    .Some(.Some(dev_path_generation(found.path) ?? return .None))
+}
+
+priv fn dev_locate_libllvm_gen() -> Option<Option<(str, ToolGeneration)>> needs { std.os.Libc } {
+    dev_libllvm_gen_from(libllvm_locate())
+}
+
+@derive(Eq, bind.Pack)
+priv struct DevX64Toolchain {
+    priv linker_tag: str
+    priv linker: Option<(str, ToolGeneration)>
+    priv in_process: bool
+    priv libllvm: Option<(str, ToolGeneration)>
+}
+
+/// Probe the effective Linux x64 provider linker and in-process `libLLVM` generations.
+/// Fails closed (`.None`) when the selected linker cannot be resolved/statted on Linux (or for any
+/// explicit linker override), or when a located `libLLVM` cannot be resolved/statted.
+priv enum ProbeLldMode { Auto, Literal { flag: Option<str> } }
+
+priv fn dev_x64_tool_probe(clang: str, target: str, link_args: Vec<str>) -> Option<DevX64Toolchain> needs { std.os.Libc } {
+    dev_x64_tool_probe_with(clang, target, .Auto, link_args)
+}
+
+priv fn dev_x64_tool_probe_with(clang: str, target: str, mode: ProbeLldMode, link_args: Vec<str>) -> Option<DevX64Toolchain> needs { std.os.Libc } {
+    let (linker_tag, lld_path) = match mode {
+        .Auto => {
+            let (_, tag, path) = x64_lld_choice(clang, link_args)
+            (tag, path)
+        }
+        .Literal { flag } => {
+            if flag is .Some(f) && f != "" {
+                let (auto_flag, auto_tag, auto_path) = x64_lld_choice(clang, link_args)
+                if flag == auto_flag {
+                    (auto_tag, auto_path)
+                } else {
+                    let combined: Vec<str> = Vec.with_capacity(link_args.len() + 1u64)
+                    combined.push(f.clone())
+                    combined.append_cloned(link_args)
+                    let (_, eff_tag, eff_path) = x64_lld_choice_with(clang, combined, .Literal)
+                    (eff_tag, eff_path)
+                }
+            } else {
+                let (_, tag, path) = x64_lld_choice_with(clang, link_args, .Literal)
+                (tag, path)
+            }
+        }
+    }
+    let linker: Option<(str, ToolGeneration)> = match lld_path {
+        .Some(lp) => .Some(dev_path_generation(lp) ?? return .None)
+        .None => {
+            if std.os.linux() || linker_tag == "explicit" { return .None }
+            .None
+        }
+    }
+    let in_process = dev_build_in_process_for(target)
+    let libllvm: Option<(str, ToolGeneration)> = if in_process {
+        dev_locate_libllvm_gen() ?? return .None
+    } else {
+        .None
+    }
+    .Some(DevX64Toolchain { linker_tag, linker, in_process, libllvm })
+}
+
+/// Whether a direct Linux x64 `.Dev` executable stream skips the eager `clang`/linker probe
+/// because it will try standalone static ELF or direct dynamic Layer 1 PIE emission first.
+/// Returns `(standalone, no_cc_layer1)`. When either flag is true, `dev_selection` invokes
+/// [[DevProviderProbe.before_provider]] right before falling back to the provider path.
+pub fn dev_x64_no_cc_modes(allow_standalone: bool, x64: bool, purpose: blood.drive_core.EmitPurpose, output: str, has_layer1: bool) -> (bool, bool) needs { std.os.Libc } {
+    let eligible = allow_standalone && x64 && purpose is .Dev && output != ""
+    let standalone = eligible && x64_standalone_requested()
+    let no_cc_layer1 = eligible && !standalone && has_layer1
+    (standalone, no_cc_layer1)
+}
+
+/// Canonicalize a non-test `-o` destination path by resolving its parent directory via
+/// `std.sys.Fs.resolve` (mapping an empty parent to `"."` and keeping missing trailing components
+/// after the resolved prefix) and re-joining the raw `leaf`, matching
+/// `blood.dev_arm64.image_lock_path`. Equivalent spellings of one destination (`demo`, `./demo`,
+/// `sub/../demo`, `$PWD/demo`, or a symlinked working directory) share one `DevStream` and one
+/// canonical `stream.path`, while renaming onto a leaf symlink still targets the link entry.
+priv fn dev_canonical_output_path(path: str) -> Option<str> needs { std.os.Libc } {
+    if path == "" || path.contains("\0") { return .None }
+    let flavor = std.path.host_flavor()
+    if path.ends_with("/") || ((flavor is std.path.PathFlavor.Windows) && path.ends_with("\\")) {
+        return .None
+    }
+    let leaf = (try std.path.file_name_in(flavor, path)).ok() ?? return .None
+    let raw_parent = (try std.path.parent_in(flavor, path)).ok() ?? return .None
+    let parent = if raw_parent == "" { "." } else { raw_parent }
+    let resolved = provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(parent)).ok() } ?? return .None
+    .Some(std.path.join_in(flavor, resolved, leaf))
+}
+
+/// Ensures `<objs_dir>/<arch_leaf>/streams` exists as a chain of real directories, refusing a
+/// symlink (including a dangling one) or non-directory at any of the three components before
+/// resolving the canonical stream root path.
+priv fn dev_ensure_stream_root(objs_dir: str, arch_leaf: str) -> Option<str> needs { std.os.Libc } {
+    let objs_fd = (try emit_ensure_real_dir(objs_dir)).ok() ?? return .None
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let arch_fd = emit_ensure_real_subdir(objs_fd, arch_leaf) ?? return .None
+    defer std.os.DirFd.close_quiet(move arch_fd)
+    let streams_fd = emit_ensure_real_subdir(arch_fd, DEV_STREAMS_LEAF) ?? return .None
+    defer std.os.DirFd.close_quiet(move streams_fd)
+    let root = "$objs_dir/$arch_leaf/$DEV_STREAMS_LEAF"
+    provide { std.sys.SystemFs } { (try std.sys.Fs.resolve(root)).ok() }
+}
+
+priv fn dev_stream_for<R: bind.Pack, S: bind.Pack>(roots: R, purpose: blood.drive_core.EmitPurpose, opts: ConductBuildOptions, emitter: compiler.UnitEmitterId, stages: S, output: str, allow_standalone: bool) -> Option<DevStream> needs { std.os.Libc } {
+    // Mutable package inputs require the native planner. Keep these builds
+    // eligible for direct emission but never skip its input validation.
+    if opts.objs_dir == "" || dev_has_native(opts) { return .None }
+    let x64 = compiler.target_from_triple(opts.target) is .Some(.X86_64Linux)
+    let arch_leaf = if x64 { DEV_X64_LEAF } else { DEV_ARM64_LEAF }
+    let dir = dev_ensure_stream_root(opts.objs_dir, arch_leaf) ?? return .None
+    let testing = purpose is .Test
+    let out = if testing { output.clone() } else { dev_canonical_output_path(output) ?? return .None }
+    let slot = blood.codec.pack(cd_purpose_digest(purpose))
+    if testing { bind.Pack.pack(roots, mut slot.items) } else { bind.Pack.pack(out, mut slot.items) }
+    let key = blood.digest(if x64 { "b2.x64.stream.v1" } else { "b2.arm64.stream.v1" }, slot.view_of())
+    let base = "$dir/${key.hex()}"
+    let path = if testing { "$base.bin" } else { out }
+    let req = blood.codec.pack(key)
+    bind.Pack.pack(roots, mut req.items)
+    bind.Pack.pack(stages, mut req.items)
+    bind.Pack.pack(emitter, mut req.items)
+    bind.Pack.pack(opts.target, mut req.items)
+    bind.Pack.pack(opts.branch, mut req.items)
+    bind.Pack.pack(opts.root, mut req.items)
+    bind.Pack.pack(opts.cc_path, mut req.items)
+    bind.Pack.pack(opts.symbols, mut req.items)
+    bind.Pack.pack(opts.test_link_context, mut req.items)
+    // Darwin's selected SDK and deployment target shape the dylib it provisions. A Linux x64
+    // provider is the host clang's own target, so a stray DEVELOPER_DIR on a Linux box must not
+    // move its stream key.
+    let env_names: Vec<str> = if x64 {
+        ["BLOOD_CPU", "PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "BLOOD_DEV_CC", "BLOOD_DEV_PROVISION", "BLOOD_LIBLLVM", "BLOOD_LD"]
+    } else {
+        ["BLOOD_CPU", "PATH", "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "LIBRARY_PATH", "BLOOD_DEV_CC", "BLOOD_DEV_PROVISION"]
+    }
+    for name in env_names {
+        bind.Pack.pack(blood.drive_core.env_text(name), mut req.items)
+    }
+    if x64 {
+        bind.Pack.pack(x64_linker_env_tag(), mut req.items)
+    }
+    bind.Pack.pack(opts.host_cache, mut req.items)
+    bind.Pack.pack(opts.host_cache_access is .ReadOnly, mut req.items)
+    bind.Pack.pack(dev_provider_cache_dir(x64, opts.objs_dir, opts.host_cache, opts.host_cache_access), mut req.items)
+    if x64 { bind.Pack.pack(opts.std_dev_runtime, mut req.items) }
+    let (standalone, no_cc_layer1) = dev_x64_no_cc_modes(allow_standalone, x64, purpose, output, opts.std_dev_runtime is .Some(_))
+    bind.Pack.pack(standalone, mut req.items)
+    bind.Pack.pack(no_cc_layer1, mut req.items)
+    let self_path = std.os.self_path() ?? return .None
+    bind.Pack.pack((self_path.clone(), dev_generation(self_path) ?? return .None), mut req.items)
+    if !standalone && !no_cc_layer1 {
+        let selector = cc_find_path_in(opts.cc_path, blood.drive_core.env_text("PATH"), [], blood.drive_core.host_path_style()) ?? return .None
+        let resolved = provide { std.sys.SystemFs } { std.sys.Fs.resolve(selector) ?? return .None }
+        bind.Pack.pack((resolved.clone(), dev_generation(resolved) ?? return .None), mut req.items)
+        if x64 {
+            let tools = dev_x64_tool_probe(opts.cc_path, opts.target, dev_x64_provider_link_args(opts.link)) ?? return .None
+            bind.Pack.pack(tools, mut req.items)
+        }
+    }
+    if x64 { return .Some(DevStream { base, testing, path, request: blood.digest("b2.x64.image.v1", req.view_of()), standalone, no_cc_layer1 }) }
+    // Track the platform's selected toolchain without launching xcrun on
+    // the fast path. The resolved clang itself is sealed at provisioning.
+    let selected: Option<ToolGeneration> = try { .Some(tool_generation(std.os.lstat("/var/db/xcode_select_link")?)) } catch { std.os.Errno { .. } => Option<ToolGeneration>.None }
+    bind.Pack.pack(selected, mut req.items)
+    .Some(DevStream { base, testing, path, request: blood.digest(DEV_INDEX_SCHEMA, req.view_of()) })
+}
+
+/// Opens `${stream.base}.lock` through `blood.host.StageDir` (regular file,
+/// no symlink follow, `O_NONBLOCK` on POSIX `Pinned`, post-lock `FileId`
+/// check) and waits up to `blood.dev.PROVIDER_LOCK_WAIT_MS` (120 s) for an
+/// exclusive advisory lock. A holder can itself wait up to 120 s on an inner
+/// provisioning lock before building, so a waiter can time out while the
+/// holder is still healthy; `dev_image_for` then declines the dev backend and
+/// falls back, failing only in strict mode (`opts.strict` or
+/// `BLOOD_DEV_STRICT=1`). Release with `blood.host.Lock.release`.
+pub fn dev_lock(
+    stream: DevStream,
+) -> blood.host.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    dev_lock_bounded(stream, blood.dev.PROVIDER_LOCK_WAIT_MS)?
+}
+
+priv fn dev_lock_io_error(err: blood.host.FsError, path: str) -> std.sys.IoError {
+    let kind: std.sys.IoKind = match err.kind {
+        .TimedOut => .TimedOut,
+        .NotFound => .NotFound,
+        .Exists => .Exists,
+        .NotDirectory => .NotDir,
+        .InsecurePermissions => .Denied,
+        .Io(io_kind) => io_kind,
+        _ => .Invalid,
+    }
+    std.sys.io(kind, path)
+}
+
+/// Bounded exclusive advisory lock backing [[dev_lock]], waiting up to
+/// `timeout_ms` via `blood.host.StageDir.lock` (non-regular entries, including
+/// directories, map to `IoKind.Invalid`).
+priv fn dev_lock_bounded(
+    stream: DevStream,
+    timeout_ms: u64,
+) -> blood.host.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${stream.base}$DEV_STREAM_LOCK_SUFFIX"
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? fail std.sys.io(.Invalid, path)
+    let leaf = std.path.file_name_in(flavor, path) ?? fail std.sys.io(.Invalid, path)
+    let dir_path = if parent == "" { "." } else { parent }
+    let dir = try {
+        blood.host.StageDir.open(dir_path, blood.host.StageDir.OpenOptions {})?
+    } catch {
+        err => fail dev_lock_io_error(err, path),
+    }
+    defer blood.host.StageDir.close(move dir)
+    let timeout = Option.Some(std.time.nanos(timeout_ms.saturating_mul(1_000_000u64)))
+    try { dir.lock(leaf, blood.host.Lock.Options { mode: 0o600 }, timeout)? } catch {
+        err => fail dev_lock_io_error(err, path),
+    }
+}
+
+priv fn dev_read(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let data = std.bytes.Bytes.new()
+    std.os.read_file(path, mut data) ?? return .None
+    .Some(data.into_vec())
+}
+
+priv fn dev_digest<T: bind.Pack>(domain: str, value: T) -> blood.Hash {
+    let bytes = blood.codec.pack(value)
+    blood.digest(domain, bytes.view_of())
+}
+
+priv fn dev_index_digest(bytes: [u8]) -> blood.Hash { blood.digest("b2.arm64.index.v2", bytes) }
+
+priv fn dev_receipt(stream: DevStream) -> Option<DevReceipt> needs { std.os.Libc } {
+    let bytes = dev_read("${stream.base}.receipt") ?? return .None
+    let (receipt, check) = blood.codec.unpack_bytes<(DevReceipt, blood.Hash)>(bytes.view_of()) ?? return .None
+    if receipt.request != stream.request || check != dev_digest(DEV_INDEX_SCHEMA, receipt) { return .None }
+    if dev_generation(stream.path) != .Some(receipt.executable) || dev_generation(receipt.tool) != .Some(receipt.generation) || dev_generation(receipt.provider) != .Some(receipt.runtime) { return .None }
+    if receipt.meta_file is .Some && dev_generation("${stream.base}.meta") != receipt.meta_file { return .None }
+    if dev_generation("${stream.base}.index") != .Some(receipt.index_file) { return .None }
+    .Some(receipt)
+}
+
+/// Caller holds dev_lock from open (or cold build) through commit. Use a
+/// distinct request stamp for each toolchain, target and payload schema.
+pub fn dev_open<T: bind.Pack>(stream: DevStream) -> Option<(DevReceipt, DevIndex<T>)> needs { std.os.Libc } {
+    let receipt = dev_receipt(stream) ?? return .None
+    let data = dev_read("${stream.base}.index") ?? return .None
+    if dev_index_digest(data.view_of()) != receipt.index { return .None }
+    let index = blood.codec.unpack_bytes<DevIndex<T>>(data.view_of()) ?? return .None
+    if index.version != receipt.version || index.image.path != stream.path || index.image.inode != receipt.executable.ino || index.image.mach.size != receipt.executable.len { return .None }
+    if "${index.image.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}" != receipt.provider { return .None }
+    .Some((receipt, index))
+}
+
+/// A patched test cone is keyed from its predecessor; a full close of the
+/// same source head takes its cones directly from the closure. These are two
+/// different reads of the test link, not competing answers to a single read.
+/// The mutable stream name alone cannot identify either one. Do not key on
+/// timings, physical file generations or which worker performed the close.
+priv fn dev_test_key(request: blood.Hash, head: blood.Hash, metadata: blood.Hash, parent: Option<blood.Hash>) -> blood.Hash {
+    dev_digest("b2.dev.test-link.v1", (request, head, (metadata, parent)))
+}
+
+/// One atomic commit point, written last. A crash between executable rename
+/// and receipt replacement leaves the old inode or one of the two digests
+/// disagreeing. Readers never join the two generations.
+pub fn dev_commit<T: bind.Pack>(stream: DevStream, index: DevIndex<T>, tool: str, metadata: Option<Vec<u8>>, parent: Option<blood.Hash>) -> Option<blood.Hash> needs { std.os.Libc } {
+    let executable = dev_generation(stream.path) ?? return .None
+    if executable.ino != index.image.inode || executable.len != index.image.mach.size || index.image.path != stream.path { return .None }
+    let provider = "${index.image.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}"
+    let runtime = dev_generation(provider) ?? return .None
+    let generation = dev_generation(tool) ?? return .None
+    let meta_file: Option<ToolGeneration> = .None
+    if index.version.metadata is .Some(meta) {
+        let path = "${stream.base}.meta"
+        if metadata is .Some(raw) {
+            if meta != blood.digest(DEV_STATIC_DOMAIN, raw.view_of()) { return .None }
+            std.os.replace_file(path, raw.view_of(), .RenameOnly) ?? return .None
+        } else {
+            let old = dev_read(path) ?? return .None
+            if meta != blood.digest(DEV_STATIC_DOMAIN, old.view_of()) { return .None }
+        }
+        meta_file = .Some(dev_generation(path) ?? return .None)
+    } else if metadata is .Some { return .None }
+    let data = blood.codec.pack(index)
+    let digest = dev_index_digest(data.view_of())
+    std.os.replace_file("${stream.base}.index", data.view_of(), .RenameOnly) ?? return .None
+    let index_file = dev_generation("${stream.base}.index") ?? return .None
+    let key = if stream.testing { dev_test_key(stream.request, index.version.planner_stamp, index.version.metadata ?? blood.zero_hash(), parent) } else { stream.request }
+    let receipt = DevReceipt { request: stream.request, key, version: index.version, index: digest, index_file, meta_file,
+        functions: index.image.functions.len(), pages: index.image.stats.total_pages,
+        executable, runtime, provider, tool: tool.clone(), generation }
+    let check = dev_digest(DEV_INDEX_SCHEMA, receipt)
+    let bytes = blood.codec.pack((receipt, check))
+    std.os.replace_file("${stream.base}.receipt", bytes.view_of(), .RenameOnly) ?? return .None
+    .Some(key)
+}
+
+/// K2 does not serialize a planner, a frozen emission table, or a second
+/// copy of the symbol directory. `.index` is the immutable provider shell;
+/// `.hot` has one record per member. Only the fixed-width tail of a record
+/// changes. Growth appends. A small receipt commits *both* digests last.
+/// The output lock is shared with V1, not the receipt or index format.
+priv const DEV_SHELL_DOMAIN: str = "b2.dev.shell.v7"
+priv const DEV_SEAL_DOMAIN: str = "blood.dev.seal.v6"
+priv const DEV_HOT_DOMAIN: str = "b2.dev.hot.v2"
+
+@derive(bind.Pack)
+priv struct DevShell {
+    priv cc: CcIdentity
+    priv provider: blood.Hash
+    priv glue: Map<str, blood.Hash>
+    priv image: DevImage
+    priv apple_objc: bool
+    priv standalone_entry: Option<u32> = .None
+    /// Content-addressed `.const` digests staged under `image.root` for standalone x64.
+    /// Sealed with `DevShell` because `selection_provider` hashes every reachable const,
+    /// so adding/editing/removing a const invalidates to `selection_cold` while pure
+    /// function-body patches reuse these digests unchanged.
+    priv standalone_consts: Vec<blood.Hash> = []
+    /// When built against Layer 1, the verified library and `exports.pack` companion binding.
+    priv layer1: Option<DevLayer1Binding> = .None
+    /// When emitted directly as a dynamic PIE ELF against Layer 1, the entry metadata and staged consts.
+    priv dynamic: Option<DevDynamicElf> = .None
+}
+
+@derive(bind.Pack, Copy)
+priv struct DevMachHead {
+    priv executable: ToolGeneration
+    priv modified: i64
+    priv space: blood.dev_arm64.Space
+}
+
+@derive(bind.Pack)
+priv struct DevSeal {
+    priv request: blood.Hash
+    priv index: blood.Hash
+    priv index_file: ToolGeneration
+    priv tool: str
+    priv generation: ToolGeneration
+    priv provider: str
+    priv runtime: ToolGeneration
+    priv hot: blood.Hash
+    priv rows: u64
+    priv direct: u64
+    priv mach: Option<DevMachHead> = .None
+    /// Sealed effective linker and `libLLVM` generations for an x64 external-toolchain provider
+    /// snapshot (`standalone_entry` and `dynamic` are `None`).
+    priv x64_tools: Option<DevX64Toolchain> = .None
+    /// When built against Layer 1, the sealed library and `exports.pack` generations so
+    /// same-directory rebuilds (even when the old `.so` remains on disk) miss reopen.
+    priv layer1: Option<DevLayer1Seal> = .None
+}
+
+/// Snapshot-level identity for a cached deterministic cold decline in `.k2.receipt`.
+@derive(bind.Pack, Eq)
+priv struct DevDeclineKey {
+    priv provider: blood.Hash
+    priv fence: blood.Hash
+    /// Tag-`1u8` `DEV_SEAL_DOMAIN` digest of ordered reachable `DevRow` stamps and `UnitSource`s.
+    priv units: blood.Hash
+}
+
+/// Persisted deterministic cold decline stored in `.k2.receipt` so zero-edit reruns skip
+/// `selection_cold` and fall straight back to LLVM (or fail closed under `BLOOD_DEV_STRICT=1`).
+@derive(bind.Pack)
+priv struct DevDecline {
+    priv request: blood.Hash
+    priv key: DevDeclineKey
+    /// `.None` for closure-only declines (bound to `self_path`); `.Some(digest)` when the decline
+    /// also depended on the external compiler/linker (`tool` is the resolved `clang` and `digest`
+    /// is `cc_identity_digest(cc)`).
+    priv cc_digest: Option<blood.Hash> = .None
+    priv tool: str
+    priv generation: ToolGeneration
+    priv x64_tools: Option<DevX64Toolchain> = .None
+    priv reason: str
+}
+
+/// Payload stored in `${stream.base}.k2.receipt` (already registered in `cache/roots.blood`).
+@derive(bind.Pack)
+priv enum DevHotReceipt {
+    Ready(DevSeal)
+    Declined(DevDecline)
+}
+
+@derive(bind.Pack)
+priv struct DevLayer1Seal {
+    priv lib_path: str
+    priv lib_gen: ToolGeneration
+    priv exports_path: str
+    priv exports_gen: ToolGeneration
+}
+
+priv struct DevHot {
+    priv seal: DevSeal
+    priv file: ToolGeneration
+    priv bytes: Vec<u8>
+    priv positions: Map<blood.Hash, u64> = Map.new()
+    priv inlined_deps: Map<blood.Hash, Vec<str>> = Map.new()
+}
+
+@derive(bind.Pack)
+priv struct DevMember {
+    priv id: blood.Hash
+    priv owner: str
+    priv signature: blood.Hash
+    priv symbol: str
+    priv uses: u8
+    priv inlined_deps: Vec<str> = []
+}
+
+/// Pack a [[DevMember]] in its derived `bind.Pack` field order without cloning `owner`, `symbol`,
+/// or `inlined_deps`. Must stay in lockstep with `DevMember`'s field declarations above.
+priv fn dev_pack_member(id: blood.Hash, body: DevBody, mut out: Vec<u8>) {
+    bind.Pack.pack(id, mut out.items)
+    bind.Pack.pack(body.owner, mut out.items)
+    bind.Pack.pack(body.signature, mut out.items)
+    bind.Pack.pack(body.symbol, mut out.items)
+    bind.Pack.pack(body.uses, mut out.items)
+    bind.Pack.pack(body.inlined_deps, mut out.items)
+}
+
+priv fn dev_push_hash(mut out: Vec<u8>, h: blood.Hash) {
+    out.items.push_le(h.a, 8); out.items.push_le(h.b, 8)
+    out.items.push_le(h.c, 8); out.items.push_le(h.d, 8)
+}
+
+priv fn dev_pull_hash(bytes: [u8], mut r: bind.Reader) -> blood.Hash fails { std.Malformed } {
+    blood.Hash { a: bind.get_le(bytes, mut r, 8)?, b: bind.get_le(bytes, mut r, 8)?,
+        c: bind.get_le(bytes, mut r, 8)?, d: bind.get_le(bytes, mut r, 8)? }
+}
+
+/// Encode one `.k2.hot` record (or only its fixed-width mutable tail when `!fresh`).
+/// A symbol-less `DevBody` (`symbol == ""`) lives in the frozen provider library rather than a
+/// patchable direct slot: it is written only when `fresh`, never patched in place, so a patch
+/// cannot advance a provider member's stamp without rebuilding the provider or shrink a direct
+/// record whose immutable `DevMember.symbol` stays non-empty (matching `selection_diff_with` and
+/// `dev_delta_fits`).
+priv fn dev_hot_record(mut out: Vec<u8>, idx: DevSnapshot, id: blood.Hash, body: DevBody, fresh: bool) -> bool {
+    if !fresh && body.symbol == "" { return false }
+    if fresh { dev_pack_member(id, body, mut out) }
+    dev_push_hash(mut out, body.stamp)
+    if body.symbol == "" { return true }
+    match idx.image {
+        .X64(image) => {
+            let entry = idx.entries.lookup(body.symbol) ?? return false
+            if entry.id != id || entry.abi != body.signature || entry.slot.to_u64() >= image.bodies.len() { return false }
+            out.items.push_le(entry.slot.to_u64(), 4)
+            dev_push_hash(mut out, image.bodies[entry.slot.to_u64()])
+        }
+        .Arm64(image) => {
+            let sym = image.functions.lookup(body.symbol) ?? return false
+            out.items.push_le(sym.entry, 8); out.items.push_le(sym.body, 8); out.items.push_le(sym.capacity, 8)
+        }
+    }
+    true
+}
+
+priv fn dev_hot_decode(mut hot: DevHot, move shell: DevShell) -> Option<DevSnapshot> {
+    let bytes = hot.bytes.view_of()
+    let count = hot.seal.direct
+    if count > hot.seal.rows || hot.seal.rows > bytes.len / 32 { return .None }
+    hot.positions = Map.with_capacity<blood.Hash, u64>(hot.seal.rows)
+    let r = bind.reader_with_budget(0, bytes.len * 256, bytes.len)
+    let bodies = Map.with_capacity<blood.Hash, DevBody>(hot.seal.rows)
+    let x64 = shell.image is .X64
+    let entries = if x64 { Map.with_capacity<str, blood.dev.Entry>(count) } else { Map.new<str, blood.dev.Entry>() }
+    let installed = if x64 { Map.new<str, blood.dev_arm64.Symbol>() } else { Map.with_capacity<str, blood.dev_arm64.Symbol>(count) }
+    let hashes: Vec<blood.Hash> = if x64 { Vec.filled(count, blood.zero_hash()) } else { [] }
+    for _ in 0..hot.seal.rows {
+        let m = bind.Pack.unpack<DevMember>(bytes, mut r) ?? return .None
+        hot.positions.insert(m.id, r.at)
+        let stamp = dev_pull_hash(bytes, mut r) ?? return .None
+        if m.symbol != "" {
+            if x64 {
+                let slot = bind.get_le(bytes, mut r, 4) ?? return .None
+                if slot >= count || hashes[slot] != blood.zero_hash() { return .None }
+                hashes[slot] = dev_pull_hash(bytes, mut r) ?? return .None
+                if hashes[slot] == blood.zero_hash() { return .None }
+                entries.insert(m.symbol.clone(), blood.dev.Entry { id: m.id, abi: m.signature, slot: slot.to_u32() })
+            } else {
+                let entry = bind.get_le(bytes, mut r, 8) ?? return .None
+                let body = bind.get_le(bytes, mut r, 8) ?? return .None
+                let capacity = bind.get_le(bytes, mut r, 8) ?? return .None
+                installed.insert(m.symbol.clone(), blood.dev_arm64.Symbol { entry, body, capacity })
+            }
+        }
+        if m.inlined_deps.len() > 0u64 {
+            hot.inlined_deps.insert(m.id, m.inlined_deps.clone())
+        }
+        bodies.insert(m.id, DevBody { stamp, symbol: m.symbol, owner: m.owner, signature: m.signature, uses: m.uses, inlined_deps: m.inlined_deps })
+    }
+    if r.at != bytes.len || bodies.len() != hot.seal.rows || entries.len() + installed.len() != count { return .None }
+    match (shell.layer1, hot.seal.layer1) {
+        (.Some(lb), .Some(ls)) => {
+            if lb.lib_path != ls.lib_path || lb.exports_path != ls.exports_path
+                || lb.lib_path != "${lb.dir}/${lb.lib_name}"
+                || lb.exports_path != "${lb.dir}/${blood.dev.LAYER1_EXPORTS_NAME}"
+                || blood.dev_x64.layer1_so_name_digest(lb.lib_name) is .None
+                || !(shell.image is .X64) || shell.standalone_entry is .Some {
+                return .None
+            }
+        }
+        (.None, .None) => ()
+        _ => return .None
+    }
+    if shell.dynamic is .Some && (shell.standalone_entry is .Some || shell.layer1 is .None) { return .None }
+    let image = match move shell.image {
+        .X64(img) => {
+            if shell.standalone_entry is .None && shell.standalone_consts.len() != 0u64 { return .None }
+            let no_cc = shell.standalone_entry is .Some || shell.dynamic is .Some
+            let want_provider = if no_cc { hot.seal.tool.clone() } else { "${img.root}/${img.provider.hex()}.so" }
+            if hot.seal.mach is .Some || img.bodies.len() != 0 || want_provider != hot.seal.provider { return .None }
+            img.bodies = hashes
+            DevImage.X64(img)
+        }
+        .Arm64(img) => {
+            if shell.standalone_entry is .Some || shell.standalone_consts.len() != 0u64 || shell.dynamic is .Some { return .None }
+            let head = hot.seal.mach ?? return .None
+            if img.mach.size != head.executable.len || img.functions.len() != 0 || "${img.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}" != hot.seal.provider { return .None }
+            img.functions = installed
+            img.inode = head.executable.ino
+            img.modified = head.modified
+            img.space = head.space
+            DevImage.Arm64(img)
+        }
+    }
+    let directory = DevDirectory { bodies, provider: shell.provider, glue: shell.glue }
+    .Some(DevSnapshot { cc: shell.cc, directory, entries, image, apple_objc: shell.apple_objc, standalone_entry: shell.standalone_entry, standalone_consts: shell.standalone_consts, layer1: shell.layer1, dynamic: shell.dynamic })
+}
+
+priv fn dev_hot_current(base: str, seal: DevSeal) -> bool needs { std.os.Libc } {
+    if seal.layer1 is .Some(ls) {
+        if dev_generation(ls.lib_path) != .Some(ls.lib_gen) || dev_generation(ls.exports_path) != .Some(ls.exports_gen) {
+            return false
+        }
+    }
+    dev_generation("$base.index") == .Some(seal.index_file) && dev_generation(seal.provider) == .Some(seal.runtime)
+        && dev_generation(seal.tool) == .Some(seal.generation)
+}
+
+priv fn dev_hot_seal_current(stream: DevStream, seal: DevSeal) -> bool needs { std.os.Libc } {
+    if !dev_hot_current("${stream.base}.k2", seal) { return false }
+    if seal.mach is .Some(head) && dev_generation(stream.path) != .Some(head.executable) { return false }
+    true
+}
+
+/// Tag-`0u8` digest under `DEV_SEAL_DOMAIN`, disjoint from tag-`1u8` `DevDeclineKey.units`.
+priv fn dev_hot_receipt_check(receipt: DevHotReceipt) -> blood.Hash {
+    let bytes = blood.codec.pack(0u8)
+    bind.Pack.pack(receipt, mut bytes.items)
+    blood.digest(DEV_SEAL_DOMAIN, bytes.view_of())
+}
+
+priv fn dev_hot_pack_receipt(move receipt: DevHotReceipt) -> Vec<u8> {
+    let check = dev_hot_receipt_check(receipt)
+    blood_core.packed((receipt, check))
+}
+
+priv fn dev_hot_read_receipt(stream: DevStream) -> Option<DevHotReceipt> needs { std.os.Libc } {
+    let base = "${stream.base}.k2"
+    let raw = dev_read("$base.receipt") ?? return .None
+    let (receipt, check) = blood.codec.unpack_bytes<(DevHotReceipt, blood.Hash)>(raw.view_of())
+        ?? return .None
+    if dev_hot_receipt_check(receipt) != check { return .None }
+    let req = match receipt {
+        .Ready(seal) => seal.request
+        .Declined(decline) => decline.request
+    }
+    if req != stream.request { return .None }
+    .Some(receipt)
+}
+
+/// Pinned external compiler driver paired with its verified `cc_identity_digest`.
+priv struct DevDeclineCc {
+    priv tool: DevProviderTool
+    priv cc_digest: blood.Hash
+}
+
+@derive(Copy)
+priv enum DevX64ToolCheck {
+    NonX64
+    SealedGenerations
+    LiveProbe
+}
+
+/// Re-verify a pinned external toolchain and return its live verified `CcIdentity`, failing closed
+/// if the driver, x64 tools, or compiler trust changed before or during the probe.
+priv fn dev_hot_verify_cc(
+    clang: str,
+    target: str,
+    want_tool: str,
+    want_gen: ToolGeneration,
+    want_x64: Option<DevX64Toolchain>,
+    x64_check: DevX64ToolCheck,
+) -> Option<CcIdentity> needs { std.os.Libc } {
+    let .Some(tool) = dev_tool_file(clang) else { return .None }
+    if tool != want_tool || dev_generation(want_tool) != .Some(want_gen) { return .None }
+    match x64_check {
+        .NonX64 => {
+            if want_x64 is .Some { return .None }
+        }
+        .LiveProbe => {
+            let .Some(want) = want_x64 else { return .None }
+            let .Some(live) = dev_x64_tool_probe(clang, target, []) else { return .None }
+            if live != want { return .None }
+        }
+        .SealedGenerations => {
+            let .Some(want) = want_x64 else { return .None }
+            if want.linker is .Some((lp, lg)) && dev_generation(lp) != .Some(lg) { return .None }
+            if want.libllvm is .Some((sp, sg)) && dev_generation(sp) != .Some(sg) { return .None }
+        }
+    }
+    let live_cc = (try dev_provider_cc(clang, target)).ok() ?? return .None
+    if live_cc.trust is .Unverified { return .None }
+    let .Some(after) = dev_tool_file(clang) else { return .None }
+    if after != want_tool || dev_generation(want_tool) != .Some(want_gen) { return .None }
+    .Some(live_cc)
+}
+
+priv fn dev_hot_decline_current(
+    stream: DevStream,
+    decline: DevDecline,
+    is_x64: bool,
+    clang: str,
+    target: str,
+) -> bool needs { std.os.Libc } {
+    let .Some(want_digest) = decline.cc_digest else {
+        if decline.x64_tools is .Some { return false }
+        let self_path = std.os.self_path() ?? return false
+        return self_path == decline.tool
+            && dev_generation(decline.tool) == .Some(decline.generation)
+    }
+    let x64_check: DevX64ToolCheck = if !is_x64 {
+        .NonX64
+    } else if stream.standalone || stream.no_cc_layer1 {
+        .LiveProbe
+    } else {
+        .SealedGenerations
+    }
+    let .Some(live_cc) = dev_hot_verify_cc(
+        clang, target, decline.tool, decline.generation, decline.x64_tools, x64_check,
+    ) else { return false }
+    cc_identity_digest(live_cc) == want_digest
+}
+
+/// Resolve the `(tool, generation, x64_tools)` binding for a `.k2.receipt`: `pinned = .None`
+/// binds to `self_path`, while `pinned = .Some(pin)` re-verifies the live external toolchain.
+priv fn dev_hot_resolve_seal_tool(
+    is_x64: bool,
+    clang: str,
+    target: str,
+    move pinned: Option<DevProviderTool>,
+) -> Option<(str, ToolGeneration, Option<DevX64Toolchain>)> needs { std.os.Libc } {
+    match move pinned {
+        .None => {
+            let self_path = std.os.self_path() ?? return .None
+            let gen = dev_generation(self_path) ?? return .None
+            .Some((self_path, gen, Option<DevX64Toolchain>.None))
+        }
+        .Some(pin) => {
+            if is_x64 != (pin.x64_tools is .Some) { return .None }
+            let live = dev_capture_provider_tool(is_x64, clang, target) ?? return .None
+            if live != pin { return .None }
+            let DevProviderTool { tool, generation, x64_tools } = move pin
+            .Some((tool, generation, x64_tools))
+        }
+    }
+}
+
+/// Persist a deterministic cold decline in `${stream.base}.k2.receipt` without creating
+/// `.k2.index` or `.k2.hot`. `pinned = .None` binds a closure-only decline to `self_path`;
+/// `pinned = .Some(pin)` re-verifies the live external toolchain before replacing the receipt.
+priv fn dev_hot_seal_decline(
+    stream: DevStream,
+    move key: DevDeclineKey,
+    is_x64: bool,
+    clang: str,
+    target: str,
+    move pinned: Option<DevDeclineCc>,
+    reason: str,
+) -> bool needs { std.os.Libc } {
+    let (pin_tool, cc_digest): (Option<DevProviderTool>, Option<blood.Hash>) = match move pinned {
+        .None => (.None, .None)
+        .Some(DevDeclineCc { tool, cc_digest }) => (.Some(tool), .Some(cc_digest))
+    }
+    let (tool, generation, x64_tools) =
+        dev_hot_resolve_seal_tool(is_x64, clang, target, move pin_tool) ?? return false
+    let decline = DevDecline {
+        request: stream.request, key, cc_digest, tool, generation, x64_tools,
+        reason: reason.clone(),
+    }
+    let receipt = dev_hot_pack_receipt(.Declined(move decline))
+    let base = "${stream.base}.k2"
+    std.os.replace_file("$base.receipt", receipt.view_of(), .RenameOnly) ?? return false
+    true
+}
+
+priv fn dev_hot_open(stream: DevStream) -> Option<(DevHot, DevSnapshot)> needs { std.os.Libc } {
+    let base = "${stream.base}.k2"
+    let .Some(.Ready(seal)) = dev_hot_read_receipt(stream) else { return .None }
+    if !dev_hot_seal_current(stream, seal) { return .None }
+    let index = dev_read("$base.index") ?? return .None
+    if blood.digest(DEV_SHELL_DOMAIN, index.view_of()) != seal.index { return .None }
+    let shell = blood.codec.unpack_bytes<DevShell>(index.view_of()) ?? return .None
+    if shell.image is .Arm64(img) && img.path != stream.path { return .None }
+    if shell.image is .X64(img) && std.os.target() is std.os.Os.Linux | std.os.Os.MacOs && (try blood.dev_x64.check_private_dir(img.root)) is .Err { return .None }
+    let file = dev_generation("$base.hot") ?? return .None
+    let bytes = dev_read("$base.hot") ?? return .None
+    if blood.digest(DEV_HOT_DOMAIN, bytes.view_of()) != seal.hot { return .None }
+    let hot = DevHot { seal, file, bytes }
+    let idx = dev_hot_decode(mut hot, move shell) ?? return .None
+    .Some((hot, idx))
+}
+
+priv fn dev_hot_seal(stream: DevStream, idx: DevSnapshot, move seal: DevSeal, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let base = "${stream.base}.k2"
+    if !dev_hot_current(base, seal) { return false }
+    if idx.image is .Arm64(img) {
+        let executable = dev_generation(stream.path) ?? return false
+        if img.path != stream.path || img.inode != executable.ino || img.mach.size != executable.len { return false }
+        seal.mach = .Some(DevMachHead { executable, space: img.space, modified: img.modified })
+        seal.direct = img.functions.len()
+    } else { seal.direct = idx.entries.len() }
+    seal.rows = idx.directory.bodies.len()
+    seal.hot = blood.digest(DEV_HOT_DOMAIN, bytes)
+    let receipt = dev_hot_pack_receipt(.Ready(move seal))
+    std.os.replace_file("$base.receipt", receipt.view_of(), .RenameOnly) ?? return false
+    true
+}
+
+/// Pre-provisioning external toolchain snapshot captured before `dev_provider_cc` runs so
+/// `dev_hot_create_with` never seals a provider built under one toolchain with a newer seal,
+/// and build-receipt installation can reject any tool mismatch between probe and publish.
+@derive(Eq)
+pub struct DevProviderTool {
+    tool: str
+    priv generation: ToolGeneration
+    priv x64_tools: Option<DevX64Toolchain>
+}
+
+priv fn dev_capture_provider_tool_mode(is_x64: bool, clang: str, target: str, link_args: Vec<str>, mode: ProbeLldMode) -> Option<DevProviderTool> needs { std.os.Libc } {
+    let tool = dev_tool_file(clang) ?? return .None
+    let generation = dev_generation(tool) ?? return .None
+    let x64_tools: Option<DevX64Toolchain> = if is_x64 {
+        let probed = dev_x64_tool_probe_with(clang, target, mode, link_args) ?? return .None
+        let .Some(after) = dev_tool_file(clang) else { return .None }
+        if after != tool || dev_generation(tool) != .Some(generation) { return .None }
+        .Some(probed)
+    } else {
+        .None
+    }
+    .Some(DevProviderTool { tool, generation, x64_tools })
+}
+
+/// Capture the resolved compiler driver, its file generation, and (for x64) the effective linker
+/// for `link_args` and `libLLVM` generations. Re-checks the driver after probing `x64_tools` and
+/// fails closed (`.None`) if any required tool cannot be resolved, lacks a usable generation, or
+/// drifts mid-probe.
+pub fn dev_capture_provider_tool_for(is_x64: bool, clang: str, target: str, link_args: Vec<str>) -> Option<DevProviderTool> needs { std.os.Libc } {
+    dev_capture_provider_tool_mode(is_x64, clang, target, link_args, .Auto)
+}
+
+/// Capture the resolved compiler driver, its file generation, `libLLVM` generation, and the exact
+/// x64 linker selected by `clang` for literal `lld_flag` + `link_args` (without fabricating an
+/// `lld` flag from `link_elf_lld` when absent or overridden, while preserving the auto-selected
+/// `linker_tag` when `lld_flag` matches `x64_lld_choice`).
+pub fn dev_capture_provider_tool_literal(clang: str, target: str, lld_flag: Option<str>, link_args: Vec<str>) -> Option<DevProviderTool> needs { std.os.Libc } {
+    dev_capture_provider_tool_mode(true, clang, target, link_args, .Literal { flag: lld_flag.clone() })
+}
+
+/// Capture the resolved compiler driver, its file generation, and (for x64) its effective linker
+/// and `libLLVM` generations. Re-checks the driver after probing `x64_tools` and fails closed
+/// (`.None`) if any required tool cannot be resolved, lacks a usable generation, or drifts
+/// mid-probe.
+pub fn dev_capture_provider_tool(is_x64: bool, clang: str, target: str) -> Option<DevProviderTool> needs { std.os.Libc } {
+    dev_capture_provider_tool_for(is_x64, clang, target, [])
+}
+
+/// Persist a cold snapshot's `.k2.{index,hot,receipt}` files using `pinned` (captured before
+/// provisioning via [[dev_capture_provider_tool]]) for external-toolchain provider snapshots.
+/// Returns `false` when a provider snapshot lacks `pinned` or required `x64_tools`, or when the
+/// live toolchain no longer matches `pinned`. Even if the toolchain changes after the check and
+/// before the final receipt rename, the receipt carries `pinned`.
+priv fn dev_hot_create_with(stream: Option<DevStream>, idx: DevSnapshot, clang: str, move pinned: Option<DevProviderTool>) -> bool needs { std.os.Libc } {
+    let .Some(st) = stream else { return false }
+    let base = "${st.base}.k2"
+    let standalone = idx.standalone_entry is .Some
+    let dynamic = idx.dynamic is .Some
+    if standalone && dynamic { return false }
+    if (!standalone && idx.standalone_consts.len() != 0u64) || ((standalone || dynamic) && !(idx.image is .X64)) { return false }
+    if dynamic && idx.layer1 is .None { return false }
+    let no_cc = standalone || dynamic
+    if !no_cc && pinned is .None { return false }
+    let seal_pin: Option<DevProviderTool> = if no_cc { .None } else { move pinned }
+    let (tool, generation, x64_tools) = dev_hot_resolve_seal_tool(
+        idx.image is .X64, clang, idx.cc.target, move seal_pin,
+    ) ?? return false
+    let (provider, image) = match idx.image {
+        .X64(img) => {
+            let p = if no_cc { tool.clone() } else { "${img.root}/${img.provider.hex()}.so" }
+            (p, DevImage.X64(blood.dev_x64.Image { root: img.root.clone(), provider: img.provider, bodies: [], roots: img.roots.clone() }))
+        }
+        .Arm64(img) => (
+            "${img.imports.rpath}/${blood.dev_arm64.DEV_DYLIB}",
+            DevImage.Arm64(blood.dev_arm64.Image {
+                functions: Map.new(),
+                imports: img.imports.clone(),
+                mach: img.mach,
+                space: img.space,
+                path: img.path.clone(),
+                inode: img.inode,
+                modified: img.modified,
+                stats: img.stats,
+            }),
+        )
+    }
+    let runtime = dev_generation(provider) ?? return false
+    let seal_layer1: Option<DevLayer1Seal> = match idx.layer1 {
+        .Some(lb) => {
+            if standalone || !(idx.image is .X64) { return false }
+            let lib_gen = dev_generation(lb.lib_path) ?? return false
+            let exports_gen = dev_generation(lb.exports_path) ?? return false
+            .Some(DevLayer1Seal { lib_path: lb.lib_path.clone(), lib_gen, exports_path: lb.exports_path.clone(), exports_gen })
+        }
+        .None => .None
+    }
+    let shell = DevShell { cc: idx.cc.clone(), provider: idx.directory.provider, glue: idx.directory.glue.clone(), image, apple_objc: idx.apple_objc, standalone_entry: idx.standalone_entry, standalone_consts: idx.standalone_consts.clone(), layer1: idx.layer1.clone(), dynamic: idx.dynamic.clone() }
+    let raw = blood_core.packed(shell)
+    let index = blood.digest(DEV_SHELL_DOMAIN, raw.view_of())
+    let body_rows = idx.directory.bodies.len()
+    let bytes: Vec<u8> = Vec.with_capacity(if body_rows <= std.u64.MAX / 192u64 { body_rows * 192u64 } else { 0u64 })
+    let body_keys = idx.directory.bodies.keys_view()
+    let body_vals = idx.directory.bodies.values_view()
+    for i in 0u64..body_keys.len() {
+        if !dev_hot_record(mut bytes, idx, body_keys[i], body_vals[i], true) { return false }
+    }
+    std.os.replace_file("$base.index", raw.view_of(), .RenameOnly) ?? return false
+    let index_file = dev_generation("$base.index") ?? return false
+    std.os.replace_file("$base.hot", bytes.view_of(), .RenameOnly) ?? return false
+    let seal = DevSeal { request: st.request, index, index_file, tool, generation, provider, runtime, rows: 0, direct: 0, hot: blood.zero_hash(), x64_tools, layer1: seal_layer1 }
+    dev_hot_seal(st, idx, move seal, bytes.view_of())
+}
+
+priv fn dev_hot_create(stream: Option<DevStream>, idx: DevSnapshot, clang: str) -> bool needs { std.os.Libc } {
+    let no_cc = idx.standalone_entry is .Some || idx.dynamic is .Some
+    let pinned: Option<DevProviderTool> = if !no_cc && stream is .Some(_) {
+        .Some(dev_capture_provider_tool(idx.image is .X64, clang, idx.cc.target) ?? return false)
+    } else {
+        .None
+    }
+    dev_hot_create_with(stream, idx, clang, move pinned)
+}
+
+/// Whether every string in sorted, deduplicated `sub` appears in sorted `sup`.
+/// Shrinking `inlined_deps` during an in-place hot patch is sound because retaining
+/// the persisted superset in `.k2.hot` can only over-invalidate on later edits.
+priv fn dev_str_vec_subset(sub: Vec<str>, sup: Vec<str>) -> bool {
+    let j: u64 = 0
+    for x in sub {
+        while j < sup.len() && sup[j] < x { j += 1 }
+        if j >= sup.len() || sup[j] != x { break false }
+        j += 1
+    } else { true }
+}
+
+/// Whether every already-indexed body in `changes` has `inlined_deps` covered by its
+/// persisted `inlined_deps` superset in `.k2.hot`, allowing an in-place fixed-width patch.
+/// Equal or shrinking dep sets (including `[]` from leaf-less delta lowering) fit and
+/// keep the persisted superset intact; any new dep returns `false`.
+priv fn dev_hot_deps_fit_map(hot: DevHot, bodies: Map<blood.Hash, DevBody>, changes: Vec<DevChange>) -> bool {
+    let body_vals = bodies.values_view()
+    for c in changes {
+        if hot.positions.contains(c.id) {
+            let .Some(bi) = bodies.index_of_opt(c.id) else { return false }
+            let fits = match hot.inlined_deps.get_view(c.id) {
+                .Some(old_deps) => dev_str_vec_subset(body_vals[bi].inlined_deps, old_deps)
+                .None => body_vals[bi].inlined_deps.len() == 0u64
+            }
+            if !fits { return false }
+        }
+    }
+    true
+}
+
+priv fn dev_hot_deps_fit(hot: DevHot, dir: DevDirectory, changes: Vec<DevChange>) -> bool {
+    dev_hot_deps_fit_map(hot, dir.bodies, changes)
+}
+
+/// No rewrite on an exact hit. For a patch, verify that the opened file is
+/// still the one we decoded. Never follow or modify a linked file. An
+/// interrupted write can only invalidate the old seal, never create a hit.
+priv fn dev_hot_patch(stream: DevStream, idx: DevSnapshot, move hot: DevHot, changes: Vec<DevChange>) -> Option<u64> needs { std.os.Libc } {
+    if changes.len() == 0 { return .Some(0) }
+    if !dev_hot_deps_fit(hot, idx.directory, changes) { return .None }
+    let path = "${stream.base}.k2.hot"
+    let fd = provide { std.sys.SystemFs } { std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? return .None }
+    defer { std.os.close_quiet(move fd) }
+    let st = fd.fstat() ?? return .None
+    if tool_generation(st) != hot.file || std.sys.stat_nlink(st) != 1 { return .None }
+    let written: u64 = 0
+    let body_vals = idx.directory.bodies.values_view()
+    let record: Vec<u8> = []
+    for c in changes {
+        let .Some(bi) = idx.directory.bodies.index_of_opt(c.id) else { return .None }
+        record.clear()
+        let offset = hot.positions.lookup(c.id)
+        if !dev_hot_record(mut record, idx, c.id, body_vals[bi], offset is .None) { return .None }
+        let at = offset ?? hot.bytes.len()
+        if offset is .None { hot.bytes.append_copy(record) }
+        else {
+            if at + record.len() > hot.file.len { return .None }
+            hot.bytes.copy_from_slice(at, record.view_of(), 0u64, record.len())
+        }
+        let n = provide { std.sys.SystemFs } { std.sys.Fs.write_at(fd, at, record.view_of()) ?? return .None }
+        if n != record.len() { return .None }
+        written += n
+    }
+    if !dev_hot_seal(stream, idx, move hot.seal, hot.bytes.view_of()) { return .None }
+    .Some(written)
+}

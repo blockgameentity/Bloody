@@ -1,0 +1,511 @@
+/// Linux pthread-key TLS destructor and per-thread signal watcher/deferred-unblock slot table.
+namespace std.sys;
+
+/// Opaque pointer-sized carrier matching `std.rt.ThreadPtr` so `pthread_getspecific` /
+/// `pthread_setspecific` share the exact LLVM `ptr` ABI with runtime declarations.
+@derive(Copy)
+priv enum LinuxSigTlsVal {
+    priv Raw { addr: u64 },
+}
+
+@target(os: "linux")
+priv shareable extern service LinuxSigPthread {
+    fn key_create(mut key: u32, dtor: std.ffi.CFn<u64>) -> i32 = "pthread_key_create";
+    fn getspecific(key: u32) -> std.Option<LinuxSigTlsVal> = "pthread_getspecific";
+    fn setspecific(key: u32, val: std.Option<LinuxSigTlsVal>) -> i32 = "pthread_setspecific";
+}
+
+@target(os: "linux")
+priv shareable extern service LinuxSigPthreadSym {
+    @c_symbol("blood_sys_linux_sig_tls_dtor") fn dtor() -> std.ffi.CFn<u64>;
+}
+
+/// Linux `pthread_key_create` thread-exit destructor for `SIG_TBL_LINUX_TLS_KEY`.
+///
+/// Clears any remaining `deferred_unblock` bits for the exiting thread's monotonic `tid` (`val`),
+/// marks the slot `exited` so a later cross-thread close of a moved watcher never records deferred
+/// bits on a dead thread, and frees the slot once all per-signal counts are zero. Touches only raw
+/// atomics on `RtRoot[ROOT_SIGNALS_TABLE]` and the raw futex lock (zero Blood heap allocations).
+@c_fn("blood_sys_linux_sig_tls_dtor")
+@overflow(wrap)
+priv fn linux_sig_tls_dtor(val: u64) {
+    if !std.os.linux() || val == 0u64 { return () };
+    let tbl: u64 = std.rt.atomic_load_at<u64>(
+        std.rt.root_at(std.rt.ROOT_SIGNALS_TABLE),
+        std.sync.Ordering.Acquire,
+    );
+    if tbl == 0u64 { return () };
+    sig_table_lock(tbl);
+    if linux_deferred_slots_get(tbl) != 0u32 || linux_live_watchers_get(tbl) != 0u32 {
+        if linux_tid_slot_find(tbl, val) is std.Option.Some { value: at } {
+            linux_tid_slot_exited_set(at, true);
+            let def_mask: u8 = linux_tid_slot_deferred_get(at);
+            if def_mask != 0u8 {
+                linux_tid_clear_deferred_at(tbl, at, def_mask)
+            } else {
+                linux_tid_slot_maybe_reset(at)
+            }
+        }
+    };
+    sig_table_unlock(tbl)
+}
+
+/// Lazily creates the process-wide Linux `pthread_key_t` outside `sig_table_lock`. Fails closed
+/// with the POSIX errno from `pthread_key_create` (e.g. `EAGAIN` at `PTHREAD_KEYS_MAX`).
+priv fn linux_tls_key_ensure(tbl: u64) -> u32 fails { std.os.Errno } {
+    if std.os.linux() {
+        // Keep the `@c_fn` symbol reachable for `@c_symbol("blood_sys_linux_sig_tls_dtor")`.
+        if false { linux_sig_tls_dtor(0u64) };
+        let st_a: u64 = tbl + SIG_TBL_LINUX_TLS_KEY_STATE;
+        let key_a: u64 = tbl + SIG_TBL_LINUX_TLS_KEY;
+        loop {
+            let st: u32 = std.rt.atomic_load_at<u32>(st_a, std.sync.Ordering.Acquire);
+            if st == LINUX_TLS_KEY_READY {
+                return std.rt.atomic_load_at<u32>(key_a, std.sync.Ordering.Relaxed)
+            };
+            if st == LINUX_TLS_KEY_UNINIT {
+                let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                    st_a,
+                    LINUX_TLS_KEY_UNINIT,
+                    LINUX_TLS_KEY_INIT,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                );
+                if won {
+                    let dtor: std.ffi.CFn<u64> = provide { LinuxSigPthreadSym } { LinuxSigPthreadSym.dtor() };
+                    let key: u32 = 0u32;
+                    let rc: i32 = provide { LinuxSigPthread } { LinuxSigPthread.key_create(mut key, dtor) };
+                    if rc == 0i32 {
+                        std.rt.atomic_store_at<u32>(key_a, key, std.sync.Ordering.Relaxed);
+                        std.rt.atomic_store_at<u32>(st_a, LINUX_TLS_KEY_READY, std.sync.Ordering.Release);
+                        std.rt.wake_all_u32(st_a);
+                        return key
+                    } else {
+                        std.rt.atomic_store_at<u32>(st_a, LINUX_TLS_KEY_UNINIT, std.sync.Ordering.Release);
+                        std.rt.wake_all_u32(st_a);
+                        fail std.os.Errno { code: rc }
+                    }
+                }
+            } else {
+                std.rt.park_u32(st_a, LINUX_TLS_KEY_INIT)
+            }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+priv fn linux_tls_val_raw(v: std.Option<LinuxSigTlsVal>) -> u64 {
+    match v {
+        std.Option.Some { value } => match value {
+            LinuxSigTlsVal.Raw { addr } => addr,
+        },
+        std.Option.None {} => 0u64,
+    }
+}
+
+/// Returns the calling Linux thread's already-assigned monotonic generation ID, or `0` if this
+/// thread has never opened a non-empty Linux watcher (never allocates a key or TSD entry). Must be
+/// called outside `sig_table_lock`.
+priv fn linux_tid_lookup(tbl: u64) -> u64 {
+    if std.os.linux() {
+        let st: u32 = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_LINUX_TLS_KEY_STATE, std.sync.Ordering.Acquire);
+        if st != LINUX_TLS_KEY_READY { return 0u64 };
+        let key: u32 = std.rt.atomic_load_at<u32>(tbl + SIG_TBL_LINUX_TLS_KEY, std.sync.Ordering.Relaxed);
+        linux_tls_val_raw(provide { LinuxSigPthread } { LinuxSigPthread.getspecific(key) })
+    } else {
+        0u64
+    }
+}
+
+/// Allocates the next monotonic non-zero Linux thread generation ID, saturating at `std.u64.MAX`
+/// (failing closed with `EAGAIN`) so the counter can never wrap back to `0`.
+priv fn linux_tid_seq_next(tbl: u64) -> u64 fails { std.os.Errno } {
+    let seq_a: u64 = tbl + SIG_TBL_LINUX_TID_SEQ;
+    loop {
+        let cur: u64 = std.rt.atomic_load_at<u64>(seq_a, std.sync.Ordering.Relaxed);
+        if cur == std.u64.MAX { fail std.os.Errno { code: std.os.EAGAIN } };
+        let next: u64 = cur + 1u64;
+        let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            seq_a, cur, next, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        );
+        if won { return next }
+    }
+}
+
+/// Returns the calling Linux thread's monotonic non-zero generation ID, assigning and binding one
+/// with `linux_sig_tls_dtor` on first call. Must be called outside `sig_table_lock`.
+priv fn linux_tid_assign(tbl: u64) -> u64 fails { std.os.Errno } {
+    if std.os.linux() {
+        let key: u32 = linux_tls_key_ensure(tbl)?;
+        let existing: u64 = linux_tls_val_raw(provide { LinuxSigPthread } { LinuxSigPthread.getspecific(key) });
+        if existing != 0u64 { return existing };
+        let id: u64 = linux_tid_seq_next(tbl)?;
+        let rc: i32 = provide { LinuxSigPthread } {
+            LinuxSigPthread.setspecific(key, std.Option.Some { value: LinuxSigTlsVal.Raw { addr: id } })
+        };
+        if rc != 0i32 { fail std.os.Errno { code: rc } };
+        id
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Where inline thread entry `slot` starts. Every field below is read and written only while
+/// [[std.sys.WatchedSpawn.hold]]'s lock (or `linux_open`/`linux_close`, which take it) is held.
+priv fn sig_linux_slot_at(tbl: u64, slot: u64) -> u64 {
+    tbl + SIG_TBL_LINUX_THREADS + (slot * LINUX_TID_SLOT_BYTES)
+}
+
+/// Where overflow slab `slab`'s thread entry `slot` starts.
+priv fn linux_tid_slab_slot_at(slab: u64, slot: u64) -> u64 {
+    slab + LINUX_TID_SLAB_SLOTS + (slot * LINUX_TID_SLOT_BYTES)
+}
+
+priv fn linux_tid_slab_next_get(slab: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(slab + LINUX_TID_SLAB_NEXT, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slab_next_set(slab: u64, val: u64) {
+    std.rt.atomic_store_at<u64>(slab + LINUX_TID_SLAB_NEXT, val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_overflow_head(tbl: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(tbl + SIG_TBL_LINUX_OVERFLOW_HEAD, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_overflow_head_set(tbl: u64, val: u64) {
+    std.rt.atomic_store_at<u64>(tbl + SIG_TBL_LINUX_OVERFLOW_HEAD, val, std.sync.Ordering.Relaxed)
+}
+
+/// A zeroed overflow slab with room for `LINUX_TID_SLOTS` more threads, prepended to the chain by
+/// its caller. The table never silently drops a thread's entry, so a runtime that cannot hand out
+/// a cell traps here rather than answering `0`.
+priv fn linux_tid_slab_alloc() -> u64 {
+    let slab: u64 = std.rt.cell_alloc_aligned(LINUX_TID_SLAB_BYTES, SIG_TBL_ALIGN);
+    sig_check_live(slab != 0u64);
+    for w: u64 in 0u64..LINUX_TID_SLAB_WORDS {
+        std.rt.atomic_store_at<u64>(slab + (w * 8u64), 0u64, std.sync.Ordering.Relaxed)
+    };
+    slab
+}
+
+priv fn linux_tid_slot_tid_get(at: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(at + LINUX_TID_SLOT_TID, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_tid_set(at: u64, val: u64) {
+    std.rt.atomic_store_at<u64>(at + LINUX_TID_SLOT_TID, val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_prior_get(at: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(at + LINUX_TID_SLOT_PRIOR, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_prior_set(at: u64, val: u64) {
+    std.rt.atomic_store_at<u64>(at + LINUX_TID_SLOT_PRIOR, val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_count_get(at: u64, idx: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(at + LINUX_TID_SLOT_COUNTS + (idx * 4u64), std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_count_set(at: u64, idx: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(at + LINUX_TID_SLOT_COUNTS + (idx * 4u64), val, std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_deferred_get(at: u64) -> u8 {
+    std.rt.atomic_load_at<u32>(at + LINUX_TID_SLOT_DEFERRED, std.sync.Ordering.Relaxed).to_u8()
+}
+
+priv fn linux_tid_slot_deferred_set(at: u64, val: u8) {
+    std.rt.atomic_store_at<u32>(at + LINUX_TID_SLOT_DEFERRED, val.to_u32(), std.sync.Ordering.Relaxed)
+}
+
+priv fn linux_tid_slot_exited_get(at: u64) -> bool {
+    std.rt.atomic_load_at<u32>(at + LINUX_TID_SLOT_EXITED, std.sync.Ordering.Relaxed) != 0u32
+}
+
+priv fn linux_tid_slot_exited_set(at: u64, val: bool) {
+    std.rt.atomic_store_at<u32>(at + LINUX_TID_SLOT_EXITED, if val { 1u32 } else { 0u32 }, std.sync.Ordering.Relaxed)
+}
+
+/// Clears `at` back to a free entry: no thread, no pre-open block, no counts, no deferred bits,
+/// and `exited` cleared, whatever a slot released by an older thread left behind.
+priv fn linux_tid_slot_reset(at: u64) {
+    linux_tid_slot_prior_set(at, 0u64);
+    linux_tid_slot_deferred_set(at, 0u8);
+    linux_tid_slot_exited_set(at, false);
+    for i in 0..WATCHED_BITS { linux_tid_slot_count_set(at, i, 0u32) };
+    linux_tid_slot_tid_set(at, 0u64)
+}
+
+/// Frees `at` once both all per-signal watcher counts and `deferred_unblock` are zero.
+priv fn linux_tid_slot_maybe_reset(at: u64) {
+    if linux_tid_slot_deferred_get(at) != 0u8 { return () };
+    let open: u32 = 0u32;
+    for i in 0..WATCHED_BITS { open = open + linux_tid_slot_count_get(at, i) };
+    if open == 0u32 { linux_tid_slot_reset(at) }
+}
+
+/// Sets every bit in `add` on `at`'s `deferred_unblock` mask, bumping `linux_deferred_slots` on
+/// the `0 -> non-zero` transition. Ignored once the thread-exit destructor marked `at` exited.
+priv fn linux_tid_add_deferred_at(tbl: u64, at: u64, add: u8) {
+    if linux_tid_slot_exited_get(at) { return () };
+    let prev: u8 = linux_tid_slot_deferred_get(at);
+    let next: u8 = prev | add;
+    if next == prev { return () };
+    linux_tid_slot_deferred_set(at, next);
+    if prev == 0u8 { linux_deferred_slots_inc(tbl) }
+}
+
+/// Clears every bit in `clear` from `at`'s `deferred_unblock` mask, dropping
+/// `linux_deferred_slots` and freeing `at` if nothing remains when `deferred_unblock` hits zero.
+priv fn linux_tid_clear_deferred_at(tbl: u64, at: u64, clear: u8) {
+    let prev: u8 = linux_tid_slot_deferred_get(at);
+    let next: u8 = prev & (~clear);
+    if next == prev { return () };
+    linux_tid_slot_deferred_set(at, next);
+    if prev != 0u8 && next == 0u8 {
+        linux_deferred_slots_dec(tbl);
+        linux_tid_slot_maybe_reset(at)
+    }
+}
+
+/// Scans the inline run and then every overflow slab along `LINUX_TID_SLAB_NEXT` for the first
+/// thread entry whose `tid` equals `wanted` (`0` finds a free slot).
+priv fn linux_tid_slot_scan(tbl: u64, wanted: u64) -> std.Option<u64> {
+    for slot in 0..LINUX_TID_SLOTS {
+        let at: u64 = sig_linux_slot_at(tbl, slot);
+        if linux_tid_slot_tid_get(at) == wanted { return std.Option.Some { value: at } }
+    };
+    let slab: u64 = linux_tid_overflow_head(tbl);
+    while slab != 0u64 {
+        for slot in 0..LINUX_TID_SLOTS {
+            let at: u64 = linux_tid_slab_slot_at(slab, slot);
+            if linux_tid_slot_tid_get(at) == wanted { return std.Option.Some { value: at } }
+        };
+        slab = linux_tid_slab_next_get(slab)
+    };
+    std.Option.None
+}
+
+/// `tid`'s thread entry address, if it holds one (a free entry's `tid` is `0`, which no thread has).
+priv fn linux_tid_slot_find(tbl: u64, tid: u64) -> std.Option<u64> {
+    if tid == 0u64 { return std.Option.None };
+    linux_tid_slot_scan(tbl, tid)
+}
+
+/// `tid`'s thread entry, claiming the first free one when it holds none and prepending a fresh
+/// zeroed overflow slab when every entry is taken, so the chain grows to as many threads as the
+/// process runs. Only `tid == 0` answers `None`: no thread has that id.
+priv fn linux_tid_slot_claim(tbl: u64, tid: u64) -> std.Option<u64> {
+    if tid == 0u64 { return std.Option.None };
+    if linux_tid_slot_find(tbl, tid) is std.Option.Some { value: held } {
+        return std.Option.Some { value: held }
+    };
+    let at: u64 = match linux_tid_slot_scan(tbl, 0u64) {
+        std.Option.Some { value } => value,
+        std.Option.None {} => {
+            let fresh: u64 = linux_tid_slab_alloc();
+            linux_tid_slab_next_set(fresh, linux_tid_overflow_head(tbl));
+            linux_tid_overflow_head_set(tbl, fresh);
+            linux_tid_slab_slot_at(fresh, 0u64)
+        },
+    };
+    // Free entries are zeroed on release and on fresh slab allocation, so only `tid` is needed.
+    linux_tid_slot_tid_set(at, tid);
+    std.Option.Some { value: at }
+}
+
+/// Records that `tid` opened a watcher for every bit in `mask`, counting the signals already in
+/// `old_word` (its mask before this open blocked them) as its own `prior_blocked` on the `0 -> 1`
+/// transition, so the close that drops the count to zero leaves a block the caller set itself
+/// alone. A watcher for no signal records nothing and answers `true`: an empty watch list owns no
+/// thread entry. Any other mask claims an entry, growing the overflow chain when it must.
+priv fn linux_tid_retain(tbl: u64, tid: u64, mask: u8, old_word: u64) -> bool {
+    if mask == 0u8 { return true };
+    let at: u64 = match linux_tid_slot_claim(tbl, tid) {
+        std.Option.Some { value } => value,
+        std.Option.None {} => return false,
+    };
+    let prior: u64 = linux_tid_slot_prior_get(at);
+    let deferred: u8 = linux_tid_slot_deferred_get(at);
+    let cleared: u8 = 0u8;
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0 {
+            let c: u32 = linux_tid_slot_count_get(at, i);
+            if c == 0u32 {
+                let sbit: u64 = 1u64 << (signal_number_at(i) - 1).to_u64();
+                if (deferred & bit) != 0u8 {
+                    // The blocked bit in `old_word` belongs to our own deferred unblock, not a
+                    // pre-existing caller block: reclaim it without poisoning `prior_blocked`.
+                    prior = prior & (~sbit);
+                    cleared = cleared | bit
+                } else if (old_word & sbit) != 0u64 {
+                    prior = prior | sbit
+                } else {
+                    prior = prior & (~sbit)
+                }
+            };
+            linux_tid_slot_count_set(at, i, c + 1u32);
+            linux_sig_count_set(tbl, i, linux_sig_count_get(tbl, i) + 1u32)
+        }
+    };
+    linux_tid_slot_prior_set(at, prior);
+    if cleared != 0u8 { linux_tid_clear_deferred_at(tbl, at, cleared) };
+    true
+}
+
+/// Decrements `at`'s counts and `linux_counts` for every bit in `mask` without resetting `at`.
+/// When `defer_due` is `true` (cross-thread close), even bits whose `linux_counts` hit zero are
+/// routed into `at`'s `deferred_unblock` mask (skipped if `exited`) instead of returned in `due`.
+priv fn linux_tid_release_at(tbl: u64, at: u64, mask: u8, defer_due: bool) -> u8 {
+    let prior: u64 = linux_tid_slot_prior_get(at);
+    let due: u8 = 0u8;
+    let defer_bits: u8 = 0u8;
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0 {
+            let c: u32 = linux_tid_slot_count_get(at, i);
+            if c > 0u32 {
+                linux_tid_slot_count_set(at, i, c - 1u32);
+                let g: u32 = linux_sig_count_get(tbl, i);
+                let next_g: u32 = if g > 0u32 { g - 1u32 } else { 0u32 };
+                linux_sig_count_set(tbl, i, next_g);
+                if c == 1u32 {
+                    let sbit: u64 = 1u64 << (signal_number_at(i) - 1).to_u64();
+                    if (prior & sbit) == 0u64 {
+                        if next_g == 0u32 && !defer_due {
+                            due = due | bit
+                        } else {
+                            defer_bits = defer_bits | bit
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if defer_bits != 0u8 { linux_tid_add_deferred_at(tbl, at, defer_bits) };
+    due
+}
+
+/// Records that `tid` closed a watcher for every bit in `mask`, decrementing both `tid`'s counts
+/// and the process-wide `linux_counts` entry. When `tid`'s count for a signal it did not pre-block
+/// drops `1 -> 0`, the bit is returned in `due` if `linux_counts` also hit zero (ready to unblock
+/// immediately on `tid`), or saved in `tid`'s `deferred_unblock` mask if another watcher still
+/// holds that signal (keeping the slot alive until drained or reopened). A slot is freed only once
+/// both all counts and `deferred_unblock` reach zero. `None` when `tid` holds no entry at all or
+/// `mask` is empty.
+priv fn linux_tid_release(tbl: u64, tid: u64, mask: u8) -> std.Option<u8> {
+    if mask == 0u8 { return std.Option.None };
+    let at: u64 = match linux_tid_slot_find(tbl, tid) {
+        std.Option.Some { value } => value,
+        std.Option.None {} => return std.Option.None,
+    };
+    let due: u8 = linux_tid_release_at(tbl, at, mask, false);
+    linux_tid_slot_maybe_reset(at);
+    std.Option.Some { value: due }
+}
+
+/// Removes and returns every bit in `tid`'s `deferred_unblock` mask whose process-wide
+/// `linux_counts` entry is now zero, freeing `tid`'s slot when nothing remains (under the lock).
+priv fn linux_tid_drain_deferred(tbl: u64, tid: u64) -> u8 {
+    if linux_deferred_slots_get(tbl) == 0u32 { return 0u8 };
+    let at: u64 = match linux_tid_slot_find(tbl, tid) {
+        std.Option.Some { value } => value,
+        std.Option.None {} => return 0u8,
+    };
+    let def_mask: u8 = linux_tid_slot_deferred_get(at);
+    if def_mask == 0u8 { return 0u8 };
+    let ready: u8 = 0u8;
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (def_mask & bit) != 0u8 && linux_sig_count_get(tbl, i) == 0u32 {
+            ready = ready | bit
+        }
+    };
+    if ready != 0u8 { linux_tid_clear_deferred_at(tbl, at, ready) };
+    ready
+}
+
+/// The watched bits one thread entry holds, as `(has, unblock)`: `has` names every signal its open
+/// watchers cover, `unblock` only those they blocked over a mask the thread had left clear, the
+/// bits its own last `close` gives back.
+priv fn linux_slot_watch_bits(at: u64) -> (u64, u64) {
+    let prior: u64 = linux_tid_slot_prior_get(at);
+    let has: u64 = 0u64;
+    let unblock: u64 = 0u64;
+    for i in 0..WATCHED_BITS {
+        if linux_tid_slot_count_get(at, i) > 0u32 {
+            let sbit: u64 = 1u64 << (signal_number_at(i) - 1).to_u64();
+            has = has | sbit;
+            if (prior & sbit) == 0u64 { unblock = unblock | sbit }
+        }
+    };
+    (has, unblock)
+}
+
+/// One thread entry's contribution to a spawn snapshot: `(any_unblock, own_has, own_unblock)`, the
+/// bits the entry's watchers installed, then those same bits as `has`/`unblock` only when the entry
+/// belongs to `tid` itself. A free entry (`tid == 0`) contributes nothing.
+priv fn linux_slot_spawn_bits(at: u64, tid: u64) -> (u64, u64, u64) {
+    let slot_tid: u64 = linux_tid_slot_tid_get(at);
+    if slot_tid == 0u64 { return (0u64, 0u64, 0u64) };
+    let (has, unblock) = linux_slot_watch_bits(at);
+    if tid != 0u64 && slot_tid == tid {
+        (unblock, has, unblock)
+    } else {
+        (unblock, 0u64, 0u64)
+    }
+}
+
+/// The OS bits a child spawned from `tid` must unblock, because `posix_spawn` inherits the
+/// spawning thread's mask: `own_unblock | (any_unblock & (~own_has))`, from one scan of the inline
+/// run and every overflow slab under the table lock.
+///
+/// A watcher of `tid`'s own decides every bit it covers, whatever the rest of the process did: a
+/// signal it blocked over a clear mask is in `own_unblock` and comes back even when a sibling's
+/// watcher opened first, and one it had already blocked is in `own_has` but not `own_unblock`, so
+/// `~own_has` masks the sibling's bit and the child keeps the block. A bit `tid`'s own watchers do
+/// not cover is left to the live watchers: `own_has` holds nothing there, so `any_unblock` decides
+/// it. That is the worker case: `pthread_create` copies its creator's blocked mask into a thread
+/// that owns no entry of its own, and that thread's child still unblocks what the open watchers
+/// installed, while a process whose every open watcher found the signal already blocked
+/// contributes no `any_unblock` bit and leaves it blocked. A closed opener's entry is reset once
+/// its counts and `deferred_unblock` are both zero; any remaining `deferred_unblock` bits on
+/// `tid` itself are always included in `tid`'s own spawn mask (checked only when
+/// `linux_deferred_slots != 0`). With no watcher live and no deferred slots, both scans are
+/// skipped.
+priv fn linux_spawn_unblock_mask(tbl: u64, tid: u64) -> u64 {
+    let deferred_own: u64 = if linux_deferred_slots_get(tbl) != 0u32 {
+        match linux_tid_slot_find(tbl, tid) {
+            std.Option.Some { value: at } => signal_set_word(linux_tid_slot_deferred_get(at)),
+            std.Option.None {} => 0u64,
+        }
+    } else {
+        0u64
+    };
+    if linux_live_watchers_get(tbl) == 0u32 { return deferred_own };
+    let any_unblock: u64 = 0u64;
+    let own_has: u64 = 0u64;
+    let own_unblock: u64 = 0u64;
+    for slot in 0..LINUX_TID_SLOTS {
+        let (installed, has, unblock) = linux_slot_spawn_bits(sig_linux_slot_at(tbl, slot), tid);
+        any_unblock = any_unblock | installed;
+        own_has = own_has | has;
+        own_unblock = own_unblock | unblock
+    };
+    let slab: u64 = linux_tid_overflow_head(tbl);
+    while slab != 0u64 {
+        for slot in 0..LINUX_TID_SLOTS {
+            let (installed, has, unblock) = linux_slot_spawn_bits(linux_tid_slab_slot_at(slab, slot), tid);
+            any_unblock = any_unblock | installed;
+            own_has = own_has | has;
+            own_unblock = own_unblock | unblock
+        };
+        slab = linux_tid_slab_next_get(slab)
+    };
+    own_unblock | deferred_own | (any_unblock & (~own_has))
+}

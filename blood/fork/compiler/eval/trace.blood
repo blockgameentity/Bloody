@@ -1,0 +1,416 @@
+/// Time travel for one VM run: a 256-event ring of what ran and, past a trap or a host op, live
+/// frame snapshots. With `ring.on` and `keep_frames` both off, nothing is recorded or allocated;
+/// with `keep_frames` alone, a trap accepted by `trace_trap_keeps_frames` allocates bounded frames
+/// with strings redacted to `str(len=...)` summaries (`trace_tests.blood`).
+namespace blood.eval
+
+priv const TRACE_CAP: u64 = 256
+priv const TRACE_NO_ORIGIN: u32 = std.u32.MAX
+pub const MAX_FAIL_FRAMES: u64 = 16
+priv const MAX_FAIL_LOCALS: u64 = 16
+
+/// `origin` is the instruction's expression id in `func`'s definition (Kind.SourceMap), or
+/// TRACE_NO_ORIGIN; a branch or return without one of its own takes the last one its function ran.
+@derive(Copy)
+pub struct TraceEvent { pub step: u64, pub func: u32, pub origin: u32, pub kind: ws.TraceKind }
+/// Saved `(func, origin)` of a suspended caller while tracing a callee frame.
+@derive(Copy)
+pub struct TraceOrigin { priv func: u32, priv origin: u32 }
+/// One fiber's active trace-origin state and suspended caller stack, swapped on fiber switch so
+/// interleaved fibers never mix each other's fallback origins or call depth.
+pub struct TraceCursor {
+    priv last_func: u32 = std.u32.MAX,
+    priv last_origin: u32 = TRACE_NO_ORIGIN,
+    priv callers: Vec<TraceOrigin> = [],
+    priv callers_dropped: u64 = 0,
+}
+/// Once full, the oldest event is overwritten; `written` counts every event.
+/// `cursor` carries `last_func`, `last_origin`, `callers` (capped at `MAX_CALL_FRAMES`, with
+/// `callers_dropped` tracking deeper calls so returns stay depth-aligned), restoring a caller's
+/// `last_origin` once a callee returns.
+pub struct TraceRing {
+    pub on: bool = false,
+    pub events: Vec<TraceEvent> = [],
+    pub written: u64 = 0,
+    pub cursor: TraceCursor = TraceCursor {},
+}
+/// One non-`Unit` slot of a live frame: its BIR name (`local3` is core local 3) and a short rendering.
+pub struct TraceSlot { pub name: str, pub value: str }
+/// One live frame: the instruction it stood on and up to `MAX_FAIL_LOCALS` non-`Unit` slots, with the
+/// 16th replaced by an omission marker when more non-`Unit` locals follow.
+pub struct TraceFrame { pub func: u32, pub origin: u32, pub slots: Vec<TraceSlot> = [] }
+/// What a run keeps past its unwind: the ring when `ring.on` is true, and up to `MAX_FAIL_FRAMES`
+/// frame snapshots innermost first when `ring.on` is true or on a trap accepted by
+/// `trace_trap_keeps_frames` with `keep_frames` set. With `ring.on` off, `keep_frames` snapshots
+/// render strings as `str(len=...)` summaries; with `ring.on` on, `trace_keep` passes
+/// `TraceStrings.Preview` (quoted previews of up to 64 input bytes, truncated at a UTF-8 boundary
+/// at or before byte 61 when needed), even when `keep_frames` is also set.
+/// `shrink_sites`: innermost-first `func`-loop-erased `(func, origin)` key over the full live stack
+/// (before `MAX_FAIL_FRAMES` truncation), populated only on traps accepted by
+/// `trace_trap_keeps_frames` when `keep_frames` is set.
+/// `tape`: a `bt1_` replay's witness, which serves every `std.Tape.pick` the run makes (`tape_pick`) and
+/// is left as the run read it, past a trap too, for `std.tape.check_exact`.
+pub struct TraceCapture { pub ring: TraceRing = TraceRing {}, pub frames: Vec<TraceFrame> = [], pub frames_omitted: u64 = 0, pub shrink_sites: Vec<(u32, u32)> = [], pub keep_frames: bool = false, pub tape: Option<std.Tape> = .None }
+
+/// Detach the running fiber's origin cursor and install `next`, with no allocation or clone.
+priv fn trace_swap_cursor(mut r: TraceRing, move next: TraceCursor) -> TraceCursor {
+    std.mem.replace(mut r.cursor, move next)
+}
+
+priv fn trace_push(mut r: TraceRing, step: u64, func: u32, origin: Option<u32>, move kind: ws.TraceKind) {
+    if !r.on { return }
+    let o = match kind {
+        .Call => {
+            if r.cursor.callers.len() < MAX_CALL_FRAMES {
+                r.cursor.callers.push(TraceOrigin { func: r.cursor.last_func, origin: r.cursor.last_origin })
+            } else {
+                r.cursor.callers_dropped += 1
+            }
+            let next = origin ?? TRACE_NO_ORIGIN
+            r.cursor.last_func = func
+            r.cursor.last_origin = next
+            next
+        }
+        .Return => {
+            let cur = origin ?? (if func == r.cursor.last_func { r.cursor.last_origin } else { TRACE_NO_ORIGIN })
+            if r.cursor.callers_dropped > 0 {
+                r.cursor.callers_dropped -= 1
+                r.cursor.last_func = std.u32.MAX
+                r.cursor.last_origin = TRACE_NO_ORIGIN
+            } else {
+                let prev = r.cursor.callers.pop() ?? TraceOrigin { func: std.u32.MAX, origin: TRACE_NO_ORIGIN }
+                r.cursor.last_func = prev.func
+                r.cursor.last_origin = prev.origin
+            }
+            cur
+        }
+        _ => {
+            let cur = origin ?? (if func == r.cursor.last_func { r.cursor.last_origin } else { TRACE_NO_ORIGIN })
+            r.cursor.last_func = func
+            r.cursor.last_origin = cur
+            cur
+        }
+    }
+    let ev = TraceEvent { step, func, origin: o, kind }
+    if r.events.len() < TRACE_CAP { r.events.push(ev) } else { r.events[r.written % TRACE_CAP] = ev }
+    r.written += 1
+}
+
+/// The ring's events, oldest first.
+pub fn trace_history(r: TraceRing) -> Vec<TraceEvent> {
+    let n = r.events.len()
+    if n == 0 { return [] }
+    let start = if r.written > n { r.written % n } else { 0 }
+    [r.events[(start + i) % n] for i in 0..n]
+}
+
+@derive(Copy)
+priv enum EntryFn { Func { index: u64 }, Const { index: u64 } }
+
+priv fn eval_entry_fn(m: compiler.BirModule, entry: u32) -> Option<EntryFn> {
+    let k = entry.to_u64()
+    let nf = m.functions.len()
+    if k < nf { .Some(.Func(k)) }
+    else if k - nf < m.consts.len() { .Some(.Const(k - nf)) }
+    else { .None }
+}
+
+priv fn trace_entry_has_fails(m: compiler.BirModule, func: u32) -> bool {
+    match eval_entry_fn(m, func) {
+        .Some(.Func(index)) => m.functions[index].function.fails is .Some
+        .Some(.Const(index)) => m.consts[index].init_fn.fails is .Some
+        .None => false
+    }
+}
+
+/// The origin of the instruction `pc` last stepped (its ip is already past it), else the nearest earlier one.
+priv fn trace_origin(fn_: compiler.BirFunction, pc: EvalPc) -> u32 {
+    let b = pc.bb.to_u64()
+    if b >= fn_.blocks.len() { return TRACE_NO_ORIGIN }
+    let n = if pc.ip < fn_.blocks[b].insts.len() { pc.ip } else { fn_.blocks[b].insts.len() }
+    for k in 0..n { if fn_.blocks[b].insts[n - 1 - k].origin is .Some(value) { return value } }
+    TRACE_NO_ORIGIN
+}
+
+@derive(Copy)
+priv enum TraceControl { Ascii, C1 }
+
+priv fn trace_str_control(s: str, n: u64) -> Option<TraceControl> {
+    let saw_ascii = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < ' ' || b == 127 {
+            saw_ascii = true
+        } else if b == 0xc2 && i + 1 < n {
+            let b2 = s.byte(i + 1)
+            if b2 >= 0x80 && b2 <= 0x9f { return .Some(.C1) }
+        }
+    }
+    if saw_ascii { .Some(.Ascii) } else { .None }
+}
+
+/// How trace frame formatting renders `str` values.
+@derive(Copy)
+priv enum TraceStrings { Redacted, Preview }
+
+@derive(Copy)
+priv enum TraceCut { Full, Truncated }
+
+priv fn trace_str_prefix(s: str, cut: u64, mode: TraceCut) -> str {
+    let truncated = mode is .Truncated
+    let opts = match trace_str_control(s, cut) {
+        .None => return if truncated { "\"${s[0..cut]}...\"" } else { "\"$s\"" }
+        .Some(.Ascii) => std.json.PutStrOptions { escape_del: true }
+        .Some(.C1) => std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    }
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, s[0..cut], opts)
+    let quoted = buf.to_str() ?? "\"\""
+    if truncated && quoted.len() >= 2 { "${quoted[0..quoted.len() - 1]}...\"" } else { quoted }
+}
+
+/// Format a string slot: `TraceStrings.Redacted` prints `str(len=...)`; `TraceStrings.Preview`
+/// prints a quoted preview of up to 64 input bytes, truncated at a UTF-8 boundary at or before
+/// byte 61 when needed, before quoting and escaping (`None` leaves `"` and `\`
+/// unescaped; `Some(TraceControl.Ascii)` escapes via `std.json.push_str_with` with `escape_del: true`;
+/// `Some(TraceControl.C1)` sets `escape_non_ascii: true`, escaping all scalars `>= U+0080` in the slice
+/// as well).
+priv fn trace_str_val(s: str, strings: TraceStrings) -> str {
+    if strings is .Redacted { return "str(len=${s.len()})" }
+    let truncated = s.len() > 64
+    let cut = if truncated { std.text.floor_char_boundary(s, 61) } else { s.len() }
+    trace_str_prefix(s, cut, if truncated { .Truncated } else { .Full })
+}
+
+priv fn trace_str_ref_val(h: Heap, id: CellId, start: u64, len: u64, strings: TraceStrings) -> str {
+    if strings is .Redacted { return "str(len=$len)" }
+    let .Some(bk) = heap_str_ref_bank_opt(h, id, start, len) else { return "str(len=$len)" }
+    let bs = h.bytes[bk].view_of()[start..(start + len)]
+    if len <= 64 {
+        let .Some(s) = (try std.bytes.to_str(bs)).ok() else { return "str(len=$len)" }
+        return trace_str_prefix(s, s.len(), .Full)
+    }
+    let cut: u64 = 61
+    while cut > 0 && (bs[cut] & 192) == 128 { cut -= 1 }
+    let .Some(head) = (try std.bytes.to_str(bs[0..cut])).ok() else { return "str(len=$len)" }
+    trace_str_prefix(head, cut, .Truncated)
+}
+
+@derive(Copy)
+priv enum TraceSeqTy { Other, Items, Bytes }
+
+priv fn trace_seq_ty(m: compiler.BirModule, ty: u32) -> TraceSeqTy {
+    let idx = ty.to_u64()
+    if idx >= m.types.len() { return .Other }
+    match m.types[idx] {
+        .Buf(elem) | .Slice(elem) | .Array { elem, .. } => {
+            if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Scalar(.U8) {
+                .Bytes
+            } else {
+                .Items
+            }
+        }
+        _ => .Other
+    }
+}
+
+priv fn trace_val_in(m: compiler.BirModule, raw_ty: u32, v: Val, h: Heap, strings: TraceStrings) -> str {
+    let ty = eval_unwrap_view_ty(m, raw_ty)
+    match v {
+        .Unit => "()"
+        .Bool(b) => "$b"
+        .Bits(bits) => {
+            let idx = ty.to_u64()
+            if idx < m.types.len() {
+                match m.types[idx] {
+                    .Bool => return if bits == 0 { "false" } else { "true" }
+                    .Scalar(.F16) => return eval_fmt_f64(compiler.float_at(16, bits).to_bits())
+                    .Scalar(.F32) => return eval_fmt_f32(bits.to_u32())
+                    .Scalar(.F64) => return eval_fmt_f64(bits)
+                    .Scalar(scalar) if compiler.is_signed_int(scalar) => return "${scalar_signed(scalar, bits)}"
+                    _ => ()
+                }
+            }
+            "$bits"
+        }
+        .Str { s, .. } => trace_str_val(s, strings)
+        .StrRef { id, start, len, .. } => trace_str_ref_val(h, id, start, len, strings)
+        .Fn(func) => "fn#$func"
+        .Cell(id) => {
+            let seq = trace_seq_ty(m, ty)
+            match heap_trace_cell(h, id) {
+                .Bytes(len) => "bytes(len=$len)"
+                .Items(len) => if seq is .Bytes { "bytes(len=$len)" } else { "[$len items]" }
+                .Fields(len) => match seq {
+                    .Bytes => "bytes(len=$len)"
+                    .Items => "[$len items]"
+                    .Other => "{$len fields}"
+                }
+                .Closure => "<closure>"
+                .Unknown => "cell#${id.raw}"
+            }
+        }
+    }
+}
+
+/// Snapshot up to `MAX_FAIL_LOCALS` non-unit slots of `f` while borrowing `fn_` directly (no
+/// `BirFunction` clone). Stops immediately on the first excess non-unit slot.
+priv fn trace_frame_of(m: compiler.BirModule, func: u32, fn_: compiler.BirFunction, f: EvalFrame, pc: EvalPc, h: Heap, strings: TraceStrings) -> TraceFrame {
+    let n = if fn_.slots.len() < f.slots.len() { fn_.slots.len() } else { f.slots.len() }
+    let slots: Vec<TraceSlot> = []
+    for k in 0..n {
+        if f.slots[k] is .Unit { continue }
+        if slots.len() >= MAX_FAIL_LOCALS {
+            slots[MAX_FAIL_LOCALS - 1] = TraceSlot { name: "... (more locals omitted)", value: "" }
+            break
+        }
+        slots.push(TraceSlot { name: fn_.slots[k].name.clone(), value: trace_val_in(m, fn_.slots[k].ty, f.slots[k], h, strings) })
+    }
+    TraceFrame { func, origin: trace_origin(fn_, pc), slots }
+}
+
+priv fn trace_frame_in(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, h: Heap, strings: TraceStrings) -> TraceFrame {
+    match eval_entry_fn(m, f.func) {
+        .Some(.Func(index)) => trace_frame_of(m, f.func, m.functions[index].function, f, pc, h, strings)
+        .Some(.Const(index)) => trace_frame_of(m, f.func, m.consts[index].init_fn, f, pc, h, strings)
+        .None => TraceFrame { func: f.func, origin: TRACE_NO_ORIGIN }
+    }
+}
+
+/// Append up to `limit` innermost frames (`f` at `pc`, then suspended callers in `stack`) onto
+/// `out`, returning the count of omitted frames without formatting or allocating past `limit`.
+priv fn trace_append_frames(mut out: Vec<TraceFrame>, m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, strings: TraceStrings, limit: u64) -> u64 {
+    let sn = stack.len()
+    if limit == 0 { return 1 + sn }
+    let max_callers = limit - 1
+    let take = if sn > max_callers { max_callers } else { sn }
+    out.push(trace_frame_in(m, f, pc, h, strings))
+    for k in 0..take {
+        let top = sn - 1 - k
+        out.push(trace_frame_in(m, stack[top].caller, stack[top].pc, h, strings))
+    }
+    sn - take
+}
+
+/// Up to `MAX_FAIL_FRAMES` innermost frames (`f` at `pc`, then suspended callers in `stack`),
+/// stopping during traversal and returning the count of omitted outer frames.
+priv fn trace_frames_in(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, strings: TraceStrings) -> (Vec<TraceFrame>, u64) {
+    let total = 1 + stack.len()
+    let cap_len = if total < MAX_FAIL_FRAMES { total } else { MAX_FAIL_FRAMES }
+    let out: Vec<TraceFrame> = Vec.with_capacity(cap_len)
+    let omitted = trace_append_frames(mut out, m, f, pc, stack, h, strings, MAX_FAIL_FRAMES)
+    (out, omitted)
+}
+
+priv fn trace_frame_origin(m: compiler.BirModule, func: u32, pc: EvalPc) -> u32 {
+    match eval_entry_fn(m, func) {
+        .Some(.Func(index)) => trace_origin(m.functions[index].function, pc)
+        .Some(.Const(index)) => trace_origin(m.consts[index].init_fn, pc)
+        .None => TRACE_NO_ORIGIN
+    }
+}
+
+/// Push one `(func, origin)` frame onto an innermost-first `func`-loop-erased shrink key.
+/// When `func` is already at `pos`, pop back to `pos + 1` (removing popped `func`s from `pos_of`)
+/// so the innermost `(func, origin)` stays and the cycle is erased in amortized `O(1)` time.
+priv fn trace_push_shrink_site(mut out: Vec<(u32, u32)>, mut pos_of: Map<u32, u64>, func: u32, origin: u32) {
+    if pos_of.lookup(func) is .Some(pos) {
+        for i in (pos + 1)..out.len() {
+            let (dropped, _) = out[i]
+            let _ = pos_of.remove(dropped)
+        }
+        out.truncate(pos + 1)
+        return
+    }
+    pos_of.insert(func, out.len())
+    out.push((func, origin))
+}
+
+/// Innermost-first `func`-loop-erased `(func, origin)` key over the full live stack (`f` at `pc`,
+/// then every suspended caller in `stack`), computed before `MAX_FAIL_FRAMES` truncation.
+priv fn trace_shrink_sites(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>) -> Vec<(u32, u32)> {
+    let sn = stack.len()
+    let out: Vec<(u32, u32)> = []
+    let pos_of: Map<u32, u64> = Map.new()
+    trace_push_shrink_site(mut out, mut pos_of, f.func, trace_frame_origin(m, f.func, pc))
+    for k in 0..sn {
+        let top = sn - 1 - k
+        let caller = stack[top].caller.func
+        trace_push_shrink_site(mut out, mut pos_of, caller, trace_frame_origin(m, caller, stack[top].pc))
+    }
+    out
+}
+
+/// Prepend an inlined `vm_leaf` trapping frame ahead of an already-captured `shrink_sites` key.
+priv fn trace_prepend_shrink_site(mut sites: Vec<(u32, u32)>, func: u32, origin: u32) {
+    if sites.len() == 0 { return }
+    let next: Vec<(u32, u32)> = Vec.with_capacity(sites.len() + 1)
+    let pos_of: Map<u32, u64> = Map.new()
+    trace_push_shrink_site(mut next, mut pos_of, func, origin)
+    for (sf, so) in sites {
+        trace_push_shrink_site(mut next, mut pos_of, sf, so)
+    }
+    sites = next
+}
+
+/// Pin the innermost captured frame and shrink-key entry to the trap's explicit `site`.
+priv fn trace_set_top_origin(mut cap: TraceCapture, func: u32, site: Option<u32>) {
+    let .Some(value) = site else { return }
+    if cap.frames.len() > 0 && cap.frames[0].func == func { cap.frames[0].origin = value }
+    if cap.shrink_sites.len() > 0 {
+        let (top, _) = cap.shrink_sites[0]
+        if top == func { cap.shrink_sites[0] = (func, value) }
+    }
+}
+
+/// Keep `ring` and bounded live frames in `cap` past an unwind, when the ring is on.
+priv fn trace_keep(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture) {
+    if ring.on {
+        let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Preview)
+        cap.frames = frames
+        cap.frames_omitted = omitted
+        cap.shrink_sites = []
+        cap.ring = ring.clone()
+    }
+}
+
+/// Whether `kind` is a real VM trap that warrants an automatic frame snapshot without `--trace`.
+/// `HostDepthLimit` also returns `true` (captured for forced-VM runs even though Auto cuts over to
+/// native), while `StepBudgetExceeded`, `HeapBudgetExceeded`, `ArenaOutOfMemory`, `HostMemoryLimit`,
+/// and `CallbackOffThread` return `false`.
+priv fn trace_trap_keeps_frames(kind: compiler.BirTrapKind) -> bool {
+    match kind {
+        .AssertionFailed
+        | .BoundsCheck
+        | .IntegerOverflow
+        | .DivisionByZero
+        | .ShiftOutOfBounds
+        | .Utf8Boundary
+        | .Deadlock
+        | .RequiresViolation
+        | .EnsuresViolation
+        | .HostDepthLimit => true
+        .StepBudgetExceeded
+        | .HeapBudgetExceeded
+        | .ArenaOutOfMemory
+        | .HostMemoryLimit
+        | .CallbackOffThread => false
+    }
+}
+
+/// Keep bounded live frames in `cap` past a trap: full `ring` and `TraceStrings.Preview` string
+/// previews when `ring.on`, or safe bounded frames (`TraceStrings.Redacted`) when `cap.keep_frames`
+/// is set and `kind` passes `trace_trap_keeps_frames`.
+priv fn trace_keep_trap(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture, kind: compiler.BirTrapKind) {
+    let keep_shrink = cap.keep_frames && trace_trap_keeps_frames(kind)
+    if ring.on {
+        trace_keep(m, f, pc, stack, h, ring, mut cap)
+    } else if keep_shrink {
+        let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Redacted)
+        cap.frames = frames
+        cap.frames_omitted = omitted
+    }
+    if keep_shrink {
+        cap.shrink_sites = trace_shrink_sites(m, f, pc, stack)
+    }
+}

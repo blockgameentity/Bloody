@@ -1,0 +1,150 @@
+/// Windows regression tests for `WinPipeChild` Job Object lifetime across polling and exits.
+namespace std
+
+@derive(Copy)
+priv enum PipeJobPoll { TryWait, WaitWithin }
+
+@derive(Copy)
+priv enum PipeJobEnd { Detach, Abort, Wait, Close }
+
+priv fn PipeJobEnd.stop_handle(h: u64) {
+    let _ = winp_terminate_process(h, 1)
+    let _ = winp_wait_single(h, 5000)
+    winp_close_handle(h)
+}
+
+/// Starts a 30s `waitfor.exe` grandchild (exits 1 on timeout, 0 on `KILL_ON_JOB_CLOSE`), holds `$p`
+/// until stdin EOF to prevent PID reuse before `OpenProcess`, polls, and consumes via `end`.
+priv fn PipeJobEnd.verify(end: PipeJobEnd, poll: PipeJobPoll)
+    needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let script = r#"$e = Join-Path ([Environment]::SystemDirectory) 'waitfor.exe'
+$a = '/t 30 BloodPipeJob' + [guid]::NewGuid().ToString('N')
+$s = New-Object Diagnostics.ProcessStartInfo $e, $a; $s.UseShellExecute = $false
+$s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
+[Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); [void][Console]::In.Read()
+[GC]::KeepAlive($p)"#
+    let cmd = std.sys.command("${win_sysroot()}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    for a in ["-NoProfile", "-NonInteractive", "-Command", script] { std.sys.arg(mut cmd, a) }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let ok = std.sys.Exit.Code { code: 0 }
+    let (gc_h, h_job_after): (u64, u64) = (0, 0)
+    let (held, repeats_ok) = (false, false)
+    let leader_exit: Option<std.sys.Exit> = .None
+    let pre: Result<(), std.sys.IoError> = try {
+        let buf = std.bytes.Bytes.new()
+        io_test_read_line(mut c, false, mut buf, 10_000_000_000)?
+        let pid = (std.num.parse_u64((buf.to_str() ?? "").trim()) ?? 0).to_u32()
+        // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION for GetExitCodeProcess.
+        let access = WINP_SYNCHRONIZE | WINP_PROCESS_TERMINATE | 0x1000
+        if pid > 0 { gc_h = winp_open_process(access, pid) }
+        // Confirm the leader still holds `$p` after OpenProcess so a recycled PID is never killed.
+        held = gc_h != 0 && (c.try_wait()? is .None)
+        if held {
+            c.close_stdin()
+            leader_exit = match poll {
+                .WaitWithin => c.wait_within(10_000_000_000)?,
+                .TryWait => loop (turn: u64 = 0) {
+                    if c.try_wait()? is .Some(e) { break .Some(e) }
+                    if turn >= 1000 { break .None }
+                    std.sys.win_sleep_ns(10_000_000)
+                    continue(turn + 1)
+                },
+            }
+            h_job_after = c.win.child.h_job
+            repeats_ok = c.try_wait()? == .Some(ok) && c.wait_within(0)? == .Some(ok)
+        }
+    }
+    if (pre is .Err) || !held {
+        c.abort()
+        if held { PipeJobEnd.stop_handle(gc_h) } else { winp_close_handle(gc_h) }
+        if pre is .Err(error) { fail error }
+        assert gc_h != 0
+        assert held
+        return
+    }
+    let (after, pid_after) = (c.win, c.pid())
+    let alive_after_poll = winp_wait_single(gc_h, 100) == WINP_WAIT_TIMEOUT
+    let (detached_pid, end_exit): (u32, std.sys.Exit) = (0, .Unknown)
+    errdefer PipeJobEnd.stop_handle(gc_h)
+    match end {
+        .Detach => { detached_pid = io_test_detach_ok(move c)? },
+        .Abort => c.abort(),
+        .Wait => { end_exit = c.wait()? },
+        .Close => { end_exit = c.close()?.status },
+    }
+    // Observe and stop `gc_h` before asserting so a trap cannot leave a grandchild running.
+    let after_wait = winp_wait_single(gc_h, if end is .Detach { 200 } else { 5000 })
+    let gc_code: u32 = 0
+    let gc_exit_ok = after_wait == WINP_WAIT_OBJECT_0
+        && winp_get_exit_code_process(gc_h, mut gc_code) != 0
+    PipeJobEnd.stop_handle(gc_h)
+    assert leader_exit == .Some(ok)
+    assert alive_after_poll
+    assert after.child.h_process == 0
+    assert h_job_after != 0
+    assert after.child.h_job == h_job_after
+    assert after.active
+    assert pid_after == 0
+    assert repeats_ok
+    if end is .Detach {
+        assert detached_pid == 0
+        assert after_wait == WINP_WAIT_TIMEOUT
+    } else {
+        if !(end is .Abort) { assert end_exit == ok }
+        assert after_wait == WINP_WAIT_OBJECT_0
+        assert gc_exit_ok
+        // Wait/Close do not call TerminateJobObject; exit 0 (not 1) proves KILL_ON_JOB_CLOSE.
+        assert gc_code == if end is .Abort { WINP_KILL_EXIT_CODE } else { 0 }
+    }
+}
+
+test "Windows IoChild try_wait and wait_within keep surviving grandchildren alive until exit" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess } {
+        PipeJobEnd.verify(.Detach, .TryWait)?
+        PipeJobEnd.verify(.Abort, .WaitWithin)?
+        PipeJobEnd.verify(.Wait, .TryWait)?
+        PipeJobEnd.verify(.Close, .WaitWithin)?
+    }
+}
+
+test "Windows win_pipe terminal paths close retained job handles without leaking" {
+    if !(std.os.target() is .Windows) { return }
+    let (out, err): (Vec<u8>, Vec<u8>) = (Vec.new(), Vec.new())
+    let ok = std.sys.Exit.Code { code: 0 }
+    let base = win_pipe_child_empty()
+    base.active = true
+    base.child.reaped = true
+    base.child.process_exited = true
+    base.child.exit = ok
+    winp_close_handle(winp_create_job())
+    let before = std.rt.win_process_handle_count()
+    assert before > 0
+    // 12 zero-spawn rounds per (path, grouped) exceed +8, catching a 1-handle leak in any path.
+    for step in 0..24 {
+        for end in [PipeJobEnd.Abort, .Wait, .Close, .Detach] {
+            let wp = base
+            wp.child.grouped = step % 2 == 0
+            let job = winp_create_job()
+            assert job != 0
+            wp.child.h_job = job
+            assert win_pipe_try_wait(mut wp) == .Some(ok)
+            assert wp.child.h_job == job
+            match end {
+                .Abort => win_pipe_abort(mut wp),
+                .Wait => assert win_pipe_wait(mut wp, "t", mut out, mut err)? == ok,
+                .Close => assert win_pipe_close(mut wp, "t", mut out, mut err)?.status == ok,
+                .Detach => {
+                    errdefer win_pipe_abort(mut wp)
+                    win_pipe_prepare_detach(mut wp, "t")?
+                    assert win_pipe_detach(mut wp) == 0
+                },
+            }
+            assert wp.child.h_job == 0
+            assert !wp.active
+        }
+    }
+    let after = std.rt.win_process_handle_count()
+    assert after > 0
+    assert after <= before + 8
+}

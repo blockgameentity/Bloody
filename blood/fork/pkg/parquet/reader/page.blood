@@ -1,0 +1,266 @@
+/// Dictionary page loading and data page header/decompression preparation.
+namespace parquet
+
+/// Load a dictionary page payload into the typed vector inside `sc`.
+priv fn load_dictionary_payload(
+    pt: PhysicalType,
+    count: u64,
+    payload: [u8],
+    mut sc: QueryScratch,
+) fails { Error } {
+    if pt == .Int32 {
+        if count > payload.len() / 4 {
+            fail .InvalidDictionary
+        }
+        sc.dict_i32.clear()
+        sc.dict_i32.reserve(count)
+        for i in 0..count {
+            sc.dict_i32.push(std.bytes.load_i32_le(payload, i * 4))
+        }
+    } else if pt == .Int64 {
+        if count > payload.len() / 8 {
+            fail .InvalidDictionary
+        }
+        sc.dict_i64.clear()
+        sc.dict_i64.reserve(count)
+        for i in 0..count {
+            sc.dict_i64.push(std.bytes.load_i64_le(payload, i * 8))
+        }
+    } else if pt == .Double {
+        if count > payload.len() / 8 {
+            fail .InvalidDictionary
+        }
+        sc.dict_f64.clear()
+        sc.dict_f64.reserve(count)
+        for i in 0..count {
+            sc.dict_f64.push(std.f64.from_bits(std.bytes.load_u64_le(payload, i * 8)))
+        }
+    } else if pt == .ByteArray {
+        if count > payload.len() / 4 {
+            fail .InvalidDictionary
+        }
+        sc.dict_str_data.clear()
+        sc.dict_str_data.reserve(payload.len() - count * 4)
+        sc.dict_str_off.clear()
+        sc.dict_str_off.reserve(count + 1)
+        sc.dict_str_off.push(0)
+        let pos: u64 = 0
+        let plen: u64 = payload.len()
+        for _ in 0..count {
+            if plen - pos < 4 {
+                fail .InvalidDictionary
+            }
+            let slen: u64 = std.bytes.load_u32_le(payload, pos).to_u64()
+            pos += 4
+            if slen > plen - pos {
+                fail .InvalidDictionary
+            }
+            sc.dict_str_data.push_bytes(payload[pos..pos + slen])
+            pos += slen
+            sc.dict_str_off.push(sc.dict_str_data.len())
+        }
+    } else {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+}
+
+/// Decode a `DictionaryPage` body into `sc`, returning the dictionary entry count.
+priv fn load_dictionary_page(
+    hdr: PageHeader,
+    body: [u8],
+    codec: CompressionCodec,
+    pt: PhysicalType,
+    mut sc: QueryScratch,
+) -> u64 fails { Error } {
+    let dh: DictionaryPageHeader = match hdr.dictionary {
+        .Some(d) => d,
+        .None => fail .InvalidDictionary,
+    }
+    if dh.encoding != .Plain && dh.encoding != .PlainDictionary {
+        fail .UnsupportedEncoding { code: encoding_code(dh.encoding) }
+    }
+    let cnt: u64 = dh.num_values.to_u64()
+    if cnt > MAX_PAGE_VALUES {
+        fail .SizeLimit
+    }
+    let uncomp: u64 = hdr.uncompressed_page_size.to_u64()
+    if codec == .Uncompressed {
+        if body.len() != uncomp {
+            fail .InvalidDictionary
+        }
+        load_dictionary_payload(pt, cnt, body, mut sc)?
+    } else {
+        decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.dict_buf)?
+        let payload: [u8] = sc.dict_buf.view_of()
+        load_dictionary_payload(pt, cnt, payload, mut sc)?
+    }
+    cnt
+}
+
+/// Parsed metadata for a single data page's decoded values slice (either borrowed from the
+/// chunk or stored in `sc.page_buf`).
+@derive(Copy, Eq, Show)
+priv struct PreparedPage {
+    priv num_values: u64,
+    priv non_null: u64,
+    priv all_valid: bool,
+    priv encoding: Encoding,
+    priv in_page_buf: bool,
+    priv val_start: u64,
+    priv val_len: u64,
+}
+
+/// Borrow the decoded value payload slice of `pp` from `page_buf` or `body`.
+@inline(always)
+priv fn page_payload(pp: PreparedPage, body: [u8], page_buf: [u8]) -> [u8] {
+    let raw: [u8] = if pp.in_page_buf { page_buf } else { body }
+    raw[pp.val_start..pp.val_start + pp.val_len]
+}
+
+/// Decode definition levels into `sc.def_bits` and decompress values into `sc.page_buf`.
+/// Uncompressed values and omitted V2 streams borrow their range from `body` instead.
+priv fn prepare_data_page(
+    hdr: PageHeader,
+    body: [u8],
+    codec: CompressionCodec,
+    is_optional: bool,
+    mut sc: QueryScratch,
+) -> PreparedPage fails { Error } {
+    if hdr.page_type == .DataPage {
+        let h1: DataPageHeader = match hdr.data_v1 {
+            .Some(d) => d,
+            .None => fail .InvalidPage,
+        }
+        let num_vals: u64 = h1.num_values.to_u64()
+        if num_vals > MAX_PAGE_VALUES {
+            fail .SizeLimit
+        }
+        let uncomp: u64 = hdr.uncompressed_page_size.to_u64()
+        let in_buf: bool = codec != .Uncompressed
+        if in_buf {
+            decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.page_buf)?
+        } else if body.len() != uncomp {
+            fail .InvalidPage
+        }
+        let raw: [u8] = if in_buf { sc.page_buf.view_of() } else { body }
+        let val_off: u64 = 0
+        let all_valid: bool = true
+        let non_null: u64 = num_vals
+        if is_optional {
+            if h1.def_level_encoding == .Rle {
+                if raw.len() < 4 {
+                    fail .Truncated
+                }
+                let def_len: u64 = std.bytes.load_u32_le(raw, 0).to_u64()
+                if def_len > raw.len() - 4 {
+                    fail .Truncated
+                }
+                let (av, nn) = decode_def_levels_rle(raw[4..4 + def_len], num_vals, mut sc.def_bits)?
+                all_valid = av
+                non_null = nn
+                val_off = 4 + def_len
+            } else if h1.def_level_encoding == .BitPacked {
+                // Legacy Parquet V1 BIT_PACKED levels have no 4-byte length prefix; for flat
+                // optional columns (max_def = 1, bit_width = 1) they occupy ceil(num_vals / 8) bytes.
+                let def_len: u64 = (num_vals + 7) / 8
+                if def_len > raw.len() {
+                    fail .Truncated
+                }
+                let (av, nn) = decode_def_levels_bitpacked_legacy(raw[0..def_len], num_vals, mut sc.def_bits)?
+                all_valid = av
+                non_null = nn
+                val_off = def_len
+            } else {
+                fail .UnsupportedEncoding { code: encoding_code(h1.def_level_encoding) }
+            }
+        }
+        return PreparedPage {
+            num_values: num_vals,
+            non_null: non_null,
+            all_valid: all_valid,
+            encoding: h1.encoding,
+            in_page_buf: in_buf,
+            val_start: val_off,
+            val_len: uncomp - val_off,
+        }
+    }
+    if hdr.page_type == .DataPageV2 {
+        let h2: DataPageHeaderV2 = match hdr.data_v2 {
+            .Some(d) => d,
+            .None => fail .InvalidPage,
+        }
+        if h2.rep_levels_byte_length > 0 {
+            fail .UnsupportedSchema { msg: "non-empty repetition levels in DataPageV2" }
+        }
+        let num_vals: u64 = h2.num_values.to_u64()
+        if num_vals > MAX_PAGE_VALUES {
+            fail .SizeLimit
+        }
+        if h2.num_rows.to_u64() != num_vals {
+            fail .InvalidPage
+        }
+        let num_nulls: u64 = h2.num_nulls.to_u64()
+        if num_nulls > num_vals {
+            fail .InvalidPage
+        }
+        let def_len: u64 = h2.def_levels_byte_length.to_u64()
+        if !is_optional && (num_nulls > 0 || def_len > 0) {
+            fail .InvalidPage
+        }
+        let comp_len: u64 = hdr.compressed_page_size.to_u64()
+        let uncomp_len: u64 = hdr.uncompressed_page_size.to_u64()
+        if body.len() != comp_len || def_len > comp_len || def_len > uncomp_len {
+            fail .InvalidPage
+        }
+        let all_valid: bool = num_nulls == 0
+        let non_null: u64 = num_vals - num_nulls
+        if !all_valid {
+            let (av, nn) = decode_def_levels_rle(body[0..def_len], num_vals, mut sc.def_bits)?
+            if av || nn != non_null {
+                fail .InvalidPage
+            }
+        } else if is_optional && def_len > 0 {
+            let (_, nn) = decode_def_levels_rle(body[0..def_len], num_vals, mut sc.def_bits)?
+            if nn != num_vals {
+                fail .InvalidPage
+            }
+        }
+        let val_comp: [u8] = body[def_len..comp_len]
+        let val_uncomp_len: u64 = uncomp_len - def_len
+        // An all-null V2 page can omit the compressed stream entirely.
+        let omitted = num_nulls > 0 && non_null == 0 && val_comp.len() == 0 && val_uncomp_len == 0
+        let in_buf = h2.is_compressed && codec != .Uncompressed && !omitted
+        if in_buf {
+            decompress_page_into(codec, val_comp, val_uncomp_len, mut sc.zstd, mut sc.page_buf)?
+        } else if val_comp.len() != val_uncomp_len {
+            fail .InvalidPage
+        }
+        return PreparedPage {
+            num_values: num_vals,
+            non_null: non_null,
+            all_valid: all_valid,
+            encoding: h2.encoding,
+            in_page_buf: in_buf,
+            val_start: if in_buf { 0 } else { def_len },
+            val_len: val_uncomp_len,
+        }
+    }
+    fail .InvalidPage
+}
+
+/// Return the number of rows in a V1/V2 data page header without decompressing it.
+priv fn data_page_num_values(hdr: PageHeader) -> u64 fails { Error } {
+    if hdr.page_type == .DataPage {
+        match hdr.data_v1 {
+            .Some(h) => h.num_values.to_u64(),
+            .None => fail .InvalidPage,
+        }
+    } else if hdr.page_type == .DataPageV2 {
+        match hdr.data_v2 {
+            .Some(h) => h.num_values.to_u64(),
+            .None => fail .InvalidPage,
+        }
+    } else {
+        fail .InvalidPage
+    }
+}

@@ -1,0 +1,766 @@
+namespace blood.link;
+
+priv fn link_stop(stop: LinkStop) -> blood.Unsupported {
+    blood.Unsupported { feature: .Link(stop), site: .Whole }
+}
+
+/// Construct diagnostics produced outside the linker (including emit's runtime rewrite).
+pub fn link_gap(what: blood.Construct, n: u32) -> blood.Unsupported {
+    blood.Unsupported { feature: .Construct(what), site: .Whole, rule: n }
+}
+
+priv fn link_frame_reason(detail: str, id: blood.Hash) -> str {
+    "link_frame ($detail) placing ${blood.Hash.hex(id)}"
+}
+
+/// First row wins even for repeated definitions in an external environment.
+pub fn hash_rows(defs: Vec<blood.Hash>) -> Map<blood.Hash, u32> {
+    let rows = Map.with_capacity<blood.Hash, u32>(defs.len())
+    for i in 0..defs.len() { let _ = rows.ensure(defs[i], i.to_u32()) }
+    rows
+}
+
+/// Module IDs are assigned by first appearance in `hashes`, never by map iteration. A quoted
+/// definition takes its own row in `quotes`, apart from `index`, so a quote of a placed
+/// function still names a `BirRef.Lineage` rather than overwriting its symbol or layout row.
+pub struct HashTable { hashes: Vec<blood.Hash>, index: Map<blood.Hash, u32>, type_index: compiler.TableIndex = compiler.TableIndex.new(), quotes: Map<blood.Hash, u32> = Map.new() }
+
+priv fn hash_table(hashes: Vec<blood.Hash>) -> HashTable { if hashes.len() == 0 { HashTable { hashes: [], index: Map.new() } } else { HashTable { hashes: hashes.clone(), index: hash_rows(hashes) } } }
+
+priv fn intern_hash(mut table: HashTable, h: blood.Hash) -> u32 {
+    let next = table.hashes.len().to_u32()
+    let slot = table.index.ensure(h, next)
+    let id = table.index.values_view()[slot]
+    if id == next { table.hashes.push(h) }
+    id
+}
+
+priv fn intern_quote(mut table: HashTable, h: blood.Hash) -> u32 {
+    let next = table.hashes.len().to_u32()
+    let slot = table.quotes.ensure(h, next)
+    let id = table.quotes.values_view()[slot]
+    if id == next { table.hashes.push(h) }
+    id
+}
+
+priv fn find_hash(rows: Map<blood.Hash, u32>, h: blood.Hash, stop: LinkStop) -> u64 fails { blood.Unsupported } {
+    (rows.get(h) ?? fail link_stop(stop)).to_u64()
+}
+
+pub enum LinkOrigin {
+    Plain,
+    Instance { key: CanonInstKey },
+    Lifted { parent: blood.Hash, ordinal: u32 },
+}
+
+pub struct LinkUnit { id: blood.Hash, unit: blood.Unit, refs: Vec<Option<blood.Hash>>, nominals: Vec<CanonInstKey> = [], symbol: Option<compiler.SymbolName> = Option<compiler.SymbolName>.None, origin: LinkOrigin = LinkOrigin.Plain, inst_digest: Option<blood.Hash> = Option<blood.Hash>.None }
+
+priv fn slots_at(env: blood.Sigs, row: u64) -> Vec<u32> fails { blood.Unsupported } {
+    if row >= env.edges.len() { fail link_stop(LinkStop.BadIndex) }
+    let raw = env.edges[row].len()
+    let len = if env.edge_lens.len() == env.edges.len() {
+        std.num.min<u64>(env.edge_lens[row].to_u64(), raw)
+    } else { raw }
+    [env.edges[row][i] ?? std.u32.MAX for i in 0..len]
+}
+
+@inline
+priv fn child(map: Vec<u32>, id: u32) -> u32 fails { blood.Unsupported } {
+    if id.to_u64() >= map.len() { fail link_stop(LinkStop.BadIndex) }
+    map[id.to_u64()]
+}
+
+priv fn remap_type(t: compiler.BirTypeNode, map: Vec<u32>, refs: Vec<Option<u32>>) -> compiler.BirTypeNode fails { blood.Unsupported } {
+    match t {
+        compiler.BirTypeNode.Struct { def } => compiler.BirTypeNode.Struct { def: nominal_ref(refs, def)? }
+        compiler.BirTypeNode.Enum { def } => compiler.BirTypeNode.Enum { def: nominal_ref(refs, def)? }
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Simd => t.clone()
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem } | compiler.BirTypeNode.RuntimeCell { elem } => bir_type_with_one_kid(t, child(map, elem)?)
+        compiler.BirTypeNode.Tuple { items } => {
+            let out: Vec<u32> = Vec.with_capacity(items.len())
+            for k in items { out.push(child(map, k)?) }
+            compiler.BirTypeNode.Tuple { items: out }
+        }
+        compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure => bir_type_with_kids(t, [child(map, k)? for k in bir_type_kids(t)])
+    }
+}
+
+/// `refs[r]` is ref `r`'s module hash id, `.None` for one no type may name (evidence).
+priv fn intern_types(local: Vec<compiler.BirTypeNode>, refs: Vec<Option<u32>>, mut module: Vec<compiler.BirTypeNode>, mut index: compiler.TableIndex) -> Vec<u32> fails { blood.Unsupported } {
+    let map: Vec<u32> = Vec.with_capacity(local.len())
+    for i in 0..local.len() { map.push(intern_node_owned(remap_type(local[i], map, refs)?, mut module, mut index)) }
+    map
+}
+
+priv fn nominal_ref(refs: Vec<Option<u32>>, r: u32) -> u32 fails { blood.Unsupported } {
+    if r.to_u64() >= refs.len() { fail link_stop(LinkStop.BadIndex) }
+    refs[r.to_u64()] ?? fail link_stop(LinkStop.BadIndex)
+}
+
+priv fn is_identity(map: Vec<u32>) -> bool {
+    for i in 0..map.len() { if map[i].to_u64() != i { break false } } else { true }
+}
+
+/// Whether every ref maps to its own index (evidence, mapped nowhere, never does).
+priv fn refs_identity(refs: Vec<Option<u32>>) -> bool {
+    for i in 0..refs.len() { if !(refs[i] is .Some(v) && v.to_u64() == i) { break false } } else { true }
+}
+
+/// Whether `refs` maps a frame's own def id `at` to the unit's hash id `def`.
+priv fn refs_place_def(refs: Vec<Option<u32>>, at: u32, def: u32) -> bool {
+    at.to_u64() < refs.len() && refs[at.to_u64()] is .Some(v) && v == def
+}
+
+priv fn strings_can_fit(module: Vec<str>, local: Vec<str>) -> bool {
+    let shared: u64 = if module.len() < local.len() { module.len() } else { local.len() }
+    for k in 0..shared { if module[k] != local[k] { break false } } else { true }
+}
+
+pub struct Placed { function: compiler.BirFunction, frame: Vec<u8> }
+
+priv const DUMMY_PROBE_REF: compiler.BirRef = compiler.BirRef.Lineage { lin: compiler.BirLineage { hi: 0, lo: 0 } }
+
+priv fn resize_probe_refs(mut probe: Vec<compiler.BirRef>, n: u64) {
+    if probe.len() < n {
+        probe.reserve(n - probe.len())
+        while probe.len() < n { probe.push(DUMMY_PROBE_REF) }
+    } else if probe.len() > n {
+        probe.truncate(n)
+    }
+}
+
+priv fn read_unit_frame_with_probe(u: blood.Unit, body: Vec<u8>, mut probe: Vec<compiler.BirRef>) -> compiler.BirFunction fails { blood.Unsupported, std.Malformed } {
+    resize_probe_refs(mut probe, u.refs.len())
+    let at: u64 = 0
+    let f = compiler.read_function(body.view_of(), mut at, probe, u.types, true)?
+    if at != body.len() { fail link_stop(LinkStop.BadFrame) }
+    f
+}
+
+/// `u`'s function read from `body` in place of `u.body`.
+priv fn read_unit_frame(u: blood.Unit, body: Vec<u8>) -> compiler.BirFunction fails { blood.Unsupported, std.Malformed } {
+    let probe = Vec.filled(u.refs.len(), DUMMY_PROBE_REF)
+    read_unit_frame_with_probe(u, body, mut probe)?
+}
+
+pub fn probe_refs(u: blood.Unit) -> Vec<compiler.BirRef> {
+    let layout: Vec<bool> = Vec.filled(u.refs.len(), false)
+    for t in u.types {
+        match t {
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => if def.to_u64() < layout.len() { layout[def.to_u64()] = true }
+            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+            | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice
+            | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn
+            | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Simd | compiler.BirTypeNode.View
+            | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => ()
+        }
+    }
+    let callee = compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("link.probe.callee")) }
+    let nominal = compiler.BirRef.Layout { id: compiler.layout_hash_str("link.probe.layout") }
+    [match u.refs[k] {
+        blood.UnitRef.QuoteDef => compiler.BirRef.Lineage { lin: compiler.BirLineage { hi: 0, lo: 0 } }
+        blood.UnitRef.ResultOf | blood.UnitRef.CallbackResult => nominal
+        blood.UnitRef.Here | blood.UnitRef.Slot | blood.UnitRef.Member | blood.UnitRef.Impl
+        | blood.UnitRef.ImplOp | blood.UnitRef.Closure => if layout[k] { nominal } else { callee }
+    } for k in 0..u.refs.len()]
+}
+
+priv fn place_read_full(u: blood.Unit, refs: Vec<Option<u32>>, def: u32, mut probe: Vec<compiler.BirRef>) -> DecodedUnit fails { blood.Unsupported, std.Malformed } {
+    resize_probe_refs(mut probe, u.refs.len())
+    let at: u64 = 0
+    let d = read_function_and_frames(u.body.view_of(), mut at, probe, u.types)?
+    if at != u.body.len() || !refs_place_def(refs, d.function.def, def) { fail link_stop(LinkStop.BadFrame) }
+    d
+}
+
+/// Give every reference to one definition the same module id, keeping quotes separate.
+priv fn intern_unit_refs(lu: LinkUnit, mut hashes: HashTable) -> Vec<Option<u32>> fails { blood.Unsupported } {
+    let u = lu.unit
+    let n_refs = lu.refs.len()
+    if n_refs != u.refs.len() { fail link_stop(LinkStop.BadFrame) }
+    let refs: Vec<Option<u32>> = Vec.with_capacity(n_refs)
+    for k in 0..n_refs {
+        refs.push(match lu.refs[k] {
+            .Some(value) => .Some(if u.refs[k] is blood.UnitRef.QuoteDef { intern_quote(mut hashes, value) } else { intern_hash(mut hashes, value) })
+            .None => .None
+        })
+    }
+    refs
+}
+
+priv fn place_with_probe(lu: LinkUnit, mut m: compiler.BirModule, mut hashes: HashTable, mut index: compiler.TableIndex, mut probe: Vec<compiler.BirRef>) -> Placed fails { blood.Unsupported, std.Malformed } {
+    let u = lu.unit
+    let refs = intern_unit_refs(lu, mut hashes)?
+    let def = intern_hash(mut hashes, lu.id)
+    let types = intern_types(u.types, refs, mut m.types, mut hashes.type_index)?
+    if is_identity(types) && refs_identity(refs) && strings_can_fit(m.strings, u.strings) {
+        let f = read_unit_frame_with_probe(u, u.body, mut probe)?
+        if !refs_place_def(refs, f.def, def) { fail link_stop(LinkStop.BadFrame) }
+        let start = m.strings.len()
+        if start < u.strings.len() {
+            // `frame_string_table` syncs `index` lazily over appended entries (first-wins).
+            for k in start..u.strings.len() {
+                m.strings.push(u.strings[k].clone())
+            }
+        }
+        Placed { function: f, frame: u.body.clone() }
+    } else {
+        let d = place_read_full(u, refs, def, mut probe)?
+        let r = Reloc.of([.Some(t) for t in types], move refs, def)
+        let g = relocate(d.function, r)?
+        let gr = relocate_frames_owned(d.frames, r)?
+        let (g_out, frame) = write_exact_table_owned(move g, move gr, mut m.strings, mut index, u.body.len() + 32)?
+        Placed { function: g_out, frame }
+    }
+}
+
+
+priv fn entry_need_host(all: blood.Sigs, entry_row: u64, need: blood.SlotPath) -> () fails { blood.Unsupported, compiler.BodyGap } {
+    if need.forwarded { fail link_stop(LinkStop.GenericInConcrete) }
+    if need.slots.len() == 0 { fail link_stop(LinkStop.BadEntrySig) }
+    if entry_row > std.u32.MAX.to_u64() { fail link_stop(LinkStop.BadIndex) }
+    let at = (blood.sig_walk(all, entry_row.to_u32(), need, 0)
+        ?? fail link_stop(LinkStop.BadIndex)).to_u64()
+    let sig = all.sig_view(at)
+    if !(sig.node is blood.SigNode.Service { foreign } && foreign) {
+        if at >= all.defs.len() { fail link_stop(LinkStop.BadIndex) }
+        fail compiler.BodyGap { reason: "link_entry (rule 128): the entry needs ${blood.Hash.hex(all.defs[at])}, which is not a host service; a program's needs may name only extern services, which the host supplies: provide it inside the entry, or drop the need" }
+    }
+}
+
+priv fn link_uncovered_reason(h: blood.Hash, units: Vec<LinkUnit>) -> str {
+    let users: Vec<str> = []
+    for u in units {
+        let by_ref: bool = for r in u.refs { if r is .Some(value) && value.eq(h) { break true } } else { false }
+        let by_key: bool = for k in u.nominals { if blood.DefSubject.id(k.def).eq(h) { break true } } else { false }
+        if by_ref { users.push("#${u.id.a}") } else if by_key { users.push("#${u.id.a} (nominal)") }
+    }
+    let by = if users.len() == 0 { "no unit (a constant or runtime table)" } else { std.text.join(users, ", ") }
+    "link_uncovered (rule 119): #${h.a} is referenced but placed nowhere; named by $by"
+}
+
+priv fn library_canonical(units: Vec<LinkUnit>) -> bool {
+    for i in 1..units.len() { if !blood.hash_before(units[i - 1].id, units[i].id) { break false } } else { true }
+}
+
+/// How a link answers a function it cannot hand over sound: `Refuse` fails the whole link, as a
+/// build must; `Gap` (the test VM's) stubs a function whose BIR is malformed or whose call ABI does
+/// not match, names it in `LinkedBir.gaps`, and skips the runtime-table checks only a native binary
+/// needs, so only a test reaching it leaves the VM. A failed proof settles neither way: it fails
+/// every link, because no run may enter a function whose ownership or bounds proof did not hold.
+/// Only `Gap` and `RuntimePolicy.OmitImplicit` skip the runtime-table checks: a `--cdylib` or
+/// deriver (`EntryAbi.Library`) link with `RuntimePolicy.Require` that omits a `std.rt` helper
+/// its module needs fails like any other build.
+@derive(Copy)
+pub enum UnitFaults { Refuse, Gap }
+
+/// Whether `link_bir_named` requires implicit `std.rt` helpers to be placed in `m.runtime`.
+/// `OmitImplicit` is for VM-only callers (such as constant baking) that already validated the
+/// runtime catalog and never read `m.runtime` or `m.uses_process`: it skips `rt_attach_named` when
+/// `runtime` is empty and ignores only `RtMissing` when non-empty (still rejecting `BadRuntime`,
+/// `DuplicateDef`, and `UnknownDef`), while leaving `rt_args` (aside from the direct-call
+/// `m.uses_process` mark when `std.rt.arg_at` is omitted) and coverage, proof, ABI, and layout
+/// checks intact. `UnitFaults.Gap` still ignores `RtMissing` even under `Require`.
+@derive(Eq, Copy)
+pub enum RuntimePolicy { Require, OmitImplicit }
+
+/// Function `func` (an index in the module's `functions`) that a `UnitFaults.Gap` link stubbed, and why.
+pub struct UnitGap { func: u32, what: str }
+
+/// A linked module before it is written as wire: `frames[i]` is `wire.module.functions[i]`'s frame,
+/// and `row_hashes[r]` the original link key `wire.module.refs[r]` was linked from (a nominal row's ref
+/// names only its structural layout, which lookalike types share).
+pub struct LinkedBir { wire: compiler.BirWire, frames: Vec<Vec<u8>>, gaps: Vec<UnitGap>, row_hashes: Vec<blood.Hash> }
+
+/// One emitted name per definition: `fn_symbol` writes only `FN_HEX_DIGITS` (128 bits) of a
+/// `SymbolHash`, so two ids whose hashes differ past that prefix could share one LLVM symbol and
+/// clang would then merge the two bodies under one name or reject the module, far from the
+/// definition to blame. The full-hash guard stays in `record_unique_symbol`.
+@derive(Eq, std.Hash, Copy)
+priv struct SymPrefix128 { priv a: u64, priv b: u64 }
+
+priv fn record_emitted_symbol(mut seen: Map<SymPrefix128, blood.Hash>, sh: compiler.SymbolHash, id: blood.Hash) -> () fails { compiler.BodyGap } {
+    let prefix = SymPrefix128 { a: sh.a, b: sh.b }
+    let slot = seen.ensure(prefix, id)
+    if !seen.values_view()[slot].eq(id) {
+        let hex = compiler.symbol_hex(sh, compiler.FN_HEX_DIGITS)
+        fail compiler.BodyGap { reason: "link_symbol_name_collision: @blood$$$hex" }
+    }
+}
+
+priv fn resolve_link_entry(units: Vec<LinkUnit>, all: blood.Sigs, def_rows: Map<blood.Hash, u32>, entry: Option<blood.Hash>, library: bool) -> blood.Hash fails { blood.Unsupported, compiler.BodyGap } {
+    if library {
+        if units.len() == 0 { fail link_stop(LinkStop.LibraryEmpty) }
+        if !library_canonical(units) { fail link_stop(LinkStop.LibraryUnsorted) }
+        return entry ?? units[0].id
+    }
+    let e = entry ?? fail link_stop(LinkStop.MissingEntry)
+    let row = find_hash(def_rows, e, LinkStop.UnknownDef)?
+    if row >= all.sig_count() { fail link_stop(LinkStop.BadIndex) }
+    let entry_sig = all.sig_view(row)
+    if entry_sig.generics.len() != 0 { fail link_stop(LinkStop.GenericInConcrete) }
+    match entry_sig.node {
+        blood.SigNode.Fn { needs, intrinsic } => {
+            if intrinsic is Option.Some { fail link_stop(LinkStop.BadEntrySig) }
+            let wired = for u in units {
+                if !u.id.eq(e) { continue }
+                let LinkOrigin.Instance { key } = u.origin else { break false }
+                if row >= all.lineages.len() { fail link_stop(LinkStop.BadIndex) }
+                if key.def != all.lineages[row] || key.op is Option.Some || key.args.len() != 0u64 || key.bounds.len() == 0u64 {
+                    break false
+                }
+                let bounds_ok = for b in key.bounds {
+                    if b.len() != 1u64 || b[0].to_u64() >= key.impls.len() { break false }
+                } else { true }
+                break bounds_ok && key.bounds.len() == blood_only(all, row, needs)?.len()
+            } else { false }
+            for p in needs {
+                if !wired || !all.sig_view(path_from(all, row, p)?).takes_evidence() {
+                    entry_need_host(all, row, p)?
+                }
+            }
+        }
+        blood.SigNode.Test { params } => if params.len() != 0 { fail link_stop(LinkStop.BadEntrySig) }
+        blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const | blood.SigNode.Service
+        | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Refined
+        | blood.SigNode.Bundle => fail link_stop(LinkStop.BadEntrySig)
+    }
+    e
+}
+
+priv fn link_unit_order(units: Vec<LinkUnit>, entry_id: blood.Hash) -> Vec<u64> fails { blood.Unsupported } {
+    let n_units = units.len()
+    let ids = Map.with_capacity<blood.Hash, u32>(n_units)
+    for i in 0..n_units {
+        if ids.ensure(units[i].id, i.to_u32()) != i { fail link_stop(LinkStop.DuplicateDef) }
+    }
+    let first = find_hash(ids, entry_id, LinkStop.UnknownDef)?
+    let order: Vec<u64> = Vec.with_capacity(n_units)
+    order.push(first)
+    for i in 0..n_units { if i != first { order.push(i) } }
+    order
+}
+
+priv fn place_link_units(units: Vec<LinkUnit>, order: Vec<u64>, mut m: compiler.BirModule, mut hashes: HashTable, mut strings_ix: compiler.TableIndex) -> Vec<Vec<u8>> fails { compiler.BodyGap } {
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(units.len())
+    let probe: Vec<compiler.BirRef> = Vec.new()
+    for i in order {
+        let p = try { place_with_probe(units[i], mut m, mut hashes, mut strings_ix, mut probe)? } catch {
+            blood.Unsupported { feature, .. } => fail compiler.BodyGap { reason: link_frame_reason(blood.feature_name(feature), units[i].id) }
+            std.Malformed { at } => fail compiler.BodyGap { reason: link_frame_reason("malformed at byte $at", units[i].id) }
+        }
+        m.functions.push(compiler.BirFunctionEntry { def: p.function.def, function: p.function })
+        frames.push(p.frame)
+    }
+    frames
+}
+
+priv fn check_link_coverage(m: compiler.BirModule, hashes: HashTable, units: Vec<LinkUnit>) fails { blood.Unsupported, compiler.BodyGap } {
+    let covered: Vec<bool> = Vec.filled(hashes.hashes.len(), false)
+    for fi in 0..m.functions.len() { covered[m.functions[fi].def.to_u64()] = true }
+    for s in m.structs { covered[s.def.to_u64()] = true }
+    for e in m.enums { covered[e.def.to_u64()] = true }
+    for c in m.consts { covered[c.def.to_u64()] = true }
+    let any_uncovered: bool = for i in 0..covered.len() { if !covered[i] { break true } } else { false }
+    if !any_uncovered { return }
+    for fi in 0..m.functions.len() {
+        for bi in 0..m.functions[fi].function.blocks.len() {
+            for ii in 0..m.functions[fi].function.blocks[bi].insts.len() {
+                if m.functions[fi].function.blocks[bi].insts[ii].op is compiler.BirOp.QuoteDef { ref_id } {
+                    if ref_id.to_u64() >= covered.len() { fail link_stop(LinkStop.BadIndex) }
+                    covered[ref_id.to_u64()] = true
+                }
+            }
+        }
+    }
+    for i in 0..hashes.hashes.len() {
+        if !covered[i] { fail compiler.BodyGap { reason: link_uncovered_reason(hashes.hashes[i], units) } }
+    }
+}
+
+priv fn record_link_symbol(mut seen_syms: Map<compiler.SymbolHash, blood.Hash>, mut seen_names: Map<SymPrefix128, blood.Hash>, cached: Option<compiler.SymbolHash>, sym: compiler.SymbolName, id: blood.Hash) fails { compiler.BodyGap } {
+    let sh = match cached {
+        .Some(h) => record_unique_symbol_hash(mut seen_syms, h, sym, id)?
+        .None => record_unique_symbol(mut seen_syms, sym, id)?
+    }
+    record_emitted_symbol(mut seen_names, sh, id)?
+}
+
+priv fn meta_struct_is_canonical(all: blood.Sigs, def_rows: Map<blood.Hash, u32>, hashes: HashTable, s: compiler.BirStructDef, want_name: str, want_origin: blood.NominalOrigin) -> bool {
+    let di = s.def.to_u64()
+    if di >= hashes.hashes.len() { return false }
+    let Option.Some(row) = def_rows.lookup(hashes.hashes[di]) else { return false }
+    let r = row.to_u64()
+    if r >= all.sig_count() || !(r >= all.names.len() || all.names[r] == "" || all.names[r] == want_name) { return false }
+    let sig = all.sig_view(r)
+    sig.generics.len() == 0 && sig.node is blood.SigNode.Struct { origin, ownership, repr: blood.StructRepr.Default, align: 0, interior_mut: false, .. }
+        && origin == want_origin && !ownership.is_linear()
+}
+
+priv fn populate_link_refs_and_names(units: Vec<LinkUnit>, order: Vec<u64>, consts: Vec<blood.Baked>, inits: Vec<ConstInit>, all: blood.Sigs, def_rows: Map<blood.Hash, u32>, abi: compiler.EntryAbi, hashes: HashTable, mut m: compiler.BirModule) fails { compiler.BodyGap } {
+    let (refs_out, unit_sh, const_sh) = module_refs_with_hashes(m, hashes, units, consts, inits)?
+    m.refs = refs_out
+    let est_syms = units.len() + consts.len()
+    let seen_syms: Map<compiler.SymbolHash, blood.Hash> = Map.with_capacity(est_syms)
+    let seen_names: Map<SymPrefix128, blood.Hash> = Map.with_capacity(est_syms)
+    let seen_inits: Map<str, blood.Hash> = if inits.len() > 0 { Map.with_capacity(inits.len()) } else { Map.new() }
+    m.names.reserve(est_syms + inits.len())
+    for i in order {
+        let .Some(sym) = units[i].symbol else { continue }
+        let uid = units[i].id
+        record_link_symbol(mut seen_syms, mut seen_names, unit_sh[i], sym, uid)?
+        let .Some(def) = hashes.index.lookup(uid) else { continue }
+        let wire = compiler.symbol_wire_name(sym)
+        if host_plain_name(sym, wire) is .Some(plain) { m.names.push(compiler.BirName { def, name: plain }) }
+        m.names.push(compiler.BirName { def, name: wire })
+    }
+    for ci in 0..consts.len() {
+        let .Some(sym) = consts[ci].symbol else { continue }
+        let cdef = consts[ci].def
+        record_link_symbol(mut seen_syms, mut seen_names, const_sh[ci], sym, cdef)?
+        let .Some(def) = hashes.index.lookup(cdef) else { continue }
+        m.names.push(compiler.BirName { def, name: compiler.symbol_wire_name(sym) })
+    }
+    for c in inits {
+        record_unique_name(mut seen_inits, c.name, c.def)?
+        if hashes.index.lookup(c.def) is .Some(def) { m.names.push(compiler.BirName { def, name: c.name.clone() }) }
+    }
+    if abi is compiler.EntryAbi.Report && all.names.len() > 0 {
+        for s in m.structs {
+            let di = s.def.to_u64()
+            if di < hashes.hashes.len() {
+                if def_rows.lookup(hashes.hashes[di]) is .Some(row) && dispatch_tape_is_canonical(all, row) {
+                    m.names.push(compiler.BirName { def: s.def, name: compiler.STD_TAPE_NAME })
+                }
+            }
+        }
+    } else if abi is compiler.EntryAbi.Library {
+        let schema_origin = blood.NominalOrigin.from_bytes(blood.resolve.origin("std.meta", "Schema", 0))
+        let refused_origin = blood.NominalOrigin.from_bytes(blood.resolve.origin("std.meta", "Refused", 0))
+        for s in m.structs {
+            if meta_struct_is_canonical(all, def_rows, hashes, s, compiler.STD_META_SCHEMA_NAME, schema_origin) {
+                m.names.push(compiler.BirName { def: s.def, name: compiler.STD_META_SCHEMA_NAME })
+            } else if meta_struct_is_canonical(all, def_rows, hashes, s, compiler.STD_META_REFUSED_NAME, refused_origin) {
+                m.names.push(compiler.BirName { def: s.def, name: compiler.STD_META_REFUSED_NAME })
+            }
+        }
+        let plan_origin = blood.NominalOrigin.from_bytes(blood.resolve.origin("std.meta", "DerivePlan", 0))
+        for e in m.enums {
+            let di = e.def.to_u64()
+            if di < hashes.hashes.len() {
+                if def_rows.lookup(hashes.hashes[di]) is .Some(row) {
+                    let r = row.to_u64()
+                    if r < all.sig_count() && (r >= all.names.len() || all.names[r] == "" || all.names[r] == compiler.STD_META_PLAN_NAME) {
+                        let sig = all.sig_view(r)
+                        if sig.generics.len() == 0 && sig.node is blood.SigNode.Enum { origin, ownership, repr: blood.EnumRepr.Default, align: 0, .. }
+                            && origin == plan_origin && !ownership.is_linear()
+                        {
+                            m.names.push(compiler.BirName { def: e.def, name: compiler.STD_META_PLAN_NAME })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_rt_args_and_exports(mut m: compiler.BirModule, mut frames: Vec<Vec<u8>>, mut strings_ix: compiler.TableIndex) fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    for fi in rt_args(mut m)? {
+        let ownership = read_frames(frames[fi].view_of(), m.refs, m.types)?
+        frames[fi] = write_exact_table(m.functions[fi].function, move ownership, mut m.strings, mut strings_ix)?
+    }
+    let seen_exports: Map<str, u32> = Map.new()
+    for fi in 0..m.functions.len() {
+        if m.functions[fi].function.uses_arena { m.uses_arena = true }
+        let .Some(c_name) = m.functions[fi].function.export_name else { continue }
+        let before = seen_exports.len()
+        let _ = seen_exports.ensure_str(c_name, m.functions[fi].def)
+        if seen_exports.len() == before { fail compiler.BodyGap { reason: "duplicate @export symbol: $c_name" } }
+    }
+}
+
+priv fn verify_and_stub_link_units(mut m: compiler.BirModule, mut frames: Vec<Vec<u8>>, mut strings_ix: compiler.TableIndex, has_entry: bool, tolerant: bool) -> (Vec<UnitGap>, bool) fails { std.Malformed, compiler.InvalidBir, compiler.BodyGap } {
+    // Verify the module's four type tables (types, structs, enums, refs) once and borrow `m`
+    // immutably alongside its own `OwnMemo` inside `VerifiedModule`: `m` cannot be mutated between
+    // bodies and no foreign `OwnMemo` can be paired, so each body check stays O(1) with no table
+    // rescan or re-hash (O(functions + module tables) overall). Under `UnitFaults.Gap`, invalid
+    // tables stub every body; otherwise the link fails the def-range rule it always did.
+    let gaps: Vec<UnitGap> = []
+    let tables_ok = try {
+        let vm = blood.prove.VerifiedModule.new(m)?
+        vm.set_has_entry(has_entry)
+        for fi in 0..m.functions.len() {
+            let fdef = m.functions[fi].def
+            let bad: Option<str> = try { vm.check_unit(m.functions[fi].function)?; Option<str>.None } catch {
+                blood.prove.BirFault { kind: blood.prove.VerifyKind.Structural { rule }, .. } =>
+                    if tolerant { Option.Some("invalid BIR in function row ${fdef} (${link_row_name(m, fdef)})") } else { fail compiler.InvalidBir { rule } }
+                blood.prove.BirFault { block, inst, kind: blood.prove.VerifyKind.Proof { site }, origin } => {
+                    let at = match origin { .Some(value) => "expr $value (block $block inst $inst)", .None => "block $block inst $inst" }
+                    fail compiler.BodyGap { reason: "unverified BIR proof (${proof_site_word(site)}) at $at of function row ${fdef} (${link_row_name(m, fdef)})" }
+                }
+                blood.prove.BirFault { block, inst, kind: blood.prove.VerifyKind.Ownership { rule }, origin } => {
+                    let at = match origin { .Some(value) => "expr $value (block $block inst $inst)", .None => "block $block inst $inst" }
+                    fail compiler.BodyGap { reason: "unverified BIR proof (${own_rule_word(rule)}) at $at of function row ${fdef} (${link_row_name(m, fdef)})" }
+                }
+            }
+            if bad is .Some(value) { gaps.push(UnitGap { func: fi.to_u32(), what: value }) }
+        }
+        true
+    } catch {
+        blood.prove.BirFault { .. } =>
+            if tolerant { false } else { fail compiler.InvalidBir { rule: compiler.VerifyRule.DefRange } }
+        compiler.InvalidBir { rule } => fail compiler.InvalidBir { rule }
+        compiler.BodyGap { reason } => fail compiler.BodyGap { reason }
+    }
+    if !tables_ok {
+        for fi in 0..m.functions.len() {
+            let fdef = m.functions[fi].def
+            gaps.push(UnitGap { func: fi.to_u32(), what: "invalid BIR in function row ${fdef} (${link_row_name(m, fdef)})" })
+        }
+    }
+    for g in gaps { stub_gap_row(mut m, mut frames, mut strings_ix, g.func.to_u64())? }
+    (gaps, tables_ok)
+}
+
+priv fn check_link_call_abis(mut m: compiler.BirModule, mut frames: Vec<Vec<u8>>, mut strings_ix: compiler.TableIndex, mut gaps: Vec<UnitGap>, tolerant: bool) fails { std.Malformed, compiler.BodyGap } {
+    loop {
+        let .Some(value) = call_abi_miss(m) else { break }
+        let reason = "call at block ${value.block} inst ${value.inst} of function row ${value.function} passes arguments unlike its callee's parameters${call_miss_detail(m, value)}"
+        if !tolerant { fail compiler.BodyGap { reason } }
+        stub_gap_row(mut m, mut frames, mut strings_ix, value.function)?
+        gaps.push(UnitGap { func: value.function.to_u32(), what: reason })
+    }
+}
+
+/// One linked module in memory, no wire written: `frames[i]` is `wire.module.functions[i]`'s raw
+/// frame, so a caller that checks or runs the module reads `wire.module` and one that persists it
+/// writes it (`write_module`). Under `UnitFaults.Gap` a function whose BIR is malformed or whose
+/// call ABI does not match is stubbed (`gap_stub`) and listed instead of failing the link; an
+/// unverified proof is never stubbed and always fails the link. Under `RuntimePolicy.OmitImplicit`,
+/// VM-only callers that do not read `m.runtime` skip `rt_attach_named` when `runtime` is empty and
+/// ignore only `RtMissing` when non-empty (still rejecting `BadRuntime`, `DuplicateDef`, and
+/// `UnknownDef`); `rt_args`, `check_link_coverage`, `verify_and_stub_link_units`,
+/// `check_link_call_abis`, and `check_module_layouts` still run unchanged. `extra_nominals`
+/// supplies additional nominal instance keys not carried on `units` (such as deduplicated keys
+/// retained after closing clears per-unit `LinkUnit.nominals`).
+pub fn link_bir_named(units: Vec<LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, inits: Vec<ConstInit>, runtime: Vec<RtBinding>, target: str, abi: compiler.EntryAbi, entry: Option<blood.Hash>, linear: LinearPolicy, faults: UnitFaults, runtime_policy: RuntimePolicy = .Require, extra_nominals: Vec<CanonInstKey> = []) -> LinkedBir fails { blood.Unsupported, std.Malformed, compiler.InvalidBir, compiler.BodyGap, RtMissing } {
+    let tolerant = faults is UnitFaults.Gap
+    let .Some(llvm_target) = compiler.target_from_triple(target) else { fail link_stop(LinkStop.BadTarget) }
+    let def_rows = hash_rows(all.defs)
+    let library = abi is compiler.EntryAbi.Library
+    let entry_id = resolve_link_entry(units, all, def_rows, entry, library)?
+    let order = link_unit_order(units, entry_id)?
+    let n_units = units.len()
+    let m = compiler.empty_module()
+    m.functions.reserve(n_units)
+    let est_hashes = n_units * 2 + consts.len() + inits.len()
+    let hashes = if est_hashes == 0 { hash_table([]) } else { HashTable { hashes: Vec.with_capacity(est_hashes), index: Map.with_capacity<blood.Hash, u32>(est_hashes) } }
+    let strings_ix: compiler.TableIndex = compiler.TableIndex.new()
+    let frames = place_link_units(units, order, mut m, mut hashes, mut strings_ix)?
+    let env_work = all.clone()
+    complete_value_tables_mut(units, consts, inits, mut env_work, mut def_rows, linear, mut m, mut hashes, extra_nominals)?
+    if runtime.len() != 0 || runtime_policy is .Require {
+        try { rt_attach_named(runtime, mut m, hashes)? } catch {
+            RtMissing { names, gap } => if tolerant || runtime_policy is .OmitImplicit { () } else { fail RtMissing { names, gap } }
+            _ => ?
+        }
+    }
+    m.entry = intern_hash(mut hashes, entry_id)
+    check_link_coverage(m, hashes, units)?
+    populate_link_refs_and_names(units, order, consts, inits, all, def_rows, abi, hashes, mut m)?
+    apply_rt_args_and_exports(mut m, mut frames, mut strings_ix)?
+    let (gaps, tables_ok) = verify_and_stub_link_units(mut m, mut frames, mut strings_ix, !library || entry is Option.Some, tolerant)?
+    check_link_call_abis(mut m, mut frames, mut strings_ix, mut gaps, tolerant)?
+    if tables_ok { compiler.check_module_layouts(m, compiler.target_ptr_width(llvm_target), .AllChecked)? }
+    compiler.check_entry(m, m.functions[0].function, abi)?
+    frame_string_table(mut m.strings, mut strings_ix, target); ()
+    let plan: Option<compiler.AbiPlan> = if library { Option.Some(compiler.AbiPlan { prefix: "", fns: [], handles: [], enums: [] }) } else { Option<compiler.AbiPlan>.None }
+    let w = compiler.BirWire { target: target.clone(), entry_abi: abi, arena_capacity_bytes: if m.uses_arena { ARENA_CAPACITY_BYTES } else { 0 }, unchecked_bounds: false, module: m, library: plan }
+    LinkedBir { wire: w, frames, gaps, row_hashes: std.mem.take(mut hashes.hashes) }
+}
+
+/// `f` cut to one trapping block, its signature kept so every call to it still matches: the stand-in
+/// a `UnitFaults.Gap` link leaves for a function it lists in `LinkedBir.gaps`. The VM refuses a listed
+/// function before entering it, so this trap is never a verdict. The body is the whole function, so
+/// the ownership payload is derived from it rather than kept from the body it replaces.
+priv fn gap_stub(f: compiler.BirFunction) -> compiler.BirFunction {
+    let trap = compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.HostDepthLimit, origin: Option<u32>.None }
+    let out = f.clone()
+    let nr = out.reg_types.len()
+    let ns = out.slots.len()
+    let plain = compiler.RcFlags { needs_zero: false, borrowed: false }
+    for i in 0..ns {
+        out.slots[i].ownership = compiler.BirSlotOwn.Ordinary
+        // A guard only marks a slot a `StorePlace` had to prove on entry; the stub writes nothing,
+        // and `verify_bir_own` refuses a `guarded` slot outright.
+        out.slots[i].guarded = false
+    }
+    out.counted = Option.Some(compiler.FnOwnership { regs: Vec.filled(nr, plain), slots: Vec.filled(ns, plain), blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: gap_start_states(out.slots), insts: [] }] })
+    out.blocks = [compiler.BirBlock { id: 0, label: "gap", insts: [], term: trap, loop_origin: Option<u32>.None }]
+    out
+}
+
+/// The entry slot states of `gap_stub`'s one block: a parameter slot arrives `Init`, and every local
+/// or temporary slot is `Uninit` because the stub's trap writes none of them. `verify_bir_own` infers
+/// exactly these from the slot kinds, so declaring `Init` for a local would refuse the stub.
+priv fn gap_start_states(slots: Vec<compiler.BirSlot>) -> Vec<compiler.SlotState> {
+    let out: Vec<compiler.SlotState> = Vec.with_capacity(slots.len())
+    for sl in slots {
+        out.push(match sl.kind {
+            compiler.BirSlotKind.ParamValue | compiler.BirSlotKind.ParamSink | compiler.BirSlotKind.ParamBorrow | compiler.BirSlotKind.ParamInout => compiler.SlotState.Init
+            compiler.BirSlotKind.Local | compiler.BirSlotKind.Temp => compiler.SlotState.Uninit
+        })
+    }
+    out
+}
+
+/// The exact frame record `gap_stub` packs under: its one trapping block runs no instruction, so
+/// every slot and register is plain, no loan or edit pair survives, and the single trap edge
+/// carries no effect.
+priv fn gap_stub_frames(f: compiler.BirFunction) -> compiler.BirFrames {
+    compiler.BirFrames {
+        slots: Vec.filled(f.slots.len(), compiler.BirSlotOwn.Ordinary),
+        regs: Vec.filled(f.reg_types.len(), compiler.BirRegOwn.Plain),
+        loans: 0, flags: [], pairs: 0, tokens: 0,
+        blocks: [compiler.BirBlockEffects { insts: [], result: Option<compiler.BirValueUse>.None, edges: [Vec.new<compiler.OwnershipOp>()] }],
+    }
+}
+
+/// Replace row `fi` with `gap_stub` and re-pack `frames[fi]` from the stub itself. A gap link that
+/// kept the pre-stub frame would hand `write_module` the unverified body bytes while the module
+/// carried the trap, so the wire would ship the very BIR the link refused.
+priv fn stub_gap_row(mut m: compiler.BirModule, mut frames: Vec<Vec<u8>>, mut strings_ix: compiler.TableIndex, fi: u64) fails { std.Malformed } {
+    let stub = gap_stub(m.functions[fi].function)
+    let sf = gap_stub_frames(stub)
+    let (stub_back, frame) = write_exact_table_owned(move stub, move sf, mut m.strings, mut strings_ix, 0)?
+    frames[fi] = frame
+    m.functions[fi].function = stub_back
+}
+
+priv fn unit_bir_ref(symbol: Option<compiler.SymbolName>, row: u32) -> compiler.BirRef {
+    if symbol is Option.Some(compiler.SymbolName.Lifted { parent, ordinal, inst }) && inst is .None {
+        compiler.BirRef.Closure { parent, ordinal }
+    } else {
+        symbol_bir_ref(symbol, "link.unit", row)
+    }
+}
+
+priv fn symbol_bir_ref(symbol: Option<compiler.SymbolName>, kind: str, row: u32) -> compiler.BirRef {
+    match symbol {
+        .Some(value) => compiler.BirRef.Callee { sym: compiler.symbol_hash(value) }
+        .None => local_symbol_ref(kind, row)
+    }
+}
+
+priv fn wire_name_ref(name: str, kind: str, row: u32) -> compiler.BirRef {
+    let decoded: Option<compiler.SymbolHash> = compiler.symbol_from_wire_name(name)
+    match decoded { .Some(value) => compiler.BirRef.Callee { sym: value }, .None => local_symbol_ref(kind, row) }
+}
+
+pub fn local_symbol_ref(kind: str, row: u32) -> compiler.BirRef {
+    compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("$kind.$row")) }
+}
+
+priv fn quote_bir_ref(h: blood.Hash) -> compiler.BirRef fails { compiler.BodyGap } {
+    let (hi, lo) = blood.slot_lineage_words(h) ?? fail compiler.BodyGap { reason: "link_quote (rule 140): quoted ${blood.Hash.hex(h)} carries no lineage" }
+    compiler.BirRef.Lineage { lin: compiler.BirLineage { hi, lo } }
+}
+
+priv fn nominal_layout_refs(m: compiler.BirModule, rows: u64) -> Vec<(u32, compiler.BirRef)> fails { compiler.BodyGap } {
+    let layouts = compiler.compute_nominal_layouts(compiler.layout_env_from_module(m))
+    let defs: Vec<u32> = [s.def for s in m.structs]
+    for e in m.enums { defs.push(e.def) }
+    let out: Vec<(u32, compiler.BirRef)> = []
+    for def in defs {
+        let id = require_layout_hash(layouts, def)?
+        if def.to_u64() >= rows { fail compiler.BodyGap { reason: "link_layout (rule 141): nominal row $def is past the ref table" } }
+        out.push((def, compiler.BirRef.Layout { id }))
+    }
+    out
+}
+
+pub fn stamp_layout_refs(mut m: compiler.BirModule) fails { compiler.BodyGap } {
+    for (row, r) in nominal_layout_refs(m, m.refs.len())? { m.refs[row.to_u64()] = r }
+}
+
+priv fn module_refs_with_hashes(m: compiler.BirModule, hashes: HashTable, units: Vec<LinkUnit>, consts: Vec<blood.Baked>, inits: Vec<ConstInit>) -> (Vec<compiler.BirRef>, Vec<Option<compiler.SymbolHash>>, Vec<Option<compiler.SymbolHash>>) fails { compiler.BodyGap } {
+    let out: Vec<Option<compiler.BirRef>> = Vec.filled(hashes.hashes.len(), Option<compiler.BirRef>.None)
+    let unit_sh: Vec<Option<compiler.SymbolHash>> = Vec.filled(units.len(), Option<compiler.SymbolHash>.None)
+    for i in 0..units.len() {
+        if hashes.index.lookup(units[i].id) is .Some(row) {
+            let r = unit_bir_ref(units[i].symbol, row)
+            if r is compiler.BirRef.Callee { sym } && units[i].symbol is Option.Some { unit_sh[i] = Option.Some { value: sym } }
+            out[row.to_u64()] = Option.Some(r)
+        }
+    }
+    let const_sh: Vec<Option<compiler.SymbolHash>> = Vec.filled(consts.len(), Option<compiler.SymbolHash>.None)
+    for i in 0..consts.len() {
+        if hashes.index.lookup(consts[i].def) is .Some(row) {
+            let r = symbol_bir_ref(consts[i].symbol, "link.const", row)
+            if r is compiler.BirRef.Callee { sym } && consts[i].symbol is Option.Some { const_sh[i] = Option.Some { value: sym } }
+            out[row.to_u64()] = Option.Some(r)
+        }
+    }
+    for i in 0..inits.len() {
+        if hashes.index.lookup(inits[i].def) is .Some(row) {
+            out[row.to_u64()] = Option.Some(wire_name_ref(inits[i].name, "link.const", row))
+        }
+    }
+    for (row, r) in nominal_layout_refs(m, out.len())? { out[row.to_u64()] = Option.Some(r) }
+    let qk = hashes.quotes.keys_view()
+    let qv = hashes.quotes.values_view()
+    for i in 0..qk.len { out[qv[i].to_u64()] = Option.Some(quote_bir_ref(qk[i])?) }
+    let final_refs: Vec<compiler.BirRef> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        final_refs.push(out[i] ?? fail compiler.BodyGap { reason: link_uncovered_reason(hashes.hashes[i], units) })
+    }
+    (final_refs, unit_sh, const_sh)
+}
+
+priv const HOST_PREFIX: str = "std.meta."
+
+priv fn host_plain_name(sym: compiler.SymbolName, wire: str) -> Option<str> {
+    match sym {
+        compiler.SymbolName.Public { qualified, .. } => if qualified.starts_with(HOST_PREFIX) && qualified != wire { Option.Some(qualified.clone()) } else { Option<str>.None }
+        compiler.SymbolName.Private | compiler.SymbolName.Lifted | compiler.SymbolName.Entry => Option<str>.None
+    }
+}
+
+priv fn link_row_name(m: compiler.BirModule, def: u32) -> str {
+    for n in m.names { if n.def == def { break n.name.clone() } } else { "anonymous" }
+}
+
+pub fn proof_site_word(kind: blood.prove.ProofSite) -> str {
+    match kind {
+        blood.prove.ProofSite.IndexBounds => "index bounds", blood.prove.ProofSite.SliceRange => "slice range"
+        blood.prove.ProofSite.WordBounds => "word bounds", blood.prove.ProofSite.LaneBounds => "lane bounds"
+        blood.prove.ProofSite.BufPop => "pop of a nonempty buffer", blood.prove.ProofSite.BufCopy => "buffer copy range"
+        blood.prove.ProofSite.BufGrow => "buffer growth", blood.prove.ProofSite.AddNoWrap => "add without wrap"
+        blood.prove.ProofSite.SubNoWrap => "subtract without wrap", blood.prove.ProofSite.MulNoWrap => "multiply without wrap"
+        blood.prove.ProofSite.DivByZero => "non-zero divisor", blood.prove.ProofSite.ShiftRange => "shift below the width"
+    }
+}
+
+priv fn own_rule_word(rule: blood.prove.OwnRule) -> str {
+    match rule {
+        blood.prove.OwnRule.Missing => "ownership: no counted trailer"
+        blood.prove.OwnRule.Dimensions => "ownership: dimensions"
+        blood.prove.OwnRule.BorrowedDef => "ownership: borrowed definition"
+        blood.prove.OwnRule.BorrowedReturn => "ownership: borrowed return"
+        blood.prove.OwnRule.HoleAtDrop => "ownership: hole at drop"
+        blood.prove.OwnRule.HoleAtReturn => "ownership: hole at return"
+        blood.prove.OwnRule.FillOccupied => "ownership: fill of an occupied place"
+        blood.prove.OwnRule.LivenessMismatch => "ownership: liveness"
+        blood.prove.OwnRule.SlotMismatch => "ownership: slot"
+        blood.prove.OwnRule.UseUninit => "ownership: use of uninitialized place"
+        blood.prove.OwnRule.BorrowedWrite => "ownership: write to borrowed slot"
+        blood.prove.OwnRule.LenderKilled => "ownership: lender mutated while borrowed"
+        blood.prove.OwnRule.BorrowWithoutLoan => "ownership: borrow without a loan"
+        blood.prove.OwnRule.LinearAtExit => "ownership: linear value still held at return"
+    }
+}
+
+/// Bytes of each thread's arena block; a region past it chains overflow segments (`std.rt.arena_alloc`).
+pub const ARENA_CAPACITY_BYTES: u64 = std.rt.ARENA_SLAB_BYTES

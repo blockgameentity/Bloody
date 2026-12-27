@@ -1,0 +1,514 @@
+/// Layer 1 resident-runtime binding, thin-shim IR, and ELF64 dynamic-table verification for
+/// Linux x64 providers, split out of `provider.blood` so both modules stay bounded and readable.
+namespace blood.dev_x64;
+
+pub const LAYER1_SO_PREFIX: str = "libblood_rt_dev-"
+pub const LAYER1_SO_SUFFIX: str = ".so"
+pub const LAYER1_BINDING_SYMBOL: str = "blood_dev_layer1_binding"
+priv const LAYER1_BINDING_VERSION: u8 = 1u8
+priv const LAYER1_BINDING_MAX_BYTES: u64 = 16u64 * 1024u64
+priv const LAYER1_MANIFEST_MODE: u32 = 420u32 // 0644
+priv const HEX_UPPER: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// Pinned Layer 1 runtime binding embedded inside a thin resident shim `.so` so `Image.provider`
+/// and the worker socket key cover the exact Layer 1 path, digest-bound SONAME, `FILE_DOMAIN`
+/// digest, and privacy requirement, and the worker verifies and preloads it before `dlopen`.
+@derive(Eq, bind.Pack)
+pub struct Layer1Binding {
+    version: u8 = LAYER1_BINDING_VERSION
+    dir: str
+    lib_name: str
+    lib_digest: blood.Hash
+    require_private: bool
+}
+
+/// Canonical digest-bound filename and `DT_SONAME` for a Linux x64 Layer 1 shared runtime.
+pub fn layer1_so_name(digest: blood.Hash) -> str {
+    "$LAYER1_SO_PREFIX${digest.hex()}$LAYER1_SO_SUFFIX"
+}
+
+/// Parse a canonical `libblood_rt_dev-<64-lowercase-hex>.so` name with a non-zero digest.
+pub fn layer1_so_name_digest(name: str) -> Option<blood.Hash> {
+    if name.len != LAYER1_SO_PREFIX.len + 64u64 + LAYER1_SO_SUFFIX.len { return .None }
+    if !name.starts_with(LAYER1_SO_PREFIX) || !name.ends_with(LAYER1_SO_SUFFIX) { return .None }
+    let hex = name[LAYER1_SO_PREFIX.len..(name.len - LAYER1_SO_SUFFIX.len)].clone()
+    let digest = blood.Hash.from_hex(hex) ?? return .None
+    if digest == blood.zero_hash() || digest.hex() != hex { return .None }
+    .Some(digest)
+}
+
+priv fn is_layer1_so_ref(name: str) -> bool {
+    name.starts_with("libblood_rt_dev") || name.contains("/libblood_rt_dev")
+}
+
+priv fn normalize_layer1_binding(b: Layer1Binding) -> Option<Layer1Binding> {
+    if b.version != LAYER1_BINDING_VERSION { return .None }
+    let clean_dir = blood.dev.strip_trailing_slashes(b.dir)
+    if !layer1_dir_linkable(clean_dir) { return .None }
+    if layer1_so_name_digest(b.lib_name) is .None { return .None }
+    if b.lib_digest == blood.zero_hash() { return .None }
+    .Some(Layer1Binding {
+        version: LAYER1_BINDING_VERSION,
+        dir: clean_dir,
+        lib_name: b.lib_name.clone(),
+        lib_digest: b.lib_digest,
+        require_private: b.require_private,
+    })
+}
+
+priv fn llvm_byte_string(bytes: [u8]) -> str {
+    let out: str = ""
+    out.reserve(bytes.len * 3u64)
+    for i in 0u64..bytes.len {
+        let b = bytes[i].to_u64()
+        out.push("\\")
+        out.push(HEX_UPPER[b >> 4u64])
+        out.push(HEX_UPPER[b & 15u64])
+    }
+    out
+}
+
+pub fn veneer_name(raw: str) -> str {
+    "blood_dev_fn_${blood.digest("blood.x64.veneer.v1", std.bytes.of_str(raw)).hex()}"
+}
+
+/// Whether `target` is a safe single path component (rejecting empty strings, `.`, `..`, `/`,
+/// `\`, `:`, NUL, and surrounding whitespace) and a supported `x86_64` Linux target triple.
+pub fn layer1_target_ok(target: str) -> bool {
+    if target == "" || target.trim() != target || target.contains("..") { return false }
+    let bytes = std.bytes.of_str(target)
+    if (try std.os.validate_single_leaf_bytes_in(true, bytes.view_of())).is_err() { return false }
+    compiler.target_from_triple(target) is .Some(.X86_64Linux)
+}
+
+priv fn layer1_sym_ok(raw: str) -> bool {
+    compiler.unit_sym_ok("@$raw") && !raw.contains("\"") && !raw.contains("\\")
+}
+
+/// Whether `dir` is an absolute path safe to pass in `-L<dir>` and `-Wl,-rpath,<dir>`
+/// (no commas that split `-Wl,`, colons that split `DT_RUNPATH`, `$` dynamic string tokens
+/// such as `$ORIGIN`/`$LIB`/`$PLATFORM`, NULs, or newlines).
+pub fn layer1_dir_linkable(dir: str) -> bool {
+    dir != "" && dir.starts_with("/") && !dir.contains(",") && !dir.contains(":")
+        && !dir.contains("$") && !dir.contains("\0") && !dir.contains("\n") && !dir.contains("\r")
+}
+
+/// Extra link arguments binding a thin resident shim `.so` to a verified Layer 1 directory and
+/// its digest-bound library name (`libblood_rt_dev-<digest>.so`).
+pub fn thin_shim_link_args(dir: str, lib_name: str) -> Vec<str> fails { blood.dev.Fallback } {
+    let clean = blood.dev.strip_trailing_slashes(dir)
+    if !layer1_dir_linkable(clean) { fail decline("invalid layer 1 directory for rpath") }
+    if layer1_so_name_digest(lib_name) is .None { fail decline("invalid layer 1 library name") }
+    ["-L$clean", "-Wl,--no-as-needed", "-l:$lib_name", "-Wl,-rpath,$clean"]
+}
+
+/// Companion LLVM IR for the thin resident shim `.so` linked against Layer 1
+/// (`libblood_rt_dev-<digest>.so`). Exports `@blood_dev_plt`, `@blood_dev_entry`, and the
+/// embedded `@blood_dev_layer1_binding` metadata blob; calls Layer 1 exported bridge hooks
+/// (`blood_dev_rt_init`, `blood_dev_argc_address`, `blood_dev_argv_address`,
+/// `blood_dev_arena_base_address`, `blood_dev_arena_restore`, and optional `blood_dev_arena_release`
+/// / `blood_dev_buf_flush`), dispatches `blood_dev_plt[entry_slot]` as `fastcc i8` (matching
+/// `compiler/llvm/llvm_unit_entry.blood`, discarding the byte when `!ret_u8`), and tears down
+/// via private `@blood_dev_finish`. Emits zero `hidden` or `thread_local` references across the DSO
+/// boundary. `imports` lists shim-local constant symbols to expose via `@blood_dev_ptr_*`.
+pub fn thin_shim_ir(
+    entry_slot: u32,
+    ret_u8: bool,
+    names: Vec<str>,
+    imports: Vec<str>,
+    has_arena_release: bool,
+    has_buf_flush: bool,
+    binding: Layer1Binding,
+) -> str fails { blood.dev.Fallback } {
+    if names.len() > MAX_SLOTS { fail decline("too many entries") }
+    if entry_slot.to_u64() >= names.len() { fail decline("entry slot out of range") }
+    for name in names {
+        if !layer1_sym_ok(name) { fail decline("invalid entry symbol") }
+    }
+    for name in imports {
+        if !layer1_sym_ok(name) { fail decline("invalid shim export symbol") }
+    }
+    let clean_binding = normalize_layer1_binding(binding) ?? fail decline("invalid layer 1 binding")
+    let binding_raw = blood.dev.encode(clean_binding)
+    if binding_raw.len() == 0u64 || binding_raw.len() > LAYER1_BINDING_MAX_BYTES {
+        fail decline("layer 1 binding exceeds limit")
+    }
+    let ir: str = "source_filename = \"blood_thin_shim\"\n"
+    ir.push("@blood_dev_plt = protected global ptr null, align 8\n")
+    ir.push("@$LAYER1_BINDING_SYMBOL = protected constant [${binding_raw.len()} x i8] c\"${llvm_byte_string(binding_raw.view_of())}\", align 1\n")
+    ir.push("declare void @blood_dev_rt_init()\n")
+    ir.push("declare ptr @blood_dev_argc_address() nounwind\n")
+    ir.push("declare ptr @blood_dev_argv_address() nounwind\n")
+    ir.push("declare ptr @blood_dev_arena_base_address() nounwind\n")
+    ir.push("declare void @blood_dev_arena_restore(i64)\n")
+    ir.push("declare i32 @fflush(ptr)\n")
+    ir.push("declare i32 @munmap(i64, i64) nounwind\n")
+    if has_arena_release { ir.push("declare void @blood_dev_arena_release()\n") }
+    if has_buf_flush { ir.push("declare void @blood_dev_buf_flush()\n") }
+    ir.push("\ndefine private i32 @blood_dev_finish(i32 %ec) {\nentry:\n")
+    push_dev_epilogue_ir(mut ir, "@blood_dev_arena_base_address()", "@blood_dev_arena_restore", has_arena_release, has_buf_flush)
+    ir.push("define i32 @blood_dev_entry(i32 %n, ptr %a, ptr %e) {\nentry:\n")
+    ir.push("  call void @blood_dev_rt_init()\n")
+    ir.push("  %acp = call ptr @blood_dev_argc_address()\n")
+    ir.push("  store i32 %n, ptr %acp, align 4\n")
+    ir.push("  %avp = call ptr @blood_dev_argv_address()\n")
+    ir.push("  store ptr %a, ptr %avp, align 8\n")
+    ir.push("  %plt = load atomic ptr, ptr @blood_dev_plt acquire, align 8\n")
+    let off = entry_slot.to_u64() * ENTRY_BYTES
+    ir.push("  %fn = getelementptr inbounds i8, ptr %plt, i64 $off\n")
+    ir.push("  %raw = call fastcc i8 %fn()\n")
+    if ret_u8 {
+        ir.push("  %ec = zext i8 %raw to i32\n")
+        ir.push("  %res = call i32 @blood_dev_finish(i32 %ec)\n")
+    } else {
+        ir.push("  %res = call i32 @blood_dev_finish(i32 0)\n")
+    }
+    ir.push("  ret i32 %res\n}\n")
+    for name in imports {
+        ir.push("@$name = external global i8\n@${exposure(name)} = constant ptr @$name, align 8\n")
+    }
+    ir
+}
+
+priv fn push_dev_epilogue_ir(mut ir: str, arena_base_call: str, arena_restore_fn: str, has_arena_release: bool, has_buf_flush: bool) {
+    ir.push("  %fl = call i32 @fflush(ptr null)\n")
+    ir.push("  %bp = call ptr $arena_base_call\n")
+    ir.push("  %p = load ptr, ptr %bp, align 8\n")
+    ir.push("  %own = icmp ne ptr %p, null\n")
+    ir.push("  br i1 %own, label %arena, label %done\narena:\n")
+    ir.push("  call void $arena_restore_fn(i64 0)\n")
+    if has_arena_release { ir.push("  call void @blood_dev_arena_release()\n") }
+    ir.push("  store ptr null, ptr %bp, align 8\n")
+    ir.push(compiler.arena_block_free_ir("%p", .X86_64Linux))
+    ir.push("  br label %done\ndone:\n")
+    if has_buf_flush { ir.push("  call void @blood_dev_buf_flush()\n") }
+    ir.push("  ret i32 %ec\n}\n\n")
+}
+
+/// Companion LLVM IR defining `@blood_dev_start_main` for the decoupled Layer 1 shared library.
+/// Stores `user_main` and `ret_u8` in plain `private global`s before `__libc_start_main` initializes
+/// TLS, invokes `user_main` as `fastcc i8` (both `()` and `u8` return `i8` in Blood's ABI),
+/// selects `0` when `ret_u8 == 0`, and mirrors `compiler/llvm/llvm_unit_entry.blood`'s exact
+/// startup and teardown order.
+pub fn layer1_start_ir(triple: str, has_arena_release: bool, has_buf_flush: bool) -> str fails { blood.dev.Fallback } {
+    if !layer1_target_ok(triple) { fail decline("invalid layer 1 target triple") }
+    let ir: str = "source_filename = \"blood_layer1_start\"\ntarget triple = \"$triple\"\n"
+    ir.push("${compiler.rt_global_decl(.Resident, "@__blood_argc", "i32", .Global, 4u64)}\n")
+    ir.push("${compiler.rt_global_decl(.Resident, "@__blood_argv", "ptr", .Global, 8u64)}\n")
+    ir.push("${compiler.rt_global_decl(.Resident, "@__blood_arena_base", "ptr", .Tls, 8u64)}\n")
+    ir.push("declare hidden void @__blood_rt_init()\n")
+    ir.push("declare hidden void @__blood_arena_restore(i64)\n")
+    ir.push("declare i32 @__libc_start_main(ptr, i32, ptr, ptr, ptr, ptr, ptr)\n")
+    ir.push("declare i32 @fflush(ptr)\n")
+    ir.push("declare i32 @munmap(i64, i64) nounwind\n")
+    ir.push("declare void @_exit(i32) noreturn\n")
+    ir.push("declare ptr @llvm.threadlocal.address.p0(ptr) nounwind\n")
+    if has_arena_release { ir.push("declare void @blood_dev_arena_release()\n") }
+    if has_buf_flush { ir.push("declare void @blood_dev_buf_flush()\n") }
+    ir.push("@.dev_user_main = private global ptr null, align 8\n")
+    ir.push("@.dev_ret_u8 = private global i8 0, align 1\n\n")
+    ir.push("define private i32 @.dev_main(i32 %argc, ptr %argv, ptr %envp) {\nentry:\n")
+    ir.push("  call void @__blood_rt_init()\n")
+    ir.push("  store i32 %argc, ptr @__blood_argc, align 4\n")
+    ir.push("  store ptr %argv, ptr @__blood_argv, align 8\n")
+    ir.push("  %fn = load ptr, ptr @.dev_user_main, align 8\n")
+    ir.push("  %u8 = load i8, ptr @.dev_ret_u8, align 1\n")
+    ir.push("  %is = icmp ne i8 %u8, 0\n")
+    ir.push("  %raw = call fastcc i8 %fn()\n")
+    ir.push("  %z = zext i8 %raw to i32\n")
+    ir.push("  %ec = select i1 %is, i32 %z, i32 0\n")
+    push_dev_epilogue_ir(mut ir, "@llvm.threadlocal.address.p0(ptr @__blood_arena_base)", "@__blood_arena_restore", has_arena_release, has_buf_flush)
+    ir.push("define void @blood_dev_start_main(ptr %sp, ptr %rtld_fini, ptr %user_main, i8 %ret_u8) noreturn {\nentry:\n")
+    ir.push("  %ac64 = load i64, ptr %sp, align 8\n")
+    ir.push("  %argc = trunc i64 %ac64 to i32\n")
+    ir.push("  %argv = getelementptr inbounds i8, ptr %sp, i64 8\n")
+    ir.push("  store ptr %user_main, ptr @.dev_user_main, align 8\n")
+    ir.push("  store i8 %ret_u8, ptr @.dev_ret_u8, align 1\n")
+    ir.push("  %rc = call i32 @__libc_start_main(ptr @.dev_main, i32 %argc, ptr %argv, ptr null, ptr null, ptr %rtld_fini, ptr %sp)\n")
+    ir.push("  call void @_exit(i32 %rc)\n")
+    ir.push("  unreachable\n}\n")
+    ir
+}
+
+/// Companion LLVM IR exporting 5-byte `jmp` tail veneers for hidden Layer 1 functions and
+/// `@blood_dev_ptr_*` pointer slots for `exposures`. Emits neither `@main` nor `@blood_dev_plt`.
+pub fn layer1_boundary_ir(veneers: Vec<str>, exposures: Vec<str>) -> str fails { blood.dev.Fallback } {
+    let ir: str = "source_filename = \"blood_layer1_boundary\"\n"
+    if veneers.len() > 0u64 {
+        ir.push("module asm \".text\"\n")
+        for raw in veneers {
+            if !layer1_sym_ok(raw) { fail decline("invalid layer 1 veneer symbol") }
+            let pub_name = veneer_name(raw)
+            ir.push("module asm \".globl $pub_name\"\n")
+            ir.push("module asm \".type $pub_name,@function\"\n")
+            ir.push("module asm \"$pub_name: jmp \\22$raw\\22\"\n")
+            ir.push("module asm \".size $pub_name,.-$pub_name\"\n")
+        }
+    }
+    for raw in exposures {
+        if !layer1_sym_ok(raw) { fail decline("invalid layer 1 exposure symbol") }
+        ir.push("@$raw = external global i8\n@${exposure(raw)} = constant ptr @$raw, align 8\n")
+    }
+    ir
+}
+
+priv fn layer1_link_args_raw(lld_flag: Option<str>, soname: str, objects: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "-shared",
+        "-Wl,-soname,$soname",
+        "-Wl,--build-id=none",
+        "-Wl,-Bsymbolic",
+        "-Wl,-z,defs",
+        "-Wl,-z,noexecstack",
+    ]
+    if lld_flag is .Some(flag) && flag != "" { args.push(flag.clone()) }
+    for path in objects { args.push(path.clone()) }
+    args.push("-lm")
+    args.push("-ldl")
+    args.push("-pthread")
+    args
+}
+
+/// Link argv for the decoupled Layer 1 shared library with its digest-bound `DT_SONAME`
+/// (`libblood_rt_dev-<digest>.so`).
+pub fn layer1_link_args(lld_flag: Option<str>, digest: blood.Hash, objects: Vec<str>) -> Vec<str> fails { blood.dev.Fallback } {
+    if digest == blood.zero_hash() { fail decline("zero layer 1 soname digest") }
+    layer1_link_args_raw(lld_flag, layer1_so_name(digest), objects)
+}
+
+priv fn write_file_mode_atomic(path: str, bytes: [u8], mode: u32) needs { std.os.Libc, std.sys.Fs } fails { blood.dev.Fallback } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce.tmp"
+    let fd = std.sys.Fs.open(temp, .CreateNew) ?? fail decline("create $path")
+    let wrote = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let chmod_ok = wrote && try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+    let synced = chmod_ok && try { std.os.sync(fd)?; true } catch { std.os.Errno { .. } => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !synced || !closed || (try std.sys.Fs.rename(temp, path)) is .Err {
+        std.sys.Fs.remove(temp) ?? ()
+        fail decline("publish $path")
+    }
+}
+
+fn read_regular_fd_bounded(fd: std.os.Fd, label: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let st = fd.fstat() ?? fail decline("stat $label")
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x8000u16 { fail decline("not a regular file: $label") }
+    let size_i = std.sys.stat_size(st)
+    if size_i <= 0 || size_i.to_u64() > limit { fail decline("file size out of bounds: $label") }
+    let size = size_i.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let buf = std.bytes.Bytes.zeroed(65536u64)
+    let raw = fd.borrow().raw_fd()
+    loop {
+        let chunk = buf.slice_mut(0u64, 65536u64)
+        let n = std.sys.read_raw(raw, mut chunk) ?? fail decline("read $label")
+        if n == 0u64 { break }
+        if out.len() + n > size { fail decline("file grew during read: $label") }
+        out.push_bytes(buf.view_of()[0u64..n])
+    }
+    if out.len() != size { fail decline("short read: $label") }
+    out
+}
+
+/// Validate an ELF64 x86-64 shared object's dynamic table through `binfmt.dynamic_info`.
+priv fn parse_elf64_dyn_layer1(bytes: [u8], file: binfmt.Elf64File) -> Option<binfmt.DynamicInfo> {
+    if file.ehdr.e_type != binfmt.ET_DYN || file.ehdr.e_machine != binfmt.EM_X86_64 { return .None }
+    binfmt.dynamic_info(bytes, file)
+}
+
+/// Extract and validate the digest-bound `DT_SONAME` (`libblood_rt_dev-<digest>.so`) of an
+/// ELF64 x86-64 shared object.
+pub fn elf64_layer1_soname(bytes: [u8]) -> Option<str> {
+    let file = binfmt.parse_elf64(bytes)?
+    let info = parse_elf64_dyn_layer1(bytes, file)?
+    let soname = info.soname?
+    if layer1_so_name_digest(soname) is .None { return .None }
+    .Some(soname)
+}
+
+/// Inspect a verified provider ELF64 before `dlopen`. Monolithic providers return `None`.
+/// Thin shims must carry `@blood_dev_layer1_binding` and list exactly one matching `DT_NEEDED`
+/// `libblood_rt_dev-<digest>.so`; any unbound or generic `libblood_rt_dev*` dependency fails.
+fn provider_elf_layer1_binding(bytes: [u8]) -> Option<Layer1Binding> fails { blood.dev.Fallback } {
+    let file = binfmt.parse_elf64(bytes) ?? fail decline("provider is not a valid ELF64")
+    let info = parse_elf64_dyn_layer1(bytes, file) ?? fail decline("provider has invalid ELF64 dynamic table")
+    let l1_needed: Vec<str> = []
+    for name in info.needed {
+        if is_layer1_so_ref(name) { l1_needed.push(name.clone()) }
+    }
+    match binfmt.elf64_find_symbol(bytes, file, LAYER1_BINDING_SYMBOL) {
+        .None => {
+            if l1_needed.len() != 0u64 {
+                fail decline("provider links Layer 1 without verified binding")
+            }
+            .None
+        }
+        .Some(at) => {
+            if l1_needed.len() != 1u64 {
+                fail decline("thin shim must link exactly one Layer 1 library")
+            }
+            if at.size == 0u64 || at.size > LAYER1_BINDING_MAX_BYTES || at.file_offset > bytes.len || at.size > bytes.len - at.file_offset {
+                fail decline("invalid embedded Layer 1 binding bounds")
+            }
+            let raw = bytes[at.file_offset..(at.file_offset + at.size)]
+            let decoded = blood.dev.decode<Layer1Binding>(raw)?
+            let binding = normalize_layer1_binding(decoded) ?? fail decline("invalid embedded Layer 1 binding")
+            if l1_needed[0u64] != binding.lib_name {
+                fail decline("shim DT_NEEDED does not match embedded Layer 1 binding")
+            }
+            .Some(binding)
+        }
+    }
+}
+
+/// Atomically publish a Layer 1 shared library under its verified digest-bound `DT_SONAME`
+/// (`libblood_rt_dev-<digest>.so`, mode `0755`) and `exports.pack` (mode `0644`) into `dir`,
+/// storing `lib_name` and the verified `FILE_DOMAIN` BLAKE3 digest in the returned manifest.
+pub fn publish_layer1_dir(dir: str, so_path: str, move manifest: blood.dev.Layer1Exports) -> blood.dev.Layer1Exports needs { std.os.Libc, std.sys.Fs } fails { blood.dev.Fallback } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let so_fd: std.os.Fd = std.os.open(so_path, flags, 0u32) ?? fail decline("open $so_path")
+    let so_bytes: Vec<u8> = {
+        defer std.os.close_quiet(move so_fd)
+        read_regular_fd_bounded(so_fd, so_path, blood.dev.LAYER1_MAX_LIB_BYTES)?
+    }
+    let soname = elf64_layer1_soname(so_bytes.view_of()) ?? fail decline("layer 1 library missing digest-bound DT_SONAME")
+    let lib_digest = blood.digest(FILE_DOMAIN, so_bytes.view_of())
+    if lib_digest == blood.zero_hash() { fail decline("zero layer 1 library digest") }
+    manifest.format_version = 1u8
+    manifest.lib_name = soname.clone()
+    manifest.lib_digest = lib_digest
+    let exp_bytes = blood.dev.layer1_encode_exports(manifest)
+    if exp_bytes.len() > blood.dev.LAYER1_EXPORTS_LIMIT {
+        fail decline("layer 1 manifest exceeds limit")
+    }
+    let clean = blood.dev.strip_trailing_slashes(dir)
+    write_file_mode_atomic("$clean/$soname", so_bytes.view_of(), LAUNCHER_MODE)?
+    write_file_mode_atomic("$clean/${blood.dev.LAYER1_EXPORTS_NAME}", exp_bytes.view_of(), LAYER1_MANIFEST_MODE)?
+    let dfd: std.os.DirFd = std.os.DirFd.open_dir_nofollow(clean) ?? fail decline("open layer 1 dir for sync")
+    defer std.os.DirFd.close_quiet(move dfd)
+    std.os.DirFd.sync(dfd) ?? fail decline("sync layer 1 dir")
+    manifest
+}
+
+priv fn check_layer1_dir_fd(dfd: std.os.DirFd, require_private: bool) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if require_private {
+        blood.dev.verify_private_dir_fd(dfd)?
+        return
+    }
+    let st = dfd.borrow().fstat() ?? fail decline("stat layer 1 dir")
+    if (std.sys.stat_mode(st) & 0xf000u16) != 0x4000u16 { fail decline("layer 1 path is not a dir") }
+}
+
+/// Open and verify a Layer 1 directory through a pinned `O_NOFOLLOW` directory descriptor. When
+/// `require_private` is `false` (for example a sealed `0755`/`0555` bundled `std-store`), skips
+/// the `0700` owner check.
+fn open_layer1_dir_checked(dir: str, require_private: bool) -> std.os.DirFd needs { std.os.Libc } fails { blood.dev.Fallback } {
+    if require_private {
+        return blood.dev.open_private_dir(dir)?
+    }
+    let leaf = blood.dev.strip_trailing_slashes(dir)
+    let opened = std.os.DirFd.open_dir_nofollow(leaf) ?? fail decline("open layer 1 dir")
+    errdefer std.os.DirFd.close_quiet(move opened)
+    check_layer1_dir_fd(opened, false)?
+    opened
+}
+
+priv fn verified_layer1_file_output_digest_at(dfd: std.os.DirFd, dir: str, name: str, max_bytes: u64, want_domain: str, want_digest: blood.Hash, require_private: bool, out_domain: str) -> Option<blood.Hash> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let fd: std.os.Fd = blood.dev.open_regular_at(dfd, name, require_private)?
+    defer std.os.close_quiet(move fd)
+    verified_fd_output_digest(fd, "$dir/$name", max_bytes, false, want_domain, want_digest, out_domain)?
+}
+
+priv fn read_verified_layer1_exports_at(dfd: std.os.DirFd, dir: str, want_exports_digest: Option<blood.Hash>, require_private: bool) -> Option<(Vec<u8>, blood.dev.Layer1Exports)> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let exp_fd: std.os.Fd = blood.dev.open_regular_at(dfd, blood.dev.LAYER1_EXPORTS_NAME, require_private)?
+    let exp_bytes: Vec<u8> = {
+        defer std.os.close_quiet(move exp_fd)
+        read_regular_fd_bounded(exp_fd, "$dir/${blood.dev.LAYER1_EXPORTS_NAME}", blood.dev.LAYER1_EXPORTS_LIMIT)?
+    }
+    if want_exports_digest is .Some(want) {
+        if blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, exp_bytes.view_of()) != want { return .None }
+    }
+    let manifest = blood.dev.layer1_decode_exports(exp_bytes.view_of()) ?? return .None
+    if !layer1_target_ok(manifest.target) || layer1_so_name_digest(manifest.lib_name) is .None || manifest.lib_digest == blood.zero_hash() || manifest.key == blood.zero_hash() || manifest.symbols.len() == 0u64 {
+        return .None
+    }
+    .Some((exp_bytes, manifest))
+}
+
+/// Open `dir/exports.pack` via pinned `O_NOFOLLOW | O_NONBLOCK`, verify its optional
+/// `LAYER1_EXPORTS_DOMAIN` digest and that it decodes to a valid manifest naming `want_lib_name`,
+/// and return its `out_domain` digest from the same descriptor.
+pub fn verified_layer1_exports_output_digest(dir: str, want_exports_digest: Option<blood.Hash>, want_lib_name: str, require_private: bool, out_domain: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    if layer1_so_name_digest(want_lib_name) is .None { return .None }
+    try {
+        let dfd: std.os.DirFd = open_layer1_dir_checked(dir, require_private)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let (exp_bytes, manifest) = read_verified_layer1_exports_at(dfd, dir, want_exports_digest, require_private)? ?? return .None
+        if manifest.lib_name != want_lib_name { return .None }
+        .Some(blood.digest(out_domain, exp_bytes.view_of()))
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+/// Open both `dir/exports.pack` and `dir/lib_name` (digest-bound `libblood_rt_dev-<digest>.so`)
+/// with `O_NOFOLLOW | O_NONBLOCK` through one pinned `O_NOFOLLOW` directory descriptor, read and decode
+/// `exports.pack` once (verifying `want_exports_digest`, `lib_name`, and optional
+/// `want_lib_digest`), verify `dir/lib_name` against `manifest.lib_digest` under `FILE_DOMAIN`,
+/// and return `(manifest, lib_out_digest, exports_out_digest)` under `out_domain`.
+pub fn read_verified_layer1_binding_output(dir: str, lib_name: str, want_lib_digest: Option<blood.Hash>, want_exports_digest: blood.Hash, require_private: bool, out_domain: str) -> Option<(blood.dev.Layer1Exports, blood.Hash, blood.Hash)> needs { std.os.Libc } {
+    if layer1_so_name_digest(lib_name) is .None || want_exports_digest == blood.zero_hash() {
+        return .None
+    }
+    if want_lib_digest is .Some(want_lib) && want_lib == blood.zero_hash() {
+        return .None
+    }
+    try {
+        let dfd: std.os.DirFd = open_layer1_dir_checked(dir, require_private)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let (exp_bytes, manifest) = read_verified_layer1_exports_at(dfd, dir, .Some(want_exports_digest), require_private)? ?? return .None
+        if manifest.lib_name != lib_name { return .None }
+        if want_lib_digest is .Some(want_lib) && manifest.lib_digest != want_lib { return .None }
+        let lib_out = verified_layer1_file_output_digest_at(dfd, dir, lib_name, blood.dev.LAYER1_MAX_LIB_BYTES, FILE_DOMAIN, manifest.lib_digest, require_private, out_domain)? ?? return .None
+        .Some((manifest, lib_out, blood.digest(out_domain, exp_bytes.view_of())))
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+/// Open both `dir/lib_name` (digest-bound `libblood_rt_dev-<digest>.so`) and `dir/exports.pack`
+/// with `O_NOFOLLOW | O_NONBLOCK` through one pinned `O_NOFOLLOW` directory descriptor, verify both digests (and
+/// that `exports.pack` decodes cleanly to `(lib_name, want_lib_digest)`), and return their
+/// `(lib_out_digest, exports_out_digest)` under `out_domain`.
+pub fn verified_layer1_binding_output_digests(dir: str, lib_name: str, want_lib_digest: blood.Hash, want_exports_digest: blood.Hash, require_private: bool, out_domain: str) -> Option<(blood.Hash, blood.Hash)> needs { std.os.Libc } {
+    let (_, lib_out, exp_out) = read_verified_layer1_binding_output(
+        dir, lib_name, .Some(want_lib_digest), want_exports_digest, require_private, out_domain,
+    )?
+    .Some((lib_out, exp_out))
+}
+
+priv fn read_verified_layer1_dir_checked(dfd: std.os.DirFd, dir: str, want_exports_digest: Option<blood.Hash>, require_private: bool) -> Option<blood.dev.Layer1Exports> needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (_, manifest) = read_verified_layer1_exports_at(dfd, dir, want_exports_digest, require_private)? ?? return .None
+    let lib_fd: std.os.Fd = blood.dev.open_regular_at(dfd, manifest.lib_name, require_private)?
+    let so_bytes: Vec<u8> = {
+        defer std.os.close_quiet(move lib_fd)
+        read_regular_fd_bounded(lib_fd, "$dir/${manifest.lib_name}", blood.dev.LAYER1_MAX_LIB_BYTES)?
+    }
+    if blood.digest(FILE_DOMAIN, so_bytes.view_of()) != manifest.lib_digest { return .None }
+    if elf64_layer1_soname(so_bytes.view_of()) != .Some(manifest.lib_name.clone()) { return .None }
+    .Some(manifest)
+}
+
+/// Verify `exports.pack` and its digest-bound shared library directly beneath a pinned directory
+/// descriptor (`dfd`) without reopening `dir` by string path. `dir` is used only in diagnostics.
+/// Callers must pass a descriptor opened without following symlinks.
+pub fn read_verified_layer1_dir_at(dfd: std.os.DirFd, dir: str, want_exports_digest: Option<blood.Hash>, require_private: bool) -> Option<blood.dev.Layer1Exports> needs { std.os.Libc } {
+    try {
+        check_layer1_dir_fd(dfd, require_private)?
+        read_verified_layer1_dir_checked(dfd, dir, want_exports_digest, require_private)?
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+pub fn read_verified_layer1_dir(dir: str, want_exports_digest: Option<blood.Hash>, require_private: bool) -> Option<blood.dev.Layer1Exports> needs { std.os.Libc } {
+    try {
+        let dfd: std.os.DirFd = open_layer1_dir_checked(dir, require_private)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        read_verified_layer1_dir_checked(dfd, dir, want_exports_digest, require_private)?
+    } catch { blood.dev.Fallback { .. } => .None }
+}

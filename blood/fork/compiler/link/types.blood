@@ -1,0 +1,905 @@
+namespace blood.link;
+
+/// Policy governing `blood.TyNode -> compiler.BirTypeNode` translation across compact
+/// ABI/nominal slicing and unit planning: `PlanCore` reads a unit's own Cfg types through
+/// `ty_map`, and `PlanForeign` lays out a nominal's fields from its sig pool, interning each
+/// named type through `plan_nominal`.
+@derive(Copy)
+pub enum TypeMode { Compact, PlanCore, PlanForeign }
+
+/// Outcome of laying out nominals for a unit: either complete validated layout tables or
+/// deferred to full link (never half-populated and wiped).
+pub enum LayoutState {
+    Complete { structs: Vec<compiler.BirStructDef>, struct_order: Vec<u32>, enums: Vec<compiler.BirEnumDef>, enum_order: Vec<u32> }
+    DeferredToLink
+}
+
+@derive(Copy)
+pub enum PlanRole { Code, Layout }
+
+pub struct PlanNomUse { def: u32, args: Vec<u32> }
+
+/// A unit plan's nominal ids (`plan_nominal`): `by_hash` heads a chain through `entries`/`next`
+/// per def and type-argument hash, and `zero_arg` holds each non-generic def's interned type.
+struct PlanNomCache {
+    by_hash: Map<u64, u32> = Map.new<u64, u32>(), entries: Vec<u32> = [], next: Vec<Option<u32>> = [],
+    zero_arg: Map<blood.Hash, u32> = Map.new<blood.Hash, u32>(), queued: Set<u32> = Set.new<u32>(),
+}
+
+pub struct PlanTyState {
+    refs: Vec<blood.UnitRef> = []
+    mod_refs: Vec<compiler.BirRef> = []
+    /// Ref ids by plan_ref_key, so interning a ref compares only inside its own bucket.
+    ref_index: Map<u64, Vec<u32>> = Map.new<u64, Vec<u32>>()
+    pending: Vec<PlanNomUse> = []
+    laid: Set<u32> = Set.new<u32>()
+    has_linear: bool = false
+    linear_defs: Set<u32> = Set.new<u32>()
+    ty_map: Vec<u32> = []
+    used_tys: Vec<bool> = []
+    nom: PlanNomCache = PlanNomCache {}
+    /// `TypeMode.PlanForeign` memo by node of the pool being read; a refined base swaps in a
+    /// fresh memo for its own pool and restores the caller's afterwards.
+    priv foreign_memo: Vec<PlanForeignMemo> = []
+    /// Whether the `PlanForeign` subtree being translated reaches a `View`, `Fn` or `Closure`.
+    foreign_impure: bool = false
+    priv foreign_height: u32 = 0
+    priv foreign_alias_height: u32 = 0
+    priv foreign_call_depth: u32 = 0
+    priv foreign_call_height: u32 = 0
+    /// Deduplicated planning `BirEnumDef` rows materialized for `UnitRef.CallbackResult`.
+    cb_enums: Vec<compiler.BirEnumDef> = []
+    cb_enum_defs: Set<u32> = Set.new<u32>()
+    /// Depth/size-stop policy for the nominal currently being laid out (`NominalDepth` for generic
+    /// instantiations with non-empty type args, `BadIndex` for concrete rows and `PlanCore`).
+    priv depth_stop: LinkStop = .BadIndex
+    priv refined_visiting: Set<u64> = Set.new<u64>()
+    /// Completed pure 0-arg refined-alias translations keyed by alias row so refined-alias DAGs
+    /// stay linear and preserve order-independent depth, active-alias, and call-depth bounds.
+    priv refined_memo: Map<u64, RefinedMemo> = Map.new<u64, RefinedMemo>()
+    priv layout_budget: ExpandBudget = ExpandBudget {}
+    priv cyclic_frontier_defs: Set<u32> = Set.new<u32>()
+    priv scan_queued: u64 = 0
+    /// Shortest resolved `SlotPath` observed per `env` row so mutual recursion keeps paths flat.
+    priv row_paths: Map<u32, blood.SlotPath> = Map.new<u32, blood.SlotPath>()
+}
+
+/// Optional scope/substitution parameters for `cx_translate`.
+pub struct TypeSubst {
+    row: u64 = 0
+    prefix: blood.SlotPath = blood.SlotPath { slots: [] }
+    param_bir: Vec<u32> = []
+    param_trees: Vec<blood.TyTree> = []
+    priv param_heights: Vec<u32> = []
+}
+
+/// Cached pure 0-arg refined-alias translation for `TypeMode.PlanForeign`.
+@derive(Copy)
+priv struct RefinedMemo {
+    priv ty: u32, priv height: u32, priv alias_height: u32, priv call_height: u32,
+}
+
+/// Per-node memo entry for `TypeMode.PlanForeign` DAG lowering and cycle detection.
+@derive(Copy, Eq)
+priv enum PlanForeignMemo {
+    Empty
+    Visiting
+    Done { ty: u32, height: u32, alias_height: u32, call_height: u32 }
+}
+
+/// Per-`(row, idx)` completed memo entry for `TypeMode.Compact` DAG lowering; active
+/// ancestors are tracked in [[CallbackCache]]'s `active_nodes` stack.
+@derive(Copy)
+priv struct CompactMemo {
+    ty: u32
+    height: u32
+}
+
+/// Cached canonical `CallbackResult` identity and return-type subtree height for one forwarding
+/// closure node `(row, idx)`, shared across scratch contexts so nested forwarding-closure DAGs
+/// stay linear and preserve exact `MAX_TYPE_DEPTH`.
+@derive(Copy)
+priv enum CallbackCache.Entry {
+    Visiting
+    Done { cb_id: LayoutId, ret_height: u32 }
+}
+
+priv struct CallbackCache {
+    priv entries: Map<(u64, u64), CallbackCache.Entry> = Map.new<(u64, u64), CallbackCache.Entry>()
+    priv layouts: Vec<NominalLayout> = []
+    /// Active `(row, idx)` nodes on the current LIFO traversal stack (bounded by
+    /// `MAX_TYPE_DEPTH`), shared across callback scratch contexts so cycles through forwarding
+    /// closures report `BadIndex` even at exact depth 64.
+    priv active_nodes: Vec<(u64, u64)> = []
+}
+
+/// Single `TyNode -> BirTypeNode` translator context shared by `types`, `prepare`, `nominal`, and `plan_unit`.
+pub struct TypeCx {
+    types: Vec<compiler.BirTypeNode> = []
+    index: compiler.TableIndex = compiler.TableIndex.new()
+    layout_defs: Vec<LayoutId> = []
+    layout_map: Map<LayoutId, u32> = Map.new<LayoutId, u32>()
+    plan: PlanTyState = PlanTyState {}
+    /// Synthetic `CallbackResult` layouts materialized in `TypeMode.Compact` when explicitly
+    /// collected via [[cx_sig_type_with_cbs_named]] or `cx_compact_callback_result` with `collect_cb` set to `true`.
+    cb_layouts: Vec<NominalLayout> = []
+    /// Memoized `(row, idx)` translations for `TypeMode.Compact` within the active top-level
+    /// source pool (cleared at `depth == 0` so distinct pools sharing a `TypeCx` never collide).
+    priv compact_memo: Map<(u64, u64), CompactMemo> = Map.new<(u64, u64), CompactMemo>()
+    priv compact_height: u32 = 0
+    priv cb_cache: CallbackCache = CallbackCache {}
+    /// True inside [[cx_compact_callback_result]]'s temporary scratch context, which discards its
+    /// own `cb_layouts` and transfers discovered callback layouts back through `cb_cache.layouts`.
+    priv in_cb_scratch: bool = false
+    /// Depth-stop policy latched from the originating top-level row (`depth == 0`) so traversing
+    /// into a pre-existing refined alias row keeps the caller's generic depth policy.
+    priv root_depth_stop: LinkStop = .BadIndex
+}
+
+pub fn cx_layouts() -> TypeCx { TypeCx {} }
+
+pub fn cx_intern_layout(mut cx: TypeCx, id: LayoutId) -> u32 {
+    let n = cx.layout_defs.len()
+    if n < 8 && cx.layout_map.len() == 0 { for i in 0..n { if std.Eq.eq(cx.layout_defs[i], id) { return i.to_u32() } }; cx.layout_defs.push(id); return n.to_u32() }
+    if cx.layout_map.len() == 0 { for i in 0..n { cx.layout_map.insert(cx.layout_defs[i], i.to_u32()) } }
+    if (try cx.layout_map.get(id)).ok() is .Some(value) { return value }
+    let idx = n.to_u32(); cx.layout_map.insert(id, idx); cx.layout_defs.push(id); idx
+}
+
+pub fn cx_intern_compact(mut cx: TypeCx, move node: compiler.BirTypeNode) -> u32 {
+    let n = cx.types.len()
+    if n < 8 { for i in 0..n { if std.Eq.eq(cx.types[i], node) { return i.to_u32() } }; cx.types.push(move node); return n.to_u32() }
+    cx.index.intern<compiler.BirTypeNode>(mut cx.types, move node).to_u32()
+}
+
+/// The BIR scalar for a source `Int` or `Float` node (matches `blood.codec.SCALARS`).
+pub fn bir_scalar_of(t: blood.TyNode) -> Option<compiler.BirScalar> {
+    match t {
+        blood.TyNode.Int { signed: false, bits } => match bits { 8 => Option.Some(compiler.BirScalar.U8), 16 => Option.Some(compiler.BirScalar.U16), 32 => Option.Some(compiler.BirScalar.U32), 64 => Option.Some(compiler.BirScalar.U64), _ => Option.None }
+        blood.TyNode.Int { signed: true, bits } => match bits { 8 => Option.Some(compiler.BirScalar.I8), 16 => Option.Some(compiler.BirScalar.I16), 32 => Option.Some(compiler.BirScalar.I32), 64 => Option.Some(compiler.BirScalar.I64), _ => Option.None }
+        blood.TyNode.Float { bits } => match bits { 16 => Option.Some(compiler.BirScalar.F16), 32 => Option.Some(compiler.BirScalar.F32), 64 => Option.Some(compiler.BirScalar.F64), _ => Option.None }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Str | blood.TyNode.Named
+        | blood.TyNode.Param | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple
+        | blood.TyNode.Simd | blood.TyNode.Buf | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.View
+        | blood.TyNode.Mut | blood.TyNode.Variant | blood.TyNode.Infer => Option.None
+    }
+}
+
+pub fn bir_scalar_strict(t: blood.TyNode) -> compiler.BirScalar fails { blood.Unsupported } {
+    bir_scalar_of(t) ?? fail link_stop(if t is blood.TyNode.Float { LinkStop.UnsupportedFloatWidth } else { LinkStop.UnsupportedIntWidth })
+}
+
+priv fn concrete_nominal_identity(at: u64, src: blood.Types, args: Vec<blood.TyId>, row: u64, env: blood.Sigs) -> blood.Hash fails { blood.Unsupported } {
+    if args.len() == 0 {
+        if at >= env.defs.len() || { let sig = env.sig_view(at); sig.generics.len() != 0 } { fail link_stop(LinkStop.GenericInConcrete) }
+        check_subjects(env)?
+        return env.defs[at]
+    }
+    inst_hash_canonical(nominal_key_at(src, args, row, at, env)?)
+}
+
+/// Reuses a generic `TyNode.Named` identity resolved during Pass 1 for `(row, idx)` when present,
+/// falling back to [[concrete_nominal_identity]] otherwise.
+priv fn concrete_nominal_identity_cached(at: u64, src: blood.Types, args: Vec<blood.TyId>, row: u64, idx: u64, named_ids: Map<(u64, u64), blood.Hash>, env: blood.Sigs) -> blood.Hash fails { blood.Unsupported } {
+    if args.len() > 0 && named_ids.lookup((row, idx)) is .Some(id) { return id }
+    concrete_nominal_identity(at, src, args, row, env)?
+}
+
+priv fn cx_intern(mode: TypeMode, move node: compiler.BirTypeNode, mut cx: TypeCx) -> u32 {
+    if mode is TypeMode.Compact {
+        cx_intern_compact(mut cx, move node)
+    } else {
+        intern_node_owned(move node, mut cx.types, mut cx.index)
+    }
+}
+
+priv const MAX_TYPE_DEPTH: u32 = 64
+
+/// Resolved concrete `TyNode.Named` target in a signature pool (shared by `TypeMode.Compact`
+/// and [[nominal_closure_stamp]]; `module_type` reaches it through [[cx_sig_type]]).
+@derive(Copy)
+priv enum CompactNamed {
+    Refined { at: u64, base: blood.TyId }
+    Struct { identity: blood.Hash }
+    Enum { identity: blood.Hash }
+}
+
+priv fn resolve_compact_named(row: u64, slot: blood.SlotPath, src: blood.Types, args: Vec<blood.TyId>, idx: u64, named_ids: Map<(u64, u64), blood.Hash>, env: blood.Sigs) -> CompactNamed fails { blood.Unsupported } {
+    let at = nominal_target(row, slot, env)?
+    let sig = env.sig_view(at)
+    match sig.node {
+        blood.SigNode.Refined { base } => {
+            if args.len() != 0 || sig.generics.len() != 0 { fail link_stop(LinkStop.GenericInConcrete) }
+            .Refined { at, base }
+        }
+        blood.SigNode.Struct => .Struct { identity: concrete_nominal_identity_cached(at, src, args, row, idx, named_ids, env)? }
+        blood.SigNode.Enum => .Enum { identity: concrete_nominal_identity_cached(at, src, args, row, idx, named_ids, env)? }
+        blood.SigNode.Fn | blood.SigNode.Const | blood.SigNode.Test | blood.SigNode.Service
+        | blood.SigNode.Layer | blood.SigNode.Trait | blood.SigNode.Impl | blood.SigNode.Bundle => fail link_stop(LinkStop.BadNominal)
+    }
+}
+
+/// Validated lane of a `TyNode.Simd` (`bool` lowers to a BIR `Array`; integer/float lowers to a
+/// scalar `Simd` lane).
+@derive(Copy)
+priv enum SimdLane {
+    Bool
+    Scalar { scalar: compiler.BirScalar }
+}
+
+priv fn resolve_simd_lane(src: blood.Types, lane: blood.TyId) -> SimdLane fails { blood.Unsupported } {
+    let li = blood.Ordinal.index(lane)
+    if li >= src.nodes.len() { fail link_stop(LinkStop.BadIndex) }
+    match src.nodes[li] {
+        blood.TyNode.Bool => .Bool
+        blood.TyNode.Int | blood.TyNode.Float => .Scalar { scalar: bir_scalar_strict(src.nodes[li])? }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Str | blood.TyNode.Named | blood.TyNode.Param
+        | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Buf
+        | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+        | blood.TyNode.Infer => fail link_stop(LinkStop.UnsupportedType)
+    }
+}
+
+/// Per-node admissibility and lowered [[BirNodeKind]] for a concrete signature `blood.TyNode`
+/// (excluding `Named`, handled by [[resolve_compact_named]], and `PlanCore`-only collapses).
+/// Shared by `cx_translate_node` and [[nominal_scan_type]]; exhaustive
+/// without a wildcard so adding a `TyNode` or changing a refusal updates every walker at once.
+@inline
+priv fn compact_ty_kind(t: blood.TyNode) -> BirNodeKind fails { blood.Unsupported } {
+    match t {
+        blood.TyNode.Unit => .Unit
+        blood.TyNode.Bool => .Bool
+        blood.TyNode.Str => .Str
+        blood.TyNode.Int { .. } | blood.TyNode.Float { .. } => .Scalar
+        blood.TyNode.Array { .. } => .Array
+        blood.TyNode.Tuple { .. } => .Tuple
+        blood.TyNode.Slice { .. } => .Slice
+        blood.TyNode.View { .. } => .View
+        blood.TyNode.Buf { .. } => .Buf
+        blood.TyNode.Simd { .. } => .Simd
+        blood.TyNode.Fn { .. } => .Fn
+        blood.TyNode.Closure { .. } => .Closure
+        blood.TyNode.Param { .. } => fail link_stop(LinkStop.GenericInConcrete)
+        blood.TyNode.Named { .. } | blood.TyNode.Never | blood.TyNode.Mut { .. }
+        | blood.TyNode.Variant { .. } | blood.TyNode.Infer { .. } => fail link_stop(LinkStop.UnsupportedType)
+    }
+}
+
+priv fn cx_child(mode: TypeMode, env: blood.Sigs, src: blood.Types, id: blood.TyId, subst: TypeSubst, mut cx: TypeCx, depth: u32, collect_cb: bool, named_ids: Map<(u64, u64), blood.Hash>) -> u32 fails { blood.Unsupported, NotFound } {
+    let idx = blood.Ordinal.index(id)
+    if mode is TypeMode.PlanCore {
+        if idx >= cx.plan.ty_map.len() { fail link_stop(LinkStop.BadIndex) }
+        return cx.plan.ty_map[idx]
+    }
+    cx_translate_inner(mode, env, src, id, subst, mut cx, depth + 1, collect_cb, named_ids)?
+}
+
+/// Read-only translation inputs shared between `cx_translate_node` and `cx_named`.
+@derive(Copy)
+priv struct CxNamedCtx {
+    priv mode: TypeMode
+    priv env: view blood.Sigs
+    priv src: view blood.Types
+    priv subst: view TypeSubst
+    priv depth: u32
+    priv collect_cb: bool
+    priv named_ids: view Map<(u64, u64), blood.Hash>
+}
+
+priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<blood.TyId>, mut cx: TypeCx) -> u32 fails { blood.Unsupported, NotFound } {
+    match ctx.mode {
+        TypeMode.PlanCore => fail link_stop(LinkStop.UnsupportedType)
+        .PlanForeign => {
+            let raw_path = if ctx.subst.prefix.slots.len() == 0 && (!ctx.subst.prefix.forwarded || slot.forwarded) {
+                slot
+            } else if slot.slots.len() == 0 && (!slot.forwarded || ctx.subst.prefix.forwarded) {
+                ctx.subst.prefix
+            } else {
+                blood.check.sig_prefix_path(ctx.subst.prefix, slot)
+            }
+            let target_row_opt = blood.row_at(ctx.env, raw_path)
+            let target_path = match target_row_opt {
+                .Some(tr) if tr.to_u64() < ctx.env.sig_count() => plan_short_path(mut cx.plan.row_paths, tr, raw_path)
+                _ => raw_path
+            }
+            // Detach and depth-bound `trees` before descending into `args` so an acyclic deep
+            // `A<A<...>>` chain cannot recurse past `MAX_TYPE_DEPTH`. Arguments of a `Named`
+            // nominal describe its own independent key, not nested storage of the enclosing row:
+            // start each used arg at depth 0 and restore the enclosing height so `List<T>` with a
+            // 63-deep `T` agrees with compact lowering. Any generic instantiation (`args.len() > 0`)
+            // uses `NominalDepth` even from a concrete holder; `foreign_call_depth` stays
+            // cumulative across `Named` args and `Refined` hops (`CLOSE_TYPE_MAX_DEPTH`).
+            let saved_fh = cx.plan.foreign_height
+            let saved_ah = cx.plan.foreign_alias_height
+            let saved_ch = cx.plan.foreign_call_height
+            let saved_ds = cx.plan.depth_stop
+            let saved_impure = cx.plan.foreign_impure
+            let target_is_refined = match target_row_opt {
+                .Some(tr) if tr.to_u64() < ctx.env.sig_count() => ctx.env.sig_view(tr.to_u64()).node is .Refined
+                _ => false
+            }
+            if target_is_refined && args.len() != 0 { fail link_stop(.GenericInConcrete) }
+            if args.len() > 0 { cx.plan.depth_stop = .NominalDepth }
+            let trees: Vec<blood.TyTree> = Vec.with_capacity(args.len())
+            for x in args {
+                let detached = try {
+                    plan_detach_one_with_stop(ctx.src, x, ctx.subst.prefix, ctx.subst.param_trees, cx.plan.depth_stop)?
+                } catch {
+                    err => {
+                        cx.plan.depth_stop = saved_ds
+                        fail err
+                    }
+                }
+                trees.push(move detached)
+            }
+            let ids: Vec<u32> = Vec.with_capacity(args.len())
+            let max_ah = saved_ah
+            let max_ch = saved_ch
+            for ai in 0..args.len() {
+                let param_used = match target_row_opt {
+                    .Some(tr) if tr.to_u64() < ctx.env.sig_count() =>
+                        nominal_row_uses_param(ctx.env, tr, ai.to_u32(), mut cx.plan.layout_budget.param_used_cache)
+                    _ => true
+                }
+                let arg_ty = try {
+                    if param_used {
+                        cx.plan.foreign_height = 0
+                        cx.plan.foreign_alias_height = 0
+                        cx.plan.foreign_call_height = 0
+                        let ty = cx_translate_inner(ctx.mode, ctx.env, ctx.src, args[ai],
+                            ctx.subst, mut cx, 0, false, ctx.named_ids)?
+                        max_ah = std.num.max(max_ah, cx.plan.foreign_alias_height)
+                        max_ch = std.num.max(max_ch, cx.plan.foreign_call_height)
+                        ty
+                    } else {
+                        for pnode in trees[ai].types.nodes {
+                            if pnode is .Named { slot: pslot, .. } | .Variant { slot: pslot, .. } {
+                                let pr = blood.row_at(ctx.env, pslot) ?? fail NotFound {}
+                                if pr.to_u64() >= ctx.env.sig_count() { fail link_stop(.BadIndex) }
+                            }
+                        }
+                        cx_intern(ctx.mode, .Unit, mut cx)
+                    }
+                } catch {
+                    err => {
+                        cx.plan.foreign_height = saved_fh
+                        cx.plan.foreign_alias_height = saved_ah
+                        cx.plan.foreign_call_height = saved_ch
+                        cx.plan.depth_stop = saved_ds
+                        cx.plan.foreign_impure = saved_impure
+                        fail err
+                    }
+                }
+                ids.push(arg_ty)
+            }
+            cx.plan.foreign_height = saved_fh
+            cx.plan.foreign_alias_height = max_ah
+            cx.plan.foreign_call_height = max_ch
+            cx.plan.depth_stop = saved_ds
+            // A non-refined nominal interns a pure Struct/Enum BIR reference; argument impurity
+            // does not make the enclosing nominal reference impure.
+            if !target_is_refined { cx.plan.foreign_impure = saved_impure }
+            plan_nominal(mut cx, ctx.env, target_path, ids, trees, ctx.depth)?
+        }
+        TypeMode.Compact => match resolve_compact_named(ctx.subst.row, slot, ctx.src, args, idx, ctx.named_ids, ctx.env)? {
+            .Refined { at, base } => {
+                let sig = ctx.env.sig_view(at)
+                cx_translate_inner(ctx.mode, ctx.env, sig.types, base, TypeSubst { row: at }, mut cx, ctx.depth + 1, ctx.collect_cb, ctx.named_ids)?
+            }
+            .Struct { identity } => {
+                let def = cx_intern_layout(mut cx, layout_id_content(identity))
+                cx_intern(ctx.mode, compiler.BirTypeNode.Struct { def }, mut cx)
+            }
+            .Enum { identity } => {
+                let def = cx_intern_layout(mut cx, layout_id_content(identity))
+                cx_intern(ctx.mode, compiler.BirTypeNode.Enum { def }, mut cx)
+            }
+        }
+    }
+}
+
+/// Whether `row` in `env` was materialized from a generic nominal template.
+priv fn nominal_row_is_generic(env: blood.Sigs, row: u64) -> bool {
+    env.generic_rows.len() != 0 && env.generic_rows.contains(row.to_u32())
+}
+
+/// Depth/size-stop policy for signature `row`: generic nominal instantiations fail with
+/// `NominalDepth`, while concrete rows keep `BadIndex`.
+priv fn nominal_row_depth_stop(env: blood.Sigs, row: u64) -> LinkStop {
+    if nominal_row_is_generic(env, row) { .NominalDepth } else { .BadIndex }
+}
+
+priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id: blood.TyId, subst: TypeSubst, mut cx: TypeCx, depth: u32, collect_cb: bool, named_ids: Map<(u64, u64), blood.Hash>) -> u32 fails { blood.Unsupported, NotFound } {
+    let idx = blood.Ordinal.index(id)
+    if idx >= src.nodes.len() { fail link_stop(.BadIndex) }
+    if mode is .Compact && depth == 0 {
+        if cx.compact_memo.len() != 0 { cx.compact_memo.clear() }
+        if cx.cb_cache.entries.len() != 0 { cx.cb_cache.entries.clear() }
+        if cx.cb_cache.layouts.len() != 0 { cx.cb_cache.layouts.clear() }
+        if cx.cb_cache.active_nodes.len() != 0 { cx.cb_cache.active_nodes.clear() }
+        cx.compact_height = 0
+        cx.root_depth_stop = nominal_row_depth_stop(env, subst.row)
+    }
+    let depth_stop: LinkStop = if mode is .Compact {
+        cx.root_depth_stop
+    } else {
+        cx.plan.depth_stop
+    }
+    if mode is .Compact {
+        let memo_key = (subst.row, idx)
+        let cacheable = match src.nodes[idx] {
+            .Tuple | .Array | .Buf | .Slice | .View | .Mut | .Fn | .Closure | .Named => true
+            _ => false
+        }
+        if cacheable {
+            if cx.cb_cache.active_nodes.contains(memo_key) { fail link_stop(.BadIndex) }
+            if cx.compact_memo.len() != 0 && cx.compact_memo.lookup(memo_key) is .Some(hit) {
+                if depth >= MAX_TYPE_DEPTH || depth + hit.height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+                if hit.height + 1 > cx.compact_height { cx.compact_height = hit.height + 1 }
+                return hit.ty
+            }
+        }
+        if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+        let outer_h = cx.compact_height
+        cx.compact_height = 0
+        if cacheable {
+            cx.cb_cache.active_nodes.push(memo_key)
+        }
+        let ty = try {
+            cx_translate_node(mode, env, src, idx, subst, mut cx, depth, collect_cb, named_ids)?
+        } catch {
+            err => {
+                if cacheable {
+                    cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
+                }
+                cx.compact_height = outer_h
+                fail err
+            }
+        }
+        let my_h = cx.compact_height
+        if cacheable {
+            cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
+            // The next depth-0 Compact call clears compact_memo, so a root entry is never read.
+            if depth > 0 { cx.compact_memo.insert(memo_key, CompactMemo { ty, height: my_h }) }
+        }
+        cx.compact_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
+        return ty
+    }
+    if !(mode is .PlanForeign) {
+        if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+        return cx_translate_node(mode, env, src, idx, subst, mut cx, depth, collect_cb, named_ids)?
+    }
+    // A foreign layout memoizes each subtree `(ty, height)` by node of the sig pool being laid out,
+    // catching pool cycles via `Visiting`, preserving exact `MAX_TYPE_DEPTH` on revisits, and
+    // excluding subtrees that reach `View`, `Fn` or `Closure` (which intern fresh entries per use).
+    let cd = cx.plan.foreign_call_depth
+    let track_memo = idx < cx.plan.foreign_memo.len()
+    if track_memo {
+        match cx.plan.foreign_memo[idx] {
+            .Visiting => fail link_stop(.BadIndex)
+            .Done { ty: value, height, alias_height, call_height } => {
+                if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
+                if cx.plan.refined_visiting.len() + alias_height.to_u64() > MAX_TYPE_DEPTH.to_u64() {
+                    fail link_stop(cx.plan.depth_stop)
+                }
+                let over_call = cd >= CLOSE_TYPE_MAX_DEPTH
+                    || call_height >= CLOSE_TYPE_MAX_DEPTH - cd
+                if over_call {
+                    if cx.plan.depth_stop is .NominalDepth || cd >= CLOSE_TYPE_MAX_DEPTH {
+                        fail link_stop(cx.plan.depth_stop)
+                    }
+                } else {
+                    cx.plan.foreign_height = std.num.max(cx.plan.foreign_height, height + 1)
+                    let ah = std.num.max(cx.plan.foreign_alias_height, alias_height)
+                    cx.plan.foreign_alias_height = ah
+                    let ch = std.num.max(cx.plan.foreign_call_height, call_height + 1)
+                    cx.plan.foreign_call_height = ch
+                    return value
+                }
+            }
+            .Empty => ()
+        }
+    }
+    if depth >= MAX_TYPE_DEPTH || cd >= CLOSE_TYPE_MAX_DEPTH { fail link_stop(cx.plan.depth_stop) }
+    let outer = cx.plan.foreign_impure
+    let outer_h = cx.plan.foreign_height
+    let outer_ah = cx.plan.foreign_alias_height
+    let outer_ch = cx.plan.foreign_call_height
+    cx.plan.foreign_impure = false
+    cx.plan.foreign_height = 0
+    cx.plan.foreign_alias_height = 0
+    cx.plan.foreign_call_depth = cd + 1
+    cx.plan.foreign_call_height = 0
+    if track_memo { cx.plan.foreign_memo[idx] = .Visiting }
+    let ty = try { cx_translate_node(mode, env, src, idx, subst, mut cx, depth, false, named_ids)? } catch {
+        err => {
+            if track_memo { cx.plan.foreign_memo[idx] = .Empty }
+            cx.plan.foreign_impure = outer
+            cx.plan.foreign_height = outer_h
+            cx.plan.foreign_alias_height = outer_ah
+            cx.plan.foreign_call_depth = cd
+            cx.plan.foreign_call_height = outer_ch
+            fail err
+        }
+    }
+    let my_h = cx.plan.foreign_height
+    let my_ah = cx.plan.foreign_alias_height
+    let my_ch = cx.plan.foreign_call_height
+    let impure = cx.plan.foreign_impure || src.nodes[idx] is .View | .Fn | .Closure
+    cx.plan.foreign_impure = outer || impure
+    cx.plan.foreign_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
+    cx.plan.foreign_alias_height = if my_ah > outer_ah { my_ah } else { outer_ah }
+    cx.plan.foreign_call_depth = cd
+    cx.plan.foreign_call_height = if my_ch + 1 > outer_ch { my_ch + 1 } else { outer_ch }
+    if track_memo {
+        cx.plan.foreign_memo[idx] = if impure { .Empty }
+            else { .Done { ty, height: my_h, alias_height: my_ah, call_height: my_ch } }
+    }
+    if cx.types.len() > NOMINAL_EXPAND_LIMIT { fail link_stop(.NominalDepth) }
+    ty
+}
+
+priv fn cx_translate_cx(mode: TypeMode, env: blood.Sigs, src: blood.Types, id: blood.TyId, subst: TypeSubst, mut cx: TypeCx, depth: u32) -> u32 fails { blood.Unsupported, NotFound } {
+    let empty = Map.new<(u64, u64), blood.Hash>()
+    cx_translate_inner(mode, env, src, id, subst, mut cx, depth, false, empty)?
+}
+
+/// Lower a forwarding `TyNode.Closure` return type in an isolated scratch `TypeCx` so its payload
+/// does not enter the caller's `types` or `layout_defs`, caching the canonical `CallbackResult`
+/// identity and return-type height in `cb_cache` across scratch boundaries so nested forwarding
+/// callback DAGs stay linear and preserve exact `MAX_TYPE_DEPTH`.
+priv fn cx_compact_callback_result(
+    env: blood.Sigs,
+    src: blood.Types,
+    closure_idx: u64,
+    ret: blood.TyId,
+    subst: TypeSubst,
+    depth: u32,
+    collect_cb: bool,
+    named_ids: Map<(u64, u64), blood.Hash>,
+    root_depth_stop: LinkStop,
+    mut cb_cache: CallbackCache,
+) -> (LayoutId, u32) fails { blood.Unsupported } {
+    let key = (subst.row, closure_idx)
+    match cb_cache.entries.lookup(key) {
+        .Some(.Done { cb_id, ret_height }) => {
+            if depth + ret_height >= MAX_TYPE_DEPTH {
+                fail link_stop(root_depth_stop)
+            }
+            return (cb_id, ret_height)
+        }
+        .Some(.Visiting) => fail link_stop(.BadIndex)
+        .None => ()
+    }
+    cb_cache.entries.insert(key, .Visiting)
+    let scratch = cx_layouts()
+    scratch.in_cb_scratch = true
+    scratch.root_depth_stop = root_depth_stop
+    scratch.cb_cache = std.mem.replace<CallbackCache>(mut cb_cache, CallbackCache {})
+    let s_ret = try {
+        cx_translate_inner(.Compact, env, src, ret, subst, mut scratch, depth + 1, collect_cb, named_ids)?
+    } catch {
+        NotFound {} => {
+            cb_cache = move scratch.cb_cache
+            let _ = cb_cache.entries.remove(key)
+            fail link_stop(.BadIndex)
+        }
+        err => {
+            cb_cache = move scratch.cb_cache
+            let _ = cb_cache.entries.remove(key)
+            fail err
+        }
+    }
+    let ret_height = scratch.compact_height
+    let s_unit = cx_intern_compact(mut scratch, .Unit)
+    cb_cache = move scratch.cb_cache
+    let s_defs: Vec<Option<blood.Hash>> = [.Some(layout_id_hash(d)) for d in scratch.layout_defs]
+    let cb_nom = try {
+        callback_result_canonical(scratch.types, s_defs, [s_ret, s_unit])?
+    } catch {
+        err => {
+            let _ = cb_cache.entries.remove(key)
+            fail err
+        }
+    }
+    let cb_id = nominal_layout_id(cb_nom)
+    if collect_cb { cb_cache.layouts.push(move cb_nom) }
+    cb_cache.entries.insert(key, .Done { cb_id, ret_height })
+    (cb_id, ret_height)
+}
+
+/// Node `idx` of `src` (in range) translated into `cx` under `Compact`, `PlanCore`, or `PlanForeign`.
+priv fn cx_translate_node(mode: TypeMode, env: blood.Sigs, src: blood.Types, idx: u64, subst: TypeSubst, mut cx: TypeCx, depth: u32, collect_cb: bool, named_ids: Map<(u64, u64), blood.Hash>) -> u32 fails { blood.Unsupported, NotFound } {
+    let t = src.nodes[idx]
+    if t is blood.TyNode.Named { slot, args } {
+        let named_ctx = CxNamedCtx { mode, env, src, subst, depth, collect_cb, named_ids }
+        return cx_named(named_ctx, idx, slot, args, mut cx)?
+    }
+    if t is blood.TyNode.Param { index } {
+        return match mode {
+            .PlanForeign => {
+                let pi = index.to_u64()
+                if pi >= subst.param_bir.len() { fail blood.Unsupported { feature: .Generics, site: .Whole } }
+                if pi < subst.param_heights.len() {
+                    let ph = subst.param_heights[pi]
+                    if depth + ph >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
+                    if ph > cx.plan.foreign_height { cx.plan.foreign_height = ph }
+                }
+                subst.param_bir[pi]
+            }
+            TypeMode.PlanCore => fail blood.Unsupported { feature: blood.Feature.Generics, site: blood.Site.Whole }
+            TypeMode.Compact => fail link_stop(LinkStop.GenericInConcrete)
+        }
+    }
+    if mode is TypeMode.PlanCore {
+        let collapse = match t {
+            blood.TyNode.Never => true
+            blood.TyNode.Simd { .. } | blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. } => idx < cx.plan.used_tys.len() && !cx.plan.used_tys[idx]
+            blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Str
+            | blood.TyNode.Named | blood.TyNode.Param | blood.TyNode.Slice | blood.TyNode.Array
+            | blood.TyNode.Tuple | blood.TyNode.Buf | blood.TyNode.View | blood.TyNode.Mut
+            | blood.TyNode.Variant | blood.TyNode.Infer => false
+        }
+        if collapse { return cx_intern(mode, compiler.BirTypeNode.Unit, mut cx) }
+    }
+    let _ = compact_ty_kind(t)?
+    let node: compiler.BirTypeNode = match t {
+        blood.TyNode.Unit => compiler.BirTypeNode.Unit
+        blood.TyNode.Bool => compiler.BirTypeNode.Bool
+        blood.TyNode.Str => compiler.BirTypeNode.Str
+        blood.TyNode.Int | blood.TyNode.Float => compiler.BirTypeNode.Scalar { scalar: bir_scalar_strict(t)? }
+        blood.TyNode.View { elem } => compiler.BirTypeNode.View { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)? }
+        blood.TyNode.Tuple { items } => compiler.BirTypeNode.Tuple { items: [cx_child(mode, env, src, x, subst, mut cx, depth, collect_cb, named_ids)? for x in items] }
+        blood.TyNode.Array { len, elem } => compiler.BirTypeNode.Array { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)?, len }
+        blood.TyNode.Slice { elem } => compiler.BirTypeNode.Slice { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)? }
+        blood.TyNode.Buf { elem } => compiler.BirTypeNode.Buf { elem: cx_child(mode, env, src, elem, subst, mut cx, depth, collect_cb, named_ids)? }
+        blood.TyNode.Simd { lane, width } => match resolve_simd_lane(src, lane)? {
+            .Bool => compiler.BirTypeNode.Array { len: width, elem: cx_child(mode, env, src, lane, subst, mut cx, depth, collect_cb, named_ids)? }
+            .Scalar { scalar } => compiler.BirTypeNode.Simd { lane: scalar, width }
+        }
+        blood.TyNode.Fn { params, ret } => compiler.BirTypeNode.Fn {
+            params: [compiler.BirFnParam { ty: cx_child(mode, env, src, p.ty, subst, mut cx, depth, collect_cb, named_ids)?, convention: blood.binder_convention(p.binder) } for p in params],
+            ret: cx_child(mode, env, src, ret, subst, mut cx, depth, collect_cb, named_ids)?,
+        }
+        blood.TyNode.Closure { params, ret, forwards_fails } => {
+            let ps: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: cx_child(mode, env, src, p.ty, subst, mut cx, depth, collect_cb, named_ids)?, convention: blood.binder_convention(p.binder) } for p in params]
+            let cb_ret: u32 = if forwards_fails {
+                let bool_ty = cx_intern(mode, compiler.BirTypeNode.Bool, mut cx)
+                ps.push(compiler.BirFnParam { ty: bool_ty, convention: compiler.ParamConvention.Read })
+                if mode is .Compact {
+                    let before_cbs = cx.cb_cache.layouts.len()
+                    let (cb_id, ret_height) = cx_compact_callback_result(
+                        env,
+                        src,
+                        idx,
+                        ret,
+                        subst,
+                        depth,
+                        collect_cb,
+                        named_ids,
+                        cx.root_depth_stop,
+                        mut cx.cb_cache,
+                    )?
+                    if ret_height > cx.compact_height { cx.compact_height = ret_height }
+                    if collect_cb && !cx.in_cb_scratch && cx.cb_cache.layouts.len() > before_cbs {
+                        for ci in before_cbs..cx.cb_cache.layouts.len() {
+                            cx.cb_layouts.push(cx.cb_cache.layouts[ci].clone())
+                        }
+                    }
+                    let cb_def = cx_intern_layout(mut cx, cb_id)
+                    cx_intern_compact(mut cx, .Enum { def: cb_def })
+                } else {
+                    let raw_ret = cx_child(mode, env, src, ret, subst, mut cx, depth, collect_cb, named_ids)?
+                    let unit_ty = cx_intern(mode, compiler.BirTypeNode.Unit, mut cx)
+                    let (cb_def, _) = plan_intern_callback_result(mut cx.plan, env, [raw_ret, unit_ty])?
+                    cx_intern(mode, compiler.BirTypeNode.Enum { def: cb_def }, mut cx)
+                }
+            } else {
+                cx_child(mode, env, src, ret, subst, mut cx, depth, collect_cb, named_ids)?
+            }
+            compiler.BirTypeNode.Closure { params: ps, ret: cb_ret, forwards_fails }
+        }
+        blood.TyNode.Never | blood.TyNode.Named | blood.TyNode.Param | blood.TyNode.Mut | blood.TyNode.Variant
+        | blood.TyNode.Infer => fail link_stop(LinkStop.UnsupportedType)
+    }
+    cx_intern(mode, move node, mut cx)
+}
+
+/// Import one `TypeMode.Compact` node from `src_types`/`layout_defs` into `mod_types` (via
+/// `intern_node_owned`) and `hashes` (via `intern_hash`). Returns `(mod_id, impure)`, where
+/// `impure` is true whenever the subtree reaches a non-deduping `Fn`/`Closure`/`View`/`Mut` node
+/// so repeated occurrences allocate fresh entries just like direct `intern_node_owned` lowering.
+priv fn module_import_compact(
+    src_types: Vec<compiler.BirTypeNode>,
+    layout_defs: Vec<LayoutId>,
+    ty: u32,
+    mut mod_types: Vec<compiler.BirTypeNode>,
+    mut hashes: HashTable,
+    mut memo: Vec<Option<u32>>,
+) -> (u32, bool) fails { blood.Unsupported } {
+    let idx = ty.to_u64()
+    if idx >= src_types.len() { fail link_stop(LinkStop.BadIndex) }
+    if idx < memo.len() && memo[idx] is Option.Some(cached) { return (cached, false) }
+    let raw = src_types[idx]
+    let impure = is_unindexed_bir_type(raw)
+    let node: compiler.BirTypeNode = match raw {
+        compiler.BirTypeNode.Unit => compiler.BirTypeNode.Unit
+        compiler.BirTypeNode.Bool => compiler.BirTypeNode.Bool
+        compiler.BirTypeNode.Str => compiler.BirTypeNode.Str
+        compiler.BirTypeNode.Scalar { scalar } => compiler.BirTypeNode.Scalar { scalar }
+        compiler.BirTypeNode.Simd { lane, width } => compiler.BirTypeNode.Simd { lane, width }
+        compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+            let di = def.to_u64()
+            if di >= layout_defs.len() { fail link_stop(LinkStop.BadIndex) }
+            let mid = intern_hash(mut hashes, layout_id_hash(layout_defs[di]))
+            if raw is compiler.BirTypeNode.Struct { compiler.BirTypeNode.Struct { def: mid } }
+            else { compiler.BirTypeNode.Enum { def: mid } }
+        }
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.View { elem }
+        | compiler.BirTypeNode.Mut { elem } | compiler.BirTypeNode.Array { elem, .. }
+        | compiler.BirTypeNode.RuntimeCell { elem, .. } => {
+            let (k, kid_impure) = module_import_compact(src_types, layout_defs, elem, mut mod_types, mut hashes, mut memo)?
+            if kid_impure { impure = true }
+            bir_type_with_one_kid(raw, k)
+        }
+        compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure => {
+            let kids = bir_type_kids(raw)
+            let mapped: Vec<u32> = Vec.with_capacity(kids.len())
+            for k in kids {
+                let (mk, kid_impure) = module_import_compact(src_types, layout_defs, k, mut mod_types, mut hashes, mut memo)?
+                if kid_impure { impure = true }
+                mapped.push(mk)
+            }
+            bir_type_with_kids(raw, move mapped)
+        }
+    }
+    let out = intern_node_owned(move node, mut mod_types, mut hashes.type_index)
+    if !impure && idx < memo.len() { memo[idx] = Option.Some(out) }
+    (out, impure)
+}
+
+/// Translate one `blood.TyId` from `src` into `cx.types` under `mode`.
+pub fn cx_translate(mut cx: TypeCx, mode: TypeMode, env: blood.Sigs, src: blood.Types, id: blood.TyId, subst: TypeSubst) -> u32 fails { blood.Unsupported, NotFound } {
+    if mode is .PlanForeign && cx.plan.foreign_memo.len() == 0 && src.nodes.len() > 0 {
+        cx.plan.foreign_memo = Vec.filled(src.nodes.len(), .Empty)
+        let res = try {
+            cx_translate_cx(mode, env, src, id, subst, mut cx, 0)?
+        } catch {
+            NotFound {} => { cx.plan.foreign_memo = []; fail NotFound {} }
+            blood.Unsupported { feature, site, rule } => { cx.plan.foreign_memo = []; fail blood.Unsupported { feature, site, rule } }
+        }
+        cx.plan.foreign_memo = []
+        return res
+    }
+    cx_translate_cx(mode, env, src, id, subst, mut cx, 0)?
+}
+
+/// Compact-mode convenience wrapper for `prepare.blood`. Does not populate `cx.cb_layouts`.
+pub fn cx_sig_type(types: blood.Types, t: blood.TyId, row: u64, env: blood.Sigs, mut cx: TypeCx) -> u32 fails { blood.Unsupported } {
+    try { cx_translate_cx(TypeMode.Compact, env, types, t, TypeSubst { row }, mut cx, 0u32)? } catch { NotFound {} => fail link_stop(LinkStop.BadIndex), _ => ? }
+}
+
+/// Compact-mode wrapper for `nominal.blood` that also appends materialized `CallbackResult`
+/// layouts (including nested ones) to `cx.cb_layouts`, consulting `named_ids` for generic `Named`
+/// nodes already resolved from `env.sig_view(row).types` in Pass 1.
+priv fn cx_sig_type_with_cbs_named(types: blood.Types, t: blood.TyId, row: u64, env: blood.Sigs, named_ids: Map<(u64, u64), blood.Hash>, mut cx: TypeCx) -> u32 fails { blood.Unsupported } {
+    try { cx_translate_inner(TypeMode.Compact, env, types, t, TypeSubst { row }, mut cx, 0u32, true, named_ids)? } catch { NotFound {} => fail link_stop(LinkStop.BadIndex), _ => ? }
+}
+
+/// Module-mode wrapper delegating `blood.TyNode` lowering to `cx_sig_type` (`TypeMode.Compact`)
+/// and importing the compact subgraph into `m.types` and `hashes`. Does not collect
+/// `cx.cb_layouts`, so `m.enums` is not pre-populated.
+pub fn module_type(types: blood.Types, t: blood.TyId, row: u64, all: blood.Sigs, mut m: compiler.BirModule, mut hashes: HashTable) -> u32 fails { blood.Unsupported } {
+    let cx = cx_layouts()
+    let root = cx_sig_type(types, t, row, all, mut cx)?
+    let memo: Vec<Option<u32>> = if cx.types.len() > 1 { Vec.filled(cx.types.len(), Option<u32>.None) } else { [] }
+    let (out, _) = module_import_compact(cx.types, cx.layout_defs, root, mut m.types, mut hashes, mut memo)?
+    out
+}
+
+@inline
+priv fn is_unindexed_bir_type(n: compiler.BirTypeNode) -> bool {
+    match n {
+        compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut => true
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Simd | compiler.BirTypeNode.RuntimeCell => false
+    }
+}
+
+/// Intern owned `n` into `module` using `index` (non-deduping for `Fn`/`Closure`/`View`/`Mut`).
+priv fn intern_node_owned(move n: compiler.BirTypeNode, mut module: Vec<compiler.BirTypeNode>, mut index: compiler.TableIndex) -> u32 {
+    if is_unindexed_bir_type(n) {
+        index.push_unindexed<compiler.BirTypeNode>(mut module, move n).to_u32()
+    } else {
+        index.intern<compiler.BirTypeNode>(mut module, move n).to_u32()
+    }
+}
+
+/// Intern `n` into `module` using `index` (non-deduping for `Fn`/`View`/`Mut`).
+pub fn intern_node_indexed(n: compiler.BirTypeNode, mut module: Vec<compiler.BirTypeNode>, mut index: compiler.TableIndex) -> u32 {
+    intern_node_owned(n.clone(), mut module, mut index)
+}
+
+/// The values a refined unsigned integer type at sig row `row` holds: the meet of the `InSpan`
+/// clauses of its `where` law and of every refined alias it is defined over, clamped to the base's
+/// width. `lo <= self && self <= hi` is the inclusive `WrappingRange { start: lo, end: hi }`, the
+/// form [[compiler.complement]] reads (`end` is the last valid value). `Option.None` for any other
+/// type, a law that states no span or allows every value, or one that allows nothing.
+pub fn refined_range(env: blood.Sigs, row: u64) -> Option<compiler.WrappingRange> {
+    let lo: u64 = 0
+    let hi: u64 = std.u64.MAX
+    let seen = false
+    let at = row
+    for _ in 0..32 {
+        if at >= env.sig_count() { break Option.None }
+        let sig = env.sig_view(at)
+        if sig.generics.len() != 0 { break Option.None }
+        let blood.SigNode.Refined { base, law, .. } = sig.node else { break Option.None }
+        for c in law.clauses { if c is blood.SigLawClause.InSpan { lo: l, hi: h } { seen = true; if l > lo { lo = l }; if h < hi { hi = h } } }
+        let bi = blood.Ordinal.index(base)
+        if bi >= sig.types.nodes.len() { break Option.None }
+        match sig.types.nodes[bi] {
+            blood.TyNode.Int { signed: false, bits } => {
+                let max: u64 = blood.prove.unsigned_max(bits)
+                if hi > max { hi = max }
+                break if seen && lo <= hi && !(lo == 0 && hi == max) { Option.Some(compiler.WrappingRange { start: lo, end: hi }) } else { Option.None }
+            }
+            blood.TyNode.Named { slot, args } => {
+                if args.len() != 0 { break Option.None }
+                at = (try nominal_target(at, slot, env)).ok() ?? break Option.None
+            }
+            blood.TyNode.Int { signed: true, .. } | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
+            | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Param | blood.TyNode.Slice
+            | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd | blood.TyNode.Buf | blood.TyNode.Fn
+            | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+            | blood.TyNode.Infer => break Option.None
+        }
+    } else { Option.None }
+}
+
+/// The range a field of type `t` holds, `t` read from the pool of concrete sig row `row`: a
+/// refined integer's ([[blood.link.refined_range]]), else `Option.None`.
+pub fn sig_field_range(types: blood.Types, t: blood.TyId, row: u64, env: blood.Sigs) -> Option<compiler.WrappingRange> {
+    let i = blood.Ordinal.index(t)
+    if i >= types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot, args } = types.nodes[i] else { return .None }
+    if args.len() != 0 { return .None }
+    refined_range(env, (try nominal_target(row, slot, env)).ok() ?? return .None)
+}
+
+/// [[blood.link.sig_field_range]] for a unit plan's field, whose pool is a generic sig's under
+/// `subst`: a named type resolves under the subst's path prefix, a type parameter through the
+/// detached tree of its argument, so `Option<Ascii>`'s `value` gets `Ascii`'s range.
+pub fn plan_field_range(types: blood.Types, t: blood.TyId, subst: TypeSubst, env: blood.Sigs) -> Option<compiler.WrappingRange> {
+    let i = blood.Ordinal.index(t)
+    if i >= types.nodes.len() { return .None }
+    let row: u32 = match types.nodes[i] {
+        blood.TyNode.Named { slot, args } => {
+            if args.len() != 0 || subst.prefix.forwarded || slot.forwarded { return .None }
+            if subst.prefix.slots.len() == 0 {
+                blood.row_at(env, slot) ?? return .None
+            } else if slot.slots.len() == 0 {
+                blood.row_at(env, subst.prefix) ?? return .None
+            } else {
+                let full = blood.check.sig_prefix_path(subst.prefix, slot)
+                blood.row_at(env, full) ?? return .None
+            }
+        }
+        blood.TyNode.Param { index } => {
+            if index.to_u64() >= subst.param_trees.len() { return .None }
+            let tree = subst.param_trees[index.to_u64()]
+            let ri = blood.Ordinal.index(tree.root)
+            if ri >= tree.types.nodes.len() { return .None }
+            let blood.TyNode.Named { slot, args } = tree.types.nodes[ri] else { return .None }
+            if args.len() != 0 { return .None }
+            blood.row_at(env, slot) ?? return .None
+        }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float
+        | blood.TyNode.Str | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Simd
+        | blood.TyNode.Buf | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut
+        | blood.TyNode.Variant | blood.TyNode.Infer => return .None
+    }
+    refined_range(env, row.to_u64())
+}

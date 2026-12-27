@@ -1,0 +1,975 @@
+/// Unified BIR proof domain & in-place `Mode { Check, Infer }` walker over `BirCfg` and `kernel.blood`.
+/// Zero AST cloning in `Mode.Check`; lazy copy-on-upgrade in `Mode.Infer`.
+namespace blood.prove;
+
+/// Monotone pass-1 join over reachable integer element values written to a candidate slot.
+@derive(Copy)
+priv enum ElemAcc {
+    Bot,
+    Range { span: Span },
+    Top,
+}
+
+/// Single-definition, loop-free immutable unsigned integer scalar slot used as a symbolic `< slot`
+/// container-element upper bound across the two-pass walk.
+@derive(Copy)
+priv struct ImmBoundSlot {
+    priv slot: u32,
+    priv scalar: compiler.BirScalar,
+    priv has_def: bool,
+    priv def_bb: u64,
+    priv def_ii: u64,
+}
+
+/// Single-store unexposed scalar local holding one element read from candidate container `src_cand`.
+@derive(Copy)
+priv struct ElemCopyHolder {
+    priv src_cand: u32,
+    priv def_bb: u64,
+    priv def_ii: u64,
+}
+
+pub struct BirPool {
+    base_ranges: Vec<Option<Span>>
+    len_of: Vec<Option<Aff>>
+    rem_of: Vec<Option<(Aff, i64)>>
+    add_of: Vec<Option<(Aff, Aff)>> = []
+    wrap_add_of: Vec<Option<(Aff, Aff)>> = []
+    bools: BoolArena
+    priv field_val: Vec<(u64, u32)> = []
+    priv field_val_head: Vec<u32> = []
+    priv field_val_tail: Vec<u32> = []
+    priv field_val_next: Vec<u32> = []
+    field_root: Vec<(u64, u32)> = []
+    priv field_root_map: Map<u64, u32> = Map.new()
+    next_field_epoch: u32 = 0
+    priv next_clear_gen: u32 = 0
+    /// Memoized lazy roots keyed by `(slot << 32) | clear_gen`, populated only when a cleared slot is read.
+    priv lazy_roots: Map<u64, u32> = Map.new()
+    small_consts: Vec<Option<u32>> = []
+    cap_const: Option<u32> = Option<u32>.None
+    cap_minus1_const: Option<u32> = Option<u32>.None
+    sc: DiffScratch = DiffScratch {}
+    join_all_v: buf<bool> = std.buf.new<bool>()
+    const_vals: Vec<(u32, compiler.BirLiteral)> = []
+    priv read_clean_tys: Vec<u32> = []
+    priv slot_field_local: Vec<bool> = []
+    priv u64_consts: Map<u64, u32> = Map.new()
+    priv i64_consts: Map<u64, u32> = Map.new()
+    priv narrow_consts: Map<u64, u32> = Map.new()
+    priv field_alias_hazard: bool = false
+    priv addr_exposed: Vec<bool> = []
+    priv allow_wrap_upgrade: bool = true
+    priv elem_collect: bool = false
+    priv suppress_fail: bool = false
+    priv in_infeasible: bool = false
+    priv slot_elem_cand: Vec<ElemCand> = []
+    priv elem_acc: Vec<ElemAcc> = []
+    priv slot_elem_span: Vec<Option<Span>> = []
+    priv imm_bound_slots: Vec<ImmBoundSlot> = []
+    priv elem_copy_holders: Vec<Option<ElemCopyHolder>> = []
+    priv elem_sym_mask: Vec<u64> = []
+    priv elem_has_val: Vec<bool> = []
+    priv elem_copy_edges: Vec<(u32, u32)> = []
+    priv slot_elem_sym: Vec<u64> = []
+    priv reserved_bufs: Option<Vec<ReservedBufSlot>> = .None
+}
+
+priv fn bir_pool_new() -> BirPool {
+    BirPool { base_ranges: [], len_of: [], rem_of: [], add_of: [], wrap_add_of: [], bools: BoolArena.new(), field_val: [], field_root: [], next_field_epoch: 0, small_consts: [], cap_const: Option<u32>.None, cap_minus1_const: Option<u32>.None, sc: DiffScratch {} }
+}
+
+priv fn flat_u64_get(tab: Vec<(u64, u32)>, key: u64) -> Option<u32> {
+    for i: u64 in 0..tab.len() { if tab[i].0 == key { return Option.Some { value: tab[i].1 } } }
+    Option.None
+}
+
+@inline priv fn vb_field_val_head(pool: BirPool, parent: u32) -> u32 {
+    let pu = parent.to_u64()
+    if pu < pool.field_val_head.len() { pool.field_val_head.items.get(pu) } else { 0u32 }
+}
+
+priv fn vb_field_val_push(mut pool: BirPool, parent: u32, field_idx: u64, fv: u32) {
+    let idx = pool.field_val.len()
+    // 1-based link reserves 0 as sentinel; drop entry instead of wrapping.
+    if idx >= std.u32.MAX.to_u64() { return () }
+    pool.field_val.push(((parent.to_u64() << 16) | field_idx, fv))
+    pool.field_val_next.push(0u32)
+    let pu = parent.to_u64()
+    while pool.field_val_head.len() <= pu { pool.field_val_head.push(0u32) }
+    while pool.field_val_tail.len() <= pu { pool.field_val_tail.push(0u32) }
+    let link = (idx + 1u64).to_u32()
+    let tail = pool.field_val_tail.items.get(pu)
+    if tail == 0u32 {
+        pool.field_val_head[pu] = link
+    } else {
+        pool.field_val_next[(tail - 1u32).to_u64()] = link
+    }
+    pool.field_val_tail[pu] = link
+}
+
+priv fn vb_field_val_get(pool: BirPool, parent: u32, field_idx: u64) -> Option<u32> {
+    let cur = vb_field_val_head(pool, parent)
+    while cur != 0u32 {
+        let i = (cur - 1u32).to_u64()
+        let (key, fv) = pool.field_val.items.get(i)
+        if (key & 0xFFFFu64) == field_idx { return Option.Some { value: fv } }
+        cur = pool.field_val_next.items.get(i)
+    }
+    Option.None
+}
+
+priv fn vb_field_val_is_first(pool: BirPool, parent: u32, field_idx: u64, target_idx: u64) -> bool {
+    let cur = vb_field_val_head(pool, parent)
+    while cur != 0u32 {
+        let i = (cur - 1u32).to_u64()
+        if i >= target_idx { return true }
+        if (pool.field_val.items.get(i).0 & 0xFFFFu64) == field_idx { return false }
+        cur = pool.field_val_next.items.get(i)
+    }
+    true
+}
+
+pub struct BirEnv {
+    facts: FlowFacts
+    reg_val: Vec<Option<Aff>>
+    reg_bool: Vec<Option<u32>>
+    slot_val: Vec<Option<Aff>>
+    slot_bool: Vec<Option<u32>>
+    rv_undo: Vec<(u32, Option<Aff>)> = []
+    rb_undo: Vec<(u32, Option<u32>)> = []
+    sv_undo: Vec<(u32, Option<Aff>)> = []
+    sb_undo: Vec<(u32, Option<u32>)> = []
+    mul_of: Vec<(u32, u8, Aff, Aff)> = []
+    /// Dominating non-trapping unsigned `q = num / den` bounds: `(ub, bits, q, den)` meaning `q * den <= ub`.
+    priv div_mul_ub: Vec<(Aff, u8, Aff, Aff)> = []
+    add_gvn: Vec<(u32, u8, Aff, Aff)> = []
+    wrap_gvn: Vec<(u32, u8, u8, Aff, Aff)> = []
+    cast_gvn: Vec<(u32, u8, u32, u32, Aff)> = []
+    const_defs: Vec<(u64, u32)> = []
+    nz_bounds: Vec<DiffEdge> = []
+    tracking: bool = false
+    /// Capture epoch for each `slot_field_local` slot (lazy; empty when none stored past epoch 0).
+    priv slot_ep: Vec<u32> = []
+    /// Per-register provenance at `field_epoch != 0`: `0` = unknown/stale, else `((ep + 1) << 1) | from_local`.
+    priv reg_ep: Vec<u32> = []
+    /// Clear-event generation for each lazily cleared slot (lazy; `0` = unmemoized).
+    priv slot_gen: Vec<u32> = []
+    priv se_undo: Vec<(u32, u32)> = []
+    priv re_undo: Vec<(u32, u32)> = []
+    priv sg_undo: Vec<(u32, u32)> = []
+    field_epoch: u32 = 0
+}
+
+priv const MAX_MUL_RELS: u64 = 32u64
+priv const MAX_GVN_RELS: u64 = 64u64
+priv const MAX_NZ_BOUNDS: u64 = 64u64
+
+@derive(Copy)
+pub struct BirMark {
+    spans_len: u64, edges_len: u64, scaled_len: u64, sub_len: u64, mul_len: u64 = 0, priv dmul_len: u64 = 0, add_len: u64 = 0, wrap_len: u64 = 0, cast_len: u64 = 0, cdef_len: u64 = 0, nz_len: u64 = 0,
+    su: u64, eu: u64, scu: u64, rv: u64, rb: u64, sv: u64, sb: u64, priv re: u64 = 0, priv se: u64 = 0, priv sg: u64 = 0,
+    prev: bool, field_epoch: u32,
+    settled: bool, prop_su: u64, prop_eu: u64, prop_ne: u64, prop_scu: u64, prop_nse: u64, prop_ns: u64, prop_sr: u64,
+}
+
+/// Resolved slot-indexing mode for a `PredSnap` at a target join block.
+@derive(Copy, std.Eq)
+priv enum SnapSlotLayout {
+    Dense,
+    Sparse,
+}
+
+/// Difference-edge overlay relative to a join's immediate dominator (`base_nsr` tracks the
+/// sibling `CompactDelta.sub_rels` suffix).
+priv struct SnapDelta {
+    priv base_ne: u64,
+    priv base_nsr: u64,
+    priv adds: Vec<DiffEdge>,
+    priv mods: Vec<(u32, i64)> = [],
+}
+
+/// Closed payload describing the three legal predecessor snapshot shapes:
+/// - `Full`: non-`Jump` predecessor (dense slots, full spans/edges/`sub_rels`, terminal guards).
+/// - `CompactSparse`: `Jump` predecessor with sparse slots keyed to `w_join` and full edges.
+/// - `CompactDelta`: `Jump` predecessor with sparse slots keyed to `w_join`, delta edges, and a
+///   `sub_rels` suffix starting at `delta.base_nsr`.
+priv enum SnapKind {
+    Full {
+        spans: Vec<Option<Span>>,
+        edges: Vec<DiffEdge>,
+        sub_rels: Vec<SubRel>,
+        term_bool: Option<u32>,
+        term_discr: Option<Aff>,
+    },
+    CompactSparse {
+        w_join: u64,
+        slot_spans: Vec<Option<Span>>,
+        slot_len_spans: Vec<Option<Span>>,
+        edges: Vec<DiffEdge>,
+        sub_rels: Vec<SubRel>,
+    },
+    CompactDelta {
+        w_join: u64,
+        slot_spans: Vec<Option<Span>>,
+        slot_len_spans: Vec<Option<Span>>,
+        delta: SnapDelta,
+        sub_rels: Vec<SubRel>,
+    },
+}
+
+/// Snapshot of a predecessor block's proof-domain facts saved for a multi-predecessor join.
+priv struct PredSnap {
+    priv span_len: u64,
+    priv scaled_edges: Vec<ScaledEdge> = [],
+    priv slot_val: Vec<Option<Aff>> = [],
+    priv slot_bool: Vec<Option<u32>> = [],
+    priv field_epoch: u32 = 0,
+    priv slot_ep: Vec<u32> = [],
+    priv kind: SnapKind,
+}
+
+/// Validated slot-indexing layout for a join at `join_bb` with `wl_len` written slots.
+/// Returns `None` when a sparse snapshot does not match `(join_bb, wl_len)`.
+@inline
+priv fn pred_snap_slot_layout(
+    snap: PredSnap,
+    join_bb: u64,
+    wl_len: u64,
+) -> Option<SnapSlotLayout> {
+    match snap.kind {
+        .Full => .Some(.Dense)
+        .CompactSparse { w_join, .. } | .CompactDelta { w_join, .. } => {
+            if w_join == join_bb && snap.slot_val.len() == wl_len {
+                .Some(.Sparse)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Index into `slot_val`, `slot_bool`, `slot_ep`, and compact slot spans for slot `si` (written
+/// slot position `worig`), returning `None` when a sparse snapshot does not match the join.
+@inline
+priv fn pred_snap_slot_index(
+    snap: PredSnap,
+    join_bb: u64,
+    wl_len: u64,
+    worig: u64,
+    si: u64,
+) -> Option<u64> {
+    match pred_snap_slot_layout(snap, join_bb, wl_len) {
+        .Some(.Dense) => .Some(si)
+        .Some(.Sparse) => .Some(worig)
+        .None => .None
+    }
+}
+
+/// Borrowed difference-edge delta when `snap` is a `CompactDelta` matching `(join_bb, base_ne)`.
+@inline
+priv fn pred_snap_delta_for(
+    snap: PredSnap,
+    join_bb: u64,
+    base_ne: u64,
+) -> Option<view SnapDelta> from { snap } {
+    match snap.kind {
+        .CompactDelta { w_join, delta, .. } => {
+            if w_join == join_bb && delta.base_ne == base_ne {
+                let d: view SnapDelta = delta
+                .Some(d)
+            } else {
+                .None
+            }
+        }
+        .Full | .CompactSparse => .None
+    }
+}
+
+/// Borrowed non-empty `SubRel` vector valid for a join at `join_bb` with `base_sr_len` base
+/// relations; delta snapshots whose `(w_join, base_nsr)` mismatch return `None`.
+@inline
+priv fn pred_snap_sub_rels_for(
+    snap: PredSnap,
+    join_bb: u64,
+    base_sr_len: u64,
+) -> Option<view Vec<SubRel>> from { snap } {
+    match snap.kind {
+        .Full { sub_rels, .. } | .CompactSparse { sub_rels, .. } => {
+            if sub_rels.len() > 0 {
+                let sr: view Vec<SubRel> = sub_rels
+                .Some(sr)
+            } else {
+                .None
+            }
+        }
+        .CompactDelta { w_join, delta, sub_rels, .. } => {
+            if sub_rels.len() > 0 && w_join == join_bb && delta.base_nsr == base_sr_len {
+                let sr: view Vec<SubRel> = sub_rels
+                .Some(sr)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub enum WrapOp { Add, Sub, Mul }
+@derive(Copy)
+pub enum LoopStep { Unknown, StepUp { step: i64, checked: bool }, StepDown { step: i64, checked: bool }, MonotoneUp, MonotoneDown }
+@derive(Copy)
+priv enum LoopRegOrigin { None, Cur, Const { k: i64 }, StepUp { step: i64, checked: bool }, StepDown { step: i64, checked: bool } }
+@derive(Copy, std.Eq)
+priv enum LoopMask { Slot { slot: u32 }, Reg { reg: u32 }, Const { bits: u8, value: u64 }, SlotSub { slot: u32, bits: u8, sub: u64 }, RegSub { reg: u32, bits: u8, sub: u64 } }
+@derive(Copy)
+priv struct VbCand { si: u64, anc: u32, max_c: i64, nz_c: i64, ok: bool }
+priv struct VbDistMemo { priv idx: Map<u32, u64>, priv rows: Vec<Map<u32, i64>> }
+
+pub struct VbWriteInfo {
+    off: Vec<u64>, slots: Vec<u32>, block_blind: Vec<bool>, block_hazard: Vec<bool>,
+    blind_slots: Vec<u32>, scalar_slots: Vec<u32>, exposed_slots: Vec<u32>,
+    addr_exposed: Vec<bool> = [],
+}
+
+priv struct BirWalkState {
+    pool: BirPool, pred_envs: Vec<Option<PredSnap>>, pred_uses: Vec<u64>, pending_join: Vec<bool>,
+    join_w_off: Vec<u64> = [], join_w_end: Vec<u64> = [], join_w_slots: Vec<u32> = [],
+    dom_ne: Vec<u64> = [], dom_eu: Vec<u64> = [], dom_nsr: Vec<u64> = [], dom_valid: Vec<bool> = [],
+    block_guard: Vec<Option<u32>>, dead_block: Vec<bool>, infeasible_block: Vec<bool>,
+    edits: Vec<(u64, u64, compiler.BirInst)> = [], wbuf: Vec<u32> = [], saw_cycle: bool = false,
+}
+
+priv fn vb_scalar_span(sc: compiler.BirScalar) -> Option<Span> {
+    match sc {
+        compiler.BirScalar.U8 => Option.Some { value: Span.Unsigned { bits: 8, lo: 0, hi: 255 } }
+        compiler.BirScalar.U16 => Option.Some { value: Span.Unsigned { bits: 16, lo: 0, hi: 65535 } }
+        compiler.BirScalar.U32 => Option.Some { value: Span.Unsigned { bits: 32, lo: 0, hi: 0xffff_ffff } }
+        compiler.BirScalar.U64 => Option.Some { value: Span.Unsigned { bits: 64, lo: 0, hi: std.u64.MAX } }
+        compiler.BirScalar.I8 => Option.Some { value: Span.Signed { bits: 8, lo: -128, hi: 127 } }
+        compiler.BirScalar.I16 => Option.Some { value: Span.Signed { bits: 16, lo: -32768, hi: 32767 } }
+        compiler.BirScalar.I32 => Option.Some { value: Span.Signed { bits: 32, lo: -2147483648, hi: 2147483647 } }
+        compiler.BirScalar.I64 => Option.Some { value: Span.Signed { bits: 64, lo: std.i64.MIN, hi: std.i64.MAX } }
+        compiler.BirScalar.F32 | compiler.BirScalar.F64 | compiler.BirScalar.F16 => Option.None
+    }
+}
+
+priv fn vb_ty_span(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<Span> {
+    if ty.to_u64() >= types.len() { return Option.None }
+    match types[ty.to_u64()] { compiler.BirTypeNode.Scalar { scalar } => vb_scalar_span(scalar), _ => Option.None }
+}
+
+priv fn vb_lit_span(sc: compiler.BirScalar, bits: u64) -> Option<Span> {
+    match sc {
+        compiler.BirScalar.U8 => Option.Some { value: Span.Unsigned { bits: 8, lo: bits & 255, hi: bits & 255 } }
+        compiler.BirScalar.U16 => Option.Some { value: Span.Unsigned { bits: 16, lo: bits & 65535, hi: bits & 65535 } }
+        compiler.BirScalar.U32 => Option.Some { value: Span.Unsigned { bits: 32, lo: bits & 0xffff_ffff, hi: bits & 0xffff_ffff } }
+        compiler.BirScalar.U64 => Option.Some { value: Span.Unsigned { bits: 64, lo: bits, hi: bits } }
+        compiler.BirScalar.I8 => { let v = std.u64.to_i64(if ((bits >> 7) & 1) == 1 { bits | 0xffff_ffff_ffff_ff00 } else { bits & 255 }); Option.Some { value: Span.Signed { bits: 8, lo: v, hi: v } } }
+        compiler.BirScalar.I16 => { let v = std.u64.to_i64(if ((bits >> 15) & 1) == 1 { bits | 0xffff_ffff_ffff_0000 } else { bits & 65535 }); Option.Some { value: Span.Signed { bits: 16, lo: v, hi: v } } }
+        compiler.BirScalar.I32 => { let v = std.u64.to_i64(if ((bits >> 31) & 1) == 1 { bits | 0xffff_ffff_0000_0000 } else { bits & 0xffff_ffff }); Option.Some { value: Span.Signed { bits: 32, lo: v, hi: v } } }
+        compiler.BirScalar.I64 => { let v = std.u64.to_i64(bits); Option.Some { value: Span.Signed { bits: 64, lo: v, hi: v } } }
+        compiler.BirScalar.F32 | compiler.BirScalar.F64 | compiler.BirScalar.F16 => Option.None
+    }
+}
+
+priv fn vb_int_scalar_bits_fit(sc: compiler.BirScalar, bits: u64) -> bool {
+    compiler.int_scalar_bits_fit(sc, bits)
+}
+
+/// Accepts zero-extended low-width bits and canonical sign-extended bits for narrow signed scalars,
+/// rejecting stray upper bits that diverge across prover, interpreter, VM, and target pruning.
+priv fn vb_int_scalar_bits_valid(sc: compiler.BirScalar, bits: u64) -> bool {
+    vb_int_scalar_bits_fit(sc, bits) || (compiler.is_int(sc) && compiler.canonical_scalar_bits(sc, bits) == bits)
+}
+
+priv fn vb_const_def_idx(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, pool: BirPool, dst: u32, def_hash: u32) -> Option<u64> {
+    if pool.const_vals.len() == 0 || dst.to_u64() >= f.reg_types.len() { return Option.None }
+    let tid = f.reg_types[dst.to_u64()].to_u64()
+    if tid >= types.len() { return Option.None }
+    for i: u64 in 0..pool.const_vals.len() {
+        if pool.const_vals[i].0 != def_hash { continue }
+        let lit = pool.const_vals[i].1
+        let ok = match (types[tid], lit) {
+            (compiler.BirTypeNode.Bool, compiler.BirLiteral.Bool) => true
+            (compiler.BirTypeNode.Scalar { scalar: ts }, compiler.BirLiteral.Scalar { scalar: ls, .. }) =>
+                !compiler.is_float(ts) && compiler.scalar_is(ts, ls)
+            _ => false
+        }
+        return if ok { Option.Some { value: i } } else { Option.None }
+    }
+    Option.None
+}
+
+priv fn vb_const_def_lit(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, pool: BirPool, dst: u32, def_hash: u32) -> Option<compiler.BirLiteral> {
+    match vb_const_def_idx(types, f, pool, dst, def_hash) {
+        Option.Some { value: i } => Option.Some { value: pool.const_vals[i].1 }
+        Option.None => Option.None
+    }
+}
+
+priv fn vb_cmp_op(op: compiler.BirBinOp) -> Option<CmpOp> {
+    match op {
+        compiler.BirBinOp.Lt => Option.Some { value: CmpOp.Lt }, compiler.BirBinOp.Le => Option.Some { value: CmpOp.Le }
+        compiler.BirBinOp.Gt => Option.Some { value: CmpOp.Gt }, compiler.BirBinOp.Ge => Option.Some { value: CmpOp.Ge }
+        compiler.BirBinOp.Eq => Option.Some { value: CmpOp.Eq }, compiler.BirBinOp.Ne => Option.Some { value: CmpOp.Ne }
+        _ => Option.None
+    }
+}
+
+priv fn vb_sync_facts_ranges(pool: BirPool, mut facts: FlowFacts) {
+    let need = pool.base_ranges.len()
+    if facts.spans.len() < need { facts.spans.reserve(need - facts.spans.len()) }
+    while facts.spans.len() < need { facts.spans.push(pool.base_ranges[facts.spans.len()]) }
+}
+@inline
+priv fn vb_sync_ranges(pool: BirPool, mut env: BirEnv) { if env.facts.spans.len() < pool.base_ranges.len() { vb_sync_facts_ranges(pool, mut env.facts) } }
+
+@inline
+priv fn vb_pool_set<T>(mut tab: Vec<Option<T>>, idx: u64, move v: T) {
+    let need = idx + 1u64
+    if tab.len() == 0 { tab = Vec.with_capacity(idx + 8) } else if tab.len() < need { tab.reserve(need - tab.len()) }
+    while tab.len() < need { tab.push(Option.None) }
+    tab[idx] = Option.Some { value: v }
+}
+@inline
+priv fn vb_pool_mint(mut pool: BirPool, range: Option<Span>) -> u32 {
+    let id = pool.base_ranges.len().to_u32()
+    pool.base_ranges.push(range)
+    id
+}
+@inline
+priv fn vb_mint(mut pool: BirPool, mut env: BirEnv, range: Option<Span>) -> u32 {
+    let id = vb_pool_mint(mut pool, range)
+    if env.facts.spans.len() == id.to_u64() { env.facts.spans.push(range) }
+    else { vb_sync_ranges(pool, mut env); env.facts.spans[id.to_u64()] = range }
+    id
+}
+priv const SMALL_CONST_MAX: u64 = 64u64
+
+priv fn vb_const_u64(mut pool: BirPool, mut env: BirEnv, k: u64) -> u32 {
+    if k <= SMALL_CONST_MAX {
+        if k < pool.small_consts.len() {
+            if pool.small_consts[k] is Option.Some { value: id } {
+                vb_sync_ranges(pool, mut env)
+                return id
+            }
+        }
+        let id = vb_mint(mut pool, mut env, Option.Some { value: Span.Unsigned { bits: 64, lo: k, hi: k } })
+        compiler.grow_to(mut pool.small_consts, k + 1u64, Option<u32>.None)
+        pool.small_consts[k] = Option<u32>.Some { value: id }
+        return id
+    }
+    if k == compiler.CAP_LIMIT {
+        if pool.cap_const is Option.Some { value: id } {
+            vb_sync_ranges(pool, mut env)
+            return id
+        }
+        let id = vb_mint(mut pool, mut env, Option.Some { value: Span.Unsigned { bits: 64, lo: k, hi: k } })
+        pool.cap_const = Option<u32>.Some { value: id }
+        return id
+    }
+    if k == compiler.CAP_LIMIT - 1u64 {
+        if pool.cap_minus1_const is Option.Some { value: id } {
+            vb_sync_ranges(pool, mut env)
+            return id
+        }
+        let id = vb_mint(mut pool, mut env, Option.Some { value: Span.Unsigned { bits: 64, lo: k, hi: k } })
+        pool.cap_minus1_const = Option<u32>.Some { value: id }
+        return id
+    }
+    if pool.u64_consts.get_cloned(k) is Option.Some { value: id } {
+        vb_sync_ranges(pool, mut env)
+        return id
+    }
+    let id = vb_mint(mut pool, mut env, Option.Some { value: Span.Unsigned { bits: 64, lo: k, hi: k } })
+    pool.u64_consts.insert(k, id)
+    id
+}
+
+priv fn vb_const_scalar(mut pool: BirPool, mut env: BirEnv, sc: compiler.BirScalar, bits: u64) -> u32 {
+    if sc is compiler.BirScalar.U64 { return vb_const_u64(mut pool, mut env, bits) }
+    if sc is compiler.BirScalar.I64 {
+        if pool.i64_consts.get_cloned(bits) is Option.Some { value: id } {
+            vb_sync_ranges(pool, mut env)
+            return id
+        }
+        let id = vb_mint(mut pool, mut env, vb_lit_span(sc, bits))
+        pool.i64_consts.insert(bits, id)
+        return id
+    }
+    let nkey: Option<u64> = match sc {
+        compiler.BirScalar.U8 => Option.Some { value: (1u64 << 32) | (bits & 255u64) }
+        compiler.BirScalar.U16 => Option.Some { value: (2u64 << 32) | (bits & 65535u64) }
+        compiler.BirScalar.U32 => Option.Some { value: (3u64 << 32) | (bits & 0xffff_ffffu64) }
+        compiler.BirScalar.I8 => Option.Some { value: (4u64 << 32) | (bits & 255u64) }
+        compiler.BirScalar.I16 => Option.Some { value: (5u64 << 32) | (bits & 65535u64) }
+        compiler.BirScalar.I32 => Option.Some { value: (6u64 << 32) | (bits & 0xffff_ffffu64) }
+        compiler.BirScalar.U64 | compiler.BirScalar.I64 | compiler.BirScalar.F16 | compiler.BirScalar.F32 | compiler.BirScalar.F64 => Option.None
+    }
+    if nkey is Option.Some { value: key } {
+        if pool.narrow_consts.get_cloned(key) is Option.Some { value: id } {
+            vb_sync_ranges(pool, mut env)
+            return id
+        }
+        let id = vb_mint(mut pool, mut env, vb_lit_span(sc, bits))
+        pool.narrow_consts.insert(key, id)
+        return id
+    }
+    vb_mint(mut pool, mut env, Option.None)
+}
+
+/// A sequence length, strictly below [[compiler.CAP_LIMIT]] (`0..=CAP_LIMIT - 1`) matching
+/// `BufLen`, `str`, and `RtSliceFromParts`: every `str`, `[T]` and `buf<T>` length stays below
+/// the capacity word's niche, so `len + 64` can never wrap and `while i + 64 <= data.len` needs no
+/// `let lim64 = data.len - 64` ceremony.
+priv fn vb_len_of(mut pool: BirPool, mut env: BirEnv, seq: u32) -> Aff {
+    let idx = seq.to_u64()
+    if idx < pool.len_of.len() && pool.len_of[idx] is Option.Some { value: ex } { vb_sync_ranges(pool, mut env); return ex }
+    let lv = vb_mint(mut pool, mut env, Option.Some { value: Span.Unsigned { bits: 64, lo: 0, hi: compiler.CAP_LIMIT - 1 } })
+    let out = Aff { root: lv, offset: 0 }
+    if idx < pool.base_ranges.len() { vb_pool_set(mut pool.len_of, idx, move out) }
+    out
+}
+
+@inline priv fn vb_reg(env: BirEnv, reg: u32) -> Option<Aff> { if reg.to_u64() < env.reg_val.len() { env.reg_val[reg.to_u64()] } else { Option.None } }
+@inline priv fn vb_slot_is_field_local(pool: BirPool, slot: u32) -> bool {
+    let si = slot.to_u64(); si < pool.slot_field_local.len() && pool.slot_field_local[si]
+}
+@inline priv fn vb_slot_ep(env: BirEnv, slot: u32) -> u32 {
+    let i = slot.to_u64(); if i < env.slot_ep.len() { env.slot_ep[i] } else { 0u32 }
+}
+@inline priv fn vb_set_ep(mut tbl: Vec<u32>, cap: u64, tracking: bool, mut undo: Vec<(u32, u32)>, key: u32, val: u32) {
+    let i = key.to_u64()
+    if tbl.len() == 0 {
+        if val == 0u32 || i >= cap { return }
+        tbl = Vec.filled(cap, 0u32)
+    }
+    if i < tbl.len() && tbl[i] != val { if tracking { undo.push((key, tbl[i])) }; tbl[i] = val }
+}
+@inline priv fn vb_set_slot_ep(mut env: BirEnv, slot: u32, ep: u32) { vb_set_ep(mut env.slot_ep, env.slot_val.len(), env.tracking, mut env.se_undo, slot, ep) }
+@inline priv fn vb_reg_ep(env: BirEnv, reg: u32) -> u32 {
+    let i = reg.to_u64(); if i < env.reg_ep.len() { env.reg_ep[i] } else { 0u32 }
+}
+@inline priv fn vb_set_reg_ep(mut env: BirEnv, dst: u32, code: u32) { vb_set_ep(mut env.reg_ep, env.reg_val.len(), env.tracking, mut env.re_undo, dst, code) }
+/// Bit 31 of `reg_ep` marks registers constructed directly by `MakeTuple` (or copied via `Copy`
+/// from one in the same `field_epoch`), distinct from registers loaded via `LoadPlace`.
+priv const REG_EP_TUPLE: u32 = 0x8000_0000u32
+priv const REG_EP_MASK: u32 = 0x7fff_ffffu32
+@inline priv fn vb_reg_ep_is_current(env: BirEnv, raw: u32) -> bool {
+    if env.field_epoch == 0u32 { raw == 0u32 } else { raw != 0u32 && ((raw >> 1) - 1u32) == env.field_epoch }
+}
+@inline priv fn vb_pack_reg_ep(ep: u32, from_local: bool) -> u32 {
+    if ep >= 0x3fff_fffeu32 { 0u32 } else { ((ep + 1u32) << 1) | (if from_local { 1u32 } else { 0u32 }) }
+}
+priv fn vb_set_reg(mut env: BirEnv, reg: u32, aff: Aff) {
+    let i = reg.to_u64(); if i < env.reg_val.len() { if env.tracking { env.rv_undo.push((reg, env.reg_val[i])) }; env.reg_val[i] = Option.Some { value: aff } }
+    if i < env.reg_ep.len() && env.reg_ep[i] != 0u32 { if env.tracking { env.re_undo.push((reg, env.reg_ep[i])) }; env.reg_ep[i] = 0u32 }
+}
+@inline priv fn vb_set_bool_opt(mut tbl: Vec<Option<u32>>, cap: u64, tracking: bool, mut undo: Vec<(u32, Option<u32>)>, key: u32, v: Option<u32>) {
+    let i = key.to_u64()
+    if tbl.len() == 0 {
+        if !(v is Option.Some) || i >= cap { return }
+        tbl = Vec.filled(cap, Option<u32>.None)
+    }
+    if i < tbl.len() { if tracking && (v is Option.Some || tbl[i] is Option.Some) { undo.push((key, tbl[i])) }; tbl[i] = v }
+}
+@inline priv fn vb_set_reg_bool(mut env: BirEnv, dst: u32, v: Option<u32>) { vb_set_bool_opt(mut env.reg_bool, env.reg_val.len(), env.tracking, mut env.rb_undo, dst, v) }
+priv fn vb_set_slot_val(mut env: BirEnv, slot: u32, v: Option<Aff>) {
+    let i = slot.to_u64(); if i < env.slot_val.len() { if env.tracking { env.sv_undo.push((slot, env.slot_val[i])) }; env.slot_val[i] = v }
+}
+@inline priv fn vb_set_slot_bool(mut env: BirEnv, slot: u32, v: Option<u32>) { vb_set_bool_opt(mut env.slot_bool, env.slot_val.len(), env.tracking, mut env.sb_undo, slot, v) }
+priv fn vb_unwind<T: std.Clone>(mut dst: Vec<T>, mut trail: Vec<(u32, T)>, mark: u64, cap: u64) {
+    let k = trail.len()
+    while k > mark { k -= 1; let (i, old) = trail[k].clone(); if i.to_u64() < cap { dst[i.to_u64()] = old } }
+    trail.truncate(mark)
+}
+priv fn vb_mark(mut env: BirEnv) -> BirMark {
+    let prev = env.tracking; env.tracking = true; env.facts.tracking = true
+    BirMark {
+        spans_len: env.facts.spans.len(), edges_len: env.facts.edges.len(), scaled_len: env.facts.scaled_edges.len(), sub_len: env.facts.sub_rels.len(), mul_len: env.mul_of.len(), dmul_len: env.div_mul_ub.len(), add_len: env.add_gvn.len(), wrap_len: env.wrap_gvn.len(), cast_len: env.cast_gvn.len(), cdef_len: env.const_defs.len(), nz_len: env.nz_bounds.len(),
+        su: env.facts.span_undo.len(), eu: env.facts.edge_undo.len(), scu: env.facts.scaled_undo.len(),
+        rv: env.rv_undo.len(), rb: env.rb_undo.len(), sv: env.sv_undo.len(), sb: env.sb_undo.len(), re: env.re_undo.len(), se: env.se_undo.len(), sg: env.sg_undo.len(), prev, field_epoch: env.field_epoch,
+        settled: env.facts.settled, prop_su: env.facts.prop_su, prop_eu: env.facts.prop_eu, prop_ne: env.facts.prop_ne,
+        prop_scu: env.facts.prop_scu, prop_nse: env.facts.prop_nse, prop_ns: env.facts.prop_ns, prop_sr: env.facts.prop_sr,
+    }
+}
+priv fn vb_rewind(mut env: BirEnv, m: BirMark) {
+    vb_unwind(mut env.facts.spans, mut env.facts.span_undo, m.su, m.spans_len); env.facts.spans.truncate(m.spans_len)
+    let k = env.facts.edge_undo.len()
+    let edges_changed = k > m.eu || env.facts.edges.len() > m.edges_len
+    while k > m.eu { k -= 1; let (i, old) = env.facts.edge_undo[k]; if i.to_u64() < m.edges_len { env.facts.edges[i.to_u64()].c = old } }
+    env.facts.edge_undo.truncate(m.eu); env.facts.edges.truncate(m.edges_len)
+    if edges_changed { facts_invalidate_edges(mut env.facts) }
+    let sk = env.facts.scaled_undo.len()
+    while sk > m.scu { sk -= 1; let (i, old) = env.facts.scaled_undo[sk]; if i.to_u64() < m.scaled_len { env.facts.scaled_edges[i.to_u64()].c = old } }
+    env.facts.scaled_undo.truncate(m.scu); env.facts.scaled_edges.truncate(m.scaled_len)
+    env.facts.sub_rels.truncate(m.sub_len); env.mul_of.truncate(m.mul_len); env.div_mul_ub.truncate(m.dmul_len); env.add_gvn.truncate(m.add_len); env.wrap_gvn.truncate(m.wrap_len); env.cast_gvn.truncate(m.cast_len); env.const_defs.truncate(m.cdef_len); env.nz_bounds.truncate(m.nz_len)
+    vb_unwind(mut env.reg_val, mut env.rv_undo, m.rv, env.reg_val.len())
+    vb_unwind(mut env.reg_bool, mut env.rb_undo, m.rb, env.reg_bool.len())
+    vb_unwind(mut env.slot_val, mut env.sv_undo, m.sv, env.slot_val.len())
+    vb_unwind(mut env.slot_bool, mut env.sb_undo, m.sb, env.slot_bool.len())
+    if env.re_undo.len() > m.re { vb_unwind(mut env.reg_ep, mut env.re_undo, m.re, env.reg_ep.len()) }
+    if env.se_undo.len() > m.se { vb_unwind(mut env.slot_ep, mut env.se_undo, m.se, env.slot_ep.len()) }
+    if env.sg_undo.len() > m.sg { vb_unwind(mut env.slot_gen, mut env.sg_undo, m.sg, env.slot_gen.len()) }
+    env.tracking = m.prev; env.facts.tracking = m.prev; env.field_epoch = m.field_epoch
+    env.facts.settled = m.settled; env.facts.prop_su = m.prop_su; env.facts.prop_eu = m.prop_eu; env.facts.prop_ne = m.prop_ne
+    env.facts.prop_scu = m.prop_scu; env.facts.prop_nse = m.prop_nse; env.facts.prop_ns = m.prop_ns; env.facts.prop_sr = m.prop_sr
+}
+/// Promote conditional zero-arm join bounds `(a == 0) || (a - b <= c)` (`c < 0`) once
+/// unsigned spans prove `a >= 1` or `b >= -c`. Returns `true` on contradiction.
+priv fn vb_discharge_nz(mut f: FlowFacts, nz: Vec<DiffEdge>, mut sc: DiffScratch) -> bool {
+    let n = nz.len()
+    if n == 0 { return false }
+    for _pass: u64 in 0..n {
+        let changed = false
+        let ns = f.spans.len()
+        for i: u64 in 0..n {
+            let e = nz[i]
+            if e.c >= 0i64 || e.c == std.i64.MIN { continue }
+            let au = e.a.to_u64(); let bu = e.b.to_u64()
+            if au >= ns || bu >= ns { continue }
+            let Option.Some { value: Span.Unsigned { bits: ba, lo: alo, .. } } = f.spans[au] else { continue }
+            let Option.Some { value: Span.Unsigned { bits: bb, lo: blo, .. } } = f.spans[bu] else { continue }
+            if ba != bb { continue }
+            let k: u64 = (0i64 - e.c).to_u64()
+            if alo < 1u64 && blo < k { continue }
+            if e.a == e.b { return true }
+            if facts_add_edge_hit(mut f, e.a, e.b, e.c, 0i64, BoundKind.Inclusive) {
+                changed = true
+                if FlowFacts.tighten(mut f, e.a, 0i64, e.b, e.c, BoundKind.Inclusive) { return true }
+            }
+        }
+        if !changed { return false }
+        if FlowFacts.propagate_edges_with(mut f, mut sc) { return true }
+    }
+    false
+}
+@inline priv fn vb_stamp(mut pool: BirPool, mut env: BirEnv) {
+    if env.facts.edges_ver == 0u64 && env.facts.edges.len() > 0u64 { facts_stamp_edges(mut env.facts, mut pool.sc) }
+}
+priv fn vb_new_field_epoch(mut pool: BirPool, mut env: BirEnv) { pool.next_field_epoch += 1; env.field_epoch = pool.next_field_epoch }
+
+priv fn vb_unwrap_borrow(types: Vec<compiler.BirTypeNode>, ty: u32) -> u32 {
+    if ty.to_u64() >= types.len() { return ty }
+    match types[ty.to_u64()] { compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => elem, _ => ty }
+}
+@inline priv fn vb_is_dyn_seq_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let c = vb_unwrap_borrow(types, ty).to_u64()
+    c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Str || types[c] is compiler.BirTypeNode.Buf)
+}
+priv fn vb_is_seq_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let c = vb_unwrap_borrow(types, ty).to_u64()
+    c < types.len() && (types[c] is compiler.BirTypeNode.Slice || types[c] is compiler.BirTypeNode.Str || types[c] is compiler.BirTypeNode.Buf || types[c] is compiler.BirTypeNode.Array)
+}
+@inline
+priv fn vb_mint_slot_root(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, idx: u64) -> u32 {
+    let ty = f.slots[idx].ty
+    let v = vb_mint(mut pool, mut env, vb_ty_span(types, ty))
+    let c = vb_unwrap_borrow(types, ty).to_u64()
+    if c < types.len() && types[c] is .Array { len, .. } {
+        let cv = vb_const_u64(mut pool, mut env, len.to_u64())
+        vb_pool_set(mut pool.len_of, v.to_u64(), move Aff { root: cv, offset: 0 })
+    }
+    v
+}
+priv fn vb_fresh_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
+    let idx = slot.to_u64(); if idx >= f.slots.len() { return () }
+    let v = vb_mint_slot_root(types, f, mut pool, mut env, idx)
+    vb_set_slot_val(mut env, slot, Option.Some { value: Aff { root: v, offset: 0 } })
+    vb_set_slot_bool(mut env, slot, Option.None)
+    if env.slot_gen.len() > 0 { vb_set_ep(mut env.slot_gen, env.slot_val.len(), env.tracking, mut env.sg_undo, slot, 0) }
+    if vb_slot_is_field_local(pool, slot) && (env.field_epoch != 0u32 || env.slot_ep.len() > 0) { vb_set_slot_ep(mut env, slot, env.field_epoch) }
+}
+/// Allocates a fresh non-zero generation token for one lazy-clear event (`0` on `u32.MAX`
+/// saturation, which disables memoization and falls back to fresh minting).
+@inline
+priv fn vb_next_clear_gen(mut pool: BirPool) -> u32 {
+    if pool.next_clear_gen == std.u32.MAX { return 0 }
+    pool.next_clear_gen += 1
+    pool.next_clear_gen
+}
+/// Reads `env.slot_val[slot]`, falling back to an already-materialized `pool.lazy_roots` entry for
+/// `(slot, env.slot_gen[slot])` without minting or mutating `env.slot_val`. Callers that index
+/// `env.facts.spans` by the returned root must have synced ranges via [[vb_sync_ranges]].
+@inline
+priv fn vb_slot_val_peek(pool: BirPool, env: BirEnv, slot: u32) -> Option<Aff> {
+    let si = slot.to_u64()
+    if si >= env.slot_val.len() { return .None }
+    if env.slot_val[si] is .Some(a) { return .Some(a) }
+    if pool.lazy_roots.len() == 0 || si >= env.slot_gen.len() { return .None }
+    let g = env.slot_gen[si]
+    if g == 0 { return .None }
+    match pool.lazy_roots.get_cloned((si << 32) | g.to_u64()) {
+        .Some(v) => .Some(Aff { root: v, offset: 0 })
+        .None => .None
+    }
+}
+/// Lazily clears `slot` to `None` under clear-event generation `gen` (from [[vb_next_clear_gen]])
+/// so opaque ops and joins do not mint fresh `BirPool` variables for unread slots, while sibling
+/// branches and joins that share `gen` resolve to one memoized root after `vb_rewind`. Preserves
+/// `slot_val[s] is None => slot_bool[s] is None` and stamps `slot_ep` for `slot_field_local` slots
+/// at the clear point.
+@inline
+priv fn vb_clear_slot(pool: BirPool, mut env: BirEnv, slot: u32, gen: u32) {
+    let si = slot.to_u64()
+    if si < env.slot_val.len() && env.slot_val[si] is .Some { vb_set_slot_val(mut env, slot, .None) }
+    if si < env.slot_bool.len() && env.slot_bool[si] is .Some { vb_set_slot_bool(mut env, slot, .None) }
+    if gen != 0 || env.slot_gen.len() > 0 {
+        vb_set_ep(mut env.slot_gen, env.slot_val.len(), env.tracking, mut env.sg_undo, slot, gen)
+    }
+    if vb_slot_is_field_local(pool, slot) && (env.field_epoch != 0 || env.slot_ep.len() > 0) {
+        vb_set_slot_ep(mut env, slot, env.field_epoch)
+    }
+}
+/// Materializes a lazily cleared `slot` (tracked in `sv_undo` when unwinding is active), reusing
+/// `pool.lazy_roots[(slot, gen)]` when a rewound sibling branch already materialized the same clear
+/// generation. Call only from mode-independent transfer, join, and loop-header paths so
+/// `Mode.Infer` and `Mode.Check` keep identical `slot_val` presence; the one exception is
+/// `vb_wrap_step_safe` (via `vb_head_inv_aff`), which runs only when `checked == false` and is
+/// guarded by `walk_bir_cfg_pass`'s `Mode.Check` replay on wrap upgrades. Skips inserting into
+/// `pool.lazy_roots` while `pool.in_infeasible` is true so dead `Mode.Check` subtrees cannot leak
+/// memoized roots to feasible blocks.
+@inline
+priv fn vb_ensure_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) {
+    let si = slot.to_u64()
+    if si >= env.slot_val.len() || si >= f.slots.len() || env.slot_val[si] is .Some { return }
+    let g = if si < env.slot_gen.len() { env.slot_gen[si] } else { 0 }
+    if g == 0 {
+        vb_fresh_slot(types, f, mut pool, mut env, slot)
+        return
+    }
+    let key = (si << 32) | g.to_u64()
+    let v = if pool.lazy_roots.len() > 0 && pool.lazy_roots.get_cloned(key) is .Some(prev) {
+        vb_sync_ranges(pool, mut env)
+        prev
+    } else {
+        let fresh = vb_mint_slot_root(types, f, mut pool, mut env, si)
+        if !pool.in_infeasible { pool.lazy_roots.insert(key, fresh) }
+        fresh
+    }
+    // `vb_clear_slot` already cleared `slot_bool` and stamped `slot_ep` at the clear point.
+    vb_set_slot_val(mut env, slot, .Some(Aff { root: v, offset: 0 }))
+}
+priv fn vb_fresh_reg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32) {
+    if dst.to_u64() >= f.reg_types.len() { return () }
+    let v = vb_mint(mut pool, mut env, vb_ty_span(types, f.reg_types[dst.to_u64()]))
+    vb_set_reg(mut env, dst, Aff { root: v, offset: 0 }); vb_set_reg_bool(mut env, dst, Option.None)
+}
+/// Whether `ty` (peeling nested `View`/`Mut` up to depth 8) is a dynamic sequence
+/// (`Buf`/`Str`/`Slice`). When `require_borrow` is true, at least one `View`/`Mut` wrapper is
+/// required. Fails closed (`true`) on out-of-range type indices or depth >= 8 so callers under
+/// `field_alias_hazard` never leave a malformed or over-deep type un-keyed or unexposed.
+@inline priv fn vb_ty_is_dyn_seq_deep(types: Vec<compiler.BirTypeNode>, ty: u32, require_borrow: bool) -> bool {
+    let cur = ty
+    let saw_borrow = false
+    for _: u64 in 0..8 {
+        let i = cur.to_u64()
+        if i >= types.len() { return true }
+        match types[i] {
+            compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => { saw_borrow = true; cur = elem }
+            compiler.BirTypeNode.Buf | compiler.BirTypeNode.Str | compiler.BirTypeNode.Slice => return !require_borrow || saw_borrow
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Length root for a value of type `ty` backed by `root`. Under `field_alias_hazard`, raw-address
+/// ops can overwrite a backing 24-byte `buf`/`str` header or borrowed sequence without naming its
+/// slot, so key every dynamic-sequence length (including nested `View`/`Mut`) by `vb_field_root`
+/// (invalidated whenever `env.field_epoch` advances on opaque writes).
+@inline priv fn vb_len_root(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, ty: u32, root: u32) -> u32 {
+    if pool.field_alias_hazard && vb_ty_is_dyn_seq_deep(types, ty, false) { vb_field_root(mut pool, mut env, root) } else { root }
+}
+
+@inline priv fn vb_dst_len_root(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, root: u32) -> Option<u32> {
+    if !pool.field_alias_hazard { return Option.Some { value: root } }
+    if dst.to_u64() >= f.reg_types.len() { return Option.None }
+    Option.Some { value: vb_len_root(types, mut pool, mut env, f.reg_types[dst.to_u64()], root) }
+}
+
+/// Read-only counterpart of `vb_dst_len_root`: returns the existing length root without minting a
+/// fresh `field_root` entry when `pool.len_of` has not yet been populated at `env.field_epoch`.
+@inline priv fn vb_dst_len_root_get(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, pool: BirPool, env: BirEnv, dst: u32, root: u32) -> Option<u32> {
+    if !pool.field_alias_hazard { return Option.Some { value: root } }
+    let di = dst.to_u64()
+    if di >= f.reg_types.len() { return Option.None }
+    if env.field_epoch == 0u32 || !vb_ty_is_dyn_seq_deep(types, f.reg_types[di], false) {
+        Option.Some { value: root }
+    } else {
+        vb_field_root_get(pool, root, env.field_epoch)
+    }
+}
+
+priv fn vb_slot_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, slot: u32) -> Option<Aff> {
+    let idx = slot.to_u64(); if idx >= f.slots.len() { return Option.None }
+    let c = vb_unwrap_borrow(types, f.slots[idx].ty).to_u64()
+    if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
+        return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+    }
+    match vb_slot_val_peek(pool, env, slot) { .Some(a) => { vb_sync_ranges(pool, mut env); let lr = vb_len_root(types, mut pool, mut env, f.slots[idx].ty, a.root); .Some(vb_len_of(mut pool, mut env, lr)) }, .None => .None }
+}
+priv fn vb_reg_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, reg: u32) -> Option<Aff> {
+    let idx = reg.to_u64()
+    if idx < f.reg_types.len() {
+        let c = vb_unwrap_borrow(types, f.reg_types[idx]).to_u64()
+        if c < types.len() && types[c] is compiler.BirTypeNode.Array { len, .. } {
+            return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+        }
+    }
+    match vb_reg(env, reg) {
+        Option.Some { value: a } => {
+            let r = if idx < f.reg_types.len() { vb_len_root(types, mut pool, mut env, f.reg_types[idx], a.root) } else if pool.field_alias_hazard { return Option.None } else { a.root }
+            Option.Some { value: vb_len_of(mut pool, mut env, r) }
+        }
+        Option.None => Option.None
+    }
+}
+
+/// The field-layout root of `base` in the current epoch. A write that can change a field either
+/// re-mints the slot root or bumps `env.field_epoch`, so one epoch's roots name one memory shape:
+/// repeated reads of `hdr.count` share this variable instead of minting unrelated ones.
+@inline priv fn vb_field_root_get(pool: BirPool, base: u32, ep: u32) -> Option<u32> {
+    if ep == 0u32 { return Option.Some { value: base } }
+    if pool.field_root.len() == 0u64 { return Option.None }
+    pool.field_root_map.get_cloned((base.to_u64() << 32) | ep.to_u64())
+}
+priv fn vb_field_root_at(mut pool: BirPool, mut env: BirEnv, base: u32, ep: u32) -> u32 {
+    if ep == 0u32 { return base }
+    let rk = (base.to_u64() << 32) | ep.to_u64()
+    if pool.field_root.len() > 0u64 {
+        if pool.field_root_map.get_cloned(rk) is Option.Some { value: v } {
+            vb_sync_ranges(pool, mut env)
+            return v
+        }
+    }
+    let v = vb_mint(mut pool, mut env, Option.None)
+    pool.field_root.push((rk, v))
+    pool.field_root_map.insert(rk, v)
+    v
+}
+@inline priv fn vb_field_root(mut pool: BirPool, mut env: BirEnv, base: u32) -> u32 {
+    vb_field_root_at(mut pool, mut env, base, env.field_epoch)
+}
+
+/// The epoch-scoped field root of the value in `root`, when that value is a plain `root + 0` (an
+/// arithmetic shift of a value has no fields of its own to name).
+priv fn vb_plain_field_root(mut pool: BirPool, mut env: BirEnv, root: u32) -> Option<u32> {
+    let .Some(ra) = vb_slot_val_peek(pool, env, root) else { return .None }
+    if ra.offset != 0 || ra.scale != 1 { return Option.None }
+    vb_sync_ranges(pool, mut env)
+    let ep = if vb_slot_is_field_local(pool, root) { vb_slot_ep(env, root) } else { env.field_epoch }
+    Option.Some { value: vb_field_root_at(mut pool, mut env, ra.root, ep) }
+}
+
+/// One `Field` step from a field-chain root: the field's shared variable and type, or `None` when
+/// the chain has already left the fields or the field index is out of the packed key's range.
+priv fn vb_field_step(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, base: Option<u32>, field_idx: u64, field_ty: u32) -> Option<u32> {
+    let Option.Some { value: b } = base else { return Option.None }
+    if field_idx >= 65536u64 { return Option.None }
+    match vb_field_val_get(pool, b, field_idx) {
+        Option.Some { value: v } => { vb_sync_ranges(pool, mut env); Option.Some { value: v } }
+        Option.None => { let v = vb_mint(mut pool, mut env, vb_ty_span(types, field_ty)); vb_field_val_push(mut pool, b, field_idx, v); Option.Some { value: v } }
+    }
+}
+
+/// `(root, ty)` reached by `root` followed by its first `upto` projections when every one is a
+/// `Field`, so a caller never mistakes an index or deref for a field step.
+priv fn vb_place_cur(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<(u32, u32)> {
+    let cur = vb_plain_field_root(mut pool, mut env, root)
+    let ty: u32 = 0
+    let k: u64 = 0
+    while k < upto && k < projs.len() {
+        let compiler.BirProj.Field { field_idx, field_ty } = projs[k] else { return Option.None }
+        cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
+        ty = field_ty
+        k = k + 1
+    }
+    match cur { Option.Some { value: c } => Option.Some { value: (c, ty) }, Option.None => Option.None }
+}
+
+/// The field-chain root of `root` + `projs` when every projection is a `Field`, else `None`.
+priv fn vb_field_chain(types: Vec<compiler.BirTypeNode>, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>) -> Option<u32> {
+    let cur = vb_plain_field_root(mut pool, mut env, root)
+    for p in projs {
+        let compiler.BirProj.Field { field_idx, field_ty } = p else { return Option.None }
+        cur = vb_field_step(types, mut pool, mut env, cur, field_idx, field_ty)
+    }
+    cur
+}
+
+/// Fixed-size `Array` length of `root` + `projs[0..min(upto, projs.len())]` derived strictly from
+/// the slot or final `Field` type, without reading `env.slot_val` or `pool.lazy_roots`.
+@inline
+priv fn vb_place_array_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<u32> {
+    let ri = root.to_u64()
+    if ri >= f.slots.len() { return .None }
+    let ty = if upto == 0 {
+        f.slots[ri].ty
+    } else {
+        let n = std.num.min(upto, projs.len())
+        if n == 0 { return .None }
+        let all_fields = for k: u64 in 0..n {
+            if !(projs[k] is .Field) { break false }
+        } else { true }
+        if !all_fields { return .None }
+        let .Field { field_ty, .. } = projs[n - 1] else { return .None }
+        field_ty
+    }
+    let c = vb_unwrap_borrow(types, ty).to_u64()
+    if c < types.len() && types[c] is .Array { len, .. } { .Some(len) } else { .None }
+}
+
+/// The length of the place `root` + `projs[0..upto]`, so an index behind a field prefix
+/// (`v.items[i]`, `arena[id]`) proves against the same length its `len()` call mints.
+priv fn vb_place_len_upto(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, root: u32, projs: Vec<compiler.BirProj>, upto: u64) -> Option<Aff> {
+    if upto == 0 { return vb_slot_len(types, f, mut pool, mut env, root) }
+    // Resolve fixed-size `Array` field lengths before `vb_place_cur` so a lazily cleared root stays
+    // `None` and `s.buf[0..N]` stays provable in both `Mode.Infer` and `Mode.Check`.
+    if vb_place_array_len(types, f, root, projs, upto) is .Some(len) {
+        return .Some(Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 })
+    }
+    let Option.Some { value: (cur, ty) } = vb_place_cur(types, mut pool, mut env, root, projs, upto) else { return Option.None }
+    let c = vb_unwrap_borrow(types, ty).to_u64(); if c >= types.len() { return Option.None }
+    match types[c] {
+        compiler.BirTypeNode.Array { len, .. } => Option.Some { value: Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 } }
+        compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf => { let lr = vb_len_root(types, mut pool, mut env, ty, cur); Option.Some { value: vb_len_of(mut pool, mut env, lr) } }
+        _ => Option.None
+    }
+}
+
+priv fn vb_place_len(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, place: compiler.BirPlace) -> Option<Aff> {
+    vb_place_len_upto(types, f, mut pool, mut env, place.root, place.projections, place.projections.len())
+}
+
+/// Like [[vb_place_len]], but materializes a lazily cleared root slot when the length is not
+/// fixed by an `Array` type. Checks [[vb_place_array_len]] rather than `pool.lazy_roots` before
+/// calling [[vb_ensure_slot]] so an infeasible branch walked only by `Mode.Check` cannot leave
+/// `env.slot_val` absent when `Mode.Infer` populated it. Kept separate from [[vb_place_len]] so
+/// mode-gated queries in `check.blood` never mutate `env.slot_val`.
+@inline
+priv fn vb_place_len_ensure(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, place: compiler.BirPlace) -> Option<Aff> {
+    if vb_place_array_len(types, f, place.root, place.projections, place.projections.len()) is .Some(len) {
+        return .Some(Aff { root: vb_const_u64(mut pool, mut env, len.to_u64()), offset: 0 })
+    }
+    if place.projections.len() == 0 || place.projections[0] is .Field {
+        vb_ensure_slot(types, f, mut pool, mut env, place.root)
+    }
+    vb_place_len(types, f, mut pool, mut env, place)
+}
+
+/// The `Aff` a whole-place field read names (`hdr.count`, `arena.items`), or `None` when the
+/// place steps through an index or deref. Two reads of one field in one epoch name one variable,
+/// so a `i < hdr.count` guard proves the `data[hdr.count]` sites that read it again.
+priv fn vb_load_field(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, dst: u32, place: compiler.BirPlace) -> Option<Aff> {
+    if dst.to_u64() >= f.reg_types.len() || place.root.to_u64() >= f.slots.len() { return Option.None }
+    if place.projections.len() > 0 && place.projections[0] is .Field {
+        vb_ensure_slot(types, f, mut pool, mut env, place.root)
+    }
+    let Option.Some { value: (cur, ty) } = vb_place_cur(types, mut pool, mut env, place.root, place.projections, place.projections.len()) else { return Option.None }
+    if ty != f.reg_types[dst.to_u64()] { return Option.None }
+    Option.Some { value: Aff { root: cur, offset: 0 } }
+}
+
+// --- Proof site predicates & in-place check / copy-on-upgrade ---

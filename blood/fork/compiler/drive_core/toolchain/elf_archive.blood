@@ -1,0 +1,365 @@
+/// Deterministic Linux ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
+/// mirroring Apple's `libtool` + `ld -r` path in `link_apple.blood`.
+namespace blood.drive_core;
+
+/// Resolved ELF `objcopy` tool for `--rt-prefix` symbol localization and hook renaming.
+/// `is_gnu` marks GNU binutils `objcopy`, which leaves `GRP_COMDAT` set on localized section-group
+/// signature symbols and therefore requires GNU `ld -r --force-group-allocation` before running;
+/// `llvm-objcopy` clears `GRP_COMDAT` automatically when localizing a group signature symbol.
+@derive(std.Eq, std.Show)
+pub struct ElfObjcopy {
+    path: str,
+    is_gnu: bool,
+}
+
+/// Resolved ELF relocatable linker (`ld -r`) for `--rt-prefix` partial linking.
+@derive(std.Eq, std.Show)
+pub struct ElfPrelinkLd {
+    path: str,
+    force_group_alloc: bool,
+    is_llvm: bool,
+}
+
+/// Whether `ar_prog` is an LLVM archiver (`llvm-ar`, case-insensitive on the basename, optional
+/// `.exe` suffix, or a versioned `llvm-ar-*` name), which accepts `--rsp-quoting=posix` before a
+/// `@rsp` response file.
+pub fn elf_staticlib_ar_is_llvm(ar_prog: str) -> bool {
+    let base = tool_basename_stem(ar_prog)
+    base == "llvm-ar" || base.starts_with("llvm-ar-")
+}
+
+/// Select the ELF archiver from pre-probed candidates: always prefer `llvm-ar` (multi-target and
+/// deterministic with `rcsD`), and fall back to plain `ar` only on Linux hosts (never BSD `ar` on
+/// macOS, which lacks GNU `-D` and ELF symbol-table support).
+pub fn elf_staticlib_ar_program_with(is_linux_host: bool, llvm_ar: Option<str>, plain_ar: Option<str>) -> Option<str> {
+    if llvm_ar is .Some(p) { return Option.Some(p.clone()) }
+    if is_linux_host {
+        if plain_ar is .Some(p) { return Option.Some(p.clone()) }
+    }
+    Option.None
+}
+
+/// Locate the ELF archiver on the live host, pairing `llvm-ar` with `cc_path`.
+pub fn elf_staticlib_ar_program(cc_path: str) -> Option<str> needs { std.os.Libc } {
+    let llvm_ar = find_host_tool_for_cc("llvm-ar", ToolKind.Llvm, cc_path)
+    let is_linux = std.os.target() is .Linux
+    let plain_ar: Option<str> = if llvm_ar is .None && is_linux {
+        find_host_tool("ar", ToolKind.Plain)
+    } else {
+        Option.None
+    }
+    elf_staticlib_ar_program_with(is_linux, llvm_ar, plain_ar)
+}
+
+/// Select the ELF `objcopy` from pre-probed candidates: always prefer `llvm-objcopy` (multi-target
+/// and COMDAT-safe on localization), and fall back to GNU `objcopy` only on a same-architecture
+/// Linux host.
+pub fn elf_staticlib_objcopy_program_with(is_same_linux: bool, llvm_objcopy: Option<str>, gnu_objcopy: Option<str>) -> Option<ElfObjcopy> {
+    if llvm_objcopy is .Some(path) {
+        return Option.Some(ElfObjcopy { path: path.clone(), is_gnu: false })
+    }
+    if is_same_linux {
+        if gnu_objcopy is .Some(path) {
+            return Option.Some(ElfObjcopy { path: path.clone(), is_gnu: true })
+        }
+    }
+    Option.None
+}
+
+/// Locate the ELF `objcopy` on the live host for `target`, pairing `llvm-objcopy` with `cc_path`.
+pub fn elf_staticlib_objcopy_program(target: Target, cc_path: str) -> Option<ElfObjcopy> needs { std.os.Libc } {
+    let llvm_oc = find_host_tool_for_cc("llvm-objcopy", ToolKind.Llvm, cc_path)
+    let same_linux = std.os.target() is .Linux && target.arch() == host_target().arch()
+    let gnu_oc: Option<str> = if llvm_oc is .None && same_linux {
+        find_host_tool("objcopy", ToolKind.Plain)
+    } else {
+        Option.None
+    }
+    elf_staticlib_objcopy_program_with(same_linux, llvm_oc, gnu_oc)
+}
+
+priv fn elf_resolve_lld_from(lld: LinkLld) -> Option<str> needs { std.os.Libc } {
+    match lld {
+        LinkLld.At { path } => Option.Some(path.clone())
+        LinkLld.Versioned { ver } => {
+            let name = "ld.lld-$ver"
+            match link_first_in_dirs_style(["/usr/bin", "/bin"], name, host_path_style()) {
+                .Some(p) => Option.Some(p)
+                .None => find_host_tool(name, ToolKind.Plain)
+            }
+        }
+        LinkLld.Lld => match link_first_in_dirs_style(["/usr/bin", "/bin"], "ld.lld", host_path_style()) {
+            .Some(p) => Option.Some(p)
+            .None => find_host_tool("ld.lld", ToolKind.Plain)
+        }
+        LinkLld.Absent => Option.None
+    }
+}
+
+/// Locate `ld.lld` on the live host for `target`, pairing with `cc_path` first (never falling back
+/// to plain GNU `ld`, which cannot lower LLVM LTO bitcode without a plugin).
+pub fn elf_staticlib_lld_program(target: Target, cc_path: str) -> Option<str> needs { std.os.Libc } {
+    if find_host_tool_for_cc("ld.lld", ToolKind.Llvm, cc_path) is .Some(path) {
+        return Option.Some(path)
+    }
+    elf_resolve_lld_from(link_elf_lld_for(target, cc_path))
+}
+
+/// Locate the ELF relocatable linker (`ld -r`) on the live host for `target`. When
+/// `require_gnu_fga` is true (GNU `objcopy` fallback), only same-arch Linux GNU `ld.bfd`
+/// (falling back to GNU `ld`) qualifies because `ld.lld` does not implement
+/// `--force-group-allocation`.
+pub fn elf_staticlib_ld_program(target: Target, cc_path: str, require_gnu_fga: bool) -> Option<ElfPrelinkLd> needs { std.os.Libc } {
+    let same_linux = std.os.target() is .Linux && target.arch() == host_target().arch()
+    if require_gnu_fga {
+        if !same_linux { return Option.None }
+        return match find_host_tool("ld.bfd", ToolKind.Plain) {
+            .Some(path) => Option.Some(ElfPrelinkLd { path, force_group_alloc: true, is_llvm: false })
+            .None => match find_host_tool("ld", ToolKind.Plain) {
+                .Some(path) => Option.Some(ElfPrelinkLd { path, force_group_alloc: true, is_llvm: false })
+                .None => Option.None
+            }
+        }
+    }
+    if elf_staticlib_lld_program(target, cc_path) is .Some(path) {
+        return Option.Some(ElfPrelinkLd { path, force_group_alloc: false, is_llvm: true })
+    }
+    if same_linux {
+        if find_host_tool("ld", ToolKind.Plain) is .Some(path) {
+            return Option.Some(ElfPrelinkLd { path, force_group_alloc: false, is_llvm: false })
+        }
+    }
+    Option.None
+}
+
+/// The `--keep-global-symbols` allowlist for a `--rt-prefix` ELF archive's localization pass:
+/// sorted, unique `@export` roots plus the five unprefixed [[CDYLIB_HOST_HOOKS]] (renamed in the
+/// following `--redefine-sym` pass so GNU `objcopy` and `llvm-objcopy` agree on evaluation order).
+pub fn elf_staticlib_keep_list(exports: Vec<str>) -> str {
+    let out: str = ""
+    for sym in cdylib_export_allowlist_for(exports, "") {
+        out.push("$sym\n")
+    }
+    out
+}
+
+/// Arguments to `ld.lld` / GNU `ld` for a `--rt-prefix` archive's relocatable partial link.
+/// With `posix_rsp` (LLVM `ld.lld`), prepend `--rsp-quoting=posix` so `@rsp` parses POSIX paths
+/// on every host.
+pub fn elf_staticlib_prelink_argv(rsp: str, out: str, force_group_alloc: bool, posix_rsp: bool = false) -> Vec<str> {
+    let argv: Vec<str> = []
+    if posix_rsp { argv.push("--rsp-quoting=posix") }
+    argv.push("-r")
+    if force_group_alloc { argv.push("--force-group-allocation") }
+    argv.push("@$rsp")
+    argv.push("-o")
+    argv.push(safe_arg_path(out))
+    argv
+}
+
+/// Whether `plan` carries ThinLTO or FullLTO bitcode that must be lowered to a native ELF
+/// relocatable object with `ld.lld -r` before archiving (or before GNU `ld -r`).
+priv fn elf_staticlib_needs_lto_prelink(plan: LinkPlan) -> bool {
+    !(plan.knobs.lto is LtoMode.Off)
+}
+
+/// Arguments to `ld.lld` for lowering LTO bitcode objects in `rsp` into one native PIC ELF
+/// relocatable object at `out`. Passes `-mllvm -relocation-model=pic` because Blood compiles ELF
+/// `.ll` inputs via `-x ir -fPIC` without emitting a `PIC Level` module flag, and `ld.lld -r`
+/// leaves `isPic` false (which would otherwise emit non-PIC `R_X86_64_32`/`32S` and local-exec
+/// `TPOFF32` relocations that fail PIE and shared-library links).
+priv fn elf_staticlib_lto_prelink_argv(plan: LinkPlan, rsp: str, out: str) -> Vec<str> {
+    let argv: Vec<str> = ["--rsp-quoting=posix", "-r"]
+    let opt_flag = opt_level_lld_flag(plan.knobs.opt ?? OptLevel.O3)
+    argv.push("--lto${opt_flag}")
+    argv.push("-mllvm")
+    argv.push("-relocation-model=pic")
+    if plan.knobs.lto is LtoMode.Thin {
+        if plan.knobs.thinlto_jobs is Option.Some(n) && n > 0u64 {
+            let capped = if n > THINLTO_MAX_JOBS { THINLTO_MAX_JOBS } else { n }
+            argv.push("--thinlto-jobs=$capped")
+        }
+    }
+    let cpu = std.text.trim(plan.lto_cpu)
+    if cpu != "" && !std.text.eq_ignore_ascii_case(cpu, "native") {
+        argv.push("-mllvm")
+        argv.push("-mcpu=$cpu")
+    }
+    let feats = std.text.trim(plan.lto_features)
+    if feats != "" {
+        argv.push("-mllvm")
+        argv.push("-mattr=$feats")
+    }
+    argv.push("@$rsp")
+    argv.push("-o")
+    argv.push(safe_arg_path(out))
+    argv
+}
+
+/// Arguments to `objcopy` / `llvm-objcopy` for localizing every defined symbol outside `keep_list`.
+pub fn elf_staticlib_localize_argv(keep_list: str, input: str, out: str) -> Vec<str> {
+    ["--keep-global-symbols=$keep_list", safe_arg_path(input), safe_arg_path(out)]
+}
+
+/// Arguments to `objcopy` / `llvm-objcopy` for renaming the five [[CDYLIB_HOST_HOOKS]] to `pfx`.
+pub fn elf_staticlib_redefine_argv(pfx: str, input: str, out: str) -> Vec<str> {
+    let argv: Vec<str> = []
+    let renamed = cdylib_host_hooks_for(pfx)
+    for i in 0..renamed.len() {
+        argv.push("--redefine-sym")
+        argv.push("${CDYLIB_HOST_HOOKS[i]}=${renamed[i]}")
+    }
+    argv.push(safe_arg_path(input))
+    argv.push(safe_arg_path(out))
+    argv
+}
+
+/// Arguments to `llvm-ar` / GNU `ar` for writing a deterministic archive with a symbol table.
+/// With `posix_rsp` (LLVM `llvm-ar`) and a `@rsp` response file, prepend `--rsp-quoting=posix`.
+/// Literal (non-`@rsp`) member paths must be pre-guarded with `safe_arg_path` by the caller.
+pub fn elf_staticlib_ar_argv(archive: str, member_or_rsp: str, posix_rsp: bool = false) -> Vec<str> {
+    let argv: Vec<str> = []
+    if posix_rsp && member_or_rsp.starts_with("@") { argv.push("--rsp-quoting=posix") }
+    argv.push("rcsD")
+    argv.push(safe_arg_path(archive))
+    argv.push(member_or_rsp.clone())
+    argv
+}
+
+priv fn elf_run_tool(at: str, prog: str, argv: Vec<str>) needs { std.os.Libc } fails { LinkFault } {
+    let cmd = std.sys.command(prog)
+    for a in argv { std.sys.arg(mut cmd, a) }
+    link_run_tool(cmd, at, Option<Target>.None)?
+}
+
+/// Build a deterministic Linux ELF `.a` archive (with symbol table) at `plan.out_path`.
+/// Plain non-LTO archives pack every object via `ar rcsD` and `@rsp` ([[link_rsp_text]]). When
+/// LTO is active (`--lto thin|full`), objects are first lowered to a single native PIC relocatable
+/// object via `ld.lld -r` so GNU `ld` can consume the archive without an LLVM bitcode plugin. With
+/// `--rt-prefix`, the partial-linked object is localized with `--keep-global-symbols` and its five
+/// host hooks renamed with `--redefine-sym` (dissolving COMDAT groups via GNU `ld -r
+/// --force-group-allocation` when falling back to GNU `objcopy`). Prelinked members use a fixed
+/// `prelink.o` basename inside an exclusive staging directory so no pid or nonce leaks into the
+/// archive header.
+priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let Option.Some(ar_prog) = elf_staticlib_ar_program(cc_path) else {
+        let hint = if std.os.target() is .Linux {
+            "install `llvm` (`llvm-ar`) or `binutils` (`ar`), or set BLOOD_LLVM_BIN"
+        } else {
+            host_tool_install_hint("llvm-ar")
+        }
+        fail LinkFault.Spawn { at: "archive ${plan.out_path}", path: "llvm-ar ($hint)" }
+    }
+    let pfx = rt_prefix_effective(plan.rt_prefix)
+    let keep_bitcode = pfx == "" && env_is_one("BLOOD_STATICLIB_BITCODE")
+    let need_lto = !keep_bitcode && elf_staticlib_needs_lto_prelink(plan)
+    let lto_ld_opt: Option<str> = Option.None
+    let oc_opt: Option<ElfObjcopy> = Option.None
+    let ld_opt: Option<ElfPrelinkLd> = Option.None
+    if need_lto {
+        let Option.Some(lld_path) = elf_staticlib_lld_program(plan.target, cc_path) else {
+            fail LinkFault.Spawn {
+                at: "prelink ${plan.out_path}",
+                path: "ld.lld (ELF staticlib with --lto requires `ld.lld` to lower LLVM bitcode; install `lld` or set BLOOD_LLVM_BIN)",
+            }
+        }
+        lto_ld_opt = Option.Some(lld_path)
+    }
+    if pfx != "" {
+        let Option.Some(oc) = elf_staticlib_objcopy_program(plan.target, cc_path) else {
+            let same_linux = std.os.target() is .Linux && plan.target.arch() == host_target().arch()
+            let hint = if same_linux {
+                "install `llvm` (`llvm-objcopy`) or `binutils` (`objcopy`), or set BLOOD_LLVM_BIN"
+            } else {
+                host_tool_install_hint("llvm-objcopy")
+            }
+            fail LinkFault.Spawn { at: "prelink ${plan.out_path}", path: "llvm-objcopy ($hint)" }
+        }
+        if !need_lto || oc.is_gnu {
+            let Option.Some(ld_tool) = elf_staticlib_ld_program(plan.target, cc_path, oc.is_gnu) else {
+                let msg = if oc.is_gnu {
+                    "ld (--rt-prefix with GNU objcopy requires GNU ld `--force-group-allocation` to dissolve COMDAT groups; install `llvm` for `llvm-objcopy` or `binutils` for `ld`, or set BLOOD_LLVM_BIN)"
+                } else {
+                    let same_linux = std.os.target() is .Linux && plan.target.arch() == host_target().arch()
+                    let hint = if same_linux {
+                        "install `lld` (`ld.lld`) or `binutils` (`ld`), or set BLOOD_LLVM_BIN"
+                    } else {
+                        "install `lld` (`ld.lld`) or set BLOOD_LLVM_BIN"
+                    }
+                    "ld.lld ($hint)"
+                }
+                fail LinkFault.Spawn { at: "prelink ${plan.out_path}", path: msg }
+            }
+            ld_opt = Option.Some(ld_tool)
+        }
+        oc_opt = Option.Some(oc)
+    }
+
+    let stage_dir = "${scratch.rsp}.d"
+    let created_rsp = false
+    let created_stage_dir = false
+    let created_tmp = false
+    defer {
+        if created_tmp { std.os.unlink_quiet(scratch.tmp) }
+        if created_stage_dir { std.os.remove_all(stage_dir) ?? () }
+        if created_rsp { std.os.unlink_quiet(scratch.rsp) }
+    }
+    write_rsp_exclusive(scratch.rsp, link_rsp_text(plan, inputs))?
+    created_rsp = true
+
+    let ar_input = "@${scratch.rsp}"
+    if pfx != "" || need_lto {
+        std.os.mkdir(stage_dir, 448u32)?
+        created_stage_dir = true
+        let prelink_obj = path_join_sep(stage_dir, "prelink.o")
+        let prelink_out = if pfx != "" { path_join_sep(stage_dir, "raw.o") } else { prelink_obj.clone() }
+        if need_lto {
+            let Option.Some(lto_ld) = lto_ld_opt else {
+                fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ld.lld" }
+            }
+            if oc_opt is Option.Some(oc) && oc.is_gnu {
+                let Option.Some(fga_ld) = ld_opt else {
+                    fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF linker" }
+                }
+                let lto_obj = path_join_sep(stage_dir, "lto.o")
+                elf_run_tool("prelink ${plan.out_path}", lto_ld, elf_staticlib_lto_prelink_argv(plan, scratch.rsp, lto_obj))?
+                elf_run_tool("prelink ${plan.out_path}", fga_ld.path, ["-r", "--force-group-allocation", safe_arg_path(lto_obj), "-o", safe_arg_path(prelink_out)])?
+                std.os.unlink_quiet(lto_obj)
+            } else {
+                elf_run_tool("prelink ${plan.out_path}", lto_ld, elf_staticlib_lto_prelink_argv(plan, scratch.rsp, prelink_out))?
+            }
+        } else {
+            let Option.Some(ld_tool) = ld_opt else {
+                fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF linker" }
+            }
+            elf_run_tool("prelink ${plan.out_path}", ld_tool.path, elf_staticlib_prelink_argv(scratch.rsp, prelink_out, ld_tool.force_group_alloc, ld_tool.is_llvm))?
+        }
+        if pfx != "" {
+            let Option.Some(oc) = oc_opt else {
+                fail LinkFault.Cc { at: "prelink ${plan.out_path}", exit: 1u32, stderr: "missing ELF objcopy" }
+            }
+            let exports: Vec<str> = plan.export_symbols.clone() ?? []
+            let keep_list = path_join_sep(stage_dir, "keep.list")
+            let loc_obj = path_join_sep(stage_dir, "loc.o")
+            write_rsp_exclusive(keep_list, elf_staticlib_keep_list(exports))?
+            // Run `--keep-global-symbols` before `--redefine-sym` in separate invocations because
+            // `llvm-objcopy` evaluates `--keep-global-symbols` against pre-rename names while GNU
+            // `objcopy` evaluates it against post-rename names.
+            elf_run_tool("localize ${plan.out_path}", oc.path, elf_staticlib_localize_argv(keep_list, prelink_out, loc_obj))?
+            std.os.unlink_quiet(prelink_out)
+            elf_run_tool("redefine ${plan.out_path}", oc.path, elf_staticlib_redefine_argv(pfx, loc_obj, prelink_obj))?
+            std.os.unlink_quiet(loc_obj)
+        }
+        ar_input = safe_arg_path(prelink_obj)
+    }
+
+    // Refuse a pre-existing file or symlink untouched (`EEXIST`), then remove the empty
+    // placeholder so `ar rcsD` creates a fresh archive instead of failing on a zero-byte file or
+    // appending to stale members.
+    write_file_bytes(scratch.tmp, b"")?
+    std.os.unlink_quiet(scratch.tmp)
+    created_tmp = true
+    elf_run_tool("archive ${plan.out_path}", ar_prog, elf_staticlib_ar_argv(scratch.tmp, ar_input, elf_staticlib_ar_is_llvm(ar_prog)))?
+    link_publish(plan, LinkScratch { rsp: scratch.rsp.clone(), tmp: scratch.tmp.clone(), state: scratch.state.clone(), ver: scratch.ver.clone(), pe_stage: Option<WindowsPeStage>.None })?
+    LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(), link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
+}

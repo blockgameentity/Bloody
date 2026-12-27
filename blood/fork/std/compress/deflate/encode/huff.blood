@@ -1,0 +1,963 @@
+/// Canonical Huffman code generation, block planning, and token spelling.
+namespace std.compress.deflate
+
+// --------------------- canonical Huffman & spelling ---------------------
+
+priv const REV4: [u32; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+
+priv fn build_rev8() -> [u8; 256] {
+    let t = [0u8; 256]
+    for i in 0..256u32 {
+        t[i.to_u64()] = ((REV4[(i & 15).to_u64()] << 4) | REV4[((i >> 4) & 15).to_u64()]).to_u8()
+    }
+    t
+}
+
+priv const REV8: [u8; 256] = build_rev8()
+
+/// Reverses the low `len` bits of `code` (`len <= 16`) for LSB-first DEFLATE bit streams.
+@inline
+@overflow(wrap)
+pub fn reverse_bits(code: u32, len: u64) -> u32 {
+    let r = (REV8[(code & 255).to_u64()].to_u32() << 8) | REV8[((code >> 8) & 255).to_u64()].to_u32()
+    r >> ((16 - len) & 31).to_u32()
+}
+
+/// Clamps `lens` to `limit` bits using Kraft-inequality repair (falling back to a balanced
+/// tree) over leaf symbol IDs ordered from rarest to most frequent. Entries with `s >= n`
+/// are ignored sentinel slots from the fast path.
+@cold
+@overflow(wrap)
+priv fn repair_huffman_lengths(order: [u16], n: u64, limit: u64, mut lens: [u8]) {
+    let leaves_len: u64 = order.len()
+    let bl = [0u16; 16]
+    for m in 0..leaves_len {
+        let s: u64 = order[m].to_u64()
+        let d: u64 = if s < n { lens[s].to_u64() } else { 1u64 }
+        if d > limit { bl[limit & 15u64] += 1u16 } else { bl[d & 15u64] += 1u16 }
+    }
+    let target: u64 = 1u64 << (limit & 63u64)
+    let kraft: u64 = 0u64
+    for bits in 1..(limit + 1u64) { kraft += bl[bits & 15u64].to_u64() << ((limit - bits) & 63u64) }
+    while kraft > target {
+        let bits: u64 = limit - 1u64
+        while bits > 0u64 && bl[bits & 15u64] == 0u16 { bits -= 1u64 }
+        if bits == 0u64 || bl[limit & 15u64] == 0u16 { break }
+        bl[bits & 15u64] -= 1u16
+        bl[(bits + 1u64) & 15u64] += 2u16
+        bl[limit & 15u64] -= 1u16
+        kraft -= 1u64
+    }
+    for s in 0..n { lens[s] = 0u8 }
+    if kraft == target {
+        let m: u64 = 0u64
+        let bits: u64 = limit
+        while bits > 0u64 {
+            let count: u64 = bl[bits & 15u64].to_u64()
+            while count > 0u64 && m < leaves_len {
+                let s: u64 = order[m].to_u64()
+                if s < n { lens[s] = bits.to_u8() }
+                m += 1u64
+                count -= 1u64
+            }
+            bits -= 1u64
+        }
+        return
+    }
+    let depth: u64 = 0u64
+    let room: u64 = 1u64
+    while room < leaves_len { room <<= 1u64; depth += 1u64 }
+    let long_count: u64 = 2u64 * leaves_len - room
+    for m in 0..leaves_len {
+        let s: u64 = order[m].to_u64()
+        if s < n { lens[s] = if m < long_count { depth.to_u8() } else { (depth - 1u64).to_u8() } }
+    }
+}
+
+/// Fast path for `huffman_lengths_into` when every frequency fits in 22 bits (`< 4,194,304`)
+/// and the frequency sum fits in `< 0x007f_fff0` (preserving the `0xffff_ffff` merge sentinel):
+/// stable 1/2-pass 8-bit LSD radix sort (insertion-sort fallback for `max_f >= 65_536`) on
+/// packed `(freq << 9) | sym`, in-place sentinel two-queue Huffman reusing
+/// `packed` for internal weights/parents, and Kraft overflow repair.
+@overflow(wrap)
+priv fn huffman_lengths_fast(freqs: [u32], limit: u64, mut lens: [u8]) {
+    let n: u64 = freqs.len()
+    if n == 0u64 || n > 288u64 || lens.len() < n || limit == 0u64 || limit > 15u64 { return }
+    let cnt_lo = [0u16; 256]
+    let packed = [0u32; 512]
+    let leaves_len: u64 = 0u64
+    let max_f: u32 = 0u32
+    for s in 0..n {
+        let f: u32 = freqs[s]
+        if f > 0u32 {
+            if f > max_f { max_f = f }
+            cnt_lo[(f & 255u32).to_u64()] += 1u16
+            packed[leaves_len & 511u64] = (f << 9u32) | s.to_u32()
+            leaves_len += 1u64
+        }
+    }
+    while leaves_len < 2u64 && leaves_len < n {
+        let s: u64 = 0u64
+        while s < n {
+            if freqs[s] == 0u32 {
+                let present: bool = for k in 0..leaves_len {
+                    if (packed[k & 511u64] & 511u32).to_u64() == s { break true }
+                } else { false }
+                if !present {
+                    packed[leaves_len & 511u64] = (1u32 << 9u32) | s.to_u32()
+                    leaves_len += 1u64
+                    break
+                }
+            }
+            s += 1u64
+        }
+        if s >= n { break }
+    }
+    if leaves_len == 0u64 || leaves_len > 288u64 { return }
+    if leaves_len == 1u64 {
+        let s0: u64 = (packed[0] & 511u32).to_u64()
+        if s0 < n { lens[s0] = 1u8 }
+        return
+    }
+    if leaves_len == 2u64 {
+        let s0: u64 = (packed[0] & 511u32).to_u64()
+        let s1: u64 = (packed[1] & 511u32).to_u64()
+        if s0 < n { lens[s0] = 1u8 }
+        if s1 < n { lens[s1] = 1u8 }
+        return
+    }
+    // Stable 8-bit LSD radix sort on frequency (ascending `s` already preserved from the scan).
+    let acc: u16 = 0u16
+    for b in 0..256u64 {
+        let c: u16 = cnt_lo[b]
+        cnt_lo[b] = acc
+        acc += c
+    }
+    let sorted = [0u32; 512]
+    for k in 0..leaves_len {
+        let p: u32 = packed[k]
+        let b: u64 = ((p >> 9u32) & 255u32).to_u64()
+        let dst: u64 = cnt_lo[b].to_u64()
+        cnt_lo[b] = (dst + 1u64).to_u16()
+        sorted[dst & 511u64] = p
+    }
+    if max_f >= 256u32 {
+        let cnt_hi = [0u16; 256]
+        for k in 0..leaves_len {
+            let b: u64 = ((sorted[k] >> 17u32) & 255u32).to_u64()
+            cnt_hi[b] += 1u16
+        }
+        let acc2: u16 = 0u16
+        for b in 0..256u64 {
+            let c: u16 = cnt_hi[b]
+            cnt_hi[b] = acc2
+            acc2 += c
+        }
+        for k in 0..leaves_len {
+            let p: u32 = sorted[k]
+            let b: u64 = ((p >> 17u32) & 255u32).to_u64()
+            let dst: u64 = cnt_hi[b].to_u64()
+            cnt_hi[b] = (dst + 1u64).to_u16()
+            packed[dst & 511u64] = p
+        }
+        for k in 0..leaves_len { sorted[k] = packed[k] }
+        if max_f >= 65_536u32 {
+            let k: u64 = 1u64
+            while k < leaves_len {
+                let v: u32 = sorted[k]
+                let j: u64 = k
+                while j > 0u64 && sorted[j - 1u64] > v {
+                    sorted[j] = sorted[j - 1u64]
+                    j -= 1u64
+                }
+                sorted[j] = v
+                k += 1u64
+            }
+        }
+    }
+    // Sentinel-terminated two-queue Huffman merge (ties favor leaves, matching classic queue).
+    // Once a leaf is popped, its upper 23 bits store its parent internal index; once an internal
+    // node is popped, its slot in `packed` stores its parent internal index.
+    sorted[leaves_len] = 0xffff_ffffu32
+    packed[0] = 0xffff_ffffu32
+    let merges: u64 = leaves_len - 1u64
+    let int_len: u64 = 0u64
+    let li: u64 = 0u64
+    let ii: u64 = 0u64
+    while int_len < merges {
+        let lpi: u64 = li & 511u64
+        let ipi: u64 = ii & 511u64
+        let lp0: u32 = sorted[lpi]
+        let lw0: u32 = lp0 >> 9u32
+        let iw0: u32 = packed[ipi]
+        let wa: u32 = if lw0 <= iw0 {
+            sorted[lpi] = (lp0 & 511u32) | (int_len.to_u32() << 9u32)
+            li += 1u64
+            lw0
+        } else {
+            packed[ipi] = int_len.to_u32()
+            ii += 1u64
+            iw0
+        }
+        let lpi1: u64 = li & 511u64
+        let ipi1: u64 = ii & 511u64
+        let lp1: u32 = sorted[lpi1]
+        let lw1: u32 = lp1 >> 9u32
+        let iw1: u32 = packed[ipi1]
+        let wb: u32 = if lw1 <= iw1 {
+            sorted[lpi1] = (lp1 & 511u32) | (int_len.to_u32() << 9u32)
+            li += 1u64
+            lw1
+        } else {
+            packed[ipi1] = int_len.to_u32()
+            ii += 1u64
+            iw1
+        }
+        packed[int_len] = wa + wb
+        int_len += 1u64
+        packed[int_len] = 0xffff_ffffu32
+    }
+    let idx: u64 = int_len - 1u64
+    packed[idx & 511u64] = 0u32
+    while idx > 0u64 {
+        idx -= 1u64
+        let ix: u64 = idx & 511u64
+        packed[ix] = packed[packed[ix].to_u64() & 511u64] + 1u32
+    }
+    let maxlen: u64 = 0u64
+    for m in 0..leaves_len {
+        let p: u32 = sorted[m]
+        let s: u64 = (p & 511u32).to_u64()
+        let d: u64 = packed[(p >> 9u32).to_u64() & 511u64].to_u64() + 1u64
+        if s < n { lens[s] = d.to_u8() }
+        if d > maxlen { maxlen = d }
+    }
+    if maxlen <= limit { return }
+    let order = [0u16; 288]
+    for m in 0..leaves_len { order[m] = (sorted[m] & 511u32).to_u16() }
+    repair_huffman_lengths(order[0..leaves_len], n, limit, mut lens)
+}
+
+/// Code lengths for `freqs` (at most 288 symbols), limited to `limit` bits, written into `lens`
+/// with zero heap allocations. Two-queue Huffman over frequency-sorted leaves, then overflow
+/// repair reassigning the longest codes to the rarest symbols.
+@overflow(wrap)
+priv fn huffman_lengths_into(freqs: [u32], limit: u64, mut lens: [u8]) {
+    let n: u64 = freqs.len()
+    if n == 0u64 || n > 288u64 || lens.len() < n { return }
+    let max_f: u32 = 0u32
+    let sum_f: u64 = 0u64
+    for s in 0..n {
+        lens[s] = 0u8
+        let f: u32 = freqs[s]
+        if f > max_f { max_f = f }
+        sum_f += f.to_u64()
+    }
+    if max_f < 0x0040_0000u32 && sum_f < 0x007f_fff0u64 {
+        huffman_lengths_fast(freqs, limit, mut lens)
+        return
+    }
+    let leaves = [0u16; 288]
+    let internals = [0u16; 288]
+    let weight = [0u64; 576]
+    let parent = [0u16; 576]
+    huffman_lengths_with(freqs, limit, mut lens, mut leaves, mut internals, mut weight, mut parent)
+}
+
+@overflow(wrap)
+priv fn huffman_lengths_with(
+    freqs: [u32], limit: u64, mut lens: [u8],
+    mut leaves: [u16], mut internals: [u16], mut weight: [u64], mut parent: [u16],
+) {
+    let n: u64 = freqs.len()
+    let leaves_len: u64 = 0
+    for s in 0..n {
+        if freqs[s] > 0 {
+            leaves[leaves_len] = s.to_u16()
+            leaves_len += 1
+        }
+    }
+    while leaves_len < 2 && leaves_len < n {
+        let pick: u64 = 0
+        let found: bool = for s in 0..n {
+            if freqs[s] == 0 {
+                let present: bool = for k in 0..leaves_len { if leaves[k].to_u64() == s { break true } } else { false }
+                if !present {
+                    pick = s
+                    break true
+                }
+            }
+        } else { false }
+        if !found { break }
+        leaves[leaves_len] = pick.to_u16()
+        leaves_len += 1
+    }
+    if leaves_len == 1 {
+        lens[leaves[0].to_u64()] = 1
+        return
+    }
+    for k in 0..leaves_len {
+        let s = leaves[k].to_u64()
+        let f = freqs[s].to_u64()
+        weight[s] = if f == 0 { 1 } else { f }
+    }
+    let k: u64 = 1
+    while k < leaves_len {
+        let v: u16 = leaves[k]
+        let wv: u64 = weight[v.to_u64()]
+        let j: u64 = k
+        while j > 0 && weight[leaves[j - 1].to_u64()] > wv {
+            leaves[j] = leaves[j - 1]
+            j -= 1
+        }
+        leaves[j] = v
+        k += 1
+    }
+    let int_len: u64 = 0
+    let li: u64 = 0
+    let ii: u64 = 0
+    let next: u64 = n
+    while (leaves_len - li) + (int_len - ii) > 1 {
+        let a: u64 = if li < leaves_len && (ii >= int_len || weight[leaves[li].to_u64()] <= weight[internals[ii].to_u64()]) {
+            let v = leaves[li].to_u64(); li += 1; v
+        } else {
+            let v = internals[ii].to_u64(); ii += 1; v
+        }
+        let b: u64 = if li < leaves_len && (ii >= int_len || weight[leaves[li].to_u64()] <= weight[internals[ii].to_u64()]) {
+            let v = leaves[li].to_u64(); li += 1; v
+        } else {
+            let v = internals[ii].to_u64(); ii += 1; v
+        }
+        weight[next] = weight[a] + weight[b]
+        parent[a] = next.to_u16()
+        parent[b] = next.to_u16()
+        internals[int_len] = next.to_u16()
+        int_len += 1
+        next += 1
+    }
+    parent[next - 1] = 0
+    let idx: u64 = next - 1
+    while idx > n {
+        idx -= 1
+        parent[idx] = parent[parent[idx].to_u64()] + 1
+    }
+    let maxlen: u64 = 0
+    for m in 0..leaves_len {
+        let s = leaves[m].to_u64()
+        let d = parent[parent[s].to_u64()].to_u64() + 1
+        lens[s] = d.to_u8()
+        if d > maxlen { maxlen = d }
+    }
+    if maxlen <= limit { return }
+    repair_huffman_lengths(leaves[0..leaves_len], n, limit, mut lens)
+}
+
+/// Widths come from the RFC's 0..15 code-length symbols or the encoder's
+/// length-limited trees. Width zero omits a symbol from the code space.
+@inline
+@overflow(wrap)
+priv fn code_counts(lengths: [u8]) -> [u32; 16] {
+    let counts = [0u32; 16]
+    for width in lengths {
+        counts[(width & 15u8).to_u64()] += 1u32
+    }
+    counts[0] = 0u32
+    counts
+}
+
+@inline
+@overflow(wrap)
+priv fn code_starts(counts: [u32; 16]) -> [u32; 16] {
+    let next = [0u32; 16]
+    for i in 1..16u64 { next[i] = (next[i - 1u64] + counts[i - 1u64]) << 1u32 }
+    next
+}
+
+@overflow(wrap)
+priv fn canonical_codes_into(lens: [u8], mut codes: [u32]) {
+    let n: u64 = lens.len()
+    if n > codes.len() { return }
+    let next = code_starts(code_counts(lens))
+    for i in 0..n {
+        let l: u64 = lens[i].to_u64()
+        let li: u64 = l & 15u64
+        let c: u32 = next[li]
+        let nz: bool = l != 0u64
+        next[li] = c + (if nz { 1u32 } else { 0u32 })
+        codes[i] = if nz { reverse_bits(c, l) } else { 0u32 }
+    }
+}
+
+pub const CL_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Stack-allocated dynamic-block plan reused across blocks with zero heap allocations.
+priv struct BlockPlan {
+    priv lit_lens: [u8; 288],
+    priv dist_lens: [u8; 32],
+    priv cl_lens: [u8; 20],
+    priv run_syms: [u8; 320],
+    priv run_extras: [u8; 320],
+    priv run_len: u64,
+    priv hlit: u64,
+    priv hdist: u64,
+    priv hclen: u64,
+}
+
+priv fn cl_extra(symbol: u64) -> u64 {
+    if symbol == 16 { 2 } else if symbol == 17 { 3 } else if symbol == 18 { 7 } else { 0 }
+}
+
+@overflow(wrap)
+priv fn plan_block_into(mut plan: BlockPlan, lit_n: u64, dist_n: u64) {
+    if lit_n < 257u64 || lit_n > 288u64 || dist_n < 1u64 || dist_n > 32u64 { return }
+    let hlit: u64 = 257u64
+    for i in 257u64..lit_n { if plan.lit_lens[i] != 0u8 { hlit = i + 1u64 } }
+    let hdist: u64 = 1u64
+    for i in 1u64..dist_n { if plan.dist_lens[i] != 0u8 { hdist = i + 1u64 } }
+    if hlit > 288u64 || hdist > 32u64 { return }
+    let total: u64 = hlit + hdist
+    let all = [0u8; 512]
+    for k in 0..hlit { all[k & 511u64] = plan.lit_lens[k] & 15u8 }
+    for k in 0..hdist { all[(hlit + k) & 511u64] = plan.dist_lens[k] & 15u8 }
+    all[total & 511u64] = 255u8
+    let rl: u64 = 0u64
+    let cl_freq = [0u32; 19]
+    let i: u64 = 0u64
+    while i < total && rl < 320u64 {
+        let v: u8 = all[i & 511u64]
+        if v == 0u8 {
+            let run: u64 = 1u64
+            while run < 138u64 && all[(i + run) & 511u64] == 0u8 { run += 1u64 }
+            if run >= 11u64 {
+                plan.run_syms[rl] = 18u8; plan.run_extras[rl] = (run - 11u64).to_u8(); rl += 1u64
+                cl_freq[18] += 1u32; i += run
+            } else if run >= 3u64 {
+                plan.run_syms[rl] = 17u8; plan.run_extras[rl] = (run - 3u64).to_u8(); rl += 1u64
+                cl_freq[17] += 1u32; i += run
+            } else {
+                plan.run_syms[rl] = 0u8; plan.run_extras[rl] = 0u8; rl += 1u64
+                cl_freq[0] += 1u32; i += 1u64
+            }
+        } else {
+            plan.run_syms[rl] = v; plan.run_extras[rl] = 0u8; rl += 1u64
+            cl_freq[(v & 15u8).to_u64()] += 1u32; i += 1u64
+            let run: u64 = 0u64
+            while run < 6u64 && all[(i + run) & 511u64] == v { run += 1u64 }
+            if run >= 3u64 && rl < 320u64 {
+                plan.run_syms[rl] = 16u8; plan.run_extras[rl] = (run - 3u64).to_u8(); rl += 1u64
+                cl_freq[16] += 1u32; i += run
+            }
+        }
+    }
+    huffman_lengths_into(cl_freq, 7u64, mut plan.cl_lens)
+    let hclen: u64 = 4u64
+    let k: u64 = 18u64
+    while k >= 4u64 {
+        let sym: u64 = CL_ORDER[k].to_u64()
+        if sym < 20u64 && plan.cl_lens[sym] != 0u8 {
+            hclen = k + 1u64
+            break
+        }
+        k -= 1u64
+    }
+    plan.run_len = rl
+    plan.hlit = hlit
+    plan.hdist = hdist
+    plan.hclen = hclen
+}
+
+@overflow(wrap)
+priv fn block_plan_bits(plan: BlockPlan, lit_freq: [u32], dist_freq: [u32]) -> u64 {
+    let hlit: u64 = plan.hlit
+    let hdist: u64 = plan.hdist
+    let rlen: u64 = plan.run_len
+    if hlit < 257u64 || hlit > 286u64 || hdist > 30u64 || rlen > 320u64 || lit_freq.len() < hlit || dist_freq.len() < hdist {
+        return 0u64
+    }
+    let total: u64 = 17u64 + plan.hclen * 3u64
+    for k in 0..rlen {
+        let si: u64 = plan.run_syms[k].to_u64()
+        if si < 20u64 { total += plan.cl_lens[si].to_u64() + cl_extra(si) }
+    }
+    for s in 0..257u64 {
+        total += lit_freq[s].to_u64() * plan.lit_lens[s].to_u64()
+    }
+    for s in 257u64..hlit {
+        total += lit_freq[s].to_u64() * (plan.lit_lens[s].to_u64() + LENGTH_EXTRA[s - 257u64].to_u64())
+    }
+    for d in 0..hdist {
+        total += dist_freq[d].to_u64() * (plan.dist_lens[d].to_u64() + DIST_EXTRA[d].to_u64())
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn fixed_code(symbol: u64) -> (u32, u64) {
+    if symbol < 144 { (0x30 + symbol.to_u32(), 8) }
+    else if symbol < 256 { (0x190 + (symbol - 144).to_u32(), 9) }
+    else if symbol < 280 { ((symbol - 256).to_u32(), 7) }
+    else { (0xc0 + (symbol - 280).to_u32(), 8) }
+}
+
+priv fn build_fixed_enc_lit() -> [u32; 256] {
+    let t = [0u32; 256]
+    for s in 0..256u64 {
+        let (c, b) = fixed_code(s)
+        t[s] = (reverse_bits(c, b) << 4) | b.to_u32()
+    }
+    t
+}
+
+priv const FIXED_ENC_LIT: [u32; 256] = build_fixed_enc_lit()
+
+// Unpacked SoA single-base-pointer spelling table (12.5 KiB):
+//   first_val[lo]: first code + length extra bits (u64 for folded or-from-memory)
+//   first_len[lo]: first bit count (u8, 0..20)
+//   mul[s]:        second multiplier 1 << dlen (u32 for folded imul-from-memory; 0 for literals)
+//   less[s]:       wrapping u32 offset subtracted from (tok >> 9) * mul; absorbs
+//                  ((di + 1) << 15) * mul so (tok >> 9) needs no 0x7fff mask. Exact mod 2^32
+//                  since (dm1 - base) * mul + code < 2^28.
+//   sec_len[s]:    second bit count (u64 for folded add-from-memory)
+priv struct Spelling {
+    priv first_val: [u64; 512],
+    priv first_len: [u8; 512],
+    priv mul: [u32; 512],
+    priv less: [u32; 512],
+    priv sec_len: [u64; 512],
+}
+
+@overflow(wrap)
+priv fn build_spelling(lit_codes: [u32], lit_lens: [u8], hlit: u64, dist_codes: [u32], dist_lens: [u8], hdist: u64) -> Spelling {
+    let sp = Spelling {
+        first_val: [0u64; 512],
+        first_len: [0u8; 512],
+        mul: [0u32; 512],
+        less: [0u32; 512],
+        sec_len: [0u64; 512],
+    }
+    if lit_codes.len() < 286u64 || lit_lens.len() < 286u64 || dist_codes.len() < 30u64 || dist_lens.len() < 30u64 || hlit > 286u64 || hdist > 30u64 {
+        return sp
+    }
+    let s: u64 = 0u64
+    while s < 256u64 {
+        let c: u32 = lit_codes[s]
+        let l: u8 = lit_lens[s]
+        sp.first_val[s] = c.to_u64()
+        sp.first_len[s] = l
+        sp.less[256u64 + s] = 0u32 - c
+        sp.sec_len[256u64 + s] = l.to_u64()
+        s += 1u64
+    }
+    let len: u64 = 3u64
+    while len < 259u64 {
+        let li: u64 = LEN_SYM[len].to_u64() & 31u64
+        let sym: u64 = 257u64 + li
+        if li < 29u64 && sym < hlit {
+            let l: u32 = lit_lens[sym].to_u32()
+            if l > 0u32 {
+                let extra: u32 = (len - LENGTH_BASE[li].to_u64()).to_u32()
+                let cnt: u8 = (l + LENGTH_EXTRA[li].to_u32()).to_u8()
+                sp.first_val[253u64 + len] = (lit_codes[sym] | (extra << (l & 31u32))).to_u64()
+                sp.first_len[253u64 + len] = cnt
+            }
+        }
+        len += 1u64
+    }
+    let di: u64 = 0u64
+    while di < hdist {
+        let l: u32 = dist_lens[di].to_u32()
+        if l > 0u32 {
+            let mul: u32 = 1u32 << (l & 31u32)
+            let base: u32 = (DIST_BASE[di] - 1u16).to_u32()
+            let hi_off: u32 = (di.to_u32() + 1u32) << 15u32
+            let less: u32 = (base + hi_off) * mul - dist_codes[di]
+            let bits: u64 = (l + DIST_EXTRA[di].to_u32()).to_u64()
+            let idx: u64 = (di + 1u64) << 1u64
+            sp.mul[idx] = mul; sp.less[idx] = less; sp.sec_len[idx] = bits
+            sp.mul[idx + 1u64] = mul; sp.less[idx + 1u64] = less; sp.sec_len[idx + 1u64] = bits
+        }
+        di += 1u64
+    }
+    sp
+}
+
+priv fn build_fixed_spelling() -> Spelling {
+    let lc = [0u32; 288]
+    let ll = [0u8; 288]
+    for s in 0..286u64 {
+        let (c, b) = fixed_code(s)
+        lc[s] = reverse_bits(c, b)
+        ll[s] = b.to_u8()
+    }
+    let dc = [0u32; 32]
+    let dl = [0u8; 32]
+    for d in 0..30u64 {
+        dc[d] = reverse_bits(d.to_u32(), 5)
+        dl[d] = 5u8
+    }
+    build_spelling(lc, ll, 286, dc, dl, 30)
+}
+
+priv const FIXED_SPELLING: Spelling = build_fixed_spelling()
+
+/// Out-of-line cold capacity growth wrapper for block output buffers.
+@cold
+priv fn emit_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) {
+    deflate_grow_u8(mut b, used, new_cap)
+}
+
+/// Lean two-token fast loop over up to 8,192 pairs (`end_lim - i_in <= 16,384`) into a 65,544-byte
+/// output window starting at `base_p`. Merges the first token into `acc` before decoding the second
+/// so its value and length do not stay live across the second lookup. Each accepted pair fits in
+/// `<= 63` bits (flushing `<= 7` bytes), so `lp <= 57,344 < 65,536` on every store.
+@inline(always)
+@overflow(wrap)
+priv fn emit_pairs_core(
+    toks: [u32], end_lim: u64, sp: Spelling, mut dst: [u8],
+    base_p: u64, i_in: u64, acc_in: u64, nb_in: u64,
+    win_bytes: u64, max_toks: u64, pmask: u64,
+) -> (u64, u64, u64) {
+    let ntoks: u64 = toks.len()
+    let dlen: u64 = dst.len()
+    if ntoks < 2u64 || dlen < win_bytes || dlen > (1u64 << 60) || base_p > dlen - win_bytes { return (i_in, acc_in, nb_in & 7u64) }
+    if end_lim >= ntoks || i_in >= end_lim || end_lim - i_in > max_toks { return (i_in, acc_in, nb_in & 7u64) }
+    let i: u64 = i_in
+    let lp: u64 = 0u64
+    let acc: u64 = acc_in
+    let nb: u64 = nb_in & 7u64
+    while i < end_lim {
+        let t0: u64 = toks[i].to_u64()
+        let lo0: u64 = t0 & 511u64
+        let s0: u64 = t0 >> 23u64
+        let r0: u32 = (t0 >> 9u64).to_u32() * sp.mul[s0] - sp.less[s0]
+        let c0: u64 = sp.first_len[lo0].to_u64()
+        let v0: u64 = (r0.to_u64() << (c0 & 63u64)) | sp.first_val[lo0]
+        acc |= v0 << (nb & 63u64)
+        let nb0: u64 = nb + c0 + sp.sec_len[s0]
+
+        let t1: u64 = toks[i + 1u64].to_u64()
+        let lo1: u64 = t1 & 511u64
+        let s1: u64 = t1 >> 23u64
+        let c1: u64 = sp.first_len[lo1].to_u64()
+        let nb01: u64 = nb0 + c1 + sp.sec_len[s1]
+        if nb01 > 63u64 {
+            std.bytes.store_u64_le_slice(mut dst, base_p + (lp & pmask), acc)
+            lp += nb0 >> 3u64
+            acc >>= nb0 & 0x38u64
+            nb = nb0 & 7u64
+            return (i + 1u64, acc, (lp << 8u64) | nb)
+        }
+        let r1: u32 = (t1 >> 9u64).to_u32() * sp.mul[s1] - sp.less[s1]
+        let v1: u64 = (r1.to_u64() << (c1 & 63u64)) | sp.first_val[lo1]
+        acc |= v1 << (nb0 & 63u64)
+        std.bytes.store_u64_le_slice(mut dst, base_p + (lp & pmask), acc)
+        lp += nb01 >> 3u64
+        acc >>= nb01 & 0x38u64
+        nb = nb01 & 7u64
+        i += 2u64
+    }
+    (i, acc, (lp << 8u64) | nb)
+}
+
+@overflow(wrap)
+priv fn emit_pairs_64k(
+    toks: [u32], end_lim: u64, sp: Spelling, mut dst: [u8],
+    base_p: u64, i_in: u64, acc_in: u64, nb_in: u64,
+) -> (u64, u64, u64) {
+    emit_pairs_core(toks, end_lim, sp, mut dst, base_p, i_in, acc_in, nb_in, 65_544u64, 16_384u64, 65_535u64)
+}
+
+/// Lean two-token fast loop over up to 128 pairs (`end_lim - i_in <= 256`) into a 1,032-byte
+/// output window starting at `base_p`.
+@overflow(wrap)
+priv fn emit_pairs_1k(
+    toks: [u32], end_lim: u64, sp: Spelling, mut dst: [u8],
+    base_p: u64, i_in: u64, acc_in: u64, nb_in: u64,
+) -> (u64, u64, u64) {
+    emit_pairs_core(toks, end_lim, sp, mut dst, base_p, i_in, acc_in, nb_in, 1_032u64, 256u64, 1_023u64)
+}
+
+/// Branchless two-token emitter using overlapping 64-bit little-endian reservoir stores and an
+/// unpacked SoA spelling table. Pairs totaling `<= 56` bits combine in parallel and emit in one
+/// 8-byte store; rare pairs exceeding 56 bits emit the first token and continue.
+@overflow(wrap)
+priv fn emit_tokens_packed(
+    mut w: BitWriter, mut out: Vec<u8>, toks: [u32], sp: Spelling,
+    eob_code: u64, eob_len: u64, max_payload_bits: u64,
+) {
+    let base: u64 = out.len()
+    let raw_need: u64 = ((w.nb + max_payload_bits + 7u64) >> 3u64) + 24u64
+    let need: u64 = if out.items.len() >= 262_144u64 && raw_need <= (1u64 << 59) { raw_need + 65_544u64 } else { raw_need }
+    if base > (1u64 << 60) || max_payload_bits > (1u64 << 60) || w.nb > 64u64 || need < 24u64 || need > (1u64 << 60) { return }
+    if out.items.len() < base + need {
+        emit_grow_u8(mut out.items, base, base + need)
+    }
+    if out.items.len() < base + need { return }
+    let bp: u64 = {
+        let dst = out.items.slice_u8_mut(base, base + need)
+        let dlen: u64 = dst.len()
+        if dlen < 24u64 || dlen > (1u64 << 60) { return }
+        let acc: u64 = w.acc
+        let nb: u64 = w.nb
+        let p: u64 = 0u64
+        while nb >= 8u64 && p < dlen {
+            dst[p] = acc.to_u8()
+            acc >>= 8u64; nb -= 8u64; p += 1u64
+        }
+        let ntoks: u64 = toks.len()
+        if ntoks > (1u64 << 60) { return }
+        let dst_lim: u64 = dlen - 8u64
+        let i: u64 = 0u64
+        if ntoks >= 2u64 {
+            let limit: u64 = ntoks - 1u64
+            if dlen >= 65_544u64 {
+                let win_lim64: u64 = dlen - 65_544u64
+                while i < limit && p <= win_lim64 {
+                    let rem_l: u64 = limit - i
+                    let end_lim: u64 = i + (if rem_l < 16_384u64 { rem_l } else { 16_384u64 })
+                    let (ni, nacc, packed) = emit_pairs_64k(toks, end_lim, sp, mut dst, p, i, acc, nb)
+                    if ni <= i { break }
+                    i = ni
+                    acc = nacc
+                    p += packed >> 8u64
+                    nb = packed & 7u64
+                }
+            }
+            if dlen >= 1_032u64 {
+                let win_lim: u64 = dlen - 1_032u64
+                while i < limit && p <= win_lim {
+                    let rem_l: u64 = limit - i
+                    let end_lim: u64 = i + (if rem_l < 256u64 { rem_l } else { 256u64 })
+                    let (ni, nacc, packed) = emit_pairs_1k(toks, end_lim, sp, mut dst, p, i, acc, nb)
+                    if ni <= i { break }
+                    i = ni
+                    acc = nacc
+                    p += packed >> 8u64
+                    nb = packed & 7u64
+                }
+            }
+            while i < limit && p <= dst_lim {
+                let t0: u32 = toks[i]
+                let lo0: u64 = (t0 & 511u32).to_u64()
+                let s0: u64 = (t0 >> 23u32).to_u64()
+                let r0: u32 = (t0 >> 9u32) * sp.mul[s0] - sp.less[s0]
+                let c0: u64 = sp.first_len[lo0].to_u64()
+                let v0: u64 = (r0.to_u64() << (c0 & 63u64)) | sp.first_val[lo0]
+                let n0: u64 = c0 + sp.sec_len[s0]
+
+                let t1: u32 = toks[i + 1u64]
+                let lo1: u64 = (t1 & 511u32).to_u64()
+                let s1: u64 = (t1 >> 23u32).to_u64()
+                let r1: u32 = (t1 >> 9u32) * sp.mul[s1] - sp.less[s1]
+                let c1: u64 = sp.first_len[lo1].to_u64()
+                let v1: u64 = (r1.to_u64() << (c1 & 63u64)) | sp.first_val[lo1]
+                let n01: u64 = n0 + c1 + sp.sec_len[s1]
+
+                if n01 > 56u64 {
+                    acc |= v0 << (nb & 63u64)
+                    nb += n0
+                    std.bytes.store_u64_le_slice(mut dst, p, acc)
+                    p += nb >> 3u64
+                    acc >>= nb & 0x38u64
+                    nb &= 7u64
+                    i += 1u64
+                    continue
+                }
+                let v01: u64 = v0 | (v1 << (n0 & 63u64))
+                acc |= v01 << (nb & 63u64)
+                nb += n01
+                std.bytes.store_u64_le_slice(mut dst, p, acc)
+                p += nb >> 3u64
+                acc >>= nb & 0x38u64
+                nb &= 7u64
+                i += 2u64
+            }
+        }
+        while i < ntoks && p <= dst_lim {
+            let t0: u32 = toks[i]
+            let lo0: u64 = (t0 & 511u32).to_u64()
+            let s0: u64 = (t0 >> 23u32).to_u64()
+            let r0: u32 = (t0 >> 9u32) * sp.mul[s0] - sp.less[s0]
+            let c0: u64 = sp.first_len[lo0].to_u64()
+            let v0: u64 = (r0.to_u64() << (c0 & 63u64)) | sp.first_val[lo0]
+            let n0: u64 = c0 + sp.sec_len[s0]
+            acc |= v0 << (nb & 63u64)
+            nb += n0
+            std.bytes.store_u64_le_slice(mut dst, p, acc)
+            p += nb >> 3u64
+            acc >>= nb & 0x38u64
+            nb &= 7u64
+            i += 1u64
+        }
+        acc |= eob_code << (nb & 63u64)
+        nb += eob_len
+        while nb >= 8u64 && p < dlen {
+            dst[p] = acc.to_u8()
+            acc >>= 8u64; nb -= 8u64; p += 1u64
+        }
+        w.acc = acc; w.nb = nb
+        p
+    }
+    out.truncate(base + bp)
+}
+
+@overflow(wrap)
+priv fn emit_dynamic_packed(mut w: BitWriter, mut out: Vec<u8>, final: bool, toks: [u32], plan: BlockPlan, max_bits: u64) {
+    let hlit: u64 = plan.hlit
+    let hdist: u64 = plan.hdist
+    let hclen: u64 = plan.hclen
+    let rlen: u64 = plan.run_len
+    let base: u64 = out.len()
+    if hlit < 257u64 || hlit > 286u64 || hdist < 1u64 || hdist > 30u64 || hclen < 4u64 || hclen > 19u64 || rlen > 320u64 { return }
+    if base > (1u64 << 60) || max_bits > (1u64 << 60) || w.nb > 64u64 { return }
+    let cl_codes = [0u32; 19]
+    canonical_codes_into(plan.cl_lens[0..19], mut cl_codes)
+    let lit_codes = [0u32; 288]
+    canonical_codes_into(plan.lit_lens[0..hlit], mut lit_codes)
+    let dist_codes = [0u32; 32]
+    canonical_codes_into(plan.dist_lens[0..hdist], mut dist_codes)
+
+    // Pre-reserve header + payload + 24-byte overlapping-store slack once per block.
+    let hdr_bits: u64 = 17u64 + hclen * 3u64 + rlen * 14u64
+    let need: u64 = ((w.nb + hdr_bits + max_bits + 7u64) >> 3u64) + 24u64
+    if need < 24u64 || need > (1u64 << 60) { return }
+    if out.items.len() < base + need {
+        emit_grow_u8(mut out.items, base, base + need)
+    }
+    if out.items.len() < base + need { return }
+    let hp: u64 = {
+        let dst = out.items.slice_u8_mut(base, base + need)
+        let dlen: u64 = dst.len()
+        if dlen < 24u64 || dlen > (1u64 << 60) { return }
+        let acc: u64 = w.acc
+        let nb: u64 = w.nb
+        let p: u64 = 0u64
+        while nb >= 8u64 && p < dlen {
+            dst[p] = acc.to_u8(); acc >>= 8u64; nb -= 8u64; p += 1u64
+        }
+        let hdr: u64 = (if final { 1u64 } else { 0u64 })
+            | (2u64 << 1u64)
+            | ((hlit - 257u64) << 3u64)
+            | ((hdist - 1u64) << 8u64)
+            | ((hclen - 4u64) << 13u64)
+        acc |= hdr << (nb & 63u64); nb += 17u64
+        while nb >= 8u64 && p < dlen {
+            dst[p] = acc.to_u8(); acc >>= 8u64; nb -= 8u64; p += 1u64
+        }
+        let dst_lim: u64 = dlen - 8u64
+        let i: u64 = 0u64
+        while i < hclen {
+            let s: u64 = CL_ORDER[i].to_u64()
+            if s < 20u64 {
+                acc |= plan.cl_lens[s].to_u64() << (nb & 63u64); nb += 3u64
+            }
+            i += 1u64
+            if nb >= 48u64 && p <= dst_lim {
+                std.bytes.store_u64_le_slice(mut dst, p, acc)
+                p += nb >> 3u64; acc >>= nb & 0x38u64; nb &= 7u64
+            }
+        }
+        if p <= dst_lim {
+            std.bytes.store_u64_le_slice(mut dst, p, acc)
+            p += nb >> 3u64; acc >>= nb & 0x38u64; nb &= 7u64
+        }
+        let k: u64 = 0u64
+        while k < rlen {
+            let s: u64 = plan.run_syms[k].to_u64()
+            if s < 19u64 {
+                acc |= cl_codes[s].to_u64() << (nb & 63u64); nb += plan.cl_lens[s].to_u64()
+                acc |= plan.run_extras[k].to_u64() << (nb & 63u64); nb += cl_extra(s)
+                if nb >= 32u64 && p <= dst_lim {
+                    std.bytes.store_u64_le_slice(mut dst, p, acc)
+                    p += nb >> 3u64; acc >>= nb & 0x38u64; nb &= 7u64
+                }
+            }
+            k += 1u64
+        }
+        while nb >= 8u64 && p < dlen {
+            dst[p] = acc.to_u8(); acc >>= 8u64; nb -= 8u64; p += 1u64
+        }
+        w.acc = acc; w.nb = nb
+        p
+    }
+    out.truncate(base + hp)
+
+    let sp = build_spelling(lit_codes, plan.lit_lens, hlit, dist_codes, plan.dist_lens, hdist)
+    emit_tokens_packed(mut w, mut out, toks, sp, lit_codes[256].to_u64(), plan.lit_lens[256].to_u64(), max_bits)
+}
+
+@overflow(wrap)
+priv fn fixed_bits(lit_freq: [u32], dist_freq: [u32]) -> u64 {
+    let total: u64 = 3
+    for s in 0..144 { total += lit_freq[s].to_u64() * 8 }
+    for s in 144..256 { total += lit_freq[s].to_u64() * 9 }
+    total += lit_freq[256].to_u64() * 7
+    for s in 257..280 { total += lit_freq[s].to_u64() * (7 + LENGTH_EXTRA[s - 257].to_u64()) }
+    for s in 280..286 { total += lit_freq[s].to_u64() * (8 + LENGTH_EXTRA[s - 257].to_u64()) }
+    for d in 0..30 { total += dist_freq[d].to_u64() * (5 + DIST_EXTRA[d].to_u64()) }
+    total
+}
+
+priv fn emit_fixed_packed(mut w: BitWriter, mut out: Vec<u8>, final: bool, toks: [u32], max_bits: u64) {
+    put_bits(mut w, mut out, if final { 1 } else { 0 }, 1)
+    put_bits(mut w, mut out, 1, 2)
+    emit_tokens_packed(mut w, mut out, toks, FIXED_SPELLING, 0u64, 7u64, max_bits)
+}
+
+/// Bits a stored block occupies from the writer's current offset: the three header bits, the
+/// padding that follows them to the next byte, the 16-bit LEN/NLEN pair, and the raw bytes.
+priv fn stored_bits(w: BitWriter, len: u64) -> u64 {
+    3 + ((8 - ((w.nb + 3) & 7)) & 7) + 32 + len * 8
+}
+
+priv fn stored_bits_multi(w: BitWriter, len: u64) -> u64 {
+    stored_bits(w, len) + (stored_block_count(len) - 1u64) * 40u64
+}
+
+priv fn emit_stored(mut w: BitWriter, mut out: Vec<u8>, input: [u8], start: u64, end: u64, final: bool) {
+    put_bits(mut w, mut out, if final { 1 } else { 0 }, 1)
+    put_bits(mut w, mut out, 0, 2)
+    let pad: u64 = (8 - (w.nb & 7)) & 7
+    put_bits(mut w, mut out, 0, pad)
+    let len: u64 = end - start
+    let nlen: u64 = (~len) & 0xffff
+    put_bits(mut w, mut out, len & 0xff, 8)
+    put_bits(mut w, mut out, (len >> 8) & 0xff, 8)
+    put_bits(mut w, mut out, nlen & 0xff, 8)
+    put_bits(mut w, mut out, (nlen >> 8) & 0xff, 8)
+    out.push_bytes(input[start..end])
+}
+
+priv fn emit_stored_multi(mut w: BitWriter, mut out: Vec<u8>, input: [u8], start: u64, end: u64, final: bool) {
+    if start == end {
+        emit_stored(mut w, mut out, input, start, start, final)
+        return
+    }
+    let pos: u64 = start
+    while pos < end {
+        let chunk: u64 = if end - pos > MAX_STORED { MAX_STORED } else { end - pos }
+        let next: u64 = pos + chunk
+        emit_stored(mut w, mut out, input, pos, next, final && next == end)
+        pos = next
+    }
+}
+
+/// Emits whichever of dynamic, fixed, or stored RFC 1951 encoding takes the fewest bits.
+priv fn emit_block_choice(
+    mut w: BitWriter, mut out: Vec<u8>, input: [u8], start: u64, end: u64, final: bool,
+    toks: [u32], lit_freq: [u32], dist_freq: [u32], mut plan: BlockPlan,
+) {
+    let fixed: u64 = fixed_bits(lit_freq, dist_freq)
+    let stored: u64 = stored_bits_multi(w, end - start)
+    huffman_lengths_into(lit_freq, 15, mut plan.lit_lens)
+    huffman_lengths_into(dist_freq, 15, mut plan.dist_lens)
+    plan_block_into(mut plan, 286, 30)
+    let dynamic: u64 = block_plan_bits(plan, lit_freq, dist_freq)
+    if dynamic <= fixed && dynamic <= stored {
+        emit_dynamic_packed(mut w, mut out, final, toks, plan, dynamic)
+    } else if fixed <= stored {
+        emit_fixed_packed(mut w, mut out, final, toks, fixed)
+    } else {
+        emit_stored_multi(mut w, mut out, input, start, end, final)
+    }
+}

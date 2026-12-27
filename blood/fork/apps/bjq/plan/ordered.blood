@@ -1,0 +1,230 @@
+namespace bjq;
+
+/// An endpoint query needs one candidate, not a sorted permutation. A
+/// group summary needs the key, count, and the endpoints it actually reads.
+/// Anything observing an entire group stays with the regular evaluator.
+@derive(Copy)
+priv enum End { First, Last }
+
+priv enum Summary {
+    Count,
+    Row { which: End, steps: Vec<PathStep> },
+    Record { fields: Vec<SummaryField> },
+}
+
+priv struct SummaryField { priv name: str, priv read: Summary }
+
+priv fn endpoint(ast: Ast, id: NodeId) -> Option<End> {
+    match ast.nodes[id.raw] {
+        .Call { op: .First, arg: .None } => .Some(.First),
+        .Call { op: .Last, arg: .None } => .Some(.Last),
+        .Index { index, .. } => if index == 0 { .Some(.First) }
+            else if index == -1 { .Some(.Last) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn summary_of(ast: Ast, id: NodeId) -> Option<Summary> {
+    if is_length_call(ast, id) { return .Some(.Count) }
+    if ast.nodes[id.raw] is .Object { entries } {
+        let fields: Vec<SummaryField> = []
+        for e in entries {
+            let .Name { text } = e.key else { return .None }
+            let .Some(read) = summary_of(ast, e.value) else { return .None }
+            fields.push(SummaryField { name: text.clone(), read })
+        }
+        return .Some(.Record { fields })
+    }
+    let parts = flatten_forward(ast, id)
+    if parts.len() == 0 { return .None }
+    let .Some(which) = endpoint(ast, parts[0]) else { return .None }
+    let steps: Vec<PathStep> = []
+    for i in 1..parts.len() {
+        let .Some(pair) = simple_step(ast, parts[i]) else { return .None }
+        let (step, optional) = move pair
+        if optional { return .None }
+        steps.push(move step)
+    }
+    .Some(.Row { which, steps })
+}
+
+priv fn order_plan(ast: Ast, steps: Vec<NodeId>, at: u64, op: Builtin, arg: Option<NodeId>) -> SlurpPlan {
+    if op is .Min | .Max | .MinBy | .MaxBy {
+        let which = if op is .Min | .MinBy { End.First } else { End.Last }
+        return .Best { arg, which, rule: .Relation, tail: copy_prefix_nodes(steps, at) }
+    }
+    if op is .Sort | .SortBy {
+        // Sorting preserves length. Keys must still run once per row;
+        // an empty key keeps the row and a key error still fails the sort.
+        if at != 0 && is_length_call(ast, steps[at - 1]) {
+            return .Count { validate: arg, tail: copy_prefix_nodes(steps, at - 1) }
+        }
+        if at != 0 && endpoint(ast, steps[at - 1]) is .Some(which) {
+            return .Best { arg, which, rule: .Total, tail: copy_prefix_nodes(steps, at - 1) }
+        }
+        return .Collect
+    }
+    let .Some(key) = arg else { return .Collect }
+    if op is .UniqueBy {
+        return .Groups {
+            key, project: .Some(.Row { which: .First, steps: [] }),
+            tail: copy_prefix_nodes(steps, at),
+        }
+    }
+    if at != 0 {
+        let next = steps[at - 1]
+        if is_length_call(ast, next) {
+            return .Groups { key, project: .None, tail: copy_prefix_nodes(steps, at - 1) }
+        }
+        if ast.nodes[next.raw] is .Call { op: .Map, arg: .Some(filter) }
+            && summary_of(ast, filter) is .Some(project) {
+            return .Groups { key, project: .Some(move project), tail: copy_prefix_nodes(steps, at - 1) }
+        }
+    }
+    .Collect
+}
+
+priv struct Bucket {
+    priv key: Value,
+    priv first: Value,
+    priv last: Value,
+    priv count: u64,
+    priv position: u64 = 0,
+}
+
+priv struct Ordered {
+    priv buckets: Vec<Bucket>,
+    priv rows: u64 = 0,
+    priv strings: std.Map<str, u64>,
+    priv scalars: std.Map<str, u64>,
+}
+
+priv fn ordered_new() -> Ordered {
+    Ordered { buckets: [], strings: std.Map.new<str, u64>(), scalars: std.Map.new<str, u64>() }
+}
+
+/// A tie keeps the earlier minimum and the later maximum. Only sort
+/// endpoints use the total ordering; min/max use jq's `<` relation.
+priv fn prefer_row(candidate: Value, best: Value, which: End, rule: OrderRule) -> bool {
+    (value_cmp_at(candidate, best, 0, rule) is .Less) == (which is .First)
+}
+
+priv fn best_row(
+    mut ast: Ast, arg: Option<NodeId>, which: End, rule: OrderRule, move row: Value,
+    mut acc: Ordered,
+) needs { QueryHost } fails { Fault } {
+    let key = match arg {
+        .Some(id) => eval_key_list(mut ast, id, row)?,
+        .None => Value.Null,
+    }
+    if acc.buckets.len() != 0 {
+        let best = acc.buckets[0]
+        let better = if arg is .None { prefer_row(row, best.first, which, rule) }
+            else { prefer_row(key, best.key, which, rule) }
+        if !better { return }
+        acc.buckets.truncate(0)
+    }
+    acc.buckets.push(Bucket { key, first: move row, last: .Null, count: 1 })
+}
+
+priv fn needs_last(project: Summary) -> bool {
+    match project {
+        .Count => false,
+        .Row { which, .. } => which is .Last,
+        .Record { fields } => for field in fields {
+            if needs_last(field.read) { break true }
+        } else { false },
+    }
+}
+
+/// Share repeated scalar keys by spelling. Keep strings in their own
+/// table so a field value like "null" is distinct from a missing field.
+/// jq compares numeric values, not spellings: final ordering still
+/// coalesces 1, 1.0 and 1e0. NaN does not even equal itself.
+priv fn bucket_slot(mut table: std.Map<str, u64>, key: str, next: u64) -> Option<u64> {
+    if table.lookup_str(key) is .Some(i) { return .Some(i) }
+    table.insert_str_view(key, next);
+    .None
+}
+
+priv fn existing_group(mut acc: Ordered, key: Value) -> Option<u64> {
+    let .List { items } = key else { return .None }
+    let next = acc.buckets.len()
+    if items.len() == 0 { return bucket_slot(mut acc.scalars, "", next) }
+    if items.len() != 1 { return .None }
+    match items.get(0) {
+        .Str(text) => bucket_slot(mut acc.strings, text, next),
+        .Null => bucket_slot(mut acc.scalars, "null", next),
+        .Bool(value) => bucket_slot(mut acc.scalars, if value { "true" } else { "false" }, next),
+        .Number(n) => if is_nan_text(n.text) { .None } else { bucket_slot(mut acc.scalars, n.text, next) },
+        _ => .None,
+    }
+}
+
+priv fn group_row(
+    mut ast: Ast, by: NodeId, project: Option<Summary>, move row: Value,
+    mut acc: Ordered,
+) needs { QueryHost } fails { Fault } {
+    let key = eval_key_list(mut ast, by, row)?
+    acc.rows += 1
+    if existing_group(mut acc, key) is .Some(i) {
+        acc.buckets[i].count += 1
+        if project is .Some(shape) && needs_last(shape) {
+            acc.buckets[i].last = move row
+            acc.buckets[i].position = acc.rows
+        }
+        return
+    }
+    let first = if project is .None | .Some(.Count) { Value.Null } else { move row }
+    acc.buckets.push(Bucket { key, first, last: .Null, count: 1, position: acc.rows })
+}
+
+priv fn summary_value(
+    shape: Summary, first: Bucket, last: Bucket, count: u64,
+) -> Value fails { Fault } {
+    match shape {
+        .Count => number_of(count.to_f64()),
+        .Row { which: .First, steps } => path_value(first.first, steps.view_of(), 0)?,
+        .Row { which: .Last, steps } => if last.count == 1 {
+            path_value(last.first, steps.view_of(), 0)?
+        } else {
+            path_value(last.last, steps.view_of(), 0)?
+        },
+        .Record { fields } => {
+            let obj = ObjAccum.new()
+            for f in fields {
+                obj.set(f.name, summary_value(f.read, first, last, count)?)
+            }
+            obj.into_value()
+        },
+    }
+}
+
+priv fn ordered_groups(acc: Ordered, project: Option<Summary>) -> Value fails { Fault } {
+    let ids = natural_order(acc.buckets.len())
+    ids.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let c = value_cmp(acc.buckets[a].key, acc.buckets[b].key)
+        if c is .Equal { a.cmp(b) } else { c }
+    })
+    let out = std.buf.new<Value>()
+    let i = 0u64
+    let groups = 0u64
+    while i < ids.len() {
+        let first = ids[i]
+        // A later repetition of the first spelling can follow the
+        // final spelling. Select the last row by input position.
+        let latest = first
+        let count = acc.buckets[first].count
+        i += 1
+        while i < ids.len() && value_eq(acc.buckets[ids[i - 1]].key, acc.buckets[ids[i]].key) {
+            if acc.buckets[ids[i]].position > acc.buckets[latest].position { latest = ids[i] }
+            count += acc.buckets[ids[i]].count
+            i += 1
+        }
+        if project is .Some(shape) {
+            out.push(summary_value(shape, acc.buckets[first], acc.buckets[latest], count)?)
+        }
+        groups += 1
+    }
+    if project is .None { number_of(groups.to_f64()) } else { list_of(move out) }
+}

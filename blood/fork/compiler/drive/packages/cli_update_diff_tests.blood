@@ -1,0 +1,200 @@
+/// Tests for requested-authority diffs on `blood pkg update --dry-run` and `BLOOD_OFFLINE` dispatch.
+namespace blood.drive
+
+priv struct PcliEnvGuard {
+    priv cache: Option<str>
+    priv allow_local: Option<str>
+    priv git: Option<str>
+    priv offline: Option<str>
+}
+
+priv fn pcli_restore_env(name: str, prev: Option<str>) needs { std.os.Libc } {
+    match prev {
+        .Some(v) => blood.drive_core.host_setenv(name, v),
+        .None => blood.drive_core.host_unsetenv(name),
+    }
+}
+
+priv fn pcli_env_enter(cache: str, offline: Option<str>) -> PcliEnvGuard needs { std.os.Libc } {
+    let guard = provide { std.sys.SystemEnv } {
+        PcliEnvGuard {
+            cache: std.sys.Env.var("BLOOD_PKG_CACHE"),
+            allow_local: std.sys.Env.var("BLOOD_PKG_ALLOW_LOCAL"),
+            git: std.sys.Env.var("BLOOD_GIT"),
+            offline: std.sys.Env.var("BLOOD_OFFLINE"),
+        }
+    }
+    blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+    blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+    blood.drive_core.host_unsetenv("BLOOD_GIT")
+    pcli_restore_env("BLOOD_OFFLINE", offline)
+    guard
+}
+
+priv fn pcli_env_restore(g: PcliEnvGuard) needs { std.os.Libc } {
+    pcli_restore_env("BLOOD_PKG_CACHE", g.cache)
+    pcli_restore_env("BLOOD_PKG_ALLOW_LOCAL", g.allow_local)
+    pcli_restore_env("BLOOD_GIT", g.git)
+    pcli_restore_env("BLOOD_OFFLINE", g.offline)
+}
+
+priv fn pcli_dry_update(dir: str, name: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    exec_pkg_from_with_opts(dir, .Update { req: PkgUpdateRequest { name: .Some(name.clone()), dry_run: true } }, false, false, fmt)
+}
+
+test "pkg cli: update --dry-run reports requested capability, ffi, callback, and transitive via diffs" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-cli-upd-diff")?
+        defer { pf_cleanup(root) }
+        let env_guard = pcli_env_enter("$root/cache", .None)
+        defer { pcli_env_restore(env_guard) }
+
+        let dep_repo = pcli_init_repo(root, "sampledep", "Package { name: \"sampledep\", version: \"1.0.0\", caps: [.Fs] }\n", "namespace sampledep\npub fn v() -> u64 { 1u64 }\n", "v1.0.0")?
+        let leaf_repo = pcli_init_repo(root, "leaf", "Package { name: \"leaf\", version: \"1.0.0\", caps: [] }\n", "namespace leaf\npub fn l() -> u64 { 1u64 }\n", "v1.0.0")?
+        let mid_repo = pcli_init_repo(root, "mid", "Package { name: \"mid\", version: \"1.0.0\", caps: [], deps: [Dep { name: \"leaf\", source: .Git { url: \"file://$leaf_repo\", tag: \"v1.0.0\" }, caps: [.Fs, .Net] }] }\n", "namespace mid\npub fn m() -> u64 { leaf.l() }\n", "v1.0.0")?
+        let nat_repo = pcli_init_repo(root, "natdep", "Package { name: \"natdep\", version: \"1.0.0\", caps: [] }\n", "namespace natdep\npub fn n() -> u64 { 1u64 }\n", "v1.0.0")?
+
+        let app = "$root/app"
+        std.sys.Fs.make_dir_all(app)?
+        pf_write(
+            "$app/package.blood",
+            "Package {\n    name: \"app\"\n    caps: [.Fs, .Net]\n    deps: [\n        Dep { name: \"sampledep\", source: .Git { url: \"file://$dep_repo\", tag: \"v1.0.0\" }, caps: [.Fs, .Net] }\n        Dep { name: \"mid\", source: .Git { url: \"file://$mid_repo\", tag: \"v1.0.0\" }, caps: [.Fs, .Net] }\n        Dep { name: \"natdep\", source: .Git { url: \"file://$nat_repo\", tag: \"v1.0.0\" }, allow_ffi: true, allow_callbacks: [\"on_tick\"] }\n    ]\n    grants: [\n        Grant { via: [\"mid\", \"leaf\"], caps: [.Fs, .Net] }\n    ]\n}\n",
+        )
+        assert exec_pkg_from_with_opts(app, .Lock, false, false, .Compact).code == 0u8
+        let lock_before = pcli_read("$app/package.lock")
+
+        // Advance sampledep to [.Fs, .Net, .Net] (covered by grant; duplicate .Net is deduplicated).
+        pcli_commit_repo(dep_repo, "Package { name: \"sampledep\", version: \"1.0.1\", caps: [.Fs, .Net, .Net] }\n", "namespace sampledep\npub fn v() -> u64 { 2u64 }\n", "v1.0.0")?
+        let dry_json = pcli_dry_update(app, "sampledep", .Json)
+        assert dry_json.code == 0u8
+        assert dry_json.text.contains("\"caps_added\":[\"Net\"]")
+        assert !dry_json.text.contains("\"caps_removed\"") && !dry_json.text.contains("\"via\"")
+        assert dry_json.text.contains("\"old_allow_ffi\":false") && dry_json.text.contains("\"new_allow_ffi\":false")
+        assert pcli_read("$app/package.lock") == lock_before
+
+        let dry_compact = pcli_dry_update(app, "sampledep", .Compact)
+        assert dry_compact.code == 0u8 && dry_compact.text.contains("+Net")
+
+        // Narrow 60-column TTY wraps authority_delta onto a continuation line instead of cropping it.
+        let dry_tty = pcli_dry_update(app, "sampledep", .Tty)
+        assert dry_tty.code == 0u8
+        let .Some(doc) = dry_tty.doc else { assert false }
+        let tty_narrow = blood.diag.render_styled_lines(blood.diag.render_human_doc(doc, 60u64, .Mono), .Mono)
+        assert tty_narrow.contains("+Net")
+
+        // Model B: omitting `caps` inherits the full locked edge grant [.Fs, .Net] -> +Net, not -Fs.
+        pcli_commit_repo(dep_repo, "Package { name: \"sampledep\", version: \"1.0.2\" }\n", "namespace sampledep\npub fn v() -> u64 { 3u64 }\n", "v1.0.0")?
+        let dry_omit = pcli_dry_update(app, "sampledep", .Json)
+        assert dry_omit.code == 0u8
+        assert dry_omit.text.contains("\"caps_added\":[\"Net\"]") && !dry_omit.text.contains("\"caps_removed\"")
+
+        // Advance sampledep to [.Net] -> +Net and -Fs relative to locked [.Fs].
+        pcli_commit_repo(dep_repo, "Package { name: \"sampledep\", version: \"1.0.3\", caps: [.Net] }\n", "namespace sampledep\npub fn v() -> u64 { 4u64 }\n", "v1.0.0")?
+        let dry_swap = pcli_dry_update(app, "sampledep", .Json)
+        assert dry_swap.code == 0u8
+        assert dry_swap.text.contains("\"caps_added\":[\"Net\"]") && dry_swap.text.contains("\"caps_removed\":[\"Fs\"]")
+
+        // Advance transitive leaf to [.Fs] -> +Fs and via ["mid","leaf"].
+        pcli_commit_repo(leaf_repo, "Package { name: \"leaf\", version: \"1.0.1\", caps: [.Fs] }\n", "namespace leaf\npub fn l() -> u64 { 2u64 }\n", "v1.0.0")?
+        let dry_leaf = pcli_dry_update(app, "leaf", .Json)
+        assert dry_leaf.code == 0u8
+        assert dry_leaf.text.contains("\"caps_added\":[\"Fs\"]") && dry_leaf.text.contains("\"via\":[\"mid\",\"leaf\"]")
+        let dry_leaf_txt = pcli_dry_update(app, "leaf", .Compact)
+        assert dry_leaf_txt.code == 0u8 && dry_leaf_txt.text.contains("+Fs (via mid -> leaf)")
+
+        // End-to-end FFI + exported callback update on natdep (warm prior cache).
+        pcli_commit_repo(nat_repo, "Package { name: \"natdep\", version: \"1.0.1\", caps: [], ffi: Ffi { symbols: [\"on_tick\"], common: Link {} } }\n", "namespace natdep\n@export(\"on_tick\") pub fn on_tick_fn() -> u64 { 2u64 }\n", "v1.0.0")?
+        let dry_nat = pcli_dry_update(app, "natdep", .Json)
+        assert dry_nat.code == 0u8
+        assert dry_nat.text.contains("\"old_allow_ffi\":false") && dry_nat.text.contains("\"new_allow_ffi\":true")
+        assert dry_nat.text.contains("\"callbacks_added\":[\"on_tick\"]")
+        let dry_nat_txt = pcli_dry_update(app, "natdep", .Compact)
+        assert dry_nat_txt.code == 0u8 && dry_nat_txt.text.contains("+ffi +callback:on_tick")
+
+        // Cold prior cache (fresh checkout with committed lock and empty BLOOD_PKG_CACHE):
+        // old_allow_ffi is omitted, new_allow_ffi is true, and text marks prior authority unavailable.
+        let parsed_before = blood.drive_core.parse_package_lock(lock_before)?
+        let .Some(old_nat) = pkg_locked_by_name(parsed_before, "natdep") else { assert false }
+        let nat_app = "$root/nat-app"
+        std.sys.Fs.make_dir_all(nat_app)?
+        pf_write("$nat_app/package.blood", "Package { name: \"nat_app\", deps: [Dep { name: \"natdep\", source: .Git { url: \"file://$nat_repo\", tag: \"v1.0.0\" }, allow_ffi: true, allow_callbacks: [\"on_tick\"] }] }\n")
+        pf_write("$nat_app/package.lock", blood.drive_core.render_package_lock(blood.drive_core.PackageLock { deps: [old_nat] }))
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cold-cache")
+        let dry_nat_cold = pcli_dry_update(nat_app, "natdep", .Json)
+        assert dry_nat_cold.code == 0u8
+        assert !dry_nat_cold.text.contains("\"old_allow_ffi\"") && dry_nat_cold.text.contains("\"new_allow_ffi\":true")
+        let dry_nat_cold_txt = pcli_dry_update(nat_app, "natdep", .Compact)
+        assert dry_nat_cold_txt.code == 0u8 && dry_nat_cold_txt.text.contains("(prior authority unavailable; requests ffi)")
+        assert pcli_read("$app/package.lock") == lock_before
+
+        // Formatting covers -ffi, callback removal, and uninspected/unchanged omission.
+        let fmt_drop = PkgUpdateEntryJson { name: "native", old_version: "1.0.1", new_version: "1.0.2", old_rev: "b", new_rev: "c", old_allow_ffi: .Some(true), new_allow_ffi: .Some(false), callbacks_removed: ["on_old"] }
+        assert pkg_cli_format_update_authority(fmt_drop) == "-ffi -callback:on_old"
+        let fmt_uninspected = PkgUpdateEntryJson { name: "plain", old_version: "1.0.0", new_version: "1.0.1", old_rev: "a", new_rev: "b", via: ["mid", "plain"] }
+        assert pkg_cli_format_update_authority(fmt_uninspected) == ""
+        let uninsp_json = std.json.encode(fmt_uninspected)
+        assert !uninsp_json.contains("old_allow_ffi") && !uninsp_json.contains("new_allow_ffi")
+    }
+}
+
+test "pkg cli: BLOOD_OFFLINE enables offline mode for add, lock, fetch, update, and remove" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "pkg-cli-env-off")?
+        defer { pf_cleanup(root) }
+        let env_guard = pcli_env_enter("$root/cache", .Some("1"))
+        defer { pcli_env_restore(env_guard) }
+
+        let lib_repo = pcli_init_repo(root, "lib", "Package { name: \"lib\", version: \"1.0.0\", caps: [] }\n", "namespace lib\npub fn v() -> u64 { 1u64 }\n", "v1.0.0")?
+        let other_repo = pcli_init_repo(root, "other", "Package { name: \"other\", version: \"1.0.0\", caps: [] }\n", "namespace other\npub fn o() -> u64 { 1u64 }\n", "v1.0.0")?
+        let app = "$root/app"
+        std.sys.Fs.make_dir_all(app)?
+        let init_manifest = "Package { name: \"app\" }\n"
+        pf_write("$app/package.blood", init_manifest)
+
+        // Cold add with offline=false still fails offline when BLOOD_OFFLINE=1.
+        let cold_add = exec_pkg_from_with_opts(app, .Add { req: PkgAddRequest { spec: "file://$lib_repo", tag: .Some("v1.0.0") } }, false, false, .Compact)
+        assert cold_add.code == 1u8 && cold_add.text.contains("offline")
+        assert pcli_read("$app/package.blood") == init_manifest
+
+        // Cold lock with BLOOD_OFFLINE=true also fails offline via exec_pkg_in_with_opts.
+        let two_dep_manifest = "Package {\n    name: \"app\"\n    deps: [\n        Dep { name: \"lib\", source: .Git { url: \"file://$lib_repo\", tag: \"v1.0.0\" } }\n        Dep { name: \"other\", source: .Git { url: \"file://$other_repo\", tag: \"v1.0.0\" } }\n    ]\n}\n"
+        pf_write("$app/package.blood", two_dep_manifest)
+        blood.drive_core.host_setenv("BLOOD_OFFLINE", "true")
+        let cold_lock = exec_pkg_in_with_opts(app, .Lock, false, false, .Compact)
+        assert cold_lock.code == 1u8 && cold_lock.text.contains("offline")
+
+        // BLOOD_OFFLINE=0 allows the lock to succeed (positive control).
+        blood.drive_core.host_setenv("BLOOD_OFFLINE", "0")
+        assert exec_pkg_from_with_opts(app, .Lock, false, false, .Compact).code == 0u8
+
+        // Advance remote tag, then verify BLOOD_OFFLINE=1 does not fetch the new revision on update.
+        let lock_v1 = pcli_read("$app/package.lock")
+        pcli_commit_repo(lib_repo, "Package { name: \"lib\", version: \"1.0.1\", caps: [] }\n", "namespace lib\npub fn v() -> u64 { 2u64 }\n", "v1.0.0")?
+        blood.drive_core.host_setenv("BLOOD_OFFLINE", "1")
+        let off_upd = exec_pkg_from_with_opts(app, .Update { req: PkgUpdateRequest { name: .Some("lib") } }, false, false, .Compact)
+        assert off_upd.code == 0u8 && off_upd.text.contains("unchanged")
+        assert pcli_read("$app/package.lock") == lock_v1
+
+        // Cold fetch, update, and remove (with an uncached remaining Git dep) all fail offline.
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/empty-cache")
+        let cold_fetch = exec_pkg_from_with_opts(app, .Fetch, false, false, .Compact)
+        assert cold_fetch.code == 1u8 && cold_fetch.text.contains("offline")
+
+        let cold_upd = exec_pkg_from_with_opts(app, .Update { req: PkgUpdateRequest { name: .Some("lib") } }, false, false, .Compact)
+        assert cold_upd.code == 1u8 && cold_upd.text.contains("offline")
+        assert pcli_read("$app/package.lock") == lock_v1
+
+        let cold_remove = exec_pkg_from_with_opts(app, .Remove { req: PkgRemoveRequest { name: "other" } }, false, false, .Compact)
+        assert cold_remove.code == 1u8 && cold_remove.text.contains("offline")
+        assert pcli_read("$app/package.blood") == two_dep_manifest
+        assert pcli_read("$app/package.lock") == lock_v1
+
+        // Positive control: BLOOD_OFFLINE=0 fetches the moved tag and updates package.lock.
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cache")
+        blood.drive_core.host_setenv("BLOOD_OFFLINE", "0")
+        let on_upd = exec_pkg_from_with_opts(app, .Update { req: PkgUpdateRequest { name: .Some("lib") } }, false, false, .Compact)
+        assert on_upd.code == 0u8
+        let lock_v2 = pcli_read("$app/package.lock")
+        assert lock_v2 != lock_v1 && lock_v2.contains("1.0.1")
+    }
+}

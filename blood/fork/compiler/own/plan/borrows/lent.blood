@@ -1,0 +1,496 @@
+/// Lent-view, read-only slice-loan, and call-escape analysis (`plan_lent_views`,
+/// `plan_mark_lent_slices`) for `plan/borrows.blood`.
+namespace blood.own;
+
+/// Whether a value of `ty` crosses a call as bare bits with no loan: a BIR `Scalar` or `Unit`,
+/// the register types `own_reg_carries` never tracks. A `bool` is not one: the verifier tracks
+/// its register like any other value's.
+priv fn plan_loan_free_bits(env: blood.cfg.WriteEnv, ty: blood.TyId) -> bool {
+    let bt = plan_bir_ty(env, ty) ?? return false
+    let node = env.module.types[bt.to_u64()]
+    node is compiler.BirTypeNode.Scalar || node is compiler.BirTypeNode.Unit
+}
+
+/// Whether a place argument `u`, passed under `binder`, lends the call's result nothing the
+/// checker does not see. Only a shared `view` pass of a standing `view` parameter qualifies:
+/// nothing writes, moves or drops it (`plan_root_stands`), so its slot holds only the loan its
+/// caller lent it, disjoint from every place of this body. A `move` pass copies the slot's loans
+/// into the result unfiltered (`own_call_input_loans`), and a `mut` one may change what it lends.
+/// A local's slot may hold a loan the checker never names: the verifier copies an untracked
+/// register's loans into the slot it is stored to, a `bool` or a field of it included.
+priv fn plan_site_lends_seen(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, binder: blood.Binder, u: blood.cfg.UseSite) -> bool {
+    if !(binder is blood.Binder.View) || u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { return false }
+    let place = g.place_view(u.place)
+    let blood.cfg.Root.Local { local } = place.root else { return false }
+    let li = blood.Ordinal.index(local)
+    li < g.header.param_count.to_u64() && li < g.locals.rows.len() && g.locals.rows[li].binder is blood.Binder.View && plan_root_stands(env, g, drops, place.root)
+}
+
+/// Result of checking one call argument against the shared loan-safety rules before any
+/// non-standing slice-site fallback.
+@derive(Copy)
+priv enum CallArgLoan {
+    /// Loan-free bits passed non-`mut`, or a standing `view` site admitted by `plan_site_lends_seen`.
+    Seen
+    /// Non-loan-free `Arg.Site` rejected by `plan_site_lends_seen`; only `plan_mark_lent_slices`
+    /// may still admit it via `plan_slice_site_fallback`.
+    NonStandingSite { u: blood.cfg.UseSite }
+    /// Refused unconditionally (non-loan-free temp or `mut` convention on loan-free bits).
+    Refused
+}
+
+/// Whether call `def_oi` has a loan-analyzable header: direct (non-`Callee.Local`), with no
+/// evidence, one convention per argument, and not an `extern_call`.
+priv fn plan_call_header_loans_ok(env: blood.cfg.WriteEnv, def_oi: blood.cfg.OpId, callee: blood.Callee, args: Vec<blood.cfg.Arg>, evidence: Vec<blood.EvidenceId>, conventions: Vec<blood.Binder>) -> bool {
+    if callee is blood.Callee.Local || evidence.len() > 0 || conventions.len() != args.len() { return false }
+    if env.op_has_extern(def_oi) { return false }
+    true
+}
+
+/// Classifies one call argument `arg` passed under `conv` under the shared loan-safety rules.
+priv fn plan_call_arg_loan(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, arg: blood.cfg.Arg, conv: blood.Binder) -> CallArgLoan {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => {
+            if conv is blood.Binder.Mut { CallArgLoan.Refused }
+            else if plan_loan_free_bits(env, g.temp_ty(temp)) { CallArgLoan.Seen }
+            else { CallArgLoan.Refused }
+        }
+        blood.cfg.Arg.Site { site } => {
+            let u = g.use_site(site)
+            if plan_loan_free_bits(env, g.place_view(u.place).ty) {
+                if conv is blood.Binder.Mut { CallArgLoan.Refused } else { CallArgLoan.Seen }
+            } else if plan_site_lends_seen(env, g, drops, conv, u) {
+                CallArgLoan.Seen
+            } else {
+                CallArgLoan.NonStandingSite { u }
+            }
+        }
+    }
+}
+
+/// Whether every loan the verifier gives `temp`'s defining call is one the source checker sees:
+/// `own_call_input_loans` reads a call's result as borrowing each place it passes that could lend
+/// to it, and the loans each argument carries, while the checker borrows only what the callee's
+/// `from` names (`first(x, y)` of `-> view S from { x }` lends `x` alone). A read borrowed
+/// through the result, kept past a write of `y`, would then fail `OwnRule.LenderKilled`. So
+/// every argument is a plain `Scalar` or `Unit` passed other than `mut` (`plan_loan_free_bits`),
+/// or a place whose loans the checker sees (`plan_site_lends_seen`). Anything else fails closed:
+/// an indirect, extern or loaded call, a call with evidence, and every intrinsic, whose BIR op
+/// attributes loans by its own rule.
+priv fn plan_view_def_loans_safe(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, temp: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(temp)
+    if ti >= defs.len() { return false }
+    let def_oi = defs[ti] ?? return false
+    let blood.cfg.Op.Call { callee, args, evidence, conventions } = g.op_view(def_oi) else { return false }
+    if !plan_call_header_loans_ok(env, def_oi, callee, args, evidence, conventions) { return false }
+    for j in 0..args.len() {
+        if !(plan_call_arg_loan(env, g, drops, args[j], conventions[j]) is CallArgLoan.Seen) { return false }
+    }
+    true
+}
+
+/// Per temp, whether it is a computed thin shared view (`plan_is_thin_shared_view`) whose call
+/// lends only what the source checker sees (`plan_view_def_loans_safe`): a read through its
+/// `Deref` may then borrow the viewed storage in place (`plan_borrowed_place`,
+/// `plan_staged_shared_view_deref`).
+priv fn plan_lent_views(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>) -> Vec<bool> {
+    let out = Vec.filled(g.temps.rows.len(), false)
+    for ti in 0..out.len() {
+        if !plan_is_thin_shared_view(env, g.temps.rows[ti]) { continue }
+        let temp: blood.cfg.TempId = blood.Ordinal.of(ti)
+        out[ti] = plan_view_def_loans_safe(env, g, drops, defs, temp)
+    }
+    out
+}
+
+/// Whether `flow` recorded a `LoanRole.Result` view loan for `def_oi` whose exact enforced
+/// `OwnPath` covers `place` (equal to or an ancestor of `place`'s `OwnPath`). Uses the un-widened
+/// `flow.loans.lender_pool` rather than `plan_facts` so a callee's narrower `from { x.a }` does
+/// not look like `from { x }`, and checks `LoanRole.Result` so an argument-only `LoanRole.Use`
+/// reservation never masquerades as a returned borrow.
+priv fn plan_call_result_covers_place(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, def_oi: blood.cfg.OpId, place: blood.cfg.PlaceId) -> bool {
+    let p_idx = blood.Ordinal.index(g.place_view(place).path)
+    if p_idx >= domains.tree.cfg_to_own.len() { return false }
+    let target = domains.tree.cfg_to_own[p_idx]
+    let npaths = domains.tree.paths.len()
+    let pool_len = flow.loans.lender_pool.len()
+    for li in 0..flow.loans.metas.len() {
+        let meta = flow.loans.metas[li]
+        if !(meta.role is LoanRole.Result) || meta.site != def_oi || !(meta.kind is blood.LoanKind.View) { continue }
+        let off = meta.lender_off.to_u64()
+        let len = meta.lender_len.to_u64()
+        let count = if off < pool_len {
+            let avail = pool_len - off
+            if len < avail { len } else { avail }
+        } else { 0u64 }
+        for j in 0..count {
+            let lender = flow.loans.lender_pool[off + j]
+            let cur = Option.Some(target)
+            while cur is Option.Some(at) {
+                if at == lender { return true }
+                let ai = blood.Ordinal.index(at)
+                if ai >= npaths { break }
+                cur = domains.tree.paths[ai].up
+            }
+        }
+    }
+    false
+}
+
+/// Whether storing `src` into a non-borrow-bearing slot cannot write any loan into `sloans` in
+/// `verify_bir_own` (`StorePlace` / `BufPush` / `BufSet`): either a loan-free `Scalar`/`Unit`, a
+/// pure constant/arithmetic/text op, an always-owned counted non-borrowing temp (`tracked &&
+/// !borrowed && !own_ty_borrows`, so the verifier skips copying `rloans`), or a shallow `Op.Make`
+/// over loan-free parts. Rejects `bool` or non-scalar `Copy` values loaded from a view or place,
+/// whose untracked register carries loans in `verify_bir_own`.
+priv fn plan_temp_never_taints_slot(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, p: blood.cfg.Plan, src: blood.cfg.TempId, bt: Vec<bool>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo, depth: u64) -> bool {
+    let sty = g.temp_ty(src)
+    if plan_loan_free_bits(env, sty) { return true }
+    let sbt = plan_bir_ty(env, sty) ?? return false
+    if blood.prove.own_ty_borrows(bt, sbt) { return false }
+    let ti = blood.Ordinal.index(src)
+    if ti >= defs.len() { return false }
+    let def_oi = defs[ti] ?? return false
+    let op = g.op_view(def_oi)
+    if op is blood.cfg.Op.Pure { args, .. } {
+        for arg in args {
+            let aty = match arg {
+                blood.cfg.Arg.Temp { temp } => g.temp_ty(temp)
+                blood.cfg.Arg.Site { site } => g.place_view(g.use_site(site).place).ty
+            }
+            if !plan_loan_free_bits(env, aty) { return false }
+        }
+        return true
+    }
+    if compiler.owns_buf(env.module, sbt, mut memo) {
+        return match op {
+            blood.cfg.Op.Call | blood.cfg.Op.Make => true
+            blood.cfg.Op.Intrinsic { row, .. } => !(row is blood.intrinsics.IntrinsicId.StrSlice || row is blood.intrinsics.IntrinsicId.BufGet || row is blood.intrinsics.IntrinsicId.BufStrView)
+            blood.cfg.Op.Read { site, .. } => {
+                let rel = blood.at(p.release, site)
+                rel is blood.Release.Take || rel is blood.Release.Copy
+            }
+            _ => false
+        }
+    }
+    if depth > 0 {
+        if op is blood.cfg.Op.Make { parts, .. } {
+            for part in parts {
+                if !plan_temp_never_taints_slot(env, g, p, part, bt, defs, mut memo, depth - 1) { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `local` (already known non-borrow-bearing and not a `view` parameter) can never receive
+/// a non-empty `sloans` entry anywhere in `g` under `verify_bir_own`: `own_param_lends` and
+/// `own_call_inout_loans` skip non-borrow-bearing types, so only `StorePlace`, `BufPush`, `BufSet`,
+/// `Op.Bind`, `SwapPlaces` (and other unrecognised mutating intrinsics) or mutating closure
+/// captures could populate or alias `sloans[local]`.
+priv fn plan_slot_loan_clean(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, p: blood.cfg.Plan, local: blood.LocalId, bt: Vec<bool>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo) -> bool {
+    let root = blood.cfg.Root.Local { local }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, src } => {
+                if g.place_view(dst).root == root && !plan_temp_never_taints_slot(env, g, p, src, bt, defs, mut memo, 1) { return false }
+            }
+            blood.cfg.Op.Bind { local: l, .. } => {
+                if l == local { return false }
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let mutates = for arg in args {
+                    if arg is blood.cfg.Arg.Site { site } {
+                        let u = g.use_site(site)
+                        if (u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move) && g.place_view(u.place).root == root { break true }
+                    }
+                } else { false }
+                if !mutates { continue }
+                let ok = match row {
+                    blood.intrinsics.IntrinsicId.BufPush | blood.intrinsics.IntrinsicId.BufPushWithinCap => args.len() == 2 && args[1] is blood.cfg.Arg.Temp { temp } && plan_temp_never_taints_slot(env, g, p, temp, bt, defs, mut memo, 1)
+                    blood.intrinsics.IntrinsicId.BufSet => args.len() == 3 && args[2] is blood.cfg.Arg.Temp { temp } && plan_temp_never_taints_slot(env, g, p, temp, bt, defs, mut memo, 1)
+                    blood.intrinsics.IntrinsicId.BufTruncate | blood.intrinsics.IntrinsicId.BufPop | blood.intrinsics.IntrinsicId.BufDropFrom
+                        | blood.intrinsics.IntrinsicId.BufCopyBytes | blood.intrinsics.IntrinsicId.BufGrowU8
+                        | blood.intrinsics.IntrinsicId.StrPush | blood.intrinsics.IntrinsicId.VolatileZeroBytes | blood.intrinsics.IntrinsicId.VolatileZeroSlice | blood.intrinsics.IntrinsicId.BufSwap => true
+                    _ => false
+                }
+                if !ok { return false }
+            }
+            blood.cfg.Op.Closure { captures, .. } => {
+                for site in captures {
+                    let u = g.use_site(site)
+                    if !(u.how is blood.cfg.Use.View) && g.place_view(u.place).root == root { return false }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Whether a non-standing `view` argument `u` to a slice-returning call `def_oi` (such as a `mut`
+/// parameter `mut s` / `mut memo` or a `let m` local passed to `Map.values_view`) contributes only
+/// the direct loan on `u.place` that `check` already enforces, with no hidden `sloans` entries.
+priv fn plan_slice_site_seen(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, binder: blood.Binder, u: blood.cfg.UseSite, bt: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
+    if !(binder is blood.Binder.View) || u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { return false }
+    let blood.cfg.Root.Local { local } = ctx.g.place_view(u.place).root else { return false }
+    let li = blood.Ordinal.index(local)
+    if li >= ctx.env.header.slots.len() || li >= ctx.g.locals.rows.len() { return false }
+    if li < ctx.g.header.param_count.to_u64() && ctx.g.locals.rows[li].binder is blood.Binder.View { return false }
+    if blood.prove.own_ty_borrows(bt, ctx.env.header.slots[li].ty) { return false }
+    plan_call_result_covers_place(ctx.g, ctx.domains, ctx.flow, def_oi, u.place) && plan_slot_loan_clean(ctx.env, ctx.g, ctx.p, local, bt, ctx.defs, mut memo)
+}
+
+/// Maps a `Temp` (`0..nt`) or `Local` (`nt..nt + nl`) root to a flat worklist node ID.
+priv fn plan_escape_node(root: blood.cfg.Root, nt: u64, nl: u64) -> Option<u32> {
+    match root {
+        blood.cfg.Root.Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < nt { Option.Some(ti.to_u32()) } else { Option.None }
+        }
+        blood.cfg.Root.Local { local } => {
+            let li = blood.Ordinal.index(local)
+            if li < nl { Option.Some((nt + li).to_u32()) } else { Option.None }
+        }
+        blood.cfg.Root.Arena => Option.None
+    }
+}
+
+priv fn plan_escape_arg_node(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, arg: blood.cfg.Arg, nt: u64, nl: u64) -> Option<u32> {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => if plan_loan_free_bits(env, g.temp_ty(temp)) { Option.None } else { plan_escape_node(blood.cfg.Root.Temp { temp }, nt, nl) }
+        blood.cfg.Arg.Site { site } => {
+            let pl = g.place_view(g.use_site(site).place)
+            // Keep projected scalar/unit places (e.g. `Lend` of `e.count` or `ByPlace` call args):
+            // `verify_bir_own`'s `own_place_leaves_ty` does not split non-borrowing aggregates, so
+            // `LendPlace` and `own_push_inout_snap` still copy the whole root slot's `sloans`.
+            if pl.steps.len() == 0 && plan_loan_free_bits(env, pl.ty) { Option.None } else { plan_escape_node(pl.root, nt, nl) }
+        }
+    }
+}
+
+priv fn plan_add_rev_edge(from: u32, to: u32, mut head: Vec<u32>, mut edge_to: Vec<u32>, mut edge_next: Vec<u32>) {
+    if from == to { return }
+    let ei = edge_to.len().to_u32()
+    edge_to.push(to)
+    edge_next.push(head[from.to_u64()])
+    head[from.to_u64()] = ei
+}
+
+@inline priv fn plan_add_escape_site(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, site: blood.cfg.UseId, dst: u32, nt: u64, nl: u64, mut head: Vec<u32>, mut edge_to: Vec<u32>, mut edge_next: Vec<u32>) {
+    let pl = g.place_view(g.use_site(site).place)
+    if !plan_loan_free_bits(env, pl.ty) && plan_escape_node(pl.root, nt, nl) is .Some(src) {
+        plan_add_rev_edge(dst, src, mut head, mut edge_to, mut edge_next)
+    }
+}
+
+/// Temps (indices `0..g.temps.rows.len()`) whose values can reach a summary-less loan-propagating
+/// call in `verify_bir_own` (`own_call_inout_loans` via a borrow-bearing `Inout` argument or
+/// mutable stack-closure capture, or `own_call_input_loans` via a borrow-bearing return type).
+/// When any `Op.Closure` in `g` captures a borrow-bearing target non-`View` (`!(how is View)`,
+/// matching `verify_bir`'s `CAP_UNK` capture propagation, which treats `Fn`, `Struct`, `Enum`, and
+/// `Closure` parameters as potential closure holders), every `Op.Call` is seeded conservatively so
+/// this check cannot drift from `vb_can_hold_closure`. Uses a single-pass reverse-edge adjacency
+/// list plus worklist (`O(ops + edges)`). Returns an empty `std.Worklist` when no
+/// borrow-bearing types exist or no call seeds the worklist; otherwise returns the drained
+/// `std.Worklist` whose `has_seen(ti)` marks escaping nodes (`0..g.temps.rows.len()` for temps).
+priv fn plan_call_escape_temps(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, bt: Vec<bool>) -> std.Worklist {
+    if bt.len() == 0 { return std.Worklist.new() }
+    let any_mut_clo = false
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Closure { captures, .. } = g.ops.rows[oi] else { continue }
+        for cs in captures {
+            let u = g.use_site(cs)
+            if !(u.how is blood.cfg.Use.View) && s2_place_inout_target(g, env, bt, u.place) is .Some(_) {
+                any_mut_clo = true
+                break
+            }
+        }
+        if any_mut_clo { break }
+    }
+    let nt = g.temps.rows.len()
+    let nl = g.locals.rows.len()
+    let nn = nt + nl
+    let work = std.Worklist.new()
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { dst, callee, args, conventions, .. } = g.ops.rows[oi] else { continue }
+        let ret_bor = match plan_bir_ty(env, g.temp_ty(dst)) {
+            .Some(dty) => blood.prove.own_ty_borrows(bt, dty)
+            .None => false
+        }
+        if !ret_bor && !any_mut_clo && !s2_call_has_inout_target(g, env, bt, args, conventions) { continue }
+        if callee is blood.Callee.Local { local } && local.to_u64() < nl {
+            let _ = work.push(nt + local.to_u64())
+        }
+        for arg in args {
+            if plan_escape_arg_node(env, g, arg, nt, nl) is .Some(n) { let _ = work.push(n.to_u64()) }
+        }
+    }
+    if work.is_empty() { return work }
+    let head = Vec.filled(nn, std.u32.MAX)
+    let edge_to: Vec<u32> = []
+    let edge_next: Vec<u32> = []
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Read { dst, site } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && !plan_loan_free_bits(env, g.temps.rows[di]) {
+                    plan_add_escape_site(env, g, site, di.to_u32(), nt, nl, mut head, mut edge_to, mut edge_next)
+                }
+            }
+            blood.cfg.Op.Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl { plan_add_escape_site(env, g, site, (nt + li).to_u32(), nt, nl, mut head, mut edge_to, mut edge_next) }
+            }
+            blood.cfg.Op.Fill { dst, src } => {
+                if !plan_loan_free_bits(env, g.temp_ty(src)) {
+                    let si = blood.Ordinal.index(src)
+                    if si < nt {
+                        if plan_escape_node(g.place_view(dst).root, nt, nl) is .Some(dn) {
+                            plan_add_rev_edge(dn, si.to_u32(), mut head, mut edge_to, mut edge_next)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Make { dst, parts, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && !plan_loan_free_bits(env, g.temps.rows[di]) {
+                    for part in parts {
+                        let pi = blood.Ordinal.index(part)
+                        if pi < nt && !plan_loan_free_bits(env, g.temps.rows[pi]) {
+                            plan_add_rev_edge(di.to_u32(), pi.to_u32(), mut head, mut edge_to, mut edge_next)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { dst, args, .. } | blood.cfg.Op.Pure { dst, args, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && !plan_loan_free_bits(env, g.temps.rows[di]) {
+                    for arg in args {
+                        if plan_escape_arg_node(env, g, arg, nt, nl) is .Some(src) {
+                            plan_add_rev_edge(di.to_u32(), src, mut head, mut edge_to, mut edge_next)
+                        }
+                    }
+                }
+                for arg in args {
+                    let blood.cfg.Arg.Site { site } = arg else { continue }
+                    let u = g.use_site(site)
+                    if !(u.how is blood.cfg.Use.Mut) { continue }
+                    let .Some(dn) = plan_escape_node(g.place_view(u.place).root, nt, nl) else { continue }
+                    for other in args {
+                        if plan_escape_arg_node(env, g, other, nt, nl) is .Some(src) {
+                            plan_add_rev_edge(dn, src, mut head, mut edge_to, mut edge_next)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Closure { dst, captures, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt {
+                    for cs in captures { plan_add_escape_site(env, g, cs, di.to_u32(), nt, nl, mut head, mut edge_to, mut edge_next) }
+                }
+            }
+            _ => ()
+        }
+    }
+    while work.pop() is Option.Some(cur) {
+        let ei = head[cur]
+        while ei != std.u32.MAX {
+            let eu = ei.to_u64()
+            let _ = work.push(edge_to[eu].to_u64())
+            ei = edge_next[eu]
+        }
+    }
+    work
+}
+
+/// Read-only inputs threaded through `plan_slice_site_lends`, `plan_slice_site_fallback`, and `plan_slice_site_seen` inside `plan_mark_lent_slices`.
+@derive(Copy)
+priv struct SliceLendCtx {
+    env: view blood.cfg.WriteEnv
+    g: view blood.cfg.Cfg
+    domains: view BodyDomains
+    flow: view FlowResult
+    p: view blood.cfg.Plan
+    drops: view Vec<blood.cfg.Drop>
+    defs: view Vec<Option<blood.cfg.OpId>>
+}
+
+/// Lazily populated borrow-type cache and per-candidate `non_standing` flag shared across
+/// slice-site checks in `plan_mark_lent_slices`. `bt` stays empty until first use.
+priv struct SliceLendCache {
+    non_standing: bool = false
+    bt_ready: bool = false
+    has_rt_bind: bool = false
+    bt: Vec<bool> = []
+}
+
+/// Fallback check for a slice-producing argument `u` already rejected by `plan_site_lends_seen`.
+/// Sets `cache.non_standing`, lazily populates `cache.has_rt_bind` and `cache.bt` once per body,
+/// and delegates to `plan_slice_site_seen`.
+priv fn plan_slice_site_fallback(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, conv: blood.Binder, u: blood.cfg.UseSite, mut memo: compiler.AbiMemo, mut cache: SliceLendCache) -> bool {
+    cache.non_standing = true
+    if !cache.bt_ready {
+        cache.bt_ready = true
+        cache.has_rt_bind = ctx.g.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.RtBindBorrow | blood.intrinsics.IntrinsicId.RtSliceFromParts, .. })
+        if !cache.has_rt_bind { cache.bt = blood.prove.own_borrow_types(ctx.env.module, memo) }
+    }
+    !cache.has_rt_bind && plan_slice_site_seen(ctx, def_oi, conv, u, cache.bt, mut memo)
+}
+
+/// Whether `site` (passed under `conv`) contributes only loans the source checker sees for
+/// slice-producing op `def_oi`, checking `plan_site_lends_seen` before the non-standing fallback.
+priv fn plan_slice_site_lends(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, conv: blood.Binder, site: blood.cfg.UseId, mut memo: compiler.AbiMemo, mut cache: SliceLendCache) -> bool {
+    let u = ctx.g.use_site(site)
+    if plan_site_lends_seen(ctx.env, ctx.g, ctx.drops, conv, u) { return true }
+    plan_slice_site_fallback(ctx, def_oi, conv, u, mut memo, mut cache)
+}
+
+/// Marks computed read-only slice temps (`[T]`, e.g. `m.values_view()`, `v.slice(lo, hi)`) in
+/// `lent` whose defining call or `BufSlice` contributes only loans the source checker sees.
+/// `bt`, `has_rt_bind`, and `esc_t` are computed lazily so functions with no non-standing slice
+/// call do no extra work.
+priv fn plan_mark_lent_slices(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, p: blood.cfg.Plan, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo, mut lent: Vec<bool>) {
+    let ctx = SliceLendCtx { env, g, domains, flow, p, drops, defs }
+    let cache = SliceLendCache {}
+    let esc_ready = false
+    let esc_t = std.Worklist.new()
+    for ti in 0..lent.len() {
+        if lent[ti] || ti >= defs.len() || !plan_is_slice(env, g.temps.rows[ti]) { continue }
+        let def_oi = defs[ti] ?? continue
+        cache.non_standing = false
+        let ok = match g.op_view(def_oi) {
+            blood.cfg.Op.Call { callee, args, evidence, conventions } => {
+                if !plan_call_header_loans_ok(env, def_oi, callee, args, evidence, conventions) {
+                    false
+                } else {
+                    for j in 0..args.len() {
+                        let a_ok = match plan_call_arg_loan(env, g, drops, args[j], conventions[j]) {
+                            CallArgLoan.Seen => true
+                            CallArgLoan.NonStandingSite { u } => plan_slice_site_fallback(ctx, def_oi, conventions[j], u, mut memo, mut cache)
+                            CallArgLoan.Refused => false
+                        }
+                        if !a_ok { break false }
+                    } else { true }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSlice, args } => {
+                if args.len() == 3 && args[0] is blood.cfg.Arg.Site { site }
+                    && args[1] is blood.cfg.Arg.Temp { temp: lo } && plan_loan_free_bits(env, g.temp_ty(lo))
+                    && args[2] is blood.cfg.Arg.Temp { temp: hi } && plan_loan_free_bits(env, g.temp_ty(hi)) {
+                    plan_slice_site_lends(ctx, def_oi, blood.Binder.View, site, mut memo, mut cache)
+                } else { false }
+            }
+            _ => false
+        }
+        if ok && cache.non_standing {
+            if !esc_ready {
+                esc_ready = true
+                esc_t = plan_call_escape_temps(env, g, cache.bt)
+            }
+            if esc_t.has_seen(ti) { ok = false }
+        }
+        if ok { lent[ti] = true }
+    }
+}

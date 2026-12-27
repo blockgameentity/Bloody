@@ -1,0 +1,829 @@
+/// `clang` argv builders, batch directory/concurrency helpers, `#b2-obj1:` object
+/// receipt verification, and `emit_native_objs` execution for `native.blood`.
+namespace blood.emit;
+
+/// A source's whole flag list: its package's flags, then its own.
+priv fn native_flags(c_flags: Vec<str>, own: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c_flags { out.push(f.clone()) }
+    for f in own { out.push(f.clone()) }
+    out
+}
+
+/// Appended after every external package's compile flags so GNU/MS inline assembly (`.incbin` /
+/// `.include`) cannot read arbitrary host files outside Clang's `-MD -MF` depfile, and `#pragma
+/// comment(lib|linker)` cannot emit `.drectve` autolink entries into COFF objects.
+priv const NATIVE_EXTERNAL_NO_ASM_FLAGS: [str; 3] = ["-fno-gnu-inline-asm", "-fno-asm-blocks", "-fno-autolink"]
+
+/// Return `flags` with `NATIVE_EXTERNAL_NO_ASM_FLAGS` trailing when `external` is true.
+priv fn native_with_external_no_asm(flags: Vec<str>, external: bool) -> Vec<str> {
+    let out = flags.clone()
+    if !external { return out }
+    let n = out.len()
+    if n >= 3 && out[n - 3] == NATIVE_EXTERNAL_NO_ASM_FLAGS[0] && out[n - 2] == NATIVE_EXTERNAL_NO_ASM_FLAGS[1] && out[n - 1] == NATIVE_EXTERNAL_NO_ASM_FLAGS[2] {
+        return out
+    }
+    for f in NATIVE_EXTERNAL_NO_ASM_FLAGS { out.push(f.clone()) }
+    out
+}
+
+/// Output file paths written by one `clang` invocation: Makefile depfile (`dep`), optional
+/// `-Xclang -header-include-file` log (`inc`), and primary output (`out`).
+priv struct NativeCcOutputs {
+    priv dep: str
+    priv inc: str = ""
+    priv out: str
+}
+
+/// Shared `clang` argv skeleton: `<mode> -MD -MF <outs.dep>`, target, `flags`, `-I`,
+/// optional `-Xclang -header-include-file` recording every file Clang actually enters as C/ObjC
+/// source (never raw `#embed` or `__has_embed`/`__has_include` targets), `tail`, `-o <outs.out> -- <src>`.
+priv fn native_cc_argv(
+    cc_path: str,
+    mode: str,
+    target_flag: str,
+    flags: Vec<str>,
+    include_dirs: Vec<str>,
+    tail: [str],
+    src: str,
+    outs: NativeCcOutputs,
+) -> Vec<str> {
+    let argv: Vec<str> = [cc_path.clone(), mode.clone(), "-MD", "-MF", outs.dep.clone()]
+    if target_flag != "" { argv.push(target_flag.clone()) }
+    for f in flags { argv.push(f.clone()) }
+    for d in include_dirs { if d != "" { argv.push("-I$d") } }
+    if outs.inc != "" {
+        argv.push("-Xclang"); argv.push("-header-include-file"); argv.push("-Xclang"); argv.push(outs.inc.clone())
+        argv.push("-Xclang"); argv.push("-header-include-filtering=none")
+        argv.push("-Xclang"); argv.push("-header-include-format=textual")
+    }
+    for f in tail { argv.push(f.clone()) }
+    argv.push("-o"); argv.push(outs.out.clone()); argv.push("--"); argv.push(src.clone())
+    argv
+}
+
+/// The `clang` argument list for one native source: `-c`, `-MD -MF <obj>.d`, target, flags, `-I`,
+/// the `-Xclang -header-include-file <out_inc>` log flags when `out_inc != ""`, `-o`, `--`, `src`.
+priv fn native_obj_argv(
+    cc_path: str,
+    target_flag: str,
+    flags: Vec<str>,
+    include_dirs: Vec<str>,
+    src: str,
+    obj: str,
+    out_inc: str,
+) -> Vec<str> {
+    native_cc_argv(
+        cc_path, "-c", target_flag, flags, include_dirs, [], src,
+        NativeCcOutputs { dep: "${obj}.d", inc: out_inc.clone(), out: obj.clone() },
+    )
+}
+
+/// Step 1 of a TOCTOU-free external MSVC x86 compile: preprocess to `outs.out` while writing `outs.dep` and `outs.inc`.
+priv fn native_pp_argv(
+    cc_path: str,
+    target_flag: str,
+    flags: Vec<str>,
+    include_dirs: Vec<str>,
+    src: str,
+    outs: NativeCcOutputs,
+) -> Vec<str> {
+    native_cc_argv(cc_path, "-E", target_flag, flags, include_dirs, [], src, outs)
+}
+
+priv fn native_is_pp_only_flag(f: str) -> bool {
+    f == "-I" || f == "-iquote" || f == "-isystem" || f == "-isystem-after" || f == "-idirafter"
+        || f == "-F" || f == "-iframework" || f == "-iframeworkwithsysroot"
+        || f == "-iprefix" || f == "-iwithprefix" || f == "-iwithprefixbefore"
+        || f == "-iwithsysroot" || f == "-cxx-isystem"
+        || f == "-include" || f == "-imacros" || f == "-include-pch" || f == "-chain-include"
+        || f == "--include" || f == "--imacros" || f == "--include-directory"
+        || f == "--include-directory-after"
+        || f == "--define-macro" || f == "--undefine-macro"
+        || f == "-D" || f == "-U"
+}
+
+/// Joined single-token preprocessor-only flags (excluding exact matches in
+/// `native_is_pp_only_flag`, so two-arg flags are never split). In `native_pp_compile_argv`,
+/// `np_flag_takes_next_arg` runs first so other top-level `--include-*` two-arg driver flags
+/// (such as `--include-prefix <dir>`) stay paired; inside `-Xclang`, Clang parses `--include`
+/// and `--imacros` as `JoinedOrSeparate` (`--include<file>`, `--imacros<file>`), while
+/// `-chain-include` is separate-only.
+priv fn native_is_joined_pp_only_flag(f: str) -> bool {
+    if native_is_pp_only_flag(f) { return false }
+    f.starts_with("-I") || f.starts_with("-iquote") || f.starts_with("-isystem")
+        || f.starts_with("-idirafter") || f.starts_with("-F") || f.starts_with("-iframework")
+        || f.starts_with("-iprefix") || f.starts_with("-iwithprefix")
+        || f.starts_with("-iwithsysroot") || f.starts_with("-cxx-isystem")
+        || f.starts_with("-include") || f.starts_with("-imacros")
+        || f.starts_with("--include") || f.starts_with("--imacros")
+        || f.starts_with("--define-macro=") || f.starts_with("--undefine-macro=")
+        || f.starts_with("-D") || f.starts_with("-U")
+}
+
+/// Tokens consumed at `i` by a matching `fwd` (`-Xclang` or `-Xpreprocessor`) wrapper
+/// (`1` for `fwd_eq` joined form, `2` for separate `fwd <arg>`), or `0` if absent/mismatched.
+priv fn native_pp_fwd_pair(flags: Vec<str>, i: u64, fwd: str, fwd_eq: str) -> u64 {
+    if i >= flags.len() { return 0 }
+    let f = flags[i]
+    if f == fwd {
+        return if i + 1 < flags.len() { 2 } else { 0 }
+    }
+    if f.starts_with(fwd_eq) { 1 } else { 0 }
+}
+
+/// Whether `flags[start..]` contains a complete `fwd` (`-Xclang` or `-Xpreprocessor`) wrapper,
+/// advancing with the same driver-token rules as `native_pp_compile_argv` so operands of flags
+/// such as `-o -Xclang`, `-I -Xclang`, `-Xlinker -Xclang`, or `-Xpreprocessor -Xclang` (and
+/// trailing dangling wrappers without an operand) are never mistaken for a real matching wrapper.
+/// Each call stops at the first matching wrapper (which the caller then drops via `drop_next_*`
+/// without re-scanning) or at EOF (leaving no later wrapper to inspect), so scanned spans per
+/// forwarder stream are disjoint and total runtime is O(n).
+priv fn native_has_later_fwd(flags: Vec<str>, start: u64, fwd: str, fwd_eq: str) -> bool {
+    let j = start
+    while j < flags.len() {
+        let f = flags[j]
+        if native_is_pp_only_flag(f) {
+            j += if j + 1 < flags.len() { 2 } else { 1 }
+            continue
+        }
+        if native_pp_fwd_pair(flags, j, fwd, fwd_eq) > 0 {
+            return true
+        }
+        if np_flag_takes_next_arg(f) {
+            j += if j + 1 < flags.len() { 2 } else { 1 }
+            continue
+        }
+        j += 1
+    }
+    false
+}
+
+/// Tokens (`0`, `1`, or `2`) to drop at `flags[i]` for a complete `-Xclang` or `-Xpreprocessor`
+/// wrapper, pairing each forwarder in stream order via `drop_next_xclang` / `drop_next_xpp` in
+/// O(n) total time. Clang collects all `-Xclang` values into one ordered stream across
+/// interleaved non-`-Xclang` driver flags, so `-Xclang -include -O2 -Xclang foo.h` pairs across
+/// `-O2` (keeping `-O2` and dropping both wrappers); only `-Xclang` reaches `-cc1` under
+/// `-x cpp-output` (`-Xpreprocessor` is ignored by the driver, and `-Xpreprocessor=` is rejected
+/// during step 1 `-E`; both are stripped here, though `cc_digest.blood` only classifies
+/// `-Xpreprocessor=` as forwarded/unsupported rather than stripping it). Separate 2-arg flags are
+/// only dropped when `native_has_later_fwd` finds a later complete matching wrapper, leaving
+/// unpaired or dangling wrappers intact so Clang still diagnoses the missing operand without
+/// swallowing unrelated flags. When a pending value wrapper is dropped, it is consumed verbatim
+/// even if its payload itself looks like a PP-only flag. Also note this matches `-Xclang` payloads
+/// without tracking a full non-PP two-arg cc1 option table, so a contrived non-PP operand starting
+/// with a PP prefix such as `-D`/`-U`/`-I`/`-F`/`-include` would be stripped.
+priv fn native_pp_fwd_skip(flags: Vec<str>, i: u64, mut drop_next_xclang: bool, mut drop_next_xpp: bool) -> u64 {
+    let f = flags[i]
+    let fwd = ""
+    let fwd_eq = ""
+    let is_xclang = false
+    let first: u64 = 0
+    let arg = ""
+    if f == "-Xclang" {
+        if i + 1 >= flags.len() { return 0 }
+        fwd = "-Xclang"
+        fwd_eq = "-Xclang="
+        is_xclang = true
+        first = 2
+        arg = flags[i + 1]
+    } else if f == "-Xpreprocessor" {
+        if i + 1 >= flags.len() { return 0 }
+        fwd = "-Xpreprocessor"
+        fwd_eq = "-Xpreprocessor="
+        first = 2
+        arg = flags[i + 1]
+    } else if f.starts_with("-Xclang=") {
+        fwd = "-Xclang"
+        fwd_eq = "-Xclang="
+        is_xclang = true
+        first = 1
+        arg = f[8u64..f.len]
+    } else if f.starts_with("-Xpreprocessor=") {
+        fwd = "-Xpreprocessor"
+        fwd_eq = "-Xpreprocessor="
+        first = 1
+        arg = f[15u64..f.len]
+    } else {
+        return 0
+    }
+    if is_xclang && drop_next_xclang {
+        drop_next_xclang = false
+        return first
+    }
+    if !is_xclang && drop_next_xpp {
+        drop_next_xpp = false
+        return first
+    }
+    if native_is_pp_only_flag(arg) {
+        if !native_has_later_fwd(flags, i + first, fwd, fwd_eq) { return 0 }
+        if is_xclang { drop_next_xclang = true } else { drop_next_xpp = true }
+        return first
+    }
+    if native_is_joined_pp_only_flag(arg) { first } else { 0 }
+}
+
+/// Step 2 of a TOCTOU-free external MSVC x86 compile: compile the verified preprocessed `pp_path`
+/// itself (no `-MD -MF` so step 1's depfile stays intact, stripping preprocessor-only flags
+/// including `-Xclang`/`-Xpreprocessor`-forwarded forms, and appending
+/// `-Wno-unused-command-line-argument` so `-Werror` accepts the remaining flags).
+priv fn native_pp_compile_argv(cc_path: str, target_flag: str, flags: Vec<str>, orig_src: str, pp_path: str, obj: str) -> Vec<str> {
+    let lang = if orig_src.ends_with(".m") { "objective-c-cpp-output" } else { "cpp-output" }
+    let argv: Vec<str> = [cc_path.clone(), "-c", "-x", lang.clone()]
+    if target_flag != "" { argv.push(target_flag.clone()) }
+    let drop_next_xclang = false
+    let drop_next_xpp = false
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if native_is_pp_only_flag(f) {
+            i += if i + 1 < flags.len() { 2 } else { 1 }
+            continue
+        }
+        let fwd_skip = native_pp_fwd_skip(flags, i, mut drop_next_xclang, mut drop_next_xpp)
+        if fwd_skip > 0 {
+            i += fwd_skip
+            continue
+        }
+        if np_flag_takes_next_arg(f) {
+            argv.push(f.clone())
+            if i + 1 < flags.len() { argv.push(flags[i + 1].clone()); i += 2 } else { i += 1 }
+            continue
+        }
+        if native_is_joined_pp_only_flag(f) {
+            i += 1
+            continue
+        }
+        argv.push(f.clone())
+        i += 1
+    }
+    argv.push("-Wno-unused-command-line-argument")
+    argv.push("-o"); argv.push(obj.clone()); argv.push("--"); argv.push(pp_path.clone())
+    argv
+}
+
+/// How many `clang` children one native batch runs at once: the `BLOOD_JOBS` the LLVM emitter reads,
+/// under the same caps.
+priv fn native_width() -> u64 needs { std.os.Libc } {
+    let width: u64 = emit_cc_width()
+    width
+}
+
+/// A native object is there to reuse only as a regular, non-empty file: a directory, a symlink or
+/// a file a crashed run truncated to nothing is rebuilt, never linked.
+priv fn native_present(path: str) -> bool needs { std.os.Libc } fails { NativeFault } {
+    emit_regular_file_present(path, true)
+}
+
+priv fn native_make_dir(path: str) needs { std.os.Libc } fails { NativeFault } {
+    try { std.os.mkdir_all(path)? } catch { std.os.Errno { code } => fail NativeFault.Io { op: .Mkdir, code, path: path.clone() } }
+}
+
+priv fn native_unlink_all(paths: Vec<str>) needs { std.os.Libc } {
+    for p in paths { std.os.unlink_quiet(p) }
+}
+
+priv fn native_jobs(plan: NativePlan, mut disk: blood.drive_core.Disk, strict_dep: bool) -> Vec<NativeJob> needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let (jobs, _) = native_jobs_with_stats(plan, mut disk, strict_dep)?
+    jobs
+}
+
+priv const NATIVE_OBJ_RCPT_MAGIC: str = "#b2-obj1:"
+
+priv fn native_lstat_regular_len(path: str) -> Option<u64> needs { std.os.Libc } {
+    let st = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind is .File && st.len > 0 { .Some(st.len) } else { .None }
+}
+
+priv fn native_lstat_regular_nonempty(path: str) -> bool needs { std.os.Libc } {
+    native_lstat_regular_len(path) is .Some(_)
+}
+
+priv fn native_write_obj_receipt(
+    obj_path: str,
+    job_key: blood.Hash,
+    obj_bytes: [u8],
+    tier: BlobTier = .Local,
+) -> bool needs { std.os.Libc } {
+    let obj_hash = blood.digest("b2.native.obj-bytes.v1", obj_bytes)
+    let payload = "${job_key.hex()}:${obj_hash.hex()}"
+    let pb = std.bytes.of_str(payload)
+    let mac = blood.digest("b2.native.obj-rcpt.v1", pb.view_of())
+    let body = std.bytes.of_str("${NATIVE_OBJ_RCPT_MAGIC}${payload}:${mac.hex()}\n")
+    let mode = if tier is .Host { EMIT_HOST_BLOB_MODE } else { EMIT_LOCAL_BLOB_MODE }
+    emit_replace_file_mode("${obj_path}.rcpt", body.view_of(), mode) == 0
+}
+
+/// Tier-scoped lookup key so a `.Local` verification never satisfies a `.Host` check.
+priv fn native_verified_key(path: str, tier: BlobTier) -> str {
+    match tier {
+        .Local => "L:$path"
+        .Host => "H:$path"
+    }
+}
+
+/// Whether `c_drv` (from [[c_driver_id_status]]) may carry an active Clang default `.cfg` (whose
+/// opaque flags can inject `-g`, profile, or coverage). Fails closed on `non-clang` and unknown.
+priv fn native_driver_may_have_cfg(c_drv: str) -> bool {
+    !c_drv.starts_with("cfg:absent:") && !c_drv.starts_with("cfg:disabled:")
+}
+
+/// Whether a native C/ObjC job may be read from or published to the shared host object cache.
+/// Active Clang default `.cfg` files are excluded (opaque flags such as implicit `-g`); explicit
+/// debug flags without `-fdebug-compilation-dir=.` embed `cwd` (`DW_AT_comp_dir`) on non-COFF.
+priv fn native_inputs_host_cacheable(
+    force: bool, uncertain: bool, date_time: bool, flags: [str], driver_cfg: bool,
+) -> bool {
+    if force || uncertain || date_time || driver_cfg { return false }
+    let has_debug = false
+    let pinned_dir = false
+    let i: u64 = 0u64
+    while i < flags.len {
+        let f = flags[i]
+        if f == "-fdebug-compilation-dir=." {
+            pinned_dir = true
+        } else if f.starts_with("-fdebug-compilation-dir")
+            || (f.starts_with("-ffile-compilation-dir") && f != "-ffile-compilation-dir=.") {
+            pinned_dir = false
+        } else if emit_backing_flag_is_debug(f) || f.starts_with("-g") {
+            has_debug = true
+        }
+        i += if np_flag_takes_next_arg(f) { 2u64 } else { 1u64 }
+    }
+    !has_debug || pinned_dir
+}
+
+/// Whether `j` may be read from or published to the shared host object cache.
+priv fn native_job_host_cacheable(j: NativeJob) -> bool {
+    native_inputs_host_cacheable(
+        j.force, j.uncertain, j.date_time, j.flags.view_of(), j.driver_cfg,
+    )
+}
+
+/// Resolve `host_cache` via [[emit_receipt_host_cache_real]] and `is_cache_dir_usable`, skipping
+/// cold/verify oracle runs, profile, and unverified identities, and rejecting empty paths,
+/// symlinks, non-private roots, and aliases of `objs_dir`.
+priv fn native_host_cache_dir_for(
+    host_cache: Option<str>, objs_dir: str, cc: CcIdentity,
+) -> Option<str> needs { std.os.Libc } {
+    if emit_receipt_oracle(false) || cc_is_profile(cc) || cc.trust is .Unverified { return .None }
+    let .Some(hc) = emit_receipt_host_cache_real(host_cache, objs_dir) else { return .None }
+    if blood.drive_core.is_cache_dir_usable(hc, [], .ReadOnly) { .Some(hc) } else { .None }
+}
+
+priv fn native_host_cache_dir(plan: NativePlan) -> Option<str> needs { std.os.Libc } {
+    native_host_cache_dir_for(plan.host_cache, plan.objs_dir, plan.cc)
+}
+
+priv fn native_is_direct_child(path: str, dir: str) -> bool {
+    if dir == "" { return false }
+    let prefix = "$dir/"
+    path.starts_with(prefix) && emit_obj_name_ok(path[prefix.len..path.len])
+}
+
+/// Whether every saved native object path in `objs` sits directly inside `objs_dir` or inside the
+/// currently eligible `host_cache` (with stat-valid `.o` and `.o.rcpt` entries). Resolves
+/// `host_cache` lazily so local-only receipts perform no host-cache I/O.
+pub fn native_saved_objs_allowed(
+    objs: [str], objs_dir: str, host_cache: Option<str>, cc: CcIdentity,
+) -> bool needs { std.os.Libc } {
+    let resolved_host = false
+    let eff_host: Option<str> = .None
+    for o in objs {
+        if native_is_direct_child(o, objs_dir) { continue }
+        if !resolved_host {
+            eff_host = native_host_cache_dir_for(host_cache, objs_dir, cc)
+            resolved_host = true
+        }
+        let .Some(hc) = eff_host else { return false }
+        if !native_is_direct_child(o, hc) { return false }
+        if !emit_host_obj_ok(o) || !emit_host_blob_ok("${o}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) {
+            return false
+        }
+    }
+    true
+}
+
+/// Pick the shared host path when a stat-valid object and receipt both exist, else `objs_dir`.
+/// Callers still authenticate bytes and receipt hash via [[native_obj_verified_with_hash]].
+priv fn native_select_obj_target(
+    objs_dir: str,
+    host_dir: Option<str>,
+    obj_key: blood.Hash,
+    cacheable: bool,
+) -> (str, BlobTier) needs { std.os.Libc } {
+    if cacheable && host_dir is .Some(hc) {
+        let host = native_obj_path(hc, obj_key)
+        if emit_host_obj_ok(host) && emit_host_blob_ok("${host}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES) {
+            return (host, .Host)
+        }
+    }
+    (native_obj_path(objs_dir, obj_key), .Local)
+}
+
+/// Upper bound on a `#b2-obj1:<key>:<hash>:<mac>\n` receipt (204 bytes with 32-byte hashes).
+priv const NATIVE_OBJ_RCPT_MAX_BYTES: u64 = 1024u64
+
+/// Read a non-empty regular file without following symlinks in a single `open` on host disks
+/// (avoiding a separate `lstat` before `open`).
+priv fn native_read_nofollow_nonempty(
+    mut disk: blood.drive_core.Disk,
+    path: str,
+    max: u64,
+    tier: BlobTier,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if disk.is_system() {
+        let .Some((fd, st, len)) = emit_open_regular_file(path) else { return .None }
+        let raw_fd = fd.raw
+        defer std.os.close_quiet(move fd)
+        if len == 0u64 || len > max || (tier is .Host && !emit_host_blob_stat_ok(st)) {
+            return .None
+        }
+        return emit_read_fd_exact(raw_fd, len)
+    }
+    if tier is .Host { return .None }
+    if !native_lstat_regular_nonempty(path) { return .None }
+    let raw = try { blood.drive_core.disk_read(mut disk, path)? } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    if raw.len() == 0u64 || raw.len() > max { .None } else { .Some(raw) }
+}
+
+/// Verify `obj_path` is a regular non-symlink file on disk whose exact bytes match its keyed
+/// `${obj_path}.rcpt` receipt for `job_key`, returning `(raw_bytes, obj_hash)` where `obj_hash` is
+/// the `b2.native.obj-bytes.v1` digest already authenticated by the receipt (one hash pass).
+/// Reads and checks the tiny receipt prefix before opening or hashing `obj_path`.
+priv fn native_obj_verified_with_hash(
+    mut disk: blood.drive_core.Disk,
+    obj_path: str,
+    job_key: blood.Hash,
+    tier: BlobTier,
+) -> Option<(Vec<u8>, blood.Hash)> needs { std.os.Libc } {
+    let rcpt_raw = native_read_nofollow_nonempty(
+        mut disk, "${obj_path}.rcpt", NATIVE_OBJ_RCPT_MAX_BYTES, tier,
+    ) ?? return .None
+    let rcpt_text = try { std.text.from_utf8(rcpt_raw)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    let key_hex = job_key.hex()
+    if !rcpt_text.starts_with("${NATIVE_OBJ_RCPT_MAGIC}${key_hex}:") {
+        return .None
+    }
+    let max_obj = if tier is .Host { EMIT_MAX_OBJ_BYTES } else { STD_ARCHIVE_FILE_MAX_BYTES }
+    let obj_bytes = native_read_nofollow_nonempty(mut disk, obj_path, max_obj, tier) ?? return .None
+    let obj_hash = blood.digest("b2.native.obj-bytes.v1", obj_bytes.view_of())
+    let payload = "${key_hex}:${obj_hash.hex()}"
+    let pb = std.bytes.of_str(payload)
+    let mac = blood.digest("b2.native.obj-rcpt.v1", pb.view_of())
+    if rcpt_text != "${NATIVE_OBJ_RCPT_MAGIC}${payload}:${mac.hex()}\n" {
+        return .None
+    }
+    .Some((obj_bytes, obj_hash))
+}
+
+/// Verify `job.obj` against its keyed `.rcpt` file under the job's storage tier, returning the
+/// authenticated `b2.native.obj-bytes.v1` digest.
+pub fn NativeJob.verify_obj_hash(
+    job: NativeJob,
+    mut disk: blood.drive_core.Disk,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    match native_obj_verified_with_hash(mut disk, job.obj, job.key, job.tier) {
+        .Some((_, h)) => .Some(h)
+        .None => .None
+    }
+}
+
+priv fn native_obj_verified(
+    mut disk: blood.drive_core.Disk,
+    obj_path: str,
+    job_key: blood.Hash,
+    tier: BlobTier,
+) -> bool needs { std.os.Libc } {
+    native_obj_verified_with_hash(mut disk, obj_path, job_key, tier) is .Some(_)
+}
+
+/// Compile every source in `plan` whose object the cache lacks, in one `run_batch` window, and
+/// answer every object in source order. A cached object is never rebuilt: its key already names
+/// the compiler, the target, the flags, the source bytes and every header, so a hit is the same
+/// object. Two builds racing on one object both write private temp files and rename onto it.
+priv fn emit_native_objs(plan: NativePlan, mut disk: blood.drive_core.Disk) -> NativeReceipt needs { std.os.Libc } fails { NativeFault, NotFound, blood.drive_core.IoFailed } {
+    emit_native_objs_verified(plan, Map.new<str, blood.Hash>(), mut disk)?
+}
+
+priv fn emit_native_objs_verified(
+    plan: NativePlan,
+    verified: Map<str, blood.Hash>,
+    mut disk: blood.drive_core.Disk,
+    rebuild: Vec<str> = [],
+) -> NativeReceipt needs { std.os.Libc } fails {
+    NativeFault, NotFound, blood.drive_core.IoFailed
+} {
+    let planned = native_jobs(plan, mut disk, false)?
+    emit_native_objs_from_jobs(plan, planned, verified, mut disk, rebuild)?
+}
+
+/// Emit any object in `planned` not already verified on disk. `verified` maps
+/// [[native_verified_key]] entries already authenticated by `native_obj_verified_with_hash` in the
+/// current link call to the exact `job_key` they matched; `rebuild` lists mismatched shared-cache
+/// paths that must be recompiled without unlinking inside `host_cache`.
+priv fn emit_native_objs_from_jobs(
+    plan: NativePlan,
+    planned: Vec<NativeJob>,
+    verified: Map<str, blood.Hash>,
+    mut disk: blood.drive_core.Disk,
+    rebuild: Vec<str> = [],
+) -> NativeReceipt needs { std.os.Libc } fails { NativeFault, NotFound, blood.drive_core.IoFailed } {
+    let started = std.rt.monotonic_ns()
+    for j in planned {
+        if native_source_path_hazard(j.src) {
+            fail NativeFault.Cc { at: j.src.clone(), exit: 2, stderr: "refused source path `${j.src}` before starting clang" }
+        }
+        if native_flags_hazard(j.flags) is .Some(bad) {
+            fail NativeFault.Cc { at: j.src.clone(), exit: 2, stderr: "refused c_flags entry `$bad` before starting clang" }
+        }
+    }
+    let receipt = NativeReceipt {}
+    let jobs: Vec<NativeJob> = []
+    let job_slots: Vec<u64> = []
+    let job_replace: Vec<HostReplace> = []
+    let seen_verified = verified.clone()
+    let rw_access = plan.host_cache_access is .ReadWrite
+    let host_dir: Option<str> = if disk.is_system() { native_host_cache_dir(plan) } else { .None }
+    let can_touch_host = rw_access && match host_dir {
+        .Some(hd) => emit_host_dir_writable(hd)
+        .None => false
+    }
+    for idx in 0..planned.len() {
+        let j = planned[idx]
+        receipt.objects.push(j.obj.clone())
+        let must_rebuild = rebuild.contains(j.obj)
+        let have_obj = if j.force || must_rebuild || (j.tier is .Host && host_dir is .None) {
+            false
+        } else if disk.is_system() {
+            let vkey = native_verified_key(j.obj, j.tier)
+            match seen_verified.get_cloned(vkey) {
+                .Some(vk) if vk.eq(j.key) => true
+                _ => {
+                    let ok = native_obj_verified(mut disk, j.obj, j.key, j.tier)
+                    if ok { seen_verified.insert(vkey, j.key) }
+                    ok
+                }
+            }
+        } else {
+            native_present(j.obj)?
+        }
+        if have_obj {
+            if j.tier is .Host && can_touch_host {
+                emit_touch_host_hit(j.obj)
+                emit_touch_host_hit("${j.obj}.rcpt")
+            }
+            continue
+        }
+        let local_obj = if j.tier is .Host {
+            native_obj_path(plan.objs_dir, j.key)
+        } else {
+            j.obj.clone()
+        }
+        if !j.force && !must_rebuild && !rw_access && disk.is_system() && j.tier is .Host
+            && native_obj_verified(mut disk, local_obj, j.key, .Local) {
+            receipt.objects[idx] = local_obj
+            continue
+        }
+        // Always stage compiler temp files in `plan.objs_dir`, never in `host_cache`.
+        let cj = j.clone()
+        cj.obj = local_obj.clone()
+        receipt.objects[idx] = local_obj
+        let rep: HostReplace = if must_rebuild || j.tier is .Host {
+            .ForceReplace
+        } else {
+            .KeepIdentical
+        }
+        jobs.push(move cj)
+        job_slots.push(idx)
+        job_replace.push(rep)
+    }
+    blood.drive_core.test_phase_trace("native_stage jobs=${jobs.len()}", started)
+    if jobs.len() == 0 { return receipt }
+    native_make_dir(plan.objs_dir)?
+    // Re-check after creating `plan.objs_dir` so a newly created alias is rejected too.
+    let host_pub: Option<str> = if rw_access && disk.is_system()
+        && jobs.any(|j| native_job_host_cacheable(j))
+        && native_host_cache_dir(plan) is .Some(hd)
+        && emit_host_pub_dir_ready(hd) {
+        .Some(hd)
+    } else {
+        .None
+    }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce = std.rt.temp_nonce(pid, "nobj")
+    let tmps: Vec<str> = []
+    let tmp_objs: Vec<str> = Vec.with_capacity(jobs.len())
+    let tmp_deps: Vec<str> = Vec.with_capacity(jobs.len())
+    let tmp_incs: Vec<str> = Vec.with_capacity(jobs.len())
+    let tmp_pps: Vec<str> = Vec.with_capacity(jobs.len())
+    let cmds: Vec<std.sys.Command> = []
+    let env = native_cc_env()
+    let memo = NativeProbeMemo.new()
+    let msvc_x86 = np_is_msvc_x86_target(plan)
+    for k in 0..jobs.len() {
+        if disk.is_system() && jobs[k].external {
+            if np_check_external_source_fields(plan, jobs[k].pkg, jobs[k].confine_root, jobs[k].src, jobs[k].flags, mut memo) is .Some(msg) {
+                fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
+            }
+        }
+        let tmp = "${jobs[k].obj}.tmp.${pid.to_i64()}.${nonce}.$k"
+        let tmp_dep = "${tmp}.d"
+        let tmp_inc = "${tmp}.inc"
+        tmps.push(tmp.clone())
+        tmps.push(tmp_dep.clone())
+        tmps.push(tmp_inc.clone())
+        tmp_objs.push(tmp.clone())
+        tmp_deps.push(tmp_dep.clone())
+        tmp_incs.push(tmp_inc.clone())
+        let cflags = native_with_external_no_asm(jobs[k].flags, jobs[k].external)
+        if disk.is_system() && jobs[k].external && msvc_x86 {
+            let tmp_pp = "${tmp}.i"
+            tmps.push(tmp_pp.clone())
+            tmp_pps.push(tmp_pp.clone())
+            let pp_outs = NativeCcOutputs { dep: tmp_dep, inc: tmp_inc, out: tmp_pp }
+            let pp_argv = native_pp_argv(
+                plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, pp_outs,
+            )
+            cmds.push(native_cc_command(pp_argv, env))
+        } else {
+            tmp_pps.push("")
+            cmds.push(native_cc_command(native_obj_argv(plan.cc_path, plan.target_flag, cflags, plan.include_dirs, jobs[k].src, tmp, tmp_inc), env))
+        }
+    }
+    let width: u64 = native_width()
+    let outs: Vec<std.sys.Output> = try { emit_run_batch_leased(cmds, width)? } catch {
+        std.sys.IoError { path, .. } => {
+            native_unlink_all(tmps)
+            fail NativeFault.Spawn { at: "native compile", path }
+        }
+    }
+    for k in 0..jobs.len() {
+        let code = blood.drive_core.exit_code(outs[k].status)
+        if code != 0 {
+            if disk.is_system() && jobs[k].external {
+                if np_check_external_depfile_on_error(
+                    mut disk, plan, jobs[k].pkg, jobs[k].confine_root, jobs[k].src,
+                    jobs[k].flags, tmp_deps[k], tmp_incs[k], mut memo,
+                ) is .Some(msg) {
+                    native_unlink_all(tmps)
+                    fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
+                }
+            }
+            native_unlink_all(tmps)
+            fail NativeFault.Cc { at: jobs[k].src.clone(), exit: code, stderr: outs[k].stderr.clone() }
+        }
+    }
+    let pp_idxs: Vec<u64> = []
+    let pp_cmds: Vec<std.sys.Command> = []
+    for k in 0..jobs.len() {
+        if tmp_pps[k] == "" { continue }
+        if np_check_external_depfile(
+            mut disk, plan, jobs[k].pkg, jobs[k].confine_root, jobs[k].src,
+            jobs[k].flags, tmp_deps[k], tmp_incs[k], mut memo,
+        ) is .Some(msg) {
+            native_unlink_all(tmps)
+            fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
+        }
+        if np_check_external_preprocessed(mut disk, jobs[k].pkg, jobs[k].src, tmp_pps[k], jobs[k].flags) is .Some(msg) {
+            native_unlink_all(tmps)
+            fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
+        }
+        let cflags = native_with_external_no_asm(jobs[k].flags, true)
+        pp_idxs.push(k)
+        pp_cmds.push(native_cc_command(native_pp_compile_argv(plan.cc_path, plan.target_flag, cflags, jobs[k].src, tmp_pps[k], tmp_objs[k]), env))
+    }
+    if pp_cmds.len() > 0 {
+        let pp_outs: Vec<std.sys.Output> = try { emit_run_batch_leased(pp_cmds, width)? } catch {
+            std.sys.IoError { path, .. } => {
+                native_unlink_all(tmps)
+                fail NativeFault.Spawn { at: "native compile", path }
+            }
+        }
+        for pi in 0..pp_idxs.len() {
+            let k = pp_idxs[pi]
+            std.os.unlink_quiet(tmp_pps[k])
+            let code = blood.drive_core.exit_code(pp_outs[pi].status)
+            if code != 0 {
+                native_unlink_all(tmps)
+                fail NativeFault.Cc { at: jobs[k].src.clone(), exit: code, stderr: pp_outs[pi].stderr.clone() }
+            }
+        }
+    }
+    for k in 0..jobs.len() {
+        let tmp_obj = tmp_objs[k]
+        let tmp_dep = tmp_deps[k]
+        let tmp_inc = tmp_incs[k]
+        if disk.is_system() && jobs[k].external && tmp_pps[k] == "" {
+            if np_check_external_depfile(
+                mut disk, plan, jobs[k].pkg, jobs[k].confine_root, jobs[k].src,
+                jobs[k].flags, tmp_dep, tmp_inc, mut memo,
+            ) is .Some(msg) {
+                native_unlink_all(tmps)
+                fail NativeFault.Cc { at: jobs[k].src.clone(), exit: 2, stderr: msg }
+            }
+        }
+        let .Some(verified_dep) = native_verify_compiled_job_unchanged(mut disk, plan, jobs[k], tmp_dep, tmp_inc) else {
+            native_unlink_all(tmps)
+            fail NativeFault.Io { op: .Verify, code: std.os.EAGAIN, path: jobs[k].src.clone() }
+        }
+        std.os.unlink_quiet(tmp_inc)
+        let compiled_bytes: Option<Vec<u8>> = if disk.is_system() {
+            let .Some(tmp_len) = native_lstat_regular_len(tmp_obj) else {
+                native_unlink_all(tmps)
+                fail NativeFault.Io { op: .Verify, code: std.os.EIO, path: tmp_obj.clone() }
+            }
+            // Keep the receipt-write cap symmetric with `native_obj_verified_with_hash`
+            // (`STD_ARCHIVE_FILE_MAX_BYTES`) so oversized objects still compile without writing
+            // a receipt that verification would always reject.
+            if jobs[k].force || tmp_len > STD_ARCHIVE_FILE_MAX_BYTES {
+                .None
+            } else {
+                let raw = try { np_disk_read_regular_bounded(mut disk, tmp_obj, STD_ARCHIVE_FILE_MAX_BYTES)? } catch {
+                    NotFound { .. } => { native_unlink_all(tmps); fail NativeFault.Io { op: .Read, code: std.os.ENOENT, path: tmp_obj.clone() } }
+                    blood.drive_core.IoFailed { path, code } => { native_unlink_all(tmps); fail NativeFault.Io { op: .Read, code, path } }
+                }
+                .Some(raw)
+            }
+        } else {
+            .None
+        }
+        let placed = false
+        if host_pub is .Some(hd)
+            && native_job_host_cacheable(jobs[k])
+            && compiled_bytes is .Some(bytes)
+            && bytes.len() <= EMIT_MAX_OBJ_BYTES {
+            let host_obj = native_obj_path(hd, jobs[k].key)
+            // Promote the object before its receipt (matching `direct/receipt/compile.blood`) so a
+            // failed promotion never leaves an orphan or mismatched `.o.rcpt`. If the receipt write
+            // fails after `tmp_obj` moved, materialize the local fallback from `bytes` in RAM.
+            if emit_promote_host_tmp_obj(tmp_obj, host_obj, job_replace[k]) {
+                if native_write_obj_receipt(host_obj, jobs[k].key, bytes.view_of(), .Host) {
+                    receipt.objects[job_slots[k]] = host_obj
+                } else {
+                    let bv = bytes.view_of()
+                    let rc = emit_replace_file_mode(jobs[k].obj, bv, EMIT_LOCAL_BLOB_MODE)
+                    if rc != 0 {
+                        native_unlink_all(tmps)
+                        fail NativeFault.Io { op: .Replace, code: rc, path: jobs[k].obj.clone() }
+                    }
+                    let _ = native_write_obj_receipt(jobs[k].obj, jobs[k].key, bv, .Local)
+                }
+                placed = true
+            }
+        }
+        if !placed {
+            let ren: i32 = try { std.os.rename(tmp_obj, jobs[k].obj)?; 0 } catch {
+                std.os.Errno { code } => code
+            }
+            if ren != 0 {
+                native_unlink_all(tmps)
+                fail NativeFault.Io { op: .Rename, code: ren, path: "$tmp_obj -> ${jobs[k].obj}" }
+            }
+            if disk.is_system() {
+                match compiled_bytes {
+                    .Some(bytes) => {
+                        let _ = native_write_obj_receipt(
+                            jobs[k].obj, jobs[k].key, bytes.view_of(), .Local,
+                        )
+                    }
+                    .None => std.os.unlink_quiet("${jobs[k].obj}.rcpt")
+                }
+            }
+        }
+        if !jobs[k].force {
+            match verified_dep {
+                .Modified(dep_text) => {
+                    let dep_bytes = std.bytes.of_str(dep_text)
+                    try {
+                        std.os.replace_file("${jobs[k].obj}.d", dep_bytes.view_of(), .RenameOnly)?
+                    } catch {
+                        std.os.Errno { .. } => std.os.unlink_quiet("${jobs[k].obj}.d")
+                    }
+                    std.os.unlink_quiet(tmp_dep)
+                }
+                .Unmodified(dep_text) => {
+                    if dep_text == "" {
+                        std.os.unlink_quiet(tmp_dep)
+                    } else if (try std.os.rename(tmp_dep, "${jobs[k].obj}.d")).ok() is .None {
+                        std.os.unlink_quiet("${jobs[k].obj}.d")
+                        std.os.unlink_quiet(tmp_dep)
+                    }
+                }
+            }
+        } else {
+            std.os.unlink_quiet(tmp_dep)
+        }
+    }
+    receipt.spawned = jobs.len()
+    receipt
+}

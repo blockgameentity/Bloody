@@ -1,0 +1,788 @@
+/// Monorepo member resolution, provenance lookup, and lockfile refusal helpers.
+namespace blood.drive;
+
+/// Resolve workspace dependency `dep_name` of fetched monorepo member `origin`. Never trusts a
+/// prior lockfile's `path` or a plain `.git-*` subtree receipt: uses only an immutable
+/// `(url, commit)` workspace-membership receipt or resolves directly against the mirror's
+/// `workspace.blood` via `pkg_resolve_monorepo_member`. Fails closed when `workspace.blood` is
+/// absent at the repository root (root-only policy; never falls back to adjacent subdirectories).
+priv fn pkg_resolve_sibling_path(
+    mut pass: PkgCheckouts,
+    cache: str,
+    origin: blood.drive_core.LockedDep,
+    dep_name: str,
+    sib_commit: str,
+) -> str needs { std.os.Libc } fails { PkgFault } {
+    let rel = pkg_resolve_member_path(mut pass, cache, origin, dep_name, sib_commit, false, false)?
+    if blood.drive_core.pkg_internal_refusal(dep_name, rel, Option.Some(origin.path.clone())) is Option.Some(why) {
+        fail PkgFault { why }
+    }
+    rel
+}
+
+priv fn pkg_readonly_cache_fault(cache: str) -> PkgFault {
+    PkgFault { why: "cannot write to read-only cache '$cache'; make the cache writable or run blood pkg fetch with a writable BLOOD_PKG_CACHE" }
+}
+
+priv fn ensure_writable_pkg_cache(cache: str) needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
+    try {
+        blood.drive_core.ensure_cache_dir(cache)?
+    } catch {
+        std.os.Errno { code } => {
+            if blood.drive_core.store_readonly_errno(code) {
+                if blood.drive_core.is_cache_dir_usable(cache, [], .ReadOnly) {
+                    fail pkg_readonly_cache_fault(cache)
+                }
+                fail PkgFault { why: "package cache '$cache' is not usable for writing; check its owner and permissions or set a writable BLOOD_PKG_CACHE" }
+            }
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+priv fn pkg_resolve_member_path(
+    mut pass: PkgCheckouts,
+    cache: str,
+    origin: blood.drive_core.LockedDep,
+    dep_name: str,
+    sib_commit: str,
+    is_direct: bool,
+    is_official: bool,
+) -> str needs { std.os.Libc } fails { PkgFault } {
+    if dep_name.contains("/") || !blood.drive_core.pkg_git_path_confined(dep_name) {
+        fail PkgFault { why: "unsafe workspace sibling name: $dep_name" }
+    }
+    let eff_sha = pkg_ws_effective_sha(origin.rev, sib_commit)
+    if eff_sha != "" {
+        match pkg_ws_receipt_read(cache, origin.url, eff_sha, dep_name) {
+            .Member { path } => return path
+            .Absent => fail pkg_ws_absent_fault(dep_name)
+            .Unknown => ()
+        }
+    }
+    let probe = blood.drive_core.LockedDep {
+        name: dep_name.clone(),
+        url: origin.url.clone(),
+        ref: if is_official { origin.ref.clone() } else { "" },
+        rev: origin.rev.clone(),
+        commit: sib_commit.clone(),
+        hash: "",
+    }
+    let allow_file = pkg_checkout_allow_file(probe, is_direct, if is_direct { "" } else { origin.name })?
+    let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
+    provide { std.sys.SystemFs } { try {
+        if is_official {
+            pkg_official_tag_check(cache, probe, pass.offline, allow_file, pass.access)?
+        }
+        if pass.access is .ReadWrite { ensure_writable_pkg_cache(cache)? }
+        let hi = pkg_checkout_index(mut pass, cache, probe, allow_file)?
+        let commit = pass.held[hi].commit.clone()
+        match pkg_ws_receipt_read(cache, origin.url, commit, dep_name) {
+            .Member { path } => return path
+            .Absent => fail pkg_ws_absent_fault(dep_name)
+            .Unknown => ()
+        }
+        if !pass.held[hi].ws_checked {
+            let mirror = pass.held[hi].repo.clone()
+            if pass.scratch == "" {
+                pass.scratch = pkg_pass_temp_dir(cache, pass.access, "fetch")?
+            }
+            let ws_dir = "${pass.scratch}/ws-${pass.next}"
+            pass.next = pass.next + 1u64
+            let ws_why = "failed to export workspace manifests from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+            let has_ws = pkg_git_redacted(
+                origin.url, pkg_fetch_url(origin.url), ws_why,
+                try pkg_git_export_workspace_manifests(
+                    mirror, commit, ws_dir, pass.offline, local, pass.access,
+                ),
+            )?
+            pass.held[hi].ws_checked = true
+            if has_ws { pass.held[hi].ws_root = ws_dir }
+        }
+        let ws_root = pass.held[hi].ws_root.clone()
+        if ws_root == "" {
+            if pass.access is .ReadWrite {
+                pkg_ws_absent_receipt_write(cache, origin.url, commit)?
+            }
+            fail pkg_ws_absent_fault(dep_name)
+        }
+        match pkg_resolve_monorepo_member(ws_root, dep_name)? {
+            .Some(rel) => {
+                if !pkg_ws_member_path_ok(rel) {
+                    fail PkgFault { why: "workspace dependency '$dep_name' must resolve to a subdirectory inside the fetched repository" }
+                }
+                if pass.access is .ReadOnly {
+                    fail pkg_readonly_pass_fault(cache, dep_name)
+                }
+                pkg_ws_member_receipt_write(cache, origin.url, commit, dep_name, rel)?
+                rel
+            }
+            .None => {
+                if is_official {
+                    let alt: str = if dep_name.contains(".") {
+                        std.text.replace(dep_name, ".", "_")
+                    } else if dep_name.contains("_") {
+                        std.text.replace(dep_name, "_", ".")
+                    } else {
+                        ""
+                    }
+                    let hint: str = if alt != "" && (pkg_resolve_monorepo_member(ws_root, alt)?) is .Some(_) {
+                        " (did you mean '$alt'?)"
+                    } else {
+                        ""
+                    }
+                    fail PkgFault { why: "official package '$dep_name' not found in workspace.blood of fetched repository$hint" }
+                }
+                fail PkgFault { why: "workspace dependency '$dep_name' not found in workspace.blood of fetched repository" }
+            }
+        }
+    } catch {
+        PkgFault { why } => fail PkgFault { why }
+        std.sys.IoError { kind, path } => fail PkgFault { why: "package filesystem $path: $kind" }
+        std.os.Errno { code } => fail PkgFault { why: "package errno $code" }
+    } }
+}
+
+/// Shortest dependency chain `[direct, ..., target]` from `seeds` through `found` matching `lock`.
+priv fn pkg_find_via(cache: str, seeds: Vec<blood.drive_core.DepSpec>, lock: blood.drive_core.PackageLock, found: Vec<blood.drive_core.PkgFound>, target: view str) -> Vec<str> needs { std.os.Libc } {
+    let found_n = found.len()
+    if found_n == 0u64 { return [] }
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    // 1-based parent index into `names`; 0 marks a root seed.
+    let parents: Vec<u64> = []
+    for e in seeds {
+        if !pkg_dep_is_external(e.source) || e.name == target || !seen.insert_str_view(e.name) { continue }
+        names.push(e.name.clone())
+        parents.push(0u64)
+    }
+    if names.len() == 0u64 { return [] }
+    let lock_by_name = pkg_lock_index(lock)
+    let (found_heads, found_next) = pkg_found_index(found)
+    let qi: u64 = 0u64
+    while qi < names.len() {
+        let cur_idx = qi
+        qi = qi + 1u64
+        let fi = found_heads.get_cloned_str(names[cur_idx]) ?? found_n
+        if fi == found_n { continue }
+        let parent_idx = lock_by_name.get_cloned_str(names[cur_idx])
+        while fi < found_n {
+            for child in found[fi].manifest.deps {
+                if !pkg_edge_matches_locked_at(cache, lock, lock_by_name, parent_idx, child) { continue }
+                if child.name == target {
+                    let out: Vec<str> = [child.name.clone()]
+                    let walk = cur_idx + 1u64
+                    while walk > 0u64 {
+                        let node = walk - 1u64
+                        out.push(names[node].clone())
+                        walk = parents[node]
+                    }
+                    out.reverse()
+                    return out
+                }
+                if seen.insert_str_view(child.name) {
+                    names.push(child.name.clone())
+                    parents.push(cur_idx + 1u64)
+                }
+            }
+            fi = found_next[fi]
+        }
+    }
+    []
+}
+
+priv fn pkg_cached_ffi_summary(cache: str, hash: str) -> Option<str> needs { std.os.Libc } {
+    (try {
+        let dir = pkg_cached(cache, hash)?
+        let m = pkg_read("$dir/package.blood")?
+        match m.ffi {
+            Option.Some(ffi) => blood.drive_core.pkg_ffi_summary(ffi)
+            Option.None => blood.drive_core.pkg_ffi_summary(blood.drive_core.FfiSpec {})
+        }
+    }).ok()
+}
+
+/// Enrich a transitive `ManifestError.LockRefused` with its concrete `via` chain, exact
+/// `ffi (N c_sources, M libs)` summary when cached, and (when `include_hint` is true) a
+/// copy-pasteable `Grant { ... }` hint.
+priv fn pkg_lock_refusal_why(
+    cache: str,
+    root: blood.drive_core.PackageManifest,
+    lock: blood.drive_core.PackageLock,
+    found: Vec<blood.drive_core.PkgFound>,
+    err: blood.drive_core.ManifestError,
+    include_hint: bool = true,
+) -> str needs { std.os.Libc } {
+    let plain = blood.drive_core.pkg_error_plain(err)
+    let blood.drive_core.ManifestError.LockRefused { dep, what } = err else { return plain }
+    let Option.Some(d) = pkg_locked_by_name(lock, dep) else { return plain }
+    let grant_root = blood.drive_core.pkg_root_for(root, d.test_only)
+    let declared: bool = for e in grant_root.deps { if e.name == d.name { break true } } else { false }
+    if declared || !blood.drive_core.pkg_pin_hash_ok(d.hash) { return plain }
+    let missing_grant = what.contains("unless a root Grant approves")
+    let beyond_grant = what.ends_with("beyond its root Grant")
+    if !missing_grant && !beyond_grant { return plain }
+    let existing = blood.drive_core.root_grant_for(grant_root, d)
+    let via: Vec<str> = match existing {
+        Option.Some(g) => if g.via.len() >= 2 { g.via.clone() } else { pkg_find_via(cache, grant_root.deps, lock, found, d.name) }
+        Option.None => pkg_find_via(cache, grant_root.deps, lock, found, d.name)
+    }
+    if include_hint && missing_grant && via.len() < 2 && !(d.allow_ffi && cache != "") {
+        return plain
+    }
+    let need_ffi = d.allow_ffi || match existing { Option.Some(g) => g.allow_ffi, Option.None => false }
+    let ffi_part: str = if need_ffi && cache != "" {
+        match pkg_cached_ffi_summary(cache, d.hash) {
+            Option.Some(summary) => "; $summary"
+            Option.None => ""
+        }
+    } else { "" }
+    let via_part = if via.len() >= 2 { " (via ${std.text.join(via, " -> ")})" } else { "" }
+    let hint_suffix: str = if include_hint {
+        let caps: Vec<blood.drive_core.Cap> = d.caps.clone()
+        let cbs: Vec<str> = d.allow_callbacks.clone()
+        if existing is Option.Some(g) {
+            pkg_merge_caps(mut caps, g.caps)
+            for cb in g.allow_callbacks { if !cbs.contains(cb) { cbs.push(cb.clone()) } }
+        }
+        caps = pkg_sort_caps(caps)
+        cbs.sort()
+        let hint_cbs: Vec<str> = if need_ffi { cbs } else { [] }
+        let hint = blood.drive_core.lock_grant_hint(d.name, caps, need_ffi, hint_cbs, via)
+        if missing_grant { "; add to grants: $hint" } else { "; update grant to: $hint" }
+    } else { "" }
+    if missing_grant {
+        let req = if what.contains("allow_callbacks: []") { "allow_callbacks: []" } else { "caps: [] and allow_ffi: false" }
+        "`$dep` exceeds its package.blood edge: transitive dep '$dep'$via_part requires $req unless a root Grant approves this tree (${d.hash})$ffi_part$hint_suffix"
+    } else {
+        "$plain$via_part (${d.hash})$ffi_part$hint_suffix"
+    }
+}
+
+/// Reuse a previously locked Git entry when `prior` matches `(name, url, selector, path)`,
+/// satisfies any explicit `version` floor (and any explicit `commit` or `hash`), has a cached tree directory
+/// on disk, and passes its provenance receipt check. Updates `want.hash`, `want.rev`, and
+/// `want.commit` in place so `pkg_fetch_in` checks source policy and verifies the cached tree via
+/// `pkg_cached` without cloning; any missing, moved, incompatible, uncached, or receipt-less entry
+/// leaves `want` unchanged so resolution falls through to a fresh fetch and check.
+/// `allow_any_ref` is set only for monorepo `DepSource.Workspace` sibling edges (which request a
+/// parent's resolved commit `want.rev` and may match a sibling locked via an explicit `tag`/`branch`).
+@derive(Copy, Eq)
+priv enum PkgPriorPolicy {
+    /// Reuse a prior entry only when its verified tree and receipts already exist in cache
+    /// (`blood pkg lock`: cold entries re-resolve from the remote).
+    CachedOnly
+    /// Keep matching prior pins (exact commit and hash) even on a cold cache, fetching the exact
+    /// locked commit and failing closed if it cannot be restored (`add`, `remove`, `update`).
+    Sticky
+}
+
+priv fn pkg_apply_prior(
+    cache: str,
+    prior: blood.drive_core.PackageLock,
+    allow_any_ref: bool,
+    policy: PkgPriorPolicy,
+    offline: bool,
+    mut want: blood.drive_core.LockedDep,
+) needs { std.os.Libc } fails { PkgFault } {
+    if want.url == "" || (want.ref == "" && want.rev == "") || prior.deps.len() == 0 { return }
+    let sticky = policy is PkgPriorPolicy.Sticky
+    let hit: Option<u64> = Option<u64>.None
+    provide { std.sys.SystemFs } {
+        for i in 0..prior.deps.len() {
+            let d = prior.deps[i]
+            if d.name != want.name || d.url != want.url || d.path != want.path { continue }
+            if want.ref != "" {
+                if d.ref != want.ref { continue }
+                if !blood.drive_core.pkg_commit_sha_ok(d.rev) {
+                    if sticky { fail PkgFault { why: "kept lock entry '${d.name}' has an invalid locked commit '${d.rev}'" } }
+                    continue
+                }
+                if d.commit != "" && d.commit != d.rev {
+                    if sticky { fail PkgFault { why: "kept lock entry '${d.name}' has mismatched rev and commit" } }
+                    continue
+                }
+            } else {
+                if (!allow_any_ref && d.ref != "") || d.rev != want.rev { continue }
+                if blood.drive_core.pkg_commit_sha_ok(d.rev) && d.commit != "" && d.commit != d.rev {
+                    if sticky { fail PkgFault { why: "kept lock entry '${d.name}' has mismatched rev and commit" } }
+                    continue
+                }
+            }
+            if want.commit != "" && d.commit != want.commit && (d.commit != "" || d.rev != want.commit) { continue }
+            if want.hash != "" && d.hash != want.hash { continue }
+            if want.version != "" && !blood.drive_core.lock_version_satisfies_floor(want.version, d.version) { continue }
+            if !blood.drive_core.pkg_pin_hash_ok(d.hash) {
+                if sticky { fail PkgFault { why: "kept lock entry '${d.name}' has an invalid locked hash '${d.hash}'" } }
+                continue
+            }
+            if !sticky {
+                let dir = "$cache/${d.hash[7..d.hash.len()]}"
+                let cached = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+                if !cached { continue }
+                let (receipt_path, receipt) = pkg_fetch_git_receipt(cache, d)
+                if !(pkg_receipt_matches(receipt_path, receipt) && pkg_commit_receipt_matches(cache, d, d.commit) && (offline || pkg_official_tag_receipt_matches(cache, d))) {
+                    continue
+                }
+            }
+            hit = Option<u64>.Some(i)
+            break
+        }
+    }
+    if hit is Option.Some(i) {
+        let d = prior.deps[i]
+        want.hash = d.hash.clone()
+        want.rev = d.rev.clone()
+        want.commit = if d.commit != "" { d.commit.clone() } else if want.commit != "" { want.commit.clone() } else if want.ref != "" { d.rev.clone() } else { "" }
+    }
+}
+
+/// The lock `root`'s dependency graph resolves to, fetched as one pass: every package that shares
+/// a `(url, rev)` with an earlier one (monorepo siblings) is selected from one checkout.
+priv fn pkg_resolve(root: blood.drive_core.PackageManifest, cache: str, prior: blood.drive_core.PackageLock) -> blood.drive_core.PackageLock needs { std.os.Libc } fails { PkgFault } {
+    pkg_resolve_with_offline(root, cache, prior, false)?
+}
+
+priv fn pkg_resolve_with_offline(root: blood.drive_core.PackageManifest, cache: str, prior: blood.drive_core.PackageLock, offline: bool) -> blood.drive_core.PackageLock needs { std.os.Libc } fails { PkgFault } {
+    let pass = PkgCheckouts { offline }
+    defer { pkg_checkouts_drop(pass) }
+    pkg_resolve_in(root, cache, prior, mut pass)?
+}
+
+/// Which edge emitted an MVS requirement: a direct root edge or a specific fetched package tree
+/// (recording `rev` and `commit` so workspace-sibling edges stay pinned to their originating tree).
+priv enum MvsReqOwner {
+    Root,
+    Pkg { name: str, version: str, hash: str, rev: str, commit: str },
+}
+
+/// One MVS requirement paired with the fetched candidate it came from and the owner that emitted it.
+priv struct OwnedMvsReq {
+    req: blood.drive_core.MvsReq,
+    dep: blood.drive_core.LockedDep,
+    owner: MvsReqOwner,
+    is_ws_sibling: bool,
+}
+
+/// Canonical, injective key for a strictly ascending list of indices into `owned_reqs`.
+priv fn pkg_mvs_idx_key(xs: Vec<u64>) -> str {
+    std.text.join(["${idx}" for idx in xs], ",")
+}
+
+/// Length-prefixed, collision-free key for matching a package owner by `(name, version, hash)`.
+priv fn pkg_tree_owner_key(name: str, version: str, hash: str) -> str {
+    "${name.len()}:${name}:${version.len()}:${version}:${hash.len()}:${hash}"
+}
+
+/// Length-prefixed `(rev, effective_commit)` suffix distinguishing monorepo revisions with
+/// identical subtree hashes.
+priv fn pkg_ws_rev_suffix(rev: str, commit: str) -> str {
+    let eff = pkg_ws_effective_sha(rev, commit)
+    "${rev.len()}:${rev}:${eff.len()}:${eff}"
+}
+
+/// Length-prefixed, collision-free key for deduplicating workspace-sibling expansion of a monorepo
+/// package when identical package subtrees appear at distinct revisions or resolved commits.
+priv fn pkg_ws_expand_key(dep: blood.drive_core.LockedDep) -> str {
+    "${pkg_tree_owner_key(dep.name, dep.version, dep.hash)}:${pkg_ws_rev_suffix(dep.rev, dep.commit)}"
+}
+
+/// Mark `key` visited in `seen` and enqueue every unkept waiter in `heads[key]`'s intrusive
+/// `next_pos` chain, using `kept.len()` as the end-of-list sentinel.
+priv fn pkg_unlock_waiters(
+    key: str,
+    mut seen: Set<str>,
+    heads: Map<str, u64>,
+    next_pos: Vec<u64>,
+    mut kept: Vec<bool>,
+    mut queue: Vec<u64>,
+) {
+    if !seen.insert_str_view(key) { return }
+    let n = kept.len()
+    let cur = heads.get_cloned_str(key) ?? n
+    while cur < n {
+        if !kept[cur] {
+            kept[cur] = true
+            queue.push(cur)
+        }
+        cur = next_pos[cur]
+    }
+}
+
+/// How `pkg_prune_pass` matches demanded package owners inside the conflict ancestor cone `bad`.
+@derive(Copy)
+priv enum PruneMode { ByName, ExactConflicted, ExactAll }
+
+/// One support-pruning pass over `cand_idx`, resolving each package name's bucket in deterministic
+/// first-seen order and returning `(kept_ascending, has_conflict)`.
+/// When no bucket conflicts, `cand_idx` is returned unchanged. Otherwise reverse-BFS from all
+/// conflicted buckets computes the conflict ancestor cone `bad`; entries targeting packages outside
+/// `bad` stay untouched (and omit the forward queue, as no non-`bad` node reaches `bad`). Inside
+/// `bad`, `PruneMode.ByName` (Phase A) keeps winner-matching edges for non-conflicted owners and
+/// all edges for conflicted owners, both unlocked by package name; `PruneMode.ExactConflicted`
+/// (Phase B1) keeps winner owners on package-name matching while switching conflicted owners to
+/// exact tree or workspace-sibling owner identity (dropping stale conflicted cycles without
+/// breaking active self-upgrade cycles); and `PruneMode.ExactAll` (Phase B2) matches every demanded
+/// owner in `bad` by exact identity (last resort for mixed-version stale cycles). Undemanded
+/// owners with no incoming entry in `cand_idx` drop.
+priv fn pkg_prune_pass(owned_reqs: Vec<OwnedMvsReq>, cand_idx: Vec<u64>, mode: PruneMode) -> (Vec<u64>, bool) {
+    let n = cand_idx.len()
+    let name_to_bi = Map.new<str, u64>()
+    let buckets: Vec<Vec<blood.drive_core.MvsReq>> = []
+    let dep_bi: Vec<u64> = []
+    let bucket_pos: Vec<Vec<u64>> = []
+    for pos in 0..n {
+        let entry = owned_reqs[cand_idx[pos]]
+        let bi: u64 = match name_to_bi.get_cloned_str(entry.dep.name) {
+            Option.Some(bi) => {
+                buckets[bi].push(entry.req.clone())
+                bucket_pos[bi].push(pos)
+                bi
+            }
+            Option.None => {
+                let bi = buckets.len()
+                name_to_bi.insert_str_view(entry.dep.name, bi)
+                buckets.push([entry.req.clone()])
+                bucket_pos.push([pos])
+                bi
+            }
+        }
+        dep_bi.push(bi)
+    }
+    let bucket_winner: Vec<Option<blood.drive_core.MvsPick>> = []
+    let bad: Vec<bool> = [false for _ in 0..buckets.len()]
+    let bad_q: Vec<u64> = []
+    let has_conflict = false
+    for bi in 0..buckets.len() {
+        let resolved: Option<blood.drive_core.MvsPick> = match (try blood.drive_core.mvs_resolve(buckets[bi])).ok() {
+            Option.Some(picks) => if picks.len() > 0u64 { Option.Some(picks[0].clone()) } else { Option.None }
+            Option.None => Option.None
+        }
+        if resolved is Option.None {
+            has_conflict = true
+            bad[bi] = true
+            bad_q.push(bi)
+        }
+        bucket_winner.push(move resolved)
+    }
+    if !has_conflict { return (cand_idx.clone(), false) }
+    let bqi: u64 = 0u64
+    while bqi < bad_q.len() {
+        let bi = bad_q[bqi]
+        bqi = bqi + 1u64
+        for pos in bucket_pos[bi] {
+            match owned_reqs[cand_idx[pos]].owner {
+                MvsReqOwner.Root => {}
+                MvsReqOwner.Pkg { name, .. } => {
+                    match name_to_bi.get_cloned_str(name) {
+                        Option.Some(obi) => {
+                            if !bad[obi] {
+                                bad[obi] = true
+                                bad_q.push(obi)
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+    }
+    let kept: Vec<bool> = [false for _ in 0..n]
+    let next_pos: Vec<u64> = [n for _ in 0..n]
+    // Each name maps to one bucket (either a winner or conflicted), so `head_name` and
+    // `head_tree`/`head_ws` never cross-wire: `ByName` attaches both to `head_name` (winners keep
+    // only winner-matching edges), `ExactConflicted` attaches winners to `head_name` and
+    // conflicted owners to exact keys, and `ExactAll` attaches all demanded `bad`-targeting owners
+    // to exact keys.
+    let head_name = Map.new<str, u64>()
+    let head_tree = Map.new<str, u64>()
+    let head_ws = Map.new<str, u64>()
+    let queue: Vec<u64> = []
+    for pos in 0..n {
+        if !bad[dep_bi[pos]] {
+            kept[pos] = true
+            continue
+        }
+        let entry = owned_reqs[cand_idx[pos]]
+        match entry.owner {
+            MvsReqOwner.Root => {
+                kept[pos] = true
+                queue.push(pos)
+            }
+            MvsReqOwner.Pkg { name, version, hash, rev, commit } => {
+                match name_to_bi.get_cloned_str(name) {
+                    Option.None => {}
+                    Option.Some(bi) => {
+                        let use_exact = match mode {
+                            PruneMode.ByName => false
+                            PruneMode.ExactConflicted => bucket_winner[bi] is Option.None
+                            PruneMode.ExactAll => true
+                        }
+                        if use_exact {
+                            let tk = pkg_tree_owner_key(name, version, hash)
+                            if entry.is_ws_sibling {
+                                let wk = "${tk}:${pkg_ws_rev_suffix(rev, commit)}"
+                                next_pos[pos] = head_ws.get_cloned_str(wk) ?? n
+                                head_ws.insert(move wk, pos)
+                            } else {
+                                next_pos[pos] = head_tree.get_cloned_str(tk) ?? n
+                                head_tree.insert(move tk, pos)
+                            }
+                        } else {
+                            let attach = match bucket_winner[bi] {
+                                .Some(w) => version == w.version && hash == w.hash && (!entry.is_ws_sibling || (rev == w.rev && pkg_ws_effective_sha(rev, commit) == pkg_ws_effective_sha(w.rev, w.commit)))
+                                .None => true
+                            }
+                            if attach {
+                                next_pos[pos] = head_name.get_cloned_str(name) ?? n
+                                head_name.insert_str_view(name, pos)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sup_name = Set.new<str>()
+    let sup_tree = Set.new<str>()
+    let sup_ws = Set.new<str>()
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let pos = queue[qi]
+        qi = qi + 1u64
+        let dep = owned_reqs[cand_idx[pos]].dep
+        let use_exact = match mode {
+            PruneMode.ByName => false
+            PruneMode.ExactConflicted => bucket_winner[dep_bi[pos]] is Option.None
+            PruneMode.ExactAll => true
+        }
+        if !use_exact {
+            pkg_unlock_waiters(dep.name, mut sup_name, head_name, next_pos, mut kept, mut queue)
+        } else {
+            let tk = pkg_tree_owner_key(dep.name, dep.version, dep.hash)
+            pkg_unlock_waiters(tk, mut sup_tree, head_tree, next_pos, mut kept, mut queue)
+            let wk = "${tk}:${pkg_ws_rev_suffix(dep.rev, dep.commit)}"
+            pkg_unlock_waiters(wk, mut sup_ws, head_ws, next_pos, mut kept, mut queue)
+        }
+    }
+    let out: Vec<u64> = []
+    for pos in 0..n {
+        if kept[pos] { out.push(cand_idx[pos]) }
+    }
+    (out, has_conflict)
+}
+
+/// Fixed-point support prune over `active_idx`, run only when `mvs_resolve` fails on a step.
+/// Escalates `ByName` -> `ExactConflicted` -> `ExactAll` inside the conflict ancestor cone,
+/// returning to `ByName` whenever a pass shrinks `cur` so bucket winners and the cone are
+/// recomputed. `ExactAll` runs only as a last resort when `ExactConflicted` cannot drop a
+/// mixed-version stale cycle.
+priv fn pkg_prune_conflicting_reqs(owned_reqs: Vec<OwnedMvsReq>, active_idx: Vec<u64>) -> Vec<u64> {
+    let cur = active_idx.clone()
+    loop {
+        let (by_name, has_conflict) = pkg_prune_pass(owned_reqs, cur, PruneMode.ByName)
+        if by_name.len() < cur.len() {
+            cur = by_name
+            continue
+        }
+        if !has_conflict { return cur }
+        let (exact_conflicted, _) = pkg_prune_pass(owned_reqs, cur, PruneMode.ExactConflicted)
+        if exact_conflicted.len() < cur.len() {
+            cur = exact_conflicted
+            continue
+        }
+        // Last resort when `ExactConflicted` cannot drop a mixed-version stale cycle containing a
+        // bucket winner; can also drop an active self-upgrade cycle if it shares the same cone.
+        let (exact_all, _) = pkg_prune_pass(owned_reqs, cur, PruneMode.ExactAll)
+        if exact_all.len() < cur.len() {
+            cur = exact_all
+            continue
+        }
+        return cur
+    }
+}
+
+priv struct PkgResolveOutcome {
+    lock: blood.drive_core.PackageLock
+    found: Vec<blood.drive_core.PkgFound>
+    deficits: Vec<blood.drive_core.PkgAuthorityDeficit>
+}
+
+priv enum PkgLockResolve {
+    Ok { res: PkgResolveOutcome }
+    Authority { res: PkgResolveOutcome, why: str, context: str }
+}
+
+priv fn pkg_grants_shape_ok(
+    grants: Vec<blood.drive_core.Grant>,
+    deps: Vec<blood.drive_core.DepSpec>,
+    forbid_targets: Set<str>,
+) -> bool {
+    for g in grants {
+        if g.via.len() < 2u64 { return false }
+        let starts = for e in deps { if e.name == g.via[0] { break true } } else { false }
+        if !starts { return false }
+        let target = g.via[g.via.len() - 1u64]
+        if forbid_targets.contains_str(target) { return false }
+        let direct = for e in deps { if e.name == target { break true } } else { false }
+        if direct { return false }
+    }
+    true
+}
+
+priv fn pkg_dep_has_scope_authority_deficit(
+    scope: blood.drive_core.PackageManifest,
+    d: blood.drive_core.LockedDep,
+) -> bool {
+    let declared = for e in scope.deps { if e.name == d.name { break true } } else { false }
+    if !declared {
+        if d.caps.len() == 0 && !d.allow_ffi && d.allow_callbacks.len() == 0 { return false }
+        let Option.Some(g) = blood.drive_core.root_grant_for(scope, d) else { return true }
+        for c in d.caps { if !g.caps.contains(c) { return true } }
+        if d.allow_ffi && !g.allow_ffi { return true }
+        for cb in d.allow_callbacks { if !g.allow_callbacks.contains(cb) { return true } }
+        return false
+    }
+    for e in scope.deps {
+        if e.name != d.name { continue }
+        for c in d.caps { if !e.caps.contains(c) { return true } }
+        if d.allow_ffi && !e.allow_ffi { return true }
+        for cb in d.allow_callbacks { if !e.allow_callbacks.contains(cb) { return true } }
+    }
+    false
+}
+
+/// Typed check (no error-string inspection) for whether a `pkg_validate_lock` refusal reflects a
+/// missing or insufficient `Dep` or root `Grant` approval rather than a structural, pin, grant
+/// shape, or root-ceiling error.
+priv fn pkg_lock_refusal_is_authority(
+    norm_root: blood.drive_core.PackageManifest,
+    lock: blood.drive_core.PackageLock,
+    err: blood.drive_core.ManifestError,
+) -> bool {
+    let blood.drive_core.ManifestError.LockRefused { dep, .. } = err else { return false }
+    let match_idx: u64 = lock.deps.len()
+    for i in 0..lock.deps.len() {
+        if lock.deps[i].name != dep { continue }
+        if match_idx != lock.deps.len() { return false }
+        match_idx = i
+    }
+    if match_idx == lock.deps.len() { return false }
+    let d = lock.deps[match_idx]
+    if d.allow_callbacks.len() > 0 && !d.allow_ffi { return false }
+    let prod_names = Set.new<str>()
+    for e in norm_root.deps { let _ = prod_names.insert_str_view(e.name) }
+    if d.test_only && prod_names.contains_str(d.name) { return false }
+    let prod_root = blood.drive_core.pkg_root_for(norm_root, false)
+    let test_root = blood.drive_core.pkg_root_for(norm_root, true)
+    if !pkg_grants_shape_ok(prod_root.grants, prod_root.deps, Set.new<str>()) { return false }
+    if !pkg_grants_shape_ok(test_root.grants, test_root.deps, prod_names) { return false }
+    if d.test_only {
+        return pkg_dep_has_scope_authority_deficit(test_root, d)
+    }
+    if pkg_dep_has_scope_authority_deficit(prod_root, d) { return true }
+    let matching_prod: Vec<blood.drive_core.DepSpec> = [e.clone() for e in prod_root.deps if e.name == d.name]
+    if matching_prod.len() > 0 {
+        let prod_ok = (try blood.drive_core.validate_locked_deps(
+            blood.drive_core.PackageManifest { name: "", deps: matching_prod },
+            blood.drive_core.PackageLock { deps: [d.clone()] },
+        )).ok() is Option.Some
+        if !prod_ok { return false }
+    } else if norm_root.caps is Option.Some(own) {
+        for c in d.caps { if !own.contains(c) { return false } }
+    }
+    for e in test_root.deps {
+        if e.name != d.name { continue }
+        for c in d.caps { if !e.caps.contains(c) { return true } }
+        if d.allow_ffi && !e.allow_ffi { return true }
+    }
+    false
+}
+
+priv fn pkg_test_escalation_why(d: blood.drive_core.PkgAuthorityDeficit) -> str {
+    let caps_part = if d.caps.len() > 0 {
+        let sorted = pkg_sort_caps(d.caps)
+        let words = std.text.join([blood.drive_core.pkg_cap_word(c) for c in sorted], ", ")
+        let noun = if sorted.len() == 1u64 { "capability" } else { "capabilities" }
+        "$noun '$words'"
+    } else {
+        ""
+    }
+    if d.allow_ffi && caps_part != "" {
+        return "test dependency requires broader allow_ffi and $caps_part on production dependency '${d.dep}'; declare it in deps"
+    }
+    if d.allow_ffi {
+        return "test dependency requires broader allow_ffi on production dependency '${d.dep}'; declare it in deps"
+    }
+    if caps_part != "" {
+        return "test dependency requires broader $caps_part on production dependency '${d.dep}'; declare it in deps"
+    }
+    ""
+}
+
+priv fn pkg_resolve_for_lock_in(
+    root: blood.drive_core.PackageManifest,
+    cache: str,
+    prior: blood.drive_core.PackageLock,
+    mut pass: PkgCheckouts,
+) -> PkgLockResolve needs { std.os.Libc } fails { PkgFault } {
+    let norm_deps = pkg_normalize_github_dep_list(root.deps)?
+    let norm_test_deps = pkg_normalize_github_dep_list(root.test_deps)?
+    let norm_root = blood.drive_core.PackageManifest { deps: norm_deps, test_deps: norm_test_deps, ..root.clone() }
+    let res = pkg_resolve_graph(norm_root, cache, prior, PkgPriorPolicy.CachedOnly, mut pass)?
+    let esc_why = ""
+    if res.deficits.len() > 0 {
+        let prod_direct = Set.new<str>()
+        for e in norm_root.deps {
+            if pkg_dep_is_external(e.source) { let _ = prod_direct.insert_str_view(e.name) }
+        }
+        let ungrantable: Vec<str> = []
+        let all_lines: Vec<str> = []
+        for d in res.deficits {
+            let line = pkg_test_escalation_why(d)
+            if line == "" { continue }
+            all_lines.push(line.clone())
+            if !prod_direct.contains_str(d.dep) {
+                ungrantable.push(line)
+            }
+        }
+        if ungrantable.len() > 0 {
+            fail PkgFault { why: std.text.join(ungrantable, "\n") }
+        }
+        esc_why = std.text.join(all_lines, "\n")
+    }
+    try {
+        blood.drive_core.pkg_validate_lock(norm_root, res.lock)?
+        if esc_why != "" { PkgLockResolve.Authority { res, why: esc_why.clone(), context: esc_why } } else { PkgLockResolve.Ok { res } }
+    } catch {
+        err => {
+            let why = pkg_lock_refusal_why(cache, norm_root, res.lock, res.found, err)
+            if pkg_lock_refusal_is_authority(norm_root, res.lock, err) {
+                let ctx = pkg_lock_refusal_why(cache, norm_root, res.lock, res.found, err, false)
+                let combined = if esc_why != "" { "$esc_why\n$why" } else { why }
+                let combined_ctx = if esc_why != "" { "$esc_why\n$ctx" } else { ctx }
+                PkgLockResolve.Authority { res, why: combined, context: combined_ctx }
+            } else {
+                fail PkgFault { why }
+            }
+        }
+    }
+}
+
+priv fn pkg_resolve_for_lock(
+    root: blood.drive_core.PackageManifest,
+    cache: str,
+    prior: blood.drive_core.PackageLock,
+    offline: bool,
+) -> PkgLockResolve needs { std.os.Libc } fails { PkgFault } {
+    let pass = PkgCheckouts { offline }
+    defer { pkg_checkouts_drop(pass) }
+    pkg_resolve_for_lock_in(root, cache, prior, mut pass)?
+}
+
+priv fn pkg_resolve_in(root: blood.drive_core.PackageManifest, cache: str, prior: blood.drive_core.PackageLock, mut pass: PkgCheckouts) -> blood.drive_core.PackageLock needs { std.os.Libc } fails { PkgFault } {
+    match pkg_resolve_for_lock_in(root, cache, prior, mut pass)? {
+        PkgLockResolve.Ok { res } => res.lock
+        PkgLockResolve.Authority { why, .. } => fail PkgFault { why }
+    }
+}

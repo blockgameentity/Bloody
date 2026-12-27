@@ -1,0 +1,329 @@
+/// Shared types and constants for the `git.index` reader: the facts of Git's
+/// `Documentation/technical/index-format.txt`, one decoded index entry, and the index a parse
+/// produces.
+namespace git.index
+
+/// The index versions this reader accepts. A buffer declaring anything outside 2..=4 (a v5, or a
+/// pre-2 index) is refused rather than guessed at.
+pub const MIN_VERSION: u32 = 2
+pub const MAX_VERSION: u32 = 4
+
+/// The longest tracked path this reader accepts, the `PATH_MAX` every host can hold.
+pub const MAX_PATH: u64 = 4096
+
+/// `flags` bit 14: a version 3+ entry carries a second 16-bit flags word.
+pub const FLAG_EXTENDED: u16 = 0x4000
+/// The 2-bit conflict stage, bits 12-13 of `flags`.
+pub const FLAG_STAGE_SHIFT: u16 = 12
+/// The 12-bit name-length hint, saturated at `0xFFF` for a longer path.
+pub const FLAG_NAME_MASK: u16 = 0x0FFF
+pub const NAME_SATURATED: u64 = 0x0FFF
+
+/// Extended bit 14: the worktree copy is deliberately absent (sparse checkout).
+pub const EXT_SKIP_WORKTREE: u16 = 0x4000
+/// Extended bit 13: added with `git add -N`, so no blob exists yet.
+pub const EXT_INTENT_TO_ADD: u16 = 0x2000
+
+/// `S_IFGITLINK`: the entry names a submodule commit, not a file in this worktree.
+pub const MODE_GITLINK: u32 = 0xE000
+
+/// Why an index buffer or a repository location cannot be used. Parsing is fail-closed: each of
+/// these is returned, never a trap and never a silently short list.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The buffer is smaller than its header and trailing checksum require.
+    TooShort { at: u64 }
+    /// The first four bytes are not `DIRC`.
+    BadMagic
+    /// The declared on-disk version is outside 2..=4.
+    UnsupportedVersion { version: u32 }
+    /// A record, path or extension ran past the buffer's end.
+    Truncated { at: u64 }
+    /// A record's fields contradict its version's layout (an extended bit in v2, or a reserved
+    /// extended flag bit in v3+). Padding bytes are skipped unchecked, as git does.
+    BadEntry { at: u64 }
+    /// A path is empty, longer than [[MAX_PATH]], or contradicts its length hint.
+    BadPath { at: u64 }
+    /// The extension area does not decompose into `(signature, size)` blocks up to the checksum.
+    BadExtension { at: u64 }
+    /// The trailing hash does not match the bytes before it.
+    BadChecksum { at: u64 }
+    /// The index needs a mandatory extension this reader does not implement (a split index or a
+    /// sparse-directory index), so listing it would silently lose entries. `code` is the 4-byte
+    /// signature read big-endian.
+    UnsupportedExtension { code: u32 }
+    /// No ancestor of the start directory holds a `.git`.
+    NotARepo
+    /// A `.git` file or a `commondir` file does not hold a usable path.
+    BadGitFile
+}
+
+/// Which conflict stages a read keeps. The index holds up to three stages for an unmerged path;
+/// [[StagePolicy.Stage0]] (the default) drops those copies, so a conflict contributes no tracked
+/// path until it is resolved, while [[StagePolicy.All]] keeps them, which is what
+/// `git ls-files` prints.
+@derive(Eq, Show, Copy)
+pub enum StagePolicy { Stage0, All }
+
+/// Per-read knobs: which stages and entry flags survive, which hash layout the buffer uses, and
+/// whether to retain per-entry OIDs and sub-second mtimes (disabled by default so path-only
+/// consumers such as `bfd --tracked` pay zero extra allocation or copy cost).
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub stages: StagePolicy = StagePolicy.Stage0
+    /// Keep `git add -N` entries, which name a path with no blob yet (`git ls-files` does).
+    pub include_intent_to_add: bool = true
+    /// Keep `--skip-worktree` entries, whose file may be absent from the worktree.
+    pub include_skip_worktree: bool = true
+    /// [[git.ObjectFormat.Auto]] tries a SHA-1 buffer first and a SHA-256 one second, so both
+    /// object formats read without consulting the repository config.
+    pub object: git.ObjectFormat = git.ObjectFormat.Auto
+    /// Also capture each kept entry's raw OID bytes and `mtime_ns` into parallel slabs on [[Index]].
+    pub include_oids: bool = false
+}
+
+pub fn Options.default() -> Options { Options {} }
+
+/// Every entry, conflicts included: the view `git ls-files` prints.
+pub fn Options.all() -> Options { Options { stages: StagePolicy.All } }
+
+/// Stage-0 entries with OIDs and `mtime_ns` retained (for tree-to-index and worktree diffs).
+pub fn Options.with_oids() -> Options { Options { include_oids: true } }
+
+/// Every entry including conflicts, with OIDs and `mtime_ns` retained (for `git.status`).
+pub fn Options.all_with_oids() -> Options { Options { stages: StagePolicy.All, include_oids: true } }
+
+/// Whether `e` survives these options' stage and flag filters.
+pub fn Options.keeps(o: Options, e: Entry) -> bool {
+    if o.stages is StagePolicy.Stage0 && !e.stage0() { return false }
+    if !o.include_intent_to_add && e.intent_to_add() { return false }
+    if !o.include_skip_worktree && e.skip_worktree() { return false }
+    true
+}
+
+/// One decoded index entry; its path is `index.paths[path_off .. path_off + path_len]`.
+@derive(Eq, Show, Copy)
+pub struct Entry {
+    priv path_off: u32
+    priv path_len: u32
+    pub mode: u32
+    pub mtime_s: u32
+    pub size: u32
+    pub flags: u16
+    pub extended: u16
+    pub stage: u8
+}
+
+pub fn Entry.stage0(e: Entry) -> bool { e.stage == 0 }
+pub fn Entry.skip_worktree(e: Entry) -> bool { (e.extended & EXT_SKIP_WORKTREE) != 0 }
+pub fn Entry.intent_to_add(e: Entry) -> bool { (e.extended & EXT_INTENT_TO_ADD) != 0 }
+
+/// The entry's path, borrowed from the index's path slab.
+pub fn Entry.path(e: Entry, ix: Index) -> [u8] {
+    let slab: [u8] = ix.paths.view_of()
+    let off: u64 = e.path_off.to_u64()
+    slab[off..off + e.path_len.to_u64()]
+}
+
+/// One decoded node from Git's optional `TREE` cache-tree index extension.
+pub struct CacheTreeEntry {
+    /// Repo-relative directory path (`""` for the repository root, `"pkg/git"` for a subdir).
+    pub path: str
+    /// Valid covered stage-0 entry count (`>= 0`), or `-1` when invalidated.
+    pub entry_count: i32
+    /// Cached tree object ID (meaningful only when `entry_count >= 0`).
+    pub oid: git.Oid
+}
+
+/// Decoded `TREE` cache-tree extension decoded on demand via [[Index.cache_tree]].
+pub struct CacheTree {
+    priv nodes: Vec<CacheTreeEntry>
+}
+
+pub fn CacheTree.empty() -> CacheTree { CacheTree { nodes: [] } }
+
+/// Returns `(entry_count, tree_oid)` for the root directory when present and valid (`entry_count >= 0`).
+pub fn CacheTree.root(ct: CacheTree) -> Option<(u32, git.Oid)> {
+    if ct.nodes.len() == 0u64 { return .None }
+    if ct.nodes[0u64].path.len() == 0u64 && ct.nodes[0u64].entry_count >= 0i32 {
+        return .Some((ct.nodes[0u64].entry_count.to_u32(), ct.nodes[0u64].oid))
+    }
+    .None
+}
+
+/// Looks up a valid (`entry_count >= 0`) `TREE` cache-tree entry for `dir_path` (`""` for root,
+/// `"pkg/git"` for a subdirectory without trailing slash).
+pub fn CacheTree.find(ct: CacheTree, dir_path: [u8]) -> Option<(u32, git.Oid)> {
+    let n: u64 = ct.nodes.len()
+    if n == 0u64 { return .None }
+    if dir_path.len == 0u64 { return ct.root() }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match std.bytes.cmp(ct.nodes[mid].path, dir_path) {
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+            .Equal => {
+                if ct.nodes[mid].entry_count >= 0i32 {
+                    return .Some((ct.nodes[mid].entry_count.to_u32(), ct.nodes[mid].oid))
+                }
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+/// A decoded index: entry metadata in index order plus the one path slab they index into, and
+/// optional parallel OID, `mtime_ns`, and raw `TREE` cache-tree bytes when parsed with
+/// `Options { include_oids: true }`.
+pub struct Index {
+    /// The version the buffer declared; `0` only for [[Index.empty]] (no index file on disk).
+    pub version: u32
+    /// How many entries the file declared, before the options dropped any.
+    pub declared: u32
+    /// The hash layout the buffer decoded with — never [[git.ObjectFormat.Auto]].
+    pub object: git.ObjectFormat
+    priv sorted: bool
+    priv has_conflicts: bool
+    priv has_intent_to_add: bool
+    priv has_gitlinks: bool
+    priv entries: Vec<Entry>
+    priv paths: Vec<u8>
+    priv oids: Vec<u8>
+    priv mtime_ns: Vec<u32>
+    priv tree_ext: Vec<u8>
+}
+
+/// The index of a repository whose `git init` has not staged anything: no entries, version `0`.
+pub fn Index.empty() -> Index {
+    Index {
+        version: 0, declared: 0, object: git.ObjectFormat.Sha1, sorted: true,
+        has_conflicts: false, has_intent_to_add: false, has_gitlinks: false,
+        entries: [], paths: [], oids: [], mtime_ns: [], tree_ext: [],
+    }
+}
+
+pub fn Index.len(ix: Index) -> u64 { ix.entries.len() }
+pub fn Index.is_empty(ix: Index) -> bool { ix.entries.len() == 0 }
+pub fn Index.is_sorted(ix: Index) -> bool { ix.sorted }
+pub fn Index.has_conflicts(ix: Index) -> bool { ix.has_conflicts }
+pub fn Index.has_intent_to_add(ix: Index) -> bool { ix.has_intent_to_add }
+pub fn Index.has_gitlinks(ix: Index) -> bool { ix.has_gitlinks }
+
+/// Decodes Git's optional `TREE` cache-tree extension on demand (returns an empty [[CacheTree]]
+/// if absent, parsed without `include_oids`, or malformed). Keeping decoding on demand ensures
+/// path-only consumers such as `bfd --tracked` never pull cache-tree or `git.Oid` code into
+/// their binaries.
+pub fn Index.cache_tree(ix: Index) -> CacheTree {
+    if ix.tree_ext.len() == 0u64 { return CacheTree.empty() }
+    CacheTree { nodes: parse_cache_tree(ix.tree_ext.view_of(), ix.object) }
+}
+
+/// The raw path slab backing all entries and [[Listed]] slices.
+@inline(always)
+pub fn Index.path_slab(ix: Index) -> [u8] { ix.paths.view_of() }
+
+/// The entry at `i`, or `None` outside the list.
+pub fn Index.entry(ix: Index, i: u64) -> Option<Entry> {
+    if i >= ix.entries.len() { return .None }
+    .Some(ix.entries[i])
+}
+
+/// The object ID of entry `i`, or `None` when out of bounds or parsed without `include_oids`.
+pub fn Index.entry_oid(ix: Index, i: u64) -> Option<git.Oid> {
+    if i >= ix.entries.len() { return .None }
+    let w: u64 = ix.object.hash_len()
+    let off: u64 = i * w
+    if off + w > ix.oids.len() { return .None }
+    let raw: [u8] = ix.oids.view_of()[off..off + w]
+    git.Oid.try_from_bytes(ix.object, raw)
+}
+
+/// The nanosecond fraction of `mtime` for entry `i`, or `None` when unavailable.
+pub fn Index.entry_mtime_ns(ix: Index, i: u64) -> Option<u32> {
+    if i >= ix.mtime_ns.len() { return .None }
+    .Some(ix.mtime_ns[i])
+}
+
+/// Finds the first entry index whose path equals `path`, using binary search when sorted.
+pub fn Index.find(ix: Index, path: [u8]) -> Option<u64> {
+    let entries: [Entry] = ix.entries.view_of()
+    let slab: [u8] = ix.paths.view_of()
+    let n: u64 = entries.len
+    if n == 0u64 { return .None }
+    if ix.sorted {
+        let lo: u64 = 0u64
+        let hi: u64 = n
+        while lo < hi {
+            let mid: u64 = lo + ((hi - lo) >> 1u64)
+            let e: Entry = entries[mid]
+            let off: u64 = e.path_off.to_u64()
+            let ep: [u8] = slab[off..off + e.path_len.to_u64()]
+            match std.bytes.cmp(ep, path) {
+                .Less => lo = mid + 1u64,
+                .Equal | .Greater => hi = mid,
+            }
+        }
+        if lo < n {
+            let e: Entry = entries[lo]
+            let off: u64 = e.path_off.to_u64()
+            if std.bytes.eq(slab[off..off + e.path_len.to_u64()], path) { return .Some(lo) }
+        }
+        return .None
+    }
+    for i in 0u64..n {
+        let e: Entry = entries[i]
+        let off: u64 = e.path_off.to_u64()
+        if std.bytes.eq(slab[off..off + e.path_len.to_u64()], path) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether any entry in `ix` resides under directory `dir` (without trailing slash).
+pub fn Index.has_dir_prefix(ix: Index, dir: [u8]) -> bool {
+    let entries: [Entry] = ix.entries.view_of()
+    let n: u64 = entries.len
+    if n == 0u64 || dir.len == 0u64 { return false }
+    let slab: [u8] = ix.paths.view_of()
+    if ix.sorted {
+        let lo: u64 = find_dir_prefix_lo(entries, slab, dir)
+        return lo < n && cmp_dir_prefix(slab, entries[lo], dir) == 0i32
+    }
+    for i in 0u64..n {
+        if cmp_dir_prefix(slab, entries[i], dir) == 0i32 { return true }
+    }
+    false
+}
+
+/// One tracked path selected for listing: the entry it came from and the `[off, len)` its path
+/// occupies in [[Index.paths]], with the caller's directory prefix already stripped.
+@derive(Copy)
+pub struct Listed {
+    priv entry: Entry
+    priv off: u32
+    priv len: u32
+}
+
+/// The listed path, relative to the prefix the list was built with.
+pub fn Listed.path(l: Listed, ix: Index) -> [u8] {
+    let slab: [u8] = ix.paths.view_of()
+    let off: u64 = l.off.to_u64()
+    slab[off..off + l.len.to_u64()]
+}
+
+/// The listed path borrowed directly from a pre-fetched `ix.path_slab()`.
+@inline(always)
+pub fn Listed.path_in(l: Listed, slab: [u8]) -> [u8] {
+    let off: u64 = l.off.to_u64()
+    slab[off..off + l.len.to_u64()]
+}
+
+/// The entry's POSIX file mode word.
+@inline(always)
+pub fn Listed.mode(l: Listed) -> u32 { l.entry.mode }
+
+/// The underlying index entry.
+@inline(always)
+pub fn Listed.entry(l: Listed) -> Entry { l.entry }

@@ -1,0 +1,3383 @@
+/// std.bytes: the I/O byte buffer the OS fills in place, and offset views into it. A `Bytes` owns
+/// its bytes in a `buf<u8>`; readers only ever see `0..len`, so the spare tail can stay unwritten
+/// by Blood. Searching them (masks, a hit cursor, byte, substring and non-ASCII finds) is
+/// `std/bytes/ops.blood`.
+///
+/// Choosing a type for bytes:
+/// - **To read them:** take a `[u8]`. A `Vec<u8>`, a `Bytes`, a `str` and a `b"..."` all pass as
+///   one without a copy.
+/// - **To build them, or read input into them:** a `Bytes`. The readers in `std.sys` and the
+///   emitters in `std.json` append to one. It can't be indexed or looped over: read it back with
+///   `view_of`, `view_range` or `byte`.
+/// - **To return or store them:** a `Vec<u8>`. `b.into_vec()` and `Bytes.from_vec(move v)` hand the
+///   storage over without a copy. `std.compress` appends to a `Vec<u8>`.
+/// - **For a binary format, field by field:** `std.bytes.Reader` over a `[u8]`
+///   (`std/bytes/cursor.blood`), and `Vec<u8>` to write one.
+namespace std;
+
+/// A byte range inside a `Bytes`, as offsets rather than a slice. Growing or appending keeps
+/// earlier spans valid across reallocation, whereas compacting with `Bytes.consume` drops the
+/// prefix and shifts any remaining tail left to offset `0` without adjusting saved `Span` values;
+/// subtract `count` from surviving offsets, or discard or re-parse spans afterward.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.bytes.Span {
+    off: u32,
+    len: u32,
+}
+
+/// An owned, growable byte buffer for I/O. `data` is allocated 16-byte aligned with `cap`
+/// usable bytes plus 8 zeroed guard bytes past them, so an 8-byte SWAR load that starts before
+/// `len` never leaves the allocation; `len` bytes are filled. `data` is a zero-RC, single-owner
+/// `buf<u8>` freed when dropped, so a buffer needs no `free` call.
+pub struct std.bytes.Bytes {
+    priv data: buf<u8>,
+    priv len: u64,
+}
+
+/// An empty buffer that grows on its first push.
+@inline
+pub fn std.bytes.Bytes.new() -> std.bytes.Bytes {
+    std.bytes.Bytes { data: std.buf.new<u8>(), len: 0 }
+}
+
+pub fn std.bytes.Bytes.with_capacity(cap: u64) -> std.bytes.Bytes {
+    let data: buf<u8> = std.buf.new<u8>();
+    if cap > 0 {
+        grow_u8(mut data, 0, cap);
+    };
+    std.bytes.Bytes { data, len: 0 }
+}
+
+/// The empty buffer, so `@derive(std.Default)` and `std.Default.default` reach one: a state
+/// field a reader may fill holds no bytes until it does.
+impl std.Default for std.bytes.Bytes {
+    fn default() -> Self {
+        std.bytes.Bytes.new()
+    }
+}
+
+/// `len` zero-filled bytes (`0..len` initialized to `0u8`). An empty request allocates nothing.
+@inline
+pub fn std.bytes.Bytes.zeroed(len: u64) -> std.bytes.Bytes {
+    if len == 0 {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes { data: std.buf.filled<u8>(len, 0u8), len }
+    }
+}
+
+@inline(always)
+pub fn std.bytes.Bytes.len(b: std.bytes.Bytes) -> u64 {
+    b.len
+}
+
+@inline(always)
+pub fn std.bytes.Bytes.is_empty(b: std.bytes.Bytes) -> bool {
+    b.len == 0
+}
+
+/// How many bytes `b` can hold before it grows (guard bytes not counted).
+@inline(always)
+pub fn std.bytes.Bytes.cap(b: std.bytes.Bytes) -> u64 {
+    b.data.len()
+}
+
+/// Drops every byte, keeping the capacity: the next request writes into the same block.
+pub fn std.bytes.Bytes.clear(mut b: std.bytes.Bytes) {
+    b.len = 0;
+}
+
+/// Keeps the first `len` bytes and the capacity, like [[std.bytes.Bytes.clear]].
+pub fn std.bytes.Bytes.truncate(mut b: std.bytes.Bytes, len: u64) {
+    b.len = if len < b.len { len } else { b.len }
+}
+
+/// Sets `b`'s filled length to `new_len`, truncating in place when `new_len <= len` and
+/// filling `len..new_len` with `fill` when growing so spare capacity is never exposed uninitialized.
+pub fn std.bytes.Bytes.resize(mut b: std.bytes.Bytes, new_len: u64, fill: u8) {
+    let cur: u64 = b.len;
+    if new_len <= cur {
+        b.len = new_len;
+    } else {
+        b.reserve(new_len - cur);
+        let tail: [u8] = b.data.slice_u8_mut(cur, new_len);
+        fill_bytes_upto(mut tail, fill, tail.len);
+        b.len = new_len;
+    }
+}
+
+/// Writes the first `n` bytes of `dst` as `fill`, ignoring calls where `n > dst.len()`.
+/// Written as a guarded bottom-tested countdown loop because `--opt z` (`minsize`) skips
+/// LLVM's `LoopRotate`, leaving a top-tested `for` loop unrotated so `LoopIdiomRecognize`
+/// cannot fold it to `llvm.memset`. Counting down from `n - 1` keeps `dst[i]` and both
+/// subtractions proved trap-free before optimization, so it folds across `--opt z/s/2/3`.
+@inline
+priv fn fill_bytes_upto(mut dst: [u8], fill: u8, n: u64) {
+    if n == 0 || n > dst.len() { return }
+    loop (i: u64 = n - 1) {
+        dst[i] = fill
+        if i == 0 { break }
+        continue(i - 1)
+    }
+}
+
+/// Wipes the full backing block via volatile memset and resets `len` to `0`, keeping `cap`.
+/// A buffer adopted by [[std.bytes.Bytes.from_vec]] can own a block larger than `cap` (a `Vec`
+/// shortened by `truncate`, `pop` or `clear`), so its spare tail is wiped too.
+pub fn std.bytes.Bytes.zeroize(mut b: std.bytes.Bytes) {
+    let cap: u64 = b.data.len();
+    let v: Vec<u8> = Vec { items: std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>()) };
+    bytes_volatile_zero_block(mut v, cap);
+    b.data = std.mem.replace<buf<u8>>(mut v.items, std.buf.new<u8>());
+    b.len = 0;
+}
+
+@overflow(trap) priv fn bytes_vec_addr(v: Vec<u8>) -> u64 = @intrinsic("atomic_addr");
+
+/// Volatile-zeroes `v`'s whole block, then truncates it to `keep` bytes. Natively the block's
+/// real capacity (header offset 16) past `v.len()` is re-exposed in place first, exactly as
+/// `std.rt.crypto_volatile_zero_vec_u8` does; under the BIR VM a grow zeroes re-exposed capacity
+/// itself, so only `[0..len)` is wiped there.
+@overflow(wrap)
+priv fn bytes_volatile_zero_block(mut v: Vec<u8>, keep: u64) {
+    if std.perf.steps() == 0 {
+        let hdr: u64 = bytes_vec_addr(v);
+        let block: u64 = std.rt.cell_load_at<u64>(hdr + 16);
+        let used: u64 = v.items.len();
+        if std.rt.cell_load_at<u64>(hdr) != 0 && block > used {
+            grow_u8(mut v.items, used, block);
+        }
+    };
+    let all: u64 = v.items.len();
+    if all > 0 {
+        let s: [u8] = v.items.slice_u8_mut(0, all);
+        std.mem.volatile_zero(mut s);
+    };
+    if all > keep {
+        v.items.truncate(keep);
+    }
+}
+
+/// Wipes `len..b.len` via volatile memset and truncates `b` to `len`.
+pub fn std.bytes.Bytes.truncate_zeroize(mut b: std.bytes.Bytes, len: u64) {
+    if len < b.len {
+        let s: [u8] = b.data.slice_u8_mut(len, b.len);
+        std.mem.volatile_zero(mut s);
+        b.len = len;
+    }
+}
+
+priv fn next_grow_cap(cur: u64, want: u64) -> u64 {
+    let first: u64 = if cur == 0u64 {
+        if want > 64u64 { want } else { 64u64 }
+    } else if cur > 9223372036854775807u64 {
+        want
+    } else {
+        cur * 2u64
+    };
+    loop (c: u64 = first) {
+        if c >= want {
+            break c
+        } else if c > 9223372036854775807u64 {
+            break want
+        } else {
+            continue(c * 2u64)
+        }
+    }
+}
+
+/// Grows `b` to hold `want` bytes: an empty buffer takes exactly `want` (64 at the least), so
+/// one bulk `push_bytes` allocates its payload once rather than doubling from 64, and a buffer
+/// with bytes doubles from its block until it fits. The cold half of [[std.bytes.Bytes.reserve]]:
+/// called only when the filled bytes plus `spare` outgrow the block, so a push that fits never
+/// pays for the capacity arithmetic. Keeps every filled byte.
+@cold
+pub fn std.bytes.Bytes.grow(mut b: std.bytes.Bytes, want: u64) {
+    let used: u64 = b.len;
+    let next_cap: u64 = next_grow_cap(b.data.len(), want);
+    grow_u8(mut b.data, used, next_cap);
+}
+
+/// Makes room for `spare` bytes past `len`, growing through [[std.bytes.Bytes.grow]] when the
+/// block is full. `@inline` so a push is one `len + spare <= cap` compare and its store, never a
+/// call a byte.
+@inline
+pub fn std.bytes.Bytes.reserve(mut b: std.bytes.Bytes, spare: u64) {
+    let want: u64 = b.len + spare;
+    if want > b.data.len() {
+        b.grow(want);
+    }
+}
+
+/// A sequential write-only cursor over a buffer's spare tail.
+///
+/// Invariant: `0 <= start <= pos <= cap <= data.len()`, and every byte in `data[0..pos]` is
+/// initialized. All fields are private so callers can neither forge a cursor nor read or commit
+/// uninitialized bytes at or past `pos`.
+pub struct std.bytes.SpareWriter {
+    priv data: buf<u8>,
+    priv start: u64,
+    priv pos: u64,
+    priv cap: u64,
+}
+
+@inline
+priv fn std.bytes.SpareWriter.new(move data: buf<u8>, start: u64, cap: u64) -> std.bytes.SpareWriter {
+    std.bytes.SpareWriter { data: move data, start, pos: start, cap }
+}
+
+@inline
+priv fn std.bytes.SpareWriter.restore(mut w: std.bytes.SpareWriter, mut out: buf<u8>, commit: bool) -> u64 {
+    let keep: u64 = if commit { w.pos } else { w.start };
+    let back: buf<u8> = std.mem.replace<buf<u8>>(mut w.data, std.buf.new<u8>());
+    out = move back;
+    keep
+}
+
+/// Number of bytes written through `w` since entering `write_spare` / `write_spare_u8`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.written_len(w: std.bytes.SpareWriter) -> u64 {
+    w.pos - w.start
+}
+
+/// Total initialized byte count from index `0` (prior prefix plus bytes written through `w`).
+@inline
+pub fn std.bytes.SpareWriter.total_len(w: std.bytes.SpareWriter) -> u64 {
+    w.pos
+}
+
+/// Remaining writable bytes in this cursor (`cap - total_len`).
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.remaining(w: std.bytes.SpareWriter) -> u64 {
+    w.cap - w.pos
+}
+
+/// Total writable span granted when `w` was created (`max_add`).
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.capacity(w: std.bytes.SpareWriter) -> u64 {
+    w.cap - w.start
+}
+
+/// Appends one byte. Traps `bounds_check` when `w.remaining() == 0`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.push(mut w: std.bytes.SpareWriter, byte: u8) {
+    let pos: u64 = w.pos;
+    if pos >= w.cap {
+        let _ = w.data.get(w.data.len());
+        return
+    };
+    w.data.set(pos, byte);
+    w.pos = pos + 1u64;
+}
+
+/// Appends `count` bytes produced sequentially by `f`, advancing the cursor only after all
+/// `count` bytes succeed (so a failing `f` leaves `w` unchanged). Traps `bounds_check` up front
+/// when `count > w.remaining()`.
+@inline
+pub fn std.bytes.SpareWriter.push_with(mut w: std.bytes.SpareWriter, count: u64, f: || -> u8 fails E) fails E {
+    let pos: u64 = w.pos;
+    if count > w.cap.wrapping_sub(pos) {
+        let _ = w.data.get(w.data.len());
+        return
+    };
+    if count > 0u64 {
+        let end: u64 = pos.wrapping_add(count);
+        let _dst: [u8] = w.data.slice_u8_mut(pos, end);
+        let i: u64 = 0u64;
+        while i < count {
+            _dst[i] = f()?;
+            i = i.wrapping_add(1u64);
+        };
+        w.pos = end;
+    };
+}
+
+/// Cold fallback for [[std.bytes.SpareWriter.push_bytes]]: handles `src.len > 32` via bulk copy
+/// and traps `bounds_check` when `src.len > cap - pos`. Precondition: `pos <= cap <= data.len()`.
+/// Takes and returns `data` by value so `&w` never escapes into the out-of-line call.
+@cold
+@overflow(wrap)
+priv fn spare_push_bytes_slow(move data: buf<u8>, pos: u64, cap: u64, src: [u8]) -> buf<u8> {
+    let n: u64 = src.len;
+    if n > cap - pos {
+        let _ = data.get(data.len());
+        return data
+    };
+    if n > 0u64 {
+        data.copy_from_slice(pos, src, 0u64, n);
+    };
+    data
+}
+
+/// Copies `1 <= n <= 32` bytes from `src[0..n]` into `dst[0..n]` using overlapping 16/8/4-byte
+/// loads and stores (loads before stores).
+@inline(always)
+@overflow(wrap)
+priv fn spare_copy_short(mut dst: [u8], src: [u8], n: u64) {
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let a: u64 = std.bytes.load_u64_le(src, 0u64);
+            let b: u64 = std.bytes.load_u64_le(src, n - 8u64);
+            std.bytes.store_u64_le_slice(mut dst, 0u64, a);
+            std.bytes.store_u64_le_slice(mut dst, n - 8u64, b);
+        } else {
+            let a: simd<u8, 16> = std.simd.u8x16.load(src, 0u64);
+            let b: simd<u8, 16> = std.simd.u8x16.load(src, n - 16u64);
+            std.simd.u8x16.store(a, mut dst, 0u64);
+            std.simd.u8x16.store(b, mut dst, n - 16u64);
+        };
+    } else if n >= 4u64 {
+        let a: u32 = std.bytes.load_u32_le(src, 0u64);
+        let b: u32 = std.bytes.load_u32_le(src, n - 4u64);
+        std.bytes.store_u32_le_slice(mut dst, 0u64, a);
+        std.bytes.store_u32_le_slice(mut dst, n - 4u64, b);
+    } else {
+        let mid: u64 = n >> 1u64;
+        let last: u64 = n - 1u64;
+        let b0: u8 = src[0u64];
+        let b1: u8 = src[mid];
+        let b2: u8 = src[last];
+        dst[0u64] = b0;
+        dst[mid] = b1;
+        dst[last] = b2;
+    };
+}
+
+/// Appends all bytes of `src`. Traps `bounds_check` when `src.len > w.remaining()`.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.push_bytes(mut w: std.bytes.SpareWriter, src: [u8]) {
+    let n: u64 = src.len;
+    let pos: u64 = w.pos;
+    let cap: u64 = w.cap;
+    if n <= 32u64 && n <= cap - pos {
+        if n > 0u64 {
+            let dst: [u8] = w.data.slice_u8_mut(pos, pos + n);
+            spare_copy_short(mut dst, src, n);
+            w.pos = pos + n;
+        };
+    } else {
+        let start: u64 = w.start;
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut w.data, std.buf.new<u8>());
+        // Keep `0 <= start <= pos <= cap <= data.len()` across any trap inside `spare_push_bytes_slow`.
+        w.start = 0u64;
+        w.pos = 0u64;
+        w.cap = 0u64;
+        w.data = spare_push_bytes_slow(move d, pos, cap, src);
+        w.start = start;
+        w.pos = pos + n;
+        w.cap = cap;
+    };
+}
+
+/// Appends `count` copies of `byte`. Traps `bounds_check` when `count > w.remaining()`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.fill(mut w: std.bytes.SpareWriter, byte: u8, count: u64) {
+    let pos: u64 = w.pos;
+    if count > w.cap - pos {
+        let _ = w.data.get(w.data.len());
+        return
+    };
+    if count > 0u64 {
+        let dst: [u8] = w.data.slice_u8_mut(pos, pos + count);
+        fill_bytes_upto(mut dst, byte, count);
+        w.pos = pos + count;
+    };
+}
+
+/// Appends `a[i] ^ b[i]` for `i in 0..a.len`. Traps `bounds_check` when `a.len != b.len` or
+/// `a.len > w.remaining()`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.push_xor(mut w: std.bytes.SpareWriter, a: [u8], b: [u8]) {
+    let n: u64 = a.len;
+    let pos: u64 = w.pos;
+    if n != b.len || n > w.cap - pos {
+        let _ = w.data.get(w.data.len());
+        return
+    };
+    if n > 0u64 {
+        let dst: [u8] = w.data.slice_u8_mut(pos, pos + n);
+        let i: u64 = 0u64;
+        while n - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(a, i) ^ std.simd.u8x32.load(b, i);
+            std.simd.u8x32.store(v, mut dst, i);
+            i += 32u64;
+        };
+        while i < n {
+            dst[i] = a[i] ^ b[i];
+            i += 1u64;
+        };
+        w.pos = pos + n;
+    };
+}
+
+namespace std.bytes;
+
+/// Passes the next `count` bytes of `w`'s spare tail as `dst[0..count]` to `f`, advancing `w` by
+/// `count` once `f` returns. Traps `bounds_check` up front when `count > w.remaining()`.
+/// `std`-internal contract: `f` must overwrite every byte of `dst[0..count]` so `w` never reads or
+/// commits uninitialized spare bytes.
+@inline(always)
+@overflow(wrap)
+priv fn spare_write_exact_uninit(mut w: SpareWriter, count: u64, f: |mut [u8]| -> ()) {
+    let pos: u64 = w.pos;
+    if count > w.cap - pos {
+        let _ = w.data.get(w.data.len());
+        return
+    };
+    if count > 0u64 {
+        let end: u64 = pos + count;
+        let dst: [u8] = w.data.slice_u8_mut(pos, end);
+        f(mut dst);
+        w.pos = end;
+    };
+}
+
+/// Reserves `spare` bytes on `b` and passes its backing buffer, current length, and allocated
+/// capacity to `f`, committing the returned length (`base <= end <= raw.len()`) on exit while
+/// restoring `b.data` (leaving `b.len == base` on early exit/trap) via `defer`. `f` cannot
+/// access `b` (held exclusively by `mut b`). `std`-internal helper matching [[spare_write_exact_uninit]].
+@inline
+priv fn bytes_extend_buf(mut b: std.bytes.Bytes, spare: u64, f: |mut buf<u8>, u64, u64| -> u64) {
+    let base: u64 = b.len;
+    b.reserve(spare);
+    let cap: u64 = b.data.len();
+    assert cap - base >= spare;
+    let raw: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+    let next_len: u64 = base;
+    defer {
+        let _: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, move raw);
+        b.len = next_len;
+    };
+    let end: u64 = f(mut raw, base, cap);
+    assert end >= base && end <= raw.len();
+    next_len = end;
+}
+
+namespace std;
+
+/// Cold fallback for [[std.bytes.SpareWriter.copy_within]]: traps `bounds_check` on invalid
+/// `dist`/`count`, handles overlapping distances (`dist < 16`), long copies (`count > 32`),
+/// and copies too close to `cap` for an overlapping 16/32-byte wild copy. Precondition:
+/// `pos <= cap <= data.len()`. Takes and returns `data` by value so `&w` never escapes into the
+/// out-of-line call.
+@cold
+@overflow(wrap)
+priv fn spare_copy_within_slow(move data: buf<u8>, pos: u64, cap: u64, dist: u64, count: u64) -> buf<u8> {
+    if dist == 0u64 || dist > pos || count > cap - pos {
+        let _ = data.get(data.len());
+        return data
+    };
+    if count == 0u64 { return data };
+    let end: u64 = pos + count;
+    if dist == 1u64 {
+        let b: u8 = data.get(pos - 1u64);
+        let tail: [u8] = data.slice_u8_mut(pos, end);
+        fill_bytes_upto(mut tail, b, count);
+        return data
+    };
+    let dst: [u8] = data.slice_u8_mut(0u64, cap);
+    let at: u64 = pos;
+    if dist >= 16u64 {
+        if dist >= 32u64 && cap >= 32u64 {
+            let lim32: u64 = cap - 32u64;
+            let src: u64 = pos - dist;
+            let stop32: u64 = if end - 1u64 < lim32 { end - 1u64 } else { lim32 };
+            while at <= stop32 && src <= lim32 {
+                let v0: simd<u8, 16> = std.simd.u8x16.load(dst, src);
+                let v1: simd<u8, 16> = std.simd.u8x16.load(dst, src + 16u64);
+                std.simd.u8x16.store(v0, mut dst, at);
+                std.simd.u8x16.store(v1, mut dst, at + 16u64);
+                src += 32u64;
+                at += 32u64;
+            };
+        };
+        if at < end && cap >= 16u64 {
+            let lim16: u64 = cap - 16u64;
+            let src: u64 = at - dist;
+            let stop16: u64 = if end - 1u64 < lim16 { end - 1u64 } else { lim16 };
+            while at <= stop16 && src <= lim16 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(dst, src);
+                std.simd.u8x16.store(v, mut dst, at);
+                src += 16u64;
+                at += 16u64;
+            };
+        };
+        if at < end && end - at >= 8u64 && cap >= 8u64 && at <= cap - 8u64 {
+            let word: u64 = std.bytes.load_u64_le(dst, at - dist);
+            std.bytes.store_u64_le_slice(mut dst, at, word);
+            at += 8u64;
+        };
+    } else if dist >= 8u64 {
+        while end - at >= 8u64 {
+            let word: u64 = std.bytes.load_u64_le(dst, at - dist);
+            std.bytes.store_u64_le_slice(mut dst, at, word);
+            at += 8u64;
+        };
+    } else {
+        let stride: u64 = dist;
+        while stride < 8u64 && at < end {
+            let rem: u64 = end - at;
+            let step: u64 = if rem < stride { rem } else { stride };
+            let stop: u64 = at + step;
+            while at < stop {
+                dst[at] = dst[at - dist];
+                at += 1u64;
+            };
+            stride = stride << 1u64;
+        };
+        while end - at >= 8u64 {
+            let word: u64 = std.bytes.load_u64_le(dst, at - stride);
+            std.bytes.store_u64_le_slice(mut dst, at, word);
+            at += 8u64;
+        };
+    };
+    while at < end {
+        dst[at] = dst[at - dist];
+        at += 1u64;
+    };
+    data
+}
+
+/// Copies `count` bytes starting `dist` bytes behind `total_len()` (LZ77 overlap-safe when
+/// `dist < count`), reading strictly from initialized bytes `0..total_len()` (including committed
+/// history before `start`). Traps `bounds_check` if `dist == 0`, `dist > total_len()`, or
+/// `count > remaining()`.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.SpareWriter.copy_within(mut w: std.bytes.SpareWriter, dist: u64, count: u64) {
+    let pos: u64 = w.pos;
+    let cap: u64 = w.cap;
+    if dist >= 16u64 && dist <= pos && count <= 32u64 && cap >= 16u64 && pos <= cap - 16u64 {
+        let dst: [u8] = w.data.slice_u8_mut(0u64, cap);
+        let src: u64 = pos - dist;
+        if count <= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(dst, src);
+            std.simd.u8x16.store(v, mut dst, pos);
+            w.pos = pos + count;
+            return
+        };
+        if cap >= 32u64 && pos <= cap - 32u64 {
+            let v0: simd<u8, 16> = std.simd.u8x16.load(dst, src);
+            std.simd.u8x16.store(v0, mut dst, pos);
+            let v1: simd<u8, 16> = std.simd.u8x16.load(dst, src + 16u64);
+            std.simd.u8x16.store(v1, mut dst, pos + 16u64);
+            w.pos = pos + count;
+            return
+        };
+    } else if dist >= 8u64 && dist <= pos && count <= 8u64 && cap >= 8u64 && pos <= cap - 8u64 {
+        let dst: [u8] = w.data.slice_u8_mut(0u64, cap);
+        let word: u64 = std.bytes.load_u64_le(dst, pos - dist);
+        std.bytes.store_u64_le_slice(mut dst, pos, word);
+        w.pos = pos + count;
+        return
+    };
+    let start: u64 = w.start;
+    let d: buf<u8> = std.mem.replace<buf<u8>>(mut w.data, std.buf.new<u8>());
+    // Keep `0 <= start <= pos <= cap <= data.len()` across any trap inside `spare_copy_within_slow`.
+    w.start = 0u64;
+    w.pos = 0u64;
+    w.cap = 0u64;
+    w.data = spare_copy_within_slow(move d, pos, cap, dist, count);
+    w.start = start;
+    w.pos = pos + count;
+    w.cap = cap;
+}
+
+/// Reads the initialized byte at `index` (`0..total_len()`). Traps `bounds_check` at or past
+/// `total_len()`.
+@inline
+pub fn std.bytes.SpareWriter.byte_at(w: std.bytes.SpareWriter, index: u64) -> u8 {
+    if index < w.pos {
+        w.data.get(index)
+    } else {
+        w.data.get(w.data.len())
+    }
+}
+
+/// Reads the last initialized byte (`total_len() - 1`). Traps `bounds_check` when empty.
+@inline
+pub fn std.bytes.SpareWriter.last_byte(w: std.bytes.SpareWriter) -> u8 {
+    if w.pos > 0u64 {
+        w.data.get(w.pos - 1u64)
+    } else {
+        w.data.get(w.data.len())
+    }
+}
+
+/// Immutable view of the bytes written through `w` so far (`start..total_len()`).
+@inline
+pub fn std.bytes.SpareWriter.written(w: std.bytes.SpareWriter) -> [u8] {
+    w.data.slice_u8(w.start, w.pos)
+}
+
+/// Immutable view of all initialized bytes (`0..total_len()`).
+@inline
+pub fn std.bytes.SpareWriter.history(w: std.bytes.SpareWriter) -> [u8] {
+    w.data.slice_u8(0u64, w.pos)
+}
+
+/// Reserves room for `max_add` bytes past `len` without zero-filling them, hands `f` a write-only
+/// [[std.bytes.SpareWriter]] bounded to `max_add` bytes, and commits the cursor's written count on
+/// success. Unwritten tail bytes are never readable or committable. If `f` fails or exits early,
+/// `b` is restored to its prior length. Traps `integer_overflow` if `len + max_add` overflows.
+@inline
+@overflow(trap)
+pub fn std.bytes.Bytes.write_spare(mut b: std.bytes.Bytes, max_add: u64, f: |mut std.bytes.SpareWriter| -> () fails E) -> u64 fails E {
+    let start: u64 = b.len;
+    let end: u64 = start + max_add;
+    if max_add > 0u64 {
+        b.reserve(max_add);
+        let _ = b.data.slice_u8_mut(start, end);
+    };
+    let raw: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+    let w: std.bytes.SpareWriter = std.bytes.SpareWriter.new(move raw, start, end);
+    let ok: bool = false;
+    defer {
+        b.len = std.bytes.SpareWriter.restore(mut w, mut b.data, ok);
+    };
+    f(mut w)?;
+    let added: u64 = w.written_len();
+    ok = true;
+    added
+}
+
+/// Ensures room for `max_add` bytes past `v.len()` without zero-filling them, hands `f` a
+/// write-only [[std.bytes.SpareWriter]] bounded to `max_add` bytes, and commits the cursor's
+/// written count on success. Unwritten tail bytes are never readable or committable. If `f` fails
+/// or exits early, `v.len()` is restored to its prior length. Traps `integer_overflow` if
+/// `v.len() + max_add` overflows.
+@inline
+@overflow(trap)
+pub fn std.Vec.write_spare_u8(mut v: Vec<u8>, max_add: u64, f: |mut std.bytes.SpareWriter| -> () fails E) -> u64 fails E {
+    let used: u64 = v.items.len();
+    let want: u64 = used + max_add;
+    if max_add > 0u64 {
+        grow_u8(mut v.items, used, want);
+    };
+    let raw: buf<u8> = std.mem.replace<buf<u8>>(mut v.items, std.buf.new<u8>());
+    let w: std.bytes.SpareWriter = std.bytes.SpareWriter.new(move raw, used, want);
+    let ok: bool = false;
+    defer {
+        let keep: u64 = std.bytes.SpareWriter.restore(mut w, mut v.items, ok);
+        v.items.truncate(keep);
+    };
+    f(mut w)?;
+    let added: u64 = w.written_len();
+    ok = true;
+    added
+}
+
+/// The filled bytes `0..len`, without copying them.
+@inline(always)
+pub fn std.bytes.Bytes.view_of(b: std.bytes.Bytes) -> [u8] {
+    b.data.slice_u8(0, b.len)
+}
+
+/// Consumes `b` and hands back its filled bytes `0..len` as a buffer of exactly that length, for
+/// any caller that returns `buf<u8>` or reads the length of what it got.
+/// `data`'s length is the reserved capacity, so this truncates it to `len`, in place when `b` was
+/// its only copy.
+pub fn std.bytes.Bytes.into_buf(move b: std.bytes.Bytes) -> buf<u8> {
+    match b {
+        std.bytes.Bytes { data, len } => {
+            let out: buf<u8> = data;
+            out.truncate(len);
+            out
+        },
+    }
+}
+
+/// Consumes `b` and returns its filled bytes `0..len` as an owned `Vec<u8>` without copying,
+/// truncating any spare tail in place when `b` is uniquely owned.
+pub fn std.bytes.Bytes.into_vec(move b: std.bytes.Bytes) -> Vec<u8> {
+    Vec { items: std.bytes.Bytes.into_buf(move b) }
+}
+
+/// Consumes `v` and wraps its backing buffer as a `Bytes` without copying: the canonical way a
+/// `Vec<u8>` becomes a `Bytes` (matches `std.arena.Arena.from_vec`).
+pub fn std.bytes.Bytes.from_vec(move v: Vec<u8>) -> std.bytes.Bytes {
+    match v {
+        Vec { items } => {
+            let len: u64 = items.len();
+            std.bytes.Bytes { data: items, len }
+        },
+    }
+}
+
+/// Wraps `v` as a `Bytes`, restoring `orig_cap` unless `v`'s backing capacity grew past both
+/// `orig_raw_cap` and `orig_cap` (preserving tight `Bytes.cap()` and VM capacity in place).
+priv fn std.bytes.Bytes.from_vec_with_cap(
+    move v: Vec<u8>,
+    orig_cap: u64,
+    orig_raw_cap: u64,
+) -> std.bytes.Bytes {
+    let end_len: u64 = v.items.len()
+    let raw_cap: u64 = v.cap()
+    let end_cap = if raw_cap > orig_raw_cap && raw_cap > orig_cap { raw_cap } else { orig_cap }
+    if end_cap > end_len {
+        grow_u8(mut v.items, end_len, end_cap)
+    }
+    match move v {
+        Vec { items } => std.bytes.Bytes { data: items, len: end_len },
+    }
+}
+
+/// The bytes `s` covers, without copying them. Traps `bounds_check` when `s` ends past `len`.
+pub fn std.bytes.Bytes.view_span(b: std.bytes.Bytes, s: std.bytes.Span) -> [u8] {
+    let start: u64 = s.off.to_u64();
+    let end: u64 = start + s.len.to_u64();
+    b.data.slice_u8(0, b.len)[start..end]
+}
+
+/// Subslice `from..to` of filled bytes `0..len`, without copying. Traps `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.view_range(b: std.bytes.Bytes, from: u64, to: u64) -> [u8] {
+    if from <= to && to <= b.len {
+        b.data.slice_u8(from, to)
+    } else {
+        let _ = b.data.get(b.data.len());
+        b.data.slice_u8(0, 0)
+    }
+}
+
+/// Mutable view of initialized bytes `from..to` (`from <= to <= len`). Traps `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.slice_mut(mut b: std.bytes.Bytes, from: u64, to: u64) -> [u8] {
+    if from <= to && to <= b.len {
+        b.data.slice_u8_mut(from, to)
+    } else {
+        let _ = b.data.get(b.data.len());
+        b.data.slice_u8_mut(0, 0)
+    }
+}
+
+/// Validates filled bytes `0..len` as UTF-8 and copies them into an owned `str`, failing with
+/// `Malformed { at }` on invalid UTF-8. Prefer [[std.bytes.Bytes.into_str]] when `b` is no longer
+/// needed.
+@inline
+pub fn std.bytes.Bytes.to_str(b: std.bytes.Bytes) -> str fails { std.Malformed } {
+    std.bytes.to_str(b.view_of())?
+}
+
+/// Consumes `b`, validates its filled bytes `0..len` as UTF-8, and transfers its backing buffer
+/// into an owned `str` without copying, failing with `Malformed { at }` on invalid UTF-8 (and
+/// freeing `b`'s buffer). An empty buffer returns `""` and drops any reserved block; a non-empty
+/// buffer retains its capacity on the returned `str` without re-allocating.
+@inline
+pub fn std.bytes.Bytes.into_str(move b: std.bytes.Bytes) -> str fails { std.Malformed } {
+    match move b {
+        std.bytes.Bytes { data, len } => {
+            if len == 0u64 {
+                return ""
+            };
+            std.bytes.validate_utf8(data.slice_u8(0, len))?;
+            text_into_str(move data, len)
+        },
+    }
+}
+
+/// Transfers `data[0..len]` into an owned `str` without copying when valid UTF-8, or replaces each
+/// maximal ill-formed subsequence with `U+FFFD`. Drops any reserved block when `len == 0`.
+@inline
+priv fn buf_into_str_lossy(move data: buf<u8>, len: u64) -> str {
+    if len == 0u64 {
+        return ""
+    }
+    try {
+        std.bytes.validate_utf8(data.slice_u8(0u64, len))?
+        text_into_str(move data, len)
+    } catch {
+        std.Malformed { at } => from_utf8_lossy_from(data.slice_u8(0u64, len), at),
+    }
+}
+
+/// Consumes `b`, validates its filled bytes `0..len` as UTF-8, and transfers its backing buffer
+/// into an owned `str` without copying when valid. On invalid UTF-8, replaces each maximal
+/// ill-formed subsequence with `U+FFFD` (matching [[std.text.from_utf8_lossy]]).
+@inline
+pub fn std.bytes.Bytes.into_str_lossy(move b: std.bytes.Bytes) -> str {
+    match move b {
+        std.bytes.Bytes { data, len } => buf_into_str_lossy(move data, len),
+    }
+}
+
+/// Validates `from..to` (`from <= to <= len`) as UTF-8 and copies them into an owned `str`,
+/// trapping `bounds_check` past `len` and failing with `Malformed { at }` on invalid UTF-8.
+@inline
+pub fn std.bytes.Bytes.to_str_range(b: std.bytes.Bytes, from: u64, to: u64) -> str fails { std.Malformed } {
+    std.bytes.to_str(b.view_range(from, to))?
+}
+
+/// [[std.bytes.to_str_ascii]] over the filled bytes `0..len`, ignoring any spare tail.
+@inline
+pub fn std.bytes.Bytes.to_str_ascii(b: std.bytes.Bytes) -> str fails { std.Malformed } {
+    std.bytes.to_str_ascii(b.view_of())?
+}
+
+/// Byte `i`. Traps `bounds_check` at or past `len`.
+pub fn std.bytes.Bytes.byte(b: std.bytes.Bytes, i: u64) -> u8 {
+    if i < b.len {
+        b.data.get(i)
+    } else {
+        b.data.get(b.data.len())
+    }
+}
+
+/// Writes `v` at byte `i`. Traps `bounds_check` at or past `len`, like [[std.bytes.Bytes.byte]].
+pub fn std.bytes.Bytes.set(mut b: std.bytes.Bytes, i: u64, v: u8) {
+    b.data.set(if i < b.len { i } else { b.data.len() }, v)
+}
+
+/// Appends `x` in the spare tail: branching directly on `at < b.data.len()` keeps the fast store
+/// dominated by its capacity check so LLVM drops the second bounds check and the overflow check.
+priv fn next_byte_cap(cur: u64, at: u64) -> u64 {
+    if cur == 0 { 64 } else if cur > 9223372036854775807 { at + 1 } else { cur * 2 }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_byte]]: takes and returns `data` by value so `&b`
+/// never escapes to a cold call when `push_byte` is inlined into a loop, keeping `b.len` and
+/// `b.data.{ptr,len}` in registers (no per-byte store-to-load stall).
+@cold
+priv fn push_byte_slow(move data: buf<u8>, at: u64, cur: u64, x: u8) -> buf<u8> {
+    grow_u8(mut data, at, next_byte_cap(cur, at));
+    data.set(at, x);
+    data
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_byte(mut b: std.bytes.Bytes, x: u8) {
+    let at: u64 = b.len;
+    let cur: u64 = b.data.len();
+    if at < cur {
+        b.data.set(at, x);
+        b.len = at + 1u64;
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+        // Keep `b.len <= b.data.len()` across any trap inside `push_byte_slow`.
+        b.len = 0u64;
+        b.data = push_byte_slow(move d, at, cur, x);
+        b.len = at + 1u64;
+    }
+}
+
+/// Cold capacity growth helper shared by fixed-width and bulk append methods on
+/// [[std.bytes.Bytes]]. Preserves the first `at` bytes via `grow_u8` and mirrors
+/// [[std.bytes.Bytes.reserve]] through `next_grow_cap`. Precondition: `at <= data.len()`.
+/// Takes and returns `data` by value so `&b` never escapes into the out-of-line call
+/// (matching `push_byte_slow`). Uses default `@overflow(trap)` so `at + spare` traps
+/// `integer_overflow` on wrap. Callers keep their own `@cold` `push_*_slow` wrapper so the
+/// fast path does not merge before the store.
+@cold
+priv fn bytes_reserve_slow(move data: buf<u8>, at: u64, spare: u64) -> buf<u8> {
+    let want: u64 = at + spare;
+    if want > data.len() { grow_u8(mut data, at, next_grow_cap(data.len(), want)); }
+    data
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_u16_le]]: grows `data` by value and stores `v` at
+/// `at`. Precondition: `at <= data.len()`. Traps `integer_overflow` if `at + 2` wraps.
+@cold
+priv fn push_u16_le_slow(move data: buf<u8>, at: u64, v: u16) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, at, 2u64);
+    std.bytes.store_u16_le(mut d, at, v);
+    d
+}
+
+/// Appends `v`'s two little-endian bytes: inline fast path when 2 spare bytes fit, cold reserve otherwise.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    let at: u64 = b.len;
+    let cap: u64 = b.data.len();
+    if cap >= 2u64 && at <= cap - 2u64 {
+        std.bytes.store_u16_le(mut b.data, at, v);
+        b.len = at + 2u64;
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+        // Keep `b.len <= b.data.len()` across any trap inside `push_u16_le_slow`.
+        b.len = 0u64;
+        b.data = push_u16_le_slow(move d, at, v);
+        b.len = at + 2u64;
+    }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_u24_le]]: grows `data` by value and stores the low
+/// 24 bits of `v` at `at`. Precondition: `at <= data.len()`. Traps `integer_overflow` if
+/// `at + 3` wraps.
+@cold
+priv fn push_u24_le_slow(move data: buf<u8>, at: u64, v: u32) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, at, 3u64)
+    store_u24_le(mut d, at, v)
+    d
+}
+
+/// Appends the low 24 bits of `v` as three little-endian bytes, ignoring the high byte.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u24_le(mut b: std.bytes.Bytes, v: u32) {
+    let at: u64 = b.len
+    let cap: u64 = b.data.len()
+    if cap >= 3u64 && at <= cap - 3u64 {
+        store_u24_le(mut b.data, at, v)
+        b.len = at + 3u64
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>())
+        // Keep `b.len <= b.data.len()` across any trap inside `push_u24_le_slow`.
+        b.len = 0u64
+        b.data = push_u24_le_slow(move d, at, v)
+        b.len = at + 3u64
+    }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_u32_le]]: grows `data` by value and stores `v` at
+/// `at`. Precondition: `at <= data.len()`. Traps `integer_overflow` if `at + 4` wraps.
+@cold
+priv fn push_u32_le_slow(move data: buf<u8>, at: u64, v: u32) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, at, 4u64);
+    std.bytes.store_u32_le(mut d, at, v);
+    d
+}
+
+/// Appends `v`'s four little-endian bytes: one reserve, one unaligned word store.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    let at: u64 = b.len;
+    let cap: u64 = b.data.len();
+    if cap >= 4u64 && at <= cap - 4u64 {
+        std.bytes.store_u32_le(mut b.data, at, v);
+        b.len = at + 4u64;
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+        // Keep `b.len <= b.data.len()` across any trap inside `push_u32_le_slow`.
+        b.len = 0u64;
+        b.data = push_u32_le_slow(move d, at, v);
+        b.len = at + 4u64;
+    }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_u64_le]]: grows `data` by value and stores `v` at
+/// `at`. Precondition: `at <= data.len()`. Traps `integer_overflow` if `at + 8` wraps.
+@cold
+priv fn push_u64_le_slow(move data: buf<u8>, at: u64, v: u64) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, at, 8u64);
+    std.bytes.store_u64_le(mut d, at, v);
+    d
+}
+
+/// Appends `v`'s eight little-endian bytes: inline fast path when 8 spare bytes fit, cold reserve otherwise.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u64_le(mut b: std.bytes.Bytes, v: u64) {
+    let at: u64 = b.len;
+    let cap: u64 = b.data.len();
+    if cap >= 8u64 && at <= cap - 8u64 {
+        std.bytes.store_u64_le(mut b.data, at, v);
+        b.len = at + 8u64;
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+        // Keep `b.len <= b.data.len()` across any trap inside `push_u64_le_slow`.
+        b.len = 0u64;
+        b.data = push_u64_le_slow(move d, at, v);
+        b.len = at + 8u64;
+    }
+}
+
+/// Overwrites two little-endian bytes at `at..at + 2` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u16_le(mut b: std.bytes.Bytes, at: u64, v: u16) {
+    if at <= b.len && 2 <= b.len - at {
+        std.bytes.store_u16_le(mut b.data, at, v);
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Overwrites `at..at + 3` with the low 24 bits of `v` in little-endian order, ignoring the high
+/// byte. Traps `bounds_check` past `len` before writing any byte.
+@inline
+pub fn std.bytes.Bytes.put_u24_le(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    if at <= b.len && 3 <= b.len - at {
+        store_u24_le(mut b.data, at, v)
+    } else {
+        let _ = b.data.get(b.data.len())
+    }
+}
+
+@inline
+fn store_u24_le(mut data: buf<u8>, at: u64, v: u32) {
+    std.bytes.store_u16_le(mut data, at, v.to_u16())
+    data.set(at + 2, (v >> 16).to_u8())
+}
+
+/// Overwrites four little-endian bytes at `at..at + 4` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u32_le(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    if at <= b.len && 4 <= b.len - at {
+        std.bytes.store_u32_le(mut b.data, at, v);
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Overwrites eight little-endian bytes at `at..at + 8` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u64_le(mut b: std.bytes.Bytes, at: u64, v: u64) {
+    if at <= b.len && 8 <= b.len - at {
+        std.bytes.store_u64_le(mut b.data, at, v);
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Appends `v`'s two big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.bytes.Bytes.push_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v.swap_bytes())
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_u24_be]]: grows `data` by value and stores the low
+/// 24 bits of `v` at `at`. Precondition: `at <= data.len()`. Traps `integer_overflow` if
+/// `at + 3` wraps.
+@cold
+priv fn push_u24_be_slow(move data: buf<u8>, at: u64, v: u32) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, at, 3u64)
+    store_u24_be(mut d, at, v)
+    d
+}
+
+/// Appends the low 24 bits of `v` as three big-endian bytes, ignoring the high byte.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u24_be(mut b: std.bytes.Bytes, v: u32) {
+    let at: u64 = b.len
+    let cap: u64 = b.data.len()
+    if cap >= 3u64 && at <= cap - 3u64 {
+        store_u24_be(mut b.data, at, v)
+        b.len = at + 3u64
+    } else {
+        let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>())
+        // Keep `b.len <= b.data.len()` across any trap inside `push_u24_be_slow`.
+        b.len = 0u64
+        b.data = push_u24_be_slow(move d, at, v)
+        b.len = at + 3u64
+    }
+}
+
+/// Appends `v`'s four big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.bytes.Bytes.push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v.swap_bytes())
+}
+
+/// Appends `v`'s eight big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.bytes.Bytes.push_u64_be(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v.swap_bytes())
+}
+
+/// Overwrites two big-endian bytes at `at..at + 2` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u16_be(mut b: std.bytes.Bytes, at: u64, v: u16) {
+    b.put_u16_le(at, v.swap_bytes())
+}
+
+/// Overwrites `at..at + 3` with the low 24 bits of `v` in big-endian order, ignoring the high
+/// byte. Traps `bounds_check` past `len` before writing any byte.
+@inline
+pub fn std.bytes.Bytes.put_u24_be(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    if at <= b.len && 3 <= b.len - at {
+        store_u24_be(mut b.data, at, v)
+    } else {
+        let _ = b.data.get(b.data.len())
+    }
+}
+
+@inline
+fn store_u24_be(mut data: buf<u8>, at: u64, v: u32) {
+    data.set(at, (v >> 16).to_u8())
+    std.bytes.store_u16_le(mut data, at + 1, v.to_u16().swap_bytes())
+}
+
+/// Overwrites four big-endian bytes at `at..at + 4` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u32_be(mut b: std.bytes.Bytes, at: u64, v: u32) {
+    b.put_u32_le(at, v.swap_bytes())
+}
+
+/// Overwrites eight big-endian bytes at `at..at + 8` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.put_u64_be(mut b: std.bytes.Bytes, at: u64, v: u64) {
+    b.put_u64_le(at, v.swap_bytes())
+}
+
+/// Copies `xs[from..from + count]` over `b[at..at + count]` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.copy_from_slice(mut b: std.bytes.Bytes, at: u64, xs: [u8], from: u64, count: u64) {
+    if at <= b.len && count <= b.len - at {
+        if count > 0 { b.data.copy_from_slice(at, xs, from, count); }
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Copies `s[from..from + count]` over `b[at..at + count]` within `0..len`, trapping `bounds_check` past `len`.
+@inline
+pub fn std.bytes.Bytes.copy_from_str(mut b: std.bytes.Bytes, at: u64, s: str, from: u64, count: u64) {
+    if at <= b.len && count <= b.len - at {
+        if count > 0 { b.data.copy_from_str(at, s, from, count); }
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Moves `count` bytes from `b[src..src + count]` to `b[dst..dst + count]` within `0..len`
+/// (overlap-safe). Traps `bounds_check` when either range passes `len`; unlike
+/// [[std.buf.copy_within]], it never writes into spare capacity.
+@inline
+pub fn std.bytes.Bytes.copy_within(mut b: std.bytes.Bytes, dst: u64, src: u64, count: u64) {
+    if dst <= b.len && count <= b.len - dst && src <= b.len && count <= b.len - src {
+        if count > 0 { b.data.copy_within(dst, src, count); }
+    } else {
+        let _ = b.data.get(b.data.len());
+    }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_str_range]]: grows `data` by value and copies `count`
+/// bytes of `s` starting at `from` to `base`. Precondition: `base <= data.len()`, `from <= s.len()`,
+/// and `count <= s.len() - from`. Traps `integer_overflow` if `base + count` wraps.
+@cold
+priv fn push_str_range_slow(move data: buf<u8>, base: u64, s: str, from: u64, count: u64) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, base, count);
+    d.copy_from_str(base, s, from, count);
+    d
+}
+
+/// Appends `s[from..from + count]` directly into `b` without allocating an intermediate slice.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_str_range(mut b: std.bytes.Bytes, s: str, from: u64, count: u64) {
+    if count > 0u64 {
+        let base: u64 = b.len;
+        let cap: u64 = b.data.len();
+        if cap >= count && base <= cap - count {
+            b.data.copy_from_str(base, s, from, count);
+            b.len = base + count;
+        } else {
+            let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+            // Keep `b.len <= b.data.len()` across any trap inside `push_str_range_slow`.
+            b.len = 0u64;
+            b.data = push_str_range_slow(move d, base, s, from, count);
+            b.len = base + count;
+        }
+    }
+}
+
+/// Appends an unsigned decimal integer straight into `b`'s spare tail with zero `Arena` or
+/// temporary heap allocation.
+@inline
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_u64(mut b: std.bytes.Bytes, x: u64) {
+    if x < 10u64 {
+        b.push_byte(48u8 + x.to_u8());
+        return
+    }
+    let start: u64 = b.len;
+    let cap: u64 = b.data.len();
+    if cap >= start && cap - start >= 20u64 {
+        let dst: [u8] = b.data.slice_u8_mut(start, start + 20u64);
+        let end: u64 = write_decimal_fit20(mut dst, 0u64, x, true);
+        b.len = start + end;
+        return
+    }
+    let digits: u64 = std.text.decimal_len(x);
+    b.reserve(digits);
+    let end: u64 = start + digits;
+    let dst: [u8] = b.data.slice_u8_mut(start, end);
+    let _: u64 = std.text.write_decimal(mut dst, 0u64, x);
+    b.len = end;
+}
+
+/// Appends a signed decimal integer straight into `b`'s spare tail, including the most negative i64.
+@inline
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_i64(mut b: std.bytes.Bytes, x: i64) {
+    if x >= 0i64 {
+        b.push_u64(x.to_u64());
+        return
+    }
+    let start: u64 = b.len;
+    let cap: u64 = b.data.len();
+    if cap >= start && cap - start >= 21u64 {
+        let dst: [u8] = b.data.slice_u8_mut(start, start + 21u64);
+        let end: u64 = write_i64_fit21(mut dst, 0u64, x);
+        b.len = start + end;
+        return
+    }
+    let digits: u64 = std.text.i64_len(x);
+    b.reserve(digits);
+    let end: u64 = start + digits;
+    let dst: [u8] = b.data.slice_u8_mut(start, end);
+    let _: u64 = std.text.write_i64(mut dst, 0u64, x);
+    b.len = end;
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_bytes]]: grows `data` by value and copies `n` bytes
+/// of `xs` to `base`. Precondition: `base <= data.len()` and `n <= xs.len()`. Traps
+/// `integer_overflow` if `base + n` wraps.
+@cold
+priv fn push_bytes_slow(move data: buf<u8>, base: u64, xs: [u8], n: u64) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, base, n);
+    d.copy_from_slice(base, xs, 0u64, n);
+    d
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    let n: u64 = xs.len;
+    if n > 0u64 {
+        let base: u64 = b.len;
+        let cap: u64 = b.data.len();
+        if cap >= n && base <= cap - n {
+            b.data.copy_from_slice(base, xs, 0u64, n);
+            b.len = base + n;
+        } else {
+            let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+            // Keep `b.len <= b.data.len()` across any trap inside `push_bytes_slow`.
+            b.len = 0u64;
+            b.data = push_bytes_slow(move d, base, xs, n);
+            b.len = base + n;
+        }
+    }
+}
+
+/// Cold fallback for [[std.bytes.Bytes.push_str]]: grows `data` by value and copies `n` bytes
+/// of `s` to `base`. Precondition: `base <= data.len()` and `n <= s.len()`. Traps
+/// `integer_overflow` if `base + n` wraps.
+@cold
+priv fn push_str_slow(move data: buf<u8>, base: u64, s: str, n: u64) -> buf<u8> {
+    let d: buf<u8> = bytes_reserve_slow(move data, base, n);
+    d.copy_from_str(base, s, 0u64, n);
+    d
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_str(mut b: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len;
+    if n > 0u64 {
+        let base: u64 = b.len;
+        let cap: u64 = b.data.len();
+        if cap >= n && base <= cap - n {
+            b.data.copy_from_str(base, s, 0u64, n);
+            b.len = base + n;
+        } else {
+            let d: buf<u8> = std.mem.replace<buf<u8>>(mut b.data, std.buf.new<u8>());
+            // Keep `b.len <= b.data.len()` across any trap inside `push_str_slow`.
+            b.len = 0u64;
+            b.data = push_str_slow(move d, base, s, n);
+            b.len = base + n;
+        }
+    }
+}
+
+/// Appends the UTF-8 encoding of scalar `input` (`1` to `4` bytes) and returns how many bytes that
+/// took. Invalid scalars append U+FFFD, matching `std.text.from_scalar`.
+@overflow(wrap)
+pub fn std.bytes.Bytes.push_scalar(mut b: std.bytes.Bytes, input: u32) -> u64 {
+    if input < 0x80u32 { b.push_byte(input.to_u8()); return 1u64 };
+    let at: u64 = b.len;
+    if input < 0x800u32 {
+        b.reserve(2u64);
+        b.data.set(at, 0xC0u8 | (input >> 6u32).to_u8());
+        b.data.set(at + 1u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        b.len = at + 2u64;
+        2u64
+    } else if input > 0x10FFFFu32 || (input >= 0xD800u32 && input <= 0xDFFFu32) {
+        b.reserve(3u64);
+        b.data.set(at, 0xEFu8);
+        b.data.set(at + 1u64, 0xBFu8);
+        b.data.set(at + 2u64, 0xBDu8);
+        b.len = at + 3u64;
+        3u64
+    } else if input < 0x10000u32 {
+        b.reserve(3u64);
+        b.data.set(at, 0xE0u8 | (input >> 12u32).to_u8());
+        b.data.set(at + 1u64, 0x80u8 | ((input >> 6u32) & 0x3Fu32).to_u8());
+        b.data.set(at + 2u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        b.len = at + 3u64;
+        3u64
+    } else {
+        b.reserve(4u64);
+        b.data.set(at, 0xF0u8 | (input >> 18u32).to_u8());
+        b.data.set(at + 1u64, 0x80u8 | ((input >> 12u32) & 0x3Fu32).to_u8());
+        b.data.set(at + 2u64, 0x80u8 | ((input >> 6u32) & 0x3Fu32).to_u8());
+        b.data.set(at + 3u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        b.len = at + 4u64;
+        4u64
+    }
+}
+
+/// Appends `x` as hex digits in `case`, most significant first, zero-filled to at least
+/// `width` (`width = 0` is the shortest spelling, `0` for zero; high digits never truncate),
+/// straight into the spare tail: the one integer hex writer in std, with no temporary.
+pub fn std.bytes.Bytes.push_hex(mut b: std.bytes.Bytes, x: u64, width: u64, case: std.enc.Case) {
+    let need: u64 = if x == 0 { 1 } else { (67 - x.leading_zeros()) / 4 };
+    let n: u64 = if width > need { width } else { need };
+    b.reserve(n);
+    let at: u64 = b.len;
+    let _dst: [u8] = b.data.slice_u8_mut(at, at + n);
+    for i in 0..n {
+        let shift: u64 = (n - 1 - i) * 4;
+        _dst[i] = if shift >= 64 { 48 } else { std.enc.hex_digit_in(x >> shift, case) };
+    };
+    b.len = at + n;
+}
+
+/// Appends the bytes decoded from hex string `s` (either case) straight into `b`'s unzeroed
+/// spare tail without zero-filling it first. Fails `Malformed { at }` at `s.len` on an odd
+/// length or at the first invalid byte offset, leaving `b.len` unchanged so partial or
+/// uninitialized tail bytes are never exposed.
+pub fn std.bytes.Bytes.push_hex_decoded(mut b: std.bytes.Bytes, s: str) -> u64 fails { std.Malformed } {
+    let slen: u64 = s.len;
+    if (slen & 1u64) != 0u64 { fail std.Malformed { at: slen } }
+    let half: u64 = slen >> 1u64;
+    if half == 0u64 { return 0u64 }
+    b.reserve(half);
+    let at: u64 = b.len;
+    let dst: [u8] = b.data.slice_u8_mut(at, at + half);
+    let n: u64 = std.enc.hex_decode(s, mut dst)?;
+    b.len = at + n;
+    n
+}
+
+/// Writes `b` at `at` if it fits, and moves `at` past it either way, so a writer fills a slice it
+/// sized by counting first: `at > out.len` afterwards means `out` needed `at` bytes.
+pub fn std.bytes.put_byte(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len {
+        out[at] = b;
+    }
+    at = at + 1;
+}
+
+
+/// The exclusive end of the next line, advancing `at` past its `\n`: the line stops before the
+/// `\n` or the end of `src`, and one `\r` just before that is dropped (Go's `ScanLines` rule), so
+/// a last line `"a\r"` reads as `a` like `"a\r\n"`. [[std.bytes.each_line]] calls it;
+/// [[std.text.lines]] (`std/text/ops`) and [[std.text.lines_views]] (`std/text/split`) share this
+/// rule while scanning LF/CR directly, and `std.io` line readers scan buffered chunks via
+/// [[std.bytes.find_byte]]. Start at zero and read while `at < src.len`.
+@inline(always)
+pub fn std.bytes.next_line(src: [u8], mut at: u64) -> u64 requires at < src.len {
+    let start: u64 = at;
+    let nl: u64 = std.bytes.find_byte(src, start, src.len, 10);
+    at = if nl == src.len { nl } else { nl + 1 };
+    if nl > start && src[nl - 1] == 13 { nl - 1 } else { nl }
+}
+
+/// Reads one or more ASCII digits from `at` in radix 2..=36, leaving the cursor at the
+/// first non-digit (or EOF). On malformed input or overflow the cursor is unchanged.
+///
+/// This is the prefix form: it never requires the digits to be the whole slice, so
+/// `parse_u64("80x", 10, mut at)` answers 80 and leaves `at` on the `x` for the caller to
+/// refuse or read next. A whole string that must be a number takes [[std.text.parse_u64]]
+/// (`"80x"` and `""` fail there).
+///
+/// At `radix == 10`: no number of 19 digits or fewer overflows a `u64` (its largest has 20), so
+/// the first 19 digits take a loop with no overflow checks, as fast as a hand-written one under
+/// `--release`; a longer run, and any other radix, goes on in `checked_digits`.
+pub fn std.bytes.parse_u64(src: [u8], radix: u8, mut at: u64) -> u64 fails { std.Malformed, std.Overflow } requires at <= src.len && radix >= 2 && radix <= 36 {
+    let start: u64 = at;
+    let value: u64 = 0;
+    let end: u64 = start;
+    if radix == 10 {
+        let quick: u64 = if src.len - start > 19 { start + 19 } else { src.len };
+        let run: [u8] = src[start..quick];
+        for i in 0..run.len {
+            let d: u8 = run[i].wrapping_sub(48u8);
+            if d > 9u8 { break }
+            value = value.wrapping_mul(10u64).wrapping_add(d.to_u64());
+            end = start + i + 1;
+        }
+    };
+    if (end == start + 19 && end < src.len) || radix != 10 {
+        let to: u64 = digits_end(src, radix, end);
+        value = checked_digits(src, radix, end, to, value)?;
+        end = to;
+    };
+    if end == start { fail std.Malformed { at: start } } else { at = end; value }
+}
+
+/// Reads an optional leading `+` or `-` followed by one or more ASCII digits from `at` in radix
+/// 2..=36, leaving `at` on the first non-digit (or EOF). Values outside `i64.MIN..=i64.MAX`
+/// (including `+9223372036854775808` and `9223372036854775808`) fail `Overflow` instead of
+/// wrapping. On `Malformed` (empty, EOF, lone sign, or non-digit) or `Overflow`, `at` is
+/// unchanged.
+///
+/// This is the prefix form, matching [[std.bytes.parse_u64]]. For a whole decimal `[u8]` slice
+/// that rejects trailing bytes, use [[std.num.parse_i64_bytes]] (or [[std.text.parse_i64]] for
+/// `str`).
+pub fn std.bytes.parse_i64(src: [u8], radix: u8, mut at: u64) -> i64 fails { std.Malformed, std.Overflow } requires at <= src.len && radix >= 2 && radix <= 36 {
+    let start: u64 = at
+    if start == src.len { fail std.Malformed { at: start } }
+    let b0: u8 = src[start]
+    let neg: bool = b0 == '-'
+    let cur: u64 = if neg || b0 == '+' { start + 1u64 } else { start }
+    let mag: u64 = std.bytes.parse_u64(src, radix, mut cur)?
+    let value: i64 = signed_i64_from_mag(mag, neg)?
+    at = cur
+    value
+}
+
+/// Where the run of base-`radix` digits in `src` from `from` ends.
+priv fn digits_end(src: [u8], radix: u8, from: u64) -> u64 requires from <= src.len && radix >= 2 && radix <= 36 {
+    let end: u64 = from;
+    for i in from..src.len {
+        if std.num.digit_value(src[i]) >= radix { break }
+        end = i + 1;
+    }
+    end
+}
+
+/// `value` followed by the base-`radix` digits `src[from..to]`, each multiply and add checked.
+priv fn checked_digits(src: [u8], radix: u8, from: u64, to: u64, value: u64) -> u64 fails { std.Overflow } requires from <= to && to <= src.len && radix >= 2 && radix <= 36 {
+    let acc: u64 = value;
+    for i in from..to {
+        acc = acc.checked_mul(radix.to_u64())?.checked_add(std.num.digit_value(src[i]).to_u64())?;
+    }
+    acc
+}
+
+/// Calls `line(text, mut out)` for each line of `src` as `std.bytes.next_line` reads them: split
+/// at each `\n`, with a `\r` before it dropped, and no empty line after a final `\n` (the lines of
+/// `"a\r\n\nb"` are `a`, an empty line, then `b`). The line body of a `std.os.filter`:
+/// `std.os.filter(|s: [u8], mut o: std.bytes.Bytes| -> () { std.bytes.each_line(s, mut o, f) })`.
+pub fn std.bytes.each_line(src: [u8], mut out: std.bytes.Bytes, line: |[u8], mut std.bytes.Bytes| -> ()) {
+    let n: u64 = src.len;
+    loop (at: u64 = 0) {
+        if at >= n {
+            break
+        } else {
+            let next: u64 = at;
+            let end: u64 = std.bytes.next_line(src, mut next);
+            line(src[at..end], mut out);
+            continue(next)
+        }
+    }
+}
+
+/// What `std.os.filter(body)` would print for stdin `input`, with no I/O: a filter's test is
+/// `std.bytes.filter_str("in", body)? == "out"`. Fails `Malformed` when the output isn't
+/// UTF-8 rather than hiding the bytes; push bytes into a `Bytes` and call `body` directly to
+/// test raw input or output.
+pub fn std.bytes.filter_str(input: str, body: |[u8], mut std.bytes.Bytes| -> ()) -> str fails { std.Malformed } {
+    let raw: [u8] = input;
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256);
+    body(raw, mut out);
+    std.bytes.Bytes.into_str(move out)?
+}
+
+priv fn bytes_slice_ptr_mut(mut s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+priv fn bytes_memmove_raw(dst: u64, doff: u64, src: u64, soff: u64, n: u64) = @intrinsic("rt_memmove");
+
+/// Appends `n` raw bytes starting at `src_addr` onto `b` without zero-filling first (`std`-only).
+@inline
+priv fn std.bytes.Bytes.push_from_raw(mut b: std.bytes.Bytes, src_addr: u64, n: u64) {
+    if n == 0u64 { return };
+    b.reserve(n);
+    let start: u64 = b.len;
+    let tail: [u8] = b.data.slice_u8_mut(start, start + n);
+    bytes_memmove_raw(bytes_slice_ptr_mut(mut tail), 0u64, src_addr, 0u64, n);
+    b.len = start + n
+}
+
+/// Package-internal helper callable from sibling `std/sys/` files (e.g. `io_uring`).
+@inline
+priv fn bytes_push_from_raw(mut b: std.bytes.Bytes, src_addr: u64, n: u64) {
+    b.push_from_raw(src_addr, n)
+}
+
+priv fn std.bytes.Bytes.read_borrowed_range(mut b: std.bytes.Bytes, fd: std.os.BorrowedFd, start: u64, end: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let tail: [u8] = b.data.slice_u8_mut(start, end);
+    let n: u64 = fd.read(mut tail)?;
+    b.len = start + n;
+    n
+}
+
+/// Reads once from borrowed descriptor `fd` straight into `b`'s spare tail, first growing `b` so
+/// at least `min_spare` bytes are free (at least `1` when `min_spare == 0` so a new or full buffer
+/// still issues a non-empty read), and advances `len` over the bytes the kernel wrote (at most
+/// `std.os.IO_MAX`). Returns how many it read; `0` is end of file. Retries `EINTR`; any other
+/// error leaves `b`'s contents and length unchanged (capacity may have grown). Use
+/// [[std.bytes.Bytes.read_from_borrowed_fd_upto]] when you need a strict cap (including `0`) on
+/// bytes read.
+pub fn std.bytes.Bytes.read_from_borrowed_fd(mut b: std.bytes.Bytes, fd: std.os.BorrowedFd, min_spare: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let need: u64 = if min_spare == 0u64 { 1u64 } else { min_spare };
+    b.reserve(need);
+    let start: u64 = b.len;
+    b.read_borrowed_range(fd, start, std.os.io_end(start, b.data.len()))?
+}
+
+/// Reads once from `fd` straight into `b`'s spare tail; owning-descriptor counterpart of
+/// [[std.bytes.Bytes.read_from_borrowed_fd]]. Use [[std.bytes.Bytes.read_from_fd_upto]] when you
+/// need a strict cap (including `0`) on bytes read.
+pub fn std.bytes.Bytes.read_from_fd(mut b: std.bytes.Bytes, fd: std.os.Fd, min_spare: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    b.read_from_borrowed_fd(fd.borrow(), min_spare)?
+}
+
+/// Reads once from borrowed descriptor `fd` straight into `b`'s spare tail, capped at
+/// `min(max_bytes, std.os.IO_MAX)` even when `b` holds more spare capacity, and advances `len`
+/// over the bytes the kernel wrote. When `max_bytes == 0`, returns `0` immediately without
+/// reserving or calling [[std.os.BorrowedFd.read]] (pass `max_bytes > 0` to distinguish a zero cap
+/// from end of file). Otherwise grows `b` so at least `min(max_bytes, std.os.IO_MAX)` bytes are
+/// free (failing `ENOMEM` when `b.len` plus that cap would overflow `u64`), returns how many bytes
+/// it read (`0` is end of file), retries `EINTR`, and leaves `b`'s contents unchanged on any other
+/// error.
+pub fn std.bytes.Bytes.read_from_borrowed_fd_upto(mut b: std.bytes.Bytes, fd: std.os.BorrowedFd, max_bytes: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if max_bytes == 0u64 { return 0u64 };
+    let start: u64 = b.len;
+    let cap: u64 = std.os.io_end(0u64, max_bytes);
+    if std.u64.MAX - start < cap {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    };
+    b.reserve(cap);
+    b.read_borrowed_range(fd, start, start + cap)?
+}
+
+/// Reads once from `fd` straight into `b`'s spare tail, capped at `min(max_bytes, std.os.IO_MAX)`;
+/// owning-descriptor counterpart of [[std.bytes.Bytes.read_from_borrowed_fd_upto]].
+pub fn std.bytes.Bytes.read_from_fd_upto(mut b: std.bytes.Bytes, fd: std.os.Fd, max_bytes: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    b.read_from_borrowed_fd_upto(fd.borrow(), max_bytes)?
+}
+
+/// Validates POSIX target support and `u64` length overflow, then reserves `probe` spare bytes
+/// past `b.len` without zero-filling for a datagram receive, returning the prior length.
+priv fn std.bytes.Bytes.reserve_recv_spare(mut b: std.bytes.Bytes, probe: u64) -> u64 fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    let start: u64 = b.len;
+    if std.u64.MAX - start < probe {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    };
+    b.reserve(probe);
+    start
+}
+
+/// Receives one IPv4 or IPv6 datagram from socket `fd` straight into `b`'s spare tail, first
+/// growing `b` so at least `probe` bytes are free, and advances `len` over exactly the bytes the
+/// kernel wrote (at most `min(probe, std.os.IO_MAX)`; `0` is a valid empty datagram, not EOF).
+/// The tail is never zero-filled first and nothing past the received bytes is published, so a
+/// 40-byte packet costs 40 bytes, not `probe`. Retries `EINTR`; any other error leaves `b`
+/// unchanged. POSIX only: fails `ENOSYS` before reserving on Windows and WASM (see
+/// [[std.os.recv_from_slice]]).
+pub fn std.bytes.Bytes.recv_from_fd(mut b: std.bytes.Bytes, fd: std.os.Fd, probe: u64) -> std.sys.DatagramInfo needs { std.os.Libc } fails { std.os.Errno } {
+    let start: u64 = b.reserve_recv_spare(probe)?;
+    let tail: [u8] = b.data.slice_u8_mut(start, start + probe);
+    let info: std.sys.DatagramInfo = std.os.recv_from_slice(fd, mut tail)?;
+    b.len = start + info.len;
+    info
+}
+
+priv const READ_AT_INIT_CHUNK: u64 = 65_536u64;
+
+/// Computes one bounded `pread` step for [[std.Vec.read_at_loop]]: caps `want` at `chunk`, grows
+/// once when the spare tail is empty or below half a chunk (failing `ENOMEM` if `len + want` would
+/// overflow), and clamps the returned slice length to `std.os.IO_MAX`.
+priv fn std.Vec.read_at_prepare_step(
+    mut v: Vec<u8>,
+    rem: u64,
+    chunk: u64,
+) -> u64 fails { std.os.Errno } {
+    let want: u64 = if rem < chunk { rem } else { chunk }
+    let from: u64 = v.items.len()
+    let cur_cap: u64 = v.cap()
+    let cur_spare: u64 = cur_cap - from
+    let target_cap: u64 = if cur_spare < want && (cur_spare == 0u64 || cur_spare < chunk / 2u64) {
+        if std.u64.MAX - from < want { fail std.os.Errno { code: std.os.ENOMEM } }
+        let need: u64 = from + want
+        v.grow_u8(need)
+        let grown: u64 = v.cap()
+        if grown > need { grown } else { need }
+    } else {
+        cur_cap
+    }
+    let spare: u64 = target_cap - from
+    let cap_step: u64 = if spare < rem { spare } else { rem }
+    std.os.io_end(0u64, cap_step)
+}
+
+/// Rejects `at > MAX_FILE_LEN` with `EINVAL` and clamps `len` to `MAX_FILE_LEN - at`.
+priv fn read_at_clamp_len(at: u64, len: u64) -> u64 fails { std.os.Errno } {
+    if at > std.sys.MAX_FILE_LEN { fail std.os.Errno { code: std.os.EINVAL } }
+    let max_rem = std.sys.MAX_FILE_LEN - at
+    if len < max_rem { len } else { max_rem }
+}
+
+@derive(Copy)
+priv enum ReadAtMode { Host, WindowsOnly }
+
+/// Issues one positional read of up to `step` bytes (`step <= std.os.IO_MAX`) into `v`'s unzeroed
+/// spare tail at `off` (`off <= MAX_FILE_LEN`), retrying `EINTR` in `.Host` mode and truncating
+/// back to the prior length on EOF or error.
+priv fn std.Vec.read_at_step(
+    mut v: Vec<u8>,
+    raw: i32,
+    off: u64,
+    step: u64,
+    mode: ReadAtMode,
+) -> u64 fails { std.os.Errno } {
+    let from: u64 = v.items.len()
+    let end: u64 = from + step
+    grow_u8(mut v.items, from, end)
+    let commit: u64 = from
+    defer v.items.truncate(commit)
+    let n: u64 = {
+        let tail: [u8] = v.items.slice_u8_mut(from, end)
+        let got: u64 = match mode {
+            .Host => pread_fd_once(raw, mut tail, off.to_i64())?,
+            .WindowsOnly => std.rt.win_pread(raw, mut tail, off)?,
+        }
+        if got > tail.len() {
+            let _ = tail[tail.len()]
+        }
+        got
+    }
+    if n > 0u64 {
+        commit = from + n
+    }
+    n
+}
+
+/// Direct-into-spare-tail `pread` loop for already-clamped `cap_len > 0`
+/// (`at + cap_len <= MAX_FILE_LEN`). Reserves at most 65536 bytes initially and grows
+/// geometrically only as bytes arrive, avoiding bounce copies and OOM on huge asks against small
+/// files.
+priv fn std.Vec.read_at_loop(
+    mut v: Vec<u8>,
+    raw: i32,
+    at: u64,
+    cap_len: u64,
+    mode: ReadAtMode,
+) -> u64 fails { std.os.Errno } {
+    let total: u64 = 0u64
+    let chunk: u64 = if cap_len < READ_AT_INIT_CHUNK { cap_len } else { READ_AT_INIT_CHUNK }
+    loop {
+        let rem: u64 = cap_len - total
+        if rem == 0u64 { break total }
+        let step: u64 = v.read_at_prepare_step(rem, chunk)?
+        let n: u64 = v.read_at_step(raw, at + total, step, mode)?
+        if n == 0u64 { break total }
+        total += n
+        if n == step && chunk < std.os.IO_MAX {
+            let doubled: u64 = chunk * 2u64
+            chunk = if doubled > std.os.IO_MAX { std.os.IO_MAX } else { doubled }
+        }
+    }
+}
+
+/// Clamps `(at, len)` once and runs [[std.Vec.read_at_loop]] over `b`'s backing buffer, restoring
+/// `b`'s original `cap()` unless the backing allocation grew or the read filled past it.
+priv fn std.bytes.Bytes.read_at_bridge(
+    mut b: std.bytes.Bytes,
+    raw: i32,
+    at: u64,
+    len: u64,
+    mode: ReadAtMode,
+) -> u64 fails { std.os.Errno } {
+    let cap_len = read_at_clamp_len(at, len)?
+    if cap_len == 0 { return 0 }
+    let orig_cap: u64 = b.cap()
+    let tmp: Vec<u8> = std.mem.replace(mut b, std.bytes.Bytes.new()).into_vec()
+    let orig_raw_cap: u64 = tmp.cap()
+    defer {
+        let done: Vec<u8> = std.mem.replace(mut tmp, Vec.new<u8>())
+        b = std.bytes.Bytes.from_vec_with_cap(move done, orig_cap, orig_raw_cap)
+    }
+    tmp.read_at_loop(raw, at, cap_len, mode)?
+}
+
+/// Appends up to `len` bytes from `raw` at `at` directly into `into`'s spare tail on Windows
+/// (backing `SystemFs.read_at`). Rejects `at > MAX_FILE_LEN` with `EINVAL` and clamps `len` to
+/// `MAX_FILE_LEN - at` before reserving.
+pub fn std.rt.win_read_at_into(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.os.Errno } {
+    into.read_at_bridge(raw, at, len, .WindowsOnly)?
+}
+
+/// Appends up to `len` bytes of the file behind raw descriptor `raw`, starting at file offset
+/// `at`, through `pread`, so it neither uses nor moves the descriptor's own offset. Rejects
+/// `at > MAX_FILE_LEN` with `EINVAL` (even when `len == 0`) on all platforms. Clamps the
+/// range to `MAX_FILE_LEN - at` on all platforms so `at + total` and each read end stay within
+/// `MAX_FILE_LEN` (in particular, `at == MAX_FILE_LEN` with `len > 0` returns `0` immediately
+/// without reserving). Initially reserves up to `min(len, 65536)` bytes when the spare tail is
+/// empty or below half a chunk and grows geometrically only as bytes arrive (pre-reserved
+/// buffers are reused directly up to `std.os.IO_MAX` per call), so a huge `len` against a small
+/// file never commits it. Continues short reads and retries `EINTR`; returns how many it
+/// appended, fewer than `len` only at end of file or the file-limit clamp. Bytes appended before
+/// another error stay in `b`. Worker threads can't hold a `linear` `std.os.Fd`, but they can share
+/// one open file by its raw descriptor and each read their own range of it.
+pub fn std.bytes.Bytes.read_at(mut b: std.bytes.Bytes, raw: i32, at: u64, len: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    b.read_at_bridge(raw, at, len, .Host)?
+}
+
+
+/// Drops the first `count` bytes and keeps the capacity: in O(1) when `count == len` (the usual
+/// case once every request is handled), else by moving the remaining tail to offset `0`. Traps
+/// `bounds_check` past `len`.
+pub fn std.bytes.Bytes.consume(mut b: std.bytes.Bytes, count: u64) {
+    let cur: u64 = b.len;
+    if count > cur {
+        b.data.get(b.data.len());
+        ()
+    } else if count == cur {
+        b.len = 0;
+    } else if count > 0 {
+        let rem: u64 = cur - count;
+        b.data.copy_within(0, count, rem);
+        b.len = rem;
+    }
+}
+
+/// Copies a UTF-8-validated `[u8]` slice into an owned `str` (`std`-only). A non-empty copy is
+/// one heap allocation under `@budget(max_heap_allocs)`; an empty slice is the static "".
+priv fn raw_str_view(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+
+/// Verifies `bytes[idx]` exists and lies in `lo..=hi`, returning it or failing `Malformed` at
+/// `idx` (or `bytes.len`).
+@inline
+priv fn read_utf8_byte(bytes: [u8], idx: u64, lo: u8, hi: u8) -> u8 fails { std.Malformed } {
+    if idx >= bytes.len() {
+        fail std.Malformed { at: bytes.len() }
+    } else {
+        let b: u8 = bytes[idx];
+        if b < lo || b > hi {
+            fail std.Malformed { at: idx }
+        } else {
+            b
+        }
+    }
+}
+
+/// Verifies `bytes[idx]` exists and lies in `lo..=hi`, failing `Malformed` at `idx` (or `bytes.len`).
+@inline
+priv fn check_utf8_byte(bytes: [u8], idx: u64, lo: u8, hi: u8) fails { std.Malformed } {
+    let _ = read_utf8_byte(bytes, idx, lo, hi)?;
+}
+
+/// Inclusive `(lo, hi)` bounds for the second byte of a multi-byte UTF-8 lead `b` (`0xC2..=0xF4`).
+/// The single RFC 3629 special-case table shared by `std.bytes.utf8_step` and `std.text.decode_char`.
+@inline
+priv fn utf8_second_bounds(b: u8) -> (u8, u8) {
+    let lo: u8 = if b == 224u8 { 160u8 } else if b == 240u8 { 144u8 } else { 128u8 };
+    let hi: u8 = if b == 237u8 { 159u8 } else if b == 244u8 { 143u8 } else { 191u8 };
+    (lo, hi)
+}
+
+/// Validates one non-ASCII UTF-8 scalar `b = bytes[i]` (`b >= 128`, `i < bytes.len`), returning
+/// its byte width (`2..=4`). Fast-paths 2-byte leads past [[utf8_second_bounds]].
+@inline
+@overflow(wrap)
+priv fn utf8_step_non_ascii(bytes: [u8], i: u64, b: u8) -> u64 fails { std.Malformed } {
+    if b < 194u8 || b > 244u8 { fail std.Malformed { at: i } };
+    if b < 224u8 {
+        check_utf8_byte(bytes, i + 1u64, 128u8, 191u8)?;
+        return 2u64
+    };
+    let (lo, hi): (u8, u8) = utf8_second_bounds(b);
+    check_utf8_byte(bytes, i + 1u64, lo, hi)?;
+    check_utf8_byte(bytes, i + 2u64, 128u8, 191u8)?;
+    if b >= 240u8 {
+        check_utf8_byte(bytes, i + 3u64, 128u8, 191u8)?;
+        4u64
+    } else {
+        3u64
+    }
+}
+
+/// Validates one UTF-8 scalar starting at `bytes[i]` (`i` in bounds) and returns its byte width
+/// (`1..=4`), refusing a surrogate, an overlong form, a value past U+10FFFF and a cut-off
+/// sequence. The one UTF-8 validator every decoder shares: `std.bytes.validate_utf8`,
+/// `std.bytes.to_str`, `std.text.from_utf8_lossy`, and byte-at-a-time callers.
+pub fn std.bytes.utf8_step(bytes: [u8], i: u64) -> u64 fails { std.Malformed } {
+    let b: u8 = bytes[i];
+    if b < 128u8 { return 1u64 };
+    utf8_step_non_ascii(bytes, i, b)?
+}
+
+/// Rewinds `at` past any trailing incomplete UTF-8 lead (`<= 3` bytes) in `bytes[0..at]`.
+/// Checks lead-byte thresholds only, even for malformed input. Use [[std.bytes.utf8_safe_prefix_len]]
+/// to retain only prefixes that could still form a valid scalar.
+@inline
+pub fn std.bytes.utf8_rewind_incomplete(bytes: [u8], at: u64) -> u64 requires at <= bytes.len {
+    if at >= 1u64 && bytes[at - 1u64] >= 192u8 {
+        at - 1u64
+    } else if at >= 2u64 && bytes[at - 2u64] >= 224u8 {
+        at - 2u64
+    } else if at >= 3u64 && bytes[at - 3u64] >= 240u8 {
+        at - 3u64
+    } else {
+        at
+    }
+}
+
+/// Validates one non-ASCII UTF-8 scalar `b0 = bytes[i]` (`b0 >= 128`, `i < bytes.len`) and
+/// assembles its Unicode scalar without re-indexing `bytes`.
+/// Marked `@inline(always)` with `decode_utf8_at` to keep the cross-shard `--lto=off` chain inlined.
+@inline(always)
+@overflow(wrap)
+priv fn decode_utf8_non_ascii(bytes: [u8], i: u64, b0: u8) -> std.text.Decoded fails { std.Malformed } {
+    if b0 < 194u8 || b0 > 244u8 { fail std.Malformed { at: i } };
+    if b0 < 224u8 {
+        let b1: u8 = read_utf8_byte(bytes, i + 1u64, 128u8, 191u8)?;
+        let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32);
+        return std.text.Decoded { c: std.text.Char(cp), len: 2u64 }
+    };
+    let (lo, hi): (u8, u8) = utf8_second_bounds(b0);
+    let b1: u8 = read_utf8_byte(bytes, i + 1u64, lo, hi)?;
+    let b2: u8 = read_utf8_byte(bytes, i + 2u64, 128u8, 191u8)?;
+    if b0 >= 240u8 {
+        let b3: u8 = read_utf8_byte(bytes, i + 3u64, 128u8, 191u8)?;
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32);
+        std.text.Decoded { c: std.text.Char(cp), len: 4u64 }
+    } else {
+        let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+            | ((b1.to_u32() & 0x3Fu32) << 6u32)
+            | (b2.to_u32() & 0x3Fu32);
+        std.text.Decoded { c: std.text.Char(cp), len: 3u64 }
+    }
+}
+
+/// Validates and decodes one RFC 3629 UTF-8 scalar starting at `bytes[i]`, returning
+/// `std.text.Decoded { c, len }` (`len` in `1..=4`). Shares [[utf8_second_bounds]] and
+/// [[read_utf8_byte]] with [[std.bytes.utf8_step]], failing `std.Malformed { at }` at
+/// `bytes.len` when `i >= bytes.len` or at the first invalid or truncated byte.
+@inline(always)
+@overflow(wrap)
+pub fn std.bytes.decode_utf8_at(bytes: [u8], i: u64) -> std.text.Decoded fails { std.Malformed } {
+    if i >= bytes.len { fail std.Malformed { at: bytes.len } };
+    let b0: u8 = bytes[i];
+    if b0 < 128u8 {
+        return std.text.Decoded { c: std.text.Char(b0.to_u32()), len: 1u64 }
+    };
+    decode_utf8_non_ascii(bytes, i, b0)?
+}
+
+/// Encodes Unicode scalar `cp` as UTF-8 into `dst[at..at + width]` and returns `width` (`1..=4`).
+/// Fails `std.Malformed { at }` when `cp` is a surrogate (`0xD800..=0xDFFF`) or above `0x10FFFF`.
+/// Traps `bounds_check` before writing any byte when `at + width > dst.len`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.encode_utf8_at(mut dst: [u8], at: u64, cp: u32) -> u64 fails { std.Malformed } {
+    if cp < 0x80u32 {
+        dst[at] = cp.to_u8();
+        1u64
+    } else if cp < 0x800u32 {
+        if at > dst.len || dst.len - at < 2u64 { let _ = dst[dst.len]; };
+        dst[at] = 0xC0u8 | (cp >> 6u32).to_u8();
+        dst[at + 1u64] = 0x80u8 | (cp & 0x3Fu32).to_u8();
+        2u64
+    } else if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail std.Malformed { at }
+    } else if cp < 0x10000u32 {
+        if at > dst.len || dst.len - at < 3u64 { let _ = dst[dst.len]; };
+        dst[at] = 0xE0u8 | (cp >> 12u32).to_u8();
+        dst[at + 1u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8();
+        dst[at + 2u64] = 0x80u8 | (cp & 0x3Fu32).to_u8();
+        3u64
+    } else {
+        if at > dst.len || dst.len - at < 4u64 { let _ = dst[dst.len]; };
+        dst[at] = 0xF0u8 | (cp >> 18u32).to_u8();
+        dst[at + 1u64] = 0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8();
+        dst[at + 2u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8();
+        dst[at + 3u64] = 0x80u8 | (cp & 0x3Fu32).to_u8();
+        4u64
+    }
+}
+
+/// Longest prefix length at or before `min(at, bytes.len)` that does not end with a valid proper
+/// prefix (1 to 3 bytes) of an RFC 3629 multi-byte UTF-8 scalar, reusing [[utf8_second_bounds]].
+/// Returns `min(at, bytes.len)` immediately on trailing ASCII, complete sequences, and bytes that
+/// cannot begin a valid scalar (invalid leads `0xC0..=0xC1`/`0xF5..=0xFF`, lone continuations,
+/// overlongs, UTF-16 surrogates, and `> U+10FFFF` prefixes), so streaming decoders never stall.
+@inline
+@overflow(wrap)
+pub fn std.bytes.utf8_safe_prefix_len(bytes: [u8], at: u64) -> u64 {
+    let lim: u64 = if at < bytes.len { at } else { bytes.len };
+    if lim == 0u64 { return 0u64 };
+    let b1: u8 = bytes[lim - 1u64];
+    if b1 < 128u8 { return lim };
+    if b1 >= 194u8 && b1 <= 244u8 { return lim - 1u64 };
+    if (b1 & 192u8) != 128u8 || lim < 2u64 { return lim };
+    let b2: u8 = bytes[lim - 2u64];
+    if (b2 & 192u8) != 128u8 {
+        if b2 >= 224u8 && b2 <= 244u8 {
+            let (lo, hi): (u8, u8) = utf8_second_bounds(b2);
+            if b1 >= lo && b1 <= hi { return lim - 2u64 };
+        };
+        return lim
+    };
+    if lim < 3u64 { return lim };
+    let b3: u8 = bytes[lim - 3u64];
+    if b3 >= 240u8 && b3 <= 244u8 {
+        let (lo, hi): (u8, u8) = utf8_second_bounds(b3);
+        if b2 >= lo && b2 <= hi { return lim - 3u64 };
+    };
+    lim
+}
+
+/// Advances `start` past the longest pure-ASCII prefix in `d[start..d.len]`, returning the
+/// offset of the first byte `>= 128` (or `d.len` when every remaining byte is ASCII): the
+/// range `d[start..d.len]` handed to [[std.bytes.find_non_ascii]], so UTF-8 validation and
+/// lossy decoding share that one SIMD kernel instead of a second scan.
+@inline
+priv fn ascii_prefix_end(d: [u8], start: u64) -> u64 requires start <= d.len {
+    std.bytes.find_non_ascii(d, start, d.len)
+}
+
+/// Straight-line ASCII check for `bytes.len <= 64` using overlapping 32/16/8/4-byte loads and a
+/// branchless 1..3-byte probe (no loops; 32-byte loads execute only on `33..=64` bytes).
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_short(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len;
+    if n == 0u64 { return true };
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let w: u64 = std.bytes.load_u64_le(bytes, 0u64) | std.bytes.load_u64_le(bytes, n - 8u64);
+            return (w & 0x8080_8080_8080_8080u64) == 0u64
+        };
+        if n <= 32u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(bytes, 0u64) | std.simd.u8x16.load(bytes, n - 16u64);
+            return (v >= 128u8).bitmask() == 0u32
+        };
+        if n >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bytes, 0u64) | std.simd.u8x32.load(bytes, n - 32u64);
+            return (v >= 128u8).bitmask() == 0u32
+        };
+    };
+    if n >= 4u64 {
+        let w: u32 = std.bytes.load_u32_le(bytes, 0u64) | std.bytes.load_u32_le(bytes, n - 4u64);
+        return (w & 0x8080_8080u32) == 0u32
+    };
+    (bytes[0u64] | bytes[n >> 1u64] | bytes[n - 1u64]) < 128u8
+}
+
+/// Leaf ASCII prefix scanner for `bytes.len >= 64`, returning `bytes.len` when every byte is
+/// ASCII or an offset `at <= first_non_ascii` (with `at == 0` or `at >= 64`).
+@overflow(wrap)
+priv fn skip_ascii_ge64(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len;
+    if n < 64u64 { return 0u64 };
+    if n <= 128u64 {
+        let a: simd<u8, 32> = std.simd.u8x32.load(bytes, 0u64) | std.simd.u8x32.load(bytes, 32u64);
+        let b: simd<u8, 32> = std.simd.u8x32.load(bytes, n - 64u64) | std.simd.u8x32.load(bytes, n - 32u64);
+        if ((a | b) >= 128u8).bitmask() == 0u32 { return n };
+        return if (a >= 128u8).bitmask() == 0u32 { 64u64 } else { 0u64 }
+    };
+    let at: u64 = 0u64;
+    if n >= 256u64 {
+        let lim256: u64 = n - 256u64;
+        while at <= lim256 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, at) | std.simd.u8x32.load(bytes, at + 32u64);
+            let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 64u64) | std.simd.u8x32.load(bytes, at + 96u64);
+            let v2: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 128u64) | std.simd.u8x32.load(bytes, at + 160u64);
+            let v3: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 192u64) | std.simd.u8x32.load(bytes, at + 224u64);
+            if (((v0 | v1) | (v2 | v3)) >= 128u8).bitmask() != 0u32 { break };
+            at += 256u64;
+        };
+    };
+    let lim64: u64 = n - 64u64;
+    while at <= lim64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, at) | std.simd.u8x32.load(bytes, at + 32u64);
+        if (v >= 128u8).bitmask() != 0u32 { return at };
+        at += 64u64;
+    };
+    if at < n {
+        let t: simd<u8, 32> = std.simd.u8x32.load(bytes, n - 64u64) | std.simd.u8x32.load(bytes, n - 32u64);
+        if (t >= 128u8).bitmask() != 0u32 { return at };
+    };
+    n
+}
+
+/// Whether every byte of `d` is ASCII (under 128), without allocating or copying: no byte
+/// at or above `128` in the whole view.
+@inline
+pub fn std.bytes.is_ascii(d: [u8]) -> bool {
+    if d.len <= 64u64 { is_ascii_short(d) } else { skip_ascii_ge64(d) == d.len }
+}
+
+/// Keiser-Lemire nibble tables for [[validate_utf8_slow]], each repeated per 16-byte lane.
+/// A pair `(prev, cur)` of adjacent bytes is malformed when the three lookups share a bit:
+/// `0x01` lead then non-continuation, `0x02` ASCII then continuation, `0x04` overlong 3-byte,
+/// `0x08` past U+10FFFF, `0x10` surrogate, `0x20` overlong 2-byte, `0x40` overlong 4-byte (and
+/// past U+10FFFF after an `F5..FF` lead), `0x80` continuation then continuation (legal only as
+/// a third or fourth byte).
+priv const UTF8_PREV_HI: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x21u8, 0x01u8, 0x15u8, 0x49u8,
+]);
+priv const UTF8_PREV_LO: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0xe7u8, 0xa3u8, 0x83u8, 0x83u8, 0x8bu8, 0xcbu8, 0xcbu8, 0xcbu8,
+    0xcbu8, 0xcbu8, 0xcbu8, 0xcbu8, 0xcbu8, 0xdbu8, 0xcbu8, 0xcbu8,
+]);
+priv const UTF8_CUR_HI: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+    0xe6u8, 0xaeu8, 0xbau8, 0xbau8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
+]);
+
+/// Most bytes [[validate_utf8_slow]] checks as one run of 64-byte blocks before it tests the
+/// run for an error and probes for ASCII again.
+priv const UTF8_RUN_MAX: u64 = 65536u64;
+
+/// Validates that `bytes` is well-formed UTF-8 without allocating or copying, failing with
+/// `Malformed { at }` at the first invalid byte (matching `std.bytes.utf8_step`).
+///
+/// Short pure-ASCII inputs (`<= 64` bytes) return inline via [[is_ascii_short]]. Longer or
+/// non-ASCII inputs delegate to [[validate_utf8_slow]], which skips pure-ASCII prefixes via
+/// [[skip_ascii_ge64]] and checks multi-byte runs with the Keiser-Lemire lookup algorithm.
+@overflow(wrap)
+@inline
+pub fn std.bytes.validate_utf8(bytes: [u8]) fails { std.Malformed } {
+    if bytes.len <= 64u64 && is_ascii_short(bytes) { return };
+    validate_utf8_slow(bytes)?
+}
+
+/// Cold leaf entry for [[std.bytes.validate_utf8]]: returns without saving callee-saved state on
+/// pure-ASCII inputs `> 64` bytes via [[skip_ascii_ge64]], forwarding non-ASCII inputs with their
+/// already-verified ASCII prefix offset to [[validate_utf8_nonascii]].
+@cold
+priv fn validate_utf8_slow(bytes: [u8]) fails { std.Malformed } {
+    let n: u64 = bytes.len;
+    let at: u64 = if n > 64u64 && bytes[0u64] < 128u8 {
+        skip_ascii_ge64(bytes)
+    } else {
+        0u64
+    };
+    if at == n { return };
+    validate_utf8_nonascii(bytes, at)?
+}
+
+/// Keiser-Lemire error-bit evaluation for one 32-byte chunk `c` and its three preceding bytes
+/// `p1..p3`, kept register-only so every caller keeps its own proven bounds-check-free loads.
+/// Bit `0x80` of the two `sat_sub`s marks 3/4-byte leads two back and 4-byte leads three back
+/// (XOR is valid because two leads in a row are already flagged as `0x01` in `pair`).
+@inline(always)
+@overflow(wrap)
+priv fn kl_eval32(
+    p3: simd<u8, 32>,
+    p2: simd<u8, 32>,
+    p1: simd<u8, 32>,
+    c: simd<u8, 32>,
+    prev_hi: simd<u8, 32>,
+    prev_lo: simd<u8, 32>,
+    cur_hi: simd<u8, 32>,
+    nib: simd<u8, 32>,
+    sh4: simd<u8, 32>,
+    lead3: simd<u8, 32>,
+    lead4: simd<u8, 32>,
+) -> (simd<u8, 32>, simd<u8, 32>) {
+    let pair: simd<u8, 32> = std.simd.u8x32.swizzle(prev_hi, p1 >> sh4)
+        & std.simd.u8x32.swizzle(prev_lo, p1 & nib)
+        & std.simd.u8x32.swizzle(cur_hi, c >> sh4);
+    let cont: simd<u8, 32> = pair ^ std.simd.u8x32.sat_sub(p2, lead3)
+        ^ std.simd.u8x32.sat_sub(p3, lead4);
+    (pair, cont)
+}
+
+/// Reduces accumulated Keiser-Lemire `(pairs, conts)` vectors to whether all checked lanes are valid.
+@inline(always)
+priv fn kl_is_valid(pairs: simd<u8, 32>, conts: simd<u8, 32>) -> bool {
+    let bad: simd<u8, 32> = (pairs & std.simd.u8x32.splat(127u8))
+        | (conts & std.simd.u8x32.splat(128u8));
+    (bad != 0u8).bitmask() == 0u32
+}
+
+/// Pinpoints the first byte `>= 128` at or after `at0` within a short window (`<= 64` bytes) via
+/// inline 32-byte SIMD and 8-byte SWAR probes without a cross-shard call to `find_non_ascii`.
+@inline(always)
+@overflow(wrap)
+priv fn find_non_ascii_near(bytes: [u8], at0: u64) -> u64 {
+    let n: u64 = bytes.len;
+    let at: u64 = at0;
+    if n >= 32u64 && at <= n - 32u64 {
+        let m: u32 = (std.simd.u8x32.load(bytes, at) >= 128u8).bitmask();
+        if m != 0u32 { return at + m.trailing_zeros().to_u64() };
+        at += 32u64;
+        if at <= n - 32u64 {
+            let m2: u32 = (std.simd.u8x32.load(bytes, at) >= 128u8).bitmask();
+            if m2 != 0u32 { return at + m2.trailing_zeros().to_u64() };
+            at += 32u64;
+        };
+    };
+    while n >= 8u64 && at <= n - 8u64 {
+        let h: u64 = std.bytes.load_u64_le(bytes, at) & 0x8080_8080_8080_8080u64;
+        if h != 0u64 { return at + (h.trailing_zeros() >> 3u64) };
+        at += 8u64;
+    };
+    while at < n && bytes[at] < 128u8 { at += 1u64; };
+    at
+}
+
+/// Keiser-Lemire and scalar validator for [[std.bytes.validate_utf8]] starting from a verified
+/// pure-ASCII prefix `bytes[0..at0]`. Pinpoints and validates the first non-ASCII scalar inline
+/// (catching single-error inputs and trailing multi-byte strings without vector setup), then
+/// covers remaining `35..=66`-byte inputs with two overlapping 32-byte blocks and `>= 67`-byte
+/// inputs with doubling 64-byte runs (up to [[UTF8_RUN_MAX]]).
+@overflow(wrap)
+priv fn validate_utf8_nonascii(bytes: [u8], at0: u64) fails { std.Malformed } {
+    let n: u64 = bytes.len;
+    let at: u64 = if at0 < n && bytes[at0] < 128u8 {
+        find_non_ascii_near(bytes, at0)
+    } else {
+        at0
+    };
+    if at >= n { return };
+    at += utf8_step_non_ascii(bytes, at, bytes[at])?;
+    if at == n { return };
+    if n >= 35u64 && n - at >= 16u64 {
+        while at < 3u64 {
+            let b: u8 = bytes[at];
+            if b < 128u8 { at += 1u64; } else { at += utf8_step_non_ascii(bytes, at, b)?; };
+        };
+        let prev_hi: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_PREV_HI);
+        let prev_lo: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_PREV_LO);
+        let cur_hi: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_CUR_HI);
+        let nib: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+        let lead3: simd<u8, 32> = std.simd.u8x32.splat(96u8);
+        let lead4: simd<u8, 32> = std.simd.u8x32.splat(112u8);
+        if n < 67u64 {
+            let b1: u64 = n - 32u64;
+            let b0: u64 = if at + 32u64 <= n { at } else { b1 };
+            let w0: [u8] = bytes[b0 - 3u64..b0 + 32u64];
+            let w1: [u8] = bytes[b1 - 3u64..b1 + 32u64];
+            if w0.len >= 35u64 && w1.len >= 35u64 {
+                let (p0, c0) = kl_eval32(
+                    std.simd.u8x32.load(w0, 0u64), std.simd.u8x32.load(w0, 1u64),
+                    std.simd.u8x32.load(w0, 2u64), std.simd.u8x32.load(w0, 3u64),
+                    prev_hi, prev_lo, cur_hi, nib, sh4, lead3, lead4,
+                );
+                let (p1, c1) = kl_eval32(
+                    std.simd.u8x32.load(w1, 0u64), std.simd.u8x32.load(w1, 1u64),
+                    std.simd.u8x32.load(w1, 2u64), std.simd.u8x32.load(w1, 3u64),
+                    prev_hi, prev_lo, cur_hi, nib, sh4, lead3, lead4,
+                );
+                if kl_is_valid(p0 | p1, c0 | c1) { at = n; };
+            };
+        } else {
+            let run: u64 = 64u64;
+            while at < n {
+                let blk: u64 = if n - at >= 64u64 { at } else { n - 64u64 };
+                let b0: simd<u8, 32> = std.simd.u8x32.load(bytes, blk);
+                let b1: simd<u8, 32> = std.simd.u8x32.load(bytes, blk + 32u64);
+                if ((b0 | b1) >= 128u8).bitmask() != 0u32 {
+                    let room: u64 = (n - blk) & ~63u64;
+                    let take: u64 = if run < room { run } else { room };
+                    let pairs: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+                    let conts: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+                    // `w[j + 3]` is `bytes[blk + j]`: each block finds its three bytes back in `w`.
+                    let w: [u8] = bytes[blk - 3u64..blk + take];
+                    if w.len >= 67u64 {
+                        let last: u64 = w.len - 67u64;
+                        let j: u64 = 0u64;
+                        while j <= last {
+                            let (pair0, cont0) = kl_eval32(
+                                std.simd.u8x32.load(w, j), std.simd.u8x32.load(w, j + 1u64),
+                                std.simd.u8x32.load(w, j + 2u64), std.simd.u8x32.load(w, j + 3u64),
+                                prev_hi, prev_lo, cur_hi, nib, sh4, lead3, lead4,
+                            );
+                            let (pair1, cont1) = kl_eval32(
+                                std.simd.u8x32.load(w, j + 32u64), std.simd.u8x32.load(w, j + 33u64),
+                                std.simd.u8x32.load(w, j + 34u64), std.simd.u8x32.load(w, j + 35u64),
+                                prev_hi, prev_lo, cur_hi, nib, sh4, lead3, lead4,
+                            );
+                            pairs = pairs | (pair0 | pair1);
+                            conts = conts | (cont0 | cont1);
+                            j += 64u64;
+                        };
+                    };
+                    if !kl_is_valid(pairs, conts) { break };
+                    at = blk + take;
+                    if run < UTF8_RUN_MAX { run += run; };
+                } else {
+                    if std.bytes.utf8_rewind_incomplete(bytes, at) != at { break };
+                    if blk + 64u64 == n { return };
+                    at = std.bytes.find_non_ascii(bytes, blk + 64u64, n);
+                    if at == n { return };
+                    run = 64u64;
+                };
+            };
+        };
+        at = std.bytes.utf8_rewind_incomplete(bytes, at);
+    };
+    while at < n {
+        let b: u8 = bytes[at];
+        if b < 128u8 {
+            if n - at >= 67u64 {
+                at = ascii_prefix_end(bytes, at + 1u64);
+            } else {
+                at += 1u64;
+            };
+        } else {
+            at += utf8_step_non_ascii(bytes, at, b)?;
+        };
+    }
+}
+
+/// Whether `bytes` is well-formed UTF-8, without allocating or copying. Call
+/// `std.bytes.validate_utf8` when you need the byte offset of the first invalid byte.
+@inline
+pub fn std.bytes.is_valid_utf8(bytes: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(bytes)?;
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Whether `bytes[from..to]` is well-formed UTF-8, without allocating or copying.
+///
+/// When `from..to` is preceded by three ASCII bytes (`from >= 3`) and followed by an ASCII byte at
+/// `bytes[to]` with at least 32 readable bytes (`to <= bytes.len - 32`), validates 32-byte chunks
+/// directly in `bytes` via [[kl_eval32]] until `bytes[to]` is covered (reading at most 31 bytes
+/// past `to`). On any edge window or nonzero error lane (including invalid bytes in the lookahead),
+/// falls back to [[std.bytes.is_valid_utf8]] on `bytes[from..to]`.
+@overflow(wrap)
+pub fn std.bytes.is_valid_utf8_range(bytes: [u8], from: u64, to: u64) -> bool
+    requires from <= to && to <= bytes.len
+{
+    let n: u64 = bytes.len;
+    if from >= 3u64 && from < to && n >= 32u64 && to <= n - 32u64 && bytes[to] < 128u8
+        && (std.bytes.load_u32_le(bytes, from - 3u64) & 0x0080_8080u32) == 0u32
+    {
+        let prev_hi: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_PREV_HI);
+        let prev_lo: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_PREV_LO);
+        let cur_hi: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_CUR_HI);
+        let nib: simd<u8, 32> = std.simd.u8x32.splat(15u8);
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8);
+        let lead3: simd<u8, 32> = std.simd.u8x32.splat(96u8);
+        let lead4: simd<u8, 32> = std.simd.u8x32.splat(112u8);
+        let pairs: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+        let conts: simd<u8, 32> = std.simd.u8x32.splat(0u8);
+        let p: u64 = from;
+        // Stop once `p > to` so ASCII `bytes[to]` closes and checks any trailing multi-byte lead.
+        // `to <= n - 32` keeps `p - 3..p + 32` in bounds and `p += 32` non-wrapping for any slice.
+        while p <= to {
+            let (pair, cont) = kl_eval32(
+                std.simd.u8x32.load(bytes, p - 3u64), std.simd.u8x32.load(bytes, p - 2u64),
+                std.simd.u8x32.load(bytes, p - 1u64), std.simd.u8x32.load(bytes, p),
+                prev_hi, prev_lo, cur_hi, nib, sh4, lead3, lead4,
+            );
+            pairs = pairs | pair;
+            conts = conts | cont;
+            p += 32u64;
+        };
+        if kl_is_valid(pairs, conts) { return true };
+    };
+    std.bytes.is_valid_utf8(bytes[from..to])
+}
+
+/// Validates `bytes` as UTF-8 and copies them into a fresh owned `str` (via
+/// `str_from_utf8_unchecked`), or fails with `Malformed { at }` at the first invalid byte. Call
+/// `std.bytes.validate_utf8` or `std.bytes.is_valid_utf8` to validate without allocating or copying.
+@inline
+pub fn std.bytes.to_str(bytes: [u8]) -> str fails { std.Malformed } {
+    std.bytes.validate_utf8(bytes)?;
+    raw_str_view(bytes)
+}
+
+@cold
+priv fn to_str_ascii_slow(bytes: [u8]) -> str fails { std.Malformed } {
+    let at: u64 = if bytes.len > 64u64 { skip_ascii_ge64(bytes) } else { 0u64 };
+    if at < bytes.len {
+        fail std.Malformed { at: std.bytes.find_non_ascii(bytes, at, bytes.len) }
+    };
+    raw_str_view(bytes)
+}
+
+/// Copies `bytes` into an owned `str` when every byte is ASCII, failing `Malformed { at }` at
+/// the first byte `>= 128`. Short pure-ASCII inputs (`<= 64` bytes) return inline via
+/// [[is_ascii_short]]; longer or non-ASCII inputs go through [[to_str_ascii_slow]].
+@inline
+pub fn std.bytes.to_str_ascii(bytes: [u8]) -> str fails { std.Malformed } {
+    if bytes.len <= 64u64 && is_ascii_short(bytes) {
+        return raw_str_view(bytes)
+    };
+    to_str_ascii_slow(bytes)?
+}
+
+
+/// Word loads and scans for SWAR parsing: eight bytes
+/// tested per step in a plain `u64`, with bounds checks the checker proves away in the loops.
+///
+/// The four bytes `at..at + 4` of `bytes` as a little-endian `u32`, at any alignment. Traps
+/// `bounds_check` when they run past `bytes.len`; the check is dropped where the checker knows
+/// `at + 4 <= bytes.len`.
+pub fn std.bytes.load_u32_le(bytes: [u8], at: u64) -> u32 = @intrinsic("load_u32_le");
+
+/// The eight bytes `at..at + 8` of `bytes` as a little-endian `u64`, at any alignment. Traps
+/// `bounds_check` when they run past `bytes.len`; the check is dropped where the checker knows
+/// `at + 8 <= bytes.len`.
+pub fn std.bytes.load_u64_le(bytes: [u8], at: u64) -> u64 = @intrinsic("load_u64_le");
+
+/// The word stores those loads pair with: `b` takes `v`'s two, four or eight bytes at `at`,
+/// least significant first, in one unaligned store. `b`'s length is its capacity, so a caller
+/// reserves the word once and the store lands in the spare tail.
+pub fn std.bytes.store_u16_le(mut b: buf<u8>, at: u64, v: u16) = @intrinsic("store_u16_le");
+pub fn std.bytes.store_u32_le(mut b: buf<u8>, at: u64, v: u32) = @intrinsic("store_u32_le");
+pub fn std.bytes.store_u64_le(mut b: buf<u8>, at: u64, v: u64) = @intrinsic("store_u64_le");
+/// Stores `v` in big-endian byte order at `b[at..at + 2]`, trapping `bounds_check` past `b.len()`.
+@inline
+pub fn std.bytes.store_u16_be(mut b: buf<u8>, at: u64, v: u16) {
+    std.bytes.store_u16_le(mut b, at, v.swap_bytes())
+}
+/// Stores `v` in big-endian byte order at `b[at..at + 4]`, trapping `bounds_check` past `b.len()`.
+@inline
+pub fn std.bytes.store_u32_be(mut b: buf<u8>, at: u64, v: u32) {
+    std.bytes.store_u32_le(mut b, at, v.swap_bytes())
+}
+/// Stores `v` in big-endian byte order at `b[at..at + 8]`, trapping `bounds_check` past `b.len()`.
+@inline
+pub fn std.bytes.store_u64_be(mut b: buf<u8>, at: u64, v: u64) {
+    std.bytes.store_u64_le(mut b, at, v.swap_bytes())
+}
+
+/// The two bytes `at..at + 2` as a little-endian `u16`, at any alignment. Traps `bounds_check`
+/// past `bytes.len`; a single overflow-safe length check covers both bytes and matches `load_u32_le`.
+@inline(always)
+pub fn std.bytes.load_u16_le(bytes: [u8], at: u64) -> u16 {
+    let n: u64 = bytes.len
+    if n >= 2u64 && at <= n - 2u64 {
+        bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+    } else {
+        let _ = bytes[n]
+        0u16
+    }
+}
+
+/// The two bytes `at..at + 2` as a big-endian `u16`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_u16_be(bytes: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, at).swap_bytes()
+}
+
+/// The three bytes `at..at + 3` as a zero-extended little-endian `u32`. Reads exactly three
+/// bytes, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_u24_le(bytes: [u8], at: u64) -> u32 {
+    let lo = std.bytes.load_u16_le(bytes, at).to_u32()
+    lo | (bytes[at + 2].to_u32() << 16)
+}
+
+/// The three bytes `at..at + 3` as a zero-extended big-endian `u32`. Reads exactly three
+/// bytes, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_u24_be(bytes: [u8], at: u64) -> u32 {
+    let hi = std.bytes.load_u16_be(bytes, at).to_u32()
+    (hi << 8) | bytes[at + 2].to_u32()
+}
+
+/// The four bytes `at..at + 4` as a big-endian `u32`, at any alignment. Traps `bounds_check`
+/// when they run past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_u32_be(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at).swap_bytes()
+}
+
+/// The eight bytes `at..at + 8` of `bytes` as a big-endian `u64`, at any alignment: the same
+/// load as `load_u64_le`, byte-reversed. Traps `bounds_check` when they run past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_u64_be(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at).swap_bytes()
+}
+
+/// The two bytes `at..at + 2` as a two's-complement little-endian `i16`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i16_le(bytes: [u8], at: u64) -> i16 {
+    std.bytes.load_u16_le(bytes, at).to_i16()
+}
+
+/// The two bytes `at..at + 2` as a two's-complement big-endian `i16`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i16_be(bytes: [u8], at: u64) -> i16 {
+    std.bytes.load_u16_be(bytes, at).to_i16()
+}
+
+/// The three bytes `at..at + 3` as a sign-extended two's-complement little-endian `i32`. Reads
+/// exactly three bytes, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i24_le(bytes: [u8], at: u64) -> i32 {
+    (std.bytes.load_u24_le(bytes, at) << 8u32).to_i32() >> 8i32
+}
+
+/// The three bytes `at..at + 3` as a sign-extended two's-complement big-endian `i32`. Reads
+/// exactly three bytes, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i24_be(bytes: [u8], at: u64) -> i32 {
+    (std.bytes.load_u24_be(bytes, at) << 8u32).to_i32() >> 8i32
+}
+
+/// The four bytes `at..at + 4` as a two's-complement little-endian `i32`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i32_le(bytes: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_le(bytes, at).to_i32()
+}
+
+/// The four bytes `at..at + 4` as a two's-complement big-endian `i32`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i32_be(bytes: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_be(bytes, at).to_i32()
+}
+
+/// The eight bytes `at..at + 8` as a two's-complement little-endian `i64`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i64_le(bytes: [u8], at: u64) -> i64 {
+    std.bytes.load_u64_le(bytes, at).to_i64()
+}
+
+/// The eight bytes `at..at + 8` as a two's-complement big-endian `i64`, trapping `bounds_check` past `bytes.len`.
+@inline(always)
+pub fn std.bytes.load_i64_be(bytes: [u8], at: u64) -> i64 {
+    std.bytes.load_u64_be(bytes, at).to_i64()
+}
+
+/// Out-of-line equality fallback for [[std.bytes.eq]] on slices longer than 64 bytes. Marked
+/// `@inline(never)` so callers and short-slice helpers stay frameless and tail-call it instead of
+/// inlining a non-tail `common_prefix_len_long` call.
+@inline(never)
+priv fn eq_long(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && common_prefix_len_long(a, b) == a.len()
+}
+
+/// Branchless equality for `0..=3`-byte slices; returns `false` on length mismatch or `>= 4` bytes.
+/// Kept as a separate small `@inline` helper so it stays within the cross-shard Tier-1 leaf ceiling
+/// while keeping [[std.bytes.eq]] within the Tier-2 single-site ceiling.
+@inline
+@overflow(wrap)
+priv fn eq_lt4(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    let mlen: u64 = b.len()
+    if n == mlen && n > 0u64 && n < 4u64 {
+        let mid = n >> 1u64
+        let last = n - 1u64
+        ((a[0u64] ^ b[0u64]) | (a[mid] ^ b[mid]) | (a[last] ^ b[last])) == 0u8
+    } else {
+        (n | mlen) == 0u64
+    }
+}
+
+/// Overlapping 16-byte SIMD equality for `16..=32`-byte slices; total for all inputs, forwarding
+/// other lengths to `eq_long`. Kept within the cross-shard Tier-1 leaf ceiling.
+@inline
+@overflow(wrap)
+priv fn eq_16_32(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n == b.len() && n >= 16u64 && n <= 32u64 {
+        let t = n - 16u64
+        let d: simd<u8, 16> = (std.simd.u8x16.load(a, 0u64) ^ std.simd.u8x16.load(b, 0u64))
+            | (std.simd.u8x16.load(a, t) ^ std.simd.u8x16.load(b, t))
+        (d != 0u8).bitmask() == 0u32
+    } else {
+        eq_long(a, b)
+    }
+}
+
+/// Overlapping 32-byte SIMD equality for `32..=64`-byte slices; total for all inputs, forwarding
+/// other lengths to `eq_long`. Kept within the cross-shard Tier-1 leaf ceiling so constant-length
+/// `33..=64`-byte calls fold to inline vector loads without a call.
+@inline
+@overflow(wrap)
+priv fn eq_gt32(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n == b.len() && n >= 32u64 && n <= 64u64 {
+        let t = n - 32u64
+        let d: simd<u8, 32> = (std.simd.u8x32.load(a, 0u64) ^ std.simd.u8x32.load(b, 0u64))
+            | (std.simd.u8x32.load(a, t) ^ std.simd.u8x32.load(b, t))
+        (d != 0u8).bitmask() == 0u32
+    } else {
+        eq_long(a, b)
+    }
+}
+
+/// Whether `a` and `b` hold the same bytes: checks lengths first, compares `0..=64` bytes with
+/// overlapping scalar and SIMD loads, and forwards longer pairs out of line to `eq_long`.
+@inline
+@overflow(wrap)
+pub fn std.bytes.eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        false
+    } else if n <= 16u64 {
+        if n >= 8u64 {
+            let t = n - 8u64
+            ((std.bytes.load_u64_le(a, 0u64) ^ std.bytes.load_u64_le(b, 0u64))
+                | (std.bytes.load_u64_le(a, t) ^ std.bytes.load_u64_le(b, t))) == 0u64
+        } else if n >= 4u64 {
+            let t = n - 4u64
+            ((std.bytes.load_u32_le(a, 0u64) ^ std.bytes.load_u32_le(b, 0u64))
+                | (std.bytes.load_u32_le(a, t) ^ std.bytes.load_u32_le(b, t))) == 0u32
+        } else {
+            eq_lt4(a, b)
+        }
+    } else if n <= 32u64 {
+        eq_16_32(a, b)
+    } else {
+        eq_gt32(a, b)
+    }
+}
+
+/// Whether `d` begins with `prefix`. An empty prefix matches every slice.
+@inline
+pub fn std.bytes.starts_with(d: [u8], prefix: [u8]) -> bool {
+    prefix.len() <= d.len() && std.bytes.eq(d[0..prefix.len()], prefix)
+}
+
+/// Whether `d` ends with `suffix`. An empty suffix matches every slice.
+@inline
+pub fn std.bytes.ends_with(d: [u8], suffix: [u8]) -> bool {
+    suffix.len() <= d.len() && std.bytes.eq(d[d.len() - suffix.len()..d.len()], suffix)
+}
+
+/// Bit 7 of each byte lane in `w` set iff that byte equals `c`, with zero cross-lane carry/borrow.
+@inline
+@overflow(wrap)
+priv fn eq_byte_mask_u64(w: u64, c: u8) -> u64 {
+    let x: u64 = w ^ (c.to_u64() * 0x0101_0101_0101_0101u64)
+    let lo: u64 = 0x7f7f_7f7f_7f7f_7f7fu64
+    ~(((x & lo) + lo) | x | lo)
+}
+
+/// Last offset of `c` in `d`, or `None` on a miss. Uses overlapping 8/16/32-byte probes for
+/// `8..=64` bytes, probes the trailing 64 bytes for longer slices, then skips 256-byte OR-reduced
+/// `u8x32` blocks before refining 64 and 32 bytes.
+@overflow(wrap)
+pub fn std.bytes.rfind_byte(d: [u8], c: u8) -> Option<u64> {
+    let n: u64 = d.len()
+    if n < 32u64 {
+        if n >= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.splat(c)
+            let m1: u32 = (std.simd.u8x16.load(d, n - 16u64) == v).bitmask()
+            if m1 != 0u32 { return .Some(n + 15u64 - m1.leading_zeros().to_u64()) }
+            let m0: u32 = (std.simd.u8x16.load(d, 0u64) == v).bitmask()
+            return if m0 != 0u32 { .Some(31u64 - m0.leading_zeros().to_u64()) } else { .None }
+        }
+        if n >= 8u64 {
+            let m1: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(d, n - 8u64), c)
+            if m1 != 0u64 { return .Some(n - 1u64 - (m1.leading_zeros() >> 3u64)) }
+            let m0: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(d, 0u64), c)
+            return if m0 != 0u64 { .Some(7u64 - (m0.leading_zeros() >> 3u64)) } else { .None }
+        }
+        return for k in 0u64..n {
+            let i: u64 = n - 1u64 - k
+            if d[i] == c { break .Some(i) }
+        } else { .None }
+    }
+    let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+    if n < 64u64 {
+        let m1: u32 = (std.simd.u8x32.load(d, n - 32u64) == vc).bitmask()
+        if m1 != 0u32 { return .Some(n - 1u64 - m1.leading_zeros().to_u64()) }
+        let m0: u32 = (std.simd.u8x32.load(d, 0u64) == vc).bitmask()
+        return if m0 != 0u32 { .Some(31u64 - m0.leading_zeros().to_u64()) } else { .None }
+    }
+    let t0: u64 = (std.simd.u8x32.load(d, n - 64u64) == vc).bitmask().to_u64()
+    let t1: u64 = (std.simd.u8x32.load(d, n - 32u64) == vc).bitmask().to_u64()
+    let tail: u64 = t0 | (t1 << 32u64)
+    if tail != 0u64 { return .Some(n - 1u64 - tail.leading_zeros()) }
+    if n == 64u64 { return .None }
+    let s: [u8] = d[0u64..n - 64u64]
+    let cur: u64 = s.len()
+    while cur >= 256u64 {
+        let b: u64 = cur - 256u64
+        let q0: simd<bool, 32> = (std.simd.u8x32.load(s, b) == vc) | (std.simd.u8x32.load(s, b + 32u64) == vc)
+        let q1: simd<bool, 32> = (std.simd.u8x32.load(s, b + 64u64) == vc) | (std.simd.u8x32.load(s, b + 96u64) == vc)
+        let q2: simd<bool, 32> = (std.simd.u8x32.load(s, b + 128u64) == vc) | (std.simd.u8x32.load(s, b + 160u64) == vc)
+        let q3: simd<bool, 32> = (std.simd.u8x32.load(s, b + 192u64) == vc) | (std.simd.u8x32.load(s, b + 224u64) == vc)
+        if ((q0 | q1) | (q2 | q3)).bitmask() != 0u32 { break }
+        cur = b
+    }
+    while cur >= 64u64 {
+        let b: u64 = cur - 64u64
+        let m0: u64 = (std.simd.u8x32.load(s, b) == vc).bitmask().to_u64()
+        let m1: u64 = (std.simd.u8x32.load(s, b + 32u64) == vc).bitmask().to_u64()
+        let hits: u64 = m0 | (m1 << 32u64)
+        if hits != 0u64 { return .Some(cur - 1u64 - hits.leading_zeros()) }
+        cur = b
+    }
+    if cur >= 32u64 {
+        let m1: u32 = (std.simd.u8x32.load(s, cur - 32u64) == vc).bitmask()
+        if m1 != 0u32 { return .Some(cur - 1u64 - m1.leading_zeros().to_u64()) }
+    }
+    if cur > 0u64 {
+        let m0: u32 = (std.simd.u8x32.load(d, 0u64) == vc).bitmask()
+        if m0 != 0u32 { return .Some(31u64 - m0.leading_zeros().to_u64()) }
+    }
+    .None
+}
+
+/// Last starting offset of `needle` in `d`, or `None` on a miss; an empty `needle` returns
+/// `Some(d.len())` (matching [[std.text.rfind]]). Slice `d[lo..hi]` to bound the search window and
+/// add `lo` to a returned offset. Uses [[std.bytes.rfind_byte]] for the reverse SIMD scan.
+pub fn std.bytes.rfind(d: [u8], needle: [u8]) -> Option<u64> {
+    let m: u64 = needle.len()
+    let n: u64 = d.len()
+    if m == 0 {
+        .Some(n)
+    } else if m > n {
+        .None
+    } else if m == 1 {
+        std.bytes.rfind_byte(d, needle[0])
+    } else {
+        let first: u8 = needle[0]
+        let tail_off: u64 = m - 1
+        let last_b: u8 = needle[tail_off]
+        let lim: u64 = n - m + 1
+        loop {
+            let .Some(at) = std.bytes.rfind_byte(d[0..lim], first) else { break .None }
+            if d[at + tail_off] == last_b && std.bytes.eq(d[at..at + m], needle) {
+                break .Some(at)
+            }
+            if at == 0 { break .None }
+            lim = at
+        }
+    }
+}
+
+/// Whether `c` is a space in the C locale (`isspace`): tab, newline, vertical tab, form feed,
+/// carriage return or space. Unlike `std.text.is_ascii_space`, it includes vertical tab (11).
+pub fn std.bytes.is_space(c: u8) -> bool {
+    c == ' ' || (c >= '\t' && c <= '\r')
+}
+
+/// Borrows `d` without leading [[std.bytes.is_space]] bytes, including vertical tab.
+@budget(max_heap_allocs: 0)
+pub fn std.bytes.trim_ascii_start(d: [u8]) -> [u8] from { d } {
+    let start: u64 = 0
+    while start < d.len() && std.bytes.is_space(d[start]) { start += 1 }
+    d[start..d.len()]
+}
+
+/// Borrows `d` without trailing [[std.bytes.is_space]] bytes, including vertical tab.
+@budget(max_heap_allocs: 0)
+pub fn std.bytes.trim_ascii_end(d: [u8]) -> [u8] from { d } {
+    let end = d.len()
+    while end > 0 && std.bytes.is_space(d[end - 1]) { end -= 1 }
+    d[0..end]
+}
+
+/// Borrows `d` without ASCII whitespace at either end: space and bytes 9 through 13
+/// (tab, LF, vertical tab, form feed, CR). Non-ASCII bytes are never trimmed.
+@budget(max_heap_allocs: 0)
+pub fn std.bytes.trim_ascii(d: [u8]) -> [u8] from { d } {
+    d.trim_ascii_start().trim_ascii_end()
+}
+
+/// Widens the two 16-byte halves of `v` to `i16x16` and sums them (each lane in `0..=510`).
+@inline
+@overflow(wrap)
+priv fn widen_u8x32(v: simd<u8, 32>) -> simd<i16, 16> {
+    let a: [u8; 32] = std.simd.u8x32.to_array(v)
+    std.simd.i16x16.widen_u8(std.simd.u8x16.load(a[0..32], 0u64))
+        + std.simd.i16x16.widen_u8(std.simd.u8x16.load(a[0..32], 16u64))
+}
+
+/// How many bytes of `d` equal `c`: `count_byte(d, 10u8)` is `wc -l`.
+/// Uses overlapping 8/16/32-byte popcount probes for `8..=64` bytes, 4-way `u8x32` wrapping byte
+/// accumulators (up to 255 steps = 32,640 bytes before widening to `i16x16`, max `32,640 <= i16.MAX`)
+/// for `>= 512` bytes, and 64/32-byte bitmask popcount for remaining tails.
+@overflow(wrap)
+pub fn std.bytes.count_byte(d: [u8], c: u8) -> u64 {
+    let n: u64 = d.len()
+    if n < 32u64 {
+        if n >= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.splat(c)
+            let m0: u64 = (std.simd.u8x16.load(d, 0u64) == v).bitmask().to_u64()
+            let m1: u64 = (std.simd.u8x16.load(d, n - 16u64) == v).bitmask().to_u64()
+            return (m0 | ((m1 >> (32u64 - n)) << 16u64)).popcount()
+        }
+        if n >= 8u64 {
+            let k: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(d, 0u64), c).popcount()
+            if n > 8u64 {
+                let m1: u64 = eq_byte_mask_u64(std.bytes.load_u64_le(d, n - 8u64), c)
+                return k + (m1 >> ((16u64 - n) << 3u64)).popcount()
+            }
+            return k
+        }
+        let k: u64 = 0u64
+        for i in 0u64..n { if d[i] == c { k += 1u64 } }
+        return k
+    }
+    let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+    if n <= 64u64 {
+        let m0: u64 = (std.simd.u8x32.load(d, 0u64) == vc).bitmask().to_u64()
+        let m1: u64 = (std.simd.u8x32.load(d, n - 32u64) == vc).bitmask().to_u64()
+        return (m0 | ((m1 >> (64u64 - n)) << 32u64)).popcount()
+    }
+    let total: u64 = 0u64
+    let at: u64 = 0u64
+    if n >= 512u64 {
+        let vz: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let vo: simd<u8, 32> = std.simd.u8x32.splat(1u8)
+        while n - at >= 128u64 {
+            let rem: u64 = (n - at) >> 7u64
+            let steps: u64 = if rem < 255u64 { rem } else { 255u64 }
+            let span: u64 = steps << 7u64
+            let blk: [u8] = d[at..at + span]
+            let blen: u64 = blk.len()
+            if blen >= 128u64 {
+                let a0: simd<u8, 32> = vz; let a1: simd<u8, 32> = vz
+                let a2: simd<u8, 32> = vz; let a3: simd<u8, 32> = vz
+                let j: u64 = 0u64
+                let lim: u64 = blen - 128u64
+                while j <= lim {
+                    a0 = a0 + std.simd.u8x32.select(std.simd.u8x32.load(blk, j) == vc, vo, vz)
+                    a1 = a1 + std.simd.u8x32.select(std.simd.u8x32.load(blk, j + 32u64) == vc, vo, vz)
+                    a2 = a2 + std.simd.u8x32.select(std.simd.u8x32.load(blk, j + 64u64) == vc, vo, vz)
+                    a3 = a3 + std.simd.u8x32.select(std.simd.u8x32.load(blk, j + 96u64) == vc, vo, vz)
+                    j += 128u64
+                }
+                let sum: simd<i16, 16> = (widen_u8x32(a0) + widen_u8x32(a1)) + (widen_u8x32(a2) + widen_u8x32(a3))
+                total += sum.reduce_add().to_u64()
+            }
+            at += span
+        }
+    }
+    let s: [u8] = d[0u64..n]
+    if s.len == n && n >= 64u64 {
+        let lim64: u64 = n - 64u64
+        while at <= lim64 {
+            let m0: u64 = (std.simd.u8x32.load(s, at) == vc).bitmask().to_u64()
+            let m1: u64 = (std.simd.u8x32.load(s, at + 32u64) == vc).bitmask().to_u64()
+            total += (m0 | (m1 << 32u64)).popcount()
+            at += 64u64
+        }
+        if at <= n - 32u64 {
+            total += (std.simd.u8x32.load(s, at) == vc).bitmask().popcount().to_u64()
+            at += 32u64
+        }
+        if at < n {
+            let base: u64 = n - 32u64
+            let m: u64 = (std.simd.u8x32.load(s, base) == vc).bitmask().to_u64()
+            total += (m >> (at - base)).popcount()
+        }
+    }
+    total
+}
+
+// Byte-buffer companions on concrete `Vec<u8>` matching `std.bytes.Bytes`'s contracts (bounds
+// traps, error types, and unwritten-tail safety) without adding a wrapper struct or generic
+// `Clone` bounds. `std.bytes.set_byte` carries `Bytes.set`'s trapping contract separately to
+// avoid colliding with `std.Vec.set`.
+
+/// `n` zero-filled bytes (`0..n` initialized to `0u8`). An empty request allocates nothing.
+@inline
+pub fn std.Vec.zeroed_u8(n: u64) -> Vec<u8> {
+    if n == 0u64 {
+        Vec.new<u8>()
+    } else {
+        Vec { items: std.buf.filled<u8>(n, 0u8) }
+    }
+}
+
+@inline
+priv fn vec_grow_u8_raw(mut b: buf<u8>, used: u64, new_cap: u64) {
+    grow_u8(mut b, used, new_cap);
+}
+
+/// Grows `v`'s backing capacity to hold at least `want` total bytes using
+/// [[std.bytes.Bytes.grow]]'s 64-byte empty floor and doubling policy, keeping `v.len()` intact.
+/// Use [[std.Vec.reserve_u8]] to request additional spare bytes past `v.len()`.
+pub fn std.Vec.grow_u8(mut v: Vec<u8>, want: u64) {
+    let used: u64 = v.items.len();
+    let next_cap: u64 = next_grow_cap(v.cap(), want);
+    vec_grow_u8_raw(mut v.items, used, next_cap);
+    v.items.truncate(used);
+}
+
+/// Sets `v`'s length to `new_len`, truncating in place when `new_len <= v.len()` and filling
+/// `v.len()..new_len` with `fill` when growing so spare capacity is never exposed uninitialized.
+pub fn std.Vec.resize_u8(mut v: Vec<u8>, new_len: u64, fill: u8) {
+    let cur: u64 = v.items.len();
+    if new_len <= cur {
+        v.items.truncate(new_len);
+    } else {
+        grow_u8(mut v.items, cur, new_len);
+        {
+            let tail: [u8] = v.items.slice_u8_mut(cur, new_len);
+            fill_bytes_upto(mut tail, fill, tail.len);
+        };
+        v.items.truncate(new_len);
+    }
+}
+
+/// Wipes `v`'s full backing block (including spare capacity past `v.len()`) via volatile memset
+/// and resets `v.len()` to `0`, keeping `cap`.
+@inline
+pub fn std.Vec.zeroize(mut v: Vec<u8>) {
+    std.rt.crypto_volatile_zero_vec_u8(mut v);
+}
+
+/// Wipes `new_len..v.len()` via volatile memset and truncates `v` to `new_len`.
+pub fn std.Vec.truncate_zeroize(mut v: Vec<u8>, new_len: u64) {
+    let cur: u64 = v.items.len();
+    if new_len < cur {
+        {
+            let s: [u8] = v.items.slice_u8_mut(new_len, cur);
+            std.mem.volatile_zero(mut s);
+        };
+        v.items.truncate(new_len);
+    }
+}
+
+/// Consumes `v` and returns its backing `buf<u8>` without copying.
+@inline
+pub fn std.Vec.into_buf(move v: Vec<u8>) -> buf<u8> {
+    match move v {
+        Vec { items } => items,
+    }
+}
+
+/// The bytes `s` covers, without copying them. Traps `bounds_check` when `s` ends past `v.len()`.
+pub fn std.Vec.view_span(v: Vec<u8>, s: std.bytes.Span) -> [u8] {
+    let start: u64 = s.off.to_u64();
+    let end: u64 = start + s.len.to_u64();
+    v.items.slice_u8(0u64, v.items.len())[start..end]
+}
+
+/// Subslice `from..to` of `v`, without copying. Traps `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.view_range(v: Vec<u8>, from: u64, to: u64) -> [u8] {
+    let cur: u64 = v.items.len();
+    if from <= to && to <= cur {
+        v.items.slice_u8(from, to)
+    } else {
+        let _ = v.items.get(cur);
+        v.items.slice_u8(0u64, 0u64)
+    }
+}
+
+/// Byte `i`. Traps `bounds_check` at or past `v.len()`.
+@inline
+pub fn std.Vec.byte(v: Vec<u8>, i: u64) -> u8 {
+    let cur: u64 = v.items.len();
+    if i < cur {
+        v.items.get(i)
+    } else {
+        v.items.get(cur)
+    }
+}
+
+/// Writes `b` at byte `i` of `v`. Traps `bounds_check` at or past `v.len()`, matching
+/// [[std.bytes.Bytes.set]] without colliding with [[std.Vec.set]].
+@inline
+pub fn std.bytes.set_byte(mut v: Vec<u8>, i: u64, b: u8) {
+    let cur: u64 = v.items.len();
+    v.items.set(if i < cur { i } else { cur }, b);
+}
+
+/// Validates `v`'s bytes as UTF-8 and copies them into an owned `str`, failing with
+/// `Malformed { at }` on invalid UTF-8. Prefer [[std.Vec.into_str]] when `v` is no longer needed.
+@inline
+pub fn std.Vec.to_str(v: Vec<u8>) -> str fails { std.Malformed } {
+    std.bytes.to_str(v.view_of())?
+}
+
+/// Consumes `v`, validates its bytes as UTF-8, and transfers its backing buffer into an owned
+/// `str` without copying, failing with `Malformed { at }` on invalid UTF-8 (and freeing `v`'s
+/// buffer). An empty vector returns `""` and drops any reserved block; a non-empty vector retains
+/// its capacity on the returned `str` without re-allocating.
+@inline
+pub fn std.Vec.into_str(move v: Vec<u8>) -> str fails { std.Malformed } {
+    match move v {
+        Vec { items } => {
+            let len: u64 = items.len();
+            if len == 0u64 {
+                return ""
+            };
+            std.bytes.validate_utf8(items.slice_u8(0u64, len))?;
+            text_into_str(move items, len)
+        },
+    }
+}
+
+/// Consumes `v`, validates its bytes as UTF-8, and transfers its backing buffer into an owned
+/// `str` without copying when valid. An empty vector returns `""` and drops any reserved block; a
+/// non-empty valid vector retains its capacity on the returned `str` without re-allocating. On
+/// invalid UTF-8, replaces each maximal ill-formed subsequence with `U+FFFD` (matching
+/// [[std.text.from_utf8_lossy]]).
+@inline
+pub fn std.Vec.into_str_lossy(move v: Vec<u8>) -> str {
+    match move v {
+        Vec { items } => {
+            let len: u64 = items.len()
+            buf_into_str_lossy(move items, len)
+        },
+    }
+}
+
+/// Validates `from..to` (`from <= to <= v.len()`) as UTF-8 and copies them into an owned `str`,
+/// trapping `bounds_check` past `v.len()` and failing with `Malformed { at }` on invalid UTF-8.
+@inline
+pub fn std.Vec.to_str_range(v: Vec<u8>, from: u64, to: u64) -> str fails { std.Malformed } {
+    std.bytes.to_str(v.view_range(from, to))?
+}
+
+/// [[std.bytes.to_str_ascii]] over `v`'s bytes.
+@inline
+pub fn std.Vec.to_str_ascii(v: Vec<u8>) -> str fails { std.Malformed } {
+    std.bytes.to_str_ascii(v.view_of())?
+}
+
+/// Appends one byte `x` to `v`.
+@inline(always)
+pub fn std.Vec.push_byte(mut v: Vec<u8>, x: u8) {
+    v.items.push(x);
+}
+
+/// Appends `x`'s two little-endian bytes: one grow, one unaligned word store.
+@inline(always)
+pub fn std.Vec.push_u16_le(mut v: Vec<u8>, x: u16) {
+    let used: u64 = v.items.len();
+    let want: u64 = used + 2u64;
+    grow_u8(mut v.items, used, want);
+    std.bytes.store_u16_le(mut v.items, used, x);
+    v.items.truncate(want);
+}
+
+/// Appends the low 24 bits of `x` as three little-endian bytes, ignoring the high byte.
+@inline(always)
+pub fn std.Vec.push_u24_le(mut v: Vec<u8>, x: u32) {
+    let used: u64 = v.items.len();
+    let want: u64 = used + 3u64;
+    grow_u8(mut v.items, used, want);
+    std.bytes.store_u16_le(mut v.items, used, x.to_u16());
+    v.items.set(used + 2u64, (x >> 16).to_u8());
+    v.items.truncate(want);
+}
+
+/// Appends `x`'s four little-endian bytes: one grow, one unaligned word store.
+@inline(always)
+pub fn std.Vec.push_u32_le(mut v: Vec<u8>, x: u32) {
+    let used: u64 = v.items.len();
+    let want: u64 = used + 4u64;
+    grow_u8(mut v.items, used, want);
+    std.bytes.store_u32_le(mut v.items, used, x);
+    v.items.truncate(want);
+}
+
+/// Appends `x`'s eight little-endian bytes: one grow, one unaligned word store.
+@inline(always)
+pub fn std.Vec.push_u64_le(mut v: Vec<u8>, x: u64) {
+    let used: u64 = v.items.len();
+    let want: u64 = used + 8u64;
+    grow_u8(mut v.items, used, want);
+    std.bytes.store_u64_le(mut v.items, used, x);
+    v.items.truncate(want);
+}
+
+/// Overwrites two little-endian bytes at `at..at + 2` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u16_le(mut v: Vec<u8>, at: u64, x: u16) {
+    let cur: u64 = v.items.len();
+    if at <= cur && 2u64 <= cur - at {
+        std.bytes.store_u16_le(mut v.items, at, x);
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Overwrites `at..at + 3` with the low 24 bits of `x` in little-endian order, ignoring the high
+/// byte. Traps `bounds_check` past `v.len()` before writing any byte.
+@inline
+pub fn std.Vec.put_u24_le(mut v: Vec<u8>, at: u64, x: u32) {
+    let cur: u64 = v.items.len();
+    if at <= cur && 3u64 <= cur - at {
+        store_u24_le(mut v.items, at, x);
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Overwrites four little-endian bytes at `at..at + 4` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u32_le(mut v: Vec<u8>, at: u64, x: u32) {
+    let cur: u64 = v.items.len();
+    if at <= cur && 4u64 <= cur - at {
+        std.bytes.store_u32_le(mut v.items, at, x);
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Overwrites eight little-endian bytes at `at..at + 8` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u64_le(mut v: Vec<u8>, at: u64, x: u64) {
+    let cur: u64 = v.items.len();
+    if at <= cur && 8u64 <= cur - at {
+        std.bytes.store_u64_le(mut v.items, at, x);
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Appends `x`'s two big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.Vec.push_u16_be(mut v: Vec<u8>, x: u16) {
+    v.push_u16_le(x.swap_bytes());
+}
+
+/// Appends the low 24 bits of `x` as three big-endian bytes, ignoring the high byte.
+@inline(always)
+pub fn std.Vec.push_u24_be(mut v: Vec<u8>, x: u32) {
+    let used: u64 = v.items.len();
+    let want: u64 = used + 3u64;
+    grow_u8(mut v.items, used, want);
+    v.items.set(used, (x >> 16).to_u8());
+    std.bytes.store_u16_le(mut v.items, used + 1u64, x.to_u16().swap_bytes());
+    v.items.truncate(want);
+}
+
+/// Appends `x`'s four big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.Vec.push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push_u32_le(x.swap_bytes());
+}
+
+/// Appends `x`'s eight big-endian bytes in one unaligned store.
+@inline(always)
+pub fn std.Vec.push_u64_be(mut v: Vec<u8>, x: u64) {
+    v.push_u64_le(x.swap_bytes());
+}
+
+/// Overwrites two big-endian bytes at `at..at + 2` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u16_be(mut v: Vec<u8>, at: u64, x: u16) {
+    v.put_u16_le(at, x.swap_bytes());
+}
+
+/// Overwrites `at..at + 3` with the low 24 bits of `x` in big-endian order, ignoring the high
+/// byte. Traps `bounds_check` past `v.len()` before writing any byte.
+@inline
+pub fn std.Vec.put_u24_be(mut v: Vec<u8>, at: u64, x: u32) {
+    let cur: u64 = v.items.len();
+    if at <= cur && 3u64 <= cur - at {
+        store_u24_be(mut v.items, at, x);
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Overwrites four big-endian bytes at `at..at + 4` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u32_be(mut v: Vec<u8>, at: u64, x: u32) {
+    v.put_u32_le(at, x.swap_bytes());
+}
+
+/// Overwrites eight big-endian bytes at `at..at + 8` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.put_u64_be(mut v: Vec<u8>, at: u64, x: u64) {
+    v.put_u64_le(at, x.swap_bytes());
+}
+
+/// Copies `xs[from..from + count]` over `v[at..at + count]` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.copy_from_slice(mut v: Vec<u8>, at: u64, xs: [u8], from: u64, count: u64) {
+    let cur: u64 = v.items.len();
+    if at <= cur && count <= cur - at {
+        if count > 0u64 { v.items.copy_from_slice(at, xs, from, count); }
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Copies `s[from..from + count]` over `v[at..at + count]` within `0..v.len()`, trapping `bounds_check` past `v.len()`.
+@inline
+pub fn std.Vec.copy_from_str(mut v: Vec<u8>, at: u64, s: str, from: u64, count: u64) {
+    let cur: u64 = v.items.len();
+    if at <= cur && count <= cur - at {
+        if count > 0u64 { v.items.copy_from_str(at, s, from, count); }
+    } else {
+        let _ = v.items.get(cur);
+    }
+}
+
+/// Appends every byte of `s` with one copy, growing once for the whole string.
+@inline(always)
+pub fn std.Vec.push_str(mut v: Vec<u8>, s: str) {
+    let n: u64 = s.len;
+    if n > 0u64 {
+        let used: u64 = v.items.len();
+        let want: u64 = used + n;
+        grow_u8(mut v.items, used, want);
+        v.items.copy_from_str(used, s, 0u64, n);
+        v.items.truncate(want);
+    }
+}
+
+/// Appends `s[from..from + count]` directly into `v` without allocating an intermediate slice,
+/// trapping `bounds_check` before growing `v` when a non-empty range passes `s.len()`.
+@inline(always)
+pub fn std.Vec.push_str_range(mut v: Vec<u8>, s: str, from: u64, count: u64) {
+    if count > 0u64 {
+        let slen: u64 = s.len;
+        if from <= slen && count <= slen - from {
+            let used: u64 = v.items.len();
+            let want: u64 = used + count;
+            grow_u8(mut v.items, used, want);
+            v.items.copy_from_str(used, s, from, count);
+            v.items.truncate(want);
+        } else {
+            let _ = v.items.get(v.items.len());
+        }
+    }
+}
+
+/// Appends an unsigned decimal integer straight into `v`'s spare tail with zero `Arena` or
+/// temporary heap allocation. Stays free of raw header loads so it remains `const`/VM-evaluable.
+@inline
+@overflow(wrap)
+pub fn std.Vec.push_u64(mut v: Vec<u8>, x: u64) {
+    if x < 10u64 {
+        v.push(48u8 + x.to_u8());
+        return
+    };
+    let digits: u64 = std.text.decimal_len(x);
+    let (used, want): (u64, u64) = grow_spare(mut v.items, digits);
+    {
+        let dst: [u8] = v.items.slice_u8_mut(used, want);
+        let _: u64 = std.text.write_decimal(mut dst, 0u64, x);
+    };
+    v.items.truncate(want);
+}
+
+/// Appends a signed decimal integer straight into `v`'s spare tail, including the most negative `i64`.
+/// Stays free of raw header loads so it remains `const`/VM-evaluable.
+@inline
+@overflow(wrap)
+pub fn std.Vec.push_i64(mut v: Vec<u8>, x: i64) {
+    if x >= 0i64 {
+        v.push_u64(x.to_u64());
+        return
+    };
+    let digits: u64 = std.text.i64_len(x);
+    let (used, want): (u64, u64) = grow_spare(mut v.items, digits);
+    {
+        let dst: [u8] = v.items.slice_u8_mut(used, want);
+        let _: u64 = std.text.write_i64(mut dst, 0u64, x);
+    };
+    v.items.truncate(want);
+}
+
+/// Appends the UTF-8 encoding of scalar `input` (`1` to `4` bytes) and returns how many bytes that
+/// took. Invalid scalars append U+FFFD, matching `std.text.from_scalar`.
+@overflow(wrap)
+pub fn std.Vec.push_scalar(mut v: Vec<u8>, input: u32) -> u64 {
+    if input < 0x80u32 { v.push(input.to_u8()); return 1u64 };
+    if input < 0x800u32 {
+        let (at, want): (u64, u64) = grow_spare(mut v.items, 2u64);
+        v.items.set(at, 0xC0u8 | (input >> 6u32).to_u8());
+        v.items.set(at + 1u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        v.items.truncate(want);
+        2u64
+    } else if input > 0x10FFFFu32 || (input >= 0xD800u32 && input <= 0xDFFFu32) {
+        let (at, want): (u64, u64) = grow_spare(mut v.items, 3u64);
+        v.items.set(at, 0xEFu8);
+        v.items.set(at + 1u64, 0xBFu8);
+        v.items.set(at + 2u64, 0xBDu8);
+        v.items.truncate(want);
+        3u64
+    } else if input < 0x10000u32 {
+        let (at, want): (u64, u64) = grow_spare(mut v.items, 3u64);
+        v.items.set(at, 0xE0u8 | (input >> 12u32).to_u8());
+        v.items.set(at + 1u64, 0x80u8 | ((input >> 6u32) & 0x3Fu32).to_u8());
+        v.items.set(at + 2u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        v.items.truncate(want);
+        3u64
+    } else {
+        let (at, want): (u64, u64) = grow_spare(mut v.items, 4u64);
+        v.items.set(at, 0xF0u8 | (input >> 18u32).to_u8());
+        v.items.set(at + 1u64, 0x80u8 | ((input >> 12u32) & 0x3Fu32).to_u8());
+        v.items.set(at + 2u64, 0x80u8 | ((input >> 6u32) & 0x3Fu32).to_u8());
+        v.items.set(at + 3u64, 0x80u8 | (input & 0x3Fu32).to_u8());
+        v.items.truncate(want);
+        4u64
+    }
+}
+
+/// Appends `x` as hex digits in `case`, most significant first, zero-filled to at least
+/// `width` (`width = 0` is the shortest spelling, `0` for zero; high digits never truncate),
+/// straight into `v`'s spare tail with no temporary allocation.
+pub fn std.Vec.push_hex(mut v: Vec<u8>, x: u64, width: u64, case: std.enc.Case) {
+    let need: u64 = if x == 0u64 { 1u64 } else { (67u64 - x.leading_zeros()) / 4u64 };
+    let n: u64 = if width > need { width } else { need };
+    let (used, want): (u64, u64) = grow_spare(mut v.items, n);
+    {
+        let dst: [u8] = v.items.slice_u8_mut(used, want);
+        for i in 0..n {
+            let shift: u64 = (n - 1u64 - i) * 4u64;
+            dst[i] = if shift >= 64u64 { 48u8 } else { std.enc.hex_digit_in(x >> shift, case) };
+        };
+    };
+    v.items.truncate(want);
+}
+
+/// Appends the bytes decoded from hex string `s` (either case) straight into `v`'s unzeroed
+/// spare tail without zero-filling it first. Fails `Malformed { at }` at `s.len` on an odd
+/// length or at the first invalid byte offset, leaving `v.len()` unchanged so partial or
+/// uninitialized tail bytes are never exposed.
+pub fn std.Vec.push_hex_decoded(mut v: Vec<u8>, s: str) -> u64 fails { std.Malformed } {
+    let slen: u64 = s.len;
+    if (slen & 1u64) != 0u64 { fail std.Malformed { at: slen } };
+    let half: u64 = slen >> 1u64;
+    if half == 0u64 { return 0u64 };
+    let (used, want): (u64, u64) = grow_spare(mut v.items, half);
+    let commit: u64 = used;
+    defer v.items.truncate(commit);
+    let n: u64 = {
+        let dst: [u8] = v.items.slice_u8_mut(used, want);
+        std.enc.hex_decode(s, mut dst)?
+    };
+    commit = used + n;
+    n
+}
+
+/// Drops the first `count` bytes and keeps the capacity: in O(1) when `count == v.len()`, else by
+/// moving the remaining tail to offset `0`. Traps `bounds_check` past `v.len()`.
+pub fn std.Vec.consume(mut v: Vec<u8>, count: u64) {
+    let cur: u64 = v.items.len();
+    if count > cur {
+        let _ = v.items.get(cur);
+    } else if count == cur {
+        v.items.truncate(0u64);
+    } else if count > 0u64 {
+        let rem: u64 = cur - count;
+        v.items.copy_within(0u64, count, rem);
+        v.items.truncate(rem);
+    }
+}
+
+priv fn std.Vec.read_borrowed_range(mut v: Vec<u8>, fd: std.os.BorrowedFd, start: u64, end: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if end > start {
+        grow_u8(mut v.items, start, end);
+    };
+    let commit: u64 = start;
+    defer v.items.truncate(commit);
+    let n: u64 = {
+        let tail: [u8] = v.items.slice_u8_mut(start, end);
+        fd.read(mut tail)?
+    };
+    commit = start + n;
+    n
+}
+
+/// Reads once from borrowed descriptor `fd` straight into `v`'s spare tail, first growing `v` so
+/// at least `min_spare` bytes are free (at least `1` when `min_spare == 0` so a new or full buffer
+/// still issues a non-empty read), and advances `v.len()` over the bytes the kernel wrote (at most
+/// `std.os.IO_MAX`). Returns how many it read; `0` is end of file. Retries `EINTR`; any other
+/// error leaves `v`'s contents and length unchanged (capacity may have grown). Use
+/// [[std.Vec.read_from_borrowed_fd_upto]] when you need a strict cap (including `0`) on bytes
+/// read.
+pub fn std.Vec.read_from_borrowed_fd(mut v: Vec<u8>, fd: std.os.BorrowedFd, min_spare: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let start: u64 = v.items.len();
+    let need: u64 = if min_spare == 0u64 { 1u64 } else { min_spare };
+    let want: u64 = start + need;
+    let cur_cap: u64 = v.cap();
+    let target_cap: u64 = if want > cur_cap {
+        v.grow_u8(want);
+        let grown: u64 = v.cap();
+        if grown > want { grown } else { want }
+    } else {
+        cur_cap
+    };
+    v.read_borrowed_range(fd, start, std.os.io_end(start, target_cap))?
+}
+
+/// Reads once from `fd` straight into `v`'s spare tail; owning-descriptor counterpart of
+/// [[std.Vec.read_from_borrowed_fd]]. Use [[std.Vec.read_from_fd_upto]] when you need a strict cap
+/// (including `0`) on bytes read.
+pub fn std.Vec.read_from_fd(mut v: Vec<u8>, fd: std.os.Fd, min_spare: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    v.read_from_borrowed_fd(fd.borrow(), min_spare)?
+}
+
+/// Reads once from borrowed descriptor `fd` straight into `v`'s spare tail, capped at
+/// `min(max_bytes, std.os.IO_MAX)` even when `v` holds more spare capacity, and advances `v.len()`
+/// over the bytes the kernel wrote. Returns `0` immediately when `max_bytes == 0` without
+/// reserving or calling [[std.os.BorrowedFd.read]]. Fails `ENOMEM` when `v.len()` plus that cap
+/// would overflow `u64`. Retries `EINTR`, and leaves `v`'s contents unchanged on any other error.
+pub fn std.Vec.read_from_borrowed_fd_upto(mut v: Vec<u8>, fd: std.os.BorrowedFd, max_bytes: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if max_bytes == 0u64 { return 0u64 };
+    let start: u64 = v.items.len();
+    let cap: u64 = std.os.io_end(0u64, max_bytes);
+    if std.u64.MAX - start < cap {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    };
+    let end: u64 = start + cap;
+    if end > v.cap() {
+        v.grow_u8(end);
+    };
+    v.read_borrowed_range(fd, start, end)?
+}
+
+/// Reads once from `fd` straight into `v`'s spare tail, capped at `min(max_bytes, std.os.IO_MAX)`;
+/// owning-descriptor counterpart of [[std.Vec.read_from_borrowed_fd_upto]].
+pub fn std.Vec.read_from_fd_upto(mut v: Vec<u8>, fd: std.os.Fd, max_bytes: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    v.read_from_borrowed_fd_upto(fd.borrow(), max_bytes)?
+}
+
+/// Receives one datagram from socket `fd` straight into `v`'s spare tail, first growing `v` so at
+/// least `probe` bytes are free, and advances `v.len()` over exactly the bytes the kernel wrote
+/// (at most `min(probe, std.os.IO_MAX)`; `0` is a valid empty datagram, not EOF). Retries `EINTR`;
+/// any other error leaves `v` unchanged. POSIX only: fails `ENOSYS` before reserving on Windows and
+/// WASM (see [[std.os.recv_from_slice]]).
+pub fn std.Vec.recv_from_fd(mut v: Vec<u8>, fd: std.os.Fd, probe: u64) -> std.sys.DatagramInfo needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    };
+    let start: u64 = v.items.len();
+    if std.u64.MAX - start < probe {
+        fail std.os.Errno { code: std.os.ENOMEM }
+    };
+    let end: u64 = start + probe;
+    if end > v.cap() {
+        v.grow_u8(end);
+    };
+    if end > start {
+        grow_u8(mut v.items, start, end);
+    };
+    let commit: u64 = start;
+    defer v.items.truncate(commit);
+    let info: std.sys.DatagramInfo = {
+        let tail: [u8] = v.items.slice_u8_mut(start, end);
+        std.os.recv_from_slice(fd, mut tail)?
+    };
+    commit = start + info.len;
+    info
+}
+
+/// Appends up to `len` bytes of the file behind raw descriptor `raw`, starting at file offset
+/// `at`, through `pread`, so it neither uses nor moves the descriptor's own offset. Rejects
+/// `at > MAX_FILE_LEN` with `EINVAL` (even when `len == 0`) on all platforms. Clamps the
+/// range to `MAX_FILE_LEN - at` on all platforms so `at == MAX_FILE_LEN` with `len > 0`
+/// returns `0` immediately without reserving. Initially reserves up to `min(len, 65536)` bytes
+/// when the spare tail is empty or below half a chunk and grows geometrically only as bytes
+/// arrive, and reuses existing spare capacity in place. Continues short reads and retries
+/// `EINTR`; returns how many it appended, fewer than `len` only at end of file or the
+/// file-limit clamp.
+/// Bytes appended before another error stay in `v`.
+pub fn std.Vec.read_at(mut v: Vec<u8>, raw: i32, at: u64, len: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let cap_len = read_at_clamp_len(at, len)?
+    if cap_len == 0 { return 0 }
+    v.read_at_loop(raw, at, cap_len, .Host)?
+}

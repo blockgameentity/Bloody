@@ -1,0 +1,742 @@
+/// Fail-closed path and link-target validation for archives.
+///
+/// Every rule here is a refusal, never a rewrite: an entry path that is absolute, escapes its
+/// archive root, or hides a Windows drive or backslash is rejected outright so a reader can never
+/// be tricked into writing outside the destination directory.
+namespace tar
+
+/// Why a path or link target cannot be used.
+@derive(Eq, Show, Copy)
+pub enum PathFault {
+    Empty
+    TooLong
+    NulByte
+    Backslash
+    Absolute
+    DrivePrefix
+    ParentEscape
+    Duplicate
+    Conflict
+    NotPriorFile
+    Root
+}
+
+/// The lexical refusals every archive name and link text shares, reported in this order:
+/// empty, over `cap` bytes, NUL, a backslash when it is not a separator, then a leading root.
+priv fn lexical_fault(raw: str, cap: u64, allow_backslash: bool) -> Option<PathFault> {
+    if raw.len == 0 { return .Some(PathFault.Empty) }
+    if raw.len > cap { return .Some(PathFault.TooLong) }
+    let n = raw.len
+    if !allow_backslash {
+        let hit = std.bytes.find_byte2(raw, 0, n, 0u8, '\\')
+        if hit < n {
+            if raw.byte(hit) == 0u8 || std.bytes.find_byte(raw, hit + 1, n, 0u8) < n {
+                return .Some(PathFault.NulByte)
+            }
+            return .Some(PathFault.Backslash)
+        }
+    } else if std.bytes.find_byte(raw, 0, n, 0u8) < n {
+        return .Some(PathFault.NulByte)
+    }
+    if raw.byte(0) == '/' || (allow_backslash && raw.byte(0) == '\\') {
+        return .Some(PathFault.Absolute)
+    }
+    Option.None
+}
+
+/// Returns `true` when `b[start..end]` is a non-empty, in-bounds path segment (assumed free of
+/// `/`, `\\`, and NUL) that is neither `.`, `..`, nor a Windows-style `X:` drive prefix.
+@inline(always)
+@overflow(wrap)
+priv fn canonical_segment_ok(b: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end > b.len { return false }
+    let slen: u64 = end - start
+    let s0: u8 = b[start]
+    if s0 == '.' && (slen == 1u64 || (slen == 2u64 && b[start + 1u64] == '.')) { return false }
+    if slen >= 2u64 && b[start + 1u64] == ':' && ((s0 | 32u8) - 97u8) < 26u8 { return false }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swar_zero_mask(w: u64) -> u64 {
+    let lo: u64 = (w & 0x7f7f_7f7f_7f7f_7f7fu64) + 0x7f7f_7f7f_7f7f_7f7fu64
+    (lo | w | 0x7f7f_7f7f_7f7f_7f7fu64) ^ std.u64.MAX
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swar_upper_mask(w: u64) -> u64 {
+    let lo: u64 = w & 0x7f7f_7f7f_7f7f_7f7fu64
+    (lo + 0x3f3f_3f3f_3f3f_3f3fu64) & ((lo + 0x2525_2525_2525_2525u64) ^ 0x8080_8080_8080_8080u64) & (w ^ 0x8080_8080_8080_8080u64) & 0x8080_8080_8080_8080u64
+}
+
+/// Validate segment boundaries for `b[0..n]` (`1 <= n < 32`) from a slash bitmask.
+@inline(always)
+@overflow(wrap)
+priv fn finish_canonical_slashes(b: [u8], n: u64, slash_mask: u32, flags: u64) -> u64 {
+    let seg_start: u64 = 0u64
+    let rem: u32 = slash_mask
+    while rem != 0u32 {
+        let pos: u64 = rem.trailing_zeros().to_u64(); rem &= rem - 1u32
+        if !canonical_segment_ok(b, seg_start, pos) { return 4u64 }
+        seg_start = pos + 1u64
+    }
+    if !canonical_segment_ok(b, seg_start, n) { 4u64 } else { (seg_start << 3u64) | flags }
+}
+
+/// Fused canonical-path scan for a NUL-free prefix `b[0..n]` (`1 <= n < 32`) already loaded in `v`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_canonical_loaded_32(v: simd<u8, 32>, b: [u8], n: u64, cap: u64) -> u64
+    requires n >= 1u64 && n < 32u64 && n <= b.len {
+    if n > cap || b[0] == '/' || b[0] == '\\' { return 4u64 }
+    let valid: u32 = (1u32 << n.to_u32()) - 1u32
+    if ((v == std.simd.u8x32.splat('\\')).bitmask() & valid) != 0u32 { return 4u64 }
+    let flags: u64 = if (((v - std.simd.u8x32.splat(65u8)) < std.simd.u8x32.splat(26u8)).bitmask() & valid) != 0u32 { 1u64 } else { 0u64 }
+    if ((v >= std.simd.u8x32.splat(128u8)).bitmask() & valid) != 0u32 { flags |= 2u64 }
+    let sl: u32 = (v == std.simd.u8x32.splat('/')).bitmask() & valid
+    finish_canonical_slashes(b, n, sl, flags)
+}
+
+/// Single-pass check for a non-empty, already-canonical relative path (no NUL, no `\\`, no leading
+/// or trailing `/`, no empty/`.`/`..` segments, no `X:` drive prefix, and within `cap`).
+/// Returns `4` when the caller must run the slow path; otherwise `(seg_start << 3) | flags`,
+/// where bit 0 is ASCII uppercase, bit 1 is non-ASCII, and `seg_start` is `0` when there is
+/// no `/` or `last_slash + 1` otherwise.
+@overflow(wrap)
+priv fn scan_canonical_path_bytes(b: [u8], cap: u64) -> u64 {
+    let n: u64 = b.len
+    if n == 0u64 || n > cap || n >= (1u64 << 60u64) { return 4u64 }
+    if b[0] == '/' || b[0] == '\\' || b[n - 1u64] == '/' { return 4u64 }
+    if n >= 16u64 && n < 32u64 {
+        let v0 = std.simd.u8x16.load(b, 0u64)
+        let v1 = std.simd.u8x16.load(b, n - 16u64)
+        let z16 = std.simd.u8x16.splat(0u8)
+        let bs16 = std.simd.u8x16.splat('\\')
+        if ((v0 == z16) | (v0 == bs16) | (v1 == z16) | (v1 == bs16)).bitmask() != 0u32 { return 4u64 }
+        let c65 = std.simd.u8x16.splat(65u8)
+        let c26 = std.simd.u8x16.splat(26u8)
+        let flags: u64 = if (((v0 - c65) < c26) | ((v1 - c65) < c26)).bitmask() != 0u32 { 1u64 } else { 0u64 }
+        if ((v0 | v1) >= std.simd.u8x16.splat(128u8)).bitmask() != 0u32 { flags |= 2u64 }
+        let sh: u32 = (n - 16u64).to_u32()
+        let sl16 = std.simd.u8x16.splat('/')
+        let sl: u32 = (v0 == sl16).bitmask() | ((v1 == sl16).bitmask() << sh)
+        return finish_canonical_slashes(b, n, sl, flags)
+    }
+    if n >= 8u64 && n < 16u64 {
+        let w0: u64 = std.bytes.load_u64_le(b, 0u64)
+        let w1: u64 = std.bytes.load_u64_le(b, n - 8u64)
+        let bs: u64 = 0x5c5c_5c5c_5c5c_5c5cu64
+        if (swar_zero_mask(w0) | swar_zero_mask(w0 ^ bs) | swar_zero_mask(w1) | swar_zero_mask(w1 ^ bs)) != 0u64 { return 4u64 }
+        let flags: u64 = if ((w0 | w1) & 0x8080_8080_8080_8080u64) != 0u64 { 2u64 } else { 0u64 }
+        if (swar_upper_mask(w0) | swar_upper_mask(w1)) != 0u64 { flags |= 1u64 }
+        let seg_start: u64 = 0u64
+        let sl: u64 = 0x2f2f_2f2f_2f2f_2f2fu64
+        let m0: u64 = swar_zero_mask(w0 ^ sl)
+        while m0 != 0u64 {
+            let pos: u64 = m0.trailing_zeros() >> 3u64
+            m0 &= m0 - 1u64
+            if !canonical_segment_ok(b, seg_start, pos) { return 4u64 }
+            seg_start = pos + 1u64
+        }
+        if n > 8u64 {
+            let m1: u64 = swar_zero_mask(w1 ^ sl) >> ((16u64 - n) << 3u64)
+            while m1 != 0u64 {
+                let pos: u64 = 8u64 + (m1.trailing_zeros() >> 3u64)
+                m1 &= m1 - 1u64
+                if !canonical_segment_ok(b, seg_start, pos) { return 4u64 }
+                seg_start = pos + 1u64
+            }
+        }
+        if !canonical_segment_ok(b, seg_start, n) { return 4u64 }
+        return (seg_start << 3u64) | flags
+    }
+    let seg_start: u64 = 0u64
+    let flags: u64 = 0u64
+    let hi_or: u8 = 0u8
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let v0 = std.simd.u8x32.splat(0u8)
+        let vbs = std.simd.u8x32.splat('\\')
+        let vsl = std.simd.u8x32.splat('/')
+        let v65 = std.simd.u8x32.splat(65u8)
+        let v26 = std.simd.u8x32.splat(26u8)
+        let vhi = v0
+        let vbad = v0 != v0
+        let vup = vbad
+        let end32: u64 = n - 32u64
+        while i <= end32 {
+            let v = std.simd.u8x32.load(b, i)
+            vhi = vhi | v
+            vbad = vbad | (v == v0) | (v == vbs)
+            vup = vup | ((v - v65) < v26)
+            let sl: u32 = (v == vsl).bitmask()
+            while sl != 0u32 {
+                let pos: u64 = i + sl.trailing_zeros().to_u64()
+                sl &= sl - 1u32
+                if !canonical_segment_ok(b, seg_start, pos) { return 4u64 }
+                seg_start = pos + 1u64
+            }
+            i += 32u64
+        }
+        if vbad.bitmask() != 0u32 { return 4u64 }
+        if vup.bitmask() != 0u32 { flags |= 1u64 }
+        if (vhi >= std.simd.u8x32.splat(128u8)).bitmask() != 0u32 { flags |= 2u64 }
+    }
+    if n - i >= 16u64 {
+        let v = std.simd.u8x16.load(b, i)
+        if ((v == std.simd.u8x16.splat(0u8)) | (v == std.simd.u8x16.splat('\\'))).bitmask() != 0u32 { return 4u64 }
+        if ((v - std.simd.u8x16.splat(65u8)) < std.simd.u8x16.splat(26u8)).bitmask() != 0u32 { flags |= 1u64 }
+        if (v >= std.simd.u8x16.splat(128u8)).bitmask() != 0u32 { flags |= 2u64 }
+        let sl: u32 = (v == std.simd.u8x16.splat('/')).bitmask()
+        while sl != 0u32 {
+            let pos: u64 = i + sl.trailing_zeros().to_u64()
+            sl &= sl - 1u32
+            if !canonical_segment_ok(b, seg_start, pos) { return 4u64 }
+            seg_start = pos + 1u64
+        }
+        i += 16u64
+    }
+    while i < n {
+        let c: u8 = b[i]
+        hi_or |= c
+        if c == '/' {
+            if !canonical_segment_ok(b, seg_start, i) { return 4u64 }
+            seg_start = i + 1u64
+        } else if c == 0u8 || c == '\\' {
+            return 4u64
+        } else if (c - 65u8) < 26u8 {
+            flags |= 1u64
+        }
+        i += 1u64
+    }
+    if !canonical_segment_ok(b, seg_start, n) { return 4u64 }
+    if hi_or >= 128u8 { flags |= 2u64 }
+    (seg_start << 3u64) | flags
+}
+
+@inline
+priv fn scan_canonical_path(raw: str, cap: u64) -> u64 {
+    scan_canonical_path_bytes(raw, cap)
+}
+
+@cold
+priv fn normalize_path_slow(raw: str, opts: Options) -> str fails { Error } {
+    if lexical_fault(raw, opts.max_path_bytes, opts.allow_backslash) is .Some(fault) {
+        fail Error.PathRejected { at: 0, fault }
+    }
+    let n: u64 = raw.len
+    let out: str = std.text.with_capacity(n)
+    let seg_count: u64 = 0
+    let seg_start: u64 = 0
+    if n >= 24u64 {
+        let rb: [u8] = raw
+        loop {
+            let i: u64 = if opts.allow_backslash { std.bytes.find_byte2(rb, seg_start, n, 47u8, 92u8) } else { std.bytes.find_byte(rb, seg_start, n, 47u8) }
+            if i >= n { break }
+            path_segment_into(mut out, raw, seg_start, i, mut seg_count)?
+            seg_start = i + 1
+        }
+    } else {
+        for i in 0..n {
+            let c: u8 = raw.byte(i)
+            if c == '/' || (opts.allow_backslash && c == '\\') {
+                path_segment_into(mut out, raw, seg_start, i, mut seg_count)?
+                seg_start = i + 1
+            }
+        }
+    }
+    path_segment_into(mut out, raw, seg_start, n, mut seg_count)?
+    if seg_count == 0 { fail Error.PathRejected { at: 0, fault: PathFault.Root } }
+    out
+}
+
+/// Normalize an archive-relative entry path: strip `.` and empty segments, join with `/`, and
+/// fail on anything that could escape the archive root.
+priv fn normalize_path(raw: str, opts: Options) -> str fails { Error } {
+    if (scan_canonical_path(raw, opts.max_path_bytes) & 4u64) == 0u64 {
+        return raw.clone()
+    }
+    normalize_path_slow(raw, opts)?
+}
+
+/// Append one normalized segment of `raw[start..end]` to `out` and bump `seg_count`.
+/// `.` and empty segments are dropped; `..` is a hard failure, even in the middle of a path.
+priv fn path_segment_into(mut out: str, raw: str, start: u64, end: u64, mut seg_count: u64) fails { Error } {
+    let len: u64 = end - start
+    if len == 0 { return }
+    if len == 1 && raw.byte(start) == '.' { return }
+    if len == 2 && raw.byte(start) == '.' && raw.byte(start + 1) == '.' {
+        fail Error.PathRejected { at: 0, fault: PathFault.ParentEscape }
+    }
+    if len >= 2 && raw.byte(start + 1) == ':' && std.text.is_ascii_alpha(raw.byte(start)) {
+        fail Error.PathRejected { at: 0, fault: .DrivePrefix }
+    }
+    if seg_count > 0 { out.push("/") }
+    out.push(raw[start..end])
+    seg_count += 1
+}
+
+/// Translate a path refusal into [[Error.LinkRejected]] at `at`; any other error keeps its
+/// fields and is stamped with `at`.
+priv fn link_error_at(err: Error, at: u64) -> Error {
+    match err {
+        Error.PathRejected { fault, .. } => Error.LinkRejected { at, fault },
+        other => stamp_error_at(other, at),
+    }
+}
+
+/// Normalize a hardlink target as an archive-relative path capped by `max_link_bytes`, translating
+/// every path fault into [[Error.LinkRejected]]. Faults without a path offset are stamped with `at`.
+priv fn normalize_hardlink_target(raw: str, opts: Options, at: u64) -> str fails { Error } {
+    let link_opts: Options = Options { max_path_bytes: opts.max_link_bytes, ..opts }
+    try {
+        normalize_path(raw, link_opts)?
+    } catch { e => fail link_error_at(e, at) }
+}
+
+/// Validate a symlink or hardlink target against the entry that carries it.
+///
+/// A symlink's target is resolved relative to the normalized parent directory of `entry_path`
+/// (honoring `allow_backslash`; an empty `entry_path` stands for the archive root), so `..` may
+/// climb that many levels but no further; a hardlink target is an archive-relative path validated
+/// identically to an entry path (no `..` anywhere, no root `.`).
+priv fn validate_link_target(entry_path: str, target: str, kind: Kind, opts: Options) fails { Error } {
+    if kind is .Hardlink {
+        let _: str = normalize_hardlink_target(target, opts, 0)?
+        return
+    }
+    if lexical_fault(target, opts.max_link_bytes, opts.allow_backslash) is .Some(fault) {
+        fail Error.LinkRejected { at: 0, fault }
+    }
+    let depth: u64 = 0
+    if kind is .Symlink { depth = entry_parent_depth(entry_path, opts.allow_backslash)? }
+    let tb: [u8] = target
+    let tn: u64 = tb.len
+    let start: u64 = 0
+    let descended: bool = false
+    if tn >= 24u64 {
+        loop {
+            let i: u64 = if opts.allow_backslash { std.bytes.find_byte2(tb, start, tn, 47u8, 92u8) } else { std.bytes.find_byte(tb, start, tn, 47u8) }
+            if i >= tn { break }
+            link_component_into(tb, start, i, mut depth, mut descended)?
+            start = i + 1
+        }
+    } else {
+        for i in 0..tn {
+            if tb[i] == '/' || (opts.allow_backslash && tb[i] == '\\') {
+                link_component_into(tb, start, i, mut depth, mut descended)?
+                start = i + 1
+            }
+        }
+    }
+    link_component_into(tb, start, tn, mut depth, mut descended)?
+}
+
+@inline(always)
+priv fn pi_matches_last_dir(index: PathIndex, parent: [u8], fold: bool) -> bool {
+    let dlen: u64 = index.last_dir_len
+    if dlen != parent.len { return false }
+    let off: u64 = index.last_dir_off
+    pi_eq(index.arena.view_of()[off..off + dlen], parent, fold)
+}
+
+/// Probe `index` for an already-admitted parent directory and refresh `last_dir_*` on hit.
+priv fn pi_lookup_parent_dir(mut index: PathIndex, parent: [u8], fold: bool) -> bool {
+    if index.tags.len() == 0u64 { return false }
+    let (eidx, _) = pi_find_slot_slow(index, parent, pi_hash(parent, fold), fold)
+    if eidx != std.u64.MAX {
+        let e: PathEntry = index.entries[eidx]
+        if e.kind is .ImplicitDir | .Directory {
+            index.last_dir_off = e.off
+            index.last_dir_len = e.len
+            return true
+        }
+    }
+    false
+}
+
+priv fn track_ancestors_bytes(mut index: PathIndex, nb: [u8], last_slash: u64, fold: bool, opts: Options, at: u64, saved_entries: u64, mut undo: Vec<UndoOverwrite>) fails { Error } {
+    if last_slash == 0u64 { return }
+    let parent: [u8] = nb[0..last_slash]
+    if (opts.members is .Stream) || !index.saw_stream {
+        if pi_matches_last_dir(index, parent, fold) || pi_lookup_parent_dir(mut index, parent, fold) { return }
+    }
+    track_ancestors_slow(mut index, nb, last_slash, fold, opts, at, saved_entries, mut undo)?
+}
+
+@cold
+priv fn track_ancestors_slow(mut index: PathIndex, nb: [u8], last_slash: u64, fold: bool, opts: Options, at: u64, saved_entries: u64, mut undo: Vec<UndoOverwrite>) fails { Error } {
+    let last_idx: u64 = std.u64.MAX
+    for i in 0..last_slash + 1u64 {
+        if nb[i] != '/' { continue }
+        let prefix: [u8] = nb[0..i]
+        let ph: u64 = pi_hash(prefix, fold)
+        let (eidx, _) = pi_find_slot(index, prefix, ph, fold)
+        if eidx == std.u64.MAX {
+            last_idx = pi_retain(mut index, prefix, ph, fold, .ImplicitDir, opts, at)?
+        } else {
+            match index.entries[eidx].kind {
+                .Symlink => fail Error.PathRejected { at, fault: .ParentEscape },
+                .TargetDir => {
+                    pi_overwrite(mut index, eidx, .ImplicitDir, saved_entries, mut undo)
+                    last_idx = eidx
+                },
+                .File => {
+                    if !(opts.members is .Stream) { fail Error.PathRejected { at, fault: .Conflict } }
+                    last_idx = std.u64.MAX
+                },
+                .Reserved => fail Error.PathRejected { at, fault: .Conflict },
+                .ImplicitDir | .Directory => last_idx = eidx,
+            }
+        }
+    }
+    if last_idx != std.u64.MAX && ((opts.members is .Stream) || !index.saw_stream) {
+        let e: PathEntry = index.entries[last_idx]
+        index.last_dir_off = e.off
+        index.last_dir_len = e.len
+    }
+}
+
+priv fn parent_len(path: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return i }
+    }
+    0
+}
+
+priv fn push_key_bytes(mut out: std.bytes.Bytes, seg: [u8], opts: Options) {
+    if !opts.fold_ascii_case || !has_ascii_upper(seg) {
+        out.push_bytes(seg)
+        return
+    }
+    let run: u64 = 0
+    for i in 0..seg.len {
+        let c: u8 = seg[i]
+        if c >= 'A' && c <= 'Z' {
+            if i > run { out.push_bytes(seg[run..i]) }
+            out.push_byte(c + 32u8)
+            run = i + 1
+        }
+    }
+    if run < seg.len { out.push_bytes(seg[run..seg.len]) }
+}
+
+priv fn check_target_parents(mut index: PathIndex, path: str, target: str, opts: Options, at: u64) fails { Error } {
+    let path_b: [u8] = path
+    let tgt_b: [u8] = target
+    let init_len: u64 = parent_len(path, path_b.len)
+    let prefix = std.bytes.Bytes.with_capacity(init_len + tgt_b.len + 1u64)
+    if init_len > 0 { prefix.push_bytes(path_b[0..init_len]) }
+    let start: u64 = 0
+    for i in 0..tgt_b.len + 1 {
+        if i < tgt_b.len && tgt_b[i] != '/' && !(opts.allow_backslash && tgt_b[i] == '\\') { continue }
+        if i > start {
+            if target[start..i] == ".." {
+                let cut: u64 = std.bytes.rfind_byte(prefix.view_of(), '/') ?? 0u64
+                prefix.truncate(cut)
+            } else if target[start..i] != "." {
+                if prefix.len() > 0 { prefix.push_byte('/') }
+                push_key_bytes(mut prefix, tgt_b[start..i], opts)
+                if i < tgt_b.len {
+                    let pb: [u8] = prefix.view_of()
+                    let ph: u64 = pi_hash(pb, false)
+                    let (eidx, _) = pi_find_slot(index, pb, ph, false)
+                    if eidx == std.u64.MAX {
+                        if !std.bytes.eq(pb, path_b) {
+                            let _ = pi_retain(mut index, pb, ph, false, .TargetDir, opts, at)?
+                        }
+                    } else if index.entries[eidx].kind is .Symlink {
+                        fail Error.LinkRejected { at, fault: .ParentEscape }
+                    }
+                }
+            }
+        }
+        start = i + 1
+    }
+}
+
+priv fn hardlink_target(mut index: PathIndex, target: str, opts: Options, at: u64, saved_entries: u64, mut undo: Vec<UndoOverwrite>) -> str fails { Error } {
+    let name = normalize_hardlink_target(target, opts, at)?
+    let fold: bool = needs_fold(name, opts)
+    reserve_hardlink_source(mut index, name, fold, opts, at, saved_entries, mut undo)?
+    name
+}
+
+priv fn reserve_hardlink_source(mut index: PathIndex, raw_name: str, fold: bool, opts: Options, at: u64, saved_entries: u64, mut undo: Vec<UndoOverwrite>) fails { Error } {
+    let nb: [u8] = raw_name
+    let last_slash: u64 = std.bytes.rfind_byte(nb, '/') ?? 0u64
+    try { track_ancestors_bytes(mut index, nb, last_slash, fold, opts, at, saved_entries, mut undo)? } catch { e => fail link_error_at(e, at) }
+    let h: u64 = pi_hash(nb, fold)
+    let (eidx, _) = pi_find_slot(index, nb, h, fold)
+    if eidx != std.u64.MAX {
+        let kind: Occupant = index.entries[eidx].kind
+        if kind is .Symlink { fail Error.LinkRejected { at, fault: .ParentEscape } }
+        if kind is .Directory | .ImplicitDir { fail Error.LinkRejected { at, fault: .NotPriorFile } }
+        if opts.members is .Extract {
+            if !(kind is .File) { fail Error.LinkRejected { at, fault: .NotPriorFile } }
+            if opts.fold_ascii_case && !pi_has_exact_file(index, eidx, nb) {
+                fail Error.LinkRejected { at, fault: .NotPriorFile }
+            }
+        }
+        if kind is .TargetDir && !(opts.members is .DirectoryIndex) {
+            pi_overwrite(mut index, eidx, .Reserved, saved_entries, mut undo)
+        }
+        return
+    }
+    if opts.members is .Extract { fail Error.LinkRejected { at, fault: .NotPriorFile } }
+    let _ = pi_retain(mut index, nb, h, fold, .Reserved, opts, at)?
+}
+
+/// Both halves use the same admission rule. `name` must already be canonical (no `.`, `..`,
+/// empty segments, trailing `/`, or `\\`). Returns the exact link text for symlinks and the
+/// checked root-relative name for hardlinks in every member mode.
+priv fn path_index_admit(mut index: PathIndex, name: str, kind: Kind, link: str, opts: Options, at: u64) -> str fails { Error } {
+    let nb: [u8] = name
+    let scan: u64 = scan_canonical_path_bytes(nb, nb.len)
+    if (scan & 4u64) != 0u64 {
+        // Run the slow normalizer first so lexical, root, and parent faults keep their variant.
+        let _ = try {
+            normalize_path_slow(name, Options { max_path_bytes: nb.len, ..opts })?
+        } catch { e => fail stamp_error_at(e, at) }
+        fail Error.PathRejected { at, fault: .Conflict }
+    }
+    let seg_start: u64 = scan >> 3u64
+    let last_slash: u64 = if seg_start > 0u64 { seg_start - 1u64 } else { 0u64 }
+    let fold: bool = ((scan & 1u64) != 0u64) && opts.fold_ascii_case
+    if kind is .Regular | .Directory {
+        admit_simple_bytes(mut index, name, last_slash, fold, kind, opts, at)?
+        return link.clone()
+    }
+    admit_key_slow(mut index, name, last_slash, fold, kind, link, true, opts, at)?
+}
+
+/// Fast admission for canonical `.Regular` or `.Directory` entries; never clones `link`.
+@inline(always)
+priv fn admit_simple_scanned(mut index: PathIndex, nb: [u8], scan: u64, kind: Kind, opts: Options, at: u64) fails { Error } {
+    let seg_start: u64 = scan >> 3u64
+    let last_slash: u64 = if seg_start > 0u64 { seg_start - 1u64 } else { 0u64 }
+    let fold: bool = ((scan & 1u64) != 0u64) && opts.fold_ascii_case
+    admit_simple_bytes(mut index, nb, last_slash, fold, kind, opts, at)?
+}
+
+@inline
+priv fn admit_scanned(mut index: PathIndex, name: str, scan: u64, kind: Kind, link: str, opts: Options, at: u64) -> str fails { Error } {
+    let seg_start: u64 = scan >> 3u64
+    let last_slash: u64 = if seg_start > 0u64 { seg_start - 1u64 } else { 0u64 }
+    let fold: bool = ((scan & 1u64) != 0u64) && opts.fold_ascii_case
+    admit_key_slow(mut index, name, last_slash, fold, kind, link, true, opts, at)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pi_admit_fast_probe(mut index: PathIndex, nb: [u8], last_slash: u64, fold: bool, kind: Kind, opts: Options, at: u64) -> bool fails { Error } {
+    let is_stream: bool = opts.members is .Stream
+    if last_slash > 0u64 {
+        if !(is_stream || !index.saw_stream) { return false }
+        let parent: [u8] = nb[0..last_slash]
+        if !pi_matches_last_dir(index, parent, fold) && !pi_lookup_parent_dir(mut index, parent, fold) {
+            return false
+        }
+    }
+    let store: bool = !(opts.members is .DirectoryIndex) || (kind is .Directory)
+    if store && index.used >= index.grow_at { pi_grow(mut index) }
+    let h: u64 = pi_hash(nb, fold)
+    let (eidx, slot) = pi_find_slot(index, nb, h, fold)
+    if eidx != std.u64.MAX { return false }
+    let exact_mode: bool = opts.fold_ascii_case && (opts.members is .Extract)
+    let charge_len: u64 = if store && exact_mode && !(kind is .Directory) && fold { nb.len.saturating_mul(2u64) } else { nb.len }
+    pi_charge(mut index, charge_len, opts, at)?
+    if is_stream { index.saw_stream = true }
+    if store {
+        let node: Occupant = if kind is .Directory { .Directory } else { .File }
+        let (_, off) = pi_insert_new(mut index, nb, h, fold, slot, node, exact_mode)
+        if (kind is .Directory) && (is_stream || !index.saw_stream) {
+            index.last_dir_off = off
+            index.last_dir_len = nb.len
+        }
+    }
+    true
+}
+
+priv fn admit_simple_fold(mut index: PathIndex, nb: [u8], last_slash: u64, kind: Kind, opts: Options, at: u64) fails { Error } {
+    if !pi_admit_fast_probe(mut index, nb, last_slash, true, kind, opts, at)? {
+        let _ = admit_bytes_slow(mut index, nb, "", last_slash, true, kind, "", false, opts, at)?
+    }
+}
+
+priv fn admit_simple_bytes(mut index: PathIndex, nb: [u8], last_slash: u64, fold: bool, kind: Kind, opts: Options, at: u64) fails { Error } {
+    if fold { admit_simple_fold(mut index, nb, last_slash, kind, opts, at)?; return }
+    if !pi_admit_fast_probe(mut index, nb, last_slash, false, kind, opts, at)? {
+        let _ = admit_bytes_slow(mut index, nb, "", last_slash, false, kind, "", false, opts, at)?
+    }
+}
+
+@cold
+priv fn admit_key_slow(mut index: PathIndex, raw_name: str, last_slash: u64, fold: bool, kind: Kind, link: str, want_link: bool, opts: Options, at: u64) -> str fails { Error } {
+    admit_bytes_slow(mut index, raw_name, raw_name, last_slash, fold, kind, link, want_link, opts, at)?
+}
+
+@cold
+priv fn admit_bytes_slow(mut index: PathIndex, nb: [u8], raw_name: str, last_slash: u64, fold: bool, kind: Kind, link: str, want_link: bool, opts: Options, at: u64) -> str fails { Error } {
+    let saved_entries: u64 = index.entries.len()
+    let saved_arena: u64 = index.arena_len
+    let saved_charged: u64 = index.charged
+    let saved_names: u64 = index.names
+    let saved_saw_stream: bool = index.saw_stream
+    let undo: Vec<UndoOverwrite> = []
+    try {
+        admit_slow_inner(mut index, nb, raw_name, last_slash, fold, kind, link, want_link, opts, at, saved_entries, mut undo)?
+    } catch {
+        e => {
+            rollback(mut index, undo, saved_entries, saved_arena, saved_charged, saved_names, saved_saw_stream)
+            fail e
+        },
+    }
+}
+
+priv fn check_prior_occupant(old: Occupant, kind: Kind, members: Members, at: u64) fails { Error } {
+    if (old is .Symlink) || (kind is .Symlink) { fail Error.PathRejected { at, fault: .ParentEscape } }
+    if !(members is .Stream) {
+        if old is .ImplicitDir {
+            if !(kind is .Directory) { fail Error.PathRejected { at, fault: .Conflict } }
+        } else if !(old is .TargetDir) {
+            fail Error.PathRejected { at, fault: .Duplicate }
+        }
+    }
+    if (old is .Reserved) && (kind is .Directory) { fail Error.PathRejected { at, fault: .Conflict } }
+}
+
+priv fn admit_slow_inner(mut index: PathIndex, nb: [u8], raw_name: str, last_slash: u64, fold: bool, kind: Kind, link: str, want_link: bool, opts: Options, at: u64, saved_entries: u64, mut undo: Vec<UndoOverwrite>) -> str fails { Error } {
+    if opts.members is .Stream { index.saw_stream = true }
+    track_ancestors_bytes(mut index, nb, last_slash, fold, opts, at, saved_entries, mut undo)?
+    let h: u64 = pi_hash(nb, fold)
+    let (prior_idx, prior_slot) = pi_find_slot(index, nb, h, fold)
+    if prior_idx != std.u64.MAX {
+        check_prior_occupant(index.entries[prior_idx].kind, kind, opts.members, at)?
+    }
+    let target: str = match kind {
+        .Hardlink => hardlink_target(mut index, link, opts, at, saved_entries, mut undo)?,
+        .Symlink => {
+            try { validate_link_target(raw_name, link, kind, opts)? } catch { e => fail stamp_error_at(e, at) }
+            if fold { check_target_parents(mut index, folded_key(raw_name, opts), link, opts, at)? }
+            else { check_target_parents(mut index, raw_name, link, opts, at)? }
+            if want_link { link.clone() } else { "" }
+        },
+        .Regular | .Directory => if want_link { link.clone() } else { "" },
+    }
+    let node: Occupant = match kind { .Symlink => .Symlink, .Directory => .Directory, .Regular | .Hardlink => .File }
+    let exact_mode: bool = opts.fold_ascii_case && (opts.members is .Extract)
+    let store: bool = !(opts.members is .DirectoryIndex) || (node is .Symlink | .Directory)
+    let grew: bool = false
+    if store && prior_idx == std.u64.MAX && index.used >= index.grow_at { pi_grow(mut index); grew = true }
+    let (cur_idx, slot) = if grew || (kind is .Hardlink | .Symlink) {
+        pi_find_slot(index, nb, h, fold)
+    } else { (prior_idx, prior_slot) }
+    let final_idx: u64 = if cur_idx != std.u64.MAX {
+        if kind is .Hardlink | .Symlink {
+            check_prior_occupant(index.entries[cur_idx].kind, kind, opts.members, at)?
+        }
+        let exact_off: u64 = index.entries[cur_idx].exact_off
+        let exact_state: u8 = index.entries[cur_idx].exact_state
+        let entry_len: u64 = index.entries[cur_idx].len
+        if exact_mode && (node is .File) {
+            if fold {
+                // Reuse the entry's existing raw-spelling slot in place (safe: nothing below
+                // can fail/rollback); otherwise charge and allocate it once (exact_off != 0).
+                if exact_off != 0u64 && entry_len == nb.len {
+                    let av: [u8] = index.arena.view_of_mut()
+                    if exact_off <= av.len && nb.len <= av.len - exact_off {
+                        copy_bytes_fast(mut av, exact_off, nb, nb.len)
+                    }
+                } else if nb.len > 0u64 {
+                    pi_charge_extra_bytes(mut index, nb.len, opts, at)?
+                    exact_off = pi_append_raw(mut index, nb)
+                }
+                exact_state = 2u8
+            } else {
+                exact_state = 1u8
+            }
+        }
+        let ev: [PathEntry] = index.entries.view_of_mut()
+        ev[cur_idx] = PathEntry { kind: node, exact_state, exact_off, ..ev[cur_idx] }
+        cur_idx
+    } else {
+        let charge_len: u64 = if store && exact_mode && (node is .File) && fold { nb.len.saturating_mul(2u64) } else { nb.len }
+        pi_charge(mut index, charge_len, opts, at)?
+        if store {
+            let (eidx, _) = pi_insert_new(mut index, nb, h, fold, slot, node, exact_mode)
+            eidx
+        } else { std.u64.MAX }
+    }
+    if (kind is .Directory) && final_idx != std.u64.MAX && ((opts.members is .Stream) || !index.saw_stream) {
+        let e: PathEntry = index.entries[final_idx]
+        index.last_dir_off = e.off
+        index.last_dir_len = e.len
+    }
+    target
+}
+
+/// Number of `/` separators in an already-canonical relative path.
+@inline
+priv fn count_slashes(path: str) -> u64 {
+    if path.len >= 24u64 { return std.bytes.count_byte(path, 47u8) }
+    let depth: u64 = 0
+    for i in 0..path.len {
+        if path.byte(i) == '/' { depth += 1 }
+    }
+    depth
+}
+
+/// Number of directory components in `entry_path`'s normalized parent (`a/b/link` -> 2,
+/// `./a//b/link` -> 2, `a/b/` -> 1, `link` or `""` -> 0).
+priv fn entry_parent_depth(entry_path: str, allow_backslash: bool) -> u64 fails { Error } {
+    if entry_path.len == 0 { return 0 }
+    if (scan_canonical_path(entry_path, entry_path.len) & 4u64) == 0u64 {
+        return count_slashes(entry_path)
+    }
+    let canonical: str = normalize_path_slow(entry_path, Options { allow_backslash, max_path_bytes: entry_path.len })?
+    count_slashes(canonical)
+}
+
+/// Walk one target component: leading `..` segments may climb up to `entry_parent_depth`, but
+/// any `..` after a normal component (e.g. `d/../../evil`, `d/../x`) is refused so neither
+/// backward- nor forward-referenced symlink ladders can bounce out of the archive root.
+/// Also refuses a Windows drive prefix on any component (including `./C:foo` and `../C:foo`).
+priv fn link_component_into(tb: [u8], start: u64, end: u64, mut depth: u64, mut descended: bool) fails { Error } {
+    let len: u64 = end - start
+    if len == 0 { return }
+    if len == 1 && tb[start] == '.' { return }
+    if len >= 2 && std.text.is_ascii_alpha(tb[start]) && tb[start + 1] == ':' {
+        fail Error.LinkRejected { at: 0, fault: PathFault.DrivePrefix }
+    }
+    if len == 2 && tb[start] == '.' && tb[start + 1] == '.' {
+        if descended || depth == 0 { fail Error.LinkRejected { at: 0, fault: PathFault.ParentEscape } }
+        depth -= 1
+        return
+    }
+    descended = true
+    depth += 1
+}
+
+/// Replace the byte offset of `err` with `at` on every variant that carries one.
+priv fn stamp_error_at(err: Error, at: u64) -> Error {
+    match err {
+        Error.Truncated { .. } => Error.Truncated { at },
+        Error.Checksum { .. } => Error.Checksum { at },
+        Error.BadNumber { field, .. } => Error.BadNumber { at, field },
+        Error.NumberOverflow { field, .. } => Error.NumberOverflow { at, field },
+        Error.BadMagic { .. } => Error.BadMagic { at },
+        Error.UnsupportedType { flag, .. } => Error.UnsupportedType { at, flag },
+        Error.EntryOverrun { declared, written } => Error.EntryOverrun { declared, written },
+        Error.EntryUnderrun { declared, written } => Error.EntryUnderrun { declared, written },
+        Error.TooLarge { what, len, cap, .. } => Error.TooLarge { at, what, len, cap },
+        Error.PaxMalformed { .. } => Error.PaxMalformed { at },
+        Error.PathRejected { fault, .. } => Error.PathRejected { at, fault },
+        Error.LinkRejected { fault, .. } => Error.LinkRejected { at, fault },
+        Error.WrongState { .. } => Error.WrongState { at },
+    }
+}

@@ -1,0 +1,96 @@
+namespace bench.conc
+
+/// (1) Normal app workload: 10-200 concurrent HTTP GET ops over bounded `std.tasks.for_n_unordered`
+/// and `http.Client.Reactor` on `PoolTasks`. Starts an in-process loopback server when `port == 0`.
+pub fn run_normal_arena(
+    ops: u64,
+    concurrency_in: u64,
+    delay_ms: u64,
+    port_in: u16,
+) -> (u64, u64, u64) needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let conc = std.num.clamp<u64>(concurrency_in, 1, MAX_TASK_CONCURRENCY)
+    let ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move ctrs)
+    let srv_ctrs = counters_new()
+    defer std.sync.Shared.release<ArenaCounters>(move srv_ctrs)
+    let seen = std.sync.Shared.new_mutex<Map<u64, u8>>(Map.new())
+    defer std.sync.Shared.release_mutex<Map<u64, u8>>(move seen)
+    let port_ch = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release<u16>(move port_ch)
+    let lats = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer std.sync.Shared.release_mutex<Vec<u64>>(move lats)
+
+    let cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+        .with_max_idle_per_host(0)
+        .with_max_idle_total(0)
+    let t0 = std.sys.Clock.now()
+
+    scope {
+        let has_srv = port_in == 0u16
+        let srv_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let port = port_in
+        if has_srv {
+            srv_tasks.push_linear(fork {
+                let cs = srv_ctrs.share()
+                defer std.sync.Shared.release<ArenaCounters>(move cs)
+                let ss = seen.share()
+                defer std.sync.Shared.release_mutex<Map<u64, u8>>(move ss)
+                http_server_shard(0, 0u16, HttpMode.Delay, 0, delay_ms, false, 60_000, port_ch, cs, ss)
+            })
+            port = port_ch.recv() catch { std.sync.ChannelClosed {} => 0u16 }
+            if port == 0u16 {
+                ctr_stop(srv_ctrs)
+                Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move srv_tasks) { move t => t.join_ok() }
+                let failed = std.num.max<u64>(ops, 1)
+                eprintln("error: normal arena in-process server failed to start")
+                return (0u64, failed, 0u64)
+            }
+        }
+        let target_url = "http://127.0.0.1:$port/b"
+        t0 = std.sys.Clock.now()
+        provide { http.Client.Reactor(cfg) } {
+            std.tasks.for_n_unordered(ops, conc) { i =>
+                let _ = ctr_enter(ctrs)
+                let r0 = std.sys.Clock.now()
+                let ok = match (try { http.Client.get(target_url)?.filter_status_ok()?.text()? }) {
+                    .Ok(body) => body == "ok"
+                    .Err(_) => false
+                }
+                let r1 = std.sys.Clock.now()
+                ctr_leave(ctrs)
+                if ok {
+                    ctr_add_done(ctrs, 1)
+                    ctr_add_checksum(ctrs, checksum_tag(i, 1u64))
+                    let dt = if r1 > r0 { (r1 - r0) / 1000u64 } else { 0u64 }
+                    normal_push_lat(lats, dt)
+                } else {
+                    ctr_add_fail(ctrs, 1)
+                }
+            }
+        }
+        if has_srv {
+            ctr_stop(srv_ctrs)
+            send_stop_request(port)
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move srv_tasks) { move t => t.join_ok() }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let wall_ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let wall_ms = wall_ns / 1_000_000u64
+    let (p50, p99) = std.sync.Shared.with_mutex<Vec<u64>, (u64, u64)>(lats, |mut v| {
+        v.sort_u64()
+        let sl = v.view_of()
+        (pct_sorted(sl, 50, 100), pct_sorted(sl, 99, 100))
+    })
+    let snap = ctr_snap(ctrs)
+    let rps = (snap.completed.to_f64() * 1e9 / wall_ns.to_f64()).to_u64()
+    println("{\"suite\":\"normal\",\"ops\":$ops,\"requested_concurrency\":$concurrency_in,\"effective_concurrency\":$conc,\"delay_ms\":$delay_ms,\"peak_open\":${snap.peak},\"completed\":${snap.completed},\"failed\":${snap.failed},\"wall_ms\":$wall_ms,\"rps\":$rps,\"p50_us\":$p50,\"p99_us\":$p99,\"checksum\":${snap.checksum},\"rss_kib\":${read_vm_hwm_kib()}}")
+    (snap.completed, snap.failed, snap.peak)
+}
+
+priv fn normal_push_lat(lats: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, dt: u64) {
+    std.sync.Shared.with_mutex<Vec<u64>, ()>(lats, |mut v| { v.push(dt) })
+}

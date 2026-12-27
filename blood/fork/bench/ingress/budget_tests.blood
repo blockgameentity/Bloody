@@ -1,0 +1,145 @@
+namespace ingress
+
+priv fn setup_budget_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/proc", "/proc/self", "/cg", "/cg/team", "/cg/team/job"] {
+        std.sys.Fs.create_dir(dir)?
+    }
+    std.sys.write_text("/proc/self/cgroup", "2:memory:/ignore\n0::/tenant/team/job\n")?
+    std.sys.write_text("/proc/self/mountinfo", "12 7 0:30 /tenant /cg rw - cgroup2 cgroup rw\n")?
+}
+
+test "the tightest visible cpu.max wins before rounding including bind roots and fractions" (seed: u64) {
+    provide { std.sys.MemFs } {
+        setup_budget_files()?
+        std.sys.write_text("/cg/cpu.max", "150000 100000\n")?
+        std.sys.write_text("/cg/team/cpu.max", "max 100000")?
+        std.sys.write_text("/cg/team/job/cpu.max", "35000 20000")?
+        let a = pool_budget(8, true, 0)
+        assert a.target == 2
+        assert a.quota == .Some(CpuQuota { quota_us: 150000, period_us: 100000 })
+        assert pool_budget(1, true, 0).target == 1
+        std.sys.write_text("/cg/team/cpu.max", "50000 100000")?
+        let half = pool_budget(8, true, 0)
+        assert half.target == 1
+        assert half.quota == .Some(CpuQuota { quota_us: 50000, period_us: 100000 })
+        let q = 1000 + seed % 399000
+        std.sys.write_text("/cg/team/cpu.max", "$q 100000")?
+        let b = pool_budget(8, true, 0)
+        assert b.target == if q <= 100000 { 1 } else { 2 }
+        assert pool_budget(8, false, 0).target == 8
+    }
+}
+
+test "missing unlimited or malformed controllers fall back to slots and busy hosts give back a lane" {
+    provide { std.sys.MemFs } {
+        assert pool_budget(0, true, 0).target == 1
+        assert pool_budget(4, true, 0).target == 4
+        setup_budget_files()?
+        std.sys.write_text("/cg/cpu.max", "max 100000")?
+        std.sys.write_text("/cg/team/job/cpu.max", "10000 0")?
+        assert pool_budget(4, true, 0).quota is .None
+        std.sys.write_text("/cg/team/job/cpu.max", "18446744073709551616 100000")?
+        assert pool_budget(4, true, 0).target == 4
+        std.sys.write_text("/proc/loadavg", "0.0 0.1 0.2 9/211 1122")?
+        assert pool_budget(4, true, 0).target == 3
+        assert pool_budget(4, false, 0).target == 4
+        std.sys.write_text("/proc/self/cgroup", "0::/../../outside")?
+        std.sys.write_text("/cg/cpu.max", "50000 100000")?
+        assert pool_budget(4, true, 0).quota is .None
+    }
+}
+
+test "budget caps productive PoolTasks jobs while nested joins retain the whole pool" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        setup_budget_files()?
+        std.sys.write_text("/cg/cpu.max", "50000 100000")?
+        let width = std.tasks.Tasks.width()
+        let b = pool_budget(width, true, 0)
+        let hits = std.sync.Atomic.new<u64>(0)
+        b.run_workers(|i: u64| {
+            let _ = hits.fetch_add(ingress_joined(i + 41), .AcqRel)
+        })
+        assert std.sync.Atomic.into_inner(move hits) == 42
+        assert std.tasks.Tasks.width() == width
+    }
+}
+
+test "the conventional cgroup root is included if mountinfo is unreadable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup/service")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/cgroup", "0::/service\n")?
+        std.sys.write_text("/sys/fs/cgroup/cpu.max", "200000 100000\n")?
+        assert pool_budget(8, true, 0).target == 2
+        std.sys.write_text("/sys/fs/cgroup/service/cpu.max", "25000 50000\n")?
+        assert pool_budget(8, true, 0).target == 1
+        std.sys.write_text("/proc/self/cgroup", "0::/\n")?
+        assert pool_budget(8, true, 0).target == 2
+    }
+}
+
+test "fractional cpu.max leaves room for a join but limits simultaneous request handlers" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live } {
+        setup_budget_files()?
+        std.sys.write_text("/cg/cpu.max", "50000 100000")?
+        let b = pool_budget(std.tasks.Tasks.width(), true, 0)
+        let gate = Ingress.new(2, b.target, 5_000_000_000)
+        assert offered(gate, 1)
+        assert offered(gate, 2)
+        let ran = false
+        let joined: u64 = 0
+        assert gate.run_one(|key: u64| {
+            ran = gate.run_one(|_next: u64| { () })
+            joined = ingress_joined(key)
+        })
+        assert !ran
+        assert joined == 2
+        assert gate.run_one(|key: u64| { joined += key })
+        assert joined == 4
+        gate.close()
+    }
+}
+
+test "quota comparisons preserve fractions and absent controllers retain the selected width" (seed: u64) {
+    let width = 1 + seed % 64
+    provide { std.sys.Fs.Empty } {
+        let fallback = pool_budget(width, false, 0)
+        assert fallback.target == width
+        assert fallback.quota is .None
+        assert pool_budget(width, true, 0) == fallback
+    }
+    let a = cpu_limit("150000 100000")
+    let b = cpu_limit("80000 50000")
+    assert a is .Some(x) && b is .Some(y) && x.tighter(y) && !y.tighter(x)
+    assert cpu_limit("max 100000") is .None
+    assert cpu_limit("0 100000") is .None
+    assert cpu_limit("50000 0") is .None
+}
+
+test "a host sample respects the selected width when no controller is visible" {
+    provide { std.tasks.PoolTasks, std.sys.Fs.Empty } {
+        let b = PoolBudget.sample()
+        assert b.slots == std.tasks.Tasks.width()
+        assert b.quota is .None
+        assert b.target >= 1 && b.target <= b.slots
+        if !std.os.linux() { assert b.target == b.slots }
+    }
+}
+
+test "resampling a narrower CPU mask caps productive work without shrinking scheduler slots" {
+    provide { std.sys.MemFs } {
+        setup_budget_files()?
+        std.sys.write_text("/cg/cpu.max", "max 100000")?
+        let narrow = pool_budget(8, true, 1)
+        assert narrow.slots == 8
+        assert narrow.target == 1
+        assert pool_budget(2, true, 1).target == 1
+        assert pool_budget(8, true, 0).target == 8
+        assert pool_budget(8, true, 16).target == 8
+        assert pool_budget(8, false, 1).target == 8
+        std.sys.write_text("/cg/cpu.max", "150000 100000")?
+        assert pool_budget(8, true, 4).target == 2
+        assert pool_budget(8, true, 1).target == 1
+        assert pool_budget(8, true, 0).target == 2
+    }
+}

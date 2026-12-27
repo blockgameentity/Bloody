@@ -1,0 +1,321 @@
+/// Regression tests for memoized FileId reuse in receipt and non-included dep validation.
+namespace blood.emit
+
+priv fn receipt_memo_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let parent = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    let raw = std.os.temp_dir(parent, "native-receipt-memo")?
+    np_lexical_abs_preserve_case(raw)
+}
+
+priv fn receipt_memo_write(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file(path, bytes.view_of(), .RenameOnly)?
+}
+
+priv fn receipt_memo_escape_inc(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path).view_of() {
+        if b == '\\' || b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    (try std.bytes.to_str(out.view_of())).ok() ?? path
+}
+
+priv fn receipt_memo_replace_with_link(target: str, dest: str, stage_path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.link(target, stage_path)?
+    std.os.rename(stage_path, dest)?
+}
+
+priv fn receipt_memo_deps(paths: Vec<str>) -> NativeDeps {
+    NativeDeps { paths: paths.clone(), raw: paths.clone(), dotdots: [] }
+}
+
+priv fn receipt_memo_save(dep_cache: str, src_path: str, dep_paths: Vec<str>, pure_list: Option<Vec<str>>, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let dep_text = "out.o:"
+    for p in dep_paths { dep_text = "$dep_text ${np_escape_depfile_path(p)}" }
+    dep_text = "$dep_text\n"
+    let .Some(deps) = np_parse_depfile_strict_deps(dep_text, src_path) else { return false }
+    let pure_set = Set.new<str>()
+    if pure_list is .Some(list) {
+        for p in list { let _ = pure_set.insert(p.clone()) }
+    }
+    let memo = NativeProbeMemo.new()
+    let (hdr, _) = np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, false, pure_set)?
+    let roots = np_search_roots(src_path, [], [])
+    let .Some((dirs, _)) = np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_set, mut memo) else { return false }
+    let .Some(guard) = np_dirs_guard(dirs, mut memo) else { return false }
+    np_save_receipt(dep_cache, hdr, guard, false, pure_list, dep_text)
+}
+
+test "np_try_receipt reuses memoized FileId across shared headers" {
+    provide { std.os.Libc } {
+        let dir = receipt_memo_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/inc")?
+        std.os.mkdir_all("$dir/objs")?
+        std.os.mkdir_all("$dir/stage")?
+        let tu1 = "$dir/src/tu1.c"
+        let tu2 = "$dir/src/tu2.c"
+        let a_bin = "$dir/src/a.bin"
+        let shared_h = "$dir/inc/shared.h"
+        receipt_memo_write(tu1, "int tu1(void) { return 1; }\n")?
+        receipt_memo_write(tu2, "int tu2(void) { return 2; }\n")?
+        receipt_memo_write(a_bin, "A")?
+        receipt_memo_write(shared_h, "#define SHARED 1\n")?
+        let .Some(orig_shared_fid) = np_file_id_follow(shared_h) else { return assert false }
+        let .Some(orig_a_fid) = np_file_id_follow(a_bin) else { return assert false }
+        let cc = CcIdentity { version: "test clang", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [tu1.clone(), tu2.clone()] }, "$dir/objs", "clang", cc, "", .Test)
+        let disk = blood.drive_core.system_disk()
+        let deps1: Vec<str> = [tu1.clone(), shared_h.clone(), a_bin.clone()]
+        let deps2: Vec<str> = [tu2.clone(), shared_h.clone(), a_bin.clone()]
+        assert receipt_memo_save("$dir/objs/tu1.d", tu1, deps1, .Some([a_bin.clone()]), mut disk)?
+        assert receipt_memo_save("$dir/objs/tu2.d", tu2, deps2, .Some([a_bin.clone()]), mut disk)?
+        let memo = NativeProbeMemo.new()
+        let roots = np_search_roots(tu1, plan.include_dirs, plan.c_flags)
+        let roots2 = np_search_roots(tu2, plan.include_dirs, plan.c_flags)
+        let hit1 = np_try_receipt(mut disk, mut memo, plan, plan.sources[0], "$dir/objs/tu1.d", tu1, roots, plan.c_flags)?
+        assert hit1 is .Some(_)
+        if memo.files.get_view_str(shared_h) is .Some(entry) {
+            assert entry.file_id == .Some(orig_shared_fid)
+        } else {
+            return assert false
+        }
+        receipt_memo_replace_with_link(a_bin, shared_h, "$dir/stage/swap.h")?
+        let .Some(new_shared_fid) = np_file_id_follow(shared_h) else { return assert false }
+        assert new_shared_fid == orig_a_fid
+        assert new_shared_fid != orig_shared_fid
+        let hit2 = np_try_receipt(mut disk, mut memo, plan, plan.sources[1], "$dir/objs/tu2.d", tu2, roots2, plan.c_flags)?
+        assert hit2 is .Some(_)
+        let fresh = NativeProbeMemo.new()
+        let miss = np_try_receipt(mut disk, mut fresh, plan, plan.sources[1], "$dir/objs/tu2.d", tu2, roots2, plan.c_flags)?
+        assert miss is .None
+    }
+}
+
+test "np_try_receipt validates pure-embed membership and FileId aliases" {
+    provide { std.os.Libc } {
+        let dir = receipt_memo_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/inc")?
+        std.os.mkdir_all("$dir/objs")?
+        std.os.mkdir_all("$dir/stage")?
+        let src_c = "$dir/src/src.c"
+        let a_bin = "$dir/src/a.bin"
+        let b_bin = "$dir/src/b.bin"
+        let extra_bin = "$dir/src/extra.bin"
+        let src_alias = "$dir/src/src_alias.bin"
+        let drop_bin = "$dir/src/drop.bin"
+        let alias_h = "$dir/inc/alias.h"
+        let gone_h = "$dir/inc/gone.h"
+        let shared_h = "$dir/inc/shared.h"
+        let sym_h = "$dir/inc/sym.h"
+        receipt_memo_write(src_c, "int unit(void) { return 0; }\n")?
+        receipt_memo_write(a_bin, "A")?
+        let cc = CcIdentity { version: "test clang", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [src_c.clone()] }, "$dir/objs", "clang", cc, "", .Test)
+        let disk = blood.drive_core.system_disk()
+        let roots = np_search_roots(src_c, plan.include_dirs, plan.c_flags)
+        receipt_memo_replace_with_link(a_bin, b_bin, "$dir/stage/swap.h")?
+        assert receipt_memo_save("$dir/objs/pure_pair.d", src_c, [src_c.clone(), a_bin.clone(), b_bin.clone()], .Some([a_bin.clone(), b_bin.clone()]), mut disk)?
+        let memo_a = NativeProbeMemo.new()
+        let hit_a = np_try_receipt(mut disk, mut memo_a, plan, plan.sources[0], "$dir/objs/pure_pair.d", src_c, roots, plan.c_flags)?
+        let .Some(hit_a_probed) = hit_a else { return assert false }
+        assert hit_a_probed.pure_embeds == .Some([a_bin.clone(), b_bin.clone()])
+        receipt_memo_replace_with_link(a_bin, alias_h, "$dir/stage/swap.h")?
+        assert receipt_memo_save("$dir/objs/alias_dep.d", src_c, [src_c.clone(), alias_h.clone(), a_bin.clone()], .Some([a_bin.clone()]), mut disk)?
+        let memo_b = NativeProbeMemo.new()
+        let miss_b = np_try_receipt(mut disk, mut memo_b, plan, plan.sources[0], "$dir/objs/alias_dep.d", src_c, roots, plan.c_flags)?
+        assert miss_b is .None
+        receipt_memo_replace_with_link(src_c, src_alias, "$dir/stage/swap.h")?
+        assert receipt_memo_save("$dir/objs/self_alias.d", src_c, [src_c.clone(), src_alias.clone()], .Some([src_alias.clone()]), mut disk)?
+        let memo_c = NativeProbeMemo.new()
+        let miss_c = np_try_receipt(mut disk, mut memo_c, plan, plan.sources[0], "$dir/objs/self_alias.d", src_c, roots, plan.c_flags)?
+        assert miss_c is .None
+        receipt_memo_write(extra_bin, "E")?
+        assert receipt_memo_save("$dir/objs/absent_pure.d", src_c, [src_c.clone(), a_bin.clone()], .Some([a_bin.clone(), extra_bin.clone()]), mut disk)?
+        let memo_d = NativeProbeMemo.new()
+        let _ = np_memo_put(mut memo_d, src_c, std.bytes.of_str("int unit(void) { return 0; }\n").view_of())
+        let _ = np_memo_put(mut memo_d, a_bin, std.bytes.of_str("A").view_of())
+        let _ = np_memo_put(mut memo_d, extra_bin, std.bytes.of_str("E").view_of())
+        let miss_d = np_try_receipt(mut disk, mut memo_d, plan, plan.sources[0], "$dir/objs/absent_pure.d", src_c, roots, plan.c_flags)?
+        assert miss_d is .None
+        for seeded_path in [src_c.clone(), a_bin.clone(), extra_bin.clone()] {
+            if memo_d.files.get_view_str(seeded_path) is .Some(entry) {
+                assert entry.file_id is .None
+            } else {
+                return assert false
+            }
+        }
+        receipt_memo_write(gone_h, "#define GONE 1\n")?
+        assert receipt_memo_save("$dir/objs/gone_dep.d", src_c, [src_c.clone(), gone_h.clone(), a_bin.clone()], .Some([a_bin.clone()]), mut disk)?
+        std.os.unlink(gone_h)?
+        let memo_e = NativeProbeMemo.new()
+        let miss_e = np_try_receipt(mut disk, mut memo_e, plan, plan.sources[0], "$dir/objs/gone_dep.d", src_c, roots, plan.c_flags)?
+        assert miss_e is .None
+        receipt_memo_write(drop_bin, "D")?
+        receipt_memo_write(shared_h, "#define SHARED 2\n")?
+        assert receipt_memo_save("$dir/objs/drop_pure.d", src_c, [src_c.clone(), shared_h.clone(), drop_bin.clone()], .Some([drop_bin.clone()]), mut disk)?
+        std.os.unlink(drop_bin)?
+        let memo_f = NativeProbeMemo.new()
+        let miss_f = np_try_receipt(mut disk, mut memo_f, plan, plan.sources[0], "$dir/objs/drop_pure.d", src_c, roots, plan.c_flags)?
+        assert miss_f is .None
+        if !std.os.windows() {
+            std.os.symlink(a_bin, sym_h)?
+            assert receipt_memo_save("$dir/objs/sym_dep.d", src_c, [src_c.clone(), sym_h.clone(), a_bin.clone()], .Some([a_bin.clone()]), mut disk)?
+            let memo_g = NativeProbeMemo.new()
+            let miss_g = np_try_receipt(mut disk, mut memo_g, plan, plan.sources[0], "$dir/objs/sym_dep.d", src_c, roots, plan.c_flags)?
+            assert miss_g is .None
+        }
+    }
+}
+
+test "np_non_included_deps reuses memoized FileId and leaves absent paths uncached" {
+    provide { std.os.Libc } {
+        let dir = receipt_memo_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/inc")?
+        std.os.mkdir_all("$dir/stage")?
+        let src = "$dir/src/unit.c"
+        let a_bin = "$dir/src/a.bin"
+        let shared_h = "$dir/inc/shared.h"
+        receipt_memo_write(src, "int unit(void) { return 0; }\n")?
+        receipt_memo_write(a_bin, "A")?
+        receipt_memo_write(shared_h, "int shared = 1;\n")?
+        let .Some(orig_shared_fid) = np_file_id_follow(shared_h) else { return assert false }
+        let memo = NativeProbeMemo.new()
+        let seeded = np_memo_put(mut memo, shared_h, std.bytes.of_str("int shared = 1;\n").view_of())
+        assert seeded.file_id is .None
+        let inc_path = "$dir/header.inc"
+        receipt_memo_write(inc_path, "${receipt_memo_escape_inc(shared_h)}\n")?
+        let deps = receipt_memo_deps([shared_h.clone(), a_bin.clone(), src.clone()])
+        let disk = blood.drive_core.system_disk()
+        let .Pure(pure1, _) = np_non_included_deps(mut disk, deps, src, inc_path, NP_HEADER_INCLUDE_MAX_BYTES, mut memo) else { return assert false }
+        assert pure1.contains_str(a_bin)
+        assert pure1.len() == 1
+        if memo.files.get_view_str(shared_h) is .Some(entry) {
+            assert entry.file_id == .Some(orig_shared_fid)
+        } else {
+            return assert false
+        }
+        assert !memo.files.contains_str(a_bin)
+        assert !memo.files.contains_str(src)
+        receipt_memo_replace_with_link(a_bin, shared_h, "$dir/stage/swap.h")?
+        let .Pure(pure2, _) = np_non_included_deps(mut disk, deps, src, inc_path, NP_HEADER_INCLUDE_MAX_BYTES, mut memo) else { return assert false }
+        assert pure2.contains_str(a_bin)
+        let fresh = NativeProbeMemo.new()
+        let .Pure(pure3, _) = np_non_included_deps(mut disk, deps, src, inc_path, NP_HEADER_INCLUDE_MAX_BYTES, mut fresh) else { return assert false }
+        assert pure3.len() == 0
+    }
+}
+
+test "np_non_included_deps handles aliased candidates and missing paths" {
+    provide { std.os.Libc } {
+        let dir = receipt_memo_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/inc")?
+        std.os.mkdir_all("$dir/stage")?
+        let src = "$dir/src/unit.c"
+        let a_bin = "$dir/src/a.bin"
+        let b_bin = "$dir/src/b.bin"
+        let missing_bin = "$dir/src/missing.bin"
+        let inc_alias = "$dir/inc/inc_alias.h"
+        let shared_h = "$dir/inc/shared.h"
+        let sym_bin = "$dir/src/sym.bin"
+        receipt_memo_write(src, "int unit(void) { return 0; }\n")?
+        receipt_memo_write(a_bin, "A")?
+        receipt_memo_write(shared_h, "int shared = 2;\n")?
+        receipt_memo_replace_with_link(a_bin, b_bin, "$dir/stage/swap.h")?
+        let disk = blood.drive_core.system_disk()
+        let log_pair = "$dir/pair.inc"
+        receipt_memo_write(log_pair, "${receipt_memo_escape_inc(src)}\n")?
+        let deps_pair = receipt_memo_deps([a_bin.clone(), b_bin.clone(), src.clone()])
+        let m1 = NativeProbeMemo.new()
+        let .Pure(pure1, _) = np_non_included_deps(mut disk, deps_pair, src, log_pair, NP_HEADER_INCLUDE_MAX_BYTES, mut m1) else { return assert false }
+        assert pure1.len() == 2
+        assert pure1.contains_str(a_bin)
+        assert pure1.contains_str(b_bin)
+        receipt_memo_replace_with_link(a_bin, inc_alias, "$dir/stage/swap.h")?
+        let log_alias = "$dir/alias.inc"
+        receipt_memo_write(log_alias, "${receipt_memo_escape_inc(src)}\n${receipt_memo_escape_inc(inc_alias)}\n")?
+        let m2 = NativeProbeMemo.new()
+        let .Pure(pure2, _) = np_non_included_deps(mut disk, deps_pair, src, log_alias, NP_HEADER_INCLUDE_MAX_BYTES, mut m2) else { return assert false }
+        assert pure2.len() == 0
+        let missing_h = "$dir/inc/missing.h"
+        let log_missing = "$dir/missing.inc"
+        receipt_memo_write(log_missing, "${receipt_memo_escape_inc(src)}\n${receipt_memo_escape_inc(missing_h)}\n")?
+        let deps_missing = receipt_memo_deps([missing_bin.clone(), src.clone()])
+        let m3 = NativeProbeMemo.new()
+        assert np_non_included_deps(mut disk, deps_missing, src, log_missing, NP_HEADER_INCLUDE_MAX_BYTES, mut m3) is .Failed
+        let log_present = "$dir/present.inc"
+        receipt_memo_write(log_present, "${receipt_memo_escape_inc(src)}\n")?
+        let m4 = NativeProbeMemo.new()
+        let .Pure(pure4, _) = np_non_included_deps(mut disk, deps_missing, src, log_present, NP_HEADER_INCLUDE_MAX_BYTES, mut m4) else { return assert false }
+        assert pure4.len() == 0
+        if !std.os.windows() {
+            std.os.symlink(shared_h, sym_bin)?
+            let log_sym = "$dir/sym.inc"
+            receipt_memo_write(log_sym, "${receipt_memo_escape_inc(shared_h)}\n")?
+            let deps_sym = receipt_memo_deps([sym_bin.clone(), src.clone()])
+            let m5 = NativeProbeMemo.new()
+            let .Pure(pure5, _) = np_non_included_deps(mut disk, deps_sym, src, log_sym, NP_HEADER_INCLUDE_MAX_BYTES, mut m5) else { return assert false }
+            assert pure5.len() == 0
+        }
+    }
+}
+
+test "np_timestamp_floor_sec floors negative and extreme timestamps without underflow" {
+    for (ns, want) in [
+        (0i64, 0i64),
+        (999_999_999i64, 0i64),
+        (1_000_000_000i64, 1i64),
+        (std.i64.MAX, 9_223_372_036i64),
+        (-1i64, -1i64),
+        (-999_999_999i64, -1i64),
+        (-1_000_000_000i64, -1i64),
+        (-1_000_000_001i64, -2i64),
+        (std.i64.MIN + 999_999_999i64, -9_223_372_036i64),
+        (std.i64.MIN + 999_999_998i64, -9_223_372_036i64),
+        (-9_223_372_036_000_000_000i64, -9_223_372_036i64),
+        (-9_223_372_036_000_000_001i64, -9_223_372_037i64),
+        (std.i64.MIN, -9_223_372_037i64),
+    ] {
+        assert np_timestamp_floor_sec(std.time.Timestamp { ns }) == want
+    }
+}
+
+test "np_try_receipt rejects stale date_time=0 receipts when effective probe flags hide -Wdate-time" {
+    provide { std.os.Libc } {
+        let dir = receipt_memo_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/objs")?
+        let src = "$dir/src/tu.c"
+        let dc = "$dir/objs/tu.d"
+        receipt_memo_write(src, "int tu(void) { return 1; }\n")?
+        let cc = CcIdentity { version: "test clang", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: [src.clone()] }, "$dir/objs", "clang", cc, "", .Test)
+        let disk = blood.drive_core.system_disk()
+        assert receipt_memo_save(dc, src, [src.clone()], .None, mut disk)?
+        let roots = np_search_roots(src, [], [])
+        let cases: Vec<(Vec<str>, bool)> = [
+            ([], true),
+            (["-O2", "-w"], true),
+            (["-Wno-date-time", "-fno-diagnostics-show-option"], true),
+            (["--no-warnings"], false),
+            (["-Xclang", "-w"], false),
+            (["-w", "-Xclang", "-fno-diagnostics-show-option"], false),
+            (["-w", "-fdiagnostics-format=sarif"], false),
+            (["-fdirectives-only"], false),
+        ]
+        for (flags, want_hit) in cases {
+            let memo = NativeProbeMemo.new()
+            let got = np_try_receipt(mut disk, mut memo, plan, plan.sources[0], dc, src, roots, flags)?
+            assert (got is .Some(_)) == want_hit
+        }
+    }
+}

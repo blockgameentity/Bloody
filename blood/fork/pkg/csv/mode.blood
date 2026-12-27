@@ -1,0 +1,273 @@
+namespace csv
+
+/// Prefix scan result returned by [[scan_core]]: consumed byte offset, rows, fields, and next 1-based line.
+@derive(Copy)
+priv struct PrefixResult { priv consumed: u64, priv rows: u64, priv fields: u64, priv line: u64 }
+
+/// Reusable pending-field buffer for the single in-progress row in streaming SIMD mode.
+/// SoA layout keeps plain-field flush to 16 B/field; rows `> 64` columns spill once into `spill`.
+priv struct StreamState {
+    priv starts: [u64; 64]
+    priv ends: [u64; 64]
+    priv quotings: [Quoting; 64]
+    priv len: u64
+    priv all_plain: bool
+    priv spilled: bool
+    priv spill: Vec<FieldSpan>
+}
+priv fn stream_state_new() -> StreamState {
+    StreamState {
+        starts: [0; 64],
+        ends: [0; 64],
+        quotings: [.Plain; 64],
+        len: 0,
+        all_plain: true,
+        spilled: false,
+        spill: [],
+    }
+}
+@inline(always)
+priv fn stream_state_clear(mut p: StreamState) {
+    if p.spilled {
+        p.spill.clear()
+        p.spilled = false
+    }
+    p.len = 0
+    p.all_plain = true
+}
+
+@cold
+priv fn stream_state_spill_push(mut p: StreamState, span: FieldSpan) {
+    if !p.spilled {
+        p.spilled = true
+        p.spill.reserve(128)
+        let i: u64 = 0
+        while i < p.len {
+            p.spill.push(FieldSpan { start: p.starts[i], end: p.ends[i], quoting: p.quotings[i] })
+            i += 1
+        }
+        p.len = 0
+    }
+    p.spill.push(span)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stream_state_push(mut p: StreamState, span: FieldSpan) {
+    if !(span.quoting is .Plain) { p.all_plain = false }
+    let n = p.len
+    if !p.spilled && n < 64 {
+        p.starts[n] = span.start
+        p.ends[n] = span.end
+        p.quotings[n] = span.quoting
+        p.len = n + 1
+    } else {
+        stream_state_spill_push(mut p, span)
+    }
+}
+
+impl FieldSink for StreamState {
+    @inline
+    fn unescape(_s: StreamState) -> bool { false }
+    @inline
+    fn on_field(mut s: StreamState, _field: [u8], _opts: Options, span: FieldSpan) {
+        stream_state_push(mut s, span)
+    }
+    @inline
+    fn on_row(mut _s: StreamState, _row: Row) {}
+}
+
+/// Whether a pass counts exact 1-based lines. [[scan_core]] takes the answer as a type, so
+/// `Options.track_lines == false` monomorphizes every line counter and its branch away.
+priv trait LinePolicy {
+    fn enabled(p: Self) -> bool
+}
+
+@derive(Copy)
+priv struct EagerLinePolicy {}
+
+@derive(Copy)
+priv struct LazyLinePolicy {}
+
+impl LinePolicy for EagerLinePolicy {
+    @inline
+    fn enabled(_p: EagerLinePolicy) -> bool { true }
+}
+
+impl LinePolicy for LazyLinePolicy {
+    @inline
+    fn enabled(_p: LazyLinePolicy) -> bool { false }
+}
+
+/// Whether a fast-path pass permits CR bytes (monomorphized away for LF-only loops).
+priv trait CrMode { fn allow(c: Self) -> bool }
+@derive(Copy) priv struct NoCr {}
+@derive(Copy) priv struct AnyCr {}
+impl CrMode for NoCr { @inline fn allow(_c: NoCr) -> bool { false } }
+impl CrMode for AnyCr { @inline fn allow(_c: AnyCr) -> bool { true } }
+
+/// How many completed rows one [[scan_core]] pass hands back before returning, as a type: the
+/// whole buffer, exactly one row for [[Cursor.scan_row]], or a 64-row/192-field batch.
+priv trait BatchSpan {
+    fn rows(b: Self) -> u64
+}
+
+@derive(Copy)
+priv struct AllRows {}
+
+@derive(Copy)
+priv struct OneRow {}
+
+@derive(Copy)
+priv struct RowBatch {}
+
+impl BatchSpan for AllRows {
+    @inline
+    fn rows(_b: AllRows) -> u64 { 0 }
+}
+
+impl BatchSpan for OneRow {
+    @inline
+    fn rows(_b: OneRow) -> u64 { 1 }
+}
+
+impl BatchSpan for RowBatch {
+    @inline
+    fn rows(_b: RowBatch) -> u64 { 64 }
+}
+
+/// Fixed byte and line origin for lazy error lines; counted only on failure.
+@derive(Copy)
+priv struct LineOrigin { priv at: u64, priv line: u64 }
+
+/// A pass starts at a byte and line in this buffer. Only stepped scans use the
+/// cached block; stream errors are relative to the absolute base offset. Eager scans
+/// advance `start_line`; lazy errors translate their relative lines from `origin`.
+priv struct ScanPlan {
+    priv start_at: u64
+    priv start_line: u64
+    priv origin: LineOrigin
+    priv base_offset: u64
+    priv blk: Block
+    priv blk_valid: bool
+}
+
+@inline(always)
+priv fn scan_plan(line: u64, base_offset: u64) -> ScanPlan {
+    ScanPlan { start_at: 0, start_line: line, origin: LineOrigin { at: 0, line }, base_offset, blk: Block { base: 0, delim: 0, quote: 0, lf: 0, cr: 0 }, blk_valid: false }
+}
+
+/// The direct path holds no pending fields. A streaming pass defers just
+/// the suffix after the last complete record. Keep the SoA layout private
+/// to StreamState, including the fast path for a block of plain fields.
+priv trait Pending {
+    fn buffered(p: Self) -> bool
+    fn clear(mut p: Self)
+    fn push(mut p: Self, span: FieldSpan)
+    fn plain_block(mut p: Self, base: u64, mask: u64, start: u64) -> u64
+    fn len(p: Self) -> u64
+    fn all_plain(p: Self) -> bool
+    fn span(p: Self, i: u64) -> FieldSpan
+}
+
+impl Pending for NoopSink {
+    @inline fn buffered(_p: Self) -> bool { false }
+    @inline fn clear(mut _p: Self) {}
+    @inline fn push(mut _p: Self, _span: FieldSpan) {}
+    @inline fn plain_block(mut _p: Self, _base: u64, _mask: u64, start: u64) -> u64 { start }
+    @inline fn len(_p: Self) -> u64 { 0 }
+    @inline fn all_plain(_p: Self) -> bool { true }
+    @inline fn span(_p: Self, _i: u64) -> FieldSpan { FieldSpan { start: 0, end: 0, quoting: .Plain } }
+}
+
+impl Pending for StreamState {
+    @inline fn buffered(_p: Self) -> bool { true }
+    @inline fn clear(mut p: Self) { stream_state_clear(mut p) }
+    @inline fn push(mut p: Self, span: FieldSpan) { stream_state_push(mut p, span) }
+    @inline fn len(p: Self) -> u64 { if p.spilled { p.spill.len() } else { p.len } }
+    @inline fn all_plain(p: Self) -> bool { p.all_plain }
+    @inline fn span(p: Self, i: u64) -> FieldSpan {
+        if p.spilled { p.spill[i] }
+        else { FieldSpan { start: p.starts[i], end: p.ends[i], quoting: p.quotings[i] } }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn plain_block(mut p: Self, base: u64, mask: u64, start: u64) -> u64 {
+        let rest = mask
+        let at = start
+        let n = p.len
+        if !p.spilled && n + mask.popcount() <= 64 {
+            while rest != 0 {
+                let stop = base + (rest.trailing_zeros() & 63)
+                p.starts[n] = at
+                p.ends[n] = stop
+                p.quotings[n] = .Plain
+                n += 1
+                at = stop + 1
+                rest = rest.clear_lowest()
+            }
+            p.len = n
+        } else {
+            while rest != 0 {
+                let stop = base + (rest.trailing_zeros() & 63)
+                stream_state_push(mut p, FieldSpan { start: at, end: stop, quoting: .Plain })
+                at = stop + 1
+                rest = rest.clear_lowest()
+            }
+        }
+        at
+    }
+}
+
+@inline
+priv fn flush_buf<P: Pending, S: FieldSink>(mut p: P, mut sink: S, data: [u8], o: Options, unesc: Unescape, mut scratch: [u8], mut overflow: std.bytes.Bytes) {
+    let n = Pending.len(p)
+    if n == 0 { return }
+    if Pending.all_plain(p) {
+        for i in 0..n {
+            let sp = Pending.span(p, i)
+            emit_raw(mut sink, data, o, sp.start, sp.end, .Plain)
+        }
+    } else {
+        for i in 0..n {
+            let sp = Pending.span(p, i)
+            emit_quoted(mut sink, data, o, sp.start, sp.end, sp.quoting, unesc, mut scratch, mut overflow)
+        }
+    }
+    Pending.clear(mut p)
+}
+
+/// Pick line tracking once per pass. Direct scans never allocate a pending row.
+@inline
+priv fn scan_direct<S: FieldSink, B: BatchSpan>(data: [u8], mut sink: S, mut plan: ScanPlan, o: Options, unesc: Unescape, mut ubuf: UnescBuf, batch: B) -> PrefixResult fails { Error } {
+    let pending = NoopSink {}
+    if o.track_lines {
+        scan_core(data, mut sink, mut plan, o, unesc, mut ubuf, EagerLinePolicy {}, batch, mut pending)?
+    } else {
+        scan_core(data, mut sink, mut plan, o, unesc, mut ubuf, LazyLinePolicy {}, batch, mut pending)?
+    }
+}
+
+/// A borrowed prefix can end in the middle of any field. Stream positions
+/// are always absolute, including when the caller opts out of row lines.
+priv fn scan_stream<S: FieldSink>(data: [u8], mut sink: S, line: u64, base_offset: u64, o: Options, unesc: Unescape, mut ubuf: UnescBuf, mut pending: StreamState, eof: bool) -> PrefixResult fails { Error } {
+    let plan = scan_plan(line, base_offset)
+    if eof {
+        let direct = NoopSink {}
+        scan_core(data, mut sink, mut plan, o, unesc, mut ubuf, EagerLinePolicy {}, AllRows {}, mut direct)?
+    } else {
+        scan_core(data, mut sink, mut plan, o, unesc, mut ubuf, EagerLinePolicy {}, AllRows {}, mut pending)?
+    }
+}
+
+@inline(always)
+priv fn batch_full(limit: u64, rows: u64, fields: u64) -> bool {
+    limit != 0 && (rows >= limit || fields >= 192)
+}
+
+@inline(always)
+priv fn cache_block(mut plan: ScanPlan, blk: Block, next: u64) {
+    plan.blk = blk
+    plan.blk_valid = next >= blk.base && next - blk.base < 64
+}

@@ -1,0 +1,508 @@
+/// Pure-Blood, stateless reference implementation of `blas.Blas` (`blas.Ref`).
+namespace blas
+
+priv fn mat_strides(trans: Transpose, ld: u64) -> (u64, u64) {
+    match trans {
+        .NoTrans => (ld, 1u64),
+        .Trans => (1u64, ld),
+    }
+}
+
+/// Blue's three-bucket thresholds and exact power-of-two scale factors for `Ref.dnrm2`.
+///
+/// Every scaled input `y` lands in `[2^-450, 2^480]`:
+/// - big (`|x| > 2^480`): `y = |x| * 2^-544` in `(2^-64, 2^480)`
+/// - med (`2^-450 <= |x| <= 2^480`): `y = |x|`
+/// - small (`0 < |x| < 2^-450`): `y = |x| * 2^624` in `[2^-450, 2^174)`
+///
+/// Thus every loop product `y * y` stays strictly normal in `[2^-900, 2^960]` (no overflow for
+/// `n <= 2^52`, where each bucket sum is `<= 2^1012`). Veltkamp splitting (`two_square`) runs only
+/// on `r = hi.sqrt()` in `dd_sqrt`, where `r >= 2^-450` gives every nonzero low half
+/// `|rl| >= ulp(2^-450) = 2^-502` and `rl^2 >= 2^-1004` (strictly normal, no subnormal loss).
+priv const DNRM2_TSML: f64 = std.f64.from_bits(0x23d0_0000_0000_0000u64)
+priv const DNRM2_TBIG: f64 = std.f64.from_bits(0x5df0_0000_0000_0000u64)
+priv const DNRM2_SSML: f64 = std.f64.from_bits(0x66f0_0000_0000_0000u64)
+priv const DNRM2_SSML_INV: f64 = std.f64.from_bits(0x18f0_0000_0000_0000u64)
+priv const DNRM2_SBIG: f64 = std.f64.from_bits(0x1df0_0000_0000_0000u64)
+priv const DNRM2_SBIG_INV: f64 = std.f64.from_bits(0x61f0_0000_0000_0000u64)
+/// Below `2^-600`, `med * 2^1248 < 2^648` rescales into the small bucket without overflow; at or
+/// above `2^-600`, any small-bucket sum (`< 2^409 * 2^-1248 = 2^-839`) is below `2^-239 * med`.
+priv const DNRM2_MED_SML_CUT: f64 = std.f64.from_bits(0x1a70_0000_0000_0000u64)
+/// Guard window `[2^960 - 4*2^907, 2^960 + 4*2^907]` around the scaled overflow threshold
+/// `(2^1024 - 2^970)^2 * 2^-1088` (valid for `n <= 2^52`): since every `|fl(y^2) - y^2| <= 2^-53 * y^2`
+/// and `y^2 >= 0`, total squaring error is at most `2^907` near the threshold, and `dnrm2_accum`
+/// keeps `|lo| <= 0.5 * ulp(hi)` so summation drift is `O(n * u^2)` (`<= 0.5 * 2^907` for
+/// `n <= 2^52`). Only sums inside this window trigger the cold 192-bit fixed-point refinement.
+priv const DNRM2_OVF_WIN_LO: f64 = std.f64.from_bits(0x7bef_ffff_ffff_fffcu64)
+priv const DNRM2_OVF_WIN_HI: f64 = std.f64.from_bits(0x7bf0_0000_0000_0002u64)
+/// Fixed-point base exponent for `dnrm2_big_refine`: three `u64` limbs cover bits `[1860, 2052)`,
+/// giving 80 guard bits below `2^1940` and 4 headroom bits above `2^2048`.
+priv const DNRM2_FP_BASE: i64 = 1860i64
+/// Exact squared round-to-nearest-even midpoints `(2^1024 - k * 2^970)^2 >> 1860` for `k = 1, 3, 5`
+/// (each has low limb `t0 == 0` because `1940 - 1860 = 80 >= 64`).
+/// - `k = 1`: `f64.MAX` (odd) vs `+Inf` (tie -> `+Inf`)
+/// - `k = 3`: `f64.MAX - 1 ulp` (even) vs `f64.MAX` (tie -> `f64.MAX - 1 ulp`)
+/// - `k = 5`: `f64.MAX - 2 ulp` (odd) vs `f64.MAX - 1 ulp` (tie -> `f64.MAX - 1 ulp`)
+priv const DNRM2_T1: (u64, u64) = (0x0000_0000_0001_0000u64, 0x0fff_ffff_ffff_ff80u64)
+priv const DNRM2_T3: (u64, u64) = (0x0000_0000_0009_0000u64, 0x0fff_ffff_ffff_fe80u64)
+priv const DNRM2_T5: (u64, u64) = (0x0000_0000_0019_0000u64, 0x0fff_ffff_ffff_fd80u64)
+
+/// Error-free sum `a + b = s + e` (Knuth TwoSum) for finite, non-overflowing `f64`.
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let bb = s - a
+    (s, (a - (s - bb)) + (b - bb))
+}
+
+/// Adds a non-negative finite term `p` into a normalized non-negative double-double `(hi, lo)`
+/// (`hi >= 0`, `|lo| <= 0.5 * ulp(hi)`) and renormalizes via FastTwoSum. Since `s = fl(hi + p)`
+/// satisfies `|e| <= 0.5 * ulp(s)` and `|lo| <= 0.5 * ulp(s)`, `|t| = |fl(lo + e)| <= ulp(s) <= s`
+/// (and `s == 0` implies `t == 0`), so FastTwoSum is exact and preserves `|nl| <= 0.5 * ulp(nh)`.
+@inline
+priv fn dnrm2_accum(hi: f64, lo: f64, p: f64) -> (f64, f64) {
+    let s = hi + p
+    let e = if hi >= p { (hi - s) + p } else { (p - s) + hi }
+    let t = lo + e
+    let nh = s + t
+    (nh, (s - nh) + t)
+}
+
+/// Error-free square `y^2 = p + e` via Veltkamp splitting (`2^27 + 1`); exact for `|y|` in
+/// `[2^-450, 2^511]` with no FMA library call on baseline targets.
+priv fn two_square(y: f64) -> (f64, f64) {
+    let p = y * y
+    let c = 134217729.0f64 * y
+    let yh = c - (c - y)
+    let yl = y - yh
+    let e = ((yh * yh - p) + 2.0f64 * yh * yl) + yl * yl
+    (p, e)
+}
+
+/// Square root of a normalized positive double-double `hi + lo` (`hi` in `[2^-900, 2^1021]`)
+/// refined by one Newton step.
+priv fn dd_sqrt(hi: f64, lo: f64) -> f64 {
+    let r = hi.sqrt()
+    let (rp, re) = two_square(r)
+    r + ((hi - rp) + (lo - re)) / (2.0f64 * r)
+}
+
+/// Decomposes a finite `f64` into `(m, lsb)` with `v^2 = m^2 * 2^lsb` (`m == 0` for `+-0.0`).
+priv fn f64_sq_parts(v: f64) -> (u64, i64) {
+    let bits = v.to_bits() & 0x7fff_ffff_ffff_ffffu64
+    if bits == 0u64 { return (0u64, 0i64) }
+    let e = bits >> 52u64
+    if e == 0u64 { return (bits, -2148i64) }
+    ((1u64 << 52u64) | (bits & 0x000f_ffff_ffff_ffffu64), 2i64 * e.to_i64() - 2150i64)
+}
+
+/// Shifts the exact 106-bit square `m^2` by `rel` in `[-105, 127]` into the low 192 bits
+/// `(w0, w1, w2)` and reports whether any bit shifted out below bit 0 was nonzero.
+/// For `rel <= 82`, no high bit is lost above bit 191.
+priv fn sq_shift_u192(m: u64, rel: i64) -> (u64, u64, u64, bool) {
+    let sq = std.u64.mul_wide(m, m)
+    if rel >= 0i64 {
+        let sh = rel.to_u64()
+        if sh == 0u64 { return (sq.lo, sq.hi, 0u64, false) }
+        if sh < 64u64 {
+            let r = 64u64 - sh
+            return (sq.lo << sh, (sq.hi << sh) | (sq.lo >> r), sq.hi >> r, false)
+        }
+        if sh == 64u64 { return (0u64, sq.lo, sq.hi, false) }
+        let s = sh - 64u64
+        return (0u64, sq.lo << s, (sq.hi << s) | (sq.lo >> (64u64 - s)), false)
+    }
+    let sh = (-rel).to_u64()
+    if sh < 64u64 {
+        let rem = (sq.lo & ((1u64 << sh) - 1u64)) != 0u64
+        return ((sq.lo >> sh) | (sq.hi << (64u64 - sh)), sq.hi >> sh, 0u64, rem)
+    }
+    if sh == 64u64 { return (sq.hi, 0u64, 0u64, sq.lo != 0u64) }
+    let s = sh - 64u64
+    let rem = sq.lo != 0u64 || (sq.hi & ((1u64 << s) - 1u64)) != 0u64
+    (sq.hi >> s, 0u64, 0u64, rem)
+}
+
+/// Resolves the rare tie where truncated bits below `2^start_base` could carry across `deficit`
+/// units of `2^start_base` (`1 <= deficit < n`). Steps down in 128-bit windows until decided;
+/// every finite `f64` square is a multiple of `2^-2148`, so this finishes in at most 32 steps.
+priv fn dnrm2_cmp_tail(n: u64, x: [f64], incx: u64, start_base: i64, start_deficit: u64) -> i32 {
+    let base = start_base
+    let deficit = start_deficit
+    while base > -2148i64 {
+        base -= 128i64
+        let s0 = 0u64
+        let s1 = 0u64
+        let s2 = 0u64
+        let drop = 0u64
+        for i in 0u64..n {
+            let (m, lsb) = f64_sq_parts(x[i * incx])
+            if m == 0u64 { continue }
+            let rel = lsb - base
+            if rel >= 128i64 { continue }
+            if rel <= -106i64 {
+                drop += 1u64
+                continue
+            }
+            let (w0, w1, _, rem) = sq_shift_u192(m, rel)
+            if rem { drop += 1u64 }
+            let (n0, c0) = std.u64.add_carry(s0, w0, 0u64)
+            let (n1, c1) = std.u64.add_carry(s1, w1, c0)
+            s0 = n0
+            s1 = n1
+            s2 += c1
+        }
+        if s2 > deficit { return 1i32 }
+        if s2 == deficit {
+            return if s0 != 0u64 || s1 != 0u64 || drop != 0u64 { 1i32 } else { 0i32 }
+        }
+        if deficit - s2 >= 2u64 { return -1i32 }
+        // `deficit - s2 == 1`: each dropped remainder is strictly `< 1`, so `tail < drop`.
+        let (u0, c0) = std.u64.add_carry(s0, drop, 0u64)
+        let (u1, c1) = std.u64.add_carry(s1, 0u64, c0)
+        if c1 == 0u64 || (u0 == 0u64 && u1 == 0u64) { return -1i32 }
+        // Here `s1 == u64.MAX` and `s0 + drop > 2^64`, so `s0 != 0` and `2^64 - s0 = ~s0 + 1`.
+        deficit = (~s0) + 1u64
+    }
+    -1i32
+}
+
+/// Compares the exact sum of squares `S` (given `acc = sum floor(x_i^2 / 2^1860)` and `dropped`,
+/// the count of entries with nonzero bits below `2^1860`) against `(0, t1, t2) * 2^1860`.
+priv fn dnrm2_cmp_thresh(
+    n: u64,
+    x: [f64],
+    incx: u64,
+    acc: (u64, u64, u64),
+    dropped: u64,
+    thresh: (u64, u64),
+) -> i32 {
+    let (a0, a1, a2) = acc
+    let (t1, t2) = thresh
+    if a2 > t2 || (a2 == t2 && (a1 > t1 || (a1 == t1 && a0 > 0u64))) { return 1i32 }
+    if a2 == t2 && a1 == t1 && a0 == 0u64 {
+        return if dropped != 0u64 { 1i32 } else { 0i32 }
+    }
+    if dropped == 0u64 { return -1i32 }
+    let (u0, c0) = std.u64.add_carry(a0, dropped, 0u64)
+    let (u1, c1) = std.u64.add_carry(a1, 0u64, c0)
+    let (u2, c2) = std.u64.add_carry(a2, 0u64, c1)
+    if c2 == 0u64 && (u2 < t2 || (u2 == t2 && (u1 < t1 || (u1 == t1 && u0 == 0u64)))) {
+        return -1i32
+    }
+    // `acc < T < acc + dropped` with `t0 == 0` and `dropped < 2^64` guarantees `a0 != 0`.
+    dnrm2_cmp_tail(n, x, incx, DNRM2_FP_BASE, (~a0) + 1u64)
+}
+
+/// Cold, order-independent, exact 192-bit fixed-point refinement when the big-bucket Neumaier sum
+/// lands inside `[DNRM2_OVF_WIN_LO, DNRM2_OVF_WIN_HI]`. Caller has verified all entries are finite.
+/// For `n <= 2^52`, the true sum is above `2^2048 - 6 * 2^1995 > (2^1024 - 7 * 2^970)^2`, so comparing against
+/// the three exact midpoints `DNRM2_T1`, `DNRM2_T3`, and `DNRM2_T5` rounds to the exact `f64`
+/// (`+Inf`, `f64.MAX`, `f64.MAX - 1 ulp`, or `f64.MAX - 2 ulp`).
+priv fn dnrm2_big_refine(n: u64, x: [f64], incx: u64) -> f64 {
+    let a0 = 0u64
+    let a1 = 0u64
+    let a2 = 0u64
+    let dropped = 0u64
+    for i in 0u64..n {
+        let (m, lsb) = f64_sq_parts(x[i * incx])
+        if m == 0u64 { continue }
+        let rel = lsb - DNRM2_FP_BASE
+        if rel <= -106i64 {
+            dropped += 1u64
+            continue
+        }
+        let (w0, w1, w2, rem) = sq_shift_u192(m, rel)
+        if rem { dropped += 1u64 }
+        let (n0, c0) = std.u64.add_carry(a0, w0, 0u64)
+        let (n1, c1) = std.u64.add_carry(a1, w1, c0)
+        let (n2, c2) = std.u64.add_carry(a2, w2, c1)
+        if c2 != 0u64 { return std.f64.INFINITY }
+        a0 = n0
+        a1 = n1
+        a2 = n2
+    }
+    let acc = (a0, a1, a2)
+    if dnrm2_cmp_thresh(n, x, incx, acc, dropped, DNRM2_T1) >= 0i32 { return std.f64.INFINITY }
+    if dnrm2_cmp_thresh(n, x, incx, acc, dropped, DNRM2_T3) > 0i32 { return std.f64.MAX }
+    if dnrm2_cmp_thresh(n, x, incx, acc, dropped, DNRM2_T5) >= 0i32 {
+        return std.f64.from_bits(0x7fef_ffff_ffff_fffeu64)
+    }
+    std.f64.from_bits(0x7fef_ffff_ffff_fffdu64)
+}
+
+/// Stateless pure-Blood reference provider for `Blas` (row-major, zero FFI, zero allocation).
+pub layer Ref: Blas {
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        let acc: f32 = 0.0f32
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        let acc: f64 = 0.0f64
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f32 { return }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { Error } {
+        validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f64 { return }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f32 { return }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f64 { return }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f32 }
+        // Accumulate in `f64` so long vectors do not stall in `f32` `ssq` and `sqrt(ssq)`
+        // rounding does not cause spurious overflow to `+Inf` near `f32.MAX`.
+        let scale: f64 = 0.0f64
+        let ssq: f64 = 1.0f64
+        let has_inf: bool = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f32.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.to_f64().abs()
+                if ax != 0.0f64 {
+                    if scale < ax {
+                        let r = scale / ax
+                        ssq = 1.0f64 + ssq * r * r
+                        scale = ax
+                    } else {
+                        let r = ax / scale
+                        ssq += r * r
+                    }
+                }
+            }
+        }
+        if has_inf { std.f32.INFINITY } else { (scale * ssq.sqrt()).to_f32() }
+    }
+
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { Error } {
+        validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f64 }
+        let bh = 0.0f64
+        let bl = 0.0f64
+        let mh = 0.0f64
+        let ml = 0.0f64
+        let sh = 0.0f64
+        let sl = 0.0f64
+        let has_inf = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f64.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.abs()
+                if ax > DNRM2_TBIG {
+                    let y = ax * DNRM2_SBIG
+                    let (nh, nl) = dnrm2_accum(bh, bl, y * y)
+                    bh = nh
+                    bl = nl
+                } else if ax < DNRM2_TSML {
+                    if ax != 0.0f64 {
+                        let y = ax * DNRM2_SSML
+                        let (nh, nl) = dnrm2_accum(sh, sl, y * y)
+                        sh = nh
+                        sl = nl
+                    }
+                } else {
+                    let (nh, nl) = dnrm2_accum(mh, ml, ax * ax)
+                    mh = nh
+                    ml = nl
+                }
+            }
+        }
+        if has_inf { return std.f64.INFINITY }
+        if bh > 0.0f64 {
+            if mh > 0.0f64 {
+                let mt = (mh * DNRM2_SBIG) * DNRM2_SBIG
+                let mte = (ml * DNRM2_SBIG) * DNRM2_SBIG
+                let (s, se) = two_sum(bh, mt)
+                bh = s
+                bl += se + mte
+            }
+            let (hi, lo) = two_sum(bh, bl)
+            if hi > DNRM2_OVF_WIN_HI { return std.f64.INFINITY }
+            if hi >= DNRM2_OVF_WIN_LO { return dnrm2_big_refine(n, x, incx) }
+            return dd_sqrt(hi, lo) * DNRM2_SBIG_INV
+        }
+        if sh > 0.0f64 && mh < DNRM2_MED_SML_CUT {
+            if mh > 0.0f64 {
+                let mt = (mh * DNRM2_SSML) * DNRM2_SSML
+                let mte = (ml * DNRM2_SSML) * DNRM2_SSML
+                let (s, se) = two_sum(sh, mt)
+                sh = s
+                sl += se + mte
+            }
+            let (hi, lo) = two_sum(sh, sl)
+            return dd_sqrt(hi, lo) * DNRM2_SSML_INV
+        }
+        if mh == 0.0f64 { return 0.0f64 }
+        let (hi, lo) = two_sum(mh, ml)
+        dd_sqrt(hi, lo)
+    }
+
+    fn sgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { Error } {
+        validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
+        if alpha == 0.0f32 || len_x == 0u64 { return }
+        let (as_i, as_j) = mat_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f32 = 0.0f32
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    fn dgemv(
+        trans: Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { Error } {
+        validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        scale_or_zero_vec_f64(len_y, beta, mut y, incy)?
+        if alpha == 0.0f64 || len_x == 0u64 { return }
+        let (as_i, as_j) = mat_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f64 = 0.0f64
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    fn sgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { Error } {
+        validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f32 || k == 0u64 { return }
+        let (as_i, as_p) = mat_strides(trans_a, lda)
+        let (bs_p, bs_j) = mat_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f32 = 0.0f32
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+
+    fn dgemm(
+        trans_a: Transpose,
+        trans_b: Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { Error } {
+        validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f64 || k == 0u64 { return }
+        let (as_i, as_p) = mat_strides(trans_a, lda)
+        let (bs_p, bs_j) = mat_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f64 = 0.0f64
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+}

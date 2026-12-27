@@ -1,0 +1,576 @@
+/// Tests for Linux `posix_spawn_file_actions_addchdir_np` fallback path candidate building and
+/// `fork` + `chdir` + `execve` execution (exercised directly on Linux even when glibc 2.29+ is
+/// present).
+namespace std;
+
+priv fn lc_read_cstrs(buf: std.bytes.Bytes, offs: Vec<u64>) -> Vec<str> {
+    let v: [u8] = buf.view_of();
+    let out: Vec<str> = [];
+    for off in offs {
+        let end: u64 = off;
+        while end < v.len && v[end] != 0u8 { end += 1u64 }
+        let s: Vec<u8> = [];
+        for i in off..end { s.push(v[i]) }
+        out.push(std.sys.decode_utf8_lossy(s));
+    }
+    out
+}
+
+priv fn lc_hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some((b - 87u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some((b - 55u8).to_u64()) }
+    Option.None
+}
+
+priv fn lc_sigblk_has_bit(line: str, bit: u64) -> bool {
+    let prefix: str = "SigBlk:";
+    if !line.starts_with(prefix) || bit >= 64u64 { return false }
+    let i: u64 = prefix.len;
+    while i < line.len && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    if i >= line.len { return false }
+    let val: u64 = 0u64;
+    let digits: u64 = 0u64;
+    while i < line.len {
+        match lc_hex_digit(line.byte(i)) {
+            Option.Some(d) => { val = (val << 4u64) | d; digits += 1u64; i += 1u64 },
+            Option.None => break,
+        }
+    }
+    digits > 0u64 && (val & (1u64 << bit)) != 0u64
+}
+
+test "linux_append_path_candidates matches posix_spawnp PATH splitting" {
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new();
+    let o1: Vec<u64> = [];
+    assert !linux_append_path_candidates(mut b1, mut o1, "./tool", Option.Some(b"/usr/bin"))
+    assert lc_read_cstrs(b1, o1) == ["./tool"]
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new();
+    let o2: Vec<u64> = [];
+    assert linux_append_path_candidates(mut b2, mut o2, "ls", Option.None)
+    assert lc_read_cstrs(b2, o2) == ["/bin/ls", "/usr/bin/ls"]
+
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new();
+    let o3: Vec<u64> = [];
+    assert linux_append_path_candidates(mut b3, mut o3, "ar", Option.Some(b":/opt/bin/:/usr/local/bin:"))
+    assert lc_read_cstrs(b3, o3) == ["ar", "/opt/bin/ar", "/usr/local/bin/ar", "ar"]
+
+    let b4: std.bytes.Bytes = std.bytes.Bytes.new();
+    let o4: Vec<u64> = [];
+    assert linux_append_path_candidates(mut b4, mut o4, "sh", Option.Some(b""))
+    assert lc_read_cstrs(b4, o4) == ["sh"]
+
+    let huge: Vec<u8> = [];
+    for _i in 0u64..4100u64 { huge.push(97u8) }
+    huge.push(58u8);
+    huge.push(47u8); huge.push(98u8); huge.push(105u8); huge.push(110u8);
+    let b5: std.bytes.Bytes = std.bytes.Bytes.new();
+    let o5: Vec<u64> = [];
+    assert linux_append_path_candidates(mut b5, mut o5, "sh", Option.Some(huge[0u64..huge.len()]))
+    assert lc_read_cstrs(b5, o5) == ["/bin/sh"]
+
+    assert lc_sigblk_has_bit("SigBlk:\t0000000000800000", 23u64)
+    assert lc_sigblk_has_bit("SigBlk:\t0000000000810000", 23u64)
+    assert !lc_sigblk_has_bit("SigBlk:\t0000000000000000", 23u64)
+    assert !lc_sigblk_has_bit("SigBlk:", 23u64)
+    assert !lc_sigblk_has_bit("other", 23u64)
+}
+
+/// Spawns `cmd` inside `cmd.cwd` on Linux using `fork` + `chdir` + `execve` when
+/// `posix_spawn_file_actions_addchdir_np` is unavailable. Returns `0` (writing `pid`) or an errno.
+priv fn linux_fork_exec_in_dir(
+    mut pid: std.sys.SpawnPid,
+    child: std.sys.Child,
+    cmd: std.sys.Command,
+    stdin_mode: SpawnStdin,
+    share_file: bool,
+    group: SpawnGroup,
+    argv: Vec<str>,
+    envp: Vec<str>,
+) -> i32 needs { std.os.Libc, std.sys.ProcSys } {
+    let fds = linux_fork_fds_closed()
+    defer linux_fork_fds_close(move fds)
+    let stderr_mode: ForkStderr = if share_file || (cmd.stderr is .MergeStdout) {
+        .MergeStdout
+    } else {
+        .Separate
+    }
+    try {
+        linux_prepare_fork_fds(mut fds, child, cmd, stdin_mode, stderr_mode)?
+    } catch {
+        std.os.Errno { code } => return code,
+    }
+    linux_fork_exec_prepared(mut pid, mut fds, cmd, group, argv, envp)
+}
+
+test "linux_fork_exec_in_dir spawns in cwd without mutating parent cwd and reports errors" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "blood-fork-cwd")?;
+        let parent_before: str = std.sys.cwd()?;
+        // 1. Capture pwd and env via PATH search inside `dir`.
+        let cmd: std.sys.Command = std.sys.command("sh");
+        std.sys.in_dir(mut cmd, dir.clone());
+        std.sys.arg(mut cmd, "-c");
+        std.sys.arg(mut cmd, "printf '%s|%s' \"$(pwd -P)\" \"$$K_FORK\"");
+        cmd.stdout = std.sys.Stream.Capture {};
+        cmd.stderr = std.sys.Stream.MergeStdout {};
+        let child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        pipe_into(mut child.out, "sh")?;
+        let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let rc: i32 = linux_fork_exec_in_dir(
+            mut pid,
+            child,
+            cmd,
+            SpawnStdin.Null,
+            false,
+            SpawnGroup.OwnGroup,
+            ["sh", "-c", "printf '%s|%s' \"$(pwd -P)\" \"$$K_FORK\""],
+            ["PATH=/usr/bin:/bin", "K_FORK=ok"],
+        );
+        assert rc == 0i32 && pid.value > 0i32
+        close_write(mut child.out);
+        child.phase = std.sys.ChildPhase.Spawned { pid };
+        child.grouped = true;
+        let out_bytes: Vec<u8> = [];
+        let err_bytes: Vec<u8> = [];
+        drain(mut child, "sh", std.sys.MAX_CAPTURE_BYTES, mut out_bytes, mut err_bytes)?;
+        let st: std.sys.Exit = abandon(mut child);
+        assert st is std.sys.Exit.Code { code } && code == 0u8
+        assert std.sys.decode_utf8_lossy(out_bytes) == "$dir|ok"
+        assert std.sys.cwd()? == parent_before
+
+        // 2. Missing cwd returns ENOENT and reaps child.
+        let bad_cmd: std.sys.Command = std.sys.command("/bin/true");
+        std.sys.in_dir(mut bad_cmd, "$dir/does-not-exist");
+        let bad_child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        let bad_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let bad_rc: i32 = linux_fork_exec_in_dir(mut bad_pid, bad_child, bad_cmd, SpawnStdin.Null, false, SpawnGroup.None, ["/bin/true"], []);
+        assert bad_rc == std.os.ENOENT && bad_pid.value == 0i32
+
+        // 3. Missing binary returns ENOENT.
+        let miss_cmd: std.sys.Command = std.sys.command("$dir/no-such-bin");
+        std.sys.in_dir(mut miss_cmd, dir.clone());
+        let miss_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let miss_rc: i32 = linux_fork_exec_in_dir(mut miss_pid, bad_child, miss_cmd, SpawnStdin.Null, false, SpawnGroup.None, ["$dir/no-such-bin"], []);
+        assert miss_rc == std.os.ENOENT && miss_pid.value == 0i32
+
+        // 4. Non-executable file returns EACCES (and stderr merges into stdout when share_file/MergeStdout).
+        let noexec: str = "$dir/noexec";
+        std.sys.Fs.write(noexec.clone(), [35u8, 33u8, 47u8, 98u8, 105u8, 110u8, 47u8, 115u8, 104u8, 10u8])?;
+        let ne_cmd: std.sys.Command = std.sys.command("./noexec");
+        std.sys.in_dir(mut ne_cmd, dir.clone());
+        let ne_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let ne_rc: i32 = linux_fork_exec_in_dir(mut ne_pid, bad_child, ne_cmd, SpawnStdin.Null, false, SpawnGroup.None, ["./noexec"], []);
+        assert ne_rc == std.os.EACCES && ne_pid.value == 0i32
+
+        // 5. Detached session (setsid) and independent Stream.Null outputs exit 0; SpawnStdin.Pipe delivers input and closes CLOEXEC pipe.
+        let pin: std.sys.PipeEnds = std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed };
+        pipe_into(mut pin, "cat")?;
+        let extra: std.sys.PipeEnds = std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed };
+        pipe_into(mut extra, "cat")?;
+        let extra_rd: i32 = raw_of(extra.read);
+        let pipe_cmd: std.sys.Command = std.sys.command("/bin/sh");
+        std.sys.in_dir(mut pipe_cmd, dir.clone());
+        pipe_cmd.stdout = std.sys.Stream.Capture {};
+        pipe_cmd.stderr = std.sys.Stream.Null {};
+        let pipe_child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        pipe_into(mut pipe_child.out, "/bin/sh")?;
+        let pipe_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let pipe_script: str = "read line; if [ -e /proc/self/fd/$extra_rd ]; then echo leaked; else echo \"$$line:closed\"; fi";
+        let pipe_rc: i32 = linux_fork_exec_in_dir(
+            mut pipe_pid,
+            pipe_child,
+            pipe_cmd,
+            SpawnStdin.Pipe { raw: raw_of(pin.read) },
+            false,
+            SpawnGroup.Raw { own_group: true, reset_sigpipe: true, detached: true },
+            ["/bin/sh", "-c", pipe_script],
+            ["PATH=/usr/bin:/bin"],
+        );
+        assert pipe_rc == 0i32 && pipe_pid.value > 0i32
+        close_read(mut pin);
+        let _ = try std.os.Libc.write(raw_of(pin.write), b"hi\n");
+        close_write(mut pin);
+        close_read(mut extra);
+        close_write(mut extra);
+        close_write(mut pipe_child.out);
+        pipe_child.phase = std.sys.ChildPhase.Spawned { pid: pipe_pid };
+        pipe_child.grouped = true;
+        let po: Vec<u8> = [];
+        let pe: Vec<u8> = [];
+        drain(mut pipe_child, "/bin/sh", std.sys.MAX_CAPTURE_BYTES, mut po, mut pe)?;
+        let pst: std.sys.Exit = abandon(mut pipe_child);
+        assert pst is std.sys.Exit.Code { code: dc } && dc == 0u8
+        assert std.sys.decode_utf8_lossy(po) == "hi:closed\n"
+
+        // 6. PATH search returns ENOENT when no match exists in PATH.
+        let nomatch_cmd: std.sys.Command = std.sys.command("blood_definitely_missing_bin_278");
+        std.sys.in_dir(mut nomatch_cmd, dir.clone());
+        let nm_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        assert linux_fork_exec_in_dir(mut nm_pid, bad_child, nomatch_cmd, SpawnStdin.Null, false, SpawnGroup.None, ["blood_definitely_missing_bin_278"], []) == std.os.ENOENT
+
+        // 7. Masked signal set propagates to child matching `posix_spawnp` (SIGXCPU=24 -> bit 23).
+        let sig_bit: u64 = 23u64;
+        let mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
+        mask.words[0] = 1u64 << sig_bit;
+        let probe_argv: Vec<str> = ["/bin/sh", "-c", "exec grep '^SigBlk:' /proc/self/status"];
+        let probe_env: Vec<str> = ["PATH=/usr/bin:/bin"];
+        let m_cmd: std.sys.Command = std.sys.command("/bin/sh");
+        std.sys.in_dir(mut m_cmd, dir.clone());
+        m_cmd.stdout = std.sys.Stream.Capture {};
+        let m_child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        pipe_into(mut m_child.out, "/bin/sh")?;
+        let m_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let m_rc: i32 = linux_fork_exec_in_dir(mut m_pid, m_child, m_cmd, SpawnStdin.Null, false, SpawnGroup.Masked { mask }, probe_argv.clone(), probe_env.clone());
+        assert m_rc == 0i32 && m_pid.value > 0i32
+        close_write(mut m_child.out);
+        m_child.phase = std.sys.ChildPhase.Spawned { pid: m_pid };
+        m_child.grouped = true;
+        let mo: Vec<u8> = [];
+        let me: Vec<u8> = [];
+        drain(mut m_child, "/bin/sh", std.sys.MAX_CAPTURE_BYTES, mut mo, mut me)?;
+        let _ = abandon(mut m_child);
+        let fork_blk: str = std.sys.decode_utf8_lossy(mo).trim();
+
+        let s_child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        pipe_into(mut s_child.out, "/bin/sh")?;
+        assert std.sys.ProcSys.actions_init(mut s_child.actions) == 0i32
+        s_child.actions_live = true;
+        assert std.sys.ProcSys.actions_dup(mut s_child.actions, raw_of(s_child.out.write), 1i32) == 0i32
+        let s_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let s_rc: i32 = spawn_in(mut s_pid, "/bin/sh", s_child.actions, SpawnGroup.Masked { mask }, probe_argv, probe_env);
+        close_actions(mut s_child);
+        assert s_rc == 0i32 && s_pid.value > 0i32
+        close_write(mut s_child.out);
+        s_child.phase = std.sys.ChildPhase.Spawned { pid: s_pid };
+        s_child.grouped = true;
+        let so: Vec<u8> = [];
+        let se: Vec<u8> = [];
+        drain(mut s_child, "/bin/sh", std.sys.MAX_CAPTURE_BYTES, mut so, mut se)?;
+        let _ = abandon(mut s_child);
+        let spawn_blk: str = std.sys.decode_utf8_lossy(so).trim();
+        assert fork_blk == spawn_blk
+        let check_msg: str = if lc_sigblk_has_bit(fork_blk, sig_bit) { "ok" } else { fork_blk.clone() };
+        assert check_msg == "ok"
+
+        let _ = try std.os.remove_all(dir);
+    }
+}
+
+test "std.sys.actions_dir rejects embedded NUL bytes with EINVAL on Linux and macOS" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.ProcSys } {
+        let actions = std.sys.SpawnActions { words: [0; 12] }
+        assert std.sys.ProcSys.actions_init(mut actions) == 0
+        defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+        assert std.sys.actions_dir(mut actions, "dir/a\0b") == std.os.EINVAL
+        assert std.sys.actions_dir(mut actions, "\0") == std.os.EINVAL
+        assert std.sys.actions_dir(mut actions, "a\0") == std.os.EINVAL
+        let rc = std.sys.actions_dir(mut actions, ".")
+        assert rc == 0 || rc == std.os.ENOSYS
+    }
+}
+
+test "std.os ENAMETOOLONG and ETIMEDOUT match Linux fallback values" {
+    if !(std.os.target() is .Linux) { return }
+    assert std.os.ENAMETOOLONG == 36
+    assert std.os.ETIMEDOUT == 110
+}
+
+test "fork_read_caller_path preserves raw non-UTF-8 PATH bytes in isolated child" {
+    if !(std.os.target() is .Linux) { return }
+    provide { TreeProbeSys, std.sys.ProcSys } {
+        let pid = TreeProbeSys.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = TreeProbeSys.alarm(5)
+            // Hand raw non-UTF-8 bytes straight to setenv(3) via the sibling std bridge; never read as UTF-8.
+            let want: [u8] = ['p', '/', 'x', 0xFF, 0x80, 'y', ':', '/', 'b', 'i', 'n']
+            let raw_ok = TreeProbeSys.setenv("PATH", os_word(want), 1) == 0 && match fork_read_caller_path() {
+                .Some(got) => std.bytes.eq(got.view_of(), want),
+                .None => false,
+            }
+            let empty_ok = TreeProbeSys.setenv("PATH", "", 1) == 0 && match fork_read_caller_path() {
+                .Some(empty) => empty.len() == 0,
+                .None => false,
+            }
+            let code = if !raw_ok && !empty_ok {
+                43
+            } else if !raw_ok {
+                41
+            } else if !empty_ok {
+                42
+            } else {
+                0
+            }
+            std.sys.ProcSys._exit(code)
+        }
+        let (waited, status) = wait_proc_child(pid)?
+        assert waited == pid
+        assert (status & 127) == 0
+        assert ((status >> 8) & 255) == 0
+    }
+}
+
+/// Opens `/dev/null` read-only and returns its raw descriptor, or `-1` on failure.
+priv fn open_devnull_raw() -> i32 {
+    provide { std.os.Libc } {
+        try {
+            let fd = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+            std.os.into_raw(move fd)
+        } catch {
+            std.os.Errno => -1,
+        }
+    }
+}
+
+/// Builds a fresh `Child` with closed pipe ends for direct `spawn_child_with_mode` tests.
+priv fn fresh_test_child() -> std.sys.Child {
+    std.sys.Child {
+        actions: std.sys.SpawnActions { words: [0; 12] },
+        out: std.sys.PipeEnds { read: .Closed, write: .Closed },
+        err: std.sys.PipeEnds { read: .Closed, write: .Closed },
+        phase: .Built,
+        budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0 },
+    }
+}
+
+/// Runs `spawn_child_with_mode(..., .LinuxFork)` redirecting stdout to `out_file` (non-append) and
+/// returns whether it failed with `EMFILE` naming `/bin/sh`. Always abandons `child`.
+priv fn expect_linux_fork_emfile(cwd: str, out_file: str, stdin_mode: SpawnStdin) -> bool {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exit 0")
+    cmd.stdout = .File { path: out_file.clone(), append: false }
+    cmd.stderr = .Inherit
+    let child = fresh_test_child()
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let hit = try {
+            spawn_child_with_mode(mut child, cmd, stdin_mode, .None, .LinuxFork)?
+            false
+        } catch {
+            std.sys.IoError { kind, path } =>
+                kind == .Other { code: std.os.EMFILE } && path == "/bin/sh",
+        }
+        let _ = abandon(mut child)
+        hit
+    }
+}
+
+/// Opens `/dev/null` once per entry in `want`, verifies the exact lowest-free descriptors are
+/// returned in order (proving zero leaked descriptors), and closes every descriptor it opened.
+priv fn expect_free_fd_slots(want: [i32]) -> bool {
+    let opened: Vec<i32> = Vec.with_capacity(want.len())
+    let matched = true
+    for expected in want {
+        let got = open_devnull_raw()
+        if got >= 0 { opened.push(got) }
+        if got != expected {
+            matched = false
+            break
+        }
+    }
+    provide { std.os.Libc } {
+        for fd in opened { std.sys.close_raw(fd) }
+    }
+    matched
+}
+
+/// Exercises Linux `cwd` fallback descriptor exhaustion inside an isolated forked child across
+/// `pipe2`, `/dev/null` opening, and `lift_above_stdio` on both error-pipe ends.
+priv fn linux_fork_emfile_child(
+    cwd: str,
+    pipe_out: str,
+    null_out: str,
+    null_pipe_out: str,
+    lift_read_out: str,
+    lift_write_out: str,
+) -> i32 {
+    if !(std.os.target() is .Linux) { return 0 }
+    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(15) }
+    // Fill any closed stdio slots and claim the two lowest free descriptors >= 3 so every
+    // descriptor in 0..=slot2 is occupied before lowering RLIMIT_NOFILE to slot2 + 1.
+    let slot1: i32 = -1
+    loop {
+        let raw = open_devnull_raw()
+        if raw < 0 { break }
+        if raw >= 3 {
+            slot1 = raw
+            break
+        }
+    }
+    if slot1 < 3 { return 10 }
+    let slot2 = open_devnull_raw()
+    if slot2 <= slot1 { return 11 }
+    if !set_nofile_soft_limit((slot2 + 1).to_u64()) { return 12 }
+
+    // 1. Sole free slot: stdout open takes slot1, then error-pipe pipe2 hits EMFILE.
+    provide { std.os.Libc } { std.sys.close_raw(slot1) }
+    if !expect_linux_fork_emfile(cwd, pipe_out, .Inherit) { return 13 }
+    if !expect_free_fd_slots([slot1]) { return 14 }
+
+    // 2. Sole free slot with stdin .Null: stdout takes slot1, then /dev/null open hits EMFILE.
+    if !expect_linux_fork_emfile(cwd, null_out, .Null) { return 15 }
+    if !expect_free_fd_slots([slot1]) { return 16 }
+
+    // 3. Two free slots with stdin .Null: stdout and /dev/null succeed, then pipe2 hits EMFILE;
+    //    both opened descriptors must be closed.
+    provide { std.os.Libc } { std.sys.close_raw(slot2) }
+    if !expect_linux_fork_emfile(cwd, null_pipe_out, .Null) { return 17 }
+    if !expect_free_fd_slots([slot1, slot2]) { return 18 }
+
+    // 4. Re-occupy slot2 while leaving slot1 free, then close fds 0 and 1 so free slots are
+    // {0, 1, slot1}. stdout opens at 0 and lifts to slot1; pipe2 gets (0, 1); lifting read (0)
+    // above stdio hits EMFILE and must close both pipe ends.
+    let hold1 = open_devnull_raw()
+    let hold2 = open_devnull_raw()
+    if hold1 != slot1 || hold2 != slot2 { return 19 }
+    provide { std.os.Libc } {
+        std.sys.close_raw(slot1)
+        std.sys.close_raw(0)
+        std.sys.close_raw(1)
+    }
+    if !expect_linux_fork_emfile(cwd, lift_read_out, .Inherit) { return 20 }
+    if !expect_free_fd_slots([0, 1, slot1]) { return 21 }
+
+    // 5. Release slot2 so free slots are {0, 1, slot1, slot2}. stdout lifts to slot1; pipe2 gets
+    //    (0, 1); lifting read (0) moves it to slot2; lifting write (1) hits EMFILE and must close
+    //    slot2 and 1 without leaking or double-closing.
+    provide { std.os.Libc } { std.sys.close_raw(slot2) }
+    if !expect_linux_fork_emfile(cwd, lift_write_out, .Inherit) { return 22 }
+    if !expect_free_fd_slots([0, 1, slot1, slot2]) { return 23 }
+    0
+}
+
+test "Linux cwd fallback preserves Stream.File when descriptor setup hits EMFILE" {
+    if !(std.os.target() is .Linux) { return }
+    let fds_before = io_test_fd_count()?
+    let root = provide { std.os.Libc } { std.os.temp_dir("/tmp", "blood_fork_cwd_emfile")? }
+    defer { provide { std.os.Libc } { cleanup_dir_quiet(root) } }
+    let sentinel = "IMPORTANT_DATA_LONG"
+    let pipe_out = std.path.join(root, "pipe.out")
+    let null_out = std.path.join(root, "null.out")
+    let null_pipe_out = std.path.join(root, "null_pipe.out")
+    let lift_read_out = std.path.join(root, "lift_read.out")
+    let lift_write_out = std.path.join(root, "lift_write.out")
+    let empty_prog_out = std.path.join(root, "empty_prog.out")
+    let ok_out = std.path.join(root, "ok.out")
+    provide { std.sys.SystemFs } {
+        std.sys.write_text(pipe_out, sentinel)?
+        std.sys.write_text(null_out, sentinel)?
+        std.sys.write_text(null_pipe_out, sentinel)?
+        std.sys.write_text(lift_read_out, sentinel)?
+        std.sys.write_text(lift_write_out, sentinel)?
+        std.sys.write_text(empty_prog_out, sentinel)?
+        std.sys.write_text(ok_out, sentinel)?
+    }
+
+    let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    assert pid >= 0
+    if pid == 0 {
+        let code = linux_fork_emfile_child(
+            root,
+            pipe_out,
+            null_out,
+            null_pipe_out,
+            lift_read_out,
+            lift_write_out,
+        )
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    }
+    let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+    assert reaped == pid
+    assert raw_status == 0
+
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text(pipe_out)? == sentinel
+        assert std.sys.Fs.read_text(null_out)? == sentinel
+        assert std.sys.Fs.read_text(null_pipe_out)? == sentinel
+        assert std.sys.Fs.read_text(lift_read_out)? == sentinel
+        assert std.sys.Fs.read_text(lift_write_out)? == sentinel
+    }
+
+    // Empty program name fails before truncating an existing Stream.File target.
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let empty_cmd = std.sys.command("")
+        std.sys.in_dir(mut empty_cmd, root)
+        empty_cmd.stdout = .File { path: empty_prog_out.clone(), append: false }
+        empty_cmd.stderr = .Null
+        let empty_child = fresh_test_child()
+        let empty_missing = try {
+            spawn_child_with_mode(mut empty_child, empty_cmd, .Null, .None, .LinuxFork)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == .NotFound,
+        }
+        let _ = abandon(mut empty_child)
+        assert empty_missing
+    }
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text(empty_prog_out)? == sentinel
+    }
+
+    // Normal fallback success still truncates a longer existing file and leaks no descriptors.
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let ok_cmd = std.sys.command("/bin/sh")
+        std.sys.in_dir(mut ok_cmd, root)
+        std.sys.arg(mut ok_cmd, "-c")
+        std.sys.arg(mut ok_cmd, "printf 'hi'")
+        ok_cmd.stdout = .File { path: ok_out.clone(), append: false }
+        ok_cmd.stderr = .Null
+        let ok_child = fresh_test_child()
+        try {
+            spawn_child_with_mode(mut ok_child, ok_cmd, .Null, .None, .LinuxFork)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = abandon(mut ok_child)
+                fail std.sys.io(kind, path)
+            },
+        }
+        let spawned_pid = match ok_child.phase {
+            .Spawned { pid: p } => p.value,
+            .Built | .Reaped => -1,
+        }
+        assert spawned_pid > 0
+        let (ok_reaped, ok_status) = wait_proc_child(spawned_pid)?
+        assert ok_reaped == spawned_pid
+        assert ok_status == 0
+    }
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text(ok_out)? == "hi"
+    }
+    assert io_test_fd_count()? == fds_before
+}

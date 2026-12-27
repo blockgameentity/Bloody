@@ -1,0 +1,799 @@
+/// Bounded Protobuf wire reader: forward field iteration, typed value access, nested readers,
+/// packed/unpacked repeated values, groups and unknown-field preservation.
+namespace proto
+
+/// One parsed field. Its offsets and decoded varint/length are absolute in the message slice
+/// `Reader.next` iterated; fields are private so every instance came from a checked reader.
+@derive(Copy, Eq, Show)
+pub struct Field {
+    priv number: u32
+    priv wire: WireType
+    priv start: u64
+    priv end: u64
+    priv value_start: u64
+    priv value_end: u64
+    priv varint_bits: u64
+}
+
+@inline(always)
+priv fn Field.make(number: u32, wire: WireType, start: u64, end: u64, value_start: u64, value_end: u64, varint_bits: u64) -> Field {
+    Field { number, wire, start, end, value_start, value_end, varint_bits }
+}
+
+/// The validated field number (`1..=536_870_911`).
+@inline(always)
+pub fn Field.number(f: Field) -> u32 { f.number }
+
+/// The field's wire type.
+@inline(always)
+pub fn Field.wire(f: Field) -> WireType { f.wire }
+
+/// Absolute offset of the field's key byte in the message slice.
+@inline(always)
+pub fn Field.start(f: Field) -> u64 { f.start }
+
+/// Absolute offset just past the field (for a group, past its end tag).
+@inline(always)
+pub fn Field.end(f: Field) -> u64 { f.end }
+
+/// The complete encoded field bytes, including key, length prefix and group end tag.
+@inline
+pub fn Field.raw(f: Field, data: [u8]) -> [u8] {
+    if f.start <= f.end && f.end <= data.len { data[f.start..f.end] } else { data[0..0] }
+}
+
+/// Raw value bytes: the encoded varint/fixed bytes, the length-delimited payload, or a group's
+/// content without its end tag.
+@inline
+pub fn Field.payload(f: Field, data: [u8]) -> [u8] {
+    if f.value_start <= f.value_end && f.value_end <= data.len {
+        data[f.value_start..f.value_end]
+    } else {
+        data[0..0]
+    }
+}
+
+/// Forward, bounded field iterator over one message slice. A reader is Copy so child readers can
+/// return by value; pass the same message slice to every method, including on child readers.
+@derive(Copy)
+pub struct Reader {
+    priv at: u64
+    priv limit: u64
+    priv depth: u64
+    priv fields: u64
+    priv opts: Options
+}
+
+@cold
+priv fn err_message_too_large(size: u64, max: u64) -> Error {
+    Error { at: 0, fault: Fault.MessageTooLarge { size, max } }
+}
+
+@cold
+priv fn err_varint_code(at: u64, code: u64) -> Error {
+    if code == 0u64 {
+        Error { at, fault: Fault.TruncatedVarint }
+    } else {
+        Error { at, fault: Fault.VarintOverflow }
+    }
+}
+
+@cold
+priv fn err_field_limit(at: u64, max: u64) -> Error {
+    Error { at, fault: Fault.FieldLimit { max } }
+}
+
+@cold
+priv fn err_invalid_key(at: u64, value: u64) -> Error {
+    Error { at, fault: Fault.InvalidKey { value } }
+}
+
+@cold
+priv fn err_invalid_field_number(at: u64, number: u64) -> Error {
+    Error { at, fault: Fault.InvalidFieldNumber { number } }
+}
+
+@cold
+priv fn err_invalid_wire_type(at: u64, wire: u32) -> Error {
+    Error { at, fault: Fault.InvalidWireType { wire } }
+}
+
+@cold
+priv fn err_truncated_fixed(at: u64, needed: u64, remaining: u64) -> Error {
+    Error { at, fault: Fault.TruncatedFixed { needed, remaining } }
+}
+
+@cold
+priv fn err_length_oob(at: u64, length: u64, remaining: u64) -> Error {
+    Error { at, fault: Fault.LengthOutOfBounds { length, remaining } }
+}
+
+@cold
+priv fn err_depth_limit(at: u64, max: u64) -> Error {
+    Error { at, fault: Fault.DepthLimit { max } }
+}
+
+@cold
+priv fn err_unexpected_end_group(at: u64, field: u32) -> Error {
+    Error { at, fault: Fault.UnexpectedEndGroup { field } }
+}
+
+@cold
+priv fn err_unexpected_wire(f: Field, want: WireType) -> Error {
+    Error { at: f.start, fault: Fault.UnexpectedWire { number: f.number, want, got: f.wire } }
+}
+
+@cold
+priv fn err_invalid_utf8(at: u64) -> Error {
+    Error { at, fault: Fault.InvalidUtf8 }
+}
+
+@cold
+priv fn err_unknown_limit(at: u64, max: u64) -> Error {
+    Error { at, fault: Fault.UnknownLimit { max } }
+}
+
+@cold
+priv fn err_bad_packed_length(at: u64, length: u64, unit: u64) -> Error {
+    Error { at, fault: Fault.BadPackedLength { length, unit } }
+}
+
+/// A top-level reader over `data`, positioned at byte 0. Fails `MessageTooLarge` when the input
+/// exceeds `opts.max_message_bytes`.
+@inline(always)
+pub fn Reader.new(data: [u8], opts: Options) -> Reader fails { Error } {
+    let n: u64 = data.len()
+    if n > opts.max_message_bytes {
+        fail err_message_too_large(n, opts.max_message_bytes)
+    }
+    Reader { at: 0, limit: n, depth: 0, fields: 0, opts }
+}
+
+@inline(always)
+pub fn Reader.options(r: Reader) -> Options { r.opts }
+@inline(always)
+pub fn Reader.depth(r: Reader) -> u64 { r.depth }
+@inline(always)
+pub fn Reader.at(r: Reader) -> u64 { r.at }
+@inline(always)
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.limit > r.at { r.limit - r.at } else { 0u64 }
+}
+@inline(always)
+pub fn Reader.is_empty(r: Reader) -> bool { r.at >= r.limit }
+
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_decode32(value: u64) -> i32 {
+    let u: u32 = value.to_u32()
+    ((u >> 1u32) ^ (0u32 - (u & 1u32))).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_decode64(value: u64) -> i64 {
+    ((value >> 1u64) ^ (0u64 - (value & 1u64))).to_i64()
+}
+
+/// Decodes the low 32 bits of a 5..=10-byte varint already loaded in `v` (where `mask` is the
+/// 8-bit termination mask `(~movemask(v)) & 0xff`, with bytes 0..3 all continuing).
+/// Returns `(value, step)` with `step` in `5..=10`, or `(0, 11)` on overflow (`b9 > 1`).
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_vec_wide32(v: simd<u8, 16>, mask: u64) -> (u32, u64) {
+    let u: simd<u32, 4> = u8x16_as_u32x4(v)
+    let lo: u32 = std.simd.u32x4.lane(u, 0u64)
+    let hi: u32 = std.simd.u32x4.lane(u, 1u64)
+    let lo1: u32 = (lo & 0x007f_007fu32) | ((lo & 0x7f00_7f00u32) >> 1u32)
+    let val: u32 = (lo1 & 0x3fffu32) | ((lo1 & 0x3fff_0000u32) >> 2u32) | ((hi & 0x0fu32) << 28u32)
+    if (mask & 0x10u64) != 0u64 { return (val, 5u64) }
+    if mask != 0u64 { return (val, mask.trailing_zeros() + 1u64) }
+    let b8: u8 = std.simd.u8x16.lane(v, 8u64)
+    if b8 < 128u8 { return (val, 9u64) }
+    if std.simd.u8x16.lane(v, 9u64) > 1u8 { return (0u32, 11u64) }
+    (val, 10u64)
+}
+
+/// Decodes a 5..=10-byte varint already loaded in `v` (where `mask = (~movemask(v)) & 0xff`,
+/// bytes 0..3 all continuing). Returns `(value, step)` with `step` in `5..=10`, or `(0, 11)`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_vec_wide64(v: simd<u8, 16>, mask: u64) -> (u64, u64) {
+    let u: simd<u32, 4> = u8x16_as_u32x4(v)
+    let w: u64 = std.simd.u32x4.lane(u, 0u64).to_u64() | (std.simd.u32x4.lane(u, 1u64).to_u64() << 32u64)
+    if mask != 0u64 {
+        let step: u64 = mask.trailing_zeros() + 1u64
+        let m: u64 = w & (0xffff_ffff_ffff_ffffu64 >> ((8u64 - step) << 3u64))
+        let x1: u64 = (m & 0x007f_007f_007f_007fu64) | ((m & 0x7f00_7f00_7f00_7f00u64) >> 1u64)
+        let x2: u64 = (x1 & 0x0000_3fff_0000_3fffu64) | ((x1 & 0x3fff_0000_3fff_0000u64) >> 2u64)
+        return ((x2 & 0x0fff_ffffu64) | ((x2 >> 32u64) << 28u64), step)
+    }
+    let x1: u64 = (w & 0x007f_007f_007f_007fu64) | ((w & 0x7f00_7f00_7f00_7f00u64) >> 1u64)
+    let x2: u64 = (x1 & 0x0000_3fff_0000_3fffu64) | ((x1 & 0x3fff_0000_3fff_0000u64) >> 2u64)
+    let lo56: u64 = (x2 & 0x0fff_ffffu64) | ((x2 >> 32u64) << 28u64)
+    let b8: u8 = std.simd.u8x16.lane(v, 8u64)
+    if b8 < 128u8 { return (lo56 | (b8.to_u64() << 56u64), 9u64) }
+    let b9: u8 = std.simd.u8x16.lane(v, 9u64)
+    if b9 > 1u8 { return (0u64, 11u64) }
+    (lo56 | ((b8 & 127u8).to_u64() << 56u64) | (b9.to_u64() << 63u64), 10u64)
+}
+
+/// Branchless SWAR decoder for a 1..=10-byte varint when `src.len - at >= 10`.
+/// Returns `(value, step)` with `step` in `1..=10`, or `(0, 11)` on overflow (`b9 > 1`).
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_swar_u64(src: [u8], at: u64) -> (u64, u64) {
+    let w: u64 = std.bytes.load_u64_le(src, at)
+    let term: u64 = ~w & 0x8080_8080_8080_8080u64
+    let m: u64 = w & (term ^ (term.wrapping_sub(1u64)))
+    let x1: u64 = (m & 0x007f_007f_007f_007fu64) | ((m & 0x7f00_7f00_7f00_7f00u64) >> 1u64)
+    let x2: u64 = (x1 & 0x0000_3fff_0000_3fffu64) | ((x1 & 0x3fff_0000_3fff_0000u64) >> 2u64)
+    let lo56: u64 = (x2 & 0x0fff_ffffu64) | ((x2 >> 32u64) << 28u64)
+    if term != 0u64 {
+        return (lo56, (term.trailing_zeros() >> 3u64) + 1u64)
+    }
+    let b8: u8 = src[at + 8u64]
+    if b8 < 128u8 { return (lo56 | (b8.to_u64() << 56u64), 9u64) }
+    let b9: u8 = src[at + 9u64]
+    if b9 > 1u8 { return (0u64, 11u64) }
+    (lo56 | ((b8 & 127u8).to_u64() << 56u64) | (b9.to_u64() << 63u64), 10u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_bound(src: [u8], at: u64, limit: u64, first: u8) -> (u64, u64) {
+    let _ = first
+    if at + 1u64 >= limit { return (0u64, 0u64) }
+    let end: u64 = if limit <= src.len { limit } else { src.len }
+    match bind.read_uleb128(src[0u64..end], at) {
+        .Ok { value, next } => (value, next - at),
+        .Overflow => (0u64, 11u64),
+        .Truncated => {
+            if limit > src.len { let _: u8 = src[src.len] }
+            (0u64, 0u64)
+        },
+    }
+}
+
+/// Decodes a multi-byte varint near EOF (`src[at] == first >= 128`).
+/// Returns `(value, step)` with `step` in `2..=10`, `0` on truncation, `11` on overflow.
+@overflow(wrap)
+priv fn decode_varint_tail(src: [u8], at: u64, first: u8) -> (u64, u64) {
+    decode_varint_bound(src, at, src.len, first)
+}
+
+/// Decodes one base-128 varint from `data[at..limit]` in registers: `(value, step)` where
+/// `step` is `1..=10` on success, `0` on `TruncatedVarint`, and `11` on `VarintOverflow`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_bounded(data: [u8], at: u64, limit: u64) -> (u64, u64) {
+    if at >= limit { return (0u64, 0u64) }
+    let first: u8 = data[at]
+    if first < 128u8 { return (first.to_u64(), 1u64) }
+    let avail: u64 = limit - at
+    if limit <= data.len {
+        if avail >= 2u64 && data[at + 1u64] < 128u8 {
+            ((first & 127u8).to_u64() | (data[at + 1u64].to_u64() << 7u64), 2u64)
+        } else if avail >= 10u64 {
+            decode_varint_swar_u64(data, at)
+        } else {
+            decode_varint_tail(data[..limit], at, first)
+        }
+    } else {
+        decode_varint_short_slice(data, at, limit, first)
+    }
+}
+
+/// Fallback when a caller passed a slice shorter than `limit`: preserves bounds-trap semantics.
+@cold
+@overflow(wrap)
+priv fn decode_varint_short_slice(data: [u8], at: u64, limit: u64, first: u8) -> (u64, u64) {
+    decode_varint_bound(data, at, limit, first)
+}
+
+/// Decodes and validates the field key at `key_start` for [[Reader.scan_group]] and
+/// [[Reader.next_slow]]. Returns `(key_end, number, wire, fault)` with `fault` set on any invalid
+/// key instead of failing, so callers stay free of nested `fails { Error }` helpers.
+@cold
+@overflow(wrap)
+priv fn parse_key(data: [u8], key_start: u64, limit: u64) -> (u64, u32, u32, Option<Error>) {
+    let (key, kstep) = decode_varint_bounded(data, key_start, limit)
+    if kstep == 0u64 || kstep > 10u64 {
+        return (0u64, 0u32, 0u32, .Some(err_varint_code(key_start, kstep)))
+    }
+    if key > 4_294_967_295u64 {
+        return (0u64, 0u32, 0u32, .Some(err_invalid_key(key_start, key)))
+    }
+    let number64: u64 = key >> 3u64
+    if number64 == 0u64 || number64 > 536_870_911u64 {
+        return (0u64, 0u32, 0u32, .Some(err_invalid_field_number(key_start, number64)))
+    }
+    let wire: u32 = (key & 7u64).to_u32()
+    if wire > 5u32 {
+        return (0u64, 0u32, 0u32, .Some(err_invalid_wire_type(key_start, wire)))
+    }
+    (key_start + kstep, number64.to_u32(), wire, .None)
+}
+
+/// Fast inline key decode for valid 1- and 2-byte keys when `limit <= data.len` and `key_start < limit`.
+/// Returns `(key_end, number, wire)` with `wire == 8` signaling fallback to [[parse_key]].
+@inline(always)
+@overflow(wrap)
+priv fn fast_key12(data: [u8], key_start: u64, limit: u64) -> (u64, u32, u32) {
+    let k0: u8 = data[key_start]
+    if k0.wrapping_sub(8u8) < 120u8 {
+        let w: u32 = (k0 & 7u8).to_u32()
+        if w <= 5u32 { return (key_start + 1u64, (k0 >> 3u8).to_u32(), w) }
+    } else if k0 >= 128u8 && limit - key_start >= 2u64 {
+        let k1: u8 = data[key_start + 1u64]
+        if k1 < 128u8 {
+            let key: u32 = (k0 & 127u8).to_u32() | (k1.to_u32() << 7u32)
+            let num: u32 = key >> 3u32
+            let w: u32 = key & 7u32
+            if num != 0u32 && w <= 5u32 { return (key_start + 2u64, num, w) }
+        }
+    }
+    (0u64, 0u32, 8u32)
+}
+
+/// Decodes a field key using [[fast_key12]] when `limit <= data.len`, falling back to [[parse_key]].
+@inline(always)
+@overflow(wrap)
+priv fn decode_key_in_bounds(data: [u8], key_start: u64, limit: u64, in_bounds: bool) -> (u64, u32, u32, Option<Error>) {
+    if in_bounds {
+        let (ke, nm, wr) = fast_key12(data, key_start, limit)
+        if wr != 8u32 { return (ke, nm, wr, .None) }
+    }
+    parse_key(data, key_start, limit)
+}
+
+/// Fast varint byte-length skip when `limit <= data.len`. Returns `step` in `1..=10`, or `0`/`11` on error.
+@inline(always)
+@overflow(wrap)
+priv fn skip_varint_step(data: [u8], at: u64, limit: u64) -> u64 {
+    if at >= limit { return 0u64 }
+    if data[at] < 128u8 { return 1u64 }
+    let avail: u64 = limit - at
+    if avail >= 8u64 {
+        let w: u64 = std.bytes.load_u64_le(data, at)
+        let term: u64 = ~w & 0x8080_8080_8080_8080u64
+        if term != 0u64 { return (term.trailing_zeros() >> 3u64) + 1u64 }
+        if avail >= 10u64 {
+            if data[at + 8u64] < 128u8 { return 9u64 }
+            return if data[at + 9u64] <= 1u8 { 10u64 } else { 11u64 }
+        }
+    }
+    decode_varint_tail(data[..limit], at, data[at]).1
+}
+
+/// Iteratively consumes fields inside a group until its matching end tag, enforcing depth and field
+/// limits without call-stack recursion (allocates only when a nested group appears). Returns
+/// `(content_end_before_end_tag, end_after_end_tag, updated_fields)` so the caller commits `r` only
+/// after the full group validates.
+@overflow(wrap)
+priv fn scan_group(data: [u8], at: u64, limit: u64, expected: u32, start_level: u64, start_fields: u64, max_fields: u64, max_depth: u64) -> (u64, u64, u64) fails { Error } {
+    let cur_expected: u32 = expected
+    let level: u64 = start_level
+    let fields: u64 = start_fields
+    let stack: [u32; 8] = [0u32; 8]
+    let sp: u64 = 0u64
+    let pending: Vec<u32> = []
+    let in_bounds: bool = limit <= data.len
+    loop (cur: u64 = at) {
+        if cur >= limit {
+            fail Error { at: limit, fault: Fault.UnterminatedGroup { field: cur_expected } }
+        }
+        let key_start: u64 = cur
+        if fields >= max_fields {
+            fail err_field_limit(key_start, max_fields)
+        }
+        fields += 1u64
+        let (key_end, number, wire, key_err) = decode_key_in_bounds(data, key_start, limit, in_bounds)
+        if key_err is .Some(err) { fail err }
+        if wire == 4u32 {
+            if number != cur_expected {
+                fail Error { at: key_start, fault: Fault.MismatchedEndGroup { expected: cur_expected, found: number } }
+            }
+            let ov_len: u64 = pending.len()
+            if ov_len != 0u64 {
+                let top: u64 = ov_len - 1u64
+                cur_expected = pending[top]
+                pending.truncate(top)
+                level -= 1u64
+                continue(key_end)
+            }
+            if sp == 0u64 {
+                break (key_start, key_end, fields)
+            }
+            sp -= 1u64
+            cur_expected = stack[sp]
+            level -= 1u64
+            continue(key_end)
+        }
+        if wire == 3u32 {
+            if level >= max_depth {
+                fail err_depth_limit(key_start, max_depth)
+            }
+            if sp < 8u64 { stack[sp] = cur_expected; sp += 1u64 } else { pending.push(cur_expected) }
+            cur_expected = number
+            level += 1u64
+            continue(key_end)
+        }
+        let after: u64 = match wire {
+            0u32 => {
+                let vstep: u64 = if in_bounds { skip_varint_step(data, key_end, limit) } else { decode_varint_bounded(data, key_end, limit).1 }
+                if vstep == 0u64 || vstep > 10u64 {
+                    fail err_varint_code(key_end, vstep)
+                }
+                key_end + vstep
+            },
+            1u32 => {
+                let remaining: u64 = limit - key_end
+                if remaining < 8u64 {
+                    fail err_truncated_fixed(key_end, 8u64, remaining)
+                }
+                key_end + 8u64
+            },
+            5u32 => {
+                let remaining: u64 = limit - key_end
+                if remaining < 4u64 {
+                    fail err_truncated_fixed(key_end, 4u64, remaining)
+                }
+                key_end + 4u64
+            },
+            2u32 => {
+                let (len, lstep) = decode_varint_bounded(data, key_end, limit)
+                if lstep == 0u64 || lstep > 10u64 {
+                    fail err_varint_code(key_end, lstep)
+                }
+                let after_len: u64 = key_end + lstep
+                let remaining: u64 = limit - after_len
+                if len > remaining {
+                    fail err_length_oob(key_end, len, remaining)
+                }
+                after_len + len
+            },
+            _ => key_end,
+        }
+        continue(after)
+    }
+}
+
+/// Outlined path for [[Reader.next]] when `r.at < r.limit`: handles 3+-byte keys, overlong zero
+/// keys, wide lengths, groups, short tails, and every error path. Returns `Field`
+/// directly (no `Option` tag padding), avoids nested `fails { Error }` helpers, and leaves `r.at`
+/// and `r.fields` unchanged on failure.
+@overflow(wrap)
+priv fn Reader.next_slow(data: [u8], key_start: u64, limit: u64, depth: u64, fields: u64, max_fields: u64, max_depth: u64) -> (Field, u64) fails { Error } {
+    if fields >= max_fields {
+        fail err_field_limit(key_start, max_fields)
+    }
+    let next_fields: u64 = fields + 1u64
+    let (key_end, number, wire, key_err) = decode_key_in_bounds(data, key_start, limit, limit <= data.len)
+    if key_err is .Some(err) { fail err }
+    match wire {
+        0u32 => {
+            let (v, vstep) = decode_varint_bounded(data, key_end, limit)
+            if vstep == 0u64 || vstep > 10u64 {
+                fail err_varint_code(key_end, vstep)
+            }
+            let v_end: u64 = key_end + vstep
+            (Field.make(number, .Varint, key_start, v_end, key_end, v_end, v), next_fields)
+        },
+        2u32 => {
+            let (len, lstep) = decode_varint_bounded(data, key_end, limit)
+            if lstep == 0u64 || lstep > 10u64 {
+                fail err_varint_code(key_end, lstep)
+            }
+            let after_len: u64 = key_end + lstep
+            let remaining: u64 = limit - after_len
+            if len > remaining {
+                fail err_length_oob(key_end, len, remaining)
+            }
+            let v_end: u64 = after_len + len
+            (Field.make(number, .LengthDelimited, key_start, v_end, after_len, v_end, len), next_fields)
+        },
+        1u32 => {
+            let remaining: u64 = limit - key_end
+            if remaining < 8u64 {
+                fail err_truncated_fixed(key_end, 8u64, remaining)
+            }
+            let v_end: u64 = key_end + 8u64
+            (Field.make(number, .Fixed64, key_start, v_end, key_end, v_end, 0u64), next_fields)
+        },
+        5u32 => {
+            let remaining: u64 = limit - key_end
+            if remaining < 4u64 {
+                fail err_truncated_fixed(key_end, 4u64, remaining)
+            }
+            let v_end: u64 = key_end + 4u64
+            (Field.make(number, .Fixed32, key_start, v_end, key_end, v_end, 0u64), next_fields)
+        },
+        3u32 => {
+            if depth >= max_depth {
+                fail err_depth_limit(key_start, max_depth)
+            }
+            let (content_end, after_end, done_fields) = scan_group(data, key_end, limit, number, depth + 1u64, next_fields, max_fields, max_depth)?
+            (Field.make(number, .StartGroup, key_start, after_end, key_end, content_end, 0u64), done_fields)
+        },
+        _ => {
+            fail err_unexpected_end_group(key_start, number)
+        },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_key_fast(data: [u8], at: u64, avail: u64) -> (u32, u64, u32) {
+    let k0: u8 = data[at]
+    let wire: u32 = (k0 & 7u8).to_u32()
+    if k0 < 128u8 { return ((k0 >> 3u8).to_u32(), at + 1u64, wire) }
+    let k1: u8 = data[at + 1u64]
+    if k1 < 128u8 && avail >= 3u64 {
+        return (((k0 & 127u8) >> 3u8).to_u32() | (k1.to_u32() << 4u32), at + 2u64, wire)
+    }
+    (0u32, at + 2u64, wire)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_wire0_fast(data: [u8], ke: u64, rem: u64) -> (u64, u64) {
+    let b1: u8 = data[ke]
+    if b1 < 128u8 { return (1u64, b1.to_u64()) }
+    if rem >= 2u64 {
+        let b2: u8 = data[ke + 1u64]
+        if b2 < 128u8 { return (2u64, (b1 & 127u8).to_u64() | (b2.to_u64() << 7u64)) }
+    }
+    // Caller checked `limit <= data.len` and `ke < limit`, so `data.len - ke` cannot underflow.
+    // Reading across `limit` into valid outer backing bytes avoids `Reader.next_slow` near the end
+    // of a nested submessage; `st <= rem` keeps truncation and overflow bound strictly to `limit`.
+    if data.len - ke >= 10u64 {
+        let (v, st) = decode_varint_swar_u64(data, ke)
+        if st <= 10u64 && st <= rem { return (st, v) }
+    }
+    (0u64, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_wire2_fast(data: [u8], ke: u64, rem: u64) -> (u64, u64) {
+    let b1: u8 = data[ke]
+    if b1 < 128u8 {
+        let len: u64 = b1.to_u64()
+        if len < rem { return (1u64, len) }
+    } else if rem >= 2u64 {
+        let b2: u8 = data[ke + 1u64]
+        if b2 < 128u8 {
+            let len: u64 = (b1 & 127u8).to_u64() | (b2.to_u64() << 7u64)
+            if len <= rem - 2u64 { return (2u64, len) }
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Parses the next field, returning `.None` exactly at the end of this reader's slice. A group
+/// field is skipped as one field (with bounded iterative nested parsing) and returned with its raw
+/// span and content span; an unmatched top-level end tag fails `UnexpectedEndGroup`. On failure,
+/// `r`'s cursor and field count remain unchanged.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.next(mut r: Reader, data: [u8]) -> Option<Field> fails { Error } {
+    let at: u64 = r.at
+    let limit: u64 = r.limit
+    if at >= limit { return .None }
+    let avail: u64 = limit - at
+    if r.fields < r.opts.max_fields && limit <= data.len && avail >= 2u64 {
+        let (num, ke, wire) = decode_key_fast(data, at, avail)
+        if num != 0u32 {
+            let rem: u64 = limit - ke
+            let vs: u64 = ke
+            let ve: u64 = 0u64
+            let vb: u64 = 0u64
+            let wt: WireType = .Varint
+            if wire == 0u32 {
+                let (st, v) = decode_wire0_fast(data, ke, rem)
+                if st != 0u64 { ve = ke + st; vb = v }
+            } else if wire == 2u32 {
+                let (hl, len) = decode_wire2_fast(data, ke, rem)
+                if hl != 0u64 { vs = ke + hl; ve = vs + len; vb = len; wt = .LengthDelimited }
+            } else if wire == 1u32 {
+                if rem >= 8u64 { ve = ke + 8u64; wt = .Fixed64 }
+            } else if wire == 5u32 {
+                if rem >= 4u64 { ve = ke + 4u64; wt = .Fixed32 }
+            }
+            if ve != 0u64 {
+                r.at = ve; r.fields += 1u64
+                return .Some(Field { number: num, wire: wt, start: at, end: ve, value_start: vs, value_end: ve, varint_bits: vb })
+            }
+        }
+    }
+    let (f, nf) = Reader.next_slow(data, at, limit, r.depth, r.fields, r.opts.max_fields, r.opts.max_depth)?
+    r.at = f.end
+    r.fields = nf
+    .Some(f)
+}
+
+/// Fails with `UnexpectedWire` unless `f` has wire type `want`.
+@inline(always)
+pub fn Reader.expect_wire(r: Reader, f: Field, want: WireType) fails { Error } {
+    let _ = r
+    if f.wire == want { return }
+    fail err_unexpected_wire(f, want)
+}
+
+/// Fails with `UnexpectedWire` naming `want`; a readable alias for generated `else` arms.
+@cold
+pub fn Reader.unexpected_wire(r: Reader, f: Field, want: WireType) fails { Error } {
+    r.expect_wire(f, want)?
+}
+
+@inline(always)
+pub fn Reader.uint64(r: Reader, _data: [u8], f: Field) -> u64 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits
+}
+
+@inline(always)
+pub fn Reader.uint32(r: Reader, _data: [u8], f: Field) -> u32 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits.to_u32()
+}
+
+@inline(always)
+pub fn Reader.int64(r: Reader, _data: [u8], f: Field) -> i64 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits.to_i64()
+}
+
+@inline(always)
+pub fn Reader.int32(r: Reader, _data: [u8], f: Field) -> i32 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits.to_i32()
+}
+
+@inline(always)
+pub fn Reader.sint32(r: Reader, _data: [u8], f: Field) -> i32 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    zigzag_decode32(f.varint_bits)
+}
+
+@inline(always)
+pub fn Reader.sint64(r: Reader, _data: [u8], f: Field) -> i64 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    zigzag_decode64(f.varint_bits)
+}
+
+@inline(always)
+pub fn Reader.bool(r: Reader, _data: [u8], f: Field) -> bool fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits != 0u64
+}
+
+@inline(always)
+pub fn Reader.enum_i32(r: Reader, _data: [u8], f: Field) -> i32 fails { Error } {
+    if f.wire != .Varint { fail err_unexpected_wire(f, .Varint) }
+    f.varint_bits.to_i32()
+}
+
+@inline(always)
+priv fn checked_fixed(data: [u8], start: u64, needed: u64) fails { Error } {
+    if start <= data.len && data.len - start >= needed { return }
+    let rem: u64 = if start <= data.len { data.len - start } else { 0u64 }
+    fail err_truncated_fixed(start, needed, rem)
+}
+
+@inline(always)
+priv fn checked_slice(data: [u8], start: u64, end: u64) -> [u8] fails { Error } {
+    if start <= end && end <= data.len { return data[start..end] }
+    let len: u64 = if start <= end { end - start } else { 0u64 }
+    let rem: u64 = if start <= data.len { data.len - start } else { 0u64 }
+    fail err_length_oob(start, len, rem)
+}
+
+@inline(always)
+pub fn Reader.fixed32(r: Reader, data: [u8], f: Field) -> u32 fails { Error } {
+    if f.wire != .Fixed32 { fail err_unexpected_wire(f, .Fixed32) }
+    checked_fixed(data, f.value_start, 4u64)?
+    std.bytes.load_u32_le(data, f.value_start)
+}
+
+@inline(always)
+pub fn Reader.sfixed32(r: Reader, data: [u8], f: Field) -> i32 fails { Error } {
+    if f.wire != .Fixed32 { fail err_unexpected_wire(f, .Fixed32) }
+    checked_fixed(data, f.value_start, 4u64)?
+    std.bytes.load_u32_le(data, f.value_start).to_i32()
+}
+
+@inline(always)
+pub fn Reader.float(r: Reader, data: [u8], f: Field) -> f32 fails { Error } {
+    if f.wire != .Fixed32 { fail err_unexpected_wire(f, .Fixed32) }
+    checked_fixed(data, f.value_start, 4u64)?
+    std.f32.from_bits(std.bytes.load_u32_le(data, f.value_start))
+}
+
+@inline(always)
+pub fn Reader.fixed64(r: Reader, data: [u8], f: Field) -> u64 fails { Error } {
+    if f.wire != .Fixed64 { fail err_unexpected_wire(f, .Fixed64) }
+    checked_fixed(data, f.value_start, 8u64)?
+    std.bytes.load_u64_le(data, f.value_start)
+}
+
+@inline(always)
+pub fn Reader.sfixed64(r: Reader, data: [u8], f: Field) -> i64 fails { Error } {
+    if f.wire != .Fixed64 { fail err_unexpected_wire(f, .Fixed64) }
+    checked_fixed(data, f.value_start, 8u64)?
+    std.bytes.load_u64_le(data, f.value_start).to_i64()
+}
+
+@inline(always)
+pub fn Reader.double(r: Reader, data: [u8], f: Field) -> f64 fails { Error } {
+    if f.wire != .Fixed64 { fail err_unexpected_wire(f, .Fixed64) }
+    checked_fixed(data, f.value_start, 8u64)?
+    std.f64.from_bits(std.bytes.load_u64_le(data, f.value_start))
+}
+
+/// The raw length-delimited payload without copying or UTF-8 validation.
+@inline(always)
+pub fn Reader.bytes_view(r: Reader, data: [u8], f: Field) -> [u8] fails { Error } {
+    if f.wire != .LengthDelimited { fail err_unexpected_wire(f, .LengthDelimited) }
+    checked_slice(data, f.value_start, f.value_end)?
+}
+
+/// A copied length-delimited payload.
+@inline(always)
+pub fn Reader.bytes(r: Reader, data: [u8], f: Field) -> Vec<u8> fails { Error } {
+    let _ = r
+    if f.wire != .LengthDelimited { fail err_unexpected_wire(f, .LengthDelimited) }
+    let payload: [u8] = checked_slice(data, f.value_start, f.value_end)?
+    payload.to_vec()
+}
+
+/// A length-delimited UTF-8 string, validated and copied into an owned `str`. Invalid UTF-8
+/// fails `Fault.InvalidUtf8` with the absolute offset of the offending byte.
+@inline(always)
+pub fn Reader.string(r: Reader, data: [u8], f: Field) -> str fails { Error } {
+    let _ = r
+    if f.wire != .LengthDelimited { fail err_unexpected_wire(f, .LengthDelimited) }
+    let base: u64 = f.value_start
+    let payload: [u8] = checked_slice(data, base, f.value_end)?
+    std.bytes.to_str(payload) catch {
+        Malformed { at } => fail err_invalid_utf8(base + at),
+    }
+}
+
+/// Child reader over a length-delimited submessage or map-entry payload, at `depth + 1`.
+/// Depth limit is checked before returning; field limits restart per message.
+@inline(always)
+pub fn Reader.child(r: Reader, _data: [u8], f: Field) -> Reader fails { Error } {
+    if f.wire != .LengthDelimited { fail err_unexpected_wire(f, .LengthDelimited) }
+    if r.depth >= r.opts.max_depth {
+        fail err_depth_limit(f.start, r.opts.max_depth)
+    }
+    Reader { at: f.value_start, limit: f.value_end, depth: r.depth + 1u64, fields: 0u64, opts: r.opts }
+}
+
+/// Child reader over a group's content (wire `StartGroup`), at `depth + 1`. Its slice excludes
+/// the end tag; the outer `next` already validated and consumed the matching end tag.
+@cold
+pub fn Reader.group(r: Reader, _data: [u8], f: Field) -> Reader fails { Error } {
+    if f.wire != .StartGroup { fail err_unexpected_wire(f, .StartGroup) }
+    if r.depth >= r.opts.max_depth {
+        fail err_depth_limit(f.start, r.opts.max_depth)
+    }
+    Reader { at: f.value_start, limit: f.value_end, depth: r.depth + 1u64, fields: 0u64, opts: r.opts }
+}
+
+/// Preserves `f`'s complete encoded bytes (including a group's end tag) in `out` unless
+/// `opts.discard_unknown` is set, failing `UnknownLimit` when the retained total would exceed
+/// `opts.max_unknown_bytes`.
+@inline
+pub fn Reader.keep_unknown(r: Reader, data: [u8], f: Field, mut out: UnknownFields) fails { Error } {
+    if r.opts.discard_unknown { return }
+    let raw: [u8] = checked_slice(data, f.start, f.end)?
+    let have: u64 = UnknownFields.len(out)
+    let max: u64 = r.opts.max_unknown_bytes
+    if have > max || raw.len() > max - have {
+        fail err_unknown_limit(f.start, max)
+    }
+    UnknownFields.push_raw(mut out, raw)
+}

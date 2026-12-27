@@ -1,0 +1,408 @@
+/// Provide planning: host root and sealing, `provide_items`, region and layer checks,
+/// provider checks, wired reach ordering, reach blocks, and `ProvidePlan` construction.
+namespace blood.check;
+
+/// Decision 11: `std.sys.Host` is the whole machine, so only a program root grants it: `main`
+/// (`provide_entry_allowed`: any `main` of a root package), a `test`, or a needs-free `--cdylib`
+/// `@export` root, and std and the compiler (`provide_platform_home`). Never a helper, a layer or
+/// impl op, nor a closure or worker body inside a root (`in_plain_fn`, `body_no_authority`): each runs
+/// wherever its caller does, so a fake `Fs` or `Tasks` handed down could not stop it minting the
+/// real `System*` layers. Sealed even when every member it would charge is free (lazy bundles).
+priv fn provide_host_root(env: Env, s: State, r: Request) -> bool {
+    if provide_platform_home(env) { return true }
+    if r.in_plain_fn || body_no_authority(s) { return false }
+    provide_entry_allowed(env)
+}
+
+/// Whether provider `path` is `std.sys.Host` or a bundle holding it at any depth
+/// (`bundle Wrap = { std.sys.Host }`), walked as `providers_at` expands it. Named, never vouched:
+/// a forged `std.sys.Host` row is sealed too.
+priv fn provide_names_host(env: Env, path: blood.SlotPath, depth: u32, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
+    bundle_walk_host(env, path, depth, at)?
+}
+
+/// What to do instead where `provide_host_root` says no. Whoever is already in a `main` hears what
+/// makes it a program root, since "the body of `main`" would lead them back here.
+priv fn provide_host_fix(env: Env, s: State, r: Request) -> str {
+    let name = blood.ingest.vis_label(env.home)
+    let in_main = env.subject_kind is .TopFn && env.own_ns is .Some(ns) && (name == "main" || name == "$ns.main")
+    if !in_main || r.in_plain_fn || body_no_authority(s) {
+        return "provide it in the body of `main` or a `test`, not in a closure there, and have a helper ask for the services it uses (`needs { std.sys.Fs }`)"
+    }
+    if !provide_entry_name(name) {
+        return "`$name` can be a program's `main` only if the last part of its namespace starts with a lowercase letter (`a` to `z`)"
+    }
+    let entry = if provide_pkg_entry_allowed(env.pkg) { "" } else { ", and its `package.blood` sets `entry: \"$name\"`" }
+    "`$name` becomes one when it is declared `pub fn main()`, not exported to C (read the command line with `std.os.args()`)$entry"
+}
+
+/// Decision 11: refuses `provide { std.sys.Host }`, `provide { std.sys.Host(...) }`,
+/// `provide { S = std.sys.Host }`, or `provide { S = std.sys.Host(...) }` (or a bundle wrapping
+/// it) outside a program root (`provide_host_root`). A library asks for the services it uses
+/// (`needs { std.sys.Fs }`).
+priv fn provide_host_seal(env: Env, s: State, r: Request, e: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    if provide_host_root(env, s, r) || e.id >= env.d.exprs.len() { return }
+    let ref_opt: Option<std.meta.Def> = match env.d.exprs[e.id] {
+        std.meta.ExprNode.Def { target: ref_, .. } => Option.Some(ref_)
+        std.meta.ExprNode.Call { callee, has_member: false, .. } => Option.Some(callee)
+        _ => Option<std.meta.Def>.None
+    }
+    let Option.Some(ref_) = ref_opt else { return }
+    let at = site(e)
+    let t = target(env, ref_, at)?
+    if !provide_names_host(env, t.path, 0u32, at)? { return }
+    // A fetched package has no program root of its own, not even its `entry`.
+    if env.pkg is .Some(pkg) && pkg.is_external {
+        let refusal = blood.ServiceRefusal.ExternalBridgeLayer { layer: "std.sys.Host", services: "" }
+        fail reject(at, .ServiceWiring, [.Def { slot: t.path.clone() }, .Refusal { refusal }])
+    }
+    if !r.in_plain_fn && s.cur.to_u64() < s.bodies.len() && s.bodies[s.cur.to_u64()].ambient is BodyAmbient.Parallel {
+        let raw_name = provide_row_name(env, t.path)
+        let provider = if raw_name != "" { raw_name } else { "std.sys.Host" }
+        fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Def { slot: t.path.clone() }, blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.HostParallel { provider } }])
+    }
+    fail reject(at, .ServiceWiring, [.Word("`std.sys.Host` is the whole machine, and only a program root grants it: ${provide_host_fix(env, s, r)}")])
+}
+
+/// Reject any layer implementing an `extern service` (matches `layer_collect_service_ops` in
+/// `service/ops.blood`), regardless of `provide_platform_home` or lazy bundle demand, so an
+/// invalid FFI mock layer cannot escape `Check` inside an undemanded bundle or platform test.
+priv fn provide_check_no_foreign_layer(env: Env, p: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if !provide_is_layer(env, p, at)? { return }
+    for svc in provided_services(env, p, at)? {
+        if nominal_sig_view(env, svc, at)?.node is blood.SigNode.Service { foreign: true, .. } {
+            fail reject(at, blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "`${sig_name(env, svc)}` is an `extern service`, provided by the host at run time: drop it from this layer's service list" }])
+        }
+    }
+}
+
+pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.ProvideItem>, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if env.subject_kind is SubjectKind.Const || env.own.node is blood.SigNode.Const { fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Refusal { refusal: blood.ServiceRefusal.ConstProvide }]) }
+    let services: Vec<Provided> = []
+    let calls: Vec<Option<std.meta.Expr>> = []
+    let eager_ps: Vec<Provided> = []
+    let bundle_ps: Vec<blood.SlotPath> = []
+    for item in items {
+        let item_at = at
+        let exposure: ProvideExposure = .All
+        let (p, is_bundle, call) = match item {
+            std.meta.ProvideItem.Wiring { item: arg } => {
+                item_at = site(arg.value)
+                if arg.convention is std.meta.Convention.Move { fail reject(site(arg.value), blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "the provide wiring reads its value: drop the `move`" }]) }
+                if arg.convention is std.meta.Convention.Inout { fail reject(site(arg.value), blood.Code.LayerCapturesBorrow, [blood.DiagArg.Word { text: LAYER_STATE_FIX }]) }
+                if !(arg.convention is std.meta.Convention.Read) { fail missing(site(arg.value), blood.Construct.Provide) }
+                let kind = provide_name_kind(env, mut s, arg.value)?
+                provide_host_seal(env, s, r, arg.value)?
+                kind
+            }
+            std.meta.ProvideItem.Service { service, layer } => {
+                item_at = site(layer)
+                let expected = target(env, service, site(layer))?
+                if !(expected.sig.node is blood.SigNode.Service) { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "`${sig_name(env, expected.path)}` is not a service: a `provide` entry pairs a service with a layer that implements it: write `provide { S = L }`, where `L` is declared `layer L: S`" }]) }
+                let (actual, is_bundle, call) = provide_name_kind(env, mut s, layer)?
+                provide_host_seal(env, s, r, layer)?
+                if is_bundle { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "a `provide` entry cannot pin `${sig_name(env, expected.path)}` to a bundle: name a single layer (`provide { S = L }`), or write `provide { B }` to provide the bundle" }]) }
+                if actual.len() != 1 || !effect_contains(env, provided_services(env, actual[0], site(layer))?, expected.path, site(layer))? { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "this layer does not provide `${sig_name(env, expected.path)}`: declare it as `layer L: ${sig_name(env, expected.path)}` and implement every op that service declares" }]) }
+                exposure = .Only(expected.path)
+                (actual, false, call)
+            }
+        }
+        for one in p {
+            provide_check_no_foreign_layer(env, one, item_at)?
+            let entry = Provided { path: one.clone(), exposure: exposure.clone() }
+            provide_unique(env, services, entry, at)?
+            calls.push(call)
+            if is_bundle && !provide_is_stateful(env, one, at)? { bundle_ps.push(one.clone()) } else { eager_ps.push(entry.clone()) }
+            services.push(entry)
+        }
+    }
+    if !provide_opens_region(env, services, at)? { return provide_wired(env, mut s, r, services, calls, eager_ps, bundle_ps, body, at)? }
+    // A layer named for `Arena` is the region the bare service opens (Issue #148): its block owns
+    // what it bumps, frees it on every exit, and refuses a slice that would outlive it.
+    let arena = region_enter(env, mut s, r)?
+    let inner = r.clone()
+    inner.in_region = true
+    let n = provide_wired(env, mut s, inner, services, calls, eager_ps, bundle_ps, body, at)?
+    region_leave(env, mut s, r, arena, n)?
+}
+
+/// Whether a provider in `services` answers `std.mem.Arena`, as `provide { Arena = L }` and
+/// `provide { L }` do for a layer `L: Arena`.
+priv fn provide_opens_region(env: Env, services: Vec<Provided>, at: blood.Site) -> bool fails { blood.Unsupported } {
+    for p in services {
+        for svc in provided_entry_services(env, p, at)? {
+            if provide_is_arena_sig(nominal_sig_view(env, svc, at)?) { return true }
+        }
+    }
+    false
+}
+
+priv fn provide_is_layer(env: Env, p: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
+    nominal_sig_view(env, p, at)?.node is blood.SigNode.Layer { .. }
+}
+
+priv fn provide_make_check(env: Env, s: State, r: Request, avail: u32, ceiling: u32, at: blood.Site, move layers: Vec<blood.ProvideLayer>, move outer: Vec<blood.ProvideGrant>) -> blood.ProvideCheck {
+    let is_parallel = s.cur.to_u64() < s.bodies.len() && s.bodies[s.cur.to_u64()].ambient is BodyAmbient.Parallel
+    let in_plain_fn = r.in_plain_fn || body_no_authority(s)
+    let in_nested_body = body_is_nested(s)
+    let is_test = env.subject_kind is SubjectKind.Test && env.own.node is blood.SigNode.Test { .. }
+    let (has_pkg, external, test_caps) = match env.pkg {
+        .Some(pkg) => (true, pkg.is_external, pkg.test_caps)
+        .None => (false, false, 0u32)
+    }
+    blood.ProvideCheck {
+        at, avail, ceiling, in_plain_fn, is_parallel, in_nested_body,
+        has_pkg, is_test, external, test_caps, cap_clamp: r.cap_clamp, layers, outer,
+    }
+}
+
+priv fn provide_collect_layers(env: Env, ps: Vec<Provided>, at: blood.Site) -> Vec<blood.ProvideLayer> fails { blood.Rejected, blood.Unsupported } {
+    let out: Vec<blood.ProvideLayer> = []
+    for entry in ps {
+        let p = entry.path
+        if !provide_is_layer(env, p, at)? { continue }
+        let ffi_held = provide_layer_ffi_held(env, p, at)?
+        out.push(blood.ProvideLayer { path: p.clone(), ffi_held })
+    }
+    out
+}
+
+priv fn provide_push_check_blocks(env: Env, mut s: State, ordered: Vec<Provided>, watched: Vec<blood.SlotPath>, base_len: u64, check_idx: u32, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    for k in 0..ordered.len() {
+        if !provide_bundle_contains(env, watched, ordered[k], at)? { continue }
+        let ffi_held = provide_layer_ffi_held(env, ordered[k].path, at)?
+        s.elab.reach_blocks.push(ReachBlock {
+            depth: base_len + ordered.len(), index: base_len + k,
+            layer: ordered[k].path.clone(), diags: [],
+            provide_check: Option.Some(check_idx), ffi_held,
+        })
+    }
+}
+
+/// The checked providers of a `provide`, wired around its body: eager ones run their steps first,
+/// and bundle members a body could not attain are refused where it uses them.
+priv fn provide_wired(env: Env, mut s: State, r: Request, services: Vec<Provided>, calls: Vec<Option<std.meta.Expr>>, eager_ps: Vec<Provided>, bundle_ps: Vec<blood.SlotPath>, body: std.meta.Expr, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let is_platform = provide_platform_home(env)
+    if is_platform || bundle_ps.len() == 0 {
+        provide_check_attainable(env, s, r, services, at)?
+        if !is_platform {
+            let layers = provide_collect_layers(env, services, at)?
+            if layers.len() != 0 {
+                let ProvideAuth { avail, ceiling, outer, .. } = provide_authority(env, s, r, at)?
+                s.provides.push(provide_make_check(env, s, r, avail, ceiling, at, move layers, move outer))
+            }
+        }
+        let order_ix = provide_order_indices(env, s, r, services, at)?
+        let plan = ProvidePlan {}
+        for i in order_ix { provide_plan(env, services[i], calls[i], false, mut plan, at)? }
+        return provide_run(env, mut s, r, child_mode(r, body, r.ctx.elab), plan, 0, Option<u64>.None)?
+    }
+    provide_check_attainable(env, s, r, eager_ps, at)?
+    let no_authority = r.in_plain_fn || body_no_authority(s)
+    let in_nested_body = body_is_nested(s)
+    let ProvideAuth { avail, check_avail, ceiling, outer } = provide_authority(env, s, r, at)?
+    let confirmed_inner = avail
+    let inner_avail = check_avail
+    for ep in eager_ps {
+        let (caps, extra) = provide_entry_caps(env, ep, at)?
+        confirmed_inner |= caps
+        inner_avail |= caps | extra
+    }
+    confirmed_inner = blood.widen_derived_caps(confirmed_inner) & ceiling
+    inner_avail = blood.widen_derived_caps(inner_avail) & ceiling
+    if r.cap_clamp is Option.Some(clamp) {
+        confirmed_inner &= clamp
+        inner_avail &= clamp
+    }
+    let lazy_blocked: Vec<blood.SlotPath> = []
+    let lazy_check: Vec<blood.SlotPath> = []
+    let lazy_unconfirmed_ps: Vec<blood.SlotPath> = []
+    let needs_clamp = false
+    for bp in bundle_ps {
+        let is_layer = provide_is_layer(env, bp, at)?
+        let bp_avail = if is_layer { check_avail } else { avail }
+        if !provide_one_allowed(env, no_authority, in_nested_body, bp_avail, ceiling, r.cap_clamp, bp, at)? {
+            if (provide_granted_caps_of(env, bp, at)? & ~inner_avail) != 0u32 { needs_clamp = true }
+            lazy_blocked.push(bp.clone())
+            lazy_unconfirmed_ps.push(bp.clone())
+        } else {
+            let bp_caps = blood.widen_derived_caps(provide_granted_caps_of(env, bp, at)?)
+            if (bp_caps & ~confirmed_inner) != 0u32 {
+                lazy_unconfirmed_ps.push(bp.clone())
+            }
+            if is_layer {
+                lazy_check.push(bp.clone())
+            }
+        }
+    }
+    let eager_layers = provide_collect_layers(env, eager_ps, at)?
+    let order_ix = provide_order_indices(env, s, r, services, at)?
+    let ordered: Vec<Provided> = [services[i].clone() for i in order_ix]
+    let plan = ProvidePlan {}
+    for i in order_ix {
+        let is_lazy_unc = provide_bundle_contains(env, lazy_unconfirmed_ps, services[i], at)?
+        provide_plan(env, services[i], calls[i], is_lazy_unc, mut plan, at)?
+    }
+    if lazy_blocked.len() == 0 && lazy_check.len() == 0 {
+        if eager_layers.len() != 0 {
+            s.provides.push(provide_make_check(env, s, r, avail, ceiling, at, move eager_layers, move outer))
+        }
+        return provide_run(env, mut s, r, child_mode(r, body, r.ctx.elab), plan, 0, Option<u64>.None)?
+    }
+    let base_len = r.provided.len()
+    let ev_start = s.b.g.evidence.len()
+    let op_start = s.b.g.ops.rows.len()
+    let bodies_start = s.bodies.len()
+    let assert_ev_start = s.elab.assert_evidence.len()
+    let calls_start = s.elab.calls.len()
+    let dots_start = s.elab.dots.len()
+    let pops_start = s.elab.pending_ops.len()
+    let empties_start = s.elab.empties.len()
+    let inner_req = child_mode(r, body, r.ctx.elab)
+    if needs_clamp {
+        inner_req.cap_clamp = Option.Some(match r.cap_clamp { Option.Some(c) => c & inner_avail, Option.None => inner_avail })
+    }
+    let res = provide_run(env, mut s, r, inner_req, plan, 0, Option<u64>.None)?
+    let settles_later = s.elab.calls.len() > calls_start || s.elab.dots.len() > dots_start || s.elab.pending_ops.len() > pops_start || s.elab.empties.len() > empties_start
+    // What the body wrote now: an unattained member it reached is refused here; a member that
+    // passed `Check` is recorded for `Access`-time `FactsSig.host_reach` verification if demanded.
+    let from = DemandFrom { ev: ev_start, op: op_start, bodies: bodies_start, assert_ev: assert_ev_start }
+    let demanded = provide_demanded(env, s, from, .None, at)?
+    if lazy_blocked.len() != 0 {
+        let demanded_blocked: Vec<blood.SlotPath> = []
+        for bp in lazy_blocked {
+            if provide_bundle_member_demanded(env, bp, demanded, at)? { demanded_blocked.push(bp.clone()) }
+        }
+        if demanded_blocked.len() != 0 {
+            let via = if settles_later { [] } else { provide_charged_via(env, s, demanded_blocked, services, demanded, from, at)? }
+            try { provide_check_attainable(env, s, r, [Provided { path: p.clone() } for p in demanded_blocked], at)? } catch {
+                blood.Rejected { diags } => fail blood.Rejected { diags: provide_diags_via(env, diags, via, at)? }
+                _ => ?
+            }
+        }
+    }
+    let undemanded_check: Vec<blood.SlotPath> = []
+    if lazy_check.len() != 0 {
+        let demanded_check: Vec<blood.SlotPath> = []
+        for bp in lazy_check {
+            if provide_bundle_member_demanded(env, bp, demanded, at)? { demanded_check.push(bp.clone()) }
+            else { undemanded_check.push(bp.clone()) }
+        }
+        if demanded_check.len() != 0 {
+            let via = if settles_later { [] } else { provide_charged_via(env, s, demanded_check, services, demanded, from, at)? }
+            for bp in demanded_check {
+                let dup = for existing in eager_layers {
+                    if same_path(env, existing.path, bp, at)? { break true }
+                } else { false }
+                if !dup {
+                    let (via_layer, via_service) = for pair in via {
+                        if same_path(env, pair.0, bp, at)? { break provide_needed_by(env, bp, pair.1, at)? }
+                    } else { ("", "") }
+                    let ffi_held = provide_layer_ffi_held(env, bp, at)?
+                    eager_layers.push(blood.ProvideLayer { path: bp.clone(), ffi_held, via_layer, via_service })
+                }
+            }
+        }
+    }
+    let check_idx: Option<u32> = if eager_layers.len() != 0 || (settles_later && undemanded_check.len() != 0) {
+        let idx = s.provides.len().to_u32()
+        s.provides.push(provide_make_check(env, s, r, avail, ceiling, at, move eager_layers, move outer))
+        Option.Some(idx)
+    } else { Option.None }
+    // What settles later keeps every member where it is written, and is refused or recorded where
+    // it settles on one of them (`reach_attained` / `reach_attained_record`).
+    if settles_later && (lazy_blocked.len() != 0 || (undemanded_check.len() != 0 && check_idx is Option.Some)) {
+        let first = s.elab.reach_blocks.len()
+        if lazy_blocked.len() != 0 {
+            let blocks = provide_reach_blocks(env, s, r, ordered, lazy_blocked, base_len, at)?
+            s.elab.reach_blocks.append_move(move blocks)
+        }
+        if check_idx is Option.Some(ci) {
+            if undemanded_check.len() != 0 {
+                provide_push_check_blocks(env, mut s, ordered, undemanded_check, base_len, ci, at)?
+            }
+        }
+        for id in first..s.elab.reach_blocks.len() {
+            let b = id.to_u32()
+            for ci in calls_start..s.elab.calls.len() { s.elab.calls[ci].blocked.push(b) }
+            for di in dots_start..s.elab.dots.len() { s.elab.dots[di].blocked.push(b) }
+            for pi in pops_start..s.elab.pending_ops.len() { s.elab.pending_ops[pi].blocked.push(b) }
+            for ei in empties_start..s.elab.empties.len() { s.elab.empties[ei].blocked.push(b) }
+        }
+    }
+    res
+}
+
+/// The bundle members of a `provide` this body holds without attaining, each at its place among
+/// the providers in reach inside the `provide` (`base_len` before it), with the refusal an eager
+/// use of it gets.
+priv fn provide_reach_blocks(env: Env, s: State, r: Request, ordered: Vec<Provided>, lazy_blocked: Vec<blood.SlotPath>, base_len: u64, at: blood.Site) -> Vec<ReachBlock> fails { blood.Rejected, blood.Unsupported } {
+    let out: Vec<ReachBlock> = []
+    for k in 0..ordered.len() {
+        if !provide_bundle_contains(env, lazy_blocked, ordered[k], at)? { continue }
+        let diags: Vec<blood.Diag> = try { provide_check_attainable(env, s, r, [ordered[k].clone()], at)?; [] } catch {
+            blood.Rejected { diags } => diags.clone()
+            _ => ?
+        }
+        if diags.len() != 0 { out.push(ReachBlock { depth: base_len + ordered.len(), index: base_len + k, layer: ordered[k].path.clone(), diags }) }
+    }
+    out
+}
+
+/// A stateful layer owned by a `ProvidePlan`: parameterized layers hold their callable `Target`
+/// so `BindParam` borrows it without cloning, while zero-parameter layers (including multi-slot
+/// bundle members) keep only `path` and `sig` without constructing a `Callee`.
+priv enum ProvideOwner {
+    Bound { target: Target }
+    Path { path: blood.SlotPath, sig: blood.Sig }
+}
+
+/// What a `provide` does on its way in: its steps in the order it runs them, and the stateful
+/// layers they belong to, each held once.
+priv struct ProvidePlan { owners: Vec<ProvideOwner> = [], steps: Vec<ProvideStep> = [] }
+
+/// One thing a `provide` does on its way in. A stateful layer's steps come in the order it wrote
+/// them, and only then are its services in reach: its own construction never calls it. `owner`
+/// is the layer's place in `ProvidePlan.owners`.
+priv enum ProvideStep {
+    /// Bind constructor parameter `param` of layer `owner` from call expression `call`.
+    BindParam { owner: u64, param: u64, call: std.meta.Expr }
+    /// Make state field `field` (canonical layer slot `slot`) of layer `owner`.
+    Let { owner: u64, field: u64, slot: u64 }
+    /// Register cleanup `call` of layer `owner`, a call over the state fields made so far.
+    Cleanup { owner: u64, kind: blood.DeferKind, call: u32 }
+    /// Make the selected services visible after construction.
+    Reach { entry: Provided, lazy_unconfirmed: bool }
+}
+
+/// Provider `entry`'s steps, appended in the order a `provide` runs them.
+priv fn provide_plan(env: Env, entry: Provided, call_opt: Option<std.meta.Expr>, lazy_unconfirmed: bool, mut plan: ProvidePlan, at: blood.Site) fails { blood.Unsupported } {
+    let p = entry.path
+    let sig = nominal_sig_view(env, p, at)?
+    if sig.node is blood.SigNode.Layer { params, state, cleanups, .. } && (params.len() != 0 || state.len() != 0 || cleanups.len() != 0) {
+        let owner = plan.owners.len()
+        let callee_opt: Option<blood.Callee> = if params.len() != 0 {
+            let Option.Some(call) = call_opt else { fail missing(at, blood.Construct.Layer) }
+            let callee = if p.slots.len() == 0 { blood.Callee.SelfRef } else if p.slots.len() == 1 { blood.Callee.Slot { slot: p.slots[0] } } else { fail missing(at, blood.Construct.Layer) }
+            for param in 0..params.len() { plan.steps.push(ProvideStep.BindParam { owner, param, call }) }
+            Option.Some(callee)
+        } else { Option.None }
+        let pcount = layer_state_param_count(state)
+        let lets = state.len() - pcount
+        for lk in 0..(lets + 1) {
+            for c in cleanups {
+                let (made, call, kind) = blood.SigCleanup.parts(c)
+                if made.to_u64() == lk { plan.steps.push(ProvideStep.Cleanup { owner, kind, call }) }
+            }
+            if lk < lets { plan.steps.push(ProvideStep.Let { owner, field: pcount + lk, slot: params.len() + lk }) }
+        }
+        let owner_path = p.clone()
+        let owner_sig = sig.to_owned()
+        plan.owners.push(match callee_opt {
+            Option.Some(callee) => ProvideOwner.Bound { target: Target { callee, path: owner_path, sig: owner_sig } }
+            Option.None => ProvideOwner.Path { path: owner_path, sig: owner_sig }
+        })
+    }
+    plan.steps.push(ProvideStep.Reach { entry: entry.clone(), lazy_unconfirmed })
+}

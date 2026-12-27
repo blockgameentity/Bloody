@@ -1,0 +1,905 @@
+namespace blood.query;
+
+// Versioned tables that overlapping worker epochs read while Thread 0 keeps admitting
+// (`run_frontier_dag`, `dag_wave.blood`). Thread 0 stages writes, then `EbrMap.publish` seals
+// them into an append-only value chunk and applies them to the map's one open-addressed table
+// in place, at a new version: a published version never changes, since an entry records the
+// versions that see it. A table or chunk a newer one replaced stays alive in its `DagBag` until
+// no packet still runs on an epoch that can see it.
+
+/// Where a shared front row's signature lies: the raw `Shared<Vec<blood.Sig>>` box of
+/// `DagState.sig_chunks` it was sealed in and its index there (`dag_sig_seal`).
+@derive(Copy)
+struct DagSigRef { chunk: u64, idx: u32 }
+
+/// Shared DAG front row paired with its write-once slot in `DagState.sig_chunks` (`dag_sig_seal`).
+/// `pool_idx` is stored `.Relaxed` before `pool_chunk` transitions `0 -> nonzero` with `.Release`;
+/// `sig_chunks` lives until `DagState.close_par`, so any `.Acquire` reader seeing a nonzero chunk
+/// borrows an exact clone of this entry's own signature. Placed before `entry` to share the
+/// `EbrEntry` first cache line with `key`, `hash`, `born`, and `dead`.
+struct DagPooled<T> {
+    pool_chunk: std.sync.Atomic<u64>
+    pool_idx: std.sync.Atomic<u32>
+    entry: T
+}
+
+priv fn dag_pooled_new<T>(move entry: T) -> DagPooled<T> {
+    DagPooled<T> {
+        pool_chunk: std.sync.Atomic.new<u64>(0u64)
+        pool_idx: std.sync.Atomic.new<u32>(0u32)
+        entry: move entry
+    }
+}
+
+priv fn dag_pooled_ref<T>(p: DagPooled<T>) -> Option<DagSigRef> {
+    let chunk = p.pool_chunk.load(.Acquire)
+    if chunk == 0 { .None } else { .Some(DagSigRef { chunk, idx: p.pool_idx.load(.Relaxed) }) }
+}
+
+priv fn dag_stamp_pool<T: std.Portable + std.Shareable>(view: EbrView, pending: Map<blood_core.DefId, u32>, chunk: u64) {
+    if chunk == 0 { return }
+    let ks = pending.keys_view()
+    let vs = pending.values_view()
+    for i in 0..ks.len() {
+        let idx = vs[i]
+        let _ = ebr_with<blood_core.DefId, DagPooled<T>, ()>(view, ks[i], |p: DagPooled<T>| -> () {
+            p.pool_idx.store(idx, .Relaxed)
+            p.pool_chunk.store(chunk, .Release)
+        })
+    }
+}
+
+/// One published version of an `EbrMap`: the raw `Shared<EbrTable>` box it was published in, or 0
+/// for a map that lends nothing, and the version its entries are read at.
+@derive(Copy, std.Eq)
+struct EbrView { table: u64 = 0, ver: u64 = 0 }
+
+/// The delta maps of a DAG epoch's `obs` snapshot: each `ObsTables` entry Thread 0 wrote since
+/// (`ObsTables.track_delta`), probed before the snapshot (`obs_pre_with`).
+@derive(Copy)
+struct ObsDelta { outs: EbrView = EbrView {}, ins: EbrView = EbrView {}, buckets: EbrView = EbrView {} }
+
+/// Smallest slot count and chunk directory an `EbrTable` starts with (powers of two).
+priv const EBR_MIN_CAP: u64 = 64
+priv const EBR_MIN_DIR: u64 = 64
+/// The most entries one chunk holds and the most chunks one map seals between resets: a slot word
+/// keeps a 23-bit entry index and a 24-bit chunk index (`ebr_pack`).
+priv const EBR_CHUNK_ROWS: u64 = 0x80_0000u64
+priv const EBR_DIR_MAX: u64 = 0x100_0000u64
+/// The most staged writes whose `ops`, `plan` and `gone` blocks an `EbrMap` keeps for the next
+/// `publish`: a larger one-off burst frees them instead of pinning them.
+priv const EBR_SCRATCH_MAX: u64 = 8192
+
+/// One `EbrMap` table: open-addressed `slots`, each 0 (empty, ending a probe) or a packed word
+/// naming one entry (`ebr_pack`), and the raw `Shared<Vec<EbrEntry<K, V>>>` chunk behind each chunk
+/// index. Thread 0 alone writes it, only ever filling an empty cell and keeping a quarter of the
+/// slots empty, so the probe chain a reader walks only grows and always ends.
+struct EbrTable {
+    mask: u64
+    chunks: Vec<std.sync.Atomic<u64>>
+    slots: Vec<std.sync.Atomic<u64>>
+}
+
+/// One row an `EbrMap` sealed: versions from `born` up to, not including, `dead` (0 while it
+/// lives) read it. `hash` is the key's `ebr_mix`.
+struct EbrEntry<K, V> {
+    key: K
+    hash: u64
+    born: u64
+    dead: std.sync.Atomic<u64>
+    val: V
+}
+
+/// The key hash an `EbrTable` probes with: its top 16 bits tag a slot word, its low bits start the
+/// probe.
+@inline
+priv fn ebr_mix(h: u64) -> u64 {
+    let x = (h ^ (h >> 31)).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    x ^ (x >> 29)
+}
+
+/// The slot word for entry `row` of chunk index `chunk` under hash `h`: `h`'s 16-bit tag, the chunk
+/// index, the entry index and a set low bit.
+@inline
+priv fn ebr_pack(h: u64, chunk: u64, row: u64) -> u64 { ((h >> 48) << 48) | (chunk << 24) | (row << 1) | 1 }
+
+@inline
+priv fn ebr_chunk(w: u64) -> u64 { (w >> 24) & (EBR_DIR_MAX - 1) }
+
+@inline
+priv fn ebr_row(w: u64) -> u64 { (w >> 1) & (EBR_CHUNK_ROWS - 1) }
+
+/// Zero-allocation empty table passed as an unused placeholder when `EbrView.table == 0`.
+@inline
+priv fn ebr_empty_table() -> EbrTable {
+    EbrTable { mask: 0, chunks: Vec.new<std.sync.Atomic<u64>>(), slots: Vec.new<std.sync.Atomic<u64>>() }
+}
+
+/// Traps a map that would seal more chunks than a slot word indexes.
+priv fn ebr_fits(ok: bool) requires ok {}
+
+/// Borrow the value `view` holds for `k` and hand it to `f`, whose result borrows nothing.
+/// Wait-free: uncounted borrows of the table and one chunk per tag match, valid while the epoch
+/// that published `view` is pinned (`DagSched.ep_live`). A caller copies a row out with a concrete
+/// `f` (`|v: T| -> T { v.clone() }`): a copy of an open `V` made here would keep its borrow of
+/// the box.
+fn ebr_with<K: std.Eq + std.Hash + std.Portable + std.Shareable, V: std.Portable + std.Shareable, R>(view: EbrView, k: K, f: |V| -> R from {}) -> Option<R> {
+    if view.table == 0 { return .None }
+    let h = ebr_mix(k.hash())
+    let ver = view.ver
+    let (raw, row) = std.rt.shared_with_at<EbrTable, (u64, u64)>(view.table, |t: EbrTable| -> (u64, u64) { ebr_find<K, V>(t, k, h, ver) })
+    if raw == 0 { return .None }
+    let result: Option<R> = .None
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, ()>(raw, |es: Vec<EbrEntry<K, V>>| { result = .Some(f(es[row].val)) })
+    result
+}
+
+/// The raw chunk and entry index of the entry for `k` that version `ver` of `t` reads, or `(0, 0)`.
+/// At most one entry of a key is visible at any version, and every entry a version reads stays in
+/// the table it was read through.
+priv fn ebr_find<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(t: EbrTable, k: K, h: u64, ver: u64) -> (u64, u64) {
+    let slots = t.slots.view_of()
+    let chunks = t.chunks.view_of()
+    let p = h & t.mask
+    let w = slots[p].load(.Acquire)
+    while w != 0 {
+        if (w >> 48) == (h >> 48) {
+            let raw = chunks[ebr_chunk(w)].load(.Acquire)
+            let row = ebr_row(w)
+            if ebr_sees<K, V>(raw, row, k, h, ver) { return (raw, row) }
+        }
+        p = (p + 1) & t.mask
+        w = slots[p].load(.Acquire)
+    }
+    (0, 0)
+}
+
+/// Whether entry `row` of the chunk at `raw` is `k`'s and version `ver` reads it.
+priv fn ebr_sees<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64, k: K, h: u64, ver: u64) -> bool {
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(raw, |es: Vec<EbrEntry<K, V>>| -> bool {
+        let ev = es.view_of()
+        if ev[row].hash != h || ev[row].born > ver { return false }
+        let dead = ev[row].dead.load(.Acquire)
+        (dead == 0 || ver < dead) && ev[row].key == k
+    })
+}
+
+/// The digest `view` holds for `key`, copied out of its box.
+fn ebr_digest(view: EbrView, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
+    ebr_with<blood_core.OutputKey, blood_core.ContentDigest, blood_core.ContentDigest>(view, key, |d: blood_core.ContentDigest| -> blood_core.ContentDigest { d })
+}
+
+/// Every `Shared<T>` box an `EbrMap` lends to workers, by raw pointer. A box stays held until no
+/// pinned epoch can see it. Thread 0 alone touches it, and retires boxes at the current epoch, so
+/// `retired` runs oldest first and a reclaim pops a prefix of it.
+linear struct DagBag<T> {
+    boxes: Vec<std.sync.Shared<T>>
+    raws: Vec<u64>
+    pos: Map<u64, u64>
+    // Retired raw pointers from `head` on, each with the newest epoch that can still read it.
+    retired: Vec<u64>
+    until: Vec<u64>
+    head: u64
+    // The oldest pinned epoch the last reclaim saw: nothing new frees until it moves.
+    floor: u64
+}
+
+fn DagBag.new<T>() -> DagBag<T> {
+    DagBag<T> {
+        boxes: Vec.new(), raws: [], pos: Map.new(), retired: [], until: [], head: 0, floor: 0,
+    }
+}
+
+/// Box `value` and lend its raw pointer.
+fn DagBag.add<T: std.Portable + std.Shareable>(mut b: DagBag<T>, move value: T) -> u64 {
+    let sh = std.sync.Shared.new<T>(move value)
+    let raw = std.rt.shared_raw_ptr<T>(sh)
+    b.pos.insert(raw, b.raws.len())
+    b.boxes.push(move sh)
+    b.raws.push(raw)
+    raw
+}
+
+/// `raw` is superseded: epoch `last`, never older than an earlier retirement's, is the newest
+/// that can still read it.
+fn DagBag.retire<T>(mut b: DagBag<T>, raw: u64, last: u64) {
+    if raw == 0 || !b.pos.contains(raw) { return }
+    b.retired.push(raw)
+    b.until.push(last)
+}
+
+/// Release every retired box no epoch from `oldest` on can see.
+fn DagBag.reclaim<T: std.Portable + std.Shareable>(mut b: DagBag<T>, oldest: u64) {
+    if oldest <= b.floor { return }
+    b.floor = oldest
+    while b.head < b.retired.len() && b.until[b.head] < oldest {
+        let raw = b.retired[b.head]
+        b.release(raw)
+        b.head += 1
+    }
+    // Slide the live tail down in place, keeping both blocks.
+    if b.head >= 256 && b.head * 2 >= b.retired.len() {
+        let keep = b.retired.len() - b.head
+        for i in 0..keep {
+            b.retired[i] = b.retired[b.head + i]
+            b.until[i] = b.until[b.head + i]
+        }
+        b.retired.truncate(keep)
+        b.until.truncate(keep)
+        b.head = 0
+    }
+}
+
+/// Release the box at `raw`, moving the last held box into its slot.
+fn DagBag.release<T: std.Portable + std.Shareable>(mut b: DagBag<T>, raw: u64) {
+    let .Some(i) = b.pos.remove(raw) else { return }
+    let last = b.raws.len() - 1
+    if i != last {
+        b.raws[i] = b.raws[last]
+        b.pos.insert(b.raws[i], i)
+    }
+    b.raws.truncate(last)
+    let removed = try b.boxes.swap_remove(i)
+    match move removed {
+        .Ok { value: sh } => std.sync.Shared.release<T>(move sh)
+        .Err(_) => ()
+    }
+}
+
+/// Fewest boxes worth forking to drop in `DagBag.close_par`.
+const DAG_CLOSE_PAR_MIN: u64 = 16
+
+fn DagBag.close<T: std.Portable + std.Shareable>(move b: DagBag<T>) {
+    let DagBag { boxes, .. } = move b
+    for sh in move boxes { std.sync.Shared.release<T>(move sh) }
+}
+
+/// Release every box across at most `workers` pool chunks once all readers have drained: uniquely
+/// owned boxes unwrap in place without copying `T` and drop in parallel; any box still shared
+/// releases directly on the caller.
+fn DagBag.close_par<T: std.Portable + std.Shareable + std.Storable>(move b: DagBag<T>, workers: u64) {
+    let DagBag { boxes, .. } = move b
+    if canonical_chunk(boxes.len(), DAG_CLOSE_PAR_MIN, workers) == 0 {
+        for sh in move boxes { std.sync.Shared.release<T>(move sh) }
+        return
+    }
+    let items: Vec<Option<T>> = Vec.with_capacity<Option<T>>(boxes.len())
+    for sh in move boxes {
+        match std.sync.Shared.try_unwrap<T>(move sh) {
+            .Ok(v) => items.push(.Some(move v))
+            .Err(held) => std.sync.Shared.release<T>(move held)
+        }
+    }
+    let chunk = canonical_chunk(items.len(), DAG_CLOSE_PAR_MIN, workers)
+    if chunk == 0 { return }
+    let all: [Option<T>] = items.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<Option<T>>(mut all, chunk, |_c: u64, mut part: [Option<T>]| -> () {
+            for item in mut part { let _ = std.mem.replace<Option<T>>(mut item, .None) }
+        })
+    }
+}
+
+/// A wait-free epoch-reclaimed map: one open-addressed `EbrTable` over append-only value chunks,
+/// written in place by Thread 0 alone. Writes are staged and reach workers only through the next
+/// `publish`, which applies them at a new version; an `EbrView` reads the entries of its version.
+linear struct EbrMap<K, V> {
+    tables: DagBag<EbrTable>
+    chunks: DagBag<Vec<EbrEntry<K, V>>>
+    // The working table's raw box, 0 when the map lends nothing; its slot count, chunk directory
+    // size and how many chunk indexes are taken; how many slots are filled and how many of those
+    // entries still live.
+    table: u64
+    cap: u64
+    dir: u64
+    chunk_count: u64
+    used: u64
+    live: u64
+    // The version the last `publish` applied. It only grows, across resets too.
+    ver: u64
+    // The staged writes in order, `.Some(v)` to put or `.None` to remove the key, and how many put.
+    ops: Vec<(K, Option<V>)>
+    puts: u64
+    // `publish`'s per-write slot plan and removed keys, empty between publishes and kept only
+    // for their blocks.
+    priv plan: Vec<(u64, u64)>
+    priv gone: Vec<K>
+    // The raw chunks sealed since the last `reset`, which retires them.
+    sealed: Vec<u64>
+}
+
+fn EbrMap.new<K, V>() -> EbrMap<K, V> {
+    EbrMap<K, V> {
+        tables: DagBag.new(), chunks: DagBag.new()
+        table: 0, cap: 0, dir: 0, chunk_count: 0, used: 0, live: 0, ver: 0, ops: [], puts: 0, plan: [], gone: [], sealed: []
+    }
+}
+
+fn EbrMap.view<K, V>(m: EbrMap<K, V>) -> EbrView { EbrView { table: m.table, ver: m.ver } }
+
+/// How many writes are staged for the next `publish`.
+fn EbrMap.staged<K, V>(m: EbrMap<K, V>) -> u64 { m.ops.len() }
+
+fn EbrMap.put<K, V>(mut m: EbrMap<K, V>, move k: K, move v: V) {
+    m.ops.push((move k, .Some(move v)))
+    m.puts += 1
+}
+
+fn EbrMap.remove<K, V>(mut m: EbrMap<K, V>, move k: K) {
+    m.ops.push((move k, .None))
+}
+
+/// Apply the staged writes at a new version. The puts are sealed into a new chunk first, then
+/// each write reaches the table in staged order: a put names its entry in an empty slot and ends
+/// the key's live entry at this version, a remove ends it, so every older version still reads
+/// what it read. A table past three quarters full moves its live entries into a fresh one first,
+/// and the old table is retired at `last`, the newest epoch still reading it. `false`, changing
+/// nothing, when nothing was staged or only removes reach a map that lends nothing.
+fn EbrMap.publish<K: std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>, last: u64) -> bool {
+    if m.ops.len() == 0 { return false }
+    let puts = m.puts
+    m.puts = 0
+    let ops = std.mem.replace<Vec<(K, Option<V>)>>(mut m.ops, [])
+    let n = ops.len()
+    if m.table == 0 && puts == 0 {
+        ops.clear()
+        if n <= EBR_SCRATCH_MAX { m.ops = move ops }
+        return false
+    }
+    let ver = m.ver + 1
+    let add = (puts + EBR_CHUNK_ROWS - 1) / EBR_CHUNK_ROWS
+    if m.table == 0 || m.used + puts > m.cap - m.cap / 4 || m.chunk_count + add > m.dir { ebr_grow<K, V>(mut m, puts, add, last) }
+    // Each write's hash and either its entry's slot word (low bit set) or its key's index in
+    // `gone`, doubled. Every entry is sealed before any slot names it.
+    let plan = std.mem.replace<Vec<(u64, u64)>>(mut m.plan, [])
+    let gone = std.mem.replace<Vec<K>>(mut m.gone, [])
+    plan.reserve(n)
+    let rows: Vec<EbrEntry<K, V>> = Vec.with_capacity<EbrEntry<K, V>>(std.num.min(puts, EBR_CHUNK_ROWS))
+    // Popped from the back of the reversed list, so writes apply in staged order and `ops` keeps
+    // its block.
+    ops.reverse()
+    for _ in 0..n {
+        let .Some(op) = ops.try_pop() else { break }
+        let (k, put) = move op
+        let h = ebr_mix(k.hash())
+        match move put {
+            .Some(v) => {
+                if rows.len() == EBR_CHUNK_ROWS { ebr_seal<K, V>(mut m, std.mem.replace<Vec<EbrEntry<K, V>>>(mut rows, [])) }
+                plan.push((h, ebr_pack(h, m.chunk_count, rows.len())))
+                rows.push(EbrEntry<K, V> { key: move k, hash: h, born: ver, dead: std.sync.Atomic.new<u64>(0u64), val: move v })
+            }
+            .None => {
+                plan.push((h, gone.len() << 1))
+                gone.push(move k)
+            }
+        }
+    }
+    if rows.len() != 0 { ebr_seal<K, V>(mut m, move rows) }
+    let (added, ended) = std.rt.shared_with_at<EbrTable, (u64, u64)>(m.table, |t: EbrTable| -> (u64, u64) { ebr_apply<K, V>(t, plan.view_of(), gone.view_of(), ver) })
+    m.used += added
+    m.live = m.live + added - ended
+    m.ver = ver
+    if n <= EBR_SCRATCH_MAX {
+        plan.clear()
+        gone.clear()
+        m.ops = move ops
+        m.plan = move plan
+        m.gone = move gone
+    }
+    true
+}
+
+/// `n` zero-initialized `Atomic<u64>` cells: uses the bulk zeroed allocator natively, and
+/// explicit cells under the BIR VM so each slot is a distinct atomic cell.
+priv fn ebr_zero_atoms(n: u64) -> Vec<std.sync.Atomic<u64>> {
+    if std.perf.steps() == 0u64 { return Vec.zeroed_atomic_u64(n) }
+    let out: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(n)
+    for _ in 0..n { out.push(std.sync.Atomic.new<u64>(0u64)) }
+    out
+}
+
+/// Replace the table with one that keeps `puts` more entries under three quarters full and `add`
+/// more chunks, holding only the live entries, each under its old slot word.
+priv fn ebr_grow<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(mut m: EbrMap<K, V>, puts: u64, add: u64, last: u64) {
+    ebr_fits(m.chunk_count + add <= EBR_DIR_MAX)
+    let cap = EBR_MIN_CAP
+    while cap - cap / 4 < m.live + puts { cap = cap * 2 }
+    let dir = EBR_MIN_DIR
+    while dir < m.chunk_count + add { dir = dir * 2 }
+    let next = EbrTable { mask: cap - 1, chunks: ebr_zero_atoms(dir), slots: ebr_zero_atoms(cap) }
+    let used: u64 = 0
+    if m.table != 0 {
+        let count = m.chunk_count
+        used = std.rt.shared_with_at<EbrTable, u64>(m.table, |old: EbrTable| -> u64 { ebr_rehash<K, V>(old, next, count) })
+    }
+    m.tables.retire(m.table, last)
+    m.table = m.tables.add(move next)
+    m.cap = cap
+    m.dir = dir
+    m.used = used
+}
+
+/// Copy `old`'s first `count` chunk indexes and live slot words into the unpublished `next`:
+/// how many slots it filled.
+priv fn ebr_rehash<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(old: EbrTable, next: EbrTable, count: u64) -> u64 {
+    let old_chunks = old.chunks.view_of()
+    let next_chunks = next.chunks.view_of()
+    let old_slots = old.slots.view_of()
+    let next_slots = next.slots.view_of()
+    for c in 0..count { next_chunks[c].store(old_chunks[c].load(.Relaxed), .Relaxed) }
+    let moved: u64 = 0
+    for i in 0..old_slots.len() {
+        let w = old_slots[i].load(.Relaxed)
+        if w == 0 { continue }
+        let .Some(h) = ebr_live_hash<K, V>(old_chunks[ebr_chunk(w)].load(.Relaxed), ebr_row(w)) else { continue }
+        ebr_place(next_slots, next.mask, h, w)
+        moved += 1
+    }
+    moved
+}
+
+/// The hash of entry `row` of the chunk at `raw` while it lives.
+priv fn ebr_live_hash<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64) -> Option<u64> {
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, Option<u64>>(raw, |es: Vec<EbrEntry<K, V>>| -> Option<u64> {
+        let ev = es.view_of()
+        if ev[row].dead.load(.Relaxed) == 0 { .Some(ev[row].hash) } else { .None }
+    })
+}
+
+/// Store slot word `w` in the first empty slot of hash `h`'s probe in an unpublished table.
+priv fn ebr_place(slots: [std.sync.Atomic<u64>], mask: u64, h: u64, w: u64) {
+    let p = h & mask
+    while slots[p].load(.Relaxed) != 0 { p = (p + 1) & mask }
+    slots[p].store(w, .Relaxed)
+}
+
+/// Lend `rows` as the table's next chunk index.
+priv fn ebr_seal<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(mut m: EbrMap<K, V>, move rows: Vec<EbrEntry<K, V>>) {
+    let raw = m.chunks.add(move rows)
+    m.sealed.push(raw)
+    let at = m.chunk_count
+    std.rt.shared_with_at<EbrTable, ()>(m.table, |t: EbrTable| {
+        let chunks = t.chunks.view_of()
+        chunks[at].store(raw, .Release)
+    })
+    m.chunk_count += 1
+}
+
+/// Apply `plan` (`EbrMap.publish`) to `t` at version `ver` in staged order: how many slots it
+/// filled and how many live entries it ended.
+priv fn ebr_apply<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(t: EbrTable, plan: [(u64, u64)], gone: [K], ver: u64) -> (u64, u64) {
+    let slots = t.slots.view_of()
+    let chunks = t.chunks.view_of()
+    let added: u64 = 0
+    let ended: u64 = 0
+    for s in plan {
+        let (h, w) = s
+        if (w & 1) == 1 {
+            if ebr_put_at<K, V>(slots, chunks, t.mask, h, w, ver) { ended += 1 }
+            added += 1
+        } else if ebr_remove_at<K, V>(slots, chunks, t.mask, h, gone[w >> 1], ver) {
+            ended += 1
+        }
+    }
+    (added, ended)
+}
+
+/// Name the sealed entry of slot word `w` in the first empty slot of its probe, ending at `ver` the
+/// live entry of its key the probe passes: whether one was ended.
+priv fn ebr_put_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>], mask: u64, h: u64, w: u64, ver: u64) -> bool {
+    let raw = chunks[ebr_chunk(w)].load(.Relaxed)
+    let row = ebr_row(w)
+    let ended = false
+    let p = h & mask
+    let at = slots[p].load(.Relaxed)
+    while at != 0 {
+        if !ended && (at >> 48) == (h >> 48) {
+            ended = ebr_end_as<K, V>(chunks[ebr_chunk(at)].load(.Relaxed), ebr_row(at), h, raw, row, ver)
+        }
+        p = (p + 1) & mask
+        at = slots[p].load(.Relaxed)
+    }
+    slots[p].store(w, .Release)
+    ended
+}
+
+/// End at `ver` the live entry of key `k` in `slots`: whether there was one.
+priv fn ebr_remove_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(slots: [std.sync.Atomic<u64>], chunks: [std.sync.Atomic<u64>], mask: u64, h: u64, k: K, ver: u64) -> bool {
+    let p = h & mask
+    let at = slots[p].load(.Relaxed)
+    while at != 0 {
+        if (at >> 48) == (h >> 48) && ebr_end_at<K, V>(chunks[ebr_chunk(at)].load(.Relaxed), ebr_row(at), h, k, ver) { return true }
+        p = (p + 1) & mask
+        at = slots[p].load(.Relaxed)
+    }
+    false
+}
+
+/// `ebr_end_at` for the key of entry `key_row` of the chunk at `key_raw`.
+priv fn ebr_end_as<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64, h: u64, key_raw: u64, key_row: u64, ver: u64) -> bool {
+    if raw == key_raw {
+        return std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(raw, |es: Vec<EbrEntry<K, V>>| -> bool {
+            let ev = es.view_of()
+            let hit = ev[row].hash == h && ev[row].dead.load(.Relaxed) == 0 && ev[row].key == ev[key_row].key
+            if hit { ev[row].dead.store(ver, .Release) }
+            hit
+        })
+    }
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(key_raw, |ks: Vec<EbrEntry<K, V>>| -> bool {
+        let kv = ks.view_of()
+        ebr_end_at<K, V>(raw, row, h, kv[key_row].key, ver)
+    })
+}
+
+/// End entry `row` of the chunk at `raw` at version `ver` if it is a live entry of `k`: whether it was.
+priv fn ebr_end_at<K: std.Eq + std.Portable + std.Shareable, V: std.Portable + std.Shareable>(raw: u64, row: u64, h: u64, k: K, ver: u64) -> bool {
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, bool>(raw, |es: Vec<EbrEntry<K, V>>| -> bool {
+        let ev = es.view_of()
+        let hit = ev[row].hash == h && ev[row].dead.load(.Relaxed) == 0 && ev[row].key == k
+        if hit { ev[row].dead.store(ver, .Release) }
+        hit
+    })
+}
+
+/// Withdraw every row: the next `publish` lends only what is staged after this. The table and
+/// every value chunk it reaches are retired at `last`, so a packet on an older epoch keeps reading
+/// them until none pins it. `false` when nothing was published.
+fn EbrMap.reset<K, V>(mut m: EbrMap<K, V>, last: u64) -> bool {
+    m.ops.clear()
+    m.puts = 0
+    if m.table == 0 { return false }
+    m.tables.retire(m.table, last)
+    m.table = 0
+    m.cap = 0
+    m.dir = 0
+    m.chunk_count = 0
+    m.used = 0
+    m.live = 0
+    for i in 0..m.sealed.len() { m.chunks.retire(m.sealed[i], last) }
+    m.sealed.clear()
+    true
+}
+
+/// Release every retired box no epoch from `oldest` on can see.
+fn EbrMap.reclaim<K: std.Portable + std.Shareable, V: std.Portable + std.Shareable>(mut m: EbrMap<K, V>, oldest: u64) {
+    m.tables.reclaim(oldest)
+    m.chunks.reclaim(oldest)
+}
+
+/// Move every row `m`'s newest version holds into `out`, taking `m`'s value chunks: only once no
+/// packet reads any epoch. Those rows are exactly the live (`dead == 0`) entries of the chunks
+/// sealed since the last reset. Each `put` sealed an entry of its own, so each row moves out once,
+/// with no table probe. A chunk something still shares lends a copy instead, made by `copy_row`,
+/// concrete at the caller (`ebr_with`).
+priv fn ebr_drain_live<K: std.Copy + std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>, mut out: Map<K, V>, copy_key: |K| -> K, copy_row: |V| -> V) {
+    let kept = ebr_take_sealed<K, V>(mut m)
+    for sh in move kept {
+        match std.sync.Shared.try_unwrap<Vec<EbrEntry<K, V>>>(move sh) {
+            .Ok(entries) => {
+                for e in move entries {
+                    let EbrEntry { key, dead, val, .. } = move e
+                    if std.sync.Atomic.into_inner<u64>(move dead) == 0 { out.insert(key, move val) }
+                }
+            }
+            .Err(still) => ebr_copy_shared<K, V, V>(move still, mut out, copy_key, copy_row)
+        }
+    }
+}
+
+/// Move every live `DagPooled` row's inner `entry` into `out` once no packet reads any epoch.
+priv fn ebr_drain_pooled<T: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<blood_core.DefId, DagPooled<T>>, mut out: Map<blood_core.DefId, T>, copy_row: |DagPooled<T>| -> T) {
+    let kept = ebr_take_sealed<blood_core.DefId, DagPooled<T>>(mut m)
+    for sh in move kept {
+        match std.sync.Shared.try_unwrap<Vec<EbrEntry<blood_core.DefId, DagPooled<T>>>>(move sh) {
+            .Ok(entries) => {
+                for e in move entries {
+                    let EbrEntry { key, dead, val, .. } = move e
+                    if std.sync.Atomic.into_inner<u64>(move dead) == 0 {
+                        let DagPooled { entry, .. } = move val
+                        out.insert(key, move entry)
+                    }
+                }
+            }
+            .Err(still) => ebr_copy_shared<blood_core.DefId, DagPooled<T>, T>(move still, mut out, |k: blood_core.DefId| -> blood_core.DefId { k }, copy_row)
+        }
+    }
+}
+
+/// Detach the chunks sealed since the last reset and clear `m`; retired chunks release here.
+priv fn ebr_take_sealed<K: std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(mut m: EbrMap<K, V>) -> Vec<std.sync.Shared<Vec<EbrEntry<K, V>>>> {
+    if m.table == 0 { return [] }
+    let chunks = std.mem.replace<DagBag<Vec<EbrEntry<K, V>>>>(mut m.chunks, DagBag.new<Vec<EbrEntry<K, V>>>())
+    let sealed: Set<u64> = Set.new()
+    for i in 0..m.sealed.len() { let _ = sealed.insert(m.sealed[i]) }
+    m.sealed.clear()
+    m.table = 0
+    m.cap = 0
+    m.dir = 0
+    m.chunk_count = 0
+    m.used = 0
+    m.live = 0
+    let DagBag { boxes, raws, .. } = move chunks
+    let kept: Vec<std.sync.Shared<Vec<EbrEntry<K, V>>>> = []
+    let i: u64 = 0
+    for sh in move boxes {
+        // A chunk retired by an earlier reset holds no row of the newest version.
+        let current = sealed.contains(raws[i])
+        i += 1
+        if current { kept.push(move sh) } else { std.sync.Shared.release<Vec<EbrEntry<K, V>>>(move sh) }
+    }
+    kept
+}
+
+/// Copy each live row out of a still-shared chunk into `out`, then release the handle.
+priv fn ebr_copy_shared<K: std.Copy + std.Eq + std.Hash + std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable, U: std.Storable>(move still: std.sync.Shared<Vec<EbrEntry<K, V>>>, mut out: Map<K, U>, copy_key: |K| -> K, copy_row: |V| -> U) {
+    let raw = std.rt.shared_raw_ptr<Vec<EbrEntry<K, V>>>(still)
+    let rows: Vec<(K, U)> = []
+    std.rt.shared_with_at<Vec<EbrEntry<K, V>>, ()>(raw, |es: Vec<EbrEntry<K, V>>| { rows = ebr_copy_live<K, V, U>(es, copy_key, copy_row) })
+    std.sync.Shared.release<Vec<EbrEntry<K, V>>>(move still)
+    for r in move rows {
+        let (key, v) = move r
+        out.insert(key, move v)
+    }
+}
+
+/// A copy, made by `copy_row`, of each live row of a chunk something still shares.
+priv fn ebr_copy_live<K: std.Copy + std.Portable + std.Shareable, V: std.Portable + std.Shareable, U: std.Storable>(es: Vec<EbrEntry<K, V>>, copy_key: |K| -> K, copy_row: |V| -> U) -> Vec<(K, U)> {
+    let ev = es.view_of()
+    let rows: Vec<(K, U)> = []
+    for i in 0..ev.len() {
+        if ev[i].dead.load(.Acquire) == 0 { rows.push((copy_key(ev[i].key), copy_row(ev[i].val))) }
+    }
+    rows
+}
+
+fn EbrMap.close_par<K: std.Portable + std.Shareable + std.Storable, V: std.Portable + std.Shareable + std.Storable>(move m: EbrMap<K, V>, workers: u64) {
+    let EbrMap { tables, chunks, .. } = move m
+    DagBag.close_par<EbrTable>(move tables, workers)
+    DagBag.close_par<Vec<EbrEntry<K, V>>>(move chunks, workers)
+}
+
+/// A pinned parameter and its `input_digest`, read as one row (`read_settled`).
+struct DagParam { bytes: Vec<u8>, digest: blood_core.ContentDigest }
+
+/// A deriver program Thread 0 decoded once: its Behavior read and the raw `Shared<DecodedProgram>`
+/// box every later epoch shares.
+struct DagProgram { read: blood_core.Read, item: u64 }
+
+/// The tables one DAG epoch lends its workers, each an `EbrView`, and the raw `Shared<Store>`
+/// the owner's image is lent through. Each epoch boxes one (`DagState.views`); a packet carries
+/// only the raw box (`FrontierJob.dag`, `WaveRecorder.dag`, 0 on a round), and every `horizon_*`
+/// read borrows it there. `obs` is the raw `Shared<ObsTables>` a worker resolves a proposal's
+/// known reads against (`horizon_obs_pre`), or 0 when the wave tables none (`dag_obs_publish`),
+/// and `obs_delta` what Thread 0 tabled since that snapshot.
+struct DagView {
+    store: u64 = 0
+    obs: u64 = 0
+    obs_delta: ObsDelta = ObsDelta {}
+    computed: EbrView = EbrView {}
+    digests: EbrView = EbrView {}
+    admitted: EbrView = EbrView {}
+    params: EbrView = EbrView {}
+    signatures: EbrView = EbrView {}
+    fields: EbrView = EbrView {}
+    loans: EbrView = EbrView {}
+    buckets: EbrView = EbrView {}
+    bindings: EbrView = EbrView {}
+    programs: EbrView = EbrView {}
+    // True once at least one `DagState.sig_chunks` chunk was sealed and sharing is active.
+    has_sig_pool: bool = false
+}
+
+/// A front table of a DAG epoch, as `dag_table` names it.
+@derive(Copy)
+enum DagTable { Signatures, Fields, Loans, Buckets, Bindings, Programs }
+
+/// The `EbrView` of table `t` in the epoch boxed at `view`.
+fn dag_table(view: u64, t: DagTable) -> EbrView {
+    std.rt.shared_with_at<DagView, EbrView>(view, |d: DagView| -> EbrView {
+        match t {
+            .Signatures => d.signatures
+            .Fields => d.fields
+            .Loans => d.loans
+            .Buckets => d.buckets
+            .Bindings => d.bindings
+            .Programs => d.programs
+        }
+    })
+}
+
+/// `read_settled` on the DAG epoch boxed at `view`: the answer a round's `Horizon` would give.
+/// A DAG wave is cold, so it has no saved facet (`ReadyFrontier.saved` stays empty without a parent).
+fn dag_read_settled(view: u64, at: blood_core.SnapshotId, selector: blood_core.Selector) -> Option<SettledRead> {
+    std.rt.shared_with_at<DagView, Option<SettledRead>>(view, |d: DagView| -> Option<SettledRead> { dag_read_on(d, at, selector) })
+}
+
+fn dag_read_on(d: DagView, at: blood_core.SnapshotId, selector: blood_core.Selector) -> Option<SettledRead> {
+    let absent = SettledRead { answer: .None, seen: .Absent }
+    match selector {
+        .Input(key) => {
+            if key.kind is .Parameter | .Environment {
+                let row = ebr_with<blood_core.InputKey, DagParam, SettledRead>(d.params, key, |p: DagParam| -> SettledRead {
+                    SettledRead { answer: .Some(.Ready(p.bytes.clone())), seen: .Present(p.digest) }
+                })
+                return .Some(row ?? absent)
+            }
+            let held = ebr_with<blood_core.InputKey, AdmittedInput, SettledRead>(d.admitted, key, |a: AdmittedInput| -> SettledRead { admitted_read(a) })
+            match move held {
+                .Some(row) => .Some(row)
+                .None => std.rt.shared_with_at<blood.store_v2.Store, Option<SettledRead>>(d.store, |s: blood.store_v2.Store| -> Option<SettledRead> { store_read(s, at, key) })
+            }
+        }
+        .Output(key) => {
+            let digests = d.digests
+            let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, Option<SettledRead>>(d.computed, key.provider, |rows: Vec<blood_core.Output>| -> Option<SettledRead> {
+                rows_read(rows.view_of(), ebr_digest(digests, key), key)
+            })
+            match move hit {
+                .Some(row) => row
+                .None => std.rt.shared_with_at<blood.store_v2.Store, Option<SettledRead>>(d.store, |s: blood.store_v2.Store| -> Option<SettledRead> { std_summary(s.genesis_table(at), key) })
+            }
+        }
+    }
+}
+
+/// `settled_output_digest` on the DAG epoch boxed at `view`.
+fn dag_output_digest(view: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
+    std.rt.shared_with_at<DagView, Option<blood_core.ContentDigest>>(view, |d: DagView| -> Option<blood_core.ContentDigest> { dag_digest_on(d, at, key) })
+}
+
+fn dag_digest_on(d: DagView, at: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> {
+    let digests = d.digests
+    let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, Option<blood_core.ContentDigest>>(d.computed, key.provider, |rows: Vec<blood_core.Output>| -> Option<blood_core.ContentDigest> {
+        rows_digest(rows.view_of(), ebr_digest(digests, key), key)
+    })
+    match hit {
+        .Some(found) => found
+        .None => std.rt.shared_with_at<blood.store_v2.Store, Option<blood_core.ContentDigest>>(d.store, |s: blood.store_v2.Store| -> Option<blood_core.ContentDigest> { genesis_digest(s.genesis_table(at), key) })
+    }
+}
+
+/// `settled_output_with` on the DAG epoch boxed at `view`. Each borrow writes its decode out
+/// (`horizon_decode_output`), so the result borrows nothing.
+fn dag_output_with<T>(view: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+    let result: HorizonDecode<T> = HorizonDecode {}
+    std.rt.shared_with_at<DagView, ()>(view, |d: DagView| { result = dag_output_on(d, at, key, decode) })
+    result
+}
+
+fn dag_output_on<T>(d: DagView, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+    let digests = d.digests
+    let result: HorizonDecode<T> = HorizonDecode {}
+    let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(d.computed, key.provider, |rows: Vec<blood_core.Output>| {
+        result = rows_decode(rows.view_of(), ebr_digest(digests, key), key, decode)
+    })
+    if hit is .Some(_) { return result }
+    std.rt.shared_with_at<blood.store_v2.Store, ()>(d.store, |s: blood.store_v2.Store| { result = genesis_decode(s.genesis_table(at), key, decode) })
+    result
+}
+
+/// `settled_input_with` on the DAG epoch boxed at `view` (`dag_output_with`).
+fn dag_input_with<T>(view: u64, at: blood_core.SnapshotId, key: blood_core.InputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+    let result: HorizonDecode<T> = HorizonDecode {}
+    std.rt.shared_with_at<DagView, ()>(view, |d: DagView| { result = dag_input_on(d, at, key, decode) })
+    result
+}
+
+fn dag_input_on<T>(d: DagView, at: blood_core.SnapshotId, key: blood_core.InputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
+    let result: HorizonDecode<T> = HorizonDecode { kind: .Absent }
+    if key.kind is .Parameter | .Environment {
+        let _ = ebr_with<blood_core.InputKey, DagParam, ()>(d.params, key, |p: DagParam| {
+            result = settled_decode_ready(.Present(p.digest), false, p.bytes.view_of(), decode)
+        })
+        return result
+    }
+    let held = ebr_with<blood_core.InputKey, AdmittedInput, ()>(d.admitted, key, |a: AdmittedInput| { result = admitted_decode(a, decode) })
+    if held is .Some(_) { return result }
+    std.rt.shared_with_at<blood.store_v2.Store, ()>(d.store, |s: blood.store_v2.Store| { result = store_decode(s, at, key, decode) })
+    result
+}
+
+/// The program the DAG epoch boxed at `view` shares for deriver `id`, if Thread 0 decoded it.
+fn dag_program(view: u64, id: blood_core.DefId) -> Option<DagProgram> {
+    ebr_with<blood_core.DefId, DagProgram, DagProgram>(dag_table(view, .Programs), id, |p: DagProgram| -> DagProgram { p.clone() })
+}
+
+/// `horizon_shared_row` on the DAG epoch boxed at `view`: the pooled row `want` reads for `id`,
+/// its signature left in place in the sealed `DagState.sig_chunks` box stamped on its `DagPooled`
+/// `signatures` (or, for a `Fields` row, `fields`) entry, with the signature entry's read and the
+/// `Fields` entry's read when a layout needs that facet. Both tables are read from the one epoch,
+/// so an evicted row has left both along with its pool slot. `.None` when the owned path must
+/// answer: a row not pooled or not sealed yet, an empty backing (the BIR VM), or a `Fields` row
+/// that is missing or disagrees with its signature's header.
+priv fn dag_shared_row(view: u64, id: blood_core.DefId, want: SharedRowUse) -> Option<(blood_core.Read, Option<blood_core.Read>, SharedSigRow)> {
+    std.rt.shared_with_at<DagView, Option<(blood_core.Read, Option<blood_core.Read>, SharedSigRow)>>(view, |d: DagView| -> Option<(blood_core.Read, Option<blood_core.Read>, SharedSigRow)> {
+        dag_shared_row_on(d, id, want)
+    })
+}
+
+priv enum DagSharedHead {
+    Unpooled
+    Inline { read: blood_core.Read, at: DagSigRef, row: SharedSigRow }
+    NeedFields { read: blood_core.Read, is_private: bool, derived_primary: Option<blood_core.DefId>, header: LayoutHeader }
+}
+
+priv fn dag_shared_row_on(d: DagView, id: blood_core.DefId, want: SharedRowUse) -> Option<(blood_core.Read, Option<blood_core.Read>, SharedSigRow)> {
+    if !d.has_sig_pool { return .None }
+    let head = ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, DagSharedHead>(d.signatures, id) { p =>
+        let entry = p.entry
+        let row = entry.1.row
+        if want is .Signature || entry.1.facts is .None {
+            match dag_pooled_ref(p) {
+                .Some(at) => .Inline {
+                    read: entry.0, at,
+                    row: dag_lent_row(row, row.sig.node is .Struct, entry.1.derived_companion, entry.1.derived_primary, entry.1.is_private),
+                }
+                .None => .Unpooled
+            }
+        } else {
+            .NeedFields { read: entry.0, is_private: entry.1.is_private, derived_primary: entry.1.derived_primary, header: LayoutHeader.of(row) }
+        }
+    }
+    let (read, is_private, derived_primary, header) = match move head {
+        .Some(.Inline { read, at, row }) => return dag_lend_sig(read, .None, move row, at)
+        .Some(.NeedFields { read, is_private, derived_primary, header }) => (read, is_private, derived_primary, header)
+        .Some(.Unpooled) | .None => return .None
+    }
+    let fields = ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>, Option<(blood_core.Read, DagSigRef, SharedSigRow)>>(d.fields, id) { p =>
+        if dag_pooled_ref(p) is .Some(at) && header.matches(p.entry.1) {
+            .Some((p.entry.0, at, dag_lent_row(p.entry.1, header.is_struct, false, derived_primary, is_private)))
+        } else { .None }
+    }
+    let .Some(.Some((second, at, row))) = move fields else { return .None }
+    dag_lend_sig(read, .Some(second), move row, at)
+}
+
+/// Everything of `row` a `SharedSigRow` carries but its signature, whose pool `dag_lend_sig` fills.
+priv fn dag_lent_row(row: FrontSigRow, is_struct: bool, derived_companion: bool, derived_primary: Option<blood_core.DefId>, is_private: bool) -> SharedSigRow {
+    SharedSigRow { lin: row.lin, def_hash: row.def_hash, is_struct, derived_companion, derived_primary, is_private, pool_idx: 0u32, pool: std.rt.empty_backing<blood.Sig>(), edges: row.edges.clone() }
+}
+
+/// `row` lending its signature from slot `at.idx` of the sealed chunk `at.chunk`, or `.None` when
+/// the chunk lends no backing (the BIR VM) or no such slot.
+priv fn dag_lend_sig(read: blood_core.Read, second: Option<blood_core.Read>, move row: SharedSigRow, at: DagSigRef) -> Option<(blood_core.Read, Option<blood_core.Read>, SharedSigRow)> {
+    if at.chunk == 0 { return .None }
+    let pool = std.rt.shared_with_at<Vec<blood.Sig>, std.rt.BorrowBacking<blood.Sig>>(at.chunk, |v: Vec<blood.Sig>| -> std.rt.BorrowBacking<blood.Sig> { std.rt.vec_backing<blood.Sig>(v) })
+    if at.idx.to_u64() >= pool.len() { return .None }
+    let lent = move row
+    lent.pool_idx = at.idx
+    lent.pool = pool
+    .Some((read, second, move lent))
+}
+
+/// A sealed or volatile input the lent image at `raw` serves at `head`, copied out; `.None` when
+/// only the owner can admit it (`Session.fetch_input`). A resident fault other than
+/// `SourceFault.Unavailable` (such as `Corrupt`) propagates so the scheduler preserves its kind.
+fn dag_store_input(raw: u64, head: blood_core.SnapshotId, key: blood_core.InputKey) -> Option<blood.store_v2.InputValue> fails { blood_core.SourceFault } {
+    if raw == 0 { return .None }
+    let fetched = std.rt.shared_with_at<blood.store_v2.Store, Result<Option<blood.store_v2.InputValue>, blood_core.SourceFault>>(raw, |s: blood.store_v2.Store| -> Result<Option<blood.store_v2.InputValue>, blood_core.SourceFault> {
+        match (try blood_core.SnapshotSource.fetch(s, head, key)) {
+            .Ok { value: input } => {
+                let bytes: Option<Vec<u8>> = if input.bytes is .Some(b) { .Some(b.to_vec()) } else { .None }
+                .Ok(.Some(blood.store_v2.InputValue { bytes, stability: input.stability }))
+            }
+            .Err(blood_core.SourceFault.Unavailable) => .Ok(.None)
+            .Err(fault) => .Err(fault)
+        }
+    })
+    fetched?
+}
+
+/// Whether Thread 0 can handle `key` from the lent image without taking it back. Probes in place,
+/// copying no bytes. Returns `true` for resident hits and non-`Unavailable` resident faults (such
+/// as `Corrupt`), matching `dag_store_input` so the scheduler preserves their fault kind without
+/// draining the pool; returns `false` only when `Unavailable` or unlent.
+fn dag_can_fetch(raw: u64, fence: Option<blood_core.PublishFence>, key: blood_core.InputKey) -> bool {
+    let .Some(at) = fence else { return false }
+    if raw == 0 { return false }
+    std.rt.shared_with_at<blood.store_v2.Store, bool>(raw, |s: blood.store_v2.Store| -> bool {
+        match (try blood_core.SnapshotSource.fetch(s, at.head, key)) {
+            .Ok { value: _ } => true
+            .Err(blood_core.SourceFault.Unavailable) => false
+            .Err(_) => true
+        }
+    })
+}

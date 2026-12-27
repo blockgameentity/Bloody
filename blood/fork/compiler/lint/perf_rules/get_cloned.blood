@@ -1,0 +1,808 @@
+/// `NeedlessGetCloned` lint rule (`check_get_cloned_borrowed`) and its CFG read-only,
+/// temp-use-kind, and receiver-mutation helpers.
+namespace blood.lint;
+
+/// NeedlessGetCloned: a standard container's get_cloned result that is only matched, with
+/// every bound payload only read or borrowed. Rewriting to get_view removes the clone.
+priv fn gc_std_name(name: str) -> bool {
+    name == "std.Map.get_cloned" || name == "std.OrderedMap.get_cloned"
+        || name == "std.SecureMap.get_cloned" || name == "std.Vec.get_cloned"
+}
+
+priv fn gc_option_payload(g: blood.cfg.Cfg, ty: blood.TyId) -> Option<blood.TyId> {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return Option<blood.TyId>.None }
+    match g.types.nodes[ti] {
+        blood.TyNode.Named { args, .. } if args.len() == 1u64 => Option<blood.TyId>.Some(args[0]),
+        _ => Option<blood.TyId>.None,
+    }
+}
+
+priv fn gc_copy_safe(subject: LintSubject, g: blood.cfg.Cfg, ty: blood.TyId, mut copy_cache: PerfCopyCache) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return false }
+    if fast_copy_brief(g.types, ti) is Option.Some(b) { return b.kind is blood.own.CopyKind.Bits }
+    match g.types.nodes[ti] {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool
+        | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Simd { .. } => true,
+        blood.TyNode.View { .. } | blood.TyNode.Mut { .. } | blood.TyNode.Slice { .. } => false,
+        _ => match perf_copy_brief_cached(subject, g, ty, mut copy_cache) {
+            Option.Some(b) => b.kind is blood.own.CopyKind.Bits && b.implicit_copy,
+            Option.None => false,
+        },
+    }
+}
+
+priv fn gc_place_touches(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, bound: Vec<bool>, tainted: Vec<bool>) -> bool {
+    let pi = blood.Ordinal.index(pid)
+    if pi >= g.places.rows.len() { return false }
+    match g.places.rows[pi].root {
+        blood.cfg.Root.Local { local } => { let li = blood.Ordinal.index(local); li < bound.len() && bound[li] }
+        blood.cfg.Root.Temp { temp } => { let ti = blood.Ordinal.index(temp); ti < tainted.len() && tainted[ti] }
+        blood.cfg.Root.Arena { .. } => false,
+    }
+}
+
+priv fn gc_read_only(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> bool {
+    let i = blood.Ordinal.index(site)
+    if i >= g.uses.rows.len() { return false }
+    g.uses.rows[i].how is blood.cfg.Use.View | blood.cfg.Use.Value
+}
+
+priv fn gc_temp_tainted(tainted: Vec<bool>, temp: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(temp)
+    ti < tainted.len() && tainted[ti]
+}
+
+priv fn gc_taint(subject: LintSubject, g: blood.cfg.Cfg, mut tainted: Vec<bool>, dst: blood.cfg.TempId, mut copy_cache: PerfCopyCache) -> bool {
+    let di = blood.Ordinal.index(dst)
+    if di >= tainted.len() || tainted[di] { return false }
+    if gc_copy_safe(subject, g, g.temps.rows[di], mut copy_cache) { return false }
+    tainted[di] = true
+    true
+}
+
+/// Whether a `BufSlice` op at `oi` with base operand `base` may come from an implicit
+/// container-to-slice coercion (`coerce_view`) on the bound payload itself. `coerce_view` builds
+/// `[T]` only from an unviewed `Vec<T>`, `std.bytes.Bytes`, or `[T; N]`, never from `view V`.
+/// Explicit `v[lo..hi]` (`ByteSlice`) and lowered `std.Vec.view_of` / `std.buf.slice` (`Call`)
+/// stay valid on `view V`. Member or element projections (`Field`, `Index`) peel `view V` only
+/// when `base` is a `Site` rooted at a bound `Local` that projects past the payload container
+/// itself: refutable-`is` narrowing on `Option.Some.value` keeps the `.Field` span while reading
+/// the bound payload local directly (empty path, plus one `Field(0)` step appended by
+/// `coerce_named_slice` for `Buf`). Equality-lowering slice coercions (`==`/`!=` and `std.Eq.eq`
+/// on matching arrays) also carry the operand's span, so they stay conservatively quiet even
+/// though they accept `view V`. Missing or out-of-range spans fail closed; for `Field` and
+/// `Index`, out-of-range ordinals, `Temp` operands, non-`Local` or unbound roots, and other place
+/// types also fail closed.
+priv fn is_implicit_buf_slice(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    bound: Vec<bool>,
+    oi: u64,
+    base: blood.cfg.Arg,
+) -> bool {
+    let .Some(span) = perf_op_span(g, oi) else { return true }
+    let ei = span.to_u64()
+    if ei >= subject.def.exprs.len() { return true }
+    match subject.def.exprs[ei] {
+        .ByteSlice | .Call => false,
+        .Field | .Index => {
+            let .Some(pid) = gc_recv_place(g, base) else { return true }
+            let place = g.place_view(pid)
+            let .Local { local } = place.root else { return true }
+            let li = blood.Ordinal.index(local)
+            if li >= bound.len() || !bound[li] { return true }
+            let ti = blood.Ordinal.index(place.ty)
+            if ti >= g.types.nodes.len() { return true }
+            match g.types.nodes[ti] {
+                .Buf => place.steps.len() < 2,
+                .Array => place.steps.len() < 1,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+priv fn gc_bound_read_only(subject: LintSubject, g: blood.cfg.Cfg, bound: Vec<bool>, bound_list: Vec<u64>, mut tainted: Vec<bool>, mut copy_cache: PerfCopyCache) -> bool {
+    if bound_list.len() == 0u64 { return true }
+    let ln = g.locals.rows.len()
+    let tn = g.temps.rows.len()
+    if bound.len() != ln || tainted.len() != tn { return false }
+    let bind_count = Vec.filled(ln, 0u64)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Bind { local, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < ln && bound[li] { bind_count[li] = bind_count[li] + 1u64 }
+            }
+            blood.cfg.Op.Fill { dst, .. } => {
+                let pi = blood.Ordinal.index(dst)
+                if pi < g.places.rows.len() && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    if li < ln && bound[li] { return false }
+                }
+            }
+            _ => ()
+        }
+    }
+    for li in bound_list { if li >= ln || bind_count[li] != 1u64 { return false } }
+    let bad = Vec.filled(tn, false)
+    let work: Vec<u64> = []
+    for ti in 0..tn { if tainted[ti] { work.push(ti) } }
+    let edge_slot = Map.new<u64, u64>()
+    let edge_lists: Vec<Vec<u64>> = []
+    for ui in 0..g.uses.rows.len() {
+        if !gc_read_only(g, blood.Ordinal.of<blood.cfg.UseId>(ui)) && !gc_mark_bad(gc_place_touch(g, bound, tn, g.uses.rows[ui].place), mut bad) { return false }
+    }
+    for blk in g.blocks.rows {
+        match blk.term {
+            blood.cfg.Term.Switch { on, .. } => gc_bad_temp(mut bad, on)
+            blood.cfg.Term.Branch { cond, .. } => gc_bad_temp(mut bad, cond)
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value, .. } => gc_bad_temp(mut bad, value)
+            blood.cfg.Term.Nonlocal { value: Option.Some(tv), .. } => gc_bad_temp(mut bad, tv)
+            blood.cfg.Term.Fallible { failures, .. } => for c in failures { gc_bad_temp(mut bad, c.error) }
+            _ => ()
+        }
+        for ea in blk.edge_args { for a in ea.args { gc_bad_temp(mut bad, a) } }
+        for bp in blk.params { gc_bad_temp(mut bad, bp.temp) }
+    }
+    for sc in g.spliced_calls {
+        for sa in sc.args {
+            if sa.temp is Option.Some(tv) { gc_bad_temp(mut bad, tv) }
+            if sa.place is Option.Some(pid) && !gc_mark_bad(gc_place_touch(g, bound, tn, pid), mut bad) { return false }
+        }
+    }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Read { dst, site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui >= g.uses.rows.len() { return false }
+                let tc = gc_place_touch(g, bound, tn, g.uses.rows[ui].place)
+                if !gc_read_only(g, site) { if !gc_mark_bad(tc, mut bad) { return false } }
+                else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
+            }
+            blood.cfg.Op.Call { dst, args, conventions, .. } => for j in 0..args.len() {
+                let tc = gc_arg_touch(g, bound, tn, args[j])
+                let bad_a = (args[j] is blood.cfg.Arg.Site { site } && !gc_read_only(g, site)) || j >= conventions.len() || !(conventions[j] is blood.Binder.View)
+                if bad_a { if !gc_mark_bad(tc, mut bad) { return false } }
+                else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
+            }
+            blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
+                let n = args.len(); let info = blood.intrinsics.row_at(row)
+                for j in 0..n {
+                    let tc = gc_arg_touch(g, bound, tn, args[j])
+                    let bad_a = (args[j] is .Site { site } && !gc_read_only(g, site))
+                        || !(blood.intrinsics.binder_at(row, n, j) is .View)
+                        || blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j))
+                        || (j == 0 && row is .BufSlice && !(tc is .None)
+                            && is_implicit_buf_slice(subject, g, bound, oi, args[0]))
+                    if bad_a { if !gc_mark_bad(tc, mut bad) { return false } }
+                    else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
+                }
+            }
+            blood.cfg.Op.Pure { dst, args, .. } => for a in args {
+                let tc = gc_arg_touch(g, bound, tn, a)
+                if a is blood.cfg.Arg.Site { site } && !gc_read_only(g, site) { if !gc_mark_bad(tc, mut bad) { return false } }
+                else { gc_flow_touch(subject, g, mut tainted, mut work, mut edge_slot, mut edge_lists, tc, dst, mut copy_cache) }
+            }
+            blood.cfg.Op.Fill { src: t, .. } | blood.cfg.Op.Assert { cond: t } => gc_bad_temp(mut bad, t)
+            blood.cfg.Op.Make { parts, .. } => for pt in parts { gc_bad_temp(mut bad, pt) }
+            blood.cfg.Op.Bind { site, .. } | blood.cfg.Op.SpliceMut { site } => if !gc_mark_bad(gc_use_touch(g, bound, tn, site), mut bad) { return false }
+            blood.cfg.Op.Closure { captures, .. } => for cap in captures { if !gc_mark_bad(gc_use_touch(g, bound, tn, cap), mut bad) { return false } }
+            _ => ()
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let cur = work[wi]; wi += 1u64
+        if bad[cur] { return false }
+        if edge_slot.get_cloned(cur) is Option.Some(si) {
+            for di in edge_lists[si] {
+                if !tainted[di] && !gc_copy_safe(subject, g, g.temps.rows[di], mut copy_cache) { tainted[di] = true; work.push(di) }
+            }
+        }
+    }
+    true
+}
+
+priv fn gc_recv_place(g: blood.cfg.Cfg, recv: blood.cfg.Arg) -> Option<blood.cfg.PlaceId> {
+    let blood.cfg.Arg.Site { site } = recv else { return Option<blood.cfg.PlaceId>.None }
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() { return Option<blood.cfg.PlaceId>.None }
+    let pid = g.uses.rows[ui].place
+    let pi = blood.Ordinal.index(pid)
+    if pi < g.places.rows.len() && g.places.rows[pi].root is blood.cfg.Root.Local { .. } {
+        Option<blood.cfg.PlaceId>.Some(pid)
+    } else {
+        Option<blood.cfg.PlaceId>.None
+    }
+}
+
+/// Whether two CFG places may name the same storage (symmetric, failing closed on out-of-range
+/// ordinals). Delegates to `blood.cfg.places_alias` so `Local`, `Temp`, and `Arena` roots are
+/// compared symmetrically (keeping `Op.Fill` to a temp join slot disjoint from a local receiver)
+/// and projection comparison stops at the first diverging step.
+priv fn gc_places_overlap(g: blood.cfg.Cfg, a: blood.cfg.PlaceId, b: blood.cfg.PlaceId) -> bool {
+    let ai = blood.Ordinal.index(a)
+    let bi = blood.Ordinal.index(b)
+    if ai >= g.places.rows.len() || bi >= g.places.rows.len() { return true }
+    blood.cfg.places_alias(g.place_view(a), g.place_view(b))
+}
+
+priv fn gc_record_live(b: u64, pos: u64, cb: u64, cp: u64, mut after_cp: u64, mut before_cp: u64, mut in_blk: Vec<u64>) {
+    let stamp = pos + 1u64
+    if b == cb {
+        if pos > cp && stamp > after_cp { after_cp = stamp }
+        if pos < cp && stamp > before_cp { before_cp = stamp }
+    } else if stamp > in_blk[b] {
+        in_blk[b] = stamp
+    }
+}
+
+/// Max-rank join lattice for a temp's consumers: `Unseen (0) < ViewOnly (1) < Neutral (2) <
+/// WantsOwn (3)`. `Unseen` is the zero-consumer sentinel (read out fail-closed as may-take in
+/// `gc_value_use_may_take`). `ViewOnly` sits strictly below `Neutral` because
+/// `mode_viewed_temps` holds only when every consumer is view-only: combining a view-only use with
+/// a neutral one (`Op.Fill` to a read-only local, `Term.Switch`, or edge arg) sets `owned = true`
+/// in `compiler/own/mode.blood`, allowing `Use.Value` on an owned root to promote to `Release.Take`.
+@derive(Copy, Eq)
+priv enum GcTempUse { Unseen, ViewOnly, Neutral, WantsOwn }
+
+priv fn gc_temp_use_rank(k: GcTempUse) -> u8 {
+    match k {
+        GcTempUse.Unseen => 0u8
+        GcTempUse.ViewOnly => 1u8
+        GcTempUse.Neutral => 2u8
+        GcTempUse.WantsOwn => 3u8
+    }
+}
+
+priv fn gc_mark_temp_use(mut kinds: Vec<GcTempUse>, temp: blood.cfg.TempId, kind: GcTempUse, mut oob: bool) {
+    let i = blood.Ordinal.index(temp)
+    if i >= kinds.len() { oob = true; return }
+    if gc_temp_use_rank(kind) > gc_temp_use_rank(kinds[i]) { kinds[i] = kind }
+}
+
+/// Classify each temp's consumers to mirror `compiler/own/mode.blood`'s `mode_viewed_temps` and
+/// `want_own`: `ViewOnly` temps cannot promote `Use.Value` to `Release.Take`, `WantsOwn` temps
+/// demand ownership even on borrowed roots, and `Neutral`/`Unseen` may take an owned root at last
+/// use. Fails closed to `WantsOwn` on any out-of-range ordinal.
+priv fn gc_temp_use_kinds(g: blood.cfg.Cfg) -> Vec<GcTempUse> {
+    let nt = g.temps.rows.len()
+    let kinds = Vec.filled(nt, GcTempUse.Unseen)
+    let local_needs_own = Vec.filled(g.locals.rows.len(), false)
+    let oob = false
+    for u in g.uses.rows {
+        let pi = blood.Ordinal.index(u.place)
+        if pi >= g.places.rows.len() { oob = true; continue }
+        match g.places.rows[pi].root {
+            blood.cfg.Root.Local { local } => if u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move {
+                let li = blood.Ordinal.index(local)
+                if li < local_needs_own.len() { local_needs_own[li] = true } else { oob = true }
+            }
+            blood.cfg.Root.Temp { temp } => {
+                // `mode_viewed_temps` in `compiler/own/mode.blood` ignores `g.uses.rows`, so even a
+                // `Use.View` on a `Root.Temp` place leaves `viewed[temp] == false` and still lets
+                // an owned root's last `Use.Value` read promote to `Release.Take` (`Neutral`).
+                let kind = if u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move { GcTempUse.WantsOwn } else { GcTempUse.Neutral }
+                gc_mark_temp_use(mut kinds, temp, kind, mut oob)
+            }
+            blood.cfg.Root.Arena { .. } => ()
+        }
+    }
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                for ai in 0..args.len() {
+                    if args[ai] is blood.cfg.Arg.Temp { temp } {
+                        let kind = if ai < conventions.len() && conventions[ai] is blood.Binder.View { GcTempUse.ViewOnly } else { GcTempUse.WantsOwn }
+                        gc_mark_temp_use(mut kinds, temp, kind, mut oob)
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let n = args.len()
+                let info = blood.intrinsics.row_at(row)
+                let is_buf_set = row is blood.intrinsics.IntrinsicId.BufSet
+                for ai in 0..n {
+                    if args[ai] is blood.cfg.Arg.Temp { temp } {
+                        let view_ok = blood.intrinsics.binder_at(row, n, ai) is blood.Binder.View
+                            && !blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, ai))
+                            && !(is_buf_set && ai == 2u64)
+                        gc_mark_temp_use(mut kinds, temp, if view_ok { GcTempUse.ViewOnly } else { GcTempUse.WantsOwn }, mut oob)
+                    }
+                }
+            }
+            blood.cfg.Op.Pure { args, .. } => {
+                for a in args { if a is blood.cfg.Arg.Temp { temp } { gc_mark_temp_use(mut kinds, temp, GcTempUse.ViewOnly, mut oob) } }
+            }
+            blood.cfg.Op.Assert { cond } => gc_mark_temp_use(mut kinds, cond, GcTempUse.ViewOnly, mut oob)
+            blood.cfg.Op.Make { parts, .. } => {
+                for pt in parts { gc_mark_temp_use(mut kinds, pt, GcTempUse.WantsOwn, mut oob) }
+            }
+            blood.cfg.Op.Fill { dst, src } => {
+                let pi = blood.Ordinal.index(dst)
+                if pi >= g.places.rows.len() {
+                    oob = true
+                } else {
+                    let p = g.places.rows[pi]
+                    let wants = if p.steps.len() != 0u64 {
+                        true
+                    } else if p.root is blood.cfg.Root.Local { local } {
+                        let li = blood.Ordinal.index(local)
+                        li >= local_needs_own.len() || local_needs_own[li]
+                    } else {
+                        false
+                    }
+                    gc_mark_temp_use(mut kinds, src, if wants { GcTempUse.WantsOwn } else { GcTempUse.Neutral }, mut oob)
+                }
+            }
+            _ => ()
+        }
+    }
+    for blk in g.blocks.rows {
+        match blk.term {
+            blood.cfg.Term.Branch { cond, .. } => gc_mark_temp_use(mut kinds, cond, GcTempUse.ViewOnly, mut oob)
+            blood.cfg.Term.Switch { on, .. } => gc_mark_temp_use(mut kinds, on, GcTempUse.Neutral, mut oob)
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value, .. } => gc_mark_temp_use(mut kinds, value, GcTempUse.WantsOwn, mut oob)
+            blood.cfg.Term.Nonlocal { value, .. } => {
+                if value is Option.Some(tv) { gc_mark_temp_use(mut kinds, tv, GcTempUse.WantsOwn, mut oob) }
+            }
+            blood.cfg.Term.Fallible { failures, .. } => {
+                for c in failures { gc_mark_temp_use(mut kinds, c.error, GcTempUse.WantsOwn, mut oob) }
+            }
+            _ => ()
+        }
+        for ea in blk.edge_args { for a in ea.args { gc_mark_temp_use(mut kinds, a, GcTempUse.Neutral, mut oob) } }
+        for bp in blk.params { gc_mark_temp_use(mut kinds, bp.temp, GcTempUse.Neutral, mut oob) }
+    }
+    for sc in g.spliced_calls {
+        for sa in sc.args {
+            if sa.temp is Option.Some { value: tv } { gc_mark_temp_use(mut kinds, tv, GcTempUse.WantsOwn, mut oob) }
+        }
+    }
+    if oob { return Vec.filled(nt, GcTempUse.WantsOwn) }
+    kinds
+}
+
+priv fn gc_site_arg_may_take(g: blood.cfg.Cfg, ui: u64, consumer_op: u64) -> bool {
+    if consumer_op >= g.ops.rows.len() { return true }
+    match g.ops.rows[consumer_op] {
+        blood.cfg.Op.Call { args, conventions, .. } => {
+            for j in 0..args.len() {
+                if args[j] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui {
+                    if j >= conventions.len() || !(conventions[j] is blood.Binder.View) { return true }
+                }
+            }
+            false
+        }
+        blood.cfg.Op.Intrinsic { row, args, .. } => {
+            let n = args.len()
+            let info = blood.intrinsics.row_at(row)
+            let is_buf_set = row is blood.intrinsics.IntrinsicId.BufSet
+            for j in 0..n {
+                if args[j] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui {
+                    if !(blood.intrinsics.binder_at(row, n, j) is blood.Binder.View)
+                        || blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j))
+                        || (is_buf_set && j == 2u64) { return true }
+                }
+            }
+            false
+        }
+        blood.cfg.Op.Pure { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn gc_value_use_may_take(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    ui: u64,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    if ui >= g.uses.rows.len() { return true }
+    let u = g.uses.rows[ui]
+    let pi = blood.Ordinal.index(u.place)
+    if pi >= g.places.rows.len() { return true }
+    if gc_copy_safe(subject, g, g.places.rows[pi].ty, mut opt_idx.copy_cache) { return false }
+    let view_param = if g.places.rows[pi].root is .Local { local } {
+        let li = blood.Ordinal.index(local)
+        copy_scope_is_param(g, opt_idx.scope, li)
+            && li < g.locals.rows.len()
+            && g.locals.rows[li].binder is .View
+    } else {
+        false
+    }
+    let u_op = blood.Ordinal.index(u.op)
+    if u_op >= g.ops.rows.len() { return true }
+    if ui < opt_idx.consumers.len() {
+        let ci = blood.Ordinal.index(opt_idx.consumers[ui])
+        if ci != u_op { return !view_param || gc_site_arg_may_take(g, ui, ci) }
+    }
+    match g.ops.rows[u_op] {
+        blood.cfg.Op.Read { dst, .. } => {
+            if !opt_idx.temp_kinds_ready {
+                opt_idx.temp_kinds = gc_temp_use_kinds(g)
+                opt_idx.temp_kinds_ready = true
+            }
+            let di = blood.Ordinal.index(dst)
+            if di >= opt_idx.temp_kinds.len() {
+                true
+            } else {
+                match opt_idx.temp_kinds[di] {
+                    GcTempUse.ViewOnly => false
+                    GcTempUse.Neutral => !view_param
+                    GcTempUse.Unseen | GcTempUse.WantsOwn => true
+                }
+            }
+        }
+        _ => if view_param && ui < opt_idx.consumers.len() { gc_site_arg_may_take(g, ui, blood.Ordinal.index(opt_idx.consumers[ui])) } else { true },
+    }
+}
+
+/// Whether `other` may alias `recv_place` or any local origin it borrows from. Same-root locals
+/// delegate to `gc_places_overlap` so disjoint field projections stay distinct.
+priv fn gc_place_may_alias_recv(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    recv_place: blood.cfg.PlaceId,
+    recv_li: u64,
+    recv_origins: CopyOrigins,
+    other: blood.cfg.PlaceId,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    let oi = blood.Ordinal.index(other)
+    if oi >= g.places.rows.len() { return true }
+    if g.places.rows[oi].root is .Local { local } {
+        let oli = blood.Ordinal.index(local)
+        if oli == recv_li { return gc_places_overlap(g, recv_place, other) }
+        if recv_origins.unknown || copy_origins_has(recv_origins.locals, oli.to_u32()) {
+            return true
+        }
+    } else if recv_origins.unknown {
+        return true
+    }
+    copy_place_aliases(
+        subject, g,
+        mut opt_idx.copy_walk, mut opt_idx.borrow_walk,
+        mut opt_idx.copy_cache.grants, mut opt_idx.copy_cache.memo, mut opt_idx.copy_cache.root,
+        other, recv_origins,
+    )
+}
+
+/// Whether `Op.Fill { dst, .. }` may overwrite `recv_place` or an origin it borrows from.
+/// Whole-slot writes to a `Root.Temp` join slot or to a non-origin local (such as initializing
+/// `let m2 = m`) do not mutate the receiver itself; projected writes check full aliasing.
+priv fn gc_fill_may_alias_recv(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    recv_place: blood.cfg.PlaceId,
+    recv_li: u64,
+    recv_origins: CopyOrigins,
+    dst: blood.cfg.PlaceId,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    let di = blood.Ordinal.index(dst)
+    if di >= g.places.rows.len() { return true }
+    let p = g.places.rows[di]
+    if p.steps.len() == 0u64 {
+        return match p.root {
+            .Local { local } => {
+                let dli = blood.Ordinal.index(local)
+                dli == recv_li || recv_origins.unknown
+                    || copy_origins_has(recv_origins.locals, dli.to_u32())
+            }
+            .Temp => false
+            .Arena => true
+        }
+    }
+    gc_place_may_alias_recv(subject, g, recv_place, recv_li, recv_origins, dst, mut opt_idx)
+}
+
+/// Reject rewriting to `get_view` when the receiver place (or any origin it borrows from) may be
+/// mutated, moved, or dropped on a path from `call_op` to any remaining use, switch, or lexical
+/// scope end of the option/payload.
+priv fn gc_recv_mutated_while_live(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    call_op: u64,
+    recv_place: blood.cfg.PlaceId,
+    opt_temps: Vec<bool>,
+    alias_locals: Vec<bool>,
+    bound: Vec<bool>,
+    tainted: Vec<bool>,
+    mut opt_idx: GcOptionIndex,
+) -> bool {
+    let on = g.ops.rows.len()
+    let bn = g.blocks.rows.len()
+    let rpi = blood.Ordinal.index(recv_place)
+    let blood.cfg.Root.Local { local: rloc } = g.places.rows[rpi].root else { return true }
+    let recv_li = blood.Ordinal.index(rloc)
+    if !opt_idx.consumers_ready {
+        opt_idx.consumers = g.use_consumers()
+        opt_idx.consumers_ready = true
+    }
+    ensure_def_op(g, mut opt_idx.copy_walk)
+    copy_ensure_borrow_walk(g, opt_idx.scope, mut opt_idx.borrow_walk)
+    let recv_origins = copy_collect_origins(
+        subject, g,
+        mut opt_idx.copy_walk, mut opt_idx.borrow_walk,
+        mut opt_idx.copy_cache.grants, mut opt_idx.copy_cache.memo, mut opt_idx.copy_cache.root,
+        .Some(recv_place), .None,
+    )
+    // 0 = none, 1 = receiver scope end (conflicts strictly before a live point), 2 = mutation/move.
+    let is_mut = Vec.filled(on, 0u8)
+    let has_mut = false
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        let mutates = if u.how is .Mut | .Move {
+            gc_place_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, u.place, mut opt_idx,
+            )
+        } else if u.how is .Value {
+            gc_value_use_may_take(subject, g, ui, mut opt_idx) && gc_place_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, u.place, mut opt_idx,
+            )
+        } else {
+            false
+        }
+        if mutates {
+            let mi = blood.Ordinal.index(u.op)
+            if mi >= on { return true }
+            is_mut[mi] = 2u8
+            has_mut = true
+            if ui < opt_idx.consumers.len() {
+                let ci = blood.Ordinal.index(opt_idx.consumers[ui])
+                if ci >= on { return true }
+                is_mut[ci] = 2u8
+            }
+        }
+    }
+    for mi in 0..on {
+        match g.ops.rows[mi] {
+            .Fill { dst, .. } => if gc_fill_may_alias_recv(
+                subject, g, recv_place, recv_li, recv_origins, dst, mut opt_idx,
+            ) {
+                is_mut[mi] = 2u8; has_mut = true
+            }
+            .SpliceMut { site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui < g.uses.rows.len() && gc_place_may_alias_recv(
+                    subject, g, recv_place, recv_li, recv_origins, g.uses.rows[ui].place,
+                    mut opt_idx,
+                ) {
+                    is_mut[mi] = 2u8; has_mut = true
+                }
+            }
+            .Intrinsic { row, args, .. } => {
+                let info = blood.intrinsics.row_at(row)
+                let n = args.len()
+                for j in 0..n {
+                    let op_kind = blood.intrinsics.operand_at(info, n, j)
+                    if blood.intrinsics.writes_elements_at(info, op_kind) {
+                        if args[j] is .Site { site } {
+                            let ui = blood.Ordinal.index(site)
+                            if ui < g.uses.rows.len() && gc_place_may_alias_recv(
+                                subject, g, recv_place, recv_li, recv_origins,
+                                g.uses.rows[ui].place, mut opt_idx,
+                            ) {
+                                is_mut[mi] = 2u8; has_mut = true
+                            }
+                        } else {
+                            return true
+                        }
+                    }
+                }
+            }
+            .ScopeEnd { locals } => {
+                for loc in locals {
+                    let li = blood.Ordinal.index(loc)
+                    let drops_origin = li == recv_li || recv_origins.unknown
+                        || copy_origins_has(recv_origins.locals, li.to_u32())
+                    if drops_origin && is_mut[mi] == 0u8 {
+                        is_mut[mi] = 1u8; has_mut = true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if !has_mut { return false }
+
+    if !opt_idx.pos_ready {
+        let ob = Vec.filled(on, bn)
+        let op = Vec.filled(on, 0u64)
+        for bi in 0..bn {
+            let blk = g.blocks.rows[bi]
+            for pos in 0..blk.ops.len() {
+                let oi = blood.Ordinal.index(blk.ops[pos])
+                if oi < on { ob[oi] = bi; op[oi] = pos }
+            }
+        }
+        opt_idx.op_blk = ob
+        opt_idx.op_pos = op
+        opt_idx.pos_ready = true
+    }
+    let op_blk = opt_idx.op_blk
+    let op_pos = opt_idx.op_pos
+    let consumers = opt_idx.consumers
+    if call_op >= on || op_blk[call_op] >= bn { return true }
+    let cb = op_blk[call_op]
+    let cp = op_pos[call_op]
+
+    let live_use = Vec.filled(on, false)
+    let live_any = Vec.filled(on, false)
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        if gc_place_touches(g, u.place, bound, tainted) || gc_place_touches(g, u.place, alias_locals, opt_temps) {
+            let oi = blood.Ordinal.index(u.op)
+            if oi < on { live_use[oi] = true; live_any[oi] = true }
+            if ui < consumers.len() {
+                let ci = blood.Ordinal.index(consumers[ui])
+                if ci < on { live_use[ci] = true; live_any[ci] = true }
+            }
+        }
+    }
+    for oi in 0..on {
+        if oi == call_op { continue }
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { src, .. } => if gc_temp_tainted(opt_temps, src) || gc_temp_tainted(tainted, src) {
+                live_use[oi] = true; live_any[oi] = true
+            }
+            blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } => {
+                for a in args {
+                    if a is blood.cfg.Arg.Temp { temp } && (gc_temp_tainted(opt_temps, temp) || gc_temp_tainted(tainted, temp)) {
+                        live_use[oi] = true; live_any[oi] = true
+                    }
+                }
+            }
+            blood.cfg.Op.ScopeEnd { locals } => {
+                for loc in locals {
+                    let li = blood.Ordinal.index(loc)
+                    if (li < bound.len() && bound[li]) || (li < alias_locals.len() && alias_locals[li]) {
+                        live_any[oi] = true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let live_after_cp = 0u64
+    let live_before_cp = 0u64
+    let live_in_blk = Vec.filled(bn, 0u64)
+    for oi in 0..on {
+        if live_any[oi] && oi != call_op && op_blk[oi] < bn {
+            gc_record_live(op_blk[oi], op_pos[oi], cb, cp, mut live_after_cp, mut live_before_cp, mut live_in_blk)
+        }
+    }
+    for bi in 0..bn {
+        let blk = g.blocks.rows[bi]
+        if blk.term is blood.cfg.Term.Switch { on: sw, .. } && gc_temp_tainted(opt_temps, sw) {
+            gc_record_live(bi, blk.ops.len(), cb, cp, mut live_after_cp, mut live_before_cp, mut live_in_blk)
+        }
+    }
+
+    if !opt_idx.csr_ready {
+        let (so, st, po, pt) = cfg_succ_pred_csr(g)
+        opt_idx.succ_off = so
+        opt_idx.succ_to = st
+        opt_idx.pred_off = po
+        opt_idx.pred_to = pt
+        opt_idx.csr_ready = true
+    }
+
+    let fwd_in = Vec.filled(bn, false)
+    let todo: Vec<u64> = []
+    for e in opt_idx.succ_off[cb].to_u64()..opt_idx.succ_off[cb + 1u64].to_u64() {
+        let si = opt_idx.succ_to[e].to_u64()
+        if !fwd_in[si] { fwd_in[si] = true; if si != cb { todo.push(si) } }
+    }
+    loop {
+        let at = todo.pop() ?? break ()
+        for e in opt_idx.succ_off[at].to_u64()..opt_idx.succ_off[at + 1u64].to_u64() {
+            let si = opt_idx.succ_to[e].to_u64()
+            if !fwd_in[si] { fwd_in[si] = true; if si != cb { todo.push(si) } }
+        }
+    }
+
+    let bwd_out = Vec.filled(bn, false)
+    if live_before_cp != 0u64 { todo.push(cb) }
+    for bi in 0..bn { if bi != cb && live_in_blk[bi] != 0u64 { todo.push(bi) } }
+    loop {
+        let at = todo.pop() ?? break ()
+        for e in opt_idx.pred_off[at].to_u64()..opt_idx.pred_off[at + 1u64].to_u64() {
+            let pi = opt_idx.pred_to[e].to_u64()
+            if !bwd_out[pi] { bwd_out[pi] = true; if pi != cb { todo.push(pi) } }
+        }
+    }
+
+    for mi in 0..on {
+        if is_mut[mi] == 0u8 || mi == call_op { continue }
+        let mb = op_blk[mi]
+        if mb >= bn { continue }
+        let mp = op_pos[mi]
+        let same_op = is_mut[mi] == 2u8 && live_use[mi]
+        if mb == cb && mp > cp {
+            if same_op || live_after_cp > mp + 1u64 || bwd_out[cb] { return true }
+        } else if mb == cb && mp < cp {
+            if fwd_in[cb] && (same_op || live_before_cp > mp + 1u64) { return true }
+        } else if mb != cb {
+            if fwd_in[mb] && (same_op || live_in_blk[mb] > mp + 1u64 || bwd_out[mb]) { return true }
+        }
+    }
+    false
+}
+
+priv fn gc_result_viewed(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    call_op: u64,
+    recv_place: blood.cfg.PlaceId,
+    dst_idx: u64,
+    mut opt_idx: GcOptionIndex,
+    mut alias_cache: GcAliasCache,
+) -> bool {
+    let tn = g.temps.rows.len()
+    let ln = g.locals.rows.len()
+    if dst_idx >= tn || ln == 0u64 { return false }
+    let opt_temps = Vec.filled(tn, false)
+    let alias_locals = Vec.filled(ln, false)
+    let bound = Vec.filled(ln, false)
+    let bound_list: Vec<u64> = []
+    if !gc_option_matched(subject, g, dst_idx, mut opt_idx, mut alias_cache, mut opt_temps, mut alias_locals, mut bound, mut bound_list) { return false }
+    let tainted = Vec.filled(tn, false)
+    if !gc_bound_read_only(subject, g, bound, bound_list, mut tainted, mut opt_idx.copy_cache) { return false }
+    !gc_recv_mutated_while_live(subject, g, call_op, recv_place, opt_temps, alias_locals, bound, tainted, mut opt_idx)
+}
+
+priv fn gc_scan_cfg(subject: LintSubject, g: blood.cfg.Cfg, move scope: CopyBodyScope, mut alias_cache: GcAliasCache, mut seen: Set<u32>, mut out: LintReport, depth: u64) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let opt_idx = GcOptionIndex { scope }
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { dst, callee, args, .. } = g.ops.rows[oi] else { continue }
+        if args.len() != 2u64 { continue }
+        let blood.Callee.Slot { slot } = callee else { continue }
+        if !gc_std_name(perf_env_slot_name_view(subject, slot)) { continue }
+        let span_opt: Option<u32> = if oi < g.spans.rows.len() { g.spans.rows[oi] } else { Option<u32>.None }
+        let Option.Some(span) = span_opt else { continue }
+        if span.to_u64() >= subject.def.exprs.len() { continue }
+        let std.meta.ExprNode.Call { has_member, member, type_args: ast_ta, args: ast_args, .. } = subject.def.exprs[span.to_u64()] else { continue }
+        if ast_ta.len() != 0u64 || ast_args.len() != 2u64 { continue }
+        let dot_ok = match gc_dot_member_cached(subject, mut alias_cache, span, has_member, member) {
+            Option.Some(word) => word == "get_cloned",
+            Option.None => false,
+        }
+        if !dot_ok || !seen.insert(span) { continue }
+        let Option.Some(recv_place) = gc_recv_place(g, args[0]) else { continue }
+        let dsti = blood.Ordinal.index(dst)
+        if dsti >= g.temps.rows.len() { continue }
+        let Option.Some(payload_ty) = gc_option_payload(g, g.temps.rows[dsti]) else { continue }
+        let pti = blood.Ordinal.index(payload_ty)
+        if pti >= g.types.nodes.len() { continue }
+        let not_viewable = g.types.nodes[pti] is blood.TyNode.View { .. } | blood.TyNode.Mut { .. }
+            | blood.TyNode.Slice { .. } | blood.TyNode.Param { .. } | blood.TyNode.Infer { .. }
+        if not_viewable || gc_copy_safe(subject, g, payload_ty, mut opt_idx.copy_cache) { continue }
+        if gc_result_viewed(subject, g, oi, recv_place, dsti, mut opt_idx, mut alias_cache) {
+            flag_finding(mut out, RuleId.NeedlessGetCloned, subject.def_name, blood.Site.Expr { id: span },
+                "get_cloned clones the value only to match or borrow it",
+                "use get_view(k) to borrow the value without cloning")
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        gc_scan_cfg(subject, g.closures.rows[ci].body, copy_scope_for_closure(g.closures.rows[ci]), mut alias_cache, mut seen, mut out, depth + 1u64)
+    }
+}
+
+priv fn check_get_cloned_borrowed(subject: LintSubject, mut out: LintReport) {
+    let Option.Some(c) = subject.checked else { return }
+    let alias_cache = GcAliasCache {}
+    let seen = Set.new<u32>()
+    each_checked_cfg(c, |g| {
+        if g.blocks.rows.len() != 0u64 || g.closures.rows.len() != 0u64 {
+            gc_scan_cfg(subject, g, CopyBodyScope {}, mut alias_cache, mut seen, mut out, 0u64)
+        }
+    })
+}

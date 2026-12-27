@@ -1,0 +1,712 @@
+/// C/C++ language detection, phase-2 line unsplicing (including C++ raw-string preservation),
+/// comment and directive scanning, and local `#include`/`#embed` extraction for `--emit-ir`.
+namespace blood.emit;
+
+@derive(Copy)
+priv enum NativeInputKind { Quoted, Angled, Resource }
+
+priv struct NativeInput {
+    priv path: str
+    priv kind: NativeInputKind
+    priv guarded: bool
+}
+
+priv struct PendingNativeInput {
+    priv path: str
+    priv kind: NativeInputKind
+    priv depth: u64
+    priv guard_root: bool
+}
+
+@derive(Copy)
+priv enum GuardState {
+    Start,
+    SawIfndef,
+    Active,
+    Closed,
+    Invalid,
+}
+
+priv struct CppUnspliceState {
+    priv out: std.bytes.Bytes
+    priv i: u64
+    priv seg_start: u64
+    priv changed: bool
+    priv in_line: bool
+    priv in_block: bool
+    priv delim: u8
+    priv delim_esc: bool
+    priv in_pp_num: bool
+    priv id_start: u64
+    // 0: start of logical line, 1: after `#`, 2: directive kw, 3: after `#include`/`#embed`, 4: body.
+    priv line_state: u8
+    priv kw_start: u64
+}
+
+priv fn emit_ir_is_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || emit_ir_is_digit(b) || b == '_'
+}
+
+priv fn emit_ir_is_pp_ident_start(b: u8) -> bool {
+    (emit_ir_is_ident_byte(b) && !emit_ir_is_digit(b)) || b == '$' || b >= 128u8
+}
+
+priv fn emit_ir_is_hws(b: u8) -> bool { b == ' ' || b == '\t' || b == 11u8 || b == 12u8 }
+
+priv fn emit_ir_is_nl(b: u8) -> bool { b == '\n' || b == '\r' }
+
+priv fn emit_ir_is_line_comment(bytes: [u8], p: u64, n: u64) -> bool {
+    p + 1u64 < n && bytes[p] == '/' && bytes[p + 1u64] == '/'
+}
+
+priv fn emit_ir_is_block_comment(bytes: [u8], p: u64, n: u64) -> bool {
+    p + 1u64 < n && bytes[p] == '/' && bytes[p + 1u64] == '*'
+}
+
+priv fn emit_ir_consume_nl(bytes: [u8], pos: u64, n: u64) -> u64 {
+    if pos >= n { return n }
+    if bytes[pos] == '\r' && pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+        pos + 2u64
+    } else if emit_ir_is_nl(bytes[pos]) {
+        pos + 1u64
+    } else {
+        pos
+    }
+}
+
+priv fn emit_ir_skip_line_comment(bytes: [u8], p: u64, n: u64) -> u64 {
+    emit_ir_consume_nl(bytes, std.bytes.find_byte2(bytes, p + 2u64, n, 10u8, 13u8), n)
+}
+
+priv fn emit_ir_skip_splices_at(bytes: [u8], start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        let sl = np_splice_len(bytes, i)
+        if sl == 0u64 { break }
+        i = i + sl
+    }
+    i
+}
+
+priv fn emit_ir_is_cpp_lang(lang: str) -> bool {
+    lang == "c++" || lang == "c++-header" || lang == "c++-cpp-output"
+        || lang == "objective-c++" || lang == "objective-c++-header" || lang == "objective-c++-cpp-output"
+}
+
+priv fn emit_ir_is_cpp_source(src_path: str, flags: Vec<str>) -> bool {
+    let explicit: Option<bool> = .None
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "-x" && i + 1u64 < flags.len() {
+            let lang = flags[i + 1u64]
+            explicit = if lang == "none" { .None } else { .Some(emit_ir_is_cpp_lang(lang)) }
+            i = i + 2u64
+            continue
+        }
+        if f.starts_with("-x") && f.len > 2u64 {
+            let lang = f[2u64..f.len]
+            explicit = if lang == "none" { .None } else { .Some(emit_ir_is_cpp_lang(lang)) }
+        } else if np_flag_takes_next_arg(f) {
+            i = i + 2u64
+            continue
+        }
+        i = i + 1u64
+    }
+    if explicit is .Some(v) { return v }
+    src_path.ends_with(".cc") || src_path.ends_with(".cpp") || src_path.ends_with(".cxx")
+        || src_path.ends_with(".C") || src_path.ends_with(".cp") || src_path.ends_with(".c++")
+        || src_path.ends_with(".mm") || src_path.ends_with(".hpp") || src_path.ends_with(".hh")
+        || src_path.ends_with(".hxx") || src_path.ends_with(".ipp")
+}
+
+/// Whether `bytes[lo..hi]` is a C++ raw-string literal prefix (shared by `emit_ir` and `native/probe`).
+priv fn emit_is_cpp_raw_prefix(bytes: [u8], lo: u64, hi: u64) -> bool {
+    let sl = bytes[lo..hi]
+    std.bytes.eq(sl, b"R") || std.bytes.eq(sl, b"u8R") || std.bytes.eq(sl, b"uR")
+        || std.bytes.eq(sl, b"UR") || std.bytes.eq(sl, b"LR")
+}
+
+priv fn emit_ir_is_include_kw(bytes: [u8], lo: u64, hi: u64) -> bool {
+    let sl = bytes[lo..hi]
+    std.bytes.eq(sl, b"include") || std.bytes.eq(sl, b"embed")
+}
+
+priv fn emit_ir_is_cpp_raw_prefix_out(bytes: [u8], mut st: CppUnspliceState, lo: u64) -> bool {
+    let flushed = st.out.len()
+    if lo >= flushed {
+        return emit_is_cpp_raw_prefix(bytes, st.seg_start + (lo - flushed), st.i)
+    }
+    let end = st.i
+    emit_ir_unsplice_flush(bytes, end, mut st)
+    let v = st.out.view_of()
+    emit_is_cpp_raw_prefix(v, lo, v.len)
+}
+
+priv fn emit_ir_is_include_kw_out(bytes: [u8], mut st: CppUnspliceState, lo: u64) -> bool {
+    let flushed = st.out.len()
+    if lo >= flushed {
+        return emit_ir_is_include_kw(bytes, st.seg_start + (lo - flushed), st.i)
+    }
+    let end = st.i
+    emit_ir_unsplice_flush(bytes, end, mut st)
+    let v = st.out.view_of()
+    emit_ir_is_include_kw(v, lo, v.len)
+}
+
+priv fn emit_ir_is_raw_dchar(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7eu8 && b != '(' && b != ')' && b != '\\'
+}
+
+/// If `bytes[quote_pos]` opens a valid C++ raw string literal (`"delim(...)delim"` with `0..=16`
+/// `d-char`s before `'('`), return the byte index immediately after its closing `'"'` (or `n` when
+/// unterminated at EOF). Otherwise return `.None` so the caller scans `'"'` as a normal string.
+/// `emit_ir_unsplice` preserves raw-string bytes verbatim before tokenization so splices inside a
+/// raw-string body cannot manufacture a closing delimiter.
+priv fn emit_ir_try_skip_raw_string(bytes: [u8], quote_pos: u64, n: u64) -> Option<u64> {
+    let d_start = quote_pos + 1u64
+    let d_end = d_start
+    let d_limit = if d_start + 16u64 < n { d_start + 16u64 } else { n }
+    while d_end < d_limit && emit_ir_is_raw_dchar(bytes[d_end]) {
+        d_end = d_end + 1u64
+    }
+    if d_end >= n || bytes[d_end] != '(' { return .None }
+    let d_len = d_end - d_start
+    let j = d_end + 1u64
+    while j < n {
+        let rp = std.bytes.find_byte(bytes, j, n, 41u8)
+        if rp >= n { return .Some(n) }
+        if rp + 1u64 + d_len < n
+            && bytes[rp + 1u64 + d_len] == '"'
+            && (d_len == 0u64 || std.bytes.eq(bytes[(rp + 1u64)..(rp + 1u64 + d_len)], bytes[d_start..d_end]))
+        {
+            return .Some(rp + 2u64 + d_len)
+        }
+        j = rp + 1u64
+    }
+    .Some(n)
+}
+
+priv fn emit_ir_unsplice_out_len(st: CppUnspliceState) -> u64 {
+    st.out.len() + (st.i - st.seg_start)
+}
+
+priv fn emit_ir_unsplice_flush(bytes: [u8], end: u64, mut st: CppUnspliceState) {
+    if end > st.seg_start {
+        st.out.push_bytes(bytes[st.seg_start..end])
+        st.seg_start = end
+    }
+}
+
+/// Omit a removed splice spanning `bytes[keep_end..resume]`, allocating `st.out` lazily on the
+/// first splice, flushing the preceding unmodified run, and restarting `seg_start` at `resume`.
+priv fn emit_ir_unsplice_skip(bytes: [u8], n: u64, keep_end: u64, resume: u64, mut st: CppUnspliceState) {
+    if !st.changed {
+        st.changed = true
+        st.out = std.bytes.Bytes.with_capacity(n - (resume - keep_end))
+    }
+    emit_ir_unsplice_flush(bytes, keep_end, mut st)
+    st.seg_start = resume
+}
+
+priv fn emit_ir_unsplice_advance_splices(bytes: [u8], n: u64, mut st: CppUnspliceState) {
+    let ns = emit_ir_skip_splices_at(bytes, st.i, n)
+    if ns != st.i {
+        let keep = st.i
+        emit_ir_unsplice_skip(bytes, n, keep, ns, mut st)
+        st.i = ns
+    }
+}
+
+priv fn emit_ir_unsplice_delim(bytes: [u8], n: u64, b: u8, mut st: CppUnspliceState) {
+    if emit_ir_is_nl(b) {
+        st.delim = 0u8
+        st.delim_esc = false
+        st.line_state = 0u8
+        st.i = st.i + 1u64
+    } else if st.delim_esc && b == '\\' {
+        st.i = st.i + 1u64
+        emit_ir_unsplice_advance_splices(bytes, n, mut st)
+        if st.i < n && !emit_ir_is_nl(bytes[st.i]) {
+            st.i = st.i + 1u64
+        }
+    } else {
+        if b == st.delim {
+            st.delim = 0u8
+            st.delim_esc = false
+        }
+        st.i = st.i + 1u64
+    }
+}
+
+priv fn emit_ir_unsplice_pp_num(bytes: [u8], n: u64, b: u8, mut st: CppUnspliceState) -> bool {
+    if b == 'e' || b == 'E' || b == 'p' || b == 'P' {
+        let ni = emit_ir_skip_splices_at(bytes, st.i + 1u64, n)
+        if ni < n && (bytes[ni] == '+' || bytes[ni] == '-') {
+            if ni != st.i + 1u64 {
+                let keep = st.i + 1u64
+                emit_ir_unsplice_skip(bytes, n, keep, ni, mut st)
+            }
+            st.i = ni + 1u64
+            return true
+        }
+    } else if b == '\'' {
+        let ni = emit_ir_skip_splices_at(bytes, st.i + 1u64, n)
+        if ni < n && emit_ir_is_ident_byte(bytes[ni]) {
+            if ni != st.i + 1u64 {
+                let keep = st.i + 1u64
+                emit_ir_unsplice_skip(bytes, n, keep, ni, mut st)
+            }
+            st.i = ni + 1u64
+            return true
+        }
+    }
+    if emit_ir_is_ident_byte(b) || b == '.' || b == '$' {
+        st.i = st.i + 1u64
+        return true
+    }
+    st.in_pp_num = false
+    false
+}
+
+priv fn emit_ir_unsplice_slash(bytes: [u8], n: u64, mut st: CppUnspliceState) {
+    st.id_start = std.u64.MAX
+    let ni = emit_ir_skip_splices_at(bytes, st.i + 1u64, n)
+    if ni < n && bytes[ni] == '/' {
+        if ni != st.i + 1u64 {
+            let keep = st.i + 1u64
+            emit_ir_unsplice_skip(bytes, n, keep, ni, mut st)
+        }
+        st.i = ni + 1u64
+        st.in_line = true
+        st.line_state = 4u8
+        return ()
+    }
+    if ni < n && bytes[ni] == '*' {
+        if ni != st.i + 1u64 {
+            let keep = st.i + 1u64
+            emit_ir_unsplice_skip(bytes, n, keep, ni, mut st)
+        }
+        st.i = ni + 1u64
+        st.in_block = true
+        return ()
+    }
+    st.line_state = 4u8
+    st.i = st.i + 1u64
+}
+
+priv fn emit_ir_unsplice_token(bytes: [u8], n: u64, b: u8, mut st: CppUnspliceState) {
+    if st.line_state == 2u8 && !emit_ir_is_ident_byte(b) {
+        let kw_start = st.kw_start
+        let is_inc = emit_ir_is_include_kw_out(bytes, mut st, kw_start)
+        st.line_state = if is_inc { 3u8 } else { 4u8 }
+        st.kw_start = std.u64.MAX
+        st.id_start = std.u64.MAX
+    }
+    if b == '/' {
+        emit_ir_unsplice_slash(bytes, n, mut st)
+        return ()
+    }
+    if st.line_state == 3u8 && (b == '<' || b == '"') {
+        st.id_start = std.u64.MAX
+        st.delim = if b == '<' { 62u8 } else { 34u8 }
+        st.delim_esc = false
+        st.line_state = 4u8
+        st.i = st.i + 1u64
+        return ()
+    }
+    if b == '"' {
+        let id_start = st.id_start
+        let is_raw = id_start != std.u64.MAX && emit_ir_is_cpp_raw_prefix_out(bytes, mut st, id_start)
+        st.id_start = std.u64.MAX
+        st.line_state = 4u8
+        if is_raw {
+            if emit_ir_try_skip_raw_string(bytes, st.i, n) is .Some(after_raw) {
+                st.i = after_raw
+                return ()
+            }
+        }
+        st.delim = '"'
+        st.delim_esc = true
+        st.i = st.i + 1u64
+        return ()
+    }
+    if b == '\'' {
+        st.id_start = std.u64.MAX
+        st.line_state = 4u8
+        st.delim = '\''
+        st.delim_esc = true
+    } else if emit_ir_is_nl(b) {
+        st.id_start = std.u64.MAX
+        st.line_state = 0u8
+    } else if emit_ir_is_hws(b) {
+        st.id_start = std.u64.MAX
+    } else if emit_ir_is_pp_ident_start(b) {
+        if st.id_start == std.u64.MAX { st.id_start = emit_ir_unsplice_out_len(st) }
+        if st.line_state == 1u8 {
+            st.kw_start = emit_ir_unsplice_out_len(st)
+            st.line_state = 2u8
+        } else if st.line_state != 2u8 {
+            st.line_state = 4u8
+        }
+    } else if emit_ir_is_digit(b) {
+        if st.id_start == std.u64.MAX {
+            st.in_pp_num = true
+            st.line_state = 4u8
+        }
+    } else if b == '.' && st.id_start == std.u64.MAX {
+        let ni = emit_ir_skip_splices_at(bytes, st.i + 1u64, n)
+        if ni < n && emit_ir_is_digit(bytes[ni]) { st.in_pp_num = true }
+        st.line_state = 4u8
+    } else {
+        st.id_start = std.u64.MAX
+        st.line_state = if b == '#' && st.line_state == 0u8 { 1u8 } else { 4u8 }
+    }
+    st.i = st.i + 1u64
+}
+
+/// Remove C++ phase-2 line splices outside raw string literals while preserving the raw physical
+/// bytes inside every `R"delim(...)delim"` literal so a splice like `R"()\\\n"` cannot manufacture
+/// a closing delimiter (matching C++11 [lex.phases]/1.2–1.3).
+priv fn emit_ir_unsplice_cpp(bytes: [u8]) -> Option<std.bytes.Bytes> {
+    let n = bytes.len
+    let st = CppUnspliceState {
+        out: std.bytes.Bytes.new(),
+        i: 0u64,
+        seg_start: 0u64,
+        changed: false,
+        in_line: false,
+        in_block: false,
+        delim: 0u8,
+        delim_esc: false,
+        in_pp_num: false,
+        id_start: std.u64.MAX,
+        line_state: 0u8,
+        kw_start: std.u64.MAX,
+    }
+    while st.i < n {
+        emit_ir_unsplice_advance_splices(bytes, n, mut st)
+        if st.i >= n { break }
+        let b = bytes[st.i]
+        if st.in_line {
+            st.i = st.i + 1u64
+            if emit_ir_is_nl(b) {
+                st.in_line = false
+                st.line_state = 0u8
+                st.id_start = std.u64.MAX
+            }
+            continue
+        }
+        if st.in_block {
+            st.i = st.i + 1u64
+            if b == '*' {
+                let ni = emit_ir_skip_splices_at(bytes, st.i, n)
+                if ni < n && bytes[ni] == '/' {
+                    if ni != st.i {
+                        let keep = st.i
+                        emit_ir_unsplice_skip(bytes, n, keep, ni, mut st)
+                    }
+                    st.i = ni + 1u64
+                    st.in_block = false
+                }
+            }
+            continue
+        }
+        if st.delim != 0u8 {
+            emit_ir_unsplice_delim(bytes, n, b, mut st)
+            continue
+        }
+        if st.in_pp_num && emit_ir_unsplice_pp_num(bytes, n, b, mut st) {
+            continue
+        }
+        emit_ir_unsplice_token(bytes, n, b, mut st)
+    }
+    if st.changed {
+        emit_ir_unsplice_flush(bytes, n, mut st)
+    }
+    let CppUnspliceState { out, changed, .. } = st
+    if changed { .Some(out) } else { .None }
+}
+
+/// Strip C/C++ phase-2 line splices, returning `None` with zero allocation when none occur.
+/// Delegates raw-string-free inputs to `np_unsplice_from` (which does not track C++11
+/// `R"delim(...)delim"` raw string literals) and routes potential raw-string C++ inputs through
+/// `emit_ir_unsplice_cpp` so splices inside raw strings stay verbatim.
+priv fn emit_ir_unsplice(bytes: [u8], allow_raw: bool) -> Option<std.bytes.Bytes> {
+    let n = bytes.len
+    let at = np_find_first_splice(bytes)
+    if at >= n { return .None }
+    if allow_raw && std.bytes.find_byte(bytes, 0u64, n, 82u8) < n {
+        return emit_ir_unsplice_cpp(bytes)
+    }
+    let (out, _) = np_unsplice_from(bytes, at, false)
+    .Some(out)
+}
+
+/// Skip horizontal whitespace (`' '`, `'\t'`, `'\v'`, `'\f'`) and `/* ... */` block comments
+/// across newlines (in C phase 3 every block comment is a single space, so directives only end at
+/// a real newline outside `/* ... */`).
+priv fn emit_ir_skip_pp_ws(bytes: [u8], start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        if emit_ir_is_hws(bytes[i]) {
+            i = i + 1u64
+        } else if emit_ir_is_block_comment(bytes, i, n) {
+            let close = std.bytes.find(bytes, i + 2u64, n, b"*/")
+            if close >= n { return n }
+            i = close + 2u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Advance from `start` past the terminating newline of the current logical preprocessor line
+/// (or to `n` at EOF), skipping multiline `/* ... */` block comments, `//` line comments,
+/// identifiers (so C23 `u8`/`u`/`U`/`L` encoding prefixes are not parsed as pp-numbers),
+/// C23 pp-numbers (so digit separators like `1'000` do not open a char literal), and quoted
+/// string/char literals with `\` escapes.
+priv fn emit_ir_skip_to_eol(bytes: [u8], start: u64, n: u64, allow_raw: bool) -> u64 {
+    let i = start
+    let delim: u8 = 0u8
+    while i < n {
+        let b = bytes[i]
+        if emit_ir_is_nl(b) {
+            return emit_ir_consume_nl(bytes, i, n)
+        }
+        if delim != 0u8 {
+            if b == '\\' && i + 1u64 < n && !emit_ir_is_nl(bytes[i + 1u64]) {
+                i = i + 2u64
+            } else {
+                if b == delim { delim = 0u8 }
+                i = i + 1u64
+            }
+        } else if emit_ir_is_pp_ident_start(b) {
+            let id_start = i
+            i = i + 1u64
+            while i < n && (emit_ir_is_ident_byte(bytes[i]) || bytes[i] == '$' || bytes[i] >= 128u8) {
+                i = i + 1u64
+            }
+            if allow_raw && i < n && bytes[i] == '"' && emit_is_cpp_raw_prefix(bytes, id_start, i) {
+                if emit_ir_try_skip_raw_string(bytes, i, n) is .Some(after_raw) {
+                    i = after_raw
+                }
+            }
+        } else if emit_ir_is_digit(b) || (b == '.' && i + 1u64 < n && emit_ir_is_digit(bytes[i + 1u64])) {
+            i = i + 1u64
+            while i < n {
+                let nb = bytes[i]
+                if (nb == 'e' || nb == 'E' || nb == 'p' || nb == 'P') && i + 1u64 < n && (bytes[i + 1u64] == '+' || bytes[i + 1u64] == '-') {
+                    i = i + 2u64
+                } else if nb == '\'' && i + 1u64 < n && emit_ir_is_ident_byte(bytes[i + 1u64]) {
+                    i = i + 2u64
+                } else if emit_ir_is_ident_byte(nb) || nb == '.' || nb == '$' {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+        } else if b == '"' || b == '\'' {
+            delim = b
+            i = i + 1u64
+        } else if emit_ir_is_line_comment(bytes, i, n) {
+            return emit_ir_skip_line_comment(bytes, i, n)
+        } else if emit_ir_is_block_comment(bytes, i, n) {
+            let close = std.bytes.find(bytes, i + 2u64, n, b"*/")
+            if close >= n { return n }
+            i = close + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+/// Returns `(only_ws_or_comments, next_line_pos)` for the remainder of the current logical line.
+priv fn emit_ir_only_trailing_comments(bytes: [u8], start: u64, n: u64, allow_raw: bool) -> (bool, u64) {
+    let p = emit_ir_skip_pp_ws(bytes, start, n)
+    if p >= n { return (true, n) }
+    if emit_ir_is_nl(bytes[p]) { return (true, emit_ir_consume_nl(bytes, p, n)) }
+    if emit_ir_is_line_comment(bytes, p, n) {
+        return (true, emit_ir_skip_line_comment(bytes, p, n))
+    }
+    (false, emit_ir_skip_to_eol(bytes, p, n, allow_raw))
+}
+
+priv fn emit_ir_ident_end(bytes: [u8], start: u64, end: u64) -> u64 {
+    if start >= end || !emit_ir_is_ident_byte(bytes[start]) || emit_ir_is_digit(bytes[start]) {
+        return start
+    }
+    let hi = start + 1u64
+    while hi < end && emit_ir_is_ident_byte(bytes[hi]) { hi = hi + 1u64 }
+    hi
+}
+
+priv fn emit_ir_scan_include_target(bytes: [u8], kw_end: u64, n: u64, is_res: bool, allow_raw: bool) -> (Option<(str, NativeInputKind)>, u64) {
+    let ap = emit_ir_skip_pp_ws(bytes, kw_end, n)
+    if ap >= n || (bytes[ap] != '"' && bytes[ap] != '<') {
+        return (.None, emit_ir_skip_to_eol(bytes, ap, n, allow_raw))
+    }
+    // Header-name tokens (`"..."` / `<...>`) treat `/*`, `//`, and `\` literally.
+    // Angled `#embed <...>` is scanned verbatim so `<a/*b>` cannot open a comment,
+    // without emitting a local file `Resource`.
+    let quoted = bytes[ap] == '"'
+    let end_byte: u8 = if quoted { 34u8 } else { 62u8 }
+    let lo = ap + 1u64
+    let hi = lo
+    while hi < n && bytes[hi] != end_byte && !emit_ir_is_nl(bytes[hi]) { hi = hi + 1u64 }
+    if hi < n && bytes[hi] == end_byte {
+        let hit: Option<(str, NativeInputKind)> = if hi > lo && !(is_res && !quoted) {
+            if (try std.bytes.to_str(bytes[lo..hi])).ok() is .Some(inc_view) {
+                let kind = if is_res { NativeInputKind.Resource } else if quoted { NativeInputKind.Quoted } else { NativeInputKind.Angled }
+                .Some(("$inc_view", kind))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        (hit, emit_ir_skip_to_eol(bytes, hi + 1u64, n, allow_raw))
+    } else {
+        (.None, emit_ir_skip_to_eol(bytes, hi, n, allow_raw))
+    }
+}
+
+priv fn emit_ir_scan_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInput> {
+    let pending: Vec<PendingNativeInput> = []
+    let n = bytes.len
+    let pos: u64 = 0u64
+    let if_depth: u64 = 0u64
+    let guard_state = GuardState.Start
+    let guard_start: u64 = 0u64
+    let guard_end: u64 = 0u64
+    while pos < n {
+        let p = emit_ir_skip_pp_ws(bytes, pos, n)
+        if p >= n { break }
+        if emit_ir_is_nl(bytes[p]) {
+            pos = emit_ir_consume_nl(bytes, p, n)
+            continue
+        }
+        if emit_ir_is_line_comment(bytes, p, n) {
+            pos = emit_ir_skip_line_comment(bytes, p, n)
+            continue
+        }
+        if bytes[p] != '#' {
+            if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+            pos = emit_ir_skip_to_eol(bytes, p, n, allow_raw)
+            continue
+        }
+        let dp = emit_ir_skip_pp_ws(bytes, p + 1u64, n)
+        if dp >= n || emit_ir_is_nl(bytes[dp]) || emit_ir_is_line_comment(bytes, dp, n) {
+            if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+            pos = emit_ir_skip_to_eol(bytes, dp, n, allow_raw)
+            continue
+        }
+        let kw_end = emit_ir_ident_end(bytes, dp, n)
+        let kw = bytes[dp..kw_end]
+        if std.bytes.eq(kw, b"ifndef") {
+            let ap = emit_ir_skip_pp_ws(bytes, kw_end, n)
+            let id_end = emit_ir_ident_end(bytes, ap, n)
+            let (clean_tail, next_pos) = emit_ir_only_trailing_comments(bytes, id_end, n, allow_raw)
+            pos = next_pos
+            if guard_state is .Start && if_depth == 0u64 && id_end > ap && clean_tail {
+                guard_state = GuardState.SawIfndef
+                guard_start = ap
+                guard_end = id_end
+            } else if !(guard_state is .Active) {
+                guard_state = GuardState.Invalid
+            }
+            if_depth = if_depth + 1u64
+        } else if std.bytes.eq(kw, b"ifdef") || std.bytes.eq(kw, b"if") {
+            if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+            if_depth = if_depth + 1u64
+            pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
+        } else if std.bytes.eq(kw, b"else") || std.bytes.eq(kw, b"elif")
+            || std.bytes.eq(kw, b"elifdef") || std.bytes.eq(kw, b"elifndef")
+        {
+            if !(guard_state is .Active) || if_depth == 1u64 {
+                guard_state = GuardState.Invalid
+            }
+            pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
+        } else if std.bytes.eq(kw, b"endif") {
+            let (clean_tail, next_pos) = emit_ir_only_trailing_comments(bytes, kw_end, n, allow_raw)
+            pos = next_pos
+            if if_depth == 1u64 {
+                guard_state = if guard_state is .Active && clean_tail { GuardState.Closed } else { GuardState.Invalid }
+            } else if !(guard_state is .Active) {
+                guard_state = GuardState.Invalid
+            }
+            if if_depth > 0u64 { if_depth = if_depth - 1u64 }
+        } else if std.bytes.eq(kw, b"define") {
+            if guard_state is .SawIfndef && if_depth == 1u64 {
+                let ap = emit_ir_skip_pp_ws(bytes, kw_end, n)
+                let id_end = emit_ir_ident_end(bytes, ap, n)
+                let is_obj_macro = id_end > ap && (id_end >= n || bytes[id_end] != '(')
+                if is_obj_macro && std.bytes.eq(bytes[ap..id_end], bytes[guard_start..guard_end]) {
+                    guard_state = GuardState.Active
+                } else {
+                    guard_state = GuardState.Invalid
+                }
+                pos = emit_ir_skip_to_eol(bytes, id_end, n, allow_raw)
+            } else {
+                if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+                pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
+            }
+        } else if std.bytes.eq(kw, b"include") || std.bytes.eq(kw, b"embed") {
+            if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+            let is_res = std.bytes.eq(kw, b"embed")
+            let (hit, next_pos) = emit_ir_scan_include_target(bytes, kw_end, n, is_res, allow_raw)
+            if hit is .Some((path, kind)) {
+                let guard_root = guard_state is .Active && if_depth == 1u64
+                pending.push(PendingNativeInput { path, kind, depth: if_depth, guard_root })
+            }
+            pos = next_pos
+        } else {
+            if !(guard_state is .Active) { guard_state = GuardState.Invalid }
+            pos = emit_ir_skip_to_eol(bytes, kw_end, n, allow_raw)
+        }
+    }
+    let whole_guard = guard_state is .Closed && if_depth == 0u64
+    let out: Vec<NativeInput> = Vec.with_capacity(pending.len())
+    for item in move pending {
+        let PendingNativeInput { path, kind, depth, guard_root } = move item
+        let guarded = depth > 0u64 && !(whole_guard && guard_root)
+        out.push(NativeInput { path: move path, kind, guarded })
+    }
+    out
+}
+
+/// Keep literal paths intact so the staging pass can resolve `..` against the owning root.
+/// Applies C/C++ phase-2 line splices, tracks comments/literals across the entire file, preserves
+/// `#include`/`#embed` header-name tokens verbatim, and tracks `#if`/`#ifdef`/`#ifndef` nesting
+/// (exempting a leading `#ifndef GUARD` / `#define GUARD` only once confirmed to wrap the whole
+/// file without an outer `#else`/`#elif` or trailing non-comment tokens).
+priv fn emit_ir_local_inputs(bytes: [u8], allow_raw: bool) -> Vec<NativeInput> {
+    match emit_ir_unsplice(bytes, allow_raw) {
+        .Some(buf) => emit_ir_scan_local_inputs(buf.view_of(), allow_raw)
+        .None => emit_ir_scan_local_inputs(bytes, allow_raw)
+    }
+}
+
+priv fn emit_ir_bytes_has(hay: [u8], needle: [u8]) -> bool {
+    std.bytes.find(hay, 0u64, hay.len(), needle) < hay.len()
+}
+
+priv fn emit_ir_scan_identity_sensitive(scan: [u8]) -> bool {
+    (emit_ir_bytes_has(scan, b"pragma") && emit_ir_bytes_has(scan, b"once"))
+        || emit_ir_bytes_has(scan, b"_Pragma")
+        || emit_ir_bytes_has(scan, b"__pragma")
+        || emit_ir_bytes_has(scan, b"import")
+        || emit_ir_bytes_has(scan, b"##")
+        || emit_ir_bytes_has(scan, b"%:%:")
+        || emit_ir_bytes_has(scan, b"??")
+}
+
+/// Conservative file-identity sensitivity check over `raw` after unsplicing.
+priv fn emit_ir_is_identity_sensitive(raw: [u8], allow_raw: bool) -> bool {
+    match emit_ir_unsplice(raw, allow_raw) {
+        .Some(buf) => emit_ir_scan_identity_sensitive(buf.view_of())
+        .None => emit_ir_scan_identity_sensitive(raw)
+    }
+}

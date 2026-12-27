@@ -1,0 +1,392 @@
+/// Lineage minting, bind-key relocation, and declaration ownership for `stage_v3`.
+namespace blood.ingest;
+
+/// `first` is `BindKey.lineage(d.key, 0)` when precomputed, so the common unclaimed first
+/// candidate costs one set insert; a taken one falls through to `ix_mint_lineage` unchanged.
+fn sv3_mint(mut ix: NameIndex, d: M1DeclRow, first: Option<Lineage>) -> Lineage {
+    if d.impl_slot is .Some(slot) && !ix.used_lineages.contains(slot) { return slot }
+    if first is .Some(cand) && ix.used_lineages.insert(cand) { return cand }
+    ix_mint_lineage(mut ix, d.key)
+}
+
+/// Least files and declarations for a fresh stage to hash first lineages on the pool: below them
+/// the serial mint is cheaper than a pool round trip.
+priv const SV3_PAR_MINT_MIN_FILES: u64 = 16
+priv const SV3_PAR_MINT_MIN_DECLS: u64 = 256
+
+/// Every row's first candidate lineage, in `decls` order: pure, so pool workers run it.
+priv fn sv3_first_lineages(info: M1FileInfo) -> Vec<Lineage> {
+    [BindKey.lineage(d.key, 0u64) for d in info.decls]
+}
+
+/// A fresh index's `decls` lineages hashed across at most `fb_chunks(workers, infos.len())`
+/// contiguous file chunks, or none when `ix` has a base, `workers <= 1`, or the stage is small.
+priv fn sv3_first_lineages_par(infos: Vec<M1FileInfo>, has_base: bool, total_decls: u64, workers: u64) -> Vec<Vec<Lineage>> {
+    let n = infos.len()
+    if has_base || n < SV3_PAR_MINT_MIN_FILES || total_decls < SV3_PAR_MINT_MIN_DECLS { return [] }
+    let chunks = fb_chunks(workers, n)
+    if chunks <= 1 { return [] }
+    let bounds: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(chunks)
+    let per = (n + chunks - 1) / chunks
+    for c in 0..chunks {
+        let lo = c * per
+        if lo >= n { break }
+        let hi = if lo + per < n { lo + per } else { n }
+        bounds.push((lo, hi))
+    }
+    let files: [M1FileInfo] = infos.view_of()
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(bounds.view_of(), |span: (u64, u64)| -> Vec<Vec<Lineage>> {
+            let (lo, hi) = span
+            [sv3_first_lineages(files[i]) for i in lo..hi]
+        })
+    }
+    let out: Vec<Vec<Lineage>> = Vec.with_capacity<Vec<Lineage>>(n)
+    for chunk in move parts { for item in move chunk { out.push(move item) } }
+    out
+}
+
+/// The precomputed first lineage of row `j` of file `i`, if any.
+priv fn sv3_first_lineage(first_lins: Vec<Vec<Lineage>>, i: u64, j: u64) -> Option<Lineage> {
+    if i < first_lins.len() && j < first_lins[i].len() { .Some(first_lins[i][j]) } else { .None }
+}
+
+/// The dedup set over what `diff` already records, sized for `extra` more keys.
+priv fn sv3_changed_seen(diff: IndexDiff, extra: u64) -> Set<BindKey> {
+    let seen: Set<BindKey> = Set.with_capacity<BindKey>(diff.changed.len() + extra)
+    for k in diff.changed { let _ = seen.insert(k.clone()) }
+    seen
+}
+
+/// Append the keys of `pending` not yet in `diff.changed`, preserving `pending`'s order, and remove
+/// already-present keys from `pending_set` so the caller keeps the exact set of newly added keys.
+/// Requires `pending` to be duplicate-free and hold the same keys as `pending_set`.
+/// Scans `diff.changed` against `pending_set` instead of cloning all of `diff.changed` into a set.
+priv fn sv3_append_new_changes(mut diff: IndexDiff, move pending: Vec<BindKey>, mut pending_set: Set<BindKey>) {
+    if pending_set.len() == 0 { return }
+    for k in diff.changed {
+        if pending_set.remove(k) && pending_set.len() == 0 { return }
+    }
+    diff.changed.reserve(pending_set.len())
+    for k in move pending {
+        if pending_set.contains(k) { diff.changed.push(move k) }
+    }
+}
+
+/// The key the base index holds `d` under: the one its store name reads back to, which for an
+/// impl and for a dotted test name (whose leaf may hold dots) is not `d.key`.
+priv fn sv3_held_key(d: M1DeclRow) -> BindKey {
+    if d.store_name != "" { bind_key_of_store_name(d.store_name) } else { d.key.clone() }
+}
+
+/// Lazy index of every key and `(package, label)` count declared by staged `infos`, built only
+/// when an incremental `Upsert` considers adopting a prior key across a visibility flip or a
+/// cross-file private move.
+priv struct StagedDecls {
+    built: bool = false
+    keys: Set<BindKey> = Set.new<BindKey>()
+    labels: Map<PackageName, u64> = Map.new<PackageName, u64>()
+}
+
+priv fn sv3_staged_decls_ensure(mut sd: StagedDecls, infos: Vec<M1FileInfo>, pkgs: Vec<blood.PkgMeta>, total_decls: u64) {
+    if sd.built { return }
+    sd.built = true
+    if total_decls == 0 { return }
+    sd.keys.reserve(total_decls)
+    sd.labels.reserve(total_decls)
+    for info in infos {
+        let pkg = pkg_id_of_path(pkgs, UnitOrigin.path(info.origin))
+        for r in info.decls {
+            let _ = sd.keys.insert(r.key.clone())
+            if r.store_name != "" {
+                let label = PackageName.of(pkg, r.store_name)
+                let next = match sd.labels.get_cloned(label) {
+                    Option.Some(n) => n + 1u64
+                    Option.None => 1u64
+                }
+                sd.labels.insert(label, next)
+            }
+        }
+    }
+}
+
+/// Whether `store_name` appears once for `file_pkg` across staged `infos` and `old_key` is not
+/// retained by another staged declaration.
+priv fn sv3_unique_staged_label(
+    mut staged_decls: StagedDecls,
+    infos: Vec<M1FileInfo>,
+    pkgs: Vec<blood.PkgMeta>,
+    total_decls: u64,
+    file_pkg: blood.PackageId,
+    store_name: str,
+    old_key: BindKey,
+    new_key: BindKey,
+) -> bool {
+    sv3_staged_decls_ensure(mut staged_decls, infos, pkgs, total_decls)
+    let label = PackageName.of(file_pkg, store_name)
+    staged_decls.labels.get_cloned(label) is Option.Some(n) && n == 1u64
+        && (old_key == new_key || !staged_decls.keys.contains(old_key))
+}
+
+/// Prior `BindKey` whose lineage `d_key` can inherit when `d_key` itself is absent:
+/// a same-file `pub <-> priv` flip for `(ns, name)`, or a same-package cross-file move of a
+/// `priv` declaration from another `staged` file.
+priv fn sv3_relocation_key(ix: NameIndex, d_key: BindKey, file: str, file_pkg: blood.PackageId, staged: Set<str>) -> Option<BindKey> {
+    if file == "" { return Option<BindKey>.None }
+    let BindKey.Item { scope, ns, name } = d_key else { return Option<BindKey>.None }
+    match scope {
+        VisScope.Public => {
+            let from = BindKey.Item { scope: VisScope.Private { unit_path: file.clone() }, ns: ns.clone(), name: name.clone() }
+            if ix.entries.get_view(from) is Option.Some(e) && UnitOrigin.path(e.owner) == file {
+                Option<BindKey>.Some(from)
+            } else {
+                Option<BindKey>.None
+            }
+        }
+        VisScope.Private { .. } => {
+            let flip = BindKey.Item { scope: VisScope.Public, ns: ns.clone(), name: name.clone() }
+            if ix.entries.get_view(flip) is Option.Some(e) && UnitOrigin.path(e.owner) == file {
+                return Option<BindKey>.Some(flip)
+            }
+            let pk = NsShortKey { pkg: file_pkg, ns: ns.clone(), short: name.clone() }
+            let Option.Some(po) = ix.privs.get_view(pk) else { return Option<BindKey>.None }
+            if po.file == "" || po.file == file || !staged.contains(po.file) { return Option<BindKey>.None }
+            if pkg_id_of_path(ix.pkgs, po.file) != file_pkg { return Option<BindKey>.None }
+            let from = BindKey.Item { scope: VisScope.Private { unit_path: po.file.clone() }, ns: ns.clone(), name: name.clone() }
+            if ix.entries.get_view(from) is Option.Some(e) && UnitOrigin.path(e.owner) == po.file {
+                Option<BindKey>.Some(from)
+            } else {
+                Option<BindKey>.None
+            }
+        }
+    }
+}
+
+pub struct Declarations {
+    /// Every claiming file once, in first-claim order: its entry index is the file id
+    /// `owners` and `exports` hold, so a claim never copies its path.
+    files: Map<str, ()> = Map.new()
+    /// The id of the file the previous claim named; a file claims its rows in one run.
+    last_file: u32 = 0
+    owners: Map<PackageName, u32> = Map.new()
+    /// Public rows (including impl markers) share one directory key across packages.
+    exports: Map<str, u32> = Map.new()
+    /// A public impl also reserves the structural slot of its written head.
+    /// Point back into the append-only exports table for its marker and path.
+    slots: Map<Lineage, u64> = Map.new()
+}
+
+/// Reserve each distinct `<owner>.<member>` qualified declaration name (service ops, trait ops,
+/// and enum variants) so no function, type, or synthetic companion in the same scope can share it.
+/// Duplicate member names within one declaration stay for its own member checker.
+fn claim_member_names_for(
+    mut claims: Declarations,
+    pkg: blood.PackageId,
+    file: str,
+    scope_file: str,
+    span: blood.TextSpan,
+    stored: str,
+    members: [str],
+    mut faults: Vec<LocatedFault>,
+) -> bool {
+    if stored == "" || members.len() == 0 { return false }
+    let dup_found = false
+    let seen: Set<str> = Set.new()
+    for member in members {
+        if member == "" || !seen.insert(member.clone()) { continue }
+        if claim_declaration_for(mut claims, pkg, file, scope_file, "${stored}.${member}", Option<Lineage>.None) is .Some((label, first)) {
+            faults.push(duplicate_declaration(file, span, label, first))
+            dup_found = true
+        }
+    }
+    dup_found
+}
+
+fn claim_member_names(
+    mut claims: Declarations,
+    pkg: blood.PackageId,
+    file: str,
+    span: blood.TextSpan,
+    stored: str,
+    members: [str],
+    mut faults: Vec<LocatedFault>,
+) -> bool {
+    claim_member_names_for(mut claims, pkg, file, file, span, stored, members, mut faults)
+}
+
+/// A duplicate names the first declaration's label and file. Two public
+/// markers can spell the same structural impl differently.
+pub fn claim_declaration(mut claims: Declarations, pkg: blood.PackageId, file: str, stored: str, slot: Option<Lineage>) -> Option<(str, str)> {
+    claim_declaration_for(mut claims, pkg, file, file, stored, slot)
+}
+
+/// Same as `claim_declaration`, allowing a private key's encoded `unit_path` to match `scope_file`
+/// rather than the declaring `file` (for same-package detached `@derive impl` synthetic companions
+/// whose `VisScope` inherits the target type's file).
+priv fn claim_declaration_for(
+    mut claims: Declarations,
+    pkg: blood.PackageId,
+    file: str,
+    scope_file: str,
+    stored: str,
+    slot: Option<Lineage>,
+) -> Option<(str, str)> {
+    if stored == "" { return .None }
+    let is_priv = vis_is_private(stored)
+    // `PackageName.of(pkg, stored).full` from the one parse: a well-formed private key's label,
+    // a public key itself.
+    let full = if is_priv {
+        match vis_parts(stored) {
+            .Some((unit_path, label)) => {
+                if unit_path != scope_file { return .Some((label, unit_path)) }
+                label
+            }
+            .None => return .Some((PackageName.of(pkg, stored).full, file.clone()))
+        }
+    } else {
+        stored.clone()
+    }
+    let fid = decl_file_id(mut claims, file)
+    // One probe reserves the package spelling; a public collision below gives it back, so
+    // `owners`, then `exports`, then `slots` decide which first declaration a duplicate names.
+    let owned = claims.owners.len()
+    let own = claims.owners.ensure(PackageName { pkg, full: move full }, fid)
+    if own < owned {
+        return .Some((claims.owners.keys.get(own).full.clone(), decl_path(claims, claims.owners.values.get(own))))
+    }
+    if is_priv { return .None }
+    let exported = claims.exports.len()
+    let at = claims.exports.ensure_str<u32>(stored, fid)
+    if at < exported {
+        let label = decl_unclaim(mut claims, own)
+        return .Some((label, decl_path(claims, claims.exports.values.get(at))))
+    }
+    if slot is .Some(lin) {
+        let held = claims.slots.len()
+        let si = claims.slots.ensure(lin, at)
+        if si < held {
+            // `at` is the last export, so taking it back leaves every slot's index in place.
+            let i = claims.slots.values.get(si)
+            let _ = claims.exports.remove(stored)
+            let _ = decl_unclaim(mut claims, own)
+            return .Some((claims.exports.keys.get(i).clone(), decl_path(claims, claims.exports.values.get(i))))
+        }
+    }
+    .None
+}
+
+/// Expected `unit_path` encoded inside a synthetic companion's private store key: a detached
+/// `@derive impl` may inherit its target type's file when both are named files in the same package.
+priv fn synth_scope_file(pkgs: Vec<blood.PkgMeta>, pkg: blood.PackageId, file: str, key: BindKey) -> str {
+    match key {
+        BindKey.Item { scope: VisScope.Private { unit_path }, .. } if file != "" && unit_path != "" && unit_path != file && pkg_id_of_path(pkgs, unit_path) == pkg => unit_path.clone()
+        _ => file.clone()
+    }
+}
+
+/// `file`'s id in `claims.files`, interning it on first sight.
+priv fn decl_file_id(mut claims: Declarations, file: str) -> u32 {
+    let last = claims.last_file.to_u64()
+    if last < claims.files.len() && claims.files.keys.get(last) == file { return claims.last_file }
+    claims.last_file = claims.files.ensure_str<()>(file, ()).to_u32()
+    claims.last_file
+}
+
+/// The path of the file `claims` interned as `id`.
+priv fn decl_path(claims: Declarations, id: u32) -> str { claims.files.keys.get(id.to_u64()).clone() }
+
+/// Take back the package spelling the current claim reserved at `own`, the last owner
+/// entry, and return its label.
+priv fn decl_unclaim(mut claims: Declarations, own: u64) -> str {
+    let label = claims.owners.keys.get(own).clone()
+    let _ = claims.owners.remove(label)
+    label.full
+}
+
+/// Release a previously claimed declaration from `claims` (such as a dropped `expand_derives`
+/// primary marker). Drops `slots` when removing a public export because `Map.remove` can shift
+/// `exports` indices; subsequent claims against `claims` must pass `slot = .None`.
+priv fn release_declaration(mut claims: Declarations, pkg: blood.PackageId, stored: str) {
+    if stored == "" { return }
+    let _ = claims.owners.remove(PackageName.of(pkg, stored))
+    if !vis_is_private(stored) && claims.exports.remove(stored) is .Some {
+        if claims.slots.len() > 0 { claims.slots = Map.new() }
+    }
+}
+
+/// Keep the literal label for source-span lookup and the actual owner for
+/// disk restaging. Looking up the printed label misses private bindings.
+pub fn duplicate_declaration(file: str, span: blood.TextSpan, label: str, first: str, detail: Option<str> = .None) -> LocatedFault {
+    let sites = blood.DeclarationSites { label: label.clone(), first: first.clone(), second: file.clone(), detail: detail.clone() }
+    let diag = sites.diagnostic(.Text { lo: span.lo, hi: span.hi })
+    LocatedFault { path: file.clone(), span, diags: [diag] }
+}
+
+pub fn LocatedFault.duplicate_owner(f: LocatedFault) -> Option<str> {
+    if f.diags.len() == 1 && blood.declaration_sites(f.diags[0]) is .Some(sites) { .Some(sites.first.clone()) } else { .None }
+}
+
+pub fn has_duplicate_declaration(faults: Vec<LocatedFault>) -> bool {
+    for f in faults { if f.duplicate_owner() is .Some { break true } } else { false }
+}
+
+/// Reserve one index declaration for `file`, plus its recorded service ops and reserved member names.
+/// A private key's `unit_path` must match `scope_file`.
+priv fn reserve_decl_row(
+    ix: NameIndex,
+    mut claims: Declarations,
+    file_pkg: blood.PackageId,
+    file: str,
+    scope_file: str,
+    stored: str,
+    lin: Lineage,
+    mut faults: Vec<LocatedFault>,
+) {
+    let no_span = blood.TextSpan { lo: 0, hi: 0 }
+    if claim_declaration_for(mut claims, file_pkg, file, scope_file, stored, .None) is .Some((label, first)) {
+        faults.push(duplicate_declaration(file, no_span, label, first))
+    }
+    if ix.service_ops.len() > 0 {
+        if ix.service_ops.get_view(lin) is .Some(ops) {
+            let _ = claim_member_names_for(mut claims, file_pkg, file, scope_file, no_span, stored, ops.view_of(), mut faults)
+        }
+    }
+    if ix.reserved_members.len() > 0 {
+        if ix.reserved_members.get_view(lin) is .Some(members) {
+            let _ = claim_member_names_for(mut claims, file_pkg, file, scope_file, no_span, stored, members.view_of(), mut faults)
+        }
+    }
+}
+
+/// A staged file contributes only its final M1 declarations. Reserve the rest first.
+fn reserve_declarations(ix: NameIndex, staged: Set<str>, total: u64, mut faults: Vec<LocatedFault>) -> Declarations {
+    let claims = Declarations {}
+    let capacity = if total > ix.entries.len() { total } else { ix.entries.len() }
+    claims.owners.reserve(capacity)
+    claims.exports.reserve(capacity)
+    // A file's rows sit together, so whether it is staged and its package are read once per run.
+    let has_synth = ix.synth_by_file.len() > 0
+    let file = ""
+    let pkg: Option<blood.PackageId> = .None
+    let synth_idx: Option<u64> = .None
+    for i in 0..ix.entries.len() {
+        let path = UnitOrigin.path(ix.entries.values.get(i).owner)
+        if i == 0 || path != file {
+            pkg = if staged.contains(path) { .None } else { .Some(pkg_id_of_path(ix.pkgs, path)) }
+            synth_idx = if pkg is .Some && has_synth && path != "" { ix.synth_by_file.index_of_str_opt(path) } else { .None }
+            file = move path
+        }
+        let .Some(file_pkg) = pkg else { continue }
+        let key = ix.entries.keys.get(i)
+        let .Some(stored) = bind_store_name(key) else { continue }
+        let is_synth = if synth_idx is .Some(si) { ix.synth_by_file.values.get(si).contains(key) } else { false }
+        let lin = ix.entries.values.get(i).lineage
+        if is_synth {
+            let scope_file = synth_scope_file(ix.pkgs, file_pkg, file, key)
+            reserve_decl_row(ix, mut claims, file_pkg, file, scope_file, stored, lin, mut faults)
+        } else {
+            reserve_decl_row(ix, mut claims, file_pkg, file, file, stored, lin, mut faults)
+        }
+    }
+    claims
+}

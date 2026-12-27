@@ -1,0 +1,2316 @@
+/// Tests for `server/duplex.blood`, `server/server.blood`, `server/tls_transport.blood`, and
+/// async `Outcome.Pull` in `server/exchange.blood`: linear `Duplex` buffered-prefix draining,
+/// `needs_recv`, `into_fd` trimming, `ServerHandle` atomic state lifecycle and
+/// `applied_generation`, `BoundServer.bind` ephemeral port-0 resolution, `close` without running
+/// (with same-port rebind), early shutdown before `run`, `SIGHUP` reload + `RouteConflict`
+/// retention, `SIGTERM` signal drain, idle pre-sleep `reload()` with `tick_ms: None` and cross-task
+/// `shutdown()`/`wait()`, `SseHub` ownership and release, deterministic loopback TCP serving,
+/// `bind_unix` + `run_unix` (and `run` mismatch rejection), async `Outcome.Pull` resumption
+/// (`PullStep.Wait` + `ServerHandle.wake()`), and TLS 1.3 `BoundServer.run_tls`.
+namespace http
+
+priv layer MinimalServerEx: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ok", 1u32)?
+    }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        Outcome.Reply(Response.text(200u16, "ok"))
+    }
+}
+
+priv layer StopAfterReplyEx(handle: ServerHandle): Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/ok", 1u32)?
+    }
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        handle.shutdown()
+        Outcome.Reply(Response.text(200u16, "ok"))
+    }
+}
+
+priv service ReloadMode {
+    fn next_compile() -> u64
+    fn reset(v: u64)
+}
+
+priv layer ReloadModeMem: ReloadMode {
+    let val: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn next_compile() -> u64 { val.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn reset(v: u64) { val.store(v, std.sync.Ordering.Release) }
+}
+
+priv layer ReloadableEx(handle: ServerHandle): Exchange needs { ReloadMode } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        let step: u64 = ReloadMode.next_compile()
+        if step == 0u64 {
+            b.add(Method.Get, "/v1", 1u32)?
+        } else if step == 1u64 {
+            b.add(Method.Get, "/v2", 2u32)?
+        } else {
+            b.add(Method.Get, "/dup", 3u32)?
+            b.add(Method.Get, "/dup", 4u32)?
+        }
+    }
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        let id: u32 = req.route_id()
+        if id == 1u32 {
+            Outcome.Reply(Response.text(200u16, "v1"))
+        } else if id == 2u32 {
+            handle.shutdown()
+            Outcome.Reply(Response.text(200u16, "v2"))
+        } else {
+            handle.shutdown()
+            Outcome.Reply(Response.status(404u16))
+        }
+    }
+}
+
+priv layer StopAfterTwoTicks(handle: ServerHandle): Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if handle.generation() == 0u64 {
+            let _ = handle.reload()
+            TickAction.Continue
+        } else {
+            TickAction.Stop
+        }
+    }
+}
+
+priv fn duplex_bytes_eq(b: std.bytes.Bytes, want: str) -> bool {
+    match (try std.bytes.to_str(b)) {
+        .Ok(s) => s == want,
+        .Err(_) => false,
+    }
+}
+
+priv fn duplex_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = listen_on(LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    let server: std.os.Fd = match (try std.sys.Net.accept(listener)) {
+        .Ok(fd) => move fd,
+        .Err(err) => { std.sys.Net.close_quiet(move client); fail err },
+    }
+    (move server, move client)
+}
+
+priv fn read_all_reply(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    while reply.len() < 512u64 {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut reply, 512u64 - reply.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(reply.view_of())?
+}
+
+test "Duplex preserves buffered prefix across reads, reports needs_recv, trims on into_fd, and closes cleanly" {
+    let id: ConnId = ConnId { slot: 3u32, gen: 7u32 }
+    provide { std.sys.Net.Live } {
+        let init_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        init_buf.push_str("hello-ws")
+        let (a, b): (std.os.Fd, std.os.Fd) = duplex_tcp_pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let nb_ok: bool = (try std.sys.Net.set_nonblocking(a, true)) is .Ok(())
+        let d0: Duplex = Duplex.from_fd(id, move a, move init_buf)
+        assert nb_ok
+        assert d0.id() == id
+        assert !d0.is_tls()
+        assert d0.alpn() is .None
+        assert !d0.wants_write()
+        assert !d0.needs_recv()
+        assert d0.fd() >= 0i32
+        assert d0.buffered_len() == 8u64
+        assert d0.buffered_view().len == 8u64
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (d1, f0): (Duplex, DuplexFlow) = d0.read(mut out, 0u64)
+        assert f0 is DuplexFlow.Moved { n: 0u64 }
+        assert d1.buffered_len() == 8u64
+
+        let (d2, f1): (Duplex, DuplexFlow) = d1.read(mut out, 5u64)
+        assert f1 is DuplexFlow.Moved { n: 5u64 }
+        assert duplex_bytes_eq(out, "hello")
+        assert d2.buffered_len() == 3u64
+        assert !d2.needs_recv()
+
+        let (d3, wf): (Duplex, DuplexFlow) = d2.write("ping")
+        assert wf is DuplexFlow.Moved { n: 4u64 }
+        let (d4, fl): (Duplex, DuplexFlush) = d3.flush()
+        assert fl is DuplexFlush.Done
+        let peer_in: std.bytes.Bytes = std.bytes.Bytes.new()
+        while peer_in.len() < 4u64 {
+            let pn: u64 = (try std.sys.Net.recv_upto(b, mut peer_in, 4u64 - peer_in.len())).ok() ?? 0u64
+            if pn == 0u64 { break }
+        }
+        assert duplex_bytes_eq(peer_in, "ping")
+
+        let (d5, f2): (Duplex, DuplexFlow) = d4.read(mut out, 16u64)
+        assert f2 is DuplexFlow.Moved { n: 3u64 }
+        assert duplex_bytes_eq(out, "hello-ws")
+        assert d5.buffered_len() == 0u64
+        assert d5.needs_recv()
+
+        let (d6, f3): (Duplex, DuplexFlow) = d5.read(mut out, 16u64)
+        assert f3 is DuplexFlow.Blocked
+
+        let sent_ok: bool = (try std.sys.Net.send(b, "tail")) is .Ok(())
+        assert sent_ok
+        let d7: Duplex = loop (cur: Duplex = move d6, tries: u64 = 0u64) {
+            if out.len() >= 12u64 || tries >= 1000u64 { break move cur }
+            let (nxt, fl): (Duplex, DuplexFlow) = cur.read(mut out, 16u64)
+            match fl {
+                DuplexFlow.Moved { .. } | DuplexFlow.Blocked => {
+                    if out.len() >= 12u64 { break move nxt }
+                    er_sleep_ms(1u64)
+                    continue(move nxt, tries + 1u64)
+                },
+                DuplexFlow.Ended | DuplexFlow.Failed { .. } => break move nxt,
+            }
+        }
+        assert duplex_bytes_eq(out, "hello-wstail")
+
+        let sd: DuplexShutdown = d7.shutdown_write()
+        assert sd is DuplexShutdown.Plain { .. }
+        let eof_n: u64 = (try std.sys.Net.recv_upto(b, mut peer_in, 16u64)).ok() ?? 99u64
+        assert eof_n == 0u64
+        sd.close()
+
+        // Verify into_fd trims already-consumed buffered prefix.
+        let (c, e): (std.os.Fd, std.os.Fd) = duplex_tcp_pair()?
+        defer std.sys.Net.close_quiet(move e)
+        let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf2.push_str("abcdef")
+        let t0: Duplex = Duplex.from_fd(id, move c, move buf2)
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (t1, _): (Duplex, DuplexFlow) = t0.read(mut tmp, 2u64)
+        let (raw_fd, rem): (std.os.Fd, std.bytes.Bytes) = t1.into_fd()
+        defer std.sys.Net.close_quiet(move raw_fd)
+        assert duplex_bytes_eq(rem, "cdef")
+    }
+}
+
+test "BoundServer resolves ephemeral port 0, guards readiness after shutdown, and supports reload/tick stop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WorkerLane.None, PipeLane.None } {
+        // 1. Bind port 0 and close without running; immediately rebind the same port.
+        let (s0, h0): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+        defer h0.release()
+        let port0: u16 = s0.port()
+        assert port0 > 0u16
+        assert h0.port() == port0
+        assert !h0.addr().is_unix()
+        assert !h0.is_ready()
+        assert !h0.is_done()
+        assert !h0.wait_timeout(0u64)
+        s0.close()
+        assert h0.is_done()
+        assert !h0.is_ready()
+        assert !h0.is_stopping()
+        assert h0.wait_timeout(0u64)
+        let (s0b, h0b): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { port: port0 })?
+        defer h0b.release()
+        s0b.close()
+
+        // 2. Shutdown before run() drains immediately and blocks set_ready(true) via CAS.
+        let (s1, h1): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer h1.release()
+        h1.set_ready(true)
+        assert h1.is_ready()
+        h1.shutdown()
+        assert h1.is_stopping()
+        assert !h1.is_ready()
+        h1.set_ready(true)
+        assert !h1.is_ready()
+        provide { MinimalServerEx, Ticker.None, SseHub.None } {
+            s1.run()?
+        }
+        assert h1.is_done()
+        assert !h1.is_ready()
+
+        // 3. Reload bumps generation and Ticker.on_tick Stop cleanly terminates run().
+        let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {
+            tick_ms: Option.Some(1u64),
+            drain_ms: 100u64,
+        })?
+        defer h2.release()
+        let h2_tick: ServerHandle = h2.share()
+        defer h2_tick.release()
+        provide { MinimalServerEx, StopAfterTwoTicks(h2_tick), SseHub.None } {
+            s2.run()?
+        }
+        assert h2.generation() == 1u64
+        assert h2.applied_generation() == 1u64
+        assert h2.is_done()
+        assert !h2.is_ready()
+    }
+}
+
+priv layer SwapAndFailTicker(handle: ServerHandle): Ticker {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if handle.generation() == 1u64 {
+            // Next compile hits step 2 (duplicate /dup -> RouteConflict); applied_generation stays 1.
+            let _ = handle.reload()
+            TickAction.Continue
+        } else {
+            TickAction.Stop
+        }
+    }
+}
+
+test "BoundServer.run_on_signals applies early SIGHUP with tick_ms=None and retains router on RouteConflict" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, ReloadModeMem, WorkerLane.None, PipeLane.None } {
+        // 1. Initial compile registers /v1 (step 0); pre-queued SIGHUP with tick_ms=None reloads
+        //    /v2 (step 1) before wait_until sleeps, so GET /v2 succeeds with 200.
+        ReloadMode.reset(0u64)
+        let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { watcher.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)) {
+            .Ok(fd) => move fd,
+            .Err(err) => { srv.close(); fail err },
+        }
+        defer std.sys.Net.close_quiet(move client)
+        if (try std.sys.Net.send(client, "GET /v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+            srv.close()
+            fail err
+        }
+        let h_ex: ServerHandle = handle.share()
+        defer h_ex.release()
+        provide { ReloadableEx(h_ex), Ticker.None, SseHub.None } {
+            srv.run_on_signals(watcher)?
+        }
+        let text: str = read_all_reply(client)?
+        assert std.text.contains(text, "HTTP/1.1 200 OK")
+        assert std.text.contains(text, "\r\n\r\nv2")
+        assert handle.generation() == 1u64
+        assert handle.applied_generation() == 1u64
+
+        // 2. Reload hitting RouteConflict advances generation to 2 while keeping applied_generation at 1.
+        ReloadMode.reset(0u64)
+        let w2: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { w2.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { tick_ms: Option.Some(1u64), drain_ms: 50u64 })?
+        defer h2.release()
+        let h2_ex: ServerHandle = h2.share()
+        defer h2_ex.release()
+        let h2_tk: ServerHandle = h2.share()
+        defer h2_tk.release()
+        provide { ReloadableEx(h2_ex), SwapAndFailTicker(h2_tk), SseHub.None } {
+            s2.run_on_signals(w2)?
+        }
+        assert h2.generation() == 2u64
+        assert h2.applied_generation() == 1u64
+    }
+}
+
+test "BoundServer rejects foreign SseHub, serves TCP deterministically, and rejects TCP/Unix run mismatch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }), WorkerLane.None, PipeLane.None } {
+        provide { MinimalServerEx, Ticker.None } {
+            // 1. Foreign-owned SseHub fails closed; handle still flips done.
+            assert SseHub.claim_reactor(777, OffloadWake.none())
+            let (s_bad, h_bad): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h_bad.release()
+            let rejected: bool = try {
+                s_bad.run()?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert rejected
+            assert h_bad.is_done()
+            assert !h_bad.is_ready()
+            SseHub.release_reactor(777u64)
+
+            // 2. TCP BoundServer rejects run_unix.
+            let (s_mm, h_mm): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h_mm.release()
+            let mm_tcp: bool = try {
+                s_mm.run_unix()?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert mm_tcp && h_mm.is_done()
+        }
+
+        // 3. Deterministic loopback TCP GET /ok (handler shuts down after replying; zero tick race).
+        let (s_ok, h_ok): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
+        defer h_ok.release()
+        let port: u16 = s_ok.port()
+        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)) {
+            .Ok(fd) => move fd,
+            .Err(err) => { s_ok.close(); fail err },
+        }
+        defer std.sys.Net.close_quiet(move client)
+        if (try std.sys.Net.send(client, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+            s_ok.close()
+            fail err
+        }
+        let h_ex: ServerHandle = h_ok.share()
+        defer h_ex.release()
+        provide { StopAfterReplyEx(h_ex), Ticker.None } {
+            s_ok.run()?
+        }
+        let text: str = read_all_reply(client)?
+        assert std.text.contains(text, "HTTP/1.1 200 OK")
+        assert std.text.contains(text, "\r\n\r\nok")
+        assert h_ok.is_done()
+
+        // 4. SseHub claim is released on exit.
+        assert SseHub.claim_reactor(888, OffloadWake.none())
+        SseHub.release_reactor(888u64)
+
+        // 5. Unix-domain bind_unix rejects run() and serves GET /ok via run_unix() (skipped on ENOSYS).
+        let sock_path: str = "/tmp/blood-http-srv-${std.sys.Process.pid()}-${std.sync.next_unique_id()}.sock"
+        let _ = (try std.sys.Fs.remove(sock_path)).ok()
+        let bound_u: Option<(BoundServer, ServerHandle)> = try {
+            Option.Some(BoundServer.bind_unix(sock_path, ServerConfig { drain_ms: 100u64 })?)
+        } catch {
+            err => if errno_of(err) == std.os.ENOSYS { Option.None } else { fail err },
+        }
+        if move bound_u is .Some((su_bad, hu_bad)) {
+            defer { let _ = (try std.sys.Fs.remove(sock_path)).ok() }
+            defer hu_bad.release()
+            assert su_bad.port() == 0u16 && su_bad.addr().is_unix()
+            let mm_u: bool = try {
+                provide { MinimalServerEx, Ticker.None } { su_bad.run()? }
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                err => fail err,
+            }
+            assert mm_u && hu_bad.is_done()
+            let _ = (try std.sys.Fs.remove(sock_path)).ok()
+
+            let (su, hu): (BoundServer, ServerHandle) = BoundServer.bind_unix(sock_path, ServerConfig { drain_ms: 100u64 })?
+            defer hu.release()
+            let uc: std.os.Fd = match (try std.sys.Unix.connect(sock_path)) {
+                .Ok(fd) => move fd,
+                .Err(err) => { su.close(); fail err },
+            }
+            defer std.sys.Net.close_quiet(move uc)
+            if (try std.sys.Net.send(uc, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
+                su.close()
+                fail err
+            }
+            let hu_ex: ServerHandle = hu.share()
+            defer hu_ex.release()
+            provide { StopAfterReplyEx(hu_ex), Ticker.None } {
+                su.run_unix()?
+            }
+            let utext: str = read_all_reply(uc)?
+            assert std.text.contains(utext, "HTTP/1.1 200 OK")
+            assert std.text.contains(utext, "\r\n\r\nok")
+            assert hu.is_done()
+        }
+    }
+}
+
+// ── SIGTERM signal drain + idle cross-task reload() + shutdown()/wait() ─────────────────────
+
+test "BoundServer.run_on_signals drains on SIGTERM and idle reload() applies with tick_ms=None" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, WorkerLane.None, PipeLane.None } {
+        // 1. Pre-queued SIGTERM triggers graceful drain without any client traffic or ticker.
+        let wt: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Hup, std.sys.Signal.Term])?
+        defer { wt.close() ?? () }
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let (st, ht): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 50u64 })?
+        defer ht.release()
+        provide { MinimalServerEx, Ticker.None, SseHub.None } {
+            st.run_on_signals(wt)?
+        }
+        assert ht.is_stopping()
+        assert ht.is_done()
+        assert !ht.is_ready()
+
+        // 2. Cross-task idle reload() triggered after is_ready() with tick_ms=None (and NO queued client traffic)
+        //    must wake and apply; companion task waits for applied_generation==1,
+        //    then calls shutdown() and wait(), and immediately rebinds the same port.
+        let (si, hi): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 50u64 })?
+        defer hi.release()
+        let port_i: u16 = si.port()
+        let hi_ctrl: ServerHandle = hi.share()
+        defer hi_ctrl.release()
+        let (srv_ok, ctrl_ok): (bool, bool) = scope {
+            let t_ctrl = fork {
+                let deadline: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                while !hi_ctrl.is_ready() && std.sys.Clock.now() < deadline {
+                    er_sleep_ms(1u64)
+                }
+                let _ = hi_ctrl.reload()
+                let applied: bool = false
+                while std.sys.Clock.now() < deadline {
+                    if hi_ctrl.applied_generation() >= 1u64 {
+                        applied = true
+                        break
+                    }
+                    er_sleep_ms(1u64)
+                }
+                hi_ctrl.shutdown()
+                let waited: bool = hi_ctrl.wait_timeout(2_000_000_000u64)
+                let rebound: bool = if waited {
+                    match (try BoundServer.bind(ServerConfig { port: port_i })) {
+                        .Ok((sb, hb)) => { sb.close(); hb.release(); true },
+                        .Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+                applied && waited && rebound
+            }
+            let s_res: bool = provide { MinimalServerEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try si.run()
+                r is .Some(())
+            }
+            let c_res: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_ctrl) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok && ctrl_ok
+    }
+}
+
+// ── Async Outcome.Pull (PullStep.Wait + ServerHandle.wake() resumption) ─────────────────────
+
+priv service PullGate {
+    fn stage() -> u64
+    fn set_stage(v: u64)
+    fn close_count() -> u64
+    fn note_close(clean: bool)
+    fn last_clean() -> bool
+}
+
+priv layer PullGateMem: PullGate {
+    let st: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let closes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let clean: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    fn stage() -> u64 { st.load(std.sync.Ordering.Acquire) }
+    fn set_stage(v: u64) { st.store(v, std.sync.Ordering.Release) }
+    fn close_count() -> u64 { closes.load(std.sync.Ordering.Acquire) }
+    fn note_close(ok: bool) {
+        clean.store(if ok { 1u8 } else { 0u8 }, std.sync.Ordering.Release)
+        let _ = closes.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn last_clean() -> bool { clean.load(std.sync.Ordering.Acquire) != 0u8 }
+}
+
+priv layer AsyncPullEx: Exchange needs { PullGate } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/pull", 1u32)?
+        b.add(Method.Get, "/ok", 2u32)?
+        b.add(Method.Get, "/upg", 3u32)?
+        b.add(Method.Get, "/spin", 4u32)?
+        b.add(Method.Get, "/pull-empty", 5u32)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        if meta.route_id == 1u32 {
+            let head: ResponseHead = (try ResponseHead.ok().with_content_type("text/plain")).ok() ?? ResponseHead.ok()
+            Outcome.Pull { head, flight: FlightId.new(7u64) }
+        } else if meta.route_id == 4u32 {
+            Outcome.Pull { head: ResponseHead.ok(), flight: FlightId.new(8u64) }
+        } else if meta.route_id == 5u32 {
+            Outcome.Pull { head: ResponseHead.ok(), flight: FlightId.new(10u64) }
+        } else if meta.route_id == 2u32 {
+            Outcome.Reply(Response.text(200u16, "tls-ok"))
+        } else if meta.route_id == 3u32 {
+            let head: ResponseHead = ResponseHead.new(101u16)
+            Outcome.Upgrade { head, flight: FlightId.new(9u64) }
+        } else {
+            Outcome.Reply(Response.status(404u16))
+        }
+    }
+    fn pull(_meta: RequestMeta, flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        if flight.raw() == 8u64 { return PullStep.More }
+        let s: u64 = PullGate.stage()
+        if flight.raw() == 10u64 {
+            if s == 1u64 {
+                PullGate.set_stage(2u64)
+                out.push_str("hello-10")
+                return PullStep.Wait
+            } else if s == 2u64 {
+                return PullStep.Wait
+            }
+            return PullStep.Done
+        }
+        if s == 0u64 {
+            PullGate.set_stage(1u64)
+            out.push_str("part1:")
+            PullStep.Wait
+        } else if s == 1u64 {
+            PullStep.Wait
+        } else {
+            out.push_str("part2")
+            PullStep.Done
+        }
+    }
+    fn on_close(_meta: RequestMeta, reason: StreamCloseReason) {
+        PullGate.note_close(reason is StreamCloseReason.Closed)
+    }
+}
+
+test "async Outcome.Pull suspends on PullStep.Wait and resumes on ServerHandle.wake()" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, body): (bool, str) = scope {
+            let t_cli = fork {
+                let res: str = try {
+                    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, "GET /pull HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+                    while PullGate.stage() < 1u64 && std.sys.Clock.now() < deadline {
+                        er_sleep_ms(1u64)
+                    }
+                    // Allow wait_until to park before triggering shutdown + wake so we also verify
+                    // graceful drain keeps an active async Pull open until PullStep.Done.
+                    er_sleep_ms(10u64)
+                    h_cli.shutdown()
+                    er_sleep_ms(10u64)
+                    PullGate.set_stage(2u64)
+                    h_cli.wake()
+                    read_all_reply(c)?
+                } catch {
+                    std.sys.IoError { .. } => "io-err",
+                    std.Malformed { .. } => "utf8-err",
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => "task-err",
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok
+        assert std.text.contains(body, "HTTP/1.1 200 OK")
+        assert std.text.contains(body, "part1:")
+        assert std.text.contains(body, "part2")
+        assert std.text.contains(body, "0\r\n\r\n")
+        assert PullGate.close_count() == 1u64
+        assert PullGate.last_clean()
+    }
+}
+
+// ── TLS 1.3 BoundServer.run_tls (ALPN http/1.1 + GET /ok + Upgrade 501 fail-closed) ─────────
+
+priv fn srv_tls_exchange_once(port: u16, req_bytes: str, seed_tag: u8) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let .Some(hs) = sock_test_connect_tls_hs(port, ["http/1.1"], seed_tag) else { return "no-hs" }
+    let dl: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cs: Socket = Socket.handshake(move hs, dl)?
+    defer cs.close_before(dl)
+    cs.flush(dl)?
+    let raw: [u8] = req_bytes
+    cs.write_all(raw, dl)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < 1024u64 {
+        let n: u64 = cs.read(mut out, 1024u64 - out.len(), dl)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+test "BoundServer.run_tls serves TLS 1.3 HTTP/1.1 and fails closed on Upgrade" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let tls_srv: tls.TlsServer = sock_test_server(["http/1.1"], 71u8)?
+        let (srv, handle): (BoundServer, ServerHandle) = try {
+            BoundServer.bind(ServerConfig { drain_ms: 200u64 })?
+        } catch {
+            err => { tls_srv.close(); fail err },
+        }
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, r_ok, r_upg): (bool, str, str) = scope {
+            let t_cli = fork {
+                let a: str = try {
+                    srv_tls_exchange_once(port, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 72u8)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.io.TooLong { .. } => "long",
+                    std.Malformed { .. } => "utf8",
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls",
+                }
+                let b: str = try {
+                    srv_tls_exchange_once(port, "GET /upg HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", 73u8)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.io.TooLong { .. } => "long",
+                    std.Malformed { .. } => "utf8",
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => "tls",
+                }
+                h_cli.shutdown()
+                (a, b)
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run_tls(move tls_srv)
+                r is .Some(())
+            }
+            let (ra, rb): (str, str) = match std.tasks.Task.join<(str, str), std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => ("task-err", "task-err"),
+            }
+            (s_res, ra, rb)
+        }
+        assert srv_ok
+        assert std.text.contains(r_ok, "HTTP/1.1 200 OK")
+        assert std.text.contains(r_ok, "\r\n\r\ntls-ok")
+        assert std.text.contains(r_upg, "HTTP/1.1 501")
+    }
+}
+
+priv fn srv_tls_r2_client(port: u16, h_cli: ServerHandle) -> bool
+    needs { PullGate, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let rdl: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+    while !h_cli.is_ready() && std.sys.Clock.now() < rdl { er_sleep_ms(1u64) }
+    // Sleep longer than handshake_timeout_ms (1 s) while idle; fresh connection must still succeed.
+    er_sleep_ms(1_050u64)
+    // Connection A closes immediately (enters Phase.Closing with linger_ms=40).
+    let ra: str = srv_tls_exchange_once(port, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 82u8)?
+    if !std.text.contains(ra, "tls-ok") { return false }
+    // Open connection B (reusing A's fd if A closed early) and stay open past linger_ms (40 ms) and
+    // handshake_timeout_ms (1 s): neither may close a connection whose handshake is done.
+    let .Some(hs_b) = sock_test_connect_tls_hs(port, ["http/1.1"], 83u8) else { return false }
+    let dl_b: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cb: Socket = Socket.handshake(move hs_b, dl_b)?
+    defer cb.close_before(dl_b)
+    cb.flush(dl_b)?
+    er_sleep_ms(1_050u64)
+    let req_b: [u8] = "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    cb.write_all(req_b, dl_b)?
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out_b.len() < 1024u64 {
+        let n: u64 = cb.read(mut out_b, 1024u64 - out_b.len(), dl_b)?
+        if n == 0u64 { break }
+    }
+    let rb: str = std.bytes.to_str(out_b.view_of())?
+    if !std.text.contains(rb, "tls-ok") { return false }
+    // HTTP/1.0 async Pull ending with an empty PullStep.Done over TLS must send close_notify (not TlsError.Truncated).
+    PullGate.set_stage(1u64)
+    let .Some(hs_p) = sock_test_connect_tls_hs(port, ["http/1.1"], 85u8) else { return false }
+    let dl_p: u64 = read_deadline(std.sys.Clock.now(), 5_000u64)
+    let cp: Socket = Socket.handshake(move hs_p, dl_p)?
+    defer cp.close_before(dl_p)
+    cp.flush(dl_p)?
+    let req_p: [u8] = "GET /pull-empty HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    cp.write_all(req_p, dl_p)?
+    let pdl: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+    while PullGate.stage() < 2u64 && std.sys.Clock.now() < pdl { er_sleep_ms(1u64) }
+    er_sleep_ms(10u64)
+    PullGate.set_stage(3u64)
+    h_cli.wake()
+    let out_p: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out_p.len() < 1024u64 {
+        let n: u64 = cp.read(mut out_p, 1024u64 - out_p.len(), dl_p)?
+        if n == 0u64 { break }
+    }
+    let rp: str = std.bytes.to_str(out_p.view_of())?
+    if !std.text.contains(rp, "hello-10") { return false }
+    // Disallowed ALPN ("h2") must fail closed (never return "tls-ok").
+    let .Some(hs_h2) = sock_test_connect_tls_hs(port, ["h2"], 84u8) else { return false }
+    let h2_rejected: bool = try {
+        let dl_h2: u64 = read_deadline(std.sys.Clock.now(), 2_000u64)
+        let ch: Socket = Socket.handshake(move hs_h2, dl_h2)?
+        defer ch.close_before(dl_h2)
+        let req_h: [u8] = "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ch.write_all(req_h, dl_h2)?
+        let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = ch.read(mut ob, 256u64, dl_h2)?
+        n == 0u64
+    } catch {
+        std.sys.IoError { .. } => true,
+        tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => true,
+    }
+    if !h2_rejected { return false }
+    // Silent TCP client sending no ClientHello must be closed by handshake_timeout_ms (1 s), well before idle_ms (5 s).
+    let silent: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+    defer std.sys.Net.close_quiet(move silent)
+    let t0: u64 = std.sys.Clock.now()
+    let sbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got_n: u64 = std.sys.Net.recv_upto(silent, mut sbuf, 16u64) ?? 1u64
+    let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+    got_n == 0u64 && elapsed_ms < 4_000u64
+}
+
+test "BoundServer.run_tls R2: idle past handshake_timeout, silent timeout, linger FD reuse, ALPN reject, and spin Pull" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        // 1. Overlapping TLS connections past linger_ms + idle past handshake_timeout_ms + silent peer timeout + disallowed ALPN.
+        let tls_srv: tls.TlsServer = sock_test_server(["http/1.1", "h2"], 81u8)?
+        let (srv, handle): (BoundServer, ServerHandle) = try {
+            BoundServer.bind(ServerConfig {
+                config: Config { idle_ms: 5_000u64, linger_ms: 40u64 },
+                // A busy machine can take more than 100 ms over an honest handshake.
+                handshake_timeout_ms: 1_000u64,
+                drain_ms: 500u64,
+            })?
+        } catch {
+            err => { tls_srv.close(); fail err },
+        }
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, all_ok): (bool, bool) = scope {
+            let t_cli = fork {
+                let res: bool = try {
+                    srv_tls_r2_client(port, h_cli)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.io.TooLong { .. } => false,
+                    std.Malformed { .. } => false,
+                    tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run_tls(move tls_srv)
+                r is .Some(())
+            }
+            let c_res: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => false,
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok && all_ok
+    }
+
+    // 2. Repeated 0-byte PullStep.More aborts cleanly instead of spinning (and reports non-clean on_close).
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PullGateMem, WorkerLane.None, PipeLane.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 500u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: ServerHandle = handle.share()
+        defer h_cli.release()
+        let (srv_ok, body): (bool, str) = scope {
+            let t_cli = fork {
+                let res: str = try {
+                    let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)?
+                    defer std.sys.Net.close_quiet(move c)
+                    std.sys.Net.send(c, "GET /spin HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+                    read_all_reply(c)?
+                } catch {
+                    std.sys.IoError { .. } => "io",
+                    std.Malformed { .. } => "utf8",
+                }
+                h_cli.shutdown()
+                res
+            }
+            let s_res: bool = provide { AsyncPullEx, Ticker.None, SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err { .. } => "task-err",
+            }
+            (s_res, c_res)
+        }
+        assert srv_ok
+        assert !std.text.contains(body, "0\r\n\r\n")
+        assert !PullGate.last_clean()
+    }
+}
+
+test "BoundServer rejects foreign WorkerLane without releasing it and rolls back its own claim on foreign PipeLane" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Unix.Live,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.Tasks.Deterministic,
+        http.LiteralLookup,
+        SseHub.Memory(SseHubConfig { max_pending_per_conn: 8u64 }),
+        MinimalServerEx,
+        Ticker.None,
+    } {
+        let foreign_worker: u64 = std.sync.next_unique_id()
+        let probe_worker: u64 = std.sync.next_unique_id()
+        let foreign_pipe: u64 = std.sync.next_unique_id()
+        let probe_pipe: u64 = std.sync.next_unique_id()
+        let reclaim_worker: u64 = std.sync.next_unique_id()
+
+        // 1. Foreign WorkerLane claim fails closed and is left untouched by BoundServer.run.
+        let p1: WorkerPool = WorkerPool.new(WorkerConfig { offload: OffloadOptions { max_in_flight: 1u64 } })?
+        defer p1.release()
+        provide { WorkerLane.FromPool(p1), PipeLane.None } {
+            let claimed_777: bool = WorkerLane.claim_reactor(foreign_worker, OffloadWake.none())
+            defer { if claimed_777 { WorkerLane.release_reactor(foreign_worker) } }
+            assert claimed_777
+            let (s1, h1): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h1.release()
+            let rejected: bool = try {
+                s1.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "WorkerLane is already bound to another Reactor, draining a released Reactor, or closed",
+                err => fail err,
+            }
+            assert rejected
+            assert h1.is_done()
+            assert !h1.is_ready()
+            assert !WorkerLane.claim_reactor(probe_worker, OffloadWake.none())
+        }
+
+        // 2. Free WorkerLane plus foreign PipeLane claim: BoundServer.run rolls back its WorkerLane claim.
+        let p2: WorkerPool = WorkerPool.new(WorkerConfig { offload: OffloadOptions { max_in_flight: 1u64 } })?
+        defer p2.release()
+        let pcfg: PipeConfig = PipeConfig {
+            client: ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+            max_in_flight: 8u64,
+        }
+        provide { WorkerLane.FromPool(p2), http.PipeLane.Live(pcfg) } {
+            let poll: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let claimed_pipe: bool = PipeLane.claim_reactor(foreign_pipe)
+            defer { if claimed_pipe { PipeLane.release_reactor(foreign_pipe, mut poll) } }
+            assert claimed_pipe
+            let (s2, h2): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {})?
+            defer h2.release()
+            let rejected: bool = try {
+                s2.run()?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "PipeLane is already bound to another Reactor",
+                err => fail err,
+            }
+            assert rejected
+            assert h2.is_done()
+            assert !h2.is_ready()
+            assert !PipeLane.claim_reactor(probe_pipe)
+            let reclaimed: bool = WorkerLane.claim_reactor(reclaim_worker, OffloadWake.none())
+            defer { if reclaimed { WorkerLane.release_reactor(reclaim_worker) } }
+            assert reclaimed
+        }
+    }
+}
+
+priv shareable service SseWakeSlot {
+    fn record(id: ConnId)
+    fn get() -> Option<ConnId>
+    fn clear()
+}
+
+priv layer SseWakeSlot.Memory: SseWakeSlot {
+    let st: std.sync.Mutex<Option<ConnId>> = std.sync.Mutex.new<Option<ConnId>>(.None)
+    fn record(id: ConnId) {
+        std.sync.Mutex.with<Option<ConnId>, ()>(st, { mut slot: Option<ConnId> => slot = .Some(id) })
+    }
+    fn get() -> Option<ConnId> {
+        std.sync.Mutex.with<Option<ConnId>, Option<ConnId>>(st, { mut slot: Option<ConnId> => slot })
+    }
+    fn clear() {
+        std.sync.Mutex.with<Option<ConnId>, ()>(st, { mut slot: Option<ConnId> => slot = .None })
+    }
+}
+
+priv layer Exchange.SseWake: Exchange needs { SseHub, SseWakeSlot } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add_stream(.Get, "/events", 1)?
+    }
+    fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        let _ = SseHub.subscribe(meta.conn_id, "events")
+        SseWakeSlot.record(meta.conn_id)
+        .Sse {
+            head: ResponseHead.sse(),
+            config: SseConfig { heartbeat_ms: 60_000 },
+            flight: FlightId.new(1),
+        }
+    }
+}
+
+priv fn read_until_contains(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let deadline = read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if std.text.contains(std.bytes.to_str(buf.view_of())?, needle) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 1024)?)
+        } catch {
+            io => if io.kind is .WouldBlock || fetch_is_errno(io, std.os.EINTR) {
+                .None
+            } else {
+                fail io
+            },
+        }
+        match got {
+            .Some(0) => return false,
+            .Some => (),
+            .None => er_sleep_ms(1),
+        }
+    }
+}
+
+priv fn drive_sse_wake_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock, SseHub, SseWakeSlot } {
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.send(c, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        std.sys.Net.set_nonblocking(c, true)?
+        let buf = std.bytes.Bytes.new()
+        if !read_until_contains(c, mut buf, "\r\n\r\n", 5_000)? {
+            return "no-head"
+        }
+        if !std.text.contains(std.bytes.to_str(buf.view_of())?, "HTTP/1.1 200 OK") {
+            return "bad-status"
+        }
+        let cid = match SseWakeSlot.get() {
+            .None => return "no-conn",
+            .Some(cid) => cid,
+        }
+        er_sleep_ms(50)
+        if SseHub.publish("events", SseFrame.data("via-publish")) != 1 {
+            return "publish-count"
+        }
+        if !read_until_contains(c, mut buf, "data: via-publish\n\n", 5_000)? {
+            return "no-publish"
+        }
+        er_sleep_ms(50)
+        if !SseHub.push_to(cid, SseFrame.data("via-push")) {
+            return "push-rejected"
+        }
+        if !read_until_contains(c, mut buf, "data: via-push\n\n", 5_000)? {
+            return "no-push"
+        }
+        "ok"
+    } catch {
+        std.sys.IoError => "io-err",
+        std.Malformed => "utf8-err",
+    }
+}
+
+test "SseHub.publish and push_to from a forked task wake idle BoundServer and serve_exchange_on" {
+    let key = std.crypto.SipKey.from_bytes([11; 16])
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        SseWakeSlot.Memory,
+        SseHub.MemoryWithKey(key, SseHubConfig { max_pending_per_conn: 8 }),
+        WorkerLane.None,
+        PipeLane.None,
+    } {
+        let (srv, handle) = BoundServer.bind(ServerConfig { drain_ms: 200 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let (srv_ok, c_res): (bool, str) = scope {
+            let t_cli = fork {
+                let res = drive_sse_wake_client(port)
+                h_cli.shutdown()
+                res
+            }
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err => "task-err",
+            }
+            (s_ok, c_res)
+        }
+        assert srv_ok
+        assert c_res == "ok"
+        assert SseHub.claim_reactor(999, OffloadWake.none())
+        SseHub.release_reactor(999)
+
+        SseWakeSlot.clear()
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port2 = std.sys.Net.local_port(listener)?
+        let (srv_ok2, c_res2): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let t_cli = fork {
+                let res = drive_sse_wake_client(port2)
+                std.tasks.CancelToken.cancel(tok)
+                res
+            }
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
+                let r: Option<()> = try serve_exchange_on(listener, ServeOptions { drain_ms: 200 })
+                r is .Some
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err => "task-err",
+            }
+            (s_ok, c_res)
+        }
+        assert srv_ok2
+        assert c_res2 == "ok"
+        assert SseHub.claim_reactor(1000, OffloadWake.none())
+        SseHub.release_reactor(1000)
+    }
+}
+
+priv shareable service ListenSpy {
+    fn reset()
+    fn record(options: std.sys.ListenOptions)
+    fn snapshot() -> Vec<std.sys.ListenOptions>
+}
+
+priv layer ListenSpy.Memory: ListenSpy {
+    let items: std.sync.Mutex<Vec<std.sys.ListenOptions>> =
+        std.sync.Mutex.new<Vec<std.sys.ListenOptions>>([])
+
+    fn reset() {
+        std.sync.Mutex.with(items) { mut xs => xs.clear() }
+    }
+
+    fn record(options: std.sys.ListenOptions) {
+        std.sync.Mutex.with(items) { mut xs => xs.push(options) }
+    }
+
+    fn snapshot() -> Vec<std.sys.ListenOptions> {
+        std.sync.Mutex.with(items) { xs => xs.clone() }
+    }
+}
+
+priv layer ListenSpyNet: std.sys.Net needs { std.sys.Net, ListenSpy } {
+    fn listen(
+        addr: std.sys.SocketAddr,
+        options: std.sys.ListenOptions,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        ListenSpy.record(options)
+        std.sys.Net.listen(addr, options)?
+    }
+    ..
+}
+
+test "listen and listen_on request SHARD_BACKLOG matching sharded listeners" {
+    provide { std.sys.Net.Live, ListenSpy.Memory } {
+        provide { ListenSpyNet } {
+            ListenSpy.reset()
+            let l1 = listen(0)?
+            defer std.sys.Net.close_quiet(move l1)
+            let l2 = listen_on(LOOPBACK, 0)?
+            defer std.sys.Net.close_quiet(move l2)
+            let (s3, h3) = BoundServer.bind(ServerConfig {})?
+            defer h3.release()
+            s3.close()
+            let got = ListenSpy.snapshot()
+            assert got.len() == 3
+            for opt in got {
+                assert opt.backlog == SHARD_BACKLOG
+                assert opt.reuse_addr
+                assert !opt.reuse_port
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DrainSnapshot {
+    priv watch_fd: i32 = -1,
+    priv closes: u64 = 0,
+    priv shutdowns: u64 = 0,
+    priv last_fd: i32 = -1,
+    priv last_port: u16 = 0,
+}
+
+priv shareable service DrainSpy {
+    fn reset()
+    fn watch(fd: i32)
+    fn on_listen(fd: i32, port: u16)
+    fn take_watched(fd: i32) -> bool
+    fn record_closed()
+    fn on_shutdown(fd: i32)
+    fn snapshot() -> DrainSnapshot
+}
+
+priv layer DrainSpy.Memory: DrainSpy {
+    let st: std.sync.Mutex<DrainSnapshot> = std.sync.Mutex.new<DrainSnapshot>(DrainSnapshot {})
+
+    fn reset() {
+        std.sync.Mutex.with(st) { mut d => d = DrainSnapshot {} }
+    }
+
+    fn watch(fd: i32) {
+        std.sync.Mutex.with(st) { mut d =>
+            d.watch_fd = fd
+            d.closes = 0
+            d.shutdowns = 0
+        }
+    }
+
+    fn on_listen(fd: i32, port: u16) {
+        std.sync.Mutex.with(st) { mut d =>
+            d.last_fd = fd
+            d.last_port = port
+        }
+    }
+
+    fn take_watched(fd: i32) -> bool {
+        std.sync.Mutex.with(st) { mut d =>
+            if fd >= 0 && fd == d.watch_fd {
+                d.watch_fd = -1
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn record_closed() {
+        std.sync.Mutex.with(st) { mut d => d.closes += 1 }
+    }
+
+    fn on_shutdown(fd: i32) {
+        std.sync.Mutex.with(st) { mut d =>
+            if fd >= 0 && fd == d.watch_fd { d.shutdowns += 1 }
+        }
+    }
+
+    fn snapshot() -> DrainSnapshot {
+        std.sync.Mutex.with(st) { d =>
+            DrainSnapshot {
+                watch_fd: d.watch_fd,
+                closes: d.closes,
+                shutdowns: d.shutdowns,
+                last_fd: d.last_fd,
+                last_port: d.last_port,
+            }
+        }
+    }
+}
+
+/// Observes `std.sys.Net.shutdown_write` and `close` only (not `Uring.shutdown_rd`/`shutdown_rdwr`).
+priv layer DrainSpyNet: std.sys.Net needs { std.sys.Net, DrainSpy } {
+    fn listen(
+        addr: std.sys.SocketAddr,
+        options: std.sys.ListenOptions,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.listen(addr, options)?
+        let port = (try std.sys.Net.local_port(fd)).ok() ?? 0
+        DrainSpy.on_listen(fd.borrow().raw_fd(), port)
+        move fd
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        DrainSpy.on_shutdown(fd.borrow().raw_fd())
+        std.sys.Net.shutdown_write(fd)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let watched = DrainSpy.take_watched(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+        if watched { DrainSpy.record_closed() }
+    }
+    ..
+}
+
+priv const SHARED_LISTENER_A: i32 = 1_000_000_001
+priv const SHARED_LISTENER_B: i32 = 1_000_000_002
+
+@derive(Copy)
+priv enum SharedCloseAction {
+    Passthrough,
+    AlreadyClosed,
+    VirtualOnly,
+    CloseReal(i32),
+}
+
+@derive(Copy)
+priv enum SharedLookup {
+    Passthrough,
+    Real(i32),
+    Closed,
+}
+
+@derive(Copy)
+priv enum BlockingMode { Blocking, NonBlocking }
+
+@derive(Copy)
+priv struct SharedListenerState {
+    priv real_fd: i32 = -1,
+    priv a_open: bool = false,
+    priv b_open: bool = false,
+    priv a_closed: bool = false,
+    priv b_closed: bool = false,
+    priv shut_down: bool = false,
+    priv closes: u64 = 0,
+    priv bad_closes: u64 = 0,
+    priv shutdowns: u64 = 0,
+}
+
+priv fn SharedListenerState.lookup(s: SharedListenerState, fd: i32) -> SharedLookup {
+    if fd == SHARED_LISTENER_A {
+        if s.a_open && s.real_fd >= 0 { .Real(s.real_fd) } else { .Closed }
+    } else if fd == SHARED_LISTENER_B {
+        if s.b_open && s.real_fd >= 0 { .Real(s.real_fd) } else { .Closed }
+    } else {
+        .Passthrough
+    }
+}
+
+priv fn is_shared_listener_fd(fd: i32) -> bool {
+    fd == SHARED_LISTENER_A || fd == SHARED_LISTENER_B
+}
+
+/// Models two distinct descriptor identities backed by one shared kernel listener, since
+/// `pkg/http` has no FFI capability to call `dup(2)` directly. All operations on the underlying
+/// kernel `Fd` are serialized under one mutex so at most one `std.os.Fd` exists for it at a time.
+priv shareable service SharedListener {
+    fn install(move fd: std.os.Fd) -> (std.os.Fd, std.os.Fd)
+    fn resolve(fd: i32) -> Option<i32> fails { std.sys.IoError }
+    fn accept_nonblocking(fd: i32) -> std.os.Fd fails { std.sys.IoError }
+    fn set_blocking(fd: i32, mode: BlockingMode) fails { std.sys.IoError }
+    fn local_port(fd: i32) -> u16 fails { std.sys.IoError }
+    fn shutdown_write(fd: i32) fails { std.sys.IoError }
+    fn begin_close(fd: i32) -> SharedCloseAction
+    fn finish_close(fd: i32)
+    fn take_remaining() -> Option<i32>
+    fn snapshot() -> SharedListenerState
+}
+
+priv layer SharedListener.Memory: SharedListener needs { std.sys.Net } {
+    let st: std.sync.Mutex<SharedListenerState> =
+        std.sync.Mutex.new<SharedListenerState>(SharedListenerState {})
+
+    fn install(move fd: std.os.Fd) -> (std.os.Fd, std.os.Fd) {
+        let raw = std.os.into_raw(move fd)
+        std.sync.Mutex.with(st) { mut s =>
+            s = SharedListenerState { real_fd: raw, a_open: true, b_open: true }
+        }
+        (std.os.from_raw(SHARED_LISTENER_A), std.os.from_raw(SHARED_LISTENER_B))
+    }
+
+    fn resolve(fd: i32) -> Option<i32> fails { std.sys.IoError } {
+        let got = std.sync.Mutex.with<SharedListenerState, SharedLookup>(st) { s => s.lookup(fd) }
+        match got {
+            .Passthrough => .None,
+            .Real(raw) => .Some(raw),
+            .Closed => fail std.sys.io_of(std.os.EBADF, "shared listener closed"),
+        }
+    }
+
+    fn accept_nonblocking(fd: i32) -> std.os.Fd fails { std.sys.IoError } {
+        let res = std.sync.Mutex.with<SharedListenerState, Result<std.os.Fd, std.sys.IoError>>(
+            st,
+        ) { s =>
+            match s.lookup(fd) {
+                .Real(raw) => if s.shut_down {
+                    .Err(std.sys.io_of(std.os.EINVAL, "shared listener shut down"))
+                } else {
+                    let tmp = std.os.from_raw(raw)
+                    defer { let _ = std.os.into_raw(move tmp) }
+                    try std.sys.Net.accept_nonblocking(tmp)
+                },
+                .Passthrough | .Closed => {
+                    .Err(std.sys.io_of(std.os.EBADF, "shared listener closed"))
+                },
+            }
+        }
+        match move res {
+            .Ok(conn) => move conn,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn set_blocking(fd: i32, mode: BlockingMode) fails { std.sys.IoError } {
+        let res = std.sync.Mutex.with<SharedListenerState, Result<(), std.sys.IoError>>(st) { s =>
+            match s.lookup(fd) {
+                .Real(raw) => {
+                    let tmp = std.os.from_raw(raw)
+                    defer { let _ = std.os.into_raw(move tmp) }
+                    try std.sys.Net.set_nonblocking(tmp, mode is .NonBlocking)
+                },
+                .Passthrough | .Closed => {
+                    .Err(std.sys.io_of(std.os.EBADF, "shared listener closed"))
+                },
+            }
+        }
+        match res {
+            .Ok => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn local_port(fd: i32) -> u16 fails { std.sys.IoError } {
+        let res = std.sync.Mutex.with<SharedListenerState, Result<u16, std.sys.IoError>>(st) { s =>
+            match s.lookup(fd) {
+                .Real(raw) => {
+                    let tmp = std.os.from_raw(raw)
+                    defer { let _ = std.os.into_raw(move tmp) }
+                    try std.sys.Net.local_port(tmp)
+                },
+                .Passthrough | .Closed => {
+                    .Err(std.sys.io_of(std.os.EBADF, "shared listener closed"))
+                },
+            }
+        }
+        match res {
+            .Ok(port) => port,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn shutdown_write(fd: i32) fails { std.sys.IoError } {
+        let res = std.sync.Mutex.with<SharedListenerState, Result<(), std.sys.IoError>>(
+            st,
+        ) { mut s =>
+            match s.lookup(fd) {
+                .Real(raw) => {
+                    s.shut_down = true
+                    s.shutdowns += 1
+                    let tmp = std.os.from_raw(raw)
+                    defer { let _ = std.os.into_raw(move tmp) }
+                    try std.sys.Net.shutdown_write(tmp)
+                },
+                .Passthrough | .Closed => {
+                    .Err(std.sys.io_of(std.os.EBADF, "shared listener closed"))
+                },
+            }
+        }
+        match res {
+            .Ok => (),
+            .Err(err) => fail err,
+        }
+    }
+
+    fn begin_close(fd: i32) -> SharedCloseAction {
+        std.sync.Mutex.with<SharedListenerState, SharedCloseAction>(st) { mut s =>
+            let is_a = fd == SHARED_LISTENER_A
+            let is_b = fd == SHARED_LISTENER_B
+            if !is_a && !is_b {
+                .Passthrough
+            } else if (is_a && !s.a_open) || (is_b && !s.b_open) {
+                s.bad_closes += 1
+                .AlreadyClosed
+            } else {
+                if is_a { s.a_open = false } else { s.b_open = false }
+                if !s.a_open && !s.b_open && s.real_fd >= 0 {
+                    let real = s.real_fd
+                    s.real_fd = -1
+                    .CloseReal(real)
+                } else {
+                    .VirtualOnly
+                }
+            }
+        }
+    }
+
+    fn finish_close(fd: i32) {
+        std.sync.Mutex.with(st) { mut s =>
+            if fd == SHARED_LISTENER_A { s.a_closed = true }
+            if fd == SHARED_LISTENER_B { s.b_closed = true }
+            s.closes += 1
+        }
+    }
+
+    fn take_remaining() -> Option<i32> {
+        std.sync.Mutex.with<SharedListenerState, Option<i32>>(st) { mut s =>
+            s.a_open = false
+            s.b_open = false
+            if s.real_fd >= 0 {
+                let real = s.real_fd
+                s.real_fd = -1
+                .Some(real)
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn snapshot() -> SharedListenerState {
+        std.sync.Mutex.with(st) { s =>
+            SharedListenerState {
+                real_fd: s.real_fd,
+                a_open: s.a_open,
+                b_open: s.b_open,
+                a_closed: s.a_closed,
+                b_closed: s.b_closed,
+                shut_down: s.shut_down,
+                closes: s.closes,
+                bad_closes: s.bad_closes,
+                shutdowns: s.shutdowns,
+            }
+        }
+    }
+}
+
+priv layer SharedListenerNet: std.sys.Net needs { std.sys.Net, SharedListener } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if is_shared_listener_fd(listener.borrow().raw_fd()) {
+            fail std.sys.io_of(std.os.ENOTSUP, "shared listener mock is non-blocking")
+        }
+        std.sys.Net.accept(listener)?
+    }
+
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let raw = listener.borrow().raw_fd()
+        if is_shared_listener_fd(raw) {
+            SharedListener.accept_nonblocking(raw)?
+        } else {
+            std.sys.Net.accept_nonblocking(listener)?
+        }
+    }
+
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if is_shared_listener_fd(raw) {
+            SharedListener.set_blocking(raw, if on { .NonBlocking } else { .Blocking })?
+        } else {
+            std.sys.Net.set_nonblocking(fd, on)?
+        }
+    }
+
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if is_shared_listener_fd(raw) {
+            SharedListener.local_port(raw)?
+        } else {
+            std.sys.Net.local_port(fd)?
+        }
+    }
+
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if is_shared_listener_fd(fd.borrow().raw_fd()) {
+            .None
+        } else {
+            std.sys.Net.native_fd(fd)
+        }
+    }
+
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if is_shared_listener_fd(raw) {
+            SharedListener.shutdown_write(raw)?
+        } else {
+            std.sys.Net.shutdown_write(fd)?
+        }
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        match SharedListener.begin_close(raw) {
+            .Passthrough => std.sys.Net.close(move fd)?,
+            .AlreadyClosed => {
+                let _ = std.os.into_raw(move fd)
+                fail std.sys.io_of(std.os.EBADF, "shared listener already closed")
+            },
+            .VirtualOnly => {
+                let _ = std.os.into_raw(move fd)
+                SharedListener.finish_close(raw)
+            },
+            .CloseReal(real) => {
+                let _ = std.os.into_raw(move fd)
+                std.sys.Net.close(std.os.from_raw(real))?
+                SharedListener.finish_close(raw)
+            },
+        }
+    }
+    ..
+}
+
+priv layer SharedListenerPoll: std.sys.Poll needs { std.sys.Poll, SharedListener } {
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let target = SharedListener.resolve(fd)? ?? fd
+        std.sys.Poll.register(mut p, target, token, interest)?
+    }
+
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        let target = SharedListener.resolve(fd)? ?? fd
+        std.sys.Poll.modify(mut p, target, token, interest)?
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let target = SharedListener.resolve(fd)? ?? fd
+        std.sys.Poll.deregister(mut p, target)?
+    }
+    ..
+}
+
+priv layer Exchange.TaggedDrain(tag: str): Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/ok", 1)?
+        b.add(.Post, "/hold", 2)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Reply(Response.text(200, tag.clone()))
+    }
+}
+
+priv layer App.TaggedDrain: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Post, "/hold", 1)?
+    }
+
+    fn handle(mut _req: Request) -> Response {
+        Response.text(200, "app-ok")
+    }
+}
+
+priv shareable service DrainStopGate {
+    fn reset()
+    fn arm()
+    fn armed() -> bool
+}
+
+priv layer DrainStopGate.Memory: DrainStopGate {
+    let flag: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn reset() { flag.store(0, .Release) }
+    fn arm() { flag.store(1, .Release) }
+    fn armed() -> bool { flag.load(.Acquire) != 0 }
+}
+
+priv layer Ticker.DrainGate: Ticker needs { DrainStopGate } {
+    fn on_tick(_now_ms: u64) -> TickAction {
+        if DrainStopGate.armed() { .Stop } else { .Continue }
+    }
+}
+
+/// Sleeps 1 ms on the ambient clock.
+priv fn sleep_one_ms() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+}
+
+/// Opens a `POST /hold` using `Expect: 100-continue` and waits up to 2 s for `100 Continue`.
+priv fn open_held_post(
+    port: u16,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let to: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 1, nsec: 0 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let req = "POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n"
+    let tail = "Expect: 100-continue\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, "${req}${tail}")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    if !read_until_contains(fd, mut buf, "\r\n\r\n", 2_000)? {
+        fail std.sys.io(.Invalid, "timed out waiting for 100 Continue")
+    }
+    let interim = std.bytes.to_str(buf.view_of())?
+    if !interim.starts_with("HTTP/1.1 100 ") {
+        fail std.sys.io(.Invalid, "expected 100 Continue")
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    move fd
+}
+
+/// Polls until `DrainSpy.snapshot().closes >= want` or the 2 s deadline expires.
+priv fn wait_drain_closes(want: u64) -> bool needs { DrainSpy, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while DrainSpy.snapshot().closes < want && std.sys.Clock.now() < dl {
+        sleep_one_ms()
+    }
+    DrainSpy.snapshot().closes >= want
+}
+
+/// Polls until `SharedListener.snapshot().closes >= want` or the 2 s deadline expires.
+priv fn wait_shared_closes(want: u64) -> bool needs { SharedListener, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while SharedListener.snapshot().closes < want && std.sys.Clock.now() < dl {
+        sleep_one_ms()
+    }
+    SharedListener.snapshot().closes >= want
+}
+
+/// Polls until `DrainSpy.snapshot().last_port != 0` or the 2 s deadline expires.
+priv fn wait_listen_port() -> u16 needs { DrainSpy, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while DrainSpy.snapshot().last_port == 0 && std.sys.Clock.now() < dl {
+        sleep_one_ms()
+    }
+    DrainSpy.snapshot().last_port
+}
+
+/// Polls until `handle.is_ready()` becomes true or the 2 s deadline expires.
+priv fn wait_server_ready(handle: ServerHandle) -> bool needs { std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 2_000_000_000
+    while !handle.is_ready() && std.sys.Clock.now() < dl {
+        sleep_one_ms()
+    }
+    handle.is_ready()
+}
+
+/// Reads from `fd` with a 2 s deadline until `needle` appears or EOF.
+priv fn read_reply_bounded(
+    fd: std.os.Fd,
+    needle: str,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    let _ = read_until_contains(fd, mut buf, needle, 2_000)?
+    std.bytes.to_str(buf.view_of())?
+}
+
+/// Sends `raw` to localhost `port` and reads until `needle` with bounded connect and read deadlines.
+priv fn fetch_reply_bounded(
+    port: u16,
+    raw: [u8],
+    needle: str,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let to: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw)?
+    read_reply_bounded(fd, needle)?
+}
+
+/// Sends one `GET /ok` with `Connection: close` and bounded connect and read deadlines.
+priv fn fetch_ok_reply(
+    port: u16,
+    want_body: str,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    fetch_reply_bounded(port, "GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "\r\n\r\n${want_body}")?
+}
+
+/// Returns true only when connecting to `port` fails with `ECONNREFUSED`.
+priv fn connect_is_refused(port: u16) -> bool needs { std.sys.Net } {
+    // Winsock retries loopback SYNs before reporting WSAECONNREFUSED, so give Windows a wider cap.
+    let sec: i64 = if std.os.target() is .Windows { 5 } else { 1 }
+    let to: Option<std.os.Timespec> = .Some(std.os.Timespec { sec, nsec: 0 })
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), to)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        },
+        .Err(err) => errno_of(err) == std.os.ECONNREFUSED,
+    }
+}
+
+test "BoundServer closes owned listener on drain entry for single and shared fds" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None, Ticker.None,
+        DrainSpy.Memory,
+    } {
+        provide { DrainSpyNet } {
+            // 1. Single listener: new connects are refused immediately while in-flight finishes.
+            DrainSpy.reset()
+            let (s1, h1) = BoundServer.bind(ServerConfig { drain_ms: 15_000 })?
+            defer h1.release()
+            let p1 = s1.port()
+            DrainSpy.watch(DrainSpy.snapshot().last_fd)
+            let h1_c = h1.share()
+            defer h1_c.release()
+            let (so1, co1) = scope {
+                let tc = fork {
+                    if !wait_server_ready(h1_c) {
+                        h1_c.shutdown()
+                        "not-ready"
+                    } else {
+                        let held_opt: Option<std.os.Fd> = try open_held_post(p1)
+                        match move held_opt {
+                            .None => { h1_c.shutdown(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                h1_c.shutdown()
+                                if !wait_drain_closes(1) { "not-closed" }
+                                else if h1_c.is_done() { "done-early" }
+                                else if DrainSpy.snapshot().shutdowns != 0 { "used-shutdown" }
+                                else if !connect_is_refused(p1) { "not-refused" }
+                                else if (try std.sys.Net.send(held, "ok")) is .Err { "send-err" }
+                                else {
+                                    let o: Option<str> = try read_reply_bounded(held, "\r\n\r\ns1")
+                                    let rep = o ?? ""
+                                    if !rep.ends_with("s1") { "bad:${rep}" } else { "ok" }
+                                }
+                            },
+                        }
+                    }
+                }
+                let so = provide { Exchange.TaggedDrain("s1") } {
+                    let r: Option<()> = try s1.run()
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                (so, co)
+            }
+            assert so1
+            assert co1 == "ok"
+            assert h1.is_done()
+        }
+
+        // 2. Shared listener via distinct descriptor identities: draining closes only its own fd.
+        provide { SharedListener.Memory } {
+        provide { SharedListenerNet, SharedListenerPoll } {
+            let shared_fd = listen(0)?
+            errdefer std.sys.Net.close_quiet(move shared_fd)
+            let p_sh = std.sys.Net.local_port(shared_fd)?
+            let (fd_a, fd_b) = SharedListener.install(move shared_fd)
+            defer {
+                if SharedListener.take_remaining() is .Some(real) {
+                    std.sys.Net.close_quiet(std.os.from_raw(real))
+                }
+            }
+            assert fd_a.borrow().raw_fd() != fd_b.borrow().raw_fd()
+            let (sa, ha) = BoundServer.from_listener(
+                move fd_a,
+                .Tcp { addr: LOOPBACK, port: p_sh },
+                ServerConfig { drain_ms: 5_000 },
+            )
+            defer ha.release()
+            let ha_c = ha.share()
+            defer ha_c.release()
+            let fd_b_ch = std.sync.Channel.new<std.os.Fd>(1)
+            defer fd_b_ch.close_drain({ move f => std.sys.Net.close_quiet(move f) })
+            match fd_b_ch.try_send(move fd_b) {
+                .Ok => (),
+                .Err(e) => match move e {
+                    .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                },
+            }
+            let start_b = std.sync.Channel.new<u64>(1)
+            defer { let _ = std.sync.Channel.into_vec<u64>(move start_b) }
+            let hb_ch = std.sync.Channel.new<ServerHandle>(1)
+            defer hb_ch.close_drain({ move h => h.release() })
+            let (so_a, so_b, co_sh) = scope {
+                let tb = fork {
+                    defer hb_ch.close()
+                    if (try start_b.recv()).ok() is .None {
+                        false
+                    } else {
+                        match (try fd_b_ch.recv()).ok() {
+                            .None => false,
+                            .Some(owned_b) => {
+                                let (sb, hb) = BoundServer.from_listener(
+                                    move owned_b,
+                                    .Tcp { addr: LOOPBACK, port: p_sh },
+                                    ServerConfig { drain_ms: 2_000 },
+                                )
+                                defer hb.release()
+                                match hb_ch.try_send(hb.share()) {
+                                    .Ok => (),
+                                    .Err(e) => match move e {
+                                        .Full { item } | .Closed { item } => item.release(),
+                                    },
+                                }
+                                provide { Exchange.TaggedDrain("s2") } {
+                                    let r: Option<()> = try sb.run()
+                                    r is .Some
+                                }
+                            },
+                        }
+                    }
+                }
+                let tc = fork {
+                    if !wait_server_ready(ha_c) {
+                        ha_c.shutdown()
+                        start_b.close()
+                        "a-not-ready"
+                    } else {
+                        let held_opt: Option<std.os.Fd> = try open_held_post(p_sh)
+                        match move held_opt {
+                            .None => {
+                                ha_c.shutdown()
+                                start_b.close()
+                                "hold-err"
+                            },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                let _ = start_b.send(1)
+                                match (try hb_ch.recv()).ok() {
+                                    .None => { ha_c.shutdown(); "no-hb" },
+                                    .Some(hb_c) => {
+                                        defer hb_c.release()
+                                        defer hb_c.shutdown()
+                                        let b_ok = wait_server_ready(hb_c)
+                                        ha_c.shutdown()
+                                        if !b_ok {
+                                            "b-not-ready"
+                                        } else if !wait_shared_closes(1) {
+                                            "a-not-closed"
+                                        } else {
+                                            let mid = SharedListener.snapshot()
+                                            if !mid.a_closed {
+                                                "a-not-closed"
+                                            } else if mid.b_closed {
+                                                "b-closed-early"
+                                            } else if mid.shutdowns != 0 {
+                                                "shutdown-called"
+                                            } else {
+                                                let o2: Option<str> =
+                                                    try fetch_ok_reply(p_sh, "s2")
+                                                let r2 = o2 ?? ""
+                                                let _ = try std.sys.Net.send(held, "ok")
+                                                let o1: Option<str> =
+                                                    try read_reply_bounded(held, "\r\n\r\ns1")
+                                                let r1 = o1 ?? ""
+                                                let _ = ha_c.wait_timeout(2_000)
+                                                if !r2.ends_with("s2") { "r2:${r2}" }
+                                                else if !r1.ends_with("s1") { "r1:${r1}" }
+                                                else { "ok" }
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+                let so_a = provide { Exchange.TaggedDrain("s1") } {
+                    let r: Option<()> = try sa.run()
+                    r is .Some
+                }
+                let so_b = match std.tasks.Task.join<bool, std.tasks.NoError>(move tb) {
+                    .Ok(v) => v,
+                    .Err => false,
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                (so_a, so_b, co)
+            }
+            assert so_a
+            assert so_b
+            assert co_sh == "ok"
+            let end = SharedListener.snapshot()
+            assert end.a_closed
+            assert end.b_closed
+            assert end.closes == 2
+            assert end.bad_closes == 0
+            assert end.shutdowns == 0
+            assert end.real_fd == -1
+        }
+        }
+    }
+}
+
+test "BoundServer with reuseport stops taking new connections during drain" {
+    if std.os.target() is .Windows { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None, Ticker.None,
+        DrainSpy.Memory,
+    } {
+        provide { DrainSpyNet } {
+            DrainSpy.reset()
+            let (s1, h1) = BoundServer.bind(ServerConfig { reuseport: true, drain_ms: 5_000 })?
+            defer h1.release()
+            let port = s1.port()
+            DrainSpy.watch(DrainSpy.snapshot().last_fd)
+            let h1_c = h1.share()
+            defer h1_c.release()
+            let start_b = std.sync.Channel.new<u64>(1)
+            defer { let _ = std.sync.Channel.into_vec<u64>(move start_b) }
+            let h2_ch = std.sync.Channel.new<ServerHandle>(1)
+            defer h2_ch.close_drain({ move h => h.release() })
+            let (so1, so2, co_rp) = scope {
+                let tb = fork {
+                    defer h2_ch.close()
+                    if (try start_b.recv()).ok() is .None {
+                        false
+                    } else {
+                        let r: Option<()> = try {
+                            let (s2, h2) = BoundServer.bind(
+                                ServerConfig { port, reuseport: true, drain_ms: 2_000 },
+                            )?
+                            defer h2.release()
+                            match h2_ch.try_send(h2.share()) {
+                                .Ok => (),
+                                .Err(e) => match move e {
+                                    .Full { item } | .Closed { item } => item.release(),
+                                },
+                            }
+                            provide { Exchange.TaggedDrain("s2") } { s2.run()? }
+                        }
+                        r is .Some
+                    }
+                }
+                let tc = fork {
+                    if !wait_server_ready(h1_c) {
+                        h1_c.shutdown()
+                        start_b.close()
+                        "s1-not-ready"
+                    } else {
+                        let held_opt: Option<std.os.Fd> = try open_held_post(port)
+                        match move held_opt {
+                            .None => {
+                                h1_c.shutdown()
+                                start_b.close()
+                                "hold-err"
+                            },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                let _ = start_b.send(1)
+                                match (try h2_ch.recv()).ok() {
+                                    .None => { h1_c.shutdown(); "no-h2" },
+                                    .Some(h2_c) => {
+                                        defer h2_c.release()
+                                        defer h2_c.shutdown()
+                                        let s2_ready = wait_server_ready(h2_c)
+                                        h1_c.shutdown()
+                                        if !s2_ready {
+                                            "s2-not-ready"
+                                        } else if !wait_drain_closes(1) {
+                                            "not-closed"
+                                        } else {
+                                            let all_s2 = true
+                                            for _ in 0..8 {
+                                                let o: Option<str> =
+                                                    try fetch_ok_reply(port, "s2")
+                                                let rep = o ?? ""
+                                                if !rep.ends_with("s2") { all_s2 = false }
+                                            }
+                                            let _ = try std.sys.Net.send(held, "ok")
+                                            let o1: Option<str> =
+                                                try read_reply_bounded(held, "\r\n\r\ns1")
+                                            let r1 = o1 ?? ""
+                                            if !all_s2 { "missed-s2" }
+                                            else if !r1.ends_with("s1") { "r1:${r1}" }
+                                            else { "ok" }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+                let so1 = provide { Exchange.TaggedDrain("s1") } {
+                    let r: Option<()> = try s1.run()
+                    r is .Some
+                }
+                let so2 = match std.tasks.Task.join<bool, std.tasks.NoError>(move tb) {
+                    .Ok(v) => v,
+                    .Err => false,
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                (so1, so2, co)
+            }
+            assert so1
+            assert so2
+            assert co_rp == "ok"
+            assert DrainSpy.snapshot().shutdowns == 0
+        }
+    }
+}
+
+test "serve_with and serve_exchange close owned listeners when drain begins" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None,
+        DrainSpy.Memory, DrainStopGate.Memory,
+    } {
+        provide { DrainSpyNet } {
+            // 1. serve_exchange
+            DrainSpy.reset()
+            DrainStopGate.reset()
+            let opts = ServeOptions { tick_ms: .Some(5), drain_ms: 15_000 }
+            let (so_ex, co_ex) = scope {
+                let tc = fork {
+                    let port = wait_listen_port()
+                    if port == 0 {
+                        DrainStopGate.arm()
+                        "no-port"
+                    } else {
+                        DrainSpy.watch(DrainSpy.snapshot().last_fd)
+                        let held_opt: Option<std.os.Fd> = try open_held_post(port)
+                        match move held_opt {
+                            .None => { DrainStopGate.arm(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                DrainStopGate.arm()
+                                if !wait_drain_closes(1) { "not-closed" }
+                                else if !connect_is_refused(port) { "not-refused" }
+                                else if (try std.sys.Net.send(held, "ok")) is .Err { "send-err" }
+                                else {
+                                    let o: Option<str> = try read_reply_bounded(held, "\r\n\r\nex-ok")
+                                    let rep = o ?? ""
+                                    if !rep.ends_with("ex-ok") { "rep:${rep}" } else { "ok" }
+                                }
+                            },
+                        }
+                    }
+                }
+                let so = provide { Exchange.TaggedDrain("ex-ok"), Ticker.DrainGate } {
+                    let r: Option<()> = try serve_exchange(0, opts)
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                (so, co)
+            }
+            assert so_ex
+            assert co_ex == "ok"
+            assert DrainSpy.snapshot().shutdowns == 0
+
+            // 2. serve_with
+            DrainSpy.reset()
+            DrainStopGate.reset()
+            let (so_app, co_app) = scope {
+                let tc = fork {
+                    let port = wait_listen_port()
+                    if port == 0 {
+                        DrainStopGate.arm()
+                        "no-port"
+                    } else {
+                        DrainSpy.watch(DrainSpy.snapshot().last_fd)
+                        let held_opt: Option<std.os.Fd> = try open_held_post(port)
+                        match move held_opt {
+                            .None => { DrainStopGate.arm(); "hold-err" },
+                            .Some(held) => {
+                                defer std.sys.Net.close_quiet(move held)
+                                DrainStopGate.arm()
+                                if !wait_drain_closes(1) { "not-closed" }
+                                else if !connect_is_refused(port) { "not-refused" }
+                                else if (try std.sys.Net.send(held, "ok")) is .Err { "send-err" }
+                                else {
+                                    let o: Option<str> = try read_reply_bounded(held, "\r\n\r\napp-ok")
+                                    let rep = o ?? ""
+                                    if !rep.ends_with("app-ok") { "rep:${rep}" } else { "ok" }
+                                }
+                            },
+                        }
+                    }
+                }
+                let so = provide { App.TaggedDrain } {
+                    let r: Option<()> = try serve_with(0, opts, { _ =>
+                        if DrainStopGate.armed() { .Stop } else { .Continue }
+                    })
+                    r is .Some
+                }
+                let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+                    .Ok(v) => v,
+                    .Err => "join",
+                }
+                (so, co)
+            }
+            assert so_app
+            assert co_app == "ok"
+            assert DrainSpy.snapshot().shutdowns == 0
+        }
+    }
+}
+
+@derive(Copy)
+priv enum HeadLimitCase {
+    Default,
+    WideHead,
+    ManyHeaders,
+}
+
+priv const HEAD_LIMIT_COOKIE_XS: u64 = 12_000
+
+priv fn head_limit_cookie_value() -> str {
+    "a=${std.text.repeat("x", HEAD_LIMIT_COOKIE_XS)}"
+}
+
+priv fn head_limit_reply(req: Request) -> Response {
+    let cookie = match req.header("cookie") {
+        .Some(v) => if v == head_limit_cookie_value() { "exact" } else { "bad:${v.len()}" },
+        .None => "absent",
+    }
+    let last = req.header("x-h-31") ?? "-"
+    Response.text(200, "cookie=${cookie};last=${last}")
+}
+
+priv layer Exchange.HeadLimitEcho: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/ok", 1)?
+    }
+
+    fn handle(_meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
+        .Reply(head_limit_reply(req))
+    }
+}
+
+priv layer App.HeadLimitEcho: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/ok", 1)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        head_limit_reply(req)
+    }
+}
+
+priv fn head_limit_config(case: HeadLimitCase) -> Config {
+    match case {
+        .Default => Config {},
+        .WideHead => Config { max_head: 16_384 },
+        .ManyHeaders => Config { max_headers: 40 },
+    }
+}
+
+priv fn head_limit_cookie_req() -> std.bytes.Bytes {
+    let val = head_limit_cookie_value()
+    let buf = std.bytes.Bytes.with_capacity(val.len() + 64)
+    buf.push_str("GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\nCookie: ")
+    buf.push_str(val)
+    buf.push_str("\r\n\r\n")
+    move buf
+}
+
+/// Builds a `GET /ok` with `Host`, `Connection: close`, and `extra` `X-H-*` fields (`extra + 2` total).
+priv fn head_limit_many_req(extra: u64) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(64 + extra * 16)
+    buf.push_str("GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n")
+    for i in 1..=extra {
+        buf.push_str("X-H-${i}: v${i}\r\n")
+    }
+    buf.push_str("\r\n")
+    move buf
+}
+
+priv fn head_limit_expect(
+    port: u16,
+    raw: [u8],
+    want_body: Option<str>,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match want_body {
+        .Some(body) => {
+            let tail = "\r\n\r\n${body}"
+            let rep = (try fetch_reply_bounded(port, raw, tail)).ok() ?? ""
+            rep.starts_with("HTTP/1.1 200 ")
+                && rep.contains("\r\nContent-Length: ${body.len()}\r\n")
+                && rep.ends_with(tail)
+        }
+        .None => {
+            let rep = (try fetch_reply_bounded(port, raw, "\r\n\r\n")).ok() ?? ""
+            rep.starts_with("HTTP/1.1 431 ")
+        }
+    }
+}
+
+priv fn head_limit_probe(port: u16, case: HeadLimitCase) -> str needs { std.sys.Net, std.sys.Clock } {
+    let cookie = head_limit_cookie_req()
+    let many33 = head_limit_many_req(31)
+    let want_cookie: Option<str> = if case is .WideHead { .Some("cookie=exact;last=-") } else { .None }
+    let want_many: Option<str> = if case is .ManyHeaders { .Some("cookie=absent;last=v31") } else { .None }
+    if !head_limit_expect(port, cookie.view_of(), want_cookie) { return "cookie" }
+    if !head_limit_expect(port, many33.view_of(), want_many) { return "many33" }
+    if case is .Default {
+        let many32 = head_limit_many_req(30)
+        if !head_limit_expect(port, many32.view_of(), .Some("cookie=absent;last=-")) { return "many32" }
+    }
+    "ok"
+}
+
+priv fn run_bound_head_limits(
+    case: HeadLimitCase,
+) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, WorkerLane, PipeLane, SseHub } fails { std.sys.IoError } {
+    let (srv, handle) = BoundServer.bind(ServerConfig {
+        config: head_limit_config(case),
+        drain_ms: 2_000,
+    })?
+    defer handle.release()
+    let port = srv.port()
+    let hc = handle.share()
+    defer hc.release()
+    scope {
+        let tc = fork {
+            defer hc.shutdown()
+            if !wait_server_ready(hc) { "not-ready" } else { head_limit_probe(port, case) }
+        }
+        let so = provide { Exchange.HeadLimitEcho, Ticker.None } {
+            let r: Option<()> = try srv.run()
+            r is .Some
+        }
+        let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+            .Ok(v) => v,
+            .Err => "join",
+        }
+        if !so { "srv-err" } else { co }
+    }
+}
+
+priv fn run_serve_with_head_limits(
+    case: HeadLimitCase,
+) -> str needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, DrainSpy, DrainStopGate } {
+    DrainSpy.reset()
+    DrainStopGate.reset()
+    let opts = ServeOptions {
+        config: head_limit_config(case),
+        tick_ms: .Some(5),
+        drain_ms: 2_000,
+    }
+    scope {
+        let tc = fork {
+            defer DrainStopGate.arm()
+            let port = wait_listen_port()
+            if port == 0 { "no-port" } else { head_limit_probe(port, case) }
+        }
+        let so = provide { App.HeadLimitEcho } {
+            let r: Option<()> = try serve_with(0, opts, { _ =>
+                if DrainStopGate.armed() { .Stop } else { .Continue }
+            })
+            r is .Some
+        }
+        let co = match std.tasks.Task.join<str, std.tasks.NoError>(move tc) {
+            .Ok(v) => v,
+            .Err => "join",
+        }
+        if !so { "srv-err" } else { co }
+    }
+}
+
+test "BoundServer and serve_with enforce Config max_head and max_headers independently" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        WorkerLane.None, PipeLane.None, SseHub.None,
+        DrainSpy.Memory, DrainStopGate.Memory,
+    } {
+        provide { DrainSpyNet } {
+            // Host-backed Net (io_uring on Linux when available, Poll elsewhere).
+            for case in [HeadLimitCase.Default, .WideHead, .ManyHeaders] {
+                assert run_bound_head_limits(case)? == "ok"
+                assert run_serve_with_head_limits(case) == "ok"
+            }
+            // Force the Poll Reactor path even on Linux hosts with io_uring.
+            provide { ScPollNet } {
+                for case in [HeadLimitCase.Default, .WideHead, .ManyHeaders] {
+                    assert run_bound_head_limits(case)? == "ok"
+                    assert run_serve_with_head_limits(case) == "ok"
+                }
+            }
+        }
+    }
+}

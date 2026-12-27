@@ -1,0 +1,1115 @@
+/// `QueryCmd` and the rendering K2's `show`, `map` and `lint --dead` share: caller and
+/// dead-definition reports, signature and doc extraction, and the `map --sig` index.
+namespace blood.drive;
+
+/// Whether `blood callers` returns direct callers only or the full transitive caller cone.
+@derive(Copy)
+pub enum CallersScope { Direct, All }
+
+/// Which edges `blood callers --kind` keeps, read from the `Dir`'s slot uses.
+@derive(Copy)
+pub enum CallersKind {
+    All
+    /// Calls it, directly or as a dot call.
+    Calls
+    /// Names it in a signature or header, or uses a type without calling it (impls excluded).
+    Types
+    /// Uses a trait or service outside an impl.
+    Traits
+    /// Impls naming it.
+    Impls
+}
+
+pub fn callers_kind_of(word: str) -> Option<CallersKind> {
+    match word {
+        "all" => Option<CallersKind>.Some(CallersKind.All)
+        "calls" => Option<CallersKind>.Some(CallersKind.Calls)
+        "types" => Option<CallersKind>.Some(CallersKind.Types)
+        "traits" => Option<CallersKind>.Some(CallersKind.Traits)
+        "impls" => Option<CallersKind>.Some(CallersKind.Impls)
+        _ => Option<CallersKind>.None
+    }
+}
+
+priv fn callers_kind_word(k: CallersKind) -> str {
+    match k { CallersKind.All => "all", CallersKind.Calls => "calls", CallersKind.Types => "types", CallersKind.Traits => "traits", CallersKind.Impls => "impls" }
+}
+
+/// Validated query subcommand dispatched from `cli.blood`.
+pub enum QueryCmd {
+    Map { req: MapRequest }
+    Defs { patterns: Vec<str>, paths: Vec<str>, files: Vec<str> = [], kind: str, format: DefsFormat = DefsFormat.Signatures, all: bool = false, docs: bool = false }
+}
+
+/// One definition referencing the queried target.
+@derive(std.Json)
+pub struct CallerHit {
+    name: str
+    binding: str
+    kind: str
+    file: str
+    line: u64
+    depth: u32
+}
+
+/// Structured result of `blood callers`.
+pub struct CallersReport {
+    target: str
+    binding: str
+    scope: CallersScope
+    kind: CallersKind
+    callers: Vec<CallerHit>
+}
+
+/// One dead or test-only definition reported by `blood dead`.
+@derive(std.Json)
+pub struct DeadItem {
+    name: str
+    binding: str
+    kind: str
+    file: str
+    line: u64
+    lines: u64
+    /// Other definitions in this same report that reference it: delete the batch together.
+    sharers: u64
+}
+
+/// Structured result of `blood dead`.
+pub struct DeadReport {
+    paths: Vec<str>
+    dead: Vec<DeadItem>
+    dead_lines: u64
+    test_only: Vec<DeadItem>
+    test_only_lines: u64
+    excluded: Vec<str>
+}
+
+pub fn q_path_matches(file: str, filters: Vec<str>) -> bool {
+    if filters.len() == 0 { return true }
+    let norm_file = cli_path_key(file)
+    if norm_file == "" { return false }
+    for f in filters {
+        let k = cli_path_key(f)
+        if k == "." || k == "" || norm_file == k || norm_file.starts_with("$k/") { break true }
+        if k.contains("*") && blood.drive_core.manifest_glob(k, norm_file) { break true }
+    } else { false }
+}
+
+@derive(std.Json)
+priv struct CallersJson { priv target: str, priv binding: str, priv mode: str, priv edges: str, priv count: u64, priv callers: Vec<CallerHit> }
+@derive(std.Json)
+priv struct CallersManyJson {
+    priv ok: bool
+    priv count: u64
+    priv items: Vec<CallersJson>
+    @std.Json(omit_empty: true) priv missing: Vec<str> = []
+}
+@derive(std.Json)
+priv struct DeadJson { priv paths: Vec<str>, priv dead_count: u64, priv dead_lines: u64, priv test_only_count: u64, priv test_only_lines: u64, priv excluded: Vec<str>, priv dead: Vec<DeadItem>, priv test_only: Vec<DeadItem> }
+
+priv fn q_pad10(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    if s.len() < 10 {
+        for _ in 0..(10 - s.len()) { out.push("0") }
+    }
+    out.push(s)
+    out
+}
+
+pub fn q_tag_name(tag: Option<blood.codec.DefTag>) -> str {
+    match tag {
+        Option.Some(blood.codec.DefTag.Fn) => "fn"
+        Option.Some(blood.codec.DefTag.Struct) => "struct"
+        Option.Some(blood.codec.DefTag.Enum) => "enum"
+        Option.Some(blood.codec.DefTag.Const) => "const"
+        Option.Some(blood.codec.DefTag.Test) => "test"
+        Option.Some(blood.codec.DefTag.Service) => "service"
+        Option.Some(blood.codec.DefTag.Layer) => "layer"
+        Option.Some(blood.codec.DefTag.Refined) => "refined"
+        Option.Some(blood.codec.DefTag.Trait) => "trait"
+        Option.Some(blood.codec.DefTag.Impl) => "impl"
+        Option.Some(blood.codec.DefTag.Bundle) => "bundle"
+        Option.None => "def"
+    }
+}
+
+fn q_is_test_file(path: str) -> bool {
+    test_file_path(path)
+}
+
+/// Whether `file` names a definition mounted from the external read-only `std-store` rather
+/// than a file of the user's own checkout. A standalone project's store backs onto `std-store`,
+/// whose rows are named `std/...`.
+priv fn q_is_std_store_path(file: str) -> bool {
+    file == "std" || file.starts_with("std/")
+}
+
+/// Whether `blood dead` / `blood map` should leave mounted `std-store` definitions out of the
+/// report: only when the store backs onto that external read-only store and no requested path
+/// names `std` (or `.`, which asks for everything). A checkout of this repository holds `std/`
+/// itself and has no backing, so its reports keep the standard library.
+priv fn q_hides_std_store(backed: bool, filters: Vec<str>) -> bool {
+    if !backed { return false }
+    for f in filters {
+        if f == "." || f == "" || f == "std" || f.starts_with("std/") { return false }
+    }
+    true
+}
+
+/// ASCII case-insensitive `prefix` matches `text` up to a following `.` boundary
+/// (`app.tasks` matches `app.tasks.Task`, never `app.tasks_extra`).
+priv fn q_prefix_dot_ci(prefix: str, text: str) -> bool {
+    if prefix.len() == 0 || text.len() <= prefix.len() { return false }
+    if text.byte(prefix.len()) != '.' { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(prefix.byte(i)) != std.text.ascii_lower(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether a definition-name pattern list asks for the mounted std library (`std`, `std.*`,
+/// `std.text.*`, `std/...`), so a `map --sig` over it keeps the std rows the default map hides.
+priv fn q_patterns_name_std(patterns: Vec<str>) -> bool {
+    for p in patterns {
+        let norm = normalize_raw_ident_path(p)
+        if q_glob_ci("std", norm) || q_prefix_dot_ci("std", norm) { return true }
+        if p.len() > 3 && p.byte(3) == '/' && qv2_std_at_ascii_ci(p, 0u64) { return true }
+    }
+    false
+}
+
+/// The default program entry `blood dead` walks from: the one the `blood` binary is built
+/// from (`blood build blood.drive.main`). A definition is a program root because a build starts
+/// there, never because its name ends in `main`: an island behind `serve_main` is dead until
+/// something can start it. `--entry` roots another program
+/// (one-way plan G2).
+pub const DEAD_PROGRAM_ENTRY: str = "blood.drive.main"
+
+priv fn q_implicit_roots() -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    for nm in blood.link.rt_roots() { let _ = out.insert(nm.clone()) }
+    for nm in blood.link.rt_print_roots() { let _ = out.insert(nm.clone()) }
+    for nm in blood.link.RT_PROP_HELPERS { let _ = out.insert(nm.clone()) }
+    for nm in blood.resolve.implicit_std_names() { let _ = out.insert(nm.clone()) }
+    for nm in blood.resolve.quote_std_names() { let _ = out.insert(nm.clone()) }
+    let _ = out.insert("std.test.RecordAsserts")
+    out
+}
+
+/// Extract the type slug after `"_for_"` from a trait impl's leaf name (e.g. `Pack_for_Query` -> `"Query"`).
+priv fn q_impl_for_slug(leaf: str) -> Option<str> {
+    let .Ok(i) = try std.text.find(leaf, "_for_") else { return .None }
+    .Some(leaf[(i + 5)..leaf.len()].clone())
+}
+
+/// Match `slug` (after `"_for_"` in an impl marker, e.g. `a_Table`, `Vec_u64`, `LiveBox`) against
+/// a candidate subject display name `disp` (e.g. `ixq.a.Table`, `std.Vec`, `app.LiveBox`).
+/// Returns the longest dotted suffix of `disp` (with `.` mapped to `_`) matching `slug` or a
+/// `_`-bounded prefix of `slug`, or `0` when none matches.
+priv fn q_slug_match_score(slug: str, disp: str) -> u64 {
+    loop (pos: u64 = 0) {
+        if pos >= disp.len() { break 0 }
+        let slen = disp.len() - pos
+        if slen <= slug.len() && (slen == slug.len() || slug.byte(slen) == '_') {
+            let eq: bool = for j in 0..slen {
+                let dc = disp.byte(pos + j)
+                let want: u8 = if dc == '.' { '_' } else { dc }
+                if slug.byte(j) != want { break false }
+            } else { true }
+            if eq { break slen }
+        }
+        let next = for k in pos..disp.len() {
+            if disp.byte(k) == '.' { break k + 1 }
+        } else { disp.len() }
+        continue(next)
+    }
+}
+
+priv fn q_sort_caller_hits(hits: Vec<CallerHit>, scope: CallersScope) -> Vec<CallerHit> {
+    if hits.len() <= 1 { return hits.clone() }
+    let keys: Vec<str> = match scope {
+        CallersScope.Direct => ["${h.file}\t${q_pad10(h.line)}\t${h.name}" for h in hits]
+        CallersScope.All => ["${q_pad10(h.depth.to_u64())}\t${h.file}\t${q_pad10(h.line)}\t${h.name}" for h in hits]
+    }
+    let ord = blood.sort_order<str>(keys)
+    [hits[i].clone() for i in ord]
+}
+
+priv fn q_sort_dead_items(items: Vec<DeadItem>) -> Vec<DeadItem> {
+    if items.len() <= 1 { return items.clone() }
+    let keys: Vec<str> = ["${it.file}\t${q_pad10(it.line)}\t${it.name}" for it in items]
+    let ord = blood.sort_order<str>(keys)
+    [items[i].clone() for i in ord]
+}
+
+/// Excluded categories reported by `blood dead` for transparency.
+priv fn q_dead_exclusions(roots: Vec<str>) -> Vec<str> {
+    [
+        "tests (DefTag.Test: test-runner roots; used to classify test-only definitions)",
+        "benchmarks (public bench_* entry points matching blood bench discovery; test-file benchmarks classify test-only definitions)",
+        "trait impls (DefTag.Impl: selected implicitly by trait dispatch)",
+        "entry points (program roots: ${std.text.join(roots, ", ")})",
+        "compiler/runtime/std implicit hooks (blood.link.rt_roots, rt_print_roots, RT_PROP_HELPERS, blood.resolve.implicit_std_names, quote_std_names, std.test.RecordAsserts)",
+        "test-file helpers called by tests (definitions in *_tests.blood / *_test.blood / *_spec.blood / tests.blood / */tests/*)"
+    ]
+}
+
+/// ` [N dead use it]` when N other definitions in the same report reference the item, which a
+/// subset delete would break `blood check` on.
+priv fn q_shared_note(sharers: u64) -> str {
+    if sharers == 0 { "" } else { " [${sharers} dead use it]" }
+}
+
+priv fn q_format_loc(file: str, line: u64) -> str {
+    if file == "" { "<store>" } else if line > 0 { "$file:$line" } else { file.clone() }
+}
+
+/// Render `CallersReport` in human text or structured JSON.
+pub fn render_callers(rep: CallersReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => {
+            let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_callers_doc(rep)) } else { .None }
+            if rep.callers.len() == 0 {
+                return blood.diag.Rendered { text: "callers of ${rep.target}: none\n", code: 0, doc }
+            }
+            let out = "callers of ${rep.target} (${rep.callers.len()} ${callers_scope_label(rep)}):\n"
+            for h in rep.callers {
+                let loc = q_format_loc(h.file, h.line)
+                if rep.scope is CallersScope.All {
+                    out.push("  ${h.name}  $loc (depth ${h.depth})\n")
+                } else {
+                    out.push("  ${h.name}  $loc\n")
+                }
+            }
+            blood.diag.Rendered { text: out, code: 0, doc }
+        }
+        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(callers_json(rep), 0)
+    }
+}
+
+priv fn callers_scope_label(rep: CallersReport) -> str {
+    let scope_label = match rep.scope { .Direct => "direct", .All => "transitive" }
+    let edges = if rep.kind is .All { "" } else { ", ${callers_kind_word(rep.kind)}" }
+    "$scope_label$edges"
+}
+
+priv fn callers_json(rep: CallersReport) -> CallersJson {
+    let mode: str = match rep.scope { CallersScope.Direct => "direct", CallersScope.All => "all" }
+    CallersJson { target: rep.target.clone(), binding: rep.binding.clone(), mode, edges: callers_kind_word(rep.kind), count: rep.callers.len(), callers: rep.callers.clone() }
+}
+
+/// Several `show --callers` targets answered from one use graph: each report in the order asked,
+/// a blank line apart, then each miss's own line. Any miss exits 2 while the found reports still
+/// print, as multi-target `show` does; JSON lists the reports under `items` and the misses under
+/// `missing`.
+pub fn render_callers_many(reps: Vec<CallersReport>, missing: Vec<str>, notes: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let code: u8 = if missing.len() == 0 { 0u8 } else { 2u8 }
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(CallersManyJson { ok: code == 0u8, count: reps.len(), items: [callers_json(r) for r in reps], missing: missing.clone() }, code)
+    }
+    let text = ""
+    for i in 0..reps.len() {
+        if i > 0 { text.push("\n") }
+        text.push(render_callers(reps[i], .Compact).text)
+    }
+    text.push(notes)
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 { .Some(build_callers_many_doc(reps, notes)) } else { .None }
+    blood.diag.Rendered { text, code, doc }
+}
+
+/// Render `DeadReport` in human text or structured JSON.
+pub fn render_dead(rep: DeadReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => {
+            let out = ""
+            if rep.dead.len() == 0 {
+                out.push("dead: none (0 definitions, 0 lines)\n")
+            } else {
+                out.push("dead (${rep.dead.len()} definitions, ${rep.dead_lines} lines):\n")
+                for it in rep.dead {
+                    out.push("  ${it.name}  ${q_format_loc(it.file, it.line)} (${it.lines} lines)${q_shared_note(it.sharers)}\n")
+                }
+                let any_shared = for it in rep.dead { if it.sharers > 0 { break true } } else { false }
+                if any_shared { out.push("  ([N dead use it] marks an item other dead definitions here reference: delete them together)\n") }
+            }
+            if rep.test_only.len() > 0 {
+                out.push("only tests use it (${rep.test_only.len()} definitions, ${rep.test_only_lines} lines):\n")
+                for it in rep.test_only {
+                    out.push("  ${it.name}  ${q_format_loc(it.file, it.line)} (${it.lines} lines)\n")
+                }
+            }
+            out.push("total: ${rep.dead.len()} dead (${rep.dead_lines} lines), ${rep.test_only.len()} only tests use it (${rep.test_only_lines} lines)\n")
+            blood.diag.Rendered { text: out, code: 0u8 }
+        }
+        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(DeadJson { paths: rep.paths.clone(), dead_count: rep.dead.len(), dead_lines: rep.dead_lines, test_only_count: rep.test_only.len(), test_only_lines: rep.test_only_lines, excluded: rep.excluded.clone(), dead: rep.dead.clone(), test_only: rep.test_only.clone() }, 0)
+    }
+}
+
+/// One expanded `@derive`-generated impl formatted as Blood source.
+@derive(std.Json)
+pub struct ExpandedImplItem {
+    name: str
+    binding: str
+    source: str
+    error: Option<str> = Option<str>.None
+}
+
+/// Structured result of `show_expanded_def` (ready for `blood show --expanded NAME`).
+pub struct ExpandedDefReport {
+    target: str
+    binding: str
+    items: Vec<ExpandedImplItem>
+}
+
+@derive(std.Json)
+priv struct ExpandedDefJson {
+    priv target: str
+    priv binding: str
+    priv count: u64
+    priv items: Vec<ExpandedImplItem>
+}
+
+priv fn expanded_def_json(rep: ExpandedDefReport) -> ExpandedDefJson {
+    ExpandedDefJson {
+        target: rep.target.clone(),
+        binding: rep.binding.clone(),
+        count: rep.items.len(),
+        items: rep.items.clone(),
+    }
+}
+
+priv fn expanded_def_has_error(rep: ExpandedDefReport) -> bool {
+    for it in rep.items {
+        if it.error is .Some(_) { break true }
+    } else { false }
+}
+
+/// Render an `ExpandedDefReport` in human Blood source or structured JSON (ready for `blood show --expanded`).
+pub fn render_expanded_def(rep: ExpandedDefReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let code: u8 = if expanded_def_has_error(rep) { 1 } else { 0 }
+    match fmt {
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => {
+            let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 { .Some(build_expanded_def_doc(rep)) } else { .None }
+            if rep.items.len() == 0 {
+                return blood.diag.Rendered { text: "${rep.target}: no @derive expansions\n", code: 0, doc }
+            }
+            let out = ""
+            for i in 0..rep.items.len() {
+                if i > 0 { out.push("
+") }
+                let it = rep.items[i]
+                match it.error {
+                    Option.Some(err) => out.push("// @derive ${it.name}: error: $err
+")
+                    Option.None => {
+                        out.push("// @derive ${it.name}
+")
+                        out.push(it.source)
+                        if it.source.len() > 0 && it.source.byte(it.source.len() - 1) != '\n' { out.push("
+") }
+                    }
+                }
+            }
+            blood.diag.Rendered { text: out, code, doc }
+        }
+        .Json => blood.diag.Rendered.json(expanded_def_json(rep), code)
+    }
+}
+
+/// ASCII case-insensitive `*` glob match (so `std.vec.*` finds `std.Vec.*`).
+pub fn q_glob_ci(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    loop (pi: u64 = 0, ti: u64 = 0, star: u64 = pn + 1, match_at: u64 = 0) {
+        if ti == tn {
+            break loop (k: u64 = pi) {
+                if k == pn { break true }
+                if pat.byte(k) == '*' { continue(k + 1) } else { break false }
+            }
+        }
+        if pi < pn && pat.byte(pi) == '*' {
+            continue(pi + 1, ti, pi, ti)
+        } else if pi < pn && std.text.ascii_lower(pat.byte(pi)) == std.text.ascii_lower(text.byte(ti)) {
+            continue(pi + 1, ti + 1, star, match_at)
+        } else if star <= pn {
+            continue(star + 1, match_at + 1, star, match_at + 1)
+        } else {
+            break false
+        }
+    }
+}
+
+priv fn sig_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn sig_is_ident(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn sig_is_path_byte(b: u8) -> bool { sig_is_ident(b) || b == '.' }
+
+priv fn sig_skip_block_comment(s: str, start: u64) -> u64 {
+    let i = start + 2
+    let depth: u64 = 1
+    while i + 1 < s.len() && depth > 0 {
+        if s.byte(i) == '/' && s.byte(i + 1) == '*' { depth = depth + 1; i = i + 2 }
+        else if s.byte(i) == '*' && s.byte(i + 1) == '/' { depth = depth - 1; i = i + 2 }
+        else { i = i + 1 }
+    }
+    i
+}
+
+priv fn sig_skip_line_comment(s: str, start: u64) -> u64 {
+    let i = start + 2
+    while i < s.len() && s.byte(i) != '\n' { i = i + 1 }
+    i
+}
+
+priv fn sig_word_eq(s: str, lo: u64, hi: u64, word: str) -> bool {
+    if hi - lo != word.len() { return false }
+    for k in 0..word.len() {
+        if s.byte(lo + k) != word.byte(k) { return false }
+    }
+    true
+}
+
+/// Skip an attribute starting at `@`, including a balanced `(...)` argument list while honoring
+/// comments, raw strings, and quoted literals.
+priv fn sig_skip_attr(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start + 1u64
+    while i < n && sig_is_path_byte(s.byte(i)) { i += 1u64 }
+    if i < n && s.byte(i) == '(' {
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < n && depth > 0u64 {
+            let c = s.byte(i)
+            if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' { i = sig_skip_line_comment(s, i) }
+            else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' { i = sig_skip_block_comment(s, i) }
+            else if c == 'r' && (i == 0 || !blood.lex_word_byte(s.byte(i - 1)))
+                && raw_ident_seg_end(s, i) is .Some(next)
+            {
+                i = next
+            } else if (try { blood.literal_scan_end(s, i)? } catch {
+                blood.Rejected => return n
+            }) is .Some(next) {
+                i = next
+            }
+            else if c == '(' { depth += 1u64; i += 1u64 }
+            else if c == ')' { depth -= 1u64; i += 1u64 }
+            else { i += 1u64 }
+        }
+    }
+    i
+}
+
+priv fn sig_scan_header_preamble(s: str, collect_docs: bool, mut parts: Vec<str>) -> u64 {
+    let i: u64 = 0u64
+    let n = s.len()
+    let started = false
+    let blank_line = true
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' {
+            if collect_docs && blank_line && started { break }
+            blank_line = true
+            i += 1u64
+            continue
+        }
+        if sig_is_space(b) { i += 1u64; continue }
+        if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+            let end = sig_skip_line_comment(s, i)
+            if collect_docs {
+                if blank_line && i + 2u64 < n && s.byte(i + 2u64) == '/' {
+                    let body = s[i + 3u64..end].trim()
+                    if body == "" {
+                        if started { break }
+                    } else {
+                        started = true
+                        parts.push(body.clone())
+                    }
+                } else if started && blank_line {
+                    break
+                }
+            }
+            blank_line = false
+            i = end
+            continue
+        }
+        if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            if collect_docs && started && blank_line { break }
+            i = sig_skip_block_comment(s, i)
+            blank_line = false
+            continue
+        }
+        if b == '@' {
+            i = sig_skip_attr(s, i)
+            blank_line = false
+            continue
+        }
+        if sig_is_ident(b) {
+            let end = i
+            while end < n && sig_is_ident(s.byte(end)) { end += 1u64 }
+            if (sig_word_eq(s, i, end, "namespace") || sig_word_eq(s, i, end, "use"))
+                && end < n && sig_is_space(s.byte(end))
+            {
+                if collect_docs && started { break }
+                i = end
+                while i < n && s.byte(i) != ';' && s.byte(i) != '\n' { i += 1u64 }
+                if i < n && s.byte(i) == ';' { i += 1u64 }
+                blank_line = false
+                continue
+            }
+        }
+        break
+    }
+    i
+}
+
+priv fn sig_is_modifier(s: str, lo: u64, hi: u64) -> bool {
+    sig_word_eq(s, lo, hi, "priv")
+        || sig_word_eq(s, lo, hi, "copy")
+        || sig_word_eq(s, lo, hi, "linear")
+        || sig_word_eq(s, lo, hi, "extern")
+        || sig_word_eq(s, lo, hi, "shareable")
+        || sig_word_eq(s, lo, hi, "unsafe")
+}
+
+priv fn sig_is_item_kw(s: str, lo: u64, hi: u64) -> bool {
+    sig_word_eq(s, lo, hi, "fn")
+        || sig_word_eq(s, lo, hi, "struct")
+        || sig_word_eq(s, lo, hi, "enum")
+        || sig_word_eq(s, lo, hi, "trait")
+        || sig_word_eq(s, lo, hi, "service")
+        || sig_word_eq(s, lo, hi, "const")
+        || sig_word_eq(s, lo, hi, "type")
+        || sig_word_eq(s, lo, hi, "layer")
+}
+
+priv fn sig_qualify_name(header: str, display_name: str) -> str {
+    if display_name == "" { return header.clone() }
+    let n = header.len
+    let i: u64 = 0
+    while i < n {
+        while i < n && header.byte(i) == ' ' { i = i + 1 }
+        let lo = i
+        while i < n && sig_is_ident(header.byte(i)) { i = i + 1 }
+        if i == lo { return header.clone() }
+        if sig_is_modifier(header, lo, i) { continue }
+        if !sig_is_item_kw(header, lo, i) { return header.clone() }
+        while i < n && header.byte(i) == ' ' { i = i + 1 }
+        let name_lo = i
+        while i < n && sig_is_path_byte(header.byte(i)) { i = i + 1 }
+        if i == name_lo { return header.clone() }
+        let short_id = header[name_lo..i]
+        if short_id != display_name && display_name.ends_with(".$short_id") {
+            return "${header[0u64..name_lo]}$display_name${header[i..n]}"
+        }
+        return header.clone()
+    }
+    header.clone()
+}
+
+/// How `extract_def_sig_with` qualifies the target type after `for` in an `impl` header.
+priv enum ImplTarget {
+    /// Prefix an unqualified uppercase nominal target with `display_name`'s namespace.
+    FromDisplay
+    /// Use this caller-resolved canonical target display name.
+    Resolved { name: str }
+    /// Leave the target type as written (non-nominal: scalar, slice, tuple, or type param).
+    Unqualified
+}
+
+/// Whether a lexed token can form a segment of a dotted identifier path.
+priv fn sig_tok_is_path_seg(kind: blood.Tok) -> bool {
+    blood.wordlike(kind) && !(kind is .Number)
+}
+
+/// Append one header token, stripping a redundant `r#` prefix according to
+/// `blood.print.escape_path` while preserving raw-identifier tags on adjacent quoted literals.
+priv fn sig_push_token(
+    mut out: str,
+    source: str,
+    tokens: [blood.LexToken],
+    hdr: blood.ItemHeader,
+    k: u64,
+    lo: u64,
+    hi: u64,
+) {
+    let raw = source[lo..hi]
+    let t = tokens[k]
+    if !(t.kind is .Word) || !raw.starts_with("r#") {
+        out.push(raw)
+        return
+    }
+    if k + 1 < hdr.tok_hi {
+        let nxt = tokens[k + 1]
+        if nxt.span.lo == t.span.hi && (nxt.kind is .Quoted | .Char) {
+            out.push(raw)
+            return
+        }
+    }
+    let bare = source[lo + 2..hi]
+    let is_member = k >= hdr.tok_lo + 2
+        && tokens[k - 1].kind is .Punct { p: .Dot }
+        && tokens[k - 1].span.hi == t.span.lo
+        && tokens[k - 2].span.hi == tokens[k - 1].span.lo
+        && sig_tok_is_path_seg(tokens[k - 2].kind)
+    if is_member {
+        let esc = blood.print.escape_path("a.$bare")
+        out.push(esc[2..esc.len()])
+    } else {
+        out.push(blood.print.escape_ident("$bare"))
+    }
+}
+
+/// Return a replacement `(qualified_path, next_tok, last_hi)` when `tokens[k..]` starts a nominal
+/// `impl` target path inside `for_ty` that `target` qualifies, or `.None` to emit it as written.
+priv fn sig_qualify_impl_path(
+    source: str,
+    tokens: [blood.LexToken],
+    hdr: blood.ItemHeader,
+    for_ty: blood.TextSpan,
+    k: u64,
+    display_name: str,
+    target: ImplTarget,
+) -> Option<(str, u64, u64)> {
+    if target is .Unqualified || !sig_tok_is_path_seg(tokens[k].kind) { return .None }
+    let base = hdr.base.to_u64()
+    let ft_hi = for_ty.hi.to_u64()
+    let end_k = k + 1
+    let last_hi = base + tokens[k].span.hi.to_u64()
+    let dotted = false
+    while end_k + 1 < hdr.tok_hi {
+        let dot = tokens[end_k]
+        let seg = tokens[end_k + 1]
+        let seg_hi = base + seg.span.hi.to_u64()
+        if seg_hi > ft_hi || !(dot.kind is .Punct { p: .Dot }) || !sig_tok_is_path_seg(seg.kind) {
+            break
+        }
+        dotted = true
+        last_hi = seg_hi
+        end_k += 2
+    }
+    let qualified: str = match target {
+        .Unqualified => return .None
+        .Resolved { name } => blood.print.escape_path(name)
+        .FromDisplay => {
+            if dotted { return .None }
+            let first = source[base + tokens[k].span.lo.to_u64()..last_hi]
+            let bare = if first.starts_with("r#") { first[2..first.len()] } else { first }
+            if bare.len() == 0 || bare == "Self" { return .None }
+            let b0 = bare.byte(0)
+            if !(b0 >= 'A' && b0 <= 'Z') { return .None }
+            for p in hdr.impl_params { if p == bare { return .None } }
+            let pos = std.text.rfind(display_name, ".") ?? return .None
+            if pos == 0 { return .None }
+            blood.print.escape_path("${display_name[0..pos]}.$bare")
+        }
+    }
+    .Some((qualified, end_k, last_hi))
+}
+
+/// Compact `tokens[hdr.tok_lo..hdr.tok_hi]` into one space-separated header string, preserving
+/// literal tokens verbatim, stripping redundant `r#` prefixes, and qualifying `impl` targets.
+priv fn sig_compact_header(
+    source: str,
+    tokens: [blood.LexToken],
+    hdr: blood.ItemHeader,
+    display_name: str,
+    kind: str,
+    impl_target: ImplTarget,
+) -> str {
+    let base = hdr.base.to_u64()
+    let end_byte = hdr.header_end.to_u64()
+    let out = std.text.with_capacity(end_byte - hdr.head.to_u64())
+    let prev_hi: u64 = 0
+    let emitted = false
+    let k = hdr.tok_lo
+    while k < hdr.tok_hi {
+        let sp = tokens[k].span
+        let lo = base + sp.lo.to_u64()
+        let hi = std.num.min<u64>(base + sp.hi.to_u64(), end_byte)
+        if lo >= hi { k += 1; continue }
+        if emitted && lo > prev_hi { out.push(" ") }
+        if kind == "impl" && hdr.for_ty is .Some(ft) && lo == ft.lo.to_u64()
+            && sig_qualify_impl_path(
+                source, tokens, hdr, ft, k, display_name, impl_target,
+            ) is .Some((qualified, next_k, last_hi))
+        {
+            out.push(qualified)
+            prev_hi = last_hi
+            emitted = true
+            k = next_k
+            continue
+        }
+        sig_push_token(mut out, source, tokens, hdr, k, lo, hi)
+        prev_hi = hi
+        emitted = true
+        k += 1
+    }
+    out
+}
+
+/// Extract a compact qualified signature/header from a definition's stored source text using
+/// [[blood.parse_item_header]], preserving effect/contract clauses and quoted literals verbatim
+/// while stripping docs, attributes, and item bodies. Fails closed to `"$kind $display_name"` on
+/// empty or unparseable headers.
+pub fn extract_def_sig(source: str, display_name: str, kind: str) -> str {
+    extract_def_sig_with(source, display_name, kind, .FromDisplay)
+}
+
+priv fn extract_def_sig_with(
+    source: str,
+    display_name: str,
+    kind: str,
+    impl_target: ImplTarget,
+) -> str {
+    let scratch = blood.parse_scratch_new()
+    extract_def_sig_with_scratch(source, display_name, kind, impl_target, mut scratch)
+}
+
+/// Whether `bytes[i..]` is a standalone pinned-slot short hash (`#` + 8 lowercase hex digits, as
+/// emitted by `blood.drive_core.short_hash` when printing source-less definitions).
+priv fn sig_is_short_hash(bytes: [u8], i: u64) -> bool {
+    let n = bytes.len()
+    if i + 9 > n || bytes[i] != '#' { return false }
+    if i > 0 && (blood.lex_word_byte(bytes[i - 1]) || bytes[i - 1] == '#') { return false }
+    if i + 9 < n && blood.lex_word_byte(bytes[i + 9]) { return false }
+    for k in 1..9 {
+        let c = bytes[i + k]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Replace the leading `#` of each unquoted pinned-slot short hash with `_` (same byte length, so
+/// token spans still index `source` directly), or return `.None` when none are present.
+priv fn sig_mask_pinned_hashes(source: str) -> Option<str> {
+    if !source.contains("#") { return .None }
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            i = sig_skip_line_comment(source, i)
+        } else if c == 'r' && (i == 0 || !blood.lex_word_byte(bytes[i - 1]))
+            && raw_ident_seg_end(source, i) is .Some(next)
+        {
+            i = next
+        } else if (try { blood.literal_scan_end(source, i)? } catch {
+            blood.Rejected => break
+        }) is .Some(next) {
+            i = next
+        } else if sig_is_short_hash(bytes, i) {
+            if copied == 0 { out = std.text.with_capacity(n) }
+            out.push(source[copied..i])
+            out.push("_")
+            copied = i + 1
+            i += 9
+        } else {
+            i += 1
+        }
+    }
+    if copied == 0 { return .None }
+    out.push(source[copied..n])
+    .Some(out)
+}
+
+priv fn extract_def_sig_with_scratch(
+    source: str,
+    display_name: str,
+    kind: str,
+    impl_target: ImplTarget,
+    mut scratch: blood.ParseScratch,
+) -> str {
+    if kind == "test" { return "test $display_name" }
+    let parsed: Option<blood.ItemHeader> = match blood.parse_item_header(source, mut scratch) {
+        .Some(hdr) => .Some(hdr)
+        .None => match sig_mask_pinned_hashes(source) {
+            .Some(masked) => blood.parse_item_header(masked, mut scratch)
+            .None => .None
+        }
+    }
+    let .Some(hdr) = parsed else { return "$kind $display_name" }
+    let raw = sig_compact_header(
+        source, scratch.tokens.view_of(), hdr, display_name, kind, impl_target,
+    )
+    if raw.len() == 0 { return "$kind $display_name" }
+    sig_qualify_name(raw, display_name)
+}
+
+/// Progressive-disclosure threshold for `blood map`: up to this many matches print grouped
+/// signatures with 1-line doc summaries; beyond it (unless `--all`), print a compact module/type index.
+pub const DEFS_DETAIL_CAP: u64 = 40
+
+/// Approximate byte budget for the compact `blood map` index shown when matches exceed `DEFS_DETAIL_CAP`.
+pub const DEFS_INDEX_BYTE_CAP: u64 = 1500
+
+/// Representative short names printed per module/type group in the compact `blood map` index.
+pub const DEFS_INDEX_SAMPLE_CAP: u64 = 5
+
+/// Extract the first sentence of a definition's leading `///` doc comment, or `""` if none.
+pub fn extract_def_doc_summary(source: str) -> str {
+    let parts: Vec<str> = []
+    let _ = sig_scan_header_preamble(source, true, mut parts)
+    if parts.len() == 0 { return "" }
+    let joined = std.text.join(parts, " ")
+    let n = joined.len()
+    let i: u64 = 0
+    while i < n {
+        let b = joined.byte(i)
+        if b == '.' || b == '!' || b == '?' {
+            if i + 1 == n || sig_is_space(joined.byte(i + 1)) {
+                return joined[0u64..i + 1].clone()
+            }
+        }
+        i = i + 1
+    }
+    if n <= 120u64 { return joined }
+    let cut: u64 = 120u64
+    while cut > 60u64 && joined.byte(cut) != ' ' { cut = cut - 1 }
+    if cut <= 60u64 { cut = std.text.floor_char_boundary(joined, 120u64) }
+    "${joined[0u64..cut]}..."
+}
+
+priv fn defs_last_segment(name: str) -> str {
+    let dot = try { Option<u64>.Some(std.text.rfind(name, ".")?) } catch { NotFound {} => Option<u64>.None }
+    match dot {
+        Option.Some(p) => name[p + 1..name.len()].clone()
+        Option.None => name.clone()
+    }
+}
+
+priv fn defs_is_type_segment(seg: str) -> bool {
+    if seg.len == 0 { return false }
+    let c = seg.byte(0)
+    if c >= 'A' && c <= 'Z' { return true }
+    seg == "u8" || seg == "u16" || seg == "u32" || seg == "u64"
+        || seg == "i8" || seg == "i16" || seg == "i32" || seg == "i64"
+        || seg == "f32" || seg == "f64" || seg == "bool" || seg == "str"
+}
+
+priv fn defs_is_type_tag(tag: str) -> bool {
+    tag == "struct" || tag == "enum" || tag == "refined" || tag == "trait" || tag == "service"
+}
+
+/// Split a definition name into `(owner, short_name, is_type_owner)`.
+/// Type declarations own themselves; methods/associated items belong to their parent type;
+/// free functions belong to their enclosing module namespace.
+pub fn defs_owner_of(name: str, tag: str) -> (str, str, bool) {
+    if defs_is_type_tag(tag) {
+        return (name.clone(), defs_last_segment(name), true)
+    }
+    let dot = try { Option<u64>.Some(std.text.rfind(name, ".")?) } catch { NotFound {} => Option<u64>.None }
+    match dot {
+        Option.None => ("", name.clone(), false)
+        Option.Some(p) => {
+            let parent = name[0u64..p].clone()
+            let leaf = name[p + 1..name.len()].clone()
+            let is_ty = defs_is_type_segment(defs_last_segment(parent))
+            (parent, leaf, is_ty)
+        }
+    }
+}
+
+/// Strip optional `view ` prefix and trailing `<...>` generic arguments from a type spelling.
+priv fn defs_base_type_name(ty_raw: str) -> str {
+    let t = ty_raw.trim()
+    if t.starts_with("view ") { t = t[5u64..t.len()].trim() }
+    let lt = try { Option<u64>.Some(std.text.find(t, "<")?) } catch { NotFound {} => Option<u64>.None }
+    match lt {
+        Option.Some(p) => t[0u64..p].trim().clone()
+        Option.None => t.clone()
+    }
+}
+
+/// Rewrite the first parameter of a type-owned method to concise `self` / `mut self` / `move self`
+/// when its type matches `owner` (by full path, short type name, or `Self`).
+priv fn defs_shorten_receiver(sig: str, owner: str) -> str {
+    let open = try { std.text.find(sig, "(")? } catch { NotFound {} => return sig.clone() }
+    let n = sig.len()
+    let depth: u64 = 0
+    let angle: u64 = 0
+    let end_first = n
+    let i: u64 = open + 1u64
+    while i < n {
+        let b = sig.byte(i)
+        if b == '(' || b == '[' || b == '{' { depth = depth + 1 }
+        else if b == ')' {
+            if depth == 0 && angle == 0 { end_first = i; break }
+            if depth > 0 { depth = depth - 1 }
+        } else if b == ']' || b == '}' { if depth > 0 { depth = depth - 1 } }
+        else if b == '<' { angle = angle + 1 }
+        else if b == '>' { if angle > 0 { angle = angle - 1 } }
+        else if b == ',' && depth == 0 && angle == 0 { end_first = i; break }
+        i = i + 1
+    }
+    if end_first <= open + 1 || end_first >= n { return sig.clone() }
+    let first = sig[open + 1..end_first].trim()
+    let colon = try { std.text.find(first, ":")? } catch { NotFound {} => return sig.clone() }
+    let lhs = first[0u64..colon].trim()
+    let rhs = defs_base_type_name(first[colon + 1..first.len()])
+    let short_owner = defs_last_segment(owner)
+    if rhs != "Self" && rhs != owner && rhs != short_owner { return sig.clone() }
+    let recv: str = if lhs.starts_with("mut ") { "mut self" }
+        else if lhs.starts_with("move ") { "move self" }
+        else { "self" }
+    "${sig[0u64..open + 1]}$recv${sig[end_first..n]}"
+}
+
+/// Format one signature line inside a `(file, owner)` group: drops the repeated `<owner>.` prefix,
+/// omits redundant `fn ` on type-owned methods, and shortens matching receiver parameters to
+/// `self` / `mut self` / `move self`.
+pub fn defs_compact_sig(sig: str, owner: str, is_type_owner: bool) -> str {
+    let s = sig.clone()
+    if owner != "" {
+        let pref = "$owner."
+        let hit = try { Option<u64>.Some(std.text.find(s, pref)?) } catch { NotFound {} => Option<u64>.None }
+        if hit is Option.Some(pos) {
+            s = "${s[0u64..pos]}${s[pos + pref.len..s.len]}"
+        }
+    }
+    if is_type_owner {
+        let is_fn = s.starts_with("fn ") || s.starts_with("priv fn ")
+        if s.starts_with("fn ") { s = s[3u64..s.len()].clone() }
+        else if s.starts_with("priv fn ") { s = "priv ${s[8u64..s.len]}" }
+        if is_fn { s = defs_shorten_receiver(s, owner) }
+    }
+    s
+}
+
+@derive(std.Json)
+pub struct DefListing {
+    name: str
+    kind: str
+    file: str
+    @std.Json(omit_empty: true) sig: str = ""
+    @std.Json(omit_empty: true) doc: str = ""
+}
+
+priv struct DefMatch {
+    priv row: u32
+    priv raw_name: str
+    priv name: str
+    priv tag: str
+    priv file: str
+    priv owner: str
+    priv short_name: str
+    priv is_type_owner: bool
+}
+
+priv struct DefGroup {
+    priv file: str
+    priv owner: str
+    priv is_type_owner: bool
+    priv header_sig: str
+    priv header_doc: str
+    priv items: Vec<DefListing>
+}
+
+@derive(std.Json)
+pub struct DefIndexGroup {
+    group: str
+    file: str
+    count: u64
+    samples: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DefsIndexJson {
+    truncated: bool
+    total: u64
+    groups_total: u64
+    groups: Vec<DefIndexGroup>
+    hint: str
+}
+
+priv fn defs_index_groups(matches: Vec<DefMatch>) -> Vec<DefIndexGroup> {
+    let groups: Vec<DefIndexGroup> = []
+    let keys = Map.new<str, u64>()
+    for m in matches {
+        let key = "${m.file}\n${m.owner}"
+        match keys.lookup(key) {
+            Option.Some(idx) => {
+                groups[idx].count = groups[idx].count + 1
+                if groups[idx].samples.len() < DEFS_INDEX_SAMPLE_CAP && !defs_is_type_tag(m.tag) && !groups[idx].samples.contains(m.short_name) {
+                    groups[idx].samples.push(m.short_name.clone())
+                }
+            }
+            Option.None => {
+                let idx = groups.len()
+                keys.insert(key, idx)
+                let label = if m.owner != "" { m.owner.clone() } else { m.file.clone() }
+                let sm: Vec<str> = []
+                if !defs_is_type_tag(m.tag) { sm.push(m.short_name.clone()) }
+                groups.push(DefIndexGroup { group: label, file: m.file.clone(), count: 1u64, samples: sm })
+            }
+        }
+    }
+    groups
+}
+
+priv fn defs_render_index(matches: Vec<DefMatch>) -> str {
+    let groups = defs_index_groups(matches)
+    let total = matches.len()
+    let n_groups = groups.len()
+    let hint = "showing index for $total matches across $n_groups groups; narrow by prefix/type (e.g. blood map \"pkg.Type.*\") or use blood show <sym>\n"
+    let out = ""
+    let shown: u64 = 0
+    for i in 0..n_groups {
+        let g = groups[i]
+        let unit = if g.count == 1 { "def" } else { "defs" }
+        let sample_text: str = if g.samples.len() > 0 {
+            let tail = if g.count > g.samples.len() { ", ..." } else { "" }
+            ": ${std.text.join(g.samples, ", ")}$tail"
+        } else { "" }
+        let raw = "${g.group} (${g.count} $unit, ${g.file})$sample_text"
+        let clean = k2_sanitize_terminal_text(move raw, false)
+        if shown > 0 && out.len() + clean.len() + 1u64 + hint.len() + 48u64 > DEFS_INDEX_BYTE_CAP {
+            let rem = n_groups - shown
+            out.push("... +$rem more groups\n")
+            break
+        }
+        out.push(clean)
+        out.push("\n")
+        shown = shown + 1
+    }
+    out.push(hint)
+    out
+}
+
+priv fn defs_render_index_json(matches: Vec<DefMatch>) -> blood.diag.Rendered {
+    let all_groups = defs_index_groups(matches)
+    let total = matches.len()
+    let n_groups = all_groups.len()
+    let hint = "showing index for $total matches across $n_groups groups; narrow by prefix/type or use blood show <sym>"
+    let kept: Vec<DefIndexGroup> = []
+    let approx: u64 = hint.len() + 120u64
+    for i in 0..n_groups {
+        let g = all_groups[i]
+        let g_bytes: u64 = g.group.len() + g.file.len() + 48u64
+        for sm in g.samples { g_bytes = g_bytes + sm.len() + 4u64 }
+        if kept.len() > 0 && approx + g_bytes > DEFS_INDEX_BYTE_CAP { break }
+        approx = approx + g_bytes
+        kept.push(g.clone())
+    }
+    blood.diag.Rendered.json(DefsIndexJson { truncated: true, total, groups_total: n_groups, groups: kept, hint }, 0)
+}
+
+priv fn q_file_suffix_hit(stored: str, query: str) -> bool {
+    if stored == "" || query == "" { return false }
+    if stored == query { return true }
+    let n_s = stored.len()
+    let n_q = query.len()
+    if n_s > n_q && stored.byte(n_s - n_q - 1u64) == '/' && stored[n_s - n_q..n_s] == query {
+        return true
+    }
+    if n_q > n_s && query.byte(n_q - n_s - 1u64) == '/' && query[n_q - n_s..n_q] == stored {
+        return true
+    }
+    false
+}

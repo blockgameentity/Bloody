@@ -1,0 +1,611 @@
+namespace blood;
+
+/// The closure owns parameter spans and type ids, but its body is an ordinary expression.
+/// An undelimited body inherits `constructors` from where the closure is written, so in
+/// `ensures |r| r == r { body }` the item's body brace ends the contract, not a literal.
+pub fn parse_closure(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> SurfaceExprId fails { Rejected } {
+    let lo = peek_lo(c)
+    let params: Vec<SurfaceClosureParam> = Vec.new()
+    if !eat_punct(mut c, Punct.Or) {
+        expect_punct(mut c, Punct.Pipe)?;
+        while !eat_punct(mut c, Punct.Pipe) {
+            params.push(parse_closure_param(mut c, mut tree)?)
+            parse_sep(mut c, Punct.Pipe, "comma, newline")?;
+        };
+    };
+    let ret = type_ret(mut c, mut tree)?
+    let body = parse_expr_mode(mut c, mut tree, constructors)?
+    emit_expr(mut tree, parsed_span(c, lo), move SurfaceExprKind.Closure { params, ret, body })
+}
+
+/// A closure parameter the body ignores may be written `_`, as in a pattern. It carries the empty
+/// name, which no identifier spells, so it binds nothing and stays apart from the escaped `r#_`.
+pub fn parse_closure_param_name(mut c: ParseCursor) -> str fails { Rejected } {
+    if eat_kw(mut c, Keyword.Wild) { "" } else { parse_ident(mut c)? }
+}
+
+/// Only a same-line typed parameter distinguishes a trailing pipe from bitwise or.
+pub fn trailing_closure_follows(c: ParseCursor) -> bool {
+    if peek_newline(c) || !at_punct(c, Punct.Pipe) { false } else {
+        let Option.Some(at) = next_token_index(c) else { return false }
+        let n = c.tokens.len()
+        if c.tokens[at].newline { false } else {
+            let binder = match c.tokens[at].kind {
+                Tok.Keyword { k: Keyword.Mut | Keyword.Move } => true
+                Tok.Keyword { k: Keyword.View } => n - at > 1u64 && !c.tokens[at + 1u64].newline && !(c.tokens[at + 1u64].kind is Tok.Punct { p: Punct.Colon })
+                _ => false
+            }
+            if binder { at = at + 1u64 };
+            if n - at <= 1u64 { false } else {
+                let t = c.tokens[at]
+                !t.newline && !c.tokens[at + 1u64].newline && c.tokens[at + 1u64].kind is Tok.Punct { p: Punct.Colon } && param_word(t, c.tokens[at + 1u64].kind)
+            }
+        }
+    }
+}
+
+/// Classification of a brace-closure header starting at `{`.
+@derive(Copy)
+pub enum BlockHeader {
+    None,
+    /// `{ => ... }`, `{ x => ... }`, `{ x: T, y => ... }`, or `view <name> =>` lookahead.
+    Binders,
+    /// `{ () -> R => ... }` or `{ (x: T, y) -> R => ... }`.
+    ParenReturn,
+    /// `{ () => ... }`, `{ (x) => ... }`, or `{ (x, y) => ... }` without `-> R`.
+    ParenMissing,
+    /// `{ x -> R => ... }` or `{ x, y -> R => ... }` without parentheses.
+    UnparenReturn,
+}
+
+/// Depth-0 terminator set for [[block_skip_type]].
+@derive(Copy)
+priv enum TypeStop { CommaOrArrow, CommaOrParen, CommaOrPipe, FatArrowOnly }
+
+/// Lazily populated forward-only clone of one brace- or pipe-closure header slice (`base..end`),
+/// so [[parse_type]] can probe multiple typed binders without mutating or moving
+/// heap-backed `LexToken.text` (> 23 bytes) out of the caller's `ParseCursor`.
+/// When `quote_depth > 0`, non-empty `$(...)` splice bodies are collapsed to `$(t)` so probing
+/// never recursively parses nested splice expressions, and `orig` maps probe indices back to
+/// caller token indices (empty on the non-quote path for zero overhead).
+priv struct BlockHeaderProbe {
+    priv base: u64,
+    priv end: u64,
+    priv orig: Vec<u64>,
+    priv cursor: ParseCursor,
+    priv scratch: Surface,
+}
+
+@inline
+priv fn block_empty_probe() -> BlockHeaderProbe {
+    BlockHeaderProbe { base: 0u64, end: 0u64, orig: Vec.new(), cursor: ParseCursor { tokens: Vec.new(), pos: 0u64 }, scratch: new_surface() }
+}
+
+/// Skip the identifier list inside a closure type's `from { a, b }` ceiling clause,
+/// returning the token index immediately after `}` (always `> start`).
+@overflow(wrap)
+priv fn block_skip_from_brace(c: ParseCursor, start: u64, n: u64) -> Option<u64> {
+    loop (i: u64 = start) {
+        if i >= n { break Option.None }
+        match c.tokens[i].kind {
+            Tok.Punct { p: Punct.RBrace } => break Option.Some { value: i + 1u64 }
+            Tok.Word | Tok.Context { .. } | Tok.TypeHead { .. } | Tok.ExprHead { .. }
+            | Tok.Keyword { k: Keyword.View } | Tok.Punct { p: Punct.Comma } => continue(i + 1u64)
+            _ => break Option.None
+        }
+    }
+}
+
+/// Outcome of scanning a balanced parenthesized group starting at `(`.
+@derive(Copy)
+priv enum ExprParenScan {
+    Matched { next: u64 }
+    Stopped { at: u64 }
+}
+
+/// Scan a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning `Matched { next }` (one past `)`) or `Stopped { at }` — an exclusive one-past-scanned
+/// resume boundary (`i + 1` on `Tok.End`, delimiter mismatch, or a 129th nested opener since depth
+/// `128` is accepted; `bound` on reaching `min(n, tokens.len())`; or `open_idx` when `open_idx >= bound`
+/// or not `(`). Shared by [[block_skip_expr_parens]] and attribute lookahead in [[skip_one_attr_at]]
+/// so failed scans stay linear without blinding the remaining tokens.
+@overflow(wrap)
+priv fn block_scan_expr_parens_in(tokens: [LexToken], open_idx: u64, n: u64) -> ExprParenScan {
+    let bound = if n < tokens.len() { n } else { tokens.len() }
+    if open_idx >= bound || !(tokens[open_idx].kind is .Punct { p: .LParen }) {
+        return .Stopped { at: open_idx }
+    }
+    let stack: [u8; 128] = [0; 128]
+    loop (i: u64 = open_idx + 1, sp: u64 = 1) {
+        if i >= bound { break .Stopped { at: bound } }
+        match tokens[i].kind {
+            .End => break .Stopped { at: i + 1 }
+            .Punct { p: .LParen } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 0; continue(i + 1, sp + 1) }
+            .Punct { p: .LBracket } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 1; continue(i + 1, sp + 1) }
+            .Punct { p: .LBrace } => { if sp >= 128 { break .Stopped { at: i + 1 } }; stack[sp] = 2; continue(i + 1, sp + 1) }
+            .Punct { p: .RParen } => {
+                if stack[sp - 1] != 0 { break .Stopped { at: i + 1 } }
+                if sp == 1 { break .Matched { next: i + 1 } }
+                continue(i + 1, sp - 1)
+            }
+            .Punct { p: .RBracket } => { if stack[sp - 1] != 1 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
+            .Punct { p: .RBrace } => { if stack[sp - 1] != 2 { break .Stopped { at: i + 1 } }; continue(i + 1, sp - 1) }
+            _ => continue(i + 1, sp)
+        }
+    }
+}
+
+/// Skip a balanced parenthesized expression or argument list starting at `(` inside `tokens[..n]`,
+/// returning the index after `)`; used by `$(...)` quote splices and `if`-condition lookahead.
+priv fn block_skip_expr_parens(c: ParseCursor, open_idx: u64, n: u64) -> Option<u64> {
+    match block_scan_expr_parens_in(c.tokens.view_of(), open_idx, n) {
+        .Matched { next } => .Some(next)
+        .Stopped { .. } => .None
+    }
+}
+
+/// Whether the pipe at `i` touches `=` (`|=`), as a compound-assignment operator rather than a
+/// closure-header pipe.
+@inline @overflow(wrap)
+priv fn pipe_is_assign(c: ParseCursor, i: u64, n: u64) -> bool {
+    i + 1u64 < n && c.tokens[i].span.hi == c.tokens[i + 1u64].span.lo && c.tokens[i + 1u64].kind is Tok.Punct { p: Punct.Assign }
+}
+
+/// Zero-allocation bounded scan from `start` (typically `c.pos + 1`, right after `{` or `|`) returning one past the candidate header's `=>`
+/// (or closing `|` when `want_pipe`), or `None` when neither appears before the first non-`from`
+/// `{`, `}`, statement/item keyword, or separator. Stops immediately on non-`from` `{` so nested
+/// struct literals never trigger quadratic scans, and stops at the first `=>` outside `()` and
+/// `[]` (returning `None` when `want_pipe`), or the first closing `|` outside `()`, `[]`, `<>`,
+/// and `|...|` when `want_pipe`.
+@overflow(wrap)
+priv fn block_find_header_end(c: ParseCursor, start: u64, n: u64, want_pipe: bool) -> Option<u64> {
+    loop (
+        i: u64 = start,
+        parens: u64 = 0u64,
+        brackets: u64 = 0u64,
+        angles: u64 = 0u64,
+        pipes: u64 = 0u64,
+        after_dot: bool = false,
+        after_from: bool = false,
+        after_pipe_opener: bool = false,
+        in_type: bool = false,
+    ) {
+        if i >= n { break .None }
+        let k = c.tokens[i].kind
+        let top = parens == 0u64 && brackets == 0u64
+        let cur_top = top && angles == 0u64 && pipes == 0u64
+        let in_type_here = if want_pipe && in_type && cur_top && c.tokens[i].newline && !after_pipe_opener && !after_dot { false } else { in_type }
+        match k {
+            Tok.End | Tok.Punct { p: Punct.RBrace } => {
+                break .None
+            }
+            Tok.Punct { p: Punct.LBrace } => {
+                if after_from {
+                    if block_skip_from_brace(c, i + 1u64, n) is Option.Some { value: next } {
+                        continue(next, parens, brackets, angles, pipes, false, false, false, in_type_here)
+                    }
+                }
+                break .None
+            }
+            Tok.Punct { p: Punct.Dollar } if c.quote_depth > 0u32 && i + 1u64 < n && c.tokens[i + 1u64].kind is Tok.Punct { p: Punct.LParen } => {
+                if block_skip_expr_parens(c, i + 1u64, n) is Option.Some { value: next } {
+                    continue(next, parens, brackets, angles, pipes, false, false, false, in_type_here)
+                }
+                break .None
+            }
+            Tok.Punct { p: Punct.Dollar } if want_pipe && c.quote_depth > 0u32 && i + 1u64 < n
+                && (c.tokens[i + 1u64].kind is Tok.Keyword { k: Keyword.View } || c.tokens[i + 1u64].kind is Tok.Context { k: ContextWord.From }) => {
+                continue(i + 2, parens, brackets, angles, pipes, false, false, false, in_type_here)
+            }
+            .Punct(.LParen) => continue(i + 1, parens + 1, brackets, angles, pipes, false, false, false, in_type_here)
+            Tok.Punct { p: Punct.RParen } => {
+                if parens == 0 { break .None }
+                continue(i + 1, parens - 1, brackets, angles, pipes, false, false, false, in_type_here)
+            }
+            .Punct(.LBracket) => continue(i + 1, parens, brackets + 1, angles, pipes, false, false, false, in_type_here)
+            Tok.Punct { p: Punct.RBracket } => {
+                if brackets == 0 { break .None }
+                continue(i + 1, parens, brackets - 1, angles, pipes, false, false, false, in_type_here)
+            }
+            .Punct(.Lt) if top => continue(i + 1, parens, brackets, angles + 1, pipes, false, false, false, in_type_here)
+            Tok.Punct { p: Punct.Gt } if top => {
+                if angles == 0 { break .None }
+                continue(i + 1, parens, brackets, angles - 1, pipes, false, false, false, in_type_here)
+            }
+            Tok.Punct { p: Punct.Shr } if top => {
+                if angles < 2 { break .None }
+                continue(i + 1, parens, brackets, angles - 2, pipes, false, false, false, in_type_here)
+            }
+            Tok.Punct { p: Punct.Pipe } if top && angles == 0u64 => {
+                if after_pipe_opener {
+                    continue(i + 1, parens, brackets, angles, pipes + 1, false, false, false, in_type_here)
+                } else if pipes > 0u64 {
+                    continue(i + 1, parens, brackets, angles, pipes - 1, false, false, false, in_type_here)
+                } else if want_pipe {
+                    if pipe_is_assign(c, i, n) { break Option.None }
+                    break Option.Some { value: i + 1u64 }
+                } else {
+                    continue(i + 1, parens, brackets, angles, 0, false, false, false, in_type_here)
+                }
+            }
+            .Punct(.FatArrow) if top => {
+                break if want_pipe { .None } else { .Some(i + 1) }
+            }
+            Tok.Punct { p: Punct.Comma } if want_pipe && cur_top => {
+                continue(i + 1, parens, brackets, angles, pipes, false, false, false, false)
+            }
+            Tok.Punct { p: Punct.Semi | Punct.Eq | Punct.Assign } if top => {
+                break .None
+            }
+            Tok.Keyword { k: kw } if top && !after_dot && (kw is Keyword.Let | Keyword.If | Keyword.Else
+                | Keyword.Match | Keyword.Loop | Keyword.For | Keyword.Recur | Keyword.Continue
+                | Keyword.While | Keyword.Return | Keyword.Break | Keyword.Region | Keyword.Struct
+                | Keyword.Enum | Keyword.Const | Keyword.Test | Keyword.Namespace | Keyword.Priv
+                | Keyword.Requires | Keyword.Ensures | Keyword.SelfValue | Keyword.True | Keyword.False) => {
+                break .None
+            }
+            .Punct(.Dot) => continue(i + 1, parens, brackets, angles, pipes, true, false, false, in_type_here)
+            .Context(.From) => continue(i + 1, parens, brackets, angles, pipes, false, !after_dot, false, in_type_here)
+            Tok.Punct { p: Punct.Colon | Punct.Arrow } => {
+                let next_in_type = if want_pipe && cur_top { true } else { in_type_here }
+                continue(i + 1, parens, brackets, angles, pipes, false, false, top && angles == 0, next_in_type)
+            }
+            Tok.Keyword { k: Keyword.Mut | Keyword.Move } => {
+                continue(i + 1, parens, brackets, angles, pipes, false, false, top && angles == 0 && !after_dot, in_type_here)
+            }
+            Tok.Keyword { k: Keyword.View } => {
+                let after_dyn = i > start && c.tokens[i - 1].kind is Tok.TypeHead { k: .Dyn }
+                let opens_pipe = top && angles == 0 && !after_dot && !after_dyn
+                    && (!want_pipe || in_type_here) && i + 1 < n && !c.tokens[i + 1].newline
+                continue(i + 1, parens, brackets, angles, pipes, false, false, opens_pipe, in_type_here)
+            }
+            _ => continue(i + 1, parens, brackets, angles, pipes, false, false, false, in_type_here)
+        }
+    }
+}
+
+/// Probe a type annotation starting at `start` (after `:` or `->`) using [[parse_type]] on a
+/// lazily cloned, bounded header slice so lookahead shares the exact type grammar.
+@overflow(wrap)
+priv fn block_skip_type(c: ParseCursor, start: u64, n: u64, stop: TypeStop, mut probe: BlockHeaderProbe) -> Option<u64> {
+    if probe.end == 0u64 {
+        let want_pipe = stop is TypeStop.CommaOrPipe
+        let end = block_find_header_end(c, c.pos + 1u64, n, want_pipe) ?? return Option.None
+        if start >= end || end > n { return Option.None }
+        let span_len = (end - start) + 1u64
+        let slice: Vec<LexToken> = if c.quote_depth == 0u32 {
+            Vec.with_capacity<LexToken>(span_len)
+        } else {
+            Vec.with_capacity<LexToken>(if span_len < 32u64 { span_len } else { 32u64 })
+        }
+        let orig: Vec<u64> = Vec.new()
+        if c.quote_depth == 0u32 {
+            for j in start..end { slice.push(c.tokens[j].clone()) }
+        } else {
+            loop (j: u64 = start, prev_dollar: bool = false) {
+                if j >= end { break }
+                let tk = c.tokens[j].kind
+                if prev_dollar && tk is Tok.Punct { p: Punct.LParen } {
+                    let after = block_skip_expr_parens(c, j, end) ?? return Option.None
+                    if after > j + 2u64 && after <= end {
+                        let open = c.tokens[j]
+                        let close = c.tokens[after - 1u64]
+                        slice.push(open.clone()); orig.push(j)
+                        slice.push(LexToken { text: "t", kind: Tok.Word, span: open.span, newline: false }); orig.push(j)
+                        slice.push(LexToken { text: close.text.clone(), kind: close.kind, span: close.span, newline: false }); orig.push(after - 1u64)
+                        continue(after, false)
+                    }
+                    slice.push(c.tokens[j].clone()); orig.push(j)
+                    continue(j + 1u64, false)
+                }
+                slice.push(c.tokens[j].clone()); orig.push(j)
+                continue(j + 1u64, tk is Tok.Punct { p: Punct.Dollar })
+            }
+            orig.push(end)
+        }
+        let tail_hi = c.tokens[end - 1u64].span.hi
+        slice.push(LexToken { text: "", kind: Tok.End, span: TextSpan { lo: tail_hi, hi: tail_hi }, newline: false })
+        probe.base = start
+        probe.end = end
+        probe.orig = move orig
+        probe.cursor = ParseCursor {
+            tokens: slice,
+            pos: 0u64,
+            quote_depth: c.quote_depth,
+            pattern: c.pattern,
+            generic_depth: 0u32,
+            depth: c.depth,
+            angle_tail: Option.None,
+            last_hi: c.tokens[start].span.lo,
+        }
+    }
+    // Preserve the dedicated `x: mut T` diagnostic hook in `parse_type_in`.
+    let parse_start = if !(stop is TypeStop.FatArrowOnly) && start < probe.end && c.tokens[start].kind is Tok.Keyword { k: Keyword.Mut } {
+        let after_mut = start + 1u64
+        if after_mut >= probe.end || c.tokens[after_mut].kind is Tok.Keyword { k: Keyword.Mut | Keyword.Move } {
+            return Option.None
+        }
+        after_mut
+    } else { start }
+    if parse_start < probe.base || parse_start >= probe.end { return Option.None }
+    let rel_start: u64 = if probe.orig.len() > 0u64 {
+        let k = loop (p: u64 = probe.cursor.pos) {
+            if p >= probe.orig.len() || probe.orig[p] >= parse_start { break p }
+            continue(p + 1u64)
+        }
+        if k >= probe.orig.len() || probe.orig[k] != parse_start { return Option.None }
+        k
+    } else {
+        parse_start - probe.base
+    }
+    if rel_start < probe.cursor.pos { return Option.None }
+    probe.cursor.pos = rel_start
+    probe.cursor.generic_depth = 0u32
+    probe.cursor.depth = c.depth
+    probe.cursor.angle_tail = Option.None
+    probe.cursor.last_hi = c.tokens[parse_start].span.lo
+    let parsed_ok = try {
+        let _ = parse_type(mut probe.cursor, mut probe.scratch)?
+        true
+    } catch {
+        Rejected { .. } => false
+    }
+    if !parsed_ok || probe.cursor.angle_tail is Option.Some || probe.cursor.pos <= rel_start { return Option.None }
+    let end_pos: u64 = if probe.orig.len() > 0u64 {
+        if probe.cursor.pos >= probe.orig.len() { return Option.None }
+        probe.orig[probe.cursor.pos]
+    } else {
+        probe.base + probe.cursor.pos
+    }
+    if end_pos >= probe.end || end_pos >= n { return Option.None }
+    let next = c.tokens[end_pos].kind
+    let ok = match stop {
+        TypeStop.CommaOrArrow => next is Tok.Punct { p: Punct.Comma | Punct.FatArrow }
+        TypeStop.CommaOrParen => next is Tok.Punct { p: Punct.Comma | Punct.RParen } || c.tokens[end_pos].newline
+        TypeStop.CommaOrPipe => next is Tok.Punct { p: Punct.Comma | Punct.Pipe } || c.tokens[end_pos].newline
+        TypeStop.FatArrowOnly => next is Tok.Punct { p: Punct.FatArrow }
+    }
+    if ok { Option.Some { value: end_pos } } else { Option.None }
+}
+
+/// Skip optional `mut` / `move` (or invalid `view <name>` lookahead so `reject_view_param` fires)
+/// and one `name[: Type]` binder, returning the token index right after it (always `> at`).
+@overflow(wrap)
+priv fn block_scan_one_binder(c: ParseCursor, at: u64, n: u64, stop: TypeStop, mut probe: BlockHeaderProbe) -> Option<u64> {
+    if at + 1u64 >= n { return Option.None }
+    let pos: u64 = match c.tokens[at].kind {
+        Tok.Keyword { k: Keyword.Mut | Keyword.Move } => at + 1u64
+        Tok.Keyword { k: Keyword.View } => {
+            let after = if at + 2u64 < n { c.tokens[at + 2u64].kind } else { Tok.End }
+            if !c.tokens[at + 1u64].newline && param_word(c.tokens[at + 1u64], after) { at + 1u64 } else { at }
+        }
+        _ => at
+    }
+    if pos + 1u64 >= n { return Option.None }
+    let after = c.tokens[pos + 1u64].kind
+    if !(after is Tok.Punct { p: Punct.Colon | Punct.Comma | Punct.FatArrow | Punct.RParen | Punct.Arrow }
+            || (stop is TypeStop.CommaOrPipe && after is Tok.Punct { p: Punct.Pipe }))
+        && !((stop is TypeStop.CommaOrParen || stop is TypeStop.CommaOrPipe) && c.tokens[pos + 1u64].newline) {
+        return Option.None
+    }
+    if !param_word(c.tokens[pos], after) { return Option.None }
+    if after is Tok.Punct { p: Punct.Colon } {
+        block_skip_type(c, pos + 2u64, n, stop, mut probe)
+    } else {
+        Option.Some { value: pos + 1u64 }
+    }
+}
+
+@overflow(wrap)
+priv fn block_scan_binders_unparen(c: ParseCursor, start: u64, n: u64) -> BlockHeader {
+    let probe = block_empty_probe()
+    loop (at: u64 = start) {
+        let sep = block_scan_one_binder(c, at, n, TypeStop.CommaOrArrow, mut probe) ?? break BlockHeader.None
+        if sep >= n { break BlockHeader.None }
+        match c.tokens[sep].kind {
+            Tok.Punct { p: Punct.FatArrow } => break BlockHeader.Binders
+            Tok.Punct { p: Punct.Comma } => {
+                if sep + 1u64 < n && c.tokens[sep + 1u64].kind is Tok.Punct { p: Punct.FatArrow } {
+                    break BlockHeader.Binders
+                }
+                continue(sep + 1u64)
+            }
+            Tok.Punct { p: Punct.Arrow } => {
+                if block_skip_type(c, sep + 1u64, n, TypeStop.FatArrowOnly, mut probe) is Option.Some { .. } {
+                    break BlockHeader.UnparenReturn
+                }
+                break BlockHeader.None
+            }
+            _ => break BlockHeader.None
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn block_scan_paren_header(c: ParseCursor, start: u64, n: u64) -> BlockHeader {
+    let probe = block_empty_probe()
+    let close: u64 = loop (at: u64 = start) {
+        if at >= n { return BlockHeader.None }
+        if c.tokens[at].kind is Tok.Punct { p: Punct.RParen } { break at }
+        let sep = block_scan_one_binder(c, at, n, TypeStop.CommaOrParen, mut probe) ?? return BlockHeader.None
+        if sep >= n { return BlockHeader.None }
+        match c.tokens[sep].kind {
+            Tok.Punct { p: Punct.RParen } => break sep
+            Tok.Punct { p: Punct.Comma } => continue(sep + 1u64)
+            _ if c.tokens[sep].newline => continue(sep)
+            _ => return BlockHeader.None
+        }
+    }
+    if close + 1u64 >= n { return BlockHeader.None }
+    match c.tokens[close + 1u64].kind {
+        Tok.Punct { p: Punct.FatArrow } => BlockHeader.ParenMissing
+        Tok.Punct { p: Punct.Arrow } => {
+            if block_skip_type(c, close + 2u64, n, TypeStop.FatArrowOnly, mut probe) is Option.Some { .. } {
+                BlockHeader.ParenReturn
+            } else {
+                BlockHeader.None
+            }
+        }
+        _ => BlockHeader.None
+    }
+}
+
+/// Classify a brace-closure header starting at `{`, returning `BlockHeader.None` for ordinary
+/// blocks and struct literals. Rejects non-header tokens in one or two kind reads.
+@inline @overflow(wrap)
+pub fn block_closure_header(c: ParseCursor) -> BlockHeader {
+    let n = c.tokens.len()
+    if c.angle_tail is Option.Some || c.pos >= n || c.pos + 1u64 >= n { return BlockHeader.None }
+    if !(c.tokens[c.pos].kind is Tok.Punct { p: Punct.LBrace }) { return BlockHeader.None }
+    match c.tokens[c.pos + 1u64].kind {
+        Tok.Punct { p: Punct.FatArrow } => BlockHeader.Binders
+        Tok.Punct { p: Punct.LParen } => block_scan_paren_header(c, c.pos + 2u64, n)
+        Tok.Keyword { k: Keyword.Mut | Keyword.Move | Keyword.View } => block_scan_binders_unparen(c, c.pos + 1u64, n)
+        Tok.Word | Tok.Context { .. } | Tok.TypeHead { .. } | Tok.ExprHead { .. } | Tok.Keyword { k: Keyword.Wild } => {
+            if c.pos + 2u64 < n && c.tokens[c.pos + 2u64].kind is Tok.Punct { p: Punct.FatArrow | Punct.Comma | Punct.Colon | Punct.Arrow } {
+                block_scan_binders_unparen(c, c.pos + 1u64, n)
+            } else {
+                BlockHeader.None
+            }
+        }
+        _ => BlockHeader.None
+    }
+}
+
+/// Whether `{` opens a brace-closure header (`{ =>`, `{ x =>`, `{ mut buf =>`, `{ (x) -> R =>`,
+/// or a malformed header such as `view <name> =>`, `(x) =>`, or `x -> R =>` that routes to its
+/// targeted diagnostic in [[parse_block_closure_with]]).
+@inline
+pub fn block_binders_follow(c: ParseCursor) -> bool {
+    !(block_closure_header(c) is BlockHeader.None)
+}
+
+/// Whether a newline-leading `|` opens a closure parameter list. Read-only: tokens are only
+/// inspected, and a typed parameter reuses the same bounded header probe as brace closures
+/// ([[block_find_header_end]], [[block_skip_type]], [[block_scan_one_binder]]). A single untyped
+/// parameter followed by a newline and the closing `|` stays bitwise or, so `a\n|b\n|c` and
+/// `apply(a\n|b,\n|x| x)` split at the expected places.
+@overflow(wrap)
+pub fn pipe_closure_header_follows(c: ParseCursor) -> bool {
+    let n = c.tokens.len()
+    if c.angle_tail is Option.Some || c.pos >= n || c.pos + 1u64 >= n { return false }
+    if !(c.tokens[c.pos].kind is Tok.Punct { p: Punct.Pipe }) { return false }
+    let probe = block_empty_probe()
+    loop (at: u64 = c.pos + 1u64, count: u64 = 0u64, saw_typed_or_binder: bool = false) {
+        if at >= n { break false }
+        let has_binder: bool = match c.tokens[at].kind {
+            Tok.Keyword { k: Keyword.Mut | Keyword.Move } => true
+            Tok.Keyword { k: Keyword.View } => {
+                let after = if at + 2u64 < n { c.tokens[at + 2u64].kind } else { Tok.End }
+                at + 1u64 < n && !c.tokens[at + 1u64].newline && param_word(c.tokens[at + 1u64], after)
+            }
+            _ => false
+        }
+        let sep = block_scan_one_binder(c, at, n, TypeStop.CommaOrPipe, mut probe) ?? break false
+        let pos: u64 = if has_binder { at + 1u64 } else { at }
+        let next_typed = saw_typed_or_binder || has_binder || pos + 1u64 < sep
+        let next_count = count + 1u64
+        if sep >= n { break false }
+        match c.tokens[sep].kind {
+            Tok.Punct { p: Punct.Pipe } => {
+                if pipe_is_assign(c, sep, n) { break false }
+                if c.tokens[sep].newline && !next_typed && next_count == 1u64 { break false }
+                break true
+            }
+            Tok.Punct { p: Punct.Comma } => {
+                let after = sep + 1u64
+                if after >= n { break false }
+                if c.tokens[after].kind is Tok.Punct { p: Punct.Pipe } {
+                    if pipe_is_assign(c, after, n) { break false }
+                    if c.tokens[after].newline && !next_typed && next_count == 1u64 { break false }
+                    break true
+                }
+                continue(after, next_count, next_typed)
+            }
+            _ => if c.tokens[sep].newline { continue(sep, next_count, next_typed) } else { break false }
+        }
+    }
+}
+
+priv fn parse_closure_param(mut c: ParseCursor, mut tree: Surface) -> SurfaceClosureParam fails { Rejected } {
+    let start = peek_lo(c)
+    let binder = if eat_mut(mut c) { Binder.Mut }
+        else if eat_kw(mut c, Keyword.Move) { Binder.Move }
+        else { reject_view_param(c)?; Binder.View }
+    let name = parse_closure_param_name(mut c)?
+    let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) {
+        .Some(parse_type_in(mut c, mut tree, .Param)?)
+    } else { Option.None }
+    SurfaceClosureParam { name, binder, ty, span: parsed_span(c, start) }
+}
+
+/// Parse a brace closure whose `{` header was classified by [[block_closure_header]].
+/// Both the emitted `Closure` and its inner `Block` carry `{`'s `span.lo` so resolve derives
+/// `ClosureSpelling.Block` without adding a separate surface field.
+pub fn parse_block_closure_with(mut c: ParseCursor, mut tree: Surface, hdr: BlockHeader) -> SurfaceExprId fails { Rejected } {
+    let lo = peek_lo(c)
+    match hdr {
+        BlockHeader.None => fail parse_gap(lo, "expected brace-closure header")
+        BlockHeader.ParenMissing => {
+            let is_empty = c.pos + 2u64 < c.tokens.len() && c.tokens[c.pos + 2u64].kind is Tok.Punct { p: Punct.RParen }
+            let msg = if is_empty {
+                "write `{ => ... }` for a zero-argument closure, or `{ () -> R => ... }` with a return type"
+            } else {
+                "parenthesized brace-closure parameters require an explicit return type `-> R`; write `{ x, y => ... }` or `{ (x, y) -> R => ... }`"
+            }
+            fail parse_gap_span(peek_span(c), Code.Syntax, msg)
+        }
+        BlockHeader.UnparenReturn => {
+            fail parse_gap_span(peek_span(c), Code.Syntax, "brace-closure return type `-> R` requires parenthesized parameters; write `{ (x) -> R => ... }`")
+        }
+        BlockHeader.Binders | BlockHeader.ParenReturn => ()
+    }
+    skip_token(mut c)
+    let params: Vec<SurfaceClosureParam> = Vec.new()
+    let ret: Option<SurfaceTyId> = match hdr {
+        BlockHeader.ParenReturn => {
+            expect_punct(mut c, Punct.LParen)?
+            while !eat_punct(mut c, Punct.RParen) {
+                params.push(parse_closure_param(mut c, mut tree)?)
+                parse_sep(mut c, Punct.RParen, "comma, newline")?
+            }
+            expect_punct(mut c, Punct.Arrow)?
+            let r = parse_type_in(mut c, mut tree, .Result)?
+            expect_punct(mut c, Punct.FatArrow)?
+            Option.Some { value: r }
+        }
+        _ => {
+            while !eat_punct(mut c, Punct.FatArrow) {
+                params.push(parse_closure_param(mut c, mut tree)?)
+                if !eat_punct(mut c, Punct.Comma) && !at_punct(c, Punct.FatArrow) {
+                    fail parse_gap(peek_lo(c), "expected comma or =>")
+                }
+            }
+            Option.None
+        }
+    }
+    let body = parse_brace_rest(mut c, mut tree, lo)?
+    emit_expr(mut tree, parsed_span(c, lo), move SurfaceExprKind.Closure { params, ret, body })
+}
+
+/// Classify and parse a brace closure starting at `{`.
+pub fn parse_block_closure(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprId fails { Rejected } {
+    parse_block_closure_with(mut c, mut tree, block_closure_header(c))?
+}
+
+/// Consume the confirmed angle list, leaving the call or member suffix to the caller.
+pub fn parse_expr_type_args(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceTyId> fails { Rejected } {
+    expect_punct(mut c, Punct.Lt)?;
+    let outer_generic = c.generic_depth
+    open_generics(mut c);
+    defer { c.generic_depth = outer_generic }
+    let args: Vec<SurfaceTyId> = Vec.new()
+    loop {
+        args.push(parse_type(mut c, mut tree)?);
+        let comma = eat_punct(mut c, Punct.Comma)
+        if type_close_follows(c) { type_gt(mut c)?; break };
+        if !comma && !peek_newline(c) { fail parse_gap(peek_lo(c), "expected type argument separator or >") };
+        continue
+    };
+    args
+}

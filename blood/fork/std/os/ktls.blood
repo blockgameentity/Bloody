@@ -1,0 +1,434 @@
+/// Linux kernel TLS (kTLS) 1.3 socket offload (`TCP_ULP = "tls"`, `SOL_TLS` `TLS_TX` / `TLS_RX`).
+///
+/// The TLS 1.3 handshake remains in userspace (for example `pkg/tls`). Once a TCP socket is in
+/// `TCP_ESTABLISHED` and traffic keys are derived, attach the `"tls"` ULP with
+/// [[std.os.ktls_attach_ulp]] and install keys with [[std.os.ktls_configure]] (or both via
+/// [[std.os.ktls_enable]]).
+///
+/// ## Security contract (read before calling)
+/// - **Per-direction protection:** attaching the `"tls"` ULP protects neither direction on its own.
+///   Installing only `Tx` encrypts outbound `send`/`sendfile` while leaving inbound `recv` as raw
+///   ciphertext; installing only `Rx` decrypts inbound reads while leaving outbound `send` as
+///   **plaintext**. Callers must never fall back to sending plaintext after a partial installation
+///   (close the socket if required offload or userspace record framing cannot continue).
+/// - **Non-idempotent / nonce reuse:** Linux does **not** check for key or nonce reuse. Never call
+///   [[std.os.ktls_configure]] or [[std.os.ktls_enable]] twice for the same direction with the same
+///   `(key, iv)` at the same or a lower `seq`. Pass the exact **next** record sequence number when
+///   handing off from userspace, and always supply a fresh derived `(key, iv)` (typically `seq = 0`)
+///   when rotating keys.
+/// - **TLS 1.3 RX `KeyUpdate` and control records:** receiving non-application-data TLS records on
+///   a kTLS `Rx` socket requires `recvmsg` with `SOL_TLS` / [[std.os.KTLS_GET_RECORD_TYPE]]
+///   ancillary data (plain `recv`/`read` can fail with `EIO`). After consuming a peer `KeyUpdate`,
+///   the kernel pauses `Rx` (suppressing read readiness and returning
+///   [[std.os.KTLS_EKEYEXPIRED_LINUX]]) until userspace installs the rotated `Rx` key.
+/// - **Zeroization:** [[std.os.ktls_configure]] wipes its internal 56-byte staging buffer with
+///   [[std.mem.volatile_zero]] before returning. Callers invoking [[std.os.ktls_pack_tls13]]
+///   directly own the output buffer and must wipe **all** 56 bytes (including stale tail bytes when
+///   reusing a buffer after a 56-byte cipher for a 40-byte AES-128-GCM layout).
+///
+/// On non-Linux hosts, setup helpers return [[std.os.KtlsOutcome.Unsupported]] while
+/// [[std.os.ktls_recv]] and [[std.os.ktls_send_record]] fail with `ENOTSUP`.
+///
+/// ABI note: layouts match `<linux/tls.h>` on little-endian 64-bit Linux (`x86_64`, `aarch64`).
+namespace std.os
+
+@derive(Copy)
+@repr(C)
+priv struct KtlsIov1 {
+    base: u64,
+    len: u64,
+}
+
+/// 64-byte, 8-byte-aligned ancillary control buffer for `recvmsg`/`sendmsg` (`CMSG_SPACE(1) == 24`
+/// on 64-bit Linux).
+@derive(Copy)
+@align(8)
+@repr(C)
+priv struct KtlsCmsgBuf {
+    bytes: [u8; 64],
+}
+
+@target(os: "linux")
+priv shareable extern service KtlsSys {
+    fn setsockopt(fd: i32, level: i32, optname: i32, optval: u64, optlen: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn recvmsg(fd: i32, mut msg: NetMsgHdr2, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn sendmsg(fd: i32, msg: NetMsgHdr2, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+}
+
+@overflow(trap)
+priv fn ktls_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+@overflow(trap)
+priv fn ktls_iov_addr(iov: KtlsIov1) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn ktls_cmsg_addr(cmsg: KtlsCmsgBuf) -> u64 = @intrinsic("atomic_addr");
+
+priv const KTLS_TCP_ULP: i32 = 31i32;
+priv const KTLS_SOL_TLS: i32 = 282i32;
+priv const KTLS_TLS_TX: i32 = 1i32;
+priv const KTLS_TLS_RX: i32 = 2i32;
+
+priv const KTLS_TLS_1_3_VERSION: u16 = 0x0304u16;
+priv const KTLS_CIPHER_AES_GCM_128: u16 = 51u16;
+priv const KTLS_CIPHER_AES_GCM_256: u16 = 52u16;
+priv const KTLS_CIPHER_CHACHA20_POLY1305: u16 = 54u16;
+
+/// Control-message `cmsg_type` values under `SOL_TLS` (`<linux/tls.h>`).
+pub const std.os.KTLS_SET_RECORD_TYPE: i32 = 1i32;
+pub const std.os.KTLS_GET_RECORD_TYPE: i32 = 2i32;
+
+/// Linux `MSG_CTRUNC` (`<sys/socket.h>`): ancillary control data was truncated on `recvmsg`.
+priv const KTLS_MSG_CTRUNC: i32 = 0x08i32;
+priv const KTLS_CMSG_HDR_LEN: u64 = 16u64;
+priv const KTLS_CMSG_LEN_U8: u64 = 17u64;
+priv const KTLS_CMSG_SPACE_U8: u64 = 24u64;
+
+/// TLS record content types (RFC 8446 §5.1).
+/// Note: in TLS 1.3, `change_cipher_spec` (`20`) is only used for plaintext middlebox
+/// compatibility framing and is not a valid encrypted inner content type.
+pub const std.os.TLS_RECORD_CHANGE_CIPHER_SPEC: u8 = 20u8;
+pub const std.os.TLS_RECORD_ALERT: u8 = 21u8;
+pub const std.os.TLS_RECORD_HANDSHAKE: u8 = 22u8;
+pub const std.os.TLS_RECORD_APPLICATION_DATA: u8 = 23u8;
+
+/// Result of one [[std.os.ktls_recv]] call on a kTLS `Rx` socket.
+@derive(Copy, Eq)
+pub struct std.os.KtlsRecv {
+    /// Decrypted payload bytes written into `buf[0..bytes]` (`0` on EOF or empty record).
+    bytes: u64,
+    /// TLS content type from `SOL_TLS` / [[std.os.KTLS_GET_RECORD_TYPE]], when supplied by the kernel.
+    record_type: Option<u8>,
+    /// True when the kernel set `MSG_CTRUNC` (ancillary control buffer was too small).
+    cmsg_truncated: bool,
+}
+
+/// Linux `EKEYEXPIRED` (`127`): returned by `recv` on a TLS 1.3 kTLS RX socket after a peer
+/// `KeyUpdate` until userspace installs the rotated traffic key.
+pub const std.os.KTLS_EKEYEXPIRED_LINUX: i32 = 127i32;
+
+/// Required TLS 1.3 traffic IV length in bytes.
+pub const std.os.KTLS_IV_LEN: u64 = 12u64;
+
+/// Maximum packed `tls12_crypto_info_*` struct size in bytes.
+pub const std.os.KTLS_MAX_INFO_BYTES: u64 = 56u64;
+
+/// TLS 1.3 AEAD cipher suites supported by Linux kTLS.
+@derive(Copy, Eq, Show)
+pub enum std.os.KtlsCipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+/// Required key length in bytes for `c`.
+pub fn std.os.KtlsCipher.key_len(c: std.os.KtlsCipher) -> u64 {
+    match c {
+        std.os.KtlsCipher.Aes128Gcm => 16u64,
+        std.os.KtlsCipher.Aes256Gcm => 32u64,
+        std.os.KtlsCipher.ChaCha20Poly1305 => 32u64,
+    }
+}
+
+/// Direction of a kTLS key installation.
+@derive(Copy, Eq, Show)
+pub enum std.os.KtlsDir {
+    Tx,
+    Rx,
+}
+
+/// Outcome of a kTLS attach or key-installation call.
+///
+/// Only documented unavailability (`ENOENT`, `ENOPROTOOPT`, `ENOTSUP`, `ENOSYS`) and policy-denial
+/// (`EPERM`, `EACCES`) errnos map to `Unsupported` / `Denied`. `AlreadyAttached` is returned only
+/// when `setsockopt(TCP_ULP, "tls")` fails with `EEXIST` **and** `getsockopt(TCP_ULP)` confirms
+/// the attached ULP is `"tls"` (otherwise `Err { code: EEXIST }` is returned). Caller or socket
+/// errors such as `ENOTCONN`, `EBADF`, `EBUSY` (legacy kernels disallowing rekey), or `EINVAL`
+/// are surfaced in `Err`.
+@derive(Copy, Eq, Show)
+pub enum std.os.KtlsOutcome {
+    Enabled,
+    Unsupported,
+    Denied,
+    AlreadyAttached,
+    InvalidInput,
+    Err { code: i32 },
+}
+
+/// Packs a Linux `<linux/tls.h>` `tls12_crypto_info_*` record for TLS 1.3 into `out` (which must be
+/// at least [[std.os.KTLS_MAX_INFO_BYTES]] bytes) and returns the packed byte length (`40` for
+/// AES-128-GCM, `56` for AES-256-GCM and ChaCha20-Poly1305), or `None` if any slice length is wrong.
+///
+/// For TLS 1.3 AES-GCM, the 12-byte traffic IV splits into `salt = iv[0..4]` and `iv = iv[4..12]`.
+/// For ChaCha20-Poly1305, all 12 bytes go into `iv[0..12]` with no salt.
+///
+/// Security: `out` receives raw secret key material and is **not** wiped automatically; callers
+/// must zero the entire buffer (including tail bytes `40..56` if reused after a 56-byte cipher)
+/// with [[std.mem.volatile_zero]] after use.
+pub fn std.os.ktls_pack_tls13(
+    cipher: std.os.KtlsCipher,
+    key: [u8],
+    iv: [u8],
+    seq: u64,
+    mut out: [u8],
+) -> Option<u32> {
+    if key.len() != cipher.key_len() || iv.len() != std.os.KTLS_IV_LEN || out.len() < std.os.KTLS_MAX_INFO_BYTES {
+        return .None
+    }
+    std.bytes.store_u16_le_slice(mut out, 0u64, KTLS_TLS_1_3_VERSION)
+    match cipher {
+        std.os.KtlsCipher.Aes128Gcm => {
+            std.bytes.store_u16_le_slice(mut out, 2u64, KTLS_CIPHER_AES_GCM_128)
+            for i in 0u64..8u64 { out[4u64 + i] = iv[4u64 + i] }
+            for i in 0u64..16u64 { out[12u64 + i] = key[i] }
+            for i in 0u64..4u64 { out[28u64 + i] = iv[i] }
+            std.bytes.store_u64_be_slice(mut out, 32u64, seq)
+            Option.Some(40u32)
+        }
+        std.os.KtlsCipher.Aes256Gcm => {
+            std.bytes.store_u16_le_slice(mut out, 2u64, KTLS_CIPHER_AES_GCM_256)
+            for i in 0u64..8u64 { out[4u64 + i] = iv[4u64 + i] }
+            for i in 0u64..32u64 { out[12u64 + i] = key[i] }
+            for i in 0u64..4u64 { out[44u64 + i] = iv[i] }
+            std.bytes.store_u64_be_slice(mut out, 48u64, seq)
+            Option.Some(56u32)
+        }
+        std.os.KtlsCipher.ChaCha20Poly1305 => {
+            std.bytes.store_u16_le_slice(mut out, 2u64, KTLS_CIPHER_CHACHA20_POLY1305)
+            for i in 0u64..12u64 { out[4u64 + i] = iv[i] }
+            for i in 0u64..32u64 { out[16u64 + i] = key[i] }
+            std.bytes.store_u64_be_slice(mut out, 48u64, seq)
+            Option.Some(56u32)
+        }
+    }
+}
+
+priv fn ktls_map_errno(code: i32) -> std.os.KtlsOutcome {
+    if code == std.os.ENOENT || code == std.os.ENOPROTOOPT || code == std.os.ENOTSUP || code == std.os.ENOSYS {
+        std.os.KtlsOutcome.Unsupported
+    } else if code == std.os.EPERM || code == std.os.EACCES {
+        std.os.KtlsOutcome.Denied
+    } else {
+        std.os.KtlsOutcome.Err { code }
+    }
+}
+
+/// Checks via `getsockopt(SOL_TCP, TCP_ULP)` whether the socket's currently attached ULP is
+/// literally `"tls"`. Linux returns `EEXIST` from `setsockopt(TCP_ULP)` for *any* existing ULP.
+priv fn ktls_ulp_is_tls(raw: i32) -> bool needs { std.os.Libc } {
+    if !std.os.linux() { return false }
+    let value: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let len: std.os.SockLen = std.os.SockLen { len: 16u32 }
+    let ok: bool = try {
+        let _ = std.os.Libc.getsockopt(raw, std.os.IPPROTO_TCP, KTLS_TCP_ULP, mut value, mut len)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    ok && len.len >= 3u32 && len.len <= 16u32
+        && value.bytes[0] == 't' && value.bytes[1] == 'l' && value.bytes[2] == 's'
+        && (len.len == 3u32 || value.bytes[3] == 0u8)
+}
+
+/// Attaches the Linux `"tls"` upper-layer protocol (`IPPROTO_TCP`, `TCP_ULP`) to a connected TCP socket.
+///
+/// Attaching the ULP protects neither direction until [[std.os.ktls_configure]] installs keys.
+/// The socket must already be in `TCP_ESTABLISHED`; calling this before connecting yields
+/// `Err { code: ENOTCONN }`. If `setsockopt` fails with `EEXIST`, verifies via `getsockopt` that
+/// the existing ULP is `"tls"` before returning [[std.os.KtlsOutcome.AlreadyAttached]] (otherwise
+/// returns `Err { code: EEXIST }`).
+pub fn std.os.ktls_attach_ulp(fd: std.os.BorrowedFd) -> std.os.KtlsOutcome needs { std.os.Libc } {
+    if !std.os.linux() { return std.os.KtlsOutcome.Unsupported }
+    let raw: i32 = fd.raw_fd()
+    if raw < 0 { return std.os.KtlsOutcome.Err { code: std.os.EBADF } }
+    let ulp: [u8; 4] = [116u8, 108u8, 115u8, 0u8]
+    let ptr: u64 = ktls_slice_ptr(ulp)
+    provide { KtlsSys } {
+        try {
+            let _ = KtlsSys.setsockopt(raw, std.os.IPPROTO_TCP, KTLS_TCP_ULP, ptr, 4u32)?
+            std.os.KtlsOutcome.Enabled
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST && ktls_ulp_is_tls(raw) {
+                    std.os.KtlsOutcome.AlreadyAttached
+                } else {
+                    ktls_map_errno(code)
+                }
+            }
+        }
+    }
+}
+
+/// Installs (or rotates, when supported by the kernel) TLS 1.3 traffic keys for `dir` only, on a
+/// socket that already has the `"tls"` ULP attached. Wipes its stack copy of the key before
+/// returning.
+///
+/// **Not idempotent:** never reinstall the same `(key, iv)` with the same or a lower `seq` on a
+/// direction that is already active; Linux does not reject key/nonce reuse.
+pub fn std.os.ktls_configure(
+    fd: std.os.BorrowedFd,
+    dir: std.os.KtlsDir,
+    cipher: std.os.KtlsCipher,
+    key: [u8],
+    iv: [u8],
+    seq: u64,
+) -> std.os.KtlsOutcome needs { std.os.Libc } {
+    if key.len() != cipher.key_len() || iv.len() != std.os.KTLS_IV_LEN {
+        return std.os.KtlsOutcome.InvalidInput
+    }
+    if !std.os.linux() { return std.os.KtlsOutcome.Unsupported }
+    let raw: i32 = fd.raw_fd()
+    if raw < 0 { return std.os.KtlsOutcome.Err { code: std.os.EBADF } }
+    let info: [u8; 56] = [0u8; 56]
+    let packed_len: u32 = match std.os.ktls_pack_tls13(cipher, key, iv, seq, mut info) {
+        .Some(n) => n,
+        .None => return std.os.KtlsOutcome.InvalidInput,
+    }
+    let opt: i32 = match dir {
+        std.os.KtlsDir.Tx => KTLS_TLS_TX,
+        std.os.KtlsDir.Rx => KTLS_TLS_RX,
+    }
+    let ptr: u64 = ktls_slice_ptr(info)
+    let outcome: std.os.KtlsOutcome = provide { KtlsSys } {
+        try {
+            let _ = KtlsSys.setsockopt(raw, KTLS_SOL_TLS, opt, ptr, packed_len)?
+            std.os.KtlsOutcome.Enabled
+        } catch {
+            std.os.Errno { code } => ktls_map_errno(code),
+        }
+    }
+    std.mem.volatile_zero(mut info)
+    outcome
+}
+
+/// Attaches the `"tls"` ULP (accepting [[std.os.KtlsOutcome.AlreadyAttached]] only when the
+/// existing ULP is verified to be `"tls"`) and configures TLS 1.3 keys for `dir` only.
+///
+/// **Not idempotent:** see [[std.os.ktls_configure]]. Call once per direction (first `Tx` then
+/// `Rx`), or with a freshly derived `(key, iv)` when rotating keys.
+pub fn std.os.ktls_enable(
+    fd: std.os.BorrowedFd,
+    dir: std.os.KtlsDir,
+    cipher: std.os.KtlsCipher,
+    key: [u8],
+    iv: [u8],
+    seq: u64,
+) -> std.os.KtlsOutcome needs { std.os.Libc } {
+    if key.len() != cipher.key_len() || iv.len() != std.os.KTLS_IV_LEN {
+        return std.os.KtlsOutcome.InvalidInput
+    }
+    match std.os.ktls_attach_ulp(fd) {
+        std.os.KtlsOutcome.Enabled | std.os.KtlsOutcome.AlreadyAttached => {
+            std.os.ktls_configure(fd, dir, cipher, key, iv, seq)
+        }
+        other => other,
+    }
+}
+
+/// Scans `buf[0..controllen]` (64-bit Linux little-endian `cmsghdr` sequence) for the first
+/// `SOL_TLS` / [[std.os.KTLS_GET_RECORD_TYPE]] byte.
+pub fn std.os.ktls_parse_record_type_cmsg(buf: [u8], controllen: u64) -> Option<u8> {
+    let lim: u64 = if controllen < buf.len() { controllen } else { buf.len() }
+    let off: u64 = 0u64
+    while off + KTLS_CMSG_HDR_LEN <= lim {
+        let clen: u64 = std.bytes.load_u64_le(buf, off)
+        if clen < KTLS_CMSG_HDR_LEN || clen > lim - off { break }
+        let level: i32 = std.bytes.load_u32_le(buf, off + 8u64).to_i32()
+        let ctype: i32 = std.bytes.load_u32_le(buf, off + 12u64).to_i32()
+        if level == KTLS_SOL_TLS && ctype == std.os.KTLS_GET_RECORD_TYPE && clen >= KTLS_CMSG_LEN_U8 {
+            return .Some(buf[off + KTLS_CMSG_HDR_LEN])
+        }
+        let step: u64 = (clen + 7u64) & 0xffff_ffff_ffff_fff8u64
+        if step == 0u64 || step > lim - off { break }
+        off += step
+    }
+    Option.None
+}
+
+/// Issues a single `recvmsg(2)` syscall on a Linux kTLS `Rx` socket, capturing the `SOL_TLS` /
+/// [[std.os.KTLS_GET_RECORD_TYPE]] control byte so callers can distinguish TLS 1.3 handshake,
+/// alert, and `KeyUpdate` records from application data.
+///
+/// Single-syscall semantics: Linux's `tls_sw_recvmsg` does not preserve strict application-data
+/// record boundaries — it may coalesce consecutive application-data records into one call or
+/// return a partial record (though it stops before a record of a different content type). Passing
+/// an empty `buf` can return `bytes == 0` without EOF. Propagates `EINTR`, `EAGAIN`, and
+/// [[std.os.KTLS_EKEYEXPIRED_LINUX]] directly. Fails `ENOTSUP` on non-Linux hosts.
+pub fn std.os.ktls_recv(
+    fd: std.os.BorrowedFd,
+    mut buf: [u8],
+    flags: i32,
+) -> std.os.KtlsRecv needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let raw: i32 = fd.raw_fd()
+    if raw < 0 { fail std.os.Errno { code: std.os.EBADF } }
+    let iov: KtlsIov1 = KtlsIov1 {
+        base: if buf.len() == 0u64 { 0u64 } else { ktls_slice_ptr(buf) },
+        len: buf.len(),
+    }
+    let cmsg: KtlsCmsgBuf = KtlsCmsgBuf { bytes: [0u8; 64] }
+    let msg: NetMsgHdr2 = NetMsgHdr2 {
+        name: 0u64,
+        namelen: 0u32,
+        pad0: 0u32,
+        iov: ktls_iov_addr(iov),
+        iovlen: 1u64,
+        control: ktls_cmsg_addr(cmsg),
+        controllen: 64u64,
+        flags: 0i32,
+        pad1: 0i32,
+    }
+    let n: i64 = provide { KtlsSys } { KtlsSys.recvmsg(raw, mut msg, flags)? }
+    let got: u64 = if n <= 0i64 { 0u64 } else { n.to_u64() }
+    let rtype: Option<u8> = if msg.controllen > 0u64 {
+        std.os.ktls_parse_record_type_cmsg(cmsg.bytes, msg.controllen)
+    } else {
+        Option.None
+    }
+    std.os.KtlsRecv {
+        bytes: got,
+        record_type: rtype,
+        cmsg_truncated: (msg.flags & KTLS_MSG_CTRUNC) != 0i32,
+    }
+}
+
+/// Issues a single `sendmsg(2)` syscall with `MSG_NOSIGNAL | flags` and an explicit `SOL_TLS` /
+/// [[std.os.KTLS_SET_RECORD_TYPE]] control byte on a Linux kTLS `Tx` socket (for example
+/// [[std.os.TLS_RECORD_ALERT]] or post-handshake [[std.os.TLS_RECORD_HANDSHAKE]] messages).
+///
+/// Single-syscall semantics: Linux's `tls_sw_sendmsg` may split payloads exceeding the TLS record
+/// size across multiple records and may return a short write; an empty `bytes` slice need not emit
+/// a record. Linux rejects `MSG_MORE` combined with `TLS_SET_RECORD_TYPE` (`EINVAL`). Propagates
+/// `EINTR` and `EAGAIN` directly. Fails `ENOTSUP` on non-Linux hosts.
+pub fn std.os.ktls_send_record(
+    fd: std.os.BorrowedFd,
+    record_type: u8,
+    bytes: [u8],
+    flags: i32,
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: std.os.ENOTSUP } }
+    let raw: i32 = fd.raw_fd()
+    if raw < 0 { fail std.os.Errno { code: std.os.EBADF } }
+    let iov: KtlsIov1 = KtlsIov1 {
+        base: if bytes.len() == 0u64 { 0u64 } else { ktls_slice_ptr(bytes) },
+        len: bytes.len(),
+    }
+    let cmsg: KtlsCmsgBuf = KtlsCmsgBuf { bytes: [0u8; 64] }
+    std.bytes.store_u64_le_slice(mut cmsg.bytes, 0u64, KTLS_CMSG_LEN_U8)
+    std.bytes.store_u32_le_slice(mut cmsg.bytes, 8u64, KTLS_SOL_TLS.to_u32())
+    std.bytes.store_u32_le_slice(mut cmsg.bytes, 12u64, std.os.KTLS_SET_RECORD_TYPE.to_u32())
+    cmsg.bytes[16] = record_type
+    let msg: NetMsgHdr2 = NetMsgHdr2 {
+        name: 0u64,
+        namelen: 0u32,
+        pad0: 0u32,
+        iov: ktls_iov_addr(iov),
+        iovlen: 1u64,
+        control: ktls_cmsg_addr(cmsg),
+        controllen: KTLS_CMSG_SPACE_U8,
+        flags: 0i32,
+        pad1: 0i32,
+    }
+    let n: i64 = provide { KtlsSys } { KtlsSys.sendmsg(raw, msg, flags | std.os.MSG_NOSIGNAL)? }
+    if n <= 0i64 { 0u64 } else { n.to_u64() }
+}

@@ -1,0 +1,962 @@
+/// Edge routing, two-pass label placement, stroke cutting, arrowheads, and `Scene` IR emission.
+namespace mermaid
+
+priv const RTE_PORT_GAP: f32 = 14.0
+priv const RTE_CORNER_RADIUS: f32 = 12.0
+priv const RTE_DASH_PERIOD: f32 = 6.0
+priv const RTE_DASH_DUTY: f32 = 0.5
+priv const RTE_LABEL_PAD_X: f32 = 4.0
+priv const RTE_LABEL_PAD_Y: f32 = 2.0
+priv const RTE_LABEL_CUT_PAD_X: f32 = 3.0
+priv const RTE_LABEL_CUT_PAD_Y: f32 = 2.0
+priv const RTE_NODE_CUT_PAD: f32 = 1.5
+priv const RTE_PAR_MIN_SPAN: f32 = 16.0
+priv const RTE_PAR_GAP: f32 = 12.0
+
+@derive(Copy)
+priv struct RteInterval {
+    priv lo: f32
+    priv hi: f32
+}
+
+priv const ENDPOINT_LABEL_BACK_GAP: f32 = 6.0
+priv const ENDPOINT_LABEL_SIDE_GAP: f32 = 6.0
+priv const ENDPOINT_LABEL_MARGIN: f32 = 2.0
+priv const ENDPOINT_LABEL_PUSH_GAP: f32 = 2.5
+priv const SHAFT_TRIM_EPSILON: f32 = 0.05
+
+@derive(Copy, Eq)
+priv enum EndpointSide {
+    From
+    To
+}
+
+@derive(Copy, Eq)
+priv enum EdgeLoopKind {
+    Regular
+    SelfLoop
+}
+
+priv struct RtePlannedEdge {
+    priv valid: bool
+    priv invisible: bool
+    priv self_loop: bool
+    priv waypoints: Vec<Pt>
+    priv label_rect: Option<Rect>
+    priv label_from_rect: Option<Rect> = .None
+    priv label_to_rect: Option<Rect> = .None
+    priv src_rect: Rect
+    priv src_shape: NodeShape
+}
+
+priv const RTE_GRID_EMPTY: u32 = 0xffff_ffffu32
+
+priv struct RteGrid {
+    priv active: bool
+    priv gw: u64
+    priv gh: u64
+    priv min_x: f64
+    priv min_y: f64
+    priv inv_cx: f64
+    priv inv_cy: f64
+    priv head: Vec<u32>
+    priv next: Vec<u32>
+    priv item: Vec<u32>
+    priv overflow: Vec<u32>
+}
+
+priv struct RteCutCtx {
+    priv holes: Vec<RteInterval>
+    priv stamp: Vec<u32>
+    priv tick: u32
+}
+
+@derive(Copy)
+priv struct RteNodeFilter {
+    priv include_nodes: bool
+    priv skip0: u64
+    priv skip1: u64
+    priv has_src_sub: bool
+    priv has_dst_sub: bool
+    priv src_sub: Rect
+    priv dst_sub: Rect
+}
+
+priv fn node_group_id(subgraph_count: u64, node_index: u64) -> u32 {
+    subgraph_count.to_u32() + node_index.to_u32()
+}
+
+priv fn endpoint_neighbor(waypoints: Vec<Pt>, side: EndpointSide) -> Option<(Pt, Pt, f32)> {
+    let count = waypoints.len()
+    if count < 2 { return .None }
+    match side {
+        .From => {
+            let tip = waypoints[0]
+            for index in 1..count {
+                let other = waypoints[index]
+                let dist = std.f32.hypot(tip.x - other.x, tip.y - other.y)
+                if std.f32.is_finite(dist) && dist > 1e-4 {
+                    return .Some((tip, other, dist))
+                }
+            }
+            .None
+        },
+        .To => {
+            let tip = waypoints[count - 1]
+            let index = count - 1
+            while index > 0 {
+                index -= 1
+                let other = waypoints[index]
+                let dist = std.f32.hypot(tip.x - other.x, tip.y - other.y)
+                if std.f32.is_finite(dist) && dist > 1e-4 {
+                    return .Some((tip, other, dist))
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn endpoint_tangent(waypoints: Vec<Pt>, side: EndpointSide) -> Option<(Pt, f32, f32)> {
+    let .Some((tip, other, dist)) = endpoint_neighbor(waypoints, side) else { return .None }
+    .Some((tip, (tip.x - other.x) / dist, (tip.y - other.y) / dist))
+}
+
+priv fn endpoint_label_clear(
+    candidate: Rect,
+    placed_labels: Vec<Rect>,
+    label_grid: RteGrid,
+    nodes: Vec<PlacedNode>,
+    node_grid: RteGrid,
+) -> bool {
+    !rte_hits_any_rect(candidate, placed_labels, label_grid, -ENDPOINT_LABEL_MARGIN)
+        && !rte_hits_any_node(candidate, nodes, node_grid, -ENDPOINT_LABEL_MARGIN)
+}
+
+priv fn endpoint_label_candidate(
+    tip: Pt,
+    dir_x: f32,
+    dir_y: f32,
+    along: f32,
+    signed_side: f32,
+    width: f32,
+    height: f32,
+) -> Rect {
+    let perp_x = -dir_y
+    let perp_y = dir_x
+    let center_x = tip.x - dir_x * along + perp_x * signed_side
+    let center_y = tip.y - dir_y * along + perp_y * signed_side
+    Rect.new(center_x - width * 0.5, center_y - height * 0.5, width, height)
+}
+
+priv fn expand_finite_bounds(
+    rect: Rect,
+    mut has: bool,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) {
+    if std.f32.is_finite(rect.x) && std.f32.is_finite(rect.y) && std.f32.is_finite(rect.right()) && std.f32.is_finite(rect.bottom()) {
+        rte_expand_bounds(rect, mut has, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+}
+
+priv fn push_rect_past_bounds(candidate: Rect, min_pt: Pt, max_pt: Pt, normal_x: f32, normal_y: f32) -> Rect {
+    let next = candidate
+    if std.f32.abs(normal_x) >= std.f32.abs(normal_y) {
+        if normal_x >= 0.0 {
+            next.x = std.f32.max(next.x, max_pt.x + ENDPOINT_LABEL_PUSH_GAP)
+        } else {
+            next.x = std.f32.min(next.x, min_pt.x - next.w - ENDPOINT_LABEL_PUSH_GAP)
+        }
+    } else if normal_y >= 0.0 {
+        next.y = std.f32.max(next.y, max_pt.y + ENDPOINT_LABEL_PUSH_GAP)
+    } else {
+        next.y = std.f32.min(next.y, min_pt.y - next.h - ENDPOINT_LABEL_PUSH_GAP)
+    }
+    next
+}
+
+priv fn place_endpoint_label(
+    tip: Pt,
+    dir_x: f32,
+    dir_y: f32,
+    marker: EdgeEndMarker,
+    stroke_width: f32,
+    measured: MeasuredLines,
+    side: EndpointSide,
+    loop_kind: EdgeLoopKind,
+    own_label_rect: Option<Rect>,
+    placed_labels: Vec<Rect>,
+    label_grid: RteGrid,
+    nodes: Vec<PlacedNode>,
+    node_grid: RteGrid,
+    outer_bounds: Option<(Pt, Pt)>,
+) -> Rect {
+    let horizontal = std.f32.abs(dir_x) > std.f32.abs(dir_y)
+    let along_span = if horizontal { measured.w } else { measured.h }
+    let side_span = if horizontal { measured.h } else { measured.w }
+    let along = edge_marker_length(marker, stroke_width) + ENDPOINT_LABEL_BACK_GAP + along_span * 0.5
+    let side_base = ENDPOINT_LABEL_SIDE_GAP + side_span * 0.5
+    let preferred_sign: f32 = if loop_kind is .SelfLoop && side is .To { -1.0 } else { 1.0 }
+    let signs: [f32; 2] = [preferred_sign, -preferred_sign]
+
+    for sign in signs {
+        let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, side_base * sign, measured.w, measured.h)
+        if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+            return candidate
+        }
+    }
+
+    if own_label_rect is .Some(own_rect) {
+        let own_half = (if horizontal { own_rect.h } else { own_rect.w }) * 0.5
+        let clear_side = std.f32.max(side_base, own_half + side_span * 0.5 + ENDPOINT_LABEL_MARGIN + 1.0)
+        for sign in signs {
+            let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, clear_side * sign, measured.w, measured.h)
+            if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+                return candidate
+            }
+        }
+    }
+
+    let step = std.f32.max(8.0, side_span + 4.0)
+    for step_index in 1..=16 {
+        let offset = side_base + step * step_index.to_f32()
+        for sign in signs {
+            let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, offset * sign, measured.w, measured.h)
+            if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+                return candidate
+            }
+        }
+    }
+
+    let normal_x = -dir_y * preferred_sign
+    let normal_y = dir_x * preferred_sign
+    let pushed = endpoint_label_candidate(tip, dir_x, dir_y, along, side_base * preferred_sign, measured.w, measured.h)
+    match outer_bounds {
+        .Some((min_pt, max_pt)) => push_rect_past_bounds(pushed, min_pt, max_pt, normal_x, normal_y),
+        .None => pushed,
+    }
+}
+
+priv fn trim_polyline_into(waypoints: Vec<Pt>, pull_from: f32, pull_to: f32, mut out: Vec<Pt>) {
+    out.clear()
+    let count = waypoints.len()
+    if count < 2 { return }
+    let total_len: f32 = 0.0
+    for index in 0..(count - 1) {
+        total_len += std.f32.hypot(waypoints[index + 1].x - waypoints[index].x, waypoints[index + 1].y - waypoints[index].y)
+    }
+    if total_len <= pull_from + pull_to + SHAFT_TRIM_EPSILON { return }
+
+    let start_index: u64 = 0
+    let remaining_from = std.f32.max(0.0, pull_from)
+    let start_point = waypoints[0]
+    while start_index + 1 < count && remaining_from > 0.0 {
+        let first = waypoints[start_index]
+        let second = waypoints[start_index + 1]
+        let segment_len = std.f32.hypot(second.x - first.x, second.y - first.y)
+        if segment_len <= remaining_from {
+            remaining_from -= segment_len
+            start_index += 1
+            start_point = second
+        } else if segment_len <= remaining_from + SHAFT_TRIM_EPSILON {
+            remaining_from = 0.0
+            start_index += 1
+            start_point = second
+        } else {
+            start_point = rte_shift_toward(first, second, remaining_from)
+            break
+        }
+    }
+
+    let end_index = count - 1
+    let remaining_to = std.f32.max(0.0, pull_to)
+    let end_point = waypoints[end_index]
+    while end_index > 0 && remaining_to > 0.0 {
+        let last = waypoints[end_index]
+        let previous = waypoints[end_index - 1]
+        let segment_len = std.f32.hypot(last.x - previous.x, last.y - previous.y)
+        if segment_len <= remaining_to {
+            remaining_to -= segment_len
+            end_index -= 1
+            end_point = previous
+        } else if segment_len <= remaining_to + SHAFT_TRIM_EPSILON {
+            remaining_to = 0.0
+            end_index -= 1
+            end_point = previous
+        } else {
+            end_point = rte_shift_toward(last, previous, remaining_to)
+            break
+        }
+    }
+
+    if start_index >= end_index { return }
+    if start_index + 1 == end_index {
+        let segment_len = std.f32.hypot(waypoints[end_index].x - waypoints[start_index].x, waypoints[end_index].y - waypoints[start_index].y)
+        if segment_len <= remaining_from + remaining_to + SHAFT_TRIM_EPSILON { return }
+        if std.f32.hypot(end_point.x - start_point.x, end_point.y - start_point.y) <= SHAFT_TRIM_EPSILON { return }
+        out.push(start_point)
+        out.push(end_point)
+        return
+    }
+
+    out.push(start_point)
+    for index in (start_index + 1)..end_index {
+        out.push(waypoints[index])
+    }
+    out.push(end_point)
+}
+
+priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Error } {
+    let font = msr_sanitize_font(FontSpec { size_pt: style.font_pt })
+    let edge_font = msr_sanitize_font(FontSpec { size_pt: style.edge_font_pt })
+    let title_font = msr_sanitize_font(FontSpec { size_pt: style.title_font_pt, weight: 600 })
+    let sub_font = msr_sanitize_font(FontSpec { size_pt: style.edge_font_pt, weight: 600 })
+    let base_sw = clamp_finite(style.stroke_width, 0.25, 16.0, 1.5)
+    let thick_sw = clamp_finite(style.thick_stroke_width, 0.25, 16.0, 3.0)
+    let padding = clamp_finite(style.padding, 0.0, 2000.0, 20.0)
+
+    let n_s0 = placed.subgraphs.len()
+    let n_n0 = placed.nodes.len()
+    let n_e0 = placed.edges.len()
+    let fills: Vec<Fill> = Vec.with_capacity(n_s0 + n_n0 + n_e0)
+    let tris: Vec<SceneTri> = Vec.with_capacity(n_e0 + n_n0)
+    let strokes: Vec<Stroke> = Vec.with_capacity(n_s0 * 8u64 + n_n0 * 6u64 + n_e0 * 2u64)
+    let labels: Vec<Label> = Vec.with_capacity(n_s0 + n_n0)
+    let markers: Vec<Scene.Marker> = Vec.with_capacity(n_e0)
+    let out_subs: Vec<LayoutSubgraph> = Vec.with_capacity(placed.subgraphs.len())
+    let out_nodes: Vec<LayoutNode> = Vec.with_capacity(placed.nodes.len())
+    let out_edges: Vec<LayoutEdge> = Vec.with_capacity(placed.edges.len())
+
+    // 1. Subgraphs (layer 0, parent before child).
+    for i in 0..placed.subgraphs.len() {
+        let sg = placed.subgraphs[i]
+        let s_fill = sg.style.fill ?? style.cluster_fill
+        let s_border = sg.style.stroke ?? style.cluster_border
+        let s_ink = sg.style.text_color ?? style.muted
+        let s_sw = clamp_finite(sg.style.stroke_width ?? 1.25, 0.25, 16.0, 1.25)
+        let s_dash: f32 = if sg.style.dashed ?? false { RTE_DASH_PERIOD } else { 0.0 }
+        fills.push(Fill.Rect {
+            x: sg.rect.x, y: sg.rect.y, w: sg.rect.w, h: sg.rect.h,
+            radius: 8.0, corners: .Rounded, color: s_fill, layer: 0,
+        })
+        rte_emit_rounded_rect_border(sg.rect, 8.0, s_sw, s_dash, s_border, 0, i.to_u32(), mut strokes)
+        for li in 0..sg.title_lines.len() {
+            let line_txt = sg.title_lines[li]
+            if line_txt.len() == 0 { continue }
+            labels.push(Label {
+                key: rte_label_key('s', sg.id.index(), li),
+                text: line_txt.clone(),
+                x: sg.title_rect.x,
+                y: sg.title_rect.y + li.to_f32() * sg.title_line_h,
+                w: sg.title_rect.w,
+                h: sg.title_line_h,
+                font: sub_font, align: .Left, color: s_ink, group: i.to_u32(), is_edge_label: false,
+            })
+        }
+        out_subs.push(LayoutSubgraph {
+            id: sg.id, key: sg.key.clone(), title: sg.title.clone(),
+            title_lines: sg.title_lines.clone(), parent: sg.parent,
+            rect: sg.rect, title_rect: sg.title_rect, style: sg.style.clone(),
+        })
+    }
+
+    // 2. Nodes (layer 2).
+    let n_nodes = placed.nodes.len()
+    let group_base_node = node_group_id(placed.subgraphs.len(), 0)
+    for i in 0..n_nodes {
+        let pn = placed.nodes[i]
+        let grp = node_group_id(placed.subgraphs.len(), i)
+        let fill = pn.style.fill ?? style.node_fill
+        let border = pn.style.stroke ?? style.node_border
+        let ink = pn.style.text_color ?? style.text
+        let sw = clamp_finite(pn.style.stroke_width ?? base_sw, 0.25, 16.0, base_sw)
+        let dash_p: f32 = if pn.style.dashed ?? false { RTE_DASH_PERIOD } else { 0.0 }
+        rte_emit_node_shape(pn.shape, pn.rect, fill, border, sw, dash_p, grp, mut fills, mut tris, mut strokes)
+
+        let n_lines = pn.lines.len()
+        let total_h = n_lines.to_f32() * pn.line_h
+        let start_y = pn.rect.center().y - total_h * 0.5
+        for li in 0..n_lines {
+            let line_txt = pn.lines[li]
+            if line_txt.len() == 0 { continue }
+            labels.push(Label {
+                key: rte_label_key('n', pn.id.index(), li),
+                text: line_txt.clone(),
+                x: pn.rect.x,
+                y: start_y + li.to_f32() * pn.line_h,
+                w: pn.rect.w,
+                h: pn.line_h,
+                font, align: .Center, color: ink, group: grp, is_edge_label: false,
+            })
+        }
+        out_nodes.push(LayoutNode {
+            id: pn.id, key: pn.key.clone(), shape: pn.shape, rect: pn.rect,
+            lines: pn.lines.clone(), style: pn.style.clone(), rank: pn.rank, order: pn.order,
+        })
+    }
+
+    // 3. Edge Pass 1: plan waypoints and label rectangles for all edges so shafts cut against ALL labels.
+    let n_edges = placed.edges.len()
+    let n_ep = n_nodes + placed.subgraphs.len()
+    let par_shifts = rte_compute_parallel_shifts(placed)
+    let out_cnt: Vec<u32> = Vec.filled(n_ep, 0u32)
+    let in_cnt: Vec<u32> = Vec.filled(n_ep, 0u32)
+    let any_self = false
+    for ei in 0..n_edges {
+        let pe = placed.edges[ei]
+        if pe.line is .Invisible { continue }
+        if pe.self_loop { any_self = true; continue }
+        let su = rte_ep_slot(n_nodes, pe.from.index(), pe.from_subgraph)
+        let sv = rte_ep_slot(n_nodes, pe.to.index(), pe.to_subgraph)
+        if su < n_ep { out_cnt[su] += 1 }
+        if sv < n_ep { in_cnt[sv] += 1 }
+    }
+    let out_seen: Vec<u32> = Vec.filled(n_ep, 0u32)
+    let in_seen: Vec<u32> = Vec.filled(n_ep, 0u32)
+    let loop_cursor: Vec<f32> = if any_self { Vec.filled(n_ep, LAY_LOOP_W) } else { [] }
+    let loop_clear_h: Vec<f32> = if any_self { Vec.filled(n_ep, 0.0f32) } else { [] }
+    let loop_seen: Vec<u32> = if any_self { Vec.filled(n_ep, 0u32) } else { [] }
+    let horiz = placed.dir is .Right || placed.dir is .Left
+    let planned: Vec<RtePlannedEdge> = Vec.with_capacity(n_edges)
+    let n_lbl_edges: u64 = 0u64
+
+    for ei in 0..n_edges {
+        let pe = placed.edges[ei]
+        let src_opt = rte_endpoint_rect(placed, pe.from, pe.from_subgraph)
+        let dst_opt = rte_endpoint_rect(placed, pe.to, pe.to_subgraph)
+        if src_opt is .None || dst_opt is .None {
+            planned.push(RtePlannedEdge {
+                valid: false, invisible: false, self_loop: false, waypoints: [], label_rect: .None,
+                src_rect: Rect {}, src_shape: .Rect,
+            })
+            continue
+        }
+        let (sr, ss) = src_opt ?? (Rect {}, NodeShape.Rect)
+        let (dr, ds) = dst_opt ?? (Rect {}, NodeShape.Rect)
+        if pe.line is .Invisible {
+            planned.push(RtePlannedEdge {
+                valid: true, invisible: true, self_loop: pe.self_loop, waypoints: [], label_rect: .None,
+                src_rect: sr, src_shape: ss,
+            })
+            continue
+        }
+        if pe.self_loop {
+            let ls = rte_ep_slot(n_nodes, pe.from.index(), pe.from_subgraph)
+            let lk = loop_seen[ls]
+            loop_seen[ls] = lk + 1
+            let cy = sr.center().y
+            let max_dy = sr.h * 0.42
+            let base_dy = std.f32.min(max_dy, std.f32.clamp(sr.h * 0.22, 5.0, 14.0))
+            let dy = std.f32.min(max_dy, base_dy + lk.to_f32() * 3.0)
+            let loop_sw = if pe.line is .Thick { thick_sw } else { base_sw }
+            let loop_pull = std.f32.max(
+                edge_end_pullback(pe.head_from, pe.marker_from, loop_sw, style.line),
+                edge_end_pullback(pe.head_to, pe.marker_to, loop_sw, style.line),
+            )
+            let min_jog = std.f32.max(12.0, loop_pull + 2.0)
+            let loop_w = std.f32.max(loop_cursor[ls], loop_pull + 10.0)
+            let p0 = tri_boundary_point(ss, sr, Pt.new(sr.right(), cy - dy))
+            let p3 = tri_boundary_point(ss, sr, Pt.new(sr.right(), cy + dy))
+            let prev_ch = loop_clear_h[ls]
+            let need_half = if prev_ch > 0.0 { prev_ch + RTE_LABEL_CUT_PAD_Y + 6.0 } else { 0.0 }
+            let use_jog = lk >= 1 && need_half > (cy - p0.y) + 0.5
+            if use_jog {
+                loop_w = std.f32.max(loop_w, min_jog + 8.0)
+            }
+            let rx_out = sr.right() + loop_w
+            let loop_wps: Vec<Pt> = if use_jog {
+                let x_jog = std.f32.min(rx_out - 8.0, sr.right() + min_jog)
+                let top_y = cy - need_half
+                let bot_y = cy + need_half
+                [p0, Pt.new(x_jog, p0.y), Pt.new(x_jog, top_y), Pt.new(rx_out, top_y), Pt.new(rx_out, bot_y), Pt.new(x_jog, bot_y), Pt.new(x_jog, p3.y), p3]
+            } else {
+                [p0, Pt.new(rx_out, p0.y), Pt.new(rx_out, p3.y), p3]
+            }
+            let lr_opt: Option<Rect> = if pe.label_lines.len() > 0 {
+                let lw = pe.label_w + RTE_LABEL_PAD_X * 2.0
+                let lh = pe.label_h + RTE_LABEL_PAD_Y * 2.0
+                let lr = Rect.new(rx_out + 6.0, cy - lh * 0.5, lw, lh)
+                loop_cursor[ls] = loop_w + 6.0 + lw + 16.0
+                let hh = lh * 0.5
+                if hh > prev_ch { loop_clear_h[ls] = hh }
+                n_lbl_edges += 1u64
+                .Some(lr)
+            } else {
+                loop_cursor[ls] = loop_w + LAY_LOOP_STEP
+                .None
+            }
+            planned.push(RtePlannedEdge {
+                valid: true, invisible: false, self_loop: true,
+                waypoints: move loop_wps, label_rect: lr_opt,
+                src_rect: sr, src_shape: ss,
+            })
+            continue
+        }
+        let su = rte_ep_slot(n_nodes, pe.from.index(), pe.from_subgraph)
+        let sv = rte_ep_slot(n_nodes, pe.to.index(), pe.to_subgraph)
+        let oi = out_seen[su]
+        out_seen[su] = oi + 1
+        let ii = in_seen[sv]
+        in_seen[sv] = ii + 1
+        let oc = out_cnt[su]
+        let ic = in_cnt[sv]
+
+        let sc = sr.center()
+        let dc = dr.center()
+        let dlen = pe.dummy_points.len()
+        let shift = par_shifts[ei]
+        let has_bend = dlen == 0 && std.f32.abs(shift) > 0.1
+        let bend = Pt {}
+        if has_bend {
+            let tu = lay_endpoint_tag(pe.from.index(), pe.from_subgraph)
+            let tv = lay_endpoint_tag(pe.to.index(), pe.to_subgraph)
+            let c_a = if tu < tv { sc } else { dc }
+            let c_b = if tu < tv { dc } else { sc }
+            let dx = c_b.x - c_a.x
+            let dy = c_b.y - c_a.y
+            let len = std.f32.max(1.0, std.f32.hypot(dx, dy))
+            bend = Pt.new((sc.x + dc.x) * 0.5 + (-dy / len) * shift, (sc.y + dc.y) * 0.5 + (dx / len) * shift)
+        }
+        let first_t = if dlen > 0 { pe.dummy_points[0] } else if has_bend { bend } else { dc }
+        let last_t = if dlen > 0 { pe.dummy_points[dlen - 1] } else if has_bend { bend } else { sc }
+        let s_cnt = if pe.parallel_count > 1 { 1u32 } else { oc }
+        let d_cnt = if pe.parallel_count > 1 { 1u32 } else { ic }
+        let p_start = rte_port_point(ss, sr, first_t, oi, s_cnt)
+        let p_end = rte_port_point(ds, dr, last_t, ii, d_cnt)
+        let waypoints: Vec<Pt> = if dlen == 0 && !has_bend {
+            [p_start, p_end]
+        } else if has_bend {
+            [p_start, bend, p_end]
+        } else {
+            let wv: Vec<Pt> = Vec.with_capacity(dlen + 2)
+            wv.push(p_start)
+            for k in 0..dlen { wv.push(pe.dummy_points[k]) }
+            wv.push(p_end)
+            move wv
+        }
+
+        let n_wp = waypoints.len()
+        let lr_opt: Option<Rect> = if pe.label_lines.len() > 0 {
+            let mid_pt = if n_wp % 2 == 1 {
+                waypoints[n_wp / 2]
+            } else {
+                let a = waypoints[n_wp / 2 - 1]
+                let b = waypoints[n_wp / 2]
+                Pt.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+            }
+            let lw = pe.label_w + RTE_LABEL_PAD_X * 2.0
+            let lh = pe.label_h + RTE_LABEL_PAD_Y * 2.0
+            n_lbl_edges += 1u64
+            .Some(Rect.new(mid_pt.x - lw * 0.5, mid_pt.y - lh * 0.5, lw, lh))
+        } else { .None }
+
+        planned.push(RtePlannedEdge {
+            valid: true, invisible: false, self_loop: false,
+            waypoints: move waypoints, label_rect: lr_opt,
+            src_rect: sr, src_shape: ss,
+        })
+    }
+
+    // 3b. Build expanded node spatial index and resolve overlapping edge labels before building cut rects.
+    let exp_nodes: Vec<Rect> = Vec.with_capacity(n_nodes)
+    let cur_right: f32 = 0.0; let has_right = false
+    let gx0: f32 = 0.0; let gy0: f32 = 0.0; let gx1: f32 = 0.0; let gy1: f32 = 0.0; let g_has = false
+    for ni in 0..n_nodes {
+        let nr = placed.nodes[ni].rect
+        let er = Rect.expand(nr, RTE_NODE_CUT_PAD, RTE_NODE_CUT_PAD)
+        exp_nodes.push(er)
+        let rr = nr.right() + 12.0
+        if !has_right || rr > cur_right { cur_right = rr; has_right = true }
+        expand_finite_bounds(er, mut g_has, mut gx0, mut gy0, mut gx1, mut gy1)
+    }
+    let node_grid = rte_grid_new(gx0.to_f64(), gy0.to_f64(), gx1.to_f64(), gy1.to_f64(), n_nodes, g_has)
+    for ni in 0..n_nodes { rte_grid_insert(mut node_grid, ni.to_u32(), exp_nodes[ni]) }
+    let n_end_lbls: u64 = 0
+    for ei in 0..n_edges {
+        if !planned[ei].valid || planned[ei].invisible { continue }
+        if placed.edges[ei].label_from is .Some { n_end_lbls += 1 }
+        if placed.edges[ei].label_to is .Some { n_end_lbls += 1 }
+    }
+    let total_lbl_cap = n_lbl_edges + n_end_lbls
+    let lbl_grid = rte_grid_new(gx0.to_f64(), gy0.to_f64(), gx1.to_f64(), gy1.to_f64(), total_lbl_cap, g_has)
+    let placed_lbls: Vec<Rect> = Vec.with_capacity(total_lbl_cap)
+    let all_label_cuts: Vec<Rect> = Vec.with_capacity(total_lbl_cap)
+    if n_lbl_edges > 0u64 {
+        for ei in 0..n_edges {
+            if planned[ei].valid && planned[ei].self_loop {
+                if planned[ei].label_rect is .Some(orig) {
+                    let chosen = rte_relocate_label(orig, planned[ei].waypoints, horiz, true, placed_lbls, lbl_grid, placed.nodes, node_grid, has_right, cur_right)
+                    planned[ei].label_rect = .Some(chosen)
+                    let rr = chosen.right() + 12.0
+                    if !has_right || rr > cur_right { cur_right = rr; has_right = true }
+                    let lcut = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
+                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), lcut)
+                    placed_lbls.push(chosen)
+                    all_label_cuts.push(lcut)
+                }
+            }
+        }
+        for ei in 0..n_edges {
+            if !planned[ei].valid || planned[ei].invisible || planned[ei].self_loop { continue }
+            let .Some(orig) = planned[ei].label_rect else { continue }
+            let chosen = rte_relocate_label(orig, planned[ei].waypoints, horiz, false, placed_lbls, lbl_grid, placed.nodes, node_grid, has_right, cur_right)
+            planned[ei].label_rect = .Some(chosen)
+            let c_rr = chosen.right() + 12.0
+            if !has_right || c_rr > cur_right { cur_right = c_rr; has_right = true }
+            let lcut = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
+            rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), lcut)
+            placed_lbls.push(chosen)
+            all_label_cuts.push(lcut)
+        }
+    }
+    if n_end_lbls > 0 {
+        let has_outer = false
+        let out_x0: f32 = 0.0
+        let out_y0: f32 = 0.0
+        let out_x1: f32 = 0.0
+        let out_y1: f32 = 0.0
+        for node in placed.nodes {
+            expand_finite_bounds(node.rect, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
+        }
+        for existing in placed_lbls {
+            expand_finite_bounds(existing, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
+        }
+        for ei in 0..n_edges {
+            if !planned[ei].valid || planned[ei].invisible { continue }
+            let pe = placed.edges[ei]
+            let sw = if pe.line is .Thick { thick_sw } else { base_sw }
+            let loop_kind: EdgeLoopKind = if planned[ei].self_loop { .SelfLoop } else { .Regular }
+            if pe.label_from is .Some(measured_from) {
+                if endpoint_tangent(planned[ei].waypoints, .From) is .Some((tip, dir_x, dir_y)) {
+                    let outer: Option<(Pt, Pt)> = if has_outer { .Some((Pt.new(out_x0, out_y0), Pt.new(out_x1, out_y1))) } else { .None }
+                    let chosen = place_endpoint_label(
+                        tip, dir_x, dir_y, pe.marker_from, sw, measured_from, .From, loop_kind,
+                        planned[ei].label_rect, placed_lbls, lbl_grid, placed.nodes, node_grid, outer,
+                    )
+                    planned[ei].label_from_rect = .Some(chosen)
+                    let cut_rect = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
+                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), cut_rect)
+                    placed_lbls.push(chosen)
+                    all_label_cuts.push(cut_rect)
+                    expand_finite_bounds(chosen, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
+                }
+            }
+            if pe.label_to is .Some(measured_to) {
+                if endpoint_tangent(planned[ei].waypoints, .To) is .Some((tip, dir_x, dir_y)) {
+                    let outer: Option<(Pt, Pt)> = if has_outer { .Some((Pt.new(out_x0, out_y0), Pt.new(out_x1, out_y1))) } else { .None }
+                    let chosen = place_endpoint_label(
+                        tip, dir_x, dir_y, pe.marker_to, sw, measured_to, .To, loop_kind,
+                        planned[ei].label_rect, placed_lbls, lbl_grid, placed.nodes, node_grid, outer,
+                    )
+                    planned[ei].label_to_rect = .Some(chosen)
+                    let cut_rect = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
+                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), cut_rect)
+                    placed_lbls.push(chosen)
+                    all_label_cuts.push(cut_rect)
+                    expand_finite_bounds(chosen, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
+                }
+            }
+        }
+    }
+
+    // 4. Edge Pass 2: emit edge strokes (cut against all label rects + unrelated nodes), arrowheads, and labels.
+    let group_base_edge = group_base_node + n_nodes.to_u32()
+    let stamp_len = if node_grid.active || lbl_grid.active { n_nodes + all_label_cuts.len() } else { 0u64 }
+    let cut_ctx = RteCutCtx { holes: [], stamp: Vec.filled(stamp_len, 0u32), tick: 0u32 }
+    let no_node_flt = RteNodeFilter { include_nodes: false, skip0: n_nodes, skip1: n_nodes, has_src_sub: false, has_dst_sub: false, src_sub: Rect {}, dst_sub: Rect {} }
+    let draw_pts: Vec<Pt> = []
+    for ei in 0..n_edges {
+        let pe = placed.edges[ei]
+        let pl = planned[ei]
+        if !pl.valid { continue }
+        if pl.invisible {
+            out_edges.push(LayoutEdge {
+                id: pe.id, from: pe.from, to: pe.to,
+                from_subgraph: pe.from_subgraph, to_subgraph: pe.to_subgraph,
+                line: pe.line, head_from: pe.head_from, head_to: pe.head_to,
+                reversed: pe.reversed, self_loop: pe.self_loop,
+                waypoints: [], label_rect: .None, label_lines: [],
+            })
+            continue
+        }
+        let grp = group_base_edge + ei.to_u32()
+        let sw = if pe.line is .Thick { thick_sw } else { base_sw }
+        let dash_p: f32 = if pe.line is .Dotted { RTE_DASH_PERIOD } else { 0.0 }
+        let wps = pl.waypoints
+        let n_wp = wps.len()
+
+        if pl.self_loop && n_wp == 4 {
+            let p0 = wps[0]
+            let p1 = wps[1]
+            let p2 = wps[2]
+            let p3 = wps[3]
+            let rx_out = p1.x
+            let loop_w = std.f32.max(1.0, rx_out - pl.src_rect.right())
+            let rad = std.f32.min(8.0, std.f32.min(loop_w * 0.45, std.f32.abs(p2.y - p1.y) * 0.45))
+            let pull_s = edge_end_pullback(pe.head_from, pe.marker_from, sw, style.line)
+            let pull_e = edge_end_pullback(pe.head_to, pe.marker_to, sw, style.line)
+            let s0 = Pt.new(std.f32.min(rx_out - rad, p0.x + pull_s), p0.y)
+            let s3 = Pt.new(std.f32.min(rx_out - rad, p3.x + pull_e), p3.y)
+            let hp = std.f32.HALF_PI
+            rte_emit_cut_line(s0, Pt.new(rx_out - rad, p0.y), all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            if rad > 0.25 {
+                strokes.push(rte_arc_stroke(rx_out - rad, p0.y + rad, rad, -hp, 0.0, sw, dash_p, style.line, 1, grp))
+            }
+            if p2.y - p1.y > rad * 2.0 + 0.05 {
+                rte_emit_cut_line(Pt.new(rx_out, p0.y + rad), Pt.new(rx_out, p3.y - rad), all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            }
+            if rad > 0.25 {
+                strokes.push(rte_arc_stroke(rx_out - rad, p3.y - rad, rad, 0.0, hp, sw, dash_p, style.line, 1, grp))
+            }
+            rte_emit_cut_line(s3, Pt.new(rx_out - rad, p3.y), all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            emit_edge_end_marker(pe.head_from, pe.marker_from, p0, p1, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            emit_edge_end_marker(pe.head_to, pe.marker_to, p3, p2, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+        } else if pl.self_loop && n_wp == 8 {
+            let pull_s = edge_end_pullback(pe.head_from, pe.marker_from, sw, style.line)
+            let pull_e = edge_end_pullback(pe.head_to, pe.marker_to, sw, style.line)
+            let s0 = Pt.new(std.f32.min(wps[1].x, wps[0].x + pull_s), wps[0].y)
+            let s7 = Pt.new(std.f32.min(wps[6].x, wps[7].x + pull_e), wps[7].y)
+            rte_emit_cut_line(s0, wps[1], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(wps[1], wps[2], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(wps[2], wps[3], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(wps[3], wps[4], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(wps[5], wps[4], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(wps[5], wps[6], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            rte_emit_cut_line(s7, wps[6], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+            emit_edge_end_marker(pe.head_from, pe.marker_from, wps[0], wps[1], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            emit_edge_end_marker(pe.head_to, pe.marker_to, wps[7], wps[6], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+        } else if n_wp >= 2 {
+            let flt = RteNodeFilter {
+                include_nodes: true,
+                skip0: if pe.from_subgraph is .None { pe.from.index() } else { n_nodes },
+                skip1: if pe.to_subgraph is .None { pe.to.index() } else { n_nodes },
+                has_src_sub: pe.from_subgraph is .Some(_),
+                has_dst_sub: pe.to_subgraph is .Some(_),
+                src_sub: if pe.from_subgraph is .Some(fs) { placed.subgraphs[fs.index()].rect } else { Rect {} },
+                dst_sub: if pe.to_subgraph is .Some(ts) { placed.subgraphs[ts.index()].rect } else { Rect {} },
+            }
+            let pull_s = edge_end_pullback(pe.head_from, pe.marker_from, sw, style.line)
+            let pull_e = edge_end_pullback(pe.head_to, pe.marker_to, sw, style.line)
+            if n_wp == 2 {
+                let segment_len = std.f32.hypot(wps[1].x - wps[0].x, wps[1].y - wps[0].y)
+                if segment_len > pull_s + pull_e + SHAFT_TRIM_EPSILON {
+                    let d0 = if pull_s > 0.0 { rte_shift_toward(wps[0], wps[1], pull_s) } else { wps[0] }
+                    let d1 = if pull_e > 0.0 { rte_shift_toward(wps[1], wps[0], pull_e) } else { wps[1] }
+                    rte_emit_cut_line(d0, d1, all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                }
+            } else {
+                trim_polyline_into(wps, pull_s, pull_e, mut draw_pts)
+                let draw_count = draw_pts.len()
+                if draw_count == 2 {
+                    rte_emit_cut_line(draw_pts[0], draw_pts[1], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                } else if draw_count >= 3 {
+                    let cur = draw_pts[0]
+                    for k in 1..(draw_count - 1) {
+                        let corner = draw_pts[k]
+                        let next = draw_pts[k + 1]
+                        let l1 = std.f32.hypot(corner.x - cur.x, corner.y - cur.y)
+                        let l2 = std.f32.hypot(next.x - corner.x, next.y - corner.y)
+                        let rad = std.f32.min(RTE_CORNER_RADIUS, std.f32.min(l1, l2) * 0.35)
+                        if rad > 1.0 {
+                            let enter = rte_shift_toward(corner, cur, rad)
+                            let exit = rte_shift_toward(corner, next, rad)
+                            rte_emit_cut_line(cur, enter, all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                            rte_emit_cut_quad(enter, corner, exit, all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                            cur = exit
+                        } else {
+                            rte_emit_cut_line(cur, corner, all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                            cur = corner
+                        }
+                    }
+                    rte_emit_cut_line(cur, draw_pts[draw_count - 1], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
+                }
+            }
+            if endpoint_neighbor(wps, .From) is .Some((tip, other, _)) {
+                emit_edge_end_marker(pe.head_from, pe.marker_from, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            }
+            if endpoint_neighbor(wps, .To) is .Some((tip, other, _)) {
+                emit_edge_end_marker(pe.head_to, pe.marker_to, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            }
+        }
+
+        if pl.label_rect is .Some(lr) {
+            rte_emit_edge_label(lr, pe.label_lines, pe.label_line_h, pe.id, grp, style, edge_font, mut fills, mut labels)?
+        }
+        if pl.label_from_rect is .Some(from_rect) && pe.label_from is .Some(measured_from) {
+            seq_emit_lines(mut labels, 'f', pe.id.index(), measured_from, from_rect.x, from_rect.y, from_rect.w, edge_font, .Center, style.muted, true, grp)?
+        }
+        if pl.label_to_rect is .Some(to_rect) && pe.label_to is .Some(measured_to) {
+            seq_emit_lines(mut labels, 'g', pe.id.index(), measured_to, to_rect.x, to_rect.y, to_rect.w, edge_font, .Center, style.muted, true, grp)?
+        }
+        out_edges.push(LayoutEdge {
+            id: pe.id, from: pe.from, to: pe.to,
+            from_subgraph: pe.from_subgraph, to_subgraph: pe.to_subgraph,
+            line: pe.line, head_from: pe.head_from, head_to: pe.head_to,
+            reversed: pe.reversed, self_loop: pl.self_loop,
+            waypoints: wps.clone(),
+            label_rect: pl.label_rect,
+            label_lines: pe.label_lines.clone(),
+        })
+    }
+
+    // 5. Recompute exact tight bounds across all emitted geometry (including edge labels & parallel bends).
+    let has_b = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for i in 0..out_nodes.len() { rte_expand_bounds(out_nodes[i].rect, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y) }
+    for i in 0..out_subs.len() { rte_expand_bounds(out_subs[i].rect, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y) }
+    for i in 0..out_edges.len() {
+        for k in 0..out_edges[i].waypoints.len() {
+            rte_expand_pt(out_edges[i].waypoints[k], mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+        }
+        if out_edges[i].label_rect is .Some(lr) {
+            rte_expand_bounds(lr, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+        }
+    }
+    for i in 0..tris.len() {
+        rte_expand_pt(tris[i].a, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+        rte_expand_pt(tris[i].b, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+        rte_expand_pt(tris[i].c, mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+    for i in 0..labels.len() {
+        let l = labels[i]
+        rte_expand_bounds(Rect.new(l.x, l.y, l.w, l.h), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+    for i in 0..strokes.len() {
+        let s = strokes[i]
+        let half = std.f32.max(0.0, s.width * 0.5)
+        let span = half * 2.0
+        match s.kind {
+            .Line => {
+                rte_expand_bounds(Rect.new(s.p0.x - half, s.p0.y - half, span, span), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+                rte_expand_bounds(Rect.new(s.p1.x - half, s.p1.y - half, span, span), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+            },
+            .QuadBezier => {
+                rte_expand_bounds(Rect.new(s.p0.x - half, s.p0.y - half, span, span), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+                rte_expand_bounds(Rect.new(s.ctrl.x - half, s.ctrl.y - half, span, span), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+                rte_expand_bounds(Rect.new(s.p1.x - half, s.p1.y - half, span, span), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+            },
+            .Arc => {
+                let rad = std.f32.max(0.0, s.p1.x) + half
+                rte_expand_bounds(Rect.new(s.p0.x - rad, s.p0.y - rad, rad * 2.0, rad * 2.0), mut has_b, mut min_x, mut min_y, mut max_x, mut max_y)
+            },
+        }
+    }
+
+    let title_w: f32 = if placed.title_rect is .Some(tr) { tr.w } else { 0.0 }
+    let title_h: f32 = if placed.title_rect is .Some(tr) { tr.h } else { 0.0 }
+    let title_off: f32 = if placed.title is .Some(_) { title_h + 14.0 } else { 0.0 }
+    let content_w = if has_b { std.f32.max(0.0, max_x - min_x) } else { 0.0 }
+    let content_h = if has_b { std.f32.max(0.0, max_y - min_y) } else { 0.0 }
+    let final_w = std.f32.max(1.0, std.f32.max(content_w + padding * 2.0, title_w + padding * 2.0))
+    let final_h = std.f32.max(1.0, content_h + padding * 2.0 + title_off)
+    check_canvas_dim(final_w)?
+    check_canvas_dim(final_h)?
+    let dx = if has_b { (final_w - content_w) * 0.5 - min_x } else { 0.0 }
+    let dy = if has_b { padding + title_off - min_y } else { 0.0 }
+    if std.f32.abs(dx) > 1e-4 || std.f32.abs(dy) > 1e-4 {
+        for out_node in mut out_nodes {
+            out_node.rect.x += dx
+            out_node.rect.y += dy
+        }
+        for out_sub in mut out_subs {
+            out_sub.rect.x += dx
+            out_sub.rect.y += dy
+            out_sub.title_rect.x += dx
+            out_sub.title_rect.y += dy
+        }
+        for edge in mut out_edges {
+            for waypoint in mut edge.waypoints {
+                waypoint.x += dx
+                waypoint.y += dy
+            }
+            if edge.label_rect is .Some(lr) {
+                edge.label_rect = .Some(Rect.new(lr.x + dx, lr.y + dy, lr.w, lr.h))
+            }
+        }
+        for fill in mut fills {
+            match fill {
+                .Rect { x, y, w, h, radius, corners, color, layer } => {
+                    fill = Fill.Rect { x: x + dx, y: y + dy, w, h, radius, corners, color, layer }
+                },
+                .Tris { .. } => {},
+            }
+        }
+        for tri in mut tris {
+            tri.a.x += dx; tri.a.y += dy
+            tri.b.x += dx; tri.b.y += dy
+            tri.c.x += dx; tri.c.y += dy
+        }
+        for stroke in mut strokes {
+            let s = stroke
+            match s.kind {
+                .Line => {
+                    stroke.p0.x += dx; stroke.p0.y += dy
+                    stroke.p1.x += dx; stroke.p1.y += dy
+                },
+                .QuadBezier => {
+                    stroke.p0.x += dx; stroke.p0.y += dy
+                    stroke.ctrl.x += dx; stroke.ctrl.y += dy
+                    stroke.p1.x += dx; stroke.p1.y += dy
+                },
+                .Arc => {
+                    stroke.p0.x += dx; stroke.p0.y += dy
+                },
+            }
+        }
+        for label in mut labels {
+            label.x += dx
+            label.y += dy
+        }
+        for marker in mut markers {
+            marker.at.x += dx
+            marker.at.y += dy
+        }
+    }
+
+    // 6. Optional diagram title (centered in final width).
+    if placed.title is .Some(_) && placed.title_rect is .Some(tr) {
+        let tx = (final_w - tr.w) * 0.5
+        for li in 0..placed.title_lines.len() {
+            let line_txt = placed.title_lines[li]
+            if line_txt.len() == 0 { continue }
+            if labels.len() >= MAX_TOTAL_LABELS {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_TOTAL_LABELS, line: 1, col: 1 }
+            }
+            labels.push(Label {
+                key: rte_label_key('t', 0, li),
+                text: line_txt.clone(),
+                x: tx,
+                y: padding + li.to_f32() * placed.title_line_h,
+                w: tr.w,
+                h: placed.title_line_h,
+                font: title_font, align: .Center, color: style.text, group: 0, is_edge_label: false,
+            })
+        }
+    }
+
+    let fit_scale = compute_fit_scale(style, final_w)
+
+    Scene {
+        kind: .Flowchart,
+        dir: placed.dir,
+        turned: placed.turned,
+        title: placed.title.clone(),
+        width: final_w,
+        height: final_h,
+        fit_scale,
+        nodes: move out_nodes,
+        edges: move out_edges,
+        subgraphs: move out_subs,
+        fills: move fills,
+        tris: move tris,
+        strokes: move strokes,
+        labels: move labels,
+        markers: move markers,
+    }
+}

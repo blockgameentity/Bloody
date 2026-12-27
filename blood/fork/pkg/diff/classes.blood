@@ -1,0 +1,475 @@
+namespace diff
+
+/// 1-based equivalence classes. Within the dictionary "left" is the
+/// indexed input (the shorter of the two) and "right" probes it. Zero
+/// means "no match". A tag hit always needs a representative byte check.
+@derive(Copy)
+priv struct Class {
+    priv line: u32
+    priv len: u32
+    priv left: u32
+    priv right: u32
+}
+
+priv const SMALL_ID_MASK: u32 = 0x000f_ffffu32
+priv const SMALL_TAG_MASK: u32 = 0xfff0_0000u32
+priv const SMALL_LIMIT: u64 = 0x000f_ffffu64
+
+/// Open-addressed table packing `(tag << 32) | id` into 8-byte slots, or `(tag12 << 20) | id20`
+/// into 4-byte `small` slots when the indexed side has fewer than 1,048,575 lines (halving
+/// table footprint and L2/L3 cache misses at the same low load factor).
+priv struct Dictionary {
+    priv slots: Vec<u64>
+    priv small: Vec<u32> = []
+    priv items: Vec<Class>
+    priv active_cap: u64 = 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dict_init_cap(na: u64) -> (u64, u64) {
+    let cap: u64 = 16
+    while cap < 16384 && (cap >> 1) <= na { cap <<= 1 }
+    (cap, if na < 4096 { na } else { 4096 })
+}
+
+@inline(always)
+priv fn match_class(a: [u8], sa: [u64], c: Class, line: [u8]) -> bool {
+    c.len.to_u64() == line.len && bytes_eq_inline(a[sa[c.line.to_u64()]..sa[c.line.to_u64() + 1]], line)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn try_sync_run(a: [u8], sa: [u64], b: [u8], sb: [u64], left: [u32], mut items: [Class],
+                     mut right: Vec<u32>, na: u64, nb: u64, mut next_a: u64, mut j: u64) -> bool {
+    let sa0 = sa[next_a]
+    let sa1 = sa[next_a + 1]
+    let sb0 = sb[j]
+    let sb1 = sb[j + 1]
+    if sa1 - sa0 != sb1 - sb0 || !bytes_eq_inline(a[sa0..sa1], b[sb0..sb1]) { return false }
+    let id = left[next_a]
+    items[id.to_u64() - 1].right += 1
+    right.push(id)
+    next_a += 1
+    j += 1
+    // If a second consecutive line also aligns, SIMD-scan the whole synchronized run.
+    if next_a < na && j < nb {
+        let s2a0 = sa[next_a]
+        let s2b0 = sb[j]
+        if sa[next_a + 1] - s2a0 == sb[j + 1] - s2b0 && bytes_eq_inline(a[s2a0..sa[next_a + 1]], b[s2b0..sb[j + 1]]) {
+            let a_lim = s2a0 + common_prefix_bytes(a[s2a0..sa[na]], b[s2b0..sb[nb]])
+            while next_a < na && j < nb && sa[next_a + 1] <= a_lim && sa[next_a + 1] - sa[next_a] == sb[j + 1] - sb[j] {
+                let rid = left[next_a]
+                items[rid.to_u64() - 1].right += 1
+                right.push(rid)
+                next_a += 1
+                j += 1
+            }
+        }
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn grow_small_to(mut dict: Dictionary, cap: u64, a: [u8], sa: [u64]) {
+    let mask = cap - 1
+    if dict.small.len() < cap { dict.small = Vec.filled(cap, 0u32) }
+    else {
+        let clr = dict.small.slice_mut(0, cap)
+        for item in mut clr { item = 0u32 }
+    }
+    let small = dict.small.slice_mut(0, cap)
+    for id0 in 0..dict.items.len() {
+        let rep = dict.items[id0].line.to_u64()
+        let tag = hash_line(a[sa[rep]..sa[rep + 1]]).wrapping_mul(HASH_MIX) >> 32
+        let j = tag & mask
+        while small[j] != 0u32 { j = (j + 1) & mask }
+        small[j] = ((tag >> 20) << 20).to_u32() | (id0 + 1).to_u32()
+    }
+    dict.active_cap = cap
+}
+
+/// Shared line-indexing loop for `index_into_dict_small` (`small_mode = true`, 32-bit packed
+/// slots) and `index_into_dict` (`small_mode = false`, 64-bit slots). Always inlined so
+/// `small_mode` constant-folds at both wrappers.
+@inline(always)
+@overflow(wrap)
+priv fn index_into_dict_with(a: [u8], sa: [u64], mut left: Vec<u32>, mut dict: Dictionary, small_mode: bool) {
+    let na = sa.len - 1
+    if small_mode { dict.slots.clear() } else { dict.small.clear() }
+    let (cap, init_items) = dict_init_cap(na)
+    if small_mode {
+        if dict.small.len() < cap { dict.small = Vec.filled(cap, 0u32) }
+        else { let clr = dict.small.slice_mut(0, cap); for item in mut clr { item = 0u32 } }
+    } else {
+        if dict.slots.len() < cap { dict.slots = Vec.filled(cap, 0u64) }
+        else { let clr = dict.slots.slice_mut(0, cap); for item in mut clr { item = 0u64 } }
+    }
+    dict.active_cap = cap
+    dict.items.clear()
+    dict.items.reserve(init_items)
+    if na == 0 || sa.len != na + 1 { return }
+    let mask = cap - 1
+    let thresh = (cap * 2 + 2) / 3
+    let sampled = false
+    let prev = sa[0]
+    let i: u64 = 0
+    while i < na {
+        if !sampled && i == 4096 && na > 8192 {
+            sampled = true
+            let est = (dict.items.len() * na) / 4096
+            let want = next_pow2(est * 2)
+            if want > cap {
+                if small_mode { grow_small_to(mut dict, want, a, sa) } else { grow_to(mut dict, want) }
+                cap = dict.active_cap; mask = cap - 1; thresh = (cap * 2 + 2) / 3
+            }
+            if est > dict.items.len() { dict.items.reserve(est - dict.items.len()) }
+        }
+        let items_len = dict.items.len()
+        if items_len >= thresh {
+            if small_mode { grow_small_to(mut dict, cap * 2, a, sa) } else { grow_to(mut dict, cap * 2) }
+            cap = dict.active_cap; mask = cap - 1; thresh = (cap * 2 + 2) / 3
+        }
+        let small = dict.small.slice_mut(0, if small_mode { cap } else { 0 })
+        let slots = dict.slots.slice_mut(0, if small_mode { 0 } else { cap })
+        let batch_end = if !sampled && na > 8192 && i < 4096 { 4096u64 } else { na }
+        if (if small_mode { small.len } else { slots.len }) == cap {
+            while i < batch_end && items_len < thresh {
+                let cur = sa[i + 1]
+                let line = a[prev..cur]
+                let tag = hash_line(line).wrapping_mul(HASH_MIX) >> 32
+                let fp = ((tag >> 20) << 20).to_u32()
+                let at = tag & mask
+                loop {
+                    let entry = if small_mode { small[at].to_u64() } else { slots[at] }
+                    if entry == 0u64 {
+                        items_len += 1
+                        let fresh = items_len.to_u32()
+                        dict.items.push(Class { line: i.to_u32(), len: line.len.to_u32(), left: 1, right: 0 })
+                        if small_mode { small[at] = fp | fresh } else { slots[at] = (tag << 32) | fresh.to_u64() }
+                        left.push(fresh)
+                        break
+                    }
+                    let hit = if small_mode { (entry.to_u32() & SMALL_TAG_MASK) == fp } else { (entry >> 32) == tag }
+                    if hit {
+                        let id = if small_mode { entry.to_u32() & SMALL_ID_MASK } else { (entry & 0xffff_ffffu64).to_u32() }
+                        let pos = id.to_u64() - 1
+                        if match_class(a, sa, dict.items[pos], line) {
+                            dict.items[pos].left += 1
+                            left.push(id)
+                            break
+                        }
+                    }
+                    at = (at + 1) & mask
+                }
+                prev = cur
+                i += 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn index_into_dict_small(a: [u8], sa: [u64], mut left: Vec<u32>, mut dict: Dictionary) {
+    if sa.len == 0 {
+        dict.slots.clear(); dict.small.clear(); dict.items.clear(); dict.active_cap = 0
+        return
+    }
+    index_into_dict_with(a, sa, mut left, mut dict, true)
+}
+
+@overflow(wrap)
+priv fn probe_classes_small(mut dict: Dictionary, a: [u8], sa: [u64], b: [u8], sb: [u64], left: [u32], mut right: Vec<u32>) -> bool {
+    if sa.len == 0 || sb.len == 0 { return false }
+    let na = sa.len - 1
+    let nb = sb.len - 1
+    if left.len < na { return false }
+    let cap = if dict.active_cap > 0 { dict.active_cap } else { dict.small.len() }
+    if cap == 0 || cap > dict.small.len() { return false }
+    let small = dict.small.view_of()[0..cap]
+    let items_n = dict.items.len()
+    let items = dict.items.slice_mut(0, items_n)
+    if cap == 0 || sa.len != na + 1 || sb.len != nb + 1 || items.len != items_n { return false }
+    let mask = cap - 1
+    let shared = false
+    let next_a: u64 = 0
+    let j: u64 = 0
+    while j < nb {
+        if next_a < na && try_sync_run(a, sa, b, sb, left, mut items, mut right, na, nb, mut next_a, mut j) {
+            shared = true
+            continue
+        }
+        let line = b[sb[j]..sb[j + 1]]
+        let tag = hash_line(line).wrapping_mul(HASH_MIX) >> 32
+        let fp = ((tag >> 20) << 20).to_u32()
+        let at = tag & mask
+        let found: u32 = 0u32
+        loop {
+            let entry = small[at]
+            if entry == 0u32 { break }
+            if (entry & SMALL_TAG_MASK) == fp {
+                let id = entry & SMALL_ID_MASK
+                let pos = id.to_u64() - 1
+                if match_class(a, sa, items[pos], line) {
+                    items[pos].right += 1; found = id; next_a = items[pos].line.to_u64() + 1; break
+                }
+            }
+            at = (at + 1) & mask
+        }
+        if found != 0u32 { shared = true } else { next_a = na }
+        right.push(found)
+        j += 1
+    }
+    shared
+}
+
+@cold
+@overflow(wrap)
+priv fn grow_to(mut dict: Dictionary, cap: u64) {
+    if cap == 0 { return }
+    let old_cap = if dict.active_cap > 0 { dict.active_cap } else { dict.slots.len() }
+    let mask = cap - 1
+    let slots = Vec.filled(cap, 0u64)
+    for k in 0..old_cap {
+        let entry = dict.slots[k]
+        if entry == 0u64 { continue }
+        let tag = entry >> 32
+        let j = tag & mask
+        while slots[j] != 0u64 { j = (j + 1) & mask }
+        slots[j] = entry
+    }
+    dict.slots = slots
+    dict.active_cap = cap
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_pow2(n: u64) -> u64 {
+    if n <= 64 { 64 } else { 1u64 << (64 - (n - 1).leading_zeros()) }
+}
+
+@derive(Copy)
+priv enum Side { Left, Right }
+
+/// Grow with the number of distinct lines, not the byte length or the
+/// total number of lines. A file with two million braces keeps this table small,
+/// while sampling the first 4096 lines avoids repeated rehashes on large source files.
+/// Probing `b` predicts sequential runs in `a` and jumps across synchronized byte
+/// spans via 64-byte SIMD comparison, skipping hashing and random hash lookups on
+/// unchanged runs.
+priv fn classify_lines(a: [u8], sa: [u64], b: [u8], sb: [u64], mut left: Vec<u32>, mut right: Vec<u32>, mut dict: Dictionary) -> bool {
+    index_into_dict(a, sa, mut left, mut dict)
+    probe_classes(mut dict, a, sa, b, sb, left, mut right)
+}
+
+priv fn index_classes(a: [u8], sa: [u64], mut left: Vec<u32>) -> Dictionary {
+    let dict = Dictionary { slots: [], items: [] }
+    index_into_dict(a, sa, mut left, mut dict)
+    dict
+}
+
+@overflow(wrap)
+priv fn index_into_dict(a: [u8], sa: [u64], mut left: Vec<u32>, mut dict: Dictionary) {
+    if sa.len == 0 {
+        dict.slots.clear(); dict.small.clear(); dict.items.clear(); dict.active_cap = 0
+        return
+    }
+    if sa.len - 1 < SMALL_LIMIT {
+        index_into_dict_small(a, sa, mut left, mut dict)
+        return
+    }
+    index_into_dict_with(a, sa, mut left, mut dict, false)
+}
+
+/// The indexed side is immutable; only the revision's occurrence counts change.
+@overflow(wrap)
+priv fn probe_classes(mut dict: Dictionary, a: [u8], sa: [u64], b: [u8], sb: [u64], left: [u32], mut right: Vec<u32>) -> bool {
+    if sa.len == 0 || sb.len == 0 { return false }
+    let na = sa.len - 1
+    let nb = sb.len - 1
+    if nb == 0 { return false }
+    if na == 0 || dict.items.len() == 0 {
+        if right.len() == 0u64 {
+            right = Vec.filled<u32>(nb, 0u32)
+        } else {
+            let pad: Vec<u32> = Vec.filled<u32>(nb, 0u32)
+            right.append_copy(pad)
+        }
+        return false
+    }
+    if left.len < na { return false }
+    if dict.small.len() > 0 {
+        return probe_classes_small(mut dict, a, sa, b, sb, left, mut right)
+    }
+    let cap = if dict.active_cap > 0 { dict.active_cap } else { dict.slots.len() }
+    if cap == 0 || cap > dict.slots.len() { return false }
+    let slots = dict.slots.view_of()[0..cap]
+    let items_n = dict.items.len()
+    let items = dict.items.slice_mut(0, items_n)
+    if cap == 0 || sa.len != na + 1 || sb.len != nb + 1 || items.len != items_n { return false }
+    let mask = cap - 1
+    let shared = false
+    let next_a: u64 = 0
+    let j: u64 = 0
+    while j < nb {
+        if next_a < na && try_sync_run(a, sa, b, sb, left, mut items, mut right, na, nb, mut next_a, mut j) {
+            shared = true
+            continue
+        }
+        let line = b[sb[j]..sb[j + 1]]
+        let tag = hash_line(line).wrapping_mul(HASH_MIX) >> 32
+        let at = tag & mask
+        let found: u32 = 0u32
+        loop {
+            let entry = slots[at]
+            if entry == 0u64 { break }
+            if (entry >> 32) == tag {
+                let id = (entry & 0xffff_ffffu64).to_u32()
+                let pos = id.to_u64() - 1
+                if match_class(a, sa, items[pos], line) {
+                    items[pos].right += 1; found = id; next_a = items[pos].line.to_u64() + 1; break
+                }
+            }
+            at = (at + 1) & mask
+        }
+        if found != 0u32 {
+            shared = true
+        } else {
+            // A miss gives no predicted successor. A run of unrelated
+            // lines should not keep comparing against the same stale row.
+            next_a = na
+        }
+        right.push(found)
+        j += 1
+    }
+    shared
+}
+
+priv const KEEP: u8 = 0
+priv const DROP: u8 = 1
+priv const FREQUENT: u8 = 2
+
+/// Scale in steps of two for every fourfold change in line count.
+@inline(always)
+@overflow(wrap)
+priv fn root_scale(n: u64) -> u64 {
+    if n < 4 { 1 } else { 1u64 << ((63 - n.leading_zeros()) >> 1) }
+}
+
+/// Restore a frequent line if it is near the edge of a changed block.
+/// Three consecutive certain deletions make a firm edge.
+@overflow(wrap)
+priv fn keep_edge(mut marks: [u8], lo: u64, hi: u64, side: Side) {
+    let certain: u64 = 0
+    for k in 0..hi - lo {
+        let i = if side is .Left { lo + k } else { hi - 1 - k }
+        if marks[i] == DROP {
+            certain += 1
+            if certain == 3 || k >= 8 { break }
+        } else {
+            marks[i] = KEEP
+            certain = 0
+        }
+    }
+}
+
+/// A lonely brace in a wholesale rewrite is a poor anchor. Only drop a
+/// high-frequency match when it is surrounded by definite changes, sparse
+/// in the block, and not itself part of a substantial repeated run.
+@overflow(wrap)
+priv fn prune_noise(mut marks: [u8]) {
+    let n = marks.len
+    let at: u64 = 0
+    while at < n {
+        if marks[at] != DROP {
+            marks[at] = KEEP
+            at += 1
+            continue
+        }
+        let lo = at
+        let maybe: u64 = 0
+        while at < n && marks[at] != KEEP {
+            if marks[at] == FREQUENT { maybe += 1 }
+            at += 1
+        }
+        let hi = at
+        while hi > lo && marks[hi - 1] == FREQUENT {
+            hi -= 1
+            marks[hi] = KEEP
+            maybe -= 1
+        }
+        if maybe == 0 { continue }
+        let limit = if 4 * maybe > hi - lo { 1u64 } else { 1 + root_scale((hi - lo) / 4) }
+        let i = lo
+        while i < hi {
+            if marks[i] == DROP { i += 1; continue }
+            let start = i
+            while i < hi && marks[i] == FREQUENT { i += 1 }
+            if i - start >= limit {
+                for k in start..i { marks[k] = KEEP }
+            }
+        }
+        keep_edge(mut marks, lo, hi, .Left)
+        keep_edge(mut marks, lo, hi, .Right)
+    }
+}
+
+/// Patience keeps rare matches in a rewrite. Standard filters noise;
+/// minimal sends the unfiltered sequences straight to the search.
+@overflow(wrap)
+priv fn compact(mut ids: Vec<u32>, items: [Class], side: Side, mode: SearchKind, mut marks: Vec<u8>) {
+    let n = ids.len()
+    if marks.len() < n {
+        marks = Vec.filled(n, KEEP)
+    } else if marks.len() > n {
+        marks.truncate(n)
+    }
+    if n == 0 { return }
+    let ms = marks.slice_mut(0, n)
+    if mode is .Exact {
+        for item in mut ms { item = KEEP }
+        return
+    }
+    let id_s = ids.slice_mut(0, n)
+    let many = 5 * root_scale(n / 64)
+    let is_std = mode is .Standard
+    let is_left = side is .Left
+    if ms.len == n && id_s.len == n {
+        for i in 0..n {
+            let id = id_s[i]
+            if id == 0 {
+                ms[i] = DROP
+            } else {
+                let info = items[id.to_u64() - 1]
+                let count = if is_left { info.right } else { info.left }
+                let m = if is_std && count.to_u64() > many { FREQUENT } else { KEEP }
+                ms[i] = if count == 0 { DROP } else { m }
+            }
+        }
+        if is_std { prune_noise(mut ms) }
+        let next: u64 = 0
+        for i in 0..n {
+            if ms[i] == KEEP {
+                if i != next { id_s[next] = id_s[i] }
+                next += 1
+            }
+        }
+        ids.truncate(next)
+    }
+}
+
+/// Walk the original rows once instead of keeping a u32 reverse map per
+/// surviving line. All nonzero marks are now interchangeable.
+@overflow(wrap)
+priv fn expand_changes(mut marks: Vec<u8>, ids: [u32]) {
+    let n = marks.len()
+    let ms = marks.slice_mut(0, n)
+    let index: u64 = 0
+    for item in mut ms {
+        if item == KEEP {
+            if ids[index] == 0 { item = DROP }
+            index += 1
+        }
+    }
+}

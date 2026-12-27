@@ -1,0 +1,670 @@
+/// Incremental, chunked streaming MessagePack value framer (`Framer`).
+///
+/// Splits arbitrary byte chunks (including 1-byte reads and concatenated multi-value streams)
+/// into complete, strictly validated top-level MessagePack values with bounded memory:
+/// - Values contained inside a single chunk are returned as zero-copy `ValueSpan.Chunk` slices
+///   directly from the input chunk (0 heap allocations, 0 copies).
+/// - Values spanning chunk boundaries accumulate only the active in-flight value in a bounded,
+///   reusable carry buffer (`ValueSpan.Buffered`), enforcing `max_value_bytes`, `max_depth`,
+///   `max_elements`, per-type length caps, incremental UTF-8 validation, and Timestamp (-1)
+///   validation across arbitrary chunk splits.
+namespace msgpack;
+
+/// Configuration for `Framer`.
+@derive(Copy, Eq, Show)
+pub struct FramerOptions {
+    /// Decode/validation limits applied to every framed top-level value.
+    pub decode: Options = Options {}
+    /// Hard cap on the total encoded byte length of any single top-level value.
+    /// `0` inherits `decode.max_bytes`.
+    pub max_value_bytes: u64 = 0u64
+}
+
+/// Standard `FramerOptions` using `Options.standard()`.
+@inline(always)
+pub fn FramerOptions.standard() -> FramerOptions {
+    FramerOptions {}
+}
+
+/// Where a framed top-level MessagePack value's bytes live. Pass to `Framer.value(chunk, span)`
+/// to borrow the zero-copy `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub enum ValueSpan {
+    /// Complete value lay inside the `chunk` passed to `feed` at `chunk[from..to]`.
+    Chunk { from: u64, to: u64 }
+    /// Complete value spanned multiple chunks and is held in the framer's reusable carry buffer
+    /// (`0..len`) until the next `feed`, `finish`, or `reset`.
+    Buffered { len: u64 }
+}
+
+/// Result of one `Framer.feed` or `Framer.finish` step.
+@derive(Copy, Eq, Show)
+pub enum FeedResult {
+    /// One complete, validated MessagePack value at `span`. `consumed` is how many bytes of
+    /// `chunk` were consumed; slice `chunk = chunk[consumed..]` to continue framing the rest.
+    Value { span: ValueSpan, consumed: u64 }
+    /// All bytes of `chunk` were consumed without completing a value; feed the next chunk or call
+    /// `finish()` at end-of-stream.
+    NeedMore
+    /// Stream rejected at total stream byte offset `at` with `fault`. Sticky until `reset()`.
+    Invalid { at: u64, fault: Fault }
+    /// Clean end-of-stream (`finish()` with no partial value pending).
+    Eof
+}
+
+@derive(Copy)
+priv enum LenTarget {
+    Str
+    Bin
+    Ext
+    Array
+    Map
+}
+
+@derive(Copy)
+priv enum FramerState {
+    WantMarker
+    ReadFixed { rem: u64 }
+    ReadLen { target: LenTarget, need: u8, acc: u64, hdr_at: u64 }
+    ReadExtType { len: u64, hdr_at: u64 }
+    ReadTs { rem: u64, total: u64, hdr_at: u64 }
+    ReadStr { rem: u64, utf8_need: u8, utf8_lo: u8, utf8_hi: u8 }
+}
+
+@derive(Copy)
+priv struct StickyFault {
+    at: u64
+    fault: Fault
+}
+
+/// Incremental, resumable MessagePack value framer over arbitrary byte chunks.
+pub struct Framer {
+    priv opts: Options
+    priv max_value_bytes: u64
+    priv in_progress: bool
+    priv state: FramerState
+    priv inline_stack: [u64; 128]
+    priv spill_stack: Vec<u64>
+    priv depth: u64
+    priv need: u64
+    priv elements: u64
+    priv stream_off: u64
+    priv buf: std.bytes.Bytes
+    priv failed: Option<StickyFault>
+}
+
+/// Creates a `Framer` with `FramerOptions.standard()`.
+pub fn Framer.new() -> Framer {
+    Framer.with_options(FramerOptions.standard())
+}
+
+/// Creates a `Framer` with explicit `options`.
+pub fn Framer.with_options(options: FramerOptions) -> Framer {
+    let max_val: u64 = if options.max_value_bytes == 0u64 { options.decode.max_bytes } else { options.max_value_bytes }
+    Framer {
+        opts: options.decode,
+        max_value_bytes: max_val,
+        in_progress: false,
+        state: .WantMarker,
+        inline_stack: [0u64; 128],
+        spill_stack: [],
+        depth: 0u64,
+        need: 1u64,
+        elements: 0u64,
+        stream_off: 0u64,
+        buf: std.bytes.Bytes.new(),
+        failed: .None,
+    }
+}
+
+/// Borrows the framed value's bytes corresponding to `span` returned by the most recent `feed`.
+@inline
+pub fn Framer.value(f: Framer, chunk: [u8], span: ValueSpan) -> [u8] {
+    match span {
+        .Chunk { from, to } => if from <= to && to <= chunk.len { chunk[from..to] } else { chunk[0..0] },
+        .Buffered { len } => {
+            let b: [u8] = f.buf.view_of()
+            if len <= b.len { b[0..len] } else { b }
+        },
+    }
+}
+
+/// Number of buffered bytes belonging to an in-flight value spanning chunks.
+@inline(always)
+pub fn Framer.pending_bytes(f: Framer) -> u64 {
+    if f.in_progress { f.buf.len() } else { 0u64 }
+}
+
+/// Total stream bytes consumed so far.
+@inline(always)
+pub fn Framer.stream_offset(f: Framer) -> u64 {
+    f.stream_off
+}
+
+/// Resets `f` to a clean top-level state (clearing any sticky error and partial value) while
+/// preserving its internal carry-buffer allocation.
+pub fn Framer.reset(mut f: Framer) {
+    f.in_progress = false
+    f.state = .WantMarker
+    f.depth = 0u64
+    f.need = 1u64
+    f.elements = 0u64
+    f.spill_stack.clear()
+    f.buf.clear()
+    f.stream_off = 0u64
+    f.failed = .None
+}
+
+@cold
+priv fn Framer.fail_sticky(mut f: Framer, at: u64, fault: Fault) -> FeedResult {
+    f.failed = .Some(StickyFault { at, fault })
+    .Invalid { at, fault }
+}
+
+/// Advances one UTF-8 byte through a minimal RFC 3629 state machine.
+/// Returns `true` if valid, `false` on malformed UTF-8.
+@inline
+priv fn utf8_step_byte(b: u8, mut need: u8, mut lo: u8, mut hi: u8) -> bool {
+    if need == 0u8 {
+        if b < 0x80u8 {
+            return true
+        }
+        if b >= 0xc2u8 && b <= 0xdfu8 {
+            need = 1u8
+            lo = 0x80u8
+            hi = 0xbfu8
+            return true
+        }
+        if b == 0xe0u8 {
+            need = 2u8
+            lo = 0xa0u8
+            hi = 0xbfu8
+            return true
+        }
+        if (b >= 0xe1u8 && b <= 0xecu8) || (b >= 0xeeu8 && b <= 0xefu8) {
+            need = 2u8
+            lo = 0x80u8
+            hi = 0xbfu8
+            return true
+        }
+        if b == 0xedu8 {
+            need = 2u8
+            lo = 0x80u8
+            hi = 0x9fu8
+            return true
+        }
+        if b == 0xf0u8 {
+            need = 3u8
+            lo = 0x90u8
+            hi = 0xbfu8
+            return true
+        }
+        if b >= 0xf1u8 && b <= 0xf3u8 {
+            need = 3u8
+            lo = 0x80u8
+            hi = 0xbfu8
+            return true
+        }
+        if b == 0xf4u8 {
+            need = 3u8
+            lo = 0x80u8
+            hi = 0x8fu8
+            return true
+        }
+        return false
+    }
+    if b < lo || b > hi {
+        return false
+    }
+    need -= 1u8
+    lo = 0x80u8
+    hi = 0xbfu8
+    true
+}
+
+/// Completes one scalar or empty container item and unwinds finished parent containers.
+@inline
+priv fn Framer.complete_item(mut f: Framer) {
+    f.need -= 1u64
+    while f.need == 0u64 && f.depth > 0u64 {
+        f.depth -= 1u64
+        if f.depth < 128u64 {
+            f.need = f.inline_stack[f.depth]
+        } else {
+            f.need = f.spill_stack.pop() ?? 0u64
+        }
+    }
+    f.state = .WantMarker
+}
+
+/// Enters a non-empty container with `items` child items (caller already checked depth & length).
+@inline
+priv fn Framer.enter_container(mut f: Framer, items: u64) {
+    if f.depth < 128u64 {
+        f.inline_stack[f.depth] = f.need - 1u64
+    } else {
+        f.spill_stack.push(f.need - 1u64)
+    }
+    f.depth += 1u64
+    f.need = items
+    f.state = .WantMarker
+}
+
+/// Feeds the next chunk of stream bytes. Call in a loop advancing `chunk = chunk[consumed..]`
+/// while `FeedResult.Value` is returned; when `NeedMore` is returned, supply the next chunk or
+/// call `finish()` at EOF.
+pub fn Framer.feed(mut f: Framer, chunk: [u8]) -> FeedResult {
+    match f.failed {
+        .Some(sf) => return .Invalid { at: sf.at, fault: sf.fault },
+        .None => {},
+    }
+    if chunk.len == 0u64 {
+        return .NeedMore
+    }
+
+    // Zero-copy, zero-allocation fast path when starting a fresh top-level value.
+    if !f.in_progress {
+        if f.max_value_bytes == 0u64 {
+            return f.fail_sticky(f.stream_off, .InputTooLarge { size: 1u64, max: 0u64 })
+        }
+        let scan_len: u64 = if chunk.len < f.max_value_bytes { chunk.len } else { f.max_value_bytes }
+        let scan_slice: [u8] = chunk[0u64 .. scan_len]
+        let scan_opts: Options = Options { max_bytes: scan_len, ..f.opts }
+        let r: Reader = make_reader_unchecked(scan_slice, scan_opts)
+        let fast_done: bool = false
+        let fast_end: u64 = 0u64
+        let fast_eof: bool = false
+        let fast_err_at: u64 = 0u64
+        let fast_err_fault: Fault = .UnexpectedEof
+        try {
+            r.skip_value()?
+            fast_end = r.pos()
+            fast_done = true
+        } catch {
+            Error { at: err_at, fault } => {
+                if fault is .UnexpectedEof {
+                    fast_eof = true
+                } else {
+                    fast_err_at = err_at
+                    fast_err_fault = fault
+                }
+            },
+        }
+        if fast_done {
+            if fast_end > f.max_value_bytes {
+                return f.fail_sticky(f.stream_off + f.max_value_bytes, .InputTooLarge { size: fast_end, max: f.max_value_bytes })
+            }
+            f.stream_off += fast_end
+            return .Value { span: .Chunk { from: 0u64, to: fast_end }, consumed: fast_end }
+        }
+        if !fast_eof {
+            return f.fail_sticky(f.stream_off + fast_err_at, fast_err_fault)
+        }
+        // Value is incomplete within `chunk`: initialize incremental buffered state.
+        f.buf.clear()
+        f.in_progress = true
+        f.state = .WantMarker
+        f.depth = 0u64
+        f.need = 1u64
+        f.elements = 0u64
+        f.spill_stack.clear()
+    }
+
+    // Incremental state machine over `chunk`, accumulating into `f.buf` up to `f.max_value_bytes`.
+    let pos: u64 = 0u64
+    let n: u64 = chunk.len
+    while pos < n {
+        match f.state {
+            .WantMarker => {
+                if f.buf.len() >= f.max_value_bytes {
+                    return f.fail_sticky(f.stream_off, .InputTooLarge { size: f.buf.len().saturating_add(1u64), max: f.max_value_bytes })
+                }
+                let marker_at: u64 = f.stream_off
+                if f.elements >= f.opts.max_elements.to_u64() {
+                    return f.fail_sticky(marker_at, .ElementLimit { max: f.opts.max_elements.to_u64() })
+                }
+                f.elements += 1u64
+                let b: u8 = chunk[pos]
+                f.buf.push_byte(b)
+                pos += 1u64
+                f.stream_off += 1u64
+
+                if b <= 0x7fu8 || b >= 0xe0u8 || b == FMT_NIL || b == FMT_FALSE || b == FMT_TRUE {
+                    f.complete_item()
+                } else if b == FMT_UNUSED {
+                    return f.fail_sticky(marker_at, .InvalidFormat { byte: b })
+                } else if b >= 0xa0u8 && b <= 0xbfu8 {
+                    let slen: u64 = (b & 0x1fu8).to_u64()
+                    if slen > f.opts.max_string_bytes.to_u64() {
+                        return f.fail_sticky(marker_at, .StringLimit { len: slen, max: f.opts.max_string_bytes.to_u64() })
+                    }
+                    if slen > f.max_value_bytes - f.buf.len() {
+                        return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(slen), max: f.max_value_bytes })
+                    }
+                    if slen == 0u64 {
+                        f.complete_item()
+                    } else {
+                        f.state = .ReadStr { rem: slen, utf8_need: 0u8, utf8_lo: 0x80u8, utf8_hi: 0xbfu8 }
+                    }
+                } else if b >= 0x90u8 && b <= 0x9fu8 {
+                    if f.depth >= f.opts.max_depth.to_u64() {
+                        return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() })
+                    }
+                    let count: u64 = (b & 0x0fu8).to_u64()
+                    if count > f.opts.max_array_len.to_u64() {
+                        return f.fail_sticky(marker_at, .ArrayLimit { len: count, max: f.opts.max_array_len.to_u64() })
+                    }
+                    if count > f.max_value_bytes - f.buf.len() {
+                        return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(count), max: f.max_value_bytes })
+                    }
+                    if count == 0u64 {
+                        f.complete_item()
+                    } else {
+                        f.enter_container(count)
+                    }
+                } else if b >= 0x80u8 && b <= 0x8fu8 {
+                    if f.depth >= f.opts.max_depth.to_u64() {
+                        return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() })
+                    }
+                    let count: u64 = (b & 0x0fu8).to_u64()
+                    if count > f.opts.max_map_len.to_u64() {
+                        return f.fail_sticky(marker_at, .MapLimit { len: count, max: f.opts.max_map_len.to_u64() })
+                    }
+                    if count * 2u64 > f.max_value_bytes - f.buf.len() {
+                        return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(count * 2u64), max: f.max_value_bytes })
+                    }
+                    if count == 0u64 {
+                        f.complete_item()
+                    } else {
+                        f.enter_container(count * 2u64)
+                    }
+                } else {
+                    match b {
+                        0xccu8 | 0xd0u8 => {
+                            if 1u64 > f.max_value_bytes - f.buf.len() { return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(1u64), max: f.max_value_bytes }) }
+                            f.state = .ReadFixed { rem: 1u64 }
+                        },
+                        0xcdu8 | 0xd1u8 => {
+                            if 2u64 > f.max_value_bytes - f.buf.len() { return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(2u64), max: f.max_value_bytes }) }
+                            f.state = .ReadFixed { rem: 2u64 }
+                        },
+                        0xcau8 | 0xceu8 | 0xd2u8 => {
+                            if 4u64 > f.max_value_bytes - f.buf.len() { return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(4u64), max: f.max_value_bytes }) }
+                            f.state = .ReadFixed { rem: 4u64 }
+                        },
+                        0xcbu8 | 0xcfu8 | 0xd3u8 => {
+                            if 8u64 > f.max_value_bytes - f.buf.len() { return f.fail_sticky(marker_at, .InputTooLarge { size: f.buf.len().saturating_add(8u64), max: f.max_value_bytes }) }
+                            f.state = .ReadFixed { rem: 8u64 }
+                        },
+                        0xc4u8 => { f.state = .ReadLen { target: .Bin, need: 1u8, acc: 0u64, hdr_at: marker_at } },
+                        0xc5u8 => { f.state = .ReadLen { target: .Bin, need: 2u8, acc: 0u64, hdr_at: marker_at } },
+                        0xc6u8 => { f.state = .ReadLen { target: .Bin, need: 4u8, acc: 0u64, hdr_at: marker_at } },
+                        0xc7u8 => { f.state = .ReadLen { target: .Ext, need: 1u8, acc: 0u64, hdr_at: marker_at } },
+                        0xc8u8 => { f.state = .ReadLen { target: .Ext, need: 2u8, acc: 0u64, hdr_at: marker_at } },
+                        0xc9u8 => { f.state = .ReadLen { target: .Ext, need: 4u8, acc: 0u64, hdr_at: marker_at } },
+                        0xd4u8 => { f.state = .ReadExtType { len: 1u64, hdr_at: marker_at } },
+                        0xd5u8 => { f.state = .ReadExtType { len: 2u64, hdr_at: marker_at } },
+                        0xd6u8 => { f.state = .ReadExtType { len: 4u64, hdr_at: marker_at } },
+                        0xd7u8 => { f.state = .ReadExtType { len: 8u64, hdr_at: marker_at } },
+                        0xd8u8 => { f.state = .ReadExtType { len: 16u64, hdr_at: marker_at } },
+                        0xd9u8 => { f.state = .ReadLen { target: .Str, need: 1u8, acc: 0u64, hdr_at: marker_at } },
+                        0xdau8 => { f.state = .ReadLen { target: .Str, need: 2u8, acc: 0u64, hdr_at: marker_at } },
+                        0xdbu8 => { f.state = .ReadLen { target: .Str, need: 4u8, acc: 0u64, hdr_at: marker_at } },
+                        0xdcu8 => {
+                            if f.depth >= f.opts.max_depth.to_u64() { return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() }) }
+                            f.state = .ReadLen { target: .Array, need: 2u8, acc: 0u64, hdr_at: marker_at }
+                        },
+                        0xddu8 => {
+                            if f.depth >= f.opts.max_depth.to_u64() { return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() }) }
+                            f.state = .ReadLen { target: .Array, need: 4u8, acc: 0u64, hdr_at: marker_at }
+                        },
+                        0xdeu8 => {
+                            if f.depth >= f.opts.max_depth.to_u64() { return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() }) }
+                            f.state = .ReadLen { target: .Map, need: 2u8, acc: 0u64, hdr_at: marker_at }
+                        },
+                        0xdfu8 => {
+                            if f.depth >= f.opts.max_depth.to_u64() { return f.fail_sticky(marker_at, .DepthLimit { max: f.opts.max_depth.to_u64() }) }
+                            f.state = .ReadLen { target: .Map, need: 4u8, acc: 0u64, hdr_at: marker_at }
+                        },
+                        _ => return f.fail_sticky(marker_at, .InvalidFormat { byte: b }),
+                    }
+                }
+            },
+            .ReadFixed { rem } => {
+                let avail: u64 = n - pos
+                let take: u64 = if avail < rem { avail } else { rem }
+                if take > f.max_value_bytes - f.buf.len() {
+                    return f.fail_sticky(f.stream_off, .InputTooLarge { size: f.buf.len().saturating_add(take), max: f.max_value_bytes })
+                }
+                f.buf.push_bytes(chunk[pos .. pos + take])
+                pos += take
+                f.stream_off += take
+                let left: u64 = rem - take
+                if left == 0u64 {
+                    f.complete_item()
+                } else {
+                    f.state = .ReadFixed { rem: left }
+                }
+            },
+            .ReadLen { target, need: len_need, acc, hdr_at } => {
+                if f.buf.len() >= f.max_value_bytes {
+                    return f.fail_sticky(f.stream_off, .InputTooLarge { size: f.buf.len().saturating_add(1u64), max: f.max_value_bytes })
+                }
+                let b: u8 = chunk[pos]
+                f.buf.push_byte(b)
+                pos += 1u64
+                f.stream_off += 1u64
+                let next_acc: u64 = (acc << 8u64) | b.to_u64()
+                let next_need: u8 = len_need - 1u8
+                if next_need > 0u8 {
+                    f.state = .ReadLen { target, need: next_need, acc: next_acc, hdr_at }
+                } else {
+                    match target {
+                        .Str => {
+                            if next_acc > f.opts.max_string_bytes.to_u64() {
+                                return f.fail_sticky(hdr_at, .StringLimit { len: next_acc, max: f.opts.max_string_bytes.to_u64() })
+                            }
+                            if next_acc > f.max_value_bytes - f.buf.len() {
+                                return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(next_acc), max: f.max_value_bytes })
+                            }
+                            if next_acc == 0u64 {
+                                f.complete_item()
+                            } else {
+                                f.state = .ReadStr { rem: next_acc, utf8_need: 0u8, utf8_lo: 0x80u8, utf8_hi: 0xbfu8 }
+                            }
+                        },
+                        .Bin => {
+                            if next_acc > f.opts.max_binary_bytes.to_u64() {
+                                return f.fail_sticky(hdr_at, .BinaryLimit { len: next_acc, max: f.opts.max_binary_bytes.to_u64() })
+                            }
+                            if next_acc > f.max_value_bytes - f.buf.len() {
+                                return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(next_acc), max: f.max_value_bytes })
+                            }
+                            if next_acc == 0u64 {
+                                f.complete_item()
+                            } else {
+                                f.state = .ReadFixed { rem: next_acc }
+                            }
+                        },
+                        .Ext => {
+                            if next_acc > f.opts.max_ext_bytes.to_u64() {
+                                return f.fail_sticky(hdr_at, .ExtLimit { len: next_acc, max: f.opts.max_ext_bytes.to_u64() })
+                            }
+                            let avail_cap: u64 = f.max_value_bytes - f.buf.len()
+                            if avail_cap == 0u64 || next_acc > avail_cap - 1u64 {
+                                return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(1u64).saturating_add(next_acc), max: f.max_value_bytes })
+                            }
+                            f.state = .ReadExtType { len: next_acc, hdr_at }
+                        },
+                        .Array => {
+                            if f.depth >= f.opts.max_depth.to_u64() {
+                                return f.fail_sticky(hdr_at, .DepthLimit { max: f.opts.max_depth.to_u64() })
+                            }
+                            if next_acc > f.opts.max_array_len.to_u64() {
+                                return f.fail_sticky(hdr_at, .ArrayLimit { len: next_acc, max: f.opts.max_array_len.to_u64() })
+                            }
+                            if next_acc > f.max_value_bytes - f.buf.len() {
+                                return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(next_acc), max: f.max_value_bytes })
+                            }
+                            if next_acc == 0u64 {
+                                f.complete_item()
+                            } else {
+                                f.enter_container(next_acc)
+                            }
+                        },
+                        .Map => {
+                            if f.depth >= f.opts.max_depth.to_u64() {
+                                return f.fail_sticky(hdr_at, .DepthLimit { max: f.opts.max_depth.to_u64() })
+                            }
+                            if next_acc > f.opts.max_map_len.to_u64() {
+                                return f.fail_sticky(hdr_at, .MapLimit { len: next_acc, max: f.opts.max_map_len.to_u64() })
+                            }
+                            let min_map_bytes: u64 = next_acc.saturating_mul(2u64)
+                            if min_map_bytes > f.max_value_bytes - f.buf.len() {
+                                return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(min_map_bytes), max: f.max_value_bytes })
+                            }
+                            if next_acc == 0u64 {
+                                f.complete_item()
+                            } else {
+                                f.enter_container(next_acc * 2u64)
+                            }
+                        },
+                    }
+                }
+            },
+            .ReadExtType { len: elen, hdr_at } => {
+                if f.buf.len() >= f.max_value_bytes {
+                    return f.fail_sticky(f.stream_off, .InputTooLarge { size: f.buf.len().saturating_add(1u64), max: f.max_value_bytes })
+                }
+                let kind_raw: u8 = chunk[pos]
+                f.buf.push_byte(kind_raw)
+                pos += 1u64
+                f.stream_off += 1u64
+                if elen > f.opts.max_ext_bytes.to_u64() {
+                    return f.fail_sticky(hdr_at, .ExtLimit { len: elen, max: f.opts.max_ext_bytes.to_u64() })
+                }
+                if elen > f.max_value_bytes - f.buf.len() {
+                    return f.fail_sticky(hdr_at, .InputTooLarge { size: f.buf.len().saturating_add(elen), max: f.max_value_bytes })
+                }
+                if f.opts.decode_timestamps && kind_raw == 0xffu8 {
+                    if elen != 4u64 && elen != 8u64 && elen != 12u64 {
+                        return f.fail_sticky(hdr_at, .InvalidTimestamp)
+                    }
+                    f.state = .ReadTs { rem: elen, total: elen, hdr_at }
+                } else if elen == 0u64 {
+                    f.complete_item()
+                } else {
+                    f.state = .ReadFixed { rem: elen }
+                }
+            },
+            .ReadTs { rem, total, hdr_at } => {
+                let avail: u64 = n - pos
+                let take: u64 = if avail < rem { avail } else { rem }
+                f.buf.push_bytes(chunk[pos .. pos + take])
+                pos += take
+                f.stream_off += take
+                let left: u64 = rem - take
+                if left == 0u64 {
+                    let blen: u64 = f.buf.len()
+                    let payload: [u8] = f.buf.view_of()[blen - total .. blen]
+                    let ok: bool = true
+                    try {
+                        let _ = decode_timestamp_payload_at(payload, hdr_at)?
+                    } catch {
+                        Error { .. } => { ok = false },
+                    }
+                    if !ok {
+                        return f.fail_sticky(hdr_at, .InvalidTimestamp)
+                    }
+                    f.complete_item()
+                } else {
+                    f.state = .ReadTs { rem: left, total, hdr_at }
+                }
+            },
+            .ReadStr { rem, utf8_need, utf8_lo, utf8_hi } => {
+                let avail: u64 = n - pos
+                let take: u64 = if avail < rem { avail } else { rem }
+                let slice: [u8] = chunk[pos .. pos + take]
+                if f.opts.validate_utf8 {
+                    let u_need: u8 = utf8_need
+                    let u_lo: u8 = utf8_lo
+                    let u_hi: u8 = utf8_hi
+                    let j: u64 = 0u64
+                    // Finish any pending multi-byte scalar from a prior chunk.
+                    while j < take && u_need > 0u8 {
+                        if !utf8_step_byte(slice[j], mut u_need, mut u_lo, mut u_hi) {
+                            return f.fail_sticky(f.stream_off + j, .InvalidUtf8)
+                        }
+                        j += 1u64
+                    }
+                    // Bulk SIMD-validate the complete UTF-8 prefix inside this chunk.
+                    if j < take {
+                        let sub: [u8] = slice[j..take]
+                        let safe_len: u64 = std.bytes.utf8_safe_prefix_len(sub, sub.len)
+                        if safe_len > 0u64 {
+                            let bad_at: Option<u64> = .None
+                            try {
+                                std.bytes.validate_utf8(sub[0..safe_len])?
+                            } catch {
+                                std.Malformed { at: err_off } => { bad_at = .Some(err_off) },
+                            }
+                            match bad_at {
+                                .Some(err_off) => return f.fail_sticky(f.stream_off + j + err_off, .InvalidUtf8),
+                                .None => {},
+                            }
+                        }
+                        let k: u64 = safe_len
+                        while k < sub.len {
+                            if !utf8_step_byte(sub[k], mut u_need, mut u_lo, mut u_hi) {
+                                return f.fail_sticky(f.stream_off + j + k, .InvalidUtf8)
+                            }
+                            k += 1u64
+                        }
+                    }
+                    let left: u64 = rem - take
+                    if left == 0u64 && u_need != 0u8 {
+                        return f.fail_sticky(f.stream_off + take, .InvalidUtf8)
+                    }
+                    f.buf.push_bytes(slice)
+                    pos += take
+                    f.stream_off += take
+                    if left == 0u64 {
+                        f.complete_item()
+                    } else {
+                        f.state = .ReadStr { rem: left, utf8_need: u_need, utf8_lo: u_lo, utf8_hi: u_hi }
+                    }
+                } else {
+                    f.buf.push_bytes(slice)
+                    pos += take
+                    f.stream_off += take
+                    let left: u64 = rem - take
+                    if left == 0u64 {
+                        f.complete_item()
+                    } else {
+                        f.state = .ReadStr { rem: left, utf8_need: 0u8, utf8_lo: 0x80u8, utf8_hi: 0xbfu8 }
+                    }
+                }
+            },
+        }
+
+        if f.need == 0u64 && f.depth == 0u64 {
+            f.in_progress = false
+            return .Value { span: .Buffered { len: f.buf.len() }, consumed: pos }
+        }
+    }
+
+    .NeedMore
+}
+
+/// Signals end-of-stream. Returns `FeedResult.Eof` when no partial value is pending, or
+/// `FeedResult.Invalid` with `Fault.UnexpectedEof` if a value was truncated mid-stream.
+pub fn Framer.finish(mut f: Framer) -> FeedResult {
+    match f.failed {
+        .Some(sf) => return .Invalid { at: sf.at, fault: sf.fault },
+        .None => {},
+    }
+    if f.in_progress {
+        return f.fail_sticky(f.stream_off, .UnexpectedEof)
+    }
+    .Eof
+}

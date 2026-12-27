@@ -1,0 +1,221 @@
+/// `ReadPipeChild` (`spawn_stdout_raw`) and `run_raw_inherit` for `capture.blood`.
+namespace std;
+
+/// A running child process with an owned readable `stdout` byte pipe ([[std.sys.spawn_stdout_raw]]).
+/// Linear: consume every handle with [[std.sys.ReadPipeChild.close]] or
+/// [[std.sys.ReadPipeChild.abort]].
+pub linear struct std.sys.ReadPipeChild {
+    priv child: std.sys.Child,
+    priv stdout: std.sys.PipeEnd,
+    priv program: str,
+    priv eof: bool,
+    priv win: WinReadPipeChild,
+}
+
+/// Spawns raw-byte command `cmd` owning the child's `stdout` pipe.
+/// Requires `opts.stdout is Stream.Inherit` (the placeholder for the owned pipe), forbids
+/// `opts.stdin is StdinMode.Pipe`, and forbids `opts.stderr is Stream.Capture` and
+/// `opts.detached` (failing `IoKind.Invalid`). Fails `IoKind.Denied` when the active `Process` layer disallows native
+/// spawning.
+pub fn std.sys.spawn_stdout_raw(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptions) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let label: str = raw_program_label(cmd);
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, label)
+    };
+    if !(opts.stdout is std.sys.Stream.Inherit) || (opts.stdin is std.sys.StdinMode.Pipe) || is_capture(opts.stderr) || opts.detached {
+        fail std.sys.io(std.sys.IoKind.Invalid, label)
+    };
+    if raw_cmd_empty(cmd) {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, label)
+    };
+    if std.os.target() is .Windows {
+        validate_raw_utf8_for_windows(cmd, label)?
+    };
+    let c: std.sys.Command = command_of_raw(cmd);
+    c.stdout = std.sys.Stream.Capture;
+    c.stderr = opts.stderr.clone();
+    if std.os.target() is .Windows {
+        let win: WinReadPipeChild = try {
+            win_spawn_stdout_raw(c, opts)?
+        } catch {
+            e => fail std.sys.slot_spawn_error(e),
+        };
+        return std.sys.ReadPipeChild {
+            child: empty_child(0u64, 0u64),
+            stdout: std.sys.PipeEnd.Closed,
+            program: label,
+            eof: false,
+            win,
+        }
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let stdin_mode: SpawnStdin = spawn_stdin_mode_nonpipe(opts.stdin, label)?;
+        let child: std.sys.Child = empty_child(0u64, std.rt.monotonic_ns());
+        let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+        try {
+            validate_command(c)?;
+            spawn_child(mut child, c, stdin_mode, group)?;
+        } catch {
+            e => {
+                if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+                child.budget.limit_ns = 0u64;
+                let _ = abandon(mut child);
+                fail std.sys.slot_spawn_error(e)
+            },
+        };
+        let out_read: std.sys.PipeEnd = child.out.read;
+        child.out.read = std.sys.PipeEnd.Closed;
+        std.sys.ReadPipeChild {
+            child,
+            stdout: out_read,
+            program: label,
+            eof: false,
+            win: win_read_pipe_child_empty(),
+        }
+    }
+}
+
+/// Reads once from `c`'s `stdout` pipe, appending raw bytes onto `into`. Returns the number of
+/// bytes appended, or `0` at end of file. Retries `EINTR` on POSIX; does not decode UTF-8.
+pub fn std.sys.ReadPipeChild.read_some(mut c: std.sys.ReadPipeChild, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, c.program)
+    };
+    if std.os.target() is .Windows {
+        return win_read_pipe_read_some(mut c.win, c.program, mut into)?
+    };
+    if c.eof {
+        return 0u64
+    };
+    let raw: i32 = raw_of(c.stdout);
+    if raw < 0 {
+        c.eof = true;
+        return 0u64
+    };
+    let fd: std.os.Fd = std.os.from_raw(raw);
+    let got: std.Result<u64, i32> = {
+        let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+        defer std.rt.exit_blocking(tok);
+        // While the pool has no confirmed-running rescue thread (`pool_host_wait_slice_ns`
+        // non-zero, re-read every step), wait for readability in those bounded slices, re-running
+        // the scheduler handoff between them, before the read itself blocks.
+        loop {
+            let s: u64 = std.rt.pool_host_wait_slice_ns();
+            if s == 0 { break () };
+            let fds: std.os.PollBatch = std.os.poll_batch(raw, std.os.POLLIN);
+            let rc: i32 = try {
+                provide { std.os.Libc } { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), std.sys.poll_timeout_ms(std.Option.Some { value: s }))? }
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { 0 } else { 1 },
+            };
+            if rc != 0 { break () };
+            std.rt.pool_block_hint()
+        };
+        try {
+            std.Result.Ok(provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? })
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        }
+    };
+    let _ = std.os.into_raw(move fd);
+    match got {
+        std.Result.Ok(n) => {
+            if n == 0u64 {
+                c.eof = true;
+                let end: std.sys.PipeEnd = c.stdout;
+                c.stdout = std.sys.PipeEnd.Closed;
+                provide { std.os.Libc } { close_end(end) }
+            };
+            n
+        },
+        std.Result.Err(code) => fail std.sys.io_of(code, c.program),
+    }
+}
+
+/// Closes `c`'s `stdout` read pipe (cancelling and draining any in-flight overlapped read on
+/// Windows), waits for the child to exit, and returns its [[std.sys.Exit]].
+pub fn std.sys.ReadPipeChild.close(move c: std.sys.ReadPipeChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let std.sys.ReadPipeChild { child, stdout, program, eof: _, win } = move c;
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    };
+    if std.os.target() is .Windows {
+        return win_read_pipe_close(mut win, program)?
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        close_end(stdout);
+        abandon(mut child)
+    }
+}
+
+/// Immediately closes `c`'s `stdout` pipe, terminates the child (or its process group when
+/// `own_group` was set), and reaps it without hanging.
+pub fn std.sys.ReadPipeChild.abort(move c: std.sys.ReadPipeChild) needs { std.sys.Process } {
+    let std.sys.ReadPipeChild { child, stdout, program: _, eof: _, win } = move c;
+    if std.os.target() is .Wasm {
+        return ()
+    };
+    if std.os.target() is .Windows {
+        win_read_pipe_abort(mut win);
+        return ()
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        close_end(stdout);
+        child.budget.limit_ns = 0u64;
+        if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+        let _ = abandon(mut child)
+    }
+}
+
+/// Runs raw-byte command `cmd` synchronously with no captured pipes and returns its [[std.sys.Exit]].
+/// Forbids `opts.stdin is StdinMode.Pipe`, `Stream.Capture` on `stdout`/`stderr`, and
+/// `opts.detached` (failing `IoKind.Invalid`). Fails `IoKind.Denied` when the active `Process` layer disallows native
+/// spawning.
+pub fn std.sys.run_raw_inherit(cmd: std.sys.RawCommand, opts: std.sys.SpawnOptions) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let label: str = raw_program_label(cmd);
+    if !std.sys.allows_native_spawn() {
+        fail std.sys.io(std.sys.IoKind.Denied, label)
+    };
+    if (opts.stdin is std.sys.StdinMode.Pipe) || is_capture(opts.stdout) || is_capture(opts.stderr) || opts.detached {
+        fail std.sys.io(std.sys.IoKind.Invalid, label)
+    };
+    if raw_cmd_empty(cmd) {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    };
+    if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, label)
+    };
+    if std.os.target() is .Windows {
+        validate_raw_utf8_for_windows(cmd, label)?
+    };
+    let c: std.sys.Command = command_of_raw(cmd);
+    c.stdout = opts.stdout.clone();
+    c.stderr = opts.stderr.clone();
+    if std.os.target() is .Windows {
+        return try {
+            win_run_raw_inherit(c, opts)?
+        } catch {
+            e => fail std.sys.slot_spawn_error(e),
+        }
+    };
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let stdin_mode: SpawnStdin = spawn_stdin_mode_nonpipe(opts.stdin, label)?;
+        let child: std.sys.Child = empty_child(0u64, std.rt.monotonic_ns());
+        let group: SpawnGroup = SpawnGroup.Raw { own_group: opts.own_group, reset_sigpipe: opts.reset_sigpipe };
+        try {
+            validate_command(c)?;
+            spawn_child(mut child, c, stdin_mode, group)?;
+        } catch {
+            e => {
+                if child.phase is std.sys.ChildPhase.Spawned { pid } { kill_tree(pid, child.grouped) };
+                child.budget.limit_ns = 0u64;
+                let _ = abandon(mut child);
+                fail std.sys.slot_spawn_error(e)
+            },
+        };
+        abandon(mut child)
+    }
+}

@@ -1,0 +1,973 @@
+/// Shared POSIX resident-worker lifecycle helpers for `dev_arm64`, `dev_x64`, and `drive/daemon`.
+/// Keeps private 0700 directory checks, peer UID verification, idle-timeout parsing, blocking
+/// reaping, single-threaded probes, double-fork detachment, CLOEXEC pipes, and isolated
+/// `posix_spawn` (under `std.sys.WatchedSpawn`) in one place. `private_worker_dir`,
+/// `ensure_private_dir` and `single_threaded` also answer on Windows: there a private directory is
+/// one this user owns under a protected DACL (`win_create_private_dir`), and `win_path_private`
+/// checks any path's owner and DACL.
+namespace blood.dev;
+
+/// Default idle timeout before a resident supervisor exits cleanly (30 s; `i32` matches `poll`).
+pub const WORKER_DEFAULT_IDLE_MS: i32 = 30_000i32
+/// Minimum wait for the first client connection on a newly spawned resident supervisor (5 s).
+pub const WORKER_FIRST_CLIENT_MS: i32 = 5_000i32
+/// Darwin `POSIX_SPAWN_CLOEXEC_DEFAULT` (`sys/spawn.h`): close every fd not named by a file action.
+pub const DARWIN_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000i16
+// compat: expires: 2027-01-20 (#6309) delete once callers switch to blood.host
+/// Private worker directory mode (`S_IFDIR | 0700`) for `lstat` verification, and `0700` for `mkdir`.
+pub const PRIVATE_DIR_MODE: u32 = blood.host.PRIVATE_DIR_MODE
+// compat: expires: 2027-01-20 (#6309) delete once callers switch to blood.host
+pub const PRIVATE_DIR_CREATE_MODE: u32 = blood.host.PRIVATE_DIR_CREATE_MODE
+// compat: expires: 2027-01-20 (#6309) delete once callers switch to blood.host
+/// Group/other write permission bits (`0o022`) rejected on private regular files.
+pub const GROUP_OTHER_WRITE_MASK: u16 = blood.host.GROUP_OTHER_WRITE_MASK
+pub const WORKER_I32_MAX_U64: u64 = 2_147_483_647u64
+
+@target(os: "linux", os: "macos")
+priv extern service PosixDevWorkerSys {
+    fn fork_child() -> i32 fails { std.os.Errno } = "fork";
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct WorkerStdioPtr { priv addr: u64 }
+
+@target(os: "linux", os: "macos")
+priv extern service WorkerStdioSys {
+    fn flush_all(stream: Option<WorkerStdioPtr>) -> i32 = "fflush";
+}
+
+/// Flush every buffered C stdio stream (`fflush(NULL)`) before `fork()` so a child does not
+/// duplicate unflushed parent output. No-op off POSIX.
+pub fn flush_stdio() needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return }
+    provide { WorkerStdioSys } { let _ = WorkerStdioSys.flush_all(.None) }
+}
+
+@target(os: "macos")
+priv extern service MacDevWorkerSys {
+    fn threaded() -> i32 = "pthread_is_threaded_np";
+}
+
+/// `shareable`: `spawn_isolated_worker` may run inside `PoolTasks` workers; `linux_close_from`
+/// only resolves `addclosefrom_np` via `RTLD_DEFAULT` and mutates the caller-owned `SpawnActions`.
+@target(os: "linux")
+priv shareable extern service LinuxDevWorkerSys {
+    fn symbol(handle: u64, name: str) -> u64 = "dlsym";
+    @indirect fn close_from(fp: u64, mut actions: std.sys.SpawnActions, lowfd: i32) -> i32;
+}
+
+/// glibc added `posix_spawn_file_actions_addclosefrom_np` in 2.34; resolve with `RTLD_DEFAULT`
+/// and return `ENOSYS` when absent so the worker is declined rather than inheriting descriptors.
+priv fn linux_close_from(mut actions: std.sys.SpawnActions, lowfd: i32) -> i32 needs { LinuxDevWorkerSys } {
+    if !std.os.linux() { return std.os.ENOSYS }
+    let fp = LinuxDevWorkerSys.symbol(0u64, "posix_spawn_file_actions_addclosefrom_np")
+    if fp == 0u64 { return std.os.ENOSYS }
+    LinuxDevWorkerSys.close_from(fp, mut actions, lowfd)
+}
+
+pub fn clamp_i32_ms(ms: u64) -> u64 {
+    if ms > WORKER_I32_MAX_U64 { WORKER_I32_MAX_U64 } else { ms }
+}
+
+/// Parse a worker idle-timeout env value: default 30 s, `0` for one-shot mode, clamped to `i32::MAX`.
+pub fn parse_worker_idle_ms(raw: str) -> i32 {
+    let trimmed = raw.trim()
+    if trimmed == "" || trimmed.starts_with("+") { return WORKER_DEFAULT_IDLE_MS }
+    let parsed: Option<u64> = try std.text.parse_u64(trimmed)
+    match parsed {
+        .Some(0u64) => 0i32
+        .Some(n) => clamp_i32_ms(n).to_i32()
+        .None => WORKER_DEFAULT_IDLE_MS
+    }
+}
+
+pub fn worker_idle_ms(env_var: str) -> i32 {
+    if std.os.target_os() > 1u8 { return WORKER_DEFAULT_IDLE_MS }
+    parse_worker_idle_ms(provide { std.sys.SystemEnv } { std.sys.Env.var(env_var) } ?? "")
+}
+
+/// Effective uid for compatibility with cross-package callers; returns `0u32` when
+/// `std.os.current_euid()` is `.None`. `0u32` is also a valid root UID on POSIX, so callers
+/// that must distinguish root from an unsupported platform use `std.os.current_euid()` directly;
+/// callers across `compiler/dev*` use `checked_worker_uid` (or fail closed on `.None`) instead.
+pub fn worker_uid() -> u32 {
+    std.os.current_euid() ?? 0u32
+}
+
+/// Current effective uid, failing closed on platforms where POSIX does not report one.
+pub fn checked_worker_uid() -> u32 fails { Fallback } {
+    std.os.current_euid() ?? fail Fallback { reason: "unsupported platform: no effective uid" }
+}
+
+/// Verify without creating that `dir` is a real `0700` directory owned by the current effective
+/// UID (on Windows, a real directory passing `win_path_private`). For an already-open descriptor,
+/// use [[verify_private_dir_fd]].
+pub fn verify_private_dir(dir: str) needs { std.os.Libc } fails { Fallback } {
+    if std.os.target_os() == 2 {
+        if !win_path_private(dir, true) {
+            fail Fallback { reason: "expected a private directory (owner and DACL)" }
+        }
+        return
+    }
+    if std.os.target_os() > 1 { fail Fallback { reason: "POSIX private directory required" } }
+    let uid = checked_worker_uid()?
+    let leaf = strip_trailing_slashes(dir)
+    let st = std.os.lstat(leaf) ?? fail Fallback { reason: "stat private directory failed" }
+    if !blood.host.is_private_dir_mode_uid(std.sys.stat_mode(st), std.sys.stat_uid(st), uid) {
+        fail Fallback { reason: "expected private 0700 directory" }
+    }
+}
+
+/// Ensure `dir` exists as a real `0700` directory (not a symlink) owned by the current effective UID.
+/// On Windows: created owner-only (`win_create_private_dir`), and whether new or not, a real
+/// directory (never a link or junction) whose owner and DACL keep it to this user, SYSTEM and
+/// Administrators (`win_path_private`).
+pub fn ensure_private_dir(dir: str) -> str needs { std.os.Libc } fails { Fallback } {
+    if std.os.target_os() == 2 {
+        win_create_private_dir(dir)?
+        verify_private_dir(dir)?
+        return dir.clone()
+    }
+    if std.os.target_os() > 1 { fail Fallback { reason: "POSIX worker directory required" } }
+    let _ = checked_worker_uid()?
+    std.os.mkdir(dir, blood.host.PRIVATE_DIR_CREATE_MODE) ?? ()
+    verify_private_dir(dir)?
+    dir.clone()
+}
+
+/// Resolve `/tmp/$prefix-$uid` (`windows_worker_dir_path` on Windows) without creating or
+/// checking the directory.
+pub fn private_worker_dir_path(prefix: str) -> str fails { Fallback } {
+    if std.os.target_os() == 2 { return windows_worker_dir_path(prefix)? }
+    if std.os.target_os() > 1 { fail Fallback { reason: "POSIX worker directory required" } }
+    if !is_safe_leaf_part(prefix) { fail Fallback { reason: "worker directory prefix is invalid" } }
+    let uid = checked_worker_uid()?
+    "/tmp/$prefix-$uid"
+}
+
+/// Ensure `/tmp/$prefix-$uid` exists as a private `0700` directory owned by the current UID
+/// (`windows_worker_dir_path` on Windows).
+pub fn private_worker_dir(prefix: str) -> str needs { std.os.Libc } fails { Fallback } {
+    ensure_private_dir(private_worker_dir_path(prefix)?)?
+}
+
+/// Strip trailing `/` bytes from `path`, leaving `"/"` and `""` intact.
+pub fn strip_trailing_slashes(path: str) -> str {
+    let end: u64 = path.len
+    while end > 1u64 && path.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == path.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+/// Verify an already-opened directory descriptor is a real `0700` directory owned by this user.
+pub fn verify_private_dir_fd(dir: std.os.DirFd) needs { std.os.Libc } fails { Fallback } {
+    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX provider cache required" } }
+    let st = dir.borrow().fstat() ?? fail Fallback { reason: "stat provider directory failed" }
+    let uid = checked_worker_uid()?
+    if !blood.host.is_private_dir_mode_uid(std.sys.stat_mode(st), std.sys.stat_uid(st), uid) {
+        fail Fallback { reason: "expected private 0700 provider directory" }
+    }
+}
+
+/// Open `path` without creating it or following a trailing symlink, then verify `0700` + owner UID.
+pub fn open_private_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { Fallback } {
+    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX provider cache required" } }
+    let leaf = strip_trailing_slashes(path)
+    let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(leaf) ?? fail Fallback { reason: "open private 0700 provider directory" }
+    errdefer std.os.DirFd.close_quiet(move dir)
+    verify_private_dir_fd(dir)?
+    dir
+}
+
+/// Clear group/other write and special bits on a freshly staged regular file without following
+/// symlinks or widening restrictive bits (`raw_mode & mode`); no-op off POSIX.
+pub fn tighten_staged_regular(path: str, mode: u32) needs { std.os.Libc } fails { Fallback } {
+    if std.os.target_os() > 1u8 { return }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let fd: std.os.Fd = std.os.open(path, flags, 0u32) ?? fail Fallback { reason: "open staged output $path" }
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail Fallback { reason: "stat staged output $path" }
+    let raw_mode = std.sys.stat_mode(st)
+    if (raw_mode & 0xf000u16) != 0x8000u16 || std.sys.stat_uid(st) != checked_worker_uid()? {
+        fail Fallback { reason: "staged output is not an owner-private regular file: $path" }
+    }
+    std.os.fchmod(fd.borrow().raw_fd(), raw_mode.to_u32() & mode) ?? fail Fallback { reason: "chmod staged output $path" }
+}
+
+// compat: expires: 2027-01-20 (#6309) delete once callers switch to blood.host
+/// Whether `mode`/`uid` is a regular file with no group/other write bits (`0o022`) owned by `want_uid`.
+pub fn is_private_regular_mode_uid(mode: u16, uid: u32, want_uid: u32) -> bool {
+    blood.host.is_private_regular_mode_uid(mode, uid, want_uid)
+}
+
+@cold
+priv fn open_regular_failure(prefix: str, name: [u8]) -> Fallback {
+    Fallback { reason: "$prefix${std.text.from_utf8_lossy(name)}" }
+}
+
+/// Open `name` relative to `dir` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verify via `fstat`
+/// that it is a regular file with no group/other write bits (`0o022`), and verify that its owner
+/// matches `uid` when `want_uid` is `.Some(uid)`. Callers expecting confinement beneath `dir` must
+/// pass a single relative component (no `/` or `..`); `O_NOFOLLOW` only rejects a trailing symlink.
+/// Returns the verified descriptor and its `fstat` result so callers avoid a duplicate `fstat` or
+/// `geteuid`. On POSIX, names shorter than 256 bytes make no heap allocations on the success path.
+pub fn open_regular_at_bytes(dir: std.os.BorrowedDirFd, name: [u8], want_uid: Option<u32>) -> (std.os.Fd, std.sys.CStat) needs { std.os.Libc } fails { Fallback } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let fd: std.os.Fd = dir.open_at_bytes(name, flags, 0u32) ?? fail open_regular_failure("open ", name)
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail open_regular_failure("stat ", name)
+    let smode = std.sys.stat_mode(st)
+    if (smode & 0xf000u16) != 0x8000u16 { fail open_regular_failure("not a regular file: ", name) }
+    if (smode & blood.host.GROUP_OTHER_WRITE_MASK) != 0u16 {
+        fail open_regular_failure("group/world-writable regular file: ", name)
+    }
+    if want_uid is .Some(uid) && std.sys.stat_uid(st) != uid {
+        fail open_regular_failure("not an owner-private regular file: ", name)
+    }
+    (fd, st)
+}
+
+/// Open `name` beneath `dir` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and verify via `fstat`
+/// that it is a regular file with no group/other write bits (`0o022`), plus an owner-UID match when
+/// `require_owner` is true.
+pub fn open_regular_at(dir: std.os.DirFd, name: str, require_owner: bool) -> std.os.Fd needs { std.os.Libc } fails { Fallback } {
+    let name_bytes = std.bytes.of_str(name)
+    let want_uid: Option<u32> = if require_owner { .Some(checked_worker_uid()?) } else { .None }
+    let (fd, _) = open_regular_at_bytes(dir.borrow_dir(), name_bytes.view_of(), want_uid)?
+    fd
+}
+
+/// Stream-hash `fd` with Blake3 (keyed with `domain` when present, else unkeyed), failing if the
+/// `fstat` size or streamed byte count exceeds `max_bytes` so a file that grows mid-read is rejected.
+pub fn hash_fd_bounded(fd: std.os.Fd, path: str, domain: Option<str>, max_bytes: u64) -> blood.Hash needs { std.os.Libc } fails { Fallback } {
+    let st = fd.fstat() ?? fail Fallback { reason: "stat $path" }
+    let size_i = std.sys.stat_size(st)
+    if size_i < 0 || size_i.to_u64() > max_bytes { fail Fallback { reason: "$path exceeds maximum size" } }
+    let hasher = match domain {
+        .Some(d) => std.hash.Blake3.derive_key(d)
+        .None => std.hash.Blake3.new()
+    }
+    let buf = std.bytes.Bytes.zeroed(65536u64)
+    let raw = fd.borrow().raw_fd()
+    let total: u64 = 0u64
+    loop {
+        let chunk = buf.slice_mut(0u64, 65536u64)
+        let n = std.sys.read_raw(raw, mut chunk) ?? fail Fallback { reason: "read $path" }
+        if n == 0u64 { break }
+        if n > max_bytes || total > max_bytes - n { fail Fallback { reason: "$path exceeds maximum size" } }
+        hasher.update(buf.view_of()[0u64..n])
+        total += n
+    }
+    blood.hash_from_bytes(hasher.finish())
+}
+
+/// Whether `path` contains a `.` or `..` segment under either Windows separator (`/` or `\\`).
+priv fn has_win_dot_segment(path: str) -> bool {
+    let rb: [u8] = path
+    let n: u64 = rb.len
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            let seg_len = n - start
+            if seg_len == 1u64 && rb[start] == 46u8 { return true }
+            if seg_len == 2u64 && rb[start] == 46u8 && rb[start + 1u64] == 46u8 { return true }
+            break
+        }
+        if rb[i] == 92u8 || rb[i] == 47u8 {
+            let seg_len = i - start
+            if seg_len == 1u64 && rb[start] == 46u8 { return true }
+            if seg_len == 2u64 && rb[start] == 46u8 && rb[start + 1u64] == 46u8 { return true }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+/// Reject empty, NUL-containing, relative, root-relative, drive-relative, device,
+/// non-drive/non-UNC verbatim, verbatim-with-`/`, and `.`/`..` segment Windows base spellings
+/// before any verbatim (`\\?\`) conversion. Returns the trimmed base.
+pub fn checked_windows_base(base: str) -> str fails { Fallback } {
+    let trimmed = std.text.trim(base)
+    if trimmed == "" { fail Fallback { reason: "Windows base directory must be an absolute path" } }
+    if trimmed.contains("\0") { fail Fallback { reason: "Windows base directory must not contain NUL bytes" } }
+    if !std.path.is_fully_qualified_win(trimmed) { fail Fallback { reason: "Windows base directory must be an absolute path" } }
+    let wp = std.path.parse_win_prefix(trimmed)
+    let kind_ok = match wp.kind {
+        std.path.WinPrefixKind.DriveAbs
+        | std.path.WinPrefixKind.Unc
+        | std.path.WinPrefixKind.VerbatimDrive
+        | std.path.WinPrefixKind.VerbatimUnc => true,
+        std.path.WinPrefixKind.Relative
+        | std.path.WinPrefixKind.Rooted
+        | std.path.WinPrefixKind.DriveRel
+        | std.path.WinPrefixKind.Verbatim
+        | std.path.WinPrefixKind.Device => false,
+    }
+    if !kind_ok { fail Fallback { reason: "Windows base directory must be a drive or UNC absolute path" } }
+    if trimmed.starts_with("\\\\?\\") && trimmed.contains("/") {
+        fail Fallback { reason: "Windows verbatim base directory must not contain '/' bytes" }
+    }
+    if has_win_dot_segment(trimmed) { fail Fallback { reason: "Windows base directory must not contain '.' or '..' segments" } }
+    trimmed
+}
+
+/// Whether `part` is one safe leaf component: non-empty, not `.` or containing `..`,
+/// and free of surrounding whitespace, `:`, `/`, `\`, and NUL bytes.
+priv fn is_safe_leaf_part(part: str) -> bool {
+    part != ""
+        && part != "."
+        && std.text.trim(part) == part
+        && !part.contains("/")
+        && !part.contains("\\")
+        && !part.contains("\0")
+        && !part.contains("..")
+        && !part.contains(":")
+}
+
+/// `$base\$prefix-$sid` for a fully-qualified Windows temp base and user SID, rejecting relative,
+/// root-relative, drive-relative, device, non-drive/non-UNC verbatim, NUL, and `.`/`..` segment
+/// spellings before verbatim conversion, plus unsafe `prefix` or `sid` leaf components. The
+/// SID-suffixed leaf keeps users apart under a shared `%TEMP%` such as `C:\Temp` and avoids
+/// collisions with legacy unsuffixed directories.
+pub fn windows_private_dir_path(base: str, prefix: str, sid: str) -> str fails { Fallback } {
+    let checked = checked_windows_base(base)?
+    if !is_safe_leaf_part(prefix) { fail Fallback { reason: "Windows private directory prefix is invalid" } }
+    if !is_safe_leaf_part(sid) { fail Fallback { reason: "Windows user SID is invalid" } }
+    let flavor = std.path.PathFlavor.Windows
+    let clean = std.path.temp_base_of_in(flavor, checked)
+    std.path.join_in(flavor, clean, "$prefix-$sid")
+}
+
+/// The trimmed startup-environment Windows worker base (`TEMP`, else `LOCALAPPDATA`).
+priv fn windows_worker_env_base() -> str {
+    provide { std.sys.Env.Snapshot } {
+        let temp = std.text.trim(std.sys.Env.var("TEMP") ?? "")
+        if temp != "" { temp } else { std.text.trim(std.sys.Env.var("LOCALAPPDATA") ?? "") }
+    }
+}
+
+/// Resolve the SID-suffixed Windows private directory for `base` without creating it; validates
+/// `base` (`checked_windows_base`) and `prefix` before checking the target OS and querying this
+/// process's user SID (`win_current_user_sid_text`).
+pub fn resolve_windows_private_dir(base: str, prefix: str) -> str fails { Fallback } {
+    let checked = checked_windows_base(base)?
+    if !is_safe_leaf_part(prefix) { fail Fallback { reason: "Windows private directory prefix is invalid" } }
+    if std.os.target_os() != 2u8 { fail Fallback { reason: "Windows worker directory required" } }
+    let sid = win_current_user_sid_text() ?? fail Fallback { reason: "read this process's user SID failed" }
+    windows_private_dir_path(checked, prefix, sid)?
+}
+
+/// Resolve the SID-suffixed Windows private directory for `prefix` from the startup environment
+/// (`TEMP`, else `LOCALAPPDATA`) without creating it.
+pub fn windows_worker_dir_path(prefix: str) -> str fails { Fallback } {
+    resolve_windows_private_dir(windows_worker_env_base(), prefix)?
+}
+
+/// Ensure the SID-suffixed Windows private directory for `base` exists; validates `base` and
+/// `prefix` before checking the target OS and querying this process's user SID
+/// (`win_current_user_sid_text`).
+pub fn ensure_windows_private_dir(base: str, prefix: str) -> str needs { std.os.Libc } fails { Fallback } {
+    ensure_private_dir(resolve_windows_private_dir(base, prefix)?)?
+}
+
+/// `path` spelled verbatim (`\\?\`) for Win32 whatever its length, so `MAX_PATH` and Win32 name
+/// normalization never apply: `/` becomes `\`, `C:\x` becomes `\\?\C:\x`, `\\server\share\x`
+/// becomes `\\?\UNC\server\share\x`, and a verbatim or device path (`\\?\`, `\\.\`) is kept.
+/// Verbatim names are taken literally, so the caller passes a canonical fully qualified path; any
+/// other spelling comes back with only its separators changed.
+pub fn win_verbatim_path(path: str) -> str {
+    let p = std.text.replace_ascii_byte(path, 47u8, 92u8)
+    if p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\") { return p }
+    if p.starts_with("\\\\") { return "\\\\?\\UNC\\${p[2u64..p.len()]}" }
+    let c = if p.len() > 0u64 { p.byte(0u64) | 32u8 } else { 0u8 }
+    if p.len() >= 3u64 && c >= 'a' && c <= 'z' && p.byte(1u64) == ':' && p.byte(2u64) == '\\' { return "\\\\?\\$p" }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Windows private directories: owner and DACL
+// ---------------------------------------------------------------------------
+
+priv fn dw_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+priv fn dw_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+priv fn dw_store_u64(base: u64, off: u64, val: u64) = @intrinsic("rt_store_u64");
+priv fn dw_u8_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+priv fn dw_u16_ptr(s: [u16]) -> u64 = @intrinsic("rt_slice_ptr");
+
+priv const WIN_INVALID_HANDLE: u64 = 18446744073709551615u64
+priv const WIN_ERROR_ALREADY_EXISTS: u32 = 183u32
+/// `READ_CONTROL | FILE_READ_ATTRIBUTES`: enough to read a path's descriptor and attributes.
+priv const WIN_PROBE_ACCESS: u32 = 0x0002_0080u32
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`: open a link or junction itself,
+/// never its target, and open a directory at all.
+priv const WIN_OPEN_SELF_FLAGS: u32 = 0x0220_0000u32
+priv const WIN_ATTR_DIRECTORY: u32 = 0x0010u32
+priv const WIN_ATTR_REPARSE_POINT: u32 = 0x0400u32
+priv const WIN_FILE_TYPE_DISK: u32 = 1u32
+/// Room for a `TOKEN_USER`: its `SID_AND_ATTRIBUTES` header and a SID of at most 68 bytes.
+priv const WIN_TOKEN_USER_BYTES: u64 = 512u64
+/// `WELL_KNOWN_SID_TYPE`: `WinCreatorOwnerSid`, `WinLocalSystemSid`, `WinBuiltinAdministratorsSid`.
+priv const WIN_SID_CREATOR_OWNER: u32 = 3u32
+priv const WIN_SID_SYSTEM: u32 = 22u32
+priv const WIN_SID_ADMINS: u32 = 26u32
+
+/// `kernel32.dll` calls for a private directory. `create_directory_w` matches
+/// `std/sys/pal/win/fs.blood`'s `WinFsSys` byte-for-byte; `LocalFree` is declared only here.
+@target(os: "windows")
+priv shareable extern service WinDevDirSys {
+    fn create_directory_w(path: Option<std.rt.WinPtr>, sec: Option<std.rt.WinPtr>) -> i32 = "CreateDirectoryW";
+    fn local_free(mem: u64) -> u64 = "LocalFree";
+}
+
+/// `advapi32.dll`'s security calls, through pointers `win_sec_api` resolves: the compiler links
+/// no `advapi32` (`compiler/drive_core/link_policy.blood`), and only a private directory needs them.
+@target(os: "windows")
+priv shareable extern service WinSecCalls {
+    @indirect fn open_token(fp: u64, process: u64, access: u32, mut token: u64) -> i32;
+    @indirect fn token_info(fp: u64, token: u64, class: u32, buf: u64, len: u32, mut got: u32) -> i32;
+    @indirect fn sid_text(fp: u64, sid: u64, mut text: u64) -> i32;
+    @indirect fn sddl_sd(fp: u64, sddl: u64, revision: u32, mut sd: u64, size_out: u64) -> i32;
+    @indirect fn security_info(fp: u64, h: u64, kind: u32, info: u32, mut owner: u64, group: u64, mut dacl: u64, sacl: u64, mut sd: u64) -> u32;
+    @indirect fn sd_dacl(fp: u64, sd: u64, mut present: i32, mut dacl: u64, mut defaulted: i32) -> i32;
+    @indirect fn sd_control(fp: u64, sd: u64, mut control: u16, mut rev: u32) -> i32;
+    @indirect fn acl_info(fp: u64, acl: u64, buf: u64, len: u32, class: u32) -> i32;
+    @indirect fn get_ace(fp: u64, acl: u64, index: u32, mut ace: u64) -> i32;
+    @indirect fn equal_sid(fp: u64, a: u64, b: u64) -> i32;
+    @indirect fn known_sid(fp: u64, sid: u64, kind: u32) -> i32;
+}
+
+/// `advapi32.dll`, loaded from System32 (`std.rt.win_load_system_dll`), and the entry points
+/// `WinSecCalls` calls; `win_sec_release` drops the module once the caller is done.
+@derive(Copy)
+priv struct WinSecApi {
+    priv module: u64,
+    priv open_token: u64,
+    priv token_info: u64,
+    priv sid_text: u64,
+    priv sddl_sd: u64,
+    priv security_info: u64,
+    priv sd_dacl: u64,
+    priv sd_control: u64,
+    priv acl_info: u64,
+    priv get_ace: u64,
+    priv equal_sid: u64,
+    priv known_sid: u64,
+}
+
+priv fn win_proc(module: u64, name: str) -> u64 {
+    if std.os.target_os() != 2u8 { return 0u64 }
+    provide { std.rt.WinKernelSys } { std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(module, name)) }
+}
+
+priv fn win_close(h: u64) {
+    if std.os.target_os() != 2u8 || h == 0u64 || h == WIN_INVALID_HANDLE { return }
+    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+}
+
+priv fn win_local_free(mem: u64) {
+    if std.os.target_os() != 2u8 || mem == 0u64 { return }
+    let _ = provide { WinDevDirSys } { WinDevDirSys.local_free(mem) }
+}
+
+/// `advapi32.dll`'s security entry points, or `None` when any is missing.
+priv fn win_sec_api() -> Option<WinSecApi> {
+    if std.os.target_os() != 2u8 { return .None }
+    let module = match std.rt.win_load_system_dll("advapi32.dll") {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let api = WinSecApi {
+        module,
+        open_token: win_proc(module, "OpenProcessToken"),
+        token_info: win_proc(module, "GetTokenInformation"),
+        sid_text: win_proc(module, "ConvertSidToStringSidW"),
+        sddl_sd: win_proc(module, "ConvertStringSecurityDescriptorToSecurityDescriptorW"),
+        security_info: win_proc(module, "GetSecurityInfo"),
+        sd_dacl: win_proc(module, "GetSecurityDescriptorDacl"),
+        sd_control: win_proc(module, "GetSecurityDescriptorControl"),
+        acl_info: win_proc(module, "GetAclInformation"),
+        get_ace: win_proc(module, "GetAce"),
+        equal_sid: win_proc(module, "EqualSid"),
+        known_sid: win_proc(module, "IsWellKnownSid"),
+    }
+    if api.open_token == 0u64 || api.token_info == 0u64 || api.sid_text == 0u64 || api.sddl_sd == 0u64
+        || api.security_info == 0u64 || api.sd_dacl == 0u64 || api.sd_control == 0u64 || api.acl_info == 0u64 || api.get_ace == 0u64
+        || api.equal_sid == 0u64 || api.known_sid == 0u64 {
+        win_sec_release(api)
+        return .None
+    }
+    .Some(api)
+}
+
+priv fn win_sec_release(api: WinSecApi) {
+    if std.os.target_os() != 2u8 { return }
+    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.free_library(api.module) }
+}
+
+/// This process's user SID (`TokenUser`), copied out of its token; `None` when it cannot be read.
+priv fn win_user_sid(api: WinSecApi) -> Option<Vec<u8>> {
+    if std.os.target_os() != 2u8 { return .None }
+    let process = provide { std.rt.WinKernelSys } { std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_current_process()) }
+    if process == 0u64 { return .None }
+    let buf = std.rt.cell_alloc(WIN_TOKEN_USER_BYTES)
+    if buf == 0u64 { return .None }
+    defer std.rt.cell_free(buf)
+    let (read, got) = provide { WinSecCalls, std.rt.WinKernelSys } {
+        let token: u64 = 0u64
+        // `TOKEN_QUERY`, then `TokenUser`: a `TOKEN_USER` whose first word points at its SID.
+        if WinSecCalls.open_token(api.open_token, process, 8u32, mut token) == 0i32 {
+            (false, 0u32)
+        } else {
+            let got: u32 = 0u32
+            let ok = WinSecCalls.token_info(api.token_info, token, 1u32, buf, WIN_TOKEN_USER_BYTES.to_u32(), mut got) != 0i32
+            let _ = std.rt.WinKernelSys.close_handle(token)
+            (ok, got)
+        }
+    }
+    let bound = got.to_u64()
+    // A 64-bit `TOKEN_USER` header is 16 bytes, followed by a SID of at least 8 bytes.
+    if !read || bound < 24u64 || bound > WIN_TOKEN_USER_BYTES { return .None }
+    // A SID is 8 bytes and 4 per sub-authority (at most 15), here inside `buf`.
+    let sid = dw_load_u64(buf, 0u64)
+    if sid < buf { return .None }
+    let off = sid - buf
+    if off < 16u64 || off > bound - 8u64 { return .None }
+    let subs = dw_load_u8(sid, 1u64).to_u64()
+    let len = 8u64 + 4u64 * subs
+    if subs > 15u64 || len > bound - off { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(dw_load_u8(sid, i)) }
+    .Some(out)
+}
+
+/// The SID at `sid` as text (`S-1-5-21-...`, `ConvertSidToStringSidW`); `None` for anything but
+/// `S`, `-` and digits.
+priv fn win_sid_text(api: WinSecApi, sid: u64) -> Option<str> {
+    if std.os.target_os() != 2u8 { return .None }
+    let wide: u64 = provide { WinSecCalls } {
+        let text: u64 = 0u64
+        if WinSecCalls.sid_text(api.sid_text, sid, mut text) == 0i32 { 0u64 } else { text }
+    }
+    if wide == 0u64 { return .None }
+    defer win_local_free(wide)
+    let bytes: Vec<u8> = []
+    let ended = false
+    for i in 0u64..256u64 {
+        let lo = dw_load_u8(wide, i * 2u64)
+        let hi = dw_load_u8(wide, i * 2u64 + 1u64)
+        if lo == 0u8 && hi == 0u8 { ended = true; break }
+        if hi != 0u8 || !(lo == 'S' || lo == '-' || (lo >= 48u8 && lo <= 57u8)) { break }
+        bytes.push(lo)
+    }
+    if !ended || bytes.len() == 0u64 { return .None }
+    (try std.bytes.to_str(bytes.view_of())).ok()
+}
+
+/// Whether the SID at `sid` is this user's (`user`), SYSTEM's or Administrators', or, when
+/// `creator` allows it, `CREATOR OWNER` (an inheritable placeholder that grants no one access).
+priv fn win_sid_trusted(api: WinSecApi, sid: u64, user: u64, creator: bool) -> bool {
+    if std.os.target_os() != 2u8 { return false }
+    provide { WinSecCalls } {
+        WinSecCalls.equal_sid(api.equal_sid, sid, user) != 0i32
+            || WinSecCalls.known_sid(api.known_sid, sid, WIN_SID_SYSTEM) != 0i32
+            || WinSecCalls.known_sid(api.known_sid, sid, WIN_SID_ADMINS) != 0i32
+            || (creator && WinSecCalls.known_sid(api.known_sid, sid, WIN_SID_CREATOR_OWNER) != 0i32)
+    }
+}
+
+/// This process's user SID formatted as `S-1-5-21-...`; `None` off Windows or when unreadable.
+priv fn win_current_user_sid_text() -> Option<str> {
+    if std.os.target_os() != 2u8 { return .None }
+    let api = win_sec_api() ?? return .None
+    defer win_sec_release(api)
+    let sid = win_user_sid(api) ?? return .None
+    let out = win_sid_text(api, dw_u8_ptr(sid.view_of()))
+    let _keep = sid.len()
+    out
+}
+
+/// Allocate a `LocalFree`-owned self-relative security descriptor owned by this user with a
+/// protected DACL (`D:P`) granting full access only to SYSTEM, Administrators and this user.
+/// Sets directory inheritance (`OICI`) and full access (`FA`) for worker directories.
+/// Free with `win_local_free`. Returns `None` off Windows or on failure.
+priv fn win_alloc_private_sd() -> Option<u64> {
+    if std.os.target_os() != 2u8 { return .None }
+    let api = win_sec_api() ?? return .None
+    defer win_sec_release(api)
+    let sid = win_user_sid(api) ?? return .None
+    let user_opt = win_sid_text(api, dw_u8_ptr(sid.view_of()))
+    let _keep_sid = sid.len()
+    let user = user_opt ?? return .None
+    let sddl = std.sys.utf8_to_utf16_nul("O:${user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${user})")
+    let sd: u64 = provide { WinSecCalls } {
+        let out: u64 = 0u64
+        if WinSecCalls.sddl_sd(api.sddl_sd, dw_u16_ptr(sddl.view_of()), 1u32, mut out, 0u64) == 0i32 { 0u64 } else { out }
+    }
+    let _keep = sddl.len()
+    if sd == 0u64 { .None } else { .Some(sd) }
+}
+
+/// Create `dir` owned by this user under a protected DACL (`D:P`, so nothing a shared `%TEMP%`
+/// grants is inherited) giving SYSTEM, Administrators and this user full control, inherited by
+/// every file and directory created below it. A directory already there keeps its own descriptor,
+/// which the caller then checks (`win_path_private`); any other failure is refused.
+priv fn win_create_private_dir(dir: str) fails { Fallback } {
+    if std.os.target_os() != 2u8 { fail Fallback { reason: "Windows worker directory required" } }
+    if dir.contains("\0") { fail Fallback { reason: "worker directory path contains NUL" } }
+    let sd = win_alloc_private_sd() ?? fail Fallback { reason: "build the worker directory's security descriptor failed" }
+    defer win_local_free(sd)
+    let sa = std.rt.cell_alloc(24u64)
+    if sa == 0u64 { fail Fallback { reason: "allocate SECURITY_ATTRIBUTES failed" } }
+    defer std.rt.cell_free(sa)
+    // `SECURITY_ATTRIBUTES`: `nLength` (a DWORD padded to 8), the descriptor, `bInheritHandle = FALSE`.
+    dw_store_u64(sa, 0u64, 24u64)
+    dw_store_u64(sa, 8u64, sd)
+    dw_store_u64(sa, 16u64, 0u64)
+    let wide = std.sys.utf8_to_utf16_nul(win_verbatim_path(dir))
+    let (made, err): (i32, u32) = provide { std.rt.WinKernelSys, WinDevDirSys } {
+        let r = WinDevDirSys.create_directory_w(std.rt.win_opt_ptr(dw_u16_ptr(wide.view_of())), std.rt.win_opt_ptr(sa))
+        (r, if r == 0i32 { std.rt.WinKernelSys.get_last_error() } else { 0u32 })
+    }
+    let _keep_dir = wide.len()
+    if made == 0i32 && err != WIN_ERROR_ALREADY_EXISTS { fail Fallback { reason: "CreateDirectoryW for worker directory failed: $err" } }
+}
+
+/// Whether the open file or directory `h` keeps to this user (`user`, a SID): its owner is this
+/// user, SYSTEM or Administrators, and it has a DACL (a NULL DACL lets everyone in) that was not
+/// defaulted and whose every allow ACE names one of them (or `CREATOR OWNER`). Deny ACEs only take
+/// access away; any other ACE type (object, callback, conditional) is refused.
+priv fn win_handle_private(api: WinSecApi, h: u64, user: u64, require_protected: bool) -> bool {
+    if std.os.target_os() != 2u8 { return false }
+    let owner: u64 = 0u64
+    let dacl: u64 = 0u64
+    let sd: u64 = 0u64
+    // SE_FILE_OBJECT (1), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (5).
+    let rc = provide { WinSecCalls } { WinSecCalls.security_info(api.security_info, h, 1u32, 5u32, mut owner, 0u64, mut dacl, 0u64, mut sd) }
+    if sd == 0u64 { return false }
+    defer win_local_free(sd)
+    if rc != 0u32 || owner == 0u64 || dacl == 0u64 || !win_sid_trusted(api, owner, user, false) { return false }
+    if require_protected {
+        let ctrl: u16 = 0u16
+        let rev: u32 = 0u32
+        let got_c = provide { WinSecCalls } { WinSecCalls.sd_control(api.sd_control, sd, mut ctrl, mut rev) != 0i32 }
+        // `SE_DACL_PROTECTED` (0x1000) prevents inherited ACEs from a shared parent directory.
+        if !got_c || (ctrl & 0x1000u16) == 0u16 { return false }
+    }
+    let present: i32 = 0i32
+    let listed: u64 = 0u64
+    let defaulted: i32 = 0i32
+    let read = provide { WinSecCalls } { WinSecCalls.sd_dacl(api.sd_dacl, sd, mut present, mut listed, mut defaulted) }
+    if read == 0i32 || present == 0i32 || listed != dacl || defaulted != 0i32 { return false }
+    let size_info = std.rt.cell_alloc(16u64)
+    if size_info == 0u64 { return false }
+    defer std.rt.cell_free(size_info)
+    dw_store_u64(size_info, 0u64, 0u64)
+    dw_store_u64(size_info, 8u64, 0u64)
+    // `AclSizeInformation`: a 12-byte `ACL_SIZE_INFORMATION` whose first DWORD is `AceCount`.
+    let sized = provide { WinSecCalls } { WinSecCalls.acl_info(api.acl_info, dacl, size_info, 12u32, 2u32) }
+    if sized == 0i32 { return false }
+    let count = dw_load_u64(size_info, 0u64) & 0xffff_ffffu64
+    for i in 0u64..count {
+        let ace: u64 = 0u64
+        let got = provide { WinSecCalls } { WinSecCalls.get_ace(api.get_ace, dacl, i.to_u32(), mut ace) }
+        if got == 0i32 || ace == 0u64 { return false }
+        // `ACE_HEADER.AceType`: `ACCESS_DENIED_ACE_TYPE` (1) only takes access away;
+        // `ACCESS_ALLOWED_ACE_TYPE` (0) keeps its SID after the header and mask, at byte 8.
+        let kind = dw_load_u8(ace, 0u64)
+        if kind == 1u8 { continue }
+        if kind != 0u8 || !win_sid_trusted(api, ace + 8u64, user, true) { return false }
+    }
+    true
+}
+
+priv fn win_file_handle_private_in(api: WinSecApi, h: u64, user: u64, expect_dir: bool) -> bool {
+    if std.os.target_os() != 2u8 { return false }
+    let is_disk = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_type(h) == WIN_FILE_TYPE_DISK }
+    if !is_disk { return false }
+    let info = std.sys.WinByHandleFileInfo {
+        attrs: 0u32, creation_lo: 0u32, creation_hi: 0u32, access_lo: 0u32, access_hi: 0u32, write_lo: 0u32, write_hi: 0u32,
+        volume_serial: 0u32, size_hi: 0u32, size_lo: 0u32, nlink: 0u32, index_hi: 0u32, index_lo: 0u32,
+    }
+    let got = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_information_by_handle(h, mut info) != 0i32 }
+    if !got || (info.attrs & WIN_ATTR_REPARSE_POINT) != 0u32 || ((info.attrs & WIN_ATTR_DIRECTORY) != 0u32) != expect_dir { return false }
+    // Require `SE_DACL_PROTECTED` on directories we own; child files inherit only those ACEs.
+    win_handle_private(api, h, user, expect_dir)
+}
+
+/// Whether `path` itself, opened without following a link or junction, is a directory
+/// (`expect_dir`) or a regular file that keeps to this user (`win_handle_private`). Always `false`
+/// off Windows, and whenever the path, its descriptor or this process's user cannot be read.
+pub fn win_path_private(path: str, expect_dir: bool) -> bool {
+    if std.os.target_os() != 2u8 || path.contains("\0") { return false }
+    let api = win_sec_api() ?? return false
+    defer win_sec_release(api)
+    let sid = win_user_sid(api) ?? return false
+    let wide = std.sys.utf8_to_utf16_nul(win_verbatim_path(path))
+    let h = provide { std.rt.WinKernelSys } {
+        // Every sharing mode, so a mapped library or a reader elsewhere never blocks the check.
+        std.rt.WinKernelSys.create_file_w(std.rt.win_opt_ptr(dw_u16_ptr(wide.view_of())), WIN_PROBE_ACCESS, 7u32, .None, 3u32, WIN_OPEN_SELF_FLAGS, 0u64)
+    }
+    let _keep = wide.len()
+    if h == 0u64 || h == WIN_INVALID_HANDLE { return false }
+    defer win_close(h)
+    let private = win_file_handle_private_in(api, h, dw_u8_ptr(sid.view_of()), expect_dir)
+    let _keep_sid = sid.len()
+    private
+}
+
+/// Darwin `accept(2)` close-race retries before treating `EINVAL` as a real fault.
+priv const ACCEPT_DARWIN_EINVAL_LIMIT: u64 = 64u64
+
+priv fn accept_error_is_transient_for(code: i32, is_darwin: bool, mut einval_streak: u64) -> bool {
+    if code == std.os.EINTR || code == std.os.EAGAIN || code == std.os.ECONNABORTED || code == std.os.ECONNRESET {
+        return true
+    }
+    if is_darwin && code == std.os.EINVAL && einval_streak < ACCEPT_DARWIN_EINVAL_LIMIT {
+        einval_streak += 1u64
+        return true
+    }
+    false
+}
+
+/// Whether an `accept` errno is transient and retryable. Callers must reset `einval_streak = 0u64`
+/// on every successful accept; on Darwin `std.os.unix_accept` applies `SO_NOSIGPIPE` after
+/// `accept(2)` and yields `EINVAL` when a peer closes before `setsockopt` completes. Used by
+/// `dev_arm64/channel.blood`, `dev_x64/channel.blood`, and `drive/daemon/server.blood`.
+pub fn accept_error_is_transient(code: i32, mut einval_streak: u64) -> bool {
+    accept_error_is_transient_for(code, std.os.target_os() == 1u8, mut einval_streak)
+}
+
+/// Return the connected Unix-socket peer iff its kernel-reported UID matches the current UID.
+pub fn same_uid_peer(fd: i32) -> Option<std.os.UnixPeer> needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return .None }
+    let socket: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move socket) }
+    let peer: std.os.UnixPeer = std.os.unix_peer(socket) ?? return .None
+    let uid = std.os.current_euid() ?? return .None
+    if peer.uid != uid { return .None }
+    .Some(peer)
+}
+
+/// Unlink `path` iff `lstat(path)` currently has inode `expected_ino`. Returns `true` only when
+/// the inode matched and `unlink(2)` succeeded.
+pub fn unlink_if_inode(path: str, expected_ino: u64) -> bool needs { std.os.Libc } {
+    if std.os.target_os() > 1u8 { return false }
+    if (try std.os.lstat(path)) is .Ok(now) && std.sys.stat_ino(now) == expected_ino {
+        return (try std.os.Libc.unlink(path)).is_ok()
+    }
+    false
+}
+
+/// True iff the current POSIX process has only a single thread (required before `fork()`).
+/// Always true on Windows: no resident worker forks there, and the NT loader keeps thread-pool
+/// threads of its own, so the precondition this guards is vacuous.
+pub fn single_threaded() -> bool needs { std.sys.Fs } {
+    if std.os.target_os() == 2u8 { return true }
+    if std.os.target_os() == 1u8 {
+        return provide { MacDevWorkerSys } { MacDevWorkerSys.threaded() == 0i32 }
+    }
+    if std.os.target_os() == 0u8 {
+        return match (try std.sys.Fs.list("/proc/self/task")) {
+            .Ok(tasks) => tasks.len() == 1u64
+            .Err(_) => false
+        }
+    }
+    false
+}
+
+/// Shared hang-guard wait limit (120 s) for provider, runtime, and dev-stream advisory locks.
+pub const PROVIDER_LOCK_WAIT_MS: u64 = 120_000
+
+/// Compute the remaining `readable` timeout (in ms) for one idle wait window, keeping the same
+/// monotonic deadline across transient `accept` retries. Returns `(0, dl)` once
+/// expired (caller exits) and preserves negative `wait_ms` (infinite wait) unchanged.
+pub fn remaining_idle_ms_at(now_ns: u64, deadline: Option<u64>, wait_ms: i32) -> (i32, Option<u64>) {
+    if wait_ms <= 0 { return (wait_ms, deadline) }
+    let dl = match deadline {
+        .Some(d) => d
+        .None => std.rt.add_sat_u64(now_ns, wait_ms.to_u64() * 1_000_000u64)
+    }
+    if now_ns >= dl { return (0i32, .Some(dl)) }
+    let rem_ns = dl - now_ns
+    let cap_ns = wait_ms.to_u64() * 1_000_000u64
+    let rem_ms = if rem_ns >= cap_ns { wait_ms } else { ((rem_ns + 999_999u64) / 1_000_000u64).to_i32() }
+    (rem_ms, .Some(dl))
+}
+
+priv const REPLY_SEND_SLACK_MS: u64 = 5_000u64
+
+/// Outer reply send budget (ms) for `phases` receiver stream phases of `REPLY_STREAM_MS` each,
+/// plus 5 s slack, so a slow-but-progressing stream is not cut short by the writer.
+pub fn reply_send_ms(phases: u64) -> u64 {
+    let step = REPLY_STREAM_MS.to_u64()
+    let limit = std.u64.MAX - REPLY_SEND_SLACK_MS
+    if phases > limit / step { std.u64.MAX } else { phases * step + REPLY_SEND_SLACK_MS }
+}
+
+/// Wait for `pid` under a blocking handoff, retrying `EINTR`. Returns `.Some(raw_status)` only
+/// when `waitpid` returned `pid`.
+pub fn reap_pid(pid: i32) -> Option<i32> needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 || pid <= 0i32 { return .None }
+    let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    defer std.rt.exit_blocking(tok)
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, 0i32)) {
+            .Ok(got) => if got == pid { return .Some(st.value) } else { return .None }
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { return .None }
+        }
+    }
+}
+
+/// Wait up to `timeout_ms` for `pid`, polling non-blocking (`WNOHANG`) so an intermediate child
+/// that never exits cannot hang its spawner (retrying `EINTR` before checking expiry). On expiry
+/// sends `SIGKILL` and performs a blocking `reap_pid` (under a blocking handoff, retrying
+/// `EINTR`) so the terminated child does not remain a zombie (a child stuck in uninterruptible
+/// kernel sleep cannot be terminated by `SIGKILL` under POSIX). Returns `.Some(raw_status)` only
+/// when `waitpid` returned `pid`.
+pub fn reap_pid_bounded(pid: i32, timeout_ms: u64) -> Option<i32> needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 || pid <= 0i32 { return .None }
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    let deadline = deadline_after_ms(timeout_ms)
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) {
+            .Ok(got) => {
+                if got == pid { return .Some(st.value) }
+                if got != 0i32 { return .None }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR { continue }
+                return .None
+            }
+        }
+        let now = std.rt.monotonic_ns()
+        if now >= deadline {
+            let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+            return reap_pid(pid)
+        }
+        let remaining_ns = deadline - now
+        let wait_ms = if remaining_ns >= 5_000_000u64 { 5u64 } else {
+            let ms = (remaining_ns + 999_999u64) / 1_000_000u64
+            if ms == 0u64 { 1u64 } else { ms }
+        }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())) }
+    }
+}
+
+/// Create a close-on-exec pipe. Linux uses atomic `pipe2(O_CLOEXEC)`; Darwin holds
+/// `std.sys.WatchedSpawn` across `pipe()` and both `FD_CLOEXEC` calls so no concurrent spawn
+/// observes either end while still inheritable.
+pub fn open_cloexec_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { Fallback } {
+    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX pipe required" } }
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if std.os.target_os() == 0u8 {
+        try { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?; () } catch {
+            std.os.Errno { code } => fail Fallback { reason: "pipe2(O_CLOEXEC) failed (errno $code)" }
+        }
+        return pair
+    }
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    try { let _ = std.sys.ProcSys.pipe(mut pair)?; () } catch {
+        std.os.Errno { code } => fail Fallback { reason: "pipe() failed (errno $code)" }
+    }
+    if (try std.sys.close_on_exec(pair.read)).is_err()
+        || (try std.sys.close_on_exec(pair.write)).is_err() {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail Fallback { reason: "fcntl(FD_CLOEXEC) on pipe failed" }
+    }
+    pair
+}
+
+/// `posix_spawnattr` flags isolating a resident worker in its own process group with a clean
+/// signal mask and default signal dispositions (plus `POSIX_SPAWN_CLOEXEC_DEFAULT` on Darwin).
+pub fn worker_spawn_flags(darwin: bool) -> i16 {
+    let base = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF
+    if darwin { DARWIN_SPAWN_CLOEXEC_DEFAULT | base } else { base }
+}
+
+/// Configure `attrs` for a resident worker that outlives its first client (fresh pgrp, empty
+/// signal mask, all dispositions reset to `SIG_DFL`, and `CLOEXEC_DEFAULT` on Darwin).
+pub fn configure_worker_spawn_attrs(mut attrs: std.sys.SpawnAttrs) -> bool needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return false }
+    let none = std.sys.SigSet { words: [0; 16] }
+    let defaults = std.sys.SigSet { words: [std.u64.MAX; 16] }
+    let flags = worker_spawn_flags(std.os.target_os() == 1u8)
+    std.sys.ProcSys.attrs_flags(mut attrs, flags) == 0i32
+        && std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32) == 0i32
+        && std.sys.ProcSys.attrs_sigmask(mut attrs, mut none) == 0i32
+        && std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) == 0i32
+}
+
+/// Spawn `exe` with stdio redirected to `/dev/null`, each `(src, dst)` in `pass_fds` duplicated
+/// into the child, all descriptors `>= close_from_fd` closed (Linux `addclosefrom_np`, Darwin
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT`), and clean signal/pgrp attributes. Holds `WatchedSpawn` strictly
+/// across attribute setup and `posix_spawn`, releasing it before returning the spawned PID.
+pub fn spawn_isolated_worker(
+    exe: str,
+    argv: Vec<str>,
+    env: Vec<str>,
+    pass_fds: Vec<(i32, i32)>,
+    close_from_fd: i32,
+) -> i32 needs { std.sys.ProcSys } fails { Fallback } {
+    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX worker required" } }
+    if close_from_fd < 3i32 { fail Fallback { reason: "invalid close_from_fd" } }
+    for i in 0u64..pass_fds.len() {
+        let pair = pass_fds[i]
+        if pair.1 < 3i32 || pair.0 < 0i32 || pair.1 >= close_from_fd { fail Fallback { reason: "invalid pass_fds" } }
+        for j in 0u64..i {
+            let prev = pass_fds[j]
+            if prev.1 == pair.1 || (prev.0 != prev.1 && prev.1 == pair.0) {
+                fail Fallback { reason: "overlapping pass_fds" }
+            }
+        }
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0i32 { fail Fallback { reason: "worker spawn actions_init failed" } }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    for pair in pass_fds {
+        if std.sys.ProcSys.actions_dup(mut actions, pair.0, pair.1) != 0i32 {
+            fail Fallback { reason: "worker spawn actions_dup failed" }
+        }
+    }
+    if std.os.target_os() == 0u8 {
+        let rc_cf = provide { LinuxDevWorkerSys } { linux_close_from(mut actions, close_from_fd) }
+        if rc_cf != 0i32 { fail Fallback { reason: "worker spawn addclosefrom failed" } }
+    }
+    for fd in 0u64..3u64 {
+        if std.sys.ProcSys.actions_open(mut actions, fd.to_i32(), "/dev/null", std.os.O_RDWR, 0u16) != 0i32 {
+            fail Fallback { reason: "worker spawn redirect stdio failed" }
+        }
+    }
+    // Hold the signal-table lock across attribute setup and spawn so no SignalWatcher toggles
+    // SIG_IGN or Darwin pipe() FD_CLOEXEC flags mid-spawn; released before any caller waits/reaps.
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0i32 { fail Fallback { reason: "worker spawn attrs_init failed" } }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if !configure_worker_spawn_attrs(mut attrs) { fail Fallback { reason: "worker spawn isolation failed" } }
+    let pid = std.sys.SpawnPid { value: 0i32 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, exe, .Some(actions), .Some(attrs), argv, env) ?? fail Fallback { reason: "posix_spawn worker failed" }
+    if rc != 0i32 { fail Fallback { reason: "posix_spawn worker failed: $rc" } }
+    pid.value
+}
+
+/// Detach a freshly launched single-threaded worker into its own process group via `fork()`.
+/// The intermediate parent sets the child's pgrp and calls `_exit(0)`; the child calls
+/// `setpgid(0, 0)` and returns `true` on success (or `false` if `fork`/`setpgid` fails).
+pub fn detach_worker_process() -> bool needs { std.sys.ProcSys } {
+    if std.os.target_os() > 1u8 { return false }
+    provide { std.os.Libc, PosixDevWorkerSys } {
+        flush_stdio()
+        let child = PosixDevWorkerSys.fork_child() ?? return false
+        if child > 0i32 {
+            let _ = PosixDevWorkerSys.setpgid(child, child)
+            std.sys.ProcSys._exit(0i32)
+        }
+        PosixDevWorkerSys.setpgid(0i32, 0i32) == 0i32
+    }
+}

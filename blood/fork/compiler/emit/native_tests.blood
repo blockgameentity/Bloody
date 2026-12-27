@@ -1,0 +1,1748 @@
+/// Tests for `native.blood` and the `LinkPlan` its objects link through: key
+/// determinism, header invalidation, a warm cache that spawns no `clang`, one real compile that
+/// links and runs, and the `-L`/`-l`/`-framework`/ld-flag arguments reaching cc.
+namespace blood.emit;
+
+priv fn nn_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn nn_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    let parent: str = if tmp != "" { tmp } else { "/tmp" }
+    std.os.temp_dir(parent, "drive-native")?
+}
+
+priv fn nn_write(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)?
+}
+
+priv fn nn_dirs(path: str) needs { std.os.Libc } fails { std.os.Errno } { std.os.mkdir_all(path)? }
+
+priv fn nn_cc() -> CcIdentity {
+    CcIdentity { version: "test clang", target: "arm64-apple-darwin", flags: ["-O0", "--target=arm64-apple-macosx15.0"] }
+}
+
+priv fn nn_write_bytes(path: str, bytes: Vec<u8>) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)?
+}
+
+priv fn nn_jobs_digest(spec: NativeLinkSpec, objs_dir: str, cc_path: str, cc: CcIdentity, purpose: blood.drive_core.EmitPurpose, mut disk: blood.drive_core.Disk) -> blood.Hash needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let target = cc_identity_target(cc)
+    let plan = NativePlan.for_spec(spec, objs_dir, cc_path, cc, cc_target_flag_for_identity(cc, target), purpose)
+    let m = std.bytes.Bytes.new()
+    for j in native_jobs(plan, mut disk, true)? { native_field(mut m, "o:${j.key.hex()}") }
+    blood.digest("b2.test.native-jobs.v1", m.view_of())
+}
+
+priv fn nn_prove_digest(spec: NativeLinkSpec, purpose: blood.drive_core.EmitPurpose, objs_dir: str, cc_path: str, cc: CcIdentity, mut disk: blood.drive_core.Disk) -> blood.Hash needs { std.os.Libc } fails { NotFound } {
+    let .Some(proof) = prove_native_inputs(spec, purpose, .Executable, "", objs_dir, cc_path, cc, mut disk) else { fail NotFound {} }
+    proof.input_digest
+}
+
+test "native object key answers one value for one compiler, target, flags, source and header tree" {
+    let src: Vec<u8> = std.bytes.of_str("int b2_answer(void) { return 42; }")
+    let other: Vec<u8> = std.bytes.of_str("int b2_answer(void) { return 41; }")
+    let h = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let h2 = blood.Hash { a: 1, b: 2, c: 3, d: 5 }
+    let cc = nn_cc()
+    let key = native_obj_key(cc.clone(), "", ["-O0"], src.view_of(), h)
+    assert key.eq(native_obj_key(cc.clone(), "", ["-O0"], src.view_of(), h))
+    assert !key.eq(native_obj_key(cc.clone(), "", ["-O1"], src.view_of(), h))
+    assert !key.eq(native_obj_key(cc.clone(), "--target=arm64-apple-macosx15.0", ["-O0"], src.view_of(), h))
+    assert !key.eq(native_obj_key(cc.clone(), "", ["-O0"], other.view_of(), h))
+    assert !key.eq(native_obj_key(cc.clone(), "", ["-O0"], src.view_of(), h2))
+    let newer = CcIdentity { version: "test clang", target: "arm64-apple-darwin", flags: ["-O2"] }
+    assert !key.eq(native_obj_key(newer, "", ["-O0"], src.view_of(), h))
+    assert native_obj_path("/objs", key) == "/objs/c${key.hex()}.o"
+}
+
+test "native header digest follows the header bytes and the header it names" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "inc/answer.h", std.bytes.of_str("#define ANSWER 42\n"))?
+        let before = native_header_digest(mut disk, ["inc/answer.h"])?
+        assert before.eq(native_header_digest(mut disk, ["inc/answer.h"])?)
+        blood.drive_core.disk_replace(mut disk, "inc/answer.h", std.bytes.of_str("#define ANSWER 43\n"))?
+        let after = native_header_digest(mut disk, ["inc/answer.h"])?
+        assert !before.eq(after)
+        blood.drive_core.disk_replace(mut disk, "inc/other.h", std.bytes.of_str("#define ANSWER 43\n"))?
+        assert !after.eq(native_header_digest(mut disk, ["inc/other.h"])?)
+    }
+}
+
+test "native_parse_depfile decodes continuations, escaped spaces, and deduplicates sorted paths" {
+    let dl = std.text.from_utf8([36u8])?
+    let dep = "/tmp/out\\ file.o: src/a.c \\\n  inc/b\\ c.h inc/a.h inc/a.h \\\r\n  inc/d${dl}${dl}e.h\n"
+    assert nn_eq(native_parse_depfile(dep), ["inc/a.h", "inc/b c.h", "inc/d${dl}e.h", "src/a.c"])
+}
+
+test "native dependency digest tracks mtime when __TIMESTAMP__ can expand" {
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        // POSIX touch -t sets distinct seconds without sleeping. A fixed
+        // SOURCE_DATE_EPOCH would override both file times in Clang.
+        if std.os.target_os() == 2u8 || provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") } is .Some { return }
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let path = "$dir/stamp.h"
+        nn_write("$dir/pick.c", "#include \"stamp.h\"\nint pick(void) { return stamp[0]; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        nn_write("$dir/macros.h", "#define HEADER_STAMP __TIMESTAMP__\n")?
+        let older = std.sys.argv_command(["touch", "-t", "200001011200", path.clone()])
+        let newer = std.sys.argv_command(["touch", "-t", "200101011200", path.clone()])
+        for literal in ["\"constant\"", "__TIMESTAMP__", "BUILD_STAMP", "HEADER_STAMP"] {
+            let flags: Vec<str> = if literal == "BUILD_STAMP" { ["-DBUILD_STAMP=__TIMESTAMP__"] } else { [] }
+            let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], c_flags: flags }
+            let prefix = if literal == "HEADER_STAMP" { "#include \"macros.h\"\n" } else { "" }
+            nn_write(path, "${prefix}static const char stamp[] = $literal;\n")?
+            let first = std.sys.Process.run_status(older)?
+            assert blood.drive_core.exit_code(first.status) == 0
+            let before = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            let second = std.sys.Process.run_status(newer)?
+            assert blood.drive_core.exit_code(second.status) == 0
+            let after = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            assert before.eq(after) == (literal == "\"constant\"")
+            assert after.eq(nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?)
+        }
+    }
+}
+
+test "depfile header hashing invalidates on included header edit and ignores unrelated headers" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let inc = "$dir/inc"
+        nn_dirs("$inc/sub")?
+        nn_write("$inc/unused.h", "#define UNUSED 1\n")?
+        nn_write("$inc/sub/detail.h", "#define DETAIL 7\n")?
+        nn_write("$dir/answer.c", "#include <sub/detail.h>\nint a(void) { return DETAIL; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Test)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/answer.c"], include_dirs: [inc.clone()] }
+        let d1 = nn_jobs_digest(spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), .Test, mut disk)?
+        nn_write("$inc/unused.h", "#define UNUSED 999\n")?
+        assert d1.eq(nn_jobs_digest(spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), .Test, mut disk)?)
+        nn_write("$inc/sub/detail.h", "#define DETAIL 8\n")?
+        assert !d1.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Test, mut disk)?)
+    }
+}
+
+test "a new header beside a C source shadows its cached include-dir dependency" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/inc")?
+        nn_write("$dir/inc/pick.h", "#define PICK 12\n")?
+        nn_write("$dir/pick.c", "#include \"pick.h\"\nint pick(void) { return PICK; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], include_dirs: ["$dir/inc"] }
+        let before = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        // An unchanged search must still hit without invoking clang.
+        assert before.eq(nn_jobs_digest(spec, "$dir/objs", absent_cc_path(dir, cc_path), cc, .Release, mut disk)?)
+        nn_write("$dir/pick.h", "#define PICK 22\n")?
+        let shadow = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert !before.eq(shadow)
+        nn_write("$dir/inc/unused.h", "#define UNUSED 1\n")?
+        assert shadow.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+        std.os.unlink_quiet("$dir/pick.h")
+        assert before.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+    }
+}
+
+test "a generated symlink target can shadow the cached fallback header" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/sdk")?
+        nn_dirs("$dir/fallback")?
+        nn_dirs("$dir/generated")?
+        let target = "$dir/generated/choice.h"
+        if !std.r#test.try_make_file_link("$dir/sdk/choice.h", target)? { return }
+        nn_write("$dir/fallback/choice.h", "#define PICK 12\n")?
+        nn_write("$dir/pick.c", "#include <choice.h>\nint pick(void) { return PICK; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], include_dirs: ["$dir/sdk", "$dir/fallback"] }
+        let initial = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert initial.eq(nn_jobs_digest(spec, "$dir/objs", absent_cc_path(dir, cc_path), cc, .Release, mut disk)?)
+        // No change to the symlink itself, either search directory or the old header.
+        nn_write(target, "#define PICK 22\n")?
+        let warm = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        let fresh = nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?
+        assert !initial.eq(fresh)
+        assert warm.eq(fresh)
+        std.os.unlink_quiet(target)
+        assert initial.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+    }
+}
+
+test "a bare __has_include probe tracks an empty header appearing and disappearing" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/inc")?
+        // No #include: the failed probe leaves no prerequisite in the first depfile.
+        nn_write("$dir/pick.c", "#if __has_include(\"optional.h\")\n#define PICK 22\n#else\n#define PICK 12\n#endif\nint pick(void) { return PICK; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], include_dirs: ["$dir/inc"] }
+        let absent = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        nn_write("$dir/inc/optional.h", "")?
+        let present = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert !absent.eq(present)
+        std.os.unlink_quiet("$dir/inc/optional.h")
+        assert absent.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+    }
+}
+
+test "a command-line macro can hide a failed __has_include probe" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/sub")?
+        nn_write("$dir/pick.c", "#if AVAILABLE(\"sub/option.h\")\n#define PICK 22\n#else\n#define PICK 12\n#endif\nint pick(void) { return PICK; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spellings: Vec<Vec<str>> = [["-DAVAILABLE=__has_include"], ["-D", "AVAILABLE=__has_include"]]
+        for flags in spellings {
+            let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], c_flags: flags.clone() }
+            let absent = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            // Only the flags spell the probe, and the old depfile lists only pick.c.
+            nn_write("$dir/sub/option.h", "")?
+            let warm = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            let fresh = nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?
+            assert !absent.eq(fresh)
+            assert warm.eq(fresh)
+            std.os.unlink_quiet("$dir/sub/option.h")
+            assert absent.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+        }
+    }
+}
+
+test "a nested __has_include miss in the source or a header must be probed again" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/inc/sub")?
+        let probe = "#if __has_include(\"sub/optional.h\")\n#define PICK 22\n#else\n#define PICK 12\n#endif\n"
+        nn_write("$dir/inc/choice.h", probe)?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], include_dirs: ["$dir/inc"] }
+        for prefix in [probe, "#include \"choice.h\"\n"] {
+            nn_write("$dir/pick.c", "${prefix}int pick(void) { return PICK; }\n")?
+            let absent = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            // inc/ still lists the same entries, and the depfile never mentioned inc/sub.
+            nn_write("$dir/inc/sub/optional.h", "")?
+            let present = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+            assert !absent.eq(present)
+            std.os.unlink_quiet("$dir/inc/sub/optional.h")
+            assert absent.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+        }
+    }
+}
+
+test "a cached native scan agrees with a fresh scan after a nested __has_embed miss" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/sub")?
+        // Allow compilers without C23 embed to take the fallback on both scans.
+        nn_write("$dir/pick.c", "#ifdef __has_embed\n#if __has_embed(\"sub/value.bin\")\n#define PICK 22\n#endif\n#endif\n#ifndef PICK\n#define PICK 12\n#endif\nint pick(void) { return PICK; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"] }
+        let absent = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        nn_write("$dir/sub/value.bin", "x")?
+        let warm = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        let fresh = nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?
+        assert warm.eq(fresh)
+        std.os.unlink_quiet("$dir/sub/value.bin")
+        assert absent.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+    }
+}
+
+test "prove_native_inputs hashes actual bytes of native_objs and resolved -l archives" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "/lib/libfoo.a", lpt_valid_ar_for("arm64-apple-darwin", "archive-v1"))?
+        blood.drive_core.disk_replace(mut disk, "/o/extra.o", lpt_macho64_obj(.None, b"obj-v1"))?
+        let spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { native_objs: ["/o/extra.o"], libs: ["foo"], lib_dirs: ["/lib"] } }
+        let d1 = nn_prove_digest(spec.clone(), .Test, "/objs", "clang", nn_cc(), mut disk)?
+        blood.drive_core.disk_replace(mut disk, "/lib/libfoo.a", lpt_valid_ar_for("arm64-apple-darwin", "archive-v2"))?
+        let d2 = nn_prove_digest(spec.clone(), .Test, "/objs", "clang", nn_cc(), mut disk)?
+        assert !d1.eq(d2)
+        blood.drive_core.disk_replace(mut disk, "/o/extra.o", lpt_macho64_obj(.None, b"obj-v2"))?
+        assert !d2.eq(nn_prove_digest(spec, .Test, "/objs", "clang", nn_cc(), mut disk)?)
+    }
+}
+
+test "a nested local header can shadow a dependency from a compiler search root" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/local/api/detail")?
+        nn_dirs("$dir/sdk/api/detail")?
+        nn_write("$dir/sdk/api/detail/answer.h", "#define ANSWER 12\n")?
+        nn_write("$dir/pick.c", "#include <api/detail/answer.h>\nint pick(void) { return ANSWER; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        // Model a compiler-provided SDK without depending on the host's installed headers.
+        let spec = NativeLinkSpec { c_sources: ["$dir/pick.c"], include_dirs: ["$dir/local"], c_flags: ["-isystem", "$dir/sdk"] }
+        let before = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert before.eq(nn_jobs_digest(spec, "$dir/objs", absent_cc_path(dir, cc_path), cc, .Release, mut disk)?)
+        nn_write("$dir/local/api/detail/answer.h", "#define ANSWER 22\n")?
+        let warm = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        let fresh = nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?
+        assert !before.eq(fresh)
+        assert warm.eq(fresh)
+    }
+}
+
+/// The include-path and option-override variables of the caller's shell never reach a native
+/// compile: `clang` runs without them, so a header only they name is not found, and setting them
+/// moves no object key.
+test "ambient include-path and option-override variables never reach a native compile or its key" {
+    provide { std.os.Libc } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/env")?
+        nn_dirs("$dir/own")?
+        nn_write("$dir/env/blood_choice.h", "#define VALUE 12\n")?
+        nn_write("$dir/own/blood_choice.h", "#define VALUE 32\n")?
+        nn_write("$dir/env/blood_env_only.h", "#define ENV_ONLY 1\n")?
+        nn_write("$dir/get.c", "#include <blood_choice.h>\nint get(void) { return VALUE; }\n")?
+        nn_write("$dir/only.c", "#include <blood_env_only.h>\nint only(void) { return ENV_ONLY; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/get.c"], c_flags: ["-I$dir/own"] }
+        let base = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        for name in NATIVE_SCRUBBED_ENV {
+            let prior_opt: Option<str> = match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes(name) } {
+                .None => .None
+                .Some(raw) => match (try raw.to_str()) {
+                    .Ok(s) => .Some(s)
+                    .Err(_) => continue
+                }
+            }
+            defer {
+                match prior_opt {
+                    .Some(v) => blood.drive_core.host_setenv(name, v)
+                    .None => native_test_unsetenv(name)
+                }
+            }
+            let probe_val = if name == "CCC_OVERRIDE_OPTIONS" { "^-I$dir/env" } else { "$dir/env" }
+            blood.drive_core.host_setenv(name, probe_val)
+            assert base.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+            let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["$dir/only.c"] }, "$dir/objs-$name", cc_path, cc, "", blood.drive_core.EmitPurpose.Release)
+            let not_found = try { let _ = emit_native_objs(plan, mut disk)?; false } catch {
+                NativeFault.Cc { stderr, .. } => stderr.contains("blood_env_only.h")
+                NativeFault.Spawn { .. } | NativeFault.Io { .. } => false
+                NotFound { .. } => false
+                blood.drive_core.IoFailed { .. } => false
+            }
+            assert not_found
+        }
+    }
+}
+
+/// Two packages linked together each compile with their own flags: package A's `-D` and `-I`
+/// reach A's source and never B's, which refuses to compile if either leaked into it.
+test "per-package unit groups keep one package's -D and -I off another package's source" {
+    provide { std.os.Libc } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/a/inc")?
+        nn_dirs("$dir/b")?
+        nn_write("$dir/a/inc/blood_a_only.h", "#define A_ONLY 7\n")?
+        nn_write("$dir/a/a.c", "#include <blood_a_only.h>\n#ifndef PKG_A\n#error PKG_A missing\n#endif\nint a(void) { return A_ONLY; }\n")?
+        nn_write("$dir/b/b.c", "#ifdef PKG_A\n#error PKG_A leaked into package b\n#endif\n#if __has_include(<blood_a_only.h>)\n#error include dir of package a leaked into package b\n#endif\nint b(void) { return 3; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let units: Vec<blood.drive_core.NativeUnitGroup> = [
+            blood.drive_core.NativeUnitGroup { pkg: "a", sources: ["$dir/a/a.c"], include_dirs: ["$dir/a/inc"], c_flags: ["-DPKG_A"] },
+            blood.drive_core.NativeUnitGroup { pkg: "b", sources: ["$dir/b/b.c"], c_flags: ["-std=c11"] },
+        ]
+        let spec = NativeLinkSpec { c_sources: ["$dir/a/a.c", "$dir/b/b.c"], include_dirs: ["$dir/a/inc"], c_flags: ["-DPKG_A", "-std=c11"], units }
+        let plan = NativePlan.for_spec(spec, "$dir/objs", cc_path, cc, "", blood.drive_core.EmitPurpose.Release)
+        assert plan.c_flags.len() == 0 && plan.include_dirs.len() == 0
+        assert plan.sources[0].flags.contains("-DPKG_A") && !plan.sources[0].flags.contains("-std=c11")
+        assert !plan.sources[1].flags.contains("-DPKG_A") && plan.sources[1].flags.contains("-std=c11")
+        for f in plan.sources[1].flags { assert !f.ends_with("/a/inc") }
+        let receipt = emit_native_objs(plan, mut disk)?
+        assert receipt.objects.len() == 2 && receipt.spawned == 2
+        // Without units, the flat union would hand B package A's flags: B's guard then fires.
+        let flat = NativePlan.for_spec(NativeLinkSpec { units: [], ..spec.clone() }, "$dir/objs-flat", cc_path, cc, "", blood.drive_core.EmitPurpose.Release)
+        let leaked = try { let _ = emit_native_objs(flat, mut disk)?; false } catch {
+            NativeFault.Cc { stderr, .. } => stderr.contains("leaked into package b")
+            NativeFault.Spawn { .. } | NativeFault.Io { .. } => false
+            NotFound { .. } => false
+            blood.drive_core.IoFailed { .. } => false
+        }
+        assert leaked
+    }
+}
+
+/// A plan never hands `clang` an `@file` or a flag left without its operand: both are refused
+/// before any probe or compile starts.
+test "a response file behind a forwarded flag and a dangling forwarded flag are refused before clang" {
+    provide { std.os.Libc } {
+        assert native_flags_hazard(["-Xlinker", "@resp.txt"]) is .Some(got) && got == "@resp.txt"
+        assert native_flags_hazard(["-std=c11", "-Xlinker"]) is .Some(got) && got == "-Xlinker"
+        assert native_flags_hazard(["-Xlinker", "--no-undefined", "-I/w/inc"]) is .None
+        assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], c_flags: ["-Xlinker", "@resp.txt"] }) is .Some(got) && got == "-Xlinker"
+        assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], c_flags: ["-std=c11", "-Xlinker"] }) is .Some(got) && got == "-Xlinker"
+        assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], units: [blood.drive_core.NativeUnitGroup { sources: ["x.c"], c_flags: ["-Xclang", "-load"] }] }) is .Some(got) && got == "-Xclang"
+        assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], include_dirs: ["/w/inc"], c_flags: ["-std=c23", "-fPIC", "-fvisibility=hidden", "-mtls-dialect=gnu2"] }) is .None
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "/w/x.c", std.bytes.of_str("int x;\n"))?
+        let bads: Vec<Vec<str>> = [["-Xlinker", "@resp.txt"], ["-std=c11", "-Xlinker"]]
+        for bad in bads {
+            let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/x.c"], c_flags: bad.clone() }, "/objs", "clang", nn_cc(), "", blood.drive_core.EmitPurpose.Test)
+            let refused = try { let _ = native_jobs(plan, mut disk, false)?; false } catch {
+                blood.drive_core.IoFailed { code, .. } => code == std.os.EINVAL
+                NotFound { .. } => false
+            }
+            assert refused
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+extern service NativeTestEnv {
+    fn unsetenv(name: str) -> i32 = "unsetenv";
+}
+
+test "SOURCE_DATE_EPOCH changes the native link digest without a file edit" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_write("$dir/date.c", "int year(void) { return __DATE__[10]; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Release)?
+        let disk = blood.drive_core.system_disk()
+        let spec = NativeLinkSpec { c_sources: ["$dir/date.c"] }
+        let name = "SOURCE_DATE_EPOCH"
+        let prior = provide { std.sys.SystemEnv } { std.sys.Env.var(name) }
+        defer {
+            if prior is .Some(value) { blood.drive_core.host_setenv(name, value) }
+            else if std.os.target_os() == 2u8 { blood.drive_core.host_setenv(name, "") }
+            else { provide { NativeTestEnv } { let _ = NativeTestEnv.unsetenv(name) } }
+        }
+        blood.drive_core.host_setenv(name, "946684800")
+        let first = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert first.eq(nn_jobs_digest(spec, "$dir/objs", absent_cc_path(dir, cc_path), cc, .Release, mut disk)?)
+        blood.drive_core.host_setenv(name, "978307201")
+        let second = nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?
+        assert !first.eq(second)
+        assert second.eq(nn_jobs_digest(spec, "$dir/fresh", cc_path, cc, .Release, mut disk)?)
+        blood.drive_core.host_setenv(name, "946684800")
+        assert first.eq(nn_jobs_digest(spec, "$dir/objs", cc_path, cc, .Release, mut disk)?)
+    }
+}
+
+test "native_obj_argv passes -c, -MD -MF <obj>.d, target pin, flags, -I dirs, source and object" {
+    let argv = native_obj_argv("clang", "--target=arm64-apple-macosx15.0", ["-fobjc-arc"], ["platform/mac"], "platform/mac/sys.m", "/objs/c1.o", "")
+    assert nn_eq(argv, ["clang", "-c", "-MD", "-MF", "/objs/c1.o.d", "--target=arm64-apple-macosx15.0", "-fobjc-arc", "-Iplatform/mac", "-o", "/objs/c1.o", "--", "platform/mac/sys.m"])
+    assert nn_eq(native_obj_argv("clang", "", ["-O0"], [], "-a.c", "a.o", ""), ["clang", "-c", "-MD", "-MF", "a.o.d", "-O0", "-o", "a.o", "--", "-a.c"])
+    assert nn_eq(native_flags(["-O2"], ["-fobjc-arc"]), ["-O2", "-fobjc-arc"])
+}
+
+test "native forwards exact -fsigned-char and -funsigned-char, separates cache keys, and honors them in clang" {
+    let cc = nn_cc()
+    let src: Vec<u8> = std.bytes.of_str("int f(void) { return (char)200 > 0; }\n")
+    let h = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+
+    // Gate accepts exact flags (flat and per-unit) and rejects near-miss variants.
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["c.c"], c_flags: ["-fsigned-char"] }) is .None
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["c.c"], c_flags: ["-funsigned-char"] }) is .None
+    let unit_a = blood.drive_core.NativeUnitGroup { pkg: "pkg/a", sources: ["a.c"], c_flags: ["-funsigned-char"] }
+    let unit_b = blood.drive_core.NativeUnitGroup { pkg: "pkg/b", sources: ["b.c"], c_flags: ["-fsigned-char"] }
+    let multi = NativeLinkSpec { c_sources: ["a.c", "b.c"], c_flags: ["-funsigned-char", "-fsigned-char"], units: [unit_a.clone(), unit_b.clone()] }
+    assert native_spec_refused(multi) is .None
+    for bad in ["-fno-signed-char", "-fno-unsigned-char", "-fsigned-char=1", "-funsigned-char ", "-FSIGNED-CHAR", "--unsigned-char", "-funsigned-bitfields"] {
+        assert native_spec_refused(NativeLinkSpec { c_sources: ["c.c"], c_flags: [bad.clone()] }) is .Some(got) && got == bad
+        let refused = try { native_spec_gate(NativeLinkSpec { c_sources: ["c.c"], c_flags: [bad.clone()] })?; false } catch {
+            NativeFault.Cc { at, exit, .. } => at == "c_flags" && exit == 2
+            NativeFault.Spawn { .. } | NativeFault.Io { .. } => false
+        }
+        assert refused
+    }
+
+    // Forwarding preserves both flags verbatim in plans (including per-unit isolation), argv,
+    // two-step preprocessed compile argv, and --emit-ir native-cflags.
+    let plan = NativePlan.for_spec(multi, "/objs", "clang", cc, "", blood.drive_core.EmitPurpose.Test)
+    assert plan.sources.len() == 2
+    assert nn_eq(plan.sources[0].flags, ["-O0", "-funsigned-char"])
+    assert nn_eq(plan.sources[1].flags, ["-O0", "-fsigned-char"])
+    let obj_argv = native_obj_argv("clang", "", ["-O0", "-funsigned-char"], [], "c.c", "c.o", "")
+    assert obj_argv.contains("-funsigned-char")
+    let pp_argv = native_pp_argv("clang", "", ["-O0", "-fsigned-char"], [], "c.c", NativeCcOutputs { dep: "c.d", out: "c.i" })
+    assert pp_argv.contains("-fsigned-char")
+    let pp_c_argv = native_pp_compile_argv("clang", "", ["-O0", "-funsigned-char", "-fsigned-char"], "c.c", "c.i", "c.o")
+    assert pp_c_argv.contains("-funsigned-char") && pp_c_argv.contains("-fsigned-char")
+    let ir_flags = emit_ir_native_cflags("arm64-apple-darwin", cc, ["-funsigned-char"], [])?
+    assert ir_flags.contains("-funsigned-char")
+
+    // Object keys, spec digests, and dep-cache paths separate default, signed, unsigned, and order.
+    let k_def = native_obj_key(cc, "", ["-O0"], src.view_of(), h)
+    let k_sig = native_obj_key(cc, "", ["-O0", "-fsigned-char"], src.view_of(), h)
+    let k_uns = native_obj_key(cc, "", ["-O0", "-funsigned-char"], src.view_of(), h)
+    let k_su = native_obj_key(cc, "", ["-O0", "-fsigned-char", "-funsigned-char"], src.view_of(), h)
+    let k_us = native_obj_key(cc, "", ["-O0", "-funsigned-char", "-fsigned-char"], src.view_of(), h)
+    assert k_sig.eq(native_obj_key(cc, "", ["-O0", "-fsigned-char"], src.view_of(), h))
+    assert !k_def.eq(k_sig) && !k_def.eq(k_uns) && !k_sig.eq(k_uns)
+    assert !k_su.eq(k_us) && !k_su.eq(k_uns) && !k_us.eq(k_sig)
+
+    let s_def = NativeLinkSpec { c_sources: ["c.c"] }
+    let s_sig = NativeLinkSpec { c_sources: ["c.c"], c_flags: ["-fsigned-char"] }
+    let s_uns = NativeLinkSpec { c_sources: ["c.c"], c_flags: ["-funsigned-char"] }
+    let d_def = lp_spec_digest(s_def, "clang", "/objs")
+    let d_sig = lp_spec_digest(s_sig, "clang", "/objs")
+    let d_uns = lp_spec_digest(s_uns, "clang", "/objs")
+    assert !d_def.eq(d_sig) && !d_def.eq(d_uns) && !d_sig.eq(d_uns)
+    let multi_flip = NativeLinkSpec {
+        c_sources: ["a.c", "b.c"],
+        c_flags: ["-funsigned-char", "-fsigned-char"],
+        units: [
+            blood.drive_core.NativeUnitGroup { c_flags: ["-fsigned-char"], ..unit_a },
+            blood.drive_core.NativeUnitGroup { c_flags: ["-funsigned-char"], ..unit_b },
+        ],
+    }
+    assert !lp_spec_digest(multi, "clang", "/objs").eq(lp_spec_digest(multi_flip, "clang", "/objs"))
+
+    provide { std.os.Libc } {
+        let base_plan = NativePlan { objs_dir: "/objs", cc_path: "clang", cc }
+        let dep_def = native_dep_cache_path(base_plan, "c.c", "", ["-O0"], src.view_of())
+        let dep_sig = native_dep_cache_path(base_plan, "c.c", "", ["-O0", "-fsigned-char"], src.view_of())
+        let dep_uns = native_dep_cache_path(base_plan, "c.c", "", ["-O0", "-funsigned-char"], src.view_of())
+        assert dep_def != dep_sig && dep_def != dep_uns && dep_sig != dep_uns
+
+        // Real clang check through link_inputs_native into one shared objs_dir: verify both
+        // runtime char signedness and __CHAR_UNSIGNED__ preprocessor state, distinct cached
+        // objects, warm hit with zero spawns, and link-proof acceptance vs rejection.
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_write("$dir/check.c", "#ifdef __CHAR_UNSIGNED__\n#define PP_U 10\n#else\n#define PP_U 0\n#endif\nint main(void) { return PP_U + ((char)200 > 0 ? 1 : 0); }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let real_cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Test)?
+        let host = blood.drive_core.host_target()
+        let objs_dir = "$dir/objs"
+        let disk = blood.drive_core.system_disk()
+
+        let spec_uns = NativeLinkSpec { c_sources: ["$dir/check.c"], c_flags: ["-funsigned-char"] }
+        let spec_sig = NativeLinkSpec { c_sources: ["$dir/check.c"], c_flags: ["-fsigned-char"] }
+        let spec_bad = NativeLinkSpec { c_sources: ["$dir/check.c"], c_flags: ["-fno-unsigned-char"] }
+
+        let (in_uns, sp_uns) = link_inputs_native(spec_uns, .Test, host, objs_dir, cc_path, real_cc, mut disk)?
+        assert sp_uns == 1 && in_uns.native_objs.len() == 1
+        let (in_uns_warm, sp_uns_warm) = link_inputs_native(spec_uns, .Test, host, objs_dir, cc_path, real_cc, mut disk)?
+        assert sp_uns_warm == 0 && nn_eq(in_uns_warm.native_objs, in_uns.native_objs)
+
+        let (in_sig, sp_sig) = link_inputs_native(spec_sig, .Test, host, objs_dir, cc_path, real_cc, mut disk)?
+        assert sp_sig == 1 && in_sig.native_objs.len() == 1
+        assert in_sig.native_objs[0] != in_uns.native_objs[0]
+
+        let exe_ext = if std.os.target_os() == 2u8 { ".exe" } else { ".bin" }
+        let exe_uns = "$dir/uns$exe_ext"
+        let exe_sig = "$dir/sig$exe_ext"
+        let _ = blood.drive_core.link_objects_with(blood.drive_core.LinkPlan { objects: [], out_path: exe_uns.clone(), target: host }, in_uns, cc_path)?
+        let _ = blood.drive_core.link_objects_with(blood.drive_core.LinkPlan { objects: [], out_path: exe_sig.clone(), target: host }, in_sig, cc_path)?
+        let run_uns: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command(exe_uns))? }
+        let run_sig: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command(exe_sig))? }
+        assert run_uns.status is std.sys.Exit.Code { code: 11 }
+        assert run_sig.status is std.sys.Exit.Code { code: 0 }
+
+        assert prove_native_inputs(spec_bad, .Test, .Executable, "", objs_dir, cc_path, real_cc, mut disk) is .None
+        let pd_uns = nn_prove_digest(spec_uns, .Test, objs_dir, cc_path, real_cc, mut disk)?
+        let pd_sig = nn_prove_digest(spec_sig, .Test, objs_dir, cc_path, real_cc, mut disk)?
+        assert !pd_uns.eq(pd_sig)
+    }
+}
+
+test "a warm native object cache answers its object and spawns no clang" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let src: Vec<u8> = std.bytes.of_str("int warm;\n")
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "src/warm.c", src.clone())?
+        let headers = native_header_digest(mut disk, [])?
+        let obj = native_obj_path("$dir/objs", native_obj_key(nn_cc(), "", ["-O0"], src.view_of(), headers))
+        nn_dirs("$dir/objs")?
+        nn_write(obj, "not a real object\n")?
+        let plan = NativePlan {
+            objs_dir: "$dir/objs"
+            cc_path: "$dir/no-such-clang"
+            cc: nn_cc()
+            c_flags: ["-O0"]
+            sources: [NativeSource { path: "src/warm.c" }]
+        }
+        let got = emit_native_objs(plan, mut disk)?
+        assert got.spawned == 0 && got.objects.len() == 1 && got.objects[0] == obj
+    }
+}
+
+test "native sources compile once, link through LinkPlan and answer a real binary" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let inc = "$dir/inc"
+        nn_dirs(inc)?
+        nn_write("$inc/answer.h", "int b2_answer(void);\n")?
+        nn_write("$dir/answer.c", "#include <answer.h>\nint b2_answer(void) { return 42; }\n")?
+        nn_write("$dir/main.c", "#include <answer.h>\nint main(void) { return b2_answer(); }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Test)?
+        let plan = NativePlan {
+            objs_dir: "$dir/objs"
+            cc_path: cc_path.clone()
+            cc
+            target_flag: blood.drive_core.link_target_flag(blood.drive_core.host_target())
+            c_flags: ["-O0"]
+            include_dirs: [inc.clone()]
+            sources: [NativeSource { path: "$dir/answer.c" }, NativeSource { path: "$dir/main.c" }]
+        }
+        let disk = blood.drive_core.system_disk()
+        let first = emit_native_objs(plan.clone(), mut disk)?
+        assert first.spawned == 2 && first.objects.len() == 2
+        let second = emit_native_objs(plan.clone(), mut disk)?
+        assert second.spawned == 0 && nn_eq(second.objects, first.objects)
+        let exe_ext = if std.os.target_os() == 2u8 { ".exe" } else { ".bin" }
+        let out = "$dir/native-app$exe_ext"
+        let linked = blood.drive_core.link_objects_with(blood.drive_core.LinkPlan { objects: [], out_path: out.clone(), target: blood.drive_core.host_target() }, blood.drive_core.LinkInputs { native_objs: first.objects.clone() }, cc_path)?
+        assert linked.objects == 2 && linked.bin_path == out
+        let cmd = std.sys.command(out)
+        let run: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert run.status is std.sys.Exit.Code { code: 42 }
+        let rel = "$dir/native-app-release$exe_ext"
+        let dieted = blood.drive_core.link_objects_with(blood.drive_core.LinkPlan { objects: [], out_path: rel.clone(), purpose: blood.drive_core.EmitPurpose.Release, target: blood.drive_core.host_target() }, blood.drive_core.LinkInputs { native_objs: first.objects.clone() }, cc_path)?
+        assert dieted.bin_path == rel
+    }
+}
+
+test "link_plan_args carries -L, -l, -framework and a package's own ld flags in order" {
+    let inputs = blood.drive_core.LinkInputs {
+        native_objs: ["/objs/c1.o"]
+        libs: ["objc", "z"]
+        lib_dirs: ["/opt/lib"]
+        frameworks: ["AppKit", "Metal"]
+        ld_flags: ["-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-undefined,error"]
+    }
+    assert nn_eq(blood.drive_core.link_plan_args(inputs.clone()), [
+        "-L/opt/lib",
+        "-lobjc", "-lz",
+        "-framework", "AppKit", "-framework", "Metal",
+        "-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-undefined,error",
+    ])
+    let plan = blood.drive_core.LinkPlan { objects: ["/o/a.o"], out_path: "/tmp/app", target: blood.drive_core.LINUX_X64 }
+    assert blood.drive_core.link_rsp_text(plan.clone(), inputs.clone()) == "/o/a.o\n/objs/c1.o\n"
+    assert blood.drive_core.link_rsp_text(plan.clone(), blood.drive_core.LinkInputs {}) == "/o/a.o\n"
+}
+
+test "a release link diets the binary and a test link adds no flag" {
+    assert nn_eq(blood.drive_core.link_flags(blood.drive_core.EmitPurpose.Test, blood.drive_core.LinkFlavor.ElfIcf), [])
+    assert nn_eq(blood.drive_core.link_flags(blood.drive_core.EmitPurpose.Test, blood.drive_core.LinkFlavor.Apple), [])
+    assert nn_eq(blood.drive_core.link_flags(blood.drive_core.EmitPurpose.Release, blood.drive_core.LinkFlavor.ElfIcf), ["-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs", "-Wl,-s"])
+    assert nn_eq(blood.drive_core.link_flags(blood.drive_core.EmitPurpose.Release, blood.drive_core.LinkFlavor.Elf), ["-Wl,-z,pack-relative-relocs", "-Wl,-s"])
+    assert nn_eq(blood.drive_core.link_flags(blood.drive_core.EmitPurpose.Release, blood.drive_core.LinkFlavor.Apple), ["-Wl,-x"])
+}
+
+/// Parse `text` and answer its `link_target_flag`, so each row below names the spelling a user or
+/// `clang -dumpmachine` writes.
+priv fn nn_link_target_flag(text: str) -> str fails { blood.drive_core.TargetInvalid } {
+    blood.drive_core.link_target_flag(blood.drive_core.Target.parse(text)?)
+}
+
+/// Whether `Target.parse` refuses `text` outright.
+priv fn nn_target_refused(text: str) -> bool {
+    (try blood.drive_core.Target.parse(text)).ok() is Option.None
+}
+
+test "link_target_flag pins every Apple destination's deployment floor and nothing elsewhere" {
+    assert nn_link_target_flag("arm64-apple-darwin27.0.0")? == "--target=arm64-apple-macosx15.0"
+    assert nn_link_target_flag(" x86_64-apple-darwin ")? == "--target=x86_64-apple-macosx15.0"
+    assert nn_link_target_flag("aarch64-apple-darwin")? == "--target=arm64-apple-macosx15.0"
+    assert nn_link_target_flag("arm64-apple-ios")? == "--target=arm64-apple-ios17.4"
+    assert nn_link_target_flag("arm64-apple-ios17.4")? == "--target=arm64-apple-ios17.4"
+    assert nn_link_target_flag("arm64-apple-ios-simulator")?
+        == "--target=arm64-apple-ios17.4-simulator"
+    assert nn_link_target_flag("arm64-apple-ios17.4-simulator")?
+        == "--target=arm64-apple-ios17.4-simulator"
+    assert nn_link_target_flag("arm64-apple-ios-macabi")? == "--target=arm64-apple-ios17.4-macabi"
+    assert nn_link_target_flag("arm64-apple-tvos")? == "--target=arm64-apple-tvos17.4"
+    assert nn_link_target_flag("arm64-apple-tvos-simulator")?
+        == "--target=arm64-apple-tvos17.4-simulator"
+    assert nn_link_target_flag("arm64-apple-xros1.1")? == "--target=arm64-apple-xros1.1"
+    assert nn_link_target_flag("arm64-apple-xros-simulator")?
+        == "--target=arm64-apple-xros1.1-simulator"
+    assert nn_link_target_flag("arm64-apple-watchos")? == "--target=arm64-apple-watchos26.0"
+    assert nn_link_target_flag("arm64-apple-watchos26.0")? == "--target=arm64-apple-watchos26.0"
+    assert nn_link_target_flag("arm64-apple-watchos-simulator")?
+        == "--target=arm64-apple-watchos10.4-simulator"
+    assert nn_link_target_flag("x86_64-unknown-linux-gnu")? == ""
+    assert nn_link_target_flag("aarch64-unknown-linux-gnu")? == ""
+    assert nn_link_target_flag("x86_64-redhat-linux-gnu")? == ""
+    assert nn_link_target_flag("wasm32-wasip1")? == ""
+    assert nn_link_target_flag("x86_64-pc-windows-msvc")? == "--target=x86_64-pc-windows-msvc"
+    // A device version below the watchOS floor and an x86_64 iOS device name no target at all, so
+    // `Target.parse` refuses them before any flag is rendered.
+    assert nn_target_refused("arm64-apple-watchos10.0")
+    assert nn_target_refused("x86_64-apple-ios17.0")
+}
+
+test "native_opt_flags prepends -O3 for Release, -O0 for Dev/Test, and lets manifest -O flags win" {
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, []), ["-O3"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, ["-std=c23", "-fobjc-arc"]), ["-O3", "-std=c23", "-fobjc-arc"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Dev, []), ["-O0"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Dev, ["-std=c23"]), ["-O0", "-std=c23"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Test, []), ["-O0"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Test, ["-fobjc-arc"]), ["-O0", "-fobjc-arc"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, ["-O0"]), ["-O0"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, ["-std=c23", "-O2", "-DNDEBUG"]), ["-std=c23", "-O2", "-DNDEBUG"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, ["-Os"]), ["-Os"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Release, ["-O"]), ["-O"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Test, ["-O3"]), ["-O3"])
+    assert nn_eq(native_opt_flags(blood.drive_core.EmitPurpose.Dev, ["-O2"]), ["-O2"])
+}
+
+test "Release differs from Dev/Test, which share native plans, object keys, and link digests" {
+    provide { std.os.Libc } {
+        let src: Vec<u8> = std.bytes.of_str("int b2_opt(void) { return 7; }\n")
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "src/opt.c", src.clone())?
+        let headers = native_header_digest(mut disk, [])?
+        let spec = NativeLinkSpec { c_sources: ["src/opt.c"], c_flags: ["-std=c11"] }
+        let same_cc = nn_cc()
+        let rel_plan = NativePlan.for_spec(spec.clone(), "/objs", "clang", same_cc.clone(), "", blood.drive_core.EmitPurpose.Release)
+        let dev_plan = NativePlan.for_spec(spec.clone(), "/objs", "clang", same_cc.clone(), "", blood.drive_core.EmitPurpose.Dev)
+        let tst_plan = NativePlan.for_spec(spec.clone(), "/objs", "clang", same_cc.clone(), "", blood.drive_core.EmitPurpose.Test)
+        assert nn_eq(rel_plan.c_flags.clone(), ["-O3", "-std=c11"])
+        assert nn_eq(dev_plan.c_flags.clone(), ["-O0", "-std=c11"])
+        assert nn_eq(tst_plan.c_flags.clone(), ["-O0", "-std=c11"])
+        let k_rel = native_obj_key(same_cc.clone(), "", rel_plan.c_flags, src.view_of(), headers)
+        let k_dev = native_obj_key(same_cc.clone(), "", dev_plan.c_flags, src.view_of(), headers)
+        let k_tst = native_obj_key(same_cc.clone(), "", tst_plan.c_flags, src.view_of(), headers)
+        assert !k_rel.eq(k_dev) && !k_rel.eq(k_tst)
+        let ovr_plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/opt.c"], c_flags: ["-O0", "-std=c11"] }, "/objs", "clang", same_cc.clone(), "", blood.drive_core.EmitPurpose.Release)
+        assert k_dev.eq(native_obj_key(same_cc, "", ovr_plan.c_flags, src.view_of(), headers))
+        let cc_rel = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_dev = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Dev, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_tst = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Test, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let d_rel = nn_jobs_digest(spec.clone(), "/objs", "clang", cc_rel, .Release, mut disk)?
+        let d_dev = nn_jobs_digest(spec.clone(), "/objs", "clang", cc_dev, .Dev, mut disk)?
+        let d_tst = nn_jobs_digest(spec, "/objs", "clang", cc_tst, .Test, mut disk)?
+        assert !d_rel.eq(d_dev) && !d_rel.eq(d_tst) && d_dev.eq(d_tst)
+    }
+}
+
+test "NativePlan.for_spec forwards -march= / -mcpu= to c_sources argv and omits under BLOOD_CPU=generic" {
+    provide { std.os.Libc } {
+        let src: Vec<u8> = std.bytes.of_str("int aes_gcm_stub(void) { return 0; }\n")
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "src/aes_gcm.c", src)?
+        let tls_spec = NativeLinkSpec { c_sources: ["src/aes_gcm.c"], c_flags: ["-O3"] }
+        let cc_arm_rel = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_arm_gen = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "generic", blood.drive_core.LtoMode.Thin) }
+        let cc_arm_none = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "none", blood.drive_core.LtoMode.Thin) }
+        let cc_arm_dev = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Dev, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_arm_tst = CcIdentity { version: "clang-23", target: "aarch64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Test, "aarch64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let p_rel = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_rel.clone(), "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
+        let p_gen = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_gen.clone(), "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
+        let p_none = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_none, "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Release)
+        let p_dev = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_dev, "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Dev)
+        let p_tst = NativePlan.for_spec(tls_spec.clone(), "/objs", "clang", cc_arm_tst, "--target=aarch64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Test)
+        assert nn_eq(p_rel.c_flags.clone(), ["-O3", "-march=armv8.2-a+dotprod+lse"])
+        assert nn_eq(p_gen.c_flags.clone(), ["-O3"])
+        assert nn_eq(p_none.c_flags.clone(), ["-O3"])
+        assert nn_eq(p_dev.c_flags.clone(), ["-O3", "-march=armv8.2-a+dotprod+lse"])
+        assert nn_eq(p_tst.c_flags.clone(), ["-O3", "-march=armv8.2-a+dotprod+lse"])
+        let j_rel = native_jobs(p_rel.clone(), mut disk, false)?
+        let j_gen = native_jobs(p_gen.clone(), mut disk, false)?
+        assert j_rel.len() == 1 && j_gen.len() == 1 && !j_rel[0].key.eq(j_gen[0].key)
+        assert nn_eq(
+            native_obj_argv("clang", p_rel.target_flag, j_rel[0].flags, [], j_rel[0].src, "/objs/out.o", ""),
+            ["clang", "-c", "-MD", "-MF", "/objs/out.o.d", "--target=aarch64-unknown-linux-gnu", "-O3", "-march=armv8.2-a+dotprod+lse", "-o", "/objs/out.o", "--", "src/aes_gcm.c"],
+        )
+        assert nn_eq(
+            native_obj_argv("clang", p_gen.target_flag, j_gen[0].flags, [], j_gen[0].src, "/objs/out.o", ""),
+            ["clang", "-c", "-MD", "-MF", "/objs/out.o.d", "--target=aarch64-unknown-linux-gnu", "-O3", "-o", "/objs/out.o", "--", "src/aes_gcm.c"],
+        )
+        let d_rel = nn_jobs_digest(tls_spec.clone(), "/objs", "clang", cc_arm_rel.clone(), .Release, mut disk)?
+        let d_gen = nn_jobs_digest(tls_spec.clone(), "/objs", "clang", cc_arm_gen, .Release, mut disk)?
+        assert !d_rel.eq(d_gen)
+        // Explicit manifest -march= or -mcpu= wins without duplicating cc's CPU flag.
+        let ovr_arch = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/aes_gcm.c"], c_flags: ["-O3", "-march=armv8.2-a"] }, "/objs", "clang", cc_arm_rel.clone(), "", blood.drive_core.EmitPurpose.Release)
+        let ovr_cpu = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/aes_gcm.c"], c_flags: ["-mcpu=neoverse-n1"] }, "/objs", "clang", cc_arm_rel, "", blood.drive_core.EmitPurpose.Release)
+        assert nn_eq(ovr_arch.c_flags, ["-O3", "-march=armv8.2-a"])
+        assert nn_eq(ovr_cpu.c_flags, ["-O3", "-mcpu=neoverse-n1"])
+        // Linux x86_64 and macOS arm64 Release forward their CPU flags too.
+        let cc_x64 = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-unknown-linux-gnu", "", blood.drive_core.LtoMode.Thin) }
+        let cc_mac = CcIdentity { version: "clang-23", target: "arm64-apple-darwin", flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin", "", blood.drive_core.LtoMode.Thin) }
+        assert nn_eq(NativePlan.for_spec(NativeLinkSpec { c_sources: ["a.c"] }, "/objs", "clang", cc_x64, "", blood.drive_core.EmitPurpose.Release).c_flags, ["-O3", "-march=x86-64-v3"])
+        assert nn_eq(NativePlan.for_spec(NativeLinkSpec { c_sources: ["a.m"], c_flags: ["-fobjc-arc"] }, "/objs", "clang", cc_mac, "", blood.drive_core.EmitPurpose.Release).c_flags, ["-O3", "-fobjc-arc", "-mcpu=apple-m1"])
+    }
+}
+
+test "NativePlan.for_spec forwards -msimd128 and WASM base feature flags from cc.flags to wasm32 c_sources argv" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "src/simd.c", std.bytes.of_str("int simd_stub(void) { return 0; }\n"))?
+        let spec = NativeLinkSpec { c_sources: ["src/simd.c"] }
+        let t = "wasm32-unknown-unknown"
+        let base: Vec<str> = ["-mbulk-memory", "-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint"]
+        let cc_rel = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, t, "", blood.drive_core.LtoMode.Thin) }
+        let cc_tst = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Test, t, "", blood.drive_core.LtoMode.Off) }
+        let cc_gen = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, t, "generic", blood.drive_core.LtoMode.Thin) }
+        let cc_ovr = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, t, "relaxed-simd", blood.drive_core.LtoMode.Thin) }
+        let want_rel: Vec<str> = ["-O3", "-msimd128"]
+        for f in base { want_rel.push(f.clone()) }
+        let want_tst: Vec<str> = ["-O0", "-msimd128"]
+        for f in base { want_tst.push(f.clone()) }
+        let want_gen: Vec<str> = ["-O3"]
+        for f in base { want_gen.push(f.clone()) }
+        let want_ovr: Vec<str> = ["-O3", "-mrelaxed-simd"]
+        for f in base { want_ovr.push(f.clone()) }
+        let p_rel = NativePlan.for_spec(spec.clone(), "/objs", "clang", cc_rel.clone(), "--target=$t", blood.drive_core.EmitPurpose.Release)
+        assert nn_eq(p_rel.c_flags.clone(), want_rel.clone())
+        assert nn_eq(NativePlan.for_spec(spec.clone(), "/objs", "clang", cc_tst, "--target=$t", blood.drive_core.EmitPurpose.Test).c_flags, want_tst)
+        assert nn_eq(NativePlan.for_spec(spec.clone(), "/objs", "clang", cc_gen.clone(), "--target=$t", blood.drive_core.EmitPurpose.Release).c_flags, want_gen)
+        assert nn_eq(NativePlan.for_spec(spec.clone(), "/objs", "clang", cc_ovr, "--target=$t", blood.drive_core.EmitPurpose.Release).c_flags, want_ovr)
+        // Spec c_flags already naming a feature keep one copy after the remaining defaults; profile-only -m flags never reach c_sources.
+        let dup = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-msimd128"] }, "/objs", "clang", cc_rel.clone(), "", blood.drive_core.EmitPurpose.Release)
+        let want_dup: Vec<str> = ["-O3"]
+        for f in base { want_dup.push(f.clone()) }
+        want_dup.push("-msimd128")
+        assert nn_eq(dup.c_flags, want_dup)
+        let prof = emit_cc_profile_identity(cc_rel.clone())
+        assert !NativePlan.for_spec(spec.clone(), "/objs", "clang", prof, "", blood.drive_core.EmitPurpose.Release).c_flags.contains("-mno-omit-leaf-frame-pointer")
+        let j_rel = native_jobs(p_rel.clone(), mut disk, false)?
+        assert j_rel.len() == 1
+        let argv_want: Vec<str> = ["clang", "-c", "-MD", "-MF", "/objs/out.o.d", "--target=$t"]
+        for f in want_rel { argv_want.push(f.clone()) }
+        for f in ["-o", "/objs/out.o", "--", "src/simd.c"] { argv_want.push(f.clone()) }
+        assert nn_eq(native_obj_argv("clang", p_rel.target_flag, j_rel[0].flags, [], j_rel[0].src, "/objs/out.o", ""), argv_want)
+        // Native targets never pick up -m feature flags from cc.flags.
+        let cc_x64 = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: ["-O3", "-msse4.2", "-march=x86-64-v3"] }
+        assert nn_eq(NativePlan.for_spec(spec, "/objs", "clang", cc_x64, "", blood.drive_core.EmitPurpose.Release).c_flags, ["-O3", "-march=x86-64-v3"])
+    }
+}
+
+test "NativePlan.for_spec lets programmatic NativeLinkSpec -mno-simd128 and -mcpu=mvp override default wasm feature flags" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "src/simd.c", std.bytes.of_str("int simd_stub(void) { return 0; }\n"))?
+        let t = "wasm32-unknown-unknown"
+        let base: Vec<str> = ["-mbulk-memory", "-mmutable-globals", "-msign-ext", "-mnontrapping-fptoint"]
+        let cc_rel = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, t, "", blood.drive_core.LtoMode.Thin) }
+        // Covers programmatic NativeLinkSpec.c_flags (and any future allowlisted manifest flag);
+        // package.blood manifests still reject -m* in pkg_link_ok (ManifestError.UnsafeLink).
+        // Default wasm -m* flags precede non-overriding spec.c_flags as well as -mno-simd128.
+        let p_plain = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-std=c11"] }, "/objs", "clang", cc_rel.clone(), "", blood.drive_core.EmitPurpose.Release)
+        let want_plain: Vec<str> = ["-O3", "-msimd128"]
+        for f in base { want_plain.push(f.clone()) }
+        want_plain.push("-std=c11")
+        assert nn_eq(p_plain.c_flags, want_plain)
+        let p_no_simd = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-mno-simd128"] }, "/objs", "clang", cc_rel.clone(), "--target=$t", blood.drive_core.EmitPurpose.Release)
+        let want_no_simd: Vec<str> = ["-O3", "-msimd128"]
+        for f in base { want_no_simd.push(f.clone()) }
+        want_no_simd.push("-mno-simd128")
+        assert nn_eq(p_no_simd.c_flags.clone(), want_no_simd)
+        let j_no_simd = native_jobs(p_no_simd.clone(), mut disk, false)?
+        assert j_no_simd.len() == 1
+        let argv_no_simd = native_obj_argv("clang", p_no_simd.target_flag, j_no_simd[0].flags, [], j_no_simd[0].src, "/objs/out.o", "")
+        let simd_idx: u64 = argv_no_simd.len()
+        let no_simd_idx: u64 = argv_no_simd.len()
+        for i in 0..argv_no_simd.len() {
+            if argv_no_simd[i] == "-msimd128" { simd_idx = i }
+            if argv_no_simd[i] == "-mno-simd128" { no_simd_idx = i }
+        }
+        assert simd_idx < no_simd_idx && no_simd_idx < argv_no_simd.len()
+        // Spec re-enable ordering stays intact, and explicit -O still suppresses the default -O3.
+        let p_reenable = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-O2", "-mno-simd128", "-msimd128"] }, "/objs", "clang", cc_rel.clone(), "", blood.drive_core.EmitPurpose.Release)
+        let want_reenable: Vec<str> = []
+        for f in base { want_reenable.push(f.clone()) }
+        want_reenable.push("-O2")
+        want_reenable.push("-mno-simd128")
+        want_reenable.push("-msimd128")
+        assert nn_eq(p_reenable.c_flags, want_reenable)
+        // Explicit -msimd128 in c_flags also overrides a BLOOD_CPU=-mno-simd128 default.
+        let cc_no_simd = CcIdentity { version: "clang-23", target: t.clone(), flags: emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, t, "-mno-simd128", blood.drive_core.LtoMode.Thin) }
+        let p_enable = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-msimd128"] }, "/objs", "clang", cc_no_simd, "", blood.drive_core.EmitPurpose.Release)
+        let want_enable: Vec<str> = ["-O3", "-mno-simd128"]
+        for f in base { want_enable.push(f.clone()) }
+        want_enable.push("-msimd128")
+        assert nn_eq(p_enable.c_flags, want_enable)
+        // Explicit -mcpu=mvp omits default wasm -m* feature flags entirely (Clang applies -m<feature>
+        // on top of -target-cpu regardless of argv position).
+        let p_mvp = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-mcpu=mvp"] }, "/objs", "clang", cc_rel.clone(), "--target=$t", blood.drive_core.EmitPurpose.Release)
+        assert nn_eq(p_mvp.c_flags.clone(), ["-O3", "-mcpu=mvp"])
+        assert !p_mvp.c_flags.contains("-msimd128")
+        let p_mvp_simd = NativePlan.for_spec(NativeLinkSpec { c_sources: ["src/simd.c"], c_flags: ["-mcpu=mvp", "-msimd128"] }, "/objs", "clang", cc_rel, "", blood.drive_core.EmitPurpose.Release)
+        assert nn_eq(p_mvp_simd.c_flags, ["-O3", "-mcpu=mvp", "-msimd128"])
+    }
+}
+
+test "prove_native_inputs on Darwin ignores /opt/homebrew/lib and /usr/local/lib unless in -L" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        let cc_mac = CcIdentity { version: "clang-23", target: "arm64-apple-darwin", flags: [] }
+        let base_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["brewonly"] } }
+        assert prove_native_inputs(base_spec.clone(), .Test, .Executable, "", "/objs", "clang", cc_mac.clone(), mut disk) is .None
+        blood.drive_core.disk_replace(mut disk, "/opt/homebrew/lib/libbrewonly.a", lpt_valid_ar_for("arm64-apple-darwin", "brew-v1"))?
+        blood.drive_core.disk_replace(mut disk, "/usr/local/lib/libbrewonly.a", lpt_valid_ar_for("arm64-apple-darwin", "local-v1"))?
+        assert prove_native_inputs(base_spec, .Test, .Executable, "", "/objs", "clang", cc_mac.clone(), mut disk) is .None
+        let with_dir = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["brewonly"], lib_dirs: ["/opt/homebrew/lib"] } }
+        let d_dir = nn_prove_digest(with_dir.clone(), .Test, "/objs", "clang", cc_mac.clone(), mut disk)?
+        blood.drive_core.disk_replace(mut disk, "/opt/homebrew/lib/libbrewonly.a", lpt_valid_ar_for("arm64-apple-darwin", "brew-v2"))?
+        assert !d_dir.eq(nn_prove_digest(with_dir, .Test, "/objs", "clang", cc_mac.clone(), mut disk)?)
+        let with_flag = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["brewonly"], ld_flags: ["-L/usr/local/lib"] } }
+        let d_flag = nn_prove_digest(with_flag.clone(), .Test, "/objs", "clang", cc_mac.clone(), mut disk)?
+        blood.drive_core.disk_replace(mut disk, "/usr/local/lib/libbrewonly.a", lpt_valid_ar_for("arm64-apple-darwin", "local-v2"))?
+        assert !d_flag.eq(nn_prove_digest(with_flag, .Test, "/objs", "clang", cc_mac, mut disk)?)
+    }
+}
+
+priv fn nn_elf64_deplibs_obj(libs: Vec<str>) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    for s in libs {
+        for i in 0..s.len { payload.push(s.byte(i)) }
+        payload.push(0u8)
+    }
+    let shoff: u64 = 64u64 + payload.len()
+    let out: Vec<u8> = [0x7fu8, 0x45, 0x4c, 0x46, 2u8, 1u8, 1u8, 0u8]
+    while out.len() < 64 { out.push(0u8) }
+    out[16] = 1u8; out[18] = 62u8; out[20] = 1u8
+    for i in 0..8 { out[40 + i] = ((shoff >> (i * 8)) & 0xffu64).to_u8() }
+    out[52] = 64u8; out[58] = 64u8; out[60] = 2u8
+    for b in payload { out.push(b) }
+    for _ in 0..64 { out.push(0u8) } // SHT_NULL
+    let sh: Vec<u8> = []
+    for _ in 0..64 { sh.push(0u8) }
+    let st: u64 = binfmt.SHT_LLVM_DEPENDENT_LIBRARIES.to_u64()
+    for i in 0..4 { sh[4 + i] = ((st >> (i * 8)) & 0xffu64).to_u8() }
+    sh[8] = 0x30u8 // SHF_MERGE | SHF_STRINGS
+    for i in 0..8 { sh[24 + i] = ((64u64 >> (i * 8)) & 0xffu64).to_u8() }
+    for i in 0..8 { sh[32 + i] = ((payload.len() >> (i * 8)) & 0xffu64).to_u8() }
+    for b in sh { out.push(b) }
+    out
+}
+
+test "prove_native_inputs invalidates when ELF .deplibs archive bytes change" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        let cc_lin = CcIdentity { version: "clang-23", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        // Case A: prebuilt native_objs with .deplibs resolved via lib_dirs and -L ld_flags.
+        blood.drive_core.disk_replace(mut disk, "/o/wgpu.o", nn_elf64_deplibs_obj(["wgpu_native", "exact"]))?
+        let spec_a = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { native_objs: ["/o/wgpu.o"], lib_dirs: ["/lib"], ld_flags: ["-L/custom"] }
+        }
+        assert prove_native_inputs(spec_a.clone(), .Test, .Executable, "", "/objs", "clang-23", cc_lin.clone(), mut disk) is .None
+        blood.drive_core.disk_replace(mut disk, "/lib/libwgpu_native.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "wgpu-v1"))?
+        assert prove_native_inputs(spec_a.clone(), .Test, .Executable, "", "/objs", "clang-23", cc_lin.clone(), mut disk) is .None
+        blood.drive_core.disk_replace(mut disk, "/custom/libexact.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "exact-v1"))?
+        let d1 = nn_prove_digest(spec_a.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?
+        assert d1.eq(nn_prove_digest(spec_a.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?)
+        // Colon-prefixed `.deplibs` entries fail closed.
+        blood.drive_core.disk_replace(mut disk, "/o/wgpu_colon.o", nn_elf64_deplibs_obj([":libexact.a"]))?
+        assert prove_native_inputs(NativeLinkSpec { inputs: blood.drive_core.LinkInputs { native_objs: ["/o/wgpu_colon.o"], ld_flags: ["-L/custom"] } }, .Test, .Executable, "", "/objs", "clang-23", cc_lin.clone(), mut disk) is .None
+        // Unrelated archive leaves digest stable.
+        blood.drive_core.disk_replace(mut disk, "/lib/libunrelated.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "noise"))?
+        assert d1.eq(nn_prove_digest(spec_a.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?)
+        // Updating libwgpu_native.a or libexact.a (via -L/custom) invalidates digest.
+        blood.drive_core.disk_replace(mut disk, "/lib/libwgpu_native.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "wgpu-v2"))?
+        let d2 = nn_prove_digest(spec_a.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?
+        assert !d1.eq(d2)
+        blood.drive_core.disk_replace(mut disk, "/custom/libexact.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "exact-v2"))?
+        let d3 = nn_prove_digest(spec_a.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?
+        assert !d2.eq(d3)
+        // Darwin fails closed on an ELF native object rather than reading ELF .deplibs.
+        let cc_mac = CcIdentity { version: "clang-23", target: "arm64-apple-darwin", flags: ["-O0"] }
+        assert prove_native_inputs(spec_a, .Test, .Executable, "", "/objs", "clang-23", cc_mac, mut disk) is .None
+        // Case B: cached c_sources object in objs_dir.
+        let src = std.bytes.of_str("int w(void) { return 1; }\n")
+        blood.drive_core.disk_replace(mut disk, "src/w.c", src.clone())?
+        let empty_hdr = native_header_digest(mut disk, [])?
+        let parsed_lin = cc_identity_target(cc_lin)
+        let obj_key = native_obj_key(cc_identity_for_target(cc_lin, parsed_lin), cc_target_flag_for_identity(cc_lin, parsed_lin), ["-O0"], src.view_of(), empty_hdr)
+        blood.drive_core.disk_replace(mut disk, native_obj_path("/objs", obj_key), nn_elf64_deplibs_obj(["foo"]))?
+        blood.drive_core.disk_replace(mut disk, "/lib/libfoo.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "foo-v1"))?
+        let spec_b = NativeLinkSpec {
+            c_sources: ["src/w.c"]
+            inputs: blood.drive_core.LinkInputs { lib_dirs: ["/lib"] }
+        }
+        let db1 = nn_prove_digest(spec_b.clone(), .Test, "/objs", "clang-23", cc_lin.clone(), mut disk)?
+        blood.drive_core.disk_replace(mut disk, "/lib/libfoo.a", lpt_valid_ar_for("x86_64-unknown-linux-gnu", "foo-v2"))?
+        let db2 = nn_prove_digest(spec_b, .Test, "/objs", "clang-23", cc_lin, mut disk)?
+        assert !db1.eq(db2)
+    }
+}
+
+test "prove_native_inputs tracks real clang .deplibs object and stays stable for stub objects" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        nn_dirs("$dir/lib")?
+        nn_write("$dir/stub.c", "int b2_stub(void) { return 0; }\n")?
+        nn_write("$dir/dep.c", "#pragma comment(lib, \"b2wgpu\")\nint b2_dep(void) { return 1; }\n")?
+        let cc_path = blood.drive_core.cc_program()
+        let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Test)?
+        let tflag = blood.drive_core.link_effective_target_flag(cc_identity_target(cc))
+        let disk = blood.drive_core.system_disk()
+        nn_write_bytes("$dir/lib/libb2wgpu.a", lpt_valid_ar_for(cc.target, "wgpu-v1"))?
+        // Headless stub (no .deplibs): job key is stable across compile and proof is stable once built.
+        let stub_spec = NativeLinkSpec { c_sources: ["$dir/stub.c"] }
+        let ds_cold = nn_jobs_digest(stub_spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), .Test, mut disk)?
+        let _ = emit_native_objs(NativePlan.for_spec(stub_spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), tflag.clone(), blood.drive_core.EmitPurpose.Test), mut disk)?
+        assert ds_cold.eq(nn_jobs_digest(stub_spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), .Test, mut disk)?)
+        let ps1 = nn_prove_digest(stub_spec.clone(), .Test, "$dir/objs", cc_path.clone(), cc.clone(), mut disk)?
+        assert ps1.eq(nn_prove_digest(stub_spec, .Test, "$dir/objs", cc_path.clone(), cc.clone(), mut disk)?)
+        // Object with real clang .deplibs: updating libb2wgpu.a invalidates prove_native_inputs.
+        let dep_spec = NativeLinkSpec {
+            c_sources: ["$dir/dep.c"]
+            inputs: blood.drive_core.LinkInputs { ld_flags: ["-L$dir/lib"] }
+        }
+        let _ = emit_native_objs(NativePlan.for_spec(dep_spec.clone(), "$dir/objs", cc_path.clone(), cc.clone(), tflag, blood.drive_core.EmitPurpose.Test), mut disk)?
+        let dd1 = nn_prove_digest(dep_spec.clone(), .Test, "$dir/objs", cc_path.clone(), cc.clone(), mut disk)?
+        nn_write_bytes("$dir/lib/libb2wgpu.a", lpt_valid_ar_for(cc.target, "wgpu-v2"))?
+        let dd2 = nn_prove_digest(dep_spec, .Test, "$dir/objs", cc_path, cc, mut disk)?
+        assert !dd1.eq(dd2)
+    }
+}
+
+test "native_parse_depfile preserves Windows drive letters in targets and prerequisites" {
+    let dep = "C:\\tmp\\build\\src.o: \\\r\n  C:\\tmp\\build\\src.c \\\r\n  C:\\tmp\\inc\\my\\ hdr.h\r\n"
+    assert nn_eq(native_parse_depfile(dep), ["C:\\tmp\\build\\src.c", "C:\\tmp\\inc\\my hdr.h"])
+    let fwd = "D:/work/out/app.o: D:/work/src/app.c D:/work/inc/defs.h\n"
+    assert nn_eq(native_parse_depfile(fwd), ["D:/work/inc/defs.h", "D:/work/src/app.c"])
+    assert nn_eq(native_parse_depfile("a: b.c c.h\n"), ["b.c", "c.h"])
+}
+
+test "native_lib_cands and prove_native_inputs discover Windows .lib archives" {
+    assert nn_eq(native_lib_cands("foo", NativeLibOs.Windows), ["foo.lib", "libfoo.lib", "libfoo.a"])
+    assert nn_eq(native_lib_cands(":exact.lib", NativeLibOs.Windows), ["exact.lib"])
+    assert nn_eq(native_lib_cands("foo", .Apple), ["libfoo.dylib", "libfoo.tbd", "libfoo.so", "libfoo.a"])
+    assert nn_eq(native_lib_cands("foo", NativeLibOs.Elf), ["libfoo.so", "libfoo.a"])
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut disk, "/wlib/foo.lib", lpt_valid_ar_for("x86_64-pc-windows-msvc", "winlib-v1"))?
+        blood.drive_core.disk_replace(mut disk, "/wlib/bar.lib", lpt_valid_ar_for("x86_64-pc-windows-msvc", "winlib-bar-v1"))?
+        let cc_win = CcIdentity { version: "clang 21", target: "x86_64-pc-windows-msvc", flags: ["-O0", "--target=x86_64-pc-windows-msvc"] }
+        let spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { libs: ["foo", "bar"], lib_dirs: ["/wlib"] } }
+        let d1 = nn_prove_digest(spec.clone(), .Test, "/objs", "clang.exe", cc_win.clone(), mut disk)?
+        blood.drive_core.disk_replace(mut disk, "/wlib/foo.lib", lpt_valid_ar_for("x86_64-pc-windows-msvc", "winlib-v2"))?
+        let d2 = nn_prove_digest(spec.clone(), .Test, "/objs", "clang.exe", cc_win.clone(), mut disk)?
+        assert !d1.eq(d2)
+        blood.drive_core.disk_replace(mut disk, "/wlib/bar.lib", lpt_valid_ar_for("x86_64-pc-windows-msvc", "winlib-bar-v2"))?
+        let d3 = nn_prove_digest(spec, .Test, "/objs", "clang.exe", cc_win, mut disk)?
+        assert !d2.eq(d3)
+    }
+}
+
+test "np_dotdot_includes_scan fast paths, np_headers_digest parallel prefetch, and np_c_driver_id_from_hash" {
+    let plain = std.bytes.of_str("int x = 1;\n/* comment */\nint y = 2;\n")
+    let ps = np_dotdot_includes_scan(plain.view_of(), plain.view_of())
+    assert !ps.has_nonlit_inc && ps.dd_includes.len() == 0
+
+    let raw_only = std.bytes.of_str("const char *s = R\"(abc)\";\n")
+    assert np_dotdot_includes_scan(raw_only.view_of(), raw_only.view_of()).has_nonlit_inc
+
+    let multi = std.bytes.of_str("/* line 1\n#include \"../ignored.h\"\nline 3 */ #include \"../kept.h\"\nconst char *q = \"/*\";\n#include \"../also.h\"\n// /*\n#include \"../third.h\"\n")
+    let ms = np_dotdot_includes_scan(multi.view_of(), multi.view_of())
+    assert !ms.has_nonlit_inc && ms.dd_includes.len() == 3 && ms.dd_includes[0].0 == "../kept.h" && ms.dd_includes[1].0 == "../also.h" && ms.dd_includes[2].0 == "../third.h"
+
+    let h = blood.Hash { a: 1u64, b: 2u64, c: 3u64, d: 4u64 }
+    let cc_same = CcIdentity { version: "clang 21\nblake3:${h.hex()}", target: "x86_64-unknown-linux-gnu", flags: [], backend: CcBackend.Clang }
+    let cc_diff = CcIdentity { version: "clang 21\nblake3:00", target: "x86_64-unknown-linux-gnu", flags: [], backend: CcBackend.Clang }
+    let cc_llvm = CcIdentity { version: "clang 21\nblake3:${h.hex()}", target: "x86_64-unknown-linux-gnu", flags: [], backend: CcBackend.LibLlvm }
+    assert np_c_driver_id_from_hash(cc_same, h) == ""
+    assert np_c_driver_id_from_hash(cc_diff, h) == h.hex()
+    assert np_c_driver_id_from_hash(cc_llvm, h) == h.hex()
+
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        let paths: Vec<str> = []
+        for i in 0..6u64 {
+            let hp = "/inc/hdr_$i.h"
+            blood.drive_core.disk_replace(mut disk, hp.clone(), std.bytes.of_str("int hdr_$i(void);\n"))?
+            paths.push(hp)
+        }
+        paths.push("/inc/hdr_0.h")
+        let memo1 = NativeProbeMemo.new()
+        let no_emb = Set.new<str>()
+        let (d1, _) = np_headers_digest(mut disk, mut memo1, paths, [], false, no_emb)?
+        let (d1_again, _) = np_headers_digest(mut disk, mut memo1, paths, [], false, no_emb)?
+        assert d1.eq(d1_again)
+        blood.drive_core.disk_replace(mut disk, "/inc/hdr_4.h", std.bytes.of_str("int hdr_4_changed(void);\n"))?
+        let memo2 = NativeProbeMemo.new()
+        let (d2, _) = np_headers_digest(mut disk, mut memo2, paths, [], false, no_emb)?
+        assert !d1.eq(d2)
+    }
+}
+
+test "native flag helpers preserve separate -isysroot, skip empty include_dirs, and drop separate pp-only args" {
+    let cc = CcIdentity { version: "18.0", target: "arm64-apple-darwin", flags: ["-isysroot", "/sdk/a", "-isysroot/sdk/b", "-isysroot", "/sdk/a", "-Xclang", "-isysroot", "-isysroot"] }
+    let planned = native_plan_flags(.Release, cc, [])
+    assert planned == ["-O3", "-isysroot", "/sdk/a"]
+    let cc_j = CcIdentity { version: "18.0", target: "arm64-apple-darwin", flags: ["-isysroot", "/sdk/a", "-isysroot/sdk/b"] }
+    assert native_plan_flags(.Release, cc_j, []) == ["-O3", "-isysroot/sdk/b"]
+    assert native_plan_flags(.Release, cc_j, ["-isysroot", "/user"]) == ["-O3", "-isysroot", "/user"]
+    assert native_plan_flags(.Release, cc, ["--sysroot=/user"]) == ["-O3", "--sysroot=/user"]
+
+    let cc_sr = CcIdentity { version: "18.0", target: "x86_64-unknown-linux-gnu", flags: ["--sysroot=/ndk/sr", "--sysroot", ""] }
+    assert native_plan_flags(.Release, cc_sr, []) == ["-O3", "--sysroot=/ndk/sr"]
+    let cc_sr_ws = CcIdentity { version: "18.0", target: "x86_64-unknown-linux-gnu", flags: ["--sysroot=/ndk/sr", "--sysroot=   "] }
+    assert native_plan_flags(.Release, cc_sr_ws, []) == ["-O3", "--sysroot=/ndk/sr"]
+    let cc_sr_empty = CcIdentity { version: "18.0", target: "x86_64-unknown-linux-gnu", flags: ["--sysroot", "   "] }
+    assert native_plan_flags(.Release, cc_sr_empty, []) == ["-O3"]
+    let cc_sr_joined_empty = CcIdentity { version: "18.0", target: "x86_64-unknown-linux-gnu", flags: ["--sysroot="] }
+    assert native_plan_flags(.Release, cc_sr_joined_empty, []) == ["-O3"]
+    let cc_sr_sep = CcIdentity { version: "18.0", target: "x86_64-unknown-linux-gnu", flags: ["--sysroot", "/ndk/sr"] }
+    assert native_plan_flags(.Release, cc_sr_sep, []) == ["-O3", "--sysroot", "/ndk/sr"]
+
+    let argv = native_cc_argv("/usr/bin/clang", "-c", "", [], ["", "/inc", ""], [], "a.c", NativeCcOutputs { dep: "a.d", out: "a.o" })
+    assert argv == ["/usr/bin/clang", "-c", "-MD", "-MF", "a.d", "-I/inc", "-o", "a.o", "--", "a.c"]
+    let argv_inc = native_cc_argv("/usr/bin/clang", "-c", "", [], ["/inc"], [], "a.c", NativeCcOutputs { dep: "a.d", inc: "a.inc", out: "a.o" })
+    assert argv_inc == ["/usr/bin/clang", "-c", "-MD", "-MF", "a.d", "-I/inc", "-Xclang", "-header-include-file", "-Xclang", "a.inc", "-Xclang", "-header-include-filtering=none", "-Xclang", "-header-include-format=textual", "-o", "a.o", "--", "a.c"]
+
+    let pp = native_pp_compile_argv("/usr/bin/clang", "", ["-isystem-after", "/after", "-iframeworkwithsysroot", "/fw", "-isystem-after/joined", "-Wall"], "a.c", "a.i", "a.o")
+    assert pp == ["/usr/bin/clang", "-c", "-x", "cpp-output", "-Wall", "-Wno-unused-command-line-argument", "-o", "a.o", "--", "a.i"]
+}
+
+test "native rejects @file source paths and --config flags while keeping non-leading @ and valid flags" {
+    // Config-file flags are rejected in option position (separate or joined).
+    let bad_flags: Vec<(Vec<str>, str)> = [
+        (["--config"], "--config"),
+        (["--config", "foo.cfg"], "--config"),
+        (["-O2", "--config", "foo.cfg"], "--config"),
+        (["-z", "-D", "--config", "foo.cfg"], "--config"),
+        (["--config=foo.cfg"], "--config=foo.cfg"),
+        (["--config="], "--config="),
+        (["-O2", "--config=foo.cfg"], "--config=foo.cfg"),
+        (["--config-system-dir=/etc/clang"], "--config-system-dir=/etc/clang"),
+        (["--config-user-dir=/tmp/clang"], "--config-user-dir=/tmp/clang"),
+        (["--config-system-dir="], "--config-system-dir="),
+        (["--config-user-dir="], "--config-user-dir="),
+    ]
+    for (flags, want) in bad_flags {
+        assert native_flags_hazard(flags) is .Some(got) && got == want
+    }
+    // Disabling default configs, operands of two-arg flags, and non-leading @ stay allowed.
+    let ok_flags: Vec<Vec<str>> = [
+        ["--no-default-config"],
+        ["-I", "--config"],
+        ["-D", "FOO=--config=bar"],
+        ["-DFOO=user@host", "-I/w/user@host/inc", "-std=c11", "-O2"],
+        ["-Xlinker", "--config=foo.cfg"],
+    ]
+    for flags in ok_flags {
+        assert native_flags_hazard(flags) is .None
+    }
+
+    // Source paths starting with @ are hazards; @ elsewhere, ./@..., and leading - are not.
+    for bad_src in ["@resp.txt", "@/tmp/x", "@dir/../x.c", "@"] {
+        assert native_source_path_hazard(bad_src)
+    }
+    for ok_src in ["foo.c", "user@host/foo.c", "./@foo.c", "/tmp/@foo.c", "-a.c", ""] {
+        assert !native_source_path_hazard(ok_src)
+    }
+
+    // native_spec_refused and native_spec_gate reject @file sources (flat and per-unit) and --config.
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["@resp.txt"] }) is .Some(got) && got == "@resp.txt"
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["@/tmp/x"] }) is .Some(got) && got == "@/tmp/x"
+    assert native_spec_refused(NativeLinkSpec { units: [blood.drive_core.NativeUnitGroup { sources: ["@unit.rsp"] }] }) is .Some(got) && got == "@unit.rsp"
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], c_flags: ["--config", "foo.cfg"] }) is .Some(got) && got == "--config"
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], c_flags: ["--config=foo.cfg"] }) is .Some(got) && got == "--config=foo.cfg"
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["x.c"], c_flags: ["--config-user-dir=/tmp/cfg"] }) is .Some(got) && got == "--config-user-dir=/tmp/cfg"
+    assert native_spec_refused(NativeLinkSpec { c_sources: ["user@host/foo.c", "./@foo.c", "/tmp/@foo.c"], c_flags: ["-std=c11", "-O2"] }) is .None
+    let gate_refused = try { native_spec_gate(NativeLinkSpec { c_sources: ["@resp.txt"] })?; false } catch {
+        NativeFault.Cc { at, exit, stderr } => at == "@resp.txt" && exit == 2 && stderr.contains("source path")
+        NativeFault.Spawn { .. } | NativeFault.Io { .. } => false
+    }
+    assert gate_refused
+
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let missing_objs = "$dir/never-created"
+        let missing_cc = "$dir/no-such-clang"
+
+        // native_jobs rejects @file source paths and --config flags (plan-level and per-source) with EINVAL.
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, "/w/x.c", std.bytes.of_str("int x;\n"))?
+        blood.drive_core.disk_replace(mut mem, "@resp.txt", std.bytes.of_str("-DBAD=1\n"))?
+        blood.drive_core.disk_replace(mut mem, "./@ok.c", std.bytes.of_str("int ok_dot = 1;\n"))?
+        blood.drive_core.disk_replace(mut mem, "user@host/ok.c", std.bytes.of_str("int ok_mid = 2;\n"))?
+
+        let bad_plans: Vec<NativePlan> = [
+            NativePlan { objs_dir: missing_objs.clone(), cc_path: missing_cc.clone(), cc: nn_cc(), sources: [NativeSource { path: "@resp.txt" }] },
+            NativePlan { objs_dir: missing_objs.clone(), cc_path: missing_cc.clone(), cc: nn_cc(), sources: [NativeSource { path: "@/tmp/x" }] },
+            NativePlan { objs_dir: missing_objs.clone(), cc_path: missing_cc.clone(), cc: nn_cc(), sources: [NativeSource { path: "@dir/../x.c" }] },
+            NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/x.c"], c_flags: ["--config", "foo.cfg"] }, missing_objs, missing_cc, nn_cc(), "", .Test),
+            NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/x.c"], c_flags: ["--config=foo.cfg"] }, missing_objs, missing_cc, nn_cc(), "", .Test),
+            NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/x.c"], c_flags: ["--config-system-dir=/etc/clang"] }, missing_objs, missing_cc, nn_cc(), "", .Test),
+            NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/x.c"], c_flags: ["--config-user-dir=/tmp/clang"] }, missing_objs, missing_cc, nn_cc(), "", .Test),
+            NativePlan { objs_dir: missing_objs.clone(), cc_path: missing_cc.clone(), cc: nn_cc(), sources: [NativeSource { path: "/w/x.c", flags: ["--config=foo.cfg"] }] },
+        ]
+        for bp in bad_plans {
+            let refused = try { let _ = native_jobs(bp, mut mem, false)?; false } catch {
+                blood.drive_core.IoFailed { code, .. } => code == std.os.EINVAL
+                NotFound { .. } => false
+            }
+            assert refused
+        }
+
+        // Valid paths with non-leading @ or ./@ prefix succeed in native_jobs on mem disk.
+        let ok_mem_plan = NativePlan {
+            objs_dir: missing_objs.clone(),
+            cc_path: missing_cc.clone(),
+            cc: nn_cc(),
+            c_flags: ["-O0", "-DFOO=user@host"],
+            sources: [NativeSource { path: "./@ok.c" }, NativeSource { path: "user@host/ok.c" }],
+        }
+        assert native_jobs(ok_mem_plan, mut mem, false)?.len() == 2
+
+        // Direct emit_native_objs_from_jobs also rejects @file sources and --config flags even with a cached .o present.
+        let cached_objs = "$dir/cached-objs"
+        nn_dirs(cached_objs)?
+        let cached_path = "$cached_objs/c00.o"
+        nn_write(cached_path, "stale object\n")?
+        let direct_plan = NativePlan { objs_dir: cached_objs, cc_path: missing_cc.clone(), cc: nn_cc() }
+        let bad_jobs: Vec<(NativeJob, str)> = [
+            (NativeJob { src: "@resp.txt", obj: cached_path.clone(), dep_cache: "", flags: ["-O0"], key: blood.zero_hash() }, "source path"),
+            (NativeJob { src: "/w/x.c", obj: cached_path, dep_cache: "", flags: ["--config=foo.cfg"], key: blood.zero_hash() }, "c_flags"),
+        ]
+        for (bj, needle) in bad_jobs {
+            let refused = try { let _ = emit_native_objs_from_jobs(direct_plan, [bj.clone()], Map.new<str, blood.Hash>(), mut mem)?; false } catch {
+                NativeFault.Cc { exit, stderr, .. } => exit == 2 && stderr.contains(needle)
+                NativeFault.Spawn { .. } | NativeFault.Io { .. } => false
+                NotFound { .. } => false
+                blood.drive_core.IoFailed { .. } => false
+            }
+            assert refused
+        }
+
+        // System disk: @file source fails before creating objs_dir or spawning clang; non-leading @ compiles cleanly.
+        let sys = blood.drive_core.system_disk()
+        let sys_bad = NativePlan { objs_dir: missing_objs.clone(), cc_path: missing_cc, cc: nn_cc(), sources: [NativeSource { path: "@resp.txt" }] }
+        let sys_refused = try { let _ = emit_native_objs(sys_bad, mut sys)?; false } catch {
+            blood.drive_core.IoFailed { code, .. } => code == std.os.EINVAL
+            NativeFault.Spawn { .. } | NativeFault.Cc { .. } | NativeFault.Io { .. } => false
+            NotFound { .. } => false
+        }
+        assert sys_refused
+        assert !(std.os.exists(missing_objs)?)
+
+        if std.os.target_os() < 2u8 {
+            nn_dirs("$dir/user@host")?
+            nn_write("$dir/user@host/ok.c", "int mid_at(void) { return 7; }\n")?
+            nn_write("$dir/@ok.c", "int seg_at(void) { return 9; }\n")?
+            let cc_path = blood.drive_core.cc_program()
+            let cc = probe_cc(cc_path, blood.drive_core.EmitPurpose.Test)?
+            let tflag = cc_target_flag_for_identity(cc, cc_identity_target(cc))
+            let ok_plan = NativePlan.for_spec(
+                NativeLinkSpec { c_sources: ["$dir/user@host/ok.c", "$dir/@ok.c"], c_flags: ["-std=c11", "-O0"] },
+                "$dir/ok-objs", cc_path, cc, tflag, .Test,
+            )
+            let receipt = emit_native_objs(ok_plan, mut sys)?
+            assert receipt.objects.len() == 2 && receipt.spawned == 2
+        }
+    }
+}
+
+test "wasm_filter_sources trims per-unit sources, drops empty units, and clears native_spec_refused on dropped units" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        nn_dirs("$root/app/src")?
+        nn_dirs("$root/app/c")?
+        nn_dirs("$root/deps/tls/src")?
+        nn_dirs("$root/deps/tls/c")?
+        nn_write("$root/workspace.blood", "Workspace { members: [\"app\", \"deps/tls\"] }\n")?
+        nn_write("$root/app/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
+        nn_write("$root/deps/tls/package.blood", "Package { name: \"tls\", src: \"src\" }\n")?
+        let app_c = "$root/app/c/app.c"
+        let tls_c = "$root/deps/tls/c/aes.c"
+        nn_write(app_c, "int app_ok(void) { return 1; }\n")?
+        nn_write(tls_c, "int tls_unused(void) { return 0; }\n")?
+
+        let u_app = blood.drive_core.NativeUnitGroup {
+            pkg: "app", name: "app", root: "$root/app",
+            sources: [app_c.clone()], include_dirs: ["$root/app/inc"], c_flags: ["-std=c11"],
+        }
+        let u_tls = blood.drive_core.NativeUnitGroup {
+            pkg: "deps/tls", name: "tls", root: "$root/deps/tls",
+            sources: [tls_c.clone()], c_flags: ["-Xclang", "-load"],
+        }
+        let u_mixed = blood.drive_core.NativeUnitGroup {
+            pkg: "mixed", name: "mixed", root: "$root/app",
+            sources: [app_c.clone(), tls_c.clone()], c_flags: ["-std=c11", "-DMIX=1"],
+        }
+        let spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { libs: ["m"] },
+            c_sources: [app_c.clone(), tls_c.clone()],
+            include_dirs: ["$root/app/inc"],
+            c_flags: ["-std=c11"],
+            units: [u_app.clone(), u_tls.clone(), u_mixed.clone()],
+        }
+        assert native_spec_refused(spec) is .Some(bad) && bad == "-Xclang"
+
+        let disk = blood.drive_core.system_disk()
+
+        // Partial keep: drops unreached unit entirely, trims mixed unit to kept sources, clears refusal.
+        let reached_app = Set.new<str>()
+        let _ = reached_app.insert("app/src")
+        let partial = wasm_filter_sources(mut disk, root, reached_app, spec.clone())
+        assert nn_eq(partial.c_sources, [app_c.clone()])
+        assert partial.units.len() == 2u64
+        assert partial.units[0] == u_app
+        assert partial.units[1].pkg == "mixed"
+            && nn_eq(partial.units[1].sources, [app_c.clone()])
+            && nn_eq(partial.units[1].c_flags, ["-std=c11", "-DMIX=1"])
+        assert native_spec_refused(partial) is .None
+        assert nn_eq(partial.inputs.libs, ["m"])
+
+        // Zero kept: drops c_sources, units, c_flags, and include_dirs while keeping link inputs.
+        let reached_none = Set.new<str>()
+        let none = wasm_filter_sources(mut disk, root, reached_none, spec.clone())
+        assert none.c_sources.len() == 0u64 && none.units.len() == 0u64
+            && none.c_flags.len() == 0u64 && none.include_dirs.len() == 0u64
+        assert nn_eq(none.inputs.libs, ["m"])
+        assert native_spec_refused(none) is .None
+
+        // All kept: preserves c_sources and every unit (including the reached unit's refusal).
+        let reached_all = Set.new<str>()
+        let _ = reached_all.insert("app/src")
+        let _ = reached_all.insert("deps/tls/src")
+        let all = wasm_filter_sources(mut disk, root, reached_all, spec)
+        assert nn_eq(all.c_sources, [app_c, tls_c])
+        assert all.units.len() == 3u64
+        assert all.units[0] == u_app && all.units[1] == u_tls && all.units[2] == u_mixed
+        assert native_spec_refused(all) is .Some(bad) && bad == "-Xclang"
+    }
+}
+
+test "wasm_filter_sources returns spec unfiltered when manifest probing hits IoFailed" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        nn_dirs("$root/app/src")?
+        nn_dirs("$root/app/c")?
+        nn_dirs("$root/deps")?
+        nn_write("$root/workspace.blood", "Workspace { members: [\"app\"] }\n")?
+        nn_write("$root/package.blood", "Package { name: \"root\", src: \"src\" }\n")?
+        nn_write("$root/app/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
+        // A regular file where a directory is expected makes `disk_size` fail with `ENOTDIR` (`IoFailed`).
+        nn_write("$root/deps/blocker", "not a directory\n")?
+        let app_c = "$root/app/c/app.c"
+        let blocked_c = "$root/deps/blocker/c/mod.c"
+        let u_app = blood.drive_core.NativeUnitGroup { pkg: "app", name: "app", root: "$root/app", sources: [app_c.clone()] }
+        let u_blocked = blood.drive_core.NativeUnitGroup { pkg: "deps/blocker", name: "blocker", root: "$root/deps/blocker", sources: [blocked_c.clone()] }
+        let spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { libs: ["m"] },
+            c_sources: [app_c.clone(), blocked_c.clone()],
+            units: [u_app, u_blocked],
+        }
+        let disk = blood.drive_core.system_disk()
+
+        // I/O error while probing a reached directory keeps the whole spec unfiltered.
+        let reached_blocked = Set.new<str>()
+        let _ = reached_blocked.insert("deps/blocker/src")
+        let kept_reached = wasm_filter_sources(mut disk, root, reached_blocked, spec.clone())
+        assert nn_eq(kept_reached.c_sources, [app_c.clone(), blocked_c.clone()])
+        assert kept_reached.units.len() == 2u64
+
+        // I/O error while probing a C source's directory stops instead of walking up to the root manifest.
+        let reached_app = Set.new<str>()
+        let _ = reached_app.insert("app/src")
+        let kept_src = wasm_filter_sources(mut disk, root, reached_app, spec)
+        assert nn_eq(kept_src.c_sources, [app_c, blocked_c])
+        assert kept_src.units.len() == 2u64
+    }
+}
+
+test "native_plan_flags_with skips operands of two-token flags" {
+    let rel = blood.drive_core.EmitPurpose.Release
+    let spec = NativeLinkSpec { c_sources: ["shim.c"] }
+
+    // Preserved -mllvm/-Xclang operands never leak as standalone CPU or Windows flags across targets.
+    let mac = CcIdentity {
+        version: "clang",
+        target: "arm64-apple-darwin",
+        flags: ["-O3", "-mllvm", "-mcpu=apple-m1", "-Xclang", "-march=znver4", "-mllvm", "-fms-runtime-lib=dll"],
+    }
+    let lin_cc = cc_identity_for_target(mac, blood.drive_core.LINUX_X64)
+    let lin_plan = NativePlan.for_spec(spec, "/objs", "clang", lin_cc, "--target=x86_64-unknown-linux-gnu", rel)
+    assert lin_plan.c_flags.contains("-O3")
+    assert !lin_plan.c_flags.contains("-mcpu=apple-m1")
+    assert !lin_plan.c_flags.contains("-march=znver4")
+    assert !lin_plan.c_flags.contains("-fms-runtime-lib=dll")
+
+    // Cross-target wasm does not inherit -m* operands paired with -mllvm/-Xclang.
+    let lin = CcIdentity {
+        version: "clang",
+        target: "x86_64-unknown-linux-gnu",
+        flags: ["-O3", "-mllvm", "-mfoo", "-Xclang", "-mbar", "-mllvm", "-msimd128"],
+    }
+    let wasm_cc = cc_identity_for_target(lin, blood.drive_core.WASM32_UNKNOWN)
+    let wasm_plan = NativePlan.for_spec(spec, "/objs", "clang", wasm_cc, "--target=wasm32-unknown-unknown", rel)
+    assert !wasm_plan.c_flags.contains("-mfoo")
+    assert !wasm_plan.c_flags.contains("-mbar")
+    assert !wasm_plan.c_flags.contains("-msimd128")
+
+    // Genuine standalone wasm feature and CPU flags still forward beside paired operands.
+    let wasm_direct = CcIdentity {
+        version: "clang",
+        target: "wasm32-unknown-unknown",
+        flags: ["-O3", "-mllvm", "-mfoo", "-msimd128"],
+    }
+    let wasm_plan2 = NativePlan.for_spec(spec, "/objs", "clang", wasm_direct, "--target=wasm32-unknown-unknown", rel)
+    assert wasm_plan2.c_flags.contains("-msimd128") && !wasm_plan2.c_flags.contains("-mfoo")
+
+    let lin_direct = CcIdentity {
+        version: "clang",
+        target: "x86_64-unknown-linux-gnu",
+        flags: ["-O3", "-mllvm", "-mcpu=apple-m1", "-march=x86-64-v3"],
+    }
+    let lin_plan2 = NativePlan.for_spec(spec, "/objs", "clang", lin_direct, "--target=x86_64-unknown-linux-gnu", rel)
+    assert lin_plan2.c_flags.contains("-march=x86-64-v3") && !lin_plan2.c_flags.contains("-mcpu=apple-m1")
+
+    // Paired operands inside c_flags do not count as standalone -O, -march=/-mcpu=, or wasm flags.
+    let pair_spec = NativeLinkSpec { c_sources: ["shim.c"], c_flags: ["-mllvm", "-O2", "-mllvm", "-march=x86-64-v2"] }
+    let pair_plan = NativePlan.for_spec(pair_spec, "/objs", "clang", lin_direct, "--target=x86_64-unknown-linux-gnu", rel)
+    assert pair_plan.c_flags[0] == "-O3" && pair_plan.c_flags[pair_plan.c_flags.len() - 1u64] == "-march=x86-64-v3"
+
+    let wasm_pair_spec = NativeLinkSpec { c_sources: ["shim.c"], c_flags: ["-mllvm", "-msimd128"] }
+    let wasm_pair_plan = NativePlan.for_spec(wasm_pair_spec, "/objs", "clang", wasm_direct, "--target=wasm32-unknown-unknown", rel)
+    assert wasm_pair_plan.c_flags[0] == "-O3" && wasm_pair_plan.c_flags[1] == "-msimd128"
+
+    // Cross-Windows identity still adds -fms-runtime-lib=dll in option position even when it appears as an operand.
+    let win_cc = cc_identity_for_target(mac, blood.drive_core.WINDOWS_X64)
+    let win_plan = NativePlan.for_spec(spec, "/objs", "clang", win_cc, "--target=x86_64-pc-windows-msvc", rel)
+    assert win_plan.c_flags.contains("-fms-runtime-lib=dll")
+}
+
+priv fn nt_assert_dangling_win_dropped(move flags: Vec<str>, dropped: str) {
+    let rel = blood.drive_core.EmitPurpose.Release
+    let spec = NativeLinkSpec { c_sources: ["shim.c"] }
+    let win_tflag = blood.drive_core.link_effective_target_flag(blood.drive_core.WINDOWS_X64)
+    let lin = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: move flags }
+    let win_cc = cc_identity_for_target(lin, blood.drive_core.WINDOWS_X64)
+    assert !win_cc.flags.contains(dropped)
+    for wf in COFF_NATIVE_FORWARD_FLAGS { assert native_flags_has_option(win_cc.flags, wf) }
+    let plan = NativePlan.for_spec(spec, "/objs", "clang", win_cc, win_tflag, rel)
+    for wf in COFF_NATIVE_FORWARD_FLAGS { assert native_flags_has_option(plan.c_flags, wf) }
+}
+
+test "cc_identity_for_target drops dangling trailing separate-arg flags before Windows defaults" {
+    nt_assert_dangling_win_dropped(["-O3", "-mllvm"], "-mllvm")
+    nt_assert_dangling_win_dropped(["-O3", "-Xclang"], "-Xclang")
+    nt_assert_dangling_win_dropped(["-O3", "-I"], "-I")
+    nt_assert_dangling_win_dropped(["-O3", "-target-feature"], "-target-feature")
+
+    let rel = blood.drive_core.EmitPurpose.Release
+    let spec = NativeLinkSpec { c_sources: ["shim.c"] }
+    let win_tflag = blood.drive_core.link_effective_target_flag(blood.drive_core.WINDOWS_X64)
+
+    // A separate-arg flag consumed as another flag's operand is paired, not dangling, and stays intact.
+    let paired = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O3", "-I", "-mllvm"] }
+    let paired_win = cc_identity_for_target(paired, blood.drive_core.WINDOWS_X64)
+    assert paired_win.flags.len() == 3 + COFF_NATIVE_FORWARD_FLAGS.len()
+    assert paired_win.flags[1] == "-I"
+    assert paired_win.flags[2] == "-mllvm"
+    for wf in COFF_NATIVE_FORWARD_FLAGS { assert native_flags_has_option(paired_win.flags, wf) }
+    let paired_plan = NativePlan.for_spec(spec, "/objs", "clang", paired_win, win_tflag, rel)
+    for wf in COFF_NATIVE_FORWARD_FLAGS { assert native_flags_has_option(paired_plan.c_flags, wf) }
+
+    // A paired flag followed by a dangling trailing flag keeps the pair and drops only the trailing flag.
+    let mixed = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O3", "-I", "-mllvm", "-Xclang"] }
+    let mixed_win = cc_identity_for_target(mixed, blood.drive_core.WINDOWS_X64)
+    assert mixed_win.flags.len() == 3 + COFF_NATIVE_FORWARD_FLAGS.len()
+    assert mixed_win.flags[1] == "-I"
+    assert mixed_win.flags[2] == "-mllvm"
+    assert !mixed_win.flags.contains("-Xclang")
+    let mixed_plan = NativePlan.for_spec(spec, "/objs", "clang", mixed_win, win_tflag, rel)
+    for wf in COFF_NATIVE_FORWARD_FLAGS { assert native_flags_has_option(mixed_plan.c_flags, wf) }
+}
+
+
+test "native_pp_compile_argv keeps non-pp forwarded flag operands paired while stripping preprocessor-only flags" {
+    let flags: Vec<str> = [
+        "-I", "/inc",
+        "-DFOO=1",
+        "-Xclang", "-I/forwarded",
+        "-Xclang", "-DBAR=2",
+        "-U", "BAZ",
+        "-Xlinker", "-I/linker",
+        "-mllvm", "-DFOO=3",
+        "-mllvm", "-inline-threshold=10",
+        "-Wall",
+        "-Xclang",
+    ]
+    let argv = native_pp_compile_argv("/usr/bin/clang", "", flags, "a.c", "a.i", "a.o")
+    let want: Vec<str> = [
+        "/usr/bin/clang", "-c", "-x", "cpp-output",
+        "-Xlinker", "-I/linker",
+        "-mllvm", "-DFOO=3",
+        "-mllvm", "-inline-threshold=10",
+        "-Wall",
+        "-Xclang",
+        "-Wno-unused-command-line-argument",
+        "-o", "a.o", "--", "a.i",
+    ]
+    assert argv == want
+}
+
+test "native_pp_compile_argv strips forced-include and include-prefix flags including forwarded pairs" {
+    let flags: Vec<str> = [
+        "-include", "forced.h",
+        "-imacros", "defs.h",
+        "-include-pch", "pre.pch",
+        "-iprefix", "/pfx/",
+        "-iwithprefix", "after",
+        "-iwithprefixbefore", "before",
+        "-includeforced2.h",
+        "-imacrosdefs2.h",
+        "-include-pchpre2.pch",
+        "-iprefix/pfx2/",
+        "-iwithprefixafter2",
+        "-iwithprefixbeforebefore2",
+        "-Xclang", "-include",
+        "-Xclang", "forced3.h",
+        "-Xclang", "-include-pch",
+        "-Xclang", "pre3.pch",
+        "-Xclang", "-iprefix/pfx3/",
+        "-Xlinker", "-include",
+        "-Wall",
+        "-include-pch",
+    ]
+    let argv = native_pp_compile_argv("/usr/bin/clang", "", flags, "a.c", "a.i", "a.o")
+    let want: Vec<str> = [
+        "/usr/bin/clang", "-c", "-x", "cpp-output",
+        "-Xlinker", "-include",
+        "-Wall",
+        "-Wno-unused-command-line-argument",
+        "-o", "a.o", "--", "a.i",
+    ]
+    assert argv == want
+}
+
+test "native_pp_compile_argv strips -Xclang/-Xpreprocessor forwarded and long pp-only flags while preserving non-pp and malformed wrappers" {
+    let flags: Vec<str> = [
+        "-Xclang", "-include", "-Xclang", "foo.h",
+        "-O2",
+        "-Xpreprocessor", "-D", "-Xpreprocessor", "BAR=1",
+        "-Xclang", "-target-feature", "-Xclang", "+avx512f",
+        "-Xclang", "-DFOO",
+        "-Xpreprocessor", "-I/tmp/inc",
+        "-Xclang", "--include=a.h",
+        "-Xclang", "-I-",
+        "-Xclang=-DBAZ",
+        "-Xpreprocessor=-include=x.h",
+        "-Xclang=--define-macro=K=1",
+        "-Xclang=-include", "-Xclang=j.h",
+        "-Xclang=-imacros", "-Xclang", "m.h",
+        "-Xclang", "-include-pch", "-Xclang=p.pch",
+        "-Xclang", "--imacros", "-Xclang", "m.h",
+        "-Xclang=--imacros", "-Xclang=m.h",
+        "-Xclang", "--includefoo.h",
+        "-Xclang", "--imacrosm.h",
+        "-Xclang=--includefoo.h",
+        "-Xclang", "-chain-include", "-Xclang", "foo.h",
+        "-Xclang=-chain-include", "-Xclang=foo.h",
+        "-Xclang", "-chain-includefoo.h",
+        "-Xclang", "-fsanitize=address",
+        "-Xclang=-flto=thin",
+        "-Xclang", "-target-cpu", "-Xclang", "native",
+        "-Xpreprocessor=-flto=thin",
+        "--include", "h.h",
+        "--include=b.h",
+        "--includefoo2.h",
+        "--imacros", "m2.h",
+        "--imacros=m3.h",
+        "--imacrosm4.h",
+        "--include-barrier",
+        "--include-prefix=/p/",
+        "--include-prefix", "/p2/",
+        "--include-directory", "/d1",
+        "--include-directory=/d2",
+        "--include-directory-after", "/d3",
+        "--include-directory-after=/d4",
+        "--define-macro", "M1=1",
+        "--define-macro=M2=2",
+        "--undefine-macro", "M1",
+        "--undefine-macro=M2",
+        "-iwithsysroot", "/sr1",
+        "-iwithsysroot/sr2",
+        "-cxx-isystem", "/cx1",
+        "-cxx-isystem/cx2",
+        "-isysroot", "/sdk",
+        "-isysroot/sdk2",
+        "-Xclang", "-isysroot", "-Xclang", "/sdk3",
+        "-Wp,-DFOO",
+        "--include",
+    ]
+    let argv = native_pp_compile_argv("/usr/bin/clang", "", flags, "a.c", "a.i", "a.o")
+    let want: Vec<str> = [
+        "/usr/bin/clang", "-c", "-x", "cpp-output",
+        "-O2",
+        "-Xclang", "-target-feature", "-Xclang", "+avx512f",
+        "-Xclang", "-chain-includefoo.h",
+        "-Xclang", "-fsanitize=address",
+        "-Xclang=-flto=thin",
+        "-Xclang", "-target-cpu", "-Xclang", "native",
+        "-Xpreprocessor=-flto=thin",
+        "--include-prefix", "/p2/",
+        "-isysroot", "/sdk",
+        "-isysroot/sdk2",
+        "-Xclang", "-isysroot", "-Xclang", "/sdk3",
+        "-Wp,-DFOO",
+        "-Wno-unused-command-line-argument",
+        "-o", "a.o", "--", "a.i",
+    ]
+    assert argv == want
+
+    // Unpaired or incomplete wrappers for 2-arg forwarded flags (no later complete matching
+    // wrapper, such as `-Xclang -include -O2`) are left intact so an unrelated following flag is
+    // not swallowed; interleaved pairs with a later matching wrapper (such as
+    // `-Xclang -include -O2 -Xclang foo.h`) are stripped in stream order below.
+    let malformed: Vec<Vec<str>> = [
+        ["-Xclang", "-include", "-Xpreprocessor", "foo.h", "-O2"],
+        ["-Xclang", "-include", "-O2"],
+        ["-Xclang", "-include", "-O2", "-Xclang"],
+        ["-Xclang", "-include", "-Xclang"],
+        ["-Xclang", "-include", "-o", "-Xclang"],
+        ["-Xclang", "-include", "-Xlinker", "-Xclang"],
+        ["-Xclang", "-include", "-Xpreprocessor", "-Xclang"],
+        ["-Xclang", "-include", "-O2", "-Xpreprocessor", "-include", "-Wall"],
+        ["-Xclang", "-include-pch"],
+        ["-Xclang", "--imacros", "-O2"],
+        ["-Xclang", "-chain-include", "-O2"],
+        ["-Xclang", "-chain-include", "-Xpreprocessor", "foo.h"],
+        ["-Xclang=-include", "-O2"],
+        ["-Xclang=-include", "-Xpreprocessor=foo.h"],
+        ["-Xclang=-include-pch"],
+        ["-Xclang="],
+    ]
+    for case_flags in malformed {
+        let got = native_pp_compile_argv("/usr/bin/clang", "", case_flags, "a.c", "a.i", "a.o")
+        let exp: Vec<str> = ["/usr/bin/clang", "-c", "-x", "cpp-output"]
+        for tok in case_flags { exp.push(tok.clone()) }
+        exp.push("-Wno-unused-command-line-argument")
+        exp.push("-o"); exp.push("a.o"); exp.push("--"); exp.push("a.i")
+        assert got == exp
+    }
+}
+
+test "native_pp_compile_argv strips interleaved forwarded pp-only pairs in stream order" {
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        (["-Xclang", "-include", "-O2", "-Xclang", "foo.h"], ["-O2"]),
+        (["-Xclang=-include", "-Wall", "-Xclang=foo.h"], ["-Wall"]),
+        (["-Xclang", "-include", "-Wall", "-Xclang=foo.h"], ["-Wall"]),
+        (["-Xclang=-include", "-Wall", "-Xclang", "foo.h"], ["-Wall"]),
+        (["-Xclang", "-include", "-o", "-Xclang", "-Xclang", "foo.h"], ["-o", "-Xclang"]),
+        (["-Xclang", "-include", "-Xlinker", "-Xclang", "-Xclang", "foo.h"], ["-Xlinker", "-Xclang"]),
+        (["-Xclang", "-include", "-I", "-Xclang", "-Xclang", "foo.h"], []),
+        (["-Xclang", "-include", "-I", "-Xclang"], ["-Xclang", "-include"]),
+        (["-Xclang", "-include", "-Xpreprocessor", "-Xclang", "-Xclang", "foo.h"], ["-Xpreprocessor", "-Xclang"]),
+        (["-Xpreprocessor", "-D", "-O2", "-Xpreprocessor", "BAR=1"], ["-O2"]),
+        (
+            ["-Xclang", "-include", "-Xpreprocessor", "-include", "-Xclang", "foo.h", "-Xpreprocessor", "bar.h"],
+            [],
+        ),
+        (["-Xclang", "-include", "-O2", "-Xclang", "-Xclang"], ["-O2"]),
+        (["-Xclang", "-include", "-O2", "-Xclang", "-include", "-Wall"], ["-O2", "-Wall"]),
+        (
+            ["-Xclang", "-include", "-O2", "-Xclang", "-include", "-Xclang", "-DFOO", "-Wall"],
+            ["-O2", "-Wall"],
+        ),
+        (
+            ["-Xclang", "-include", "-O2", "-Xclang", "-include", "-Wall", "-Xclang", "-include"],
+            ["-O2", "-Wall", "-Xclang", "-include"],
+        ),
+    ]
+    for (case_flags, kept) in cases {
+        let got = native_pp_compile_argv("/usr/bin/clang", "", case_flags, "a.c", "a.i", "a.o")
+        let exp: Vec<str> = ["/usr/bin/clang", "-c", "-x", "cpp-output"]
+        for tok in kept { exp.push(tok.clone()) }
+        exp.push("-Wno-unused-command-line-argument")
+        exp.push("-o"); exp.push("a.o"); exp.push("--"); exp.push("a.i")
+        assert got == exp
+    }
+}
+
+test "np_memo_stat updates existing entries in place, serves hits without re-statting, and leaves absent paths uncached" {
+    provide { std.os.Libc } {
+        let dir = nn_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let cached = "$dir/cached.h"
+        nn_write(cached, "#pragma once\n")?
+        let memo = NativeProbeMemo.new()
+        let src = std.bytes.of_str("#pragma once\n#if __has_include(\"x.h\")\n#include \"../y.h\"\n#endif\n")
+        let seeded = np_memo_put(mut memo, cached, src.view_of())
+        assert seeded.mtime_sec is .None && seeded.file_id is .None
+
+        let (sec1, fid1) = np_memo_stat(mut memo, cached)?
+        {
+            let .Some(f) = memo.files.get_view_str(cached) else { return assert false }
+            assert f.digest.eq(seeded.digest)
+            assert f.ponce
+            assert f.operands.len() == seeded.operands.len()
+            assert f.dd_includes.len() == seeded.dd_includes.len()
+            assert f.mtime_sec == .Some(sec1)
+            assert f.file_id == .Some(fid1)
+        }
+
+        // Replace with a distinct inode; the memoized hit must return the cached pair without re-statting.
+        let swap = "$dir/swap.h"
+        nn_write(swap, "int v2;\n")?
+        let _ = std.os.rename(swap, cached)?
+        let .Some(st_now) = np_stat_follow(cached) else { return assert false }
+        assert st_now.file_id() != .Some(fid1)
+        let (sec2, fid2) = np_memo_stat(mut memo, cached)?
+        assert sec2 == sec1 && fid2 == fid1
+
+        // Paths absent from memo.files are statted directly without being inserted.
+        let absent = "$dir/absent.h"
+        nn_write(absent, "int a = 1;\n")?
+        let (_, afid1) = np_memo_stat(mut memo, absent)?
+        assert !memo.files.contains_str(absent)
+        let swap2 = "$dir/swap2.h"
+        nn_write(swap2, "int a = 2;\n")?
+        let _ = std.os.rename(swap2, absent)?
+        let (_, afid2) = np_memo_stat(mut memo, absent)?
+        assert afid2 != afid1
+
+        let missing = "$dir/missing.h"
+        let missing_err = try {
+            let _ = np_memo_stat(mut memo, missing)?
+            false
+        } catch {
+            blood.drive_core.IoFailed { .. } => true
+        }
+        assert missing_err
+    }
+}

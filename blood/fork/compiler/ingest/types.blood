@@ -1,0 +1,302 @@
+/// Ingest v2 core types: name-first `BindKey` (including `Impl`),
+/// structured private visibility (`VisScope`), `NameIndex`, `IndexDiff`, and
+/// `IngestDelta`. A binding's scope is `VisScope` itself, not a copy: one enum, so a
+/// store key and a binding identity can never disagree about what private means.
+namespace blood.ingest;
+
+/// Structural identity of one type as written in an `impl` head: a nominal path keeps its
+/// namespace apart from its leaf and every argument is its own key, so `a.Table` and `b.Table`,
+/// `fn(u32)` and `fn(str)`, and `Vec<(u32, str)>` differ without any rendered text.
+@derive(Eq, std.Hash, bind.Pack)
+pub enum ImplTypeKey {
+    Unit
+    /// A builtin scalar, `str` or `bool`: the same key in every namespace.
+    Prim { name: str }
+    Path { ns: str, name: str, args: Vec<ImplTypeKey> }
+    Slice { elem: ImplTypeKey }
+    Buf { elem: ImplTypeKey }
+    Array { elem: ImplTypeKey, len: u32 }
+    Tuple { items: Vec<ImplTypeKey> }
+    Fn { params: Vec<ImplTypeKey>, ret: ImplTypeKey }
+    Closure { params: Vec<ImplTypeKey>, ret: ImplTypeKey }
+    Simd { lane: str, width: u32 }
+    View { elem: ImplTypeKey }
+    /// One of the impl's own type parameters by written position (the ordinal
+    /// `std.meta.TyNode.Param` carries).
+    Param { index: u64 }
+    /// `$t` inside a quote: one key, since the generator decides the type.
+    Splice
+    /// A type id outside its file's arena, so no impl can name it.
+    Unknown
+}
+
+/// R1 uses `Impl` for a written public impl. Private impls and derive claims are
+/// `Item`s under their markers, including the declaring file for a private marker.
+@derive(Eq, std.Hash, bind.Pack)
+pub enum BindKey {
+    Item { scope: VisScope, ns: str, name: str }
+    Impl { trait_key: ImplTypeKey, head_key: ImplTypeKey }
+}
+
+/// One label in a package namespace, also used to find private siblings. A package that writes another
+/// package's namespace (`pkg/term` writing `namespace ui`) never reaches its `priv` items.
+@derive(Eq, std.Hash)
+pub struct NsShortKey { pkg: blood.PackageId, ns: str, short: str }
+
+/// Where an M1 unit came from.
+@derive(Eq)
+pub enum UnitOrigin {
+    File { path: str, digest: blood.Hash }
+    Snippet { file: str }
+}
+
+/// Source parse or summary fault with file path and span. `whole_file` is true only when parsing
+/// the unit itself aborted before its declarations could enter `NameIndex`.
+pub struct LocatedFault { path: str, span: blood.TextSpan, diags: Vec<blood.Diag>, whole_file: bool = false }
+
+/// Current binding state of one `BindKey` inside `NameIndex`: a written item and a derive claim
+/// (`surface_derive_claims`) are both bound, owned by the file that declares them. One key binds
+/// one site — every duplicate is a `DuplicateDefinition` fault before it can reach the index — so
+/// there is no conflicting-sites state to carry.
+pub struct NameEntry { lineage: Lineage, owner: UnitOrigin }
+
+/// One file claiming a private name in `(pkg, ns)`, carrying the package trust the load (or the
+/// base row it was seeded from) vouches for that file, so its realm is its own and never the
+/// caller's path's. `None` is a load with no package table: the path rule alone.
+pub struct PrivOwner { file: str, lineage: Lineage, trust: Option<blood.PackageTrust>, file_only: bool = false }
+
+/// One parsed `@deriver(..., outputs: [...])` entry retained across M1 -> R1 before name resolution.
+/// For `OutKind.Impl`, `trait_path` holds the written trait path from `impl <Trait> for <pattern>`,
+/// resolved in the trait's lexical namespace during R1.
+@derive(Eq, bind.Pack)
+pub enum M1DeriveOut {
+    Default
+    Named { kind: blood.OutKind, pattern: str, trait_path: str = "" }
+}
+
+/// Unresolved `@deriver` `outputs`, `forward_derives`, and `expand_derives` summary for one trait
+/// declaration, kept on `NameIndex.trait_outputs` so unchanged base traits preserve their
+/// declarations across `stage_mounted`.
+@derive(Eq, bind.Pack)
+pub struct TraitDeriveOutputs {
+    lex: str = ""
+    file: str = ""
+    outputs: Vec<M1DeriveOut> = []
+    forward_derives: Vec<str> = []
+    expand_derives: Vec<str> = []
+}
+
+/// In-memory `@deriver` attribute role for a live trait declaration, used by
+/// `validate_trait_expansions` so an `expand_derives` + `attrs` bundle has at least one expanded
+/// leaf declaring `attr_owner` naming it. Not serialized in `FrozenNames`: frozen bundles are
+/// checked when staged live, and a frozen leaf cannot name a live user bundle as `attr_owner`.
+@derive(Eq)
+pub enum NameIndex.TraitAttrRole {
+    BundleAttrs
+    OwnedBy { file: str, lex: str, path: str }
+}
+
+/// Pre-fold declaration descriptor retained in memory alongside `NameIndex.owner_homes` so
+/// `stage_mounted` can recompute all `owner_homes` from scratch to a fixed point whenever any
+/// `type_owner` changes.
+@derive(Eq)
+pub enum OwnerSeed {
+    Fixed { home: str }
+    Fold { lexical: str }
+    Synth { parent_lin: Lineage, primary_lin: Lineage, lexical: str, is_inline: bool }
+    SynthFold { parent_lin: Lineage, primary_lin: Lineage, lexical: str, is_inline: bool }
+}
+
+/// R1 name index: structured `BindKey` table + sibling-private table + per-file reverse keys.
+/// Every field's eviction scope is classified on `ix_drop_key_side_tables` and
+/// `ix_drop_file_side_tables` in `compiler/ingest/index.blood`.
+pub struct NameIndex {
+    frozen: FrozenNames = FrozenNames {}
+    entries: Map<BindKey, NameEntry> = Map.new<BindKey, NameEntry>()
+    privs: Map<NsShortKey, PrivOwner> = Map.new<NsShortKey, PrivOwner>()
+    by_file: Map<str, Vec<BindKey>> = Map.new<str, Vec<BindKey>>()
+    used_lineages: Set<Lineage> = Set.new<Lineage>()
+    pkgs: Vec<blood.PkgMeta> = []
+    /// Index-wide partial-restage table state; `stage_mounted` and `stage_profiled` reject `.Skip`
+    /// with `Corrupt`. Not serialized in `FrozenNames`; kept `pub` for direct `blood.drive` construction.
+    pub restage: RestageTables = .Keep
+    /// Multi-item `@deriver` trait declarations keyed by trait lineage (empty when none are declared).
+    trait_outputs: Map<Lineage, TraitDeriveOutputs> = Map.new<Lineage, TraitDeriveOutputs>()
+    /// Live `@deriver` attribute roles keyed by trait lineage. Not serialized in `FrozenNames`.
+    pub trait_attr_roles: Map<Lineage, NameIndex.TraitAttrRole> = Map.new()
+    /// Synthetic companion and forwarded-derive keys last emitted per file (empty when none exist).
+    synth_by_file: Map<str, Vec<BindKey>> = Map.new<str, Vec<BindKey>>()
+    /// Staged `Std` files whose derive claims reach a non-`Std` (or unresolved) trait, or that
+    /// stayed unstaged across a package reclassification while `trait_outputs` was empty.
+    std_external_derives: Set<str> = Set.new<str>()
+    /// In-memory reverse index of higher-precedence and resolved public names that can redirect an
+    /// untouched file's derive claim (or a `Std` bundle expansion). Not serialized in `FrozenNames`.
+    derive_shadow_pub: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    /// In-memory reverse index of higher-precedence and resolved private names (`ns.short`) that
+    /// can shadow or redirect an untouched file's derive claim (or a `Std` bundle expansion).
+    /// Reachability (package and trust) is checked against the owning file on lookup.
+    derive_shadow_priv: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    /// In-memory reverse index of dotted private names (`ns.short`) that can shadow or redirect an
+    /// untouched file's derive claim only when declared in the caller's own file (not siblings).
+    /// Not serialized in `FrozenNames`.
+    derive_shadow_own_priv: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    /// Keys recorded per file in `derive_shadow_{pub,priv,own_priv}` for O(|file|) pruning
+    /// on `RemoveFile`, last-key `RemoveKey`, and re-stage.
+    derive_shadow_by_file: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// File-and-source digests (including leading attributes) of live trait declarations and
+    /// declarations targeted by `expand_derives`, `impl`-output clauses, or `derive_shadow_*`, so
+    /// re-staging a file without editing the tracked declaration itself does not falsely trip the
+    /// partial-restage guard (even when callers arrive in a later stage). Not serialized in
+    /// `FrozenNames`.
+    expand_leaf_digests: Map<BindKey, blood.Hash> = Map.new<BindKey, blood.Hash>()
+    /// In-memory file-and-source digests of remaining live non-claim `BindKey.Item` declarations
+    /// (functions, structs, enums, services, refined aliases, intrinsic `Sig`s, etc.) that may be
+    /// targeted by a detached `@derive impl` added in a later mounted stage, kept separate from
+    /// `expand_leaf_digests` so trait/shadow leaf-digest tracking stays unchanged. Not serialized in
+    /// `FrozenNames`.
+    derive_target_digests: Map<BindKey, blood.Hash> = Map.new<BindKey, blood.Hash>()
+    /// Lineages whose declaration is a companion-owner type (`is_companion_owner_decl`, plus
+    /// synthetic `struct`/`enum` derive outputs), used to fold qualified/root companions without
+    /// relying on identifier casing. Not serialized in `FrozenNames`.
+    type_owners: Set<Lineage> = Set.new<Lineage>()
+    /// Operation names in declaration order for live `service` declarations keyed by lineage,
+    /// used to expand `{op}` in `@deriver(..., outputs: [...])`. Not serialized in `FrozenNames`.
+    service_ops: Map<Lineage, Vec<str>> = Map.new<Lineage, Vec<str>>()
+    /// Reserved member names (trait ops and enum variants) for live declarations keyed by lineage,
+    /// checked for qualified declaration collisions alongside `service_ops`. Not serialized in `FrozenNames`.
+    reserved_members: Map<Lineage, Vec<str>> = Map.new<Lineage, Vec<str>>()
+    /// Lineages whose declaration is a `test` or `prop` item, excluded from `UnboundName`
+    /// `did you mean` suggestions. Not serialized in `FrozenNames`.
+    test_lineages: Set<Lineage> = Set.new<Lineage>()
+    /// Target lineages of staged `{op}` `@deriver` claims keyed by the claiming unit's path (`""`
+    /// for pathless snippets). Keeps partial-restage invalidation scoped to affected unstaged
+    /// derives, and fails closed when a pathless snippet's `{op}` target changes ops (pathless
+    /// companions skip `synth_by_file`). Not serialized in `FrozenNames`.
+    op_derive_by_file: Map<str, Vec<Lineage>> = Map.new<str, Vec<Lineage>>()
+    /// Final projected home namespace for live `type_owners` lineages (written and synthetic
+    /// nominals), kept in memory across `stage_mounted` calls and pruned alongside `type_owners`.
+    /// Not serialized in `FrozenNames`.
+    owner_homes: Map<Lineage, str> = Map.new<Lineage, str>()
+    /// Pre-fold descriptors for live `type_owners` lineages (pruned alongside `owner_homes`).
+    /// Not serialized in `FrozenNames`.
+    owner_seeds: Map<Lineage, OwnerSeed> = Map.new<Lineage, OwnerSeed>()
+    /// Lexical namespace for live explicitly qualified `priv` `fold_companion` items so
+    /// `PrivOwner.file_only` tracks whether their enclosing owner is a visible `type_owner`
+    /// (restricting private companions to their declaring file while keeping explicitly
+    /// namespaced free privates sibling-visible). Mutually exclusive with `priv_fold_deps` per
+    /// `BindKey`; mutate only via `sv3_set_priv_fold_lex`, `sv3_set_priv_fold_deps`, and
+    /// `sv3_clear_priv_fold_track`. Not serialized in `FrozenNames`.
+    priv_fold_lex: Map<BindKey, str> = Map.new<BindKey, str>()
+    /// Parent/mirror `PrivOwner.file_only` dependencies for live private synthetic bindings
+    /// (detached non-folded companions, forwards, and expanded stubs) so `sv3_refresh_priv_file_only`
+    /// updates them when a parent or enclosing owner flips visibility. Mutually exclusive with
+    /// `priv_fold_lex` per `BindKey`; mutate only via `sv3_set_priv_fold_lex`,
+    /// `sv3_set_priv_fold_deps`, and `sv3_clear_priv_fold_track`. Not serialized in `FrozenNames`.
+    priv_fold_deps: Map<BindKey, PrivFoldDep> = Map.new<BindKey, PrivFoldDep>()
+}
+
+/// In-memory `PrivOwner.file_only` dependency for a live private synthetic binding.
+@derive(Eq)
+pub enum PrivFoldDep {
+    Detached { parent_key: Option<BindKey>, parent_lin: Lineage, file: str, lexical: str }
+    Mirror { target_key: BindKey }
+}
+
+/// Exact set of `BindKey`s whose index state changed across one `index_apply_removals` step.
+pub struct IndexDiff { changed: Vec<BindKey> = [] }
+
+/// Outcome of probing a name against `NameIndex`.
+@derive(Eq, Copy)
+pub enum ProbeHit {
+    Hit { lineage: Lineage }
+    Missing
+}
+
+/// One raw source unit handed to M1 or `IngestDelta`. `default_ns` is an ingest-only fallback
+/// namespace for standalone `blood run FILE.blood` scripts (used when a file has no leading
+/// `namespace` header); persisted checkout indexes and content digests do not encode it, so
+/// incremental checkout reuse opts out whenever any unit sets `default_ns != ""`.
+@derive(bind.Pack)
+pub struct SourceUnit { path: str, batch: str, text: str, pub default_ns: str = "" }
+
+/// One structured edit operation applied to `NameIndex` in order:
+/// `RemoveKey -> RemoveFile -> Upsert`.
+pub enum DeltaOp {
+    RemoveKey { key: BindKey }
+    RemoveFile { path: str }
+    Upsert { unit: SourceUnit }
+}
+
+/// Ordered delta of index operations over a base `NameIndex`, carrying the packages a cold
+/// load names so each binding's realm is its package's `trust`.
+pub struct IngestDelta {
+    ops: Vec<DeltaOp> = []
+    pkgs: Vec<blood.PkgMeta> = []
+}
+
+/// The package a source path belongs to, by the root `workspace.blood`'s member globs: fetched
+/// dependency `.blood/pkgs/<hash>`, one level under `pkg/` or `apps/`, else its top directory
+/// (`std`, `compiler`), else the workspace root. Unclean paths (`..`, `.`, `\`, empty segments
+/// such as `//` or leading/trailing `/`, NUL, or leading Windows drive prefixes like `C:`)
+/// receive a distinct `PackageId.unowned(path)`
+/// instead of any root's id (including `""` or `"std"`).
+/// hand: path-derived fallback until `SourceUnit` carries each file's manifest `PackageId` directly.
+pub fn package_of_path(path: str) -> blood.PackageId {
+    if !blood.path_is_clean_rel(path) { return blood.PackageId.unowned(path) }
+    let want: u64 = if path.starts_with("${blood.host.EXTERNAL_PACKAGE_PREFIX}/") { 2 }
+        else if path.starts_with("pkg/") || path.starts_with("apps/") { 1u64 }
+        else { 0u64 }
+    let cut = loop (i: u64 = 0, slashes: u64 = 0) {
+        if i >= path.len { break if slashes == 0 { 0u64 } else { path.len } }
+        if path.byte(i) != '/' { continue(i + 1, slashes) }
+        else if slashes == want { break i }
+        else { continue(i + 1, slashes + 1) }
+    }
+    blood.PackageId.of_root(path[0u64..cut])
+}
+
+/// Package owning `path`: longest-prefix `PkgMeta.root` in `pkgs`, falling back to `package_of_path`.
+pub fn pkg_id_of_path(pkgs: view Vec<blood.PkgMeta>, path: str) -> blood.PackageId {
+    let slot = dir_pkg_slot(pkgs, path)
+    if slot != 0 { pkgs[slot - 1].id } else { package_of_path(path) }
+}
+
+/// Byte index of the last `'.'` in `s`, or `s.len` when undotted.
+@inline
+@overflow(wrap)
+priv fn ing_last_dot(s: str) -> u64 {
+    let n = s.len
+    loop (i: u64 = n) {
+        if i == 0 { break n }
+        let p = i - 1
+        if s.byte(p) == '.' { break p }
+        continue(p)
+    }
+}
+
+/// Split a dotted `"ns.name"` on its last dot (`("ns", "name")`, or `("", full)` when undotted).
+pub fn ing_split_qualified(full: str) -> (str, str) {
+    let i = ing_last_dot(full)
+    if i < full.len { (full[0u64..i].clone(), full[i + 1..full.len].clone()) }
+    else { ("", full.clone()) }
+}
+
+/// File path owning `origin`.
+pub fn UnitOrigin.path(origin: UnitOrigin) -> str {
+    match origin {
+        UnitOrigin.File { path, .. } => path.clone()
+        UnitOrigin.Snippet { file } => file.clone()
+    }
+}
+
+/// Deterministic content digest of one source file's UTF-8 bytes.
+pub fn source_digest(bytes: str) -> blood.Hash { file_digest(bytes) }
+
+/// Deterministic `n`th candidate `Lineage` derived purely from `BindKey` and `n`, never from
+/// body content: the store's one lineage derivation over the packed key.
+pub fn BindKey.lineage(key: BindKey, n: u64) -> Lineage {
+    new_lineage_packed(blood.codec.pack(key), n)
+}
+
+/// Construct an empty `NameIndex`.
+pub fn NameIndex.empty() -> NameIndex { NameIndex {} }

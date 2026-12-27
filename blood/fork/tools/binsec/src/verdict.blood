@@ -1,0 +1,543 @@
+/// Fail-closed BINSEC log and TOML statistics parsing and verdict evaluation.
+namespace blood_binsec;
+
+@derive(Copy, Eq)
+pub enum CheckTriple {
+    None,
+    One { pass: u64, total: u64 },
+    Invalid,
+}
+
+pub struct Verdict {
+    pub verdict: str,
+    pub passed: bool,
+    pub time_s: str,
+    pub instructions: u64,
+    pub unique_instructions: u64,
+    pub paths: u64,
+    pub halt_paths: u64,
+    pub cf_pass: u64,
+    pub cf_total: u64,
+    pub mem_pass: u64,
+    pub mem_total: u64,
+    pub div_pass: u64,
+    pub div_total: u64,
+    pub se_pass: u64,
+    pub se_total: u64,
+    pub note: str,
+}
+
+priv fn empty_verdict(note: str) -> Verdict {
+    Verdict {
+        verdict: "error",
+        passed: false,
+        time_s: "0",
+        instructions: 0,
+        unique_instructions: 0,
+        paths: 0,
+        halt_paths: 0,
+        cf_pass: 0,
+        cf_total: 0,
+        mem_pass: 0,
+        mem_total: 0,
+        div_pass: 0,
+        div_total: 0,
+        se_pass: 0,
+        se_total: 0,
+        note: note.clone(),
+    }
+}
+
+priv fn with_note(move v: Verdict, note: str) -> Verdict {
+    let out = move v
+    out.note = note.clone()
+    out
+}
+
+priv fn strip_toml_comment(line: str) -> Option<str> {
+    let n = line.len()
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if in_dq {
+            if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == '#' {
+            return .Some(line[0..i].clone())
+        }
+    }
+    if in_dq || in_sq || esc { return .None }
+    .Some(line.clone())
+}
+
+priv fn find_eq_outside_quotes(line: str) -> Option<u64> {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if esc { esc = false; continue }
+        if in_dq {
+            if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == '=' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn normalize_toml_segment(raw: str) -> Option<str> {
+    if raw.len() == 0 { return .None }
+    if raw.byte(0) == '"' {
+        if raw.len() < 2 || raw.byte(raw.len() - 1) != '"' { return .None }
+        let inner = raw[1..raw.len() - 1].clone()
+        if inner.contains("\\") || inner.contains("\"") { return .None }
+        return .Some(inner)
+    }
+    if raw.byte(0) == '\'' {
+        if raw.len() < 2 || raw.byte(raw.len() - 1) != '\'' { return .None }
+        let inner = raw[1..raw.len() - 1].clone()
+        if inner.contains("'") { return .None }
+        return .Some(inner)
+    }
+    // TOML 1.0 bare key: `[A-Za-z0-9_-]+`.
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if !is_word_byte(b) && b != '-' { return .None }
+    }
+    .Some(raw.clone())
+}
+
+priv fn normalize_toml_path(raw: str) -> Option<str> {
+    let inner = trim_ascii(raw)
+    if inner.len() == 0 { return .None }
+    let canon = ""
+    let start = 0u64
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    let n = inner.len()
+    for i in 0u64..=n {
+        let at_end = i == n
+        let is_dot = false
+        if !at_end {
+            let b = inner.byte(i)
+            if esc {
+                esc = false
+            } else if in_dq {
+                if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+            } else if b == '"' {
+                in_dq = true
+            } else if b == '\'' {
+                in_sq = true
+            } else if b == '.' {
+                is_dot = true
+            }
+        }
+        if at_end || is_dot {
+            if in_dq || in_sq || esc { return .None }
+            let seg_raw = trim_ascii(inner[start..i].clone())
+            let seg = normalize_toml_segment(seg_raw) ?? return .None
+            canon.push("${seg.len()}:$seg|")
+            start = i + 1
+        }
+    }
+    .Some(canon)
+}
+
+priv fn normalize_toml_section(raw: str) -> Option<str> {
+    let t = trim_ascii(raw)
+    if t.len() < 3 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' { return .None }
+    if t.starts_with("[[") || t.ends_with("]]") { return .None }
+    normalize_toml_path(t[1..t.len() - 1].clone())
+}
+
+/// Reads a single unique `key = value` inside a unique `[section]` header from a TOML file.
+/// Normalizes indented headers, dotted/quoted key and section segments, and trailing `#` comments
+/// outside strings; enforces TOML 1.0 bare-key characters and detects duplicates across both
+/// `[section.sub]` headers and dotted `sub.key = ...` assignments.
+pub fn toml_get(toml: str, want_sec: str, want_key: str) -> Option<str> {
+    let want_norm = normalize_toml_section(want_sec) ?? return .None
+    let want_key_norm = normalize_toml_segment(want_key) ?? return .None
+    let want_full = std.text.concat(want_norm, "${want_key_norm.len()}:$want_key_norm|")
+    let sec_norm = ""
+    let sec_hits = 0u64
+    let key_hits = 0u64
+    let val = ""
+    for raw in std.text.lines(toml) {
+        let stripped = strip_toml_comment(raw) ?? return .None
+        let line = trim_ascii(stripped)
+        if line.len() == 0 { continue }
+        if line.byte(0) == '[' {
+            if !line.ends_with("]") { return .None }
+            let norm = normalize_toml_section(line) ?? return .None
+            sec_norm = norm
+            if sec_norm == want_norm { sec_hits += 1 }
+            continue
+        }
+        let eq = find_eq_outside_quotes(line) ?? return .None
+        let k_norm = normalize_toml_path(line[0..eq].clone()) ?? return .None
+        let full = std.text.concat(sec_norm, k_norm)
+        if full == want_full {
+            val = trim_ascii(line[eq + 1..line.len()].clone())
+            key_hits += 1
+        }
+    }
+    if sec_hits == 1 && key_hits == 1 { .Some(val) } else { .None }
+}
+
+pub fn is_empty_toml_array(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' { return false }
+    trim_ascii(s[1..s.len() - 1].clone()).len() == 0
+}
+
+pub fn is_hex_toml_array(s: str) -> bool {
+    if is_empty_toml_array(s) { return true }
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' { return false }
+    let inner = s[1..s.len() - 1].clone()
+    let parts = inner.split(",")
+    let count = 0u64
+    for idx in 0u64..parts.len() {
+        let item = trim_ascii(parts[idx].clone())
+        if item.len() == 0 {
+            if idx + 1 == parts.len() && count > 0 { return true }
+            return false
+        }
+        if item.len() < 5 || item.byte(0) != '"' || item.byte(item.len() - 1) != '"' {
+            return false
+        }
+        let unquoted = item[1..item.len() - 1].clone()
+        if !unquoted.starts_with("0x") || !is_hex(unquoted[2..unquoted.len()].clone()) {
+            return false
+        }
+        count += 1
+    }
+    count > 0
+}
+
+pub fn parse_check_triple(log: str, label: str) -> CheckTriple {
+    let prefix = "[checkct:info] "
+    let suffix = " $label checks pass"
+    let cnt = 0u64
+    let ok = 0u64
+    let pass_val = 0u64
+    let total_val = 0u64
+    for line in std.text.lines(log) {
+        if !line.starts_with(prefix) || !line.ends_with(" checks pass") { continue }
+        if !line.ends_with(suffix) { continue }
+        cnt += 1
+        let min_len = prefix.len() + suffix.len()
+        if line.len() <= min_len { continue }
+        let mid = line[prefix.len()..line.len() - suffix.len()].clone()
+        let slash = std.text.find(mid, " / ") ?? continue
+        let p_s = mid[0..slash].clone()
+        let t_s = mid[slash + 3..mid.len()].clone()
+        if parse_canon_u64(p_s) is .Some(p) {
+            if parse_canon_u64(t_s) is .Some(t) {
+                if p <= t {
+                    pass_val = p
+                    total_val = t
+                    ok += 1
+                }
+            }
+        }
+    }
+    if cnt == 1 && ok == 1 {
+        .One { pass: pass_val, total: total_val }
+    } else if cnt == 0 {
+        .None
+    } else {
+        .Invalid
+    }
+}
+
+priv fn has_fatal_diag(log: str) -> bool {
+    for line in std.text.lines(log) {
+        if line.starts_with("[sse:fatal]") ||
+           line.starts_with("[smt:fatal]") ||
+           line.starts_with("[checkct:fatal]") ||
+           line.starts_with("[kernel:fatal]") ||
+           line.starts_with("Fatal error:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_program_status(log: str) -> (str, str) fails { DriverError } {
+    let any_cnt = 0u64
+    let ok_cnt = 0u64
+    let verdict = ""
+    let elapsed = ""
+    let pfx = "[checkct:result] Program status is : "
+    for line in std.text.lines(log) {
+        if !line.contains("Program status is :") { continue }
+        any_cnt += 1
+        if !line.starts_with(pfx) || !line.ends_with(")") { continue }
+        let rest = line[pfx.len()..line.len() - 1].clone()
+        let lparen = std.text.find(rest, " (") ?? continue
+        let v = rest[0..lparen].clone()
+        let t = rest[lparen + 2..rest.len()].clone()
+        if (v == "secure" || v == "insecure" || v == "unknown") && is_canon_decimal(t) {
+            verdict = v
+            elapsed = t
+            ok_cnt += 1
+        }
+    }
+    if any_cnt != 1 || ok_cnt != 1 {
+        fail .Runtime { message: "expected 1 valid Program status line (any=$any_cnt ok=$ok_cnt)" }
+    }
+    (verdict, elapsed)
+}
+
+priv fn toml_u64(toml: str, sec: str, key: str) -> Option<u64> {
+    let raw = toml_get(toml, sec, key) ?? return .None
+    parse_canon_u64(raw)
+}
+
+pub fn feature_enabled(features: str, name: str) -> bool {
+    for part in features.split(",") {
+        if part == name { return true }
+    }
+    false
+}
+
+priv fn expect_triple(tr: CheckTriple, enabled: bool) -> Option<(u64, u64)> {
+    if enabled {
+        match tr {
+            .One { pass, total } => .Some((pass, total)),
+            _ => .None,
+        }
+    } else {
+        match tr {
+            .None => .Some((0u64, 0u64)),
+            _ => .None,
+        }
+    }
+}
+
+priv fn line_has_prefixed_hex_at(s: str, after_prefix: str) -> Option<str> {
+    if !s.starts_with(after_prefix) { return .None }
+    let rest = s[after_prefix.len()..s.len()].clone()
+    let sp = std.text.find(rest, " ") ?? rest.len()
+    let tok = rest[0..sp].clone()
+    if !tok.starts_with("0x") || !is_hex(tok[2..tok.len()].clone()) { return .None }
+    .Some(rest[sp..rest.len()].clone())
+}
+
+priv fn has_any_leak_line(log: str) -> bool {
+    for line in std.text.lines(log) {
+        if line_has_prefixed_hex_at(line, "[checkct:result] Instruction ") is .Some(tail) {
+            if tail.starts_with(" has ") && tail.contains(" leak") { return true }
+        }
+        if line.starts_with("[checkct:result] Secret-erasure check failure") { return true }
+    }
+    false
+}
+
+priv fn has_instr_leak_kind(log: str, phrase: str) -> bool {
+    let want = " has $phrase leak"
+    for line in std.text.lines(log) {
+        if line_has_prefixed_hex_at(line, "[checkct:result] Instruction ") is .Some(tail) {
+            if tail.starts_with(want) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_erasure_failure_line(log: str) -> bool {
+    for line in std.text.lines(log) {
+        if line_has_prefixed_hex_at(line, "[checkct:result] Secret-erasure check failure @ ") is .Some {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates a single BINSEC run against `target` invariants.
+pub fn evaluate_verdict(
+    t: Target,
+    features: str,
+    exit_code: Option<u8>,
+    exit_desc: str,
+    log: str,
+    toml: str,
+) -> Verdict {
+    match exit_code {
+        .Some(0u8) => (),
+        _ => return empty_verdict(exit_desc),
+    }
+    if has_fatal_diag(log) {
+        return empty_verdict("fatal diagnostic in log")
+    }
+    if toml.len() == 0 {
+        return empty_verdict("missing or empty stats toml")
+    }
+    let (verdict_s, elapsed_s) = try {
+        parse_program_status(log)?
+    } catch {
+        DriverError.Runtime { message } => return empty_verdict(message),
+        DriverError.Usage { message } => return empty_verdict(message),
+    }
+
+    let out = Verdict {
+        verdict: verdict_s.clone(),
+        passed: false,
+        time_s: elapsed_s,
+        instructions: 0,
+        unique_instructions: 0,
+        paths: 0,
+        halt_paths: 0,
+        cf_pass: 0,
+        cf_total: 0,
+        mem_pass: 0,
+        mem_total: 0,
+        div_pass: 0,
+        div_total: 0,
+        se_pass: 0,
+        se_total: 0,
+        note: "",
+    }
+
+    let insns = toml_u64(toml, "[Exploration]", "instructions") ?? return with_note(move out, "malformed stats toml")
+    let unique = toml_u64(toml, "[Exploration]", "unique_insts") ?? return with_note(move out, "malformed stats toml")
+    let pending = toml_u64(toml, "[Exploration.paths]", "pending") ?? return with_note(move out, "malformed stats toml")
+    let paths = toml_u64(toml, "[Exploration.paths]", "total") ?? return with_note(move out, "malformed stats toml")
+    let assert_fail = toml_u64(toml, "[Exploration.paths.completed]", "assertion_failure") ?? return with_note(move out, "malformed stats toml")
+    let cut = toml_u64(toml, "[Exploration.paths.completed]", "cut") ?? return with_note(move out, "malformed stats toml")
+    let halt = toml_u64(toml, "[Exploration.paths.completed]", "halt") ?? return with_note(move out, "malformed stats toml")
+    let unsat = toml_u64(toml, "[Exploration.paths.completed]", "unsatisfiable_assumption") ?? return with_note(move out, "malformed stats toml")
+    let enum_lim = toml_u64(toml, "[Exploration.paths.discontinued]", "enumeration_limit") ?? return with_note(move out, "malformed stats toml")
+    let err_cnt = toml_u64(toml, "[Exploration.paths.discontinued]", "error") ?? return with_note(move out, "malformed stats toml")
+    let max_d = toml_u64(toml, "[Exploration.paths.discontinued]", "max_depth") ?? return with_note(move out, "malformed stats toml")
+    let non_exec = toml_u64(toml, "[Exploration.paths.discontinued]", "non_executable_code") ?? return with_note(move out, "malformed stats toml")
+    let unres = toml_u64(toml, "[Exploration.paths.discontinued]", "unresolved_formula") ?? return with_note(move out, "malformed stats toml")
+    let t_insec = toml_get(toml, "[\"CT report\".\"Instructions status\"]", "insecure") ?? ""
+    let t_unk = toml_get(toml, "[\"CT report\".\"Instructions status\"]", "unknown") ?? ""
+
+    out.instructions = insns
+    out.unique_instructions = unique
+    out.paths = paths
+    out.halt_paths = halt
+
+    if insns < 1 || unique < 1 {
+        return with_note(move out, "vacuous run (0 instructions)")
+    }
+    if pending != 0 {
+        return with_note(move out, "incomplete: pending=$pending (timeout)")
+    }
+    if assert_fail != 0 {
+        return with_note(move out, "trap or failed assertion (count=$assert_fail)")
+    }
+    if cut != 0 {
+        return with_note(move out, "unexpected cut paths=$cut")
+    }
+    if unsat != 0 {
+        return with_note(move out, "unsatisfiable assumption=$unsat")
+    }
+    if enum_lim != 0 || err_cnt != 0 || max_d != 0 || non_exec != 0 || unres != 0 {
+        return with_note(move out, "discontinued paths (enum=$enum_lim err=$err_cnt depth=$max_d noexec=$non_exec unres=$unres)")
+    }
+    if halt < 1 || paths != halt {
+        return with_note(move out, "unaccounted paths (total=$paths halt=$halt)")
+    }
+    if !is_empty_toml_array(t_unk) {
+        return with_note(move out, "malformed or non-empty unknown set in toml")
+    }
+    if !is_hex_toml_array(t_insec) {
+        return with_note(move out, "malformed insecure set in toml")
+    }
+
+    let cf_on = feature_enabled(features, "control-flow")
+    let mem_on = feature_enabled(features, "memory-access")
+    let div_on = feature_enabled(features, "dividend") || feature_enabled(features, "divisor")
+    let bad_sum = "missing, duplicate, or malformed checkct summary lines"
+
+    let (cf_p, cf_t) = expect_triple(parse_check_triple(log, "control flow"), cf_on) ?? return with_note(move out, bad_sum)
+    let (mem_p, mem_t) = expect_triple(parse_check_triple(log, "memory access"), mem_on) ?? return with_note(move out, bad_sum)
+    let (div_p, div_t) = expect_triple(parse_check_triple(log, "division"), div_on) ?? return with_note(move out, bad_sum)
+    let (se_p, se_t) = expect_triple(parse_check_triple(log, "secret erasure"), t.expect_erasure) ?? return with_note(move out, bad_sum)
+
+    out.cf_pass = cf_p
+    out.cf_total = cf_t
+    out.mem_pass = mem_p
+    out.mem_total = mem_t
+    out.div_pass = div_p
+    out.div_total = div_t
+    out.se_pass = se_p
+    out.se_total = se_t
+
+    match t.expected {
+        .Secure => {
+            if verdict_s != "secure" {
+                out.note = "expected secure, got $verdict_s"
+            } else if !is_empty_toml_array(t_insec) {
+                out.note = "non-empty insecure set in toml"
+            } else if cf_p != cf_t || mem_p != mem_t || div_p != div_t {
+                out.note = "check failure count mismatch"
+            } else if has_any_leak_line(log) {
+                out.note = "leak line present despite secure status"
+            } else if t.expect_erasure && (se_t < 1 || se_p != se_t) {
+                out.note = "secret erasure check did not pass ($se_p/$se_t)"
+            } else {
+                out.passed = true
+            }
+        },
+        .Insecure => {
+            if verdict_s != "insecure" {
+                out.note = "negative control failed: expected insecure, got $verdict_s"
+            } else {
+                match t.expect_leak {
+                    .ControlFlow => {
+                        if !has_instr_leak_kind(log, "control flow") || cf_p >= cf_t || is_empty_toml_array(t_insec) {
+                            out.note = "negative control missing control-flow leak report"
+                        } else {
+                            out.passed = true
+                        }
+                    },
+                    .MemoryAccess => {
+                        if !has_instr_leak_kind(log, "memory access") || mem_p >= mem_t || is_empty_toml_array(t_insec) {
+                            out.note = "negative control missing memory-access leak report"
+                        } else {
+                            out.passed = true
+                        }
+                    },
+                    .SecretErasure => {
+                        if !has_erasure_failure_line(log) || se_t < 1 || se_p >= se_t {
+                            out.note = "negative control missing secret-erasure failure"
+                        } else {
+                            out.passed = true
+                        }
+                    },
+                    .None => {
+                        out.note = "negative control missing expected leak kind"
+                    },
+                }
+            }
+        },
+    }
+    out
+}

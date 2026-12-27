@@ -1,0 +1,79 @@
+/// w5: the shape of a sharded server. `shards` long-lived workers each block on their own
+/// request channel, one client task sends bursts and collects replies, and the calling thread
+/// parks as the supervisor until the last burst or the watchdog.
+namespace bench.sched;
+
+const W5_BURSTS: u64 = 40
+const W5_BURST: u64 = 64
+const W5_IDLE_NS: u64 = 1_000_000
+const W5_STEPS: u64 = 1024
+const W5_CAP: u64 = 64
+const W5_WATCHDOG_NS: u64 = 2_000_000_000
+
+/// A request is `{ id, send time }`; its reply is `{ result, send time }`.
+@derive(Copy)
+struct Msg { a: u64, b: u64 }
+
+struct ClientOut { tally: Tally, lat: Vec<u64>, busy_ns: u64 }
+
+fn w5_shard(req: std.sync.Channel<Msg>, resp: std.sync.Channel<Msg>) {
+    loop {
+        let m = req.recv() ?? break
+        let _ = resp.send(Msg { a: spin(m.a + 1, W5_STEPS), b: m.b })
+    }
+}
+
+fn w5_client(reqs: Vec<std.sync.Channel<Msg>>, resp: std.sync.Channel<Msg>, served: std.sync.Atomic<u64>, done: std.sync.WaitFlag) -> ClientOut needs { std.sys.Clock } {
+    let shards = reqs.len()
+    let lat: Vec<u64> = Vec.with_capacity(W5_BURSTS * W5_BURST)
+    let tally = Tally { sum: 0, xor: 0, count: 0 }
+    let busy_ns: u64 = 0
+    for burst in 0..W5_BURSTS {
+        let begin = std.perf.now_ns()
+        for k in 0..W5_BURST {
+            let id = burst * W5_BURST + k
+            let _ = reqs[id % shards].send(Msg { a: id, b: std.perf.now_ns() })
+        }
+        for _ in 0..W5_BURST {
+            let m = resp.recv() ?? Msg { a: 0, b: 0 }
+            lat.push(std.perf.now_ns() - m.b)
+            tally = tally.add(m.a)
+            let _ = served.fetch_add(1, .Relaxed)
+        }
+        busy_ns += std.perf.now_ns() - begin
+        std.sys.Clock.sleep(std.time.nanos(W5_IDLE_NS))
+    }
+    for i in 0..shards { reqs[i].close() }
+    done.notify_all()
+    ClientOut { tally, lat, busy_ns }
+}
+
+pub fn w5_server_shards(shards: u64, head: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Process, CpuClock } {
+    let reqs: Vec<std.sync.Channel<Msg>> = Vec.with_capacity(shards)
+    for _ in 0..shards { reqs.push_linear(std.sync.Channel.new<Msg>(W5_CAP)) }
+    let resp = std.sync.Channel.new<Msg>(W5_CAP)
+    let served = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.WaitFlag.new()
+    let mark = Mark.begin()
+    let (out, took) = scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(shards)
+        for i in 0..shards {
+            let job: std.tasks.Task<(), std.tasks.NoError> = fork { w5_shard(reqs[i], resp) }
+            workers.push_linear(move job)
+        }
+        let client: std.tasks.Task<ClientOut, std.tasks.NoError> = fork { w5_client(reqs, resp, served, done) }
+        // The supervisor parks outside the scheduler, as a server's main thread does.
+        if !done.wait_timeout(W5_WATCHDOG_NS) {
+            emit("$head width=${std.tasks.Tasks.width()} shards=$shards status=TIMEOUT served=${served.load(.Relaxed)} elapsed_ns=${std.perf.now_ns() - mark.wall} checksum=0")
+            std.sys.Process.exit(3)
+        }
+        let took = mark.end()
+        for job in move workers { let _ = std.tasks.Task.join(move job) }
+        (client.join_ok(), took)
+    }
+    for ch in move reqs { ch.release() }
+    resp.release()
+    let lat = out.lat
+    lat.sort()
+    "shards=$shards status=OK served=${out.tally.count} ${took.fields()} busy_ns=${out.busy_ns} p50_ns=${pct(lat, 50)} p99_ns=${pct(lat, 99)} checksum=${out.tally.checksum()}"
+}

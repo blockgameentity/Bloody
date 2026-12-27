@@ -1,0 +1,634 @@
+/// Headerless 24-byte `buf<T>` operations: `{ ptr data, i64 len, i64 cap }`.
+/// Every owned buffer is uniquely owned; `cap == 0` marks empty or static `.rodata` constants.
+namespace compiler;
+
+/// The copy-on-write glue for `ty` and this op's allocation site: the cold copy calls
+/// `@__blood_buf_cow_<tag>(ptr, i64, i64, ptr site)` directly, with no per-site wrapper.
+pub fn buf_cow_at(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32) -> (str, str) fails { BodyGap } {
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty)
+    let tag = memo_glue_tag(m, memo, id, ty)?
+    ("@__blood_buf_cow_$tag", emitter_alloc_site(mut fe))
+}
+
+/// Handle loads and element stores carry no `!alias.scope` / `!noalias` split: scoped noalias holds
+/// for every pair of tagged accesses in a function whenever they run, and the runtime's free lists
+/// hand a freed scalar block back as a block of handles, so once `buf_block` and `buf_free_bytes`
+/// inline LLVM could move an element store past the handle load that reads the reused address.
+pub fn buf_handle_load(mut out: str, fe: FnEmitter, tag: str, p: str) -> (str, str, str) {
+    let ty = handle_ty()
+    inst_ir3(mut out, fe, "  %~0_hv = load ~1, ptr ~2, align 8", tag, ty, p)
+    inst_ir2(mut out, fe, "  %~0_h = extractvalue ~1 %~0_hv, 0", tag, ty)
+    inst_ir2(mut out, fe, "  %~0_l = extractvalue ~1 %~0_hv, 1", tag, ty)
+    inst_ir2(mut out, fe, "  %~0_c = extractvalue ~1 %~0_hv, 2", tag, ty)
+    ("%${tag}_h", "%${tag}_l", "%${tag}_c")
+}
+
+/// States that a live initialized `buf<T>` handle's length lies strictly below `CAP_LIMIT` (2^48),
+/// matching `vb_len_of`, the capacity-word niche (`cap_niche(memo, CAP_LIMIT)`), and
+/// `push_buf_slice`'s existing `len == 0 || ptr != null` assume. Every producer and mutator
+/// preserves `len <= cap < CAP_LIMIT` (including ZSTs and 32-bit targets): `BufNew` (`0`),
+/// `BufFilled` (`buf_alloc_spanned` traps on `>= BUF_CAP_LIMIT`), `RtBufFromParts`
+/// (`emit_rt_buf_from_parts` traps on `len > cap`, `cap == 0 && data != 0`, or `cap >= CAP_LIMIT`),
+/// static baked `BirConstNode.Array` literals (`ir/consts.blood`), `BufPush` (`buf_grow_val` /
+/// `buf_grow_val_aligned` trap on `len >= BUF_CAP_LIMIT - 1`), `BufGrowU8` (`buf_regrow_u8_val*`
+/// via `buf_alloc_spanned` and `< 2^32` reallocs), `BufCopyBytes` (`at + count <= ext`),
+/// `buf_copy_val_aligned`, `BufPop`/`BufTruncate`/`BufDropFrom` (monotone non-increasing), comptime wire
+/// decode (`compiler/comptime/wire.blood`), and the BIR VM (`heap_rt_take_buf`). `@export` rejects
+/// `buf<T>`, `CCall` cannot pass/return raw `buf<T>`, `Bitcast` is scalar-only, and
+/// `agg_union_own_fields_plain` (`compiler/check/stage.blood`) forbids `buf<T>` in
+/// `@repr(C, union)` in Blood source; thin `view buf<T>` and `inout buf<T>` parameters inherit the
+/// invariant from their live initialized Blood referent/caller. The hand-written FFI out-sink
+/// helpers (`blood_bytes_extend`/`blood_vec_extend`, clamping to `CAP_LIMIT - 1`) exist only in
+/// `llvm_unit_rt_tests.blood` and are not emitted in production builds; `extern` C callees receiving
+/// writable `Bytes`/`Vec` struct pointers (via `CParam.StructPtr`) must uphold
+/// `len <= cap < CAP_LIMIT`, or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers
+/// (production `CCall` epilogues check only appended `StringPool` UTF-8 in
+/// `c_validate_strpools`, not buffer capacities).
+///
+/// Attached as `!range` + `!noundef` metadata on verified-live scalar `i64` length loads (never
+/// inside `buf_handle_load` itself, cleanup ops such as `BufDropFrom`, or FFI marshaling), gated
+/// on an initialized root slot (`SlotState.Init`), a non-union-projected / non-union-slice place,
+/// and a resolved `BirTypeNode.Buf` referent so LLVM can fold checked arithmetic on indices bounded
+/// by `len` (e.g. `j += i`, `2 * root + 1`) without treating the load as possibly `undef`/`poison`
+/// (matching `push_bool_load` and `enum_tag_range_md`; capacity and pointer loads stay untagged).
+/// Using `!range` instead of `icmp ult` + `@llvm.assume` avoids `PredicateInfo` `ssa.copy`
+/// widening in `IPSCCPPass` (which otherwise turns constant promoted lengths such as `256` into
+/// `range(0, CAP_LIMIT)` at internal call sites) and shrinks IR.
+priv fn buf_len_range_md(fe: FnEmitter, m: BirModule, place: BirPlace, ty: u32) -> str {
+    let root = place.root.to_u64()
+    if root >= fe.states.len() || !(fe.states[root] is SlotState.Init) { return "" }
+    if place_has_union_field(place) || place_targets_union_slice(fe, place) { return "" }
+    if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is BirTypeNode.Buf) { return "" }
+    ", !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}"
+}
+
+priv fn buf_handle_load_ranged(mut out: str, fe: FnEmitter, tag: str, p: str, range_md: str, need_cap: bool) -> (str, str, str) {
+    let ty = handle_ty()
+    inst_ir2(mut out, fe, "  %~0_h = load ptr, ptr ~1, align 8", tag, p)
+    inst_ir3(mut out, fe, "  %~0_lp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", tag, ty, p)
+    inst_ir2(mut out, fe, "  %~0_l = load i64, ptr %~0_lp, align 8~1", tag, range_md)
+    let cap: str = if need_cap {
+        inst_ir3(mut out, fe, "  %~0_cp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", tag, ty, p)
+        inst_ir1(mut out, fe, "  %~0_c = load i64, ptr %~0_cp, align 8", tag)
+        "%${tag}_c"
+    } else { "" }
+    ("%${tag}_h", "%${tag}_l", cap)
+}
+
+/// Whether `walk_place` reached a buffer handle for a read (which may substitute a staged
+/// `.rodata` constant global for `%slot_*`) or a write (which always keeps `%slot_*`).
+@derive(Copy)
+priv enum BufHandleAccess { Read, Write }
+
+/// Whether `place` names an initialized `buf<T>` handle directly inside this function's own stack
+/// `alloca` (`%slot_*`, never `%__sret`, `%arg_*`, a thin `view` dereference, a staged `.rodata`
+/// const global, a union projection, a `Deref`/`Index` into caller/heap memory, or a recursive
+/// heap-cell `Variant` projection whose payload sits behind a heap cell pointer). A stack `alloca`
+/// is its own LLVM allocated object, provably disjoint from every heap block (even when small
+/// blocks share a slab) and from every non-empty static `.rodata` global.
+priv fn buf_stack_handle(c: FnCtx, fe: FnEmitter, m: BirModule, place: BirPlace, raw_ty: u32, access: BufHandleAccess) -> bool {
+    if !place_is_stack_handle(m, c.f, fe, place) { return false }
+    let root = place.root.to_u64()
+    if root >= fe.states.len() || !(fe.states[root] is SlotState.Init) { return false }
+    if access is BufHandleAccess.Read && staged_def(c, place.root) is Option.Some { return false }
+    raw_ty.to_u64() < m.types.len() && m.types[raw_ty.to_u64()] is BirTypeNode.Buf
+}
+
+/// States that a live, non-null `buf<T>` backing pointer `data` (a `cap > 0` heap block or a
+/// non-empty static `.rodata` global) points into a distinct LLVM allocated object from the
+/// stack-rooted handle slot `slot`. Callers must emit this only where `data` is already known to
+/// name a live allocated object — never on empty `{ null, 0, 0 }` handles, `undef`, or dangling
+/// pointers, and never inside `buf_handle_load` or cleanup ops.
+priv fn assume_buf_separate_storage(mut out: str, fe: FnEmitter, data: str, slot: str) {
+    inst_ir2(mut out, fe, "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr ~0, ptr ~1) ]", data, slot)
+}
+
+priv struct BufHandleSpec { tag: view str, p: view str, ptr: view str, len: view str, cap: view str }
+
+pub fn buf_handle_store(mut out: str, fe: FnEmitter, spec: BufHandleSpec) {
+    let ty = handle_ty()
+    if fe.ptr_width is PtrWidth.B32 { push_ir_store(mut out, fe, "i64", "0", spec.p, 8) }
+    inst_ir3(mut out, fe, "  ~0_v0 = insertvalue ~1 poison, ptr ~2, 0", spec.tag, ty, spec.ptr)
+    inst_ir3(mut out, fe, "  ~0_v1 = insertvalue ~1 ~0_v0, i64 ~2, 1", spec.tag, ty, spec.len)
+    inst_ir3(mut out, fe, "  ~0_v2 = insertvalue ~1 ~0_v1, i64 ~2, 2", spec.tag, ty, spec.cap)
+    inst_ir3(mut out, fe, "  store ~0 ~1_v2, ptr ~2, align 8", ty, spec.tag, spec.p)
+}
+
+/// Borrowed IR names and allocation metadata for [[buf_cow_copy]].
+priv struct BufCowSpec { priv tag: view str, priv p: view str, priv ptr: view str, priv len: view str, priv cap: view str, priv sym: view str, priv site: view str }
+
+/// Copies a place's static (`cap == 0`) block onto the heap through one shared, lifetime-scoped
+/// 24-byte entry-block handle temp per function: the place's own address never reaches the
+/// runtime call, so its `{ ptr, len, cap }` stays register-promoted, and functions with many
+/// `buf_cow` sites reuse a single stack slot. Answers the copied data.
+priv fn buf_cow_copy(mut out: str, mut fe: FnEmitter, spec: BufCowSpec) -> str {
+    let BufCowSpec { tag, p, ptr, len, cap, sym, site } = spec
+    let ht = handle_ty()
+    let tmp = "%buf_cow_tmp"
+    if !fe.has_buf_cow_tmp {
+        fe.has_buf_cow_tmp = true
+        c_push_entry_alloca(mut fe, tmp, ht, 8)
+        push_lifetime_decls(mut fe.traps.sites)
+    }
+    inst_ir1(mut out, fe, "  call void @llvm.lifetime.start.p0(i64 24, ptr ~0)", tmp)
+    let ci_tag = "%${tag}ci"
+    buf_handle_store(mut out, fe, BufHandleSpec { tag: ci_tag, p: tmp, ptr, len, cap })
+    // Keep the call without `cold`: `~T` weights dynamic guards cold, whereas `cold` spreads to
+    // callers when `cap == 0` is proved taken (matching buffer grows and #3485).
+    inst_ir4(
+        mut out, fe,
+        "  %~0cc = call ptr ~1(ptr nonnull nocapture %buf_cow_tmp, i64 ~2, i64 ~2, ptr ~3)",
+        tag, sym, len, site,
+    )
+    inst_ir3(mut out, fe, "  %~0cv = load ~1, ptr ~2, align 8", tag, ht, tmp)
+    inst_ir1(mut out, fe, "  call void @llvm.lifetime.end.p0(i64 24, ptr ~0)", tmp)
+    inst_ir2(mut out, fe, "  %~0cd = extractvalue ~1 %~0cv, 0", tag, ht)
+    if fe.ptr_width is PtrWidth.B32 { push_ir_store(mut out, fe, "i64", "0", p, 8) }
+    inst_ir3(mut out, fe, "  store ~0 %~1cv, ptr ~2, align 8", ht, tag, p)
+    "%${tag}cd"
+}
+
+/// Copies a static `.rodata` constant buffer (`cap == 0`) onto the heap before mutating it.
+/// Owned heap buffers (`cap > 0`) pass straight through with zero header loads.
+pub fn buf_static_guard(mut out: str, mut fe: FnEmitter, tag: str, n: u64, p: str, ptr: str, len: str, cap: str, sym: str, site: str, pred: str, join: str, own_block: bool) -> str {
+    let nid = ir_id("", n)
+    inst_ir3(mut out, fe, "  %~0sh_~1 = icmp eq i64 ~2, 0", tag, nid, cap)
+    if own_block {
+        push_ir_br(mut out, fe, pred)
+        push_ir_label(mut out, pred)
+    }
+    inst_ir3(mut out, fe, "  br i1 %~0sh_~1, label %~0_cow_~1, label %~2~T", tag, nid, join)
+    out.push(tag); push_ir_label_id(mut out, "_cow_", n)
+    let cow_tag: str = "${tag}c_$n"
+    let copy = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, cap, sym, site })
+    push_ir_br(mut out, fe, join)
+    push_ir_label(mut out, join)
+    emit_ir4(mut out, fe, "  %~0wh_~n = phi ptr [ ~1, %~2 ], [ ~3, %~0_cow_~n ]\n", n, tag, ptr, pred, copy)
+    "%${tag}wh_$n"
+}
+
+pub fn buf_write_item(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, tag: str, n: u64, ptr: str, elem: u32, idx: str, release: bool) fails { BodyGap } {
+    let ty = body_reg_ty(c, elem)
+    let ep: str = "%bswep${tag}_$n";
+    emit_unsigned_gep(mut out, fe, ep, "%bswepi${tag}_$n", mem_ty(m, mut memo, ty), ptr, idx)
+    if release && owns_buf(m, ty, mut memo.abi) {
+        let move_it = moving(fe, c, m, mut memo.abi, elem)
+        replace_value(mut out, mut fe, c, m, mut memo, ty, elem, ep, ReplaceOld.Drop, if move_it { ReplaceSrc.Move } else { ReplaceSrc.Clone })?
+    } else if (m.types[ty.to_u64()] is BirTypeNode.Scalar || m.types[ty.to_u64()] is BirTypeNode.Bool) && !uses_reg_cell(m, mut memo.abi, ty) {
+        let sa = type_size_align(m, mut memo.abi, ty)
+        push_scalar_store(mut out, fe, llvm_ty(m, mut memo, ty), reg_ssa(fe, elem), ep, sa.align, "%bswz${tag}_$n")
+        finish_copy(mut out, mut fe, c, m, mut memo, elem, ep, CopyMode.Move)?
+    } else { init_value(mut out, mut fe, c, m, mut memo, elem, ep, CopyMode.Move)? }
+}
+
+priv fn emit_buf_slice_bounds(mut out: str, mut fe: FnEmitter, n: u64, bounds: Bounds, lo: str, hi: str, limit: str) {
+    if bounds is Bounds.Proved { return }
+    let nid = ir_id("", n)
+    inst_ir3(mut out, fe, "  %bsla_~0 = icmp ugt i64 ~1, ~2", nid, lo, hi)
+    inst_ir3(mut out, fe, "  %bslb_~0 = icmp ugt i64 ~1, ~2", nid, hi, limit)
+    inst_ir1(mut out, fe, "  %bsloob_~0 = or i1 %bsla_~0, %bslb_~0", nid)
+    inst_ir1(mut out, fe, "  br i1 %bsloob_~0, label %bsl_trap_~0, label %bsl_ok_~0~T", nid)
+    push_ir_label_id(mut out, "bsl_trap_", n)
+    rt_bounds_trap(mut out, mut fe)
+    push_ir_label_id(mut out, "bsl_ok_", n)
+}
+
+pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp, nofull: bool = false) fails { BodyGap } {
+    match op {
+        BirOp.BufNew { dst, elem_ty: _ } => {
+            let dst_id = ir_id("", dst.to_u64())
+            if fe.ptr_width is PtrWidth.B32 { inst_ir1(mut out, fe, "  store i64 0, ptr %areg_~0, align 8", dst_id) }
+            inst_ir1(mut out, fe, "  store ~h zeroinitializer, ptr %areg_~0, align 8", dst_id)
+        }
+        BirOp.BufLen { dst, source } => match source {
+            BirBufRead.Place { place } => {
+                invalidate_union_caps(mut out, fe, place)
+                let (raw_p, raw_ty): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+                let (p, bty): (str, u32) = deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty)
+                let d = reg_ssa(fe, dst)
+                let ty = handle_ty()
+                let rmd = buf_len_range_md(fe, m, place, bty)
+                inst_ir3(mut out, fe, "  ~0.lp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", d, ty, p)
+                inst_ir2(mut out, fe, "  ~0 = load i64, ptr ~0.lp, align 8~1", d, rmd)
+            }
+            BirBufRead.Const { def, fields } => { let l = memo_const_buf_len(m, memo, def, fields)?; inst_ir2(mut out, fe, "  ~0 = add i64 0, ~1", reg_ssa(fe, dst), ir_id("", l)) }
+        }
+        BirOp.BufSet { place, index, elem, bounds, taken } => {
+            invalidate_union_caps(mut out, fe, place)
+            let can_take = taken && !c.recoverable_handles
+            let owned = buf_is_non_static(fe, c, place)
+            let idx = reg_ssa(fe, index)
+            let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+            let stack_handle = buf_stack_handle(c, fe, m, place, ty, BufHandleAccess.Write)
+            let (sym, site): (str, str) = if owned { ("", "") } else { buf_cow_at(mut fe, c, m, mut memo, ty)? }
+            let n = fresh_tmp(mut fe)
+            let nid = ir_id("", n)
+            let (ptr, len, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bs$n", p, buf_len_range_md(fe, m, place, ty), !owned)
+            if !(bounds is Bounds.Proved) {
+                inst_ir3(mut out, fe, "  %bsoob_~0 = icmp uge i64 ~1, ~2", nid, idx, len)
+                inst_ir1(mut out, fe, "  br i1 %bsoob_~0, label %bs_trap_~0, label %bs_inb_~0~T", nid)
+                push_ir_label_id(mut out, "bs_trap_", n)
+                rt_bounds_trap_idx(mut out, mut fe, idx, len)
+            } else { inst_ir1(mut out, fe, "  br label %bs_inb_~0", nid) }
+            push_ir_label_id(mut out, "bs_inb_", n)
+            if owned {
+                if stack_handle { assume_buf_separate_storage(mut out, fe, ptr, p) }
+                buf_write_item(mut out, mut fe, c, m, mut memo, "", n, ptr, elem, idx, !can_take)?
+            } else if can_take {
+                inst_ir2(mut out, fe, "  %bssh_~0 = icmp eq i64 ~1, 0", nid, cap)
+                inst_ir1(mut out, fe, "  br i1 %bssh_~0, label %bs_sh_~0, label %bs_un_~0~T", nid)
+                push_ir_label_id(mut out, "bs_sh_", n)
+                let cow_tag: str = "bsn_$n"
+                let cow = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, cap, sym, site })
+                if stack_handle { assume_buf_separate_storage(mut out, fe, cow, p) }
+                buf_write_item(mut out, mut fe, c, m, mut memo, "_sh", n, cow, elem, idx, true)?
+                inst_ir1(mut out, fe, "  br label %bs_done_~0", nid)
+                push_ir_label_id(mut out, "bs_un_", n)
+                if stack_handle { assume_buf_separate_storage(mut out, fe, ptr, p) }
+                buf_write_item(mut out, mut fe, c, m, mut memo, "_un", n, ptr, elem, idx, false)?
+                inst_ir1(mut out, fe, "  br label %bs_done_~0", nid)
+                push_ir_label_id(mut out, "bs_done_", n)
+            } else {
+                let wh = buf_static_guard(mut out, mut fe, "bs", n, p, ptr, len, cap, sym, site, "bs_inb_$n", "bs_wr_$n", false)
+                if stack_handle { assume_buf_separate_storage(mut out, fe, wh, p) }
+                buf_write_item(mut out, mut fe, c, m, mut memo, "", n, wh, elem, idx, true)?
+            }
+        }
+        BirOp.BufPush { place, elem } => push_buf_append(mut out, mut fe, c, m, mut memo, place, elem, nofull)?
+        BirOp.BufPushWithinCap { dst, enum_hash, place, elem } => push_buf_push_within_cap(mut out, mut fe, c, m, mut memo, dst, enum_hash, place, elem)?
+        BirOp.BufGet { dst, source, index, bounds, take } => push_buf_get(mut out, mut fe, c, m, mut memo, dst, source, index, bounds, take)?
+        BirOp.BufSlice { dst, elem_ty, place, start, end, writable, bounds } => push_buf_slice(mut out, mut fe, c, m, mut memo, dst, elem_ty, place, start, end, writable, bounds)?
+        _ => fail BodyGap { reason: "buffer emitter received a foreign op" }
+    }
+}
+
+pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, source: BirBufRead, index: u32, bounds: Bounds, take: bool) fails { BodyGap } {
+    let idx = reg_ssa(fe, index)
+    let n = fresh_tmp(mut fe)
+    let stack_slot: str = ""
+    let (h, len, cap): (str, str, str) = match source {
+        BirBufRead.Const { def, fields } => {
+            let cd_ty = m.consts[memo_const_row_or_gap(m, memo, def)?].ty
+            let gep: str = "getelementptr inbounds (${llvm_ty(m, mut memo, cd_ty)}, ptr ${memo_const_symbol(m, memo, def)?}, i64 0";
+            let at_ty = cd_ty
+            for i in 0..fields.len() {
+                gep.push(", i32 "); gep.push_u64(field_slot(m, mut memo.abi, at_ty, fields[i]))
+                if field_ty_at_in(m, memo.abi, at_ty, fields[i]) is Option.Some(ft) { at_ty = ft }
+            }
+            inst_ir2(mut out, fe, "  %bgh_~0 = load ptr, ptr ~1), align ~p", ir_id("", n), gep)
+            let l = memo_const_buf_len(m, memo, def, fields)?
+            let bound = if bounds is Bounds.Proved { "" } else { "$l" }
+            ("%bgh_$n", bound, "")
+        }
+        BirBufRead.Place { place } => {
+            invalidate_union_caps(mut out, fe, place)
+            let (raw_p, raw_ty): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+            let (p, bty): (str, u32) = deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty)
+            let need_cap = take && !c.recoverable_handles && owns_buf(m, body_reg_ty(c, dst), mut memo.abi)
+            let (bh, bl, bc): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bg$n", p, buf_len_range_md(fe, m, place, bty), need_cap)
+            if buf_stack_handle(c, fe, m, place, raw_ty, BufHandleAccess.Read) { stack_slot = p }
+            (bh, if bounds is Bounds.Proved { "" } else { bl }, bc)
+        }
+    }
+    if len.len() > 0 {
+        let nid = ir_id("", n)
+        inst_ir3(mut out, fe, "  %bgoob_~0 = icmp uge i64 ~1, ~2", nid, idx, len)
+        inst_ir1(mut out, fe, "  br i1 %bgoob_~0, label %bg_trap_~0, label %bg_ok_~0~T", nid)
+        push_ir_label_id(mut out, "bg_trap_", n)
+        rt_bounds_trap_idx(mut out, mut fe, idx, len)
+        push_ir_label_id(mut out, "bg_ok_", n)
+    }
+    if stack_slot.len() > 0 { assume_buf_separate_storage(mut out, fe, h, stack_slot) }
+    let ty = body_reg_ty(c, dst)
+    let ep: str = "%bgep_$n";
+    emit_unsigned_gep(mut out, fe, ep, "%bgepi_$n", mem_ty(m, mut memo, ty), h, idx)
+    if take && !c.recoverable_handles && source is BirBufRead.Place && owns_buf(m, ty, mut memo.abi) {
+        let nid = ir_id("", n)
+        inst_ir2(mut out, fe, "  %bgtksh_~0 = icmp eq i64 ~1, 0", nid, cap)
+        inst_ir1(mut out, fe, "  br i1 %bgtksh_~0, label %bgtk_keep_~0, label %bgtk_move_~0~T", nid)
+        push_ir_label_id(mut out, "bgtk_keep_", n)
+        retained_load(mut out, mut fe, c, m, mut memo, dst, ep)?
+        inst_ir1(mut out, fe, "  br label %bgtk_done_~0", nid)
+        push_ir_label_id(mut out, "bgtk_move_", n)
+        push_load(mut out, fe, c, m, mut memo, dst, ep)?
+        inst_ir1(mut out, fe, "  br label %bgtk_done_~0", nid)
+        push_ir_label_id(mut out, "bgtk_done_", n)
+    } else { retained_load(mut out, mut fe, c, m, mut memo, dst, ep)? }
+}
+
+pub fn push_buf_slice(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elem_ty: u32, place: BirPlace, start: u32, end: u32, writable: bool, bounds: Bounds) fails { BodyGap } {
+    if writable { invalidate_union_caps_except_buf(mut out, fe, place, dst) } else { invalidate_union_caps(mut out, fe, place) }
+    let lo = reg_ssa(fe, start)
+    let hi = reg_ssa(fe, end)
+    let (raw_p, raw_ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, writable)?
+    let (p, ty): (str, u32) = if !writable { deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty) } else { (raw_p, raw_ty) }
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let ea = type_size_align(m, mut memo.abi, elem_ty).align
+    let empty = buf_empty_symbol(mut fe, ea)
+    if m.types[ty.to_u64()] is BirTypeNode.Array { elem: _, len: arr_len } {
+        emit_buf_slice_bounds(mut out, mut fe, n, bounds, lo, hi, "$arr_len")
+        let res_p: str = if arr_len == 0 { empty } else {
+            emit_unsigned_gep(mut out, fe, "%bslep_$n", "%bslepi_$n", mem_ty(m, mut memo, elem_ty), p, lo)
+            "%bslep_$n"
+        }
+        inst_ir3(mut out, fe, "  %bslres_l_~0 = sub i64 ~1, ~2", nid, hi, lo)
+        inst_ir2(mut out, fe, "  %bslv0_~0 = insertvalue { ptr, i64 } poison, ptr ~1, 0", nid, res_p)
+        inst_ir2(mut out, fe, "  ~0 = insertvalue { ptr, i64 } %bslv0_~1, i64 %bslres_l_~1, 1", reg_ssa(fe, dst), nid)
+        if writable { record_buf_slice_union_cap(mut out, fe, dst, res_p, "%bslres_l_$n") }
+        return
+    }
+    let need_cap = writable && !buf_never_static(c, place)
+    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bsl$n", p, buf_len_range_md(fe, m, place, ty), need_cap)
+    emit_buf_slice_bounds(mut out, mut fe, n, bounds, lo, hi, l)
+    // Every `buf<T>` with `len > 0` carries a non-null `data` pointer, including ZSTs: empty
+    // buffers store `{ null, 0, 0 }`, heap allocators add `BUF_GUARD_BYTES` and trap on null,
+    // non-empty static `.rodata` globals carry an 8-byte guard tail, and `emit_rt_buf_from_parts`
+    // traps on null when `cap > 0` (and on addresses above `u32::MAX` on 32-bit targets).
+    // Emitting after the bounds check and branching on `len == 0` (rather than `ptr == null`)
+    // routes every empty buffer (including cleared heap buffers with `cap > 0`) to the canonical
+    // aligned sentinel `empty` (D2) while keeping `len != 0 => ptr != null` via `@llvm.assume`.
+    // Keying the sentinel branch on `len == 0` lets LLVM fold both the check and the
+    // `@__blood_buf_empty` `cmov` away when a caller proved `len > 0`, when `hi <= len` with
+    // `hi > 0`, or inside a `for` loop already guarded by `i < len`.
+    inst_ir2(mut out, fe, "  %bsl_z_~0 = icmp eq i64 ~1, 0", nid, l)
+    inst_ir2(mut out, fe, "  %bsl_nz_~0 = icmp ne ptr ~1, null", nid, h)
+    inst_ir1(mut out, fe, "  %bsl_inv_~0 = or i1 %bsl_z_~0, %bsl_nz_~0", nid)
+    inst_ir1(mut out, fe, "  call void @llvm.assume(i1 %bsl_inv_~0)", nid)
+    inst_ir1(mut out, fe, "  br i1 %bsl_z_~0, label %bsl_null_~0, label %bsl_nn_~0", nid)
+    push_ir_label_id(mut out, "bsl_null_", n)
+    inst_ir1(mut out, fe, "  br label %bsl_done_~0", nid)
+    push_ir_label_id(mut out, "bsl_nn_", n)
+    let pred: str = "bsl_nn_$n";
+    let slice_access = if writable { BufHandleAccess.Write } else { BufHandleAccess.Read }
+    let ptr = if writable && !buf_never_static(c, place) {
+        let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
+        pred = "bsl_ptr_$n";
+        buf_static_guard(mut out, mut fe, "bsl", n, p, h, l, cap, sym, site, "bsl_nn_$n", pred, false)
+    } else { h }
+    if buf_stack_handle(c, fe, m, place, raw_ty, slice_access) { assume_buf_separate_storage(mut out, fe, ptr, p) }
+    emit_unsigned_gep(mut out, fe, "%bslep_$n", "%bslepi_$n", mem_ty(m, mut memo, elem_ty), ptr, lo)
+    inst_ir1(mut out, fe, "  br label %bsl_done_~0", nid)
+    push_ir_label_id(mut out, "bsl_done_", n)
+    inst_ir3(mut out, fe, "  %bslres_p_~0 = phi ptr [ ~1, %bsl_null_~0 ], [ %bslep_~0, %~2 ]", nid, empty, pred)
+    inst_ir3(mut out, fe, "  %bslres_l_~0 = sub i64 ~1, ~2", nid, hi, lo)
+    inst_ir1(mut out, fe, "  %bslv0_~0 = insertvalue { ptr, i64 } poison, ptr %bslres_p_~0, 0", nid)
+    inst_ir2(mut out, fe, "  ~0 = insertvalue { ptr, i64 } %bslv0_~1, i64 %bslres_l_~1, 1", reg_ssa(fe, dst), nid)
+    if writable { record_buf_slice_union_cap(mut out, fe, dst, "%bslres_p_$n", "%bslres_l_$n") }
+}
+
+/// Handle and pending length for an uncommitted `BufPush` slot reservation.
+pub struct BufReserve {
+    tmp: u64
+    handle_ptr: str
+    elem_ptr: str
+    want_len: str
+}
+
+/// Ensures `place` has unique spare capacity for one element of `elem`'s type without updating
+/// `len`, and binds `dst_ptr` (or `"%bpwep_<n>"` when empty) to the address of that next slot.
+/// `nofull: true` requires `h` to be a live non-null allocation with `len < cap < CAP_LIMIT`.
+pub fn push_buf_reserve(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, elem: u32, dst_ptr: str, nofull: bool = false) -> BufReserve fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let (p, bty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let n = fresh_tmp(mut fe)
+    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bp$n", p, buf_len_range_md(fe, m, place, bty), !nofull)
+    let et = body_reg_ty(c, elem)
+    let ty = mem_ty(m, mut memo, et)
+    let nid = ir_id("", n)
+    if nofull {
+        if buf_stack_handle(c, fe, m, place, bty, BufHandleAccess.Write) { assume_buf_separate_storage(mut out, fe, h, p) }
+        inst_ir2(mut out, fe, "  %bpwant_~0 = add nuw i64 ~1, 1", nid, l)
+        let elem_ptr: str = if dst_ptr.len() > 0u64 { dst_ptr.clone() } else { "%bpwep_$n" }
+        emit_unsigned_gep(mut out, fe, elem_ptr, "%bpwepi_$n", ty, h, l)
+        return BufReserve { tmp: n, handle_ptr: p, elem_ptr, want_len: "%bpwant_$n" }
+    }
+    let esa = type_size_align(m, mut memo.abi, et)
+    let size = esa.size
+    inst_ir1(mut out, fe, "  br label %bp_pre_~0", nid)
+    push_ir_label_id(mut out, "bp_pre_", n)
+    inst_ir3(mut out, fe, "  %bpfull_~0 = icmp uge i64 ~1, ~2", nid, l, cap)
+    inst_ir1(mut out, fe, "  br i1 %bpfull_~0, label %bp_grow_~0, label %bp_write_~0~T", nid)
+    push_ir_label_id(mut out, "bp_grow_", n)
+    inst_ir2(mut out, fe, "  %bpovf_~0 = icmp eq i64 ~1, -1", nid, l)
+    inst_ir1(mut out, fe, "  br i1 %bpovf_~0, label %bp_oom_~0, label %bp_alloc_~0", nid)
+    push_ir_label_id(mut out, "bp_oom_", n)
+    push_body_trap(mut out, mut fe, pos_origin(fe), BirTrapKind.ArenaOutOfMemory)
+    push_ir_label_id(mut out, "bp_alloc_", n)
+    let site = rt_site(mut out, mut fe)
+    let (sym, wide) = buf_rt_symbol(m, memo, "std.rt.buf_grow_val", size, esa.align)?
+    let data = rt_address(mut out, mut fe, h)
+    let args: Vec<str> = Vec.new()
+    args.push("i64 $data"); args.push("i64 $l"); args.push("i64 $cap"); args.push("i64 $size"); args.push("${wide}i64 $site")
+    // Keep `noinline` without `cold`: `~T` above weights the branch cold when dynamic, while
+    // call-site `cold` makes LLVM mark callers `cold minsize` when a grow is proved taken.
+    inst_ir3(mut out, fe, "  %bpv_~0 = call fastcc { i64, i64 } ~1(~2) noinline", nid, sym, c_join(args))
+    inst_ir1(mut out, fe, "  %bpd_~0 = extractvalue { i64, i64 } %bpv_~0, 0", nid)
+    inst_ir1(mut out, fe, "  %bpc_~0 = extractvalue { i64, i64 } %bpv_~0, 1", nid)
+    inst_ir1(mut out, fe, "  %bpgrh_~0 = inttoptr i64 %bpd_~0 to ptr", nid)
+    if fe.ptr_width is PtrWidth.B32 { push_ir_store(mut out, fe, "i64", "0", p, 8) }
+    inst_ir2(mut out, fe, "  store ptr %bpgrh_~0, ptr ~1, align ~p", nid, p)
+    inst_ir2(mut out, fe, "  %bpcg_~0 = getelementptr inbounds ~h, ptr ~1, i64 0, i32 2", nid, p)
+    inst_ir1(mut out, fe, "  store i64 %bpc_~0, ptr %bpcg_~0, align 8", nid)
+    inst_ir1(mut out, fe, "  br label %bp_write_~0", nid)
+    push_ir_label_id(mut out, "bp_write_", n)
+    inst_ir2(mut out, fe, "  %bpwh_~0 = phi ptr [ ~1, %bp_pre_~0 ], [ %bpgrh_~0, %bp_alloc_~0 ]", nid, h)
+    if buf_stack_handle(c, fe, m, place, bty, BufHandleAccess.Write) { assume_buf_separate_storage(mut out, fe, "%bpwh_$n", p) }
+    inst_ir2(mut out, fe, "  %bpwant_~0 = add nuw i64 ~1, 1", nid, l)
+    let elem_ptr: str = if dst_ptr.len() > 0u64 { dst_ptr.clone() } else { "%bpwep_$n" }
+    emit_unsigned_gep(mut out, fe, elem_ptr, "%bpwepi_$n", ty, "%bpwh_$n", l)
+    BufReserve { tmp: n, handle_ptr: p, elem_ptr, want_len: "%bpwant_$n" }
+}
+
+/// Finishes ownership transfer for `elem` already stored in `res.elem_ptr` and publishes `len + 1`.
+pub fn push_buf_commit(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, res: BufReserve, elem: u32) fails { BodyGap } {
+    finish_copy(mut out, mut fe, c, m, mut memo, elem, res.elem_ptr, CopyMode.Move)?
+    let nid = ir_id("", res.tmp)
+    inst_ir2(mut out, fe, "  %bpwh_~0_lp = getelementptr inbounds ~h, ptr ~1, i64 0, i32 1", nid, res.handle_ptr)
+    inst_ir2(mut out, fe, "  store i64 ~0, ptr %bpwh_~1_lp, align 8", res.want_len, nid)
+}
+
+pub fn push_buf_append(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, elem: u32, nofull: bool = false) fails { BodyGap } {
+    let res = push_buf_reserve(mut out, mut fe, c, m, mut memo, place, elem, "", nofull)?
+    push_store(mut out, mut fe, c, m, mut memo, elem, res.elem_ptr)?
+    push_buf_commit(mut out, mut fe, c, m, mut memo, res, elem)?
+}
+
+/// Pushes `elem` into `place` only when `len < cap`, returning `Ok(())` or `Err(elem)` without
+/// growing or copying on write the target buffer (outer static projections still COW via
+/// `walk_place(..., true)`, tracked as `AllocReason.CowBufPlace`), and without retaining.
+/// Requires a moved owning `elem`, or a borrowed static `StrConst`/`StrSlice`, when it owns.
+priv fn push_buf_push_within_cap(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, enum_hash: u32, place: BirPlace, elem: u32) fails { BodyGap } {
+    let erow = body_enum_row(memo.abi, enum_hash)?
+    let ed = m.enums[erow]
+    if ed.variants.len() != 2 || ed.variants[0].fields.len() != 1 || ed.variants[1].fields.len() != 1 { fail BodyGap { reason: "BufPushWithinCap needs a 2-variant single-field result enum" } }
+    if !(ed.repr is .Default) {
+        fail BodyGap { reason: "BufPushWithinCap needs a default-repr result enum" }
+    }
+    if is_cell(ed, m, 0) || is_cell(ed, m, 1) { fail BodyGap { reason: "BufPushWithinCap needs non-cell result variants" } }
+    let kind = body_kind(m, mut memo.abi, enum_hash)?
+    // NullablePtr requires a fieldless unit variant, already rejected above.
+    if kind is EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr {
+        fail BodyGap { reason: "BufPushWithinCap needs an inline result enum" }
+    }
+    let et = body_reg_ty(c, elem)
+    let esa = type_size_align(m, mut memo.abi, et)
+    let owns = owns_buf_or_unknown(m, et, mut memo.abi)
+    let is_moved = moving(fe, c, m, mut memo.abi, elem)
+    if owns && !is_moved && !reg_is_static_str(m, c.f, c.ownership, elem) {
+        fail BodyGap { reason: "BufPushWithinCap requires a moved owning element" }
+    }
+    invalidate_union_caps(mut out, fe, place)
+    let (p, bty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bwp$n", p, buf_len_range_md(fe, m, place, bty), true)
+    inst_ir3(mut out, fe, "  %bwpfull_~0 = icmp uge i64 ~1, ~2", nid, l, cap)
+    inst_ir1(mut out, fe, "  br i1 %bwpfull_~0, label %bwp_err_~0, label %bwp_ok_~0~T", nid)
+    let dst_cell = ir_id("%areg_", dst.to_u64())
+    let ok_ssa: str = "0"
+    let err_ssa: str = "1"
+    push_ir_label_id(mut out, "bwp_ok_", n)
+    if esa.size != 0 {
+        if buf_stack_handle(c, fe, m, place, bty, BufHandleAccess.Write) { assume_buf_separate_storage(mut out, fe, h, p) }
+        emit_unsigned_gep(mut out, fe, "%bwpop_$n", "%bwpopi_$n", mem_ty(m, mut memo, et), h, l)
+        push_store(mut out, mut fe, c, m, mut memo, elem, "%bwpop_$n")?
+    }
+    inst_ir2(mut out, fe, "  %bwpwant_~0 = add nuw i64 ~1, 1", nid, l)
+    inst_ir2(mut out, fe, "  %bwplp_~0 = getelementptr inbounds ~h, ptr ~1, i64 0, i32 1", nid, p)
+    inst_ir2(mut out, fe, "  store i64 ~0, ptr %bwplp_~1, align 8", "%bwpwant_$n", nid)
+    match kind {
+        EnumAbiKind.Fieldless { .. } => { ok_ssa = "0" }
+        EnumAbiKind.Scalar { .. } => {
+            let layout = body_layout(m, mut memo.abi, enum_hash)?
+            ok_ssa = "${encoded_unit(layout, 0) ?? fail BodyGap { reason: "BufPushWithinCap Ok scalar niche missing" }}"
+        }
+        EnumAbiKind.NicheWords { size, .. } => {
+            let layout = body_layout(m, mut memo.abi, enum_hash)?
+            let raw = encoded_unit(layout, 0) ?? fail BodyGap { reason: "BufPushWithinCap Ok niche missing" }
+            push_niche_unit(mut out, fe, layout, size, raw, dst_cell)?
+        }
+        EnumAbiKind.WordPair { .. } | EnumAbiKind.LargeAggregate { .. } => {
+            if kind is EnumAbiKind.WordPair { .. } {
+                push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", dst_cell, 8)
+            }
+            let e = require_tagged(m, mut memo, enum_hash, "BufPushWithinCap Ok")?
+            let layout = e.layout
+            push_ir_store(mut out, fe, llvm_scalar(layout.tag), "0", dst_cell, layout.tag_size)
+        }
+        EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr => ()
+    }
+    inst_ir1(mut out, fe, "  br label %bwp_done_~0", nid)
+    push_ir_label_id(mut out, "bwp_err_", n)
+    match kind {
+        EnumAbiKind.Fieldless { .. } => { err_ssa = "1" }
+        EnumAbiKind.Scalar { scalar, payload } => {
+            let layout = body_layout(m, mut memo.abi, enum_hash)?
+            let ity = llvm_scalar(scalar)
+            err_ssa = match encoded_unit(layout, 1) {
+                Option.Some(value) => "$value"
+                Option.None => match payload {
+                    ScalarPayload.Int => reg_ssa(fe, elem)
+                    ScalarPayload.Bool => {
+                        let n2 = fresh_tmp(mut fe)
+                        let nmb = ir_id("%nmb_", n2)
+                        inst_ir3(mut out, fe, "  ~0 = zext i1 ~1 to ~2", nmb, reg_ssa(fe, elem), ity)
+                        nmb
+                    }
+                    ScalarPayload.Record => {
+                        let n2 = fresh_tmp(mut fe)
+                        let nmr = ir_id("%nmr_", n2)
+                        push_ir_load(mut out, fe, nmr, ity, ir_id("%areg_", elem.to_u64()), scalar_layout(scalar).align)
+                        nmr
+                    }
+                }
+            }
+        }
+        EnumAbiKind.NicheWords { size, .. } => {
+            let layout = body_layout(m, mut memo.abi, enum_hash)?
+            if encoded_unit(layout, 1) is Option.Some(raw) {
+                push_niche_unit(mut out, fe, layout, size, raw, dst_cell)?
+            }
+            if esa.size != 0 { push_store(mut out, mut fe, c, m, mut memo, elem, dst_cell)? }
+        }
+        EnumAbiKind.WordPair { .. } | EnumAbiKind.LargeAggregate { .. } => {
+            if kind is EnumAbiKind.WordPair { .. } {
+                push_ir_store(mut out, fe, "{ i64, i64 }", "zeroinitializer", dst_cell, 8)
+            }
+            let e = require_tagged(m, mut memo, enum_hash, "BufPushWithinCap Err")?
+            let layout = e.layout
+            let voff = require_variant_payload_offset(m, mut memo.abi, enum_hash, 1)?
+            push_ir_store(mut out, fe, llvm_scalar(layout.tag), "1", dst_cell, layout.tag_size)
+            if esa.size != 0 {
+                let off0 = variant_field_byte_offset(m, mut memo.abi, enum_hash, 1, 0) ?? fail BodyGap { reason: "BufPushWithinCap Err variant lacks field 0" }
+                let bn = fresh_tmp(mut fe)
+                let epname = ir_id("%bwpep_", bn)
+                let ep = byte_gep(mut out, fe, epname, dst_cell, voff + off0)
+                push_store(mut out, mut fe, c, m, mut memo, elem, ep)?
+            }
+        }
+        EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr => ()
+    }
+    inst_ir1(mut out, fe, "  br label %bwp_done_~0", nid)
+    push_ir_label_id(mut out, "bwp_done_", n)
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => {
+            inst_push(mut out, fe, "  ${reg_ssa(fe, dst)} = phi ${llvm_scalar(tag_scalar)} [ ${ok_ssa}, %bwp_ok_$n ], [ ${err_ssa}, %bwp_err_$n ]")
+        }
+        EnumAbiKind.Scalar { scalar, .. } => {
+            inst_push(mut out, fe, "  ${reg_ssa(fe, dst)} = phi ${llvm_scalar(scalar)} [ ${ok_ssa}, %bwp_ok_$n ], [ ${err_ssa}, %bwp_err_$n ]")
+        }
+        _ => ()
+    }
+    if is_moved { mark_move(mut out, mut fe, c, m, mut memo, elem) }
+}
+
+/// How a `buf_filled` element picks between `buf_alloc_zeroed_buf` (whose block is all zero bytes,
+/// as `calloc` writes it) and the plain allocator plus a non-zero fill (`llvm.memset` for single
+/// bytes, a per-item init loop otherwise).
+pub enum FillZero {
+    /// An integer literal `0`, a bool literal `false`, or a constant float `+0.0` (all zero bits): the zeroing allocator and no fill.
+    Literal,
+    /// A non-literal integer or bool register (`Vec.filled(n, move x)` reaches `std.buf.filled`
+    /// with its parameter, not the caller's literal): compare it with `zero` at run time. Once the
+    /// `@inline` wrapper is inlined into a caller that passes a literal, LLVM folds the compare and
+    /// drops the dead arm, and a run-time zero still takes the zeroing allocator.
+    Runtime { ty: str, zero: str },
+    /// A non-constant float register: constant float literals are resolved via `reg_const` in
+    /// `fill_zero` into `Literal` for `+0.0` and `Loop` otherwise, even though
+    /// `emit_float_literal` still binds a `%` register via `bitcast`. Bitcast to `int_ty` and
+    /// compare against `0` so `+0.0` (all zero bits) takes the zeroing allocator while `-0.0`
+    /// (sign bit set) stays on the loop. Once an `@inline` wrapper is inlined or folded, LLVM
+    /// collapses the bitcast+icmp for constant `+0.0` and `-0.0`.
+    RuntimeFloat { float_ty: str, int_ty: str },
+    /// A non-register float operand without a matching `lit`, an unsupported float width, a
+    /// literal with a nonzero bit pattern (including `-0.0` and NaN), or an aggregate: the plain
+    /// allocator and the non-zero fill.
+    Loop,
+}
+
+// `FnCtx` wrappers over the BIR-only never-static analysis in `compiler/codegen/never_static.blood`.
+
+/// Whether `place` is a buffer that never holds a static `.rodata` block: its root slot is one
+/// `buf_never_static_roots` proved for the function, and every projection is a field offset into
+/// that slot.
+pub fn buf_never_static(c: FnCtx, place: BirPlace) -> bool {
+    buf_roots_never_static(c.never_static.view_of(), place)
+}
+
+/// `buf_never_static` for `place`'s first `upto` projections: a mutable buffer projection guards
+/// the buffer it indexes, not the buffer it lands in.
+pub fn buf_never_static_at(c: FnCtx, place: BirPlace, upto: u64) -> bool {
+    buf_roots_never_static_at(c.never_static.view_of(), place, upto)
+}
+
+/// Whether `place` is known detached from static `.rodata` in the current block: either never
+/// static, or copied by a hoisted guard ahead of the enclosing loop.
+pub fn buf_is_non_static(fe: FnEmitter, c: FnCtx, place: BirPlace) -> bool {
+    buf_never_static(c, place) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, place.projections.len()))
+}
+
+/// `buf_is_non_static` for `place`'s first `upto` projections.
+pub fn buf_is_non_static_at(fe: FnEmitter, c: FnCtx, place: BirPlace, upto: u64) -> bool {
+    buf_never_static_at(c, place, upto) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, upto))
+}

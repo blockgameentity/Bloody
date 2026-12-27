@@ -1,0 +1,474 @@
+/// Cache-line 512-bit (`8 × u64`) blocked Bloom filter.
+///
+/// Every insert and membership query touches a **single 64-byte cache line** (8 contiguous `u64`
+/// words). When `num_hashes == 8` (automatically chosen for target FPRs around `0.08%..3%`,
+/// including the standard `1%` and `0.5%` operating points), the filter uses the branchless
+/// split-block layout (1 bit per `u64` lane, 8 parallel loads, zero intra-block bit collisions).
+/// For other `num_hashes` values (`1..=24`, e.g. `0.01%` or `5%` FPR), all `k` probes still land
+/// inside the same 512-bit cache line.
+///
+/// [[Bloom.with_fpr]] sizes the filter using the exact Poisson-averaged blocked-Bloom FPR model so
+/// the achieved false-positive rate stays at or below `target_fpr` (accounting for per-block
+/// key-count variance).
+namespace sketch
+
+priv const BLOOM_MAGIC_0: u8 = 0x42u8 // 'B'
+priv const BLOOM_MAGIC_1: u8 = 0x4cu8 // 'L'
+priv const BLOOM_MAGIC_2: u8 = 0x4du8 // 'M'
+priv const BLOOM_MAGIC_3: u8 = 0x31u8 // '1'
+priv const BLOOM_VERSION: u8 = 1u8
+priv const BLOOM_HEADER_LEN: u64 = 24u64
+priv const BLOOM_MAX_HASHES: u32 = 24u32
+
+/// Eight odd 64-bit multiplicative salts for the split-block 8-lane path and general block probes.
+priv const BLOOM_SALTS: [u64; 8] = [
+    HASH_C0,
+    HASH_C1,
+    HASH_C2,
+    HASH_C3,
+    HASH_C4,
+    HASH_C5,
+    0xc2b2_ae3d_27d4_eb4fu64,
+    0x1656_67b1_9e37_79f9u64,
+]
+
+priv const BLOOM_SEED2: u64 = 0x517c_c1b7_2722_0a95u64
+
+/// 512-bit cache-line blocked Bloom filter.
+///
+/// Guarantees **zero false negatives**: every inserted element always reports `true` from
+/// `contains_*`. False positives occur at approximately the configured rate `fpr` up to
+/// `expected_items`.
+pub struct Bloom {
+    priv words: buf<u64>,
+    priv num_blocks: u64,
+    priv num_hashes: u32,
+    priv seed: u64,
+}
+
+/// Exact Poisson-averaged expected FPR for a 512-bit split-block (`k = 8`, 1 bit per `u64` lane)
+/// at `bits_per_key`.
+priv fn bloom_pois_fpr_split8(bits_per_key: f64) -> f64 {
+    let lam: f64 = 512.0 / bits_per_key
+    if lam > 700.0 { return 1.0 }
+    let limit_f: f64 = lam + 10.0 * lam.sqrt() + 20.0
+    let limit: u64 = if limit_f > 2000.0 { 2000u64 } else { limit_f.ceil().to_u64() }
+    let p: f64 = (-lam).exp()
+    let acc: f64 = 0.0
+    let q_pow: f64 = 1.0
+    let q_step: f64 = 63.0 / 64.0
+    for x in 0u64..limit {
+        if x > 0u64 {
+            p = p * lam / x.to_f64()
+            q_pow = q_pow * q_step
+        }
+        let lane_fill: f64 = 1.0 - q_pow
+        let f2: f64 = lane_fill * lane_fill
+        let f4: f64 = f2 * f2
+        acc += p * (f4 * f4)
+    }
+    acc
+}
+
+/// Exact Poisson-averaged expected FPR for `k` probes inside a 512-bit block at `bits_per_key`.
+priv fn bloom_pois_fpr_block_k(bits_per_key: f64, k: u32) -> f64 {
+    let lam: f64 = 512.0 / bits_per_key
+    if lam > 700.0 { return 1.0 }
+    let limit_f: f64 = lam + 10.0 * lam.sqrt() + 20.0
+    let limit: u64 = if limit_f > 2000.0 { 2000u64 } else { limit_f.ceil().to_u64() }
+    let p: f64 = (-lam).exp()
+    let acc: f64 = 0.0
+    let kf: f64 = k.to_f64()
+    let base_q: f64 = 511.0 / 512.0
+    let q_step: f64 = base_q.pow(kf)
+    let q_pow: f64 = 1.0
+    for x in 0u64..limit {
+        if x > 0u64 {
+            p = p * lam / x.to_f64()
+            q_pow = q_pow * q_step
+        }
+        let fill: f64 = 1.0 - q_pow
+        acc += p * fill.pow(kf)
+    }
+    acc
+}
+
+/// Binary-searches the minimum `bits_per_key` whose exact blocked FPR is `<= target_fpr`.
+/// Returns `.None` when even the maximum budget (256 bits/key) cannot meet `target_fpr`
+/// within the 1% tolerance.
+priv fn bloom_solve_bpk(target_fpr: f64, k: u32, split8: bool) -> Option<f64> {
+    let lo: f64 = 1.0
+    let hi: f64 = 256.0
+    let max_fpr: f64 = if split8 {
+        bloom_pois_fpr_split8(hi)
+    } else {
+        bloom_pois_fpr_block_k(hi, k)
+    }
+    if max_fpr > target_fpr * 1.01 {
+        return Option.None
+    }
+    for _ in 0u64..44u64 {
+        let mid: f64 = (lo + hi) * 0.5
+        let est: f64 = if split8 {
+            bloom_pois_fpr_split8(mid)
+        } else {
+            bloom_pois_fpr_block_k(mid, k)
+        }
+        if est <= target_fpr {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    let hi_fpr: f64 = if split8 {
+        bloom_pois_fpr_split8(hi)
+    } else {
+        bloom_pois_fpr_block_k(hi, k)
+    }
+    if hi_fpr <= target_fpr * 1.01 {
+        Option.Some(hi)
+    } else {
+        Option.None
+    }
+}
+
+/// Creates a blocked Bloom filter sized for `expected_items` at false-positive rate `target_fpr`
+/// (`0.0 < target_fpr < 1.0`) using deterministic hash `seed`.
+///
+/// Automatically picks the branchless 8-lane split-block mode (`num_hashes == 8`) whenever it is
+/// within 4% of the minimum-memory `k` (covering `0.0008 <= target_fpr <= 0.03`), and otherwise
+/// chooses the minimum-memory `k` in `1..=24` within a single 512-bit cache-line block.
+pub fn Bloom.with_fpr(expected_items: u64, target_fpr: f64, seed: u64) -> Bloom fails { Error } {
+    if expected_items == 0u64 || target_fpr.is_nan() || !(target_fpr > 0.0 && target_fpr < 1.0) {
+        fail Error.InvalidParameter
+    }
+    let split8_opt: Option<f64> = bloom_solve_bpk(target_fpr, 8u32, true)
+    let best_opt: Option<(u32, f64)> = match split8_opt {
+        Option.Some(b) => Option.Some((8u32, b)),
+        Option.None => Option.None,
+    }
+    if split8_opt is Option.None || target_fpr > 0.03 || target_fpr < 0.0008 {
+        let k_approx: f64 = -target_fpr.log2()
+        let k_lo_i: u64 = if k_approx > 3.0 { (k_approx - 2.0).floor().to_u64() } else { 1u64 }
+        let k_hi_i: u64 = (k_approx + 3.0).ceil().to_u64()
+        let k_lo: u32 = if k_lo_i < 1u64 { 1u32 } else if k_lo_i > BLOOM_MAX_HASHES.to_u64() { BLOOM_MAX_HASHES } else { k_lo_i.to_u32() }
+        let k_hi: u32 = if k_hi_i > BLOOM_MAX_HASHES.to_u64() { BLOOM_MAX_HASHES } else if k_hi_i < k_lo.to_u64() { k_lo } else { k_hi_i.to_u32() }
+        let k: u32 = k_lo
+        while k <= k_hi {
+            if k != 8u32 {
+                match bloom_solve_bpk(target_fpr, k, false) {
+                    Option.Some(b) => {
+                        let better: bool = match best_opt {
+                            Option.Some((_, bb)) => b < bb,
+                            Option.None => true,
+                        }
+                        if better {
+                            best_opt = Option.Some((k, b))
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            k += 1u32
+        }
+    }
+    if best_opt is Option.None {
+        fail Error.InvalidParameter
+    }
+    let chosen_k: u32 = 8u32
+    let chosen_bpk: f64 = 1.0
+    match best_opt {
+        Option.Some((bk, bb)) => match split8_opt {
+            Option.Some(s8) => {
+                if bb * 1.04 < s8 {
+                    chosen_k = bk
+                    chosen_bpk = bb
+                } else {
+                    chosen_k = 8u32
+                    chosen_bpk = s8
+                }
+            }
+            Option.None => {
+                chosen_k = bk
+                chosen_bpk = bb
+            }
+        },
+        Option.None => {}
+    }
+    let total_bits: f64 = expected_items.to_f64() * chosen_bpk
+    let blocks_f: f64 = (total_bits / 512.0).ceil()
+    if !blocks_f.is_finite() || blocks_f > 134_217_728.0 {
+        fail Error.InvalidParameter
+    }
+    let num_blocks: u64 = if blocks_f < 1.0 { 1u64 } else { blocks_f.to_u64() }
+    Bloom.with_blocks(num_blocks, chosen_k, seed)?
+}
+
+/// Creates a blocked Bloom filter with an explicit count of 512-bit blocks (`>= 1`) and
+/// `num_hashes` in `1..=24`.
+pub fn Bloom.with_blocks(num_blocks: u64, num_hashes: u32, seed: u64) -> Bloom fails { Error } {
+    if num_blocks == 0u64 || num_blocks > 134_217_728u64 || num_hashes == 0u32 || num_hashes > BLOOM_MAX_HASHES {
+        fail Error.InvalidParameter
+    }
+    let words: buf<u64> = std.buf.filled<u64>(num_blocks * 8u64, 0u64)
+    Bloom { words, num_blocks, num_hashes, seed }
+}
+
+
+/// Number of 512-bit cache-line blocks.
+@inline
+pub fn Bloom.block_count(b: Bloom) -> u64 { b.num_blocks }
+
+/// Total bit capacity (`block_count * 512`).
+@inline
+pub fn Bloom.bit_count(b: Bloom) -> u64 { b.num_blocks * 512u64 }
+
+/// Number of bit probes per element.
+@inline
+pub fn Bloom.num_hashes(b: Bloom) -> u32 { b.num_hashes }
+
+/// Hash seed.
+@inline
+pub fn Bloom.seed(b: Bloom) -> u64 { b.seed }
+
+/// Heap memory occupied by the filter bit array in bytes (`block_count * 64`).
+@inline
+pub fn Bloom.memory_bytes(b: Bloom) -> u64 { b.num_blocks * 64u64 }
+
+/// Total number of set bits across the filter.
+pub fn Bloom.popcount(b: Bloom) -> u64 {
+    let ws: [u64] = b.words.slice(0u64, b.words.len())
+    let total: u64 = 0u64
+    for i in 0u64..ws.len {
+        total += ws[i].popcount()
+    }
+    total
+}
+
+/// Returns `true` when no bits are set.
+pub fn Bloom.is_empty(b: Bloom) -> bool {
+    let ws: [u64] = b.words.slice(0u64, b.words.len())
+    for i in 0u64..ws.len {
+        if ws[i] != 0u64 { return false }
+    }
+    true
+}
+
+/// Resets all bits to zero without reallocating.
+pub fn Bloom.clear(mut b: Bloom) {
+    let ws: [u64] = b.words.slice_mut(0u64, b.words.len())
+    for w in mut ws {
+        w = 0u64
+    }
+}
+
+/// Estimates the number of distinct elements inserted from the filter's fill ratio
+/// (`-(m / k) * ln(1 - X / m)`).
+pub fn Bloom.estimate_count(b: Bloom) -> f64 {
+    let m: f64 = b.bit_count().to_f64()
+    let x: f64 = b.popcount().to_f64()
+    if x == 0.0 { return 0.0 }
+    if x >= m { return m }
+    -(m / b.num_hashes.to_f64()) * (1.0 - x / m).ln()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_mix_h2(h: u64) -> u64 {
+    mum(h ^ BLOOM_SEED2, HASH_C1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_insert_split8(mut b: Bloom, base: u64, h2: u64) {
+    let blk: [u64] = b.words.slice_mut(base, base + 8u64)
+    let m0: u64 = 1u64 << ((h2 * BLOOM_SALTS[0u64]) >> 58u64)
+    let m1: u64 = 1u64 << ((h2 * BLOOM_SALTS[1u64]) >> 58u64)
+    let m2: u64 = 1u64 << ((h2 * BLOOM_SALTS[2u64]) >> 58u64)
+    let m3: u64 = 1u64 << ((h2 * BLOOM_SALTS[3u64]) >> 58u64)
+    let m4: u64 = 1u64 << ((h2 * BLOOM_SALTS[4u64]) >> 58u64)
+    let m5: u64 = 1u64 << ((h2 * BLOOM_SALTS[5u64]) >> 58u64)
+    let m6: u64 = 1u64 << ((h2 * BLOOM_SALTS[6u64]) >> 58u64)
+    let m7: u64 = 1u64 << ((h2 * BLOOM_SALTS[7u64]) >> 58u64)
+    blk[0u64] = blk[0u64] | m0
+    blk[1u64] = blk[1u64] | m1
+    blk[2u64] = blk[2u64] | m2
+    blk[3u64] = blk[3u64] | m3
+    blk[4u64] = blk[4u64] | m4
+    blk[5u64] = blk[5u64] | m5
+    blk[6u64] = blk[6u64] | m6
+    blk[7u64] = blk[7u64] | m7
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_probe_split8(b: Bloom, base: u64, h2: u64) -> bool {
+    let blk: [u64] = b.words.slice(base, base + 8u64)
+    let r0: u64 = blk[0u64] >> ((h2 * BLOOM_SALTS[0u64]) >> 58u64)
+    let r1: u64 = blk[1u64] >> ((h2 * BLOOM_SALTS[1u64]) >> 58u64)
+    let r2: u64 = blk[2u64] >> ((h2 * BLOOM_SALTS[2u64]) >> 58u64)
+    let r3: u64 = blk[3u64] >> ((h2 * BLOOM_SALTS[3u64]) >> 58u64)
+    let r4: u64 = blk[4u64] >> ((h2 * BLOOM_SALTS[4u64]) >> 58u64)
+    let r5: u64 = blk[5u64] >> ((h2 * BLOOM_SALTS[5u64]) >> 58u64)
+    let r6: u64 = blk[6u64] >> ((h2 * BLOOM_SALTS[6u64]) >> 58u64)
+    let r7: u64 = blk[7u64] >> ((h2 * BLOOM_SALTS[7u64]) >> 58u64)
+    ((r0 & r1 & r2 & r3 & r4 & r5 & r6 & r7) & 1u64) != 0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn bloom_insert_general(mut b: Bloom, base: u64, h2: u64, k: u32) {
+    let cur: u64 = h2
+    let step: u64 = mum(h2 ^ HASH_C2, HASH_C3) | 1u64
+    let i: u32 = 0u32
+    while i < k {
+        let bit_idx: u64 = cur >> 55u64 // 0..511
+        let word_idx: u64 = base + (bit_idx >> 6u64)
+        let bit_mask: u64 = 1u64 << (bit_idx & 63u64)
+        b.words[word_idx] = b.words[word_idx] | bit_mask
+        cur = (cur + step) * HASH_C0
+        i += 1u32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bloom_probe_general(b: Bloom, base: u64, h2: u64, k: u32) -> bool {
+    let cur: u64 = h2
+    let step: u64 = mum(h2 ^ HASH_C2, HASH_C3) | 1u64
+    let i: u32 = 0u32
+    while i < k {
+        let bit_idx: u64 = cur >> 55u64
+        let word_idx: u64 = base + (bit_idx >> 6u64)
+        let bit_mask: u64 = 1u64 << (bit_idx & 63u64)
+        if (b.words[word_idx] & bit_mask) == 0u64 {
+            return false
+        }
+        cur = (cur + step) * HASH_C0
+        i += 1u32
+    }
+    true
+}
+
+/// Inserts a precomputed 64-bit hash `h` into the filter.
+@inline(always)
+@overflow(wrap)
+pub fn Bloom.insert_hash(mut b: Bloom, h: u64) {
+    let base: u64 = h.mul_wide(b.num_blocks).hi << 3u64
+    let h2: u64 = bloom_mix_h2(h)
+    if b.num_hashes == 8u32 {
+        bloom_insert_split8(mut b, base, h2)
+    } else {
+        bloom_insert_general(mut b, base, h2, b.num_hashes)
+    }
+}
+
+/// Tests whether a precomputed 64-bit hash `h` may be in the filter.
+@inline(always)
+@overflow(wrap)
+pub fn Bloom.contains_hash(b: Bloom, h: u64) -> bool {
+    let base: u64 = h.mul_wide(b.num_blocks).hi << 3u64
+    let h2: u64 = bloom_mix_h2(h)
+    if b.num_hashes == 8u32 {
+        bloom_probe_split8(b, base, h2)
+    } else {
+        bloom_probe_general(b, base, h2, b.num_hashes)
+    }
+}
+
+/// Inserts a `u64` key into the filter.
+@inline(always)
+pub fn Bloom.insert_u64(mut b: Bloom, key: u64) {
+    b.insert_hash(hash64_u64(key, b.seed))
+}
+
+/// Tests whether a `u64` key may be in the filter.
+@inline(always)
+pub fn Bloom.contains_u64(b: Bloom, key: u64) -> bool {
+    b.contains_hash(hash64_u64(key, b.seed))
+}
+
+/// Inserts a byte slice into the filter.
+@inline
+pub fn Bloom.insert_bytes(mut b: Bloom, data: [u8]) {
+    b.insert_hash(hash64_bytes(data, b.seed))
+}
+
+/// Tests whether a byte slice may be in the filter.
+@inline
+pub fn Bloom.contains_bytes(b: Bloom, data: [u8]) -> bool {
+    b.contains_hash(hash64_bytes(data, b.seed))
+}
+
+/// In-place set union (`b |= other`). Both filters must share `block_count`, `num_hashes`, and `seed`.
+pub fn Bloom.merge(mut b: Bloom, other: Bloom) fails { Error } {
+    if b.num_blocks != other.num_blocks || b.num_hashes != other.num_hashes || b.seed != other.seed {
+        fail Error.IncompatibleSketch
+    }
+    let n: u64 = b.words.len()
+    let dst: [u64] = b.words.slice_mut(0u64, n)
+    let src: [u64] = other.words.slice(0u64, n)
+    for i in 0u64..n {
+        dst[i] = dst[i] | src[i]
+    }
+}
+
+/// In-place set intersection (`b &= other`). Both filters must share `block_count`, `num_hashes`, and `seed`.
+pub fn Bloom.intersect(mut b: Bloom, other: Bloom) fails { Error } {
+    if b.num_blocks != other.num_blocks || b.num_hashes != other.num_hashes || b.seed != other.seed {
+        fail Error.IncompatibleSketch
+    }
+    let n: u64 = b.words.len()
+    let dst: [u64] = b.words.slice_mut(0u64, n)
+    let src: [u64] = other.words.slice(0u64, n)
+    for i in 0u64..n {
+        dst[i] = dst[i] & src[i]
+    }
+}
+
+/// Serializes the Bloom filter into its canonical little-endian binary format.
+pub fn Bloom.to_bytes(b: Bloom) -> Vec<u8> {
+    let n_words: u64 = b.words.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(BLOOM_HEADER_LEN + n_words * 8u64)
+    out.push(BLOOM_MAGIC_0)
+    out.push(BLOOM_MAGIC_1)
+    out.push(BLOOM_MAGIC_2)
+    out.push(BLOOM_MAGIC_3)
+    out.push(BLOOM_VERSION)
+    out.push(b.num_hashes.to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u64_le(b.num_blocks)
+    out.push_u64_le(b.seed)
+    for i in 0u64..n_words {
+        out.push_u64_le(b.words[i])
+    }
+    out
+}
+
+/// Deserializes a Bloom filter from bytes produced by [[Bloom.to_bytes]].
+pub fn Bloom.from_bytes(bytes: [u8]) -> Bloom fails { Error } {
+    wire_check_magic(bytes, BLOOM_MAGIC_0, BLOOM_MAGIC_1, BLOOM_MAGIC_2, BLOOM_MAGIC_3, BLOOM_VERSION)?
+    if bytes.len < BLOOM_HEADER_LEN {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let num_hashes: u32 = bytes[5u64].to_u32()
+    if num_hashes == 0u32 || num_hashes > BLOOM_MAX_HASHES || bytes[6u64] != 0u8 || bytes[7u64] != 0u8 {
+        fail Error.MalformedEncoding { at: 5u64 }
+    }
+    let num_blocks: u64 = wire_read_u64(bytes, 8u64)?
+    let seed: u64 = wire_read_u64(bytes, 16u64)?
+    if num_blocks == 0u64 || num_blocks > 134_217_728u64 {
+        fail Error.MalformedEncoding { at: 8u64 }
+    }
+    let want_len: u64 = BLOOM_HEADER_LEN + num_blocks * 64u64
+    if bytes.len != want_len {
+        fail Error.MalformedEncoding { at: bytes.len }
+    }
+    let n_words: u64 = num_blocks * 8u64
+    let words: buf<u64> = std.buf.filled<u64>(n_words, 0u64)
+    for i in 0u64..n_words {
+        words[i] = std.bytes.load_u64_le(bytes, BLOOM_HEADER_LEN + i * 8u64)
+    }
+    Bloom { words, num_blocks, num_hashes, seed }
+}

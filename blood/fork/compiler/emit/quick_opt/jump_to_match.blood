@@ -1,0 +1,557 @@
+/// Enum jump-to-match threading types (`QoJtmPlan`, `QoJtmCtx`, `QoJtmTag`, reusing `CbrJtmKind`,
+/// `CbrJtmJoin`, `CbrJtmBind`, and `CbrJtmPrefix`), join/trampoline parsers, and entry-state
+/// narrowing helpers for `quick_opt.blood`.
+namespace blood.emit;
+
+priv struct QoJtmPlan {
+    priv pred_bb: u32
+    priv join_bb: u32
+    priv arm_bb: u32
+    priv target_bb: u32
+    priv variant_idx: u32
+    priv is_take_chain: bool
+    priv used_tramp: bool
+    priv elide_make: bool
+    priv make_ii: u64
+    priv store_ii: u64
+    priv field_regs: Vec<u32>
+    priv binds: Vec<CbrJtmBind>
+    priv narrow_slots: Vec<u32>
+}
+
+@derive(Copy)
+priv struct QoJtmCtx {
+    priv m: view compiler.BirModule
+    priv f: view compiler.BirFunction
+    priv own: view compiler.FnOwnership
+    priv stats: view CbrRegStats
+}
+
+priv fn qo_jtm_single_change(changes: Vec<compiler.SlotChange>, slot: u32, want: u8) -> bool {
+    changes.len() == 1u64 && changes[0].slot == slot && qo_state_to_u8(changes[0].state) == want
+}
+
+priv fn qo_jtm_pred_exit_states(own: compiler.FnOwnership, bi: u64) -> Vec<u8> {
+    let entry = own.blocks[bi].entry
+    let ns = entry.len()
+    let st: Vec<u8> = [qo_state_to_u8(entry[s]) for s in 0..ns]
+    for io in own.blocks[bi].insts {
+        for ch in io.changes {
+            let su = ch.slot.to_u64()
+            if su < ns { st[su] = qo_state_to_u8(ch.state) }
+        }
+    }
+    st
+}
+
+priv fn qo_jtm_slot_state_before(own: compiler.FnOwnership, bi: u64, stop_ii: u64, slot: u32) -> u8 {
+    let st = qo_state_to_u8(own.blocks[bi].entry[slot.to_u64()])
+    let ios = own.blocks[bi].insts
+    for ii in 0..stop_ii {
+        for ch in ios[ii].changes {
+            if ch.slot == slot { st = qo_state_to_u8(ch.state) }
+        }
+    }
+    st
+}
+
+@derive(Copy)
+priv struct QoJtmTag {
+    priv enum_hash: u32
+    priv r_enum: u32
+    priv r_tag: u32
+    priv tag_ty: u32
+    priv tag_bw: u64
+    priv n_variants: u64
+}
+
+priv fn qo_jtm_parse_load_head(
+    ctx: QoJtmCtx, mut vm: blood.prove.VerifiedModule, jb: u64, dst: u32, place: compiler.BirPlace,
+) -> Option<CbrJtmPrefix> {
+    if place.projections.len() != 0u64 || ctx.own.blocks[jb].insts[0].changes.len() != 0u64 { return .None }
+    let i0 = ctx.f.blocks[jb].insts[0]
+    let s0 = place.root
+    if !cbr_jtm_plain_slot(mut vm, ctx.f, ctx.own, s0, false) || !cbr_jtm_load_own_ok(i0.ownership, dst, s0) {
+        return .None
+    }
+    let du = dst.to_u64()
+    if du >= ctx.f.reg_types.len()
+        || ctx.stats.def_count[du] != 1u32
+        || ctx.stats.use_count[du] != 1u32
+        || ctx.stats.own_reg_used[du]
+        || ctx.f.reg_types[du] != ctx.f.slots[s0.to_u64()].ty
+    {
+        return .None
+    }
+    .Some(CbrJtmPrefix {
+        kind: .Load, tag_ii: 1u64, r_enum: dst, in_slot: s0, enum_ty: ctx.f.slots[s0.to_u64()].ty, chain_slots: [],
+    })
+}
+
+priv fn qo_jtm_parse_take_chain(
+    ctx: QoJtmCtx, mut vm: blood.prove.VerifiedModule, jb: u64,
+) -> Option<CbrJtmPrefix> {
+    let blk = ctx.f.blocks[jb]
+    let ob = ctx.own.blocks[jb]
+    let ni = blk.insts.len()
+    let nr = ctx.f.reg_types.len()
+    let in_slot: u32 = std.u32.MAX
+    let enum_ty: u32 = std.u32.MAX
+    let chain_slots: Vec<u32> = []
+    let idx: u64 = 0u64
+    for step in 0..QO_JTM_MAX_CHAIN {
+        if idx >= ni { return .None }
+        let ti = blk.insts[idx]
+        let .TakeSlot { dst: ri, slot: si } = ti.op else { return .None }
+        if !cbr_jtm_plain_slot(mut vm, ctx.f, ctx.own, si, true)
+            || !cbr_jtm_take_own_ok(ti.ownership, ri, si)
+            || !qo_jtm_single_change(ob.insts[idx].changes, si, QO_ST_UNINIT)
+        {
+            return .None
+        }
+        let riu = ri.to_u64()
+        let siu = si.to_u64()
+        if riu >= nr
+            || ctx.stats.def_count[riu] != 1u32
+            || ctx.stats.use_count[riu] == std.u32.MAX
+            || ctx.stats.own_reg_used[riu]
+            || ctx.f.reg_types[riu] != ctx.f.slots[siu].ty
+        {
+            return .None
+        }
+        if step == 0u64 {
+            if !(ob.entry[siu] is .Init) { return .None }
+            in_slot = si
+            enum_ty = ctx.f.slots[siu].ty
+        } else if !(ob.entry[siu] is .Uninit)
+            || ctx.f.slots[siu].ty != enum_ty
+            || cbr_u32_vec_contains(chain_slots, si)
+        {
+            return .None
+        }
+        chain_slots.push(si)
+        if idx + 1u64 < ni {
+            let sti = blk.insts[idx + 1u64]
+            if sti.op is .StorePlace { place, src } {
+                if !(sti.ownership is .None)
+                    || place.projections.len() != 0u64
+                    || src != ri
+                    || ctx.stats.use_count[riu] != 1u32
+                    || !qo_jtm_single_change(ob.insts[idx + 1u64].changes, place.root, QO_ST_INIT)
+                    || idx + 2u64 >= ni
+                {
+                    return .None
+                }
+                let .TakeSlot { slot: next_s, .. } = blk.insts[idx + 2u64].op else { return .None }
+                if next_s != place.root { return .None }
+                idx += 2u64
+                continue
+            }
+        }
+        return .Some(CbrJtmPrefix {
+            kind: .TakeChain, tag_ii: idx + 1u64, r_enum: ri, in_slot, enum_ty, chain_slots,
+        })
+    }
+    .None
+}
+
+priv fn qo_jtm_parse_tag(
+    ctx: QoJtmCtx, mut vm: blood.prove.VerifiedModule, jb: u64, head: CbrJtmPrefix,
+) -> Option<QoJtmTag> {
+    let blk = ctx.f.blocks[jb]
+    if head.tag_ii >= blk.insts.len() { return .None }
+    let tinst = blk.insts[head.tag_ii]
+    if !(tinst.ownership is .None) || ctx.own.blocks[jb].insts[head.tag_ii].changes.len() != 0u64 { return .None }
+    let .ExtractEnumTag { dst: r_tag, enum_hash, src: tag_src } = tinst.op else { return .None }
+    let nr = ctx.f.reg_types.len()
+    let r_enum = head.r_enum
+    let enum_ty = head.enum_ty
+    if head.kind is .Reg {
+        let su = tag_src.to_u64()
+        if su >= nr || ctx.stats.def_count[su] != 1u32 { return .None }
+        r_enum = tag_src
+        enum_ty = ctx.f.reg_types[su]
+    } else if tag_src != r_enum {
+        return .None
+    }
+    let n_variants = cbr_jtm_enum_nvariants(ctx.m, mut vm, enum_ty, enum_hash)?
+    let rtu = r_tag.to_u64()
+    if rtu >= nr || ctx.stats.def_count[rtu] != 1u32 || ctx.stats.use_count[rtu] != 1u32 || ctx.stats.own_reg_used[rtu] {
+        return .None
+    }
+    let tag_ty = ctx.f.reg_types[rtu]
+    if tag_ty.to_u64() >= ctx.m.types.len() { return .None }
+    let .Scalar { scalar: tag_sc } = ctx.m.types[tag_ty.to_u64()] else { return .None }
+    if !compiler.is_int(tag_sc) || compiler.is_signed_int(tag_sc) { return .None }
+    let tag_bw = compiler.bit_width(tag_sc)
+    if tag_bw == 0u64 || tag_bw > 64u64 { return .None }
+    if n_variants > 0u64 && !cbr_jtm_fits_uint(n_variants - 1u64, tag_bw) { return .None }
+    .Some(QoJtmTag { enum_hash, r_enum, r_tag, tag_ty, tag_bw, n_variants })
+}
+
+priv fn qo_jtm_parse_branch_tail(
+    ctx: QoJtmCtx, jb: u64, tag_ii: u64, tag: QoJtmTag,
+) -> Option<(bool, u64)> {
+    let blk = ctx.f.blocks[jb]
+    let ob = ctx.own.blocks[jb]
+    let nr = ctx.f.reg_types.len()
+    let kinst = blk.insts[tag_ii + 1u64]
+    if !(kinst.ownership is .None) || ob.insts[tag_ii + 1u64].changes.len() != 0u64 { return .None }
+    let .Const { dst: r_k, value: .Scalar { scalar: k_sc, bits: k_val } } = kinst.op else { return .None }
+    let rku = r_k.to_u64()
+    let bw = compiler.bit_width(k_sc)
+    if rku >= nr
+        || bw > 64u64
+        || !cbr_jtm_fits_uint(k_val, bw)
+        || !compiler.node_has_scalar(ctx.m.types[tag.tag_ty.to_u64()], k_sc)
+        || ctx.f.reg_types[rku].to_u64() >= ctx.m.types.len()
+        || !compiler.node_has_scalar(ctx.m.types[ctx.f.reg_types[rku].to_u64()], k_sc)
+        || ctx.stats.def_count[rku] != 1u32
+        || ctx.stats.use_count[rku] != 1u32
+        || ctx.stats.own_reg_used[rku]
+    {
+        return .None
+    }
+    let cinst = blk.insts[tag_ii + 2u64]
+    if !(cinst.ownership is .None) || ob.insts[tag_ii + 2u64].changes.len() != 0u64 { return .None }
+    let .Binary { dst: r_cmp, operand_ty, op: bop, lhs, rhs } = cinst.op else { return .None }
+    if !(bop is .Eq | .Ne)
+        || !compiler.same_bir_ty(ctx.m, operand_ty, tag.tag_ty)
+        || !((lhs == tag.r_tag && rhs == r_k) || (lhs == r_k && rhs == tag.r_tag))
+    {
+        return .None
+    }
+    let rcu = r_cmp.to_u64()
+    if rcu >= nr
+        || ctx.f.reg_types[rcu].to_u64() >= ctx.m.types.len()
+        || !(ctx.m.types[ctx.f.reg_types[rcu].to_u64()] is .Bool)
+        || ctx.stats.def_count[rcu] != 1u32
+        || ctx.stats.use_count[rcu] != 1u32
+        || ctx.stats.own_reg_used[rcu]
+    {
+        return .None
+    }
+    let .Branch { cond, .. } = blk.term else { return .None }
+    if cond != r_cmp { return .None }
+    .Some((bop is .Eq, k_val))
+}
+
+priv fn qo_jtm_parse_join(
+    m: compiler.BirModule,
+    mut vm: blood.prove.VerifiedModule,
+    f: compiler.BirFunction,
+    own: compiler.FnOwnership,
+    stats: CbrRegStats,
+    jb: u64,
+) -> Option<CbrJtmJoin> {
+    let blk = f.blocks[jb]
+    if !(blk.term is .Switch || blk.term is .Branch) { return .None }
+    let ob = own.blocks[jb]
+    if ob.dead_on_entry.len() != 0u64 { return .None }
+    let ni = blk.insts.len()
+    if ni == 0u64 { return .None }
+    for ii in 0..ni {
+        if !cbr_jtm_no_liveness(ob.insts[ii]) { return .None }
+    }
+    let ctx = QoJtmCtx { m, f, own, stats }
+    let head = match blk.insts[0].op {
+        .ExtractEnumTag { .. } => CbrJtmPrefix {
+            kind: .Reg, tag_ii: 0u64, r_enum: std.u32.MAX, in_slot: std.u32.MAX, enum_ty: std.u32.MAX, chain_slots: [],
+        }
+        .LoadPlace { dst, place } => qo_jtm_parse_load_head(ctx, mut vm, jb, dst, place)?
+        .TakeSlot { .. } => qo_jtm_parse_take_chain(ctx, mut vm, jb)?
+        _ => return .None
+    }
+    let tag = qo_jtm_parse_tag(ctx, mut vm, jb, head)?
+    if head.tag_ii + 1u64 == ni {
+        let .Switch { discr, discr_ty, cases, .. } = blk.term else { return .None }
+        if discr != tag.r_tag || !compiler.node_has_scalar(m.types[tag.tag_ty.to_u64()], discr_ty) { return .None }
+        for c in cases {
+            if !cbr_jtm_fits_uint(c.case, tag.tag_bw) { return .None }
+        }
+        return .Some(CbrJtmJoin {
+            kind: head.kind, enum_hash: tag.enum_hash, r_enum: tag.r_enum, in_slot: head.in_slot,
+            chain_slots: head.chain_slots, is_switch: true, eq_op: false, cmp_val: 0u64,
+            tag_bw: tag.tag_bw, n_variants: tag.n_variants,
+        })
+    }
+    if head.tag_ii + 3u64 == ni {
+        let (eq_op, cmp_val) = qo_jtm_parse_branch_tail(ctx, jb, head.tag_ii, tag)?
+        return .Some(CbrJtmJoin {
+            kind: head.kind, enum_hash: tag.enum_hash, r_enum: tag.r_enum, in_slot: head.in_slot,
+            chain_slots: head.chain_slots, is_switch: false, eq_op, cmp_val,
+            tag_bw: tag.tag_bw, n_variants: tag.n_variants,
+        })
+    }
+    .None
+}
+
+priv fn qo_jtm_parse_trampoline(
+    ctx: QoJtmCtx,
+    mut vm: blood.prove.VerifiedModule,
+    join: CbrJtmJoin,
+    join_bb: u32,
+    pred_bb: u32,
+    arm_bb: u32,
+    variant_idx: u32,
+) -> Option<(u32, Vec<CbrJtmBind>)> {
+    let arm_u = arm_bb.to_u64()
+    if arm_u == 0u64 || arm_bb == join_bb || arm_bb == pred_bb { return .None }
+    let aob = ctx.own.blocks[arm_u]
+    if aob.dead_on_entry.len() != 0u64 { return .None }
+    let ablk = ctx.f.blocks[arm_u]
+    let .Jump { target: body_bb } = ablk.term else { return .None }
+    if body_bb.to_u64() >= ctx.f.blocks.len() || body_bb == arm_bb || body_bb == join_bb || body_bb == pred_bb {
+        return .None
+    }
+    let ni = ablk.insts.len()
+    if (ni & 1u64) != 0u64 || ni > QO_JTM_MAX_BINDS * 2u64 { return .None }
+    let nb_binds = ni >> 1u64
+    let nr = ctx.f.reg_types.len()
+    let binds: Vec<CbrJtmBind> = Vec.with_capacity(nb_binds)
+    for j in 0..nb_binds {
+        let ei = ablk.insts[j * 2u64]
+        let eio = aob.insts[j * 2u64]
+        if !(ei.ownership is .None) || !cbr_jtm_no_liveness(eio) || eio.changes.len() != 0u64 { return .None }
+        let .ExtractEnumField { dst: r_tmp, enum_hash, variant_idx: ev, field_idx, src } = ei.op else { return .None }
+        let rtu = r_tmp.to_u64()
+        if enum_hash != join.enum_hash
+            || ev != variant_idx
+            || src != join.r_enum
+            || rtu >= nr
+            || ctx.stats.def_count[rtu] != 1u32
+            || ctx.stats.use_count[rtu] != 1u32
+            || ctx.stats.own_reg_used[rtu]
+        {
+            return .None
+        }
+        let si = ablk.insts[j * 2u64 + 1u64]
+        let sio = aob.insts[j * 2u64 + 1u64]
+        if !(si.ownership is .None) || !cbr_jtm_no_liveness(sio) { return .None }
+        let .StorePlace { place, src: ssrc } = si.op else { return .None }
+        if place.projections.len() != 0u64 || ssrc != r_tmp { return .None }
+        let s_bind = place.root
+        if !cbr_jtm_plain_slot(mut vm, ctx.f, ctx.own, s_bind, true) || cbr_u32_vec_contains(join.chain_slots, s_bind) {
+            return .None
+        }
+        for prev in binds {
+            if prev.slot == s_bind { return .None }
+        }
+        let bty = ctx.f.slots[s_bind.to_u64()].ty
+        if ctx.f.reg_types[rtu] != bty { return .None }
+        let init_change = if sio.changes.len() == 0u64 {
+            if !(aob.entry[s_bind.to_u64()] is .Init) { return .None }
+            false
+        } else if qo_jtm_single_change(sio.changes, s_bind, QO_ST_INIT) {
+            if !(aob.entry[s_bind.to_u64()] is .Uninit | .Maybe) { return .None }
+            true
+        } else {
+            return .None
+        }
+        binds.push(CbrJtmBind {
+            field_idx,
+            slot: s_bind,
+            ty: bty,
+            init_change,
+            origin: si.origin,
+            body_start: si.body_start,
+            body_len: si.body_len,
+        })
+    }
+    .Some((body_bb, binds))
+}
+
+priv fn qo_jtm_binds_has_slot(binds: Vec<CbrJtmBind>, slot: u32) -> bool {
+    for b in binds {
+        if b.slot == slot { break true }
+    } else { false }
+}
+
+@derive(Copy)
+priv struct QoJtmSuccCount {
+    priv succ: u32
+    priv cnt: u32
+}
+
+/// Lazy per-join cache for `qo_jtm_enum_reg_ok`, storing distinct successor `ExtractEnumField`
+/// counts for one immutable `f` where each `join_bb` fixes `(r_enum, enum_hash)`. Unlike
+/// `CbrJtmEnumCache`, entries omit `pred_count_after` so they remain valid across filter rounds.
+priv struct QoJtmEnumCache {
+    priv seen_epoch: Vec<u64>
+    priv next_epoch: u64
+    priv succs: Vec<u32>
+    priv offsets: Vec<u64>
+    priv lens: Vec<u64>
+    priv entries: Vec<QoJtmSuccCount>
+}
+
+priv fn qo_jtm_enum_cache() -> QoJtmEnumCache {
+    QoJtmEnumCache {
+        seen_epoch: [],
+        next_epoch: 0u64,
+        succs: [],
+        offsets: [],
+        lens: [],
+        entries: [],
+    }
+}
+
+priv fn qo_jtm_enum_reg_ok(
+    f: compiler.BirFunction,
+    jb: u64,
+    join: CbrJtmJoin,
+    stats: CbrRegStats,
+    pred_bb: u32,
+    target_bb: u32,
+    pred_count_after: Vec<u32>,
+    mut cache: QoJtmEnumCache,
+) -> bool {
+    if join.kind is .Reg { return true }
+    let r = join.r_enum
+    let ru = r.to_u64()
+    if join.kind is .Load { return stats.use_count[ru] == 1u32 }
+    if stats.use_count[ru] == std.u32.MAX { return false }
+    let nb = f.blocks.len()
+    if cache.offsets.len() < nb {
+        cache.offsets = Vec.filled(nb, std.u64.MAX)
+        cache.lens = Vec.filled(nb, 0u64)
+        cache.seen_epoch = Vec.filled(nb, 0u64)
+        cache.next_epoch = 0u64
+        cache.entries.clear()
+    }
+    let start = cache.offsets[jb]
+    if start == std.u64.MAX {
+        cache.next_epoch += 1u64
+        let epoch = cache.next_epoch
+        cache.succs.clear()
+        compiler.term_push_succs(f.blocks[jb].term, mut cache.succs)
+        let eh = join.enum_hash
+        start = cache.entries.len()
+        let n_succ = cache.succs.len()
+        for si in 0..n_succ {
+            let s32 = cache.succs[si]
+            let su = s32.to_u64()
+            if su == 0u64 || su >= nb || su == jb { continue }
+            if cache.seen_epoch[su] == epoch { continue }
+            cache.seen_epoch[su] = epoch
+            let cnt: u32 = 0u32
+            for inst in f.blocks[su].insts {
+                if inst.op is .ExtractEnumField { enum_hash, src, .. } && enum_hash == eh && src == r {
+                    cnt = std.u32.saturating_add(cnt, 1u32)
+                }
+            }
+            if cnt > 0u32 {
+                cache.entries.push(QoJtmSuccCount { succ: s32, cnt })
+            }
+        }
+        cache.offsets[jb] = start
+        cache.lens[jb] = cache.entries.len() - start
+    }
+    let end = start + cache.lens[jb]
+    let allowed: u32 = 1u32
+    for ei in start..end {
+        let sc = cache.entries[ei]
+        if sc.succ != pred_bb && sc.succ != target_bb && pred_count_after[sc.succ.to_u64()] == 1u32 {
+            allowed = std.u32.saturating_add(allowed, sc.cnt)
+        }
+    }
+    allowed == stats.use_count[ru]
+}
+
+priv fn qo_jtm_narrow_entries(
+    f: compiler.BirFunction,
+    before_own: compiler.FnOwnership,
+    mut new_own: compiler.FnOwnership,
+    mslots: Vec<u32>,
+) -> bool {
+    let nm = mslots.len()
+    if nm == 0u64 { return true }
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let slot_to_k: Vec<u32> = Vec.filled(ns, std.u32.MAX)
+    for k in 0..nm { slot_to_k[mslots[k].to_u64()] = k.to_u32() }
+    let entry_st: Vec<u8> = Vec.filled(nb * nm, QO_ST_UNINIT)
+    let reached: Vec<bool> = Vec.filled(nb, false)
+    let dirty: Vec<bool> = Vec.filled(nb, false)
+    let work: Vec<u64> = []
+    if nb > 0u64 {
+        reached[0] = true
+        dirty[0] = true
+        work.push(0u64)
+        for k in 0..nm {
+            entry_st[k] = qo_state_to_u8(before_own.blocks[0].entry[mslots[k].to_u64()])
+        }
+    }
+    let cur: Vec<u8> = Vec.filled(nm, QO_ST_UNINIT)
+    let succs: Vec<u32> = []
+    loop {
+        let bi = work.pop() ?? break
+        dirty[bi] = false
+        let base = bi * nm
+        cur.copy_from_slice(0u64, entry_st.view_of(), base, nm)
+        for io in new_own.blocks[bi].insts {
+            for ch in io.changes {
+                let su = ch.slot.to_u64()
+                if su < ns && slot_to_k[su] != std.u32.MAX {
+                    cur[slot_to_k[su].to_u64()] = qo_state_to_u8(ch.state)
+                }
+            }
+        }
+        succs.clear()
+        compiler.term_push_succs(f.blocks[bi].term, mut succs)
+        for s32 in succs {
+            let ti = s32.to_u64()
+            if ti >= nb { continue }
+            let tbase = ti * nm
+            if !reached[ti] {
+                reached[ti] = true
+                if !dirty[ti] {
+                    dirty[ti] = true
+                    work.push(ti)
+                }
+                entry_st.copy_from_slice(tbase, cur.view_of(), 0u64, nm)
+            } else {
+                for k in 0..nm {
+                    let prev = entry_st[tbase + k]
+                    if prev != QO_ST_MAYBE && prev != cur[k] {
+                        entry_st[tbase + k] = QO_ST_MAYBE
+                        if !dirty[ti] {
+                            dirty[ti] = true
+                            work.push(ti)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for bi in 0..nb {
+        if !reached[bi] || qo_is_trap_filler(f.blocks[bi], before_own.blocks[bi].entry) { continue }
+        let base = bi * nm
+        for k in 0..nm {
+            let s = mslots[k].to_u64()
+            let old_v = qo_state_to_u8(before_own.blocks[bi].entry[s])
+            let new_v = entry_st[base + k]
+            if old_v != new_v && old_v != QO_ST_MAYBE { return false }
+            cur[k] = new_v
+        }
+        for io in new_own.blocks[bi].insts {
+            for ch in io.changes {
+                let su = ch.slot.to_u64()
+                if su < ns && slot_to_k[su] != std.u32.MAX {
+                    let k = slot_to_k[su].to_u64()
+                    let nxt = qo_state_to_u8(ch.state)
+                    if cur[k] == nxt { return false }
+                    cur[k] = nxt
+                }
+            }
+        }
+    }
+    for bi in 0..nb {
+        if !reached[bi] || qo_is_trap_filler(f.blocks[bi], before_own.blocks[bi].entry) { continue }
+        let base = bi * nm
+        for k in 0..nm {
+            new_own.blocks[bi].entry[mslots[k].to_u64()] = qo_state_from_u8(entry_st[base + k])
+        }
+    }
+    true
+}

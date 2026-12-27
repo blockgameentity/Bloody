@@ -1,0 +1,403 @@
+namespace blood.query;
+
+// A seal answers one question at one K2 pin. It is never a branch head: the log bytes it
+// names can be reaped at any moment, so reuse re-checks the pin, the stage domains, the
+// question's roots and parameters, the ban epoch and the interner prefix before a hit.
+// The file sits beside the log as HEAD and is replaced whole, never appended or synced.
+
+pub const SEAL_DOMAIN: str = "b2.query.seal.v35"
+/// Lockstep with `SEAL_DOMAIN`: bump alongside `SEAL_DOMAIN` whenever `QueryIndex` or its payload
+/// semantics change so `selection.index` (`IndexKind.Selection`) never trails `HEAD`.
+priv const SELECTION_SEAL_DOMAIN: str = "b2.query.selection.v29"
+priv const SEAL_COVERAGE_DOMAIN: str = "b2.query.coverage.v3"
+priv const SEAL_TRAILER: u64 = 32
+priv const SEAL_LIMIT: u64 = 4096
+
+/// The accepted cache state for one pin: which log and root passed admission, how much
+/// ordinal prefix the pins may resolve, and the exact question they answer.
+@derive(Eq, bind.Pack, Copy)
+pub struct QueryIndex {
+    pin: CacheStamp
+    domains: StageDomains
+    opened: BanFence
+    coverage: blood_core.ContentDigest
+    /// Question identity shared across root selections, excluding verified content-addressed
+    /// cohort-roster parameters. Individual memos still require matching pin, domains, ban fence,
+    /// and valid recorded reads.
+    facts: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    checkout: Option<blood_core.ContentDigest>
+    catalog: Option<blood_core.ContentDigest>
+    intern_len: u32
+    library: u32 = 0
+    intern_digest: blood_core.ContentDigest
+    image: Image
+    bad: u64
+    pending: u64
+    certified: bool
+    /// True when `seed_parent` retained a `.Settled`-replayed root memo whose reads
+    /// were only validated against a dirty wave, or when a `.WhenClean` wave skipped
+    /// constant baking (`collect_dependencies = true`). Disables exact-root and
+    /// workspace-covered shortcuts until a clean `.WhenClean` wave re-validates and
+    /// re-seals at this pin.
+    unverified_roots: bool = false
+    /// True when a partial retirement (`retire_unclean_seeds`, non-transitive
+    /// `retire_target_readers`, `seed_parent` target-dirty retire, or `retire_skipped`)
+    /// may have left surviving memos whose stored ranks no longer dominate their
+    /// providers. Disables `wave.ranked` until a fresh cold cache rebuilds ranks.
+    unverified_ranks: bool = false
+    /// True when this `.BranchGreen` image inherited unvisited memos from a different root set
+    /// via cross-root facts reuse (so a later `.WhenClean` delta declines reusing it unless the
+    /// caller is at the accepted head and `borrow_dir` holds a clean workspace seal certifying it).
+    /// Cleared on a fresh cold rebuild or an ordinary workspace borrow.
+    mixed: bool = false
+}
+
+/// The seal's log metadata is checked here; the log bytes themselves are opened by the cache
+/// open path, which refuses a span the seal does not describe.
+pub fn read_seal(dir: str) -> QueryIndex needs { std.sys.Fs } fails { CacheFault } {
+    read_index(dir, .BranchGreen)?
+}
+
+pub fn read_index(dir: str, kind: IndexKind) -> QueryIndex needs { std.sys.Fs } fails { CacheFault } {
+    let (index, _) = read_envelope(dir, kind)?
+    index
+}
+
+priv fn seal_io_fault(err: std.sys.IoError) -> CacheFault {
+    if err.kind is .NotFound || err.kind is .NotDir { CacheFault.Missing } else { CacheFault.Damaged }
+}
+
+priv fn read_envelope(dir: str, kind: IndexKind) -> (QueryIndex, Option<blood_core.ContentDigest>) needs { std.sys.Fs } fails { CacheFault } {
+    let path = seal_path(dir, kind)
+    let named = try { std.sys.Fs.lstat(path)? } catch { err => fail seal_io_fault(err) }
+    if !(named.kind is std.sys.FileKind.File) { fail CacheFault.Damaged }
+    let .Some(named_id) = named.file_id() else { fail CacheFault.Damaged }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch { err => fail seal_io_fault(err) }
+    defer std.sys.close_quiet(move fd)
+    let held = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
+    if !(held.kind is std.sys.FileKind.File) || held.file_id() != .Some(named_id) { fail CacheFault.Damaged }
+    if held.len <= SEAL_TRAILER || held.len > SEAL_LIMIT { fail CacheFault.Damaged }
+    let bytes = blood.store_v2.read_range(fd, 0, held.len) ?? fail CacheFault.Damaged
+    seal_decode(bytes.view_of(), kind)?
+}
+
+priv fn catalog_matches(seal: QueryIndex, request: QueryRequest) -> bool {
+    match request.catalog {
+        .Some(expected) => seal.catalog == .Some(expected)
+        // Callers without a pinned catalog (workspace seal borrows and the pre-catalog
+        // `repeat_check` after `checkout_edit`) leave `request.catalog` as `.None`.
+        .None => true
+    }
+}
+
+/// A seal is reusable only for the pin it was minted at. A different owner, generation,
+/// pinned catalog, stage domain, requested root, parameter set or ban epoch never hits.
+pub fn reusable(seal: QueryIndex, pin: CacheStamp, request: QueryRequest) -> bool {
+    admits_parent(seal, pin, request) && seal.coverage == seal_coverage(request)
+}
+
+/// A seal may be resealed in place (updating a changed `checkout` against the same verified
+/// `Image`) when it strictly matches the live pin, domains, ban epoch, coverage, exact catalog
+/// (never treating an unpinned `.None` request as matching a pinned catalog), library ordinal,
+/// verification state, and selection shared-question envelope digest. Leaving `checkout` equal
+/// returns `false` so direct `install_log` maintenance calls still reach `plan_writer`
+/// (`run_query` never calls `engine_install` when every field matches).
+priv fn resealable(
+    seal: QueryIndex, pin: CacheStamp, library: u32, request: QueryRequest,
+    wave: Wave, shared: Option<blood_core.ContentDigest>
+) -> bool {
+    if seal.checkout == request.checkout { return false }
+    if !reusable(seal, pin, request) { return false }
+    if seal.catalog != request.catalog || seal.library != library { return false }
+    if seal.unverified_roots || wave.unverified_roots || seal.unverified_ranks != wave.unverified_ranks { return false }
+    if wave.domains != request.domains { return false }
+    match request.index {
+        .BranchGreen => shared is .None
+        .Selection => shared == .Some(shared_question(request))
+    }
+}
+
+priv fn admits_parent(seal: QueryIndex, pin: CacheStamp, request: QueryRequest) -> bool {
+    if seal.pin != pin || !seal_shape_ok(seal) { return false }
+    if seal.domains != request.domains { return false }
+    if !catalog_matches(seal, request) { return false }
+    seal.opened.permits(request.ban, request.domains.check.space)
+}
+
+/// Admit the ordinal prefix from the same pair as the memo image.
+fn QueryIndex.open_packs(
+    seal: QueryIndex, root: str, std_proof_dir: Option<str> = .None,
+) -> (str, OrdinalInterner) needs { std.sys.Fs } fails { CacheFault } {
+    let dir = seal.image.slot.dir(root)
+    check_image(dir, seal.image, std_proof_dir)?
+    let ix = open_ordinals(
+        dir, seal.image.tail, seal.intern_len, seal.intern_digest,
+        seal.image.prefix, std_proof_dir,
+    )?
+    (dir, ix)
+}
+
+/// Verify the memo image and ordinal frame chain without retaining mappings or
+/// populating ordinal directory tables.
+fn QueryIndex.verify_packs(
+    seal: QueryIndex, root: str, std_proof_dir: Option<str> = .None,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let dir = seal.image.slot.dir(root)
+    check_image(dir, seal.image, std_proof_dir)?
+    verify_ordinals(dir, seal.image, seal.intern_len, seal.intern_digest)?
+}
+
+/// The exact workspace capture that produced a green check can be answered
+/// before importing it again. It must still describe the live K2 owner, the
+/// same fully pinned question, and an intact cache. A miss goes through ingest.
+pub fn repeat_check(pin: CacheStamp, request: QueryRequest) -> bool needs { std.sys.Fs } {
+    if request.index is .Selection || request.mode is .Cold || request.checkout is .None || !workspace_roots(request.scope) { return false }
+    let seal = read_seal(request.cache_dir) ?? return false
+    if seal.checkout != request.checkout || seal.unverified_roots || !reusable(seal, pin, request) { return false }
+    seal.verify_packs(request.cache_dir, request_std_proof_dir(request)) ?? return false
+    true
+}
+
+/// Publish the sealed state of a wave that finished green. A refused or run-only wave leaves the
+/// previous seal untouched and writes nothing here, so a seal never certifies a candidate that did
+/// not pass admission.
+priv fn publish_seal(cache: Cache, image: Image, request: QueryRequest, current: blood_core.PublishFence, wave: Wave, pending_ix: Option<OrdinalInterner>) -> QueryIndex needs { std.sys.Fs } fails { CacheFault } {
+    // A cold request reads and writes no part of the cache, the seal included.
+    if cache.mode is .Cold { fail CacheFault.Invariant }
+    if cache.pin.fence != current { fail CacheFault.Stale }
+    if wave.domains != request.domains { fail CacheFault.Invariant }
+    let bad = wave.issues.len()
+    let pending = wave.pending.len()
+    if bad != 0 || pending != 0 || (wave.gap is .Some(_)) { fail CacheFault.Invariant }
+    let opened = request.ban
+    let coverage = seal_coverage(request)
+    let facts = facts_coverage(request)
+    let ancestor_subset = cache.ancestor_subset && cache.ancestor && !cache.foreign &&
+        !cache.options_changed && !cache.instance_changed
+    let mixed = match cache.parent {
+        .Some(prior) => prior.mixed || (request.index is .BranchGreen && request.scope is .Roots && prior.coverage != coverage && !ancestor_subset && (!cache.foreign || !is_workspace_borrow_coverage(prior.coverage, request, cache.options_changed)))
+        .None => false
+    }
+    let (intern_len, intern_digest) = match pending_ix {
+        .Some(ix) => (ix.flushed_len, ix.digest)
+        .None => (cache.ordinals.flushed_len, cache.ordinals.digest)
+    }
+    let seal = QueryIndex {
+        pin: cache.pin, checkout: request.checkout, catalog: request.catalog,
+        domains: wave.domains,
+        opened,
+        coverage,
+        facts,
+        library: cache.library,
+        intern_len, intern_digest,
+        image,
+        bad,
+        pending,
+        certified: true,
+        unverified_roots: wave.unverified_roots,
+        unverified_ranks: wave.unverified_ranks,
+        mixed,
+    }
+    if !seal_shape_ok(seal) { fail CacheFault.Invariant }
+    let shared = if request.index is .Selection { Option.Some(shared_question(request)) } else { Option<blood_core.ContentDigest>.None }
+    let bytes = seal_bytes(seal, request.index, shared)
+    std.sys.Fs.write_atomic(seal_path(request.cache_dir, request.index), bytes.view_of()) ?? fail CacheFault.Storage
+    seal
+}
+
+priv fn seal_path(dir: str, kind: IndexKind) -> str {
+    match kind { .BranchGreen => "$dir/HEAD", .Selection => "$dir/selection.index" }
+}
+
+priv fn index_domain(kind: IndexKind) -> str {
+    match kind { .BranchGreen => SEAL_DOMAIN, .Selection => SELECTION_SEAL_DOMAIN }
+}
+
+/// A descriptor includes every input which can change what a green cache means: the checkout
+/// owner and generation, the full snapshot image, every stage certificate, the ban epoch and
+/// the ordinal prefix the log may name.
+priv fn seal_shape_ok(h: QueryIndex) -> bool {
+    if !h.certified || h.bad != 0 || h.pending != 0 { return false }
+    if blood_core.ContentDigest.is_zero(h.facts) { return false }
+    if !seal_stamp_ok(h.pin) { return false }
+    if !h.opened.permits(h.opened, h.domains.check.space) || !seal_domains_ok(h.domains) { return false }
+    if h.library > h.intern_len || !seal_intern_ok(h.intern_len, h.intern_digest) { return false }
+    let image = h.image
+    // A pinned std prefix is the whole base tier: nothing of the project's own
+    // frozen pack sits below it, and the interner still starts inside it.
+    if image.prefix is .Some(p) && (!p.valid() || h.intern_len < p.intern_len || image.base != p.memo_size || image.root.at < p.memo_size) { return false }
+    if image.tail is .None && (image.length != image.base || image.stamp != image.base_stamp) { return false }
+    image.base != 0 && image.base <= image.length && image.root.at >= image.origin() && image.root.valid(image.length) &&
+        image.root.len.to_u64() == image.length - image.root.at
+}
+
+priv fn seal_stamp_ok(pin: CacheStamp) -> bool {
+    pin.snapshot.id() == pin.fence.head &&
+        pin.fence.generation.value != 0 &&
+        !blood_core.ContentDigest.is_zero(pin.fence.scope) &&
+        !blood_core.ContentDigest.is_zero(pin.fence.head.root) &&
+        !blood_core.ContentDigest.is_zero(pin.fence.exact)
+}
+
+fn seal_domains_ok(d: StageDomains) -> bool {
+    let space = d.check.space
+    for domain in [d.expand, d.contract, d.check, d.access, d.emit, d.bake, d.instance, d.link, d.tests] {
+        if domain.space != space || blood_core.ContentDigest.is_zero(domain.policy) { return false }
+    }
+    true
+}
+
+priv fn seal_intern_ok(len: u32, digest: blood_core.ContentDigest) -> bool {
+    len != 0 && len <= MAX_ORDINAL && !blood_core.ContentDigest.is_zero(digest)
+}
+
+priv fn seal_bytes(h: QueryIndex, kind: IndexKind, shared: Option<blood_core.ContentDigest>) -> Vec<u8> {
+    let raw = if shared is .Some(base) { blood_core.packed((h, base)) } else { blood_core.packed(h) }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + SEAL_TRAILER)
+    out.push_bytes(raw.view_of())
+    blood_core.digest(index_domain(kind), raw.view_of()).append_le(mut out)
+    out.into_vec()
+}
+
+priv fn seal_decode(bytes: [u8], kind: IndexKind) -> (QueryIndex, Option<blood_core.ContentDigest>) fails { CacheFault } {
+    if bytes.len <= SEAL_TRAILER || bytes.len > SEAL_LIMIT { fail CacheFault.Damaged }
+    let end = bytes.len - SEAL_TRAILER
+    let tag = blood_core.digest(index_domain(kind), bytes[..end])
+    if blood_core.ContentDigest.load_le(bytes, end) != .Some(tag) { fail CacheFault.Damaged }
+    let (h, shared) = match kind {
+        .BranchGreen => (blood_core.unpacked<QueryIndex>(bytes[..end]) ?? fail CacheFault.Damaged, Option<blood_core.ContentDigest>.None)
+        .Selection => {
+            let (index, base) = blood_core.unpacked<(QueryIndex, blood_core.ContentDigest)>(bytes[..end]) ?? fail CacheFault.Damaged
+            (index, Option.Some(base))
+        }
+    }
+    if !seal_shape_ok(h) { fail CacheFault.Damaged }
+    (h, shared)
+}
+
+/// One parameter observation, ordered by selector bytes so one request always digests alike.
+@derive(bind.Pack)
+priv struct SealParameter { priv key: blood_core.InputKey, priv value: Vec<u8> }
+
+@derive(bind.Pack)
+priv struct SealQuestion {
+    priv scope: QueryScope
+    priv parameters: Vec<SealParameter>
+    priv durable: Vec<str>
+    priv upstream: Option<blood_core.ContentDigest>
+}
+
+/// Identity shared across `.Selection` root sets, verified cohort rosters, and
+/// (when `close_target_key()` is present) `close_root_mode_key()` plus the
+/// `CloseTarget` fields tracked via `close_target_key()` (`options`, `exports`,
+/// `ffi_packages`, `native_callbacks`, and `state`). Keeps `triple`, `runtime`,
+/// `dev_image`, durable tier, upstream, and non-cohort parameters invariant.
+/// Matching this digest permits validation against a delta with
+/// `options_changed = true`, never a direct answer from a different question.
+priv fn shared_question(request: QueryRequest) -> blood_core.ContentDigest {
+    let key = close_target_key()
+    let params = strip_group_parameters(request.parameters)
+    if request.parameters.get_view(key) is .Some(raw) {
+        let target = blood_core.unpacked<CloseTarget>(raw.view_of())
+            ?? return seal_coverage(request)
+        let base = CloseTarget {
+            triple: move target.triple,
+            runtime: move target.runtime,
+            dev_image: target.dev_image,
+        }
+        params.insert(key, blood_core.packed(base))
+        let _ = params.remove(close_root_mode_key())
+    }
+    question_coverage(
+        QueryRequest { scope: .Workspace([]), ..request.clone() },
+        params,
+    )
+}
+
+/// The question a seal answers: the requested roots and every pinned parameter value, never a
+/// caller-supplied delta or a list of dirty rows.
+pub fn seal_coverage(request: QueryRequest) -> blood_core.ContentDigest {
+    question_coverage(request, request.parameters)
+}
+
+/// Question identity shared across root selections (normalizing `scope` and stripping verified
+/// content-addressed cohort-roster parameters). Two seals that agree here were computed under the
+/// same durable tier, upstream digest, and non-cohort parameters; their cached
+/// product sets and exact verdicts may still differ, so each memo replays only when its own reads
+/// hold.
+priv fn facts_coverage(request: QueryRequest) -> blood_core.ContentDigest {
+    question_coverage(
+        QueryRequest { scope: .Workspace([]), ..request.clone() },
+        strip_group_parameters(request.parameters),
+    )
+}
+
+/// Replace `close_target_key()` in `base_params` with its bare `(triple, runtime)` `CloseTarget`
+/// and remove the prove-only root mode. Return `(params, dev_image)` when either change applies.
+priv fn bare_close_target_params(base_params: Map<blood_core.InputKey, Vec<u8>>) -> Option<(Map<blood_core.InputKey, Vec<u8>>, bool)> {
+    let key = close_target_key()
+    let raw = base_params.get_view(key) ?? return .None
+    let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return .None
+    let dev_image = target.dev_image
+    let bare_bytes = blood_core.packed(CloseTarget { triple: move target.triple, runtime: move target.runtime })
+    let mode_key = close_root_mode_key()
+    if std.bytes.eq(bare_bytes.view_of(), raw.view_of()) && !base_params.contains(mode_key) {
+        return .None
+    }
+    let params = base_params.clone()
+    params.insert(key, move bare_bytes)
+    let _ = params.remove(mode_key)
+    .Some((move params, dev_image))
+}
+
+/// Whether a seal's coverage digest matches a workspace-wide question for `request`.
+@derive(Copy, Eq)
+priv enum WorkspaceAccessCoverage { None, All, SkipLibrary }
+
+priv fn workspace_scope_match(cov: blood_core.ContentDigest, request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> WorkspaceAccessCoverage {
+    let def_q = QueryRequest { scope: .Default(request.durable.clone()), ..request.clone() }
+    if question_coverage(def_q, params) == cov { return .SkipLibrary }
+    let ws_q = QueryRequest { scope: .Workspace([]), ..request.clone() }
+    if question_coverage(ws_q, params) == cov { return .All }
+    .None
+}
+
+@derive(Copy)
+priv enum WorkspaceTargetMatch { Exact, AllowBare }
+
+/// Match `prior_cov` against `request`'s workspace-wide scope (stripping verified cohort roster
+/// parameters), optionally falling back to the bare `(triple, runtime)` `CloseTarget`.
+priv fn workspace_borrow_match(
+    prior_cov: blood_core.ContentDigest,
+    request: QueryRequest,
+    target: WorkspaceTargetMatch,
+) -> WorkspaceAccessCoverage {
+    let base_params = strip_group_parameters(request.parameters)
+    let exact = workspace_scope_match(prior_cov, request, base_params)
+    if !(exact is .None) || target is .Exact { return exact }
+    let .Some((bare_params, _)) = bare_close_target_params(base_params) else { return .None }
+    workspace_scope_match(prior_cov, request, bare_params)
+}
+
+priv fn is_workspace_borrow_coverage(
+    prior_cov: blood_core.ContentDigest,
+    request: QueryRequest,
+    options_changed: bool,
+) -> bool {
+    let target: WorkspaceTargetMatch = if options_changed { .AllowBare } else { .Exact }
+    !(workspace_borrow_match(prior_cov, request, target) is .None)
+}
+
+priv fn question_coverage(request: QueryRequest, params: Map<blood_core.InputKey, Vec<u8>>) -> blood_core.ContentDigest {
+    let parameters: Vec<SealParameter> = []
+    for key in params.keys_view() {
+        let .Some(raw) = params.get_cloned(key) else { continue }
+        parameters.push(SealParameter { key, value: raw })
+    }
+    parameters.sort_by_key(|p: SealParameter| -> Vec<u8> { blood_core.packed(p.key) })
+    let question = SealQuestion {
+        scope: request.scope.clone(), parameters, durable: request.durable.clone(), upstream: request.upstream
+    }
+    let body = blood_core.packed(question)
+    blood_core.digest(SEAL_COVERAGE_DOMAIN, body.view_of())
+}

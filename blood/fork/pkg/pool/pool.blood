@@ -1,0 +1,244 @@
+/// Generic, bounded, linear-safe single-resource pool (`Pool<T>`).
+namespace pool
+
+/// A bounded resource pool supporting discardable and linear (`?Discard`) resources.
+///
+/// `Pool` leaves itself non-`linear` so `Pool<T>` is automatically discardable when `T` is
+/// discardable, automatically linear when `T` is linear, and structurally `Portable` when `T` is
+/// `Portable` (working directly inside `std.sync.Shared<std.sync.Mutex<Pool<T>>>`). When `T` is
+/// linear, consume the drained pool with [[Pool.into_idle]] after all outstanding tickets return.
+///
+/// Idle resources are reused in LIFO (most-recently-returned, warmest) order. Expired entries
+/// encountered lazily during [[Pool.acquire]] are staged in an internal retired queue (not counted
+/// toward `idle` or `in_use`) so `acquire` never drops a `?Discard` resource; call
+/// [[Pool.evict_expired]], [[Pool.drain_retired]], or [[Pool.close]] to retrieve and close them.
+pub struct Pool<T> {
+    priv id: u64,
+    priv config: Config,
+    priv idle: Vec<IdleEntry<T>>,
+    priv retired: Vec<T>,
+    priv in_use: u64,
+    priv closed: bool,
+    priv hits: u64,
+    priv misses: u64,
+    priv evicted_idle: u64,
+    priv evicted_lifetime: u64,
+    priv invalidated: u64,
+    priv rejected_full: u64,
+}
+
+/// Creates a new empty [[Pool]] after validating `config`.
+///
+/// Fails with [[Error.InvalidConfig]] if `config.max_size == 0` or
+/// `config.min_idle > config.max_size`.
+pub fn Pool.new<T: ?Discard>(config: Config) -> Pool<T> fails { Error } {
+    config.validate()?
+    Pool<T> {
+        id: next_pool_id(),
+        config,
+        idle: Vec.new<IdleEntry<T>>(),
+        retired: Vec.new<T>(),
+        in_use: 0,
+        closed: false,
+        hits: 0,
+        misses: 0,
+        evicted_idle: 0,
+        evicted_lifetime: 0,
+        invalidated: 0,
+        rejected_full: 0,
+    }
+}
+
+/// Returns the monotonic process-unique identifier of `p`.
+pub fn Pool.id<T: ?Discard>(p: Pool<T>) -> u64 {
+    p.id
+}
+
+/// Returns a copy of `p`'s configuration.
+pub fn Pool.config<T: ?Discard>(p: Pool<T>) -> Config {
+    p.config
+}
+
+/// Returns `true` after [[Pool.close]] has been called on `p`.
+pub fn Pool.is_closed<T: ?Discard>(p: Pool<T>) -> bool {
+    p.closed
+}
+
+/// Returns the number of lazily expired resources waiting to be drained via [[Pool.evict_expired]],
+/// [[Pool.drain_retired]], or [[Pool.close]].
+pub fn Pool.retired_len<T: ?Discard>(p: Pool<T>) -> u64 {
+    p.retired.len()
+}
+
+/// Returns how many additional idle resources can currently be pre-warmed to reach `min_idle`
+/// without exceeding `max_size` (`0` when closed).
+pub fn Pool.idle_deficit<T: ?Discard>(p: Pool<T>) -> u64 {
+    if p.closed {
+        return 0
+    }
+    let idle_n: u64 = p.idle.len()
+    let want: u64 = std.u64.saturating_sub(p.config.min_idle, idle_n)
+    let room: u64 = std.u64.saturating_sub(p.config.max_size, idle_n + p.in_use)
+    if want < room { want } else { room }
+}
+
+/// Acquires a lease from `p` at timestamp `now_ns`.
+///
+/// Reuses the warmest non-expired idle resource when available ([[AcquireOutcome.Reused]]), or
+/// reserves a slot for a new resource when `idle + in_use < max_size` ([[AcquireOutcome.Create]]).
+/// Fails with [[Error.Closed]] if closed or [[Error.Full]] if at capacity.
+pub fn Pool.acquire<T: ?Discard>(mut p: Pool<T>, now_ns: u64) -> AcquireOutcome<T> fails { Error } {
+    if p.closed {
+        fail Error.Closed
+    }
+    let (popped, di, dl): (Option<IdleEntry<T>>, u64, u64) = pop_fresh_stack<T>(
+        mut p.idle,
+        mut p.retired,
+        p.config.min_idle,
+        p.config.idle_ttl_ns,
+        p.config.max_lifetime_ns,
+        now_ns,
+    )
+    p.evicted_idle += di
+    p.evicted_lifetime += dl
+    match move popped {
+        .Some(entry) => {
+            let IdleEntry { value, created_at_ns, .. } = move entry
+            p.in_use += 1
+            p.hits += 1
+            let ticket: LeaseTicket = lease_ticket_new(p.id, created_at_ns)
+            AcquireOutcome<T>.Reused { value: move value, ticket: move ticket }
+        },
+        .None => {
+            if p.in_use >= p.config.max_size {
+                p.rejected_full += 1
+                fail Error.Full
+            }
+            p.in_use += 1
+            p.misses += 1
+            let ticket: LeaseTicket = lease_ticket_new(p.id, now_ns)
+            AcquireOutcome<T>.Create { ticket: move ticket }
+        },
+    }
+}
+
+/// Returns `value` to `p` and consumes `ticket`.
+///
+/// Returns `Option.None` when `value` is kept in the idle stack, or `Option.Some(value)` when `p`
+/// is closed or `value` has reached `max_lifetime_ns` — letting the caller close a linear resource
+/// cleanly without leaks. A closed pool is checked before `max_lifetime_ns`, so a lifetime-expired
+/// value returned after `close` does not increment `evicted_lifetime`. Traps if `ticket` was issued
+/// by a different pool.
+pub fn Pool.release<T: ?Discard>(
+    mut p: Pool<T>,
+    move ticket: LeaseTicket,
+    move value: T,
+    now_ns: u64,
+) -> Option<T> {
+    let (pool_id, created_at_ns): (u64, u64) = lease_ticket_unpack(move ticket)
+    check_pool_match(pool_id, p.id)
+    check_nonzero_in_use(p.in_use)
+    p.in_use -= 1
+    if p.closed {
+        return Option<T>.Some(move value)
+    }
+    if is_lifetime_expired(created_at_ns, now_ns, p.config.max_lifetime_ns) {
+        p.evicted_lifetime += 1
+        return Option<T>.Some(move value)
+    }
+    p.idle.push(IdleEntry<T> {
+        value: move value,
+        created_at_ns,
+        returned_at_ns: now_ns,
+    })
+    Option<T>.None
+}
+
+/// Returns `value` to `p` only when `healthy` is `true`; otherwise discards `ticket` (counting
+/// `invalidated`) and returns `Option.Some(value)` for the caller to close. Traps if `ticket` was
+/// issued by a different pool.
+pub fn Pool.release_if_healthy<T: ?Discard>(
+    mut p: Pool<T>,
+    move ticket: LeaseTicket,
+    move value: T,
+    healthy: bool,
+    now_ns: u64,
+) -> Option<T> {
+    if !healthy {
+        p.discard(move ticket)
+        return Option<T>.Some(move value)
+    }
+    p.release(move ticket, move value, now_ns)
+}
+
+/// Releases the checked-out slot represented by `ticket` without returning a resource, incrementing
+/// `invalidated`. Use when constructing a resource after [[AcquireOutcome.Create]] fails or after
+/// closing an unhealthy resource. Traps if `ticket` was issued by a different pool.
+pub fn Pool.discard<T: ?Discard>(mut p: Pool<T>, move ticket: LeaseTicket) {
+    let (pool_id, _): (u64, u64) = lease_ticket_unpack(move ticket)
+    check_pool_match(pool_id, p.id)
+    check_nonzero_in_use(p.in_use)
+    p.in_use -= 1
+    p.invalidated += 1
+}
+
+/// Drains and returns any resources previously staged during lazy expiration in [[Pool.acquire]].
+pub fn Pool.drain_retired<T: ?Discard>(mut p: Pool<T>) -> Vec<T> {
+    take_vec<T>(mut p.retired)
+}
+
+/// Evicts all expired idle resources as of `now_ns` (respecting `min_idle` for `idle_ttl_ns`, never
+/// for `max_lifetime_ns`) and returns them together with any lazily retired resources for the
+/// caller to close.
+pub fn Pool.evict_expired<T: ?Discard>(mut p: Pool<T>, now_ns: u64) -> Vec<T> {
+    let out: Vec<T> = take_vec<T>(mut p.retired)
+    let (di, dl): (u64, u64) = evict_stack<T>(
+        mut p.idle,
+        mut out,
+        p.config.min_idle,
+        p.config.idle_ttl_ns,
+        p.config.max_lifetime_ns,
+        now_ns,
+    )
+    p.evicted_idle += di
+    p.evicted_lifetime += dl
+    out
+}
+
+/// Marks `p` closed (idempotently) and returns all currently idle and retired resources for the
+/// caller to close.
+///
+/// Subsequent acquires fail with [[Error.Closed]]. Outstanding tickets may still be returned
+/// via [[Pool.release]] (which returns `Option.Some(value)`) or [[Pool.discard]], draining
+/// `in_use` to `0`.
+pub fn Pool.close<T: ?Discard>(mut p: Pool<T>) -> Vec<T> {
+    p.closed = true
+    let out: Vec<T> = take_vec<T>(mut p.retired)
+    drain_entries<T>(take_vec<IdleEntry<T>>(mut p.idle), mut out)
+    out
+}
+
+/// Consumes `p` and returns all remaining idle and retired resources so linear `Pool<T>` instances
+/// can be destroyed cleanly once every lease has been returned. Traps if `in_use > 0`.
+pub fn Pool.into_idle<T: ?Discard>(move p: Pool<T>) -> Vec<T> {
+    check_no_live_leases(p.in_use)
+    let Pool { idle, retired, .. } = move p
+    let out: Vec<T> = move retired
+    drain_entries<T>(move idle, mut out)
+    out
+}
+
+/// Returns a snapshot of `p`'s occupancy and cumulative counters.
+pub fn Pool.stats<T: ?Discard>(p: Pool<T>) -> Stats {
+    Stats {
+        idle: p.idle.len(),
+        in_use: p.in_use,
+        max_size: p.config.max_size,
+        hits: p.hits,
+        misses: p.misses,
+        evicted_idle: p.evicted_idle,
+        evicted_lifetime: p.evicted_lifetime,
+        invalidated: p.invalidated,
+        rejected_full: p.rejected_full,
+    }
+}

@@ -1,0 +1,1366 @@
+/// Lua 5.1 parser and single-pass bytecode compiler.
+namespace lua
+
+// Charged only in `block` and `subexpr` (matching Lua 5.1), which cut every grammar cycle.
+// `resolve_at` walks strictly down `funcs`, bounded by the same depth ceiling.
+priv const MAX_PARSE_DEPTH: u64 = 200
+priv const MAX_LOCALS: u64 = 1024
+priv const MAX_ARITY: u64 = 60_000
+
+@derive(Copy, Eq)
+priv enum VarargMode {
+    Fixed
+    Variadic
+}
+
+@derive(Copy, Eq)
+priv enum FuncKind {
+    Function
+    Method
+}
+
+@derive(Copy, Eq)
+priv enum CallReceiver {
+    Plain
+    WithSelf
+}
+
+priv enum ForVars {
+    Numeric(Vec<u8>)
+    Generic(Vec<Vec<u8>>)
+}
+
+priv struct LocalVar {
+    pub name: Vec<u8>
+    pub slot: u16
+    pub captured: bool
+}
+
+priv struct LoopScope {
+    pub saved_slots: u16
+    pub breaks: Vec<u64>
+}
+
+priv struct FuncState {
+    pub num_params: u16
+    pub is_vararg: bool
+    pub active_slots: u16
+    pub max_locals: u16
+    pub code: Vec<Op>
+    pub consts: Vec<ConstVal>
+    pub upvals: Vec<UpvalDesc>
+    pub locals: Vec<LocalVar>
+    pub loops: Vec<LoopScope>
+}
+
+priv struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+    pub prev_line: u32
+    pub depth: u64
+    pub protos: Vec<Proto>
+    pub funcs: Vec<FuncState>
+    pub budget: Budget
+}
+
+@derive(Copy, Eq)
+priv enum ExprDesc {
+    Val
+    Multi { pc: u64, is_call: bool }
+    Local(u16)
+    Upval(u16)
+    Global(u32)
+    IndexStack
+    FieldStack(u32)
+}
+
+@derive(Copy, Eq)
+priv enum LhsTarget {
+    Local(u16)
+    Upval(u16)
+    Global(u32)
+    Index { tbl: u16, key: u16 }
+}
+
+@derive(Copy, Eq)
+priv enum ResolvedVar {
+    Local(u16)
+    Upval(u16)
+    Global
+}
+
+@derive(Copy, Eq)
+priv enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Concat
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+priv fn parse_err(line: u32, detail: str) -> LuaErr {
+    LuaErr { kind: .Syntax, msg: "[string]:${line}: $detail" }
+}
+
+priv fn Parser.tick(mut p: Parser) fails { LuaErr } {
+    budget_charge_steps(mut p.budget, 1)?
+}
+
+priv fn Parser.take_tok_bytes(mut p: Parser) -> Vec<u8> {
+    std.mem.take(mut p.toks[p.pos].bytes)
+}
+
+priv fn Parser.peek(p: Parser) -> TokKind {
+    p.toks[p.pos].kind
+}
+
+priv fn Parser.line(p: Parser) -> u32 {
+    p.toks[p.pos].line
+}
+
+priv fn Parser.advance(mut p: Parser) {
+    p.prev_line = p.toks[p.pos].end_line
+    if p.toks[p.pos].kind != .Eof {
+        p.pos += 1
+    }
+}
+
+priv fn Parser.match_tok(mut p: Parser, kind: TokKind) -> bool {
+    if p.toks[p.pos].kind == kind {
+        p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind, what: str) fails { LuaErr } {
+    if p.toks[p.pos].kind == kind {
+        p.advance()
+        return
+    }
+    let msg: str = "expected "
+    msg.push(what)
+    fail parse_err(p.line(), msg)
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> Vec<u8> fails { LuaErr } {
+    if p.toks[p.pos].kind != .Ident {
+        fail parse_err(p.line(), "expected identifier")
+    }
+    let bs: Vec<u8> = p.take_tok_bytes()
+    p.advance()
+    bs
+}
+
+priv fn Parser.enter(mut p: Parser) fails { LuaErr } {
+    p.depth += 1
+    if p.depth > MAX_PARSE_DEPTH {
+        fail parse_err(p.line(), "chunk has too many syntax levels")
+    }
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+priv fn Parser.cur_idx(p: Parser) -> u64 {
+    p.funcs.len() - 1
+}
+
+priv fn Parser.push_func(mut p: Parser, num_params: u16, mode: VarargMode) {
+    p.funcs.push(FuncState {
+        num_params,
+        is_vararg: mode is .Variadic,
+        active_slots: 0,
+        max_locals: 0,
+        code: [],
+        consts: [],
+        upvals: [],
+        locals: [],
+        loops: [],
+    })
+}
+
+priv fn Parser.emit(mut p: Parser, op: Op) -> u64 fails { LuaErr } {
+    p.tick()?
+    budget_charge_mem(mut p.budget, OP_BYTES)?
+    let fi: u64 = p.cur_idx()
+    let pc: u64 = p.funcs[fi].code.len()
+    p.funcs[fi].code.push(op)
+    pc
+}
+
+priv fn Parser.code_len(p: Parser) -> u64 {
+    p.funcs[p.cur_idx()].code.len()
+}
+
+priv fn Parser.patch_jump(mut p: Parser, pc: u64, target: u64) fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    let diff: i64 = target.to_i64() - (pc.to_i64() + 1)
+    if diff > 2147483647 || diff < -2147483647 {
+        fail parse_err(p.line(), "control structure too long")
+    }
+    let off: i32 = diff.to_i32()
+    let cur: Op = p.funcs[fi].code[pc]
+    let next_op: Op = match cur {
+        .Jump(_) => .Jump(off),
+        .JumpIfFalse(_) => .JumpIfFalse(off),
+        .JumpIfFalseKeep(_) => .JumpIfFalseKeep(off),
+        .JumpIfTrueKeep(_) => .JumpIfTrueKeep(off),
+        .ForPrep { base, .. } => .ForPrep { base, off },
+        .ForLoop { base, .. } => .ForLoop { base, off },
+        .TForLoop { base, .. } => .TForLoop { base, off },
+        _ => cur,
+    }
+    p.funcs[fi].code[pc] = next_op
+}
+
+priv fn Parser.patch_returns(mut p: Parser, pc: u64, retc: u16) {
+    let fi: u64 = p.cur_idx()
+    let cur: Op = p.funcs[fi].code[pc]
+    let next_op: Op = match cur {
+        .Call { argc, .. } => .Call { argc, retc },
+        .CallOpen { fixed, .. } => .CallOpen { fixed, retc },
+        .Vararg(_) => .Vararg(retc),
+        _ => cur,
+    }
+    p.funcs[fi].code[pc] = next_op
+}
+
+priv fn Parser.make_tail(mut p: Parser, pc: u64) {
+    let fi: u64 = p.cur_idx()
+    let cur: Op = p.funcs[fi].code[pc]
+    let next_op: Op = match cur {
+        .Call { argc, .. } => .TailCall(argc),
+        .CallOpen { fixed, .. } => .TailCallOpen(fixed),
+        _ => cur,
+    }
+    p.funcs[fi].code[pc] = next_op
+}
+
+priv fn Parser.add_const_num(mut p: Parser, x: f64) -> u32 fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    let n: u64 = p.funcs[fi].consts.len()
+    let xb: u64 = x.to_bits()
+    let scan: u64 = if n > 64 { n - 64 } else { 0 }
+    let i: u64 = scan
+    while i < n {
+        if p.funcs[fi].consts[i] is .Num(y) {
+            if y.to_bits() == xb {
+                return i.to_u32()
+            }
+        }
+        i += 1
+    }
+    if n >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum constant count") }
+    budget_charge_mem(mut p.budget, CONST_VAL_BYTES)?
+    p.funcs[fi].consts.push(.Num(x))
+    n.to_u32()
+}
+
+priv fn bytes_eq_metered(mut budget: Budget, left: [u8], right: [u8]) -> bool fails { LuaErr } {
+    if left.len() != right.len() {
+        budget_charge_steps(mut budget, 1)?
+        return false
+    }
+    budget_charge_byte_steps(mut budget, left.len())?
+    std.bytes.eq(left, right)
+}
+
+priv fn Parser.add_const_str(mut p: Parser, move bs: Vec<u8>) -> u32 fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    let n: u64 = p.funcs[fi].consts.len()
+    let scan: u64 = if n > 64 { n - 64 } else { 0 }
+    let i: u64 = scan
+    while i < n {
+        if p.funcs[fi].consts[i] is .Str(existing) {
+            if bytes_eq_metered(mut p.budget, existing, bs)? {
+                return i.to_u32()
+            }
+        }
+        i += 1
+    }
+    if n >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum constant count") }
+    budget_charge_mem(mut p.budget, 48)?
+    p.funcs[fi].consts.push(.Str(move bs))
+    n.to_u32()
+}
+
+priv fn Parser.alloc_slot(mut p: Parser) -> u16 fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    if p.funcs[fi].active_slots.to_u64() >= MAX_LOCALS {
+        fail parse_err(p.line(), "too many local variables")
+    }
+    let s: u16 = p.funcs[fi].active_slots
+    p.funcs[fi].active_slots = s + 1
+    if p.funcs[fi].active_slots > p.funcs[fi].max_locals {
+        p.funcs[fi].max_locals = p.funcs[fi].active_slots
+    }
+    s
+}
+
+priv fn Parser.add_local(mut p: Parser, move name: Vec<u8>) -> u16 fails { LuaErr } {
+    budget_charge_mem(mut p.budget, 32)?
+    let s: u16 = p.alloc_slot()?
+    let fi: u64 = p.cur_idx()
+    p.funcs[fi].locals.push(LocalVar { name: move name, slot: s, captured: false })
+    s
+}
+
+priv fn Parser.add_local_at(mut p: Parser, move name: Vec<u8>, slot: u16) fails { LuaErr } {
+    budget_charge_mem(mut p.budget, 32)?
+    let fi: u64 = p.cur_idx()
+    p.funcs[fi].locals.push(LocalVar { name: move name, slot, captured: false })
+}
+
+priv fn Parser.leave_scope(mut p: Parser, saved_locals: u64, saved_slots: u16) fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    let any_cap: bool = false
+    let min_slot: u16 = 65535
+    let i: u64 = saved_locals
+    let n: u64 = p.funcs[fi].locals.len()
+    while i < n {
+        if p.funcs[fi].locals[i].captured {
+            any_cap = true
+            let s: u16 = p.funcs[fi].locals[i].slot
+            if s < min_slot {
+                min_slot = s
+            }
+        }
+        i += 1
+    }
+    if any_cap {
+        let _ = p.emit(.CloseUpvals(min_slot))?
+    }
+    if n > saved_locals {
+        budget_release_mem(mut p.budget, std.u64.saturating_mul(n - saved_locals, 32))
+    }
+    p.funcs[fi].locals.truncate(saved_locals)
+    p.funcs[fi].active_slots = saved_slots
+}
+
+priv fn Parser.add_upval(mut p: Parser, fi: u64, desc: UpvalDesc) -> u16 fails { LuaErr } {
+    let n: u64 = p.funcs[fi].upvals.len()
+    let i: u64 = 0
+    while i < n {
+        p.tick()?
+        if p.funcs[fi].upvals[i] == desc {
+            return i.to_u16()
+        }
+        i += 1
+    }
+    if n >= 256 {
+        fail parse_err(p.line(), "function has too many upvalues")
+    }
+    budget_charge_mem(mut p.budget, UPVAL_DESC_BYTES)?
+    p.funcs[fi].upvals.push(desc)
+    n.to_u16()
+}
+
+priv fn Parser.resolve_at(mut p: Parser, fi: u64, name: [u8]) -> ResolvedVar fails { LuaErr } {
+    let n: u64 = p.funcs[fi].locals.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if bytes_eq_metered(mut p.budget, p.funcs[fi].locals[i].name, name)? {
+            return .Local(p.funcs[fi].locals[i].slot)
+        }
+    }
+    if fi == 0 {
+        return .Global
+    }
+    let parent: ResolvedVar = p.resolve_at(fi - 1, name)?
+    match parent {
+        .Local(slot) => {
+            let pn: u64 = p.funcs[fi - 1].locals.len()
+            let j: u64 = pn
+            while j > 0 {
+                j -= 1
+                p.tick()?
+                if p.funcs[fi - 1].locals[j].slot == slot {
+                    p.funcs[fi - 1].locals[j].captured = true
+                    break
+                }
+            }
+            let uidx: u16 = p.add_upval(fi, .Local(slot))?
+            .Upval(uidx)
+        },
+        .Upval(puidx) => {
+            let uidx: u16 = p.add_upval(fi, .Upval(puidx))?
+            .Upval(uidx)
+        },
+        .Global => .Global,
+    }
+}
+
+priv fn Parser.resolve_ident(mut p: Parser) -> ExprDesc fails { LuaErr } {
+    let name = p.expect_ident()?
+    match p.resolve_at(p.cur_idx(), name)? {
+        .Local(s) => .Local(s),
+        .Upval(u) => .Upval(u),
+        .Global => .Global(p.add_const_str(move name)?),
+    }
+}
+
+priv fn Parser.discharge_one(mut p: Parser, e: ExprDesc) fails { LuaErr } {
+    match e {
+        .Val => (),
+        .Multi { pc, .. } => {
+            p.patch_returns(pc, 2)
+        },
+        .Local(s) => {
+            let _ = p.emit(.GetLocal(s))?
+        },
+        .Upval(u) => {
+            let _ = p.emit(.GetUpval(u))?
+        },
+        .Global(c) => {
+            let _ = p.emit(.GetGlobal(c))?
+        },
+        .IndexStack => {
+            let _ = p.emit(.GetTable)?
+        },
+        .FieldStack(c) => {
+            let _ = p.emit(.GetField(c))?
+        },
+    }
+}
+
+priv fn Parser.to_lhs(mut p: Parser, e: ExprDesc, line: u32) -> LhsTarget fails { LuaErr } {
+    match e {
+        .Local(s) => .Local(s),
+        .Upval(u) => .Upval(u),
+        .Global(c) => .Global(c),
+        .IndexStack | .FieldStack(_) => {
+            let ts = p.alloc_slot()?
+            let ks = p.alloc_slot()?
+            if e is .FieldStack(c) {
+                let _ = p.emit(.PushConst(c))?
+            }
+            let _ = p.emit(.SetLocal(ks))?
+            let _ = p.emit(.SetLocal(ts))?
+            .Index { tbl: ts, key: ks }
+        },
+        _ => fail parse_err(line, "syntax error: invalid assignment target"),
+    }
+}
+
+priv fn binop_of(k: TokKind) -> Option<BinOp> {
+    match k {
+        .Plus => .Some(.Add),
+        .Minus => .Some(.Sub),
+        .Star => .Some(.Mul),
+        .Slash => .Some(.Div),
+        .Percent => .Some(.Mod),
+        .Caret => .Some(.Pow),
+        .DotDot => .Some(.Concat),
+        .EqEq => .Some(.Eq),
+        .TildeEq => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .LtEq => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .GtEq => .Some(.Ge),
+        .KwAnd => .Some(.And),
+        .KwOr => .Some(.Or),
+        _ => .None,
+    }
+}
+
+priv fn binop_prec(op: BinOp) -> (u8, u8) {
+    match op {
+        .Or => (1, 1),
+        .And => (2, 2),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => (3, 3),
+        .Concat => (5, 4),
+        .Add | .Sub => (6, 6),
+        .Mul | .Div | .Mod => (7, 7),
+        .Pow => (10, 9),
+    }
+}
+
+priv fn is_block_end(k: TokKind) -> bool {
+    match k {
+        .KwEnd | .KwElse | .KwElseif | .KwUntil | .Eof => true,
+        _ => false,
+    }
+}
+
+priv fn Parser.finish_func(mut p: Parser, line: u32) -> u32 fails { LuaErr } {
+    let _ = p.emit(.Return(0))?
+    let fs: FuncState = try { p.funcs.pop()? } catch {
+        std.NotFound {} => fail parse_err(line, "internal compiler error: empty function stack"),
+    }
+    if fs.locals.len() > 0 {
+        budget_release_mem(mut p.budget, std.u64.saturating_mul(fs.locals.len(), 32))
+    }
+    if p.protos.len() >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum prototype count") }
+    budget_charge_mem(mut p.budget, PROTO_BYTES)?
+    let idx: u32 = p.protos.len().to_u32()
+    p.protos.push(Proto {
+        num_params: fs.num_params,
+        num_locals: fs.max_locals,
+        is_vararg: fs.is_vararg,
+        code: move fs.code,
+        consts: move fs.consts,
+        upvals: move fs.upvals,
+    })
+    idx
+}
+
+priv fn Parser.func_body(mut p: Parser, kind: FuncKind) -> u32 fails { LuaErr } {
+    let is_method: bool = kind is .Method
+    let line: u32 = p.line()
+    p.expect(.LParen, "'('")?
+    let param_names: Vec<Vec<u8>> = []
+    let self_bytes: u64 = if is_method { 4 } else { 0 }
+    if is_method {
+        // 24 B param slot frees after add_local; 4 B synthetic "self" stays until finish_func.
+        budget_charge_mem(mut p.budget, 24 + self_bytes)?
+        param_names.push(std.bytes.of_str("self"))
+    }
+    let is_vararg: bool = false
+    if p.peek() != .RParen {
+        loop {
+            if p.match_tok(.DotDotDot) {
+                is_vararg = true
+                break
+            }
+            if param_names.len() >= MAX_LOCALS {
+                fail parse_err(line, "too many parameters")
+            }
+            let pname: Vec<u8> = p.expect_ident()?
+            budget_charge_mem(mut p.budget, 24)?
+            param_names.push(move pname)
+            if !p.match_tok(.Comma) {
+                break
+            }
+        }
+    }
+    p.expect(.RParen, "')'")?
+    let num_params_u64: u64 = param_names.len()
+    let num_params: u16 = num_params_u64.to_u16()
+    p.push_func(num_params, if is_vararg { .Variadic } else { .Fixed })
+    for pn in move param_names {
+        let _ = p.add_local(move pn)?
+    }
+    budget_release_mem(mut p.budget, std.u64.saturating_mul(num_params_u64, 24))
+    p.block()?
+    let end_line: u32 = p.line()
+    p.expect(.KwEnd, "'end'")?
+    let proto_idx: u32 = p.finish_func(end_line)?
+    if self_bytes > 0 {
+        budget_release_mem(mut p.budget, self_bytes)
+    }
+    let _ = p.emit(.Closure(proto_idx))?
+    proto_idx
+}
+
+priv fn Parser.table_ctor(mut p: Parser) fails { LuaErr } {
+    p.expect(.LBrace, "'{'")?
+    let _ = p.emit(.NewTable)?
+    let arr_idx: u32 = 1
+    while p.peek() != .RBrace {
+        p.tick()?
+        let fline: u32 = p.line()
+        if p.match_tok(.LBracket) {
+            let ke: ExprDesc = p.expr()?
+            p.discharge_one(ke)?
+            p.expect(.RBracket, "']'")?
+            p.expect(.Eq, "'='")?
+            let ve: ExprDesc = p.expr()?
+            p.discharge_one(ve)?
+            let _ = p.emit(.SetInit)?
+        } else if p.peek() == .Ident && p.toks[p.pos + 1].kind == .Eq {
+            let name: Vec<u8> = p.expect_ident()?
+            p.advance()
+            let kc: u32 = p.add_const_str(move name)?
+            let _ = p.emit(.PushConst(kc))?
+            let ve: ExprDesc = p.expr()?
+            p.discharge_one(ve)?
+            let _ = p.emit(.SetInit)?
+        } else {
+            let ve: ExprDesc = p.expr()?
+            let pk: TokKind = p.peek()
+            let is_last: bool = pk == .RBrace
+                || ((pk == .Comma || pk == .Semi) && p.toks[p.pos + 1].kind == .RBrace)
+            if is_last {
+                match ve {
+                    .Multi { pc, .. } => {
+                        p.patch_returns(pc, 0)
+                        let _ = p.emit(.SetInitOpen(arr_idx))?
+                    },
+                    _ => {
+                        p.discharge_one(ve)?
+                        let _ = p.emit(.SetInitInt(arr_idx))?
+                    },
+                }
+            } else {
+                p.discharge_one(ve)?
+                let _ = p.emit(.SetInitInt(arr_idx))?
+                if arr_idx == std.u32.MAX { fail parse_err(fline, "too many table elements") }
+                arr_idx += 1
+            }
+        }
+        if !p.match_tok(.Comma) && !p.match_tok(.Semi) {
+            break
+        }
+    }
+    p.expect(.RBrace, "'}'")?
+}
+
+priv fn Parser.call_args(
+    mut p: Parser,
+    recv: CallReceiver,
+    line: u32,
+) -> ExprDesc fails { LuaErr } {
+    let base_argc: u64 = match recv { .WithSelf => 1, .Plain => 0 }
+    if p.match_tok(.LParen) {
+        if p.match_tok(.RParen) {
+            let pc: u64 = p.emit(.Call { argc: base_argc.to_u16(), retc: 2 })?
+            return .Multi { pc, is_call: true }
+        }
+        let (count, is_open) = p.explist_open(base_argc, "too many arguments in function call")?
+        p.expect(.RParen, "')'")?
+        let op: Op = if is_open { .CallOpen { fixed: count, retc: 2 } } else { .Call { argc: count, retc: 2 } }
+        let pc = p.emit(op)?
+        return .Multi { pc, is_call: true }
+    }
+    if p.peek() == .String {
+        let bs: Vec<u8> = p.take_tok_bytes()
+        p.advance()
+        let c: u32 = p.add_const_str(move bs)?
+        let _ = p.emit(.PushConst(c))?
+        let pc: u64 = p.emit(.Call { argc: (base_argc + 1).to_u16(), retc: 2 })?
+        return .Multi { pc, is_call: true }
+    }
+    if p.peek() == .LBrace {
+        p.table_ctor()?
+        let pc: u64 = p.emit(.Call { argc: (base_argc + 1).to_u16(), retc: 2 })?
+        return .Multi { pc, is_call: true }
+    }
+    fail parse_err(line, "function arguments expected")
+}
+
+priv fn Parser.suffixed_expr(mut p: Parser) -> ExprDesc fails { LuaErr } {
+    let line: u32 = p.line()
+    let e: ExprDesc = if p.match_tok(.LParen) {
+        let inner: ExprDesc = p.expr()?
+        p.discharge_one(inner)?
+        p.expect(.RParen, "')'")?
+        .Val
+    } else if p.peek() == .Ident {
+        p.resolve_ident()?
+    } else {
+        fail parse_err(line, "unexpected symbol")
+    }
+
+    loop {
+        let sline: u32 = p.line()
+        let k: TokKind = p.peek()
+        if k == .Dot {
+            p.advance()
+            p.discharge_one(e)?
+            let fname: Vec<u8> = p.expect_ident()?
+            let c: u32 = p.add_const_str(move fname)?
+            e = .FieldStack(c)
+        } else if k == .LBracket {
+            p.advance()
+            p.discharge_one(e)?
+            let ke: ExprDesc = p.expr()?
+            p.discharge_one(ke)?
+            p.expect(.RBracket, "']'")?
+            e = .IndexStack
+        } else if k == .Colon {
+            p.advance()
+            p.discharge_one(e)?
+            let mname: Vec<u8> = p.expect_ident()?
+            let c: u32 = p.add_const_str(move mname)?
+            let _ = p.emit(.SelfCall(c))?
+            e = p.call_args(.WithSelf, sline)?
+        } else if k == .LParen {
+            if sline != p.prev_line {
+                break
+            }
+            p.discharge_one(e)?
+            e = p.call_args(.Plain, sline)?
+        } else if k == .String || k == .LBrace {
+            p.discharge_one(e)?
+            e = p.call_args(.Plain, sline)?
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn Parser.simple_expr(mut p: Parser) -> ExprDesc fails { LuaErr } {
+    let line: u32 = p.line()
+    let k: TokKind = p.peek()
+    if k == .Number {
+        let v: f64 = p.toks[p.pos].num
+        p.advance()
+        let c: u32 = p.add_const_num(v)?
+        let _ = p.emit(.PushConst(c))?
+        return .Val
+    }
+    if k == .String {
+        let bs: Vec<u8> = p.take_tok_bytes()
+        p.advance()
+        let c: u32 = p.add_const_str(move bs)?
+        let _ = p.emit(.PushConst(c))?
+        return .Val
+    }
+    if k == .KwNil {
+        p.advance()
+        let _ = p.emit(.PushNil)?
+        return .Val
+    }
+    if k == .KwTrue {
+        p.advance()
+        let _ = p.emit(.PushTrue)?
+        return .Val
+    }
+    if k == .KwFalse {
+        p.advance()
+        let _ = p.emit(.PushFalse)?
+        return .Val
+    }
+    if k == .DotDotDot {
+        p.advance()
+        if !p.funcs[p.cur_idx()].is_vararg {
+            fail parse_err(line, "cannot use '...' outside a vararg function")
+        }
+        let pc: u64 = p.emit(.Vararg(2))?
+        return .Multi { pc, is_call: false }
+    }
+    if k == .LBrace {
+        p.table_ctor()?
+        return .Val
+    }
+    if k == .KwFunction {
+        p.advance()
+        let _ = p.func_body(.Function)?
+        return .Val
+    }
+    p.suffixed_expr()?
+}
+
+priv fn Parser.subexpr(mut p: Parser, min_prec: u8) -> ExprDesc fails { LuaErr } {
+    p.enter()?
+    let k: TokKind = p.peek()
+    let lhs: ExprDesc = if k == .Minus || k == .KwNot || k == .Hash {
+        p.advance()
+        let operand: ExprDesc = p.subexpr(8u8)?
+        p.discharge_one(operand)?
+        if k == .Minus {
+            let _ = p.emit(.Unm)?
+        } else if k == .KwNot {
+            let _ = p.emit(.Not)?
+        } else {
+            let _ = p.emit(.Len)?
+        }
+        .Val
+    } else {
+        p.simple_expr()?
+    }
+
+    loop {
+        let .Some(bop) = binop_of(p.peek()) else { break }
+        let (lprec, rprec) = binop_prec(bop)
+        if lprec <= min_prec {
+            break
+        }
+        p.advance()
+        p.discharge_one(lhs)?
+        match bop {
+            .And | .Or => {
+                let op: Op = if bop is .And { .JumpIfFalseKeep(0) } else { .JumpIfTrueKeep(0) }
+                let jmp = p.emit(op)?
+                let rhs = p.subexpr(rprec)?
+                p.discharge_one(rhs)?
+                p.patch_jump(jmp, p.code_len())?
+            },
+            _ => {
+                let rhs: ExprDesc = p.subexpr(rprec)?
+                p.discharge_one(rhs)?
+                match bop {
+                    .Add => { let _ = p.emit(.Arith(.Add))? },
+                    .Sub => { let _ = p.emit(.Arith(.Sub))? },
+                    .Mul => { let _ = p.emit(.Arith(.Mul))? },
+                    .Div => { let _ = p.emit(.Arith(.Div))? },
+                    .Mod => { let _ = p.emit(.Arith(.Mod))? },
+                    .Pow => { let _ = p.emit(.Arith(.Pow))? },
+                    .Concat => { let _ = p.emit(.Concat)? },
+                    .Eq => { let _ = p.emit(.Eq)? },
+                    .Ne => {
+                        let _ = p.emit(.Eq)?
+                        let _ = p.emit(.Not)?
+                    },
+                    .Lt => { let _ = p.emit(.Lt)? },
+                    .Le => { let _ = p.emit(.Le)? },
+                    .Gt => { let _ = p.emit(.Gt)? },
+                    .Ge => { let _ = p.emit(.Ge)? },
+                    _ => (),
+                }
+            },
+        }
+        lhs = .Val
+    }
+    p.leave()
+    lhs
+}
+
+priv fn Parser.expr(mut p: Parser) -> ExprDesc fails { LuaErr } {
+    p.subexpr(0u8)?
+}
+
+/// Parses a non-empty comma-separated expression list starting from `start_count` already-pushed
+/// fixed values, keeping a trailing multi-return expression open. Returns `(fixed_count, is_open)`.
+priv fn Parser.explist_open(
+    mut p: Parser,
+    start_count: u64,
+    limit_msg: str,
+) -> (u16, bool) fails { LuaErr } requires start_count < MAX_ARITY {
+    let count = start_count
+    loop {
+        let eline = p.line()
+        let e = p.expr()?
+        if p.match_tok(.Comma) {
+            p.discharge_one(e)?
+            count += 1
+            if count >= MAX_ARITY {
+                fail parse_err(eline, limit_msg)
+            }
+        } else if e is .Multi { pc, .. } {
+            p.patch_returns(pc, 0)
+            return (count.to_u16(), true)
+        } else {
+            p.discharge_one(e)?
+            return ((count + 1).to_u16(), false)
+        }
+    }
+}
+
+/// Parses a comma-separated expression list and leaves exactly `want` values on the stack.
+priv fn Parser.explist_exact(mut p: Parser, want: u64, line: u32) fails { LuaErr } {
+    if want > MAX_ARITY {
+        fail parse_err(line, "too many expressions in assignment")
+    }
+    let produced: u64 = 0
+    loop {
+        p.tick()?
+        let e = p.expr()?
+        let has_more = p.match_tok(.Comma)
+        if produced < want {
+            if !has_more && e is .Multi { pc, .. } {
+                p.patch_returns(pc, (want - produced + 1).to_u16())
+                produced = want
+            } else {
+                p.discharge_one(e)?
+                produced += 1
+            }
+        } else if e is .Multi { pc, .. } {
+            p.patch_returns(pc, 1)
+        } else {
+            p.discharge_one(e)?
+            let _ = p.emit(.Pop)?
+        }
+        if !has_more {
+            break
+        }
+    }
+    while produced < want {
+        let _ = p.emit(.PushNil)?
+        produced += 1
+    }
+}
+
+priv fn Parser.emit_store(mut p: Parser, tgt: LhsTarget) fails { LuaErr } {
+    match tgt {
+        .Local(s) => { let _ = p.emit(.SetLocal(s))? },
+        .Upval(u) => { let _ = p.emit(.SetUpval(u))? },
+        .Global(c) => { let _ = p.emit(.SetGlobal(c))? },
+        .Index { tbl, key } => { let _ = p.emit(.SetTableSlots { tbl, key })? },
+    }
+}
+
+priv fn Parser.block(mut p: Parser) fails { LuaErr } {
+    p.enter()?
+    while !is_block_end(p.peek()) {
+        if p.peek() == .Semi {
+            p.advance()
+        } else {
+            let is_last: bool = p.stmt()?
+            let _ = p.match_tok(.Semi)
+            if is_last {
+                if !is_block_end(p.peek()) {
+                    fail parse_err(p.line(), "'end' expected after last statement")
+                }
+                break
+            }
+        }
+    }
+    p.leave()
+}
+
+priv fn Parser.scoped_block(mut p: Parser) fails { LuaErr } {
+    let fi: u64 = p.cur_idx()
+    let saved_locals: u64 = p.funcs[fi].locals.len()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    p.block()?
+    p.leave_scope(saved_locals, saved_slots)?
+}
+
+priv fn Parser.if_stmt(mut p: Parser) fails { LuaErr } {
+    let end_jumps: Vec<u64> = []
+    p.advance() // 'if'
+    loop {
+        let ce: ExprDesc = p.expr()?
+        p.discharge_one(ce)?
+        p.expect(.KwThen, "'then'")?
+        let jf: u64 = p.emit(.JumpIfFalse(0))?
+        p.scoped_block()?
+        if p.peek() == .KwElseif {
+            end_jumps.push(p.emit(.Jump(0))?)
+            p.patch_jump(jf, p.code_len())?
+            p.advance()
+        } else if p.peek() == .KwElse {
+            end_jumps.push(p.emit(.Jump(0))?)
+            p.patch_jump(jf, p.code_len())?
+            p.advance()
+            p.scoped_block()?
+            break
+        } else {
+            p.patch_jump(jf, p.code_len())?
+            break
+        }
+    }
+    p.expect(.KwEnd, "'end'")?
+    let end_pc: u64 = p.code_len()
+    for j in end_jumps {
+        p.patch_jump(j, end_pc)?
+    }
+}
+
+priv fn Parser.finish_loop(mut p: Parser, end_pc: u64, line: u32) fails { LuaErr } {
+    let fi = p.cur_idx()
+    let lp = try { p.funcs[fi].loops.pop()? } catch {
+        std.NotFound {} => fail parse_err(line, "internal compiler error: missing loop"),
+    }
+    for bj in lp.breaks {
+        p.patch_jump(bj, end_pc)?
+    }
+}
+
+priv fn Parser.while_stmt(mut p: Parser) fails { LuaErr } {
+    p.advance() // 'while'
+    let start_pc: u64 = p.code_len()
+    let ce: ExprDesc = p.expr()?
+    p.discharge_one(ce)?
+    p.expect(.KwDo, "'do'")?
+    let exit_jmp: u64 = p.emit(.JumpIfFalse(0))?
+    let fi: u64 = p.cur_idx()
+    let saved_locals: u64 = p.funcs[fi].locals.len()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    p.funcs[fi].loops.push(LoopScope { saved_slots, breaks: [] })
+    p.block()?
+    let end_line: u32 = p.line()
+    p.expect(.KwEnd, "'end'")?
+    p.leave_scope(saved_locals, saved_slots)?
+    let back_jmp: u64 = p.emit(.Jump(0))?
+    p.patch_jump(back_jmp, start_pc)?
+    let end_pc: u64 = p.code_len()
+    p.patch_jump(exit_jmp, end_pc)?
+    p.finish_loop(end_pc, end_line)?
+}
+
+priv fn Parser.repeat_stmt(mut p: Parser) fails { LuaErr } {
+    p.advance() // 'repeat'
+    let start_pc: u64 = p.code_len()
+    let fi: u64 = p.cur_idx()
+    let saved_locals: u64 = p.funcs[fi].locals.len()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    p.funcs[fi].loops.push(LoopScope { saved_slots, breaks: [] })
+    p.block()?
+    let uline: u32 = p.line()
+    p.expect(.KwUntil, "'until'")?
+    // Evaluate the `until` condition while loop-body locals are still in scope.
+    let ce: ExprDesc = p.expr()?
+    p.discharge_one(ce)?
+    // Close body upvalues before jumping; this leaves the condition value on top of the stack.
+    p.leave_scope(saved_locals, saved_slots)?
+    let back_jmp: u64 = p.emit(.JumpIfFalse(0))?
+    p.patch_jump(back_jmp, start_pc)?
+    p.finish_loop(p.code_len(), uline)?
+}
+
+priv fn Parser.for_stmt(mut p: Parser) fails { LuaErr } {
+    let line: u32 = p.line()
+    p.advance() // 'for'
+    let first: Vec<u8> = p.expect_ident()?
+    let fi: u64 = p.cur_idx()
+    let saved_locals: u64 = p.funcs[fi].locals.len()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    let vars: ForVars = if p.match_tok(.Eq) {
+        // Numeric for: for v = init, limit [, step] do block end
+        let e_init: ExprDesc = p.expr()?
+        p.discharge_one(e_init)?
+        p.expect(.Comma, "','")?
+        let e_limit: ExprDesc = p.expr()?
+        p.discharge_one(e_limit)?
+        if p.match_tok(.Comma) {
+            let e_step: ExprDesc = p.expr()?
+            p.discharge_one(e_step)?
+        } else {
+            let c1: u32 = p.add_const_num(1.0)?
+            let _ = p.emit(.PushConst(c1))?
+        }
+        .Numeric(move first)
+    } else {
+        // Generic for: for v1, ... in explist do block end
+        let names: Vec<Vec<u8>> = []
+        budget_charge_mem(mut p.budget, 24)?
+        names.push(move first)
+        while p.match_tok(.Comma) {
+            if names.len() >= MAX_LOCALS {
+                fail parse_err(line, "too many local variables")
+            }
+            budget_charge_mem(mut p.budget, 24)?
+            names.push(p.expect_ident()?)
+        }
+        p.expect(.KwIn, "'in'")?
+        p.explist_exact(3, line)?
+        .Generic(move names)
+    }
+    let base: u16 = p.alloc_slot()?
+    let _ = p.alloc_slot()?
+    let _ = p.alloc_slot()?
+    let _ = p.emit(.SetLocal(base + 2))?
+    let _ = p.emit(.SetLocal(base + 1))?
+    let _ = p.emit(.SetLocal(base))?
+    p.expect(.KwDo, "'do'")?
+    let entry_op: Op = if vars is .Numeric(_) { .ForPrep { base, off: 0 } } else { .Jump(0) }
+    let entry_jmp = p.emit(entry_op)?
+    let body_saved_locals = p.funcs[fi].locals.len()
+    let body_saved_slots = p.funcs[fi].active_slots
+    let generic_nvars: Option<u16> = match move vars {
+        .Numeric(var_name) => {
+            let _ = p.add_local(move var_name)? // base + 3
+            .None
+        },
+        .Generic(names) => {
+            let names_n = names.len()
+            for nm in move names {
+                let _ = p.add_local(move nm)?
+            }
+            budget_release_mem(mut p.budget, std.u64.saturating_mul(names_n, 24))
+            .Some(names_n.to_u16())
+        },
+    }
+    let body_pc = p.code_len()
+    p.funcs[fi].loops.push(LoopScope { saved_slots: body_saved_slots, breaks: [] })
+    p.block()?
+    let end_line = p.line()
+    p.expect(.KwEnd, "'end'")?
+    p.leave_scope(body_saved_locals, body_saved_slots)?
+    let end_pc = match generic_nvars {
+        .None => {
+            let loop_pc = p.emit(.ForLoop { base, off: 0 })?
+            p.patch_jump(loop_pc, body_pc)?
+            let epc = p.code_len()
+            p.patch_jump(entry_jmp, epc)?
+            epc
+        },
+        .Some(nvars) => {
+            p.patch_jump(entry_jmp, p.code_len())?
+            let _ = p.emit(.TForCall { base, nvars })?
+            let tloop_pc = p.emit(.TForLoop { base, off: 0 })?
+            p.patch_jump(tloop_pc, body_pc)?
+            p.code_len()
+        },
+    }
+    p.finish_loop(end_pc, end_line)?
+    p.leave_scope(saved_locals, saved_slots)?
+}
+
+priv fn Parser.local_stmt(mut p: Parser) fails { LuaErr } {
+    let line: u32 = p.line()
+    p.advance() // 'local'
+    if p.match_tok(.KwFunction) {
+        let name: Vec<u8> = p.expect_ident()?
+        let slot: u16 = p.add_local(move name)?
+        let _ = p.func_body(.Function)?
+        let _ = p.emit(.SetLocal(slot))?
+        return
+    }
+    let names: Vec<Vec<u8>> = []
+    budget_charge_mem(mut p.budget, 24)?
+    names.push(p.expect_ident()?)
+    while p.match_tok(.Comma) {
+        if names.len() >= MAX_LOCALS {
+            fail parse_err(line, "too many local variables")
+        }
+        budget_charge_mem(mut p.budget, 24)?
+        names.push(p.expect_ident()?)
+    }
+    let n: u64 = names.len()
+    if p.match_tok(.Eq) {
+        p.explist_exact(n, line)?
+    } else {
+        for _ in 0..n {
+            let _ = p.emit(.PushNil)?
+        }
+    }
+    let slot_bytes = std.u64.saturating_mul(n, 2)
+    budget_charge_mem(mut p.budget, slot_bytes)?
+    let sres: Result<(), LuaErr> = try {
+        let slots: Vec<u16> = Vec.with_capacity(n)
+        for _ in 0..n {
+            slots.push(p.alloc_slot()?)
+        }
+        let i: u64 = n
+        while i > 0 {
+            i -= 1
+            let _ = p.emit(.SetLocal(slots[i]))?
+        }
+        let j: u64 = 0
+        for nm in move names {
+            p.add_local_at(move nm, slots[j])?
+            j += 1
+        }
+    }
+    budget_release_mem(mut p.budget, std.u64.saturating_add(std.u64.saturating_mul(n, 24), slot_bytes))
+    sres?
+}
+
+priv fn Parser.func_stmt(mut p: Parser) fails { LuaErr } {
+    let line: u32 = p.line()
+    p.advance() // 'function'
+    let fi: u64 = p.cur_idx()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    let e = p.resolve_ident()?
+    let is_method: bool = false
+    while p.match_tok(.Dot) {
+        p.discharge_one(e)?
+        let fnm: Vec<u8> = p.expect_ident()?
+        let c: u32 = p.add_const_str(move fnm)?
+        e = .FieldStack(c)
+    }
+    if p.match_tok(.Colon) {
+        p.discharge_one(e)?
+        let mnm: Vec<u8> = p.expect_ident()?
+        let c: u32 = p.add_const_str(move mnm)?
+        e = .FieldStack(c)
+        is_method = true
+    }
+    let tgt: LhsTarget = p.to_lhs(e, line)?
+    let _ = p.func_body(if is_method { .Method } else { .Function })?
+    p.emit_store(tgt)?
+    p.funcs[fi].active_slots = saved_slots
+}
+
+priv fn Parser.return_stmt(mut p: Parser) fails { LuaErr } {
+    p.advance() // 'return'
+    if is_block_end(p.peek()) || p.peek() == .Semi {
+        let _ = p.emit(.Return(0))?
+        return
+    }
+    let first: ExprDesc = p.expr()?
+    if !p.match_tok(.Comma) {
+        match first {
+            .Multi { pc, is_call } => {
+                if is_call {
+                    p.make_tail(pc)
+                } else {
+                    p.patch_returns(pc, 0)
+                    let _ = p.emit(.ReturnOpen(0))?
+                }
+            },
+            _ => {
+                p.discharge_one(first)?
+                let _ = p.emit(.Return(1))?
+            },
+        }
+        return
+    }
+    p.discharge_one(first)?
+    let (count, is_open) = p.explist_open(1, "too many return values")?
+    let _ = p.emit(if is_open { .ReturnOpen(count) } else { .Return(count) })?
+}
+
+priv fn Parser.break_stmt(mut p: Parser) fails { LuaErr } {
+    let line: u32 = p.line()
+    p.advance() // 'break'
+    let fi: u64 = p.cur_idx()
+    if p.funcs[fi].loops.len() == 0 {
+        fail parse_err(line, "no loop to break")
+    }
+    let li: u64 = p.funcs[fi].loops.len() - 1
+    let close_from: u16 = p.funcs[fi].loops[li].saved_slots
+    let _ = p.emit(.CloseUpvals(close_from))?
+    let jmp: u64 = p.emit(.Jump(0))?
+    p.funcs[fi].loops[li].breaks.push(jmp)
+}
+
+priv fn Parser.expr_stmt(mut p: Parser) fails { LuaErr } {
+    let line: u32 = p.line()
+    let fi: u64 = p.cur_idx()
+    let saved_slots: u16 = p.funcs[fi].active_slots
+    let first: ExprDesc = p.suffixed_expr()?
+    if p.peek() == .Eq || p.peek() == .Comma {
+        let tgt_bytes: u64 = 0
+        let ares: Result<(), LuaErr> = try {
+            let targets: Vec<LhsTarget> = []
+            budget_charge_mem(mut p.budget, 8)?
+            tgt_bytes += 8
+            targets.push(p.to_lhs(first, line)?)
+            while p.match_tok(.Comma) {
+                let tline: u32 = p.line()
+                if targets.len() >= MAX_ARITY {
+                    fail parse_err(tline, "too many assignment targets")
+                }
+                let te: ExprDesc = p.suffixed_expr()?
+                budget_charge_mem(mut p.budget, 8)?
+                tgt_bytes += 8
+                targets.push(p.to_lhs(te, tline)?)
+            }
+            p.expect(.Eq, "'='")?
+            let n: u64 = targets.len()
+            p.explist_exact(n, line)?
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                p.emit_store(targets[i])?
+            }
+        }
+        budget_release_mem(mut p.budget, tgt_bytes)
+        ares?
+        p.funcs[fi].active_slots = saved_slots
+        return
+    }
+    match first {
+        .Multi { pc, is_call } => {
+            if !is_call {
+                fail parse_err(line, "syntax error: expected assignment or function call")
+            }
+            p.patch_returns(pc, 1)
+        },
+        _ => fail parse_err(line, "syntax error: expected assignment or function call"),
+    }
+    p.funcs[fi].active_slots = saved_slots
+}
+
+/// Returns true if the statement was a `return` or `break` (must end the block).
+priv fn Parser.stmt(mut p: Parser) -> bool fails { LuaErr } {
+    let k: TokKind = p.peek()
+    if k == .KwIf {
+        p.if_stmt()?
+        return false
+    }
+    if k == .KwWhile {
+        p.while_stmt()?
+        return false
+    }
+    if k == .KwDo {
+        p.advance()
+        p.scoped_block()?
+        p.expect(.KwEnd, "'end'")?
+        return false
+    }
+    if k == .KwFor {
+        p.for_stmt()?
+        return false
+    }
+    if k == .KwRepeat {
+        p.repeat_stmt()?
+        return false
+    }
+    if k == .KwFunction {
+        p.func_stmt()?
+        return false
+    }
+    if k == .KwLocal {
+        p.local_stmt()?
+        return false
+    }
+    if k == .KwReturn {
+        p.return_stmt()?
+        return true
+    }
+    if k == .KwBreak {
+        p.break_stmt()?
+        return true
+    }
+    p.expr_stmt()?
+    false
+}
+
+priv fn proto_hash(p: Proto, sip: std.crypto.SipKey) -> u64 {
+    let h: u64 = hash_tagged_u64(sip, 0x30, p.num_params.to_u64())
+    h = hash_tagged_u64(sip, 0x31, h ^ p.num_locals.to_u64())
+    h = hash_tagged_u64(sip, 0x32, h ^ (if p.is_vararg { 1 } else { 0 }))
+    h = hash_tagged_u64(sip, 0x33, h ^ p.code.len())
+    h = hash_tagged_u64(sip, 0x34, h ^ p.consts.len())
+    h = hash_tagged_u64(sip, 0x35, h ^ p.upvals.len())
+    for i in 0..p.consts.len() {
+        match p.consts[i] {
+            .Num(x) => h = hash_tagged_u64(sip, 0x36, h ^ x.to_bits()),
+            .Str(bs) => h = hash_tagged_u64(sip, 0x37, h ^ sip.hash13(bs)),
+        }
+    }
+    h
+}
+
+/// Compile Lua 5.1 source bytes into an immutable, reusable `Chunk`, enforcing `limits` on
+/// source length and a single shared step and memory budget across lexing and parsing.
+pub fn compile(src: [u8], limits: Limits = Limits.standard()) -> Chunk fails { Error } {
+    let budget: Budget = Budget {
+        mem_bytes: 0u64,
+        max_mem_bytes: limits.max_mem_bytes,
+        steps: 0u64,
+        max_steps: limits.max_steps,
+    }
+    let protos: Vec<Proto> = try {
+        let toks = lex_all(src, mut budget)?
+        let p = Parser {
+            toks: move toks,
+            pos: 0,
+            prev_line: 1,
+            depth: 0,
+            protos: [],
+            funcs: [],
+            budget,
+        }
+        p.push_func(0, .Variadic)
+        p.scoped_block()?
+        let line = p.line()
+        p.expect(.Eof, "<eof>")?
+        let _ = p.finish_func(line)?
+        move p.protos
+    } catch {
+        LuaErr { kind, msg } => fail match kind {
+            .Limit => limit_error(msg),
+            _ => syntax_error(msg),
+        },
+    }
+    // Non-adversarial fingerprint for repeated-chunk reuse; verified byte-for-byte on hit.
+    let sip: std.crypto.SipKey = default_hash_key()
+    let total_hash: u64 = hash_tagged_u64(sip, 0x40, protos.len())
+    for i in 0..protos.len() {
+        total_hash = hash_tagged_u64(sip, 0x41, total_hash ^ proto_hash(protos[i], sip))
+    }
+    Chunk { protos: move protos, hash: total_hash }
+}

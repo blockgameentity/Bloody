@@ -1,0 +1,1104 @@
+/// Layer 4 — Buffered file/stdio/mem streams and streaming byte pipes (`std`, `defs`, `record`).
+/// Output buffering with tagged borrowed-slice coalescing, plus `StreamTable` holding
+/// structurally linear descriptors, child pipes, and a scoped `SIGPIPE` guard in stable vacant
+/// slots (zero `swap_remove`).
+namespace bawk2;
+
+pub const OUT_BUF_CAP: u64 = 262_144u64;
+priv const ST_MAX_OPEN_OUT_FDS: u64 = 128u64;
+priv const ST_FILE_INIT_CAP: u64 = 4_096u64;
+
+/// Output buffer tagged with the originating reader's `(id, buf_gen)` so borrowed contiguous
+/// runs can never outlive a reader refill or compaction.
+pub struct OutBuf {
+    pub buf: std.bytes.Bytes,
+    pub pending_reader_id: u32,
+    pub pending_buf_gen: u64,
+    pub pending_lo: u64,
+    pub pending_len: u64,
+    pub epipe_hit: bool,
+    pub io_err_hit: bool,
+    priv slab: buf<u8> = std.buf.new<u8>(),
+    pub slab_len: u64 = 0,
+}
+
+pub fn OutBuf.new() -> OutBuf {
+    OutBuf {
+        buf: std.bytes.Bytes.new(),
+        pending_reader_id: 0u32,
+        pending_buf_gen: 0,
+        pending_lo: 0,
+        pending_len: 0,
+        epipe_hit: false,
+        io_err_hit: false,
+        slab: std.buf.new<u8>(),
+        slab_len: 0,
+    }
+}
+
+/// Moves staged short-write bytes from `ob.slab` into `ob.buf` to preserve FIFO ordering.
+@cold
+pub fn OutBuf.drain_slab(mut ob: OutBuf) {
+    if ob.slab_len > 0 {
+        ob.buf.push_bytes(ob.slab.slice_u8(0, ob.slab_len))
+        ob.slab_len = 0
+    }
+}
+
+/// Ensures `ob.slab` can hold at least `OUT_BUF_CAP + 4096` bytes (starting small at 256 B
+/// for tiny inputs so short invocations avoid allocating or zeroing 260 KiB).
+@cold
+pub fn OutBuf.grow_slab(mut ob: OutBuf, min_need: u64) {
+    let cur: u64 = ob.slab.len()
+    let target: u64 = if cur == 0 && min_need <= 192u64 {
+        256u64
+    } else {
+        let want: u64 = min_need + 64u64
+        if want > OUT_BUF_CAP + 4_096u64 { want } else { OUT_BUF_CAP + 4_096u64 }
+    }
+    if cur < target {
+        let _ = ob.slab.reserve(target - cur)
+        let i: u64 = cur
+        while i < target {
+            let _ = ob.slab.push(0u8)
+            i += 1
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slab_copy_up_to_32(mut dst: [u8], wp: u64, src: [u8], off: u64, len: u64) {
+    if len == 0 { return }
+    if src.len - off >= 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, off), mut dst, wp)
+        return
+    }
+    if len >= 16 {
+        let tail: u64 = len - 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, off), mut dst, wp)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, off + tail), mut dst, wp + tail)
+    } else if len >= 8 {
+        let tail: u64 = len - 8
+        std.bytes.store_u64_le_slice(mut dst, wp, std.bytes.load_u64_le(src, off))
+        std.bytes.store_u64_le_slice(mut dst, wp + tail, std.bytes.load_u64_le(src, off + tail))
+    } else if len >= 4 {
+        let tail: u64 = len - 4
+        std.bytes.store_u32_le_slice(mut dst, wp, std.bytes.load_u32_le(src, off))
+        std.bytes.store_u32_le_slice(mut dst, wp + tail, std.bytes.load_u32_le(src, off + tail))
+    } else {
+        let mid: u64 = len >> 1
+        let last: u64 = len - 1
+        dst[wp] = src[off]
+        dst[wp + mid] = src[off + mid]
+        dst[wp + last] = src[off + last]
+    }
+}
+
+/// Fast-path appends `src[off..off+len]` plus `sep` directly into `ob.slab` using one `u8x32`
+/// store when `len <= 32` and the slab has >= 64 bytes of slack. Returns `false` on fallback.
+@inline(always)
+@overflow(wrap)
+pub fn OutBuf.try_slab_1(mut ob: OutBuf, src: [u8], off: u64, len: u64, sep: u8) -> bool {
+    let wp: u64 = ob.slab_len
+    let slen: u64 = ob.slab.len()
+    if len > 32 || slen < 64 || wp > slen - 64 { return false }
+    if off > src.len || len > src.len - off { return false }
+    let dst: [u8] = ob.slab.slice_u8_mut(0, slen)
+    slab_copy_up_to_32(mut dst, wp, src, off, len)
+    dst[wp + len] = sep
+    ob.slab_len = wp + len + 1
+    true
+}
+
+/// Fast-path appends `src[o0..o0+l0]`, `ofs`, `src[o1..o1+l1]`, `ors` into `ob.slab` when both
+/// fields are `<= 32` bytes and the slab has >= 96 bytes of slack.
+@inline(always)
+@overflow(wrap)
+pub fn OutBuf.try_slab_2(mut ob: OutBuf, src: [u8], o0: u64, l0: u64, ofs: u8, o1: u64, l1: u64, ors: u8) -> bool {
+    let wp: u64 = ob.slab_len
+    let slen: u64 = ob.slab.len()
+    if l0 > 32 || l1 > 32 || slen < 96 || wp > slen - 96 { return false }
+    if o0 > src.len || l0 > src.len - o0 || o1 > src.len || l1 > src.len - o1 { return false }
+    let dst: [u8] = ob.slab.slice_u8_mut(0, slen)
+    slab_copy_up_to_32(mut dst, wp, src, o0, l0)
+    let p1: u64 = wp + l0
+    dst[p1] = ofs
+    let p2: u64 = p1 + 1
+    slab_copy_up_to_32(mut dst, p2, src, o1, l1)
+    dst[p2 + l1] = ors
+    ob.slab_len = p2 + l1 + 1
+    true
+}
+
+/// Fast-path appends 3 short slices (`<= 32` bytes each) separated by `ofs` and terminated by `ors`.
+@inline(always)
+@overflow(wrap)
+pub fn OutBuf.try_slab_3_slices(mut ob: OutBuf, s0: [u8], s1: [u8], s2: [u8], ofs: u8, ors: u8) -> bool {
+    let wp: u64 = ob.slab_len
+    let slen: u64 = ob.slab.len()
+    if s0.len > 32 || s1.len > 32 || s2.len > 32 || slen < 128 || wp > slen - 128 { return false }
+    let dst: [u8] = ob.slab.slice_u8_mut(0, slen)
+    slab_copy_up_to_32(mut dst, wp, s0, 0, s0.len)
+    let p1: u64 = wp + s0.len
+    dst[p1] = ofs
+    slab_copy_up_to_32(mut dst, p1 + 1, s1, 0, s1.len)
+    let p2: u64 = p1 + 1 + s1.len
+    dst[p2] = ofs
+    slab_copy_up_to_32(mut dst, p2 + 1, s2, 0, s2.len)
+    let p3: u64 = p2 + 1 + s2.len
+    dst[p3] = ors
+    ob.slab_len = p3 + 1
+    true
+}
+
+/// Materializes any pending contiguous borrowed slice from `reader_buf` into `ob.buf`.
+pub fn OutBuf.flush_pending_borrow(mut ob: OutBuf, reader_buf: [u8]) {
+    if ob.pending_len > 0 {
+        if ob.slab_len > 0 { ob.drain_slab() }
+        let hi: u64 = ob.pending_lo + ob.pending_len
+        if hi <= reader_buf.len {
+            ob.buf.push_bytes(reader_buf[ob.pending_lo..hi])
+        }
+        ob.pending_lo = 0
+        ob.pending_len = 0
+    }
+}
+
+pub struct OutFileEntry {
+    pub active: bool,
+    pub path: std.bytes.Bytes,
+    pub fd: Option<std.os.Fd>,
+    pub buf: std.bytes.Bytes,
+    priv ever_written: bool = false,
+    priv is_null: bool = false,
+    priv append: bool = false,
+    priv is_regular: bool = true,
+}
+
+priv fn OutFileEntry.mk(
+    move path: std.bytes.Bytes,
+    move fd: Option<std.os.Fd>,
+    move buf: std.bytes.Bytes,
+    is_null: bool,
+    append: bool,
+    is_regular: bool,
+) -> OutFileEntry {
+    OutFileEntry { active: true, path: move path, fd: move fd, buf: move buf, ever_written: true, is_null, append, is_regular }
+}
+
+priv fn st_fd_is_regular(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum PipeFlush {
+    Ok,
+    Broken,
+    Err,
+}
+
+pub struct OutPipeEntry {
+    pub active: bool,
+    pub cmd: std.bytes.Bytes,
+    pub child: Option<std.sys.PipeChild>,
+    pub buf: std.bytes.Bytes,
+    pub broken: bool = false,
+}
+
+pub struct InStreamEntry {
+    pub active: bool,
+    pub key: std.bytes.Bytes,
+    pub is_pipe: bool,
+    pub reader: InputReader,
+}
+
+pub struct StreamTable {
+    pub safe_mode: bool,
+    pub posix_mode: bool,
+    pub sigpipe_ignored_by_us: bool,
+    priv sigpipe_guard: Option<std.sys.SigpipeGuard>,
+    pub stdout: OutBuf,
+    pub out_files: Vec<OutFileEntry>,
+    pub free_out_files: Vec<u64>,
+    priv out_file_idx: std.Map<str, u64> = std.Map.new<str, u64>(),
+    pub open_out_fd_count: u64,
+    pub out_pipes: Vec<OutPipeEntry>,
+    pub free_out_pipes: Vec<u64>,
+    pub in_streams: Vec<InStreamEntry>,
+    pub free_in_streams: Vec<u64>,
+    priv next_reader_id: u32 = 1u32,
+    priv last_in_idx: u64 = std.u64.MAX,
+}
+
+pub fn StreamTable.new(safe_mode: bool, posix_mode: bool) -> StreamTable {
+    StreamTable {
+        safe_mode,
+        posix_mode,
+        sigpipe_ignored_by_us: false,
+        sigpipe_guard: .None,
+        stdout: OutBuf.new(),
+        out_files: Vec.new_linear<OutFileEntry>(),
+        free_out_files: [],
+        open_out_fd_count: 0,
+        out_pipes: Vec.new_linear<OutPipeEntry>(),
+        free_out_pipes: [],
+        in_streams: Vec.new_linear<InStreamEntry>(),
+        free_in_streams: [],
+    }
+}
+
+priv fn st_bytes_copy(src: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    if src.len > 0 { b.push_bytes(src) }
+    b
+}
+
+priv fn st_eq_ascii_ci(a: [u8], b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = b.byte(i)
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn st_is_win_null(path: [u8]) -> bool {
+    if std.os.target_os() != 2u8 { return false }
+    st_eq_ascii_ci(path, "/dev/null")
+        || st_eq_ascii_ci(path, "nul")
+        || st_eq_ascii_ci(path, "\\\\.\\nul")
+}
+
+priv fn st_drop_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd_opt {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => (),
+    }
+}
+
+priv fn st_drop_pipe_child(move child_opt: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    match move child_opt {
+        .Some(c) => {
+            let _ = (try std.sys.PipeChild.close_exit(move c)).ok()
+        },
+        .None => (),
+    }
+}
+
+priv fn st_drop_sigpipe_guard(move guard_opt: Option<std.sys.SigpipeGuard>) needs { std.sys.Process } {
+    match move guard_opt {
+        .Some(g) => std.sys.SigpipeGuard.restore(move g),
+        .None => (),
+    }
+}
+
+/// Lazily installs a scoped, refcounted `SIGPIPE` ignore guard on the first output pipe write so
+/// a filter exiting early yields `BrokenPipe` instead of killing the process. Records whether *this*
+/// guard replaced a non-`SIG_IGN` disposition so spawned children restore `SIG_DFL` (preserving
+/// caller-inherited `SIG_IGN`).
+priv fn st_ensure_sigpipe_ignored(mut st: StreamTable) needs { std.sys.Process } {
+    if st.sigpipe_guard is .Some(_) { return }
+    let g_opt: Option<std.sys.SigpipeGuard> = try {
+        .Some(std.sys.ignore_sigpipe_scoped()?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match move g_opt {
+        .Some(g) => {
+            st.sigpipe_ignored_by_us = std.sys.SigpipeGuard.owned(g)
+            let old: Option<std.sys.SigpipeGuard> = std.mem.replace(mut st.sigpipe_guard, .Some(move g))
+            st_drop_sigpipe_guard(move old)
+        },
+        .None => (),
+    }
+}
+
+priv fn st_handle_stdout_write_res(mut st: StreamTable, write_res: Result<(), std.sys.IoError>) fails { RuntimeError } {
+    if write_res is .Err(err) {
+        if err.kind == std.sys.IoKind.BrokenPipe {
+            st.stdout.epipe_hit = true
+            return
+        }
+        st.stdout.io_err_hit = true
+        fail RuntimeError { msg: "error writing standard output" }
+    }
+}
+
+@inline(always)
+priv fn st_flush_pending_or_slab(mut st: StreamTable, reader_buf: [u8]) {
+    if st.stdout.pending_len > 0 {
+        st.stdout.flush_pending_borrow(reader_buf)
+    } else if st.stdout.slab_len > 0 {
+        st.stdout.drain_slab()
+    }
+}
+
+priv fn st_flush_stdout_ok(mut st: StreamTable, reader_buf: [u8]) -> bool needs { std.sys.Stdio } {
+    st.stdout.flush_pending_borrow(reader_buf)
+    try {
+        st.flush_stdout()?;
+        !st.stdout.epipe_hit
+    } catch {
+        RuntimeError { .. } => false,
+    }
+}
+
+priv fn st_shell_spawn_opts(st: StreamTable, stdin: std.sys.StdinMode) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: st.sigpipe_ignored_by_us,
+    }
+}
+
+priv fn st_write_raw_stdout(mut st: StreamTable, data: [u8]) needs { std.sys.Stdio } fails { RuntimeError } {
+    if data.len == 0 || st.stdout.epipe_hit { return }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(data)?;
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    st_handle_stdout_write_res(mut st, write_res)?
+}
+
+/// Flushes buffered stdout bytes via `std.sys.Stdio.write_out`.
+pub fn StreamTable.flush_stdout(mut st: StreamTable) needs { std.sys.Stdio } fails { RuntimeError } {
+    if st.stdout.buf.is_empty() && st.stdout.slab_len == 0 { return }
+    if st.stdout.epipe_hit {
+        st.stdout.buf.clear()
+        st.stdout.slab_len = 0
+        return
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        if !st.stdout.buf.is_empty() {
+            std.sys.Stdio.write_out(st.stdout.buf.view_of())?;
+        }
+        if st.stdout.slab_len > 0 {
+            std.sys.Stdio.write_out(st.stdout.slab.slice_u8(0, st.stdout.slab_len))?;
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    st.stdout.buf.clear()
+    st.stdout.slab_len = 0
+    st_handle_stdout_write_res(mut st, write_res)?
+}
+
+/// Appends bytes to stdout (flushing any pending borrow first, and flushing at `OUT_BUF_CAP`).
+pub fn StreamTable.write_stdout_bytes(mut st: StreamTable, bytes: [u8], reader_buf: [u8]) needs { std.sys.Stdio } fails { RuntimeError } {
+    if bytes.len == 0 || st.stdout.epipe_hit { return }
+    st_flush_pending_or_slab(mut st, reader_buf)
+    if bytes.len >= OUT_BUF_CAP {
+        st.flush_stdout()?
+        st_write_raw_stdout(mut st, bytes)?
+        return
+    }
+    if st.stdout.buf.len() + bytes.len >= OUT_BUF_CAP {
+        st.flush_stdout()?
+        if st.stdout.epipe_hit { return }
+    }
+    if st.stdout.buf.cap() == 0 && bytes.len <= 256 {
+        st.stdout.buf.reserve(256)
+    }
+    st.stdout.buf.push_bytes(bytes)
+}
+
+/// Queues a contiguous slice borrowed from `reader_buf`, coalescing adjacent hits from the same
+/// `(reader_id, buf_gen)` generation and flushing before `OUT_BUF_CAP`.
+pub fn StreamTable.queue_borrowed_stdout(
+    mut st: StreamTable,
+    reader_id: u32,
+    buf_gen: u64,
+    lo: u64,
+    len: u64,
+    reader_buf: [u8],
+) needs { std.sys.Stdio } fails { RuntimeError } {
+    if len == 0 || st.stdout.epipe_hit { return }
+    if st.stdout.pending_len > 0
+        && st.stdout.pending_reader_id == reader_id
+        && st.stdout.pending_buf_gen == buf_gen
+        && st.stdout.pending_lo + st.stdout.pending_len == lo
+        && st.stdout.buf.len() + st.stdout.pending_len + len < OUT_BUF_CAP
+    {
+        st.stdout.pending_len += len
+        return
+    }
+    st_flush_pending_or_slab(mut st, reader_buf)
+    if st.stdout.buf.len() + len >= OUT_BUF_CAP {
+        if st.stdout.buf.len() > 0 {
+            st.flush_stdout()?
+            if st.stdout.epipe_hit { return }
+        }
+        if len >= OUT_BUF_CAP {
+            st_write_raw_stdout(mut st, reader_buf[lo..(lo + len)])?
+            return
+        }
+    }
+    st.stdout.pending_reader_id = reader_id
+    st.stdout.pending_buf_gen = buf_gen
+    st.stdout.pending_lo = lo
+    st.stdout.pending_len = len
+}
+
+priv fn st_write_stderr(data: [u8]) needs { std.sys.Stdio } {
+    if data.len == 0 { return }
+    let _ = (try std.sys.Stdio.write_err_bytes(data)).ok()
+}
+
+priv fn st_find_out_file(st: StreamTable, path: [u8]) -> Option<u64> {
+    if (try std.bytes.to_str(path)) is .Ok(s) {
+        if st.out_file_idx.lookup_str(s) is .Some(i) {
+            if i < st.out_files.len_linear() && st.out_files[i].active && std.bytes.eq(st.out_files[i].path.view_of(), path) {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    for i in 0..st.out_files.len_linear() {
+        if st.out_files[i].active && std.bytes.eq(st.out_files[i].path.view_of(), path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn st_find_out_pipe(st: StreamTable, cmd: [u8]) -> Option<u64> {
+    for i in 0..st.out_pipes.len_linear() {
+        if st.out_pipes[i].active && std.bytes.eq(st.out_pipes[i].cmd.view_of(), cmd) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn st_find_in_stream(st: StreamTable, key: [u8], is_pipe: bool) -> Option<u64> {
+    for i in 0..st.in_streams.len_linear() {
+        if st.in_streams[i].active && st.in_streams[i].is_pipe == is_pipe
+            && std.bytes.eq(st.in_streams[i].key.view_of(), key)
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn st_write_file_err(st: StreamTable, idx: u64) -> RuntimeError {
+    let shown: str = std.path.OsPath.from_bytes(st.out_files[idx].path.view_of()).display_safe()
+    RuntimeError { msg: "error writing file $shown" }
+}
+
+/// Flushes `out_files[idx]`, returning the first slot index whose flush failed (either a
+/// recycled victim evicted to reopen `idx`, or `idx` itself) or `.None` on success.
+priv fn st_flush_out_file_idx(mut st: StreamTable, idx: u64, allow_recycle: bool) -> Option<u64> needs { std.sys.Fs } {
+    if !st.out_files[idx].active || st.out_files[idx].is_null { return .None }
+    if st.out_files[idx].buf.is_empty() && st.out_files[idx].ever_written { return .None }
+    let fd_opt: Option<std.os.Fd> = std.mem.replace(mut st.out_files[idx].fd, .None)
+    let opened_new: bool = false
+    let opened_reg: bool = false
+    let failed: Option<u64> = .None
+    let fd_res: Option<std.os.Fd> = match move fd_opt {
+        .Some(f) => .Some(move f),
+        .None => {
+            if allow_recycle && st.open_out_fd_count >= ST_MAX_OPEN_OUT_FDS {
+                failed = st_recycle_oldest_out_fd(mut st, idx)
+            }
+            let how: std.sys.OpenHow = if st.out_files[idx].ever_written || st.out_files[idx].append {
+                std.sys.OpenHow.Append
+            } else {
+                std.sys.OpenHow.Truncate
+            }
+            let osp: std.path.OsPath = std.path.OsPath.from_bytes(st.out_files[idx].path.view_of())
+            try {
+                let f: std.os.Fd = std.sys.Fs.open_os(osp, how)?
+                opened_reg = st_fd_is_regular(f)
+                opened_new = true;
+                .Some(move f)
+            } catch {
+                std.sys.IoError { .. } => {
+                    st.stdout.io_err_hit = true
+                    st.out_files[idx].buf.clear();
+                    .None
+                },
+            }
+        },
+    }
+    if opened_new {
+        st.out_files[idx].is_regular = opened_reg
+        if opened_reg { st.open_out_fd_count += 1 }
+    }
+    let put_back: Option<std.os.Fd> = match move fd_res {
+        .None => {
+            if failed is .None { failed = .Some(idx) };
+            .None
+        },
+        .Some(f) => {
+            if !st.out_files[idx].buf.is_empty() {
+                let w_ok: bool = try {
+                    std.sys.Fs.write_all(f, st.out_files[idx].buf.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        st.stdout.io_err_hit = true
+                        false
+                    },
+                }
+                if !w_ok {
+                    if failed is .None { failed = .Some(idx) }
+                }
+                st.out_files[idx].buf.clear()
+            }
+            st.out_files[idx].ever_written = true;
+            .Some(move f)
+        },
+    }
+    let prev: Option<std.os.Fd> = std.mem.replace(mut st.out_files[idx].fd, move put_back)
+    st_drop_fd(move prev)
+    failed
+}
+
+priv fn st_recycle_oldest_out_fd(mut st: StreamTable, skip_idx: u64) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..st.out_files.len_linear() {
+        if i == skip_idx || !st.out_files[i].active || !st.out_files[i].is_regular { continue }
+        if st.out_files[i].fd is .Some(_) {
+            let failed: Option<u64> = st_flush_out_file_idx(mut st, i, false)
+            let old: Option<std.os.Fd> = std.mem.replace(mut st.out_files[i].fd, .None)
+            let had_fd: bool = old is .Some(_)
+            st_drop_fd(move old)
+            if had_fd && st.open_out_fd_count > 0 { st.open_out_fd_count -= 1 }
+            return failed
+        }
+    }
+    .None
+}
+
+priv fn st_alloc_out_file_slot(mut st: StreamTable, move entry: OutFileEntry) -> u64 needs { std.sys.Fs } {
+    let utf8_key: Option<str> = if entry.active {
+        match (try std.bytes.to_str(entry.path.view_of())) {
+            .Ok(s) => .Some(s.clone()),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let reused: Option<u64> = try { .Some(st.free_out_files.pop()?) } catch { NotFound { .. } => .None }
+    let idx: u64 = match reused {
+        .Some(i) => {
+            let old: OutFileEntry = std.mem.replace(mut st.out_files[i], move entry)
+            if old.active {
+                if (try std.bytes.to_str(old.path.view_of())) is .Ok(os) {
+                    let _ = st.out_file_idx.remove(os)
+                }
+            }
+            close_out_file(move old)
+            i
+        },
+        .None => {
+            let i: u64 = st.out_files.len_linear()
+            st.out_files.push_linear(move entry)
+            i
+        },
+    }
+    match move utf8_key {
+        .Some(k) => st.out_file_idx.insert(move k, idx),
+        .None => (),
+    }
+    idx
+}
+
+/// Returns the cached `in_streams` index when `target` matches the most recently used input file.
+@inline
+pub fn StreamTable.find_cached_in_file(st: StreamTable, target: [u8]) -> Option<u64> {
+    let idx: u64 = st.last_in_idx
+    if idx < st.in_streams.len_linear()
+        && st.in_streams[idx].active
+        && !st.in_streams[idx].is_pipe
+        && std.bytes.eq(st.in_streams[idx].key.view_of(), target)
+    {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn st_flush_out_pipe_idx(mut st: StreamTable, idx: u64) -> PipeFlush needs { std.sys.Process } {
+    if !st.out_pipes[idx].active { return PipeFlush.Ok }
+    if st.out_pipes[idx].broken {
+        st.out_pipes[idx].buf.clear()
+        return PipeFlush.Broken
+    }
+    if st.out_pipes[idx].buf.is_empty() { return PipeFlush.Ok }
+    let child_opt: Option<std.sys.PipeChild> = std.mem.replace(mut st.out_pipes[idx].child, .None)
+    let res: PipeFlush = PipeFlush.Ok
+    let put_back: Option<std.sys.PipeChild> = match move child_opt {
+        .None => {
+            st.out_pipes[idx].buf.clear();
+            .None
+        },
+        .Some(c) => {
+            let pc: std.sys.PipeChild = move c
+            res = try {
+                std.sys.PipeChild.write_all(mut pc, st.out_pipes[idx].buf.view_of())?
+                PipeFlush.Ok
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.BrokenPipe {
+                        st.out_pipes[idx].broken = true
+                        PipeFlush.Broken
+                    } else {
+                        st.stdout.io_err_hit = true
+                        PipeFlush.Err
+                    }
+                },
+            }
+            st.out_pipes[idx].buf.clear();
+            .Some(move pc)
+        },
+    }
+    let prev: Option<std.sys.PipeChild> = std.mem.replace(mut st.out_pipes[idx].child, move put_back)
+    st_drop_pipe_child(move prev)
+    res
+}
+
+priv fn st_alloc_out_pipe_slot(mut st: StreamTable, move entry: OutPipeEntry) -> u64 needs { std.sys.Process } {
+    let reused: Option<u64> = try { .Some(st.free_out_pipes.pop()?) } catch { NotFound { .. } => .None }
+    match reused {
+        .Some(idx) => {
+            let old: OutPipeEntry = std.mem.replace(mut st.out_pipes[idx], move entry)
+            close_out_pipe(move old)
+            idx
+        },
+        .None => {
+            let idx: u64 = st.out_pipes.len_linear()
+            st.out_pipes.push_linear(move entry)
+            idx
+        },
+    }
+}
+
+priv fn st_alloc_in_stream_slot(mut st: StreamTable, move entry: InStreamEntry) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    st.last_in_idx = std.u64.MAX
+    let reused: Option<u64> = try { .Some(st.free_in_streams.pop()?) } catch { NotFound { .. } => .None }
+    match reused {
+        .Some(idx) => {
+            let old: InStreamEntry = std.mem.replace(mut st.in_streams[idx], move entry)
+            close_in_stream(move old)
+            idx
+        },
+        .None => {
+            let idx: u64 = st.in_streams.len_linear()
+            st.in_streams.push_linear(move entry)
+            idx
+        },
+    }
+}
+
+priv fn st_next_reader_id(mut st: StreamTable) -> u32 {
+    let id: u32 = st.next_reader_id
+    st.next_reader_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+/// Flushes stdout and all open output files/pipes.
+pub fn StreamTable.flush_all(mut st: StreamTable, reader_buf: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    st.stdout.flush_pending_borrow(reader_buf)
+    st.flush_stdout()?
+    for i in 0..st.out_files.len_linear() {
+        if st.out_files[i].active {
+            if st_flush_out_file_idx(mut st, i, true) is .Some(bad_idx) {
+                fail st_write_file_err(st, bad_idx)
+            }
+        }
+    }
+    for i in 0..st.out_pipes.len_linear() {
+        if st.out_pipes[i].active {
+            if st_flush_out_pipe_idx(mut st, i) is PipeFlush.Err {
+                let shown: str = std.path.OsPath.from_bytes(st.out_pipes[i].cmd.view_of()).display_safe()
+                fail RuntimeError { msg: "error writing pipe $shown" }
+            }
+        }
+    }
+}
+
+/// Flushes a specific open output stream or all outputs when `!has_arg || target.len == 0`.
+/// Returns `0` on success and `-1` if `target` is not open or flushing failed.
+pub fn StreamTable.fflush_named(
+    mut st: StreamTable,
+    has_arg: bool,
+    target: [u8],
+    reader_buf: [u8],
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !has_arg || target.len == 0 {
+        let ok: bool = st_flush_stdout_ok(mut st, reader_buf)
+        for i in 0..st.out_files.len_linear() {
+            if st.out_files[i].active {
+                if st_flush_out_file_idx(mut st, i, true) is .Some(_) { ok = false }
+            }
+        }
+        for i in 0..st.out_pipes.len_linear() {
+            if st.out_pipes[i].active {
+                if !(st_flush_out_pipe_idx(mut st, i) is PipeFlush.Ok) { ok = false }
+            }
+        }
+        return if ok { 0 } else { -1 }
+    }
+    if !st.posix_mode && std.bytes.eq(target, "/dev/stdout") {
+        let ok: bool = st_flush_stdout_ok(mut st, reader_buf)
+        return if ok { 0 } else { -1 }
+    }
+    if !st.posix_mode && std.bytes.eq(target, "/dev/stderr") {
+        return 0
+    }
+    if st_find_out_file(st, target) is .Some(idx) {
+        return if st_flush_out_file_idx(mut st, idx, true) is .None { 0 } else { -1 }
+    }
+    if st_find_out_pipe(st, target) is .Some(idx) {
+        return if st_flush_out_pipe_idx(mut st, idx) is PipeFlush.Ok { 0 } else { -1 }
+    }
+    -1
+}
+
+/// Writes `bytes` to a redirected target (`Trunc`, `Append`, or `Pipe`).
+pub fn StreamTable.write_redir(
+    mut st: StreamTable,
+    kind: RedirKind,
+    target: [u8],
+    bytes: [u8],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if st.safe_mode {
+        fail RuntimeError { msg: "output redirection is forbidden in safe mode", safe: true }
+    }
+    if kind is RedirKind.None {
+        st_write_raw_stdout(mut st, bytes)?
+        return
+    }
+    if target.len == 0 {
+        fail RuntimeError { msg: "null file name in print or getline" }
+    }
+    if kind is RedirKind.Pipe {
+        let idx: u64 = match st_find_out_pipe(st, target) {
+            .Some(i) => i,
+            .None => {
+                // Flush buffered stdout before spawning a child that inherits stdout.
+                st.flush_stdout()?
+                if st.stdout.epipe_hit { return }
+                st_ensure_sigpipe_ignored(mut st)
+                let opts: std.sys.SpawnOptions = st_shell_spawn_opts(st, std.sys.StdinMode.Pipe)
+                let child: std.sys.PipeChild = try {
+                    let raw_cmd: std.sys.RawCommand = std.sys.raw_shell_command_for(std.path.host_flavor(), target)?
+                    std.sys.spawn_stdin_raw(raw_cmd, opts)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        let shown: str = std.path.OsPath.from_bytes(target).display_safe()
+                        fail RuntimeError { msg: "can't open pipe $shown" }
+                    },
+                }
+                let ne: OutPipeEntry = OutPipeEntry {
+                    active: true,
+                    cmd: st_bytes_copy(target),
+                    child: .Some(move child),
+                    buf: std.bytes.Bytes.with_capacity(ST_FILE_INIT_CAP),
+                }
+                st_alloc_out_pipe_slot(mut st, move ne)
+            },
+        }
+        if st.out_pipes[idx].broken || bytes.len == 0 { return }
+        st.out_pipes[idx].buf.push_bytes(bytes)
+        if st.out_pipes[idx].buf.len() >= OUT_BUF_CAP {
+            if st_flush_out_pipe_idx(mut st, idx) is PipeFlush.Err {
+                let shown: str = std.path.OsPath.from_bytes(target).display_safe()
+                fail RuntimeError { msg: "error writing pipe $shown" }
+            }
+        }
+        return
+    }
+    if !st.posix_mode {
+        if std.bytes.eq(target, "/dev/stdout") {
+            st.write_stdout_bytes(bytes, "")?
+            return
+        }
+        if std.bytes.eq(target, "/dev/stderr") {
+            st_write_stderr(bytes)
+            return
+        }
+    }
+    let append: bool = kind is RedirKind.Append
+    let idx: u64 = match st_find_out_file(st, target) {
+        .Some(i) => i,
+        .None => {
+            if st_is_win_null(target) {
+                let ne: OutFileEntry = OutFileEntry.mk(st_bytes_copy(target), .None, std.bytes.Bytes.new(), true, append, false)
+                st_alloc_out_file_slot(mut st, move ne)
+            } else {
+                if st.open_out_fd_count >= ST_MAX_OPEN_OUT_FDS {
+                    if st_recycle_oldest_out_fd(mut st, std.u64.MAX) is .Some(bad_idx) {
+                        fail st_write_file_err(st, bad_idx)
+                    }
+                }
+                let osp: std.path.OsPath = std.path.OsPath.from_bytes(target)
+                let how: std.sys.OpenHow = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+                let f: std.os.Fd = try {
+                    std.sys.Fs.open_os(osp, how)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        let shown: str = osp.display_safe()
+                        fail RuntimeError { msg: "can't open file $shown" }
+                    },
+                }
+                let is_reg: bool = st_fd_is_regular(f)
+                if is_reg { st.open_out_fd_count += 1 }
+                let ne: OutFileEntry = OutFileEntry.mk(st_bytes_copy(target), .Some(move f), std.bytes.Bytes.with_capacity(ST_FILE_INIT_CAP), false, append, is_reg)
+                st_alloc_out_file_slot(mut st, move ne)
+            }
+        },
+    }
+    if st.out_files[idx].is_null || bytes.len == 0 { return }
+    st.out_files[idx].buf.push_bytes(bytes)
+    if st.out_files[idx].buf.len() >= OUT_BUF_CAP {
+        if st_flush_out_file_idx(mut st, idx, true) is .Some(bad_idx) {
+            fail st_write_file_err(st, bad_idx)
+        }
+    }
+}
+
+/// Ensures an input file stream for `getline < target` is open, returning its `in_streams` index
+/// or `.None` if opening failed (so `getline` yields `-1`).
+pub fn StreamTable.ensure_in_file(mut st: StreamTable, target: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { RuntimeError } {
+    if st.safe_mode {
+        fail RuntimeError { msg: "redirected getline is forbidden in safe mode", safe: true }
+    }
+    if target.len == 0 {
+        fail RuntimeError { msg: "null file name in print or getline" }
+    }
+    if st.find_cached_in_file(target) is .Some(i) {
+        return .Some(i)
+    }
+    if st_find_in_stream(st, target, false) is .Some(i) {
+        st.last_in_idx = i
+        return .Some(i)
+    }
+    // Flush any matching open output file so `print > f; getline < f` sees written bytes.
+    if st_find_out_file(st, target) is .Some(oi) {
+        if st_flush_out_file_idx(mut st, oi, true) is .Some(bad_idx) {
+            fail st_write_file_err(st, bad_idx)
+        }
+    }
+    let rid: u32 = st_next_reader_id(mut st)
+    let r: InputReader = if std.bytes.eq(target, "-") || (!st.posix_mode && std.bytes.eq(target, "/dev/stdin")) {
+        InputReader.from_stdin(rid)
+    } else if st_is_win_null(target) {
+        InputReader.from_mem(rid, std.bytes.Bytes.new())
+    } else {
+        let osp: std.path.OsPath = std.path.OsPath.from_bytes(target)
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open_os(osp, std.sys.OpenHow.Read)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move fd_opt {
+            .None => return .None,
+            .Some(f) => {
+                let ir: InputReader = InputReader.closed(rid)
+                ir.reset_source(ReaderSource.File { fd: move f })
+                move ir
+            },
+        }
+    }
+    let entry: InStreamEntry = InStreamEntry {
+        active: true,
+        key: st_bytes_copy(target),
+        is_pipe: false,
+        reader: move r,
+    }
+    let idx: u64 = st_alloc_in_stream_slot(mut st, move entry)
+    st.last_in_idx = idx;
+    .Some(idx)
+}
+
+/// Ensures a streaming input pipe for `target | getline` is open, returning its `in_streams`
+/// index or `.None` if spawning failed (so `getline` yields `-1`).
+pub fn StreamTable.ensure_in_pipe(
+    mut st: StreamTable,
+    target: [u8],
+    reader_buf: [u8],
+) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if st.safe_mode {
+        fail RuntimeError { msg: "pipe redirection is forbidden in safe mode", safe: true }
+    }
+    if target.len == 0 {
+        fail RuntimeError { msg: "null file name in print or getline" }
+    }
+    if st_find_in_stream(st, target, true) is .Some(i) {
+        return .Some(i)
+    }
+    st.flush_all(reader_buf)?
+    let child_opt: Option<std.sys.ReadPipeChild> = try {
+        let raw_cmd: std.sys.RawCommand = std.sys.raw_shell_command_for(std.path.host_flavor(), target)?
+        let opts: std.sys.SpawnOptions = st_shell_spawn_opts(st, std.sys.StdinMode.Inherit);
+        .Some(std.sys.spawn_stdout_raw(raw_cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let r: InputReader = match move child_opt {
+        .None => return .None,
+        .Some(child) => {
+            let rid: u32 = st_next_reader_id(mut st)
+            let ir: InputReader = InputReader.closed(rid)
+            ir.reset_source(ReaderSource.Pipe { child: move child })
+            move ir
+        },
+    }
+    let entry: InStreamEntry = InStreamEntry {
+        active: true,
+        key: st_bytes_copy(target),
+        is_pipe: true,
+        reader: move r,
+    };
+    .Some(st_alloc_in_stream_slot(mut st, move entry))
+}
+
+/// Closes a named file or pipe stream (`close(name)`), returning `-1` when not open.
+pub fn StreamTable.close_named(mut st: StreamTable, name: [u8]) -> i32 needs { std.sys.Fs, std.sys.Process } {
+    if st_find_out_file(st, name) is .Some(idx) {
+        let ok: bool = st_flush_out_file_idx(mut st, idx, false) is .None
+        let old_fd: Option<std.os.Fd> = std.mem.replace(mut st.out_files[idx].fd, .None)
+        let had_fd: bool = old_fd is .Some(_)
+        st_drop_fd(move old_fd)
+        if had_fd && st.out_files[idx].is_regular && st.open_out_fd_count > 0 { st.open_out_fd_count -= 1 }
+        if (try std.bytes.to_str(st.out_files[idx].path.view_of())) is .Ok(ps) {
+            let _ = st.out_file_idx.remove(ps)
+        }
+        st.out_files[idx].active = false
+        st.out_files[idx].buf = std.bytes.Bytes.new()
+        st.out_files[idx].path.clear()
+        st.free_out_files.push(idx)
+        return if ok { 0 } else { -1 }
+    }
+    if st_find_out_pipe(st, name) is .Some(i) {
+        let flush_res: PipeFlush = st_flush_out_pipe_idx(mut st, i)
+        let old_c: Option<std.sys.PipeChild> = std.mem.replace(mut st.out_pipes[i].child, .None)
+        let rc: i32 = match move old_c {
+            .Some(c) => try {
+                st_exit_to_status(std.sys.PipeChild.close_exit(move c)?)
+            } catch {
+                std.sys.IoError { .. } => -1,
+            },
+            .None => 0,
+        }
+        if (flush_res is PipeFlush.Err) && rc == 0 {
+            rc = -1
+        }
+        st.out_pipes[i].active = false
+        st.out_pipes[i].broken = false
+        st.out_pipes[i].buf = std.bytes.Bytes.new()
+        st.out_pipes[i].cmd.clear()
+        st.free_out_pipes.push(i)
+        return rc
+    }
+    for i in 0..st.in_streams.len_linear() {
+        if st.in_streams[i].active && std.bytes.eq(st.in_streams[i].key.view_of(), name) {
+            let prev: ReaderSource = st.in_streams[i].reader.take_source(ReaderSource.Closed)
+            st.in_streams[i].reader.buf = std.bytes.Bytes.new()
+            let rc: i32 = match move prev {
+                .Pipe { child } => try {
+                    st_exit_to_status(std.sys.ReadPipeChild.close(move child)?)
+                } catch {
+                    std.sys.IoError { .. } => -1,
+                },
+                .File { fd } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    0
+                },
+                .Closed | .Stdin | .Mem => 0,
+            }
+            st.in_streams[i].active = false
+            st.in_streams[i].is_pipe = false
+            st.in_streams[i].key.clear()
+            st.free_in_streams.push(i)
+            if st.last_in_idx == i { st.last_in_idx = std.u64.MAX }
+            return rc
+        }
+    }
+    -1
+}
+
+priv fn st_exit_to_status(ex: std.sys.Exit) -> i32 {
+    match ex {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 256 + number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+/// Executes POSIX `system(cmd)` with inherited stdio after flushing open output streams.
+pub fn StreamTable.run_system(mut st: StreamTable, cmd: [u8], reader_buf: [u8]) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
+    if st.safe_mode {
+        fail RuntimeError { msg: "system() is forbidden in safe mode", safe: true }
+    }
+    st.flush_all(reader_buf)?
+    if cmd.len == 0 {
+        return 0
+    }
+    let ex_opt: Option<std.sys.Exit> = try {
+        let raw_cmd: std.sys.RawCommand = std.sys.raw_shell_command_for(std.path.host_flavor(), cmd)?
+        let opts: std.sys.SpawnOptions = st_shell_spawn_opts(st, std.sys.StdinMode.Inherit);
+        .Some(std.sys.run_raw_inherit(raw_cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match ex_opt {
+        .None => -1,
+        .Some(ex) => st_exit_to_status(ex),
+    }
+}
+
+priv fn close_out_file(move entry: OutFileEntry) needs { std.sys.Fs } {
+    let OutFileEntry { fd, buf, .. } = move entry
+    match move fd {
+        .Some(f) => {
+            if !buf.is_empty() {
+                let _ = (try std.sys.Fs.write_all(f, buf.view_of())).ok()
+            }
+            std.sys.Fs.close_quiet(move f)
+        },
+        .None => (),
+    }
+}
+
+priv fn close_out_pipe(move entry: OutPipeEntry) needs { std.sys.Process } {
+    let OutPipeEntry { child, buf, broken, .. } = move entry
+    match move child {
+        .Some(c) => {
+            let pc: std.sys.PipeChild = move c
+            if !broken && !buf.is_empty() {
+                let _ = (try std.sys.PipeChild.write_all(mut pc, buf.view_of())).ok()
+            }
+            let _ = (try std.sys.PipeChild.close_exit(move pc)).ok()
+        },
+        .None => (),
+    }
+}
+
+priv fn close_in_stream(move entry: InStreamEntry) needs { std.sys.Fs, std.sys.Process } {
+    let InStreamEntry { reader, .. } = move entry
+    InputReader.close(move reader)
+}
+
+/// Consumes `st` and closes every linear file descriptor, output pipe, and input stream,
+/// continuing past individual close failures so no handle leaks, then restores any scoped
+/// `SIGPIPE` guard last.
+pub fn StreamTable.close_all(move st: StreamTable) needs { std.sys.Fs, std.sys.Process } {
+    let StreamTable { sigpipe_guard, out_files, out_pipes, in_streams, .. } = move st
+    for entry in move out_files { close_out_file(move entry) }
+    for entry in move out_pipes { close_out_pipe(move entry) }
+    for entry in move in_streams { close_in_stream(move entry) }
+    st_drop_sigpipe_guard(move sigpipe_guard)
+}

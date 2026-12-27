@@ -1,0 +1,534 @@
+/// Build, stage, and verify the bundled Linux x64 Layer 1 development runtime
+/// (`dev-runtime/<target>/<key>/{libblood_rt_dev-<digest>.so,exports.pack}`) inside `blood build --std-store`.
+namespace blood.drive;
+
+const K2_DEV_RUNTIME_DIR: str = "dev-runtime"
+priv const LINUX_TARGET_BIT: u8 = blood.TARGET_OS_WORDS[0].bit
+priv const MODE_DIR_PRIVATE: u32 = 448u32 // 0700 (widened to 0755 by k2_std_publish_fd / sealed 0755)
+priv const MODE_SO_STAGED: u32 = 493u32 // 0755 (sealed to 0555)
+priv const MODE_PACK_STAGED: u32 = 420u32 // 0644 (sealed to 0444)
+
+priv struct K2ClosedStd {
+    bundle: blood.query.ClosedBundle
+    nominal_labels: Map<blood.link.LayoutId, str>
+    unit_names: Vec<(blood.link.UnitId, blood_core.DefName)>
+}
+
+@derive(Copy)
+priv enum K2StdCloseReuse {
+    Unclosed
+    Minimal
+}
+
+priv fn k2_target_os_bit(target: compiler.LlvmTarget) -> Option<u8> {
+    let want: std.os.Os = match target {
+        .X86_64Linux | .Aarch64Linux => .Linux
+        .Aarch64MacOs | .X86_64MacOs => .MacOs
+        .X86_64Windows | .Aarch64Windows => .Windows
+        .Wasm32Unknown | .Wasm32Wasi => .Wasm
+        _ => return .None
+    }
+    for row in blood.TARGET_OS_WORDS {
+        if row.os == want { return .Some(row.bit) }
+    }
+    .None
+}
+
+priv fn k2_layer1_matches_prefix(full: str) -> bool {
+    for pfx in blood.emit.LAYER1_STD_PREFIXES {
+        if full.starts_with(pfx) { return true }
+    }
+    false
+}
+
+/// Load and hydrate one cataloged member, preserving fetch, absence, unpack, decode, and
+/// hydration failures for complete-catalog Layer 1 root selection.
+priv fn k2_layer1_load_member(
+    mut owner: blood.store_v2.Session,
+    name: blood_core.DefName,
+    id: blood_core.DefId,
+) -> Result<(blood.query.MemberInput, blood.Def), str> needs { std.sys.Fs } {
+    let full = blood.declared_join(name.ns, name.label)
+    let member = match qv2_member_form_result(mut owner, name, id) {
+        .Ok(m) => m
+        .Err(why) => return .Err("load $full: $why")
+    }
+    let def = try { blood.ingest.hydrate_slot_def(member.form, member.targets)? } catch {
+        blood.drive_core.Corrupt { what, at } => return .Err("hydrate $full: $what at $at")
+        blood.Unsupported { .. } => return .Err("hydrate $full: unsupported form")
+    }
+    .Ok((member, def))
+}
+
+/// True when any service in `services` requires Blood evidence (i.e. anything other than a foreign
+/// `extern service` or a zero-op marker service like `std.mem.Arena` / `std.Unsafe`). Functions
+/// with open Blood service evidence are polymorphic over the caller's `provide` layer and cannot
+/// be instantiated as plain library export roots. Propagates corrupt/missing catalog references
+/// and fetch, absence, unpack, decode, and hydration failures instead of caching `true` and
+/// dropping the candidate root.
+priv fn k2_layer1_fn_takes_evidence(
+    mut owner: blood.store_v2.Session,
+    caller: str,
+    targets: Vec<blood.ingest.Target>,
+    refs: Vec<blood.DefRef>,
+    services: Vec<std.meta.Def>,
+    name_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    mut ev_cache: Map<blood_core.DefId, bool>,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    for sref in services {
+        let ridx = sref.id
+        if ridx >= refs.len() { return .Err("inspect $caller: service ref $ridx out of bounds") }
+        let .External { slot } = refs[ridx] else { return .Ok(true) }
+        let sidx = slot.to_u64()
+        if sidx >= targets.len() { return .Err("inspect $caller: service slot $sidx out of bounds") }
+        let .Follow { lineage } = targets[sidx] else { return .Ok(true) }
+        let sid = blood_core.DefId { hi: lineage.hi, lo: lineage.lo }
+        let takes: bool = match ev_cache.get_cloned(sid) {
+            .Some(v) => v
+            .None => {
+                let .Some(sname) = name_by_id.get_cloned(sid) else {
+                    return .Err("inspect $caller: missing service ${sid.hi}:${sid.lo} in catalog")
+                }
+                let (_, sdef) = match k2_layer1_load_member(mut owner, sname, sid) {
+                    .Ok(loaded) => loaded
+                    .Err(why) => return .Err(why)
+                }
+                let computed = match sdef.kind {
+                    .Service { ops, .. } => ops.len() != 0u64 && !blood.check.def_service_foreign(ops.view_of())
+                    _ => true
+                }
+                ev_cache.insert(sid, computed)
+                computed
+            }
+        }
+        if takes { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+priv fn k2_std_mkdir_open_at(parent: std.os.DirFd, leaf: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if !k2_std_is_single_leaf(leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+    let bytes = std.bytes.of_str(leaf)
+    std.os.DirFd.mkdir_at_bytes(parent, bytes.view_of(), MODE_DIR_PRIVATE)?
+    parent.open_dir_at_nofollow(leaf)?
+}
+
+priv fn k2_disk_fault_label(err: blood.store_v2.DiskFault) -> str {
+    match err {
+        .Corrupt => "corrupt"
+        .Superseded => "superseded"
+        .Interrupted => "interrupted"
+        .Limit => "limit exceeded"
+        .Unavailable => "unavailable"
+    }
+}
+
+priv fn k2_emit_fault_label(err: blood.emit.EmitFault) -> str {
+    match err {
+        .InvalidTarget { target } => "invalid target $target"
+        .Unsupported { item, .. } => "unsupported emit item $item"
+        .Malformed { item, at } => "malformed $item at $at"
+        .BodyGap { item, reason } => "$item: $reason"
+        .DuplicateUnit { name } => "duplicate unit $name"
+        .SharedSymbolConflict { unit, reason } => "shared symbol conflict in $unit: $reason"
+        .ReuseConflict { unit, .. } => "reuse conflict in $unit"
+        .StoreIo { path, code } => "store ${blood.emit.io_errno_text(code)}: $path"
+        .StoreCorrupt { what, at } => "corrupt store: $what at $at"
+        .CcSpawn { at, path, .. } => "failed to start $path ($at)"
+        .CcFailed { at, exit, stderr } => "compiler failed ($at, exit $exit): $stderr"
+        .Io { op, code, path } => blood.emit.io_fault_text(op, code, path)
+    }
+}
+
+/// Which sealed `std` root set a K2 close selects. `StdArchive` extends `Layer1` with
+/// `K2_STD_ARCHIVE_EXTRA_NAMESPACES` so static-archive consumers skip compiling `std/cli`
+/// without growing the shared `libblood_rt_dev` runtime or pulling in `cli.internal` derivers.
+@derive(Copy, Eq)
+priv enum K2StdRootScope {
+    Layer1
+    StdArchive
+}
+
+/// Exact `DefName.ns` namespaces precompiled into `std-archive` in addition to
+/// `blood.emit.LAYER1_STD_PREFIXES`. Matching the exact namespace keeps `cli.internal`
+/// (compile-time `std.meta` derivers) and `cli.testing` out of the root set; runtime
+/// `cli.internal` helpers called by `cli` are still closed transitively.
+priv const K2_STD_ARCHIVE_EXTRA_NAMESPACES: [str; 1] = [
+    "cli",
+]
+
+priv fn k2_std_matches_root(name: blood_core.DefName, full: str, scope: K2StdRootScope) -> bool {
+    if k2_layer1_matches_prefix(full) { return true }
+    if !(scope is .StdArchive) { return false }
+    for ns in K2_STD_ARCHIVE_EXTRA_NAMESPACES {
+        if name.ns == ns { return true }
+    }
+    false
+}
+
+/// Determine whether `catalog` is a complete runtime `std/` (all `RT_HELPERS` names present in the
+/// catalog) before loading any member forms, then collect deterministic export roots for `scope`
+/// and the OS selected by `os_bit`. Returns `Ok(None)` whenever `std.rt.arena_release` or any
+/// required `RT_HELPERS` name is absent from `catalog` (for example, minimal synthetic fixtures);
+/// once the catalog is complete, every fetch, decode, hydration, missing-helper, or referenced
+/// service-inspection failure returns `Err(why)` instead of silently omitting or dropping roots.
+priv fn k2_std_select_roots_for_os(
+    mut owner: blood.store_v2.Session,
+    catalog: Vec<blood_core.DefEntry>,
+    os_bit: u8,
+    scope: K2StdRootScope,
+) -> Result<Option<Vec<blood_core.DefId>>, str> needs { std.sys.Fs } {
+    let rt_names = Set.with_capacity<str>(blood.link.RT_HELPERS.len())
+    for r in blood.link.RT_HELPERS { let _ = rt_names.insert(r.name.clone()) }
+    let name_by_id = Map.with_capacity<blood_core.DefId, blood_core.DefName>(catalog.len())
+    let catalog_rt = Set.with_capacity<str>(rt_names.len())
+    for row in catalog {
+        name_by_id.insert(row.id, row.name.clone())
+        let full = blood.declared_join(row.name.ns, row.name.label)
+        if rt_names.contains(full) { let _ = catalog_rt.insert(full) }
+    }
+    if !catalog_rt.contains("std.rt.arena_release") || catalog_rt.len() < rt_names.len() {
+        return .Ok(.None)
+    }
+    let ev_cache = Map.new<blood_core.DefId, bool>()
+    let by_name = Map.new<str, blood_core.DefId>()
+    let found_rt = Set.new<str>()
+    for row in catalog {
+        let full = blood.declared_join(row.name.ns, row.name.label)
+        let is_rt = rt_names.contains(full)
+        if !is_rt && !k2_std_matches_root(row.name, full, scope) { continue }
+        let (member, def) = match k2_layer1_load_member(mut owner, row.name, row.id) {
+            .Ok(loaded) => loaded
+            .Err(why) => return .Err(why)
+        }
+        let .Fn { func } = def.kind else { continue }
+        if func.type_params.len() != 0u64 || func.intrinsic is .Some(_) || func.export_name is .Some(_) || func.signal_safe {
+            continue
+        }
+        if (func.target_mask & os_bit) == 0u8 { continue }
+        if !is_rt && func.services.len() != 0u64 {
+            let takes = match k2_layer1_fn_takes_evidence(mut owner, full, member.targets, def.refs, func.services, name_by_id, mut ev_cache) {
+                .Ok(v) => v
+                .Err(why) => return .Err(why)
+            }
+            if takes { continue }
+        }
+        if is_rt { let _ = found_rt.insert(full.clone()) }
+        by_name.insert(full, row.id)
+    }
+    if !found_rt.contains("std.rt.arena_release") || found_rt.len() < rt_names.len() || by_name.len() == 0u64 {
+        let missing: Vec<str> = [r.name.clone() for r in blood.link.RT_HELPERS if !found_rt.contains(r.name)]
+        let detail = if missing.len() > 0u64 { std.text.join(missing, ", ") } else { "none" }
+        return .Err("incomplete runtime helpers (${found_rt.len()}/${rt_names.len()}): $detail")
+    }
+    let sorted_names = compiler.sorted_text(by_name.keys_view())
+    let roots: Vec<blood_core.DefId> = Vec.with_capacity(sorted_names.len())
+    for name in sorted_names {
+        if by_name.get_cloned(name) is .Some(id) { roots.push(id) }
+    }
+    .Ok(.Some(roots))
+}
+
+priv fn k2_std_close_from_genesis(
+    move g: blood.store_v2.StdGenesis,
+    work_rt: str,
+    base_request: blood.query.QueryRequest,
+    runtime: Vec<blood.query.RuntimeRoot>,
+    triple: str,
+    os_bit: u8,
+    scope: K2StdRootScope,
+) -> Result<Option<K2ClosedStd>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let want_nominal_labels = scope is .StdArchive
+    let owner = match qv2_open_writer("$work_rt/k2", blood.query.K2_WRITER, "library") {
+        .Ok(s) => s
+        .Err(why) => return .Err("open scratch K2 store: $why")
+    }
+    let _ = try { blood.query.ingest_mounted(mut owner, [], .Some(move g))? } catch {
+        f => return .Err("mount pinned genesis: ${qv2_query_fault_text(f)}")
+    }
+    let catalog = try { owner.admit_catalog()? } catch {
+        std.sys.IoError { kind, .. } => return .Err("read catalog: ${kind.message()}")
+        f => return .Err("read catalog: ${k2_disk_fault_label(f)}")
+    }
+    let roots = match k2_std_select_roots_for_os(mut owner, catalog, os_bit, scope) {
+        .Ok(.Some(r)) => r
+        .Ok(.None) => return .Ok(.None)
+        .Err(why) => return .Err(why.clone())
+    }
+    let req = base_request.clone()
+    req.cache_dir = "$work_rt/cache"
+    req.workers = ingest_workers()
+    req.copy_answers = false
+    let ct = blood.query.CloseTarget {
+        triple: triple.clone(),
+        runtime: runtime.clone(),
+        dev_image: false,
+        exports: roots.clone(),
+    }
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(ct))
+    let anchor = blood.query.member_product(roots[0], .Link)
+    req.scope = .Roots([anchor])
+    let cs = try { blood.query.QuerySession.check(move owner, req)? } catch {
+        f => return .Err("query check failed: ${qv2_query_fault_text(f)}")
+    }
+    if !cs.is_clean() {
+        let count = cs.result.issues.len()
+        let sample: Vec<str> = []
+        for iss in cs.result.issues {
+            if sample.len() >= 8u64 { break }
+            let who = match cs.binding(iss.member) {
+                .Some(nm) => blood.declared_join(nm.ns, nm.label)
+                .None => "unknown"
+            }
+            if !sample.contains(who) { sample.push(who) }
+        }
+        let joined = if sample.len() > 0u64 { std.text.join(sample, ", ") } else { "unknown item" }
+        cs.close()
+        return .Err("query check produced $count issue(s) (sample: $joined)")
+    }
+    let unit_names: Vec<(blood.link.UnitId, blood_core.DefName)> = if want_nominal_labels {
+        let link = try { cs.selected_link(anchor)? } catch {
+            f => {
+                cs.close()
+                return .Err("selected link failed: ${qv2_query_fault_text(f)}")
+            }
+        }
+        [(row.id, row.name.clone()) for row in link.units]
+    } else {
+        []
+    }
+    let prog = try { cs.closed(anchor)? } catch {
+        f => {
+            cs.close()
+            return .Err("close failed: ${qv2_query_fault_text(f)}")
+        }
+    }
+    let nominal_labels: Map<blood.link.LayoutId, str> = if want_nominal_labels {
+        try { prof_nominal_by_key(prof_nominal_defs_from_session(mut cs, prog), prog)? } catch {
+            gap => {
+                cs.close()
+                return .Err("nominal labels failed: ${blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap })}")
+            }
+        }
+    } else {
+        Map.new()
+    }
+    cs.close()
+    .Ok(.Some(K2ClosedStd { bundle: prog, nominal_labels, unit_names }))
+}
+
+priv fn k2_std_close_at_fd(
+    lib: QueryStd,
+    bundle_fd: std.os.DirFd,
+    work_root: str,
+    base_request: blood.query.QueryRequest,
+    runtime: Vec<blood.query.RuntimeRoot>,
+    triple: str,
+    os_bit: u8,
+    scope: K2StdRootScope,
+) -> Result<Option<K2ClosedStd>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let work_close = try { std.os.temp_dir(work_root, "std-close")? } catch {
+        std.os.Errno { code } => return .Err("create scratch dir (errno $code)")
+    }
+    defer { let _ = try std.os.remove_all(work_close) }
+    let g = try { blood.store_v2.StdGenesis.open_at(bundle_fd, lib.key, blood.query.LIBRARY_WRITER)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("open pinned genesis: ${kind.message()}")
+        f => return .Err("open pinned genesis: ${k2_disk_fault_label(f)}")
+    }
+    let base_req = base_request.clone()
+    if !query_std_verify_full() {
+        if blood.query.StdSource.for_request(base_request, work_root) is .Some(src) && src.ready() {
+            base_req.proofs = .Some(move src)
+        }
+    }
+    k2_std_close_from_genesis(move g, work_close, base_req, runtime, triple, os_bit, scope)
+}
+
+/// Resolve the bundled read-only Layer 1 runtime directory from a mounted K2 `std-store`.
+fn k2_std_dev_runtime_ref(lib: QueryStd, target: str) -> Option<blood.dev.Layer1Ref> {
+    let .Some(dr) = lib.dev_runtime else { return .None }
+    if !lib.k2 || lib.dir == "" || dr.target != target || !blood.dev_x64.layer1_target_ok(dr.target) {
+        return .None
+    }
+    if dr.key == blood.zero_hash() || dr.lib_digest == blood.zero_hash() || dr.exports_digest == blood.zero_hash() {
+        return .None
+    }
+    let dir = "${std_bundle(lib.dir, lib.key)}/$K2_DEV_RUNTIME_DIR/${dr.target}/${dr.key.hex()}"
+    .Some(blood.dev.Layer1Ref { dir, exports_digest: dr.exports_digest, from_std_store: true })
+}
+
+/// Resolve the Layer 1 runtime reference for a Linux x64 `--dev` build: prefer the bundled
+/// read-only `std-store` entry, else (when `access is .ReadWrite` and a shared host cache is
+/// active) probe or lazily build the canonical `std` Layer 1 bundle under `dev_layer1_cache_dir`.
+fn k2_std_resolve_layer1_ref(
+    lib: QueryStd,
+    std_cache: Option<str>,
+    identity: blood.emit.BinaryIdentity,
+    request: blood.query.QueryRequest,
+    objs_dir: str,
+    host_cache: Option<str>,
+    access: blood.emit.HostCacheAccess,
+    target: str,
+) -> Option<blood.dev.Layer1Ref> needs { std.os.Libc, std.sys.Fs } {
+    if k2_std_dev_runtime_ref(lib, target) is .Some(bundled) { return .Some(bundled) }
+    if !lib.k2 || lib.key == blood_core.ContentDigest.zero() || !(access is .ReadWrite) { return .None }
+    if !blood.dev_x64.supported() || !blood.dev_x64.layer1_target_ok(target) { return .None }
+    if blood.emit.x64_standalone_requested() || !(blood.drive_core.VerifyMode.from_env() is .Remember) || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") {
+        return .None
+    }
+    let .Some(hc) = host_cache else { return .None }
+    if hc.trim() == "" { return .None }
+    let provider_dir = blood.emit.dev_provider_cache_dir(true, objs_dir, host_cache, access)
+    let l1_cache = blood.emit.dev_layer1_cache_dir(objs_dir, host_cache, access)
+    let cc_path = blood.drive_core.cc_program()
+    if blood.emit.probe_dev_layer1_x64(lib.key, l1_cache, cc_path, target, identity.emitter) is .Some(hit) {
+        let digest = blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, blood.dev.layer1_encode_exports(hit.manifest).view_of())
+        return .Some(blood.dev.Layer1Ref { dir: hit.dir, exports_digest: digest, from_std_store: false })
+    }
+    let .Some(ct_raw) = request.parameters.lookup(blood.query.close_target_key()) else { return .None }
+    let ct = blood.codec.unpack_bytes<blood.query.CloseTarget>(ct_raw.view_of()) ?? return .None
+    let cache_dir: str = match std_cache {
+        .Some(p) => blood.drive_core.path_parent_dir(p)
+        .None => ""
+    }
+    let bundle = if lib.dir != "" { std_bundle(lib.dir, lib.key) } else { "" }
+    let g_opt: Option<blood.store_v2.StdGenesis> = if cache_dir != "" {
+        (try blood.store_v2.StdGenesis.open(cache_dir, lib.key, blood.query.LIBRARY_WRITER)).ok()
+    } else { .None }
+    let g: blood.store_v2.StdGenesis = match move g_opt {
+        .Some(found) => found
+        .None => {
+            if bundle == "" { return .None }
+            (try blood.store_v2.StdGenesis.open(bundle, lib.key, blood.query.LIBRARY_WRITER)).ok() ?? return .None
+        }
+    }
+    let work_rt = (try blood.drive_core.scratch_work_dir("blood-dev-rt")).ok() ?? return .None
+    defer { let _ = try std.os.remove_all(work_rt) }
+    let q = qv2_request("", .Check { names: [] }, identity)
+    q.copy_answers = false
+    q.upstream = Option<blood_core.ContentDigest>.Some(lib.key)
+    q.proofs = request.proofs.clone()
+    let names_map = Map.new<blood.PackageId, str>()
+    for i in 0..lib.packages.len() { names_map.insert(lib.packages[i].id, lib.packages[i].root.clone()) }
+    qv2_pkg_parameters(names_map, lib.packages, lib.packages, mut q)
+    q.scope = .Default(q.durable.clone())
+    let closed = provide { std.sys.SystemProcess } {
+        k2_std_close_from_genesis(move g, work_rt, q, ct.runtime, target.clone(), LINUX_TARGET_BIT, .Layer1)
+    }
+    let .Ok(.Some(closed_std)) = move closed else { return .None }
+    let prog = move closed_std.bundle
+    // Create the private 0700 provider directory before its `layer1` child so `cache_root`'s
+    // `make_dir_all` never leaves `provider_dir` at 0755 under normal `umask 022`.
+    let prov_root = (try blood.dev_x64.cache_root(provider_dir)).ok() ?? return .None
+    let l1_ready = "$prov_root/${blood.emit.LAYER1_CACHE_SUBDIR}"
+    let resolved = blood.emit.dev_resolve_layer1_x64(.None, .Some(lib.key), .Some(move prog), l1_ready, cc_path, target, identity.emitter, ingest_workers(), access)
+    let .Some(hit) = resolved else { return .None }
+    let digest = blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, blood.dev.layer1_encode_exports(hit.manifest).view_of())
+    .Some(blood.dev.Layer1Ref { dir: hit.dir, exports_digest: digest, from_std_store: false })
+}
+
+/// Build the Layer 1 shared runtime against the pinned genesis in `bundle_fd`, copy it strictly
+/// into `bundle_fd/dev-runtime/<target>/<key>/` via `O_NOFOLLOW`, and verify the staged copy
+/// before sealing. Returns `Ok(None)` on non-Linux-x64 hosts or minimal synthetic `std/` fixtures
+/// lacking the full `RT_HELPERS` set; returns `Err(why)` on any failure against a full `std/`.
+priv fn k2_std_dev_runtime_at_fd(
+    lib: QueryStd,
+    bundle_fd: std.os.DirFd,
+    bundle_dir: str,
+    work_root: str,
+    base_request: blood.query.QueryRequest,
+    runtime: Vec<blood.query.RuntimeRoot>,
+    emitter: compiler.UnitEmitterId,
+    move preclosed: K2StdCloseReuse,
+) -> Result<Option<K2DevRuntime>, str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !blood.dev_x64.supported() { return .Ok(.None) }
+    let triple = blood.drive_core.host_target_triple()
+    if !(compiler.target_from_triple(triple) is .Some(.X86_64Linux)) { return .Ok(.None) }
+    if !blood.dev_x64.layer1_target_ok(triple) {
+        return .Err("unsafe host target triple '$triple'")
+    }
+    let prog = match move preclosed {
+        .Minimal => return .Ok(.None)
+        .Unclosed => match k2_std_close_at_fd(lib, bundle_fd, work_root, base_request, runtime, triple, LINUX_TARGET_BIT, .Layer1) {
+            .Ok(.Some(c)) => c.bundle
+            .Ok(.None) => return .Ok(.None)
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    let work_rt = try { std.os.temp_dir(work_root, "dev-rt")? } catch {
+        std.os.Errno { code } => return .Err("create scratch dir (errno $code)")
+    }
+    defer { let _ = try std.os.remove_all(work_rt) }
+
+    let cc_path = blood.drive_core.cc_program()
+    let l1_cache = "$work_rt/layer1"
+    let resolved = try {
+        blood.emit.ensure_dev_layer1_x64(move prog, lib.key, l1_cache, cc_path, emitter, ingest_workers())?
+    } catch {
+        blood.dev.Fallback { reason } => return .Err("build failed: $reason")
+        e => return .Err("build failed: ${k2_emit_fault_label(e)}")
+    }
+    let key_hex = resolved.manifest.key.hex()
+    if !k2_std_is_single_leaf(key_hex) { return .Err("invalid layer 1 key '$key_hex'") }
+    let lib_name = resolved.manifest.lib_name.clone()
+    if !k2_std_is_single_leaf(lib_name) || blood.dev_x64.layer1_so_name_digest(lib_name) is .None {
+        return .Err("invalid layer 1 library name '$lib_name'")
+    }
+    let exp_raw = blood.dev.layer1_encode_exports(resolved.manifest)
+    let exports_digest = blood.digest(blood.dev.LAYER1_EXPORTS_DOMAIN, exp_raw.view_of())
+    if k2_std_stage_dev_runtime_at(bundle_fd, bundle_dir, triple, key_hex, lib_name, resolved.dir, resolved.manifest, exports_digest) is .Err(why) {
+        return .Err(why)
+    }
+    .Ok(.Some(K2DevRuntime {
+        target: triple,
+        key: resolved.manifest.key,
+        lib_digest: resolved.manifest.lib_digest,
+        exports_digest,
+    }))
+}
+
+/// Copy `lib_name` and `exports.pack` into `bundle_fd/dev-runtime/<triple>/<key_hex>/` via
+/// `O_NOFOLLOW` hops, fsync the directory chain, and verify the staged copy directly through the
+/// pinned `key_fd` (never reopening `bundle_dir` by string path).
+priv fn k2_std_stage_dev_runtime_at(
+    bundle_fd: std.os.DirFd,
+    bundle_dir: str,
+    triple: str,
+    key_hex: str,
+    lib_name: str,
+    src_dir: str,
+    expected: blood.dev.Layer1Exports,
+    exports_digest: blood.Hash,
+) -> Result<(), str> needs { std.os.Libc } {
+    let staged_dir = "$bundle_dir/$K2_DEV_RUNTIME_DIR/$triple/$key_hex"
+    try {
+        let src_fd = std.os.DirFd.open_dir_nofollow(src_dir)?
+        defer std.os.DirFd.close_quiet(move src_fd)
+        let dr_fd = k2_std_mkdir_open_at(bundle_fd, K2_DEV_RUNTIME_DIR)?
+        defer std.os.DirFd.close_quiet(move dr_fd)
+        let target_fd = k2_std_mkdir_open_at(dr_fd, triple)?
+        defer std.os.DirFd.close_quiet(move target_fd)
+        let key_fd = k2_std_mkdir_open_at(target_fd, key_hex)?
+        defer std.os.DirFd.close_quiet(move key_fd)
+        let copy_buf = std.bytes.Bytes.zeroed(65536)
+        let exp_name: [u8] = blood.dev.LAYER1_EXPORTS_NAME
+        copy_fd_synced(src_fd, lib_name, key_fd, lib_name, .Some(MODE_SO_STAGED), mut copy_buf)?
+        copy_fd_synced(src_fd, exp_name, key_fd, exp_name, .Some(MODE_PACK_STAGED), mut copy_buf)?
+        std.os.DirFd.sync(key_fd)?
+        std.os.DirFd.sync(target_fd)?
+        std.os.DirFd.sync(dr_fd)?
+        std.os.DirFd.sync(bundle_fd)?
+        match blood.emit.load_verified_layer1_at(key_fd, staged_dir, .Some(exports_digest), false, true) {
+            .None => .Err("staged layer 1 failed post-copy verification")
+            .Some(verified) => {
+                if verified.manifest.key != expected.key || verified.manifest.lib_name != expected.lib_name || verified.manifest.lib_digest != expected.lib_digest {
+                    .Err("staged layer 1 digest mismatch after copy")
+                } else {
+                    .Ok(())
+                }
+            }
+        }
+    } catch {
+        std.os.Errno { code } => .Err("stage dev-runtime files (errno $code)")
+    }
+}

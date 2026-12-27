@@ -1,0 +1,586 @@
+/// Structured usage errors: the closed [[cli.ParseError]] sum type, one [[cli.ErrorStyle]]
+/// renderer per CLI convention, and the typo suggestions that turn a misspelled flag into the
+/// name the user meant.
+///
+/// Covers [[ParseError]], [[ErrorStyle]], [[render_error]].
+///
+/// An error names facts, never prose. A [[cli.ParseError]] carries the command it happened in,
+/// the argument it is about, and the exact token the user typed, so all three styles word the
+/// same miss the same way: [[cli.render_error]] reads the [[cli.Spec]] a parser read, and never
+/// rescans argv for a spelling.
+namespace cli
+
+/// Why a command line was refused, as data.
+///
+/// Every variant names the command it happened in ([[cli.CmdId]]) and keeps `flag` as the user
+/// spelled it, so `-d` and `--depth` stay apart and a renderer needs no argv. `arg` is the
+/// field the error is about when there is one ([[cli.ArgId]]); `.None` covers `--help=true`
+/// and `--version=false`, which name no field. `suggestion` is the closest option or
+/// subcommand name.
+@derive(std.Eq, std.Show)
+pub enum ParseError {
+    /// A token that starts with `-` and names no option of the command.
+    UnknownFlag {
+        cmd: cli.CmdId,
+        flag: str,
+        suggestion: Option<str> = .None,
+        pass_through_tip: bool = false,
+    },
+    /// A word in a subcommand's place that names no subcommand.
+    UnknownSubcommand {
+        cmd: cli.CmdId,
+        name: str,
+        suggestion: Option<str> = .None,
+    },
+    /// A positional operand the command has no room for.
+    UnexpectedArgument {
+        cmd: cli.CmdId,
+        token: str,
+    },
+    /// `--flag=value` on a flag that takes no value.
+    UnexpectedValue {
+        cmd: cli.CmdId,
+        arg: Option<cli.ArgId> = .None,
+        flag: str,
+        value: str,
+    },
+    /// An option left at the end of the line with too few values. `arg` is `.None` for a
+    /// built-in spelling the arena does not declare (`--completions`), where `flag` is the name.
+    MissingValue {
+        cmd: cli.CmdId,
+        arg: Option<cli.ArgId> = .None,
+        flag: str,
+        need: u8 = 1,
+        got: u8 = 0,
+    },
+    /// A value the argument's type refused; `detail` is the domain diagnostic when it has one
+    /// (`"unknown encoding 'x'"`), and `expected` is what the type wanted otherwise.
+    InvalidValue {
+        cmd: cli.CmdId,
+        arg: cli.ArgId,
+        flag: str,
+        raw: str,
+        expected: str,
+        detail: str = "",
+    },
+    /// A single-value option given twice without `last_wins`.
+    Duplicate {
+        cmd: cli.CmdId,
+        arg: cli.ArgId,
+        flag: str,
+    },
+    /// Required arguments that were never given.
+    MissingRequired {
+        cmd: cli.CmdId,
+        args: Vec<cli.ArgId>,
+    },
+    /// A command with subcommands that was given none.
+    MissingSubcommand {
+        cmd: cli.CmdId,
+    },
+    /// Two arguments a `conflicts:` relation keeps apart, both as the user spelled them.
+    Conflict {
+        cmd: cli.CmdId,
+        first: cli.ArgId,
+        first_flag: str,
+        second: cli.ArgId,
+        second_flag: str,
+    },
+    /// An argument hit without a sibling its `require:` relation demands.
+    MissingDependency {
+        cmd: cli.CmdId,
+        arg: cli.ArgId,
+        flag: str,
+        required: cli.ArgId,
+    },
+    /// A refusal a `decode` (or the program) worded itself.
+    Custom {
+        cmd: cli.CmdId,
+        message: str,
+    },
+}
+
+/// How a usage error is written: clap's block, ripgrep's one line, or one JSON object for a
+/// `--json` CLI. All three read the same [[cli.ParseError]], so a program that answers both
+/// people and machines cannot word the same miss two ways.
+@derive(std.Eq, std.Show)
+pub enum ErrorStyle {
+    /// clap 4's block: `error: ..`, an indented `  tip: ..`, `Usage: ..`, then the `--help`
+    /// hint, ending with one newline.
+    Clap,
+    /// One line for a POSIX filter: `<prefix>: unrecognized flag '--foo'`. An empty `prefix`
+    /// writes the message alone, for a caller already inside its own prefix.
+    Compact {
+        prefix: str,
+    },
+    /// One JSON object on one line, every string escaped by `std.json`.
+    Json,
+}
+
+/// The command `err` happened in.
+pub fn ParseError.cmd(err: cli.ParseError) -> cli.CmdId {
+    match err {
+        cli.ParseError.UnknownFlag { cmd, .. } => cmd,
+        cli.ParseError.UnknownSubcommand { cmd, .. } => cmd,
+        cli.ParseError.UnexpectedArgument { cmd, .. } => cmd,
+        cli.ParseError.UnexpectedValue { cmd, .. } => cmd,
+        cli.ParseError.MissingValue { cmd, .. } => cmd,
+        cli.ParseError.InvalidValue { cmd, .. } => cmd,
+        cli.ParseError.Duplicate { cmd, .. } => cmd,
+        cli.ParseError.MissingRequired { cmd, .. } => cmd,
+        cli.ParseError.MissingSubcommand { cmd } => cmd,
+        cli.ParseError.Conflict { cmd, .. } => cmd,
+        cli.ParseError.MissingDependency { cmd, .. } => cmd,
+        cli.ParseError.Custom { cmd, .. } => cmd,
+    }
+}
+
+/// The longest name the distance ranks in full; a longer flag name or subcommand
+/// gets no suggestion, because a slip in it is not a typo worth guessing at. Every distance
+/// row is `MAX_SUGGEST_LEN + 1` entries wide.
+priv const MAX_SUGGEST_LEN: u64 = 64
+
+/// The edit budget for a query of `name`'s length (the bare name, without its dashes): none at
+/// all up to two bytes, two edits up to six, and three beyond, so `--x` never suggests a
+/// neighbour it merely shares a letter with.
+priv fn suggest_cap(name: str) -> u64 {
+    let n: u64 = name.len
+    if n <= 2 { 0 } else if n <= 6 { 2 } else { 3 }
+}
+
+/// Insert, delete, substitute and adjacent-transposition distance between `a` and `b`, or
+/// `.None` when it is above `cap` (or either name is longer than `MAX_SUGGEST_LEN`).
+///
+/// [[std.text.damerau_levenshtein]] is the one distance in the tree; the compiler's own
+/// did-you-mean line reads it too, so a suggestion ranks the same wherever it is printed.
+priv fn suggest_distance(a: str, b: str, cap: u64) -> Option<u64> {
+    if a.len > MAX_SUGGEST_LEN || b.len > MAX_SUGGEST_LEN { return .None }
+    std.text.damerau_levenshtein(a, b, cap)
+}
+
+/// The best typo candidate seen so far: the closest name within the budget for `query`'s
+/// length, a strictly smaller distance replacing an earlier one, so ties (and equal names seen
+/// twice) keep declaration order.
+priv struct Suggest {
+    priv query: str,
+    priv cap: u64,
+    priv best: u64,
+    priv name: Option<str>,
+    priv allow_exact: bool,
+}
+
+/// A search for a name like `query`.
+priv fn Suggest.new(query: str, allow_exact: bool) -> Suggest {
+    let cap: u64 = suggest_cap(query)
+    Suggest { query: query.clone(), cap, best: cap + 1, name: .None, allow_exact }
+}
+
+/// Offers `cand` as the answer when it is spelled like the query. An empty name and an
+/// exact-token alias (`+i`, `-safe`) are never suggested; the query itself is offered only when
+/// `allow_exact` is set (e.g. wrong dash count on an unknown flag). Calls `accepted` only when
+/// the candidate would strictly improve the best match.
+priv fn Suggest.offer(mut near: Suggest, cand: str, accepted: () -> bool) {
+    if cand.len() == 0 || cli.internal.is_exact_alias(cand) { return }
+    if !near.allow_exact && cand == near.query { return }
+    if suggest_distance(cand, near.query, near.cap) is .Some(d) && d < near.best && accepted() {
+        near.best = d
+        near.name = .Some(cand.clone())
+    }
+}
+
+priv fn Suggest.offer_negation(mut near: Suggest, s: cli.Spec, path: Vec<u64>, ai: u64, name: str) {
+    if name.len() == 0 || cli.internal.is_exact_alias(name) || name.starts_with("no-") { return }
+    near.offer("no-$name") { arg_owns_negate(s, path, ai, "--no-$name") }
+}
+
+/// The suggestion the search settled on, if any.
+priv fn Suggest.answer(near: Suggest) -> Option<str> {
+    near.name.clone()
+}
+
+/// The closest visible reachable long spelling, including bare aliases and their negations.
+/// `allow_exact` offers the query itself when only its dashes were wrong.
+priv fn suggest_long_in(s: cli.Spec, cmd: cli.CmdId, name: str, allow_exact: bool) -> Option<str> {
+    if name.len() == 0 || name.len() > MAX_SUGGEST_LEN { return .None }
+    let near = Suggest.new(name, allow_exact)
+    if !allow_exact && near.cap == 0 { return .None }
+    let target = cmd.id.to_u64()
+    let path = cmd_path_ids(s, target)
+    let scoped: Set<u64> = Set.new()
+    for scope in cmd_option_scopes(s, target) {
+        if !default_hidden(s, scope) {
+            let _ = scoped.insert(scope)
+        }
+    }
+    for i in 0..s.args.len() {
+        if s.args[i].hidden || !scoped.contains(s.args[i].cmd) { continue }
+        for neg in s.args[i].opts.negate {
+            if neg.starts_with("--") {
+                near.offer(neg[2..].clone()) { arg_owns_negate(s, path, i, neg) }
+            }
+        }
+        match s.args[i].form {
+            .Positional => (),
+            .Option { long, aliases, .. } | .Flag { long, aliases, .. } => {
+                near.offer(long) { arg_owns_positive(s, path, i, "--$long") }
+                for alias in aliases {
+                    near.offer(alias) { arg_owns_positive(s, path, i, "--$alias") }
+                }
+                if arg_negatable(s.args[i]) {
+                    near.offer_negation(s, path, i, long)
+                    for alias in aliases { near.offer_negation(s, path, i, alias) }
+                }
+            },
+        }
+    }
+    match near.answer() {
+        .Some(hit) => .Some("--$hit"),
+        .None => .None,
+    }
+}
+
+/// The closest visible subcommand name of `cmd` (or one of its aliases) to `name`; default
+/// actions, hidden subcommands, and children of a hidden default action are never suggested.
+priv fn suggest_subcommand(s: cli.Spec, cmd: cli.CmdId, name: str) -> Option<str> {
+    if name.len == 0 || name.len > MAX_SUGGEST_LEN { return .None }
+    let near: Suggest = Suggest.new(name, false)
+    if near.cap == 0 { return .None }
+    let target: u64 = cmd.id.to_u64()
+    if default_hidden(s, target) { return .None }
+    for i in 1..s.cmds.len() {
+        if s.cmds[i].parent != target || s.cmds[i].is_default || s.cmds[i].hidden { continue }
+        near.offer(s.cmds[i].name) { true }
+        for alias in s.cmds[i].aliases { near.offer(alias) { true } }
+    }
+    Suggest.answer(near)
+}
+
+/// `flag` without its leading dashes: `"--max-count"` is `"max-count"` and `"-v"` is `"v"`.
+priv fn bare_name(flag: str) -> str {
+    let n: u64 = flag.len
+    let i: u64 = 0
+    while i < n && flag.byte(i) == '-' { i += 1 }
+    flag[i..n].clone()
+}
+
+/// Whether `--` would turn a hyphen-leading token into an operand here: the command, or any
+/// default action in its `default_child` chain, has a positional to take it.
+priv fn has_operands(s: cli.Spec, cmd: cli.CmdId) -> bool {
+    for scope in cmd_default_chain(s, cmd.id.to_u64()) {
+        if positionals(s, scope).len() > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// The error for `flag` (`--name` or `-s`), a token that names no option of `cmd`: the exact
+/// spelling, the closest option name, and whether `--` would have made it an operand.
+priv fn unknown_flag_error(s: cli.Spec, cmd: cli.CmdId, flag: str) -> cli.ParseError {
+    let bare: str = bare_name(flag)
+    cli.ParseError.UnknownFlag {
+        cmd,
+        flag: flag.clone(),
+        suggestion: suggest_long_in(s, cmd, bare, flag != "--$bare"),
+        pass_through_tip: has_operands(s, cmd),
+    }
+}
+
+/// The error for `name`, a word in a subcommand's place that names no subcommand of `cmd`.
+priv fn unknown_subcommand_error(s: cli.Spec, cmd: cli.CmdId, name: str) -> cli.ParseError {
+    cli.ParseError.UnknownSubcommand { cmd, name: name.clone(), suggestion: suggest_subcommand(s, cmd, name) }
+}
+
+/// `err` as clap 4 words it: the sentence, then an indented `tip:` when a name was close or a
+/// `--` would have helped.
+priv fn head_clap(err: cli.ParseError, s: cli.Spec) -> str {
+    match err {
+        cli.ParseError.UnknownFlag { flag, suggestion, pass_through_tip, .. } => {
+            let out: str = "unexpected argument '$flag' found"
+            if suggestion is .Some(value) {
+                out.push("\n\n  tip: a similar argument exists: '$value'")
+            } else if pass_through_tip {
+                out.push("\n\n  tip: to pass '$flag' as a value, use '-- $flag'")
+            }
+            out
+        },
+        cli.ParseError.UnknownSubcommand { name, suggestion, .. } => {
+            let out: str = "unrecognized subcommand '$name'"
+            if suggestion is .Some(value) {
+                out.push("\n\n  tip: a similar subcommand exists: '$value'")
+            }
+            out
+        },
+        cli.ParseError.UnexpectedArgument { token, .. } => "unexpected argument '$token' found",
+        cli.ParseError.UnexpectedValue { flag, value, .. } => {
+            "unexpected value '$value' for '$flag' found; no more were expected"
+        },
+        cli.ParseError.MissingValue { arg, flag, need, got, .. } => {
+            let shown: str = match arg {
+                Some(a) => display(s.args[a.id.to_u64()]),
+                None => flag.clone(),
+            }
+            if need <= 1 {
+                "a value is required for '$shown' but none was supplied"
+            } else {
+                let out: str = "$need values are required for '$shown' but "
+                if got == 0 { out.push("none were supplied") }
+                else if got == 1 { out.push("only 1 was supplied") }
+                else { out.push("only $got were supplied") }
+                out
+            }
+        },
+        cli.ParseError.InvalidValue { arg, raw, expected, detail, .. } => {
+            let shown: str = display(s.args[arg.id.to_u64()])
+            let why: str = if detail.len > 0 { detail.clone() } else { "expected $expected" }
+            "invalid value '$raw' for '$shown': $why"
+        },
+        cli.ParseError.Duplicate { arg, .. } => {
+            "the argument '${display(s.args[arg.id.to_u64()])}' cannot be used multiple times"
+        },
+        .MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
+            let out: str = "the following required arguments were not provided:"
+            for a in args { out.push("\n  ${required_arg_display(s, path, a)}") }
+            out
+        },
+        cli.ParseError.MissingSubcommand { cmd } => {
+            "'${cmd_path(s, cmd.id.to_u64())}' requires a subcommand but one was not provided"
+        },
+        cli.ParseError.Conflict { first, second, .. } => {
+            "the argument '${display(s.args[first.id.to_u64()])}' cannot be used with '${display(s.args[second.id.to_u64()])}'"
+        },
+        cli.ParseError.MissingDependency { arg, required, .. } => {
+            "the argument '${display(s.args[arg.id.to_u64()])}' requires '${display(s.args[required.id.to_u64()])}'"
+        },
+        cli.ParseError.Custom { message, .. } => message.clone(),
+    }
+}
+
+/// `"<prefix>: "`, or nothing when the caller keeps an empty prefix.
+priv fn compact_open(prefix: str) -> str {
+    if prefix.len == 0 { "" } else { "$prefix: " }
+}
+
+/// `err` as one POSIX filter line: `<prefix>: unrecognized flag '--foo'`, with a suggestion
+/// in parentheses when one is close.
+priv fn head_compact(err: cli.ParseError, s: cli.Spec, prefix: str) -> str {
+    let open: str = compact_open(prefix)
+    match err {
+        cli.ParseError.UnknownFlag { flag, suggestion, .. } => {
+            let out: str = "${open}unrecognized flag '$flag'"
+            if suggestion is .Some(value) { out.push(" (did you mean '$value'?)") }
+            out
+        },
+        cli.ParseError.UnknownSubcommand { name, suggestion, .. } => {
+            let out: str = "${open}unrecognized subcommand '$name'"
+            if suggestion is .Some(value) { out.push(" (did you mean '$value'?)") }
+            out
+        },
+        cli.ParseError.UnexpectedArgument { token, .. } => "${open}unexpected argument '$token'",
+        cli.ParseError.UnexpectedValue { flag, .. } => "${open}flag '$flag' takes no value",
+        cli.ParseError.MissingValue { flag, need, got, .. } => {
+            if need <= 1 {
+                "${open}flag '$flag' requires a value"
+            } else {
+                "${open}flag '$flag' requires $need values, got $got"
+            }
+        },
+        cli.ParseError.InvalidValue { flag, expected, detail, .. } => {
+            let why: str = if detail.len > 0 { detail.clone() } else { expected.clone() }
+            "${open}error parsing flag $flag: $why"
+        },
+        cli.ParseError.Duplicate { flag, .. } => "${open}flag '$flag' given more than once",
+        .MissingRequired { cmd, args } => {
+            let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
+            let out: str = "${open}missing required arguments"
+            if args.len() > 0 {
+                out.push(": ")
+                let k: u64 = 0
+                for a in args {
+                    if k > 0 { out.push(", ") }
+                    out.push(required_arg_display(s, path, a))
+                    k += 1
+                }
+            }
+            out
+        },
+        cli.ParseError.MissingSubcommand { .. } => "${open}a subcommand is required",
+        cli.ParseError.Conflict { first_flag, second_flag, .. } => {
+            "${open}flag '$first_flag' cannot be used with '$second_flag'"
+        },
+        cli.ParseError.MissingDependency { flag, required, .. } => {
+            "${open}flag '$flag' requires '${display(s.args[required.id.to_u64()])}'"
+        },
+        cli.ParseError.Custom { message, .. } => "$open$message",
+    }
+}
+
+/// Appends the `{"kind":<name>` first member of an error object whose `{` is already written.
+priv fn json_kind(mut out: str, name: str) {
+    out.push(std.json.encode("kind"))
+    out.push(":")
+    out.push(std.json.encode(name))
+}
+
+/// Appends `,"key":<json string>` to `out`.
+priv fn json_s(mut out: str, key: str, value: str) {
+    out.push(",")
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(std.json.encode(value))
+}
+
+/// Appends `,"key":<json string>` only when `value` is set, so an absent suggestion is an
+/// absent key rather than `null`.
+priv fn json_opt(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(text) { json_s(mut out, key, text) }
+}
+
+/// Appends `,"key":<decimal>` to `out`.
+priv fn json_n(mut out: str, key: str, value: u64) {
+    out.push(",")
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push_u64(value)
+}
+
+/// Effective positive spelling of required `arg` on `path`, falling back to its declared
+/// `display` when every positive spelling is shadowed.
+priv fn required_arg_display(s: cli.Spec, path: Vec<u64>, arg: cli.ArgId) -> str {
+    let ai: u64 = arg.id.to_u64()
+    effective_positive_display(s, path, ai) ?? display(s.args[ai])
+}
+
+/// Appends `,"args":[<json strings>]` for each display form in `args`.
+priv fn json_args(mut out: str, s: cli.Spec, cmd: cli.CmdId, args: Vec<cli.ArgId>) {
+    let path: Vec<u64> = cmd_path_ids(s, visible_cmd(s, cmd.id.to_u64()))
+    out.push(",")
+    out.push(std.json.encode("args"))
+    out.push(":[")
+    let k: u64 = 0
+    for a in args {
+        if k > 0 { out.push(",") }
+        out.push(std.json.encode(required_arg_display(s, path, a)))
+        k += 1
+    }
+    out.push("]")
+}
+
+/// `err` as one JSON object: `kind` names the variant, `cmd` is the command path, and the rest
+/// are the variant's facts. Every string is escaped by `std.json`, so a value or message holding
+/// a quote, a backslash or a control byte cannot break the line.
+priv fn head_json(err: cli.ParseError, s: cli.Spec) -> str {
+    let out: str = "{"
+    match err {
+        cli.ParseError.UnknownFlag { cmd, flag, suggestion, .. } => {
+            json_kind(mut out, "unknown_flag")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            json_opt(mut out, "suggestion", suggestion)
+        },
+        cli.ParseError.UnknownSubcommand { cmd, name, suggestion } => {
+            json_kind(mut out, "unknown_subcommand")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "name", name)
+            json_opt(mut out, "suggestion", suggestion)
+        },
+        cli.ParseError.UnexpectedArgument { cmd, token } => {
+            json_kind(mut out, "unexpected_argument")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "token", token)
+        },
+        cli.ParseError.UnexpectedValue { cmd, flag, value, .. } => {
+            json_kind(mut out, "unexpected_value")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            json_s(mut out, "value", value)
+        },
+        cli.ParseError.MissingValue { cmd, arg, flag, need, got } => {
+            json_kind(mut out, "missing_value")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            match arg {
+                Some(a) => json_s(mut out, "display", display(s.args[a.id.to_u64()])),
+                None => json_s(mut out, "display", flag),
+            }
+            json_n(mut out, "need", need.to_u64())
+            json_n(mut out, "got", got.to_u64())
+        },
+        cli.ParseError.InvalidValue { cmd, arg, flag, raw, expected, detail } => {
+            json_kind(mut out, "invalid_value")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            json_s(mut out, "display", display(s.args[arg.id.to_u64()]))
+            json_s(mut out, "value", raw)
+            json_s(mut out, "expected", expected)
+            json_s(mut out, "detail", detail)
+        },
+        cli.ParseError.Duplicate { cmd, arg, flag } => {
+            json_kind(mut out, "duplicate")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            json_s(mut out, "display", display(s.args[arg.id.to_u64()]))
+        },
+        cli.ParseError.MissingRequired { cmd, args } => {
+            json_kind(mut out, "missing_required")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_args(mut out, s, cmd, args)
+        },
+        cli.ParseError.MissingSubcommand { cmd } => {
+            json_kind(mut out, "missing_subcommand")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+        },
+        cli.ParseError.Conflict { cmd, first_flag, second_flag, .. } => {
+            json_kind(mut out, "conflict")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "first", first_flag)
+            json_s(mut out, "second", second_flag)
+        },
+        cli.ParseError.MissingDependency { cmd, flag, required, .. } => {
+            json_kind(mut out, "missing_dependency")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "flag", flag)
+            json_s(mut out, "required", display(s.args[required.id.to_u64()]))
+        },
+        cli.ParseError.Custom { cmd, message } => {
+            json_kind(mut out, "custom")
+            json_s(mut out, "cmd", cmd_path(s, cmd.id.to_u64()))
+            json_s(mut out, "message", message)
+        },
+    }
+    out.push("}")
+    out
+}
+
+/// The complete diagnostic `err` prints to standard error, ending in one newline: clap's block
+/// with the `Usage:` line and `--help` hint, or the single compact line, or the single JSON
+/// line.
+pub fn render_error(s: cli.Spec, err: cli.ParseError, style: cli.ErrorStyle) -> str {
+    let cmd: cli.CmdId = err.cmd()
+    match style {
+        cli.ErrorStyle.Clap => {
+            let out: str = "error: "
+            out.push(head_clap(err, s))
+            out.push("\n\n")
+            out.push(usage(s, cmd))
+            let hint: str = help_hint_for(s, cmd.id.to_u64())
+            if hint.len > 0 {
+                out.push("\n\nFor more information, try '$hint'.\n")
+            } else {
+                out.push("\n")
+            }
+            out
+        },
+        cli.ErrorStyle.Compact { prefix } => {
+            let out: str = head_compact(err, s, prefix)
+            out.push("\n")
+            out
+        },
+        cli.ErrorStyle.Json => {
+            let out: str = head_json(err, s)
+            out.push("\n")
+            out
+        },
+    }
+}

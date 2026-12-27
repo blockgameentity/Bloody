@@ -1,0 +1,1506 @@
+/// Schema-derived external and local operand discovery and total `BirIdMap` reconstruction for BIR records.
+namespace compiler;
+
+/// Field attributes for `@derive(compiler.BirIds)`:
+/// - `role`: mandatory on raw integer fields (`T`, `Option<T>`, `Vec<T>`):
+///   external roles `"type"`, `"layout"`, `"callee"`, `"quote"`, `"const"`;
+///   local roles `"reg"`, `"slot"`, `"block"`;
+///   non-ID integer data `"plain"`.
+/// - `access`: local operand access mode (mandatory on `role: "reg"`, `role: "slot"`, and
+///   place-carrying fields `BirPlace`, `BirBufRead`, `AtomTarget`, `BirCallArg` unless `write_if`
+///   is used):
+///   - `role: "reg"`: `"def"` (`u32` or `Option<u32>`, at most two per variant/struct including nested `BirIds` fields) or `"read"`.
+///   - `role: "slot"` and `BirPlace` / `BirBufRead` / `AtomTarget` (and `Option`/`Vec` thereof):
+///     `"read"` or `"write"` (or omit `access` and set `write_if`).
+///   - `BirCallArg` (and `Option`/`Vec` thereof): `"convention"`.
+/// - `write_if`: sibling `bool` field name deciding write (`true`) vs read (`false`) on a slot or
+///   `BirPlace` / `BirBufRead` / `AtomTarget` field (mutually exclusive with `access`).
+/// - `order`: non-negative visit rank within one struct or variant (`0` keeps declaration order;
+///   fields sort ascending by `(order, field_index)` without changing wire order or `map_ids`).
+pub struct BirIdsAttrs {
+    pub role: str = "",
+    pub access: str = "",
+    pub write_if: str = "",
+    pub order: i64 = 0,
+}
+
+@derive(Copy)
+priv enum RawShape { Scalar, Opt, Vec }
+
+@derive(Copy)
+priv enum RawProbe {
+    None,
+    Flat { shape: RawShape, is_u32: bool },
+    Nested,
+}
+
+@derive(Copy)
+priv enum ExtKind { Type, Layout, Callee, Quote, Const }
+
+@derive(Copy)
+priv enum LocalTable { Regs, Slots }
+
+@derive(Copy)
+priv enum ArenaRole {
+    Ext { kind: ExtKind },
+    Local { table: LocalTable },
+    Block,
+    Plain,
+}
+
+@derive(Copy)
+priv enum CarrierKind { Place, BufRead, Atom }
+
+@derive(Copy)
+priv enum CarrierProbe {
+    None,
+    PlaceLike { kind: CarrierKind, shape: RawShape },
+    CallArg { shape: RawShape },
+    Nested,
+}
+
+@derive(Copy)
+priv enum AccessAttr {
+    None,
+    Def,
+    Read,
+    Write,
+    Convention,
+    WriteIf { flag_idx: u64 },
+}
+
+@derive(Copy)
+priv enum RegDefShape { Scalar, Opt }
+
+@derive(Copy)
+priv enum WriteAccess {
+    Read,
+    Write,
+    WriteIf { flag_idx: u64 },
+}
+
+@derive(Copy)
+priv enum FieldPlan {
+    ViaImpl { has_local: bool, max_defs: u8 },
+    Carrier { kind: CarrierKind, shape: RawShape, access: WriteAccess },
+    CallArg { shape: RawShape },
+    RawExt { shape: RawShape, kind: ExtKind },
+    RawRegDef { shape: RegDefShape },
+    RawRegRead { shape: RawShape },
+    RawSlot { shape: RawShape, access: WriteAccess },
+    RawPassive { shape: RawShape, role: ArenaRole },
+}
+
+priv const BI_MAX_PROBE_REM: u64 = 33u64
+
+@derive(Copy)
+priv enum NestedLeaf { Int, Carrier }
+
+@derive(Copy)
+priv enum RawDefInfo { None, One, Many, Unknown }
+
+/// Depth-monotone cache for probes returning `false` at `rem == 0` (`depth > 32`): for each type
+/// index, `rem <= max_false[id]` implies `false` and `rem >= min_true[id]` implies `true`, so a
+/// shallower cutoff never hides a deeper hit while shared DAG nodes and cycles stay bounded.
+priv struct BiDepthMemo {
+    priv max_false: Vec<u8>,
+    priv min_true: Vec<u8>,
+}
+
+priv fn bi_depth_memo_empty() -> BiDepthMemo {
+    BiDepthMemo { max_false: [], min_true: [] }
+}
+
+priv fn bi_depth_get(memo: BiDepthMemo, id: u64, rem: u64) -> Option<bool> {
+    if id >= memo.max_false.len() { return Option.None }
+    let r = rem.to_u8()
+    if r <= memo.max_false[id] { return Option.Some(false) }
+    if r >= memo.min_true[id] { return Option.Some(true) }
+    Option.None
+}
+
+priv fn bi_depth_set(mut memo: BiDepthMemo, total: u64, id: u64, rem: u64, value: bool) {
+    if memo.max_false.len() == 0u64 && total > 0u64 {
+        memo.max_false = Vec.filled(total, 0u8)
+        memo.min_true = Vec.filled(total, 255u8)
+    }
+    if id >= memo.max_false.len() { return }
+    let r = rem.to_u8()
+    if value {
+        if r < memo.min_true[id] { memo.min_true[id] = r }
+    } else if r > memo.max_false[id] {
+        memo.max_false[id] = r
+    }
+}
+
+/// Per-derive memo shared across raw-int, carrier, local-operand, and max-def probes.
+/// `defs_state`: `0` unseen, `1` queued/active in post-order, `2` converged in `defs_val`.
+priv struct BiMemo {
+    priv nested_int: BiDepthMemo,
+    priv nested_carrier: BiDepthMemo,
+    priv no_local: BiDepthMemo,
+    priv defs_state: Vec<u8>,
+    priv defs_val: Vec<u8>,
+}
+
+priv fn bi_memo_empty() -> BiMemo {
+    BiMemo {
+        nested_int: bi_depth_memo_empty(),
+        nested_carrier: bi_depth_memo_empty(),
+        no_local: bi_depth_memo_empty(),
+        defs_state: [],
+        defs_val: [],
+    }
+}
+
+priv fn bi_refuse(at: str, move reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: at.clone(), reason }
+}
+
+priv fn bi_is_bool(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(s, ty) is std.meta.TyNode.Bool
+}
+
+/// True when `def_id` is pinned by `compiler.BirIds`'s `@deriver(..., uses: [...])` list.
+/// Reflection display paths omit package identity and private-item scope, so every nominal check
+/// below requires both the canonical path and this lineage-interned `Schema.uses` handle.
+priv fn bi_is_declared_use(s: std.meta.Schema, def_id: u64) -> bool {
+    for u in s.uses {
+        if u.id == def_id { return true }
+    }
+    false
+}
+
+/// The container shape and sole type argument of a `std.Option` or `std.Vec` instance pinned in `Schema.uses`.
+priv fn bi_container_item(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(RawShape, std.meta.Ty)> {
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, ty) else { return Option.None }
+    if args.len() != 1u64 || def.id >= s.defs.len() { return Option.None }
+    let info = s.defs[def.id]
+    if info.generic_path != "" { return Option.None }
+    let shape = match info.path {
+        "std.Option" => RawShape.Opt
+        "std.Vec" => RawShape.Vec
+        _ => return Option.None
+    }
+    if bi_is_declared_use(s, def.id) { Option.Some((shape, args[0u64])) } else { Option.None }
+}
+
+priv fn bi_carrier_kind(path: str) -> Option<(CarrierKind, bool)> {
+    match path {
+        "compiler.BirPlace" => .Some((CarrierKind.Place, false))
+        "compiler.BirBufRead" => .Some((CarrierKind.BufRead, false))
+        "compiler.AtomTarget" => .Some((CarrierKind.Atom, false))
+        "compiler.BirCallArg" => .Some((CarrierKind.Place, true))
+        _ => .None
+    }
+}
+
+priv fn bi_carrier_leaf(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(CarrierKind, bool)> {
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, ty) else { return .None }
+    if args.len() != 0 || def.id >= s.defs.len() { return .None }
+    let info = s.defs[def.id]
+    if info.generic_path != "" { return .None }
+    let leaf = bi_carrier_kind(info.path)
+    if leaf is .Some && bi_is_declared_use(s, def.id) { leaf } else { .None }
+}
+
+/// True for `s.target` and non-generic, non-carrier `compiler.*` BIR records pinned by lineage in
+/// `compiler.BirIds`'s `@deriver(..., uses: [...])` list (`compiler/bir/operands.blood`).
+/// `std.meta.Schema` does not expose whether a `BirIds` impl was derived or handwritten
+/// (`Schema.implemented` flattens both, and `DefInfo` carries no derive provenance), so `Schema.uses`
+/// is the single closed allowlist of derived `BirIds` records beyond `std.Option`, `std.Vec`,
+/// and `bi_carrier_kind` (do not add a handwritten `BirIds` impl to `uses` without excluding it here);
+/// replace with `Schema` provenance once `std.meta` carries it.
+priv fn bi_is_known_derived_def(s: std.meta.Schema, def_id: u64) -> bool {
+    if def_id >= s.defs.len() { return false }
+    if def_id == s.target.id { return true }
+    let info = s.defs[def_id]
+    info.generic_path == ""
+        && info.path.starts_with("compiler.")
+        && bi_carrier_kind(info.path) is .None
+        && bi_is_declared_use(s, def_id)
+}
+
+priv fn bi_is_known_derived_named(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta.Ty>) -> bool {
+    args.len() == 0u64 && bi_is_known_derived_def(s, def.id)
+}
+
+priv fn bi_is_nested_leaf(s: std.meta.Schema, ty: std.meta.Ty, kind: NestedLeaf) -> bool {
+    match kind {
+        NestedLeaf.Int => blood.drv_is_int(s, ty)
+        NestedLeaf.Carrier => bi_carrier_leaf(s, ty) is Option.Some
+    }
+}
+
+priv fn bi_has_nested_leaf(s: std.meta.Schema, ty: std.meta.Ty, rem: u64, kind: NestedLeaf, mut memo: BiDepthMemo) -> bool {
+    if rem == 0u64 { return false }
+    if bi_depth_get(memo, ty.id, rem) is Option.Some(cached) { return cached }
+    let found = if bi_is_nested_leaf(s, ty, kind) {
+        true
+    } else {
+        let next = rem - 1u64
+        if bi_container_item(s, ty) is Option.Some((_, e)) {
+            bi_has_nested_leaf(s, e, next, kind, mut memo)
+        } else {
+            match std.meta.ty_node(s, ty) {
+                std.meta.TyNode.Array { elem, .. }
+                | std.meta.TyNode.Slice { elem }
+                | std.meta.TyNode.Buf { elem }
+                | std.meta.TyNode.View { elem }
+                | std.meta.TyNode.Mut { elem } => bi_has_nested_leaf(s, elem, next, kind, mut memo)
+                std.meta.TyNode.Tuple { items } => for item in items {
+                    if bi_has_nested_leaf(s, item, next, kind, mut memo) { break true }
+                } else { false }
+                _ => false
+            }
+        }
+    }
+    bi_depth_set(mut memo, s.types.len(), ty.id, rem, found)
+    found
+}
+
+priv fn bi_make_carrier_probe(leaf: (CarrierKind, bool), shape: RawShape) -> CarrierProbe {
+    let (kind, is_arg) = leaf
+    if is_arg { CarrierProbe.CallArg { shape } } else { CarrierProbe.PlaceLike { kind, shape } }
+}
+
+priv fn bi_probe_carrier(s: std.meta.Schema, ty: std.meta.Ty, mut memo: BiDepthMemo) -> CarrierProbe {
+    if bi_carrier_leaf(s, ty) is Option.Some(value) {
+        return bi_make_carrier_probe(value, RawShape.Scalar)
+    }
+    if bi_container_item(s, ty) is Option.Some((shape, e)) {
+        if bi_carrier_leaf(s, e) is Option.Some(value) { return bi_make_carrier_probe(value, shape) }
+        if bi_has_nested_leaf(s, e, BI_MAX_PROBE_REM - 1u64, NestedLeaf.Carrier, mut memo) { return CarrierProbe.Nested }
+        return CarrierProbe.None
+    }
+    if bi_has_nested_leaf(s, ty, BI_MAX_PROBE_REM, NestedLeaf.Carrier, mut memo) { return CarrierProbe.Nested }
+    CarrierProbe.None
+}
+
+priv fn bi_probe_raw(s: std.meta.Schema, ty: std.meta.Ty, mut memo: BiDepthMemo) -> RawProbe {
+    if blood.drv_is_int(s, ty) {
+        return RawProbe.Flat { shape: RawShape.Scalar, is_u32: blood.drv_is_u32(s, ty) }
+    }
+    if bi_container_item(s, ty) is Option.Some((shape, e)) {
+        if blood.drv_is_int(s, e) { return RawProbe.Flat { shape, is_u32: blood.drv_is_u32(s, e) } }
+        if bi_has_nested_leaf(s, e, BI_MAX_PROBE_REM - 1u64, NestedLeaf.Int, mut memo) { return RawProbe.Nested }
+        return RawProbe.None
+    }
+    if bi_has_nested_leaf(s, ty, BI_MAX_PROBE_REM, NestedLeaf.Int, mut memo) { return RawProbe.Nested }
+    RawProbe.None
+}
+
+priv fn bi_field_role_is_local(attrs: Vec<std.meta.AttrArg>) -> bool {
+    let seen = false
+    let local = true
+    for arg in attrs {
+        if arg.key == "role" {
+            if seen { return true }
+            seen = true
+            if arg.value is std.meta.AttrValue.Str { value } {
+                local = bi_role_of(value) is .Some(.Local { .. }) | .None
+            } else {
+                return true
+            }
+        }
+    }
+    local
+}
+
+priv fn bi_fields_have_local(s: std.meta.Schema, fields: Vec<std.meta.Field>, next: u64, mut memo: BiMemo) -> bool {
+    for f in fields {
+        match bi_probe_raw(s, f.ty, mut memo.nested_int) {
+            RawProbe.Flat { .. } => if bi_field_role_is_local(f.attrs) { return true }
+            RawProbe.Nested => return true
+            RawProbe.None => if bi_ty_has_local(s, f.ty, next, mut memo) { return true }
+        }
+    }
+    false
+}
+
+/// Reports whether `ty` is proved free of local operands within `rem` steps (`false` at `rem == 0`
+/// or for recursive `Self`, making the predicate monotone increasing in `rem` for `BiDepthMemo`).
+priv fn bi_ty_has_no_local(s: std.meta.Schema, ty: std.meta.Ty, rem: u64, mut memo: BiMemo) -> bool {
+    if rem == 0u64 { return false }
+    if bi_depth_get(memo.no_local, ty.id, rem) is Option.Some(cached) { return cached }
+    let clean = if bi_carrier_leaf(s, ty) is Option.Some {
+        false
+    } else {
+        let next = rem - 1u64
+        if bi_container_item(s, ty) is Option.Some((_, e)) {
+            bi_ty_has_no_local(s, e, next, mut memo)
+        } else {
+            match std.meta.ty_node(s, ty) {
+                std.meta.TyNode.Bool | std.meta.TyNode.Str => true
+                std.meta.TyNode.Named { def, args } => {
+                    // Conservatively report false for recursive Self (matching the depth cutoff) and
+                    // for any nominal type not known to use a derived `BirIds` impl (including manual
+                    // impls), so opaque fields are always visited and bounded conservatively.
+                    if def.id == s.target.id || !bi_is_known_derived_named(s, def, args) {
+                        false
+                    } else {
+                        match s.defs[def.id].shape {
+                            std.meta.DefShape.Struct { fields, .. } => !bi_fields_have_local(s, fields, next, mut memo)
+                            std.meta.DefShape.Enum { variants, .. } => for v in variants {
+                                if bi_fields_have_local(s, v.fields, next, mut memo) { break false }
+                            } else { true }
+                            _ => false
+                        }
+                    }
+                }
+                _ => false
+            }
+        }
+    }
+    bi_depth_set(mut memo.no_local, s.types.len(), ty.id, rem, clean)
+    clean
+}
+
+/// Conservatively reports whether a non-carrier `BirIds` field type can emit local operands.
+priv fn bi_ty_has_local(s: std.meta.Schema, ty: std.meta.Ty, rem: u64, mut memo: BiMemo) -> bool {
+    !bi_ty_has_no_local(s, ty, rem, mut memo)
+}
+
+priv fn bi_sat_add_u8(a: u8, b: u8) -> u8 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum >= 3u64 { 3u8 } else { sum.to_u8() }
+}
+
+@derive(Copy)
+priv enum RoleProbe { Unset, Reg, NonReg, Unknown }
+
+@derive(Copy)
+priv enum AccessProbe { Unset, Def, Read, Unknown }
+
+priv fn bi_field_raw_def_info(shape: RawShape, attrs: Vec<std.meta.AttrArg>) -> RawDefInfo {
+    let role = RoleProbe.Unset
+    let access = AccessProbe.Unset
+    let has_write_if = false
+    for arg in attrs {
+        if arg.key == "role" {
+            if !(role is RoleProbe.Unset) { return RawDefInfo.Unknown }
+            let std.meta.AttrValue.Str { value } = arg.value else { return RawDefInfo.Unknown }
+            role = match bi_role_of(value) {
+                .Some(.Local { table: .Regs }) => RoleProbe.Reg
+                .Some(_) => RoleProbe.NonReg
+                .None => RoleProbe.Unknown
+            }
+        } else if arg.key == "access" {
+            if !(access is AccessProbe.Unset) { return RawDefInfo.Unknown }
+            let std.meta.AttrValue.Str { value } = arg.value else { return RawDefInfo.Unknown }
+            access = match value {
+                "read" => AccessProbe.Read
+                "def" => AccessProbe.Def
+                _ => AccessProbe.Unknown
+            }
+        } else if arg.key == "write_if" {
+            has_write_if = true
+        }
+    }
+    match (role, access) {
+        (RoleProbe.NonReg, _) => RawDefInfo.None
+        (RoleProbe.Reg, _) if has_write_if => RawDefInfo.Unknown
+        (RoleProbe.Reg, AccessProbe.Read) => RawDefInfo.None
+        (RoleProbe.Reg, AccessProbe.Def) => if shape is RawShape.Vec { RawDefInfo.Many } else { RawDefInfo.One }
+        _ => RawDefInfo.Unknown
+    }
+}
+
+priv fn bi_ty_val(s: std.meta.Schema, ty: std.meta.Ty, vals: Vec<u8>) -> u8 {
+    if ty.id < s.types.len() { vals[ty.id] } else { 3u8 }
+}
+
+priv fn bi_def_val(s: std.meta.Schema, def: std.meta.Def, vals: Vec<u8>) -> u8 {
+    if def.id < s.defs.len() { vals[s.types.len() + def.id] } else { 3u8 }
+}
+
+priv fn bi_push_def_node(node: u64, memo: BiMemo, mut stack: Vec<(u64, bool)>) {
+    if node < memo.defs_state.len() && memo.defs_state[node] == 0u8 {
+        stack.push((node, false))
+    }
+}
+
+priv fn bi_push_fields_def_children(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut memo: BiMemo, mut stack: Vec<(u64, bool)>) {
+    for f in fields {
+        if bi_probe_raw(s, f.ty, mut memo.nested_int) is RawProbe.None && f.ty.id < s.types.len() {
+            bi_push_def_node(f.ty.id, memo, mut stack)
+        }
+    }
+}
+
+priv fn bi_push_def_children(s: std.meta.Schema, node: u64, mut memo: BiMemo, mut stack: Vec<(u64, bool)>) {
+    let n_types = s.types.len()
+    if node < n_types {
+        let ty = std.meta.Ty { id: node }
+        if bi_carrier_leaf(s, ty) is Option.Some { return }
+        if bi_container_item(s, ty) is Option.Some((_, e)) {
+            if e.id < n_types { bi_push_def_node(e.id, memo, mut stack) }
+            return
+        }
+        match std.meta.ty_node(s, ty) {
+            std.meta.TyNode.SelfType => if s.target.id < s.defs.len() {
+                bi_push_def_node(n_types + s.target.id, memo, mut stack)
+            }
+            std.meta.TyNode.Named { def, args } => if bi_is_known_derived_named(s, def, args) {
+                bi_push_def_node(n_types + def.id, memo, mut stack)
+            }
+            _ => ()
+        }
+        return
+    }
+    let def_id = node - n_types
+    if !bi_is_known_derived_def(s, def_id) { return }
+    match s.defs[def_id].shape {
+        std.meta.DefShape.Struct { fields, .. } => bi_push_fields_def_children(s, fields, mut memo, mut stack)
+        std.meta.DefShape.Enum { variants, .. } => for v in variants {
+            bi_push_fields_def_children(s, v.fields, mut memo, mut stack)
+        }
+        _ => ()
+    }
+}
+
+priv fn bi_fields_max_defs(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut memo: BiMemo) -> u8 {
+    let acc = 0u8
+    for f in fields {
+        match bi_probe_raw(s, f.ty, mut memo.nested_int) {
+            RawProbe.Flat { shape, .. } => match bi_field_raw_def_info(shape, f.attrs) {
+                RawDefInfo.None => ()
+                RawDefInfo.One => acc = bi_sat_add_u8(acc, 1u8)
+                RawDefInfo.Many | RawDefInfo.Unknown => return 3u8
+            }
+            RawProbe.Nested => return 3u8
+            RawProbe.None => acc = bi_sat_add_u8(acc, bi_ty_val(s, f.ty, memo.defs_val))
+        }
+        if acc >= 3u8 { return 3u8 }
+    }
+    acc
+}
+
+priv fn bi_eval_def_node(s: std.meta.Schema, node: u64, mut memo: BiMemo) -> u8 {
+    let n_types = s.types.len()
+    if node < n_types {
+        let ty = std.meta.Ty { id: node }
+        if bi_carrier_leaf(s, ty) is Option.Some { return 0u8 }
+        if bi_container_item(s, ty) is Option.Some((shape, e)) {
+            let v = bi_ty_val(s, e, memo.defs_val)
+            return if shape is RawShape.Vec && v != 0u8 { 3u8 } else { v }
+        }
+        return match std.meta.ty_node(s, ty) {
+            std.meta.TyNode.Bool | std.meta.TyNode.Str => 0u8
+            std.meta.TyNode.SelfType => bi_def_val(s, s.target, memo.defs_val)
+            std.meta.TyNode.Named { def, args } => {
+                if def.id >= s.defs.len() {
+                    3u8
+                } else if bi_is_known_derived_named(s, def, args) {
+                    bi_def_val(s, def, memo.defs_val)
+                } else {
+                    2u8
+                }
+            }
+            _ => 3u8
+        }
+    }
+    let def_id = node - n_types
+    if def_id >= s.defs.len() { return 3u8 }
+    if !bi_is_known_derived_def(s, def_id) { return 2u8 }
+    match s.defs[def_id].shape {
+        std.meta.DefShape.Struct { fields, .. } => bi_fields_max_defs(s, fields, mut memo)
+        std.meta.DefShape.Enum { variants, .. } => {
+            let best = 0u8
+            for v in variants {
+                let cur = bi_fields_max_defs(s, v.fields, mut memo)
+                if cur > best { best = cur }
+            }
+            best
+        }
+        _ => 3u8
+    }
+}
+
+/// Static upper bound on register defs produced by a `BirIds` value, saturated at `3` (`> 2`).
+/// Computes a least fixed point over `{0, 1, 2, 3}` in iterative post-order so DAGs and recursive
+/// types stay linear without host-stack recursion. Only `bool`, `str`, `s.target`, and the
+/// lineage-pinned `Schema.uses` definitions for `std.Option`, `std.Vec`, the four carrier leaves
+/// in `bi_carrier_leaf`, and the non-generic derived `compiler.*` BIR records matched by
+/// `bi_is_known_derived_def` are inspected structurally; all other valid nominal `BirIds` impls
+/// (including handwritten impls and unpinned same-spelled private types) default conservatively to
+/// `2` (the `local_defs` tuple ceiling, allowing a sole-field delegating wrapper while refusing any
+/// pairing or `Vec`). Unknown or nested raw-integer fields in inspected records, non-nominal types
+/// (such as `Param` or `Other`), non-struct/non-enum shapes on inspected defs, and out-of-bounds
+/// schema handles saturate at `3` (`> 2`).
+priv fn bi_ty_max_defs(s: std.meta.Schema, ty: std.meta.Ty, mut memo: BiMemo) -> u8 {
+    let n_types = s.types.len()
+    if ty.id >= n_types { return 3u8 }
+    let total = n_types + s.defs.len()
+    if memo.defs_state.len() == 0u64 && total > 0u64 {
+        memo.defs_state = Vec.filled(total, 0u8)
+        memo.defs_val = Vec.filled(total, 0u8)
+    }
+    if memo.defs_state[ty.id] == 2u8 { return memo.defs_val[ty.id] }
+    let order: Vec<u64> = []
+    let stack: Vec<(u64, bool)> = [(ty.id, false)]
+    while stack.len() > 0u64 {
+        let last = stack.len() - 1u64
+        let (node, expanded) = stack[last]
+        stack.truncate(last)
+        if expanded {
+            order.push(node)
+            continue
+        }
+        if memo.defs_state[node] != 0u8 { continue }
+        memo.defs_state[node] = 1u8
+        stack.push((node, true))
+        bi_push_def_children(s, node, mut memo, mut stack)
+    }
+    let converged = false
+    let iter = 0u64
+    while iter < 64u64 {
+        let changed = false
+        for node in order {
+            let next = bi_eval_def_node(s, node, mut memo)
+            if next > memo.defs_val[node] {
+                memo.defs_val[node] = next
+                changed = true
+            }
+        }
+        if !changed {
+            converged = true
+            break
+        }
+        iter += 1u64
+    }
+    if !converged {
+        for node in order { memo.defs_val[node] = 3u8 }
+    }
+    for node in order { memo.defs_state[node] = 2u8 }
+    memo.defs_val[ty.id]
+}
+
+priv fn bi_role_of(role_str: str) -> Option<ArenaRole> {
+    match role_str {
+        "type" => .Some(ArenaRole.Ext { kind: ExtKind.Type })
+        "layout" => .Some(ArenaRole.Ext { kind: ExtKind.Layout })
+        "callee" => .Some(ArenaRole.Ext { kind: ExtKind.Callee })
+        "quote" => .Some(ArenaRole.Ext { kind: ExtKind.Quote })
+        "const" => .Some(ArenaRole.Ext { kind: ExtKind.Const })
+        "reg" => .Some(ArenaRole.Local { table: LocalTable.Regs })
+        "slot" => .Some(ArenaRole.Local { table: LocalTable.Slots })
+        "block" => .Some(ArenaRole.Block)
+        "plain" => .Some(ArenaRole.Plain)
+        _ => .None
+    }
+}
+
+priv fn bi_parse_role(at: str, role_str: str) -> ArenaRole fails { std.meta.Refused } {
+    bi_role_of(role_str) ?? fail bi_refuse(at, "compiler.BirIds: field ${at}: unknown role `${role_str}`")
+}
+
+priv fn bi_attr_order(at: str, attrs: Vec<std.meta.AttrArg>) -> u64 fails { std.meta.Refused } {
+    match std.meta.attr(attrs, "order")? {
+        .None => 0u64
+        Option.Some(std.meta.AttrValue.Int { value }) => {
+            if value < 0i64 {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: order must be non-negative")
+            }
+            value.to_u64()
+        }
+        .Some(_) => fail bi_refuse(at, "compiler.BirIds: field ${at}: order must be an integer")
+    }
+}
+
+priv fn bi_attr_nonempty_str(at: str, attrs: Vec<std.meta.AttrArg>, key: str) -> Option<str> fails { std.meta.Refused } {
+    match std.meta.attr(attrs, key)? {
+        .None => Option.None
+        Option.Some(std.meta.AttrValue.Str { value }) => {
+            if value == "" {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: ${key} cannot be empty")
+            }
+            Option.Some(value)
+        }
+        .Some(_) => fail bi_refuse(at, "compiler.BirIds: field ${at}: ${key} must be a string")
+    }
+}
+
+priv fn bi_find_bool_sibling(s: std.meta.Schema, at: str, siblings: Vec<std.meta.Field>, flag_name: str) -> u64 fails { std.meta.Refused } {
+    for i in 0..siblings.len() {
+        if siblings[i].name == flag_name {
+            if !bi_is_bool(s, siblings[i].ty) {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: write_if field `${flag_name}` must have type bool")
+            }
+            return i
+        }
+    }
+    fail bi_refuse(at, "compiler.BirIds: field ${at}: write_if references unknown sibling field `${flag_name}`")
+}
+
+priv fn bi_parse_access(s: std.meta.Schema, at: str, siblings: Vec<std.meta.Field>, attrs: Vec<std.meta.AttrArg>) -> AccessAttr fails { std.meta.Refused } {
+    let stated_access = bi_attr_nonempty_str(at, attrs, "access")?
+    let stated_write_if = bi_attr_nonempty_str(at, attrs, "write_if")?
+    match (stated_access, stated_write_if) {
+        (Option.Some, Option.Some) => fail bi_refuse(at, "compiler.BirIds: field ${at}: cannot specify both access and write_if")
+        (Option.None, Option.None) => AccessAttr.None
+        (Option.None, Option.Some(flag_name)) => {
+            let flag_idx = bi_find_bool_sibling(s, at, siblings, flag_name)?
+            AccessAttr.WriteIf { flag_idx }
+        }
+        (Option.Some(value), Option.None) => match value {
+            "def" => AccessAttr.Def
+            "read" => AccessAttr.Read
+            "write" => AccessAttr.Write
+            "convention" => AccessAttr.Convention
+            _ => fail bi_refuse(at, "compiler.BirIds: field ${at}: unknown access `${value}`")
+        }
+    }
+}
+
+priv fn bi_require_write_access(at: str, what: str, attr: AccessAttr) -> WriteAccess fails { std.meta.Refused } {
+    match attr {
+        AccessAttr.Read => WriteAccess.Read
+        AccessAttr.Write => WriteAccess.Write
+        AccessAttr.WriteIf { flag_idx } => WriteAccess.WriteIf { flag_idx }
+        AccessAttr.None => fail bi_refuse(at, "compiler.BirIds: field ${at}: ${what} requires access (\"read\" or \"write\") or write_if")
+        _ => fail bi_refuse(at, "compiler.BirIds: field ${at}: ${what} only allows access \"read\", \"write\", or write_if")
+    }
+}
+
+/// Total classification of one field: every field gets a validated plan and visit rank, or the
+/// derive is refused naming the field.
+priv fn bi_classify_field(s: std.meta.Schema, owner: str, siblings: Vec<std.meta.Field>, f: std.meta.Field, mut memo: BiMemo) -> (FieldPlan, u64) fails { std.meta.Refused } {
+    let at = if owner == "" { f.name.clone() } else { "${owner}.${f.name}" }
+    for arg in f.attrs {
+        if arg.key != "role" && arg.key != "access" && arg.key != "write_if" && arg.key != "order" {
+            fail bi_refuse(at, "compiler.BirIds: field ${at}: unknown attribute key `${arg.key}`")
+        }
+    }
+    let order = bi_attr_order(at, f.attrs)?
+    let stated_role = bi_attr_nonempty_str(at, f.attrs, "role")?
+    let access_attr = bi_parse_access(s, at, siblings, f.attrs)?
+    match bi_probe_raw(s, f.ty, mut memo.nested_int) {
+        RawProbe.Nested => fail bi_refuse(
+            at,
+            "compiler.BirIds: field ${at}: nested raw integer container has no arena classification; wrap it in a typed BirIds record",
+        )
+        RawProbe.None => {
+            if stated_role is Option.Some {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: role is only for raw integer fields")
+            }
+            match bi_probe_carrier(s, f.ty, mut memo.nested_carrier) {
+                CarrierProbe.Nested => fail bi_refuse(
+                    at,
+                    "compiler.BirIds: field ${at}: nested local operand carrier container has no access classification; wrap it in a typed BirIds record",
+                )
+                CarrierProbe.PlaceLike { kind, shape } => {
+                    let access = bi_require_write_access(at, "place-carrying field", access_attr)?
+                    (FieldPlan.Carrier { kind, shape, access }, order)
+                }
+                CarrierProbe.CallArg { shape } => match access_attr {
+                    AccessAttr.Convention => (FieldPlan.CallArg { shape }, order)
+                    AccessAttr.None => fail bi_refuse(at, "compiler.BirIds: field ${at}: BirCallArg field requires access (\"convention\")")
+                    _ => fail bi_refuse(at, "compiler.BirIds: field ${at}: BirCallArg field only allows access \"convention\"")
+                }
+                CarrierProbe.None => {
+                    if !(access_attr is AccessAttr.None) {
+                        fail bi_refuse(at, "compiler.BirIds: field ${at}: access/write_if is only for reg, slot, and place-carrying fields")
+                    }
+                    if !std.meta.has_impl(s, f.ty) {
+                        fail bi_refuse(at, "compiler.BirIds: field ${at}: its type has no BirIds impl")
+                    }
+                    let has_local = bi_ty_has_local(s, f.ty, BI_MAX_PROBE_REM, mut memo)
+                    let max_defs = if has_local { bi_ty_max_defs(s, f.ty, mut memo) } else { 0u8 }
+                    (FieldPlan.ViaImpl { has_local, max_defs }, order)
+                }
+            }
+        }
+        RawProbe.Flat { shape, is_u32 } => {
+            let .Some(role_text) = stated_role else {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: unclassified raw integer; state @compiler.BirIds(role: ...)")
+            }
+            let role = bi_parse_role(at, role_text)?
+            if !(role is ArenaRole.Plain) && !is_u32 {
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: role `${role_text}` requires u32, Option<u32>, or Vec<u32>")
+            }
+            match role {
+                ArenaRole.Ext { kind } => {
+                    if !(access_attr is AccessAttr.None) {
+                        fail bi_refuse(at, "compiler.BirIds: field ${at}: access/write_if is only for reg, slot, and place-carrying fields")
+                    }
+                    (FieldPlan.RawExt { shape, kind }, order)
+                }
+                ArenaRole.Block | ArenaRole.Plain => {
+                    if !(access_attr is AccessAttr.None) {
+                        fail bi_refuse(at, "compiler.BirIds: field ${at}: access/write_if is only for reg, slot, and place-carrying fields")
+                    }
+                    (FieldPlan.RawPassive { shape, role }, order)
+                }
+                ArenaRole.Local { table: LocalTable.Regs } => match access_attr {
+                    AccessAttr.Def => match shape {
+                        RawShape.Scalar => (FieldPlan.RawRegDef { shape: RegDefShape.Scalar }, order)
+                        RawShape.Opt => (FieldPlan.RawRegDef { shape: RegDefShape.Opt }, order)
+                        RawShape.Vec => fail bi_refuse(at, "compiler.BirIds: field ${at}: access \"def\" requires u32 or Option<u32>, not Vec<u32>")
+                    }
+                    AccessAttr.Read => (FieldPlan.RawRegRead { shape }, order)
+                    AccessAttr.None => fail bi_refuse(at, "compiler.BirIds: field ${at}: role \"reg\" requires access (\"def\" or \"read\")")
+                    _ => fail bi_refuse(at, "compiler.BirIds: field ${at}: role \"reg\" only allows access \"def\" or \"read\"")
+                }
+                ArenaRole.Local { table: LocalTable.Slots } => {
+                    let access = bi_require_write_access(at, "role \"slot\"", access_attr)?
+                    (FieldPlan.RawSlot { shape, access }, order)
+                }
+            }
+        }
+    }
+}
+
+priv fn bi_role_expr(mut b: std.meta.Builder, kind: ExtKind) -> std.meta.Expr {
+    match kind {
+        ExtKind.Type => quote { compiler.BirExtRole.Type }
+        ExtKind.Layout => quote { compiler.BirExtRole.Layout }
+        ExtKind.Callee => quote { compiler.BirExtRole.Callee }
+        ExtKind.Quote => quote { compiler.BirExtRole.Quote }
+        ExtKind.Const => quote { compiler.BirExtRole.Const }
+    }
+}
+
+priv fn bi_push_step(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, value: std.meta.Expr) -> Option<std.meta.Expr> {
+    let out = std.meta.param(mut b, 1)
+    match plan {
+        FieldPlan.ViaImpl { .. } | FieldPlan.Carrier { .. } | FieldPlan.CallArg { .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_operands", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        FieldPlan.RawExt { shape, kind } => {
+            let role_expr = bi_role_expr(mut b, kind)
+            let stmt = match shape {
+                RawShape.Scalar => quote { compiler.push_ext_id(mut $out, $role_expr, $value) }
+                RawShape.Opt => quote { compiler.push_ext_opt(mut $out, $role_expr, $value) }
+                RawShape.Vec => quote { compiler.push_ext_ids(mut $out, $role_expr, $value) }
+            }
+            Option.Some(stmt)
+        }
+        FieldPlan.RawRegDef { .. } | FieldPlan.RawRegRead { .. } | FieldPlan.RawSlot { .. } | FieldPlan.RawPassive { .. } => Option.None
+    }
+}
+
+priv fn bi_field_needs_push(plan: FieldPlan) -> bool {
+    match plan {
+        FieldPlan.ViaImpl { .. } | FieldPlan.Carrier { .. } | FieldPlan.CallArg { .. } | FieldPlan.RawExt { .. } => true
+        _ => false
+    }
+}
+
+priv fn bi_raw_map_target(mut b: std.meta.Builder, plan: FieldPlan) -> Option<(RawShape, std.meta.Expr)> {
+    match plan {
+        FieldPlan.RawExt { shape, kind } => {
+            let maps = std.meta.param(mut b, 1)
+            let tbl = match kind {
+                ExtKind.Type => quote { $maps.types }
+                ExtKind.Layout | ExtKind.Callee | ExtKind.Quote | ExtKind.Const => quote { $maps.defs }
+            }
+            Option.Some((shape, tbl))
+        }
+        FieldPlan.RawRegDef { shape } => {
+            let maps = std.meta.param(mut b, 1)
+            let tbl = quote { $maps.regs }
+            let raw = if shape is RegDefShape.Scalar { RawShape.Scalar } else { RawShape.Opt }
+            Option.Some((raw, tbl))
+        }
+        FieldPlan.RawRegRead { shape } => {
+            let maps = std.meta.param(mut b, 1)
+            let tbl = quote { $maps.regs }
+            Option.Some((shape, tbl))
+        }
+        FieldPlan.RawSlot { shape, .. } => {
+            let maps = std.meta.param(mut b, 1)
+            let tbl = quote { $maps.slots }
+            Option.Some((shape, tbl))
+        }
+        _ => Option.None
+    }
+}
+
+priv fn bi_map_value(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, value: std.meta.Expr) -> std.meta.Expr {
+    if bi_raw_map_target(mut b, plan) is Option.Some((shape, tbl)) {
+        return bi_map_with_table(mut b, shape, tbl, value)
+    }
+    match plan {
+        FieldPlan.ViaImpl { .. } | FieldPlan.Carrier { .. } | FieldPlan.CallArg { .. } => {
+            let maps = std.meta.param(mut b, 1)
+            std.meta.trait_call(mut b, s.trait_def, "map_ids", [std.meta.read_arg(value), std.meta.read_arg(maps)])
+        }
+        FieldPlan.RawPassive { shape, .. } => match shape {
+            RawShape.Scalar | RawShape.Opt => value
+            RawShape.Vec => std.meta.copy_expr(mut b, value)
+        }
+        _ => value
+    }
+}
+
+priv fn bi_map_with_table(mut b: std.meta.Builder, shape: RawShape, tbl: std.meta.Expr, value: std.meta.Expr) -> std.meta.Expr {
+    match shape {
+        RawShape.Scalar => quote { compiler.mapped_id($tbl, $value) }
+        RawShape.Opt => quote { compiler.mapped_optional_id($tbl, $value) }
+        RawShape.Vec => quote { compiler.mapped_ids($tbl, $value) }
+    }
+}
+
+priv fn bi_map_mut_with_table(mut b: std.meta.Builder, shape: RawShape, tbl: std.meta.Expr, place: std.meta.Expr, value: std.meta.Expr) -> std.meta.Expr {
+    match shape {
+        RawShape.Scalar => quote { $place = compiler.mapped_id($tbl, $value) }
+        RawShape.Opt => quote { $place = compiler.mapped_optional_id($tbl, $value) }
+        RawShape.Vec => quote { compiler.map_ids_in_place($tbl, mut $place) }
+    }
+}
+
+priv fn bi_map_mut_step(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, place: std.meta.Expr, value: std.meta.Expr) -> Option<std.meta.Expr> {
+    if bi_raw_map_target(mut b, plan) is Option.Some((shape, tbl)) {
+        return Option.Some(bi_map_mut_with_table(mut b, shape, tbl, place, value))
+    }
+    match plan {
+        FieldPlan.ViaImpl { .. } | FieldPlan.Carrier { .. } | FieldPlan.CallArg { .. } => {
+            let maps = std.meta.param(mut b, 1)
+            Option.Some(std.meta.trait_call(mut b, s.trait_def, "map_ids_mut", [std.meta.inout_arg(place), std.meta.read_arg(maps)]))
+        }
+        _ => Option.None
+    }
+}
+
+priv fn bi_writing_expr(mut b: std.meta.Builder, access: WriteAccess, flag_expr: Option<std.meta.Expr>) -> std.meta.Expr {
+    match access {
+        WriteAccess.Read => std.meta.bool_lit(mut b, false)
+        WriteAccess.Write => std.meta.bool_lit(mut b, true)
+        WriteAccess.WriteIf { .. } => match flag_expr {
+            Option.Some(value) => value
+            Option.None => std.meta.bool_lit(mut b, false)
+        }
+    }
+}
+
+priv fn bi_field_needs_read(plan: FieldPlan) -> bool {
+    match plan {
+        FieldPlan.RawRegRead { .. }
+        | FieldPlan.Carrier { .. }
+        | FieldPlan.CallArg { .. } => true
+        FieldPlan.ViaImpl { has_local, .. } => has_local
+        _ => false
+    }
+}
+
+priv fn bi_read_step(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, value: std.meta.Expr) -> Option<std.meta.Expr> {
+    let out = std.meta.param(mut b, 1)
+    match plan {
+        FieldPlan.RawRegRead { shape } => Option.Some {
+            value: match shape {
+                RawShape.Scalar => quote { compiler.push_reg_id(mut $out, $value) }
+                RawShape.Opt => quote { compiler.push_reg_opt(mut $out, $value) }
+                RawShape.Vec => quote { compiler.push_reg_ids(mut $out, $value) }
+            },
+        }
+        FieldPlan.Carrier { kind, shape, .. } => Option.Some {
+            value: match (kind, shape) {
+                (CarrierKind.Place, RawShape.Scalar) => quote { compiler.push_place_reads(mut $out, $value) }
+                (CarrierKind.Place, RawShape.Opt) => quote { compiler.push_place_reads_opt(mut $out, $value) }
+                (CarrierKind.Place, RawShape.Vec) => quote { compiler.push_place_reads_vec(mut $out, $value) }
+                (CarrierKind.BufRead, RawShape.Scalar) => quote { compiler.push_buf_read_reads(mut $out, $value) }
+                (CarrierKind.BufRead, RawShape.Opt) => quote { compiler.push_buf_read_reads_opt(mut $out, $value) }
+                (CarrierKind.BufRead, RawShape.Vec) => quote { compiler.push_buf_read_reads_vec(mut $out, $value) }
+                (CarrierKind.Atom, RawShape.Scalar) => quote { compiler.push_atom_reads(mut $out, $value) }
+                (CarrierKind.Atom, RawShape.Opt) => quote { compiler.push_atom_reads_opt(mut $out, $value) }
+                (CarrierKind.Atom, RawShape.Vec) => quote { compiler.push_atom_reads_vec(mut $out, $value) }
+            },
+        }
+        FieldPlan.CallArg { .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_reads", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        FieldPlan.ViaImpl { has_local: true, .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_reads", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        _ => Option.None
+    }
+}
+
+priv fn bi_write_flag(plan: FieldPlan) -> Option<u64> {
+    match plan {
+        FieldPlan.Carrier { access: WriteAccess.WriteIf { flag_idx }, .. }
+        | FieldPlan.RawSlot { access: WriteAccess.WriteIf { flag_idx }, .. } => Option.Some(flag_idx)
+        _ => Option.None
+    }
+}
+
+priv fn bi_field_needs_write(plan: FieldPlan) -> bool {
+    match plan {
+        FieldPlan.Carrier { access: WriteAccess.Write | WriteAccess.WriteIf { .. }, .. }
+        | FieldPlan.RawSlot { access: WriteAccess.Write | WriteAccess.WriteIf { .. }, .. }
+        | FieldPlan.CallArg { .. } => true
+        FieldPlan.ViaImpl { has_local, .. } => has_local
+        _ => false
+    }
+}
+
+priv fn bi_write_step(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, value: std.meta.Expr, flag_expr: Option<std.meta.Expr>) -> Option<std.meta.Expr> {
+    let out = std.meta.param(mut b, 1)
+    match plan {
+        FieldPlan.RawSlot { shape, access: WriteAccess.Write } => Option.Some {
+            value: match shape {
+                RawShape.Scalar => quote { compiler.push_reg_id(mut $out, $value) }
+                RawShape.Opt => quote { compiler.push_reg_opt(mut $out, $value) }
+                RawShape.Vec => quote { compiler.push_reg_ids(mut $out, $value) }
+            },
+        }
+        FieldPlan.RawSlot { shape, access: WriteAccess.WriteIf { .. } } => {
+            let cond = bi_writing_expr(mut b, WriteAccess.WriteIf { flag_idx: 0u64 }, flag_expr)
+            Option.Some {
+                value: match shape {
+                    RawShape.Scalar => quote { compiler.push_reg_id_if(mut $out, $cond, $value) }
+                    RawShape.Opt => quote { compiler.push_reg_opt_if(mut $out, $cond, $value) }
+                    RawShape.Vec => quote { compiler.push_reg_ids_if(mut $out, $cond, $value) }
+                },
+            }
+        }
+        FieldPlan.Carrier { kind, shape, access } => match access {
+            WriteAccess.Read => Option.None
+            WriteAccess.Write | WriteAccess.WriteIf { .. } => {
+                let cond = bi_writing_expr(mut b, access, flag_expr)
+                Option.Some {
+                    value: match (kind, shape) {
+                        (CarrierKind.Place, RawShape.Scalar) => quote { compiler.push_place_writes(mut $out, $value, $cond) }
+                        (CarrierKind.Place, RawShape.Opt) => quote { compiler.push_place_writes_opt(mut $out, $value, $cond) }
+                        (CarrierKind.Place, RawShape.Vec) => quote { compiler.push_place_writes_vec(mut $out, $value, $cond) }
+                        (CarrierKind.BufRead, RawShape.Scalar) => quote { compiler.push_buf_read_writes(mut $out, $value, $cond) }
+                        (CarrierKind.BufRead, RawShape.Opt) => quote { compiler.push_buf_read_writes_opt(mut $out, $value, $cond) }
+                        (CarrierKind.BufRead, RawShape.Vec) => quote { compiler.push_buf_read_writes_vec(mut $out, $value, $cond) }
+                        (CarrierKind.Atom, RawShape.Scalar) => quote { compiler.push_atom_writes(mut $out, $value, $cond) }
+                        (CarrierKind.Atom, RawShape.Opt) => quote { compiler.push_atom_writes_opt(mut $out, $value, $cond) }
+                        (CarrierKind.Atom, RawShape.Vec) => quote { compiler.push_atom_writes_vec(mut $out, $value, $cond) }
+                    },
+                }
+            }
+        }
+        FieldPlan.CallArg { .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_writes", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        FieldPlan.ViaImpl { has_local: true, .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_writes", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        _ => Option.None
+    }
+}
+
+priv fn bi_field_needs_local(plan: FieldPlan) -> bool {
+    match plan {
+        FieldPlan.RawRegDef { .. }
+        | FieldPlan.RawRegRead { .. }
+        | FieldPlan.RawSlot { .. }
+        | FieldPlan.Carrier { .. }
+        | FieldPlan.CallArg { .. } => true
+        FieldPlan.ViaImpl { has_local, .. } => has_local
+        _ => false
+    }
+}
+
+priv fn bi_local_step(mut b: std.meta.Builder, s: std.meta.Schema, plan: FieldPlan, value: std.meta.Expr, flag_expr: Option<std.meta.Expr>) -> Option<std.meta.Expr> {
+    let out = std.meta.param(mut b, 1)
+    match plan {
+        FieldPlan.RawRegDef { shape } => Option.Some {
+            value: match shape {
+                RegDefShape.Scalar => quote { compiler.push_local_def(mut $out, $value) }
+                RegDefShape.Opt => quote { compiler.push_local_def_opt(mut $out, $value) }
+            },
+        }
+        FieldPlan.RawRegRead { shape } => Option.Some {
+            value: match shape {
+                RawShape.Scalar => quote { compiler.push_local_read(mut $out, $value) }
+                RawShape.Opt => quote { compiler.push_local_read_opt(mut $out, $value) }
+                RawShape.Vec => quote { compiler.push_local_reads(mut $out, $value) }
+            },
+        }
+        FieldPlan.RawSlot { shape, access } => {
+            let cond = bi_writing_expr(mut b, access, flag_expr)
+            Option.Some {
+                value: match shape {
+                    RawShape.Scalar => quote { compiler.push_local_slot(mut $out, $value, $cond) }
+                    RawShape.Opt => quote { compiler.push_local_slot_opt(mut $out, $value, $cond) }
+                    RawShape.Vec => quote { compiler.push_local_slots(mut $out, $value, $cond) }
+                },
+            }
+        }
+        FieldPlan.Carrier { kind, shape, access } => {
+            let cond = bi_writing_expr(mut b, access, flag_expr)
+            Option.Some {
+                value: match (kind, shape) {
+                    (CarrierKind.Place, RawShape.Scalar) => quote { compiler.push_place_locals(mut $out, $value, $cond) }
+                    (CarrierKind.Place, RawShape.Opt) => quote { compiler.push_place_locals_opt(mut $out, $value, $cond) }
+                    (CarrierKind.Place, RawShape.Vec) => quote { compiler.push_place_locals_vec(mut $out, $value, $cond) }
+                    (CarrierKind.BufRead, RawShape.Scalar) => quote { compiler.push_buf_read_locals(mut $out, $value, $cond) }
+                    (CarrierKind.BufRead, RawShape.Opt) => quote { compiler.push_buf_read_locals_opt(mut $out, $value, $cond) }
+                    (CarrierKind.BufRead, RawShape.Vec) => quote { compiler.push_buf_read_locals_vec(mut $out, $value, $cond) }
+                    (CarrierKind.Atom, RawShape.Scalar) => quote { compiler.push_atom_locals(mut $out, $value, $cond) }
+                    (CarrierKind.Atom, RawShape.Opt) => quote { compiler.push_atom_locals_opt(mut $out, $value, $cond) }
+                    (CarrierKind.Atom, RawShape.Vec) => quote { compiler.push_atom_locals_vec(mut $out, $value, $cond) }
+                },
+            }
+        }
+        FieldPlan.CallArg { .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_locals", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        FieldPlan.ViaImpl { has_local: true, .. } => Option.Some {
+            value: std.meta.trait_call(mut b, s.trait_def, "push_locals", [std.meta.read_arg(value), std.meta.inout_arg(out)]),
+        }
+        _ => Option.None
+    }
+}
+
+@derive(Copy)
+priv enum VisitKind { Ext, Read, Write, Local }
+
+priv fn bi_visit_needs(kind: VisitKind, plan: FieldPlan) -> bool {
+    match kind {
+        VisitKind.Ext => bi_field_needs_push(plan)
+        VisitKind.Read => bi_field_needs_read(plan)
+        VisitKind.Write => bi_field_needs_write(plan)
+        VisitKind.Local => bi_field_needs_local(plan)
+    }
+}
+
+priv fn bi_visit_flag(kind: VisitKind, plan: FieldPlan) -> Option<u64> {
+    match kind {
+        VisitKind.Write | VisitKind.Local => bi_write_flag(plan)
+        VisitKind.Ext | VisitKind.Read => Option.None
+    }
+}
+
+priv fn bi_visit_prefix(kind: VisitKind) -> str {
+    match kind {
+        VisitKind.Ext => "push_src_"
+        VisitKind.Read => "read_src_"
+        VisitKind.Write => "write_src_"
+        VisitKind.Local => "local_src_"
+    }
+}
+
+priv fn bi_visit_step(mut b: std.meta.Builder, s: std.meta.Schema, kind: VisitKind, plan: FieldPlan, value: std.meta.Expr, flag_expr: Option<std.meta.Expr>) -> Option<std.meta.Expr> {
+    match kind {
+        VisitKind.Ext => bi_push_step(mut b, s, plan, value)
+        VisitKind.Read => bi_read_step(mut b, s, plan, value)
+        VisitKind.Write => bi_write_step(mut b, s, plan, value, flag_expr)
+        VisitKind.Local => bi_local_step(mut b, s, plan, value, flag_expr)
+    }
+}
+
+priv fn bi_classify_all(s: std.meta.Schema, owner: str, fields: Vec<std.meta.Field>, mut memo: BiMemo) -> (Vec<FieldPlan>, Vec<u64>) fails { std.meta.Refused } {
+    let plans: Vec<FieldPlan> = Vec.with_capacity(fields.len())
+    let orders: Vec<u64> = Vec.with_capacity(fields.len())
+    for f in fields {
+        let (plan, ord) = bi_classify_field(s, owner, fields, f, mut memo)?
+        plans.push(plan)
+        orders.push(ord)
+    }
+    (plans, orders)
+}
+
+@derive(Copy)
+priv enum DefKind { Scalar, Opt, ViaImpl }
+
+priv fn bi_field_def_info(plan: FieldPlan) -> Option<(DefKind, u8)> {
+    match plan {
+        FieldPlan.RawRegDef { shape: RegDefShape.Scalar } => Option.Some((DefKind.Scalar, 1u8))
+        FieldPlan.RawRegDef { shape: RegDefShape.Opt } => Option.Some((DefKind.Opt, 1u8))
+        FieldPlan.ViaImpl { max_defs, .. } if max_defs > 0u8 => Option.Some((DefKind.ViaImpl, max_defs))
+        _ => Option.None
+    }
+}
+
+priv fn bi_collect_defs(owner: str, fields: Vec<std.meta.Field>, plans: Vec<FieldPlan>, sorted: Vec<u64>) -> Vec<(u64, DefKind)> fails { std.meta.Refused } {
+    let defs: Vec<(u64, DefKind)> = []
+    let total = 0u64
+    for fi in sorted {
+        if bi_field_def_info(plans[fi]) is Option.Some((kind, count)) {
+            total += count.to_u64()
+            if total > 2u64 {
+                let fname = fields[fi].name.clone()
+                let at = if owner == "" { fname } else { "${owner}.${fname}" }
+                fail bi_refuse(at, "compiler.BirIds: field ${at}: at most two register def fields are supported")
+            }
+            defs.push((fi, kind))
+        }
+    }
+    defs
+}
+
+/// Safe only when the caller has proved `max_defs == 1` (`bi_collect_defs` with `total <= 2` and
+/// two active def slots), since derived `local_defs` packs its single optional def in slot 0.
+priv fn bi_via_first_def(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Expr) -> std.meta.Expr {
+    let call = std.meta.trait_call(mut b, s.trait_def, "local_defs", [std.meta.read_arg(value)])
+    quote { match $call { (d, _) => d } }
+}
+
+priv fn bi_defs_expr(mut b: std.meta.Builder, s: std.meta.Schema, defs: Vec<(DefKind, std.meta.Expr)>) -> std.meta.Expr {
+    if defs.len() == 0u64 {
+        return quote { compiler.no_local_defs() }
+    }
+    let (k0, e0) = defs[0]
+    if defs.len() == 1u64 {
+        return match k0 {
+            DefKind.Scalar => quote { compiler.one_local_def($e0) }
+            DefKind.Opt => quote { compiler.one_opt_local_def($e0) }
+            DefKind.ViaImpl => std.meta.trait_call(mut b, s.trait_def, "local_defs", [std.meta.read_arg(e0)])
+        }
+    }
+    let (k1, e1) = defs[1]
+    match (k0, k1) {
+        (DefKind.Scalar, DefKind.Scalar) => quote { compiler.two_local_defs($e0, $e1) }
+        (DefKind.Scalar, _) => {
+            let d1 = if k1 is DefKind.ViaImpl { bi_via_first_def(mut b, s, e1) } else { e1 }
+            quote { compiler.local_def_and_opt($e0, $d1) }
+        }
+        (_, DefKind.Scalar) => {
+            let d0 = if k0 is DefKind.ViaImpl { bi_via_first_def(mut b, s, e0) } else { e0 }
+            quote { compiler.opt_and_local_def($d0, $e1) }
+        }
+        _ => {
+            let d0 = if k0 is DefKind.ViaImpl { bi_via_first_def(mut b, s, e0) } else { e0 }
+            let d1 = if k1 is DefKind.ViaImpl { bi_via_first_def(mut b, s, e1) } else { e1 }
+            quote { compiler.pack_opt_local_defs($d0, $d1) }
+        }
+    }
+}
+
+priv fn bi_masked_variant_pat(mut b: std.meta.Builder, target: std.meta.Def, v: std.meta.Variant, prefix: str, bound: Vec<bool>) -> std.meta.Pat {
+    let positional = std.meta.is_positional(v.fields.view_of())
+    let pfields: Vec<std.meta.PatField> = []
+    for i in 0..v.fields.len() {
+        let fname = v.fields[i].name.clone()
+        if bound[i] {
+            let bname = "${prefix}${fname}"
+            pfields.push(std.meta.PatField { name: fname, pat: std.meta.bind_pat(mut b, bname) })
+        } else if positional {
+            pfields.push(std.meta.PatField { name: fname, pat: std.meta.wild_pat(mut b) })
+        }
+    }
+    std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: v.name.clone(), fields: pfields })
+}
+
+priv fn bi_defs_arm(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, plans: Vec<FieldPlan>, sorted: Vec<u64>) -> std.meta.MatchArm fails { std.meta.Refused } {
+    let n = v.fields.len()
+    let def_slots = bi_collect_defs(v.name, v.fields, plans, sorted)?
+    let bound: Vec<bool> = Vec.filled(n, false)
+    for pair in def_slots {
+        let (fi, _) = pair
+        bound[fi] = true
+    }
+    let pat = bi_masked_variant_pat(mut b, s.target, v, "def_src_", bound)
+    let def_exprs: Vec<(DefKind, std.meta.Expr)> = []
+    for pair in def_slots {
+        let (fi, kind) = pair
+        let bname = "def_src_${v.fields[fi].name}"
+        def_exprs.push((kind, std.meta.local(mut b, bname)))
+    }
+    let body = bi_defs_expr(mut b, s, def_exprs)
+    std.meta.arm(mut b, pat, body)
+}
+
+priv fn bi_visit_arm(mut b: std.meta.Builder, s: std.meta.Schema, kind: VisitKind, v: std.meta.Variant, plans: Vec<FieldPlan>, sorted: Vec<u64>) -> std.meta.MatchArm {
+    let n = v.fields.len()
+    let prefix = bi_visit_prefix(kind)
+    let bound: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if bi_visit_needs(kind, plans[i]) {
+            bound[i] = true
+            if bi_visit_flag(kind, plans[i]) is Option.Some(flag_idx) {
+                bound[flag_idx] = true
+            }
+        }
+    }
+    let pat = bi_masked_variant_pat(mut b, s.target, v, prefix, bound)
+    let stmts: Vec<std.meta.Expr> = []
+    for fi in sorted {
+        if bi_visit_needs(kind, plans[fi]) {
+            let val = std.meta.local(mut b, "${prefix}${v.fields[fi].name}")
+            let flag_expr: Option<std.meta.Expr> = match bi_visit_flag(kind, plans[fi]) {
+                Option.Some(flag_idx) => Option.Some(std.meta.local(mut b, "${prefix}${v.fields[flag_idx].name}"))
+                Option.None => Option.None
+            }
+            if bi_visit_step(mut b, s, kind, plans[fi], val, flag_expr) is Option.Some(stmt) {
+                stmts.push(stmt)
+            }
+        }
+    }
+    let body = std.meta.block_stmts(mut b, stmts)
+    std.meta.arm(mut b, pat, body)
+}
+
+priv fn bi_visit_struct(mut b: std.meta.Builder, s: std.meta.Schema, kind: VisitKind, fields: Vec<std.meta.Field>, plans: Vec<FieldPlan>, sorted: Vec<u64>) -> std.meta.Expr {
+    let x = std.meta.param(mut b, 0)
+    let stmts: Vec<std.meta.Expr> = []
+    for fi in sorted {
+        if bi_visit_needs(kind, plans[fi]) {
+            let fname = fields[fi].name.clone()
+            let val = quote { $x.$(fname) }
+            let flag_expr: Option<std.meta.Expr> = match bi_visit_flag(kind, plans[fi]) {
+                Option.Some(flag_idx) => {
+                    let flag_name = fields[flag_idx].name.clone()
+                    Option.Some(quote { $x.$(flag_name) })
+                }
+                Option.None => Option.None
+            }
+            if bi_visit_step(mut b, s, kind, plans[fi], val, flag_expr) is Option.Some(stmt) {
+                stmts.push(stmt)
+            }
+        }
+    }
+    std.meta.block_stmts(mut b, stmts)
+}
+
+priv fn bi_map_arm(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, plans: Vec<FieldPlan>) -> std.meta.MatchArm {
+    let n = v.fields.len()
+    let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(n)
+    for i in 0..n {
+        let f = v.fields[i]
+        let local_val = std.meta.local(mut b, "map_src_${f.name}")
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: bi_map_value(mut b, s, plans[i], local_val) })
+    }
+    blood.drv_variant_arm(mut b, s.target, v, "map_src_", move inits)
+}
+
+priv fn bi_map_mut_arm(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, plans: Vec<FieldPlan>) -> std.meta.MatchArm {
+    let n = v.fields.len()
+    let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "map_mut_src_", v.fields)
+    let stmts: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(n)
+    for i in 0..n {
+        let f = v.fields[i]
+        let bname = "map_mut_src_${f.name}"
+        if !(plans[i] is FieldPlan.RawPassive) {
+            let place = std.meta.local(mut b, bname)
+            let value = std.meta.local(mut b, bname)
+            if bi_map_mut_step(mut b, s, plans[i], place, value) is Option.Some(stmt) {
+                stmts.push(stmt)
+            }
+        }
+        let field_val = std.meta.local(mut b, bname)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: field_val })
+    }
+    let target = s.target
+    let name = v.name.clone()
+    let tail = if std.meta.is_positional(v.fields.view_of()) {
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(init.value) for init in inits]
+        std.meta.trait_call_typed(mut b, target, name, Vec.new<std.meta.Ty>(), args)
+    } else {
+        quote { $target.$name { ..$inits } }
+    }
+    let body = std.meta.block_tail(mut b, stmts, tail)
+    std.meta.arm(mut b, pat, body)
+}
+
+@derive(Copy)
+priv enum MapMode { Identity, Clone, Rebuild }
+
+priv fn bi_merge_map_mode(cur: MapMode, plan: FieldPlan) -> MapMode {
+    match plan {
+        FieldPlan.RawPassive { shape: RawShape.Vec, .. } => if cur is MapMode.Identity { MapMode.Clone } else { cur }
+        FieldPlan.RawPassive { .. } => cur
+        _ => MapMode.Rebuild
+    }
+}
+
+/// `BirIds.map_ids` takes `x: Self` by read borrow and returns an owned `Self from {}`, so
+/// passive `Vec` fields require `.clone()` (`moved_read_param`), while passive scalar/optional
+/// and fieldless records return `x` directly.
+priv fn bi_direct_map_body(mut b: std.meta.Builder, mode: MapMode) -> std.meta.Expr {
+    let x = std.meta.param(mut b, 0)
+    if mode is MapMode.Clone { std.meta.copy_expr(mut b, x) } else { x }
+}
+
+priv fn bi_match_or_unit(mut b: std.meta.Builder, arms: Vec<std.meta.MatchArm>) -> std.meta.Expr {
+    if arms.len() == 0u64 { return std.meta.unit(mut b) }
+    let x = std.meta.param(mut b, 0)
+    quote { match $x { ..$arms } }
+}
+
+priv struct BiBodies {
+    priv push: std.meta.Expr,
+    priv map: std.meta.Expr,
+    priv defs: std.meta.Expr,
+    priv reads: std.meta.Expr,
+    priv writes: std.meta.Expr,
+    priv locals: std.meta.Expr,
+    priv map_mut: std.meta.Expr,
+}
+
+priv fn bi_plan_enum(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, mut memo: BiMemo) -> BiBodies fails { std.meta.Refused } {
+    let n_variants = variants.len()
+    let all_plans: Vec<Vec<FieldPlan>> = Vec.with_capacity(n_variants)
+    let all_orders: Vec<Vec<u64>> = Vec.with_capacity(n_variants)
+    let any_push = false
+    let any_defs = false
+    let any_reads = false
+    let any_writes = false
+    let any_locals = false
+    let map_mode = MapMode.Identity
+    for v in variants {
+        let (plans, orders) = bi_classify_all(s, v.name, v.fields, mut memo)?
+        let v_defs = 0u64
+        for plan in plans {
+            map_mode = bi_merge_map_mode(map_mode, plan)
+            if plan is FieldPlan.RawPassive { continue }
+            if bi_field_needs_push(plan) { any_push = true }
+            if bi_field_needs_read(plan) { any_reads = true }
+            if bi_field_needs_write(plan) { any_writes = true }
+            if bi_field_needs_local(plan) { any_locals = true }
+            if bi_field_def_info(plan) is Option.Some((_, count)) { v_defs += count.to_u64() }
+        }
+        if v_defs > 0u64 {
+            // Preserve per-variant refusal order when a variant declares more than two register defs.
+            if v_defs > 2u64 {
+                let sorted = blood.sort_order<u64>(orders)
+                let _ = bi_collect_defs(v.name, v.fields, plans, sorted)?
+            }
+            any_defs = true
+        }
+        all_plans.push(plans)
+        all_orders.push(orders)
+    }
+    let any_visit = any_push || any_defs || any_reads || any_writes || any_locals
+    let rebuild_map = map_mode is MapMode.Rebuild
+    let push_arms: Vec<std.meta.MatchArm> = if any_push { Vec.with_capacity(n_variants) } else { [] }
+    let map_arms: Vec<std.meta.MatchArm> = if rebuild_map { Vec.with_capacity(n_variants) } else { [] }
+    let map_mut_arms: Vec<std.meta.MatchArm> = if rebuild_map { Vec.with_capacity(n_variants) } else { [] }
+    let defs_arms: Vec<std.meta.MatchArm> = if any_defs { Vec.with_capacity(n_variants) } else { [] }
+    let reads_arms: Vec<std.meta.MatchArm> = if any_reads { Vec.with_capacity(n_variants) } else { [] }
+    let writes_arms: Vec<std.meta.MatchArm> = if any_writes { Vec.with_capacity(n_variants) } else { [] }
+    let locals_arms: Vec<std.meta.MatchArm> = if any_locals { Vec.with_capacity(n_variants) } else { [] }
+    if any_visit || rebuild_map {
+        for vi in 0..n_variants {
+            let v = variants[vi]
+            let plans = all_plans[vi]
+            if rebuild_map {
+                map_arms.push(bi_map_arm(mut b, s, v, plans))
+                map_mut_arms.push(bi_map_mut_arm(mut b, s, v, plans))
+            }
+            if any_visit {
+                let sorted = blood.sort_order<u64>(all_orders[vi])
+                if any_push { push_arms.push(bi_visit_arm(mut b, s, VisitKind.Ext, v, plans, sorted)) }
+                if any_defs { defs_arms.push(bi_defs_arm(mut b, s, v, plans, sorted)?) }
+                if any_reads { reads_arms.push(bi_visit_arm(mut b, s, VisitKind.Read, v, plans, sorted)) }
+                if any_writes { writes_arms.push(bi_visit_arm(mut b, s, VisitKind.Write, v, plans, sorted)) }
+                if any_locals { locals_arms.push(bi_visit_arm(mut b, s, VisitKind.Local, v, plans, sorted)) }
+            }
+        }
+    }
+    let map_body = if map_arms.len() == 0u64 {
+        bi_direct_map_body(mut b, map_mode)
+    } else {
+        let x = std.meta.param(mut b, 0)
+        quote { match $x { ..$map_arms } }
+    }
+    let map_mut_body = if map_mut_arms.is_empty() {
+        std.meta.unit(mut b)
+    } else {
+        let x_dst = std.meta.param(mut b, 0)
+        let x_src = std.meta.param(mut b, 0)
+        let moved = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: x_src })
+        let matched = std.meta.push_expr(mut b, std.meta.ExprNode.Match { scrutinee: moved, arms: move map_mut_arms })
+        std.meta.push_expr(mut b, std.meta.ExprNode.Assign { place: x_dst, value: matched })
+    }
+    let defs_body = if defs_arms.len() == 0u64 {
+        bi_defs_expr(mut b, s, [])
+    } else {
+        let x = std.meta.param(mut b, 0)
+        quote { match $x { ..$defs_arms } }
+    }
+    let push_body = bi_match_or_unit(mut b, push_arms)
+    let reads_body = bi_match_or_unit(mut b, reads_arms)
+    let writes_body = bi_match_or_unit(mut b, writes_arms)
+    let locals_body = bi_match_or_unit(mut b, locals_arms)
+    BiBodies {
+        push: push_body,
+        map: map_body,
+        defs: defs_body,
+        reads: reads_body,
+        writes: writes_body,
+        locals: locals_body,
+        map_mut: map_mut_body,
+    }
+}
+
+priv fn bir_ids_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let memo = bi_memo_empty()
+    let bodies = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Enum { linear: false, variants } => bi_plan_enum(mut b, s, variants, mut memo)?
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let (plans, orders) = bi_classify_all(s, "", fields, mut memo)?
+            let sorted = blood.sort_order<u64>(orders)
+            let def_slots = bi_collect_defs("", fields, plans, sorted)?
+            let def_exprs: Vec<(DefKind, std.meta.Expr)> = []
+            if def_slots.len() > 0u64 {
+                let x_defs = std.meta.param(mut b, 0)
+                for pair in def_slots {
+                    let (fi, kind) = pair
+                    let fname = fields[fi].name.clone()
+                    def_exprs.push((kind, quote { $x_defs.$(fname) }))
+                }
+            }
+            let map_mode = MapMode.Identity
+            for plan in plans { map_mode = bi_merge_map_mode(map_mode, plan) }
+            let map_body = if map_mode is MapMode.Rebuild {
+                let x_map = std.meta.param(mut b, 0)
+                let inits: Vec<std.meta.FieldInit> = Vec.with_capacity(fields.len())
+                for i in 0..fields.len() {
+                    let fname = fields[i].name.clone()
+                    let val = quote { $x_map.$(fname) }
+                    inits.push(std.meta.FieldInit { name: fname, value: bi_map_value(mut b, s, plans[i], val) })
+                }
+                let target = s.target
+                quote { $target { ..$inits } }
+            } else {
+                bi_direct_map_body(mut b, map_mode)
+            }
+            let map_mut_body = if map_mode is MapMode.Rebuild {
+                let stmts: Vec<std.meta.Expr> = []
+                for i in 0..fields.len() {
+                    if !(plans[i] is FieldPlan.RawPassive) {
+                        let x_place = std.meta.param(mut b, 0)
+                        let place = std.meta.field_expr(mut b, x_place, fields[i].name)
+                        let x_val = std.meta.param(mut b, 0)
+                        let value = std.meta.field_expr(mut b, x_val, fields[i].name)
+                        if bi_map_mut_step(mut b, s, plans[i], place, value) is Option.Some(stmt) {
+                            stmts.push(stmt)
+                        }
+                    }
+                }
+                std.meta.block_stmts(mut b, stmts)
+            } else {
+                std.meta.unit(mut b)
+            }
+            let push_body = bi_visit_struct(mut b, s, VisitKind.Ext, fields, plans, sorted)
+            let defs_body = bi_defs_expr(mut b, s, def_exprs)
+            let reads_body = bi_visit_struct(mut b, s, VisitKind.Read, fields, plans, sorted)
+            let writes_body = bi_visit_struct(mut b, s, VisitKind.Write, fields, plans, sorted)
+            let locals_body = bi_visit_struct(mut b, s, VisitKind.Local, fields, plans, sorted)
+            BiBodies {
+                push: push_body,
+                map: map_body,
+                defs: defs_body,
+                reads: reads_body,
+                writes: writes_body,
+                locals: locals_body,
+                map_mut: map_mut_body,
+            }
+        }
+        _ => fail bi_refuse("", "compiler.BirIds expects a non-linear enum or struct")
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "push_operands", overflow: std.meta.OverflowMode.Default, body: bodies.push },
+        std.meta.ImplFn { name: "map_ids", overflow: std.meta.OverflowMode.Default, body: bodies.map },
+        std.meta.ImplFn { name: "local_defs", overflow: std.meta.OverflowMode.Default, body: bodies.defs },
+        std.meta.ImplFn { name: "push_reads", overflow: std.meta.OverflowMode.Default, body: bodies.reads },
+        std.meta.ImplFn { name: "push_writes", overflow: std.meta.OverflowMode.Default, body: bodies.writes },
+        std.meta.ImplFn { name: "push_locals", overflow: std.meta.OverflowMode.Default, body: bodies.locals },
+        std.meta.ImplFn { name: "map_ids_mut", overflow: std.meta.OverflowMode.Default, body: bodies.map_mut },
+    ])
+}
+
+/// The `compiler.BirIds` deriver; any unclassified or mis-typed field fails with a field-qualified `std.meta.Refused`.
+@budget(max_steps: 36000000)
+pub fn derive_bir_ids(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    bir_ids_plan(s)?
+}

@@ -1,0 +1,873 @@
+/// Lua 5.1 pattern matching engine (`find`, `match`, `gmatch`, `gsub`).
+namespace lua
+
+priv const MAX_CAPTURES: u64 = 32
+priv const MAX_PATTERN_DEPTH: u64 = 200
+
+@derive(Copy, Eq)
+priv enum CaptureState {
+    Unfinished
+    Position
+    Closed(u64)
+}
+
+@derive(Copy, Eq)
+priv struct Capture {
+    pub init: u64
+    pub state: CaptureState
+}
+
+@derive(Copy, Eq)
+priv enum PatMode {
+    FindPlain
+    FindPattern
+    Match
+}
+
+@derive(Copy, Eq)
+priv enum AnchorMode {
+    Unanchored
+    Anchored
+}
+
+@derive(Copy, Eq)
+priv enum EmptyCapture {
+    Omit
+    WholeMatch
+}
+
+@derive(Copy, Eq)
+priv enum CapValue {
+    Span(u64, u64)
+    Pos(u64)
+}
+
+@derive(Copy)
+priv enum GsubReplacement {
+    Text(u32)
+    Number(f64)
+    Table(u32)
+    Function(Val)
+}
+
+priv fn GsubReplacement.from_val(value: Val) -> GsubReplacement fails { LuaErr } {
+    match value {
+        .Str(id) => .Text(id),
+        .Num(number) => .Number(number),
+        .Table(id) => .Table(id),
+        .Closure | .Native => .Function(value),
+        .Nil | .Bool => fail runtime_err("bad argument #3 to 'gsub' (string/function/table expected)"),
+    }
+}
+
+priv struct MatchState {
+    pub level: u64
+    pub depth: u64
+    pub caps: Vec<Capture>
+    pub steps_left: u64
+}
+
+priv fn MatchState.new(steps_left: u64) -> MatchState {
+    MatchState { level: 0, depth: 0, caps: [], steps_left }
+}
+
+priv fn MatchState.tick_n(mut ms: MatchState, n: u64) fails { LuaErr } {
+    if n > ms.steps_left {
+        ms.steps_left = 0
+        fail limit_err("pattern too complex")
+    }
+    ms.steps_left -= n
+}
+
+priv fn MatchState.tick(mut ms: MatchState) fails { LuaErr } {
+    ms.tick_n(1u64)?
+}
+
+priv fn is_ascii_cntrl(b: u8) -> bool {
+    b <= 0x1fu8 || b == 0x7fu8
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 0x21u8 && b <= 0x2fu8)
+        || (b >= 0x3au8 && b <= 0x40u8)
+        || (b >= 0x5bu8 && b <= 0x60u8)
+        || (b >= 0x7bu8 && b <= 0x7eu8)
+}
+
+priv fn match_char_class(c: u8, cl: u8) -> bool {
+    let matched = match std.text.ascii_lower(cl) {
+        'a' => std.text.is_ascii_alpha(c),
+        'c' => is_ascii_cntrl(c),
+        'd' => std.text.is_ascii_digit(c),
+        'l' => std.text.is_ascii_lower(c),
+        'p' => is_ascii_punct(c),
+        's' => is_ascii_space(c),
+        'u' => std.text.is_ascii_upper(c),
+        'w' => std.text.is_ascii_alnum(c),
+        'x' => std.text.is_ascii_hexdigit(c),
+        'z' => c == 0,
+        _ => return cl == c,
+    }
+    if std.text.is_ascii_lower(cl) { matched } else { !matched }
+}
+
+priv fn MatchState.class_end(mut ms: MatchState, pat: [u8], p: u64) -> u64 fails { LuaErr } {
+    let pn: u64 = pat.len()
+    let b: u8 = pat[p]
+    let next: u64 = p + 1
+    if b == '%' {
+        if next >= pn {
+            fail runtime_err("malformed pattern (ends with '%')")
+        }
+        return next + 1
+    }
+    if b == '[' {
+        let i: u64 = next
+        if i < pn && pat[i] == '^' {
+            i += 1
+        }
+        let first: bool = true
+        while i < pn {
+            ms.tick()?
+            if pat[i] == ']' && !first {
+                return i + 1
+            }
+            first = false
+            if pat[i] == '%' {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        fail runtime_err("malformed pattern (missing ']')")
+    }
+    next
+}
+
+priv fn MatchState.match_bracket(
+    mut ms: MatchState,
+    c: u8,
+    pat: [u8],
+    p: u64,
+    ec: u64,
+) -> bool fails { LuaErr } {
+    let sig: bool = true
+    let i: u64 = p + 1
+    if i < ec && pat[i] == '^' {
+        sig = false
+        i += 1
+    }
+    let end: u64 = ec - 1
+    while i < end {
+        ms.tick()?
+        if pat[i] == '%' {
+            i += 1
+            if i < end && match_char_class(c, pat[i]) {
+                return sig
+            }
+            i += 1
+        } else if i + 2 < end && pat[i + 1] == '-' {
+            let lo: u8 = pat[i]
+            let hi: u8 = pat[i + 2]
+            if c >= lo && c <= hi {
+                return sig
+            }
+            i += 3
+        } else {
+            if pat[i] == c {
+                return sig
+            }
+            i += 1
+        }
+    }
+    !sig
+}
+
+priv fn MatchState.single_match(
+    mut ms: MatchState,
+    c: u8,
+    pat: [u8],
+    p: u64,
+    ep: u64,
+) -> bool fails { LuaErr } {
+    let b: u8 = pat[p]
+    if b == '.' {
+        true
+    } else if b == '%' {
+        match_char_class(c, pat[p + 1])
+    } else if b == '[' {
+        ms.match_bracket(c, pat, p, ep)?
+    } else {
+        b == c
+    }
+}
+
+priv fn MatchState.match_balance(
+    mut ms: MatchState,
+    src: [u8],
+    s: u64,
+    pat: [u8],
+    p: u64,
+) -> Option<u64> fails { LuaErr } {
+    if p + 1 >= pat.len() {
+        fail runtime_err("malformed pattern (missing arguments to '%b')")
+    }
+    if s >= src.len() || src[s] != pat[p] {
+        return .None
+    }
+    let b: u8 = pat[p]
+    let e: u8 = pat[p + 1]
+    let cont: u64 = 1
+    let i: u64 = s + 1
+    while i < src.len() {
+        ms.tick()?
+        if src[i] == e {
+            cont -= 1
+            if cont == 0 {
+                return .Some(i + 1)
+            }
+        } else if src[i] == b {
+            cont += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn MatchState.match_capture(
+    mut ms: MatchState,
+    src: [u8],
+    s: u64,
+    l_byte: u8,
+) -> Option<u64> fails { LuaErr } {
+    if l_byte < '1' || l_byte > '9' {
+        fail runtime_err("invalid capture index")
+    }
+    let idx: u64 = (l_byte - '1').to_u64()
+    if idx >= ms.level {
+        fail runtime_err("invalid capture index")
+    }
+    let length = match ms.caps[idx].state {
+        .Closed(capture_length) => capture_length,
+        // Lua 5.1 casts CAP_POSITION (-2) to size_t, so the length check fails the match.
+        .Position => return .None,
+        .Unfinished => fail runtime_err("invalid capture index"),
+    }
+    let cinit: u64 = ms.caps[idx].init
+    if length > src.len() || s > src.len() - length {
+        return .None
+    }
+    ms.tick_n(1 + length / 16)?
+    if std.bytes.eq(src[cinit..(cinit + length)], src[s..(s + length)]) {
+        .Some(s + length)
+    } else {
+        .None
+    }
+}
+
+priv fn MatchState.capture_to_close(ms: MatchState) -> u64 fails { LuaErr } {
+    let i: u64 = ms.level
+    while i > 0 {
+        i -= 1
+        if ms.caps[i].state is .Unfinished {
+            return i
+        }
+    }
+    fail runtime_err("invalid pattern capture")
+}
+
+priv fn MatchState.max_expand(
+    mut ms: MatchState,
+    src: [u8],
+    s: u64,
+    pat: [u8],
+    p: u64,
+    ep: u64,
+) -> Option<u64> fails { LuaErr } {
+    let i: u64 = 0
+    while s + i < src.len() {
+        if !ms.single_match(src[s + i], pat, p, ep)? {
+            break
+        }
+        ms.tick()?
+        i += 1
+    }
+    loop {
+        ms.tick()?
+        // `(` and `)` restore `ms.level` and `ms.caps[l].state` on `.None`; no clone needed.
+        let res: Option<u64> = ms.run_match(src, s + i, pat, ep + 1)?
+        if res is .Some(_) {
+            return res
+        }
+        if i == 0 {
+            return .None
+        }
+        i -= 1
+    }
+}
+
+priv fn MatchState.min_expand(
+    mut ms: MatchState,
+    src: [u8],
+    s: u64,
+    pat: [u8],
+    p: u64,
+    ep: u64,
+) -> Option<u64> fails { LuaErr } {
+    let cur: u64 = s
+    loop {
+        ms.tick()?
+        let res: Option<u64> = ms.run_match(src, cur, pat, ep + 1)?
+        if res is .Some(_) {
+            return res
+        }
+        if cur < src.len() {
+            if ms.single_match(src[cur], pat, p, ep)? {
+                cur += 1
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn MatchState.run_match(
+    mut ms: MatchState,
+    src: [u8],
+    s_in: u64,
+    pat: [u8],
+    p_in: u64,
+) -> Option<u64> fails { LuaErr } {
+    if ms.depth >= MAX_PATTERN_DEPTH {
+        fail runtime_err("pattern too complex")
+    }
+    ms.depth += 1
+    defer ms.depth -= 1
+    let s: u64 = s_in
+    let p: u64 = p_in
+    let pn: u64 = pat.len()
+    loop {
+        ms.tick()?
+        if p >= pn {
+            return .Some(s)
+        }
+        let b: u8 = pat[p]
+        if b == '(' {
+            if ms.level >= MAX_CAPTURES {
+                fail runtime_err("too many captures")
+            }
+            let level: u64 = ms.level
+            let is_pos: bool = p + 1 < pn && pat[p + 1] == ')'
+            let cap_state: CaptureState = if is_pos { .Position } else { .Unfinished }
+            if level < ms.caps.len() {
+                ms.caps[level] = Capture { init: s, state: cap_state }
+            } else {
+                ms.caps.push(Capture { init: s, state: cap_state })
+            }
+            ms.level = level + 1
+            let next_p: u64 = if is_pos { p + 2 } else { p + 1 }
+            let res: Option<u64> = ms.run_match(src, s, pat, next_p)?
+            if res is .None {
+                ms.level -= 1
+            }
+            return res
+        }
+        if b == ')' {
+            let l: u64 = ms.capture_to_close()?
+            ms.caps[l].state = .Closed(s - ms.caps[l].init)
+            let res: Option<u64> = ms.run_match(src, s, pat, p + 1)?
+            if res is .None {
+                ms.caps[l].state = .Unfinished
+            }
+            return res
+        }
+        if b == '$' && p + 1 == pn {
+            return if s == src.len() { .Some(s) } else { .None }
+        }
+        if b == '%' {
+            if p + 1 < pn && pat[p + 1] == 'b' {
+                match ms.match_balance(src, s, pat, p + 2)? {
+                    .Some(ns) => {
+                        s = ns
+                        p += 4
+                        continue
+                    },
+                    .None => return .None,
+                }
+            }
+            if p + 1 < pn && pat[p + 1] == 'f' {
+                if p + 2 >= pn || pat[p + 2] != '[' {
+                    fail runtime_err("missing '[' after '%f' in pattern")
+                }
+                let ep: u64 = ms.class_end(pat, p + 2)?
+                let prev: u8 = if s == 0 { 0u8 } else { src[s - 1] }
+                let curr: u8 = if s < src.len() { src[s] } else { 0u8 }
+                let before_in: bool = ms.match_bracket(prev, pat, p + 2, ep)?
+                if !before_in && ms.match_bracket(curr, pat, p + 2, ep)? {
+                    p = ep
+                    continue
+                }
+                return .None
+            }
+            if p + 1 < pn && pat[p + 1] >= '0' && pat[p + 1] <= '9' {
+                match ms.match_capture(src, s, pat[p + 1])? {
+                    .Some(ns) => {
+                        s = ns
+                        p += 2
+                        continue
+                    },
+                    .None => return .None,
+                }
+            }
+        }
+        // Standard pattern item + optional quantifier.
+        let ep: u64 = ms.class_end(pat, p)?
+        let matched: bool = if s < src.len() { ms.single_match(src[s], pat, p, ep)? } else { false }
+        let q: u8 = if ep < pn { pat[ep] } else { 0u8 }
+        if q == '?' {
+            if matched {
+                let res: Option<u64> = ms.run_match(src, s + 1, pat, ep + 1)?
+                if res is .Some(_) {
+                    return res
+                }
+            }
+            p = ep + 1
+            continue
+        }
+        if q == '*' {
+            return ms.max_expand(src, s, pat, p, ep)?
+        }
+        if q == '+' {
+            if matched {
+                return ms.max_expand(src, s + 1, pat, p, ep)?
+            }
+            return .None
+        }
+        if q == '-' {
+            return ms.min_expand(src, s, pat, p, ep)?
+        }
+        if !matched {
+            return .None
+        }
+        s += 1
+        p = ep
+    }
+    .None
+}
+
+priv fn MatchState.capture_value(
+    ms: MatchState,
+    idx: u64,
+    s: u64,
+    e: u64,
+) -> CapValue fails { LuaErr } {
+    if idx >= ms.level {
+        if idx == 0 {
+            return .Span(s, e)
+        }
+        fail runtime_err("invalid capture index")
+    }
+    let init: u64 = ms.caps[idx].init
+    match ms.caps[idx].state {
+        .Unfinished => fail runtime_err("unfinished capture"),
+        .Position => .Pos(init + 1),
+        .Closed(l) => .Span(init, init + l),
+    }
+}
+
+priv fn intern_span(mut vm: VmState, src_id: u32, s: u64, e: u64) -> Val fails { LuaErr } {
+    let len: u64 = e - s
+    if s == 0 && len == vm.strings[src_id.to_u64()].len() {
+        return .Str(src_id)
+    }
+    budget_check_mem(vm.budget, std.u64.saturating_add(32, len))?
+    budget_charge_byte_steps(mut vm.budget, len)?
+    let bs: Vec<u8> = slice_bytes(vm.strings[src_id.to_u64()], s, e)
+    .Str(intern_vec(mut vm, move bs)?)
+}
+
+priv fn push_one_capture(
+    mut vm: VmState,
+    ms: MatchState,
+    idx: u64,
+    src_id: u32,
+    s: u64,
+    e: u64,
+) -> Val fails { LuaErr } {
+    match ms.capture_value(idx, s, e)? {
+        .Span(cs, ce) => intern_span(mut vm, src_id, cs, ce)?,
+        .Pos(pos) => .Num(pos.to_f64()),
+    }
+}
+
+priv fn collect_captures(
+    mut vm: VmState,
+    ms: MatchState,
+    src_id: u32,
+    s: u64,
+    e: u64,
+    empty: EmptyCapture,
+) -> Vec<Val> fails { LuaErr } {
+    let out: Vec<Val> = []
+    if ms.level == 0 {
+        if empty is .WholeMatch {
+            out.push(intern_span(mut vm, src_id, s, e)?)
+        }
+        return out
+    }
+    for i in 0..ms.level {
+        out.push(push_one_capture(mut vm, ms, i, src_id, s, e)?)
+    }
+    out
+}
+
+priv fn normalize_find_init(len: u64, init_1: i64) -> u64 {
+    let rel: i64 = resolve_rel_pos(init_1, len)
+    let clamped: i64 = if rel < 1 { 1 } else { rel }
+    if clamped > len.to_i64() + 1 {
+        len
+    } else {
+        (clamped - 1).to_u64()
+    }
+}
+
+/// Worst-case linear-time `O(n + m)` plain substring search (KMP) with per-step charging and
+/// preflighted, refunded prefix-table memory.
+priv fn find_plain_kmp(
+    mut vm: VmState,
+    src_id: u32,
+    start: u64,
+    pat_id: u32,
+) -> Option<(u64, u64)> fails { LuaErr } {
+    let sn: u64 = vm.strings[src_id.to_u64()].len()
+    let nn: u64 = vm.strings[pat_id.to_u64()].len()
+    if nn == 0 {
+        return .Some((start, start))
+    }
+    if start > sn || nn > sn - start {
+        return .None
+    }
+    if nn == 1 {
+        let target: u8 = vm.strings[pat_id.to_u64()][0]
+        let i: u64 = start
+        while i < sn {
+            budget_charge_steps(mut vm.budget, 1)?
+            if vm.strings[src_id.to_u64()][i] == target {
+                return .Some((i, i + 1))
+            }
+            i += 1
+        }
+        return .None
+    }
+    if nn > std.u32.MAX.to_u64() {
+        fail limit_err("script exceeded maximum memory limit")
+    }
+    let lps_bytes = std.u64.saturating_mul(nn, 4)
+    budget_charge_mem(mut vm.budget, lps_bytes)?
+    let res: Result<Option<(u64, u64)>, LuaErr> = try {
+        let lps: Vec<u32> = Vec.with_capacity(nn)
+        lps.push(0)
+        let prefix: u64 = 0
+        let k: u64 = 1
+        while k < nn {
+            budget_charge_steps(mut vm.budget, 1)?
+            let cb: u8 = vm.strings[pat_id.to_u64()][k]
+            while prefix > 0 && vm.strings[pat_id.to_u64()][prefix] != cb {
+                budget_charge_steps(mut vm.budget, 1)?
+                prefix = lps[prefix - 1].to_u64()
+            }
+            if vm.strings[pat_id.to_u64()][prefix] == cb {
+                prefix += 1
+            }
+            lps.push(prefix.to_u32())
+            k += 1
+        }
+        let j: u64 = 0
+        let i: u64 = start
+        let found: Option<(u64, u64)> = .None
+        while i < sn {
+            budget_charge_steps(mut vm.budget, 1)?
+            let sb: u8 = vm.strings[src_id.to_u64()][i]
+            while j > 0 && vm.strings[pat_id.to_u64()][j] != sb {
+                budget_charge_steps(mut vm.budget, 1)?
+                j = lps[j - 1].to_u64()
+            }
+            if vm.strings[pat_id.to_u64()][j] == sb {
+                j += 1
+                if j == nn {
+                    found = .Some((i + 1 - nn, i + 1))
+                    break
+                }
+            }
+            i += 1
+        }
+        found
+    }
+    budget_release_mem(mut vm.budget, lps_bytes)
+    res?
+}
+
+priv fn has_pattern_specials(pat: [u8]) -> bool {
+    for i in 0..pat.len() {
+        let b: u8 = pat[i]
+        // Lua 5.1.5 SPECIALS: "^$*+?.([%-" (unmatched ')' and ']' are plain in string.find).
+        if b == '^' || b == '$' || b == '(' || b == '%' || b == '.'
+            || b == '[' || b == '*' || b == '+' || b == '-' || b == '?'
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_pattern(
+    mut vm: VmState,
+    mut ms: MatchState,
+    src_id: u32,
+    pat_id: u32,
+    start: u64,
+    anchor: AnchorMode,
+) -> Option<(u64, u64)> fails { LuaErr } {
+    let sn = vm.strings[src_id.to_u64()].len()
+    let p_start: u64 = if anchor is .Anchored { 1 } else { 0 }
+    let budget = budget_remaining_steps(vm.budget)
+    ms.steps_left = budget
+    let s = start
+    let res: Result<Option<(u64, u64)>, LuaErr> = try {
+        let found: Option<(u64, u64)> = .None
+        while s <= sn {
+            ms.tick()?
+            ms.level = 0
+            ms.depth = 0
+            ms.caps.truncate(0)
+            let src_b: [u8] = vm.strings[src_id.to_u64()]
+            let pat_b: [u8] = vm.strings[pat_id.to_u64()]
+            if ms.run_match(src_b, s, pat_b, p_start)? is .Some(e) {
+                found = .Some((s, e))
+                break
+            }
+            if anchor is .Anchored {
+                break
+            }
+            s += 1
+        }
+        found
+    }
+    budget_commit_steps(mut vm.budget, budget, ms.steps_left)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            vm.error_val = .None
+            fail e
+        },
+    }
+}
+
+priv fn find_or_match(
+    mut vm: VmState,
+    src_id: u32,
+    pat_id: u32,
+    init_1: i64,
+    mode: PatMode,
+) -> Vec<Val> fails { LuaErr } {
+    let sn: u64 = vm.strings[src_id.to_u64()].len()
+    let pn: u64 = vm.strings[pat_id.to_u64()].len()
+    let start: u64 = normalize_find_init(sn, init_1)
+    let is_find: bool = mode != .Match
+    if mode is .FindPlain {
+        match find_plain_kmp(mut vm, src_id, start, pat_id)? {
+            .Some((s, e)) => return [.Num((s + 1).to_f64()), .Num(e.to_f64())],
+            .None => return [.Nil],
+        }
+    }
+    let anchor: AnchorMode = if pn > 0 && vm.strings[pat_id.to_u64()][0] == '^' {
+        .Anchored
+    } else {
+        .Unanchored
+    }
+    let ms = MatchState.new(0)
+    match scan_pattern(mut vm, mut ms, src_id, pat_id, start, anchor)? {
+        .Some((ms_s, ms_e)) => {
+            if is_find {
+                let matched: Vec<Val> = [.Num((ms_s + 1).to_f64()), .Num(ms_e.to_f64())]
+                let caps: Vec<Val> = collect_captures(mut vm, ms, src_id, ms_s, ms_e, .Omit)?
+                for c in move caps {
+                    matched.push(c)
+                }
+                matched
+            } else {
+                collect_captures(mut vm, ms, src_id, ms_s, ms_e, .WholeMatch)?
+            }
+        },
+        .None => [.Nil],
+    }
+}
+
+priv fn gmatch_step(
+    mut vm: VmState,
+    src_id: u32,
+    pat_id: u32,
+    start: u64,
+) -> Option<(u64, Vec<Val>)> fails { LuaErr } {
+    let ms = MatchState.new(0)
+    match scan_pattern(mut vm, mut ms, src_id, pat_id, start, .Unanchored)? {
+        .Some((ms_s, ms_e)) => {
+            let caps: Vec<Val> = collect_captures(mut vm, ms, src_id, ms_s, ms_e, .WholeMatch)?
+            let next_pos: u64 = if ms_e > ms_s { ms_e } else { ms_s + 1 }
+            .Some((next_pos, move caps))
+        },
+        .None => .None,
+    }
+}
+
+priv fn append_repl_str(
+    mut vm: VmState,
+    mut out: OutBuf,
+    ms: MatchState,
+    repl_id: u32,
+    src_id: u32,
+    s: u64,
+    e: u64,
+) fails { LuaErr } {
+    let n: u64 = vm.strings[repl_id.to_u64()].len()
+    let i: u64 = 0
+    while i < n {
+        budget_charge_steps(mut vm.budget, 1)?
+        let rb: u8 = vm.strings[repl_id.to_u64()][i]
+        if rb != '%' {
+            buf_push_byte(mut vm.budget, mut out, rb)?
+            i += 1
+        } else {
+            i += 1
+            if i >= n {
+                fail runtime_err("invalid use of '%' in replacement string")
+            }
+            let c: u8 = vm.strings[repl_id.to_u64()][i]
+            i += 1
+            if c == '0' {
+                buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s..e])?
+            } else if c >= '1' && c <= '9' {
+                let idx: u64 = (c - '1').to_u64()
+                match ms.capture_value(idx, s, e)? {
+                    .Span(cs, ce) => {
+                        buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][cs..ce])?
+                    },
+                    .Pos(pos) => {
+                        let nb: Vec<u8> = format_num_lua(mut vm.budget, pos.to_f64())?
+                        buf_push_bytes(mut vm.budget, mut out, nb)?
+                    },
+                }
+            } else {
+                buf_push_byte(mut vm.budget, mut out, c)?
+            }
+        }
+    }
+}
+
+priv fn append_repl_val(
+    mut vm: VmState,
+    mut out: OutBuf,
+    rv: Val,
+    src_id: u32,
+    s: u64,
+    e: u64,
+) fails { LuaErr } {
+    match rv {
+        .Nil => buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s..e])?,
+        .Bool(b) => {
+            if !b { buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s..e])? }
+            else { fail runtime_err("invalid replacement value (a boolean)") }
+        },
+        .Str(sid) => buf_push_bytes(mut vm.budget, mut out, vm.strings[sid.to_u64()])?,
+        .Num(x) => {
+            let nb: Vec<u8> = format_num_lua(mut vm.budget, x)?
+            buf_push_bytes(mut vm.budget, mut out, nb)?
+        },
+        _ => fail runtime_err("invalid replacement value"),
+    }
+}
+
+priv fn pattern_gsub(
+    mut vm: VmState,
+    src_id: u32,
+    pat_id: u32,
+    repl: Val,
+    max_n: i64,
+) -> (u32, u64) needs { Host } fails { LuaErr } {
+    let replacement = GsubReplacement.from_val(repl)?
+    let limit: u64 = if max_n < 0 { 0 } else { max_n.to_u64() }
+    let sn: u64 = vm.strings[src_id.to_u64()].len()
+    let pn: u64 = vm.strings[pat_id.to_u64()].len()
+    let anchored: bool = pn > 0 && vm.strings[pat_id.to_u64()][0] == '^'
+    let p_start: u64 = if anchored { 1 } else { 0 }
+    let out: OutBuf = buf_new()
+    let s: u64 = 0
+    let count: u64 = 0
+    let ms: MatchState = MatchState.new(0)
+    let run_res: Result<(), LuaErr> = try {
+        while count < limit {
+            budget_charge_steps(mut vm.budget, 1)?
+            let budget: u64 = budget_remaining_steps(vm.budget)
+            ms.level = 0
+            ms.depth = 0
+            ms.caps.truncate(0)
+            ms.steps_left = budget
+            let mres_r: Result<Option<u64>, LuaErr> = try {
+                ms.run_match(vm.strings[src_id.to_u64()], s, vm.strings[pat_id.to_u64()], p_start)?
+            }
+            budget_commit_steps(mut vm.budget, budget, ms.steps_left)
+            let mres: Option<u64> = match mres_r {
+                .Ok(v) => v,
+                .Err(e) => {
+                    vm.error_val = .None
+                    fail e
+                },
+            }
+            let next_s = s
+            if mres is .Some(me) {
+                count += 1
+                match replacement {
+                    .Text(id) => append_repl_str(mut vm, mut out, ms, id, src_id, s, me)?,
+                    .Number(number) => {
+                        let id = intern_vec(mut vm, format_num_lua(mut vm.budget, number)?)?
+                        append_repl_str(mut vm, mut out, ms, id, src_id, s, me)?
+                    },
+                    .Table(id) => {
+                        let key = push_one_capture(mut vm, ms, 0, src_id, s, me)?
+                        let value = get_table(mut vm, .Table(id), key)?
+                        append_repl_val(mut vm, mut out, value, src_id, s, me)?
+                    },
+                    .Function(callee) => {
+                        let arguments = collect_captures(
+                            mut vm, ms, src_id, s, me, .WholeMatch,
+                        )?
+                        let results = call_sync(mut vm, callee, move arguments)?
+                        let value = vals_first(mut vm.budget, move results)
+                        append_repl_val(mut vm, mut out, value, src_id, s, me)?
+                    },
+                }
+                next_s = me
+            }
+            if next_s > s {
+                s = next_s
+            } else if s < sn {
+                buf_push_byte(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s])?
+                s += 1
+            } else {
+                break
+            }
+            if anchored {
+                break
+            }
+        }
+        if s < sn {
+            buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s..sn])?
+        }
+    }
+    budget_release_mem(mut vm.budget, out.charged)
+    run_res?
+    let res_id: u32 = intern_vec(mut vm, out.bytes.into_vec())?
+    (res_id, count)
+}

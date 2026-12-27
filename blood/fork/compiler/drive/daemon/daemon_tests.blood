@@ -1,0 +1,1492 @@
+/// Deterministic tests for `blood daemon` wire framing, endpoint naming, env allowlist, child env
+/// stripping, `.alive` locking, `--stdio` loop, per-request `cwd` switching, non-project refusal,
+/// UDS backlog multi-client loop, idle-exit retirement, and RSS pressure ladder (`b51` PR-2a).
+namespace blood.drive;
+
+priv fn dt_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn dt_tiny_project(root: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    std.os.mkdir_all("$root/sub_a")?
+    std.os.mkdir_all("$root/sub_b")?
+    dt_put("$root/package.blood", "Package { name: \"tiny\" }\n")?
+    dt_put("$root/sub_a/a.blood", "namespace tiny.a;\n\npub fn answer() -> u64 { 42 }\n")?
+    dt_put("$root/sub_b/b.blood", "namespace tiny.b;\n\npub fn other() -> u64 { tiny.a.answer() }\n")?
+}
+
+priv fn dt_recv_reply(fd: i32) -> DaemonReply needs { std.os.Libc } {
+    match daemon_recv_frame(fd, 1000i32, 1000i32, DAEMON_MAX_FRAME_BYTES) {
+        .Data { bytes } => blood.dev.decode<DaemonReply>(bytes.view_of()) ?? DaemonReply.Error { message: "bad" }
+        _ => DaemonReply.Error { message: "missing" }
+    }
+}
+
+test "daemon_wire: endpoint determinism, env allowlist, first-wins, eligibility, and config parsers" {
+    let base_env: Vec<str> = [
+        "PATH=/usr/bin",
+        "BLOOD_DAEMON=1",
+        "BLOOD_STD_STORE=0",
+        "BLOOD_DAEMON_IDLE_MS=60000",
+        "UNRELATED_USER_VAR=hello",
+    ]
+    let d1 = daemon_env_digest(base_env.view_of())
+    assert d1 is .Ok(_)
+    let h1 = d1.ok() ?? ""
+    assert h1.len() == 64u64 && daemon_is_hex_stem(h1[0u64..32u64])
+    assert !daemon_is_hex_stem("../bad")
+
+    // Reordering entries and changing `BLOOD_DAEMON*` / `UNRELATED_*` keeps `env_digest` identical.
+    let reordered: Vec<str> = [
+        "UNRELATED_USER_VAR=world",
+        "BLOOD_STD_STORE=0",
+        "BLOOD_DAEMON=0",
+        "PATH=/usr/bin",
+        "BLOOD_DAEMON_MAX_MB=2048",
+    ]
+    assert daemon_env_digest(reordered.view_of()) == .Ok(h1.clone())
+
+    // Changing compiler-affecting, `GIT_*`, or toolchain vars changes `env_digest` vs `path_only`
+    // (while an unrelated variable matches `path_only`).
+    let path_only = daemon_env_digest(["PATH=/usr/bin"])
+    assert path_only is .Ok(_)
+    assert daemon_env_digest(["PATH=/usr/bin", "UNRELATED=1"]) == path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_STD_STORE=/opt/std"]) != path_only
+    let official = daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=https://example.invalid/blood.git"])
+    assert official is .Ok(_) && official != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=https://a.invalid/blood.git"])
+        != daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=https://b.invalid/blood.git"])
+    let official_abs = daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=/opt/blood-repo"])
+    assert official_abs is .Ok(_) && official_abs != path_only
+    let official_file = daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=file:///opt/blood-repo"])
+    assert official_file is .Ok(_) && official_file != path_only && official_file != official_abs
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO="]) is .Ok(_)
+    // Raw-value check matches `pkg_official_repo_url()`: whitespace-only and space-prefixed
+    // `BLOOD_PKG_OFFICIAL_REPO` values are relative paths, while empty stays accepted (`#12870`).
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=   "])
+        == .Err(.RelativePath { name: "BLOOD_PKG_OFFICIAL_REPO" })
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO= /opt/blood-repo"])
+        == .Err(.RelativePath { name: "BLOOD_PKG_OFFICIAL_REPO" })
+    assert daemon_env_digest(["PATH=/usr/bin", "XDG_CACHE_HOME=/cache"]) != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "TOOLCHAINS=custom"]) != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "GIT_DIR=/repo/.git"]) != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "SOURCE_DATE_EPOCH=1"]) != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "XDG_CONFIG_HOME=/cfg"]) != path_only
+
+
+    // Pin `DAEMON_HASHED_HOST_ENV` against all non-`BLOOD_*` entries of `BUILD_FAST_ENV` and
+    // `BUILD_PRODUCT_ENV_KNOBS` so new compiler/linker cache knobs cannot silently drift.
+    for k in BUILD_FAST_ENV {
+        if !k.starts_with("BLOOD_") { assert daemon_in_slice(DAEMON_HASHED_HOST_ENV, k) }
+    }
+    for k in BUILD_PRODUCT_ENV_KNOBS {
+        if !k.starts_with("BLOOD_") { assert daemon_in_slice(DAEMON_HASHED_HOST_ENV, k) }
+    }
+    // Android NDK/SDK discovery variables partition the daemon's `env_digest`.
+    for k in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        assert daemon_in_slice(DAEMON_HASHED_HOST_ENV, k)
+        let entry = "$k=/opt/android"
+        assert daemon_env_digest(["PATH=/usr/bin", entry]) != path_only
+    }
+
+    // Unknown `BLOOD_*`, loader/DYLD overrides, and relative `BLOOD_STD_STORE` fail closed with
+    // their exact typed reason.
+    let unknown: Vec<str> = ["PATH=/usr/bin", "BLOOD_DAEMON=1", "BLOOD_RT_SCRUB=1"]
+    assert daemon_env_digest(unknown.view_of()) is .Err(.UnknownBloodVar(_))
+    assert daemon_env_digest(unknown.view_of()) == .Err(.UnknownBloodVar("BLOOD_RT_SCRUB"))
+    assert daemon_env_digest(["PATH=/usr/bin", "LD_PRELOAD=/libx.so"]) == .Err(.DisallowedLoader("LD_PRELOAD"))
+    assert daemon_env_digest(["PATH=/usr/bin", "LD_AUDIT=/liba.so"]) == .Err(.DisallowedLoader("LD_AUDIT"))
+    assert daemon_env_digest(["PATH=/usr/bin", "DYLD_INSERT_LIBRARIES=/libx.dylib"])
+        == .Err(.DisallowedLoader("DYLD_INSERT_LIBRARIES"))
+    assert daemon_env_digest(["PATH=/usr/bin", "DYLD_FALLBACK_LIBRARY_PATH=/lib"])
+        == .Err(.DisallowedLoader("DYLD_FALLBACK_LIBRARY_PATH"))
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_STD_STORE=rel/std"])
+        == .Err(.RelativePath { name: "BLOOD_STD_STORE" })
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=rel/blood"])
+        == .Err(.RelativePath { name: "BLOOD_PKG_OFFICIAL_REPO" })
+
+    // First-wins duplicate key semantics matching POSIX `getenv(3)` and `env_snapshot_var`.
+    assert daemon_env_digest(["BLOOD_CC=/a", "BLOOD_CC=/b"]) == daemon_env_digest(["BLOOD_CC=/a"])
+    assert daemon_env_lookup(["CI=1", "CI=0"], "CI") == .Some("1")
+
+    // Child env filter strips `BLOOD_DAEMON*` control keys while preserving all other entries.
+    let filtered = daemon_filter_child_env(base_env.clone())
+    assert filtered.len() == 3u64 && daemon_env_lookup(filtered.view_of(), "BLOOD_DAEMON") is .None
+    assert daemon_env_lookup(filtered.view_of(), "BLOOD_STD_STORE") == .Some("0")
+    let pkg_env: Vec<str> = [
+        "BLOOD_DAEMON=1",
+        "BLOOD_PKG_OFFICIAL_REPO=https://example.invalid/blood.git",
+    ]
+    let pkg_filtered = daemon_filter_child_env(pkg_env)
+    assert pkg_filtered.len() == 1u64
+    assert daemon_env_lookup(pkg_filtered.view_of(), "BLOOD_PKG_OFFICIAL_REPO") == .Some("https://example.invalid/blood.git")
+
+    // Eligibility gates: `BLOOD_DAEMON=1`, no `CI`, not `--frozen`, `check`/`build` only, idle != 0.
+    let check_inv = CliInvocation { db: "/d", branch: "main", format: .Tty, cmd: .Check { names: [] } }
+    if std.os.target_os() <= 1u8 {
+        assert daemon_eligible(check_inv, base_env.view_of()) == .Some(h1.clone())
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=0"]) is .None
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "CI=true"]) is .None
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "CI=1", "CI=0"]) is .None
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "GITHUB_ACTIONS=1"]) is .None
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "BLOOD_DAEMON_IDLE_MS=0"]) is .None
+        assert daemon_eligible(check_inv, unknown.view_of()) is .None
+        assert daemon_eligible(CliInvocation { read_only_store: true, ..check_inv.clone() }, base_env.view_of()) is .None
+        assert daemon_eligible(CliInvocation { frozen: true, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        assert daemon_eligible(CliInvocation { profile: .Text, ..check_inv.clone() }, base_env.view_of()) is .None
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: true, pgo: .Some(.Use { profdata: "/tmp/p.profdata" }) }, ..check_inv.clone() }, base_env.view_of()) is .None
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: false, pgo: .Some(.Off) }, ..check_inv.clone() }, base_env.view_of()) is .None
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: true, emit_ir: true }, ..check_inv.clone() }, base_env.view_of()) is .None
+        assert daemon_eligible(CliInvocation { cmd: .Build { entry: "a.main", out: "/tmp/o", dev: true, pgo: .Some(.Off) }, ..check_inv.clone() }, base_env.view_of()) == .Some(h1.clone())
+        assert daemon_eligible(CliInvocation { cmd: .Show { names: ["a"] }, ..move check_inv }, base_env.view_of()) is .None
+    }
+
+    // Endpoint stem is 32 hex chars, sensitive to every input, and respects `max_len`.
+    let v1 = blood.Hash { a: 1u64, b: 2u64, c: 3u64, d: 4u64 }
+    let v2 = blood.Hash { a: 9u64, b: 2u64, c: 3u64, d: 4u64 }
+    let s1 = daemon_endpoint_stem(501u32, "/db", "main", "exe1", v1, h1)
+    assert s1.len() == 32u64
+    assert s1 != daemon_endpoint_stem(502u32, "/db", "main", "exe1", v1, h1)
+    assert s1 != daemon_endpoint_stem(501u32, "/db2", "main", "exe1", v1, h1)
+    assert s1 != daemon_endpoint_stem(501u32, "/db", "dev", "exe1", v1, h1)
+    assert s1 != daemon_endpoint_stem(501u32, "/db", "main", "exe2", v1, h1)
+    assert s1 != daemon_endpoint_stem(501u32, "/db", "main", "exe1", v2, h1)
+    assert s1 != daemon_endpoint_stem(501u32, "/db", "main", "exe1", v1, "other")
+    assert daemon_endpoint_in("/tmp/bloodd-501", 103u64, 501u32, "/db", "main", "exe1", v1, h1) == .Some("/tmp/bloodd-501/$s1")
+    assert daemon_endpoint_in("/tmp/bloodd-501", 20u64, 501u32, "/db", "main", "exe1", v1, h1) is .None
+    assert daemon_endpoint_in("/tmp/bloodd-501", 0u64, 501u32, "/db", "main", "exe1", v1, h1) is .None
+
+    // Idle, RSS, and initial cache-cap config parsers.
+    assert daemon_parse_idle_ms("") == DAEMON_DEFAULT_IDLE_MS
+    assert daemon_parse_idle_ms("0") == 0i32
+    assert daemon_parse_idle_ms("bogus") == DAEMON_DEFAULT_IDLE_MS
+    assert daemon_parse_idle_ms("250") == 250i32
+    assert daemon_parse_max_rss_bytes("") == DAEMON_DEFAULT_MAX_RSS_BYTES
+    assert daemon_parse_max_rss_bytes("0") == 0u64
+    assert daemon_parse_max_rss_bytes("512") == 512u64 * 1024u64 * 1024u64
+    assert daemon_parse_max_rss_bytes("bad") == DAEMON_DEFAULT_MAX_RSS_BYTES
+    assert daemon_initial_cache_cap_bytes("") == DAEMON_DEFAULT_CACHE_CAP_BYTES
+    assert daemon_initial_cache_cap_bytes("0") == 0u64
+    assert daemon_initial_cache_cap_bytes("32") == 32u64 * 1024u64 * 1024u64
+}
+
+test "daemon_wire: DaemonEnvReject renders exact reason without leaking values" {
+    assert daemon_env_reject_reason(.DisallowedLoader("LD_PRELOAD")) == "disallowed loader variable LD_PRELOAD"
+    assert daemon_env_reject_reason(.DisallowedLoader("DYLD_INSERT_LIBRARIES"))
+        == "disallowed loader variable DYLD_INSERT_LIBRARIES"
+    assert daemon_env_reject_reason(.UnknownBloodVar("BLOOD_UNKNOWN")) == "unknown BLOOD_* variable BLOOD_UNKNOWN"
+    assert daemon_env_reject_reason(.RelativePath { name: "BLOOD_STD_STORE" }) == "relative BLOOD_STD_STORE path"
+    assert daemon_env_reject_reason(.RelativePath { name: "BLOOD_OBJ_CACHE" }) == "relative BLOOD_OBJ_CACHE path"
+    assert daemon_env_reject_reason(.RelativePath { name: "BLOOD_PKG_OFFICIAL_REPO" })
+        == "relative BLOOD_PKG_OFFICIAL_REPO path"
+    assert daemon_env_reject_reason(.RelativePath { name: "BLOOD_DEV_BACKEND" }) == "relative BLOOD_DEV_BACKEND path"
+    assert daemon_env_reject_reason(.InvalidDevBackend) == "invalid BLOOD_DEV_BACKEND value"
+    // Secret-bearing values are never stored in the reason or echoed in its rendered text.
+    let secret = daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_OFFICIAL_REPO=rel/s3cr3t-tok"])
+    assert secret == .Err(.RelativePath { name: "BLOOD_PKG_OFFICIAL_REPO" })
+    let secret_msg = match secret {
+        .Ok(_) => ""
+        .Err(why) => daemon_env_reject_reason(why)
+    }
+    assert secret_msg == "relative BLOOD_PKG_OFFICIAL_REPO path"
+    assert !secret_msg.contains("s3cr3t-tok")
+    let bad_backend = daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=s3cr3t-backend"])
+    assert bad_backend == .Err(.InvalidDevBackend)
+    let backend_msg = match bad_backend {
+        .Ok(_) => ""
+        .Err(why) => daemon_env_reject_reason(why)
+    }
+    assert backend_msg == "invalid BLOOD_DEV_BACKEND value"
+    assert !backend_msg.contains("s3cr3t-backend")
+    let unknown_secret = daemon_env_digest(["PATH=/usr/bin", "BLOOD_SECRET_VAR=s3cr3t-value"])
+    assert unknown_secret == .Err(.UnknownBloodVar("BLOOD_SECRET_VAR"))
+    let unknown_msg = match unknown_secret {
+        .Ok(_) => ""
+        .Err(why) => daemon_env_reject_reason(why)
+    }
+    assert unknown_msg == "unknown BLOOD_* variable BLOOD_SECRET_VAR"
+    assert !unknown_msg.contains("s3cr3t-value")
+}
+
+test "daemon_wire: linker overrides are allowlisted, hashed, and keep command path semantics" {
+    let path_only = daemon_env_digest(["PATH=/usr/bin"])
+    let absolute = daemon_env_digest(["PATH=/usr/bin", "BLOOD_WASM_LD=/opt/llvm/bin/wasm-ld"])
+    assert absolute is .Ok(_) && absolute != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_WASM_LD=/opt/other/bin/wasm-ld"]) != absolute
+    let bare = daemon_env_digest(["PATH=/usr/bin", "BLOOD_WASM_LD=wasm-ld-23"])
+    assert bare is .Ok(_) && bare != path_only && bare != absolute
+
+    // Like the other tool overrides, a relative path is resolved in each request's client cwd.
+    for name in ["BLOOD_CC", "BLOOD_LD", "BLOOD_WASM_LD"] {
+        let relative = daemon_env_digest(["PATH=/usr/bin", "$name=tools/bin/linker"])
+        assert relative is .Ok(_) && relative != path_only
+    }
+    assert daemon_env_digest(["BLOOD_WASM_LD=/opt/first", "BLOOD_WASM_LD=/opt/second"])
+        == daemon_env_digest(["BLOOD_WASM_LD=/opt/first"])
+}
+
+test "daemon_wire: build env knobs are hashed, relative BLOOD_OBJ_CACHE fails closed, and emit retention" {
+    let path_only = daemon_env_digest(["PATH=/usr/bin"])
+    assert path_only is .Ok(_)
+    // `BLOOD_DEV_BACKEND`, `BLOOD_JOBS`, and `BLOOD_OBJ_CACHE` are allowlisted and hashed.
+    let backend = daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=x64"])
+    assert backend is .Ok(_) && backend != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=arm64"]) != backend
+    let jobs = daemon_env_digest(["PATH=/usr/bin", "BLOOD_JOBS=4"])
+    assert jobs is .Ok(_) && jobs != path_only
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_JOBS=8"]) != jobs
+    for raw in ["", "0", "off", "none", "  off  ", "  /tmp/objs  ", "/tmp/objs"] {
+        let d = daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=$raw"])
+        assert d is .Ok(_) && d != path_only
+    }
+    let abs = daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=/tmp/objs"])
+    assert abs is .Ok(_)
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=/tmp/other"]) != abs
+    // Relative `BLOOD_OBJ_CACHE` paths fail closed; disabled spellings are case-sensitive.
+    for raw in ["objs", "./objs", "../objs", "  ../objs  ", "OFF", "None"] {
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=$raw"])
+            == .Err(.RelativePath { name: "BLOOD_OBJ_CACHE" })
+    }
+    // First-wins duplicate keys: a relative duplicate first rejects, an absolute first wins.
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=objs", "BLOOD_OBJ_CACHE=/tmp/objs"])
+        == .Err(.RelativePath { name: "BLOOD_OBJ_CACHE" })
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_OBJ_CACHE=/tmp/objs", "BLOOD_OBJ_CACHE=objs"]) == abs
+    // Daemon emit retention policy derived from RSS pressure stage and max RSS.
+    assert daemon_emit_retention(1024u64, 1u8) is .Release
+    assert daemon_emit_retention(0u64, 0u8) is .Keep
+    assert daemon_emit_retention(1u64, 0u8) is .Release
+    match daemon_emit_retention(1024u64, 0u8) {
+        .KeepUnderRss(limit) => assert limit == 512u64
+        _ => assert false
+    }
+    // Session release decision: Release always drops; Keep never drops; KeepUnderRss fails closed on unknown RSS.
+    assert emit_should_release_session(.Release, .None)
+    assert emit_should_release_session(.Release, .Some(0u64))
+    assert !emit_should_release_session(.Keep, .None)
+    assert !emit_should_release_session(.Keep, .Some(std.u64.MAX))
+    assert !emit_should_release_session(.KeepUnderRss(100u64), .Some(100u64))
+    assert emit_should_release_session(.KeepUnderRss(100u64), .Some(101u64))
+    assert emit_should_release_session(.KeepUnderRss(100u64), .None)
+}
+
+test "daemon_wire: BLOOD_DEV_BACKEND validation accepts known backends and fails closed on typos" {
+    for raw in ["", "llvm", "native", "x64", "arm64", "LLVM", "X64", " ARM64 "] {
+        let d = daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=$raw"])
+        assert d is .Ok(_)
+    }
+    // First-wins duplicate semantics: a valid first entry wins, an invalid first entry fails closed.
+    let x64 = daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=x64"])
+    assert x64 is .Ok(_)
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=x64", "BLOOD_DEV_BACKEND=bogus"]) == x64
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=bogus", "BLOOD_DEV_BACKEND=x64"])
+        == .Err(.InvalidDevBackend)
+    for raw in ["arm", "bogus", "x86", "llvm extra", "arm64,x64"] {
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_DEV_BACKEND=$raw"]) == .Err(.InvalidDevBackend)
+    }
+    // Unknown backends also make the invocation ineligible for daemon routing.
+    let check_inv = CliInvocation { db: "/d", branch: "main", format: .Tty, cmd: .Check { names: [] } }
+    if std.os.target_os() <= 1u8 {
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "BLOOD_DEV_BACKEND=arm"]) is .None
+        assert daemon_eligible(check_inv, ["BLOOD_DAEMON=1", "BLOOD_DEV_BACKEND=ARM64"]) is .Some(_)
+    }
+}
+
+test "daemon_wire: framing roundtrip, poll(0), oversized reject, truncation, EOF, schema, and RSS ladder" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc } {
+        let (a_fd, b_fd) = std.os.unix_pair()?
+        let a = std.os.into_raw(move a_fd)
+        let b = std.os.into_raw(move b_fd)
+        defer {
+            std.sys.close_raw(a)
+            std.sys.close_raw(b)
+        }
+        std.os.fcntl_nonblocking(a, true)?
+        std.os.fcntl_nonblocking(b, true)?
+
+        // `timeout_ms == 0` polls once rather than skipping `poll(2)` when bytes are buffered.
+        assert !daemon_poll_readable(b, 0i32)
+        let req = DaemonRequest { kind: .Run { cwd: "/proj", root: "/proj", default_db: "/db", db_explicit: true, format: 2u8, args: ["check", "--json"] } }
+        let dl: Option<u64> = .Some(blood.dev.deadline_after_ms(1000u64))
+        assert daemon_send_request_until(a, true, req, dl).is_ok()
+        assert daemon_poll_readable(b, 0i32)
+        let got_bytes: Vec<u8> = match daemon_recv_frame(b, 0i32, 1000i32, DAEMON_MAX_FRAME_BYTES) {
+            .Data { bytes } => bytes
+            _ => { assert false; [] }
+        }
+        let decoded = blood.dev.decode<DaemonRequest>(got_bytes.view_of()) ?? DaemonRequest { schema_version: 0u32, kind: .Stop }
+        assert decoded == req
+
+        let reply = DaemonReply.Ran {
+            code: 0,
+            text: "ok",
+            to_stdout: true,
+            warnings: ["warning[native_simulation]"],
+            doc: .Some(.Clean { verb: "clean", subject: "check", time: "12 ms" }),
+            compact_text: .Some("ok: check\n"),
+        }
+        assert daemon_send_reply_until(a, true, reply, dl).is_ok()
+        assert dt_recv_reply(b) == reply
+
+        // Oversized length prefix is rejected without allocating the declared body.
+        let bad_head = std.bytes.Bytes.with_capacity(4u64)
+        bad_head.push_u32_le(1_000_000_000u32)
+        let _ = daemon_write_bytes_until(a, true, bad_head.view_of(), dl)
+        assert daemon_recv_frame(b, 1000i32, 1000i32, 1024u64) is .Failed { .. }
+
+        // Timeout when no bytes are buffered.
+        assert daemon_recv_frame(b, 20i32, 20i32, 1024u64) is .TimedOut
+
+        // Clean EOF when writer closes on a fresh socketpair.
+        let (c_fd, d_fd) = std.os.unix_pair()?
+        let c = std.os.into_raw(move c_fd)
+        let d = std.os.into_raw(move d_fd)
+        defer std.sys.close_raw(d)
+        std.sys.close_raw(c)
+        assert daemon_recv_frame(d, 1000i32, 1000i32, 1024u64) is .Eof
+
+        // Truncated header returns `Failed`, not `Eof`.
+        let (e_fd, f_fd) = std.os.unix_pair()?
+        let e = std.os.into_raw(move e_fd)
+        let f = std.os.into_raw(move f_fd)
+        defer std.sys.close_raw(f)
+        let two: Vec<u8> = [5u8, 0u8]
+        let _ = daemon_write_bytes_until(e, true, two.view_of(), dl)
+        std.sys.close_raw(e)
+        assert daemon_recv_frame(f, 1000i32, 1000i32, 1024u64) is .Failed { .. }
+
+        // Truncated body (EOF after valid 4-byte header) returns `Failed`, not `Eof`.
+        let (g_fd, h_fd) = std.os.unix_pair()?
+        let g = std.os.into_raw(move g_fd)
+        let h = std.os.into_raw(move h_fd)
+        defer std.sys.close_raw(h)
+        let trunc = std.bytes.Bytes.with_capacity(7u64)
+        trunc.push_u32_le(10u32)
+        trunc.push_byte(1u8)
+        trunc.push_byte(2u8)
+        trunc.push_byte(3u8)
+        let _ = daemon_write_bytes_until(g, true, trunc.view_of(), dl)
+        std.sys.close_raw(g)
+        assert daemon_recv_frame(h, 1000i32, 1000i32, 1024u64) is .Failed { .. }
+
+        // `hard_deadline_ns` overrides long `head_timeout_ms` / `body_timeout_ms`.
+        let tight_pipe = provide { std.sys.ProcSys } { blood.dev.open_cloexec_pipe() ?? std.sys.PipePair { read: -1i32, write: -1i32 } }
+        assert tight_pipe.read >= 0i32
+        defer {
+            std.sys.close_raw(tight_pipe.read)
+            std.sys.close_raw(tight_pipe.write)
+        }
+        let past_dl: Option<u64> = .Some(std.rt.monotonic_ns())
+        assert daemon_recv_frame_with(tight_pipe.read, 60_000i32, 60_000i32, past_dl, 1024u64) is .TimedOut
+
+
+        // Schema mismatch, relative `cwd`, and `--frozen` return `Error` without exiting.
+        let id = k2r_identity()?
+        let srv = daemon_server_new(id, 0u64)
+        defer daemon_server_close(mut srv)
+        let (bad_rep, bad_exit) = daemon_handle_request(mut srv, DaemonRequest { schema_version: 99u32, kind: .Status })
+        assert bad_rep is .Error { .. } && !bad_exit
+        let (rel_rep, rel_exit) = daemon_handle_request(mut srv, DaemonRequest { kind: .Run { cwd: "rel", root: "/p", default_db: "/d", db_explicit: false, format: 0u8, args: ["check"] } })
+        assert rel_rep is .Error { .. } && !rel_exit
+        let (frz_rep, frz_exit) = daemon_handle_request(mut srv, DaemonRequest { kind: .Run { cwd: "/p", root: "/p", default_db: "/d", db_explicit: false, format: 0u8, args: ["--read-only-store", "check"] } })
+        assert frz_rep is .Error { .. } && !frz_exit
+
+        // RSS pressure ladder: halve cap -> close resident state -> exit; resets below ceiling.
+        let srv_rss = daemon_server_new(id, 100u64)
+        defer daemon_server_close(mut srv_rss)
+        srv_rss.cache_cap_bytes = DAEMON_DEFAULT_CACHE_CAP_BYTES
+        assert !daemon_apply_rss_pressure(mut srv_rss, 50u64)
+        assert !daemon_apply_rss_pressure(mut srv_rss, 200u64)
+        assert srv_rss.cache_cap_bytes == DAEMON_DEFAULT_CACHE_CAP_BYTES / 2u64 && srv_rss.pressure_stage == 1u8
+        assert !daemon_apply_rss_pressure(mut srv_rss, 50u64) && srv_rss.pressure_stage == 0u8
+        assert !daemon_apply_rss_pressure(mut srv_rss, 200u64) && srv_rss.pressure_stage == 1u8
+        assert !daemon_apply_rss_pressure(mut srv_rss, 200u64) && srv_rss.pressure_stage == 2u8
+        assert daemon_apply_rss_pressure(mut srv_rss, 200u64)
+        // Caps at or below DAEMON_MIN_CACHE_CAP_BYTES (including 0) are never raised under pressure.
+        for small in [0u64, 4u64 * 1024u64 * 1024u64] {
+            srv_rss.pressure_stage = 0u8
+            srv_rss.cache_cap_bytes = small
+            assert !daemon_apply_rss_pressure(mut srv_rss, 200u64)
+            assert srv_rss.cache_cap_bytes == small && srv_rss.pressure_stage == 1u8
+        }
+    }
+}
+
+priv fn dt_check_malformed(mut srv: DaemonServer, raw: [u8], at: u64) needs { std.os.Libc } {
+    let want = "malformed dev packet at $at"
+    let (rep, exit) = daemon_decode_and_handle(mut srv, raw)
+    assert match rep { .Error { message } => message == want, _ => false }
+    assert !exit
+    let decode_reason: str = try {
+        let _ = blood.dev.decode<DaemonRequest>(raw)?; ""
+    } catch {
+        blood.dev.Fallback { reason } => reason
+    }
+    assert decode_reason == want
+}
+
+test "daemon: decode checks schema version before request kind payload" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc } {
+        let id = k2r_identity()?
+        let srv = daemon_server_new(id, 0u64)
+        defer daemon_server_close(mut srv)
+
+        // Valid round-trips succeed through `daemon_decode_and_handle`.
+        let status_raw = blood.dev.encode(DaemonRequest { schema_version: DAEMON_SCHEMA_VERSION, kind: .Status })
+        let (s_rep, s_exit) = daemon_decode_and_handle(mut srv, status_raw.view_of())
+        assert s_rep is .Status { .. } && !s_exit
+        let stop_raw = blood.dev.encode(DaemonRequest { schema_version: DAEMON_SCHEMA_VERSION, kind: .Stop })
+        let (t_rep, t_exit) = daemon_decode_and_handle(mut srv, stop_raw.view_of())
+        assert t_rep is .Stopped && t_exit
+
+        // `u32` packs as canonical unsigned LEB128, not fixed 4-byte little-endian.
+        assert blood.dev.encode(DAEMON_SCHEMA_VERSION).len() == 1u64
+        assert blood.dev.encode(300u32).len() == 2u64
+
+        // Version mismatch wins even when the `DaemonReqKind` payload is absent, invalid, or garbage.
+        let unsupported_versions: Vec<u32> = [0, 1, 2, 3, 4, 5, DAEMON_SCHEMA_VERSION + 1, 99, 128, 300]
+        for version in unsupported_versions {
+            let want = "unsupported daemon schema version $version (expected $DAEMON_SCHEMA_VERSION)"
+            let head: Vec<u8> = blood.dev.encode(version)
+            let (h_rep, h_exit) = daemon_decode_and_handle(mut srv, head.view_of())
+            assert match h_rep { .Error { message } => message == want, _ => false } && !h_exit
+
+            let bad_tag: Vec<u8> = blood.dev.encode(version)
+            bad_tag.push(0x03u8)
+            assert (try blood.dev.decode<DaemonRequest>(bad_tag.view_of())) is .Err { .. }
+            let (b_rep, b_exit) = daemon_decode_and_handle(mut srv, bad_tag.view_of())
+            assert match b_rep { .Error { message } => message == want, _ => false } && !b_exit
+
+            let garbage: Vec<u8> = blood.dev.encode(version)
+            garbage.push(0xFFu8)
+            garbage.push(0xFFu8)
+            garbage.push(0x01u8)
+            assert (try blood.dev.decode<DaemonRequest>(garbage.view_of())) is .Err { .. }
+            let (g_rep, g_exit) = daemon_decode_and_handle(mut srv, garbage.view_of())
+            assert match g_rep { .Error { message } => message == want, _ => false } && !g_exit
+        }
+
+        // Truncated and non-canonical LEB128 headers report the exact `blood.dev.decode` offset.
+        let empty: Vec<u8> = []
+        dt_check_malformed(mut srv, empty.view_of(), 0u64)
+        let trunc_varint: Vec<u8> = [0x80u8]
+        dt_check_malformed(mut srv, trunc_varint.view_of(), 1u64)
+        let noncanonical_varint: Vec<u8> = [0x81u8, 0x00u8]
+        dt_check_malformed(mut srv, noncanonical_varint.view_of(), 0u64)
+
+        // Matching version with an absent, invalid, truncated, or trailing-garbage kind stays malformed.
+        let version_only: Vec<u8> = blood.dev.encode(DAEMON_SCHEMA_VERSION)
+        dt_check_malformed(mut srv, version_only.view_of(), 1u64)
+
+        let bad_kind_tag: Vec<u8> = blood.dev.encode(DAEMON_SCHEMA_VERSION)
+        bad_kind_tag.push(0x03u8)
+        dt_check_malformed(mut srv, bad_kind_tag.view_of(), 1u64)
+
+        let bad_kind_trunc: Vec<u8> = blood.dev.encode(DAEMON_SCHEMA_VERSION)
+        bad_kind_trunc.push(0xFFu8)
+        dt_check_malformed(mut srv, bad_kind_trunc.view_of(), 2u64)
+
+        let valid_status = status_raw.view_of()
+        assert valid_status.len() == 2u64
+        let trailing_valid: Vec<u8> = status_raw.clone()
+        trailing_valid.push(0x00u8)
+        dt_check_malformed(mut srv, trailing_valid.view_of(), valid_status.len())
+
+        // Oversize fails closed before any schema-version inspection, preserving `TooLarge` fields.
+        let over_mismatch: Vec<u8> = blood.dev.encode(300u32)
+        over_mismatch.push(0x00u8)
+        over_mismatch.push(0x00u8)
+        over_mismatch.push(0x00u8)
+        assert over_mismatch.len() == 5u64
+        let mismatch_len: u64 = try {
+            let _ = daemon_decode_request_with(over_mismatch.view_of(), 4u64)?; 0u64
+        } catch {
+            bind.TooLarge { len, limit } => { assert len == over_mismatch.len() && limit == 4u64; len }
+            std.Malformed { .. } => 0u64
+        }
+        assert mismatch_len == over_mismatch.len() && mismatch_len == 5u64
+
+        let over_match: Vec<u8> = status_raw.clone()
+        over_match.push(0x00u8)
+        let match_len: u64 = try {
+            let _ = daemon_decode_request_with(over_match.view_of(), 2u64)?; 0u64
+        } catch {
+            bind.TooLarge { len, limit } => { assert len == over_match.len() && limit == 2u64; len }
+            std.Malformed { .. } => 0u64
+        }
+        assert match_len == over_match.len() && match_len == 3u64
+    }
+}
+
+test "daemon: emit retention keeps resident session across unpressured builds and releases under RSS cap" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-dmn-ret")?
+        defer { std.os.remove_all(dir) ?? () }
+        let project = "$dir/app"
+        std.os.mkdir_all("$project/src")?
+        dt_put("$project/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
+        dt_put("$project/src/app.blood", "namespace app;\nfn main() -> u8 { 0u8 }\n")?
+        let id = k2r_identity()?
+
+        // `max_rss_bytes == 0` selects `.Keep`: both builds reuse the resident `Session`.
+        let keep_srv = daemon_server_new(id.clone(), 0u64)
+        defer daemon_server_close(mut keep_srv)
+        let keep_db = "$dir/keep-db"
+        let keep_out = "$dir/keep-app"
+        let (k1, ke1) = daemon_handle_request(mut keep_srv, DaemonRequest { kind: .Run { cwd: project.clone(), root: project.clone(), default_db: keep_db.clone(), db_explicit: true, format: 0u8, args: ["build", "app.main", "-o", keep_out.clone()] } })
+        assert k1 is .Ran { code: 0u8, doc: .Some(.Build { time, .. }), .. } && time.len() > 0 && !ke1
+        let keep_first = daemon_state_stats(keep_srv.state)
+        assert keep_first.session_hits == 0u64 && keep_first.session_misses == 0u64
+        let (k2, ke2) = daemon_handle_request(mut keep_srv, DaemonRequest { kind: .Run { cwd: project.clone(), root: project.clone(), default_db: keep_db.clone(), db_explicit: true, format: 0u8, args: ["build", "app.main", "-o", "$dir/keep-app2"] } })
+        assert k2 is .Ran { code: 0u8, .. } && !ke2
+        let keep_stats = daemon_state_stats(keep_srv.state)
+        assert keep_stats.session_hits >= 1u64 && keep_stats.session_misses == 0u64
+
+        // `max_rss_bytes == 1` halves to `0` so `daemon_emit_retention` selects `.Release`:
+        // `qv2_artifacts` drops the session and the second build cannot reuse it.
+        let rel_srv = daemon_server_new(id, 1u64)
+        defer daemon_server_close(mut rel_srv)
+        let rel_db = "$dir/rel-db"
+        let (r1, re1) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: project.clone(), root: project.clone(), default_db: rel_db.clone(), db_explicit: true, format: 0u8, args: ["build", "app.main", "-o", "$dir/rel-app"] } })
+        assert r1 is .Ran { code: 0u8, .. } && !re1
+        let (r2, re2) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: project.clone(), root: project.clone(), default_db: rel_db.clone(), db_explicit: true, format: 0u8, args: ["build", "app.main", "-o", "$dir/rel-app2"] } })
+        assert r2 is .Ran { code: 0u8, .. } && !re2
+        let rel_stats = daemon_state_stats(rel_srv.state)
+        assert rel_stats.session_hits == 0u64 && rel_stats.session_misses >= 1u64
+    }
+}
+
+test "daemon: stdio serve, per-request cwd switching, UDS backlog, and idle-exit retirement" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys } {
+        blood.dev_x64.enable_test_host_override()
+        let saved_cwd = blood.drive_core.call_cwd() ?? ""
+        assert saved_cwd.len() > 0u64
+        defer { let _ = daemon_chdir(saved_cwd) }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-dmn")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let empty_dir = "$dir/empty"
+        std.os.mkdir_all(empty_dir)?
+        dt_tiny_project(root)?
+        let id = k2r_identity()?
+        let dl: Option<u64> = .Some(blood.dev.deadline_after_ms(1000u64))
+
+        assert !daemon_validate_endpoint_path("/tmp/not-bloodd/0123456789abcdef0123456789abcdef", 1u64)
+        assert !daemon_validate_endpoint_path("$dir/s", 1u64)
+
+        // 1. Pre-loaded `--stdio` pipe pair: workspace `check` to accept `HEAD`, then relative
+        //    `check`s from `sub_a` and `sub_b` (verifying resident session reuse and per-request
+        //    `cwd` resolution), a non-project refusal (no `.blood` created), `Status`, and `Stop`.
+        let in_pipe = blood.dev.open_cloexec_pipe() ?? std.sys.PipePair { read: -1i32, write: -1i32 }
+        assert in_pipe.read >= 0i32
+        let in_wr = in_pipe.write
+        defer {
+            std.sys.close_raw(in_pipe.read)
+            if in_wr >= 0i32 { std.sys.close_raw(in_wr) }
+        }
+        let out_pipe = blood.dev.open_cloexec_pipe() ?? std.sys.PipePair { read: -1i32, write: -1i32 }
+        assert out_pipe.read >= 0i32
+        defer {
+            std.sys.close_raw(out_pipe.read)
+            std.sys.close_raw(out_pipe.write)
+        }
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Run { cwd: "$root/sub_a", root: root.clone(), default_db: db.clone(), db_explicit: true, format: 0u8, args: ["check"] } }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Run { cwd: "$root/sub_a", root: root.clone(), default_db: db.clone(), db_explicit: true, format: 0u8, args: ["check", "a.blood"] } }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Run { cwd: "$root/sub_b", root: root.clone(), default_db: db.clone(), db_explicit: true, format: 0u8, args: ["check", "b.blood"] } }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Run { cwd: "$root/sub_b", root: root.clone(), default_db: db.clone(), db_explicit: true, format: 0u8, args: ["check", "a.blood"] } }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Run { cwd: empty_dir.clone(), root: empty_dir.clone(), default_db: "$empty_dir/.blood", db_explicit: false, format: 0u8, args: ["check"] } }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Status }, dl).is_ok()
+        assert daemon_send_request_until(in_wr, false, DaemonRequest { kind: .Stop }, dl).is_ok()
+        std.sys.close_raw(in_wr)
+        in_wr = -1i32
+
+        let rc = daemon_serve_stdio(in_pipe.read, out_pipe.write, id, 5_000i32, 0u64)
+        assert rc == 0u8
+        assert blood.drive_core.call_cwd() == .Some(saved_cwd.clone())
+        assert dt_recv_reply(out_pipe.read) is .Ran { code: 0u8, .. }
+        assert dt_recv_reply(out_pipe.read) is .Ran { code: 0u8, .. }
+        assert dt_recv_reply(out_pipe.read) is .Ran { code: 0u8, .. }
+        match dt_recv_reply(out_pipe.read) {
+            .Ran { code, .. } => assert code != 0u8
+            _ => assert false
+        }
+        assert dt_recv_reply(out_pipe.read) is .Ran { code: 2u8, .. }
+        assert (try std.os.lstat("$empty_dir/.blood")).is_err()
+        match dt_recv_reply(out_pipe.read) {
+            .Status { status } => assert status.requests == 5u64 && status.session_hits >= 2u64 && status.slot_count == 1u64
+            _ => assert false
+        }
+        assert dt_recv_reply(out_pipe.read) is .Stopped
+
+        // 2. Deterministic UDS backlog test (16 queued clients: 15 `Status` + 1 `Stop`), ready
+        //    byte delivery, `.alive` lock tracking, and clean `unlink_if_inode` shutdown.
+        let ep = "$dir/s"
+        assert !daemon_is_alive(ep)
+        let alive = std.sys.Fs.open(daemon_alive_path(ep), .ReadWriteCreateNoFollow)?
+        let (alive_lock_res, alive_dup_res) = daemon_lock_and_dup_alive(move alive)
+        alive_lock_res?
+        let .Some(alive_dup_r) = alive_dup_res else { assert false; return }
+        let alive_dup = alive_dup_r?
+        let alive_handed = false
+        defer { if !alive_handed { std.sys.close_raw(alive_dup) } }
+        assert daemon_is_alive(ep)
+        assert !daemon_cleanup_stale_socket(ep, .None)
+
+        let listener = std.os.unix_listen(ep, DAEMON_LISTEN_BACKLOG)?
+        let listener_raw = std.os.into_raw(move listener)
+        let listener_handed = false
+        defer { if !listener_handed { std.sys.close_raw(listener_raw) } }
+        let st = std.os.lstat(ep)?
+        let own_ino = std.sys.stat_ino(st)
+        let ready = blood.dev.open_cloexec_pipe() ?? std.sys.PipePair { read: -1i32, write: -1i32 }
+        assert ready.read >= 0i32
+        let ready_handed = false
+        defer {
+            std.sys.close_raw(ready.read)
+            if !ready_handed { std.sys.close_raw(ready.write) }
+        }
+
+        let clients: Vec<i32> = []
+        defer {
+            for i in 0u64..clients.len() {
+                if clients[i] >= 0i32 { std.sys.close_raw(clients[i]) }
+            }
+        }
+        for i in 0u64..16u64 {
+            let .Some(craw) = daemon_try_connect(ep) else { assert false; break }
+            let req = if i == 15u64 { DaemonRequest { kind: .Stop } } else { DaemonRequest { kind: .Status } }
+            assert daemon_send_request_until(craw, true, req, dl).is_ok()
+            clients.push(craw)
+        }
+        assert clients.len() == 16u64
+
+        alive_handed = true
+        listener_handed = true
+        ready_handed = true
+        let uds_rc = daemon_serve_socket(ep, own_ino, listener_raw, alive_dup, ready.write, id, 5_000i32, 0u64)
+        assert uds_rc == 0u8
+        assert daemon_wait_ready_byte(ready.read, 1000u64)
+
+        let status_ok: u64 = 0u64
+        let stopped_ok: u64 = 0u64
+        for i in 0u64..clients.len() {
+            let craw = clients[i]
+            let rep = dt_recv_reply(craw)
+            if rep is .Status { .. } { status_ok += 1u64 }
+            if rep is .Stopped { stopped_ok += 1u64 }
+            std.sys.close_raw(craw)
+            clients[i] = -1i32
+        }
+        assert status_ok == 15u64 && stopped_ok == 1u64
+        assert !daemon_is_alive(ep)
+        assert (try std.os.lstat(ep)).is_err()
+        assert (try std.os.lstat(daemon_alive_path(ep))).is_ok()
+
+        // 3. Two distinct checkouts both sending relative `.blood/store-main` and `.` must land
+        //    in separate `DaemonState` slots (`slot_count == 2`) with independent `HEAD` files.
+        let p1 = "$dir/p1"
+        let p2 = "$dir/p2"
+        dt_tiny_project(p1)?
+        dt_tiny_project(p2)?
+        let rel_srv = daemon_server_new(id, 0u64)
+        defer daemon_server_close(mut rel_srv)
+        let (r1, e1) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: p1.clone(), root: ".", default_db: ".blood/store-main", db_explicit: true, format: 0, args: ["--db", ".blood/store-main", "check"] } })
+        assert r1 is .Ran { code: 0u8, .. } && !e1
+        let (r2, e2) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: p2.clone(), root: ".", default_db: ".blood/store-main", db_explicit: true, format: 0, args: ["--db", ".blood/store-main", "check"] } })
+        assert r2 is .Ran { code: 0u8, .. } && !e2
+        assert daemon_state_slot_count(rel_srv.state) == 2u64
+        let p1_head_before = std.sys.Fs.read("$p1/.blood/store-main/k2/HEAD")?
+        let p2_head_before = std.sys.Fs.read("$p2/.blood/store-main/k2/HEAD")?
+        dt_put("$p1/sub_a/a.blood", "namespace tiny.a;\n\npub fn answer() -> u64 { 99 }\n")?
+        let (r3, e3) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: p1.clone(), root: ".", default_db: ".blood/store-main", db_explicit: true, format: 0, args: ["--db", ".blood/store-main", "check"] } })
+        assert r3 is .Ran { code: 0u8, .. } && !e3
+        assert daemon_state_slot_count(rel_srv.state) == 2u64
+        assert std.sys.Fs.read("$p1/.blood/store-main/k2/HEAD")? != p1_head_before
+        assert std.sys.Fs.read("$p2/.blood/store-main/k2/HEAD")? == p2_head_before
+
+        // RSS pressure stage 1 calls `release_caches` (keeping retained `Session`s / slots alive),
+        // while stage 2 signals graceful retirement.
+        let rss_srv = daemon_server_new(id.clone(), 0u64)
+        defer daemon_server_close(mut rss_srv)
+        let (rr, re) = daemon_handle_request(mut rss_srv, DaemonRequest { kind: .Run { cwd: p1.clone(), root: ".", default_db: ".blood/store-main", db_explicit: true, format: 0, args: ["--db", ".blood/store-main", "check"] } })
+        assert rr is .Ran { code: 0u8, .. } && !re
+        assert daemon_state_slot_count(rss_srv.state) == 1u64
+        rss_srv.max_rss_bytes = 100u64
+        assert !daemon_apply_rss_pressure(mut rss_srv, 200u64) && rss_srv.pressure_stage == 1u8
+        assert !daemon_apply_rss_pressure(mut rss_srv, 200u64) && rss_srv.pressure_stage == 2u8
+        assert daemon_state_slot_count(rss_srv.state) == 1u64
+        assert daemon_apply_rss_pressure(mut rss_srv, 200u64)
+
+        // EOF before any reply byte is reported as `.Eof` / `.EofBeforeReply` so `daemon_run_via_client`
+        // retries once via `daemon_ensure_and_connect` (and falls back if spawning fails).
+        // Fresh deadline: the shared `dl` from the top of this test can already be spent after the
+        // compile-heavy `daemon_handle_request` checks above.
+        let eof_dl: Option<u64> = .Some(blood.dev.deadline_after_ms(1000u64))
+        let eof_ep = "$dir/eof"
+        let eof_l_raw = std.os.into_raw(std.os.unix_listen(eof_ep, 4i32)?)
+        defer {
+            std.sys.close_raw(eof_l_raw)
+            std.os.unlink_quiet(eof_ep)
+        }
+        let .Some(eof_c) = daemon_try_connect(eof_ep) else { assert false; return }
+        defer std.sys.close_raw(eof_c)
+        let req_bytes = blood.dev.encode(DaemonRequest { kind: .Status })
+        assert daemon_send_frame_until(eof_c, true, req_bytes.view_of(), eof_dl).is_ok()
+        let eof_l_fd: std.os.Fd = std.os.from_raw(eof_l_raw)
+        defer { let _ = std.os.into_raw(move eof_l_fd) }
+        // Undrained close (ECONNRESET on Linux, EOF on Darwin) maps to `.Eof` at byte 0.
+        let eof_accepted = std.os.unix_accept(eof_l_fd)?
+        std.sys.close_raw(std.os.into_raw(move eof_accepted))
+        assert daemon_recv_frame_with(eof_c, 1000i32, 1000i32, .None, 1024u64) is .Eof
+        // Drained close (clean FIN) also maps to `.Eof` at byte 0.
+        let .Some(eof_c2) = daemon_try_connect(eof_ep) else { assert false; return }
+        defer std.sys.close_raw(eof_c2)
+        assert daemon_send_frame_until(eof_c2, true, req_bytes.view_of(), eof_dl).is_ok()
+        let eof_a2_raw = std.os.into_raw(std.os.unix_accept(eof_l_fd)?)
+        let _ = daemon_recv_frame(eof_a2_raw, 1000i32, 1000i32, 1024u64)
+        std.sys.close_raw(eof_a2_raw)
+        assert daemon_recv_frame_with(eof_c2, 1000i32, 1000i32, .None, 1024u64) is .Eof
+
+        // `daemon_resolve_route_root` matches `query_v2_resolve_root_from`: explicit `--db`
+        // pointing at `p2`'s store from `p1` triggers a mismatch warning (returns `.None` to fall
+        // back in-process), while from a manifest-less directory it selects `p2`'s recorded root
+        // (never `cwd`), and an implicit local store inside `p1` resolves to `p1`.
+        let p2_db = "$p2/.blood/store-main"
+        let route_empty_dir = "$dir/route_empty"
+        std.os.mkdir_all(route_empty_dir.clone())?
+        let sys_disk = blood.drive_core.system_disk()
+        let canon_p1 = checkout_dir_key(sys_disk, p1) ?? p1
+        let canon_p2 = checkout_dir_key(sys_disk, p2) ?? p2
+        let canon_empty = checkout_dir_key(sys_disk, route_empty_dir) ?? route_empty_dir
+        let route_saved_cwd = blood.drive_core.call_cwd() ?? "/"
+        {
+            defer { let _ = daemon_chdir(route_saved_cwd) }
+            assert daemon_chdir(canon_p1)
+            let inv_mismatch = parse_args(["--db", p2_db.clone(), "check"], ".blood/store-main", .Compact)?
+            assert daemon_resolve_route_root(mut sys_disk, inv_mismatch) is .None
+            let inv_local = parse_args(["check"], ".blood/store-main", .Compact)?
+            let r_local = daemon_resolve_route_root(mut sys_disk, inv_local) ?? ""
+            assert query_v2_same_root(sys_disk, r_local, canon_p1)
+
+            // `symlink/..` and `missing/..` must not collapse lexically to `cwd` (`b1563`).
+            let p1_db = "$p1/.blood/store-main"
+            std.os.symlink("$p2/sub_a", "$p1/alias")?
+            std.os.symlink("$p2/sub_a", "$route_empty_dir/alias")?
+            dt_put("$p1/regfile", "x")?
+            std.os.mkdir_all("$dir/outside/sub")?
+            std.os.symlink("$dir/outside/sub", "$p1/.blood/link")?
+            assert daemon_resolve_path("") is .None
+            assert daemon_resolve_path(".blood/uncreated") == .Some("$canon_p1/.blood/uncreated")
+            assert daemon_resolve_path("alias/../.blood/store-main") == .Some("$canon_p2/.blood/store-main")
+            assert daemon_resolve_path("missing/../.blood/store-main") is .None
+            assert daemon_resolve_path("regfile/../.blood/store-main") is .None
+            let inv_alias_db = parse_args(["--db", "alias/../.blood/store-main", "check"], ".blood/store-main", .Compact)?
+            assert daemon_resolve_route_root(mut sys_disk, inv_alias_db) is .None
+            let inv_missing_db = parse_args(["--db", "missing/../.blood/store-main", "check"], ".blood/store-main", .Compact)?
+            assert daemon_resolve_route_root(mut sys_disk, inv_missing_db) is .None
+            let self_exe = blood.drive_core.self_image_path() ?? ""
+            assert self_exe.len() > 0u64
+            let ep_p1 = daemon_endpoint_resolve(p1_db, "main", self_exe.clone(), "env")
+            let ep_p2 = daemon_endpoint_resolve(p2_db.clone(), "main", self_exe.clone(), "env")
+            let ep_alias = daemon_endpoint_resolve("alias/../.blood/store-main", "main", self_exe.clone(), "env")
+            assert ep_alias == ep_p2 && ep_alias != ep_p1
+            assert daemon_endpoint_resolve("missing/../.blood/store-main", "main", self_exe.clone(), "env").is_err()
+            assert daemon_endpoint_resolve("regfile/../.blood/store-main", "main", self_exe, "env").is_err()
+
+            // Server runs symlinked-`.blood/` refusal on raw `inv.db` before resolving, rejects
+            // unresolved `missing/..`, and resolves `alias/..` to `p2`'s existing slot.
+            let (r_sym, _) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: canon_p1.clone(), root: canon_p1.clone(), default_db: ".blood/store-main", db_explicit: true, format: 0u8, args: ["--db", ".blood/link/../new", "check"] } })
+            match r_sym {
+                .Ran { code, text, .. } => assert code == 2u8 && text.contains("refusing symlinked .blood/ store")
+                _ => assert false
+            }
+            let (r_miss, _) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: canon_p1.clone(), root: canon_p1.clone(), default_db: ".blood/store-main", db_explicit: true, format: 0u8, args: ["--db", "missing/../.blood/store-main", "check"] } })
+            assert r_miss is .Error { .. }
+            let p1_head_pre = std.sys.Fs.read("$p1/.blood/store-main/k2/HEAD")?
+            dt_put("$p2/sub_a/a.blood", "namespace tiny.a;\n\npub fn answer() -> u64 { 77 }\n")?
+            let (r_alias, _) = daemon_handle_request(mut rel_srv, DaemonRequest { kind: .Run { cwd: canon_p1.clone(), root: canon_p2.clone(), default_db: ".blood/store-main", db_explicit: true, format: 0u8, args: ["--db", "alias/../.blood/store-main", "check"] } })
+            assert r_alias is .Ran { code: 0u8, .. }
+            assert daemon_state_slot_count(rel_srv.state) == 2u64
+            assert std.sys.Fs.read("$p2/.blood/store-main/k2/HEAD")? != p2_head_before
+            assert std.sys.Fs.read("$p1/.blood/store-main/k2/HEAD")? == p1_head_pre
+
+            assert daemon_chdir(canon_empty)
+            let inv_ext = parse_args(["--db", p2_db.clone(), "check"], ".blood/store-main", .Compact)?
+            let r_ext = daemon_resolve_route_root(mut sys_disk, inv_ext) ?? ""
+            assert query_v2_same_root(sys_disk, r_ext, canon_p2)
+            let inv_empty_alias = parse_args(["--db", "alias/../.blood/store-main", "check"], ".blood/store-main", .Compact)?
+            let r_empty_alias = daemon_resolve_route_root(mut sys_disk, inv_empty_alias) ?? ""
+            assert query_v2_same_root(sys_disk, r_empty_alias, canon_p2)
+        }
+
+        // When no listener is accepting on `retry_ep` (`ECONNREFUSED`), `daemon_run_via_client`
+        // fails closed (so CLI falls back in-process) if `exe` cannot be spawned.
+        let retry_ep = "$dir/retry"
+        let retry_l = std.os.unix_listen(retry_ep, 4i32)?
+        let retry_l_raw = std.os.into_raw(move retry_l)
+        std.sys.close_raw(retry_l_raw)
+        assert daemon_run_via_client(retry_ep, "/nonexistent-blood-bin", 5_000, 0, .ReadOnly, DaemonRequest { kind: .Status }, 500).is_err()
+        assert daemon_internal_main([DAEMON_INTERNAL_FLAG, "/tmp/x", "1", "1000", "0"]) == 2
+        assert daemon_internal_main([DAEMON_INTERNAL_FLAG, "/tmp/x", "1", "1000", "0", "bad"]) == 2
+        std.os.unlink_quiet(retry_ep)
+
+        // 4. Idle-exit retirement with 0 clients unlinks the socket and releases `.alive`.
+        let idle_ep = "$dir/i"
+        let i_alive = std.sys.Fs.open(daemon_alive_path(idle_ep), .ReadWriteCreateNoFollow)?
+        let (i_lock_res, i_dup_res) = daemon_lock_and_dup_alive(move i_alive)
+        i_lock_res?
+        let .Some(i_dup_r) = i_dup_res else { assert false; return }
+        let i_dup = i_dup_r?
+        let i_list = std.os.unix_listen(idle_ep, 4i32)?
+        let i_lraw = std.os.into_raw(move i_list)
+        let i_ino = std.sys.stat_ino(std.os.lstat(idle_ep)?)
+        assert daemon_serve_socket(idle_ep, i_ino, i_lraw, i_dup, -1i32, id, 20i32, 0u64) == 0u8
+        assert !daemon_is_alive(idle_ep) && (try std.os.lstat(idle_ep)).is_err()
+    }
+}
+
+test "daemon: status and lifecycle messages attach Scalpel docs on TTY only" {
+    let status = DaemonStatus {
+        pid: 42, uptime_ms: 12_500, requests: 7, slot_count: 2, rss_bytes: 2_097_152,
+        session_hits: 5, session_misses: 2, cache_hits: 9, cache_misses: 1,
+        cache_retained: 3, cache_discarded: 1, cache_evicted: 0,
+    }
+    let status_tty = daemon_render_status(status, .Tty)
+    let status_compact = daemon_render_status(status, .Compact)
+    let status_json = daemon_render_status(status, .Json)
+    assert status_tty.code == 0 && status_compact.code == 0 && status_json.code == 0
+    assert status_tty.text == status_compact.text
+    assert status_compact.doc is .None && status_json.doc is .None
+    let decoded = std.json.decode<DaemonStatusJson>(status_json.text)?
+    assert decoded.ok && decoded.pid == 42 && decoded.uptime_ms == 12_500
+    assert match status_tty.doc {
+        .Some(.Report { title: "daemon", badge: "running", tone: .Ok, sections, .. }) => match sections[0] {
+            .Facts(facts) =>
+                facts[1].value == "12.50 s"
+                    && facts[4].value == "2.0 MiB"
+                    && facts[5].value == "5 hits / 2 misses"
+                    && facts[6].value == "9 hits / 1 miss"
+                    && facts[7].value == "3 retained · 1 discarded · 0 evicted"
+            _ => false
+        }
+        _ => false
+    }
+    let max_uptime_doc = build_daemon_status_doc(DaemonStatus {
+        pid: 1, uptime_ms: std.u64.MAX, requests: 0, slot_count: 0, rss_bytes: 0,
+        session_hits: 0, session_misses: 0, cache_hits: 0, cache_misses: 0,
+        cache_retained: 0, cache_discarded: 0, cache_evicted: 0,
+    })
+    assert match max_uptime_doc {
+        .Report { title: "daemon", sections, .. } => match sections[0] {
+            .Facts(facts) => facts[1].value == "5124095h 35m"
+            _ => false
+        }
+        _ => false
+    }
+    assert daemon_render_msg("started", "/tmp/d.sock", .Tty).doc is .Some(.Clean { verb: "daemon", subject: "started", .. })
+    assert daemon_render_msg("started", "/tmp/d.sock", .Compact).doc is .None
+}
+
+test "daemon_wire: oversized Ran reply strips optional presentation data" {
+    let plain = DaemonReply.Ran {
+        code: 1,
+        text: "error: check failed\n",
+        to_stdout: false,
+        warnings: ["warning[native_simulation]"],
+        doc: .None,
+        compact_text: .None,
+    }
+    let rich = DaemonReply.Ran {
+        code: 1,
+        text: "error: check failed\n",
+        to_stdout: false,
+        warnings: ["warning[native_simulation]"],
+        doc: .Some(.Clean { verb: "failed", subject: "check", extra: "extra presentation payload to exceed the frame cap" }),
+        compact_text: .Some("compact fallback payload that also exceeds the frame cap\n"),
+    }
+    let plain_bytes = blood.dev.encode(plain)
+    let rich_bytes = blood.dev.encode(rich)
+    let cap = plain_bytes.len() + 16
+    assert rich_bytes.len() > cap
+
+    let stripped_bytes = daemon_encode_reply_bounded(rich, cap)
+    assert stripped_bytes.len() == plain_bytes.len()
+    let stripped = blood.dev.decode<DaemonReply>(stripped_bytes.view_of())?
+    assert stripped == plain
+
+    let kept_bytes = daemon_encode_reply_bounded(rich, rich_bytes.len())
+    assert kept_bytes.len() == rich_bytes.len()
+    let kept = blood.dev.decode<DaemonReply>(kept_bytes.view_of())?
+    assert kept == rich
+
+    let too_small = plain_bytes.len() - 1
+    let still_over = daemon_encode_reply_bounded(rich, too_small)
+    assert still_over.len() > too_small
+}
+
+test "daemon_wire: BLOOD_CACHE_DIR rejects invalid values and server enforces workspace store rules" {
+    assert daemon_env_digest(["BLOOD_CACHE_DIR="]).is_ok()
+    assert daemon_env_digest(["BLOOD_CACHE_DIR=/tmp/blood-cache"]).is_ok()
+    for bad in ["BLOOD_CACHE_DIR=rel/cache", "BLOOD_CACHE_DIR=/tmp/../cache", "BLOOD_CACHE_DIR= /tmp/cache", "BLOOD_CACHE_DIR=/tmp/a\nb", "BLOOD_CACHE_DIR=//tmp/cache"] {
+        assert daemon_env_digest([bad.clone()]) is .Err(.InvalidCachePath { name: "BLOOD_CACHE_DIR" })
+    }
+    assert daemon_env_reject_reason(.InvalidCachePath { name: "BLOOD_CACHE_DIR" })
+        == "invalid BLOOD_CACHE_DIR path (${blood.host.INVALID_CACHE_PATH_REASON})"
+
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys } {
+        let dir = std.os.temp_dir(sse_tmp(), "dmn-ws-store")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let ignored_db = "$dir/ignored-db"
+        let cache = "$dir/cache"
+        dt_tiny_project(proj)?
+        let id = k2r_identity()?
+        let srv = daemon_server_new(id, 0)
+        defer daemon_server_close(mut srv)
+
+        // `--slot` combined with `db_explicit` (e.g. BLOOD_DB) is refused with exit 2.
+        let (slot_rep, _) = daemon_handle_request(mut srv, DaemonRequest {
+            kind: .Run { cwd: proj.clone(), root: proj.clone(), default_db: "$dir/ext", db_explicit: true, format: 0, args: ["--slot", "a", "check"] },
+        })
+        assert slot_rep is .Ran { code: 2, .. }
+
+        // `db_explicit` without `--db` in argv (BLOOD_DB) inside the checkout fails with exit 2.
+        let (in_rep, _) = daemon_handle_request(mut srv, DaemonRequest {
+            kind: .Run { cwd: proj.clone(), root: proj.clone(), default_db: "$proj/db", db_explicit: true, format: 0, args: ["check"] },
+        })
+        assert in_rep is .Ran { code: 2, .. }
+
+        // Implicit invocation ignores client `default_db` and resolves under BLOOD_CACHE_DIR.
+        let prev = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_CACHE_DIR") }
+        defer {
+            match prev {
+                .Some(v) => blood.drive_core.host_setenv("BLOOD_CACHE_DIR", v)
+                .None => blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+            }
+        }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+        let (imp_rep, _) = daemon_handle_request(mut srv, DaemonRequest {
+            kind: .Run { cwd: proj.clone(), root: proj.clone(), default_db: ignored_db.clone(), db_explicit: false, format: 0, args: ["check"] },
+        })
+        assert imp_rep is .Ran { code: 0, .. }
+        assert (try std.os.lstat(ignored_db)).is_err()
+        assert !blood.drive_core.has_dot_blood_entry(proj)
+        let ws = blood.drive_core.WorkspaceStore.resolve(proj, .None, .ReadOnly, .Some(cache.clone()))?
+        assert ws.state is .Existing
+
+        // Implicit invocation rejects a mismatched client `root` without creating `proj_a`'s slot.
+        let proj_a = "$dir/proj-a"
+        let proj_b = "$dir/proj-b"
+        dt_tiny_project(proj_a)?
+        dt_tiny_project(proj_b)?
+        let (mis_rep, _) = daemon_handle_request(mut srv, DaemonRequest {
+            kind: .Run { cwd: proj_a.clone(), root: proj_b.clone(), default_db: "", db_explicit: false, format: 0, args: ["check"] },
+        })
+        assert mis_rep is .Error
+        let ws_a = blood.drive_core.WorkspaceStore.resolve(proj_a, .None, .ReadOnly, .Some(cache.clone()))?
+        assert ws_a.state is .Absent && ws_a.store_dir == ""
+
+        // `exec_daemon` status/stop on a project with a mismatched origin reports not running
+        // without resolving the old slot's endpoint.
+        let origin_path = "$cache/v1/ws/${ws.key}/origin"
+        std.os.replace_file(origin_path, b"{mismatched", .RenameOnly)?
+        let ws_mis = blood.drive_core.WorkspaceStore.resolve(proj, .None, .ReadOnly, .Some(cache.clone()))?
+        assert ws_mis.state is .Absent && ws_mis.store_dir == ""
+        let orig_cwd = blood.drive_core.call_cwd() ?? "/"
+        assert daemon_chdir(proj)
+        defer { let _ = daemon_chdir(orig_cwd) }
+        let disk = blood.drive_core.system_disk()
+        let status_inv = parse_args(["daemon", "status"], "", .Compact)?
+        assert cli_resolve_invocation_db(mut disk, status_inv, .ReadOnly, .AbsentEmpty, .Suppress) is .Ok(r) && r.db == ""
+        {
+            // Hide test-runner `BLOOD_*` / loader vars so `exec_daemon` passes `daemon_env_digest`.
+            let saved_env: Vec<(str, str)> = []
+            let live_env = std.sys.inherited_env()
+            for entry in live_env {
+                if daemon_split_env(entry) is .Some((k, v)) {
+                    let blocked = k.starts_with("DYLD_")
+                        || daemon_in_slice(DAEMON_DENIED_LOADER_ENV, k)
+                        || (k.starts_with("BLOOD_") && daemon_blood_env(k) is .Bypass)
+                    if blocked {
+                        saved_env.push((k.clone(), v))
+                        blood.drive_core.host_unsetenv(k)
+                    }
+                }
+            }
+            defer {
+                for i in 0..saved_env.len() {
+                    let (k, v) = saved_env[i]
+                    blood.drive_core.host_setenv(k, v)
+                }
+            }
+            let status_out = exec_daemon(mut disk, .Status, status_inv)
+            if status_out.code != 1 { std.os.write_stderr("status_out: ${status_out.text}\n") }
+            assert status_out.code == 1 && status_out.text.contains(DAEMON_NOT_RUNNING_MSG)
+            let stop_inv = parse_args(["daemon", "stop"], "", .Compact)?
+            let stop_out = exec_daemon(mut disk, .Stop, stop_inv)
+            if stop_out.code != 1 { std.os.write_stderr("stop_out: ${stop_out.text}\n") }
+            assert stop_out.code == 1 && stop_out.text.contains(DAEMON_NOT_RUNNING_MSG)
+        }
+
+        // `BLOOD_CACHE_DIR` inside checkout is rejected even with explicit `--db /outside/db`.
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$proj/in-cache")
+        let ext_db_inv = parse_args(["--db", "$dir/outside-db", "check"], "", .Compact)?
+        assert cli_resolve_invocation_db(mut disk, ext_db_inv, .ReadWrite, .Require, .Suppress) is .Err
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+
+        // `BLOOD_DB=.db` from a manifest-less git worktree root is rejected.
+        let bare_git = "$dir/bare-git"
+        std.os.mkdir_all("$bare_git/.git")?
+        assert daemon_chdir(bare_git)
+        let env_db_inv = parse_args(["check"], ".db", .Compact)?
+        env_db_inv.db_explicit = true
+        assert cli_resolve_invocation_db(mut disk, env_db_inv, .ReadWrite, .Require, .Suppress) is .Err
+
+        // `BLOOD_DB` whose recorded marker root contains `BLOOD_DB` is rejected.
+        let outside_cwd = "$dir/outside-cwd"
+        std.os.mkdir_all(outside_cwd)?
+        let marked_db = "$proj_b/nested-db"
+        std.os.mkdir_all(marked_db)?
+        k2_remember_root(mut disk, marked_db, DRIVE_DEFAULT_BRANCH, proj_b)
+        assert daemon_chdir(outside_cwd)
+        let marked_inv = parse_args(["check"], marked_db, .Compact)?
+        marked_inv.db_explicit = true
+        assert cli_resolve_invocation_db(mut disk, marked_inv, .ReadWrite, .Require, .Suppress) is .Err
+
+        // Explicit `daemon_run_invocation` checks both `root` and `cwd` boundaries for `BLOOD_DB`
+        // and `BLOOD_CACHE_DIR` (format 2 = JSON).
+        let out_root_rep = daemon_run_invocation(mut srv, outside_cwd, proj_a, "$proj_a/db", true, 2, ["check"])
+        assert out_root_rep is .Ran { code: 2, text, .. } && text.contains("cache_inside_checkout")
+
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$proj_a/cache")
+        let out_cache_rep = daemon_run_invocation(mut srv, outside_cwd, proj_a, "", true, 2, ["--db", "$proj_a/db", "check"])
+        assert out_cache_rep is .Ran { code: 2, text, .. } && text.contains("cache_inside_checkout")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+
+        let cross_cwd_rep = daemon_run_invocation(mut srv, proj_a, proj_b, "$proj_a/db", true, 2, ["check"])
+        assert cross_cwd_rep is .Ran { code: 2, text, .. } && text.contains("cache_inside_checkout")
+
+        // `load pkg/b` keeps its own store slot distinct from `load .` (which matches `check`),
+        // and a symlinked member operand shares `pkg/b`'s slot while checking the workspace root.
+        let ws_root = "$dir/ws"
+        let member_b = "$ws_root/pkg/b"
+        std.os.mkdir_all(member_b)?
+        std.sys.Fs.write("$ws_root/workspace.blood", std.bytes.of_str("Workspace { members: [\"pkg/b\"] }\n"))?
+        std.sys.Fs.write("$member_b/package.blood", std.bytes.of_str("Package { name: \"b\", version: \"0.1.0\" }\n"))?
+        assert daemon_chdir(ws_root)
+        let load_b_inv = parse_args(["load", "pkg/b"], "", .Compact)?
+        let load_ws_inv = parse_args(["load", "."], "", .Compact)?
+        let check_ws_inv = parse_args(["check"], "", .Compact)?
+        let .Ok(load_b_db) = cli_resolve_invocation_db(mut disk, load_b_inv, .ReadWrite, .Require, .Suppress) else { assert false; return }
+        let .Ok(load_ws_db) = cli_resolve_invocation_db(mut disk, load_ws_inv, .ReadWrite, .Require, .Suppress) else { assert false; return }
+        let .Ok(check_ws_db) = cli_resolve_invocation_db(mut disk, check_ws_inv, .ReadWrite, .Require, .Suppress) else { assert false; return }
+        assert load_b_db.db != load_ws_db.db
+        assert load_ws_db.db == check_ws_db.db
+
+        let link_b = "$outside_cwd/link-b"
+        std.sys.Fs.symlink(member_b, link_b)?
+        assert daemon_chdir(outside_cwd)
+        let load_link_inv = parse_args(["load", link_b.clone()], "", .Json)?
+        let .Ok(load_link_db) = cli_resolve_invocation_db(mut disk, load_link_inv, .ReadWrite, .Require, .Suppress) else { assert false; return }
+        assert load_link_db.db == load_b_db.db
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$ws_root/cache")
+        let link_refused = cli_resolve_invocation_db(mut disk, load_link_inv, .ReadWrite, .Require, .Suppress)
+        assert link_refused is .Err(refusal) && refusal.code == 2 && refusal.text.contains("cache_inside_checkout")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+
+        // `load pkg/b` checks effective destination dirs and default `XDG_CACHE_HOME` against the
+        // enclosing git-less workspace boundary, not only the member directory.
+        let v1_ws = "$dir/c/v1"
+        let v1_member = "$v1_ws/pkg/b"
+        std.os.mkdir_all(v1_member)?
+        std.sys.Fs.write("$v1_ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"pkg/b\"] }\n"))?
+        std.sys.Fs.write("$v1_member/package.blood", std.bytes.of_str("Package { name: \"b\", version: \"0.1.0\" }\n"))?
+        assert daemon_chdir(v1_ws)
+        let v1_load_inv = parse_args(["load", "pkg/b"], "", .Json)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$dir/c")
+        let v1_rw = cli_resolve_invocation_db(mut disk, v1_load_inv, .ReadWrite, .Require, .Suppress)
+        assert v1_rw is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        let v1_ro = cli_resolve_invocation_db(mut disk, v1_load_inv, .ReadOnly, .Require, .Suppress)
+        assert v1_ro is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        assert (try std.os.lstat("$v1_ws/ws")).is_err()
+        assert (try std.os.lstat("$v1_ws/locks")).is_err()
+        {
+            let prev_xdg = provide { std.sys.SystemEnv } { std.sys.Env.var("XDG_CACHE_HOME") }
+            defer {
+                match prev_xdg {
+                    .Some(v) => blood.drive_core.host_setenv("XDG_CACHE_HOME", v)
+                    .None => blood.drive_core.host_unsetenv("XDG_CACHE_HOME")
+                }
+            }
+            blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+            blood.drive_core.host_setenv("XDG_CACHE_HOME", "$v1_ws/xdg")
+            let v1_xdg = cli_resolve_invocation_db(mut disk, v1_load_inv, .ReadWrite, .Require, .Suppress)
+            assert v1_xdg is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+
+        // A flag-shaped `--profdata` value does not mark `BLOOD_DB` as coming from `--db`.
+        let prof_inv = parse_args(["profile", "--prove", "--profdata", "--db=x", "main"], "$proj/db", .Json)?
+        assert !prof_inv.db_from_flag && !prof_inv.db_explicit
+        prof_inv.db_explicit = true
+        assert daemon_chdir(proj)
+        let prof_res = cli_resolve_invocation_db(mut disk, prof_inv, .ReadWrite, .Require, .Suppress)
+        assert prof_res is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        assert parse_args(["--db", "$proj/db", "check"], "", .Json)?.db_from_flag
+        assert parse_args(["check", "--db=$proj/db"], "", .Json)?.db_from_flag
+    }
+}
+
+test "cli_resolve_invocation_db: BLOOD_OBJ_CACHE rejects in-checkout and invalid paths" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "dmn-obj-cache")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let outside = "$dir/outside"
+        let ext_db = "$dir/ext-db"
+        let cache = "$dir/cache"
+        dt_tiny_project(proj)?
+        std.os.mkdir_all(outside)?
+        std.os.mkdir_all(ext_db)?
+        std.os.mkdir_all("$proj/objs")?
+        let saved_env = bp_save_env(["BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "XDG_CACHE_HOME"])
+        defer bp_restore_env(saved_env)
+        let saved_cwd = blood.drive_core.call_cwd() ?? ""
+        defer { if saved_cwd != "" { let _ = daemon_chdir(saved_cwd) } }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+        let disk = blood.drive_core.system_disk()
+        k2_remember_root(mut disk, ext_db, DRIVE_DEFAULT_BRANCH, proj)
+
+        assert daemon_chdir(proj)
+        let check_inv = parse_args(["check"], "", .Json)?
+        for off in ["", "   ", "0", "off", "none", " off "] {
+            blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", off)
+            assert cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress) is .Ok
+        }
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$proj/objs")
+        let inside = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+        assert inside is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+
+        let alias = "$outside/objs-alias"
+        std.sys.Fs.symlink("$proj/objs", alias)?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", alias)
+        let via_alias = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+        assert via_alias is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "rel/objs")
+        let rel = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+        assert rel is .Err(r) && r.code == 2
+
+        // Invoking from outside the checkout with `--db` still checks the recorded project root.
+        assert daemon_chdir(outside)
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$proj/objs")
+        let out_inv = parse_args(["--db", ext_db.clone(), "check"], "", .Json)?
+        let out_res = cli_resolve_invocation_db(mut disk, out_inv, .ReadOnly, .Require, .Suppress)
+        assert out_res is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "$dir/ok-objs")
+        assert cli_resolve_invocation_db(mut disk, out_inv, .ReadOnly, .Require, .Suppress) is .Ok
+
+        // BLOOD_PKG_CACHE is rejected with exit 2 on a lock-less repo and via `--db` from outside.
+        std.os.mkdir_all("$proj/pkgs")?
+        let pkg_alias = "$outside/pkgs-alias"
+        std.sys.Fs.symlink("$proj/pkgs", pkg_alias)?
+        assert daemon_chdir(proj)
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$proj/pkgs")
+        let pkg_in = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+        assert pkg_in is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", pkg_alias)
+        let pkg_via = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+        assert pkg_via is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        for bad_pkg in ["rel/pkgs", "0", "off", "none"] {
+            blood.drive_core.host_setenv("BLOOD_PKG_CACHE", bad_pkg)
+            let pkg_bad = cli_resolve_invocation_db(mut disk, check_inv, .ReadOnly, .AbsentEmpty, .Suppress)
+            assert pkg_bad is .Err(r) && r.code == 2
+        }
+        assert daemon_chdir(outside)
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$proj/pkgs")
+        let pkg_out = cli_resolve_invocation_db(mut disk, out_inv, .ReadOnly, .Require, .Suppress)
+        assert pkg_out is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        blood.drive_core.host_unsetenv("BLOOD_PKG_CACHE")
+
+        // Default XDG_CACHE_HOME inside the recorded repo is rejected when BLOOD_OBJ_CACHE is unset
+        // and allowed when BLOOD_OBJ_CACHE=0.
+        blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+        blood.drive_core.host_unsetenv("BLOOD_OBJ_CACHE")
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$proj/xdg")
+        let xdg_in = cli_resolve_invocation_db(mut disk, out_inv, .ReadOnly, .Require, .Suppress)
+        assert xdg_in is .Err(r) && r.code == 2 && r.text.contains("cache_inside_checkout")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        assert cli_resolve_invocation_db(mut disk, out_inv, .ReadOnly, .Require, .Suppress) is .Ok
+    }
+}
+
+test "daemon_exe_key follows symlinks and rejects directories and dangling links" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-dmn-ek")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert daemon_exe_key("") is .None
+        assert daemon_exe_key(dir) is .None
+        assert daemon_exe_key("$dir/missing") is .None
+        let target = "$dir/bin-a"
+        std.sys.Fs.write_atomic(target, b"v1")?
+        let .Some(k_file) = daemon_exe_key(target) else { assert false; return }
+        assert k_file.len() == 24 && std.enc.is_lower_hex(k_file)
+        let link = "$dir/bin-link"
+        std.sys.Fs.symlink(target, link)?
+        let .Some(k1) = daemon_exe_key(link) else { assert false; return }
+        assert k1.len() == 24 && std.enc.is_lower_hex(k1) && k1 != k_file
+        std.sys.Fs.write_atomic(target, b"v2-longer")?
+        let .Some(k2) = daemon_exe_key(link) else { assert false; return }
+        assert k2.len() == 24 && std.enc.is_lower_hex(k2) && k2 != k1
+        assert daemon_exe_key(link) == .Some(k2)
+        let dir_link = "$dir/dir-link"
+        std.sys.Fs.symlink(dir, dir_link)?
+        assert daemon_exe_key(dir_link) is .None
+        let dangling = "$dir/dangling"
+        std.sys.Fs.symlink("$dir/missing", dangling)?
+        assert daemon_exe_key(dangling) is .None
+    }
+}
+
+test "daemon server retains store lease while slot is live and releases on RSS eviction and close" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-dmn-lease")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let proj = "$dir/proj"
+        let cache = "$dir/cache"
+        std.os.mkdir(proj, 0o700)?
+        std.os.mkdir(cache, 0o700)?
+        let (ws, lease1) = blood.drive_core.WorkspaceStore.resolve_leased(proj, .None, .ReadWrite, .Some(cache.clone()))?
+        assert lease1 is .Some
+        let probe = std.sys.Fs.open("${ws.store_dir}/${blood.drive_core.PRUNE_LOCK_LEAF}", .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move probe)
+        let srv = daemon_server_new(k2r_identity()?, 100u64)
+        defer daemon_server_close(mut srv)
+        srv.state.slots.insert((ws.store_dir.clone(), "main"), WorktreeSlot {})
+        daemon_sync_store_lease(mut srv, ws.store_dir, move lease1)
+        assert srv.store_leases.len() == 1 && (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err
+        // Stage 1 keeps the slot and lease; stage 2 drops the empty slot and releases the lease.
+        assert !daemon_apply_rss_pressure(mut srv, 200u64) && srv.pressure_stage == 1u8
+        assert srv.store_leases.len() == 1 && (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err
+        assert !daemon_apply_rss_pressure(mut srv, 200u64) && srv.pressure_stage == 2u8
+        assert daemon_state_slot_count(srv.state) == 0 && srv.store_leases.len() == 0
+        std.sys.Fs.lock(probe, .ExclusiveNonBlocking)?
+        std.sys.Fs.lock(probe, .Unlock)?
+        // `daemon_server_close` also releases any retained lease.
+        let (_, lease2) = blood.drive_core.WorkspaceStore.resolve_leased(proj, .None, .ReadWrite, .Some(cache))?
+        srv.state.slots.insert((ws.store_dir.clone(), "main"), WorktreeSlot {})
+        daemon_sync_store_lease(mut srv, ws.store_dir, move lease2)
+        assert srv.store_leases.len() == 1 && (try std.sys.Fs.lock(probe, .ExclusiveNonBlocking)) is .Err
+        daemon_server_close(mut srv)
+        assert srv.store_leases.len() == 0
+        std.sys.Fs.lock(probe, .ExclusiveNonBlocking)?
+    }
+}
+
+test "daemon_wire: toolchain dispatch, disabled BLOOD_STD_STORE, path policies, and unread vars" {
+    let path_only = daemon_env_digest(["PATH=/usr/bin"])
+    let .Ok(base_hex) = path_only else { return assert false }
+
+    // Pre-dispatch toolchain knobs (incl. BLOOD_TOOLCHAIN_ACTIVE=1 from toolchain_dispatch_env)
+    // and BLOOD_SESSION are accepted without changing env_digest, and stay in the child env.
+    let tc_env: Vec<str> = [
+        "PATH=/usr/bin",
+        "BLOOD_DAEMON=1",
+        "BLOOD_TOOLCHAIN=0.0.23",
+        "BLOOD_TOOLCHAIN_ACTIVE=1",
+        "BLOOD_TOOLCHAIN_AUTO=0",
+        "BLOOD_SESSION=s1",
+    ]
+    assert daemon_env_digest(tc_env.view_of()) == .Ok(base_hex.clone())
+    let tc_child = daemon_filter_child_env(tc_env.clone())
+    assert daemon_env_lookup(tc_child.view_of(), "BLOOD_DAEMON") is .None
+    assert daemon_env_lookup(tc_child.view_of(), "BLOOD_TOOLCHAIN_ACTIVE") == .Some("1")
+    if std.os.target_os() <= 1u8 {
+        let check_inv = CliInvocation { db: "/d", branch: "main", format: .Tty, cmd: .Check { names: [] } }
+        assert daemon_eligible(check_inv, tc_env.view_of()) == .Some(base_hex.clone())
+    }
+
+    // BLOOD_STD_STORE accepts every env_value_disabled spelling, matching BLOOD_OBJ_CACHE and
+    // resolve_std_store_with, while still rejecting relative paths.
+    for raw in ["", "0", "off", "none", "  off  ", "  /opt/std  ", "/opt/std"] {
+        let d = daemon_env_digest(["PATH=/usr/bin", "BLOOD_STD_STORE=$raw"])
+        assert d is .Ok(_) && d != .Ok(base_hex.clone())
+    }
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_STD_STORE=OFF"])
+        == .Err(.RelativePath { name: "BLOOD_STD_STORE" })
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_STD_STORE=rel/std"])
+        == .Err(.RelativePath { name: "BLOOD_STD_STORE" })
+
+    // Real operational/build knobs are hashed; path-bearing knobs reject relative values matching
+    // each reader's trimming rule.
+    for entry in [
+        "BLOOD_AGENT=1", "BLOOD_OFFLINE=1", "BLOOD_NO_VERDICT_CACHE=1",
+        "BLOOD_JOBSERVER=off", "BLOOD_JOBSERVER=/tmp/js", "BLOOD_JOBSERVER_SLOTS=4",
+        "BLOOD_DEV_CC=libllvm", "BLOOD_RELEASE_CC=clang", "BLOOD_LTO=thin", "BLOOD_NO_LTO=1",
+        "BLOOD_USE_MOLD=1", "BLOOD_DIRECT_LD=0", "BLOOD_CODESIGN=system", "BLOOD_KEEP_SYMS=1",
+        "BLOOD_TEST_VM=1", "BLOOD_TOOLCHAIN_REPO=example/blood",
+        "BLOOD_LIBLLVM=  /opt/llvm/lib/libLLVM.so  ", "BLOOD_LLVM_BIN=/opt/llvm/bin",
+        "BLOOD_MUSL_SYSROOT=/opt/musl", "BLOOD_IOS_SDK=/opt/iPhoneOS.sdk",
+        "BLOOD_PKG_CACHE=/opt/pkgs", "BLOOD_GIT= /usr/bin/git ", "BLOOD_DEV_PROVISION= /opt/prov ",
+    ] {
+        let d = daemon_env_digest(["PATH=/usr/bin", entry.clone()])
+        assert d is .Ok(_) && d != .Ok(base_hex.clone())
+    }
+    for (name, bad) in [
+        ("BLOOD_LIBLLVM", "rel/libLLVM.so"),
+        ("BLOOD_LLVM_BIN", "bin"),
+        ("BLOOD_MUSL_SYSROOT", "musl"),
+        ("BLOOD_IOS_SDK", "iPhoneOS.sdk"),
+        ("BLOOD_GIT", "git"),
+        ("BLOOD_DEV_PROVISION", "rel/prov"),
+    ] {
+        assert daemon_env_digest(["PATH=/usr/bin", "$name=$bad"]) == .Err(.RelativePath { name: name.clone() })
+    }
+    for bad in [" /opt/pkgs", "off", "/opt/../pkgs"] {
+        assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_PKG_CACHE=$bad"])
+            == .Err(.InvalidCachePath { name: "BLOOD_PKG_CACHE" })
+    }
+
+    // Telemetry/stderr/PGO/side-effect/removed-unread BLOOD_* vars stay bypassed.
+    for name in [
+        "BLOOD_CALLS", "BLOOD_PERF_WARN", "BLOOD_LIBLLVM_TRACE", "BLOOD_QUERY_PROFILE", "BLOOD_TEST_PROFILE",
+        "BLOOD_CACHE_MAX_GB", "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE", "BLOOD_BUDGET_AUDIT", "BLOOD_DEV_STATS",
+        "BLOOD_VERIFY", "BLOOD_VERIFY_INCREMENTAL", "BLOOD_QUERY_V2_COLD", "BLOOD_MACOSX_SDK",
+        "BLOOD_AR", "BLOOD_COLOR", "BLOOD_SYSROOT", "BLOOD_TARGET", "BLOOD_WORKERS",
+    ] {
+        assert daemon_env_digest(["PATH=/usr/bin", "$name=1"]) == .Err(.UnknownBloodVar(name.clone()))
+    }
+    assert daemon_env_digest(["PATH=/usr/bin", "BLOOD_CACHE_MAX_GB=5G"])
+        == .Err(.UnknownBloodVar("BLOOD_CACHE_MAX_GB"))
+
+    // Unread host compiler vars (CC/CFLAGS/LDFLAGS) no longer split daemon sockets.
+    assert daemon_env_digest(["PATH=/usr/bin", "CC=gcc", "CFLAGS=-O3", "LDFLAGS=-s"])
+        == .Ok(base_hex)
+}
+
+test "daemon start and serve refuse an existing store on another branch" {
+    if std.os.target_os() > 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.ProcSys } {
+        let dir = std.os.temp_dir(sse_tmp(), "dmn-branch")?
+        defer { std.os.remove_all(dir) ?? () }
+        let main_db = "$dir/main-db"
+        let feat_db = "$dir/feat-db"
+        let missing_db = "$dir/missing-db"
+        std.os.mkdir_all(main_db)?
+        std.os.mkdir_all(feat_db)?
+        assert qv2_open_writer(k2_store_dir(main_db), blood.query.K2_WRITER, "main") is .Ok
+        assert qv2_open_writer(k2_store_dir(feat_db), blood.query.K2_WRITER, "feat") is .Ok
+
+        // Hide test-runner `BLOOD_*` / loader vars so `exec_daemon` passes `daemon_env_digest`.
+        let saved_env: Vec<(str, str)> = []
+        for entry in std.sys.inherited_env() {
+            if daemon_split_env(entry) is .Some((k, v)) {
+                let blocked = k.starts_with("DYLD_")
+                    || daemon_in_slice(DAEMON_DENIED_LOADER_ENV, k)
+                    || (k.starts_with("BLOOD_") && daemon_blood_env(k) is .Bypass)
+                if blocked {
+                    saved_env.push((k.clone(), v))
+                    blood.drive_core.host_unsetenv(k)
+                }
+            }
+        }
+        defer {
+            for i in 0..saved_env.len() {
+                let (k, v) = saved_env[i]
+                blood.drive_core.host_setenv(k, v)
+            }
+        }
+
+        let clean_env = std.sys.inherited_env()
+        let .Ok(env_digest) = daemon_env_digest(clean_env.view_of()) else { return assert false }
+        let .Some(self_exe) = blood.drive_core.self_image_path() else { return assert false }
+        let .Ok(ep_wrong) = daemon_endpoint_resolve(main_db, "wrong", self_exe, env_digest) else { return assert false }
+        let .Ok(ep_main) = daemon_endpoint_resolve(main_db, "main", self_exe, env_digest) else { return assert false }
+        let .Ok(ep_missing) = daemon_endpoint_resolve(missing_db, "feat", self_exe, env_digest) else { return assert false }
+
+        // Pre-bind listeners so `daemon_ensure_and_connect` never spawns the test binary.
+        let wrong_fd = std.os.into_raw(std.os.unix_listen(ep_wrong, 4)?)
+        defer { std.sys.close_raw(wrong_fd); std.os.unlink_quiet(ep_wrong) }
+        let main_fd = std.os.into_raw(std.os.unix_listen(ep_main, 4)?)
+        defer { std.sys.close_raw(main_fd); std.os.unlink_quiet(ep_main) }
+        let missing_fd = std.os.into_raw(std.os.unix_listen(ep_missing, 4)?)
+        defer { std.sys.close_raw(missing_fd); std.os.unlink_quiet(ep_missing) }
+
+        let alive_lock = std.sys.Fs.open(daemon_alive_path(ep_wrong), .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.lock(alive_lock, .Unlock) ?? (); std.sys.close_quiet(move alive_lock); std.os.unlink_quiet(daemon_alive_path(ep_wrong)) }
+        std.sys.Fs.lock(alive_lock, .ExclusiveNonBlocking)?
+
+        // Hold `LOCK_EX` on `k2/owner` so mismatched and matching checks prove they never lock it.
+        let owner_lock = std.sys.Fs.open("${k2_store_dir(main_db)}/owner", .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.lock(owner_lock, .Unlock) ?? (); std.sys.close_quiet(move owner_lock) }
+        std.sys.Fs.lock(owner_lock, .ExclusiveNonBlocking)?
+
+        let disk = blood.drive_core.system_disk()
+        let want = "this store belongs to another branch"
+        let wrong_out = exec_daemon(mut disk, .Start, parse_args(["--db", main_db.clone(), "daemon", "start", "--store-branch", "wrong"], "", .Compact)?)
+        assert wrong_out.code == 2 && wrong_out.text == "error: $want\n"
+        assert !daemon_poll_now(wrong_fd, std.os.POLLIN)
+
+        let wrong_json = exec_daemon(mut disk, .Start, parse_args(["--db", main_db.clone(), "daemon", "start", "--store-branch", "wrong", "--json"], "", .Compact)?)
+        let parsed = std.json.decode<DaemonMsgJson>(wrong_json.text.trim())?
+        assert wrong_json.code == 2 && !parsed.ok && parsed.error == want
+
+        let serve_out = exec_daemon(mut disk, .Serve { stdio: false }, parse_args(["--db", main_db.clone(), "daemon", "serve", "--store-branch", "wrong"], "", .Compact)?)
+        assert serve_out.code == 2 && serve_out.text == "error: $want\n"
+
+        let default_out = exec_daemon(mut disk, .Start, parse_args(["--db", feat_db.clone(), "daemon", "start"], "", .Compact)?)
+        assert default_out.code == 2 && default_out.text == "error: $want\n"
+
+        // Matching branch and uninitialized store proceed without creating `k2/`.
+        let match_out = exec_daemon(mut disk, .Start, parse_args(["--db", main_db, "daemon", "start", "--store-branch", "main"], "", .Compact)?)
+        assert match_out.code == 0 && match_out.text == "daemon started\n"
+        let missing_out = exec_daemon(mut disk, .Start, parse_args(["--db", missing_db.clone(), "daemon", "start", "--store-branch", "feat"], "", .Compact)?)
+        assert missing_out.code == 0 && missing_out.text == "daemon started\n"
+        assert !std.sys.Fs.exists(k2_store_dir(missing_db))?
+
+        // Corrupt `k2/HEAD` fails closed with exit 2 instead of spawning a daemon.
+        let corrupt_db = "$dir/corrupt-db"
+        std.os.mkdir_all(k2_store_dir(corrupt_db))?
+        dt_put("${k2_store_dir(corrupt_db)}/HEAD", "not-a-head")?
+        let corrupt_out = exec_daemon(mut disk, .Start, parse_args(["--db", corrupt_db, "daemon", "start"], "", .Compact)?)
+        assert corrupt_out.code == 2 && corrupt_out.text.contains("cannot be opened")
+
+        // Non-directory `--db` and `<db>/k2` fail closed with exit 2 without connecting or serving.
+        let file_db = "$dir/file-db"
+        dt_put(file_db, "not-a-dir")?
+        let file_k2_db = "$dir/file-k2-db"
+        std.os.mkdir_all(file_k2_db)?
+        dt_put(k2_store_dir(file_k2_db), "not-a-dir")?
+        for bad_db in [file_db, file_k2_db] {
+            let .Ok(ep_bad) = daemon_endpoint_resolve(bad_db, "main", self_exe, env_digest) else { return assert false }
+            let bad_fd = std.os.into_raw(std.os.unix_listen(ep_bad, 4)?)
+            defer { std.sys.close_raw(bad_fd); std.os.unlink_quiet(ep_bad) }
+            let bad_alive = std.sys.Fs.open(daemon_alive_path(ep_bad), .ReadWriteCreateNoFollow)?
+            defer { std.sys.Fs.lock(bad_alive, .Unlock) ?? (); std.sys.close_quiet(move bad_alive); std.os.unlink_quiet(daemon_alive_path(ep_bad)) }
+            std.sys.Fs.lock(bad_alive, .ExclusiveNonBlocking)?
+
+            let start_out = exec_daemon(mut disk, .Start, parse_args(["--db", bad_db.clone(), "daemon", "start"], "", .Compact)?)
+            assert start_out.code == 2 && start_out.text.contains("cannot be opened")
+            assert !daemon_poll_now(bad_fd, std.os.POLLIN)
+
+            let bad_serve = exec_daemon(mut disk, .Serve { stdio: false }, parse_args(["--db", bad_db.clone(), "daemon", "serve"], "", .Compact)?)
+            assert bad_serve.code == 2 && bad_serve.text.contains("cannot be opened")
+            assert !daemon_poll_now(bad_fd, std.os.POLLIN)
+        }
+
+        // `status` and `stop` stay reachable on a mismatched branch.
+        let status_out = exec_daemon(mut disk, .Status, parse_args(["--db", feat_db.clone(), "daemon", "status"], "", .Compact)?)
+        assert status_out.code == 1 && status_out.text.contains(DAEMON_NOT_RUNNING_MSG)
+        let stop_out = exec_daemon(mut disk, .Stop, parse_args(["--db", feat_db, "daemon", "stop"], "", .Compact)?)
+        assert stop_out.code == 1 && stop_out.text.contains(DAEMON_NOT_RUNNING_MSG)
+    }
+}

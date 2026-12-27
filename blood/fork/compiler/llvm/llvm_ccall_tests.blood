@@ -1,0 +1,1876 @@
+/// A C call site's string temporaries (`ffi/ccall.blood`): the copy that NUL-terminates a Blood `str` for
+/// C. An empty string's data pointer may be null, so the `nonnull` `llvm.memcpy` is behind a
+/// zero-length guard rather than asserting a pointer that C never handed over.
+namespace compiler;
+
+test "an empty C string skips its copy instead of claiming nonnull on a null source" {
+    let s = CSite { types: Vec.new(), operands: Vec.new(), guards: [CGuard.StringTemp { index: 0 }], strings: [CStringTemp { id: 0, ptr: "%src", len: "%len", kind: CStrKind.StackOrHeap { stk: "%stack" } }], copies: Vec.new() }
+    let out: str = ""
+    let fe = plain_frame()
+    c_string_guards(mut out, mut fe, s, "nul_fail")
+    assert out.contains("%cscz_0 = icmp ne i64 %len, 0")
+    assert out.contains("br i1 %cscz_0, label %cscp_0, label %cscpd_0")
+    assert out.contains("cscp_0:\n  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 1 %cstrbuf_0, ptr nonnull align 1 %src, i64 %len, i1 false)\n  br label %cscpd_0\ncscpd_0:\n")
+}
+
+/// Each C string temporary kind stages and releases its own way: an argv list is copied by
+/// `__blood_argv_copy` and freed, never touching the arena watermark; a `str` outside the arena
+/// spills to `malloc` and is freed; a `str` in an arena function spills to the arena and has
+/// its watermark restored, never freed.
+test "an argv C string frees its copy, a heap one frees its spill, and an arena one restores the watermark" {
+    let s = CSite { types: Vec.new(), operands: Vec.new(), guards: [CGuard.StringTemp { index: 0 }, CGuard.StringTemp { index: 1 }, CGuard.StringTemp { index: 2 }], strings: [
+        CStringTemp { id: 1, ptr: "%av", len: "%an", kind: CStrKind.Argv },
+        CStringTemp { id: 2, ptr: "%hs", len: "%hn", kind: CStrKind.StackOrHeap { stk: "%hstk" } },
+        CStringTemp { id: 3, ptr: "%rs", len: "%rn", kind: CStrKind.StackOrArena { stk: "%rstk", alloc_sym: "@arena_probe" } },
+    ], copies: Vec.new() }
+    let out: str = ""
+    let fe = plain_frame()
+    c_string_guards(mut out, mut fe, s, "nul_fail")
+    assert c_free_strings(mut out, mut fe, s) == "csfd_1"
+    assert out.contains("%cargv_valid_1 = call i1 @__blood_argv_valid(ptr %av, i64 %an)") && out.contains("%cstrbuf_1 = call ptr @__blood_argv_copy(ptr %av, i64 %an)")
+    assert out.contains("call void @free(ptr %cstrhp_1)") && !out.contains("%cswmsv_1") && !out.contains("%csovf_1") && !out.contains("%csnz_1")
+    assert out.contains("%csnz_2 = icmp eq i64 %hn, 0") && out.contains("%cstrbuf_2 = phi ptr [ %hstk, %csstk_2 ]") && out.contains("%cshm_2 = call noalias ptr @malloc(i64 %cscap_2)")
+    assert out.contains("call void @free(ptr %cstrhp_2)") && !out.contains("%cswmsv_2")
+    assert out.contains("%cstrbuf_3 = phi ptr [ %rstk, %csstk_3 ]") && out.contains("%csa_3 = call fastcc i64 @arena_probe(i64 %cswm_3, i64 %cscap_3, i64 1, i1 false, i64 %rtsite_")
+    assert out.contains("store i64 %cswmsv_3, ptr %__tls.__blood_arena_wm.") && !out.contains("%cstrhp_3") && !out.contains("%cshm_3 = call noalias ptr @malloc")
+}
+
+/// A callback taking one `u64` and capturing a `str` by move, a `[u64]` slice and a `u64`.
+pub fn cb_capture_fn() -> BirFunction {
+    BirFunction { def: 0, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None, params: [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }, BirParam { name: "s", slot: 1, ty: 2, convention: ParamConvention.Move }, BirParam { name: "v", slot: 2, ty: 3, convention: ParamConvention.Read }, BirParam { name: "n", slot: 3, ty: 1, convention: ParamConvention.Read }], return_type: 0, slots: [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "s", ty: 2, kind: BirSlotKind.ParamValue }, BirSlot { id: 2, name: "v", ty: 3, kind: BirSlotKind.ParamValue }, BirSlot { id: 3, name: "n", ty: 1, kind: BirSlotKind.ParamValue }], reg_types: [], blocks: [BirBlock { id: 0, label: "entry", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None }], uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [] }
+}
+
+test "a callback env is one cell pointer per capture, whatever the capture's size" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Str, ty_slice(1)]
+    let f = cb_capture_fn()
+    let memo = emit_memo(m)
+    let abi = for_function(m, mut memo.abi, f)
+    let cb = CCallback { params: [CParam.Int { scalar: BirScalar.U64 }], ret: CRet.Void, target: Option<u32>.None, captures: 3 }
+    let (env_ty, _, words, _, _): (str, u64, u64, str, u64) = cb_env_layout(m, mut memo, f, abi, cb)
+    assert words == 3
+    assert env_ty == "[3 x ptr]"
+}
+
+/// Every closure env reads a capture from the cell its slot points at, one way: a scalar is loaded
+/// from the cell (never the cell's address taken for the value), a slice is split, and a moved
+/// str is loaded whole.
+test "a closure env capture is read back from its cell by the closure's parameter ABI" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Str, ty_slice(1)]
+    let f = cb_capture_fn()
+    let memo = abi_memo(m)
+    let abi = for_function(m, mut memo, f)
+    let out: str = ""
+    let args: Vec<str> = Vec.new()
+    env_capture_arg(mut out, m, mut memo, abi.params[3], 1, 1, "%cw2", "%cv2", "%cvw2", mut args)
+    assert out.contains("  %cv2 = load i64, ptr %cw2, align 8\n")
+    assert args[0] == "i64 %cv2"
+    env_capture_arg(mut out, m, mut memo, abi.params[2], 3, 3, "%cw1", "%cv1", "%cvw1", mut args)
+    assert out.contains("  %cv1 = load { ptr, i64 }, ptr %cw1, align 8\n")
+    assert args[1] == "ptr %cv1.p" && args[2] == "i64 %cv1.l"
+    env_capture_arg(mut out, m, mut memo, abi.params[1], 2, 2, "%cw0", "%cv0", "%cvw0", mut args)
+    assert args.len() == 4 && out.contains(", ptr %cw0, align 8\n")
+}
+
+/// `fp(a, b) -> i64` through `@indirect`: registers r1 (`u64`), r2 and r3 (`i64`) in, r0 out.
+priv fn indirect_ctx() -> (FnCtx, FnEmitter, EmitMemo, BirModule, CSignature) {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Scalar { scalar: BirScalar.I64 }]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 2
+    f.reg_types = [2, 1, 2, 2]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [flags, flags, flags, flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.regs = ["%r0", "%r1", "%r2", "%r3"]
+    let i64 = CParam.Int { scalar: BirScalar.I64 }
+    let sig = CSignature { symbol: "indirect:mix", kind: FfiKind.Indirect, params: [CParam.Int { scalar: BirScalar.U64 }, i64, i64], ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    (c, fe, memo, m, sig)
+}
+
+test "an @indirect C call goes through its u64 first argument, traps on 0, declares nothing, and runs under clang" {
+    let (c, fe, memo, m, sig): (FnCtx, FnEmitter, EmitMemo, BirModule, CSignature) = indirect_ctx()
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [BirCallArg.ByValue { reg: r, convention: ParamConvention.Read } for r: u32 in 1..4])?
+    assert body.contains("inttoptr i64 %r1 to ptr") && body.contains("icmp eq i64 %r1, 0") && body.contains("@__blood_trap_assertion_failed")
+    assert body.contains("call i64 (i64, i64) %cfp_") && !body.contains("@indirect") && !body.contains("@mix")
+    let decls: Vec<EmitRow> = []
+    collect_ccall_decls(m, mut memo, c.target, sig, mut decls)?
+    assert decls.len() == 0
+    let ir = "source_filename = \"indirect_probe\"\n${fe_blame_sym(fe)} = private constant [2 x i8] c\"f\\00\"\n"
+    for t in fe.traps.sites { ir.push(t.text) }
+    ir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+    ir.push("define i64 @blood_probe_indirect(i64 %r1, i64 %r2, i64 %r3) #0 {\nentry:\n${body}  ret i64 %r0\n}\n\n${UNIT_ATTRS}")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-ffi-indirect")?
+        shard_test_write("$dir/ind.ll", ir)?
+        let h = "#include <stdint.h>\n#include <dlfcn.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
+        h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
+        h.push("extern int64_t blood_probe_indirect(uint64_t fp, int64_t a, int64_t b);\n")
+        h.push("int64_t mix(int64_t a, int64_t b) { return a * 1000 + b; }\n")
+        h.push("int main(void) {\n  uint64_t fp = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT, \"mix\");\n  if (!fp) return 3;\n")
+        h.push("  if (blood_probe_indirect(fp, -7, 123) != -6877 || blood_probe_indirect(fp, 1LL << 40, -1) != (1LL << 40) * 1000 - 1) return 1;\n")
+        h.push("  pid_t p = fork(); if (!p) { (void)blood_probe_indirect(0, 1, 2); _exit(0); }\n")
+        h.push("  int st = 0; waitpid(p, &st, 0);\n  return WIFEXITED(st) && WEXITSTATUS(st) == 42 ? 0 : 2;\n}\n")
+        shard_test_write("$dir/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -std=gnu11 -Wall -Wextra -Werror -Wno-override-module -O2 -rdynamic \"$$1/h.c\" \"$$1/ind.ll\" -o \"$$1/run\" -ldl && \"$$1/run\" && echo OK", "sh", dir.clone()])?
+        assert out.contains("OK")
+    } }
+}
+
+test "wasm32 @indirect C call rejects zero and addresses above u32::MAX" {
+    let args = [BirCallArg.ByValue { reg: r, convention: ParamConvention.Read } for r: u32 in 1..4]
+    let (c32, fe32, _, m32, sig32) = indirect_ctx()
+    let memo32 = emit_memo_for(m32, LlvmTarget.Wasm32Unknown)
+    c32.target = LlvmTarget.Wasm32Unknown
+    fe32.ptr_width = PtrWidth.B32
+    let b32 = ""
+    c_call(mut b32, mut fe32, c32, m32, mut memo32, 0, Option.None, sig32, args)?
+    let z_at = b32.find("%hoz_0 = icmp eq i64 %r1, 0")?
+    let hi_at = b32.find("%hohi_0 = icmp ugt i64 %r1, 4294967295")?
+    let bad_at = b32.find("%hobad_0 = or i1 %hoz_0, %hohi_0")?
+    let br_at = b32.find("br i1 %hobad_0, label %chbad_0, label %chokg_0")?
+    let trap_at = b32.find("@__blood_trap_assertion_failed")?
+    let call_at = b32.find("call i64 (i64, i64) %cfp_0")?
+    assert z_at < hi_at && hi_at < bad_at && bad_at < br_at && br_at < trap_at && trap_at < call_at
+    assert b32.contains("%cfp_0 = inttoptr i64 %r1 to ptr")
+
+    let (c64, fe64, memo64, m64, sig64) = indirect_ctx()
+    let b64 = ""
+    c_call(mut b64, mut fe64, c64, m64, mut memo64, 0, Option.None, sig64, args)?
+    assert b64.contains("%hobad_0 = icmp eq i64 %r1, 0") && !b64.contains("4294967295")
+}
+
+/// `Result<Rec, Msg>` (def 1) around a 16-byte record C returns: a fallible callback's `Ok` moves the
+/// record C wrote at byte 0 into the payload instead of zeroing it, and its `Err` replaces it whole.
+test "a fallible callback on a C call returning a record keeps the record in Ok and returns Err whole, under clang -O2" {
+    let m = empty_module()
+    m.refs = [tlayout(0x601), tlayout(0x602), tlayout(0x603)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 2 }, BirTypeNode.Enum { def: 1 }]
+    m.structs = [BirStructDef { def: 0, fields: fields([("x", 1u32), ("y", 1u32)]), field_ranges: no_ranges() }, BirStructDef { def: 2, fields: fields([("code", 1u32)]), field_ranges: no_ranges() }]
+    m.struct_order = [0, 2]
+    m.enums = [BirEnumDef { def: 1, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 3u32)]), no_ranges())], group: [] }]
+    m.enum_order = [1]
+    let memo = emit_memo(m)
+    let fe = plain_frame()
+    let body: str = ""
+    c_propagate_cb_fail(mut body, mut fe, m, mut memo, 0, 1, CRet.StructVal { def: 0 }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 1, cb_res_al: 8, id: 3 }])?
+    assert body.contains("%cbrec_3 = load %S_") && body.contains("store %S_") && body.contains(", ptr %cbokf_3, align 8")
+    assert !body.contains("llvm.memset")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ety = enum_type_name(require_tagged(m, mut memo, 1, "a test result")?)
+        let ir: str = ""
+        push_unit_typedefs(mut ir, m, mut memo, [4u32], [], [])?
+        ir.push("%Env = type { [0 x i64], i64, $ety }\n$DECL_MEMCPY\n$DECL_MEMSET\ndefine void @w06c_rec(i64 %failed, ptr %out) {\nentry:\n  %areg_0 = alloca $ety, align 8\n  %env = alloca %Env, align 8\n")
+        ir.push("  store { i64, i64 } { i64 7, i64 9 }, ptr %areg_0, align 8\n  %fp = getelementptr inbounds %Env, ptr %env, i64 0, i32 1\n  store i64 %failed, ptr %fp, align 8\n")
+        ir.push("  %ep = getelementptr inbounds %Env, ptr %env, i64 0, i32 2\n  store { i64, i64, i64 } { i64 1, i64 5, i64 0 }, ptr %ep, align 8\n$body")
+        ir.push("  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %areg_0, i64 24, i1 false)\n  ret void\n}\n")
+        ir_judge(cc, "w06c_rec", ir)?
+        let dir = std.os.temp_dir("/tmp", "blood-w06c-rec")?
+        shard_test_write("$dir/r.ll", ir)?
+        let h = "#include <stdint.h>\nextern void w06c_rec(int64_t failed, uint64_t *out);\nint main(void) { uint64_t ok[3] = {0}, err[3] = {0};\n  w06c_rec(0, ok); w06c_rec(1, err);\n"
+        h.push("  if ((ok[0] & 0xff) != 0 || ok[1] != 7 || ok[2] != 9) return 1;\n  return ((err[0] & 0xff) == 1 && err[1] == 5) ? 0 : 2; }\n")
+        shard_test_write("$dir/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -Wno-override-module -O2 \"$$1/h.c\" \"$$1/r.ll\" -o \"$$1/run\" && \"$$1/run\"; echo exit=$$?", "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("exit=0")
+    } }
+}
+
+/// `Result<Empty, str>` (def 1): `Err`'s `str` holds the niche, so a fallible callback's `Ok` around
+/// the zero-byte record C returned is `Ok`'s niche value, not a refusal.
+test "a fallible callback's Ok around an empty record writes Ok's niche value when Err holds the niche" {
+    let m = empty_module()
+    m.refs = [tlayout(0x701), tlayout(0x702)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Struct { def: 0 }, BirTypeNode.Str, BirTypeNode.Enum { def: 1 }]
+    m.structs = [BirStructDef { def: 0, fields: [], field_ranges: [] }]
+    m.struct_order = [0]
+    m.enums = [BirEnumDef { def: 1, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 3u32)]), no_ranges())], group: [] }]
+    m.enum_order = [1]
+    let memo = emit_memo(m)
+    let dl = body_layout(m, mut memo.abi, 1)?
+    let raw = encoded_unit(dl, 0) ?? 0u64
+    assert layout_is_niche(dl) && raw != 0u64
+    let fe = plain_frame()
+    let body: str = ""
+    c_propagate_cb_fail(mut body, mut fe, m, mut memo, 0, 1, CRet.StructVal { def: 0 }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 1, cb_res_al: 8, id: 3 }])?
+    assert body.contains("store { i64, i64, i64 } { i64 0, i64 0, i64 $raw }, ptr %areg_0, align 8")
+}
+
+/// Shared-niche `Result<Rec, str>` where `Err` holds the niche (`dataful_variant != 0`): `c_ok_record`
+/// must refuse non-empty `Ok` payloads (including 1-byte records and wrappers that share `Empty`'s
+/// 1-byte layout placeholder) with `BodyGap` instead of emitting `push_niche_unit` and zeroing the
+/// returned record, while still accepting zero-sized records and `dataful_variant == 0` niches,
+/// and guarding missing/out-of-range `Ok` types.
+test "c_ok_record rejects non-empty Ok payloads when Err holds the niche instead of zeroing them" {
+    let m = empty_module()
+    m.refs = [tlayout(0x710 + i) for i: u64 in 0..12]
+    // 0: (), 1: u64, 2: bool, 3: u8, 4: str, 5: i32, 6: [u8; 0],
+    // 7: Rec8 (def 0), 8: Rec1 (def 1), 9: Empty (def 2), 10: WrapEmpty (def 3),
+    // 11: EmptyArr (def 4), 12: RecStr (def 5), 13: MissingStruct (def 99)
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Bool,
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Str,
+        ty_scalar(BirScalar.I32),
+        BirTypeNode.Array { elem: 3, len: 0 },
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.Struct { def: 3 },
+        BirTypeNode.Struct { def: 4 },
+        BirTypeNode.Struct { def: 5 },
+        BirTypeNode.Struct { def: 99 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("x", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
+        BirStructDef { def: 1, fields: fields([("b", 2u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
+        BirStructDef { def: 2, fields: [], field_ranges: [] },
+        BirStructDef { def: 3, fields: fields([("e", 9u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 4, fields: fields([("a", 6u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 5, fields: fields([("s", 4u32)]), field_ranges: no_ranges() },
+    ]
+    m.struct_order = [0, 1, 2, 3, 4, 5]
+    // 7: Result<Rec8, str>, 8: Result<Rec1, str>, 9: Result<WrapEmpty, str>,
+    // 10: Result<EmptyArr, str>, 11: Result<RecStr, i32>
+    m.enums = [
+        BirEnumDef { def: 7, variants: [variant("Ok", fields([("v", 7u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 8, variants: [variant("Ok", fields([("v", 8u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 9, variants: [variant("Ok", fields([("v", 10u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 10, variants: [variant("Ok", fields([("v", 11u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 11, variants: [variant("Ok", fields([("v", 12u32)]), no_ranges()), variant("Err_1", fields([("error", 5u32)]), no_ranges())], group: [] },
+    ]
+    m.enum_order = [7, 8, 9, 10, 11]
+    let memo = emit_memo(m)
+
+    // Non-empty records (Rec8, Rec1) take a shared niche with `dataful_variant == 1` and must
+    // fail with `BodyGap` without emitting `push_niche_unit`.
+    let rejected: Vec<(u32, u32)> = [(7u32, 0u32), (8u32, 1u32)]
+    for pair in rejected {
+        let (res_def, rec_def): (u32, u32) = pair
+        let dl = body_layout(m, mut memo.abi, res_def)?
+        assert match dl.encoding {
+            EnumEncoding.Niche { niche } => niche_in_payload(dl) && niche.dataful_variant == 1u32
+            _ => false
+        }
+        let fe = plain_frame()
+        let body: str = ""
+        let refused = try {
+            c_propagate_cb_fail(mut body, mut fe, m, mut memo, 0, res_def, CRet.StructVal { def: rec_def }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: res_def, cb_res_al: 8, id: 3 }])?
+            false
+        } catch {
+            BodyGap { reason } => reason.contains("non-empty") && reason.contains("niche")
+        }
+        assert refused
+        let ok_arm = body.split("cbok_3:")[1]
+        assert !ok_arm.contains("store { i64, i64, i64 }") && !ok_arm.contains("llvm.memset")
+    }
+
+    // Zero-sized records (`WrapEmpty { e: Empty }` and `EmptyArr { a: [u8; 0] }`) with `dataful_variant == 1` write Ok's niche.
+    let dl_arr = body_layout(m, mut memo.abi, 10)?
+    let zero_sized: Vec<(u32, u32, u64)> = [(9u32, 3u32, 4u64), (10u32, 4u32, 14u64)]
+    for zpair in zero_sized {
+        let (zres, zrec, zid): (u32, u32, u64) = zpair
+        let dl_z = body_layout(m, mut memo.abi, zres)?
+        let raw_z = encoded_unit(dl_z, 0) ?? 0u64
+        assert raw_z != 0u64
+        let fe_z = plain_frame()
+        let body_z: str = ""
+        c_propagate_cb_fail(mut body_z, mut fe_z, m, mut memo, 0, zres, CRet.StructVal { def: zrec }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: zres, cb_res_al: 8, id: zid }])?
+        assert body_z.contains("store { i64, i64, i64 } { i64 0, i64 0, i64 $raw_z }, ptr %areg_0, align 8")
+    }
+
+    // Non-empty record when `Ok` itself holds the niche (`dataful_variant == 0`) stays untouched.
+    let dl_ok = body_layout(m, mut memo.abi, 11)?
+    assert match dl_ok.encoding {
+        EnumEncoding.Niche { niche } => niche_in_payload(dl_ok) && niche.dataful_variant == 0u32
+        _ => false
+    }
+    let fe_ok = plain_frame()
+    let body_ok: str = ""
+    c_propagate_cb_fail(mut body_ok, mut fe_ok, m, mut memo, 0, 11, CRet.StructVal { def: 5 }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 11, cb_res_al: 8, id: 5 }])?
+    let ok_arm_ok = body_ok.split("cbok_5:")[1]
+    assert !ok_arm_ok.contains("store ") && !ok_arm_ok.contains("llvm.memset")
+
+    // Direct `c_ok_record` guards: empty enum variants, out-of-range Ok type, missing struct layout, and non-empty scalar.
+    let fe_g = plain_frame()
+    let g_empty_e = BirEnumDef { def: 12, variants: [], group: [] }
+    let g_oob_e = BirEnumDef { def: 13, variants: [variant("Ok", fields([("v", 999u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] }
+    let g_miss_e = BirEnumDef { def: 14, variants: [variant("Ok", fields([("v", 13u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] }
+    let g_scalar_e = BirEnumDef { def: 15, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] }
+    for bad_e in [g_empty_e, g_oob_e, g_miss_e, g_scalar_e] {
+        let out_g: str = ""
+        let got_gap = try {
+            c_ok_record(mut out_g, fe_g, m, mut memo, bad_e, dl_arr, Option.None, "%areg_0", 6, false)?
+            false
+        } catch {
+            BodyGap { .. } => true
+        }
+        assert got_gap && out_g.len == 0
+    }
+    // Zero-sized `Unit` now writes Ok's niche cleanly.
+    let g_unit_e = BirEnumDef { def: 16, variants: [variant("Ok", fields([("v", 0u32)]), no_ranges()), variant("Err_1", fields([("error", 4u32)]), no_ranges())], group: [] }
+    let raw_arr = encoded_unit(dl_arr, 0) ?? 0u64
+    let out_u: str = ""
+    c_ok_record(mut out_u, fe_g, m, mut memo, g_unit_e, dl_arr, Option.None, "%areg_0", 7, false)?
+    assert out_u.contains("store { i64, i64, i64 } { i64 0, i64 0, i64 $raw_arr }, ptr %areg_0, align 8")
+}
+
+/// A C out-parameter that writes a handle (`NSError **`, `NSRangePointer`): the word C wrote
+/// decides the caller's tag, so a non-null handle is `Some` of exactly that handle and a `NULL`
+/// C wrote is `None`. The option starts `Some` before the `NULL` call, so a tag left as it was
+/// would read `Some` of nothing.
+test "a mut Option<Ptr<T>> out-parameter takes the tag the handle word C wrote decides, under clang-23" {
+    let m = empty_module()
+    m.refs = [tlayout(1), tlayout(2)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Struct { def: 0 }, BirTypeNode.Enum { def: 0 }]
+    m.structs = [BirStructDef { def: 0, fields: [BirField { name: "addr", ty: 1u32, private: true }], field_ranges: no_ranges(), repr: BirRepr.Transparent, align: 0 }]
+    m.struct_order = [0]
+    m.enums = [BirEnumDef { def: 0, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 2u32)]), no_ranges())], group: [] }]
+    m.enum_order = [0]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 1
+    f.reg_types = [1]
+    f.slots = [BirSlot { id: 0, name: "out", ty: 3, kind: BirSlotKind.ParamInout }]
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [fl], regs: [fl], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_out" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init]
+    let sig_fill = CSignature { symbol: "b4_fill", kind: FfiKind.Plain, params: [CParam.HandlePtr { nullable: true }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_null = CSignature { symbol: "b4_fill_null", kind: FfiKind.Plain, params: [CParam.HandlePtr { nullable: true }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let allocs = ""
+    let slots = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig_fill)?
+    c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig_null)?
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_fill, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }])?
+    let ety = enum_type_name(require_tagged(m, mut memo, 0, "the option a C out-parameter fills")?)
+    let vty1 = enum_variant_type_name(require_tagged(m, mut memo, 0, "the option a C out-parameter fills")?, 1)
+    body.push("  %tp = getelementptr inbounds ${ety}, ptr %s_out, i64 0, i32 0\n  %tv = load i8, ptr %tp, align 1\n  store i8 %tv, ptr %tag1, align 1\n")
+    body.push("  %pp = getelementptr inbounds ${ety}, ptr %s_out, i64 0, i32 1\n  %pv = getelementptr inbounds ${vty1}, ptr %pp, i64 0, i32 0\n  %wv = load i64, ptr %pv, align 8\n  store i64 %wv, ptr %word1, align 8\n")
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_null, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }])?
+    body.push("  %tq = getelementptr inbounds ${ety}, ptr %s_out, i64 0, i32 0\n  %t2 = load i8, ptr %tq, align 1\n  store i8 %t2, ptr %tag2, align 1\n")
+    body.push("  %pq = getelementptr inbounds ${ety}, ptr %s_out, i64 0, i32 1\n  %p2 = getelementptr inbounds ${vty1}, ptr %pq, i64 0, i32 0\n  %w2 = load i64, ptr %p2, align 8\n  store i64 %w2, ptr %word2, align 8\n  ret void\n}")
+    assert body.contains("%wtag_") && body.contains("icmp ne i64 %wv_")
+    let ir = "source_filename = \"mut_opt_out_probe\"\n"
+    push_unit_typedefs(mut ir, m, mut memo, [3u32], [], [])?
+    ir.push("declare void @b4_fill(ptr) nounwind\ndeclare void @b4_fill_null(ptr) nounwind\n${DECL_MEMSET}\n")
+    ir.push("define void @blood4_probe(ptr %s_out, ptr %tag1, ptr %word1, ptr %tag2, ptr %word2) #0 {\nentry_alloca:\n${allocs}${body}\n${UNIT_ATTRS}")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "mut_opt_out", ir)?
+        let dir = std.os.temp_dir("/tmp", "blood-mut-opt-out")?
+        shard_test_write("${dir}/r.ll", ir)?
+        let h = "#include <stdint.h>\ntypedef struct { uint8_t tag; uint64_t word; } Opt;\n"
+        h.push("void b4_fill(void **out) { *out = (void *)0x1234; }\nvoid b4_fill_null(void **out) { *out = 0; }\n")
+        h.push("extern void blood4_probe(Opt *o, uint8_t *t1, uint64_t *w1, uint8_t *t2, uint64_t *w2);\n")
+        h.push("int main(void) {\n  Opt o = { 1, 0xdead }; uint8_t t1 = 9, t2 = 9; uint64_t w1 = 0, w2 = 0;\n")
+        h.push("  blood4_probe(&o, &t1, &w1, &t2, &w2);\n  if (t1 != 1 || w1 != 0x1234) return 1;\n  return (t2 == 0 && w2 == 0) ? 0 : 2;\n}\n")
+        shard_test_write("${dir}/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -Wno-override-module -O2 \"$$1/h.c\" \"$$1/r.ll\" -o \"$$1/run\" && \"$$1/run\"; echo exit=$$?", "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("exit=0")
+    } }
+}
+
+/// Slot `root` lent to a C call whose pointer C may write.
+priv fn sp_at(root: u32) -> BirCallArg { BirCallArg.ByPlace { place: BirPlace { root, projections: [] }, convention: ParamConvention.Inout } }
+
+/// `@ptr` (pain #137, #174, #218) under clang-23: a read `[u8]` and a written `[u8]` each cross as
+/// their data pointer alone, and an `Option<[u8]>` crosses as its slice's data pointer when `Some`
+/// and as `NULL` when `None`, never reading the `None`'s payload.
+test "an @ptr C buffer crosses as one pointer, read, written, or NULL for None, under clang-23" {
+    let m = empty_module()
+    m.refs = [tlayout(1)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), BirTypeNode.Slice { elem: 2 }, BirTypeNode.Enum { def: 0 }]
+    m.enums = [BirEnumDef { def: 0, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 3u32)]), no_ranges())], group: [] }]
+    m.enum_order = [0]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 1
+    f.reg_types = [1]
+    f.slots = [BirSlot { id: 0, name: "o", ty: 4, kind: BirSlotKind.ParamInout }, BirSlot { id: 1, name: "r", ty: 3, kind: BirSlotKind.ParamInout }, BirSlot { id: 2, name: "w", ty: 3, kind: BirSlotKind.ParamInout }, BirSlot { id: 3, name: "z", ty: 4, kind: BirSlotKind.ParamInout }]
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [fl, fl, fl, fl], regs: [fl], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_o" }, SlotStorage.Ptr { name: "%s_r" }, SlotStorage.Ptr { name: "%s_w" }, SlotStorage.Ptr { name: "%s_z" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init, SlotState.Init, SlotState.Init, SlotState.Init]
+    let sig_r = CSignature { symbol: "pr", kind: FfiKind.Plain, params: [CParam.SlicePtr { writable: false, nullable: false }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_w = CSignature { symbol: "pw", kind: FfiKind.Plain, params: [CParam.SlicePtr { writable: true, nullable: false }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_o = CSignature { symbol: "pn", kind: FfiKind.Plain, params: [CParam.SlicePtr { writable: true, nullable: true }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_z = CSignature { symbol: "pn", kind: FfiKind.Plain, params: [CParam.SlicePtr { writable: true, nullable: true }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let allocs = ""
+    let slots = CallSlots { block: 0, inst: 0, next: 0 }
+    for sig in [sig_r.clone(), sig_w.clone(), sig_o.clone(), sig_z.clone()] { c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig)? }
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_r, [sp_at(1)])?
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_w, [sp_at(2)])?
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_o, [sp_at(0)])?
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig_z, [sp_at(3)])?
+    body.push("  ret void\n}")
+    assert body.contains("phi ptr [ null, %spnone_") && body.contains("%spp_")
+    let ir = "source_filename = \"slice_ptr_probe\"\n"
+    push_unit_typedefs(mut ir, m, mut memo, [4u32], [], [])?
+    ir.push("declare void @pr(ptr) nounwind\ndeclare void @pw(ptr) nounwind\ndeclare void @pn(ptr) nounwind\n")
+    ir.push("define void @blood2a_probe(ptr %s_o, ptr %s_r, ptr %s_w, ptr %s_z) #0 {\nentry_alloca:\n${allocs}${body}\n${UNIT_ATTRS}")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "slice_ptr", ir)?
+        let dir = std.os.temp_dir("/tmp", "blood-slice-ptr")?
+        shard_test_write("${dir}/r.ll", ir)?
+        let h = "#include <stdint.h>\ntypedef struct { uint8_t *p; uint64_t n; } Sl;\n"
+        h.push("typedef Sl Opt;\n")
+        h.push("static int seen = -1, nulls = 0, somes = 0;\n")
+        h.push("void pr(const uint8_t *p) { seen = p[0] + p[1]; }\nvoid pw(uint8_t *p) { p[0] = 42; }\n")
+        h.push("void pn(uint8_t *p) { if (p) { somes++; p[0] = 7; } else { nulls++; } }\n")
+        h.push("extern void blood2a_probe(Opt *o, Sl *r, Sl *w, Opt *z);\n")
+        h.push("int main(void) {\n  uint8_t rb[2] = { 3, 4 }, wb[1] = { 0 }, ob[1] = { 0 };\n")
+        h.push("  Sl r = { rb, 2 }, w = { wb, 1 }; Opt o = { ob, 1 };\n")
+        h.push("  Opt z = { (uint8_t *)0x1, UINT64_C(0x8000000000000000) };\n")
+        h.push("  blood2a_probe(&o, &r, &w, &z);\n  if (seen != 7) return 1;\n  if (wb[0] != 42) return 2;\n  if (ob[0] != 7 || somes != 1) return 3;\n  return nulls == 1 ? 0 : 4;\n}\n")
+        shard_test_write("${dir}/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -Wno-override-module -O2 \"$1/h.c\" \"$1/r.ll\" -o \"$1/run\" && \"$1/run\"; echo exit=$?", "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("exit=0")
+    } }
+}
+
+/// A non-nullable handle out-parameter stages its word in a scratch slot, so the `CStr` after it
+/// owns the next slot, and C answering `NULL` for the handle traps.
+test "a non-nullable C handle out-parameter stages before a CStr, under clang-23" {
+    let m = empty_module()
+    m.refs = [tlayout(0x901)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Struct { def: 0 }, BirTypeNode.Str]
+    m.structs = [BirStructDef { def: 0, fields: [BirField { name: "addr", ty: 1u32, private: true }], field_ranges: no_ranges(), repr: BirRepr.Transparent, align: 0 }]
+    m.struct_order = [0]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 0
+    f.reg_types = [0]
+    f.params = [BirParam { name: "h", slot: 0, ty: 2, convention: ParamConvention.Inout }, BirParam { name: "s", slot: 1, ty: 3, convention: ParamConvention.Read }]
+    f.slots = [BirSlot { id: 0, name: "h", ty: 2, kind: BirSlotKind.ParamInout }, BirSlot { id: 1, name: "s", ty: 3, kind: BirSlotKind.ParamBorrow }]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags], regs: [], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_h" }, SlotStorage.Ptr { name: "%s_s" }]
+    fe.frame.regs = ["%r0"]
+    let sig = CSignature { symbol: "b4_take", kind: FfiKind.Plain, params: [CParam.HandlePtr { nullable: false }, CParam.CStr], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let allocs = ""
+    let slots = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig.clone())?
+    assert allocs == "  %call_arg_0_0_0 = alloca i64, align 8\n  %call_arg_0_0_1 = alloca [256 x i8], align 8\n"
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }, BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }])?
+    assert body.contains("@b4_take(ptr %call_arg_0_0_0, ptr noalias readonly %cstrbuf_") && body.contains("%hnbad_")
+    assert body.contains("store i64 %hnh_0, ptr %call_arg_0_0_0, align 8")
+    assert body.contains("load i64, ptr %call_arg_0_0_0, align 8") && body.contains("store i64 %hnv_0, ptr %s_h, align 8")
+    assert body.contains("phi ptr [ %call_arg_0_0_1, %csstk_") && body.contains("@__blood_trap_assertion_failed")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = "source_filename = \"handleptr_cstr\"\n"
+        push_unit_typedefs(mut ir, m, mut memo, [2u32], [], [])?
+        ir.push("@.fn_00000000000000000000000000000000 = external constant i8\n")
+        push_sorted_defs(mut ir, fe.traps.sites)
+        ir.push("declare void @b4_take(ptr, ptr noalias nocapture readonly) nounwind\n")
+        ir.push("declare ptr @malloc(i64)\ndeclare void @free(ptr)\ndeclare ptr @memchr(ptr, i32, i64)\n")
+        ir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\ndeclare void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
+        ir.push("define void @blood4_probe(ptr %s_h, ptr %s_s) #0 {\nentry_alloca:\n${allocs}${body}  ret void\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "handleptr_cstr", ir)?
+    } }
+}
+
+priv fn pool_ctx(bind_utf8: bool) -> (FnCtx, FnEmitter, EmitMemo, BirModule, CSignature) {
+    let m = empty_module()
+    m.refs = [tlayout(9), tlayout(10), tcallee(1)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U64), BirTypeNode.Buf { elem: 1 }, BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 1 }]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("data", 3u32), ("len", 2u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 1, fields: fields([("bytes", 4u32)]), field_ranges: no_ranges() },
+    ]
+    m.struct_order = [0, 1]
+    if bind_utf8 { m.runtime = [BirName { def: 2, name: "std.rt.str_utf8_valid" }] }
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 0
+    f.reg_types = [0]
+    f.params = [BirParam { name: "pool", slot: 0, ty: 5, convention: ParamConvention.Inout }]
+    f.slots = [BirSlot { id: 0, name: "pool", ty: 5, kind: BirSlotKind.ParamInout }]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_pool" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init]
+    let sig = CSignature { symbol: "c_fill_pool", kind: FfiKind.Plain, params: [CParam.StructPtr { writable: true, nullable: false }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    (c, fe, memo, m, sig)
+}
+
+test "a mut StringPool out-sink refuses without a bound UTF-8 validator" {
+    let (c, fe, memo, m, sig): (FnCtx, FnEmitter, EmitMemo, BirModule, CSignature) = pool_ctx(false)
+    let body = ""
+    let refused = try { let _ = c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig.clone(), [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }])?; false } catch { BodyGap { .. } => true }
+    assert refused
+}
+
+test "a mut StringPool out-sink calls the bound UTF-8 validator on the tail it appended" {
+    let (c, fe, memo, m, sig): (FnCtx, FnEmitter, EmitMemo, BirModule, CSignature) = pool_ctx(true)
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }])?
+    let sym_utf8 = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    assert body.contains("i64 24")
+    assert body.contains("call fastcc i1 ${sym_utf8}(i64 %spaddr_")
+    assert body.contains("@__blood_trap_utf8_boundary") && body.contains("%spdelta_")
+}
+
+/// The entry-block plan and the call that fills it must be one count: this shape takes a C string
+/// and a scalar pointer out-parameter, so the call names slots 0 and 1 and never a third.
+test "a C call fills exactly the scratch slots its own plan allocates" {
+    let m = empty_module()
+    m.refs = [tlayout(11)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Str]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 0
+    f.reg_types = [0]
+    f.params = [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Read }, BirParam { name: "w", slot: 1, ty: 1, convention: ParamConvention.Inout }]
+    f.slots = [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamBorrow }, BirSlot { id: 1, name: "w", ty: 1, kind: BirSlotKind.ParamInout }]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags], regs: [flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_s" }, SlotStorage.Ptr { name: "%s_w" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init, SlotState.Init]
+    let sig = CSignature { symbol: "c_take", kind: FfiKind.Plain, params: [CParam.CStr, CParam.ScalarPtr { scalar: BirScalar.U64, nullable: false }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let allocs = ""
+    let planned = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut planned, c, m, mut memo, sig.clone())?
+    assert planned.next == 2
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Inout },
+    ])?
+    assert fe.call_slots.next == planned.next
+    assert body.contains("%call_arg_0_0_0") && body.contains("%call_arg_0_0_1") && !body.contains("%call_arg_0_0_2")
+}
+
+/// A unit error variant has no payload to copy: under a niche result the payload is the whole
+/// value, so a copy after `push_niche_unit` would overwrite the niche word it just wrote.
+test "a fallible callback's unit error remapped into a niche result writes the niche and copies no payload" {
+    let m = empty_module()
+    m.refs = [tlayout(1), tlayout(2), tlayout(3)]
+    m.types = [BirTypeNode.Str, BirTypeNode.Struct { def: 0 }, ty_scalar(BirScalar.I64), ty_enum(1), ty_enum(2)]
+    m.structs = [BirStructDef { def: 0, fields: fields([("s", 0u32)]), field_ranges: no_ranges() }]
+    m.struct_order = [0]
+    m.enums = [
+        BirEnumDef { def: 1, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 1u32)]), no_ranges()), variant("Gone", [], no_ranges())], group: [] },
+        BirEnumDef { def: 2, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 1u32)]), no_ranges()), variant("Gone", [], no_ranges())], group: [] },
+    ]
+    m.enum_order = [1, 2]
+    let memo = emit_memo(m)
+    assert layout_is_niche(body_layout(m, mut memo.abi, 1)?) && layout_is_niche(body_layout(m, mut memo.abi, 2)?)
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None }
+    let body: str = ""
+    c_propagate_cb_fail(mut body, mut fe, m, mut memo, 0, 1, CRet.Int { scalar: BirScalar.I64 }, "%okv", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 2, cb_res_al: 8, id: 5 }])?
+    let err_arm = body.split("cbv_5_1:")[1].split("br label %cbdone_5")[0]
+    let unit_arm = body.split("cbv_5_2:")[1].split("br label %cbdone_5")[0]
+    assert err_arm.contains("call void @llvm.memcpy") && err_arm.contains("i64 24, i1 false)")
+    assert unit_arm.contains("store ") && !unit_arm.contains("llvm.memcpy")
+}
+
+test "a variadic C argument takes C's default promotions: small integers widen to int by their sign, floats to double" {
+    let fe = plain_frame()
+    let out: str = ""
+    let s = CSite { types: Vec.new(), operands: Vec.new(), guards: Vec.new(), strings: Vec.new(), copies: Vec.new() }
+    s.fixed = false
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.I8, "%a", false)
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.U16, "%b", false)
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.U8, "%c", true)
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.F32, "%d", false)
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.I64, "%e", false)
+    assert out.contains("sext i8 %a to i32") && out.contains("zext i16 %b to i32") && out.contains("zext i8 %c to i32")
+    assert out.contains("fpext float %d to double")
+    assert s.types.len() == 0 && s.operands.len() == 5 && s.operands[3].starts_with("double ") && s.operands[4] == "i64 %e"
+    s.fixed = true
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Linux, mut s, BirScalar.U8, "%f", false)
+    assert s.types.len() == 1 && s.types[0] == "i8" && s.operands[5] == "i8 zeroext %f"
+    c_scalar_arg(mut out, mut fe, LlvmTarget.X86_64Windows, mut s, BirScalar.U8, "%g", false)
+    assert s.operands[6] == "i8 %g"
+    c_scalar_arg(mut out, mut fe, LlvmTarget.Aarch64Linux, mut s, BirScalar.I8, "%h", false)
+    assert s.operands[7] == "i8 %h"
+}
+
+/// A text capture's cell holds what the closure's parameter takes: a `str` handed to a
+/// `view str` parameter is decoded the way `str_ptr_len_at` reads it (inline bytes are no pointer),
+/// a `view str` handed to a `str` parameter becomes a borrowed `str` (its 16 bytes never read as 24),
+/// and a heap env reads a capture by the type it holds, not the parameter's.
+test "a str captured for a view str parameter is decoded, and a view str for a str parameter is borrowed" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Str, BirTypeNode.View { elem: 1 }, ty_scalar(BirScalar.U64)]
+    let fe = plain_frame()
+    let out: str = ""
+    let to_view = env_text_cell(mut out, mut fe, m, "%s_cell", 1, 2)
+    assert to_view.starts_with("%etv_")
+    assert out.contains("= load { ptr, i64, i64 }, ptr %s_cell, align 8") && out.contains("icmp slt i64 %stro_")
+    let cells: str = ""
+    push_ir_allocas(mut cells, take_entry_allocas(mut fe))
+    assert out.contains(", ${sso_ceil_word()}\n") && cells.contains("alloca { ptr, i64 }, align 8")
+    let back: str = ""
+    let to_str = env_text_cell(mut back, mut fe, m, "%v_cell", 2, 1)
+    assert to_str.starts_with("%etc_")
+    assert back.contains("= load { ptr, i64 }, ptr %v_cell, align 8") && !back.contains("load { ptr, i64, i64 }, ptr %v_cell")
+    assert back.contains("i64 ${str_cap_borrowed_word()}, 2")
+    let same: str = ""
+    assert env_text_cell(mut same, mut fe, m, "%u_cell", 3, 3) == "%u_cell" && same.len == 0
+    let memo = abi_memo(m)
+    let slice = ParamAbi.UnpackedSlice { elem_align: 1 }
+    let held_str: str = ""
+    let a1: Vec<str> = Vec.new()
+    env_capture_arg(mut held_str, m, mut memo, slice, 2, 1, "%hc", "%hv", "%hw", mut a1)
+    assert held_str.contains("%hv.sso = icmp slt i64 %hv.own, ${sso_ceil_word()}") && a1[0] == "ptr %hv.p"
+    let held_view: str = ""
+    let a2: Vec<str> = Vec.new()
+    env_capture_arg(mut held_view, m, mut memo, slice, 1, 2, "%hc", "%hv", "%hw", mut a2)
+    assert held_view.contains("%hv = load { ptr, i64 }, ptr %hc, align 8") && !held_view.contains("%hv.sso")
+}
+
+/// A foreign tag is checked against its variant count only where the count fits the tag's width:
+/// `icmp uge i8 %t, 256` would wrap to `0` and trap every valid tag of a
+/// 256-variant `u8` enum, whose every byte is a variant.
+test "a foreign tag bound that fills its width checks nothing, and a narrower one is uge" {
+    assert foreign_tag_bad("%b", "i8", "%t", 256) == "%b = icmp ne i8 %t, %t"
+    assert foreign_tag_bad("%b", "i8", "%t", 255) == "%b = icmp uge i8 %t, 255"
+    assert foreign_tag_bad("%b", "i16", "%t", 65536) == "%b = icmp ne i16 %t, %t"
+    assert foreign_tag_bad("%b", "i32", "%t", 3) == "%b = icmp uge i32 %t, 3"
+    assert foreign_tag_bad("%b", "i64", "%t", 3) == "%b = icmp uge i64 %t, 3"
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "a2b2_tag_bound", "define i1 @a2b2_tb(i8 %t) {\nentry:\n  ${foreign_tag_bad("%b", "i8", "%t", 256)}\n  ret i1 %b\n}\n")?
+    } }
+}
+
+/// A record C writes through a writable pointer has its enum tags checked after the call, as a
+/// returned one's are; the record a `mut`/`view` names is the one checked.
+test "a writable C struct pointer names the record whose tags are checked after the call" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Struct { def: 4 }, BirTypeNode.Mut { elem: 1 }, BirTypeNode.View { elem: 1 }, ty_scalar(BirScalar.U64)]
+    assert c_record_def(m, 1) is Option.Some(4)
+    assert c_record_def(m, 2) is Option.Some(4)
+    assert c_record_def(m, 3) is Option.Some(4)
+    assert c_record_def(m, 4) is Option.None
+}
+
+/// `c_call` accepts `errno` only on signed 32- and 64-bit `CRet.Int` returns (`I32`, `I64`),
+/// matching `foreign_errno`; unsigned and narrow integer returns fail with `BodyGap`.
+test "c_call restricts errno on CRet.Int to signed 32- and 64-bit scalars" {
+    let m = empty_module()
+    // 0: (), 1: i32, 2: i64, 3: u32, 4: u64, 5: i8, 6: i16, 7: u8, 8: u16
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.I32),
+        ty_scalar(BirScalar.I64),
+        ty_scalar(BirScalar.U32),
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.I8),
+        ty_scalar(BirScalar.I16),
+        ty_scalar(BirScalar.U8),
+        ty_scalar(BirScalar.U16),
+    ]
+    let base = sample_wire_or_empty().module.functions[0].function.clone()
+    base.return_type = 0
+    base.params = []
+    base.slots = []
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let bad: Vec<(BirScalar, u32)> = [
+        (BirScalar.U32, 3u32),
+        (BirScalar.U64, 4u32),
+        (BirScalar.I8, 5u32),
+        (BirScalar.I16, 6u32),
+        (BirScalar.U8, 7u32),
+        (BirScalar.U16, 8u32),
+    ]
+    for pair in bad {
+        let (scalar, dst_ty): (BirScalar, u32) = pair
+        let f = base.clone()
+        f.reg_types = [dst_ty, 1]
+        let memo = emit_memo(m)
+        let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [fl, fl], blocks: [] }, strings: static_strings() }
+        let fe = plain_frame()
+        fe.frame.regs = ["%r0", "%r1"]
+        let sig = CSignature { symbol: "c_bad_errno", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar }, errno: true, variadic_from: Option.None, callbacks: [] }
+        let out = ""
+        let refused = try {
+            c_call(mut out, mut fe, c, m, mut memo, 0, Option.Some(1), sig, [])?
+            false
+        } catch {
+            BodyGap { reason } => reason.contains("signed 32- or 64-bit integer")
+        }
+        assert refused
+    }
+    let good: Vec<(BirScalar, u32)> = [
+        (BirScalar.I32, 1u32),
+        (BirScalar.I64, 2u32),
+    ]
+    for pair in good {
+        let (scalar, dst_ty): (BirScalar, u32) = pair
+        let f = base.clone()
+        f.reg_types = [dst_ty, 1]
+        let memo = emit_memo(m)
+        let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [fl, fl], blocks: [] }, strings: static_strings() }
+        let fe = plain_frame()
+        fe.frame.regs = ["%r0", "%r1"]
+        let sig = CSignature { symbol: "c_ok_errno", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar }, errno: true, variadic_from: Option.None, callbacks: [] }
+        let out = ""
+        c_call(mut out, mut fe, c, m, mut memo, 0, Option.Some(1), sig, [])?
+        let want: str = if scalar is BirScalar.I32 { "icmp slt i32 %r0, 0" } else { "icmp slt i64 %r0, 0" }
+        assert out.contains(want)
+    }
+}
+
+/// P1-3: `CRet.TargetInt { signed: true }` works with `errno` on 64-bit (`X86_64Linux`), 32-bit
+/// (`X86_64Windows`), and `fallible_strings` (embedded NUL returns `EINVAL = 22` and `-1`), while
+/// unsigned `CRet.TargetInt { signed: false }` still refuses `errno`.
+test "c_call supports CRet.TargetInt signed with errno on 64-bit, 32-bit, and fallible strings, and refuses unsigned" {
+    let m = empty_module()
+    m.refs = [tlayout(0x910)]
+    // 0: (), 1: i64, 2: i32, 3: transparent struct { bits: i64 } (CSsize/COff), 4: str
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.I64), ty_scalar(BirScalar.I32), BirTypeNode.Struct { def: 0 }, BirTypeNode.Str]
+    m.structs = [BirStructDef { def: 0, fields: fields([("bits", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.Transparent, align: 0 }]
+    m.struct_order = [0]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 0
+    f.reg_types = [3, 2, 2]
+    f.slots = [BirSlot { id: 0, name: "s", ty: 4, kind: BirSlotKind.ParamBorrow }]
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+
+    // 1. Unsigned TargetInt + errno fails BodyGap.
+    let memo0 = emit_memo(m)
+    let c0 = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo0.abi, f.clone()), ownership: FnOwnership { slots: [fl], regs: [fl, fl, fl], blocks: [] }, strings: static_strings() }
+    let fe0 = plain_frame(); fe0.frame.regs = ["%r0", "%r1", "%r2"]
+    let unsig = CSignature { symbol: "c_unsig", kind: FfiKind.Plain, params: [], ret: CRet.TargetInt { kind: CTargetIntKind.Size, signed: false }, errno: true, variadic_from: Option.None, callbacks: [] }
+    let bad_out = ""
+    let unsig_refused = try { c_call(mut bad_out, mut fe0, c0, m, mut memo0, 0, Option.Some(1), unsig, [])?; false } catch { BodyGap { .. } => true }
+    assert unsig_refused
+
+    // 2. 64-bit Linux CSsize + errno (direct C call) + clang -O2 execution.
+    let memo1 = emit_memo(m)
+    let c1 = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo1.abi, f.clone()), ownership: FnOwnership { slots: [fl], regs: [fl, fl, fl], blocks: [] }, strings: static_strings() }
+    let fe1 = plain_frame(); fe1.frame.regs = ["%r0", "%r1", "%r2"]
+    let sig_rd = CSignature { symbol: "p13_read_like", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.I32 }], ret: CRet.TargetInt { kind: CTargetIntKind.Size, signed: true }, errno: true, variadic_from: Option.None, callbacks: [] }
+    let body1 = ""
+    c_call(mut body1, mut fe1, c1, m, mut memo1, 0, Option.Some(1), sig_rd, [BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read }])?
+    assert body1.contains("%ctr_0 = call i64 (i32) @p13_read_like(i32 %r2)")
+    assert body1.contains("icmp slt i64 %ctr_0, 0")
+    assert body1.contains("store i64 ") && body1.contains(", ptr %areg_0, align 8")
+
+    // 3. 32-bit Windows COff + errno: calls i32, checks icmp slt i32 %ctr_0, 0, sign-extends to i64.
+    let memo2 = emit_memo(m)
+    let c2 = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Windows, abi: for_function(m, mut memo2.abi, f.clone()), ownership: FnOwnership { slots: [fl], regs: [fl, fl, fl], blocks: [] }, strings: static_strings() }
+    let fe2 = plain_frame(); fe2.frame.regs = ["%r0", "%r1", "%r2"]
+    let sig_sk = CSignature { symbol: "p13_lseek_win", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.I32 }], ret: CRet.TargetInt { kind: CTargetIntKind.Off, signed: true }, errno: true, variadic_from: Option.None, callbacks: [] }
+    let body2 = ""
+    c_call(mut body2, mut fe2, c2, m, mut memo2, 0, Option.Some(1), sig_sk, [BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read }])?
+    assert body2.contains("%ctr_0 = call i32 (i32) @p13_lseek_win(i32 %r2)")
+    assert body2.contains("sext i32 %ctr_0 to i64")
+    assert body2.contains("icmp slt i32 %ctr_0, 0")
+
+    // 4. 64-bit Linux CSsize + errno + CStr (`fallible_strings == true`) + clang -O2 execution.
+    let memo3 = emit_memo(m)
+    let c3 = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo3.abi, f.clone()), ownership: FnOwnership { slots: [fl], regs: [fl, fl, fl], blocks: [] }, strings: static_strings() }
+    let fe3 = plain_frame(); fe3.frame.regs = ["%r0", "%r1", "%r2"]; fe3.frame.slots = [SlotStorage.Ptr { name: "%s_path" }]; fe3.states = [SlotState.Init]
+    let sig_fs = CSignature { symbol: "p13_str_op", kind: FfiKind.Plain, params: [CParam.CStr], ret: CRet.TargetInt { kind: CTargetIntKind.Size, signed: true }, errno: true, variadic_from: Option.None, callbacks: [] }
+    let allocs3 = ""
+    let slots3 = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs3, fe3, mut slots3, c3, m, mut memo3, sig_fs.clone())?
+    let body3 = ""
+    c_call(mut body3, mut fe3, c3, m, mut memo3, 0, Option.Some(1), sig_fs, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }])?
+    assert body3.contains("phi i64 ") && body3.contains("phi i32 ") && body3.contains(", [ 22, %cnul_fail_")
+
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        // Judge Windows 32-bit COff IR with clang-23.
+        let win_ir = "target triple = \"x86_64-pc-windows-msvc\"\ndeclare ptr @_errno() nounwind\ndeclare i32 @p13_lseek_win(i32) nounwind\ndefine i32 @p13_win_probe(i32 %r2, ptr %out_w) #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n${body2}  %w = load i64, ptr %areg_0, align 8\n  store i64 %w, ptr %out_w, align 8\n  ret i32 %r1\n}\n${UNIT_ATTRS}"
+        ir_judge(cc, "p13_win_coff_errno", win_ir)?
+
+        // Compile and run both Linux probes (plain errno + fallible_strings errno) under clang -O2.
+        let lin_ir = "source_filename = \"p13_errno\"\n${fe_blame_sym(fe3)} = private constant [2 x i8] c\"f\\00\"\n"
+        let seen_t = Set.new<str>(); for t in fe3.traps.sites { if seen_t.insert(t.text.clone()) { lin_ir.push(t.text) } }
+        lin_ir.push("declare void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\n")
+        lin_ir.push("declare ptr @__errno_location() nounwind\ndeclare i64 @p13_read_like(i32) nounwind\ndeclare i64 @p13_str_op(ptr) nounwind\n")
+        lin_ir.push("declare ptr @memchr(ptr, i32, i64) nounwind\ndeclare ptr @malloc(i64) nounwind\ndeclare void @free(ptr) nounwind\n$DECL_MEMCPY\n")
+        lin_ir.push("define i32 @p13_probe_plain(i32 %r2, ptr %out_w) #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n${body1}  %w = load i64, ptr %areg_0, align 8\n  store i64 %w, ptr %out_w, align 8\n  ret i32 %r1\n}\n")
+        lin_ir.push("define i32 @p13_probe_str(ptr %s_path, ptr %out_w) #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n${allocs3}${body3}  %w = load i64, ptr %areg_0, align 8\n  store i64 %w, ptr %out_w, align 8\n  ret i32 %r1\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "p13_lin_errno", lin_ir)?
+        let dir = std.os.temp_dir("/tmp", "blood-p13-errno")?
+        shard_test_write("$dir/p.ll", lin_ir)?
+        let h = "#include <stdint.h>\n#include <errno.h>\n#include <string.h>\n#include <unistd.h>\n"
+        h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
+        h.push("typedef struct { const char *p; int64_t l; int64_t c; } BStr;\n")
+        h.push("int64_t p13_read_like(int32_t mode) { if (mode > 0) return 42; errno = 11; return -1; }\n")
+        h.push("int64_t p13_str_op(const char *s) { if (s[0] == '!') { errno = 2; return -1; } return (int64_t)strlen(s); }\n")
+        h.push("extern int32_t p13_probe_plain(int32_t mode, int64_t *out_w);\n")
+        h.push("extern int32_t p13_probe_str(BStr *s, int64_t *out_w);\n")
+        h.push("int main(void) {\n  int64_t w = 0;\n")
+        h.push("  int32_t e1 = p13_probe_plain(1, &w); if (e1 != 0 || w != 42) return 1;\n")
+        h.push("  int32_t e2 = p13_probe_plain(0, &w); if (e2 != 11 || w != -1) return 2;\n")
+        h.push("  const char *ok_s = \"hello\"; BStr bs1 = { ok_s, 5, 0 };\n")
+        h.push("  int32_t e3 = p13_probe_str(&bs1, &w); if (e3 != 0 || w != 5) return 3;\n")
+        h.push("  const char nul_s[4] = { 'a', '\\0', 'b', 'c' }; BStr bs2 = { nul_s, 4, 0 };\n")
+        h.push("  int32_t e4 = p13_probe_str(&bs2, &w); if (e4 != 22 || w != -1) return 4;\n")
+        h.push("  const char *bang_s = \"!err\"; BStr bs3 = { bang_s, 4, 0 };\n")
+        h.push("  int32_t e5 = p13_probe_str(&bs3, &w); if (e5 != 2 || w != -1) return 5;\n")
+        h.push("  return 0;\n}\n")
+        shard_test_write("$dir/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -Wno-override-module -O2 \"$$1/h.c\" \"$$1/p.ll\" -o \"$$1/run\" && \"$$1/run\"; echo exit=$$?", "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("exit=0")
+    } }
+}
+
+/// P1-3: a fallible callback on a C call returning `CRet.TargetInt` (`Result<CLong, Err>`) must
+/// stage the widened `i64` into `Result.Ok` via `c_propagate_cb_fail` without clobbering the tag.
+test "c_call with a fallible callback and CRet.TargetInt preserves Result.Ok and Result.Err under clang -O2" {
+    let m = empty_module()
+    m.refs = [tlayout(0x920), tlayout(0x921), tlayout(0x922), tcallee(0x923)]
+    // 0: (), 1: i64, 2: CLong (struct def 0), 3: Err (struct def 2), 4: Result<CLong, Err> (enum def 1)
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.I64), BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 2 }, BirTypeNode.Enum { def: 1 }]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("bits", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.Transparent, align: 0 },
+        BirStructDef { def: 2, fields: fields([("code", 1u32)]), field_ranges: no_ranges() },
+    ]
+    m.struct_order = [0, 2]
+    m.enums = [BirEnumDef { def: 1, variants: [variant("Ok", fields([("v", 2u32)]), no_ranges()), variant("Err_1", fields([("error", 3u32)]), no_ranges())], group: [] }]
+    m.enum_order = [1]
+    // Add a fallible callback function (def 3) returning Result<CLong, Err> (ty 4) so `c_call` sees `s.fail_cbs.len() == 1`.
+    let cb_fn = BirFunction {
+        def: 3, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        return_type: 4, slots: [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue }],
+        reg_types: [4], blocks: [BirBlock { id: 0, label: "entry", insts: [], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.Some(m.enums[0].clone()), wired: [], needs: [], call_caps: [], export_name: Option.None, counted: Option.None,
+    }
+    m.functions.push(BirFunctionEntry { def: 3, function: cb_fn })
+    let memo = emit_memo(m)
+
+    // 1. Direct `c_call` IR check: `CRet.TargetInt` + fallible callback stages through `%ccres_`
+    //    and never stores raw `i64` directly to `%areg_0` before `c_propagate_cb_fail`.
+    let caller = sample_wire_or_empty().module.functions[0].function.clone()
+    caller.return_type = 4
+    caller.reg_types = [4]
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let ctx = FnCtx { f: caller.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, caller), ownership: FnOwnership { slots: [], regs: [fl], blocks: [] }, strings: static_strings() }
+    let fe_c = plain_frame(); fe_c.frame.regs = ["%r0"]
+    let cb_sig = CSignature {
+        symbol: "p13_c_with_cb", kind: FfiKind.Plain,
+        params: [CParam.Callback { index: 0u8 }],
+        ret: CRet.TargetInt { kind: CTargetIntKind.Long, signed: true },
+        errno: false, variadic_from: Option.None,
+        callbacks: [CCallback { params: [CParam.Int { scalar: BirScalar.I64 }], ret: CRet.Void, target: Option.Some(3u32), captures: 0 }],
+    }
+    let ccall_ir = ""
+    c_call(mut ccall_ir, mut fe_c, ctx, m, mut memo, 0, Option.None, cb_sig, [])?
+    assert ccall_ir.contains("%ccres_") && !ccall_ir.contains("ptr %areg_0, align 8\n  %cpgfp_")
+    assert ccall_ir.contains("store i64 %ccres_") && ccall_ir.contains(", ptr %cbokf_")
+
+    // 2. Live clang -O2 execution of `c_propagate_cb_fail` for both Ok and Err outcomes.
+    let fe = plain_frame()
+    let body: str = ""
+    c_propagate_cb_fail(mut body, mut fe, m, mut memo, 0, 1, CRet.TargetInt { kind: CTargetIntKind.Long, signed: true }, "%ok_word", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 1, cb_res_al: 8, id: 7 }])?
+    assert body.contains("store i64 %ok_word, ptr %cbokf_7, align 8")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ety = enum_type_name(require_tagged(m, mut memo, 1, "a test result")?)
+        let ir: str = ""
+        push_unit_typedefs(mut ir, m, mut memo, [4u32], [], [])?
+        ir.push("%Env = type { [0 x i64], i64, $ety }\n$DECL_MEMCPY\n$DECL_MEMSET\n")
+        ir.push("define void @p13_cb_ti(i64 %failed, i64 %ok_word, ptr %out) {\nentry:\n  %areg_0 = alloca $ety, align 8\n  %env = alloca %Env, align 8\n")
+        ir.push("  %fp = getelementptr inbounds %Env, ptr %env, i64 0, i32 1\n  store i64 %failed, ptr %fp, align 8\n")
+        ir.push("  %ep = getelementptr inbounds %Env, ptr %env, i64 0, i32 2\n  store { i64, i64 } { i64 1, i64 777 }, ptr %ep, align 8\n$body")
+        ir.push("  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %areg_0, i64 16, i1 false)\n  ret void\n}\n")
+        ir_judge(cc, "p13_cb_ti", ir)?
+        let dir = std.os.temp_dir("/tmp", "blood-p13-cb-ti")?
+        shard_test_write("$dir/r.ll", ir)?
+        let h = "#include <stdint.h>\nextern void p13_cb_ti(int64_t failed, int64_t ok_word, int64_t *out);\n"
+        h.push("int main(void) {\n  int64_t ok[2] = { 99, 99 }, err[2] = { 99, 99 };\n")
+        h.push("  p13_cb_ti(0, -12345, ok); p13_cb_ti(1, -12345, err);\n")
+        h.push("  if ((ok[0] & 0xff) != 0 || ok[1] != -12345) return 1;\n")
+        h.push("  return ((err[0] & 0xff) == 1 && err[1] == 777) ? 0 : 2;\n}\n")
+        shard_test_write("$dir/h.c", h)?
+        let out = shard_test_command(["-c", "$cc -Wno-override-module -O2 \"$$1/h.c\" \"$$1/r.ll\" -o \"$$1/run\" && \"$$1/run\"; echo exit=$$?", "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("exit=0")
+    } }
+}
+
+/// A failed `@errno` call leaves the caller's live `Option<Handle>` alone: the handle word is
+/// staged in the call's scratch slot and written back only on the success arm. A writable C
+/// struct aliases the caller's own record, so its `bool` tag is still validated after the join.
+test "a failed errno C call leaves a handle out-parameter live place alone and still checks struct tags" {
+    let m = empty_module()
+    m.refs = [tlayout(0x9a1), tlayout(0x9a2), tlayout(0x9a3), tcallee(0x9a4)]
+    m.types = [
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Enum { def: 0 },
+        BirTypeNode.Enum { def: 1 },
+        BirTypeNode.Bool,
+        BirTypeNode.Struct { def: 2 },
+        ty_scalar(BirScalar.I32),
+    ]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [variant("H", fields([("addr", 0u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 1, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 1u32)]), no_ranges())], group: [] },
+    ]
+    m.enum_order = [0, 1]
+    m.structs = [BirStructDef { def: 2, fields: fields([("ok", 3u32)]), field_ranges: no_ranges() }]
+    m.struct_order = [2]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 5
+    f.reg_types = [5, 5]
+    f.params = [
+        BirParam { name: "out", slot: 0, ty: 2, convention: ParamConvention.Inout },
+        BirParam { name: "st", slot: 1, ty: 4, convention: ParamConvention.Inout },
+    ]
+    f.slots = [
+        BirSlot { id: 0, name: "out", ty: 2, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "st", ty: 4, kind: BirSlotKind.ParamInout },
+    ]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags], regs: [flags, flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_out" }, SlotStorage.Ptr { name: "%s_st" }]
+    fe.frame.regs = ["%r0", "%r1"]
+    fe.states = [SlotState.Init, SlotState.Init]
+    let sig = CSignature {
+        symbol: "c_eout", kind: FfiKind.Plain,
+        params: [CParam.HandlePtr { nullable: true }, CParam.StructPtr { writable: true, nullable: false }],
+        ret: CRet.Int { scalar: BirScalar.I32 }, errno: true, variadic_from: Option.None, callbacks: [],
+    }
+    let allocs = ""
+    let slots = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig.clone())?
+    assert allocs == "  %call_arg_0_0_0 = alloca i64, align 8\n"
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.Some(1), sig, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout },
+        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Inout },
+    ])?
+    let stage_at = body.find("store i64 %hokw_0, ptr %call_arg_0_0_0, align 8") ?? 999999u64
+    let fail_at = body.find("br i1 %cerrf_") ?? 0u64
+    assert stage_at < fail_at
+    let success_at = body.find("\ncpost_") ?? 999999u64
+    let postx_at = body.find("\ncpostx_") ?? 999999u64
+    let tag_at = body.find("cvt") ?? 0u64
+    let go_at = body.find("\ncwbgo_") ?? 999999u64
+    let x_at = body.find("\ncwbx_") ?? 999999u64
+    let back_at = body.find("store i64 %wv_0, ptr %hhfld_0, align 8") ?? 0u64
+    assert success_at < 999999u64 && postx_at < 999999u64
+    assert tag_at > postx_at && body.contains("assertion_failed")
+    assert go_at > tag_at && back_at > go_at && back_at < x_at
+    let after_join = body.split("\ncpostx_")[1]
+    assert after_join.contains("br i1 %cerrf_") && after_join.contains("label %cwbgo_") && after_join.contains("label %cwbx_")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = "source_filename = \"p13_eout\"\n@.fn_00000000000000000000000000000000 = private unnamed_addr constant [2 x i8] c\"f\\00\", align 1\n"
+        push_unit_typedefs(mut ir, m, mut memo, [2u32, 4u32], [], [])?
+        let seen_t = Set.new<str>()
+        for t in fe.traps.sites { if seen_t.insert(t.text.clone()) { ir.push(t.text) } }
+        ir.push("declare i32 @c_eout(ptr, ptr) nounwind\ndeclare ptr @__errno_location() nounwind\n")
+        ir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n$DECL_MEMSET\n")
+        ir.push("define i32 @p13_eout_probe(ptr %s_out, ptr %s_st) #0 {\nentry_alloca:\n${allocs}${body}  ret i32 0\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "p13_eout", ir)?
+    } }
+}
+
+/// A fieldless-enum C return splits the success arm at its tag check, and a fallible call with a
+/// C string and staged out-parameters joins failure and NUL-guard writeback skips without a phi
+/// over the success block. Tags are checked before any out-parameter is written back.
+test "a fallible C call with a fieldless enum return and staged out-parameters validates tags before writeback under clang" {
+    let m = empty_module()
+    m.refs = [tlayout(0x9b1), tlayout(0x9b2), tlayout(0x9b3), tlayout(0x9b4), tcallee(0x9b5)]
+    m.types = [
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Enum { def: 0 },
+        BirTypeNode.Enum { def: 1 },
+        BirTypeNode.Bool,
+        BirTypeNode.Struct { def: 2 },
+        ty_scalar(BirScalar.I32),
+        BirTypeNode.Str,
+        BirTypeNode.Enum { def: 3 },
+    ]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [variant("H", fields([("addr", 0u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 1, variants: [variant("None", [], no_ranges()), variant("Some", fields([("value", 1u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 3, variants: [variant("A", [], no_ranges()), variant("B", [], no_ranges())], group: [], repr: BirRepr.Tag { tag: BirScalar.I32 } },
+    ]
+    m.enum_order = [0, 1, 3]
+    m.structs = [BirStructDef { def: 2, fields: fields([("ok", 3u32)]), field_ranges: no_ranges() }]
+    m.struct_order = [2]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 7
+    f.reg_types = [7, 5]
+    f.params = [
+        BirParam { name: "out", slot: 0, ty: 2, convention: ParamConvention.Inout },
+        BirParam { name: "st", slot: 1, ty: 4, convention: ParamConvention.Inout },
+        BirParam { name: "s", slot: 2, ty: 6, convention: ParamConvention.Read },
+        BirParam { name: "n", slot: 3, ty: 5, convention: ParamConvention.Inout },
+    ]
+    f.slots = [
+        BirSlot { id: 0, name: "out", ty: 2, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "st", ty: 4, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 2, name: "s", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 3, name: "n", ty: 5, kind: BirSlotKind.ParamInout },
+    ]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags, flags, flags], regs: [flags, flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_out" }, SlotStorage.Ptr { name: "%s_st" }, SlotStorage.Ptr { name: "%s_s" }, SlotStorage.Ptr { name: "%s_n" }]
+    fe.frame.regs = ["%r0", "%r1"]
+    fe.states = [SlotState.Init, SlotState.Init, SlotState.Init, SlotState.Init]
+    let sig = CSignature {
+        symbol: "c_fenum_out", kind: FfiKind.Plain,
+        params: [CParam.HandlePtr { nullable: true }, CParam.StructPtr { writable: true, nullable: false }, CParam.CStr, CParam.ScalarPtr { scalar: BirScalar.I32, nullable: false }],
+        ret: CRet.Int { scalar: BirScalar.I32 }, errno: true, variadic_from: Option.None, callbacks: [],
+    }
+    let allocs = ""
+    let slots = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut slots, c, m, mut memo, sig.clone())?
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.Some(1), sig, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout },
+        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Inout },
+        BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Read },
+        BirCallArg.ByPlace { place: BirPlace { root: 3, projections: [] }, convention: ParamConvention.Inout },
+    ])?
+    let success_at = body.find("\ncpost_") ?? 999999u64
+    let ret_tag_at = body.find("cetag_") ?? 0u64
+    let postx_at = body.find("\ncpostx_") ?? 999999u64
+    assert success_at < ret_tag_at && ret_tag_at < postx_at
+    assert body.contains("br label %cpostx_")
+    assert body.contains("%cwbsk_") && body.contains("= phi i1 [ %cerrf_") && body.contains("[ true, %cnul_fail_")
+    let tag_at = body.find("cvt") ?? 0u64
+    let wb_at = body.find("store i32 %spfin_") ?? 0u64
+    let back_at = body.find("store i64 %wv_0, ptr %hhfld_0, align 8") ?? 0u64
+    let go_at = body.find("\ncwbgo_") ?? 999999u64
+    let x_at = body.find("\ncwbx_") ?? 999999u64
+    assert postx_at < tag_at && tag_at < go_at && wb_at > go_at && wb_at < x_at && back_at > go_at && back_at < x_at
+    let after_join = body.split("\ncpostx_")[1]
+    assert after_join.contains("br i1 %cwbsk_") && after_join.contains("label %cwbgo_") && after_join.contains("label %cwbx_")
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = "source_filename = \"p13_fenum_out\"\n${fe_blame_sym(fe)} = private constant [2 x i8] c\"f\\00\", align 1\n"
+        push_unit_typedefs(mut ir, m, mut memo, [2u32, 4u32], [], [])?
+        let seen_t = Set.new<str>()
+        for t in fe.traps.sites { if seen_t.insert(t.text.clone()) { ir.push(t.text) } }
+        ir.push("declare i32 @c_fenum_out(ptr, ptr, ptr, ptr) nounwind\ndeclare ptr @__errno_location() nounwind\n")
+        ir.push("declare ptr @memchr(ptr, i32, i64) nounwind\ndeclare ptr @malloc(i64) nounwind\ndeclare void @free(ptr) nounwind\n")
+        ir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\ndeclare void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\n")
+        ir.push("$DECL_MEMCPY\n$DECL_MEMSET\n")
+        ir.push("define i32 @p13_fenum_out_probe(ptr %s_out, ptr %s_st, ptr %s_s, ptr %s_n) #0 {\nentry_alloca:\n${allocs}${body}  ret i32 0\n}\n${UNIT_ATTRS}")
+        ir_judge(cc, "p13_fenum_out", ir)?
+    } }
+}
+
+/// One `CParam.TargetIntPtr` call (`mut CLong`) on `target`: the IR, the scratch slots its plan
+/// allocates, and the ones the call took.
+priv fn tip_call(target: LlvmTarget) -> (str, u64, u64) fails { BodyGap } {
+    let m = empty_module()
+    m.refs = [tlayout(11)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.I64)]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 0
+    f.reg_types = [0]
+    f.params = [BirParam { name: "w", slot: 0, ty: 1, convention: ParamConvention.Inout }]
+    f.slots = [BirSlot { id: 0, name: "w", ty: 1, kind: BirSlotKind.ParamInout }]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags], regs: [flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_w" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init]
+    let sig = CSignature { symbol: "c_len", kind: FfiKind.Plain, params: [CParam.TargetIntPtr { kind: CTargetIntKind.Long, signed: true }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let allocs = ""
+    let planned = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut planned, c, m, mut memo, sig.clone())?
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Inout }])?
+    (body, planned.next, fe.call_slots.next)
+}
+
+/// `mut CLong` (a C `long *`): C reads and writes a scratch cell of the target's width. On Linux
+/// that is the word itself; on Win64, where `long` is 32 bits, the word is cut into it (trapping
+/// when it does not fit) and the cell is sign-extended back into the word after the call.
+test "a mut target-sized int crosses as a scratch cell of the target's width and widens back" {
+    let (linux, lplan, lused) = tip_call(LlvmTarget.X86_64Linux)?
+    assert lplan == 1 && lused == 1
+    assert linux.contains("store i64 %ctw_") && !linux.contains("trunc i64") && linux.contains("load i64, ptr") && !linux.contains("sext")
+    let (win, wplan, wused) = tip_call(LlvmTarget.X86_64Windows)?
+    assert wplan == 1 && wused == 1
+    assert win.contains("trunc i64") && win.contains("store i32 %ctn_") && win.contains("sext i32 %spfin_") && win.contains("store i64 %spwide_")
+}
+
+/// Helper: run `c_call` on `target` passing nested `Outer { Inner { CSize, CLong }, u32 }` by
+/// value (`StructVal`), read-only pointer (`StructPtr`), and mutable pointer (`StructPtr`).
+priv fn nested_ti_ccall(target: LlvmTarget) -> str fails { BodyGap } {
+    let m = empty_module()
+    m.refs = [tlayout(51), tlayout(52), tlayout(53), tlayout(54)]
+    // 0: (), 1: i64, 2: u32, 3: CLong (def 0), 4: CSize (def 1), 5: Inner (def 2), 6: Outer (def 3)
+    m.types = [
+        BirTypeNode.Unit, ty_scalar(BirScalar.I64), ty_scalar(BirScalar.U32),
+        BirTypeNode.Struct { def: 0 }, BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 }, BirTypeNode.Struct { def: 3 },
+    ]
+    m.structs = [
+        BirStructDef { def: 0, fields: fields([("bits", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.TargetInt { kind: CTargetIntKind.Long, signed: true }, align: 0 },
+        BirStructDef { def: 1, fields: fields([("bits", 1u32)]), field_ranges: no_ranges(), repr: BirRepr.TargetInt { kind: CTargetIntKind.Size, signed: false }, align: 0 },
+        BirStructDef { def: 2, fields: fields([("len", 4u32), ("off", 3u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
+        BirStructDef { def: 3, fields: fields([("inner", 5u32), ("tag", 2u32)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false }, align: 0 },
+    ]
+    m.struct_order = [0, 1, 2, 3]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 6
+    f.reg_types = [6]
+    f.params = [
+        BirParam { name: "a", slot: 0, ty: 6, convention: ParamConvention.Move },
+        BirParam { name: "b", slot: 1, ty: 6, convention: ParamConvention.Read },
+        BirParam { name: "out", slot: 2, ty: 6, convention: ParamConvention.Inout },
+    ]
+    f.slots = [
+        BirSlot { id: 0, name: "a", ty: 6, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 6, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "out", ty: 6, kind: BirSlotKind.ParamInout },
+    ]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo_for(m, target)
+    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [flags, flags, flags], regs: [flags], blocks: [] }, strings: static_strings() }
+    let fe = plain_frame()
+    fe.frame.slots = [SlotStorage.Ptr { name: "%s_a" }, SlotStorage.Ptr { name: "%s_b" }, SlotStorage.Ptr { name: "%s_out" }]
+    fe.frame.regs = ["%r0"]
+    fe.states = [SlotState.Init, SlotState.Init, SlotState.Init]
+    let sig = CSignature {
+        symbol: "c_nested_ti", kind: FfiKind.Plain,
+        params: [
+            CParam.StructVal { def: 3 },
+            CParam.StructPtr { writable: false, nullable: false },
+            CParam.StructPtr { writable: true, nullable: false },
+        ],
+        ret: CRet.StructVal { def: 3 }, errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let allocs = ""
+    let planned = CallSlots { block: 0, inst: 0, next: 0 }
+    c_allocas(mut allocs, fe, mut planned, c, m, mut memo, sig.clone())?
+    let body = ""
+    c_call(mut body, mut fe, c, m, mut memo, 0, Option.None, sig, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Move },
+        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read },
+        BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Inout },
+    ])?
+    body
+}
+
+test "c_call lowers nested CLong/CSize structs on 64-bit LP64 targets and refuses 32-bit target-int widths" {
+    let linux_ir = nested_ti_ccall(LlvmTarget.X86_64Linux)?
+    assert linux_ir.contains("@c_nested_ti(")
+    let mac_ir = nested_ti_ccall(LlvmTarget.Aarch64MacOs)?
+    assert mac_ir.contains("@c_nested_ti(")
+    assert try { let _ = nested_ti_ccall(LlvmTarget.X86_64Windows)?; false } catch { BodyGap { reason } => reason.contains("32 bits") }
+    assert try { let _ = nested_ti_ccall(LlvmTarget.Wasm32Unknown)?; false } catch { BodyGap { reason } => reason.contains("32 bits") }
+}
+
+priv fn cc_assert_cstr_b32(ir: str) {
+    assert ir.contains(DECL_TRAP)
+    assert ir.contains("%csnhi_") && ir.contains("csn_trap_") && ir.contains("csngo_")
+    let p_hi = ub_at(ir, "%csnhi_")
+    let p_trp = ub_at(ir, "csn_trap_")
+    let p_go = ub_at(ir, "csngo_")
+    let p_tr = ub_at(ir, "%csnl_")
+    let p_mc = ub_at(ir, "call ptr @memchr(ptr readonly ")
+    assert p_hi < p_trp && p_trp < p_go && p_go < p_tr && p_tr < p_mc && p_mc < ir.len
+}
+
+priv fn cc_cstr_argv_wire(move target: str) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, BirTypeNode.Str, BirTypeNode.Slice { elem: 1 }]
+    m.refs = [tcallee(0xB26u64)]
+    let sig_cstr = CSignature { symbol: "c_take_str", kind: FfiKind.Plain, params: [CParam.CStr], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_argv = CSignature { symbol: "c_take_argv", kind: FfiKind.Plain, params: [CParam.Argv], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let params: Vec<BirParam> = [
+        BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "av", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "av", ty: 2, kind: BirSlotKind.ParamValue },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_cstr, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] }),
+        ir_probe_inst(BirOp.CCall { dst: 1, errno: Option.None, sig: sig_argv, args: [BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }] }),
+        ir_probe_const(2, BirLiteral.Unit),
+    ]
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, params, slots, 0, [0, 0, 0], insts, 2) })
+    BirWire { target, entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn cc_by(reg: u32) -> BirCallArg { BirCallArg.ByValue { reg, convention: ParamConvention.Read } }
+
+priv fn cc_b32_size_wire(move target: str) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32), ty_scalar(BirScalar.I64)]
+    m.refs = [tcallee(0xB27u64)]
+    let u = CParam.Int { scalar: BirScalar.U64 }
+    let i3 = CParam.Int { scalar: BirScalar.I32 }
+    let sig_mc = CSignature { symbol: "memchr", kind: FfiKind.Plain, params: [u, u, u], ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_ms = CSignature { symbol: "memset", kind: FfiKind.Plain, params: [u, u, u], ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_cmp = CSignature { symbol: "memcmp", kind: FfiKind.Plain, params: [u, u, u], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_rd = CSignature { symbol: "read", kind: FfiKind.Plain, params: [i3, u, u], ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_sn = CSignature { symbol: "snprintf", kind: FfiKind.Plain, params: [u, u, u], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.Some(3u8), callbacks: [] }
+    let params: Vec<BirParam> = [
+        BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "fd", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "fd", ty: 2, kind: BirSlotKind.ParamValue },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CCall { dst: 2, errno: Option.None, sig: sig_mc, args: [cc_by(0), cc_by(0), cc_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 3, errno: Option.None, sig: sig_ms, args: [cc_by(0), cc_by(0), cc_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 4, errno: Option.None, sig: sig_cmp, args: [cc_by(0), cc_by(0), cc_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 5, errno: Option.None, sig: sig_rd, args: [cc_by(1), cc_by(0), cc_by(0)] }),
+        ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: sig_sn, args: [cc_by(0), cc_by(0), cc_by(0)] }),
+        ir_probe_const(7, BirLiteral.Unit),
+    ]
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, params, slots, 0, [1, 2, 1, 1, 2, 3, 2, 0], insts, 7) })
+    BirWire { target, entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "B32 c_string_guards and CB32Arg.Size guard len > i32::MAX before trunc while keeping B64 unchanged" {
+    for sym in ["read", "write", "memcmp", "memcpy", "memmove"] {
+        let Option.Some(nw) = c_b32_narrow(sym, 3) else { assert false; break }
+        assert c_b32_arg(nw, 2) is Option.Some(CB32Arg.Size)
+    }
+    for sym in ["memchr", "memset"] {
+        let Option.Some(nw) = c_b32_narrow(sym, 3) else { assert false; break }
+        assert c_b32_arg(nw, 1) is Option.Some(CB32Arg.Trunc)
+        assert c_b32_arg(nw, 2) is Option.Some(CB32Arg.Size)
+    }
+    let Option.Some(snw) = c_b32_narrow("snprintf", 4) else { assert false; return }
+    assert c_b32_arg(snw, 1) is Option.Some(CB32Arg.Size)
+
+    let cstr32 = emit_fn_unit(ir_probe_unit(cc_cstr_argv_wire("wasm32-unknown-unknown"), [])?)?
+    let cstr32_wasi = emit_fn_unit(ir_probe_unit(cc_cstr_argv_wire("wasm32-wasip1"), [])?)?
+    cc_assert_cstr_b32(cstr32)
+    cc_assert_cstr_b32(cstr32_wasi)
+    let cstr64 = emit_fn_unit(ir_probe_unit(cc_cstr_argv_wire("x86_64-unknown-linux-gnu"), [])?)?
+    assert !cstr64.contains("2147483647") && !cstr64.contains("llvm.trap") && !cstr64.contains("trunc i64")
+
+    let sz32 = emit_fn_unit(ir_probe_unit(cc_b32_size_wire("wasm32-unknown-unknown"), [])?)?
+    assert sz32.contains(DECL_TRAP)
+    assert sz32.contains("%cszhi_") && sz32.contains("csz_trap_") && sz32.contains("csz_go_")
+    assert sz32.contains("icmp ugt i64 %r_0, 2147483647")
+    // Five guarded `size_t` arguments (`memchr`, `memset`, `memcmp`, `read`, `snprintf`); `memchr`
+    // and `memset` arg 1 (`int c`) stay plain `trunc i64 ... to i32` without a trap block.
+    assert sz32.split("csz_trap_").len() == 11
+    let sz64 = emit_fn_unit(ir_probe_unit(cc_b32_size_wire("x86_64-unknown-linux-gnu"), [])?)?
+    assert !sz64.contains("2147483647") && !sz64.contains("llvm.trap") && !sz64.contains("cszhi_")
+
+    // A slice-typed `write(i32, [u8])` already narrows its count in CParam.Slice, so `c_b32_needs_trap`
+    // stays false and emits no spurious `@llvm.trap` declaration.
+    let wm = empty_module()
+    wm.types = [ty_scalar(BirScalar.I32), ty_scalar(BirScalar.U8), ty_slice(1), ty_scalar(BirScalar.I64)]
+    wm.refs = [tcallee(0xB28u64)]
+    let wsig = CSignature { symbol: "write", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.I32 }, CParam.Slice { writable: false }], ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let wmemo = emit_memo_at(wm, PtrWidth.B32)
+    let wdecls: Vec<EmitRow> = []
+    collect_ccall_decls(wm, mut wmemo, LlvmTarget.Wasm32Wasi, wsig, mut wdecls)?
+    assert !rows_text(wdecls).contains("llvm.trap")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        ir_judge(cc, "ccall_cstr_argv_b32", "target triple = \"wasm32-unknown-unknown\"\n${cstr32}")?
+        ir_judge(cc, "ccall_cstr_argv_b64", cstr64)?
+        ir_judge(cc, "ccall_b32_size_b32", "target triple = \"wasm32-unknown-unknown\"\n${sz32}")?
+        ir_judge(cc, "ccall_b32_size_b64", sz64)?
+    }
+}
+
+/// Builds a one-function module calling `sig` with `n_args` copies of raw `u64` register 0 on
+/// `target`.
+priv fn cc_b32_ptr_wire(move target: str, hash: u64, move sig: CSignature, n_args: u64) -> BirWire {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(.U64)]
+    m.refs = [tcallee(hash)]
+    let call_args: Vec<BirCallArg> = []
+    for _ in 0..n_args { call_args.push(cc_by(0)) }
+    let ret_ty: u32 = if sig.ret is .Void { 0 } else { 1 }
+    let params: Vec<BirParam> = [BirParam { name: "p", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "p", ty: 1, kind: .ParamValue }]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(BirOp.CCall { dst: 1, errno: .None, sig, args: call_args }),
+        ir_probe_const(2, BirLiteral.Unit),
+    ]
+    let f = ir_probe_fn(0, params, slots, 0, [1, ret_ty, 0], insts, 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire {
+        target, entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None,
+    }
+}
+
+/// Asserts that a B32 `free(u64)` unit declares `DECL_TRAP` and guards `addr > u32::MAX` before
+/// `inttoptr` while allowing `0` and avoiding `i32::MAX`.
+priv fn cc_assert_b32_ptr_free(ir: str) {
+    assert ir.contains(DECL_TRAP)
+    assert !ir.contains("2147483647")
+    assert !ir.contains("icmp eq i64 %r_0, 0")
+    let hi_at = ub_at(ir, "%cptrhi_1 = icmp ugt i64 %r_0, 4294967295\n")
+    let br_at = ub_at(ir, "br i1 %cptrhi_1, label %cptr_trap_1, label %cptr_go_1")
+    let trap_at = ub_at(ir, "cptr_trap_1:\n  call void @llvm.trap()\n  unreachable\n")
+    let go_at = ub_at(ir, "cptr_go_1:\n")
+    let ptr_at = ub_at(ir, "%csz_a0_0 = inttoptr i64 %r_0 to ptr\n")
+    let call_at = ub_at(ir, "call void (ptr) @free(ptr %csz_a0_0)\n")
+    assert hi_at < br_at
+    assert br_at < trap_at
+    assert trap_at < go_at
+    assert go_at < ptr_at
+    assert ptr_at < call_at
+    assert call_at < ir.len()
+}
+
+/// Returns whether `collect_ccall_decls` registers `@llvm.trap` for `sig` on `target`.
+priv fn cc_decls_need_trap(target: LlvmTarget, sig: CSignature) -> bool fails { BodyGap } {
+    let m = empty_module()
+    m.refs = [tcallee(0xB2C)]
+    let memo = emit_memo_for(m, target)
+    let decls: Vec<EmitRow> = []
+    collect_ccall_decls(m, mut memo, target, sig, mut decls)?
+    rows_text(decls).contains(DECL_TRAP)
+}
+
+/// On `PtrWidth.B32`, `CB32Arg.Ptr` traps on unsigned `addr > u32::MAX` (`4294967295`) before
+/// `inttoptr` while allowing `0` (`NULL`), declares `DECL_TRAP` even when only `nw.ptrs` carries a
+/// raw `i64`, and leaves `PtrWidth.B64` IR and pointer-typed/saturating-only signatures unchanged.
+test "B32 CB32Arg.Ptr traps above u32::MAX, allows null, and declares llvm.trap" {
+    let u = CParam.Int { scalar: .U64 }
+    let csz = CParam.TargetInt { kind: .Size, signed: false }
+    let pu8 = CParam.ScalarPtr { scalar: .U8, nullable: true }
+    let pu64 = CParam.ScalarPtr { scalar: .U64, nullable: false }
+    let sig_free = w32_raw_sig("free", [u], .Void, .None)
+    let sig_realloc = w32_raw_sig("realloc", [u, u], .Int { scalar: .U64 }, .None)
+    let sig_pm = w32_raw_sig("posix_memalign", [u, u, u], .Int { scalar: .I32 }, .None)
+    let sig_strlen = w32_raw_sig("strlen", [u], .Int { scalar: .U64 }, .None)
+    let sig_memcpy = w32_raw_sig("memcpy", [u, u, u], .Int { scalar: .U64 }, .None)
+    let sig_memcpy_csz = w32_raw_sig("memcpy", [u, u, csz], .Int { scalar: .U64 }, .None)
+    let sig_sn_csz = w32_raw_sig("snprintf", [u, csz, u], .Int { scalar: .I32 }, .Some(3))
+
+    for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
+        assert cc_decls_need_trap(target, sig_free)?
+        assert cc_decls_need_trap(target, sig_realloc)?
+        assert cc_decls_need_trap(target, sig_pm)?
+        assert cc_decls_need_trap(target, sig_strlen)?
+        assert cc_decls_need_trap(target, sig_memcpy_csz)?
+        assert cc_decls_need_trap(target, sig_sn_csz)?
+        assert cc_decls_need_trap(
+            target, w32_raw_sig("memcpy", [pu8, u, csz], .Int { scalar: .U64 }, .None),
+        )?
+        assert cc_decls_need_trap(
+            target, w32_raw_sig("snprintf", [pu8, csz, u], .Int { scalar: .I32 }, .Some(3)),
+        )?
+
+        // Pointer-typed and saturate-only signatures must not emit a spurious `@llvm.trap`.
+        assert !cc_decls_need_trap(target, w32_raw_sig("free", [pu8], .Void, .None))?
+        assert !cc_decls_need_trap(
+            target, w32_raw_sig("realloc", [pu8, u], .Int { scalar: .U64 }, .None),
+        )?
+        assert !cc_decls_need_trap(
+            target, w32_raw_sig("posix_memalign", [pu64, u, u], .Int { scalar: .I32 }, .None),
+        )?
+        let h = CParam.Handle { nullable: false }
+        let sig_h = w32_raw_sig("strlen", [h], .Int { scalar: .U64 }, .None)
+        assert !cc_decls_need_trap(target, sig_h)?
+        assert !cc_decls_need_trap(
+            target, w32_raw_sig("malloc", [u], .Int { scalar: .U64 }, .None),
+        )?
+        assert !cc_decls_need_trap(
+            target, w32_raw_sig("calloc", [u, u], .Int { scalar: .U64 }, .None),
+        )?
+    }
+
+    assert !cc_decls_need_trap(.X86_64Linux, sig_free)?
+    assert !cc_decls_need_trap(.X86_64Linux, sig_realloc)?
+    assert !cc_decls_need_trap(.X86_64Linux, sig_strlen)?
+
+    // Shared `memo`/`decls`: a pointer-typed `free` first must not suppress `DECL_TRAP` for a
+    // later raw-`u64` `free`.
+    let sm = empty_module()
+    sm.refs = [tcallee(0xB2D)]
+    let smemo = emit_memo_for(sm, .Wasm32Unknown)
+    let sdecls: Vec<EmitRow> = []
+    let sig_fp = w32_raw_sig("free", [pu8], .Void, .None)
+    collect_ccall_decls(sm, mut smemo, .Wasm32Unknown, sig_fp, mut sdecls)?
+    assert !rows_text(sdecls).contains(DECL_TRAP)
+    collect_ccall_decls(sm, mut smemo, .Wasm32Unknown, sig_free, mut sdecls)?
+    assert rows_text(sdecls).contains(DECL_TRAP)
+
+    // A `free(u64)`-only unit has no `nw.size` operand yet emits `DECL_TRAP` and a `u32::MAX` guard
+    // ahead of `inttoptr`, without rejecting `0` or using `i32::MAX`.
+    let free_w = cc_b32_ptr_wire("wasm32-unknown-unknown", 0xB29, sig_free.clone(), 1)
+    let free32 = emit_fn_unit(ir_probe_unit(free_w, [])?)?
+    let free_wasi_w = cc_b32_ptr_wire("wasm32-wasip1", 0xB29, sig_free.clone(), 1)
+    let free_wasi = emit_fn_unit(ir_probe_unit(free_wasi_w, [])?)?
+    cc_assert_b32_ptr_free(free32)
+    cc_assert_b32_ptr_free(free_wasi)
+
+    // Two `CB32Arg.Ptr` operands on `memcpy(u64, u64, u64)` get distinct trap blocks plus one size
+    // trap.
+    let mc_w = cc_b32_ptr_wire("wasm32-unknown-unknown", 0xB2A, sig_memcpy, 3)
+    let mc32 = emit_fn_unit(ir_probe_unit(mc_w, [])?)?
+    assert mc32.split("cptr_trap_").len() == 5
+    assert mc32.split("csz_trap_").len() == 3
+    assert mc32.split("4294967295").len() == 3
+    assert mc32.split("2147483647").len() == 2
+
+    // `PtrWidth.B64` keeps the raw `i64` call untouched.
+    let free64_w = cc_b32_ptr_wire("x86_64-unknown-linux-gnu", 0xB2B, sig_free, 1)
+    let free64 = emit_fn_unit(ir_probe_unit(free64_w, [])?)?
+    assert !free64.contains("4294967295")
+    assert !free64.contains("cptrhi_")
+    assert !free64.contains("llvm.trap")
+    assert !free64.contains("inttoptr")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "ccall_b32_ptr_free", "target triple = \"wasm32-unknown-unknown\"\n${free32}")?
+        ir_judge(cc, "ccall_b32_ptr_memcpy", "target triple = \"wasm32-unknown-unknown\"\n${mc32}")?
+        ir_judge(cc, "ccall_b64_ptr_free", free64)?
+    }
+}
+
+/// Helper context for missing-symbol `@c_symbol` + typed `@indirect` tests on `target`.
+/// Types: 0=Unit, 1=u64, 2=i32, 3=i64, 4=u8, 5=bool, 6=CFn (@repr(transparent) u64), 7=Big48.
+priv fn cc_missing_addr_ctx(target: LlvmTarget) -> (FnCtx, FnEmitter, EmitMemo, BirModule) {
+    let m = empty_module()
+    m.refs = [tcallee(0xB647u64), tlayout(0xB648u64), tlayout(0xB649u64)]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.I32),
+        ty_scalar(BirScalar.I64),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Bool,
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+    ]
+    let u64_f = fields([("a", 1u32), ("b", 1u32), ("c", 1u32), ("d", 1u32), ("e", 1u32), ("f", 1u32)])
+    m.structs = [
+        BirStructDef { def: 1, fields: [BirField { name: "addr", ty: 1, private: true }], field_ranges: [Option.None], repr: BirRepr.Transparent, align: 0 },
+        BirStructDef { def: 2, fields: u64_f, field_ranges: no_ranges(), repr: BirRepr.C { nopad: true }, align: 0 },
+    ]
+    m.struct_order = [1, 2]
+    let pw = target_ptr_width(target)
+    let memo = emit_memo_at(m, pw)
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 2
+    // regs: 0=CFn, 1=u64 fp, 2=i32 ret, 3=u8 arg, 4=bool ret, 5=Big48 ret, 6=i64 ret, 7=i64 arg, 8=u64 scalar dst
+    f.reg_types = [6, 1, 2, 4, 5, 7, 3, 3, 1]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx {
+        f: f.clone(), target, abi: for_function(m, mut memo.abi, f),
+        ownership: FnOwnership { slots: [], regs: Vec.filled(9u64, flags), blocks: [] },
+        strings: static_strings(),
+    }
+    let fe = plain_frame()
+    fe.target = target
+    fe.ptr_width = pw
+    fe.frame.regs = ["%r0", "%r1", "%r2", "%r3", "%r4", "%r5", "%r6", "%r7", "%r8"]
+    (c, fe, memo, m)
+}
+
+priv fn cc_addr_sig(symbol: str) -> CSignature {
+    CSignature { symbol: symbol.clone(), kind: FfiKind.Address, params: [], ret: CRet.Handle { nullable: false }, errno: false, variadic_from: Option.None, callbacks: [] }
+}
+
+priv fn cc_merge_shard(target_triple: str, first: Vec<EmitRow>, second: Vec<EmitRow>) -> str fails { BodyGap } {
+    let assembly = new_assembly()
+    for row in first { shard_add_row(mut assembly, row)? }
+    for row in second { shard_add_row(mut assembly, row)? }
+    shard_finish(assembly, ShardConfig { target: target_triple.clone() })?
+}
+
+test "missing-symbol @c_symbol traps via canonical stub instead of escaping to typed @indirect calls" {
+    let sig_addr_kq = cc_addr_sig("kqueue")
+    let sig_addr_ivar = cc_addr_sig("class_addIvar")
+    let sig_addr_blk = cc_addr_sig("_Block_copy")
+    let sig_addr_ep = cc_addr_sig("epoll_create1")
+    let sig_addr_labs = cc_addr_sig("labs")
+    let sig_direct_kq = CSignature { symbol: "kqueue", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_direct_blk = CSignature { symbol: "_Block_copy", kind: FfiKind.Plain, params: [CParam.Handle { nullable: false }], ret: CRet.Handle { nullable: false }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let u64_p = CParam.Int { scalar: BirScalar.U64 }
+    let u8_p = CParam.Int { scalar: BirScalar.U8 }
+    let i64_p = CParam.Int { scalar: BirScalar.I64 }
+    let sig_ind_i32 = CSignature { symbol: "indirect:kq", kind: FfiKind.Indirect, params: [u64_p], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_ind_bool = CSignature { symbol: "indirect:ivar", kind: FfiKind.Indirect, params: [u64_p, u8_p], ret: CRet.Int { scalar: BirScalar.U8 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_ind_sret = CSignature { symbol: "indirect:sret", kind: FfiKind.Indirect, params: [u64_p], ret: CRet.StructVal { def: 2 }, errno: false, variadic_from: Option.None, callbacks: [] }
+    let sig_ind_i64 = CSignature { symbol: "indirect:blk", kind: FfiKind.Indirect, params: [u64_p, i64_p], ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.None, callbacks: [] }
+
+    // 1. Linux lacks Darwin-only symbols: @c_symbol traps via missing_c_stub_call instead of ptrtoint.
+    let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(LlvmTarget.X86_64Linux)
+    let b_kq = ""
+    c_call(mut b_kq, mut fe, c, m, mut memo, 0, Option.None, sig_addr_kq, [])?
+    b_kq.push("  %r1 = load i64, ptr %areg_0, align 8\n")
+    c_call(mut b_kq, mut fe, c, m, mut memo, 2, Option.None, sig_ind_i32, [cc_by(1)])?
+    assert b_kq.contains("call void @kqueue()\n  unreachable\n")
+    assert !b_kq.contains("ptrtoint ptr @kqueue")
+
+    let b_ivar = ""
+    c_call(mut b_ivar, mut fe, c, m, mut memo, 0, Option.None, sig_addr_ivar, [])?
+    b_ivar.push("  %r1 = load i64, ptr %areg_0, align 8\n")
+    c_call(mut b_ivar, mut fe, c, m, mut memo, 4, Option.None, sig_ind_bool, [cc_by(1), cc_by(3)])?
+    assert b_ivar.contains("call void @class_addIvar()\n  unreachable\n")
+    assert !b_ivar.contains("ptrtoint ptr @class_addIvar")
+
+    let b_sret = ""
+    c_call(mut b_sret, mut fe, c, m, mut memo, 0, Option.None, sig_addr_kq, [])?
+    b_sret.push("  %r1 = load i64, ptr %areg_0, align 8\n")
+    c_call(mut b_sret, mut fe, c, m, mut memo, 5, Option.None, sig_ind_sret, [cc_by(1)])?
+    assert b_sret.contains("call void @kqueue()\n  unreachable\n")
+    assert !b_sret.contains("ptrtoint ptr @kqueue")
+
+    let b_blk = ""
+    c_call(mut b_blk, mut fe, c, m, mut memo, 8, Option.None, sig_addr_blk, [])?
+    c_call(mut b_blk, mut fe, c, m, mut memo, 6, Option.None, sig_ind_i64, [cc_by(8), cc_by(7)])?
+    assert b_blk.contains("call ptr @_Block_copy(ptr poison)\n  unreachable\n")
+    assert b_blk.contains("%r8 = freeze i64 poison\n")
+    assert !b_blk.contains("ptrtoint ptr @_Block_copy")
+
+    // Present symbols on Linux (epoll_create1, labs) keep taking their link-time address.
+    let b_present = ""
+    c_call(mut b_present, mut fe, c, m, mut memo, 0, Option.None, sig_addr_ep, [])?
+    c_call(mut b_present, mut fe, c, m, mut memo, 0, Option.None, sig_addr_labs, [])?
+    assert b_present.contains("ptrtoint ptr @epoll_create1 to i64")
+    assert b_present.contains("ptrtoint ptr @labs to i64")
+
+    // 2. collect_ccall_decls and collect_unit_c_decls emit the canonical stub + llvm.trap without
+    // external global placeholders, and merge cleanly in either order with a same-shard direct call.
+    let d_addr_only: Vec<EmitRow> = []
+    collect_ccall_decls(m, mut memo, LlvmTarget.X86_64Linux, sig_addr_kq, mut d_addr_only)?
+    assert d_addr_only.len() == 2
+    assert rows_text(d_addr_only).contains("define internal void @kqueue()")
+    assert rows_text(d_addr_only).contains("llvm.trap")
+
+    let unit_addr_ops: Vec<BirOp> = [
+        BirOp.CCall { dst: 0, errno: Option.None, sig: sig_addr_kq.clone(), args: [] },
+        BirOp.CCall { dst: 0, errno: Option.None, sig: sig_addr_ivar, args: [] },
+        BirOp.CCall { dst: 0, errno: Option.None, sig: sig_addr_blk, args: [] },
+    ]
+    let unit_dir_ops: Vec<BirOp> = [
+        BirOp.CCall { dst: 2, errno: Option.None, sig: sig_direct_kq, args: [] },
+        BirOp.CCall { dst: 0, errno: Option.None, sig: sig_direct_blk, args: [] },
+    ]
+    let rows_a = collect_unit_c_decls(m, LlvmTarget.X86_64Linux, unit_addr_ops, mut memo)?
+    let rows_b = collect_unit_c_decls(m, LlvmTarget.X86_64Linux, unit_dir_ops, mut memo)?
+    let shard_ab = cc_merge_shard("x86_64-unknown-linux-gnu", rows_a, rows_b)?
+    let shard_ba = cc_merge_shard("x86_64-unknown-linux-gnu", rows_b, rows_a)?
+    assert shard_ab == shard_ba
+    assert shard_ab.contains("define internal void @kqueue()")
+    assert shard_ab.contains("define internal void @class_addIvar()")
+    assert shard_ab.contains("define internal ptr @_Block_copy(ptr)")
+    assert !shard_ab.contains("@kqueue = external global")
+    assert !shard_ab.contains("@class_addIvar = external global")
+    assert !shard_ab.contains("@_Block_copy = external global")
+
+    // 3. Cross-target checks: Darwin, AArch64 Linux, Windows MSVC, and wasm32.
+    let (cd, fed, memod, md): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(LlvmTarget.Aarch64MacOs)
+    let b_dar = ""
+    c_call(mut b_dar, mut fed, cd, md, mut memod, 0, Option.None, sig_addr_kq, [])?
+    c_call(mut b_dar, mut fed, cd, md, mut memod, 0, Option.None, sig_addr_ep, [])?
+    assert b_dar.contains("ptrtoint ptr @kqueue to i64")
+    assert b_dar.contains("call void @epoll_create1()\n  unreachable\n")
+    let d_dar_kq: Vec<EmitRow> = []
+    collect_ccall_decls(md, mut memod, LlvmTarget.Aarch64MacOs, cc_addr_sig("kqueue"), mut d_dar_kq)?
+    assert d_dar_kq.len() == 0
+
+    for tgt in [LlvmTarget.Aarch64Linux, LlvmTarget.X86_64Windows, LlvmTarget.Wasm32Unknown] {
+        let (ct, fet, memot, mt): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(tgt)
+        let bt = ""
+        c_call(mut bt, mut fet, ct, mt, mut memot, 0, Option.None, cc_addr_sig("kqueue"), [])?
+        assert bt.contains("call void @kqueue()\n  unreachable\n") && !bt.contains("ptrtoint ptr @kqueue")
+        let dt = rows_text(collect_unit_c_decls(mt, tgt, [BirOp.CCall { dst: 0, errno: Option.None, sig: cc_addr_sig("epoll_create1"), args: [] }, BirOp.CCall { dst: 0, errno: Option.None, sig: cc_addr_sig("labs"), args: [] }], mut memot)?)
+        assert dt.contains("@labs = external global i8")
+        if tgt is LlvmTarget.Aarch64Linux {
+            assert dt.contains("@epoll_create1 = external global i8")
+        } else {
+            assert dt.contains("define internal void @epoll_create1()") && !dt.contains("@epoll_create1 = external global")
+        }
+    }
+
+    // 4. Verify IR with opt-23 (verify + lint) and clang-23 at -O0/-O2 across targets, then run on Linux.
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let ir = "source_filename = \"missing_addr_indirect\"\n"
+        push_unit_typedefs(mut ir, m, mut memo, [7u32], [], [])?
+        for line in row_lines(rows_a) { ir.push(line); ir.push("\n") }
+        ir.push("${fe_blame_sym(fe)} = private constant [2 x i8] c\"f\\00\"\n")
+        let seen_sites: Vec<str> = []
+        push_trap_site_defs(mut ir, sorted_defs(fe.traps.sites), mut seen_sites)
+        ir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+        ir.push("define i32 @probe_kq(i32 %take_i) #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n  %take = icmp ne i32 %take_i, 0\n  br i1 %take, label %go, label %skip\ngo:\n${b_kq}  ret i32 %r2\nskip:\n  ret i32 77\n}\n")
+        ir.push("define zeroext i8 @probe_ivar(i8 zeroext %r3) #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n${b_ivar}  %z = zext i1 %r4 to i8\n  ret i8 %z\n}\n")
+        ir.push("define void @probe_sret() #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n  %areg_5 = alloca [48 x i8], align 8\n${b_sret}  ret void\n}\n")
+        ir.push("define i64 @probe_blk(i64 %r7) #0 {\nentry:\n${b_blk}  ret i64 %r6\n}\n\n${UNIT_ATTRS}")
+        let dir = std.os.temp_dir("/tmp", "blood-missing-addr")?
+        shard_test_write("$dir/m.ll", ir)?
+        let (cw, few, memow, mw): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(LlvmTarget.Wasm32Unknown)
+        let bw = ""
+        c_call(mut bw, mut few, cw, mw, mut memow, 0, Option.None, cc_addr_sig("kqueue"), [])?
+        bw.push("  %r1 = load i64, ptr %areg_0, align 8\n")
+        c_call(mut bw, mut few, cw, mw, mut memow, 2, Option.None, sig_ind_i32, [cc_by(1)])?
+        let bw_blk = ""
+        c_call(mut bw_blk, mut few, cw, mw, mut memow, 8, Option.None, cc_addr_sig("_Block_copy"), [])?
+        c_call(mut bw_blk, mut few, cw, mw, mut memow, 6, Option.None, sig_ind_i64, [cc_by(8), cc_by(7)])?
+        let rw = collect_unit_c_decls(mw, LlvmTarget.Wasm32Unknown, [BirOp.CCall { dst: 0, errno: Option.None, sig: cc_addr_sig("kqueue"), args: [] }, BirOp.CCall { dst: 8, errno: Option.None, sig: cc_addr_sig("_Block_copy"), args: [] }], mut memow)?
+        let wir = "source_filename = \"missing_addr_wasm\"\ntarget datalayout = \"${shard_layout(LlvmTarget.Wasm32Unknown)}\"\ntarget triple = \"wasm32-unknown-unknown\"\n"
+        for line in row_lines(rw) { wir.push(line); wir.push("\n") }
+        wir.push("${fe_blame_sym(few)} = private constant [2 x i8] c\"f\\00\"\n")
+        for t in sorted_defs(few.traps.sites) { wir.push(t.text) }
+        wir.push("declare void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+        wir.push("define i32 @probe_w_kq() #0 {\nentry:\n  %areg_0 = alloca i64, align 8\n${bw}  ret i32 %r2\n}\n")
+        wir.push("define i64 @probe_w_blk(i64 %r7) #0 {\nentry:\n${bw_blk}  ret i64 %r6\n}\n\n${UNIT_ATTRS}")
+        shard_test_write("$dir/w.ll", wir)?
+        let h = "#include <signal.h>\n#include <stdint.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
+        h.push("void __blood_trap_assertion_failed(const void *s) { (void)s; _exit(42); }\n")
+        h.push("extern int32_t probe_kq(int take);\n")
+        h.push("extern uint8_t probe_ivar(uint8_t v);\n")
+        h.push("extern void probe_sret(void);\n")
+        h.push("extern int64_t probe_blk(int64_t x);\n")
+        h.push("int main(void) {\n  if (probe_kq(0) != 77) return 1;\n")
+        h.push("  for (int k = 0; k < 4; k++) {\n    pid_t p = fork();\n    if (!p) { if (k == 0) (void)probe_kq(1); else if (k == 1) (void)probe_ivar(3); else if (k == 2) probe_sret(); else (void)probe_blk(9); _exit(0); }\n")
+        h.push("    int st = 0; waitpid(p, &st, 0);\n    if (!WIFSIGNALED(st) || (WTERMSIG(st) != SIGILL && WTERMSIG(st) != SIGTRAP)) return 10 + k;\n  }\n  return 0;\n}\n")
+        shard_test_write("$dir/h.c", h)?
+        let cmd = "set -e; "
+        cmd.push("if command -v opt-23 >/dev/null 2>&1; then opt-23 -passes=verify -disable-output \"$$1/m.ll\"; opt-23 -passes=lint -disable-output \"$$1/m.ll\" 2>\"$$1/lint.txt\"; if grep -q 'Undefined behavior' \"$$1/lint.txt\"; then cat \"$$1/lint.txt\" >&2; exit 1; fi; fi; ")
+        cmd.push("if command -v opt-23 >/dev/null 2>&1; then opt-23 -passes=verify -disable-output \"$$1/w.ll\"; opt-23 -passes=lint -disable-output \"$$1/w.ll\" 2>\"$$1/wlint.txt\"; if grep -q 'Undefined behavior' \"$$1/wlint.txt\"; then cat \"$$1/wlint.txt\" >&2; exit 1; fi; fi; ")
+        cmd.push("$cc -x ir -target wasm32-unknown-unknown -Wno-override-module -O0 -c \"$$1/w.ll\" -o \"$$1/w0.o\"; ")
+        cmd.push("$cc -x ir -target wasm32-unknown-unknown -Wno-override-module -O2 -c \"$$1/w.ll\" -o \"$$1/w2.o\"; ")
+        cmd.push("for tgt in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc wasm32-unknown-unknown; do ")
+        cmd.push("$cc -x ir -target $$tgt -Wno-override-module -O0 -c \"$$1/m.ll\" -o \"$$1/o0.o\"; ")
+        cmd.push("$cc -x ir -target $$tgt -Wno-override-module -O2 -c \"$$1/m.ll\" -o \"$$1/o2.o\"; done; ")
+        cmd.push("$cc -std=gnu11 -Wall -Wextra -Werror -Wno-override-module -O0 \"$$1/h.c\" \"$$1/m.ll\" -o \"$$1/run0\" && \"$$1/run0\"; ")
+        cmd.push("$cc -std=gnu11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/h.c\" \"$$1/m.ll\" -o \"$$1/run2\" && \"$$1/run2\"; ")
+        cmd.push("echo OK")
+        let out = shard_test_command(["-c", cmd, "sh", dir.clone()])?
+        std.os.remove_all(dir)?
+        assert out.contains("OK")
+    } }
+}
+
+/// b1176: a fallible C call whose result enum is an all-ZST `Fieldless` shape stages its tag in an
+/// entry cell, reads a distinct callback result's tag directly from the callback env, and a missing
+/// symbol freezes the `i8` carrier instead of leaving the result uninitialized.
+test "b1176: c_propagate_cb_fail and c_emit_missing_sym handle Fieldless all-ZST result enums" {
+    let m = empty_module()
+    m.refs = [tlayout(1), tlayout(2), tlayout(3)]
+    // 0: (), 1: i32, 2: enum def 0, 3: enum def 1, 4: enum def 2
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.I32), ty_enum(0), ty_enum(1), ty_enum(2)]
+    m.enums = [
+        BirEnumDef { def: 0, variants: [
+            variant("Ok", fields([("value", 0u32)]), no_ranges()),
+            variant("UnitErr", fields([("error", 0u32)]), no_ranges())
+        ], group: [] },
+        BirEnumDef { def: 1, variants: [
+            variant("Ok", fields([("value", 1u32)]), no_ranges()),
+            variant("UnitErr", fields([("error", 0u32)]), no_ranges())
+        ], group: [] },
+        BirEnumDef { def: 2, variants: [
+            variant("Ok", fields([("value", 0u32)]), no_ranges()),
+            variant("Other", fields([("error", 0u32)]), no_ranges()),
+            variant("UnitErr", fields([("error", 0u32)]), no_ranges())
+        ], group: [] },
+    ]
+    m.enum_order = [0, 1, 2]
+    let memo = emit_memo(m)
+    match enum_abi_kind(m, mut memo.abi, 0) {
+        Option.Some(EnumAbiKind.Fieldless { tag_scalar }) => assert tag_scalar is BirScalar.U8
+        _ => assert false
+    }
+    match enum_abi_kind(m, mut memo.abi, 2) {
+        Option.Some(EnumAbiKind.Fieldless { tag_scalar }) => assert tag_scalar is BirScalar.U8
+        _ => assert false
+    }
+    assert !(enum_abi_kind(m, mut memo.abi, 1) is Option.Some(EnumAbiKind.Fieldless { .. }))
+
+    // Same callback result type: the 1-byte tag is copied through the entry alloca and loaded back.
+    let fe_same = plain_frame()
+    fe_same.frame.regs = ["%r_0"]
+    let same_body = ""
+    c_propagate_cb_fail(mut same_body, mut fe_same, m, mut memo, 0, 0, CRet.Void, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 0, cb_res_al: 8, id: 3 }])?
+    let same_allocas = take_entry_allocas(mut fe_same)
+    let same_alloca_ir = ""
+    push_ir_allocas(mut same_alloca_ir, same_allocas)
+    assert same_alloca_ir == "  %cbdst_3 = alloca i8, align 1\n"
+    assert same_body.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 1 %cbdst_3, ptr nonnull align 8 %cbsrc_3, i64 1, i1 false)")
+    assert same_body.split("cbdone_3:")[1].contains("%r_0 = load i8, ptr %cbdst_3, align 1")
+
+    // Distinct Fieldless result enums: load the source tag directly and store the remapped tag.
+    let fe_dist = plain_frame()
+    fe_dist.frame.regs = ["%r_0"]
+    let dist_body = ""
+    c_propagate_cb_fail(mut dist_body, mut fe_dist, m, mut memo, 0, 2, CRet.Void, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 0, cb_res_al: 8, id: 5 }])?
+    let dist_allocas = take_entry_allocas(mut fe_dist)
+    assert dist_allocas.len() == 1 && dist_allocas[0].name == "%cbdst_5" && dist_allocas[0].ty == "i8" && dist_allocas[0].align == 1
+    assert dist_body.contains("  %cbst_5 = load i8, ptr %cbsrc_5, align 1\n")
+    assert !dist_body.contains("%ncd_5") && !dist_body.contains("%nce_5")
+    assert dist_body.contains("store i8 2, ptr %cbdst_5, align 1") && !dist_body.contains("store i8 1, ptr %cbdst_5, align 1")
+    assert dist_body.split("cbdone_5:")[1].contains("%r_0 = load i8, ptr %cbdst_5, align 1")
+
+    // Fieldless source into a tagged result: load the i8 tag directly and store it at the tag slot.
+    let fe_tag = plain_frame()
+    fe_tag.frame.regs = ["%r_0"]
+    let tag_body = ""
+    c_propagate_cb_fail(mut tag_body, mut fe_tag, m, mut memo, 0, 1, CRet.Int { scalar: BirScalar.I32 }, "%okv", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 0, cb_res_al: 8, id: 5 }])?
+    assert tag_body.contains("  %cbst_5 = load i8, ptr %cbsrc_5, align 1\n")
+    assert !tag_body.contains("%ncd_5") && !tag_body.contains("%nce_5")
+    assert tag_body.contains("store i8 1, ptr %cbdtp_5, align 1")
+    assert tag_body.contains("store i32 %okv, ptr %cbokf_5, align 4")
+    assert !tag_body.contains("%r_0 = load")
+
+    // Missing symbol with CRet.Void still freezes the Fieldless result's i8 carrier.
+    let mf = sample_wire_or_empty().module.functions[0].function.clone()
+    mf.return_type = 2
+    mf.reg_types = [2]
+    let wflags = RcFlags { needs_zero: false, borrowed: false }
+    let wc = FnCtx { f: mf.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, mf), ownership: FnOwnership { slots: [], regs: [wflags], blocks: [] }, strings: static_strings() }
+    let wfe = plain_frame()
+    wfe.frame.regs = ["%r_0"]
+    let miss_body = ""
+    c_emit_missing_sym(mut miss_body, mut wfe, wc, m, mut memo, 0, Option.None, CRet.Void, "absent_sym")
+    assert miss_body.contains("call void @absent_sym()") && miss_body.contains("  %r_0 = freeze i8 poison\n")
+}
+
+/// b1176 through the real unit emitter: `value_frame` binds a CRet.Void destination to `"0"`;
+/// `call_allocas` restores its SSA name for a non-Unit (Fieldless) result so missing-symbol freeze
+/// and fallible-callback tag load write `%r_0`, and empty-record StructVal results still finish Ok.
+test "b1176: emit_fn_unit keeps SSA name for CRet.Void Fieldless results (missing-sym and fallible callback) and handles empty-record StructVal" {
+    let unit_err = BirEnumDef { def: 1, variants: [
+        variant("Ok", fields([("value", 0u32)]), no_ranges()),
+        variant("UnitErr", fields([("error", 0u32)]), no_ranges()),
+    ], group: [] }
+
+    // 1. Missing symbol on Linux: the Fieldless result is frozen under its real SSA name.
+    let m1 = empty_module()
+    m1.refs = [tcallee(0xB701u64), tlayout(0xB702u64)]
+    m1.types = [BirTypeNode.Unit, ty_enum(1)]
+    m1.enums = [unit_err.clone()]
+    m1.enum_order = [1]
+    let sig_kq = CSignature { symbol: "kqueue", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let f1 = ir_probe_fn(0, [], [], 1, [1], [ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_kq, args: [] })], 0)
+    m1.functions.push(BirFunctionEntry { def: 0, function: f1 })
+    let w1 = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m1, library: Option<AbiPlan>.None }
+    let ir1 = emit_fn_unit(ir_probe_unit(w1, [])?)?
+    assert ir1.contains("call void @kqueue()") && ir1.contains("unreachable")
+    assert ir1.contains("%r_0 = freeze i8 poison")
+    assert !ir1.contains("  0 = freeze")
+
+    // 2. Fallible callback whose result enum is the Fieldless all-ZST shape: the entry alloca is
+    // staged and loaded into %r_0, never into the literal "0".
+    let m2 = empty_module()
+    m2.refs = [tcallee(0xB703u64), tlayout(0xB704u64), tcallee(0xB705u64)]
+    m2.types = [BirTypeNode.Unit, ty_enum(1)]
+    m2.enums = [unit_err.clone()]
+    m2.enum_order = [1]
+    let cb_target = ir_probe_fn(2, [], [], 1, [1], [ir_probe_const(0, BirLiteral.Unit)], 0)
+    cb_target.fails = Option.Some(unit_err.clone())
+    let cb = CCallback { params: [], ret: CRet.Void, target: Option.Some(2u32), captures: 0 }
+    let sig_cb = CSignature { symbol: "c_void_cb", kind: FfiKind.Plain, params: [CParam.Callback { index: 0u8 }], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [cb] }
+    let f2 = ir_probe_fn(0, [], [], 1, [1], [ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_cb, args: [] })], 0)
+    m2.functions = [BirFunctionEntry { def: 0, function: f2 }, BirFunctionEntry { def: 2, function: cb_target }]
+    let w2 = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m2, library: Option<AbiPlan>.None }
+    let ir2 = emit_fn_unit(ir_probe_unit(w2, [])?)?
+    assert ir2.contains("%cbdst_") && ir2.contains("= alloca i8, align 1")
+    assert ir2.contains("%r_0 = load i8, ptr %cbdst_")
+    assert !ir2.contains("  0 = load")
+
+    // A CRet.Void call whose destination is Unit keeps the constant "0" binding and still compiles.
+    let m_unit = empty_module()
+    m_unit.refs = [tcallee(0xB706u64)]
+    m_unit.types = [BirTypeNode.Unit]
+    let sig_unit = CSignature { symbol: "c_void_unit", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] }
+    let f_unit = ir_probe_fn(0, [], [], 0, [0], [ir_probe_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: sig_unit, args: [] })], 0)
+    m_unit.functions.push(BirFunctionEntry { def: 0, function: f_unit })
+    let w_unit = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m_unit, library: Option<AbiPlan>.None }
+    let ir_unit = emit_fn_unit(ir_probe_unit(w_unit, [])?)?
+    assert ir_unit.contains("call void") && ir_unit.contains("@c_void_unit()")
+    assert ir_unit.contains("ret i8 0")
+    assert !ir_unit.contains("%r_0")
+
+    // 3. Empty-record StructVal through c_propagate_cb_fail with a Fieldless dst: Ok writes tag 0
+    // to the entry cell and cbdone loads the i8 result into %r_0.
+    let m3 = empty_module()
+    m3.refs = [tlayout(0xB707u64), tlayout(0xB708u64), tlayout(0xB709u64)]
+    // 0: (), 1: EmptyStruct (def 0), 2: i32, 3: Enum def 1, 4: Enum def 2
+    m3.types = [BirTypeNode.Unit, BirTypeNode.Struct { def: 0 }, ty_scalar(BirScalar.I32), ty_enum(1), ty_enum(2)]
+    m3.structs = [BirStructDef { def: 0, fields: [], field_ranges: [] }]
+    m3.struct_order = [0]
+    m3.enums = [
+        BirEnumDef { def: 1, variants: [
+            variant("Ok", fields([("value", 1u32)]), no_ranges()),
+            variant("UnitErr", fields([("error", 0u32)]), no_ranges()),
+        ], group: [] },
+        BirEnumDef { def: 2, variants: [
+            variant("Ok", fields([("value", 0u32)]), no_ranges()),
+            variant("UnitErr", fields([("error", 0u32)]), no_ranges()),
+        ], group: [] },
+    ]
+    m3.enum_order = [1, 2]
+    let memo3 = emit_memo(m3)
+    match enum_abi_kind(m3, mut memo3.abi, 1) {
+        Option.Some(EnumAbiKind.Fieldless { tag_scalar }) => assert tag_scalar is BirScalar.U8
+        _ => assert false
+    }
+    let fe3 = plain_frame()
+    fe3.frame.regs = ["%r_0"]
+    let body3 = ""
+    c_propagate_cb_fail(mut body3, mut fe3, m3, mut memo3, 0, 1, CRet.StructVal { def: 0 }, "", "", [CFallibleCb { env_ptr: "%env", env_ty: "%Env", cb_res_def: 2, cb_res_al: 8, id: 7 }])?
+    let allocas3 = take_entry_allocas(mut fe3)
+    assert allocas3.len() == 1 && allocas3[0].name == "%cbdst_7" && allocas3[0].ty == "i8" && allocas3[0].align == 1
+    assert body3.contains("store i8 0, ptr %cbdst_7, align 1")
+    assert body3.split("cbdone_7:")[1].contains("%r_0 = load i8, ptr %cbdst_7, align 1")
+
+    let fe_bad = plain_frame()
+    let nonempty_ok = BirEnumDef { def: 9, variants: [
+        variant("Ok", fields([("value", 2u32)]), no_ranges()),
+        variant("UnitErr", fields([("error", 0u32)]), no_ranges()),
+    ], group: [] }
+    let dl_empty = body_layout(m3, mut memo3.abi, 1)?
+    let out_bad = ""
+    let got_gap = try {
+        c_ok_record(mut out_bad, fe_bad, m3, mut memo3, nonempty_ok, dl_empty, Option.None, "%cbdst_8", 8, true)?
+        false
+    } catch {
+        BodyGap { reason } => reason.contains("non-empty")
+    }
+    assert got_gap && out_bad.len == 0
+}

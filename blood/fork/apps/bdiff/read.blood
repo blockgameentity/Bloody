@@ -1,0 +1,656 @@
+namespace bdiff
+
+priv const SCAN_CHUNK: u64 = 65_536
+priv const STRIPE_SIZE: u64 = 16 * SCAN_CHUNK
+
+/// Compare independent ranges with positioned reads. A worker returns
+/// the first unverified chunk, never a claim about bytes past a short
+/// read. Descriptors stay open in the parent until every task joins.
+priv fn equal_until(a: i32, b: i32, start: u64, end: u64) -> u64 needs { std.os.Libc } {
+    let left = std.bytes.Bytes.with_capacity(SCAN_CHUNK)
+    let right = std.bytes.Bytes.with_capacity(SCAN_CHUNK)
+    let at = start
+    while at < end {
+        let n = std.num.min(SCAN_CHUNK, end - at)
+        left.clear()
+        right.clear()
+        let na = try { left.read_at(a, at, n)? } catch { std.os.Errno { .. } => return at }
+        let nb = try { right.read_at(b, at, n)? } catch { std.os.Errno { .. } => return at }
+        if na != n || nb != n || !left.view_of().eq(right.view_of()) { break }
+        at += n
+    }
+    at
+}
+
+/// Reduce from the front: matches after the first difference cannot
+/// extend the prefix. Keep cuts on the serial scanner's chunk grid.
+priv fn prefix_wave(a: i32, b: i32, start: u64, end: u64, width: u64) -> u64
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    if width == 1 { return equal_until(a, b, start, end) }
+    // Range `k` is `cuts[k]..cuts[k + 1]`; each cut splits its prefix on the chunk grid.
+    let cuts = Vec.filled<u64>(width + 1, start)
+    cuts[width] = end
+    for j in 0..width - 1 {
+        let k = width - j
+        let chunks = (cuts[k] - start - 1) / SCAN_CHUNK + 1
+        cuts[k - 1] = start + chunks * (k - 1) / k * SCAN_CHUNK
+    }
+    let ks = Vec.with_capacity<u64>(width)
+    for k in 0..width { ks.push(k) }
+    let stops = std.tasks.par_map(ks.view_of(), |k: u64| -> u64 { equal_until(a, b, cuts[k], cuts[k + 1]) })
+    for k in 0..width - 1 {
+        if stops[k] < cuts[k + 1] { return stops[k] }
+    }
+    stops[width - 1]
+}
+
+/// Bound speculative I/O on a same-size edit. A wave reads at most
+/// 1 MiB per worker before checking for a mismatch in earlier ranges.
+priv fn parallel_prefix(a: i32, b: i32, start: u64, end: u64, width: u64) -> u64
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    let at = start
+    let wave = width * STRIPE_SIZE
+    while at < end {
+        let stop = at + std.num.min(end - at, wave)
+        let n = std.num.min(width, (stop - at - 1) / SCAN_CHUNK + 1)
+        at = prefix_wave(a, b, at, stop, n)
+        if at < stop { break }
+    }
+    at
+}
+
+/// Linux diffutils probes one filesystem block, not the editor library's
+/// 8 KiB sniff. The CLI always probes the start of the *original* input.
+priv const PROBE: u64 = 4096
+
+priv fn binary(d: [u8]) -> bool {
+    diff.is_binary(d[0..std.num.min(d.len, PROBE)])
+}
+
+priv fn incomplete(d: [u8]) -> bool {
+    d.len > 0 && d[d.len - 1] != '\n'
+}
+
+priv fn stats_line(o: Options, pair: Pair, s: diff.Stats) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    message(o, pair, "", " -> ", ": +${s.added} -${s.deleted} (${s.equal} unchanged)\n")?
+    if s.added + s.deleted == 0 { 0 } else { 1 }
+}
+
+priv fn same_result(o: Options, pair: Pair, binary_file: bool, lines: u64) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    if !o.stat || o.brief { return 0 }
+    if binary_file { return identical(o, pair)? }
+    stats_line(o, pair, diff.Stats { added: 0, deleted: 0, equal: lines })?
+}
+
+/// Whole lines skipped by the file scanner. Renderers need the first
+/// line number; --stat needs both counts to recover the original baseline.
+@derive(Copy)
+priv struct Omitted { priv before: u64 = 0, priv after: u64 = 0 }
+
+@derive(Copy)
+priv enum TrimState { Unclipped, Pretrimmed { win: diff.Window } }
+
+@inline(always)
+priv fn is_hws(c: u8) -> bool {
+    c == ' ' || (c <= 13u8 && c >= 9u8 && c != '\n')
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step_ws(a: [u8], mut i: u64, b: [u8], mut j: u64, space: diff.Space, prev_ws: bool) -> u8 {
+    let i0 = i; let j0 = j
+    while i < a.len && is_hws(a[i]) { i += 1u64 }
+    while j < b.len && is_hws(b[j]) { j += 1u64 }
+    if i == i0 && j == j0 { return 0u8 }
+    if (i == a.len || a[i] == '\n') && (j == b.len || b[j] == '\n') {
+        if i < a.len { i += 1u64 }; if j < b.len { j += 1u64 }; return 2u8
+    }
+    if space == .Trailing || (space == .Change && !prev_ws && (i == i0 || j == j0)) { 0u8 } else { 1u8 }
+}
+
+@overflow(wrap)
+priv fn same_lines_ws_tail(a: [u8], i0: u64, b: [u8], j0: u64, space: diff.Space, icase: bool, bol: bool, pws: bool) -> bool {
+    let i = i0; let j = j0; let at_bol = bol; let prev_ws = pws
+    while i < a.len && j < b.len {
+        let s = i
+        if icase { while i < a.len && j < b.len && std.text.ascii_lower(a[i]) == std.text.ascii_lower(b[j]) { i += 1u64; j += 1u64 } }
+        else { while i < a.len && j < b.len && a[i] == b[j] { i += 1u64; j += 1u64 } }
+        if i > s { let c = a[i - 1u64]; at_bol = c == '\n'; prev_ws = is_hws(c) }
+        if i == a.len || j == b.len { break }
+        let st = step_ws(a, mut i, b, mut j, space, prev_ws)
+        if st == 0u8 { return false }
+        at_bol = st == 2u8; prev_ws = false
+    }
+    if !at_bol {
+        while i < a.len && is_hws(a[i]) { i += 1u64 }; if i < a.len && a[i] == '\n' { i += 1u64 }
+        while j < b.len && is_hws(b[j]) { j += 1u64 }; if j < b.len && b[j] == '\n' { j += 1u64 }
+    }
+    i == a.len && j == b.len
+}
+
+@overflow(wrap)
+priv fn same_lines_ws(a: [u8], b: [u8], space: diff.Space) -> bool {
+    let i: u64 = 0u64; let j: u64 = 0u64; let at_bol = true; let prev_ws = false
+    if a.len >= 32u64 && b.len >= 32u64 {
+        let lima = a.len - 32u64; let limb = b.len - 32u64
+        while i <= lima && j <= limb {
+            let i0 = i
+            while i <= lima && j <= limb {
+                let m = (std.simd.u8x32.load(a, i) != std.simd.u8x32.load(b, j)).bitmask()
+                if m != 0u32 { let d = m.trailing_zeros().to_u64(); i += d; j += d; break }
+                i += 32u64; j += 32u64
+            }
+            prev_ws = if i > i0 { let c = a[i - 1u64]; at_bol = c == '\n'; is_hws(c) } else { false }
+            if i > lima || j > limb { break }
+            let st = step_ws(a, mut i, b, mut j, space, prev_ws)
+            if st == 0u8 { return false }
+            at_bol = st == 2u8; prev_ws = false
+        }
+    }
+    same_lines_ws_tail(a, i, b, j, space, false, at_bol, prev_ws)
+}
+
+@overflow(wrap)
+priv fn same_lines_ws_ic(a: [u8], b: [u8], space: diff.Space) -> bool {
+    let i: u64 = 0u64; let j: u64 = 0u64; let at_bol = true; let prev_ws = false
+    if a.len >= 32u64 && b.len >= 32u64 {
+        let lima = a.len - 32u64; let limb = b.len - 32u64
+        while i <= lima && j <= limb {
+            let i0 = i
+            while i <= lima && j <= limb {
+                let va = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(a, i))
+                let vb = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load(b, j))
+                let m = (va != vb).bitmask()
+                if m != 0u32 { let d = m.trailing_zeros().to_u64(); i += d; j += d; break }
+                i += 32u64; j += 32u64
+            }
+            prev_ws = if i > i0 { let c = a[i - 1u64]; at_bol = c == '\n'; is_hws(c) } else { false }
+            if i > lima || j > limb { break }
+            let st = step_ws(a, mut i, b, mut j, space, prev_ws)
+            if st == 0u8 { return false }
+            at_bol = st == 2u8; prev_ws = false
+        }
+    }
+    same_lines_ws_tail(a, i, b, j, space, true, at_bol, prev_ws)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crlf_matches_lf(cr: [u8], i: u64, lf: [u8], j: u64) -> bool {
+    cr.len - i > 1u64 && cr[i] == '\r' && cr[i + 1u64] == '\n' && lf[j] == '\n' && (j == 0u64 || lf[j - 1u64] != '\r')
+}
+
+@overflow(wrap)
+priv fn same_without_crlf(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0u64; let j: u64 = 0u64
+    if a.len >= 32u64 && b.len >= 32u64 {
+        let lima = a.len - 32u64; let limb = b.len - 32u64
+        while i <= lima && j <= limb {
+            let m = (std.simd.u8x32.load(a, i) != std.simd.u8x32.load(b, j)).bitmask()
+            if m == 0u32 { i += 32u64; j += 32u64; continue }
+            let d = m.trailing_zeros().to_u64(); i += d; j += d
+            if crlf_matches_lf(a, i, b, j) { i += 2u64; j += 1u64 }
+            else if crlf_matches_lf(b, j, a, i) { i += 1u64; j += 2u64 }
+            else { return false }
+        }
+    }
+    while i < a.len && j < b.len {
+        if a[i] == b[j] { i += 1u64; j += 1u64 }
+        else if crlf_matches_lf(a, i, b, j) { i += 2u64; j += 1u64 }
+        else if crlf_matches_lf(b, j, a, i) { i += 1u64; j += 2u64 }
+        else { return false }
+    }
+    i == a.len && j == b.len
+}
+
+@overflow(wrap)
+priv fn eq_and_count_nl(a: [u8], b: [u8]) -> (bool, u64) {
+    let n = a.len
+    if n != b.len { return (false, 0u64) }
+    let total: u64 = 0u64; let at: u64 = 0u64
+    if n >= 128u64 {
+        let nl = std.simd.u8x32.splat('\n'); let vz = std.simd.u8x32.splat(0u8); let vo = std.simd.u8x32.splat(1u8)
+        while n - at >= 128u64 {
+            let rem = (n - at) >> 7u64
+            let span = (if rem < 255u64 { rem } else { 255u64 }) << 7u64
+            let ba = a[at..at + span]; let bb = b[at..at + span]
+            if ba.len >= 128u64 && bb.len == ba.len {
+                let a0 = vz; let a1 = vz; let a2 = vz; let a3 = vz; let j: u64 = 0u64; let lim = ba.len - 128u64
+                while j <= lim {
+                    let x0 = std.simd.u8x32.load(ba, j); let x1 = std.simd.u8x32.load(ba, j + 32u64)
+                    let x2 = std.simd.u8x32.load(ba, j + 64u64); let x3 = std.simd.u8x32.load(ba, j + 96u64)
+                    let e0 = (x0 == std.simd.u8x32.load(bb, j)) & (x1 == std.simd.u8x32.load(bb, j + 32u64))
+                    let e1 = (x2 == std.simd.u8x32.load(bb, j + 64u64)) & (x3 == std.simd.u8x32.load(bb, j + 96u64))
+                    if (e0 & e1).bitmask() != 0xffff_ffffu32 { return (false, 0u64) }
+                    a0 = a0 + std.simd.u8x32.select(x0 == nl, vo, vz); a1 = a1 + std.simd.u8x32.select(x1 == nl, vo, vz)
+                    a2 = a2 + std.simd.u8x32.select(x2 == nl, vo, vz); a3 = a3 + std.simd.u8x32.select(x3 == nl, vo, vz)
+                    j += 128u64
+                }
+                let r0 = std.simd.u8x32.to_array(a0); let r1 = std.simd.u8x32.to_array(a1)
+                let r2 = std.simd.u8x32.to_array(a2); let r3 = std.simd.u8x32.to_array(a3)
+                for k in 0u64..32u64 { total += r0[k].to_u64() + r1[k].to_u64() + r2[k].to_u64() + r3[k].to_u64() }
+            }
+            at += span
+        }
+    }
+    if at < n { if !a[at..n].eq(b[at..n]) { return (false, 0u64) }; total += std.bytes.count_byte(a[at..n], '\n') }
+    (true, total)
+}
+
+priv fn report(a: [u8], b: [u8], o: Options, pair: Pair, omitted: Omitted, trim: TrimState) -> u8
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let columns = o.style is .Columns && !o.suppress_common && !o.brief && !o.stat
+    if !columns && !o.stat && o.comparison.normalizes() {
+        let sp = o.comparison.space
+        let eq = if sp == .Exact { diff.same_lines(a, b, o.comparison) }
+                 else if o.comparison.ignore_case { same_lines_ws_ic(a, b, sp) }
+                 else { same_lines_ws(a, b, sp) }
+        if eq { return 0 }
+        if o.brief && !o.comparison.ignore_blank { return differ(o, pair)? }
+    }
+    let c = match trim {
+        .Pretrimmed { win } => diff.compare_pretrimmed(a, b, o.comparison, win, o.margin()),
+        .Unclipped => diff.compare(a, b, o.comparison, o.margin()),
+    }
+    if o.stat && !o.brief {
+        let counts = c.visible_stats(a, b)
+        counts.equal += omitted.before + omitted.after
+        return stats_line(o, pair, counts)?
+    }
+    let changed = c.changed(a, b)
+    if !changed && !columns { return 0 }
+    if o.brief { return differ(o, pair)? }
+    let out = std.bytes.Bytes.with_capacity(65536)
+    push_preamble(mut out, o, pair)?
+    render(mut out, a, b, c, o, omitted.before)?
+    if changed { 1 } else { 0 }
+}
+
+/// Use the same line snapping as the in-memory patch API, even after a
+/// coarser block trim. A short middle never builds indexes for either tail.
+priv fn text_window(a: [u8], b: [u8], o: Options, pair: Pair, skipped: Omitted) -> u8
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    if (o.style is .Columns && !o.suppress_common && !o.stat) || a.len + b.len < 4096 {
+        return report(a, b, o, pair, skipped, .Unclipped)?
+    }
+    let w = diff.window(a, b, diff.context_gap(o.margin()))
+    let omitted = skipped
+    omitted.before += w.base()
+    if o.stat { omitted.after += diff.line_count(a[w.a_end()..a.len]) }
+    let trim = if o.comparison.normalizes() { TrimState.Unclipped } else { TrimState.Pretrimmed { win: w } }
+    report(a[w.start()..w.a_end()], b[w.start()..w.b_end()], o, pair, omitted, trim)?
+}
+
+priv fn prepare_text(d: [u8], o: Options, ed_script: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len + 1)
+    let _ = out.write_spare(d.len + 1, |mut sw: std.bytes.SpareWriter| -> () {
+        let start: u64 = 0
+        if o.strip_cr {
+            let at: u64 = 0
+            while at < d.len {
+                let cr = std.bytes.find_byte(d, at, d.len, '\r')
+                if cr + 1 >= d.len { break }
+                if d[cr + 1] == '\n' {
+                    sw.push_bytes(d[start..cr])
+                    start = cr + 1
+                }
+                at = cr + 1
+            }
+        }
+        sw.push_bytes(d[start..d.len])
+        if ed_script && incomplete(d) { sw.push('\n') }
+    })
+    out
+}
+
+priv fn strip_window(a: [u8], b: [u8], o: Options, pair: Pair, skipped: Omitted, ed_script: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    let columns = o.style is .Columns && !o.suppress_common && !o.brief && !o.stat
+    if o.strip_cr && !ed_script && !columns && !o.stat && !o.comparison.normalizes() && !o.comparison.ignore_blank {
+        if same_without_crlf(a, b) { return 0 }
+        if o.brief { return differ(o, pair)? }
+    }
+    let na = (ed_script && incomplete(a)) || (o.strip_cr && std.bytes.find_byte(a, 0, a.len, '\r') < a.len)
+    let nb = (ed_script && incomplete(b)) || (o.strip_cr && std.bytes.find_byte(b, 0, b.len, '\r') < b.len)
+    if !na && !nb { return text_window(a, b, o, pair, skipped)? }
+    if na && !nb { let sa = prepare_text(a, o, ed_script); return text_window(sa, b, o, pair, skipped)? }
+    if !na && nb { let sb = prepare_text(b, o, ed_script); return text_window(a, sb, o, pair, skipped)? }
+    let sa = prepare_text(a, o, ed_script)
+    let sb = prepare_text(b, o, ed_script)
+    text_window(sa, sb, o, pair, skipped)?
+}
+
+priv fn warn_ed(f: File, label: Option<std.path.OsPath>) needs { std.sys.Stdio, std.os.Libc } {
+    if label is .Some(l) { diagnostic("", l.view_of(), ": No newline at end of file\n") }
+    else { diagnostic("", f.path.view_of(), ": No newline at end of file\n") }
+}
+
+priv fn loaded(a: [u8], b: [u8], o: Options, pair: Pair) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError }
+{
+    let bin = !o.text && (binary(a) || binary(b))
+    let script = (o.style is .Ed | .ForwardEd) && (!o.brief || o.ignores()) && !o.stat
+    let warn = script && !bin && (incomplete(a) || incomplete(b))
+    if !warn && (bin || o.brief || o.style != .Columns || o.suppress_common) && a.eq(b) {
+        return same_result(o, pair, bin, if o.stat { diff.line_count(a) } else { 0 })?
+    }
+    if bin || (o.brief && !o.ignores()) { return differ(o, pair)? }
+    if !warn && !o.strip_cr { return text_window(a, b, o, pair, Omitted {})? }
+    if warn {
+        if incomplete(a) { warn_ed(pair.a, o.label_a) }
+        if incomplete(b) { warn_ed(pair.b, o.label_b) }
+    }
+    let code = strip_window(a, b, o, pair, Omitted {}, script)?
+    if warn { 2 } else { code }
+}
+
+priv fn materialize(f: File) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError }
+{
+    if f.source is .Missing { return std.bytes.Bytes.new() }
+    read_operand(f.path)?
+}
+
+/// On macOS, `/dev/fd` lives on `devfs`: `stat` on `/dev/fd/N`, `/dev/std*`, or any symlink to
+/// them reports that `devfs` device while `open` duplicates the caller's open file description.
+priv fn macos_devfs_dev() -> Option<u64> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    try { .Some(std.sys.stat_dev(std.os.stat_bytes(b"/dev/fd")?)) } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn fd_is_linux_kernfs(raw: i32) -> bool needs { std.os.Libc } {
+    let dir = std.os.DirFd.from_raw(raw)
+    let kern = dir.is_linux_kernfs()
+    let _ = std.os.DirFd.into_raw(move dir)
+    kern
+}
+
+@derive(Copy)
+priv struct RegularProbe {
+    /// `fstat` identity and `SEEK_CUR` when `fd` is a seekable regular file.
+    priv at: Option<(Identity, u64)> = .None
+    /// Length when `fd` is safe for positioned `scan` from byte 0 (offset 0, matching `inspect`
+    /// device on POSIX, and not a Linux zero-block kernel pseudo-file).
+    priv scan_len: Option<u64> = .None
+}
+
+priv fn probe_regular(fd: std.os.Fd, expected_dev: u64) -> RegularProbe needs { std.os.Libc } {
+    let st = try { fd.fstat()? } catch { std.os.Errno { .. } => return RegularProbe {} }
+    let info = std.sys.stat_meta(st)
+    if info.kind != .File { return RegularProbe {} }
+    // Positioned reads and mmap always start at byte 0; a non-zero or unseekable
+    // cursor (such as a shared open file description) must stream sequentially.
+    let pos = try { fd.lseek(0i64, std.os.SEEK_CUR)? } catch { std.os.Errno { .. } => return RegularProbe {} }
+    let id = Identity { device: info.dev, inode: info.inode }
+    let at: Option<(Identity, u64)> = .Some((id, pos))
+    if pos != 0u64 { return RegularProbe { at } }
+    // On macOS, stat on /dev/fd/N (including via a symlink) reports the devfs device while fstat
+    // reports the underlying file's device; stream sequentially so the shared cursor advances.
+    if !std.os.windows() && expected_dev != 0u64 && id.device != expected_dev {
+        return RegularProbe { at }
+    }
+    // A Linux procfs file can be nonempty with st_size zero.
+    if std.sys.stat_blocks(st) <= 0 && std.os.linux() && fd_is_linux_kernfs(fd.borrow().raw_fd()) {
+        return RegularProbe { at }
+    }
+    RegularProbe { at, scan_len: .Some(info.len) }
+}
+
+priv fn fill(fd: std.os.Fd, file: File, at: u64, n: u64, mut buf: std.bytes.Bytes) -> bool
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    buf.clear()
+    let got = try { buf.read_at(fd.borrow().raw_fd(), at, n)? }
+              catch { std.os.Errno { code } => fail std.sys.io_of(code, file.path.to_str_lossy()) }
+    got == n
+}
+
+/// Whole matching blocks on both ends. The prefix carries the newline
+/// count, so a later mismatch never requires a second walk from byte zero.
+@derive(Copy)
+priv struct Edges {
+    priv prefix: u64 = 0
+    priv suffix: u64 = 0
+    priv lines: Omitted = Omitted {}
+    priv prefix_counted: bool = false
+}
+
+priv fn mapped(a: [u8], b: [u8], edges: Edges, o: Options, pair: Pair) -> u8
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
+{
+    if edges.prefix == 0 && edges.suffix == 0 { return text_window(a, b, o, pair, Omitted {})? }
+    // Either chunk boundary can bisect a line. Include one extra on each
+    // side before snapping precisely inside this smaller window.
+    let margin = std.num.min(diff.context_gap(o.margin()), a.len) + 1
+    let start = diff.rewind_lines(a, edges.prefix, margin)
+    let end = diff.advance_lines(a, a.len - edges.suffix, margin)
+    let omitted = edges.lines
+    if edges.prefix_counted {
+        omitted.before -= std.bytes.count_byte(a[start..edges.prefix], '\n')
+    } else {
+        omitted.before = std.bytes.count_byte(a[0..start], '\n')
+    }
+    if o.stat { omitted.after -= diff.line_count(a[a.len - edges.suffix..end]) }
+    text_window(a[start..end], b[start..b.len - (a.len - end)], o, pair, omitted)?
+}
+
+/// Compare a pair of trusted regular files. Only the changed middle is
+/// touched through the read-only maps. If a file shortens, or the host
+/// refuses mapping, return None and let the ordinary reader handle it.
+priv fn scan(fd_a: std.os.Fd, fd_b: std.os.Fd, na: u64, nb: u64, o: Options, pair: Pair) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    if o.brief && !o.ignores() && na != nb { return .Some(differ(o, pair)?) }
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let max_len = std.num.max(na, nb)
+    if max_len <= COMPARE_CHUNK && (!o.brief || max_len <= PROBE * 2) {
+        if !fill(fd_a, pair.a, 0, na, mut a)? || !fill(fd_b, pair.b, 0, nb, mut b)? { return .None }
+        return .Some(loaded(a, b, o, pair)?)
+    }
+    let min_len = std.num.min(na, nb)
+    let e = Edges {}
+    let bin = false
+    let last: u8 = '\n'
+    // Stay within L2 cache and below glibc's 128 KiB mmap threshold for fast identical scans.
+    // When both files have equal length and --stat is off, defer prefix newline counting so
+    // identical multi-MiB files skip counting newlines over bytes that produce zero output.
+    let chunk = SCAN_CHUNK
+    let count_in_scan = o.stat || na != nb
+    let fork_at = if o.brief { PROBE + STRIPE_SIZE } else { STRIPE_SIZE }
+    loop {
+        let step = if e.prefix == 0 && o.brief { PROBE } else { chunk }
+        let la = std.num.min(na - e.prefix, step)
+        let lb = std.num.min(nb - e.prefix, step)
+        if !fill(fd_a, pair.a, e.prefix, la, mut a)? || !fill(fd_b, pair.b, e.prefix, lb, mut b)? {
+            return .None
+        }
+        if e.prefix == 0 {
+            if !o.text { bin = binary(a) || binary(b) }
+            e.prefix_counted = count_in_scan && (o.stat || (!o.brief && !bin))
+        }
+        if e.prefix_counted {
+            let (eq, nl) = eq_and_count_nl(a.view_of(), b.view_of())
+            if !eq { break }
+            e.lines.before += nl
+            last = a.byte(la - 1)
+        } else if !a.view_of().eq(b.view_of()) {
+            break
+        }
+        e.prefix += la
+        if e.prefix == min_len { break }
+        // Pay for workers only after a long equal prefix, never on the
+        // first probe, unequal sizes or scans that need newline counts.
+        // Retry the first unverified chunk here for ordinary diagnostics.
+        if !count_in_scan && na >= 128 * STRIPE_SIZE && e.prefix == fork_at && !std.os.windows() {
+            let left = fd_a.borrow().raw_fd()
+            let right = fd_b.borrow().raw_fd()
+            // Only speculate on likely equal files. A differing tail or
+            // failed probe leaves the ordinary scanner in charge.
+            if equal_until(left, right, na - chunk, na) != na {
+                continue
+            }
+            e.prefix = parallel_prefix(left, right, e.prefix, na, std.num.min(std.tasks.Tasks.width(), 4))
+            if e.prefix == na { break }
+        }
+    }
+    let same = na == nb && e.prefix == na
+    let whole_same = !o.stat && ((o.style is .Columns && !o.suppress_common) || (o.style is .Ed | .ForwardEd))
+    let whole = o.strip_cr || whole_same
+    if same && (!whole_same || bin || (o.brief && !o.ignores())) {
+        let lines = if last == '\n' { e.lines.before } else { e.lines.before + 1 }
+        return .Some(same_result(o, pair, bin, lines)?)
+    }
+    if bin || (o.brief && !o.ignores()) { return .Some(differ(o, pair)?) }
+    if !whole {
+        while e.suffix < min_len - e.prefix {
+            let n = std.num.min(min_len - e.prefix - e.suffix, chunk)
+            if !fill(fd_a, pair.a, na - e.suffix - n, n, mut a)?
+                || !fill(fd_b, pair.b, nb - e.suffix - n, n, mut b)? { return .None }
+            if o.stat {
+                let (eq, nl) = eq_and_count_nl(a.view_of(), b.view_of())
+                if !eq { break }
+                e.lines.after += nl
+                if e.suffix == 0 && a.byte(n - 1) != '\n' { e.lines.after += 1 }
+            } else if !a.view_of().eq(b.view_of()) {
+                break
+            }
+            e.suffix += n
+        }
+        let mid_a = na - e.prefix - e.suffix
+        let mid_b = nb - e.prefix - e.suffix
+        if (e.prefix_counted || e.prefix == 0) && (e.prefix > 0 || e.suffix > 0) && o.margin() <= 64
+            && mid_a <= COMPARE_CHUNK && mid_b <= COMPARE_CHUNK {
+            let lo = if e.prefix > PROBE { e.prefix - PROBE } else { 0u64 }
+            let hi_a = std.num.min(na, na - e.suffix + PROBE)
+            let hi_b = nb - (na - hi_a)
+            if !fill(fd_a, pair.a, lo, hi_a - lo, mut a)? || !fill(fd_b, pair.b, lo, hi_b - lo, mut b)? { return .None }
+            let wp = e.prefix - lo
+            let ws = hi_a - (na - e.suffix)
+            let margin = diff.context_gap(o.margin()) + 1
+            if (lo == 0 || std.bytes.count_byte(a.view_range(0, wp), '\n') > margin)
+                && (hi_a == na || std.bytes.count_byte(a.view_range(a.len() - ws, a.len()), '\n') >= margin) {
+                let we = Edges { prefix: wp, suffix: ws, lines: e.lines, prefix_counted: true }
+                return .Some(mapped(a.view_of(), b.view_of(), we, o, pair)?)
+            }
+        }
+    }
+    let ma = try { fd_a.borrow().mmap_ro_fd(na)? } catch { std.os.Errno { .. } => return .None }
+    defer { let _ = try std.ReadMap.close(move ma) }
+    let mb = try { fd_b.borrow().mmap_ro_fd(nb)? } catch { std.os.Errno { .. } => return .None }
+    defer { let _ = try std.ReadMap.close(move mb) }
+    if whole { return .Some(loaded(ma.view_of(), mb.view_of(), o, pair)?) }
+    .Some(mapped(ma.view_of(), mb.view_of(), e, o, pair)?)
+}
+
+/// Opening one operand must not suppress a diagnostic for the other.
+priv fn open_input(f: File) -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Stdio } {
+    try {
+        .Some(open_arg_read(f.path)?)
+    } catch {
+        err => {
+            diagnostic("", f.path.view_of(), ": ${err.kind.message()}")
+            .None
+        },
+    }
+}
+
+priv fn compare_files(o: Options, pair: Pair) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    if pair.a.source is .Stdin && pair.b.source is .Stdin {
+        if !o.stat && o.style != .Columns { return 0 }
+        let input = read_stdin_bytes()?
+        return loaded(input, input, o, pair)?
+    }
+    if pair.a.source != .Disk || pair.b.source != .Disk {
+        if o.brief && !o.ignores() { return brief_special(o, pair)? }
+        let a = materialize(pair.a)?
+        let b = materialize(pair.b)?
+        return loaded(a, b, o, pair)?
+    }
+    let same_id = pair.a.id == pair.b.id
+    let brief_diff_len = o.brief && !o.ignores() && pair.a.len != pair.b.len
+        && pair.a.allocated && pair.b.allocated
+        && pair.a.kind == .File && pair.b.kind == .File
+    // Only macOS devfs (/dev/fd/N, /dev/std*, and symlinks to them) duplicates an existing open
+    // file description on open; Linux creates a fresh offset-0 OFD for regular files. Non-regular
+    // files (pipes/FIFOs) keep the pre-open same-inode shortcut on every platform.
+    let devfs: Option<u64> = if std.os.target() is .MacOs
+        && ((same_id && pair.a.kind == .File && pair.b.kind == .File) || brief_diff_len) {
+        macos_devfs_dev()
+    } else {
+        .None
+    }
+    let shared_file = devfs is .Some(d)
+        && ((pair.a.kind == .File && pair.a.id.device == d)
+            || (pair.b.kind == .File && pair.b.id.device == d))
+    let same_path = pair.a.path.eq_bytes(pair.b.path.view_of())
+    if same_id && (!shared_file || same_path) && !o.stat && o.style != .Columns { return 0 }
+    // The size of an allocated regular file is useful even if it cannot
+    // be opened. Zero-block entries may still be kernel pseudo-files, and
+    // macOS devfs descriptor entries may share an offset past byte zero.
+    if brief_diff_len && !shared_file {
+        return differ(o, pair)?
+    }
+    let fd_a = match open_input(pair.a) {
+        .Some(fd) => fd,
+        .None => {
+            match open_input(pair.b) {
+                .Some(fd) => { let _ = try std.sys.Fs.close(move fd) },
+                .None => (),
+            }
+            return 2
+        },
+    }
+    defer { let _ = try std.sys.Fs.close(move fd_a) }
+    let fd_b = match open_input(pair.b) {
+        .Some(fd) => fd,
+        .None => return 2,
+    }
+    defer { let _ = try std.sys.Fs.close(move fd_b) }
+    compare_open_files(o, pair, fd_a, fd_b)?
+}
+
+priv fn compare_open_files(o: Options, pair: Pair, fd_a: std.os.Fd, fd_b: std.os.Fd) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let pa = probe_regular(fd_a, pair.a.id.device)
+    let pb = probe_regular(fd_b, pair.b.id.device)
+    if pa.scan_len is .Some(na) && pb.scan_len is .Some(nb) {
+        if scan(fd_a, fd_b, na, nb, o, pair)? is .Some(status) { return status }
+    }
+    // Two un-scannable regular descriptors at the same (dev, ino) and SEEK_CUR may alias one
+    // shared OFD (e.g. macOS /dev/stdin vs /dev/fd/0, 4<&3, or -y/--stat on /dev/fd/3 twice).
+    // Avoid draining fd_a and reading EOF from fd_b; match the `- -` branch for --stat/-y.
+    if pa.scan_len is .None && pb.scan_len is .None
+        && pa.at is .Some((id_a, pos_a)) && pb.at is .Some((id_b, pos_b))
+        && id_a == id_b && pos_a == pos_b {
+        if !o.stat && o.style != .Columns { return 0 }
+        let input = read_full_fd(fd_a, pair.a.path.to_str_lossy(), 0)?
+        return loaded(input, input, o, pair)?
+    }
+    if o.brief && !o.ignores() { return brief_streams(o, pair, .Some(fd_a.borrow()), .Some(fd_b.borrow()))? }
+    let a = read_full_fd(fd_a, pair.a.path.to_str_lossy(), pa.scan_len ?? 0)?
+    let b = read_full_fd(fd_b, pair.b.path.to_str_lossy(), pb.scan_len ?? 0)?
+    loaded(a, b, o, pair)?
+}
+
+priv fn files_run(o: Options, pair: Pair) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    // An ed warning can turn a text equality into trouble. Report -s only
+    // after the final status, including warnings and output failures.
+    let status = compare_files(o, pair)?
+    if status == 0 && (!o.stat || o.brief) { return identical(o, pair)? }
+    status
+}

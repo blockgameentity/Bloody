@@ -1,0 +1,822 @@
+namespace bsqlite;
+
+// Acceptance tests for wal_write. Each test checks the WAL publication and
+// recovery ordering contract. Oracles are the stock fixture bytes, the
+// public wal_cksum and TraceDisk's ordered durable-event log.
+
+priv const WW_STRIDE: u64 = 4120
+
+priv fn ww_seed(dir: str) needs { std.sys.Fs } fails { Error } {
+    lp_seed("$dir/db", FIXTURE_WAL_DB)?
+    lp_seed("$dir/db-wal", FIXTURE_WAL)?
+}
+
+/// The expected checksum pair of one frame, chained from prior.
+priv fn ww_sum(prior: Pair, frame: [u8], big: bool) -> Pair {
+    let head = wal_cksum(frame[0..8], prior.a, prior.b, big)
+    let all = wal_cksum(frame[24..frame.len], head.0, head.1, big)
+    Pair { a: all.0, b: all.1 }
+}
+
+/// Check frame k (one-based) of a log: page, commit size, salts and the
+/// checksum chained from prior. Returns that frame's pair.
+priv fn ww_frame(log: [u8], k: u64, page: u32, pages: u32, prior: Pair) -> Option<Pair> fails { Error } {
+    let at = WAL_HEADER_LEN + (k - 1) * WW_STRIDE
+    if log.len < at + WW_STRIDE { return .None }
+    let frame = log[at..at + WW_STRIDE]
+    let want = ww_sum(prior, frame, false)
+    if be32(frame, 0)? != page || be32(frame, 4)? != pages || be32(frame, 8)? != be32(log, 16)? ||
+        be32(frame, 12)? != be32(log, 20)? || be32(frame, 16)? != want.a || be32(frame, 20)? != want.b {
+        return .None
+    }
+    .Some(want)
+}
+
+priv fn ww_file_is(path: str, from: u64, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let got = lp_read(path)?
+    got.len() >= from + want.len && got.view_of()[from..from + want.len].eq(want)
+}
+
+priv fn ww_fixture_end() -> Pair fails { Error } {
+    let last = WAL_HEADER_LEN + 2 * WW_STRIDE
+    Pair { a: be32(FIXTURE_WAL, last + 16)?, b: be32(FIXTURE_WAL, last + 20)? }
+}
+
+test "wal_write append_frame re-encodes the stock fixture frames byte for byte and chains their checksums" {
+    let h = parse_wal_header(FIXTURE_WAL[0..32])?
+    let g = Generation { id: Epoch { raw: 7 }, header: h }
+    let prior = Pair { a: h.cksum1, b: h.cksum2 }
+    let dst = std.bytes.Bytes.new()
+    for k in 0..3 {
+        let at = WAL_HEADER_LEN + k * WW_STRIDE
+        dst.clear()
+        let next = append_frame(mut dst, g, prior, pg(2), 2, FIXTURE_WAL[at + 24..at + WW_STRIDE])?
+        assert dst.len() == WW_STRIDE && dst.view_of().eq(FIXTURE_WAL[at..at + WW_STRIDE])
+        assert next.a == be32(FIXTURE_WAL, at + 16)? && next.b == be32(FIXTURE_WAL, at + 20)?
+        prior = next
+    }
+    let big = h
+    big.big_endian = true
+    let data = FIXTURE_WAL[56..4152]
+    let got = append_frame(mut dst, Generation { id: Epoch { raw: 8 }, header: big }, Pair { a: 5, b: 9 }, pg(3), 0, data)?
+    assert dst.len() == 2 * WW_STRIDE
+    let frame = dst.view_range(WW_STRIDE, 2 * WW_STRIDE)
+    assert ww_sum(Pair { a: 5, b: 9 }, frame, true) == got
+    assert be32(frame, 0)? == 3 && be32(frame, 4)? == 0 && be32(frame, 8)? == h.salt1 && be32(frame, 12)? == h.salt2
+    assert be32(frame, 16)? == got.a && be32(frame, 20)? == got.b && frame[24..WW_STRIDE].eq(data)
+    assert try { let _ = append_frame(mut dst, g, got, pg(4), 0, data[0..100])?; false } catch { e => e is .Corrupt }
+    assert try { let _ = append_frame(mut dst, g, got, PageId { raw: 0 }, 0, data)?; false } catch { e => e is .Corrupt }
+    assert dst.len() == 2 * WW_STRIDE
+}
+
+test "wal_write publish appends only the dirty page at the committed frontier, its last frame carrying the commit size" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-walpub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        ww_seed(dir)?
+        let p = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 3 && header(p).change_counter == 2
+        lp_commit(mut p, 2, 4000, b"WXYZ", Settings { sync: .Full })?
+        // Like SQLite's WAL commit, page 1 is untouched and no counter moves.
+        assert wal_pages(p) == 4 && p.phase is .Snapshot && header(p).change_counter == 2
+        let log = lp_read("$dir/db-wal")?
+        assert log.len() == WAL_HEADER_LEN + 4 * WW_STRIDE && log.view_of()[0..12392].eq(FIXTURE_WAL[0..12392])
+        assert ww_frame(log.view_of(), 4, 2, 2, ww_fixture_end()?)? is .Some
+        assert log.view_of()[12392 + 24 + 4000..12392 + 24 + 4004].eq(b"WXYZ")
+        assert ww_file_is("$dir/db", 0, FIXTURE_WAL_DB[0..8192])? && lp_read("$dir/db")?.len() == 8192
+        let q = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move q)
+        assert wal_pages(q) == 4 && header(q).change_counter == 2 && lp_is(mut q, 2, 4000, b"WXYZ")?
+    }
+}
+
+test "wal_write P08 a valid uncommitted suffix is overwritten from the committed checksum, never continued" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-walsuffix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let log = std.bytes.Bytes.new()
+        log.push_bytes(FIXTURE_WAL[0..12392])
+        let extra = std.bytes.Bytes.zeroed(WW_STRIDE)
+        extra.put_u32_le(0, 2u32.swap_bytes())
+        extra.copy_from_slice(8, FIXTURE_WAL, 16, 8)
+        extra.set(24 + 4000, 99)
+        let sum = ww_sum(ww_fixture_end()?, extra.view_of(), false)
+        extra.put_u32_le(16, sum.a.swap_bytes())
+        extra.put_u32_le(20, sum.b.swap_bytes())
+        log.push_bytes(extra.view_of())
+        lp_seed("$dir/db", FIXTURE_WAL_DB)?
+        lp_seed("$dir/db-wal", log.view_of())?
+        let p = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 3 && lp_is(mut p, 2, 4000, FIXTURE_WAL[8272 + 24 + 4000..8272 + 24 + 4001])?
+        lp_commit(mut p, 2, 4000, b"\x0c", Settings { sync: .Full })?
+        let after = lp_read("$dir/db-wal")?
+        assert after.len() == WAL_HEADER_LEN + 4 * WW_STRIDE
+        assert ww_frame(after.view_of(), 4, 2, 2, ww_fixture_end()?)? is .Some
+        assert after[12392 + 24 + 4000] == 12
+    }
+}
+
+test "wal_write first adoption drains main, the WAL prefix and the parent once before the first frame" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_WAL_DB)?
+            lp_seed("/db-wal", FIXTURE_WAL)?
+            let p = lp_open("/db", "/", 4)?
+            defer Pager.close(move p)
+            let start = trace_lines()?.len()
+            lp_commit(mut p, 2, 4000, b"AAAA", Settings { sync: .Full })?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let first = lp_first(ev.view_of(), "write /db-wal ")
+            assert first < ev.len() && lp_first(ev.view_of(), "EIO ") == ev.len()
+            assert lp_first(ev.view_of(), "sync /db") < first
+            assert lp_first(ev.view_of(), "sync /db-wal") < first
+            assert lp_count(ev.view_of(), "sync /") == 1 && lp_first(ev.view_of(), "sync /") < first
+            assert lp_last(ev.view_of(), "sync /db-wal") > lp_last(ev.view_of(), "write /db-wal ")
+            assert lp_first(ev.view_of(), "write /db ") == ev.len()
+        }
+    }
+}
+
+test "wal_write warm commits drain the WAL once under FULL, EXTRA and Default and never under explicit NORMAL" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_WAL_DB)?
+            lp_seed("/db-wal", FIXTURE_WAL)?
+            let p = lp_open("/db", "/", 4)?
+            defer Pager.close(move p)
+            lp_commit(mut p, 2, 4000, b"AAAA", Settings { sync: .Full })?
+            let round = 0u64
+            for policy in [SyncPolicy.Full, SyncPolicy.Extra, SyncPolicy.Default, SyncPolicy.AppleWal, SyncPolicy.Normal, SyncPolicy.Full] {
+                round += 1
+                let start = trace_lines()?.len()
+                // A distinct marker per commit keeps page 2 genuinely dirty: seal
+                // drops a byte-identical page, and a commit with nothing to publish
+                // is a no-op, not a warm append.
+                let mark = std.bytes.Bytes.zeroed(4)
+                mark.set(0, round.to_u8())
+                lp_commit(mut p, 2, 4000, mark.view_of(), Settings { sync: policy })?
+                let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+                let drains = if policy is .Normal { 0u64 } else { 1u64 }
+                assert lp_count(ev.view_of(), "sync /db-wal") == drains
+                assert lp_count(ev.view_of(), "sync /db") == 0 && lp_count(ev.view_of(), "sync /") == 0
+                assert lp_first(ev.view_of(), "write /db ") == ev.len() && lp_first(ev.view_of(), "write /db-wal ") < ev.len()
+                if drains == 1 { assert ev[ev.len() - 1] == "sync /db-wal" }
+            }
+            assert wal_pages(p) == 3 + 7
+        }
+    }
+}
+
+test "wal_write a header-only commit appends exactly one page-1 frame with the commit size" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-walhdr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        ww_seed(dir)?
+        let p = lp_open("$dir/db", dir, 4)?
+        defer Pager.close(move p)
+        begin(mut p, .Auto)?
+        let h = header(p)
+        h.user_version = 9
+        edit_header(mut p, h)?
+        match seal(mut p)? {
+            .Some(batch) => publish(mut p, move batch, Settings {})?
+            .None => fail Error.Corrupt
+        }
+        let log = lp_read("$dir/db-wal")?
+        assert log.len() == WAL_HEADER_LEN + 4 * WW_STRIDE && wal_pages(p) == 4
+        assert ww_frame(log.view_of(), 4, 1, 2, ww_fixture_end()?)? is .Some
+        assert be32(log.view_of(), 12392 + 24 + 60)? == 9 && header(p).user_version == 9
+        begin(mut p, .Auto)?
+        vt_put(mut p, 2, 4000, FIXTURE_WAL[8272 + 24 + 4000..8272 + 24 + 4004])?
+        let before = lp_read("$dir/db-wal")?.len()
+        let none = match seal(mut p)? {
+            .Some(batch) => { abort_sealed(mut p, move batch); false }
+            .None => true
+        }
+        assert none && lp_read("$dir/db-wal")?.len() == before
+    }
+}
+
+test "wal_write TRUNCATE checkpoint installs the newest committed pages, drains main, then empties the WAL" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_WAL_DB)?
+            lp_seed("/db-wal", FIXTURE_WAL)?
+            let p = lp_open("/db", "/", 4)?
+            defer Pager.close(move p)
+            let start = trace_lines()?.len()
+            let r = checkpoint(mut p, .Truncate)?
+            assert r.log == 0 && r.installed == 0 && wal_pages(p) == 0
+            let main = lp_read("/db")?
+            assert main.len() == 8192 && main.view_of()[0..4096].eq(FIXTURE_WAL_DB[0..4096])
+            assert main.view_of()[4096..8192].eq(FIXTURE_WAL[8272 + 24..8272 + WW_STRIDE])
+            assert lp_read("/db-wal")?.len() == 0 && lp_is(mut p, 2, 0, FIXTURE_WAL[8272 + 24..8272 + 64])?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let first_main = lp_first(ev.view_of(), "write /db ")
+            let main_sync = lp_last(ev.view_of(), "sync /db")
+            let cut = lp_first(ev.view_of(), "trunc /db-wal 0")
+            assert first_main < ev.len() && lp_first(ev.view_of(), "sync /db-wal") < first_main
+            assert lp_last(ev.view_of(), "write /db ") < main_sync && main_sync < cut && cut < ev.len()
+            assert ev[ev.len() - 1] == "sync /db-wal"
+        }
+    }
+}
+
+test "wal_write complete exclusive checkpoints preserve the WAL until the next append" {
+    let modes: [Checkpoint; 3] = [.Passive, .Full, .Restart]
+    for mode in modes {
+        provide { TraceDisk, std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_WAL_DB)?
+            lp_seed("/db-wal", FIXTURE_WAL)?
+            let p = lp_open("/db", "/", 4)?
+            defer Pager.close(move p)
+            let done = checkpoint(mut p, mode)?
+            assert done.log == 3 && done.installed == 3 && lp_read("/db-wal")?.len() == 12392
+            assert ww_file_is("/db", 4096, FIXTURE_WAL[8272 + 24..8272 + WW_STRIDE])?
+            let start = trace_lines()?.len()
+            lp_commit(mut p, 2, 4000, b"NEW!", Settings { sync: .Full })?
+            let log = lp_read("/db-wal")?
+            let old = parse_wal_header(FIXTURE_WAL[0..32])?
+            let h = parse_wal_header(log.view_of()[0..32])?
+            assert log.len() == WAL_HEADER_LEN + WW_STRIDE && wal_pages(p) == 1
+            assert h.checkpoint_seq == old.checkpoint_seq + 1 && h.salt1 == old.salt1.wrapping_add(1)
+            assert ww_frame(log.view_of(), 1, 2, 2, Pair { a: h.cksum1, b: h.cksum2 })? is .Some
+            let ev = lp_events(start, ["/db-wal"])?
+            let cut = lp_first(ev.view_of(), "trunc /db-wal 0")
+            let head = lp_first(ev.view_of(), "write /db-wal 0 32")
+            assert cut < head && head < ev.len() && lp_first(ev.view_of(), "sync /db-wal") > cut
+            assert lp_first(ev.view_of(), "sync /db-wal") < head
+            // FULL drains the new generation's frames after the last one lands.
+            let frames_at = lp_last(ev.view_of(), "write /db-wal 32 ")
+            assert frames_at < ev.len() && lp_last(ev.view_of(), "sync /db-wal") > frames_at
+        }
+    }
+}
+
+test "wal_write P10 a checkpoint with no committed frame reports zeros twice and never creates a WAL" {
+    for len in [0u64, 17, 32] {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_WAL_DB)?
+                if len != 0 { lp_seed("/db-wal", FIXTURE_WAL[0..len])? }
+                let p = lp_open("/db", "/", 4)?
+                defer Pager.close(move p)
+                for mode in [Checkpoint.Passive, Checkpoint.Full, Checkpoint.Restart, Checkpoint.Truncate] {
+                    let a = checkpoint(mut p, mode)?
+                    let b = checkpoint(mut p, mode)?
+                    assert a.log == 0 && a.installed == 0 && b.log == 0 && b.installed == 0
+                }
+                assert lp_exists("/db-wal")? == (len != 0)
+                if len != 0 { assert lp_read("/db-wal")?.len() == 0 }
+                assert ww_file_is("/db", 0, FIXTURE_WAL_DB[0..8192])? && lp_read("/db")?.len() == 8192
+            }
+        }
+    }
+}
+
+test "wal_write P10 an acknowledged FULL commit survives every simulated power loss" {
+    for seed in 0..12 {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_WAL_DB)?
+                lp_seed("/db-wal", FIXTURE_WAL)?
+                let p = lp_open("/db", "/", 4)?
+                lp_commit(mut p, 2, 4000, b"CCCC", Settings { sync: .Full })?
+                Pager.close(move p)
+                std.sim.Disk.crash(seed)
+                let q = lp_open("/db", "/", 4)?
+                defer Pager.close(move q)
+                assert lp_is(mut q, 2, 4000, b"CCCC")? && wal_pages(q) == 4
+            }
+        }
+    }
+}
+
+test "wal_write integration DELETE to WAL and back sets both version bytes and leaves no data WAL" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            defer Pager.close(move p)
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            let main = lp_read("/db")?
+            assert main[18] == 2 && main[19] == 2 && !lp_exists("/db-journal")?
+            assert !lp_exists("/db-wal")? || lp_read("/db-wal")?.len() == 0
+            lp_commit(mut p, 3, 300, b"walx", Settings { sync: .Full })?
+            assert wal_pages(p) == 1 && lp_read("/db")?.len() == 6656
+            change_mode(mut p, .Rollback, mut cfg)?
+            let back = lp_read("/db")?
+            assert back[18] == 1 && back[19] == 1 && !lp_exists("/db-wal")? && wal_pages(p) == 0
+            assert back.view_of()[1024 + 300..1024 + 304].eq(b"walx")
+        }
+    }
+}
+
+
+test "wal_write the first commit of a fresh generation is drained under FULL and survives every power loss" {
+    for seed in 0..10 {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_BASIC)?
+                let p = lp_open("/db", "/", 8)?
+                let cfg = Settings {}
+                change_mode(mut p, .Wal, mut cfg)?
+                let start = trace_lines()?.len()
+                lp_commit(mut p, 3, 300, b"gen!", Settings { sync: .Full })?
+                let ev = lp_events(start, ["/db-wal"])?
+                let frames_at = lp_last(ev.view_of(), "write /db-wal 32 ")
+                let sync_at = lp_last(ev.view_of(), "sync /db-wal")
+                assert frames_at < sync_at && sync_at < ev.len()
+                Pager.close(move p)
+                std.sim.Disk.crash(seed)
+                // Reopen through Pager.open (pin_files + guard_recover): change_mode(.Wal)
+                // created /db-shm, the commit's parent sync made its dirent durable, and
+                // close unlinks the volatile -shm without syncing /, so a crash can leave
+                // /db-shm behind (which the raw .Private lp_open helper rejects as Busy).
+                let q = Pager.open("/db")?
+                defer Pager.close(move q)
+                assert lp_is(mut q, 3, 300, b"gen!")? && wal_pages(q) == 1
+            }
+        }
+    }
+}
+
+test "wal_write a checkpoint after NORMAL commits drains the log before the first main write" {
+    for seed in 0..6 {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_WAL_DB)?
+                lp_seed("/db-wal", FIXTURE_WAL)?
+                let p = lp_open("/db", "/", 4)?
+                lp_commit(mut p, 2, 4000, b"NRM1", Settings { sync: .Normal })?
+                lp_commit(mut p, 2, 4000, b"NRM2", Settings { sync: .Normal })?
+                let start = trace_lines()?.len()
+                let r = checkpoint(mut p, .Passive)?
+                assert r.log == 5 && r.installed == 5
+                let ev = lp_events(start, ["/db", "/db-wal"])?
+                let first_main = lp_first(ev.view_of(), "write /db ")
+                assert first_main < ev.len() && lp_first(ev.view_of(), "sync /db-wal") < first_main
+                assert lp_last(ev.view_of(), "sync /db") > lp_last(ev.view_of(), "write /db ")
+                Pager.close(move p)
+                std.sim.Disk.crash(seed)
+                let q = lp_open("/db", "/", 4)?
+                defer Pager.close(move q)
+                assert lp_is(mut q, 2, 4000, b"NRM2")?
+            }
+        }
+    }
+}
+
+test "wal_write an inherited header-only log is reset to a new generation by the first commit" {
+    provide { std.sys.MemFs } {
+        lp_seed("/db", FIXTURE_WAL_DB)?
+        lp_seed("/db-wal", FIXTURE_WAL[0..32])?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        assert wal_pages(p) == 0
+        lp_commit(mut p, 2, 100, b"hdr0", Settings { sync: .Full })?
+        let log = lp_read("/db-wal")?
+        let old = parse_wal_header(FIXTURE_WAL[0..32])?
+        let h = parse_wal_header(log.view_of()[0..32])?
+        assert h.checkpoint_seq == old.checkpoint_seq + 1 && h.salt1 == old.salt1.wrapping_add(1)
+        assert log.len() == WAL_HEADER_LEN + WW_STRIDE && wal_pages(p) == 1
+        assert ww_frame(log.view_of(), 1, 2, 2, Pair { a: h.cksum1, b: h.cksum2 })? is .Some
+    }
+}
+
+test "wal_write checkpoint outside WAL mode reports minus one and never creates a log" {
+    provide { std.sys.MemFs } {
+        lp_seed("/db", FIXTURE_BASIC)?
+        let p = lp_open("/db", "/", 8)?
+        defer Pager.close(move p)
+        for mode in [Checkpoint.Passive, Checkpoint.Full, Checkpoint.Restart, Checkpoint.Truncate] {
+            let r = checkpoint(mut p, mode)?
+            assert r.log == -1 && r.installed == -1
+        }
+        assert !lp_exists("/db-wal")? && lp_read("/db")?.len() == FIXTURE_BASIC.len
+    }
+}
+
+test "wal_write append_frame refuses the reserved lock page at every page size and grows nothing" {
+    for size in [512u64, 4096, 65536] {
+        let h = parse_wal_header(FIXTURE_WAL[0..32])?
+        h.page_size = size
+        let g = Generation { id: Epoch { raw: 3 }, header: h }
+        let data = std.bytes.Bytes.zeroed(size)
+        let dst = std.bytes.Bytes.new()
+        let lock = (0x4000_0000u64 / size + 1).to_u32()
+        assert try { let _ = append_frame(mut dst, g, Pair { a: 0, b: 0 }, PageId { raw: lock }, 0, data.view_of())?; false } catch { e => e is .Corrupt }
+        assert dst.len() == 0
+        let _ = append_frame(mut dst, g, Pair { a: 0, b: 0 }, PageId { raw: lock + 1 }, lock + 1, data.view_of())?
+        assert dst.len() == 24 + size && be32(dst.view_of(), 0)? == lock + 1
+    }
+}
+
+// ---- WAL-write regressions --------------------------------------------------
+
+priv fn ww_same(path: str, want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    let got = lp_read(path)?
+    got.view_of().eq(want)
+}
+
+priv fn ww_refused(r: Result<(), Error>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e is .Corrupt
+    }
+}
+
+/// Make a file's bytes and its name durable through the real seam.
+priv fn ww_durable(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch { e => fail Error.Io }
+    defer std.sys.close_quiet(move fd)
+    stable(fd)?
+    sync_parent(path)?
+}
+
+/// Truncate a file to zero without draining it.
+priv fn ww_cut_volatile(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch { e => fail Error.Io }
+    defer std.sys.close_quiet(move fd)
+    try { std.sys.Fs.truncate(fd, 0)? } catch { e => fail Error.Io }
+}
+
+/// Set both index header copies' isInit bytes, as an idle stock index has them.
+priv fn ww_mark_index(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .ReadWrite)? } catch { e => fail Error.Io }
+    defer std.sys.close_quiet(move fd)
+    write_exact(fd, 12, b"\x01")?
+    write_exact(fd, 60, b"\x01")?
+}
+
+priv fn ww_index_idle(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let shm = lp_read(path)?
+    shm.len() == 32768 && shm[12] == 0 && shm[60] == 0
+}
+
+test "wal_write P0-1 a leftover WAL with no commit beside a rollback main is read past but never written over" {
+    provide { std.sys.MemFs } {
+        let head = wal_header(WAL_MAGIC_NATIVE, WAL_VERSION, 512, 7, 9)
+        // 17 bytes, a header alone, and a header with one torn frame.
+        let lens: Vec<u64> = [17, WAL_HEADER_LEN, WAL_HEADER_LEN + 24 + 512]
+        for n in lens {
+            let wal = std.bytes.Bytes.zeroed(n)
+            wal.copy_from_slice(0, head.view_of(), 0, std.num.min(n, WAL_HEADER_LEN))
+            lp_seed("/db", FIXTURE_BASIC)?
+            lp_seed("/db-wal", wal.view_of())?
+            let p = lp_open("/db", "/", 8)?
+            defer Pager.close(move p)
+            assert p.snap.base is .Main && wal_pages(p) == 0 && header(p).write_version == 1
+            assert lp_is(mut p, 2, 0, FIXTURE_BASIC[512..516])?
+            let wrote = try lp_commit(mut p, 3, 300, b"nope", Settings { sync: .Full })
+            assert ww_refused(wrote)
+            let q = lp_open("/db", "/", 8)?
+            defer Pager.close(move q)
+            let cfg = Settings {}
+            assert ww_refused(try change_mode(mut q, .Wal, mut cfg))
+            assert ww_same("/db", FIXTURE_BASIC)? && ww_same("/db-wal", wal.view_of())?
+            assert !lp_exists("/db-journal")?
+        }
+        // A committed log beside a rollback main is a contradiction.
+        lp_seed("/db", FIXTURE_BASIC)?
+        lp_seed("/db-wal", FIXTURE_WAL)?
+        assert try { let r = lp_open("/db", "/", 8)?; Pager.close(move r); false } catch { e => e is .Corrupt || e is .Truncated }
+    }
+}
+
+test "wal_write P0-1 an inherited zero WAL is drained before rollback publication and stays empty" {
+    for seed in 0..6 {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_BASIC)?
+                ww_durable("/db")?
+                lp_seed("/db-wal", FIXTURE_WAL)?
+                ww_durable("/db-wal")?
+                // An unsynced truncate to zero, as a prior retire may leave.
+                ww_cut_volatile("/db-wal")?
+                let p = lp_open("/db", "/", 8)?
+                let start = trace_lines()?.len()
+                lp_commit(mut p, 3, 300, b"zero", Settings {})?
+                let ev = lp_events(start, ["/db-wal", "/db-journal"])?
+                let drained = lp_first(ev.view_of(), "sync /db-wal")
+                assert drained < ev.len() && drained < lp_first(ev.view_of(), "write /db-journal 0 1")
+                assert drained < lp_first(ev.view_of(), "write /db-journal ")
+                Pager.close(move p)
+                std.sim.Disk.crash(seed)
+                assert lp_read("/db-wal")?.len() == 0
+                let q = lp_open("/db", "/", 8)?
+                defer Pager.close(move q)
+                assert lp_is(mut q, 3, 300, b"zero")?
+            }
+        }
+    }
+}
+
+test "wal_write P1-2 exclusive publication and checkpoints invalidate an idle index; DELETE removes it" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1b-idle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        ww_seed(dir)?
+        let index = std.bytes.Bytes.zeroed(32768)
+        lp_seed("$dir/db-shm", index.view_of())?
+        ww_mark_index("$dir/db-shm")?
+        let p = acquire("$dir/db", .Exclusive, dir)?
+        assert p.lease.guard is .IdleLocked
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        // Opening and reading never touch the index.
+        assert lp_is(mut p, 2, 4000, FIXTURE_WAL[8272 + 24 + 4000..8272 + 24 + 4001])? && !ww_index_idle("$dir/db-shm")?
+        lp_commit(mut p, 2, 100, b"warm", Settings { sync: .Full })?
+        assert ww_index_idle("$dir/db-shm")?
+        ww_mark_index("$dir/db-shm")?
+        let r = checkpoint(mut p, .Truncate)?
+        assert r.log == 0 && ww_index_idle("$dir/db-shm")? && lp_read("$dir/db-wal")?.len() == 0
+        ww_mark_index("$dir/db-shm")?
+        let z = checkpoint(mut p, .Truncate)?
+        assert z.log == 0 && ww_index_idle("$dir/db-shm")?
+        ww_mark_index("$dir/db-shm")?
+        // The next append starts a new generation and invalidates there.
+        lp_commit(mut p, 2, 100, b"cold", Settings { sync: .Full })?
+        assert ww_index_idle("$dir/db-shm")?
+        let cfg = Settings {}
+        change_mode(mut p, .Rollback, mut cfg)?
+        assert !lp_exists("$dir/db-shm")? && !lp_exists("$dir/db-wal")? && p.lease.guard is .Private
+        assert p.files.shm is .None
+        let main = lp_read("$dir/db")?
+        assert main[18] == 1 && main[19] == 1
+        lp_commit(mut p, 2, 100, b"dele", Settings {})?
+        Pager.close(move p)
+        let q = acquire("$dir/db", .Exclusive, dir)?
+        defer Pager.close(move q)
+        assert q.snap.base is .Main && lp_is(mut q, 2, 100, b"dele")?
+    }
+}
+
+test "wal_write a missing name needs one parent drain, an empty log no main drain, and a new inode no prior header to retire" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            Pager.close(move p)
+            let q = lp_open("/db", "/", 8)?
+            defer Pager.close(move q)
+            assert q.files.wal is .None
+            let start = trace_lines()?.len()
+            lp_commit(mut q, 3, 300, b"new!", Settings { sync: .Full })?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let head = lp_first(ev.view_of(), "write /db-wal 0 ")
+            let frame = lp_first(ev.view_of(), "write /db-wal 32 ")
+            assert lp_count(ev.view_of(), "sync /db") == 0 && lp_count(ev.view_of(), "sync /") == 1
+            assert lp_first(ev.view_of(), "sync /") < head
+            assert lp_count(ev.view_of(), "sync /db-wal") == 1
+            assert head < frame && frame < lp_last(ev.view_of(), "sync /db-wal")
+        }
+    }
+}
+
+test "wal_write fresh generation under NORMAL still drains the header, and fullfsync=OFF leaves checkpoint to drain stably" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            Pager.close(move p)
+            let q = lp_open("/db", "/", 8)?
+            let start = trace_lines()?.len()
+            lp_commit(mut q, 3, 300, b"nrm!", Settings { sync: .Normal })?
+            let ev = lp_events(start, ["/db", "/db-wal", "/"])?
+            let head = lp_first(ev.view_of(), "write /db-wal 0 ")
+            let frame = lp_first(ev.view_of(), "write /db-wal 32 ")
+            assert lp_count(ev.view_of(), "sync /db-wal") == 1
+            assert head < lp_first(ev.view_of(), "sync /db-wal") && lp_first(ev.view_of(), "sync /db-wal") < frame
+            // Default fullfsync=false uses the ordered drain and keeps stable=Unknown so checkpoint still drains /db-wal.
+            lp_commit(mut q, 3, 300, b"ord!", Settings { sync: .Full })?
+            let log = ww_log(q)?
+            assert log.stable is .Unknown
+            let ck_start = trace_lines()?.len()
+            let _ = checkpoint(mut q, .Passive)?
+            let ck_ev = lp_events(ck_start, ["/db", "/db-wal"])?
+            assert lp_first(ck_ev.view_of(), "sync /db-wal") < lp_first(ck_ev.view_of(), "write /db ")
+            // Explicit fullfsync=true marks the WAL stable through the committed frame.
+            lp_commit(mut q, 3, 300, b"ful!", Settings { sync: .Full, fullfsync: true })?
+            let log2 = ww_log(q)?
+            assert log2.stable is .Through
+            Pager.close(move q)
+        }
+    }
+}
+
+test "wal_write keeps stable Unknown on Restart reset, non-empty adopt, and write_generation failure after cut or write" {
+    // 1. Shared RESTART reset leaves -wal non-empty with stable = .Unknown; TRUNCATE clears to .Empty.
+    if shared_wal_supported() {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                let _ = write_test_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES(1)")?
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(2)")?
+                assert db.session.pager.lease.access is .SharedWriter && db.session.pager.lease.guard is .Live(_)
+                let r1 = checkpoint(mut db.session.pager, .Restart)?
+                assert r1.log > 0 && r1.installed == r1.log && lp_read("/db-wal")?.len() > 0
+                let after_rst = ww_log(db.session.pager)?
+                assert after_rst.handoff is .Adopted && after_rst.stable is .Unknown
+                let _ = db.exec("INSERT INTO t VALUES(3)")?
+                let r2 = checkpoint(mut db.session.pager, .Truncate)?
+                assert r2.log == 0 && lp_read("/db-wal")?.len() == 0
+                let after_trn = ww_log(db.session.pager)?
+                assert after_trn.handoff is .Adopted && after_trn.stable is .Empty
+            }
+        }
+    }
+    // 2. Same-handle write_generation retry after ww_cut succeeds and ww_stable_wal fails EIO
+    //    must reset stable to .Unknown (even starting from stable = .Through(gen.id, 0)) and drain before write.
+    let hit_cut_eio = false
+    for k in 1u64..10u64 {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_BASIC)?
+                let p = lp_open("/db", "/", 8)?
+                defer Pager.close(move p)
+                let cfg = Settings {}
+                change_mode(mut p, .Wal, mut cfg)?
+                lp_commit(mut p, 3, 300, b"seed", Settings { sync: .Full })?
+                let _ = write_generation(mut p, .Drain)?
+                let before = ww_log(p)?
+                let .Some(bg) = before.generation else { fail Error.Corrupt }
+                assert before.handoff is .Adopted
+                assert before.stable == .Through(bg.id, 0)
+                assert lp_read("/db-wal")?.len() == WAL_HEADER_LEN
+                let fail_start = trace_lines()?.len()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+                let res = try write_generation(mut p, .Defer)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let len_after = lp_read("/db-wal")?.len()
+                if res is .Err(.Io) && len_after == 0 {
+                    let fev = lp_events(fail_start, ["/db-wal"])?
+                    if lp_count(fev.view_of(), "sync /db-wal") == 0 {
+                        hit_cut_eio = true
+                        let mid = ww_log(p)?
+                        assert mid.handoff is .Adopted && mid.stable is .Unknown
+                        let retry_start = trace_lines()?.len()
+                        let _ = write_generation(mut p, .Defer)?
+                        let after_defer = ww_log(p)?
+                        assert after_defer.handoff is .Adopted
+                        assert after_defer.stable is .Unknown
+                        assert lp_read("/db-wal")?.len() == WAL_HEADER_LEN
+                        let rev = lp_events(retry_start, ["/db-wal"])?
+                        let drained = lp_first(rev.view_of(), "sync /db-wal")
+                        let wrote = lp_first(rev.view_of(), "write /db-wal 0 ")
+                        assert drained < wrote && wrote < rev.len()
+                    }
+                }
+            }
+        }
+        if hit_cut_eio { break }
+    }
+    assert hit_cut_eio
+    // 3. write_generation failing on ww_write from a 0-byte .Empty WAL also resets stable to .Unknown.
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            defer Pager.close(move p)
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            lp_commit(mut p, 3, 300, b"z000", Settings { sync: .Full })?
+            let _ = checkpoint(mut p, .Truncate)?
+            let b0 = ww_log(p)?
+            assert b0.handoff is .Adopted && b0.stable is .Empty && lp_read("/db-wal")?.len() == 0
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+            let wres = try write_generation(mut p, .Defer)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert wres is .Err(.Io)
+            let a0 = ww_log(p)?
+            assert a0.handoff is .Adopted && a0.stable is .Unknown
+        }
+    }
+    // 4. adopt with generation == .None marks .Empty only when the drained WAL is 0 bytes
+    //    (both existing -wal under .Keep and peer-created -wal adopted under .Keep / .Append).
+    let junk: [u8; 32] = [0xAA; 32]
+    for wal_empty in [false, true] {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_BASIC)?
+                let p0 = lp_open("/db", "/", 8)?
+                let cfg = Settings {}
+                change_mode(mut p0, .Wal, mut cfg)?
+                Pager.close(move p0)
+                if wal_empty { lp_seed("/db-wal", b"")? } else { lp_seed("/db-wal", junk)? }
+                let q = lp_open("/db", "/", 8)?
+                defer Pager.close(move q)
+                let b = ww_log(q)?
+                assert b.handoff is .Inherited && b.generation is .None && q.files.wal is .Some(_)
+                adopt(mut q, .Keep)?
+                let a = ww_log(q)?
+                assert a.handoff is .Adopted
+                if wal_empty { assert a.stable is .Empty } else { assert a.stable is .Unknown }
+            }
+        }
+    }
+    if shared_wal_supported() {
+        for use_log in [LogUse.Keep, LogUse.Append] {
+            for peer_empty in [false, true] {
+                provide { TraceDisk } {
+                    provide { std.sys.SimFs } {
+                        lp_seed("/db", FIXTURE_BASIC)?
+                        let p0 = lp_open("/db", "/", 8)?
+                        let cfg = Settings {}
+                        change_mode(mut p0, .Wal, mut cfg)?
+                        Pager.close(move p0)
+                        let q = acquire("/db", .SharedWriter, "/")?
+                        defer Pager.close(move q)
+                        assert q.files.wal is .None
+                        if peer_empty { lp_seed("/db-wal", b"")? } else { lp_seed("/db-wal", junk)? }
+                        let b = ww_log(q)?
+                        assert b.handoff is .Inherited && b.generation is .None
+                        adopt(mut q, use_log)?
+                        let a = ww_log(q)?
+                        assert a.handoff is .Adopted
+                        if peer_empty { assert a.stable is .Empty } else { assert a.stable is .Unknown }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "write_generation fails ResourceLimit on an exhausted clock before touching -wal" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            lp_seed("/db", FIXTURE_BASIC)?
+            let p = lp_open("/db", "/", 8)?
+            defer Pager.close(move p)
+            let cfg = Settings {}
+            change_mode(mut p, .Wal, mut cfg)?
+            lp_commit(mut p, 3, 300, b"clk!", Settings { sync: .Full })?
+            let prev = ww_log(p)?
+            let .Some(pg) = prev.generation else { fail Error.Corrupt }
+            let wal_before = lp_read("/db-wal")?
+            let saved_clock = p.clock
+            p.clock = Epoch { raw: std.u64.MAX }
+            assert (try write_generation(mut p, .Drain)) is .Err(.ResourceLimit)
+            p.clock = saved_clock
+            assert !(p.phase is .Poisoned)
+            let after = ww_log(p)?
+            let .Some(ag) = after.generation else { fail Error.Corrupt }
+            assert ag.id == pg.id
+            assert lp_read("/db-wal")?.view_of() == wal_before.view_of()
+        }
+    }
+}
+
+test "write_generation installs the new generation and poisons when the old map drop fails" {
+    for hdr_mode in [HeaderDrain.Drain, .Defer] {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                lp_seed("/db", FIXTURE_BASIC)?
+                let p = lp_open("/db", "/", 8)?
+                defer Pager.close(move p)
+                let cfg = Settings {}
+                change_mode(mut p, .Wal, mut cfg)?
+                lp_commit(mut p, 3, 300, b"drp!", Settings { sync: .Full })?
+                let _ = checkpoint(mut p, .Truncate)?
+                let stale = ww_log(p)?
+                assert stale.handoff is .Adopted
+                assert stale.stable is .Empty
+                assert lp_read("/db-wal")?.len() == 0
+                let .Some(og) = stale.generation else { fail Error.Corrupt }
+                let bad_dir = empty_directory(.Frames)
+                bad_dir.mode = .Tiled(BlockId { raw: 999_999 })
+                stale.map = .Indexed(bad_dir)
+                p.snap.base = .Wal(stale)
+                p.wal_token = .Some(Published { change: 1, end: 0, pages: 0, size: 4096, big: false, salt1: 1, salt2: 2, sum1: 0, sum2: 0 })
+                assert (try write_generation(mut p, hdr_mode)) is .Err(_)
+                assert p.phase is .Poisoned
+                assert p.wal_token is .None
+                let cur = ww_log(p)?
+                let .Some(ng) = cur.generation else { fail Error.Corrupt }
+                assert og.id != ng.id
+                assert cur.committed.frames == 0
+                assert cur.handoff is .Adopted
+                assert lp_read("/db-wal")?.len() == WAL_HEADER_LEN
+                let .Indexed(cur_dir) = cur.map else { fail Error.Corrupt }
+                assert cur_dir.mode is .Flat
+                assert cur_dir.count == 0
+                match hdr_mode {
+                    .Drain => assert cur.stable == .Through(ng.id, 0),
+                    .Defer => assert cur.stable is .Unknown,
+                }
+            }
+        }
+    }
+}

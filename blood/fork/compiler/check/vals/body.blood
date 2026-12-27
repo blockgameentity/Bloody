@@ -1,0 +1,735 @@
+namespace blood.check;
+
+/// How a closure body's value is made once it is finished: a lifted closure, or a block literal
+/// whose `return`, `break` and `continue` land on `stubs` its parent wrote at the literal.
+pub enum BodyKind { Lifted, Inline { stubs: Vec<blood.cfg.NonlocalStub>, rerun: bool } }
+
+/// An outer local moved inside a closure or inline block via `Use.Move` or a direct outer-place
+/// read passed to `Op.Call` with `Binder.Move`, kept so `v_close_bodies` can check it on a lifted
+/// or rerunning body or forward it to an enclosing body. Intrinsic owning arguments, non-direct
+/// arguments, and implicit moves (tails, aggregates, aliases, joins, and `fail`) are settled by
+/// `blood.own`.
+@derive(Copy)
+priv struct MovedCapture {
+    priv local: blood.LocalId
+    priv ty: blood.TyId
+    priv origin: u32
+}
+
+/// A body being written. Body 0 is the definition's own; each closure, block literal or concurrent
+/// arm opens one where its literal is. A body other than the current one waits in `b`. Each is
+/// finished last (v_close_bodies), once every type settles: then its captures are read from what
+/// it wrote, and its value fills the gap its literal left in its parent.
+pub struct OpenBody {
+    b: Option<CfgBuilder> = Option.None
+    parent: u32 = 0
+    gap: Option<PendingGap> = Option.None
+    /// Locals at or past `boundary` are the body's own, but for `outer` (v_parent_local);
+    /// `params` are its parameters.
+    boundary: u64 = 0
+    params: Vec<blood.LocalId> = []
+    outer: Vec<blood.LocalId> = []
+    ty: blood.TyId = blood.TY_ZERO
+    kind: BodyKind = BodyKind.Lifted
+    /// A callback passed as a plain `fn` value captures nothing.
+    plain: bool = false
+    /// True when this body runs outside the caller's ambient `needs`/`provided`/`region`.
+    no_ambient: bool = false
+    /// How this body relates to ambient services (`Inherit`, `Scoped`, `Parallel`, `Isolated`, `PlainFn`).
+    ambient: BodyAmbient = BodyAmbient.Inherit
+    /// Local-index boundary of the innermost enclosing `BodyAmbient.Isolated` body (e.g.
+    /// `std.tasks.fiber_spawn`), inherited monotonically so nested closures cannot call, forward,
+    /// or capture callables declared outside that isolated boundary.
+    isolated_boundary: Option<u64> = Option.None
+    /// True for `fork { ... }` task closures: plain scalar reads snapshot by value (`Binder.Move` / `Use.Value`) so loop counters and `cell_l` never conflict across iterations.
+    snapshot_bits: bool = false
+    /// True for a user-written arm of `all`, `race`, `race_ok` or `with_timeout`, which runs as its own task: a refused move names the arm (`v_check_moves`).
+    conc_arm: bool = false
+    /// When set, forces this outer local to be inserted first (capture index 0, packet offset 0)
+    /// regardless of whether the body also invokes outer callables or fills outer locals.
+    first_capture: Option<u32> = Option.None
+    /// For a `fork { ... }` task: the frame local of the `scope` whose exit joins it. A task no
+    /// scope joins (`Tasks.fork`) may outlive every scope around it.
+    joined_by: Option<u32> = Option.None
+    /// Adapter role assigned when passing this closure to a forwarding formal.
+    adapter: blood.cfg.CallbackAdapter = blood.cfg.CallbackAdapter.None
+    /// Heap `@objc_block` tier when this closure is passed directly to an `@objc_block` extern.
+    priv objc_block: Option<compiler.ObjcBlockKind> = .None
+    /// Outer-local moves forwarded from closed non-escaping child bodies until an enclosing body
+    /// owns the local or checks moves (`v_close_bodies`).
+    priv child_moved: Vec<MovedCapture> = []
+    /// First `std.Result` `?` site lowered to a raise while this body's return type was open.
+    priv open_result_try: Option<blood.Site> = .None
+    origin: u32 = 0
+}
+
+/// Makes body `to` current: its builder moves into `s.b` and the one current until now parks in
+/// its row. The shared tables (types, locals, evidence) move with the current body, so it holds
+/// the one up-to-date copy and a parked builder none. Nothing is copied.
+pub fn v_switch(mut s: State, to: u32) fails { blood.Unsupported } {
+    if to == s.cur { return }
+    let ti = to.to_u64()
+    if ti >= s.bodies.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    let next = v_unpark(mut s, ti) ?? fail missing(blood.Site.Whole, blood.Construct.Malformed)
+    v_move_tables(mut s.b, mut next)
+    next.sync_local_places()?
+    v_park(mut s, move next)
+    s.cur = to
+}
+
+/// `x`, moved: a take out of a place its caller then refills.
+priv fn v_take<T>(move x: T) -> T { x }
+/// Takes the builder parked in `slot`, leaving `None` there. Concrete: a generic take's result
+/// is held to borrow its `mut` argument, so only a reference-free one comes back owned.
+priv fn v_take_parked(mut slot: Option<CfgBuilder>) -> Option<CfgBuilder> {
+    let out = v_moved_parked(move slot)
+    slot = Option.None
+    out
+}
+priv fn v_moved_parked(move b: Option<CfgBuilder>) -> Option<CfgBuilder> { b }
+
+/// Takes body `i`'s parked builder out of its row, leaving the row empty.
+priv fn v_unpark(mut s: State, i: u64) -> Option<CfgBuilder> { v_take_parked(mut s.bodies[i].b) }
+
+/// Parks the current builder in its body's row and makes `next` current.
+priv fn v_park(mut s: State, move next: CfgBuilder) {
+    s.refine_cache = .None
+    let parked = v_take(move s.b)
+    s.b = next
+    s.bodies[s.cur.to_u64()].b = Option.Some(parked)
+}
+
+/// Moves the shared tables from graph `from` to graph `to`, leaving `from` none.
+priv fn v_move_cfg_tables(mut from: blood.cfg.Cfg, mut to: blood.cfg.Cfg) {
+    to.types = v_take(move from.types)
+    from.types = blood.Types { nodes: [] }
+    to.locals = v_take(move from.locals)
+    from.locals = blood.Column.new<blood.LocalId, blood.cfg.CfgLocal>()
+    to.evidence = v_take(move from.evidence)
+    from.evidence = []
+}
+
+/// Moves the shared tables from builder `from` to builder `to`, leaving `from` none.
+priv fn v_move_tables(mut from: CfgBuilder, mut to: CfgBuilder) {
+    v_move_cfg_tables(mut from.g, mut to.g)
+}
+
+/// Opens a body at this point of the current one: a gap here takes its value of type `ty` when it
+/// is finished, and the new body, returning `ret` with `params` (made just now, from `boundary` on),
+/// is current. The caller checks the body, then v_end_body.
+@derive(Copy)
+pub enum BodyAmbient { Inherit, Scoped, Parallel, Isolated, PlainFn }
+
+/// The aliases a body spliced where it stands inherits: a `for x in mut xs` binder in it must
+/// name the element's own place, so its reads and writes land there. Each place is imported at the
+/// local's first use, never here, so a body that never names the element reads no loop cursor and
+/// captures nothing. A lifted closure inherits no place: it names the element through the capture
+/// its parent's `Op.Closure` makes of `local(x)`.
+priv fn v_alias_import(mut s: State, mut body: CfgBuilder) {
+    v_alias_marks(s, mut body)
+    let origin = s.cur
+    for (l, place) in s.b.aliases { body.defer_alias(blood.Ordinal.of(l.to_u64()), origin, place) }
+    for (l, at, place) in s.b.pending { body.defer_alias(blood.Ordinal.of(l.to_u64()), at, place) }
+}
+
+/// A lifted closure reaches an element through the capture its parent's `Op.Closure` makes of
+/// `local(x)`, so it inherits no place of its own; it still knows `x` names an element, which is
+/// what makes `move x` inside it `move_from_index` rather than a move of a local holding a borrow.
+priv fn v_alias_mark(mut s: State, mut body: CfgBuilder) {
+    v_alias_marks(s, mut body)
+}
+
+/// What a detached body inherits of which of its parent's locals name elements, whether it resolves
+/// the place (a spliced body) or reaches it through a capture (a lifted one): the parent's own
+/// marks, and every alias of the parent that names an element of a buffer.
+priv fn v_alias_marks(s: State, mut body: CfgBuilder) {
+    for l in s.b.element_locals { body.mark_element(blood.Ordinal.of(l.to_u64())) }
+    for (l, place) in s.b.aliases { if s.b.element_place(place) { body.mark_element(blood.Ordinal.of(l.to_u64())) } }
+}
+
+pub fn v_open_body(mut s: State, ret: blood.TyId, boundary: u64, params: Vec<u32>, ty: blood.TyId, kind: BodyKind, ambient: BodyAmbient, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_at(mut s, origin.id.to_u32())
+    let gap = s.b.pending_gap(ty)?
+    let has_parent = s.cur.to_u64() < s.bodies.len()
+    let parent_no_ambient = has_parent && s.bodies[s.cur.to_u64()].no_ambient
+    let parent_ambient = if has_parent { s.bodies[s.cur.to_u64()].ambient } else { BodyAmbient.Inherit }
+    let plain = ambient is .PlainFn
+    let in_plain = plain || (parent_ambient is .PlainFn)
+    // A scoped or parallel closure keeps its frame's ambient services: a scoped closure runs on
+    // the caller's thread (gated against root authority and `Arena` forwarding), and a parallel
+    // closure (`par_map` / `par_for`) is checked by `service_forwardable` and `CallbackShareable`.
+    // `Isolated` (e.g. `std.tasks.fiber_spawn`, whose VM fiber can outlive `provide`) strips
+    // ambient reach while keeping `plain == false` so local scalar captures still work.
+    // `PlainFn` forbids captures on itself and strips ambient reach monotonically; a nested body
+    // inside it may still capture the plain `fn`'s own locals, while any outer capture surfaces in
+    // the plain `fn`'s own `Op.Closure` uses and is refused when the plain `fn` closes.
+    let eff_no_ambient = in_plain || (ambient is .Isolated) || parent_no_ambient
+    // Monotonic nesting lattice (`PlainFn > Isolated > Parallel > Scoped > Inherit`), so an inner
+    // closure never downgrades to a wider ambient mode.
+    let eff_ambient: BodyAmbient = if in_plain { .PlainFn }
+        else if (ambient is BodyAmbient.Isolated) || (parent_ambient is BodyAmbient.Isolated) { BodyAmbient.Isolated }
+        else if (ambient is BodyAmbient.Parallel) || (parent_ambient is BodyAmbient.Parallel) { BodyAmbient.Parallel }
+        else if (ambient is BodyAmbient.Scoped) || (parent_ambient is BodyAmbient.Scoped) { BodyAmbient.Scoped }
+        else { BodyAmbient.Inherit }
+    let child = s.b.detached_unseeded(ret, params.len().to_u32())
+    if kind is BodyKind.Lifted {
+        child.g.header.fails = []
+    } else {
+        child.nested = true
+    }
+    if kind is BodyKind.Lifted { v_alias_mark(mut s, mut child) } else { v_alias_import(mut s, mut child) }
+    if !eff_no_ambient {
+        child.g.header.needs = s.b.g.header.needs.clone()
+    }
+    if !plain {
+        // A nested body shares its parent's local ids, so a callable it captures keeps the parent's
+        // empty or self-only ceiling (`from {}` or `from { f }`).
+        for row in s.b.g.header.from {
+            if row.root is blood.SigEscaping.Callback { index } && (row.origins.len() == 0 || (row.origins.len() == 1 && row.origins[0].param == index)) {
+                child.g.header.from.push(row.clone())
+            }
+        }
+    }
+    let parent_iso = if has_parent { s.bodies[s.cur.to_u64()].isolated_boundary } else { Option<u64>.None }
+    let eff_iso: Option<u64> = if ambient is BodyAmbient.Isolated {
+        match parent_iso {
+            Option.Some(pb) if pb > boundary => Option.Some(pb)
+            _ => Option.Some(boundary)
+        }
+    } else {
+        parent_iso
+    }
+    let id = s.bodies.len().to_u32()
+    s.bodies.push(OpenBody { b: .Some(child), parent: s.cur, gap: .Some(gap), boundary, params: [blood.Ordinal.of<blood.LocalId>(p.to_u64()) for p in params], ty, kind: kind.clone(), plain, no_ambient: eff_no_ambient, ambient: eff_ambient, isolated_boundary: eff_iso, origin: origin.id.to_u32() })
+    v_switch(mut s, id)?
+    id
+}
+
+/// Whether `local` was declared outside the innermost enclosing `BodyAmbient.Isolated` body
+/// (such as `std.tasks.fiber_spawn`), which may outlive the caller's `provide` scopes.
+pub fn v_isolated_outer_local(s: State, local: u32) -> bool {
+    s.cur.to_u64() < s.bodies.len()
+        && s.bodies[s.cur.to_u64()].isolated_boundary is Option.Some(bound)
+        && local.to_u64() < bound
+}
+
+/// A view local of type `t` that the current body's parent owns, though it is made while the body
+/// is open (a concurrent arm's result slot, typed once the arm is checked): the body captures it
+/// as any outer local, and the parent fills and reads it.
+pub fn v_parent_local(mut s: State, t: blood.TyId) -> u32 {
+    let l = new_view_local(mut s, t)
+    if s.cur != 0 { s.bodies[s.cur.to_u64()].outer.push(blood.Ordinal.of(l.to_u64())) }
+    l
+}
+
+/// Ends body `id` (current) with value `n`, returned from it, and makes its parent current again.
+/// The value of the literal is the gap's temp, a value the parent reads where the literal stands.
+pub fn v_end_body(env: Env, mut s: State, id: u32, n: u32, ret: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if s.cur != id { fail missing(site(origin), blood.Construct.Malformed) }
+    if v_value_as(env, mut s, n, ret)? is Option.Some(temp) {
+        check_view_diags(mut s)?
+        v_at(mut s, origin.id.to_u32())
+        s.b.return_value(temp)?
+    }
+    check_view_diags(mut s)?
+    let bi_id = id.to_u64()
+    let (is_inline, rerun) = match s.bodies[bi_id].kind {
+        BodyKind.Inline { rerun, .. } => (true, rerun)
+        BodyKind.Lifted => (false, false)
+    }
+    let parent = s.bodies[bi_id].parent
+    let body_origin = s.bodies[bi_id].origin
+    let body_ty = s.bodies[bi_id].ty
+    let gap_info: Option<(blood.cfg.BlockId, blood.cfg.TempId)> = match s.bodies[bi_id].gap {
+        Option.Some(g) => Option.Some((g.entry_bb, g.dst_temp))
+        Option.None => Option.None
+    }
+    // A block literal's `return` is its own closure's: expansion fills the call's result with it
+    // (x_splice_block), so the body leaves with Term.Return and never a Nonlocal return through
+    // the frame that wrote the literal.
+    if is_inline {
+        for bi in 0..s.b.blocks.len() {
+            if s.b.blocks[bi].term is blood.cfg.Term.Nonlocal { kind: blood.cfg.NonlocalKind.Return, value: Option.Some(t) } { s.b.epoch += 1; s.b.blocks[bi].term = blood.cfg.Term.Return { value: t } }
+        }
+    }
+    let exits = if is_inline { v_exits(s.b) } else { VExits {} }
+    v_switch(mut s, parent)?
+    // A block literal's exits land on stubs written here, where its literal stands, while the
+    // scopes they leave are still the ones around it.
+    let Option.Some((entry_bb, dst_temp)) = gap_info else { fail missing(site(origin), blood.Construct.Malformed) }
+    if is_inline {
+        v_at(mut s, body_origin)
+        let stubs = v_body_stubs_inner(env, mut s, exits, origin)?
+        // The literal's Op.Closure fills its gap only as the bodies close: until then the gap
+        // reaches the stubs, so a defer action holding the literal raises what they raise.
+        for st in stubs { s.b.epoch += 1; s.b.gap_stubs.push((entry_bb, st.to)) }
+        s.bodies[bi_id].kind = BodyKind.Inline { stubs, rerun }
+    }
+    v_temp(mut s, dst_temp, body_ty, origin)
+}
+
+/// The outer locals `body`'s graph reaches, read from what it wrote: every place rooted at one is
+/// captured by view, and any write or `mut` use by `mut` (never `move`). When `body` escapes,
+/// reruns, or sits inside another closure body (`parent != 0`), explicit outer-local moves
+/// (`Use.Move`, direct outer-place reads passed to `Op.Call` with `Binder.Move`, and entries
+/// forwarded from closed child bodies) are collected so `v_close_bodies` can check or forward
+/// them. Intrinsic owning arguments, non-direct arguments, and implicit moves are left to
+/// `blood.own` so the type checker does not duplicate owning-demand propagation.
+priv fn v_captures(b: CfgBuilder, body: OpenBody) -> (ClosureFrame, Vec<MovedCapture>) fails { blood.Unsupported } {
+    let frame = ClosureFrame { boundary: body.boundary, params: body.params.clone(), outer: body.outer.clone() }
+    if body.first_capture is .Some(fc) {
+        frame.use_local(blood.Ordinal.of(fc.to_u64()), .View)
+    }
+    let collect_moves = body.kind is .Lifted || body.kind is .Inline { rerun: true, .. } || body.parent != 0
+    let moved: Vec<MovedCapture> = []
+    if collect_moves {
+        for mv in body.child_moved {
+            if !frame.owns(mv.local) { moved.push(mv) }
+        }
+    }
+    let at: blood.Site = .Expr(body.origin)
+    for i in 0..b.g.ops.rows.len() {
+        match b.g.ops.rows[i] {
+            .Fill { dst, .. } => {
+                if v_outer(b, frame, dst) is .Some(l) { frame.use_local(l, .Mut) }
+            }
+            // Capture outer callables by view in every body kind so lifted frames carry
+            // `{ code, env }` and spliced `capture_facts` retain the callable formal. Worker
+            // crossing checks still hold callable captures to `CallbackShareable` (or `Shareable`),
+            // and plain `fn` values reject non-empty captures when closed.
+            .Call { callee, args, conventions, .. } => {
+                if callee is .Local { local } {
+                    let lid: blood.LocalId = blood.Ordinal.of(local.to_u64())
+                    if !frame.owns(lid) {
+                        if !v_callable_local(b, local) { fail blood.Unsupported { site: at, feature: .Closure } }
+                        frame.use_local(lid, .View)
+                    }
+                }
+                // A written `move` argument reads its place as a value (ownership settles it), so
+                // `Op.Call`'s `Binder.Move` convention identifies a direct outer-place read moved
+                // into the call; intrinsic and non-direct arguments are settled by `blood.own`.
+                if collect_moves {
+                    for k in 0..args.len() {
+                        if k >= conventions.len() || !(conventions[k] is .Move) { continue }
+                        let site = match args[k] {
+                            .Temp { temp } => b.read_site(temp) ?? continue
+                            .Site { site } => site
+                        }
+                        let u = b.uses[blood.Ordinal.index(site)]
+                        if !(u.how is .Value) { continue }
+                        let .Some(l) = v_outer(b, frame, u.place) else { continue }
+                        v_record_move(b, mut moved, u, l, body.origin)
+                    }
+                }
+            }
+            .Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
+                for k in 0..args.len() {
+                    if !blood.intrinsics.writes_elements_at(spec, k) { continue }
+                    let place: Option<blood.cfg.PlaceId> = match args[k] {
+                        .Site { site } => .Some(b.uses[blood.Ordinal.index(site)].place)
+                        .Temp { temp } => match v_read_place_in(b, temp) { .Some((p, _)) => .Some(p), .None => .None }
+                    }
+                    if place is .Some(p) && v_outer(b, frame, p) is .Some(l) { frame.use_local(l, .Mut) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for u in b.uses {
+        let .Some(l) = v_outer(b, frame, u.place) else { continue }
+        match u.how {
+            .Mut => frame.use_local(l, .Mut)
+            .Move => {
+                frame.use_local(l, .View)
+                if collect_moves { v_record_move(b, mut moved, u, l, body.origin) }
+            }
+            _ => frame.use_local(l, .View)
+        }
+    }
+    (frame, moved)
+}
+
+priv fn v_record_move(b: CfgBuilder, mut moved: Vec<MovedCapture>, u: blood.cfg.UseSite, local: blood.LocalId, fallback: u32) {
+    let oi = blood.Ordinal.index(u.op)
+    let origin: u32 = if oi < b.g.spans.rows.len() { b.g.spans.rows[oi] ?? fallback } else { fallback }
+    moved.push(MovedCapture { local, ty: b.g.place_view(u.place).ty, origin })
+}
+
+/// Whether local `local` holds a callable (a closure or a `fn` value).
+priv fn v_callable_local(b: CfgBuilder, local: u32) -> bool {
+    let i = local.to_u64()
+    if i >= b.g.locals.rows.len() { return false }
+    let t = blood.Ordinal.index(b.g.locals.rows[i].ty)
+    t < b.g.types.nodes.len() && b.g.types.nodes[t] is (blood.TyNode.Closure | blood.TyNode.Fn)
+}
+
+/// The outer local `place` is rooted at, for a body whose own locals start at `frame.boundary`.
+priv fn v_outer(b: CfgBuilder, frame: ClosureFrame, place: blood.cfg.PlaceId) -> Option<blood.LocalId> {
+    match b.g.place_view(place).root {
+        blood.cfg.Root.Local { local } => if !frame.owns(local) { Option.Some(local) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+/// Finishes every body but the definition's own, the last opened first (an inner literal's body
+/// goes into its parent's before the parent finishes): its captures read, its moves checked, then
+/// its value written into the gap its literal left.
+pub fn v_close_bodies(env: Env, mut s: State) fails { blood.Rejected, blood.Unsupported } {
+    v_switch(mut s, 0)?
+    while s.bodies.len() > 1 {
+        let id = (s.bodies.len() - 1).to_u32()
+        v_switch(mut s, id)?
+        let bi_id = id.to_u64()
+        let origin = s.bodies[bi_id].origin
+        let plain = s.bodies[bi_id].plain
+        let snapshot_bits = s.bodies[bi_id].snapshot_bits
+        let conc_arm = s.bodies[bi_id].conc_arm
+        let is_lifted = s.bodies[bi_id].kind is .Lifted
+        let rerun = s.bodies[bi_id].kind is .Inline { rerun: true, .. }
+        let escapes = is_lifted || rerun
+        let parent = s.bodies[bi_id].parent
+        let (frame, moved): (ClosureFrame, Vec<MovedCapture>) = v_captures(s.b, s.bodies[bi_id])?
+        let at: blood.Site = blood.Site.Expr { id: origin }
+        if plain && frame.captures.len() != 0 { fail gap(at, blood.Feature.Closure) }
+        if s.bodies[bi_id].isolated_boundary is Option.Some(iso_b) {
+            for cap in frame.captures {
+                let ci = blood.Ordinal.index(cap)
+                if ci < iso_b && v_callable_local(s.b, ci.to_u32()) {
+                    fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot capture or call an outer callback inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
+                }
+            }
+        }
+        if s.bodies[bi_id].objc_block is .Some(bkind) {
+            v_check_objc_block_captures(env, mut s, bkind, frame, origin)?
+        }
+        if snapshot_bits { frame.snapshot_bits = true }
+        // Only the ceilings of callables the body captured stay (`v_open_body` inherits them all).
+        if s.b.g.header.from.len() != 0 {
+            s.b.g.header.from.retain(|row| row.root is blood.SigEscaping.Callback { index } && frame.captures.contains(blood.Ordinal.of<blood.LocalId>(index.to_u64())))
+        }
+        if escapes {
+            v_check_moves(env, mut s, rerun, snapshot_bits, conc_arm, origin, moved)?
+        } else if parent != 0 {
+            let pi = parent.to_u64()
+            for mv in moved { s.bodies[pi].child_moved.push(mv) }
+        }
+        let up = v_unpark(mut s, parent.to_u64()) ?? fail missing(at, blood.Construct.Malformed)
+        v_park(mut s, move up)
+        s.cur = parent
+        let body = s.bodies.pop() ?? fail missing(at, blood.Construct.Malformed)
+        let child = v_take_parked(mut body.b) ?? fail missing(at, blood.Construct.Malformed)
+        let exits: Vec<Vec<blood.TyId>> = match body.kind { BodyKind.Inline { stubs, .. } => v_stub_exits(child, stubs), BodyKind.Lifted => [] }
+        defer_late_check(child)?
+        let finished = child.finish(env.sigs)?
+        // The child kept the one copy of the shared tables to finish with (including any siblings
+        // `intern_siblings` appended). Move them back to the parent; the parent's `finish`
+        // (`prune_closures`) repopulates every live closure's tables before validation.
+        v_move_cfg_tables(mut finished, mut s.b.g)
+        s.b.sync_local_places()?
+        if body.kind is BodyKind.Inline { stubs, .. } { v_retype_stubs(env, mut s, exits, stubs)? }
+        let Option.Some(gap) = move body.gap else { fail missing(at, blood.Construct.Malformed) }
+        let saved = s.b.resume_gap_take(mut gap)?
+        s.b.span = Option.Some(origin)
+        v_import_captures(mut s, frame)?
+        let inline: Option<blood.cfg.InlineBlockMeta> = match move body.kind {
+            BodyKind.Lifted => Option.None
+            BodyKind.Inline { stubs, .. } => Option.Some(blood.cfg.InlineBlockMeta { stubs })
+        }
+        let temp = s.b.closure_owned(move frame, move finished, body.ty, move inline, body.adapter)?
+        s.b.close_gap(env.sigs, gap, ExprVal.Temp { temp }, move saved)?
+        v_switch(mut s, 0)?
+    }
+}
+
+/// Imports, into the body a literal stands in, the element places the literal's captures name: a
+/// lifted closure reaches an element by capturing `local(x)`, which must be the element even when
+/// the body that wrote the literal never named `x` itself.
+priv fn v_import_captures(mut s: State, frame: ClosureFrame) fails { blood.Unsupported } {
+    for l in frame.captures { v_import_alias(mut s, blood.Ordinal.index(l).to_u32())? }
+}
+
+/// Each stub's exit types in the block literal's body `child`, read before it finishes.
+priv fn v_stub_exits(child: CfgBuilder, stubs: Vec<blood.cfg.NonlocalStub>) -> Vec<Vec<blood.TyId>> {
+    let out: Vec<Vec<blood.TyId>> = Vec.with_capacity(stubs.len())
+    for st in stubs {
+        let tys: Vec<blood.TyId> = []
+        for blk in child.blocks {
+            if blk.term is blood.cfg.Term.Nonlocal { kind, value: Option.Some(t) } && kind == st.kind { tys.push(child.g.temp_ty(t)) }
+        }
+        out.push(tys)
+    }
+    out
+}
+
+/// A block literal's stubs take the types its exits settled to (`exits`, one list per stub): a
+/// value it leaves with that was still open (an unsuffixed `break 42`) had only a placeholder when
+/// its parent wrote the stub. Every exit of a stub's kind is read, not only the first: exits that
+/// leave with a refinement and its base (`return five()` and `return 1u64`) meet at the base,
+/// which each passes as; exits that differ otherwise are malformed.
+priv fn v_retype_stubs(env: Env, mut s: State, exits: Vec<Vec<blood.TyId>>, stubs: Vec<blood.cfg.NonlocalStub>) fails { blood.Unsupported } {
+    if exits.len() != stubs.len() { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    for k in 0..stubs.len() {
+        let st = stubs[k]
+        let Option.Some(p) = st.param else { continue }
+        let tys = exits[k]
+        if tys.len() == 0 { continue }
+        let t = v_exits_meet(env, mut s, tys)?
+        s.b.set_temp_ty(p, t)?
+    }
+}
+
+/// The one type exits leaving with `tys` meet at: their type when all are the same, else the base
+/// of the refinements among them when that is all that separates them.
+priv fn v_exits_meet(env: Env, mut s: State, tys: Vec<blood.TyId>) -> blood.TyId fails { blood.Unsupported } {
+    let first = tys[0]
+    let same = for t in tys { if !v_same_ty(env, s, t, first) { break false } } else { true }
+    if same { return first }
+    let base = refine_unwrap(env, mut s, first, blood.Site.Whole)?
+    for t in tys {
+        let b = refine_unwrap(env, mut s, t, blood.Site.Whole)?
+        if !v_same_ty(env, s, b, base) { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+    }
+    base
+}
+
+/// Find the first expression origin inside `g` (whose hoisted child closures live in `closures`)
+/// that references captured outer local `cap`, preferring a `.Mut` use or `Op.Fill` when `mode` is
+/// `.Mut` and guarding nested `Op.Closure` descent with `seen` against `defer`-copied DAGs.
+priv fn v_capture_origin_in(
+    g: blood.cfg.Cfg,
+    uses: [blood.cfg.UseSite],
+    closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    cap: blood.LocalId,
+    mode: blood.Binder,
+    mut seen: Set<u64>,
+) -> Option<u32> {
+    let want_mut = mode is .Mut
+    let first_any: Option<u32> = .None
+    for u in uses {
+        if !(g.place_view(u.place).root is .Local { local } && local == cap) { continue }
+        let is_mut = u.how is .Mut
+        if want_mut && !is_mut && first_any is .Some { continue }
+        let oi = blood.Ordinal.index(u.op)
+        let hit: Option<u32> = if oi < g.ops.rows.len()
+            && g.ops.rows[oi] is .Closure { closure, .. }
+        {
+            let ci = blood.Ordinal.index(closure)
+            if ci < closures.rows.len() && seen.insert(ci) {
+                let sub = blood.Column.get_view(closures, closure)
+                v_capture_origin_in(
+                    sub.body, sub.body.uses.rows.view_of(), closures, cap, mode, mut seen,
+                )
+            } else { .None }
+        } else { .None }
+        let sp = hit ?? (g.op_span(u.op) ?? continue)
+        if !want_mut || is_mut { return .Some(sp) }
+        if first_any is .None { first_any = .Some(sp) }
+    }
+    let cap_u32 = blood.Ordinal.index(cap).to_u32()
+    for i in 0..g.ops.rows.len() {
+        let is_fill = g.ops.rows[i] is .Fill { dst, .. }
+            && g.place_view(dst).root is .Local { local } && local == cap
+        let is_call = !want_mut
+            && g.ops.rows[i] is .Call { callee: .Local { local }, .. } && local == cap_u32
+        if (is_fill || is_call) && g.op_span(blood.Ordinal.of(i)) is .Some(sp) {
+            return .Some(sp)
+        }
+    }
+    first_any
+}
+
+/// Find the first expression origin inside the currently open closure body `b` that references
+/// captured outer local `cap`, falling back to `fallback` (the closure body origin).
+priv fn v_capture_origin(
+    b: CfgBuilder, cap: blood.LocalId, mode: blood.Binder, fallback: u32,
+) -> u32 {
+    let seen: Set<u64> = Set.new()
+    v_capture_origin_in(b.g, b.uses.view_of(), b.g.closures, cap, mode, mut seen) ?? fallback
+}
+
+/// Human-readable reason `lower_block_cap_may_escape` rejected an `@objc_block` capture.
+priv fn v_objc_block_escape_reason(r: blood.cfg.BlockCapRefusal) -> str {
+    match r {
+        .Reference => "a reference"
+        .Closure => "a closure"
+        .TypeParam => "a generic type parameter"
+        .NonEscaping => "a scope-bound, pinned, or non-escaping type"
+        .OverAligned(align) => "a type aligned to $align bytes (maximum 16)"
+        .Unsupported => "a type that cannot escape into a heap block"
+    }
+}
+
+/// Human-readable reason a capture failed `CallTypeRule.PlainBits` for an `@objc_block`.
+priv fn v_objc_block_blocker_reason(
+    b: CopyBlocker, escape: Option<blood.cfg.BlockCapRefusal>,
+) -> str {
+    match b {
+        .Part => match escape {
+            .Some(.TypeParam) => "a generic type parameter"
+            .Some(.Closure) => "a closure"
+            _ => "a non-copyable value"
+        }
+        .Field { name, inner } => "field `$name`: ${v_objc_block_blocker_reason(inner, escape)}"
+        .Item { index, inner } => "item $index: ${v_objc_block_blocker_reason(inner, escape)}"
+        .Element { inner } => "an element: ${v_objc_block_blocker_reason(inner, escape)}"
+        _ => copy_blocker_text(b)
+    }
+}
+
+/// Reject captures forbidden by heap `@objc_block` closures during type checking so invalid blocks
+/// report a diagnostic at the capture instead of failing later in BIR verification.
+priv fn v_check_objc_block_captures(
+    env: Env,
+    mut s: State,
+    kind: compiler.ObjcBlockKind,
+    frame: ClosureFrame,
+    body_origin: u32,
+) fails { blood.Rejected, blood.Unsupported } {
+    let label = match kind {
+        .Once => "`@objc_block(\"once\")`"
+        .Repeatable => "repeatable `@objc_block`"
+        .View => return
+    }
+    let body_site: blood.Site = .Expr(body_origin)
+    let cut = ty_cut(s)
+    defer ty_cut_back(mut s, cut)
+    let seen_tys: Set<u64> = Set.new()
+    let seen_sigs: Set<u32> = Set.new()
+    for k in 0..frame.captures.len() {
+        let cap = frame.captures[k]
+        let ci = blood.Ordinal.index(cap)
+        if ci >= s.b.g.locals.rows.len() { fail missing(body_site, .Malformed) }
+        let mode: blood.Binder = if k < frame.modes.len() { frame.modes[k] } else { .View }
+        if mode is .Mut {
+            let cap_site: blood.Site = .Expr(v_capture_origin(s.b, cap, mode, body_origin))
+            let msg = "a $label cannot capture an outer local mutably; "
+                .concat("capture a plain `@derive(Copy)` value by read")
+            fail reject(cap_site, .SecondClassClosure, [.Word(msg)])
+        }
+        let raw_ty = s.b.g.locals.rows[ci].ty
+        let cap_ty = elab_try_zonk(mut s, raw_ty)? ?? raw_ty
+        let blocker: Option<CopyBlocker> = if mode is .View {
+            call_type_blocker(env, mut s, cap_ty, .PlainBits, body_site)?
+        } else { .None }
+        let escape = blood.cfg.lower_block_cap_may_escape(
+            s.b.g.types, env.sigs, cap_ty, mut seen_tys, mut seen_sigs,
+        )
+        let why: Option<str> = if blocker is .Some(b) {
+            .Some(v_objc_block_blocker_reason(b, escape))
+        } else if escape is .Some(r) {
+            .Some(v_objc_block_escape_reason(r))
+        } else { .None }
+        if why is .Some(reason) {
+            let cap_site: blood.Site = .Expr(v_capture_origin(s.b, cap, mode, body_origin))
+            let msg = "a $label can only capture plain `@derive(Copy)` values "
+                .concat("(no borrows, pinned/scope-bound types, or alignment > 16) by read, ")
+                .concat("not $reason")
+            fail reject(cap_site, .SecondClassClosure, [.Word(msg)])
+        }
+    }
+}
+
+/// A lifted body or a block that reruns moves only plain bits out of the locals around it.
+priv fn v_check_moves(env: Env, mut s: State, rerun: bool, snapshot_bits: bool, conc_arm: bool, body_origin: u32, moved: Vec<MovedCapture>) fails { blood.Rejected, blood.Unsupported } {
+    if moved.len() == 0 { return }
+    let cut = ty_cut(s)
+    for mv in moved {
+        let ty = elab_try_zonk(mut s, mv.ty)? ?? mv.ty
+        if !call_type_ok(env, mut s, ty, .PlainBits, .Expr(body_origin))? {
+            if rerun {
+                ty_cut_back(mut s, cut)
+                fail reject(.Expr(mv.origin), .LoopMoveCapture, [.Word(
+                    "cannot move an outer local inside a loop block; borrow it or copy it",
+                )])
+            }
+            if snapshot_bits || conc_arm {
+                let (job, inside) = if conc_arm {
+                    ("a concurrent arm", "the arm")
+                } else {
+                    ("a `fork` job", "`fork { ... }`")
+                }
+                let msg = std.text.join([
+                    "cannot move a non-copy or linear outer local into $job: borrow it if",
+                    "`Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call",
+                    "`x.share()` inside $inside",
+                ], " ")
+                let args: Vec<blood.DiagArg> = [.Word(msg)]
+                if blood.Ordinal.index(mv.local) < s.b.g.locals.rows.len() {
+                    let local = s.b.g.local_of(mv.local)
+                    if local.pres_local is .Some(n) {
+                        let zonked: Option<blood.TyId> = try {
+                            elab_try_zonk(mut s, local.ty)?
+                        } catch {
+                            blood.Unsupported => .None
+                        }
+                        if zonked is .Some(local_ty) {
+                            args.push(.Num(n.to_u64()))
+                            args.push(.Ty(blood.detach_ty(s.b.g.types, local_ty)))
+                        }
+                    }
+                }
+                ty_cut_back(mut s, cut)
+                fail reject(.Expr(mv.origin), .WorkerViolation, args)
+            }
+            ty_cut_back(mut s, cut)
+            fail gap(.Expr(body_origin), .Closure)
+        }
+    }
+    ty_cut_back(mut s, cut)
+}
+
+/// Retypes temp `temp` of body `body` (a pending value's type settled).
+pub fn v_retype_temp(mut s: State, body: u32, temp: blood.cfg.TempId, t: blood.TyId) fails { blood.Unsupported } {
+    let back = s.cur
+    v_switch(mut s, body)?
+    let i = blood.Ordinal.index(temp)
+    if i < s.b.g.temps.rows.len() { s.b.set_temp_ty(temp, t)? }
+    v_switch(mut s, back)?
+}
+// ---------- operands checked in order, and control flow ----------
+
+/// What a finished body leaves by besides its own end: each Nonlocal kind (with its value's type)
+/// and each row it raises (with the error's type).
+pub struct VExits { kinds: Vec<(blood.cfg.NonlocalKind, Option<blood.TyId>)> = [], raises: Vec<(u64, blood.TyId)> = [], fails: Vec<blood.SlotPath> = [] }
+
+pub fn v_exits(b: CfgBuilder) -> VExits {
+    let out = VExits { fails: b.g.header.fails.clone() }
+    for blk in b.blocks {
+        match blk.term {
+            blood.cfg.Term.Nonlocal { kind, value } => {
+                let seen = for k in out.kinds { if k.0 == kind { break true } } else { false }
+                if !seen { out.kinds.push((kind, match value { Option.Some(t) => Option.Some(b.g.temp_ty(t)), Option.None => Option<blood.TyId>.None })) }
+            }
+            blood.cfg.Term.Raise { row, value } => {
+                let r = blood.Ordinal.index(row)
+                let seen = for k in out.raises { if k.0 == r { break true } } else { false }
+                if !seen { out.raises.push((r, b.g.temp_ty(value))) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn v_body_stubs_inner(env: Env, mut s: State, exits: VExits, origin: std.meta.Expr) -> Vec<blood.cfg.NonlocalStub> fails { blood.Rejected, blood.Unsupported } {
+    let stubs: Vec<blood.cfg.NonlocalStub> = if exits.raises.len() == 0 { [] } else { Vec.with_capacity(exits.raises.len()) }
+    for (kind, _) in exits.kinds {
+        match kind {
+            // A closure returns from itself (v_end_body left Term.Return): no body writes one.
+            blood.cfg.NonlocalKind.Return => fail missing(site(origin), blood.Construct.Malformed)
+            // A closure isolates its loops (call_closure_run_ambient), so a break or continue that
+            // leaves one names no loop its parent holds, and check refuses it there.
+            blood.cfg.NonlocalKind.Break | blood.cfg.NonlocalKind.Continue => fail missing(site(origin), blood.Construct.Malformed)
+            blood.cfg.NonlocalKind.Fail => fail missing(site(origin), blood.Construct.Malformed)
+            blood.cfg.NonlocalKind.Interrupt => fail missing(site(origin), blood.Construct.Malformed)
+        }
+    }
+    for (row, t) in exits.raises {
+        // Rows are 1-based in the body's own fails; one past them is a forwarded callback row,
+        // which a block literal never raises.
+        if row == 0 || row > exits.fails.len() { fail missing(site(origin), blood.Construct.Malformed) }
+        stubs.push(s.b.fail_stub(env.sigs, exits.fails[row - 1], t)?)
+    }
+    stubs
+}

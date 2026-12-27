@@ -1,0 +1,511 @@
+/// Generic, per-key bounded, linear-safe resource pool (`KeyedPool<K, T>`).
+namespace pool
+
+/// One slot in [[KeyedPool]]'s generational bucket table.
+///
+/// A slot is occupied when `key` is `Option.Some`. While the pool is open, every occupied slot
+/// maintains `in_use + idle.len() >= 1`, so at most `config.max_size` slots are ever simultaneously
+/// occupied and vacant slots are recycled via `free_list`.
+priv struct KeySlot<K, T> {
+    priv gen: u64,
+    priv key: Option<K>,
+    priv in_use: u64,
+    priv idle: Vec<IdleEntry<T>>,
+    /// Conservative lower bound on `returned_at_ns` across `idle` (`std.u64.MAX` when empty).
+    priv min_returned_ns: u64,
+}
+
+/// A per-key bounded resource pool sharing a global live capacity (`config.max_size`), a per-key
+/// live capacity (`max_per_key`), and an optional cap on distinct active keys (`config.max_keys`).
+///
+/// Empty buckets (`idle == 0 && in_use == 0`) are pruned immediately on release, discard, eviction,
+/// and close, and their slots are recycled through a free list so unbounded distinct-key churn does
+/// not leak buckets or map entries. Each checkout returns a linear [[KeyedTicket]] stamped with the
+/// pool's monotonic ID and the bucket's slot and generation, so returning a ticket after `close` or
+/// pruning still decrements `in_use` accurately and never underflows.
+pub struct KeyedPool<K, T> {
+    priv id: u64,
+    priv config: Config,
+    priv max_per_key: u64,
+    priv index: Map<K, u64>,
+    priv slots: Vec<KeySlot<K, T>>,
+    priv free_list: Vec<u64>,
+    priv retired: Vec<T>,
+    priv next_gen: u64,
+    priv total_idle: u64,
+    priv total_in_use: u64,
+    /// Conservative lower bound on the earliest `now_ns` at which any currently idle entry may
+    /// be evicted (`std.u64.MAX` when no idle entry can expire). Lets `evict_all_into_retired`
+    /// return in O(1) while `now_ns < earliest_expiry_ns`.
+    priv earliest_expiry_ns: u64,
+    priv closed: bool,
+    priv hits: u64,
+    priv misses: u64,
+    priv evicted_idle: u64,
+    priv evicted_lifetime: u64,
+    priv invalidated: u64,
+    priv rejected_full: u64,
+}
+
+/// Sentinel slot index indicating no bucket is pinned during a full-pool expiration sweep.
+priv const NO_PINNED_SLOT: u64 = std.u64.MAX
+
+@inline
+@overflow(wrap)
+priv fn bump_gen(mut counter: u64) -> u64 {
+    counter = counter + 1
+    if counter == 0 { counter = 1 }
+    counter
+}
+
+/// Removes `slot` from `p.index`, increments its generation, and pushes it onto `p.free_list` when
+/// it is occupied and holds zero idle and zero in-use resources.
+priv fn prune_slot_if_empty<K: Eq + Hash, T: ?Discard>(mut p: KeyedPool<K, T>, slot: u64) {
+    if slot >= p.slots.len() {
+        return
+    }
+    if p.slots[slot].in_use != 0 || !p.slots[slot].idle.is_empty() {
+        return
+    }
+    if p.slots[slot].key is .Some(k) {
+        let _ = p.index.remove(k)
+    } else {
+        return
+    }
+    p.slots[slot].key = .None
+    p.slots[slot].gen = bump_gen(mut p.next_gen)
+    p.free_list.push(slot)
+}
+
+@inline
+priv fn keyed_entry_expiry(created_at_ns: u64, returned_at_ns: u64, idle_ttl_ns: u64, max_lifetime_ns: u64, include_idle: bool) -> u64 {
+    let mut_exp: u64 = std.u64.MAX
+    if max_lifetime_ns > 0 {
+        let le: u64 = std.u64.saturating_add(created_at_ns, max_lifetime_ns)
+        if le < mut_exp { mut_exp = le }
+    }
+    if include_idle && idle_ttl_ns > 0 {
+        let ie: u64 = std.u64.saturating_add(returned_at_ns, idle_ttl_ns)
+        if ie < mut_exp { mut_exp = ie }
+    }
+    mut_exp
+}
+
+/// Sweeps expired idle entries from every occupied bucket into `p.retired`, pruning empty buckets
+/// except `pinned_slot` (use `NO_PINNED_SLOT` to prune all empty buckets).
+priv fn evict_all_into_retired<K: Eq + Hash, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    now_ns: u64,
+    pinned_slot: u64,
+) {
+    if p.total_idle == 0 || (p.config.idle_ttl_ns == 0 && p.config.max_lifetime_ns == 0) {
+        return
+    }
+    if now_ns < p.earliest_expiry_ns {
+        return
+    }
+    let next_exp: u64 = std.u64.MAX
+    // Iterate backwards over the dense index so swap-remove in prune_slot_if_empty only
+    // replaces index k with an already-visited tail slot and leaves 0..k untouched.
+    let k: u64 = p.index.len()
+    while k > 0 {
+        k -= 1
+        let i: u64 = p.index.values_view()[k]
+        if !p.slots[i].idle.is_empty() {
+            let (di, dl): (u64, u64) = evict_stack<T>(
+                mut p.slots[i].idle,
+                mut p.retired,
+                p.config.min_idle,
+                p.config.idle_ttl_ns,
+                p.config.max_lifetime_ns,
+                now_ns,
+            )
+            let evicted: u64 = di + dl
+            if evicted > 0 {
+                p.evicted_idle += di
+                p.evicted_lifetime += dl
+                p.total_idle -= evicted
+            }
+            let rlen: u64 = p.slots[i].idle.len()
+            if rlen > 0 {
+                let inc_idle: bool = rlen > p.config.min_idle
+                let min_r: u64 = std.u64.MAX
+                for j in 0..rlen {
+                    let c_ns: u64 = p.slots[i].idle[j].created_at_ns
+                    let r_ns: u64 = p.slots[i].idle[j].returned_at_ns
+                    if r_ns < min_r { min_r = r_ns }
+                    let exp: u64 = keyed_entry_expiry(c_ns, r_ns, p.config.idle_ttl_ns, p.config.max_lifetime_ns, inc_idle)
+                    if exp < next_exp { next_exp = exp }
+                }
+                p.slots[i].min_returned_ns = min_r
+            } else {
+                p.slots[i].min_returned_ns = std.u64.MAX
+            }
+        }
+        if i != pinned_slot {
+            prune_slot_if_empty<K, T>(mut p, i)
+        }
+    }
+    p.earliest_expiry_ns = next_exp
+}
+
+/// Looks up the slot index for `key` if it currently has an active bucket.
+priv fn find_slot<K: Eq + Hash, T: ?Discard>(p: KeyedPool<K, T>, key: K) -> Option<u64> {
+    if p.index.index_of_opt(key) is .Some(pos) {
+        .Some(p.index.values_view()[pos])
+    } else {
+        .None
+    }
+}
+
+/// Creates a new empty [[KeyedPool]] with global/expiry/key-limit `config` and per-key cap
+/// `max_per_key`.
+///
+/// Fails with [[Error.InvalidConfig]] if `config` is invalid, `max_per_key == 0`,
+/// `max_per_key > config.max_size`, or `config.min_idle > max_per_key`.
+pub fn KeyedPool.new<K: Eq + Hash, T: ?Discard>(
+    config: Config,
+    max_per_key: u64,
+) -> KeyedPool<K, T> fails { Error } {
+    config.validate()?
+    if max_per_key == 0 || max_per_key > config.max_size || config.min_idle > max_per_key {
+        fail Error.InvalidConfig
+    }
+    KeyedPool<K, T> {
+        id: next_pool_id(),
+        config,
+        max_per_key,
+        index: Map.new<K, u64>(),
+        slots: Vec.new<KeySlot<K, T>>(),
+        free_list: Vec.new<u64>(),
+        retired: Vec.new<T>(),
+        next_gen: 0,
+        total_idle: 0,
+        total_in_use: 0,
+        earliest_expiry_ns: std.u64.MAX,
+        closed: false,
+        hits: 0,
+        misses: 0,
+        evicted_idle: 0,
+        evicted_lifetime: 0,
+        invalidated: 0,
+        rejected_full: 0,
+    }
+}
+
+/// Returns the monotonic process-unique identifier of `p`.
+pub fn KeyedPool.id<K, T: ?Discard>(p: KeyedPool<K, T>) -> u64 {
+    p.id
+}
+
+/// Returns a copy of `p`'s configuration.
+pub fn KeyedPool.config<K, T: ?Discard>(p: KeyedPool<K, T>) -> Config {
+    p.config
+}
+
+/// Returns the configured maximum number of live resources per key.
+pub fn KeyedPool.max_per_key<K, T: ?Discard>(p: KeyedPool<K, T>) -> u64 {
+    p.max_per_key
+}
+
+/// Returns `true` after [[KeyedPool.close]] has been called on `p`.
+pub fn KeyedPool.is_closed<K, T: ?Discard>(p: KeyedPool<K, T>) -> bool {
+    p.closed
+}
+
+/// Returns the number of currently active (non-empty) key buckets in `p`.
+pub fn KeyedPool.key_count<K, T: ?Discard>(p: KeyedPool<K, T>) -> u64 {
+    p.index.len()
+}
+
+/// Returns the number of idle resources currently pooled for `key` (`0` if absent).
+pub fn KeyedPool.key_idle<K: Eq + Hash, T: ?Discard>(p: KeyedPool<K, T>, key: K) -> u64 {
+    if find_slot<K, T>(p, key) is .Some(slot) {
+        p.slots[slot].idle.len()
+    } else {
+        0
+    }
+}
+
+/// Returns the number of checked-out resources currently in use for `key` (`0` if absent).
+pub fn KeyedPool.key_in_use<K: Eq + Hash, T: ?Discard>(p: KeyedPool<K, T>, key: K) -> u64 {
+    if find_slot<K, T>(p, key) is .Some(slot) {
+        p.slots[slot].in_use
+    } else {
+        0
+    }
+}
+
+/// Returns the number of lazily expired resources waiting to be drained.
+pub fn KeyedPool.retired_len<K, T: ?Discard>(p: KeyedPool<K, T>) -> u64 {
+    p.retired.len()
+}
+
+/// Acquires a lease for `key` at timestamp `now_ns`.
+///
+/// Reuses the warmest non-expired idle resource in `key`'s bucket when available, or reserves a new
+/// slot respecting `max_per_key`, `config.max_size` (global), and `config.max_keys` (checked
+/// before `max_size` for a new key; [[Error.KeyLimitReached]] does not increment
+/// `Stats.rejected_full`). When a cap is hit and expiration is configured, expired idle entries in
+/// other buckets are lazily evicted first so stale buckets do not cause spurious rejections. Clones
+/// `key` only when creating a new bucket (once for the slot and once for the index).
+pub fn KeyedPool.acquire<K: Eq + Hash + Clone, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    key: K,
+    now_ns: u64,
+) -> KeyedAcquireOutcome<T> fails { Error } {
+    if p.closed {
+        fail Error.Closed
+    }
+    if find_slot<K, T>(p, key) is .Some(slot) {
+        let (popped, di, dl): (Option<IdleEntry<T>>, u64, u64) = pop_fresh_stack<T>(
+            mut p.slots[slot].idle,
+            mut p.retired,
+            p.config.min_idle,
+            p.config.idle_ttl_ns,
+            p.config.max_lifetime_ns,
+            now_ns,
+        )
+        let evicted: u64 = di + dl
+        if evicted > 0 {
+            p.evicted_idle += di
+            p.evicted_lifetime += dl
+            p.total_idle -= evicted
+            if p.total_idle == 0 { p.earliest_expiry_ns = std.u64.MAX }
+        }
+        if p.slots[slot].idle.is_empty() {
+            p.slots[slot].min_returned_ns = std.u64.MAX
+        }
+        match move popped {
+            .Some(entry) => {
+                let IdleEntry { value, created_at_ns, .. } = move entry
+                p.total_idle -= 1
+                if p.total_idle == 0 { p.earliest_expiry_ns = std.u64.MAX }
+                p.total_in_use += 1
+                p.slots[slot].in_use += 1
+                p.hits += 1
+                let ticket: KeyedTicket = keyed_ticket_new(p.id, slot, p.slots[slot].gen, created_at_ns)
+                return KeyedAcquireOutcome<T>.Reused { value: move value, ticket: move ticket }
+            },
+            .None => (),
+        }
+        if p.slots[slot].in_use >= p.max_per_key {
+            p.rejected_full += 1
+            fail Error.Full
+        }
+        if p.total_idle + p.total_in_use >= p.config.max_size {
+            evict_all_into_retired<K, T>(mut p, now_ns, slot)
+            if p.total_idle + p.total_in_use >= p.config.max_size {
+                prune_slot_if_empty<K, T>(mut p, slot)
+                p.rejected_full += 1
+                fail Error.Full
+            }
+        }
+        p.total_in_use += 1
+        p.slots[slot].in_use += 1
+        p.misses += 1
+        let ticket: KeyedTicket = keyed_ticket_new(p.id, slot, p.slots[slot].gen, now_ns)
+        return KeyedAcquireOutcome<T>.Create { ticket: move ticket }
+    }
+    let at_key_cap: bool = p.config.max_keys > 0 && p.index.len() >= p.config.max_keys
+    let at_total_cap: bool = p.total_idle + p.total_in_use >= p.config.max_size
+    if at_key_cap || at_total_cap {
+        evict_all_into_retired<K, T>(mut p, now_ns, NO_PINNED_SLOT)
+    }
+    if p.config.max_keys > 0 && p.index.len() >= p.config.max_keys {
+        fail Error.KeyLimitReached
+    }
+    if p.total_idle + p.total_in_use >= p.config.max_size {
+        p.rejected_full += 1
+        fail Error.Full
+    }
+    let gen: u64 = bump_gen(mut p.next_gen)
+    let slot: u64 = if p.free_list.try_pop() is .Some(reused) {
+        p.slots[reused].gen = gen
+        p.slots[reused].key = .Some(key.clone())
+        p.slots[reused].in_use = 1
+        p.slots[reused].min_returned_ns = std.u64.MAX
+        reused
+    } else {
+        let fresh: u64 = p.slots.len()
+        p.slots.push(KeySlot<K, T> {
+            gen,
+            key: .Some(key.clone()),
+            in_use: 1,
+            idle: Vec.new<IdleEntry<T>>(),
+            min_returned_ns: std.u64.MAX,
+        })
+        fresh
+    }
+    p.index.insert(key.clone(), slot)
+    p.total_in_use += 1
+    p.misses += 1
+    let ticket: KeyedTicket = keyed_ticket_new(p.id, slot, gen, now_ns)
+    KeyedAcquireOutcome<T>.Create { ticket: move ticket }
+}
+
+/// Returns `value` to `p` and consumes `ticket`.
+///
+/// Returns `Option.None` when `value` is kept in its key's idle stack, or `Option.Some(value)` when
+/// `p` is closed, the bucket was pruned, `value` reached `max_lifetime_ns`, or a cap is already
+/// full. Closed pools and pruned buckets are checked before `max_lifetime_ns`, so returning a
+/// lifetime-expired value there does not increment `evicted_lifetime`. Prunes the bucket if
+/// rejecting `value` leaves it empty. Traps if `ticket` was issued by a different pool.
+pub fn KeyedPool.release<K: Eq + Hash, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+    move value: T,
+    now_ns: u64,
+) -> Option<T> {
+    let (pool_id, slot, key_gen, created_at_ns): (u64, u64, u64, u64) =
+        keyed_ticket_unpack(move ticket)
+    check_pool_match(pool_id, p.id)
+    check_nonzero_in_use(p.total_in_use)
+    p.total_in_use -= 1
+    let slot_live: bool = slot < p.slots.len() && p.slots[slot].gen == key_gen && p.slots[slot].key is .Some
+    if slot_live {
+        check_nonzero_in_use(p.slots[slot].in_use)
+        p.slots[slot].in_use -= 1
+    }
+    if p.closed || !slot_live {
+        if slot_live {
+            prune_slot_if_empty<K, T>(mut p, slot)
+        }
+        return Option<T>.Some(move value)
+    }
+    if is_lifetime_expired(created_at_ns, now_ns, p.config.max_lifetime_ns) {
+        p.evicted_lifetime += 1
+        prune_slot_if_empty<K, T>(mut p, slot)
+        return Option<T>.Some(move value)
+    }
+    let key_full: bool = p.slots[slot].idle.len() + p.slots[slot].in_use >= p.max_per_key
+    let global_full: bool = p.total_idle + p.total_in_use >= p.config.max_size
+    if key_full || global_full {
+        p.invalidated += 1
+        prune_slot_if_empty<K, T>(mut p, slot)
+        return Option<T>.Some(move value)
+    }
+    p.slots[slot].idle.push(IdleEntry<T> {
+        value: move value,
+        created_at_ns,
+        returned_at_ns: now_ns,
+    })
+    if now_ns < p.slots[slot].min_returned_ns {
+        p.slots[slot].min_returned_ns = now_ns
+    }
+    p.total_idle += 1
+    let ilen: u64 = p.slots[slot].idle.len()
+    let inc_idle: bool = ilen > p.config.min_idle
+    if p.config.min_idle > 0 && ilen - 1 == p.config.min_idle && p.config.idle_ttl_ns > 0 {
+        let ie: u64 = std.u64.saturating_add(p.slots[slot].min_returned_ns, p.config.idle_ttl_ns)
+        if ie < p.earliest_expiry_ns { p.earliest_expiry_ns = ie }
+    }
+    let exp: u64 = keyed_entry_expiry(created_at_ns, now_ns, p.config.idle_ttl_ns, p.config.max_lifetime_ns, inc_idle)
+    if exp < p.earliest_expiry_ns { p.earliest_expiry_ns = exp }
+    Option<T>.None
+}
+
+/// Returns `value` to `p` only when `healthy` is `true`; otherwise discards `ticket` (counting
+/// `invalidated` and pruning an empty bucket) and returns `Option.Some(value)` for the caller to
+/// close. Traps if `ticket` was issued by a different pool.
+pub fn KeyedPool.release_if_healthy<K: Eq + Hash, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+    move value: T,
+    healthy: bool,
+    now_ns: u64,
+) -> Option<T> {
+    if !healthy {
+        p.discard(move ticket)
+        return Option<T>.Some(move value)
+    }
+    p.release(move ticket, move value, now_ns)
+}
+
+/// Releases the checked-out slot represented by `ticket` without returning a resource, incrementing
+/// `invalidated` and pruning the bucket if it is now empty. Safe after `close` (decrements global
+/// `in_use` without touching pruned slots). Traps if `ticket` was issued by a different pool.
+pub fn KeyedPool.discard<K: Eq + Hash, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    move ticket: KeyedTicket,
+) {
+    let (pool_id, slot, key_gen, _): (u64, u64, u64, u64) = keyed_ticket_unpack(move ticket)
+    check_pool_match(pool_id, p.id)
+    check_nonzero_in_use(p.total_in_use)
+    p.total_in_use -= 1
+    p.invalidated += 1
+    if slot < p.slots.len() && p.slots[slot].gen == key_gen && p.slots[slot].key is .Some {
+        check_nonzero_in_use(p.slots[slot].in_use)
+        p.slots[slot].in_use -= 1
+        prune_slot_if_empty<K, T>(mut p, slot)
+    }
+}
+
+/// Drains and returns any resources previously staged during lazy expiration in
+/// [[KeyedPool.acquire]].
+pub fn KeyedPool.drain_retired<K, T: ?Discard>(mut p: KeyedPool<K, T>) -> Vec<T> {
+    take_vec<T>(mut p.retired)
+}
+
+/// Evicts expired idle resources across all keys as of `now_ns`, prunes every bucket that becomes
+/// empty, and returns the evicted resources together with any lazily retired resources.
+pub fn KeyedPool.evict_expired<K: Eq + Hash, T: ?Discard>(
+    mut p: KeyedPool<K, T>,
+    now_ns: u64,
+) -> Vec<T> {
+    evict_all_into_retired<K, T>(mut p, now_ns, NO_PINNED_SLOT)
+    take_vec<T>(mut p.retired)
+}
+
+/// Marks `p` closed (idempotently), prunes all active key buckets, and returns every idle and
+/// retired resource for the caller to close.
+///
+/// Subsequent acquires fail with [[Error.Closed]]. Outstanding tickets may still be returned
+/// via [[KeyedPool.release]] (returning `Option.Some(value)`) or [[KeyedPool.discard]]; generation
+/// stamps guarantee pruned buckets are never underflowed while global `in_use` drains to `0`.
+pub fn KeyedPool.close<K, T: ?Discard>(mut p: KeyedPool<K, T>) -> Vec<T> {
+    p.closed = true
+    let out: Vec<T> = take_vec<T>(mut p.retired)
+    let active: u64 = p.index.len()
+    for k in 0..active {
+        let i: u64 = p.index.values_view()[k]
+        drain_entries<T>(take_vec<IdleEntry<T>>(mut p.slots[i].idle), mut out)
+        p.slots[i].key = .None
+        p.slots[i].in_use = 0
+        p.slots[i].min_returned_ns = std.u64.MAX
+        p.slots[i].gen = bump_gen(mut p.next_gen)
+        p.free_list.push(i)
+    }
+    p.index.clear()
+    p.total_idle = 0
+    p.earliest_expiry_ns = std.u64.MAX
+    out
+}
+
+/// Consumes `p` and returns all remaining idle and retired resources so linear `KeyedPool<K, T>`
+/// instances can be destroyed cleanly once every lease has been returned. Traps if `p.total_in_use > 0`.
+pub fn KeyedPool.into_idle<K, T: ?Discard>(move p: KeyedPool<K, T>) -> Vec<T> {
+    check_no_live_leases(p.total_in_use)
+    let KeyedPool { slots, retired, .. } = move p
+    let out: Vec<T> = move retired
+    for slot in move slots {
+        let KeySlot { idle, .. } = move slot
+        drain_entries<T>(move idle, mut out)
+    }
+    out
+}
+
+/// Returns a snapshot of `p`'s global occupancy and cumulative counters.
+pub fn KeyedPool.stats<K, T: ?Discard>(p: KeyedPool<K, T>) -> Stats {
+    Stats {
+        idle: p.total_idle,
+        in_use: p.total_in_use,
+        max_size: p.config.max_size,
+        hits: p.hits,
+        misses: p.misses,
+        evicted_idle: p.evicted_idle,
+        evicted_lifetime: p.evicted_lifetime,
+        invalidated: p.invalidated,
+        rejected_full: p.rejected_full,
+    }
+}

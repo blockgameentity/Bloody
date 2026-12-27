@@ -1,0 +1,3341 @@
+/// Core Lua 5.1 conformance, embedding API, metering, GC, and seeded tests for `pkg/lua`.
+///
+/// Layout:
+/// - Zero-allocation `@budget` wrappers for scalar and slice-scanning helpers.
+/// - Shared probe types, recording and oversized-limit `Host` test layers, limits, and constants.
+/// - Data-driven conformance tables and reusable assertion/builder helpers.
+/// - Dedicated zero-allocation budget test with exhaustive `0..=255` byte sweeps.
+/// - Deterministic Lua 5.1 conformance, embedding API, and `provide`-scoped `Host` tests.
+/// - Deterministic limits, DoS/metering, GC compaction, rehash, and SipHash isolation tests.
+/// - Pure native seeded differential and fuzz tests (no `provide` blocks).
+namespace lua
+
+// Zero-allocation budgets
+@budget(max_heap_allocs: 0)
+priv fn budget_is_ident_start(b: u8) -> bool { is_ident_start(b) }
+@budget(max_heap_allocs: 0)
+priv fn budget_is_ident_cont(b: u8) -> bool { is_ident_cont(b) }
+@budget(max_heap_allocs: 0)
+priv fn budget_single_char_token(b: u8) -> Option<TokKind> { single_char_token(b) }
+@budget(max_heap_allocs: 0)
+priv fn budget_long_separator(src: [u8], i: u64, delim: u8) -> Option<(u64, u64)> { long_separator(src, i, delim) }
+@budget(max_heap_allocs: 0)
+priv fn budget_match_char_class(c: u8, cl: u8) -> bool { match_char_class(c, cl) }
+@budget(max_heap_allocs: 0)
+priv fn budget_normalize_find_init(len: u64, init_1: i64) -> u64 { normalize_find_init(len, init_1) }
+@budget(max_heap_allocs: 0)
+priv fn budget_has_pattern_specials(pat: [u8]) -> bool { has_pattern_specials(pat) }
+@budget(max_heap_allocs: 0)
+priv fn budget_min_buckets(count: u64) -> u64 { min_buckets(count) }
+@budget(max_heap_allocs: 0)
+priv fn budget_vm_call(mut vm: Vm, name: str) -> Value fails { Error } { vm.call(name, [])? }
+
+// Helper types and host layers
+@derive(Eq)
+priv enum EvalProbe { Ok(Vec<u8>), Failed { kind: ErrorKind, message: str } }
+
+priv struct HostLog { priv calls: Vec<str>, priv prints: Vec<str> }
+
+priv fn shared_host_log() -> std.sync.Shared<std.sync.Mutex<HostLog>> {
+    std.sync.Shared.new_mutex(HostLog { calls: [], prints: [] })
+}
+
+priv layer Host.Recording(): Host {
+    let state: std.sync.Shared<std.sync.Mutex<HostLog>> = shared_host_log()
+    fn call(name: str, args: [Value]) -> Vec<Value> fails { Error } {
+        if name == "stats" {
+            let (nc, np, first) = std.sync.Shared.with_mutex(state) { st =>
+                let f: Value = if st.prints.len() > 0 { Value.from_str(st.prints[0]) } else { .Nil }
+                (st.calls.len(), st.prints.len(), f)
+            }
+            return [.Num(nc.to_f64()), .Num(np.to_f64()), move first]
+        }
+        std.sync.Shared.with_mutex(state) { mut st => st.calls.push(name.clone()) }
+        if name == "add_pair" {
+            if args.len() < 2 { fail Error.host("expected 2 arguments") }
+            let .Some(a) = Value.as_num(args[0]) else { fail Error.host("expected number #1") }
+            let .Some(b) = Value.as_num(args[1]) else { fail Error.host("expected number #2") }
+            return [.Num(a + b), .Num(a - b)]
+        }
+        if name == "sum_table" {
+            let total = 0.0
+            if args.len() > 0 && args[0] is .Table(entries) {
+                for entry in entries {
+                    if entry.value is .Num(x) { total += x }
+                }
+            }
+            return [.Num(total)]
+        }
+        if name == "make_obj" { return [.Table([Entry { key: Value.from_str("ok"), value: .Bool(true) }])] }
+        if name == "fail_me" { fail Error.host("host failure: boom") }
+        if name == "fail_big" {
+            let message = std.text.repeat("h", ERR_TRUNC_PREFIX)
+            message.push(UTF8_E_ACUTE)
+            fail Error.host(message)
+        }
+        fail Error.host("unknown host function '$name'")
+    }
+    fn print(line: str) {
+        std.sync.Shared.with_mutex(state) { mut st => st.prints.push(line.clone()) }
+    }
+}
+
+priv layer Host.BigLimit(): Host {
+    fn call(_name: str, _args: [Value]) -> Vec<Value> fails { Error } {
+        let message = std.text.repeat("a", ERR_TRUNC_PREFIX)
+        message.push(UTF8_E_ACUTE)
+        fail Error { kind: .Limit, message }
+    }
+    fn print(_line: str) {}
+}
+
+// Shared limits and boundary constants
+priv const MSG_MAX_STEPS: str = "maximum execution steps"
+priv const MSG_MAX_MEM: str = "maximum memory limit"
+priv const MSG_MAX_TABLES: str = "maximum table count"
+priv const MSG_STACK_OVERFLOW: str = "stack overflow"
+priv const MSG_PAT_COMPLEX: str = "pattern too complex"
+priv const MSG_POS_OOB: str = "position out of bounds"
+priv const MSG_TOO_LONG: str = "too long"
+priv const MSG_MANY_ARGS: str = "too many arguments in function call"
+
+priv const STD_MAX_STEPS: u64 = 10_000_000
+priv const STD_MAX_DEPTH: u64 = 200
+priv const STD_MAX_TABLES: u64 = 262_144
+priv const STD_MAX_MEM: u64 = 67_108_864
+priv const BOX_DEPTH: u64 = 50
+priv const BOX_TABLES: u64 = 100
+priv const BOX_MEM_1M: u64 = 1_000_000
+priv const BOX_MEM_10M: u64 = 10_000_000
+priv const BOX_MEM_256K: u64 = 262_144
+
+priv const MAX_RESULTS: i64 = 8_000
+priv const DEEP_NEST_LEVELS: u64 = 250
+priv const ARITY_OVERFLOW: u64 = MAX_ARITY + 5
+priv const ARITY_OPEN_PREFIX: u64 = MAX_ARITY + 1
+priv const ERR_TRUNC_PREFIX: u64 = MAX_ERR_BYTES - 1
+priv const ADV_KMP_PREFIX: str = "local block = string.rep('aaaaaaaaaaaaaaaa', 255) .. 'aaaaaaaaaaaaaaab'; local hay = block .. block; local ndl = string.rep('aaaaaaaaaaaaaaaa', 256); "
+priv const UTF8_E_ACUTE: str = "\u{00e9}"
+priv const UTF8_REPLACEMENT: str = "\u{FFFD}"
+priv const ASCII_BEL: u8 = 0x07
+priv const ASCII_BS: u8 = 0x08
+priv const ASCII_VT: u8 = 0x0b
+priv const ASCII_FF: u8 = 0x0c
+priv const ASCII_US: u8 = 0x1f
+priv const ASCII_DEL: u8 = 0x7f
+priv const INITIAL_BUCKETS: u64 = 16
+priv const SEED_RNG_A: u64 = 12_345
+priv const SEED_RNG_B: u64 = 99_999
+priv const SIP_KEY_A0: u64 = 0x1111_2222_3333_4444
+priv const SIP_KEY_A1: u64 = 0x5555_6666_7777_8888
+priv const SIP_KEY_B0: u64 = 0x9999_aaaa_bbbb_cccc
+priv const SIP_KEY_B1: u64 = 0xdddd_eeee_ffff_0001
+priv const LDEXP_SUBNORMAL_BITS: u64 = 0x0002_0000_0000_0001
+priv const QNAN_PAYLOAD_BITS: u64 = 0x7ff8_0000_0000_0001
+priv const EXP52_MAX_I64: i64 = (1 << 52) - 1
+priv const SIGN_BIT_U32: u32 = 0x8000_0000
+priv const BIT_SHIFT_MASK: u32 = 31
+
+priv const LIM_REENTRY: Limits = Limits { max_steps: 5_000_000, max_depth: 100_000, max_tables: 1_000, max_mem_bytes: 16_777_216 }
+priv const LIM_ARITY: Limits = Limits { max_steps: 50_000_000, max_depth: 200, max_tables: 1_000, max_mem_bytes: 16_777_216 }
+priv const LIM_FLOAT_STEPS: Limits = Limits { max_steps: 2_500, max_mem_bytes: BOX_MEM_256K }
+priv const LIM_FUZZ: Limits = Limits { max_steps: 2_000, max_depth: 32, max_tables: 64, max_mem_bytes: 16_384 }
+
+// Data-driven conformance tables
+/// Lua 5.1.5 `SPECIALS` (`)` and `]` are plain outside captures and bracket sets).
+priv const LUA_PAT_SPECIALS: str = "^$*+?.([%-"
+priv const ASCII_PUNCT: str = r##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##
+
+/// Lua 5.1 character class letters paired with exact match counts over `0..=255`.
+priv const CHAR_CLASS_COUNTS: [(u8, u64); 10] = [
+    ('a', 52), ('c', 33), ('d', 10), ('l', 26), ('p', 32), ('s', 6), ('u', 26), ('w', 62), ('x', 22), ('z', 1),
+]
+
+priv const LUA_KEYWORDS: [(str, TokKind); 21] = [
+    ("and", .KwAnd), ("break", .KwBreak), ("do", .KwDo), ("else", .KwElse), ("elseif", .KwElseif),
+    ("end", .KwEnd), ("false", .KwFalse), ("for", .KwFor), ("function", .KwFunction), ("if", .KwIf),
+    ("in", .KwIn), ("local", .KwLocal), ("nil", .KwNil), ("not", .KwNot), ("or", .KwOr),
+    ("repeat", .KwRepeat), ("return", .KwReturn), ("then", .KwThen), ("true", .KwTrue), ("until", .KwUntil),
+    ("while", .KwWhile),
+]
+
+priv const ESCAPE_BYTES: [u8; 13] = [
+    ASCII_BEL, ASCII_BS, ASCII_FF, '\n', '\r', '\t', ASCII_VT, '\\', '"', '\'', 'A', 'B', 0x00,
+]
+
+priv const FMT_Q_BYTES: [u8; 11] = ['"', 'a', '\\', '\n', 'b', '\\', '0', '0', '0', 'c', '"']
+
+priv const ARITH_INT_CASES: [(str, i64); 18] = [
+    ("return 1 + 2 * 3 - 4 / 2", 5), ("return 2 ^ 3 ^ 2", 512), ("return -2 ^ 2", -4),
+    ("return (-2) ^ 2", 4), ("return 7 % 3", 1), ("return -7 % 3", 2),
+    ("return 7 % -3", -2), ("return -7 % -3", -1), ("return 0xff + 0X10 + .5 * 2 + 1e2 + 2.5e-1 * 4", 373),
+    ("return 10 - 3 - 2", 5), ("return 10 - 3 + 2", 9), ("return 24 / 6 / 2", 2),
+    ("return 24 / 6 * 2", 8), ("return 2 + 3 * 4", 14), ("return -2 * 3", -6),
+    ("return (false or false or 7)", 7), ("return (false or true and 9)", 9), ("return (1 and 2 or 3)", 2),
+]
+
+priv const LEX_PARSE_ERR_CASES: [(str, str); 7] = [
+    (r#"return "\256""#, "escape sequence too large"), (r#"return "abc"#, "unfinished string"),
+    ("--[[ oops", "unfinished long comment"), ("return 0x", "malformed number"),
+    ("return 1e", "malformed number"), ("local function f() return ... end", "cannot use '...'"),
+    ("break", "no loop to break"),
+]
+
+priv const LOGIC_INT_CASES: [(str, i64); 6] = [
+    ("if 0 then if '' then return 1 end end return 0", 1),
+    ("if false or nil then return 0 else return 2 end", 2),
+    ("local x = 0; local function f() x = 1; return 9 end; local r = false and f(); return x", 0),
+    ("local x = 0; local function f() x = 1; return 9 end; local r = 42 or f(); return r + x", 42),
+    ("return '10' + '20' * '3'", 70),
+    ("local n = 0/0; if n == n then return 0 end; if n ~= n then return 1 end; return 0", 1),
+]
+
+priv const LOGIC_STR_CASES: [(str, str); 4] = [
+    ("return 'a' .. 1 .. 'b' .. 2.5", "a1b2.5"),
+    ("return 'a' .. 'b' .. 'c'", "abc"),
+    ("local s = '0'; for i = 1, 5 do s = s .. '-' .. i end; return s", "0-1-2-3-4-5"),
+    ("return tostring('abc' < 'abd') .. ',' .. tostring('b' > 'a') .. ',' .. tostring(1 <= 1) .. ',' .. tostring(2 >= 3)", "true,true,true,false"),
+]
+
+priv const CONTROL_INT_CASES: [(str, i64); 9] = [
+    ("local s, i = 0, 1; while i <= 10 do s = s + i; if i == 5 then break end; i = i + 1 end; return s", 15),
+    ("local i = 0; repeat i = i + 1; local done = (i == 7) until done; return i", 7),
+    ("local s = 0; for i = 1, 5 do s = s + i; i = 999 end; return s", 15),
+    ("local s = 0; for i = 10, 2, -2 do s = s + i end; return s", 30),
+    ("local s = 0; for i = 5, 1 do s = s + 1 end; return s", 0),
+    ("local function range(n) local i = 0; return function() i = i + 1; if i <= n then return i, i*i end end end; local sum = 0; for k, v in range(4) do sum = sum + k + v end; return sum", 40),
+    ("local x = 1; do local x = 10; x = x + 5 end; return x", 1),
+    ("local x = 10; local x = x + 5; return x", 15),
+    ("local x = 1\n(function() x = 2 end)()\nreturn x", 2),
+]
+
+priv const CLOSURE_INT_CASES: [(str, i64); 10] = [
+    ("local function make(n) local function inc() n = n + 1; return n end; local function get() return n end; return inc, get end\nlocal inc, get = make(10); inc(); inc(); return get()", 12),
+    ("local fns = {}; for i = 1, 5 do fns[i] = function() return i * 10 end end; return fns[1]() + fns[3]() + fns[5]()", 90),
+    ("local f; local i = 0; while i < 5 do i = i + 1; local x = i; if i == 3 then f = function() return x end; break end end; return f()", 3),
+    ("local function a(x) return function() return function() x = x + 1; return x end end end; local f = a(100)(); f(); return f()", 102),
+    ("local function fact(n) if n <= 1 then return 1 end; return n * fact(n - 1) end; return fact(10)", 3_628_800),
+    ("local obj = { sub = { v = 40 } }; function obj.sub:add(x) return self.v + x end; return obj.sub:add(2)", 42),
+    ("local function f(s) return #s end; return f 'hello'", 5),
+    ("local function g(t) return t[1] + t.x end; return g { 10, x = 5 }", 15),
+    ("local fns = {}; local i = 0; repeat i = i + 1; local x = i; fns[i] = function() return x end; until i == 4; return fns[1]() + fns[2]() + fns[3]() + fns[4]()", 10),
+    ("local f1, f1b, f2, f3; local outer = 1; do local mid = 2; do local inner = 3; f3 = function() return inner end; f1 = function() return outer end; f2 = function() return mid end; inner = 30 end; f1b = function(v) outer = v end; f1b(10); mid = 20 end; return f1() * 100 + f2() * 10 + f3()", 1_230),
+]
+
+priv const GLOBALS_INT_CASES: [(str, i64); 13] = [
+    ("return tonumber('  0xff  ')", 255), ("return tonumber('101010', 2)", 42),
+    ("return tonumber('zz', 36)", 1_295), ("return tonumber('-0xff') + tonumber('10', 8)", -247),
+    ("return tonumber('1e2', 10)", 100), ("return tonumber(42, 10)", 42),
+    ("local t = { a = 1, b = 2, c = 3 }; local sum = 0; for k, v in pairs(t) do sum = sum + v; t[k] = nil end; return sum", 6),
+    ("local t = { 10, 20, nil, 40 }; local sum = 0; for i, v in ipairs(t) do sum = sum + i * v end; return sum", 50),
+    ("local a, b = unpack({10, 20, 30, 40}, 2, 3); return a + b", 50),
+    ("local t = { a = 1, b = 2, c = 3 }; local sum = 0; for k, v in next, t do sum = sum + v end; return sum", 6),
+    ("x = 10; _G.y = 32; return x + y", 42),
+    ("function add(a, b) return a + b end; return add(7, 8)", 15),
+    ("rawset(_G, 'ok_g', 99); return ok_g", 99),
+]
+
+priv const GLOBALS_NIL_CASES: [str; 4] = [
+    "return tonumber('12abc')", "return tonumber('inf')", "return missing_global", "return _G.also_missing",
+]
+
+priv const STRING_FMT_CASES: [(str, str); 44] = [
+    ("return string.sub('abcdef', 2, -2)", "bcde"),
+    ("return string.sub('abc', 5, 6)", ""),
+    ("local a, b = string.byte('XYZ', 1, 2); return a .. ',' .. b", "88,89"),
+    ("return string.char(72, 105, 33)", "Hi!"),
+    ("return string.rep('ab', 3) .. '|' .. string.rep('x', 0)", "ababab|"),
+    ("return string.reverse('12345')", "54321"),
+    ("return string.lower('AbC') .. ':' .. string.upper('AbC')", "abc:ABC"),
+    ("return string.format('%d %i %+d %05d %-5d|', -7, 8, 9, 42, 42)", "-7 8 +9 00042 42   |"),
+    ("return string.format('%u %o %#o %x %X %#x %#X', 15, 8, 8, 255, 255, 10, 10)", "15 10 010 ff FF 0xa 0XA"),
+    ("return string.format('%.2f %.0f %+.1f', 3.14159, 3.6, 2.5)", "3.14 4 +2.5"),
+    ("return string.format('%.2e %.2E', 1234.5, 0.005)", "1.23e+03 5.00E-03"),
+    ("return string.format('%g %g %g', 100.0, 0.00001, 1.5)", "100 1e-05 1.5"),
+    ("return string.format('%c %.3s %5s %%', 65, 'hello', 'hi')", "A hel    hi %"),
+    (r#"return string.format('%q', 'a"b\\c')"#, r#""a\"b\\c""#),
+    ("return tostring(0/0) .. ',' .. tostring(1/0) .. ',' .. tostring(-1/0)", "nan,inf,-inf"),
+    ("return tostring(42.0) .. ',' .. tostring(0.0)", "42,0"),
+    ("return tostring(1/0) .. ',' .. tostring(-1/0) .. ',' .. tostring(0/0) .. ',' .. tostring(1%0)", "inf,-inf,nan,nan"),
+    ("return string.format('%.0f %.0f %.0f %.2f %.2f %.2f %.2f', 0.4, 0.5, 0.99, 0.005, 0.0099, 0.999, 9.999)", "0 0 1 0.01 0.01 1.00 10.00"),
+    ("return string.format('%05d %#x %#o', -42, 0, 0)", "-0042 0 0"),
+    ("local o = setmetatable({}, { __tostring = function() return 'OBJ' end }); return string.format('[%s]', o)", "[OBJ]"),
+    ("return tostring(123456789012345)", "1.2345678901234e+14"),
+    ("return tostring(123456789012355)", "1.2345678901236e+14"),
+    ("return tostring(0.1)", "0.1"),
+    ("return string.format('%.14g', 123456789012345)", "1.2345678901234e+14"),
+    ("return string.format('%.0f', 0.5)", "0"), ("return string.format('%.0f', 1.5)", "2"),
+    ("return string.format('%.1f', 0.25)", "0.2"), ("return string.format('%.1f', 0.05)", "0.1"),
+    ("return string.format('%.17g', 0.1)", "0.10000000000000001"),
+    ("return string.format('%.17g', 0.2)", "0.20000000000000001"),
+    ("return string.format('%.17g', 0.3)", "0.29999999999999999"),
+    ("return string.format('%.17g', 0.1 + 0.2)", "0.30000000000000004"),
+    ("return string.format('%.17g', -0.1)", "-0.10000000000000001"),
+    ("return string.format('%.17g', 1e20)", "1e+20"),
+    ("return string.format('%.17g', 1e-5)", "1.0000000000000001e-05"),
+    ("return string.format('%.17g', 1e-4)", "0.0001"),
+    ("return string.format('%.17g', 1/3)", "0.33333333333333331"),
+    ("return string.format('%.17g', math.pi)", "3.1415926535897931"),
+    ("return string.format('%.17g', 2^-25)", "2.9802322387695312e-08"),
+    ("return string.format('%.17g', 3 * 2^-25)", "8.9406967163085938e-08"),
+    ("return string.format('%.17g', 0.0)", "0"), ("return string.format('%.17g', -0.0)", "-0"),
+    ("return string.format('%.22f', 1e-6)", "0.0000010000000000000000"),
+    ("return string.format('%.69e', 2^-100)", "7.888609052210118054117285652827862296732064351090230047702789306640625e-31"),
+]
+
+priv const PATTERN_STR_CASES: [(str, str); 23] = [
+    ("local s, e = string.find('a.b.c', '.', 1, true); return s .. ',' .. e", "2,2"),
+    ("local s, e, c = string.find('key:123:end', ':(%d+):'); return s .. ',' .. e .. ',' .. c", "4,8,123"),
+    ("return string.match('  123abcXYZ!_', '%d+%l+%u+%p+')", "123abcXYZ!_"),
+    ("return string.match('---42---', '%D*(%d+)')", "42"),
+    ("return string.match('deadBEEF!', '%x+')", "deadBEEF"),
+    ("return string.match('foo-123_bar', '[a-z]+')", "foo"),
+    ("return string.match('123foo', '[^0-9]+')", "foo"),
+    ("return string.match('a]b', '[]a]+')", "a]"),
+    ("return string.match('<a><b>', '<.*>') .. '|' .. string.match('<a><b>', '<.->')", "<a><b>|<a>"),
+    ("return string.match('color', 'colou?r') .. '|' .. string.match('colour', 'colou?r')", "color|colour"),
+    ("return string.match('f(a, (b, c)) + 1', '%b()')", "(a, (b, c))"),
+    (r#"local q, s = string.match([[say 'hi' now]], '(["\'])(.-)%1'); return q .. ':' .. s"#, "':hi"),
+    ("local out = {}; for k, v in string.gmatch('a=1, b=20, c=300', '(%w+)=(%d+)') do out[#out+1] = k .. ':' .. v end; return table.concat(out, ';')", "a:1;b:20;c:300"),
+    ("local s, n = string.gsub('hello world', '(%w+)', '%1-%1', 1); return s .. ':' .. n", "hello-hello world:1"),
+    (r#"local t = { name = 'lua', ver = '5.1' }; return (string.gsub('$name $ver $miss', '$(%w+)', t))"#, "lua 5.1 $$miss"),
+    ("return (string.gsub('1 2 3', '%d+', function(x) return tonumber(x) * 10 end))", "10 20 30"),
+    ("local s, n = string.gsub('abc', '', '-'); return s .. ':' .. n", "-a-b-c-:4"),
+    ("local a, b, c = string.match('foo=123', '((%a+)=(%d+))'); return a .. '|' .. b .. '|' .. c", "foo=123|foo|123"),
+    ("local s, n = string.gsub('a', 'a*', 'X'); return s .. ':' .. n", "XX:2"),
+    ("local s, n = string.gsub('the quick brown', '%f[%a]', '!'); return s .. ':' .. n", "!the !quick !brown:3"),
+    ("local s, e = ('abc'):find('', 99, true); return s .. ',' .. e", "4,3"),
+    ("local s, e = string.find('f(x)', ')'); return s .. ',' .. e", "4,4"),
+    ("local s, e = string.find('a]b', ']'); return s .. ',' .. e", "2,2"),
+]
+
+priv const PATTERN_INT_CASES: [(str, i64); 7] = [
+    ("local s = string.find('abc', 'bc$'); return s", 2),
+    ("local p = string.match('hello world', '()world'); return p", 7),
+    ("local n = 0; for _ in string.gmatch('abc', '') do n = n + 1 end; return n", 4),
+    (r#"local s, e = string.find("ab\0cd", "%z"); return s * 10 + e"#, 33),
+    ("return select('#', string.byte('abc', -5))", 0),
+    ("local s, e = string.find('abc def', '%f[%a]def'); return s * 10 + e", 57),
+    ("return select('#', string.gmatch('', 'x')())", 0),
+]
+
+priv const PATTERN_ERR_CASES: [(str, str); 4] = [
+    ("return string.find('a', '%')", "ends with '%'"), ("return string.find('a', '[abc')", "missing ']'"),
+    ("return string.find('a', '(a')", "unfinished capture"), ("return string.match('a', 'a)')", "invalid pattern capture"),
+]
+
+priv const INSERT_OOB_CASES: [str; 8] = [
+    "table.insert({}, 0, 1)", "table.insert({}, 2, 1)", "table.insert({1, 2}, 4, 3)", "table.insert({1, 2}, -1, 3)",
+    "table.insert({1, 2}, 1.5, 3)", "table.insert({1, 2}, 0/0, 3)", "table.insert({1, 2}, 1/0, 3)", "table.insert({1, 2}, -1/0, 3)",
+]
+
+priv const REMOVE_NIL_CASES: [str; 5] = [
+    "return table.remove({})", "return table.remove({}, 0)", "return table.remove({}, 1)",
+    "return table.remove({1, 2}, 0)", "return table.remove({1, 2}, 3)",
+]
+
+priv const REMOVE_OOB_CASES: [str; 5] = [
+    "return table.remove({}, 2)", "return table.remove({1, 2}, 4)", "return table.remove({1, 2}, 1.5)",
+    "return table.remove({1, 2}, 0/0)", "return table.remove({1, 2}, 1/0)",
+]
+
+priv const BACKTRACK_CASES: [str; 5] = [
+    "return string.find(string.rep('a', 35), 'a*a*a*a*a*a*a*a*a*b')",
+    "return string.match(string.rep('a', 35), 'a*a*a*a*a*a*a*a*a*b')",
+    "return string.gsub(string.rep('a', 35), 'a*a*a*a*a*a*a*a*a*b', 'x')",
+    "local it = string.gmatch(string.rep('a', 35), 'a*a*a*a*a*a*a*a*a*b'); return it()",
+    "local ok = pcall(string.find, string.rep('a', 35), 'a*a*a*a*a*a*a*a*a*b'); return ok",
+]
+
+priv const BRACKET_SCAN_CASES: [str; 5] = [
+    "local p = '[' .. string.rep('a-z', 200) .. ']'; return string.find(string.rep('0', 200), p)",
+    "local p = '[' .. string.rep('aaaaaaaaaa', 500); return string.find('0', p)",
+    "local p = '[' .. string.rep('bbbbbbbbbb', 50) .. 'a]*z'; return string.match(string.rep('a', 50), p)",
+    "local p = '[' .. string.rep('bbbbbbbbbb', 50) .. 'a]-z'; return string.match(string.rep('a', 50), p)",
+    "local p = '[' .. string.rep('a-z', 200) .. ']'; local ok = pcall(string.find, string.rep('0', 200), p); return ok",
+]
+
+priv const FMT_GUARD_CASES: [(str, str); 6] = [
+    ("return string.format('%' .. string.rep('-', 1000) .. 's', 'x')", "repeated flags"),
+    ("return string.format('%' .. string.rep('0', 1000) .. 's', 'x')", "repeated flags"),
+    ("return string.format('%1000000s', 'x')", MSG_TOO_LONG),
+    ("return string.format('%.0000000s', 'x')", MSG_TOO_LONG),
+    ("return string.format('%100001s', 'x')", MSG_TOO_LONG),
+    ("return string.format('%00000100000d', 1)", MSG_TOO_LONG),
+]
+
+priv const GSUB_BOMB_CASES: [str; 3] = [
+    "local s = string.rep('a', 4000); local r = string.rep('%0', 100); return string.gsub(s, 'a+', r)",
+    "local s = string.rep('a', 100); local big = string.rep('b', 1000); return string.gsub(s, 'a', function() return big end)",
+    "local s = string.rep('a', 4000); local r = string.rep('%1', 100); return string.gsub(s, '(a+)', r)",
+]
+
+priv const PREALLOC_MEM_CASES: [str; 3] = [
+    "local s = string.rep('a', 4000); return table.concat({s, s, s, s, s})",
+    "return string.format('%50000s', 'x')",
+    "local s = string.rep('a', 4000); print(s, s, s, s, s)",
+]
+
+priv const ARITY_SPEC_CASES: [(str, str, str, u64, str); 5] = [
+    ("return ", "1", "", ARITY_OVERFLOW, "too many return values"),
+    ("", "a", " = 1", ARITY_OVERFLOW, "too many assignment targets"),
+    ("f(", "1", ")", ARITY_OVERFLOW, MSG_MANY_ARGS),
+    ("o:m(", "1", ")", ARITY_OVERFLOW, MSG_MANY_ARGS),
+    ("f(", "1", ",g())", ARITY_OPEN_PREFIX, MSG_MANY_ARGS),
+]
+
+priv const FUZZ_TOKENS: [str; 36] = [
+    "local", "return", "if", "then", "else", "end", "while", "do", "for", "function", "(", ")",
+    "{", "}", "[", "]", "+", "-", "*", "/", "%", "^", "..", "==", "~=", "=", ",", ";",
+    "0", "1", "x", "nil", "true", "false", "'a'", "--c\n",
+]
+
+priv const FUZZ_SEEDS: [str; 6] = [
+    "local x = 1; return x + 2 * 3",
+    "local t = { 10, 20, a = 30 }; return #t + t.a",
+    "local function f(n) if n <= 0 then return 1 end return n * f(n - 1) end return f(5)",
+    "return string.sub('abcdef', 2, -2)",
+    "local ok, e = pcall(function() error('x') end); return e",
+    "return 0 / 0",
+]
+
+priv const STRING_SEED_ALPHABET: [u8; 13] = ['a', 'b', 'c', 0x00, 0xff, '^', '$', '.', '%', '[', ']', '*', '(']
+priv const QUOTE_SEED_ALPHABET: [u8; 16] = ['a', 'z', '0', '5', '"', '\\', '\n', '\r', 0x00, '\'', '%', ' ', 0x7f, 0x80, 0xfe, 0xff]
+
+// Shared helpers and assertion utilities
+priv fn box_limits(max_steps: u64, max_mem_bytes: u64) -> Limits {
+    Limits { max_steps, max_depth: BOX_DEPTH, max_tables: BOX_TABLES, max_mem_bytes }
+}
+
+priv fn assert_int(res: Result<Value, Error>, want: i64, label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(v) => {
+            let got = Value.as_i64(v)
+            if got != .Some(want) {
+                std.r#test.fail_msg("${label}: expected int ${want}, got ${Value.type_name(v)} (${got})")
+            }
+        },
+        .Err(Error { message, .. }) => std.r#test.fail_msg("${label}: expected int ${want}, got error: ${message}"),
+    }
+}
+
+priv fn assert_bytes(res: Result<Value, Error>, want: [u8], label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(.Str(got)) => {
+            if !std.bytes.eq(got, want) {
+                std.r#test.fail_msg("${label}: expected bytes hex ${std.enc.hex_str(want)}, got hex ${std.enc.hex_str(got)}")
+            }
+        },
+        .Ok(other) => std.r#test.fail_msg("${label}: expected string, got ${Value.type_name(other)}"),
+        .Err(Error { message, .. }) => std.r#test.fail_msg("${label}: expected string, got error: ${message}"),
+    }
+}
+
+priv fn assert_nil(res: Result<Value, Error>, label: str) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(.Nil) => {},
+        .Ok(other) => std.r#test.fail_msg("${label}: expected nil, got ${Value.type_name(other)}"),
+        .Err(Error { message, .. }) => std.r#test.fail_msg("${label}: expected nil, got error: ${message}"),
+    }
+}
+
+priv fn assert_err_kind<T>(res: Result<T, Error>, want_kind: ErrorKind, sub: str, label: str = "call") needs { std.r#test.Asserts } {
+    match res {
+        .Err(Error { kind, message }) => {
+            if kind != want_kind {
+                std.r#test.fail_msg("${label}: expected error kind ${want_kind}, got ${kind} ('${message}')")
+            }
+            if !message.contains(sub) {
+                std.r#test.fail_msg("${label}: expected ${want_kind} message containing '${sub}', got '${message}'")
+            }
+        },
+        .Ok(_) => std.r#test.fail_msg("${label}: expected error ${want_kind} containing '${sub}', got Ok"),
+    }
+}
+
+priv fn assert_lua_limit<T>(res: Result<T, LuaErr>) needs { std.r#test.Asserts } {
+    match res {
+        .Err(LuaErr { kind, .. }) => assert kind == .Limit,
+        .Ok(_) => std.r#test.fail_msg("expected Limit LuaErr, got Ok"),
+    }
+}
+
+priv fn assert_ok_int(src: str, want: i64, lim: Limits = Limits.standard()) needs { std.r#test.Asserts } {
+    assert_int(try eval(src, lim), want, src)
+}
+
+priv fn assert_ok_bytes(src: str, want: [u8]) needs { std.r#test.Asserts } {
+    assert_bytes(try eval(src), want, src)
+}
+
+priv fn assert_runtime(src: str, sub: str) needs { std.r#test.Asserts } {
+    assert_err_kind(try eval(src), .Runtime, sub, src)
+}
+
+priv fn assert_limit(src: str, lim: Limits, sub: str) needs { std.r#test.Asserts } {
+    assert_err_kind(try eval(src, lim), .Limit, sub, src)
+}
+
+priv fn assert_int_cases(cases: [(str, i64)]) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        assert_int(try eval(src), want, "row ${i}: ${src}")
+    }
+}
+
+priv fn assert_str_cases(cases: [(str, str)]) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        assert_bytes(try eval(src), want, "row ${i}: ${src}")
+    }
+}
+
+priv fn assert_nil_cases(cases: [str]) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let src = cases[i]
+        assert_nil(try eval(src), "row ${i}: ${src}")
+    }
+}
+
+priv fn assert_err_cases(cases: [(str, str)], kind: ErrorKind) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let (src, sub) = cases[i]
+        assert_err_kind(try eval(src), kind, sub, "row ${i}: ${src}")
+    }
+}
+
+priv fn assert_limit_cases(cases: [str], lim: Limits, sub: str) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let src = cases[i]
+        assert_err_kind(try eval(src, lim), .Limit, sub, "row ${i}: ${src}")
+    }
+}
+
+priv fn assert_min_buckets_spec(count: u64) needs { std.r#test.Asserts } {
+    let cap = min_buckets(count)
+    assert cap >= INITIAL_BUCKETS
+    assert cap <= MAX_BUCKETS
+    assert cap.popcount() == 1
+    if count < MAX_BUCKETS / 2 {
+        assert cap > count * 2
+        if cap > INITIAL_BUCKETS { assert cap / 2 <= count * 2 }
+    } else {
+        assert cap == MAX_BUCKETS
+    }
+}
+
+priv fn make_arity_src(prefix: str, atom: str, suffix: str, count: u64) -> str {
+    let out = std.text.with_capacity(prefix.len() + count * 2 + suffix.len())
+    out.push(prefix)
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push(atom)
+    }
+    out.push(suffix)
+    out
+}
+
+priv fn populate_seq_table(mut state: VmState, tid: u32, lo: u64, hi: u64) fails { LuaErr } {
+    for i in lo..=hi { table_rawset_int(mut state, tid, i.to_i64(), .Num(i.to_f64()))? }
+}
+
+priv fn populate_hash_table(mut state: VmState, tid: u32, lo: u64, hi: u64) fails { LuaErr } {
+    for i in lo..=hi { table_rawset_int(mut state, tid, -i.to_i64(), .Num(i.to_f64()))? }
+}
+
+priv fn clear_hash_range(mut state: VmState, tid: u32, lo: u64, hi: u64) fails { LuaErr } {
+    for i in lo..=hi { table_rawset_int(mut state, tid, -i.to_i64(), .Nil)? }
+}
+
+priv fn advance_strings_to_rehash(mut s1: VmState, mut s2: VmState, prefix: str) fails { LuaErr } {
+    let idx: u64 = 0
+    while (s1.strings.len() + 1) * 2 < s1.str_buckets.len() {
+        let name = "${prefix}_${idx}"
+        let _ = intern_bytes(mut s1, name)?
+        let _ = intern_bytes(mut s2, name)?
+        idx += 1
+    }
+}
+
+priv fn ref_clamp_init(len: u64, init_1: i64) -> u64 {
+    let len_i = len.to_i64()
+    let pos = if init_1 < 0 { init_1 + len_i + 1 } else { init_1 }
+    std.num.clamp(pos, 1, len_i + 1).to_u64() - 1
+}
+
+priv fn ref_sub_range(len: u64, i: i64, j: i64) -> (u64, u64) {
+    let len_i = len.to_i64()
+    let pi = if i < 0 { i + len_i + 1 } else { i }
+    let pj = if j < 0 { j + len_i + 1 } else { j }
+    let s = std.num.clamp(pi, 1, len_i + 1)
+    let e = std.num.clamp(pj, 0, len_i)
+    if s > e { (0, 0) } else { ((s - 1).to_u64(), e.to_u64()) }
+}
+
+priv fn ref_find_plain(hay: [u8], ndl: [u8], init_1: i64) -> Option<(u64, u64)> {
+    let start = ref_clamp_init(hay.len(), init_1)
+    if ndl.len() == 0 { return .Some((start + 1, start)) }
+    if ndl.len() > hay.len() - start { return .None }
+    let last = hay.len() - ndl.len()
+    for pos in start..=last {
+        if std.bytes.eq(hay[pos..(pos + ndl.len())], ndl) { return .Some((pos + 1, pos + ndl.len())) }
+    }
+    .None
+}
+
+priv fn ref_lshift(u: u32, n: u32) -> u32 { ((u.to_u64() << (n & BIT_SHIFT_MASK).to_u64()) & std.u32.MAX_U64).to_u32() }
+
+priv fn ref_rshift(u: u32, n: u32) -> u32 { (u.to_u64() >> (n & BIT_SHIFT_MASK).to_u64()).to_u32() }
+
+priv fn ref_rol(u: u32, n: u32) -> u32 {
+    let k = n & BIT_SHIFT_MASK
+    if k == 0 { u } else { ref_lshift(u, k) | ref_rshift(u, 32 - k) }
+}
+
+priv fn ref_ror(u: u32, n: u32) -> u32 {
+    let k = n & BIT_SHIFT_MASK
+    if k == 0 { u } else { ref_rshift(u, k) | ref_lshift(u, 32 - k) }
+}
+
+priv fn ref_arshift(u: u32, n: u32) -> i32 {
+    let k = n & BIT_SHIFT_MASK
+    let lo = ref_rshift(u, k)
+    if (u & SIGN_BIT_U32) == 0 || k == 0 { lo.to_i32() } else { (lo | (std.u32.MAX ^ ref_rshift(std.u32.MAX, k))).to_i32() }
+}
+
+priv fn fixed_quote_payload(idx: u64) -> Vec<u8> {
+    match idx {
+        0 => [],
+        1 => ['"', '\\', '\n', '\r', 0x00],
+        2 => [0x00, '5', '9'],
+        3 => ['\r', '\n', '\n', '\r'],
+        4 => [0x80, 0xfe, 0xff],
+        _ => ['a', '\\', '"', 'b'],
+    }
+}
+
+priv fn join_i64(xs: [i64], sep: str) -> str {
+    let out = std.text.with_capacity(xs.len() * 4)
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push("${xs[i]}")
+    }
+    out
+}
+
+priv fn build_return_chunk(quoted: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(7 + quoted.len())
+    out.push_str("return ")
+    out.push_bytes(quoted)
+    out
+}
+
+priv fn push_value_digest(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Nil => out.push_byte(0x00),
+        .Bool(b) => out.push_byte(if b { 0x01 } else { 0x02 }),
+        .Num(x) => {
+            if std.f64.is_nan(x) { out.push_byte(0x03) } else {
+                out.push_byte(0x04)
+                out.push_u64_le(x.to_bits())
+            }
+        },
+        .Str(bs) => {
+            out.push_byte(0x05)
+            out.push_u64_le(bs.len())
+            out.push_bytes(bs)
+        },
+        .Table(entries) => {
+            out.push_byte(0x06)
+            out.push_u64_le(entries.len())
+            for entry in entries {
+                push_value_digest(mut out, entry.key)
+                push_value_digest(mut out, entry.value)
+            }
+        },
+        .Function => out.push_byte(0x07),
+    }
+}
+
+priv fn probe_result(res: Result<Value, Error>) -> EvalProbe {
+    match res {
+        .Ok(v) => {
+            let buf = std.bytes.Bytes.new()
+            push_value_digest(mut buf, v)
+            .Ok(buf.into_vec())
+        },
+        .Err(Error { kind, message }) => .Failed { kind, message: message.clone() },
+    }
+}
+
+priv fn compile_and_run(src: [u8], limits: Limits) -> Result<Value, Error> {
+    try {
+        let chunk = compile(src, limits)?
+        let vm = Vm.with_limits(limits)?
+        vm.run(chunk)?
+    }
+}
+
+priv fn seed_from_alphabet(mut t: std.Tape, len: u64, alphabet: [u8]) -> Vec<u8> requires alphabet.len() >= 2 {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let idx = t.pick(alphabet.len())
+        out.push(alphabet[idx])
+    }
+    out
+}
+
+priv fn seed_fuzz_chunk(mut t: std.Tape) -> Vec<u8> {
+    let mode = t.pick(3)
+    if mode == 0 {
+        let pick_idx = t.pick(FUZZ_SEEDS.len())
+        let base: [u8] = FUZZ_SEEDS[pick_idx]
+        let op = t.pick(3)
+        if op == 2 {
+            let prefix = "while true do end; "
+            let spin = std.bytes.Bytes.with_capacity(prefix.len() + base.len())
+            spin.push_str(prefix)
+            spin.push_bytes(base)
+            return spin.into_vec()
+        }
+        let out = std.slice.to_vec(base)
+        if op == 0 && out.len() > 0 {
+            let at = t.pick(out.len())
+            let byte = t.pick(256).to_u8()
+            out[at] = byte
+        } else if out.len() > 0 {
+            let cut = t.pick(out.len())
+            out.truncate(cut)
+        }
+        return out
+    }
+    if mode == 1 {
+        let n_toks = t.uint_span(1, 10)
+        let buf = std.bytes.Bytes.with_capacity(n_toks * 6)
+        for i in 0..n_toks {
+            if i > 0 { buf.push_byte(' ') }
+            let ti = t.pick(FUZZ_TOKENS.len())
+            buf.push_str(FUZZ_TOKENS[ti])
+        }
+        return buf.into_vec()
+    }
+    let len = t.uint_span(0, 24)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let b = t.pick(256).to_u8()
+        out.push(b)
+    }
+    out
+}
+
+// Zero-allocation budget test
+test "scalar lexer, pattern, and saturating-budget helpers stay allocation-free across byte sweeps and boundaries" {
+    for raw in 0..=255 {
+        let b = raw.to_u8()
+        let want_start = std.text.is_ascii_alpha(b) || b == '_'
+        assert budget_is_ident_start(b) == want_start
+        assert budget_is_ident_cont(b) == (want_start || std.text.is_ascii_digit(b))
+        let want_tok: Option<TokKind> = match b {
+            '+' => .Some(.Plus), '*' => .Some(.Star), '/' => .Some(.Slash), '%' => .Some(.Percent),
+            '^' => .Some(.Caret), '#' => .Some(.Hash), '(' => .Some(.LParen), ')' => .Some(.RParen),
+            '{' => .Some(.LBrace), '}' => .Some(.RBrace), ']' => .Some(.RBracket), ';' => .Some(.Semi),
+            ':' => .Some(.Colon), ',' => .Some(.Comma), _ => .None,
+        }
+        assert budget_single_char_token(b) == want_tok
+    }
+    for (cl, want_count) in CHAR_CLASS_COUNTS {
+        let upper = std.text.ascii_upper(cl)
+        let seen: u64 = 0
+        for raw in 0..=255 {
+            let c = raw.to_u8()
+            let want = match cl {
+                'a' => std.text.is_ascii_alpha(c),
+                'c' => c <= ASCII_US || c == ASCII_DEL,
+                'd' => std.text.is_ascii_digit(c),
+                'l' => std.text.is_ascii_lower(c),
+                'p' => std.bytes.find_byte_opt(ASCII_PUNCT, c) is .Some(_),
+                's' => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ASCII_VT || c == ASCII_FF,
+                'u' => std.text.is_ascii_upper(c),
+                'w' => std.text.is_ascii_alnum(c),
+                'x' => std.text.is_ascii_hexdigit(c),
+                _ => c == 0x00,
+            }
+            let got = budget_match_char_class(c, cl)
+            assert got == want
+            assert budget_match_char_class(c, upper) == !want
+            if got { seen += 1 }
+        }
+        assert seen == want_count
+    }
+    let literal_classes: [u8; 5] = ['g', 'q', '.', '%', '-']
+    for cl in literal_classes {
+        for raw in 0..=255 {
+            let c = raw.to_u8()
+            assert budget_match_char_class(c, cl) == (c == cl)
+        }
+    }
+    assert budget_long_separator("[[abc", 0, '[') == .Some((0, 2))
+    assert budget_long_separator("x[==[y", 1, '[') == .Some((2, 5))
+    assert budget_long_separator("]==]", 0, ']') == .Some((2, 4))
+    assert budget_long_separator("[=]", 0, '[') is .None
+    assert budget_long_separator("[==", 0, '[') is .None
+    assert budget_long_separator("", 0, '[') is .None
+    assert budget_normalize_find_init(5, 1) == 0
+    assert budget_normalize_find_init(5, 0) == 0
+    assert budget_normalize_find_init(5, -1) == 4
+    assert budget_normalize_find_init(5, -99) == 0
+    assert budget_normalize_find_init(5, 99) == 5
+    assert budget_normalize_find_init(0, 1) == 0
+    assert !budget_has_pattern_specials("")
+    assert !budget_has_pattern_specials("plain_text)]123")
+    assert budget_has_pattern_specials("a%d")
+    assert budget_has_pattern_specials("^start")
+    assert budget_has_pattern_specials("end$")
+    assert budget_min_buckets(0) == INITIAL_BUCKETS
+    assert budget_min_buckets(7) == INITIAL_BUCKETS
+    assert budget_min_buckets(8) == 32
+    assert budget_min_buckets(MAX_BUCKETS) == MAX_BUCKETS
+    assert budget_min_buckets(std.u64.MAX) == MAX_BUCKETS
+}
+
+// Core Lua 5.1 conformance tests
+test "arithmetic, precedence, associativity, floor modulo, and numeric literals evaluate cleanly" {
+    assert_int_cases(ARITH_INT_CASES)
+    let s = "local mt; mt = { __concat = function(a, b) return setmetatable({ s = '(' .. a.s .. ',' .. b.s .. ')' }, mt) end }\n"
+    s.push("local function S(x) return setmetatable({ s = x }, mt) end\nreturn (S('a') .. S('b') .. S('c')).s")
+    assert_ok_bytes(s, "(a,(b,c))")
+}
+
+test "comments, long strings, escapes, NUL-safe strings, shebang, and keywords lex cleanly" {
+    let comment_src = "-- line comment\n--[[ multi\nline ]=] still\ncomment ]] local x = 10\n"
+    comment_src.push("--[==[ nested [[ ok ]] ]==]\nreturn x --[= not long\n + 5")
+    assert_ok_int(comment_src, 15)
+    assert_ok_int("#!/usr/bin/env lua\nreturn 77", 77)
+    assert_ok_bytes("return [[\nhello\nworld]]", "hello\nworld")
+    assert_ok_bytes("return [=[a [[b]] c]=]", "a [[b]] c")
+    assert_ok_bytes(r#"return "\a\b\f\n\r\t\v\\\"\'\065\66\0""#, ESCAPE_BYTES)
+    assert_ok_bytes(r#"local s = "a\0b\0c"; return #s .. ":" .. string.byte(s, 2) .. ":" .. string.byte(s, 4)"#, "5:0:0")
+    assert_ok_bytes("return 'hi\\\nthere'", "hi\nthere")
+    for (word, want) in LUA_KEYWORDS { assert keyword_of(word) == .Some(want) }
+    let non_keywords: [str; 5] = ["", "AND", "and_", "an", "local1"]
+    for word in non_keywords { assert keyword_of(word) is .None }
+}
+
+test "lex and parse errors reject invalid escapes, strings, comments, numbers, varargs, breaks, and nesting" {
+    assert_err_cases(LEX_PARSE_ERR_CASES, .Syntax)
+    let lp = std.text.repeat("(", DEEP_NEST_LEVELS)
+    let rp = std.text.repeat(")", DEEP_NEST_LEVELS)
+    assert_err_kind(try eval("return ${lp}1${rp}"), .Syntax, "too many syntax levels")
+}
+
+test "parser charges one syntax level per nested table, paren, and function body" {
+    let msg = "too many syntax levels"
+    let t_ok = "local t = ${std.text.repeat("{", 199)}${std.text.repeat("}", 199)}; return 7"
+    assert_ok_int(t_ok, 7)
+    let t_hi = "local t = ${std.text.repeat("{", 200)}${std.text.repeat("}", 200)}"
+    assert_err_kind(try compile(t_hi), .Syntax, msg, "200 tables")
+
+    let p_ok = "return ${std.text.repeat("(", 198)}7${std.text.repeat(")", 198)}"
+    assert_ok_int(p_ok, 7)
+    let p_hi = "return ${std.text.repeat("(", 199)}7${std.text.repeat(")", 199)}"
+    assert_err_kind(try compile(p_hi), .Syntax, msg, "199 parens")
+
+    let fh = std.text.repeat("function() return ", 99)
+    let ft = std.text.repeat(" end", 99)
+    let fn_ok = "local f = ${fh}7${ft}; for i = 1, 99 do f = f() end; return f"
+    assert_ok_int(fn_ok, 7)
+    let fh_hi = std.text.repeat("function() return ", 100)
+    let ft_hi = std.text.repeat(" end", 100)
+    assert_err_kind(try compile("local f = ${fh_hi}7${ft_hi}"), .Syntax, msg, "100 fn exprs")
+
+    let lh = std.text.repeat("local function f() ", 198)
+    let lt = std.text.repeat(" end", 198)
+    assert_ok_int("local x = 9; ${lh}return x${lt}; return x", 9)
+    let lh_199 = std.text.repeat("local function f() ", 199)
+    let lt_199 = std.text.repeat(" end", 199)
+    let fn_ret_hi = "local x = 9; ${lh_199}return x${lt_199}"
+    assert_err_kind(try compile(fn_ret_hi), .Syntax, msg, "199 fn+ret")
+    let _ = compile("${lh_199}${lt_199}")?
+    let _ = compile("local x = 1; ${lh_199}x()${lt_199}")?
+    let lh_hi = std.text.repeat("local function f() ", 200)
+    let lt_hi = std.text.repeat(" end", 200)
+    assert_err_kind(try compile("${lh_hi}${lt_hi}"), .Syntax, msg, "200 local fns")
+
+    let ch = std.text.repeat("f{", 198)
+    let ct = std.text.repeat("}", 198)
+    assert_ok_int("local f = function(t) return t[1] end; return ${ch}1${ct}", 1)
+    let ch_hi = std.text.repeat("f{", 199)
+    let ct_hi = std.text.repeat("}", 199)
+    assert_err_kind(try compile("return ${ch_hi}1${ct_hi}"), .Syntax, msg, "199 call tables")
+    let sh = std.text.repeat("f{", 200)
+    let st = std.text.repeat("}", 200)
+    let _ = compile("${sh}${st}")?
+    let sh_hi = std.text.repeat("f{", 201)
+    let st_hi = std.text.repeat("}", 201)
+    assert_err_kind(try compile("${sh_hi}${st_hi}"), .Syntax, msg, "201 stmt call tables")
+}
+
+test "truthiness, logical short-circuiting, concatenation, comparisons, and NaN follow Lua 5.1" {
+    assert_int_cases(LOGIC_INT_CASES)
+    assert_str_cases(LOGIC_STR_CASES)
+    assert_runtime("return 1 < '2'", "attempt to compare")
+}
+
+test "control flow, loops, iterators, block shadowing, and multiline parens behave cleanly" {
+    assert_int_cases(CONTROL_INT_CASES)
+    assert_ok_bytes("local function f(x) if x < 0 then return -1 elseif x == 0 then return 0 else return 1 end end return f(-5) .. ',' .. f(0) .. ',' .. f(9)", "-1,0,1")
+}
+
+test "multiple assignment, multi-return expansion, side effects, and varargs follow Lua 5.1" {
+    assert_ok_bytes("local a, b = 1, 2; a, b = b, a; return a .. ',' .. b", "2,1")
+    assert_ok_bytes("local t = {}; local i = 1; t[i], i = 'first', 2; t[i] = 'second'; return t[1] .. ',' .. t[2] .. ',' .. i", "first,second,2")
+    let multi = "local function f() return 10, 20, 30 end; local a, b, c = f(); local d, e = f(), 99; local x, y = (f()); "
+    multi.push("local t1 = {f()}; local t2 = {f(), 1}; local t3 = {(f())}; ")
+    multi.push("return a+b+c .. ':' .. d .. ':' .. e .. ':' .. x .. ':' .. tostring(y) .. ':' .. #t1 .. ':' .. #t2 .. ':' .. #t3")
+    assert_ok_bytes(multi, "60:10:99:10:nil:3:2:1")
+    assert_ok_int("local function sum(...) local n = select('#', ...); local s = 0; for i = 1, n do s = s + select(i, ...) end; return s end; return sum(1, 2, 3, 4, 5)", 15)
+    assert_ok_int("local function f(a, ...) local b, c = ...; return a + b + (c or 0) end; return f(10, 20)", 30)
+    let cr = "local function pair() return 3, 4 end; local function add3(a, b, c) return a + b + c end; "
+    cr.push("local function wrap(...) return 100, ... end; local x, y, z = wrap(pair()); return add3(10, pair()) + x + y + z")
+    assert_ok_int(cr, 124)
+    assert_ok_int("local function f() return 10, 20, 30 end; local t = { f(), }; return #t .. '' == '3' and (t[1]+t[2]+t[3]) or 0", 60)
+    assert_ok_int("local s = 0; local function f() s = 99; return 1, 2 end; local a = 5, f(); return a + s", 104)
+}
+
+test "closures, upvalue sorting, recursion, methods, call sugar, and tail calls behave cleanly" {
+    assert_int_cases(CLOSURE_INT_CASES)
+    assert_ok_bytes("local t = { 'a', k = 'v', [10] = 'ten', 'b'; }; return t[1] .. t[2] .. t.k .. t[10]", "abvten")
+    let lim_tail = Limits { max_steps: 1_000_000, max_depth: 20, max_tables: 1_000, max_mem_bytes: BOX_MEM_10M }
+    assert_ok_int("local function loop(n, acc) if n == 0 then return acc end; return loop(n - 1, acc + 1) end; return loop(5000, 0)", 5_000, lim_tail)
+    let lim_nontail = Limits { max_steps: 1_000_000, max_depth: 15, max_tables: 1_000, max_mem_bytes: BOX_MEM_10M }
+    assert_limit("local function f(n) if n == 0 then return 0 end; return 1 + f(n - 1) end; return f(100)", lim_nontail, MSG_STACK_OVERFLOW)
+}
+
+test "metamethods, protected metatables, index cycles, and string metatable follow Lua 5.1" {
+    assert_ok_bytes("local proto = { a = 10 }; local t = setmetatable({}, { __index = proto }); local t2 = setmetatable({}, { __index = function(_, k) return k .. '!' end }); return t.a .. ':' .. t2.hi", "10:hi!")
+    assert_ok_bytes("local log = {}; local t = setmetatable({}, { __newindex = function(self, k, v) log[k] = v * 2; rawset(self, k, v) end }); t.x = 5; t.x = 9; return log.x .. ':' .. t.x", "10:9")
+    let s = "local mt; mt = {\n"
+    s.push("  __add = function(a,b) return setmetatable({v=a.v+b.v}, mt) end, __sub = function(a,b) return setmetatable({v=a.v-b.v}, mt) end,\n")
+    s.push("  __mul = function(a,b) return setmetatable({v=a.v*b.v}, mt) end, __div = function(a,b) return setmetatable({v=a.v/b.v}, mt) end,\n")
+    s.push("  __mod = function(a,b) return setmetatable({v=a.v%b.v}, mt) end, __pow = function(a,b) return setmetatable({v=a.v^b.v}, mt) end,\n")
+    s.push("  __unm = function(a) return setmetatable({v=-a.v}, mt) end, __concat = function(a,b) return a.v .. '&' .. b.v end,\n")
+    s.push("  __len = function(a) return a.v * 100 end, __tostring = function(a) return 'V(' .. a.v .. ')' end,\n")
+    s.push("  __eq = function(a,b) return a.v == b.v end, __lt = function(a,b) return a.v < b.v end,\n")
+    s.push("  __le = function(a,b) return a.v <= b.v end, __call = function(a, x) return a.v + x end,\n")
+    s.push("}\nlocal function V(n) return setmetatable({v=n}, mt) end\nlocal a, b = V(6), V(2)\n")
+    s.push("assert((a+b).v == 8 and (a-b).v == 4 and (a*b).v == 12 and (a/b).v == 3)\n")
+    s.push("assert((V(7)%b).v == 1 and (b^V(3)).v == 8 and (-a).v == -6 and (a..b) == '6&2')\n")
+    s.push("assert(#a == 0 and tostring(a) == 'V(6)' and a(4) == 10)\n")
+    s.push("assert(V(5) == V(5) and V(5) ~= V(6) and not rawequal(V(5), V(5)))\n")
+    s.push("assert(b < a and b <= a and V(2) <= b and a > b and a >= b)\nreturn 1")
+    assert_ok_int(s, 1)
+    assert_ok_int("local mt = { __lt = function(a, b) return a.v < b.v end }; local a = setmetatable({v=2}, mt); local b = setmetatable({v=2}, mt); return (a <= b) and 1 or 0", 1)
+    assert_ok_int("local t = setmetatable({ 10, 20, 30 }, { __len = function() return 99 end }); return #t", 3)
+    assert_ok_int("local t = setmetatable({ a = 1 }, { __len = function() return 99 end }); return #t", 0)
+    assert_ok_bytes("local t = setmetatable({}, { __metatable = 'locked' }); return getmetatable(t)", "locked")
+    assert_runtime("local t = setmetatable({}, { __metatable = 'locked' }); setmetatable(t, {})", "protected metatable")
+    assert_runtime("local t = {}; t.__index = t; setmetatable(t, t); return t.x", "loop in gettable")
+    assert_ok_bytes("return ('  hello  '):match('%a+'):upper():reverse()", "OLLEH")
+}
+
+test "pcall, xpcall, and assert preserve errors, multi-returns, upvalues, and Lua 5.1 parity" {
+    assert_ok_bytes("local ok, e = pcall(function() error({ code = 404 }) end); return tostring(ok) .. ':' .. e.code", "false:404")
+    assert_ok_bytes("local ok, a, b, c = pcall(function(x) return x, x+1, x+2 end, 5); return tostring(ok) .. ':' .. a .. ':' .. b .. ':' .. c", "true:5:6:7")
+    assert_ok_int("local f; pcall(function() local x = 77; f = function() return x end; error('boom') end); return f()", 77)
+    assert_ok_int("local function f() return error('tailboom') end; local ok, e = pcall(f); assert(not ok and e == 'tailboom'); return 1", 1)
+    assert_ok_bytes("local ok, e = xpcall(function() error('bad') end, function(m) return 'wrapped:' .. m end); assert(not ok); return e", "wrapped:bad")
+    assert_ok_bytes("local ok, e = xpcall(function() error('bad') end, function() error('worse') end); assert(not ok); return e", "error in error handling")
+    assert_ok_int("local ok, n = xpcall(function(...) return select('#', ...) end, function(e) return e end, 1, 2, 3); assert(ok); return n", 0)
+    assert_ok_bytes("local ok, t = xpcall(function(x) return type(x) end, function(e) return e end, 'ignored'); assert(ok); return t", "nil")
+    assert_ok_int("local a, b = assert(10, 20); return a + b", 30)
+    assert_runtime("assert(false, 'custom fail')", "custom fail")
+    assert_ok_bytes("local ok, e = pcall(assert, false); assert(not ok); return e", "assertion failed!")
+    assert_ok_bytes("local ok, e = pcall(assert, false, nil); assert(not ok); return e", "assertion failed!")
+    assert_runtime("assert()", "bad argument #1 to 'assert' (value expected)")
+
+    let tight_vm = Vm.new()?
+    let strings_before = tight_vm.state.strings.len()
+    let memory_before = tight_vm.state.budget.mem_bytes
+    tight_vm.state.budget.max_mem_bytes = memory_before + 80
+    assert_err_kind(try tight_vm.call("assert", [.Bool(false)]), .Runtime, "assertion failed!")
+    assert tight_vm.state.strings.len() == strings_before
+    assert tight_vm.state.budget.mem_bytes == memory_before
+}
+
+test "tonumber, globals, pairs, ipairs, next, unpack, type, and version follow Lua 5.1" {
+    assert_int_cases(GLOBALS_INT_CASES)
+    assert_nil_cases(GLOBALS_NIL_CASES)
+    assert eval("return tonumber('1.5', 10)")? == .Num(1.5)
+    assert_runtime("return tonumber('1', 37)", "base out of range")
+    assert_runtime("return next({a=1}, 'nope')", "invalid key to 'next'")
+    assert_ok_bytes("return type(nil)..','..type(true)..','..type(1)..','..type('a')..','..type({})..','..type(type)..','..collectgarbage('count')..','.._VERSION", "nil,boolean,number,string,table,function,0,Lua 5.1")
+}
+
+test "table indexing, signed zero, insert, remove, concat, sort, getn, and maxn work cleanly" {
+    assert_runtime("local t = {}; t[nil] = 1", "table index is nil")
+    assert_runtime("local t = {}; t[0/0] = 1", "table index is NaN")
+    assert_nil(try eval("local t = {}; return t[nil]"), "t[nil]")
+    assert_nil(try eval("local t = {}; return t[0/0]"), "t[0/0]")
+    assert_ok_int("local t = {}; t[0.0] = 7; return t[-0.0]", 7)
+    assert_ok_bytes("local t = {1, 3}; table.insert(t, 2, 2); table.insert(t, 4); local r = table.remove(t, 1); return r .. ':' .. table.concat(t, ',')", "1:2,3,4")
+    assert_ok_bytes("return table.concat({'a', 'b', 'c', 'd'}, '-', 2, 3)", "b-c")
+    assert_ok_bytes("return table.concat({1, 2, 3})", "123")
+    let sort_src = "local t = {5, 1, 4, 2, 3}; table.sort(t); local a = table.concat(t, ','); "
+    sort_src.push("local u = {{k=2,id='a'},{k=1,id='b'},{k=2,id='c'},{k=1,id='d'}}; ")
+    sort_src.push("table.sort(u, function(x, y) return x.k < y.k end); return a .. '|' .. u[1].id .. u[2].id .. u[3].id .. u[4].id")
+    assert_ok_bytes(sort_src, "1,2,3,4,5|bdac")
+    assert_ok_bytes("local t = {1, 2, [10] = 9, x = 5}; return table.getn(t) .. ',' .. table.maxn(t)", "2,10")
+}
+
+test "string primitives, formatting flags, %q escapes, and rounding match Lua 5.1 plus Lua 5.2+ %s conversion" {
+    assert_str_cases(STRING_FMT_CASES)
+    assert_ok_bytes(r#"return string.format('%q', "a\nb\0c")"#, FMT_Q_BYTES)
+    assert eval("local mt = getmetatable(''); mt.__eq = function() return true end; return 'a' == 'b'")? == .Bool(false)
+    let .Some(gs) = Value.to_str(eval("return string.format('%#.800g', 5)")?) else {
+        std.r#test.fail_msg("expected %#.800g string")
+        return
+    }
+    assert gs.starts_with("5.")
+    assert gs.len() == 801
+    let .Some(gss) = Value.to_str(eval("return string.format('%#.800g', 1e-10)")?) else {
+        std.r#test.fail_msg("expected %#.800g sci string")
+        return
+    }
+    assert gss.starts_with("1.")
+    assert gss.ends_with("e-10")
+    assert gss.len() == 805
+}
+
+test "pattern matching, captures, gmatch, gsub, malformed errors, and Lua 5.1 SPECIALS work cleanly" {
+    assert_str_cases(PATTERN_STR_CASES)
+    assert_int_cases(PATTERN_INT_CASES)
+    assert_err_cases(PATTERN_ERR_CASES, .Runtime)
+    assert_nil_cases(["return string.find('abc', '^bc')", "return ('abc'):find('a', 99, true)", "return string.find('a', 'a)')"])
+}
+
+test "position capture backreferences fail the match while unfinished and out-of-range indices error" {
+    assert_nil_cases([
+        "return string.find('abc', '()%1')",
+        "return string.match('abc', '()%1')",
+    ])
+    assert_ok_bytes("local s, n = string.gsub('abc', '()%1', 'x'); return s .. ':' .. n", "abc:0")
+    assert_ok_bytes("local s, n = string.gsub('ab', '()', '%1'); return s .. ':' .. n", "1a2b3:3")
+    assert_err_cases([
+        ("return string.find('a', '(a%1)')", "invalid capture index"),
+        ("return string.match('a', '(a%1)')", "invalid capture index"),
+        ("return string.find('a', '%2')", "invalid capture index"),
+        ("return string.match('a', '%2')", "invalid capture index"),
+    ], .Runtime)
+}
+
+test "string.gsub validates replacement argument before matching or applying max count" {
+    let expected = "bad argument #3 to 'gsub' (string/function/table expected)"
+    let invalid_cases = [
+        "return string.gsub('abc', 'z')",
+        "return string.gsub('abc', 'z', nil)",
+        "return string.gsub('abc', 'z', true)",
+        "return string.gsub('abc', 'z', false)",
+        "return string.gsub('', 'z', false)",
+        "return string.gsub('abc', 'a', nil, 0)",
+        "return string.gsub('abc', 'a', true, 0)",
+        "return string.gsub('abc', 'a', false, 0)",
+        "return string.gsub('abc', 'a', nil, -1)",
+        "return string.gsub('abc', 'a', true, -1)",
+        "return string.gsub('abc', 'a', false, -1)",
+    ]
+    for source in invalid_cases {
+        assert_runtime(source, expected)
+    }
+    assert_str_cases([
+        ("local s, n = string.gsub('abc', 'z', 'x'); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'z', 123); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'z', {}); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'z', function() return 'x' end); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'z', string.upper); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', 'x', 0); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', 123, 0); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', { a = 'x' }, 0); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', function() return 'x' end, 0); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', string.upper, 0); return s .. ':' .. n", "abc:0"),
+        ("local s, n = string.gsub('abc', 'a', 123); return s .. ':' .. n", "123bc:1"),
+        ("local s, n = string.gsub('abc', 'a', string.upper); return s .. ':' .. n", "Abc:1"),
+    ])
+}
+
+test "intern_span and string.sub charge byte steps before copying a substring" {
+    let (state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let span_length = 4_096
+    let source = std.text.repeat("a", span_length + 1)
+    let source_id = intern_bytes(mut state, source)?
+    let strings_before = state.strings.len()
+    let memory_before = state.budget.mem_bytes
+    state.budget.steps = 0
+    state.budget.max_steps = span_length / STEP_BYTES_STRIDE
+    let heap_before = std.perf.heap_bytes()
+    assert_lua_limit(try intern_span(mut state, source_id, 0, span_length))
+    let heap_after = std.perf.heap_bytes()
+    assert state.strings.len() == strings_before
+    assert state.budget.mem_bytes == memory_before
+    assert heap_after >= heap_before
+    assert heap_after - heap_before < span_length
+
+    let vm = Vm.with_limits(Limits { max_steps: 100_000, max_mem_bytes: BOX_MEM_1M })?
+    let _ = vm.eval("s = string.rep('a', 16384)")?
+    let slice_chunk = compile("return #string.sub(s, 1, 16383)")?
+    let full_chunk = compile("return #string.sub(s, 1, -1)")?
+    vm.set_limits(Limits { max_steps: 150, max_mem_bytes: BOX_MEM_1M })
+    assert_err_kind(try vm.run(slice_chunk), .Limit, MSG_MAX_STEPS)
+    assert_int(try vm.run(full_chunk), 16_384, "full-string string.sub fast path")
+}
+
+test "math functions, subnormal frexp/ldexp, huge fmod, and random seeding match Lua 5.1 and bit matches Lua BitOp" {
+    let ms = "assert(math.abs(-5) == 5 and math.ceil(2.1) == 3 and math.floor(2.9) == 2 and math.sqrt(16) == 4 and math.pow(2, 8) == 256)\n"
+    ms.push("assert(math.min(3, 1, 4, 2) == 1 and math.max(3, 1, 4, 2) == 4 and math.fmod(-7, 3) == -1 and math.fmod(7, 3) == 1)\n")
+    ms.push("assert(math.fmod(1e100, 3) == 1 and math.fmod(-1e100, 3) == -1 and math.fmod(5, math.huge) == 5)\n")
+    ms.push("local ip, fp = math.modf(3.25); assert(ip == 3 and fp == 0.25)\n")
+    ms.push("local m, e = math.frexp(12); assert(m == 0.75 and e == 4 and math.ldexp(0.75, 4) == 12)\n")
+    ms.push("local sm, se = math.frexp(5e-324); assert(sm == 0.5 and se == -1073 and math.ldexp(0.5, -1073) == 5e-324 and math.huge > 1e300)\n")
+    ms.push("local hi, hf = math.modf(math.huge); assert(hi == math.huge); assert(hf == 0)\n")
+    ms.push("for _, x in ipairs({ -2.0, -0.0, -math.huge }) do local _, f = math.modf(x); assert(1 / f == -math.huge); assert(tostring(f) == '-0') end\n")
+    ms.push("for _, x in ipairs({ 2.0, 0.0, math.huge }) do local _, f = math.modf(x); assert(1 / f == math.huge); assert(tostring(f) == '0') end\n")
+    ms.push("local ni, nf = math.modf(-2.5); assert(ni == -2); assert(nf == -0.5)\n")
+    ms.push("assert(math.abs(math.sin(math.pi / 2) - 1) < 1e-12 and math.abs(math.cos(0) - 1) < 1e-12 and math.abs(math.tan(0)) < 1e-12)\n")
+    ms.push("assert(math.abs(math.asin(1) - math.pi / 2) < 1e-12 and math.abs(math.acos(1)) < 1e-12 and math.abs(math.atan(1) - math.pi / 4) < 1e-12)\n")
+    ms.push("assert(math.abs(math.atan2(1, 1) - math.pi / 4) < 1e-12 and math.abs(math.log(math.exp(2)) - 2) < 1e-12 and math.abs(math.log10(1000) - 3) < 1e-12)\n")
+    ms.push("assert(math.abs(math.deg(math.pi) - 180) < 1e-12 and math.abs(math.rad(180) - math.pi) < 1e-12)\nreturn 1")
+    assert_ok_int(ms, 1)
+    let .Some(lv) = Value.as_num(eval("return math.ldexp(0.5000000000000006, -1024)")?) else {
+        std.r#test.fail_msg("expected number from math.ldexp")
+        return
+    }
+    assert lv.to_bits() == LDEXP_SUBNORMAL_BITS
+
+    let bs = "assert(bit.tobit(0xffffffff) == -1 and bit.tohex(-1) == 'ffffffff' and bit.tohex(0x1234, -4) == '1234' and bit.tohex(0xabcd, -4) == 'ABCD')\n"
+    bs.push("assert(bit.bnot(0) == -1 and bit.band(0xff, 0x0f, 0x3c) == 0x0c and bit.bor(0x01, 0x02, 0x04) == 7 and bit.bxor(0xff, 0x0f) == 0xf0)\n")
+    bs.push("assert(bit.lshift(1, 31) == -2147483648 and bit.rshift(-1, 24) == 255 and bit.arshift(-1, 24) == -1)\n")
+    bs.push("assert(bit.tohex(bit.rol(0x12345678, 8)) == '34567812' and bit.tohex(bit.ror(0x12345678, 8)) == '78123456' and bit.tohex(bit.bswap(0x12345678)) == '78563412')\nreturn 1")
+    assert_ok_int(bs, 1)
+
+    let rng_src = "return math.random(1000000) .. ',' .. math.random(10, 20)"
+    let vm1 = Vm.new()?
+    vm1.set_seed(SEED_RNG_A)
+    let vm2 = Vm.new()?
+    vm2.set_seed(SEED_RNG_A)
+    let vm3 = Vm.new()?
+    vm3.set_seed(SEED_RNG_B)
+    let r1 = vm1.eval(rng_src)?
+    assert r1 == vm2.eval(rng_src)?
+    assert r1 != vm3.eval(rng_src)?
+    assert_runtime("return math.random(5, 2)", "interval is empty")
+}
+
+// Embedding API, host callbacks, and isolation tests
+test "Value conversions and accessors preserve exact Lua types" {
+    assert Value.is_nil(eval("")?)
+    assert Value.is_nil(eval("return nil")?)
+    assert eval("return true")? == .Bool(true)
+    assert eval("return false")? == .Bool(false)
+    assert Value.as_bool(eval("return false")?) == .Some(false)
+    let frac = eval("return 42.9")?
+    assert Value.as_num(frac) == .Some(42.9)
+    assert Value.as_i64(frac) == .None
+    assert Value.as_i64(eval("return -42")?) == .Some(-42)
+    assert Value.as_i64(eval("return 0/0")?) == .None
+    let txt = eval("return 'hello'")?
+    assert Value.to_str(txt) == .Some("hello")
+    assert txt == Value.from_str("hello")
+    assert Value.type_name(txt) == "string"
+    let esc_want: Vec<u8> = ['a', '\\', '0', 'b']
+    assert eval(r#"return 'a\\0b'"#)? == .Str(move esc_want)
+    let .Some(bv) = Value.as_bytes_view(eval("return 'a\\0b'")?) else {
+        std.r#test.fail_msg("expected bytes view")
+        return
+    }
+    assert bv.len() == 3
+    assert bv[1] == 0
+    assert Value.to_str(eval("return '\\255'")?) is .None
+    let fnv = eval("return function() end")?
+    assert fnv == .Function
+    assert Value.type_name(fnv) == "function"
+    let tbl = eval("return { a = 10, b = 'ok', 99 }")?
+    let .Some(av) = Value.get_view(tbl, "a") else {
+        std.r#test.fail_msg("expected table key 'a'")
+        return
+    }
+    assert av == .Num(10.0)
+    let .Some(bv2) = Value.get_view(tbl, "b") else {
+        std.r#test.fail_msg("expected table key 'b'")
+        return
+    }
+    assert bv2 == Value.from_str("ok")
+    assert Value.get_view(tbl, "missing") is .None
+}
+
+test "compile once and run across multiple calls, chunks, run_all, and Vm.call" {
+    let inc = compile("count = (count or 0) + step; return count")?
+    let vm = Vm.new()?
+    vm.set_global("step", Value.from_i64(5))?
+    assert vm.run(inc)? == .Num(5.0)
+    assert vm.run(inc)? == .Num(10.0)
+    let c1 = compile("function make_adder(k) return function(x) return x + k end end; a3 = make_adder(3)")?
+    let c2 = compile("function make_mul(k) return function(x) return x * k end end; m4 = make_mul(4); return a3(10) + m4(2)")?
+    let _ = vm.run(c1)?
+    assert vm.run(c2)? == .Num(21.0)
+    assert vm.get_global("count")? == .Num(10.0)
+    let vals = vm.run_all(compile("return 1, 'two', true, nil, 5")?)?
+    assert vals.len() == 5
+    assert vals[0] == .Num(1.0)
+    assert vals[1] == Value.from_str("two")
+    assert vals[2] == .Bool(true)
+    assert vals[3] == .Nil
+    assert vals[4] == .Num(5.0)
+    let _ = vm.eval("function greet(who, n) return string.rep(who .. '!', n) end")?
+    assert vm.call("greet", [Value.from_str("hi"), Value.from_i64(2)])? == Value.from_str("hi!hi!")
+}
+
+test "Limits defaults, omitted fields, literal zero, register_fn reset, and error kinds hold" {
+    let d = Limits.standard()
+    assert d.max_steps == STD_MAX_STEPS
+    assert d.max_depth == STD_MAX_DEPTH
+    assert d.max_tables == STD_MAX_TABLES
+    assert d.max_mem_bytes == STD_MAX_MEM
+    assert Limits {} == d
+    let partial = Limits { max_steps: 100_000 }
+    assert partial.max_steps == 100_000
+    assert partial.max_depth == d.max_depth
+    assert partial.max_tables == d.max_tables
+    assert partial.max_mem_bytes == d.max_mem_bytes
+    assert_err_kind(try compile("return 1", Limits { max_steps: 0 }), .Limit, MSG_MAX_STEPS)
+    let vm = Vm.with_limits(Limits { max_steps: 500 })?
+    assert_err_kind(try vm.eval("while true do end"), .Limit, MSG_MAX_STEPS)
+    vm.register_fn("noop")?
+    assert vm.eval("return type(noop)")? == Value.from_str("function")
+    assert_err_kind(try eval("if then end"), .Syntax, "unexpected symbol", "if then end")
+    assert_runtime("error('boom')", "boom")
+    let limit_cases: [(str, Limits, str); 7] = [
+        ("while true do end", box_limits(500, BOX_MEM_1M), MSG_MAX_STEPS),
+        ("while true do end", box_limits(200, BOX_MEM_1M), MSG_MAX_STEPS),
+        ("local function f(n) return 1 + f(n+1) end; return f(0)", Limits { max_steps: 100_000, max_depth: 10, max_tables: BOX_TABLES, max_mem_bytes: BOX_MEM_1M }, MSG_STACK_OVERFLOW),
+        ("local t = {}; for i = 1, 20 do t[i] = {} end", Limits { max_steps: 100_000, max_depth: BOX_DEPTH, max_tables: 10, max_mem_bytes: BOX_MEM_10M }, MSG_MAX_TABLES),
+        ("local t = {}; for i = 1, 20 do t[i] = {} end", Limits { max_steps: 100_000, max_depth: BOX_DEPTH, max_tables: 5, max_mem_bytes: BOX_MEM_1M }, MSG_MAX_TABLES),
+        ("return string.rep('x', 5000)", Limits { max_steps: 100_000, max_depth: BOX_DEPTH, max_tables: 1_000, max_mem_bytes: 1_024 }, MSG_MAX_MEM),
+        ("return string.rep('x', 5000)", box_limits(100_000, 1_024), MSG_MAX_MEM),
+    ]
+    for i in 0..limit_cases.len() {
+        let (src, lim, sub) = limit_cases[i]
+        assert_err_kind(try eval(src, lim), .Limit, sub, "row ${i}: ${src}")
+    }
+}
+
+test "print output drains via Vm.take_output and respects memory limits" {
+    let vm = Vm.new()?
+    let _ = vm.eval("print('hello', 42, true); print(); local t = setmetatable({}, { __tostring = function() return 'custom' end }); print(t)")?
+    let lines = vm.take_output()
+    assert lines.len() == 3
+    assert lines[0] == "hello\t42\ttrue"
+    assert lines[1] == ""
+    assert lines[2] == "custom"
+    assert vm.take_output().is_empty()
+    assert_limit("for i = 1, 200 do print('01234567890123456789') end", box_limits(100_000, 2_048), MSG_MAX_MEM)
+}
+
+test "VMs are isolated, recover after errors, omit unsafe globals, and skip discarded cyclic results" {
+    let a = Vm.new()?
+    let b = Vm.new()?
+    let _ = a.eval("shared = 123; math.custom = 9")?
+    assert Value.is_nil(b.eval("return shared")?)
+    assert Value.is_nil(b.eval("return math.custom")?)
+    assert_err_kind(try a.eval("error('oops')"), .Runtime, "oops")
+    assert a.eval("return shared")? == .Num(123.0)
+    assert eval("return io == nil and os == nil and debug == nil and package == nil and dofile == nil and loadfile == nil and load == nil and loadstring == nil")? == .Bool(true)
+    let chunk = compile("local t = {}; t.self = t; return 42, t")?
+    assert a.run(chunk)? == .Num(42.0)
+    assert_err_kind(try a.run_all(chunk), .Runtime, "cyclic table")
+    let _ = a.eval("function ret_pair() local t = {}; t.self = t; return 'ok', t end")?
+    assert a.call("ret_pair", [])? == Value.from_str("ok")
+    assert eval("local t = {}; t.self = t; return 7, t")? == .Num(7.0)
+}
+
+test "Host callbacks register, invoke, propagate errors, stream print, and cap Limit messages" {
+    let vm = Vm.new()?
+    let host_names: [str; 5] = ["add_pair", "sum_table", "make_obj", "fail_me", "stats"]
+    for name in host_names { vm.register_fn(name)? }
+    assert_err_kind(try vm.eval("return add_pair(1, 2)"), .Host, "no host registered")
+    provide { Host.Recording() } {
+        assert vm.eval_with_host("local nc, np, first = stats(); return nc == 0 and np == 0 and first == nil")? == .Bool(true)
+        assert vm.eval_with_host("local s, d = add_pair(10, 3); return s * 100 + d")? == .Num(1307.0)
+        assert vm.eval_with_host("local f = add_pair; add_pair = nil; return f(4, 1)")? == .Num(5.0)
+        assert vm.eval_with_host("return sum_table({ 10, 20, x = 5 })")? == .Num(35.0)
+        assert vm.eval_with_host("return make_obj().ok")? == .Bool(true)
+        assert vm.eval_with_host("local ok, msg = pcall(fail_me); return tostring(ok) .. ':' .. msg")? == Value.from_str("false:host failure: boom")
+        assert_err_kind(try vm.eval_with_host("fail_me()"), .Host, "host failure: boom")
+        let _ = vm.eval_with_host("print('streamed', 7)")?
+        assert vm.eval_with_host("local nc, np, first = stats(); return nc .. ':' .. np .. ':' .. first")? == Value.from_str("6:1:streamed\t7")
+    }
+    let captured = vm.take_output()
+    assert captured.len() == 1
+    assert captured[0] == "streamed\t7"
+    let vm_lim = Vm.new()?
+    vm_lim.register_fn("boom")?
+    let hr = provide { Host.BigLimit() } { try vm_lim.eval_with_host("return boom()") }
+    match hr {
+        .Err(Error { kind, message }) => {
+            assert kind == .Limit
+            assert message.len() == ERR_TRUNC_PREFIX
+            assert !message.contains(UTF8_REPLACEMENT)
+        },
+        .Ok(_) => std.r#test.fail_msg("expected bounded Limit error from Host.BigLimit"),
+    }
+
+    let tight_host_vm = Vm.new()?
+    tight_host_vm.register_fn("fail_me")?
+    tight_host_vm.register_fn("fail_big")?
+    let strings_before = tight_host_vm.state.strings.len()
+    let memory_before = tight_host_vm.state.budget.mem_bytes
+    let saved_max_memory = tight_host_vm.state.budget.max_mem_bytes
+    tight_host_vm.state.budget.max_mem_bytes = memory_before + 32
+    provide { Host.Recording() } {
+        assert_err_kind(try tight_host_vm.call_with_host("fail_me", []), .Host, "host failure: boom")
+        assert tight_host_vm.state.strings.len() == strings_before
+        assert tight_host_vm.state.budget.mem_bytes == memory_before
+
+        let big_result = try tight_host_vm.call_with_host("fail_big", [])
+        match big_result {
+            .Err(Error { kind, message }) => {
+                assert kind == .Host
+                assert message.len() == ERR_TRUNC_PREFIX
+                assert !message.contains(UTF8_REPLACEMENT)
+            },
+            .Ok => std.r#test.fail_msg("expected bounded Host error from fail_big"),
+        }
+        assert tight_host_vm.state.strings.len() == strings_before
+        assert tight_host_vm.state.budget.mem_bytes == memory_before
+
+        tight_host_vm.state.budget.max_mem_bytes = saved_max_memory
+        let caught = tight_host_vm.eval_with_host("local ok, message = pcall(fail_me); return tostring(ok) .. ':' .. message")?
+        assert caught == Value.from_str("false:host failure: boom")
+    }
+}
+
+// Limits, metering, GC, rehash, and SipHash tests
+test "table.insert and table.remove enforce exact bounds and charge shift steps" {
+    assert_runtime("table.insert({}, -2^53, 1)", "bad argument #2 to 'insert' (position out of bounds)")
+    for src in INSERT_OOB_CASES { assert_runtime(src, MSG_POS_OOB) }
+    assert_ok_bytes("local t = {}; table.insert(t, 1, 'a'); table.insert(t, 2, 'b'); table.insert(t, 1, 'z'); return table.concat(t, ',')", "z,a,b")
+    assert_nil_cases(REMOVE_NIL_CASES)
+    assert_ok_int("return select('#', table.remove({}))", 0)
+    assert_runtime("return table.remove({}, -1)", "bad argument #2 to 'remove' (position out of bounds)")
+    for src in REMOVE_OOB_CASES { assert_runtime(src, MSG_POS_OOB) }
+    let lim = box_limits(40_000, BOX_MEM_10M)
+    assert_limit("local t = {}; for i = 1, 500 do table.insert(t, 1, i) end; return #t", lim, MSG_MAX_STEPS)
+    assert_limit("local t = {}; for i = 1, 500 do t[i] = i end; for i = 1, 500 do table.remove(t, 1) end; return #t", lim, MSG_MAX_STEPS)
+}
+
+test "pattern backtracking, bracket-class scans, and 32 live position captures are budgeted" {
+    assert_limit_cases(BACKTRACK_CASES, box_limits(20_000, BOX_MEM_10M), MSG_PAT_COMPLEX)
+    let lim_scan = box_limits(10_000, BOX_MEM_10M)
+    assert_limit("local big = string.rep('a', 1000); for i = 1, 50 do string.find(big, '[z]') end; return 1", lim_scan, MSG_PAT_COMPLEX)
+    assert_limit("local big = string.rep('a', 1000); for i = 1, 50 do string.find(big, 'z') end; return 1", lim_scan, MSG_MAX_STEPS)
+    assert_limit_cases(BRACKET_SCAN_CASES, box_limits(2_000, BOX_MEM_10M), MSG_PAT_COMPLEX)
+    assert_ok_bytes("return string.match('abc123', '[a-z]+[0-9]+')", "abc123")
+    assert_ok_bytes("return string.match('hello9', '[^0-9]+')", "hello")
+    assert_ok_int("local s = string.rep('a', 150); local p = string.rep('()', 32) .. string.rep('a?', 150); local a, b = string.find(s, p); return b", 150, Limits { max_steps: 200_000, max_mem_bytes: 8_192 })
+    assert_ok_bytes("local x, y = string.match('aaab', '^(a+)(a)b'); return x .. ':' .. y", "aa:a")
+    assert_ok_bytes("local x, y = string.match('aaab', '^(a-)(a+)b'); return x .. ':' .. y", ":aaa")
+}
+
+test "plain string.find charges scans, plain and auto-plain KMP stay linear, and a pattern with a backreference hits the budget on long input" {
+    let lim_small = box_limits(2_000, BOX_MEM_1M)
+    assert_ok_int("local s = string.rep('aaaaaaaaaa', 200); return 1", 1, lim_small)
+    assert_limit("local s = string.rep('aaaaaaaaaa', 200); for i = 1, 10 do string.find(s, 'z', 1, true) end; return 1", lim_small, MSG_MAX_STEPS)
+    assert eval("${ADV_KMP_PREFIX}return string.find(hay, ndl, 1, true) == nil", box_limits(100_000, BOX_MEM_1M))? == .Bool(true)
+    assert eval("${ADV_KMP_PREFIX}return string.find(hay, ndl) == nil", Limits { max_steps: 100_000, max_mem_bytes: BOX_MEM_1M })? == .Bool(true)
+    let lim_bref = box_limits(4_000, BOX_MEM_1M)
+    assert_ok_int("local a = 'aaaaaaaaaa'; local s = a .. 'b' .. a; for i = 1, 40 do assert(string.find(s, '^(a+)b%1$') == 1) end; return 1", 1, lim_bref)
+    assert_limit("local a = string.rep('aaaaaaaaaaaaaaaa', 128); local s = a .. 'b' .. a; for i = 1, 40 do string.find(s, '^(a+)b%1$') end; return 1", lim_bref, MSG_PAT_COMPLEX)
+}
+
+test "unpack, string.byte, ipairs, and table.concat enforce result cap and i64 boundaries" {
+    assert_runtime("return unpack({}, 1, ${MAX_RESULTS + 1})", "too many results to unpack")
+    assert_runtime("return unpack({}, -1000000000000000000, 1000000000000000000)", "too many results to unpack")
+    assert_ok_int("return select('#', unpack({}, 1, ${MAX_RESULTS}))", MAX_RESULTS)
+    assert_runtime("return string.byte(string.rep('a', ${MAX_RESULTS + 1}), 1, ${MAX_RESULTS + 1})", "string slice too long")
+    assert_ok_int("return select('#', string.byte(string.rep('a', ${MAX_RESULTS}), 1, ${MAX_RESULTS}))", MAX_RESULTS)
+    assert_limit("unpack({}, 1, ${MAX_RESULTS}); return 1", box_limits(100_000, 1_024), MSG_MAX_MEM)
+    assert eval("local f, s = ipairs({}); local k = f(s, math.huge); return k == nil")? == .Bool(true)
+    assert eval("local t = { [2^53] = 'top' }; local f, s = ipairs(t); return f(s, 2^53) == nil")? == .Bool(true)
+    assert eval("local t = { [-2^53 - 4] = 'low' }; local f, s = ipairs(t); return f(s, -2^53 - 4) == nil")? == .Bool(true)
+    assert eval("local t = { [-2^63] = 'min' }; local f, s = ipairs(t); return f(s, -math.huge) == nil")? == .Bool(true)
+    assert_ok_int("local t = { [2^53] = 'top' }; local f, s = ipairs(t); local k, v = f(s, 2^53 - 1); assert(k == 2^53); assert(v == 'top'); return 1", 1)
+    assert_ok_int("local t = { [-(2^53 - 1)] = 'edge' }; local f, s = ipairs(t); local k, v = f(s, -2^53); assert(k == -(2^53 - 1)); assert(v == 'edge'); return 1", 1)
+    assert_runtime("return table.concat({}, ',', math.huge, math.huge)", "invalid value")
+    assert_runtime("return table.concat({}, ',', ${std.i64.MAX}, ${std.i64.MAX})", "invalid value")
+    assert_ok_bytes("return table.concat({}, ',', math.huge, -math.huge)", "")
+    assert_ok_bytes("local t = {}; local big = 2^53; return table.concat(t, ',', big + 2, big)", "")
+    assert_ok_bytes("return table.concat({[2^63]='x'}, ',', math.huge, math.huge)", "x")
+}
+
+test "cyclic table returns fail with Runtime error while growing tail-call varargs and exponential DAGs hit step and memory limits" {
+    assert_runtime("local t = {}; t[1] = t; return t", "cyclic table")
+    let vararg_src = "local function f(...) return f(1, ...) end; return f(1)"
+    assert_limit(vararg_src, box_limits(50_000, STD_MAX_MEM), MSG_MAX_STEPS)
+    assert_limit(vararg_src, box_limits(STD_MAX_STEPS, 16_384), MSG_MAX_MEM)
+    let dag_src = "local t = {}; for i = 1, 60 do t = { t, t } end; return t"
+    assert_limit(dag_src, Limits { max_steps: 50_000, max_depth: BOX_DEPTH, max_tables: 1_000, max_mem_bytes: STD_MAX_MEM }, MSG_MAX_STEPS)
+    // 61 tables + 60 two-slot arrays (20,368 B) plus the first 60-level spine fit under 32,768 B,
+    // so `return t` reaches `value_to_public` and hits the limit while expanding the shared DAG.
+    let dag_mem = Limits {
+        max_steps: STD_MAX_STEPS,
+        max_depth: BOX_DEPTH,
+        max_tables: 1_000,
+        max_mem_bytes: 32_768,
+    }
+    assert_ok_int("local t = {}; for i = 1, 60 do t = { t, t } end; return 1", 1, dag_mem)
+    assert_limit(dag_src, dag_mem, MSG_MAX_MEM)
+}
+
+test "next and table.maxn charge scan steps while table.sort rejects sparse rawlen and charges scratch memory and steps" {
+    let lim_scan = box_limits(40_000, BOX_MEM_10M)
+    assert_limit("local t = {}; for i = 1, 500 do t[i] = i end; for i = 1, 500 do t[i] = nil end; for i = 1, 100 do next(t) end; return 1", lim_scan, MSG_MAX_STEPS)
+    assert_limit("local t = {}; for i = 1, 500 do t[i] = i end; for i = 1, 500 do t[i] = nil end; for i = 1, 100 do table.maxn(t) end; return 1", lim_scan, MSG_MAX_STEPS)
+    let neg_next = "local t = {}; for i = 1, 500 do t[-i] = i end; "
+    neg_next.push("for i = 1, 500 do t[-i] = nil end; for i = 1, 100 do next(t) end; return 1")
+    let neg_maxn = "local t = {}; for i = 1, 500 do t[-i] = i end; "
+    neg_maxn.push("for i = 1, 500 do t[-i] = nil end; ")
+    neg_maxn.push("for i = 1, 100 do table.maxn(t) end; return 1")
+    assert_limit(neg_next, lim_scan, MSG_MAX_STEPS)
+    assert_limit(neg_maxn, lim_scan, MSG_MAX_STEPS)
+    assert_runtime("local t = {}; local k = 1; for i = 1, 30 do t[k] = 1; k = k * 2 end; table.sort(t); return 1", "array too big")
+    // 200 array slots (6,400 B) + bytecode fit under 12,000 B; scratch charge n * 32 exceeds it.
+    let lim_mem = box_limits(STD_MAX_STEPS, 12_000)
+    assert_ok_int("local t = {}; for i = 1, 200 do t[i] = i end; return #t", 200, lim_mem)
+    assert_limit("local t = {}; for i = 1, 200 do t[i] = i end; table.sort(t); return 1", lim_mem, MSG_MAX_MEM)
+    assert_ok_int("local t = {}; for i = 1, 200 do t[i] = 201 - i end; for i = 1, 30 do table.sort(t) end; return t[1] * 1000 + t[200]", 1_200, box_limits(STD_MAX_STEPS, 28_000))
+    let lim_steps = box_limits(7_000, BOX_MEM_10M)
+    assert_ok_int("local t = {}; for i = 1, 400 do t[i] = i end; return #t", 400, lim_steps)
+    assert_limit("local t = {}; for i = 1, 400 do t[i] = i end; for k = 1, 2 do table.sort(t) end; return 1", lim_steps, MSG_MAX_STEPS)
+}
+
+test "pcall and xpcall never swallow ErrorKind.Limit and hard native re-entry cap holds" {
+    let lim_steps = box_limits(500, BOX_MEM_1M)
+    let step_cases: [str; 3] = [
+        "local ok = pcall(function() while true do end end); return ok",
+        "local ok = xpcall(function() while true do end end, function() return 'saved' end); return ok",
+        "local ok = xpcall(function() error('boom') end, function() while true do end end); return ok",
+    ]
+    assert_limit_cases(step_cases, lim_steps, MSG_MAX_STEPS)
+    assert_limit("local ok = pcall(string.rep, 'x', 10000); return ok", box_limits(1_000_000, 2_048), MSG_MAX_MEM)
+    let vm = Vm.with_limits(lim_steps)?
+    assert_err_kind(try vm.eval("local ok = pcall(function() local x = 7; leak = function() return x end; while true do end end)"), .Limit, MSG_MAX_STEPS)
+    assert vm.eval("return leak()")? == .Num(7.0)
+    assert_limit("local function f(n) local ok, e = pcall(f, n + 1); return e end; return f(0)", LIM_REENTRY, MSG_STACK_OVERFLOW)
+    assert_limit("local t = {}; setmetatable(t, { __call = function(self, n) return pcall(function() return self(n + 1) end) end }); return t(0)", LIM_REENTRY, MSG_STACK_OVERFLOW)
+}
+
+test "compile enforces source size, arity caps, shared lex-parse budget, and name-resolution steps" {
+    for (prefix, atom, suffix, count, sub) in ARITY_SPEC_CASES {
+        assert_err_kind(try compile(make_arity_src(prefix, atom, suffix, count), LIM_ARITY), .Syntax, sub, "arity ${prefix}${count}")
+    }
+    let tiny = box_limits(100_000, 128)
+    let pad_a = std.text.repeat("a", 500)
+    let big = "return '${pad_a}'"
+    assert_err_kind(try compile(big, tiny), .Limit, MSG_MAX_MEM)
+    assert_limit(big, tiny, MSG_MAX_MEM)
+    let big_chunk = compile(big)?
+    let vm = Vm.with_limits(tiny)?
+    assert_err_kind(try vm.run(big_chunk), .Limit, MSG_MAX_MEM)
+    // 8 + 40 * 2 = 88 bytes (83 tokens incl. Eof => 83 * TOKEN_BYTES = 3,984 bytes).
+    let plus40 = std.text.repeat("+1", 40)
+    let src = "return 1${plus40}"
+    assert src.len() == 88
+    let lex_b = Budget { mem_bytes: 0, max_mem_bytes: 4_200, steps: 0, max_steps: 100_000 }
+    let _ = lex_all(src, mut lex_b)?
+    assert lex_b.mem_bytes == 83 * TOKEN_BYTES
+    // 83 tokens + 83 ops (41 PushConst, 40 Add, Return(1), Return(0)) + 1 deduped Num + 1 Proto.
+    let want_mem = 83 * TOKEN_BYTES + 83 * OP_BYTES + CONST_VAL_BYTES + PROTO_BYTES
+    let _ = compile(src, Limits { max_mem_bytes: want_mem })?
+    assert_err_kind(try compile(src, Limits { max_mem_bytes: want_mem - 1 }), .Limit, MSG_MAX_MEM)
+    // Lexer string and identifier pre-checks reserve TOKEN_BYTES before buffering/copying.
+    let sub_tok = Limits { max_mem_bytes: TOKEN_BYTES - 1 }
+    assert_err_kind(try compile("'a", sub_tok), .Limit, MSG_MAX_MEM)
+    assert_err_kind(try compile("[[a", sub_tok), .Limit, MSG_MAX_MEM)
+    let long_id = std.text.repeat("a", 16_384)
+    let hb0 = std.perf.heap_bytes()
+    assert_err_kind(try compile(long_id, Limits { max_mem_bytes: 16_384 + 32, max_steps: 100_000 }), .Limit, MSG_MAX_MEM)
+    let hb1 = std.perf.heap_bytes()
+    assert hb1 >= hb0 && hb1 - hb0 < long_id.len()
+    let qsrc = std.text.with_capacity(2_000)
+    for i in 0..100 { qsrc.push("local v${i}=1;") }
+    qsrc.push("return function() return ")
+    for i in 0..120 {
+        if i > 0 { qsrc.push("+") }
+        qsrc.push("v0")
+    }
+    qsrc.push(" end")
+    assert_err_kind(try compile(qsrc, Limits { max_steps: 2_000, max_mem_bytes: BOX_MEM_1M }), .Limit, MSG_MAX_STEPS)
+}
+
+test "string.gsub, concat, format, print, and set_global enforce memory and format guards" {
+    assert_limit_cases(GSUB_BOMB_CASES, box_limits(1_000_000, 32_768), MSG_MAX_MEM)
+    assert_limit_cases(PREALLOC_MEM_CASES, box_limits(1_000_000, 16_384), MSG_MAX_MEM)
+    let lim_fmt = box_limits(50_000, BOX_MEM_256K)
+    for (src, sub) in FMT_GUARD_CASES { assert_err_kind(try eval(src, lim_fmt), .Runtime, sub, src) }
+    let vm = Vm.with_limits(Limits { max_mem_bytes: 256 })?
+    let big: Vec<u8> = Vec.filled(4_096, 'x')
+    assert_err_kind(try vm.set_global("big", .Str(move big)), .Limit, MSG_MAX_MEM)
+}
+
+test "vararg frames, CallFrame peak, overlapping pcall-unpack, and Vm.call args honor memory budgets" {
+    let lim_va = box_limits(STD_MAX_STEPS, 16_384)
+    assert_ok_int("local function f(...) return 1 end; local s = 0; for i = 1, 5000 do s = s + f(1, 2, 3, 4, 5, 6, 7, 8) end; return s", 5_000, lim_va)
+    assert_ok_int("local function f(...) error('x') end; for i = 1, 1000 do pcall(f, 1, 2, 3, 4, 5, 6, 7, 8) end; return 1", 1, lim_va)
+    assert_limit("local function f() f() end; f()", Limits { max_steps: STD_MAX_STEPS, max_depth: 100_000, max_tables: BOX_TABLES, max_mem_bytes: 2_048 }, MSG_MAX_MEM)
+    // Direct call peaks ~25 KiB; pcall overlaps call_sync and prepend_ok past 30 KiB.
+    let lim_ov = Limits { max_steps: 200_000, max_mem_bytes: 30_000 }
+    assert_ok_int("local function f() return unpack({}, 1, 500) end; f(); return 1", 1, lim_ov)
+    assert_limit("local function f() return unpack({}, 1, 500) end; pcall(f); return 1", lim_ov, MSG_MAX_MEM)
+    let vm = Vm.with_limits(Limits { max_steps: 100_000, max_mem_bytes: 32_768 })?
+    let _ = vm.eval("function f(...) return select('#', ...) end")?
+    let args320: Vec<Value> = Vec.with_capacity(320)
+    for i in 0..320 { args320.push(.Num(i.to_f64())) }
+    let before = vm.state.budget.mem_bytes
+    vm.set_limits(Limits { max_steps: 10, max_mem_bytes: 32_768 })
+    for _ in 0..20 { assert_err_kind(try vm.call("f", args320), .Limit, MSG_MAX_STEPS) }
+    assert vm.state.budget.mem_bytes == before
+    vm.set_limits(Limits { max_steps: 100_000, max_mem_bytes: 32_768 })
+    assert vm.call("f", args320)? == .Num(320.0)
+    // 500 * 16 + 501 * 32 = 24,032 B overlap; fails at 20,000 B, passes at 28,000 B.
+    let vm2 = Vm.with_limits(Limits { max_steps: 100_000, max_mem_bytes: 65_536 })?
+    let _ = vm2.eval("function g() return 1 end")?
+    let args500: Vec<Value> = Vec.with_capacity(500)
+    for i in 0..500 { args500.push(.Num(i.to_f64())) }
+    vm2.set_limits(Limits { max_steps: 100_000, max_mem_bytes: 20_000 })
+    assert_err_kind(try vm2.call("g", args500), .Limit, MSG_MAX_MEM)
+    vm2.set_limits(Limits { max_steps: 100_000, max_mem_bytes: 28_000 })
+    assert vm2.call("g", args500)? == .Num(1.0)
+}
+
+test "open-upvalue scans, chunk load/cache validation, and float formatting meter steps" {
+    let base = std.text.with_capacity(4_000)
+    for i in 0..80 { base.push("local v${i} = ${i}\n") }
+    base.push("local keep = {}\n")
+    for i in 0..80 { base.push("keep[${i + 1}] = function() return v${i} end\n") }
+    let hi = base.clone()
+    hi.push("for i = 1, 200 do local g = function() return v79 end end; return 1")
+    let lo = base
+    lo.push("for i = 1, 200 do local g = function() return v0 end end; return 1")
+    let lim_uv = Limits { max_steps: 12_000, max_mem_bytes: 2_000_000 }
+    assert_ok_int(hi, 1, lim_uv)
+    assert_limit(lo, lim_uv, MSG_MAX_STEPS)
+    let lim_ok = Limits { max_steps: 100_000, max_mem_bytes: BOX_MEM_1M }
+    let lim_tiny = Limits { max_steps: 20, max_mem_bytes: BOX_MEM_1M }
+    let plus200 = std.text.repeat("+1", 200)
+    let chunk = compile("return 1${plus200}", lim_ok)?
+    let vm = Vm.with_limits(lim_ok)?
+    vm.set_limits(lim_tiny)
+    assert_err_kind(try vm.run(chunk), .Limit, MSG_MAX_STEPS)
+    vm.set_limits(lim_ok)
+    assert vm.run(chunk)? == .Num(201.0)
+    vm.set_limits(lim_tiny)
+    assert_err_kind(try vm.run(chunk), .Limit, MSG_MAX_STEPS)
+    assert_ok_int("for i = 1, 100 do string.format('%.0e', 1.0) end; return 1", 1, LIM_FLOAT_STEPS)
+    assert_ok_int("for i = 1, 100 do tostring(1.0) end; return 1", 1, LIM_FLOAT_STEPS)
+    let heavy: [str; 4] = [
+        "for i = 1, 100 do string.format('%.0e', 5e-324) end; return 1",
+        "for i = 1, 100 do string.format('%.0e', 1e308) end; return 1",
+        "for i = 1, 100 do tostring(5e-324) end; return 1",
+        "for i = 1, 100 do local _ = 5e-324 .. '' end; return 1",
+    ]
+    assert_limit_cases(heavy, LIM_FLOAT_STEPS, MSG_MAX_STEPS)
+}
+
+test "pcall preserves huge error payloads without copying and uncaught UTF-8 errors truncate safely" {
+    // Pin the documented 4 KiB uncaught-error cap (pkg/lua/README.md) independently of derived boundaries.
+    assert MAX_ERR_BYTES == 4_096
+    let lim = box_limits(500_000, BOX_MEM_256K)
+    assert_ok_int(r#"local big = string.rep('\255', 100000); for i = 1, 200 do local ok, e = pcall(error, big); assert(not ok and #e == 100000); local ok2, e2 = pcall(assert, false, big); assert(not ok2 and #e2 == 100000) end; return 1"#, 1, lim)
+    match try eval("error(string.rep('a', ${ERR_TRUNC_PREFIX}) .. '\\195\\169')", lim) {
+        .Err(Error { kind, message }) => {
+            assert kind == .Runtime
+            assert message.len() == ERR_TRUNC_PREFIX
+            assert !message.contains(UTF8_REPLACEMENT)
+        },
+        .Ok(_) => std.r#test.fail_msg("expected Runtime error for multibyte payload"),
+    }
+    match try eval(r#"error(string.rep('\255', 100000))"#, lim) {
+        .Err(Error { kind, message }) => {
+            assert kind == .Runtime
+            let rlen = UTF8_REPLACEMENT.len()
+            assert message.len() == (MAX_ERR_BYTES / rlen) * rlen
+        },
+        .Ok(_) => std.r#test.fail_msg("expected Runtime error for invalid UTF-8 payload"),
+    }
+}
+
+test "GC compacts dead arenas and prototypes while interned strings stay deduplicated and bounded" {
+    let vm = Vm.with_limits(Limits { max_steps: 100_000, max_depth: BOX_DEPTH, max_tables: 64, max_mem_bytes: 65_536 })?
+    let gsrc = "local ktbl = {}; local map = {}; map[ktbl] = 'ok'; function mk(v) local t = {1, 2, 3, v}; "
+    gsrc.push("local f = function() return t[1] end; map['tmp'] = v; map['tmp'] = nil; ")
+    gsrc.push("assert(map[ktbl] == 'ok'); assert(('hi'):upper() == 'HI'); return t[4] .. ':' .. f() end")
+    let _ = vm.eval(gsrc)?
+    vm.collect()
+    let (base_t, base_c, base_u) = (vm.state.tables.len(), vm.state.closures.len(), vm.state.upvals.len())
+    let (base_s, base_p, base_m) = (vm.state.strings.len(), vm.state.protos.len(), vm.state.budget.mem_bytes)
+    for _ in 0..500 {
+        assert vm.call("mk", [Value.from_str("hello")])? == Value.from_str("hello:1")
+        vm.collect()
+    }
+    assert vm.state.tables.len() == base_t
+    assert vm.state.closures.len() == base_c
+    assert vm.state.upvals.len() == base_u
+    assert vm.state.strings.len() == base_s
+    assert vm.state.protos.len() == base_p
+    assert vm.state.budget.mem_bytes == base_m
+
+    let vm_s = Vm.with_limits(box_limits(200_000, BOX_MEM_256K))?
+    assert vm_s.eval("local s = string.rep('a', 100000); local t = {}; for i = 1, 1000 do t[i] = s end; return #t + #t[500]")? == .Num(101_000.0)
+    assert_limit("local t = {}; for i = 1, 500 do t[i] = 'unique_' .. i .. '_' .. string.rep('x', 20) end", box_limits(200_000, 4_096), MSG_MAX_MEM)
+
+    let vm_p = Vm.new()?
+    let chunk = compile("local x = 1; return x + 2")?
+    let _ = vm_p.run(chunk)?
+    let p_after = vm_p.state.protos.len()
+    let m_after = vm_p.state.budget.mem_bytes
+    for _ in 0..20 { assert vm_p.run(chunk)? == .Num(3.0) }
+    assert vm_p.state.protos.len() == p_after
+    assert vm_p.state.budget.mem_bytes <= m_after + 20 * 32
+    for i in 0..10 { let _ = vm_p.eval("local function f() return $i end; return f()")? }
+    vm_p.collect()
+    assert vm_p.state.protos.len() == 0
+    let _ = vm_p.eval("function outer(a) return function(b) return a + b end end")?
+    vm_p.collect()
+    assert vm_p.state.protos.len() == 2
+    assert vm_p.eval("return outer(40)(2)")? == .Num(42.0)
+}
+
+test "keyed-hash probes charge steps, GC rekeying preserves lookups, and SipHash keys stay isolated" {
+    let (state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tid = new_table(mut state)?
+    let keys: Vec<i64> = []
+    let cand: i64 = -1
+    while keys.len() < 5 {
+        let k: Key = .Num(num_key_bits(cand.to_f64()))
+        if (hash_key(state.hash_key, k) & (INITIAL_BUCKETS - 1)) == 0 { keys.push(cand) }
+        cand -= 1
+    }
+    for k in keys { table_rawset_int(mut state, tid, k, .Num((k * 10).to_f64()))? }
+    assert state.tables[tid.to_u64()].buckets.len() == INITIAL_BUCKETS
+    state.budget.steps = 0
+    assert table_rawget_int(mut state, tid, keys[0])? is .Num(_)
+    assert state.budget.steps == 1
+    state.budget.steps = 0
+    assert table_rawget_int(mut state, tid, keys[4])? is .Num(_)
+    assert state.budget.steps == 5
+    let saved_limit = state.budget.max_steps
+    state.budget.steps = 0
+    state.budget.max_steps = 2
+    assert_lua_limit(try table_rawget_int(mut state, tid, keys[4]))
+    state.budget.max_steps = saved_limit
+    state.budget.steps = 0
+
+    let pad: u64 = 0
+    while min_buckets(state.strings.len() + 8) != state.str_buckets.len() {
+        let _ = intern_bytes(mut state, "pad_${pad}")?
+        pad += 1
+    }
+    let scap = state.str_buckets.len()
+    let smask = scap - 1
+    let skeys: Vec<str> = []
+    let scand: u64 = 0
+    while skeys.len() < 4 {
+        let name = "k_${scand}"
+        let h = state.hash_key.hash13(name)
+        if (h & smask) == 0 && find_string(mut state, name)? is .None { skeys.push(move name) }
+        scand += 1
+    }
+    for name in skeys { let _ = intern_bytes(mut state, name)? }
+    assert state.str_buckets.len() == scap
+    state.budget.steps = 0
+    assert find_string(mut state, skeys[3])? is .Some(_)
+    assert state.budget.steps >= 4
+    state.budget.steps = 0
+    state.budget.max_steps = 2
+    assert_lua_limit(try find_string(mut state, skeys[3]))
+    state.budget.max_steps = saved_limit
+
+    let g = state.globals
+    table_rawset_str(mut state, g, "probe_tbl", .Table(tid))?
+    let epoch_before = state.gc_epoch
+    run_gc(mut state)
+    assert state.gc_epoch > epoch_before
+    let g_after = state.globals
+    let .Table(tid_after) = table_rawget_str(mut state, g_after, "probe_tbl")? else {
+        std.r#test.fail_msg("expected probe_tbl after GC")
+        return
+    }
+    for k in keys {
+        let .Num(nv) = table_rawget_int(mut state, tid_after, k)? else {
+            std.r#test.fail_msg("expected num for key ${k}")
+            return
+        }
+        assert nv == (k * 10).to_f64()
+    }
+
+    let k1 = sip_key_from_words(SIP_KEY_A0, SIP_KEY_A1)
+    let k2 = sip_key_from_words(SIP_KEY_B0, SIP_KEY_B1)
+    let (s1, _, _) = create_vm(Limits.standard(), k1)?
+    let (s2, _, _) = create_vm(Limits.standard(), k2)?
+    assert s1.hash_key.hash13("probe") != s2.hash_key.hash13("probe")
+    run_gc(mut s1)
+    run_gc(mut s2)
+    assert s1.gc_epoch == 2
+    assert s2.gc_epoch == 2
+    assert s1.hash_key.hash13("probe") != s2.hash_key.hash13("probe")
+    let vm = Vm.with_hash_key(k1, Limits { max_steps: 100_000 })?
+    assert vm.eval("local t = {a = 1, b = 2}; return t.a + t.b")? == .Num(3.0)
+    vm.collect()
+    assert vm.eval("return 'ok'")? == Value.from_str("ok")
+}
+
+test "rehash bucket growth stays charged on limit, string rehash scans bytes, and tombstones compact" {
+    let (ts, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tid = new_table(mut ts)?
+    populate_hash_table(mut ts, tid, 1, 7)?
+    assert ts.tables[tid.to_u64()].buckets.len() == INITIAL_BUCKETS
+    let mem_before_t = ts.budget.mem_bytes
+    let (twin, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tid2 = new_table(mut twin)?
+    populate_hash_table(mut twin, tid2, 1, 7)?
+    twin.budget.steps = 0
+    table_rawset_int(mut twin, tid2, -8, .Num(8.0))?
+    let need_t = twin.budget.steps
+    assert need_t >= 1
+    ts.budget.steps = 0
+    ts.budget.max_steps = need_t - 1
+    assert_lua_limit(try table_rawset_int(mut ts, tid, -8, .Num(8.0)))
+    assert ts.tables[tid.to_u64()].buckets.len() == 32
+    assert ts.tables[tid.to_u64()].entries.len() == 7
+    assert ts.budget.mem_bytes == mem_before_t + INITIAL_BUCKETS * BUCKET_BYTES
+
+    let (ss, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let (stwin, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    advance_strings_to_rehash(mut ss, mut stwin, "sp")?
+    let old_scap = ss.str_buckets.len()
+    let mem_before_s = ss.budget.mem_bytes
+    stwin.budget.steps = 0
+    let _ = intern_bytes(mut stwin, "trigger_rehash")?
+    let need_s = stwin.budget.steps
+    let new_scap = stwin.str_buckets.len()
+    assert new_scap > old_scap
+    assert need_s >= 1
+    ss.budget.steps = 0
+    ss.budget.max_steps = need_s - 1
+    assert_lua_limit(try intern_bytes(mut ss, "trigger_rehash"))
+    assert ss.str_buckets.len() == new_scap
+    assert ss.strings.len() == stwin.strings.len() - 1
+    assert ss.budget.mem_bytes == mem_before_s + (new_scap - old_scap) * BUCKET_BYTES
+
+    let (sc, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let (sb, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let _ = intern_bytes(mut sc, "z")?
+    let big: Vec<u8> = Vec.filled(65_536, 'z')
+    let _ = intern_vec(mut sb, move big)?
+    advance_strings_to_rehash(mut sc, mut sb, "r")?
+    assert sc.strings.len() == sb.strings.len()
+    assert sc.str_buckets.len() == sb.str_buckets.len()
+    let old_buckets = sc.str_buckets.len()
+    let rehash_steps: u64 = 500
+    sc.budget.steps = 0
+    sc.budget.max_steps = rehash_steps
+    let _ = intern_bytes(mut sc, "grow_now")?
+    assert sc.str_buckets.len() > old_buckets
+    sb.budget.steps = 0
+    sb.budget.max_steps = rehash_steps
+    assert_lua_limit(try intern_bytes(mut sb, "grow_now"))
+
+    assert_ok_int("local q = {}; for i = 1, 5000 do q[i] = i; q[i] = nil end; return 1", 1, Limits { max_steps: 5_000_000, max_mem_bytes: 8_192 })
+
+    let (sk, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tk = new_table(mut sk)?
+    populate_hash_table(mut sk, tk, 1, 2_047)?
+    assert sk.tables[tk.to_u64()].buckets.len() == 4_096
+    clear_hash_range(mut sk, tk, 1, 100)?
+    let mem_before_keep = sk.budget.mem_bytes
+    table_rawset_int(mut sk, tk, -9_999, .Num(1.0))?
+    assert sk.tables[tk.to_u64()].entries.len() == 2_048
+    assert sk.tables[tk.to_u64()].buckets.len() == 8_192
+    assert sk.budget.mem_bytes == mem_before_keep + 4_096 * BUCKET_BYTES + TABLE_ENTRY_BYTES
+
+    let (sd, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let td = new_table(mut sd)?
+    populate_hash_table(mut sd, td, 1, 2_047)?
+    clear_hash_range(mut sd, td, 2, 2_047)?
+    assert sd.tables[td.to_u64()].entries.cap() >= 2_047
+    sd.budget.max_mem_bytes = sd.budget.mem_bytes
+    table_rawset_int(mut sd, td, -2_048, .Num(2.0))?
+    assert sd.tables[td.to_u64()].entries.len() == 2
+    assert sd.tables[td.to_u64()].entries.cap() <= 8
+    assert sd.tables[td.to_u64()].buckets.len() == INITIAL_BUCKETS
+}
+
+test "find_string and value_to_public enforce byte-step, cycle-scan, and entry-capacity budgets" {
+    let (state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let saved_steps = state.budget.max_steps
+    let saved_mem_limit = state.budget.max_mem_bytes
+
+    // 1. table_rawget_str charges hash-length byte-steps inside find_string (miss + tight limit).
+    let long_miss = std.text.repeat("x", 4_096)
+    let g = state.globals
+    state.budget.steps = 0
+    assert table_rawget_str(mut state, g, long_miss)? is .Nil
+    assert state.budget.steps >= 1 + 4_096 / STEP_BYTES_STRIDE
+    state.budget.steps = 0
+    state.budget.max_steps = 10
+    assert_lua_limit(try table_rawget_str(mut state, g, long_miss))
+    state.budget.max_steps = saved_steps
+
+    // 2. Colliding equal-length strings in find_string charge per-probe byte-comparison steps.
+    let pad: u64 = 0
+    while min_buckets(state.strings.len() + 6) != state.str_buckets.len() {
+        let _ = intern_bytes(mut state, "lpad_${pad}")?
+        pad += 1
+    }
+    let scap = state.str_buckets.len()
+    let smask = scap - 1
+    let prefix = std.text.repeat("p", 4_096)
+    let target_len: u64 = 4_096 + 4
+    let cmp_steps = target_len / STEP_BYTES_STRIDE
+    let ckeys: Vec<Vec<u8>> = []
+    let cand: u64 = 0
+    while ckeys.len() < 2 {
+        let buf = std.bytes.Bytes.with_capacity(target_len)
+        buf.push_str(prefix)
+        buf.push_u32_le(cand.to_u32())
+        let v = buf.into_vec()
+        if (state.hash_key.hash13(v) & smask) == 0 { ckeys.push(move v) }
+        cand += 1
+    }
+    for key in ckeys { let _ = intern_bytes(mut state, key)? }
+    assert state.str_buckets.len() == scap
+    // Hash (1 + cmp_steps) + 2 equal-length probes (2 * (1 + cmp_steps)).
+    state.budget.steps = 0
+    assert find_string(mut state, ckeys[1])? is .Some(_)
+    assert state.budget.steps >= (1 + cmp_steps) * 3
+    state.budget.steps = 0
+    state.budget.max_steps = (1 + cmp_steps) * 2 - 1
+    assert_lua_limit(try find_string(mut state, ckeys[1]))
+    state.budget.max_steps = saved_steps
+
+    // 3. Initial insertion into an empty string table (cap == 0) charges insertion byte steps
+    // before growing buckets or copying the payload; if byte and bucket-fill steps pass and the slot probe fails,
+    // committed bucket growth is retained while payload bytes are refunded without copying.
+    let (empty, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    empty.strings = []
+    empty.str_buckets = []
+    empty.budget.mem_bytes = 0
+    empty.budget.steps = 0
+    empty.budget.max_steps = 4_096 / STEP_BYTES_STRIDE
+    let heap_before_byte_fail = std.perf.heap_bytes()
+    assert_lua_limit(try intern_bytes(mut empty, long_miss))
+    let heap_after_byte_fail = std.perf.heap_bytes()
+    assert empty.strings.is_empty()
+    assert empty.str_buckets.is_empty()
+    assert empty.budget.mem_bytes == 0
+    assert heap_after_byte_fail >= heap_before_byte_fail && heap_after_byte_fail - heap_before_byte_fail < long_miss.len()
+
+    let initial_fill_steps = 1 + INITIAL_BUCKETS * BUCKET_BYTES / STEP_BYTES_STRIDE
+    empty.budget.steps = 0
+    empty.budget.max_steps = 1 + 4_096 / STEP_BYTES_STRIDE + initial_fill_steps
+    let heap_before_probe_fail = std.perf.heap_bytes()
+    assert_lua_limit(try intern_bytes(mut empty, long_miss))
+    let heap_after_probe_fail = std.perf.heap_bytes()
+    assert empty.strings.is_empty()
+    assert !empty.str_buckets.is_empty()
+    assert empty.budget.mem_bytes == empty.str_buckets.len() * BUCKET_BYTES
+    assert heap_after_probe_fail >= heap_before_probe_fail && heap_after_probe_fail - heap_before_probe_fail < long_miss.len()
+
+    // 4. value_to_public reserves Vec<Entry> capacity (live * 64) before recursing without
+    // double-counting 32 bytes per entry. Two outer entries ensure the failed call stops with
+    // only root + outer capacity charged (before recursing into or allocating inner entries).
+    let inner = new_table(mut state)?
+    let outer = new_table(mut state)?
+    populate_seq_table(mut state, inner, 1, 10)?
+    table_rawset_int(mut state, outer, 1, .Table(inner))?
+    table_rawset_int(mut state, outer, 2, .Num(2.0))?
+    let base_mem = state.budget.mem_bytes
+    let outer_mem = base_mem + 32 + 2 * 64
+    let exact_mem = outer_mem + 10 * 64
+    state.budget.max_mem_bytes = exact_mem - 1
+    let vis_tight: Vec<u32> = []
+    assert_lua_limit(try value_to_public(mut state, .Table(outer), 0, mut vis_tight))
+    assert state.budget.mem_bytes == outer_mem
+    state.budget.mem_bytes = base_mem
+    state.budget.max_mem_bytes = exact_mem
+    let vis_ok: Vec<u32> = []
+    assert value_to_public(mut state, .Table(outer), 0, mut vis_ok)? is .Table(_)
+    state.budget.mem_bytes = base_mem
+    state.budget.max_mem_bytes = saved_mem_limit
+
+    // 5. value_to_public charges linear ancestor cycle-scan steps (visiting.len()).
+    let chain = new_table(mut state)?
+    for _ in 0..19 {
+        let parent = new_table(mut state)?
+        table_rawset_int(mut state, parent, 1, .Table(chain))?
+        chain = parent
+    }
+    state.budget.steps = 0
+    let vis_chain: Vec<u32> = []
+    assert value_to_public(mut state, .Table(chain), 0, mut vis_chain)? is .Table(_)
+    assert state.budget.steps >= 19 * 20 / 2
+}
+
+// Seeded differential and fuzz tests
+test "seeded scalar lexer, pattern, and numeric helpers match independent specifications" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let init_edges: [i64; 7] = [std.i64.MIN, -1_000_005, -1, 0, 1, 1_000_005, std.i64.MAX]
+    let len_edges: [u64; 4] = [0, 1, 7, 1_000_000]
+    for ln in len_edges {
+        for iv in init_edges { assert normalize_find_init(ln, iv) == ref_clamp_init(ln, iv) }
+    }
+    for _ in 0..80 {
+        let ln = t.uint_span(0, 1_000_000)
+        let iv = t.int_span(-1_500_000, 1_500_000)
+        assert normalize_find_init(ln, iv) == ref_clamp_init(ln, iv)
+    }
+
+    let (sep_hits, sep_misses): (u64, u64) = (0, 0)
+    let delims: [u8; 2] = ['[', ']']
+    let sep_buf = std.bytes.Bytes.with_capacity(16)
+    for trial in 0..60 {
+        if trial > 0 { sep_buf.clear() }
+        let di = t.pick(2)
+        let delim = delims[di]
+        let pfx_len = t.uint_span(0, 4)
+        let lvl = t.uint_span(0, 6)
+        let closed = if trial == 0 { true } else if trial == 1 { false } else { t.bool() }
+        for _ in 0..pfx_len { sep_buf.push_byte('x') }
+        sep_buf.push_byte(delim)
+        for _ in 0..lvl { sep_buf.push_byte('=') }
+        if closed {
+            sep_buf.push_byte(delim)
+            sep_buf.push_byte('z')
+            assert long_separator(sep_buf.view_of(), pfx_len, delim) == .Some((lvl, pfx_len + lvl + 2))
+            sep_hits += 1
+        } else {
+            sep_buf.push_byte(if delim == '[' { ']' } else { '[' })
+            assert long_separator(sep_buf.view_of(), pfx_len, delim) is .None
+            sep_misses += 1
+        }
+        assert long_separator(sep_buf.view_of(), sep_buf.len(), delim) is .None
+    }
+    assert sep_hits > 0
+    assert sep_misses > 0
+
+    let (pat_hits, pat_misses): (u64, u64) = (0, 0)
+    for trial in 0..80 {
+        let pat: Vec<u8> = if trial == 0 {
+            [')', ']', 'a', 'b']
+        } else if trial == 1 {
+            ['%']
+        } else {
+            let ln = t.uint_span(0, 12)
+            seed_from_alphabet(mut t, ln, STRING_SEED_ALPHABET)
+        }
+        let want = false
+        for b in pat { if std.bytes.find_byte_opt(LUA_PAT_SPECIALS, b) is .Some(_) { want = true } }
+        let got = has_pattern_specials(pat)
+        assert got == want
+        if got { pat_hits += 1 } else { pat_misses += 1 }
+    }
+    assert pat_hits > 0
+    assert pat_misses > 0
+
+    let bkt_edges: [u64; 8] = [0, 1, 7, 8, 15, MAX_BUCKETS / 2 - 1, MAX_BUCKETS / 2, std.u64.MAX]
+    for c in bkt_edges { assert_min_buckets_spec(c) }
+    for _ in 0..80 {
+        let c1 = t.uint_span(0, MAX_BUCKETS)
+        let c2 = t.uint_span(0, MAX_BUCKETS)
+        let lo = std.num.min(c1, c2)
+        let hi = std.num.max(c1, c2)
+        assert_min_buckets_spec(lo)
+        assert_min_buckets_spec(hi)
+        assert min_buckets(lo) <= min_buckets(hi)
+    }
+
+    assert num_key_bits(0.0) == 0
+    assert num_key_bits(-0.0) == 0
+    let qnan = std.f64.from_bits(QNAN_PAYLOAD_BITS)
+    assert num_key_bits(qnan) == QNAN_PAYLOAD_BITS
+    for _ in 0..40 {
+        let bits = t.uint_span(0, std.u64.MAX)
+        let x = std.f64.from_bits(bits)
+        assert num_key_bits(x) == (if bits == 0 || bits == std.f64.SIGN { 0 } else { bits })
+    }
+}
+
+test "seeded math_frexp, math_ldexp, math_fmod, and BitOp match independent arithmetic laws" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let f_edges: [f64; 9] = [0.0, -0.0, 5e-324, std.f64.MIN_POSITIVE, -1.5, std.f64.MAX, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    let (nans, subnormals, normals): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..64 {
+        let x = if i < f_edges.len() { f_edges[i] } else { std.f64.from_bits(t.uint_span(0, std.u64.MAX)) }
+        let (m, e) = math_frexp(x)
+        if std.f64.is_nan(x) {
+            assert std.f64.is_nan(m)
+            assert e == 0.0
+            assert std.f64.is_nan(math_ldexp(x, 0))
+            nans += 1
+        } else if x == 0.0 || !std.f64.is_finite(x) {
+            assert m.to_bits() == x.to_bits()
+            assert e == 0.0
+            assert math_ldexp(x, 0).to_bits() == x.to_bits()
+        } else {
+            let am = std.f64.abs(m)
+            assert am >= 0.5
+            assert am < 1.0
+            assert std.f64.trunc(e) == e
+            assert (m.to_bits() & std.f64.SIGN) == (x.to_bits() & std.f64.SIGN)
+            assert math_ldexp(m, e.to_i64()).to_bits() == x.to_bits()
+            if std.f64.abs(x) < std.f64.MIN_POSITIVE { subnormals += 1 } else { normals += 1 }
+        }
+    }
+    assert nans > 0
+    assert subnormals > 0
+    assert normals > 0
+    assert math_ldexp(1.0, 2_000) == std.f64.INFINITY
+    assert math_ldexp(1.0, -2_000) == 0.0
+
+    let fmod_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 1_000_000 }
+    for _ in 0..40 {
+        let ix = t.int_span(-50_000, 50_000)
+        let iy_raw = t.int_span(-500, 500)
+        let iy = if iy_raw == 0 { 1 } else { iy_raw }
+        let r = math_fmod(mut fmod_budget, ix.to_f64(), iy.to_f64())?
+        assert r == (ix % iy).to_f64()
+        if ix != 0 { assert (r.to_bits() & std.f64.SIGN) == (ix.to_f64().to_bits() & std.f64.SIGN) }
+    }
+    for _ in 0..24 {
+        let bx = t.uint_span(0, std.u64.MAX)
+        let by = t.uint_span(0, std.u64.MAX)
+        let x = std.f64.from_bits(bx)
+        let y = std.f64.from_bits(by)
+        let r = math_fmod(mut fmod_budget, x, y)?
+        if y == 0.0 || !std.f64.is_finite(x) || std.f64.is_nan(y) {
+            assert std.f64.is_nan(r)
+        } else if std.f64.is_infinite(y) {
+            assert r.to_bits() == bx
+        } else {
+            assert std.f64.is_finite(r)
+            assert std.f64.abs(r) < std.f64.abs(y)
+            assert (r.to_bits() & std.f64.SIGN) == (bx & std.f64.SIGN)
+        }
+    }
+    assert std.f64.is_nan(math_fmod(mut fmod_budget, 1.0, 0.0)?)
+    assert std.f64.is_nan(math_fmod(mut fmod_budget, std.f64.INFINITY, 2.0)?)
+    assert std.f64.is_nan(math_fmod(mut fmod_budget, 1.0, std.f64.NAN)?)
+    assert math_fmod(mut fmod_budget, -3.5, std.f64.INFINITY)?.to_bits() == (-3.5f64).to_bits()
+    assert math_fmod(mut fmod_budget, -0.0, 3.0)?.to_bits() == (-0.0f64).to_bits()
+
+    let small_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 1 }
+    assert math_fmod(mut small_budget, 10.0, 3.0)? == 1.0
+    assert small_budget.steps == 1
+    let tight_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 10 }
+    assert_lua_limit(try math_fmod(mut tight_budget, 1e308, 5e-324))
+    let fmod_vm = Vm.new()?
+    let small_chunk = compile("return math.fmod(10, 3)")?
+    let wide_chunk = compile("return math.fmod(1e308, 5e-324)")?
+    assert fmod_vm.run(small_chunk)? == .Num(1.0)
+    let small_steps = fmod_vm.state.budget.steps
+    fmod_vm.set_limits(Limits { max_steps: small_steps + 5, max_mem_bytes: BOX_MEM_1M })
+    assert fmod_vm.run(small_chunk)? == .Num(1.0)
+    assert_err_kind(try fmod_vm.run(wide_chunk), .Limit, MSG_MAX_STEPS)
+
+    let vm = Vm.new()?
+    let bit_chunk = compile("return bit.band(a,b), bit.bor(a,b), bit.bxor(a,b), bit.bnot(a), bit.rol(a,s), bit.ror(a,s), bit.tobit(a), bit.lshift(a,s), bit.rshift(a,s), bit.arshift(a,s)")?
+    let u32_edges: [u32; 5] = [0, 1, 0x7fff_ffff, SIGN_BIT_U32, std.u32.MAX]
+    for i in 0..32 {
+        let a = if i < u32_edges.len() { u32_edges[i] } else { t.uint_span(0, std.u32.MAX_U64).to_u32() }
+        let b = t.uint_span(0, std.u32.MAX_U64).to_u32()
+        let s: u32 = if i == 0 { 0 } else if i == 1 { 32 } else { t.uint_span(0, 64).to_u32() }
+        assert bit_lshift(a, s) == ref_lshift(a, s)
+        assert bit_rshift(a, s) == ref_rshift(a, s)
+        assert bit_arshift(a, s) == ref_arshift(a, s)
+        vm.set_global("a", Value.from_i64(a.to_u64().to_i64()))?
+        vm.set_global("b", Value.from_i64(b.to_u64().to_i64()))?
+        vm.set_global("s", Value.from_i64(s.to_u64().to_i64()))?
+        let out = vm.run_all(bit_chunk)?
+        assert out.len() == 10
+        assert out[0] == .Num((a & b).to_i32().to_i64().to_f64())
+        assert out[1] == .Num((a | b).to_i32().to_i64().to_f64())
+        assert out[2] == .Num((a ^ b).to_i32().to_i64().to_f64())
+        assert out[3] == .Num((a ^ std.u32.MAX).to_i32().to_i64().to_f64())
+        assert out[4] == .Num(ref_rol(a, s).to_i32().to_i64().to_f64())
+        assert out[5] == .Num(ref_ror(a, s).to_i32().to_i64().to_f64())
+        assert out[6] == .Num(a.to_i32().to_i64().to_f64())
+        assert out[7] == .Num(ref_lshift(a, s).to_i32().to_i64().to_f64())
+        assert out[8] == .Num(ref_rshift(a, s).to_i32().to_i64().to_f64())
+        assert out[9] == .Num(ref_arshift(a, s).to_i64().to_f64())
+    }
+}
+
+test "seeded tonumber radix conversion, integer formatting, and %q quoting round-trip cleanly" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let vm = Vm.new()?
+    let _ = vm.eval("function fmt_q(s) return string.format('%q', s) end\nfunction to_num(s, b) return tonumber(s, b) end\nfunction fmt_int(f, x) return string.format(f, x) end\nfunction to_str(x) return tostring(x) end")?
+    // Lua 5.1 specifies unsigned integers for bases other than 10; keep negatives to base 10.
+    let uint_edges: [i64; 3] = [0, 1, EXP52_MAX_I64]
+    for base in 2..=36 {
+        let idx = base - 2
+        let n = if base == 10 {
+            t.int_span(-1_000_000_000_000, 1_000_000_000_000)
+        } else if idx < uint_edges.len() {
+            uint_edges[idx]
+        } else {
+            t.uint_span(0, 1_000_000_000_000).to_i64()
+        }
+        let digits = std.bigint.BigInt.from_i64(n).to_str_radix(base.to_u32())
+        let use_upper = if base == 16 { false } else if base == 36 { true } else { t.bool() }
+        let text = if use_upper { std.text.ascii_upper_str(digits) } else { digits }
+        assert vm.call("to_num", [Value.from_str(text), Value.from_i64(base.to_i64())])? == .Num(n.to_f64())
+    }
+    let neg_base10: [i64; 2] = [-1, -EXP52_MAX_I64]
+    for n in neg_base10 {
+        let digits = std.bigint.BigInt.from_i64(n).to_str_radix(10)
+        assert vm.call("to_num", [Value.from_str(digits), Value.from_i64(10)])? == .Num(n.to_f64())
+    }
+    for _ in 0..16 {
+        let n = t.int_span(-1_000_000_000, 1_000_000_000)
+        let ts = vm.call("to_str", [Value.from_i64(n)])?
+        assert vm.call("to_num", [move ts])? == .Num(n.to_f64())
+        let fd = vm.call("fmt_int", [Value.from_str("%d"), Value.from_i64(n)])?
+        assert vm.call("to_num", [move fd])? == .Num(n.to_f64())
+        let u = t.uint_span(0, 1_000_000_000).to_i64()
+        let fx = vm.call("fmt_int", [Value.from_str("%x"), Value.from_i64(u)])?
+        assert vm.call("to_num", [move fx, Value.from_i64(16)])? == .Num(u.to_f64())
+        let fux = vm.call("fmt_int", [Value.from_str("%X"), Value.from_i64(u)])?
+        assert vm.call("to_num", [move fux, Value.from_i64(16)])? == .Num(u.to_f64())
+        let fo = vm.call("fmt_int", [Value.from_str("%o"), Value.from_i64(u)])?
+        assert vm.call("to_num", [move fo, Value.from_i64(8)])? == .Num(u.to_f64())
+    }
+    let (saw_nul, saw_high, saw_nl): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..26 {
+        let raw = if i < 6 { fixed_quote_payload(i) } else {
+            let ln = t.uint_span(0, 24)
+            seed_from_alphabet(mut t, ln, QUOTE_SEED_ALPHABET)
+        }
+        if std.bytes.find_byte_opt(raw, 0x00) is .Some(_) { saw_nul += 1 }
+        if std.bytes.find_byte_opt(raw, 0xff) is .Some(_) { saw_high += 1 }
+        if std.bytes.find_byte_opt(raw, '\n') is .Some(_) { saw_nl += 1 }
+        let .Str(quoted) = vm.call("fmt_q", [.Str(raw.clone())])? else {
+            std.r#test.fail_msg("expected quoted string from %q")
+            return
+        }
+        let chunk_buf = build_return_chunk(quoted)
+        let res = if i < 2 { try eval(chunk_buf.view_of()) } else { try vm.eval(chunk_buf.view_of()) }
+        assert_bytes(res, raw, "%q trial ${i}")
+    }
+    assert saw_nul > 0
+    assert saw_high > 0
+    assert saw_nl > 0
+}
+
+test "seeded table insert, remove, concat, sort, and length match reference array model" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let vm = Vm.new()?
+    let setup = "tbl = {}\nfunction reset() tbl = {} end\nfunction ins_end(v) table.insert(tbl, v) end\n"
+    setup.push("function ins_at(p, v) table.insert(tbl, p, v) end\nfunction rem_end() return table.remove(tbl) end\n")
+    setup.push("function rem_at(p) return table.remove(tbl, p) end\nfunction cat(sep, i, j) return table.concat(tbl, sep, i, j) end\n")
+    setup.push("function len_of() return #tbl end\nfunction sort_tbl() table.sort(tbl) end")
+    let _ = vm.eval(setup)?
+    let (ins_count, rem_count): (u64, u64) = (0, 0)
+    for trial in 0..6 {
+        let _ = vm.call("reset", [])?
+        let model: Vec<i64> = []
+        for step in 0..12 {
+            let op = if trial == 0 && step == 0 { 0 } else if trial == 0 && step == 1 { 2 } else { t.pick(4) }
+            if op == 0 || (op == 2 && model.is_empty()) {
+                let v = t.int_span(-50, 50)
+                let _ = vm.call("ins_end", [Value.from_i64(v)])?
+                model.push(v)
+                ins_count += 1
+            } else if op == 1 {
+                let at = t.uint_span(0, model.len())
+                let v = t.int_span(-50, 50)
+                let _ = vm.call("ins_at", [Value.from_i64((at + 1).to_i64()), Value.from_i64(v)])?
+                model.insert(at, v)?
+                ins_count += 1
+            } else if op == 2 {
+                assert vm.call("rem_end", [])? == .Num(model.pop()?.to_f64())
+                rem_count += 1
+            } else if !model.is_empty() {
+                let at = t.pick(model.len())
+                let got = vm.call("rem_at", [Value.from_i64((at + 1).to_i64())])?
+                assert got == .Num(model.remove(at)?.to_f64())
+                rem_count += 1
+            } else {
+                assert vm.call("rem_end", [])? == .Nil
+            }
+            assert vm.call("len_of", [])? == .Num(model.len().to_f64())
+        }
+        let n_i = model.len().to_i64()
+        assert_bytes(try vm.call("cat", [Value.from_str(","), Value.from_i64(1), Value.from_i64(n_i)]), join_i64(model, ","), "table.concat")
+        assert_bytes(try vm.call("cat", [Value.from_str(":"), Value.from_i64(n_i + 2), Value.from_i64(n_i)]), "", "table.concat empty")
+        let _ = vm.call("sort_tbl", [])?
+        model.sort()
+        assert_bytes(try vm.call("cat", [Value.from_str(","), Value.from_i64(1), Value.from_i64(n_i)]), join_i64(model, ","), "table.concat sorted")
+    }
+    assert ins_count > 0
+    assert rem_count > 0
+}
+
+test "seeded string.find, reverse, sub, rep, byte, and char match independent byte specs" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let vm = Vm.new()?
+    let _ = vm.eval("function s_rev(s) return string.reverse(s) end\nfunction s_sub(s, i, j) return string.sub(s, i, j) end\nfunction s_rep(s, k) return string.rep(s, k) end")?
+    let find_chunk = compile("return string.find(sh, sn, si, true)")?
+    let byte_chunk = compile("return string.byte(sh, 1, #sh)")?
+    let rt_chunk = compile("return string.char(string.byte(sh, 1, #sh))")?
+    let (find_hits, multi_hits, find_misses): (u64, u64, u64) = (0, 0, 0)
+    let rep_want = std.bytes.Bytes.new()
+    for trial in 0..24 {
+        if trial > 0 { rep_want.clear() }
+        let (hay, ndl, init_1): (Vec<u8>, Vec<u8>, i64) = if trial == 2 {
+            (std.slice.to_vec(b"aaab"), std.slice.to_vec(b"aab"), 1)
+        } else if trial == 3 {
+            (std.slice.to_vec(b"abababca"), std.slice.to_vec(b"ababca"), 1)
+        } else {
+            let hlen = if trial == 0 { 0 } else { t.uint_span(1, 20) }
+            let nlen = if trial == 0 { 1 } else if trial == 1 { 0 } else { t.uint_span(0, 5) }
+            let h = seed_from_alphabet(mut t, hlen, STRING_SEED_ALPHABET)
+            let n = seed_from_alphabet(mut t, nlen, STRING_SEED_ALPHABET)
+            (h, n, t.int_span(-25, 25))
+        }
+        vm.set_global("sh", .Str(hay.clone()))?
+        vm.set_global("sn", .Str(ndl.clone()))?
+        vm.set_global("si", Value.from_i64(init_1))?
+        let fres = vm.run_all(find_chunk)?
+        match ref_find_plain(hay, ndl, init_1) {
+            .Some((ws, we)) => {
+                assert fres.len() == 2
+                assert fres[0] == .Num(ws.to_f64())
+                assert fres[1] == .Num(we.to_f64())
+                find_hits += 1
+                if ndl.len() >= 2 { multi_hits += 1 }
+            },
+            .None => {
+                assert fres.len() == 1
+                assert fres[0] == .Nil
+                find_misses += 1
+            },
+        }
+        let rev_want = hay.clone()
+        rev_want.reverse()
+        let .Str(rev_got) = vm.call("s_rev", [.Str(hay.clone())])? else {
+            std.r#test.fail_msg("expected string from reverse")
+            return
+        }
+        assert std.bytes.eq(rev_got, rev_want)
+        assert_bytes(try vm.call("s_rev", [.Str(move rev_got)]), hay, "string.reverse trial ${trial}")
+        let si = t.int_span(-25, 25)
+        let sj = t.int_span(-25, 25)
+        let (from, to) = ref_sub_range(hay.len(), si, sj)
+        assert_bytes(try vm.call("s_sub", [.Str(hay.clone()), Value.from_i64(si), Value.from_i64(sj)]), hay[from..to], "string.sub trial ${trial}")
+        let rep_k = t.int_span(-2, 4)
+        if rep_k > 0 { for _ in 0..rep_k.to_u64() { rep_want.push_bytes(ndl) } }
+        assert_bytes(try vm.call("s_rep", [.Str(move ndl), Value.from_i64(rep_k)]), rep_want.view_of(), "string.rep trial ${trial}")
+        let bvals = vm.run_all(byte_chunk)?
+        assert bvals.len() == hay.len()
+        for i in 0..hay.len() { assert bvals[i] == .Num(hay[i].to_u64().to_f64()) }
+        assert_bytes(try vm.run(rt_chunk), hay, "string.char/byte trial ${trial}")
+    }
+    assert find_hits > 0
+    assert multi_hits >= 2
+    assert find_misses > 0
+}
+
+test "seeded lexer, parser, and VM fuzz chunks are deterministic and match compile plus run" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let (ok_count, syntax_count, limit_count): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..16 {
+        let want_sum: Option<i64> = .None
+        let src: Vec<u8> = if i == 0 {
+            let a = t.int_span(-100, 100)
+            let b = t.int_span(-100, 100)
+            want_sum = .Some(a + b)
+            let txt = "return ${a} + ${b}"
+            let txt_b: [u8] = txt
+            std.slice.to_vec(txt_b)
+        } else if i == 1 {
+            let a = t.int_span(1, 50)
+            let txt = "local = ${a}"
+            let txt_b: [u8] = txt
+            std.slice.to_vec(txt_b)
+        } else if i == 2 {
+            let a = t.int_span(1, 50)
+            let txt = "while true do end; return ${a}"
+            let txt_b: [u8] = txt
+            std.slice.to_vec(txt_b)
+        } else {
+            seed_fuzz_chunk(mut t)
+        }
+        let p_eval = probe_result(try eval(src, LIM_FUZZ))
+        assert p_eval == probe_result(compile_and_run(src, LIM_FUZZ))
+        assert p_eval == probe_result(try eval(src, LIM_FUZZ))
+        if want_sum is .Some(sum) { assert p_eval == probe_result(.Ok(.Num(sum.to_f64()))) }
+        if i == 1 { assert p_eval is .Failed { kind: .Syntax, .. } }
+        if i == 2 { assert p_eval is .Failed { kind: .Limit, .. } }
+        match p_eval {
+            .Ok(_) => ok_count += 1,
+            .Failed { kind: .Syntax, .. } => syntax_count += 1,
+            .Failed { kind: .Limit, .. } => limit_count += 1,
+            .Failed { .. } => {},
+        }
+    }
+    assert ok_count > 0
+    assert syntax_count > 0
+    assert limit_count > 0
+}
+
+test "tonumber base 16 accepts optional 0x/0X prefix and rejects malformed or other-base prefixes" {
+    assert eval("return tonumber('0xff', 16)")? == .Num(255.0)
+    assert eval("return tonumber('0XFF', 16)")? == .Num(255.0)
+    assert eval("return tonumber('-0x10', 16)")? == .Num(-16.0)
+    assert eval("return tonumber('+0X10', 16)")? == .Num(16.0)
+    assert eval("return tonumber('  0x1a  ', 16)")? == .Num(26.0)
+    assert eval("return tonumber('0x', 36)")? == .Num(33.0)
+    assert_nil(try eval("return tonumber('0x', 16)"), "0x base 16")
+    assert_nil(try eval("return tonumber('-0x', 16)"), "-0x base 16")
+    assert_nil(try eval("return tonumber('+0X', 16)"), "+0X base 16")
+    assert_nil(try eval("return tonumber('0x 1', 16)"), "0x 1 base 16")
+    assert_nil(try eval("return tonumber('0x0x1', 16)"), "0x0x1 base 16")
+    assert_nil(try eval("return tonumber('0xff', 8)"), "0xff base 8")
+    assert_nil(try eval("return tonumber('0xff', 17)"), "0xff base 17")
+    assert parse_radix(b"0xff", 10) is .None
+    let .Some(negative_zero) = parse_radix(b"-0x0", 16) else {
+        std.r#test.fail_msg("expected -0x0 to parse in base 16")
+        return
+    }
+    assert negative_zero.to_bits() == std.f64.SIGN
+}
+
+test "hex literals and tonumber radix parsing round integers above 53 and 64 bits once" {
+    let hex_cases: [(str, u64); 19] = [
+        ("0x20000000000001", 0x4340_0000_0000_0000),
+        ("0x20000000000003", 0x4340_0000_0000_0002),
+        ("0x200000000000008", 0x4380_0000_0000_0000),
+        ("0x200000000000010", 0x4380_0000_0000_0000),
+        ("0x200000000000011", 0x4380_0000_0000_0001),
+        ("0x200000000000018", 0x4380_0000_0000_0001),
+        ("0x200000000000030", 0x4380_0000_0000_0002),
+        ("0xffffffffffffffff", 0x43f0_0000_0000_0000),
+        ("0x8000000000000400", 0x43e0_0000_0000_0000),
+        ("0x8000000000000401", 0x43e0_0000_0000_0001),
+        ("0x8000000000000c00", 0x43e0_0000_0000_0002),
+        ("0x20000000000000001", 0x4400_0000_0000_0000),
+        ("0x20000000000001000", 0x4400_0000_0000_0000),
+        ("0x20000000000001001", 0x4400_0000_0000_0001),
+        ("0x20000000000003000", 0x4400_0000_0000_0002),
+        ("0x100000000000008000000", 0x44f0_0000_0000_0000),
+        ("0x100000000000008000001", 0x44f0_0000_0000_0001),
+        ("0x100000000000018000000", 0x44f0_0000_0000_0002),
+        ("0x1fffffffffffff80000", 0x4480_0000_0000_0000),
+    ]
+    for (literal, expected_bits) in hex_cases {
+        let expected = std.f64.from_bits(expected_bits)
+        assert eval("return ${literal}")? == .Num(expected)
+        assert eval("return tonumber('${literal}', 16)")? == .Num(expected)
+        assert eval("return tonumber('${literal}')")? == .Num(expected)
+    }
+    // Boundary where shift_bottom is an exact multiple of 32 (2^84 + 2^31 and + 1).
+    assert eval("return 0x1000000000000080000000")? == .Num(std.f64.from_bits(0x4530_0000_0000_0000))
+    assert eval("return 0x1000000000000080000001")? == .Num(std.f64.from_bits(0x4530_0000_0000_0001))
+
+    // Exact overflow boundary between std.f64.MAX and INFINITY (1024 bits).
+    let thirteen_fs = std.text.repeat("f", 13)
+    let tail_zeros = std.text.repeat("0", 242)
+    let tail_fs = std.text.repeat("f", 242)
+    let max_exact = "0x${thirteen_fs}8${tail_zeros}"
+    let below_midpoint = "0x${thirteen_fs}b${tail_fs}"
+    let at_midpoint = "0x${thirteen_fs}c${tail_zeros}"
+    assert eval("return ${max_exact}")? == .Num(std.f64.MAX)
+    assert eval("return ${below_midpoint}")? == .Num(std.f64.MAX)
+    assert eval("return ${at_midpoint}")? == .Num(std.f64.INFINITY)
+    assert eval("return tonumber('${below_midpoint}', 16)")? == .Num(std.f64.MAX)
+    assert eval("return tonumber('${at_midpoint}', 16)")? == .Num(std.f64.INFINITY)
+    assert eval("return tonumber('-${at_midpoint}', 16)")? == .Num(std.f64.NEG_INFINITY)
+    assert eval("return tonumber('1' .. string.rep('0', 400), 16)")? == .Num(std.f64.INFINITY)
+    assert_nil(try eval("return tonumber('1' .. string.rep('0', 400) .. 'z', 16)"), "trailing invalid after overflow")
+
+    // Non-power-of-two bases above 2^53 and 2^64.
+    assert eval("return tonumber('221220221212112102120020110012020221', 3)")? == .Num(std.f64.from_bits(0x4380_0000_0000_0001))
+    assert eval("return tonumber('120011012120222220121220221021201222212012102021110', 3)")? == .Num(std.f64.from_bits(0x44f0_0000_0000_0000))
+    assert eval("return tonumber('120011012120222220121220221021201222212012102021111', 3)")? == .Num(std.f64.from_bits(0x44f0_0000_0000_0001))
+    assert parse_radix(b"1208925819614629308923905", 10) == .Some(std.f64.from_bits(0x44f0_0000_0000_0001))
+    assert eval("return tonumber('5gv2rma270zhe8lc', 36)")? == .Num(std.f64.from_bits(0x44f0_0000_0000_0000))
+    assert eval("return tonumber('5gv2rma270zhe8ld', 36)")? == .Num(std.f64.from_bits(0x44f0_0000_0000_0001))
+    assert eval("return tonumber('5gv2rma2713x7qps', 36)")? == .Num(std.f64.from_bits(0x44f0_0000_0000_0002))
+}
+
+test "string.format %f and %F charge integer digits and exact_f64_exp10 steps" {
+    let format_vm = Vm.new()?
+    let small_chunk = compile("return string.format('%.0f', 1.0)")?
+    let scientific_chunk = compile("return string.format('%.0e', 1e308)")?
+    let large_lower_chunk = compile("return string.format('%.0f', 1e308)")?
+    let large_upper_chunk = compile("return string.format('%.0F', 1e308)")?
+
+    assert format_vm.run(small_chunk)? == Value.from_str("1")
+    let small_steps = format_vm.state.budget.steps
+    let _ = format_vm.run(scientific_chunk)?
+    let scientific_steps = format_vm.state.budget.steps
+    let .Some(rendered) = Value.to_str(format_vm.run(large_lower_chunk)?) else {
+        std.r#test.fail_msg("expected formatted string for 1e308")
+        return
+    }
+    let large_steps = format_vm.state.budget.steps
+    assert rendered.len() == 309
+    assert rendered.starts_with("100000000000000001097906")
+    assert rendered.ends_with("430223118336")
+    assert large_steps > small_steps
+    assert large_steps > scientific_steps + 50
+
+    format_vm.set_limits(Limits { max_steps: scientific_steps + 20, max_mem_bytes: BOX_MEM_1M })
+    assert format_vm.run(small_chunk)? == Value.from_str("1")
+    assert_err_kind(try format_vm.run(large_lower_chunk), .Limit, MSG_MAX_STEPS)
+    assert_err_kind(try format_vm.run(large_upper_chunk), .Limit, MSG_MAX_STEPS)
+
+    let general_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 200 }
+    charge_float_steps(mut general_budget, 1e308, 0, .General)?
+    assert general_budget.steps == 16
+    let fixed_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 200 }
+    charge_float_steps(mut fixed_budget, 1e308, 0, .Fixed)?
+    assert fixed_budget.steps == 109
+
+    let special_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 100 }
+    charge_float_steps(mut special_budget, 0.0, 0, .Fixed)?
+    charge_float_steps(mut special_budget, std.f64.NAN, 0, .Fixed)?
+    charge_float_steps(mut special_budget, std.f64.INFINITY, 0, .Fixed)?
+    assert special_budget.steps == 3
+}
+
+test "parser meters equal-length string constant and local name comparisons by byte length" {
+    let first_bytes: Vec<u8> = Vec.filled(4_096, 'a')
+    let second_bytes: Vec<u8> = Vec.filled(4_096, 'a')
+    second_bytes[4_095] = 'b'
+    let shorter_bytes: Vec<u8> = Vec.filled(4_095, 'a')
+    let compare_budget = Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 1_000 }
+    assert !bytes_eq_metered(mut compare_budget, first_bytes, shorter_bytes)?
+    assert compare_budget.steps == 1
+    compare_budget.steps = 0
+    assert bytes_eq_metered(mut compare_budget, first_bytes, first_bytes)?
+    assert compare_budget.steps == 1 + 4_096 / STEP_BYTES_STRIDE
+    compare_budget.steps = 0
+    compare_budget.max_steps = 10
+    assert_lua_limit(try bytes_eq_metered(mut compare_budget, first_bytes, second_bytes))
+
+    let padding = std.text.repeat("a", 4_094)
+    let equal_source = "local t = {"
+    let varied_source = "local t = {"
+    for index in 0..20 {
+        let suffix = if index < 10 { "0${index}" } else { "${index}" }
+        equal_source.push("'${padding}${suffix}',")
+        let extra = std.text.repeat("a", index)
+        varied_source.push("'${padding}${extra}',")
+    }
+    equal_source.push("}")
+    varied_source.push("}")
+
+    let equal_lex_budget = Budget { mem_bytes: 0, max_mem_bytes: BOX_MEM_1M, steps: 0, max_steps: 1_000_000 }
+    let _ = lex_all(equal_source, mut equal_lex_budget)?
+    assert_err_kind(
+        try compile(equal_source, Limits { max_steps: equal_lex_budget.steps + 2_000, max_mem_bytes: BOX_MEM_1M }),
+        .Limit,
+        MSG_MAX_STEPS,
+    )
+
+    let varied_lex_budget = Budget { mem_bytes: 0, max_mem_bytes: BOX_MEM_1M, steps: 0, max_steps: 1_000_000 }
+    let _ = lex_all(varied_source, mut varied_lex_budget)?
+    let _ = compile(varied_source, Limits { max_steps: varied_lex_budget.steps + 2_000, max_mem_bytes: BOX_MEM_1M })?
+
+    let name_padding = std.text.repeat("x", 4_094)
+    let local_source = ""
+    for index in 0..20 {
+        let suffix = if index < 10 { "0${index}" } else { "${index}" }
+        local_source.push("local ${name_padding}${suffix} = 1\n")
+    }
+    local_source.push("return ")
+    for index in 0..5 {
+        if index > 0 { local_source.push(" + ") }
+        local_source.push("${name_padding}00")
+    }
+    let local_lex_budget = Budget { mem_bytes: 0, max_mem_bytes: BOX_MEM_1M, steps: 0, max_steps: 1_000_000 }
+    let _ = lex_all(local_source, mut local_lex_budget)?
+    assert_err_kind(
+        try compile(local_source, Limits { max_steps: local_lex_budget.steps + 1_000, max_mem_bytes: BOX_MEM_1M }),
+        .Limit,
+        MSG_MAX_STEPS,
+    )
+}
+
+test "chained calls after multiline strings use the closing token line" {
+    let prefix = "local function f(s) return function(x) return #s + x end end\n"
+    assert_ok_int("${prefix}return f [[\na\nb]] (1)", 4)
+    assert_ok_int("${prefix}return f [[\r\na\r\nb]] (1)", 4)
+    assert_ok_int("${prefix}return f [[\n\ra\n\rb]] (1)", 4)
+    assert_ok_int("${prefix}return f \"a\\\nb\" (1)", 4)
+    assert_err_kind(
+        try eval("${prefix}f [[\na\nb]]\n(1)"),
+        .Syntax,
+        "expected assignment or function call",
+        "long string followed by newline and (1)",
+    )
+    assert_err_kind(
+        try eval("${prefix}f \"a\\\nb\"\n(1)"),
+        .Syntax,
+        "expected assignment or function call",
+        "escaped-newline string followed by newline and (1)",
+    )
+    let separate = "local n = 0\nlocal function f(s) n = 1; return function() n = 99 end end\nf [[\na\nb]]\n(function() n = n + 10 end)()\nreturn n"
+    assert_ok_int(separate, 11)
+}
+
+test "rehash_strings and rehash_table pre-charge bucket fill and entry scan before allocating" {
+    let target_capacity = 4_096
+    let bucket_bytes = target_capacity * BUCKET_BYTES
+    let fill_steps = 1 + bucket_bytes / STEP_BYTES_STRIDE
+
+    let (string_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let strings_before = string_state.strings.len()
+    let string_buckets_before = string_state.str_buckets.len()
+    let string_memory_before = string_state.budget.mem_bytes
+    string_state.budget.steps = 0
+    string_state.budget.max_steps = fill_steps + strings_before - 1
+    let string_heap_before = std.perf.heap_bytes()
+    let string_rehashed = rehash_strings(mut string_state, target_capacity, .Charge)
+    let string_heap_after = std.perf.heap_bytes()
+    assert !string_rehashed
+    assert string_state.budget.steps == 0
+    assert string_state.strings.len() == strings_before
+    assert string_state.str_buckets.len() == string_buckets_before
+    assert string_state.budget.mem_bytes == string_memory_before
+    assert string_heap_after >= string_heap_before
+    assert string_heap_after - string_heap_before < bucket_bytes
+
+    let (table_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let table_id = new_table(mut table_state)?
+    populate_hash_table(mut table_state, table_id, 1, 32)?
+    clear_hash_range(mut table_state, table_id, 1, 16)?
+    let table_index = table_id.to_u64()
+    let entries_before = table_state.tables[table_index].entries.len()
+    let live_before = table_state.tables[table_index].live_count
+    let table_buckets_before = table_state.tables[table_index].buckets.len()
+    let table_memory_before = table_state.budget.mem_bytes
+    let hash_key = table_state.hash_key
+    table_state.budget.steps = 0
+    table_state.budget.max_steps = fill_steps + entries_before - 1
+    let table_heap_before = std.perf.heap_bytes()
+    let table_rehashed = rehash_table(
+        mut table_state.tables[table_index],
+        hash_key,
+        target_capacity,
+        mut table_state.budget,
+        .Charge,
+        .Compact,
+    )
+    let table_heap_after = std.perf.heap_bytes()
+    assert !table_rehashed
+    assert table_state.budget.steps == 0
+    assert table_state.tables[table_index].entries.len() == entries_before
+    assert table_state.tables[table_index].live_count == live_before
+    assert table_state.tables[table_index].buckets.len() == table_buckets_before
+    assert table_state.budget.mem_bytes == table_memory_before
+    assert table_heap_after >= table_heap_before
+    assert table_heap_after - table_heap_before < bucket_bytes
+
+    let (insert_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let grow_table = new_table(mut insert_state)?
+    populate_hash_table(mut insert_state, grow_table, 1, 1_023)?
+    let grow_index = grow_table.to_u64()
+    assert insert_state.tables[grow_index].buckets.len() == 2_048
+    let grow_memory_before = insert_state.budget.mem_bytes
+    insert_state.budget.steps = 0
+    insert_state.budget.max_steps = fill_steps
+    let grow_heap_before = std.perf.heap_bytes()
+    assert_lua_limit(try table_rawset_int(mut insert_state, grow_table, -1_024, .Num(1.0)))
+    let grow_heap_after = std.perf.heap_bytes()
+    assert insert_state.tables[grow_index].entries.len() == 1_023
+    assert insert_state.tables[grow_index].buckets.len() == 2_048
+    assert insert_state.budget.mem_bytes == grow_memory_before
+    assert grow_heap_after >= grow_heap_before
+    assert grow_heap_after - grow_heap_before < bucket_bytes
+
+    let (intern_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let (intern_twin, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    advance_strings_to_rehash(mut intern_state, mut intern_twin, "pre")?
+    let intern_buckets_before = intern_state.str_buckets.len()
+    let intern_strings_before = intern_state.strings.len()
+    let intern_memory_before = intern_state.budget.mem_bytes
+    let next_bucket_bytes = min_buckets(intern_strings_before + 1) * BUCKET_BYTES
+    intern_state.budget.steps = 0
+    intern_state.budget.max_steps = 1 + next_bucket_bytes / STEP_BYTES_STRIDE
+    let intern_heap_before = std.perf.heap_bytes()
+    assert_lua_limit(try intern_bytes(mut intern_state, "pre_trigger"))
+    let intern_heap_after = std.perf.heap_bytes()
+    assert intern_state.strings.len() == intern_strings_before
+    assert intern_state.str_buckets.len() == intern_buckets_before
+    assert intern_state.budget.mem_bytes == intern_memory_before
+    assert intern_heap_after >= intern_heap_before
+    assert intern_heap_after - intern_heap_before < next_bucket_bytes
+}
+
+test "string.format %c truncates fractional numbers toward zero" {
+    assert_ok_bytes("return string.format('%c', -1.5)", [255])
+    assert_ok_bytes("return string.format('%c', -0.5)", [0])
+    assert_ok_bytes("return string.format('%c', 65.9)", [65])
+    assert_ok_bytes("return string.format('%c', -256.9)", [0])
+    assert_ok_bytes("return string.format('%c', -0.0)", [0])
+    assert_ok_bytes("return string.format('%c', -4294967296.5)", [0])
+}
+
+test "table length returns a valid border when 2^52 and upper binary-search midpoints are occupied" {
+    let build = "local t = {}\n"
+    build.push("local power = 1\n")
+    build.push("for exponent = 0, 52 do\n")
+    build.push("  t[power] = 1\n")
+    build.push("  if exponent < 52 then power = power * 2 end\n")
+    build.push("end\n")
+    build.push("local top = power\n")
+    build.push("local step = 1\n")
+    build.push("for exponent = 0, 50 do\n")
+    build.push("  t[top - step] = 1\n")
+    build.push("  step = step * 2\n")
+    build.push("end\n")
+
+    let occupied = "${build}local length = #t\nassert(t[length] ~= nil)\nassert(t[length + 1] == nil)\nreturn length"
+    assert_ok_int(occupied, 2)
+
+    let vacated = "${build}t[top] = nil\nlocal length = #t\nassert(t[length] ~= nil)\nassert(t[length + 1] == nil)\nreturn length"
+    assert_ok_int(vacated, EXP52_MAX_I64)
+}
+
+test "tostring returns the raw first result of __tostring while print and format require strings" {
+    assert_nil(
+        try eval("local t = setmetatable({}, { __tostring = function() end }); return tostring(t)"),
+        "empty __tostring return",
+    )
+    assert eval("local t = setmetatable({}, { __tostring = function() return 42 end }); return tostring(t)")? == .Num(42.0)
+    assert_ok_bytes(
+        "local t = setmetatable({}, { __tostring = function() return 42 end }); return type(tostring(t))",
+        "number",
+    )
+    assert eval("local t = setmetatable({}, { __tostring = function() return true end }); return tostring(t)")? == .Bool(true)
+    assert_ok_int(
+        "local marker = {}; local t = setmetatable({}, { __tostring = function() return marker end }); assert(tostring(t) == marker); return 1",
+        1,
+    )
+    assert_ok_bytes(
+        "local t = setmetatable({}, { __tostring = function() return 'abc' end }); return tostring(t)",
+        "abc",
+    )
+    assert_ok_int(
+        "local t = setmetatable({}, { __tostring = function() return 9, 'extra' end }); return select('#', tostring(t))",
+        1,
+    )
+    assert_ok_int(
+        "local t = setmetatable({}, { __tostring = function() return 9, 'extra' end }); return tostring(t)",
+        9,
+    )
+    assert_ok_bytes(
+        "local t = setmetatable({}, { __tostring = function() return 42 end }); return string.format('%s', t)",
+        "42",
+    )
+    let print_vm = Vm.new()?
+    let _ = print_vm.eval("local t = setmetatable({}, { __tostring = function() return 42 end }); print(t)")?
+    let lines = print_vm.take_output()
+    assert lines.len() == 1
+    assert lines[0] == "42"
+    let invalid_cases = [
+        "local t = setmetatable({}, { __tostring = function() end }); print(t)",
+        "local t = setmetatable({}, { __tostring = function() return true end }); print(t)",
+        "local t = setmetatable({}, { __tostring = function() return {} end }); print(t)",
+        "local t = setmetatable({}, { __tostring = function() end }); return string.format('%s', t)",
+        "local t = setmetatable({}, { __tostring = function() return true end }); return string.format('%s', t)",
+        "local t = setmetatable({}, { __tostring = function() return {} end }); return string.format('%s', t)",
+    ]
+    for source in invalid_cases {
+        assert_runtime(source, "'__tostring' must return a string")
+    }
+}
+
+test "missing field call hint clears when the stack shrinks or unwinds" {
+    assert_runtime("local t = {}; t.missing()", "attempt to call field 'missing' (a nil value)")
+    assert_runtime("local t = {}; t:missing()", "attempt to call field 'missing' (a nil value)")
+    let cleared_cases = [
+        "local t = {}; local x = t.missing; (nil)()",
+        "local t = {}; local x = t.missing; x = nil; x()",
+        "local t = {}; if t.missing then end; (nil)()",
+        "local t = {}; local function read_missing() return t.missing end; local function call_nil() return (nil)() end; read_missing(); call_nil()",
+        "local t = {}; local function read_missing() return t.missing end; read_missing()()",
+        "local t = {}; local function id(x) return x, 1 end; return id(t.missing), (nil)()",
+        "local t = {}; local function g(a) return (nil)() end; local function f() return g(t.missing, 1) end; f()",
+    ]
+    for source in cleared_cases {
+        match try eval(source) {
+            .Err(Error { kind, message }) => {
+                assert kind == .Runtime
+                assert message.contains("attempt to call a nil value")
+                assert !message.contains("missing")
+            },
+            .Ok => std.r#test.fail_msg("expected runtime error for: ${source}"),
+        }
+    }
+    let unwind_source = "local t = {}; pcall(function() return t.missing, error('boom') end); local ok, message = pcall(function() return (nil)() end); assert(not ok); return message"
+    let unwind_value = eval(unwind_source)?
+    let .Some(unwind_message) = unwind_value.to_str() else {
+        std.r#test.fail_msg("expected string error message after pcall unwind")
+        return
+    }
+    assert unwind_message.contains("attempt to call a nil value")
+    assert !unwind_message.contains("missing")
+}
+
+test "__call chains resolve iteratively with proper tail calls and no leaked memory" {
+    assert_ok_bytes(
+        "local t = {}; setmetatable(t, { __call = function(self, n) if n == 0 then return 'ok' end return self(n - 1) end }); return t(500)",
+        "ok",
+    )
+    let chain_source = "local first = { tag = 'first' }\n"
+    chain_source.push("local second = { tag = 'second' }\n")
+    chain_source.push("local function target(p1, p2, p3, p4)\n")
+    chain_source.push("  assert(p1 == second)\n")
+    chain_source.push("  assert(p2 == first)\n")
+    chain_source.push("  assert(p3 == 10)\n")
+    chain_source.push("  assert(p4 == 20)\n")
+    chain_source.push("  return p1.tag .. ':' .. p2.tag .. ':' .. p3 .. ':' .. p4\n")
+    chain_source.push("end\n")
+    chain_source.push("setmetatable(second, { __call = target })\n")
+    chain_source.push("setmetatable(first, { __call = second })\n")
+    chain_source.push("return first(10, 20)\n")
+    assert_ok_bytes(chain_source, "second:first:10:20")
+
+    assert_ok_bytes("local t = setmetatable({}, { __call = type }); return t()", "table")
+    assert_ok_bytes(
+        "local t = setmetatable({}, { __call = type }); local function forward() return t() end; return forward()",
+        "table",
+    )
+    assert_runtime("local t = setmetatable({}, { __call = 42 }); return t()", "attempt to call a number value")
+
+    let cycle_vm = Vm.new()?
+    let _ = cycle_vm.eval("cycle = {}; setmetatable(cycle, { __call = cycle }); bad = setmetatable({}, { __call = 42 })")?
+    let baseline_memory = cycle_vm.state.budget.mem_bytes
+    assert_err_kind(try cycle_vm.call("cycle", []), .Runtime, "loop in call")
+    assert cycle_vm.state.budget.mem_bytes == baseline_memory
+    assert_err_kind(try cycle_vm.call("bad", []), .Runtime, "attempt to call a number value")
+    assert cycle_vm.state.budget.mem_bytes == baseline_memory
+
+    let call_vm = Vm.new()?
+    let _ = call_vm.eval("alloc = setmetatable({}, { __call = function(self) local s = string.rep('x', 6000); return #s end })")?
+    let argument_count = 512
+    let arguments: Vec<Value> = Vec.with_capacity(argument_count)
+    for _ in 0..argument_count {
+        arguments.push(.Num(1.0))
+    }
+    let call_baseline = call_vm.state.budget.mem_bytes
+    // Fits 514 stack slots plus either the entry argument buffer (8 KiB) or the 6 KiB string
+    // allocated inside __call, but not both held simultaneously across the call.
+    call_vm.state.budget.max_mem_bytes = call_baseline + 514 * 32 + argument_count * 16 + 1_024
+    assert call_vm.call("alloc", arguments)? == .Num(6_000.0)
+}
+
+test "generic for charges steps for every loop variable written" {
+    let header = "local function count(limit, control) local next_value = (control or 0) + 1; if next_value <= limit then return next_value end end\n"
+    let one_source = "${header}for v0 in count, 10 do end\nreturn 1"
+    let variable_count: u64 = 64
+    let many_source = "${header}for "
+    for index in 0..variable_count {
+        if index > 0 {
+            many_source.push(", ")
+        }
+        many_source.push("v${index}")
+    }
+    many_source.push(" in count, 10 do end\nreturn 1")
+
+    let one_chunk = compile(one_source)?
+    let many_chunk = compile(many_source)?
+    let one_vm = Vm.new()?
+    let many_vm = Vm.new()?
+    assert one_vm.run(one_chunk)? == .Num(1.0)
+    assert many_vm.run(many_chunk)? == .Num(1.0)
+    let one_steps = one_vm.state.budget.steps
+    let many_steps = many_vm.state.budget.steps
+    // 10 yielded iterations plus 1 terminating nil call each write 63 extra loop variables.
+    assert many_steps >= one_steps + 11 * (variable_count - 1)
+
+    let tight_vm = Vm.with_limits(Limits { max_steps: many_steps - 1 })?
+    assert_err_kind(try tight_vm.run(many_chunk), .Limit, MSG_MAX_STEPS)
+}
+
+test "reset_quiescent shrinks oversized stack, frame, and open-upvalue buffers" {
+    let vm = Vm.with_limits(Limits { max_depth: 5_000 })?
+    let depth = GC_SHRINK_CAP + 100
+    let result = vm.eval("local function recurse(n) if n == 0 then return 0 end return 1 + recurse(n - 1) end; return recurse(${depth})")?
+    assert result == .Num(depth.to_f64())
+    assert vm.state.stack.cap() <= GC_SHRINK_CAP
+    assert vm.state.frames.cap() <= GC_SHRINK_CAP
+    assert vm.state.stack_peak == 0
+    assert vm.state.frame_peak == 0
+
+    let oversized = GC_SHRINK_CAP + 64
+    vm.state.stack = Vec.with_capacity(oversized)
+    vm.state.frames = Vec.with_capacity(oversized)
+    vm.state.open_upvals = Vec.with_capacity(oversized)
+    assert vm.state.stack.cap() > GC_SHRINK_CAP
+    assert vm.state.frames.cap() > GC_SHRINK_CAP
+    assert vm.state.open_upvals.cap() > GC_SHRINK_CAP
+    assert vm.eval("return 1")? == .Num(1.0)
+    assert vm.state.stack.cap() <= GC_SHRINK_CAP
+    assert vm.state.frames.cap() <= GC_SHRINK_CAP
+    assert vm.state.open_upvals.cap() <= GC_SHRINK_CAP
+    assert vm.state.stack_peak == 0
+    assert vm.state.frame_peak == 0
+}
+
+test "load_chunk preflights string bucket growth and refunds unfinished prototype storage on interning failure" {
+    let (state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let filler_index: u64 = 0
+    while (state.strings.len() + 2) * 2 < state.str_buckets.len() {
+        let _ = intern_bytes(mut state, "chunk_fill_${filler_index}")?
+        filler_index += 1
+    }
+    let strings_before = state.strings.len()
+    let buckets_before = state.str_buckets.len()
+    let protos_before = state.protos.len()
+    let memory_before = state.budget.mem_bytes
+    assert (strings_before + 1) * 2 < buckets_before
+    assert (strings_before + 2) * 2 >= buckets_before
+
+    let chunk = compile("return 'chunk_fresh_alpha', 'chunk_fresh_beta'")?
+    let proto_bytes = 0
+    let payload_bytes = 0
+    for proto in chunk.protos {
+        proto_bytes += proto_storage_bytes(proto.code.len(), proto.consts.len(), proto.upvals.len())
+        for constant in proto.consts {
+            if constant is .Str(bytes) {
+                if find_string(mut state, bytes)? is .None {
+                    payload_bytes += 32 + bytes.len()
+                }
+            }
+        }
+    }
+    let bucket_growth = (min_buckets(strings_before + 2) - buckets_before) * BUCKET_BYTES
+    assert bucket_growth > 0
+    state.budget.max_mem_bytes = memory_before + proto_bytes + payload_bytes
+    assert_lua_limit(try load_chunk(mut state, chunk))
+    assert state.strings.len() == strings_before
+    assert state.str_buckets.len() == buckets_before
+    assert state.protos.len() == protos_before
+    assert state.budget.mem_bytes == memory_before
+
+    state.budget.max_mem_bytes = memory_before + proto_bytes + payload_bytes + bucket_growth
+    let _ = load_chunk(mut state, chunk)?
+    assert state.strings.len() == strings_before + 2
+    assert state.str_buckets.len() == min_buckets(strings_before + 2)
+
+    // Post-preflight failure during constant interning rolls back the unfinished prototype charge.
+    let long_literal = "return '"
+    for _ in 0..4_096 {
+        long_literal.push("q")
+    }
+    long_literal.push("'")
+    let rollback_chunk = compile(long_literal)?
+    let (probe_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let probe_steps_before = probe_state.budget.steps
+    let _ = load_chunk(mut probe_state, rollback_chunk)?
+    let full_load_steps = probe_state.budget.steps - probe_steps_before
+
+    let (rollback_state, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let rollback_protos_before = rollback_state.protos.len()
+    let rollback_strings_before = rollback_state.strings.len()
+    let rollback_buckets_before = rollback_state.str_buckets.len()
+    let rollback_memory_before = rollback_state.budget.mem_bytes
+    // Preflight hashes the 4096-byte string once (~65 steps); intern_bytes hashes and charges it
+    // again inside the proto loop (~130 steps), so stopping 10 steps short fails during interning
+    // after proto_storage_bytes has been charged.
+    assert full_load_steps > 100
+    rollback_state.budget.steps = 0
+    rollback_state.budget.max_steps = full_load_steps - 10
+    assert_lua_limit(try load_chunk(mut rollback_state, rollback_chunk))
+    assert rollback_state.budget.steps > 100
+    assert rollback_state.protos.len() == rollback_protos_before
+    assert rollback_state.strings.len() == rollback_strings_before
+    assert rollback_state.str_buckets.len() == rollback_buckets_before
+    assert rollback_state.budget.mem_bytes == rollback_memory_before
+}
+
+test "table array storage handles dense, sparse, disjoint, next-delete, metamethod, and GC cases" {
+    let (st, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tid = new_table(mut st)?
+    populate_seq_table(mut st, tid, 1, 64)?
+    assert st.tables[tid.to_u64()].buckets.len() == 0
+    assert st.tables[tid.to_u64()].entries.len() == 0
+    assert st.tables[tid.to_u64()].array.len() == 64
+    assert st.tables[tid.to_u64()].array_live == 64
+    assert table_rawget_int(mut st, tid, 1)? is .Num(a) && a == 1.0
+    assert table_rawget_int(mut st, tid, 64)? is .Num(b) && b == 64.0
+
+    // Sparse, zero, -0.0, negative, and fractional keys stay out of the array part.
+    let sp = new_table(mut st)?
+    table_rawset(mut st, sp, .Num(1_000_000_000.0), .Num(9.0))?
+    table_rawset(mut st, sp, .Num(100_000_000.0), .Num(8.0))?
+    table_rawset(mut st, sp, .Num(0.0), .Num(7.0))?
+    table_rawset(mut st, sp, .Num(-3.0), .Num(6.0))?
+    table_rawset(mut st, sp, .Num(1.5), .Num(5.0))?
+    assert st.tables[sp.to_u64()].array.len() == 0
+    assert st.tables[sp.to_u64()].entries.len() == 5
+    assert table_rawget(mut st, sp, .Num(-0.0))? is .Num(z) && z == 7.0
+    assert table_rawget(mut st, sp, .Num(std.f64.NAN))? is .Nil
+    assert_err_kind(try eval("local t = {}; t[0/0] = 1"), .Runtime, "table index is NaN")
+
+    // Float-equal ints, disjoint out-of-order/tombstone writes, next-delete, maxn, sort, meta.
+    let disj = "local t = {}; t[2] = 20; t[1] = 10; t[2] = 99; t[3] = 30; "
+    disj.push("local n, s = 0, 0; for k, v in pairs(t) do n = n + 1; s = s + v end; ")
+    disj.push("local u = {}; u[2] = 2; u[2] = nil; u[1] = 1; u[2] = 22; ")
+    disj.push("local un, us = 0, 0; for k, v in pairs(u) do un = un + 1; us = us + v end; ")
+    disj.push("return n..':'..s..':'..un..':'..us..':'..t[1.0]")
+    let ndel = "local t = {10, 20, 30, a = 40}; t[100] = 50; local s = 0; "
+    ndel.push("for k, v in pairs(t) do s = s + v; t[k] = nil end; ")
+    ndel.push("return s..':'..tostring(next(t))..':'..#t")
+    let ops = "local t = {30, 10, 20}; table.insert(t, 2, 15); table.sort(t); "
+    ops.push("local r = table.remove(t, 1); t[7] = 99; local m1 = table.maxn(t); ")
+    ops.push("t[7] = nil; t[3] = nil; local m2 = table.maxn(t); ")
+    ops.push("local a, b = unpack(t, 1, 2); return r..':'..a..':'..b..':'..m1..':'..m2")
+    let meta = "local log = 0; local t = setmetatable({1, 2}, { "
+    meta.push("__index = function(_, k) return k * 100 end, ")
+    meta.push("__newindex = function(s, k, v) log = log + v; rawset(s, k, v) end }); ")
+    meta.push("t[1] = nil; local g = t[1]; t[1] = 7; t[1] = 8; return g..':'..log..':'..t[1]")
+    let cases: [(str, str); 4] = [
+        (disj, "3:139:2:23:10"),
+        (ndel, "150:nil:0"),
+        (ops, "10:15:20:7:2"),
+        (meta, "100:7:8"),
+    ]
+    assert_str_cases(cases)
+    assert_err_kind(
+        try eval("local t = {10, nil, 30}; return next(t, 2)"),
+        .Runtime,
+        "invalid key to 'next'",
+    )
+
+    // Sliding-window queue stays bounded by density check; dense growth honors max_mem_bytes.
+    let q = "local q = {}; for i = 1, 3000 do q[i] = i; if i > 2 then q[i - 2] = nil end end; "
+    q.push("return q[2999] + q[3000]")
+    assert_ok_int(q, 5_999, Limits { max_steps: 5_000_000, max_mem_bytes: 8_192 })
+    assert_limit(
+        "local t = {}; for i = 1, 10000 do t[i] = i end",
+        Limits { max_steps: 5_000_000, max_mem_bytes: 16_384 },
+        MSG_MAX_MEM,
+    )
+
+    // GC marks/remaps array values, trims trailing nils, and preserves exact public conversion.
+    let vm = Vm.new()?
+    let gsrc = "local dead = { 'drop' }; g = { 's1', { x = 42 }, 's3', 's4' }; "
+    gsrc.push("g.k = 'v'; g[3] = nil; g[4] = nil; g[1] = nil; return 1")
+    let _ = vm.eval(gsrc)?
+    let mem_before_gc = vm.state.budget.mem_bytes
+    vm.collect()
+    let mem_after_gc = vm.state.budget.mem_bytes
+    let sb_after_gc = vm.state.str_buckets.len()
+    assert mem_after_gc < mem_before_gc
+    let gg = vm.state.globals
+    assert table_rawget_str(mut vm.state, gg, "g")? is .Table(gid)
+        && vm.state.tables[gid.to_u64()].array.len() == 2
+    assert vm.eval("return g[2].x .. ':' .. g.k .. ':' .. tostring(g[1])")?
+        == Value.from_str("42:v:nil")
+    let .Table(es) = vm.get_global("g")? else {
+        std.r#test.fail_msg("expected Value.Table for g")
+        return
+    }
+    assert es.len() == 2
+    assert es[0].key == .Num(2.0)
+    assert es[1].key == Value.from_str("k")
+    assert es[1].value == Value.from_str("v")
+    // Verify exact post-GC mem_bytes including g.array's charge (drop inner table, then array).
+    assert vm.eval("g[2] = 7; return 1")? == .Num(1.0)
+    vm.collect()
+    let mem_with_arr = vm.state.budget.mem_bytes
+    let sb_with_arr = vm.state.str_buckets.len()
+    let inner_bytes = TABLE_BYTES + TABLE_ENTRY_BYTES + INITIAL_BUCKETS * BUCKET_BYTES + 33
+        + (sb_after_gc - sb_with_arr) * BUCKET_BYTES
+    assert mem_after_gc == mem_with_arr + inner_bytes
+    assert vm.eval("g[2] = nil; return 1")? == .Num(1.0)
+    vm.collect()
+    assert mem_with_arr == vm.state.budget.mem_bytes + 4 * ARRAY_SLOT_BYTES
+    assert vm.eval("g.k = nil; return 1")? == .Num(1.0)
+    vm.collect()
+    let gg2 = vm.state.globals
+    assert table_rawget_str(mut vm.state, gg2, "g")? is .Table(gid2)
+        && vm.state.tables[gid2.to_u64()].array.len() == 0
+    assert vm.get_global("g")? is .Table(empty_es) && empty_es.len() == 0
+
+    // In-place GC remap (new_alen == alen with dead earlier string and closure shifting IDs).
+    let remap_src = "local ds = 'dead_str_before'; local dc = function() return 0 end; "
+    remap_src.push("local keep = 9; r = { 'live_str_after', function(x) return x + keep end }; ")
+    remap_src.push("return 1")
+    assert vm.eval(remap_src)? == .Num(1.0)
+    let str_before = vm.state.strings.len()
+    let cls_before = vm.state.closures.len()
+    vm.collect()
+    assert vm.state.strings.len() < str_before
+    assert vm.state.closures.len() < cls_before
+    let gr = vm.state.globals
+    assert table_rawget_str(mut vm.state, gr, "r")? is .Table(rid)
+        && vm.state.tables[rid.to_u64()].array.len() == 2
+    assert vm.eval("return r[1] .. ':' .. r[2](5)")? == Value.from_str("live_str_after:14")
+}
+
+test "table array GC demotes sparse live-tail arrays only when strictly cheaper" {
+    let vm = Vm.new()?
+    assert vm.eval("g = {}; return 1")? == .Num(1.0)
+    vm.collect()
+    let mem_empty = vm.state.budget.mem_bytes
+
+    let fill = "for i = 1, 10000 do g[i] = i end; "
+    fill.push("for i = 1, 9999 do g[i] = nil end; return 1")
+    assert vm.eval(fill)? == .Num(1.0)
+    let mem_sparse = vm.state.budget.mem_bytes
+    assert mem_sparse >= mem_empty + 10_000 * ARRAY_SLOT_BYTES
+    vm.collect()
+    let expected_hash = TABLE_ENTRY_BYTES + INITIAL_BUCKETS * BUCKET_BYTES
+    assert vm.state.budget.mem_bytes < mem_sparse
+    assert vm.state.budget.mem_bytes == mem_empty + expected_hash
+    let gg = vm.state.globals
+    let .Table(gid) = table_rawget_str(mut vm.state, gg, "g")? else {
+        std.r#test.fail_msg("expected table g")
+        return
+    }
+    let gi = gid.to_u64()
+    assert vm.state.tables[gi].array.len() == 0
+    assert vm.state.tables[gi].array.cap() == 0
+    assert vm.state.tables[gi].array_live == 0
+    assert vm.state.tables[gi].live_count == 1
+    assert vm.state.tables[gi].entries.len() == 1
+
+    vm.set_limits(Limits { max_steps: 500, max_mem_bytes: STD_MAX_MEM })
+    let probe = "local k, v = next(g); return k .. ':' .. v .. ':' .. g[10000] .. ':' .. #g"
+    assert vm.eval(probe)? == Value.from_str("10000:10000:10000:0")
+    vm.set_limits(Limits.standard())
+
+    // Equal-cost sparse array (len 5, 2 live: 160 B array vs 2*48 + 16*4 = 160 B hash) stays.
+    let tie = "g = { 1, 2, 3, 4, 5 }; g[2] = nil; g[3] = nil; g[4] = nil; return 1"
+    assert vm.eval(tie)? == .Num(1.0)
+    vm.collect()
+    assert vm.state.budget.mem_bytes == mem_empty + 5 * ARRAY_SLOT_BYTES
+    let gt = vm.state.globals
+    assert table_rawget_str(mut vm.state, gt, "g")? is .Table(tid)
+        && vm.state.tables[tid.to_u64()].array.len() == 5
+
+    // Demotion remaps surviving arena values and preserves existing hash entries.
+    let mixed = "local d = 'dead_demote_head'; g = {}; g[-1] = 7; "
+    mixed.push("for i = 1, 10 do g[i] = i end; for i = 1, 9 do g[i] = nil end; ")
+    mixed.push("g[10] = 'kept_demote_tail'; return 1")
+    assert vm.eval(mixed)? == .Num(1.0)
+    vm.collect()
+    let gm = vm.state.globals
+    let .Table(mid) = table_rawget_str(mut vm.state, gm, "g")? else {
+        std.r#test.fail_msg("expected table g")
+        return
+    }
+    assert vm.state.tables[mid.to_u64()].array.len() == 0
+    assert vm.state.tables[mid.to_u64()].live_count == 2
+    assert vm.eval("return g[10] .. ':' .. g[-1]")? == Value.from_str("kept_demote_tail:7")
+}
+
+test "table array charges minimum 4-slot initial capacity symmetrically across GC" {
+    let vm = Vm.new()?
+    assert vm.eval("s = {}; return 1")? == .Num(1.0)
+    vm.collect()
+    let base = vm.state.budget.mem_bytes
+    let min_arr = 4 * ARRAY_SLOT_BYTES
+    let gs = vm.state.globals
+    let .Table(sid) = table_rawget_str(mut vm.state, gs, "s")? else {
+        std.r#test.fail_msg("expected table s")
+        return
+    }
+
+    vm.state.budget.max_mem_bytes = base + min_arr - 1
+    assert_lua_limit(try table_rawset_int(mut vm.state, sid, 1, .Num(1.0)))
+    assert vm.state.budget.mem_bytes == base
+    assert vm.state.tables[sid.to_u64()].array.len() == 0
+    assert vm.state.tables[sid.to_u64()].array_live == 0
+
+    vm.state.budget.max_mem_bytes = base + min_arr
+    let heap_before = std.perf.heap_bytes()
+    table_rawset_int(mut vm.state, sid, 1, .Num(1.0))?
+    let heap_delta = std.perf.heap_bytes().saturating_sub(heap_before)
+    assert heap_delta <= min_arr
+    assert vm.state.budget.mem_bytes == base + min_arr
+    vm.collect()
+    assert vm.state.budget.mem_bytes == base + min_arr
+
+    let gs2 = vm.state.globals
+    let .Table(sid2) = table_rawget_str(mut vm.state, gs2, "s")? else {
+        std.r#test.fail_msg("expected table s")
+        return
+    }
+    for i in 2..=4 {
+        table_rawset_int(mut vm.state, sid2, i.to_i64(), .Num(i.to_f64()))?
+    }
+    assert vm.state.budget.mem_bytes == base + min_arr
+    vm.state.budget.max_mem_bytes = base + min_arr + ARRAY_SLOT_BYTES - 1
+    assert_lua_limit(try table_rawset_int(mut vm.state, sid2, 5, .Num(5.0)))
+    assert vm.state.budget.mem_bytes == base + min_arr
+    assert vm.state.tables[sid2.to_u64()].array.len() == 4
+
+    vm.state.budget.max_mem_bytes = base + 5 * ARRAY_SLOT_BYTES
+    table_rawset_int(mut vm.state, sid2, 5, .Num(5.0))?
+    assert vm.state.budget.mem_bytes == base + 5 * ARRAY_SLOT_BYTES
+    vm.collect()
+    assert vm.state.budget.mem_bytes == base + 5 * ARRAY_SLOT_BYTES
+}
+
+test "table slot charge covers layout with growth slack symmetrically across GC" {
+    assert TABLE_BYTES >= std.mem.size_of<Table>() * 2
+    assert TABLE_ENTRY_BYTES >= std.mem.size_of<TableEntry>()
+    assert ARRAY_SLOT_BYTES >= std.mem.size_of<Val>() * 2
+    assert BUCKET_BYTES >= std.mem.size_of<u32>()
+    assert FRAME_BYTES >= std.mem.size_of<CallFrame>()
+    assert PROTO_BYTES >= std.mem.size_of<Proto>()
+    assert PROTO_BYTES >= std.mem.size_of<LoadedProto>()
+    assert OP_BYTES >= std.mem.size_of<Op>()
+    assert VAL_BYTES >= std.mem.size_of<Val>()
+    assert CONST_VAL_BYTES >= std.mem.size_of<ConstVal>()
+    assert UPVAL_DESC_BYTES >= std.mem.size_of<UpvalDesc>()
+    assert TOKEN_BYTES >= std.mem.size_of<Token>()
+    assert proto_storage_bytes(2, 3, 5) == PROTO_BYTES + 2 * OP_BYTES + 3 * VAL_BYTES + 5 * UPVAL_DESC_BYTES
+
+    let vm = Vm.new()?
+    assert vm.eval("s = { 1 }; return 1")? == .Num(1.0)
+    vm.collect()
+    let base = vm.state.budget.mem_bytes
+    let tables_before = vm.state.tables.len()
+
+    vm.state.budget.max_mem_bytes = base + TABLE_BYTES - 1
+    assert_lua_limit(try new_table(mut vm.state))
+    assert vm.state.budget.mem_bytes == base
+    assert vm.state.tables.len() == tables_before
+
+    vm.state.budget.max_mem_bytes = base + TABLE_BYTES
+    let tid = new_table(mut vm.state)?
+    assert vm.state.budget.mem_bytes == base + TABLE_BYTES
+    let gs = vm.state.globals
+    let .Table(sid) = table_rawget_str(mut vm.state, gs, "s")? else {
+        std.r#test.fail_msg("expected table s")
+        return
+    }
+    table_rawset_int(mut vm.state, sid, 1, .Table(tid))?
+    vm.collect()
+    assert vm.state.budget.mem_bytes == base + TABLE_BYTES
+
+    let gs2 = vm.state.globals
+    let .Table(sid2) = table_rawget_str(mut vm.state, gs2, "s")? else {
+        std.r#test.fail_msg("expected table s")
+        return
+    }
+    table_rawset_int(mut vm.state, sid2, 1, .Num(1.0))?
+    vm.collect()
+    assert vm.state.budget.mem_bytes == base
+}
+
+test "table tombstone revival enforces combined MAX_ARENA_LEN ceiling" {
+    let (st, _, _) = create_vm(Limits.standard(), default_hash_key())?
+    let tid = new_table(mut st)?
+    table_rawset_int(mut st, tid, 1, .Num(1.0))?
+    table_rawset_int(mut st, tid, 2, .Num(2.0))?
+    table_rawset_int(mut st, tid, 2, .Nil)?
+    table_rawset_int(mut st, tid, -1, .Num(-1.0))?
+    table_rawset_int(mut st, tid, -2, .Num(-2.0))?
+    table_rawset_int(mut st, tid, -2, .Nil)?
+
+    let ti = tid.to_u64()
+    let mem_before = st.budget.mem_bytes
+    st.tables[ti].live_count = MAX_ARENA_LEN - 1
+    assert table_total_live(st.tables[ti]) == MAX_ARENA_LEN
+
+    // Reviving either a deleted array slot or a hash tombstone fails without mutating state.
+    let arr_res = try table_rawset_int(mut st, tid, 2, .Num(20.0))
+    assert arr_res is .Err(LuaErr { kind, msg })
+        && kind == .Limit && msg.contains("maximum table entry count")
+    assert st.tables[ti].array[1] is .Nil
+    assert st.tables[ti].array_live == 1
+    assert st.budget.mem_bytes == mem_before
+
+    let hash_res = try table_rawset_int(mut st, tid, -2, .Num(-20.0))
+    assert hash_res is .Err(LuaErr { kind, msg })
+        && kind == .Limit && msg.contains("maximum table entry count")
+    assert table_rawget_int(mut st, tid, -2)? is .Nil
+    assert st.tables[ti].live_count == MAX_ARENA_LEN - 1
+    assert st.budget.mem_bytes == mem_before
+
+    // Overwrites of live keys and nil-to-nil writes remain allowed at the ceiling.
+    table_rawset_int(mut st, tid, 1, .Num(11.0))?
+    table_rawset_int(mut st, tid, -1, .Num(-11.0))?
+    table_rawset_int(mut st, tid, 2, .Nil)?
+    table_rawset_int(mut st, tid, -2, .Nil)?
+    assert table_rawget_int(mut st, tid, 1)? is .Num(v1) && v1 == 11.0
+    assert table_rawget_int(mut st, tid, -1)? is .Num(vm1) && vm1 == -11.0
+    assert table_total_live(st.tables[ti]) == MAX_ARENA_LEN
+
+    // Deleting a live key frees one slot for reviving either side.
+    table_rawset_int(mut st, tid, 1, .Nil)?
+    table_rawset_int(mut st, tid, 2, .Num(22.0))?
+    assert table_rawget_int(mut st, tid, 2)? is .Num(v2) && v2 == 22.0
+    assert table_total_live(st.tables[ti]) == MAX_ARENA_LEN
+    table_rawset_int(mut st, tid, -1, .Nil)?
+    table_rawset_int(mut st, tid, -2, .Num(-22.0))?
+    assert table_rawget_int(mut st, tid, -2)? is .Num(vm2) && vm2 == -22.0
+    assert table_total_live(st.tables[ti]) == MAX_ARENA_LEN
+}
+
+test "appending 200,000 items stays within standard step limits" {
+    let cases: [str; 3] = [
+        "local t = {}; for i = 1, 200000 do t[#t + 1] = i end; return #t",
+        "local t = {}; for i = 1, 200000 do table.insert(t, i) end; return #t",
+        "local t = { a = 1 }; for i = 1, 200000 do t[#t + 1] = i end; return #t",
+    ]
+    for src in cases {
+        assert_ok_int(src, 200_000)
+    }
+}
+
+test "table length hint stays accurate across pops, holes, float keys, and GC" {
+    let pop = "local t={1,2,3}; local a=#t; t[#t]=nil; local b=#t; "
+    pop.push("t[#t+1]=9; return a..','..b..','..#t")
+    let cases: [(str, str); 7] = [
+        (pop, "3,2,3"),
+        ("local t={1,2,3}; local a=#t; t[1]=nil; return a..','..#t", "3,0"),
+        ("local t={1,2,3}; local a=#t; t[2]=nil; t[3]=nil; return a..','..#t", "3,1"),
+        ("local t={1,2}; local a=#t; t[4]=4; t[3]=3; return a..','..#t", "2,4"),
+        ("local t={1,2,3,[5]=5}; local a=#t; t[4]=4; return a..','..#t", "3,5"),
+        ("local t={}; t[2]=2; t[1]=1; t[#t+1]=3; return #t..','..t[3]", "3,3"),
+        ("local t={1,2}; local a=#t; t[3.0]=3; return a..','..#t", "2,3"),
+    ]
+    assert_str_cases(cases)
+
+    let big = "local t={}; local p=1; for e=0,52 do t[p]=1; if e<52 then p=p*2 end end; "
+    big.push("local s=1; for e=0,50 do t[p-s]=1; s=s*2 end; ")
+    big.push("assert(#t == 2); t[p]=nil; return #t")
+    assert_ok_int(big, EXP52_MAX_I64)
+
+    let vm = Vm.new()?
+    assert vm.eval("g = {1, 2, 3, 4}; g[4] = nil; return #g")? == .Num(3.0)
+    vm.collect()
+    assert vm.eval("return #g")? == .Num(3.0)
+    assert vm.eval("g[#g + 1] = 5; return #g")? == .Num(4.0)
+    assert vm.eval("for i = 1, 4 do g[i] = nil end; return #g")? == .Num(0.0)
+    vm.collect()
+    assert vm.eval("return #g")? == .Num(0.0)
+}
+
+test "steady-state Lua calls, returns, tail calls, and empty varargs do not allocate" {
+    let src = """
+        local sink = 0
+        local function add1(x) return x + 1 end
+        local function pad(a, b) local c; if b == nil and c == nil then return a + 1 end return -1 end
+        local function rot(a, b, c) return b, c, a + 1 end
+        local function pair(x) return x, x + 1 end
+        local function open_ret(x) return x, pair(x + 1) end
+        local function sum4(a, b, c, d) return a + b + c + d end
+        local function tail_sum(n, acc) if n == 0 then return acc end return tail_sum(n - 1, acc + 1) end
+        local function tail_overlap() return sum4(1, 2, pair(3)) end
+        local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
+        local function va0(x, ...) return x + 1 end
+        local function tail_va0(n, ...) if n == 0 then return 10 end return tail_va0(n - 1) end
+        function run_call()
+            local s = 0
+            for i = 1, 200 do s = add1(s); s = pad(s); s = add1(s, 99, 100) end
+            sink = s
+        end
+        function run_multi()
+            local a, b, c = 1, 2, 3
+            for i = 1, 200 do
+                a, b, c = rot(a, b, c)
+                rot(a, b, c)
+                local x, y, z, w = open_ret(1)
+                if w ~= nil or x ~= 1 or y ~= 2 or z ~= 3 then return end
+            end
+            sink = a + b + c
+        end
+        function run_tail() sink = tail_sum(200, 0) + tail_overlap() end
+        function run_fib() sink = fib(10) end
+        function run_va0()
+            local s = 0
+            for i = 1, 200 do s = va0(s) end
+            sink = s + tail_va0(50)
+        end
+        function reset_sink() sink = -1 end
+        function read_sink() return sink end
+    """
+    let vm = Vm.new()?
+    let _ = vm.eval(src)?
+    let cases: [(str, f64); 5] = [
+        ("run_call", 600.0),
+        ("run_multi", 206.0),
+        ("run_tail", 210.0),
+        ("run_fib", 55.0),
+        ("run_va0", 210.0),
+    ]
+    for (name, want) in cases {
+        assert vm.call(name, [])? == .Nil
+        assert vm.call("reset_sink", [])? == .Nil
+        let mem_before = vm.state.budget.mem_bytes
+        assert budget_vm_call(mut vm, name)? == .Nil
+        assert vm.state.budget.mem_bytes == mem_before
+        assert vm.call("read_sink", [])? == .Num(want)
+    }
+}
+
+test "in-place calls, tail calls, and returns preserve slots, upvalues, varargs, and unwinds" {
+    let cases: [(str, str); 12] = [
+        // Overlapping multi-return (0-local callee) and open return expansion.
+        ("local function five() return 1,2,3,4,5 end; local a,b,c,d,e = five(); return a..b..c..d..e..':'..select('#', 0, five())", "12345:6"),
+        // Multi-return truncation, 0-return, discard, and nil-padding over dirty locals.
+        ("local function dirty() local p,q,r,s = 10,20,30,40; return p end; local a,b,c,d = dirty(); local function none() end; local x,y = none(); return tostring(a)..','..tostring(b)..','..tostring(c)..','..tostring(d)..','..tostring(x)..','..tostring(y)..','..select('#', none())", "10,nil,nil,nil,nil,nil,0"),
+        ("local function four() return 4,3,2,1 end; four(); local a,b = four(); return a..','..b", "4,3"),
+        // Overlapping tail call from 0-local frame and open tail call.
+        ("local function sink(a,b,c,d,e) return a..b..c..d..e end; local function fwd() return sink(9,8,7,6,5) end; local function tail3() return 3,4,5 end; local function open_fwd() return sink(1,2,tail3()) end; return fwd()..':'..open_fwd()", "98765:12345"),
+        // Excess args and missing params/locals do not leak into uninitialized locals (normal and tail).
+        ("local function f(a) local b,c; return tostring(a)..','..tostring(b)..','..tostring(c) end; local function g(a,b,c) local d; return tostring(a)..','..tostring(b)..','..tostring(c)..','..tostring(d) end; local function tf() local w,x,y,z = 1,2,3,4; return f(7,8,9) end; local function tg() local w,x,y,z = 1,2,3,4; return g(7) end; local function grow() return g(5) end; return f(7,8,9)..'|'..tf()..'|'..tg()..'|'..grow()", "7,nil,nil|7,nil,nil|7,nil,nil,nil|5,nil,nil,nil"),
+        // Open upvalues close before return overwrites base slots.
+        ("local function mk() local x,y = 11,22; local get = function() return x..','..y end; return get, 99, 88, 77 end; local g,a,b,c = mk(); return g()..':'..a..','..b..','..c", "11,22:99,88,77"),
+        // Open upvalues close before tail call overwrites base slots; outer upvalue stays live.
+        ("local outer = 1; local function target(fn, a, b) a = 900; b = 800; outer = outer + 1; return fn()..':'..a..','..b end; local function mk() local x,y = 33,44; local get = function() return x..','..y end; return target(get, 7, 8) end; return mk()..':'..outer", "33,44:900,800:2"),
+        // Per-iteration upvalue capture across a tail-recursive loop.
+        ("local fns = {}; local function go(n) if n == 0 then return end; local v = n * 10; fns[n] = function() return v end; return go(n - 1) end; go(3); return fns[1]()..','..fns[2]()..','..fns[3]()", "10,20,30"),
+        // Varargs: 0 and N args with nil holes across normal and tail calls (vararg <-> non-vararg).
+        ("local function show(a, ...) local x,y,z = ...; return tostring(a)..':'..select('#', ...)..':'..tostring(x)..','..tostring(y)..','..tostring(z) end; local function fwd(...) return show(0, ...) end; local function drop(a) return a end; local function to_fixed(...) return drop(...) end; local function from_fixed() return show(4, 5, 6) end; return show(1)..'|'..fwd(nil, 2, nil)..'|'..to_fixed(9, 8, 7)..'|'..from_fixed()", "1:0:nil,nil,nil|0:3:nil,2,nil|9|4:2:5,6,nil"),
+        // pcall and xpcall across tail-call multi-return and error unwind with captured upvalue.
+        ("local saved; local function boom(a, b) error('fail:'..a..b) end; local function inner() local x = 55; saved = function() return x end; return boom(1, 2) end; local function ok_tail() local function three() return 6,7,8 end; return three() end; local ok1,a,b,c = pcall(ok_tail); local ok2,e2 = pcall(inner); local ok3,e3 = xpcall(inner, function(e) return 'h:'..e end); return tostring(ok1)..a..b..c..'|'..tostring(ok2)..':'..e2..'|'..tostring(ok3)..':'..e3..'|'..saved()", "true678|false:fail:12|false:h:fail:12|55"),
+        // Chained __call metamethods in normal and overlapping 0-local tail-call position with varargs.
+        ("local a,b = {k='a'}, {k='b'}; setmetatable(b, { __call = function(p1, p2, x, ...) return p1.k..p2.k..x..':'..select('#', ...), 42 end }); setmetatable(a, { __call = b }); local function fwd() return a(5, nil, 9) end; local s1,n1 = a(3); local s2,n2 = fwd(); return s1..','..n1..'|'..s2..','..n2", "ba3:0,42|ba5:2,42"),
+        // Tail-call chaining preserves caller's fixed retc (truncating/padding callee returns).
+        ("local function many() return 1,2,3 end; local function fwd() return many() end; local a = fwd(); local function one() return 9 end; local function fwd1() return one() end; local x,y = fwd1(); return a..':'..x..','..tostring(y)", "1:9,nil"),
+    ]
+    assert_str_cases(cases)
+
+    // Proper tail calls stay within tight max_depth; normal recursion hits stack overflow.
+    let shallow = Limits { max_depth: 8 }
+    assert_ok_int("local function loop(n, a) if n == 0 then return a end return loop(n - 1, a + 1) end; return loop(500, 0)", 500, shallow)
+    assert_limit("local function rec(n) if n == 0 then return 0 end return 1 + rec(n - 1) end; return rec(20)", shallow, MSG_STACK_OVERFLOW)
+
+    // Vararg tail calls and returns, including a step-limit abort on return inside pcall, never leak memory.
+    let vm = Vm.new()?
+    let _ = vm.eval("function va_ret(n, ...) if n == 0 then return 1, 2, 3, 4, 5 end return va_ret(n - 1, ...) end; function va_pcall() return pcall(va_ret, 2, 1, 2, 3, 4, 5, 6) end")?
+    let base_mem = vm.state.budget.mem_bytes
+    assert vm.call("va_pcall", [])? == .Bool(true)
+    assert vm.state.budget.mem_bytes == base_mem
+    let full_steps = vm.state.budget.steps
+    for step_cap in 1..full_steps {
+        vm.set_limits(Limits { max_steps: step_cap })
+        assert_err_kind(try vm.call("va_pcall", []), .Limit, MSG_MAX_STEPS)
+        assert vm.state.budget.mem_bytes == base_mem
+    }
+}

@@ -1,0 +1,1033 @@
+namespace blood.drive;
+
+/// POSIX `symlink`, `mkfifo`, `rename` and `chmod`, to plant the fixtures these cases need
+/// without a process.
+priv extern service StatV3TestFs {
+    @target(os: "linux", os: "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os: "linux", os: "macos") fn rename(oldpath: str, newpath: str) -> i32 fails { std.os.Errno } = "rename";
+    @target(os: "linux", os: "macos") fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+/// A fresh directory under the machine's temp dir.
+priv fn sv_scratch(tag: str) -> str needs { std.os.Libc } fails { std.os.Errno } { std.os.temp_dir(sse_tmp(), tag)? }
+
+/// Write `text` at `path` through a real disk (temp file, then rename).
+priv fn sv_put(mut d: blood.drive_core.Disk, path: str, text: str) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    blood.drive_core.disk_replace(mut d, path, [text.byte(i) for i in 0..text.len()])?
+}
+
+/// Write raw `bytes` at `path`, so a case can hold text no `str` can spell.
+priv fn sv_put_bytes(mut d: blood.drive_core.Disk, path: str, bytes: Vec<u8>) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    blood.drive_core.disk_replace(mut d, path, bytes)?
+}
+
+/// An observation a frame may hold: a regular file with a settled timestamp.
+priv fn sv_stat(dev: u64, ino: u64, size: u64) -> blood.drive_core.ProbeStat {
+    blood.drive_core.ProbeStat {
+        dev: dev, ino: ino, mode: 33188u16, size: size,
+        mtime_sec: 100i64, mtime_nsec: 1i64, ctime_sec: 100i64, ctime_nsec: 2i64
+    }
+}
+
+/// One recorded entry with any observation and any digest.
+priv fn sv_file(st: blood.drive_core.ProbeStat, digest: blood.Hash) -> StatFileV3 {
+    StatFileV3 { observed: st, digest: digest }
+}
+
+/// A cache holding `paths` in order with `files` beside them and an opaque discovery payload.
+priv fn sv_cache(paths: Vec<str>, files: Vec<StatFileV3>, discovery: Vec<u8>) -> StatCacheV3 {
+    let cache: StatCacheV3 = StatCacheV3 {}
+    for i in 0..paths.len() { cache.sources.insert(paths[i].clone(), files[i]) }
+    cache.discovery = discovery.clone()
+    cache
+}
+
+/// The same frame with its closing checksum recomputed, so a case can hand the decoder a
+/// well-formed frame holding one bad length, count or entry.
+priv fn sv_reseal(raw: Vec<u8>) -> Vec<u8> {
+    let body: u64 = raw.len() - STAT_V3_TRAILER
+    let head: Vec<u8> = [raw[i] for i in 0..body]
+    let sum: blood.Hash = blood.digest(STAT_V3_SUM_DOMAIN, head.view_of())
+    let out: Vec<u8> = []
+    for i in 0..body { out.push(raw[i]) }
+    blood.codec.put_hash(mut out, sum)
+    out
+}
+
+/// A zero-padded three-digit name, so 700 sources spell uniquely and sort.
+priv fn sv_pad(n: u64) -> str {
+    let a: u64 = n / 100u64
+    let b: u64 = (n / 10u64) % 10u64
+    let c: u64 = n % 10u64
+    "$a$b$c"
+}
+
+/// Run the live capture entry for one checkout file with a fresh cutoff, matching a production
+/// sweep. `active` selects the pinned `CaptureDirProbe` path or the plain `probe_stat` path.
+priv fn sv_capture(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel: str,
+    active: bool,
+    mut stats: StatCacheV3,
+) -> Result<(str, blood.Hash, bool), blood.ingest.LocatedFault> needs { std.os.Libc } {
+    let probe = capture_dir_probe_open(root, active)
+    defer capture_dir_probe_close(move probe)
+    let prof = blood.drive_core.RunProfile.off()
+    capture_file(mut disk, root, rel, blood.drive_core.probe_cutoff(), mut probe, mut stats, true, mut prof)
+}
+
+/// The digest and cache-hit flag of a successful live capture, or `None` on a fault.
+priv fn sv_captured(res: Result<(str, blood.Hash, bool), blood.ingest.LocatedFault>) -> Option<(blood.Hash, bool)> {
+    match res {
+        Result.Ok((_, digest, skipped)) => Option.Some((digest, skipped)),
+        Result.Err { .. } => Option.None
+    }
+}
+
+/// The first diagnostic word of a failed live capture, or `""` when it succeeded.
+priv fn sv_capture_error(res: Result<(str, blood.Hash, bool), blood.ingest.LocatedFault>) -> str {
+    match res {
+        Result.Err { error } => match error.diags[0].args[0] {
+            blood.DiagArg.Word { text } => text.clone(),
+            _ => ""
+        },
+        Result.Ok((_, _, _)) => ""
+    }
+}
+
+/// Wait until the shared write-race window has passed the moment the fixtures were written, by
+/// capturing one fixture until the live cache records it (its observation is then safe to
+/// persist). `false` means the window never cleared, so no warm entry could be recorded at all.
+priv fn sv_settle_probe(mut disk: blood.drive_core.Disk, root: str, rel: str, want: blood.Hash) -> bool needs { std.os.Libc } {
+    let cache: StatCacheV3 = StatCacheV3 {}
+    let probe = capture_dir_probe_open(root, false)
+    defer capture_dir_probe_close(move probe)
+    let prof = blood.drive_core.RunProfile.off()
+    loop (i: u64 = 0) {
+        let res = capture_file(mut disk, root, rel, blood.drive_core.probe_cutoff(), mut probe, mut cache, true, mut prof)
+        let ok = match res {
+            Result.Ok((_, digest, _)) => digest == want,
+            Result.Err { .. } => false
+        }
+        if ok && cache.sources.len() > 0u64 { break true }
+        if i >= 400u64 { break false }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(5)) }
+        continue(i + 1)
+    }
+}
+
+test "qv2 checkout root preserves drive, UNC and verbatim roots while trimming trailing separators" {
+    assert qv2_source_root(std.path.PathFlavor.Windows, "C:/") == "C:/"
+    assert qv2_source_root(std.path.PathFlavor.Windows, "C:\\") == "C:\\"
+    assert qv2_source_root(std.path.PathFlavor.Windows, "C:/repo/") == "C:/repo"
+    assert qv2_source_root(std.path.PathFlavor.Windows, "\\\\server\\share/") == "\\\\server\\share/"
+    assert qv2_source_root(std.path.PathFlavor.Windows, "\\\\?\\C:/") == "\\\\?\\C:/"
+    assert qv2_source_root(std.path.PathFlavor.Posix, "/") == "/"
+    assert qv2_source_root(std.path.PathFlavor.Posix, "/tmp/foo/") == "/tmp/foo"
+    assert qv2_source_root(std.path.PathFlavor.Posix, "") == ""
+    assert qv2_source_root(std.path.PathFlavor.Posix, ".") == "."
+}
+
+/// Deterministic non-zero `BootId` for pure frame-codec tests (`tag` must be in `1..=127`).
+priv fn stat_test_boot(tag: u8) -> blood.drive_core.BootId fails { std.Malformed } {
+    blood.codec.unpack_bytes<blood.drive_core.BootId>([tag, 1u8])?
+}
+
+test "stat v3: a truncated frame or older magic never proves a clean checkout" {
+    let key = blood.ingest.source_digest("tree")
+    let boot = stat_test_boot(1)?
+    assert stat_v3_decode(b"", key, boot) is .None
+    assert stat_v3_decode(b"B2STC2\0\0", key, boot) is .None
+    assert stat_v3_decode(b"B2STC3\0\0", key, boot) is .None
+}
+
+test "stat v3: a memory disk has no reusable host identity" {
+    provide { std.os.Libc } {
+        let disk = blood.drive_core.mem_files()
+        assert stat_v3_root_key(disk, ".") is .None
+        assert stat_v3_root_key(disk, "somewhere") is .None
+        let missed: StatCacheV3 = stat_v3_load(mut disk, "cache", Option.Some(blood.ingest.source_digest("tree")))
+        assert missed.sources.len() == 0u64
+        assert disk.calls == 0u64
+    }
+}
+
+test "stat v3: an equal or coarse timestamp is never a hit" {
+    let want = blood.ingest.source_digest("a")
+    let st: blood.drive_core.ProbeStat = sv_stat(1u64, 2u64, 3u64)
+    let rec: Option<StatFileV3> = Option.Some(sv_file(st, want))
+    assert !stat_v3_hit(rec, st, want, (100i64, 1i64))
+    assert !stat_v3_hit(rec, st, want, (100i64, 2i64))
+    assert stat_v3_hit(rec, st, want, (101i64, 0i64))
+    assert !stat_v3_hit(rec, st, blood.zero_hash(), (101i64, 0i64))
+    assert !stat_v3_hit(Option.Some(sv_file(st, blood.zero_hash())), st, want, (101i64, 0i64))
+    assert !stat_v3_hit(Option<StatFileV3>.None, st, want, (101i64, 0i64))
+    assert !stat_v3_hit(rec, blood.drive_core.ProbeStat { ino: 3u64, ..st }, want, (101i64, 0i64))
+    assert !stat_v3_hit(rec, blood.drive_core.ProbeStat { size: 4u64, ..st }, want, (101i64, 0i64))
+    assert !stat_v3_hit(rec, blood.drive_core.ProbeStat { ctime_nsec: 3i64, ..st }, want, (101i64, 0i64))
+    // A coarse filesystem's whole-second stamp must clear a whole second.
+    let coarse: blood.drive_core.ProbeStat = blood.drive_core.ProbeStat {
+        dev: 5u64, ino: 6u64, mode: 33188u16, size: 7u64,
+        mtime_sec: 100i64, mtime_nsec: 0i64, ctime_sec: 100i64, ctime_nsec: 0i64
+    }
+    let crec: Option<StatFileV3> = Option.Some(sv_file(coarse, want))
+    assert !stat_v3_hit(crec, coarse, want, (101i64, 999999999i64))
+    assert stat_v3_hit(crec, coarse, want, (102i64, 0i64))
+}
+
+test "stat v3: a shard round-trips with its discovery payload and a foreign root never certifies it" {
+    let key = blood.ingest.source_digest("tree")
+    let other = blood.ingest.source_digest("another tree")
+    let boot = stat_test_boot(1)?
+    assert !key.eq(other)
+    let a: blood.drive_core.ProbeStat = sv_stat(11u64, 22u64, 33u64)
+    let b: blood.drive_core.ProbeStat = sv_stat(44u64, 55u64, 66u64)
+    let da = blood.ingest.source_digest("source a")
+    let db = blood.ingest.source_digest("source b")
+    let paths: Vec<str> = ["src/b.blood", "src/a.blood"]
+    let files: Vec<StatFileV3> = [sv_file(b, db), sv_file(a, da)]
+    let disc: Vec<u8> = [9u8, 8u8, 7u8, 6u8]
+    let raw: Vec<u8> = stat_v3_encode(sv_cache(paths, files, disc), key, boot)
+    let Option.Some(back) = stat_v3_decode(raw.view_of(), key, boot) else { assert false; return }
+    assert back.sources.len() == 2u64
+    assert back.discovery.len() == 4u64 && back.discovery[0] == 9u8 && back.discovery[3] == 6u8
+    assert !back.dirty
+    let Option.Some(fa) = back.sources.lookup_str("src/a.blood") else { assert false; return }
+    assert fa.observed.eq(a) && fa.digest.eq(da)
+    let Option.Some(fb) = back.sources.lookup_str("src/b.blood") else { assert false; return }
+    assert fb.observed.eq(b) && fb.digest.eq(db)
+    // The encoder sorts paths, so equal caches are equal bytes.
+    assert stat_v3_encode(back, key, boot) == raw
+    // A frame names one root: another workspace's shard is a miss, whatever its entries say.
+    assert stat_v3_decode(raw.view_of(), other, boot) is Option.None
+    let v2 = raw.clone()
+    v2[5] = 50u8
+    assert stat_v3_decode(v2.view_of(), key, boot) is Option.None
+    let cut: Vec<u8> = raw.slice(0u64, raw.len() - 1u64)
+    assert stat_v3_decode(cut.view_of(), key, boot) is Option.None
+    let short_head: Vec<u8> = raw.slice(0u64, 40u64)
+    assert stat_v3_decode(short_head.view_of(), key, boot) is Option.None
+    let longer = raw.clone()
+    longer.push(0u8)
+    assert stat_v3_decode(longer.view_of(), key, boot) is Option.None
+    let flipped = raw.clone()
+    flipped[STAT_V3_HEAD + 4u64] = flipped[STAT_V3_HEAD + 4u64] ^ 1u8
+    assert stat_v3_decode(flipped.view_of(), key, boot) is Option.None
+    // Lengths and counts are checked even when the frame's own checksum is honest.
+    let counted = raw.clone()
+    blood.codec.set_le(mut counted, 40u64, 3u64, 8u64)
+    let counted_sealed: Vec<u8> = sv_reseal(counted)
+    assert stat_v3_decode(counted_sealed.view_of(), key, boot) is Option.None
+    let wide = raw.clone()
+    blood.codec.set_le(mut wide, 48u64, 5u64, 4u64)
+    let wide_sealed: Vec<u8> = sv_reseal(wide)
+    assert stat_v3_decode(wide_sealed.view_of(), key, boot) is Option.None
+    let narrow = raw.clone()
+    blood.codec.set_le(mut narrow, 48u64, 1u64, 4u64)
+    let narrow_sealed: Vec<u8> = sv_reseal(narrow)
+    assert stat_v3_decode(narrow_sealed.view_of(), key, boot) is Option.None
+    // Paths must be normalized and unique, and every entry a regular file in a real nsec range.
+    let none: Vec<u8> = []
+    let one_a: Vec<StatFileV3> = [sv_file(a, da)]
+    let absolute: Vec<str> = ["/src/a.blood"]
+    let climbing: Vec<str> = ["src/../a.blood"]
+    let absolute_raw: Vec<u8> = stat_v3_encode(sv_cache(absolute, one_a, none), key, boot)
+    let climbing_raw: Vec<u8> = stat_v3_encode(sv_cache(climbing, one_a, none), key, boot)
+    // Insert the duplicate in the wire bytes: a Map would coalesce it before encoding.
+    let twice = raw.clone()
+    let second = STAT_V3_HEAD + STAT_V3_ENTRY + paths[1].len()
+    assert twice[second + 8] == 'b'
+    twice[second + 8] = 'a'
+    let twice_raw = sv_reseal(twice)
+    assert stat_v3_decode(absolute_raw.view_of(), key, boot) is Option.None
+    assert stat_v3_decode(climbing_raw.view_of(), key, boot) is Option.None
+    assert stat_v3_decode(twice_raw.view_of(), key, boot) is Option.None
+    let bad_mtime: Vec<StatFileV3> = [sv_file(blood.drive_core.ProbeStat { mtime_nsec: 1000000000i64, ..a }, da)]
+    let bad_ctime: Vec<StatFileV3> = [sv_file(blood.drive_core.ProbeStat { ctime_nsec: -1i64, ..a }, da)]
+    let dir_mode: Vec<StatFileV3> = [sv_file(blood.drive_core.ProbeStat { mode: 16877u16, ..a }, da)]
+    let one_path: Vec<str> = ["src/a.blood"]
+    let bad_mtime_raw: Vec<u8> = stat_v3_encode(sv_cache(one_path, bad_mtime, none), key, boot)
+    let bad_ctime_raw: Vec<u8> = stat_v3_encode(sv_cache(one_path, bad_ctime, none), key, boot)
+    let dir_mode_raw: Vec<u8> = stat_v3_encode(sv_cache(one_path, dir_mode, none), key, boot)
+    assert stat_v3_decode(bad_mtime_raw.view_of(), key, boot) is Option.None
+    assert stat_v3_decode(bad_ctime_raw.view_of(), key, boot) is Option.None
+    assert stat_v3_decode(dir_mode_raw.view_of(), key, boot) is Option.None
+    // A zero digest is partial membership: it never decodes into a certifiable entry.
+    let zeroed: Vec<StatFileV3> = [sv_file(a, blood.zero_hash())]
+    let zeroed_raw: Vec<u8> = stat_v3_encode(sv_cache(one_path, zeroed, none), key, boot)
+    let Option.Some(kept) = stat_v3_decode(zeroed_raw.view_of(), key, boot) else { assert false; return }
+    assert kept.sources.len() == 0u64
+}
+
+priv fn sv_raw_frame(key: blood.Hash, boot_id: blood.drive_core.BootId, entries: Vec<(str, blood.drive_core.ProbeStat, blood.Hash)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    blood.codec.put_le(mut out, STAT_V3_MAGIC, 8)
+    blood.codec.put_hash(mut out, key)
+    blood.codec.put_le(mut out, entries.len(), 8)
+    blood.codec.put_le(mut out, 0u64, 4)
+    let boot_bytes = boot_id.to_bytes()
+    out.push_bytes(boot_bytes[0..16])
+    for (p, st, h) in entries {
+        blood.codec.put_le(mut out, p.len(), 4)
+        for i in 0..p.len() { out.push(p.byte(i)) }
+        stat_v3_put_stat(mut out, st)
+        blood.codec.put_hash(mut out, h)
+    }
+    for _ in 0u64..STAT_V3_TRAILER { out.push(0u8) }
+    sv_reseal(out)
+}
+
+test "stat v3: decode rejects duplicate paths involving zero digests and accepts unsorted distinct entries" {
+    let key = blood.ingest.source_digest("tree-zero-dup")
+    let boot = stat_test_boot(1)?
+    let a = sv_stat(1u64, 2u64, 3u64)
+    let b = sv_stat(4u64, 5u64, 6u64)
+    let c = sv_stat(7u64, 8u64, 9u64)
+    let da = blood.ingest.source_digest("alpha")
+    let dc = blood.ingest.source_digest("gamma")
+    let zero = blood.zero_hash()
+    assert stat_v3_decode(sv_raw_frame(key, boot, [("src/a.blood", a, zero), ("src/a.blood", b, zero)]).view_of(), key, boot) is .None
+    assert stat_v3_decode(sv_raw_frame(key, boot, [("src/a.blood", a, da), ("src/a.blood", b, zero)]).view_of(), key, boot) is .None
+    assert stat_v3_decode(sv_raw_frame(key, boot, [("src/a.blood", a, zero), ("src/a.blood", b, da)]).view_of(), key, boot) is .None
+    assert stat_v3_decode(sv_raw_frame(key, boot, [("src/a.blood", blood.drive_core.ProbeStat { mode: 16877u16, ..a }, zero)]).view_of(), key, boot) is .None
+    assert stat_v3_decode(sv_raw_frame(key, boot, [("src/a.blood", blood.drive_core.ProbeStat { mtime_nsec: 1000000000i64, ..a }, zero)]).view_of(), key, boot) is .None
+    let .Some(ok) = stat_v3_decode(sv_raw_frame(key, boot, [("src/z.blood", c, dc), ("src/m.blood", b, zero), ("src/a.blood", a, da)]).view_of(), key, boot) else { assert false; return }
+    assert ok.sources.len() == 2u64
+    assert ok.sources.contains("src/a.blood") && ok.sources.contains("src/z.blood") && !ok.sources.contains("src/m.blood")
+}
+
+test "query_v2_capture_digests matches query_v2_capture digests and faults without populating ops" {
+    provide { std.os.Libc } {
+        let dir = sv_scratch("b2-cap-digests")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir/src")?
+        let a_txt = "namespace app;\nfn a() -> u64 { 1 }\n"
+        let b_txt = "namespace app;\nfn b() -> u64 { 2 }\n"
+        sv_put(mut disk, "$dir/src/a.blood", a_txt.clone())?
+        sv_put(mut disk, "$dir/src/b.blood", b_txt.clone())?
+        let app_id = blood.PackageId { hi: 1u64, lo: 1u64 }
+        let app_meta = blood.PkgMeta { id: app_id, trust: .User, allow_ffi: false, root: "src", entry: "" }
+        let names = Map.new<blood.PackageId, str>()
+        names.insert(app_id, "app")
+        let files: Vec<blood.drive_core.ManifestFile> = [
+            blood.drive_core.ManifestFile { path: "src/a.blood", batch: "app" },
+            blood.drive_core.ManifestFile { path: "src/b.blood", batch: "app" },
+        ]
+        let prog = blood.drive_core.PkgProgram { root: .None, files, pkgs: [app_meta], names }
+        let settled = std.os.target_os() != 2u8 &&
+            sv_settle_probe(mut disk, dir.clone(), "src/a.blood", blood.ingest.source_digest(a_txt)) &&
+            sv_settle_probe(mut disk, dir.clone(), "src/b.blood", blood.ingest.source_digest(b_txt))
+        let s_full = StatCacheV3 {}
+        let s_dig = StatCacheV3 {}
+        let full = query_v2_capture(mut disk, dir.clone(), prog.clone(), mut s_full, true)
+        let dig = query_v2_capture_digests(mut disk, dir.clone(), prog.clone(), mut s_dig, true)
+        assert full.faults.len() == 0u64 && dig.faults.len() == 0u64
+        assert full.digests == dig.digests && dig.digests.len() == 2u64
+        assert full.delta.ops.len() == 2u64 && dig.delta.ops.len() == 0u64
+        assert full.delta.pkgs.len() == 1u64 && dig.delta.pkgs.len() == 0u64 && dig.omitted.len() == 0u64
+        assert s_full.dirty == s_dig.dirty && s_full.sources.len() == s_dig.sources.len()
+
+        // Warm stat-cache hit path matches full capture digests while leaving `omitted` empty.
+        let full2 = query_v2_capture(mut disk, dir.clone(), prog.clone(), mut s_full, true)
+        let dig2 = query_v2_capture_digests(mut disk, dir.clone(), prog.clone(), mut s_dig, true)
+        if settled {
+            assert s_full.sources.len() == 2u64 && full2.omitted.len() == 2u64
+        }
+        assert full2.digests == dig2.digests && dig2.delta.ops.len() == 0u64 && dig2.omitted.len() == 0u64
+
+        // Missing file and unnameable entry still produce matching faults.
+        let bad_prog = blood.drive_core.PkgProgram {
+            root: .None,
+            files: [blood.drive_core.ManifestFile { path: "src/missing.blood", batch: "app" }],
+            pkgs: [],
+            names: Map.new(),
+            unnameable: ["src/bad.blood"],
+        }
+        let s_b1 = StatCacheV3 {}
+        let s_b2 = StatCacheV3 {}
+        let bf = query_v2_capture(mut disk, dir.clone(), bad_prog.clone(), mut s_b1, false)
+        let bd = query_v2_capture_digests(mut disk, dir, bad_prog, mut s_b2, false)
+        assert bf.faults.len() == 2u64 && bd.faults.len() == 2u64 && bd.digests.len() == 0u64
+        for i in 0u64..2u64 { assert bf.faults[i].path == bd.faults[i].path && bf.faults[i].diags.len() == bd.faults[i].diags.len() }
+    }
+}
+
+test "stat v3: the root key follows the workspace and not the checkout head" {
+    provide { std.os.Libc } {
+        let dir = sv_scratch("b2-stat-v3-root")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir/one/src")?
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir/two/src")?
+        let one_txt = "namespace app;\nfn fa() -> u64 { 11 }\n"
+        let two_txt = "namespace app;\nfn fa() -> u64 { 22 }\n"
+        let settle_txt = "namespace app;\nfn s() -> u64 { 1 }\n"
+        sv_put(mut disk, "$dir/one/src/a.blood", one_txt)?
+        sv_put(mut disk, "$dir/two/src/a.blood", two_txt)?
+        sv_put(mut disk, "$dir/one/settle.blood", settle_txt)?
+        let Option.Some(key_one) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/one") else { assert false; return }
+        let Option.Some(again) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/one") else { assert false; return }
+        assert key_one.eq(again)
+        let Option.Some(key_two) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/two") else { assert false; return }
+        assert !key_one.eq(key_two)
+        // Another landing of the same workspace keeps the same identity.
+        sv_put(mut disk, "$dir/one/src/head.blood", "namespace app;\nfn head() -> u64 { 3 }\n")?
+        let Option.Some(moved) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/one") else { assert false; return }
+        assert moved.eq(key_one)
+        assert sv_settle_probe(mut disk, "$dir/one", "settle.blood", blood.ingest.source_digest(settle_txt))
+        let want = blood.ingest.source_digest(one_txt)
+        let cache: StatCacheV3 = StatCacheV3 {}
+        let Option.Some((cold_digest, cold_skipped)) = sv_captured(sv_capture(mut disk, "$dir/one", "src/a.blood", false, mut cache)) else { assert false; return }
+        assert cold_digest == want && !cold_skipped && cache.sources.len() == 1u64
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        stat_v3_save(mut disk, "$dir/cache", Option.Some(key_one), cache)
+        let saved: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key_one))
+        assert saved.sources.len() == 1u64
+        // A later landing in the same workspace keeps every still-matching clean hit.
+        sv_put(mut disk, "$dir/one/src/later.blood", "namespace app;\nfn later() -> u64 { 4 }\n")?
+        let relanded: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key_one))
+        let Option.Some((land_digest, land_skipped)) = sv_captured(sv_capture(mut disk, "$dir/one", "src/a.blood", true, mut relanded)) else { assert false; return }
+        assert land_digest == want
+        if std.os.target_os() != 2u8 {
+            assert land_skipped && relanded.sources.len() == 1u64 && !relanded.dirty
+        }
+        // The identical relative path under another workspace is not this workspace's shard.
+        let elsewhere: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key_two))
+        assert elsewhere.sources.len() == 0u64
+        let keyless: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option<blood.Hash>.None)
+        assert keyless.sources.len() == 0u64
+        let Option.Some((two_digest, two_skipped)) = sv_captured(sv_capture(mut disk, "$dir/two", "src/a.blood", false, mut elsewhere)) else { assert false; return }
+        assert two_digest.eq(blood.ingest.source_digest(two_txt)) && !two_digest.eq(want) && !two_skipped
+        // A clean cache writes nothing, and a frame this compiler cannot trust never certifies.
+        let kept_bytes: Vec<u8> = blood.drive_core.disk_read(mut disk, "$dir/cache")?
+        stat_v3_save(mut disk, "$dir/cache", Option.Some(key_one), relanded)
+        let same_bytes: Vec<u8> = blood.drive_core.disk_read(mut disk, "$dir/cache")?
+        assert kept_bytes == same_bytes
+        let broken: Vec<u8> = kept_bytes.clone()
+        broken[5] = 50u8
+        blood.drive_core.disk_replace(mut disk, "$dir/cache", broken)?
+        let distrust: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key_one))
+        assert distrust.sources.len() == 0u64
+    }
+}
+
+test "stat v3: one edited file keeps 699 warm entries and warm probes open nothing" {
+    provide { std.os.Libc } {
+        let dir = sv_scratch("b2-stat-v3-shard")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir/proj/src")?
+        let wants: Vec<blood.Hash> = []
+        for i in 0..700u64 {
+            let name: str = sv_pad(i)
+            let src: str = "namespace app;\nfn f$name() -> u64 { $i }\n"
+            sv_put(mut disk, "$dir/proj/src/f$name.blood", src)?
+            wants.push(blood.ingest.source_digest(src))
+        }
+        let settle_txt = "namespace app;\nfn s() -> u64 { 1 }\n"
+        sv_put(mut disk, "$dir/proj/settle.blood", settle_txt)?
+        assert sv_settle_probe(mut disk, "$dir/proj", "settle.blood", blood.ingest.source_digest(settle_txt))
+        let cache: StatCacheV3 = StatCacheV3 {}
+        let warm: u64 = 0u64
+        for i in 0..700u64 {
+            let name: str = sv_pad(i)
+            let Option.Some((digest, _)) = sv_captured(sv_capture(mut disk, "$dir/proj", "src/f$name.blood", false, mut cache)) else { assert false; return }
+            if digest.eq(wants[i]) { warm = warm + 1u64 }
+        }
+        assert warm == 700u64
+        assert cache.sources.len() == 700u64
+        assert cache.dirty
+        let Option.Some(key) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/proj") else { assert false; return }
+        // Persistence requires host_boot_id() (Linux/macOS); Windows stays off source-stat reuse.
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        stat_v3_save(mut disk, "$dir/cache", Option.Some(key), cache)
+        let loaded: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key))
+        assert loaded.sources.len() == 700u64 && !loaded.dirty
+        // One edit evicts exactly that entry and leaves the other 699 alone. Sample the shared
+        // cutoff and open the pinned root before the edit: every earlier fixture already cleared
+        // its settle-probe, so they stay before this cutoff while f350's new stamp lands after it.
+        let cutoff = blood.drive_core.probe_cutoff()
+        let probe = capture_dir_probe_open("$dir/proj", true)
+        defer capture_dir_probe_close(move probe)
+        let prof = blood.drive_core.RunProfile.off()
+        let edited_txt = "namespace app;\nfn f350() -> u64 { 999 }\n"
+        let edited_want = blood.ingest.source_digest(edited_txt)
+        sv_put(mut disk, "$dir/proj/src/f350.blood", edited_txt)?
+        let kept: u64 = 0u64
+        for i in 0..700u64 {
+            let name: str = sv_pad(i)
+            match capture_file(mut disk, "$dir/proj", "src/f$name.blood", cutoff, mut probe, mut loaded, true, mut prof) {
+                Result.Ok((_, digest, skipped)) => {
+                    if i == 350u64 {
+                        assert !skipped && digest.eq(edited_want)
+                    } else if skipped && digest.eq(wants[i]) {
+                        kept = kept + 1u64
+                    } else {
+                        assert false; return
+                    }
+                }
+                Result.Err { .. } => { assert false; return }
+            }
+        }
+        assert kept == 699u64
+        assert loaded.sources.len() == 699u64
+        assert loaded.sources.lookup_str("src/f350.blood") is Option.None
+        loaded.dirty = false
+        for i in 0..700u64 {
+            if i == 350 { continue }
+            let rel = "src/f${sv_pad(i)}.blood"
+            let Option.Some((digest, skipped)) = sv_captured(sv_capture(mut disk, "$dir/proj", rel, true, mut loaded)) else { assert false; return }
+            assert digest.eq(wants[i]) && skipped
+        }
+        assert !loaded.dirty && loaded.sources.len() == 699u64
+        // Even a link to the original inode is not a verified checkout parent.
+        provide { StatV3TestFs } { let _ = StatV3TestFs.rename("$dir/proj/src", "$dir/proj/keep")? }
+        provide { StatV3TestFs } { let _ = StatV3TestFs.symlink("keep", "$dir/proj/src")? }
+        let msg = sv_capture_error(sv_capture(mut disk, "$dir/proj", "src/f000.blood", true, mut loaded))
+        assert msg.contains("cannot read this file") && msg.contains("symbolic link")
+        assert loaded.sources.lookup_str("src/f000.blood") is Option.None
+    }
+}
+
+test "stat v3: swapped parents, link leaves, FIFOs and malformed bytes never read clean" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = sv_scratch("b2-stat-v3-refuse")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let text = "namespace app;\nfn fa() -> u64 { 11 }\n"
+        let settle_txt = "namespace app;\nfn s() -> u64 { 1 }\n"
+        let leaf_txt = "namespace app;\nfn leaf() -> u64 { 1 }\n"
+        let bad_txt = "namespace app;\nfn bad() -> u64 { 7 }\n"
+        let want = blood.ingest.source_digest(text)
+        let bad_want = blood.ingest.source_digest(bad_txt)
+        let leaf_want = blood.ingest.source_digest(leaf_txt)
+        for active in [false, true] {
+            let base = if active { "$dir/on" } else { "$dir/off" }
+            let proj = "$base/proj"
+            let swap = "$base/swap"
+            blood.drive_core.disk_make_dir_all(mut disk, "$proj/src")?
+            blood.drive_core.disk_make_dir_all(mut disk, "$swap/pkg")?
+            blood.drive_core.disk_make_dir_all(mut disk, "$swap/away")?
+            sv_put(mut disk, "$proj/src/a.blood", text)?
+            sv_put(mut disk, "$proj/src/bad.blood", bad_txt)?
+            sv_put(mut disk, "$swap/pkg/leaf.blood", leaf_txt)?
+            sv_put(mut disk, "$swap/away/leaf.blood", leaf_txt)?
+            sv_put(mut disk, "$base/escape.blood", text)?
+            let malformed: Vec<u8> = [255u8, 253u8, 45u8]
+            sv_put_bytes(mut disk, "$proj/src/malformed.blood", malformed)?
+            sv_put(mut disk, "$proj/settle.blood", settle_txt)?
+            provide { StatV3TestFs } {
+                let _ = StatV3TestFs.symlink("a.blood", "$proj/src/link.blood")?
+                let _ = StatV3TestFs.symlink("nowhere.blood", "$proj/src/dangle.blood")?
+                let _ = StatV3TestFs.mkfifo("$proj/src/hang.blood", 438u32)?
+            }
+            assert sv_settle_probe(mut disk, proj.clone(), "settle.blood", blood.ingest.source_digest(settle_txt))
+            let cache: StatCacheV3 = StatCacheV3 {}
+            let Option.Some((digest_a, skipped_a)) = sv_captured(sv_capture(mut disk, proj.clone(), "src/a.blood", active, mut cache)) else { assert false; return }
+            assert digest_a.eq(want) && !skipped_a && cache.sources.len() == 1u64
+            let Option.Some((digest_bad, skipped_bad)) = sv_captured(sv_capture(mut disk, proj.clone(), "src/bad.blood", active, mut cache)) else { assert false; return }
+            assert digest_bad.eq(bad_want) && !skipped_bad && cache.sources.len() == 2u64
+
+            // Every special leaf, directory, escape and malformed file is a fault, never a clean read.
+            let msg_link = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/link.blood", active, mut cache))
+            assert msg_link.contains("cannot read this file") && msg_link.contains("symbolic link")
+            let msg_dangle = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/dangle.blood", active, mut cache))
+            assert msg_dangle.contains("cannot read this file") && msg_dangle.contains("symbolic link")
+            let msg_fifo = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/hang.blood", active, mut cache))
+            assert msg_fifo.contains("cannot read this file") && msg_fifo.contains("not a regular file")
+            let msg_dir = sv_capture_error(sv_capture(mut disk, proj.clone(), "src", active, mut cache))
+            assert msg_dir.contains("cannot read this file") && msg_dir.contains("not a regular file")
+            let msg_malformed = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/malformed.blood", active, mut cache))
+            assert msg_malformed.contains("invalid UTF-8")
+            assert cache.sources.lookup_str("src/malformed.blood") is Option.None
+            let msg_missing = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/missing.blood", active, mut cache))
+            assert msg_missing == "cannot read this file"
+            let msg_escape = sv_capture_error(sv_capture(mut disk, proj.clone(), "../escape.blood", active, mut cache))
+            assert msg_escape.contains("cannot read this file") && msg_escape.contains("normalized")
+            let msg_empty = sv_capture_error(sv_capture(mut disk, proj.clone(), "", active, mut cache))
+            assert msg_empty.contains("cannot read this file") && msg_empty.contains("normalized")
+            // None of those neighbours disturbed the warm entries.
+            let Option.Some((again_digest, again_skipped)) = sv_captured(sv_capture(mut disk, proj.clone(), "src/a.blood", active, mut cache)) else { assert false; return }
+            assert again_digest.eq(want) && again_skipped && cache.sources.len() == 2u64
+
+            // A decode failure on a previously cached path evicts it and marks the cache dirty.
+            let bad: Vec<u8> = [255u8, 254u8, 45u8]
+            sv_put_bytes(mut disk, "$proj/src/bad.blood", bad)?
+            cache.dirty = false
+            let msg_bad = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/bad.blood", active, mut cache))
+            assert msg_bad.contains("invalid UTF-8")
+            assert cache.sources.lookup_str("src/bad.blood") is Option.None
+            assert cache.dirty && cache.sources.len() == 1u64
+
+            // An I/O failure on a previously cached path is never evidence of a clean source.
+            provide { StatV3TestFs } { let _ = StatV3TestFs.chmod("$proj/src/a.blood", 0u32)? }
+            cache.dirty = false
+            let msg_a = sv_capture_error(sv_capture(mut disk, proj.clone(), "src/a.blood", active, mut cache))
+            assert msg_a == "cannot read this file: could not be opened (errno 13)"
+            assert cache.sources.lookup_str("src/a.blood") is Option.None
+            assert cache.dirty && cache.sources.len() == 0u64
+            provide { StatV3TestFs } { let _ = StatV3TestFs.chmod("$proj/src/a.blood", 420u32)? }
+
+            // A parent swapped for a link to a directory holding the same bytes is refused, not read.
+            let Option.Some((leaf_digest, leaf_skipped)) = sv_captured(sv_capture(mut disk, swap.clone(), "pkg/leaf.blood", active, mut cache)) else { assert false; return }
+            assert leaf_digest.eq(leaf_want) && !leaf_skipped && cache.sources.len() == 1u64
+            provide { StatV3TestFs } { let _ = StatV3TestFs.rename("$swap/pkg", "$swap/kept")? }
+            provide { StatV3TestFs } { let _ = StatV3TestFs.symlink("away", "$swap/pkg")? }
+            let msg_leaf = sv_capture_error(sv_capture(mut disk, swap.clone(), "pkg/leaf.blood", active, mut cache))
+            assert msg_leaf.contains("symbolic link")
+            assert cache.sources.lookup_str("pkg/leaf.blood") is Option.None
+            let msg_leaf_missing = sv_capture_error(sv_capture(mut disk, swap.clone(), "pkg/missing.blood", active, mut cache))
+            assert msg_leaf_missing.contains("symbolic link")
+            assert cache.sources.len() == 0u64
+        }
+    }
+}
+
+test "stat v3: a same-size rewrite with a backdated mtime forces verification" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = sv_scratch("b2-stat-v3-racy")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir/proj/src")?
+        let before = "namespace app;\nfn fa() -> u64 { 11 }\n"
+        let after = "namespace app;\nfn fa() -> u64 { 22 }\n"
+        let settle_txt = "namespace app;\nfn s() -> u64 { 1 }\n"
+        assert before.len() == after.len()
+        sv_put(mut disk, "$dir/proj/src/a.blood", before)?
+        sv_put(mut disk, "$dir/proj/settle.blood", settle_txt)?
+        assert sv_settle_probe(mut disk, "$dir/proj", "settle.blood", blood.ingest.source_digest(settle_txt))
+        let want = blood.ingest.source_digest(before)
+        let cache: StatCacheV3 = StatCacheV3 {}
+        let Option.Some((before_digest, before_skipped)) = sv_captured(sv_capture(mut disk, "$dir/proj", "src/a.blood", false, mut cache)) else { assert false; return }
+        assert before_digest.eq(want) && !before_skipped && cache.sources.len() == 1u64
+        // Same length, same inode, and the old mtime put back: only the write's ctime can tell.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "cp -p \"$1\" \"$2\" && sleep 0.05 && printf '%s' \"$3\" | dd of=\"$1\" conv=notrunc status=none && touch -r \"$2\" \"$1\"")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, "$dir/proj/src/a.blood")
+        std.sys.arg(mut cmd, "$dir/a.ref")
+        std.sys.arg(mut cmd, after)
+        let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        let after_want = blood.ingest.source_digest(after)
+        let Option.Some((changed_digest, changed_skipped)) = sv_captured(sv_capture(mut disk, "$dir/proj", "src/a.blood", true, mut cache)) else { assert false; return }
+        assert changed_digest.eq(after_want) && !changed_digest.eq(want) && !changed_skipped
+        match cache.sources.lookup_str("src/a.blood") {
+            Option.Some(row) => assert row.digest.eq(after_want) && !row.digest.eq(want)
+            Option.None => ()
+        }
+        let Option.Some((clean_digest, _)) = sv_captured(sv_capture(mut disk, "$dir/proj", "src/a.blood", false, mut cache)) else { assert false; return }
+        assert clean_digest.eq(after_want)
+    }
+}
+
+test "stat v3: load ignores a planted symlink, FIFO or directory without following or hanging" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = sv_scratch("b2-stat-v3-nofollow")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let key = blood.ingest.source_digest("workspace-root")
+        let digest = blood.ingest.source_digest("source a")
+        let st = sv_stat(11u64, 22u64, 33u64)
+        let seed = sv_cache(["src/a.blood"], [sv_file(st, digest)], [7u8, 8u8])
+        seed.dirty = true
+        let slot = "$dir/sources.stat"
+
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        // A regular valid sources.stat loads cleanly.
+        stat_v3_save(mut disk, slot, .Some(key), seed.clone())
+        let regular = stat_v3_load(mut disk, slot, .Some(key))
+        assert regular.sources.len() == 1u64 && regular.discovery == [7u8, 8u8]
+        let .Some(fa) = regular.sources.lookup_str("src/a.blood") else { assert false; return }
+        assert fa.observed.eq(st) && fa.digest.eq(digest)
+
+        // A planted directory at sources.stat is treated as an empty cache.
+        std.sys.Fs.remove(slot)?
+        std.sys.Fs.make_dir_all(slot)?
+        let from_dir = stat_v3_load(mut disk, slot, .Some(key))
+        assert from_dir.sources.len() == 0u64 && from_dir.discovery.len() == 0u64
+        std.os.remove_all(slot)?
+
+        // POSIX-only: Windows has no FIFOs, and symlinks require privileges there.
+        if std.os.target() is .Windows { return }
+
+        // A planted symlink pointing to a valid StatCacheV3 shard under the very same key is never followed.
+        let decoy = "$dir/decoy.stat"
+        let .Some(live_boot) = blood.drive_core.host_boot_id() else { assert false; return }
+        let decoy_bytes = stat_v3_encode(seed, key, live_boot)
+        std.sys.Fs.write(decoy, decoy_bytes.clone())?
+        provide { StatV3TestFs } { let _ = StatV3TestFs.symlink(decoy, slot)? }
+        let from_link = stat_v3_load(mut disk, slot, .Some(key))
+        assert from_link.sources.len() == 0u64 && from_link.discovery.len() == 0u64
+        // Saving over a planted symlink replaces the link atomically without writing through to the decoy.
+        let replacement = sv_cache(["src/b.blood"], [sv_file(sv_stat(44u64, 55u64, 66u64), blood.ingest.source_digest("source b"))], [9u8])
+        replacement.dirty = true
+        stat_v3_save(mut disk, slot, .Some(key), replacement.clone())
+        assert std.sys.Fs.lstat(slot)?.kind is std.sys.FileKind.File
+        assert std.sys.Fs.read(decoy)? == decoy_bytes
+        let after_link_save = stat_v3_load(mut disk, slot, .Some(key))
+        assert after_link_save.sources.len() == 1u64 && after_link_save.sources.contains_str("src/b.blood")
+
+        // A planted writerless FIFO returns empty immediately without hanging, and saving replaces it.
+        std.sys.Fs.remove(slot)?
+        provide { StatV3TestFs } { let _ = StatV3TestFs.mkfifo(slot, 420u32)? }
+        let from_fifo = stat_v3_load(mut disk, slot, .Some(key))
+        assert from_fifo.sources.len() == 0u64 && from_fifo.discovery.len() == 0u64
+        stat_v3_save(mut disk, slot, .Some(key), seed)
+        assert std.sys.Fs.lstat(slot)?.kind is std.sys.FileKind.File
+        let after_fifo_save = stat_v3_load(mut disk, slot, .Some(key))
+        assert after_fifo_save.sources.len() == 1u64 && after_fifo_save.sources.contains_str("src/a.blood")
+    }
+}
+
+test "stat v3: repeat-hit and scoped checks refresh sources.stat while keeping frozen and cold read-only" {
+    blood.dev_x64.enable_test_host_override()
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = sv_scratch("b2-stat-v3-refresh")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all("$root/a")?
+        std.sys.Fs.make_dir_all("$root/b")?
+        let a_src = "namespace a;\npub fn fa() -> u64 { 1u64 }\n"
+        let b_src = "namespace b;\npub fn fb() -> u64 { 2u64 }\n"
+        std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str("Workspace { members: [\"a\", \"b\"] }\n"))?
+        std.sys.Fs.write("$root/a/package.blood", std.bytes.of_str("Package { name: \"a\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$root/b/package.blood", std.bytes.of_str("Package { name: \"b\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$root/a/a.blood", std.bytes.of_str(a_src.clone()))?
+        std.sys.Fs.write("$root/b/b.blood", std.bytes.of_str(b_src.clone()))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 11, c: 13, d: 17 }, "")?
+        let lib = QueryStd {}
+        let stat_path = "${k2_cache_dir(db.clone())}/sources.stat"
+        let read_idx = blood.drive_core.ProfileStage.CaptureReadHash.wire_ordinal()
+        let stat_idx = blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()
+
+        let bare = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let scoped = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: ["a/"] } }
+        let p0 = qv2_test_profile()
+        assert qv2_run(bare.clone(), root.clone(), mut lib, id.clone(), mut p0)?.code == 0u8
+        assert sv_settle_probe(mut disk, root.clone(), "a/a.blood", blood.ingest.source_digest(a_src.clone()))
+        assert sv_settle_probe(mut disk, root.clone(), "b/b.blood", blood.ingest.source_digest(b_src))
+
+        // Delete sources.stat to simulate a missing or unseeded cache beside a warm seal.
+        let _ = try std.sys.Fs.remove(stat_path.clone())
+        let p_frz = qv2_test_profile()
+        assert qv2_run(CliInvocation { read_only_store: true, ..scoped.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?.code == 0u8
+        assert p_frz.stats[read_idx].calls == 2u64
+        assert !(std.sys.Fs.exists(stat_path.clone()) ?? true)
+
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let p_cold = qv2_test_profile()
+        assert qv2_run(scoped.clone(), root.clone(), mut lib, id.clone(), mut p_cold)?.code == 0u8
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        assert !(std.sys.Fs.exists(stat_path.clone()) ?? true)
+
+        // First unfrozen scoped repeat hit hashes settled files and persists sources.stat; second skips hashing.
+        let p_s1 = qv2_test_profile()
+        assert qv2_run(scoped.clone(), root.clone(), mut lib, id.clone(), mut p_s1)?.code == 0u8
+        assert p_s1.stats[read_idx].calls == 2u64 && (std.sys.Fs.exists(stat_path.clone()) ?? false)
+        let saved_bytes = std.sys.Fs.read(stat_path.clone())?
+        let p_s2 = qv2_test_profile()
+        assert qv2_run(scoped.clone(), root.clone(), mut lib, id.clone(), mut p_s2)?.code == 0u8
+        assert p_s2.stats[stat_idx].calls == 2u64 && p_s2.stats[read_idx].calls == 0u64
+        assert std.sys.Fs.read(stat_path.clone())? == saved_bytes
+
+        // A stale-root shard (e.g. copied store/worktree) is replaced on a bare repeat hit.
+        let .Some(live_boot) = blood.drive_core.host_boot_id() else { assert false; return }
+        let foreign = stat_v3_encode(StatCacheV3 {}, blood.ingest.source_digest("foreign-root"), live_boot)
+        std.sys.Fs.write(stat_path.clone(), foreign)?
+        let p_b1 = qv2_test_profile()
+        assert qv2_run(bare.clone(), root.clone(), mut lib, id.clone(), mut p_b1)?.code == 0u8
+        assert p_b1.stats[read_idx].calls == 2u64
+        let p_b2 = qv2_test_profile()
+        assert qv2_run(bare, root.clone(), mut lib, id.clone(), mut p_b2)?.code == 0u8
+        assert p_b2.stats[stat_idx].calls == 2u64 && p_b2.stats[read_idx].calls == 0u64
+
+        // A non-repeat scoped check (--json goes through full dispatch) also restores a missing shard.
+        std.sys.Fs.remove(stat_path.clone())?
+        let p_j1 = qv2_test_profile()
+        assert qv2_run(CliInvocation { format: .Json, ..scoped.clone() }, root.clone(), mut lib, id.clone(), mut p_j1)?.code == 0u8
+        assert std.sys.Fs.exists(stat_path.clone()) ?? false
+        let p_s3 = qv2_test_profile()
+        assert qv2_run(scoped.clone(), root.clone(), mut lib, id.clone(), mut p_s3)?.code == 0u8
+        assert p_s3.stats[read_idx].calls == 0u64
+
+        // A fresh edit is still re-hashed and caught without re-hashing unchanged siblings.
+        std.sys.Fs.write("$root/a/a.blood", std.bytes.of_str("namespace a;\npub fn fa() -> u64 { \"bad\" }\n"))?
+        let p_ed = qv2_test_profile()
+        assert qv2_run(scoped.clone(), root.clone(), mut lib, id.clone(), mut p_ed)?.code == 1u8
+        assert p_ed.stats[read_idx].calls == 1u64
+
+        // Restore and confirm sources.stat does not mask changes.
+        std.sys.Fs.write("$root/a/a.blood", std.bytes.of_str(a_src))?
+        let p_ok = qv2_test_profile()
+        assert qv2_run(scoped, root, mut lib, id, mut p_ok)?.code == 0u8
+    }
+}
+
+test "stat v3: evicting head, middle, tail and absent entries keeps remaining rows and dirty flag exact" {
+    let paths: Vec<str> = ["src/a.blood", "src/b.blood", "src/c.blood", "src/d.blood", "src/e.blood"]
+    let files: Vec<StatFileV3> = [
+        sv_file(sv_stat(1u64, 10u64, 100u64), blood.ingest.source_digest("a")),
+        sv_file(sv_stat(1u64, 20u64, 200u64), blood.ingest.source_digest("b")),
+        sv_file(sv_stat(1u64, 30u64, 300u64), blood.ingest.source_digest("c")),
+        sv_file(sv_stat(1u64, 40u64, 400u64), blood.ingest.source_digest("d")),
+        sv_file(sv_stat(1u64, 50u64, 500u64), blood.ingest.source_digest("e"))
+    ]
+    let empty: StatCacheV3 = StatCacheV3 {}
+    stat_v3_evict(mut empty, "src/missing.blood")
+    assert !empty.dirty && empty.sources.len() == 0u64
+
+    let cache: StatCacheV3 = sv_cache(paths, files, [7u8])
+    assert !cache.dirty && cache.sources.len() == 5u64
+
+    stat_v3_evict(mut cache, "src/missing.blood")
+    assert !cache.dirty && cache.sources.len() == 5u64
+
+    // Evict head ("a"), middle ("c"), and tail ("e"), resetting dirty between steps.
+    stat_v3_evict(mut cache, "src/a.blood")
+    assert cache.dirty && cache.sources.len() == 4u64 && !cache.sources.contains_str("src/a.blood")
+    cache.dirty = false
+    stat_v3_evict(mut cache, "src/a.blood")
+    assert !cache.dirty && cache.sources.len() == 4u64
+
+    stat_v3_evict(mut cache, "src/c.blood")
+    assert cache.dirty && cache.sources.len() == 3u64 && !cache.sources.contains_str("src/c.blood")
+    cache.dirty = false
+
+    stat_v3_evict(mut cache, "src/e.blood")
+    assert cache.dirty && cache.sources.len() == 2u64 && !cache.sources.contains_str("src/e.blood")
+
+    let Option.Some(fb) = cache.sources.lookup_str("src/b.blood") else { assert false; return }
+    assert fb.observed.eq(files[1].observed) && fb.digest.eq(files[1].digest)
+    let Option.Some(fd) = cache.sources.lookup_str("src/d.blood") else { assert false; return }
+    assert fd.observed.eq(files[3].observed) && fd.digest.eq(files[3].digest)
+
+    // Re-inserting an evicted key stores the new observation without disturbing siblings.
+    let updated: StatFileV3 = sv_file(sv_stat(2u64, 99u64, 999u64), blood.ingest.source_digest("c-new"))
+    cache.sources.insert("src/c.blood", updated)
+    assert cache.sources.len() == 3u64
+    let Option.Some(fc) = cache.sources.lookup_str("src/c.blood") else { assert false; return }
+    assert fc.observed.eq(updated.observed) && fc.digest.eq(updated.digest)
+    let Option.Some(fd2) = cache.sources.lookup_str("src/d.blood") else { assert false; return }
+    assert fd2.observed.eq(files[3].observed) && fd2.digest.eq(files[3].digest)
+}
+
+test "stat v3: bulk eviction encodes identically regardless of eviction order and supports re-insertion" {
+    let total: u64 = 129u64
+    let key: blood.Hash = blood.ingest.source_digest("bulk-evict-root")
+    let disc: Vec<u8> = [3u8, 1u8, 4u8]
+    let paths: Vec<str> = []
+    let files: Vec<StatFileV3> = []
+    let kept_paths: Vec<str> = []
+    let kept_files: Vec<StatFileV3> = []
+    let evict_idx: Vec<u64> = []
+    for i in 0..total {
+        let rel: str = "src/f${sv_pad(i)}.blood"
+        let row: StatFileV3 = sv_file(sv_stat(1u64, i + 1u64, i * 16u64), blood.ingest.source_digest("body-$i"))
+        if i % 3u64 == 1u64 {
+            kept_paths.push(rel.clone())
+            kept_files.push(row)
+        } else {
+            evict_idx.push(i)
+        }
+        paths.push(rel)
+        files.push(row)
+    }
+    assert evict_idx.len() == 86u64 && kept_paths.len() == 43u64
+
+    let fwd: StatCacheV3 = sv_cache(paths, files, disc)
+    let rev: StatCacheV3 = sv_cache(paths, files, disc)
+    let alt: StatCacheV3 = sv_cache(paths, files, disc)
+    let fresh: StatCacheV3 = sv_cache(kept_paths, kept_files, disc)
+
+    let m: u64 = evict_idx.len()
+    for k in 0..m {
+        stat_v3_evict(mut fwd, paths[evict_idx[k]])
+        stat_v3_evict(mut rev, paths[evict_idx[m - 1u64 - k]])
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = m
+    for step in 0..m {
+        if step % 2u64 == 0u64 {
+            stat_v3_evict(mut alt, paths[evict_idx[lo]])
+            lo = lo + 1u64
+        } else {
+            hi = hi - 1u64
+            stat_v3_evict(mut alt, paths[evict_idx[hi]])
+        }
+    }
+
+    assert fwd.dirty && rev.dirty && alt.dirty
+    assert fwd.sources.len() == 43u64 && rev.sources.len() == 43u64 && alt.sources.len() == 43u64
+    for i in 0..total {
+        if i % 3u64 == 1u64 {
+            let Option.Some(r_fwd) = fwd.sources.lookup_str(paths[i]) else { assert false; return }
+            let Option.Some(r_rev) = rev.sources.lookup_str(paths[i]) else { assert false; return }
+            let Option.Some(r_alt) = alt.sources.lookup_str(paths[i]) else { assert false; return }
+            assert r_fwd.observed.eq(files[i].observed) && r_fwd.digest.eq(files[i].digest)
+            assert r_rev.observed.eq(files[i].observed) && r_rev.digest.eq(files[i].digest)
+            assert r_alt.observed.eq(files[i].observed) && r_alt.digest.eq(files[i].digest)
+        } else {
+            assert !fwd.sources.contains_str(paths[i])
+            assert !rev.sources.contains_str(paths[i])
+            assert !alt.sources.contains_str(paths[i])
+        }
+    }
+
+    let boot = stat_test_boot(1)?
+    let want_raw: Vec<u8> = stat_v3_encode(fresh, key, boot)
+    assert stat_v3_encode(fwd, key, boot) == want_raw
+    assert stat_v3_encode(rev, key, boot) == want_raw
+    assert stat_v3_encode(alt, key, boot) == want_raw
+    let Option.Some(back) = stat_v3_decode(want_raw.view_of(), key, boot) else { assert false; return }
+    assert back.sources.len() == 43u64 && !back.dirty && stat_v3_encode(back, key, boot) == want_raw
+
+    // Re-insert evicted head, middle and tail entries and confirm encoded bytes still match.
+    let re_head: StatFileV3 = sv_file(sv_stat(9u64, 1u64, 11u64), blood.ingest.source_digest("re-head"))
+    let re_mid: StatFileV3 = sv_file(sv_stat(9u64, 2u64, 22u64), blood.ingest.source_digest("re-mid"))
+    let re_tail: StatFileV3 = sv_file(sv_stat(9u64, 3u64, 33u64), blood.ingest.source_digest("re-tail"))
+    fwd.sources.insert(paths[0].clone(), re_head)
+    fwd.sources.insert(paths[65].clone(), re_mid)
+    fwd.sources.insert(paths[128].clone(), re_tail)
+    rev.sources.insert(paths[128].clone(), re_tail)
+    rev.sources.insert(paths[65].clone(), re_mid)
+    rev.sources.insert(paths[0].clone(), re_head)
+    assert fwd.sources.len() == 46u64 && rev.sources.len() == 46u64
+    assert stat_v3_encode(fwd, key, boot) == stat_v3_encode(rev, key, boot)
+
+    // Drain all remaining entries to empty and verify a repeat eviction leaves dirty cleared.
+    for i in 0..total { stat_v3_evict(mut fwd, paths[i]) }
+    assert fwd.sources.len() == 0u64
+    fwd.dirty = false
+    stat_v3_evict(mut fwd, paths[0])
+    assert !fwd.dirty && fwd.sources.len() == 0u64
+}
+
+test "stat v3: encode avoids per-key clones and reallocations, and decode bulk-copies discovery" {
+    let key = blood.ingest.source_digest("alloc-root")
+    let boot = stat_test_boot(1)?
+    let cache = StatCacheV3 {}
+    for i in 0u64..64u64 {
+        let rev = 63u64 - i
+        let p = "src/sub_00/nested/module_component_entry_${rev}.blood"
+        cache.sources.insert(move p, sv_file(sv_stat(1u64, rev + 1u64, 100u64 + rev), blood.ingest.source_digest("d-${rev}")))
+    }
+    let disc: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    for i in 0u64..4096u64 { disc.push((i & 255u64).to_u8()) }
+    cache.discovery = disc.clone()
+
+    // One allocation for the u64 index order and one exact-sized allocation for the output frame.
+    let enc_before = std.perf.heap_allocs()
+    let raw = stat_v3_encode(cache, key, boot)
+    assert std.perf.heap_allocs() - enc_before == 2u64
+
+    let .Some(back) = stat_v3_decode(raw.view_of(), key, boot) else { assert false; return }
+    assert back.sources.len() == 64u64 && back.discovery == disc
+    assert stat_v3_encode(back, key, boot) == raw
+
+    // Decoding an empty-sources frame with a 4 KiB discovery payload allocates only that buffer.
+    let disc_only = stat_v3_encode(StatCacheV3 { discovery: disc.clone() }, key, boot)
+    let dec_before = std.perf.heap_allocs()
+    let .Some(disc_back) = stat_v3_decode(disc_only.view_of(), key, boot) else { assert false; return }
+    assert std.perf.heap_allocs() - dec_before == 1u64
+    assert disc_back.sources.len() == 0u64 && disc_back.discovery == disc
+}
+
+test "stat v3: frame rejects stale, zero, and legacy v3 boot_id for both sources and discovery" {
+    let key = blood.ingest.source_digest("boot-root")
+    let boot_a = stat_test_boot(1)?
+    let boot_b = stat_test_boot(2)?
+    let zero_boot = blood.codec.unpack_bytes<blood.drive_core.BootId>(b"\0\0")?
+    let st = sv_stat(11, 22, 33)
+    let da = blood.ingest.source_digest("source a")
+    let disc: Vec<u8> = [9u8, 8, 7, 6]
+    let seed = sv_cache(["src/a.blood"], [sv_file(st, da)], disc)
+
+    let raw_a = stat_v3_encode(seed, key, boot_a)
+    let .Some(hit_a) = stat_v3_decode(raw_a.view_of(), key, boot_a) else { assert false; return }
+    assert hit_a.sources.len() == 1 && hit_a.discovery == disc
+    assert stat_v3_decode(raw_a.view_of(), key, boot_b) is .None
+
+    // Resealed frames with a flipped or forged all-zero 16-byte boot ID miss completely.
+    let flipped_boot = raw_a.clone()
+    flipped_boot[52] = flipped_boot[52] ^ 1u8
+    let flipped_sealed = sv_reseal(flipped_boot)
+    assert stat_v3_decode(flipped_sealed.view_of(), key, boot_a) is .None
+
+    let zeroed_boot = raw_a.clone()
+    for i in 52..68 { zeroed_boot[i] = 0u8 }
+    let zeroed_sealed = sv_reseal(zeroed_boot)
+    assert stat_v3_decode(zeroed_sealed.view_of(), key, boot_a) is .None
+
+    // A legacy 52-byte-header v3 frame ("B2STC3\0\0", sealed with the v3 domain) is a clean miss,
+    // as is a v4-sized frame carrying the legacy v3 magic.
+    let legacy_v3: Vec<u8> = []
+    blood.codec.put_le(mut legacy_v3, 0x0000334354533242, 8)
+    blood.codec.put_hash(mut legacy_v3, key)
+    blood.codec.put_le(mut legacy_v3, 0, 8)
+    blood.codec.put_le(mut legacy_v3, disc.len(), 4)
+    legacy_v3.push_bytes(disc.view_of())
+    let legacy_sum = blood.digest("blood.stat-cache.v3", legacy_v3.view_of())
+    blood.codec.put_hash(mut legacy_v3, legacy_sum)
+    assert stat_v3_decode(legacy_v3.view_of(), key, boot_a) is .None
+
+    let v3_tag = raw_a.clone()
+    blood.codec.set_le(mut v3_tag, 0, 0x0000334354533242, 8)
+    assert stat_v3_decode(sv_reseal(v3_tag).view_of(), key, boot_a) is .None
+
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = sv_scratch("stat-boot-id")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let slot = "$dir/sources.stat"
+        let dirty_seed = seed.clone()
+        dirty_seed.dirty = true
+
+        if !(std.os.target() is .Linux | .MacOs) {
+            stat_v3_save(mut disk, slot, .Some(key), dirty_seed)
+            assert !(std.sys.Fs.exists(slot) ?? true)
+            let empty = stat_v3_load(mut disk, slot, .Some(key))
+            assert empty.sources.len() == 0 && empty.discovery.len() == 0
+            return
+        }
+
+        let .Some(live) = blood.drive_core.host_boot_id() else { assert false; return }
+        let live_packed = blood.codec.pack(live)
+        live_packed[0] = live_packed[0] ^ 1u8
+        let other = blood.codec.unpack_bytes<blood.drive_core.BootId>(live_packed.view_of())?
+        assert other != live
+
+        stat_v3_save(mut disk, slot, .Some(key), dirty_seed)
+        let on_disk = std.sys.Fs.read(slot)?
+        let live_bytes = live.to_bytes()
+        assert std.bytes.eq(on_disk[52..68], live_bytes[0..16])
+        let loaded = stat_v3_load(mut disk, slot, .Some(key))
+        assert loaded.sources.len() == 1 && loaded.discovery == disc
+
+        // Pre-reboot and forged all-zero shards drop both sources and discovery on load.
+        std.sys.Fs.write(slot, stat_v3_encode(seed, key, other))?
+        let after_reboot = stat_v3_load(mut disk, slot, .Some(key))
+        assert after_reboot.sources.len() == 0 && after_reboot.discovery.len() == 0
+
+        std.sys.Fs.write(slot, stat_v3_encode(seed, key, zero_boot))?
+        let after_zero = stat_v3_load(mut disk, slot, .Some(key))
+        assert after_zero.sources.len() == 0 && after_zero.discovery.len() == 0
+
+        // Re-saving stamps the live boot ID again.
+        stat_v3_save(mut disk, slot, .Some(key), dirty_seed)
+        let refreshed = stat_v3_load(mut disk, slot, .Some(key))
+        assert refreshed.sources.len() == 1 && refreshed.discovery == disc
+    }
+}

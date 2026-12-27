@@ -1,0 +1,358 @@
+/// Store record kinds, frames, content-addressed record keys, canonical move ordering, and record
+/// constructors (`text_record_with`, `slot_form_record`).
+namespace blood.ingest;
+
+/// What a pack frame holds. On disk it is one byte, `kind_byte`. The five after `Layout` are P2's
+/// core store records; their bytes are new, so every earlier record keeps its key. `Source`, `Tree`
+/// and `Tx` are the store plan's (commits carry their tree; one transaction frame per landing),
+/// appended for the same reason. `TreeCommit` is the commit that names its root tree, on a byte of
+/// its own: two schemas never share a kind byte. `SlotForm` is the Store v3 name-first form record
+/// (`Ref.Slot` with zero embedded `DefHash`es) and `Checkout` a branch's loaded files, appended last
+/// so all earlier ordinals stay identical. Nothing writes a `Form`, `Node` or `Tx` record any more
+/// (head files are the only branch names); each keeps its byte so every later ordinal stays.
+/// Unused variants (such as `Commit` at 12 and `TreeCommit` at 16) stay in place so `kind_byte`
+/// keeps bytes 4 (`Text`), 17 (`SlotForm`), and 19 (`SourceMap`) under `RECORD_KEY_DOMAIN`.
+@derive(blood.codec.WireOrdinal, blood.codec.WireValues, Copy)
+pub enum Kind { Form, Snap, Flat, Text, Pinned, Derived, Layout, Node, Manifest, Blob, Conflict, Commit, Source, Tree, Tx, TreeCommit, SlotForm, Checkout, SourceMap }
+
+/// A record to write to the pack: one shape for both entry points, `put` (under the lock) and
+/// `put_many` (one append).
+pub struct Record { kind: Kind, key: blood.Hash, payload: Vec<u8> }
+
+/// A frame's kind byte: the kind's declaration ordinal plus one; 0 means no frame.
+pub fn kind_byte(k: Kind) -> u8 { k.wire_ordinal().to_u8() + 1 }
+
+/// The key domain of a content record (`record_key`), named by `store_vintage` too, so a new key
+/// rule moves both in the same edit.
+pub const RECORD_KEY_DOMAIN: str = "b2.store.record.v1"
+
+/// Compile-time BLAKE3 `derive_key` context chaining value for `RECORD_KEY_DOMAIN` (18 bytes,
+/// within `derive_key_cv_short`'s 64-byte single block), so `record_key_view` does not re-compress
+/// the constant domain string on every record.
+priv const RECORD_KEY_CV: [u32; 8] = std.hash.derive_key_cv_short(RECORD_KEY_DOMAIN)
+
+/// A content record's key: its kind and payload under one domain.
+pub fn record_key(k: Kind, payload: Vec<u8>) -> blood.Hash { record_key_view(k, payload.view_of()) }
+
+/// Initialize a `Blake3` hasher keyed with `RECORD_KEY_CV` for reuse with [[record_key_view_with]],
+/// [[text_record_with]], [[text_record_span_with]], and [[slot_form_record_with]].
+pub fn record_key_hasher_new() -> std.hash.Blake3 {
+    std.hash.Blake3.derive_key_from_cv(RECORD_KEY_CV)
+}
+
+/// Like [[record_key_view]], resetting and reusing `h` (which must come from [[record_key_hasher_new]]).
+pub fn record_key_view_with(mut h: std.hash.Blake3, k: Kind, payload: [u8]) -> blood.Hash {
+    std.hash.Blake3.reset(mut h)
+    let kb: [u8; 1] = [kind_byte(k)]
+    h.update(kb)
+    h.update(payload)
+    blood.hash_from_bytes(h.finish())
+}
+
+/// `record_key` of a payload the caller keeps: the key rule reads a view, so a record that is
+/// about to store its payload hashes it without a copy.
+priv fn record_key_view(k: Kind, payload: [u8]) -> blood.Hash {
+    let h = record_key_hasher_new()
+    record_key_view_with(mut h, k, payload)
+}
+
+/// Two distinct `Move.Set` entries for the same binding name with no intervening `Move.Remove`.
+@derive(Eq)
+pub struct MoveConflict { name: str, first_path: str, second_path: str }
+
+priv fn hash_opt_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.eq(y)
+        _ => false
+    }
+}
+
+priv fn binding_eq(a: Binding, b: Binding) -> bool {
+    let Binding { name: an, lineage: al, form: af, targets: at, def: ad, text: ax, realm: ar, path: ap, facts: afacts } = a
+    let Binding { name: bn, lineage: bl, form: bf, targets: bt, def: bd, text: bx, realm: br, path: bp, facts: bfacts } = b
+    if an != bn || !al.eq(bl) || !af.eq(bf) || !ad.eq(bd) || ar != br || ap != bp || !hash_opt_eq(ax, bx) {
+        return false
+    }
+    let same_slot = match (afacts.slot, bfacts.slot) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.eq(y)
+        _ => false
+    }
+    if afacts.owner_tag() != bfacts.owner_tag() || !same_slot || at.len() != bt.len() {
+        return false
+    }
+    for i in 0..at.len() { if !target_eq(at[i], bt[i]) { return false } }
+    true
+}
+
+/// Canonical deduplicated move list: keeps `Move.Remove` followed by `Move.Set` (last-write-wins),
+/// collapses identical `Move.Set` entries, omits distinct concurrent `Move.Set` entries for the
+/// same binding name (returning each as a `MoveConflict` instead of silently overwriting), and
+/// orders `Move.Remove` ascending by name followed by `Move.Set` ascending by binding name, so
+/// `load` and `edit` emit bit-identical `Snap.moves` for the same delta.
+pub fn canonical_moves(move moves: Vec<Move>) -> (Vec<Move>, Vec<MoveConflict>) {
+    canonical_moves_on(move moves, 1u64)
+}
+
+/// `canonical_moves` sorting its keys across at most `workers` pool chunks (`canonical_move_keys`).
+/// The key order is total (ascending name, then ascending list index), so every width emits the
+/// same move and conflict lists.
+priv fn canonical_moves_on(move moves: Vec<Move>, workers: u64) -> (Vec<Move>, Vec<MoveConflict>) {
+    let n = moves.len()
+    if n <= 1 { return (moves, []) }
+    let keys = canonical_move_keys(moves.view_of(), workers)
+    let rem_idx: Vec<u64> = []
+    let set_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let conflicts: Vec<MoveConflict> = []
+    let k: u64 = 0
+    while k < n {
+        let first_idx = keys[k].idx
+        let has_rem = moves[first_idx] is Move.Remove { .. }
+        let last_rem = first_idx
+        let j = k + 1
+        while j < n && move_key_name_cmp(moves.view_of(), keys[j - 1], keys[j]) is Ordering.Equal {
+            let idx = keys[j].idx
+            if moves[idx] is Move.Remove { .. } {
+                has_rem = true
+                last_rem = idx
+            }
+            j += 1
+        }
+        let last = keys[j - 1].idx
+        if moves[last] is Move.Remove { .. } {
+            rem_idx.push(last)
+        } else {
+            let first_set = last
+            for m in k..j {
+                let idx = keys[m].idx
+                if (!has_rem || idx > last_rem) && moves[idx] is Move.Set { .. } {
+                    first_set = idx
+                    break
+                }
+            }
+            let conflicted = false
+            if first_set != last {
+                if moves[first_set] is Move.Set { binding: fb } {
+                    let conflict_idx: Option<u64> = for m in k..j {
+                        let idx = keys[m].idx
+                        if idx <= first_set { continue }
+                        if moves[idx] is Move.Set { binding: cb } && !binding_eq(fb, cb) {
+                            break Option<u64>.Some(idx)
+                        }
+                    } else { Option<u64>.None }
+                    if conflict_idx is Option.Some(ci) {
+                        conflicted = true
+                        let second_path = match moves[ci] {
+                            Move.Set { binding: cb } => cb.path.clone()
+                            _ => ""
+                        }
+                        conflicts.push(MoveConflict { name: fb.name.clone(), first_path: fb.path.clone(), second_path })
+                    }
+                }
+            }
+            if !conflicted { set_idx.push(last) }
+        }
+        k = j
+    }
+    let out: Vec<Move> = Vec.with_capacity<Move>(rem_idx.len() + set_idx.len())
+    for i in rem_idx { out.push(std.mem.replace<Move>(mut moves[i], Move.Remove { name: "" })) }
+    for i in set_idx { out.push(std.mem.replace<Move>(mut moves[i], Move.Remove { name: "" })) }
+    (out, conflicts)
+}
+
+/// Fewest moves worth forking for in `canonical_move_keys`.
+priv const MOVE_SORT_PAR_MIN: u64 = 1024
+
+/// Keys each pool chunk lends `move_key_bounds` to pick bucket splitters from.
+priv const MOVE_SORT_SAMPLES: u64 = 64
+
+/// One move's sort key: the first 16 bytes of its name as two big-endian words (zero-padded on the
+/// right), the name's length, and the move's index, which breaks ties in list order. Four words,
+/// so a sort swaps it without a branch and reads a name only when 16 bytes tie.
+@derive(Copy)
+priv struct MoveKey { p0: u64, p1: u64, idx: u64, len: u64 }
+
+/// Every move's key in `move_key_cmp` order. With `workers >= 2` and at least
+/// `MOVE_SORT_PAR_MIN` moves, a sample sort across at most `fb_chunks(workers, n)` pool chunks:
+/// each keys its span and cuts it at shared splitters, then each bucket sorts on its own.
+priv fn canonical_move_keys(moves: [Move], workers: u64) -> Vec<MoveKey> {
+    let n = moves.len()
+    let width = if n < MOVE_SORT_PAR_MIN { 1u64 } else { fb_chunks(workers, n) }
+    if width <= 1 {
+        let keys: Vec<MoveKey> = [move_key(moves[i], i) for i in 0..n]
+        keys.sort_unstable_by(|a: MoveKey, b: MoveKey| -> Ordering { move_key_cmp(moves, a, b) })
+        return keys
+    }
+    let chunk = (n + width - 1u64) / width
+    let parts = (n + chunk - 1u64) / chunk
+    let spans: Vec<(u64, u64)> = [(p * chunk, std.num.min(n, (p + 1u64) * chunk)) for p in 0..parts]
+    let keyed: Vec<Vec<MoveKey>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: (u64, u64)| -> Vec<MoveKey> {
+            let (lo, hi) = span
+            [move_key(moves[i], i) for i in lo..hi]
+        })
+    }
+    let kv = keyed.view_of()
+    let bounds = move_key_bounds(moves, kv)
+    let bv = bounds.view_of()
+    let ids: Vec<u64> = [p for p in 0..parts]
+    let cuts: Vec<Vec<Vec<MoveKey>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ids.view_of(), |p: u64| -> Vec<Vec<MoveKey>> { move_key_cut(moves, kv[p].view_of(), bv) })
+    }
+    let cv = cuts.view_of()
+    let buckets: Vec<Vec<MoveKey>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(ids.view_of(), |b: u64| -> Vec<MoveKey> { move_key_bucket(moves, cv, b) })
+    }
+    let out: Vec<MoveKey> = Vec.with_capacity<MoveKey>(n)
+    for bucket in buckets {
+        for key in bucket { out.push(key) }
+    }
+    out
+}
+
+/// The key of `mv`, move `idx` of its list.
+priv fn move_key(mv: Move, idx: u64) -> MoveKey {
+    match mv {
+        Move.Set { binding } => move_key_of(binding.name, idx)
+        Move.Remove { name } => move_key_of(name, idx)
+    }
+}
+
+/// The key of a move named `name` at `idx`.
+@inline
+priv fn move_key_of(name: str, idx: u64) -> MoveKey {
+    let raw: [u8] = name
+    MoveKey { p0: move_prefix_word(raw, 0u64), p1: move_prefix_word(raw, 8u64), idx, len: raw.len() }
+}
+
+/// Up to 8 bytes of `raw` from `start`, big-endian and zero-padded on the right, so word order
+/// refines the byte order of `str.cmp`.
+@inline
+priv fn move_prefix_word(raw: [u8], start: u64) -> u64 {
+    if start >= raw.len() { return 0u64 }
+    if raw.len() - start >= 8u64 { return std.bytes.load_u64_be(raw, start) }
+    let m = raw.len() - start
+    let w = 0u64
+    for i in 0..m { w = w | (raw[start + i].to_u64() << ((7u64 - i) * 8u64)) }
+    w
+}
+
+/// The byte order of two keys' names (`str.cmp`): the prefix words decide most pairs without
+/// reading either name.
+priv fn move_key_name_cmp(moves: [Move], a: MoveKey, b: MoveKey) -> Ordering {
+    if a.p0 != b.p0 { return a.p0.cmp(b.p0) }
+    if a.p1 != b.p1 { return a.p1.cmp(b.p1) }
+    // The first 16 bytes match, padding included: a name of at most 16 bytes is a prefix of the other.
+    if a.len <= 16u64 || b.len <= 16u64 { return a.len.cmp(b.len) }
+    move_name_cmp(moves[a.idx], moves[b.idx])
+}
+
+/// `move_key_name_cmp`, then the moves' indices: a total order.
+priv fn move_key_cmp(moves: [Move], a: MoveKey, b: MoveKey) -> Ordering {
+    let names = move_key_name_cmp(moves, a, b)
+    if names is Ordering.Equal { a.idx.cmp(b.idx) } else { names }
+}
+
+/// The byte order of two moves' names.
+priv fn move_name_cmp(a: Move, b: Move) -> Ordering {
+    match a {
+        Move.Set { binding } => move_name_vs(binding.name, b)
+        Move.Remove { name } => move_name_vs(name, b)
+    }
+}
+
+/// The byte order of `name` against `b`'s name.
+priv fn move_name_vs(name: str, b: Move) -> Ordering {
+    match b {
+        Move.Set { binding } => name.cmp(binding.name)
+        Move.Remove { name: other } => name.cmp(other)
+    }
+}
+
+/// `parts.len() - 1` ascending keys that cut the keys into buckets of near-equal size: evenly
+/// spaced samples of each chunk's keys, sorted, then evenly spaced again.
+priv fn move_key_bounds(moves: [Move], parts: [Vec<MoveKey>]) -> Vec<MoveKey> {
+    let samples: Vec<MoveKey> = []
+    for p in 0..parts.len() {
+        let keys = parts[p].view_of()
+        let k = std.num.min(keys.len(), MOVE_SORT_SAMPLES)
+        for i in 0..k { samples.push(keys[i * keys.len() / k]) }
+    }
+    samples.sort_unstable_by(|a: MoveKey, b: MoveKey| -> Ordering { move_key_cmp(moves, a, b) })
+    [samples[b * samples.len() / parts.len()] for b in 1..parts.len()]
+}
+
+/// One chunk's keys cut at `bounds`, in order: bucket `b` holds each key above `bounds[b - 1]`
+/// and at most `bounds[b]`.
+priv fn move_key_cut(moves: [Move], keys: [MoveKey], bounds: [MoveKey]) -> Vec<Vec<MoveKey>> {
+    let width = bounds.len() + 1u64
+    let cut: Vec<Vec<MoveKey>> = Vec.with_capacity(width)
+    for _ in 0..width {
+        let none: Vec<MoveKey> = []
+        cut.push(move none)
+    }
+    for key in keys {
+        let lo = 0u64
+        let hi = bounds.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if move_key_cmp(moves, key, bounds[mid]) is Ordering.Greater { lo = mid + 1u64 } else { hi = mid }
+        }
+        cut[lo].push(key)
+    }
+    cut
+}
+
+/// Bucket `b` of every chunk's cut (`move_key_cut`), sorted.
+priv fn move_key_bucket(moves: [Move], cuts: [Vec<Vec<MoveKey>>], b: u64) -> Vec<MoveKey> {
+    let total = 0u64
+    for p in 0..cuts.len() { total += cuts[p][b].len() }
+    let keys: Vec<MoveKey> = Vec.with_capacity(total)
+    for p in 0..cuts.len() {
+        for key in cuts[p][b].view_of() { keys.push(key) }
+    }
+    keys.sort_unstable_by(|x: MoveKey, y: MoveKey| -> Ordering { move_key_cmp(moves, x, y) })
+    keys
+}
+
+/// A string's UTF-8 bytes, the payload of its `Text` record.
+pub fn layout_utf8(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len)
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A `Kind.Text` record for source text `text`, resetting and reusing `h` (from [[record_key_hasher_new]]).
+pub fn text_record_with(mut h: std.hash.Blake3, text: str) -> Record {
+    let payload = layout_utf8(text)
+    let key = record_key_view_with(mut h, Kind.Text, payload.view_of())
+    Record { kind: Kind.Text, key, payload }
+}
+
+/// Build a `Kind.Text` record for `prefix + text[lo..hi]` directly into one `Vec<u8>` without an
+/// intermediate `str`, resetting and reusing `h` (from [[record_key_hasher_new]]). Invalid or
+/// non-UTF-8-boundary spans yield an empty `Kind.Text` record.
+pub fn text_record_span_with(mut h: std.hash.Blake3, prefix: str, text: str, lo: u64, hi: u64) -> Record {
+    if lo > hi || hi > text.len || !std.text.is_char_boundary(text, lo) || !std.text.is_char_boundary(text, hi) {
+        let empty: Vec<u8> = []
+        return Record { kind: Kind.Text, key: record_key_view_with(mut h, Kind.Text, empty.view_of()), payload: empty }
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix.len + (hi - lo))
+    if prefix.len > 0u64 { out.push_str(prefix) }
+    out.push_str(text[lo..hi])
+    let payload = std.bytes.Bytes.into_vec(move out)
+    Record { kind: Kind.Text, key: record_key_view_with(mut h, Kind.Text, payload.view_of()), payload }
+}
+
+/// Like [[slot_form_record]], resetting and reusing `h` (from [[record_key_hasher_new]]).
+pub fn slot_form_record_with(mut h: std.hash.Blake3, sf: SlotForm) -> Record {
+    let payload = slot_form_encode(sf)
+    Record { kind: Kind.SlotForm, key: record_key_view_with(mut h, Kind.SlotForm, payload.view_of()), payload }
+}
+
+/// Build the `Kind.SlotForm` `Record` ready for `put` / `put_many`.
+pub fn slot_form_record(sf: SlotForm) -> Record {
+    let h = record_key_hasher_new()
+    slot_form_record_with(mut h, sf)
+}

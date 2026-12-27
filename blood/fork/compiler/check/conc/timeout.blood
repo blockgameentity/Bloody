@@ -1,0 +1,258 @@
+namespace blood.check;
+
+/// Whether `root` may consult its enclosing lexical `@conc:scope` frame (bare `fork`,
+/// `std.tasks.scope_token()`, any zero-arg receiverless leading-dot call that could alias
+/// `scope_token`, or an unexpanded `quote` splice tree). Fails closed: `c_isolated` strips
+/// `@conc:scope` before checking `root`, so a missed reference is rejected rather than bound to an
+/// outer frame. Directly inside `root` (outside closures, loops, and `provide` blocks), nested
+/// `all`/`race` arms run `c_isolated(..., false)`, and nested `scope`/`with_timeout` bodies fall
+/// back through `c_enter` -> `c_context` to the TLS token bound to `tok_l` by `c_bind_context`
+/// (sharing the same cancellation, since nothing in `root` can obtain an inner frame token without
+/// `scope_token()`; trusted runtime code reading `Tasks.scope_context(.None)` directly sits outside
+/// the user-code boundary and observes `tok_l`). Inside a synchronous closure (which a callee may run under a different dynamic
+/// scope) or a `provide` block (which may rebind `Tasks`), any nested concurrency construct retains
+/// the lexical frame. `scope_cancelled()` and `sleep()` read the TLS token bound by `c_bind_context`.
+priv fn c_body_needs_scope(env: Env, root: std.meta.Expr) -> bool {
+    let n = env.d.exprs.len()
+    let seen: Set<u64> = Set.new()
+    // Second tuple slot reuses `sn_push_children`'s `lp` flag (true inside closures and loops),
+    // and we also flip it to true across `ProvideItems`.
+    let work: Vec<(u64, bool)> = [(root.id, false)]
+    while work.len() != 0 {
+        let (id, in_cl) = work.pop() ?? break
+        if id >= n { return true }
+        let key: u64 = (id << 1u64) | (if in_cl { 1u64 } else { 0u64 })
+        if !seen.insert(key) { continue }
+        match env.d.exprs[id] {
+            std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.Quote { .. } => return true
+            std.meta.ExprNode.Scope { .. } | std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } => if in_cl { return true }
+            std.meta.ExprNode.WithTimeout { duration, .. } => if in_cl { return true } else { work.push((duration.id, false)) }
+            std.meta.ExprNode.ProvideItems { .. } => sn_push_children(env.d.exprs[id], true, mut work)
+            std.meta.ExprNode.Call { callee, type_args, has_member, args, .. } => {
+                if args.len() == 0 && type_args.len() == 0 {
+                    match open_dot(env.open, id.to_u32()) {
+                        Option.None => if !has_member {
+                            let hit = try { is_scope_token_target(env, sig_type_path(env.d, env.sigs, callee)?) } catch { blood.Unsupported { .. } => true }
+                            if hit { return true }
+                        }
+                        // Any zero-arg receiverless leading-dot call may resolve through a
+                        // multi-binding alias to `std.tasks.scope_token`, so retain the frame.
+                        Option.Some(_) => if has_member { return true }
+                    }
+                } else {
+                    for a in args { work.push((a.value.id, in_cl)) }
+                }
+            }
+            // Leaf variants with no child expressions.
+            std.meta.ExprNode.Lit { .. }
+            | std.meta.ExprNode.Local { .. }
+            | std.meta.ExprNode.Def { .. }
+            | std.meta.ExprNode.Hole { .. }
+            | std.meta.ExprNode.Unit
+            | std.meta.ExprNode.Bool { .. }
+            | std.meta.ExprNode.Int { .. }
+            | std.meta.ExprNode.Uint { .. }
+            | std.meta.ExprNode.LitU64 { .. }
+            | std.meta.ExprNode.LitI64 { .. }
+            | std.meta.ExprNode.Str { .. }
+            | std.meta.ExprNode.Param { .. } => ()
+            // Composite variants whose sub-expressions are all walked by `sn_push_children`.
+            std.meta.ExprNode.Unary { .. }
+            | std.meta.ExprNode.Binary { .. }
+            | std.meta.ExprNode.Let { .. }
+            | std.meta.ExprNode.Assign { .. }
+            | std.meta.ExprNode.Block { .. }
+            | std.meta.ExprNode.If { .. }
+            | std.meta.ExprNode.Match { .. }
+            | std.meta.ExprNode.TailLoop { .. }
+            | std.meta.ExprNode.Recur { .. }
+            | std.meta.ExprNode.Break { .. }
+            | std.meta.ExprNode.Region { .. }
+            | std.meta.ExprNode.StructInit { .. }
+            | std.meta.ExprNode.EnumInit { .. }
+            | std.meta.ExprNode.Field { .. }
+            | std.meta.ExprNode.Index { .. }
+            | std.meta.ExprNode.Tuple { .. }
+            | std.meta.ExprNode.ByteSlice { .. }
+            | std.meta.ExprNode.For { .. }
+            | std.meta.ExprNode.Fail { .. }
+            | std.meta.ExprNode.Propagate { .. }
+            | std.meta.ExprNode.Try { .. }
+            | std.meta.ExprNode.StructUpdate { .. }
+            | std.meta.ExprNode.CallClosure { .. }
+            | std.meta.ExprNode.Closure { .. }
+            | std.meta.ExprNode.ArrayRepeat { .. }
+            | std.meta.ExprNode.List { .. }
+            | std.meta.ExprNode.Is { .. }
+            | std.meta.ExprNode.Destructure { .. }
+            | std.meta.ExprNode.Assert { .. }
+            | std.meta.ExprNode.FailValue { .. }
+            | std.meta.ExprNode.Quoted { .. }
+            | std.meta.ExprNode.QuoteRead { .. }
+            | std.meta.ExprNode.QuoteLet { .. }
+            | std.meta.ExprNode.Buffer { .. }
+            | std.meta.ExprNode.Return { .. }
+            | std.meta.ExprNode.Defer { .. }
+            | std.meta.ExprNode.Errdefer { .. }
+            | std.meta.ExprNode.Move { .. } => sn_push_children(env.d.exprs[id], in_cl, mut work)
+            // Unrecognized/future variants (and rejected legacy `Provide`) fail closed by retaining the frame.
+            _ => return true
+        }
+    }
+    false
+}
+/// `with_timeout(duration) { body }` -> `T fails { std.tasks.Timeout, E... }`:
+/// checks `duration: std.time.Duration` and `std.tasks.Tasks`, raises `std.tasks.Timeout {}`
+/// immediately when `duration.ns <= 0` without running `body`, and otherwise races `body`
+/// (in an isolated task inheriting ambient services, opening an inner `ScopeFrame` only when
+/// [[c_body_needs_scope]] holds) against `CancelToken.wait_timeout`
+/// through `Tasks.fork` (matching `race` and `race_ok`). Arm 0 (`body`) is forked before Arm 1
+/// (the timer) so inline schedulers do not sleep `duration` before running a fast body.
+/// For `duration.ns > 0`, deadline cancellation requires a concurrent `Tasks` layer
+/// (`Tasks.Deterministic` under the BIR VM's cooperative fibers, or `PoolTasks`
+/// natively); under native `Tasks.Deterministic` (where `Tasks.fork` runs inline) or when a pool
+/// falls back to inline execution under exhaustion, a blocking or long-running `body` cannot be
+/// preempted by the timer task.
+/// When the timer returns `true` (cancelled by `body` or an enclosing scope), it does not
+/// claim the winner word, so parent cancellation propagates `body`'s outcome instead of `Timeout`.
+priv fn conc_with_timeout(env: Env, mut s: State, r: Request, duration_ty: std.meta.Def, timeout_ty: std.meta.Def, wait_fn: std.meta.Def, duration: std.meta.Expr, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    let tc = conc_tasks(env, mut s, r, at)?
+    let dur_t = target(env, duration_ty, site(duration))?
+    let to_t = target(env, timeout_ty, at)?
+    let wait_t = target(env, wait_fn, at)?
+    if !std_backing_vouched(env, dur_t.path) || !std_backing_vouched(env, to_t.path) || !std_backing_vouched(env, wait_t.path) {
+        fail missing(at, blood.Construct.Scope)
+    }
+    if dur_t.sig.generics.len() != 0 || to_t.sig.generics.len() != 0 || wait_t.sig.generics.len() != 0 { fail missing(at, blood.Construct.Scope) }
+    let blood.SigNode.Struct { fields: df, .. } = dur_t.sig.node else { fail missing(at, blood.Construct.Scope) }
+    if df.len() != 1 { fail missing(at, blood.Construct.Scope) }
+    let ns_idx = blood.Ordinal.index(df[0].ty)
+    if ns_idx >= dur_t.sig.types.nodes.len() { fail missing(at, blood.Construct.Scope) }
+    if !dur_t.sig.types.nodes[ns_idx].eq(blood.TyNode.Int { signed: true, bits: 64 }) { fail missing(at, blood.Construct.Scope) }
+    let blood.SigNode.Struct { fields: tf, .. } = to_t.sig.node else { fail missing(at, blood.Construct.Scope) }
+    if tf.len() != 0 { fail missing(at, blood.Construct.Scope) }
+    let blood.SigNode.Fn { params: wp, needs: wn, ret: wr, fails: wf, forwards_fails, intrinsic, has_requires, .. } = wait_t.sig.node else { fail missing(at, blood.Construct.Scope) }
+    if wp.len() != 2 || wn.len() != 1 { fail missing(at, blood.Construct.Scope) }
+    if wf.len() != 0 || forwards_fails || intrinsic is Option.Some || has_requires || !wp[0].binder.eq(blood.Binder.View) || !wp[1].binder.eq(blood.Binder.View) { fail missing(at, blood.Construct.Scope) }
+    let ns_param_idx = blood.Ordinal.index(wp[1].ty)
+    if ns_param_idx >= wait_t.sig.types.nodes.len() { fail missing(at, blood.Construct.Scope) }
+    if !wait_t.sig.types.nodes[ns_param_idx].eq(blood.TyNode.Int { signed: false, bits: 64 }) { fail missing(at, blood.Construct.Scope) }
+    let wait_ret_idx = blood.Ordinal.index(wr)
+    if wait_ret_idx >= wait_t.sig.types.nodes.len() { fail missing(at, blood.Construct.Scope) }
+    if !wait_t.sig.types.nodes[wait_ret_idx].eq(blood.TyNode.Bool) { fail missing(at, blood.Construct.Scope) }
+    let tok_param_idx = blood.Ordinal.index(wp[0].ty)
+    if tok_param_idx >= wait_t.sig.types.nodes.len() { fail missing(at, blood.Construct.Scope) }
+    let tok_param = import_ty(env, mut s, wait_t.sig.types, wait_t.path, wp[0].ty, at)?
+    if !ty_same(env, s.b.g.types, tc.token_ty, tok_param, blood.ViewRule.Exact, at)? { fail missing(at, blood.Construct.Scope) }
+    let wait_need = need_path(env, wait_t.path, wn[0], at)?
+    if !same_path(env, wait_need, tc.path, at)? { fail missing(at, blood.Construct.Scope) }
+    let i64_ty = ty(mut s, blood.TyNode.Int { signed: true, bits: 64 }, at)?
+    let dur_ty = ty(mut s, blood.TyNode.Named { slot: dur_t.path.clone(), args: [] }, site(duration))?
+    let to_ty = ty(mut s, blood.TyNode.Named { slot: to_t.path.clone(), args: [] }, at)?
+    let dur_n = expr(env, mut s, child(r, duration, Option.Some(dur_ty)))?
+    let _ = expect_node(env, mut s, dur_n, dur_ty, site(duration), blood.Code.TypeMismatch)?
+    let win_ty: Option<blood.TyId> = Mode.closed(mut s, r.ctx.elab)?
+    let dur_l = new_view_local(mut s, dur_ty)
+    let branch: Option<(blood.cfg.BlockId, blood.cfg.BlockId)> = if s.b.is_dead() {
+        Option.None
+    } else {
+        c_set(env, mut s, dur_l, dur_n)?
+        let ns_v = v_local_use(mut s, dur_l, [VStep.Field { index: 0, ty: i64_ty }], i64_ty, duration)
+        let zero_i64 = c_lit(mut s, 0u64, i64_ty, duration)?
+        let non_pos = c_bin(env, mut s, std.meta.BinOp.Le, ns_v, zero_i64, tc.bool_ty, duration)?
+        v_branch(env, mut s, non_pos, r.expr)?
+    }
+    let needs_scope = c_body_needs_scope(env, body)
+    let .Some((expired_bb, live_bb)) = branch else {
+        let dead_tok = new_view_local(mut s, tc.token_ty)
+        let (dn, _, _) = c_isolated(env, mut s, child(r, body, win_ty), tc, dead_tok, tc.unit_ty, needs_scope)?
+        if win_ty is .Some(w) { let _ = expect_node(env, mut s, dn, w, site(body), blood.Code.TypeMismatch)? }
+        let never = ty(mut s, blood.TyNode.Never, at)?; return v_dead(mut s, never, r.expr)
+    }
+    raise_path(env, mut s, to_t.path, at)?
+    s.b.enter(expired_bb)?
+    c_raise_timeout(env, mut s, to_ty, to_t.path, r.expr)?
+    s.b.at = Option.None
+    s.b.enter(live_bb)?
+    let ns_pos = v_local_use(mut s, dur_l, [VStep.Field { index: 0, ty: i64_ty }], i64_ty, duration)
+    let ns_u64 = c_intrinsic(env, mut s, "cast", [ns_pos], [], tc.u64_ty, duration)?
+    let ns_l = new_view_local(mut s, tc.u64_ty)
+    c_set(env, mut s, ns_l, ns_u64)?
+    let frame_l = c_enter(env, mut s, r, tc, Option.None, r.expr)?
+    let (depth, tok_l) = c_exit_defer(env, mut s, r, tc, frame_l, r.expr)?
+    let winner_l = new_view_local(mut s, tc.u64_ty)
+    let pre = s.b.pending_gap(tc.unit_ty)?
+    // Arm 0: open an inner child task scope only when `body` may use `@conc:scope` (`fork`,
+    // `scope_token()`, a zero-arg leading-dot call, or `quote`), skipping the redundant second
+    // `ScopeFrame` on plain bodies; `scope_cancelled()`, `sleep()`, and direct nested scopes still
+    // read the TLS token bound unconditionally by `c_bind_context`.
+    let id0 = c_open_task(mut s, tc, body)?; s.bodies[id0.to_u64()].conc_arm = true
+    let (n0, errs0, h0) = c_isolated(env, mut s, child(r, body, win_ty), tc, tok_l, tc.unit_ty, needs_scope)?
+    let t0 = known_ty(mut s, n0, site(body))?
+    if win_ty is .Some(w) { let _ = expect_node(env, mut s, n0, w, site(body), blood.Code.TypeMismatch)? }
+    let res_ty = win_ty ?? t0
+    let val0_ty: Option<blood.TyId> =
+        if ty_is_never(s.b.g.types, t0) { .None } else { .Some(res_ty) }
+    let slots0 = c_arm_slots(mut s, tc, val0_ty, false, errs0, at)?
+    let body_has_val = slots0.arm_l is .Some
+    let ends0 = c_arm_value_ends(
+        env, mut s, r, tc, slots0, n0, MultiMode.Race, 0u64, .Some(winner_l), tok_l, at, body,
+    )?
+    c_arm_failure_ends(env, mut s, r, tc, slots0, errs0, h0, MultiMode.Race, 0u64, Option.Some { value: winner_l }, tok_l, at, body, mut ends0)?
+    let _ = v_join_ends(env, mut s, ends0, tc.unit_ty, body)?
+    let raw0_l = c_fork_task(env, mut s, r, tc, frame_l, id0, body)?
+    // Arm 1: timer task; only claims the winner word when `wait_timeout` returns `false` (elapsed).
+    let id1 = c_open_task(mut s, tc, duration)?
+    let d1 = s.b.unwinds.len()
+    c_bind_context(env, mut s, r, tc, tok_l, duration)?
+    let tok_v = v_local_use(mut s, tok_l, [], tc.token_ty, duration)
+    let ns_arg = v_local_use(mut s, ns_l, [], tc.u64_ty, duration)
+    let wait_ev = service_evidence(env, mut s, r.provided, r.provided.len(), tc.path, site(duration))?
+    let wait_args: Vec<CArg> = [CArg { value: tok_v, access: blood.Binder.View }, CArg { value: ns_arg, access: blood.Binder.View }]
+    collect_evidence_state_args(env, mut s, r, r.provided, r.provided.len(), tc.path, duration, mut wait_args)?
+    let cancelled = v_call(env, mut s, wait_t.callee, wait_args, [], [], [wait_ev], tc.bool_ty, duration)?
+    let timed_out = v_unary(env, mut s, std.meta.UnOp.Not, cancelled, tc.bool_ty, duration)?
+    if v_if_start(env, mut s, timed_out, tc.unit_ty, duration)? is .Some(tf) {
+        let claimed1 = c_claim_winner(env, mut s, tc, winner_l, 1u64, duration)?
+        c_cancel_if(env, mut s, r, tc, tok_l, claimed1, duration)?
+        let tu = v_unit(mut s, tc.unit_ty, duration)?
+        v_if_else(env, mut s, tf, tu)?
+        let eu = v_unit(mut s, tc.unit_ty, duration)?
+        let _ = v_if_end(env, mut s, tf, eu, duration)?
+    }
+    s.b.pop_scope(d1)?
+    let raw1_l = c_fork_task(env, mut s, r, tc, frame_l, id1, duration)?
+    for e in errs0 { raise_path(env, mut s, e, at)? }
+    let drop_targets: Vec<(u32, blood.TyId)> = []
+    c_add_arm_drop_targets(env, s.b.g.types, mut drop_targets, slots0, if body_has_val { Option.Some { value: res_ty } } else { Option.None }, at)?
+    let cc = c_cleanup_alloc(mut s, tc, true, at)?
+    let saved = s.b.resume_gap(pre)?
+    c_init_winner(env, mut s, tc, winner_l, at, r.expr)?
+    for m: u64 in 0..slots0.err_ls.len() { let z = c_none(mut s, slots0.err_ots[m], r.expr)?; c_set(env, mut s, slots0.err_ls[m], z)? }
+    if body_has_val { let arm_l = slots0.arm_l ?? fail missing(at, blood.Construct.Malformed); let z0 = c_none(mut s, slots0.arm_ot, r.expr)?; c_set(env, mut s, arm_l, z0)? }
+    c_cleanup_push(env, mut s, tc, cc, Option.Some { value: winner_l }, drop_targets, at, r.expr)?
+    let done = v_unit(mut s, tc.unit_ty, r.expr)?
+    let .Some(done_t) = v_value(env, mut s, done)? else { fail missing(at, blood.Construct.Malformed) }
+    s.b.close_gap(env.sigs, pre, ExprVal.Temp { temp: done_t }, saved)?
+    c_join_raw(env, mut s, r, tc, raw0_l, body)?
+    c_join_raw(env, mut s, r, tc, raw1_l, duration)?
+    s.b.pop_scope(depth)?
+    c_cleanup_pop(env, mut s, tc, cc, r.expr)?
+    let win_l = c_take_winner(env, mut s, tc, winner_l, r.expr)?
+    let wl_v = v_local_use(mut s, win_l, [], tc.u64_ty, r.expr)
+    let one = c_lit(mut s, 1u64, tc.u64_ty, r.expr)?
+    let body_won = c_bin(env, mut s, std.meta.BinOp.Eq, wl_v, one, tc.bool_ty, r.expr)?
+    let .Some((yes, no)) = v_branch(env, mut s, body_won, r.expr)? else { let never = ty(mut s, blood.TyNode.Never, at)?; return v_dead(mut s, never, r.expr) }
+    s.b.enter(no)?
+    c_raise_timeout(env, mut s, to_ty, to_t.path, r.expr)?
+    s.b.at = Option.None
+    s.b.enter(yes)?
+    c_raise_arm_errors(env, mut s, slots0, errs0, body)?
+    if !body_has_val {
+        if !s.b.is_dead() { s.b.end(blood.cfg.Term.Unreachable)? }
+        v_dead(mut s, t0, body)
+    } else {
+        c_unwrap(env, mut s, slots0.arm_l ?? fail missing(at, blood.Construct.Malformed), slots0.arm_ot, res_ty, body)?
+    }
+}

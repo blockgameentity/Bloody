@@ -1,0 +1,372 @@
+/// Windows IOCP + `ReadDirectoryChangesExW`/`W` watch PAL (`pal_watch_win_*`).
+namespace std.sys;
+
+/// Word offset in a pinned cell set to 1 while the kernel owns an overlapped request.
+priv const PAL_WIN_CELL_IN_FLIGHT: u64 = 32u64;
+priv const PAL_WIN_ERROR_IO_INCOMPLETE: u32 = 996u32;
+priv const PAL_WIN_ERROR_NOT_FOUND: u32 = 1168u32;
+
+// ============================================================================
+// Windows PAL (`CreateIoCompletionPort` + `ReadDirectoryChangesExW`/`W`)
+// ============================================================================
+
+priv fn win_u16_zeros(n: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity<u16>(n)
+    for _i in 0u64..n {
+        v.push(0u16)
+    }
+    v
+}
+
+/// Creates a private Win32 I/O Completion Port (`NumberOfConcurrentThreads = 1`).
+pub fn std.sys.pal_watch_win_iocp_create() -> std.sys.WinWatchPort needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        provide { std.rt.WinKernelSys } {
+            let port: u64 = std.rt.WinKernelSys.create_iocp(PAL_WIN_INVALID_HANDLE, 0u64, 0u64, 1u32)
+            if port == 0u64 {
+                let gle: u32 = std.rt.WinKernelSys.get_last_error()
+                fail std.sys.io_of(std.sys.win32_error_to_errno(gle), "CreateIoCompletionPort")
+            }
+            std.sys.WinWatchPort { raw: port }
+        }
+    } else {
+        fail std.sys.io_of(std.os.ENOSYS, "CreateIoCompletionPort")
+    }
+}
+
+/// Opens an existing directory for overlapped `ReadDirectoryChangesExW` / `ReadDirectoryChangesW`
+/// (`FILE_LIST_DIRECTORY`, full share `R|W|D`, `OPEN_EXISTING`,
+/// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`), validating via
+/// `GetFileInformationByHandle` that the target is a directory (never a regular file). Returns
+/// `.None` for empty paths, embedded NULs, and non-verbatim trailing-dot, space, or stream-colon
+/// aliases.
+pub fn std.sys.pal_watch_win_open_dir(path: str) -> Option<std.sys.WinWatchDir> needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        if path.len() == 0 || !std.pal_watch_win_path_is_literal(path) {
+            return .None
+        }
+        let wide: Vec<u16> = std.sys.to_win32_wide_path(path)
+        let wide_ptr: u64 = pal_watch_u16_slice_ptr(wide.view_of())
+        provide { std.rt.WinKernelSys } {
+            let h: u64 = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(wide_ptr),
+                PAL_WIN_FILE_LIST_DIRECTORY,
+                PAL_WIN_SHARE_ALL,
+                Option.None,
+                PAL_WIN_OPEN_EXISTING,
+                PAL_WIN_DIR_OVERLAPPED_FLAGS,
+                0u64,
+            )
+            // Keep `wide` alive until CreateFileW returns (raw u64 pointer does not borrow `wide`).
+            if wide.len() == 0u64 || h == 0u64 || h == PAL_WIN_INVALID_HANDLE {
+                return .None
+            }
+            let info: std.sys.WinByHandleFileInfo = std.sys.WinByHandleFileInfo {
+                attrs: 0u32,
+                creation_lo: 0u32,
+                creation_hi: 0u32,
+                access_lo: 0u32,
+                access_hi: 0u32,
+                write_lo: 0u32,
+                write_hi: 0u32,
+                volume_serial: 0u32,
+                size_hi: 0u32,
+                size_lo: 0u32,
+                nlink: 0u32,
+                index_hi: 0u32,
+                index_lo: 0u32,
+            }
+            let ok: i32 = std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
+            if ok == 0i32 || (info.attrs & PAL_WIN_ATTR_DIRECTORY) == 0u32 {
+                let _ = std.rt.WinKernelSys.close_handle(h)
+                return .None
+            }
+            Option.Some(std.sys.WinWatchDir { raw: h })
+        }
+    } else {
+        Option.None
+    }
+}
+
+/// Associates an open overlapped directory handle `h_dir` with `port` under `key`.
+pub fn std.sys.pal_watch_win_iocp_associate(h_dir: std.sys.WinWatchDir, port: std.sys.WinWatchPort, key: u64) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_iocp(h_dir.raw, port.raw, key, 0u32) != 0u64
+        }
+    } else {
+        false
+    }
+}
+
+/// Allocates one pinned 64-byte-aligned cell (`OVERLAPPED` at `+0..32`, in-flight word at `+32`,
+/// 63 KiB notify buffer at `+64`) and zeroes all of it. `None` on allocation failure, non-Windows
+/// hosts, or layers without the native watcher token.
+pub fn std.sys.pal_watch_win_cell_alloc() -> Option<std.sys.WinWatchCell> needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_watch() { return .None }
+    let cell: u64 = std.rt.cell_alloc_aligned(
+        std.sys.PAL_WATCH_WIN_CELL_BYTES,
+        std.sys.PAL_WATCH_WIN_CELL_ALIGN,
+    )
+    if cell == 0u64 {
+        return .None
+    }
+    for i in 0u64..(std.sys.PAL_WATCH_WIN_CELL_BYTES / 8u64) {
+        pal_watch_rt_store_u64(cell, i * 8u64, 0u64)
+    }
+    Option.Some(std.sys.WinWatchCell { addr: cell })
+}
+
+/// Frees a pinned cell allocated by [[std.sys.pal_watch_win_cell_alloc]]. Only call after
+/// proving the kernel has retired the cell's `OVERLAPPED` operation; a cell with an overlapped
+/// request still in flight stays allocated.
+pub fn std.sys.pal_watch_win_cell_free(move cell: std.sys.WinWatchCell) needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_watch() { return }
+    if std.rt.atomic_load_at<u64>(cell.addr + PAL_WIN_CELL_IN_FLIGHT, std.sync.Ordering.Acquire) != 0u64 { return }
+    std.rt.cell_free_aligned(cell.addr, std.sys.PAL_WATCH_WIN_CELL_ALIGN)
+}
+
+/// Copies `bytes` (clamped to `PAL_WATCH_WIN_BUF_CAP`) out of `cell + 64` into `out` so the
+/// caller can immediately re-arm the pinned buffer before parsing.
+pub fn std.sys.pal_watch_win_cell_copy(cell: std.sys.WinWatchCell, bytes: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    out.clear()
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_watch() { return }
+    if std.rt.atomic_load_at<u64>(cell.addr + PAL_WIN_CELL_IN_FLIGHT, std.sync.Ordering.Acquire) != 0u64 { return }
+    if bytes == 0u64 {
+        return
+    }
+    let cap: u64 = std.sys.PAL_WATCH_WIN_BUF_CAP.to_u64()
+    let n: u64 = if bytes > cap { cap } else { bytes }
+    out.resize(n, 0u8)
+    let dst_ptr: u64 = pal_watch_u8_slice_ptr(out.slice_mut(0u64, n))
+    pal_watch_rt_memcpy(dst_ptr, 0u64, cell.addr + std.sys.PAL_WATCH_WIN_BUF_OFF, 0u64, n)
+}
+
+/// Zeroes `OVERLAPPED` at `cell + 0..32` and arms one recursive overlapped
+/// `ReadDirectoryChangesExW` (`Extended`) or `ReadDirectoryChangesW` (`Basic`).
+pub fn std.sys.pal_watch_win_arm(
+    dir: std.sys.WinWatchDir,
+    c: std.sys.WinWatchCell,
+    buf_len: u32,
+    mode: std.sys.WinWatchInfoClass,
+) -> std.sys.WinWatchArmResult needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        let h_dir: u64 = dir.raw
+        let cell: u64 = c.addr
+        if !std.rt.atomic_cas_at<u64>(cell + PAL_WIN_CELL_IN_FLIGHT, 0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 {
+            return std.sys.WinWatchArmResult { armed: false, gle: PAL_WIN_ERROR_IO_INCOMPLETE }
+        }
+        for i in 0u64..4u64 {
+            pal_watch_rt_store_u64(cell, i * 8u64, 0u64)
+        }
+        let len: u32 = if buf_len == 0u32 || buf_len > std.sys.PAL_WATCH_WIN_BUF_CAP {
+            std.sys.PAL_WATCH_WIN_BUF_CAP
+        } else {
+            buf_len
+        }
+        let buf_ptr: u64 = cell + std.sys.PAL_WATCH_WIN_BUF_OFF
+        provide { WinWatchSys, std.rt.WinKernelSys } {
+            let ok: i32 = match mode {
+                std.sys.WinWatchInfoClass.Extended => WinWatchSys.read_dir_changes_ex_w(
+                    h_dir,
+                    std.rt.win_opt_ptr(buf_ptr),
+                    len,
+                    1i32,
+                    std.sys.PAL_WATCH_WIN_NOTIFY_FILTER,
+                    Option.None,
+                    std.rt.win_opt_ptr(cell),
+                    Option.None,
+                    PAL_WIN_READ_DIR_EXTENDED_INFO,
+                ),
+                std.sys.WinWatchInfoClass.Basic => WinWatchSys.read_dir_changes_w(
+                    h_dir,
+                    std.rt.win_opt_ptr(buf_ptr),
+                    len,
+                    1i32,
+                    std.sys.PAL_WATCH_WIN_NOTIFY_FILTER,
+                    Option.None,
+                    std.rt.win_opt_ptr(cell),
+                    Option.None,
+                ),
+            }
+            if ok != 0i32 {
+                return std.sys.WinWatchArmResult { armed: true, gle: 0u32 }
+            }
+            let gle: u32 = std.rt.WinKernelSys.get_last_error()
+            if gle == PAL_WIN_ERROR_IO_PENDING {
+                std.sys.WinWatchArmResult { armed: true, gle: 0u32 }
+            } else {
+                std.rt.atomic_store_at<u64>(cell + PAL_WIN_CELL_IN_FLIGHT, 0u64, std.sync.Ordering.Release)
+                std.sys.WinWatchArmResult { armed: false, gle }
+            }
+        }
+    } else {
+        std.sys.WinWatchArmResult { armed: false, gle: 120u32 }
+    }
+}
+
+/// Polls up to 32 IOCP completions from `port` into `out` with `timeout_ms` (`PAL_WATCH_WIN_INFINITE`
+/// waits indefinitely).
+pub fn std.sys.pal_watch_win_poll(
+    port: std.sys.WinWatchPort,
+    timeout_ms: u32,
+    mut out: Vec<std.sys.WinWatchCompletion>,
+) -> std.sys.WinWatchPollResult needs { std.sys.Fs } {
+    out.clear()
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        // 32 Win64 OVERLAPPED_ENTRY structs * 32 bytes = 1024 bytes = 128 u64s (8-byte aligned).
+        let raw: [u64; 128] = [0u64; 128]
+        let removed: u32 = 0u32
+        provide { std.rt.WinKernelSys } {
+            let ok: i32 = std.rt.WinKernelSys.get_queued_completions_ex(
+                port.raw,
+                std.rt.win_opt_ptr(pal_watch_u64_mut_slice_ptr(mut raw)),
+                32u32,
+                mut removed,
+                timeout_ms,
+                0i32,
+            )
+            if ok == 0i32 {
+                let gle: u32 = std.rt.WinKernelSys.get_last_error()
+                if gle == PAL_WIN_WAIT_TIMEOUT {
+                    return std.sys.WinWatchPollResult { ok: true, timed_out: true, count: 0u32, gle: 0u32 }
+                }
+                return std.sys.WinWatchPollResult { ok: false, timed_out: false, count: 0u32, gle }
+            }
+        }
+        let n: u64 = if removed > 32u32 { 32u64 } else { removed.to_u64() }
+        for i in 0u64..n {
+            let base: u64 = i * 4u64
+            let ov_ptr: u64 = raw[base + 1u64]
+            if ov_ptr != 0u64 {
+                std.rt.atomic_store_at<u64>(ov_ptr + PAL_WIN_CELL_IN_FLIGHT, 0u64, std.sync.Ordering.Release)
+            }
+            out.push(std.sys.WinWatchCompletion {
+                key: raw[base],
+                ov_ptr,
+                internal: raw[base + 2u64],
+                transferred: (raw[base + 3u64] & 0xFFFF_FFFFu64).to_u32(),
+            })
+        }
+        std.sys.WinWatchPollResult { ok: true, timed_out: false, count: n.to_u32(), gle: 0u32 }
+    } else {
+        std.sys.WinWatchPollResult { ok: false, timed_out: false, count: 0u32, gle: 120u32 }
+    }
+}
+
+/// Calls `GetOverlappedResult(h_dir, cell, &transferred, FALSE)` after an IOCP completion arrives
+/// so Win32 translates `OVERLAPPED.Internal` (`NTSTATUS`) into `GetLastError()`.
+pub fn std.sys.pal_watch_win_overlapped_result(dir: std.sys.WinWatchDir, cell: std.sys.WinWatchCell) -> std.sys.WinWatchOverlapped needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        if std.rt.atomic_load_at<u64>(cell.addr + PAL_WIN_CELL_IN_FLIGHT, std.sync.Ordering.Acquire) != 0u64 {
+            return std.sys.WinWatchOverlapped { ok: false, transferred: 0u32, gle: PAL_WIN_ERROR_IO_INCOMPLETE }
+        }
+        let transferred: u32 = 0u32
+        provide { std.rt.WinKernelSys } {
+            let ok: i32 = std.rt.WinKernelSys.get_overlapped_result(dir.raw, std.rt.win_opt_ptr(cell.addr), mut transferred, 0i32)
+            if ok != 0i32 {
+                std.sys.WinWatchOverlapped { ok: true, transferred, gle: 0u32 }
+            } else {
+                let gle: u32 = std.rt.WinKernelSys.get_last_error()
+                std.sys.WinWatchOverlapped { ok: false, transferred, gle }
+            }
+        }
+    } else {
+        std.sys.WinWatchOverlapped { ok: false, transferred: 0u32, gle: 120u32 }
+    }
+}
+
+/// Cancels the pending overlapped request on `(h_dir, cell)` via `CancelIoEx`. Callers MUST still
+/// drain the IOCP until the completion packet arrives even if `gle == 1168` (`ERROR_NOT_FOUND`).
+pub fn std.sys.pal_watch_win_cancel(dir: std.sys.WinWatchDir, cell: std.sys.WinWatchCell) -> std.sys.WinWatchCancelResult needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        if std.rt.atomic_load_at<u64>(cell.addr + PAL_WIN_CELL_IN_FLIGHT, std.sync.Ordering.Acquire) == 0u64 {
+            return std.sys.WinWatchCancelResult { cancelled: false, gle: PAL_WIN_ERROR_NOT_FOUND }
+        }
+        provide { std.rt.WinKernelSys } {
+            let ok: i32 = std.rt.WinKernelSys.cancel_io_ex(dir.raw, std.rt.win_opt_ptr(cell.addr))
+            if ok != 0i32 {
+                std.sys.WinWatchCancelResult { cancelled: true, gle: 0u32 }
+            } else {
+                let gle: u32 = std.rt.WinKernelSys.get_last_error()
+                std.sys.WinWatchCancelResult { cancelled: false, gle }
+            }
+        }
+    } else {
+        std.sys.WinWatchCancelResult { cancelled: false, gle: 120u32 }
+    }
+}
+
+/// Current open Win32 kernel handle count for this process (`GetProcessHandleCount`), or `0`
+/// on non-Windows hosts or layers without the native watcher token. Used by teardown leak tests.
+pub fn std.sys.pal_watch_win_handle_count() -> u32 needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_watch() { return 0u32 }
+    std.rt.win_process_handle_count()
+}
+
+/// Closes a directory handle from [[std.sys.pal_watch_win_open_dir]].
+pub fn std.sys.pal_watch_win_close_dir(move dir: std.sys.WinWatchDir) needs { std.sys.Fs } {
+    win_close_raw(dir.raw)
+}
+
+/// Closes a completion port from [[std.sys.pal_watch_win_iocp_create]].
+pub fn std.sys.pal_watch_win_close_port(move port: std.sys.WinWatchPort) needs { std.sys.Fs } {
+    win_close_raw(port.raw)
+}
+
+priv fn win_close_raw(h: u64) needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        provide { std.rt.WinKernelSys } {
+            let _ = std.rt.WinKernelSys.close_handle(h)
+        }
+    }
+}
+
+/// Queries the current normalized final path (`GetFinalPathNameByHandleW(..., 0)`) of `h_dir` as
+/// exact UTF-16 code units (excluding NUL) for silent root-rename detection.
+pub fn std.sys.pal_watch_win_final_path(dir: std.sys.WinWatchDir) -> Option<Vec<u16>> needs { std.sys.Fs } {
+    if std.os.target() is .Windows && std.sys.allows_native_watch() {
+        let h_dir: u64 = dir.raw
+        let buf: Vec<u16> = win_u16_zeros(512u64)
+        provide { std.rt.WinKernelSys } {
+            let got: u32 = std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h_dir,
+                std.rt.win_opt_ptr(pal_watch_u16_slice_ptr(buf.view_of())),
+                512u32,
+                0u32,
+            )
+            if got == 0u32 {
+                return .None
+            }
+            if got < 512u32 {
+                buf.truncate(got.to_u64())
+                return .Some(buf)
+            }
+            if got > 32768u32 {
+                return .None
+            }
+            let cap: u64 = got.to_u64() + 1u64
+            let big: Vec<u16> = win_u16_zeros(cap)
+            let got2: u32 = std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h_dir,
+                std.rt.win_opt_ptr(pal_watch_u16_slice_ptr(big.view_of())),
+                cap.to_u32(),
+                0u32,
+            )
+            if got2 == 0u32 || got2 >= cap.to_u32() {
+                return .None
+            }
+            big.truncate(got2.to_u64())
+            Option.Some(big)
+        }
+    } else {
+        Option.None
+    }
+}
+
+namespace std
+
+/// Whether `path` passes [[win_require_literal_path]].
+priv fn pal_watch_win_path_is_literal(path: str) -> bool {
+    (try win_require_literal_path(path)) is .Ok
+}

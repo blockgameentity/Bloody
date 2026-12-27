@@ -1,0 +1,771 @@
+/// Unit and end-to-end smoke tests for `bawk2`.
+namespace bawk2;
+
+priv fn mk_bytes(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+priv fn mk_slice_bytes(xs: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    b
+}
+
+priv fn run_cli(args: [str]) -> (u8, str) {
+    provide {
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        let raw: Vec<std.bytes.Bytes> = []
+        for i in 0..args.len {
+            raw.push(mk_bytes(args[i]))
+        }
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let out_str: str = std.text.from_utf8_lossy(out_vec.view_of());
+        (code, out_str)
+    }
+}
+
+/// Verifies reference-count balance across every dynamic slot in `p`.
+/// Saturated slots (`refs == u32.MAX`) are immortal and permit `reachable >= 0`.
+priv fn assert_str_pool_balanced(
+    p: StrPool, reachable: [u32], allow_immortal: bool,
+) fails { RuntimeError } {
+    if p.bufs.len() != p.refs.len() {
+        fail RuntimeError { msg: "str pool bufs/refs length mismatch" }
+    }
+    if p.hashes.len() != p.refs.len() {
+        fail RuntimeError { msg: "str pool hashes/refs length mismatch" }
+    }
+    if reachable.len() != p.refs.len() {
+        fail RuntimeError { msg: "str pool reachable length mismatch" }
+    }
+    let immortals: u64 = 0
+    for i in 0..p.refs.len() {
+        let rc = p.refs[i]
+        if rc == std.u32.MAX {
+            immortals += 1
+            if !allow_immortal {
+                fail RuntimeError { msg: "unexpected immortal string slot" }
+            }
+        } else if rc != reachable[i] {
+            fail RuntimeError { msg: "str pool reference count mismatch" }
+        }
+    }
+    if immortals != p.immortal_count {
+        fail RuntimeError { msg: "str pool immortal_count mismatch" }
+    }
+    for raw in p.free_ids {
+        let fid = raw.to_u64()
+        if fid >= p.refs.len() || p.refs[fid] != 0 {
+            fail RuntimeError { msg: "str pool free_ids contains live slot" }
+        }
+    }
+}
+
+test "Val and Instr layouts and Op u8 tag round-trip" {
+    assert std.mem.size_of<Val>() == 16
+    assert std.mem.align_of<Val>() == 8
+    assert std.mem.size_of<Instr>() == 8
+    assert OP_COUNT == 68u32
+
+    let count: u32 = 0u32
+    for raw in 0..256 {
+        let t: u8 = raw.to_u8()
+        match Op.from_u8_tag(t) {
+            .Some(op) => {
+                assert op.bytecode_tag() == t
+                assert raw < 68
+                count += 1u32
+            },
+            .None => {
+                assert raw >= 68
+            },
+        }
+    }
+    assert count == OP_COUNT
+    assert Op.Nop.bytecode_tag() == 0u8
+    assert Op.CallBuiltin.bytecode_tag() == 67u8
+
+    assert neg_f64(0.0).to_bits() == std.f64.SIGN
+    assert neg_f64(neg_f64(0.0)).to_bits() == 0u64
+    assert Val.num(-0.0).is_float()
+    assert Val.num(42.0).is_int() && Val.num(42.0).as_i64() == 42
+}
+
+test "StrPool retain release CoW self-concat move_slot and immortal saturation" {
+    let pool: StrPool = StrPool.new()
+    let const_blob: std.bytes.Bytes = mk_bytes("a")
+    let spans: Vec<ByteSpan> = [
+        ByteSpan { off: 0u32, len: 0u32 },
+        ByteSpan { off: 0u32, len: 1u32 },
+    ]
+    let c_a: StrId = StrId.from_const(1u32)
+
+    // Unique allocation + retain/release + free-list reuse.
+    let s: Val = materialize_bytes(mut pool, "hi", false)?
+    assert s.is_str()
+    let s_id: StrId = s.str_id()
+    assert s_id.is_dyn() && pool.refs[s_id.index()] == 1u32
+
+    // Shared CoW: t = s; s = s "a" leaves t untouched and releases old s once.
+    let t: Val = copy_slot(mut pool, s)
+    assert pool.refs[s_id.index()] == 2u32
+    let moved_s: Val = move_slot(mut s)
+    assert s.is_uninit()
+    let forked_id: StrId = pool.concat_ids(
+        const_blob.view_of(),
+        spans.view_of(),
+        .None,
+        .None,
+        moved_s.str_id(),
+        c_a,
+        true,
+    )?
+    assert forked_id != s_id
+    s = Val.str_val(forked_id)
+    assert pool.refs[s_id.index()] == 1u32
+    assert pool.refs[forked_id.index()] == 1u32
+    assert std.bytes.eq(pool.dyn_slice(t.str_id()), "hi")
+    assert std.bytes.eq(pool.dyn_slice(s.str_id()), "hia")
+
+    // Unique in-place concat reuses forked_id.
+    let moved_s2: Val = move_slot(mut s)
+    let in_place_id: StrId = pool.concat_ids(
+        const_blob.view_of(),
+        spans.view_of(),
+        .None,
+        .None,
+        moved_s2.str_id(),
+        c_a,
+        true,
+    )?
+    assert in_place_id == forked_id
+    s = Val.str_val(in_place_id)
+    assert std.bytes.eq(pool.dyn_slice(s.str_id()), "hiaa")
+
+    // Self-concat: t = t t forks safely.
+    let moved_t: Val = move_slot(mut t)
+    let tid: StrId = moved_t.str_id()
+    let doubled_id: StrId = pool.concat_ids(
+        const_blob.view_of(),
+        spans.view_of(),
+        .None,
+        .None,
+        tid,
+        tid,
+        true,
+    )?
+    t = Val.str_val(doubled_id)
+    assert std.bytes.eq(pool.dyn_slice(t.str_id()), "hihi")
+    assert pool.refs[tid.index()] == 0u32
+
+    // Cross-slot dyn + dyn in-place concat (std.mem.replace path).
+    let moved_s3: Val = move_slot(mut s)
+    let joined_id: StrId = pool.concat_ids(
+        const_blob.view_of(),
+        spans.view_of(),
+        .None,
+        .None,
+        moved_s3.str_id(),
+        t.str_id(),
+        true,
+    )?
+    assert joined_id == in_place_id
+    s = Val.str_val(joined_id)
+    assert std.bytes.eq(pool.dyn_slice(s.str_id()), "hiaahihi")
+
+    // Drop s and t and verify balance.
+    drop_slot(mut pool, mut s)
+    drop_slot(mut pool, mut t)
+    let zeros: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+
+    // Immortal saturation permits reachable == 0 when allow_immortal is true.
+    let imm: StrId = pool.alloc_bytes("forever")?
+    let iidx: u64 = imm.index()
+    pool.refs[iidx] = std.u32.MAX - 1u32
+    pool.retain(imm)
+    assert pool.refs[iidx] == std.u32.MAX
+    assert pool.immortal_count == 1
+    pool.release(imm)
+    assert pool.refs[iidx] == std.u32.MAX
+    let reach0: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, reach0.view_of(), true)?
+    let strict_failed: bool = try {
+        assert_str_pool_balanced(pool, reach0.view_of(), false)?
+        false
+    } catch {
+        RuntimeError { .. } => true,
+    }
+    assert strict_failed
+}
+
+test "utf_index empty UTF-8 malformed byte and linear periodic search" {
+    assert utf_index("", "", Encoding.Utf8) == 1
+    assert utf_index("", "", Encoding.Single) == 1
+    assert utf_index("abc", "", Encoding.Utf8) == 1
+    assert utf_index("", "a", Encoding.Utf8) == 0
+
+    // "café": 'c'(1) 'a'(2) 'f'(3) 'é'(4) in UTF-8; 5 bytes in Single.
+    let cafe: std.bytes.Bytes = mk_slice_bytes(['c', 'a', 'f', 0xc3u8, 0xa9u8])
+    let e_acute: std.bytes.Bytes = mk_slice_bytes([0xc3u8, 0xa9u8])
+    assert utf_char_len(cafe.view_of(), Encoding.Utf8) == 4
+    assert utf_char_len(cafe.view_of(), Encoding.Single) == 5
+    assert utf_index(cafe.view_of(), e_acute.view_of(), Encoding.Utf8) == 4
+
+    // Malformed byte 0xff is counted as one isolated character unit.
+    let bad: std.bytes.Bytes = mk_slice_bytes(['a', 0xffu8, 0xc3u8, 0xa9u8, 'z'])
+    let ff: std.bytes.Bytes = mk_slice_bytes([0xffu8])
+    let cont: std.bytes.Bytes = mk_slice_bytes([0xa9u8])
+    assert utf_char_len(bad.view_of(), Encoding.Utf8) == 4
+    assert utf_index(bad.view_of(), ff.view_of(), Encoding.Utf8) == 2
+    assert utf_index(bad.view_of(), e_acute.view_of(), Encoding.Utf8) == 3
+    assert utf_index(bad.view_of(), "z", Encoding.Utf8) == 4
+    // Continuation byte inside valid 'é' is NOT a character boundary in UTF-8 mode.
+    assert utf_index(bad.view_of(), cont.view_of(), Encoding.Utf8) == 0
+
+    // Periodic adversarial haystack: "a" * 20000 + "b", needle: "a" * 10000 + "b".
+    let hay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20001)
+    for _ in 0..20000 { hay.push_byte('a') }
+    hay.push_byte('b')
+    let needle: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10001)
+    for _ in 0..10000 { needle.push_byte('a') }
+    needle.push_byte('b')
+    let miss: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10001)
+    for _ in 0..10000 { miss.push_byte('a') }
+    miss.push_byte('c')
+    assert utf_index(hay.view_of(), needle.view_of(), Encoding.Single) == 10001
+    assert utf_index(hay.view_of(), miss.view_of(), Encoding.Single) == 0
+    assert utf_index(hay.view_of(), needle.view_of(), Encoding.Utf8) == 10001
+}
+
+test "Lexer handles FuncCallIdent posix func regex brackets escapes and operators" {
+    let lx: Lexer = Lexer.new(mk_bytes("f(1) f (1) >= !~ func next nextfile \"\\101\\x42\""), false, Encoding.Utf8)
+    assert lx.next_token()?.kind == TokKind.FuncCallIdent
+    assert lx.next_token()?.kind == TokKind.LParen
+    assert lx.next_token()?.kind == TokKind.Number
+    assert lx.next_token()?.kind == TokKind.RParen
+    assert lx.next_token()?.kind == TokKind.Ident
+    assert lx.next_token()?.kind == TokKind.LParen
+    assert lx.next_token()?.kind == TokKind.Number
+    assert lx.next_token()?.kind == TokKind.RParen
+    assert lx.next_token()?.kind == TokKind.Ge
+    assert lx.next_token()?.kind == TokKind.NotTilde
+    assert lx.next_token()?.kind == TokKind.KwFunction
+    assert lx.next_token()?.kind == TokKind.KwNext
+    assert lx.next_token()?.kind == TokKind.KwNextfile
+    let st: Token = lx.next_token()?
+    assert st.kind == TokKind.String
+    assert std.bytes.eq(st.raw.view_of(), "AB")
+    assert lx.next_token()?.kind == TokKind.Eof
+
+    // Under --posix, `func` is a normal identifier, not KwFunction.
+    let plx: Lexer = Lexer.new(mk_bytes("func function"), true, Encoding.Single)
+    assert plx.next_token()?.kind == TokKind.Ident
+    assert plx.next_token()?.kind == TokKind.KwFunction
+
+    // Regex scanning allows unescaped `/` inside `[...]` and unescapes `\/`.
+    let rlx: Lexer = Lexer.new(mk_bytes("/[/]/ /a\\/b/ /[[:alpha:]\\/]x/"), true, Encoding.Utf8)
+    let s1: Token = rlx.next_token()?
+    assert s1.kind == TokKind.Slash
+    let b1: std.bytes.Bytes = rlx.scan_regex_from(s1.start, s1.line)?
+    assert std.bytes.eq(b1.view_of(), "[/]")
+    let s2: Token = rlx.next_token()?
+    let b2: std.bytes.Bytes = rlx.scan_regex_from(s2.start, s2.line)?
+    assert std.bytes.eq(b2.view_of(), "a/b")
+    let s3: Token = rlx.next_token()?
+    let b3: std.bytes.Bytes = rlx.scan_regex_from(s3.start, s3.line)?
+    assert std.bytes.eq(b3.view_of(), "[[:alpha:]/]x")
+}
+
+test "wide operand binary search and jump target codec" {
+    let prog: CompiledProg = CompiledProg.new()
+    prog.wide_operands.push(WideEntry { pc: 3u32, operand_slot: 0u8, val: 70_000u32 })
+    prog.wide_operands.push(WideEntry { pc: 3u32, operand_slot: 1u8, val: 80_000u32 })
+    prog.wide_operands.push(WideEntry { pc: 12u32, operand_slot: 2u8, val: 99_999u32 })
+    assert prog.resolve_wide(3u32, 0u8, 42u16) == 42u32
+    assert prog.resolve_wide(3u32, 0u8, WIDE_OPERAND) == 70_000u32
+    assert prog.resolve_wide(3u32, 1u8, WIDE_OPERAND) == 80_000u32
+    assert prog.resolve_wide(12u32, 2u8, WIDE_OPERAND) == 99_999u32
+
+    let (a, b) = encode_jump_target(-123456)
+    assert decode_jump_target(a, b) == -123456
+}
+
+test "end-to-end exec_raw_args smoke tests" {
+    let (c1, o1) = run_cli(["BEGIN { print 1 }"])
+    assert c1 == 0u8 && o1 == "1\n"
+    let (c2, o2) = run_cli(["BEGIN { print \"hi\" }"])
+    assert c2 == 0u8 && o2 == "hi\n"
+    let (c3, o3) = run_cli(["BEGIN { print 1, \"hi\" }"])
+    assert c3 == 0u8 && o3 == "1 hi\n"
+    let (cv, ov) = run_cli(["--version"])
+    assert cv == 0u8 && ov == "bawk 0.2.0\n"
+}
+
+priv layer BawkFailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "exec_raw_args fails closed with exit 2 when OS entropy fails" {
+    provide {
+        std.sys.Fs.Empty,
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        BawkFailRandom,
+    } {
+        let code: u8 = exec_raw_args("bawk", [mk_bytes("BEGIN { print 1 }")])
+        let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let err_vec: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let err_str: str = std.text.from_utf8_lossy(err_vec.view_of())
+        assert code == 2u8
+        assert out_vec.len() == 0
+        assert err_str.contains("failed to read OS entropy")
+    }
+}
+
+test "utf_index rejects truncated UTF-8 lead end matches in probe and KMP paths" {
+    let e_acute: std.bytes.Bytes = mk_slice_bytes([0xc3u8, 0xa9u8])
+    let lead_c3: std.bytes.Bytes = mk_slice_bytes([0xc3u8])
+    assert utf_index(e_acute.view_of(), lead_c3.view_of(), Encoding.Utf8) == 0
+
+    let e_then_c3: std.bytes.Bytes = mk_slice_bytes([0xc3u8, 0xa9u8, 0xc3u8])
+    assert utf_index(e_then_c3.view_of(), lead_c3.view_of(), Encoding.Utf8) == 2
+
+    let euro: std.bytes.Bytes = mk_slice_bytes([0xe2u8, 0x82u8, 0xacu8])
+    let euro_pre: std.bytes.Bytes = mk_slice_bytes([0xe2u8, 0x82u8])
+    assert utf_index(euro.view_of(), euro_pre.view_of(), Encoding.Utf8) == 0
+
+    let grin: std.bytes.Bytes = mk_slice_bytes([0xf0u8, 0x9fu8, 0x98u8, 0x80u8])
+    let grin_pre: std.bytes.Bytes = mk_slice_bytes([0xf0u8, 0x9fu8, 0x98u8])
+    assert utf_index(grin.view_of(), grin_pre.view_of(), Encoding.Utf8) == 0
+
+    let trunc_hay: std.bytes.Bytes = mk_slice_bytes([0xf0u8, 0x9fu8, 0x98u8, 'a'])
+    assert utf_index(trunc_hay.view_of(), grin_pre.view_of(), Encoding.Utf8) == 1
+
+    let e_plus_cont: std.bytes.Bytes = mk_slice_bytes([0xc3u8, 0xa9u8, 0xa9u8])
+    assert utf_index(e_plus_cont.view_of(), e_acute.view_of(), Encoding.Utf8) == 1
+
+    let overlong: std.bytes.Bytes = mk_slice_bytes([0xe0u8, 0x80u8, 0x80u8])
+    let overlong_pre: std.bytes.Bytes = mk_slice_bytes([0xe0u8, 0x80u8])
+    assert utf_index(overlong.view_of(), overlong_pre.view_of(), Encoding.Utf8) == 1
+
+    // 6 copies of 'é' followed by lone 0xc3 forces utf_kmp_index after 4 failed probes.
+    let many_e: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    for _ in 0..6 {
+        many_e.push_byte(0xc3u8)
+        many_e.push_byte(0xa9u8)
+    }
+    many_e.push_byte(0xc3u8)
+    assert utf_index(many_e.view_of(), lead_c3.view_of(), Encoding.Utf8) == 7
+}
+
+test "pin_slot uses record-relative offsets before and after detach_rec0" {
+    let pool: StrPool = StrPool.new()
+    let rec: RecordState = RecordState.new()
+    let reader_buf: std.bytes.Bytes = mk_bytes("xxxxhello world")
+    let const_blob: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spans: Vec<ByteSpan> = [ByteSpan { off: 0u32, len: 0u32 }]
+    rec.is_owned = false
+    rec.borrow_lo = 4
+    rec.borrow_hi = 15
+    rec.fields.push(FieldRef.span(0, 5))
+    rec.fields.push(FieldRef.span(6, 11))
+
+    // Borrowed record (borrow_lo = 4): $2 -> "world".
+    let s_borrowed: Val = Val.rec_span(2u32, rec.gen)
+    let pinned1: bool = pin_slot(
+        mut pool,
+        mut rec,
+        reader_buf.view_of(),
+        const_blob.view_of(),
+        spans.view_of(),
+        " ",
+        "%.6g",
+        Encoding.Utf8,
+        mut s_borrowed,
+    )?
+    assert pinned1 && s_borrowed.is_str()
+    assert std.bytes.eq(pool.dyn_slice(s_borrowed.str_id()), "world")
+
+    // Detach clears borrow_lo/borrow_hi and keeps $2 -> "world".
+    rec.detach_rec0(reader_buf.view_of())
+    assert rec.is_owned && rec.borrow_lo == 0 && rec.borrow_hi == 0
+    let s_owned: Val = Val.rec_span(2u32, rec.gen)
+    let pinned2: bool = pin_slot(
+        mut pool,
+        mut rec,
+        reader_buf.view_of(),
+        const_blob.view_of(),
+        spans.view_of(),
+        " ",
+        "%.6g",
+        Encoding.Utf8,
+        mut s_owned,
+    )?
+    assert pinned2 && s_owned.is_str()
+    assert std.bytes.eq(pool.dyn_slice(s_owned.str_id()), "world")
+
+    drop_slot(mut pool, mut s_borrowed)
+    drop_slot(mut pool, mut s_owned)
+    let zeros: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+test "eval_rel_vals_scratch string fast paths and shared empty concat" {
+    let pool: StrPool = StrPool.new()
+    let const_blob: std.bytes.Bytes = mk_bytes("10")
+    let spans: Vec<ByteSpan> = [
+        ByteSpan { off: 0u32, len: 0u32 },
+        ByteSpan { off: 0u32, len: 2u32 },
+    ]
+    let c10: Val = Val.str_val(StrId.from_const(1u32))
+    let d10: Val = materialize_bytes(mut pool, "10", false)?
+    let d2: Val = materialize_bytes(mut pool, "2", false)?
+    let sn10: Val = materialize_bytes(mut pool, "10", true)?
+    let empty_s: Val = Val.str_val(STR_EMPTY)
+    let scratch = std.bytes.Bytes.new()
+    let consts = const_blob.view_of()
+    let span_view = spans.view_of()
+
+    // Same StrId, Str vs Str, Str vs Strnum, Str vs Uninit.
+    assert eval_rel_vals_scratch(
+        .Eq, d10, d10, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Eq, c10, d10, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Lt, d10, d2, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Eq, d10, sn10, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Eq, empty_s, Val.uninit(), pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Gt, d10, Val.uninit(), pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+
+    // Str vs Int/Float (single-side formatting).
+    assert eval_rel_vals_scratch(
+        .Lt, Val.int(10), d2, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Gt, d2, Val.float(10.0), pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+    assert eval_rel_vals_scratch(
+        .Eq, Val.int(10), c10, pool, consts, span_view, "%.6g", .Utf8, mut scratch,
+    )
+
+    // Shared consume_lhs = true with rhs = "" returns same StrId with unchanged refcount.
+    let shared: Val = copy_slot(mut pool, d10)
+    let orig_id: StrId = d10.str_id()
+    assert pool.refs[orig_id.index()] == 2u32
+    let moved: Val = move_slot(mut d10)
+    let out_id: StrId = pool.concat_ids(
+        const_blob.view_of(),
+        spans.view_of(),
+        .None,
+        .None,
+        moved.str_id(),
+        STR_EMPTY,
+        true,
+    )?
+    assert out_id == orig_id
+    assert pool.refs[orig_id.index()] == 2u32
+    d10 = Val.str_val(out_id)
+
+    drop_slot(mut pool, mut shared)
+    drop_slot(mut pool, mut d10)
+    drop_slot(mut pool, mut d2)
+    drop_slot(mut pool, mut sn10)
+    let zeros: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+test "StrPool cached SipHash invalidates on in-place concat, replace_bytes, and release reuse" {
+    let sip: std.crypto.SipKey = std.crypto.SipKey.from_bytes([9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let tag: u64 = awk_hash_key("bawk2-sip", sip)
+    let pool: StrPool = StrPool.new()
+    let id: StrId = pool.alloc_bytes("alpha")?
+    let h1: u64 = pool.hash_dyn(id, sip, tag)
+    assert h1 != 0u64 && h1 == awk_hash_key("alpha", sip)
+    assert pool.hashes[id.index()] == h1
+
+    // In-place concat clears cached hash.
+    let blob: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spans: [ByteSpan; 1] = [ByteSpan { off: 0u32, len: 0u32 }]
+    let id2: StrId = pool.concat_ids(blob.view_of(), spans, .None, .Some("_beta"), id, STR_EMPTY, true)?
+    assert id2 == id
+    assert pool.hashes[id2.index()] == 0u64
+    let h2: u64 = pool.hash_dyn(id2, sip, tag)
+    assert h2 == awk_hash_key("alpha_beta", sip) && h2 != h1
+
+    // In-place replace_bytes (refs == 1) clears cached hash.
+    let id3: StrId = pool.replace_bytes(id2, "gamma")?
+    assert id3 == id2
+    assert pool.hashes[id3.index()] == 0u64
+    let h3: u64 = pool.hash_dyn(id3, sip, tag)
+    assert h3 == awk_hash_key("gamma", sip) && h3 != h2
+
+    // Release and reuse clears cached hash.
+    let saved_idx: u64 = id3.index()
+    pool.release(id3)
+    assert pool.hashes[saved_idx] == 0u64
+    let id4: StrId = pool.alloc_bytes("delta")?
+    assert id4.index() == saved_idx && pool.hashes[saved_idx] == 0u64
+    let h4: u64 = pool.hash_dyn(id4, sip, tag)
+    assert h4 == awk_hash_key("delta", sip)
+
+    // Switching seed tag invalidates cache.
+    let sip2: std.crypto.SipKey = std.crypto.SipKey.from_bytes([1u8; 16])
+    let tag2: u64 = awk_hash_key("bawk2-sip", sip2)
+    let h4b: u64 = pool.hash_dyn(id4, sip2, tag2)
+    assert h4b == awk_hash_key("delta", sip2)
+
+    pool.release(id4)
+    let zeros: Vec<u32> = Vec.filled<u32>(pool.refs.len(), 0u32)
+    assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+priv fn run_cli_in_fs(args: [str]) -> (u8, str, str) needs { std.sys.Fs } {
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Env.Test,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+    } {
+        let raw: Vec<std.bytes.Bytes> = []
+        for i in 0..args.len {
+            raw.push(mk_bytes(args[i]))
+        }
+        let code: u8 = exec_raw_args("bawk2", raw)
+        let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        let err_vec: Vec<u8> = std.sys.Stdio.Capture.stderr_bytes()
+        let out_str: str = std.text.from_utf8_lossy(out_vec.view_of())
+        let err_str: str = std.text.from_utf8_lossy(err_vec.view_of());
+        (code, out_str, err_str)
+    }
+}
+
+test "CLI program spans report local EOF lines for single- and multi-part -e/-f inputs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/begin_no_nl.awk", std.slice.to_vec("BEGIN"))?
+        std.sys.Fs.write("/begin_nl.awk", std.slice.to_vec("BEGIN\n"))?
+        std.sys.Fs.write("/ok_no_nl.awk", std.slice.to_vec("BEGIN { print 1 }"))?
+        std.sys.Fs.write("/ok_nl.awk", std.slice.to_vec("BEGIN { print 1 }\n# note\n"))?
+        std.sys.Fs.write("/end_no_nl.awk", std.slice.to_vec("END"))?
+        std.sys.Fs.write("/end_nl.awk", std.slice.to_vec("END\n"))?
+        std.sys.Fs.write("/end_two.awk", std.slice.to_vec("END {\n  @"))?
+
+        // Single -f with and without trailing newline matches single -e.
+        let (c1, _, e1) = run_cli_in_fs(["-f", "/begin_no_nl.awk"])
+        assert c1 == 2u8 && e1 == "bawk: syntax error at source line 1 source file /begin_no_nl.awk: expected '{' after BEGIN\n"
+        let (c2, _, e2) = run_cli_in_fs(["-f", "/begin_nl.awk"])
+        assert c2 == 2u8 && e2 == "bawk: syntax error at source line 2 source file /begin_nl.awk: expected '{' after BEGIN\n"
+        let (c3, _, e3) = run_cli_in_fs(["-e", "BEGIN"])
+        assert c3 == 2u8 && e3 == "bawk: syntax error at source line 1: expected '{' after BEGIN\n"
+        let (c4, _, e4) = run_cli_in_fs(["-e", "BEGIN\n"])
+        assert c4 == 2u8 && e4 == "bawk: syntax error at source line 2: expected '{' after BEGIN\n"
+
+        // Multi-part -f/-f across trailing-newline combinations.
+        let (c5, _, e5) = run_cli_in_fs(["-f", "/ok_no_nl.awk", "-f", "/end_no_nl.awk"])
+        assert c5 == 2u8 && e5 == "bawk: syntax error at source line 1 source file /end_no_nl.awk: expected '{' after END\n"
+        let (c6, _, e6) = run_cli_in_fs(["-f", "/ok_nl.awk", "-f", "/end_no_nl.awk"])
+        assert c6 == 2u8 && e6 == "bawk: syntax error at source line 1 source file /end_no_nl.awk: expected '{' after END\n"
+        let (c7, _, e7) = run_cli_in_fs(["-f", "/ok_no_nl.awk", "-f", "/end_nl.awk"])
+        assert c7 == 2u8 && e7 == "bawk: syntax error at source line 2 source file /end_nl.awk: expected '{' after END\n"
+        let (c8, _, e8) = run_cli_in_fs(["-f", "/ok_nl.awk", "-f", "/end_nl.awk"])
+        assert c8 == 2u8 && e8 == "bawk: syntax error at source line 2 source file /end_nl.awk: expected '{' after END\n"
+        let (c9, _, e9) = run_cli_in_fs(["-f", "/ok_nl.awk", "-f", "/end_two.awk"])
+        assert c9 == 2u8 && e9.contains("at source line 2 source file /end_two.awk")
+
+        // Multi-part -e/-e and mixed -f/-e keep separators and file-local EOF lines.
+        let (c10, _, e10) = run_cli_in_fs(["-e", "BEGIN { print 1 }", "-e", "END"])
+        assert c10 == 2u8 && e10 == "bawk: syntax error at source line 1 source file <command-line>: expected '{' after END\n"
+        let (c11, _, e11) = run_cli_in_fs(["-e", "BEGIN { print 1 }\n", "-e", "END\n"])
+        assert c11 == 2u8 && e11 == "bawk: syntax error at source line 2 source file <command-line>: expected '{' after END\n"
+        let (c12, _, e12) = run_cli_in_fs(["-f", "/ok_nl.awk", "-e", "END"])
+        assert c12 == 2u8 && e12 == "bawk: syntax error at source line 1 source file <command-line>: expected '{' after END\n"
+        let (c13, _, e13) = run_cli_in_fs(["-e", "BEGIN { print 1 } # c", "-f", "/end_no_nl.awk"])
+        assert c13 == 2u8 && e13 == "bawk: syntax error at source line 1 source file /end_no_nl.awk: expected '{' after END\n"
+        let (c14, o14, e14) = run_cli_in_fs(["-e", "BEGIN { print 1 } # c", "-e", "END { print 2 }"])
+        assert c14 == 0u8 && o14 == "1\n2\n" && e14 == ""
+    }
+
+    // Fallback past last span end reports a line relative to the last span without underflow.
+    let spans: Vec<CliProgSpan> = [
+        CliProgSpan { name: "a.awk", start_line: 1u32, end_line: 4u32 },
+        CliProgSpan { name: "b.awk", start_line: 4u32, end_line: 6u32 },
+    ]
+    assert cli_format_line_loc(spans, 6u32) == "at source line 3 source file b.awk"
+    let spans2: Vec<CliProgSpan> = [
+        CliProgSpan { name: "a.awk", start_line: 2u32, end_line: 4u32 },
+        CliProgSpan { name: "b.awk", start_line: 4u32, end_line: 6u32 },
+    ]
+    assert cli_format_line_loc(spans2, 1u32) == "at source line 1 source file b.awk"
+}
+
+test "Val and SpecialVar inline tag constants match BytecodeTag" {
+    assert Val.uninit().tag == ValTag.Uninit.bytecode_tag()
+    assert Val.int(1).tag == ValTag.Int.bytecode_tag()
+    assert Val.float(1.5).tag == ValTag.Float.bytecode_tag()
+    assert Val.str_val(STR_EMPTY).tag == ValTag.Str.bytecode_tag()
+    assert Val.strnum(STR_EMPTY, 0.0).tag == ValTag.Strnum.bytecode_tag()
+    assert Val.rec_span(0u32, 0u64).tag == ValTag.RecSpan.bytecode_tag()
+    assert SpecialVar.Nf.bytecode_tag() == 0u8
+    assert SpecialVar.Nr.bytecode_tag() == 1u8
+    assert SpecialVar.Fnr.bytecode_tag() == 2u8
+}
+test "utf_ascii_case_inplace covers lengths 0..=66, ASCII boundaries, and high bytes" {
+    let checked: u64 = 0
+    let seed: [u8; 16] = [
+        0x00u8, 0x3fu8, '@', 'A', 'M', 'Z', '[', '`', 'a', 'm', 'z', '{', 0x7fu8, 0x80u8, 0xc3u8, 0xffu8,
+    ]
+    for n in 0..=66u64 {
+        let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for i in 0..n {
+            src.push_byte(seed[(i + n) % 16])
+        }
+        let lo_buf: std.bytes.Bytes = mk_slice_bytes(src.view_of())
+        if n > 0 {
+            let ds: [u8] = lo_buf.slice_mut(0, n)
+            utf_ascii_case_inplace(mut ds, false)
+        }
+        let hi_buf: std.bytes.Bytes = mk_slice_bytes(src.view_of())
+        if n > 0 {
+            let ds: [u8] = hi_buf.slice_mut(0, n)
+            utf_ascii_case_inplace(mut ds, true)
+        }
+        let s: [u8] = src.view_of()
+        let lv: [u8] = lo_buf.view_of()
+        let hv: [u8] = hi_buf.view_of()
+        for i in 0..n {
+            let c: u8 = s[i]
+            let exp_lo: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            let exp_hi: u8 = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+            assert lv[i] == exp_lo
+            assert hv[i] == exp_hi
+            checked += 1
+        }
+    }
+    assert checked == 67 * 33
+
+    // Verify utf_tolower_into / utf_toupper_into under Encoding.Single on all 256 byte values.
+    let all: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    for b in 0..256u64 { all.push_byte(b.to_u8()) }
+    let out_lo: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_hi: std.bytes.Bytes = std.bytes.Bytes.new()
+    utf_tolower_into(all.view_of(), Encoding.Single, mut out_lo)
+    utf_toupper_into(all.view_of(), Encoding.Single, mut out_hi)
+    assert out_lo.len() == 256 && out_hi.len() == 256
+    let olv: [u8] = out_lo.view_of()
+    let ohv: [u8] = out_hi.view_of()
+    let all_ok: bool = true
+    for b in 0..256u64 {
+        let c: u8 = b.to_u8()
+        let el: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        let eh: u8 = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+        if olv[b] != el || ohv[b] != eh { all_ok = false }
+    }
+    assert all_ok
+    // Explicit empty-slice call is a no-op.
+    let empty_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let empty_s: [u8] = empty_b.slice_mut(0, 0)
+    utf_ascii_case_inplace(mut empty_s, false)
+    utf_ascii_case_inplace(mut empty_s, true)
+    assert empty_b.len() == 0
+}
+
+test "utf_index Encoding.Single short 2- and 3-byte needles" {
+    // Shorter haystack than needle
+    assert utf_index("", "ab", Encoding.Single) == 0
+    assert utf_index("a", "ab", Encoding.Single) == 0
+    assert utf_index("", "abc", Encoding.Single) == 0
+    assert utf_index("ab", "abc", Encoding.Single) == 0
+
+    // Exact, start, middle, and end-of-haystack matches
+    assert utf_index("xy", "xy", Encoding.Single) == 1
+    assert utf_index("xyz", "xy", Encoding.Single) == 1
+    assert utf_index("xyz", "yz", Encoding.Single) == 2
+    assert utf_index("abxy", "xy", Encoding.Single) == 3
+    assert utf_index("xyz", "xyz", Encoding.Single) == 1
+    assert utf_index("abcxyz", "xyz", Encoding.Single) == 4
+    assert utf_index("axbyczxyz", "xyz", Encoding.Single) == 7
+
+    // Near-misses at end of haystack
+    assert utf_index("abx", "xy", Encoding.Single) == 0
+    assert utf_index("abxy", "xyz", Encoding.Single) == 0
+    assert utf_index("abx", "xyz", Encoding.Single) == 0
+    assert utf_index("xxxxx", "xy", Encoding.Single) == 0
+    assert utf_index("xxxxx", "xxy", Encoding.Single) == 0
+    assert utf_index("xxxxy", "xxy", Encoding.Single) == 3
+
+    // Repeated prefixes
+    assert utf_index("aaab", "aab", Encoding.Single) == 2
+    assert utf_index("aaaab", "aab", Encoding.Single) == 3
+    assert utf_index("baaa", "aa", Encoding.Single) == 2
+    assert utf_index("baaaa", "aaa", Encoding.Single) == 2
+    assert utf_index("aababa", "aba", Encoding.Single) == 2
+
+    // NUL and high bytes under Encoding.Single
+    let raw_h: std.bytes.Bytes = mk_slice_bytes([0xffu8, 0x00u8, 0x00u8, 0x01u8, 0x80u8, 0xfeu8])
+    let n2: std.bytes.Bytes = mk_slice_bytes([0x80u8, 0xfeu8])
+    let n3: std.bytes.Bytes = mk_slice_bytes([0x00u8, 0x01u8, 0x80u8])
+    let nm: std.bytes.Bytes = mk_slice_bytes([0x80u8, 0xffu8])
+    assert utf_index(raw_h.view_of(), n2.view_of(), Encoding.Single) == 5
+    assert utf_index(raw_h.view_of(), n3.view_of(), Encoding.Single) == 3
+    assert utf_index(raw_h.view_of(), nm.view_of(), Encoding.Single) == 0
+}
+
+priv fn bytecode_tag_refusal(move shape: std.meta.DefShape) -> Option<(str, str)> {
+    let s = std.meta.Schema {
+        target: std.meta.Def { id: 0 },
+        trait_def: std.meta.Def { id: 1 },
+        defs: [
+            std.meta.DefInfo { name: "Bad", has_origin: true, shape, path: "probe.Bad", generic_path: "", type_args: [] },
+            std.meta.DefInfo { name: "BytecodeTag", has_origin: true, shape: std.meta.DefShape.Trait { fns: [] }, path: "bawk2.BytecodeTag", generic_path: "", type_args: [] },
+        ],
+        types: [std.meta.TyNode.Unit],
+        implemented: [],
+        uses: [],
+    }
+    try {
+        let _ = derive_bytecode_tag(s)?
+        Option.None
+    } catch {
+        std.meta.Refused { field, reason } => Option.Some((field, reason))
+    }
+}
+
+test "derive_bytecode_tag fails with Refused on invalid targets" {
+    assert bytecode_tag_refusal(std.meta.DefShape.Struct { linear: false, fields: [] }) is Option.Some((f, r))
+        && f == "" && r == "BytecodeTag expects a non-linear fieldless enum"
+    assert bytecode_tag_refusal(std.meta.DefShape.Enum {
+        linear: true,
+        variants: [std.meta.Variant { name: "Only", fields: [], attrs: [] }],
+    }) is Option.Some((f, r)) && f == "" && r == "BytecodeTag expects a non-linear fieldless enum"
+    let payload = std.meta.Field { name: "x", ty: std.meta.Ty { id: 0 }, born: "x", attrs: [], refined: Option.None }
+    assert bytecode_tag_refusal(std.meta.DefShape.Enum {
+        linear: false,
+        variants: [std.meta.Variant { name: "WithData", fields: [payload], attrs: [] }],
+    }) is Option.Some((f, r)) && f == "" && r == "BytecodeTag expects a non-linear fieldless enum"
+    let many: Vec<std.meta.Variant> = [std.meta.Variant { name: "V$i", fields: [], attrs: [] } for i in 0..257]
+    assert bytecode_tag_refusal(std.meta.DefShape.Enum { linear: false, variants: many }) is Option.Some((f, r))
+        && f == "" && r == "BytecodeTag supports at most 256 variants"
+}

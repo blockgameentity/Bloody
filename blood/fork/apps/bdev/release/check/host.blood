@@ -1,0 +1,201 @@
+/// The release gate's one host step, ported from `check_elf` in `tools/check-release-tarball.sh`:
+/// boot each Linux `-baseline` or `arm64` binary under qemu user-mode emulation. Everything else
+/// the gate checks is pure (`check_release_asset`); this runs after it, on the same bytes.
+namespace bdev;
+
+/// A qemu user-mode emulator found on `PATH`: the name the log prints and the path that runs.
+priv struct QemuCmd {
+    priv name: str
+    priv path: str
+}
+
+/// The qemu emulator for `prog`, or its `<prog>-static` build: Debian and Ubuntu ship the static
+/// ones under that name, so looking only for the bare name would skip the CPU check on the usual
+/// CI host. qemu user mode is a Linux tool, so the lookup reads `PATH` the POSIX way on any host.
+priv fn qemu_cmd(prog: str) -> Option<QemuCmd> needs { std.sys.Env, std.sys.Fs } {
+    let names: [str; 2] = [prog.clone(), "${prog}-static"]
+    for name in names {
+        match std.sys.which_for(std.path.PathFlavor.Posix, name, std.sys.WhichMode.BinaryOnly) {
+            .Some(path) => return .Some(QemuCmd { name: name.clone(), path: path }),
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Whether the pure gate ran its ELF checks on at least one binary of this asset. A refused
+/// container, a junk manifest or a container/target mismatch checks no binary, and neither does
+/// the qemu step.
+priv fn has_elf_check(report: AssetReport) -> bool {
+    for line in report.lines.view_of() {
+        if line.tag == CheckTag.Arch { return true }
+    }
+    false
+}
+
+/// The regular, executable member stored at `want`, as `check_member` picks it.
+priv fn cpu_member(entries: [ArchiveEntry], want: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len {
+        let entry: ArchiveEntry = entries[i]
+        if entry.kind is EntryKind.Regular && clean_member_path(entry.path) == want {
+            if (entry.mode & 73u64) == 0u64 { return .None }
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// A fresh private (`0700`) directory under the host temp directory.
+priv fn cpu_scratch() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp: str = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed("bdev-release-cpu")
+    let n: u64 = 0u64
+    while n < 64u64 {
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp, "bdev-release-cpu-${pid}-${nonce}-${n}")
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.Exists { false } else { return .Err("cannot create ${dir}: ${kind}") }
+            },
+        }
+        if made { return .Ok(dir) }
+        n += 1u64
+    }
+    .Err("every scratch directory name under ${tmp} is taken")
+}
+
+/// Writes `binary` to the new file `bin` and makes it `0755`, as the shell gate's `chmod` did.
+priv fn cpu_stage(bin: str, binary: [u8]) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(bin), std.sys.OpenHow.CreateNew, 493u32)?
+        let wrote: Option<str> = try {
+            std.sys.Fs.write_all(fd, binary)?
+            std.sys.set_file_mode(fd, 493u32)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some("${kind}"),
+        }
+        std.sys.Fs.close(move fd)?
+        wrote
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("${kind}"),
+    }
+}
+
+/// The first two lines the emulator printed, for a failing line.
+priv fn cpu_excerpt(out: std.sys.Output) -> str {
+    let lines: Vec<str> = std.text.lines(out.stdout)
+    let err_lines: Vec<str> = std.text.lines(out.stderr)
+    lines.append_move(move err_lines)
+    let tail: str = ""
+    let i: u64 = 0u64
+    while i < lines.len() && i < 2u64 {
+        let sep: str = if i == 0u64 { ": " } else { " | " }
+        let line: str = lines[i].trim()
+        tail.push(sep)
+        tail.push(line)
+        i += 1u64
+    }
+    tail
+}
+
+/// Runs `qemu args...` once: `ok` on exit 0, otherwise `<what> exited <code>`.
+priv fn cpu_boot(mut report: AssetReport, qemu_path: str, args: [str], ok: str, what: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(qemu_path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let run: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match run {
+        .Ok(out) => {
+            if is_exit_zero(out.status) {
+                record(mut report, CheckTag.Cpu, CheckState.Pass, ok)
+            } else {
+                record(mut report, CheckTag.Cpu, CheckState.Fail, "${what} exited ${exit_code_of(out.status)}${cpu_excerpt(out)}")
+            }
+        },
+        .Err(why) => record(mut report, CheckTag.Cpu, CheckState.Fail, "${what} cannot start: ${why}"),
+    }
+}
+
+/// Boots one ELF binary under qemu: `-cpu Nehalem` and `-cpu qemu64` for a `-baseline` asset,
+/// `-L <aarch64_sysroot>` (default `/usr/aarch64-linux-gnu`) for `arm64`. A missing emulator is a
+/// stated skip.
+priv fn cpu_run(mut report: AssetReport, baseline: bool, member: str, binary: [u8], aarch64_sysroot: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if binfmt.parse_elf64(binary) is .None { return }
+    let prog: str = if baseline { "qemu-x86_64" } else { "qemu-aarch64" }
+    let Option.Some(qemu) = qemu_cmd(prog) else {
+        if baseline {
+            record(mut report, CheckTag.Cpu, CheckState.Skip, "qemu-x86_64 is not installed; the Nehalem/qemu64 boots were not re-run")
+        } else {
+            record(mut report, CheckTag.Cpu, CheckState.Skip, "qemu-aarch64 is not installed; the cross run was not re-done")
+        }
+        return
+    }
+    let dir: str = match cpu_scratch() {
+        .Ok(made) => made,
+        .Err(why) => {
+            record(mut report, CheckTag.Cpu, CheckState.Fail, "cannot stage ${member} for ${qemu.name}: ${why}")
+            return
+        },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir.clone()) }
+    let bin: str = std.path.join_in(std.path.host_flavor(), dir, host_leaf_name(member))
+    match cpu_stage(bin, binary) {
+        .Some(why) => {
+            record(mut report, CheckTag.Cpu, CheckState.Fail, "cannot stage ${member} for ${qemu.name}: ${why}")
+            return
+        },
+        .None => (),
+    }
+    if baseline {
+        let cpus: [str; 2] = ["Nehalem", "qemu64"]
+        for cpu in cpus {
+            let args: [str; 4] = ["-cpu", cpu.clone(), bin.clone(), "--version"]
+            cpu_boot(mut report, qemu.path, args, "boots under ${qemu.name} -cpu ${cpu}", "${qemu.name} -cpu ${cpu}")
+        }
+    } else {
+        let args: [str; 4] = ["-L", aarch64_sysroot.clone(), bin.clone(), "--version"]
+        cpu_boot(mut report, qemu.path, args, "runs under ${qemu.name} -L ${aarch64_sysroot}", "${qemu.name} -L ${aarch64_sysroot}")
+    }
+}
+
+/// The qemu step for one already-checked asset: every binary the pure gate ran its ELF checks on,
+/// when the target is `linux-x86_64-baseline` or `linux-arm64`. A skip it adds fails `--strict`
+/// exactly like a skip the pure gate records.
+priv fn check_cpu(mut report: AssetReport, bytes: [u8], strict: bool, aarch64_sysroot: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let Option.Some(target) = release_target_of(report.target) else { return }
+    let baseline: bool = target is ReleaseTarget.LinuxX86_64Baseline
+    if !baseline && !(target is ReleaseTarget.LinuxArm64) { return }
+    if !has_elf_check(report) { return }
+    let skipped_before: u64 = report.skipped
+    let name: str = report.name.clone()
+    let container: ContainerKind = container_of(host_leaf_name(report.path))
+    if container is ContainerKind.Binary {
+        cpu_run(mut report, baseline, name, bytes, aarch64_sysroot)
+    } else {
+        let entries: Vec<ArchiveEntry> = match release_archive_entries(container, bytes) {
+            .Ok(found) => found,
+            .Err(_) => return,
+        }
+        let wanted: Vec<str> = release_members(name, container)
+        for want in wanted.view_of() {
+            match cpu_member(entries.view_of(), want) {
+                .Some(index) => cpu_run(mut report, baseline, want, entries[index].data.view_of(), aarch64_sysroot),
+                .None => (),
+            }
+        }
+    }
+    if strict && skipped_before == 0u64 && report.skipped > 0u64 {
+        record(mut report, CheckTag.Container, CheckState.Fail, "strict: ${report.skipped} check(s) were skipped")
+    }
+    report.passed = report.ship()
+}

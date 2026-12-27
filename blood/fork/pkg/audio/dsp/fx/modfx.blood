@@ -1,0 +1,375 @@
+/// Stereo analog modulation effects (zero-allocation on all per-sample and
+/// per-block processing paths):
+/// - [[EnsembleChorus]]: Solina/Juno-style 3-phase (`0`, `120`, `240` deg) dual-LFO modulated
+///   fractional-delay BBD-style stereo chorus using 4-point cubic Hermite interpolation
+///   ([[hermite_tap]]) and subtle 1-pole HF bucket-brigade rolloff.
+/// - [[TapeDrift]]: deterministic seeded slow wow + irregular dual-component flutter + slow 1/f
+///   drift fractional stereo delay line for analog film-print pitch warmth and weave.
+namespace audio
+
+/// Power-of-two ring buffer capacity covering `max_ms` milliseconds at `sr_hz` plus Hermite guard.
+priv fn modfx_ring_cap(max_ms: f32, sr_hz: f32) -> u64 {
+    let sr = sanitize_sample_rate(sr_hz)
+    let need = (max_ms * 0.001 * sr).to_u64() + 16
+    let cap: u64 = 1024
+    while cap < need { cap = cap << 1 }
+    cap
+}
+
+/// Operating mode preset for [[EnsembleChorus]].
+@derive(Eq, Show, Copy)
+pub enum EnsembleMode {
+    /// Classic 3-phase string-machine ensemble: slow `0.6 Hz` drift + `6.0 Hz` fast shimmer.
+    Solina
+    /// Gentle warm chorus (`0.51 Hz` slow sweep, minimal fast shimmer).
+    JunoI
+    /// Deeper chorus (`0.86 Hz` slow sweep, wider stereo sweep).
+    JunoII
+    /// Custom user-configured rates, depths, and BBD cutoff.
+    Custom
+}
+
+/// 3-phase (`0`, `120`, `240` deg) dual-LFO BBD-style stereo ensemble chorus with pre-allocated
+/// power-of-two ring buffers, cubic Hermite taps ([[hermite_tap]]), and 1-pole HF BBD rolloff.
+pub struct EnsembleChorus {
+    priv sr: f32
+    priv mode: EnsembleMode
+    priv mix: f32
+    priv base_ms: f32
+    priv slow_rate_hz: f32
+    priv slow_depth_ms: f32
+    priv fast_rate_hz: f32
+    priv fast_depth_ms: f32
+    priv depth_scale: f32
+    priv bbd_c: f32
+    priv bbd_lp_l: f32
+    priv bbd_lp_r: f32
+    priv slow_phase: f32
+    priv fast_phase: f32
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv cap: u64
+    priv head: u64
+}
+
+/// Creates a 48 kHz [[EnsembleChorus]] in `mode` with dry/wet `mix` in `[0.0, 1.0]`.
+pub fn EnsembleChorus.new(mode: EnsembleMode, mix: f32) -> EnsembleChorus {
+    EnsembleChorus.new_at_sr(mode, mix, SR_F32)
+}
+
+/// Creates an [[EnsembleChorus]] configured for `sr_hz` (non-positive or non-finite falls back to
+/// `SR_F32`). Allocates the stereo ring buffers once.
+pub fn EnsembleChorus.new_at_sr(mode: EnsembleMode, mix: f32, sr_hz: f32) -> EnsembleChorus {
+    let sr = sanitize_sample_rate(sr_hz)
+    let cap = modfx_ring_cap(40.0, sr)
+    let c = EnsembleChorus {
+        sr
+        mode
+        mix: finite_clamp_f32(mix, 0.0, 1.0, 0.5)
+        base_ms: 7.5
+        slow_rate_hz: 0.60
+        slow_depth_ms: 2.1
+        fast_rate_hz: 6.0
+        fast_depth_ms: 0.42
+        depth_scale: 1.0
+        bbd_c: 1.0 - fast_exp(-TAU_F32 * 7200.0 / sr)
+        bbd_lp_l: 0.0
+        bbd_lp_r: 0.0
+        slow_phase: 0.0
+        fast_phase: 0.13
+        buf_l: Vec.filled(cap, 0.0)
+        buf_r: Vec.filled(cap, 0.0)
+        cap
+        head: 0
+    }
+    c.set_mode(mode)
+    c
+}
+
+/// Applies calibrated defaults for `mode` (leaving custom fields intact for `EnsembleMode.Custom`).
+pub fn EnsembleChorus.set_mode(mut c: EnsembleChorus, mode: EnsembleMode) {
+    c.mode = mode
+    match mode {
+        .Solina => {
+            c.base_ms = 7.8
+            c.slow_rate_hz = 0.60
+            c.slow_depth_ms = 2.2
+            c.fast_rate_hz = 6.0
+            c.fast_depth_ms = 0.44
+            c.bbd_c = 1.0 - fast_exp(-TAU_F32 * 7200.0 / c.sr)
+        }
+        .JunoI => {
+            c.base_ms = 5.4
+            c.slow_rate_hz = 0.51
+            c.slow_depth_ms = 1.75
+            c.fast_rate_hz = 5.6
+            c.fast_depth_ms = 0.04
+            c.bbd_c = 1.0 - fast_exp(-TAU_F32 * 8200.0 / c.sr)
+        }
+        .JunoII => {
+            c.base_ms = 6.2
+            c.slow_rate_hz = 0.86
+            c.slow_depth_ms = 2.65
+            c.fast_rate_hz = 6.2
+            c.fast_depth_ms = 0.08
+            c.bbd_c = 1.0 - fast_exp(-TAU_F32 * 7800.0 / c.sr)
+        }
+        .Custom => ()
+    }
+}
+
+/// Sets the slow LFO rate (`[0.05, 8.0] Hz`), overall depth multiplier (`[0.0, 2.0]`), and
+/// equal-power dry/wet `mix` (`[0.0, 1.0]`).
+pub fn EnsembleChorus.set_params(mut c: EnsembleChorus, rate_hz: f32, depth: f32, mix: f32) {
+    c.slow_rate_hz = finite_clamp_f32(rate_hz, 0.05, 8.0, 0.60)
+    c.depth_scale = finite_clamp_f32(depth, 0.0, 2.0, 1.0)
+    c.mix = finite_clamp_f32(mix, 0.0, 1.0, 0.5)
+}
+
+/// Configures the fast shimmer LFO rate (`[0.5, 20.0] Hz`), depth (`[0.0, 2.0] ms`), and 1-pole BBD
+/// low-pass cutoff (`[1200.0, 20000.0] Hz`), switching `mode` to `EnsembleMode.Custom`.
+pub fn EnsembleChorus.set_shimmer(mut c: EnsembleChorus, fast_rate_hz: f32, fast_depth_ms: f32, bbd_cutoff_hz: f32) {
+    c.mode = EnsembleMode.Custom
+    c.fast_rate_hz = finite_clamp_f32(fast_rate_hz, 0.5, 20.0, 6.0)
+    c.fast_depth_ms = finite_clamp_f32(fast_depth_ms, 0.0, 2.0, 0.42)
+    let fc = finite_clamp_f32(bbd_cutoff_hz, 1200.0, clamp_f32(c.sr * 0.44, 1500.0, 20000.0), 7200.0)
+    c.bbd_c = 1.0 - fast_exp(-TAU_F32 * fc / c.sr)
+}
+
+/// Clears the stereo delay lines, BBD filter states, and LFO phases.
+pub fn EnsembleChorus.reset(mut c: EnsembleChorus) {
+    c.slow_phase = 0.0
+    c.fast_phase = 0.13
+    c.bbd_lp_l = 0.0
+    c.bbd_lp_r = 0.0
+    c.head = 0
+    for i in 0..c.cap {
+        c.buf_l[i] = 0.0
+        c.buf_r[i] = 0.0
+    }
+}
+
+/// Processes one stereo frame `(l, r)` through the 3-phase ensemble chorus. Non-finite inputs are
+/// treated as `0.0`. The delay lines keep filling at `mix = 0.0` so bypassing stays click-free.
+pub fn EnsembleChorus.step(mut c: EnsembleChorus, l_in: f32, r_in: f32) -> (f32, f32) {
+    let l = finite_f32_or_zero(l_in)
+    let r = finite_f32_or_zero(r_in)
+    let mask = c.cap - 1
+    let w = c.head & mask
+    c.buf_l[w] = denorm_guard(l)
+    c.buf_r[w] = denorm_guard(r)
+    c.head = (w + 1) & mask
+
+    let ps = c.slow_phase
+    let pf = c.fast_phase
+    c.slow_phase = wrap01(ps + c.slow_rate_hz / c.sr)
+    c.fast_phase = wrap01(pf + c.fast_rate_hz / c.sr)
+
+    if c.mix <= 1.0e-4 {
+        return (l, r)
+    }
+
+    let ms_to_s = 0.001 * c.sr
+    let max_d = (c.cap - 4).to_f32()
+    let base_d = clamp_f32(c.base_ms * ms_to_s, 4.0, max_d * 0.5)
+    let ds = c.slow_depth_ms * c.depth_scale * ms_to_s
+    let df = c.fast_depth_ms * c.depth_scale * ms_to_s
+
+    // 3 phases spaced by 120 deg (`0`, `1/3`, `2/3` cycle) for both slow and fast shimmer LFOs.
+    let p_third: f32 = 0.33333334
+    let p_twothird: f32 = 0.6666667
+    let d0 = clamp_f32(base_d + ds * fast_sin01(ps) + df * fast_sin01(pf), 2.0, max_d)
+    let d1 = clamp_f32(base_d + 1.15 * ms_to_s + ds * fast_sin01(wrap01(ps + p_third)) + df * fast_sin01(wrap01(pf + p_third)), 2.0, max_d)
+    let d2 = clamp_f32(base_d + 2.30 * ms_to_s + ds * fast_sin01(wrap01(ps + p_twothird)) + df * fast_sin01(wrap01(pf + p_twothird)), 2.0, max_d)
+
+    let bl = c.buf_l.view_of()
+    let br = c.buf_r.view_of()
+    let t0 = hermite_tap(bl, 0, c.cap, w, d0)
+    let t1_l = hermite_tap(bl, 0, c.cap, w, d1)
+    let t1_r = hermite_tap(br, 0, c.cap, w, d1)
+    let t2 = hermite_tap(br, 0, c.cap, w, d2)
+
+    // L2-normalized pan weights (`0.82^2 + 0.52^2 + 0.24^2 = 1.000`) for near-unity wet RMS.
+    let raw_l = 0.82 * t0 + 0.52 * (0.5 * (t1_l + t1_r)) + 0.24 * t2
+    let raw_r = 0.24 * t0 + 0.52 * (0.5 * (t1_l + t1_r)) + 0.82 * t2
+
+    c.bbd_lp_l = denorm_guard(c.bbd_lp_l + c.bbd_c * (raw_l - c.bbd_lp_l))
+    c.bbd_lp_r = denorm_guard(c.bbd_lp_r + c.bbd_c * (raw_r - c.bbd_lp_r))
+
+    let angle = c.mix * 0.25
+    let dry_g = fast_sin01(wrap01(angle + 0.25))
+    let wet_g = fast_sin01(angle)
+    (l * dry_g + c.bbd_lp_l * wet_g, r * dry_g + c.bbd_lp_r * wet_g)
+}
+
+/// Processes an interleaved stereo [[Buffer]] in place with zero heap allocations.
+pub fn EnsembleChorus.process_buffer(mut c: EnsembleChorus, mut buf: Buffer) {
+    let frames = buf.frames()
+    for i in 0..frames {
+        let idx = i * 2
+        let (ol, or_s) = c.step(buf.samples[idx], buf.samples[idx + 1])
+        buf.samples[idx] = ol
+        buf.samples[idx + 1] = or_s
+    }
+}
+
+/// Deterministic stereo tape wow, flutter, and slow azimuth drift processor using cubic Hermite
+/// fractional delay interpolation ([[hermite_tap]]).
+pub struct TapeDrift {
+    priv sr: f32
+    priv seed: u64
+    priv rng: u64
+    priv wow_depth: f32
+    priv flutter_depth: f32
+    priv drift_depth: f32
+    priv stereo_spread: f32
+    priv wow_rate_hz: f32
+    priv flutter_rate_hz: f32
+    priv wow_phase: f32
+    priv flut_phase_a: f32
+    priv flut_phase_b: f32
+    priv flut_noise: f32
+    priv flut_lp_c: f32
+    priv flut_norm: f32
+    priv drift_l: f32
+    priv drift_r: f32
+    priv drift_lp_c: f32
+    priv drift_norm: f32
+    priv base_ms: f32
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv cap: u64
+    priv head: u64
+}
+
+/// Creates a 48 kHz [[TapeDrift]] with `wow` and `flutter` amounts in `[0.0, 1.0]` and a
+/// deterministic `seed` (used verbatim).
+pub fn TapeDrift.new(wow: f32, flutter: f32, seed: u64) -> TapeDrift {
+    TapeDrift.new_at_sr(wow, flutter, SR_F32, seed)
+}
+
+/// Creates a [[TapeDrift]] configured for `sr_hz` (non-positive or non-finite falls back to
+/// `SR_F32`). Allocates the stereo ring buffers once.
+pub fn TapeDrift.new_at_sr(wow: f32, flutter: f32, sr_hz: f32, seed: u64) -> TapeDrift {
+    let sr = sanitize_sample_rate(sr_hz)
+    let cap = modfx_ring_cap(42.0, sr)
+    let flut_c = 1.0 - fast_exp(-TAU_F32 * 14.0 / sr)
+    let drift_c = 1.0 - fast_exp(-TAU_F32 * 0.22 / sr)
+    let td = TapeDrift {
+        sr
+        seed
+        rng: seed
+        wow_depth: finite_clamp_f32(wow, 0.0, 1.0, 0.25)
+        flutter_depth: finite_clamp_f32(flutter, 0.0, 1.0, 0.18)
+        drift_depth: 0.25
+        stereo_spread: 0.22
+        wow_rate_hz: 0.85
+        flutter_rate_hz: 8.5
+        wow_phase: 0.0
+        flut_phase_a: 0.0
+        flut_phase_b: 0.0
+        flut_noise: 0.0
+        flut_lp_c: flut_c
+        flut_norm: 0.35 / std.f32.sqrt(flut_c * 0.5 + 1.0e-9)
+        drift_l: 0.0
+        drift_r: 0.0
+        drift_lp_c: drift_c
+        drift_norm: 0.35 / std.f32.sqrt(drift_c * 0.5 + 1.0e-9)
+        base_ms: 12.0
+        buf_l: Vec.filled(cap, 0.0)
+        buf_r: Vec.filled(cap, 0.0)
+        cap
+        head: 0
+    }
+    td.reset()
+    td
+}
+
+/// Sets `wow`, `flutter`, slow random `drift`, and `stereo` azimuth weave amounts (all `[0.0, 1.0]`).
+pub fn TapeDrift.set_params(mut td: TapeDrift, wow: f32, flutter: f32, drift: f32, stereo: f32) {
+    td.wow_depth = finite_clamp_f32(wow, 0.0, 1.0, 0.25)
+    td.flutter_depth = finite_clamp_f32(flutter, 0.0, 1.0, 0.18)
+    td.drift_depth = finite_clamp_f32(drift, 0.0, 1.0, 0.25)
+    td.stereo_spread = finite_clamp_f32(stereo, 0.0, 1.0, 0.22)
+}
+
+/// Sets wow rate (`[0.1, 4.0] Hz`) and flutter primary rate (`[3.0, 20.0] Hz`).
+pub fn TapeDrift.set_rates(mut td: TapeDrift, wow_hz: f32, flutter_hz: f32) {
+    td.wow_rate_hz = finite_clamp_f32(wow_hz, 0.1, 4.0, 0.85)
+    td.flutter_rate_hz = finite_clamp_f32(flutter_hz, 3.0, 20.0, 8.5)
+}
+
+/// Clears the delay buffers and restores the deterministic PRNG and modulator phases from `seed`.
+pub fn TapeDrift.reset(mut td: TapeDrift) {
+    td.rng = td.seed
+    td.wow_phase = rng_u01(mut td.rng)
+    td.flut_phase_a = rng_u01(mut td.rng)
+    td.flut_phase_b = rng_u01(mut td.rng)
+    td.flut_noise = 0.0
+    td.drift_l = 0.0
+    td.drift_r = 0.0
+    td.head = 0
+    for i in 0..td.cap {
+        td.buf_l[i] = 0.0
+        td.buf_r[i] = 0.0
+    }
+}
+
+/// Processes one stereo frame `(l, r)` through the wow/flutter delay line. Non-finite inputs are
+/// treated as `0.0`.
+pub fn TapeDrift.step(mut td: TapeDrift, l_in: f32, r_in: f32) -> (f32, f32) {
+    let l = finite_f32_or_zero(l_in)
+    let r = finite_f32_or_zero(r_in)
+    let mask = td.cap - 1
+    let w = td.head & mask
+    td.buf_l[w] = denorm_guard(l)
+    td.buf_r[w] = denorm_guard(r)
+    td.head = (w + 1) & mask
+
+    td.wow_phase = wrap01(td.wow_phase + td.wow_rate_hz / td.sr)
+    td.flut_phase_a = wrap01(td.flut_phase_a + td.flutter_rate_hz / td.sr)
+    td.flut_phase_b = wrap01(td.flut_phase_b + (td.flutter_rate_hz * 1.471) / td.sr)
+
+    // Irregular filtered noise modulation for authentic pinch-roller flutter and slow azimuth drift.
+    let n_f = rng_bipolar(mut td.rng)
+    let n_l = rng_bipolar(mut td.rng)
+    let n_r = rng_bipolar(mut td.rng)
+    td.flut_noise = denorm_guard(td.flut_noise + td.flut_lp_c * (n_f - td.flut_noise))
+    td.drift_l = denorm_guard(td.drift_l + td.drift_lp_c * (n_l - td.drift_l))
+    td.drift_r = denorm_guard(td.drift_r + td.drift_lp_c * (n_r - td.drift_r))
+
+    let wow_sig = fast_sin01(td.wow_phase) * td.wow_depth * 3.8
+    // Scale flutter delay swing inversely with rate so pitch deviation stays musical across 3..20 Hz.
+    let flut_scale = 0.24 * (8.5 / td.flutter_rate_hz)
+    let flut_raw = 0.52 * fast_sin01(td.flut_phase_a)
+        + 0.30 * fast_sin01(td.flut_phase_b)
+        + 0.18 * clamp_f32(td.flut_noise * td.flut_norm, -1.0, 1.0)
+    let flut_sig = flut_raw * td.flutter_depth * flut_scale
+
+    let dl_val = clamp_f32(td.drift_l * td.drift_norm, -1.0, 1.0) * td.drift_depth * 2.2
+    let dr_val = clamp_f32(td.drift_r * td.drift_norm, -1.0, 1.0) * td.drift_depth * 2.2
+    let common_drift = 0.5 * (dl_val + dr_val)
+    let sp = td.stereo_spread
+    let wow_r = fast_sin01(wrap01(td.wow_phase + 0.08 * sp)) * td.wow_depth * 3.8
+
+    let ms_to_s = 0.001 * td.sr
+    let max_d = (td.cap - 4).to_f32()
+    let d_l = clamp_f32((td.base_ms + wow_sig + flut_sig + common_drift + (dl_val - common_drift) * sp) * ms_to_s, 2.0, max_d)
+    let d_r = clamp_f32((td.base_ms + wow_r + flut_sig + common_drift + (dr_val - common_drift) * sp) * ms_to_s, 2.0, max_d)
+
+    (
+        hermite_tap(td.buf_l.view_of(), 0, td.cap, w, d_l),
+        hermite_tap(td.buf_r.view_of(), 0, td.cap, w, d_r),
+    )
+}
+
+/// Processes an interleaved stereo [[Buffer]] in place with zero heap allocations.
+pub fn TapeDrift.process_buffer(mut td: TapeDrift, mut buf: Buffer) {
+    let frames = buf.frames()
+    for i in 0..frames {
+        let idx = i * 2
+        let (ol, or_s) = td.step(buf.samples[idx], buf.samples[idx + 1])
+        buf.samples[idx] = ol
+        buf.samples[idx + 1] = or_s
+    }
+}

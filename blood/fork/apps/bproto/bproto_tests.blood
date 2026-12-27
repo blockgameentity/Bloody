@@ -1,0 +1,809 @@
+namespace bproto;
+
+priv const BUILDLOG_PROTO: str = "syntax = \"proto3\";
+package buildlog.v1;
+
+enum Stage {
+  STAGE_UNSPECIFIED = 0;
+  STAGE_CHECK = 1;
+  STAGE_TEST = 2;
+  STAGE_EMIT = 3;
+}
+
+message GetRunRequest { string run_id = 1; }
+
+message RunSummary {
+  string run_id = 1;
+  Stage stage = 2;
+  optional uint64 duration_ms = 3;
+  map<string, string> labels = 4;
+}
+
+message WatchRequest {
+  string run_id = 1;
+  uint64 from_seq = 2;
+}
+
+message BuildEvent {
+  uint64 seq = 1;
+  Stage stage = 2;
+  oneof payload {
+    string diagnostic = 3;
+    uint32 passed_tests = 4;
+  }
+}
+
+message ArtifactChunk {
+  string digest = 1;
+  bytes data = 2;
+}
+
+message UploadReceipt {
+  string digest = 1;
+  uint64 bytes_stored = 2;
+}
+
+message WorkerFrame {
+  uint64 seq = 1;
+  string worker_id = 2;
+  uint32 free_slots = 3;
+}
+
+message CoordinatorCmd {
+  uint64 ack_seq = 1;
+  bool drain = 2;
+}
+
+service BuildLog {
+  rpc GetRun(GetRunRequest) returns (RunSummary);
+  rpc WatchEvents(WatchRequest) returns (stream BuildEvent);
+  rpc UploadArtifact(stream ArtifactChunk) returns (UploadReceipt);
+  rpc SyncSession(stream WorkerFrame) returns (stream CoordinatorCmd);
+}
+"
+
+priv fn seed(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.len > 0 && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn enc_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x: u64 = v
+    while x >= 128u64 {
+        out.push_byte((x & 127u64).to_u8() | 128u8)
+        x = x >> 7u64
+    }
+    out.push_byte(x.to_u8())
+}
+
+priv fn tiny_descriptor_set() -> std.bytes.Bytes {
+    // FileDescriptorSet { file { name="d.proto", package="d", message_type { name="A",
+    //   field { name="x", number=1, label=1, type=9 } }, syntax="proto3" } }
+    let field: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut field, 0x0au64); enc_varint(mut field, 1u64); field.push_byte(120u8)
+    enc_varint(mut field, 0x18u64); enc_varint(mut field, 1u64)
+    enc_varint(mut field, 0x20u64); enc_varint(mut field, 1u64)
+    enc_varint(mut field, 0x28u64); enc_varint(mut field, 9u64)
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut msg, 0x0au64); enc_varint(mut msg, 1u64); msg.push_byte('A')
+    enc_varint(mut msg, 0x12u64); enc_varint(mut msg, field.len()); msg.push_bytes(field.view_of())
+    let file: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut file, 0x0au64); enc_varint(mut file, 7u64); file.push_str("d.proto")
+    enc_varint(mut file, 0x12u64); enc_varint(mut file, 1u64); file.push_byte('d')
+    enc_varint(mut file, 0x22u64); enc_varint(mut file, msg.len()); file.push_bytes(msg.view_of())
+    enc_varint(mut file, 0x62u64); enc_varint(mut file, 6u64); file.push_str("proto3")
+    let root: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut root, 0x0au64); enc_varint(mut root, file.len()); root.push_bytes(file.view_of())
+    root
+}
+
+test "generate writes deterministic files and manifest, and check detects drift and stale outputs" {
+    provide { std.sys.MemFs } {
+        seed("/proto/buildlog/v1/buildlog.proto", BUILDLOG_PROTO)?
+        let gen_args: Vec<str> = ["generate", "--proto-path", "/proto", "--out", "/gen", "/proto/buildlog/v1/buildlog.proto"]
+        let out1: Outcome = run_op(gen_args)
+        assert out1.code == 0
+        assert out1.stderr == ""
+        let first: str = read_text("/gen/buildlog/v1/buildlog.pb.blood")?
+        assert first.contains("namespace buildlog.v1\n")
+        assert first.contains("pub fn RunSummary.encode(msg: RunSummary) -> std.Vec<u8> {")
+        assert first.contains("pub const BUILD_LOG_SERVICE: str = \"buildlog.v1.BuildLog\"")
+        assert first.contains("path: \"/buildlog.v1.BuildLog/SyncSession\",")
+        assert first.contains("client_streaming: true,")
+        assert read_text("/gen/bproto.manifest")?.contains("buildlog/v1/buildlog.proto")
+
+        let out2: Outcome = run_op(gen_args)
+        assert out2.code == 0
+        let second: str = read_text("/gen/buildlog/v1/buildlog.pb.blood")?
+        assert second == first
+
+        let check_args: Vec<str> = ["check", "--proto-path", "/proto", "--out", "/gen", "/proto/buildlog/v1/buildlog.proto"]
+        let clean: Outcome = run_op(check_args.clone())
+        assert clean.code == 0
+        assert clean.stderr == ""
+
+        // Drift in one generated file is reported with its output path.
+        seed("/gen/buildlog/v1/buildlog.pb.blood", "stale\n")?
+        let drifted: Outcome = run_op(check_args.clone())
+        assert drifted.code == 1
+        assert drifted.stderr.contains("buildlog/v1/buildlog.pb.blood: outdated")
+
+        // Regenerate, then add an unlisted generated output: check flags it as stale.
+        let _ = run_op(gen_args.clone())
+        seed("/gen/buildlog/v1/extra.pb.blood", "// @generated\n")?
+        let stale: Outcome = run_op(check_args.clone())
+        assert stale.code == 1
+        assert stale.stderr.contains("extra.pb.blood: stale")
+        std.sys.Fs.remove("/gen/buildlog/v1/extra.pb.blood")?
+
+        // A missing manifest is reported too.
+        std.sys.Fs.remove("/gen/bproto.manifest")?
+        let no_manifest: Outcome = run_op(check_args.clone())
+        assert no_manifest.code == 1
+        assert no_manifest.stderr.contains("bproto.manifest: missing")
+
+        // Re-run generate and confirm check is clean again; then edit schema and see drift.
+        let _ = run_op(gen_args.clone())
+        assert run_op(check_args.clone()).code == 0
+        seed("/proto/buildlog/v1/buildlog.proto", "syntax = \"proto3\";\npackage buildlog.v1;\nmessage GetRunRequest { string run_id = 1; }\nservice BuildLog { rpc GetRun(GetRunRequest) returns (GetRunRequest); }\n")?
+        let changed: Outcome = run_op(check_args.clone())
+        assert changed.code == 1
+        assert changed.stderr.contains("bproto.manifest: outdated")
+        let _ = run_op(gen_args)
+        assert run_op(check_args).code == 0
+    }
+}
+
+test "schema diagnostics keep source locations and exit 2 before writing outputs" {
+    provide { std.sys.MemFs } {
+        seed("/proto/bad.proto", "syntax = \"proto3\";\npackage p;\nmessage A {\n  string x = 0;\n}\n")?
+        let args: Vec<str> = ["generate", "--proto-path", "/proto", "--out", "/gen", "bad.proto"]
+        let out: Outcome = run_op(args)
+        assert out.code == 2
+        assert out.stderr.contains("bad.proto:4:")
+        assert out.stderr.contains("proto[E01] invalid_field_number")
+        assert !(std.sys.Fs.exists("/gen")?)
+    }
+}
+
+test "imports load transitively from the proto path and missing imports report E03" {
+    provide { std.sys.MemFs } {
+        seed("/proto/dep/b.proto", "syntax = \"proto3\";\npackage dep;\nmessage B { string value = 1; }\n")?
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage a;\nimport \"dep/b.proto\";\nmessage A { dep.B b = 1; }\n")?
+        let args: Vec<str> = ["generate", "--proto-path", "/proto", "--out", "/gen", "a.proto"]
+        let ok: Outcome = run_op(args)
+        assert ok.code == 0
+        let text: str = read_text("/gen/a.pb.blood")?
+        assert text.contains("pub struct A {")
+        assert text.contains("b: std.Option<dep.B> = .None,")
+
+        seed("/proto/missing.proto", "syntax = \"proto3\";\npackage x;\nimport \"nope.proto\";\nmessage X { string v = 1; }\n")?
+        let bad_args: Vec<str> = ["check", "--proto-path", "/proto", "--out", "/gen", "missing.proto"]
+        let bad: Outcome = run_op(bad_args)
+        assert bad.code == 2
+        assert bad.stderr.contains("missing.proto:3:")
+        assert bad.stderr.contains("proto[E03] invalid_import")
+    }
+}
+
+test "descriptor-set flag generates and checks through the shared model" {
+    provide { std.sys.MemFs } {
+        let desc: std.bytes.Bytes = tiny_descriptor_set()
+        std.sys.Fs.write("/desc.pb", desc.into_vec())?
+        let gen_args: Vec<str> = ["generate", "--out", "/gen", "--descriptor-set", "/desc.pb"]
+        let out: Outcome = run_op(gen_args)
+        assert out.code == 0
+        let text: str = read_text("/gen/d.pb.blood")?
+        assert text.contains("namespace d\n")
+        assert text.contains("pub struct A {")
+        assert text.contains("x: str = \"\",")
+        let check_args: Vec<str> = ["check", "--out", "/gen", "--descriptor-set", "/desc.pb"]
+        assert run_op(check_args).code == 0
+    }
+}
+
+test "checked-in generated bindings match testdata schemas byte for byte" {
+    provide { std.sys.SystemFs } {
+        let args: Vec<str> = [
+            "check", "--grpc", "--proto-path", "apps/bproto/testdata",
+            "--out", "apps/bproto/tests/generated",
+            "buildlog/v1/buildlog.proto", "warehouse/common.proto", "warehouse/catalog.proto", "ledger/v1/ledger.proto",
+            "transport/v1/routes.proto", "transport/v1/stats.proto",
+        ]
+        let out: Outcome = run_op(args)
+        if out.code != 0 { let _ = dbg("${out.code}:${out.stderr}".clone()) }
+        assert out.code == 0
+        assert out.stderr == ""
+    }
+}
+
+test "usage errors, help, and missing requested inputs" {
+    provide { std.sys.MemFs } {
+        let help: Outcome = run_op(["--help"])
+        assert help.code == 0
+        assert help.stdout.contains("usage: bproto")
+        let no_cmd: Outcome = run_op([])
+        assert no_cmd.code == 2
+        assert no_cmd.stderr.contains("missing command")
+        let no_out: Outcome = run_op(["generate", "a.proto"])
+        assert no_out.code == 2
+        assert no_out.stderr.contains("--out")
+        let unknown: Outcome = run_op(["generate", "--out", "/gen", "--wat"])
+        assert unknown.code == 2
+        assert unknown.stderr.contains("unknown option")
+        let escape: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "../x.proto"])
+        assert escape.code == 2
+        assert escape.stderr.contains("escapes")
+        let missing: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "absent.proto"])
+        assert missing.code == 2
+        assert missing.stderr.contains("file not found")
+    }
+}
+
+priv fn descriptor_set_named(file_name: str) -> std.bytes.Bytes {
+    let field: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut field, 0x0au64); enc_varint(mut field, 1u64); field.push_byte(120u8)
+    enc_varint(mut field, 0x18u64); enc_varint(mut field, 1u64)
+    enc_varint(mut field, 0x20u64); enc_varint(mut field, 1u64)
+    enc_varint(mut field, 0x28u64); enc_varint(mut field, 9u64)
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut msg, 0x0au64); enc_varint(mut msg, 1u64); msg.push_byte('A')
+    enc_varint(mut msg, 0x12u64); enc_varint(mut msg, field.len()); msg.push_bytes(field.view_of())
+    let file: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut file, 0x0au64); enc_varint(mut file, file_name.len); file.push_str(file_name.clone())
+    enc_varint(mut file, 0x12u64); enc_varint(mut file, 1u64); file.push_byte('d')
+    enc_varint(mut file, 0x22u64); enc_varint(mut file, msg.len()); file.push_bytes(msg.view_of())
+    enc_varint(mut file, 0x62u64); enc_varint(mut file, 6u64); file.push_str("proto3")
+    let root: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc_varint(mut root, 0x0au64); enc_varint(mut root, file.len()); root.push_bytes(file.view_of())
+    root
+}
+
+test "descriptor file paths cannot escape the output tree" {
+    provide { std.sys.MemFs } {
+        let desc: std.bytes.Bytes = descriptor_set_named("../escape.proto")
+        std.sys.Fs.write("/desc.pb", desc.into_vec())?
+        let gen: Outcome = run_op(["generate", "--out", "/gen", "--descriptor-set", "/desc.pb"])
+        assert gen.code == 2
+        assert gen.stderr.contains("unsafe schema path")
+        assert !(std.sys.Fs.exists("/gen")?)
+        assert !(std.sys.Fs.exists("/escape.pb.blood")?)
+
+        let chk: Outcome = run_op(["check", "--out", "/gen", "--descriptor-set", "/desc.pb"])
+        assert chk.code == 2
+        assert chk.stderr.contains("unsafe schema path")
+    }
+}
+
+test "two schemas mapping to one output are rejected before writing" {
+    provide { std.sys.MemFs } {
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\n")?
+        seed("/proto/a", "syntax = \"proto3\";\npackage p;\nmessage B { string y = 1; }\n")?
+        let out: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "a.proto", "a"])
+        assert out.code == 2
+        assert out.stderr.contains("same generated output")
+        assert !(std.sys.Fs.exists("/gen")?)
+    }
+}
+
+test "generate refuses manifest takeover, stale outputs, and untracked clobber" {
+    provide { std.sys.MemFs } {
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\n")?
+        seed("/proto/b.proto", "syntax = \"proto3\";\npackage p;\nmessage B { string y = 1; }\n")?
+        let ga: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "a.proto"])
+        assert ga.code == 0
+        let before_manifest: str = read_text("/gen/bproto.manifest")?
+        let before_a: str = read_text("/gen/a.pb.blood")?
+        let gb: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "b.proto"])
+        assert gb.code == 2
+        assert gb.stderr.contains("different schema set")
+        assert !(std.sys.Fs.exists("/gen/b.pb.blood")?)
+        assert read_text("/gen/bproto.manifest")? == before_manifest
+        assert read_text("/gen/a.pb.blood")? == before_a
+
+        seed("/gen/extra.pb.blood", "x\n")?
+        let stale: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "a.proto"])
+        assert stale.code == 2
+        assert stale.stderr.contains("stale generated output")
+        std.sys.Fs.remove("/gen/extra.pb.blood")?
+
+        seed("/fresh/a.pb.blood", "handwritten\n")?
+        let clobber: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/fresh", "a.proto"])
+        assert clobber.code == 2
+        assert clobber.stderr.contains("untracked file")
+        assert read_text("/fresh/a.pb.blood")? == "handwritten\n"
+        assert !(std.sys.Fs.exists("/fresh/bproto.manifest")?)
+
+        seed("/badman/bproto.manifest", "not a manifest")?
+        let badman: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/badman", "a.proto"])
+        assert badman.code == 2
+        assert badman.stderr.contains("malformed")
+        assert !(std.sys.Fs.exists("/badman/a.pb.blood")?)
+
+        let unsafe_manifest: str = "# @generated by blood-proto v1 manifest; DO NOT EDIT\n0000000000000000000000000000000000000000000000000000000000000000\t../a.proto\t../a.pb.blood\n"
+        seed("/badrow/bproto.manifest", unsafe_manifest)?
+        let badrow: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/badrow", "a.proto"])
+        assert badrow.code == 2
+        assert badrow.stderr.contains("malformed")
+        assert !(std.sys.Fs.exists("/badrow/a.pb.blood")?)
+        assert !(std.sys.Fs.exists("/a.pb.blood")?)
+    }
+}
+
+test "import paths cannot escape the proto path" {
+    provide { std.sys.MemFs } {
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage p;\nimport \"../secret.proto\";\nmessage A { string x = 1; }\n")?
+        seed("/secret.proto", "syntax = \"proto3\";\npackage s;\nmessage S { string y = 1; }\n")?
+        let out: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/gen", "a.proto"])
+        assert out.code == 2
+        assert out.stderr.contains("import path escapes")
+        assert !(std.sys.Fs.exists("/gen")?)
+    }
+}
+
+test "proto path normalization accepts trailing slash and dot prefix" {
+    provide { std.sys.MemFs } {
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\n")?
+        let out: Outcome = run_op(["generate", "--proto-path", "/proto/", "--out", "/gen", "/proto/a.proto"])
+        assert out.code == 0
+        assert std.sys.Fs.exists("/gen/a.pb.blood")?
+    }
+}
+
+
+test "grpc sidecars generate deterministically and check detects fresh, stale, missing and drifted outputs" {
+    provide { std.sys.MemFs } {
+        seed("/proto/buildlog/v1/buildlog.proto", BUILDLOG_PROTO)?
+        let args: Vec<str> = ["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto", "buildlog/v1/buildlog.proto"]
+        let gen: Outcome = run_op(args)
+        assert gen.code == 0
+        assert gen.stderr == ""
+        assert read_text("/gen/buildlog/v1/buildlog.pb.blood")?.contains("namespace buildlog.v1\n")
+        let sidecar: str = read_text("/gen/buildlog/v1/buildlog.grpc.blood")?
+        assert sidecar.contains("// @generated by blood-proto v1 grpc; source-sha256:")
+        assert sidecar.contains("pub trait BuildLogServer {")
+        assert sidecar.contains("pub struct BuildLogClient {")
+        assert sidecar.contains("pub struct BuildLogDispatcher<H: BuildLogServer> {")
+        assert sidecar.contains("pub fn BuildLogClient.get_run(mut c: BuildLogClient, req: GetRunRequest)")
+        assert sidecar.contains("pub fn BuildLogClient.get_run_with(mut c: BuildLogClient, req: GetRunRequest, move opts: grpc.CallOptions)")
+        assert sidecar.contains("pub fn BuildLogClient.get_run_reply_with")
+        assert sidecar.contains("pub fn BuildLogClient.watch_events(mut c: BuildLogClient, req: WatchRequest)")
+        assert sidecar.contains("pub struct BuildLogWatchEventsStream {")
+        assert sidecar.contains("pub struct BuildEventDecoder {}")
+        assert sidecar.contains("impl grpc.Decoder<BuildEvent> for BuildEventDecoder {")
+        assert sidecar.contains("pub fn BuildLogWatchEventsStream.receiver(move s: BuildLogWatchEventsStream) -> grpc.Receiver<BuildEvent, BuildEventDecoder> {")
+        assert sidecar.contains("pub fn BuildLogWatchEventsStream.receiver_with<D: grpc.Decoder<BuildEvent>>(move s: BuildLogWatchEventsStream, move decoder: D) -> grpc.Receiver<BuildEvent, D> {")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.receiver(move call: BuildLogUploadArtifactCall) -> grpc.Receiver<UploadReceipt, UploadReceiptDecoder> {")
+        assert sidecar.contains("pub fn BuildLogSyncSessionCall.receiver(move call: BuildLogSyncSessionCall) -> grpc.Receiver<CoordinatorCmd, CoordinatorCmdDecoder> {")
+        assert sidecar.contains("pub fn BuildLogClient.upload_artifact(mut c: BuildLogClient) -> BuildLogUploadArtifactCall")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.send(")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.finish(")
+        assert !sidecar.contains("pub fn BuildLogUploadArtifactCall.half_close(")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.recv(")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.cancel(")
+        assert sidecar.contains("pub fn BuildLogUploadArtifactCall.close(")
+        assert sidecar.contains("pub struct BuildLogSyncSessionCall {")
+        assert sidecar.contains("impl<H: BuildLogServer> grpc.ServerHandler for BuildLogDispatcher<H>")
+        assert sidecar.contains("BUILD_LOG_GET_RUN.path")
+        assert !sidecar.contains("/buildlog.v1.BuildLog/GetRun")
+        assert !sidecar.contains("/buildlog.v1.BuildLog/SyncSession")
+        let manifest: str = read_text("/gen/bproto.manifest")?
+        assert manifest.contains("buildlog/v1/buildlog.proto\tbuildlog/v1/buildlog.grpc.blood")
+        assert manifest.contains("buildlog/v1/buildlog.proto\tbuildlog/v1/buildlog.pb.blood")
+        let gen_again: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto"])
+        assert gen_again.code == 0
+        assert read_text("/gen/buildlog/v1/buildlog.grpc.blood")? == sidecar
+        let check_args: Vec<str> = ["check", "--grpc", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto"]
+        let clean: Outcome = run_op(check_args.clone())
+        assert clean.code == 0 && clean.stderr == ""
+        seed("/gen/buildlog/v1/buildlog.grpc.blood", "stale\n")?
+        let drifted: Outcome = run_op(check_args.clone())
+        assert drifted.code == 1
+        assert drifted.stderr.contains("buildlog/v1/buildlog.grpc.blood: outdated")
+        let _ = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto"])
+        std.sys.Fs.remove("/gen/buildlog/v1/buildlog.grpc.blood")?
+        let missing: Outcome = run_op(check_args.clone())
+        assert missing.code == 1
+        assert missing.stderr.contains("buildlog/v1/buildlog.grpc.blood: missing")
+        let _ = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto"])
+        seed("/gen/buildlog/v1/buildlog.extra.grpc.blood", "// @generated\n")?
+        let stale: Outcome = run_op(check_args.clone())
+        assert stale.code == 1
+        assert stale.stderr.contains("buildlog.extra.grpc.blood: stale")
+        std.sys.Fs.remove("/gen/buildlog/v1/buildlog.extra.grpc.blood")?
+        assert run_op(check_args).code == 0
+        // A non-grpc check against a --grpc manifest hints to re-run with --grpc.
+        let nongrpc_check: Outcome = run_op(["check", "--proto-path", "/proto", "--out", "/gen", "buildlog/v1/buildlog.proto"])
+        assert nongrpc_check.code == 1
+        assert nongrpc_check.stderr.contains("re-run with --grpc")
+        assert !nongrpc_check.stderr.contains("remove it")
+    }
+}
+
+test "second service schema generates cross-file RPC types and stays deterministic under check" {
+    provide { std.sys.MemFs } {
+        seed("/proto/common/types.proto", "syntax = \"proto3\";\npackage cross.common;\nmessage Tag { string key = 1; }\n")?
+        seed("/proto/api/routes.proto", "syntax = \"proto3\";\npackage cross.api;\nimport \"common/types.proto\";\nmessage Route { string id = 1; cross.common.Tag tag = 2; }\nservice Router { rpc Tag(Route) returns (cross.common.Tag); rpc Watch(Route) returns (stream cross.common.Tag); rpc Upload(stream cross.common.Tag) returns (Route); rpc Sync(stream Route) returns (stream cross.common.Tag); }\n")?
+        let args: Vec<str> = ["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "common/types.proto", "api/routes.proto"]
+        let out: Outcome = run_op(args)
+        assert out.code == 0
+        let sidecar: str = read_text("/gen/api/routes.grpc.blood")?
+        assert sidecar.contains("namespace cross.api\n")
+        assert sidecar.contains("pub trait RouterServer {")
+        assert sidecar.contains("fn rpc_tag(mut h: Self, mut ctx: grpc.ServerContext, req: Route) -> std.Option<cross.common.Tag> fails { grpc.Status };")
+        assert sidecar.contains("fn rpc_upload_message(mut h: Self, mut ctx: grpc.ServerContext, msg: cross.common.Tag) fails { grpc.Status };")
+        assert sidecar.contains("fn rpc_upload_end(mut h: Self, mut ctx: grpc.ServerContext) -> std.Option<Route> fails { grpc.Status };")
+        assert sidecar.contains("fn rpc_sync_end(mut h: Self, mut ctx: grpc.ServerContext, mut out: grpc.ServerSink<cross.common.Tag>) fails { grpc.Status };")
+        assert sidecar.contains("pub fn RouterClient.tag(mut c: RouterClient, req: Route) -> cross.common.Tag")
+        assert sidecar.contains("pub fn RouterWatchStream.recv(mut s: RouterWatchStream, mut c: RouterClient) -> std.Option<cross.common.Tag>")
+        assert sidecar.contains("pub struct TagDecoder {}")
+        assert sidecar.contains("impl grpc.Decoder<cross.common.Tag> for TagDecoder {")
+        assert sidecar.contains("pub fn RouterWatchStream.receiver(move s: RouterWatchStream) -> grpc.Receiver<cross.common.Tag, TagDecoder> {")
+        assert sidecar.contains("pub fn RouterUploadCall.receiver(move call: RouterUploadCall) -> grpc.Receiver<Route, RouteDecoder> {")
+        assert sidecar.contains("pub fn RouterSyncCall.receiver(move call: RouterSyncCall) -> grpc.Receiver<cross.common.Tag, TagDecoder> {")
+        assert sidecar.contains("pub fn RouterUploadCall.send(mut call: RouterUploadCall, mut c: RouterClient, msg: cross.common.Tag)")
+        assert sidecar.contains("pub struct RouterSyncCall {")
+        assert sidecar.contains("std.Vec<u8>")
+        assert !sidecar.contains("std.Vec<Route>")
+        assert !sidecar.contains("std.Vec<cross.common.Tag>")
+        assert !sidecar.contains("inputs: std.Vec<")
+        assert !sidecar.contains("ServerSource")
+        assert sidecar.contains("grpc.ServerEnd.Cancelled { cause }")
+        let manifest: str = read_text("/gen/bproto.manifest")?
+        assert manifest.contains("api/routes.proto\tapi/routes.grpc.blood")
+        assert !manifest.contains("common/types.proto\tcommon/types.grpc.blood")
+        let check: Outcome = run_op(["check", "--grpc", "--proto-path", "/proto", "--out", "/gen", "common/types.proto", "api/routes.proto"])
+        assert check.code == 0 && check.stderr == ""
+    }
+}
+
+test "grpc generator rejects service helper and wrapper name collisions with both spans" {
+    provide { std.sys.MemFs } {
+        seed("/proto/lifecycle.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\nservice S { rpc Close(A) returns (A); }\n")?
+        let out: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen", "lifecycle.proto"])
+        assert out.code == 2
+        assert out.stderr.contains("proto[E04] blood_name_collision")
+        assert out.stderr.contains("close")
+        assert out.stderr.contains("note:")
+
+        seed("/proto/wrappers.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\nservice S { rpc Get(A) returns (A); rpc GetWith(A) returns (A); }\n")?
+        let wrapped: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen2", "wrappers.proto"])
+        assert wrapped.code == 2
+        assert wrapped.stderr.contains("get_with")
+        assert wrapped.stderr.contains("note:")
+
+        seed("/proto/type.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\nmessage SClient { string y = 1; }\nservice S { rpc Go(A) returns (A); }\n")?
+        let typed: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/gen3", "type.proto"])
+        assert typed.code == 2
+        assert typed.stderr.contains("SClient")
+        assert typed.stderr.contains("note:")
+    }
+}
+
+test "plain generation ignores all grpc-only helper collisions while grpc still rejects them" {
+    provide { std.sys.MemFs } {
+        seed("/proto/helpers.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\nmessage SClient { string y = 1; }\nservice S { rpc Close(A) returns (A); rpc Get(A) returns (A); rpc GetWith(A) returns (A); rpc GetReply(A) returns (A); }\n")?
+        let plain: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/plain", "helpers.proto"])
+        assert plain.code == 0
+        assert plain.stderr == ""
+        assert std.sys.Fs.exists("/plain/helpers.pb.blood")?
+        assert !(std.sys.Fs.exists("/plain/helpers.grpc.blood")?)
+        let plain_check: Outcome = run_op(["check", "--proto-path", "/proto", "--out", "/plain", "helpers.proto"])
+        assert plain_check.code == 0 && plain_check.stderr == ""
+
+        let grpc: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/grpc", "helpers.proto"])
+        assert grpc.code == 2
+        assert grpc.stderr.contains("proto[E04] blood_name_collision")
+        assert grpc.stderr.contains("close")
+        assert grpc.stderr.contains("note:")
+        assert !(std.sys.Fs.exists("/grpc/helpers.pb.blood")?)
+
+        seed("/proto/decoder.proto", "syntax = \"proto3\";\npackage p;\nmessage Req { string x = 1; }\nmessage Resp { uint64 n = 1; }\nmessage RespDecoder { string y = 1; }\nservice D { rpc Get(Req) returns (Resp); }\n")?
+        let plain_marker: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/plain-marker", "decoder.proto"])
+        assert plain_marker.code == 0 && plain_marker.stderr == ""
+        let grpc_marker: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/grpc-marker", "decoder.proto"])
+        assert grpc_marker.code == 2
+        assert grpc_marker.stderr.contains("proto[E04] blood_name_collision")
+        assert grpc_marker.stderr.contains("RespDecoder")
+
+        // Plain validation still reports plain descriptor/constant collisions.
+        seed("/proto/plain_collision.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\nmessage FooMethodDesc { string y = 1; }\nservice Foo { rpc Go(A) returns (A); }\n")?
+        let plain_collision: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/plain-collision", "plain_collision.proto"])
+        assert plain_collision.code == 2
+        assert plain_collision.stderr.contains("FooMethodDesc")
+    }
+}
+
+test "review descriptor and proto repro generate plain and grpc with one cross-file response marker" {
+    // Exact 106-byte FileDescriptorSet for the cross-file response-marker repro.
+    let desc: [u8; 106] = [
+        10u8, 49, 10, 7, 97, 46, 112, 114, 111, 116, 111, 18, 1, 112, 34, 3,
+        10, 1, 82, 50, 22, 10, 1, 65, 18, 17, 10, 3, 71, 101, 116, 18,
+        4, 46, 112, 46, 82, 26, 4, 46, 112, 46, 82, 98, 6, 112, 114, 111,
+        116, 111, 51, 10, 53, 10, 7, 98, 46, 112, 114, 111, 116, 111, 18, 1,
+        112, 26, 7, 97, 46, 112, 114, 111, 116, 111, 50, 22, 10, 1, 66, 18,
+        17, 10, 3, 71, 101, 116, 18, 4, 46, 112, 46, 82, 26, 4, 46, 112,
+        46, 82, 98, 6, 112, 114, 111, 116, 111, 51,
+    ]
+    provide { std.sys.MemFs } {
+        let desc_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..106u64 { desc_bytes.push_byte(desc[i]) }
+        std.sys.Fs.write("/set.pb", desc_bytes.into_vec())?
+        let missing_plain: Outcome = run_op(["check", "--out", "/missing-plain", "--descriptor-set", "/set.pb"])
+        assert missing_plain.code == 1
+        assert missing_plain.stderr.contains("a.pb.blood: missing")
+        assert missing_plain.stderr.contains("b.pb.blood: missing")
+        assert !missing_plain.stderr.contains("blood_name_collision")
+        let missing_grpc: Outcome = run_op(["check", "--grpc", "--out", "/missing-grpc", "--descriptor-set", "/set.pb"])
+        assert missing_grpc.code == 1
+        assert missing_grpc.stderr.contains("a.grpc.blood: missing")
+        assert missing_grpc.stderr.contains("b.grpc.blood: missing")
+        assert !missing_grpc.stderr.contains("blood_name_collision")
+
+        let desc_plain: Outcome = run_op(["generate", "--out", "/desc-plain", "--descriptor-set", "/set.pb"])
+        assert desc_plain.code == 0 && desc_plain.stderr == ""
+        assert std.sys.Fs.exists("/desc-plain/a.pb.blood")?
+        assert std.sys.Fs.exists("/desc-plain/b.pb.blood")?
+        assert !(std.sys.Fs.exists("/desc-plain/a.grpc.blood")?)
+        let desc_plain_check: Outcome = run_op(["check", "--out", "/desc-plain", "--descriptor-set", "/set.pb"])
+        assert desc_plain_check.code == 0 && desc_plain_check.stderr == ""
+
+        let desc_grpc: Outcome = run_op(["generate", "--grpc", "--out", "/desc-grpc", "--descriptor-set", "/set.pb"])
+        assert desc_grpc.code == 0 && desc_grpc.stderr == ""
+        let desc_grpc_check: Outcome = run_op(["check", "--grpc", "--out", "/desc-grpc", "--descriptor-set", "/set.pb"])
+        assert desc_grpc_check.code == 0 && desc_grpc_check.stderr == ""
+        let a_sidecar: str = read_text("/desc-grpc/a.grpc.blood")?
+        let b_sidecar: str = read_text("/desc-grpc/b.grpc.blood")?
+        assert a_sidecar.contains("namespace p\n")
+        assert a_sidecar.contains("pub struct RDecoder {}")
+        assert a_sidecar.contains("impl grpc.Decoder<R> for RDecoder {")
+        assert !b_sidecar.contains("pub struct RDecoder {}")
+        assert !b_sidecar.contains("impl grpc.Decoder<R> for RDecoder {")
+        assert b_sidecar.contains("grpc.Decoder.decode_message(RDecoder {}, data, max_bytes)?")
+        let a_first: str = a_sidecar.clone()
+        let b_first: str = b_sidecar.clone()
+        let manifest_first: str = read_text("/desc-grpc/bproto.manifest")?
+        let desc_grpc_again: Outcome = run_op(["generate", "--grpc", "--out", "/desc-grpc", "--descriptor-set", "/set.pb"])
+        assert desc_grpc_again.code == 0
+        assert read_text("/desc-grpc/a.grpc.blood")? == a_first
+        assert read_text("/desc-grpc/b.grpc.blood")? == b_first
+        assert read_text("/desc-grpc/bproto.manifest")? == manifest_first
+
+        seed("/proto/a.proto", "syntax = \"proto3\";\npackage p;\nmessage R { string v = 1; }\nservice A { rpc Get(R) returns (R); }\n")?
+        seed("/proto/b.proto", "syntax = \"proto3\";\npackage p;\nimport \"a.proto\";\nservice B { rpc Get(R) returns (R); }\n")?
+        let proto_missing_plain: Outcome = run_op(["check", "--proto-path", "/proto", "--out", "/proto-missing-plain", "a.proto", "b.proto"])
+        assert proto_missing_plain.code == 1
+        assert proto_missing_plain.stderr.contains("a.pb.blood: missing")
+        assert !proto_missing_plain.stderr.contains("blood_name_collision")
+        let proto_missing_grpc: Outcome = run_op(["check", "--grpc", "--proto-path", "/proto", "--out", "/proto-missing-grpc", "a.proto", "b.proto"])
+        assert proto_missing_grpc.code == 1
+        assert proto_missing_grpc.stderr.contains("a.grpc.blood: missing")
+        assert !proto_missing_grpc.stderr.contains("blood_name_collision")
+
+        let proto_plain: Outcome = run_op(["generate", "--proto-path", "/proto", "--out", "/proto-plain", "a.proto", "b.proto"])
+        assert proto_plain.code == 0 && proto_plain.stderr == ""
+        assert !(std.sys.Fs.exists("/proto-plain/a.grpc.blood")?)
+        let proto_plain_check: Outcome = run_op(["check", "--proto-path", "/proto", "--out", "/proto-plain", "a.proto", "b.proto"])
+        assert proto_plain_check.code == 0 && proto_plain_check.stderr == ""
+
+        let proto_grpc: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/proto-grpc", "a.proto", "b.proto"])
+        assert proto_grpc.code == 0 && proto_grpc.stderr == ""
+        let proto_grpc_check: Outcome = run_op(["check", "--grpc", "--proto-path", "/proto", "--out", "/proto-grpc", "a.proto", "b.proto"])
+        assert proto_grpc_check.code == 0 && proto_grpc_check.stderr == ""
+        let pa: str = read_text("/proto-grpc/a.grpc.blood")?
+        let pb: str = read_text("/proto-grpc/b.grpc.blood")?
+        assert pa.contains("pub struct RDecoder {}")
+        assert !pb.contains("pub struct RDecoder {}")
+        assert pb.contains("grpc.Decoder.decode_message(RDecoder {}, data, max_bytes)?")
+        let pa_first: str = pa.clone()
+        let proto_grpc_again: Outcome = run_op(["generate", "--grpc", "--proto-path", "/proto", "--out", "/proto-grpc", "a.proto", "b.proto"])
+        assert proto_grpc_again.code == 0
+        assert read_text("/proto-grpc/a.grpc.blood")? == pa_first
+        assert read_text("/proto-grpc/b.grpc.blood")? == pb
+    }
+}
+
+test "generate rejects case-insensitive output, manifest, and hardlink input collisions" {
+    provide { std.sys.MemFs } {
+        // Two schemas whose generated outputs differ only in ASCII case collide before creating out_dir.
+        seed("/ci/a.proto", "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\n")?
+        seed("/ci/A.proto", "syntax = \"proto3\";\npackage q;\nmessage B { string y = 1; }\n")?
+        let dup_case: Outcome = run_op(["generate", "--proto-path", "/ci", "--out", "/ci_out", "a.proto", "A.proto"])
+        assert dup_case.code == 2 && dup_case.stderr.contains("same generated output")
+        assert !(std.sys.Fs.exists("/ci_out")?)
+
+        // Input schema / descriptor whose path aliases bproto.manifest or a generated output (case or hardlink).
+        let src: str = "syntax = \"proto3\";\npackage p;\nmessage A { string x = 1; }\n"
+        seed("/m/BPROTO.MANIFEST", src)?
+        let m_coll: Outcome = run_op(["generate", "--proto-path", "/m", "--out", "/m", "BPROTO.MANIFEST"])
+        assert m_coll.code == 2 && m_coll.stderr.contains("collides with input")
+        assert read_text("/m/BPROTO.MANIFEST")? == src
+
+        let built: proto.gen.SchemaResult = proto.gen.build_schema([proto.gen.SourceFile { path: "u.proto", source: src }])
+        let .Some(sc) = built.schema else { assert false; return }
+        let fds: Vec<u8> = proto.gen.encode_descriptor_set(sc, proto.gen.EmitProtoOptions {})
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/U.PB.BLOOD", fds.clone())?
+        let d_ci: Outcome = run_op(["generate", "--out", "/d", "--descriptor-set", "/d/U.PB.BLOOD"])
+        assert d_ci.code == 2 && d_ci.stderr.contains("collides with input")
+
+        std.sys.Fs.make_dir_all("/hl")?
+        std.sys.Fs.write("/hl/desc.bin", fds.clone())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/hl/desc.bin"), std.path.OsPath.from_str("/hl/u.pb.blood"))?
+        let d_hl: Outcome = run_op(["generate", "--out", "/hl", "--descriptor-set", "/hl/desc.bin"])
+        assert d_hl.code == 2 && d_hl.stderr.contains("collides with input")
+        assert std.bytes.eq(std.sys.Fs.read("/hl/desc.bin")?.view_of(), fds.view_of())
+    }
+}
+
+priv fn assert_schema_limit_err(proto_path: str, requested: Vec<str>, max_files: u64, want_file: str) needs { std.sys.Fs } {
+    let got: Option<OpError> = try {
+        let _ = load_sources_with_limit(proto_path, requested, max_files)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match got {
+        .Some(OpError.Schema { diagnostics }) => {
+            assert diagnostics.len() == 1u64
+            assert diagnostics[0].code is proto.gen.Code.Syntax
+            assert diagnostics[0].file == want_file
+            assert diagnostics[0].message == "schema exceeds ${max_files} files"
+        },
+        _ => assert false,
+    }
+}
+
+priv fn assert_old_hashes_rebuild_err(got: Option<OpError>, want: str) {
+    match got {
+        .Some(OpError.Message { message }) => assert message == want,
+        _ => assert false,
+    }
+}
+
+priv fn old_hashes_with_limit_err(proto_path: str, rows: Vec<ManifestRow>, stale_output: str, max_files: u64) -> Option<OpError> needs { std.sys.Fs } {
+    try {
+        let _ = old_schema_output_hashes_with_limit(proto_path, rows, stale_output, max_files)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+}
+
+test "load_sources and prune enforce MAX_SCHEMA_FILES before reading past the cap" {
+    provide { std.sys.MemFs } {
+        // Exact-cap chain with duplicate imports and duplicate requested operands succeeds.
+        seed("/lim/a.proto", "syntax = \"proto3\";\npackage p;\nimport \"b.proto\";\nimport \"a.proto\";\nmessage A {}\n")?
+        seed("/lim/b.proto", "syntax = \"proto3\";\npackage p;\nimport \"c.proto\";\nimport \"b.proto\";\nmessage B {}\n")?
+        seed("/lim/c.proto", "syntax = \"proto3\";\npackage p;\nmessage C {}\n")?
+        let ok_chain: Vec<proto.gen.SourceFile> = load_sources_with_limit("/lim", ["a.proto", "a.proto"], 3u64)?
+        assert ok_chain.len() == 3u64
+
+        // Transitive import past the cap fails before opening the offending file (invalid UTF-8 sentinel).
+        seed("/lim/c_over.proto", "syntax = \"proto3\";\npackage p;\nimport \"d.proto\";\nmessage C {}\n")?
+        seed("/lim/b_over.proto", "syntax = \"proto3\";\npackage p;\nimport \"c_over.proto\";\nmessage B {}\n")?
+        seed("/lim/a_over.proto", "syntax = \"proto3\";\npackage p;\nimport \"b_over.proto\";\nmessage A {}\n")?
+        std.sys.Fs.write("/lim/d.proto", [0xffu8])?
+        assert_schema_limit_err("/lim", ["a_over.proto"], 3u64, "d.proto")
+
+        // Distinct requested list exceeding the cap fails before opening even the first file (absent).
+        assert_schema_limit_err("/absent", ["a.proto", "b.proto", "c.proto"], 2u64, "c.proto")
+        assert_schema_limit_err("/absent", ["a.proto"], 0u64, "a.proto")
+
+        // Unresolved/import fan-out is bounded by the cap before opening later imports.
+        seed("/miss/root.proto", "syntax = \"proto3\";\npackage p;\nimport \"m0.proto\";\nimport \"m1.proto\";\nmessage R {}\n")?
+        std.sys.Fs.write("/miss/m1.proto", [0xffu8])?
+        assert_schema_limit_err("/miss", ["root.proto"], 2u64, "m1.proto")
+
+        // Default MAX_SCHEMA_FILES through run_op rejects MAX_SCHEMA_FILES + 1 requested files
+        // before reading the first (absent) file.
+        let limit: u64 = proto.gen.MAX_SCHEMA_FILES
+        let args: Vec<str> = Vec.with_capacity<str>(limit + 6u64)
+        args.push("generate")
+        args.push("--proto-path")
+        args.push("/none")
+        args.push("--out")
+        args.push("/none_out")
+        for i in 0..(limit + 1u64) {
+            args.push("f${i}.proto")
+        }
+        let over_req: Outcome = run_op(args)
+        assert over_req.code == 2u8
+        assert over_req.stderr.contains("schema exceeds ${limit} files")
+        assert !over_req.stderr.contains("file not found")
+
+        // Default MAX_SCHEMA_FILES rejects a single root importing MAX_SCHEMA_FILES distinct
+        // paths (limit + 1 total, with m0.proto present as an invalid UTF-8 sentinel) without opening it.
+        let big_root: std.bytes.Bytes = std.bytes.Bytes.new()
+        big_root.push_str("syntax = \"proto3\";\npackage p;\n")
+        for i in 0..limit {
+            big_root.push_str("import \"m${i}.proto\";\n")
+        }
+        std.sys.Fs.make_dir_all("/big")?
+        std.sys.Fs.write("/big/root.proto", big_root.into_vec())?
+        std.sys.Fs.write("/big/m0.proto", [0xffu8])?
+        let over_imp: Outcome = run_op(["generate", "--proto-path", "/big", "--out", "/big_out", "root.proto"])
+        assert over_imp.code == 2u8
+        assert over_imp.stderr.contains("m${limit - 1u64}.proto")
+        assert over_imp.stderr.contains("schema exceeds ${limit} files")
+        assert !over_imp.stderr.contains("not valid UTF-8")
+
+        // Prune counts unique sources (not rows): two files with .pb.blood + .grpc.blood rows pass at cap 2.
+        let s1: str = "syntax = \"proto3\";\npackage p;\nmessage Req {}\nservice S1 { rpc Call(Req) returns (Req); }\n"
+        let s2: str = "syntax = \"proto3\";\npackage q;\nmessage Req {}\nservice S2 { rpc Call(Req) returns (Req); }\n"
+        seed("/pr/s1.proto", s1)?
+        seed("/pr/s2.proto", s2)?
+        let h1: str = sha256_text(s1)
+        let h2: str = sha256_text(s2)
+        let ok_rows: Vec<ManifestRow> = [
+            ManifestRow { source: "s1.proto", output: "s1.pb.blood", source_sha256: h1.clone() },
+            ManifestRow { source: "s1.proto", output: "s1.grpc.blood", source_sha256: h1.clone() },
+            ManifestRow { source: "s2.proto", output: "s2.pb.blood", source_sha256: h2.clone() },
+            ManifestRow { source: "s2.proto", output: "s2.grpc.blood", source_sha256: h2.clone() },
+        ]
+        let hashes: Map<str, str> = old_schema_output_hashes_with_limit("/pr", ok_rows, "stale.pb.blood", 2u64)?
+        assert hashes.len() == 4u64
+
+        // Three unique manifest sources exceed cap 2 before reading any (absent) source file.
+        let zero_sha: str = "0000000000000000000000000000000000000000000000000000000000000000"
+        let over_rows: Vec<ManifestRow> = [
+            ManifestRow { source: "a.proto", output: "a.pb.blood", source_sha256: zero_sha.clone() },
+            ManifestRow { source: "b.proto", output: "b.pb.blood", source_sha256: zero_sha.clone() },
+            ManifestRow { source: "c.proto", output: "c.pb.blood", source_sha256: zero_sha.clone() },
+        ]
+        let want_rebuild: str = unverifiable_rebuild_message("stale.pb.blood")
+        assert_old_hashes_rebuild_err(old_hashes_with_limit_err("/absent_pr", over_rows, "stale.pb.blood", 2u64), want_rebuild)
+
+        // Two manifest sources whose valid transitive import exceeds cap 2 fail with the rebuild error
+        // (distinct from the untracked-source error raised when cap 3 allows loading extra.proto).
+        let imp_s1: str = "syntax = \"proto3\";\npackage p;\nimport \"extra.proto\";\nmessage A {}\n"
+        let imp_s2: str = "syntax = \"proto3\";\npackage p;\nmessage B {}\n"
+        seed("/pr_imp/a.proto", imp_s1)?
+        seed("/pr_imp/b.proto", imp_s2)?
+        seed("/pr_imp/extra.proto", "syntax = \"proto3\";\npackage p;\nmessage E {}\n")?
+        let imp_rows: Vec<ManifestRow> = [
+            ManifestRow { source: "a.proto", output: "a.pb.blood", source_sha256: sha256_text(imp_s1) },
+            ManifestRow { source: "b.proto", output: "b.pb.blood", source_sha256: sha256_text(imp_s2) },
+        ]
+        assert_old_hashes_rebuild_err(old_hashes_with_limit_err("/pr_imp", imp_rows, "stale.pb.blood", 2u64), want_rebuild)
+        assert_old_hashes_rebuild_err(
+            old_hashes_with_limit_err("/pr_imp", imp_rows, "stale.pb.blood", 3u64),
+            unverifiable_source_message("stale.pb.blood", "extra.proto"),
+        )
+
+        // Default MAX_SCHEMA_FILES in old_schema_output_hashes rejects limit + 1 unique sources before reads.
+        let many_rows: Vec<ManifestRow> = Vec.with_capacity<ManifestRow>(limit + 1u64)
+        for i in 0..(limit + 1u64) {
+            many_rows.push(ManifestRow {
+                source: "s${i}.proto",
+                output: "s${i}.pb.blood",
+                source_sha256: zero_sha.clone(),
+            })
+        }
+        let got_many: Option<OpError> = try {
+            let _ = old_schema_output_hashes("/absent_pr", many_rows, "stale.pb.blood")?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        assert_old_hashes_rebuild_err(got_many, want_rebuild)
+    }
+}
+
+test "version flags print bproto VERSION_TRIPLE" {
+    provide { std.sys.MemFs } {
+        for flag in ["--version", "-V"] {
+            let out: Outcome = run_op([flag.clone()])
+            assert out.code == 0
+            assert out.stdout == "bproto ${VERSION_TRIPLE}\n"
+            assert out.stderr == ""
+        }
+    }
+}

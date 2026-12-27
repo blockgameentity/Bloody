@@ -1,0 +1,665 @@
+/// Arena and page-guarded runtime backing for `std.ffi.CStr`.
+namespace std.rt;
+
+priv const FFI_CSTR_HDR_BYTES: u64 = 16u64;
+pub const FFI_CSTR_SLOT_HDR_BYTES: u64 = 24u64;
+priv const FFI_CSTR_MAGIC: u64 = 0xC57A_B100_D2F1_9E3Du64;
+/// Bit 1 of an owner word marks the continuation slot of a multi-slot run: the run's first slot
+/// holds `STATE_ARENA_BASE` itself and every later one holds it tagged here, so only the head can
+/// answer `ffi_cstr_resolve` or be claimed by `ffi_cstr_retire_slot` and an interior page can never
+/// pass for the head of the run around it. `STATE_ARENA_BASE` is 64-byte aligned, so
+/// `(base & 3) == 0` and no live base equals its own tagged form; bit 0 stays the parked pool link.
+priv const FFI_CSTR_CONT_TAG: u64 = 2u64;
+priv const FFI_CSTR_STAMP_MAGIC: u64 = 0x5374_416D_7043_5374u64;
+
+/// Dedicated virtual reservation for `CStr.from_str` (`ROOT_CSTR_*` in [[RtRoot]]):
+/// first `owner_slots << shift` bytes are an always-readable owner table (`owner_table[slot] =
+/// STATE_ARENA_BASE` at a run's head, that base tagged with `FFI_CSTR_CONT_TAG` on its continuation
+/// slots, zeroed on retirement), followed by power-of-two slots (`max(16 KiB, runtime page size)`) toggled
+/// `PROT_READ | PROT_WRITE` while live and `madvise`d + `mprotect(..., PROT_NONE)` immediately on
+/// `provide { Arena }` exit.
+priv const FFI_CSTR_HINT_AT: u64 = 0x3B20_0000_0000u64;
+priv const FFI_CSTR_RESERVE_16G: u64 = 17179869184u64;
+priv const FFI_CSTR_RESERVE_1G: u64 = 1073741824u64;
+priv const FFI_CSTR_MIN_SLOT_SHIFT: u64 = 14u64;
+priv const FFI_CSTR_MAX_SLOT_SHIFT: u64 = 24u64;
+
+@target(os: "linux", os: "macos")
+priv shareable extern service CStrPageSys {
+    fn getpagesize() -> i32 = "getpagesize";
+}
+
+/// Power-of-two slot shift covering `max(16 KiB, page_bytes)`, capped at 16 MiB (`shift == 24`).
+@overflow(trap)
+priv fn ffi_cstr_slot_shift_for_page(page_bytes: i32) -> u64 {
+    if page_bytes <= 0 { return FFI_CSTR_MIN_SLOT_SHIFT }
+    let want: u64 = page_bytes.to_u64()
+    loop (sh: u64 = FFI_CSTR_MIN_SLOT_SHIFT) {
+        if (1u64 << sh) >= want || sh >= FFI_CSTR_MAX_SLOT_SHIFT { break sh }
+        else { continue(sh + 1u64) }
+    }
+}
+
+/// Number of leading slots reserved for the owner table (ceiling-rounded to whole slots so
+/// `mprotect` stays page-aligned even when `owner_bytes < (1 << shift)`).
+@overflow(trap)
+priv fn ffi_cstr_owner_slots(csize: u64, shift: u64) -> u64 {
+    let slot_bytes: u64 = 1u64 << shift
+    let total_slots: u64 = csize >> shift
+    let owner_bytes: u64 = total_slots << 3u64;
+    (owner_bytes + slot_bytes - 1u64) >> shift
+}
+
+/// Arena-linked drop guard (`@__blood_arena_restore` -> `buf_free_sized(..., FFI_CSTR_RETIRE_CAP, 1)`).
+@repr(C)
+priv struct CStrFrameGuard {
+    b: buf<u8>,
+}
+
+@overflow(trap) priv fn ffi_guard_addr(g: CStrFrameGuard) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn ffi_cstr_try_map(hint: u64, csize: u64) -> u64 {
+    if std.os.target() is .Windows {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(win_opt_ptr(hint), csize, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
+        })
+    } else if std.os.target() is .Wasm {
+        0u64
+    } else {
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(
+                hint,
+                csize,
+                std.rt.PROT_NONE,
+                std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+                -1,
+                0u64,
+            )
+        }
+    }
+}
+
+@overflow(trap)
+priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
+    let state_at: u64 = root_at(ROOT_CSTR_STATE)
+    loop (spins: u64 = 0u64) {
+        let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire)
+        if st == 2u32 {
+            break (
+                rt_atomic_load_u64(root_at(ROOT_CSTR_BASE), 0u64),
+                rt_atomic_load_u64(root_at(ROOT_CSTR_SIZE), 0u64),
+                rt_atomic_load_u64(root_at(ROOT_CSTR_SHIFT), 0u64),
+            )
+        } else if st == 3u32 {
+            break (0u64, 0u64, 0u64)
+        } else if st == 0u32 {
+            let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                state_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            )
+            if won {
+                let pg: i32 = if std.os.target() is .Windows {
+                    let info: WinSystemInfo = WinSystemInfo {
+                        oem_id: 0u32,
+                        page_size: 0u32,
+                        min_app_addr: 0u64,
+                        max_app_addr: 0u64,
+                        active_proc_mask: 0u64,
+                        num_processors: 0u32,
+                        processor_type: 0u32,
+                        alloc_granularity: 0u32,
+                        processor_level: 0u16,
+                        processor_revision: 0u16,
+                    }
+                    provide { std.rt.WinRtSys } { std.rt.WinRtSys.get_system_info(mut info) }
+                    info.page_size.to_i32()
+                } else if std.os.target() is .Wasm {
+                    0i32
+                } else {
+                    provide { CStrPageSys } { CStrPageSys.getpagesize() }
+                }
+                let shift: u64 = ffi_cstr_slot_shift_for_page(pg)
+                if pg > 0 && pg.to_u64() > (1u64 << shift) {
+                    std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
+                    std.rt.wake_all_u32(state_at)
+                    break (0u64, 0u64, 0u64)
+                }
+                let m0: u64 = ffi_cstr_try_map(FFI_CSTR_HINT_AT, FFI_CSTR_RESERVE_16G)
+                let m1: u64 = if m0 != 0u64 && m0 != std.rt.MAP_FAILED { m0 } else { ffi_cstr_try_map(0u64, FFI_CSTR_RESERVE_16G) }
+                let (mapped, csize): (u64, u64) = if m1 != 0u64 && m1 != std.rt.MAP_FAILED {
+                    (m1, FFI_CSTR_RESERVE_16G)
+                } else {
+                    (ffi_cstr_try_map(0u64, FFI_CSTR_RESERVE_1G), FFI_CSTR_RESERVE_1G)
+                }
+                if mapped == 0u64 || mapped == std.rt.MAP_FAILED {
+                    std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
+                    std.rt.wake_all_u32(state_at)
+                    break (0u64, 0u64, 0u64)
+                }
+                let owner_slots: u64 = ffi_cstr_owner_slots(csize, shift)
+                let owner_map_bytes: u64 = owner_slots << shift
+                let owner_ok: bool = if std.os.target() is .Windows {
+                    win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+                        std.rt.WinRtSys.virtual_alloc(win_opt_ptr(mapped), owner_map_bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+                    }) != 0u64
+                } else if std.os.target() is .Wasm {
+                    false
+                } else {
+                    provide { std.rt.RtSys } {
+                        std.rt.RtSys.mprotect(mapped, owner_map_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE) == 0
+                    }
+                }
+                if !owner_ok {
+                    if std.os.target() is .Windows {
+                        let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(mapped), 0u64, WIN_MEM_RELEASE) }
+                    } else if !(std.os.target() is .Wasm) {
+                        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(mapped, csize) }
+                    }
+                    std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
+                    std.rt.wake_all_u32(state_at)
+                    break (0u64, 0u64, 0u64)
+                }
+                rt_atomic_store_u64(root_at(ROOT_CSTR_BASE), 0u64, mapped)
+                rt_atomic_store_u64(root_at(ROOT_CSTR_SIZE), 0u64, csize)
+                rt_atomic_store_u64(root_at(ROOT_CSTR_SHIFT), 0u64, shift)
+                rt_atomic_store_u64(root_at(ROOT_CSTR_CUR), 0u64, owner_slots)
+                std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(state_at)
+                break (mapped, csize, shift)
+            }
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        } else {
+            continue(once_spin_or_park(state_at, 1u32, spins))
+        }
+    }
+}
+
+/// Retired slot runs park in two FIFO lists whose state lives in `owner_table[0..7]`: those
+/// indices are below `owner_slots`, so no live slot ever owns them. Word 0 holds the 3-state pool
+/// mutex (`0` free, `1` locked, `2` locked with waiters); then each list's head, tail and run
+/// count. A parked run's first owner word is its next link and a multi-slot run's second word is its
+/// length, each tagged with bit 0 (`(v << 1) | 1`) so it never equals `0` or a 64-byte-aligned
+/// `STATE_ARENA_BASE`, and `ffi_cstr_resolve` and `ffi_cstr_retire_slot` still trap on it.
+priv const FFI_CSTR_POOL_MIN_OWNER_SLOTS: u64 = 8u64;
+priv const FFI_CSTR_POOL_HEAD1_OFF: u64 = 8u64;
+priv const FFI_CSTR_POOL_HEADM_OFF: u64 = 16u64;
+priv const FFI_CSTR_POOL_TAIL1_OFF: u64 = 24u64;
+priv const FFI_CSTR_POOL_TAILM_OFF: u64 = 32u64;
+priv const FFI_CSTR_POOL_RUNS1_OFF: u64 = 40u64;
+priv const FFI_CSTR_POOL_RUNSM_OFF: u64 = 48u64;
+priv const FFI_CSTR_POOL_SCAN_CAP: u64 = 64u64;
+
+/// How many of the most recently retired runs each list keeps parked before reusing the oldest. A
+/// stale `CStr` whose address came back at once would pass every check `ffi_cstr_resolve` makes
+/// (same address, same tag, a fresh stamp), so a slot is reused only after this many later
+/// retirements, or when the region is otherwise exhausted.
+priv const FFI_CSTR_POOL_QUARANTINE_1: u64 = 256u64;
+priv const FFI_CSTR_POOL_QUARANTINE_M: u64 = 16u64;
+
+@overflow(trap)
+priv fn ffi_cstr_pool_lock(cbase: u64) {
+    let (prev, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        cbase, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+    )
+    if won { return }
+    loop (st: u32 = prev, spins: u64 = 0u64) {
+        if st == 0u32 {
+            let (p2, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                cbase, 0u32, 2u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+            )
+            if ok { break }
+            continue(p2, spins)
+        } else if st == 1u32 {
+            let (p2, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+                cbase, 1u32, 2u32, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+            )
+            if !ok { continue(p2, spins) }
+            let next_sp: u64 = once_spin_or_park(cbase, 2u32, spins)
+            continue(std.rt.atomic_load_at<u32>(cbase, std.sync.Ordering.Relaxed), next_sp)
+        } else {
+            let next_sp: u64 = once_spin_or_park(cbase, 2u32, spins)
+            continue(std.rt.atomic_load_at<u32>(cbase, std.sync.Ordering.Relaxed), next_sp)
+        }
+    }
+}
+
+@overflow(trap)
+priv fn ffi_cstr_pool_unlock(cbase: u64) {
+    let (prev, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        cbase, 1u32, 0u32, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+    )
+    if !ok {
+        std.rt.atomic_store_at<u32>(cbase, 0u32, std.sync.Ordering.Release)
+        if prev == 2u32 { std.rt.wake_all_u32(cbase) }
+    }
+}
+
+/// Stores tagged owner word `v` for slot `slot`.
+@overflow(trap)
+priv fn ffi_cstr_pool_set(cbase: u64, slot: u64, v: u64) {
+    std.rt.atomic_store_at<u64>(cbase + (slot << 3u64), v, std.sync.Ordering.Release)
+}
+
+/// Appends the retired, already-decommitted run `[first_slot .. first_slot + slots)` to the tail
+/// of its list while holding the pool lock.
+@overflow(trap)
+priv fn ffi_cstr_pool_push_locked(cbase: u64, first_slot: u64, slots: u64) {
+    let (head_off, tail_off, runs_off): (u64, u64, u64) = if slots == 1u64 {
+        (FFI_CSTR_POOL_HEAD1_OFF, FFI_CSTR_POOL_TAIL1_OFF, FFI_CSTR_POOL_RUNS1_OFF)
+    } else {
+        (FFI_CSTR_POOL_HEADM_OFF, FFI_CSTR_POOL_TAILM_OFF, FFI_CSTR_POOL_RUNSM_OFF)
+    }
+    ffi_cstr_pool_set(cbase, first_slot, 1u64)
+    if slots > 1u64 { ffi_cstr_pool_set(cbase, first_slot + 1u64, (slots << 1u64) | 1u64) }
+    let tail: u64 = rt_load_u64(cbase, tail_off)
+    if tail == 0u64 {
+        rt_store_u64(cbase, head_off, first_slot)
+    } else {
+        ffi_cstr_pool_set(cbase, tail, (first_slot << 1u64) | 1u64)
+    }
+    rt_store_u64(cbase, tail_off, first_slot)
+    rt_store_u64(cbase, runs_off, rt_load_u64(cbase, runs_off) + 1u64)
+}
+
+@overflow(trap)
+priv fn ffi_cstr_pool_push(cbase: u64, owner_slots: u64, first_slot: u64, slots: u64) {
+    if owner_slots < FFI_CSTR_POOL_MIN_OWNER_SLOTS || slots == 0u64 { return }
+    ffi_cstr_pool_lock(cbase)
+    ffi_cstr_pool_push_locked(cbase, first_slot, slots)
+    ffi_cstr_pool_unlock(cbase)
+}
+
+/// Pops the oldest parked run that fits `slots`, or `0` when none may be reused. Unless
+/// `exhausted`, only runs older than the newest `FFI_CSTR_POOL_QUARANTINE_*` of their list are
+/// eligible; once the region is exhausted any run fits, and a 1-slot request may also carve a slot
+/// from a multi-slot run so fragmentation cannot exhaust the region early.
+@overflow(trap)
+priv fn ffi_cstr_pool_pop(cbase: u64, owner_slots: u64, slots: u64, exhausted: bool) -> u64 {
+    if owner_slots < FFI_CSTR_POOL_MIN_OWNER_SLOTS || slots == 0u64 { return 0u64 }
+    ffi_cstr_pool_lock(cbase)
+    if slots == 1u64 {
+        let runs1: u64 = rt_load_u64(cbase, FFI_CSTR_POOL_RUNS1_OFF)
+        let head: u64 = rt_load_u64(cbase, FFI_CSTR_POOL_HEAD1_OFF)
+        if head != 0u64 && (exhausted || runs1 > FFI_CSTR_POOL_QUARANTINE_1) {
+            let next: u64 = rt_load_u64(cbase, head << 3u64) >> 1u64
+            rt_store_u64(cbase, FFI_CSTR_POOL_HEAD1_OFF, next)
+            if next == 0u64 { rt_store_u64(cbase, FFI_CSTR_POOL_TAIL1_OFF, 0u64) }
+            rt_store_u64(cbase, FFI_CSTR_POOL_RUNS1_OFF, runs1 - 1u64)
+            ffi_cstr_pool_set(cbase, head, 0u64)
+            ffi_cstr_pool_unlock(cbase)
+            return head
+        }
+        if !exhausted {
+            ffi_cstr_pool_unlock(cbase)
+            return 0u64
+        }
+    }
+    let runs_m: u64 = rt_load_u64(cbase, FFI_CSTR_POOL_RUNSM_OFF)
+    let eligible: u64 = if exhausted {
+        runs_m
+    } else if runs_m > FFI_CSTR_POOL_QUARANTINE_M {
+        runs_m - FFI_CSTR_POOL_QUARANTINE_M
+    } else {
+        0u64
+    }
+    let scan: u64 = if exhausted || eligible < FFI_CSTR_POOL_SCAN_CAP { eligible } else { FFI_CSTR_POOL_SCAN_CAP }
+    let found: u64 = loop (prev: u64 = 0u64, cur: u64 = rt_load_u64(cbase, FFI_CSTR_POOL_HEADM_OFF), steps: u64 = 0u64) {
+        if cur == 0u64 || steps >= scan { break 0u64 }
+        let next: u64 = rt_load_u64(cbase, cur << 3u64) >> 1u64
+        let run_len: u64 = rt_load_u64(cbase, (cur + 1u64) << 3u64) >> 1u64
+        if run_len < slots { continue(cur, next, steps + 1u64) }
+        if prev == 0u64 {
+            rt_store_u64(cbase, FFI_CSTR_POOL_HEADM_OFF, next)
+        } else {
+            ffi_cstr_pool_set(cbase, prev, (next << 1u64) | 1u64)
+        }
+        if next == 0u64 { rt_store_u64(cbase, FFI_CSTR_POOL_TAILM_OFF, prev) }
+        rt_store_u64(cbase, FFI_CSTR_POOL_RUNSM_OFF, runs_m - 1u64)
+        ffi_cstr_pool_set(cbase, cur, 0u64)
+        ffi_cstr_pool_set(cbase, cur + 1u64, 0u64)
+        if run_len > slots { ffi_cstr_pool_push_locked(cbase, cur + slots, run_len - slots) }
+        break cur
+    }
+    ffi_cstr_pool_unlock(cbase)
+    found
+}
+
+/// Retires the slot run that starts at `page_addr`, which only the drop guard of the frame that
+/// allocated it names. Its first owner word must hold this thread's arena base itself, and that
+/// word is claimed by CAS before any byte is decommitted, so a forged or repeated retire — of the
+/// run or of one of its continuation pages — traps instead of protecting another frame's live
+/// `CStr`.
+@overflow(trap)
+pub fn ffi_cstr_retire_slot(page_addr: u64) {
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_CSTR_STATE), std.sync.Ordering.Acquire) != 2u32 {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let cbase: u64 = rt_atomic_load_u64(root_at(ROOT_CSTR_BASE), 0u64)
+    let csize: u64 = rt_atomic_load_u64(root_at(ROOT_CSTR_SIZE), 0u64)
+    let shift: u64 = rt_atomic_load_u64(root_at(ROOT_CSTR_SHIFT), 0u64)
+    let slot_bytes: u64 = 1u64 << shift
+    let total_slots: u64 = csize >> shift
+    let owner_slots: u64 = ffi_cstr_owner_slots(csize, shift)
+    let owner_map_bytes: u64 = owner_slots << shift
+    if base == 0u64 || (base & 3u64) != 0u64 || cbase == 0u64 || page_addr < cbase + owner_map_bytes || page_addr - cbase >= csize || ((page_addr - cbase) & (slot_bytes - 1u64)) != 0u64 {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let first_slot: u64 = (page_addr - cbase) >> shift
+    let owner_at: u64 = cbase + (first_slot << 3u64)
+    // Only a run's head owns its page with the arena base itself: its continuation slots carry the
+    // same base tagged with `FFI_CSTR_CONT_TAG`, so a forged or repeated retire traps on this word
+    // before the page it names is read, decommitted or handed to the pool.
+    let owner: u64 = std.rt.atomic_load_at<u64>(owner_at, std.sync.Ordering.Acquire)
+    if owner != base {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let raw: u64 = page_addr + FFI_CSTR_SLOT_HDR_BYTES
+    let tag: u64 = rt_load_u64(page_addr, 0u64)
+    let n: u64 = rt_load_u64(page_addr, 8u64)
+    if tag != (raw ^ FFI_CSTR_MAGIC) || n > csize - (page_addr - cbase) - FFI_CSTR_SLOT_HDR_BYTES - 1u64 {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    // Claim every slot of the run before anything is decommitted: exactly one retire can take each
+    // owner word from `base` (or `base | FFI_CSTR_CONT_TAG`) to `0`, so a forged or repeated retire
+    // of the same run traps here instead of handing a live slot back to the pool.
+    let slots: u64 = (FFI_CSTR_SLOT_HDR_BYTES + n + 1u64 + slot_bytes - 1u64) >> shift
+    if first_slot + slots > total_slots {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let (_, claimed): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        owner_at, base, 0u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if !claimed {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let map_bytes: u64 = slots << shift
+    for k in 1..slots {
+        let (_, taken): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            cbase + ((first_slot + k) << 3u64), base | FFI_CSTR_CONT_TAG, 0u64,
+            std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if !taken {
+            rt_trap(TRAP_DOUBLE_FREE, 0u64)
+        }
+    }
+    if std.os.target() is .Windows {
+        provide { std.rt.WinRtSys } {
+            let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr(page_addr), map_bytes, WIN_MEM_DECOMMIT)
+        }
+    } else if !(std.os.target() is .Wasm) {
+        provide { std.rt.RtSys } {
+            let _ = std.rt.RtSys.madvise(page_addr, map_bytes, SLAB_MADV_RELEASE)
+            let _ = std.rt.RtSys.mprotect(page_addr, map_bytes, std.rt.PROT_NONE)
+        }
+    }
+    ffi_cstr_pool_push(cbase, owner_slots, first_slot, slots)
+}
+
+/// Exclusive end address of the currently live segment in this thread's `Arena` containing
+/// `addr`, or `0` if `addr` lies outside live unrewound `Arena` memory on this thread.
+@overflow(trap)
+priv fn ffi_arena_live_end(addr: u64) -> u64 {
+    let base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let wm: u64 = rt_state_get(STATE_ARENA_WM)
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP)
+    if base == 0u64 || cap < ARENA_TAIL_BYTES || wm == 0u64 { return 0u64 }
+    let lim: u64 = cap - ARENA_TAIL_BYTES
+    if addr >= base && addr - base < lim {
+        let main_live: u64 = if wm < lim { wm } else { lim }
+        return if addr - base < main_live { base + main_live } else { 0u64 }
+    }
+    loop (cur: u64 = arena_chain(base, cap), upper_wm: u64 = wm) {
+        if cur == 0u64 { break 0u64 }
+        let opened: u64 = rt_load_u64(cur, SLAB_OFF_PREV_USED)
+        let prev: u64 = rt_load_u64(cur, SLAB_OFF_PREV)
+        if opened >= upper_wm {
+            continue(prev, upper_wm)
+        } else {
+            let seg_cap: u64 = rt_load_u64(cur, SLAB_OFF_CAP)
+            if seg_cap > SLAB_HDR_BYTES {
+                let seg_start: u64 = cur + SLAB_HDR_BYTES
+                let max_pay: u64 = seg_cap - SLAB_HDR_BYTES
+                let delta: u64 = upper_wm - opened
+                let live_in_seg: u64 = if delta < max_pay { delta } else { max_pay }
+                if addr >= seg_start && addr - seg_start < live_in_seg {
+                    break seg_start + live_in_seg
+                }
+            }
+            continue(prev, opened)
+        }
+    }
+}
+
+/// Whether `raw` lies inside this thread's `Arena` block or any active/spare overflow segment
+/// (checked unconditionally so an inline-arena `CStr` is never misclassified as C-origin even if
+/// the page-guarded region initializes afterwards).
+@overflow(trap)
+priv fn ffi_in_thread_arena_storage(raw: u64) -> bool {
+    let base: u64 = rt_state_get(STATE_ARENA_BASE)
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP)
+    if base == 0u64 || cap < ARENA_TAIL_BYTES { return false }
+    if raw >= base && raw - base < cap { return true }
+    ffi_in_slab_chain(raw, arena_chain(base, cap)) || ffi_in_slab_chain(raw, arena_spares(base, cap))
+}
+
+@overflow(trap)
+priv fn ffi_in_slab_chain(raw: u64, head: u64) -> bool {
+    loop (cur: u64 = head) {
+        if cur == 0u64 { break false }
+        let seg_cap: u64 = rt_load_u64(cur, SLAB_OFF_CAP)
+        if raw >= cur && raw - cur < seg_cap { break true }
+        continue(rt_load_u64(cur, SLAB_OFF_PREV))
+    }
+}
+
+@overflow(trap)
+priv fn ffi_arena_cstr_inline_check(raw: u64) -> u64 {
+    if raw < FFI_CSTR_HDR_BYTES || (raw & 7u64) != 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+    }
+    let hdr: u64 = raw - FFI_CSTR_HDR_BYTES
+    let live_end: u64 = ffi_arena_live_end(hdr)
+    if live_end == 0u64 || live_end - hdr < FFI_CSTR_HDR_BYTES + 1u64 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+    }
+    let tag: u64 = rt_load_u64(hdr, 0u64)
+    let n: u64 = rt_load_u64(hdr, 8u64)
+    if tag != (raw ^ FFI_CSTR_MAGIC) || n >= live_end - raw || rt_load_u8(raw, n) != 0u8 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+    }
+    n
+}
+
+/// Resolves `raw`: returns `(len, true)` for a verified live `Arena`-backed `CStr`, or `(0, false)`
+/// for a non-null C-originated `const char *`, trapping `use_after_free` on null or retired `CStr`s.
+@overflow(trap)
+priv fn ffi_cstr_resolve(raw: u64) -> (u64, bool) {
+    if raw == 0u64 {
+        rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+    }
+    let (cbase, csize, shift): (u64, u64, u64) = if std.rt.atomic_load_at<u32>(root_at(ROOT_CSTR_STATE), std.sync.Ordering.Acquire) == 2u32 {
+        (
+            rt_atomic_load_u64(root_at(ROOT_CSTR_BASE), 0u64),
+            rt_atomic_load_u64(root_at(ROOT_CSTR_SIZE), 0u64),
+            rt_atomic_load_u64(root_at(ROOT_CSTR_SHIFT), 0u64),
+        )
+    } else {
+        (0u64, 0u64, 0u64)
+    }
+    if cbase != 0u64 && raw >= cbase && raw - cbase < csize {
+        let slot_bytes: u64 = 1u64 << shift
+        let owner_map_bytes: u64 = ffi_cstr_owner_slots(csize, shift) << shift
+        if raw < cbase + owner_map_bytes + FFI_CSTR_SLOT_HDR_BYTES {
+            rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+        }
+        let page_addr: u64 = raw - FFI_CSTR_SLOT_HDR_BYTES
+        if ((page_addr - cbase) & (slot_bytes - 1u64)) != 0u64 {
+            rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+        }
+        let slot_idx: u64 = (page_addr - cbase) >> shift
+        let owner: u64 = std.rt.atomic_load_at<u64>(cbase + (slot_idx << 3u64), std.sync.Ordering.Acquire)
+        let base: u64 = rt_state_get(STATE_ARENA_BASE)
+        // A continuation slot of a multi-slot run holds the base tagged with `FFI_CSTR_CONT_TAG`,
+        // so only the run's head answers here.
+        if base == 0u64 || (base & 3u64) != 0u64 || owner != base {
+            rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+        }
+        let tag: u64 = rt_load_u64(page_addr, 0u64)
+        let n: u64 = rt_load_u64(page_addr, 8u64)
+        let stamp_at: u64 = rt_load_u64(page_addr, 16u64)
+        let live_end: u64 = ffi_arena_live_end(stamp_at)
+        if tag != (raw ^ FFI_CSTR_MAGIC)
+            || live_end < 8u64
+            || stamp_at > live_end - 8u64
+            || rt_load_u64(stamp_at, 0u64) != (raw ^ FFI_CSTR_STAMP_MAGIC)
+            || n > csize - (raw - cbase) - 1u64
+            || rt_load_u8(raw, n) != 0u8
+        {
+            rt_trap(TRAP_USE_AFTER_FREE, 0u64)
+        }
+        return (n, true)
+    }
+    if ffi_in_thread_arena_storage(raw) {
+        return (ffi_arena_cstr_inline_check(raw), true)
+    }
+    (0u64, false)
+}
+
+@overflow(trap)
+priv fn ffi_cstr_arena_raw(p: u64, n: u64) -> u64 needs { std.mem.Arena } {
+    let (cbase, csize, shift): (u64, u64, u64) = ffi_cstr_ensure_region()
+    if cbase != 0u64 {
+        let slot_bytes: u64 = 1u64 << shift
+        let total_slots: u64 = csize >> shift
+        let need_bytes: u64 = FFI_CSTR_SLOT_HDR_BYTES + n + 1u64
+        let slots: u64 = (need_bytes + slot_bytes - 1u64) >> shift
+        if slots == 0u64 || slots > total_slots {
+            rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+        }
+        let owner_slots: u64 = ffi_cstr_owner_slots(csize, shift)
+        let reused: u64 = ffi_cstr_pool_pop(cbase, owner_slots, slots, false)
+        let first_slot: u64 = if reused != 0u64 {
+            reused
+        } else {
+            let cur_at: u64 = root_at(ROOT_CSTR_CUR)
+            loop (cur: u64 = std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire)) {
+                if cur > total_slots - slots {
+                    let reclaimed: u64 = ffi_cstr_pool_pop(cbase, owner_slots, slots, true)
+                    if reclaimed != 0u64 { break reclaimed }
+                    rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+                }
+                let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+                    cur_at, cur, cur + slots, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+                )
+                if won { break cur }
+                else { continue(std.rt.atomic_load_at<u64>(cur_at, std.sync.Ordering.Acquire)) }
+            }
+        }
+        let page_addr: u64 = cbase + (first_slot << shift)
+        let map_bytes: u64 = slots << shift
+        let slot_ok: bool = if std.os.target() is .Windows {
+            win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+                std.rt.WinRtSys.virtual_alloc(win_opt_ptr(page_addr), map_bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+            }) != 0u64
+        } else if std.os.target() is .Wasm {
+            false
+        } else {
+            provide { std.rt.RtSys } {
+                std.rt.RtSys.mprotect(page_addr, map_bytes, std.rt.PROT_READ | std.rt.PROT_WRITE) == 0
+            }
+        }
+        if !slot_ok {
+            rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+        }
+        let stamp_at: u64 = arena_alloc(rt_state_get(STATE_ARENA_WM), 8u64, 8u64, false, 0u64)
+        let base: u64 = rt_state_get(STATE_ARENA_BASE)
+        let raw: u64 = page_addr + FFI_CSTR_SLOT_HDR_BYTES
+        rt_store_u64(stamp_at, 0u64, raw ^ FFI_CSTR_STAMP_MAGIC)
+        rt_store_u64(page_addr, 0u64, raw ^ FFI_CSTR_MAGIC)
+        rt_store_u64(page_addr, 8u64, n)
+        rt_store_u64(page_addr, 16u64, stamp_at)
+        if n > 0u64 { rt_memcpy(raw, 0u64, p, 0u64, n) }
+        rt_store_u8(raw, n, 0u8)
+        // Publish the run's ownership: its head holds the arena base itself and every continuation
+        // slot holds it tagged, so only the head resolves as a live `CStr` or may be retired.
+        std.rt.atomic_store_at<u64>(cbase + (first_slot << 3u64), base, std.sync.Ordering.Release)
+        for k in 1..slots {
+            std.rt.atomic_store_at<u64>(cbase + ((first_slot + k) << 3u64), base | FFI_CSTR_CONT_TAG, std.sync.Ordering.Release)
+        }
+        let gs: [CStrFrameGuard] = std.slice.new<CStrFrameGuard>(
+            1u64,
+            CStrFrameGuard { b: std.buf.new<u8>() },
+        )
+        let gaddr: u64 = ffi_guard_addr(gs[0u64])
+        rt_store_u64(gaddr, 0u64, page_addr)
+        rt_store_u64(gaddr, 8u64, map_bytes)
+        rt_store_u64(gaddr, 16u64, FFI_CSTR_RETIRE_CAP)
+        return raw
+    }
+    ffi_cstr_inline_raw(p, n)
+}
+
+@overflow(trap)
+fn ffi_cstr_inline_raw(p: u64, n: u64) -> u64 needs { std.mem.Arena } {
+    let hdr: u64 = arena_alloc(rt_state_get(STATE_ARENA_WM), FFI_CSTR_HDR_BYTES + n + 1u64, 8u64, false, 0u64)
+    let raw: u64 = hdr + FFI_CSTR_HDR_BYTES
+    rt_store_u64(hdr, 0u64, raw ^ FFI_CSTR_MAGIC)
+    rt_store_u64(hdr, 8u64, n)
+    if n > 0u64 { rt_memcpy(raw, 0u64, p, 0u64, n) }
+    rt_store_u8(raw, n, 0u8)
+    raw
+}
+
+@overflow(trap)
+pub fn ffi_cstr_arena(s: str) -> u64 needs { std.mem.Arena } {
+    let (p, n, _): (u64, u64, u64) = rt_str_parts(s)
+    ffi_cstr_arena_raw(p, n)
+}
+
+@overflow(trap)
+pub fn ffi_cstr_arena_bytes(bytes: [u8]) -> u64 needs { std.mem.Arena } {
+    ffi_cstr_arena_raw(rt_slice_ptr(bytes), bytes.len)
+}
+
+@overflow(trap)
+pub fn ffi_cstr_static(s: str) -> u64 {
+    let (p, _, _): (u64, u64, u64) = rt_str_parts(s)
+    p
+}
+
+@overflow(trap)
+pub fn ffi_arena_cstr_ptr(raw: u64) -> u64 {
+    let _ = ffi_cstr_resolve(raw)
+    raw
+}
+
+@overflow(trap)
+pub fn ffi_arena_cstr_len(raw: u64) -> u64 {
+    let (n, is_arena): (u64, bool) = ffi_cstr_resolve(raw)
+    if is_arena { n } else { ffi_cstr_len(raw) }
+}
+
+@overflow(trap)
+pub fn ffi_arena_cstr_to_str(raw: u64) -> str fails { std.Malformed } {
+    let (n_arena, is_arena): (u64, bool) = ffi_cstr_resolve(raw)
+    let n: u64 = if is_arena { n_arena } else { ffi_cstr_len(raw) }
+    if str_utf8_find_invalid(raw, n) is .Some(at) { fail std.Malformed { at } }
+    str_copy_bytes(raw, n, 0u64)
+}
+
+@overflow(trap)
+pub fn ffi_cstr_len(raw: u64) -> u64 {
+    if raw == 0u64 { return 0u64 }
+    loop (i: u64 = 0u64) { if rt_load_u8(raw, i) == 0u8 { break i } else { continue(i + 1u64) } }
+}
+
+@overflow(trap)
+pub fn ffi_cstr_to_str(raw: u64) -> str fails { std.Malformed } {
+    let n: u64 = ffi_cstr_len(raw)
+    if str_utf8_find_invalid(raw, n) is .Some(at) { fail std.Malformed { at } }
+    str_copy_bytes(raw, n, 0u64)
+}
+
+@overflow(trap)
+pub fn ffi_trap_utf8() { rt_trap(TRAP_UTF8_BOUNDARY, 0u64) }

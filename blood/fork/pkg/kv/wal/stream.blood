@@ -1,0 +1,760 @@
+/// Bounded streaming WAL reader, prefix verifier, torn-tail detector, and `wal_stream_open_and_scan`.
+namespace kv;
+
+/// Default physical read chunk for streaming WAL scan and replay (64 KiB).
+priv const WAL_STREAM_CHUNK: u64 = 65_536u64
+/// Maximum single-frame body buffered inline during streaming replay before switching to
+/// two-pass streaming (verify in O(chunk_size), then re-read and re-hash op by op).
+priv const WAL_FRAME_BUF_CAP: u64 = WAL_SCRATCH_RETAIN_CAP
+
+/// Result of scanning an active WAL stream: the validated `WalScan` summary, the observed file
+/// length in bytes (segment header plus physical slice bytes up to EOF), and (when
+/// `scan.had_torn_tail` is `true`) the `BLAKE3` digest of the raw torn-tail bytes.
+priv struct WalStreamScan {
+    priv scan: WalScan,
+    priv file_len: u64,
+    priv tail_digest: [u8; 32],
+}
+
+@inline(always)
+priv fn wal_is_mark_pos(p: u64) -> bool {
+    p >= WAL_HEAD_BYTES && (p - WAL_HEAD_BYTES) % WAL_SECTOR == 0u64
+}
+
+@inline(always)
+priv fn wal_logical_span_len(p: u64) -> u64 {
+    wal_sector_end(p) - p
+}
+
+/// Bounded positional chunk reader over an already-open WAL descriptor. Never treats a short read
+/// as EOF (only `read_at == 0` or `MAX_FILE_LEN`), keeps at most `chunk_size` bytes in `buf`, and
+/// serves backward seeks within the currently buffered window without issuing another `read_at`.
+priv struct WalStreamBuf {
+    priv buf: std.bytes.Bytes,
+    priv pos: u64,
+    priv cur_file_off: u64,
+    priv file_off: u64,
+    priv stat_len: u64,
+    priv chunk_size: u64,
+    priv grew: bool,
+    priv eof: bool,
+    priv raw_hash: std.hash.Blake3,
+    priv raw_len: u64,
+    priv raw_active: bool,
+}
+
+priv fn wal_stream_buf_new(stat_len: u64, chunk_size: u64) -> WalStreamBuf {
+    let eff: u64 = if chunk_size == 0u64 { 1u64 } else { chunk_size }
+    WalStreamBuf {
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+        cur_file_off: 0u64,
+        file_off: 0u64,
+        stat_len,
+        chunk_size: eff,
+        grew: false,
+        eof: false,
+        raw_hash: std.hash.Blake3.new(),
+        raw_len: 0u64,
+        raw_active: false,
+    }
+}
+
+priv fn wal_stream_raw_begin(mut r: WalStreamBuf) {
+    r.raw_hash.reset()
+    r.raw_len = 0u64
+    r.raw_active = true
+}
+
+priv fn wal_stream_raw_stop(mut r: WalStreamBuf) -> (u64, [u8; 32]) {
+    r.raw_active = false
+    (r.raw_len, r.raw_hash.finish())
+}
+
+@inline
+priv fn wal_stream_advance(mut r: WalStreamBuf, n: u64) {
+    if r.raw_active && n > 0u64 {
+        r.raw_hash.update(r.buf.view_range(r.pos, r.pos + n))
+        r.raw_len += n
+    }
+    r.pos += n
+    r.cur_file_off += n
+}
+
+priv fn wal_stream_seek(mut r: WalStreamBuf, off: u64) {
+    r.raw_active = false
+    let blen: u64 = r.buf.len()
+    let win_start: u64 = r.file_off - blen
+    if off >= win_start && off <= r.file_off {
+        r.pos = off - win_start
+    } else {
+        r.buf.clear()
+        r.pos = 0u64
+        r.file_off = off
+        r.eof = off >= std.sys.MAX_FILE_LEN
+    }
+    r.cur_file_off = off
+}
+
+priv fn wal_stream_refill(fd: std.os.Fd, mut r: WalStreamBuf) -> bool needs { std.sys.Fs } fails { Error } {
+    if r.pos < r.buf.len() { return true }
+    if r.eof { return false }
+    if r.file_off >= std.sys.MAX_FILE_LEN { r.eof = true; return false }
+    r.buf.clear()
+    r.pos = 0u64
+    let room: u64 = std.sys.MAX_FILE_LEN - r.file_off
+    let want: u64 = if r.stat_len > r.file_off {
+        let rem: u64 = r.stat_len - r.file_off
+        if rem < r.chunk_size { rem } else { r.chunk_size }
+    } else if !r.grew {
+        1u64
+    } else {
+        r.chunk_size
+    }
+    let take: u64 = if want < room { want } else { room }
+    if r.buf.cap() < take { r.buf.reserve(take) }
+    let n: u64 = try {
+        std.sys.Fs.read_at(fd, r.file_off, take, mut r.buf)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    if n == 0u64 { r.eof = true; return false }
+    if n > take || r.buf.len() != n { fail Error.Io }
+    if r.file_off >= r.stat_len { r.grew = true }
+    r.file_off += n
+    true
+}
+
+/// Reads up to `want` (`<= 32`) raw physical bytes starting at `r.cur_file_off` into `dst`.
+priv fn wal_stream_read_raw(fd: std.os.Fd, mut r: WalStreamBuf, mut dst: [u8; 32], want: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let got: u64 = 0u64
+    while got < want {
+        if !wal_stream_refill(fd, mut r)? { break }
+        let avail: u64 = r.buf.len() - r.pos
+        let rem: u64 = want - got
+        let take: u64 = if avail < rem { avail } else { rem }
+        let src: [u8] = r.buf.view_range(r.pos, r.pos + take)
+        for i: u64 in 0u64..take { dst[got + i] = src[i] }
+        r.pos += take
+        r.cur_file_off += take
+        got += take
+    }
+    got
+}
+
+/// Ensures at least one logical (non-sector-mark) byte is buffered at `r.pos`, consuming any
+/// sector-mark byte immediately preceding it (failing `Corrupt` if neither `WAL_SECTOR_MARK` nor
+/// `0`, and updating `all_marked`). Returns the contiguous logical byte count
+/// currently readable without crossing another sector mark, or `0` on EOF.
+priv fn wal_stream_peek_logical(
+    fd: std.os.Fd, mut r: WalStreamBuf, mut all_marked: bool,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !wal_stream_refill(fd, mut r)? { return 0u64 }
+    let p: u64 = r.cur_file_off - WAL_SEG_HEADER_LEN
+    if wal_is_mark_pos(p) {
+        let mark: u8 = r.buf.byte(r.pos)
+        wal_stream_advance(mut r, 1u64)
+        if mark != WAL_SECTOR_MARK && mark != 0u8 { fail Error.Corrupt }
+        if mark != WAL_SECTOR_MARK { all_marked = false }
+        if !wal_stream_refill(fd, mut r)? { return 0u64 }
+        p = r.cur_file_off - WAL_SEG_HEADER_LEN
+    }
+    let avail: u64 = r.buf.len() - r.pos
+    let span: u64 = wal_logical_span_len(p)
+    if avail < span { avail } else { span }
+}
+
+/// Reads up to `want` (`<= 32`) logical bytes into `dst`, stripping sector marks on the fly.
+priv fn wal_stream_read_fixed(
+    fd: std.os.Fd, mut r: WalStreamBuf, mut dst: [u8; 32], want: u64,
+    mut all_marked: bool,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let got: u64 = 0u64
+    while got < want {
+        let span: u64 = wal_stream_peek_logical(fd, mut r, mut all_marked)?
+        if span == 0u64 { break }
+        let rem: u64 = want - got
+        let take: u64 = if span < rem { span } else { rem }
+        {
+            let src: [u8] = r.buf.view_range(r.pos, r.pos + take)
+            for i: u64 in 0u64..take { dst[got + i] = src[i] }
+        }
+        wal_stream_advance(mut r, take)
+        got += take
+    }
+    got
+}
+
+/// Reusable streaming frame hasher for `XXH64` and domain-separated `BLAKE3` (`WAL_SEAL_DOMAIN`).
+/// Avoids re-deriving the `BLAKE3` key schedule across frames and skips it on `XXH64`-only logs.
+priv struct WalStreamHasher {
+    priv kind: ChecksumKind,
+    priv xxh: std.hash.Xxh64,
+    priv b3: std.hash.Blake3,
+    priv b3_init: bool,
+}
+
+priv fn wal_stream_hasher_new() -> WalStreamHasher {
+    WalStreamHasher {
+        kind: ChecksumKind.Xxh64,
+        xxh: xxh64_new(),
+        b3: std.hash.Blake3.new(),
+        b3_init: false,
+    }
+}
+
+priv fn wal_stream_hasher_reset(mut h: WalStreamHasher, kind: ChecksumKind) {
+    h.kind = kind
+    match kind {
+        ChecksumKind.Xxh64 => { h.xxh = xxh64_new() }
+        ChecksumKind.Blake3 => {
+            if h.b3_init {
+                h.b3.reset()
+            } else {
+                h.b3 = std.hash.Blake3.derive_key(WAL_SEAL_DOMAIN)
+                h.b3_init = true
+            }
+        }
+    }
+}
+
+@inline
+priv fn wal_stream_hasher_update(mut h: WalStreamHasher, data: [u8]) {
+    if data.len == 0u64 { return }
+    match h.kind {
+        ChecksumKind.Xxh64 => h.xxh.update(data)
+        ChecksumKind.Blake3 => h.b3.update(data)
+    }
+}
+
+priv fn wal_stream_hasher_matches(h: WalStreamHasher, tag: [u8; 32]) -> bool {
+    match h.kind {
+        ChecksumKind.Xxh64 => h.xxh.finish() == std.bytes.load_u64_le(tag, 0u64)
+        ChecksumKind.Blake3 => std.crypto.ct_eq(h.b3.finish(), tag)
+    }
+}
+
+/// Streaming validator for WAL frame operation headers matching both [[wal_body_valid_with]]
+/// (when all `declared_len` bytes are fed) and [[wal_body_prefix_ok]] (when cut at `written_end`):
+/// `fail_at` records the smallest `written_end` byte count that causes `wal_body_prefix_ok` to fail,
+/// and `steps` counts operation headers entered so the scanner can add its work.
+priv struct WalBodyPrefix {
+    priv declared_len: u64,
+    priv op_count: u64,
+    priv seen: u64,
+    priv op_pos: u64,
+    priv hdr_got: u64,
+    priv tag: u8,
+    priv klen_lb: u64,
+    priv vlen_lb: u64,
+    priv skip_rem: u64,
+    priv fed: u64,
+    priv fail_at: Option<u64>,
+    priv steps: u64,
+}
+
+priv fn wal_body_prefix_empty() -> WalBodyPrefix {
+    WalBodyPrefix {
+        declared_len: 0u64, op_count: 0u64, seen: 0u64, op_pos: 0u64, hdr_got: 0u64,
+        tag: 0u8, klen_lb: 0u64, vlen_lb: 0u64, skip_rem: 0u64, fed: 0u64,
+        fail_at: Option<u64>.None, steps: 0u64,
+    }
+}
+
+priv fn wal_body_prefix_new(declared_len: u64, op_count: u32) -> WalBodyPrefix {
+    WalBodyPrefix {
+        declared_len, op_count: op_count.to_u64(), seen: 0u64, op_pos: 0u64, hdr_got: 0u64,
+        tag: 0u8, klen_lb: 0u64, vlen_lb: 0u64, skip_rem: 0u64, fed: 0u64,
+        fail_at: Option<u64>.None, steps: 0u64,
+    }
+}
+
+priv fn wal_body_prefix_feed(mut v: WalBodyPrefix, data: [u8]) {
+    if v.fail_at is .Some(_) { return }
+    let i: u64 = 0u64
+    while i < data.len && v.seen < v.op_count && v.fed < v.declared_len {
+        if v.skip_rem > 0u64 {
+            let avail: u64 = data.len - i
+            let room: u64 = v.declared_len - v.fed
+            let take0: u64 = if avail < v.skip_rem { avail } else { v.skip_rem }
+            let take: u64 = if take0 < room { take0 } else { room }
+            v.skip_rem -= take
+            v.fed += take
+            i += take
+            if v.skip_rem == 0u64 { v.seen += 1u64 }
+            continue
+        }
+        let b: u8 = data[i]
+        i += 1u64
+        v.fed += 1u64
+        let w: u64 = v.hdr_got
+        if w == 0u64 {
+            v.steps += 1u64
+            let .Ok(_) = try value_kind_from_byte(b) else {
+                v.fail_at = Option<u64>.Some { value: v.fed }
+                return
+            }
+            v.tag = b
+            v.klen_lb = 0u64
+            v.vlen_lb = 0u64
+        } else if w < 5u64 {
+            v.klen_lb = v.klen_lb | (b.to_u64() << ((w - 1u64) * 8u64))
+        } else {
+            v.vlen_lb = v.vlen_lb | (b.to_u64() << ((w - 5u64) * 8u64))
+        }
+        v.hdr_got = w + 1u64
+        if v.klen_lb > MAX_KEY_LEN || v.vlen_lb > MAX_VAL_LEN {
+            v.fail_at = Option<u64>.Some { value: v.fed }
+            return
+        }
+        if v.tag == value_kind_to_byte(ValueKind.Delete) && v.vlen_lb != 0u64 {
+            v.fail_at = Option<u64>.Some { value: v.fed }
+            return
+        }
+        if v.tag == value_kind_to_byte(ValueKind.BlobRef) && v.vlen_lb > BLOB_PTR_LEN {
+            v.fail_at = Option<u64>.Some { value: v.fed }
+            return
+        }
+        let rem_ops: u64 = v.op_count - 1u64 - v.seen
+        let min_here: u64 = WAL_OP_HDR_LEN + v.klen_lb + v.vlen_lb
+        let min_after: u64 = rem_ops * WAL_OP_HDR_LEN
+        if min_here > v.declared_len - v.op_pos || min_after > v.declared_len - v.op_pos - min_here {
+            v.fail_at = Option<u64>.Some { value: v.fed }
+            return
+        }
+        if v.hdr_got == WAL_OP_HDR_LEN {
+            if v.tag == value_kind_to_byte(ValueKind.BlobRef) && v.vlen_lb != BLOB_PTR_LEN {
+                v.fail_at = Option<u64>.Some { value: v.fed }
+                return
+            }
+            if rem_ops == 0u64 && v.op_pos + min_here != v.declared_len {
+                v.fail_at = Option<u64>.Some { value: v.fed }
+                return
+            }
+            v.op_pos += min_here
+            v.hdr_got = 0u64
+            let payload: u64 = v.klen_lb + v.vlen_lb
+            if payload == 0u64 {
+                v.seen += 1u64
+            } else {
+                v.skip_rem = payload
+            }
+        }
+    }
+}
+
+priv fn wal_body_prefix_is_valid_full(v: WalBodyPrefix) -> bool {
+    v.fail_at is .None && v.fed == v.declared_len && v.seen == v.op_count && v.hdr_got == 0u64 && v.skip_rem == 0u64
+}
+
+/// Reads exactly `want` logical bytes into `dst` (replacing `dst`) while feeding `hasher`.
+/// Returns `false` on premature EOF.
+priv fn wal_stream_read_logical_into(
+    fd: std.os.Fd, mut r: WalStreamBuf, want: u64,
+    mut all_marked: bool,
+    mut hasher: WalStreamHasher, mut dst: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    dst.clear()
+    let rem: u64 = want
+    while rem > 0u64 {
+        let span: u64 = wal_stream_peek_logical(fd, mut r, mut all_marked)?
+        if span == 0u64 { return false }
+        let take: u64 = if span < rem { span } else { rem }
+        let slice: [u8] = r.buf.view_range(r.pos, r.pos + take)
+        wal_stream_hasher_update(mut hasher, slice)
+        dst.push_bytes(slice)
+        r.pos += take
+        r.cur_file_off += take
+        rem -= take
+    }
+    true
+}
+
+/// Second pass for a single frame whose body exceeds `frame_buf_cap`: re-reads from `frame_ps`,
+/// inserts each operation directly into `mem` using reusable key/value scratch, and re-verifies
+/// header bytes, sector marks, framing, and checksum tag so concurrent mutation cannot leak in.
+priv fn wal_stream_apply_verified_frame(
+    fd: std.os.Fd, mut r: WalStreamBuf, frame_ps: u64, frame_end_ps: u64,
+    hdr: WalDecodedHeader, expected_hdr: [u8; 32], expected_tag: [u8; 32],
+    skip_le_seq: u64,
+    mut mem: MemTable, mut hasher: WalStreamHasher,
+    mut key_buf: std.bytes.Bytes, mut val_buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Error } {
+    wal_stream_seek(mut r, WAL_SEG_HEADER_LEN + frame_ps)
+    let all_marked: bool = true
+    let hdr2: [u8; 32] = [0u8; 32]
+    let hdr_got: u64 = wal_stream_read_fixed(fd, mut r, mut hdr2, WAL_HEADER_LEN, mut all_marked)?
+    if hdr_got != WAL_HEADER_LEN || !all_marked || !std.bytes.eq(hdr2, expected_hdr) { fail Error.Corrupt }
+    wal_stream_hasher_reset(mut hasher, hdr.csum)
+    wal_stream_hasher_update(mut hasher, hdr2)
+    let rem_body: u64 = hdr.body_len
+    let op_hdr: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..hdr.op_count.to_u64() {
+        let got: u64 = wal_stream_read_fixed(fd, mut r, mut op_hdr, WAL_OP_HDR_LEN, mut all_marked)?
+        if got != WAL_OP_HDR_LEN || !all_marked { fail Error.Corrupt }
+        wal_stream_hasher_update(mut hasher, op_hdr[0u64..WAL_OP_HDR_LEN])
+        let kind: ValueKind = value_kind_from_byte(op_hdr[0u64])?
+        let klen: u64 = std.bytes.load_u32_le(op_hdr, 1u64).to_u64()
+        let vlen: u64 = std.bytes.load_u32_le(op_hdr, 5u64).to_u64()
+        if klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN { fail Error.Corrupt }
+        if kind is ValueKind.Delete && vlen != 0u64 { fail Error.Corrupt }
+        if kind is ValueKind.BlobRef && vlen != BLOB_PTR_LEN { fail Error.Corrupt }
+        let op_total: u64 = WAL_OP_HDR_LEN + klen + vlen
+        if op_total > rem_body { fail Error.Corrupt }
+        rem_body -= op_total
+        let k_ok: bool = wal_stream_read_logical_into(fd, mut r, klen, mut all_marked, mut hasher, mut key_buf)?
+        if !k_ok || !all_marked { fail Error.Corrupt }
+        let v_ok: bool = wal_stream_read_logical_into(fd, mut r, vlen, mut all_marked, mut hasher, mut val_buf)?
+        if !v_ok || !all_marked { fail Error.Corrupt }
+        let seq: u64 = hdr.base_seq + i
+        if seq > skip_le_seq { mem.put(key_buf.view_of(), seq, kind, val_buf.view_of()) }
+        if val_buf.cap() > WAL_SCRATCH_RETAIN_CAP { val_buf = std.bytes.Bytes.new() }
+    }
+    if rem_body != 0u64 { fail Error.Corrupt }
+    let tlen: u64 = wal_tag_len(hdr.csum)
+    let tag2: [u8; 32] = [0u8; 32]
+    let tag_got: u64 = wal_stream_read_fixed(fd, mut r, mut tag2, tlen, mut all_marked)?
+    if tag_got != tlen || !all_marked { fail Error.Corrupt }
+    if !std.crypto.ct_eq(tag2[0u64..tlen], expected_tag[0u64..tlen]) || !wal_stream_hasher_matches(hasher, tag2) {
+        fail Error.Corrupt
+    }
+    if r.cur_file_off != WAL_SEG_HEADER_LEN + frame_end_ps { fail Error.Corrupt }
+}
+
+/// Feeds raw tail bytes `data` into `h`, splitting across `pass1_len` to verify that the exact
+/// `pass1_len`-byte prefix matches `pass1_digest` while continuing to hash the full tail.
+priv fn wal_stream_tail_hash_feed(
+    mut h: std.hash.Blake3, mut seen: u64, mut prefix_ok: bool,
+    pass1_len: u64, pass1_digest: [u8; 32], data: [u8],
+) -> bool {
+    if data.len == 0u64 { return true }
+    if !prefix_ok && seen < pass1_len {
+        let need: u64 = pass1_len - seen
+        if data.len >= need {
+            h.update(data[0u64..need])
+            seen += need
+            if !std.crypto.ct_eq(h.finish(), pass1_digest) { return false }
+            prefix_ok = true
+            if data.len > need {
+                h.update(data[need..data.len])
+                seen += data.len - need
+            }
+            return true
+        }
+    }
+    h.update(data)
+    seen += data.len
+    true
+}
+
+/// Streaming equivalent of [[wal_tail_is_torn]] over `phys[ps..EOF)` in `O(chunk_size)` memory.
+/// Verifies that the reread `pass1_len`-byte raw prefix matches `pass1_digest` (so concurrent
+/// rewriting between frame scan and tail reread cannot disguise corruption as a torn tail) and
+/// returns `(is_torn, phys_len, tail_digest)`, where `tail_digest` is the `BLAKE3` digest of the
+/// full raw tail `[ps..phys_len)` on `true`.
+priv fn wal_stream_tail_is_torn(
+    fd: std.os.Fd, mut r: WalStreamBuf, at: u64, ps: u64, seq: u64,
+    pass1_len: u64, pass1_digest: [u8; 32],
+) -> (bool, u64, [u8; 32]) needs { std.sys.Fs } fails { Error } {
+    wal_stream_seek(mut r, WAL_SEG_HEADER_LEN + ps)
+    let zero_digest: [u8; 32] = [0u8; 32]
+    let tail_hash: std.hash.Blake3 = std.hash.Blake3.new()
+    let tail_seen: u64 = 0u64
+    let prefix_ok: bool = pass1_len == 0u64 && std.crypto.ct_eq(tail_hash.finish(), pass1_digest)
+    let last_nz: u64 = ps
+    let p: u64 = ps
+    let has_zero_mark: bool = false
+    let tail_hdr: [u8; 32] = [0u8; 32]
+    let tail_hdr_len: u64 = 0u64
+    let hdr_ok_up_to: u64 = 0u64
+    let hdr_checked: bool = false
+    let tail_logical_len: u64 = 0u64
+    let body_active: bool = false
+    let body_declared_len: u64 = 0u64
+    let body_val: WalBodyPrefix = wal_body_prefix_empty()
+    let seq_ok: bool = seq != 0u64 && seq <= MAX_SEQ
+
+    while wal_stream_refill(fd, mut r)? {
+        let buf_len: u64 = r.buf.len()
+        if !wal_stream_tail_hash_feed(
+            mut tail_hash, mut tail_seen, mut prefix_ok,
+            pass1_len, pass1_digest, r.buf.view_range(r.pos, buf_len),
+        ) {
+            return (false, p, zero_digest)
+        }
+        while r.pos < buf_len {
+            if wal_is_mark_pos(p) {
+                let mark: u8 = r.buf.byte(r.pos)
+                r.pos += 1u64
+                r.cur_file_off += 1u64
+                if mark != WAL_SECTOR_MARK && mark != 0u8 { fail Error.Corrupt }
+                if mark == 0u8 {
+                    has_zero_mark = true
+                } else {
+                    if has_zero_mark || !seq_ok { return (false, p + 1u64, zero_digest) }
+                    last_nz = p + 1u64
+                }
+                p += 1u64
+                continue
+            }
+            let avail: u64 = buf_len - r.pos
+            let span: u64 = wal_logical_span_len(p)
+            let take: u64 = if avail < span { avail } else { span }
+            let slice: [u8] = r.buf.view_range(r.pos, r.pos + take)
+            let nz_end: u64 = take
+            while nz_end > 0u64 && slice[nz_end - 1u64] == 0u8 { nz_end -= 1u64 }
+            if nz_end > 0u64 {
+                if has_zero_mark || !seq_ok { return (false, p + nz_end, zero_digest) }
+                last_nz = p + nz_end
+            }
+            let off: u64 = 0u64
+            if tail_hdr_len < WAL_HEADER_LEN {
+                let need: u64 = WAL_HEADER_LEN - tail_hdr_len
+                let copy_n: u64 = if take < need { take } else { need }
+                for i: u64 in 0u64..copy_n { tail_hdr[tail_hdr_len + i] = slice[i] }
+                tail_hdr_len += copy_n
+                off = copy_n
+                if tail_hdr_len == WAL_HEADER_LEN && !hdr_checked {
+                    hdr_checked = true
+                    if wal_header_crc_ok(tail_hdr, 0u64) {
+                        if wal_decode_header_at(tail_hdr, 0u64) is .Some(hdr) && hdr.base_seq == seq {
+                            body_active = true
+                            body_declared_len = hdr.body_len
+                            body_val = wal_body_prefix_new(hdr.body_len, hdr.op_count)
+                        }
+                    }
+                }
+            }
+            if body_active && off < take {
+                wal_body_prefix_feed(mut body_val, slice[off..take])
+            }
+            tail_logical_len += take
+            r.pos += take
+            r.cur_file_off += take
+            p += take
+            if last_nz > ps {
+                let lzs: u64 = wal_logical_before(last_nz)
+                let lzs_rel: u64 = if lzs <= at { 0u64 } else { lzs - at }
+                let check_to: u64 = if lzs_rel < tail_hdr_len { lzs_rel } else { tail_hdr_len }
+                while hdr_ok_up_to < check_to {
+                    if !wal_header_byte_ok(hdr_ok_up_to, tail_hdr[hdr_ok_up_to], seq) { return (false, p, zero_digest) }
+                    hdr_ok_up_to += 1u64
+                }
+                if body_active {
+                    if body_val.fail_at is .Some(thresh) && lzs_rel >= WAL_HEADER_LEN {
+                        let w: u64 = lzs_rel - WAL_HEADER_LEN
+                        let w_end: u64 = if w < body_declared_len { w } else { body_declared_len }
+                        if w_end >= thresh { return (false, p, zero_digest) }
+                    }
+                } else if hdr_checked && lzs_rel >= WAL_HEADER_LEN {
+                    return (false, p, zero_digest)
+                }
+            }
+        }
+    }
+    let phys_len: u64 = p
+    if !prefix_ok { return (false, phys_len, zero_digest) }
+    let tail_digest: [u8; 32] = tail_hash.finish()
+    if ps >= phys_len { return (true, phys_len, tail_digest) }
+    let zs: u64 = last_nz
+    if zs == ps { return (true, phys_len, tail_digest) }
+    if !seq_ok { return (false, phys_len, zero_digest) }
+    let logical_zs: u64 = wal_logical_before(zs)
+    let logical_zs_rel: u64 = if logical_zs <= at { 0u64 } else { logical_zs - at }
+    let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+    let torn: bool = match wal_tail_head(tail_hdr[0u64..tail_hdr_len], 0u64, seq, logical_zs_rel, mut work) {
+        WalTailHead.Bad => false
+        WalTailHead.Cut => true
+        WalTailHead.Whole { csum, body_len, op_count: _ } => {
+            let lim: u64 = if logical_zs_rel < tail_logical_len { logical_zs_rel } else { tail_logical_len }
+            let written_end: u64 = if lim > WAL_HEADER_LEN {
+                let w: u64 = lim - WAL_HEADER_LEN
+                if body_len < w { body_len } else { w }
+            } else { 0u64 }
+            if body_val.fail_at is .Some(thresh) && written_end >= thresh { false }
+            else { wal_whole_tail_is_torn(tail_logical_len, at, body_len, wal_tag_len(csum), zs) }
+        }
+    }
+    (torn, phys_len, if torn { tail_digest } else { zero_digest })
+}
+
+/// Streams and validates `fd` (an open `wal-<id>.log` whose `stat_fd` length is `stat_len <=
+/// std.sys.MAX_FILE_LEN`), matching [[wal_scan_for]] byte for byte. When `apply_mem` is `true`,
+/// each verified frame is applied into `mem` before moving to the next; when `false`, no frame
+/// body is buffered at all.
+priv fn wal_stream_scan_fd(
+    fd: std.os.Fd, stat_len: u64, expected_wal_id: u32, flushed_seq: u64, min_next_seq: u64,
+    apply_mem: bool, mut mem: MemTable, chunk_size: u64, frame_buf_cap: u64,
+) -> WalStreamScan needs { std.sys.Fs } fails { Error } {
+    if flushed_seq > MAX_SEQ { fail Error.Corrupt }
+    let expected_start_seq: u64 = flushed_seq + 1u64
+    let r: WalStreamBuf = wal_stream_buf_new(stat_len, chunk_size)
+    let seg_hdr: [u8; 32] = [0u8; 32]
+    let seg_got: u64 = wal_stream_read_raw(fd, mut r, mut seg_hdr, WAL_SEG_HEADER_LEN)?
+    wal_verify_seg_header(seg_hdr[0u64..seg_got], expected_wal_id, expected_start_seq)?
+
+    let at: u64 = 0u64
+    let ps: u64 = 0u64
+    let last_seq: u64 = flushed_seq
+    let frame_count: u64 = 0u64
+    let has_prev: bool = false
+    let prev_end_seq: u64 = 0u64
+    let has_tail: bool = false
+    let hdr_bytes: [u8; 32] = [0u8; 32]
+    let tag_bytes: [u8; 32] = [0u8; 32]
+    let frame_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let key_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hasher: WalStreamHasher = wal_stream_hasher_new()
+
+    loop {
+        if !wal_stream_refill(fd, mut r)? { break }
+        wal_stream_raw_begin(mut r)
+        let all_marked: bool = true
+        let hdr_got: u64 = wal_stream_read_fixed(fd, mut r, mut hdr_bytes, WAL_HEADER_LEN, mut all_marked)?
+        if hdr_got < WAL_HEADER_LEN { has_tail = true; break }
+        let .Some(hdr) = wal_decode_header_at(hdr_bytes, 0u64) else { has_tail = true; break }
+        wal_stream_hasher_reset(mut hasher, hdr.csum)
+        wal_stream_hasher_update(mut hasher, hdr_bytes)
+
+        let buffer_body: bool = apply_mem && hdr.body_len <= frame_buf_cap
+        let body_val: WalBodyPrefix = wal_body_prefix_empty()
+        if buffer_body {
+            frame_buf.clear()
+            if r.cur_file_off < stat_len {
+                let rem_file: u64 = stat_len - r.cur_file_off
+                let hint: u64 = if hdr.body_len < rem_file { hdr.body_len } else { rem_file }
+                if hint > 0u64 { ensure_cap(mut frame_buf, hint) }
+            }
+        } else {
+            body_val = wal_body_prefix_new(hdr.body_len, hdr.op_count)
+        }
+
+        let rem_body: u64 = hdr.body_len
+        let frame_incomplete: bool = false
+        while rem_body > 0u64 {
+            let span: u64 = wal_stream_peek_logical(fd, mut r, mut all_marked)?
+            if span == 0u64 { frame_incomplete = true; break }
+            let take: u64 = if span < rem_body { span } else { rem_body }
+            {
+                let slice: [u8] = r.buf.view_range(r.pos, r.pos + take)
+                wal_stream_hasher_update(mut hasher, slice)
+                if buffer_body {
+                    frame_buf.push_bytes(slice)
+                } else {
+                    wal_body_prefix_feed(mut body_val, slice)
+                }
+            }
+            wal_stream_advance(mut r, take)
+            rem_body -= take
+            if !buffer_body && body_val.fail_at is .Some(_) { frame_incomplete = true; break }
+        }
+        if frame_incomplete { has_tail = true; break }
+
+        let tlen: u64 = wal_tag_len(hdr.csum)
+        let tag_got: u64 = wal_stream_read_fixed(fd, mut r, mut tag_bytes, tlen, mut all_marked)?
+        if tag_got < tlen || !all_marked { has_tail = true; break }
+        if !wal_stream_hasher_matches(hasher, tag_bytes) { has_tail = true; break }
+        if buffer_body {
+            if !wal_body_valid_with(frame_buf.view_of(), hdr.op_count, true) { has_tail = true; break }
+        } else {
+            if !wal_body_prefix_is_valid_full(body_val) { has_tail = true; break }
+        }
+
+        if hdr.op_count == 0u32 || hdr.base_seq == 0u64 || hdr.base_seq > MAX_SEQ
+            || hdr.op_count.to_u64() - 1u64 > MAX_SEQ - hdr.base_seq {
+            fail Error.Corrupt
+        }
+        if !has_prev && hdr.base_seq != expected_start_seq { fail Error.Corrupt }
+        if has_prev && hdr.base_seq != prev_end_seq + 1u64 { fail Error.Corrupt }
+
+        let frame_end_ps: u64 = r.cur_file_off - WAL_SEG_HEADER_LEN
+        let frame_end_log: u64 = at + WAL_HEADER_LEN + hdr.body_len + tlen
+        if apply_mem {
+            if buffer_body {
+                mem_apply_wal_body(mut mem, frame_buf.view_of(), hdr.op_count, hdr.base_seq, flushed_seq)?
+            } else {
+                wal_stream_apply_verified_frame(
+                    fd, mut r, ps, frame_end_ps, hdr, hdr_bytes, tag_bytes,
+                    flushed_seq, mut mem, mut hasher, mut key_buf, mut val_buf,
+                )?
+            }
+        }
+        let end_seq: u64 = hdr.base_seq + hdr.op_count.to_u64() - 1u64
+        prev_end_seq = end_seq
+        has_prev = true
+        if end_seq > last_seq { last_seq = end_seq }
+        frame_count += 1u64
+        at = frame_end_log
+        ps = frame_end_ps
+    }
+
+    let phys_len: u64 = ps
+    let tail_digest: [u8; 32] = [0u8; 32]
+    if has_tail {
+        let (pass1_len, pass1_digest) = wal_stream_raw_stop(mut r)
+        let (is_torn, tail_phys_len, digest) = wal_stream_tail_is_torn(
+            fd, mut r, at, ps, sat_add_u64(last_seq, 1u64),
+            pass1_len, pass1_digest,
+        )?
+        if !is_torn { fail Error.Corrupt }
+        phys_len = tail_phys_len
+        tail_digest = digest
+    }
+    if last_seq + 1u64 < min_next_seq { fail Error.Corrupt }
+    WalStreamScan {
+        scan: WalScan { valid_end: ps, last_seq, frame_count, had_torn_tail: ps < phys_len },
+        file_len: WAL_SEG_HEADER_LEN + phys_len,
+        tail_digest,
+    }
+}
+
+/// Whether [[wal_stream_open_and_scan]] only validates the segment or also populates a `MemTable`
+/// and durably preserves any torn tail as `<path>.torn-<seq>`.
+@derive(Copy)
+priv enum WalStreamMode {
+    VerifyOnly,
+    Replay,
+}
+
+/// Opens `path` read-only without following a final symlink, rejects files longer than
+/// `std.sys.MAX_FILE_LEN` before issuing any `read_at`, streams and verifies all frames (in
+/// `WalStreamMode.Replay`, requiring a single link before applying them to a fresh `MemTable` and
+/// durably copying any torn tail to `<path>.torn-<seq>` in bounded chunks), and always closes
+/// the descriptor before returning.
+priv fn wal_stream_open_and_scan(
+    path: str, expected_wal_id: u32, flushed_seq: u64, min_next_seq: u64,
+    mode: WalStreamMode, chunk_size: u64, frame_buf_cap: u64,
+) -> (WalStreamScan, MemTable, Option<std.sys.FileId>) needs { std.sys.Fs } fails { Error } {
+    let apply_mem: bool = mode is WalStreamMode.Replay
+    let opened: OpenedRegular = match fs_open_regular_read_opt(path)? {
+        .Some(value) => value
+        .None => fail Error.Corrupt
+    }
+    let OpenedRegular { fd, len, file_id, nlink } = move opened
+    let mem: MemTable = MemTable.with_capacity(0u64)
+    let res: std.Result<WalStreamScan, Error> = try {
+        if apply_mem && nlink != 1 { fail .Io }
+        if len > std.sys.MAX_FILE_LEN { fail Error.Corrupt }
+        if apply_mem { mem = MemTable.new() }
+        let ws: WalStreamScan = wal_stream_scan_fd(
+            fd, len, expected_wal_id, flushed_seq, min_next_seq,
+            apply_mem, mut mem, chunk_size, frame_buf_cap,
+        )?
+        if apply_mem && ws.scan.had_torn_tail {
+            let valid_file_end: u64 = WAL_SEG_HEADER_LEN + ws.scan.valid_end
+            let torn_bytes: u64 = ws.file_len - valid_file_end
+            let kept: str = "${path}.torn-${ws.scan.last_seq + 1u64}"
+            fs_copy_range_durable(fd, valid_file_end, torn_bytes, kept, chunk_size, ws.tail_digest)?
+        }
+        std.Result<WalStreamScan, Error>.Ok { value: ws }
+    } catch { e => std.Result<WalStreamScan, Error>.Err { error: e } }
+    let closed: std.Result<(), Error> = try {
+        std.sys.Fs.close(move fd)?
+        std.Result<(), Error>.Ok { value: () }
+    } catch { _ => std.Result<(), Error>.Err { error: Error.Io } }
+    let ws: WalStreamScan = match res {
+        .Ok(value) => value
+        .Err(error) => fail error
+    }
+    if closed is .Err(error) { fail error }
+    (ws, mem, file_id)
+}

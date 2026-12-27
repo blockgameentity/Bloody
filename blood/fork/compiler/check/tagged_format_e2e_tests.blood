@@ -1,0 +1,945 @@
+/// End-to-end tests for `@interpolator` + `SurfaceExprKind.TaggedFormat` across the full K2
+/// pipeline (ingest -> resolve -> contract -> check -> close -> link -> eval VM). All new syntax
+/// lives inside string fixtures so this file builds with the pinned bootstrap seed.
+namespace blood.check;
+
+priv const TF_STD: str = """
+namespace std;
+pub fn std.buf.new<T>() -> buf<T> = @intrinsic("buf_new");
+pub fn std.buf.push<T>(mut b: buf<T>, move x: T) = @intrinsic("buf_push");
+pub fn std.buf.len<T>(b: buf<T>) -> u64 = @intrinsic("buf_len");
+pub fn std.text.byte(s: str, i: u64) -> u8 = @intrinsic("str_byte");
+pub fn std.u8.to_u64(x: u8) -> u64 = @intrinsic("cast");
+pub fn std.i64.to_u64(x: i64) -> u64 = @intrinsic("cast");
+@prelude
+pub struct std.Vec<T> { items: buf<T> }
+pub fn std.Vec.new<T>() -> std.Vec<T> { std.Vec<T> { items: std.buf.new<T>() } }
+pub fn std.Vec.push<T>(mut v: std.Vec<T>, move x: T) { std.buf.push<T>(mut v.items, move x) }
+pub fn std.Vec.len<T>(v: std.Vec<T>) -> u64 { std.buf.len<T>(v.items) }
+@prelude
+pub enum std.Option<T> { None, Some { value: T } }
+@prelude
+pub enum std.Result<T, E> { Ok { value: T }, Err { error: E } }
+pub fn std.Result.ok<T, E>(move r: std.Result<T, E>) -> std.Option<T> {
+    match r {
+        std.Result.Ok { value } => std.Option.Some { value },
+        std.Result.Err { error } => std.Option.None {},
+    }
+}
+"""
+
+/// Reusable recording interpolator builder: tracks `holes`, `static_bytes`, `lit_count`,
+/// `val_count`, a deterministic FNV-like byte checksum of all lit chunks (with 0xFF chunk
+/// separators so empty leading/middle/trailing chunks affect the checksum), and heterogeneous
+/// value encoding via `TfVal`.
+priv const TF_BUILDER: str = """
+namespace tf;
+
+pub struct Summary {
+    holes: u64,
+    static_bytes: u64,
+    lit_count: u64,
+    val_count: u64,
+    lit_hash: u64,
+    val_acc: u64,
+}
+
+pub struct Builder {
+    holes: u64,
+    static_bytes: u64,
+    lit_count: u64,
+    val_count: u64,
+    lit_hash: u64,
+    val_acc: u64,
+}
+
+pub trait TfVal {
+    fn encode(x: Self) -> u64;
+}
+
+impl TfVal for str {
+    @overflow(wrap)
+    fn encode(x: str) -> u64 {
+        let h: u64 = 100u64 + x.len
+        let i: u64 = 0u64
+        while i < x.len {
+            h = h * 31u64 + x.byte(i).to_u64()
+            i += 1u64
+        }
+        h
+    }
+}
+
+impl TfVal for i64 {
+    fn encode(x: i64) -> u64 { 200u64 + x.to_u64() }
+}
+
+impl TfVal for bool {
+    fn encode(x: bool) -> u64 { if x { 301u64 } else { 300u64 } }
+}
+
+impl TfVal for Summary {
+    fn encode(x: Summary) -> u64 { 400u64 + x.lit_hash }
+}
+
+pub fn make_builder(holes: u64, static_bytes: u64) -> Builder {
+    Builder { holes, static_bytes, lit_count: 0u64, val_count: 0u64, lit_hash: 17u64, val_acc: 13u64 }
+}
+
+@overflow(wrap)
+pub fn Builder.lit(mut b: Builder, chunk: str) {
+    b.lit_count += 1u64
+    let h = b.lit_hash * 131u64 + 0xFFu64
+    let i: u64 = 0u64
+    while i < chunk.len {
+        h = h * 131u64 + chunk.byte(i).to_u64()
+        i += 1u64
+    }
+    b.lit_hash = h
+}
+
+@overflow(wrap)
+pub fn Builder.val<T: TfVal>(mut b: Builder, x: T) {
+    b.val_count += 1u64
+    b.val_acc = b.val_acc * 37u64 + TfVal.encode(x)
+}
+
+pub fn Builder.finish(move b: Builder) -> Summary {
+    Summary {
+        holes: b.holes,
+        static_bytes: b.static_bytes,
+        lit_count: b.lit_count,
+        val_count: b.val_count,
+        lit_hash: b.lit_hash,
+        val_acc: b.val_acc,
+    }
+}
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Builder { make_builder(holes, static_bytes) }
+"""
+
+@overflow(wrap)
+priv fn tf_hash_chunks(chunks: Vec<str>) -> u64 {
+    let h: u64 = 17u64
+    for c in chunks {
+        h = h * 131u64 + 0xFFu64
+        for i in 0..c.len { h = h * 131u64 + c.byte(i).to_u64() }
+    }
+    h
+}
+
+priv fn tf_k2_link_multi_in(app_files: Vec<(str, str)>, entry_name: str) -> compiler.BirModule needs { std.sys.Fs, std.sys.Process } fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap } {
+    let cuts = blood.store_v2.Cuts {}
+    try {
+        std.sys.Fs.make_dir_all("/cache")?
+        blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    } catch {
+        _ => fail blood.eval.Gap { what: "k2 store init" }
+    }
+    let owner = try { blood.store_v2.recover_tip("/store")? } catch {
+        _ => fail blood.eval.Gap { what: "k2 store recover" }
+    }
+    let pkgs: Vec<blood.PkgMeta> = []
+    let names = Map.new<blood.PackageId, str>()
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    let std_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false, is_root: true,
+        is_external: false, caps: blood.Cap.Unsafe.bit(), test_caps: blood.Cap.Unsafe.bit(),
+        root: "std", entry: "",
+    }
+    names.insert(std_meta.id, "std")
+    pkgs.push(std_meta)
+    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/vec.blood", batch: "std", text: TF_STD } })
+    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/rt.blood", batch: "std", text: FX_STD_RT } })
+    let app_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: false, is_root: true,
+        is_external: false, caps: 0u32, test_caps: 0u32, root: "src", entry: "",
+    }
+    names.insert(app_meta.id, "app")
+    pkgs.push(app_meta)
+    for (leaf, text) in app_files {
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "src/$leaf", batch: "app", text: text.clone() } })
+    }
+    let delta = blood.ingest.IngestDelta { pkgs: pkgs.clone(), ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = try {
+        blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names.clone(), mut registry, mut sites)?
+    } catch {
+        blood.drive.ImportFault.Rejected(fs) => {
+            if fs.len() != 0 && fs[0].diags.len() != 0 { fail blood.Rejected { diags: fs[0].diags.clone() } }
+            fail blood.Unsupported { site: blood.Site.Whole, feature: blood.Feature.Other }
+        }
+        blood.drive.ImportFault.Duplicate(_) => fail blood.Rejected { diags: [] }
+        _ => fail blood.eval.Gap { what: "k2 import" }
+    }
+    let _ = try { blood.query.ingest_k2(mut owner, move edits)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 ingest" }
+    }
+    let catalog = try { owner.admit_catalog()? } catch {
+        _ => fail blood.eval.Gap { what: "k2 catalog" }
+    }
+    let by_name = Map.new<str, blood_core.DefId>()
+    let by_id = Map.new<blood_core.DefId, str>()
+    for entry in catalog {
+        let raw = blood.declared_join(entry.name.ns.clone(), entry.name.label.clone())
+        let full = blood.ingest.vis_label(raw)
+        by_name.insert(full.clone(), entry.id)
+        by_id.insert(entry.id, full)
+    }
+    let entry_id = by_name.get_cloned(entry_name) ?? fail NotFound {}
+    let prod = blood.query.member_product(entry_id, .Link)
+    let target0 = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }
+    let target = blood.drive.qv2_runtime(mut owner, registry, target0)
+    let req = blood.drive.evidence_request()
+    req.cache_dir = "/cache"
+    req.scope = .Roots([prod])
+    req.index = .Selection
+    req.workers = 1
+    req.mode = .Cold
+    req.copy_answers = true
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(target.clone()))
+    for meta in pkgs {
+        if names.get_cloned(meta.id) is .Some(pname) {
+            if meta.trust is .Std && !req.durable.contains(pname) { req.durable.push(pname.clone()) }
+            req.parameters.insert(blood.query.pkg_meta_key(pname), blood_core.packed(meta))
+        }
+    }
+    let cs = try { blood.query.QuerySession.check(move owner, req)? } catch {
+        _ => fail blood.eval.Gap { what: "k2 check" }
+    }
+    defer cs.close()
+    if !cs.is_clean() {
+        let first_fault: Option<blood.drive_core.Fault> = .None
+        for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+            if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(f) {
+                if first_fault is .None {
+                    let item = by_id.get_cloned(issue.member) ?? blood.ingest.vis_label(f.item)
+                    first_fault = .Some(blood.drive_core.Fault { stage: f.stage, item, why: f.why })
+                }
+            }
+        }
+        if first_fault is .Some(fault) { fail blood.drive.CloseFault.Check { fault } }
+        fail blood.eval.Gap { what: "k2 check refused" }
+    }
+    let link = try { cs.selected_link(prod)? } catch { _ => fail blood.eval.Gap { what: "k2 link" } }
+    let k2 = try { blood.drive.k2_close_inputs(mut cs, req, prod)? } catch { _ => fail blood.eval.Gap { what: "k2 close inputs" } }
+    let closed = check_k2_close(mut k2.answers, link)?
+    blood.drive.link_test_main(closed)?
+}
+
+priv fn tf_run(files: Vec<(str, str)>, entry: str) -> u64 fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap, blood.eval.Trap } {
+    let m = provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            tf_k2_link_multi_in(files, entry)?
+        }
+    }
+    let heap = blood.eval.heap_new()
+    let val = blood.eval.run(m, m.entry, [], mut heap, blood.eval.Budget { max_steps: 400000 })?
+    blood.eval.eval_bits(val)?
+}
+
+priv fn tf_diag_code(files: Vec<(str, str)>, entry: str) -> str fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.eval.Gap, blood.eval.Trap } {
+    try {
+        let v = tf_run(files, entry)?
+        "ok:$v"
+    } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            blood.drive.Why.Rejected { diags } => if diags.len() > 0 { "rej:${blood.code_name(diags[0].code)}" } else { "rej:empty" }
+            blood.drive.Why.Unsupported { gap } => "unsup:${blood.feature_name(gap.feature)}"
+            _ => "fault"
+        }
+        blood.Rejected { diags } => if diags.len() > 0 { "rej:${blood.code_name(diags[0].code)}" } else { "rej:empty" }
+        _ => ?
+    }
+}
+
+priv fn tf_first_word(diags: Vec<blood.Diag>) -> str {
+    if diags.len() > 0 && diags[0].args.len() > 0 {
+        match diags[0].args[0] {
+            blood.DiagArg.Word { text } => text.clone()
+            _ => "rej:${blood.code_name(diags[0].code)}"
+        }
+    } else if diags.len() > 0 {
+        "rej:${blood.code_name(diags[0].code)}"
+    } else { "rej:empty" }
+}
+
+priv fn tf_diag_word(files: Vec<(str, str)>, entry: str) -> str fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.eval.Gap, blood.eval.Trap } {
+    try {
+        let v = tf_run(files, entry)?
+        "ok:$v"
+    } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            blood.drive.Why.Rejected { diags } => tf_first_word(diags)
+            blood.drive.Why.Unsupported { gap } => "unsup:${blood.feature_name(gap.feature)}"
+            _ => "fault"
+        }
+        blood.Rejected { diags } => tf_first_word(diags)
+        _ => ?
+    }
+}
+
+test "tagged format e2e: zero-hole, heterogeneous values, empty chunks, block dedent, UTF-8, and $$ across modules" {
+    let h0 = tf_hash_chunks(["SELECT 1"])
+    let h_het = tf_hash_chunks(["WHERE a = ", " AND b = ", " AND c = ", ""])
+    let h_adj = tf_hash_chunks(["", "", ""])
+    let h_lead = tf_hash_chunks(["", ""])
+    let h_trail = tf_hash_chunks(["x", ""])
+    let h_blk = tf_hash_chunks(["café $$5 ", "\nend"])
+    let h_inner = tf_hash_chunks(["inner ", ""])
+    let h_outer = tf_hash_chunks(["outer ", " end"])
+
+    let app = """
+namespace app;
+
+pub fn entry() -> u64 {
+    // 0-hole cross-module call (`tf` lives in `src/tf.blood`).
+    let s0 = tf"SELECT 1"
+    if s0.holes != 0u64 || s0.static_bytes != 8u64 || s0.lit_count != 1u64 || s0.val_count != 0u64 || s0.lit_hash != ${h0}u64 { return 1u64 }
+
+    // Heterogeneous types (str, i64, bool) with zero boxing.
+    let name = "ab"
+    let count: i64 = 42
+    let flag = true
+    let sh = tf"WHERE a = $$name AND b = $$count AND c = $$flag"
+    if sh.holes != 3u64 || sh.static_bytes != 28u64 || sh.lit_count != 4u64 || sh.val_count != 3u64 || sh.lit_hash != ${h_het}u64 { return 2u64 }
+    let want_name = ((102u64 * 31u64 + 97u64) * 31u64 + 98u64)
+    let want_acc = (((13u64 * 37u64 + want_name) * 37u64 + 242u64) * 37u64 + 301u64)
+    if sh.val_acc != want_acc { return 3u64 }
+
+    // Adjacent holes emit all 3 empty chunks `["", "", ""]`.
+    let a: i64 = 1
+    let b: i64 = 2
+    let sa = tf"$$a$$b"
+    if sa.holes != 2u64 || sa.static_bytes != 0u64 || sa.lit_count != 3u64 || sa.lit_hash != ${h_adj}u64 { return 4u64 }
+
+    // Leading / trailing holes.
+    let sl = tf"$$a"
+    if sl.holes != 1u64 || sl.lit_count != 2u64 || sl.lit_hash != ${h_lead}u64 { return 5u64 }
+    let st = tf"x$$a"
+    if st.holes != 1u64 || st.static_bytes != 1u64 || st.lit_count != 2u64 || st.lit_hash != ${h_trail}u64 { return 6u64 }
+    let ax: i64 = 9
+    let sax = tf"$$ax"
+    if sax.holes != 1u64 || sax.lit_count != 2u64 || sax.val_acc != (13u64 * 37u64 + 209u64) { return 7u64 }
+
+    // Block string dedent + UTF-8 multibyte ("café" = 5 bytes) + `$$` escape (9 + 4 = 13 bytes).
+    let sb = tf\"\"\"
+        café $$$$5 $$a
+        end
+        \"\"\"
+    if sb.holes != 1u64 || sb.static_bytes != 13u64 || sb.lit_count != 2u64 || sb.lit_hash != ${h_blk}u64 { return 8u64 }
+
+    // Nested tagged strings (zero temp-name collision).
+    let sn = tf"outer $${tf"inner $$a"} end"
+    if sn.holes != 1u64 || sn.lit_hash != ${h_outer}u64 || sn.val_acc != (13u64 * 37u64 + 400u64 + ${h_inner}u64) { return 9u64 }
+
+    0u64
+}
+"""
+    assert tf_run([("tf.blood", TF_BUILDER), ("app.blood", app)], "app.entry")? == 0u64
+}
+
+test "tagged format e2e: dotted namespace tag, struct/type tag, and error propagation inside holes" {
+    let tags = """
+namespace ns.sub;
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> tf.Builder { tf.make_builder(holes, static_bytes) }
+
+namespace ns;
+pub struct MyTag {}
+@interpolator
+pub fn MyTag.begin(holes: u64, static_bytes: u64) -> tf.Builder { tf.make_builder(holes, static_bytes) }
+"""
+    let app = """
+namespace app;
+
+pub struct Boom {}
+fn may_fail(bad: bool) -> i64 fails { Boom } {
+    if bad { fail Boom {} } else { 7 }
+}
+
+pub struct LocalTag {}
+@interpolator
+pub fn LocalTag.begin(holes: u64, static_bytes: u64) -> tf.Builder { tf.make_builder(holes, static_bytes) }
+
+fn run_ok(bad: bool) -> u64 fails { Boom } {
+    let x = 5i64
+    let a = ns.sub"hi $$x"
+    let b = LocalTag"hi $$x"
+    let c = ns.MyTag"v=$${may_fail(bad)?}"
+    if a.holes != 1u64 || a.static_bytes != 3u64 { return 1u64 }
+    if b.holes != 1u64 || b.static_bytes != 3u64 { return 2u64 }
+    if c.holes != 1u64 || c.static_bytes != 2u64 || c.val_acc != (13u64 * 37u64 + 207u64) { return 3u64 }
+    0u64
+}
+
+pub fn entry() -> u64 {
+    let r0 = run_ok(false) catch { Boom {} => 99u64 }
+    if r0 != 0u64 { return r0 }
+    let r1 = run_ok(true) catch { Boom {} => 42u64 }
+    if r1 != 42u64 { return 4u64 }
+    0u64
+}
+"""
+    assert tf_run([("tf.blood", TF_BUILDER), ("tags.blood", tags), ("app.blood", app)], "app.entry")? == 0u64
+}
+
+test "tagged format e2e: missing @interpolator is refused cleanly across files and on SelfRef" {
+    let timer = """
+namespace timer;
+pub fn begin(holes: u64, static_bytes: u64) -> tf.Builder { tf.make_builder(holes, static_bytes) }
+"""
+    let app = """
+namespace app;
+pub fn entry() -> u64 {
+    let _ = timer"tick"
+    0u64
+}
+"""
+    let msg = tf_diag_word([("tf.blood", TF_BUILDER), ("timer.blood", timer), ("app.blood", app)], "app.entry")?
+    assert msg.contains("`timer` is not a string interpolator") && msg.contains("`timer.begin` is missing `@interpolator`")
+
+    // SelfRef inside a non-`@interpolator` `begin` is also refused.
+    let self_bad = """
+namespace bad;
+pub fn begin(holes: u64, static_bytes: u64) -> tf.Builder {
+    if holes == 0u64 { tf.make_builder(holes, static_bytes) } else {
+        let _ = bad"base"
+        tf.make_builder(holes, static_bytes)
+    }
+}
+pub fn entry() -> u64 { let _ = begin(0u64, 0u64); 0u64 }
+"""
+    let msg2 = tf_diag_word([("tf.blood", TF_BUILDER), ("bad.blood", self_bad)], "bad.entry")?
+    assert msg2.contains("`bad` is not a string interpolator") && msg2.contains("`bad.begin` is missing `@interpolator`")
+
+    // SelfRef inside an `@interpolator` `begin` is accepted and executes.
+    let self_ok = """
+namespace good;
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> tf.Builder {
+    if holes == 0u64 { tf.make_builder(holes, static_bytes) } else {
+        let _ = good"base"
+        tf.make_builder(holes, static_bytes)
+    }
+}
+pub fn entry() -> u64 {
+    let x: i64 = 3
+    let s = good"$$x"
+    if s.holes == 1u64 && s.val_count == 1u64 { 0u64 } else { 1u64 }
+}
+"""
+    assert tf_diag_word([("tf.blood", TF_BUILDER), ("good.blood", self_ok)], "good.entry")? == "ok:0"
+}
+
+/// Recording interpolator whose finish fails `BadTag` when any literal chunk contains `!`.
+priv const FTF_BUILDER: str = """
+namespace ftf;
+
+pub struct BadTag {}
+
+pub struct Builder {
+    bad: bool,
+    acc: u64,
+}
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Builder {
+    let _ = static_bytes
+    Builder { bad: false, acc: holes }
+}
+
+@overflow(wrap)
+pub fn Builder.lit(mut b: Builder, chunk: str) {
+    let i: u64 = 0u64
+    while i < chunk.len {
+        let c = chunk.byte(i).to_u64()
+        if c == 33u64 { b.bad = true }
+        b.acc = b.acc * 31u64 + c
+        i += 1u64
+    }
+    b.acc = b.acc * 131u64 + 255u64
+}
+
+@overflow(wrap)
+pub fn Builder.val(mut b: Builder, x: u64) {
+    b.acc = b.acc * 7u64 + x
+}
+
+pub fn Builder.finish(move b: Builder) -> u64 fails { BadTag } {
+    if b.bad { fail BadTag {} }
+    b.acc
+}
+"""
+
+test "tagged format e2e: ? / try / ?? push failure wrapping onto finish (b1499)" {
+    let app = """
+namespace app;
+
+struct Boom {}
+
+fn boom(k: u64) -> u64 fails { Boom } {
+    if k == 0u64 { fail Boom {} }
+    7u64
+}
+
+fn prop_ok(x: u64) -> u64 fails { ftf.BadTag } {
+    ftf"ok $$x"?
+}
+
+fn prop_bad(x: u64) -> u64 fails { ftf.BadTag } {
+    ftf"ok! $$x"?
+}
+
+fn wrapped_ok(x: u64) -> Result<u64, ftf.BadTag> {
+    try ftf"ok $$x"
+}
+
+fn wrapped_bad(x: u64) -> Result<u64, ftf.BadTag> {
+    try ftf"ok! $$x"
+}
+
+fn with_def(good: bool, fallback: u64) -> u64 {
+    if good { ftf"ok" ?? fallback } else { ftf"bad!" ?? fallback }
+}
+
+fn hole_try(k: u64) -> u64 fails { Boom } {
+    let r: Result<u64, ftf.BadTag> = try ftf"$${boom(k)?}"
+    match r {
+        Result.Ok { value } => value,
+        Result.Err { error } => match error { ftf.BadTag {} => 88u64 },
+    }
+}
+
+fn braced_ok(x: u64) -> Result<u64, ftf.BadTag> {
+    try { ftf"ok $$x"? }
+}
+
+fn braced_bad(x: u64) -> Result<u64, ftf.BadTag> {
+    try { ftf"ok! $$x"? }
+}
+
+pub fn entry() -> u64 {
+    let a = try { prop_ok(5u64)? } catch { ftf.BadTag {} => 0u64 }
+    if a == 0u64 { return 1u64 }
+    let b = try { prop_bad(5u64)? } catch { ftf.BadTag {} => 77u64 }
+    if b != 77u64 { return 2u64 }
+
+    let ok_val = match wrapped_ok(5u64) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => 0u64,
+    }
+    if ok_val == 0u64 { return 3u64 }
+    let err_val = match wrapped_bad(5u64) {
+        Result.Ok { .. } => 0u64,
+        Result.Err { error } => match error { ftf.BadTag {} => 55u64 },
+    }
+    if err_val != 55u64 { return 4u64 }
+
+    let d_fail = with_def(false, 123456u64)
+    if d_fail != 123456u64 { return 5u64 }
+    let d_ok = with_def(true, 123456u64)
+    if d_ok == 123456u64 { return 6u64 }
+
+    let h_ok = try { hole_try(1u64)? } catch { Boom {} => 0u64 }
+    if h_ok == 0u64 || h_ok == 88u64 { return 7u64 }
+    let h_boom = try { hole_try(0u64)? } catch { Boom {} => 44u64 }
+    if h_boom != 44u64 { return 8u64 }
+
+    let br_ok = match braced_ok(5u64) {
+        Result.Ok { value } => value,
+        Result.Err { .. } => 0u64,
+    }
+    if br_ok == 0u64 { return 9u64 }
+    let br_err = match braced_bad(5u64) {
+        Result.Ok { .. } => 0u64,
+        Result.Err { error } => match error { ftf.BadTag {} => 66u64 },
+    }
+    if br_err != 66u64 { return 10u64 }
+
+    let db_fail = ftf"bad!" ?? { let y = 900u64; y + 1u64 }
+    if db_fail != 901u64 { return 11u64 }
+    let db_ok = ftf"ok" ?? { let y = 900u64; y + 1u64 }
+    if db_ok == 901u64 { return 12u64 }
+
+    let ch1 = ftf"a!" ?? ftf"b!" ?? 321u64
+    if ch1 != 321u64 { return 13u64 }
+    let ch2 = ftf"a!" ?? ftf"ok" ?? 321u64
+    if ch2 == 321u64 { return 14u64 }
+
+    let opt = Option<u64>.Some { value: 42u64 }
+    let mb = ftf"bad!" ?? (match opt { Option.Some { value: v } => v, Option.None => 0u64 })
+    if mb != 42u64 { return 15u64 }
+
+    let br_hole: Result<u64, Boom> = try { ftf"$${boom(0u64)?}" ?? 0u64 }
+    let br_hole_err = match br_hole {
+        Result.Ok { .. } => 0u64,
+        Result.Err { error } => match error { Boom {} => 18u64 },
+    }
+    if br_hole_err != 18u64 { return 16u64 }
+
+    0u64
+}
+"""
+    assert tf_run([("ftf.blood", FTF_BUILDER), ("app.blood", app)], "app.entry")? == 0u64
+}
+
+test "tagged format e2e: unhandled finish and hole failures, braced try, and infallible try are rejected (b1499)" {
+    let hole_no_q = """
+namespace app;
+struct Boom {}
+fn boom(k: u64) -> u64 fails { Boom } {
+    if k == 0u64 { fail Boom {} }
+    7u64
+}
+fn bad(k: u64) -> u64 fails { ftf.BadTag } {
+    ftf"$${boom(k)}"?
+}
+pub fn entry() -> u64 {
+    try { bad(1u64)? } catch { ftf.BadTag {} => 0u64 }
+}
+"""
+    assert tf_diag_code([("ftf.blood", FTF_BUILDER), ("app.blood", hole_no_q)], "app.entry")? == "rej:unhandled_failure"
+
+    let bare = """
+namespace app;
+fn bad(x: u64) -> u64 {
+    let _ = ftf"ok $$x"
+    0u64
+}
+pub fn entry() -> u64 { bad(1u64) }
+"""
+    assert tf_diag_code([("ftf.blood", FTF_BUILDER), ("app.blood", bare)], "app.entry")? == "rej:unhandled_failure"
+
+    let braced = """
+namespace app;
+pub fn bad() -> Result<u64, ftf.BadTag> {
+    try { ftf"ok" }
+}
+pub fn entry() -> u64 { let _ = bad(); 0u64 }
+"""
+    assert tf_diag_code([("ftf.blood", FTF_BUILDER), ("app.blood", braced)], "app.entry")? == "rej:unhandled_failure"
+
+    let infallible = """
+namespace app;
+pub fn bad() -> Result<tf.Summary, ftf.BadTag> {
+    try tf"ok"
+}
+pub fn entry() -> u64 { let _ = bad(); 0u64 }
+"""
+    assert tf_diag_code([("tf.blood", TF_BUILDER), ("ftf.blood", FTF_BUILDER), ("app.blood", infallible.clone())], "app.entry")? == "rej:type_mismatch"
+    let msg = tf_diag_word([("tf.blood", TF_BUILDER), ("ftf.blood", FTF_BUILDER), ("app.blood", infallible)], "app.entry")?
+    assert msg == "this call does not fail: drop the `try`"
+
+    let try_word = "the operand of `try` is a call or a `{ ... }` block — write `try { ... }` to catch failures inside an expression"
+    let braceless = [
+        """
+namespace app;
+fn bad() -> u64 {
+    let _ = try ftf"bad!"?
+    0u64
+}
+pub fn entry() -> u64 { bad() }
+""",
+        """
+namespace app;
+struct Boom {}
+fn boom(k: u64) -> u64 fails { Boom } {
+    if k == 0u64 { fail Boom {} }
+    7u64
+}
+fn bad(k: u64) -> u64 fails { Boom } {
+    let _ = try (ftf"$${boom(k)?}" ?? 0u64)
+    0u64
+}
+pub fn entry() -> u64 {
+    let _ = try { bad(1u64)? } catch { Boom {} => 0u64 }
+    0u64
+}
+""",
+        """
+namespace app;
+fn bad() -> u64 {
+    let _ = try (try ftf"bad!")
+    0u64
+}
+pub fn entry() -> u64 { bad() }
+""",
+        """
+namespace app;
+fn bad() -> u64 {
+    let _ = try [ftf"bad!"? for _ in [1u64]]
+    0u64
+}
+pub fn entry() -> u64 { bad() }
+""",
+    ]
+    for src in braceless {
+        assert tf_diag_code([("ftf.blood", FTF_BUILDER), ("app.blood", src.clone())], "app.entry")? == "rej:type_mismatch"
+        assert tf_diag_word([("ftf.blood", FTF_BUILDER), ("app.blood", src.clone())], "app.entry")? == try_word
+    }
+}
+
+/// Multi-error interpolator: `!` fails `ErrA` and `@` fails `ErrB`.
+priv const MTF_BUILDER: str = """
+namespace mtf;
+
+pub struct ErrA {}
+pub struct ErrB {}
+
+pub struct Builder {
+    bad: u64,
+    acc: u64,
+}
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Builder {
+    let _ = static_bytes
+    Builder { bad: 0u64, acc: holes }
+}
+
+@overflow(wrap)
+pub fn Builder.lit(mut b: Builder, chunk: str) {
+    let i: u64 = 0u64
+    while i < chunk.len {
+        let c = chunk.byte(i).to_u64()
+        if c == 33u64 { b.bad = 1u64 }
+        if c == 64u64 { b.bad = 2u64 }
+        b.acc = b.acc * 31u64 + c
+        i += 1u64
+    }
+    b.acc = b.acc * 131u64 + 255u64
+}
+
+@overflow(wrap)
+pub fn Builder.val(mut b: Builder, x: u64) {
+    b.acc = b.acc * 7u64 + x
+}
+
+pub fn Builder.finish(move b: Builder) -> u64 fails { ErrA, ErrB } {
+    if b.bad == 1u64 { fail ErrA {} }
+    if b.bad == 2u64 { fail ErrB {} }
+    b.acc
+}
+"""
+
+/// Infallible interpolator whose finish never fails.
+priv const ITF_BUILDER: str = """
+namespace itf;
+
+pub struct Builder { acc: u64 }
+
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> Builder {
+    let _ = static_bytes
+    Builder { acc: holes }
+}
+
+@overflow(wrap)
+pub fn Builder.lit(mut b: Builder, chunk: str) {
+    let i: u64 = 0u64
+    while i < chunk.len {
+        b.acc = b.acc * 31u64 + chunk.byte(i).to_u64()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn Builder.val(mut b: Builder, x: u64) { b.acc = b.acc * 7u64 + x }
+
+pub fn Builder.finish(move b: Builder) -> u64 { b.acc }
+"""
+
+test "tagged format e2e: multi-error (try tag...).ok() lowers directly to Option (b1499)" {
+    let app = """
+namespace app;
+
+fn unwrap_opt(x: Option<u64>, fallback: u64) -> u64 {
+    match x {
+        Option.Some { value } => value,
+        Option.None => fallback,
+    }
+}
+
+pub fn entry() -> u64 {
+    let ok_ann: Option<u64> = (try mtf"ok").ok()
+    let ok_inf = (try mtf"ok").ok()
+    let a_ann: Option<u64> = (try mtf"a!").ok()
+    let a_inf = (try mtf"a!").ok()
+    let b_ann: Option<u64> = (try mtf"b@").ok()
+    let b_inf = (try mtf"b@").ok()
+    let v = unwrap_opt(ok_ann, 0u64)
+    if v == 0u64 || v != unwrap_opt(ok_inf, 0u64) { return 1u64 }
+    if unwrap_opt(a_ann, 41u64) != 41u64 || unwrap_opt(a_inf, 42u64) != 42u64 { return 2u64 }
+    if unwrap_opt(b_ann, 51u64) != 51u64 || unwrap_opt(b_inf, 52u64) != 52u64 { return 3u64 }
+    0u64
+}
+"""
+    assert tf_run([("mtf.blood", MTF_BUILDER), ("app.blood", app)], "app.entry")? == 0u64
+
+    // No Option, Some or None anywhere in this source: ensure_option_slot must expose std.Option.
+    let bare = """
+namespace bare;
+
+pub fn entry() -> u64 {
+    let v0 = ((try mtf"ok").ok() ?? 0u64)
+    let v1 = ((try mtf"a!").ok() ?? 7u64)
+    let v2 = ((try mtf"b@").ok() ?? 9u64)
+    if v0 == 0u64 || v1 != 7u64 || v2 != 9u64 { return 1u64 }
+    let n1 = ((try mtf"x$${(try mtf"ok").ok() ?? 0u64}").ok() ?? 0u64)
+    let n2 = ((try mtf"x$${(try mtf"a!").ok() ?? 5u64}").ok() ?? 0u64)
+    if n1 == 0u64 || n2 == 0u64 || n1 == n2 { return 2u64 }
+    0u64
+}
+"""
+    assert tf_run([("mtf.blood", MTF_BUILDER), ("bare.blood", bare)], "bare.entry")? == 0u64
+
+    let mix = """
+namespace app;
+
+pub struct Boom {}
+
+fn boom(k: u64) -> u64 fails { Boom } {
+    if k == 0u64 { fail Boom {} }
+    7u64
+}
+
+fn hole_esc(k: u64) -> Option<u64> fails { Boom } {
+    (try mtf"$${boom(k)?}").ok()
+}
+
+fn unwrap(x: Option<u64>, fallback: u64) -> u64 {
+    match x {
+        Option.Some { value } => value,
+        Option.None => fallback,
+    }
+}
+
+pub fn entry() -> u64 {
+    let s_ok: Option<u64> = (try ftf"ok").ok()
+    let s_bad = (try ftf"bad!").ok()
+    if unwrap(s_ok, 0u64) == 0u64 { return 1u64 }
+    if unwrap(s_bad, 71u64) != 71u64 { return 2u64 }
+
+    let d_ok: Option<u64> = try mtf"ok"
+    let d_err: Option<u64> = try mtf"a!"
+    if unwrap(d_ok, 0u64) == 0u64 { return 3u64 }
+    if unwrap(d_err, 81u64) != 81u64 { return 4u64 }
+
+    let h_ok = match (try { hole_esc(1u64)? } catch { Boom {} => Option<u64>.None }) {
+        Option.Some { value } => value,
+        Option.None => 0u64,
+    }
+    if h_ok == 0u64 { return 5u64 }
+    let h_esc = match (try { hole_esc(0u64)? } catch { Boom {} => Option<u64>.None }) {
+        Option.Some { .. } => 0u64,
+        Option.None => 1u64,
+    }
+    if h_esc != 1u64 { return 6u64 }
+    0u64
+}
+"""
+    assert tf_run([("mtf.blood", MTF_BUILDER), ("ftf.blood", FTF_BUILDER), ("app.blood", mix)], "app.entry")? == 0u64
+
+    let infallible = """
+namespace app;
+pub fn entry() -> u64 {
+    let x = (try itf"ok").ok() ?? 0u64
+    x
+}
+"""
+    assert tf_diag_code([("itf.blood", ITF_BUILDER), ("app.blood", infallible.clone())], "app.entry")? == "rej:type_mismatch"
+    let msg = tf_diag_word([("itf.blood", ITF_BUILDER), ("app.blood", infallible)], "app.entry")?
+    assert msg == "this call does not fail: drop the `try`"
+}
+
+test "tagged format e2e: braceless try before catch explains that try wrapped the failure" {
+    let bad = """
+namespace app
+pub fn entry() -> u64 {
+    loop {
+        try ftf"ok" catch { _ => break }
+        break
+    }
+    0
+}
+"""
+    let files: Vec<(str, str)> = [("ftf.blood", FTF_BUILDER), ("app.blood", bad)]
+    assert tf_diag_code(files, "app.entry")? == "rej:unreachable_catch_arm"
+    let want = "the inner `try` already turns its failure into a value, "
+    want.push("so no failure reaches this `catch`: write `try { ..? } catch { .. }` ")
+    want.push("to catch it, or keep `try ..` alone")
+    assert tf_diag_word(files, "app.entry")? == want
+
+    let good = """
+namespace app
+pub fn entry() -> u64 {
+    loop {
+        let _ = try { ftf"bad!"? } catch { _ => break }
+        return 1
+    }
+    0
+}
+"""
+    assert tf_run([("ftf.blood", FTF_BUILDER), ("app.blood", good)], "app.entry")? == 0
+}
+
+test "tagged format e2e: postfix catch wraps fallible finish and rejects infallible tags" {
+    let hdr = """
+namespace app
+pub struct Boom {}
+pub fn boom(k: u64) -> u64 fails { Boom } { if k == 0 { fail Boom {} } else { 7 } }
+"""
+    let ok_app = """
+${hdr}
+pub fn entry() -> u64 {
+    let ok = ftf"ok" catch { ftf.BadTag {} => 0 }
+    if ok == 0 || ok != (ftf"ok" ?? 0) { return 1 }
+    if (ftf"bad!" catch { ftf.BadTag {} => 42 }) != 42 { return 2 }
+    if (ftf"ok $${boom(0)?}" catch { ftf.BadTag {} => 1, Boom {} => 45 }) != 45 { return 3 }
+    let hole_ok = ftf"ok $${boom(1)?}" catch { ftf.BadTag {} => 1, Boom {} => 45 }
+    let hole_want = try { ftf"ok $${boom(1)?}"? } catch { ftf.BadTag {} => 0, Boom {} => 0 }
+    if hole_ok == 0 || hole_ok != hole_want { return 4 }
+    if (ftf"bad! $${boom(1)?}" catch { ftf.BadTag {} => 46, Boom {} => 45 }) != 46 { return 5 }
+    if (ftf"a!" ?? ftf"b!" catch { ftf.BadTag {} => 48 }) != 48 { return 6 }
+    if (ftf"a!" ?? ftf"ok" catch { ftf.BadTag {} => 48 }) != ok { return 7 }
+    if (try { itf"ok $${boom(0)?}" } catch { Boom {} => 50 }) != 50 { return 8 }
+    0
+}
+"""
+    assert tf_run([("ftf.blood", FTF_BUILDER), ("itf.blood", ITF_BUILDER), ("app.blood", ok_app)], "app.entry")? == 0
+
+    for body in [
+        "itf\"ok\" catch { Boom {} => 0 }",
+        "itf\"ok $${boom(0)?}\" catch { Boom {} => 0 }",
+    ] {
+        let files: Vec<(str, str)> = [("itf.blood", ITF_BUILDER), ("app.blood", "${hdr}\npub fn entry() -> u64 { $body }\n")]
+        assert tf_diag_code(files, "app.entry")? == "rej:type_mismatch"
+        assert tf_diag_word(files, "app.entry")?.contains("drop the `?` or `catch`")
+    }
+
+    for (body, callee) in [
+        ("ftf\"ok $${boom(0)}\" catch { ftf.BadTag {} => 1, Boom {} => 2 }", "app.boom"),
+        ("try { ftf\"bad!\" } catch { ftf.BadTag {} => 0 }", "ftf.Builder.finish"),
+    ] {
+        let files: Vec<(str, str)> = [("ftf.blood", FTF_BUILDER), ("app.blood", "${hdr}\npub fn entry() -> u64 { $body }\n")]
+        let (item, code, msg) = try {
+            ("", "ok:${tf_run(files, "app.entry")?}", "")
+        } catch {
+            blood.drive.CloseFault.Check { fault } => {
+                let why_code = match fault.why {
+                    .Rejected { diags } if diags.len() > 0 => "rej:${blood.code_name(diags[0].code)}"
+                    _ => "fault"
+                }
+                let rendered = blood.drive_core.render_why_human(fault.why)
+                (fault.item.clone(), why_code, rendered)
+            }
+            _ => ?
+        }
+        assert item == "app.entry"
+        assert code == "rej:unhandled_failure"
+        assert msg.contains(callee)
+    }
+}

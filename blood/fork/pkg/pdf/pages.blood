@@ -1,0 +1,341 @@
+/// Recursive `/Pages` tree traversal with cycle guard, inherited attribute tracking,
+/// fast page-count query, and 1-based page range spec parsing.
+namespace pdf
+
+@derive(Copy, Eq, Show)
+pub struct PageInfo {
+    pub obj_num: u32,
+    pub gen: u16,
+    pub has_mediabox: bool,
+    pub has_cropbox: bool,
+    pub has_resources: bool,
+    pub has_rotate: bool,
+    pub inh_mediabox: Option<ObjId>,
+    pub inh_cropbox: Option<ObjId>,
+    pub inh_resources: Option<ObjId>,
+    pub inh_rotate: Option<i64>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct InheritedAttrs {
+    priv mediabox: Option<ObjId>,
+    priv cropbox: Option<ObjId>,
+    priv resources: Option<ObjId>,
+    priv rotate: Option<i64>,
+}
+
+pub fn quick_page_count(data: [u8], mut doc: Doc) -> u64 fails { Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    if !xref_gen_matches(doc, root_num, root_gen) {
+        fail .ObjectNotFound { obj_num: root_num.to_u64() }
+    }
+    let root_id = get_obj(data, mut doc, root_num)?
+    let os = doc.objstm_pool.view_of()
+    if dict_get(data, doc.arena, os, root_id, "Type") is .Some(tid) {
+        if !obj_is_name(data, doc.arena, os, tid, "Catalog") {
+            fail .InvalidPageTree { msg: "/Root is not a /Catalog" }
+        }
+    } else {
+        fail .InvalidPageTree { msg: "/Root missing /Type" }
+    }
+    let .Some(pages_ref_id) = dict_get(data, doc.arena, os, root_id, "Pages") else {
+        fail .InvalidPageTree { msg: "/Catalog missing /Pages" }
+    }
+    let .Ref { num: pages_num, gen: pages_gen } = arena_get(doc.arena, pages_ref_id) else {
+        fail .InvalidPageTree { msg: "/Pages must be an indirect reference" }
+    }
+    if pages_num == root_num {
+        fail .CycleDetected { obj_num: root_num.to_u64() }
+    }
+    let pages_idx = pages_num.to_u64()
+    if pages_idx >= doc.xref.len() {
+        fail .ObjectNotFound { obj_num: pages_idx }
+    }
+    if !xref_gen_matches(doc, pages_num, pages_gen) {
+        fail .ObjectNotFound { obj_num: pages_idx }
+    }
+    let pages_id = get_obj(data, mut doc, pages_num)?
+    let os2 = doc.objstm_pool.view_of()
+    if dict_get(data, doc.arena, os2, pages_id, "Type") is .Some(ptid) {
+        if !obj_is_name(data, doc.arena, os2, ptid, "Pages") {
+            fail .InvalidPageTree { msg: "/Pages root is not /Type /Pages" }
+        }
+    } else {
+        fail .InvalidPageTree { msg: "/Pages root missing /Type" }
+    }
+    let .Some(cnt_id) = dict_get(data, doc.arena, os2, pages_id, "Count") else {
+        fail .InvalidPageTree { msg: "/Pages root missing /Count" }
+    }
+    let cnt_res = resolve_obj(data, mut doc, cnt_id)?
+    match arena_get(doc.arena, cnt_res) {
+        .Int(v) => if v >= 0 && v.to_u64() <= MAX_PAGES { v.to_u64() } else { fail .InvalidPageTree { msg: "/Pages /Count is invalid" } },
+        _ => fail .InvalidPageTree { msg: "/Pages /Count is invalid" },
+    }
+}
+
+pub fn collect_pages(data: [u8], mut doc: Doc) -> Vec<PageInfo> fails { Error } {
+    collect_pages_impl(data, mut doc, false)?
+}
+
+pub fn collect_pages_strict(data: [u8], mut doc: Doc) -> Vec<PageInfo> fails { Error } {
+    collect_pages_impl(data, mut doc, true)?
+}
+
+priv fn collect_pages_impl(data: [u8], mut doc: Doc, check_counts: bool) -> Vec<PageInfo> fails { Error } {
+    let .Some((root_num, root_gen)) = doc.root_ref else {
+        fail .InvalidTrailer
+    }
+    if !xref_gen_matches(doc, root_num, root_gen) {
+        fail .ObjectNotFound { obj_num: root_num.to_u64() }
+    }
+    let root_id = get_obj(data, mut doc, root_num)?
+    let os = doc.objstm_pool.view_of()
+    let .Some(tid) = dict_get(data, doc.arena, os, root_id, "Type") else {
+        fail .InvalidPageTree { msg: "/Root missing /Type" }
+    }
+    if !obj_is_name(data, doc.arena, os, tid, "Catalog") {
+        fail .InvalidPageTree { msg: "/Root is not a /Catalog" }
+    }
+    let .Some(pages_ref_id) = dict_get(data, doc.arena, os, root_id, "Pages") else {
+        fail .InvalidPageTree { msg: "/Catalog missing /Pages" }
+    }
+    let .Ref { num: pages_num, gen: pages_gen } = arena_get(doc.arena, pages_ref_id) else {
+        fail .InvalidPageTree { msg: "/Pages must be an indirect reference" }
+    }
+    let n_xref = doc.xref.len()
+    let visited: Vec<u8> = Vec.filled(n_xref, 0u8)
+    if root_num.to_u64() < n_xref {
+        visited[root_num.to_u64()] = 1
+    }
+    let saved_tree_nodes: Vec<u32> = std.mem.replace<Vec<u32>>(mut doc.tree_nodes, [])
+    errdefer { doc.tree_nodes = move saved_tree_nodes }
+    let out: Vec<PageInfo> = Vec.with_capacity(64)
+    let init = InheritedAttrs { mediabox: .None, cropbox: .None, resources: .None, rotate: .None }
+    let _ = walk_pages_node(data, mut doc, pages_num, pages_gen, init, mut visited, mut out, 0, check_counts)?
+    out
+}
+
+priv fn walk_pages_node(
+    data: [u8],
+    mut doc: Doc,
+    obj_num: u32,
+    gen: u16,
+    inh: InheritedAttrs,
+    mut visited: Vec<u8>,
+    mut out: Vec<PageInfo>,
+    depth: u64,
+    check_counts: bool,
+) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail .DepthLimitExceeded }
+    let idx = obj_num.to_u64()
+    if idx >= visited.len() {
+        fail .ObjectNotFound { obj_num: idx }
+    }
+    if visited[idx] != 0 {
+        fail .CycleDetected { obj_num: idx }
+    }
+    if !xref_gen_matches(doc, obj_num, gen) {
+        fail .ObjectNotFound { obj_num: idx }
+    }
+    visited[idx] = 1
+
+    let nid = get_obj(data, mut doc, obj_num)?
+    let .Dict { start: ds, len: dl } = arena_get(doc.arena, nid) else {
+        fail .InvalidPageTree { msg: "page tree node is not a dictionary" }
+    }
+    let os = doc.objstm_pool.view_of(); let pool = doc.arena.pool.view_of()
+    let dstart = ds.to_u64(); let dlen = dl.to_u64(); let total_e = doc.arena.entries.len()
+    let type_opt: Option<ObjId> = .None; let own_mb: Option<ObjId> = .None; let own_cb: Option<ObjId> = .None
+    let own_res: Option<ObjId> = .None; let own_rot_id: Option<ObjId> = .None
+    let declared_opt: Option<ObjId> = .None; let kids_opt: Option<ObjId> = .None
+    if dstart <= total_e && dlen <= total_e - dstart {
+        let ents = doc.arena.entries.view_of()
+        for ei in 0u64..dlen {
+            let e = ents[dstart + ei]
+            match e.key.len {
+                4u64 => if type_opt is .None && span_eq(data, pool, os, e.key, "Type") { type_opt = .Some(e.val) }
+                    else if kids_opt is .None && span_eq(data, pool, os, e.key, "Kids") { kids_opt = .Some(e.val) },
+                5u64 => if declared_opt is .None && span_eq(data, pool, os, e.key, "Count") { declared_opt = .Some(e.val) },
+                6u64 => if own_rot_id is .None && span_eq(data, pool, os, e.key, "Rotate") { own_rot_id = .Some(e.val) },
+                7u64 => if own_cb is .None && span_eq(data, pool, os, e.key, "CropBox") { own_cb = .Some(e.val) },
+                8u64 => if own_mb is .None && span_eq(data, pool, os, e.key, "MediaBox") { own_mb = .Some(e.val) },
+                9u64 => if own_res is .None && span_eq(data, pool, os, e.key, "Resources") { own_res = .Some(e.val) },
+                _ => {},
+            }
+        }
+    }
+    let .Some(type_id) = type_opt else {
+        fail .InvalidPageTree { msg: "page tree node missing /Type" }
+    }
+    let own_rot: Option<i64> = match own_rot_id {
+        .Some(rid) => {
+            let rres = resolve_obj(data, mut doc, rid)?
+            match arena_get(doc.arena, rres) {
+                .Int(v) => .Some(v),
+                .Null => .None,
+                _ => fail .InvalidPageTree { msg: "invalid /Rotate value" },
+            }
+        },
+        .None => .None,
+    }
+    if own_mb is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_mb = .None } }
+    if own_cb is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_cb = .None } }
+    if own_res is .Some(id) { let r = resolve_obj(data, mut doc, id)?; if arena_get(doc.arena, r) is .Null { own_res = .None } }
+    let os = doc.objstm_pool.view_of()
+
+    if obj_is_name(data, doc.arena, os, type_id, "Page") {
+        if depth == 0 {
+            fail .InvalidPageTree { msg: "/Pages root is not /Type /Pages" }
+        }
+        if out.len() >= MAX_PAGES {
+            fail .LimitExceeded { what: "page count" }
+        }
+        out.push(PageInfo {
+            obj_num,
+            gen,
+            has_mediabox: own_mb is .Some(_),
+            has_cropbox: own_cb is .Some(_),
+            has_resources: own_res is .Some(_),
+            has_rotate: own_rot is .Some(_),
+            inh_mediabox: if own_mb is .Some(_) { own_mb } else { inh.mediabox },
+            inh_cropbox: if own_cb is .Some(_) { own_cb } else { inh.cropbox },
+            inh_resources: if own_res is .Some(_) { own_res } else { inh.resources },
+            inh_rotate: if own_rot is .Some(_) { own_rot } else { inh.rotate },
+        })
+        return 1
+    }
+
+    if !obj_is_name(data, doc.arena, os, type_id, "Pages") {
+        fail .InvalidPageTree { msg: "unexpected /Type in page tree" }
+    }
+    doc.tree_nodes.push(obj_num)
+
+    let next_inh = InheritedAttrs {
+        mediabox: if own_mb is .Some(_) { own_mb } else { inh.mediabox },
+        cropbox: if own_cb is .Some(_) { own_cb } else { inh.cropbox },
+        resources: if own_res is .Some(_) { own_res } else { inh.resources },
+        rotate: if own_rot is .Some(_) { own_rot } else { inh.rotate },
+    }
+    let .Some(kids_id) = kids_opt else {
+        fail .InvalidPageTree { msg: "/Pages node missing /Kids" }
+    }
+    let kids_res = resolve_obj(data, mut doc, kids_id)?
+    let .Array { start, len } = arena_get(doc.arena, kids_res) else {
+        fail .InvalidPageTree { msg: "/Kids is not an array" }
+    }
+    if depth == 0u64 && len > 0u32 {
+        if declared_opt is .Some(did0) {
+            if arena_get(doc.arena, did0) is .Int(cv) && cv > 0i64 {
+                // Cap initial reserve in PageInfo elements (<= 65,536, well under MAX_PAGES and
+                // MAX_PREALLOC / sizeof(PageInfo)); Vec grows geometrically for larger trees.
+                let cap = std.num.min<u64>(MAX_PAGES, std.num.min<u64>(MAX_PREALLOC / 64u64, 65_536u64))
+                let want = std.num.min<u64>(cv.to_u64(), std.num.min<u64>(visited.len(), cap))
+                if want > out.len() { out.reserve(want - out.len()) }
+            }
+        }
+    }
+    let s = start.to_u64()
+    let n = len.to_u64()
+    let total_items = doc.arena.items.len()
+    if s > total_items || n > total_items - s {
+        fail .InvalidPageTree { msg: "/Kids array out of bounds" }
+    }
+    let actual: u64 = 0
+    for i in 0..n {
+        let kid_id = doc.arena.items[s + i]
+        let .Ref { num: knum, gen: kgen } = arena_get(doc.arena, kid_id) else {
+            fail .InvalidPageTree { msg: "/Kids entry is not an indirect reference" }
+        }
+        actual += walk_pages_node(data, mut doc, knum, kgen, next_inh, mut visited, mut out, depth + 1, check_counts)?
+    }
+    if check_counts {
+        let .Some(did) = declared_opt else {
+            fail .InvalidPageTree { msg: "/Pages node missing /Count" }
+        }
+        let dres = resolve_obj(data, mut doc, did)?
+        match arena_get(doc.arena, dres) {
+            .Int(dv) => if dv < 0 || dv.to_u64() != actual { fail .InvalidPageTree { msg: "/Pages /Count does not match actual leaf count" } },
+            _ => fail .InvalidPageTree { msg: "/Pages /Count does not match actual leaf count" },
+        }
+    }
+    actual
+}
+
+/// Parses a 1-based page specification like `1-50`, `1,3,5-10`, `5-`, or `1-z`
+/// into 0-based page indices.
+pub fn parse_page_spec(spec: str, total_pages: u64) -> Vec<u64> fails { Error } {
+    if spec.len() == 0 {
+        fail .InvalidPageRange { msg: "empty page range" }
+    }
+    if total_pages == 0 {
+        fail .InvalidPageRange { msg: "document has 0 pages" }
+    }
+    let bytes = spec
+    let out: Vec<u64> = Vec.with_capacity(64)
+    let p: u64 = 0
+    while p < bytes.len() {
+        let comma = std.bytes.find_byte(bytes, p, bytes.len(), ',')
+        if comma == p {
+            fail .InvalidPageRange { msg: "empty segment in '$spec'" }
+        }
+        let dash = std.bytes.find_byte(bytes, p, comma, '-')
+        if dash >= comma {
+            let one = parse_page_endpoint(bytes, p, comma, total_pages)?
+            if out.len() >= MAX_PAGES { fail .LimitExceeded { what: "selected page count" } }
+            out.push(one - 1)
+        } else {
+            let lo = parse_page_endpoint(bytes, p, dash, total_pages)?
+            let hi = if dash + 1 == comma {
+                total_pages
+            } else {
+                parse_page_endpoint(bytes, dash + 1, comma, total_pages)?
+            }
+            if lo > hi {
+                fail .InvalidPageRange { msg: "reversed range $lo-$hi" }
+            }
+            let count = hi - lo + 1
+            if count > MAX_PAGES || out.len() > MAX_PAGES - count {
+                fail .LimitExceeded { what: "selected page count" }
+            }
+            out.reserve(count)
+            for pg in lo..=hi {
+                out.push(pg - 1)
+            }
+        }
+        if comma >= bytes.len() { break }
+        if comma + 1 == bytes.len() {
+            fail .InvalidPageRange { msg: "trailing comma in '$spec'" }
+        }
+        p = comma + 1
+    }
+    out
+}
+
+priv fn parse_page_endpoint(s: [u8], start: u64, end: u64, total_pages: u64) -> u64 fails { Error } {
+    if start >= end {
+        fail .InvalidPageRange { msg: "missing page number" }
+    }
+    if end - start == 1 && (s[start] == 'z' || s[start] == 'Z') {
+        return total_pages
+    }
+    if end - start == 3 && s[start] == 'e' && s[start + 1] == 'n' && s[start + 2] == 'd' {
+        return total_pages
+    }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = s[i]
+        if b < '0' || b > '9' {
+            fail .InvalidPageRange { msg: "invalid digit in page number" }
+        }
+        if acc > MAX_PAGES {
+            fail .InvalidPageRange { msg: "page number out of range" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > total_pages {
+        fail .InvalidPageRange { msg: "page $acc out of bounds (1..=$total_pages)" }
+    }
+    acc
+}

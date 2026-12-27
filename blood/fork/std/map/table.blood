@@ -1,0 +1,678 @@
+/// Table maintenance for `std.Map` (slot surgery, rebuild, `retain` / `modify`), its `Eq` / `Show`,
+/// and `std.Set`, a `Map<T, ()>` with no values.
+namespace std;
+
+/// The table slot whose entry index is `entry`, probed from `mixed` (that entry's cached
+/// `hash_lo` word, so no key is hashed): removal and `retain` find a slot from the word they
+/// already hold. Triangular probing visits every group within `groups` steps, so a table that
+/// does not hold the entry is corrupt and traps instead of probing forever.
+@inline
+@overflow(wrap)
+priv fn locate_slot<K, V>(m: Map<K, V>, mixed: u32, entry: u32) -> u64 {
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 { return located(NO_ENTRY) }
+    let ilen: u64 = m.idx.len()
+    assert ilen >= (nw << 3)
+    let smask: u64 = ilen - 1
+    let nmask: u64 = nw - 2
+    let m32: u64 = mixed.to_u64()
+    let h2: u8 = swar_h2(m32).to_u8()
+    let found: u64 = loop (g2: u64 = m32 & nmask, step2: u64 = 0) {
+        if step2 >= nw { break NO_ENTRY }
+        let base: u64 = g2 << 3
+        let ms: u32 = ctrl_match16(ctrl_load16(m.ctrl, g2), h2)
+        while ms != 0u32 {
+            let s: u64 = (base + ms.trailing_zeros().to_u64()) & smask
+            if m.idx.get(s) == entry { return s }
+            ms = ms & (ms - 1u32)
+        }
+        let ns2: u64 = step2 + 2
+        continue((g2 + ns2) & nmask, ns2)
+    }
+    located(found)
+}
+
+/// A slot [[locate_slot]] found: the contract traps on its not-found sentinel.
+@inline
+priv fn located(s: u64) -> u64 requires s != NO_ENTRY { s }
+
+/// Points the table slot holding entry `old` (whose cached hash is `mixed`) at `to` instead, so
+/// swap-remove keeps the moved tail entry findable.
+priv fn reseat<K, V>(mut m: Map<K, V>, mixed: u32, old: u32, to: u32) {
+    m.idx.set(locate_slot<K, V>(m, mixed, old), to)
+}
+
+/// Pre-probed emptiness state of a removed slot's aligned 16-slot SIMD group so [[std.Map.remove]]
+/// skips reloading `ctrl` on home-group hits while overflow/shift/retain callers query on demand.
+@derive(Copy)
+priv enum EraseGroup {
+    HasEmpty,
+    Full,
+    Unknown,
+}
+
+/// Marks table slot `s` as empty (`0x80`) when its aligned 16-slot group already contains an
+/// empty byte (refunding `growth_left` only while `TOMB_BIT` is clear, so tombstones cannot stay
+/// pinned forever under churn), or deleted (`0xFE`) otherwise.
+@overflow(wrap)
+priv fn erase_slot_in<K, V>(mut m: Map<K, V>, s: u64, grp: EraseGroup) {
+    let has_empty: bool = match grp {
+        EraseGroup.HasEmpty => true,
+        EraseGroup.Full => false,
+        EraseGroup.Unknown => ctrl_empty16(ctrl_load16(m.ctrl, (s >> 4) << 1)) != 0u32,
+    }
+    let tag: u64 = if has_empty {
+        if (m.growth_left & TOMB_BIT) == 0 { m.growth_left = m.growth_left + 1 }
+        0x80
+    } else {
+        m.growth_left = m.growth_left | TOMB_BIT
+        0xFE
+    }
+    let wi: u64 = s >> 3
+    if wi < m.ctrl.len() {
+        let w: u64 = m.ctrl.get(wi)
+        let sh: u64 = (s & 7) << 3
+        m.ctrl.set(wi, (w & ~(0xFFu64 << sh)) | (tag << sh))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn erase_slot<K, V>(mut m: Map<K, V>, s: u64) {
+    erase_slot_in<K, V>(mut m, s, EraseGroup.Unknown)
+}
+
+/// Drops the entry at `(slot, i)`, moving every later entry up one in place and renumbering every
+/// live slot above `i`, so each remaining entry keeps its place with zero copies.
+priv fn shift_at<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, slot: u64, i: u64) -> V {
+    erase_slot<K, V>(mut m, slot)
+    let n: u64 = m.keys.len()
+    for j in (i + 1)..n {
+        m.keys.swap(j - 1, j)
+        m.values.swap(j - 1, j)
+        m.hash_lo.swap(j - 1, j)
+    }
+    let _ = m.keys.pop()
+    let _ = m.hash_lo.pop()
+    let moved: u64 = n - 1 - i
+    if moved == 1 {
+        reseat<K, V>(mut m, m.hash_lo.get(i), (i + 1).to_u32(), i.to_u32())
+    } else if moved > 1 {
+        let groups: u64 = m.ctrl.len() >> 1
+        let cut: u32 = i.to_u32()
+        for g in 0..groups {
+            let occ: u32 = ctrl_occ16(ctrl_load16(m.ctrl, g << 1))
+            let base: u64 = g << 4
+            while occ != 0u32 {
+                let s: u64 = base + occ.trailing_zeros().to_u64()
+                let e: u32 = m.idx.get(s)
+                if e > cut { m.idx.set(s, e - 1u32) }
+                occ = occ & (occ - 1u32)
+            }
+        }
+    }
+    map_maybe_clear_graveyard<K, V>(mut m)
+    m.values.pop()
+}
+
+
+/// Rebuilds the SwissTable index at [[map_max_load]] for its capacity (16 slots at least, or
+/// empty when `m` is empty), clearing every tombstone and bucketing each entry from its cached
+/// `hash_lo` word, so no key is hashed again. A tombstone rebuild that stays at or below the
+/// current capacity grows to the next [[capacity_for]] step when fewer than `cap / 8` slots of
+/// headroom would remain, so churn near max load does not rebuild on every few inserts. It
+/// reserves `keys`, `values` and `hash_lo` to `max_load + 1`, so no `place_vacant` push grows a
+/// row before the next rebuild and `replace` keeps a scratch slot, [[reindex_index]].
+@cold
+@overflow(wrap)
+priv fn reindex<K: std.Eq + std.Hash, V>(mut m: Map<K, V>) {
+    let n: u64 = m.keys.len()
+    if n == 0 {
+        m.ctrl = std.buf.new<u64>()
+        m.idx = std.buf.new<u32>()
+        m.hash_lo = std.buf.new<u32>()
+        m.growth_left = 0
+        return
+    }
+    let old_cap: u64 = m.ctrl.len() << 3
+    let cap: u64 = capacity_for(n)
+    let max_load: u64 = map_max_load(cap)
+    let tomb_rebuild: bool = cap > 16 && cap <= old_cap && (m.growth_left & TOMB_BIT) != 0
+    if tomb_rebuild && max_load < MAP_MAX_LOAD && max_load - n < (cap >> 3) {
+        cap = capacity_for(max_load)
+    }
+    let target: u64 = map_max_load(cap) + 1
+    m.keys.reserve(target - n)
+    m.values.reserve(target - n)
+    m.hash_lo.reserve(target - n)
+    reindex_index(mut m.ctrl, mut m.idx, mut m.growth_left, m.hash_lo, cap, map_max_load(cap))
+}
+
+/// The slot capacity that holds `n` entries under [[map_max_load]] (75% below [[MAP_LARGE_SLOTS]],
+/// 87.5% at and above): starts at one 16-slot SIMD group, then 32 and 4x steps below 65,536 slots
+/// and 2x from there. Traps on `n >= MAP_MAX_LOAD` (`0xE000_0000`, 87.5% of `2^32` slots) so
+/// `MapSlot.slot: u32` and `idx: buf<u32>` can never truncate and impossible `reserve` /
+/// `with_capacity` requests fail before any allocation.
+@overflow(trap)
+priv fn capacity_for(n: u64) -> u64 requires n < MAP_MAX_LOAD {
+    let c: u64 = 16
+    if c - (c >> 2) <= n {
+        c = 32
+        while map_max_load(c) <= n { c = if c < 65536 { c * 4 } else { c * 2 } }
+    }
+    c
+}
+
+/// Rebuilds the `cap`-slot `ctrl` and `idx` rows in place from the `n = hash_lo.len()` cached
+/// hashes and sets `growth_left = max_load - n` (requiring `n <= max_load < slots`); same-sized
+/// rows are reused without allocating (`idx` entries under empty or tombstone control bytes are
+/// never read, so they keep stale indices until overwritten); `reindex_index` never grows the
+/// entry rows, so callers reserve `keys`, `values`, and `hash_lo` separately (`reindex` before,
+/// `std.Map.reserve` after). It reads no key and no value, so every `Map<K, V>` and
+/// `std.OrderedMap<K, V>` shares this one body instead of a copy per instantiation.
+@cold
+@overflow(wrap)
+priv fn reindex_index(
+    mut ctrl: buf<u64>, mut idx: buf<u32>, mut growth_left: u64,
+    hash_lo: buf<u32>, cap: u64, max_load: u64,
+) {
+    let hs: [u32] = hash_lo.view_of()
+    let n: u64 = hs.len
+    let groups: u64 = cap >> 4
+    if groups == 0 {
+        ctrl = std.buf.new<u64>()
+        idx = std.buf.new<u32>()
+        growth_left = 0
+        return
+    }
+    let nw: u64 = groups << 1
+    let slots: u64 = groups << 4
+    assert n <= max_load && max_load < slots
+    let reused: bool = ctrl.len() == nw
+    if !reused { ctrl = std.buf.filled<u64>(nw, SWAR_HI) }
+    if idx.len() != slots { idx = std.buf.filled<u32>(slots, 0u32) }
+    let fnw: u64 = ctrl.len()
+    let ilen: u64 = idx.len()
+    // Reload scale-1 length roots so `prove` keeps `slice_mut` and `cw`/`ix` `Bounds.Proved`
+    // (`groups >= 1` guarantees `nw >= 2` and `slots >= 16`). Trap instead of returning after
+    // mutating `ctrl`/`idx` without updating `growth_left`, and wipe a reused `ctrl` only after.
+    assert fnw >= 2 && ilen > 0
+    let nmask: u64 = fnw - 2
+    let wmask: u64 = fnw - 1
+    let smask: u64 = ilen - 1
+    let cw: [u64] = std.buf.slice_mut<u64>(mut ctrl, 0, fnw)
+    if reused {
+        for item in mut cw { item = SWAR_HI }
+    }
+    let ix: [u32] = std.buf.slice_mut<u32>(mut idx, 0, ilen)
+    for i in 0..n {
+        let mixed: u64 = hs[i].to_u64()
+        let h2: u64 = swar_h2(mixed)
+        let wi0: u64 = mixed & wmask
+        let w0: u64 = cw[wi0]
+        let f0: u64 = w0 & SWAR_HI
+        if f0 != 0 {
+            let lane: u64 = f0.trailing_zeros() >> 3
+            cw[wi0] = w0 ^ ((0x80u64 | h2) << (lane << 3))
+            ix[((wi0 << 3) + lane) & smask] = i.to_u32()
+        } else {
+            let sib0: u64 = (wi0 ^ 1) & wmask
+            let ws: u64 = cw[sib0]
+            let fs: u64 = ws & SWAR_HI
+            if fs != 0 {
+                let lane: u64 = fs.trailing_zeros() >> 3
+                cw[sib0] = ws ^ ((0x80u64 | h2) << (lane << 3))
+                ix[((sib0 << 3) + lane) & smask] = i.to_u32()
+            } else {
+                loop (raw: u64 = ((mixed & nmask) + 2) & nmask, step2: u64 = 2) {
+                    let g2: u64 = raw & nmask
+                    let wa: u64 = cw[g2]
+                    let fa: u64 = wa & SWAR_HI
+                    if fa != 0 {
+                        let lane: u64 = fa.trailing_zeros() >> 3
+                        cw[g2] = wa ^ ((0x80u64 | h2) << (lane << 3))
+                        ix[((g2 << 3) + lane) & smask] = i.to_u32()
+                        break
+                    }
+                    let g2_hi: u64 = (g2 + 1) & wmask
+                    let wb: u64 = cw[g2_hi]
+                    let fb: u64 = wb & SWAR_HI
+                    if fb != 0 {
+                        let lane: u64 = fb.trailing_zeros() >> 3
+                        cw[g2_hi] = wb ^ ((0x80u64 | h2) << (lane << 3))
+                        ix[((g2_hi << 3) + lane) & smask] = i.to_u32()
+                        break
+                    }
+                    let ns2: u64 = step2 + 2
+                    continue((g2 + ns2) & nmask, ns2)
+                }
+            }
+        }
+    }
+    growth_left = max_load - n
+}
+
+
+/// Runs `f` on every `(key, value)` entry of `m` in entry order, borrowing each without copying.
+@inline
+pub fn std.Map.for_each<K, V>(m: Map<K, V>, f: |K, V| -> () fails E) fails E {
+    let n: u64 = m.keys.len()
+    assert m.values.len() >= n
+    for i in 0..n {
+        f(m.keys.get(i), m.values.get(i))?
+    }
+}
+
+/// Passes disjoint `keys` and `mut values` buffers so `keys.get(i)` stays an in-place place
+/// borrow instead of staging a temporary `buf_get` across `f`.
+priv fn map_for_each_mut_buf<K, V>(keys: buf<K>, mut values: buf<V>, f: |K, mut V| -> () fails E) fails E {
+    let n: u64 = keys.len()
+    for i in 0..n {
+        f(keys.get(i), mut values[i])?
+    }
+}
+
+/// Runs `f` on every `(key, mut value)` entry of `m` in entry order, borrowing each key and
+/// lending each value in place, so no key or value is cloned and no cached hash goes stale.
+pub fn std.Map.for_each_mut<K, V>(mut m: Map<K, V>, f: |K, mut V| -> () fails E) fails E {
+    map_for_each_mut_buf<K, V>(m.keys, mut m.values, f)?
+}
+
+/// The values in entry order as a mutable borrowed slice: no copy and no allocation. The keys
+/// stay sealed to `std`, so an entry's cached `hash_lo` word cannot go stale through this view.
+pub fn std.Map.values_view_mut<K, V>(mut m: Map<K, V>) -> [V] {
+    m.values.view_of_mut()
+}
+
+/// An owned copy of the entries as `(key, value)` pairs in entry order, cloning each one;
+/// [[std.Map.into_entries]] moves them out instead and asks nothing of `K` or `V`.
+pub fn std.Map.entries<K: std.Clone, V: std.Clone>(m: Map<K, V>) -> Vec<(K, V)> {
+    let n: u64 = m.keys.len()
+    let out: Vec<(K, V)> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push((m.keys.get(i).clone(), m.values.get(i).clone()))
+    }
+    out
+}
+
+/// Consumes `m` and moves every `(key, value)` pair out in entry order, so neither `K` nor `V`
+/// needs `Clone`: the pops come off the tail and one `reverse` restores entry order.
+pub fn std.Map.into_entries<K, V>(move m: Map<K, V>) -> Vec<(K, V)> {
+    let n: u64 = m.keys.len()
+    let out: Vec<(K, V)> = Vec.with_capacity(n)
+    while m.keys.len() > 0 {
+        let k: K = m.keys.pop()
+        let v: V = m.values.pop()
+        out.push((move k, move v))
+    }
+    out.reverse()
+    out
+}
+
+/// Compacts `m` in place according to `kept` (`1` = keep, `0` = drop) using cached `hash_lo`.
+priv fn map_apply_kept<K, V>(mut m: Map<K, V>, kept: buf<u8>) {
+    let n: u64 = m.keys.len()
+    for i in 0..n {
+        if kept.get(i) == 0 {
+            let s: u64 = locate_slot<K, V>(m, m.hash_lo.get(i), i.to_u32())
+            erase_slot<K, V>(mut m, s)
+        }
+    }
+    let w: u64 = 0
+    for i in 0..n {
+        if kept.get(i) != 0 {
+            if i != w {
+                m.keys.swap(w, i)
+                m.values.swap(w, i)
+                m.hash_lo.swap(w, i)
+                let mixed: u32 = m.hash_lo.get(w)
+                reseat<K, V>(mut m, mixed, i.to_u32(), w.to_u32())
+            }
+            w += 1
+        }
+    }
+    for _drop in w..n {
+        let _ = m.keys.pop()
+        let _ = m.values.pop()
+        let _ = m.hash_lo.pop()
+    }
+    map_maybe_clear_graveyard<K, V>(mut m)
+}
+
+/// Keeps the entries `keep` accepts and drops the rest, in place. Every verdict is recorded
+/// before anything moves, so a `keep` that fails leaves `m` exactly as it was: no survivor can
+/// overwrite an entry the loop never visited, and no key is ever stored twice. A rejected entry's
+/// slot is erased from its cached `hash_lo` word and a survivor that moves is reseated the same
+/// way, so the table is repaired in place with one small allocation and no rebuild.
+@inline
+pub fn std.Map.retain<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, keep: |K, V| -> bool fails E) fails E {
+    let n: u64 = m.keys.len()
+    if n == 0 { return }
+    let kept: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    for i in 0..n {
+        if keep(m.keys.get(i), m.values.get(i))? { kept.set(i, 1u8) }
+    }
+    map_apply_kept<K, V>(mut m, kept)
+}
+
+/// The value at `k`, first inserting `make()` there when `k` has none (`make` runs only then):
+/// `std.Map.get_or_insert_with<str, u64>(mut counts, w, || -> u64 { 0 })`.
+pub fn std.Map.get_or_insert_with<K: std.Eq + std.Hash, V: std.Clone>(mut m: Map<K, V>, move k: K, make: || -> V fails E) -> V fails E {
+    match map_probe_slot<K, V>(m, k) {
+        MapSlot.Occupied { index, .. } => m.values.get(index.to_u64()).clone(),
+        MapSlot.Vacant { slot, tag, group, rehash } => {
+            let v: V = make()?
+            let _ = map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, v.clone())
+            v
+        },
+    }
+}
+
+/// Updates the value at `k` in place with `update` when present, or inserts `make()` when
+/// absent, in a single probe with no key rehash and no `Clone` requirement on `V`.
+/// Returns the entry index of `k` so callers can keep reading or mutating without probing again.
+pub fn std.Map.update_or_insert<K: std.Eq + std.Hash, V>(
+    mut m: Map<K, V>,
+    move k: K,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match map_probe_slot<K, V>(m, k) {
+        MapSlot.Occupied { index, .. } => {
+            let i: u64 = index.to_u64()
+            update(mut m.values[i])?
+            i
+        },
+        MapSlot.Vacant { slot, tag, group, rehash } => {
+            let v: V = make()?
+            map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move v)
+        },
+    }
+}
+
+/// Updates the value at borrowed `key` in a `Map<str, V>` in place with `update` when present,
+/// or inserts `make()` (cloning `key` into an owned `str` only on a miss) when absent, in a
+/// single probe with zero heap allocations on hit and no `Clone` requirement on `V`.
+/// Returns the entry index of `key`.
+@overflow(wrap)
+pub fn std.Map.update_or_insert_str<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match probe_str_home(m.ctrl, m.idx, m.keys, key) {
+        SeekStrHome.Hit { index } => {
+            update(mut m.values[index])?
+            index
+        },
+        SeekStrHome.EmptyGroup { slot, mixed } => {
+            if m.growth_left.to_i64() > 0 {
+                let v: V = make()?
+                let owned: str = key.to_owned()
+                return map_commit_home<str, V>(mut m, slot, mixed, move owned, move v)
+            }
+            update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?
+        },
+        SeekStrHome.Slow { mixed } => update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?,
+        SeekStrHome.Cold => update_or_insert_str_cold<V>(mut m, key, make, update)?,
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn update_or_insert_str_slow<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    mixed: u64,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match map_probe_slot_str<V>(m, key, mixed) {
+        MapSlot.Occupied { index, .. } => {
+            let i: u64 = index.to_u64()
+            update(mut m.values[i])?
+            i
+        },
+        MapSlot.Vacant { slot, tag, group, rehash } => {
+            let v: V = make()?
+            let owned: str = key.to_owned()
+            map_place_vacant<str, V>(mut m, slot, tag, group, rehash, move owned, move v)
+        },
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn update_or_insert_str_cold<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match probe_str_cold_home(m.ctrl, m.idx, m.keys, m.growth_left, m.keys.len(), key) {
+        ColdStrHome.Init { mixed } => {
+            let v: V = make()?
+            let owned: str = key.to_owned()
+            map_init_first<str, V>(mut m, move owned, move v, mixed)
+            0
+        },
+        ColdStrHome.Empty { slot, mixed } => {
+            let v: V = make()?
+            let owned: str = key.to_owned()
+            map_commit_home<str, V>(mut m, slot, mixed, move owned, move v)
+        },
+        ColdStrHome.Hit { index } => {
+            update(mut m.values[index])?
+            index
+        },
+        ColdStrHome.Slow { mixed } => update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?,
+    }
+}
+
+/// Runs `f` on the value at `k` lent as `mut` in place when `k` is present, without cloning
+/// the key or value or rehashing. Returns `true` when `k` was found and updated, or `false`
+/// when `k` is absent.
+pub fn std.Map.modify<K: std.Eq + std.Hash, V>(
+    mut m: Map<K, V>,
+    k: K,
+    f: |mut V| -> () fails E,
+) -> bool fails E {
+    let i: u64 = seek<K, V>(m, k)
+    if i == NO_ENTRY { return false }
+    f(mut m.values[i])?
+    true
+}
+
+
+/// Order-independent key-value equality: two maps are equal when they hold the same keys with
+/// equal values, regardless of insertion order, in zero heap allocations.
+impl<K: std.Eq + std.Hash, V: std.Eq> std.Eq for Map<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.keys.len()
+        if n != b.keys.len() { return false }
+        for i in 0..n {
+            if std.Eq.eq(a.keys.get(i), b.keys.get(i)) {
+                if !std.Eq.eq(a.values.get(i), b.values.get(i)) { return false }
+            } else {
+                let bi: u64 = seek<K, V>(b, a.keys.get(i))
+                if bi == NO_ENTRY || !std.Eq.eq(a.values.get(i), b.values.get(bi)) { return false }
+            }
+        }
+        true
+    }
+}
+
+/// Prints the entries in entry order as a Blood map literal (`[k: v, ...]`, or `[]` when empty),
+/// each key and value through its own `Show`, so `@derive(std.Show)` takes a `Map` field.
+impl<K: std.Show, V: std.Show> std.Show for Map<K, V> {
+    fn show(m: Self, mut s: str) {
+        s.push("[")
+        let n: u64 = m.keys.len()
+        for i in 0..n {
+            if i > 0 {
+                s.push(", ")
+            }
+            std.Show.show(m.keys.get(i), mut s)
+            s.push(": ")
+            std.Show.show(m.values.get(i), mut s)
+        }
+        s.push("]")
+    }
+}
+
+
+/// A set of items: a `Map` with no values.
+@prelude
+pub struct std.Set<T> {
+    priv map: Map<T, ()>,
+}
+
+pub fn std.Set.new<T>() -> Set<T> {
+    Set<T> { map: Map.new<T, ()>() }
+}
+
+/// A set with room for `n` items in one allocation, by the same rule as
+/// [[std.Map.with_capacity]].
+pub fn std.Set.with_capacity<T>(n: u64) -> Set<T> {
+    Set<T> { map: Map.with_capacity<T, ()>(n) }
+}
+
+/// The slots the underlying table holds, matching [[std.Map.capacity]].
+pub fn std.Set.capacity<T>(s: Set<T>) -> u64 {
+    s.map.capacity()
+}
+
+/// Makes room for `additional` more items in one allocation, as [[std.Map.reserve]] does.
+pub fn std.Set.reserve<T>(mut s: Set<T>, additional: u64) {
+    s.map.reserve(additional)
+}
+
+/// The empty set, by the same rule as `Default for Map`.
+impl<T> std.Default for Set<T> {
+    fn default() -> Self {
+        Set.new<T>()
+    }
+}
+
+pub fn std.Set.len<T>(s: Set<T>) -> u64 {
+    s.map.len()
+}
+
+@inline
+pub fn std.Set.is_empty<T>(s: Set<T>) -> bool {
+    s.map.is_empty()
+}
+
+/// Removes every item while keeping the allocated table capacity.
+pub fn std.Set.clear<T>(mut s: Set<T>) {
+    s.map.clear()
+}
+
+pub fn std.Set.contains<T: std.Eq + std.Hash>(s: Set<T>, x: T) -> bool {
+    s.map.contains(x)
+}
+
+/// Whether `s` contains `key`, probed by borrowed `view str` with zero allocations.
+@inline
+pub fn std.Set.contains_str(s: Set<str>, key: str) -> bool {
+    s.map.contains_str(key)
+}
+
+/// Whether `s` contains `key`, probed by borrowed `[u8]` with zero allocations; non-UTF-8 byte
+/// slices safely return `false`.
+@inline
+pub fn std.Set.contains_bytes(s: Set<str>, key: [u8]) -> bool {
+    s.map.contains_bytes(key)
+}
+
+/// Adds `x` last; whether it was new (an item already there keeps its place):
+/// `if std.Set.insert<str>(mut seen, name) { .. first time .. }`.
+pub fn std.Set.insert<T: std.Eq + std.Hash>(mut s: Set<T>, move x: T) -> bool {
+    let before: u64 = s.map.keys.len()
+    s.map.insert(move x, ())
+    s.map.keys.len() > before
+}
+
+/// Adds `key` last using a borrowed `view str`; whether it was new (an item already there keeps
+/// its place). Single probe: zero string clone and zero heap allocations on hit; allocates an
+/// owned `str` key only on a miss, matching [[std.Map.insert_str_view]].
+@inline
+pub fn std.Set.insert_str_view(mut s: Set<str>, key: view str) -> bool {
+    let before: u64 = s.map.keys.len()
+    s.map.ensure_str(key, ()) == before
+}
+
+/// Removes `x` and reports whether it was there. The last item moves into the hole, which
+/// can change iteration order. Use [[std.Set.shift_remove]] to preserve it.
+pub fn std.Set.remove<T: std.Eq + std.Hash>(mut s: Set<T>, x: T) -> bool {
+    s.map.remove(x).is_some()
+}
+
+/// Removes `x` and reports whether it was there, keeping every item in order: the later items
+/// move up one, so this costs the set's size.
+pub fn std.Set.shift_remove<T: std.Eq + std.Hash>(mut s: Set<T>, x: T) -> bool {
+    s.map.shift_remove(x).is_some()
+}
+
+/// A copy of the set's items.
+pub fn std.Set.items<T: std.Clone>(s: Set<T>) -> Vec<T> {
+    s.map.keys()
+}
+
+/// The set's items in entry order as a borrowed slice, without copying or allocating.
+pub fn std.Set.items_view<T>(s: Set<T>) -> [T] {
+    s.map.keys_view()
+}
+
+/// Runs `f` on every item of `s` in entry order, borrowing each without copying.
+@inline
+pub fn std.Set.for_each<T>(s: Set<T>, f: |T| -> () fails E) fails E {
+    let n: u64 = s.map.keys.len()
+    for i in 0..n {
+        f(s.map.keys.get(i))?
+    }
+}
+
+/// Keeps the items `keep` accepts and drops the rest in place; if `keep` fails, `s` is untouched.
+@inline
+pub fn std.Set.retain<T: std.Eq + std.Hash>(mut s: Set<T>, keep: |T| -> bool fails E) fails E {
+    let n: u64 = s.map.keys.len()
+    if n == 0 { return }
+    let kept: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    for i in 0..n {
+        if keep(s.map.keys.get(i))? { kept.set(i, 1u8) }
+    }
+    map_apply_kept<T, ()>(mut s.map, kept)
+}
+
+/// Order-independent set equality: two sets are equal when they hold the same items,
+/// regardless of insertion order, in zero heap allocations.
+impl<T: std.Eq + std.Hash> std.Eq for Set<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.map.keys.len()
+        if n != b.map.keys.len() { return false }
+        for i in 0..n {
+            if !std.Eq.eq(a.map.keys.get(i), b.map.keys.get(i)) && seek<T, ()>(b.map, a.map.keys.get(i)) == NO_ENTRY {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Prints the items in entry order as a Blood set literal (`[a, b]`, or `[]` when empty),
+/// each through its own `Show`, so `@derive(std.Show)` takes a `Set` field.
+impl<T: std.Show> std.Show for Set<T> {
+    fn show(x: Self, mut s: str) {
+        s.push("[")
+        let n: u64 = x.map.keys.len()
+        for i in 0..n {
+            if i > 0 {
+                s.push(", ")
+            }
+            std.Show.show(x.map.keys.get(i), mut s)
+        }
+        s.push("]")
+    }
+}

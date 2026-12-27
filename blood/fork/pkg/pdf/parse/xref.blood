@@ -1,0 +1,473 @@
+/// `startxref`, classic xref tables, XRef streams, and trailer dictionary loading.
+namespace pdf
+
+priv fn find_startxref(data: [u8], min_off: u64 = 0) -> u64 fails { Error } {
+    let window_start = if data.len() > 4096 { data.len() - 4096 } else { 0 }
+    let tail_start = std.num.max<u64>(window_start, min_off)
+    if tail_start >= data.len() { fail .MissingStartXref }
+    let .Some(eof_rel) = std.bytes.rfind(data[tail_start..data.len()], "%%EOF") else {
+        fail .MissingStartXref
+    }
+    let eof_pos = tail_start + eof_rel
+    let .Some(sx_rel) = std.bytes.rfind(data[tail_start..eof_pos], "startxref") else {
+        fail .MissingStartXref
+    }
+    let sx_pos = tail_start + sx_rel
+    let lex = Lexer.new(sx_pos + 9, eof_pos)
+    let tok = next_token(data, mut lex) catch { _ => fail .MissingStartXref }
+    match tok.kind {
+        .Int(v) => if v >= 0 && v.to_u64() < data.len() { v.to_u64() } else { fail .MissingStartXref },
+        _ => fail .MissingStartXref,
+    }
+}
+
+priv fn ensure_xref_len(mut xref: Vec<XrefEntry>, want: u64) fails { Error } {
+    if want > MAX_XREF_SIZE {
+        fail .LimitExceeded { what: "xref table size" }
+    }
+    let cur = xref.len()
+    if want > cur {
+        let unset = XrefEntry { kind: .Unset, field2: 0, field3: 0 }
+        if cur == 0u64 {
+            xref = Vec.filled<XrefEntry>(want, unset)
+        } else {
+            let pad: Vec<XrefEntry> = Vec.filled<XrefEntry>(want - cur, unset)
+            xref.append_copy(pad)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OffsetBase {
+    priv shift: u64,
+    priv floor: u64,
+}
+
+@inline(always)
+priv fn shift_offset(off: u64, base: OffsetBase, limit: u64) -> Option<u64> {
+    if base.shift > limit || off >= limit - base.shift { return .None }
+    let shifted = off + base.shift
+    if shifted < base.floor { .None } else { .Some(shifted) }
+}
+
+priv fn shift_prev_offset(
+    raw: Option<u64>,
+    base: OffsetBase,
+    limit: u64,
+) -> Option<u64> fails { Error } {
+    let .Some(off) = raw else { return .None }
+    let .Some(shifted) = shift_offset(off, base, limit) else { fail .InvalidTrailer }
+    .Some(shifted)
+}
+
+/// Returns true when `pos` starts a non-whitespace, non-comment token on a PDF token boundary.
+priv fn is_xref_start(data: [u8], pos: u64) -> bool {
+    if pos >= data.len() { return false }
+    let b = data[pos]
+    if is_pdf_ws(b) || b == '%' { return false }
+    if pos == 0 { return true }
+    let prev = data[pos - 1]
+    is_pdf_ws(prev) || prev == '>' || prev == ')' || prev == ']' || prev == '}'
+}
+
+priv fn load_xref_section(
+    data: [u8],
+    mut doc: Doc,
+    off: u64,
+    is_primary: bool,
+    base: OffsetBase,
+    mut seen: Vec<u64>,
+    mut decode_budget: u64,
+) -> (Option<u64>, u64) fails { Error } {
+    let lex = Lexer.new(off, data.len())
+    let first = peek_token(data, lex) catch { _ => fail .InvalidXref { at: off } }
+    if first.kind is .Kw && tok_eq(data, first, "xref") {
+        let _ = next_token(data, mut lex)?
+        return load_classic_xref(
+            data, mut doc, mut lex, is_primary, base, mut seen, mut decode_budget,
+        )?
+    }
+    if first.kind is .Int(_) {
+        let (raw_prev, sec_end) =
+            load_xref_stream(data, mut doc, off, is_primary, mut decode_budget)?
+        return (shift_prev_offset(raw_prev, base, data.len())?, sec_end)
+    }
+    fail .InvalidXref { at: off }
+}
+
+priv fn load_classic_xref(
+    data: [u8],
+    mut doc: Doc,
+    mut lex: Lexer,
+    is_primary: bool,
+    base: OffsetBase,
+    mut seen: Vec<u64>,
+    mut decode_budget: u64,
+) -> (Option<u64>, u64) fails { Error } {
+    while true {
+        let tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: lex.pos } }
+        if tok.kind is .Kw && tok_eq(data, tok, "trailer") {
+            break
+        }
+        let .Int(first_i) = tok.kind else {
+            fail .InvalidXref { at: tok.tok_start }
+        }
+        let cnt_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: lex.pos } }
+        let .Int(cnt_i) = cnt_tok.kind else {
+            fail .InvalidXref { at: cnt_tok.tok_start }
+        }
+        if first_i < 0 || cnt_i < 0 {
+            fail .InvalidXref { at: tok.tok_start }
+        }
+        let first = first_i.to_u64()
+        let count = cnt_i.to_u64()
+        // Each classic xref row is at least 18 bytes in the file (`oooooooooo ggggg n`).
+        let avail = if lex.pos <= data.len() { data.len() - lex.pos } else { 0 }
+        if count > avail / 18 + 1 {
+            fail .InvalidXref { at: lex.pos }
+        }
+        if first > MAX_XREF_SIZE || count > MAX_XREF_SIZE - first {
+            fail .LimitExceeded { what: "xref subsection range" }
+        }
+        if count == 0u64 { continue }
+        let prev_len = doc.xref.len()
+        ensure_xref_len(mut doc.xref, first + count)?
+        let all_fresh = first >= prev_len
+        skip_ws_comments(data, mut lex)
+        let dlen = data.len()
+        let xr: [XrefEntry] = doc.xref.slice_mut(first, first + count)
+        let p = lex.pos
+        for i in 0u64..count {
+            let fast_ok: bool = false
+            if p + 18u64 <= dlen && data[p + 10u64] == ' ' && data[p + 16u64] == ' ' && (data[p + 17u64] == 'n' || data[p + 17u64] == 'f') && (p + 18u64 == dlen || !is_pdf_regular(data[p + 18u64])) {
+                let offset0 = parse_10_digits_fast(data, p)
+                let gen0 = parse_5_digits_fast(data, p + 11u64)
+                let use_slow: bool = false
+                if offset0 == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    if xref_has_ws_or_comment(data, p, 10u64) { use_slow = true } else { offset0 = parse_fixed_digits(data, p, 10u64)? }
+                }
+                if !use_slow && gen0 == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    if xref_has_ws_or_comment(data, p + 11u64, 5u64) { use_slow = true } else { gen0 = parse_fixed_digits(data, p + 11u64, 5u64)? }
+                }
+                if !use_slow {
+                    if gen0 > 65535u64 { fail .InvalidXref { at: p } }
+                    let kind: XrefKind = if data[p + 17u64] == 'n' { .InUse } else { .Free }
+                    let q = p + 18u64
+                    if q + 2u64 <= dlen && (data[q] == ' ' || data[q] == '\r') && data[q + 1u64] == '\n' {
+                        q += 2u64
+                        if q < dlen && data[q] <= 32u8 {
+                            while q < dlen && (data[q] == ' ' || data[q] == '\r' || data[q] == '\n') { q += 1u64 }
+                        }
+                    } else {
+                        while q < dlen && (data[q] == ' ' || data[q] == '\r' || data[q] == '\n') { q += 1u64 }
+                    }
+                    p = q
+                    if all_fresh || (xr[i].kind is .Unset) {
+                        xr[i] = XrefEntry { kind, field2: offset0, field3: gen0.to_u32() }
+                    }
+                    fast_ok = true
+                }
+            }
+            if !fast_ok {
+                lex.pos = p
+                let o_tok = next_token(data, mut lex)?
+                let g_tok = next_token(data, mut lex)?
+                let k_tok = next_token(data, mut lex)?
+                let .Int(oi) = o_tok.kind else { fail .InvalidXref { at: o_tok.tok_start } }
+                let .Int(gi) = g_tok.kind else { fail .InvalidXref { at: g_tok.tok_start } }
+                if oi < 0 || gi < 0 || !(k_tok.kind is .Kw) {
+                    fail .InvalidXref { at: o_tok.tok_start }
+                }
+                let is_in_use = if tok_eq(data, k_tok, "n") {
+                    true
+                } else if tok_eq(data, k_tok, "f") {
+                    false
+                } else {
+                    fail .InvalidXref { at: k_tok.tok_start }
+                }
+                let gi_u = gi.to_u64()
+                if gi_u > 65535u64 { fail .InvalidXref { at: o_tok.tok_start } }
+                if all_fresh || (xr[i].kind is .Unset) {
+                    xr[i] = XrefEntry { kind: if is_in_use { .InUse } else { .Free }, field2: oi.to_u64(), field3: gi_u.to_u32() }
+                }
+                skip_ws_comments(data, mut lex)
+                p = lex.pos
+            }
+        }
+        lex.pos = p
+    }
+    let tr_id = parse_value(data, doc.objstm_pool.view_of(), .Main, mut lex, mut doc.arena, 0)?
+    let trailer_end = lex.pos
+    if !(arena_get(doc.arena, tr_id) is .Dict { .. }) {
+        fail .InvalidTrailer
+    }
+    let raw_prev = apply_trailer_dict(data, mut doc, tr_id, is_primary)?
+    let prev = shift_prev_offset(raw_prev, base, data.len())?
+    // Hybrid-reference PDF: optional /XRefStm loaded with lower precedence than this classic table.
+    let xstm_opt = dict_get(data, doc.arena, doc.objstm_pool.view_of(), tr_id, "XRefStm")
+    if xstm_opt is .Some(xid) {
+        let .Int(xoff_i) = arena_get(doc.arena, xid) else { fail .InvalidTrailer }
+        if xoff_i < 0 { fail .InvalidTrailer }
+        let .Some(xoff) = shift_offset(xoff_i.to_u64(), base, data.len()) else {
+            fail .InvalidTrailer
+        }
+        let already = false
+        for i in 0..seen.len() {
+            if seen[i] == xoff { already = true }
+        }
+        if !already {
+            if doc.xref_count >= MAX_XREF_CHAIN {
+                fail .LimitExceeded { what: "xref /Prev chain length" }
+            }
+            doc.xref_count += 1
+            seen.push(xoff)
+            let (xprev, _) = load_xref_stream(data, mut doc, xoff, false, mut decode_budget)?
+            let _ = shift_prev_offset(xprev, base, data.len())?
+        }
+    }
+    (prev, trailer_end)
+}
+
+@cold
+priv fn xref_has_ws_or_comment(data: [u8], at: u64, count: u64) -> bool {
+    for k in 0u64..count {
+        let b: u8 = data[at + k]
+        if b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8 || b == '%' { return true }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_10_digits_fast(data: [u8], at: u64) -> u64 {
+    let w = std.bytes.load_u64_le(data, at); let d = w - 0x3030_3030_3030_3030u64
+    let d8 = data[at + 8u64] - 48u8; let d9 = data[at + 9u64] - 48u8
+    if ((d | (w + 0x4646_4646_4646_4646u64)) & 0x8080_8080_8080_8080u64) != 0u64 || d8 >= 10u8 || d9 >= 10u8 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let t1 = (d & 0x00FF_00FF_00FF_00FFu64) * 10u64 + ((d >> 8u64) & 0x00FF_00FF_00FF_00FFu64)
+    let t2 = (t1 & 0x0000_FFFF_0000_FFFFu64) * 100u64 + ((t1 >> 16u64) & 0x0000_FFFF_0000_FFFFu64)
+    ((t2 & 0xFFFF_FFFFu64) * 10000u64 + (t2 >> 32u64)) * 100u64 + d8.to_u64() * 10u64 + d9.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_5_digits_fast(data: [u8], at: u64) -> u64 {
+    let w = std.bytes.load_u32_le(data, at); let d = w - 0x3030_3030u32; let d4 = data[at + 4u64] - 48u8
+    if ((d | (w + 0x4646_4646u32)) & 0x8080_8080u32) != 0u32 || d4 >= 10u8 { return 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let t1 = (d & 0x00FF_00FFu32) * 10u32 + ((d >> 8u32) & 0x00FF_00FFu32)
+    ((t1 & 0xFFFFu32) * 100u32 + (t1 >> 16u32)).to_u64() * 10u64 + d4.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_fixed_digits(data: [u8], at: u64, count: u64) -> u64 fails { Error } {
+    let acc: u64 = 0
+    for i in 0..count {
+        let b = data[at + i]
+        if b < '0' || b > '9' {
+            fail .InvalidXref { at: at + i }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+priv fn load_xref_stream(
+    data: [u8],
+    mut doc: Doc,
+    off: u64,
+    is_primary: bool,
+    mut decode_budget: u64,
+) -> (Option<u64>, u64) fails { Error } {
+    let lex = Lexer.new(off, data.len())
+    let n_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: off } }
+    let g_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: off } }
+    let k_tok = next_token(data, mut lex) catch { _ => fail .InvalidXref { at: off } }
+    let .Int(num_i) = n_tok.kind else { fail .InvalidXref { at: off } }
+    let .Int(gen_i) = g_tok.kind else { fail .InvalidXref { at: off } }
+    if num_i < 0 || gen_i < 0 || !(k_tok.kind is .Kw && tok_eq(data, k_tok, "obj")) {
+        fail .InvalidXref { at: off }
+    }
+    let dict_id = parse_value(data, doc.objstm_pool.view_of(), .Main, mut lex, mut doc.arena, 0)?
+    if !(arena_get(doc.arena, dict_id) is .Dict { .. }) {
+        fail .InvalidXref { at: off }
+    }
+    let os = doc.objstm_pool.view_of()
+    let .Some(type_id) = dict_get(data, doc.arena, os, dict_id, "Type") else {
+        fail .InvalidXref { at: off }
+    }
+    if !obj_is_name(data, doc.arena, os, type_id, "XRef") {
+        fail .InvalidXref { at: off }
+    }
+    let .Some(len_id) = dict_get(data, doc.arena, os, dict_id, "Length") else {
+        fail .InvalidXref { at: off }
+    }
+    let .Int(slen_i) = arena_get(doc.arena, len_id) else {
+        fail .InvalidXref { at: off }
+    }
+    if slen_i < 0 { fail .InvalidXref { at: off } }
+    let slen = slen_i.to_u64()
+    let st_start = expect_stream_keyword(data, mut lex, num_i.to_u64())?
+    if slen > data.len() || st_start > data.len() - slen {
+        fail .InvalidXref { at: off }
+    }
+    let (scratch, dec_buf, dec_hi) = take_dec_buf(mut doc)
+    defer return_decode_scratch(mut doc, move scratch, move dec_buf, dec_hi)
+    errdefer dec_hi = std.u64.MAX
+    let dkind = decode_stream_fast(data, doc.arena, os, dict_id, data[st_start..(st_start + slen)], decode_budget, mut scratch, mut dec_buf)?
+    let is_raw = dkind == 1u8; let dlen: u64 = if is_raw { slen } else { dec_buf.len() }; dec_hi = note_dec_hi(dec_hi, dkind, dlen)
+    if dlen > decode_budget { fail .LimitExceeded { what: "cumulative xref decode size" } }
+    decode_budget -= dlen
+    let prev = apply_trailer_dict(data, mut doc, dict_id, is_primary)?
+    doc.has_xref_stream = true
+
+    let .Some(size_id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, "Size") else {
+        fail .InvalidXref { at: off }
+    }
+    let .Int(size_i) = arena_get(doc.arena, size_id) else { fail .InvalidXref { at: off } }
+    if size_i <= 0 || size_i.to_u64() > MAX_XREF_SIZE { fail .InvalidXref { at: off } }
+    let size = size_i.to_u64()
+
+    let .Some(w_id) = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, "W") else {
+        fail .InvalidXref { at: off }
+    }
+    let .Array { start: ws, len: wl } = arena_get(doc.arena, w_id) else {
+        fail .InvalidXref { at: off }
+    }
+    if wl != 3 { fail .InvalidXref { at: off } }
+    let w1 = expect_small_width(doc.arena, doc.arena.items[ws.to_u64()], off)?
+    let w2 = expect_small_width(doc.arena, doc.arena.items[ws.to_u64() + 1], off)?
+    let w3 = expect_small_width(doc.arena, doc.arena.items[ws.to_u64() + 2], off)?
+    let stride = w1 + w2 + w3
+    if stride == 0 { fail .InvalidXref { at: off } }
+
+    let ranges: Vec<(u64, u64)> = []
+    let idx_opt = dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, "Index")
+    if idx_opt is .Some(iid) {
+        let .Array { start: is_, len: il } = arena_get(doc.arena, iid) else {
+            fail .InvalidXref { at: off }
+        }
+        if il == 0 || (il & 1) != 0 { fail .InvalidXref { at: off } }
+        let k: u64 = 0
+        while k < il.to_u64() {
+            let .Int(fi) = arena_get(doc.arena, doc.arena.items[is_.to_u64() + k]) else {
+                fail .InvalidXref { at: off }
+            }
+            let .Int(ci) = arena_get(doc.arena, doc.arena.items[is_.to_u64() + k + 1]) else {
+                fail .InvalidXref { at: off }
+            }
+            if fi < 0 || ci < 0 { fail .InvalidXref { at: off } }
+            ranges.push((fi.to_u64(), ci.to_u64()))
+            k += 2
+        }
+    } else {
+        ranges.push((0, size))
+    }
+
+    let dv: [u8] = if is_raw { data[st_start..(st_start + slen)] } else { dec_buf.view_of() }
+    let pos: u64 = 0
+    for r in 0..ranges.len() {
+        let (first, count) = ranges[r]
+        if first > MAX_XREF_SIZE || count > MAX_XREF_SIZE - first {
+            fail .LimitExceeded { what: "xref stream range" }
+        }
+        if count == 0u64 { continue }
+        if count > (dlen - pos) / stride {
+            fail .InvalidXref { at: off }
+        }
+        let prev_len = doc.xref.len()
+        ensure_xref_len(mut doc.xref, first + count)?
+        let xr: [XrefEntry] = doc.xref.slice_mut(first, first + count)
+        pos = unpack_xref_stream(dv, pos, mut xr, w1, w2, w3, first >= prev_len)
+    }
+    (prev, st_start + slen)
+}
+
+priv fn expect_small_width(a: ObjArena, id: ObjId, at: u64) -> u64 fails { Error } {
+    match arena_get(a, id) {
+        .Int(v) => if v >= 0 && v <= 8 { v.to_u64() } else { fail .InvalidXref { at } },
+        _ => fail .InvalidXref { at },
+    }
+}
+
+@inline(always)
+priv fn xref_put(mut xr: [XrefEntry], i: u64, f1: u64, f2: u64, f3: u32, fresh: bool) {
+    if fresh || (xr[i].kind is .Unset) {
+        if f1 == 1u64 { xr[i] = XrefEntry { kind: .InUse, field2: f2, field3: f3 } }
+        else if f1 == 2u64 { xr[i] = XrefEntry { kind: .Compressed, field2: f2, field3: f3 } }
+        else if f1 == 0u64 { xr[i] = XrefEntry { kind: .Free, field2: f2, field3: f3 } }
+        else { xr[i] = XrefEntry { kind: .Free, field2: 0u64, field3: 0u32 } }
+    }
+}
+
+@overflow(wrap)
+priv fn unpack_xref_stream(dv: [u8], pos0: u64, mut xr: [XrefEntry], w1: u64, w2: u64, w3: u64, fresh: bool) -> u64 {
+    let n = xr.len(); let pos = pos0
+    if w1 == 1u64 && w2 == 4u64 && w3 == 2u64 {
+        for i in 0u64..n { xref_put(mut xr, i, dv[pos].to_u64(), std.bytes.load_u32_be(dv, pos + 1u64).to_u64(), std.bytes.load_u16_be(dv, pos + 5u64).to_u32(), fresh); pos += 7u64 }
+    } else if w1 == 1u64 && w2 == 4u64 && w3 == 1u64 {
+        for i in 0u64..n { xref_put(mut xr, i, dv[pos].to_u64(), std.bytes.load_u32_be(dv, pos + 1u64).to_u64(), dv[pos + 5u64].to_u32(), fresh); pos += 6u64 }
+    } else if w1 == 1u64 && w2 == 3u64 && w3 == 1u64 {
+        for i in 0u64..n { xref_put(mut xr, i, dv[pos].to_u64(), std.bytes.load_u24_be(dv, pos + 1u64).to_u64(), dv[pos + 4u64].to_u32(), fresh); pos += 5u64 }
+    } else {
+        let stride = w1 + w2 + w3
+        for i in 0u64..n {
+            let f1: u64 = if w1 == 0u64 { 1u64 } else { read_be_u64(dv, pos, w1) }
+            xref_put(mut xr, i, f1, read_be_u64(dv, pos + w1, w2), clamp_u32(read_be_u64(dv, pos + w1 + w2, w3)), fresh)
+            pos += stride
+        }
+    }
+    pos
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_be_u64(buf: [u8], at: u64, width: u64) -> u64 {
+    if width == 0 { 0 }
+    else if width == 1 { buf[at].to_u64() }
+    else if width == 2 { std.bytes.load_u16_be(buf, at).to_u64() }
+    else if width == 3 { std.bytes.load_u24_be(buf, at).to_u64() } else if width == 4 { std.bytes.load_u32_be(buf, at).to_u64() }
+    else if width == 8 { std.bytes.load_u64_be(buf, at) }
+    else {
+        let v: u64 = 0
+        for i in 0..width {
+            v = (v << 8) | buf[at + i].to_u64()
+        }
+        v
+    }
+}
+
+@inline(always)
+priv fn clamp_u32(v: u64) -> u32 {
+    if v > 0xFFFF_FFFF { 0xFFFF_FFFF } else { v.to_u32() }
+}
+
+priv fn apply_trailer_dict(data: [u8], mut doc: Doc, dict_id: ObjId, is_primary: bool) -> Option<u64> fails { Error } {
+    let os = doc.objstm_pool.view_of()
+    if dict_get(data, doc.arena, os, dict_id, "Encrypt") is .Some(_) {
+        fail .Unsupported { what: "encrypted PDF" }
+    }
+    if is_primary {
+        let .Some(sz_id) = dict_get(data, doc.arena, os, dict_id, "Size") else {
+            fail .InvalidTrailer
+        }
+        let .Int(sz_i) = arena_get(doc.arena, sz_id) else { fail .InvalidTrailer }
+        if sz_i <= 0 || sz_i.to_u64() > MAX_XREF_SIZE { fail .InvalidTrailer }
+        doc.declared_size = sz_i.to_u64()
+        let .Some(rt_id) = dict_get(data, doc.arena, os, dict_id, "Root") else {
+            fail .InvalidTrailer
+        }
+        let .Ref { num, gen } = arena_get(doc.arena, rt_id) else { fail .InvalidTrailer }
+        doc.root_ref = .Some((num, gen))
+        if dict_get(data, doc.arena, os, dict_id, "Info") is .Some(info_id) {
+            if arena_get(doc.arena, info_id) is .Ref { num: inum, gen: igen } {
+                doc.info_ref = .Some((inum, igen))
+            }
+        }
+    }
+    if dict_get(data, doc.arena, os, dict_id, "Prev") is .Some(prev_id) {
+        let .Int(pi) = arena_get(doc.arena, prev_id) else { fail .InvalidTrailer }
+        if pi < 0 || pi.to_u64() >= data.len() { fail .InvalidTrailer }
+        return .Some(pi.to_u64())
+    }
+    .None
+}

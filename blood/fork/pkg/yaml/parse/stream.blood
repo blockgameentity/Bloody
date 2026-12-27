@@ -1,0 +1,190 @@
+/// BOM check, stream framing, buffer allocation, and core entry points for `parse.blood`.
+namespace yaml
+
+@inline(always)
+priv fn is_bom_at(src: [u8], pos: u64) -> bool {
+    pos + 3u64 <= src.len && src[pos] == 0xEFu8 && src[pos + 1u64] == 0xBBu8 && src[pos + 2u64] == 0xBFu8
+}
+
+priv fn parse_stream(src: [u8], mut p: Parser) fails { Error } {
+    let n: u64 = src.len
+    if is_bom_at(src, 0u64) {
+        p.pos = 3u64
+        p.line_start = 3u64
+    }
+    let doc_count: u32 = 0u32
+    let after_doc_end: bool = true
+    while p.pos < n {
+        skip_blank_and_comments(src, mut p)
+        if p.pos >= n { break }
+        if !p.has_directives && p.pos == p.line_start && is_bom_at(src, p.pos) {
+            p.pos += 3u64
+            p.line_start = p.pos
+            continue
+        }
+        if is_doc_marker(src, p.pos, '.') {
+            if p.has_directives {
+                fail make_err(src, .InvalidDirective, p.pos, "directive without document start '---'")
+            }
+            p.pos += 3u64
+            skip_rest_of_line_comments(src, mut p, "unexpected content after '...'")?
+            after_doc_end = true
+            continue
+        }
+        if src[p.pos] == '%' {
+            if !after_doc_end {
+                fail make_err(src, .InvalidDirective, p.pos, "directive must follow '...' document end marker")
+            }
+            parse_directive(src, mut p)?
+            continue
+        }
+        let explicit_start: bool = is_doc_marker(src, p.pos, '-')
+        if p.has_directives && !explicit_start {
+            fail make_err(src, .InvalidDirective, p.pos, "expected '---' after directives")
+        }
+        if doc_count > 0u32 && !p.allow_multi {
+            if p.next_json_only < p.pos {
+                fail make_json_only_err(src, p.next_json_only)
+            }
+            fail make_err(src, .MultipleDocuments, p.pos, "multiple YAML documents in single-document parse")
+        }
+        let d_off: u32 = p.pos.to_u32()
+        if explicit_start {
+            p.pos += 3u64
+        }
+        p.doc_idx = doc_count
+        let d_hdr: u32 = KIND_DOC | (if explicit_start { FLAG_DOC_START } else { 0u32 })
+        let d_idx: u32 = push_node(src, mut p, RawNode {
+            hdr: d_hdr,
+            aux: 0u32,
+            start: d_off,
+            len: 1u32,
+        }, d_off.to_u64())?
+        p.docs.push(NodeId { idx: d_idx })
+        p.frames.clear()
+        p.outer_props.clear()
+        push_frame(src, mut p, Frame {
+            node_idx: d_idx,
+            count: 0u32,
+            indent: -1i32,
+            kind_flags: FK_DOC,
+        }, d_off.to_u64())?
+        let explicit_end: bool = parse_doc_body(src, mut p, explicit_start)?
+        if p.next_json_only < p.pos {
+            fail make_json_only_err(src, p.next_json_only)
+        }
+        let d_nd: RawNode = p.nodes.get(d_idx.to_u64())
+        d_nd.aux = p.nodes.len().to_u32()
+        d_nd.len = 1u32
+        if explicit_end { d_nd.hdr |= FLAG_DOC_END }
+        p.nodes.set(d_idx.to_u64(), d_nd)
+        doc_count += 1u32
+        after_doc_end = explicit_end
+        reset_directives(mut p)
+        reset_anchor_index(mut p)
+    }
+    if p.next_json_only < n {
+        fail make_json_only_err(src, p.next_json_only)
+    }
+    if p.has_directives {
+        fail make_err(src, .InvalidDirective, p.pos, "directive without document start '---'")
+    }
+}
+
+priv fn estimate_nodes(src: [u8]) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = 0u64
+    while i < n && is_ws_or_break(src[i]) { i += 1u64 }
+    if i < n && (src[i] == '{' || src[i] == '[') {
+        n / 8u64 + 16u64
+    } else {
+        n / 12u64 + 16u64
+    }
+}
+
+priv const MAX_INITIAL_NODE_RESERVE: u64 = 1_048_576u64
+
+priv fn swap_parser_buffers(mut p: Parser, mut scratch: ParseScratch, mut doc: Doc) {
+    std.mem.swap(mut p.nodes, mut doc.nodes)
+    std.mem.swap(mut p.arena, mut doc.arena)
+    std.mem.swap(mut p.props, mut doc.props)
+    std.mem.swap(mut p.docs, mut doc.docs)
+    std.mem.swap(mut p.anchors, mut doc.anchors)
+    std.mem.swap(mut p.frames, mut scratch.frames)
+    std.mem.swap(mut p.tag_handles, mut scratch.tag_handles)
+    std.mem.swap(mut p.outer_props, mut scratch.outer_props)
+    std.mem.swap(mut p.keys, mut scratch.keys)
+    std.mem.swap(mut p.anchor_tab, mut scratch.anchor_tab)
+    std.mem.swap(mut p.anchor_hashes, mut scratch.anchor_hashes)
+}
+
+/// Expects `doc` to be freshly reset; restores retained buffer capacities on both exit paths.
+priv fn parse_buffers(
+    src: [u8], opts: Options, allow_multi: bool, first_json_only: u64,
+    mut scratch: ParseScratch, mut doc: Doc,
+) fails { Error } {
+    scratch.clear()
+    let p = Parser {
+        nodes: std.buf.new<RawNode>(),
+        arena: std.bytes.Bytes.new(),
+        props: std.buf.new<NodeProps>(),
+        docs: std.buf.new<NodeId>(),
+        anchors: std.buf.new<AnchorEntry>(),
+        frames: std.buf.new<Frame>(),
+        tag_handles: std.buf.new<TagHandle>(),
+        outer_props: std.buf.new<PendingProp>(),
+        keys: empty_key_classes(),
+        anchor_tab: std.buf.new<u32>(),
+        anchor_hashes: std.buf.new<u64>(),
+        anchor_count: 0,
+        pos: 0,
+        line_start: 0,
+        next_json_only: first_json_only,
+        doc_idx: 0,
+        seen_yaml_dir: false,
+        has_directives: false,
+        allow_multi: allow_multi,
+        opts: opts,
+    }
+    swap_parser_buffers(mut p, mut scratch, mut doc)
+    let est = std.num.min(estimate_nodes(src), std.num.min(opts.max_nodes, MAX_INITIAL_NODE_RESERVE))
+    if est > 0 { p.nodes.reserve(est) }
+    let ok = false
+    defer {
+        swap_parser_buffers(mut p, mut scratch, mut doc)
+        if !ok { doc.reset() }
+        scratch.clear()
+        doc.max_alias_expansions = opts.max_alias_expansions
+    }
+    parse_stream(src, mut p)?
+    ok = true
+}
+
+priv fn parse_into_core(
+    src: [u8], opts: Options, allow_multi: bool, copy_src: bool,
+    mut scratch: ParseScratch, mut doc: Doc,
+) fails { Error } {
+    let n: u64 = src.len
+    let limit: u64 = if opts.max_input_bytes < MAX_SAFE_INPUT { opts.max_input_bytes } else { MAX_SAFE_INPUT }
+    doc.reset()
+    if n > limit {
+        fail Error {
+            kind: .InputTooLarge,
+            line: 1u64,
+            col: 1u64,
+            offset: limit,
+            msg: "input exceeds maximum allowed size",
+        }
+    }
+    let max_u31: u64 = TAG_LEN_MASK.to_u64()
+    let eff_opts: Options = opts
+    if eff_opts.max_decoded_bytes > max_u31 { eff_opts.max_decoded_bytes = max_u31 }
+    if eff_opts.max_nodes > max_u31 { eff_opts.max_nodes = max_u31 }
+    let first_json_only = validate_utf8_and_printable(src)?
+    parse_buffers(src, eff_opts, allow_multi, first_json_only, mut scratch, mut doc)?
+    doc.src_len = n
+    if copy_src && n > 0u64 {
+        doc.src.push_bytes(src)
+    }
+    doc.has_src = copy_src || n == 0u64
+}

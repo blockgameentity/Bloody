@@ -1,0 +1,328 @@
+namespace blood.query;
+
+priv fn read_block_fresh(mut cache: Cache, image: Image, block: StoredBlock) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
+    pack_map_close(mut cache.maps.base)
+    pack_map_close(mut cache.maps.tail)
+    cache_read_block(mut cache, image, block)?
+}
+
+test "a small link edit shares both records with the base and reopens independently of earlier edits" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let id = blood_core.DefId { hi: 7, lo: 1 }
+            let request = image_request(id, .Link)
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            let pin = log_pin()?
+            let product = member_product(id, .Link)
+            let probe = blood_core.Probe { product, domain: request.domains.link }
+            for i in 0..8 {
+                // Shift the tail instead of just flipping one fixed-size field.
+                let bytes = std.rand.stream_bytes(if i == 5 { 81 } else { 42 }, WIDE_BLOCK)
+                for j in 0..i { bytes.insert_copy(301, j.to_u8())? }
+                bytes.insert_copy(9001, (2 * i).to_u8())?
+                let output = blood_core.Output { facet: .LinkInputs, answer: .Ready(bytes.clone()) }
+                let cache = open_cache(pin, request)?
+                let task = cache.ordinals.task(product)?
+                let facet = stage_blob(mut cache, product, output, blood_core.projection(output), .None)?
+                let wave = Wave { domains: request.domains, parameters: Map.new() }
+                wave.computed.insert(product, [output.clone()])
+                replace_memo(mut cache, task, .Some(Memo { probe, operands: [bytes.clone()], reads: [], peers: [], outputs: [facet] }))?
+                engine_install(mut cache, request, pin.fence, mut wave)
+                let current = read_index(request.cache_dir, .Selection)?
+                assert cache.stats.work.staged_rebases == (if i == 6 { 1u64 } else { 0u64 })
+                let reader = open_cache(pin, request)?
+                let kept = read_memo(mut reader, probe)? ?? fail NotFound {}
+                assert kept.operands == [bytes]
+                assert read_blob(mut reader, output_key(product, .LinkInputs), kept.outputs[0].blob)? == output
+                let run = reader.graph.runs[reader.graph.runs.len() - 1]
+                let body = run.blocks[0].clone()
+                let page_form = run.leaves[0].block.form
+                if i == 0 || i == 6 {
+                    // The unrelated edit at 5 forces rotation. No old-slot dependency survives.
+                    assert current.image.base == current.image.length
+                    assert body.form is .Anchor && page_form is .Anchor
+                } else if i == 5 {
+                    assert body.form is .Direct && page_form is .Direct
+                } else {
+                    assert cache.stats.work.staged_splices == 2 && cache.stats.work.staged_segment_bytes < WIDE_BLOCK / 8
+                    assert body.form is .Splice && page_form is .Splice
+                }
+                if i == 4 {
+                    let path = pack_path(reader.pack_dir, "memo", current.image.tail)
+                    let raw = std.sys.Fs.read(path)?
+                    let earlier = reader.graph.runs[1].blocks[0].span.at - current.image.base
+                    raw[earlier] = raw[earlier] ^ 1u8
+                    std.sys.Fs.write(path, raw)?
+                    assert read_block_fresh(mut reader, current.image, body)? == blood_core.packed(output)
+                    let at = body.span.at - current.image.base
+                    raw[at] = raw[at] ^ 1u8
+                    std.sys.Fs.write(path, raw)?
+                    assert (try read_block_fresh(mut reader, current.image, body)) is .Err(.Damaged)
+                    raw[at] = raw[at] ^ 1u8
+                    // The frozen half of the splice is a separate pack. Damage
+                    // there fails the reconstruction, never a silent copy.
+                    let .Splice(source) = body.form else { fail NotFound {} }
+                    let frozen_path = pack_path(reader.pack_dir, "memo", .None)
+                    let frozen = std.sys.Fs.read(frozen_path)?
+                    frozen[source.at] = frozen[source.at] ^ 1u8
+                    std.sys.Fs.write(frozen_path, frozen)?
+                    assert (try read_block_fresh(mut reader, current.image, body)) is .Err(.Damaged)
+                    frozen[source.at] = frozen[source.at] ^ 1u8
+                    std.sys.Fs.write(frozen_path, frozen)?
+                    raw[earlier] = raw[earlier] ^ 1u8
+                    // As for any interrupted append, a longer file must verify the sealed root.
+                    raw.push(0u8)
+                    std.sys.Fs.write(path, raw)?
+                }
+                if i == 7 {
+                    let .Splice(base) = body.form else { fail NotFound {} }
+                    let path = pack_path(reader.pack_dir, "memo", .None)
+                    let raw = std.sys.Fs.read(path)?
+                    raw[base.at] = raw[base.at] ^ 1u8
+                    std.sys.Fs.write(path, raw)?
+                    assert (try read_block_fresh(mut reader, current.image, body)) is .Err(.Damaged)
+                }
+            }
+        }
+    }
+}
+
+test "a splice must reconstruct exactly one bounded authenticated byte string" {
+    let base = std.rand.stream_bytes(81, 20000)
+    let next = base.clone()
+    next.insert_copy(239, 191u8)?
+    next[7963] = next[7963] ^ 1u8
+    let raw = splice_block(base.view_of(), next.view_of()) ?? fail NotFound {}
+    let patch = blood_core.unpacked_within<Splice>(raw.view_of(), QUERY_UNPACK_LIMIT)?
+    assert apply_splice(base.view_of(), patch)? == next
+    patch.length += 1
+    assert (try apply_splice(base.view_of(), patch)) is .Err(.Damaged)
+    patch.length -= 1
+    base[0] = base[0] ^ 1u8
+    assert (try apply_splice(base.view_of(), patch)) is .Err(.Damaged)
+    patch.runs[0].at = std.u32.MAX
+    assert (try apply_splice(base.view_of(), patch)) is .Err(.Damaged)
+}
+
+priv fn tail_edit(mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, out: blood_core.Output, key: blood_core.InputKey) needs { std.sys.Fs } fails { CacheFault } {
+    let product = probe.product
+    let task = cache.ordinals.task(product)?
+    let node = observe_node(mut cache.ordinals, product, blood_core.Read { selector: .Input(key), seen: .Absent })?
+    let facet = stage_blob(mut cache, product, out, blood_core.projection(out), .None)?
+    wave.computed.insert(product, [out.clone()])
+    replace_memo(mut cache, task, .Some(Memo { probe, reads: [node], peers: [], outputs: [facet] }))?
+}
+
+test "a small edit history never rewrites the untouched selection" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let id = blood_core.DefId { hi: 7, lo: 1 }
+            let request = image_request(id, .Link)
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            let pin = log_pin()?
+            let domain = request.domains.link
+            let cold = blood_core.Probe { product: member_product(id, .Link), domain }
+            let hot = blood_core.Probe { product: member_product(blood_core.DefId { hi: 7, lo: 40 }, .Link), domain }
+            let other = blood_core.Probe { product: member_product(blood_core.DefId { hi: 7, lo: 72 }, .Link), domain }
+            let gone = blood_core.Probe { product: member_product(blood_core.DefId { hi: 7, lo: 101 }, .Link), domain }
+            let key = blood.store_v2.member(id, .Form)
+            let large = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(6, 65536)) }
+            let first = open_cache(pin, request)?
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            // Four pages: cold, edited, changed once, then a deleted page.
+            for i in 1..102 {
+                let _ = first.ordinals.task(member_product(blood_core.DefId { hi: 7, lo: i }, .Link))?
+            }
+            tail_edit(mut first, mut wave, cold, large, key)?
+            tail_edit(mut first, mut wave, hot, log_output(0), key)?
+            tail_edit(mut first, mut wave, other, log_output(0), key)?
+            tail_edit(mut first, mut wave, gone, log_output(1), key)?
+            engine_install(mut first, request, pin.fence, mut wave)
+            let original = read_index(request.cache_dir, .Selection)?.image
+            let saved = open_cache(pin, request)?
+            let folds = 0u64
+            for i in 1..129 {
+                let prior = open_cache(pin, request)?
+                let cache = open_cache(pin, request)?
+                let next = Wave { domains: request.domains, parameters: Map.new() }
+                let changed = blood.store_v2.member(blood_core.DefId { hi: 9, lo: i }, .Form)
+                tail_edit(mut cache, mut next, hot, log_output(i), changed)?
+                if i == 2 {
+                    tail_edit(mut cache, mut next, other, log_output(999), key)?
+                    let remove = cache.ordinals.task(gone.product)?
+                    replace_memo(mut cache, remove, .None)?
+                }
+                next.held.insert(saved.ordinals.prefix + 1, .Parent)
+                engine_install(mut cache, request, pin.fence, mut next)
+                let seal = read_index(request.cache_dir, .Selection)?
+                assert cache.dirty.len() == 0 && cache.parent == .Some(seal)
+                assert cache.stats.work.staged_segment_bytes < original.base / 4
+                assert cache.stats.work.staged_rebases == 0
+                if cache.stats.work.staged_folds != 0 {
+                    folds += 1
+                    assert seal.intern_len == saved.ordinals.prefix + 1 && next.held.len() == 0
+                    let now = read_memo(mut cache, hot)? ?? fail NotFound {}
+                    assert cache.ordinals.observation(now.reads[0])? == .Input(changed)
+                    assert cache.graph.runs.len() == 2 && cache.ordinals.frames.len() == 2
+                    assert cache.stats.work.staged_ordinal_bytes == std.sys.Fs.stat(cache.ordinals.path)?.len
+                    // The completed fold unlinked the retired tail, so an unmapped pre-fold
+                    // handle (and SimFs ReadAt) misses cleanly as Missing.
+                    assert (try read_memo(mut prior, hot)) is .Err(.Missing)
+                    // The writer opened before this fold lost the race.
+                    engine_install(mut prior, request, pin.fence, mut next)
+                    assert read_index(request.cache_dir, .Selection)? == seal
+                }
+                assert seal.image.slot == original.slot && seal.image.base == original.base
+                let fresh = open_cache(pin, request)?
+                if i >= 2 { assert read_memo(mut fresh, gone)? is .None }
+                let word = fresh.ordinals.task(hot.product)?
+                assert readers(mut fresh, .Input(changed))? == [word]
+                let row = read_memo(mut fresh, hot)? ?? fail NotFound {}
+                assert read_blob(mut fresh, output_key(hot.product, .DevInput), row.outputs[0].blob)? == log_output(i)
+                let held = read_memo(mut cache, other)? ?? fail NotFound {}
+                let expected = if i < 2 { 0u64 } else { 999u64 }
+                assert read_blob(mut cache, output_key(other.product, .DevInput), held.outputs[0].blob)? == log_output(expected)
+            }
+            assert folds >= 2
+            // Cold answers still load independently, including on a lazy reader pinned at the base.
+            let old = read_memo(mut saved, cold)? ?? fail NotFound {}
+            assert read_blob(mut saved, output_key(cold.product, .DevInput), old.outputs[0].blob)? == large
+        }
+    }
+}
+
+test "an interrupted fold preserves the parent, pending edit and both lazy readers" {
+    provide { MemQuerySnapSlot } {
+        provide { QuerySnapDisk } {
+            provide { std.sys.SimFs } {
+                let id = blood_core.DefId { hi: 7, lo: 1 }
+                let request = image_request(id, .Link)
+                let domain = request.domains.link
+                let one = blood_core.Probe { product: member_product(id, .Link), domain }
+                let two = blood_core.Probe { product: member_product(blood_core.DefId { hi: 7, lo: 2 }, .Link), domain }
+                let key = blood.store_v2.member(id, .Form)
+                let wide = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(3, 16384)) }
+
+                let pin = log_pin()?
+                std.sys.Fs.make_dir_all(request.cache_dir)?
+                let setup_wave = Wave { domains: request.domains, parameters: Map.new() }
+                let cache = open_cache(pin, request)?
+                tail_edit(mut cache, mut setup_wave, one, wide.clone(), key)?
+                tail_edit(mut cache, mut setup_wave, two, log_output(0), key)?
+                engine_install(mut cache, request, pin.fence, mut setup_wave)
+                let n = 0u64
+                while install_kind(cache)? is .Append {
+                    n += 1
+                    assert n < 24
+                    let changed = blood.store_v2.member(blood_core.DefId { hi: 9, lo: n }, .Form)
+                    tail_edit(mut cache, mut setup_wave, two, log_output(n), changed)?
+                    engine_install(mut cache, request, pin.fence, mut setup_wave)
+                }
+                assert install_kind(cache)? is .Fold
+                let parent = read_index(request.cache_dir, .Selection)?
+                let last = blood.store_v2.member(blood_core.DefId { hi: 9, lo: n + 1 }, .Form)
+                let previous = blood.store_v2.member(blood_core.DefId { hi: 9, lo: n }, .Form)
+                let expected_prior = log_output(n)
+
+                // `SimFs.ops` increments monotonically and is not reset by `Disk.faults`, so every
+                // cut `<= base_ops` was a no-op. Snapshot once and sweep the exact active range.
+                let base_ops = QuerySnapSlot.snapshot()
+                let failed = 0u64
+                let after_ids = false
+                for cut in (base_ops + 1)..640 {
+                    let _ = QuerySnapSlot.restore()
+                    let reader = open_cache(pin, request)?
+                    let writer = open_cache(pin, request)?
+                    let wave = Wave { domains: request.domains, parameters: Map.new() }
+                    tail_edit(mut writer, mut wave, two, log_output(n + 1), last)?
+                    let pending = read_memo(mut writer, two)? ?? fail NotFound {}
+                    wave.held.insert(pending.reads[0], .Parent)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                    engine_install(mut writer, request, pin.fence, mut wave)
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    if writer.parent != .Some(parent) {
+                        if after_ids { break }
+                        continue
+                    }
+                    failed += 1
+                    if writer.stats.work.staged_ordinal_bytes != 0 { after_ids = true }
+                    assert read_index(request.cache_dir, .Selection)? == parent
+                    assert open_cache(pin, request)?.parent == .Some(parent)
+                    assert writer.ordinals.prefix == parent.intern_len && wave.held.contains(pending.reads[0])
+                    assert writer.ordinals.observation(pending.reads[0])? == .Input(last)
+                    assert read_memo(mut writer, two)? == .Some(pending)
+                    let original = read_memo(mut writer, one)? ?? fail NotFound {}
+                    assert read_blob(mut writer, output_key(one.product, .DevInput), original.outputs[0].blob)? == wide
+                    let prior = read_memo(mut reader, two)? ?? fail NotFound {}
+                    assert read_blob(mut reader, output_key(two.product, .DevInput), prior.outputs[0].blob)? == expected_prior
+                    assert reader.ordinals.observation(prior.reads[0])? == .Input(previous)
+                }
+                // Cut every membership stripe and the final index write.
+                assert failed > BANDS && after_ids
+            }
+        }
+    }
+}
+
+test "a fold keeps task words and ordered optional reads on both sides of a specialization" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let pin = log_pin()?
+            let owner = blood_core.DefId { hi: 7, lo: 1 }
+            let request = image_request(owner, .Link)
+            std.sys.Fs.make_dir_all(request.cache_dir)?
+            let domain = request.domains.link
+            let cold = blood_core.Probe { product: member_product(owner, .Link), domain }
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            let cache = open_cache(pin, request)?
+            let key = blood.store_v2.member(owner, .Form)
+            let wide = blood_core.Output { facet: .DevInput, answer: .Ready(std.rand.stream_bytes(4, 32768)) }
+            tail_edit(mut cache, mut wave, cold, wide, key)?
+            engine_install(mut cache, request, pin.fence, mut wave)
+            let old = observe_node(mut cache.ordinals, cold.product, blood_core.Read {
+                selector: .Input(blood.store_v2.member(blood_core.DefId { hi: 8, lo: 1 }, .Form)), seen: .Absent
+            })?
+            let spec = blood_core.input_digest(b"closed")
+            let product = blood_core.Product { specialization: .Some(spec), ..cold.product }
+            let task = cache.ordinals.task(product)?
+            assert task_ordinal(task) == old + 1
+            let probe = blood_core.Probe { product, domain }
+            let out = log_output(52)
+            tail_edit(mut cache, mut wave, probe, out, key)?
+            let input = blood_core.Read { selector: .Input(key), seen: .Absent }
+            let other = blood_core.Read { selector: .Output(output_key(cold.product, .DevInput)), seen: .Absent }
+            let first = observe_node(mut cache.ordinals, product, input)?
+            let gap = observe_node(mut cache.ordinals, product, blood_core.Read {
+                selector: .Input(blood.store_v2.member(blood_core.DefId { hi: 8, lo: 3 }, .Form)), seen: .Absent
+            })?
+            let last = observe_node(mut cache.ordinals, product, other)?
+            let row = read_memo(mut cache, probe)? ?? fail NotFound {}
+            row.reads = [last, first, last]
+            row.operands = [[7u8], [9u8]]
+            replace_memo(mut cache, task, .Some(move row))?
+            engine_install(mut cache, request, pin.fence, mut wave)
+            let base = cache.ordinals.task(cold.product)?
+            while install_kind(cache)? is .Append {
+                pg_mark(mut cache, task_ordinal(base))
+                engine_install(mut cache, request, pin.fence, mut wave)
+                assert cache.dirty.len() == 0
+            }
+            assert install_kind(cache)? is .Fold
+            cache = open_cache(pin, request)?
+            wave.held.insert(gap, .Parent)
+            pg_mark(mut cache, task_ordinal(base))
+            engine_install(mut cache, request, pin.fence, mut wave)
+            assert cache.stats.work.staged_folds == 1 && wave.held.len() == 0
+            let resident = read_memo(mut cache, probe)? ?? fail NotFound {}
+            assert resident.reads == [gap, first, gap] && resident.operands == [[7u8], [9u8]]
+            let fresh = open_cache(pin, request)?
+            assert read_memo(mut fresh, probe)? == .Some(resident)
+            assert fresh.ordinals.task(product)? == task && task_product(mut fresh, task)? == product
+            assert fresh.ordinals.instances.get_cloned(owner) == .Some([task_ordinal(task)])
+            assert fresh.ordinals.missing.get_cloned(base.to_u32()) == .Some([blood_core.Facet.DevInput])
+            let missing = Node.Output { task: base.to_u32(), facet: .DevInput, seen: .Absent }
+            assert fresh.ordinals.observation(gap)? == missing
+            assert readers(mut fresh, missing)? == [task]
+        }
+    }
+}

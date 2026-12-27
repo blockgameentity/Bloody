@@ -1,0 +1,1009 @@
+/// Unix child process execution over `posix_spawnp` + `std.perf.wait4_rusage`, streaming
+/// BLAKE3/SHA-256 (default BLAKE3) stdout capture, and Unix host CPU/OS/kernel probing.
+namespace bbench
+
+@derive(Copy)
+priv enum UnixRunError {
+    Pipe { code: i32 },
+    Init { code: i32 },
+    Spawn { code: i32 },
+    Read { code: i32 },
+    Wait { code: i32 },
+}
+
+/// Exclusive upper bound on supported Linux CPU core indices (`--pin 0..1023`).
+priv const LINUX_MAX_CPU: u64 = 1024u64
+
+/// Returns a `LinuxCpuSet` containing only `cpu`, or `None` if `cpu >= 1024`.
+priv fn linux_cpu_set_single(cpu: u64) -> Option<LinuxCpuSet> {
+    if cpu >= LINUX_MAX_CPU {
+        return .None
+    }
+    let bits: [u64; 16] = [0u64; 16]
+    let word: u64 = cpu / 64u64
+    let bit: u64 = cpu % 64u64
+    bits[word] = 1u64 << bit
+    .Some(LinuxCpuSet { bits })
+}
+
+/// Reads the calling Linux thread's current CPU affinity mask.
+priv fn linux_current_affinity() -> Result<LinuxCpuSet, i32> needs { std.os.Libc, BenchWaitSys } {
+    let mask: LinuxCpuSet = LinuxCpuSet { bits: [0u64; 16] }
+    match linux_sched_getaffinity_128(0i64, mut mask) {
+        .Ok(()) => .Ok(mask),
+        .Err(code) => .Err(code),
+    }
+}
+
+/// Linear guard holding the parent thread's saved Linux CPU affinity mask while `--pin` is active.
+priv linear struct CpuPinGuard {
+    priv active: bool,
+    priv saved: LinuxCpuSet,
+}
+
+/// Saves the current Linux thread affinity mask and pins the calling thread (and any spawned
+/// `posix_spawnp` child) to `cpu`. Fails cleanly without altering the mask when `sched_setaffinity`
+/// is rejected or the host is not Linux.
+priv fn acquire_cpu_pin(pin_cpu: Option<u64>) -> Result<CpuPinGuard, SuiteError> needs { std.os.Libc, BenchWaitSys } {
+    let .Some(cpu) = pin_cpu else {
+        return .Ok(CpuPinGuard { active: false, saved: LinuxCpuSet { bits: [0u64; 16] } })
+    }
+    if !std.os.linux() {
+        return .Err(SuiteError.Unsupported { message: "--pin is only supported on Linux" })
+    }
+    let .Some(target) = linux_cpu_set_single(cpu) else {
+        return .Err(SuiteError.Unsupported { message: "--pin CPU index ($cpu) must be less than $LINUX_MAX_CPU" })
+    }
+    let saved: LinuxCpuSet = match linux_current_affinity() {
+        .Ok(m) => m,
+        .Err(code) => return .Err(SuiteError.Unsupported { message: "--pin $cpu: sched_getaffinity failed: ${errno_msg(code)}" }),
+    }
+    match linux_sched_setaffinity_128(0i64, mut target) {
+        .Ok(()) => .Ok(CpuPinGuard { active: true, saved }),
+        .Err(code) => .Err(SuiteError.Unsupported { message: "--pin $cpu: sched_setaffinity failed: ${errno_msg(code)}" }),
+    }
+}
+
+/// Restores the saved Linux CPU affinity mask captured by [[acquire_cpu_pin]].
+priv fn release_cpu_pin(move guard: CpuPinGuard) needs { std.os.Libc, BenchWaitSys } {
+    let CpuPinGuard { active, saved } = move guard
+    if !active || !std.os.linux() {
+        return
+    }
+    if linux_sched_setaffinity_128(0i64, mut saved) is .Err(code) {
+        let _ = try std.os.Libc.write(2i32, std.bytes.of_str("bbench: warning: failed to restore CPU affinity: ${errno_msg(code)}\n").view_of())
+    }
+}
+
+/// Whether `path` (following symlinks) is a regular file executable by the invoking effective
+/// user/group (`faccessat(AT_FDCWD, path, X_OK, AT_EACCESS)`).
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let is_file: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !is_file {
+        return false
+    }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _: i32 = std.os.DirFd.into_raw(move cwd) }
+    cwd.access_bytes(path, std.os.X_OK)
+}
+
+/// Resolves a bare Unix command name against `path_env` once before the timed loop so
+/// `posix_spawnp` receives a path containing `/` and never walks `PATH` inside the timing
+/// bracket. Empty `PATH` segments are skipped; relative `PATH` entries resolve against the parent
+/// working directory (falling back to the resolved parent working directory joined with the match
+/// when `Fs.resolve` fails on the match itself, and propagating the `IoError` when neither yields
+/// an absolute path); paths already containing `/`, empty `path_env`, and unresolved names stay
+/// unchanged.
+priv fn resolve_unix_exec_path(prog: str, path_env: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs, std.os.Libc } {
+    if prog.len() == 0 || prog.contains("/") || path_env.len() == 0 {
+        return .Ok(prog.clone())
+    }
+    for dir in path_env.split(":") {
+        if dir.len() == 0 { continue }
+        let full: str = if dir.ends_with("/") { "$dir$prog" } else { "$dir/$prog" }
+        if is_executable_file(full) {
+            if full.starts_with("/") {
+                return .Ok(full)
+            }
+            let resolve_err: Option<std.sys.IoError> = match (try std.sys.Fs.resolve(full)) {
+                .Ok(abs) => {
+                    if abs.starts_with("/") {
+                        return .Ok(abs)
+                    }
+                    .None
+                },
+                .Err(err) => .Some(err),
+            }
+            return match (try std.sys.Fs.resolve(".")) {
+                .Ok(cwd) => {
+                    if cwd.starts_with("/") {
+                        .Ok(join_cwd_for(.Some(cwd), full, 0u8))
+                    } else {
+                        .Err(resolve_err ?? std.sys.io(std.sys.IoKind.Invalid, full))
+                    }
+                },
+                .Err(cwd_err) => .Err(resolve_err ?? cwd_err),
+            }
+        }
+    }
+    .Ok(prog.clone())
+}
+
+priv fn errno_msg(code: i32) -> str {
+    std.os.Errno.message(std.os.Errno { code })
+}
+
+/// Converts a `(Exit, RusageDelta)` tuple from `std.perf.wait4_rusage` into `ReapedUsage`.
+priv fn rusage_to_reaped(exit: std.sys.Exit, ru: std.perf.RusageDelta) -> ReapedUsage {
+    ReapedUsage {
+        exit_code: exit_to_code(exit),
+        peak_rss_bytes: ru.peak_rss_bytes ?? 0u64,
+        user_ns: ru.user_ns,
+        sys_ns: ru.sys_ns,
+        minor_faults: .Some(ru.minor_faults),
+        major_faults: .Some(ru.major_faults),
+        voluntary_csw: .Some(ru.voluntary_csw),
+        involuntary_csw: .Some(ru.involuntary_csw),
+        page_faults: .Some(ru.minor_faults.saturating_add(ru.major_faults)),
+    }
+}
+
+priv fn reap_unix_child(pid: i32) -> ReapedUsage needs { std.sys.Process } fails { std.os.Errno } {
+    let (exit, ru): (std.sys.Exit, std.perf.RusageDelta) = std.perf.wait4_rusage(pid)?
+    rusage_to_reaped(exit, ru)
+}
+
+/// Linux `ptrace(2)` and `waitpid(2)` constants shared by `x86_64` and `aarch64`.
+priv const PTRACE_TRACEME: i32 = 0i32
+priv const PTRACE_CONT: i32 = 7i32
+priv const PTRACE_SETOPTIONS: i32 = 0x4200i32
+priv const PTRACE_O_TRACEFORK: u64 = 0x0000_0002u64
+priv const PTRACE_O_TRACEVFORK: u64 = 0x0000_0004u64
+priv const PTRACE_O_TRACECLONE: u64 = 0x0000_0008u64
+priv const PTRACE_O_TRACEEXEC: u64 = 0x0000_0010u64
+priv const PTRACE_O_TRACEEXIT: u64 = 0x0000_0040u64
+priv const PTRACE_O_EXITKILL: u64 = 0x0010_0000u64
+priv const PTRACE_EVENT_FORK: i32 = 1i32
+priv const PTRACE_EVENT_VFORK: i32 = 2i32
+priv const PTRACE_EVENT_CLONE: i32 = 3i32
+priv const PTRACE_EVENT_EXEC: i32 = 4i32
+priv const PTRACE_EVENT_EXIT: i32 = 6i32
+priv const LINUX_WAIT_ALL: i32 = 0x4000_0000i32
+priv const LINUX_SIGKILL: i32 = 9i32
+priv const PROBE_EXIT_DENIED: i32 = 125i32
+priv const PROBE_EXIT_SETUP: i32 = 126i32
+priv const PROBE_EXIT_EXEC: i32 = 127i32
+
+/// Outcome of an untimed Linux post-`execve` peak RSS probe.
+@derive(Copy, std.Eq, std.Show)
+priv enum RssProbeResult {
+    Measured { bytes: u64 },
+    Denied,
+    Unavailable,
+}
+
+/// Whether `child_rss` from `wait4(2)` is indistinguishable from the parent's inherited `ru_maxrss`
+/// floor on Linux. Linux folds the pre-`execve` `mm->hiwater_rss` (shared with the parent under
+/// glibc `posix_spawnp`'s `CLONE_VM | CLONE_VFORK`) into the child's `signal->maxrss` before
+/// switching to the new address space; macOS `posix_spawnp` creates a fresh task so it is immune.
+priv fn rss_is_floored(is_linux: bool, child_rss: u64, parent_peak_rss: u64) -> bool {
+    is_linux && parent_peak_rss > 0u64 && child_rss > 0u64 && child_rss <= parent_peak_rss
+}
+
+/// Parses the `VmHWM:` line (in KiB) from Linux `/proc/<pid>/status` and returns bytes.
+priv fn parse_proc_vmhwm_bytes(status_text: str) -> Option<u64> {
+    for line in status_text.split("\n") {
+        if !line.starts_with("VmHWM:") {
+            continue
+        }
+        let rest: str = line[6..line.len()].trim()
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let b: u8 = rest.byte(end)
+            if b < '0' || b > '9' {
+                break
+            }
+            end += 1u64
+        }
+        if end == 0u64 || rest[end..rest.len()].trim() != "kB" {
+            return .None
+        }
+        let kib: u64 = try { std.text.parse_u64(rest[0..end])? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if kib == 0u64 || kib > std.u64.MAX / 1024u64 {
+            return .None
+        }
+        return .Some(kib * 1024u64)
+    }
+    .None
+}
+
+priv fn pid_vec_contains(pids: [i32], target: i32) -> bool {
+    for p in pids {
+        if p == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pid_vec_remove(mut pids: Vec<i32>, target: i32) {
+    for i in 0..pids.len() {
+        if pids[i] == target {
+            let _ = pids.swap_remove(i) ?? 0i32
+            return
+        }
+    }
+}
+
+priv fn pack_cstr_ptrs(items: [str]) -> Option<Vec<u64>> needs { std.mem.Arena } {
+    let out: Vec<u64> = Vec.with_capacity(items.len() + 1u64)
+    for item in items {
+        let cs: std.ffi.CStr = try { std.ffi.CStr.from_str(item)? } catch {
+            std.Malformed { .. } => return .None,
+        }
+        out.push(cs.as_ptr())
+    }
+    out.push(0u64)
+    .Some(out)
+}
+
+priv fn linux_wait_pid_retry(pid: i32, options: i32, mut st: std.sys.SpawnStatus) -> Option<i32> needs { std.sys.ProcSys } {
+    if !std.os.linux() { return .None }
+    loop {
+        let res: Result<i32, i32> = try {
+            .Ok(std.sys.ProcSys.wait(pid, mut st, options)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match res {
+            .Ok(wp) => return .Some(wp),
+            .Err(code) => if code != std.os.EINTR { return .None },
+        }
+    }
+}
+
+priv fn linux_probe_child_exec(
+    path_c: std.ffi.CStr,
+    argv_ptrs: [u64],
+    envp_ptrs: [u64],
+    stdin_c: std.ffi.CStr,
+    cwd_c: Option<std.ffi.CStr>,
+    sigdef_bits: u64,
+    unblock_bits: u64,
+) needs { std.os.Libc, std.sys.ProcSys, BenchWaitSys } {
+    if !std.os.linux() { return }
+    let in_fd: i32 = try { std.os.Libc.open_cstr(stdin_c, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+    if in_fd < 0i32 { std.sys.ProcSys._exit(PROBE_EXIT_SETUP) }
+    if in_fd != 0i32 {
+        if BenchWaitSys.linux_dup2(in_fd, 0i32) < 0i32 { std.sys.ProcSys._exit(PROBE_EXIT_SETUP) }
+        std.sys.close_raw(in_fd)
+    }
+    let out_fd: i32 = try { std.os.Libc.open_cstr(c"/dev/null", std.os.O_WRONLY, 0u32)? } catch { std.os.Errno { .. } => -1i32 }
+    if out_fd < 0i32 { std.sys.ProcSys._exit(PROBE_EXIT_SETUP) }
+    if out_fd != 1i32 && BenchWaitSys.linux_dup2(out_fd, 1i32) < 0i32 { std.sys.ProcSys._exit(PROBE_EXIT_SETUP) }
+    if out_fd != 2i32 && BenchWaitSys.linux_dup2(out_fd, 2i32) < 0i32 { std.sys.ProcSys._exit(PROBE_EXIT_SETUP) }
+    if out_fd > 2i32 { std.sys.close_raw(out_fd) }
+    if cwd_c is .Some(dir) && BenchWaitSys.linux_chdir(dir) != 0i32 {
+        std.sys.ProcSys._exit(PROBE_EXIT_SETUP)
+    }
+    // Reset owning-guard SIG_IGN dispositions (such as SIGPIPE) before unblocking watcher-held
+    // signals; both signal(2) and sigprocmask(2) are async-signal-safe in this single-threaded
+    // post-fork child, and signal(2) avoids libc-specific struct sigaction layouts.
+    let rem: u64 = sigdef_bits
+    let bit: u64 = 0u64
+    while rem != 0u64 {
+        if (rem & 1u64) != 0u64 {
+            let sig: i32 = (bit + 1u64).to_i32()
+            if sig != 9i32 && sig != 19i32 && sig != 32i32 && sig != 33i32
+                && std.sys.ProcSys.signal(sig, std.os.SIG_DFL) == std.u64.MAX
+            {
+                std.sys.ProcSys._exit(PROBE_EXIT_SETUP)
+            }
+        }
+        rem = rem >> 1u64
+        bit += 1u64
+    }
+    if unblock_bits != 0u64 {
+        let unblock: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let prev: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        unblock.words[0] = unblock_bits
+        if std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut unblock, mut prev) != 0i32 {
+            std.sys.ProcSys._exit(PROBE_EXIT_SETUP)
+        }
+    }
+    if BenchWaitSys.linux_ptrace(PTRACE_TRACEME, 0i32, 0u64, 0u64) < 0i64 {
+        std.sys.ProcSys._exit(PROBE_EXIT_DENIED)
+    }
+    let _ = std.sys.ProcSys.kill(BenchWaitSys.linux_getpid(), std.os.SIGSTOP)
+    let _ = BenchWaitSys.linux_execvpe(path_c, argv_ptrs, envp_ptrs)
+    std.sys.ProcSys._exit(PROBE_EXIT_EXEC)
+}
+
+/// Runs the command once untimed on Linux under `PTRACE_O_TRACEEXIT` (plus fork/vfork/clone/exec
+/// tracing) and reads the peak `VmHWM` from `/proc/<pid>/status` right before each traced process
+/// tears down its `mm_struct`. Because `execve(2)` allocates a fresh `mm_struct`, `VmHWM` reflects
+/// only the child tree's own resident peak without inheriting `bbench`'s pre-`exec` `ru_maxrss`.
+/// All C strings and pointer tables are materialized before `fork(2)` so the child allocates nothing.
+priv fn linux_probe_peak_rss(
+    exec_path: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+    stdin_path: str,
+    cwd: Option<str>,
+) -> RssProbeResult needs { std.sys.Fs, std.os.Libc, BenchWaitSys } {
+    if !std.os.linux() {
+        return .Unavailable
+    }
+    provide { std.sys.ProcSys } {
+        let root: i32 = provide { std.mem.Arena } {
+            let path_c: std.ffi.CStr = try { std.ffi.CStr.from_str(exec_path)? } catch {
+                std.Malformed { .. } => return .Unavailable,
+            }
+            let stdin_c: std.ffi.CStr = try { std.ffi.CStr.from_str(stdin_path)? } catch {
+                std.Malformed { .. } => return .Unavailable,
+            }
+            let cwd_c: Option<std.ffi.CStr> = match cwd {
+                .Some(d) => .Some(try { std.ffi.CStr.from_str(d)? } catch {
+                    std.Malformed { .. } => return .Unavailable,
+                }),
+                .None => .None,
+            }
+            let .Some(argv_ptrs) = pack_cstr_ptrs(argv.view_of()) else { return .Unavailable }
+            let .Some(envp_ptrs) = pack_cstr_ptrs(envp.view_of()) else { return .Unavailable }
+            let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+            let sigdef_bits: u64 = held.sigdef
+            let unblock_bits: u64 = held.unblock
+            let pid: i32 = BenchWaitSys.linux_fork()
+            if pid == 0i32 {
+                linux_probe_child_exec(path_c, argv_ptrs.view_of(), envp_ptrs.view_of(), stdin_c, cwd_c, sigdef_bits, unblock_bits)
+                std.sys.ProcSys._exit(PROBE_EXIT_EXEC)
+            }
+            std.sys.WatchedSpawn.release(move held)
+            pid
+        }
+        if root < 0i32 {
+            return .Unavailable
+        }
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+        if linux_wait_pid_retry(root, 0i32, mut st).is_none() {
+            return .Unavailable
+        }
+        if (st.value & 0xffi32) != 0x7fi32 {
+            let exited: bool = (st.value & 0x7fi32) == 0i32
+            let code: i32 = (st.value >> 8i32) & 0xffi32
+            return if exited && code == PROBE_EXIT_DENIED { .Denied } else { .Unavailable }
+        }
+        let opts: u64 = PTRACE_O_TRACEEXIT
+            | PTRACE_O_TRACEEXEC
+            | PTRACE_O_TRACEFORK
+            | PTRACE_O_TRACEVFORK
+            | PTRACE_O_TRACECLONE
+            | PTRACE_O_EXITKILL
+        if BenchWaitSys.linux_ptrace(PTRACE_SETOPTIONS, root, 0u64, opts) < 0i64 {
+            let _ = std.sys.ProcSys.kill(root, LINUX_SIGKILL)
+            let _ = linux_wait_pid_retry(root, 0i32, mut st)
+            return .Denied
+        }
+        let seen: Vec<i32> = [root]
+        let root_execed: bool = false
+        let max_bytes: u64 = 0u64
+        let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, root, 0u64, 0u64)
+        let root_alive: bool = true
+        while root_alive {
+            let .Some(wp) = linux_wait_pid_retry(-1i32, LINUX_WAIT_ALL, mut st) else {
+                break
+            }
+            if wp <= 0i32 {
+                break
+            }
+            if (st.value & 0xffi32) != 0x7fi32 {
+                pid_vec_remove(mut seen, wp)
+                if wp == root {
+                    root_alive = false
+                }
+                continue
+            }
+            let sig: i32 = (st.value >> 8i32) & 0xffi32
+            let ev: i32 = (st.value >> 16i32) & 0xffffi32
+            if ev == PTRACE_EVENT_EXEC {
+                if wp == root {
+                    root_execed = true
+                }
+                let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, wp, 0u64, 0u64)
+            } else if ev == PTRACE_EVENT_EXIT {
+                if wp != root || root_execed {
+                    let status_txt: str = std.sys.Fs.read_text("/proc/$wp/status") ?? ""
+                    if parse_proc_vmhwm_bytes(status_txt) is .Some(b) && b > max_bytes {
+                        max_bytes = b
+                    }
+                }
+                let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, wp, 0u64, 0u64)
+            } else if ev == PTRACE_EVENT_FORK || ev == PTRACE_EVENT_VFORK || ev == PTRACE_EVENT_CLONE {
+                let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, wp, 0u64, 0u64)
+            } else {
+                let deliver: u64 = sig.to_u64()
+                if sig == std.os.SIGSTOP && !pid_vec_contains(seen.view_of(), wp) {
+                    seen.push(wp)
+                    deliver = 0u64
+                }
+                let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, wp, 0u64, deliver)
+            }
+        }
+        // Tear down and reap any surviving traced descendant (e.g. a daemonized grandchild) so the
+        // probe never leaves a stopped or zombie tracee behind.
+        for p in seen {
+            let _ = std.sys.ProcSys.kill(p, LINUX_SIGKILL)
+        }
+        loop {
+            let .Some(wp) = linux_wait_pid_retry(-1i32, LINUX_WAIT_ALL, mut st) else {
+                break
+            }
+            if wp <= 0i32 {
+                break
+            }
+            if (st.value & 0xffi32) == 0x7fi32 {
+                let _ = std.sys.ProcSys.kill(wp, LINUX_SIGKILL)
+                let _ = BenchWaitSys.linux_ptrace(PTRACE_CONT, wp, 0u64, 0u64)
+            }
+        }
+        if max_bytes > 0u64 { .Measured { bytes: max_bytes } } else { .Unavailable }
+    }
+}
+
+priv fn uts_field_str(uts: std.os.UtsName, field_index: u64) -> str {
+    let stride: u64 = if std.os.linux() { 65 } else { 256 }
+    let start: u64 = field_index * stride
+    let limit: u64 = start + stride
+    if limit > 1536 { return "" }
+    let end: u64 = std.bytes.find_byte(uts.bytes, start, limit, 0u8)
+    std.text.from_utf8_lossy(uts.bytes[start..end])
+}
+
+priv fn parse_linux_cpu_model(cpuinfo: str) -> str {
+    for line in cpuinfo.split("\n") {
+        let t: str = line.trim()
+        if t.starts_with("model name") || t.starts_with("Model") || t.starts_with("Processor") {
+            let col: u64 = std.text.find_byte_in(t, 0, t.len, ':')
+            if col < t.len {
+                let val: str = t[(col + 1)..t.len].trim()
+                if val.len > 0 {
+                    return val
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Snapshot of aggregate CPU jiffies and steal jiffies from Linux `/proc/stat` (`cpu ` line).
+@derive(Copy, std.Eq, std.Show)
+priv struct ProcStatCpu {
+    priv total: u64,
+    priv steal: u64,
+}
+
+/// Parses Linux `/proc/stat` and extracts total (columns 1..=8, excluding guest counters already
+/// folded into user/nice) and steal (column 8, 0-based index 7) from the aggregate `cpu` row.
+priv fn parse_proc_stat_cpu(text: str) -> Option<ProcStatCpu> {
+    for line in text.split("\n") {
+        if !(line.starts_with("cpu ") || line.starts_with("cpu\t")) {
+            continue
+        }
+        let n: u64 = line.len()
+        let i: u64 = 3u64
+        let col: u64 = 0u64
+        let total: u64 = 0u64
+        let steal: u64 = 0u64
+        while i < n && col < 8u64 {
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+                i += 1u64
+            }
+            let start: u64 = i
+            while i < n {
+                let b: u8 = line.byte(i)
+                if b == ' ' || b == '\t' || b == '\r' { break }
+                i += 1u64
+            }
+            if i == start { break }
+            let val: u64 = try { std.text.parse_u64(line[start..i])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            if total > std.u64.MAX - val { return .None }
+            total += val
+            if col == 7u64 { steal = val }
+            col += 1u64
+        }
+        return if col == 8u64 { .Some(ProcStatCpu { total, steal }) } else { .None }
+    }
+    .None
+}
+
+/// Computes CPU steal percentage delta between two `/proc/stat` snapshots, or `None` when unavailable or zero delta.
+priv fn compute_steal_pct(before: Option<ProcStatCpu>, after: Option<ProcStatCpu>) -> Option<f64> {
+    let (.Some(b), .Some(a)) = (before, after) else { return .None }
+    if a.total <= b.total || a.steal < b.steal {
+        return .None
+    }
+    let dt: u64 = a.total - b.total
+    let ds: u64 = a.steal - b.steal
+    if ds >= dt {
+        return .Some(100.0)
+    }
+    .Some(ds.to_f64() * 100.0 / dt.to_f64())
+}
+
+priv fn parse_sysfs_opt_str(text: str) -> Option<str> {
+    let t: str = text.trim()
+    if t.len() == 0u64 { .None } else { .Some(t) }
+}
+
+priv fn parse_smt_active(text: str) -> Option<bool> {
+    let t: str = text.trim()
+    if t == "1" {
+        .Some(true)
+    } else if t == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Extracts the active `[mode]` token from `/sys/kernel/mm/transparent_hugepage/enabled` (or trimmed text).
+priv fn parse_thp_enabled(text: str) -> Option<str> {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return .None }
+    let open: u64 = std.text.find_byte_in(t, 0u64, t.len(), '[')
+    if open < t.len() {
+        let close: u64 = std.text.find_byte_in(t, open + 1u64, t.len(), ']')
+        if close > open + 1u64 && close < t.len() {
+            return .Some(t[(open + 1u64)..close].trim())
+        }
+    }
+    .Some(t)
+}
+
+priv fn read_proc_stat_cpu() -> Option<ProcStatCpu> needs { std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    parse_proc_stat_cpu(std.sys.Fs.read_text("/proc/stat") ?? "")
+}
+
+priv fn unix_detect_host_info() -> HostInfo needs { std.sys.Fs, std.os.Libc } {
+    if std.os.target_os() == 2u8 { return HostInfo { os: "", kernel: "", arch: "", cpu: "", cores: 1 } }
+    let uts: std.os.UtsName = std.os.UtsName { bytes: [0; 1536] }
+    let rc: i32 = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut uts) }
+    let os_raw: str = if rc == 0 { uts_field_str(uts, 0) } else { "" }
+    let kernel_raw: str = if rc == 0 { uts_field_str(uts, 2) } else { "" }
+    let arch_raw: str = if rc == 0 { uts_field_str(uts, 4) } else { "" }
+
+    let os_name: str = if os_raw.len > 0 {
+        os_raw
+    } else if std.os.linux() {
+        "Linux"
+    } else {
+        "Darwin"
+    }
+    let arch_name: str = if arch_raw.len > 0 {
+        arch_raw
+    } else {
+        match std.os.host_cpu() {
+            .X86_64 => "x86_64",
+            .Aarch64 => "aarch64",
+        }
+    }
+    let kernel: str = if kernel_raw.len > 0 { kernel_raw } else { "unknown" }
+    let cpu: str = if std.os.linux() {
+        let info: str = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+        let parsed: str = parse_linux_cpu_model(info)
+        if parsed.len > 0 { parsed } else { "Linux $arch_name" }
+    } else {
+        match std.os.host_cpu() {
+            .Aarch64 => "Apple Silicon (arm64)",
+            .X86_64 => "Apple x86_64",
+        }
+    }
+    let cores_raw: u64 = std.os.cpu_count()
+    let cores: u64 = if cores_raw > 0 { cores_raw } else { 1 }
+    let cpu_governor: Option<str> = if std.os.linux() {
+        parse_sysfs_opt_str(std.sys.Fs.read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") ?? "")
+    } else {
+        .None
+    }
+    let smt_active: Option<bool> = if std.os.linux() {
+        parse_smt_active(std.sys.Fs.read_text("/sys/devices/system/cpu/smt/active") ?? "")
+    } else {
+        .None
+    }
+    let thp: Option<str> = if std.os.linux() {
+        parse_thp_enabled(std.sys.Fs.read_text("/sys/kernel/mm/transparent_hugepage/enabled") ?? "")
+    } else {
+        .None
+    }
+    HostInfo { os: os_name, kernel, arch: arch_name, cpu, cores, cpu_governor, smt_active, thp }
+}
+
+priv fn format_spawn_error(raw_cmd: str, prog: str, code: i32, shell: ShellMode) -> str {
+    let err_msg: str = errno_msg(code)
+    if code == std.os.ENOENT && (shell is .Direct) && has_unquoted_shell_meta(raw_cmd) {
+        "failed to spawn '$prog' ($err_msg) — hint: pass `--shell sh` to run shell pipelines or redirections"
+    } else {
+        "failed to spawn '$prog': $err_msg"
+    }
+}
+
+priv fn open_cloexec_pipe() -> Result<std.sys.PipePair, i32> needs { std.os.Libc, std.sys.ProcSys } {
+    if std.os.target_os() == 2u8 {
+        return .Err(std.os.ENOSYS)
+    }
+    let fds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.linux() {
+        return try {
+            let _ = std.sys.ProcSys.pipe2(mut fds, std.os.O_CLOEXEC)?
+            .Ok(fds)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+    }
+    let created: Result<(), i32> = try {
+        let _ = std.sys.ProcSys.pipe(mut fds)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if created is .Err(c) {
+        return .Err(c)
+    }
+    let flagged: Result<(), i32> = try {
+        std.sys.close_on_exec(fds.read)?
+        std.sys.close_on_exec(fds.write)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    if flagged is .Err(c) {
+        std.sys.close_raw(fds.read)
+        std.sys.close_raw(fds.write)
+        return .Err(c)
+    }
+    .Ok(fds)
+}
+
+/// Initializes `act` with stdin/stdout/stderr redirection and optional `cwd`. On failure after
+/// `actions_init` succeeds, destroys `act` before returning the non-zero errno.
+priv fn unix_init_actions(mut act: std.sys.SpawnActions, stdin_path: str, pipe_write: Option<i32>, cwd: Option<str>) -> i32 needs { std.sys.ProcSys } {
+    if std.os.target_os() == 2u8 { return std.os.ENOSYS }
+    let r0: i32 = std.sys.ProcSys.actions_init(mut act)
+    if r0 != 0 {
+        return r0
+    }
+    let r: i32 = std.sys.ProcSys.actions_open(mut act, 0, stdin_path, std.os.O_RDONLY, 0)
+    if r == 0 {
+        r = match pipe_write {
+            .Some(wfd) => std.sys.ProcSys.actions_dup(mut act, wfd, 1),
+            .None => std.sys.ProcSys.actions_open(mut act, 1, "/dev/null", std.os.O_WRONLY, 0),
+        }
+    }
+    if r == 0 { r = std.sys.ProcSys.actions_open(mut act, 2, "/dev/null", std.os.O_WRONLY, 0) }
+    if r == 0 && cwd is .Some(dir) {
+        r = std.sys.actions_dir(mut act, dir)
+    }
+    if r != 0 {
+        let _ = std.sys.ProcSys.actions_destroy(mut act)
+    }
+    r
+}
+
+/// Initializes `attrs` with `POSIX_SPAWN_SETSIGDEF` and/or `POSIX_SPAWN_SETSIGMASK` from the
+/// `sigdef` and `unblock` masks returned by [[std.sys.WatchedSpawn.hold]]. Returns `.Ok(false)`
+/// without initializing `attrs` when both masks are zero. On failure after `attrs_init` succeeds,
+/// destroys `attrs` before returning the non-zero errno.
+priv fn unix_init_signal_attrs(mut attrs: std.sys.SpawnAttrs, sigdef: u64, unblock: u64) -> Result<bool, i32> needs { std.sys.ProcSys } {
+    if std.os.target_os() == 2u8 { return .Err(std.os.ENOSYS) }
+    let sigdef_flag: i16 = if sigdef != 0u64 { std.sys.SPAWN_SETSIGDEF } else { 0i16 }
+    let mask_flag: i16 = if unblock != 0u64 { std.sys.SPAWN_SETSIGMASK } else { 0i16 }
+    let flags: i16 = sigdef_flag | mask_flag
+    if flags == 0i16 {
+        return .Ok(false)
+    }
+    let r0: i32 = std.sys.ProcSys.attrs_init(mut attrs)
+    if r0 != 0 {
+        return .Err(r0)
+    }
+    let r: i32 = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    if r == 0 && unblock != 0u64 {
+        let empty: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut mask) != 0 {
+            r = std.os.EINVAL
+        } else {
+            mask.words[0] = mask.words[0] & (~unblock)
+            r = std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask)
+        }
+    }
+    if r == 0 && sigdef != 0u64 {
+        let defaults: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        defaults.words[0] = sigdef
+        r = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults)
+    }
+    if r != 0 {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+        return .Err(r)
+    }
+    .Ok(true)
+}
+
+priv fn unix_destroy_spawn(mut act: std.sys.SpawnActions, mut attrs: std.sys.SpawnAttrs, has_attrs: bool) needs { std.sys.ProcSys } {
+    if std.os.target_os() == 2u8 { return }
+    if has_attrs {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut act)
+}
+
+priv fn drain_unix_pipe(read_fd: i32, order: VerifyOrder, hash: ParityHash) -> (u64, [u8; 32], Option<i32>) needs { std.os.Libc } {
+    if std.os.target_os() == 2u8 { return (0u64, [0u8; 32], .Some(std.os.ENOSYS)) }
+    let chunk: [u8; 65536] = [0; 65536]
+    let acc: ParityAccum = parity_accum_new(order, hash)
+    let read_err: Option<i32> = .None
+    loop {
+        let got: Result<u64, i32> = try {
+            .Ok(std.sys.read_raw(read_fd, mut chunk)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { .Ok(std.u64.MAX) } else { .Err(code) },
+        }
+        match got {
+            .Err(code) => { read_err = .Some(code); break },
+            .Ok(n) => {
+                if n == std.u64.MAX { continue }
+                if n == 0 || n > 65536u64 { break }
+                parity_accum_push(mut acc, chunk[0..n])
+            },
+        }
+    }
+    if read_err.is_some() {
+        return (0u64, [0u8; 32], read_err)
+    }
+    let (total_bytes, digest) = parity_accum_finish(mut acc)
+    (total_bytes, digest, .None)
+}
+
+priv fn drain_unix_pipe_discard(read_fd: i32, mut chunk: [u8]) -> Option<i32> needs { std.os.Libc } {
+    if std.os.target_os() == 2u8 { return .Some(std.os.ENOSYS) }
+    loop {
+        let got: Result<u64, i32> = try {
+            .Ok(std.sys.read_raw(read_fd, mut chunk)?)
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { .Ok(std.u64.MAX) } else { .Err(code) },
+        }
+        match got {
+            .Err(code) => return .Some(code),
+            .Ok(n) => {
+                if n == std.u64.MAX { continue }
+                if n == 0 { return .None }
+            },
+        }
+    }
+}
+
+priv fn hw_extended_to_sample(ext: std.perf.HwExtended) -> Option<std.perf.HwSample> {
+    let s: std.perf.HwSample = std.perf.HwSample {
+        instructions: ext.instructions,
+        cycles: ext.cycles,
+        branch_misses: ext.branch_misses,
+        cache_misses: ext.cache_misses,
+        time_enabled: ext.time_enabled,
+        time_running: ext.time_running,
+    }
+    if std.perf.HwSample.any(s) || ext.time_enabled.is_some() || ext.time_running.is_some() { .Some(s) } else { .None }
+}
+
+priv fn unix_run_child_no_hw(
+    exec_path: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+    stdin_path: str,
+    stdout_mode: StdoutMode,
+    cwd: Option<str>,
+    timed: bool,
+) -> Result<ChildOutcome, UnixRunError> needs { std.sys.Process, std.os.Libc } {
+    let hw: std.perf.HwCounters = std.perf.HwCounters.none()
+    defer std.perf.HwCounters.close(move hw)
+    unix_run_child(exec_path, argv, envp, stdin_path, stdout_mode, cwd, timed, hw, false)
+}
+
+/// Shared Unix child runner for hooks, timed invocations, and parity capture. `SpawnActions` and
+/// `SpawnAttrs` setup, `WatchedSpawn` lock acquisition, pipe creation, and the `StdoutMode.Pipe`
+/// scratch buffer stay before `now_ns()`, and `SpawnActions`/`SpawnAttrs` teardown stays after
+/// `now_ns()`. `WatchedSpawn` is released right after `posix_spawnp` so the process-wide signal
+/// table lock is never held across pipe draining or `wait4`. With `DevNull`, the timing bracket
+/// wraps `posix_spawnp` + `wait4_rusage`; with `Pipe`, it also wraps draining child stdout to EOF
+/// before `wait4_rusage`. Optional hardware counter snapshots bracket `now_ns()` outside the
+/// wall-time interval.
+priv fn unix_run_child(
+    exec_path: str,
+    argv: Vec<str>,
+    envp: Vec<str>,
+    stdin_path: str,
+    stdout_mode: StdoutMode,
+    cwd: Option<str>,
+    timed: bool,
+    hw: std.perf.HwCounters,
+    measure_hw: bool,
+) -> Result<ChildOutcome, UnixRunError> needs { std.sys.Process, std.os.Libc } {
+    if std.os.target_os() == 2u8 {
+        return .Err(.Spawn { code: std.os.ENOSYS })
+    }
+    let is_capture: bool = stdout_mode is .Capture { .. }
+    let is_pipe: bool = stdout_mode is .Pipe
+    let pipe_fds: Option<std.sys.PipePair> = if is_capture || is_pipe {
+        match provide { std.sys.ProcSys } { open_cloexec_pipe() } {
+            .Ok(p) => .Some(p),
+            .Err(code) => return .Err(.Pipe { code }),
+        }
+    } else {
+        .None
+    }
+    let pipe_w: Option<i32> = match pipe_fds {
+        .Some(p) => .Some(p.write),
+        .None => .None,
+    }
+    let act: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
+    let init_rc: i32 = provide { std.sys.ProcSys } { unix_init_actions(mut act, stdin_path, pipe_w, cwd) }
+    if init_rc != 0 {
+        if pipe_fds is .Some(p) {
+            std.sys.close_raw(p.read)
+            std.sys.close_raw(p.write)
+        }
+        return .Err(.Init { code: init_rc })
+    }
+
+    let drain_buf: Vec<u8> = if is_pipe { Vec.filled(PARITY_READ_CHUNK, 0u8) } else { [] }
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
+    let want_hw: bool = timed && !is_capture && measure_hw
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let has_attrs: bool = match provide { std.sys.ProcSys } { unix_init_signal_attrs(mut attrs, held.sigdef, held.unblock) } {
+        .Ok(initialized) => initialized,
+        .Err(code) => {
+            std.sys.WatchedSpawn.release(move held)
+            provide { std.sys.ProcSys } { unix_destroy_spawn(mut act, mut attrs, false) }
+            if pipe_fds is .Some(p) {
+                std.sys.close_raw(p.read)
+                std.sys.close_raw(p.write)
+            }
+            return .Err(.Init { code })
+        },
+    }
+    let attrs_opt: Option<std.sys.SpawnAttrs> = if has_attrs { .Some(attrs) } else { .None }
+    let hw_before: Option<std.perf.HwExtSnap> = if want_hw { .Some(hw.snap_extended()) } else { .None }
+    let t0: u64 = if timed && !is_capture { std.perf.now_ns() } else { 0u64 }
+    let spawn_rc: i32 = provide { std.sys.ProcSys } {
+        try {
+            std.sys.ProcSys.spawn_attrs(mut pid, exec_path, .Some(act), attrs_opt, argv, envp)?
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+    std.sys.WatchedSpawn.release(move held)
+    let read_err: Option<i32> = .None
+    let stdout_bytes: u64 = 0u64
+    let digest: [u8; 32] = [0u8; 32]
+    if is_capture || is_pipe {
+        if is_capture {
+            provide { std.sys.ProcSys } { unix_destroy_spawn(mut act, mut attrs, has_attrs) }
+        }
+        if pipe_fds is .Some(p) {
+            std.sys.close_raw(p.write)
+            if spawn_rc != 0 {
+                std.sys.close_raw(p.read)
+                if !is_capture {
+                    provide { std.sys.ProcSys } { unix_destroy_spawn(mut act, mut attrs, has_attrs) }
+                }
+                return .Err(.Spawn { code: spawn_rc })
+            }
+            match stdout_mode {
+                .Capture { order, hash } => {
+                    let (bytes_n, dig, rerr) = drain_unix_pipe(p.read, order, hash)
+                    stdout_bytes = bytes_n
+                    digest = dig
+                    read_err = rerr
+                },
+                .Pipe => {
+                    read_err = drain_unix_pipe_discard(p.read, mut drain_buf)
+                },
+                .DevNull => {},
+            }
+            std.sys.close_raw(p.read)
+        }
+    }
+    let wait_res: Result<ReapedUsage, i32> = if spawn_rc == 0 {
+        try { .Ok(reap_unix_child(pid.value)?) } catch { std.os.Errno { code } => .Err(code) }
+    } else {
+        .Err(spawn_rc)
+    }
+    let t1: u64 = if timed && !is_capture { std.perf.now_ns() } else { 0u64 }
+    let hw_after: Option<std.perf.HwExtSnap> = if want_hw { .Some(hw.snap_extended()) } else { .None }
+    if !is_capture {
+        provide { std.sys.ProcSys } { unix_destroy_spawn(mut act, mut attrs, has_attrs) }
+    }
+    if spawn_rc != 0 {
+        return .Err(.Spawn { code: spawn_rc })
+    }
+    if read_err is .Some(code) {
+        return .Err(.Read { code })
+    }
+    let usage: ReapedUsage = match wait_res {
+        .Ok(u) => u,
+        .Err(code) => return .Err(.Wait { code }),
+    }
+    let (final_usage, rss_floor_bytes): (ReapedUsage, u64) = if timed && !is_capture && std.os.linux() {
+        match std.perf.peak_rss_bytes() {
+            .Some(self_peak) => if rss_is_floored(true, usage.peak_rss_bytes, self_peak) {
+                (ReapedUsage { peak_rss_bytes: 0u64, ..usage }, self_peak)
+            } else {
+                (usage, 0u64)
+            },
+            .None => (ReapedUsage { peak_rss_bytes: 0u64, ..usage }, 0u64),
+        }
+    } else {
+        (usage, 0u64)
+    }
+    let wall_ns: u64 = if timed && t1 >= t0 { t1 - t0 } else { 0u64 }
+    let hw_sample: Option<std.perf.HwSample> = match (hw_before, hw_after) {
+        (.Some(b), .Some(a)) => hw_extended_to_sample(std.perf.HwExtended.diff(a, b)),
+        _ => .None,
+    }
+    .Ok(ChildOutcome { usage: final_usage, wall_ns, stdout_bytes, digest, hw: hw_sample, rss_floor_bytes })
+}
+
+priv fn unix_run_hook_once(argv: Vec<str>, raw_cmd: str, flag_name: str, cwd: Option<str>, envp: Vec<str>, shell: ShellMode) -> Result<(), str> needs { std.sys.Process, std.os.Libc } {
+    let prog: str = argv[0].clone()
+    let outcome: ChildOutcome = match unix_run_child_no_hw(prog, argv, envp, "/dev/null", StdoutMode.DevNull, cwd, false) {
+        .Ok(o) => o,
+        .Err(err) => return match err {
+            .Init { code } | .Spawn { code } => .Err("$flag_name: ${format_spawn_error(raw_cmd, prog, code, shell)}"),
+            .Wait { code } => .Err("$flag_name: wait4 failed: ${errno_msg(code)}"),
+            .Pipe { code } | .Read { code } => .Err("$flag_name: ${errno_msg(code)}"),
+        },
+    }
+    if outcome.usage.exit_code != 0 {
+        return .Err("$flag_name command '$raw_cmd' failed with exit ${fmt_exit_code(outcome.usage.exit_code)}")
+    }
+    .Ok(())
+}
+
+priv fn unix_run_timed_once(spec: CommandSpec, exec_path: str, round: u64, seq: u64, stdin_path: str, stdout_mode: StdoutMode, cwd: Option<str>, envp: Vec<str>, shell: ShellMode, hw: std.perf.HwCounters, measure_hw: bool) -> Result<TimedRun, str> needs { std.sys.Process, std.os.Libc } {
+    let outcome: ChildOutcome = match unix_run_child(exec_path, spec.argv, envp, stdin_path, stdout_mode, cwd, true, hw, measure_hw) {
+        .Ok(o) => o,
+        .Err(err) => return match err {
+            .Init { code } => .Err("failed to configure spawn actions for '${spec.label}': ${errno_msg(code)}"),
+            .Spawn { code } => .Err(format_spawn_error(spec.raw, exec_path, code, shell)),
+            .Wait { code } => .Err("wait4 failed for '${spec.label}': ${errno_msg(code)}"),
+            .Pipe { code } => .Err("pipe failed for '${spec.label}': ${errno_msg(code)}"),
+            .Read { code } => .Err("failed reading stdout pipe for '${spec.label}': ${errno_msg(code)}"),
+        },
+    }
+    let floor: u64 = outcome.rss_floor_bytes
+    .Ok(TimedRun { sample: sample_from_outcome(round, seq, outcome), rss_floor_bytes: floor })
+}
+
+priv fn unix_run_parity_capture(spec: CommandSpec, exec_path: str, verify_order: VerifyOrder, verify_hash: ParityHash, stdin_path: str, cwd: Option<str>, envp: Vec<str>, shell: ShellMode) -> Result<RawParityCapture, str> needs { std.sys.Process, std.os.Libc } {
+    let outcome: ChildOutcome = match unix_run_child_no_hw(exec_path, spec.argv, envp, stdin_path, StdoutMode.Capture { order: verify_order, hash: verify_hash }, cwd, false) {
+        .Ok(o) => o,
+        .Err(err) => return match err {
+            .Pipe { code } => .Err("pipe failed for parity check: ${errno_msg(code)}"),
+            .Init { code } => .Err("failed to configure spawn actions for '${spec.label}': ${errno_msg(code)}"),
+            .Spawn { code } => .Err(format_spawn_error(spec.raw, exec_path, code, shell)),
+            .Read { code } => .Err("failed reading stdout during parity check for '${spec.label}': ${errno_msg(code)}"),
+            .Wait { code } => .Err("wait4 failed during parity check for '${spec.label}': ${errno_msg(code)}"),
+        },
+    }
+    .Ok(RawParityCapture { exit_code: outcome.usage.exit_code, stdout_bytes: outcome.stdout_bytes, digest: outcome.digest })
+}

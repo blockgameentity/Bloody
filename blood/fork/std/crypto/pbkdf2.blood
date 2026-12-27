@@ -1,0 +1,356 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// RFC 8018 §5.2 (PKCS #5 v2.1) / NIST SP 800-132 PBKDF2 key derivation over HMAC-SHA-256,
+/// HMAC-SHA-512, and HMAC-SHA-1.
+///
+/// Pure Blood, zero heap allocations for [[pbkdf2_hmac_sha256_into]], [[pbkdf2_hmac_sha512_into]],
+/// and [[pbkdf2_hmac_sha1_into]]; the allocating helpers allocate the returned `Vec<u8>` once
+/// after validating the iteration count and requested output length. Empty `password` and empty
+/// `salt` slices are permitted (including the empty-input vector in RFC 7914), and embedded NUL
+/// bytes are treated as ordinary data (RFC 6070). Each call initializes the password-keyed HMAC
+/// inner/outer states once, forks them to pre-absorb `salt` into the inner hash, forks the
+/// salt-absorbed state for each block's `U_1`, and forks the original keyed state for `U_2..U_c`.
+///
+/// All explicit stack locals holding pre-keyed HMAC states, forked per-iteration states, key
+/// padding blocks, `U_j` / `T_i` accumulators, and the 4-byte block counter are wiped in place via
+/// `defer` using [[Wipe.wipe_in_place]] and `std.mem.volatile_zero`. Runtime traps skip `defer`,
+/// and clearing CPU registers, LLVM backend spill slots, and unoptimized (`--dev` / `-O0`) copy
+/// temporaries is best-effort.
+///
+/// Note on input lengths: `password` and `salt` lengths must also fit the underlying hash message
+/// limit (for SHA-1 and SHA-256, `salt.len() + 68 < 2^61` bytes). On 32-bit targets (such as
+/// `wasm32`), callers must keep `out_len` within the target's address-space and allocator limits.
+///
+/// Callers accepting untrusted parameters MUST enforce their own application-level upper bounds on
+/// `iterations` and `out_len` on all targets (not just 32-bit): validation permits `iterations` up
+/// to `2^32 - 1` (`std.u32.MAX`) and `out_len` up to the RFC 8018 §5.2 maxima
+/// ([[PBKDF2_SHA1_MAX_LEN]], [[PBKDF2_SHA256_MAX_LEN]], [[PBKDF2_SHA512_MAX_LEN]]), and the
+/// allocating entry points (`pbkdf2_hmac_sha1`, `pbkdf2_hmac_sha256`, `pbkdf2_hmac_sha512`)
+/// eagerly allocate `out_len` bytes.
+///
+/// Tests: `pbkdf2_tests.blood`.
+namespace std.crypto;
+
+/// Maximum PBKDF2-HMAC-SHA-1 derived key length in bytes (`(2^32 - 1) * 20`, RFC 8018 §5.2).
+pub const PBKDF2_SHA1_MAX_LEN: u64 = 85_899_345_900u64
+
+/// Maximum PBKDF2-HMAC-SHA-256 derived key length in bytes (`(2^32 - 1) * 32`, RFC 8018 §5.2).
+pub const PBKDF2_SHA256_MAX_LEN: u64 = 137_438_953_440u64
+
+/// Maximum PBKDF2-HMAC-SHA-512 derived key length in bytes (`(2^32 - 1) * 64`, RFC 8018 §5.2).
+pub const PBKDF2_SHA512_MAX_LEN: u64 = 274_877_906_880u64
+
+/// Failure returned when PBKDF2 parameters violate RFC 8018 §5.2 or request zero output bytes.
+@derive(std.Eq, std.Show, Copy)
+pub enum Pbkdf2Error {
+    /// `iterations` is `0` (RFC 8018 §5.2 requires `c >= 1`).
+    InvalidIterations,
+    /// Requested output length is `0`.
+    EmptyOutput,
+    /// Requested output length exceeds `(2^32 - 1) * hLen` (RFC 8018 §5.2).
+    OutputTooLong,
+}
+
+/// Validates PBKDF2 iteration count and output length in order (`InvalidIterations`, then
+/// `EmptyOutput`, then `OutputTooLong`).
+@inline
+priv fn pbkdf2_validate(iterations: u32, out_len: u64, max_len: u64) fails { Pbkdf2Error } {
+    if iterations == 0u32 { fail Pbkdf2Error.InvalidIterations }
+    if out_len == 0u64 { fail Pbkdf2Error.EmptyOutput }
+    if out_len > max_len { fail Pbkdf2Error.OutputTooLong }
+}
+
+/// Pre-keyed streaming RFC 2104 HMAC-SHA-1 state kept private to PBKDF2-HMAC-SHA-1.
+/// Intentionally non-`Copy` so the key-derived states are only copied explicitly via
+/// [[Pbkdf2HmacSha1.fork]].
+priv struct Pbkdf2HmacSha1 {
+    priv inner: Sha1
+    priv outer: Sha1
+}
+
+/// Initializes a pre-keyed HMAC-SHA-1 pair from `key`, wiping the temporary 64-byte key block and
+/// intermediate `Sha1` locals before returning.
+priv fn Pbkdf2HmacSha1.new(key: [u8]) -> Pbkdf2HmacSha1 {
+    let key_block: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut key_block)
+    let key_len: u64 = key.len()
+    if key_len > HMAC_SHA1_BLOCK {
+        sha1_into(key, mut key_block[0..HMAC_SHA1_LEN])
+    } else if key_len > 0u64 {
+        let _ = std.slice.copy_bytes(mut key_block[0..key_len], key)
+    }
+    for i in 0u64..HMAC_SHA1_BLOCK {
+        key_block[i] = key_block[i] ^ HMAC_IPAD
+    }
+    let inner: Sha1 = Sha1.new()
+    inner.update(key_block)
+    for i in 0u64..HMAC_SHA1_BLOCK {
+        key_block[i] = key_block[i] ^ (HMAC_IPAD ^ HMAC_OPAD)
+    }
+    let outer: Sha1 = Sha1.new()
+    outer.update(key_block)
+    let mac: Pbkdf2HmacSha1 = Pbkdf2HmacSha1 { inner, outer }
+    inner.wipe()
+    outer.wipe()
+    mac
+}
+
+/// Returns an already-wiped [[Pbkdf2HmacSha1]] placeholder suitable for `defer` initialization.
+@inline
+priv fn Pbkdf2HmacSha1.blank() -> Pbkdf2HmacSha1 {
+    let z: Sha1 = Sha1.new()
+    z.wipe()
+    Pbkdf2HmacSha1 { inner: z, outer: z }
+}
+
+/// Explicitly clones a running [[Pbkdf2HmacSha1]] state; callers must wipe the fork.
+@inline
+priv fn Pbkdf2HmacSha1.fork(mac: Pbkdf2HmacSha1) -> Pbkdf2HmacSha1 {
+    Pbkdf2HmacSha1 { inner: mac.inner, outer: mac.outer }
+}
+
+/// Absorbs `data` into the inner SHA-1 state.
+@inline
+priv fn Pbkdf2HmacSha1.update(mut mac: Pbkdf2HmacSha1, data: [u8]) requires !mac.inner.is_wiped() {
+    mac.inner.update(data)
+}
+
+/// Overwrites both key-derived SHA-1 states in place.
+@inline
+priv fn Pbkdf2HmacSha1.wipe(mut mac: Pbkdf2HmacSha1) {
+    mac.inner.wipe()
+    mac.outer.wipe()
+}
+
+/// Writes the 20-byte HMAC-SHA-1 tag into `out[0..20]` and wipes `mac` and the inner digest.
+priv fn Pbkdf2HmacSha1.finish_into_wipe(mut mac: Pbkdf2HmacSha1, mut out: [u8])
+    requires !mac.inner.is_wiped() && !mac.outer.is_wiped() && out.len >= HMAC_SHA1_LEN {
+    let inner_digest: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut inner_digest)
+    mac.inner.finish_into_wipe(mut inner_digest)
+    mac.outer.update(inner_digest)
+    mac.outer.finish_into_wipe(mut out)
+}
+
+/// Derives a key of length `out.len()` using PBKDF2-HMAC-SHA-256 (RFC 8018 §5.2) directly into
+/// `out` with zero heap allocations.
+///
+/// Validates `iterations >= 1` and `1 <= out.len() <= PBKDF2_SHA256_MAX_LEN` before computing or
+/// writing `out`. Empty `password` and empty `salt` are allowed.
+pub fn pbkdf2_hmac_sha256_into(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    mut out: [u8],
+) fails { Pbkdf2Error } {
+    let out_len: u64 = out.len()
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA256_MAX_LEN)?
+
+    let base: HmacSha256 = HmacSha256.new(password)
+    defer Wipe.wipe_in_place(mut base)
+    let base_salt: HmacSha256 = base.fork()
+    defer Wipe.wipe_in_place(mut base_salt)
+    base_salt.update(salt)
+
+    let mac: HmacSha256 = Wipe.wipe_blank()
+    defer Wipe.wipe_in_place(mut mac)
+    let u: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut u)
+    let t: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut t)
+    let ctr: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut ctr)
+
+    let at: u64 = 0u64
+    let block_idx: u32 = 1u32
+    while at < out_len {
+        std.bytes.store_u32_be_slice(mut ctr, 0u64, block_idx)
+        mac = base_salt.fork()
+        mac.update(ctr)
+        mac.finish_into_wipe(mut u)
+        for k in 0u64..HMAC_SHA256_LEN { t[k] = u[k] }
+
+        for _iter in 1u32..iterations {
+            mac = base.fork()
+            mac.update(u)
+            mac.finish_into_wipe(mut u)
+            for k in 0u64..HMAC_SHA256_LEN { t[k] = t[k] ^ u[k] }
+        }
+
+        let rem: u64 = out_len - at
+        let take: u64 = if rem < HMAC_SHA256_LEN { rem } else { HMAC_SHA256_LEN }
+        let _ = std.slice.copy_bytes(mut out[at..at + take], t[0..take])
+        at = at + take
+        if at < out_len {
+            block_idx = block_idx + 1u32
+        }
+    }
+}
+
+/// Derives a key of length `out_len` using PBKDF2-HMAC-SHA-256 (RFC 8018 §5.2) into a newly
+/// allocated `Vec<u8>`.
+///
+/// Validates `iterations >= 1` and `1 <= out_len <= PBKDF2_SHA256_MAX_LEN` before allocating.
+pub fn pbkdf2_hmac_sha256(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    out_len: u64,
+) -> Vec<u8> fails { Pbkdf2Error } {
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA256_MAX_LEN)?
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    errdefer Wipe.wipe_in_place(mut out)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, out_len)
+    pbkdf2_hmac_sha256_into(password, salt, iterations, mut dst)?
+    out
+}
+
+/// Derives a key of length `out.len()` using PBKDF2-HMAC-SHA-512 (RFC 8018 §5.2) directly into
+/// `out` with zero heap allocations.
+///
+/// Validates `iterations >= 1` and `1 <= out.len() <= PBKDF2_SHA512_MAX_LEN` before computing or
+/// writing `out`. Empty `password` and empty `salt` are allowed.
+pub fn pbkdf2_hmac_sha512_into(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    mut out: [u8],
+) fails { Pbkdf2Error } {
+    let out_len: u64 = out.len()
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA512_MAX_LEN)?
+
+    let base: HmacSha512 = HmacSha512.new(password)
+    defer Wipe.wipe_in_place(mut base)
+    let base_salt: HmacSha512 = base.fork()
+    defer Wipe.wipe_in_place(mut base_salt)
+    base_salt.update(salt)
+
+    let mac: HmacSha512 = Wipe.wipe_blank()
+    defer Wipe.wipe_in_place(mut mac)
+    let u: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut u)
+    let t: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut t)
+    let ctr: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut ctr)
+
+    let at: u64 = 0u64
+    let block_idx: u32 = 1u32
+    while at < out_len {
+        std.bytes.store_u32_be_slice(mut ctr, 0u64, block_idx)
+        mac = base_salt.fork()
+        mac.update(ctr)
+        mac.finish_into_wipe(mut u)
+        for k in 0u64..HMAC_SHA512_LEN { t[k] = u[k] }
+
+        for _iter in 1u32..iterations {
+            mac = base.fork()
+            mac.update(u)
+            mac.finish_into_wipe(mut u)
+            for k in 0u64..HMAC_SHA512_LEN { t[k] = t[k] ^ u[k] }
+        }
+
+        let rem: u64 = out_len - at
+        let take: u64 = if rem < HMAC_SHA512_LEN { rem } else { HMAC_SHA512_LEN }
+        let _ = std.slice.copy_bytes(mut out[at..at + take], t[0..take])
+        at = at + take
+        if at < out_len {
+            block_idx = block_idx + 1u32
+        }
+    }
+}
+
+/// Derives a key of length `out_len` using PBKDF2-HMAC-SHA-512 (RFC 8018 §5.2) into a newly
+/// allocated `Vec<u8>`.
+///
+/// Validates `iterations >= 1` and `1 <= out_len <= PBKDF2_SHA512_MAX_LEN` before allocating.
+pub fn pbkdf2_hmac_sha512(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    out_len: u64,
+) -> Vec<u8> fails { Pbkdf2Error } {
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA512_MAX_LEN)?
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    errdefer Wipe.wipe_in_place(mut out)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, out_len)
+    pbkdf2_hmac_sha512_into(password, salt, iterations, mut dst)?
+    out
+}
+
+/// Legacy/migration-only (e.g. RFC 8018 / WPA2 / existing hashes). Prefer [[argon2id_into]] for
+/// new passwords or [[pbkdf2_hmac_sha256_into]] when PBKDF2 is required.
+///
+/// Derives a key of length `out.len()` using PBKDF2-HMAC-SHA-1 (RFC 8018 §5.2) directly into `out`
+/// with zero heap allocations. Validates `iterations >= 1` and `1 <= out.len() <= PBKDF2_SHA1_MAX_LEN`
+/// before computing or writing `out`. Empty `password` and empty `salt` are allowed.
+pub fn pbkdf2_hmac_sha1_into(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    mut out: [u8],
+) fails { Pbkdf2Error } {
+    let out_len: u64 = out.len()
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA1_MAX_LEN)?
+
+    let base: Pbkdf2HmacSha1 = Pbkdf2HmacSha1.new(password)
+    defer base.wipe()
+    let base_salt: Pbkdf2HmacSha1 = base.fork()
+    defer base_salt.wipe()
+    base_salt.update(salt)
+
+    let mac: Pbkdf2HmacSha1 = Pbkdf2HmacSha1.blank()
+    defer mac.wipe()
+    let u: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut u)
+    let t: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut t)
+    let ctr: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut ctr)
+
+    let at: u64 = 0u64
+    let block_idx: u32 = 1u32
+    while at < out_len {
+        std.bytes.store_u32_be_slice(mut ctr, 0u64, block_idx)
+        mac = base_salt.fork()
+        mac.update(ctr)
+        mac.finish_into_wipe(mut u)
+        for k in 0u64..HMAC_SHA1_LEN { t[k] = u[k] }
+
+        for _iter in 1u32..iterations {
+            mac = base.fork()
+            mac.update(u)
+            mac.finish_into_wipe(mut u)
+            for k in 0u64..HMAC_SHA1_LEN { t[k] = t[k] ^ u[k] }
+        }
+
+        let rem: u64 = out_len - at
+        let take: u64 = if rem < HMAC_SHA1_LEN { rem } else { HMAC_SHA1_LEN }
+        let _ = std.slice.copy_bytes(mut out[at..at + take], t[0..take])
+        at = at + take
+        if at < out_len {
+            block_idx = block_idx + 1u32
+        }
+    }
+}
+
+/// Legacy/migration-only (e.g. RFC 8018 / WPA2 / existing hashes). Prefer [[argon2id]] for new
+/// passwords or [[pbkdf2_hmac_sha256]] when PBKDF2 is required.
+///
+/// Derives a key of length `out_len` using PBKDF2-HMAC-SHA-1 (RFC 8018 §5.2) into a newly
+/// allocated `Vec<u8>`. Validates `iterations >= 1` and `1 <= out_len <= PBKDF2_SHA1_MAX_LEN`
+/// before allocating.
+pub fn pbkdf2_hmac_sha1(
+    password: [u8],
+    salt: [u8],
+    iterations: u32,
+    out_len: u64,
+) -> Vec<u8> fails { Pbkdf2Error } {
+    pbkdf2_validate(iterations, out_len, PBKDF2_SHA1_MAX_LEN)?
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    errdefer Wipe.wipe_in_place(mut out)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0u64, out_len)
+    pbkdf2_hmac_sha1_into(password, salt, iterations, mut dst)?
+    out
+}

@@ -1,0 +1,797 @@
+/// Shared, IR-agnostic proof kernel (prove-zerorc-v2): integer spans, difference edges,
+/// scaled bounds, boolean formula arena, and flow facts. Knows neither CFG nor BIR.
+namespace blood.prove;
+
+/// Stamp-based `dom_between` reusing `sc.dom_stamp`, `sc.dom_stack`, and `sc.dom_nodes`.
+/// Returns the active stamp `mark` (`sc.dom_stamp.get(b) == mark` iff `b` is in the set).
+pub fn dom_between_with(n: u64, pred_off: buf<u32>, pred_from: buf<u32>, stop: Option<u64>, target: u64, mut sc: DiffScratch) -> u32 {
+    let mark = sc.dom_stamp.alloc(n, 1, DENSE_DIFF_LIMIT)
+    sc.dom_stack.clear()
+    sc.dom_nodes.clear()
+    if target >= n { return mark }
+    for pi in pred_off.get(target).to_u64()..pred_off.get(target + 1).to_u64() {
+        let p = pred_from.get(pi).to_u64()
+        let is_stop = stop is .Some(s) && p == s
+        if !is_stop && sc.dom_stamp.get(p) != mark {
+            sc.dom_stamp.set(p, mark); sc.dom_stack.push(p); sc.dom_nodes.push(p)
+        }
+    }
+    while sc.dom_stack.len() > 0 {
+        let top = sc.dom_stack.len() - 1
+        let cur = sc.dom_stack[top]
+        sc.dom_stack.truncate(top)
+        for pi in pred_off.get(cur).to_u64()..pred_off.get(cur + 1).to_u64() {
+            let p = pred_from.get(pi).to_u64()
+            let is_stop = stop is .Some(s) && p == s
+            if !is_stop && sc.dom_stamp.get(p) != mark {
+                sc.dom_stamp.set(p, mark); sc.dom_stack.push(p); sc.dom_nodes.push(p)
+            }
+        }
+    }
+    mark
+}
+
+/// One block id with the rank it sorts by: a comparator that reads its key from its own
+/// arguments, because a closure cannot keep the rank table.
+@derive(Copy)
+pub struct RankedBlock { rank: u32, block: u64 }
+
+impl std.Ord for RankedBlock {
+    fn cmp(a: Self, b: Self) -> Ordering { a.rank.cmp(b.rank) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Sort block ids by reverse postorder rank (`rank: buf<u32>`).
+pub fn sort_rpo(xs: Vec<u64>, rank: buf<u32>) -> Vec<u64> {
+    if xs.len() <= 1 { return xs.clone() }
+    if xs.len() == 2 {
+        return if rank.get(xs[0]) <= rank.get(xs[1]) { [xs[0], xs[1]] } else { [xs[1], xs[0]] }
+    }
+    let out: Vec<RankedBlock> = [RankedBlock { rank: rank.get(x), block: x } for x in xs]
+    out.sort()
+    [r.block for r in out]
+}
+
+/// Closed interval per integer family; `lo <= hi` in both arms.
+@derive(Eq, Copy)
+pub enum Span {
+    Unsigned { bits: u8, lo: u64, hi: u64 }
+    Signed { bits: u8, lo: i64, hi: i64 }
+}
+
+/// Whether an inequality bound is strict (`<`) or inclusive (`<=`).
+@derive(Eq, Copy)
+pub enum BoundKind { Strict, Inclusive }
+
+/// The six relational comparisons for BIR guards.
+@derive(Eq, Copy)
+pub enum CmpOp { Lt, Le, Gt, Ge, Eq, Ne }
+
+pub fn cmp_flip(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp.Lt => CmpOp.Ge, CmpOp.Le => CmpOp.Gt
+        CmpOp.Gt => CmpOp.Le, CmpOp.Ge => CmpOp.Lt
+        CmpOp.Eq => CmpOp.Ne, CmpOp.Ne => CmpOp.Eq
+    }
+}
+
+pub const MAX_DIFF_PASSES: u64 = 32
+pub const MAX_BOOL_STEPS: u64 = 512
+pub const MAX_BOOL_DEPTH: u32 = 24
+
+pub fn signed_max(bits: u8) -> i64 { if bits == 0u8 { 0i64 } else if bits.to_u64() >= 64 { std.i64.MAX } else { ((1u64 << (bits.to_u64() - 1)) - 1).to_i64() } }
+pub fn signed_min(bits: u8) -> i64 { if bits == 0u8 { 0i64 } else if bits.to_u64() >= 64 { std.i64.MIN } else { -signed_max(bits) - 1 } }
+pub fn unsigned_max(bits: u8) -> u64 { if bits.to_u64() >= 64 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1 } }
+pub fn sat_add_u(a: u64, b: u64) -> u64 { let s = a.wrapping_add(b); if s < a { std.u64.MAX } else { s } }
+pub fn sat_sub_u(a: u64, b: u64) -> u64 { if a < b { 0 } else { a - b } }
+
+/// Width-free closed unsigned interval `lo <= hi`.
+@derive(Eq, Copy)
+pub struct UnsignedSpan { lo: u64, hi: u64 }
+
+/// Overflow and possible-zero-divisor policy for unsigned interval arithmetic.
+@derive(Eq, Copy)
+pub enum UnsignedArithPolicy { CheckedStrict, Saturating }
+
+/// Unsigned arithmetic operator shared by CFG range folding and BIR transfer.
+@derive(Eq, Copy)
+pub enum UnsignedArithOp { Add, Sub, Mul }
+
+/// Unsigned division or remainder operator shared by CFG range folding and BIR transfer.
+@derive(Eq, Copy)
+pub enum UnsignedDivOp { Div, Rem }
+
+/// Intersection of two closed unsigned intervals, or `None` when disjoint or inverted.
+pub fn uspan_meet(a: UnsignedSpan, b: UnsignedSpan) -> Option<UnsignedSpan> {
+    let lo = if a.lo > b.lo { a.lo } else { b.lo }
+    let hi = if a.hi < b.hi { a.hi } else { b.hi }
+    if lo > hi { Option<UnsignedSpan>.None } else { Option<UnsignedSpan>.Some(UnsignedSpan { lo, hi }) }
+}
+
+/// Least closed unsigned interval enclosing both `a` and `b`.
+pub fn uspan_join(a: UnsignedSpan, b: UnsignedSpan) -> UnsignedSpan {
+    UnsignedSpan { lo: if a.lo < b.lo { a.lo } else { b.lo }, hi: if a.hi > b.hi { a.hi } else { b.hi } }
+}
+
+/// Constraint on `x` in `0..=max` implied by `x op y` for `y` in `other`.
+/// Returns `None` when empty, `other` is inverted, or `op` is `CmpOp.Ne`.
+pub fn uspan_cmp_bound(op: CmpOp, other: UnsignedSpan, max: u64) -> Option<UnsignedSpan> {
+    if other.lo > other.hi { return Option<UnsignedSpan>.None }
+    match op {
+        CmpOp.Le => Option<UnsignedSpan>.Some(UnsignedSpan { lo: 0, hi: if other.hi < max { other.hi } else { max } })
+        CmpOp.Lt => if other.hi == 0 { Option<UnsignedSpan>.None } else {
+            let hi = other.hi - 1
+            Option<UnsignedSpan>.Some(UnsignedSpan { lo: 0, hi: if hi < max { hi } else { max } })
+        }
+        CmpOp.Ge => if other.lo > max { Option<UnsignedSpan>.None } else { Option<UnsignedSpan>.Some(UnsignedSpan { lo: other.lo, hi: max }) }
+        CmpOp.Gt => if other.lo >= max { Option<UnsignedSpan>.None } else { Option<UnsignedSpan>.Some(UnsignedSpan { lo: other.lo + 1, hi: max }) }
+        CmpOp.Eq => uspan_meet(other, UnsignedSpan { lo: 0, hi: max })
+        CmpOp.Ne => Option<UnsignedSpan>.None
+    }
+}
+
+/// Unsigned interval `add`/`sub`/`mul` bounded by `max`.
+/// `CheckedStrict` rejects any overflow/underflow with `None`; `Saturating` clamps to `[0, max]`
+/// for checked/non-wrapping BIR transfer where wrapping paths trap or are unreachable.
+pub fn uspan_arith(op: UnsignedArithOp, a: UnsignedSpan, b: UnsignedSpan, max: u64, policy: UnsignedArithPolicy) -> Option<UnsignedSpan> {
+    if a.lo > a.hi || b.lo > b.hi { return Option<UnsignedSpan>.None }
+    match (op, policy) {
+        (UnsignedArithOp.Add, UnsignedArithPolicy.CheckedStrict) =>
+            if a.hi <= max && b.hi <= max - a.hi { Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo + b.lo, hi: a.hi + b.hi }) } else { Option<UnsignedSpan>.None }
+        (UnsignedArithOp.Add, UnsignedArithPolicy.Saturating) => {
+            let lo = sat_add_u(a.lo, b.lo); let hr = sat_add_u(a.hi, b.hi); let hi = if hr > max { max } else { hr }
+            if lo <= hi { Option<UnsignedSpan>.Some(UnsignedSpan { lo, hi }) } else { Option<UnsignedSpan>.None }
+        }
+        (UnsignedArithOp.Sub, UnsignedArithPolicy.CheckedStrict) =>
+            if a.lo >= b.hi && a.hi - b.lo <= max { Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo - b.hi, hi: a.hi - b.lo }) } else { Option<UnsignedSpan>.None }
+        (UnsignedArithOp.Sub, UnsignedArithPolicy.Saturating) => {
+            let lo = sat_sub_u(a.lo, b.hi); let hr = sat_sub_u(a.hi, b.lo); let hi = if hr > max { max } else { hr }
+            if lo <= hi { Option<UnsignedSpan>.Some(UnsignedSpan { lo, hi }) } else { Option<UnsignedSpan>.None }
+        }
+        (UnsignedArithOp.Mul, UnsignedArithPolicy.CheckedStrict) =>
+            if a.hi == 0 || b.hi <= max / a.hi { Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo * b.lo, hi: a.hi * b.hi }) } else { Option<UnsignedSpan>.None }
+        (UnsignedArithOp.Mul, UnsignedArithPolicy.Saturating) => {
+            let lo = if a.lo == 0 || b.lo <= max / a.lo { a.lo * b.lo } else { max }
+            let hi = if a.hi == 0 || b.hi <= max / a.hi { a.hi * b.hi } else { max }
+            if lo <= hi { Option<UnsignedSpan>.Some(UnsignedSpan { lo, hi }) } else { Option<UnsignedSpan>.None }
+        }
+    }
+}
+
+/// Unsigned interval `div`/`rem`. For `Div`, `CheckedStrict` requires `b.lo > 0` (`y in [0, 4]` ->
+/// `None`), while `Saturating` accepts `b.hi >= 1` and clamps the lower divisor to `1` (the `y == 0`
+/// path traps in BIR).
+pub fn uspan_div_rem(op: UnsignedDivOp, a: UnsignedSpan, b: UnsignedSpan, policy: UnsignedArithPolicy) -> Option<UnsignedSpan> {
+    if a.lo > a.hi || b.lo > b.hi { return Option<UnsignedSpan>.None }
+    match op {
+        UnsignedDivOp.Div => match policy {
+            UnsignedArithPolicy.CheckedStrict =>
+                if b.lo > 0 { Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo / b.hi, hi: a.hi / b.lo }) } else { Option<UnsignedSpan>.None }
+            UnsignedArithPolicy.Saturating =>
+                if b.hi >= 1 {
+                    let dlo = if b.lo == 0 { 1u64 } else { b.lo }
+                    Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo / b.hi, hi: a.hi / dlo })
+                } else { Option<UnsignedSpan>.None }
+        }
+        UnsignedDivOp.Rem =>
+            if b.lo > a.hi {
+                Option<UnsignedSpan>.Some(UnsignedSpan { lo: a.lo, hi: a.hi })
+            } else if b.hi > 0 {
+                let top = b.hi - 1
+                Option<UnsignedSpan>.Some(UnsignedSpan { lo: 0, hi: if a.hi < top { a.hi } else { top } })
+            } else { Option<UnsignedSpan>.None }
+    }
+}
+priv fn sat_add_i(a: i64, b: i64) -> i64 { let s = a.wrapping_add(b); if b >= 0 && s < a { std.i64.MAX } else if b < 0 && s > a { std.i64.MIN } else { s } }
+priv fn sub_wraps(a: i64, b: i64, out: i64) -> bool { (a >= 0) != (b >= 0) && (a >= 0) != (out >= 0) }
+pub fn add_i64(a: i64, b: i64) -> Option<i64> { let s = a.wrapping_add(b); if (a >= 0) == (b >= 0) && (s >= 0) != (a >= 0) { Option<i64>.None } else { Option<i64>.Some(s) } }
+pub fn sub_i64(a: i64, b: i64) -> Option<i64> { let d = a.wrapping_sub(b); if sub_wraps(a, b, d) { Option<i64>.None } else { Option<i64>.Some(d) } }
+
+/// Overflow-checked signed 64-bit multiplication.
+pub fn mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0 || b == 0 { return Option<i64>.Some(0) }
+    if a == 1 { return Option<i64>.Some(b) }
+    if b == 1 { return Option<i64>.Some(a) }
+    if a == -1 { return if b == std.i64.MIN { Option<i64>.None } else { Option<i64>.Some(0i64.wrapping_sub(b)) } }
+    if b == -1 { return if a == std.i64.MIN { Option<i64>.None } else { Option<i64>.Some(0i64.wrapping_sub(a)) } }
+    let p = a.wrapping_mul(b)
+    if p / a != b { Option<i64>.None } else { Option<i64>.Some(p) }
+}
+
+/// Exact floor division `floor(n / d)` for positive `d > 0`.
+pub fn floor_div_pos(n: i64, d: i64) -> Option<i64> {
+    if d <= 0 { return Option<i64>.None }
+    let q = n / d
+    let r = n % d
+    if r < 0 { sub_i64(q, 1) } else { Option<i64>.Some(q) }
+}
+
+/// Exact ceiling division `ceil(n / d)` for positive `d > 0`.
+pub fn ceil_div_pos(n: i64, d: i64) -> Option<i64> {
+    if d <= 0 { return Option<i64>.None }
+    let q = n / d
+    let r = n % d
+    if r > 0 { add_i64(q, 1) } else { Option<i64>.Some(q) }
+}
+
+/// Whether `k` is a positive power of two (`2, 4, 8, ...`).
+priv fn is_pow2_i64(k: i64) -> bool {
+    if k < 2 { return false }
+    let u = k.to_u64()
+    (u & (u - 1)) == 0
+}
+
+pub fn same_int_family(a: Span, b: Span) -> bool {
+    match (a, b) {
+        (Span.Unsigned { bits: wa, .. }, Span.Unsigned { bits: wb, .. }) => wa == wb
+        (Span.Signed { bits: wa, .. }, Span.Signed { bits: wb, .. }) => wa == wb
+        (_, _) => false
+    }
+}
+
+priv fn shift_u(v: u64, off: i64, bits: u8) -> u64 {
+    let out = if off >= 0 { sat_add_u(v, off.to_u64()) } else { sat_sub_u(v, 0u64.wrapping_sub(off.to_u64())) }
+    let max = unsigned_max(bits)
+    if out > max { max } else { out }
+}
+
+priv fn shift_i(v: i64, off: i64, bits: u8) -> i64 {
+    let out = sat_add_i(v, off)
+    if out > signed_max(bits) { signed_max(bits) } else if out < signed_min(bits) { signed_min(bits) } else { out }
+}
+
+/// Saturating shift clamped to the span's stamped width.
+priv fn shift_span(s: Span, off: i64) -> Span {
+    match s {
+        Span.Unsigned { bits, lo, hi } => Span.Unsigned { bits, lo: shift_u(lo, off, bits), hi: shift_u(hi, off, bits) }
+        Span.Signed { bits, lo, hi } => Span.Signed { bits, lo: shift_i(lo, off, bits), hi: shift_i(hi, off, bits) }
+    }
+}
+
+/// Whether shifting `s` by `off` leaves its integer width.
+priv fn move_wraps(s: Span, off: i64) -> bool {
+    match s {
+        Span.Unsigned { bits, lo, hi } => {
+            let max = unsigned_max(bits)
+            if off >= 0 { off.to_u64() > max || hi > max - off.to_u64() } else {
+                let mag: u64 = 0u64.wrapping_sub(off.to_u64())
+                lo < mag
+            }
+        }
+        Span.Signed { bits, lo, hi } => {
+            if off >= 0 { hi > signed_max(bits) - off }
+            else if off == std.i64.MIN { bits < 64 || lo < 0 }
+            else { lo < signed_min(bits) - off }
+        }
+    }
+}
+
+/// Non-wrapping shift: returns None when `s + off` leaves `s`'s width.
+pub fn shift_span_exact(s: Span, off: i64) -> Option<Span> {
+    if off == 0 { return Option<Span>.Some(s) }
+    if move_wraps(s, off) { .None } else { .Some(shift_span(s, off)) }
+}
+
+/// Non-wrapping positive scale: returns None when `scale * s` leaves `s`'s width.
+pub fn scale_span_exact(s: Span, scale: i64) -> Option<Span> {
+    if scale < 1 { return Option<Span>.None }
+    if scale == 1 { return Option<Span>.Some(s) }
+    match s {
+        Span.Unsigned { bits, lo, hi } => {
+            let sc = scale.to_u64()
+            let max = unsigned_max(bits)
+            if hi > max / sc { Option<Span>.None }
+            else { Option<Span>.Some(Span.Unsigned { bits, lo: lo * sc, hi: hi * sc }) }
+        }
+        Span.Signed { bits, lo, hi } => {
+            match (mul_i64(lo, scale), mul_i64(hi, scale)) {
+                (.Some(lo2), .Some(hi2)) if lo2 >= signed_min(bits) && hi2 <= signed_max(bits) =>
+                    Option<Span>.Some(Span.Signed { bits, lo: lo2, hi: hi2 })
+                (_, _) => Option<Span>.None
+            }
+        }
+    }
+}
+
+/// Exact i64 constant named by a single-point integer span (`u64 <= i64.MAX`).
+pub fn span_point(span: Span) -> Option<i64> {
+    match span {
+        Span.Unsigned { bits: _, lo, hi } => if lo == hi && lo <= std.i64.MAX.to_u64() { Option<i64>.Some(std.u64.to_i64(lo)) } else { Option<i64>.None }
+        Span.Signed { bits: _, lo, hi } => if lo == hi { Option<i64>.Some(lo) } else { Option<i64>.None }
+    }
+}
+
+/// Exact non-wrapping reflection `c - s` inside `s`'s stamped width.
+pub fn reflect_span(c: i64, s: Span) -> Option<Span> {
+    match s {
+        Span.Unsigned { bits, lo, hi } => if c >= 0 && c.to_u64() <= unsigned_max(bits) && hi <= c.to_u64() {
+            let top = c.to_u64()
+            Option<Span>.Some(Span.Unsigned { bits, lo: top - hi, hi: top - lo })
+        } else { Option<Span>.None }
+        Span.Signed { bits, lo, hi } => {
+            let lo_out = c.wrapping_sub(hi); let hi_out = c.wrapping_sub(lo)
+            if sub_wraps(c, hi, lo_out) || sub_wraps(c, lo, hi_out) || lo_out < signed_min(bits) || hi_out > signed_max(bits) {
+                Option<Span>.None
+            } else { Option<Span>.Some(Span.Signed { bits, lo: lo_out, hi: hi_out }) }
+        }
+    }
+}
+
+/// Least closed interval holding both spans of the same family. Two integer widths join into the
+/// wider one: every value an `n`-bit span holds already fits an `m >= n`-bit span, so widening is
+/// exact — no bound is rounded and no arithmetic can overflow, because the join only takes the
+/// candidate width and the two endpoints. A merge whose arms spell different widths therefore keeps
+/// a bounded counter instead of throwing it away.
+/// A sign is not a width: `Unsigned` and `Signed` hold different ranges at the same bit count, so
+/// they stay unjoined rather than guessed.
+pub fn join_span(a: Span, b: Span) -> Option<Span> {
+    match (a, b) {
+        (Span.Unsigned { bits, lo, hi }, Span.Unsigned { bits: wide, lo: low, hi: top }) => {
+            let u = uspan_join(UnsignedSpan { lo, hi }, UnsignedSpan { lo: low, hi: top })
+            Option<Span>.Some(Span.Unsigned { bits: if bits > wide { bits } else { wide }, lo: u.lo, hi: u.hi })
+        }
+        (Span.Signed { bits, lo, hi }, Span.Signed { bits: wide, lo: low, hi: top }) =>
+            Option<Span>.Some(Span.Signed { bits: if bits > wide { bits } else { wide }, lo: if lo < low { lo } else { low }, hi: if hi > top { hi } else { top } })
+        (_, _) => Option<Span>.None
+    }
+}
+
+/// One affine form `scale * root + offset` (`scale >= 1`) over dense u32 value ids.
+@derive(Eq, Copy)
+pub struct Aff { root: u32, offset: i64, scale: i64 = 1 }
+
+/// One checked difference constraint `a - b <= c`.
+@derive(Eq, Copy)
+pub struct DiffEdge { a: u32, b: u32, c: i64 }
+
+/// Cap on stored scaled difference edges per `FlowFacts` so queries and propagation stay bounded.
+priv const MAX_SCALED_EDGES: u64 = 64u64
+/// Cap on non-trivial middle-hop `dq` queries per 2-hop scaled bridge lookup (in addition to at most
+/// `MAX_SCALED_EDGES` paired `d2` queries and one shared `lhs.root` row for `d1`).
+priv const MAX_BRIDGE_DIFF_QUERIES: u64 = 128u64
+
+/// One checked scaled difference constraint `sa * a - sb * b <= c` (`sa >= 1, sb >= 1, sa != sb`).
+@derive(Eq, Copy)
+pub struct ScaledEdge { a: u32, sa: i64, b: u32, sb: i64, c: i64 }
+
+/// Cap on stored/scanned `SubRel` facts per join, snapshot, and `BoolNode` import.
+priv const MAX_SUBREL_SCAN: u64 = 64u64
+
+/// Exact unsigned non-wrapping subtraction `dst == lhs - rhs` (`lhs.scale == 1 && rhs.scale >= 1`).
+/// The relation alone (no view of `dst`'s span) implies `rhs <= lhs`, and `dst <= lhs` as soon as
+/// `rhs` is non-negative: a difference that never wraps is a non-negative value, so the two operands
+/// and the result are ordered. Both edges are recorded when the relation is, and the span-shaped
+/// strengthenings `rhs + lo(dst) <= lhs` and `lhs <= rhs + hi(dst)` follow from `facts_sync_sub_rels`.
+@derive(Eq, Copy)
+pub struct SubRel { dst: u32, lhs: Aff, rhs: Aff }
+
+priv const I64_BIAS: u64 = 1u64 << 63
+
+@inline
+priv fn bias_i64(x: i64) -> u64 { x.to_u64() ^ I64_BIAS }
+
+@inline
+priv fn unbias_i64(x: u64) -> i64 { (x ^ I64_BIAS).to_i64() }
+
+/// Exact `off_b - off_a - strict` over integers, covering `[-2^64, 2^64 - 1]`.
+@derive(Copy)
+priv enum ExactDelta {
+    NonNeg(u64)
+    Neg(u64)
+    /// `off_b == i64.MIN`, `off_a == i64.MAX`, and `BoundKind.Strict` (`-2^64`).
+    BelowMin
+}
+
+priv fn exact_delta(off_b: i64, off_a: i64, bound: BoundKind) -> ExactDelta {
+    let strict = bound is .Strict
+    if off_b >= off_a {
+        let diff = off_b.to_u64().wrapping_sub(off_a.to_u64())
+        if !strict { .NonNeg(diff) }
+        else if diff > 0u64 { .NonNeg(diff - 1u64) }
+        else { .Neg(1u64) }
+    } else {
+        let mag = off_a.to_u64().wrapping_sub(off_b.to_u64())
+        if !strict { .Neg(mag) }
+        else if mag < std.u64.MAX { .Neg(mag + 1u64) }
+        else { .BelowMin }
+    }
+}
+
+/// Weight `off_b - off_a (- 1 when Strict)` for `a + off_a <(=) b + off_b`, or `None` when the
+/// exact result falls outside `i64` (the difference graph's edge-weight range).
+pub fn edge_weight(off_b: i64, off_a: i64, bound: BoundKind) -> Option<i64> {
+    match exact_delta(off_b, off_a, bound) {
+        .NonNeg(k) => if k <= std.i64.MAX.to_u64() { .Some(k.to_i64()) } else { .None }
+        .Neg(mag) => if mag <= std.i64.MIN.unsigned_abs() { .Some(mag.wrapping_neg().to_i64()) } else { .None }
+        .BelowMin => .None
+    }
+}
+
+/// Outcome of tightening two spans under `a + ao <(=) b + bo`.
+@derive(Copy)
+pub enum TightenResult {
+    Same
+    Narrowed { a: Option<Span>, b: Option<Span> }
+    Conflict
+}
+
+@derive(Copy)
+priv enum OrderedTighten {
+    Conflict
+    Bounds { new_ha: Option<u64>, new_lb: Option<u64> }
+}
+
+/// Exact clamp of `a <= b + d` on closed `u64`-ordered intervals (`lo <= hi`; unsigned directly,
+/// signed via `bias_i64`). Because `new_ha` lies in `[a.lo, a.hi)` and `new_lb` lies in
+/// `(b.lo, b.hi]`, both stay within each span's stamped bit width whenever the inputs do.
+priv fn tighten_ordered_delta(a: UnsignedSpan, b: UnsignedSpan, d: ExactDelta) -> OrderedTighten {
+    let new_ha: Option<u64> = .None
+    let new_lb: Option<u64> = .None
+    match d {
+        .BelowMin => return .Conflict
+        .Neg(mag) => {
+            if b.hi < mag { return .Conflict }
+            let reach = b.hi - mag
+            if reach < a.lo { return .Conflict }
+            if reach < a.hi { new_ha = .Some(reach) }
+            // `a.lo <= b.hi - mag`, so `a.lo + mag <= b.hi <= u64.MAX`.
+            let floor = a.lo + mag
+            if floor > b.lo { new_lb = .Some(floor) }
+        }
+        .NonNeg(k) => {
+            if k < a.hi && b.hi < a.hi - k {
+                let reach = b.hi + k
+                if reach < a.lo { return .Conflict }
+                new_ha = .Some(reach)
+            }
+            // Past the check above, `a.lo <= a.hi` guarantees `a.lo <= b.hi + k`, so `floor <= b.hi`.
+            if a.lo > k {
+                let floor = a.lo - k
+                if floor > b.lo { new_lb = .Some(floor) }
+            }
+        }
+    }
+    .Bounds { new_ha, new_lb }
+}
+
+/// Exact clamp of two spans under `a + ao <(=) b + bo`; returns `Conflict` on contradiction
+/// without partially updating either side.
+pub fn tighten_spans(ra: Span, ao: i64, rb: Span, bo: i64, bound: BoundKind) -> TightenResult {
+    let d = exact_delta(bo, ao, bound)
+    match (ra, rb) {
+        (.Unsigned { bits: wa, lo: la, hi: ha }, .Unsigned { bits: wb, lo: lb, hi: hb }) => {
+            let oa = UnsignedSpan { lo: la, hi: ha }
+            let ob = UnsignedSpan { lo: lb, hi: hb }
+            let .Bounds { new_ha, new_lb } = tighten_ordered_delta(oa, ob, d) else { return .Conflict }
+            let next_a: Option<Span> = match new_ha { .Some(h) => .Some(.Unsigned { bits: wa, lo: la, hi: h }), .None => .None }
+            let next_b: Option<Span> = match new_lb { .Some(l) => .Some(.Unsigned { bits: wb, lo: l, hi: hb }), .None => .None }
+            if next_a is .None && next_b is .None { .Same } else { .Narrowed { a: next_a, b: next_b } }
+        }
+        (.Signed { bits: wa, lo: la, hi: ha }, .Signed { bits: wb, lo: lb, hi: hb }) => {
+            let oa = UnsignedSpan { lo: bias_i64(la), hi: bias_i64(ha) }
+            let ob = UnsignedSpan { lo: bias_i64(lb), hi: bias_i64(hb) }
+            let .Bounds { new_ha, new_lb } = tighten_ordered_delta(oa, ob, d) else { return .Conflict }
+            let next_a: Option<Span> = match new_ha { .Some(h) => .Some(.Signed { bits: wa, lo: la, hi: unbias_i64(h) }), .None => .None }
+            let next_b: Option<Span> = match new_lb { .Some(l) => .Some(.Signed { bits: wb, lo: unbias_i64(l), hi: hb }), .None => .None }
+            if next_a is .None && next_b is .None { .Same } else { .Narrowed { a: next_a, b: next_b } }
+        }
+        (_, _) => .Same
+    }
+}
+
+/// Exact `max(0, sc * la - c)` when it fits in `[0, max_b]`, or `.None` when `sc * la - c > max_b`.
+priv fn scaled_floor_u(la: u64, sc: u64, c: i64, max_b: u64) -> Option<u64> {
+    if c <= 0 {
+        affine_u_mul_add_exact(la, sc, c.unsigned_abs(), max_b)
+    } else {
+        match affine_u_mul_sub_exact(la, sc, c.to_u64(), max_b) {
+            .BelowZero => .Some(0u64)
+            .InRange(v) => .Some(v)
+            .AboveMax => .None
+        }
+    }
+}
+
+/// Exact `sc * ha + c` classified against `[0, max_b]`.
+priv fn scaled_top_u(ha: u64, sc: u64, c: i64, max_b: u64) -> MulSub {
+    if c < 0 {
+        affine_u_mul_sub_exact(ha, sc, c.unsigned_abs(), max_b)
+    } else {
+        match affine_u_mul_add_exact(ha, sc, c.to_u64(), max_b) {
+            .Some(v) => .InRange(v)
+            .None => .AboveMax
+        }
+    }
+}
+
+/// Exact clamp of two unsigned spans under `scale * a - b <= c` (`scale >= 2`); widths may differ
+/// because the inequality holds over exact integers, using `rb`'s max width for `b`'s floor.
+priv fn tighten_scaled_unsigned(ra: Span, scale: i64, rb: Span, c: i64) -> TightenResult {
+    let Span.Unsigned { bits: wa, lo: la, hi: ha } = ra else { return TightenResult.Same }
+    let Span.Unsigned { bits: wb, lo: lb, hi: hb } = rb else { return TightenResult.Same }
+    if scale < 2 { return TightenResult.Same }
+    let sc = scale.to_u64()
+    let max_b = unsigned_max(wb)
+    let next_a: Option<Span> = Option<Span>.None
+    let next_b: Option<Span> = Option<Span>.None
+    if c < 0 {
+        let mag = c.unsigned_abs()
+        if hb < mag { return TightenResult.Conflict }
+        let reach = (hb - mag) / sc
+        if reach < la { return TightenResult.Conflict }
+        if reach < ha { next_a = Option<Span>.Some(Span.Unsigned { bits: wa, lo: la, hi: reach }) }
+    } else {
+        let k = c.to_u64()
+        let reach = (hb / sc) + (k / sc) + ((hb % sc + k % sc) / sc)
+        if reach < la { return TightenResult.Conflict }
+        if reach < ha { next_a = Option<Span>.Some(Span.Unsigned { bits: wa, lo: la, hi: reach }) }
+    }
+    let .Some(floor) = scaled_floor_u(la, sc, c, max_b) else { return .Conflict }
+    if floor > hb { return .Conflict }
+    if floor > lb { next_b = .Some(.Unsigned { bits: wb, lo: floor, hi: hb }) }
+    if next_a is .None && next_b is .None { TightenResult.Same }
+    else { TightenResult.Narrowed { a: next_a, b: next_b } }
+}
+
+/// Exact clamp of two non-negative signed spans under `scale * a - b <= c` (`scale >= 2`).
+/// `a >= 0` and `b >= 0` are the sign guard: the two reaches below are the unsigned ones, and
+/// without non-negativity neither is a bound. Wide unsigned intermediates and each span's own
+/// stamped signed max (`max_a`, `max_b`) keep both bounds exact even when `scale * la` or `hb + c`
+/// exceeds `i64.MAX`, and widths may differ because `scale * a <= b + c` holds over
+/// exact integers (a narrower `b` bounds a wider `a`, and `b`'s floor may exceed `max_a`).
+priv fn tighten_scaled_signed(ra: Span, scale: i64, rb: Span, c: i64) -> TightenResult {
+    let Span.Signed { bits: wa, lo: la, hi: ha } = ra else { return TightenResult.Same }
+    let Span.Signed { bits: wb, lo: lb, hi: hb } = rb else { return TightenResult.Same }
+    if scale < 2 || la < 0 || lb < 0 { return TightenResult.Same }
+    let max_a = signed_max(wa)
+    let max_b = signed_max(wb)
+    let next_a: Option<Span> = Option<Span>.None
+    let next_b: Option<Span> = Option<Span>.None
+    // `scale * a <= b + c <= hb + c`, so `a <= floor((hb + c) / scale)`. Because `hb >= 0`, `add_i64`
+    // only overflows positively (`c > 0`, sum `<= 2 * i64::MAX`), where `u64` division stays exact
+    // and fits in `i64` since `scale >= 2`.
+    let raw_opt: Option<i64> = match add_i64(hb, c) {
+        .Some(top) => floor_div_pos(top, scale)
+        .None => if hb >= 0 && c > 0 { Option<i64>.Some(((hb.to_u64() + c.to_u64()) / scale.to_u64()).to_i64()) } else { Option<i64>.None }
+    }
+    if raw_opt is .Some(raw) {
+        let reach = if raw > max_a { max_a } else { raw }
+        if reach < la { return TightenResult.Conflict }
+        if reach < ha { next_a = Option<Span>.Some(Span.Signed { bits: wa, lo: la, hi: reach }) }
+    }
+    // `b >= scale * a - c >= scale * la - c`, exact even when `scale * la > i64.MAX`.
+    let .Some(floor_u) = scaled_floor_u(la.to_u64(), scale.to_u64(), c, max_b.to_u64()) else { return .Conflict }
+    let floor = floor_u.to_i64()
+    if floor > hb { return .Conflict }
+    if floor > lb { next_b = .Some(.Signed { bits: wb, lo: floor, hi: hb }) }
+    if next_a is .None && next_b is .None { TightenResult.Same }
+    else { TightenResult.Narrowed { a: next_a, b: next_b } }
+}
+
+/// Exact clamp of unsigned spans under `b - scale * a <= c` (`scale >= 2`, `ra` is `a`, `rb` is `b`).
+priv fn tighten_le_scaled_unsigned(ra: Span, scale: i64, rb: Span, c: i64) -> TightenResult {
+    let Span.Unsigned { bits: wa, lo: la, hi: ha } = ra else { return TightenResult.Same }
+    let Span.Unsigned { bits: wb, lo: lb, hi: hb } = rb else { return TightenResult.Same }
+    if wa != wb || scale < 2 { return TightenResult.Same }
+    let sc = scale.to_u64()
+    let max_u = unsigned_max(wa)
+    let next_a = Option<Span>.None
+    let next_b = Option<Span>.None
+    match scaled_top_u(ha, sc, c, max_u) {
+        .BelowZero => return .Conflict
+        .InRange(top) => {
+            if top < lb { return .Conflict }
+            if top < hb { next_b = .Some(.Unsigned { bits: wb, lo: lb, hi: top }) }
+        }
+        .AboveMax => ()
+    }
+    if c < 0 {
+        let mag = c.unsigned_abs()
+        let rem = (lb % sc) + (mag % sc)
+        let need = (lb / sc) + (mag / sc) + (if rem > 0 { (rem - 1) / sc + 1 } else { 0 })
+        if need > ha { return TightenResult.Conflict }
+        if need > la { next_a = Option<Span>.Some(Span.Unsigned { bits: wa, lo: need, hi: ha }) }
+    } else {
+        let k = c.to_u64()
+        if lb > k {
+            let need = (lb - k - 1) / sc + 1
+            if need > ha { return TightenResult.Conflict }
+            if need > la { next_a = Option<Span>.Some(Span.Unsigned { bits: wa, lo: need, hi: ha }) }
+        }
+    }
+    if next_a is .None && next_b is .None { TightenResult.Same }
+    else { TightenResult.Narrowed { a: next_a, b: next_b } }
+}
+
+/// Exact clamp of non-negative signed spans under `b - scale * a <= c` (`scale >= 2`).
+priv fn tighten_le_scaled_signed(ra: Span, scale: i64, rb: Span, c: i64) -> TightenResult {
+    let Span.Signed { bits: wa, lo: la, hi: ha } = ra else { return TightenResult.Same }
+    let Span.Signed { bits: wb, lo: lb, hi: hb } = rb else { return TightenResult.Same }
+    if wa != wb || scale < 2 || la < 0 || lb < 0 { return TightenResult.Same }
+    let next_a = Option<Span>.None
+    let next_b = Option<Span>.None
+    match scaled_top_u(ha.to_u64(), scale.to_u64(), c, signed_max(wb).to_u64()) {
+        .BelowZero => return .Conflict
+        .InRange(top_u) => {
+            let top = top_u.to_i64()
+            if top < lb { return .Conflict }
+            if top < hb { next_b = .Some(.Signed { bits: wb, lo: lb, hi: top }) }
+        }
+        .AboveMax => ()
+    }
+    let need_opt: Option<i64> = match sub_i64(lb, c) {
+        .Some(diff) => if diff > 0 { ceil_div_pos(diff, scale) } else { Option<i64>.None }
+        .None => if lb >= 0 && c < 0 {
+            let mag = c.unsigned_abs()
+            let sum = lb.to_u64() + mag
+            let nu = (sum - 1) / scale.to_u64() + 1
+            if nu > ha.to_u64() { return TightenResult.Conflict }
+            Option<i64>.Some(nu.to_i64())
+        } else { Option<i64>.None }
+    }
+    if need_opt is .Some(need) {
+        if need > ha { return TightenResult.Conflict }
+        if need > la { next_a = Option<Span>.Some(Span.Signed { bits: wa, lo: need, hi: ha }) }
+    }
+    if next_a is .None && next_b is .None { TightenResult.Same }
+    else { TightenResult.Narrowed { a: next_a, b: next_b } }
+}
+
+/// Apply one scaled edge `sa * a - sb * b <= c` to whichever integer family both endpoints live in.
+priv fn tighten_scaled(ra: Span, sa: i64, rb: Span, sb: i64, c: i64) -> TightenResult {
+    if sa >= 2 && sb == 1 {
+        match (ra, rb) {
+            (Span.Signed { .. }, Span.Signed { .. }) => tighten_scaled_signed(ra, sa, rb, c),
+            (_, _) => tighten_scaled_unsigned(ra, sa, rb, c)
+        }
+    } else if sa == 1 && sb >= 2 {
+        let res = match (rb, ra) {
+            (Span.Signed { .. }, Span.Signed { .. }) => tighten_le_scaled_signed(rb, sb, ra, c),
+            (_, _) => tighten_le_scaled_unsigned(rb, sb, ra, c)
+        }
+        match res {
+            TightenResult.Narrowed { a: next_b, b: next_a } => TightenResult.Narrowed { a: next_a, b: next_b }
+            other => other
+        }
+    } else { TightenResult.Same }
+}
+
+/// Outcome of tightening `r != k` where `k` is a single-point integer span.
+@derive(Copy)
+pub enum NeResult { Same, Narrowed { span: Span }, Conflict }
+
+pub fn tighten_ne_const(r: Span, k: Span) -> NeResult {
+    match (r, k) {
+        (Span.Unsigned { bits: wa, lo, hi }, Span.Unsigned { bits: wb, lo: kl, hi: kh }) if wa == wb && kl == kh => {
+            if lo == kl && hi == kl { NeResult.Conflict }
+            else if lo == kl { NeResult.Narrowed { span: Span.Unsigned { bits: wa, lo: lo + 1, hi } } }
+            else if hi == kl { NeResult.Narrowed { span: Span.Unsigned { bits: wa, lo, hi: hi - 1 } } }
+            else { NeResult.Same }
+        }
+        (Span.Signed { bits: wa, lo, hi }, Span.Signed { bits: wb, lo: kl, hi: kh }) if wa == wb && kl == kh => {
+            if lo == kl && hi == kl { NeResult.Conflict }
+            else if lo == kl { NeResult.Narrowed { span: Span.Signed { bits: wa, lo: lo + 1, hi } } }
+            else if hi == kl { NeResult.Narrowed { span: Span.Signed { bits: wa, lo, hi: hi - 1 } } }
+            else { NeResult.Same }
+        }
+        (_, _) => NeResult.Same
+    }
+}
+
+/// Whether an integer binary op is proved non-wrapping, proved to wrap, or unknown.
+@derive(Eq, Copy)
+pub enum WrapVerdict { Holds, Breaks, Unshown }
+
+priv fn check_add_nowrap(bits: u8, signed: bool, la: Span, ra: Span) -> WrapVerdict {
+    if !signed {
+        let max = unsigned_max(bits)
+        match (la, ra) {
+            (Span.Unsigned { bits: ba, lo: ll, hi: lh }, Span.Unsigned { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
+                if rh <= max && lh <= max - rh { WrapVerdict.Holds }
+                else if rl <= max && ll > max - rl { WrapVerdict.Breaks }
+                else { WrapVerdict.Unshown }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    } else {
+        let min = signed_min(bits)
+        let max = signed_max(bits)
+        match (la, ra) {
+            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
+                match (add_i64(ll, rl), add_i64(lh, rh)) {
+                    (.Some(lo_s), .Some(hi_s)) => if lo_s >= min && hi_s <= max { WrapVerdict.Holds } else { WrapVerdict.Unshown }
+                    (_, _) => WrapVerdict.Unshown
+                }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    }
+}
+
+priv fn check_sub_nowrap(bits: u8, signed: bool, la: Span, ra: Span, rhs_le_lhs: bool) -> WrapVerdict {
+    if !signed {
+        match (la, ra) {
+            (Span.Unsigned { bits: ba, lo: _, hi: lh }, Span.Unsigned { bits: bb, lo: rl, hi: _ }) if ba == bits && bb == bits => {
+                if rhs_le_lhs { WrapVerdict.Holds }
+                else if rl > lh { WrapVerdict.Breaks }
+                else { WrapVerdict.Unshown }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    } else {
+        let min = signed_min(bits)
+        let max = signed_max(bits)
+        match (la, ra) {
+            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
+                match (sub_i64(ll, rh), sub_i64(lh, rl)) {
+                    (.Some(lo_d), .Some(hi_d)) => if lo_d >= min && hi_d <= max { WrapVerdict.Holds } else { WrapVerdict.Unshown }
+                    (_, _) => WrapVerdict.Unshown
+                }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    }
+}
+
+priv fn check_mul_nowrap(bits: u8, signed: bool, la: Span, ra: Span) -> WrapVerdict {
+    if !signed {
+        let max = unsigned_max(bits)
+        match (la, ra) {
+            (Span.Unsigned { bits: ba, lo: ll, hi: lh }, Span.Unsigned { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
+                if lh == 0 || rh <= max / lh { WrapVerdict.Holds }
+                else if ll > 0 && rl > max / ll { WrapVerdict.Breaks }
+                else { WrapVerdict.Unshown }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    } else {
+        let max = signed_max(bits)
+        match (la, ra) {
+            (Span.Signed { bits: ba, lo: ll, hi: lh }, Span.Signed { bits: bb, lo: rl, hi: rh }) if ba == bits && bb == bits => {
+                if ll < 0 || rl < 0 { if signed_mul_span(bits, ll, lh, rl, rh) is Option.Some { WrapVerdict.Holds } else { WrapVerdict.Unshown } }
+                else if lh == 0 || rh <= max / lh { WrapVerdict.Holds }
+                else { WrapVerdict.Unshown }
+            }
+            (_, _) => WrapVerdict.Unshown
+        }
+    }
+}
+
+/// One relational comparison between two affine values.
+@derive(Eq, Copy)
+pub struct CmpGuard { op: CmpOp, lhs: Aff, rhs: Aff }
+
+/// Reusable zero-alloc stamp/distance scratch owned by `BirPool` (never cloned in snapshots).
+pub struct DiffScratch {
+    bell_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    bell_dist: buf<i64> = std.buf.new<i64>()
+    prop_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    bool_stack: Vec<(u32, bool, u32)> = []
+    bool_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    dom_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    dom_stack: Vec<u64> = []
+    dom_nodes: Vec<u64> = []
+    join_out_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    join_anc_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    join_eanc: Vec<u32> = []
+    join_spans_k: Vec<Option<Span>> = []
+    join_bools_k: Vec<Option<u32>> = []
+    written_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    written_list: Vec<u64> = []
+    adj_stamp: compiler.StampBuf = compiler.StampBuf.new()
+    adj_head: buf<u32> = std.buf.new<u32>()
+    adj_next: buf<u32> = std.buf.new<u32>()
+    spfa_q: buf<u32> = std.buf.new<u32>()
+    spfa_in: compiler.StampBuf = compiler.StampBuf.new()
+    spfa_len: buf<u32> = std.buf.new<u32>()
+    priv sssp_overflow_free: bool = false
+    join_wslots: Vec<u64> = []
+    join_worig: Vec<u64> = []
+    sssp: Vec<SsspRow> = []
+    sssp_index: Map<u64, u64> = Map.new()
+    sssp_edges: Vec<DiffEdge> = []
+    sssp_edges_hash: u64 = 0u64
+    sssp_min_n: u64 = 0u64
+    sssp_ver: u64 = 0u64
+    sssp_tick: u64 = 0u64
+}

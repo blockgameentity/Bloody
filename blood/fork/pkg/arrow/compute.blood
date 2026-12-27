@@ -1,0 +1,1101 @@
+/// SIMD/SWAR columnar scan, aggregation, predicate, filter, and gather kernels.
+///
+/// Kernels operate on both zero-copy borrowed views (`PrimitiveView`, `BinaryView`)
+/// and owned `Array` / `RecordBatch` values. No-null fast paths auto-vectorize or
+/// use explicit SIMD (`i32x8`, `f64x4`); dense-valid nullable scans peel unaligned
+/// bit offsets and use branchless mask accumulation (`val & -bit`).
+namespace arrow
+
+// ---------------------------------------------------------------------------
+// Reductions (sum / min / max)
+// ---------------------------------------------------------------------------
+
+/// Sum 8 consecutive `i64` values starting at `base_off` in `raw` using branchless mask bits from `bm`.
+@inline(always)
+@overflow(wrap)
+priv fn sum_i64_masked_byte(raw: [u8], base_off: u64, bm: u8) -> i64 requires base_off + 64u64 <= raw.len() {
+    let b: i64 = bm.to_i64()
+    let m0: i64 = -(b & 1i64)
+    let m1: i64 = -((b >> 1i64) & 1i64)
+    let m2: i64 = -((b >> 2i64) & 1i64)
+    let m3: i64 = -((b >> 3i64) & 1i64)
+    let m4: i64 = -((b >> 4i64) & 1i64)
+    let m5: i64 = -((b >> 5i64) & 1i64)
+    let m6: i64 = -((b >> 6i64) & 1i64)
+    let m7: i64 = -((b >> 7i64) & 1i64)
+    let s0: i64 = (std.bytes.load_i64_le(raw, base_off) & m0)
+        + (std.bytes.load_i64_le(raw, base_off + 8u64) & m1)
+    let s1: i64 = (std.bytes.load_i64_le(raw, base_off + 16u64) & m2)
+        + (std.bytes.load_i64_le(raw, base_off + 24u64) & m3)
+    let s2: i64 = (std.bytes.load_i64_le(raw, base_off + 32u64) & m4)
+        + (std.bytes.load_i64_le(raw, base_off + 40u64) & m5)
+    let s3: i64 = (std.bytes.load_i64_le(raw, base_off + 48u64) & m6)
+        + (std.bytes.load_i64_le(raw, base_off + 56u64) & m7)
+    (s0 + s1) + (s2 + s3)
+}
+
+@overflow(wrap)
+priv fn sum_i64_nonnull(raw: [u8]) -> i64 {
+    let n: u64 = raw.len() >> 3u64
+    let acc: i64 = 0i64
+    for i in 0u64..n {
+        acc += std.bytes.load_i64_le(raw, i * 8u64)
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn sum_i64_nullable(raw: [u8], nv: NullView, n: u64) -> i64 {
+    let total_bytes: u64 = raw.len()
+    let nb: [u8] = nv.raw_bytes()
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    // Peel up to 7 leading rows so `(nv.bit_offset() + i)` is byte-aligned for the fast word loop.
+    let misalign: u64 = nv.bit_offset() & 7u64
+    if misalign != 0u64 {
+        let peel: u64 = 8u64 - misalign
+        let limit: u64 = if peel < n { peel } else { n }
+        while i < limit {
+            if nv.is_valid(i) {
+                acc += std.bytes.load_i64_le(raw, i * 8u64)
+            }
+            i += 1u64
+        }
+    }
+    let nb_len: u64 = nb.len()
+    let bit_base: u64 = nv.bit_offset()
+    while n - i >= 64u64 {
+        let b_idx: u64 = (bit_base + i) >> 3u64
+        if b_idx + 8u64 > nb_len { break }
+        let word: u64 = std.bytes.load_u64_le(nb, b_idx)
+        if word == std.u64.MAX {
+            let off: u64 = i * 8u64
+            if off + 512u64 <= total_bytes {
+                acc += sum_i64_nonnull(raw[off..off + 512u64])
+            }
+        } else if word != 0u64 {
+            if word.popcount() <= 10u64 {
+                let w: u64 = word
+                while w != 0u64 {
+                    let tz: u64 = w.trailing_zeros()
+                    acc += std.bytes.load_i64_le(raw, (i + tz) * 8u64)
+                    w = w & (w - 1u64)
+                }
+            } else {
+                let off: u64 = i * 8u64
+                if off + 512u64 <= total_bytes {
+                    let w_bytes: [u8] = raw[off..off + 512u64]
+                    acc += sum_i64_masked_byte(w_bytes, 0u64, nb[b_idx])
+                    acc += sum_i64_masked_byte(w_bytes, 64u64, nb[b_idx + 1u64])
+                    acc += sum_i64_masked_byte(w_bytes, 128u64, nb[b_idx + 2u64])
+                    acc += sum_i64_masked_byte(w_bytes, 192u64, nb[b_idx + 3u64])
+                    acc += sum_i64_masked_byte(w_bytes, 256u64, nb[b_idx + 4u64])
+                    acc += sum_i64_masked_byte(w_bytes, 320u64, nb[b_idx + 5u64])
+                    acc += sum_i64_masked_byte(w_bytes, 384u64, nb[b_idx + 6u64])
+                    acc += sum_i64_masked_byte(w_bytes, 448u64, nb[b_idx + 7u64])
+                }
+            }
+        }
+        i += 64u64
+    }
+    while i < n {
+        if nv.is_valid(i) {
+            acc += std.bytes.load_i64_le(raw, i * 8u64)
+        }
+        i += 1u64
+    }
+    acc
+}
+
+/// Sum all valid `i64` elements in a `PrimitiveView` (wrapping 64-bit arithmetic).
+/// Returns `.None` if all elements are null or the view is empty.
+@overflow(wrap)
+pub fn sum_i64_view(v: PrimitiveView) -> Option<i64> fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        return .Some(sum_i64_nonnull(raw))
+    }
+    .Some(sum_i64_nullable(raw, v.nulls(), n))
+}
+
+/// Sum all valid `i64` elements in an `Array`.
+pub fn sum_i64(a: Array) -> Option<i64> fails { Error } {
+    match a {
+        .Primitive(p) => {
+            if !(p.data_type() is .Int64) { fail Error.TypeMismatch }
+            sum_i64_view(p.view())?
+        }
+        _ => fail Error.TypeMismatch
+    }
+}
+
+/// Sum all valid `i32` elements in a `PrimitiveView` into `i64` (avoiding 32-bit overflow).
+@overflow(wrap)
+pub fn sum_i32_view(v: PrimitiveView) -> Option<i64> fails { Error } {
+    if v.byte_width() != 4u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        let count: u64 = raw.len() >> 2u64
+        let acc: i64 = 0i64
+        for i in 0u64..count {
+            acc += std.bytes.load_i32_le(raw, i * 4u64).to_i64()
+        }
+        return .Some(acc)
+    }
+
+    let nv: NullView = v.nulls()
+    let nb: [u8] = nv.raw_bytes()
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    let misalign: u64 = nv.bit_offset() & 7u64
+    if misalign != 0u64 {
+        let peel: u64 = 8u64 - misalign
+        let limit: u64 = if peel < n { peel } else { n }
+        while i < limit {
+            if nv.is_valid(i) { acc += std.bytes.load_i32_le(raw, i * 4u64).to_i64() }
+            i += 1u64
+        }
+    }
+    let nb_len: u64 = nb.len()
+    let bit_base: u64 = nv.bit_offset()
+    while n - i >= 64u64 {
+        let b_idx: u64 = (bit_base + i) >> 3u64
+        if b_idx + 8u64 > nb_len { break }
+        let word: u64 = std.bytes.load_u64_le(nb, b_idx)
+        if word == std.u64.MAX {
+            for k in 0u64..64u64 {
+                acc += std.bytes.load_i32_le(raw, (i + k) * 4u64).to_i64()
+            }
+        } else if word != 0u64 {
+            let w: u64 = word
+            for k in 0u64..64u64 {
+                let m: i64 = -((w & 1u64).to_i64())
+                acc += std.bytes.load_i32_le(raw, (i + k) * 4u64).to_i64() & m
+                w = w >> 1u64
+            }
+        }
+        i += 64u64
+    }
+    while i < n {
+        if nv.is_valid(i) {
+            acc += std.bytes.load_i32_le(raw, i * 4u64).to_i64()
+        }
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Sum all valid `i32` elements in an `Array` (widened to `i64`).
+pub fn sum_i32(a: Array) -> Option<i64> fails { Error } {
+    match a {
+        .Primitive(p) => {
+            if !(p.data_type() is .Int32) { fail Error.TypeMismatch }
+            sum_i32_view(p.view())?
+        }
+        _ => fail Error.TypeMismatch
+    }
+}
+
+/// Sum all valid `i32` elements using `simd<i32, 8>` (wrapping 32-bit sum).
+@overflow(wrap)
+pub fn sum_i32_wrapping_view(v: PrimitiveView) -> Option<i32> fails { Error } {
+    if v.byte_width() != 4u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    let total_bytes: u64 = raw.len()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        let s0: simd<i32, 8> = std.simd.i32x8.splat(0i32)
+        let s1: simd<i32, 8> = std.simd.i32x8.splat(0i32)
+        let off: u64 = 0u64
+        while total_bytes - off >= 64u64 {
+            s0 = s0 + std.simd.i32x8.load(raw, off)
+            s1 = s1 + std.simd.i32x8.load(raw, off + 32u64)
+            off += 64u64
+        }
+        let acc: i32 = std.simd.i32x8.reduce_add(s0 + s1)
+        while total_bytes - off >= 4u64 {
+            acc += std.bytes.load_i32_le(raw, off)
+            off += 4u64
+        }
+        return .Some(acc)
+    }
+    let nv: NullView = v.nulls()
+    let acc: i32 = 0i32
+    for i in 0u64..n {
+        if nv.is_valid(i) {
+            acc += std.bytes.load_i32_le(raw, i * 4u64)
+        }
+    }
+    .Some(acc)
+}
+
+/// Sum 8 consecutive `f64` values with branchless bitmasking (null slots zeroed to +0.0).
+@inline(always)
+@overflow(wrap)
+priv fn sum_f64_masked_byte(raw: [u8], base_off: u64, bm: u8) -> f64 requires base_off + 64u64 <= raw.len() {
+    let b: u64 = bm.to_u64()
+    let m0: u64 = 0u64 - (b & 1u64)
+    let m1: u64 = 0u64 - ((b >> 1u64) & 1u64)
+    let m2: u64 = 0u64 - ((b >> 2u64) & 1u64)
+    let m3: u64 = 0u64 - ((b >> 3u64) & 1u64)
+    let m4: u64 = 0u64 - ((b >> 4u64) & 1u64)
+    let m5: u64 = 0u64 - ((b >> 5u64) & 1u64)
+    let m6: u64 = 0u64 - ((b >> 6u64) & 1u64)
+    let m7: u64 = 0u64 - ((b >> 7u64) & 1u64)
+    let s0: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw, base_off) & m0)
+        + std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 8u64) & m1)
+    let s1: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 16u64) & m2)
+        + std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 24u64) & m3)
+    let s2: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 32u64) & m4)
+        + std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 40u64) & m5)
+    let s3: f64 = std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 48u64) & m6)
+        + std.f64.from_bits(std.bytes.load_u64_le(raw, base_off + 56u64) & m7)
+    (s0 + s1) + (s2 + s3)
+}
+
+@overflow(wrap)
+priv fn sum_f64_nonnull(raw: [u8]) -> f64 {
+    let total_bytes: u64 = raw.len()
+    let s0: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let s1: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let off: u64 = 0u64
+    while total_bytes - off >= 64u64 {
+        s0 = s0 + std.simd.f64x4.load(raw, off)
+        s1 = s1 + std.simd.f64x4.load(raw, off + 32u64)
+        off += 64u64
+    }
+    let acc: f64 = std.simd.f64x4.reduce_add(s0 + s1)
+    while total_bytes - off >= 8u64 {
+        acc += std.f64.from_bits(std.bytes.load_u64_le(raw, off))
+        off += 8u64
+    }
+    acc
+}
+
+/// Sum all valid `f64` elements using 2x `simd<f64, 4>` accumulators on the non-null fast path.
+@overflow(wrap)
+pub fn sum_f64_view(v: PrimitiveView) -> Option<f64> fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        return .Some(sum_f64_nonnull(raw))
+    }
+
+    let total_bytes: u64 = raw.len()
+    let nv: NullView = v.nulls()
+    let nb: [u8] = nv.raw_bytes()
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    let misalign: u64 = nv.bit_offset() & 7u64
+    if misalign != 0u64 {
+        let peel: u64 = 8u64 - misalign
+        let limit: u64 = if peel < n { peel } else { n }
+        while i < limit {
+            if nv.is_valid(i) {
+                acc += std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8u64))
+            }
+            i += 1u64
+        }
+    }
+    let nb_len: u64 = nb.len()
+    let bit_base: u64 = nv.bit_offset()
+    while n - i >= 64u64 {
+        let b_idx: u64 = (bit_base + i) >> 3u64
+        if b_idx + 8u64 > nb_len { break }
+        let word: u64 = std.bytes.load_u64_le(nb, b_idx)
+        if word == std.u64.MAX {
+            let off: u64 = i * 8u64
+            if off + 512u64 <= total_bytes {
+                acc += sum_f64_nonnull(raw[off..off + 512u64])
+            }
+        } else if word != 0u64 {
+            if word.popcount() <= 10u64 {
+                let w: u64 = word
+                while w != 0u64 {
+                    let tz: u64 = w.trailing_zeros()
+                    acc += std.f64.from_bits(std.bytes.load_u64_le(raw, (i + tz) * 8u64))
+                    w = w & (w - 1u64)
+                }
+            } else {
+                let off: u64 = i * 8u64
+                if off + 512u64 <= total_bytes {
+                    let w_bytes: [u8] = raw[off..off + 512u64]
+                    acc += sum_f64_masked_byte(w_bytes, 0u64, nb[b_idx])
+                    acc += sum_f64_masked_byte(w_bytes, 64u64, nb[b_idx + 1u64])
+                    acc += sum_f64_masked_byte(w_bytes, 128u64, nb[b_idx + 2u64])
+                    acc += sum_f64_masked_byte(w_bytes, 192u64, nb[b_idx + 3u64])
+                    acc += sum_f64_masked_byte(w_bytes, 256u64, nb[b_idx + 4u64])
+                    acc += sum_f64_masked_byte(w_bytes, 320u64, nb[b_idx + 5u64])
+                    acc += sum_f64_masked_byte(w_bytes, 384u64, nb[b_idx + 6u64])
+                    acc += sum_f64_masked_byte(w_bytes, 448u64, nb[b_idx + 7u64])
+                }
+            }
+        }
+        i += 64u64
+    }
+    while i < n {
+        if nv.is_valid(i) {
+            acc += std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8u64))
+        }
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Sum all valid `f64` elements in an `Array`.
+pub fn sum_f64(a: Array) -> Option<f64> fails { Error } {
+    match a {
+        .Primitive(p) => {
+            if !(p.data_type() is .Float64) { fail Error.TypeMismatch }
+            sum_f64_view(p.view())?
+        }
+        _ => fail Error.TypeMismatch
+    }
+}
+
+/// Minimum valid `i64` element.
+@overflow(wrap)
+pub fn min_i64_view(v: PrimitiveView) -> Option<i64> fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        let best: i64 = std.bytes.load_i64_le(raw, 0u64)
+        let count: u64 = raw.len() >> 3u64
+        for i in 1u64..count {
+            let x: i64 = std.bytes.load_i64_le(raw, i * 8u64)
+            if x < best { best = x }
+        }
+        return .Some(best)
+    }
+    let nv: NullView = v.nulls()
+    let has: bool = false
+    let best: i64 = 0i64
+    for i in 0u64..n {
+        if nv.is_valid(i) {
+            let x: i64 = std.bytes.load_i64_le(raw, i * 8u64)
+            if !has || x < best {
+                best = x
+                has = true
+            }
+        }
+    }
+    if has { .Some(best) } else { .None }
+}
+
+/// Maximum valid `i64` element.
+@overflow(wrap)
+pub fn max_i64_view(v: PrimitiveView) -> Option<i64> fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    if n == 0u64 || v.null_count() == n { return .None }
+    let raw: [u8] = v.raw_values()
+    if !v.nulls().has_bitmap() || v.null_count() == 0u64 {
+        let best: i64 = std.bytes.load_i64_le(raw, 0u64)
+        let count: u64 = raw.len() >> 3u64
+        for i in 1u64..count {
+            let x: i64 = std.bytes.load_i64_le(raw, i * 8u64)
+            if x > best { best = x }
+        }
+        return .Some(best)
+    }
+    let nv: NullView = v.nulls()
+    let has: bool = false
+    let best: i64 = 0i64
+    for i in 0u64..n {
+        if nv.is_valid(i) {
+            let x: i64 = std.bytes.load_i64_le(raw, i * 8u64)
+            if !has || x > best {
+                best = x
+                has = true
+            }
+        }
+    }
+    if has { .Some(best) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Predicates & Fused Filter-Sum Scans
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum I64CmpOp {
+    Gt
+    Lt
+    Eq
+}
+
+@inline(always)
+priv fn cmp_i64_val(x: i64, threshold: i64, op: I64CmpOp) -> bool {
+    match op {
+        .Gt => x > threshold
+        .Lt => x < threshold
+        .Eq => x == threshold
+    }
+}
+
+/// Pack 8 i64 comparisons from a pre-bounded 64-byte slice into 1 mask byte.
+/// Single precondition lets LLVM eliminate all 8 inner bounds checks.
+@inline(always)
+@overflow(wrap)
+priv fn cmp_i64_block8(blk: [u8], threshold: i64, op: I64CmpOp) -> u8 requires blk.len() >= 64u64 {
+    let b0: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 0u64), threshold, op) { 1u8 } else { 0u8 }
+    let b1: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 8u64), threshold, op) { 2u8 } else { 0u8 }
+    let b2: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 16u64), threshold, op) { 4u8 } else { 0u8 }
+    let b3: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 24u64), threshold, op) { 8u8 } else { 0u8 }
+    let b4: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 32u64), threshold, op) { 16u8 } else { 0u8 }
+    let b5: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 40u64), threshold, op) { 32u8 } else { 0u8 }
+    let b6: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 48u64), threshold, op) { 64u8 } else { 0u8 }
+    let b7: u8 = if cmp_i64_val(std.bytes.load_i64_le(blk, 56u64), threshold, op) { 128u8 } else { 0u8 }
+    (b0 | b1) | (b2 | b3) | (b4 | b5) | (b6 | b7)
+}
+
+@overflow(wrap)
+priv fn cmp_i64_fill_bytes(raw: [u8], mut dst: [u8], threshold: i64, op: I64CmpOp) {
+    let full_bytes: u64 = raw.len() >> 6u64
+    let safe_bytes: u64 = if full_bytes < dst.len() { full_bytes } else { dst.len() }
+    for bi in 0u64..safe_bytes {
+        let base: u64 = bi << 6u64
+        dst[bi] = cmp_i64_block8(raw[base..base + 64u64], threshold, op)
+    }
+    let off: u64 = safe_bytes << 6u64
+    let total_bytes: u64 = raw.len()
+    if off < total_bytes && safe_bytes < dst.len() {
+        let m: u8 = 0u8
+        let bit: u8 = 0u8
+        while total_bytes - off >= 8u64 {
+            if cmp_i64_val(std.bytes.load_i64_le(raw, off), threshold, op) {
+                m = m | (1u8 << bit)
+            }
+            bit += 1u8
+            off += 8u64
+        }
+        dst[safe_bytes] = m
+    }
+}
+
+priv fn cmp_i64_view(v: PrimitiveView, threshold: i64, op: I64CmpOp) -> BooleanArray fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    let nb: u64 = bit_ceil_bytes(n)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(nb)
+    if nb > 0u64 {
+        let dst: [u8] = out.slice_mut(0u64, nb)
+        cmp_i64_fill_bytes(v.raw_values(), mut dst, threshold, op)
+    }
+    let out_nulls: NullBuffer = v.nulls().to_owned()
+    BooleanArray { values: Buffer.from_bytes(move out), nulls: move out_nulls, offset: 0u64 }
+}
+
+/// Compute a `BooleanArray` mask where `v[i] > threshold` (null inputs stay null).
+@inline(always)
+pub fn gt_i64_view(v: PrimitiveView, threshold: i64) -> BooleanArray fails { Error } {
+    cmp_i64_view(v, threshold, .Gt)?
+}
+
+/// Compute a `BooleanArray` mask where `v[i] >= threshold` (null inputs stay null).
+@overflow(wrap)
+pub fn ge_i64_view(v: PrimitiveView, threshold: i64) -> BooleanArray fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    if threshold == std.i64.MIN {
+        let n: u64 = v.len()
+        let nb: u64 = bit_ceil_bytes(n)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nb)
+        out.resize(nb, 0xffu8)
+        let rem: u64 = n & 7u64
+        if rem != 0u64 && nb > 0u64 {
+            out.set(nb - 1u64, ((1u32 << rem.to_u32()) - 1u32).to_u8())
+        }
+        return BooleanArray { values: Buffer.from_bytes(move out), nulls: v.nulls().to_owned(), offset: 0u64 }
+    }
+    gt_i64_view(v, threshold - 1i64)?
+}
+
+/// Compute a `BooleanArray` mask where `v[i] < threshold` (null inputs stay null).
+@inline(always)
+pub fn lt_i64_view(v: PrimitiveView, threshold: i64) -> BooleanArray fails { Error } {
+    cmp_i64_view(v, threshold, .Lt)?
+}
+
+/// Compute a `BooleanArray` mask where `v[i] == target` (null inputs stay null).
+@inline(always)
+pub fn eq_i64_view(v: PrimitiveView, target: i64) -> BooleanArray fails { Error } {
+    cmp_i64_view(v, target, .Eq)?
+}
+
+/// Compute a `BooleanArray` mask where `v[i] > threshold` for `f64` using `simd<f64, 4>`.
+@overflow(wrap)
+pub fn gt_f64_view(v: PrimitiveView, threshold: f64) -> BooleanArray fails { Error } {
+    if v.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = v.len()
+    let nb: u64 = bit_ceil_bytes(n)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(nb)
+    if nb > 0u64 {
+        let dst: [u8] = out.slice_mut(0u64, nb)
+        let raw: [u8] = v.raw_values()
+        let tv: simd<f64, 4> = std.simd.f64x4.splat(threshold)
+        let full_bytes: u64 = raw.len() >> 6u64
+        let safe_bytes: u64 = if full_bytes < nb { full_bytes } else { nb }
+        for bi in 0u64..safe_bytes {
+            let base: u64 = bi << 6u64
+            let blk: [u8] = raw[base..base + 64u64]
+            let m0: u8 = (std.simd.f64x4.load(blk, 0u64) > tv).bitmask().to_u8()
+            let m1: u8 = (std.simd.f64x4.load(blk, 32u64) > tv).bitmask().to_u8()
+            dst[bi] = m0 | (m1 << 4u8)
+        }
+        let off: u64 = safe_bytes << 6u64
+        let total_bytes: u64 = raw.len()
+        if off < total_bytes && safe_bytes < nb {
+            let m: u8 = 0u8
+            let bit: u8 = 0u8
+            while total_bytes - off >= 8u64 {
+                if std.f64.from_bits(std.bytes.load_u64_le(raw, off)) > threshold {
+                    m = m | (1u8 << bit)
+                }
+                bit += 1u8
+                off += 8u64
+            }
+            dst[safe_bytes] = m
+        }
+    }
+    let out_nulls: NullBuffer = v.nulls().to_owned()
+    BooleanArray { values: Buffer.from_bytes(move out), nulls: move out_nulls, offset: 0u64 }
+}
+
+/// Fused filter+sum: sum `values[i]` for all rows where both `keys[i]` and `values[i]`
+/// are non-null and `keys[i] > threshold`. Zero intermediate mask allocation.
+@overflow(wrap)
+pub fn filter_sum_i64_view(values: PrimitiveView, keys: PrimitiveView, threshold: i64) -> (i64, u64) fails { Error } {
+    if values.byte_width() != 8u64 || keys.byte_width() != 8u64 { fail Error.TypeMismatch }
+    let n: u64 = values.len()
+    if keys.len() != n { fail Error.LengthMismatch }
+    let vraw: [u8] = values.raw_values()
+    let kraw: [u8] = keys.raw_values()
+    let sum: i64 = 0i64
+    let count: u64 = 0u64
+    if values.null_count() == 0u64 && keys.null_count() == 0u64 {
+        let elems: u64 = vraw.len() >> 3u64
+        for i in 0u64..elems {
+            let off: u64 = i * 8u64
+            let m: i64 = if std.bytes.load_i64_le(kraw, off) > threshold { 1i64 } else { 0i64 }
+            sum += std.bytes.load_i64_le(vraw, off) & (-m)
+            count += m.to_u64()
+        }
+        return (sum, count)
+    }
+    let vnull: NullView = values.nulls()
+    let knull: NullView = keys.nulls()
+    for i in 0u64..n {
+        if knull.is_valid(i) && vnull.is_valid(i) {
+            let off: u64 = i * 8u64
+            if std.bytes.load_i64_le(kraw, off) > threshold {
+                sum += std.bytes.load_i64_le(vraw, off)
+                count += 1u64
+            }
+        }
+    }
+    (sum, count)
+}
+
+// ---------------------------------------------------------------------------
+// Filter compaction (Primitive, Binary, Boolean, RecordBatch)
+// ---------------------------------------------------------------------------
+
+/// Build an effective selection bitmap (`mask_value AND mask_valid`) compacted to offset 0,
+/// plus the exact selected row count. Single-pass SIMD AND when both bitmaps are 0-offset.
+@overflow(wrap)
+priv fn effective_selection_bitmap(mask: BoolView) -> (std.bytes.Bytes, u64) {
+    let n: u64 = mask.len()
+    if n == 0u64 {
+        return (std.bytes.Bytes.new(), 0u64)
+    }
+    let nb: u64 = bit_ceil_bytes(n)
+    if mask.bit_offset() == 0u64 && mask.null_count() > 0u64 && mask.nulls().bit_offset() == 0u64 {
+        let lhs: [u8] = mask.raw_values()
+        let rhs: [u8] = mask.nulls().raw_bytes()
+        let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(nb)
+        let dst: [u8] = out.slice_mut(0u64, nb)
+        and_bitmaps_into(lhs, rhs, nb, mut dst)
+        let rem: u64 = n & 7u64
+        if rem != 0u64 {
+            dst[nb - 1u64] = dst[nb - 1u64] & ((1u32 << rem.to_u32()) - 1u32).to_u8()
+        }
+        let count: u64 = count_set_bits(out.view_of(), 0u64, n)
+        return (move out, count)
+    }
+
+    let vals: std.bytes.Bytes = copy_bit_slice(mask.raw_values(), mask.bit_offset(), n)
+    if mask.null_count() > 0u64 {
+        let nv: NullView = mask.nulls()
+        let vbm: std.bytes.Bytes = copy_bit_slice(nv.raw_bytes(), nv.bit_offset(), n)
+        let dst: [u8] = vals.slice_mut(0u64, nb)
+        let rhs: [u8] = vbm.view_of()
+        and_bitmaps_in_place(rhs, nb, mut dst)
+    }
+    let count: u64 = count_set_bits(vals.view_of(), 0u64, n)
+    (move vals, count)
+}
+
+/// Fast non-null 8-byte primitive filter: 64-bit word skip + direct slice stores (zero COW checks).
+@overflow(wrap)
+priv fn filter_u64_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> std.bytes.Bytes {
+    let out_bytes: u64 = out_len * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 8u64 <= raw_len {
+        let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
+        if w == std.u64.MAX && out_bytes - out_off >= 512u64 {
+            let s0: u64 = i * 8u64
+            let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 512u64], raw[s0..s0 + 512u64])
+            out_off += 512u64
+        } else if w != 0u64 {
+            let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
+            while w != 0u64 && out_bytes - out_off >= 8u64 {
+                let tz: u64 = w.trailing_zeros()
+                std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
+                out_off += 8u64
+                w = w & (w - 1u64)
+            }
+        }
+        i += 64u64
+    }
+    while i < n && out_bytes - out_off >= 8u64 {
+        if get_bit(sel_bytes, i) {
+            std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(raw, i * 8u64))
+            out_off += 8u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Fast word-level nullable 8-byte primitive filter: direct slice stores + block validity shortcut
+/// (`(sel_w & val_w) == sel_w` avoids per-row null checks and allocates 0 null bytes if no null survives).
+@overflow(wrap)
+priv fn filter_u64_nullable(
+    raw: [u8],
+    nv: NullView,
+    sel_bytes: [u8],
+    n: u64,
+    out_len: u64
+) -> (std.bytes.Bytes, NullBuffer) {
+    let out_bytes: u64 = out_len * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let null_bld: NullBuilder = NullBuilder.with_capacity(out_len)
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    let nb: [u8] = nv.raw_bytes()
+    let nb_len: u64 = nb.len()
+    let aligned_nulls: bool = (nv.bit_offset() & 7u64) == 0u64
+    let null_base_byte: u64 = nv.bit_offset() >> 3u64
+
+    if aligned_nulls {
+        while n - i >= 64u64
+            && (i >> 3u64) + 8u64 <= sel_len
+            && null_base_byte + (i >> 3u64) + 8u64 <= nb_len
+            && (i + 64u64) * 8u64 <= raw_len
+        {
+            let bi: u64 = i >> 3u64
+            let sw: u64 = std.bytes.load_u64_le(sel_bytes, bi)
+            if sw == 0u64 {
+                i += 64u64
+                continue
+            }
+            let vw: u64 = std.bytes.load_u64_le(nb, null_base_byte + bi)
+            let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
+            if (sw & vw) == sw {
+                // Every selected row in this 64-row block is valid!
+                let cnt: u64 = sw.popcount()
+                if sw == std.u64.MAX && out_bytes - out_off >= 512u64 {
+                    let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 512u64], blk)
+                    out_off += 512u64
+                } else {
+                    let w: u64 = sw
+                    while w != 0u64 && out_bytes - out_off >= 8u64 {
+                        let tz: u64 = w.trailing_zeros()
+                        std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
+                        out_off += 8u64
+                        w = w & (w - 1u64)
+                    }
+                }
+                null_bld.append_n_valid(cnt)
+            } else {
+                let w: u64 = sw
+                while w != 0u64 && out_bytes - out_off >= 8u64 {
+                    let tz: u64 = w.trailing_zeros()
+                    std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
+                    out_off += 8u64
+                    if ((vw >> tz) & 1u64) != 0u64 {
+                        null_bld.append_valid()
+                    } else {
+                        null_bld.append_null()
+                    }
+                    w = w & (w - 1u64)
+                }
+            }
+            i += 64u64
+        }
+    } else {
+        while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 8u64 <= raw_len {
+            let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
+            if w != 0u64 {
+                let blk: [u8] = raw[i * 8u64..(i + 64u64) * 8u64]
+                while w != 0u64 && out_bytes - out_off >= 8u64 {
+                    let tz: u64 = w.trailing_zeros()
+                    std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(blk, tz * 8u64))
+                    out_off += 8u64
+                    if nv.is_valid(i + tz) { null_bld.append_valid() } else { null_bld.append_null() }
+                    w = w & (w - 1u64)
+                }
+            }
+            i += 64u64
+        }
+    }
+
+    while i < n && out_bytes - out_off >= 8u64 {
+        if get_bit(sel_bytes, i) {
+            std.bytes.store_u64_le_slice(mut dst, out_off, std.bytes.load_u64_le(raw, i * 8u64))
+            out_off += 8u64
+            if nv.is_valid(i) { null_bld.append_valid() } else { null_bld.append_null() }
+        }
+        i += 1u64
+    }
+    (move out, null_bld.finish())
+}
+
+/// Fast non-null 4-byte primitive filter: 256-row zero-skip + direct slice stores.
+@overflow(wrap)
+priv fn filter_u32_nonnull(raw: [u8], sel_bytes: [u8], n: u64, out_len: u64) -> std.bytes.Bytes {
+    let out_bytes: u64 = out_len * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_bytes)
+    let dst: [u8] = out.slice_mut(0u64, out_bytes)
+    let out_off: u64 = 0u64
+    let i: u64 = 0u64
+    let sel_len: u64 = sel_bytes.len()
+    let raw_len: u64 = raw.len()
+    while n - i >= 64u64 && (i >> 3u64) + 8u64 <= sel_len && (i + 64u64) * 4u64 <= raw_len {
+        let w: u64 = std.bytes.load_u64_le(sel_bytes, i >> 3u64)
+        if w == std.u64.MAX && out_bytes - out_off >= 256u64 {
+            let s0: u64 = i * 4u64
+            let _ = std.slice.copy_from<u8>(mut dst[out_off..out_off + 256u64], raw[s0..s0 + 256u64])
+            out_off += 256u64
+        } else if w != 0u64 {
+            let blk: [u8] = raw[i * 4u64..(i + 64u64) * 4u64]
+            while w != 0u64 && out_bytes - out_off >= 4u64 {
+                let tz: u64 = w.trailing_zeros()
+                std.bytes.store_u32_le_slice(mut dst, out_off, std.bytes.load_u32_le(blk, tz * 4u64))
+                out_off += 4u64
+                w = w & (w - 1u64)
+            }
+        }
+        i += 64u64
+    }
+    while i < n && out_bytes - out_off >= 4u64 {
+        if get_bit(sel_bytes, i) {
+            std.bytes.store_u32_le_slice(mut dst, out_off, std.bytes.load_u32_le(raw, i * 4u64))
+            out_off += 4u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Filter a `PrimitiveArray` by a `BoolView` mask (null mask entries are treated as false).
+@overflow(wrap)
+pub fn filter_primitive(a: PrimitiveArray, mask: BoolView) -> PrimitiveArray fails { Error } {
+    let n: u64 = a.len()
+    if mask.len() != n { fail Error.LengthMismatch }
+    let bw: u64 = a.byte_width()
+    let raw: [u8] = a.raw_values()
+
+    // Fast path: 0-offset non-null mask skips copying the mask bitmap entirely!
+    let fast_mask: bool = mask.bit_offset() == 0u64 && mask.null_count() == 0u64
+    if fast_mask && (bw == 8u64 || bw == 4u64) {
+        let sel_bytes: [u8] = mask.raw_values()
+        let out_len: u64 = count_set_bits(sel_bytes, 0u64, n)
+        if out_len == 0u64 {
+            return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.empty(), NullBuffer.none(0u64), 0u64, 0u64)?
+        }
+        if out_len == n {
+            return a.slice(0u64, n)?
+        }
+        if a.null_count() == 0u64 {
+            let out_bytes: std.bytes.Bytes = if bw == 8u64 {
+                filter_u64_nonnull(raw, sel_bytes, n, out_len)
+            } else {
+                filter_u32_nonnull(raw, sel_bytes, n, out_len)
+            }
+            return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
+        } else if bw == 8u64 {
+            let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+            return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), move out_nulls, 0u64, out_len)?
+        }
+    }
+
+    let (sel, out_len): (std.bytes.Bytes, u64) = effective_selection_bitmap(mask)
+    if out_len == 0u64 {
+        return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.empty(), NullBuffer.none(0u64), 0u64, 0u64)?
+    }
+    if out_len == n {
+        return a.slice(0u64, n)?
+    }
+    let sel_bytes: [u8] = sel.view_of()
+    let has_nulls: bool = a.null_count() > 0u64
+    if !has_nulls && bw == 8u64 {
+        let out_bytes: std.bytes.Bytes = filter_u64_nonnull(raw, sel_bytes, n, out_len)
+        return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
+    }
+    if has_nulls && bw == 8u64 {
+        let (out_bytes, out_nulls): (std.bytes.Bytes, NullBuffer) = filter_u64_nullable(raw, a.nulls_view(), sel_bytes, n, out_len)
+        return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), move out_nulls, 0u64, out_len)?
+    }
+    if !has_nulls && bw == 4u64 {
+        let out_bytes: std.bytes.Bytes = filter_u32_nonnull(raw, sel_bytes, n, out_len)
+        return PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), NullBuffer.none(out_len), 0u64, out_len)?
+    }
+
+    let out_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out_len * bw)
+    let null_bld: NullBuilder = if has_nulls { NullBuilder.with_capacity(out_len) } else { NullBuilder.new() }
+    for i in 0u64..n {
+        if get_bit(sel_bytes, i) {
+            if bw == 8u64 {
+                out_bytes.push_u64_le(std.bytes.load_u64_le(raw, i * 8u64))
+            } else if bw == 4u64 {
+                out_bytes.push_u32_le(std.bytes.load_u32_le(raw, i * 4u64))
+            } else if bw == 1u64 {
+                out_bytes.push_byte(raw[i])
+            } else if bw == 2u64 {
+                out_bytes.push_u16_le(std.bytes.load_u16_le(raw, i * 2u64))
+            } else {
+                let s0: u64 = i * bw
+                out_bytes.push_bytes(raw[s0..s0 + bw])
+            }
+            if has_nulls {
+                if a.is_valid(i) { null_bld.append_valid() } else { null_bld.append_null() }
+            }
+        }
+    }
+    let out_nulls: NullBuffer = if has_nulls { null_bld.finish() } else { NullBuffer.none(out_len) }
+    PrimitiveArray.from_parts(a.data_type().to_owned(), Buffer.from_bytes(move out_bytes), move out_nulls, 0u64, out_len)?
+}
+
+/// Filter a `BinaryArray` (Utf8 / LargeUtf8 / Binary / LargeBinary) by a `BoolView` mask.
+@overflow(wrap)
+pub fn filter_binary(a: BinaryArray, mask: BoolView) -> BinaryArray fails { Error } {
+    let n: u64 = a.len()
+    if mask.len() != n { fail Error.LengthMismatch }
+    let (sel, out_len): (std.bytes.Bytes, u64) = effective_selection_bitmap(mask)
+    if out_len == n {
+        return a.slice(0u64, n)?
+    }
+    let sel_bytes: [u8] = sel.view_of()
+    let is_large: bool = a.is_large()
+    let off_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity((out_len + 1u64) * (if is_large { 8u64 } else { 4u64 }))
+    if is_large { off_bytes.push_u64_le(0u64) } else { off_bytes.push_u32_le(0u32) }
+    let data_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_nulls: bool = a.null_count() > 0u64
+    let null_bld: NullBuilder = if has_nulls { NullBuilder.with_capacity(out_len) } else { NullBuilder.new() }
+
+    for i in 0u64..n {
+        if get_bit(sel_bytes, i) {
+            if has_nulls && !a.is_valid(i) {
+                null_bld.append_null()
+            } else {
+                data_bytes.push_bytes(a.bytes_at(i))
+                if has_nulls { null_bld.append_valid() }
+            }
+            if is_large {
+                off_bytes.push_u64_le(data_bytes.len())
+            } else {
+                off_bytes.push_u32_le(data_bytes.len().to_u32())
+            }
+        }
+    }
+    let out_nulls: NullBuffer = if has_nulls { null_bld.finish() } else { NullBuffer.none(out_len) }
+    binary_from_validated(
+        a.kind,
+        Buffer.from_bytes(move off_bytes),
+        Buffer.from_bytes(move data_bytes),
+        move out_nulls,
+    )
+}
+
+/// Filter a `BooleanArray` by a `BoolView` mask.
+pub fn filter_boolean(a: BooleanArray, mask: BoolView) -> BooleanArray fails { Error } {
+    let n: u64 = a.len()
+    if mask.len() != n { fail Error.LengthMismatch }
+    let (sel, out_len): (std.bytes.Bytes, u64) = effective_selection_bitmap(mask)
+    if out_len == n {
+        return a.slice(0u64, n)?
+    }
+    let sel_bytes: [u8] = sel.view_of()
+    let vals: BitmapBuilder = BitmapBuilder.with_capacity(out_len)
+    let has_nulls: bool = a.null_count() > 0u64
+    let null_bld: NullBuilder = if has_nulls { NullBuilder.with_capacity(out_len) } else { NullBuilder.new() }
+    for i in 0u64..n {
+        if get_bit(sel_bytes, i) {
+            if has_nulls && !a.is_valid(i) {
+                vals.append(false)
+                null_bld.append_null()
+            } else {
+                vals.append(a.value(i))
+                if has_nulls { null_bld.append_valid() }
+            }
+        }
+    }
+    let out_nulls: NullBuffer = if has_nulls { null_bld.finish() } else { NullBuffer.none(out_len) }
+    BooleanArray { values: vals.finish_buffer(), nulls: move out_nulls, offset: 0u64 }
+}
+
+/// Filter any supported `Array` by a `BoolView` mask.
+pub fn filter_array(a: Array, mask: BoolView) -> Array fails { Error } {
+    match a {
+        .Null(x) => {
+            if mask.len() != x.len() { fail Error.LengthMismatch }
+            let (_, out_len): (std.bytes.Bytes, u64) = effective_selection_bitmap(mask)
+            Array.Null(NullArray.new(out_len))
+        }
+        .Boolean(x) => Array.Boolean(filter_boolean(x, mask)?)
+        .Primitive(x) => Array.Primitive(filter_primitive(x, mask)?)
+        .Binary(x) => Array.Binary(filter_binary(x, mask)?)
+        _ => fail Error.UnsupportedType
+    }
+}
+
+/// Filter every column of a `RecordBatch` by a `BoolView` mask.
+pub fn filter_batch(b: RecordBatch, mask: BoolView) -> RecordBatch fails { Error } {
+    if mask.len() != b.num_rows() { fail Error.LengthMismatch }
+    let (_, out_len): (std.bytes.Bytes, u64) = effective_selection_bitmap(mask)
+    let cols: Vec<Array> = Vec.with_capacity(b.num_columns())
+    for i in 0u64..b.num_columns() {
+        cols.push(filter_array(b.column(i), mask)?)
+    }
+    RecordBatch.with_row_count(b.schema().to_owned(), move cols, out_len)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation string column scans
+// ---------------------------------------------------------------------------
+
+/// Count how many valid rows in a `BinaryView` equal `needle` byte-for-byte, zero allocations.
+@overflow(wrap)
+pub fn count_bytes_eq_view(v: BinaryView, needle: [u8]) -> u64 {
+    let n: u64 = v.len()
+    if n == 0u64 { return 0u64 }
+    let target_len: u64 = needle.len()
+    let has_nulls: bool = v.null_count() > 0u64
+
+    if !has_nulls && !v.is_large() {
+        let offs: [u8] = v.offsets
+        let data: [u8] = v.data
+        let start_slot: u64 = v.offset
+        let count: u64 = 0u64
+        let prev: u64 = std.bytes.load_i32_le(offs, start_slot * 4u64).to_u64()
+        let off_pos: u64 = (start_slot + 1u64) * 4u64
+        let off_end: u64 = (start_slot + n + 1u64) * 4u64
+
+        if target_len >= 8u64 && target_len <= 16u64 {
+            let n0: u64 = std.bytes.load_u64_le(needle, 0u64)
+            let n1: u64 = std.bytes.load_u64_le(needle, target_len - 8u64)
+            let tail_shift: u64 = target_len - 8u64
+            while off_pos < off_end {
+                let cur: u64 = std.bytes.load_i32_le(offs, off_pos).to_u64()
+                if cur - prev == target_len {
+                    if std.bytes.load_u64_le(data, prev) == n0
+                        && std.bytes.load_u64_le(data, prev + tail_shift) == n1
+                    {
+                        count += 1u64
+                    }
+                }
+                prev = cur
+                off_pos += 4u64
+            }
+            return count
+        }
+
+        if target_len >= 4u64 && target_len < 8u64 {
+            let n0: u32 = std.bytes.load_u32_le(needle, 0u64)
+            let n1: u32 = std.bytes.load_u32_le(needle, target_len - 4u64)
+            let tail_shift: u64 = target_len - 4u64
+            while off_pos < off_end {
+                let cur: u64 = std.bytes.load_i32_le(offs, off_pos).to_u64()
+                if cur - prev == target_len {
+                    if std.bytes.load_u32_le(data, prev) == n0
+                        && std.bytes.load_u32_le(data, prev + tail_shift) == n1
+                    {
+                        count += 1u64
+                    }
+                }
+                prev = cur
+                off_pos += 4u64
+            }
+            return count
+        }
+
+        while off_pos < off_end {
+            let cur: u64 = std.bytes.load_i32_le(offs, off_pos).to_u64()
+            if cur - prev == target_len && data[prev..cur].eq(needle) {
+                count += 1u64
+            }
+            prev = cur
+            off_pos += 4u64
+        }
+        return count
+    }
+
+    let count: u64 = 0u64
+    let nv: NullView = v.nulls()
+    for i in 0u64..n {
+        if has_nulls && !nv.is_valid(i) { continue }
+        let row: [u8] = v.bytes_at(i)
+        if row.len() == target_len && row.eq(needle) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Sum the byte lengths of all valid rows in a `BinaryView`, zero allocations.
+@overflow(wrap)
+pub fn total_bytes_len_view(v: BinaryView) -> u64 {
+    let n: u64 = v.len()
+    if n == 0u64 { return 0u64 }
+    let has_nulls: bool = v.null_count() > 0u64
+    if !has_nulls {
+        let s: u64 = if v.is_large() {
+            std.bytes.load_i64_le(v.offsets, v.offset * 8u64).to_u64()
+        } else {
+            std.bytes.load_i32_le(v.offsets, v.offset * 4u64).to_u64()
+        }
+        let e: u64 = if v.is_large() {
+            std.bytes.load_i64_le(v.offsets, (v.offset + n) * 8u64).to_u64()
+        } else {
+            std.bytes.load_i32_le(v.offsets, (v.offset + n) * 4u64).to_u64()
+        }
+        return e - s
+    }
+    let total: u64 = 0u64
+    let nv: NullView = v.nulls()
+    for i in 0u64..n {
+        if nv.is_valid(i) {
+            total += v.bytes_at(i).len()
+        }
+    }
+    total
+}

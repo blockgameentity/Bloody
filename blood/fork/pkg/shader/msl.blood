@@ -1,0 +1,1816 @@
+/// Pure-Blood Metal Shading Language (MSL) emitter over `Prog`'s parsed WGSL subset.
+/// Emits `Frame` (buffer 0), `Params` (buffer 1, matching `pack_params` offsets with
+/// `static_assert`), reachable helpers with explicit uniform/budget forwarding, and
+/// `shader_vs`, `shader_fs`, and `shader_fs_pm`.
+namespace shader
+
+priv const U_FRAME: u8 = 1; priv const U_PARAMS: u8 = 2; priv const U_LOOP: u8 = 4
+priv const H_MOD: u32 = 1; priv const H_SIGN: u32 = 2; priv const H_FLB: u32 = 4; priv const H_LEN: u32 = 8
+priv const H_DIST: u32 = 16; priv const H_DIV: u32 = 32; priv const H_IMOD: u32 = 64; priv const H_DOT: u32 = 128
+priv const H_I32: u32 = 256; priv const H_U32: u32 = 512
+priv const H_IADD: u32 = 1024; priv const H_ISUB: u32 = 2048; priv const H_IMUL: u32 = 4096; priv const H_INEG: u32 = 8192
+priv const K_NONE: u8 = 255
+priv const MAX_MSL_DEPTH: u64 = 96
+priv const EC_UNKNOWN: u8 = 0; priv const EC_NONCONST: u8 = 1; priv const EC_CONST: u8 = 2; priv const EC_FALSE: u8 = 3; priv const EC_TRUE: u8 = 4
+priv const SWZ_CH: [str; 4] = ["x", "y", "z", "w"]
+priv const BIN_SYM: [str; 16] = ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&", "|", "^", "<<", ">>"]
+
+priv struct MslInfo { priv ty: Vec<u8>, priv val: Vec<Option<V>>, priv const_ty: Vec<u8>, priv seq_ctor: Vec<bool> }
+priv struct MslMemo {
+    priv gen: u32 = 0
+    priv lc: Vec<LaneConst> = []
+    priv lc_gen: Vec<u32> = []
+    priv lc_state: Vec<u8> = []
+    priv ec: Vec<u8> = []
+    priv ec_gen: Vec<u32> = []
+}
+priv struct MslScan {
+    priv uses: u8 = 0
+    priv helpers: u32 = 0
+    priv ret_ty: u8 = 0
+    priv callees: Vec<u64> = []
+    priv consts: Vec<u64> = []
+    priv slots: Vec<u64> = []
+    priv slot_ty: Vec<u8> = []
+    priv slot_const: Vec<Option<V>> = []
+    priv slot_int: Vec<Option<V>> = []
+    priv slot_expr: Vec<u32> = []
+    priv slot_deps: Vec<Vec<u64>> = []
+    priv slot_cdeps: Vec<Vec<u64>> = []
+    priv assigned: Vec<bool> = []
+    priv slot_skip: Vec<bool> = []
+    priv slot_used: Vec<bool> = []
+    priv cvm: Vm = Vm { stack: [], base: 0, ret: vzero(), frame: [], params: [], fault: "", fault_line: 0, steps: 0, loop_iters: 0, loop_limit: LoopLimit.PerLoopFault, check_finite: true }
+    priv slot_const_state: Vec<u8> = []
+    priv slot_sub_checked: Vec<bool> = []
+    priv slot_lc: Vec<LaneConst> = []
+    priv slot_lc_state: Vec<u8> = []
+    priv memo: MslMemo = MslMemo {}
+    priv depth: u64 = 0
+    priv loop_depth: u32 = 0
+}
+priv struct MslEmit {
+    priv out: str = ""
+    priv uses: Vec<u8>
+    priv info: MslInfo
+    priv slot_ty: Vec<u8> = []
+    priv slot_const: Vec<Option<V>> = []
+    priv slot_skip: Vec<bool> = []
+    priv slot_used: Vec<bool> = []
+    priv ret_k: u8 = K_NONE
+    priv depth: u64 = 0
+}
+
+/// Emits a standalone MSL 3.x module for `sh` matching the two-buffer `Frame` (`[[buffer(0)]]`) /
+/// `Params` (`[[buffer(1)]]`) ABI, entry points `shader_vs` / `shader_fs` / `shader_fs_pm`, and
+/// shared per-fragment loop budget. Callers must compile the emitted source with
+/// `MTLMathModeSafe` / `-fmetal-math-mode=safe` (MSL 3.2+, macOS 15.0 / iOS 18.0; with `xcrun
+/// metal` pair it with `-mmacosx-version-min=15.0`). On MSL 3.0–3.1 SDKs (prior to macOS 15.0 /
+/// iOS 18.0), fall back to `opts.fastMathEnabled = NO` / `-fno-fast-math`; `MTLMathModeSafe`
+/// retains the default fast math functions while `-fno-fast-math` also switches those functions.
+/// Either mode disables fast-math assumptions that break `_s_i32`/`_s_u32` `isnan`/infinity
+/// saturation and the IEEE-754 parity of `_s_mod`, `fma`, `_s_sign`, and `faceforward`
+/// (including signed zero). Refuses `.GpuOnly` shaders (outside the parsed subset).
+pub fn Shader.msl(sh: Shader) -> str fails { Error } {
+    if sh.runs is .GpuOnly { fail serr("shader `${sh.id}` requires a GPU", 0) }
+    try { emit_shader_msl(sh)? } catch { e => fail rebase(e, sh.head_lines, sh.body_lines) }
+}
+
+priv fn ty_ok(t: u8) -> bool { ty_n(t) >= 1 && ty_n(t) <= 4 && ty_k(t) <= K_B }
+priv fn is_abs(k: u8) -> bool { k == K_A || k == K_AF }
+priv fn is_flt_k(k: u8) -> bool { k == K_F || is_abs(k) }
+
+priv fn materialize_ty(t: u8) -> u8 {
+    if t == 0 { return 0 }
+    let k: u8 = ty_k(t)
+    if k == K_A { return ty_of(K_I, ty_n(t)) }
+    if k == K_AF { return ty_of(K_F, ty_n(t)) }
+    t
+}
+
+priv fn check_compat_k(a: u8, b: u8, ctx: str, line: u64) fails { Error } {
+    if (!is_abs(a) && !is_abs(b) && a != b)
+        || (a == K_AF && !is_abs(b) && b != K_F)
+        || (b == K_AF && !is_abs(a) && a != K_F)
+        || (a == K_B && is_abs(b))
+        || (b == K_B && is_abs(a)) {
+        fail serr("mixed operand types in $ctx", line)
+    }
+}
+
+priv fn check_assign_ty(src_ty: u8, dst_ty: u8, src_id: u64, info: MslInfo, ctx: str, line: u64) fails { Error } {
+    if src_ty == 0 { fail serr("void or untyped expression in $ctx", line) }
+    let sk: u8 = ty_k(src_ty)
+    let sn: u8 = ty_n(src_ty)
+    let dk: u8 = ty_k(dst_ty)
+    let dn: u8 = ty_n(dst_ty)
+    if sk <= K_B {
+        if sk != dk || sn != dn { fail serr("type mismatch in $ctx: expected ${ty_show(dst_ty)}, got ${ty_show(src_ty)}", line) }
+        return
+    }
+    if sn != 1 { fail serr("unsupported abstract vector in $ctx", line) }
+    if dn != 1 { fail serr("scalar literal cannot convert to ${ty_show(dst_ty)} in $ctx", line) }
+    if sk == K_AF && dk != K_F { fail serr("float literal cannot convert to ${ty_show(dst_ty)} in $ctx", line) }
+    if sk == K_A && dk == K_B { fail serr("integer literal cannot convert to bool in $ctx", line) }
+    if info.val[src_id] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, dk, line)? }
+}
+
+priv fn check_swizzle(mask: u32, lanes: u32, src_n: u8, is_write: bool, line: u64) fails { Error } {
+    if lanes == 0 || lanes > 4 { fail serr("invalid swizzle", line) }
+    if src_n < 2 || src_n > 4 { fail serr("cannot swizzle a scalar value", line) }
+    let seen: u32 = 0
+    for i in 0..lanes {
+        let lane: u32 = (mask >> (i * 2)) & 3
+        if lane >= src_n.to_u32() { fail serr("swizzle lane out of bounds", line) }
+        if is_write {
+            let bit: u32 = 1u32 << lane
+            if (seen & bit) != 0 { fail serr("duplicate swizzle lane in assignment", line) }
+            seen = seen | bit
+        }
+    }
+}
+
+priv fn cast_pfx(k: u8, n: u8) -> str { msl_ty(ty_of(k, if n >= 1 && n <= 4 { n } else { 1 })) }
+
+priv fn msl_ty(t: u8) -> str {
+    let k: u8 = ty_k(t)
+    let sc: str = if k == K_F { "float" } else if k == K_I { "int" } else if k == K_U { "uint" } else { "bool" }
+    if ty_n(t) == 1 { sc } else { "$sc${ty_n(t).to_u64()}" }
+}
+
+priv fn zero_val(t: u8) -> str {
+    let k: u8 = ty_k(t)
+    let z: str = if k == K_F { "0.0f" } else if k == K_I { "0" } else if k == K_U { "0u" } else { "false" }
+    if ty_n(t) == 1 { z } else { "${msl_ty(t)}($z)" }
+}
+
+priv fn ends_with_return(p: Prog, id: u32, depth: u64) -> bool {
+    if id == NONE || id.to_u64() >= p.stmts.len() || depth >= MAX_MSL_DEPTH { return false }
+    let s: St = p.stmts[id.to_u64()]
+    if s.op == S_RETURN { return s.a != NONE }
+    if s.op == S_BLOCK && s.n > 0 {
+        let last: u64 = s.a.to_u64() + s.n.to_u64() - 1
+        if last < p.list.len() { return ends_with_return(p, p.list[last], depth + 1) }
+    }
+    if s.op == S_IF && s.c != NONE {
+        return ends_with_return(p, s.b, depth + 1) && ends_with_return(p, s.c, depth + 1)
+    }
+    false
+}
+
+/// Returns `(operand_kind, return_ty)` for builtin `code` given inferred argument types.
+/// `operand_kind` may be `K_A`/`K_AF` when concretization depends on the enclosing context.
+priv fn builtin_sig(code: u32, t0: u8, t1: u8, t2: u8, line: u64) -> (u8, u8) fails { Error } {
+    let nm: str = BUILTIN_NAMES[code.to_u64()]
+    let ar: u32 = builtin_arity(code)
+    let k0: u8 = if t0 != 0 { ty_k(t0) } else { K_F }
+    let k1: u8 = if t1 != 0 { ty_k(t1) } else { K_F }
+    let k2: u8 = if t2 != 0 { ty_k(t2) } else { K_F }
+    let n0: u8 = if t0 != 0 { ty_n(t0) } else { 1 }
+    let n1: u8 = if t1 != 0 { ty_n(t1) } else { 1 }
+    let n2: u8 = if t2 != 0 { ty_n(t2) } else { 1 }
+    if code == 0 {
+        if k0 == K_B { fail serr("abs requires a numeric argument", line) }
+        let k: u8 = if is_int_k(k0) { k0 } else { K_F }
+        return (k, ty_of(k, n0))
+    }
+    if code == 1 {
+        if k0 == K_B { fail serr("sign requires a numeric argument", line) }
+        if k0 == K_U { fail serr("sign is not defined for u32", line) }
+        let k: u8 = if is_int_k(k0) { k0 } else { K_F }
+        return (k, ty_of(k, n0))
+    }
+    if code == 24 || code == 25 {
+        if k0 == K_B || k1 == K_B { fail serr("$nm requires numeric arguments", line) }
+        if n0 != n1 { fail serr("$nm arguments must have matching lanes", line) }
+        check_compat_k(k0, k1, nm, line)?
+        let k: u8 = if is_int_k(k0) && is_int_k(k1) { join_k(k0, k1) } else { K_F }
+        return (k, ty_of(k, n0))
+    }
+    if code == 26 {
+        if k0 == K_B || k1 == K_B || k2 == K_B { fail serr("clamp requires numeric arguments", line) }
+        if n0 != n1 || n0 != n2 { fail serr("clamp arguments must have matching lanes", line) }
+        check_compat_k(k0, k1, "clamp", line)?
+        check_compat_k(k0, k2, "clamp", line)?
+        check_compat_k(k1, k2, "clamp", line)?
+        let k: u8 = if is_int_k(k0) && is_int_k(k1) && is_int_k(k2) { join_k(join_k(k0, k1), k2) } else { K_F }
+        return (k, ty_of(k, n0))
+    }
+    if code == 43 || code == 44 || code == 45 {
+        if !is_int_k(k0) { fail serr("$nm requires an integer argument", line) }
+        let k: u8 = if k0 == K_U { K_U } else { K_I }
+        return (k, ty_of(k, n0))
+    }
+    if code == 40 || code == 41 {
+        if k0 != K_B { fail serr("$nm requires a bool argument", line) }
+        return (K_B, ty_of(K_B, 1))
+    }
+    if code == 42 {
+        if n0 != n1 { fail serr("select value operands must have matching lanes", line) }
+        if k2 != K_B { fail serr("select condition must be bool", line) }
+        if n2 != 1 && n2 != n0 { fail serr("select condition lanes must be 1 or match values", line) }
+        check_compat_k(k0, k1, "select", line)?
+        let ku: u8 = unify_kind(k0, k1)
+        let k: u8 = if ku == K_AF { K_F } else if ku == K_A { K_I } else { ku }
+        return (k, ty_of(k, n0))
+    }
+    if code == 33 {
+        if k0 == K_B || k1 == K_B { fail serr("dot requires numeric arguments", line) }
+        if n0 < 2 || n0 > 4 || n0 != n1 { fail serr("dot requires matching vectors", line) }
+        check_compat_k(k0, k1, "dot", line)?
+        if is_int_k(k0) && is_int_k(k1) {
+            let k: u8 = join_k(k0, k1)
+            if k == K_I || k == K_U { return (k, ty_of(k, 1)) }
+        }
+        return (K_F, ty_of(K_F, 1))
+    }
+    if !is_flt_k(k0) || (ar >= 2 && !is_flt_k(k1)) || (ar == 3 && !is_flt_k(k2)) {
+        fail serr("$nm requires floating-point arguments", line)
+    }
+    if code == 34 {
+        if n0 != 3 || n1 != 3 { fail serr("cross requires vec3f arguments", line) }
+        return (K_F, ty_of(K_F, 3))
+    }
+    if (code == 35 || code == 36 || code == 46) && (n0 < 2 || n0 > 4) {
+        fail serr("$nm requires a vector argument", line)
+    }
+    if code == 28 {
+        if n0 != n1 || (n2 != n0 && n2 != 1) { fail serr("mix arguments must have matching lanes", line) }
+        return (K_F, ty_of(K_F, n0))
+    }
+    if (ar >= 2 && n0 != n1) || (ar == 3 && n0 != n2) {
+        fail serr("$nm arguments must have matching lanes", line)
+    }
+    if code == 31 || code == 32 { return (K_F, ty_of(K_F, 1)) }
+    (K_F, ty_of(K_F, n0))
+}
+
+priv fn check_no_recursion(scans: [MslScan], entry: u64) fails { Error } {
+    let color: Vec<u8> = Vec.filled(scans.len(), 0u8)
+    let stk_f: Vec<u64> = [entry]
+    let stk_i: Vec<u64> = [0u64]
+    color[entry] = 1
+    while stk_f.len() > 0 {
+        let top: u64 = stk_f.len() - 1
+        let fi: u64 = stk_f[top]
+        let ji: u64 = stk_i[top]
+        if ji >= scans[fi].callees.len() {
+            color[fi] = 2
+            stk_f.truncate(top)
+            stk_i.truncate(top)
+        } else {
+            stk_i[top] = ji + 1
+            let ci: u64 = scans[fi].callees[ji]
+            if color[ci] == 1 { fail serr("recursion is not supported in MSL", 0) }
+            if color[ci] == 0 {
+                color[ci] = 1
+                stk_f.push(ci)
+                stk_i.push(0u64)
+            }
+        }
+    }
+}
+
+priv fn emit_shader_msl(sh: Shader) -> str fails { Error } {
+    let p: view Prog = sh.prog
+    let nf: u64 = p.funcs.len()
+    let nc: u64 = p.consts.len()
+    if !schema_layout_ok(sh.schema) || p.fields.len() != sh.schema.params.len() { fail serr("invalid Params layout", 0) }
+    if p.const_vals.len() != nc { fail serr("unevaluated module constants", 0) }
+    if p.entry == NONE || p.entry.to_u64() >= nf || p.funcs[p.entry.to_u64()].body == NONE { fail serr("missing `shade` entry point", 0) }
+    let entry: u64 = p.entry.to_u64()
+    for fi in 0..nf {
+        let f: view Func = p.funcs[fi]
+        if f.body != NONE {
+            let ar: u64 = f.arity.to_u64()
+            if f.ptys.len() != ar || f.slots.to_u64() < ar { fail serr("invalid function signature", 0) }
+            if f.ret != 0 && !ty_ok(f.ret) { fail serr("invalid return type", 0) }
+            for i in 0..ar { if !ty_ok(f.ptys[i]) { fail serr("invalid parameter type", 0) } }
+        }
+    }
+    let info = MslInfo { ty: Vec.filled(p.exprs.len(), 0u8), val: Vec.filled(p.exprs.len(), Option<V>.None), const_ty: Vec.filled(nc, 0u8), seq_ctor: Vec.filled(p.exprs.len(), false) }
+    let cvm: Vm = vm_new([], [], LoopLimit.PerLoopFault)
+    cvm.check_finite = true
+    let memo = MslMemo {}
+    for i in 0..nc {
+        let cty: u8 = p.consts[i].ty
+        if cty != 0 && !ty_ok(cty) { fail serr("invalid const type", 0) }
+        let cs = MslScan { memo: memo.next() }
+        let ety: u8 = scan_expr(p, p.consts[i].expr, mut cs, mut info)?
+        memo = std.mem.replace(mut cs.memo, MslMemo {})
+        let ce: u64 = p.consts[i].expr.to_u64()
+        let cln: u64 = p.exprs[ce].line.to_u64()
+        if ety == 0 { fail serr("cannot bind void constant", cln) }
+        if cty != 0 { check_assign_ty(ety, cty, ce, info, "constant", cln)? }
+        cvm.fault = ""; cvm.fault_line = 0; cvm.steps = 0; cvm.loop_iters = 0; cvm.depth = 0; cvm.stack.clear(); cvm.base = 0
+        let ev: V = eval(p, mut cvm, p.consts[i].expr)
+        if cvm.fault.len() > 0 { fail serr("const ${p.consts[i].name}: ${cvm.fault}", if cvm.fault_line > 0 { cvm.fault_line } else { cln }) }
+        check_val_finite(ev, cln)?
+        let v: V = p.const_vals[i]
+        if v.n > 1 && v.k > K_B { fail serr("unsupported abstract vector constant", cln) }
+        check_val_finite(v, cln)?
+        let mt: u8 = materialize_ty(ety)
+        info.const_ty[i] = if cty != 0 { cty } else if v.n == 1 && is_abs(v.k) { ty_of(v.k, 1) } else if mt != 0 && ty_ok(mt) { mt } else { ty_of(v.k, v.n) }
+    }
+    let scans: Vec<MslScan> = Vec.with_capacity<MslScan>(nf)
+    let uses: Vec<u8> = Vec.filled(nf, 0u8)
+    for fi in 0..nf {
+        let f: view Func = p.funcs[fi]
+        let sc = MslScan { ret_ty: f.ret }
+        if f.body != NONE {
+            let ar: u64 = f.arity.to_u64()
+            let ns: u64 = f.slots.to_u64()
+            sc.slot_ty = Vec.filled(ns, 0u8)
+            sc.slot_const = Vec.filled(ns, Option<V>.None)
+            sc.slot_int = Vec.filled(ns, Option<V>.None)
+            sc.slot_expr = Vec.filled(ns, NONE)
+            sc.slot_deps = Vec.with_capacity<Vec<u64>>(ns)
+            sc.slot_cdeps = Vec.with_capacity<Vec<u64>>(ns)
+            for _ in 0..ns { sc.slot_deps.push([]); sc.slot_cdeps.push([]) }
+            sc.assigned = Vec.filled(ns, false)
+            sc.slot_skip = Vec.filled(ns, false)
+            sc.cvm.check_finite = true
+            sc.cvm.stack = Vec.filled(ns, vzero())
+            sc.slot_const_state = Vec.filled(ns, 0u8)
+            sc.slot_sub_checked = Vec.filled(ns, false)
+            sc.slot_lc = Vec.filled(ns, LaneConst {})
+            sc.slot_lc_state = Vec.filled(ns, 0u8)
+            sc.memo = memo.next()
+            mark_assigned(p, f.body, 0, mut sc.assigned)?
+            for i in 0..ar { sc.slot_ty[i] = f.ptys[i] }
+            scan_stmt(p, f.body, mut sc, mut info)?
+            memo = std.mem.replace(mut sc.memo, MslMemo {})
+            let sused: Vec<bool> = Vec.filled(ns, false)
+            for si in sc.slots { if si < ns { sused[si] = true } }
+            let k: u64 = ns
+            while k > 0 {
+                k -= 1
+                if sused[k] {
+                    for d in sc.slot_deps[k] { if d < ns { sused[d] = true } }
+                    for cd in sc.slot_cdeps[k] { sc.consts.push(cd) }
+                } else if !sc.assigned[k] && sc.slot_int[k] is .Some(_) {
+                    sc.slot_skip[k] = true
+                }
+            }
+            sc.slot_used = sused
+        }
+        uses[fi] = sc.uses
+        scans.push(sc)
+    }
+    let reach: Vec<bool> = Vec.filled(nf, false)
+    reach[entry] = true
+    for _ in 0..nf {
+        for fi in 0..nf {
+            for ci in scans[fi].callees {
+                if reach[fi] { reach[ci] = true }
+                uses[fi] = uses[fi] | uses[ci]
+            }
+        }
+    }
+    check_no_recursion(scans.view_of(), entry)?
+    for fi in 0..nf {
+        if p.funcs[fi].body != NONE { check_seq_stmt(p, p.funcs[fi].body, uses.view_of(), mut info, 0)? }
+    }
+    let helpers: u32 = 0
+    let const_used: Vec<bool> = Vec.filled(nc, false)
+    for fi in 0..nf {
+        if reach[fi] { helpers = helpers | scans[fi].helpers; for ci in scans[fi].consts { const_used[ci] = true } }
+    }
+    let em = MslEmit { uses, info }
+    push_header(sh, p, helpers, const_used.view_of(), mut em)?
+    for fi in 0..nf { if reach[fi] { push_sig(p, fi, mut em); em.out.push(";\n") } }
+    em.out.push("\n")
+    for fi in 0..nf {
+        if reach[fi] {
+            em.slot_ty = std.mem.take(mut scans[fi].slot_ty)
+            em.slot_const = std.mem.take(mut scans[fi].slot_const)
+            em.slot_skip = std.mem.take(mut scans[fi].slot_skip)
+            em.slot_used = std.mem.take(mut scans[fi].slot_used)
+            let fret: u8 = p.funcs[fi].ret
+            em.ret_k = if fret != 0 { ty_k(fret) } else { K_NONE }
+            let need_ret: bool = fret != 0 && !ends_with_return(p, p.funcs[fi].body, 0)
+            push_sig(p, fi, mut em); em.out.push(" ")
+            if need_ret {
+                let fb: St = p.stmts[p.funcs[fi].body.to_u64()]
+                em.out.push("{\n")
+                if fb.op == S_BLOCK { for j in 0..fb.n.to_u64() { emit_stmt(p, p.list[fb.a.to_u64() + j], mut em)? } }
+                else { emit_stmt(p, p.funcs[fi].body, mut em)? }
+                em.out.push("  return ${zero_val(fret)};\n}\n")
+            } else {
+                emit_stmt(p, p.funcs[fi].body, mut em)?
+            }
+            em.out.push("\n")
+        }
+    }
+    push_entries(entry, mut em)
+    em.out
+}
+
+priv fn push_header(sh: Shader, p: Prog, helpers: u32, const_used: [bool], mut em: MslEmit) fails { Error } {
+    em.out.push("#include <metal_stdlib>\nusing namespace metal;\n\nstruct alignas(16) Frame {\n")
+    em.out.push("  float2 resolution;\n  float time;\n  float dpr;\n  float2 pointer;\n  float seed;\n  float pad0;\n};\n")
+    em.out.push("static_assert(sizeof(Frame) == 32, \"\");\n\nstruct alignas(16) Params {\n")
+    if p.fields.len() == 0 {
+        em.out.push("  float4 pad0;\n")
+    } else {
+        for i in 0..p.fields.len() {
+            let ty: u8 = p.fields[i].ty
+            if !ty_ok(ty) { fail serr("invalid Params field type", p.fields[i].line) }
+            let decl: str = if ty_n(ty) == 3 { "alignas(16) packed_${msl_ty(ty)}" } else { msl_ty(ty) }
+            em.out.push("  $decl f_$i;\n")
+        }
+    }
+    em.out.push("};\n")
+    for i in 0..sh.schema.params.len() { em.out.push("static_assert(__builtin_offsetof(Params, f_$i) == ${sh.schema.params[i].offset}, \"\");\n") }
+    em.out.push("static_assert(sizeof(Params) == ${sh.schema.size}, \"\");\n\n")
+    push_helpers(mut em.out, helpers)
+    for i in 0..p.const_vals.len() {
+        if !const_used[i] { continue }
+        let v: V = p.const_vals[i]
+        if v.n == 1 && is_abs(v.k) { continue }
+        let mty: u8 = if em.info.const_ty[i] != 0 { em.info.const_ty[i] } else { ty_of(v.k, v.n) }
+        em.out.push("constant ${msl_ty(mty)} _c$i = ")
+        let cty: u8 = p.consts[i].ty
+        let ce: u64 = p.consts[i].expr.to_u64()
+        if cty != 0 && ce < em.info.val.len() && em.info.val[ce] is .Some(av) && av.n == 1 && is_abs(av.k) {
+            push_abs_val(mut em.out, av, ty_k(cty), false, p.exprs[ce].line.to_u64())?
+        } else {
+            let ev: V = if ty_ok(mty) && v.k != ty_k(mty) { v.to_kind(ty_k(mty)) } else { v }
+            push_val(mut em.out, ev, 0)?
+        }
+        em.out.push(";\n")
+    }
+}
+
+/// Emits WGSL-safe integer `/` or `%` helpers matching `interp.blood` (`x/0 = x`, `x%0 = 0`,
+/// `INT_MIN/-1 = INT_MIN`, `INT_MIN%-1 = 0`) by substituting divisor 1 on guarded lanes.
+priv fn push_int_divmod(mut out: str, name: str, op: str) {
+    out.push("static inline __attribute__((unused)) int $name(int a, int b) { return a $op ((b == 0 || (a == (-2147483647 - 1) && b == -1)) ? 1 : b); }\n")
+    out.push("static inline __attribute__((unused)) uint $name(uint a, uint b) { return a $op (b == 0u ? 1u : b); }\n")
+    out.push("#define _SI(V) static inline __attribute__((unused)) V $name(V a, V b){return a $op select(b,V(1),b==V(0)||(a==V(-2147483647-1)&&b==V(-1)));} static inline __attribute__((unused)) V $name(V a, int b){return $name(a,V(b));} static inline __attribute__((unused)) V $name(int a, V b){return $name(V(a),b);}\n")
+    out.push("#define _SU(V) static inline __attribute__((unused)) V $name(V a, V b){return a $op select(b,V(1u),b==V(0u));} static inline __attribute__((unused)) V $name(V a, uint b){return $name(a,V(b));} static inline __attribute__((unused)) V $name(uint a, V b){return $name(V(a),b);}\n")
+    out.push("_SI(int2) _SI(int3) _SI(int4)\n_SU(uint2) _SU(uint3) _SU(uint4)\n#undef _SI\n#undef _SU\n\n")
+}
+
+priv fn push_int_wrap(mut out: str, name: str, op: str) {
+    out.push("static inline __attribute__((unused)) int $name(int a, int b) { return as_type<int>(as_type<uint>(a) $op as_type<uint>(b)); }\n")
+    out.push("#define _SW(V, U) static inline __attribute__((unused)) V $name(V a, V b){return as_type<V>(as_type<U>(a) $op as_type<U>(b));} static inline __attribute__((unused)) V $name(V a, int b){return $name(a,V(b));} static inline __attribute__((unused)) V $name(int a, V b){return $name(V(a),b);}\n")
+    out.push("_SW(int2, uint2) _SW(int3, uint3) _SW(int4, uint4)\n#undef _SW\n\n")
+}
+
+priv fn push_helpers(mut out: str, h: u32) {
+    if (h & H_MOD) != 0 { out.push("static inline __attribute__((unused)) float _s_mod(float a, float b) { return a - b * trunc(a / b); }\n#define _SM(V) static inline __attribute__((unused)) V _s_mod(V a, V b){return a-b*trunc(a/b);} static inline __attribute__((unused)) V _s_mod(V a, float b){return a-V(b)*trunc(a/V(b));} static inline __attribute__((unused)) V _s_mod(float a, V b){return V(a)-b*trunc(V(a)/b);}\n_SM(float2) _SM(float3) _SM(float4)\n#undef _SM\n\n") }
+    if (h & H_IADD) != 0 { push_int_wrap(mut out, "_s_add", "+") }
+    if (h & H_ISUB) != 0 { push_int_wrap(mut out, "_s_sub", "-") }
+    if (h & H_IMUL) != 0 { push_int_wrap(mut out, "_s_mul", "*") }
+    if (h & H_INEG) != 0 { out.push("static inline __attribute__((unused)) int _s_neg(int a) { return as_type<int>(0u - as_type<uint>(a)); }\nstatic inline __attribute__((unused)) int2 _s_neg(int2 a) { return as_type<int2>(uint2(0u) - as_type<uint2>(a)); }\nstatic inline __attribute__((unused)) int3 _s_neg(int3 a) { return as_type<int3>(uint3(0u) - as_type<uint3>(a)); }\nstatic inline __attribute__((unused)) int4 _s_neg(int4 a) { return as_type<int4>(uint4(0u) - as_type<uint4>(a)); }\n\n") }
+    if (h & H_IMOD) != 0 { push_int_divmod(mut out, "_s_mod", "%") }
+    if (h & H_DIV) != 0 { push_int_divmod(mut out, "_s_div", "/") }
+    if (h & H_SIGN) != 0 { out.push("static inline __attribute__((unused)) float _s_sign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }\n#define _SSF(V) static inline __attribute__((unused)) V _s_sign(V x){return select(select(V(0.0f),V(-1.0f),x<V(0.0f)),V(1.0f),x>V(0.0f));}\n_SSF(float2) _SSF(float3) _SSF(float4)\n#undef _SSF\nstatic inline __attribute__((unused)) int _s_sign(int x) { return (x > 0) - (x < 0); }\n#define _SS(V) static inline __attribute__((unused)) V _s_sign(V x){return select(select(V(0),V(-1),x<0),V(1),x>0);}\n_SS(int2) _SS(int3) _SS(int4)\n#undef _SS\n\n") }
+    if (h & H_FLB) != 0 { out.push("template<typename T> static inline T _s_flb(T x) { return select(T(31u) - clz(x), T(0xffffffffu), x == T(0u)); }\nstatic inline __attribute__((unused)) int _s_flb(int x) { return (x == 0 || x == -1) ? -1 : 31 - clz(x < 0 ? ~x : x); }\n#define _SF(V) static inline __attribute__((unused)) V _s_flb(V x){return select(V(31)-clz(select(x,~x,x<0)),V(-1),x==0||x==-1);}\n_SF(int2) _SF(int3) _SF(int4)\n#undef _SF\n\n") }
+    if (h & H_LEN) != 0 { out.push("static inline __attribute__((unused)) float _s_len(float x) { return abs(x); }\ntemplate<typename T> static inline auto _s_len(T x) -> decltype(length(x)) { return length(x); }\n\n") }
+    if (h & H_DIST) != 0 { out.push("static inline __attribute__((unused)) float _s_dist(float a, float b) { return abs(a - b); }\ntemplate<typename T> static inline auto _s_dist(T a, T b) -> decltype(distance(a, b)) { return distance(a, b); }\n\n") }
+    if (h & H_DOT) != 0 { out.push("static inline __attribute__((unused)) uint _s_dot(uint2 a, uint2 b){return a.x*b.x+a.y*b.y;}\nstatic inline __attribute__((unused)) uint _s_dot(uint3 a, uint3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}\nstatic inline __attribute__((unused)) uint _s_dot(uint4 a, uint4 b){return a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w;}\nstatic inline __attribute__((unused)) int _s_dot(int2 a, int2 b){return as_type<int>(_s_dot(as_type<uint2>(a), as_type<uint2>(b)));}\nstatic inline __attribute__((unused)) int _s_dot(int3 a, int3 b){return as_type<int>(_s_dot(as_type<uint3>(a), as_type<uint3>(b)));}\nstatic inline __attribute__((unused)) int _s_dot(int4 a, int4 b){return as_type<int>(_s_dot(as_type<uint4>(a), as_type<uint4>(b)));}\n\n") }
+    if (h & H_I32) != 0 { out.push("static inline __attribute__((unused)) int _s_i32(float x) { return isnan(x) ? 0 : (x >= 2147483648.0f ? 0x7fffff80 : (x <= -2147483648.0f ? (-2147483647 - 1) : int(x))); }\nstatic inline __attribute__((unused)) int2 _s_i32(float2 x) { return int2(_s_i32(x.x), _s_i32(x.y)); }\nstatic inline __attribute__((unused)) int3 _s_i32(float3 x) { return int3(_s_i32(x.x), _s_i32(x.y), _s_i32(x.z)); }\nstatic inline __attribute__((unused)) int4 _s_i32(float4 x) { return int4(_s_i32(x.x), _s_i32(x.y), _s_i32(x.z), _s_i32(x.w)); }\n\n") }
+    if (h & H_U32) != 0 { out.push("static inline __attribute__((unused)) uint _s_u32(float x) { return (isnan(x) || x <= 0.0f) ? 0u : (x >= 4294967296.0f ? 0xffffff00u : uint(x)); }\nstatic inline __attribute__((unused)) uint2 _s_u32(float2 x) { return uint2(_s_u32(x.x), _s_u32(x.y)); }\nstatic inline __attribute__((unused)) uint3 _s_u32(float3 x) { return uint3(_s_u32(x.x), _s_u32(x.y), _s_u32(x.z)); }\nstatic inline __attribute__((unused)) uint4 _s_u32(float4 x) { return uint4(_s_u32(x.x), _s_u32(x.y), _s_u32(x.z), _s_u32(x.w)); }\n\n") }
+}
+
+priv fn push_uses(mut out: str, u: u8, empty: bool, typed: bool) {
+    let first: bool = empty
+    if (u & U_FRAME) != 0 { if !first { out.push(", ") }; first = false; out.push(if typed { "constant Frame &_f" } else { "_f" }) }
+    if (u & U_PARAMS) != 0 { if !first { out.push(", ") }; first = false; out.push(if typed { "constant Params &_p" } else { "_p" }) }
+    if (u & U_LOOP) != 0 { if !first { out.push(", ") }; out.push(if typed { "thread uint &_b" } else { "_b" }) }
+}
+
+priv fn push_sig(p: Prog, fi: u64, mut em: MslEmit) {
+    let f: view Func = p.funcs[fi]
+    let ret: str = if f.ret == 0 { "void" } else { msl_ty(f.ret) }
+    em.out.push("static $ret _sf_$fi(")
+    for i in 0..f.arity.to_u64() { if i > 0 { em.out.push(", ") }; em.out.push("${msl_ty(f.ptys[i])} v$i") }
+    push_uses(mut em.out, em.uses[fi], f.arity == 0, true)
+    em.out.push(")")
+}
+
+priv fn push_entries(entry: u64, mut em: MslEmit) {
+    let u: u8 = em.uses[entry]
+    let extra: str = ""
+    push_uses(mut extra, u, false, false)
+    let init: str = if (u & U_LOOP) != 0 { "  thread uint _b = 0u;\n" } else { "" }
+    let keep: str = if (u & U_PARAMS) == 0 { "  (void)_p;\n" } else { "" }
+    em.out.push("\nvertex float4 shader_vs(uint i [[vertex_id]]) {\n  float2 p = float2(float((i << 1u) & 2u), float(i & 2u));\n  return float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n}\n\n")
+    em.out.push("fragment float4 shader_fs(float4 pos [[position]], constant Frame &_f [[buffer(0)]], constant Params &_p [[buffer(1)]]) {\n$keep$init  return clamp(_sf_$entry(pos.xy / _f.resolution, pos.xy$extra), float4(0.0f), float4(1.0f));\n}\n\n")
+    em.out.push("fragment float4 shader_fs_pm(float4 pos [[position]], constant Frame &_f [[buffer(0)]], constant Params &_p [[buffer(1)]]) {\n$keep$init  float4 c = clamp(_sf_$entry(pos.xy / _f.resolution, pos.xy$extra), float4(0.0f), float4(1.0f));\n  return float4(c.rgb * c.a, c.a);\n}\n")
+}
+
+priv fn mark_assigned(p: Prog, id: u32, depth: u64, mut out: Vec<bool>) fails { Error } {
+    if id == NONE || id.to_u64() >= p.stmts.len() { return }
+    let s: St = p.stmts[id.to_u64()]
+    if depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", s.line.to_u64()) }
+    if s.op == S_ASSIGN && s.a.to_u64() < out.len() { out[s.a.to_u64()] = true }
+    else if s.op == S_BLOCK && s.a.to_u64() + s.n.to_u64() <= p.list.len() {
+        for j in 0..s.n.to_u64() { mark_assigned(p, p.list[s.a.to_u64() + j], depth + 1, mut out)? }
+    } else if s.op == S_IF || s.op == S_LOOP {
+        mark_assigned(p, s.b, depth + 1, mut out)?
+        mark_assigned(p, s.c, depth + 1, mut out)?
+    }
+}
+
+priv fn const_int_val(p: Prog, id: u32, sc: MslScan, info: MslInfo, depth: u64) -> Option<V> {
+    if depth >= MAX_MSL_DEPTH { return .None }
+    let idx: u64 = id.to_u64()
+    if info.val[idx] is .Some(v) && v.n == 1 && is_int_k(v.k) { return .Some(v) }
+    let e: Ex = p.exprs[idx]
+    if e.op == E_LIT && e.lit.n == 1 && is_int_k(e.lit.k) { return .Some(e.lit) }
+    if e.op == E_LOCAL && e.a.to_u64() < sc.slot_int.len() { return sc.slot_int[e.a.to_u64()] }
+    if e.op == E_CONST && e.a.to_u64() < p.const_vals.len() {
+        let ci: u64 = e.a.to_u64()
+        let v: V = p.const_vals[ci]
+        if v.n == 1 && is_int_k(v.k) { return .Some(v) }
+        let cty: u8 = info.const_ty[ci]
+        if cty != 0 && ty_n(cty) == 1 && is_int_k(ty_k(cty)) { return .Some(v.to_kind(ty_k(cty))) }
+    }
+    if e.op == E_NEG {
+        let .Some(va) = const_int_val(p, e.a, sc, info, depth + 1) else { return .None }
+        if va.k == K_A && va.ai != std.i64.MIN { return .Some(vabs_i(std.i64.wrapping_sub(0i64, va.ai))) }
+        if va.k == K_I { return .Some(vint(K_I, 1, 0u32.wrapping_sub(va.u0), 0, 0, 0)) }
+    }
+    if e.op == E_BNOT {
+        let .Some(va) = const_int_val(p, e.a, sc, info, depth + 1) else { return .None }
+        if va.k == K_A { return .Some(vabs_i(va.ai ^ -1i64)) }
+        return .Some(vint(va.k, 1, va.u0 ^ 0xffffffffu32, 0, 0, 0))
+    }
+    if e.op == E_BIN && !(e.c >= B_LT && e.c <= B_NE) {
+        let .Some(va) = const_int_val(p, e.a, sc, info, depth + 1) else { return .None }
+        let .Some(vb) = const_int_val(p, e.b, sc, info, depth + 1) else { return .None }
+        let rv: V = binop(va, vb, e.c)
+        if rv.n == 1 && is_int_k(rv.k) { return .Some(rv) }
+    }
+    if e.op == E_CTOR && e.n == 1 && ty_n(e.ty) == 1 && (ty_k(e.ty) == K_I || ty_k(e.ty) == K_U) {
+        let .Some(va) = const_int_val(p, p.args[e.a.to_u64()], sc, info, depth + 1) else { return .None }
+        return .Some(va.to_kind(ty_k(e.ty)))
+    }
+    .None
+}
+
+priv fn needs_f2i(aid: u64, ck: u8, info: MslInfo) -> bool {
+    if ck != K_I && ck != K_U { return false }
+    if info.val[aid] is .Some(v) && v.n == 1 && is_abs(v.k) { return false }
+    let aty: u8 = info.ty[aid]
+    aty != 0 && (ty_k(aty) == K_F || ty_k(aty) == K_AF)
+}
+
+priv fn check_val_finite(v: V, line: u64) fails { Error } {
+    if !val_is_finite(v) { fail serr("non-finite float literal in MSL output", line) }
+}
+
+priv fn check_f32_bits_finite(bits: u32, line: u64) fails { Error } {
+    if (bits & 0x7f800000u32) == 0x7f800000u32 { fail serr("non-finite float in constant bitcast", line) }
+}
+
+priv fn MslMemo.next(mut m: MslMemo) -> MslMemo {
+    if m.gen == std.u32.MAX { m.lc_gen.clear(); m.ec_gen.clear(); m.gen = 0 }
+    m.gen += 1
+    std.mem.replace(mut m, MslMemo {})
+}
+
+priv fn lc_state(sc: MslScan, idx: u64) -> u8 {
+    if sc.memo.lc_gen[idx] == sc.memo.gen { sc.memo.lc_state[idx] } else { 0u8 }
+}
+
+priv fn set_lc_state(mut sc: MslScan, idx: u64, st: u8) {
+    sc.memo.lc_gen[idx] = sc.memo.gen
+    sc.memo.lc_state[idx] = st
+}
+
+priv fn set_lc(mut sc: MslScan, idx: u64, v: LaneConst) {
+    sc.memo.lc[idx] = v
+    sc.memo.lc_gen[idx] = sc.memo.gen
+    sc.memo.lc_state[idx] = 2
+}
+
+priv fn get_expr_const(sc: MslScan, idx: u64) -> u8 {
+    if idx < sc.memo.ec_gen.len() && sc.memo.ec_gen[idx] == sc.memo.gen { sc.memo.ec[idx] } else { EC_UNKNOWN }
+}
+
+priv fn set_expr_const(p: Prog, mut sc: MslScan, idx: u64, st: u8) {
+    let n: u64 = p.exprs.len()
+    if sc.memo.ec_gen.len() != n {
+        sc.memo.ec = Vec.filled(n, EC_UNKNOWN)
+        sc.memo.ec_gen = Vec.filled(n, 0u32)
+    }
+    sc.memo.ec[idx] = st
+    sc.memo.ec_gen[idx] = sc.memo.gen
+}
+
+@derive(Copy)
+priv struct ConstFrame { priv id: u32, priv depth: u64, priv next: u32 }
+@derive(Copy)
+priv struct LaneConst { priv mask: u8 = 0u8, priv kind: u8 = K_NONE, priv n: u8 = 0u8, priv b0: u32 = 0u32, priv b1: u32 = 0u32, priv b2: u32 = 0u32, priv b3: u32 = 0u32 }
+@derive(Copy)
+priv struct LcFrame { priv id: u32, priv depth: u64, priv exit: bool }
+
+priv fn lc_empty(kind: u8, n: u8) -> LaneConst { LaneConst { mask: 0u8, kind, n } }
+
+priv fn LaneConst.lane(lc: LaneConst, i: u8) -> u32 {
+    if i == 0 { lc.b0 } else if i == 1 { lc.b1 } else if i == 2 { lc.b2 } else { lc.b3 }
+}
+
+priv fn LaneConst.set_lane(mut lc: LaneConst, i: u8, bits: u32) {
+    lc.mask = lc.mask | (1u8 << i)
+    if i == 0 { lc.b0 = bits } else if i == 1 { lc.b1 = bits } else if i == 2 { lc.b2 = bits } else { lc.b3 = bits }
+}
+
+priv fn lc_from_v(v: V) -> LaneConst {
+    let out = LaneConst { mask: (1u8 << v.n) - 1u8, kind: v.k, n: v.n }
+    if v.k == K_F {
+        out.b0 = std.f32.to_bits(v.f0)
+        if v.n > 1 { out.b1 = std.f32.to_bits(v.f1) }
+        if v.n > 2 { out.b2 = std.f32.to_bits(v.f2) }
+        if v.n > 3 { out.b3 = std.f32.to_bits(v.f3) }
+    } else {
+        out.b0 = v.u0
+        if v.n > 1 { out.b1 = v.u1 }
+        if v.n > 2 { out.b2 = v.u2 }
+        if v.n > 3 { out.b3 = v.u3 }
+    }
+    out
+}
+
+priv fn lc_from_const_v(v: V, ty: u8) -> LaneConst {
+    let mt: u8 = materialize_ty(ty)
+    let cv: V = coerce(v, if mt != 0 && ty_ok(mt) { mt } else { 0 })
+    if cv.k <= K_B && cv.n >= 1 && cv.n <= 4 { lc_from_v(cv) } else { LaneConst {} }
+}
+
+priv fn lc_convert_lane(bits: u32, from_k: u8, to_k: u8) -> u32 {
+    if from_k == to_k { return bits }
+    let v: V = if from_k == K_F { vf1(std.f32.from_bits(bits)) } else { vint(from_k, 1, bits, 0, 0, 0) }
+    let c: V = v.to_kind(to_k)
+    if to_k == K_F { std.f32.to_bits(c.f0) } else { c.u0 }
+}
+
+priv fn check_lc_f32_bits_finite(lc: LaneConst, line: u64) fails { Error } {
+    if lc.kind == K_B { return }
+    for li in 0..lc.n.to_u64() {
+        let i: u8 = li.to_u8()
+        if (lc.mask & (1u8 << i)) != 0 { check_f32_bits_finite(lc.lane(i), line)? }
+    }
+}
+
+priv fn eval_const_bitcast(p: Prog, mut cvm: Vm, id: u32, line: u64) -> V fails { Error } {
+    cvm.fault = ""; cvm.fault_line = 0; cvm.steps = 0; cvm.loop_iters = 0; cvm.depth = 0; cvm.base = 0
+    let v: V = eval(p, mut cvm, id)
+    if cvm.fault.len() > 0 { fail serr(std.mem.take(mut cvm.fault), if cvm.fault_line > 0 { cvm.fault_line } else { line }) }
+    v
+}
+
+priv fn finish_const_slot(p: Prog, slot: u64, is_const: bool, mut sc: MslScan, line: u64) fails { Error } {
+    if is_const {
+        let expr: u32 = sc.slot_expr[slot]
+        let v: V = eval_const_bitcast(p, mut sc.cvm, expr, line)?
+        sc.cvm.stack[slot] = coerce(v, sc.slot_ty[slot])
+        sc.slot_const_state[slot] = 2
+    } else {
+        sc.slot_const_state[slot] = 3
+    }
+}
+
+priv fn eval_const_bool(p: Prog, id: u32, mut sc: MslScan, line: u64) -> bool fails { Error } {
+    let idx: u64 = id.to_u64()
+    let st: u8 = get_expr_const(sc, idx)
+    if st == EC_FALSE { return false }
+    if st == EC_TRUE { return true }
+    let e: Ex = p.exprs[idx]
+    let t: bool = if e.op == E_AND {
+        if !eval_const_bool(p, e.a, mut sc, line)? { false } else { eval_const_bool(p, e.b, mut sc, line)? }
+    } else if e.op == E_OR {
+        if eval_const_bool(p, e.a, mut sc, line)? { true } else { eval_const_bool(p, e.b, mut sc, line)? }
+    } else if e.op == E_NOT {
+        !eval_const_bool(p, e.a, mut sc, line)?
+    } else {
+        truthy(eval_const_bitcast(p, mut sc.cvm, id, line)?)
+    }
+    set_expr_const(p, mut sc, idx, if t { EC_TRUE } else { EC_FALSE })
+    t
+}
+
+/// Returns true if `id` is compile-time constant (referencing only literals, module consts, and
+/// unassigned locals with constant initializers, with short-circuit `&&`/`||`), memoizing resolved
+/// local values into `sc.cvm.stack` (`slot_const_state`: 0 unknown, 1 visiting, 2 const,
+/// 3 non-const) and per-expression const/bool outcomes in `sc.memo.ec` via an explicit frame stack.
+priv fn resolve_const_expr(p: Prog, id: u32, mut sc: MslScan, line: u64, depth: u64) -> bool fails { Error } {
+    if depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", line) }
+    let root: u64 = id.to_u64()
+    let rst: u8 = get_expr_const(sc, root)
+    if rst != EC_UNKNOWN { return rst >= EC_CONST }
+    let stk: Vec<ConstFrame> = [ConstFrame { id, depth, next: 0 }]
+    while stk.len() > 0 {
+        let top: u64 = stk.len() - 1
+        let fr: ConstFrame = stk[top]
+        stk.truncate(top)
+        let idx: u64 = fr.id.to_u64()
+        let e: Ex = p.exprs[idx]
+        if fr.next == 0 {
+            if fr.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", line) }
+            if get_expr_const(sc, idx) != EC_UNKNOWN { continue }
+            if e.op == E_LIT || e.op == E_CONST {
+                set_expr_const(p, mut sc, idx, EC_CONST)
+            } else if e.op == E_LOCAL {
+                let slot: u64 = e.a.to_u64()
+                if slot >= sc.slot_expr.len() || sc.assigned[slot] || sc.slot_expr[slot] == NONE {
+                    set_expr_const(p, mut sc, idx, EC_NONCONST)
+                } else {
+                    let sst: u8 = sc.slot_const_state[slot]
+                    if sst == 2 {
+                        set_expr_const(p, mut sc, idx, EC_CONST)
+                    } else if sst == 3 {
+                        set_expr_const(p, mut sc, idx, EC_NONCONST)
+                    } else if sst == 1 {
+                        fail serr("MSL nesting limit exceeded", line)
+                    } else {
+                        sc.slot_const_state[slot] = 1
+                        stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: 1 })
+                        stk.push(ConstFrame { id: sc.slot_expr[slot], depth: 0, next: 0 })
+                    }
+                }
+            } else if e.op == E_SWZ || e.op == E_NEG || e.op == E_NOT || e.op == E_BNOT || e.op == E_BITCAST || e.op == E_BIN || e.op == E_AND || e.op == E_OR {
+                stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: 1 })
+                stk.push(ConstFrame { id: e.a, depth: fr.depth + 1, next: 0 })
+            } else if e.op == E_CTOR || e.op == E_BUILTIN {
+                if e.n == 0 {
+                    set_expr_const(p, mut sc, idx, EC_CONST)
+                } else {
+                    stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: 1 })
+                    stk.push(ConstFrame { id: p.args[e.a.to_u64()], depth: fr.depth + 1, next: 0 })
+                }
+            } else {
+                set_expr_const(p, mut sc, idx, EC_NONCONST)
+            }
+        } else if e.op == E_LOCAL {
+            let slot: u64 = e.a.to_u64()
+            let ok: bool = get_expr_const(sc, sc.slot_expr[slot].to_u64()) >= EC_CONST
+            finish_const_slot(p, slot, ok, mut sc, line)?
+            set_expr_const(p, mut sc, idx, if ok { EC_CONST } else { EC_NONCONST })
+        } else if e.op == E_AND || e.op == E_OR {
+            if fr.next == 1 {
+                if get_expr_const(sc, e.a.to_u64()) < EC_CONST {
+                    set_expr_const(p, mut sc, idx, EC_NONCONST)
+                } else {
+                    let t: bool = eval_const_bool(p, e.a, mut sc, line)?
+                    if (e.op == E_AND && !t) || (e.op == E_OR && t) {
+                        set_expr_const(p, mut sc, idx, if t { EC_TRUE } else { EC_FALSE })
+                    } else {
+                        stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: 2 })
+                        stk.push(ConstFrame { id: e.b, depth: fr.depth + 1, next: 0 })
+                    }
+                }
+            } else {
+                let bst: u8 = get_expr_const(sc, e.b.to_u64())
+                set_expr_const(p, mut sc, idx, if bst >= EC_CONST { bst } else { EC_NONCONST })
+            }
+        } else if e.op == E_BIN {
+            if fr.next == 1 {
+                if get_expr_const(sc, e.a.to_u64()) < EC_CONST {
+                    set_expr_const(p, mut sc, idx, EC_NONCONST)
+                } else {
+                    stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: 2 })
+                    stk.push(ConstFrame { id: e.b, depth: fr.depth + 1, next: 0 })
+                }
+            } else {
+                set_expr_const(p, mut sc, idx, if get_expr_const(sc, e.b.to_u64()) >= EC_CONST { EC_CONST } else { EC_NONCONST })
+            }
+        } else if e.op == E_CTOR || e.op == E_BUILTIN {
+            let prev: u64 = p.args[e.a.to_u64() + (fr.next - 1).to_u64()].to_u64()
+            if get_expr_const(sc, prev) < EC_CONST {
+                set_expr_const(p, mut sc, idx, EC_NONCONST)
+            } else if fr.next >= e.n {
+                set_expr_const(p, mut sc, idx, EC_CONST)
+            } else {
+                stk.push(ConstFrame { id: fr.id, depth: fr.depth, next: fr.next + 1 })
+                stk.push(ConstFrame { id: p.args[e.a.to_u64() + fr.next.to_u64()], depth: fr.depth + 1, next: 0 })
+            }
+        } else {
+            let ast: u8 = get_expr_const(sc, e.a.to_u64())
+            set_expr_const(p, mut sc, idx, if ast >= EC_CONST { EC_CONST } else { EC_NONCONST })
+        }
+    }
+    get_expr_const(sc, root) >= EC_CONST
+}
+
+priv fn scan_const_subexprs(p: Prog, id: u32, mut sc: MslScan, mut consts: Vec<u32>, mut slots: Vec<u64>, line: u64, depth: u64) -> bool fails { Error } {
+    if depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", line) }
+    let idx: u64 = id.to_u64()
+    if get_expr_const(sc, idx) >= EC_CONST { return true }
+    let e: Ex = p.exprs[idx]
+    if e.op == E_LIT || e.op == E_CONST { return true }
+    if e.op == E_LOCAL {
+        let slot: u64 = e.a.to_u64()
+        if slot >= sc.slot_expr.len() || sc.assigned[slot] || sc.slot_expr[slot] == NONE { return false }
+        let st: u8 = sc.slot_const_state[slot]
+        if st == 0 {
+            if resolve_const_expr(p, id, mut sc, line, 0)? { return true }
+            st = sc.slot_const_state[slot]
+        }
+        if st == 2 { return true }
+        if st == 1 { fail serr("MSL nesting limit exceeded", line) }
+        if !sc.slot_sub_checked[slot] {
+            sc.slot_sub_checked[slot] = true
+            slots.push(slot)
+        }
+        return false
+    }
+    if e.op == E_SWZ || e.op == E_NEG || e.op == E_NOT || e.op == E_BNOT || e.op == E_BITCAST {
+        return scan_const_subexprs(p, e.a, mut sc, mut consts, mut slots, line, depth + 1)?
+    }
+    if e.op == E_AND || e.op == E_OR {
+        let a_ok: bool = scan_const_subexprs(p, e.a, mut sc, mut consts, mut slots, line, depth + 1)?
+        if a_ok {
+            let t: bool = eval_const_bool(p, e.a, mut sc, line)?
+            if (e.op == E_AND && !t) || (e.op == E_OR && t) {
+                set_expr_const(p, mut sc, idx, if t { EC_TRUE } else { EC_FALSE })
+                return true
+            }
+        }
+        let b_ok: bool = scan_const_subexprs(p, e.b, mut sc, mut consts, mut slots, line, depth + 1)?
+        if a_ok && b_ok { set_expr_const(p, mut sc, idx, EC_CONST); return true }
+        if b_ok { consts.push(e.b) }
+        return false
+    }
+    if e.op == E_BIN {
+        let a_ok: bool = scan_const_subexprs(p, e.a, mut sc, mut consts, mut slots, line, depth + 1)?
+        let b_ok: bool = scan_const_subexprs(p, e.b, mut sc, mut consts, mut slots, line, depth + 1)?
+        if a_ok && b_ok { return true }
+        if a_ok { consts.push(e.a) }
+        if b_ok { consts.push(e.b) }
+        return false
+    }
+    if e.op == E_CTOR || e.op == E_BUILTIN || e.op == E_CALL {
+        let at: u64 = e.a.to_u64(); let all_ok: bool = e.op != E_CALL; let cstart: u64 = consts.len()
+        for j in 0..e.n.to_u64() {
+            let aid: u32 = p.args[at + j]
+            if scan_const_subexprs(p, aid, mut sc, mut consts, mut slots, line, depth + 1)? { consts.push(aid) } else { all_ok = false }
+        }
+        if all_ok { consts.truncate(cstart) }
+        return all_ok
+    }
+    false
+}
+
+/// Evaluates maximal wholly-constant subexpressions of a non-const expression (and its
+/// unassigned non-const local initializers, once per slot via `slot_sub_checked`)
+/// under `check_finite` without applying bitcast-lane checks to arbitrary subexpressions.
+priv fn check_const_subexprs(p: Prog, id: u32, mut sc: MslScan, line: u64) fails { Error } {
+    let consts: Vec<u32> = []; let slots: Vec<u64> = []; let cur: u32 = id
+    loop {
+        if scan_const_subexprs(p, cur, mut sc, mut consts, mut slots, line, 0)? { consts.push(cur) }
+        for cid in consts {
+            let cop: u8 = p.exprs[cid.to_u64()].op
+            if cop != E_LIT && cop != E_CONST && cop != E_LOCAL { let _ = eval_const_bitcast(p, mut sc.cvm, cid, line)? }
+        }
+        consts.clear()
+        if slots.len() == 0 { break }
+        let top: u64 = slots.len() - 1; cur = sc.slot_expr[slots[top]]; slots.truncate(top)
+    }
+}
+
+priv fn eval_abs_lane(p: Prog, id: u32, ck: u8, mut sc: MslScan, info: MslInfo, line: u64, depth: u64) -> LaneConst fails { Error } {
+    let idx: u64 = id.to_u64()
+    if info.val[idx] is .Some(av) && av.n == 1 { return lc_from_v(av.to_kind(ck)) }
+    if resolve_const_expr(p, id, mut sc, line, depth)? {
+        return lc_from_v(eval_const_bitcast(p, mut sc.cvm, id, line)?.to_kind(ck))
+    }
+    lc_empty(ck, ty_n(info.ty[idx]))
+}
+
+/// Forward per-lane constant propagation memoized in `sc.memo.lc` / `sc.slot_lc`.
+/// Runs iteratively across `E_LOCAL` hops (resetting AST depth) while bounding nesting
+/// within a single expression by `MAX_MSL_DEPTH`.
+priv fn eval_lane_const(p: Prog, id: u32, mut sc: MslScan, info: MslInfo, line: u64) -> LaneConst fails { Error } {
+    if sc.memo.lc_gen.len() != p.exprs.len() {
+        sc.memo.lc = Vec.filled(p.exprs.len(), LaneConst {})
+        sc.memo.lc_gen = Vec.filled(p.exprs.len(), 0u32)
+        sc.memo.lc_state = Vec.filled(p.exprs.len(), 0u8)
+    }
+    let root: u64 = id.to_u64()
+    if lc_state(sc, root) == 2 { return sc.memo.lc[root] }
+    let stk: Vec<LcFrame> = [LcFrame { id, depth: 0, exit: false }]
+    while stk.len() > 0 {
+        let top: u64 = stk.len() - 1
+        let fr: LcFrame = stk[top]
+        stk.truncate(top)
+        let idx: u64 = fr.id.to_u64()
+        let e: Ex = p.exprs[idx]
+        if !fr.exit {
+            let st: u8 = lc_state(sc, idx)
+            if st == 2 { continue }
+            if st == 1 || fr.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", line) }
+            if resolve_const_expr(p, fr.id, mut sc, line, fr.depth)? {
+                let v: V = eval_const_bitcast(p, mut sc.cvm, fr.id, line)?
+                set_lc(mut sc, idx, lc_from_const_v(v, info.ty[idx]))
+                continue
+            }
+            let mt: u8 = materialize_ty(info.ty[idx])
+            let empty: LaneConst = if mt != 0 && ty_ok(mt) { lc_empty(ty_k(mt), ty_n(mt)) } else { LaneConst {} }
+            if e.op == E_LOCAL {
+                let slot: u64 = e.a.to_u64()
+                if slot >= sc.slot_expr.len() || sc.assigned[slot] || sc.slot_expr[slot] == NONE {
+                    set_lc(mut sc, idx, empty)
+                } else if sc.slot_lc_state[slot] == 2 {
+                    let slc: LaneConst = sc.slot_lc[slot]
+                    set_lc(mut sc, idx, slc)
+                } else if sc.slot_lc_state[slot] == 1 {
+                    fail serr("MSL nesting limit exceeded", line)
+                } else {
+                    set_lc_state(mut sc, idx, 1)
+                    sc.slot_lc_state[slot] = 1
+                    stk.push(LcFrame { id: fr.id, depth: fr.depth, exit: true })
+                    stk.push(LcFrame { id: sc.slot_expr[slot], depth: 0, exit: false })
+                }
+            } else if e.op == E_SWZ || e.op == E_BITCAST || e.op == E_NEG || e.op == E_BNOT {
+                set_lc_state(mut sc, idx, 1)
+                stk.push(LcFrame { id: fr.id, depth: fr.depth, exit: true })
+                stk.push(LcFrame { id: e.a, depth: fr.depth + 1, exit: false })
+            } else if e.op == E_CTOR && ty_ok(e.ty) {
+                set_lc_state(mut sc, idx, 1)
+                stk.push(LcFrame { id: fr.id, depth: fr.depth, exit: true })
+                let at: u64 = e.a.to_u64()
+                for j in 0..e.n.to_u64() {
+                    let aid: u32 = p.args[at + j]
+                    if !is_abs(ty_k(info.ty[aid.to_u64()])) {
+                        stk.push(LcFrame { id: aid, depth: fr.depth + 1, exit: false })
+                    }
+                }
+            } else {
+                set_lc(mut sc, idx, empty)
+            }
+        } else {
+            let out: LaneConst = if e.op == E_LOCAL {
+                let slot: u64 = e.a.to_u64()
+                let raw: LaneConst = sc.memo.lc[sc.slot_expr[slot].to_u64()]
+                sc.slot_lc[slot] = raw
+                sc.slot_lc_state[slot] = 2
+                raw
+            } else if e.op == E_SWZ {
+                let base: LaneConst = sc.memo.lc[e.a.to_u64()]
+                let r = lc_empty(base.kind, e.n.to_u8())
+                for li in 0..e.n.to_u64() {
+                    let i: u8 = li.to_u8()
+                    let ci: u8 = ((e.b >> (li.to_u32() * 2)) & 3).to_u8()
+                    if (base.mask & (1u8 << ci)) != 0 { r.set_lane(i, base.lane(ci)) }
+                }
+                r
+            } else if e.op == E_BITCAST {
+                let r: LaneConst = sc.memo.lc[e.a.to_u64()]
+                r.kind = ty_k(e.ty)
+                r
+            } else if e.op == E_NEG {
+                let src: LaneConst = sc.memo.lc[e.a.to_u64()]
+                let r = lc_empty(src.kind, src.n)
+                if src.kind == K_F || src.kind == K_I {
+                    for li in 0..src.n.to_u64() {
+                        let i: u8 = li.to_u8()
+                        if (src.mask & (1u8 << i)) != 0 {
+                            let b: u32 = src.lane(i)
+                            r.set_lane(i, if src.kind == K_F { b ^ 0x80000000u32 } else { 0u32.wrapping_sub(b) })
+                        }
+                    }
+                }
+                r
+            } else if e.op == E_BNOT {
+                let src: LaneConst = sc.memo.lc[e.a.to_u64()]
+                let r = lc_empty(src.kind, src.n)
+                if src.kind == K_I || src.kind == K_U {
+                    for li in 0..src.n.to_u64() {
+                        let i: u8 = li.to_u8()
+                        if (src.mask & (1u8 << i)) != 0 { r.set_lane(i, src.lane(i) ^ 0xffffffffu32) }
+                    }
+                }
+                r
+            } else {
+                let ck: u8 = ty_k(e.ty)
+                let dn: u8 = ty_n(e.ty)
+                let at: u64 = e.a.to_u64()
+                let r = lc_empty(ck, dn)
+                if e.n == 1 {
+                    let aid: u32 = p.args[at]
+                    let aidx: u64 = aid.to_u64()
+                    let src: LaneConst = if is_abs(ty_k(info.ty[aidx])) { eval_abs_lane(p, aid, ck, mut sc, info, line, fr.depth + 1)? } else { sc.memo.lc[aidx] }
+                    if src.n == 1 {
+                        if (src.mask & 1u8) != 0 {
+                            let conv: u32 = lc_convert_lane(src.b0, src.kind, ck)
+                            for li in 0..dn.to_u64() { r.set_lane(li.to_u8(), conv) }
+                        }
+                    } else if src.n == dn {
+                        for li in 0..dn.to_u64() {
+                            let i: u8 = li.to_u8()
+                            if (src.mask & (1u8 << i)) != 0 { r.set_lane(i, lc_convert_lane(src.lane(i), src.kind, ck)) }
+                        }
+                    }
+                } else {
+                    let off: u8 = 0
+                    for j in 0..e.n.to_u64() {
+                        let aid: u32 = p.args[at + j]
+                        let aidx: u64 = aid.to_u64()
+                        let src: LaneConst = if is_abs(ty_k(info.ty[aidx])) { eval_abs_lane(p, aid, ck, mut sc, info, line, fr.depth + 1)? } else { sc.memo.lc[aidx] }
+                        for li in 0..src.n.to_u64() {
+                            let i: u8 = li.to_u8()
+                            if off + i < dn && (src.mask & (1u8 << i)) != 0 { r.set_lane(off + i, lc_convert_lane(src.lane(i), src.kind, ck)) }
+                        }
+                        off += src.n
+                    }
+                }
+                r
+            }
+            set_lc(mut sc, idx, out)
+        }
+    }
+    sc.memo.lc[root]
+}
+
+priv fn check_bitcast_f_finite(p: Prog, id: u32, mut sc: MslScan, info: MslInfo, line: u64) fails { Error } {
+    if resolve_const_expr(p, id, mut sc, line, 0)? {
+        let v: V = eval_const_bitcast(p, mut sc.cvm, id, line)?
+        check_lc_f32_bits_finite(lc_from_const_v(v, info.ty[id.to_u64()]), line)?
+        return
+    }
+    check_const_subexprs(p, id, mut sc, line)?
+    let lc: LaneConst = eval_lane_const(p, id, mut sc, info, line)?
+    check_lc_f32_bits_finite(lc, line)?
+}
+
+priv fn scan_expr(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) -> u8 fails { Error } {
+    let idx: u64 = id.to_u64()
+    if idx >= p.exprs.len() { fail serr("invalid expression id", 0) }
+    let e: Ex = p.exprs[idx]
+    let ln: u64 = e.line.to_u64()
+    if sc.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", ln) }
+    sc.depth += 1
+    let cmark: u64 = sc.consts.len()
+    let smark: u64 = sc.slots.len()
+    let hmark: u32 = sc.helpers
+    let rty: u8 = 0
+    if e.op == E_LIT {
+        let v: V = e.lit
+        check_val_finite(v, ln)?
+        if v.n == 1 && (is_abs(v.k) || v.k == K_B) { info.val[idx] = .Some(v) }
+        rty = ty_of(v.k, v.n)
+    } else if e.op == E_LOCAL {
+        let slot: u64 = e.a.to_u64()
+        if slot >= sc.slot_ty.len() || sc.slot_ty[slot] == 0 { fail serr("local out of scope", ln) }
+        sc.slots.push(slot)
+        if sc.slot_const[slot] is .Some(v) { info.val[idx] = .Some(v) }
+        rty = sc.slot_ty[slot]
+    } else if e.op == E_FRAME {
+        if e.a.to_u64() >= FRAME_FIELDS.len() { fail serr("invalid frame field", ln) }
+        sc.uses = sc.uses | U_FRAME
+        rty = ty_of(K_F, if e.a == 0 || e.a == 3 { 2 } else { 1 })
+    } else if e.op == E_PARAM {
+        if e.a.to_u64() >= p.fields.len() { fail serr("invalid param index", ln) }
+        sc.uses = sc.uses | U_PARAMS
+        rty = p.fields[e.a.to_u64()].ty
+    } else if e.op == E_CONST {
+        let ci: u64 = e.a.to_u64()
+        if ci >= p.consts.len() { fail serr("invalid const index", ln) }
+        sc.consts.push(ci)
+        let v: V = p.const_vals[ci]
+        if v.n == 1 && (is_abs(v.k) || v.k == K_B) { check_val_finite(v, ln)?; info.val[idx] = .Some(v) }
+        let cty: u8 = info.const_ty[ci]
+        rty = if cty != 0 { cty } else { ty_of(v.k, v.n) }
+    } else if e.op == E_SWZ || e.op == E_NEG || e.op == E_NOT || e.op == E_BNOT || e.op == E_BITCAST {
+        if e.op == E_SWZ && (e.n == 0 || e.n > 4) { fail serr("invalid swizzle", ln) }
+        if e.op == E_BITCAST && (!ty_ok(e.ty) || ty_k(e.ty) == K_B) { fail serr("invalid bitcast type", ln) }
+        let ta: u8 = scan_expr(p, e.a, mut sc, mut info)?
+        if ta == 0 { fail serr("void or untyped unary operand", ln) }
+        if e.op == E_SWZ {
+            check_swizzle(e.b, e.n, ty_n(ta), false, ln)?
+            rty = ty_of(ty_k(ta), e.n.to_u8())
+        } else if e.op == E_BITCAST {
+            let sk: u8 = ty_k(ta)
+            let sn: u8 = ty_n(ta)
+            if sk == K_B { fail serr("cannot bitcast bool", ln) }
+            if sn > 1 && is_abs(sk) { fail serr("unsupported abstract vector in bitcast", ln) }
+            if sn != ty_n(e.ty) { fail serr("bitcast requires matching lane count", ln) }
+            if info.val[e.a.to_u64()] is .Some(av) {
+                if av.n > 1 && av.k > K_B { fail serr("unsupported abstract vector in bitcast", ln) }
+                if av.n == 1 && is_abs(av.k) { check_abs_val(av, K_NONE, p.exprs[e.a.to_u64()].line.to_u64())? }
+            }
+            if ty_k(e.ty) == K_F { check_bitcast_f_finite(p, e.a, mut sc, info, ln)? }
+            rty = e.ty
+        } else if e.op == E_NOT {
+            if ty_k(ta) != K_B { fail serr("logical not requires a bool operand", ln) }
+            if info.val[e.a.to_u64()] is .Some(va) && va.n == 1 && va.k == K_B { info.val[idx] = .Some(vb1(va.u0 == 0)) }
+            rty = ty_of(K_B, ty_n(ta))
+        } else if e.op == E_NEG {
+            let ka: u8 = ty_k(ta)
+            if ka == K_B || ka == K_U { fail serr("unary `-` requires a signed numeric operand", ln) }
+            if info.val[e.a.to_u64()] is .Some(va) && va.n == 1 && is_abs(va.k) {
+                if va.k == K_A {
+                    if va.ai == std.i64.MIN { fail serr("integer literal out of 32-bit range", ln) }
+                    info.val[idx] = .Some(vabs_i(std.i64.wrapping_sub(0i64, va.ai)))
+                } else {
+                    let nv: V = vabs_f(f64_neg(va.af)); check_val_finite(nv, ln)?; info.val[idx] = .Some(nv)
+                }
+            } else if ka == K_I {
+                sc.helpers = sc.helpers | H_INEG
+            }
+            rty = ta
+        } else {
+            if !is_int_k(ty_k(ta)) { fail serr("bitwise not requires an integer operand", ln) }
+            if info.val[e.a.to_u64()] is .Some(va) && va.n == 1 && va.k == K_A {
+                info.val[idx] = .Some(vabs_i(va.ai ^ -1i64))
+            }
+            rty = ta
+        }
+    } else if e.op == E_AND || e.op == E_OR {
+        let ta: u8 = scan_expr(p, e.a, mut sc, mut info)?
+        let tb: u8 = scan_expr(p, e.b, mut sc, mut info)?
+        if ta == 0 || tb == 0 { fail serr("void operand in logical expression", ln) }
+        if ty_k(ta) != K_B || ty_n(ta) != 1 || ty_k(tb) != K_B || ty_n(tb) != 1 {
+            fail serr("logical operator requires scalar bool operands", ln)
+        }
+        if info.val[e.a.to_u64()] is .Some(va) && info.val[e.b.to_u64()] is .Some(vb) && va.n == 1 && vb.n == 1 && va.k == K_B && vb.k == K_B {
+            info.val[idx] = .Some(vb1(if e.op == E_AND { va.u0 != 0 && vb.u0 != 0 } else { va.u0 != 0 || vb.u0 != 0 }))
+        }
+        rty = ty_of(K_B, 1)
+    } else if e.op == E_BIN {
+        if e.c.to_u64() >= BIN_SYM.len() { fail serr("unknown binary operator", ln) }
+        let ta: u8 = scan_expr(p, e.a, mut sc, mut info)?
+        let tb: u8 = scan_expr(p, e.b, mut sc, mut info)?
+        if ta == 0 || tb == 0 { fail serr("void or untyped binary operand", ln) }
+        if e.c == B_SHL || e.c == B_SHR {
+            if info.val[e.a.to_u64()] is .Some(va) && va.n == 1 && va.k == K_A {
+                if const_int_val(p, e.b, sc, info, 0) is .Some(vb) {
+                    if (vb.k == K_A && (vb.ai < 0 || vb.ai >= 64)) || (vb.k == K_I && (vb.u0.to_i32() < 0 || vb.u0 >= 64)) || (vb.k == K_U && vb.u0 >= 64) {
+                        fail serr("abstract integer shift count out of range", ln)
+                    }
+                    let rv: V = binop(va, vb, e.c)
+                    info.val[idx] = .Some(rv)
+                    rty = ty_of(rv.k, rv.n)
+                } else {
+                    fail serr("shift of abstract integer requires a constant count", ln)
+                }
+            } else {
+                let ka: u8 = ty_k(ta)
+                if ka == K_A { fail serr("shift of abstract integer requires a constant count", ln) }
+                if ka != K_I && ka != K_U { fail serr("shift requires an integer left operand", ln) }
+                let kb: u8 = ty_k(tb)
+                if kb != K_I && kb != K_U && kb != K_A { fail serr("shift count must be an integer", ln) }
+                let na: u8 = ty_n(ta)
+                let nb: u8 = ty_n(tb)
+                if nb != 1 && nb != na { fail serr("mismatched shift operand lanes", ln) }
+                if info.val[e.b.to_u64()] is .Some(av) && av.n == 1 && is_abs(av.k) {
+                    check_abs_val(av, K_U, p.exprs[e.b.to_u64()].line.to_u64())?
+                }
+                rty = ta
+            }
+        } else if info.val[e.a.to_u64()] is .Some(va) && info.val[e.b.to_u64()] is .Some(vb) && va.n == 1 && vb.n == 1 && is_abs(va.k) && is_abs(vb.k) {
+            if (e.c == B_AND || e.c == B_OR || e.c == B_XOR) && (va.k != K_A || vb.k != K_A) {
+                fail serr("bitwise operator requires integer or bool operands", ln)
+            }
+            let rv: V = binop(va, vb, e.c)
+            check_val_finite(rv, ln)?
+            info.val[idx] = .Some(rv)
+            rty = ty_of(rv.k, rv.n)
+        } else {
+            let ka: u8 = ty_k(ta)
+            let kb: u8 = ty_k(tb)
+            check_compat_k(ka, kb, "binary operator", ln)?
+            let ku: u8 = unify_kind(ka, kb)
+            let na: u8 = ty_n(ta)
+            let nb: u8 = ty_n(tb)
+            if na != 1 && nb != 1 && na != nb { fail serr("mismatched binary operand lanes", ln) }
+            if (e.c == B_AND || e.c == B_OR) && !is_int_k(ku) && ku != K_B { fail serr("bitwise operator requires integer or bool operands", ln) }
+            if (e.c == B_AND || e.c == B_OR) && ku == K_B && na != nb { fail serr("mismatched bool operand lanes", ln) }
+            if e.c == B_XOR && !is_int_k(ku) { fail serr("bitwise operator requires integer operands", ln) }
+            if ku == K_B && (e.c <= B_GE || e.c == B_XOR) { fail serr("operator is not valid for bool", ln) }
+            if !is_abs(ku) {
+                if info.val[e.a.to_u64()] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, ku, p.exprs[e.a.to_u64()].line.to_u64())? }
+                if info.val[e.b.to_u64()] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, ku, p.exprs[e.b.to_u64()].line.to_u64())? }
+            }
+            let nm: u8 = if na > nb { na } else { nb }
+            let is_iwrap: bool = ku == K_I
+            if e.c == B_ADD && is_iwrap { sc.helpers = sc.helpers | H_IADD }
+            else if e.c == B_SUB && is_iwrap { sc.helpers = sc.helpers | H_ISUB }
+            else if e.c == B_MUL && is_iwrap { sc.helpers = sc.helpers | H_IMUL }
+            else if e.c == B_DIV && is_int_k(ku) { sc.helpers = sc.helpers | H_DIV }
+            else if e.c == B_MOD { sc.helpers = sc.helpers | (if is_int_k(ku) { H_IMOD } else { H_MOD }) }
+            rty = if e.c >= B_LT && e.c <= B_NE { ty_of(K_B, nm) } else { ty_of(ku, nm) }
+        }
+    } else if e.op == E_CALL || e.op == E_BUILTIN || e.op == E_CTOR {
+        if e.op == E_CALL {
+            let fi: u64 = e.b.to_u64()
+            if fi >= p.funcs.len() || p.funcs[fi].body == NONE { fail serr("cannot call entry point", ln) }
+            if e.n != p.funcs[fi].arity { fail serr("${p.funcs[fi].name} takes ${p.funcs[fi].arity} argument(s), got ${e.n}", ln) }
+            if !sc.callees.contains(fi) { sc.callees.push(fi) }
+        } else if e.op == E_BUILTIN {
+            if e.b.to_u64() >= BUILTIN_NAMES.len() { fail serr("unknown builtin", ln) }
+            if e.n != builtin_arity(e.b) { fail serr("${BUILTIN_NAMES[e.b.to_u64()]} takes ${builtin_arity(e.b)} argument(s), got ${e.n}", ln) }
+        } else if !ty_ok(e.ty) { fail serr("invalid constructor type", ln) }
+        let at: u64 = e.a.to_u64()
+        let nu: u64 = e.n.to_u64()
+        if at + nu > p.args.len() { fail serr("invalid argument slice", ln) }
+        let t0: u8 = 0; let t1: u8 = 0; let t2: u8 = 0
+        for j in 0..nu {
+            let tj: u8 = scan_expr(p, p.args[at + j], mut sc, mut info)?
+            if tj == 0 { fail serr("void argument expression", p.exprs[p.args[at + j].to_u64()].line.to_u64()) }
+            if j == 0 { t0 = tj } else if j == 1 { t1 = tj } else if j == 2 { t2 = tj }
+        }
+        if e.op == E_CALL {
+            let fi: u64 = e.b.to_u64()
+            for j in 0..nu {
+                let aid: u64 = p.args[at + j].to_u64()
+                check_assign_ty(info.ty[aid], p.funcs[fi].ptys[j], aid, info, "call argument", p.exprs[aid].line.to_u64())?
+            }
+            rty = p.funcs[fi].ret
+        } else if e.op == E_CTOR {
+            let ck: u8 = ty_k(e.ty)
+            let dn: u64 = ty_n(e.ty).to_u64()
+            let lanes: u64 = 0
+            for j in 0..nu {
+                let aid: u64 = p.args[at + j].to_u64()
+                let ak: u8 = ty_k(info.ty[aid])
+                if nu > 1 && !is_abs(ak) && ak != ck {
+                    fail serr("type mismatch in ${ty_show(e.ty)} constructor: expected ${ty_show(ty_of(ck, 1))}, got ${ty_show(info.ty[aid])}", p.exprs[aid].line.to_u64())
+                }
+                lanes += ty_n(info.ty[aid]).to_u64()
+                if info.val[aid] is .Some(av) && av.n == 1 && is_abs(av.k) {
+                    check_abs_val_ex(av, ck, nu == 1, p.exprs[aid].line.to_u64())?
+                } else if nu == 1 && needs_f2i(aid, ck, info) {
+                    sc.helpers = sc.helpers | (if ck == K_I { H_I32 } else { H_U32 })
+                }
+            }
+            if nu > 0 && lanes != dn && !(dn >= 2 && nu == 1 && lanes == 1) {
+                fail serr("${ty_show(e.ty)} constructor expects ${dn} lane(s), got ${lanes}", ln)
+            }
+            rty = e.ty
+        } else {
+            let (ak, bt) = builtin_sig(e.b, t0, t1, t2, ln)?
+            if !is_abs(ak) {
+                for j in 0..nu {
+                    let aid: u64 = p.args[at + j].to_u64()
+                    let jk: u8 = if e.b == 42 && j == 2 { K_B } else { ak }
+                    if info.val[aid] is .Some(av) && av.n == 1 && is_abs(av.k) {
+                        check_abs_val(av, jk, p.exprs[aid].line.to_u64())?
+                    }
+                }
+            }
+            if e.b == 1 { sc.helpers = sc.helpers | H_SIGN }
+            else if e.b == 31 { sc.helpers = sc.helpers | H_LEN }
+            else if e.b == 32 { sc.helpers = sc.helpers | H_DIST }
+            else if e.b == 33 && (ak == K_I || ak == K_U) { sc.helpers = sc.helpers | H_DOT }
+            else if e.b == 45 { sc.helpers = sc.helpers | H_FLB }
+            if (e.b == 0 || e.b == 1 || e.b == 24 || e.b == 25 || e.b == 26) && ak == K_A {
+                fold_abs_i_builtin(p, e.b, at, nu, idx, ln, mut info)?
+            }
+            rty = bt
+        }
+    }
+    if info.val[idx] is .Some(_) { sc.consts.truncate(cmark); sc.slots.truncate(smark); sc.helpers = hmark }
+    info.ty[idx] = rty
+    sc.depth -= 1
+    rty
+}
+
+priv fn fold_abs_i_builtin(p: Prog, code: u32, at: u64, nu: u64, dst: u64, line: u64, mut info: MslInfo) fails { Error } {
+    let .Some(v0) = info.val[p.args[at].to_u64()] else { return }
+    if v0.n != 1 || v0.k != K_A { return }
+    let a: i64 = v0.ai
+    let r: i64 = a
+    if code == 0 {
+        if a == std.i64.MIN { fail serr("integer literal out of 32-bit range", line) }
+        if a < 0 { r = std.i64.wrapping_sub(0i64, a) }
+    } else if code == 1 {
+        r = if a < 0 { -1i64 } else if a > 0 { 1i64 } else { 0i64 }
+    } else {
+        let .Some(v1) = info.val[p.args[at + 1].to_u64()] else { return }
+        if v1.n != 1 || v1.k != K_A { return }
+        let b: i64 = v1.ai
+        if code == 24 { if b < a { r = b } }
+        else if code == 25 { if b > a { r = b } }
+        else if nu > 2 {
+            let .Some(v2) = info.val[p.args[at + 2].to_u64()] else { return }
+            if v2.n != 1 || v2.k != K_A { return }
+            if a < b { r = b }
+            if r > v2.ai { r = v2.ai }
+        }
+    }
+    info.val[dst] = .Some(vabs_i(r))
+}
+
+priv fn scan_stmt(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) fails { Error } {
+    if id.to_u64() >= p.stmts.len() { fail serr("invalid statement id", 0) }
+    let s: St = p.stmts[id.to_u64()]
+    let ln: u64 = s.line.to_u64()
+    if sc.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", ln) }
+    sc.depth += 1
+    if s.op == S_BLOCK {
+        let at: u64 = s.a.to_u64()
+        if at + s.n.to_u64() > p.list.len() { fail serr("invalid block slice", ln) }
+        for j in 0..s.n.to_u64() { scan_stmt(p, p.list[at + j], mut sc, mut info)? }
+    } else if s.op == S_STORE {
+        if s.ty != 0 && s.ty != TY_ABSTRACT && !ty_ok(s.ty) { fail serr("invalid local type", ln) }
+        let slot: u64 = s.a.to_u64()
+        if slot >= sc.slot_ty.len() { fail serr("local out of scope", ln) }
+        let cmark: u64 = sc.consts.len()
+        let smark: u64 = sc.slots.len()
+        let rty: u8 = scan_expr(p, s.b, mut sc, mut info)?
+        if rty == 0 { fail serr("cannot bind void expression", ln) }
+        if !sc.assigned[slot] { sc.slot_expr[slot] = s.b }
+        let sb: u64 = s.b.to_u64()
+        if s.ty == TY_ABSTRACT {
+            let cv: Option<V> = if info.val[sb] is .Some(v) && v.n == 1 && (is_abs(v.k) || is_int_k(v.k) || v.k == K_B) { .Some(v) } else { const_int_val(p, s.b, sc, info, 0) }
+            if cv is .Some(v) {
+                sc.slot_ty[slot] = ty_of(v.k, 1); sc.slot_const[slot] = .Some(v)
+                if is_int_k(v.k) { sc.slot_int[slot] = .Some(v) }
+                sc.consts.truncate(cmark); sc.slots.truncate(smark)
+            } else {
+                let mt: u8 = materialize_ty(rty)
+                if !ty_ok(mt) { fail serr("cannot infer concrete local type", ln) }
+                sc.slot_ty[slot] = mt
+            }
+        } else {
+            let st: u8 = if s.ty != 0 { s.ty } else { materialize_ty(rty) }
+            if !ty_ok(st) { fail serr("cannot infer concrete local type", ln) }
+            check_assign_ty(rty, st, sb, info, "declaration", ln)?
+            sc.slot_ty[slot] = st
+            if !sc.assigned[slot] && ty_n(st) == 1 && (ty_k(st) == K_I || ty_k(st) == K_U) {
+                if const_int_val(p, s.b, sc, info, 0) is .Some(iv) {
+                    if is_abs(iv.k) { check_abs_val(iv, ty_k(st), ln)? }
+                    sc.slot_int[slot] = .Some(if iv.k == ty_k(st) { iv } else { iv.to_kind(ty_k(st)) })
+                    for si in smark..sc.slots.len() { sc.slot_deps[slot].push(sc.slots[si]) }
+                    for ci in cmark..sc.consts.len() { sc.slot_cdeps[slot].push(sc.consts[ci]) }
+                    sc.slots.truncate(smark)
+                    sc.consts.truncate(cmark)
+                }
+            }
+        }
+    } else if s.op == S_ASSIGN {
+        if s.ty != 255 && s.ty.to_u64() >= BIN_SYM.len() { fail serr("unknown assignment operator", ln) }
+        let slot: u64 = s.a.to_u64()
+        if slot >= sc.slot_ty.len() || !ty_ok(sc.slot_ty[slot]) { fail serr("local out of scope", ln) }
+        let st: u8 = sc.slot_ty[slot]
+        if s.n > 0 { check_swizzle(s.c, s.n, ty_n(st), true, ln)? }
+        let rt: u8 = scan_expr(p, s.b, mut sc, mut info)?
+        if rt == 0 { fail serr("void or untyped expression in assignment", ln) }
+        let lk: u8 = ty_k(st)
+        let llanes: u8 = if s.n > 0 { s.n.to_u8() } else { ty_n(st) }
+        let op: u32 = s.ty.to_u32()
+        let sb: u64 = s.b.to_u64()
+        if s.ty == 255 {
+            check_assign_ty(rt, ty_of(lk, llanes), sb, info, "assignment", p.exprs[sb].line.to_u64())?
+        } else {
+            let rk: u8 = ty_k(rt)
+            let rlanes: u8 = ty_n(rt)
+            if op == B_SHL || op == B_SHR {
+                if lk != K_I && lk != K_U { fail serr("shift assignment requires an integer left operand", ln) }
+                if rk != K_I && rk != K_U && rk != K_A { fail serr("shift count must be an integer", ln) }
+                if rlanes != 1 && rlanes != llanes { fail serr("mismatched shift operand lanes", ln) }
+                if info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, K_U, p.exprs[sb].line.to_u64())? }
+            } else if op == B_AND || op == B_OR || op == B_XOR {
+                if lk != K_I && lk != K_U { fail serr("bitwise assignment requires an integer left operand", ln) }
+                check_compat_k(lk, rk, "assignment", ln)?
+                if rlanes != 1 && rlanes != llanes { fail serr("mismatched assignment operand lanes", ln) }
+                if info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, lk, p.exprs[sb].line.to_u64())? }
+            } else if op <= B_MOD {
+                if lk == K_B { fail serr("arithmetic assignment requires a numeric left operand", ln) }
+                check_compat_k(lk, rk, "assignment", ln)?
+                if rlanes != 1 && rlanes != llanes { fail serr("mismatched assignment operand lanes", ln) }
+                if info.val[sb] is .Some(av) && av.n == 1 && is_abs(av.k) { check_abs_val(av, lk, p.exprs[sb].line.to_u64())? }
+            } else {
+                fail serr("unknown assignment operator", ln)
+            }
+        }
+        if lk == K_I && op == B_ADD { sc.helpers = sc.helpers | H_IADD }
+        else if lk == K_I && op == B_SUB { sc.helpers = sc.helpers | H_ISUB }
+        else if lk == K_I && op == B_MUL { sc.helpers = sc.helpers | H_IMUL }
+        else if op == B_DIV && is_int_k(lk) { sc.helpers = sc.helpers | H_DIV }
+        else if op == B_MOD {
+            if is_int_k(lk) { sc.helpers = sc.helpers | H_IMOD } else { sc.helpers = sc.helpers | H_MOD }
+        }
+    } else if s.op == S_IF {
+        let ct: u8 = scan_expr(p, s.a, mut sc, mut info)?
+        if ct == 0 || ty_k(ct) != K_B || ty_n(ct) != 1 { fail serr("condition must be a scalar bool", ln) }
+        scan_stmt(p, s.b, mut sc, mut info)?
+        if s.c != NONE { scan_stmt(p, s.c, mut sc, mut info)? }
+    } else if s.op == S_LOOP {
+        sc.uses = sc.uses | U_LOOP
+        if s.a != NONE {
+            let ct: u8 = scan_expr(p, s.a, mut sc, mut info)?
+            if ct == 0 || ty_k(ct) != K_B || ty_n(ct) != 1 { fail serr("loop condition must be a scalar bool", ln) }
+        }
+        sc.loop_depth += 1
+        scan_stmt(p, s.b, mut sc, mut info)?
+        sc.loop_depth -= 1
+        if s.c != NONE { scan_stmt(p, s.c, mut sc, mut info)? }
+    } else if s.op == S_BREAK || s.op == S_CONTINUE {
+        if sc.loop_depth == 0 {
+            fail serr(if s.op == S_BREAK { "`break` outside loop" } else { "`continue` outside loop" }, ln)
+        }
+    } else if s.op == S_RETURN {
+        if s.a == NONE {
+            if sc.ret_ty != 0 { fail serr("missing return value in non-void function", ln) }
+        } else {
+            if sc.ret_ty == 0 { fail serr("void function cannot return a value", ln) }
+            let rty: u8 = scan_expr(p, s.a, mut sc, mut info)?
+            check_assign_ty(rty, sc.ret_ty, s.a.to_u64(), info, "return statement", p.exprs[s.a.to_u64()].line.to_u64())?
+        }
+    } else if s.op == S_EXPR {
+        let _ = scan_expr(p, s.a, mut sc, mut info)?
+    }
+    sc.depth -= 1
+}
+
+priv fn ctor_can_brace(p: Prog, e: Ex, info: MslInfo) -> bool {
+    let dn: u8 = ty_n(e.ty)
+    let dk: u8 = ty_k(e.ty)
+    if dn < 2 || e.n != dn.to_u32() { return false }
+    let at: u64 = e.a.to_u64()
+    for j in 0..e.n.to_u64() {
+        let aid: u64 = p.args[at + j].to_u64()
+        let aty: u8 = info.ty[aid]
+        if aty == 0 || ty_n(aty) != 1 { return false }
+        let ak: u8 = ty_k(aty)
+        if ak != dk && !is_abs(ak) { return false }
+    }
+    true
+}
+
+priv fn check_seq_expr(p: Prog, id: u32, uses: [u8], mut info: MslInfo, depth: u64) -> bool fails { Error } {
+    let idx: u64 = id.to_u64()
+    if info.val[idx] is .Some(_) { return false }
+    let e: Ex = p.exprs[idx]
+    let ln: u64 = e.line.to_u64()
+    if depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", ln) }
+    if e.op == E_SWZ || e.op == E_NEG || e.op == E_NOT || e.op == E_BNOT || e.op == E_BITCAST {
+        return check_seq_expr(p, e.a, uses, mut info, depth + 1)?
+    }
+    if e.op == E_AND || e.op == E_OR {
+        let ha: bool = check_seq_expr(p, e.a, uses, mut info, depth + 1)?
+        let hb: bool = check_seq_expr(p, e.b, uses, mut info, depth + 1)?
+        return ha || hb
+    }
+    if e.op == E_BIN {
+        let ha: bool = check_seq_expr(p, e.a, uses, mut info, depth + 1)?
+        let hb: bool = check_seq_expr(p, e.b, uses, mut info, depth + 1)?
+        if ha && hb { fail serr("unsequenced loop-budget calls in binary expression", ln) }
+        return ha || hb
+    }
+    if e.op == E_CALL || e.op == E_BUILTIN || e.op == E_CTOR {
+        let cnt: u64 = 0
+        for j in 0..e.n.to_u64() {
+            if check_seq_expr(p, p.args[e.a.to_u64() + j], uses, mut info, depth + 1)? { cnt += 1 }
+        }
+        if cnt >= 2 {
+            if e.op == E_CTOR && ctor_can_brace(p, e, info) {
+                info.seq_ctor[idx] = true
+            } else {
+                fail serr("unsequenced loop-budget calls in multi-argument expression", ln)
+            }
+        }
+        if e.op == E_CALL { return cnt > 0 || (uses[e.b.to_u64()] & U_LOOP) != 0 }
+        return cnt > 0
+    }
+    false
+}
+
+priv fn check_seq_stmt(p: Prog, id: u32, uses: [u8], mut info: MslInfo, depth: u64) fails { Error } {
+    if id == NONE || id.to_u64() >= p.stmts.len() { return }
+    let s: St = p.stmts[id.to_u64()]
+    if depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", s.line.to_u64()) }
+    if s.op == S_BLOCK {
+        for j in 0..s.n.to_u64() { check_seq_stmt(p, p.list[s.a.to_u64() + j], uses, mut info, depth + 1)? }
+    } else if s.op == S_STORE || s.op == S_ASSIGN {
+        let _ = check_seq_expr(p, s.b, uses, mut info, depth + 1)?
+    } else if s.op == S_IF {
+        let _ = check_seq_expr(p, s.a, uses, mut info, depth + 1)?
+        check_seq_stmt(p, s.b, uses, mut info, depth + 1)?
+        check_seq_stmt(p, s.c, uses, mut info, depth + 1)?
+    } else if s.op == S_LOOP {
+        if s.a != NONE { let _ = check_seq_expr(p, s.a, uses, mut info, depth + 1)? }
+        check_seq_stmt(p, s.b, uses, mut info, depth + 1)?
+        check_seq_stmt(p, s.c, uses, mut info, depth + 1)?
+    } else if (s.op == S_RETURN && s.a != NONE) || s.op == S_EXPR {
+        let _ = check_seq_expr(p, s.a, uses, mut info, depth + 1)?
+    }
+}
+
+priv fn push_float(mut out: str, x: f64, line: u64) fails { Error } {
+    if !std.f64.is_finite(x) { fail serr("non-finite float literal in MSL output", line) }
+    let f: f32 = x.to_f32()
+    if !std.f32.is_finite(f) { fail serr("float literal overflows f32 in MSL output", line) }
+    if std.f32.to_bits(f) == 0x80000000u32 { out.push("(-0.0f)"); return }
+    let buf: str = ""
+    std.text.push_f64_shortest(mut buf, f.to_f64())
+    if !buf.contains(".") && !buf.contains("e") && !buf.contains("E") { buf.push(".0") }
+    if buf.len() > 0 && buf.byte(0) == '-' { out.push("(${buf}f)") } else { out.push("${buf}f") }
+}
+
+priv fn push_i32(mut out: str, x: i32) {
+    if x == std.i32.MIN { out.push("(-2147483647 - 1)") } else if x < 0 { out.push("($x)") } else { out.push_i64(x.to_i64()) }
+}
+
+/// Emits a scalar `AbstractInt`/`AbstractFloat` concretized to `want_k` (defaulting to
+/// `i32`/`f32` when `K_NONE`). Fails closed on out-of-range `AbstractInt` or non-finite float.
+priv fn push_abs_val(mut out: str, v: V, want_k: u8, explicit: bool, line: u64) fails { Error } {
+    if v.k == K_AF {
+        if !std.f64.is_finite(v.af) { fail serr("non-finite float literal in MSL output", line) }
+        if explicit && want_k == K_I { push_i32(mut out, v.to_kind(K_I).u0.to_i32()); return }
+        if explicit && want_k == K_U { out.push_u64(v.to_kind(K_U).u0.to_u64()); out.push("u"); return }
+        if explicit && want_k == K_B { out.push(if v.af != 0.0 { "true" } else { "false" }); return }
+        if want_k <= K_B && want_k != K_F { fail serr("float literal cannot convert to integer or bool", line) }
+        push_float(mut out, v.af, line)?
+        return
+    }
+    let tk: u8 = if want_k <= K_B { want_k } else { K_I }
+    if tk == K_F { push_float(mut out, v.ai.to_f32().to_f64(), line)? }
+    else if tk == K_B {
+        if !explicit { fail serr("integer literal cannot convert to bool", line) }
+        out.push(if v.ai != 0 { "true" } else { "false" })
+    } else if tk == K_U {
+        if v.ai < 0 || v.ai > 4294967295 { fail serr("integer literal out of u32 range", line) }
+        out.push_u64(v.ai.to_u64()); out.push("u")
+    } else {
+        if v.ai < -2147483648 || v.ai > 2147483647 { fail serr("integer literal out of i32 range", line) }
+        if v.ai == -2147483648 { out.push("(-2147483647 - 1)") } else { push_i32(mut out, v.ai.to_i32()) }
+    }
+}
+
+priv fn check_abs_val_ex(v: V, want_k: u8, explicit: bool, line: u64) fails { Error } {
+    let tmp: str = ""
+    push_abs_val(mut tmp, v, want_k, explicit, line)?
+}
+
+priv fn check_abs_val(v: V, want_k: u8, line: u64) fails { Error } {
+    check_abs_val_ex(v, want_k, false, line)?
+}
+
+priv fn push_val(mut out: str, v: V, line: u64) fails { Error } {
+    if v.n == 1 {
+        if is_abs(v.k) { push_abs_val(mut out, v, K_NONE, false, line)? }
+        else if v.k == K_F { push_float(mut out, v.f0.to_f64(), line)? }
+        else if v.k == K_I { push_i32(mut out, v.u0.to_i32()) }
+        else if v.k == K_U { out.push_u64(v.u0.to_u64()); out.push("u") }
+        else { out.push(if v.u0 != 0 { "true" } else { "false" }) }
+        return
+    }
+    if v.k > K_B { fail serr("unsupported abstract vector constant", line) }
+    out.push("${msl_ty(ty_of(v.k, v.n))}(")
+    for li in 0..v.n.to_u64() {
+        if li > 0 { out.push(", ") }
+        let i: u8 = li.to_u8()
+        if v.k == K_F { push_float(mut out, v.f(i).to_f64(), line)? } else if v.k == K_I { push_i32(mut out, v.u(i).to_i32()) } else if v.k == K_U { out.push_u64(v.u(i).to_u64()); out.push("u") } else { out.push(if v.u(i) != 0 { "true" } else { "false" }) }
+    }
+    out.push(")")
+}
+
+priv fn push_swz(mut out: str, mask: u32, lanes: u32) {
+    out.push(".")
+    for i in 0..lanes.to_u64() { out.push(SWZ_CH[((mask >> (i.to_u32() * 2)) & 3).to_u64()]) }
+}
+
+priv fn push_shift_rhs(p: Prog, id: u32, mut em: MslEmit) fails { Error } {
+    let tb: u8 = em.info.ty[id.to_u64()]
+    let rk: u8 = if tb != 0 && ty_k(tb) == K_I { K_I } else { K_U }
+    em.out.push("("); emit_expr(p, id, false, rk, mut em)?; em.out.push(if rk == K_I { " & 31)" } else { " & 31u)" })
+}
+
+priv fn push_shift_rhs_u(p: Prog, id: u32, mut em: MslEmit) fails { Error } {
+    let tb: u8 = em.info.ty[id.to_u64()]
+    if tb != 0 && ty_k(tb) == K_I {
+        em.out.push("(${cast_pfx(K_U, ty_n(tb))}("); emit_expr(p, id, true, K_I, mut em)?; em.out.push(") & 31u)")
+    } else {
+        em.out.push("("); emit_expr(p, id, false, K_U, mut em)?; em.out.push(" & 31u)")
+    }
+}
+
+priv fn emit_expr(p: Prog, id: u32, top: bool, want_k: u8, mut em: MslEmit) fails { Error } {
+    let idx: u64 = id.to_u64()
+    let e: Ex = p.exprs[idx]
+    let ln: u64 = e.line.to_u64()
+    if em.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", ln) }
+    em.depth += 1
+    if em.info.val[idx] is .Some(v) {
+        if v.n == 1 && is_abs(v.k) { push_abs_val(mut em.out, v, want_k, false, ln)? }
+        else { push_val(mut em.out, v, ln)? }
+        em.depth -= 1
+        return
+    }
+    if e.op == E_LIT { push_val(mut em.out, e.lit, ln)? }
+    else if e.op == E_LOCAL { em.out.push("v${e.a}") }
+    else if e.op == E_CONST { em.out.push("_c${e.a}") }
+    else if e.op == E_FRAME { em.out.push("_f.${FRAME_FIELDS[e.a.to_u64()]}") }
+    else if e.op == E_PARAM {
+        let ty: u8 = p.fields[e.a.to_u64()].ty
+        if ty_n(ty) == 3 { em.out.push("${msl_ty(ty)}(_p.f_${e.a})") } else { em.out.push("_p.f_${e.a}") }
+    } else if e.op == E_SWZ { emit_expr(p, e.a, false, K_NONE, mut em)?; push_swz(mut em.out, e.b, e.n) }
+    else if e.op == E_AND || e.op == E_OR {
+        let sym: str = if e.op == E_AND { "&&" } else { "||" }
+        if !top { em.out.push("(") }
+        emit_expr(p, e.a, false, K_B, mut em)?; em.out.push(" $sym "); emit_expr(p, e.b, false, K_B, mut em)?
+        if !top { em.out.push(")") }
+    } else if e.op == E_BIN {
+        let ta: u8 = em.info.ty[e.a.to_u64()]
+        let tb: u8 = em.info.ty[e.b.to_u64()]
+        if e.c == B_SHL || e.c == B_SHR {
+            let ka: u8 = if ta != 0 { ty_k(ta) } else { K_A }
+            if ka == K_A { fail serr("shift of abstract integer requires a constant count", ln) }
+            if e.c == B_SHL && ka == K_I {
+                let ln_cnt: u8 = if ta != 0 { ty_n(ta) } else { 1 }
+                let it: str = cast_pfx(K_I, ln_cnt)
+                let ut: str = cast_pfx(K_U, ln_cnt)
+                let is_swz: bool = ln_cnt > 1 && p.exprs[e.a.to_u64()].op == E_SWZ
+                em.out.push("as_type<$it>(as_type<$ut>(")
+                if is_swz { em.out.push("$it(") }
+                emit_expr(p, e.a, true, K_I, mut em)?
+                if is_swz { em.out.push(")") }
+                em.out.push(") << "); push_shift_rhs_u(p, e.b, mut em)?; em.out.push(")")
+            } else {
+                if !top { em.out.push("(") }
+                emit_expr(p, e.a, false, ka, mut em)?; em.out.push(" ${BIN_SYM[e.c.to_u64()]} "); push_shift_rhs(p, e.b, mut em)?
+                if !top { em.out.push(")") }
+            }
+        } else {
+            let ka: u8 = ty_k(ta)
+            let kb: u8 = ty_k(tb)
+            let ku: u8 = unify_kind(ka, kb)
+            if is_abs(ku) { fail serr("unresolved abstract binary expression", ln) }
+            let nm: u8 = if ty_n(ta) > ty_n(tb) { ty_n(ta) } else { ty_n(tb) }
+            let ek: u8 = ku
+            if e.c == B_DIV && (ek == K_I || ek == K_U) {
+                em.out.push("_s_div("); emit_expr(p, e.a, true, ek, mut em)?; em.out.push(", "); emit_expr(p, e.b, true, ek, mut em)?; em.out.push(")")
+            } else if e.c == B_MOD {
+                em.out.push("_s_mod("); emit_expr(p, e.a, true, ek, mut em)?; em.out.push(", "); emit_expr(p, e.b, true, ek, mut em)?; em.out.push(")")
+            } else if ek == K_I && (e.c == B_ADD || e.c == B_SUB || e.c == B_MUL) {
+                let fnm: str = if e.c == B_ADD { "_s_add" } else if e.c == B_SUB { "_s_sub" } else { "_s_mul" }
+                em.out.push("$fnm("); emit_expr(p, e.a, true, ek, mut em)?; em.out.push(", "); emit_expr(p, e.b, true, ek, mut em)?; em.out.push(")")
+            } else if ek == K_B && (e.c == B_AND || e.c == B_OR) && nm == 1 {
+                em.out.push("bool(int("); emit_expr(p, e.a, true, K_B, mut em)?; em.out.push(") ${BIN_SYM[e.c.to_u64()]} int("); emit_expr(p, e.b, true, K_B, mut em)?; em.out.push("))")
+            } else {
+                if !top { em.out.push("(") }
+                emit_expr(p, e.a, false, ek, mut em)?; em.out.push(" ${BIN_SYM[e.c.to_u64()]} "); emit_expr(p, e.b, false, ek, mut em)?
+                if !top { em.out.push(")") }
+            }
+        }
+    } else if e.op == E_NEG || e.op == E_NOT || e.op == E_BNOT {
+        if e.op == E_BNOT {
+            let ka: u8 = ty_k(em.info.ty[e.a.to_u64()])
+            if is_abs(ka) { fail serr("unresolved abstract bitwise-not operand", ln) }
+            em.out.push("(~")
+            emit_expr(p, e.a, false, ka, mut em)?; em.out.push(")")
+        } else if e.op == E_NEG {
+            let ka: u8 = ty_k(em.info.ty[e.a.to_u64()])
+            if is_abs(ka) { fail serr("unresolved abstract unary-minus operand", ln) }
+            if ka == K_I {
+                em.out.push("_s_neg("); emit_expr(p, e.a, true, K_I, mut em)?; em.out.push(")")
+            } else {
+                em.out.push("(-"); emit_expr(p, e.a, false, want_k, mut em)?; em.out.push(")")
+            }
+        } else {
+            em.out.push("(!"); emit_expr(p, e.a, false, K_B, mut em)?; em.out.push(")")
+        }
+    } else if e.op == E_BITCAST {
+        let ta: u8 = em.info.ty[e.a.to_u64()]
+        let is_swz: bool = ta != 0 && ty_n(ta) > 1 && p.exprs[e.a.to_u64()].op == E_SWZ
+        em.out.push("as_type<${msl_ty(e.ty)}>(")
+        if is_swz { em.out.push("${msl_ty(ta)}(") }
+        emit_expr(p, e.a, true, K_NONE, mut em)?
+        if is_swz { em.out.push(")") }
+        em.out.push(")")
+    } else if e.op == E_CTOR {
+        if e.n == 0 { em.out.push(zero_val(e.ty)); em.depth -= 1; return }
+        let ck: u8 = ty_k(e.ty)
+        let at: u64 = e.a.to_u64()
+        let f2i: str = if ck == K_I { "_s_i32(" } else { "_s_u32(" }
+        if ty_n(e.ty) == 1 && e.n == 1 && em.info.val[p.args[at].to_u64()] is .Some(v) && v.n == 1 && is_abs(v.k) {
+            push_abs_val(mut em.out, v, ck, true, ln)?; em.depth -= 1; return
+        }
+        if e.n == 1 && needs_f2i(p.args[at].to_u64(), ck, em.info) && ty_n(em.info.ty[p.args[at].to_u64()]) == ty_n(e.ty) {
+            em.out.push(f2i); emit_expr(p, p.args[at], true, K_F, mut em)?; em.out.push(")"); em.depth -= 1; return
+        }
+        let brace: bool = em.info.seq_ctor[idx]
+        em.out.push("${msl_ty(e.ty)}")
+        em.out.push(if brace { "{" } else { "(" })
+        for j in 0..e.n.to_u64() {
+            if j > 0 { em.out.push(", ") }
+            let aid: u32 = p.args[at + j]
+            let aidx: u64 = aid.to_u64()
+            if em.info.val[aidx] is .Some(v) && v.n == 1 && is_abs(v.k) {
+                push_abs_val(mut em.out, v, ck, e.n == 1, ln)?
+            } else if needs_f2i(aidx, ck, em.info) {
+                em.out.push(f2i); emit_expr(p, aid, true, K_F, mut em)?; em.out.push(")")
+            } else {
+                emit_expr(p, aid, true, K_NONE, mut em)?
+            }
+        }
+        em.out.push(if brace { "}" } else { ")" })
+    } else if e.op == E_CALL {
+        let fi: u64 = e.b.to_u64()
+        em.out.push("_sf_$fi(")
+        for j in 0..e.n.to_u64() { if j > 0 { em.out.push(", ") }; emit_expr(p, p.args[e.a.to_u64() + j], true, ty_k(p.funcs[fi].ptys[j]), mut em)? }
+        push_uses(mut em.out, em.uses[fi], e.n == 0, false)
+        em.out.push(")")
+    } else if e.op == E_BUILTIN {
+        let at: u64 = e.a.to_u64()
+        let nu: u64 = e.n.to_u64()
+        let t0: u8 = if nu > 0 { em.info.ty[p.args[at].to_u64()] } else { 0 }
+        let t1: u8 = if nu > 1 { em.info.ty[p.args[at + 1].to_u64()] } else { 0 }
+        let t2: u8 = if nu > 2 { em.info.ty[p.args[at + 2].to_u64()] } else { 0 }
+        let (ak, _) = builtin_sig(e.b, t0, t1, t2, ln)?
+        if is_abs(ak) { fail serr("unresolved abstract builtin expression", ln) }
+        let ek: u8 = ak
+        if e.b == 38 || e.b == 39 {
+            let k: str = if e.b == 38 { "57.29577951308232f" } else { "0.017453292519943295f" }
+            em.out.push("(("); emit_expr(p, p.args[at], true, K_F, mut em)?; em.out.push(") * $k)")
+        } else {
+            let nm: str = if e.b == 33 && (ek == K_I || ek == K_U) { "_s_dot" } else {
+                match e.b { 1 => "_s_sign", 4 => "rint", 8 => "rsqrt", 31 => "_s_len", 32 => "_s_dist", 43 => "popcount", 44 => "reverse_bits", 45 => "_s_flb", 46 => "faceforward", _ => BUILTIN_NAMES[e.b.to_u64()] }
+            }
+            em.out.push("$nm(")
+            for j in 0..nu {
+                if j > 0 { em.out.push(", ") }
+                let jk: u8 = if e.b == 42 && j == 2 { K_B } else { ek }
+                emit_expr(p, p.args[at + j], true, jk, mut em)?
+            }
+            em.out.push(")")
+        }
+    }
+    em.depth -= 1
+}
+
+priv fn emit_assign(p: Prog, s: St, mut em: MslEmit) fails { Error } {
+    let lhs: str = "v${s.a}"
+    if s.n > 0 { push_swz(mut lhs, s.c, s.n) }
+    let st: u8 = em.slot_ty[s.a.to_u64()]
+    let lk: u8 = ty_k(st)
+    let op: u32 = s.ty.to_u32()
+    if s.ty == 255 { em.out.push("$lhs = "); emit_expr(p, s.b, true, lk, mut em)? }
+    else if op == B_SHL && lk == K_I {
+        let ln_cnt: u8 = if s.n > 0 { s.n.to_u8() } else { ty_n(st) }
+        let it: str = cast_pfx(K_I, ln_cnt)
+        let ut: str = cast_pfx(K_U, ln_cnt)
+        em.out.push("$lhs = as_type<$it>(as_type<$ut>(")
+        if s.n > 1 { em.out.push("$it($lhs)") } else { em.out.push(lhs) }
+        em.out.push(") << "); push_shift_rhs_u(p, s.b, mut em)?; em.out.push(")")
+    } else if op == B_SHL || op == B_SHR { em.out.push("$lhs ${BIN_SYM[op.to_u64()]}= "); push_shift_rhs(p, s.b, mut em)? }
+    else if lk == K_I && (op == B_ADD || op == B_SUB || op == B_MUL) {
+        let fnm: str = if op == B_ADD { "_s_add" } else if op == B_SUB { "_s_sub" } else { "_s_mul" }
+        em.out.push("$lhs = $fnm($lhs, "); emit_expr(p, s.b, true, lk, mut em)?; em.out.push(")")
+    } else if op == B_DIV && (lk == K_I || lk == K_U) { em.out.push("$lhs = _s_div($lhs, "); emit_expr(p, s.b, true, lk, mut em)?; em.out.push(")") }
+    else if op == B_MOD { em.out.push("$lhs = _s_mod($lhs, "); emit_expr(p, s.b, true, lk, mut em)?; em.out.push(")") }
+    else { em.out.push("$lhs ${BIN_SYM[op.to_u64()]}= "); emit_expr(p, s.b, true, lk, mut em)? }
+}
+
+priv fn emit_expr_stmt(p: Prog, id: u32, mut em: MslEmit) fails { Error } {
+    if em.info.ty[id.to_u64()] != 0 {
+        em.out.push("(void)("); emit_expr(p, id, true, K_NONE, mut em)?; em.out.push(")")
+    } else {
+        emit_expr(p, id, true, K_NONE, mut em)?
+    }
+}
+
+priv fn emit_stmt(p: Prog, id: u32, mut em: MslEmit) fails { Error } {
+    let s: St = p.stmts[id.to_u64()]
+    if em.depth >= MAX_MSL_DEPTH { fail serr("MSL nesting limit exceeded", s.line.to_u64()) }
+    em.depth += 1
+    if s.op == S_BLOCK {
+        em.out.push("{\n")
+        for j in 0..s.n.to_u64() { emit_stmt(p, p.list[s.a.to_u64() + j], mut em)? }
+        em.out.push("}\n")
+    } else if s.op == S_STORE {
+        let slot: u64 = s.a.to_u64()
+        if (s.ty == TY_ABSTRACT && em.slot_const[slot] is .Some(_)) || (slot < em.slot_skip.len() && em.slot_skip[slot]) {
+            em.depth -= 1
+            return
+        }
+        let st: u8 = em.slot_ty[slot]
+        let ty: str = if st != 0 && ty_ok(st) { msl_ty(st) } else { "auto" }
+        let wk: u8 = if st != 0 && ty_ok(st) { ty_k(st) } else { K_NONE }
+        em.out.push("  $ty v${s.a} = "); emit_expr(p, s.b, true, wk, mut em)?; em.out.push(";\n")
+        if slot >= em.slot_used.len() || !em.slot_used[slot] { em.out.push("  (void)v${s.a};\n") }
+    } else if s.op == S_ASSIGN { em.out.push("  "); emit_assign(p, s, mut em)?; em.out.push(";\n") }
+    else if s.op == S_IF {
+        em.out.push("  if ("); emit_expr(p, s.a, true, K_B, mut em)?; em.out.push(") ")
+        emit_stmt(p, s.b, mut em)?
+        if s.c != NONE { em.out.push("  else "); emit_stmt(p, s.c, mut em)? }
+    } else if s.op == S_LOOP {
+        em.out.push("  for (; ")
+        if s.a != NONE { emit_expr(p, s.a, true, K_B, mut em)? }
+        em.out.push("; ")
+        if s.c != NONE {
+            let u: St = p.stmts[s.c.to_u64()]
+            if u.op == S_ASSIGN { emit_assign(p, u, mut em)? }
+            else if u.op == S_EXPR { emit_expr_stmt(p, u.a, mut em)? }
+            else { fail serr("unsupported loop update", u.line.to_u64()) }
+        }
+        em.out.push(") {\n  if (_b >= ${GPU_LOOP_BUDGET}u) { break; }\n  _b++;\n")
+        let body: St = p.stmts[s.b.to_u64()]
+        if body.op == S_BLOCK { for j in 0..body.n.to_u64() { emit_stmt(p, p.list[body.a.to_u64() + j], mut em)? } }
+        else { emit_stmt(p, s.b, mut em)? }
+        em.out.push("  }\n")
+    } else if s.op == S_RETURN {
+        if s.a == NONE { em.out.push("  return;\n") } else { em.out.push("  return "); emit_expr(p, s.a, true, em.ret_k, mut em)?; em.out.push(";\n") }
+    } else if s.op == S_BREAK { em.out.push("  break;\n") }
+    else if s.op == S_CONTINUE { em.out.push("  continue;\n") }
+    else if s.op == S_EXPR { em.out.push("  "); emit_expr_stmt(p, s.a, mut em)?; em.out.push(";\n") }
+    em.depth -= 1
+}

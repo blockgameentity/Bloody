@@ -1,0 +1,412 @@
+/// Shared, `@derive(bind.Pack)` per-definition unit input schema (`UnitInput`, including its
+/// `RtMode`, `UnitRtDecl`, `ClmulUnitPlan`, and indirect `UnitSym` field types) and BIR
+/// unit-module builders consumed by `prove`, `link`, `query`, `emit`, and `llvm`.
+///
+/// LLVM-specific symbol builders, `RtInput` / `ConstUnitInput`, `EmitSyms` construction, and
+/// `verify_unit_input` stay in `compiler/llvm/llvm_unit_input.blood` (`EmitSyms` itself lives in
+/// `compiler/llvm/llvm_unit_rt.blood`).
+namespace compiler;
+
+@derive(bind.Pack, Copy)
+pub enum RtMode {
+    Program, Library, HostExport, Shared,
+    /// Hidden Program symbols and process exits, but dlopen-safe TLS.
+    Resident
+}
+
+/// What a `UnitRtDecl` row declares, stated directly by the `RT_SIGS` shape that built it.
+@derive(bind.Pack, Copy, Eq)
+pub enum UnitRtKind { NamedType, RuntimeFn, ExternalGlobal }
+
+/// One runtime declaration row produced from [[RT_SIGS]] ([[runtime_decls]]).
+/// `type_deps` lists the `%`-prefixed [[UnitRtKind.NamedType]] symbols directly
+/// referenced by `line` (empty when a TLS global lowers to an accessor function).
+@derive(bind.Pack)
+pub struct UnitRtDecl { pub sym: str, pub line: str, pub kind: UnitRtKind, pub type_deps: Vec<str> = [] }
+
+/// How a unit participates in shard- or unit-level `PCLMULQDQ` twin emission.
+@derive(bind.Pack, Copy)
+pub enum ClmulSelfMode {
+    /// Standalone unit emission: discover eligible local attached-leaf twins and specialize if
+    /// this unit loops on `clmul` or a twin callee.
+    Auto,
+    /// Shard-planned primary unit: skip redundant local leaf discovery and specialize only on
+    /// `clmul` or callees listed in `twin_callees` / `emit_leaf_twins`.
+    Planned,
+    /// Shard-planned helper unit: emit `.pclmul` and `.sw` twins beside the primary body unless
+    /// this unit itself qualifies as a specialized loop.
+    EmitTwins,
+    /// Disable loop specialization and twin emission (e.g. `-O0`, `-Os`, `-Oz`, or a `clmul`-free
+    /// shard).
+    Disabled,
+}
+
+/// Shard-supplied `PCLMULQDQ` twin plan for one unit emitted on an x86-64 probe target.
+@derive(bind.Pack)
+pub struct ClmulUnitPlan {
+    pub self_mode: ClmulSelfMode = .Auto
+    pub twin_callees: Vec<u32> = []
+    pub emit_leaf_twins: Vec<u32> = []
+}
+
+@derive(bind.Pack)
+pub struct UnitSym { priv raw: str }
+
+priv const SYM_HEAD_LO: u64 = 105621835743232u64
+priv const SYM_HEAD_HI: u64 = 576460745995190270u64
+priv const SYM_BODY_LO: u64 = 288054523010744320u64
+priv const SYM_BODY_HI: u64 = 576460745995190270u64
+priv const UNAME_LO: u64 = 287984085547089920u64
+priv const UNAME_HI: u64 = 576460745995190270u64
+
+pub fn unit_sym_ok(raw: str) -> bool {
+    let n = raw.len()
+    if n <= 1u64 || raw.byte(0) != '@' { return false }
+    let u1 = raw.byte(1).to_u64()
+    let head_ok = if u1 < 64u64 { ((SYM_HEAD_LO >> u1) & 1u64) != 0u64 }
+        else if u1 < 128u64 { ((SYM_HEAD_HI >> (u1 & 63u64)) & 1u64) != 0u64 }
+        else { false }
+    if !head_ok { return false }
+    for i in 2..n {
+        let u = raw.byte(i).to_u64()
+        let ok = if u < 64u64 { ((SYM_BODY_LO >> u) & 1u64) != 0u64 }
+            else if u < 128u64 { ((SYM_BODY_HI >> (u & 63u64)) & 1u64) != 0u64 }
+            else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn unit_sym(raw: str) -> UnitSym fails { BodyGap } { unit_sym_owned(raw.clone())? }
+
+/// `unit_sym` for a freshly built symbol: validates and keeps `raw` without copying it.
+priv fn unit_sym_owned(move raw: str) -> UnitSym fails { BodyGap } {
+    if !unit_sym_ok(raw) { fail BodyGap { reason: "invalid LLVM symbol: $raw" } }
+    UnitSym { raw }
+}
+
+pub fn unit_sym_text(s: UnitSym) -> str { s.raw.clone() }
+
+pub fn unit_name_ok(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    for i in 0..n {
+        let u = name.byte(i).to_u64()
+        let ok = if u < 64u64 { ((UNAME_LO >> u) & 1u64) != 0u64 }
+            else if u < 128u64 { ((UNAME_HI >> (u & 63u64)) & 1u64) != 0u64 }
+            else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(bind.Pack)
+pub struct UnitFnSyms {
+    fn_sym: UnitSym, unit_name: str, closure_thunk_sym: UnitSym, closure_dispose_sym: UnitSym,
+    cbenc_sym: UnitSym, blame_sym: UnitSym, fail_exit_sym: Option<UnitSym>,
+}
+
+/// `clean_buf_params` bit `k`: the callee never leaves a static `.rodata` block in its `ParamInout`
+/// parameter `k` (`buf_clean_param_mask`), so a caller's proved root passed there stays proved.
+///
+/// `body_nocapture`: the callee's own body lets no pointer it was handed outlive the call
+/// (`body_nocapture`), so a `ByPlace` borrow at any of its parameters ends with the call,
+/// `home_function` may hold the slot's storage across it, and `body_captures_pointers` treats a
+/// direct call to its stub as non-capturing (matching `callee_effects`). False where the body was
+/// not at hand — a caller then captures every borrow, which is what a body that stores the pointer
+/// needs.
+///
+/// `cold`: the callee is `@cold` (`CalleeAbi.cold`), so its declaration here says `cold`.
+/// `memory` and `willreturn`: the callee's sound effect summary (`CalleeAbi.memory` /
+/// `CalleeAbi.willreturn`), so its declaration states the attributes its body proved and a caller's
+/// `call_memory_class` / `fn_returns_in` reads the same proof instead of an unknown `Impure`.
+/// `with_capacity_empty`: the callee takes one `u64` capacity and returns a freshly allocated,
+/// uniquely owned empty `buf<T>` (or single-field wrapper struct) with capacity `>= arg0`
+/// (`body_is_with_capacity_empty_in`).
+/// `switch_arm_inline`: the callee is a small, non-looping, non-recursive, non-`@cold`,
+/// non-`@inline(never)`, non-`@target_feature` helper (`body_switch_arm_inline`) eligible for
+/// call-site `alwaysinline` inside arms of a large `Switch` (`>= SWITCH_COLD_ARMS_MIN` cases).
+@derive(bind.Pack)
+pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
+@derive(bind.Pack)
+pub struct UnitBakedBuf { fields: Vec<u64>, len: u64 }
+/// A function shard has no constant pool. Only a successfully packed array or struct
+/// can supply its staging base; a deferred trap zeroes even unrelated globals.
+@derive(bind.Pack, Copy)
+pub enum ConstBacking { Unknown, ZeroedTrap, BakedArray { len: u32 }, BakedStruct }
+
+@derive(bind.Pack)
+pub struct UnitConstRef {
+    def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str>, baked_bufs: Vec<UnitBakedBuf>,
+    static_scalar: Option<u64> = Option<u64>.None, backing: ConstBacking = ConstBacking.Unknown,
+}
+@derive(bind.Pack, Copy)
+pub struct UnitService { slot: u32, target: u32 }
+/// `linear` is the nominal's own `linear` mark. The unit's ownership check counts a linear value
+/// as the plan did (`blood.prove.owns_or_linear`), so a unit that lost the mark would be checked
+/// against a different count than its trailer was written under.
+@derive(bind.Pack)
+pub struct UnitStructDef { def: u32, hash: LayoutHash, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, interior_mut: bool = false, copy: bool = false, label: str = "" }
+@derive(bind.Pack)
+pub struct UnitEnumDef { def: u32, hash: Option<LayoutHash>, group: Vec<u32>, variants: Vec<BirVariantDef>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false, label: str = "" }
+@derive(bind.Pack)
+pub struct UnitLeaf { sym: str, function: BirFunction, source: Option<UnitSource> = Option<UnitSource>.None, decl_attrs: str = "" }
+/// Host-direct `BirOp.QuoteDef` ref mapping a unit-local def slot to its quoted lineage.
+@derive(bind.Pack, Copy)
+pub struct UnitQuote { pub def: u32, pub lin: BirLineage }
+/// `never_static_params` bit `k`: every caller passes `function`'s `ParamInout` parameter `k` a
+/// root it proved never holds a static `.rodata` block, so writes through it skip copy-on-write.
+@derive(bind.Pack)
+pub struct UnitInput {
+    debug_labels: Vec<(u32, str)> = [],
+    target: str, self_sym: UnitFnSyms, function: BirFunction, steps: StepCount,
+    located: bool, unchecked_bounds: bool, recoverable_handles: bool,
+    types: Vec<BirTypeNode>, structs: Vec<UnitStructDef>, enums: Vec<UnitEnumDef>,
+    callees: Vec<UnitCallee>, runtime: Vec<BirName>,
+    services: Vec<UnitService>, consts: Vec<UnitConstRef>, rt_decls: Vec<UnitRtDecl>,
+    leaves: Vec<UnitLeaf>, never_static_params: u64 = 0,
+    /// The frozen `CalleeAbi` declaration attributes for this unit's own definition
+    /// (`render_effect_attrs`), empty when the proof is unavailable or the unit is step-counted.
+    /// Every caller's declaration and a shard hoisting this definition from `shard_fn_decl` state
+    /// the same bytes.
+    decl_attrs: str = "",
+    /// The program links an Objective-C unwinder, so every frame needs a CFI row.
+    apple_objc: bool = false,
+    simd_isa: SimdIsa = SimdIsa.Generic,
+    locate: LocateMode = LocateMode.Off,
+    source: Option<UnitSource> = Option<UnitSource>.None,
+    /// How the program links its runtime: where `@__blood_rt_root`/`@__blood_rt_tls` live and who sees them.
+    rt_mode: RtMode = RtMode.Program,
+    /// Target CPU and features stamped onto `attributes #0` for ThinLTO bitcode parity.
+    target_attrs: TargetCpuAttrs = TargetCpuAttrs {},
+    /// Whether this unit or any reachable callee touches the arena cone. True is the conservative
+    /// default so a hand-built input keeps the full `@export` frame unless the plan proved it lean.
+    uses_arena_cone: bool = true,
+    /// Whether this unit or any reachable callee touches the export frame cone.
+    uses_frame_cone: bool = true,
+    /// Whether this unit holds a heap budget and was proved outside the closed-bundle `alloc_cone`
+    /// (zero reachable heap charges across shards). False is the conservative default so a
+    /// hand-built input or unbudgeted unit never elides a heap deadline without a cross-shard proof.
+    elide_heap_deadline: bool = false,
+    /// A comptime library (`emit_lib`): contract markers charge a step instead of suspending the
+    /// countdown, so an early return inside a contract never leaves the caller unlimited.
+    monotonic_contracts: bool = false,
+    /// Direct call sites to this unit's own function inside its owning shard when the shard owns
+    /// every caller (emitted `internal`, non-exported, non-address-taken); `0` otherwise.
+    internal_call_sites: u64 = 0u64,
+    /// Active sanitizer for this unit. `Address` and `Thread` stamp `sanitize_address` /
+    /// `sanitize_thread` and `"frame-pointer"="all"` onto `attributes #0`; `None` and `Undefined`
+    /// leave Blood IR byte-identical.
+    sanitizer: Sanitizer = Sanitizer.None,
+    /// Whether the backend compiles this unit with optimization enabled; reflected in
+    /// DWARF (`DICompileUnit.isOptimized` and `DISPFlagOptimized`).
+    optimized: bool = true,
+    /// Whether `structs` and `enums` carry verified structural `LayoutHash` digests matching
+    /// `compute_nominal_layouts` (set only by `blood.link.direct_unit_input_with_leaf_pool`).
+    pub nominal_hashes_verified: bool = false,
+    /// Quoted-definition lineages keyed by unit-local def slot for host-direct `BirOp.QuoteDef`.
+    pub quotes: Vec<UnitQuote> = [],
+    /// Optional shard-level `PCLMULQDQ` twin plan for x86-64 probe targets.
+    pub clmul: ClmulUnitPlan = ClmulUnitPlan {},
+}
+pub fn unit_locate_mode(input: UnitInput) -> LocateMode {
+    match input.locate { LocateMode.Off => if input.located { LocateMode.Lines } else { LocateMode.Off }, m => m }
+}
+
+pub fn callee_stub_fn(c: UnitCallee) -> BirFunction {
+    let np = c.params.len()
+    let params: Vec<BirParam> = Vec.with_capacity(np)
+    for pi in 0..np { params.push(BirParam { name: "", slot: 0, ty: c.params[pi].ty, convention: c.params[pi].convention }) }
+    let blocks: Vec<BirBlock> = if c.caller_site {
+        [BirBlock { id: 0, label: "", insts: [], term: BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, origin: Option.None }, loop_origin: Option.None }]
+    } else { Vec.new() }
+    BirFunction { counted: Option.None, def: c.def, always_inline: false, cold: c.cold, budget: Option.None, overflow: Option.None, params, return_type: c.return_type, slots: Vec.new(), reg_types: Vec.new(), blocks, uses_arena: false, fails: c.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new() }
+}
+
+/// First core signature mismatch between a `UnitCallee` record and a `BirFunction` body.
+///
+/// Covers `def`, `return_type`, parameter count, parameter types and conventions, and `fails`
+/// presence and `def` id. Callers that also require full `fails` enum-shape equality,
+/// `caller_site`, or `cold` check those separately.
+@derive(Copy, Eq)
+pub enum UnitCallee.SignatureMismatch {
+    Def
+    ReturnType
+    ParamCount
+    ParamType { index: u64 }
+    ParamConvention { index: u64 }
+    FailsDef
+    BodyFailsOnly
+    CalleeFailsOnly
+}
+
+/// Compare `body`'s core signature against `callee`, returning the first mismatch in order:
+/// `def`, `return_type`, parameter count, each parameter's type then convention, and `fails`.
+pub fn UnitCallee.signature_mismatch(callee: UnitCallee, body: BirFunction) -> Option<UnitCallee.SignatureMismatch> {
+    if body.def != callee.def { return .Some(.Def) }
+    if body.return_type != callee.return_type { return .Some(.ReturnType) }
+    if body.params.len() != callee.params.len() { return .Some(.ParamCount) }
+    for index in 0..body.params.len() {
+        if body.params[index].ty != callee.params[index].ty { return .Some(.ParamType(index)) }
+        if body.params[index].convention != callee.params[index].convention {
+            return .Some(.ParamConvention(index))
+        }
+    }
+    match (body.fails, callee.fails) {
+        (.None, .None) => .None
+        (.Some(bfen), .Some(cfen)) => if bfen.def == cfen.def { .None } else { .Some(.FailsDef) }
+        (.Some, .None) => .Some(.BodyFailsOnly)
+        (.None, .Some) => .Some(.CalleeFailsOnly)
+    }
+}
+
+pub fn bump_max_def(mut cur: u64, d: u32) { if d.to_u64() + 1 > cur { cur = d.to_u64() + 1 } }
+
+/// The ref table length a nominal module over `ustructs` and `uenums` needs: past every def
+/// either names and at least `min_defs`.
+priv fn nominal_max_def(ustructs: Vec<UnitStructDef>, uenums: Vec<UnitEnumDef>, min_defs: u64) -> u64 {
+    let max_def: u64 = min_defs
+    for s in ustructs { bump_max_def(mut max_def, s.def) }
+    for e in uenums { bump_max_def(mut max_def, e.def); for g in e.group { bump_max_def(mut max_def, g) } }
+    max_def
+}
+
+/// Empty nominal `BirModule` with `refs`, `struct_order`, `enum_order`, and pre-sized `structs` / `enums`.
+priv fn nominal_unit_module_shell(ustructs: Vec<UnitStructDef>, uenums: Vec<UnitEnumDef>, min_defs: u64, move types: Vec<BirTypeNode>) -> BirModule {
+    let refs: Vec<BirRef> = Vec.filled(nominal_max_def(ustructs, uenums, min_defs), BirRef.Layout { id: LayoutHash { a: 0, b: 0, c: 0, d: 0 } })
+    let struct_order: Vec<u32> = Vec.with_capacity(ustructs.len())
+    for s in ustructs { refs[s.def.to_u64()] = BirRef.Layout { id: s.hash }; struct_order.push(s.def) }
+    let enum_order: Vec<u32> = Vec.with_capacity(uenums.len())
+    for e in uenums { if e.hash is Option.Some(h) { refs[e.def.to_u64()] = BirRef.Layout { id: h } }; enum_order.push(e.def) }
+    BirModule { structs: Vec.with_capacity(ustructs.len()), struct_order, enums: Vec.with_capacity(uenums.len()), enum_order, refs, types: move types, ..empty_module() }
+}
+
+pub fn nominal_unit_module(types: Vec<BirTypeNode>, ustructs: Vec<UnitStructDef>, uenums: Vec<UnitEnumDef>, min_defs: u64) -> BirModule {
+    let m = nominal_unit_module_shell(ustructs, uenums, min_defs, types.clone())
+    for s in ustructs { m.structs.push(BirStructDef { def: s.def, fields: s.fields.clone(), field_ranges: s.field_ranges.clone(), repr: s.repr, align: s.align, linear: s.linear, interior_mut: s.interior_mut, copy: s.copy }) }
+    for e in uenums { m.enums.push(BirEnumDef { def: e.def, variants: e.variants.clone(), group: e.group.clone(), repr: e.repr, align: e.align, linear: e.linear, copy: e.copy }) }
+    m
+}
+
+/// `nominal_unit_module` over tables the caller gives up: each struct's fields and each enum's
+/// variants and group move into the module rather than clone.
+priv fn nominal_unit_module_owned(move types: Vec<BirTypeNode>, move ustructs: Vec<UnitStructDef>, move uenums: Vec<UnitEnumDef>, min_defs: u64) -> BirModule {
+    let m = nominal_unit_module_shell(ustructs, uenums, min_defs, move types)
+    for s in move ustructs { m.structs.push(BirStructDef { def: s.def, repr: s.repr, align: s.align, linear: s.linear, interior_mut: s.interior_mut, copy: s.copy, fields: move s.fields, field_ranges: move s.field_ranges }) }
+    for e in move uenums { m.enums.push(BirEnumDef { def: e.def, repr: e.repr, align: e.align, linear: e.linear, copy: e.copy, variants: move e.variants, group: move e.group }) }
+    m
+}
+
+/// Minimum `refs` table length covering `input`, `f`, and every referenced def or result enum.
+priv fn unit_input_min_defs(input: UnitInput, f: BirFunction) -> u64 {
+    let max_def: u64 = 1
+    bump_max_def(mut max_def, input.function.def)
+    bump_max_def(mut max_def, f.def)
+    if f.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) }
+    for c in input.callees { bump_max_def(mut max_def, c.def); if c.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) } }
+    for r in input.runtime { bump_max_def(mut max_def, r.def) }
+    for s in input.services { bump_max_def(mut max_def, s.slot); bump_max_def(mut max_def, s.target) }
+    for cr in input.consts { bump_max_def(mut max_def, cr.def) }
+    for q in input.quotes { bump_max_def(mut max_def, q.def) }
+    for leaf in input.leaves {
+        bump_max_def(mut max_def, leaf.function.def)
+        if leaf.function.fails is Option.Some(fen) { bump_max_def(mut max_def, fen.def) }
+    }
+    max_def
+}
+
+/// Populate `m.refs` entries for `quotes` with their `BirRef.Lineage` payloads.
+priv fn fill_unit_quote_refs(mut m: BirModule, quotes: Vec<UnitQuote>) {
+    for q in quotes { m.refs[q.def.to_u64()] = BirRef.Lineage { lin: q.lin } }
+}
+
+/// Keep pool indices local: `build_emit_syms` records which of these globals
+/// the constant shard packed, without inventing a `BirConstValue` here.
+pub fn push_unit_const_headers(mut m: BirModule, consts: Vec<UnitConstRef>) {
+    for cr in consts {
+        let init_fn = BirFunction { counted: Option.None, def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+        m.const_order.push(cr.def)
+        m.consts.push(BirConstDef { def: cr.def, ty: cr.ty, init_fn, value: Option.None, blob: Option.None, baked: Option.None })
+    }
+}
+
+/// Attach unique, valid integer/bool `UnitConstRef.static_scalar` values onto `m.consts` /
+/// `m.baked` (leaving floats, strings, non-`Unknown` backings, out-of-width bits, and duplicate
+/// `def`s unbaked). Expects `m.consts` to be the headers pushed by `push_unit_const_headers` for
+/// `consts`. Shared by `blood.prove.check_direct_unit` and `blood.emit.dev_lower_program` so the
+/// verifier and native direct backend consume the exact same immediates instead of a provider global.
+pub fn populate_unit_const_scalars(mut m: BirModule, consts: Vec<UnitConstRef>) {
+    if consts.len() == 0u64 || m.consts.len() == 0u64 { return () }
+    let counts: Map<u32, u64> = Map.new()
+    for i: u64 in 0..consts.len() {
+        let d = consts[i].def
+        let prev: u64 = match counts.lookup(d) { Option.Some(n) => n, Option.None => 0u64 }
+        counts.insert(d, prev + 1u64)
+    }
+    for i: u64 in 0..consts.len() {
+        if i >= m.consts.len() { break }
+        let cr = consts[i]
+        let cnt: u64 = match counts.lookup(cr.def) { Option.Some(n) => n, Option.None => 0u64 }
+        if cnt != 1u64 {
+            if m.consts[i].def == cr.def { m.consts[i].baked = Option.None }
+            continue
+        }
+        if cr.static_text is Option.Some || !(cr.backing is ConstBacking.Unknown) { continue }
+        let Option.Some { value: bits } = cr.static_scalar else { continue }
+        if m.consts[i].def != cr.def || cr.ty.to_u64() >= m.types.len() { continue }
+        let node: Option<BirConstNode> = match m.types[cr.ty.to_u64()] {
+            BirTypeNode.Bool => if bits <= 1u64 { Option.Some { value: BirConstNode.Bool { value: bits != 0u64 } } } else { Option.None }
+            BirTypeNode.Scalar { scalar } => if int_scalar_bits_fit(scalar, bits) { Option.Some { value: BirConstNode.Scalar { scalar, bits } } } else { Option.None }
+            _ => Option.None
+        }
+        if node is Option.Some { value: cn } {
+            let at = m.baked.len().to_u32()
+            m.baked.push(cn)
+            m.consts[i].baked = Option.Some { value: BirConstValue.Value { value: at } }
+        }
+    }
+}
+
+/// Maximum combined `structs + enums` count scanned linearly; strictly above this, `unit_input_own_module` builds a `Set<u32>`
+/// of nominal defs instead of scanning `m.structs` and `m.enums` per stamped callee ref.
+priv const OWN_NOMINAL_SET_THRESHOLD: u64 = 16u64
+
+/// Stamp `m.refs[def]` as a zero-hash `Callee` placeholder when `def` is in range and not a
+/// nominal def. Uses `nominals` when populated (empty at or below `OWN_NOMINAL_SET_THRESHOLD`).
+priv fn stamp_callee_ref(mut m: BirModule, nominals: Set<u32>, def: u32) {
+    let i = def.to_u64()
+    if i >= m.refs.len() { return }
+    let nominal = if nominals.is_empty() {
+        struct_at(m, def) is Option.Some || enum_at(m, def) is Option.Some
+    } else {
+        nominals.contains(def)
+    }
+    if !nominal {
+        m.refs[i] = BirRef.Callee { sym: SymbolHash { a: 0, b: 0, c: 0, d: 0 } }
+    }
+}
+
+/// The module `verify_bir_own` reads — `types`, `structs`, `enums`, callee ref stamps, and
+/// lightweight `(def, ty)` const headers — without the callee stubs emission needs.
+pub fn unit_input_own_module(input: UnitInput, f: BirFunction) -> BirModule {
+    let m = nominal_unit_module(input.types, input.structs, input.enums, unit_input_min_defs(input, f))
+    let n_nom = input.structs.len() + input.enums.len()
+    let nominals: Set<u32> = if n_nom > OWN_NOMINAL_SET_THRESHOLD {
+        let s: Set<u32> = Set.with_capacity(n_nom)
+        for si in 0..input.structs.len() { let _ = s.insert(input.structs[si].def) }
+        for ei in 0..input.enums.len() { let _ = s.insert(input.enums[ei].def) }
+        s
+    } else {
+        Set.new<u32>()
+    }
+    stamp_callee_ref(mut m, nominals, input.function.def)
+    stamp_callee_ref(mut m, nominals, f.def)
+    for ci in 0..input.callees.len() { stamp_callee_ref(mut m, nominals, input.callees[ci].def) }
+    for ri in 0..input.runtime.len() { stamp_callee_ref(mut m, nominals, input.runtime[ri].def) }
+    for si in 0..input.services.len() { stamp_callee_ref(mut m, nominals, input.services[si].slot); stamp_callee_ref(mut m, nominals, input.services[si].target) }
+    for li in 0..input.leaves.len() { stamp_callee_ref(mut m, nominals, input.leaves[li].function.def) }
+    fill_unit_quote_refs(mut m, input.quotes)
+    push_unit_const_headers(mut m, input.consts)
+    m.entry = input.function.def; m.uses_arena = true; m.runtime = input.runtime.clone()
+    m
+}

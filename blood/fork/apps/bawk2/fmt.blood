@@ -1,0 +1,751 @@
+/// Layer 4 dependencies (`std`, `defs`, `utf`, `num`, `value`).
+/// POSIX `printf`/`sprintf` compiler (`fmt_compile`), bounded generation-checked LRU
+/// `FmtCache` (256 dynamic slots, 8 MiB budget, pin-aware), and direct chunked renderer
+/// (`fmt_render_with_rec`) delegating all decimal/float numeric formatting to `num.blood`.
+namespace bawk2;
+
+pub const FMT_FLAG_LEFT: u8 = NUM_FLAG_LEFT;
+pub const FMT_FLAG_PLUS: u8 = NUM_FLAG_PLUS;
+pub const FMT_FLAG_SPACE: u8 = NUM_FLAG_SPACE;
+pub const FMT_FLAG_ALT: u8 = NUM_FLAG_HASH;
+pub const FMT_FLAG_ZERO: u8 = NUM_FLAG_ZERO;
+pub const FMT_CACHE_MAX_DYNAMIC: u64 = 256u64;
+pub const FMT_CACHE_MAX_BYTES: u64 = 8_388_608u64;
+pub const FMT_MAX_WIDTH_OR_PREC: u64 = NUM_MAX_DIM;
+
+priv const FMT_SPARE_CHUNK: u64 = 65_536u64;
+priv const FMT_NONE_SLOT: u64 = std.u64.MAX;
+priv const FMT_PART_EST_BYTES: u64 = 24u64;
+
+pub struct FmtCacheEntry {
+    pub active: bool,
+    pub gen: u32,
+    pub pins: u32,
+    pub stamp: u64,
+    pub plan: FmtPlan,
+}
+
+pub struct FmtCache {
+    pub const_count: u64,
+    pub entries: Vec<FmtCacheEntry>,
+    pub clock: u64,
+}
+
+pub fn FmtCache.new() -> FmtCache { FmtCache { const_count: 0, entries: [], clock: 0 } }
+
+@inline
+priv fn next_fmt_gen(gen: u32) -> u32 { if gen == std.u32.MAX { 1u32 } else { gen + 1u32 } }
+
+@inline
+priv fn plan_byte_cost(plan: FmtPlan) -> u64 { plan.raw.len() + plan.parts.len() * FMT_PART_EST_BYTES }
+
+priv fn empty_fmt_plan() -> FmtPlan { FmtPlan { raw: std.bytes.Bytes.new(), parts: [], arg_count: 0u32, arg_kinds: [] } }
+
+priv fn find_lru_unpinned(cache: FmtCache, dyn_start: u64) -> u64 {
+    let best: u64 = FMT_NONE_SLOT
+    let best_stamp: u64 = std.u64.MAX
+    for i in dyn_start..cache.entries.len() {
+        if cache.entries[i].active && cache.entries[i].pins == 0u32 {
+            let st: u64 = cache.entries[i].stamp
+            if best == FMT_NONE_SLOT || st < best_stamp { best = i; best_stamp = st }
+        }
+    }
+    best
+}
+
+/// Returns `true` when `h` refers to an active entry with a matching generation.
+@inline
+pub fn FmtCache.is_live(cache: FmtCache, h: FmtHandle) -> bool {
+    if h.gen == 0u32 { return false }
+    let idx: u64 = h.id.to_u64()
+    idx < cache.entries.len() && cache.entries[idx].active && cache.entries[idx].gen == h.gen
+}
+
+/// Increments the eviction-protection pin count for a live handle (saturating at `u32.MAX`).
+@inline
+pub fn FmtCache.pin(mut cache: FmtCache, h: FmtHandle) -> bool {
+    if !cache.is_live(h) { return false }
+    let idx: u64 = h.id.to_u64()
+    if cache.entries[idx].pins < std.u32.MAX { cache.entries[idx].pins += 1u32 }
+    true
+}
+
+/// Decrements a non-saturated pin count for a live handle.
+@inline
+pub fn FmtCache.unpin(mut cache: FmtCache, h: FmtHandle) -> bool {
+    if !cache.is_live(h) { return false }
+    let idx: u64 = h.id.to_u64()
+    if cache.entries[idx].pins > 0u32 && cache.entries[idx].pins < std.u32.MAX { cache.entries[idx].pins -= 1u32 }
+    true
+}
+
+/// Inserts or retrieves a compiled dynamic format plan under `cache`.
+/// Entries `0..cache.const_count` and pinned entries (`pins > 0`) are never evicted.
+/// Dynamic entries are bounded by `FMT_CACHE_MAX_DYNAMIC` slots and `FMT_CACHE_MAX_BYTES`.
+pub fn FmtCache.get_or_compile(mut cache: FmtCache, raw_fmt: [u8]) -> FmtHandle fails { RuntimeError } {
+    cache.clock = cache.clock.wrapping_add(1u64)
+    let stamp: u64 = cache.clock
+    let total: u64 = cache.entries.len()
+    let dyn_start: u64 = if cache.const_count <= total { cache.const_count } else { total }
+
+    for i in 0..total {
+        if cache.entries[i].active && std.bytes.eq(cache.entries[i].plan.raw.view_of(), raw_fmt) {
+            if i >= dyn_start { cache.entries[i].stamp = stamp }
+            return FmtHandle { id: i.to_u32(), gen: cache.entries[i].gen }
+        }
+    }
+
+    // Compile before evicting so invalid format strings never disturb cached entries.
+    let plan: FmtPlan = fmt_compile(raw_fmt)?
+    let new_bytes: u64 = plan_byte_cost(plan)
+    let used_bytes: u64 = 0u64
+    let pinned_bytes: u64 = 0u64
+    for i in dyn_start..total {
+        if cache.entries[i].active {
+            let cost: u64 = plan_byte_cost(cache.entries[i].plan)
+            used_bytes += cost
+            if cache.entries[i].pins > 0u32 { pinned_bytes += cost }
+        }
+    }
+    if new_bytes > FMT_CACHE_MAX_BYTES || pinned_bytes > FMT_CACHE_MAX_BYTES - new_bytes {
+        fail RuntimeError { msg: "printf format cache budget exceeded" }
+    }
+    while used_bytes > FMT_CACHE_MAX_BYTES - new_bytes {
+        let victim: u64 = find_lru_unpinned(cache, dyn_start)
+        if victim == FMT_NONE_SLOT {
+            fail RuntimeError { msg: "printf format cache budget exceeded" }
+        }
+        used_bytes -= plan_byte_cost(cache.entries[victim].plan)
+        let ng: u32 = next_fmt_gen(cache.entries[victim].gen)
+        cache.entries[victim].active = false
+        cache.entries[victim].gen = ng
+        let _ = std.mem.replace(mut cache.entries[victim].plan, empty_fmt_plan())
+    }
+
+    for i in dyn_start..total {
+        if !cache.entries[i].active && cache.entries[i].pins == 0u32 {
+            let gen: u32 = if cache.entries[i].gen == 0u32 { 1u32 } else { cache.entries[i].gen }
+            cache.entries[i].active = true
+            cache.entries[i].gen = gen
+            cache.entries[i].stamp = stamp
+            let _ = std.mem.replace(mut cache.entries[i].plan, move plan)
+            return FmtHandle { id: i.to_u32(), gen }
+        }
+    }
+
+    if total - dyn_start < FMT_CACHE_MAX_DYNAMIC {
+        let id: u32 = total.to_u32()
+        cache.entries.push(FmtCacheEntry { active: true, gen: 1u32, pins: 0u32, stamp, plan: move plan })
+        return FmtHandle { id, gen: 1u32 }
+    }
+
+    let victim: u64 = find_lru_unpinned(cache, dyn_start)
+    if victim == FMT_NONE_SLOT { fail RuntimeError { msg: "printf format cache exhausted" } }
+    let ng: u32 = next_fmt_gen(cache.entries[victim].gen)
+    cache.entries[victim].active = true
+    cache.entries[victim].gen = ng
+    cache.entries[victim].pins = 0u32
+    cache.entries[victim].stamp = stamp
+    let _ = std.mem.replace(mut cache.entries[victim].plan, move plan)
+    FmtHandle { id: victim.to_u32(), gen: ng }
+}
+
+@inline
+priv fn bump_arg_count(mut arg_count: u32) fails { RuntimeError } {
+    if arg_count >= std.u32.MAX { fail RuntimeError { msg: "printf format has too many arguments" } }
+    arg_count += 1u32
+}
+
+priv fn reject_dollar(raw: [u8], i: u64) fails { RuntimeError } {
+    if i < raw.len && raw[i] == '$' { fail RuntimeError { msg: "'$' not permitted in awk formats" } }
+}
+
+priv fn parse_dim_digits(raw: [u8], mut i: u64, ignore_val: bool) -> u32 fails { RuntimeError } {
+    let v: u64 = 0u64
+    while i < raw.len && raw[i] >= '0' && raw[i] <= '9' {
+        if !ignore_val {
+            v = v * 10u64 + (raw[i] - '0').to_u64()
+            if v > FMT_MAX_WIDTH_OR_PREC { fail RuntimeError { msg: "printf width or precision exceeds 1000000" } }
+        }
+        i += 1u64
+    }
+    reject_dollar(raw, i)?
+    v.to_u32()
+}
+
+/// Compiles a POSIX `printf`/`sprintf` format string into a `FmtPlan`.
+/// Supports flags (`-`, `+`, ` `, `#`, `0`, no-op `'`), width/precision (incl. `*`, capped at
+/// `FMT_MAX_WIDTH_OR_PREC`), C99 length modifiers (`h`, `hh`, `l`, `ll`, `j`, `z`, `t`, `L`),
+/// and all POSIX conversions (`c d i u o x X f F e E g G a A s %`).
+pub fn fmt_compile(raw_fmt: [u8]) -> FmtPlan fails { RuntimeError } {
+    let n: u64 = raw_fmt.len
+    if n > MAX_STR_BYTES { fail RuntimeError { msg: "string length limit exceeded" } }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    raw.push_bytes(raw_fmt)
+    let parts: Vec<FmtPart> = []
+    let arg_kinds: Vec<u8> = []
+    let arg_count: u32 = 0u32
+    let i: u64 = 0u64
+
+    while i < n {
+        let pct: u64 = std.bytes.find_byte(raw_fmt, i, n, '%')
+        if pct > i { parts.push(FmtPart.Lit { off: i.to_u32(), len: (pct - i).to_u32() }) }
+        if pct >= n { break }
+        i = pct + 1u64
+        if i >= n { fail RuntimeError { msg: "incomplete printf format specifier" } }
+        if raw_fmt[i] == '%' {
+            parts.push(FmtPart.Spec { spec: FmtSpec { conv: FmtConv.Pct, flags: 0u8, width: FmtDim.None, prec: FmtDim.None } })
+            i += 1u64
+            continue
+        }
+
+        let flags: u8 = 0u8
+        while i < n {
+            let fb: u8 = raw_fmt[i]
+            if fb == '-' { flags = flags | FMT_FLAG_LEFT }
+            else if fb == '+' { flags = flags | FMT_FLAG_PLUS }
+            else if fb == ' ' { flags = flags | FMT_FLAG_SPACE }
+            else if fb == '#' { flags = flags | FMT_FLAG_ALT }
+            else if fb == '0' { flags = flags | FMT_FLAG_ZERO }
+            else if fb != '\'' { break }
+            i += 1u64
+        }
+
+        let width: FmtDim = FmtDim.None
+        if i < n && raw_fmt[i] == '*' {
+            i += 1u64
+            reject_dollar(raw_fmt, i)?
+            bump_arg_count(mut arg_count)?
+            arg_kinds.push(0u8)
+            width = FmtDim.Star
+        } else if i < n && raw_fmt[i] >= '0' && raw_fmt[i] <= '9' {
+            width = FmtDim.Lit { n: parse_dim_digits(raw_fmt, mut i, false)? }
+        }
+
+        let prec: FmtDim = FmtDim.None
+        if i < n && raw_fmt[i] == '.' {
+            i += 1u64
+            if i < n && raw_fmt[i] == '*' {
+                i += 1u64
+                reject_dollar(raw_fmt, i)?
+                bump_arg_count(mut arg_count)?
+                arg_kinds.push(0u8)
+                prec = FmtDim.Star
+            } else {
+                let neg_prec: bool = i < n && raw_fmt[i] == '-'
+                if neg_prec { i += 1u64 }
+                let pv: u32 = parse_dim_digits(raw_fmt, mut i, neg_prec)?
+                if !neg_prec { prec = FmtDim.Lit { n: pv } }
+            }
+        }
+
+        let had_len_mod: bool = false
+        if i < n {
+            let lb: u8 = raw_fmt[i]
+            if lb == 'h' || lb == 'l' {
+                had_len_mod = true
+                i += 1u64
+                if i < n && raw_fmt[i] == lb { i += 1u64 }
+            } else if lb == 'j' || lb == 'z' || lb == 't' || lb == 'L' {
+                had_len_mod = true
+                i += 1u64
+            }
+        }
+
+        if i >= n {
+            if had_len_mod { fail RuntimeError { msg: "weird printf conversion" } }
+            fail RuntimeError { msg: "incomplete printf format specifier" }
+        }
+        let c: u8 = raw_fmt[i]
+        i += 1u64
+        if c == '%' {
+            parts.push(FmtPart.Spec { spec: FmtSpec { conv: FmtConv.Pct, flags: 0u8, width, prec } })
+            continue
+        }
+        let conv: FmtConv = match parse_conv_byte(c) {
+            .Some(v) => v,
+            .None => fail RuntimeError { msg: "weird printf conversion" },
+        }
+        bump_arg_count(mut arg_count)?
+        let ak: u8 = if conv is FmtConv.Str { 1u8 } else if conv is FmtConv.Chr { 2u8 } else { 0u8 }
+        arg_kinds.push(ak)
+        parts.push(FmtPart.Spec { spec: FmtSpec { conv, flags, width, prec } })
+    }
+    FmtPlan { raw: move raw, parts: move parts, arg_count, arg_kinds: move arg_kinds }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn check_out_budget(cur: u64, add: u64) fails { RuntimeError } {
+    if add > MAX_STR_BYTES || cur > MAX_STR_BYTES - add { fail RuntimeError { msg: "string length limit exceeded" } }
+}
+
+/// Appends `count` copies of `ch` using bounded `SpareWriter.fill` chunks (never traps).
+priv fn push_repeated(mut out: std.bytes.Bytes, ch: u8, count: u64) {
+    if count == 0u64 { return }
+    out.reserve(count)
+    let rem: u64 = count
+    while rem > 0u64 {
+        let chunk: u64 = if rem > FMT_SPARE_CHUNK { FMT_SPARE_CHUNK } else { rem }
+        let _ = out.write_spare(chunk, |mut w: std.bytes.SpareWriter| { w.fill(ch, chunk) })
+        rem -= chunk
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn i64_sign_mag(v: i64) -> (bool, u64) {
+    if v == std.i64.MIN { (true, 9223372036854775808u64) }
+    else if v < 0 { (true, (0 - v).to_u64()) }
+    else { (false, v.to_u64()) }
+}
+
+@inline
+priv fn sign_byte(neg: bool, flags: u8) -> u8 {
+    if neg { '-' } else if (flags & FMT_FLAG_PLUS) != 0u8 { '+' } else if (flags & FMT_FLAG_SPACE) != 0u8 { ' ' } else { 0u8 }
+}
+
+@inline(always)
+priv fn arg_to_f64(a: FmtArg, pool: StrPool, consts: [u8], spans: [ByteSpan], rec0: [u8]) -> f64 {
+    match a {
+        .Int { val } => val.to_f64(),
+        .Float { val } => val,
+        .StrId { id } => parse_prefix_f64(if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }),
+        .RecSpan { lo, hi } => parse_prefix_f64(rec0[lo..hi]),
+        .Uninit => 0.0,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn arg_to_u64(a: FmtArg, pool: StrPool, consts: [u8], spans: [ByteSpan], rec0: [u8]) -> u64 {
+    match a {
+        .Int { val } => val.to_u64(),
+        .Uninit => 0u64,
+        .Float { .. } | .StrId { .. } | .RecSpan { .. } => num_f64_to_u64_wrap(arg_to_f64(a, pool, consts, spans, rec0)),
+    }
+}
+
+/// Returns `true` iff `s` is a canonical base-10 integer of at most 15 digits (`< 2^53`),
+/// matching `^(0|[1-9][0-9]*)$` (or also `^-[1-9][0-9]*$` when `allow_neg` is `true`).
+/// Rejects `"-0"`, leading zeros, signs `'+'`, and whitespace so `printf` matches `f64` exactly.
+@inline
+priv fn is_canon_int_slice(s: [u8], allow_neg: bool) -> bool {
+    let n: u64 = s.len
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    if s[0] == '-' {
+        if !allow_neg || n < 2u64 || n > 16u64 { return false }
+        i = 1u64
+        if s[1] < '1' || s[1] > '9' { return false }
+    } else {
+        if n > 15u64 { return false }
+        if n == 1u64 { return s[0] >= '0' && s[0] <= '9' }
+        if s[0] < '1' || s[0] > '9' { return false }
+    }
+    i += 1u64
+    while i < n {
+        let b: u8 = s[i]
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn utf_prefix_and_count(bytes: [u8], has_prec: bool, max_chars: u64, enc: Encoding) -> (u64, u64) {
+    let take: u64 = if has_prec && max_chars < bytes.len { max_chars } else { bytes.len }
+    if take == 0u64 { return (0u64, 0u64) }
+    if enc is Encoding.Single || std.bytes.is_ascii(bytes[0..take]) {
+        return (take, take)
+    }
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < bytes.len && (!has_prec || count < max_chars) {
+        at += decode_unit(bytes, at, enc).byte_len
+        count += 1u64
+    }
+    (at, count)
+}
+
+priv fn emit_padded_bytes(mut out: std.bytes.Bytes, piece: [u8], char_w: u64, flags: u8, width: u64) fails { RuntimeError } {
+    let pad: u64 = if width > char_w { width - char_w } else { 0u64 }
+    check_out_budget(out.len(), piece.len + pad)?
+    let left: bool = (flags & FMT_FLAG_LEFT) != 0u8
+    if !left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+    out.push_bytes(piece)
+    if left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+}
+
+@inline
+priv fn emit_str_slice(mut out: std.bytes.Bytes, src: [u8], flags: u8, width: u64, has_prec: bool, prec: u64, enc: Encoding) fails { RuntimeError } {
+    if width == 0u64 && !has_prec { check_out_budget(out.len(), src.len)?; out.push_bytes(src); return }
+    let (byte_end, char_w) = utf_prefix_and_count(src, has_prec, prec, enc)
+    emit_padded_bytes(mut out, src[0..byte_end], char_w, flags, width)?
+}
+
+@overflow(wrap)
+priv fn emit_char_code(mut out: std.bytes.Bytes, cv: i64, flags: u8, width: u64, enc: Encoding) fails { RuntimeError } {
+    let pad: u64 = if width > 1u64 { width - 1u64 } else { 0u64 }
+    let left: bool = (flags & FMT_FLAG_LEFT) != 0u8
+    let is_scalar: bool = (enc is Encoding.Utf8) && cv >= 0 && cv <= 0x10ffff && !(cv >= 0xd800 && cv <= 0xdfff)
+    let cbytes: u64 = if !is_scalar || cv < 0x80 { 1u64 } else if cv < 0x800 { 2u64 } else if cv < 0x10000 { 3u64 } else { 4u64 }
+    check_out_budget(out.len(), cbytes + pad)?
+    if !left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+    if is_scalar { let _ = out.push_scalar(cv.to_u32()) }
+    else { out.push_byte((cv.to_u64() & 0xffu64).to_u8()) }
+    if left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+}
+
+/// Writes leading spaces, prefix, and zero-padding for a formatted integer; returns `(left, pad)`.
+priv fn emit_num_head(mut out: std.bytes.Bytes, p0: u8, p1: u8, plen: u64, prec_zeros: u64, raw_len: u64, flags: u8, width: u64, has_prec: bool) -> (bool, u64) fails { RuntimeError } {
+    let total: u64 = plen + prec_zeros + raw_len
+    let pad: u64 = if width > total { width - total } else { 0u64 }
+    check_out_budget(out.len(), total + pad)?
+    let left: bool = (flags & FMT_FLAG_LEFT) != 0u8
+    let zero_pad: bool = !left && !has_prec && (flags & FMT_FLAG_ZERO) != 0u8
+    out.reserve(total + pad)
+    if !left && pad > 0u64 && !zero_pad { push_repeated(mut out, ' ', pad) }
+    if plen >= 1u64 { out.push_byte(p0) }
+    if plen >= 2u64 { out.push_byte(p1) }
+    if zero_pad && pad > 0u64 { push_repeated(mut out, '0', pad) }
+    if prec_zeros > 0u64 { push_repeated(mut out, '0', prec_zeros) }
+    (left, pad)
+}
+
+/// Shared decimal integer emitter used identically by `%d`, `%1d`, `%08d`, and `%u`.
+priv fn emit_dec_u64(mut out: std.bytes.Bytes, sign: u8, mag: u64, flags: u8, width: u64, has_prec: bool, prec: u64) fails { RuntimeError } {
+    let raw_len: u64 = if has_prec && prec == 0u64 && mag == 0u64 { 0u64 } else { std.text.decimal_len(mag) }
+    let pz: u64 = if has_prec && prec > raw_len { prec - raw_len } else { 0u64 }
+    let (left, pad) = emit_num_head(mut out, sign, 0u8, if sign != 0u8 { 1u64 } else { 0u64 }, pz, raw_len, flags, width, has_prec)?
+    if raw_len > 0u64 { fmt_u64_into(mut out, mag) }
+    if left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+}
+
+@inline
+@overflow(wrap)
+priv fn emit_radix_u64(mut out: std.bytes.Bytes, uv: u64, conv: FmtConv, flags: u8, width: u64, has_prec: bool, prec: u64) fails { RuntimeError } {
+    let buf: [u8; 24] = [0u8; 24]
+    let start: u64 = 24u64
+    if !(has_prec && prec == 0u64 && uv == 0u64) {
+        let v: u64 = uv
+        let is_oct: bool = conv is FmtConv.Oct
+        let upper: bool = conv is FmtConv.HexHi
+        let shift: u64 = if is_oct { 3u64 } else { 4u64 }
+        let mask: u64 = if is_oct { 7u64 } else { 15u64 }
+        loop {
+            start -= 1u64
+            let d: u8 = (v & mask).to_u8()
+            buf[start] = if d < 10u8 { '0' + d } else if upper { 'A' + (d - 10u8) } else { 'a' + (d - 10u8) }
+            v = v >> shift
+            if v == 0u64 { break }
+        }
+    }
+    let raw_len: u64 = 24u64 - start
+    let pz: u64 = if has_prec && prec > raw_len { prec - raw_len } else { 0u64 }
+    let p0: u8 = 0u8
+    let p1: u8 = 0u8
+    let plen: u64 = 0u64
+    if (flags & FMT_FLAG_ALT) != 0u8 {
+        if conv is FmtConv.Oct {
+            if raw_len == 0u64 || (uv != 0u64 && pz == 0u64) { pz += 1u64 }
+        } else if uv != 0u64 {
+            p0 = '0'
+            p1 = if conv is FmtConv.HexHi { 'X' } else { 'x' }
+            plen = 2u64
+        }
+    }
+    let (left, pad) = emit_num_head(mut out, p0, p1, plen, pz, raw_len, flags, width, has_prec)?
+    if raw_len > 0u64 { out.push_bytes(buf[start..24]) }
+    if left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+}
+
+/// Resolves a dynamic `*` dimension, returning `(is_neg, mag)` and checking `FMT_MAX_WIDTH_OR_PREC`
+/// before converting floats to `i64` (so `+1e19` never wraps negative).
+priv fn resolve_star_dim(a: FmtArg, pool: StrPool, consts: [u8], spans: [ByteSpan], rec0: [u8], allow_any_neg: bool) -> (bool, u64) fails { RuntimeError } {
+    let limit_f: f64 = FMT_MAX_WIDTH_OR_PREC.to_f64()
+    let (neg, mag) = match a {
+        .Int { val } => i64_sign_mag(val),
+        .Uninit => (false, 0u64),
+        .Float { .. } | .StrId { .. } | .RecSpan { .. } => {
+            let fv: f64 = arg_to_f64(a, pool, consts, spans, rec0)
+            if fv.is_nan() { (false, 0u64) }
+            else {
+                let t: f64 = fv.trunc()
+                if t > limit_f { fail RuntimeError { msg: "printf width or precision exceeds 1000000" } }
+                if t < 0.0 - limit_f {
+                    if allow_any_neg { return (true, 0u64) }
+                    fail RuntimeError { msg: "printf width or precision exceeds 1000000" }
+                }
+                i64_sign_mag(t.to_i64())
+            }
+        },
+    }
+    if neg && allow_any_neg { return (true, 0u64) }
+    if mag > FMT_MAX_WIDTH_OR_PREC { fail RuntimeError { msg: "printf width or precision exceeds 1000000" } }
+    (neg, mag)
+}
+
+@inline
+priv fn emit_dec_f64(
+    mut out: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+    fv: f64,
+    flags: u8,
+    width: u64,
+    has_prec: bool,
+    prec: u64,
+    enc: Encoding,
+) fails { RuntimeError } {
+    let tf: f64 = if fv.is_finite() { fv.trunc() } else { 0.0 }
+    if tf >= 18446744073709551616.0 || tf < -9223372036854775808.0 {
+        let neg: bool = tf < 0.0
+        scratch.clear()
+        format_float_spec_into(mut scratch, if neg { 0.0 - tf } else { tf }, FmtConv.FixLo, 0u8, 0, 0, enc)
+        let digits: [u8] = scratch.view_of()
+        let sign: u8 = sign_byte(neg, flags)
+        let pz: u64 = if has_prec && prec > digits.len { prec - digits.len } else { 0u64 }
+        let (left, pad) = emit_num_head(mut out, sign, 0u8, if sign != 0u8 { 1u64 } else { 0u64 }, pz, digits.len, flags, width, has_prec)?
+        out.push_bytes(digits)
+        if left && pad > 0u64 { push_repeated(mut out, ' ', pad) }
+    } else if tf >= 9223372036854775808.0 {
+        emit_dec_u64(mut out, sign_byte(false, flags), tf.to_u64(), flags, width, has_prec, prec)?
+    } else {
+        let (neg, mag) = i64_sign_mag(tf.to_i64())
+        emit_dec_u64(mut out, sign_byte(neg, flags), mag, flags, width, has_prec, prec)?
+    }
+}
+
+priv fn emit_chr_arg(
+    mut out: std.bytes.Bytes, a: FmtArg, pool: StrPool, consts: [u8], spans: [ByteSpan],
+    rec0: [u8], flags: u8, width: u64, enc: Encoding,
+) fails { RuntimeError } {
+    match a {
+        .StrId { id } => {
+            let sb: [u8] = if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }
+            if sb.len == 0u64 {
+                let nul: [u8; 1] = [0u8]
+                emit_padded_bytes(mut out, nul, 1u64, flags, width)?
+            } else {
+                emit_padded_bytes(mut out, sb[0..decode_unit(sb, 0u64, enc).byte_len], 1u64, flags, width)?
+            }
+        },
+        .RecSpan { lo, hi } => {
+            let sb: [u8] = rec0[lo..hi]
+            if sb.len == 0u64 {
+                let nul: [u8; 1] = [0u8]
+                emit_padded_bytes(mut out, nul, 1u64, flags, width)?
+            } else {
+                emit_padded_bytes(mut out, sb[0..decode_unit(sb, 0u64, enc).byte_len], 1u64, flags, width)?
+            }
+        },
+        .Uninit => emit_char_code(mut out, 0, flags, width, enc)?,
+        .Int { val } => emit_char_code(mut out, val, flags, width, enc)?,
+        .Float { val } => emit_char_code(mut out, num_f64_to_i64_wrap(val), flags, width, enc)?,
+    }
+}
+
+@inline(always)
+priv fn emit_float_arg(
+    mut out: std.bytes.Bytes, a: FmtArg, conv: FmtConv, pool: StrPool, consts: [u8], spans: [ByteSpan],
+    rec0: [u8], flags: u8, width: u64, has_prec: bool, prec: u64, enc: Encoding,
+) fails { RuntimeError } {
+    let ep: u64 = if has_prec { prec } else { 6u64 }
+    if (conv is FmtConv.FixLo || conv is FmtConv.FixHi) && ep >= 1u64 && ep <= 14u64
+        && (flags & (FMT_FLAG_PLUS | FMT_FLAG_SPACE)) == 0u8 && (width == 0u64 || (flags & FMT_FLAG_ZERO) == 0u8 || (flags & FMT_FLAG_LEFT) != 0u8)
+    {
+        let sb: [u8] = match a { .RecSpan { lo, hi } => rec0[lo..hi], .StrId { id } => if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }, _ => rec0[0..0] }
+        if sb.len > ep + 1u64 && sb.len <= 16u64 && sb[sb.len - ep - 1u64] == '.' && is_canon_int_slice(sb[0u64..(sb.len - ep - 1u64)], false) {
+            let ok: bool = true; let i: u64 = sb.len - ep
+            while i < sb.len { if sb[i] < '0' || sb[i] > '9' { ok = false; break }; i += 1u64 }
+            if ok { emit_bytes_or_padded(mut out, sb, flags, width)?; return }
+        }
+    }
+    let fv: f64 = arg_to_f64(a, pool, consts, spans, rec0)
+    let eff_flags: u8 = if (flags & FMT_FLAG_LEFT) != 0u8 { flags & (0xffu8 ^ FMT_FLAG_ZERO) } else { flags }
+    let eff_prec: i32 = if has_prec { prec.to_i32() } else { -1 }
+    check_out_budget(out.len(), width + (if has_prec { prec } else { 0u64 }))?
+    format_float_spec_into(mut out, fv, conv, eff_flags, width.to_i32(), eff_prec, enc)
+    if out.len() > MAX_STR_BYTES { fail RuntimeError { msg: "string length limit exceeded" } }
+}
+
+@inline
+priv fn emit_bytes_or_padded(mut out: std.bytes.Bytes, sb: [u8], flags: u8, width: u64) fails { RuntimeError } {
+    if width <= sb.len {
+        check_out_budget(out.len(), sb.len)?
+        if sb.len == 1u64 { out.push_byte(sb[0]) } else if sb.len > 0u64 { out.push_bytes(sb) }
+    } else {
+        emit_padded_bytes(mut out, sb, sb.len, flags, width)?
+    }
+}
+
+priv fn fmt_render_inner(
+    mut out: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+    plan: FmtPlan,
+    args: [FmtArg],
+    pool: StrPool,
+    consts: [u8],
+    spans: [ByteSpan],
+    rec0: [u8],
+    convfmt: [u8],
+    enc: Encoding,
+) fails { RuntimeError } {
+    let arg_idx: u64 = 0u64
+    let raw: [u8] = plan.raw.view_of()
+
+    for i in 0..plan.parts.len() {
+        match plan.parts[i] {
+            .Lit { off, len } => {
+                let lo: u64 = off.to_u64()
+                let seg_len: u64 = len.to_u64()
+                if seg_len == 1u64 {
+                    if out.len() >= MAX_STR_BYTES { fail RuntimeError { msg: "string length limit exceeded" } }
+                    out.push_byte(raw[lo])
+                } else {
+                    check_out_budget(out.len(), seg_len)?
+                    out.push_bytes(raw[lo..(lo + seg_len)])
+                }
+            },
+            .Spec { spec } => {
+                let flags: u8 = spec.flags
+                let width: u64 = match spec.width {
+                    .None => 0u64,
+                    .Lit { n } => n.to_u64(),
+                    .Star => {
+                        let (neg, w) = resolve_star_dim(args[arg_idx], pool, consts, spans, rec0, false)?
+                        arg_idx += 1u64
+                        if neg { flags = flags | FMT_FLAG_LEFT }
+                        w
+                    },
+                }
+                let (has_prec, prec) = match spec.prec {
+                    .None => (false, 0u64),
+                    .Lit { n } => (true, n.to_u64()),
+                    .Star => {
+                        let (neg, p) = resolve_star_dim(args[arg_idx], pool, consts, spans, rec0, true)?
+                        arg_idx += 1u64
+                        if neg { (false, 0u64) } else { (true, p) }
+                    },
+                }
+                if spec.conv is FmtConv.Pct {
+                    if out.len() >= MAX_STR_BYTES { fail RuntimeError { msg: "string length limit exceeded" } }
+                    out.push_byte('%')
+                    continue
+                }
+                let a: FmtArg = args[arg_idx]
+                arg_idx += 1u64
+
+                match spec.conv {
+                    .Str => match a {
+                        .RecSpan { lo, hi } => emit_str_slice(mut out, rec0[lo..hi], flags, width, has_prec, prec, enc)?,
+                        .StrId { id } => emit_str_slice(mut out, if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }, flags, width, has_prec, prec, enc)?,
+                        .Uninit => emit_str_slice(mut out, "", flags, width, has_prec, prec, enc)?,
+                        .Int { val } => if width == 0u64 && !has_prec {
+                            let (neg, mag) = i64_sign_mag(val)
+                            check_out_budget(out.len(), std.text.decimal_len(mag) + (if neg { 1u64 } else { 0u64 }))?
+                            fmt_i64_into(mut out, val)
+                        } else {
+                            scratch.clear()
+                            fmt_i64_into(mut scratch, val)
+                            emit_str_slice(mut out, scratch.view_of(), flags, width, has_prec, prec, enc)?
+                        },
+                        .Float { val } => if width == 0u64 && !has_prec {
+                            format_awk_num_into(mut out, val, convfmt, enc)
+                            if out.len() > MAX_STR_BYTES { fail RuntimeError { msg: "string length limit exceeded" } }
+                        } else {
+                            scratch.clear()
+                            format_awk_num_into(mut scratch, val, convfmt, enc)
+                            emit_str_slice(mut out, scratch.view_of(), flags, width, has_prec, prec, enc)?
+                        },
+                    },
+                    .Dec => match a {
+                        .RecSpan { lo, hi } => {
+                            let sb: [u8] = rec0[lo..hi]
+                            let plain_pad: bool = !has_prec && (flags & (FMT_FLAG_PLUS | FMT_FLAG_SPACE)) == 0u8
+                                && (width == 0u64 || (flags & FMT_FLAG_ZERO) == 0u8 || (flags & FMT_FLAG_LEFT) != 0u8)
+                            if plain_pad && is_canon_int_slice(sb, true) {
+                                emit_bytes_or_padded(mut out, sb, flags, width)?
+                            } else {
+                                emit_dec_f64(mut out, mut scratch, parse_prefix_f64(sb), flags, width, has_prec, prec, enc)?
+                            }
+                        },
+                        .StrId { id } => {
+                            let sb: [u8] = if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }
+                            let plain_pad: bool = !has_prec && (flags & (FMT_FLAG_PLUS | FMT_FLAG_SPACE)) == 0u8
+                                && (width == 0u64 || (flags & FMT_FLAG_ZERO) == 0u8 || (flags & FMT_FLAG_LEFT) != 0u8)
+                            if plain_pad && is_canon_int_slice(sb, true) {
+                                emit_bytes_or_padded(mut out, sb, flags, width)?
+                            } else {
+                                emit_dec_f64(mut out, mut scratch, parse_prefix_f64(sb), flags, width, has_prec, prec, enc)?
+                            }
+                        },
+                        .Int { val } => {
+                            let (neg, mag) = i64_sign_mag(val)
+                            emit_dec_u64(mut out, sign_byte(neg, flags), mag, flags, width, has_prec, prec)?
+                        },
+                        .Uninit => emit_dec_u64(mut out, sign_byte(false, flags), 0u64, flags, width, has_prec, prec)?,
+                        .Float { val } => emit_dec_f64(mut out, mut scratch, val, flags, width, has_prec, prec, enc)?,
+                    },
+                    .Uint => match a {
+                        .RecSpan { lo, hi } => {
+                            let sb: [u8] = rec0[lo..hi]
+                            let plain_pad: bool = !has_prec
+                                && (width == 0u64 || (flags & FMT_FLAG_ZERO) == 0u8 || (flags & FMT_FLAG_LEFT) != 0u8)
+                            if plain_pad && is_canon_int_slice(sb, false) {
+                                emit_bytes_or_padded(mut out, sb, flags, width)?
+                            } else {
+                                emit_dec_u64(mut out, 0u8, num_f64_to_u64_wrap(parse_prefix_f64(sb)), flags, width, has_prec, prec)?
+                            }
+                        },
+                        .StrId { id } => {
+                            let sb: [u8] = if id.is_const() { const_str_slice(consts, spans, id) } else { pool.dyn_slice(id) }
+                            let plain_pad: bool = !has_prec
+                                && (width == 0u64 || (flags & FMT_FLAG_ZERO) == 0u8 || (flags & FMT_FLAG_LEFT) != 0u8)
+                            if plain_pad && is_canon_int_slice(sb, false) {
+                                emit_bytes_or_padded(mut out, sb, flags, width)?
+                            } else {
+                                emit_dec_u64(mut out, 0u8, num_f64_to_u64_wrap(parse_prefix_f64(sb)), flags, width, has_prec, prec)?
+                            }
+                        },
+                        _ => emit_dec_u64(mut out, 0u8, arg_to_u64(a, pool, consts, spans, rec0), flags, width, has_prec, prec)?,
+                    },
+                    .Chr => emit_chr_arg(mut out, a, pool, consts, spans, rec0, flags, width, enc)?,
+                    .Oct | .HexLo | .HexHi => emit_radix_u64(mut out, arg_to_u64(a, pool, consts, spans, rec0), spec.conv, flags, width, has_prec, prec)?,
+                    .FixLo | .FixHi | .ExpLo | .ExpHi | .GenLo | .GenHi | .HexFloatLo | .HexFloatHi => {
+                        emit_float_arg(mut out, a, spec.conv, pool, consts, spans, rec0, flags, width, has_prec, prec, enc)?
+                    },
+                    .Pct => (),
+                }
+            },
+        }
+    }
+}
+/// Renders `plan` with `args` into `out`, borrowing `rec0` for `FmtArg.RecSpan` and reusing
+/// `scratch` for intermediate formatting. Rolls back `out` on error.
+pub fn fmt_render_with_rec(
+    mut out: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+    plan: FmtPlan,
+    args: [FmtArg],
+    pool: StrPool,
+    consts: [u8],
+    spans: [ByteSpan],
+    rec0: [u8],
+    convfmt: [u8],
+    enc: Encoding,
+) fails { RuntimeError } {
+    if args.len < plan.arg_count.to_u64() {
+        fail RuntimeError { msg: "not enough arguments to satisfy format string" }
+    }
+    let orig_len: u64 = out.len()
+    try {
+        fmt_render_inner(mut out, mut scratch, plan, args, pool, consts, spans, rec0, convfmt, enc)?
+    } catch {
+        RuntimeError { msg, safe } => {
+            out.truncate(orig_len)
+            fail RuntimeError { msg, safe }
+        },
+    }
+}

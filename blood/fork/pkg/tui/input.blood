@@ -1,0 +1,857 @@
+/// Grapheme-aware single-line and multi-line text input backed by `ui.doc.Document`.
+/// Keeps a cached text mirror in sync with the document revision so frame rendering never
+/// allocates on unchanged text, and offers a `View.input_box` builder.
+namespace tui
+
+/// Decoded terminal key event passed to `TextInputState.handle_key`.
+/// Field names and encodings match `terminal.Event.Key` (`code`, `mods`, `kind`).
+@derive(std.Eq, std.Show, Copy)
+pub struct KeyEvent {
+    pub code: u32,
+    pub mods: u8 = 0,
+    pub kind: u8 = terminal.KEY_PRESS,
+}
+
+/// Outcome of handling one terminal key event on a `TextInputState`.
+@derive(std.Eq, std.Show, Copy)
+pub enum InputAction {
+    None,
+    Changed,
+    Submit,
+    Cancel,
+}
+
+/// Direction of a committed document edit recorded by `TextInputState`.
+@derive(std.Eq, std.Show, Copy)
+pub enum EditKind {
+    Replace,
+    Undo,
+    Redo,
+}
+
+/// One committed edit produced by `TextInputState`, carrying its kind and exact `ui.doc` byte delta.
+@derive(std.Eq, Copy)
+pub struct InputEdit {
+    pub kind: EditKind,
+    pub delta: ui.doc.EditDelta,
+}
+
+/// Editable text input state: a committed UTF-8 document, caret byte offset,
+/// multi-line flag, viewport scroll offsets, and a revision-synchronized text cache.
+pub struct TextInputState {
+    priv doc: ui.doc.Document,
+    priv caret_pos: u64,
+    priv multiline: bool,
+    priv scroll_x: u32,
+    priv scroll_y: u32,
+    priv last_view_w: u16 = 0u16,
+    priv last_view_h: u16 = 0u16,
+    priv cache: str,
+    priv cache_rev: u64,
+    priv cache_valid: bool,
+    priv width_method: ui.tokens.WidthMethod = ui.tokens.WidthMethod.Unicode,
+    priv goal_col: Option<u64> = .None,
+    priv last_edit: Option<InputEdit> = .None,
+    priv history_limit: ui.doc.HistoryLimit = ui.doc.HistoryLimit {},
+}
+
+/// Sets the grapheme width method used for caret column, vertical movement, and scroll calculations.
+pub fn TextInputState.set_width_method(mut s: TextInputState, method: ui.tokens.WidthMethod) {
+    if s.width_method != method {
+        s.width_method = method
+        s.goal_col = .None
+    }
+}
+
+priv fn input_state_new(multiline: bool, limit: ui.doc.HistoryLimit) -> TextInputState {
+    TextInputState {
+        doc: ui.doc.Document.new("", limit),
+        caret_pos: 0,
+        multiline,
+        scroll_x: 0,
+        scroll_y: 0,
+        cache: "",
+        cache_rev: 0,
+        cache_valid: false,
+        history_limit: limit,
+    }
+}
+
+/// Creates an empty single-line input with the default `ui.doc` history limit.
+pub fn TextInputState.single_line() -> TextInputState {
+    input_state_new(false, ui.doc.HistoryLimit {})
+}
+
+/// Creates an empty multi-line input with the default `ui.doc` history limit.
+pub fn TextInputState.multiline() -> TextInputState {
+    input_state_new(true, ui.doc.HistoryLimit {})
+}
+
+/// Returns `s` with a custom `ui.doc` history limit (preserved across subsequent `set_text` and
+/// `clear` calls), resetting retained undo/redo history and revision to 0 while keeping the current
+/// text and caret.
+pub fn TextInputState.with_history_limit(move s: TextInputState, limit: ui.doc.HistoryLimit) -> TextInputState {
+    let out = move s
+    out.set_history_limit(limit)
+    out
+}
+
+/// Updates the `ui.doc` history limit (preserved across `set_text` and `clear`), resetting retained
+/// undo/redo history and revision to 0 while keeping the current text and caret.
+pub fn TextInputState.set_history_limit(mut s: TextInputState, limit: ui.doc.HistoryLimit) {
+    let pos = s.caret_pos
+    s.history_limit = limit
+    s.doc = ui.doc.Document.new(s.doc.to_str(), limit)
+    s.caret_pos = pos
+    s.cache_valid = false
+    s.last_edit = .None
+}
+
+priv fn has_newline(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte2(bs, 0u64, bs.len(), '\n', '\r') < bs.len()
+}
+
+/// Applies the single-line newline policy (matching `terminal.push_sanitized`: drop CR, map LF to space).
+priv fn normalize_single_line(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out = std.text.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let hit = std.bytes.find_byte2(bs, i, n, '\r', '\n')
+        if hit > i { out.push(s[i..hit]) }
+        if hit >= n { break }
+        if bs[hit] == '\n' { out.push(" ") }
+        i = hit + 1
+    }
+    out
+}
+
+/// Normalizes CRLF and bare CR line breaks to LF for multi-line pastes before sanitization.
+priv fn normalize_multiline_cr(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let hit = std.bytes.find_byte(bs, i, n, '\r')
+        if hit > i { out.push(s[i..hit]) }
+        if hit >= n { break }
+        out.push("\n")
+        i = if hit + 1 < n && bs[hit + 1] == '\n' { hit + 2 } else { hit + 1 }
+    }
+    out
+}
+
+/// Returns `s` seeded with `text`, placing the caret at the end and resetting scroll, undo/redo
+/// history, revision, and any pending edit delta while preserving single/multi-line mode,
+/// `width_method`, and `history_limit`.
+pub fn TextInputState.with_text(move s: TextInputState, move text: str) -> TextInputState {
+    let out = move s
+    out.set_text(move text)
+    out
+}
+
+/// Saturates a `u64` to `u32`.
+priv fn saturate_u32(v: u64) -> u32 {
+    if v > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { v.to_u32() }
+}
+
+/// Clamps `at` into `text` and floors it to a scalar boundary.
+priv fn clamp_offset(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        text.len()
+    } else {
+        std.text.floor_char_boundary(text, at)
+    }
+}
+
+/// Refreshes `s.cache` from the document only when revision or validity changed.
+priv fn sync_cache(mut s: TextInputState) {
+    let rev = ui.doc.Document.rev(s.doc)
+    if !s.cache_valid || s.cache_rev != rev {
+        s.cache.clear()
+        s.doc.push_text(mut s.cache)
+        s.cache_rev = rev
+        s.cache_valid = true
+    }
+}
+
+/// Converts an operation result to `Changed` or `None`.
+priv fn input_action(ok: bool) -> InputAction {
+    if ok { InputAction.Changed } else { InputAction.None }
+}
+
+/// Applies a replacement over `start..end`, then moves the caret to the insertion end.
+priv fn input_replace(mut s: TextInputState, start: u64, end: u64, text: str) -> bool {
+    s.last_edit = .None
+    let rev = ui.doc.Document.rev(s.doc)
+    let sel = ui.doc.Selection { anchor: start, caret: end }
+    let stored = if !s.multiline && has_newline(text) { normalize_single_line(text) } else { text.clone() }
+    let edit = ui.doc.Edit.Replace { selection: sel, text: move stored }
+    match s.doc.apply(rev, edit) {
+        .Some(delta) => {
+            s.cache_valid = false
+            sync_cache(mut s)
+            s.caret_pos = ui.doc.boundary(s.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
+            s.goal_col = .None
+            s.last_edit = .Some(InputEdit { kind: EditKind.Replace, delta })
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Applies undo or redo and moves the caret to the replayed splice end.
+priv fn step_history(mut s: TextInputState, redo: bool) -> bool {
+    s.last_edit = .None
+    let rev = ui.doc.Document.rev(s.doc)
+    let edit = if redo { ui.doc.Edit.Redo } else { ui.doc.Edit.Undo }
+    match s.doc.apply(rev, edit) {
+        .Some(delta) => {
+            s.cache_valid = false
+            sync_cache(mut s)
+            s.caret_pos = ui.doc.boundary(s.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
+            s.goal_col = .None
+            s.last_edit = .Some(InputEdit { kind: if redo { EditKind.Redo } else { EditKind.Undo }, delta })
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Matches a Ctrl+letter chord by typed scalar, uppercase, or C0 fallback byte.
+priv fn ctrl_key_matches(code: u32, letter: u32) -> bool {
+    let want = tui.engine.lower_ascii(letter)
+    if tui.engine.lower_ascii(code) == want { return true }
+    if letter >= 'a' && letter <= 'z' && code == letter - 96 { return true }
+    false
+}
+
+/// Whitespace scalar predicate (ASCII plus common Unicode breaks).
+priv fn is_space_cp(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+        || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Word scalar predicate: ASCII alphanumerics/underscore and non-space, non-symbol Unicode.
+priv fn is_word_cp(c: u32) -> bool {
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    if c == '_' { return true }
+    if c < 128 { return false }
+    if is_space_cp(c) { return false }
+    if (c >= 0x2000 && c <= 0x206F) || (c >= 0x2190 && c <= 0x2BFF)
+        || (c >= 0x3000 && c <= 0x303F) || (c >= 0x1F000 && c <= 0x1FAFF) {
+        return false
+    }
+    true
+}
+
+/// Character class at a scalar boundary: 1 space, 2 word, 3 symbol, 0 end.
+priv fn char_class_at(text: str, at: u64) -> u8 {
+    if at >= text.len() { return 0u8 }
+    let c = text.scalar_at(at)
+    if is_space_cp(c) { 1u8 }
+    else if is_word_cp(c) { 2u8 }
+    else { 3u8 }
+}
+
+/// Start of the word before `at` (skips trailing spaces first).
+priv fn prev_word(text: str, at: u64) -> u64 {
+    let p = clamp_offset(text, at)
+    while p > 0 {
+        let q = std.text.prev_grapheme(text, p)
+        if char_class_at(text, q) != 1 { break }
+        p = q
+    }
+    if p == 0 { return 0u64 }
+    let q0 = std.text.prev_grapheme(text, p)
+    let cls = char_class_at(text, q0)
+    while p > 0 {
+        let q = std.text.prev_grapheme(text, p)
+        if char_class_at(text, q) != cls { break }
+        p = q
+    }
+    p
+}
+
+/// End of the word after `at` (skips leading spaces first).
+priv fn next_word(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = clamp_offset(text, at)
+    while p < n {
+        if char_class_at(text, p) != 1 { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    if p >= n { return n }
+    let cls = char_class_at(text, p)
+    while p < n {
+        if char_class_at(text, p) != cls { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    p
+}
+
+/// Byte offset of the first byte on the line containing `at`.
+priv fn input_line_start(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    let res: u64 = loop (i: u64 = p) {
+        if i == 0 {
+            break 0u64
+        } else if text.byte(i - 1) == '\n' {
+            break i
+        } else {
+            continue(i - 1)
+        }
+    }
+    res
+}
+
+/// Returns `(content_end, nl_pos)` for the line containing `at` (without splitting CRLF).
+priv fn input_line_bounds(text: str, at: u64) -> (u64, u64) {
+    tui.engine.line_bounds(text, input_line_start(text, at), text.len())
+}
+
+/// Maps a terminal cell column inside `start..end` to the nearest grapheme boundary.
+priv fn col_to_offset(text: str, start: u64, end: u64, target_col: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let pos = start
+    let col = 0u64
+    while pos < end {
+        if col >= target_col { break }
+        let next = std.text.next_grapheme(text, pos)
+        let stop = if next > end { end } else { next }
+        let w = ui.tokens.cluster_width_with(text, pos, stop, wm)
+        if col + w > target_col { break }
+        col += w
+        pos = stop
+    }
+    pos
+}
+
+/// Computes wide logical `(col, row)` in terminal cells for byte offset `caret` within `text`.
+priv fn caret_coords(text: str, caret: u64, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    let p = clamp_offset(text, caret)
+    let bs: [u8] = text
+    let row = if p > 0 { std.bytes.count_byte(bs[0u64..p], 10u8) } else { 0u64 }
+    let line_start = if row == 0 {
+        0u64
+    } else {
+        match std.bytes.rfind_byte(bs[0u64..p], 10u8) {
+            .Some(idx) => idx + 1,
+            .None => 0u64,
+        }
+    }
+    let col = ui.tokens.str_width_range_with(text, line_start, p, wm, 0u64)
+    (col, row)
+}
+
+/// Moves the caret left by one grapheme or word step.
+priv fn move_left(mut s: TextInputState, word: bool) {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    s.caret_pos = if word {
+        prev_word(s.cache, p)
+    } else if p == 0 {
+        0u64
+    } else {
+        std.text.prev_grapheme(s.cache, p)
+    }
+    s.goal_col = .None
+}
+
+/// Moves the caret right by one grapheme or word step.
+priv fn move_right(mut s: TextInputState, word: bool) {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let n = s.cache.len()
+    s.caret_pos = if word {
+        next_word(s.cache, p)
+    } else if p >= n {
+        n
+    } else {
+        std.text.next_grapheme(s.cache, p)
+    }
+    s.goal_col = .None
+}
+
+/// Moves the caret to the start of the current line (or document in single-line mode).
+priv fn move_home(mut s: TextInputState) {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    s.caret_pos = if s.multiline { input_line_start(s.cache, p) } else { 0u64 }
+    s.goal_col = .None
+}
+
+/// Moves the caret to the end of the current line content (before CRLF/LF), or document end in
+/// single-line mode.
+priv fn move_end(mut s: TextInputState) {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    s.caret_pos = if s.multiline {
+        let (ce, _nl) = input_line_bounds(s.cache, p)
+        ce
+    } else {
+        s.cache.len()
+    }
+    s.goal_col = .None
+}
+
+/// Moves the caret to the previous or next line while preserving cell column and CRLF boundaries.
+priv fn move_vertical(mut s: TextInputState, up: bool) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let start = input_line_start(s.cache, p)
+    let (_ce, nl) = tui.engine.line_bounds(s.cache, start, s.cache.len())
+    if up && start == 0 { return false }
+    if !up && nl >= s.cache.len() { return false }
+    let col = match s.goal_col {
+        .Some(c) => c,
+        .None => ui.tokens.str_width_range_with(s.cache, start, p, s.width_method, 0u64),
+    }
+    if up {
+        let prev_nl = start - 1
+        let prev_start = input_line_start(s.cache, prev_nl)
+        let prev_ce = if prev_nl > prev_start && s.cache.byte(prev_nl - 1) == '\r' {
+            prev_nl - 1
+        } else {
+            prev_nl
+        }
+        s.caret_pos = col_to_offset(s.cache, prev_start, prev_ce, col, s.width_method)
+    } else {
+        let next_start = nl + 1
+        let (next_ce, _nnl) = tui.engine.line_bounds(s.cache, next_start, s.cache.len())
+        s.caret_pos = col_to_offset(s.cache, next_start, next_ce, col, s.width_method)
+    }
+    s.goal_col = .Some(col)
+    true
+}
+
+/// Deletes the grapheme cluster before the caret.
+priv fn backspace(mut s: TextInputState) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    if p == 0 { s.last_edit = .None; return false }
+    let q = std.text.prev_grapheme(s.cache, p)
+    input_replace(mut s, q, p, "")
+}
+
+/// Deletes the grapheme cluster after the caret.
+priv fn delete_forward(mut s: TextInputState) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    if p >= s.cache.len() { return input_replace(mut s, p, p, "") }
+    let q = std.text.next_grapheme(s.cache, p)
+    input_replace(mut s, p, q, "")
+}
+
+/// Kills from the caret to the end of the line content (preserving CRLF/LF), or deletes the entire
+/// line terminator when already at content end.
+priv fn kill_to_end(mut s: TextInputState) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let (ce, nl) = input_line_bounds(s.cache, p)
+    let end = if p < ce {
+        ce
+    } else if nl < s.cache.len() {
+        nl + 1
+    } else {
+        ce
+    }
+    if end <= p { s.last_edit = .None; return false }
+    input_replace(mut s, p, end, "")
+}
+
+/// Kills from the start of the current line to the caret.
+priv fn kill_to_start(mut s: TextInputState) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let start = input_line_start(s.cache, p)
+    if start >= p { s.last_edit = .None; return false }
+    input_replace(mut s, start, p, "")
+}
+
+/// Deletes the previous word before the caret.
+priv fn kill_word(mut s: TextInputState) -> bool {
+    sync_cache(mut s)
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let target = prev_word(s.cache, p)
+    if target >= p { s.last_edit = .None; return false }
+    input_replace(mut s, target, p, "")
+}
+
+/// Replaces the whole document and resets caret, history, and any pending edit delta.
+pub fn TextInputState.set_text(mut s: TextInputState, move text: str) {
+    let stored = if !s.multiline && has_newline(text) { normalize_single_line(text) } else { move text }
+    s.doc = ui.doc.Document.new(move stored, s.history_limit)
+    s.caret_pos = ui.doc.Document.len(s.doc)
+    s.goal_col = .None
+    s.scroll_x = 0
+    s.scroll_y = 0
+    s.cache_valid = false
+    s.last_edit = .None
+}
+
+/// Current committed document revision (0 for the initial text, incremented on every edit).
+pub fn TextInputState.rev(s: TextInputState) -> u64 {
+    ui.doc.Document.rev(s.doc)
+}
+
+/// Number of undo entries currently retained by the underlying `ui.doc.Document`.
+pub fn TextInputState.undo_len(s: TextInputState) -> u64 {
+    ui.doc.Document.undo_len(s.doc)
+}
+
+/// Number of redo entries currently retained by the underlying `ui.doc.Document`.
+pub fn TextInputState.redo_len(s: TextInputState) -> u64 {
+    ui.doc.Document.redo_len(s.doc)
+}
+
+/// Consumes and returns the most recent committed edit since the last call, `set_text`, or edit attempt.
+pub fn TextInputState.take_last_edit(mut s: TextInputState) -> Option<InputEdit> {
+    let ev = s.last_edit
+    s.last_edit = .None
+    ev
+}
+
+/// Replaces byte range `start..end` (snapped to grapheme clusters by `ui.doc`) as one undoable edit.
+pub fn TextInputState.replace_range(mut s: TextInputState, start: u64, end: u64, text: str) -> bool {
+    input_replace(mut s, start, end, text)
+}
+
+/// Returns a cloned copy of the committed document text.
+pub fn TextInputState.text(s: TextInputState) -> str {
+    ui.doc.Document.to_str(s.doc)
+}
+
+/// Whether the document has no bytes.
+pub fn TextInputState.is_empty(s: TextInputState) -> bool {
+    ui.doc.Document.len(s.doc) == 0
+}
+
+/// Number of newline-delimited lines in the document (at least 1), without cloning.
+pub fn TextInputState.line_count(s: TextInputState) -> u64 {
+    ui.doc.Document.line_count(s.doc)
+}
+
+/// Current caret byte offset in the document.
+pub fn TextInputState.caret(s: TextInputState) -> u64 {
+    s.caret_pos
+}
+
+/// Clears the input and resets the caret to zero.
+pub fn TextInputState.clear(mut s: TextInputState) {
+    s.set_text("")
+}
+
+/// Inserts `text` at the caret and returns whether the document changed.
+pub fn TextInputState.insert(mut s: TextInputState, text: str) -> bool {
+    let p = s.caret_pos
+    input_replace(mut s, p, p, text)
+}
+
+/// Sanitizes untrusted clipboard text and inserts it in one document edit.
+/// Multi-line inputs normalize CR and CRLF line breaks to LF before sanitization.
+pub fn TextInputState.paste(mut s: TextInputState, raw: str) -> bool {
+    if terminal.has_term_hazard(raw) {
+        let b = std.bytes.Bytes.with_capacity(raw.len())
+        let bs: [u8] = raw
+        if s.multiline && std.bytes.find_byte(bs, 0, bs.len(), '\r') < bs.len() {
+            let norm = normalize_multiline_cr(raw)
+            terminal.push_sanitized(mut b, norm, true)
+        } else {
+            terminal.push_sanitized(mut b, raw, s.multiline)
+        }
+        let clean = std.bytes.Bytes.into_str_lossy(move b)
+        s.insert(clean)
+    } else {
+        s.insert(raw)
+    }
+}
+
+/// Returns the caret position as wide logical `(col, row)` in terminal cells.
+pub fn TextInputState.cursor_coords(mut s: TextInputState) -> (u64, u64) {
+    sync_cache(mut s)
+    caret_coords(s.cache, s.caret_pos, s.width_method)
+}
+
+/// Handles one decoded terminal key event (`press`, `repeat`, or `release`).
+pub fn TextInputState.handle_key(mut s: TextInputState, key: KeyEvent) -> InputAction {
+    let KeyEvent { code, mods, kind } = key
+    if kind == terminal.KEY_RELEASE { return InputAction.None }
+    if code == terminal.KEY_ESCAPE {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        return InputAction.Cancel
+    }
+    // Note: `pkg/terminal/input.blood:270-271` normalizes legacy LF (0x0A) to `KEY_ENTER` with
+    // `mods == 0`, so only direct numeric 10 (here) and decoded Kitty Ctrl-J (below) distinguish it.
+    let extra_mods = tui.engine.KEY_EXTRA_MODS
+    if code == 10 {
+        if (mods & (terminal.MOD_SHIFT | extra_mods)) != 0 { return InputAction.None }
+        if (mods & terminal.MOD_CTRL) != 0 {
+            if s.multiline { return input_action(s.insert("\n")) }
+            return InputAction.None
+        }
+        if !s.multiline { return InputAction.Submit }
+        return input_action(s.insert("\n"))
+    }
+    if code == terminal.KEY_ENTER {
+        if (mods & (tui.engine.KEY_MOD_MASK & ~(terminal.MOD_SHIFT | terminal.MOD_ALT))) != 0 { return InputAction.None }
+        if !s.multiline { return InputAction.Submit }
+        if (mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) != 0 {
+            return input_action(s.insert("\n"))
+        }
+        return InputAction.Submit
+    }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && (mods & extra_mods) == 0 {
+        let shift = (mods & terminal.MOD_SHIFT) != 0
+        if ctrl_key_matches(code, 'z') {
+            return input_action(step_history(mut s, shift))
+        }
+        if !shift {
+            if ctrl_key_matches(code, 'j') {
+                if s.multiline {
+                    return input_action(s.insert("\n"))
+                }
+                return InputAction.None
+            }
+            if ctrl_key_matches(code, 'a') {
+                move_home(mut s)
+                return InputAction.None
+            }
+            if ctrl_key_matches(code, 'e') {
+                move_end(mut s)
+                return InputAction.None
+            }
+            if ctrl_key_matches(code, 'k') { return input_action(kill_to_end(mut s)) }
+            if ctrl_key_matches(code, 'u') { return input_action(kill_to_start(mut s)) }
+            if ctrl_key_matches(code, 'w') { return input_action(kill_word(mut s)) }
+            if ctrl_key_matches(code, 'y') { return input_action(step_history(mut s, true)) }
+        }
+    }
+    let word_step = (mods & (terminal.MOD_ALT | terminal.MOD_CTRL)) != 0
+    if code == terminal.KEY_LEFT {
+        if (mods & (tui.engine.KEY_MOD_MASK & ~(terminal.MOD_ALT | terminal.MOD_CTRL))) != 0 { return InputAction.None }
+        move_left(mut s, word_step)
+        return InputAction.None
+    }
+    if code == terminal.KEY_RIGHT {
+        if (mods & (tui.engine.KEY_MOD_MASK & ~(terminal.MOD_ALT | terminal.MOD_CTRL))) != 0 { return InputAction.None }
+        move_right(mut s, word_step)
+        return InputAction.None
+    }
+    if code == terminal.KEY_UP {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        if s.multiline { let _ = move_vertical(mut s, true) }
+        return InputAction.None
+    }
+    if code == terminal.KEY_DOWN {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        if s.multiline { let _ = move_vertical(mut s, false) }
+        return InputAction.None
+    }
+    if code == terminal.KEY_HOME {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        move_home(mut s)
+        return InputAction.None
+    }
+    if code == terminal.KEY_END {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        move_end(mut s)
+        return InputAction.None
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        return input_action(backspace(mut s))
+    }
+    if code == terminal.KEY_DELETE {
+        if (mods & tui.engine.KEY_MOD_MASK) != 0 { return InputAction.None }
+        return input_action(delete_forward(mut s))
+    }
+    if code >= 32 && code != 127 && code <= 0x10FFFF
+        && !(code >= 0x80 && code <= 0x9F)
+        && !(code >= 0xD800 && code <= 0xDFFF)
+        && !(code >= 0xE000 && code <= 0xF8FF)
+        && !terminal.is_term_hazard(code)
+        // Reject all non-shift, non-lock Kitty modifier bits (including Hyper=16 and Meta=32).
+        && (mods & (terminal.MOD_CTRL | extra_mods)) == 0 {
+        let ch = std.text.from_scalar(code)
+        return input_action(s.insert(ch))
+    }
+    InputAction.None
+}
+
+priv fn sync_scroll_at(mut s: TextInputState, view_w: u16, view_h: u16, x: u64, y: u64) {
+    sync_cache(mut s)
+    s.last_view_w = view_w
+    s.last_view_h = view_h
+    let w = if view_w == 0 { 1u64 } else { view_w.to_u64() }
+    let h = if view_h == 0 { 1u64 } else { view_h.to_u64() }
+    let p = clamp_offset(s.cache, s.caret_pos)
+    let ls = input_line_start(s.cache, p)
+    let (ce, _nl) = tui.engine.line_bounds(s.cache, ls, s.cache.len())
+    let caret_w = if p < ce {
+        let cl_end = std.text.cluster_bounded(s.cache, p, ce).end
+        if cl_end > p {
+            let (_ps, _pe, cw, _np) = terminal.next_cluster_piece(s.cache, p, cl_end, s.width_method)
+            std.num.max<u64>(1u64, std.num.min<u64>(cw, w))
+        } else {
+            1u64
+        }
+    } else {
+        1u64
+    }
+    let sx = s.scroll_x.to_u64()
+    let sy = s.scroll_y.to_u64()
+    let right_span = w - caret_w
+    let nx0 = if x < sx { x } else if x - sx > right_span { x - right_span } else { sx }
+    let ny0 = if y < sy { y } else if y >= sy + h { y - h + 1 } else { sy }
+    let line_cols0 = if p >= ce {
+        x
+    } else {
+        ui.tokens.str_width_range_with(s.cache, ls, ce, s.width_method, 0u64)
+    }
+    let line_cols = if line_cols0 > x { line_cols0 } else { x }
+    let max_sx = if line_cols + 1 > w { line_cols + 1 - w } else { 0u64 }
+    let nx = if nx0 > max_sx { max_sx } else { nx0 }
+    let doc_lines = s.line_count()
+    let num_lines = if doc_lines > y + 1 { doc_lines } else { y + 1 }
+    let max_sy = if num_lines > h { num_lines - h } else { 0u64 }
+    let ny = if ny0 > max_sy { max_sy } else { ny0 }
+    s.scroll_x = saturate_u32(nx)
+    s.scroll_y = saturate_u32(ny)
+}
+
+/// Adjusts `scroll_x` / `scroll_y` so the caret stays inside `view_w` by `view_h` cells.
+pub fn TextInputState.sync_scroll(mut s: TextInputState, view_w: u16, view_h: u16) {
+    let (x, y) = s.cursor_coords()
+    sync_scroll_at(mut s, view_w, view_h, x, y)
+}
+
+/// Sets `method` and adjusts `scroll_x` / `scroll_y` so the caret stays inside `view_w` by `view_h`.
+pub fn TextInputState.sync_scroll_with(mut s: TextInputState, view_w: u16, view_h: u16, method: ui.tokens.WidthMethod) {
+    s.set_width_method(method)
+    s.sync_scroll(view_w, view_h)
+}
+
+/// Flat visual and sizing options for `text_input` and `text_input_themed` (`size_of <= 40`, `Copy`).
+@derive(std.Default, std.Show, Copy)
+pub struct TextInputOptions {
+    pub foreground: Color = Color {},
+    pub background: Color = Color {},
+    pub border_color: Color = Color {},
+    pub placeholder_color: Color = Color {},
+    pub padding: Insets = Insets {},
+    pub width: Sizing = .Fill,
+    pub height: Sizing = .Hug,
+    pub attributes: u16 = 0,
+    pub border: Border = .None,
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub reverse: bool = false,
+    pub strike: bool = false,
+    pub disabled: bool = false,
+}
+
+@inline
+pub fn TextInputOptions.resolved_attributes(o: TextInputOptions) -> u16 {
+    Style { attributes: o.attributes, bold: o.bold, dim: o.dim, italic: o.italic, underline: o.underline, reverse: o.reverse, strike: o.strike }.resolved_attributes()
+}
+
+impl std.Eq for TextInputOptions {
+    @inline
+    fn eq(a: TextInputOptions, b: TextInputOptions) -> bool {
+        a.foreground == b.foreground
+            && a.background == b.background
+            && a.border_color == b.border_color
+            && a.placeholder_color == b.placeholder_color
+            && a.padding == b.padding
+            && a.width == b.width
+            && a.height == b.height
+            && a.resolved_attributes() == b.resolved_attributes()
+            && a.border == b.border
+            && a.disabled == b.disabled
+    }
+}
+
+priv fn emit_input<Msg>(
+    mut v: View<Msg>,
+    key: str,
+    mut state: TextInputState,
+    placeholder: str,
+    options: TextInputOptions,
+) {
+    let method_changed = state.width_method != v.width_method
+    state.set_width_method(v.width_method)
+    let (cx, cy) = state.cursor_coords()
+    if method_changed && (state.last_view_w > 0 || state.last_view_h > 0) {
+        sync_scroll_at(mut state, state.last_view_w, state.last_view_h, cx, cy)
+    }
+    let empty = state.is_empty()
+    let opts = InputOptions {
+        width: options.width,
+        height: options.height,
+        foreground: options.foreground,
+        background: options.background,
+        border_color: options.border_color,
+        placeholder_color: options.placeholder_color,
+        padding: options.padding,
+        attributes: options.resolved_attributes(),
+        border: options.border,
+        cursor_col: saturate_u32(cx),
+        cursor_row: saturate_u32(cy),
+        scroll_x: state.scroll_x,
+        scroll_y: state.scroll_y,
+        multiline: state.multiline,
+        is_placeholder: empty,
+        disabled: options.disabled,
+    }
+    if empty {
+        v.input_box(key, placeholder, opts)
+    } else {
+        v.input_box(key, state.cache, opts)
+    }
+}
+
+/// Declares a text input box styled and sized by `options`.
+/// If `v.width_method` differs from `state.width_method` and `sync_scroll` ran previously, scroll
+/// offsets are recomputed once under `v.width_method` so scroll and caret agree on the first frame.
+/// Read `v.last_id()` (or `v.child_id(key)`) when you need its identity.
+pub fn text_input<Msg>(mut v: View<Msg>, key: str, mut state: TextInputState, placeholder: str, options: TextInputOptions = TextInputOptions {}) {
+    emit_input(mut v, key, mut state, placeholder, options)
+}
+
+/// Declares a themed text input box for `state`, showing `placeholder` when empty.
+/// Unset colors default to the active `v.theme`.
+pub fn text_input_themed<Msg>(
+    mut v: View<Msg>,
+    key: str,
+    mut state: TextInputState,
+    placeholder: str,
+    options: TextInputOptions = TextInputOptions {},
+) {
+    let focused = v.is_focused(v.child_id(key))
+    let foreground = if options.foreground.is_default() { v.theme.text.foreground } else { options.foreground }
+    let background = if options.background.is_default() { v.theme.sunken } else { options.background }
+    let border_color = if !options.border_color.is_default() {
+        options.border_color
+    } else if focused {
+        v.theme.border_focus
+    } else {
+        v.theme.border
+    }
+    let placeholder_color = if options.placeholder_color.is_default() { v.theme.faint.foreground } else { options.placeholder_color }
+    emit_input(mut v, key, mut state, placeholder, TextInputOptions {
+        foreground,
+        background,
+        border_color,
+        placeholder_color,
+        ..options
+    })
+}

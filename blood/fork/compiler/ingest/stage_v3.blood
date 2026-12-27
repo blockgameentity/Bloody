@@ -1,0 +1,1362 @@
+/// Source staging: `stage_projected`, `stage_mounted`, and `stage_profiled` turn an
+/// `IngestDelta` into a `Candidate` with canonical `moves`, deduplicated `Kind.SlotForm` /
+/// `Kind.Text` / `Kind.SourceMap` `records`, and M1 declaration projections.
+namespace blood.ingest;
+
+/// Whether a faulted `Candidate` may proceed (`Always` for partial loads; `WhenClean` for clean checks).
+@derive(Eq, Copy)
+pub enum CommitRule { Always, WhenClean }
+
+/// Whether staging retains per-file projection metadata for `NameProjector.new`.
+/// Normal ingest passes `.Skip` and pays zero extra work or allocation. Under `.Projection`,
+/// staging also stops early on any M1 or derive-planning fault (not only `sv3_blocks_stage`), and
+/// retained `own_pins`, `synth_parents`, `inline_claims`, and (when `fallback` is `.Overlay`)
+/// `fn_targets` cover only the current `delta` (not retained entries of an initial `NameIndex`
+/// passed to `stage_mounted`). `assumed_public` is an M2-only temporary overlay of absent public
+/// item names (skipping names or `std.test`/`std.testing` aliases already present in `NameIndex`);
+/// entries are removed right after M2 so `cand.index` stays untouched. When `assumed_public` or
+/// `fallback`'s `names` is non-empty, the returned `Candidate` must not be committed.
+@derive(Eq)
+pub enum StageMeta {
+    Skip
+    Projection { assumed_public: Vec<str> = [], fallback: StageMeta.Fallback = .Skip }
+}
+
+/// Whether [[StageMeta.Projection]] collects staged function-target handles and applies a
+/// miss-only `DotSnapshot.fallback` overlay during M2.
+@derive(Eq)
+pub enum StageMeta.Fallback {
+    /// Skip `fn_targets` collection and M2 fallback (zero extra work or allocation).
+    Skip
+    /// Collect staged `fn_targets` for [[NameProjector.fallback_names]] and, when `names` is
+    /// non-empty, overlay `names` as a miss-only `DotSnapshot.fallback` during M2. Built while
+    /// `assumed_public` is temporarily present in `NameIndex` (so entries equal to or nested under
+    /// `assumed_public` are skipped during M2, using [[Candidate.allows_fallback]] rules; never
+    /// inserted into `cand.index`).
+    Overlay { names: Vec<str> = [] }
+}
+
+/// Whether `Candidate` retains partial-restage shadow and digest tables on `Candidate.index`
+/// and changed keys on `Candidate.diff` for a later `stage_mounted` or `stage_profiled` call.
+/// A `.Skip` stage leaves `Candidate.diff` empty (skipping recording when `initial` has no live
+/// entries, frozen trait outputs, or frozen privates) and marks `Candidate.index` one-shot,
+/// rejecting it with `Corrupt` if
+/// passed back as `names` or `initial`.
+@derive(Eq, Copy)
+pub enum RestageTables {
+    Keep
+    Skip
+}
+
+/// Extra metadata retained on `Candidate` only when staged with `StageMeta.Projection`.
+priv struct ProjectionMeta {
+    /// Non-empty same-file pins for private synthetic derive companions, keyed by file path.
+    priv own_pins: Map<str, Vec<ProjectedName>>
+    /// Lineages of declarations with generated synthetic `@deriver` companions.
+    priv synth_parents: Set<Lineage>
+    /// Lineages of inline `@derive` claim markers (and 1-hop expanded leaves) on non-`Fn` items.
+    priv inline_claims: Set<Lineage>
+    /// Slot-target handles of staged `fn` / `Sig` items (including synthetic `OutKind.Fn` outputs),
+    /// collected only under `StageMeta.Fallback.Overlay` so ordinary projections pay zero work.
+    priv fn_targets: Option<Set<blood.Hash>>
+    /// Miss-only fallback overlay built during M2 (while `assumed_public` was in `ix`) when
+    /// `StageMeta.Fallback.Overlay` carried non-empty `names`.
+    priv fallback: Option<blood.resolve.FallbackNames>
+}
+
+/// Pure staged transaction before any store writes: canonical `moves`, deduplicated
+/// and `Kind.SlotForm`/`Kind.Text`/`Kind.SourceMap` `records`.
+pub struct Candidate {
+    projections: Map<str, ItemProjection> = Map.new()
+    index: NameIndex = NameIndex.empty()
+    /// Empty when staged with `RestageTables.Skip`.
+    diff: IndexDiff = IndexDiff {}
+    moves: Vec<Move> = []
+    records: Vec<Record> = []
+    checkout_files: Vec<CheckoutFile> = []
+    faults: Vec<LocatedFault> = []
+    /// The load's packages.
+    pkgs: Vec<blood.PkgMeta> = []
+    rule: CommitRule = CommitRule.WhenClean
+    priv projection_meta: Option<ProjectionMeta> = .None
+}
+
+/// Max total source bytes for keeping M1's parsed `Surface`s alive into local M2 (zero re-parse).
+pub const SV3_KEEP_SURF_MAX_BYTES: u64 = 4194304
+
+/// Max total source bytes for keeping M1's parsed `Surface`s alive into parallel M2: 128 MiB keeps
+/// the ~30 MB compiler workspace at one parse per file while bounding what a huge or adversarial
+/// workspace holds at once.
+pub const SV3_KEEP_SURF_PAR_MAX_BYTES: u64 = 134217728
+
+/// Bind project sources against the mounted declarations, not against a
+/// reconstruction of their source files. The worker count still belongs to the host.
+/// Under `StageMeta.Projection`, metadata covers only `delta`, not retained entries of `names`.
+pub fn stage_mounted(delta: IngestDelta, rule: CommitRule, workers: u64, move names: NameIndex, meta: StageMeta = .Skip) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let off = blood.drive_core.RunProfile.off()
+    stage_seeded(delta, rule, workers, .Some(move names), meta, .Keep, mut off)?
+}
+
+/// K2 needs declaration spellings while M1 still has the parsed syntax.
+pub fn stage_projected(delta: IngestDelta, rule: CommitRule, workers: u64, meta: StageMeta = .Skip) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let off = blood.drive_core.RunProfile.off()
+    stage_seeded(delta, rule, workers, .None, meta, .Keep, mut off)?
+}
+
+/// Stage `delta` (optionally seeded with `initial` mounted declarations) while charging
+/// `StageParse`, `StageIndex`, `StageBind`, and `StageRecords` spans to `prof`.
+/// Pass an active `prof` only inside a `FallbackFullStage` span so `ProfileStage.parent_stage`
+/// stays exact; an off profile reads no clock, RSS, or heap counters.
+/// Pass `restage: .Skip` for one-shot callers that never read `Candidate.diff` or pass
+/// `Candidate.index` back into `stage_mounted` or `stage_profiled`; the returned candidate
+/// leaves `diff.changed` empty, skips partial-restage shadow and digest tables, and fails
+/// closed with `Corrupt` if restaged.
+pub fn stage_profiled(
+    delta: IngestDelta,
+    rule: CommitRule,
+    workers: u64,
+    move initial: Option<NameIndex>,
+    mut prof: blood.drive_core.RunProfile,
+    meta: StageMeta = .Skip,
+    restage: RestageTables = .Keep,
+) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    stage_seeded(delta, rule, workers, move initial, meta, restage, mut prof)?
+}
+
+/// Report `Corrupt` before `Unsupported` whenever staged names overlap the mounted frozen library.
+priv fn sv3_fail_partial(ix: NameIndex, infos: Vec<M1FileInfo>) fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    if !ix.frozen.disjoint(infos, ix) {
+        fail blood.drive_core.Corrupt { what: "overlapping library names", at: 0 }
+    }
+    fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.DefKind }, site: blood.Site.Whole }
+}
+
+/// Phase flags captured and updated across `stage_seeded`.
+@derive(Copy)
+priv struct Sv3StageFlags {
+    keep_surfs: bool = false
+    has_rem_key: bool = false
+    has_rem_file: bool = false
+    had_rem: bool = false
+    had_base_entries: bool = false
+    had_frozen_outputs: bool = false
+    had_frozen_base: bool = false
+    any_reclassified: bool = false
+    has_shadow_track: bool = false
+    track_file_only: bool = false
+    has_claims: bool = false
+    has_dup: bool = false
+    snippet_owner_touched: bool = false
+    keep_projection_meta: bool = false
+    skip_diff: bool = false
+}
+
+/// Lazily populated set of file paths staged in the current `stage_seeded` call.
+priv struct Sv3StagedFiles {
+    files: Set<str> = Set.new<str>()
+    built: bool = false
+}
+
+priv fn sv3_outputs_have_op(outputs: Vec<M1DeriveOut>) -> bool {
+    for spec in outputs {
+        if spec is M1DeriveOut.Named { pattern, .. } && blood.derive_out_has_op(pattern) { return true }
+    }
+    false
+}
+
+priv fn sv3_has_op_trait(map: Map<Lineage, TraitDeriveOutputs>) -> bool {
+    for i in 0..map.len() {
+        if sv3_outputs_have_op(map.values.get(i).outputs) { return true }
+    }
+    false
+}
+
+priv fn sv3_op_derive_targets_changed(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    mut staged: Sv3StagedFiles,
+    before: Map<Lineage, Vec<str>>,
+) -> bool {
+    sv3_ensure_staged(mut staged, infos)
+    for i in 0..ix.op_derive_by_file.len() {
+        let owner = ix.op_derive_by_file.keys.get(i)
+        // Pathless snippets (`""`) skip `synth_by_file` eviction on restage, so a changed `{op}`
+        // service target always fails closed even when another pathless snippet is staged.
+        if owner != "" && staged.files.contains(owner) { continue }
+        for lin in ix.op_derive_by_file.values.get(i) {
+            match (before.get_view(lin), ix.service_ops.get_view(lin)) {
+                (.Some(a), .Some(b)) => if a != b { return true }
+                (.None, .None) => ()
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sv3_clear_staged_op_derives(mut ix: NameIndex, infos: Vec<M1FileInfo>) {
+    for info in infos {
+        let file = UnitOrigin.path(info.origin)
+        if file != "" { let _ = ix.op_derive_by_file.remove(file) }
+    }
+    if ix.op_derive_by_file.index_of_str_opt("") is .Some(si) {
+        let keep: Vec<Lineage> = []
+        for lin in ix.op_derive_by_file.values.get(si) {
+            if ix.used_lineages.contains(lin) { keep.push(lin) }
+        }
+        if keep.len() == 0 { let _ = ix.op_derive_by_file.remove("") }
+        else if keep.len() != ix.op_derive_by_file.values.get(si).len() { ix.op_derive_by_file.insert("", keep) }
+    }
+}
+
+priv struct Sv3RemovalState {
+    ix: NameIndex
+    diff: IndexDiff
+    move_list: Vec<Move>
+    before_pkgs: Vec<blood.PkgMeta>
+    before_trait_outputs: Map<Lineage, TraitDeriveOutputs>
+    before_service_ops: Map<Lineage, Vec<str>>
+    removed_privs: Map<NsShortKey, RemovedPriv>
+    prior_owners: Map<Lineage, (BindKey, str, OwnerSeed, bool)>
+    prior_file_only: Set<BindKey>
+    prior_files: Vec<u64>
+    prior_claim_keys: Set<BindKey>
+}
+
+priv struct Sv3AdmitOut {
+    own_lins: Vec<Vec<Lineage>>
+    claims: Declarations
+    file_only_flipped: Set<BindKey>
+    vis_only_keys: Set<BindKey>
+}
+
+priv struct Sv3DerivePlan {
+    synth: SynthPlan
+    children: Vec<ResolvedChild>
+    expand_memo: ExpandMemo
+}
+
+priv fn sv3_ensure_staged(mut staged: Sv3StagedFiles, infos: Vec<M1FileInfo>) {
+    if staged.built || infos.len() == 0 { return }
+    staged.built = true
+    staged.files.reserve(infos.len())
+    for info in infos { let _ = staged.files.insert(UnitOrigin.path(info.origin)) }
+}
+
+priv fn sv3_blocks_stage(faults: Vec<LocatedFault>) -> bool {
+    has_duplicate_declaration(faults) || has_external_foreign_ns_fault(faults)
+}
+
+priv fn sv3_clear_restage_tables(mut ix: NameIndex) {
+    ix.std_external_derives = Set.new()
+    ix.derive_shadow_pub = Map.new()
+    ix.derive_shadow_priv = Map.new()
+    ix.derive_shadow_own_priv = Map.new()
+    ix.derive_shadow_by_file = Map.new()
+    ix.expand_leaf_digests = Map.new()
+    ix.derive_target_digests = Map.new()
+    ix.op_derive_by_file = Map.new()
+}
+
+priv fn sv3_dup_candidate(move ix: NameIndex, move diff: IndexDiff, move faults: Vec<LocatedFault>, move pkgs: Vec<blood.PkgMeta>) -> Candidate {
+    let out_diff = if ix.restage is .Skip {
+        sv3_clear_restage_tables(mut ix)
+        IndexDiff {}
+    } else {
+        move diff
+    }
+    Candidate {
+        index: ix,
+        diff: out_diff,
+        faults: sv3_dedup_faults(faults),
+        rule: .WhenClean,
+        pkgs,
+    }
+}
+
+priv fn sv3_keep_surfs(units: UnitList, workers: u64, count: u64) -> bool {
+    // One parse per file: M1 keeps each file's `Surface` for M2 while the total source stays
+    // within budget: 128 MiB (`SV3_KEEP_SURF_PAR_MAX_BYTES`) when M2 forks, 4 MiB
+    // (`SV3_KEEP_SURF_MAX_BYTES`) on one thread. A stage over budget parses each file again in M2
+    // instead of holding every file's syntax at once.
+    let chunks = fb_chunks(workers, count)
+    let limit: u64 = if chunks > 1 { SV3_KEEP_SURF_PAR_MAX_BYTES } else { SV3_KEEP_SURF_MAX_BYTES }
+    let src_bytes: u64 = 0
+    for i in 0..count {
+        src_bytes = src_bytes + fb_unit_text_len(units, i)
+        if src_bytes > limit { break () }
+    }
+    src_bytes <= limit
+}
+
+priv fn sv3_seed_base_index(move initial: Option<NameIndex>) -> NameIndex {
+    let base_ix = match move initial {
+        .Some(index) => move index
+        .None => NameIndex.empty()
+    }
+    if base_ix.frozen.trait_outputs.len() > 0 {
+        for pair in base_ix.frozen.trait_outputs {
+            if base_ix.trait_outputs.get_view(pair.0) is .None {
+                base_ix.trait_outputs.insert(pair.0, pair.1.clone())
+            }
+        }
+    }
+    base_ix
+}
+
+priv fn sv3_classify_base(
+    base_ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    pkgs: Vec<blood.PkgMeta>,
+    rem_count: u64,
+    mut flags: Sv3StageFlags,
+) -> (Vec<blood.PkgMeta>, Map<Lineage, TraitDeriveOutputs>) {
+    flags.had_base_entries = base_ix.entries.len() > 0
+    flags.had_frozen_outputs = base_ix.frozen.trait_outputs.len() > 0
+    flags.had_frozen_base = flags.had_frozen_outputs
+        || base_ix.frozen.privs.slots.len() > 0
+        || base_ix.frozen.privs.rows.len() > 0
+    let before_pkgs: Vec<blood.PkgMeta> = if flags.had_base_entries || flags.had_frozen_base {
+        base_ix.pkgs.clone()
+    } else {
+        []
+    }
+    let before_trait_outputs: Map<Lineage, TraitDeriveOutputs> = if flags.had_base_entries && base_ix.trait_outputs.len() > 0 {
+        base_ix.trait_outputs.clone()
+    } else {
+        Map.new<Lineage, TraitDeriveOutputs>()
+    }
+    flags.any_reclassified = (flags.had_base_entries || flags.had_frozen_base)
+        && !sv3_same_pkgs(before_pkgs, pkgs)
+        && sv3_any_base_file_reclassified(base_ix, before_pkgs, pkgs)
+    flags.had_rem = rem_count > 0
+    flags.has_shadow_track = base_ix.std_external_derives.len() > 0 || base_ix.derive_shadow_by_file.len() > 0 || base_ix.op_derive_by_file.len() > 0
+    flags.track_file_only = flags.had_base_entries && base_ix.privs.len() > 0
+    // Without live entries, frozen trait outputs, or frozen privates, neither
+    // `sv3_check_partial_invalidation` nor the post-derive invalidation checks read
+    // `diff.changed`, so one-shot stages need not record it.
+    flags.skip_diff = base_ix.restage is .Skip && !flags.had_base_entries && !flags.had_frozen_base
+    flags.has_claims = infos.any(|info| info.decls.any(|d| d.claim is .Some))
+    (before_pkgs, before_trait_outputs)
+}
+
+priv fn sv3_prune_removed_metadata(
+    mut ix: NameIndex,
+    delta: IngestDelta,
+    infos: Vec<M1FileInfo>,
+    rem_synth: Vec<(str, u64)>,
+    rem_ext_files: Vec<str>,
+    flags: Sv3StageFlags,
+    mut diff: IndexDiff,
+    mut move_list: Vec<Move>,
+) {
+    // `RemoveFile` side-table eviction (`synth_by_file`, `std_external_derives`,
+    // `derive_shadow_*`, `op_derive_by_file`) already ran in `ix_apply_remove_file` -> `ix_drop_file_side_tables`
+    // for every non-empty path right above in `sv3_apply_removals`.
+    if flags.had_rem && ix.synth_by_file.len() > 0 {
+        for pair in rem_synth {
+            if delta.ops[pair.1] is DeltaOp.RemoveKey { key } { sv3_synth_drop_key(mut ix, pair.0, key) }
+        }
+    }
+    if flags.had_rem && flags.has_shadow_track {
+        for file in rem_ext_files {
+            if ix.by_file.index_of_str_opt(file) is .None {
+                let _ = ix.std_external_derives.remove(file)
+                drop_derive_shadow_file(mut ix, file)
+                if ix.op_derive_by_file.len() > 0 { let _ = ix.op_derive_by_file.remove(file) }
+            }
+        }
+    }
+    if ix.synth_by_file.len() > 0 {
+        let drop_seen: Set<BindKey> = Set.with_capacity<BindKey>(diff.changed.len() + 8)
+        for k in diff.changed { let _ = drop_seen.insert(k.clone()) }
+        for info in infos {
+            let file = UnitOrigin.path(info.origin)
+            if ix.synth_by_file.index_of_str_opt(file) is Option.Some(si) {
+                for k in ix.synth_by_file.values.get(si) {
+                    if ix.entries.get_view(k) is Option.Some(entry) && UnitOrigin.path(entry.owner) == file {
+                        if bind_store_name(k) is Option.Some(nm) { move_list.push(Move.Remove { name: nm }) }
+                    }
+                }
+            }
+            drop_file_synth_keys(mut ix, file, mut diff, mut drop_seen)
+        }
+    }
+}
+
+priv fn sv3_apply_removals(
+    move base_ix: NameIndex,
+    delta: IngestDelta,
+    infos: Vec<M1FileInfo>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut flags: Sv3StageFlags,
+) -> Sv3RemovalState {
+    let move_list: Vec<Move> = []
+    let rem_ops: Vec<DeltaOp> = []
+    for op in delta.ops {
+        match op {
+            // Vanished declarations of upserted files are pruned after `sv3_apply_m1_infos`.
+            DeltaOp.Upsert { .. } => ()
+            DeltaOp.RemoveKey { key } => {
+                flags.has_rem_key = true
+                rem_ops.push(DeltaOp.RemoveKey { key: key.clone() })
+                if bind_store_name(key) is Option.Some(nm) { move_list.push(Move.Remove { name: nm }) }
+            }
+            DeltaOp.RemoveFile { path } => {
+                flags.has_rem_file = true
+                rem_ops.push(DeltaOp.RemoveFile { path: path.clone() })
+                if (try base_ix.by_file.index_of(path)).ok() is Option.Some(fi) {
+                    for k in base_ix.by_file.values.get(fi) {
+                        if bind_store_name(k) is Option.Some(nm) { move_list.push(Move.Remove { name: nm }) }
+                    }
+                }
+            }
+        }
+    }
+    let (before_pkgs, before_trait_outputs) = sv3_classify_base(base_ix, infos, pkgs, rem_ops.len(), mut flags)
+    let before_service_ops: Map<Lineage, Vec<str>> = if flags.had_base_entries && base_ix.service_ops.len() > 0 && base_ix.op_derive_by_file.len() > 0 {
+        base_ix.service_ops.clone()
+    } else {
+        Map.new<Lineage, Vec<str>>()
+    }
+    let rem_synth: Vec<(str, u64)> = []
+    if flags.had_rem && base_ix.synth_by_file.len() > 0 {
+        for i in 0..delta.ops.len() {
+            if delta.ops[i] is DeltaOp.RemoveKey { key } && base_ix.entries.lookup(key) is Option.Some(entry) {
+                let file = UnitOrigin.path(entry.owner)
+                if file != "" { rem_synth.push((file, i)) }
+            }
+        }
+    }
+    let rem_ext_files: Vec<str> = []
+    if flags.had_rem && flags.has_shadow_track {
+        for op in delta.ops {
+            if op is DeltaOp.RemoveKey { key } && base_ix.entries.get_view(key) is .Some(entry) {
+                let file = UnitOrigin.path(entry.owner)
+                if file != "" && (base_ix.std_external_derives.contains_str(file) || base_ix.derive_shadow_by_file.contains_str(file) || base_ix.op_derive_by_file.contains_str(file)) {
+                    rem_ext_files.push(file)
+                }
+            }
+        }
+    }
+    let removed_privs: Map<NsShortKey, RemovedPriv> = if flags.has_rem_file && flags.had_base_entries && base_ix.by_file.len() > 0 && infos.len() > 0 {
+        sv3_collect_removed_privs(base_ix, delta.ops, pkgs, flags.has_rem_key)
+    } else {
+        Map.new<NsShortKey, RemovedPriv>()
+    }
+    let prior_owners: Map<Lineage, (BindKey, str, OwnerSeed, bool)> = if flags.had_base_entries && base_ix.owner_seeds.len() > 0 {
+        sv3_collect_prior_owners(base_ix, delta.ops, infos)
+    } else { Map.new() }
+    // M1 re-seeds a restaged private key's `PrivOwner.file_only` as `false`, and a `RemoveFile` of
+    // the same path drops it first, so flips are measured against `base_ix` before either runs.
+    let prior_file_only = if flags.track_file_only { sv3_staged_priv_file_only(base_ix, infos, before_pkgs) } else { Set.new<BindKey>() }
+    let (ix, diff) = if flags.had_rem { index_apply_removals(move base_ix, IngestDelta { ops: rem_ops }) } else { (move base_ix, IndexDiff {}) }
+    sv3_prune_removed_metadata(mut ix, delta, infos, rem_synth, rem_ext_files, flags, mut diff, mut move_list)
+    let prior_files: Vec<u64> = []
+    if flags.had_base_entries && ix.by_file.len() > 0 {
+        for i in 0..infos.len() {
+            let file = UnitOrigin.path(infos[i].origin)
+            if file != "" && ix.by_file.index_of_str_opt(file) is Option.Some { prior_files.push(i) }
+        }
+    }
+    let prior_claim_keys: Set<BindKey> = if flags.had_base_entries && ix.entries.len() > 0 && flags.has_claims {
+        sv3_prior_claim_keys(ix, infos)
+    } else {
+        Set.new<BindKey>()
+    }
+    Sv3RemovalState {
+        ix, diff, move_list, before_pkgs, before_trait_outputs, before_service_ops,
+        removed_privs, prior_owners, prior_file_only, prior_files, prior_claim_keys,
+    }
+}
+
+priv fn sv3_partial_trait_outputs_blocked(
+    ix: NameIndex,
+    staged: Set<str>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    after_pkgs: Vec<blood.PkgMeta>,
+    before: Map<Lineage, TraitDeriveOutputs>,
+    any_reclassified: bool,
+    std_affected: bool,
+) -> bool {
+    let untouched = false
+    let untouched_non_std = false
+    let untouched_std_ext = false
+    let check_std_ext = ix.std_external_derives.len() > 0
+    for i in 0..ix.entries.len() {
+        let file = UnitOrigin.path(ix.entries.values.get(i).owner)
+        if staged.contains(file) { continue }
+        untouched = true
+        if any_reclassified { return true }
+        if !sv3_is_std(before_pkgs, file) || !sv3_is_std(after_pkgs, file) {
+            untouched_non_std = true
+            break
+        }
+        if check_std_ext && ix.std_external_derives.contains_str(file) {
+            untouched_std_ext = true
+            break
+        }
+    }
+    if !untouched { return false }
+    if untouched_non_std || untouched_std_ext || std_affected { return true }
+    // Only `std` files remain untouched, and none derive a non-`std` trait. Allow staging a user
+    // checkout against a mounted `std` (even when `std` carries its own `trait_outputs`) unless a
+    // `std` `trait_outputs` row changed or a `std` derive target/shadow was touched.
+    sv3_std_trait_outputs_changed(before, ix.trait_outputs, before_pkgs, after_pkgs)
+}
+
+priv fn sv3_has_derive_shadows(ix: NameIndex) -> bool {
+    ix.derive_shadow_pub.len() > 0 || ix.derive_shadow_priv.len() > 0 || ix.derive_shadow_own_priv.len() > 0
+}
+
+priv fn sv3_fail_frozen_changed_targets(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    diff: IndexDiff,
+    before_pkgs: Vec<blood.PkgMeta>,
+    pkgs: Vec<blood.PkgMeta>,
+    use_digests: bool,
+    file_only_flipped: Set<BindKey>,
+    vis_only_keys: Set<BindKey>,
+) fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    if diff.changed.len() == 0 { return }
+    let (changed_pub, changed_priv, vis_priv) = sv3_collect_changed_names(
+        ix, infos, delta, op_order, diff, use_digests, file_only_flipped, vis_only_keys,
+    )
+    if (changed_pub.len() > 0 || changed_priv.len() > 0 || vis_priv.len() > 0)
+        && sv3_frozen_targets_touched(ix, before_pkgs, pkgs, changed_pub, changed_priv, vis_priv)
+    {
+        sv3_fail_partial(ix, infos)?
+    }
+}
+
+/// Fail a partial stage when `changed_pub` / `changed_priv` / `vis_priv` touch a frozen-library
+/// target, or when `outputs_changed` or a touched expand target or derive shadow leaves unstaged
+/// files stale.
+priv fn sv3_fail_touched_targets(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    mut staged: Sv3StagedFiles,
+    before_pkgs: Vec<blood.PkgMeta>,
+    pkgs: Vec<blood.PkgMeta>,
+    before_trait_outputs: Map<Lineage, TraitDeriveOutputs>,
+    had_frozen_outputs: bool,
+    outputs_changed: bool,
+    changed_pub: Set<str>,
+    changed_priv: Map<str, Vec<str>>,
+    vis_priv: Map<str, Vec<str>>,
+    mut stale_std_shadows: Vec<str>,
+) fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let any_target_touched = false
+    let std_target_touched = false
+    let any_shadow_touched = false
+    let std_shadow_touched = false
+    let frozen_target_touched = false
+    if changed_pub.len() > 0 || changed_priv.len() > 0 || vis_priv.len() > 0 {
+        let (at, st) = sv3_expand_targets_touched(
+            ix, before_trait_outputs, ix.trait_outputs, before_pkgs, pkgs, changed_pub, changed_priv, vis_priv,
+        )
+        any_target_touched = at
+        std_target_touched = st
+        if had_frozen_outputs && any_target_touched {
+            frozen_target_touched = sv3_frozen_targets_touched(ix, before_pkgs, pkgs, changed_pub, changed_priv, vis_priv)
+        }
+        if sv3_has_derive_shadows(ix) {
+            sv3_ensure_staged(mut staged, infos)
+            let (ash, ssh) = sv3_derive_shadow_touched(
+                ix, staged.files, before_pkgs, pkgs, changed_pub, changed_priv, vis_priv, mut stale_std_shadows, false,
+            )
+            any_shadow_touched = ash
+            std_shadow_touched = ssh
+        }
+    }
+    if frozen_target_touched {
+        sv3_fail_partial(ix, infos)?
+    }
+    if outputs_changed || any_target_touched || any_shadow_touched {
+        sv3_ensure_staged(mut staged, infos)
+        // Changing `@deriver` `outputs`, `forward_derives`, or `expand_derives`, or touching a
+        // target leaf/shadow candidate while `trait_outputs` exist and other files remain unstaged
+        // would leave stale or missing synthetic companions; require re-staging them.
+        if sv3_partial_trait_outputs_blocked(
+            ix, staged.files, before_pkgs, pkgs, before_trait_outputs,
+            false, std_shadow_touched || std_target_touched,
+        ) {
+            sv3_fail_partial(ix, infos)?
+        }
+    }
+}
+
+priv fn sv3_admit_m1(
+    mut ix: NameIndex,
+    mut infos: Vec<M1FileInfo>,
+    mut diff: IndexDiff,
+    mut faults: Vec<LocatedFault>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut move_list: Vec<Move>,
+    mut removed_privs: Map<NsShortKey, RemovedPriv>,
+    prior_file_only: Set<BindKey>,
+    prior_files: Vec<u64>,
+    mut staged: Sv3StagedFiles,
+    mut flags: Sv3StageFlags,
+    workers: u64,
+) -> Sv3AdmitOut {
+    let had_entries = ix.entries.len() > 0
+    sv3_drop_staged_type_owners(mut ix, infos)
+    // Track pathless snippet owner drops before `sv3_apply_m1_infos` removes their metadata.
+    let diff_mode: DiffMode = if flags.skip_diff { .Skip } else { .Record }
+    let (own_lins, claims) = sv3_apply_m1_infos(
+        mut ix, mut infos, mut diff, mut faults, pkgs, mut move_list,
+        mut removed_privs, mut flags.snippet_owner_touched, workers, diff_mode,
+    )
+    flags.has_dup = sv3_blocks_stage(faults)
+    if flags.has_dup || !flags.has_claims { claims = Declarations {} }
+    if prior_files.len() > 0 && !flags.has_dup {
+        sv3_prune_upserted_files(mut ix, infos, prior_files, mut diff, mut move_list)
+    }
+    // A `PrivOwner.file_only` flip changes which other files see a key whose text did not change,
+    // so it joins `diff.changed` and `sv3_collect_changed_names` never skips it as unchanged.
+    let file_only_flipped = Set.new<BindKey>()
+    let vis_only_keys = Set.new<BindKey>()
+    if !flags.has_dup {
+        if flags.track_file_only { sv3_seed_staged_file_only_flips(ix, infos, pkgs, prior_file_only, mut file_only_flipped) }
+        if sv3_has_priv_fold_track(ix) { sv3_refresh_priv_file_only(mut ix, pkgs, mut file_only_flipped) }
+        if !flags.skip_diff {
+            vis_only_keys = sv3_record_file_only_flips(ix, mut diff, file_only_flipped)
+        }
+    }
+    if ix.trait_outputs.len() > 0 && infos.len() > 0 {
+        sv3_ensure_staged(mut staged, infos)
+        sv3_drop_staged_trait_outputs(mut ix, staged.files)
+    }
+    // On a fresh index whose four metadata maps start empty, every named row (`store_name != ""`)
+    // received a freshly minted lineage, so only seeded/pre-populated indices or anonymous rows
+    // can carry stale entries to remove.
+    let has_prior_meta = had_entries || flags.had_base_entries || ix.trait_outputs.len() > 0
+        || ix.trait_attr_roles.len() > 0 || ix.service_ops.len() > 0 || ix.reserved_members.len() > 0
+    let empty_extra = M1DeclExtra {}
+    for i in 0..infos.len() {
+        let path = if infos[i].extras.len() > 0 { UnitOrigin.path(infos[i].origin) } else { "" }
+        for d in infos[i].decls {
+            let stale: StaleMeta = if has_prior_meta || d.store_name == "" { .Clear } else { .Skip }
+            if d.extra is .None && stale is .Skip { continue }
+            let pos = d.item_idx.to_u64()
+            if pos >= own_lins[i].len() { continue }
+            let lin = own_lins[i][pos]
+            if lin == zero_lineage() { continue }
+            match d.extra {
+                .Some(ei) => sv3_apply_decl_extra(mut ix, lin, path, infos[i].extras[ei.to_u64()], stale)
+                .None => sv3_apply_decl_extra(mut ix, lin, path, empty_extra, stale)
+            }
+        }
+    }
+    if ix.trait_outputs.len() > 0 { prune_trait_outputs(mut ix) }
+    if ix.trait_outputs.len() == 0 { claims = Declarations {} }
+    Sv3AdmitOut { own_lins, claims, file_only_flipped, vis_only_keys }
+}
+
+priv fn sv3_check_partial_invalidation(
+    ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    diff: IndexDiff,
+    before_pkgs: Vec<blood.PkgMeta>,
+    pkgs: Vec<blood.PkgMeta>,
+    before_trait_outputs: Map<Lineage, TraitDeriveOutputs>,
+    before_service_ops: Map<Lineage, Vec<str>>,
+    file_only_flipped: Set<BindKey>,
+    vis_only_keys: Set<BindKey>,
+    mut staged: Sv3StagedFiles,
+    flags: Sv3StageFlags,
+) -> Vec<str> fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let stale_std_shadows: Vec<str> = []
+    if flags.had_base_entries && !flags.has_dup {
+        if flags.has_rem_file && ix.synth_by_file.len() > 0 {
+            sv3_ensure_staged(mut staged, infos)
+            if sv3_detached_synth_orphaned(ix, delta.ops, staged.files) {
+                sv3_fail_partial(ix, infos)?
+            }
+        }
+        let pathless_op_changed = before_trait_outputs.len() > 0
+            && (ix.op_derive_by_file.contains_str("")
+                || (infos.any(|info| UnitOrigin.path(info.origin) == "") && sv3_has_op_trait(ix.trait_outputs)))
+            && sv3_trait_outputs_changed(before_trait_outputs, ix.trait_outputs)
+        if (ix.op_derive_by_file.len() > 0 && sv3_op_derive_targets_changed(ix, infos, mut staged, before_service_ops))
+            || pathless_op_changed
+        {
+            sv3_fail_partial(ix, infos)?
+        }
+        let has_outputs = before_trait_outputs.len() > 0 || ix.trait_outputs.len() > 0
+        let has_shadows = sv3_has_derive_shadows(ix)
+        if has_outputs && flags.any_reclassified {
+            sv3_ensure_staged(mut staged, infos)
+            if sv3_partial_trait_outputs_blocked(ix, staged.files, before_pkgs, pkgs, before_trait_outputs, true, true) {
+                sv3_fail_partial(ix, infos)?
+            }
+            if flags.had_frozen_outputs {
+                sv3_fail_frozen_changed_targets(
+                    ix, infos, delta, op_order, diff, before_pkgs, pkgs, sv3_has_digests(ix), file_only_flipped, vis_only_keys,
+                )?
+            }
+        } else if has_outputs {
+            let outputs_changed = sv3_trait_outputs_changed(before_trait_outputs, ix.trait_outputs)
+            let (changed_pub, changed_priv, vis_priv) = if diff.changed.len() > 0 {
+                sv3_collect_changed_names(ix, infos, delta, op_order, diff, sv3_has_digests(ix), file_only_flipped, vis_only_keys)
+            } else {
+                (Set.new<str>(), Map.new<str, Vec<str>>(), Map.new<str, Vec<str>>())
+            }
+            sv3_fail_touched_targets(
+                ix, infos, mut staged, before_pkgs, pkgs, before_trait_outputs,
+                flags.had_frozen_outputs, outputs_changed, changed_pub, changed_priv, vis_priv, mut stale_std_shadows,
+            )?
+        } else if has_shadows && !flags.any_reclassified {
+            if diff.changed.len() > 0 {
+                let (changed_pub, changed_priv, vis_priv) = sv3_collect_changed_names(
+                    ix, infos, delta, op_order, diff, sv3_has_digests(ix), file_only_flipped, vis_only_keys,
+                )
+                if changed_pub.len() > 0 || changed_priv.len() > 0 || vis_priv.len() > 0 {
+                    sv3_ensure_staged(mut staged, infos)
+                    let _ = sv3_derive_shadow_touched(
+                        ix, staged.files, before_pkgs, pkgs, changed_pub, changed_priv, vis_priv, mut stale_std_shadows, true,
+                    )
+                }
+            }
+        }
+    } else if flags.had_frozen_base && !flags.has_dup {
+        // A frozen-only base cannot restage its frozen declarations, so any reclassification
+        // (including a `frozen.privs` flip or malformed table) while `trait_outputs` are present
+        // fails closed (reporting `Corrupt` first on overlap) even when `diff.changed` is empty.
+        if flags.any_reclassified && (flags.had_frozen_outputs || ix.trait_outputs.len() > 0) {
+            sv3_fail_partial(ix, infos)?
+        }
+        if flags.had_frozen_outputs {
+            sv3_fail_frozen_changed_targets(
+                ix, infos, delta, op_order, diff, before_pkgs, pkgs, false, file_only_flipped, vis_only_keys,
+            )?
+        }
+    }
+    stale_std_shadows
+}
+
+priv fn sv3_plan_and_check_derives(
+    mut ix: NameIndex,
+    mut infos: Vec<M1FileInfo>,
+    mut diff: IndexDiff,
+    mut own_lins: Vec<Vec<Lineage>>,
+    mut faults: Vec<LocatedFault>,
+    before_pkgs: Vec<blood.PkgMeta>,
+    pkgs: Vec<blood.PkgMeta>,
+    before_trait_outputs: Map<Lineage, TraitDeriveOutputs>,
+    mut staged: Sv3StagedFiles,
+    mut stale_std_shadows: Vec<str>,
+    move claims: Declarations,
+    flags: Sv3StageFlags,
+) -> Sv3DerivePlan fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    // A disallowed duplicate must never reach M2, even on a partial load.
+    let synth = SynthPlan {}
+    let (bad_bundles, expand_memo) = if ix.trait_outputs.len() > 0 && !flags.has_dup {
+        validate_trait_expansions(ix, infos, own_lins, pkgs, mut faults)
+    } else {
+        (Set.new<Lineage>(), ExpandMemo {})
+    }
+    let children: Vec<ResolvedChild> = []
+    if flags.has_claims && !sv3_blocks_stage(faults) {
+        children = resolve_child_claims(ix, infos, own_lins, pkgs, mut faults)
+        if !sv3_blocks_stage(faults) {
+            reconcile_children(infos, children, mut ix, mut own_lins, mut faults)?
+        }
+    }
+    if !flags.has_dup && !sv3_blocks_stage(faults) {
+        if ix.op_derive_by_file.len() > 0 {
+            sv3_clear_staged_op_derives(mut ix, infos)
+        }
+        if flags.has_claims && ix.trait_outputs.len() > 0 {
+            if dc_has_frozen_projected_target(infos, children, own_lins, ix, bad_bundles) {
+                sv3_fail_partial(ix, infos)?
+            }
+            synth = plan_derive_companions(mut infos, children, own_lins, pkgs, bad_bundles, expand_memo, move claims, mut ix, mut diff, mut faults)
+            if !sv3_blocks_stage(faults) {
+                let synth_flipped = Set.new<BindKey>()
+                sv3_mark_synth_priv_file_only(mut ix, infos, own_lins, synth, pkgs, mut synth_flipped)
+                if !flags.skip_diff && synth_flipped.len() > 0 {
+                    let synth_vis_keys = sv3_record_file_only_flips(ix, mut diff, synth_flipped)
+                    // These flips land after the invalidation checks above, so they face the same
+                    // frozen-target, expand-target, and derive-shadow checks here. A key already in
+                    // `diff.changed` may also carry an edit, so only newly recorded ones are visibility-only.
+                    let synth_pub = Set.new<str>()
+                    let synth_priv = Map.new<str, Vec<str>>()
+                    let synth_vis = Map.new<str, Vec<str>>()
+                    for k in synth_flipped.items_view() {
+                        if synth_vis_keys.contains(k) { sv3_record_changed_key(k, mut synth_pub, mut synth_vis) }
+                        else { sv3_record_changed_key(k, mut synth_pub, mut synth_priv) }
+                    }
+                    if flags.had_base_entries && !flags.any_reclassified {
+                        sv3_fail_touched_targets(
+                            ix, infos, mut staged, before_pkgs, pkgs, before_trait_outputs,
+                            flags.had_frozen_outputs, false, synth_pub, synth_priv, synth_vis, mut stale_std_shadows,
+                        )?
+                    } else if flags.had_frozen_outputs && sv3_frozen_targets_touched(ix, before_pkgs, pkgs, synth_pub, synth_priv, synth_vis) {
+                        sv3_fail_partial(ix, infos)?
+                    }
+                }
+            }
+        }
+    }
+    // Partial-invalidation checks are complete; drop `diff` before M2 on all one-shot stages
+    // (clearing synthetic additions on fresh stages and the full diff on seeded stages).
+    if ix.restage is .Skip { diff = IndexDiff {} }
+    Sv3DerivePlan { synth, children, expand_memo }
+}
+
+priv fn sv3_finalize_index_and_digests(
+    mut ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    cached_surfs: Vec<Option<blood.Surface>>,
+    delta: IngestDelta,
+    op_order: Vec<u64>,
+    prior_claim_keys: Set<BindKey>,
+    synth: SynthPlan,
+    children: Vec<ResolvedChild>,
+    expand_memo: ExpandMemo,
+    stale_std_shadows: Vec<str>,
+    pkgs: Vec<blood.PkgMeta>,
+    mut move_list: Vec<Move>,
+    mut staged: Sv3StagedFiles,
+    flags: Sv3StageFlags,
+    workers: u64,
+) fails { blood.drive_core.Corrupt } {
+    if prior_claim_keys.len() > 0 && synth.dropped_keys.len() > 0 {
+        for k in synth.dropped_keys {
+            if prior_claim_keys.contains(k) {
+                if bind_store_name(k) is Option.Some(nm) { move_list.push(Move.Remove { name: nm }) }
+            }
+        }
+    }
+    if !ix.frozen.disjoint(infos, ix) { fail blood.drive_core.Corrupt { what: "overlapping library names", at: 0 } }
+    if ix.restage is .Skip {
+        sv3_clear_restage_tables(mut ix)
+        return
+    }
+    if ix.std_external_derives.len() > 0 || ix.derive_shadow_by_file.len() > 0 {
+        for info in infos {
+            let file = UnitOrigin.path(info.origin)
+            if ix.std_external_derives.len() > 0 { let _ = ix.std_external_derives.remove(file) }
+            if ix.derive_shadow_by_file.len() > 0 { drop_derive_shadow_file(mut ix, file) }
+        }
+    }
+    if flags.has_claims {
+        record_std_external_derives(infos, children, pkgs, expand_memo, mut ix)
+    }
+    if sv3_has_digests(ix) || flags.any_reclassified {
+        sv3_ensure_staged(mut staged, infos)
+    }
+    sv3_refresh_expand_leaf_digests(mut ix, infos, cached_surfs, delta, op_order, staged.files, flags.had_rem, workers)
+    for file in stale_std_shadows {
+        let _ = ix.std_external_derives.insert_str_view(file)
+    }
+    // Untouched `Std` entries stay marked until restaged (conservative; later unrelated `User` bundle edits require restaging them).
+    if flags.any_reclassified {
+        for i in 0..ix.entries.len() {
+            let file = UnitOrigin.path(ix.entries.values.get(i).owner)
+            if !staged.files.contains(file) && sv3_is_std(pkgs, file) {
+                let _ = ix.std_external_derives.insert_str_view(file)
+            }
+        }
+    }
+}
+
+priv fn assumed_public_lineage(ix: NameIndex, key: BindKey) -> Lineage {
+    let n: u64 = 0
+    loop {
+        let cand = BindKey.lineage(key, n)
+        if !ix.used_lineages.contains(cand) { return cand }
+        n += 1
+    }
+}
+
+priv fn collect_fn_targets(
+    infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    synth: SynthPlan,
+) -> Set<blood.Hash> {
+    let out: Set<blood.Hash> = Set.new()
+    for i in 0..infos.len() {
+        let lins = own_lins[i]
+        for d in infos[i].decls {
+            if d.claim is .None && !d.is_non_fn && !d.is_test && d.key is .Item {
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin != zero_lineage() {
+                    let _ = out.insert(slot_target_handle(.Follow { lineage: lin }))
+                }
+            }
+        }
+    }
+    for c in synth.companions {
+        if c.kind is blood.OutKind.Fn && c.lineage != zero_lineage() {
+            let _ = out.insert(slot_target_handle(.Follow { lineage: c.lineage }))
+        }
+    }
+    out
+}
+
+/// Insert absent public `BindKey.Item` rows into `ix.entries` for M2 only; callers remove the
+/// returned keys in reverse order immediately after `sv3_bind_m2` to preserve `ix.entries`.
+priv fn push_assumed_public(mut ix: NameIndex, names: [str]) -> Vec<BindKey> {
+    let added: Vec<BindKey> = []
+    for full in names {
+        let (ns, short) = ing_split_qualified(full)
+        if short == "" || find_public_slot(ix, ns, short) is .Some { continue }
+        let key = BindKey.Item { scope: .Public, ns, name: short }
+        let lineage = assumed_public_lineage(ix, key)
+        ix.entries.insert(key.clone(), NameEntry { lineage, owner: sv3_origin("") })
+        added.push(move key)
+    }
+    added
+}
+
+priv fn sv3_bind_m2(
+    units: UnitList,
+    mut infos: Vec<M1FileInfo>,
+    move cached_surfs: Vec<Option<blood.Surface>>,
+    ix: NameIndex,
+    own_lins: Vec<Vec<Lineage>>,
+    workers: u64,
+    trusts: [u8],
+    keep_surfs: bool,
+    meta: StageMeta,
+    fn_targets: Option<Set<blood.Hash>>,
+) -> (Vec<ParBindOut>, Option<blood.resolve.FallbackNames>) {
+    let dot_ix = build_dot_index(ix)
+    add_frozen_dots(ix, infos, mut dot_ix)
+    if !keep_surfs {
+        for info in mut infos { info.refs = SurfaceRefs {} }
+    }
+    let hints = unbound_hints_for(infos)
+    let fb_owned: Option<blood.resolve.FallbackNames> = match (meta, fn_targets) {
+        (.Projection { fallback: .Overlay { names }, .. }, .Some(fns)) if names.len() > 0 =>
+            .Some(build_fallback_names(ix, fns, names.view_of()))
+        _ => .None
+    }
+    let bound = {
+        let fallback: Option<view blood.resolve.FallbackNames> = match fb_owned {
+            .Some(fb) if !fb.is_empty() => .Some(fb)
+            _ => .None
+        }
+        if keep_surfs {
+            frozen_m2_par_cached_list(
+                units, infos, move cached_surfs, ix, dot_ix, own_lins, workers, trusts, hints, fallback,
+            )
+        } else {
+            let digests = fb_info_digests(infos)
+            frozen_m2_par_inner_list(
+                units, ix, dot_ix, own_lins, fb_info_pins(infos), digests.view_of(),
+                workers, false, trusts, hints, fallback,
+            )
+        }
+    }
+    let drop_pins = meta is .Skip
+    if keep_surfs || drop_pins {
+        for info in mut infos {
+            if keep_surfs { info.refs = SurfaceRefs {} }
+            if drop_pins { info.own_pins = [] }
+        }
+    }
+    (bound, move fb_owned)
+}
+
+priv fn sv3_fold_and_stage_records(
+    move ix: NameIndex,
+    move diff: IndexDiff,
+    move infos: Vec<M1FileInfo>,
+    move bound: Vec<ParBindOut>,
+    move move_list: Vec<Move>,
+    move faults: Vec<LocatedFault>,
+    rule: CommitRule,
+    move pkgs: Vec<blood.PkgMeta>,
+    own_lins: Vec<Vec<Lineage>>,
+    move synth: SynthPlan,
+    prior_owners: Map<Lineage, (BindKey, str, OwnerSeed, bool)>,
+    workers: u64,
+    flags: Sv3StageFlags,
+    move fn_targets: Option<Set<blood.Hash>>,
+    move fallback: Option<blood.resolve.FallbackNames>,
+) -> Candidate {
+    let snippet_owner_touched = flags.snippet_owner_touched
+    for i in 0..infos.len() {
+        if UnitOrigin.path(infos[i].origin) != "" { continue }
+        for lin in own_lins[i] {
+            if lin == zero_lineage() { continue }
+            // Keep `type_owners` (already populated by `sv3_apply_m1_infos` for staged snippets)
+            // while clearing stale cached `owner_homes` / `owner_seeds` skipped by `sv3_drop_staged_type_owners`.
+            if ix_forget_owner_cache(mut ix, lin) || ix.type_owners.contains(lin) {
+                snippet_owner_touched = true
+            }
+        }
+    }
+    let staged_seeds = sv3_collect_staged_owner_seeds(infos, own_lins, synth, ix)
+    let need_recompute = flags.had_base_entries
+        && (flags.any_reclassified || snippet_owner_touched || sv3_owners_changed(prior_owners, staged_seeds, ix.type_owners))
+    for s in staged_seeds {
+        ix.owner_seeds.insert(s.0, s.3.clone())
+    }
+    if need_recompute {
+        sv3_recompute_all_owner_homes(mut ix, pkgs)
+    }
+    let synth_empty = synth_plan_is_empty(synth)
+    let synth_parents: Set<Lineage> = Set.new()
+    let inline_claims: Set<Lineage> = Set.new()
+    if flags.keep_projection_meta {
+        for i in 0..infos.len() {
+            let lins = own_lins[i]
+            let non_fn: Set<u32> = Set.new()
+            for d in infos[i].decls {
+                if d.claim is .None && d.is_non_fn && sv3_decl_lineage(lins, d.item_idx) != zero_lineage() {
+                    let _ = non_fn.insert(d.item_idx)
+                }
+            }
+            if non_fn.len() == 0 { continue }
+            for d in infos[i].decls {
+                let .Some(ci) = d.claim else { continue }
+                let ClaimHead { owner: .Inline { item }, .. } = infos[i].claims[ci.to_u64()] else { continue }
+                if !non_fn.contains(item) { continue }
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin != zero_lineage() { let _ = inline_claims.insert(lin) }
+            }
+        }
+        if !synth_empty {
+            for c in synth.companions {
+                if c.parent_lin != zero_lineage() { let _ = synth_parents.insert(c.parent_lin) }
+            }
+            for ex in synth.expanded {
+                if ex.lineage != zero_lineage() && inline_claims.contains(ex.source_lin) {
+                    let _ = inline_claims.insert(ex.lineage)
+                }
+            }
+        }
+    }
+    let owner_homes = sv3_fold_projections(mut infos, ix, pkgs, own_lins, !need_recompute)
+    let extra_projections: Map<str, ItemProjection> = if synth_empty { Map.new() } else {
+        sv3_fold_synth_projections(mut synth, infos, ix, pkgs)
+        sv3_rebase_synth_projections(mut synth, mut infos, own_lins, ix, pkgs, mut owner_homes)
+        materialize_synth_plan(synth, mut bound)
+    }
+    if !need_recompute && owner_homes.len() > 0 {
+        for i in 0..owner_homes.len() {
+            let lin = owner_homes.keys.get(i)
+            if ix.type_owners.contains(lin) {
+                ix.owner_homes.insert(lin, owner_homes.values.get(i).clone())
+            }
+        }
+    }
+    let projection_meta: Option<ProjectionMeta> = if flags.keep_projection_meta {
+        let own_pins: Map<str, Vec<ProjectedName>> = Map.new()
+        for info in mut infos {
+            if info.own_pins.len() > 0 {
+                let file_path = UnitOrigin.path(info.origin)
+                let pins = std.mem.replace(mut info.own_pins, [])
+                if file_path != "" { own_pins.insert(file_path, move pins) }
+            }
+        }
+        .Some(ProjectionMeta { own_pins, synth_parents, inline_claims, fn_targets, fallback })
+    } else {
+        .None
+    }
+    let cand = stage_records(move infos, move bound, move move_list, move faults, rule, move pkgs, true, workers)
+    if !has_duplicate_declaration(cand.faults) && extra_projections.len() > 0 {
+        for i in 0..extra_projections.len() {
+            cand.projections.insert(extra_projections.keys.get(i).clone(), extra_projections.values.get(i).clone())
+        }
+    }
+    cand.index = move ix
+    cand.diff = move diff
+    cand.projection_meta = move projection_meta
+    cand
+}
+
+priv fn stage_seeded(delta: IngestDelta, rule: CommitRule, workers: u64, move initial: Option<NameIndex>, meta: StageMeta, restage: RestageTables, mut prof: blood.drive_core.RunProfile) -> Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    if initial is .None {
+        // Fresh stage: when M1 discards surfaces, skip balanced fn/test/prop bodies and retry once
+        // in full if M1 sees a whole-file fault, aborts/fails, or M2 uncovers a body-level parse
+        // error, preserving exact Candidate and diagnostic parity with a full M1 parse.
+        let did_skim = false
+        let attempt: Option<Candidate> = try {
+            stage_seeded_once(delta, rule, workers, .None, meta, restage, true, mut did_skim, mut prof)?
+        } catch {
+            blood.drive_core.Corrupt { what, at } => if did_skim { .None } else { fail blood.drive_core.Corrupt { what, at } }
+            blood.Unsupported { feature, site, rule: err_rule } => if did_skim { .None } else { fail blood.Unsupported { feature, site, rule: err_rule } }
+        }
+        if move attempt is .Some(cand) { return cand }
+    }
+    let unused = false
+    stage_seeded_once(delta, rule, workers, move initial, meta, restage, false, mut unused, mut prof)?
+        ?? fail blood.drive_core.Corrupt { what: "unexpected full-parse retry", at: 0 }
+}
+
+/// Returns `.None` only when `allow_skim` skipped M1 bodies and a full-parse retry is required.
+priv fn stage_seeded_once(delta: IngestDelta, rule: CommitRule, workers: u64, move initial: Option<NameIndex>, meta: StageMeta, restage: RestageTables, allow_skim: bool, mut did_skim: bool, mut prof: blood.drive_core.RunProfile) -> Option<Candidate> fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let phase = blood.drive_core.start_span(mut prof, .StageParse)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let op_order = stage_v3_affected_ops(delta)
+    let units = UnitList.Ops { ops: delta.ops.view_of(), order: op_order.view_of() }
+    let flags = Sv3StageFlags { keep_surfs: sv3_keep_surfs(units, workers, op_order.len()), keep_projection_meta: meta is .Projection }
+    let base_ix = sv3_seed_base_index(move initial)
+    if base_ix.restage is .Skip {
+        fail blood.drive_core.Corrupt { what: "cannot restage a one-shot name index", at: 0 }
+    }
+    base_ix.restage = restage
+    let lazy_meta = flags.keep_surfs || base_ix.frozen.members.slots.len() > 0
+    let skimmed = allow_skim && !flags.keep_surfs && !lazy_meta
+    if skimmed { did_skim = true }
+    let need = M1Needs { project: true, lazy_meta, skip_bodies: skimmed }
+    let (infos, cached_surfs) = frozen_m1_par_inner_list(units, workers, need, flags.keep_surfs)
+    // Retry before indexing if M1 already hit a whole-file parse fault: every skimmed attempt
+    // reaching M2 then starts with `UnboundHints.Full`, so any `whole_file` fault in `bound` is
+    // new and `fb_m2_enrich_unbound` skips both full enrichment and `mark_private_companions`.
+    if skimmed && unbound_hints_for(infos) is .Skip { return .None }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .StageIndex)
+    let pkgs: Vec<blood.PkgMeta> = delta.pkgs.clone()
+    let trust_slab = pack_unit_trusts_list(pkgs, units)
+    let trusts: [u8] = trust_slab.view_of()
+
+    let rem = sv3_apply_removals(move base_ix, delta, infos, pkgs, mut flags)
+    let ix = move rem.ix
+    let diff = move rem.diff
+    let move_list = move rem.move_list
+    let removed_privs = move rem.removed_privs
+    let staged = Sv3StagedFiles {}
+    let faults: Vec<LocatedFault> = []
+    if !sv3_same_pkgs(ix.pkgs, pkgs) {
+        let check_ext = ix.entries.len() > 0 && pkgs_any_external(pkgs)
+        if ix.privs.len() > 0 || check_ext { sv3_ensure_staged(mut staged, infos) }
+        if check_ext && ix_has_reclassified_external_impl(ix, staged.files, ix.pkgs, pkgs) {
+            sv3_fail_partial(ix, infos)?
+        }
+        ix_set_pkgs(mut ix, pkgs.clone(), staged.files, mut faults)
+        if faults.len() > 0 {
+            if skimmed { return .None }
+            return .Some(sv3_dup_candidate(move ix, move diff, move faults, move pkgs))
+        }
+    }
+
+    let admit = sv3_admit_m1(
+        mut ix, mut infos, mut diff, mut faults, pkgs, mut move_list,
+        mut removed_privs, rem.prior_file_only, rem.prior_files, mut staged, mut flags, workers,
+    )
+    let own_lins = move admit.own_lins
+    let claims = move admit.claims
+    let stale_std_shadows = sv3_check_partial_invalidation(
+        ix, infos, delta, op_order, diff, rem.before_pkgs, pkgs, rem.before_trait_outputs,
+        rem.before_service_ops, admit.file_only_flipped, admit.vis_only_keys, mut staged, flags,
+    )?
+    let derived = sv3_plan_and_check_derives(
+        mut ix, mut infos, mut diff, mut own_lins, mut faults, rem.before_pkgs, pkgs,
+        rem.before_trait_outputs, mut staged, mut stale_std_shadows, move claims, flags,
+    )?
+    // No partial winner: a second owner would change the meaning of unedited callers.
+    if sv3_blocks_stage(faults) || (flags.keep_projection_meta && faults.len() > 0) {
+        if skimmed { return .None }
+        return .Some(sv3_dup_candidate(move ix, move diff, move faults, move pkgs))
+    }
+
+    sv3_finalize_index_and_digests(
+        mut ix, infos, cached_surfs, delta, op_order, rem.prior_claim_keys,
+        derived.synth, derived.children, derived.expand_memo, stale_std_shadows,
+        pkgs, mut move_list, mut staged, flags, workers,
+    )?
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .StageBind)
+    let assumed_keys: Vec<BindKey> = match meta {
+        .Projection { assumed_public, .. } if assumed_public.len() > 0 => push_assumed_public(mut ix, assumed_public.view_of())
+        .Projection | .Skip => []
+    }
+    let fn_targets: Option<Set<blood.Hash>> = match meta {
+        .Projection { fallback: .Overlay, .. } => .Some(collect_fn_targets(infos, own_lins, derived.synth))
+        .Projection | .Skip => .None
+    }
+    let (bound, fallback) = sv3_bind_m2(units, mut infos, move cached_surfs, ix, own_lins, workers, trusts, flags.keep_surfs, meta, fn_targets)
+    loop {
+        let key = assumed_keys.pop() ?? break
+        let _ = ix.entries.remove(key)
+    }
+    if skimmed && fb_has_whole_file_fault(bound) {
+        return .None
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .StageRecords)
+    let cand = sv3_fold_and_stage_records(
+        move ix, move diff, move infos, move bound, move move_list, move faults,
+        rule, move pkgs, own_lins, move derived.synth, rem.prior_owners, workers, flags,
+        move fn_targets, move fallback,
+    )
+    .Some(move cand)
+}
+
+fn stage_records(
+    move infos: Vec<M1FileInfo>,
+    move bound: Vec<ParBindOut>,
+    move move_list: Vec<Move>,
+    move faults: Vec<LocatedFault>,
+    rule: CommitRule,
+    move pkgs: Vec<blood.PkgMeta>,
+    project: bool,
+    workers: u64,
+) -> Candidate {
+    assert bound.len() == infos.len()
+    let n = bound.len()
+    let total_items: u64 = 0
+    for file in bound { total_items += file.items.len() }
+    move_list.reserve(total_items)
+    let recs: Vec<Record> = Vec.with_capacity<Record>(total_items * 3)
+    let rec_seen: Set<blood.Hash> = Set.with_capacity<blood.Hash>(total_items * 3)
+    let checkout_files: Vec<CheckoutFile> = Vec.with_capacity<CheckoutFile>(n)
+    let width = if workers > 1u64 && total_items >= SV3_PAR_RECORD_MIN_ITEMS { fb_chunks(workers, n) } else { 1u64 }
+    if width > 1u64 {
+        sv3_stage_files_par(move bound, infos, pkgs, total_items, width, mut recs, mut rec_seen, mut move_list, mut checkout_files, mut faults)
+    } else {
+        let i: u64 = 0
+        for b in move bound {
+            let faulted = infos[i].faults.len() > 0
+            let realm = unit_trust(pkgs, b.path)
+            i += 1
+            sv3_stage_file(move b, faulted, realm, mut recs, mut rec_seen, mut move_list, mut checkout_files, mut faults)
+        }
+    }
+
+    let (moves, move_conflicts) = if workers <= 1u64 { canonical_moves(move move_list) } else { canonical_moves_on(move move_list, workers) }
+    if move_conflicts.len() > 0 {
+        for c in move_conflicts {
+            faults.push(duplicate_declaration(c.second_path, blood.TextSpan { lo: 0, hi: 0 }, vis_label(c.name), c.first_path))
+        }
+        return Candidate {
+            faults: sv3_dedup_faults(faults), rule: .WhenClean, pkgs,
+        }
+    }
+    let projections = if project { sv3_take_projections(mut infos) } else { Map.new<str, ItemProjection>() }
+    sv3_free_decls(mut infos, workers)
+    Candidate {
+        projections, moves, records: recs,
+        checkout_files, faults: sv3_dedup_faults(faults), rule, pkgs,
+    }
+}
+
+/// Fewest bound items `stage_records` stages across pool chunks.
+priv const SV3_PAR_RECORD_MIN_ITEMS: u64 = 1024
+
+/// One bound file queued for a `stage_records` pool chunk, with whether its M1 row faulted and
+/// its package trust, so no worker reads `infos` or `pkgs`.
+priv struct StageFileIn { out: ParBindOut, faulted: bool, realm: blood.PackageTrust }
+
+/// One `stage_records` pool chunk: contiguous files in file order, and the rows they stage in
+/// that order. Each worker owns its chunk outright, so no payload is cloned.
+priv struct StageChunk {
+    ins: Vec<StageFileIn> = []
+    items: u64 = 0
+    recs: Vec<Record> = []
+    moves: Vec<Move> = []
+    files: Vec<CheckoutFile> = []
+    faults: Vec<LocatedFault> = []
+}
+
+/// Stage one bound file in item order: its `Kind.Text` / `Kind.SourceMap` / `Kind.SlotForm`
+/// records (unless `seen` already holds the key), one `Move.Set` per named item, its faults, and
+/// its `CheckoutFile`. `faulted` is whether its M1 row faulted; `realm` is its package trust.
+priv fn sv3_stage_file(
+    move b: ParBindOut,
+    faulted: bool,
+    realm: blood.PackageTrust,
+    mut recs: Vec<Record>,
+    mut seen: Set<blood.Hash>,
+    mut moves: Vec<Move>,
+    mut files: Vec<CheckoutFile>,
+    mut faults: Vec<LocatedFault>,
+) {
+    let partial = b.faults.len() > 0 || faulted
+    let before = moves.len()
+    for f in move std.mem.take(mut b.faults) { faults.push(move f) }
+    let anchors: Vec<ItemAnchor> = Vec.with_capacity<ItemAnchor>(b.items.len())
+    for it in move std.mem.take(mut b.items) {
+        if it.store_name == "" { continue }
+        if it.anchor is Option.Some(anc) { anchors.push(anc) }
+        let sf_key = it.sf_key
+        let sf_payload = it.sf_payload
+        let facts = canonical_move_facts(it.form_tag, it.key.impl_slot())
+        let text_opt: Option<blood.Hash> = if it.has_text {
+            let text_key = it.text_key
+            sv3_push_rec(mut recs, mut seen, move Record { kind: Kind.Text, key: text_key, payload: it.text_payload })
+            sv3_push_rec(mut recs, mut seen, move Record { kind: Kind.SourceMap, key: it.smap_key, payload: it.smap_payload })
+            Option<blood.Hash>.Some(text_key)
+        } else {
+            Option<blood.Hash>.None
+        }
+        sv3_push_rec(mut recs, mut seen, move Record { kind: Kind.SlotForm, key: sf_key, payload: sf_payload })
+        moves.push(Move.Set { binding: Binding {
+            name: it.store_name, lineage: it.lineage, form: sf_key, facts,
+            targets: it.sealed.targets, def: it.def_h,
+            text: text_opt, realm, path: b.path.clone(),
+        } })
+        continue
+    }
+    // Count emitted bindings, not anchors: implicit stubs have no anchor.
+    // A partial path owns its rows but can never certify the input bytes.
+    if !partial || moves.len() > before {
+        let digest = if partial { blood.zero_hash() } else { b.digest }
+        files.push(CheckoutFile { path: b.path, batch: b.batch, digest, anchors })
+    }
+}
+
+/// One pool chunk's files through `sv3_stage_file`, deduplicating records within the chunk.
+priv fn sv3_stage_chunk(mut c: StageChunk) {
+    c.recs.reserve(c.items * 3)
+    c.moves.reserve(c.items)
+    c.files.reserve(c.ins.len())
+    let seen: Set<blood.Hash> = Set.with_capacity<blood.Hash>(c.items * 3)
+    for f in move std.mem.take(mut c.ins) {
+        let StageFileIn { out, faulted, realm } = move f
+        sv3_stage_file(move out, faulted, realm, mut c.recs, mut seen, mut c.moves, mut c.files, mut c.faults)
+    }
+}
+
+/// `sv3_stage_file` over `bound` across `width` pool chunks of contiguous files split by item
+/// count, each file moved into its chunk. Chunks merge here in file order and `rec_seen` keeps each
+/// record's first occurrence, so every width stages the serial rows in the serial order.
+priv fn sv3_stage_files_par(
+    move bound: Vec<ParBindOut>,
+    infos: Vec<M1FileInfo>,
+    pkgs: Vec<blood.PkgMeta>,
+    total_items: u64,
+    width: u64,
+    mut recs: Vec<Record>,
+    mut rec_seen: Set<blood.Hash>,
+    mut moves: Vec<Move>,
+    mut files: Vec<CheckoutFile>,
+    mut faults: Vec<LocatedFault>,
+) {
+    let chunks: Vec<StageChunk> = Vec.with_capacity<StageChunk>(width)
+    for _ in 0..width { chunks.push(StageChunk {}) }
+    let c: u64 = 0
+    let acc: u64 = 0
+    let i: u64 = 0
+    for b in move bound {
+        let len = b.items.len()
+        let faulted = infos[i].faults.len() > 0
+        let realm = unit_trust(pkgs, b.path)
+        chunks[c].ins.push(StageFileIn { out: b, faulted, realm })
+        chunks[c].items += len
+        i += 1
+        acc += len
+        if c + 1u64 < width && acc * width >= (c + 1u64) * total_items { c += 1 }
+    }
+    let all: [StageChunk] = chunks.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<StageChunk>(mut all, 1, |_c: u64, mut part: [StageChunk]| -> () {
+            for chunk in mut part { sv3_stage_chunk(mut chunk) }
+        })
+    }
+    for chunk in mut chunks {
+        for r in move std.mem.take(mut chunk.recs) { sv3_push_rec(mut recs, mut rec_seen, move r) }
+        for m in move std.mem.take(mut chunk.moves) { moves.push(move m) }
+        for cf in move std.mem.take(mut chunk.files) { files.push(move cf) }
+        for f in move std.mem.take(mut chunk.faults) { faults.push(move f) }
+    }
+}

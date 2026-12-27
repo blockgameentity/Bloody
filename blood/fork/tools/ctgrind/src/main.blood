@@ -1,0 +1,1311 @@
+/// Driver for Valgrind `ctgrind` constant-time verification of `std.crypto` and `pkg/tls`.
+///
+/// Stages the checkout's `std/`, `pkg/tls/`, and `tools/ctgrind/harness/` (plus
+/// `tools/ctgrind/ctgrind_shim.c`) into a private scratch workspace, runs `blood lint` and
+/// `blood test` on the driver, lints and builds the release harness with symbols against `std/`
+/// (`BLOOD_STD_STORE=0`), verifies the native Valgrind guard, confirms both negative controls exit
+/// 42 under Memcheck with exactly one matching taint context, runs the full fail-closed suite
+/// expecting exit 0 with zero unsuppressed or suppressed errors (under `BLOOD_RT_NOCACHE=1` and
+/// `BLOOD_RT_SCRUB=1`), optionally runs tracked known-issue suites (`--include-known-leaks`), runs
+/// the fail-closed `objdump -d` `div`/`idiv` gate (every integer division is a violation),
+/// and writes logs plus `summary.md` under `--out`.
+namespace ctgrind;
+
+priv const ARM64_TARGET: str = "aarch64-unknown-linux-gnu"
+priv const DEFAULT_CPU: str = "x86-64-v3"
+priv const DEFAULT_LTO: str = "off"
+priv const PASS_BANNER: str = "ctgrind: PASS (33 suites)"
+
+/// Driver for Valgrind ctgrind constant-time verification of std.crypto and pkg/tls.
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(default: ".", last_wins: true, value_name: "DIR", help: "Blood repository root directory")
+    priv root: str,
+    @cli.Command(default: "", last_wins: true, value_name: "DIR", help: "Output directory for logs and summary.md (default: temp dir)")
+    priv out: str,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Blood compiler binary (env: BLOOD_BIN, default: blood)")
+    priv blood: Option<str>,
+    @cli.Command(last_wins: true, value_name: "CPU", help: "Target CPU profile for the harness build (env: BLOOD_CPU, default: x86-64-v3)")
+    priv cpu: Option<str>,
+    @cli.Command(last_wins: true, value_name: "off|thin|full", help: "LTO mode for the harness build (env: BLOOD_LTO, default: off)")
+    priv lto: Option<str>,
+    @cli.Command(help: "Also run tracked known-issue suites")
+    priv include_known_leaks: bool,
+    @cli.Command(help: "Also run the aarch64 udiv/sdiv gate")
+    priv arm64_div: bool,
+    @cli.Command(help: "Run only the aarch64 udiv/sdiv gate (implies --arm64-div)")
+    priv arm64_div_only: bool,
+}
+
+priv struct VgRun {
+    priv ok_io: bool,
+    priv io_err: str,
+    priv status: std.sys.Exit,
+    priv stdout: str,
+    priv vg_text: str,
+}
+
+priv fn println(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$msg\n") ?? ()
+}
+
+priv fn is_cpu_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+}
+
+priv fn valid_cpu(s: str) -> bool {
+    if s.len() == 0 || s.byte(0) == '-' { return false }
+    for i in 0u64..s.len() {
+        if !is_cpu_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_lto(s: str) -> bool {
+    s == "off" || s == "thin" || s == "full"
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { t } else { fallback.clone() }
+        }
+        .None => fallback.clone(),
+    }
+}
+
+priv fn resolve_config(opts: Options) -> Result<Config, str> needs { std.sys.Env } {
+    let blood = match opts.blood {
+        .Some(val) => val.clone(),
+        .None => env_or("BLOOD_BIN", "blood"),
+    }
+    let cpu = match opts.cpu {
+        .Some(val) => val.clone(),
+        .None => env_or("BLOOD_CPU", DEFAULT_CPU),
+    }
+    let lto = match opts.lto {
+        .Some(val) => {
+            let t = val.trim()
+            if t.len() == 0 { DEFAULT_LTO.clone() } else { t }
+        }
+        .None => env_or("BLOOD_LTO", DEFAULT_LTO),
+    }
+    if opts.root.len() == 0 { return .Err("--root must not be empty") }
+    if blood.len() == 0 { return .Err("--blood must not be empty") }
+    if !valid_cpu(cpu) { return .Err("invalid --cpu value: $cpu") }
+    if !valid_lto(lto) { return .Err("invalid --lto value: $lto (expected off, thin, or full)") }
+    .Ok(Config {
+        root: opts.root.clone(),
+        out: opts.out.clone(),
+        blood,
+        cpu,
+        lto,
+        include_known_leaks: opts.include_known_leaks,
+        arm64_div: opts.arm64_div || opts.arm64_div_only,
+        arm64_div_only: opts.arm64_div_only,
+    })
+}
+
+priv fn is_overridden(entry: str, overrides: [str]) -> bool {
+    let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+    if eq == 0 || eq >= entry.len() { return false }
+    let key = entry[0..eq]
+    for ov in overrides {
+        let oeq = std.text.find_byte_in(ov, 0, ov.len(), '=')
+        if oeq > 0 && oeq < ov.len() && ov[0..oeq] == key { return true }
+    }
+    false
+}
+
+priv fn should_strip(entry: str, strip: [str]) -> bool {
+    for prefix in strip {
+        if entry.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn build_env(overrides: [str], strip: [str]) -> Vec<str> needs { std.sys.Env } {
+    let raw = std.os.environ_bytes()
+    let out: Vec<str> = Vec.with_capacity(raw.len() + overrides.len())
+    for item in raw {
+        let s = std.text.from_utf8_lossy(item.view_of())
+        let eq = std.text.find_byte_in(s, 0, s.len(), '=')
+        if eq == 0 || eq >= s.len() { continue }
+        if should_strip(s, strip) || is_overridden(s, overrides) { continue }
+        out.push(move s)
+    }
+    for ov in overrides {
+        out.push(ov.clone())
+    }
+    out
+}
+
+priv fn path_basename(p: str) -> str from {} {
+    if p.len() == 0 || p.ends_with("/") { return "" }
+    match std.path.file_name_view_in(std.path.PathFlavor.Posix, p) {
+        .Some(name) => name.to_owned(),
+        .None => if p == ".." || p.ends_with("/..") { ".." } else { "." },
+    }
+}
+
+priv fn is_clang_name(cc: str) -> bool {
+    let base = std.text.lower(path_basename(cc.trim()))
+    base == "clang"
+        || base.starts_with("clang-")
+        || base.starts_with("clang++")
+        || base.ends_with("-clang")
+        || base.ends_with("-clang++")
+        || base.contains("-clang-")
+}
+
+priv fn find_clang_binary(preferred: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let pref = preferred.trim()
+    if pref.len() > 0 && is_clang_name(pref) {
+        if pref.contains("/") {
+            if (try std.sys.Fs.exists(pref)) is .Ok(true) { return .Some(pref) }
+        } else if std.sys.which(pref, std.sys.WhichMode.BinaryOnly) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    let names: [str; 9] = [
+        "clang-23", "clang-22", "clang-21", "clang-20",
+        "clang-19", "clang-18", "clang-17", "clang-16", "clang",
+    ]
+    for name in names {
+        if std.sys.which(name, std.sys.WhichMode.BinaryOnly) is .Some(found) { return .Some(found) }
+    }
+    let dirs: [str; 10] = [
+        "/usr/bin", "/bin",
+        "/usr/lib/llvm-23/bin", "/usr/lib/llvm-22/bin", "/usr/lib/llvm-21/bin",
+        "/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin", "/usr/lib/llvm-18/bin",
+        "/usr/lib/llvm-17/bin", "/usr/lib/llvm-16/bin",
+    ]
+    for d in dirs {
+        let p = "$d/clang"
+        if (try std.sys.Fs.exists(p)) is .Ok(true) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn find_arm64_objdump() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let names: [str; 10] = [
+        "llvm-objdump", "llvm-objdump-23", "llvm-objdump-22", "llvm-objdump-21",
+        "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17",
+        "llvm-objdump-16", "aarch64-linux-gnu-objdump",
+    ]
+    for name in names {
+        if std.sys.which(name, std.sys.WhichMode.BinaryOnly) is .Some(found) { return .Some(found) }
+    }
+    let dirs: [str; 8] = [
+        "/usr/lib/llvm-23/bin", "/usr/lib/llvm-22/bin", "/usr/lib/llvm-21/bin",
+        "/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin", "/usr/lib/llvm-18/bin",
+        "/usr/lib/llvm-17/bin", "/usr/lib/llvm-16/bin",
+    ]
+    for d in dirs {
+        let p = "$d/llvm-objdump"
+        if (try std.sys.Fs.exists(p)) is .Ok(true) { return .Some(p) }
+    }
+    .None
+}
+
+priv struct NativeSrc {
+    priv path: str,
+    priv cflags: Vec<str>,
+}
+
+priv struct IrManifest {
+    priv target: str,
+    priv cc_path: str,
+    priv cflags: Vec<str>,
+    priv native_srcs: Vec<NativeSrc>,
+    priv shards: Vec<str>,
+}
+
+priv struct Arm64GateCtx {
+    priv blood: str,
+    priv ws: str,
+    priv stage: str,
+    priv out: str,
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ws(s.byte(i)) { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+priv fn is_shard_filename(name: str) -> bool {
+    if name.len() < 9 || !name.ends_with(".ll") { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("..") { return false }
+    for i in 0u64..4 {
+        if !is_ascii_digit(name.byte(i)) { return false }
+    }
+    name.byte(4) == '-'
+}
+
+priv fn manifest_header_value(line: str, key: str) -> Option<str> {
+    let kn = key.len()
+    if !line.starts_with(key) || line.len() <= kn || line.byte(kn) != ':' { return .None }
+    if line.len() == kn + 1 { return .Some("") }
+    if !is_ws(line.byte(kn + 1)) { return .None }
+    .Some(line[kn + 1..line.len()].trim())
+}
+
+priv fn validate_arm64_cflags(cflags: [str]) -> str {
+    let has_target_flag = false
+    let i: u64 = 0
+    while i < cflags.len() {
+        let f = cflags[i]
+        if f == "-flto" || f.starts_with("-flto=") {
+            return "MANIFEST.txt cflags must not enable LTO ($f)"
+        }
+        if f.starts_with("--target=") {
+            let val = f[9..f.len()]
+            if val.len() == 0 { return "MANIFEST.txt cflags has empty target flag ($f)" }
+            if val != ARM64_TARGET { return "MANIFEST.txt cflags has conflicting target flag ($f)" }
+            has_target_flag = true
+        } else if f.starts_with("-target=") {
+            let val = f[8..f.len()]
+            if val.len() == 0 { return "MANIFEST.txt cflags has empty target flag ($f)" }
+            if val != ARM64_TARGET { return "MANIFEST.txt cflags has conflicting target flag ($f)" }
+            has_target_flag = true
+        } else if f == "-target" || f == "--target" {
+            if i + 1 >= cflags.len() {
+                return "MANIFEST.txt cflags has dangling $f flag"
+            }
+            let val = cflags[i + 1]
+            if val != ARM64_TARGET {
+                return "MANIFEST.txt cflags has conflicting target flag ($f $val)"
+            }
+            has_target_flag = true
+            i += 1
+        }
+        i += 1
+    }
+    if !has_target_flag {
+        return "MANIFEST.txt cflags missing --target=$ARM64_TARGET"
+    }
+    ""
+}
+
+priv fn parse_ir_manifest(text: str) -> Result<IrManifest, str> {
+    let target = ""
+    let cc_path = ""
+    let cflags: Vec<str> = []
+    let native_srcs: Vec<NativeSrc> = []
+    let active_native_cflags: Vec<str> = []
+    let shards: Vec<str> = []
+    let seen_shards = Set.new<str>()
+    let seen_target = false
+    let seen_cc_path = false
+    let seen_cflags = false
+    let seen_schema = false
+    let seen_entry = false
+    let seen_cc = false
+    for raw in std.text.lines_views(text) {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        if manifest_header_value(line, "target") is .Some(val) {
+            if seen_target { return .Err("MANIFEST.txt duplicate target: header") }
+            seen_target = true
+            target = val
+        } else if manifest_header_value(line, "cc-path") is .Some(val) {
+            if seen_cc_path { return .Err("MANIFEST.txt duplicate cc-path: header") }
+            seen_cc_path = true
+            cc_path = val
+        } else if manifest_header_value(line, "cflags") is .Some(val) {
+            if seen_cflags { return .Err("MANIFEST.txt duplicate cflags: header") }
+            seen_cflags = true
+            cflags = split_ascii_ws(val)
+        } else if manifest_header_value(line, "schema") is .Some(_) {
+            if seen_schema { return .Err("MANIFEST.txt duplicate schema: header") }
+            seen_schema = true
+        } else if manifest_header_value(line, "entry") is .Some(_) {
+            if seen_entry { return .Err("MANIFEST.txt duplicate entry: header") }
+            seen_entry = true
+        } else if manifest_header_value(line, "cc") is .Some(_) {
+            if seen_cc { return .Err("MANIFEST.txt duplicate cc: header") }
+            seen_cc = true
+        } else if manifest_header_value(line, "native-cflags") is .Some(val) {
+            // Ordered and sticky across subsequent `native-src:` entries until the next
+            // `native-cflags:` line (blank clears active flags); never alters shard `cflags:`.
+            active_native_cflags = split_ascii_ws(val)
+        } else if manifest_header_value(line, "native-src") is .Some(val) {
+            let cols = split_ascii_ws(val)
+            if cols.len() != 3 || !all_digits(cols[1]) || !all_lower_hex(cols[2]) {
+                return .Err("MANIFEST.txt malformed native-src: entry: $line")
+            }
+            native_srcs.push(NativeSrc { path: cols[0].clone(), cflags: active_native_cflags.clone() })
+        } else {
+            let cols = split_ascii_ws(line)
+            if cols.len() != 3 || !is_shard_filename(cols[0]) || !all_digits(cols[1]) || !all_lower_hex(cols[2]) {
+                return .Err("MANIFEST.txt malformed shard entry: $line")
+            }
+            if seen_shards.contains(cols[0]) {
+                return .Err("MANIFEST.txt duplicate shard entry: ${cols[0]}")
+            }
+            let _ = seen_shards.insert(cols[0].clone())
+            shards.push(cols[0].clone())
+        }
+    }
+    if !seen_target || target != ARM64_TARGET {
+        return .Err("MANIFEST.txt target '$target' != '$ARM64_TARGET'")
+    }
+    if !seen_cflags {
+        return .Err("MANIFEST.txt missing cflags: header")
+    }
+    let cf_err = validate_arm64_cflags(cflags.view_of())
+    if cf_err.len() > 0 { return .Err(cf_err) }
+    if shards.len() == 0 {
+        return .Err("MANIFEST.txt listed zero .ll shards")
+    }
+    .Ok(IrManifest { target, cc_path, cflags, native_srcs, shards })
+}
+
+priv fn has_elf_lld() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let names: [str; 9] = [
+        "ld.lld", "ld.lld-23", "ld.lld-22", "ld.lld-21", "ld.lld-20",
+        "ld.lld-19", "ld.lld-18", "ld.lld-17", "ld.lld-16",
+    ]
+    for name in names {
+        if std.sys.which(name, std.sys.WhichMode.BinaryOnly) is .Some(_) { return true }
+    }
+    let dirs: [str; 10] = [
+        "/usr/bin", "/bin",
+        "/usr/lib/llvm-23/bin", "/usr/lib/llvm-22/bin", "/usr/lib/llvm-21/bin",
+        "/usr/lib/llvm-20/bin", "/usr/lib/llvm-19/bin", "/usr/lib/llvm-18/bin",
+        "/usr/lib/llvm-17/bin", "/usr/lib/llvm-16/bin",
+    ]
+    for d in dirs {
+        if (try std.sys.Fs.exists("$d/ld.lld")) is .Ok(true) { return true }
+    }
+    false
+}
+
+priv fn check_lto_toolchain(lto: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if lto == "off" { return "" }
+    // Read `CC` through `std.sys.env_knob` so the preflight matches the compiler's own lookup.
+    let cc = (std.sys.env_knob("CC") ?? "").trim()
+    if cc.len() > 0 && !is_clang_name(cc) {
+        return "--lto $lto requires Clang, but BLOOD_CC is '$cc'"
+    }
+    if cc.len() == 0 {
+        let names: [str; 9] = [
+            "clang-23", "clang-22", "clang-21", "clang-20",
+            "clang-19", "clang-18", "clang-17", "clang-16", "clang",
+        ]
+        let found_clang = (try std.sys.Fs.exists("/usr/bin/clang")) is .Ok(true)
+        for name in names {
+            if found_clang { break }
+            if std.sys.which(name, std.sys.WhichMode.BinaryOnly) is .Some(_) { found_clang = true }
+        }
+        if !found_clang {
+            return "--lto $lto requires clang on PATH (or BLOOD_CC)"
+        }
+    }
+    if !has_elf_lld() {
+        return "--lto $lto requires ld.lld on Linux ELF (compiler would silently fall back to off)"
+    }
+    ""
+}
+
+priv fn make_stage_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    let pid = std.sys.Process.pid()
+    for n in 0u64..128 {
+        let path = "$base/$prefix-$pid-$n"
+        let created = try {
+            std.sys.Fs.create_dir_mode(path, 448)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.Exists { false } else { fail std.sys.io(kind, path) }
+            }
+        }
+        if created { return path }
+    }
+    fail std.sys.io(std.sys.IoKind.Exists, "$base/$prefix-$pid")
+}
+
+priv fn require_real_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is std.sys.FileKind.Dir) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+}
+
+priv fn require_real_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is std.sys.FileKind.File) { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+}
+
+priv fn resolve_real_root(raw_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = raw_root.len()
+    while end > 1 && raw_root.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = raw_root[0..end].clone()
+    require_real_dir(trimmed)?
+    std.sys.Fs.resolve(trimmed)?
+}
+
+priv fn copy_tree_skip_blood(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    require_real_dir(src)?
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.name == ".blood" { continue }
+        let sp = "$src/${e.name}"
+        let dp = "$dst/${e.name}"
+        match e.kind {
+            std.sys.FileKind.File => {
+                let _ = std.sys.Fs.copy_file(sp, dp)?
+            }
+            std.sys.FileKind.Dir => copy_tree_skip_blood(sp, dp)?
+            std.sys.FileKind.Symlink | std.sys.FileKind.Other => {
+                fail std.sys.io(std.sys.IoKind.Invalid, sp)
+            }
+        }
+    }
+}
+
+priv fn write_log(path: str, stdout: str, stderr: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = if stdout.len() > 0 && stderr.len() > 0 {
+        "$stdout\n--- stderr ---\n$stderr"
+    } else if stdout.len() > 0 {
+        stdout.clone()
+    } else {
+        stderr.clone()
+    }
+    match (try std.sys.Fs.write_atomic(path, text)) {
+        .Ok(_) => true
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ctgrind: error: failed to write $path: $e")
+            false
+        }
+    }
+}
+
+priv fn format_exit(status: std.sys.Exit) -> str {
+    match status {
+        std.sys.Exit.Code { code } => "exit $code"
+        std.sys.Exit.Signal { number } => "signal $number"
+        std.sys.Exit.Unknown => "unknown exit"
+    }
+}
+
+priv fn exit_is(status: std.sys.Exit, want: u8) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == want
+        _ => false
+    }
+}
+
+priv fn run_cmd(prog: str, args: [str], cwd: str, move env: Option<Vec<str>>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = env
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn record(mut checks: Vec<CheckResult>, name: str, ok: bool, detail: str, log_path: str) needs { std.sys.Stdio } {
+    let tag = if ok { "ok  " } else { "FAIL" }
+    println("ctgrind: $tag $name — $detail")
+    checks.push(CheckResult { name: name.clone(), ok, detail: detail.clone(), log_path: log_path.clone() })
+}
+
+priv fn missing_ordered_needle(haystack: str, needles: [str]) -> str from {} {
+    let cursor: u64 = 0
+    for needle in needles {
+        match (try std.text.find_from(haystack, needle, cursor)) {
+            .Ok(idx) => cursor = idx + needle.len()
+            .Err(_) => return needle.clone()
+        }
+    }
+    ""
+}
+
+// Valgrind expands `%p`, `%n`, etc. in `--log-file`; double literal `%` bytes.
+priv fn escape_valgrind_percent(path: str) -> str {
+    let out = ""
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0u64..n {
+        if path.byte(i) == '%' {
+            if i > start { out.push(path[start..i]) }
+            out.push("%%")
+            start = i + 1
+        }
+    }
+    if start < n { out.push(path[start..n]) }
+    out
+}
+
+priv fn run_valgrind_raw(
+    harness: str,
+    arg: str,
+    err_code: u8,
+    no_error_limit: bool,
+    vg_log: str,
+    out_log: str,
+    move vg_env: Vec<str>,
+) -> VgRun needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Fs.remove(vg_log) ?? ()
+    let argv: Vec<str> = Vec.with_capacity(8)
+    // `--command-line-only=yes` prevents ambient `~/.valgrindrc`, `./.valgrindrc`, or
+    // `VALGRIND_OPTS` (for example extra suppressions) from altering the verdict.
+    argv.push("--command-line-only=yes")
+    argv.push("--tool=memcheck")
+    argv.push("--track-origins=yes")
+    if no_error_limit { argv.push("--error-limit=no") }
+    argv.push("--error-exitcode=$err_code")
+    argv.push("--log-file=${escape_valgrind_percent(vg_log)}")
+    argv.push(harness.clone())
+    argv.push(arg.clone())
+    let res = try {
+        run_cmd("valgrind", argv.view_of(), "", .Some(move vg_env))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return VgRun { ok_io: false, io_err: "failed to spawn $path: $kind", status: std.sys.Exit.Unknown, stdout: "", vg_text: "" }
+        }
+    }
+    if !write_log(out_log, res.stdout, res.stderr) {
+        return VgRun { ok_io: false, io_err: "failed to write output log $out_log", status: res.status, stdout: res.stdout, vg_text: "" }
+    }
+    let (log_ok, vg_text) = try {
+        (true, read_lossy(vg_log)?)
+    } catch {
+        std.sys.IoError { kind, .. } => (false, "could not read Valgrind log: $kind")
+    }
+    if !log_ok {
+        return VgRun { ok_io: false, io_err: vg_text, status: res.status, stdout: res.stdout, vg_text: "" }
+    }
+    VgRun { ok_io: true, io_err: "", status: res.status, stdout: res.stdout, vg_text }
+}
+
+priv fn run_valgrind_check(
+    name: str,
+    harness: str,
+    arg: str,
+    err_code: u8,
+    want_code: u8,
+    vg_log: str,
+    out_log: str,
+    want_vg_ordered: [str],
+    want_stdout: str,
+    move vg_env: Vec<str>,
+) -> CheckResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let r = run_valgrind_raw(harness, arg, err_code, false, vg_log, out_log, move vg_env)
+    if !r.ok_io {
+        return CheckResult { name: name.clone(), ok: false, detail: r.io_err, log_path: out_log.clone() }
+    }
+    if !exit_is(r.status, want_code) {
+        return CheckResult {
+            name: name.clone(),
+            ok: false,
+            detail: "${format_exit(r.status)} (expected exit $want_code)",
+            log_path: if r.vg_text.len() > 0 { vg_log.clone() } else { out_log.clone() },
+        }
+    }
+    if want_stdout.len() > 0 && !r.stdout.contains(want_stdout) {
+        return CheckResult {
+            name: name.clone(),
+            ok: false,
+            detail: "exit $want_code, missing expected stdout marker: $want_stdout",
+            log_path: out_log.clone(),
+        }
+    }
+    let want_err: u64 = if want_code == 0 { 0 } else { 1 }
+    let sum_err = check_vg_exact_summary(r.vg_text, want_err)
+    if sum_err.len() > 0 {
+        return CheckResult { name: name.clone(), ok: false, detail: "exit $want_code, $sum_err", log_path: vg_log.clone() }
+    }
+    let missing = missing_ordered_needle(r.vg_text, want_vg_ordered)
+    if missing.len() > 0 {
+        return CheckResult {
+            name: name.clone(),
+            ok: false,
+            detail: "exit $want_code, Valgrind log missing (in order): $missing",
+            log_path: vg_log.clone(),
+        }
+    }
+    CheckResult { name: name.clone(), ok: true, detail: "exit $want_code", log_path: vg_log.clone() }
+}
+
+priv fn run_known_leak(
+    spec: KnownLeakSpec,
+    harness: str,
+    out_dir: str,
+    vg_env: Vec<str>,
+    anchors: KnownAnchors,
+) -> KnownLeakResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let vg_log = "$out_dir/valgrind-known-${spec.name}.log"
+    let out_log = "$out_dir/known-${spec.name}.out.log"
+    let r = run_valgrind_raw(harness, spec.arg, 42, true, vg_log, out_log, vg_env.clone())
+    let kr = if !r.ok_io {
+        make_known_result(spec, .Failed, "", r.io_err, out_log)
+    } else if !r.stdout.contains(spec.marker) {
+        make_known_result(spec, .Failed, "", "${format_exit(r.status)}, missing marker: ${spec.marker}", out_log)
+    } else {
+        evaluate_known_leak(spec, r.status, r.vg_text, vg_log, anchors)
+    }
+    match kr.status {
+        .Resolved => println("::warning::ctgrind known-issue ${kr.name} is resolved (${kr.summary_line})")
+        .Known => {
+            println("::warning::ctgrind known-issue ${kr.name}: ${kr.summary_line} (${kr.location}) — ${kr.root_cause}")
+            println("ctgrind: WARN known-${kr.name} — ${kr.summary_line} (${kr.location})")
+        }
+        .Failed => println("ctgrind: FAIL known-${kr.name} — ${kr.detail}")
+    }
+    kr
+}
+
+priv fn require_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+}
+
+priv fn run_logged_exit0(
+    mut checks: Vec<CheckResult>,
+    name: str,
+    prog: str,
+    args: [str],
+    cwd: str,
+    move env: Option<Vec<str>>,
+    log_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match (try run_cmd(prog, args, cwd, move env)) {
+        .Ok(o) => {
+            let wrote = write_log(log_path, o.stdout, o.stderr)
+            let ok = wrote && exit_is(o.status, 0)
+            let detail = if wrote { format_exit(o.status) } else { "failed to write $log_path" }
+            record(mut checks, name, ok, detail, log_path)
+            ok
+        }
+        .Err(e) => {
+            record(mut checks, name, false, "spawn failed: $e", "")
+            false
+        }
+    }
+}
+
+priv fn resolve_out_dir(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if cfg.out.len() > 0 {
+        std.sys.Fs.make_dir_all(cfg.out)?
+        try { std.sys.Fs.resolve(cfg.out)? } catch { std.sys.IoError { .. } => cfg.out.clone() }
+    } else {
+        make_stage_dir("blood-ctgrind-out")?
+    }
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u64 requires off + 2 <= b.len {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u64 requires off + 4 <= b.len {
+    read_u16_le(b, off) | (read_u16_le(b, off + 2) << 16)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 requires off + 8 <= b.len {
+    read_u32_le(b, off) | (read_u32_le(b, off + 4) << 32)
+}
+
+/// Returns true when an ELF64 little-endian binary has a `PT_GNU_RELRO` segment and two
+/// contiguous RW (non-exec) `PT_LOAD` segments meeting on a 4 KiB boundary with zero
+/// `.relro_padding` (`first.p_filesz == first.p_memsz`). Valgrind 3.22 fails to load symtab and
+/// DWARF debug info for LLD-linked PIEs that land on that exact layout.
+priv fn elf_has_page_aligned_relro_gap(b: [u8]) -> bool {
+    if b.len < 64 { return false }
+    if b[0] != 0x7fu8 || b[1] != 0x45u8 || b[2] != 0x4cu8 || b[3] != 0x46u8 { return false }
+    if b[4] != 2u8 || b[5] != 1u8 { return false }
+    let phoff = read_u64_le(b, 32)
+    let phentsize = read_u16_le(b, 54)
+    let phnum = read_u16_le(b, 56)
+    if phentsize < 56 || phnum == 0 || phoff > b.len { return false }
+    let has_relro = false
+    let contiguous_zero_gap = false
+    let have_prev_rw = false
+    let prev_off: u64 = 0
+    let prev_vaddr: u64 = 0
+    let prev_filesz: u64 = 0
+    let prev_memsz: u64 = 0
+    let prev_align: u64 = 0
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    for i: u64 in 0..phnum {
+        if i > (b.len - phoff) / phentsize { return false }
+        let off = phoff + i * phentsize
+        if b.len - off < 56 { return false }
+        let p_type = read_u32_le(b, off)
+        if p_type == 0x6474_e552u64 {
+            has_relro = true
+        } else if p_type == 1u64 {
+            let p_flags = read_u32_le(b, off + 4)
+            let p_offset = read_u64_le(b, off + 8)
+            let p_vaddr = read_u64_le(b, off + 16)
+            let p_filesz = read_u64_le(b, off + 32)
+            let p_memsz = read_u64_le(b, off + 40)
+            let p_align = read_u64_le(b, off + 48)
+            if p_flags == 6u64 {
+                if have_prev_rw
+                    && prev_filesz == prev_memsz
+                    && prev_align >= 4096
+                    && prev_filesz <= max_u64 - prev_vaddr
+                    && prev_filesz <= max_u64 - prev_off
+                {
+                    let end_v = prev_vaddr + prev_filesz
+                    let end_o = prev_off + prev_filesz
+                    if (end_v & 4095u64) == 0 && p_vaddr == end_v && p_offset == end_o {
+                        contiguous_zero_gap = true
+                    }
+                }
+                have_prev_rw = true
+                prev_off = p_offset
+                prev_vaddr = p_vaddr
+                prev_filesz = p_filesz
+                prev_memsz = p_memsz
+                prev_align = p_align
+            } else {
+                have_prev_rw = false
+            }
+        }
+    }
+    has_relro && contiguous_zero_gap
+}
+
+priv fn harness_needs_relro_pad(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    elf_has_page_aligned_relro_gap(bytes.view_of())
+}
+
+priv fn stage_workspace(root: str, stage: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Reject symlinks on every source component inside `root` before traversal or copy.
+    let dirs: [str; 9] = [
+        root.clone(), "$root/std", "$root/pkg", "$root/pkg/verify", "$root/pkg/tls",
+        "$root/tools", "$root/tools/ctgrind", "$root/tools/ctgrind/src", "$root/tools/ctgrind/harness",
+    ]
+    for d in dirs { require_real_dir(d)? }
+    let tool_dir = "$root/tools/ctgrind"
+    let harness_src = "$tool_dir/harness"
+    let files: [str; 9] = [
+        "$root/package.blood", "$tool_dir/package.blood", "$harness_src/package.blood",
+        "$harness_src/main.blood", "$harness_src/tls.blood", "$harness_src/extra.blood", "$harness_src/more.blood", "$harness_src/edges.blood", "$tool_dir/ctgrind_shim.c",
+    ]
+    for f in files { require_real_file(f)? }
+    let ws = "$stage/ws"
+    let staged_harness = "$ws/harness"
+    let staged_driver = "$ws/tools/ctgrind"
+    std.sys.Fs.make_dir_all(staged_harness)?
+    std.sys.Fs.make_dir_all(staged_driver)?
+    std.sys.Fs.make_dir_all("$ws/pkg")?
+    let _ = std.sys.Fs.copy_file("$root/package.blood", "$ws/package.blood")?
+    let _ = std.sys.Fs.copy_file("$tool_dir/package.blood", "$staged_driver/package.blood")?
+    copy_tree_skip_blood("$tool_dir/src", "$staged_driver/src")?
+    copy_tree_skip_blood("$root/std", "$ws/std")?
+    copy_tree_skip_blood("$root/pkg/verify", "$ws/pkg/verify")?
+    copy_tree_skip_blood("$root/pkg/tls", "$ws/pkg/tls")?
+    let _ = std.sys.Fs.copy_file("$harness_src/package.blood", "$staged_harness/package.blood")?
+    let _ = std.sys.Fs.copy_file("$harness_src/main.blood", "$staged_harness/main.blood")?
+    let _ = std.sys.Fs.copy_file("$harness_src/tls.blood", "$staged_harness/tls.blood")?
+    let _ = std.sys.Fs.copy_file("$harness_src/extra.blood", "$staged_harness/extra.blood")?
+    let _ = std.sys.Fs.copy_file("$harness_src/more.blood", "$staged_harness/more.blood")?
+    let _ = std.sys.Fs.copy_file("$harness_src/edges.blood", "$staged_harness/edges.blood")?
+    let _ = std.sys.Fs.copy_file("$tool_dir/ctgrind_shim.c", "$staged_harness/ctgrind_shim.c")?
+    std.sys.Fs.write_atomic("$ws/workspace.blood", "Workspace {\n    members: [\"std\", \"pkg/verify\", \"pkg/tls\", \"harness\", \"tools/ctgrind\"]\n}\n")?
+}
+
+priv fn run_div_gate(harness_bin: str, out_dir: str) -> DivReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let obj_args: [str; 3] = ["-d", "--no-show-raw-insn", harness_bin.clone()]
+    let div_path = "$out_dir/objdump-div.txt"
+    let div = match (try run_cmd("objdump", obj_args, "", .None)) {
+        .Ok(o) => {
+            if !exit_is(o.status, 0) {
+                let _ = write_log("$out_dir/objdump-err.log", "", o.stderr)
+                empty_div_report(.Failed, "objdump ${format_exit(o.status)}")
+            } else {
+                let rep = scan_objdump(o.stdout)
+                let body = ""
+                for h in rep.lines { body.push("$h\n") }
+                match (try std.sys.Fs.write_atomic(div_path, body)) {
+                    .Ok(_) => rep
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("ctgrind: error: failed to write $div_path: $e")
+                        empty_div_report(.Failed, "failed to write $div_path: $e")
+                    }
+                }
+            }
+        }
+        .Err(e) => empty_div_report(.Failed, "spawn failed: $e"),
+    }
+    let div_tag = if div.status is .Pass { "ok  " } else { "FAIL" }
+    println("ctgrind: $div_tag objdump-div — ${div.detail}")
+    for h in div.lines { println("ctgrind:   $h") }
+    div
+}
+
+priv fn emit_and_compile_arm64_objs(ctx: Arm64GateCtx, mut out_objs: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ir_dir = "${ctx.stage}/arm64-ir"
+    let obj_dir = "${ctx.stage}/arm64-obj"
+    let strip: [str; 1] = ["BLOOD_CPU="]
+    let ov: [str; 5] = [
+        "BLOOD_STD_STORE=0",
+        "BLOOD_LTO=off",
+        "BLOOD_NO_LTO=1",
+        "BLOOD_DB=${ctx.stage}/arm64-db",
+        "BLOOD_OBJ_CACHE=0",
+    ]
+    let env = build_env(ov, strip)
+    let emit_args: [str; 8] = [
+        "build", "--release", "--symbols", "--target", ARM64_TARGET,
+        "--emit-ir", "ctgrind_harness.main", "-o",
+    ]
+    let full_emit: Vec<str> = []
+    for a in emit_args { full_emit.push(a.clone()) }
+    full_emit.push(ir_dir.clone())
+    println("ctgrind: emitting $ARM64_TARGET LLVM IR for udiv/sdiv gate (BLOOD_STD_STORE=0)")
+    let emit_log = "${ctx.out}/arm64-emit-ir.log"
+    match (try run_cmd(ctx.blood, full_emit.view_of(), ctx.ws, .Some(move env))) {
+        .Ok(o) => {
+            let _ = write_log(emit_log, o.stdout, o.stderr)
+            if !exit_is(o.status, 0) {
+                return "blood --emit-ir ${format_exit(o.status)} (see $emit_log)"
+            }
+        }
+        .Err(e) => return "blood --emit-ir spawn failed: $e",
+    }
+    let manifest_text = match (try read_lossy("$ir_dir/MANIFEST.txt")) {
+        .Ok(t) => t
+        .Err(e) => return "failed to read $ir_dir/MANIFEST.txt: $e",
+    }
+    let manifest = match parse_ir_manifest(manifest_text) {
+        .Ok(m) => m
+        .Err(msg) => return msg,
+    }
+    let .Some(clang_bin) = find_clang_binary(manifest.cc_path) else {
+        return "clang not found for $ARM64_TARGET compilation"
+    }
+    match (try std.sys.Fs.make_dir_all(obj_dir)) {
+        .Ok(_) => ()
+        .Err(e) => return "failed to create $obj_dir: $e",
+    }
+    let cc_log = "${ctx.out}/arm64-clang.log"
+    for shard in manifest.shards {
+        let obj = "$obj_dir/$shard.o"
+        let argv: Vec<str> = Vec.with_capacity(manifest.cflags.len() + 4)
+        argv.push("-c")
+        for f in manifest.cflags { argv.push(f.clone()) }
+        argv.push("$ir_dir/$shard")
+        argv.push("-o")
+        argv.push(obj.clone())
+        match (try run_cmd(clang_bin, argv.view_of(), "", .None)) {
+            .Ok(o) => {
+                if !exit_is(o.status, 0) {
+                    let _ = write_log(cc_log, o.stdout, o.stderr)
+                    return "clang failed on $shard (${format_exit(o.status)}, see $cc_log)"
+                }
+            }
+            .Err(e) => return "clang spawn failed on $shard: $e",
+        }
+        out_objs.push(move obj)
+    }
+    ""
+}
+
+priv fn finish_arm64_div_report(rep: DivReport, expected_objs: u64, div_path: str) -> DivReport needs { std.sys.Fs, std.sys.Stdio } {
+    if rep.format_headers != expected_objs {
+        return empty_div_report_arch(
+            .Aarch64,
+            .Failed,
+            "expected $expected_objs aarch64 file format header(s), saw ${rep.format_headers}",
+        )
+    }
+    let body = ""
+    for h in rep.lines { body.push("$h\n") }
+    match (try std.sys.Fs.write_atomic(div_path, body)) {
+        .Ok(_) => rep
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ctgrind: error: failed to write $div_path: $e")
+            empty_div_report_arch(.Aarch64, .Failed, "failed to write $div_path: $e")
+        }
+    }
+}
+
+priv fn run_arm64_div_gate(ctx: Arm64GateCtx) -> DivReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(objdump_bin) = find_arm64_objdump() else {
+        let rep = empty_div_report_arch(.Aarch64, .Failed, "llvm-objdump (or aarch64-linux-gnu-objdump) not found")
+        println("ctgrind: FAIL objdump-arm64-div — ${rep.detail}")
+        return rep
+    }
+    let objs: Vec<str> = []
+    let cc_err = emit_and_compile_arm64_objs(ctx, mut objs)
+    let div = if cc_err.len() > 0 {
+        empty_div_report_arch(.Aarch64, .Failed, cc_err)
+    } else {
+        let argv: Vec<str> = Vec.with_capacity(objs.len() + 2)
+        argv.push("-d")
+        argv.push("--no-show-raw-insn")
+        for o in objs { argv.push(o.clone()) }
+        match (try run_cmd(objdump_bin, argv.view_of(), "", .None)) {
+            .Ok(o) => {
+                if !exit_is(o.status, 0) {
+                    let _ = write_log("${ctx.out}/objdump-arm64-err.log", "", o.stderr)
+                    empty_div_report_arch(.Aarch64, .Failed, "objdump ${format_exit(o.status)}")
+                } else {
+                    let rep = scan_objdump_arch(o.stdout, .Aarch64)
+                    finish_arm64_div_report(rep, objs.len(), "${ctx.out}/objdump-arm64-div.txt")
+                }
+            }
+            .Err(e) => empty_div_report_arch(.Aarch64, .Failed, "spawn failed: $e"),
+        }
+    }
+    let div_tag = if div.status is .Pass { "ok  " } else { "FAIL" }
+    println("ctgrind: $div_tag objdump-arm64-div — ${div.detail}")
+    for h in div.lines { println("ctgrind:   $h") }
+    div
+}
+
+priv fn run(cfg: Config) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !cfg.arm64_div_only && !std.os.linux() {
+        std.sys.Stdio.eprintln("ctgrind: error: Linux host required (Valgrind Memcheck)")
+        return 2
+    }
+    if !cfg.arm64_div_only {
+        let lto_err = check_lto_toolchain(cfg.lto)
+        if lto_err.len() > 0 {
+            std.sys.Stdio.eprintln("ctgrind: error: $lto_err")
+            return 2
+        }
+    }
+    // Resolve explicit relative `--blood` paths once against the caller's cwd before spawning in
+    // different working directories (`tools/ctgrind` and the staged workspace).
+    let blood_bin = if cfg.blood.contains("/") {
+        try { std.sys.Fs.resolve(cfg.blood)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("ctgrind: error: cannot resolve --blood $path: $kind")
+                return 2
+            }
+        }
+    } else {
+        cfg.blood.clone()
+    }
+    let root = try { resolve_real_root(cfg.root)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ctgrind: error: cannot resolve $path: $kind")
+            return 2
+        }
+    }
+    let tool_dir = "$root/tools/ctgrind"
+    let harness_src = "$tool_dir/harness"
+    let req_ok = try {
+        require_exists("$root/package.blood")?
+        require_exists("$root/std")?
+        require_exists("$root/pkg/verify/package.blood")?
+        require_exists("$root/pkg/tls/package.blood")?
+        require_exists("$harness_src/package.blood")?
+        require_exists("$harness_src/main.blood")?
+        require_exists("$harness_src/tls.blood")?
+        require_exists("$harness_src/extra.blood")?
+        require_exists("$harness_src/more.blood")?
+        require_exists("$harness_src/edges.blood")?
+        require_exists("$tool_dir/ctgrind_shim.c")?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ctgrind: error: missing $path ($kind)")
+            false
+        }
+    }
+    if !req_ok { return 2 }
+
+    let out_dir = try { resolve_out_dir(cfg)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ctgrind: error: cannot create $path: $kind")
+            return 1
+        }
+    }
+    let stage = try { make_stage_dir("blood-ctgrind-stage")? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ctgrind: error: cannot create $path: $kind")
+            return 1
+        }
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+
+    let stage_ok = try {
+        stage_workspace(root, stage)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ctgrind: error: staging failed at $path: $kind")
+            false
+        }
+    }
+    if !stage_ok { return 1 }
+
+    let ws = "$stage/ws"
+    let driver_dir = "$ws/tools/ctgrind"
+    let checks: Vec<CheckResult> = []
+    let known: Vec<KnownLeakResult> = []
+    let overall_ok = true
+    let no_strip: [str; 0] = []
+
+    // Keep driver lint/tests isolated and fast (`BLOOD_LTO=off`) regardless of caller env.
+    let driver_ov: [str; 4] = ["BLOOD_STD_STORE=0", "BLOOD_DB=$stage/driver-db", "BLOOD_LTO=off", "BLOOD_OBJ_CACHE=0"]
+    let driver_env = build_env(driver_ov, no_strip)
+    let lint_drv_args: [str; 2] = ["lint", "."]
+    if !run_logged_exit0(mut checks, "lint-driver", blood_bin, lint_drv_args, driver_dir, .Some(driver_env.clone()), "$out_dir/lint-driver.log") {
+        overall_ok = false
+    }
+    let test_drv_args: [str; 2] = ["test", "."]
+    if !run_logged_exit0(mut checks, "test-driver", blood_bin, test_drv_args, driver_dir, .Some(move driver_env), "$out_dir/test-driver.log") {
+        overall_ok = false
+    }
+
+    let h_ov: [str; 6] = [
+        "BLOOD_STD_STORE=0",
+        "BLOOD_CPU=${cfg.cpu}",
+        "BLOOD_LTO=${cfg.lto}",
+        "BLOOD_NO_LTO=0",
+        "BLOOD_DB=$stage/harness-db",
+        "BLOOD_OBJ_CACHE=0",
+    ]
+    let h_env = build_env(h_ov, no_strip)
+    let lint_h_args: [str; 6] = ["lint", "harness/main.blood", "harness/tls.blood", "harness/extra.blood", "harness/more.blood", "harness/edges.blood"]
+    if !run_logged_exit0(mut checks, "lint-harness", blood_bin, lint_h_args, ws, .Some(h_env.clone()), "$out_dir/lint-harness.log") {
+        overall_ok = false
+    }
+
+    let arm64_ctx = Arm64GateCtx { blood: blood_bin.clone(), ws: ws.clone(), stage: stage.clone(), out: out_dir.clone() }
+    if cfg.arm64_div_only {
+        let arm64_div = run_arm64_div_gate(arm64_ctx)
+        if arm64_div.status is .Failed { overall_ok = false }
+        let skip_x86 = empty_div_report(.Skipped, "skipped (--arm64-div-only)")
+        if !write_summary(out_dir, cfg, checks.view_of(), known.view_of(), skip_x86, arm64_div, overall_ok) {
+            overall_ok = false
+        }
+        println("ctgrind: logs written to $out_dir")
+        return if overall_ok { 0 } else { 1 }
+    }
+
+    let harness_bin = "$stage/ctgrind_harness"
+    let build_args: [str; 6] = ["build", "--release", "--symbols", "ctgrind_harness.main", "-o", harness_bin.clone()]
+    println("ctgrind: building harness (BLOOD_CPU=${cfg.cpu}, BLOOD_LTO=${cfg.lto}, BLOOD_STD_STORE=0)")
+    if !run_logged_exit0(mut checks, "build", blood_bin, build_args, ws, .Some(h_env.clone()), "$out_dir/build.log") {
+        let skip_arm = empty_div_report_arch(.Aarch64, .Skipped, "skipped (build failed)")
+        let _ = write_summary(out_dir, cfg, checks.view_of(), known.view_of(), empty_div_report(.Skipped, "skipped (build failed)"), skip_arm, false)
+        println("ctgrind: logs written to $out_dir")
+        return 1
+    }
+
+    let needs_relro_pad = match (try harness_needs_relro_pad(harness_bin)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            record(mut checks, "build-relro-pad", false, "failed to read staged harness: $e", "")
+            let skip_arm = empty_div_report_arch(.Aarch64, .Skipped, "skipped (build failed)")
+            let _ = write_summary(out_dir, cfg, checks.view_of(), known.view_of(), empty_div_report(.Skipped, "skipped (build failed)"), skip_arm, false)
+            println("ctgrind: logs written to $out_dir")
+            return 1
+        }
+    }
+    if needs_relro_pad {
+        println("ctgrind: relinking harness with 16-byte RELRO pad (page-aligned LLD PT_LOAD)")
+        let shim_path = "$ws/harness/ctgrind_shim.c"
+        let padded_ok = match (try read_lossy(shim_path)) {
+            .Ok(src) => (try std.sys.Fs.write_atomic(shim_path, "#define BLOOD_CTGRIND_RELRO_PAD 1\n$src")) is .Ok(_),
+            .Err(_) => false,
+        }
+        if !padded_ok || !run_logged_exit0(mut checks, "build-relro-pad", blood_bin, build_args, ws, .Some(h_env.clone()), "$out_dir/build-relro-pad.log") {
+            if !padded_ok {
+                record(mut checks, "build-relro-pad", false, "failed to update staged ctgrind_shim.c", "")
+            }
+            let skip_arm = empty_div_report_arch(.Aarch64, .Skipped, "skipped (build failed)")
+            let _ = write_summary(out_dir, cfg, checks.view_of(), known.view_of(), empty_div_report(.Skipped, "skipped (build failed)"), skip_arm, false)
+            println("ctgrind: logs written to $out_dir")
+            return 1
+        }
+    }
+
+    // Verify harness refuses to run natively outside Valgrind (exit 3).
+    let native_log = "$out_dir/native-guard.log"
+    let native_args: [str; 1] = ["--all"]
+    match (try run_cmd(harness_bin, native_args, "", .None)) {
+        .Ok(o) => {
+            let wrote = write_log(native_log, o.stdout, o.stderr)
+            let ok = wrote && exit_is(o.status, 3) && o.stderr.contains("RUNNING_ON_VALGRIND=0")
+            if !ok { overall_ok = false }
+            let detail = if !wrote {
+                "failed to write $native_log"
+            } else if ok {
+                "exit 3 (refused outside Valgrind)"
+            } else {
+                "${format_exit(o.status)} (expected exit 3)"
+            }
+            record(mut checks, "native-guard", ok, detail, native_log)
+        }
+        .Err(e) => {
+            overall_ok = false
+            record(mut checks, "native-guard", false, "spawn failed: $e", "")
+        }
+    }
+
+    // `BLOOD_RT_NOCACHE=1` bypasses the slab cache so Valgrind observes every `malloc`/`free`.
+    // `BLOOD_RT_SCRUB=1` scrubs freed blocks/arenas with 0xDD independently of `BLOOD_RT_NOCACHE`
+    // (`std/rt/buf.blood`, `std/rt/slab.blood`, and `std/rt/arena.blood`).
+    let vg_strip: [str; 1] = ["VALGRIND_OPTS="]
+    let vg_ov: [str; 2] = ["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1"]
+    let vg_env = build_env(vg_ov, vg_strip)
+
+    let br_needles: [str; 4] = [
+        VG_COND_JUMP,
+        "selftest_branch_leak",
+        "Uninitialised value was created by a client request",
+        "blood_ctgrind_poison",
+    ]
+    let br = run_valgrind_check(
+        "selftest-branch-leak", harness_bin, "--self-test-leak", 42, 42,
+        "$out_dir/valgrind-selftest-branch.log", "$out_dir/selftest-branch.out.log",
+        br_needles, "selftest-branch: taken", vg_env.clone(),
+    )
+    if !br.ok { overall_ok = false }
+    record(mut checks, "selftest-branch-leak", br.ok, if br.ok { "exit 42 (1/1 context, branch taint)" } else { br.detail.clone() }, br.log_path)
+
+    let mem_needles: [str; 4] = [
+        "Use of uninitialised value",
+        "selftest_mem_leak",
+        "Uninitialised value was created by a client request",
+        "blood_ctgrind_poison",
+    ]
+    let mem = run_valgrind_check(
+        "selftest-mem-leak", harness_bin, "--self-test-mem-leak", 42, 42,
+        "$out_dir/valgrind-selftest-mem.log", "$out_dir/selftest-mem.out.log",
+        mem_needles, "selftest-mem: ok", vg_env.clone(),
+    )
+    if !mem.ok { overall_ok = false }
+    record(mut checks, "selftest-mem-leak", mem.ok, if mem.ok { "exit 42 (1/1 context, address taint)" } else { mem.detail.clone() }, mem.log_path)
+
+    let all_needles: [str; 0] = []
+    let all = run_valgrind_check(
+        "crypto-tls-all", harness_bin, "--all", 1, 0,
+        "$out_dir/valgrind-all.log", "$out_dir/harness-all.out.log",
+        all_needles, PASS_BANNER, vg_env.clone(),
+    )
+    if !all.ok { overall_ok = false }
+    record(mut checks, "crypto-tls-all", all.ok, if all.ok { "exit 0 (33 suites, 0 Memcheck errors)" } else { all.detail.clone() }, all.log_path)
+
+    if cfg.include_known_leaks {
+        // Read the exact staged copy compiled into `harness_bin` so DWARF lines match anchors.
+        let rsa_src_res: Result<str, str> = match (try std.sys.Fs.read("$ws/pkg/tls/rsa_sign.blood")) {
+            .Ok(bytes) => match (try std.text.from_utf8(bytes)) {
+                .Ok(text) => .Ok(text),
+                .Err(_) => .Err("staged pkg/tls/rsa_sign.blood is not valid UTF-8"),
+            },
+            .Err(_) => .Err("failed to read staged pkg/tls/rsa_sign.blood"),
+        }
+        let anchors_res: Result<RsaAnchors, str> = match rsa_src_res {
+            .Ok(src) => load_rsa_anchors(src),
+            .Err(e) => .Err(e),
+        }
+        let anchor_err = ""
+        let rsa_anchors = match anchors_res {
+            .Ok(a) => a,
+            .Err(msg) => {
+                overall_ok = false
+                anchor_err = msg.clone()
+                println("ctgrind: FAIL rsa-anchors — $msg")
+                record(mut checks, "rsa-anchors", false, msg, "")
+                empty_rsa_anchors()
+            }
+        }
+        let rec_src_res: Result<str, str> = match (try std.sys.Fs.read("$ws/pkg/tls/record.blood")) {
+            .Ok(bytes) => match (try std.text.from_utf8(bytes)) {
+                .Ok(text) => .Ok(text),
+                .Err(_) => .Err("staged pkg/tls/record.blood is not valid UTF-8"),
+            },
+            .Err(_) => .Err("failed to read staged pkg/tls/record.blood"),
+        }
+        let tls_src_res: Result<str, str> = match (try std.sys.Fs.read("$ws/harness/tls.blood")) {
+            .Ok(bytes) => match (try std.text.from_utf8(bytes)) {
+                .Ok(text) => .Ok(text),
+                .Err(_) => .Err("staged harness/tls.blood is not valid UTF-8"),
+            },
+            .Err(_) => .Err("failed to read staged harness/tls.blood"),
+        }
+        let rec_anchors_res: Result<RecordOpenAnchors, str> = match rec_src_res {
+            .Ok(rsrc) => match tls_src_res {
+                .Ok(tsrc) => load_record_open_anchors(rsrc, tsrc),
+                .Err(e) => .Err(e),
+            },
+            .Err(e) => .Err(e),
+        }
+        let rec_anchor_err = ""
+        let rec_anchors = match rec_anchors_res {
+            .Ok(a) => a,
+            .Err(msg) => {
+                overall_ok = false
+                rec_anchor_err = msg.clone()
+                println("ctgrind: FAIL record-open-anchors — $msg")
+                record(mut checks, "record-open-anchors", false, msg, "")
+                empty_record_open_anchors()
+            }
+        }
+        let anchors = KnownAnchors { rsa: rsa_anchors, rec_open: rec_anchors }
+        for i in 0u64..KNOWN_LEAKS.len() {
+            let spec = KNOWN_LEAKS[i]
+            let kr = if spec.id == .TlsRsaPss && anchor_err.len() > 0 {
+                let detail = "rsa anchors unavailable: $anchor_err"
+                println("ctgrind: FAIL known-${spec.name} — $detail")
+                make_known_result(spec, .Failed, "", detail, "")
+            } else if spec.id == .TlsRecordOpen && rec_anchor_err.len() > 0 {
+                let detail = "record-open anchors unavailable: $rec_anchor_err"
+                println("ctgrind: FAIL known-${spec.name} — $detail")
+                make_known_result(spec, .Failed, "", detail, "")
+            } else {
+                run_known_leak(spec, harness_bin, out_dir, vg_env, anchors)
+            }
+            if kr.status is .Failed { overall_ok = false }
+            known.push(move kr)
+        }
+    }
+
+    let div = run_div_gate(harness_bin, out_dir)
+    if div.status is .Failed { overall_ok = false }
+
+    let arm64_div = if cfg.arm64_div {
+        let rep = run_arm64_div_gate(arm64_ctx)
+        if rep.status is .Failed { overall_ok = false }
+        rep
+    } else {
+        empty_div_report_arch(.Aarch64, .Skipped, "not requested")
+    }
+
+    if !write_summary(out_dir, cfg, checks.view_of(), known.view_of(), div, arm64_div, overall_ok) {
+        overall_ok = false
+    }
+    println("ctgrind: logs written to $out_dir")
+    if overall_ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        cli.run_as<Options>("ctgrind", "", |opts: Options| -> u8 {
+            match resolve_config(opts) {
+                .Ok(cfg) => run(cfg),
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("ctgrind: error: $msg")
+                    std.sys.Stdio.eprintln(cli.usage(cli.describe<Options>("ctgrind"), cli.ROOT_CMD).trim_end())
+                    2
+                }
+            }
+        })
+    }
+}

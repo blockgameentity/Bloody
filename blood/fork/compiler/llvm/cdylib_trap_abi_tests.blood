@@ -1,0 +1,1484 @@
+/// The one library trap firewall (`--cdylib` / `--staticlib`): every `@export` / `@c_fn` wrapper arms
+/// its own boundary under an outer one, hands the outer back on both exits and clears the thread's
+/// trap record when it returns normally.
+namespace compiler;
+
+/// Live-clang `(triple, LlvmTarget)` for the running Linux or macOS host, or `.None` on other OSes
+/// or an unrecognized `uname(2)` CPU (never falls back to `X86_64`).
+priv fn cdylib_host_posix_target() -> Option<(str, LlvmTarget)> {
+    let os = std.os.target()
+    if !(os is .Linux || os is .MacOs) { return .None }
+    let .Some(arch) = std.os.host_arch_raw() else { return .None }
+    let t = blood.drive_core.host_target_of(arch, os)
+    .Some((t.triple(), t.llvm_target()))
+}
+
+/// A `RtMode.Library` wrapper never skips its own boundary: it saves the buffer it found in a
+/// volatile slot, puts it back on the trap exit and on the normal exit, and clears the trap record on
+/// the normal exit. Driven live: an outer entry calls C, C calls an inner entry that traps, the inner
+/// is refused at its own wrapper, C carries on (no C frame is jumped over), and the outer's normal
+/// return leaves `blood_cdylib_last_trap() == 0`.
+test "a library @export or @c_fn arms its own trap boundary under an outer one, never unwinds the C between them, and clears the trap record on a normal return, live under clang" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xC1A), tcallee(0xC1B), tcallee(0xC1C), tcallee(0xC1D)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    m.names = [
+        BirName { def: 0, name: "demo.inner_trap" },
+        BirName { def: 1, name: "demo.outer_calls_c" },
+        BirName { def: 2, name: "demo.leaf" },
+        BirName { def: 3, name: "demo.leaf_trap" },
+    ]
+    let fi = test_exp_fn(0, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 11 }, "exp_inner_trap")
+    fi.uses_arena = true
+    let fo = test_exp_fn(1, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 22 }, "exp_outer_calls_c")
+    fo.uses_arena = true
+    let fl = test_exp_fn(2, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 33 }, "exp_leaf")
+    let fl_trap = ir_probe_fn(
+        3,
+        [BirParam { name: "a", slot: 0, ty: 1, convention: ParamConvention.Read }, BirParam { name: "b", slot: 1, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "a", ty: 1, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "b", ty: 1, kind: BirSlotKind.ParamValue }],
+        1, [1],
+        [
+            ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 }),
+            ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 0, rhs: 0 }),
+        ], 0,
+    )
+    fl_trap.export_name = Option.Some("exp_leaf_trap")
+    m.functions = [
+        BirFunctionEntry { def: 0, function: fi.clone() },
+        BirFunctionEntry { def: 1, function: fo.clone() },
+        BirFunctionEntry { def: 2, function: fl.clone() },
+        BirFunctionEntry { def: 3, function: fl_trap.clone() },
+    ]
+    let host_linux: Option<(str, LlvmTarget)> = if std.os.linux() { cdylib_host_posix_target() } else { .None }
+    let target = if host_linux is .Some((_, t)) { t } else { LlvmTarget.X86_64Linux }
+    let memo = emit_memo(m)
+    begin_tracking(mut memo, target)
+    let abi_i = for_function(m, mut memo.abi, fi)
+    let abi_o = for_function(m, mut memo.abi, fo)
+    let abi_l = for_function(m, mut memo.abi, fl)
+    let abi_lt = for_function(m, mut memo.abi, fl_trap)
+    let e = Emit { memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let w_inner = emit_export_wrapper_at(m, mut e, target, fi, abi_i, "@impl_inner_trap", "u", "exp_inner_trap", StepCount.Off, [], RtMode.Library)?
+    let w_outer = emit_export_wrapper_at(m, mut e, target, fo, abi_o, "@impl_outer_calls_c", "u", "exp_outer_calls_c", StepCount.Off, [], RtMode.Library)?
+    let w_leaf_trap = emit_export_wrapper_at(m, mut e, target, fl_trap, abi_lt, "@impl_leaf_trap", "u", "exp_leaf_trap", StepCount.Off, [], RtMode.Library)?
+    let memo_l = emit_memo(m)
+    begin_tracking(mut memo_l, target)
+    let e_leaf = Emit { memo: memo_l, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let w_leaf = emit_export_wrapper_at(m, mut e_leaf, target, fl, abi_l, "@impl_leaf", "u", "exp_leaf", StepCount.Off, [], RtMode.Library)?
+    for w in [w_inner.clone(), w_outer.clone(), w_leaf_trap.clone()] {
+        // Always armed: no branch around `guard_arm` for a thread that already carries a boundary.
+        assert !w.contains("%dial") && w.contains("br label %guard_arm\nguard_arm:\n  call void @__blood_trap_guard_reset()\n") && w.contains("%sj = call i32 @_setjmp(ptr %jmp)")
+        assert w.contains("%jp_in = load ptr, ptr %jp_ptr, align 8\n  store volatile ptr %jp_in, ptr %jp_save, align 8\n")
+        assert w.contains("trap_exit:\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align 8\n  store ptr %jp_back, ptr %jp_tp, align 8\n")
+        assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  ret i64 zeroinitializer")
+        assert w.contains("disarm:\n  store ptr %jp_in, ptr %jp_ptr, align 8\n  br label %leave") && !w.contains("store ptr null, ptr %jp_ptr")
+        // Cleared on entry (a call after a refused one) and on the normal exit (a recovered inner refusal).
+        assert std.text.count(w, "call void @__blood_trap_guard_reset()") == 2
+    }
+    assert w_leaf_trap.contains("leave:\n  call void @__blood_trap_guard_reset()\n  ret i64 ")
+    assert w_outer.contains("leave:\n  call void @__blood_export_leave(ptr %xframe)\n  call void @__blood_trap_guard_reset()\n") && w_outer.contains("cs_rs_done_n:\n  ret i64 ")
+    // A provably trap-free pure leaf drops `_setjmp`, `@__blood_export_jmp`, and `TLS_MASK_DEPTH`,
+    // keeping a single `@__blood_trap_guard_reset()` call so a prior trap record is still cleared.
+    for mark in ["setjmp", "@__blood_export_jmp", "%jmp", "@__blood_rt_tls", "guard_arm", "trap_exit", "@__blood_arena_scratch_reset"] {
+        assert !w_leaf.contains(mark)
+    }
+    assert std.text.count(w_leaf, "call void @__blood_trap_guard_reset()") == 1
+    assert w_leaf.contains("call void @__blood_trap_guard_reset()\n  ret i64 ")
+    assert e_leaf.traps.sites.len() == 1 && e_leaf.traps.sites[0].key == "@__blood_trap_guard_reset"
+    // A `--dylib` or `--export-rt` entry borrows the host's firewall and arms nothing.
+    for mode in [RtMode.Shared, RtMode.HostExport] {
+        let memo_m = emit_memo(m)
+        begin_tracking(mut memo_m, target)
+        let e_m = Emit { memo: memo_m, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w = emit_export_wrapper_at(m, mut e_m, target, fo, abi_o, "@impl_outer_calls_c", "u", "exp_outer_calls_c", StepCount.Off, [], mode)?
+        assert !w.contains("_setjmp") && !w.contains("@__blood_trap_guard_reset")
+    }
+
+    if host_linux is .None { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let sj = target_setjmp_abi(target)
+        let mod_ir = "source_filename = \"cdylib_trap_abi\"\n"
+        mod_ir.push("@__blood_arena_base = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n@__blood_arena_drops = thread_local global ptr null, align 8\n@__blood_arena_cap = global i64 4096, align 8\n")
+        mod_ir.push("@__blood_export_jmp = thread_local global ptr null, align 8\n@__blood_trap_code = thread_local global i32 0, align 4\n@__blood_export_err = thread_local global [1024 x i8] zeroinitializer, align 16\n@__blood_rt_tls = thread_local global [512 x i8] zeroinitializer, align 16\n")
+        let arena_free_decl: str = if target_uses_mmap_arena(target) { "declare i32 @munmap(i64, i64)\n" } else { "declare void @free(ptr)\n" }
+        mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\n${arena_free_decl}declare i64 @c_inner_recovers(i64, i64)\n${sj.setjmp_decl}\n${sj.longjmp_decl}\n")
+        write_embed_globals(mut mod_ir, "internal ", target)
+        write_thread_arena_attach(mut mod_ir, "internal ", target)
+        write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
+        write_trap_guard_reset(mut mod_ir, "internal ")
+        write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.None)
+        write_arena_foreign_exit(mut mod_ir, "internal ", 8, target)
+        write_embed_api(mut mod_ir, target, .None)
+        mod_ir.push("define internal void @__blood_arena_restore(i64 %wm) noinline #0 {\nentry:\n  %wp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm, ptr %wp, align 8\n  ret void\n}\n")
+        mod_ir.push("define internal void @__blood_export_enter(ptr %f, ptr %o, i64 %w) #0 {\nentry:\n  ret void\n}\ndefine internal void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n")
+        mod_ir.push("define ptr @c_get_jmp() nounwind {\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %v = load ptr, ptr %p, align 8\n  ret ptr %v\n}\n")
+        // The runtime's trap handlers record the kind and `_longjmp` to the armed boundary, as here.
+        mod_ir.push("define internal void @c_trap_jump() noinline #0 {\nentry:\n  %cp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  store i32 7, ptr %cp, align 4\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp = load ptr, ptr %jpa, align 8\n  call void @${sj.longjmp_sym}(ptr %jp, i32 1)\n  unreachable\n}\n")
+        mod_ir.push("define internal fastcc i64 @impl_inner_trap(i64 %a, i64 %b) #0 {\n  call void @c_trap_jump()\n  unreachable\n}\n")
+        mod_ir.push("define internal fastcc i64 @impl_outer_calls_c(i64 %a, i64 %b) #0 {\n  %r = call i64 @c_inner_recovers(i64 %a, i64 %b)\n  ret i64 %r\n}\n")
+        mod_ir.push("define internal fastcc i64 @impl_leaf(i64 %a, i64 %b) #0 {\n  ret i64 33\n}\n")
+        mod_ir.push(w_inner); mod_ir.push(w_outer); mod_ir.push(w_leaf)
+        mod_ir.push(UNIT_ATTRS)
+        let dir = std.os.temp_dir("/tmp", "blood-cdylib-trap-abi")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/mod.ll", mod_ir)?
+        let c_drv = "#include <stdint.h>\n#include <stdio.h>\nextern uint64_t exp_inner_trap(uint64_t, uint64_t);\nextern uint64_t exp_outer_calls_c(uint64_t, uint64_t);\nextern uint64_t exp_leaf(uint64_t, uint64_t);\nextern int32_t blood_cdylib_last_trap(void);\nextern int32_t blood_last_trap_code(void);\nextern void *c_get_jmp(void);\nstatic volatile int g_after_inner;\n// C between two Blood entries: the inner refusal comes back here as a zero sentinel with its\n// record set and the outer buffer re-armed, and this frame runs on.\nuint64_t c_inner_recovers(uint64_t a, uint64_t b) {\n  void *outer = c_get_jmp();\n  if (outer == NULL) return 100;\n  if (exp_inner_trap(a, b) != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() != 7) return 101;\n  if (c_get_jmp() != outer) return 102;\n  g_after_inner = 1;\n  return a + b;\n}\nint main(void) {\n  if (exp_inner_trap(1, 2) != 0 || blood_cdylib_last_trap() != 1 || blood_last_trap_code() != 7 || c_get_jmp() != NULL) return 1;\n  if (exp_leaf(1, 2) != 33 || blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0) return 2;\n  if (exp_inner_trap(3, 4) != 0 || blood_cdylib_last_trap() != 1) return 3;\n  uint64_t r = exp_outer_calls_c(6, 7);\n  if (!g_after_inner) return 4;\n  if (r != 13) return 5;\n  if (blood_cdylib_last_trap() != 0 || blood_last_trap_code() != 0 || c_get_jmp() != NULL) return 6;\n  puts(\"OK\");\n  return 0;\n}\n"
+        shard_test_write("$dir/main.c", c_drv)?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/main.c\" \"$$1/mod.ll\" -o \"$$1/run\" && \"$$1/run\"", "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
+}
+/// `@c_fn("sym", signal_safe: true)` is the one C entry a signal handler may run: in every
+/// `RtMode` its wrapper is the bare `call fastcc`, with no `setjmp` firewall, export frame, arena
+/// or thread-local read, even for a body that would otherwise take the full frame. The same body
+/// without the flag keeps them. Driven live under clang: C calls the entry from a `SIGUSR1`
+/// handler and directly.
+test "a signal_safe @c_fn wrapper is a bare call in every RtMode, and C runs it from a signal handler under clang" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x5161)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    m.names = [BirName { def: 0, name: "demo.on_sig" }]
+    let plain = test_exp_fn(0, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 44 }, "demo_on_sig")
+    plain.uses_arena = true
+    let safe = plain.clone()
+    safe.signal_safe = true
+    m.functions = [BirFunctionEntry { def: 0, function: safe.clone() }]
+    let host = cdylib_host_posix_target()
+    let target: LlvmTarget = if host is .Some((_, t)) { t } else { LlvmTarget.X86_64Linux }
+    let unsafe_marks = ["_setjmp", "@__blood_export_jmp", "@__blood_export_frame", "@__blood_export_enter", "@__blood_export_leave", "@__blood_trap_guard_reset", "threadlocal.address", "@__blood_tls_addr_", "@__blood_arena_restore", "%xframe"]
+    let safe_ir = ""
+    for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared, RtMode.Resident] {
+        let memo = emit_memo(m)
+        begin_tracking(mut memo, target)
+        let abi = for_function(m, mut memo.abi, safe)
+        let e = Emit { memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w = emit_export_wrapper_at(m, mut e, target, safe, abi, "@impl_on_sig", "u", "demo_on_sig", StepCount.Off, [], mode)?
+        for mark in unsafe_marks { assert !w.contains(mark) }
+        assert w.contains("define hidden ccc i64 @demo_on_sig(") && w.contains("call fastcc i64 @impl_on_sig(i64 %p0, i64 %p1)")
+        if mode is RtMode.Program { safe_ir = w.clone() }
+        let memo_n = emit_memo(m)
+        begin_tracking(mut memo_n, target)
+        let e_n = Emit { memo: memo_n, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let full = emit_export_wrapper_at(m, mut e_n, target, plain, abi, "@impl_on_sig", "u", "demo_on_sig", StepCount.Off, [], mode)?
+        let tls_mark = if rt_tls_uses_accessor(mode, target) { "@__blood_tls_addr_" } else { "threadlocal.address" }
+        assert full.contains("@__blood_export_enter") && full.contains(tls_mark)
+        if mode is RtMode.Library { assert full.contains("@__blood_trap_guard_reset") && full.contains("setjmp") }
+        assert !full.contains("define hidden")
+    }
+    // A Windows or Wasm library publishes every other entry (`dllexport`, `wasm-export-name`); a
+    // signal-safe callback stays a hidden symbol for C in the same image.
+    for other in [LlvmTarget.X86_64Windows, LlvmTarget.Wasm32Unknown] {
+        let memo_w = emit_memo_for(m, other)
+        begin_tracking(mut memo_w, other)
+        let abi_w = for_function(m, mut memo_w.abi, safe)
+        let e_w = Emit { memo: memo_w, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w = emit_export_wrapper_at(m, mut e_w, other, safe, abi_w, "@impl_on_sig", "u", "demo_on_sig", StepCount.Off, [], RtMode.Library)?
+        assert w.contains("define hidden ccc") && !w.contains("dllexport") && !w.contains("wasm-export-name")
+        for mark in unsafe_marks { assert !w.contains(mark) }
+        let memo_p = emit_memo_for(m, other)
+        begin_tracking(mut memo_p, other)
+        let e_p = Emit { memo: memo_p, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let pub_w = emit_export_wrapper_at(m, mut e_p, other, plain, abi_w, "@impl_on_sig", "u", "demo_on_sig", StepCount.Off, [], RtMode.Library)?
+        assert pub_w.contains("dllexport") || pub_w.contains("wasm-export-name")
+    }
+
+    if host is .None { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let mod_ir = "source_filename = \"signal_safe_c_fn\"\n"
+        mod_ir.push("define internal fastcc i64 @impl_on_sig(i64 %a, i64 %b) #0 {\n  %s = add i64 %a, %b\n  ret i64 %s\n}\n")
+        mod_ir.push(safe_ir)
+        mod_ir.push(UNIT_ATTRS)
+        let dir = std.os.temp_dir("/tmp", "blood-signal-safe-c-fn")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/mod.ll", mod_ir)?
+        let c_drv = "#define _POSIX_C_SOURCE 200809L\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\nextern uint64_t demo_on_sig(uint64_t, uint64_t);\nstatic volatile sig_atomic_t g_seen;\nstatic void on_usr1(int signo) { g_seen = (sig_atomic_t)demo_on_sig((uint64_t)signo, 100); }\nint main(void) {\n  struct sigaction sa;\n  memset(&sa, 0, sizeof sa);\n  sa.sa_handler = on_usr1;\n  sigemptyset(&sa.sa_mask);\n  if (sigaction(SIGUSR1, &sa, NULL) != 0) return 1;\n  if (raise(SIGUSR1) != 0) return 2;\n  if (g_seen != SIGUSR1 + 100) return 3;\n  if (demo_on_sig(2, 3) != 5) return 4;\n  puts(\"OK\");\n  return 0;\n}\n"
+        shard_test_write("$dir/main.c", c_drv)?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/main.c\" \"$$1/mod.ll\" -o \"$$1/run\" && \"$$1/run\"", "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
+}
+
+test "cdylib run job uses target pointer alignment for jump buffer save and restore" {
+    for (target, pal, apple_objc) in [
+        (LlvmTarget.Wasm32Wasi, 4u64, false),
+        (LlvmTarget.X86_64Linux, 8u64, false),
+        (LlvmTarget.Aarch64MacOs, 8u64, true),
+    ] {
+        let ir: str = ""
+        write_cdylib_run_job(mut ir, "hidden ", target, pal, apple_objc)
+        assert ir.contains("%jp_save = alloca ptr, align $pal\n")
+        let saves = if apple_objc { 4u64 } else { 3u64 }
+        for (slot, accesses) in [("jp_ptr", 1u64), ("jp_tp", 1u64), ("jp_h", 1u64), ("jp_l", 2u64), ("jp_save", saves)] {
+            assert std.text.count(ir, "ptr %$slot, align $pal\n") == accesses
+            if pal == 4 { assert !ir.contains("ptr %$slot, align 8") }
+        }
+        assert std.text.count(ir, "declare void @llvm.memcpy.p0.p0.i64(") == 1
+        assert ir.contains("%tc_save = alloca i32, align 4\n")
+        assert ir.contains("%err_save = alloca [${EXPORT_ERR_BYTES} x i8], align 16\n")
+        assert ir.contains("tr_sv_do:\n") && ir.contains("tr_rs_do_t:\n")
+        assert ir.contains("tr_rs_do_f:\n")
+        if apple_objc {
+            let pad = ir.find("eh_cleanup:\n")?
+            let cleanup = ir[pad..ir.len()]
+            assert cleanup.contains("%jp_eb = load volatile ptr, ptr %jp_save, align 8")
+            assert cleanup.contains("store ptr %jp_eb, ptr %jp_ep, align 8")
+            assert cleanup.contains("tr_rs_do_e:\n") && cleanup.contains("tr_rs_done_e:\n")
+        }
+    }
+}
+
+/// Live C driver for `@blood_rt_run_job` preserving a caller's prior trap record (#3565).
+priv fn run_job_preserve_driver_c(off_trap: u64) -> str {
+    let d = ""
+    d.push("#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n")
+    d.push("enum { OFF_TRAP = ${off_trap}, ERR_BYTES = ${EXPORT_ERR_BYTES} };\n")
+    d.push("extern void blood_rt_run_job(uint64_t code, uint64_t env);\n")
+    d.push("extern void __blood_rt_trap(uint8_t kind, uint64_t site);\n")
+    d.push("extern int32_t blood_last_trap_code(void);\n")
+    d.push("extern const char *blood_last_trap_msg(void);\n")
+    d.push("extern int32_t blood_cdylib_last_trap(void);\n")
+    d.push("extern uint64_t demo_clear_export(uint64_t a, uint64_t b);\n")
+    d.push("extern void c_rjp_set_code(int32_t c);\n")
+    d.push("extern void *c_rjp_err_ptr(void);\n")
+    d.push("extern void c_rjp_set_in_trap(uint8_t v);\n")
+    d.push("extern uint8_t c_rjp_get_in_trap(void);\n")
+    d.push("extern uint64_t c_rjp_get_tls(uint64_t off);\n")
+    d.push("extern void fc_rjp_shim(void);\n")
+    d.push("typedef struct { int mode; int saw_code; char saw_b0; int bad; } Ctx;\n")
+    d.push("static void set_rec(int32_t c, const char *m) {\n")
+    d.push("  c_rjp_set_code(c);\n  strcpy((char *)c_rjp_err_ptr(), m);\n}\n")
+    d.push("static int check_rec(int32_t c, const char *m) {\n")
+    d.push("  return blood_last_trap_code() == c &&\n")
+    d.push("         blood_cdylib_last_trap() == (c != 0) &&\n")
+    d.push("         strcmp(blood_last_trap_msg(), m) == 0;\n}\n")
+    d.push("static void run_job(Ctx *c) {\n")
+    d.push("  blood_rt_run_job((uint64_t)(uintptr_t)&fc_rjp_shim, (uint64_t)(uintptr_t)c);\n}\n")
+    d.push("void c_rjp_body(void *p) {\n")
+    d.push("  Ctx *c = (Ctx *)p;\n")
+    d.push("  c->saw_code = (int)blood_last_trap_code();\n")
+    d.push("  c->saw_b0 = blood_last_trap_msg()[0];\n")
+    d.push("  if (c->mode == 0) return;\n")
+    d.push("  if (c->mode == -1) {\n")
+    d.push("    const char *mid = \"trap: mid failure in nested\";\n")
+    d.push("    set_rec(5, mid);\n")
+    d.push("    Ctx in = { 2, -1, '?', 0 };\n")
+    d.push("    run_job(&in);\n")
+    d.push("    if (in.saw_code != 0 || in.saw_b0 != '\\0') c->bad |= 1;\n")
+    d.push("    if (c_rjp_get_tls(OFF_TRAP) != 2) c->bad |= 2;\n")
+    d.push("    if (!check_rec(5, mid)) c->bad |= 4;\n")
+    d.push("    return;\n")
+    d.push("  }\n")
+    d.push("  __blood_rt_trap((uint8_t)c->mode, 0);\n")
+    d.push("}\n")
+    d.push("int main(void) {\n")
+    d.push("  alarm(10);\n")
+    d.push("  const char *prior = ")
+    d.push("\"trap: assertion_failed in bug:bug.inner at src/main.blood:9\";\n")
+    d.push("  /* (1) No prior trap: ok and trapping jobs leave the record empty. */\n")
+    d.push("  Ctx a = { 0, -1, '?', 0 }; run_job(&a);\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 0 || !check_rec(0, \"\")) return 11;\n")
+    d.push("  Ctx b = { 4, -1, '?', 0 }; run_job(&b);\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 4 || !check_rec(0, \"\")) return 12;\n")
+    d.push("  /* (2) Prior trap + non-trapping job: inner sees clean, outer keeps full msg. */\n")
+    d.push("  set_rec(9, prior);\n")
+    d.push("  Ctx c = { 0, -1, '?', 0 }; run_job(&c);\n")
+    d.push("  if (c.saw_code != 0 || c.saw_b0 != '\\0') return 21;\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 0 || blood_last_trap_msg()[0] != 't') return 22;\n")
+    d.push("  if (!check_rec(9, prior)) return 23;\n")
+    d.push("  /* (3) Prior trap + trapping job: reports inner code, restores full prior msg. */\n")
+    d.push("  Ctx d = { 4, -1, '?', 0 }; run_job(&d);\n")
+    d.push("  if (d.saw_code != 0 || d.saw_b0 != '\\0') return 31;\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 4 || !check_rec(9, prior)) return 32;\n")
+    d.push("  char big[ERR_BYTES];\n")
+    d.push("  memset(big, 'x', ERR_BYTES - 1); big[0] = 't'; big[ERR_BYTES - 2] = 'Z';\n")
+    d.push("  big[ERR_BYTES - 1] = '\\0';\n")
+    d.push("  set_rec(7, big);\n")
+    d.push("  Ctx e = { 3, -1, '?', 0 }; run_job(&e);\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 3 || !check_rec(7, big)) return 33;\n")
+    d.push("  /* (4) Nested blood_rt_run_job + real @export entry still clears the record. */\n")
+    d.push("  set_rec(9, prior);\n")
+    d.push("  Ctx f = { -1, -1, '?', 0 }; run_job(&f);\n")
+    d.push("  if (f.saw_code != 0 || f.saw_b0 != '\\0' || f.bad != 0) return 41;\n")
+    d.push("  if (c_rjp_get_tls(OFF_TRAP) != 0 || !check_rec(9, prior)) return 42;\n")
+    d.push("  if (demo_clear_export(41, 1) != 42 || !check_rec(0, \"\")) return 43;\n")
+    d.push("  /* (5) Active unwind (in_trap != 0) bypasses save/clear/restore. */\n")
+    d.push("  set_rec(9, prior); c_rjp_set_in_trap(1);\n")
+    d.push("  Ctx g = { 0, -1, '?', 0 }; run_job(&g);\n")
+    d.push("  if (g.saw_code != 9 || g.saw_b0 != 't' || c_rjp_get_in_trap() != 1) return 51;\n")
+    d.push("  if (!check_rec(9, prior)) return 52;\n")
+    d.push("  c_rjp_set_in_trap(0);\n")
+    d.push("  puts(\"OK\");\n  return 0;\n}\n")
+    d
+}
+
+/// Runtime-owned jobs (`@blood_rt_run_job`, e.g. first heap init or inline `join` helping) must not
+/// wipe an enclosing caller's `blood_last_trap_code()` / `blood_last_trap_msg()`, while a real
+/// `@export` entry still clears it (#3565).
+test "cdylib blood_rt_run_job preserves caller trap record, live under clang" {
+    for triple in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+    ] {
+        let ir = unit_rt_ir(RtInput {
+            target: triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+            mode: .Library,
+        })?
+        assert std.text.count(ir, "declare void @llvm.memcpy.p0.p0.i64(") == 1
+        let rj = ltf_extract_fn(ir, "define hidden void @blood_rt_run_job(")
+        assert rj.contains("store volatile i32 %tr_in, ptr %tc_save, align 4\n")
+        assert rj.contains("br i1 %tr_has_sv, label %tr_sv_do, label %tr_sv_done, !prof ")
+        assert rj.contains("i64 ${EXPORT_ERR_BYTES}, i1 false)\n")
+        assert rj.contains("tr_rs_do_t:\n") && rj.contains("tr_rs_clr_t:\n")
+        assert rj.contains("tr_rs_do_f:\n") && rj.contains("tr_rs_clr_f:\n")
+    }
+
+    let .Some((host_triple, host_target)) = cdylib_host_posix_target() else { return }
+
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xC2B)]
+    m.types = [.Unit, .Scalar { scalar: .U64 }]
+    m.names = [BirName { def: 0, name: "demo.clear_export" }]
+    let zero = BirLiteral.Scalar { scalar: .U64, bits: 0 }
+    let fe = test_exp_fn(0, 1, 1, 1, zero, "demo_clear_export")
+    fe.uses_arena = true
+    m.functions = [BirFunctionEntry { def: 0, function: fe.clone() }]
+    let memo = emit_memo(m)
+    begin_tracking(mut memo, host_target)
+    let abi = for_function(m, mut memo.abi, fe)
+    let em = Emit {
+        memo,
+        md: module_metadata(false),
+        traps: trap_table(),
+        glue: Vec.new(),
+        flags: unit_flags(),
+        bounds: .Checked,
+    }
+    let exp_w = emit_export_wrapper_at(
+        m, mut em, host_target, fe, abi, "@impl_clear_export", "u",
+        "demo_clear_export", .Off, [], .Library,
+    )?
+
+    let rt_ir = unit_rt_ir(RtInput {
+        target: host_triple,
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        mode: .Library,
+    })?
+    let shim = "\n"
+    shim.push("define internal fastcc i64 @impl_clear_export(i64 %a, i64 %b) #0 {\n")
+    shim.push("  %r = add i64 %a, %b\n  ret i64 %r\n}\n")
+    shim.push(exp_w)
+    shim.push("define void @c_rjp_set_code(i32 %c) nounwind {\n")
+    shim.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n")
+    shim.push("  store i32 %c, ptr %p, align 4\n  ret void\n}\n")
+    shim.push("define ptr @c_rjp_err_ptr() nounwind {\n")
+    shim.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n")
+    shim.push("  ret ptr %p\n}\n")
+    shim.push("define void @c_rjp_set_in_trap(i8 %v) nounwind {\n")
+    shim.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n")
+    shim.push("  store i8 %v, ptr %p, align 1\n  ret void\n}\n")
+    shim.push("define i8 @c_rjp_get_in_trap() nounwind {\n")
+    shim.push("  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n")
+    shim.push("  %v = load i8, ptr %p, align 1\n  ret i8 %v\n}\n")
+    shim.push("define i64 @c_rjp_get_tls(i64 %off) nounwind {\n")
+    shim.push("  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
+    shim.push("  %p = getelementptr inbounds i8, ptr %t, i64 %off\n")
+    shim.push("  %v = load i64, ptr %p, align 8\n  ret i64 %v\n}\n")
+    shim.push("declare void @c_rjp_body(ptr)\n")
+    shim.push("define fastcc i8 @fc_rjp_shim(ptr %env) #0 {\n")
+    shim.push("  call void @c_rjp_body(ptr %env)\n  ret i8 0\n}\n")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-rjp-preserve")?
+        defer {
+            let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        }
+        shard_test_write("$dir/rt.ll", "${rt_ir}${shim}")?
+        shard_test_write("$dir/main.c", run_job_preserve_driver_c(std.rt.TLS_JOB_TRAP_CODE))?
+        let build = std.sys.command(cc)
+        for a in [
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-override-module",
+            "-O2", "-pthread", "$dir/rt.ll", "$dir/main.c", "-o", "$dir/run",
+        ] {
+            std.sys.arg(mut build, a)
+        }
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let b = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(b.status is .Code { code: 0 }) {
+            std.os.print("clang refused rjp preserve driver:\n${b.stderr}\n")?
+            fail std.sys.Nonzero { output: b }
+        }
+        let run = std.sys.command("$dir/run")
+        std.sys.timeout(mut run, 20_000_000_000u64)
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !(ran.status is .Code { code: 0 }) {
+            std.os.print("rjp preserve driver failed:\n${ran.stdout}${ran.stderr}\n")?
+            assert false
+        }
+        assert ran.stdout.contains("OK")
+    }
+}
+
+/// Detached pool/blocking workers skip the thread-start `cdylib_firewall` wrapper and instead arm a
+/// per-job boundary inside `@blood_rt_run_job`: trapping jobs save/restore any enclosing jump
+/// buffer, unwind only frames, scopes and mutexes opened inside the job, record their 1-based trap
+/// kind in `RtTls[TLS_JOB_TRAP_CODE / 8]`, clear `blood_cdylib_last_trap()`, and return so the
+/// worker stays alive. `RtMode.Program` and Wasm keep the unguarded fast path.
+test "cdylib worker firewall: blood_rt_pool_entry skips outer setjmp and blood_rt_run_job isolates traps per job, live under clang" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xC2A)]
+    m.types = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
+    m.names = [BirName { def: 0, name: "demo.worker_entry" }]
+    let fw = test_exp_fn(0, 1, 1, 1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }, "blood_rt_pool_entry")
+    fw.uses_arena = true
+    m.functions = [BirFunctionEntry { def: 0, function: fw.clone() }]
+    for (target, sym) in [
+        (LlvmTarget.X86_64Linux, "blood_rt_pool_entry"),
+        (LlvmTarget.Aarch64MacOs, "blood_rt_pool_entry"),
+        (LlvmTarget.X86_64Windows, "blood_rt_pool_entry_win"),
+        (LlvmTarget.Aarch64Windows, "blood_rt_pool_entry_win"),
+        (LlvmTarget.X86_64Linux, "blood_rt_det_entry"),
+        (LlvmTarget.Aarch64MacOs, "blood_rt_det_entry"),
+        (LlvmTarget.X86_64Linux, "blood_rt_det_hook"),
+        (LlvmTarget.Aarch64MacOs, "blood_rt_det_hook"),
+    ] {
+        let memo = emit_memo(m)
+        begin_tracking(mut memo, target)
+        let abi = for_function(m, mut memo.abi, fw)
+        let e = Emit { memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let w = emit_export_wrapper_at(m, mut e, target, fw, abi, "@impl_worker", "u", sym, StepCount.Off, [], RtMode.Library)?
+        assert w.contains("define hidden ccc i64 @${sym}(")
+        assert !w.contains("_setjmp") && !w.contains("@__blood_export_jmp") && !w.contains("@__blood_export_enter") && !w.contains("dllexport")
+    }
+    let memo_p = emit_memo(m)
+    begin_tracking(mut memo_p, LlvmTarget.X86_64Linux)
+    let abi_p = for_function(m, mut memo_p.abi, fw)
+    let e_p = Emit { memo: memo_p, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let w_p = emit_export_wrapper_at(m, mut e_p, LlvmTarget.X86_64Linux, fw, abi_p, "@impl_worker", "u", "blood_rt_det_hook", StepCount.Off, [], RtMode.Program)?
+    assert w_p.contains("define hidden ccc i64 @blood_rt_det_hook(")
+    assert !w_p.contains("_setjmp") && !w_p.contains("@__blood_export_jmp") && !w_p.contains("@__blood_export_enter") && !w_p.contains("dllexport")
+
+    let trap_word = std.rt.TLS_JOB_TRAP_CODE / 8u64
+    let unwind_trap_word = std.rt.TLS_UNWIND_TRAP_CODE / 8u64
+    let prog_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+    let prog_rj = ltf_extract_fn(prog_ir, "define hidden void @blood_rt_run_job(")
+    assert prog_rj.contains("call fastcc") && !prog_rj.contains("_setjmp") && !prog_rj.contains("@__blood_export_jmp") && !prog_rj.contains("@__blood_export_enter")
+
+    let host_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.HostExport })?
+    let host_rj = ltf_extract_fn(host_ir, "define void @blood_rt_run_job(")
+    assert host_rj.contains("call fastcc") && !host_rj.contains("_setjmp") && !host_rj.contains("@__blood_export_enter")
+
+    let wasi_ir = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    let wasi_rj = ltf_extract_fn(wasi_ir, "define hidden void @blood_rt_run_job(")
+    assert wasi_rj.contains("call fastcc") && !wasi_rj.contains("_setjmp") && !wasi_rj.contains("@__blood_export_enter")
+
+    for (triple, sj_name) in [
+        ("x86_64-unknown-linux-gnu", "@_setjmp"),
+        ("aarch64-unknown-linux-gnu", "@_setjmp"),
+        ("aarch64-apple-darwin", "@_setjmp"),
+        ("x86_64-pc-windows-msvc", "@_setjmp"),
+        ("aarch64-pc-windows-msvc", "@_setjmpex"),
+    ] {
+        let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        let rj = ltf_extract_fn(ir, "define hidden void @blood_rt_run_job(")
+        assert rj.contains(sj_name) && rj.contains("call void @__blood_export_enter(") && rj.contains("call void @__blood_export_leave(")
+        assert rj.contains("br i1 %in_unwind, label %unwind_drop, label %save_jmp\nunwind_drop:")
+        assert rj.contains("i64 $trap_word") && rj.contains("call void @__blood_arena_restore(i64 %wm)")
+        let uw = ltf_extract_fn(ir, "define hidden void @__blood_export_unwind(")
+        assert uw.contains("i64 $unwind_trap_word") && uw.contains("clear_unwind:\n") && uw.contains("done:\n  %uitp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n")
+        if std.os.linux() {
+            provide { std.os.Libc } {
+                let cc = ir_judge_cc(); assert cc != ""
+                ir_judge(cc, "cdylib_run_job_${triple}", ir)?
+            }
+        }
+    }
+
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let lir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        let shim = "\n"
+        shim.push("define i64 @c_rj_get_wm() nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n %v = load i64, ptr %p, align 8\n ret i64 %v }\n")
+        shim.push("define void @c_rj_set_wm(i64 %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n store i64 %v, ptr %p, align 8\n ret void }\n")
+        shim.push("define void @c_rj_set_base(ptr %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n store ptr %v, ptr %p, align 8\n ret void }\n")
+        shim.push("define ptr @c_rj_get_scope() nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)\n %v = load ptr, ptr %p, align 8\n ret ptr %v }\n")
+        shim.push("define void @c_rj_set_scope(ptr %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)\n store ptr %v, ptr %p, align 8\n ret void }\n")
+        shim.push("define ptr @c_rj_get_jmp() nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n %v = load ptr, ptr %p, align 8\n ret ptr %v }\n")
+        shim.push("define void @c_rj_set_jmp(ptr %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n store ptr %v, ptr %p, align 8\n ret void }\n")
+        shim.push("define i64 @c_rj_get_tls(i64 %off) nounwind { %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n %p = getelementptr inbounds i8, ptr %t, i64 %off\n %v = load i64, ptr %p, align 8\n ret i64 %v }\n")
+        shim.push("define void @c_rj_set_tls(i64 %off, i64 %v) nounwind { %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n %p = getelementptr inbounds i8, ptr %t, i64 %off\n store i64 %v, ptr %p, align 8\n ret void }\n")
+        shim.push("declare void @c_rj_body(ptr)\n")
+        shim.push("define fastcc i8 @fc_rj_shim(ptr %env) #0 { call void @c_rj_body(ptr %env)\n ret i8 0 }\n")
+        let full_ir = "${lir}\n${shim}"
+        let dir = std.os.temp_dir("/tmp", "blood-cdylib-run-job")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", full_ir)?
+        let drv = ""
+        drv.push("#define _GNU_SOURCE\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n")
+        drv.push("enum { OFF_HELD = ${std.sync.TLS_HELD_MUTEX}, OFF_DEPTH = ${std.sync.TLS_EXPORT_DEPTH}, OFF_TRAP = ${std.rt.TLS_JOB_TRAP_CODE}, OFF_UTRAP = ${std.rt.TLS_UNWIND_TRAP_CODE}, POISON = ${std.sync.MUTEX_POISONED.to_u64()} };\n")
+        drv.push("typedef struct { uint64_t prev, cancel_addr, live_addr; } ScopeNode;\n")
+        drv.push("typedef struct { uint64_t prev, state_a, owner_a, depth, wake_a, wake_b; } MutexNode;\n")
+        drv.push("extern void blood_rt_run_job(uint64_t code, uint64_t env);\n")
+        drv.push("extern void __blood_rt_trap(uint8_t kind, uint64_t site);\n")
+        drv.push("extern void __blood_export_enter(uint64_t *f, void *owned, uint64_t wm);\n")
+        drv.push("extern void __blood_export_leave(uint64_t *f);\n")
+        drv.push("extern int32_t blood_cdylib_last_trap(void);\n")
+        drv.push("extern uint64_t c_rj_get_wm(void); extern void c_rj_set_wm(uint64_t);\n")
+        drv.push("extern void c_rj_set_base(void*);\n")
+        drv.push("extern void *c_rj_get_scope(void); extern void c_rj_set_scope(void*);\n")
+        drv.push("extern void *c_rj_get_jmp(void); extern void c_rj_set_jmp(void*);\n")
+        drv.push("extern uint64_t c_rj_get_tls(uint64_t); extern void c_rj_set_tls(uint64_t, uint64_t);\n")
+        drv.push("extern void fc_rj_shim(void);\n")
+        drv.push("typedef struct { int kind; uint32_t *mstate; uint64_t *mowner; uint64_t *cancel; int ran; int inner_trap; } JobCtx;\n")
+        drv.push("void c_rj_body(void *p) {\n")
+        drv.push("  JobCtx *j = (JobCtx *)p; j->ran++;\n")
+        drv.push("  c_rj_set_wm(256);\n")
+        drv.push("  if (j->kind == 0) return;\n")
+        drv.push("  if (j->kind == -1) {\n")
+        drv.push("    JobCtx inner = { 2, NULL, NULL, NULL, 0, 0 };\n")
+        drv.push("    void *mid_jmp = c_rj_get_jmp();\n")
+        drv.push("    blood_rt_run_job((uint64_t)(uintptr_t)&fc_rj_shim, (uint64_t)(uintptr_t)&inner);\n")
+        drv.push("    if (c_rj_get_jmp() != mid_jmp) _exit(61);\n")
+        drv.push("    j->inner_trap = (int)c_rj_get_tls(OFF_TRAP);\n")
+        drv.push("    return;\n")
+        drv.push("  }\n")
+        drv.push("  _Alignas(8) ScopeNode sn = { (uint64_t)(uintptr_t)c_rj_get_scope(), (uint64_t)(uintptr_t)j->cancel, 0 };\n")
+        drv.push("  if (j->cancel) c_rj_set_scope(&sn);\n")
+        drv.push("  _Alignas(8) MutexNode mn = { c_rj_get_tls(OFF_HELD), (uint64_t)(uintptr_t)j->mstate, (uint64_t)(uintptr_t)j->mowner, c_rj_get_tls(OFF_DEPTH), 0, 0 };\n")
+        drv.push("  if (j->mstate) c_rj_set_tls(OFF_HELD, (uint64_t)(uintptr_t)&mn);\n")
+        drv.push("  __blood_rt_trap((uint8_t)j->kind, 0);\n")
+        drv.push("}\n")
+        drv.push("static void *worker_fn(void *arg) {\n")
+        drv.push("  int *rc = (int *)arg; uint32_t ms = 1; uint64_t mo = 77, cancel = 0;\n")
+        drv.push("  JobCtx bad = { 9, &ms, &mo, &cancel, 0, 0 };\n")
+        drv.push("  blood_rt_run_job((uint64_t)(uintptr_t)&fc_rj_shim, (uint64_t)(uintptr_t)&bad);\n")
+        drv.push("  if (bad.ran != 1 || c_rj_get_tls(OFF_TRAP) != 9 || c_rj_get_tls(OFF_UTRAP) != 0 || blood_cdylib_last_trap() != 0) { *rc = 11; return NULL; }\n")
+        drv.push("  if (c_rj_get_jmp() != NULL || c_rj_get_tls(OFF_DEPTH) != 0 || c_rj_get_scope() != NULL) { *rc = 12; return NULL; }\n")
+        drv.push("  if (cancel != 1 || ms != (uint32_t)POISON || mo != 0 || c_rj_get_tls(OFF_HELD) != 0) { *rc = 13; return NULL; }\n")
+        drv.push("  JobCtx ok = { 0, NULL, NULL, NULL, 0, 0 };\n")
+        drv.push("  blood_rt_run_job((uint64_t)(uintptr_t)&fc_rj_shim, (uint64_t)(uintptr_t)&ok);\n")
+        drv.push("  if (ok.ran != 1 || c_rj_get_tls(OFF_TRAP) != 0 || blood_cdylib_last_trap() != 0) { *rc = 14; return NULL; }\n")
+        drv.push("  *rc = 0; return NULL;\n")
+        drv.push("}\n")
+        drv.push("int main(void) {\n")
+        drv.push("  alarm(10);\n")
+        drv.push("  int wrc = -1; pthread_t th;\n")
+        drv.push("  if (pthread_create(&th, NULL, worker_fn, &wrc) != 0) return 1;\n")
+        drv.push("  if (pthread_join(th, NULL) != 0 || wrc != 0) return wrc;\n")
+        drv.push("  uint64_t outer_jmp = 0, outer_frame[12] = {0}, fake_arena[8] = {0};\n")
+        drv.push("  uint64_t cancel_out = 0, cancel_in = 0, mo_out = 55, mo_in = 66;\n")
+        drv.push("  uint32_t ms_out = 1, ms_in = 1;\n")
+        drv.push("  _Alignas(8) ScopeNode sout = { 0, (uint64_t)(uintptr_t)&cancel_out, 0 };\n")
+        drv.push("  c_rj_set_base(fake_arena); c_rj_set_wm(64);\n")
+        drv.push("  c_rj_set_jmp(&outer_jmp);\n")
+        drv.push("  __blood_export_enter(outer_frame, NULL, 64);\n")
+        drv.push("  c_rj_set_scope(&sout);\n")
+        drv.push("  _Alignas(8) MutexNode mout = { 0, (uint64_t)(uintptr_t)&ms_out, (uint64_t)(uintptr_t)&mo_out, c_rj_get_tls(OFF_DEPTH), 0, 0 };\n")
+        drv.push("  c_rj_set_tls(OFF_HELD, (uint64_t)(uintptr_t)&mout);\n")
+        drv.push("  JobCtx inline_bad = { 4, &ms_in, &mo_in, &cancel_in, 0, 0 };\n")
+        drv.push("  blood_rt_run_job((uint64_t)(uintptr_t)&fc_rj_shim, (uint64_t)(uintptr_t)&inline_bad);\n")
+        drv.push("  if (c_rj_get_tls(OFF_TRAP) != 4 || c_rj_get_jmp() != &outer_jmp || c_rj_get_tls(OFF_DEPTH) != 1) return 21;\n")
+        drv.push("  if (cancel_in != 1 || cancel_out != 0 || c_rj_get_scope() != &sout) return 22;\n")
+        drv.push("  if (ms_in != (uint32_t)POISON || mo_in != 0 || ms_out != 1 || mo_out != 55 || c_rj_get_tls(OFF_HELD) != (uint64_t)(uintptr_t)&mout) return 23;\n")
+        drv.push("  if (c_rj_get_wm() != 64 || blood_cdylib_last_trap() != 0) return 24;\n")
+        drv.push("  JobCtx nested = { -1, NULL, NULL, NULL, 0, 0 };\n")
+        drv.push("  blood_rt_run_job((uint64_t)(uintptr_t)&fc_rj_shim, (uint64_t)(uintptr_t)&nested);\n")
+        drv.push("  if (nested.inner_trap != 2 || c_rj_get_tls(OFF_TRAP) != 0 || c_rj_get_jmp() != &outer_jmp) return 25;\n")
+        drv.push("  c_rj_set_tls(OFF_HELD, 0); c_rj_set_scope(NULL);\n")
+        drv.push("  __blood_export_leave(outer_frame);\n")
+        drv.push("  c_rj_set_jmp(NULL); c_rj_set_base(NULL); c_rj_set_wm(0);\n")
+        drv.push("  puts(\"OK\");\n  return 0;\n}\n")
+        shard_test_write("$dir/main.c", drv)?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 -pthread \"$$1/rt.ll\" \"$$1/main.c\" -o \"$$1/run\" && \"$$1/run\"", "sh", dir.clone()])?
+        let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
+        assert out.contains("OK")
+    }
+}
+
+priv const CDYLIB_BLK_DRV_C: str = "#define _GNU_SOURCE\n#include <setjmp.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\ntypedef struct { void *isa; int32_t flags; int32_t reserved; void *invoke; void *desc; int32_t claim; int32_t pad; uint64_t cap[3]; } OnceBlk;\ntypedef struct { void *isa; int32_t flags; int32_t reserved; void *invoke; void *desc; int64_t *cap; } ViewBlk;\nextern void __blood_rt_trap(uint8_t kind, uint64_t site);\nextern void c_set_jmp(void *);\nextern void *c_get_jmp(void);\nextern int64_t c_once_invoke(void *blk, int64_t x);\nextern void c_once_dispose(void *blk);\nextern void c_view_copy(void *dst, void *src);\nstatic jmp_buf g_buf;\nstatic volatile int g_pool_depth = 0;\nstatic volatile int g_pool_pushes = 0;\nstatic volatile int g_drops = 0;\nstatic volatile int g_drop_trap = 0;\nvoid *objc_autoreleasePoolPush(void) {\n  if (c_get_jmp() != NULL) _exit(81);\n  g_pool_depth++;\n  g_pool_pushes++;\n  return (void *)(uintptr_t)0x1234;\n}\nvoid objc_autoreleasePoolPop(void *p) {\n  if (c_get_jmp() != NULL) _exit(82);\n  if (p != (void *)(uintptr_t)0x1234 || g_pool_depth <= 0) _exit(83);\n  g_pool_depth--;\n}\nint64_t c_blk_body(int64_t x) {\n  if (c_get_jmp() != NULL) _exit(84);\n  if (g_pool_depth != 1) _exit(85);\n  if (x == 999) { __blood_rt_trap(18, 0); _exit(86); }\n  return x + 10;\n}\nvoid c_blk_drop(void) {\n  if (c_get_jmp() != NULL) _exit(87);\n  g_drops++;\n  if (g_drop_trap) { __blood_rt_trap(18, 0); _exit(88); }\n}\n__attribute__((visibility(\"hidden\"))) void blood_rt_scope_unwind(uint64_t stop_i) { (void)stop_i; }\nvoid blood_restore_abnormal_exit(void) {}\nint main(int argc, char **argv) {\n  if (argc < 2) return 2;\n  if (strcmp(argv[1], \"ok\") == 0) {\n    OnceBlk ob = {0}, ob2 = {0};\n    if (_setjmp(g_buf) != 0) return 10;\n    c_set_jmp(&g_buf);\n    if (c_once_invoke(&ob, 32) != 42) return 11;\n    if (g_pool_depth != 0 || g_pool_pushes != 1 || c_get_jmp() != &g_buf || ob.claim != 2) return 12;\n    c_once_dispose(&ob);\n    if (g_drops != 0 || c_get_jmp() != &g_buf) return 13;\n    c_once_dispose(&ob2);\n    if (g_drops != 1 || c_get_jmp() != &g_buf) return 14;\n    return 0;\n  }\n  if (strcmp(argv[1], \"body_trap\") == 0) {\n    OnceBlk ob = {0};\n    if (_setjmp(g_buf) != 0) _exit(77);\n    c_set_jmp(&g_buf);\n    (void)c_once_invoke(&ob, 999);\n    _exit(78);\n  }\n  if (strcmp(argv[1], \"double_call\") == 0) {\n    OnceBlk ob = {0};\n    if (_setjmp(g_buf) != 0) _exit(77);\n    c_set_jmp(&g_buf);\n    if (c_once_invoke(&ob, 1) != 11) _exit(79);\n    (void)c_once_invoke(&ob, 2);\n    _exit(78);\n  }\n  if (strcmp(argv[1], \"copy_trap\") == 0) {\n    int64_t x = 7;\n    ViewBlk src = {0}, dst = {0};\n    src.cap = &x;\n    if (_setjmp(g_buf) != 0) _exit(77);\n    c_set_jmp(&g_buf);\n    c_view_copy(&dst, &src);\n    _exit(78);\n  }\n  if (strcmp(argv[1], \"dispose_trap\") == 0) {\n    OnceBlk ob = {0};\n    g_drop_trap = 1;\n    if (_setjmp(g_buf) != 0) _exit(77);\n    c_set_jmp(&g_buf);\n    c_once_dispose(&ob);\n    _exit(78);\n  }\n  return 3;\n}\n"
+
+priv fn cdylib_blk_run(bin: str, mode: str) -> std.sys.Output needs { std.os.Libc } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, mode)
+    provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+}
+
+/// A trapping Objective-C block helper (`invoke` body, `Once` double-call, capturing `View` copy,
+/// or uninvoked `Once` dispose) inside `RtMode.Library` exits 101 instead of `_longjmp`ing to an
+/// enclosing `@__blood_export_jmp` across foreign frames; normal paths restore it after
+/// `objc_autoreleasePoolPop` / capture drop.
+test "a trapping ObjC block helper in RtMode.Library exits 101 instead of longjmping to an outer export boundary, live under clang" {
+    let m = empty_module()
+    m.refs = [tcallee(1), tcallee(2), tcallee(3), tcallee(4), tcallee(5)]
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.I64 },
+        BirTypeNode.Str,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+    ]
+    m.runtime = [
+        BirName { def: 4, name: "std.rt.str_clone_val" },
+        BirName { def: 5, name: "std.rt.str_free_val" },
+    ]
+    let base = sample_wire_or_empty().module.functions[0].function.clone()
+    let f_view = base.clone()
+    f_view.def = 2; f_view.return_type = 0
+    f_view.params = [BirParam { name: "acc", slot: 0, ty: 1, convention: ParamConvention.Inout }]
+    f_view.slots = [BirSlot { id: 0, name: "acc", ty: 1, kind: BirSlotKind.ParamInout }]
+    let f_once = base.clone()
+    f_once.def = 3; f_once.return_type = 1
+    f_once.params = [
+        BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "s", slot: 1, ty: 2, convention: ParamConvention.Move },
+    ]
+    f_once.slots = [
+        BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "s", ty: 2, kind: BirSlotKind.ParamValue },
+    ]
+    let f_rt = base.clone()
+    f_rt.def = 4; f_rt.return_type = 0
+    f_rt.params = [BirParam { name: "p", slot: 0, ty: 3, convention: ParamConvention.Read }]
+    f_rt.slots = [BirSlot { id: 0, name: "p", ty: 3, kind: BirSlotKind.ParamValue }]
+    let f_rt_free = f_rt.clone()
+    f_rt_free.def = 5
+    m.functions = [
+        BirFunctionEntry { def: 2, function: f_view },
+        BirFunctionEntry { def: 3, function: f_once },
+        BirFunctionEntry { def: 4, function: f_rt },
+        BirFunctionEntry { def: 5, function: f_rt_free },
+    ]
+    let cb_view = CCallback { params: [], ret: CRet.Void, target: Option.Some(2), captures: 1 }
+    let cb_once = CCallback { params: [CParam.Int { scalar: BirScalar.I64 }], ret: CRet.Int { scalar: BirScalar.I64 }, target: Option.Some(3), captures: 1 }
+
+    // IR gate runs on every host (macOS targets included).
+    for target in [LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64MacOs, LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux] {
+        let memo = emit_memo_for(m, target)
+        let traps = trap_table()
+        let rows: Vec<EmitRow> = Vec.new()
+        let ao = target_is_darwin(target)
+        let _ = emit_objc_block_helpers(mut rows, m, mut memo, mut traps, target, unit_flags(), 2, ObjcBlockKind.View, cb_view, RtMode.Library, ao)?
+        let _ = emit_objc_block_helpers(mut rows, m, mut memo, mut traps, target, unit_flags(), 3, ObjcBlockKind.Once, cb_once, RtMode.Library, ao)?
+        let ir: str = ""
+        push_rows_text(mut ir, rows)
+        assert ir.contains("store ptr null, ptr %cb_jp_ptr, align 8\n")
+        assert ir.contains("store ptr %cb_jp_back_ret, ptr %cb_jp_tp_ret, align 8\n")
+    }
+
+    if !std.os.linux() { return }
+    let .Some((host_triple, target)) = cdylib_host_posix_target() else { return }
+    let memo = emit_memo_for(m, target)
+    let traps = trap_table()
+    let rows: Vec<EmitRow> = Vec.new()
+    let _ = emit_objc_block_helpers(mut rows, m, mut memo, mut traps, target, unit_flags(), 2, ObjcBlockKind.View, cb_view, RtMode.Library, false)?
+    let _ = emit_objc_block_helpers(mut rows, m, mut memo, mut traps, target, unit_flags(), 3, ObjcBlockKind.Once, cb_once, RtMode.Library, false)?
+    let helpers: str = ""
+    push_rows_text(mut helpers, rows)
+    let tag_v = "${memo_cb_tag(m, memo, 2)?}_v"
+    let tag_o = "${memo_cb_tag(m, memo, 3)?}_o"
+    let sym_v = memo_fn_symbol(m, memo, 2)?
+    let sym_o = memo_fn_symbol(m, memo, 3)?
+    let str_tag = type_glue_tag_in(m, memo, 2)?
+
+    let blk_ir = "source_filename = \"cdylib_blk\"\n$DECL_TLS_ADDR\n"
+    blk_ir.push("@.cblk_fn = private constant [11 x i8] c\"cdylib_blk\\00\", align 1\n")
+    for sd in sorted_defs(traps.sites) {
+        if sd.key.starts_with("@.site_") || sd.key.starts_with("@.lsite_") {
+            blk_ir.push("${sd.key} = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.cblk_fn to i64), i64 ptrtoint (ptr ${sd.key} to i64)) to i32), i32 0 }, align 4\n")
+        } else {
+            blk_ir.push(sd.text)
+        }
+    }
+    blk_ir.push("declare ptr @objc_autoreleasePoolPush() nounwind\ndeclare void @objc_autoreleasePoolPop(ptr) nounwind\n")
+    blk_ir.push("declare i64 @c_blk_body(i64) nounwind\ndeclare void @c_blk_drop() nounwind\n")
+    blk_ir.push("declare hidden void @__blood_trap_assertion_failed(ptr) cold noreturn nounwind\n")
+    blk_ir.push("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n")
+    blk_ir.push("define internal void @__blood_drop_$str_tag(ptr %p) #0 {\nentry:\n  call void @c_blk_drop()\n  ret void\n}\n")
+    blk_ir.push("define internal fastcc void $sym_v(ptr %acc) #0 {\nentry:\n  ret void\n}\n")
+    blk_ir.push("define internal fastcc i64 $sym_o(i64 %x, ptr %s) #0 {\nentry:\n  %r = call i64 @c_blk_body(i64 %x)\n  ret i64 %r\n}\n")
+    blk_ir.push(helpers)
+    blk_ir.push("define i64 @c_once_invoke(ptr %b, i64 %x) #0 {\nentry:\n  %r = call i64 @__blood_blk_invoke_$tag_o(ptr %b, i64 %x)\n  ret i64 %r\n}\n")
+    blk_ir.push("define void @c_once_dispose(ptr %b) #0 {\nentry:\n  call void @__blood_blk_dispose_$tag_o(ptr %b)\n  ret void\n}\n")
+    blk_ir.push("define void @c_view_copy(ptr %d, ptr %s) #0 {\nentry:\n  call void @__blood_blk_copy_$tag_v(ptr %d, ptr %s)\n  ret void\n}\n")
+    blk_ir.push(UNIT_ATTRS)
+
+    let rt_ir = unit_rt_ir(RtInput { target: host_triple, arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    rt_ir.push("\ndefine void @c_set_jmp(ptr %j) nounwind {\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %j, ptr %p, align 8\n  ret void\n}\ndefine ptr @c_get_jmp() nounwind {\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %v = load ptr, ptr %p, align 8\n  ret ptr %v\n}\n")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-cdylib-blk")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/blk.ll", blk_ir)?
+        shard_test_write("$dir/drv.c", CDYLIB_BLK_DRV_C)?
+        let build = std.sys.command(cc)
+        for a in ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-Wno-override-module", "$dir/rt.ll", "$dir/blk.ll", "$dir/drv.c", "-o", "$dir/run"] { std.sys.arg(mut build, a) }
+        let b = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(b.status is std.sys.Exit.Code { code: 0 }) { std.os.print("cdylib blk clang err: ${b.stderr}\n")?; fail std.sys.Nonzero { output: b } }
+        assert cdylib_blk_run("$dir/run", "ok")?.status is std.sys.Exit.Code { code: 0 }
+        for mode in ["body_trap", "double_call", "copy_trap", "dispose_trap"] {
+            let res = cdylib_blk_run("$dir/run", mode)?
+            assert res.status is std.sys.Exit.Code { code: 101 }
+        }
+    }
+}
+
+priv const EMB_UNWIND_FRAME_DRV_C: str = "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <unistd.h>\nextern void __blood_export_enter(uint64_t *f, void *owned, uint64_t wm);\nextern void __blood_export_unwind(void *jp);\nextern void __blood_export_unwind_frame(void);\nextern int32_t blood_last_trap_code(void);\nextern int32_t blood_cdylib_last_trap(void);\nextern void c_uf_set_trap_code(int32_t c);\nextern void c_uf_set_in_trap(uint8_t v);\nextern uint8_t c_uf_get_in_trap(void);\nextern void c_uf_set_jmp(void *p);\nextern void *c_uf_get_jmp(void);\nextern uint64_t c_uf_get_utrap(void);\nstatic int g_calls = 0;\nstatic uint64_t g_seen_utrap = 99;\nstatic int32_t g_seen_tc = 99;\nstatic uint8_t g_seen_in_trap = 99;\nstatic void *g_seen_jmp = (void *)(uintptr_t)1;\n__attribute__((visibility(\"hidden\"))) void blood_rt_scope_unwind(uint64_t stop_i) {\n  (void)stop_i;\n  g_calls++;\n  g_seen_utrap = c_uf_get_utrap();\n  g_seen_tc = blood_last_trap_code();\n  g_seen_in_trap = c_uf_get_in_trap();\n  g_seen_jmp = c_uf_get_jmp();\n}\nstatic void reset_obs(void) {\n  g_calls = 0; g_seen_utrap = 99; g_seen_tc = 99;\n  g_seen_in_trap = 99; g_seen_jmp = (void *)(uintptr_t)1;\n}\nint main(void) {\n  alarm(10);\n  uint64_t jp = 0, frame[12] = {0};\n  // 1. Foreign unwind with stale trap code 7 (in_trap = 0): hidden during unwind, restored after.\n  reset_obs();\n  c_uf_set_in_trap(0);\n  c_uf_set_trap_code(7);\n  c_uf_set_jmp(&jp);\n  __blood_export_enter(frame, NULL, 0);\n  __blood_export_unwind_frame();\n  if (g_calls != 1) return 11;\n  if (g_seen_utrap != 0 || g_seen_tc != 0) { fprintf(stderr, \"stale utrap=%llu tc=%d\\n\", (unsigned long long)g_seen_utrap, g_seen_tc); return 12; }\n  if (g_seen_in_trap != 1 || g_seen_jmp != NULL) return 13;\n  if (blood_last_trap_code() != 7 || blood_cdylib_last_trap() != 1) return 14;\n  if (c_uf_get_utrap() != 0 || c_uf_get_in_trap() != 0) return 15;\n  // 2. Foreign unwind with stale trap code 7 and prior in_trap = 1: restores both.\n  reset_obs();\n  c_uf_set_in_trap(1);\n  c_uf_set_trap_code(7);\n  c_uf_set_jmp(&jp);\n  __blood_export_enter(frame, NULL, 0);\n  __blood_export_unwind_frame();\n  if (g_calls != 1 || g_seen_utrap != 0 || g_seen_tc != 0) return 21;\n  if (blood_last_trap_code() != 7 || c_uf_get_in_trap() != 1) return 22;\n  // 3. Direct trap unwind still publishes trap code 7 into TLS_UNWIND_TRAP_CODE.\n  reset_obs();\n  c_uf_set_in_trap(1);\n  c_uf_set_trap_code(7);\n  c_uf_set_jmp(&jp);\n  __blood_export_enter(frame, NULL, 0);\n  __blood_export_unwind(&jp);\n  if (g_calls != 1 || g_seen_utrap != 7 || g_seen_tc != 7) return 31;\n  if (c_uf_get_utrap() != 0 || blood_last_trap_code() != 7 || c_uf_get_in_trap() != 0) return 32;\n  // 4. Foreign unwind with zero trap code stays zero during and after.\n  reset_obs();\n  c_uf_set_trap_code(0);\n  c_uf_set_jmp(&jp);\n  __blood_export_enter(frame, NULL, 0);\n  __blood_export_unwind_frame();\n  if (g_calls != 1 || g_seen_utrap != 0 || g_seen_tc != 0 || blood_last_trap_code() != 0) return 41;\n  puts(\"OK\");\n  return 0;\n}\n"
+
+/// On Darwin `RtMode.Library`, `@__blood_export_unwind_frame`'s `emb:` branch saves and zeroes
+/// `@__blood_trap_code` across `@__blood_export_unwind` and restores it afterward, so a foreign
+/// exception thrown after a caught nested `@export` trap does not republish the stale code into
+/// `TLS_UNWIND_TRAP_CODE` while preserving `blood_last_trap_code()` and the ordinary trap path.
+test "Darwin embedded @__blood_export_unwind_frame saves, clears, and restores @__blood_trap_code around @__blood_export_unwind" {
+    let unwind_tc_word = std.rt.TLS_UNWIND_TRAP_CODE / 8u64
+    let assert_code = std.rt.TRAP_ASSERTION_FAILED.to_u64()
+    let expected_emb = "emb:\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_old = load i8, ptr %itp, align 1\n  store i8 1, ptr %itp, align 1\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr null, ptr %jpa, align 8\n  %tcp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %tc_old = load i32, ptr %tcp, align 4\n  store i32 0, ptr %tcp, align 4\n  call void @__blood_export_unwind(ptr %jp)\n  store i32 %tc_old, ptr %tcp, align 4\n  store i8 %it_old, ptr %itp, align 1\n  br label %done\n"
+    for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+        let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, apple_objc: true, mode: RtMode.Library })?
+        let frame = ltf_extract_fn(ir, "define hidden void @__blood_export_unwind_frame(")
+        assert frame.contains("marked:\n  call void @__blood_export_unwind_marked()\n  br label %done\n")
+        assert frame.contains(expected_emb)
+        let marked = ltf_extract_fn(ir, "define internal void @__blood_export_unwind_marked(")
+        assert marked != "" && !marked.contains("@__blood_trap_code")
+        let uw = ltf_extract_fn(ir, "define hidden void @__blood_export_unwind(")
+        assert uw.contains("  %utc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %utc_raw = load i32, ptr %utc_p, align 4\n")
+        assert uw.contains("getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 $unwind_tc_word\n  store i64 %utc_64, ptr %utc_w, align 8\n")
+        assert uw.contains("clear_unwind:\n") && !uw.contains("store i32 0")
+        let trap_fn = ltf_extract_fn(ir, "define private void @__blood_trap_assertion_failed_impl(")
+        assert trap_fn.contains("call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_$assert_code, i32 $assert_code, i1 %fatal, i64 %fpi)\n")
+        let common_fn = ltf_extract_fn(ir, "define private void @__blood_trap_common_lib(")
+        assert common_fn.contains("store i32 %code, ptr %tcpl, align 4\n")
+        assert common_fn.contains("call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)\n")
+
+        let host_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.HostExport })?
+        let host_frame = ltf_extract_fn(host_ir, "define void @__blood_export_unwind_frame(")
+        assert host_frame != "" && !host_frame.contains("@__blood_trap_code") && !host_frame.contains("emb:\n")
+
+        let prog_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Program })?
+        assert !prog_ir.contains("@__blood_export_unwind_frame") && !prog_ir.contains("@__blood_trap_code")
+
+        if std.os.linux() {
+            provide { std.os.Libc } {
+                let cc = ir_judge_cc(); assert cc != ""
+                ir_judge(cc, "cdylib_emb_unwind_frame_${triple}", "target triple = \"$triple\"\n$ir")?
+            }
+        }
+    }
+    let linux_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    assert !linux_ir.contains("@__blood_export_unwind_frame")
+}
+
+/// Live end-to-end check on x86_64 Linux linking the verbatim `x86_64-apple-darwin`
+/// `@__blood_export_unwind_frame` body (pure target-independent TLS/call IR) against the embedded
+/// runtime: a stale `@__blood_trap_code` is masked to 0 in `TLS_UNWIND_TRAP_CODE` during
+/// `@__blood_export_unwind_frame` and restored afterward, while a direct `@__blood_export_unwind`
+/// call still publishes it.
+test "Darwin embedded @__blood_export_unwind_frame hides stale @__blood_trap_code during unwind and restores it on return, live under clang" {
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    let darwin_ir = unit_rt_ir(RtInput { target: "x86_64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    let frame_ir = ltf_extract_fn(darwin_ir, "define hidden void @__blood_export_unwind_frame(")
+    assert frame_ir != ""
+    let rt_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    let utrap_off = std.rt.TLS_UNWIND_TRAP_CODE
+    let shim = "\ndefine internal void @__blood_export_unwind_marked() cold noinline nounwind #0 { ret void }\n"
+    shim.push(frame_ir)
+    shim.push("define void @c_uf_set_trap_code(i32 %c) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n store i32 %c, ptr %p, align 4\n ret void }\n")
+    shim.push("define void @c_uf_set_in_trap(i8 %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n store i8 %v, ptr %p, align 1\n ret void }\n")
+    shim.push("define i8 @c_uf_get_in_trap() nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n %v = load i8, ptr %p, align 1\n ret i8 %v }\n")
+    shim.push("define void @c_uf_set_jmp(ptr %p) nounwind { %a = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n store ptr %p, ptr %a, align 8\n ret void }\n")
+    shim.push("define ptr @c_uf_get_jmp() nounwind { %a = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n %v = load ptr, ptr %a, align 8\n ret ptr %v }\n")
+    shim.push("define i64 @c_uf_get_utrap() nounwind { %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n %p = getelementptr inbounds i8, ptr %t, i64 $utrap_off\n %v = load i64, ptr %p, align 8\n ret i64 %v }\n")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-emb-unwind-frame")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", "${rt_ir}${shim}")?
+        shard_test_write("$dir/main.c", EMB_UNWIND_FRAME_DRV_C)?
+        let build = std.sys.command(cc)
+        for a in ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-override-module", "-O2", "$dir/rt.ll", "$dir/main.c", "-o", "$dir/run"] {
+            std.sys.arg(mut build, a)
+        }
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let b = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(b.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("clang refused emb unwind frame driver:\n${b.stderr}\n")?
+            fail std.sys.Nonzero { output: b }
+        }
+        let run = std.sys.command("$dir/run")
+        std.sys.timeout(mut run, 20_000_000_000u64)
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("emb unwind frame driver failed:\n${ran.stdout}${ran.stderr}\n")?
+            assert false
+        }
+        assert ran.stdout.contains("OK")
+    }
+}
+
+/// Live check on x86_64 Linux: `@__blood_trap_guard_reset` leaves the active trap record alone
+/// while `@__blood_in_trap != 0`, so a drop re-entering an `@export` during unwind cannot clobber
+/// the outer trap code or message, and clears only once idle.
+priv const TGR_RESET_DRV_C: str = "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\nextern void __blood_export_enter(uint64_t *f, void *owned, uint64_t wm);\nextern void __blood_export_leave(uint64_t *f);\nextern void __blood_export_unwind(void *jp);\nextern int32_t blood_last_trap_code(void);\nextern const char *blood_last_trap_msg(void);\nextern int32_t blood_cdylib_last_trap(void);\nextern void *c_tgr_err_ptr(void);\nextern void c_tgr_set_err_byte(uint8_t b);\nextern void c_tgr_set_trap_code(int32_t c);\nextern void c_tgr_set_in_trap(uint8_t v);\nextern uint8_t c_tgr_get_in_trap(void);\nextern void c_tgr_set_jmp(void *p);\nextern void *c_tgr_get_jmp(void);\nextern void c_tgr_reset(void);\nstatic int g_unwind_calls = 0;\nstatic int g_bad = 0;\nstatic uint64_t inner_f[12] = {0};\nstatic uint64_t inner_jp = 0;\n__attribute__((visibility(\"hidden\"))) void blood_rt_scope_unwind(uint64_t stop_i) {\n  (void)stop_i;\n  g_unwind_calls++;\n  if (c_tgr_get_jmp() != NULL) g_bad |= 1;\n  void *saved_jmp = c_tgr_get_jmp();\n  c_tgr_set_jmp(&inner_jp);\n  c_tgr_reset();\n  __blood_export_enter(inner_f, NULL, 0);\n  __blood_export_leave(inner_f);\n  c_tgr_set_jmp(saved_jmp);\n  c_tgr_reset();\n  if (c_tgr_get_in_trap() != 1) g_bad |= 2;\n  if (blood_last_trap_code() != 18) g_bad |= 4;\n  if (blood_cdylib_last_trap() != 1) g_bad |= 8;\n  if (strcmp(blood_last_trap_msg(), \"outer boom\") != 0) g_bad |= 16;\n}\nint main(void) {\n  alarm(10);\n  uint64_t frame[12] = {0};\n  uint64_t jp = 0;\n  c_tgr_set_trap_code(18);\n  strcpy((char *)c_tgr_err_ptr(), \"outer boom\");\n  c_tgr_set_in_trap(1);\n  c_tgr_reset();\n  if (blood_last_trap_code() != 18 || blood_cdylib_last_trap() != 1 || strcmp(blood_last_trap_msg(), \"outer boom\") != 0) return 11;\n  c_tgr_set_jmp(&jp);\n  __blood_export_enter(frame, NULL, 0);\n  c_tgr_set_jmp(NULL);\n  __blood_export_unwind(&jp);\n  if (g_bad != 0) return 20 + g_bad;\n  if (g_unwind_calls != 1) return 12;\n  if (c_tgr_get_in_trap() != 0) return 13;\n  if (blood_last_trap_code() != 18 || blood_cdylib_last_trap() != 1 || strcmp(blood_last_trap_msg(), \"outer boom\") != 0) return 14;\n  c_tgr_reset();\n  if (blood_last_trap_code() != 0 || blood_cdylib_last_trap() != 0 || blood_last_trap_msg()[0] != '\\0') return 15;\n  c_tgr_set_trap_code(0);\n  c_tgr_set_in_trap(0);\n  c_tgr_set_err_byte('S');\n  if (blood_last_trap_code() != 0) return 16;\n  c_tgr_reset();\n  if (blood_last_trap_code() != 0) return 17;\n  if (blood_last_trap_msg()[0] != 'S') return 18;\n  puts(\"OK\");\n  return 0;\n}\n"
+
+test "@__blood_trap_guard_reset preserves active trap record while unwinding" {
+    let ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    let guard = ltf_extract_fn(ir, "define hidden void @__blood_trap_guard_reset(")
+    assert guard.contains("br i1 %has, label %check_in_trap, label %done, !prof !{!\"branch_weights\", i32 1, i32 10000}\n")
+    assert guard.contains("@__blood_in_trap")
+    assert guard.contains("br i1 %in_unwind, label %done, label %clear")
+    assert std.text.count(ir, "@__blood_in_trap =") == 1
+
+    let fresh = ""
+    write_trap_guard_reset(mut fresh, "internal ")
+    assert std.text.count(fresh, "@__blood_in_trap =") == 1
+    ensure_in_trap_global(mut fresh)
+    assert std.text.count(fresh, "@__blood_in_trap =") == 1
+
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    let shim = "\n"
+    shim.push("define void @c_tgr_set_err_byte(i8 %b) nounwind { %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n store i8 %b, ptr %ep, align 1\n ret void }\n")
+    shim.push("define ptr @c_tgr_err_ptr() nounwind { %ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n ret ptr %ep }\n")
+    shim.push("define void @c_tgr_set_trap_code(i32 %c) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n store i32 %c, ptr %p, align 4\n ret void }\n")
+    shim.push("define void @c_tgr_set_in_trap(i8 %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n store i8 %v, ptr %p, align 1\n ret void }\n")
+    shim.push("define i8 @c_tgr_get_in_trap() nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n %v = load i8, ptr %p, align 1\n ret i8 %v }\n")
+    shim.push("define void @c_tgr_set_jmp(ptr %p) nounwind { %a = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n store ptr %p, ptr %a, align 8\n ret void }\n")
+    shim.push("define ptr @c_tgr_get_jmp() nounwind { %a = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n %v = load ptr, ptr %a, align 8\n ret ptr %v }\n")
+    shim.push("define void @c_tgr_reset() nounwind { call void @__blood_trap_guard_reset()\n ret void }\n")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-tgr-preserve")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", "${ir}${shim}")?
+        shard_test_write("$dir/main.c", TGR_RESET_DRV_C)?
+        let build = std.sys.command(cc)
+        for a in ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-override-module", "-O2", "$dir/rt.ll", "$dir/main.c", "-o", "$dir/run"] {
+            std.sys.arg(mut build, a)
+        }
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let b = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(b.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("clang refused tgr preserve driver:\n${b.stderr}\n")?
+            fail std.sys.Nonzero { output: b }
+        }
+        let run = std.sys.command("$dir/run")
+        std.sys.timeout(mut run, 20_000_000_000u64)
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("tgr preserve driver failed:\n${ran.stdout}${ran.stderr}\n")?
+            assert false
+        }
+        assert ran.stdout.contains("OK")
+    }
+}
+
+/// Counts `buf_flush` runs and the `TLS_BUF_EXT` each one still sees: a hook that runs after Darwin
+/// freed the thread-locals would see 0.
+priv const TLV_EXIT_DRV_C: str = "#include <pthread.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\nextern int32_t blood_thread_enter(void);\nextern void blood_thread_leave(void);\nextern void c_store_buf_ext(uint64_t);\nextern uint64_t c_get_buf_ext(void);\nstatic atomic_int g_flushes;\nstatic atomic_ullong g_seen;\nstatic pthread_key_t g_late;\nvoid c_on_buf_flush(void) {\n  atomic_fetch_add(&g_flushes, 1);\n  atomic_fetch_add(&g_seen, c_get_buf_ext());\n  c_store_buf_ext(0x4000);\n  c_store_buf_ext(0);\n}\nstatic void *t_warm(void *arg) {\n  (void)arg;\n  for (int i = 0; i < 1000; i++) c_store_buf_ext(0x10);\n  return NULL;\n}\nstatic void *t_leave(void *arg) {\n  (void)arg;\n  c_store_buf_ext(0x10);\n  blood_thread_leave();\n  c_store_buf_ext(0x20);\n  return NULL;\n}\nstatic void late_dtor(void *arg) { (void)arg; c_store_buf_ext(0x40); }\nstatic void *t_late(void *arg) {\n  (void)arg;\n  c_store_buf_ext(0x10);\n  pthread_setspecific(g_late, (void *)1);\n  return NULL;\n}\nextern void _tlv_atexit(void (*)(void *), void *);\nstatic void *t_reenter(void *arg) {\n  (void)arg;\n  _tlv_atexit(late_dtor, NULL);\n  c_store_buf_ext(0x10);\n  return NULL;\n}\nstatic int run(void *(*fn)(void *), int n, int flushes, uint64_t seen) {\n  pthread_t th[32];\n  atomic_store(&g_flushes, 0);\n  atomic_store(&g_seen, 0);\n  for (int i = 0; i < n; i++) if (pthread_create(&th[i], NULL, fn, NULL) != 0) abort();\n  for (int i = 0; i < n; i++) pthread_join(th[i], NULL);\n  printf(\"flushes=%d seen=%llu\\n\", atomic_load(&g_flushes), atomic_load(&g_seen));\n  return atomic_load(&g_flushes) == flushes && atomic_load(&g_seen) == seen;\n}\nstatic void at_exit(void) { if (atomic_load(&g_flushes) != 0 || c_get_buf_ext() != 0x80) _exit(15); }\nint main(void) {\n  if (pthread_key_create(&g_late, late_dtor) != 0) return 10;\n  if (!run(t_warm, 1, 1, 0x10)) return 11;\n  if (!run(t_warm, 32, 32, 0x200)) return 12;\n  if (!run(t_leave, 1, 2, 0x30)) return 13;\n  if (!run(t_late, 1, 2, 0x50)) return 14;\n  if (!run(t_reenter, 1, 2, 0x50)) return 17;\n  atomic_store(&g_flushes, 0);\n  if (atexit(at_exit) != 0 || blood_thread_enter() != 0) return 16;\n  c_store_buf_ext(0x80);\n  puts(\"OK\");\n  return 0;\n}\n";
+
+/// Darwin registers the foreign-thread exit hook with `_tlv_atexit`, once for each thread, so it runs
+/// while the thread-locals are still alive (#1109). Driven live on macOS: warm, concurrent, explicit
+/// `blood_thread_leave`, exit hooks that call back in after ours, and the main thread's `exit()`.
+test "Darwin embedded thread-exit hook runs before the thread-locals are freed, live under clang" {
+    for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+        let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        assert std.text.count(ir, "call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)") == 1
+        assert !ir.contains("@pthread_key_create") && !ir.contains("@pthread_setspecific") && !ir.contains("@__blood_arena_key")
+    }
+    let linux_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    assert linux_ir.contains("call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)")
+    assert !linux_ir.contains("_tlv_atexit") && !linux_ir.contains("@__blood_arena_attached")
+
+    if std.os.target_os() != 1u8 { return }
+    let .Some((_, target)) = cdylib_host_posix_target() else { return }
+    let mod_ir = "source_filename = \"embed_tlv_exit\"\n"
+    mod_ir.push("@__blood_arena_base = hidden thread_local global ptr null, align 8\n@__blood_arena_wm = hidden thread_local global i64 0, align 8\n")
+    mod_ir.push("@__blood_trap_code = hidden thread_local global i32 0, align 4\n@__blood_export_err = hidden thread_local global [1024 x i8] zeroinitializer, align 16\n")
+    mod_ir.push("@c_buf_ext = internal thread_local global i64 0, align 8\n")
+    mod_ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare void @free(ptr)\ndeclare void @c_on_buf_flush()\n")
+    mod_ir.push("define hidden fastcc i8 @b2_test_buf_flush() #0 {\nentry:\n  call void @c_on_buf_flush()\n  ret i8 0\n}\n")
+    write_arena_scratch_reset(mut mod_ir, "hidden ", Option<UnitSym>.None)
+    write_arena_foreign_exit(mut mod_ir, "hidden ", 8, target)
+    let flush = Option<UnitSym>.Some(unit_sym("@b2_test_buf_flush")?)
+    write_cdylib_embed_runtime(mut mod_ir, "hidden ", target, flush)
+    mod_ir.push("define void @c_store_buf_ext(i64 %v) #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @c_buf_ext)\n  store i64 %v, ptr %p, align 8\n  %nz = icmp ne i64 %v, 0\n  br i1 %nz, label %attach, label %done\nattach:\n  call void @__blood_arena_thread_attach()\n  br label %done\ndone:\n  ret void\n}\n")
+    mod_ir.push("define i64 @c_get_buf_ext() #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr @c_buf_ext)\n  %v = load i64, ptr %p, align 8\n  ret i64 %v\n}\n")
+    mod_ir.push(UNIT_ATTRS)
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-embed-tlv-exit")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/mod.ll", mod_ir)?
+        shard_test_write("$dir/main.c", TLV_EXIT_DRV_C)?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/main.c\" \"$$1/mod.ll\" -o \"$$1/run\" && \"$$1/run\"", "sh", dir.clone()])?
+        assert out.contains("OK")
+    }
+}
+
+priv fn tf_u64_fn(def: u32, move extra: Vec<BirInst>, name: str) -> BirFunction {
+    let insts: Vec<BirInst> = [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 })]
+    for ins in move extra { insts.push(ins) }
+    let f = ir_probe_fn(
+        def,
+        [BirParam { name: "a", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "a", ty: 1, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "arr", ty: 3, kind: BirSlotKind.Local }],
+        1, [1, 2, 4, 5], insts, 0,
+    )
+    f.export_name = Option.Some(name.clone())
+    f
+}
+
+priv fn tf_emit_lib_with_traps(m: BirModule, f: BirFunction, leaves: Vec<UnitLeaf>, target: LlvmTarget, cname: str, steps: StepCount, strip_blame: bool, move traps: TrapSiteTable) -> (str, TrapSiteTable) fails { BodyGap } {
+    let memo = emit_memo(m)
+    begin_tracking(mut memo, target)
+    let abi = for_function(m, mut memo.abi, f)
+    let md = module_metadata(false)
+    if strip_blame { md.mode = LocateMode.Strip }
+    let tab = traps
+    tab.strip_blame = strip_blame
+    let e = Emit { memo, md, traps: tab, glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let w = emit_export_wrapper_at(m, mut e, target, f, abi, "@impl_$cname", "u", cname, steps, leaves, RtMode.Library)?
+    (w, e.traps)
+}
+
+priv fn tf_emit_lib(m: BirModule, f: BirFunction, leaves: Vec<UnitLeaf>, target: LlvmTarget, cname: str, steps: StepCount, strip_blame: bool) -> (str, Vec<EmitRow>) fails { BodyGap } {
+    let (w, traps) = tf_emit_lib_with_traps(m, f, leaves, target, cname, steps, strip_blame, move trap_table())?
+    (w, traps.sites)
+}
+
+priv fn tf_site_row_count(rows: view Vec<EmitRow>) -> u64 {
+    let n = 0u64
+    for i in 0..rows.len() {
+        if rows[i].key.starts_with("@.site_") || rows[i].key.starts_with("@.lsite_") { n = n + 1u64 }
+    }
+    n
+}
+
+/// Emit an export wrapper for `rt_mode` and `target` through a fresh emitter and return its wrapper
+/// text plus a standalone module clang verifies (typedefs for every module type, sites, blame
+/// constant, impl declare).
+priv fn tf_wrap_ir_at(
+    m: BirModule, f: BirFunction, target: LlvmTarget, cname: str, rt_mode: RtMode, steps: StepCount,
+    leaves: Vec<UnitLeaf>, caller_site: bool,
+) -> (str, str) fails { BodyGap } {
+    let memo = emit_memo(m)
+    begin_tracking(mut memo, target)
+    let abi = for_function(m, mut memo.abi, f)
+    if caller_site { abi.caller_site = true }
+    let md = module_metadata(false)
+    let e = Emit { memo, md, traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let w = emit_export_wrapper_at(m, mut e, target, f, abi.clone(), "@impl_$cname", "u", cname, steps, leaves, rt_mode)?
+    let roots: Vec<u32> = Vec.new()
+    for i in 0..m.types.len() { roots.push(i.to_u32()) }
+    let ir = wrap_module_ir(m, mut e.memo, e.traps, abi, "@impl_$cname", roots, "${DECL_TLS_ADDR}\n$w")?
+    (w, ir)
+}
+
+/// A module with the flat types `tf_u64_fn` names for the pure-depth/node cutoff probes.
+priv fn tf_pure_module(n_defs: u64) -> BirModule {
+    let m = unit_empty_module()
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.F64),
+        BirTypeNode.Array { elem: 1u32, len: 4u32 },
+        BirTypeNode.Slice { elem: 1u32 },
+        BirTypeNode.Bool,
+    ]
+    for i in 0u64..n_defs {
+        m.refs.push(tcallee(0xD400u64 + i))
+        m.names.push(BirName { def: i.to_u32(), name: "tf.p$i" })
+    }
+    m
+}
+
+priv fn tf_depth_module(edges: u64) -> BirModule {
+    let n = edges + 1u64
+    let m = tf_pure_module(n)
+    let entries: Vec<BirFunctionEntry> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let extra: Vec<BirInst> = Vec.new()
+        if i < edges {
+            extra.push(ir_probe_inst(BirOp.Call { dst: 0u32, callee: (i + 1u64).to_u32(), args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Read }] }))
+        }
+        entries.push(BirFunctionEntry { def: i.to_u32(), function: tf_u64_fn(i.to_u32(), extra, "tf.d$i") })
+    }
+    m.functions = entries
+    m
+}
+
+priv fn tf_fanout_module(leaves: u64) -> BirModule {
+    let n = leaves + 1u64
+    let m = tf_pure_module(n)
+    let extra: Vec<BirInst> = Vec.with_capacity(leaves)
+    for j in 1u64..(leaves + 1u64) {
+        extra.push(ir_probe_inst(BirOp.Call { dst: 0u32, callee: j.to_u32(), args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Read }] }))
+    }
+    let entries: Vec<BirFunctionEntry> = Vec.with_capacity(n)
+    entries.push(BirFunctionEntry { def: 0u32, function: tf_u64_fn(0u32, extra, "tf.fan") })
+    for j in 1u64..n {
+        entries.push(BirFunctionEntry { def: j.to_u32(), function: tf_u64_fn(j.to_u32(), [], "tf.f$j") })
+    }
+    m.functions = entries
+    m
+}
+
+test "cdylib trap-free pure-leaf @export elides setjmp only when wrapper and transitive body cannot trap" {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xD100), tcallee(0xD101), tcallee(0xD102), tcallee(0xD103), tcallee(0xD104), tcallee(0xD105), tcallee(0xD106), tcallee(0xD107), tcallee(0xD108)]
+    // 0: Unit, 1: U64, 2: F64, 3: [u64; 4], 4: [u64], 5: Bool, 6: Struct(plain), 7: Struct(with bool), 8: Enum(2-tag), 9: Mut(U64), 10: Struct(unresolved)
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        BirTypeNode.Array { elem: 1, len: 4 },
+        BirTypeNode.Slice { elem: 1 },
+        BirTypeNode.Bool,
+        BirTypeNode.Struct { def: 6 },
+        BirTypeNode.Struct { def: 7 },
+        BirTypeNode.Enum { def: 8 },
+        BirTypeNode.Mut { elem: 1 },
+        BirTypeNode.Struct { def: 99 },
+    ]
+    m.structs = [
+        BirStructDef { def: 6, fields: [BirField { name: "x", ty: 1 }], field_ranges: [Option.None], repr: BirRepr.C { nopad: false }, copy: true },
+        BirStructDef { def: 7, fields: [BirField { name: "ok", ty: 5 }], field_ranges: [Option.None], repr: BirRepr.C { nopad: false }, copy: true },
+    ]
+    m.enums = [
+        BirEnumDef {
+            def: 8,
+            variants: [
+                BirVariantDef { name: "A", fields: [], field_ranges: [] },
+                BirVariantDef { name: "B", fields: [], field_ranges: [] },
+            ],
+            group: [], repr: BirRepr.Tag { tag: BirScalar.U8 }, copy: true,
+        },
+    ]
+    for i in 0u32..9u32 { m.names.push(BirName { def: i, name: "tf.f$i" }) }
+
+    // Safe body ops: wrap add, bitwise, shift wrap, neg wrap, float add, sat cast, math unary, proved index/slice_sub/load_le/store_le.
+    let proved_arr = BirPlace { root: 1, projections: [BirProj.Index { index: 0, elem_ty: 1, bounds: Bounds.Proved }] }
+    let checked_arr = BirPlace { root: 1, projections: [BirProj.Index { index: 0, elem_ty: 1, bounds: Bounds.Checked }] }
+    let deref_place = BirPlace { root: 0, projections: [BirProj.Deref { elem_ty: 1, mutable: false }] }
+    let f_safe = tf_u64_fn(0, [
+        ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: 0, rhs: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.BitXor, lhs: 0, rhs: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.ShlWrap, lhs: 0, rhs: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntAddNoWrap, lhs: 0, rhs: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntDivNonZero, lhs: 0, rhs: 0 }),
+        ir_probe_inst(BirOp.Unary { dst: 0, ty: 1, op: BirUnaryOp.IntNegWrap, src: 0 }),
+        ir_probe_inst(BirOp.Unary { dst: 0, ty: 1, op: BirUnaryOp.PopCount, src: 0 }),
+        ir_probe_inst(BirOp.Binary { dst: 1, operand_ty: 2, op: BirBinOp.FloatAdd, lhs: 1, rhs: 1 }),
+        ir_probe_inst(BirOp.MathUnary { dst: 1, scalar: BirScalar.F64, op: BirMathOp.Sqrt, src: 1 }),
+        ir_probe_inst(BirOp.Cast { dst: 0, src_ty: 2, dst_ty: 1, kind: BirCastKind.FloatToIntSatUnsigned, src: 1 }),
+        ir_probe_inst(BirOp.LoadPlace { dst: 0, place: proved_arr.clone() }),
+        ir_probe_inst(BirOp.StorePlace { place: proved_arr.clone(), src: 0 }),
+        ir_probe_inst(BirOp.LoadLe { dst: 0, is_u64: true, src: 2, index: 0, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.SliceSub { dst: 2, elem_ty: 1, src: 2, start: 0, end: 0, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.StoreLe { place: BirPlace { root: 0, projections: [] }, width: WordWidth.U64, value: 0, index: 0, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.LaneGet { dst: 0, ty: 1, src: 0, index: 0, bounds: Bounds.Proved }),
+        ir_probe_inst(BirOp.AtomicFence { order: 0 }),
+    ], "tf_safe")
+
+    // Helper in `leaves` (def 1) and diamond callees (def 2, 3 -> def 4).
+    let h_safe = tf_u64_fn(1, [ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntSubWrap, lhs: 0, rhs: 0 })], "h_safe")
+    let h_trap = tf_u64_fn(1, [ir_probe_inst(BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntDivChecked, lhs: 0, rhs: 0 })], "h_trap")
+    let f_call_h = tf_u64_fn(0, [ir_probe_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "tf_call_h")
+
+    let f_d = tf_u64_fn(4, [], "tf_d")
+    let f_b = tf_u64_fn(2, [ir_probe_inst(BirOp.Call { dst: 0, callee: 4, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "tf_b")
+    let f_c = tf_u64_fn(3, [ir_probe_inst(BirOp.Call { dst: 0, callee: 4, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "tf_c")
+    let f_diamond = tf_u64_fn(0, [
+        ir_probe_inst(BirOp.Call { dst: 0, callee: 2, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ir_probe_inst(BirOp.Call { dst: 0, callee: 3, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+    ], "tf_diamond")
+    m.functions = [
+        BirFunctionEntry { def: 0, function: f_safe.clone() },
+        BirFunctionEntry { def: 2, function: f_b },
+        BirFunctionEntry { def: 3, function: f_c },
+        BirFunctionEntry { def: 4, function: f_d },
+    ]
+
+    for tgt in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Windows, LlvmTarget.Aarch64Windows] {
+        let (ws, sites) = tf_emit_lib(m, f_safe, [], tgt, "tf_safe", StepCount.Off, false)?
+        assert !ws.contains("setjmp") && !ws.contains("@__blood_export_jmp") && std.text.count(ws, "call void @__blood_trap_guard_reset()") == 1
+        assert sites.len() == 1 && sites[0].key == "@__blood_trap_guard_reset"
+    }
+    let (w_hs, _) = tf_emit_lib(m, f_call_h, [UnitLeaf { sym: "@h_safe", function: h_safe.clone() }], LlvmTarget.X86_64Linux, "tf_call_h", StepCount.Off, false)?
+    assert !w_hs.contains("setjmp") && std.text.count(w_hs, "call void @__blood_trap_guard_reset()") == 1
+    let (w_dm, _) = tf_emit_lib(m, f_diamond, [], LlvmTarget.X86_64Linux, "tf_diamond", StepCount.Off, false)?
+    assert !w_dm.contains("setjmp") && std.text.count(w_dm, "call void @__blood_trap_guard_reset()") == 1
+
+    // Plain `@repr(C)` struct by value (`move`) elides; borrowed (`StructPtr`, non-null check) and
+    // struct by value with a `bool` field (tag check) retain `setjmp`.
+    let f_struct_ok = ir_probe_fn(
+        0, [BirParam { name: "s", slot: 0, ty: 6, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "s", ty: 6, kind: BirSlotKind.ParamValue }],
+        1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
+    )
+    f_struct_ok.export_name = Option.Some("tf_s_ok")
+    let (w_sok, _) = tf_emit_lib(m, f_struct_ok, [], LlvmTarget.X86_64Linux, "tf_s_ok", StepCount.Off, false)?
+    assert !w_sok.contains("setjmp")
+
+    let f_struct_ptr = ir_probe_fn(
+        0, [BirParam { name: "s", slot: 0, ty: 6, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "s", ty: 6, kind: BirSlotKind.ParamValue }],
+        1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
+    )
+    f_struct_ptr.export_name = Option.Some("tf_s_ptr")
+    let (w_sp, _) = tf_emit_lib(m, f_struct_ptr, [], LlvmTarget.X86_64Linux, "tf_s_ptr", StepCount.Off, false)?
+    assert w_sp.contains("setjmp")
+
+    let f_struct_bool = ir_probe_fn(
+        0, [BirParam { name: "s", slot: 0, ty: 7, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "s", ty: 7, kind: BirSlotKind.ParamValue }],
+        1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
+    )
+    f_struct_bool.export_name = Option.Some("tf_s_bool")
+    let (w_sb, _) = tf_emit_lib(m, f_struct_bool, [], LlvmTarget.X86_64Linux, "tf_s_bool", StepCount.Off, false)?
+    assert w_sb.contains("setjmp") && w_sb.contains("@__blood_export_jmp")
+    let (w_sb_strip, _) = tf_emit_lib(m, f_struct_bool, [], LlvmTarget.X86_64Linux, "tf_s_bool", StepCount.Off, true)?
+    assert w_sb_strip.contains("setjmp")
+
+    // A fresh table pre-populated with the first emit's rows turns every intern_site into a
+    // deduplicated hit: trap_interns still counts those calls and no @.site_ row is duplicated.
+    let (_, first_traps) = tf_emit_lib_with_traps(m, f_struct_bool, [], LlvmTarget.X86_64Linux, "tf_s_bool", StepCount.Off, false, move trap_table())?
+    assert first_traps.trap_interns > 0u64 && tf_site_row_count(first_traps.sites) > 0u64
+    let pre = trap_table()
+    for i in 0..first_traps.sites.len() { pre.sites.push(first_traps.sites[i].clone()) }
+    let (w_dedup, second_traps) = tf_emit_lib_with_traps(m, f_struct_bool, [], LlvmTarget.X86_64Linux, "tf_s_bool", StepCount.Off, false, move pre)?
+    assert w_dedup.contains("setjmp")
+    assert second_traps.trap_interns == first_traps.trap_interns
+    assert tf_site_row_count(second_traps.sites) == tf_site_row_count(first_traps.sites)
+
+    // Wrapper boundary traps: EnumTag, Slice, ScalarPtr (`mut u64`).
+    for (pty, nm, is_mut) in [(8u32, "tf_enum", false), (4u32, "tf_slice", false), (1u32, "tf_ptr", true)] {
+        let conv = if is_mut { ParamConvention.Inout } else { ParamConvention.Read }
+        let sk = if is_mut { BirSlotKind.ParamInout } else { BirSlotKind.ParamValue }
+        let fw = ir_probe_fn(
+            0, [BirParam { name: "p", slot: 0, ty: pty, convention: conv }],
+            [BirSlot { id: 0, name: "p", ty: pty, kind: sk }],
+            1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
+        )
+        fw.export_name = Option.Some(nm.clone())
+        let (ww, _) = tf_emit_lib(m, fw, [], LlvmTarget.X86_64Linux, nm, StepCount.Off, false)?
+        assert ww.contains("setjmp")
+    }
+
+    // ExportSigPlan edge cases: nullable Handle param ok, Handle return (even nullable) traps, TargetInt 64-bit ok vs 32-bit traps.
+    let memo_p = emit_memo(m)
+    assert export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Linux, ExportSigPlan { params: [ExportParam.Handle { nullable: true }], ret: ExportRet.TargetInt { kind: CTargetIntKind.Long, signed: true } }, false)
+    assert !export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Windows, ExportSigPlan { params: [], ret: ExportRet.TargetInt { kind: CTargetIntKind.Long, signed: true } }, false)
+    assert !export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Linux, ExportSigPlan { params: [], ret: ExportRet.Handle { nullable: true } }, false)
+    assert !export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Linux, ExportSigPlan { params: [ExportParam.Handle { nullable: false }], ret: ExportRet.Void }, false)
+    assert !export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Linux, ExportSigPlan { params: [ExportParam.BoolPtr], ret: ExportRet.Void }, false)
+    assert !export_plan_is_trap_free(m, mut memo_p.abi, LlvmTarget.X86_64Linux, ExportSigPlan { params: [ExportParam.StructPtr { def: 6, writable: false, nullable: false, tag: Option.None }], ret: ExportRet.Void }, false)
+
+    // Trapping/unsafe body ops must all retain `setjmp`.
+    let bad_ops: Vec<BirOp> = [
+        BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 0, rhs: 0 },
+        BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.IntDivChecked, lhs: 0, rhs: 0 },
+        BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.ShlChecked, lhs: 0, rhs: 0 },
+        BirOp.Binary { dst: 0, operand_ty: 1, op: BirBinOp.Clmul, lhs: 0, rhs: 0 },
+        BirOp.Unary { dst: 0, ty: 1, op: BirUnaryOp.IntNegChecked, src: 0 },
+        BirOp.LoadPlace { dst: 0, place: checked_arr.clone() },
+        BirOp.LoadPlace { dst: 0, place: deref_place },
+        BirOp.StorePlace { place: checked_arr.clone(), src: 0 },
+        BirOp.CheckBounds { place: BirPlace { root: 1, projections: [] }, index: 0 },
+        BirOp.LoadLe { dst: 0, is_u64: true, src: 2, index: 0, bounds: Bounds.Checked },
+        BirOp.SliceSub { dst: 2, elem_ty: 1, src: 2, start: 0, end: 0, bounds: Bounds.Checked },
+        BirOp.StoreLe { place: BirPlace { root: 0, projections: [] }, width: WordWidth.U64, value: 0, index: 0, bounds: Bounds.Checked },
+        BirOp.LaneGet { dst: 0, ty: 1, src: 0, index: 0, bounds: Bounds.Checked },
+        BirOp.LaneOp { dst: Option.Some(0), ty: 1, kind: LaneOpKind.Load, args: [2, 0], place: Option.None, bounds: Bounds.Checked },
+        BirOp.LaneOp { dst: Option.Some(0), ty: 1, kind: LaneOpKind.Alignr, args: [0, 0, 0], place: Option.None, bounds: Bounds.Checked },
+        BirOp.AtomicLoad { dst: 0, target: AtomTarget.Place { place: checked_arr.clone() }, width: AtomWidth.U64, order: 0 },
+        BirOp.MonotonicNs { dst: 0 },
+        BirOp.VolatileZero { place: BirPlace { root: 1, projections: [] } },
+        BirOp.RtStateGet { dst: 0, slot: 0 },
+        BirOp.RtSliceFromParts { dst: 2, elem_ty: 1, place: BirPlace { root: 1, projections: [] }, data: 0, len: 0 },
+    ]
+    for i in 0..bad_ops.len() {
+        let fb = tf_u64_fn(0, [ir_probe_inst(bad_ops[i].clone())], "tf_bad_$i")
+        let (wb, _) = tf_emit_lib(m, fb, [], LlvmTarget.X86_64Linux, "tf_bad_$i", StepCount.Off, false)?
+        assert wb.contains("setjmp")
+    }
+
+    // Ownership BeginEdit/CommitEdit and Interrupt terminator retain the boundary even when the
+    // op/body is otherwise trap-free.
+    let edit_place = BirPlace { root: 0, projections: [] }
+    let begin_inst = ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 })
+    begin_inst.ownership = Option.Some(OwnershipOp.BeginEdit { dst: 0, access: BirMem.Root { at: edit_place.clone() }, pair: 0 })
+    let f_begin = tf_u64_fn(0, [begin_inst], "tf_begin")
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_begin, LlvmTarget.X86_64Linux, StepCount.Off)
+    let (w_begin, _) = tf_emit_lib(m, f_begin, [], LlvmTarget.X86_64Linux, "tf_begin", StepCount.Off, false)?
+    assert w_begin.contains("setjmp")
+    let commit_inst = ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4 })
+    commit_inst.ownership = Option.Some(OwnershipOp.CommitEdit { pair: 0, access: BirMem.Root { at: edit_place }, src: BirValueUse.Consume { reg: 0 } })
+    let f_commit = tf_u64_fn(0, [commit_inst], "tf_commit")
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_commit, LlvmTarget.X86_64Linux, StepCount.Off)
+    let (w_commit, _) = tf_emit_lib(m, f_commit, [], LlvmTarget.X86_64Linux, "tf_commit", StepCount.Off, false)?
+    assert w_commit.contains("setjmp")
+    let f_intr = tf_u64_fn(0, [], "tf_intr")
+    f_intr.blocks[0].term = BirTerminator.Interrupt { origin: Option.None }
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_intr, LlvmTarget.X86_64Linux, StepCount.Off)
+    let (w_intr, _) = tf_emit_lib(m, f_intr, [], LlvmTarget.X86_64Linux, "tf_intr", StepCount.Off, false)?
+    assert w_intr.contains("setjmp")
+
+    // Trapping callee in `leaves`, unchecked `ByPlace` call arg, unchecked `OwnershipOp`, unknown callee, unresolved nominal local.
+    let (w_ht, _) = tf_emit_lib(m, f_call_h, [UnitLeaf { sym: "@h_trap", function: h_trap }], LlvmTarget.X86_64Linux, "tf_call_ht", StepCount.Off, false)?
+    assert w_ht.contains("setjmp")
+    let f_byplace = tf_u64_fn(0, [ir_probe_inst(BirOp.Call { dst: 0, callee: 4, args: [BirCallArg.ByPlace { place: checked_arr.clone(), convention: ParamConvention.Read }] })], "tf_byplace")
+    let (w_bp, _) = tf_emit_lib(m, f_byplace, [], LlvmTarget.X86_64Linux, "tf_byplace", StepCount.Off, false)?
+    assert w_bp.contains("setjmp")
+    let own_inst = ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2 })
+    own_inst.ownership = Option.Some(OwnershipOp.Read { dst: 0, access: BirMem.Root { at: checked_arr }, loan: 0 })
+    let f_own = tf_u64_fn(0, [own_inst], "tf_own")
+    let (w_own, _) = tf_emit_lib(m, f_own, [], LlvmTarget.X86_64Linux, "tf_own", StepCount.Off, false)?
+    assert w_own.contains("setjmp")
+    let f_unk = tf_u64_fn(0, [ir_probe_inst(BirOp.Call { dst: 0, callee: 7, args: [] })], "tf_unk")
+    let (w_unk, _) = tf_emit_lib(m, f_unk, [], LlvmTarget.X86_64Linux, "tf_unk", StepCount.Off, false)?
+    assert w_unk.contains("setjmp")
+    let f_unres = ir_probe_fn(
+        0, [BirParam { name: "a", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        [BirSlot { id: 0, name: "a", ty: 1, kind: BirSlotKind.ParamValue }, BirSlot { id: 1, name: "u", ty: 10, kind: BirSlotKind.Local }],
+        1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
+    )
+    f_unres.export_name = Option.Some("tf_unres")
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_unres, LlvmTarget.X86_64Linux, StepCount.Off)
+
+    // Self-recursion and mutual recursion must retain `setjmp`.
+    let f_self = tf_u64_fn(0, [ir_probe_inst(BirOp.Call { dst: 0, callee: 0, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "tf_self")
+    let (w_self, _) = tf_emit_lib(m, f_self, [], LlvmTarget.X86_64Linux, "tf_self", StepCount.Off, false)?
+    assert w_self.contains("setjmp")
+    let h_mut = tf_u64_fn(1, [ir_probe_inst(BirOp.Call { dst: 0, callee: 0, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "h_mut")
+    let (w_mut, _) = tf_emit_lib(m, f_call_h, [UnitLeaf { sym: "@h_mut", function: h_mut }], LlvmTarget.X86_64Linux, "tf_mut", StepCount.Off, false)?
+    assert w_mut.contains("setjmp")
+
+    // Trap terminator (`requires`), `fails`, excluded `target_mask`, empty stub, `StepCount.Shared`, internal hook.
+    let f_req = tf_u64_fn(0, [], "tf_req")
+    f_req.blocks[0].term = BirTerminator.Trap { kind: BirTrapKind.RequiresViolation, origin: Option.None }
+    let (w_req, _) = tf_emit_lib(m, f_req, [], LlvmTarget.X86_64Linux, "tf_req", StepCount.Off, false)?
+    assert w_req.contains("setjmp")
+    let f_fails = tf_u64_fn(0, [], "tf_fails")
+    f_fails.fails = Option.Some(m.enums[0].clone())
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_fails, LlvmTarget.X86_64Linux, StepCount.Off)
+    let f_mask = tf_u64_fn(0, [], "tf_mask")
+    f_mask.target_mask = 2u8
+    let (w_mask, _) = tf_emit_lib(m, f_mask, [], LlvmTarget.X86_64Linux, "tf_mask", StepCount.Off, false)?
+    assert w_mask.contains("setjmp")
+    // `llvm_unit` strips `f.counted` into `FnCtx.ownership` before wrapper emission, so a real
+    // non-empty body with `counted: None` still elides `setjmp`, while an empty stub retains it.
+    let f_stripped = f_safe.clone()
+    f_stripped.counted = Option.None
+    let (w_strp, _) = tf_emit_lib(m, f_stripped, [], LlvmTarget.X86_64Linux, "tf_strp", StepCount.Off, false)?
+    assert !w_strp.contains("setjmp") && std.text.count(w_strp, "call void @__blood_trap_guard_reset()") == 1
+    let f_stub = tf_u64_fn(0, [], "tf_stub")
+    f_stub.counted = Option.None
+    f_stub.blocks = []
+    let (w_stub, _) = tf_emit_lib(m, f_stub, [], LlvmTarget.X86_64Linux, "tf_stub", StepCount.Off, false)?
+    assert w_stub.contains("setjmp")
+    let (w_step, _) = tf_emit_lib(m, f_safe, [], LlvmTarget.X86_64Linux, "tf_step", StepCount.Shared, false)?
+    assert w_step.contains("setjmp")
+    let (w_int, _) = tf_emit_lib(m, f_safe, [], LlvmTarget.X86_64Linux, "blood_restore_abnormal_exit", StepCount.Off, false)?
+    assert w_int.contains("setjmp")
+}
+
+priv fn tf_opt_plain_module() -> BirModule {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xD210u64), tlayout(0xD211u64), tlayout(0xD212u64)]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Struct { def: 1u32 },
+        BirTypeNode.Enum { def: 2u32 },
+    ]
+    m.structs = [BirStructDef { def: 1u32, fields: [BirField { name: "x", ty: 1u32 }], field_ranges: [Option.None], repr: BirRepr.C { nopad: false } }]
+    m.struct_order = [1u32]
+    m.enums = [BirEnumDef {
+        def: 2u32,
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 2u32 }], field_ranges: [Option.None] },
+        ],
+        group: [], repr: BirRepr.Default,
+    }]
+    m.enum_order = [2u32]
+    m.names = [BirName { def: 0u32, name: "tf.opt_plain" }]
+    m
+}
+
+priv fn tf_opt_tagged_module() -> BirModule {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xD220u64), tlayout(0xD221u64), tlayout(0xD222u64)]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Bool,
+        BirTypeNode.Enum { def: 1u32 },
+        BirTypeNode.Enum { def: 2u32 },
+    ]
+    m.enums = [
+        BirEnumDef {
+            def: 1u32,
+            variants: [
+                BirVariantDef { name: "Flag", fields: [BirField { name: "flag", ty: 2u32 }], field_ranges: [Option.None] },
+                BirVariantDef { name: "Idle", fields: [], field_ranges: [] },
+            ],
+            group: [], repr: BirRepr.Tag { tag: BirScalar.U8 },
+        },
+        BirEnumDef {
+            def: 2u32,
+            variants: [
+                BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 3u32 }], field_ranges: [Option.None] },
+            ],
+            group: [], repr: BirRepr.Default,
+        },
+    ]
+    m.enum_order = [1u32, 2u32]
+    m.names = [BirName { def: 0u32, name: "tf.opt_tagged" }]
+    m
+}
+
+priv fn tf_sret_module() -> BirModule {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0xD230u64), tlayout(0xD231u64)]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Struct { def: 1u32 },
+    ]
+    m.structs = [BirStructDef {
+        def: 1u32,
+        fields: [
+            BirField { name: "x", ty: 1u32 },
+            BirField { name: "y", ty: 1u32 },
+            BirField { name: "z", ty: 1u32 },
+        ],
+        field_ranges: [Option.None, Option.None, Option.None],
+        repr: BirRepr.C { nopad: false },
+    }]
+    m.struct_order = [1u32]
+    m.names = [BirName { def: 0u32, name: "tf.sret" }]
+    m
+}
+
+test "@export nullable StructPtr and in-memory sret StructVal verify under clang" {
+    // Plain nullable StructPtr: trap-free wrapper injects the Some/None branch without setjmp.
+    let m_plain = tf_opt_plain_module()
+    let f_plain = ir_probe_fn(
+        0u32,
+        [BirParam { name: "p", slot: 0u32, ty: 3u32, convention: ParamConvention.Read }],
+        [BirSlot { id: 0u32, name: "p", ty: 3u32, kind: BirSlotKind.ParamBorrow }],
+        1u32, [1u32], [ir_probe_const(0u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7u64 })], 0u32,
+    )
+    f_plain.export_name = Option.Some("tf_opt_plain")
+    m_plain.functions = [BirFunctionEntry { def: 0u32, function: f_plain.clone() }]
+    let plan_plain = classify_export_signature(m_plain, f_plain, "tf_opt_plain")?
+    assert plan_plain.params[0] is ExportParam.StructPtr { def: 1u32, writable: false, nullable: true, tag: Option.None }
+    let (w_plain, ir_plain) = tf_wrap_ir_at(m_plain, f_plain, LlvmTarget.X86_64Linux, "tf_opt_plain", RtMode.Library, StepCount.Off, [], false)?
+    assert w_plain.contains("%pn0 = icmp eq ptr %p0, null")
+    assert w_plain.contains("br i1 %pn0, label %pdone0, label %psome0\npsome0:\n")
+    assert w_plain.contains("pdone0:\n")
+    assert !w_plain.contains("setjmp") && !w_plain.contains("@__blood_export_jmp")
+    assert w_plain.contains("call void @__blood_trap_guard_reset()")
+    assert w_plain.contains("@impl_tf_opt_plain(")
+
+    // Tagged nullable StructPtr (payload-bearing tagged enum): tag checks keep setjmp.
+    let m_tag = tf_opt_tagged_module()
+    let f_tag = ir_probe_fn(
+        0u32,
+        [BirParam { name: "p", slot: 0u32, ty: 4u32, convention: ParamConvention.Read }],
+        [BirSlot { id: 0u32, name: "p", ty: 4u32, kind: BirSlotKind.ParamBorrow }],
+        1u32, [1u32], [ir_probe_const(0u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7u64 })], 0u32,
+    )
+    f_tag.export_name = Option.Some("tf_opt_tagged")
+    m_tag.functions = [BirFunctionEntry { def: 0u32, function: f_tag.clone() }]
+    let plan_tag = classify_export_signature(m_tag, f_tag, "tf_opt_tagged")?
+    assert plan_tag.params[0] is ExportParam.StructPtr { def: 1u32, writable: false, nullable: true, tag: Option.Some(_) }
+    let (w_tag, ir_tag) = tf_wrap_ir_at(m_tag, f_tag, LlvmTarget.X86_64Linux, "tf_opt_tagged", RtMode.Library, StepCount.Off, [], false)?
+    assert w_tag.contains("br i1 %pn0, label %pdone0, label %psome0\npsome0:\n")
+    assert w_tag.contains("setjmp") && w_tag.contains("@__blood_export_jmp") && w_tag.contains("trap_exit:")
+    assert w_tag.contains("call void @__blood_trap_assertion_failed(")
+
+    // In-memory sret StructVal (>16 B): void wrapper with sret pointer, trap-free leaf.
+    let m_sret = tf_sret_module()
+    let f_sret = ir_probe_fn(
+        0u32, [], [], 2u32, [1u32, 1u32, 1u32, 2u32],
+        [
+            ir_probe_const(0u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7u64 }),
+            ir_probe_const(1u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 8u64 }),
+            ir_probe_const(2u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 9u64 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3u32, struct_hash: 1u32, fields: [0u32, 1u32, 2u32] }),
+        ],
+        3u32,
+    )
+    f_sret.export_name = Option.Some("tf_sret")
+    m_sret.functions = [BirFunctionEntry { def: 0u32, function: f_sret.clone() }]
+    let plan_sret = classify_export_signature(m_sret, f_sret, "tf_sret")?
+    assert plan_sret.ret is ExportRet.StructVal { def: 1u32 }
+    let (w_sret, ir_sret) = tf_wrap_ir_at(m_sret, f_sret, LlvmTarget.X86_64Linux, "tf_sret", RtMode.Library, StepCount.Off, [], false)?
+    let sret_brace = w_sret.find(" {\nentry:\n")?
+    let sret_header = w_sret[0..sret_brace]
+    let sret_body = w_sret[sret_brace..w_sret.len()]
+    assert sret_header.contains("void @tf_sret(") && sret_header.contains(" sret(") && sret_header.contains("%sret")
+    assert sret_body.contains("call fastcc void @impl_tf_sret(") && sret_body.contains(" sret(") && sret_body.contains("%sret")
+    assert ir_sret.contains("declare fastcc void @impl_tf_sret(ptr noalias nonnull sret(")
+    assert !w_sret.contains("setjmp") && !w_sret.contains("@__blood_export_jmp")
+    assert w_sret.contains("call void @__blood_trap_guard_reset()")
+
+    // caller_site: wrapper passes the impl blame pointer and -1 site, retaining setjmp.
+    let m_cs = unit_empty_module()
+    m_cs.refs = [tcallee(0xD240u64)]
+    m_cs.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64)]
+    m_cs.names = [BirName { def: 0u32, name: "tf.cs" }]
+    let f_cs = ir_probe_fn(0u32, [], [], 1u32, [1u32], [ir_probe_const(0u32, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7u64 })], 0u32)
+    f_cs.export_name = Option.Some("tf_cs")
+    m_cs.functions = [BirFunctionEntry { def: 0u32, function: f_cs.clone() }]
+    let (w_cs, ir_cs) = tf_wrap_ir_at(m_cs, f_cs, LlvmTarget.X86_64Linux, "tf_cs", RtMode.Library, StepCount.Off, [], true)?
+    assert w_cs.contains("i32 -1") && w_cs.contains("setjmp") && w_cs.contains("@__blood_export_jmp")
+
+    if std.os.linux() {
+        provide { std.os.Libc } {
+            let cc = ir_judge_cc(); assert cc != ""
+            ir_judge(cc, "tf_opt_plain", ir_plain)?
+            ir_judge(cc, "tf_opt_tagged", ir_tag)?
+            ir_judge(cc, "tf_sret", ir_sret)?
+            ir_judge(cc, "tf_cs", ir_cs)?
+        }
+    }
+}
+
+test "export trap-free leaf call cutoffs match pure-leaf edge depth and node budget" {
+    let m16 = tf_depth_module(16u64)
+    let f16 = m16.functions[0].function.clone()
+    let memo16 = emit_memo(m16)
+    assert export_is_trap_free_leaf(m16, mut memo16.abi, [], f16, LlvmTarget.X86_64Linux, StepCount.Off)
+    let m17 = tf_depth_module(17u64)
+    let f17 = m17.functions[0].function.clone()
+    let memo17 = emit_memo(m17)
+    assert !export_is_trap_free_leaf(m17, mut memo17.abi, [], f17, LlvmTarget.X86_64Linux, StepCount.Off)
+
+    let fan63 = tf_fanout_module(63u64)
+    let ff63 = fan63.functions[0].function.clone()
+    let memo63 = emit_memo(fan63)
+    assert export_is_trap_free_leaf(fan63, mut memo63.abi, [], ff63, LlvmTarget.X86_64Linux, StepCount.Off)
+    let fan64 = tf_fanout_module(64u64)
+    let ff64 = fan64.functions[0].function.clone()
+    let memo64 = emit_memo(fan64)
+    assert !export_is_trap_free_leaf(fan64, mut memo64.abi, [], ff64, LlvmTarget.X86_64Linux, StepCount.Off)
+}

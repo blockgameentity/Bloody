@@ -1,0 +1,776 @@
+/// Pure-Blood SFZ v1/v2 subset parser, multisample bank, crossfade math, and region matcher
+/// (zero capabilities, zero filesystem I/O, zero FFI).
+///
+/// Operates solely on SFZ text and caller-supplied decoded [[Buffer]]s so host loaders can
+/// stay at the edge (reading and decoding each deduplicated entry of [[SfzDef.sample_paths]] once).
+///
+/// Supports `//` comments, `#define $VAR value` single-pass substitution, `<control>`, `<global>`,
+/// `<master>`, `<group>`, `<region>` cascading inheritance (`global -> master -> group -> region`),
+/// `sample=` / `default_path=` values containing spaces, backslash-to-slash normalization, strict
+/// path-traversal rejection (`..`, absolute paths, drive prefixes, NUL bytes), MIDI note names
+/// (`c4 = 60`, `f#3 = 54`, `bb2 = 46`), and unknown-opcode skipping. `#include` directives are
+/// ignored because this module performs no filesystem I/O; inline them on the host if needed.
+namespace audio
+
+priv const SFZ_SEQ_SLOTS: u64 = 1024u64
+priv const SFZ_SEQ_MASK: u64 = 1023u64
+priv const SFZ_MAX_DEFINES: u64 = 512u64
+priv const SFZ_MAX_DEFINE_VAL_BYTES: u64 = 4_096u64
+priv const SFZ_MAX_EXPANDED_BYTES: u64 = 16_777_216u64
+priv const SFZ_MAX_PATH_BYTES: u64 = 4_096u64
+
+/// Playback loop policy for an SFZ region (`loop_mode`).
+@derive(Eq, Show, Copy)
+pub enum SfzLoopMode { NoLoop, OneShot, LoopContinuous, LoopSustain }
+
+/// Crossfade taper curve (`xf_velcurve` and `xf_cccurve`).
+@derive(Eq, Show, Copy)
+pub enum SfzCurve {
+    /// Constant-power `sin(t * pi / 2)` fade-in / `cos(t * pi / 2)` fade-out (C1-smooth at edges).
+    Power
+    /// Linear amplitude ramp `t` / `1 - t`.
+    Gain
+}
+
+/// How an active voice responds when silenced by a matching `off_by` choke group (`off_mode`).
+@derive(Eq, Show, Copy)
+pub enum SfzOffMode {
+    /// Smooth 5 ms linear fade to silence.
+    Fast
+    /// Normal `ampeg_release` envelope tail.
+    Normal
+}
+
+/// Parsed, inherited parameters for a single `<region>`.
+///
+/// `loop_end` and `end` follow the SFZ v1/v2 inclusive sample-frame convention (last played frame);
+/// values at or past the buffer length clamp during playback. `cutoff <= 0.0` bypasses the filter.
+pub struct SfzRegion {
+    sample_id: u64 = 0u64
+    lokey: u8 = 0u8
+    hikey: u8 = 127u8
+    pitch_keycenter: u8 = 60u8
+    transpose: i32 = 0
+    tune: f32 = 0.0f32
+    pitch_keytrack: f32 = 100.0f32
+    lovel: u8 = 0u8
+    hivel: u8 = 127u8
+    amp_veltrack: f32 = 100.0f32
+    locc1: u8 = 0u8
+    hicc1: u8 = 127u8
+    xf_velcurve: SfzCurve = SfzCurve.Power
+    xf_cccurve: SfzCurve = SfzCurve.Power
+    xfin_lovel: u8 = 0u8
+    xfin_hivel: u8 = 0u8
+    xfout_lovel: u8 = 127u8
+    xfout_hivel: u8 = 127u8
+    xfin_locc1: u8 = 0u8
+    xfin_hicc1: u8 = 0u8
+    xfout_locc1: u8 = 127u8
+    xfout_hicc1: u8 = 127u8
+    lorand: f32 = 0.0f32
+    hirand: f32 = 1.0f32
+    seq_length: u32 = 1u32
+    seq_position: u32 = 1u32
+    loop_mode: SfzLoopMode = SfzLoopMode.NoLoop
+    loop_start: u64 = 0u64
+    loop_end: u64 = 0u64
+    loop_crossfade: f32 = 0.0f32
+    offset: u64 = 0u64
+    end: Option<u64> = .None
+    ampeg_delay: f32 = 0.0f32
+    ampeg_attack: f32 = 0.0f32
+    ampeg_hold: f32 = 0.0f32
+    ampeg_decay: f32 = 0.0f32
+    ampeg_sustain: f32 = 100.0f32
+    ampeg_release: f32 = 0.01f32
+    volume: f32 = 0.0f32
+    pan: f32 = 0.0f32
+    cutoff: f32 = 0.0f32
+    resonance: f32 = 0.0f32
+    group: u32 = 0u32
+    off_by: u32 = 0u32
+    off_mode: SfzOffMode = SfzOffMode.Fast
+}
+
+/// Parsed SFZ instrument definition. Each region's `sample_id` indexes the deduplicated, normalized,
+/// traversal-free `sample_paths`.
+pub struct SfzDef {
+    regions: Vec<SfzRegion>
+    sample_paths: Vec<str>
+    rejected_paths: u64 = 0u64
+}
+
+/// Loaded SFZ bank pairing a parsed [[SfzDef]] with caller-decoded stereo [[Buffer]]s
+/// indexed by `region.sample_id`.
+pub struct SfzBank {
+    def: SfzDef
+    samples: Vec<Buffer>
+}
+
+pub fn SfzBank.new(move def: SfzDef, move samples: Vec<Buffer>) -> SfzBank {
+    SfzBank { def: move def, samples: move samples }
+}
+
+/// Note-on descriptor for [[SfzPlayer.note_on]]. `key`/`vel` are MIDI `0..127`, `pan` is in
+/// `[-1.0, +1.0]` (summed with `region.pan / 100.0`), and `cc1` is `[0.0, 1.0]` (used when
+/// [[SfzPlayer.set_cc1]] has not been called yet).
+@derive(Copy)
+pub struct SfzNote {
+    key: u8 = 60u8
+    vel: u8 = 100u8
+    gain_db: f32 = 0.0f32
+    pan: f32 = 0.0f32
+    cc1: f32 = 1.0f32
+    detune_cents: f32 = 0.0f32
+}
+
+@derive(Copy)
+struct SfzSeqSlot {
+    used: bool = false
+    key: u8 = 0u8
+    group: u32 = 0u32
+    count: u32 = 0u32
+}
+
+/// Fixed-capacity deterministic per-`(key, group)` round-robin counter table (zero heap
+/// allocations after [[SfzSeqCounters.new]]).
+pub struct SfzSeqCounters {
+    slots: Vec<SfzSeqSlot>
+}
+
+pub fn SfzSeqCounters.new() -> SfzSeqCounters {
+    SfzSeqCounters { slots: Vec.filled(SFZ_SEQ_SLOTS, SfzSeqSlot {}) }
+}
+
+@inline
+priv fn sfz_seq_hash(key: u8, group: u32) -> u64 {
+    let k = (key.to_u64() << 32u64) | group.to_u64()
+    let h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    (h ^ (h >> 32u64)) & SFZ_SEQ_MASK
+}
+
+/// Returns the current 0-based trigger count for `(key, group)`.
+pub fn SfzSeqCounters.get(sc: SfzSeqCounters, key: u8, group: u32) -> u32 {
+    if sc.slots.len() == 0u64 { return 0u32 }
+    let mask = sc.slots.len() - 1u64
+    let idx = sfz_seq_hash(key, group) & mask
+    for _ in 0..sc.slots.len() {
+        let s = sc.slots[idx]
+        if !s.used { return 0u32 }
+        if s.key == key && s.group == group { return s.count }
+        idx = (idx + 1u64) & mask
+    }
+    0u32
+}
+
+/// Increments the 0-based trigger count for `(key, group)` with wrapping arithmetic.
+pub fn SfzSeqCounters.bump(mut sc: SfzSeqCounters, key: u8, group: u32) {
+    if sc.slots.len() == 0u64 { return }
+    let mask = sc.slots.len() - 1u64
+    let start = sfz_seq_hash(key, group) & mask
+    let idx = start
+    for _ in 0..sc.slots.len() {
+        let s = sc.slots[idx]
+        if !s.used { sc.slots[idx] = SfzSeqSlot { used: true, key, group, count: 1u32 }; return }
+        if s.key == key && s.group == group {
+            sc.slots[idx].count = s.count.wrapping_add(1u32)
+            return
+        }
+        idx = (idx + 1u64) & mask
+    }
+    sc.slots[start] = SfzSeqSlot { used: true, key, group, count: 1u32 }
+}
+
+@derive(Eq, Copy)
+enum SfzSection { None, Control, Global, Master, Group, Region, Other }
+
+struct SfzScope {
+    reg: SfzRegion = SfzRegion {}
+    sample: str = ""
+    has_sample: bool = false
+    sample_too_long: bool = false
+    disabled: bool = false
+    priv hikey_disabled: bool = false
+}
+
+priv struct SfzPathCache {
+    priv dp: str = ""
+    priv sample: str = ""
+    priv valid: bool = false
+    priv id: Option<u64> = .None
+}
+
+priv fn sfz_scope_clone(s: SfzScope) -> SfzScope {
+    SfzScope {
+        reg: s.reg.clone(),
+        sample: s.sample.clone(),
+        has_sample: s.has_sample,
+        sample_too_long: s.sample_too_long,
+        disabled: s.disabled,
+        hikey_disabled: s.hikey_disabled,
+    }
+}
+
+priv fn sfz_parse_i64(s: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn sfz_parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn sfz_parse_f32(s: str) -> Option<f32> {
+    let v = try { std.num.parse_f32(s)? } catch { std.Malformed { .. } => return .None }
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn sfz_parse_u8_clamped(val: str, lo: i64, hi: i64) -> Option<u8> {
+    let n = sfz_parse_i64(val)?
+    .Some((if n < lo { lo } else if n > hi { hi } else { n }).to_u8())
+}
+
+priv fn sfz_parse_u32_range(val: str, lo: i64) -> Option<u32> {
+    let n = sfz_parse_i64(val)?
+    if n < 0 { return .None }
+    let hi = std.u32.MAX.to_i64()
+    .Some((if n < lo { lo } else if n > hi { hi } else { n }).to_u32())
+}
+
+/// Parses an SFZ MIDI note token: either a decimal integer in `0..=127` or an ASCII note name
+/// using C4 = 60 (`c-1` = 0, `bb2` = 46, `f#3` = 54, `c4` = 60, `g9` = 127).
+pub fn parse_sfz_note(raw: str) -> Option<u8> {
+    let s = raw.trim_view()
+    if s.len() == 0u64 { return .None }
+    let b0 = s.byte(0u64)
+    if std.text.is_ascii_digit(b0) || b0 == '-' || b0 == '+' {
+        let n = sfz_parse_i64(s)?
+        return if n >= 0 && n <= 127 { .Some(n.to_u8()) } else { .None }
+    }
+    let semi: i32 = match std.text.ascii_lower(b0) {
+        'c' => 0, 'd' => 2, 'e' => 4, 'f' => 5, 'g' => 7, 'a' => 9, 'b' => 11
+        _ => return .None
+    }
+    let at: u64 = 1u64
+    if at < s.len() {
+        let acc = s.byte(at)
+        if acc == '#' { semi += 1; at += 1u64 }
+        else if acc == 'b' || acc == 'B' { semi -= 1; at += 1u64 }
+    }
+    if at >= s.len() { return .None }
+    let oct = sfz_parse_i64(s[at..s.len()])?
+    if oct < -2 || oct > 10 { return .None }
+    let midi = (oct + 1) * 12 + semi.to_i64()
+    if midi >= 0 && midi <= 127 { .Some(midi.to_u8()) } else { .None }
+}
+
+priv fn sfz_path_has_bad_prefix(p: str) -> bool {
+    if p.len() == 0u64 { return false }
+    let b0 = p.byte(0u64)
+    if b0 == '/' || b0 == '\\' || b0 == '~' { return true }
+    p.len() >= 2u64 && std.text.is_ascii_alpha(b0) && p.byte(1u64) == ':'
+}
+
+priv fn sfz_push_slashes(mut dst: std.bytes.Bytes, s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let first: u64 = std.bytes.find_byte3(bs, 0u64, n, 0u8, '\\', ':')
+    if first == n {
+        dst.push_bytes(bs)
+        return true
+    }
+    if bs[first] == 0u8 || bs[first] == ':' { return false }
+    if first > 0u64 { dst.push_bytes(bs[0u64..first]) }
+    for i in first..n {
+        let b = bs[i]
+        if b == 0u8 || b == ':' { return false }
+        dst.push_byte(if b == '\\' { '/' } else { b })
+    }
+    true
+}
+
+/// Trims leading and trailing whitespace from `default_path` and `sample`, then concatenates
+/// `default_path` as a literal SFZ prefix directly before `sample` (no `/` inserted). Normalizes
+/// `\` to `/`, removes `.` and duplicate `/`, and returns `.None` if `sample` or the normalized
+/// path is empty, the combined or normalized path starts with `/`, `\`, or `~`, either input
+/// contains a NUL byte or `:` (drive prefix or alternate stream), or any segment is `..`.
+pub fn normalize_sfz_path(default_path: str, sample: str) -> Option<str> {
+    let smp = sample.trim_view()
+    let def_p = default_path.trim_view()
+    if smp.len() == 0 || sfz_path_has_bad_prefix(def_p) { return .None }
+    let combined = std.bytes.Bytes.with_capacity(def_p.len() + smp.len())
+    if def_p.len() > 0 && !sfz_push_slashes(mut combined, def_p) { return .None }
+    if !sfz_push_slashes(mut combined, smp) { return .None }
+    let raw = combined.view_of()
+    if raw.len() == 0 || raw[0] == '/' || raw[0] == '~' { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && raw[i] == '/' { i += 1u64 }
+        let seg = i
+        while i < raw.len() && raw[i] != '/' { i += 1u64 }
+        let slen = i - seg
+        if slen == 0u64 { break }
+        if slen == 1u64 && raw[seg] == '.' { continue }
+        if slen == 2u64 && raw[seg] == '.' && raw[seg + 1u64] == '.' { return .None }
+        if out.len() > 0u64 { out.push_byte('/') }
+        out.push_bytes(raw[seg..i])
+    }
+    if out.len() == 0u64 { return .None }
+    try {
+        let joined = (move out).into_str()?
+        if sfz_path_has_bad_prefix(joined) { .None } else { .Some(move joined) }
+    } catch { std.Malformed { .. } => .None }
+}
+
+priv fn sfz_is_ident_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+priv fn sfz_is_hspace(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn sfz_ident_end(s: str, from: u64) -> u64 {
+    let i = from + 1u64
+    while i < s.len() && sfz_is_ident_char(s.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn sfz_try_define(line: str, mut defines: Map<str, str>) {
+    if defines.len() >= SFZ_MAX_DEFINES || line.len() < 9u64 { return }
+    if !std.bytes.eq_ignore_ascii_case(line, 0u64, 7u64, "#define") || !sfz_is_hspace(line.byte(7u64)) { return }
+    let i: u64 = 7u64
+    while i < line.len() && sfz_is_hspace(line.byte(i)) { i += 1u64 }
+    if i >= line.len() || line.byte(i) != '$' { return }
+    let name_start = i
+    let name_end = sfz_ident_end(line, name_start)
+    if name_end <= name_start + 1u64 { return }
+    i = name_end
+    while i < line.len() && sfz_is_hspace(line.byte(i)) { i += 1u64 }
+    let key = line[name_start..name_end].clone()
+    let val = line[i..line.len()].trim_end()
+    if val.len() > SFZ_MAX_DEFINE_VAL_BYTES { return }
+    defines.insert(move key, move val)
+}
+
+priv fn sfz_expand_line(text: str, from: u64, to: u64, defines: Map<str, str>, max_out: u64, mut out: std.bytes.Bytes) -> bool {
+    let i = from
+    while i < to {
+        if text.byte(i) == '$' && i + 1u64 < to && sfz_is_ident_char(text.byte(i + 1u64)) {
+            let hit = std.num.min(sfz_ident_end(text, i), to)
+            if defines.get_view_str(text[i..hit]) is .Some(repl) {
+                let rlen = repl.len()
+                if rlen > max_out || out.len() > max_out - rlen { return false }
+                out.push_str(repl)
+                i = hit
+                continue
+            }
+        }
+        if out.len() >= max_out { return false }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    true
+}
+
+/// Strips `//` comments, expands `#define $VAR value` in one pass, and drops other `#...` lines.
+priv fn sfz_preprocess(text: str) -> str {
+    let defines: Map<str, str> = Map.new()
+    let bs: [u8] = text
+    let n = bs.len()
+    let max_out: u64 = if n > (SFZ_MAX_EXPANDED_BYTES - 65_536u64) / 4u64 {
+        SFZ_MAX_EXPANDED_BYTES
+    } else {
+        n * 4u64 + 65_536u64
+    }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(n, max_out))
+    let i: u64 = 0u64
+    while i < n {
+        let line_start = i
+        let line_end = std.bytes.find_byte(bs, i, n, '\n')
+        i = if line_end < n { line_end + 1u64 } else { n }
+        if line_end > line_start && bs[line_end - 1u64] == '\r' { line_end -= 1u64 }
+        let code_end = line_end
+        let k = line_start
+        while k + 1u64 < line_end {
+            k = std.bytes.find_byte(bs, k, line_end - 1u64, '/')
+            if k + 1u64 >= line_end { break }
+            if bs[k + 1u64] == '/' { code_end = k; break }
+            k += 1u64
+        }
+        let s = line_start
+        while s < code_end && sfz_is_hspace(bs[s]) { s += 1u64 }
+        if s >= code_end { continue }
+        if bs[s] == '#' { sfz_try_define(text[s..code_end], mut defines); continue }
+        let line_out_start = out.len()
+        if defines.len() == 0u64 {
+            let chunk = code_end - s
+            if chunk > max_out || out.len() > max_out - chunk { out.truncate(line_out_start); break }
+            out.push_str_range(text, s, chunk)
+        } else {
+            if !sfz_expand_line(text, s, code_end, defines, max_out, mut out) { out.truncate(line_out_start); break }
+        }
+        if out.len() >= max_out { out.truncate(line_out_start); break }
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Whether `src[at..]` begins a lowercase `opcode=` boundary (length >= 2, avoiding `A=440Hz`).
+priv fn sfz_starts_opcode_boundary(src: str, at: u64, line_end: u64) -> bool {
+    if at >= line_end || !std.text.is_ascii_lower(src.byte(at)) { return false }
+    let j = at + 1u64
+    while j < line_end {
+        let b = src.byte(j)
+        if b == '=' { return j - at >= 2u64 }
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '_' { return false }
+        j += 1u64
+    }
+    false
+}
+
+/// Scans `sample=` or `default_path=`, preserving spaces until EOL, `<header>`, or `opcode=`.
+priv fn sfz_scan_path_value(src: str, from: u64) -> u64 {
+    let n = src.len()
+    let line_end = from
+    while line_end < n && src.byte(line_end) != '\n' && src.byte(line_end) != '\r' && src.byte(line_end) != '<' {
+        line_end += 1u64
+    }
+    let j = from
+    while j < line_end {
+        if j > from && sfz_is_hspace(src.byte(j - 1u64)) && sfz_starts_opcode_boundary(src, j, line_end) {
+            return j
+        }
+        j += 1u64
+    }
+    line_end
+}
+
+priv fn sfz_parse_curve(val: str) -> Option<SfzCurve> {
+    if std.text.eq_ignore_ascii_case(val, "power") { .Some(SfzCurve.Power) }
+    else if std.text.eq_ignore_ascii_case(val, "gain") { .Some(SfzCurve.Gain) }
+    else { .None }
+}
+
+priv fn sfz_parse_loop_mode(val: str) -> Option<SfzLoopMode> {
+    if std.text.eq_ignore_ascii_case(val, "no_loop") { .Some(SfzLoopMode.NoLoop) }
+    else if std.text.eq_ignore_ascii_case(val, "one_shot") { .Some(SfzLoopMode.OneShot) }
+    else if std.text.eq_ignore_ascii_case(val, "loop_continuous") { .Some(SfzLoopMode.LoopContinuous) }
+    else if std.text.eq_ignore_ascii_case(val, "loop_sustain") { .Some(SfzLoopMode.LoopSustain) }
+    else { .None }
+}
+
+priv fn sfz_lower_range(s: str, from: u64, to: u64) -> str {
+    let bs: [u8] = s
+    let has_upper = false
+    for k in from..to {
+        let c = bs[k]
+        if c >= 'A' && c <= 'Z' { has_upper = true; break }
+    }
+    if !has_upper { return s[from..to].clone() }
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    for k in from..to { b.push_byte(std.text.ascii_lower(bs[k])) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn sfz_nonneg(val: str) -> Option<f32> {
+    let v = sfz_parse_f32(val)?
+    .Some(if v > 0.0f32 { v } else { 0.0f32 })
+}
+
+priv fn sfz_apply_opcode(mut s: SfzScope, key: str, val: str) {
+    match key {
+        "key" => if parse_sfz_note(val) is .Some(n) {
+            s.reg.lokey = n; s.reg.hikey = n; s.reg.pitch_keycenter = n; s.hikey_disabled = false
+        } else if sfz_parse_i64(val) == .Some(-1) {
+            s.reg.lokey = 0u8; s.hikey_disabled = true
+        },
+        "end" => if sfz_parse_i64(val) is .Some(n) {
+            if n < 0 { s.disabled = true } else { s.disabled = false; s.reg.end = .Some(n.to_u64()) }
+        },
+        "pan" => if sfz_parse_f32(val) is .Some(v) { s.reg.pan = clamp_f32(v, -100.0f32, 100.0f32) },
+        "tune" => if sfz_parse_f32(val) is .Some(v) { s.reg.tune = clamp_f32(v, -4800.0f32, 4800.0f32) },
+        "lokey" => if parse_sfz_note(val) is .Some(n) { s.reg.lokey = n }
+            else if sfz_parse_i64(val) == .Some(-1) { s.reg.lokey = 0u8 },
+        "hikey" => if parse_sfz_note(val) is .Some(n) { s.reg.hikey = n; s.hikey_disabled = false }
+            else if sfz_parse_i64(val) == .Some(-1) { s.hikey_disabled = true },
+        "lovel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.lovel = n },
+        "hivel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.hivel = n },
+        "locc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.locc1 = n },
+        "hicc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.hicc1 = n },
+        "group" => if sfz_parse_u32_range(val, 0) is .Some(n) { s.reg.group = n },
+        "sample" => {
+            let t = val.trim_end()
+            if t.len() > SFZ_MAX_PATH_BYTES {
+                s.has_sample = true; s.sample_too_long = true; s.sample = ""
+            } else {
+                s.has_sample = t.len() > 0u64; s.sample_too_long = false; s.sample = move t
+            }
+        },
+        "lorand" => if sfz_parse_f32(val) is .Some(v) { s.reg.lorand = clamp_f32(v, 0.0f32, 1.0f32) },
+        "hirand" => if sfz_parse_f32(val) is .Some(v) { s.reg.hirand = clamp_f32(v, 0.0f32, 1.0f32) },
+        "offset" => if sfz_parse_u64(val) is .Some(n) { s.reg.offset = n },
+        "volume" => if sfz_parse_f32(val) is .Some(v) { s.reg.volume = clamp_f32(v, -144.0f32, 48.0f32) },
+        "cutoff" => if sfz_nonneg(val) is .Some(v) { s.reg.cutoff = v },
+        "off_by" => if sfz_parse_u32_range(val, 0) is .Some(n) { s.reg.off_by = n },
+        "loop_end" | "loopend" => if sfz_parse_u64(val) is .Some(n) { s.reg.loop_end = n },
+        "off_mode" => {
+            if std.text.eq_ignore_ascii_case(val, "fast") { s.reg.off_mode = SfzOffMode.Fast }
+            else if std.text.eq_ignore_ascii_case(val, "normal") { s.reg.off_mode = SfzOffMode.Normal }
+        },
+        "transpose" => if sfz_parse_i64(val) is .Some(n) { s.reg.transpose = (if n < -127 { -127 } else if n > 127 { 127 } else { n }).to_i32() },
+        "loop_mode" | "loopmode" => if sfz_parse_loop_mode(val) is .Some(m) { s.reg.loop_mode = m },
+        "resonance" => if sfz_parse_f32(val) is .Some(v) { s.reg.resonance = clamp_f32(v, 0.0f32, 40.0f32) },
+        "xf_cccurve" => if sfz_parse_curve(val) is .Some(c) { s.reg.xf_cccurve = c },
+        "xfin_lovel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfin_lovel = n },
+        "xfin_hivel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfin_hivel = n },
+        "xfin_locc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfin_locc1 = n },
+        "xfin_hicc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfin_hicc1 = n },
+        "seq_length" => if sfz_parse_u32_range(val, 1) is .Some(n) { s.reg.seq_length = n },
+        "loop_start" | "loopstart" => if sfz_parse_u64(val) is .Some(n) { s.reg.loop_start = n },
+        "ampeg_hold" => if sfz_nonneg(val) is .Some(v) { s.reg.ampeg_hold = v },
+        "xf_velcurve" => if sfz_parse_curve(val) is .Some(c) { s.reg.xf_velcurve = c },
+        "xfout_lovel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfout_lovel = n },
+        "xfout_hivel" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfout_hivel = n },
+        "xfout_locc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfout_locc1 = n },
+        "xfout_hicc1" => if sfz_parse_u8_clamped(val, 0, 127) is .Some(n) { s.reg.xfout_hicc1 = n },
+        "ampeg_delay" => if sfz_nonneg(val) is .Some(v) { s.reg.ampeg_delay = v },
+        "ampeg_decay" => if sfz_nonneg(val) is .Some(v) { s.reg.ampeg_decay = v },
+        "amp_veltrack" => if sfz_parse_f32(val) is .Some(v) { s.reg.amp_veltrack = clamp_f32(v, -100.0f32, 100.0f32) },
+        "seq_position" => if sfz_parse_u32_range(val, 1) is .Some(n) { s.reg.seq_position = n },
+        "ampeg_attack" => if sfz_nonneg(val) is .Some(v) { s.reg.ampeg_attack = v },
+        "ampeg_sustain" => if sfz_parse_f32(val) is .Some(v) { s.reg.ampeg_sustain = clamp_f32(v, 0.0f32, 100.0f32) },
+        "ampeg_release" => if sfz_nonneg(val) is .Some(v) { s.reg.ampeg_release = v },
+        "pitch_keytrack" => if sfz_parse_f32(val) is .Some(v) { s.reg.pitch_keytrack = clamp_f32(v, -1200.0f32, 1200.0f32) },
+        "loop_crossfade" => if sfz_nonneg(val) is .Some(v) { s.reg.loop_crossfade = v },
+        "pitch_keycenter" => if parse_sfz_note(val) is .Some(n) { s.reg.pitch_keycenter = n },
+        _ => (),
+    }
+}
+
+priv fn sfz_flush_region(
+    cur: SfzScope,
+    default_path: str,
+    default_path_too_long: bool,
+    mut cache: SfzPathCache,
+    mut path_index: Map<str, u64>,
+    mut sample_paths: Vec<str>,
+    mut regions: Vec<SfzRegion>,
+    mut rejected: u64,
+) {
+    if !cur.has_sample || cur.disabled || cur.hikey_disabled { return }
+    if default_path_too_long || cur.sample_too_long {
+        rejected += 1u64
+        return
+    }
+    let id_opt: Option<u64> = if cache.valid && cache.dp == default_path && cache.sample == cur.sample {
+        cache.id
+    } else {
+        let resolved: Option<u64> = if normalize_sfz_path(default_path, cur.sample) is .Some(norm) {
+            if path_index.get_cloned_str(norm) is .Some(existing) {
+                .Some(existing)
+            } else {
+                let next_id = sample_paths.len()
+                let key_copy = norm.clone()
+                path_index.insert(move key_copy, next_id)
+                sample_paths.push(move norm)
+                .Some(next_id)
+            }
+        } else {
+            .None
+        }
+        cache.dp = default_path.clone()
+        cache.sample = cur.sample.clone()
+        cache.id = resolved
+        cache.valid = true
+        resolved
+    }
+    if id_opt is .Some(id) {
+        let reg = cur.reg.clone()
+        reg.sample_id = id
+        regions.push(move reg)
+    } else {
+        rejected += 1u64
+    }
+}
+
+/// Parses an SFZ v1/v2 document into an [[SfzDef]] with resolved, deduplicated sample paths.
+/// Unknown opcodes, unsupported headers, and malformed numeric values are skipped cleanly.
+pub fn parse_sfz(text: str) -> SfzDef {
+    let src = sfz_preprocess(text)
+    let n = src.len()
+    let default_path: str = ""
+    let default_path_too_long: bool = false
+    let section = SfzSection.None
+    let global_s = SfzScope {}
+    let master_s = SfzScope {}
+    let group_s = SfzScope {}
+    let cur_s = SfzScope {}
+    let master_dirty: bool = false
+    let group_dirty: bool = false
+    let path_cache = SfzPathCache {}
+    let path_index: Map<str, u64> = Map.new()
+    let sample_paths: Vec<str> = []
+    let regions: Vec<SfzRegion> = []
+    let rejected: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.is_ascii_space(src.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        if src.byte(i) == '<' {
+            let close = i + 1u64
+            while close < n && src.byte(close) != '>' && src.byte(close) != '\n' { close += 1u64 }
+            if close < n && src.byte(close) == '>' {
+                if section is .Region {
+                    sfz_flush_region(cur_s, default_path, default_path_too_long, mut path_cache, mut path_index, mut sample_paths, mut regions, mut rejected)
+                }
+                let hdr = src[(i + 1u64)..close].trim_view()
+                if std.text.eq_ignore_ascii_case(hdr, "control") { section = SfzSection.Control }
+                else if std.text.eq_ignore_ascii_case(hdr, "global") {
+                    global_s = SfzScope {}; master_dirty = true; group_dirty = true
+                    section = SfzSection.Global
+                } else if std.text.eq_ignore_ascii_case(hdr, "master") {
+                    master_s = sfz_scope_clone(global_s); master_dirty = false; group_dirty = true
+                    section = SfzSection.Master
+                } else if std.text.eq_ignore_ascii_case(hdr, "group") {
+                    if master_dirty { master_s = sfz_scope_clone(global_s); master_dirty = false }
+                    group_s = sfz_scope_clone(master_s); group_dirty = false
+                    section = SfzSection.Group
+                } else if std.text.eq_ignore_ascii_case(hdr, "region") {
+                    if group_dirty {
+                        if master_dirty { master_s = sfz_scope_clone(global_s); master_dirty = false }
+                        group_s = sfz_scope_clone(master_s); group_dirty = false
+                    }
+                    cur_s = sfz_scope_clone(group_s); section = SfzSection.Region
+                } else { section = SfzSection.Other }
+                i = close + 1u64
+                continue
+            }
+            i = close; continue
+        }
+        let key_start = i
+        while i < n && src.byte(i) != '=' && src.byte(i) != '<' && !std.text.is_ascii_space(src.byte(i)) { i += 1u64 }
+        if i >= n || src.byte(i) != '=' { continue }
+        let key = sfz_lower_range(src, key_start, i)
+        let val_start = i + 1u64
+        let val_end = if key == "sample" || key == "default_path" {
+            sfz_scan_path_value(src, val_start)
+        } else {
+            let j = val_start
+            while j < n && src.byte(j) != '<' && !std.text.is_ascii_space(src.byte(j)) { j += 1u64 }
+            j
+        }
+        let val = src[val_start..val_end]
+        i = val_end
+        match section {
+            .Control => {
+                if key == "default_path" {
+                    let t = val.trim_end()
+                    if t.len() > SFZ_MAX_PATH_BYTES {
+                        default_path = ""; default_path_too_long = true
+                    } else {
+                        default_path = move t; default_path_too_long = false
+                    }
+                }
+            }
+            .Global => { sfz_apply_opcode(mut global_s, key, val); master_dirty = true; group_dirty = true }
+            .Master => { sfz_apply_opcode(mut master_s, key, val); group_dirty = true }
+            .Group => sfz_apply_opcode(mut group_s, key, val)
+            .Region => sfz_apply_opcode(mut cur_s, key, val)
+            .None | .Other => {}
+        }
+    }
+    if section is .Region {
+        sfz_flush_region(cur_s, default_path, default_path_too_long, mut path_cache, mut path_index, mut sample_paths, mut regions, mut rejected)
+    }
+    SfzDef { regions: move regions, sample_paths: move sample_paths, rejected_paths: rejected }
+}
+
+@inline
+priv fn sfz_curve_eval(t: f32, curve: SfzCurve) -> f32 {
+    match curve { .Power => fast_sin01(t * 0.25f32), .Gain => t }
+}
+
+/// Evaluates an SFZ fade-in/fade-out window at `x` in `[0.0, 127.0]`.
+@inline
+pub fn sfz_xfade_gain(x: f32, in_lo: u8, in_hi: u8, out_lo: u8, out_hi: u8, curve: SfzCurve) -> f32 {
+    let ilo = in_lo.to_f32()
+    let ihi = in_hi.to_f32()
+    let g_in = if in_lo >= in_hi { if x < ilo { 0.0f32 } else { 1.0f32 } }
+        else if x <= ilo { 0.0f32 }
+        else if x >= ihi { 1.0f32 }
+        else { sfz_curve_eval((x - ilo) / (ihi - ilo), curve) }
+    let olo = out_lo.to_f32()
+    let ohi = out_hi.to_f32()
+    let g_out = if out_lo >= out_hi { if x > ohi { 0.0f32 } else { 1.0f32 } }
+        else if x <= olo { 1.0f32 }
+        else if x >= ohi { 0.0f32 }
+        else { sfz_curve_eval((ohi - x) / (ohi - olo), curve) }
+    g_in * g_out
+}
+
+/// Velocity crossfade weight for `reg` at MIDI velocity `vel` (`0..127`).
+@inline
+pub fn SfzRegion.vel_xfade(reg: SfzRegion, vel: u8) -> f32 {
+    sfz_xfade_gain(vel.to_f32(), reg.xfin_lovel, reg.xfin_hivel, reg.xfout_lovel, reg.xfout_hivel, reg.xf_velcurve)
+}
+
+/// CC1 crossfade weight for `reg` at normalized `cc1` (`[0.0, 1.0]`).
+@inline
+pub fn SfzRegion.cc1_xfade(reg: SfzRegion, cc1: f32) -> f32 {
+    sfz_xfade_gain(clamp_f32(cc1, 0.0f32, 1.0f32) * 127.0f32, reg.xfin_locc1, reg.xfin_hicc1, reg.xfout_locc1, reg.xfout_hicc1, reg.xf_cccurve)
+}
+
+/// Whether `reg` configures any non-trivial CC1 crossfade ramp.
+@inline
+pub fn SfzRegion.has_cc1_xfade(reg: SfzRegion) -> bool {
+    reg.xfin_locc1 > 0u8 || reg.xfin_hicc1 > 0u8 || reg.xfout_locc1 < 127u8 || reg.xfout_hicc1 < 127u8
+}
+
+/// SFZ velocity amplitude tracking gain (squared MIDI curve) for `vel` in `0..127`.
+@inline
+pub fn SfzRegion.vel_gain(reg: SfzRegion, vel: u8) -> f32 {
+    let v = (if vel > 127u8 { 127u8 } else { vel }).to_f32() / 127.0f32
+    let vt = clamp_f32(reg.amp_veltrack, -100.0f32, 100.0f32) * 0.01f32
+    if vt >= 0.0f32 { (1.0f32 - vt) + vt * v * v }
+    else { let avt = -vt; let iv = 1.0f32 - v; (1.0f32 - avt) + avt * iv * iv }
+}
+
+/// Whether `reg` passes the key, velocity, `locc1..hicc1`, and `lorand..hirand` gates.
+@inline
+pub fn SfzRegion.matches_gate(reg: SfzRegion, key: u8, vel: u8, cc1: f32, rand_val: f32) -> bool {
+    if key < reg.lokey || key > reg.hikey || vel < reg.lovel || vel > reg.hivel { return false }
+    let cc_m = std.f32.floor(clamp_f32(cc1, 0.0f32, 1.0f32) * 127.0f32 + 0.5f32).to_u8()
+    if cc_m < reg.locc1 || cc_m > reg.hicc1 { return false }
+    let r = clamp_f32(rand_val, 0.0f32, 1.0f32)
+    r >= reg.lorand && (r < reg.hirand || (reg.hirand >= 1.0f32 && r <= 1.0f32))
+}
+
+/// Whether `reg` passes all trigger gates including `seq_length` / `seq_position`.
+@inline
+pub fn SfzRegion.matches(reg: SfzRegion, key: u8, vel: u8, cc1: f32, rand_val: f32, seq_counter: u32) -> bool {
+    if !reg.matches_gate(key, vel, cc1, rand_val) { return false }
+    if reg.seq_length <= 1u32 { return reg.seq_position <= 1u32 }
+    (seq_counter % reg.seq_length) + 1u32 == reg.seq_position
+}
+
+/// Checks `reg`'s round-robin position, probing `seq_counters` only when `seq_length > 1`.
+@inline
+priv fn sfz_seq_matches(reg: SfzRegion, key: u8, seq_counters: SfzSeqCounters) -> bool {
+    if reg.seq_length <= 1u32 { return reg.seq_position <= 1u32 }
+    (seq_counters.get(key, reg.group) % reg.seq_length) + 1u32 == reg.seq_position
+}
+
+/// Returns the indices of all regions in `def` matching `(key, vel, cc1, rand_val, seq_counters)`.
+pub fn SfzDef.match_regions(
+    def: SfzDef,
+    key: u8,
+    vel: u8,
+    cc1: f32,
+    rand_val: f32,
+    seq_counters: SfzSeqCounters,
+) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..def.regions.len() {
+        let reg = def.regions[i]
+        if reg.matches_gate(key, vel, cc1, rand_val) && sfz_seq_matches(reg, key, seq_counters) { hits.push(i) }
+    }
+    hits
+}

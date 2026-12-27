@@ -1,0 +1,926 @@
+/// Capability reply parsers and appliers: canonical XTVERSION, DECRPM, XTGETTCAP, OSC 99/1337/7501,
+/// CSI (DA1, XTSMGRAPHICS, Kitty keyboard flags, CPR), and strict Kitty graphics APC reply parsing.
+namespace terminal
+
+/// Status carried by a validated Kitty graphics APC reply (`OK` vs structured error).
+@derive(std.Eq, std.Show, Copy)
+pub enum KittyApcReply.Status { Ok, Error }
+
+/// Parsed Kitty graphics APC reply (`ESC _ G <control> ; <status> ESC \`).
+@derive(std.Eq, std.Show, Copy)
+pub struct KittyApcReply {
+    pub image_id: u32,
+    pub placement_id: Option<u32> = .None,
+    pub image_number: Option<u32> = .None,
+    pub status: KittyApcReply.Status,
+}
+
+/// Maximum byte length retained for `Caps.term_name` and `Caps.term_version` (UTF-8 boundary safe).
+priv const CAP_MAX_TERM_NAME: u64 = 64
+priv const CAP_MAX_TERM_VERSION: u64 = 64
+
+/// Probe image ID sent by `write_caps_probe_extended` for Kitty graphics detection.
+priv const KITTY_GRAPHICS_PROBE_ID: u32 = 31337
+
+/// Maximum Kitty graphics APC reply frame size accepted by `parse_kitty_apc_reply`.
+priv const KITTY_APC_MAX_LEN: u64 = 4096
+
+/// Query ID used for OSC 99 desktop notification capability probes and replies.
+priv const CAP_NOTIFY_QUERY_ID: str = "opentui-notifications"
+
+@derive(Copy)
+priv struct CapChange {
+    priv any: bool = false,
+    priv visible: bool = false,
+}
+
+@derive(Copy)
+priv struct CapXtversionParsed {
+    priv kind: Kind,
+    priv name_end: u64,
+    priv ver_start: u64,
+    priv ver_end: u64,
+    priv major: u16,
+    priv minor: u16,
+    priv patch: u16,
+}
+
+/// Whether `bytes` is valid UTF-8 free of terminal hazards (C0, DEL, C1, line/paragraph
+/// separators, and BiDi controls) using `pkg/terminal/sanitize.blood`.
+priv fn cap_is_clean_text(bytes: [u8]) -> bool {
+    let at = tsan_skip_ascii(bytes, 0)
+    while at < bytes.len() {
+        let (cp, step, ok) = tsan_decode(bytes, at)
+        if !ok || is_term_hazard(cp) { return false }
+        at = tsan_skip_ascii(bytes, at + step)
+    }
+    true
+}
+
+priv fn cap_is_hex_bytes(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    for c in b {
+        if !std.text.is_ascii_hexdigit(c) { return false }
+    }
+    true
+}
+
+/// Parses an all-digit ASCII decimal slice into a `u32`, rejecting empty input, signs,
+/// non-digits, and values exceeding `std.u32.MAX`.
+priv fn cap_parse_dec_u32_strict(bytes: [u8]) -> Option<u32> {
+    let at: u64 = 0
+    let val = std.bytes.parse_u64(bytes, 10, mut at) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if at != bytes.len() || val > std.u32.MAX.to_u64() { return .None }
+    .Some(val.to_u32())
+}
+
+/// Parses an all-digit ASCII decimal slice into a `u32`, saturating at `std.u32.MAX` for monotonic version checks.
+priv fn cap_parse_dec_u32_sat(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0 { return .None }
+    let value: u64 = 0
+    let max_u32 = std.u32.MAX.to_u64()
+    for b in bytes {
+        if !std.text.is_ascii_digit(b) { return .None }
+        if value < max_u32 {
+            let digit = (b - '0').to_u64()
+            if value > (max_u32 - digit) / 10 {
+                value = max_u32
+            } else {
+                value = value * 10 + digit
+            }
+        }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn cap_semantic_version_at_least(vb: [u8], req_maj: u32, req_min: u32) -> bool {
+    let dash = std.bytes.find_byte_opt(vb, '-')
+    let core: [u8] = match dash {
+        .Some(d) => vb[0..d],
+        .None => vb,
+    }
+    let fields: [[u8]; 3] = [b"", b"", b""]
+    let count: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= core.len() {
+        if i == core.len() || core[i] == '.' {
+            if count >= 3 { return false }
+            fields[count] = core[start..i]
+            count += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if count != 3 { return false }
+    let .Some(major) = cap_parse_dec_u32_sat(fields[0]) else { return false }
+    let .Some(minor) = cap_parse_dec_u32_sat(fields[1]) else { return false }
+    let .Some(patch) = cap_parse_dec_u32_sat(fields[2]) else { return false }
+    if major > req_maj || (major == req_maj && minor > req_min) { return true }
+    if major != req_maj || minor != req_min { return false }
+    if patch > 0 { return true }
+    let .Some(d_at) = dash else { return true }
+    let suffix = vb[d_at + 1..vb.len()]
+    let parts: [[u8]; 3] = [b"", b"", b""]
+    let pc: u64 = 0
+    let ps: u64 = 0
+    let j: u64 = 0
+    while j <= suffix.len() {
+        if j == suffix.len() || suffix[j] == '-' {
+            if pc >= 3 { return false }
+            parts[pc] = suffix[ps..j]
+            pc += 1
+            ps = j + 1
+        }
+        j += 1
+    }
+    if pc != 2 { return false }
+    let commits = parts[0]
+    let revision = parts[1]
+    if commits.len() == 0 || revision.len() < 2 || revision[0] != 'g' { return false }
+    if cap_parse_dec_u32_sat(commits) is .None { return false }
+    cap_is_hex_bytes(revision[1..revision.len()])
+}
+
+priv fn cap_is_wez_sep(c: u8) -> bool {
+    c == '-' || c == '.' || c == '_'
+}
+
+priv fn cap_wezterm_build_at_least(vb: [u8], required_date: u32) -> bool {
+    let fields: [[u8]; 3] = [b"", b"", b""]
+    let count: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= vb.len() {
+        if i == vb.len() || cap_is_wez_sep(vb[i]) {
+            let field = vb[start..i]
+            if count < 3 {
+                fields[count] = field
+            } else if field.len() == 0 {
+                return false
+            }
+            count += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if count < 3 { return false }
+    let date_text = fields[0]
+    let time_text = fields[1]
+    let hash_text = fields[2]
+    if date_text.len() != 8 || time_text.len() != 6 || hash_text.len() != 8 { return false }
+    if !cap_is_hex_bytes(hash_text) { return false }
+    let .Some(year_u32) = cap_parse_dec_u32_strict(date_text[0..4]) else { return false }
+    let .Some(month_u32) = cap_parse_dec_u32_strict(date_text[4..6]) else { return false }
+    let .Some(day_u32) = cap_parse_dec_u32_strict(date_text[6..8]) else { return false }
+    let year = year_u32.to_u64()
+    let month = month_u32.to_u64()
+    let day = day_u32.to_u64()
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+    let days: [u8; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if day > days[month - 1].to_u64() { return false }
+    let .Some(hour) = cap_parse_dec_u32_strict(time_text[0..2]) else { return false }
+    let .Some(min) = cap_parse_dec_u32_strict(time_text[2..4]) else { return false }
+    let .Some(sec) = cap_parse_dec_u32_strict(time_text[4..6]) else { return false }
+    if hour > 23 || min > 59 || sec > 59 { return false }
+    let .Some(date_val) = cap_parse_dec_u32_strict(date_text) else { return false }
+    date_val >= required_date
+}
+
+/// Parses an already-validated (`cap_is_clean_text`) XTVERSION body (`name(ver)` or `name ver`)
+/// without allocating, returning the detected `Kind`, name/version byte spans into `body`, and
+/// the numeric version triple parsed from the full version token. Shared by `ti_string_event` and
+/// `Caps.apply_reply_raw`.
+priv fn cap_parse_xtversion_clean(body: [u8]) -> Option<CapXtversionParsed> {
+    let n = body.len()
+    if n == 0 { return .None }
+    let first_space = n
+    let stop: u64 = loop (i: u64 = 0) {
+        if i >= n || body[i] == '(' {
+            break i
+        } else if body[i] == ' ' {
+            if first_space == n { first_space = i }
+            let j = i + 1
+            while j < n && body[j] == ' ' { j += 1 }
+            if ti_version_starts_at(body, j, n) { break i } else { continue(j) }
+        } else {
+            continue(i + 1)
+        }
+    }
+    let name_end = stop
+    while name_end > 0 && body[name_end - 1] == ' ' { name_end -= 1 }
+    let detected = cap_term_kind_from_bytes(body[0..name_end])
+    if detected is .Unknown && first_space < name_end {
+        let single_kind = cap_term_kind_from_bytes(body[0..first_space])
+        if !(single_kind is .Unknown) {
+            detected = single_kind
+            name_end = first_space
+            stop = first_space
+        }
+    }
+    if name_end == 0 { return .None }
+    let vs = stop
+    while vs < n && (body[vs] == ' ' || body[vs] == '(') { vs += 1 }
+    let ve = vs
+    while ve < n && body[ve] != ' ' && body[ve] != '(' && body[ve] != ')' { ve += 1 }
+    if vs + 1 < ve
+        && (body[vs] == 'v' || body[vs] == 'V')
+        && std.text.is_ascii_digit(body[vs + 1])
+    {
+        vs += 1
+    }
+    let ver_b = if ve > vs { body[vs..ve] } else { b"" }
+    let (major, minor, patch) = cap_parse_version_triple_bytes(ver_b)
+    let v_start = if ve > vs { vs } else { 0 }
+    let v_end = if ve > vs { ve } else { 0 }
+    .Some(CapXtversionParsed {
+        kind: detected,
+        name_end,
+        ver_start: v_start,
+        ver_end: v_end,
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// Canonical XTVERSION applier shared by `Caps.apply_event(.TermVersion)` and `Caps.apply_reply_raw`.
+/// Callers pass already-clean, capped `name`/`version` strings alongside uncapped `raw_ver` bytes
+/// for full-precision version threshold checks.
+priv fn cap_apply_xtversion(
+    mut c: Caps,
+    kind: Kind,
+    move name: str,
+    move version: str,
+    raw_ver: Option<[u8]>,
+    major: u16,
+    minor: u16,
+    patch: u16,
+) -> CapChange {
+    let ch = CapChange {}
+    if c.term_name != name { c.term_name = move name; ch.any = true }
+    if c.term_version != version { c.term_version = move version; ch.any = true }
+    if !c.from_xtversion { c.from_xtversion = true; ch.any = true }
+    if c.kind != kind { c.kind = kind; ch.any = true }
+    if c.ver_major != major { c.ver_major = major; ch.any = true }
+    if c.ver_minor != minor { c.ver_minor = minor; ch.any = true }
+    if c.ver_patch != patch { c.ver_patch = patch; ch.any = true }
+    let was_mux = c.mux
+    let was_inscreen = c.in_screen
+    if kind is .Tmux {
+        c.mux = .Tmux
+        c.in_screen = false
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; ch.any = true; ch.visible = true }
+    } else if kind is .Zellij {
+        c.mux = .Zellij
+        c.in_screen = false
+    } else if kind is .Screen {
+        c.mux = .Screen
+        c.in_screen = true
+        if c.bce { c.bce = false; ch.any = true; ch.visible = true }
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; ch.any = true; ch.visible = true }
+    } else if kind is .Alacritty {
+        if !c.explicit_cursor_pos { c.explicit_cursor_pos = true; ch.any = true; ch.visible = true }
+    } else if kind is .Kitty {
+        if !c.kitty_keyboard { c.kitty_keyboard = true; ch.any = true }
+        if !c.bracketed_paste_queried && !c.bracketed_paste { c.bracketed_paste = true; ch.any = true }
+    } else if kind is .VSCode {
+        if c.kitty_keyboard { c.kitty_keyboard = false; ch.any = true }
+    }
+    if c.mux != was_mux || c.in_screen != was_inscreen { ch.any = true }
+    let tv_bytes: [u8] = c.term_version
+    let check_ver: [u8] = match raw_ver {
+        .Some(rv) => rv,
+        .None => tv_bytes,
+    }
+    let foot_sixel = (kind is .Foot) && cap_semantic_version_at_least(check_ver, 1, 2)
+    let wez_sixel = (kind is .WezTerm) && cap_wezterm_build_at_least(check_ver, 20200620)
+    let inferred_sixel = foot_sixel || wez_sixel
+    if c.xt_sixel != inferred_sixel { c.xt_sixel = inferred_sixel; ch.any = true }
+    let vte_ver_hyper = (kind is .Vte) && match cap_parse_dec_u32_sat(check_ver) {
+        .Some(num) => num >= 5202,
+        .None => cap_vte_triple_is_hyperlink(major, minor, patch),
+    }
+    let hyperlink = cap_identity_is_hyperlink(c.term_name, kind) || vte_ver_hyper
+    if c.xt_hyperlink != hyperlink { c.xt_hyperlink = hyperlink; ch.any = true }
+    let pol = cap_reconcile_xt_policies(mut c, kind, major, minor)
+    if pol.any { ch.any = true }
+    if pol.visible { ch.visible = true }
+    ch
+}
+
+/// Reconciles override- and policy-governed XTVERSION capabilities (width, graphics, colour,
+/// OSC 8/52, REP, glyphs, notifications, and `width_method`) from stored unforced XTVERSION and
+/// probe decisions (`c.xt_hyperlink`, `c.xt_sixel`, `c.probed_*`, `c.term_name`, `kind`,
+/// `major`, `minor`) and active overrides. `force_truecolor` promotes non-Mono terminals and
+/// restores GNU Screen's `.C256` cap when cleared. Shared by fresh and settled XTVERSION paths.
+priv fn cap_reconcile_xt_policies(mut c: Caps, kind: Kind, major: u16, minor: u16) -> CapChange {
+    let ch = CapChange {}
+    // Explicit-width overrides always take precedence over measured CPR and heuristic inference;
+    // clearing the override restores the measured CPR result (when probed) or heuristic inference.
+    let allow_infer = c.mux is .None && !c.in_screen
+    let base_ew = if c.explicit_width_probed {
+        c.probed_explicit_width
+    } else {
+        allow_infer && cap_explicit_width_at(c.term_name, major, minor)
+    }
+    let base_sc = if c.explicit_width_probed {
+        c.probed_scaled_text
+    } else {
+        allow_infer && cap_scaled_text_at(c.term_name, major, minor)
+    }
+    if cap_apply_explicit_width(mut c, base_ew, base_sc) {
+        ch.any = true
+        ch.visible = true
+    }
+    let graphics_ok = cap_graphics_allowed(c)
+    let want_kitty_g = graphics_ok && (c.kitty_graphics_queried || kind is .Kitty | .Ghostty)
+    let want_sixel = graphics_ok && (c.sixel_queried || c.xt_sixel)
+    if c.kitty_graphics != want_kitty_g { c.kitty_graphics = want_kitty_g; ch.any = true }
+    if c.sixel != want_sixel { c.sixel = want_sixel; ch.any = true }
+    if c.force_truecolor && !(c.color is .Mono | .Truecolor) {
+        c.color = .Truecolor
+        ch.any = true
+        ch.visible = true
+    } else if c.in_screen && !c.force_truecolor && c.color is .Truecolor {
+        c.color = .C256
+        ch.any = true
+        ch.visible = true
+    } else if !c.in_screen && term_name_is_truecolor(c.term_name) && !(c.color is .Mono | .Truecolor) {
+        c.color = .Truecolor
+        ch.any = true
+        ch.visible = true
+    }
+    let want_osc8 = match c.force_hyperlink {
+        .Some(value) => value,
+        .None => c.xt_hyperlink,
+    }
+    if c.osc8 != want_osc8 { c.osc8 = want_osc8; ch.any = true; ch.visible = true }
+    let osc52_term = cap_identity_is_osc52(c.term_name, kind)
+    let want_osc52 = !(c.osc52_support is .Unsupported)
+        && (osc52_term || c.in_screen || c.osc52_support is .Supported)
+    if c.osc52 != want_osc52 { c.osc52 = want_osc52; ch.any = true }
+    let known_osc = !(kind is .Unknown) && term_kind_supports_octants(kind)
+    if c.rep != known_osc { c.rep = known_osc; ch.any = true; ch.visible = true }
+    if !c.glyph_override {
+        let want_gl: Glyphs = if known_osc { .Octant } else { .Block }
+        if c.glyphs != want_gl { c.glyphs = want_gl; ch.any = true; ch.visible = true }
+    }
+    if c.notify_queried && c.mux is .Zellij && !(c.probed_notify is .Osc99) {
+        c.notify_queried = false
+        c.probed_notify = .None
+        ch.any = true
+    }
+    let want_notify: NotifyProto = match c.notify_override {
+        .Some(proto) => proto,
+        .None => if c.notify_queried {
+            c.probed_notify
+        } else if c.mux is .Zellij {
+            .None
+        } else {
+            term_name_notify_protocol(c.term_name)
+        },
+    }
+    if c.notify != want_notify { c.notify = want_notify; ch.any = true }
+    let wm = c.select_width_method()
+    if wm != c.width_method { c.width_method = wm; ch.any = true; ch.visible = true }
+    ch
+}
+
+/// Canonical DECRPM mode applier shared by `Caps.apply_event(.Mode)` and `Caps.apply_reply_raw`.
+priv fn cap_apply_mode(mut c: Caps, mode: u32, value: u8) -> CapChange {
+    let ch = CapChange {}
+    if value > 4 { return ch }
+    let supported = value == 1 || value == 2 || value == 3
+    if mode == 2027 {
+        if c.mode_2027 != value { c.mode_2027 = value; ch.any = true }
+        if c.grapheme_clusters != supported { c.grapheme_clusters = supported; ch.any = true }
+        let wm = c.select_width_method()
+        if wm != c.width_method { c.width_method = wm; ch.any = true; ch.visible = true }
+    } else if mode == 1004 {
+        if c.focus_tracking != supported { c.focus_tracking = supported; ch.any = true }
+    } else if mode == 1016 {
+        if c.sgr_pixels != supported { c.sgr_pixels = supported; ch.any = true }
+    } else if mode == 2004 {
+        if c.bracketed_paste != supported { c.bracketed_paste = supported; ch.any = true }
+        if !c.bracketed_paste_queried { c.bracketed_paste_queried = true; ch.any = true }
+    } else if mode == 2026 {
+        if c.sync != supported { c.sync = supported; ch.any = true }
+    } else if mode == 2031 {
+        if c.color_scheme_updates != supported { c.color_scheme_updates = supported; ch.any = true }
+    }
+    ch
+}
+
+/// Updates `c` in place from an inbound terminal capability event (XTVERSION, DECRPM, KittyFlags,
+/// Truecolor, or DA1). Returns `true` when a visible rendering capability (`color`, `glyphs`,
+/// `osc8`, `bce`, `rep`, `width_method`, `explicit_cursor_pos`, `explicit_width`, or `scaled_text`)
+/// changed. Use `apply_reply_raw` on decoder-framed XTVERSION replies when raw build strings such
+/// as WezTerm dates, prerelease suffixes, or bare-integer VTE versions < 100 (which decode to
+/// `(major, 0, 0)` identically to `major.0.0`) are available; `apply_event(.TermVersion)` preserves
+/// an already-settled raw XTVERSION identity when `(kind, major, minor, patch)` matches.
+pub fn Caps.apply_event(mut c: Caps, ev: Event) -> bool {
+    let changed = false
+    match ev {
+        .TermVersion { kind, major, minor, patch } => {
+            let same_settled = c.from_xtversion
+                && !(kind is .Unknown)
+                && c.kind == kind
+                && c.ver_major == major
+                && c.ver_minor == minor
+                && c.ver_patch == patch
+            if same_settled {
+                let pol = cap_reconcile_xt_policies(mut c, kind, major, minor)
+                if pol.visible { changed = true }
+            } else {
+                let keep_unknown = kind is .Unknown
+                    && c.term_name.len() > 0
+                    && term_kind_from_name(c.term_name) is .Unknown
+                let name_owned: str = if keep_unknown {
+                    c.term_name.clone()
+                } else {
+                    cap_kind_canonical_name(kind)
+                }
+                let ver_owned: str = if keep_unknown {
+                    c.term_version.clone()
+                } else if kind is .Unknown || (kind is .WezTerm && major == 65535) {
+                    ""
+                } else {
+                    "$major.$minor.$patch"
+                }
+                let ch = cap_apply_xtversion(
+                    mut c,
+                    kind,
+                    move name_owned,
+                    move ver_owned,
+                    .None,
+                    major,
+                    minor,
+                    patch,
+                )
+                if ch.visible { changed = true }
+            }
+        },
+        .Mode { mode, value } => {
+            // Non-rendering mode flags (1004/1016/2004/2026/2031) update c in place without
+            // marking visible rendering capabilities changed, avoiding spurious TUI redraws.
+            let ch = cap_apply_mode(mut c, mode, value)
+            if ch.visible { changed = true }
+        },
+        .KittyFlags { flags: _ } => {
+            // Record query confirmation without overriding kitty_keyboard (which defaults true and
+            // is suppressed for VS Code even if VS Code later answers XTVERSION as xterm.js).
+            c.kitty_keyboard_queried = true
+        },
+        .Truecolor => {
+            // GNU screen drops 24-bit SGR unless explicitly enabled; ignore XTGETTCAP truecolor inside screen.
+            if (!c.in_screen || c.force_truecolor) && !(c.color is .Mono | .Truecolor) {
+                c.color = .Truecolor
+                changed = true
+            }
+        },
+        .DeviceAttrs => {
+            // Event.DeviceAttrs does not carry DA1 extension parameters; settle startup probes without
+            // triggering a visible rendering redraw. Parameter-4 Sixel detection lives in apply_reply_raw.
+            c.reply_settled = true
+            c.explicit_width_probe_first_col = 0
+        },
+        _ => (),
+    }
+    if c.force_hyperlink is .Some(forced) && c.osc8 != forced {
+        c.osc8 = forced
+        changed = true
+    }
+    changed
+}
+
+/// Parses a single complete Kitty graphics APC reply (`ESC _ G <control> ; <status> ESC \`).
+/// Enforces strict Kitty reply grammar: only `i`, `p`, and `I` control keys with non-overflowing
+/// base-10 `u32` values (leading zeros allowed, `i > 0`, no duplicate keys), printable ASCII
+/// (`0x20..=0x7E`) in `<control>`, and status strictly `OK`, `<CODE>`, or `<CODE>:<detail>` where
+/// `<CODE>` matches `[A-Z][A-Z0-9_]+` (not `OK`) and `<detail>` is valid UTF-8 free of terminal
+/// hazards (C0, DEL, C1, BiDi controls, and line/paragraph separators via `sanitize.blood`).
+/// Accepts frames up to 4096 bytes; when framing through `Decoder` / `InputStream`, set
+/// `Decoder.Options.max_string_bytes` to at least `4096` (default `128`) and skip events with
+/// `Decoder.last_overflow` set.
+pub fn parse_kitty_apc_reply(frame: [u8]) -> Option<KittyApcReply> {
+    if frame.len() < 7 || frame.len() > KITTY_APC_MAX_LEN { return .None }
+    if !std.bytes.starts_with(frame, b"\x1b_G") || !std.bytes.ends_with(frame, b"\x1b\\") {
+        return .None
+    }
+    let body = frame[3..frame.len() - 2]
+    let sep = std.bytes.find_byte(body, 0, body.len(), ';')
+    if sep == 0 || sep >= body.len() || sep + 1 >= body.len() { return .None }
+    let control = body[0..sep]
+    for b in control {
+        if b < 32 || b >= 127 { return .None }
+    }
+    let status_b = body[sep + 1..body.len()]
+    let status: KittyApcReply.Status = if std.bytes.eq(status_b, b"OK") {
+        .Ok
+    } else {
+        let colon = std.bytes.find_byte(status_b, 0, status_b.len(), ':')
+        let code_end = std.num.min<u64>(colon, status_b.len())
+        if code_end < 2 || !std.text.is_ascii_upper(status_b[0]) { return .None }
+        if std.bytes.eq(status_b[0..code_end], b"OK") { return .None }
+        for ci in 1..code_end {
+            let ch = status_b[ci]
+            if !(std.text.is_ascii_upper(ch) || std.text.is_ascii_digit(ch) || ch == '_') {
+                return .None
+            }
+        }
+        if colon < status_b.len() {
+            if !cap_is_clean_text(status_b[colon + 1..status_b.len()]) { return .None }
+        }
+        .Error
+    }
+    let image_id_opt: Option<u32> = .None
+    let placement_id: Option<u32> = .None
+    let image_number: Option<u32> = .None
+    let at: u64 = 0
+    while at < control.len() {
+        let comma = std.bytes.find_byte(control, at, control.len(), ',')
+        let tok = control[at..comma]
+        if tok.len() < 3 || tok[1] != '=' { return .None }
+        let key = tok[0]
+        if key != 'i' && key != 'p' && key != 'I' { return .None }
+        let .Some(val) = cap_parse_dec_u32_strict(tok[2..tok.len()]) else { return .None }
+        if key == 'i' {
+            if image_id_opt is .Some(_) { return .None }
+            image_id_opt = .Some(val)
+        } else if key == 'p' {
+            if placement_id is .Some(_) { return .None }
+            placement_id = .Some(val)
+        } else {
+            if image_number is .Some(_) { return .None }
+            image_number = .Some(val)
+        }
+        if comma >= control.len() { break }
+        if comma + 1 >= control.len() { return .None }
+        at = comma + 1
+    }
+    let .Some(image_id) = image_id_opt else { return .None }
+    if image_id == 0 { return .None }
+    .Some(KittyApcReply { image_id, placement_id, image_number, status })
+}
+
+priv fn cap_apply_xtgettcap_frame(mut c: Caps, status: u8, result: [u8]) -> bool {
+    let sep_opt = std.bytes.find_byte_opt(result, '=')
+    let sep_at = sep_opt ?? 0
+    let name = if sep_opt is .Some(_) { result[0..sep_at] } else { result }
+    let value = if sep_opt is .Some(_) { result[sep_at + 1..result.len()] } else { b"" }
+    let is_ms = name.len() == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "4d73")
+    if status == '0' {
+        // Negative XTGETTCAP reply must carry only the queried capability name (no '=' value).
+        if sep_opt is .None && is_ms && c.osc52_support is .Unknown {
+            c.osc52_support = .Unsupported
+            c.osc52 = false
+            return true
+        }
+        return false
+    }
+    if is_ms {
+        if value.len() == 0 || value.len() % 2 != 0 || !cap_is_hex_bytes(value) { return false }
+        let changed = false
+        if !(c.osc52_support is .Supported) { c.osc52_support = .Supported; changed = true }
+        if !c.osc52 { c.osc52 = true; changed = true }
+        return changed
+    }
+    if name.len() == 6 && std.bytes.eq_ignore_ascii_case(name, 0, 6, "524742") {
+        if ti_is_rgb_val(result, 6, result.len()) { return c.apply_event(.Truecolor) }
+        return false
+    }
+    if name.len() == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "5463") {
+        if ti_is_tc_val(result, 4, result.len()) { return c.apply_event(.Truecolor) }
+        return false
+    }
+    false
+}
+
+priv fn cap_apply_osc_frame(mut c: Caps, body: [u8]) -> bool {
+    if body.len() == 0 { return false }
+    let changed = false
+    let notify_query: NotifyProto = .None
+    if ti_prefix(body, 0, body.len(), "99;") {
+        let p99 = body[3..body.len()]
+        let semi = std.bytes.find_byte(p99, 0, p99.len(), ';')
+        if semi < p99.len() {
+            let meta = p99[0..semi]
+            let payload = p99[semi + 1..p99.len()]
+            let has_id = false
+            let has_query = false
+            let m_at: u64 = 0
+            while m_at <= meta.len() {
+                let m_end = std.bytes.find_byte(meta, m_at, meta.len(), ':')
+                let tok = meta[m_at..m_end]
+                if tok.len() == 2 + CAP_NOTIFY_QUERY_ID.len()
+                    && std.bytes.eq_ignore_ascii_case(tok, 0, 2, "i=")
+                    && std.bytes.eq_ignore_ascii_case(tok, 2, tok.len(), CAP_NOTIFY_QUERY_ID)
+                {
+                    has_id = true
+                } else if std.bytes.eq_ignore_ascii_case(tok, 0, tok.len(), "p=?") {
+                    has_query = true
+                }
+                if m_end >= meta.len() { break }
+                m_at = m_end + 1
+            }
+            let has_title = false
+            if has_id && has_query {
+                let pl_at: u64 = 0
+                while pl_at <= payload.len() {
+                    let pl_end = std.bytes.find_byte(payload, pl_at, payload.len(), ':')
+                    let entry = payload[pl_at..pl_end]
+                    if entry.len() >= 2 && std.bytes.eq_ignore_ascii_case(entry, 0, 2, "p=") {
+                        let vals = entry[2..entry.len()]
+                        let v_at: u64 = 0
+                        while v_at <= vals.len() {
+                            let v_end = std.bytes.find_byte(vals, v_at, vals.len(), ',')
+                            let item = vals[v_at..v_end]
+                            if std.bytes.eq_ignore_ascii_case(item, 0, item.len(), "title") {
+                                has_title = true
+                                break
+                            }
+                            if v_end >= vals.len() { break }
+                            v_at = v_end + 1
+                        }
+                    }
+                    if has_title || pl_end >= payload.len() { break }
+                    pl_at = pl_end + 1
+                }
+            }
+            if has_id && has_query && has_title {
+                notify_query = .Osc99
+            }
+        }
+    } else if ti_prefix(body, 0, body.len(), "1337;Capabilities=") {
+        if cap_features_has_code_bytes(body[18..body.len()], b"No") { notify_query = .Osc9 }
+    } else if ti_prefix(body, 0, body.len(), "7501;") {
+        let start: u64 = 5
+        let stop = std.bytes.find_byte(body, start, body.len(), ':')
+        while start < stop && body[start] == ' ' { start += 1 }
+        while stop > start && body[stop - 1] == ' ' { stop -= 1 }
+        if stop > start && std.bytes.eq(body[start..stop], b"?") {
+            if !c.program_status { c.program_status = true; changed = true }
+        }
+    }
+    // Zellij only accepts OSC 99 notification queries, and confirmed OSC 99 keeps precedence over OSC 9.
+    // Record probed_notify even while notify_override is active so clearing the override restores it.
+    let record_notify = !(notify_query is .None)
+        && (!(c.mux is .Zellij) || notify_query is .Osc99)
+        && !(c.notify_queried && c.probed_notify is .Osc99 && !(notify_query is .Osc99))
+    if record_notify {
+        if !c.notify_queried { c.notify_queried = true; changed = true }
+        if c.probed_notify != notify_query { c.probed_notify = notify_query; changed = true }
+        if c.notify_override is .None && c.notify != notify_query {
+            c.notify = notify_query
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn cap_apply_csi_frame(mut c: Caps, private: bool, params: [u8], fin: u8) -> bool {
+    let changed = false
+    if private && fin == 'c' {
+        // Validate full DA1 decimal parameter list (rejecting missing interior fields) before settling.
+        let da_valid = params.len() > 0
+        let has_sixel_ext = false
+        let p_at: u64 = 0
+        let p_idx: u64 = 0
+        while da_valid && p_at <= params.len() {
+            let p_end = std.bytes.find_byte(params, p_at, params.len(), ';')
+            let seg = params[p_at..p_end]
+            if seg.len() == 0 {
+                if p_idx == 0 || p_end < params.len() {
+                    da_valid = false
+                    break
+                }
+            } else {
+                let .Some(val) = cap_parse_dec_u32_strict(seg) else {
+                    da_valid = false
+                    break
+                }
+                // Parameter 0 is the DA1 device class (e.g. 4 = VT132); extension 4 indicates Sixel.
+                if p_idx > 0 && val == 4 { has_sixel_ext = true }
+            }
+            if p_end >= params.len() { break }
+            p_at = p_end + 1
+            p_idx += 1
+        }
+        if da_valid {
+            if has_sixel_ext && cap_graphics_allowed(c) {
+                if !c.sixel_queried { c.sixel_queried = true; changed = true }
+                if !c.sixel { c.sixel = true; changed = true }
+            }
+            if !c.reply_settled { c.reply_settled = true; changed = true }
+            if c.explicit_width_probe_first_col != 0 {
+                c.explicit_width_probe_first_col = 0
+                changed = true
+            }
+        }
+    } else if private && fin == 'y' {
+        if params.len() == 0 || params[params.len() - 1] != '$' { return false }
+        let plen = params.len() - 1
+        let pos = std.bytes.find_byte(params, 0, plen, ';')
+        if pos < plen {
+            let mode_o = cap_parse_dec_u32_strict(params[0..pos])
+            let val_o = cap_parse_dec_u32_strict(params[pos + 1..plen])
+            if mode_o is .Some(mode) && val_o is .Some(val_u32) {
+                let val: u8 = if val_u32 > 255 { 255 } else { val_u32.to_u8() }
+                let ch = cap_apply_mode(mut c, mode, val)
+                if ch.any { changed = true }
+            }
+        }
+    } else if private && fin == 'S' {
+        // XTSMGRAPHICS Sixel geometry reply: CSI ? 2 ; 0 ; width ; height S.
+        let s_fields: [u32; 4] = [0, 0, 0, 0]
+        let s_count: u64 = 0
+        let s_ok = true
+        let s_at: u64 = 0
+        while s_at <= params.len() {
+            let s_end = std.bytes.find_byte(params, s_at, params.len(), ';')
+            if s_count < 4 {
+                if cap_parse_dec_u32_strict(params[s_at..s_end]) is .Some(val) {
+                    s_fields[s_count] = val
+                } else {
+                    s_ok = false
+                    break
+                }
+            }
+            s_count += 1
+            if s_end >= params.len() { break }
+            s_at = s_end + 1
+        }
+        if s_ok && s_count == 4 && s_fields[0] == 2 && s_fields[1] == 0
+            && s_fields[2] > 0 && s_fields[3] > 0 && cap_graphics_allowed(c)
+        {
+            if !c.sixel_queried { c.sixel_queried = true; changed = true }
+            if !c.sixel { c.sixel = true; changed = true }
+        }
+    } else if private && fin == 'u' {
+        if cap_parse_dec_u32_strict(params) is .Some(_) {
+            if !c.kitty_keyboard_queried { c.kitty_keyboard_queried = true; changed = true }
+        }
+    } else if !private && fin == 'R' {
+        let pos = std.bytes.find_byte(params, 0, params.len(), ';')
+        if pos < params.len() {
+            let row_o = cap_parse_dec_u32_strict(params[0..pos])
+            let col_o = cap_parse_dec_u32_strict(params[pos + 1..params.len()])
+            if row_o is .Some(row) && col_o is .Some(col)
+                && row >= 1 && row <= 65535 && col >= 1 && col <= 65535
+            {
+                if !c.reply_settled {
+                    if !c.cpr_startup_seen {
+                        c.cpr_startup_seen = true
+                        changed = true
+                    } else if row == 2 && col <= 3 {
+                        if c.explicit_width_probe_first_col == 0 {
+                            c.explicit_width_probe_first_col = col.to_u16()
+                            changed = true
+                        } else {
+                            let first = c.explicit_width_probe_first_col
+                            c.explicit_width_probe_first_col = 0
+                            let _ = c.apply_explicit_width_cpr(first, col.to_u16())
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Applies one complete, decoder-delimited terminal reply frame (`XTVERSION`, `DA1`/Sixel,
+/// `XTSMGRAPHICS`, `DECRPM`, `XTGETTCAP`, `CPR` explicit-width probes, Kitty graphics `APC`,
+/// `OSC 99`/`1337`/`7501`, or Kitty keyboard flags) to `c`; returns `true` when any field changed.
+/// `frame` must start at byte 0 with `ESC` and end cleanly at its terminator with no leading,
+/// trailing, or concatenated bytes. Prefer [[Caps.apply_decoded]] when consuming `Decoder` /
+/// `InputStream` output: callers invoking `apply_reply_raw` directly must gate on reply/`.Unknown`
+/// events (excluding `.Key` and `.Paste`), `!d.last_overflow`, matching `d.last_raw_protocol`, and
+/// `d.last_is_cpr` for non-private `CSI ... R`, and raise `Decoder.Options.max_string_bytes` (for
+/// example to `4096`) to retain control-string replies longer than the 128-byte default.
+pub fn Caps.apply_reply_raw(mut c: Caps, frame: [u8]) -> bool {
+    let n = frame.len()
+    if n < 3 || frame[0] != 27 { return false }
+    let changed = false
+    let lead = frame[1]
+    if lead == 'P' {
+        if n < 4 || frame[n - 2] != 27 || frame[n - 1] != '\\' { return false }
+        let body = frame[2..n - 2]
+        if !cap_is_clean_text(body) { return false }
+        if ti_prefix(body, 0, body.len(), ">|") {
+            let xt_body = body[2..body.len()]
+            let .Some(parsed) = cap_parse_xtversion_clean(xt_body) else { return false }
+            let name_b = xt_body[0..parsed.name_end]
+            let ver_b = xt_body[parsed.ver_start..parsed.ver_end]
+            let name_lim = std.bytes.utf8_safe_prefix_len(name_b, CAP_MAX_TERM_NAME)
+            let ver_lim = std.bytes.utf8_safe_prefix_len(ver_b, CAP_MAX_TERM_VERSION)
+            let name_s = std.bytes.to_str(name_b[0..name_lim]) ?? ""
+            let ver_s = std.bytes.to_str(ver_b[0..ver_lim]) ?? ""
+            let ch = cap_apply_xtversion(
+                mut c,
+                parsed.kind,
+                move name_s,
+                move ver_s,
+                .Some(ver_b),
+                parsed.major,
+                parsed.minor,
+                parsed.patch,
+            )
+            if ch.any { changed = true }
+        } else if body.len() >= 3 && (body[0] == '1' || body[0] == '0') && body[1] == '+' && body[2] == 'r' {
+            if cap_apply_xtgettcap_frame(mut c, body[0], body[3..body.len()]) {
+                changed = true
+            }
+        }
+    } else if lead == '_' {
+        if frame[2] != 'G' { return false }
+        let .Some(reply) = parse_kitty_apc_reply(frame) else { return false }
+        if reply.image_id == KITTY_GRAPHICS_PROBE_ID
+            && reply.status == .Ok
+            && cap_graphics_allowed(c)
+        {
+            if !c.kitty_graphics_queried { c.kitty_graphics_queried = true; changed = true }
+            if !c.kitty_graphics { c.kitty_graphics = true; changed = true }
+        }
+    } else if lead == ']' {
+        let body_end: u64 = if frame[n - 1] == 7 {
+            n - 1
+        } else if n >= 4 && frame[n - 2] == 27 && frame[n - 1] == '\\' {
+            n - 2
+        } else {
+            return false
+        }
+        let body = frame[2..body_end]
+        if !cap_is_clean_text(body) { return false }
+        if cap_apply_osc_frame(mut c, body) { changed = true }
+    } else if lead == '[' {
+        let fin = frame[n - 1]
+        if fin < 64 || fin > 126 { return false }
+        for i in 2..(n - 1) {
+            let b = frame[i]
+            if b < 32 || b >= 64 { return false }
+        }
+        let private = n > 3 && frame[2] == '?'
+        let start: u64 = if private { 3 } else { 2 }
+        if cap_apply_csi_frame(mut c, private, frame[start..n - 1], fin) { changed = true }
+    } else {
+        return false
+    }
+    if !cap_graphics_allowed(c) {
+        if c.kitty_graphics { c.kitty_graphics = false; changed = true }
+        if c.sixel { c.sixel = false; changed = true }
+    }
+    if c.notify_override is .Some(proto) && c.notify != proto {
+        c.notify = proto
+        changed = true
+    }
+    if c.force_hyperlink is .Some(forced) && c.osc8 != forced {
+        c.osc8 = forced
+        changed = true
+    }
+    let cur_ew = c.explicit_width
+    let cur_sc = c.scaled_text
+    if cap_apply_explicit_width(mut c, cur_ew, cur_sc) {
+        changed = true
+    }
+    changed
+}
+
+/// Applies one complete, non-overflowed terminal reply event produced by `Decoder` / `InputStream`
+/// to `c`; returns `true` when any field changed (same contract as [[Caps.apply_reply_raw]]).
+/// `input` must be the same uncompacted (or `decoder_compact`-rebased) slice `ev` came from, before
+/// compaction drops `d.last_span`.
+///
+/// Returns `false` without modifying `c` for `Event.None`, non-reply events (including `Event.Key`
+/// such as modified F3 `CSI 1;2R`, and `Event.Paste`), events with `d.last_overflow` set,
+/// out-of-bounds or empty `d.last_span`, `d.last_raw_protocol` outside `Csi`/`Osc`/`Dcs`/`Apc` or
+/// mismatching the frame introducer byte, and non-private `CSI ... R` frames without
+/// `d.last_is_cpr`.
+pub fn Caps.apply_decoded(mut c: Caps, d: Decoder, ev: Event, input: [u8]) -> bool {
+    if d.last_overflow { return false }
+    if !(ev is .TermVersion | .Mode | .KittyFlags | .Truecolor | .DeviceAttrs | .Unknown) {
+        return false
+    }
+    let want_lead: u8 = match d.last_raw_protocol {
+        .Some(.Csi) => '[',
+        .Some(.Osc) => ']',
+        .Some(.Dcs) => 'P',
+        .Some(.Apc) => '_',
+        _ => return false,
+    }
+    let off = d.last_span.off.to_u64()
+    let len = d.last_span.len.to_u64()
+    if off > input.len() || len > input.len() - off || len < 3 { return false }
+    let frame = input[off..off + len]
+    if frame[0] != 27 || frame[1] != want_lead { return false }
+    if want_lead == '[' && frame[2] != '?' && frame[len - 1] == 'R' && !d.last_is_cpr {
+        return false
+    }
+    c.apply_reply_raw(frame)
+}

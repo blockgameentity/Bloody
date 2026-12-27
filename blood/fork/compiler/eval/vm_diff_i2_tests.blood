@@ -1,0 +1,738 @@
+/// Differential tests for the BIR VM: the fast bytecode paths covered here agree with the traced
+/// reference (`eval_run_traced` with `ring.on`) on steps, value, trap kind/site, and gap.
+/// Fixtures pin the lowered fast words for scalar ALU/unary/cast, control flow, calls, aggregates,
+/// buffers, strings, and BC_META_HOST, including returned `Val.Cell` and `Val.Str` contents.
+namespace blood.eval;
+
+priv enum VmDiffOutcome {
+    Ok { steps: u64, value: str }
+    Trap { kind_code: u64, func: u32, steps: u64, site: Option<u32>, detail: str }
+    Gap { what: str }
+}
+
+priv fn vm_diff_conv_key(c: compiler.ParamConvention) -> str {
+    match c {
+        compiler.ParamConvention.Read => "r"
+        compiler.ParamConvention.Inout => "i"
+        compiler.ParamConvention.Move => "m"
+    }
+}
+
+priv fn vm_diff_bounds_key(b: compiler.Bounds) -> str {
+    match b {
+        compiler.Bounds.Checked => "checked"
+        compiler.Bounds.Proved => "proved"
+        compiler.Bounds.IndexMax { max } => "imax:${max}"
+    }
+}
+
+priv fn vm_diff_proj_key(p: compiler.BirProj) -> str {
+    match p {
+        compiler.BirProj.Variant { variant_idx, field_idx, field_ty } => "v:${variant_idx}:${field_idx}:${field_ty}"
+        compiler.BirProj.Field { field_idx, field_ty } => "f:${field_idx}:${field_ty}"
+        compiler.BirProj.Index { index, elem_ty, bounds } => "i:${index}:${elem_ty}:${vm_diff_bounds_key(bounds)}"
+        compiler.BirProj.Deref { elem_ty, mutable } => "d:${elem_ty}:${mutable}"
+        compiler.BirProj.UnionField { field_idx, field_ty } => "u:${field_idx}:${field_ty}"
+    }
+}
+
+priv fn vm_diff_place_key(place: compiler.BirPlace) -> str {
+    let out: str = "${place.root}["
+    for proj in place.projections { out.push(vm_diff_proj_key(proj)); out.push(";") }
+    out.push("]")
+    out
+}
+
+priv fn vm_diff_call_arg_key(arg: compiler.BirCallArg) -> str {
+    match arg {
+        compiler.BirCallArg.ByValue { reg, convention } => "bv:${reg}:${vm_diff_conv_key(convention)}"
+        compiler.BirCallArg.ByPlace { place, convention } => "bp:${vm_diff_place_key(place)}:${vm_diff_conv_key(convention)}"
+    }
+}
+
+priv fn vm_diff_val_key(h: Heap, v: Val, depth: u64) -> str fails { Gap } {
+    if depth > 256u64 { fail Gap { what: "vm diff value key depth" } }
+    match v {
+        Val.Unit => "u"
+        Val.Bool { b } => if b { "b1" } else { "b0" }
+        Val.Bits { bits } => "n${bits}"
+        Val.Str { s, meta, cap } => "s${dp_str(s)}:m${meta}:c${cap}"
+        .StrRef { id, meta, start, len, cap } => "s${dp_str(heap_str_ref_to_owned(h, id, start, len)?)}:m${meta}:c${cap}"
+        Val.Fn { func } => "f${func}"
+        Val.Cell { id } => {
+            let out: str = ""
+            let cell = heap_try_get(h, id)?
+            match cell {
+                Cell.Record { fields } => {
+                    out.push("r${fields.len()}:")
+                    for f in fields { out.push(vm_diff_val_key(h, f, depth + 1u64)?); out.push(",") }
+                }
+                Cell.Enum { variant, fields } => {
+                    out.push("e${variant}:${fields.len()}:")
+                    for f in fields { out.push(vm_diff_val_key(h, f, depth + 1u64)?); out.push(",") }
+                }
+                Cell.Buf { items } => {
+                    out.push("q${items.len()}:")
+                    for item in items { out.push(vm_diff_val_key(h, item, depth + 1u64)?); out.push(",") }
+                }
+                Cell.Bytes { bytes } => {
+                    out.push("y${bytes.len()}:")
+                    for b in bytes { out.push("${b},") }
+                }
+                Cell.Closure { func, captures } => {
+                    out.push("c${func}:${captures.len()}:")
+                    for f in captures { out.push(vm_diff_val_key(h, f, depth + 1u64)?); out.push(",") }
+                }
+                Cell.StackClosure { func, owner_depth, frame, captures } => {
+                    out.push("sc${func}:${owner_depth}:${frame}:${captures.len()}:")
+                    for a in captures { out.push(vm_diff_call_arg_key(a)); out.push(",") }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn vm_diff_outcome(m: compiler.BirModule, entry: u32, args: Vec<Val>, mut h: Heap, traced: bool, budget: Budget) -> VmDiffOutcome fails { Gap } {
+    let ans: EvalAnswer = if traced {
+        let cap = TraceCapture {}
+        cap.ring.on = true
+        try {
+            eval_run_traced(m, eval_callees(m), entry, args, mut h, EvalRun { budget, hosts: meta_host_table(m) }, mut cap)?
+        } catch {
+            Trap { kind, func, steps, site, detail } => return VmDiffOutcome.Trap { kind_code: compiler.trap_code(kind), func, steps, site, detail },
+            Gap { what } => return VmDiffOutcome.Gap { what }
+        }
+    } else {
+        try {
+            eval_run(m, entry, args, mut h, EvalRun { budget, hosts: meta_host_table(m) })?
+        } catch {
+            Trap { kind, func, steps, site, detail } => return VmDiffOutcome.Trap { kind_code: compiler.trap_code(kind), func, steps, site, detail },
+            Gap { what } => return VmDiffOutcome.Gap { what }
+        }
+    }
+    let key = vm_diff_val_key(h, ans.value, 0u64)?
+    VmDiffOutcome.Ok { steps: ans.steps, value: key }
+}
+
+priv fn vm_diff_run(m: compiler.BirModule, fast_args: Vec<Val>, traced_args: Vec<Val>, budget: Budget) -> (VmDiffOutcome, VmDiffOutcome) fails { Gap } {
+    let hf = heap_new()
+    let ht = heap_new()
+    let f = vm_diff_outcome(m, 0u32, fast_args, mut hf, false, budget)?
+    let t = vm_diff_outcome(m, 0u32, traced_args, mut ht, true, budget)?
+    (f, t)
+}
+
+priv fn vm_diff_same(f: VmDiffOutcome, t: VmDiffOutcome) -> bool {
+    match (f, t) {
+        (VmDiffOutcome.Ok { steps: fs, value: fv }, VmDiffOutcome.Ok { steps: ts, value: tv }) => fs == ts && fv == tv
+        (VmDiffOutcome.Trap { kind_code: fk, func: ff, steps: fs, site: fsite, detail: fd }, VmDiffOutcome.Trap { kind_code: tk, func: tf, steps: ts, site: tsite, detail: td }) => fk == tk && ff == tf && fs == ts && fsite == tsite && fd == td
+        (VmDiffOutcome.Gap { what: fw }, VmDiffOutcome.Gap { what: tw }) => fw == tw
+        _ => false
+    }
+}
+
+priv fn vm_diff_check(m: compiler.BirModule, fast_args: Vec<Val>, traced_args: Vec<Val>, budget: Budget) -> VmDiffOutcome fails { Gap } {
+    let (f, t) = vm_diff_run(m, fast_args, traced_args, budget)?
+    assert vm_diff_same(f, t)
+    f
+}
+
+priv fn vm_diff_expect_bits(m: compiler.BirModule, want: u64) -> VmDiffOutcome fails { Gap } {
+    let out = vm_diff_check(m, [], [], Budget { max_steps: 1000 })?
+    assert out is VmDiffOutcome.Ok { value: got, .. } && got == "n${want}"
+    out
+}
+
+priv fn vm_diff_expect_bool(m: compiler.BirModule, want: bool) -> VmDiffOutcome fails { Gap } {
+    let out = vm_diff_check(m, [], [], Budget { max_steps: 1000 })?
+    let key = if want { "b1" } else { "b0" }
+    assert out is VmDiffOutcome.Ok { value: got, .. } && got == key
+    out
+}
+
+priv fn vm_diff_expect_val(m: compiler.BirModule, entry: u32, budget: Budget, want_key: str) -> VmDiffOutcome fails { Gap } {
+    let hf = heap_new()
+    let ht = heap_new()
+    let f = vm_diff_outcome(m, entry, [], mut hf, false, budget)?
+    let t = vm_diff_outcome(m, entry, [], mut ht, true, budget)?
+    assert vm_diff_same(f, t)
+    assert f is VmDiffOutcome.Ok { value: got, .. } && got == want_key
+    f
+}
+
+priv fn vm_diff_trap(m: compiler.BirModule, budget: Budget, kind: compiler.BirTrapKind, func: u32, steps: u64, site: Option<u32>) -> VmDiffOutcome fails { Gap } {
+    let out = vm_diff_check(m, [], [], budget)?
+    assert out is VmDiffOutcome.Trap { kind_code, func: got_func, steps: got_steps, site: got_site, .. } && kind_code == compiler.trap_code(kind) && got_func == func && got_steps == steps && got_site == site
+    out
+}
+
+priv fn vm_diff_lower(m: compiler.BirModule, func: u32) -> ByteCode {
+    let bc = bc_new(m)
+    let _ = bc_func(mut bc, m, eval_callees(m), meta_host_table(m), func, m.functions[func.to_u64()].function)
+    bc
+}
+
+priv fn vm_diff_leaf(bc: ByteCode, func: u32) -> bool {
+    (bc.funcs[func.to_u64()] & BC_LEAF_BIT) != 0u64
+}
+
+priv fn vm_diff_word_at(bc: ByteCode, func: u32, bb: u64, at: u64) -> u64 {
+    let base = bc.funcs[func.to_u64()] & (BC_LEAF_BIT - 1u64)
+    bc.words[bc.block_off[base + bb] + at]
+}
+
+priv fn vm_diff_word_op(bc: ByteCode, func: u32, bb: u64, at: u64) -> u64 {
+    vm_diff_word_at(bc, func, bb, at) & 255u64
+}
+
+priv fn vm_diff_sub_at(bc: ByteCode, func: u32, bb: u64, at: u64) -> u64 {
+    (vm_diff_word_at(bc, func, bb, at) >> 8u64) & 255u64
+}
+
+priv fn vm_diff_has_op(bc: ByteCode, func: u32, bb: u64, at: u64, want: u64) -> bool {
+    vm_diff_word_op(bc, func, bb, at) == want
+}
+
+priv fn vm_diff_bin_bits_m(scalar: compiler.BirScalar, op: compiler.BirBinOp, lhs: u64, rhs: u64) -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: scalar, bits: lhs } },
+        compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: scalar, bits: rhs } },
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: op, lhs: 0, rhs: 1 },
+    ], interp_ret(2))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(300u32 + i.to_u32()) }
+    let m = interp_module([interp_function(0, [blk], [0, 0, 0], [], [])])
+    m.types = [compiler.BirTypeNode.Scalar { scalar: scalar }]
+    m
+}
+
+priv fn vm_diff_unary_m(scalar: compiler.BirScalar, op: compiler.BirUnaryOp, bits: u64) -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: scalar, bits: bits } },
+        compiler.BirOp.Unary { dst: 1, ty: 0, op: op, src: 0 },
+    ], interp_ret(1))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(310u32 + i.to_u32()) }
+    let m = interp_module([interp_function(0, [blk], [0, 0], [], [])])
+    m.types = [compiler.BirTypeNode.Scalar { scalar: scalar }]
+    m
+}
+
+priv fn vm_diff_cast_m(src: compiler.BirScalar, dst: compiler.BirScalar, kind: compiler.BirCastKind, bits: u64) -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: src, bits: bits } },
+        compiler.BirOp.Cast { dst: 1, src_ty: 0, dst_ty: 1, kind: kind, src: 0 },
+    ], interp_ret(1))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(320u32 + i.to_u32()) }
+    let m = interp_module([interp_function(0, [blk], [0, 1], [], [])])
+    m.types = [compiler.BirTypeNode.Scalar { scalar: src }, compiler.BirTypeNode.Scalar { scalar: dst }]
+    m
+}
+
+priv fn vm_diff_branch_m(cond: bool) -> compiler.BirModule {
+    let b0 = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Bool { value: cond } },
+    ], compiler.BirTerminator.Branch { cond: 0, then_bb: 1u32, else_bb: 2u32, weights: Option.None })
+    let b1 = interp_block(1u32, [interp_u(0, 11)], interp_ret(0))
+    let b2 = interp_block(2u32, [interp_u(0, 22)], interp_ret(0))
+    b0.insts[0].origin = Option.Some(340u32)
+    b1.insts[0].origin = Option.Some(341u32)
+    b2.insts[0].origin = Option.Some(342u32)
+    interp_module([interp_function(0, [b0, b1, b2], [0], [], [])])
+}
+
+priv fn vm_diff_switch_m(discr: u64) -> compiler.BirModule {
+    let b0 = interp_block(0, [interp_u(0, discr)], compiler.BirTerminator.Switch {
+        discr: 0,
+        discr_ty: compiler.BirScalar.U64,
+        cases: [
+            compiler.BirSwitchCase { case: 1u64, block: 1u32 },
+            compiler.BirSwitchCase { case: 2u64, block: 2u32 },
+        ],
+        default_bb: 3u32,
+    })
+    let b1 = interp_block(1u32, [interp_u(0, 111)], interp_ret(0))
+    let b2 = interp_block(2u32, [interp_u(0, 222)], interp_ret(0))
+    let b3 = interp_block(3u32, [interp_u(0, 333)], interp_ret(0))
+    b0.insts[0].origin = Option.Some(350u32)
+    b1.insts[0].origin = Option.Some(351u32)
+    b2.insts[0].origin = Option.Some(352u32)
+    b3.insts[0].origin = Option.Some(353u32)
+    interp_module([interp_function(0, [b0, b1, b2, b3], [0], [], [])])
+}
+
+priv fn vm_diff_loop_m() -> compiler.BirModule {
+    let b0 = interp_block(0, [
+        interp_u(0, 0),
+        interp_u(1, 5),
+        interp_u(3, 0),
+    ], compiler.BirTerminator.Jump { target: 1u32 })
+    let b1 = interp_block(1u32, [
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.Lt, lhs: 0, rhs: 1 },
+    ], compiler.BirTerminator.Branch { cond: 2, then_bb: 2u32, else_bb: 3u32, weights: Option.None })
+    let b2 = interp_block(2u32, [
+        compiler.BirOp.Binary { dst: 3, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 3, rhs: 0 },
+        interp_u(4, 1),
+        compiler.BirOp.Binary { dst: 0, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 4 },
+    ], compiler.BirTerminator.Jump { target: 1u32 })
+    let b3 = interp_block(3u32, [], interp_ret(3))
+    for i in 0..b0.insts.len() { b0.insts[i].origin = Option.Some(360u32 + i.to_u32()) }
+    b1.insts[0].origin = Option.Some(370u32)
+    for i in 0..b2.insts.len() { b2.insts[i].origin = Option.Some(380u32 + i.to_u32()) }
+    interp_module([interp_function(0, [b0, b1, b2, b3], Vec.filled(5, 0u32), [], [])])
+}
+
+priv fn vm_diff_call_add_m() -> compiler.BirModule {
+    let leaf_blk = interp_block(0, [
+        compiler.BirOp.LoadPlace { dst: 0, place: interp_root(0) },
+        compiler.BirOp.LoadPlace { dst: 1, place: interp_root(1) },
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 },
+    ], interp_ret(2))
+    for i in 0..leaf_blk.insts.len() { leaf_blk.insts[i].origin = Option.Some(400u32 + i.to_u32()) }
+    let params: Vec<compiler.BirParam> = [
+        compiler.BirParam { name: "a", slot: 0, ty: 0, convention: compiler.ParamConvention.Read },
+        compiler.BirParam { name: "b", slot: 1, ty: 0, convention: compiler.ParamConvention.Read },
+    ]
+    let leaf = interp_function(5, [leaf_blk], [0, 0, 0], [interp_slot(0, 0), interp_slot(1, 0)], params)
+    let entry_blk = interp_block(0, [
+        interp_u(0, 10),
+        interp_u(1, 32),
+        compiler.BirOp.Call { dst: 2, callee: 5u32, args: [
+            compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read },
+            compiler.BirCallArg.ByValue { reg: 1, convention: compiler.ParamConvention.Read },
+        ] },
+    ], interp_ret(2))
+    for i in 0..entry_blk.insts.len() { entry_blk.insts[i].origin = Option.Some(410u32 + i.to_u32()) }
+    let entry = interp_function(0, [entry_blk], [0, 0, 0], [], [])
+    interp_module([entry, leaf])
+}
+
+priv fn vm_diff_call_nonleaf_m() -> compiler.BirModule {
+    let callee_blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 0 },
+        interp_u(1, 9),
+    ], interp_ret(1))
+    for i in 0..callee_blk.insts.len() { callee_blk.insts[i].origin = Option.Some(420u32 + i.to_u32()) }
+    let callee = interp_function(6, [callee_blk], [2, 0], [], [])
+    let entry_blk = interp_block(0, [
+        interp_u(0, 33),
+        compiler.BirOp.Call { dst: 1, callee: 6u32, args: [] },
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 },
+    ], interp_ret(2))
+    for i in 0..entry_blk.insts.len() { entry_blk.insts[i].origin = Option.Some(430u32 + i.to_u32()) }
+    let entry = interp_function(0, [entry_blk], [0, 0, 0], [], [])
+    interp_module([entry, callee])
+}
+
+priv fn vm_diff_call_trap_m() -> compiler.BirModule {
+    let callee_blk = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 200u64 } },
+        compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 100u64 } },
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 0, rhs: 1 },
+    ], interp_ret(2))
+    for i in 0..callee_blk.insts.len() { callee_blk.insts[i].origin = Option.Some(440u32 + i.to_u32()) }
+    let callee = interp_function(7, [callee_blk], [0, 0, 0], [], [])
+    let entry_blk = interp_block(0, [
+        compiler.BirOp.Call { dst: 0, callee: 7u32, args: [] },
+    ], interp_ret(0))
+    entry_blk.insts[0].origin = Option.Some(451u32)
+    let entry = interp_function(0, [entry_blk], [0], [], [])
+    let m = interp_module([entry, callee])
+    m.types = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }]
+    m
+}
+
+priv fn vm_diff_agg_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        interp_u(0, 11),
+        interp_u(1, 22),
+        compiler.BirOp.MakeTuple { dst: 2, ty: 0, elems: [0, 1] },
+        compiler.BirOp.ExtractField { dst: 3, base: 2, base_ty: 0, field_idx: 1 },
+        compiler.BirOp.MakeStruct { dst: 4, struct_hash: 0, fields: [0, 3] },
+        compiler.BirOp.ExtractField { dst: 5, base: 4, base_ty: 0, field_idx: 0 },
+        compiler.BirOp.MakeEnum { dst: 6, enum_hash: 0, variant_idx: 2, fields: [3] },
+        compiler.BirOp.ExtractEnumTag { dst: 7, enum_hash: 0, src: 6 },
+        compiler.BirOp.Copy { dst: 8, src: 7 },
+        compiler.BirOp.DropSlot { slot: 0 },
+        compiler.BirOp.StorePlace { place: interp_root(1), src: 5 },
+        compiler.BirOp.LoadPlace { dst: 9, place: interp_root(1) },
+        compiler.BirOp.ExtractEnumField { dst: 10, enum_hash: 0, variant_idx: 2, field_idx: 0, src: 6 },
+        compiler.BirOp.Binary { dst: 11, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 8, rhs: 9 },
+        compiler.BirOp.Binary { dst: 12, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 11, rhs: 10 },
+    ], interp_ret(12))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(500u32 + i.to_u32()) }
+    interp_module([interp_function(0, [blk], Vec.filled(13, 0u32), [interp_slot(0, 0), interp_slot(1, 0)], [])])
+}
+
+priv fn vm_diff_seq_u64_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 0 },
+        compiler.BirOp.StorePlace { place: interp_root(0), src: 0 },
+        interp_u(1, 7),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 1 },
+        interp_u(2, 9),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 2 },
+        compiler.BirOp.BufLen { dst: 3, source: compiler.BirBufRead.Place { place: interp_root(0) } },
+        interp_u(4, 0),
+        compiler.BirOp.BufGet { dst: 5, source: compiler.BirBufRead.Place { place: interp_root(0) }, index: 4, bounds: compiler.Bounds.Checked, take: false },
+        interp_u(6, 1),
+        interp_u(7, 42),
+        compiler.BirOp.BufSet { place: interp_root(0), index: 6, elem: 7, bounds: compiler.Bounds.Checked, taken: false },
+        compiler.BirOp.BufGet { dst: 8, source: compiler.BirBufRead.Place { place: interp_root(0) }, index: 6, bounds: compiler.Bounds.Checked, take: false },
+        compiler.BirOp.Binary { dst: 9, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 5, rhs: 8 },
+        compiler.BirOp.Binary { dst: 10, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 9, rhs: 3 },
+    ], interp_ret(10))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(510u32 + i.to_u32()) }
+    let regs: Vec<u32> = Vec.filled(11, 0u32)
+    regs[0] = 2u32
+    interp_module([interp_function(0, [blk], regs, [interp_slot(0, 2)], [])])
+}
+
+priv fn vm_diff_seq_u8_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 3 },
+        compiler.BirOp.StorePlace { place: interp_root(0), src: 0 },
+        interp_u(1, 255),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 1 },
+        compiler.BirOp.BufLen { dst: 2, source: compiler.BirBufRead.Place { place: interp_root(0) } },
+        interp_u(3, 0),
+        compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: interp_root(0) }, index: 3, bounds: compiler.Bounds.Checked, take: false },
+        compiler.BirOp.Binary { dst: 5, operand_ty: 0, op: compiler.BirBinOp.IntAddChecked, lhs: 4, rhs: 2 },
+    ], interp_ret(5))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(530u32 + i.to_u32()) }
+    let regs: Vec<u32> = Vec.filled(6, 0u32)
+    regs[0] = 4u32
+    let m = interp_module([interp_function(0, [blk], regs, [interp_slot(0, 4)], [])])
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Bool,
+        compiler.BirTypeNode.Buf { elem: 0 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Buf { elem: 3 },
+    ]
+    m
+}
+
+priv fn vm_diff_buf_get_oob_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 0 },
+        compiler.BirOp.StorePlace { place: interp_root(0), src: 0 },
+        interp_u(1, 5),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 1 },
+        compiler.BirOp.BufLen { dst: 2, source: compiler.BirBufRead.Place { place: interp_root(0) } },
+        interp_u(3, 1),
+        compiler.BirOp.BufGet { dst: 4, source: compiler.BirBufRead.Place { place: interp_root(0) }, index: 3, bounds: compiler.Bounds.Checked, take: false },
+    ], interp_ret(4))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(550u32 + i.to_u32()) }
+    let regs: Vec<u32> = Vec.filled(5, 0u32)
+    regs[0] = 2u32
+    interp_module([interp_function(0, [blk], regs, [interp_slot(0, 2)], [])])
+}
+
+priv fn vm_diff_nested_agg_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        interp_u(0, 11),
+        interp_u(1, 22),
+        compiler.BirOp.MakeTuple { dst: 2, ty: 0, elems: [0, 1] },
+        compiler.BirOp.MakeEnum { dst: 3, enum_hash: 0, variant_idx: 2, fields: [1] },
+        compiler.BirOp.MakeTuple { dst: 4, ty: 0, elems: [2, 3] },
+    ], interp_ret(4))
+    interp_module([interp_function(0, [blk], [0, 0, 0, 0, 0], [], [])])
+}
+
+priv fn vm_diff_seq_u64_direct_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 0 },
+        compiler.BirOp.StorePlace { place: interp_root(0), src: 0 },
+        interp_u(1, 11),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 1 },
+        interp_u(2, 22),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 2 },
+        interp_u(3, 33),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 3 },
+        compiler.BirOp.LoadPlace { dst: 4, place: interp_root(0) },
+    ], interp_ret(4))
+    let regs: Vec<u32> = Vec.filled(5, 0u32)
+    regs[0] = 2u32
+    regs[4] = 2u32
+    interp_module([interp_function(0, [blk], regs, [interp_slot(0, 2)], [])])
+}
+
+priv fn vm_diff_seq_u8_direct_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.BufNew { dst: 0, elem_ty: 3 },
+        compiler.BirOp.StorePlace { place: interp_root(0), src: 0 },
+        interp_u(1, 0x2au64),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 1 },
+        interp_u(2, 0x7fu64),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 2 },
+        interp_u(3, 0x91u64),
+        compiler.BirOp.BufPush { place: interp_root(0), elem: 3 },
+        compiler.BirOp.LoadPlace { dst: 4, place: interp_root(0) },
+    ], interp_ret(4))
+    let regs: Vec<u32> = Vec.filled(5, 0u32)
+    regs[0] = 4u32
+    regs[4] = 4u32
+    let m = interp_module([interp_function(0, [blk], regs, [interp_slot(0, 4)], [])])
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Bool,
+        compiler.BirTypeNode.Buf { elem: 0 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Buf { elem: 3 },
+    ]
+    m
+}
+
+priv fn vm_diff_str_const_m() -> compiler.BirModule {
+    let blk = interp_block(0, [
+        compiler.BirOp.StrConst { dst: 0, value: "hello" },
+        compiler.BirOp.StrLen { dst: 1, src: 0 },
+    ], interp_ret(0))
+    let m = interp_module([interp_function(0, [blk], [3, 0], [], [])])
+    m.types.push(compiler.BirTypeNode.Str)
+    m
+}
+
+priv fn vm_diff_meta_read_m(args_present: bool) -> compiler.BirModule {
+    let ops: Vec<compiler.BirOp> = if args_present {
+        [
+            compiler.BirOp.MakeEnum { dst: 0, enum_hash: 0, variant_idx: 0, fields: [] },
+            compiler.BirOp.Call { dst: 1, callee: 1u32, args: [
+                compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read },
+            ] },
+        ]
+    } else {
+        [
+            compiler.BirOp.Call { dst: 1, callee: 1u32, args: [] },
+        ]
+    }
+    let blk = interp_block(0, ops, interp_ret(1))
+    for i in 0..blk.insts.len() { blk.insts[i].origin = Option.Some(600u32 + i.to_u32()) }
+    let regs: Vec<u32> = if args_present { [0u32, 1u32] } else { [1u32, 1u32] }
+    let m = interp_module([interp_function(0, [blk], regs, [], [])])
+    m.names = [compiler.BirName { def: 1u32, name: "std.meta.is_read" }]
+    m.refs = interp_refs("demo.entry", m.names)
+    m
+}
+
+test "vm diff: scalar ALU, unary, and casts lower to fast words and match traced" {
+    let bins: Vec<(compiler.BirScalar, compiler.BirBinOp, u64, u64, u64, u64)> = [
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntAddWrap, std.u64.MAX, 1u64, 0u64, BC_ADD),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntSubWrap, 0u64, 1u64, std.u64.MAX, BC_SUB),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntMulWrap, 0x8000_0000_0000_0000u64, 2u64, 0u64, BC_MUL),
+        (compiler.BirScalar.U64, compiler.BirBinOp.BitAnd, 0xf0f0u64, 0x0ff0u64, 0x00f0u64, BC_AND),
+        (compiler.BirScalar.U64, compiler.BirBinOp.BitOr, 0xf0f0u64, 0x0ff0u64, 0xfff0u64, BC_OR),
+        (compiler.BirScalar.U64, compiler.BirBinOp.BitXor, 0xf0f0u64, 0x0ff0u64, 0xff00u64, BC_XOR),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntAddChecked, std.u64.MAX - 1u64, 1u64, std.u64.MAX, BC_UADD),
+        (compiler.BirScalar.U32, compiler.BirBinOp.ShlChecked, 1u64, 31u64, 0x8000_0000u64, BC_SHL),
+        (compiler.BirScalar.U64, compiler.BirBinOp.ShrChecked, 0x8000_0000_0000_0000u64, 1u64, 0x4000_0000_0000_0000u64, BC_SHR),
+        (compiler.BirScalar.I32, compiler.BirBinOp.ShrChecked, 0xffff_fff8u64, 1u64, 0xffff_fffcu64, BC_SHR),
+        (compiler.BirScalar.I32, compiler.BirBinOp.IntAddChecked, 0xffff_fffdu64, 1u64, 0xffff_fffeu64, BC_SADD),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntMulChecked, 6u64, 7u64, 42u64, BC_MULC),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntDivChecked, 100u64, 7u64, 14u64, BC_DIV),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntRemChecked, 100u64, 7u64, 2u64, BC_REM),
+    ]
+    for (sc, op, a, b, want, word) in bins {
+        let m = vm_diff_bin_bits_m(sc, op, a, b)
+        let bc = vm_diff_lower(m, 0)
+        assert vm_diff_leaf(bc, 0)
+        assert vm_diff_has_op(bc, 0, 0, 2, word)
+        let _ = vm_diff_expect_bits(m, want)?
+    }
+
+    let bin_traps: Vec<(compiler.BirScalar, compiler.BirBinOp, u64, u64, compiler.BirTrapKind, u64)> = [
+        (compiler.BirScalar.U8, compiler.BirBinOp.IntAddChecked, 200u64, 100u64, compiler.BirTrapKind.IntegerOverflow, BC_UADD),
+        (compiler.BirScalar.I32, compiler.BirBinOp.IntAddChecked, 0x7fff_ffffu64, 1u64, compiler.BirTrapKind.IntegerOverflow, BC_SADD),
+        (compiler.BirScalar.I64, compiler.BirBinOp.IntSubChecked, 0x8000_0000_0000_0000u64, 1u64, compiler.BirTrapKind.IntegerOverflow, BC_SSUB),
+        (compiler.BirScalar.U8, compiler.BirBinOp.IntSubChecked, 3u64, 4u64, compiler.BirTrapKind.IntegerOverflow, BC_USUB),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntMulChecked, 0xffff_ffff_ffff_ffffu64, 2u64, compiler.BirTrapKind.IntegerOverflow, BC_MULC),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntDivChecked, 100u64, 0u64, compiler.BirTrapKind.DivisionByZero, BC_DIV),
+        (compiler.BirScalar.U64, compiler.BirBinOp.IntRemChecked, 100u64, 0u64, compiler.BirTrapKind.DivisionByZero, BC_REM),
+        (compiler.BirScalar.I32, compiler.BirBinOp.IntDivChecked, 0x8000_0000u64, 0xffff_ffffu64, compiler.BirTrapKind.IntegerOverflow, BC_DIV),
+        (compiler.BirScalar.I32, compiler.BirBinOp.ShlChecked, 1u64, 32u64, compiler.BirTrapKind.ShiftOutOfBounds, BC_SHL),
+    ]
+    for (sc, op, a, b, kind, word) in bin_traps {
+        let m = vm_diff_bin_bits_m(sc, op, a, b)
+        let bc = vm_diff_lower(m, 0)
+        assert vm_diff_leaf(bc, 0)
+        assert vm_diff_has_op(bc, 0, 0, 2, word)
+        let _ = vm_diff_trap(m, Budget { max_steps: 100 }, kind, 0u32, 3u64, Option.Some(302u32))?
+    }
+
+    let unary_cases: Vec<(compiler.BirScalar, compiler.BirUnaryOp, u64, u64, u64)> = [
+        (compiler.BirScalar.I32, compiler.BirUnaryOp.IntNegChecked, 5u64, 0xffff_fffbu64, BC_NEG),
+        (compiler.BirScalar.I32, compiler.BirUnaryOp.BitNot, 0x0000_00f0u64, 0xffff_ff0fu64, BC_BITNOT),
+        (compiler.BirScalar.U64, compiler.BirUnaryOp.TrailingZeros, 0x0000_0000_0000_0080u64, 7u64, BC_CTZ),
+        (compiler.BirScalar.U64, compiler.BirUnaryOp.LeadingZeros, 1u64, 63u64, BC_CLZ),
+        (compiler.BirScalar.U64, compiler.BirUnaryOp.PopCount, 0x0000_0000_0000_00f0u64, 4u64, BC_POPCNT),
+        (compiler.BirScalar.U32, compiler.BirUnaryOp.SwapBytes, 0x1234_5678u64, 0x7856_3412u64, BC_BSWAP),
+    ]
+    for (sc, op, a, want, word) in unary_cases {
+        let m = vm_diff_unary_m(sc, op, a)
+        let bc = vm_diff_lower(m, 0)
+        assert vm_diff_leaf(bc, 0)
+        assert vm_diff_has_op(bc, 0, 0, 1, word)
+        let _ = vm_diff_expect_bits(m, want)?
+    }
+    let neg_m = vm_diff_unary_m(compiler.BirScalar.I32, compiler.BirUnaryOp.IntNegChecked, 0x8000_0000u64)
+    let _ = vm_diff_trap(neg_m, Budget { max_steps: 100 }, compiler.BirTrapKind.IntegerOverflow, 0u32, 2u64, Option.Some(311u32))?
+
+    let bool_blk = interp_block(0, [
+        compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Bool { value: true } },
+        compiler.BirOp.Unary { dst: 1, ty: 1, op: compiler.BirUnaryOp.BoolNot, src: 0 },
+    ], interp_ret(1))
+    bool_blk.insts[0].origin = Option.Some(330u32)
+    bool_blk.insts[1].origin = Option.Some(331u32)
+    let bool_m = interp_module([interp_function(0, [bool_blk], [1, 1], [], [])])
+    let bool_bc = vm_diff_lower(bool_m, 0)
+    assert vm_diff_leaf(bool_bc, 0) && vm_diff_has_op(bool_bc, 0, 0, 1, BC_NOT)
+    let _ = vm_diff_expect_bool(bool_m, false)?
+
+    let trunc_m = vm_diff_cast_m(compiler.BirScalar.U32, compiler.BirScalar.U8, compiler.BirCastKind.IntTrunc, 0x1234_5678u64)
+    let trunc_bc = vm_diff_lower(trunc_m, 0)
+    assert vm_diff_leaf(trunc_bc, 0) && vm_diff_has_op(trunc_bc, 0, 0, 1, BC_MASK)
+    let _ = vm_diff_expect_bits(trunc_m, 0x78u64)?
+
+    let sext_m = vm_diff_cast_m(compiler.BirScalar.I8, compiler.BirScalar.I64, compiler.BirCastKind.IntExtendSigned, 0x80u64)
+    let sext_bc = vm_diff_lower(sext_m, 0)
+    assert vm_diff_leaf(sext_bc, 0) && vm_diff_has_op(sext_bc, 0, 0, 1, BC_SEXT)
+    let _ = vm_diff_expect_bits(sext_m, 0xffff_ffff_ffff_ff80u64)?
+
+    let zext_m = vm_diff_cast_m(compiler.BirScalar.U8, compiler.BirScalar.U64, compiler.BirCastKind.IntExtendUnsigned, 0x80u64)
+    let zext_bc = vm_diff_lower(zext_m, 0)
+    assert vm_diff_leaf(zext_bc, 0) && vm_diff_has_op(zext_bc, 0, 0, 1, BC_MASK)
+    let _ = vm_diff_expect_bits(zext_m, 0x80u64)?
+}
+
+test "vm diff: control flow and loops match traced with budget and origins" {
+    let branch_true = vm_diff_branch_m(true)
+    let btc = vm_diff_lower(branch_true, 0)
+    assert vm_diff_leaf(btc, 0) && vm_diff_has_op(btc, 0, 0, 1, BC_BRANCH)
+    let _ = vm_diff_expect_bits(branch_true, 11)?
+
+    let branch_false = vm_diff_branch_m(false)
+    let bfc = vm_diff_lower(branch_false, 0)
+    assert vm_diff_leaf(bfc, 0) && vm_diff_has_op(bfc, 0, 0, 1, BC_BRANCH)
+    let _ = vm_diff_expect_bits(branch_false, 22)?
+
+    let sw1 = vm_diff_switch_m(1u64)
+    let swbc = vm_diff_lower(sw1, 0)
+    assert !vm_diff_leaf(swbc, 0) && vm_diff_has_op(swbc, 0, 0, 1, BC_SWITCH)
+    let _ = vm_diff_expect_bits(sw1, 111)?
+    let _ = vm_diff_expect_bits(vm_diff_switch_m(2u64), 222)?
+    let _ = vm_diff_expect_bits(vm_diff_switch_m(0u64), 333)?
+
+    let loop_m = vm_diff_loop_m()
+    let lbc = vm_diff_lower(loop_m, 0)
+    assert vm_diff_leaf(lbc, 0) && vm_diff_has_op(lbc, 0, 2, 0, BC_UADD) && vm_diff_has_op(lbc, 0, 2, 2, BC_UADD)
+    let _ = vm_diff_expect_bits(loop_m, 10)?
+    let _ = vm_diff_trap(loop_m, Budget { max_steps: 8 }, compiler.BirTrapKind.StepBudgetExceeded, 0u32, 9u64, Option.Some(382u32))?
+}
+
+test "vm diff: calls match traced for leaf, non-leaf, callee traps, and call-boundary budgets" {
+    let add_m = vm_diff_call_add_m()
+    let entry_bc = vm_diff_lower(add_m, 0)
+    assert !vm_diff_leaf(entry_bc, 0) && vm_diff_has_op(entry_bc, 0, 0, 2, BC_CALL)
+    let leaf_bc = vm_diff_lower(add_m, 1)
+    assert vm_diff_leaf(leaf_bc, 1) && vm_diff_has_op(leaf_bc, 1, 0, 0, BC_LOAD) && vm_diff_has_op(leaf_bc, 1, 0, 2, BC_UADD)
+    let _ = vm_diff_expect_bits(add_m, 42)?
+    let _ = vm_diff_trap(add_m, Budget { max_steps: 2 }, compiler.BirTrapKind.StepBudgetExceeded, 0u32, 3u64, Option.Some(412u32))?
+
+    let nonleaf_m = vm_diff_call_nonleaf_m()
+    let nl_entry = vm_diff_lower(nonleaf_m, 0)
+    assert !vm_diff_leaf(nl_entry, 0) && vm_diff_has_op(nl_entry, 0, 0, 1, BC_CALL)
+    let nl_callee = vm_diff_lower(nonleaf_m, 1)
+    assert !vm_diff_leaf(nl_callee, 1) && vm_diff_has_op(nl_callee, 1, 0, 0, BC_SLOW)
+    let _ = vm_diff_expect_bits(nonleaf_m, 42)?
+
+    let trap_m = vm_diff_call_trap_m()
+    let trap_bc = vm_diff_lower(trap_m, 0)
+    assert !vm_diff_leaf(trap_bc, 0) && vm_diff_has_op(trap_bc, 0, 0, 0, BC_CALL)
+    let trap_callee_bc = vm_diff_lower(trap_m, 1)
+    assert vm_diff_leaf(trap_callee_bc, 1) && vm_diff_has_op(trap_callee_bc, 1, 0, 2, BC_UADD)
+    let _ = vm_diff_trap(trap_m, Budget { max_steps: 100 }, compiler.BirTrapKind.IntegerOverflow, 1u32, 4u64, Option.Some(442u32))?
+}
+
+test "vm diff: aggregates, places, and sequences match traced" {
+    let agg_m = vm_diff_agg_m()
+    let agg_bc = vm_diff_lower(agg_m, 0)
+    assert !vm_diff_leaf(agg_bc, 0)
+    assert vm_diff_has_op(agg_bc, 0, 0, 2, BC_MAKE_STRUCT)
+    assert vm_diff_has_op(agg_bc, 0, 0, 3, BC_GET_FIELD)
+    assert vm_diff_has_op(agg_bc, 0, 0, 6, BC_MAKE_ENUM)
+    assert vm_diff_has_op(agg_bc, 0, 0, 7, BC_ENUM_TAG)
+    assert vm_diff_has_op(agg_bc, 0, 0, 12, BC_ENUM_FIELD)
+    let _ = vm_diff_expect_bits(agg_m, 35)?
+
+    let seq_m = vm_diff_seq_u64_m()
+    let seq_bc = vm_diff_lower(seq_m, 0)
+    assert !vm_diff_leaf(seq_bc, 0)
+    assert vm_diff_has_op(seq_bc, 0, 0, 3, BC_BUFPUSH) && vm_diff_sub_at(seq_bc, 0, 0, 3) == 0u64
+    assert vm_diff_has_op(seq_bc, 0, 0, 6, BC_BUFLEN)
+    assert vm_diff_has_op(seq_bc, 0, 0, 8, BC_BUFGET)
+    assert vm_diff_has_op(seq_bc, 0, 0, 11, BC_SLOW)
+    let _ = vm_diff_expect_bits(seq_m, 51)?
+
+    let u8_m = vm_diff_seq_u8_m()
+    let u8_bc = vm_diff_lower(u8_m, 0)
+    assert !vm_diff_leaf(u8_bc, 0)
+    assert vm_diff_has_op(u8_bc, 0, 0, 3, BC_BUFPUSH) && vm_diff_sub_at(u8_bc, 0, 0, 3) == 1u64
+    let _ = vm_diff_expect_bits(u8_m, 256)?
+
+    let oob_m = vm_diff_buf_get_oob_m()
+    let oob_bc = vm_diff_lower(oob_m, 0)
+    assert !vm_diff_leaf(oob_bc, 0) && vm_diff_has_op(oob_bc, 0, 0, 6, BC_BUFGET)
+    let out = vm_diff_check(oob_m, [], [], Budget { max_steps: 100 })?
+    assert out is VmDiffOutcome.Trap { kind_code, func, steps, site, .. } && kind_code == compiler.trap_code(compiler.BirTrapKind.BoundsCheck) && func == 0u32 && steps == 7u64 && site == Option<u32>.Some(556)
+}
+
+test "vm diff: BC_META_HOST normal, gap, and budget trap match traced" {
+    let read_m = vm_diff_meta_read_m(true)
+    let read_bc = vm_diff_lower(read_m, 0)
+    assert !vm_diff_leaf(read_bc, 0)
+    assert vm_diff_has_op(read_bc, 0, 0, 0, BC_MAKE_ENUM)
+    assert vm_diff_has_op(read_bc, 0, 0, 1, BC_META_HOST)
+    let read_out = vm_diff_expect_bool(read_m, true)?
+    assert read_out is VmDiffOutcome.Ok { steps, .. } && steps == 3u64
+
+    let gap_m = vm_diff_meta_read_m(false)
+    let gap_bc = vm_diff_lower(gap_m, 0)
+    assert !vm_diff_leaf(gap_bc, 0) && vm_diff_has_op(gap_bc, 0, 0, 0, BC_META_HOST)
+    let gap_out = vm_diff_check(gap_m, [], [], Budget { max_steps: 100 })?
+    assert gap_out is VmDiffOutcome.Gap { what } && what == "meta host is_read: expected 1 args, got 0"
+
+    let budget_m = vm_diff_meta_read_m(true)
+    let _ = vm_diff_trap(budget_m, Budget { max_steps: 1 }, compiler.BirTrapKind.StepBudgetExceeded, 0u32, 2u64, Option.Some(601u32))?
+}
+
+test "vm diff: returned Val.Cell and Val.Str fixtures match traced with full contents" {
+    let nested_m = vm_diff_nested_agg_m()
+    let nested_bc = vm_diff_lower(nested_m, 0)
+    assert !vm_diff_leaf(nested_bc, 0)
+    assert vm_diff_has_op(nested_bc, 0, 0, 2, BC_MAKE_STRUCT)
+    assert vm_diff_has_op(nested_bc, 0, 0, 3, BC_MAKE_ENUM)
+    assert vm_diff_has_op(nested_bc, 0, 0, 4, BC_MAKE_STRUCT)
+    let _ = vm_diff_expect_val(nested_m, 0u32, Budget { max_steps: 1000 }, "r2:r2:n11,n22,,e2:1:n22,,")?
+
+    let buf64_m = vm_diff_seq_u64_direct_m()
+    let buf64_bc = vm_diff_lower(buf64_m, 0)
+    assert !vm_diff_leaf(buf64_bc, 0)
+    assert vm_diff_has_op(buf64_bc, 0, 0, 3, BC_BUFPUSH) && vm_diff_sub_at(buf64_bc, 0, 0, 3) == 0u64
+    assert vm_diff_has_op(buf64_bc, 0, 0, 5, BC_BUFPUSH) && vm_diff_sub_at(buf64_bc, 0, 0, 5) == 0u64
+    assert vm_diff_has_op(buf64_bc, 0, 0, 7, BC_BUFPUSH) && vm_diff_sub_at(buf64_bc, 0, 0, 7) == 0u64
+    let _ = vm_diff_expect_val(buf64_m, 0u32, Budget { max_steps: 1000 }, "q3:n11,n22,n33,")?
+
+    let buf8_m = vm_diff_seq_u8_direct_m()
+    let buf8_bc = vm_diff_lower(buf8_m, 0)
+    assert !vm_diff_leaf(buf8_bc, 0)
+    assert vm_diff_has_op(buf8_bc, 0, 0, 3, BC_BUFPUSH) && vm_diff_sub_at(buf8_bc, 0, 0, 3) == 1u64
+    assert vm_diff_has_op(buf8_bc, 0, 0, 5, BC_BUFPUSH) && vm_diff_sub_at(buf8_bc, 0, 0, 5) == 1u64
+    assert vm_diff_has_op(buf8_bc, 0, 0, 7, BC_BUFPUSH) && vm_diff_sub_at(buf8_bc, 0, 0, 7) == 1u64
+    let _ = vm_diff_expect_val(buf8_m, 0u32, Budget { max_steps: 1000 }, "y3:42,127,145,")?
+
+    let str_m = vm_diff_str_const_m()
+    let str_bc = vm_diff_lower(str_m, 0)
+    assert vm_diff_has_op(str_bc, 0, 0, 0, BC_STR_CONST)
+    assert vm_diff_has_op(str_bc, 0, 0, 1, BC_STR_LEN)
+    let _ = vm_diff_expect_val(str_m, 0u32, Budget { max_steps: 1000 }, "s5:hello:m0:c0")?
+}

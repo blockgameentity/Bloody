@@ -1,0 +1,410 @@
+/// BoxTicket handle claiming, drop helpers, vocab refcounting, and shared L2 mask cache.
+namespace grammar;
+
+@inline
+priv fn spin_backoff(iters: u64) {
+    let k: u64 = 0u64;
+    while k < iters {
+        let _ = std.u64.black_box(k);
+        k += 1u64;
+    };
+}
+
+@inline
+priv fn handle_looks_valid(h: u64) -> bool {
+    h != 0u64 && (h & 0xffffu64) != 0u64 && (h >> 16u64) != 0u64
+}
+
+/// Claim a hot-box handle exclusively (`Invalid` returns `.None` immediately; `Busy` retries with
+/// bounded exponential backoff up to `max_spins` attempts and `max_backoff` delay iterations).
+priv fn claim_box_ticket_bounded<T: std.Storable + ?std.Discard>(h: u64, key: std.hot.BoxKey<T>, max_spins: u64, max_backoff: u64) -> Option<std.hot.BoxTicket<T>> {
+    if !handle_looks_valid(h) { return .None };
+    let tries: u64 = 0u64;
+    let backoff: u64 = 4u64;
+    while tries < max_spins {
+        match std.hot.try_box_ticket<T>(h, key) {
+            .Claimed(t) => { return .Some(move t) }
+            .Invalid => { return .None }
+            .Busy => {
+                tries += 1u64;
+                if tries > 8u64 {
+                    spin_backoff(backoff);
+                    if backoff < max_backoff { backoff = backoff << 1u64; };
+                };
+            }
+        };
+    };
+    .None
+}
+
+priv fn claim_matcher(matcher_h: u64) -> Option<std.hot.BoxTicket<MatcherEntry>> {
+    claim_box_ticket_bounded<MatcherEntry>(matcher_h, MATCHER_KEY, MAX_BUSY_SPINS, 128u64)
+}
+
+priv fn claim_grammar(grammar_h: u64) -> Option<std.hot.BoxTicket<GrammarEntry>> {
+    claim_box_ticket_bounded<GrammarEntry>(grammar_h, GRAMMAR_KEY, MAX_GRAMMAR_BUSY_SPINS, 256u64)
+}
+
+priv fn claim_vocab_pool(vocab_h: u64) -> Option<std.hot.BoxTicket<VocabPool>> {
+    claim_box_ticket_bounded<VocabPool>(vocab_h, VOCAB_POOL_KEY, MAX_BUSY_SPINS, 256u64)
+}
+
+priv fn claim_vocab_pool_unbounded(vocab_h: u64) -> Option<std.hot.BoxTicket<VocabPool>> {
+    if !handle_looks_valid(vocab_h) { return .None };
+    let backoff: u64 = 4u64;
+    loop {
+        match std.hot.try_box_ticket<VocabPool>(vocab_h, VOCAB_POOL_KEY) {
+            .Claimed(t) => { return .Some(move t) }
+            .Invalid => { return .None }
+            .Busy => {
+                spin_backoff(backoff);
+                if backoff < 256u64 { backoff = backoff << 1u64; };
+            }
+        };
+    }
+}
+
+priv fn drop_vocab_pool_inner(move vp: VocabPool) {
+    let VocabPool {
+        vocab, vocab_id: _, refs: _, user_freed: _, closed: _, n_tokens: _,
+        logits_vocab_size: _, mask_words: _, dialect: _, last_err: _,
+    } = move vp;
+    std.sync.Shared.release<VocabIndex>(move vocab);
+}
+
+priv fn drop_grammar_entry(move ge: GrammarEntry) {
+    let GrammarEntry { vocab_h: _, vocab_id: _, n_tokens: _, mask_words: _, vocab, grammar, cache } = move ge;
+    std.sync.Shared.release<VocabIndex>(move vocab);
+    std.sync.Shared.release<CompiledGrammar>(move grammar);
+    release_shared_cache(move cache);
+}
+
+priv fn drop_matcher_entry(move me: MatcherEntry) {
+    let MatcherEntry { inner } = move me;
+    for raw in move inner {
+        let MatcherInner {
+            vocab_h: _, vocab_id: _, n_tokens: _, mask_words: _, vocab, grammar, cache,
+            matcher: _, saved_set_scratch: _, cache_key_scratch: _, last_l2_hash: _, last_l2_valid: _,
+            draft_det_scratch: _, draft_set_scratch: _, draft_set_off: _, draft_set_cnt: _,
+            draft_set_trig: _, draft_set_term: _,
+        } = move raw;
+        std.sync.Shared.release<VocabIndex>(move vocab);
+        std.sync.Shared.release<CompiledGrammar>(move grammar);
+        release_shared_cache(move cache);
+    };
+}
+
+/// Retain `vocab_h` from a public caller (rejects `user_freed` or `closed` handles immediately)
+/// and share its `Shared<VocabIndex>` handle in a single lease.
+priv fn retain_vocab_public(vocab_h: u64) -> Option<VocabRetained> {
+    let _lease_tok: std.hot.BoxTicket<VocabPool> = match claim_vocab_pool(vocab_h) { .Some(__t) => move __t, .None => { return .None } };
+    let (lease, vp) = std.hot.box_open<VocabPool>(move _lease_tok);
+    if vp.user_freed || vp.closed {
+        std.hot.box_restore<VocabPool>(move lease, move vp);
+        return .None
+    };
+    vp.refs += 1u64;
+    let info = VocabRetained {
+        vocab: std.sync.Shared.share<VocabIndex>(vp.vocab),
+        vocab_id: vp.vocab_id,
+        dialect: vp.dialect,
+        n_tokens: vp.n_tokens,
+        mask_words: vp.mask_words,
+    };
+    std.hot.box_restore<VocabPool>(move lease, move vp);
+    .Some(move info)
+}
+
+priv fn release_vocab(vocab_h: u64) {
+    let _lease_tok: std.hot.BoxTicket<VocabPool> = match claim_vocab_pool_unbounded(vocab_h) { .Some(__t) => move __t, .None => { return } };
+    let (lease, vp) = std.hot.box_open<VocabPool>(move _lease_tok);
+    if vp.refs > 0u64 { vp.refs -= 1u64; };
+    if vp.user_freed && vp.refs == 0u64 {
+        vp.closed = true;
+        std.hot.box_retire<VocabPool>(move lease);
+        drop_vocab_pool_inner(move vp);
+        return
+    };
+    std.hot.box_restore<VocabPool>(move lease, move vp);
+}
+
+/// Share the atomic-RC `Shared<VocabIndex>` handle from a retained, open `vocab_h` (zero deep copy).
+priv fn borrow_vocab_shared(vocab_h: u64) -> Option<std.sync.Shared<VocabIndex>> {
+    if !handle_looks_valid(vocab_h) { return .None };
+    let tok: std.hot.BoxTicket<VocabPool> = match claim_vocab_pool_unbounded(vocab_h) {
+        .Some(__t) => move __t,
+        .None => { return .None }
+    };
+    let (lease, vp) = std.hot.box_open<VocabPool>(move tok);
+    if vp.closed || vp.user_freed {
+        std.hot.box_restore<VocabPool>(move lease, move vp);
+        return .None
+    };
+    let sv: std.sync.Shared<VocabIndex> = std.sync.Shared.share<VocabIndex>(vp.vocab);
+    std.hot.box_restore<VocabPool>(move lease, move vp);
+    .Some(move sv)
+}
+
+priv fn record_vocab_err(vocab_h: u64, err_code: i32) {
+    let _lease_tok: std.hot.BoxTicket<VocabPool> = match claim_vocab_pool(vocab_h) { .Some(__t) => move __t, .None => { return } };
+    let (lease, vp) = std.hot.box_open<VocabPool>(move _lease_tok);
+    if !vp.closed && !vp.user_freed {
+        vp.last_err = err_code;
+    };
+    std.hot.box_restore<VocabPool>(move lease, move vp);
+}
+
+// ============================================================================
+// Refcounted Shared L2 Mask Cache (futex-backed, out-of-lock row copy)
+// ============================================================================
+
+priv fn pop_shared_row(mut b: buf<std.sync.Shared<Vec<u32>>>) -> std.sync.Shared<Vec<u32>> {
+    b.pop()
+}
+
+priv fn replace_shared_row(
+    mut b: buf<std.sync.Shared<Vec<u32>>>,
+    wr: u64,
+    move new_row: std.sync.Shared<Vec<u32>>,
+) -> std.sync.Shared<Vec<u32>> {
+    b.push(move new_row);
+    let last: u64 = b.len() - 1u64;
+    if wr != last { b.swap(wr, last); };
+    b.pop()
+}
+
+priv fn clear_shared_cache_rows(move rows: Vec<std.sync.Shared<Vec<u32>>>) {
+    for r in move rows {
+        std.sync.Shared.release<Vec<u32>>(move r);
+    };
+}
+
+priv fn drop_shared_cache(move sc: SharedMaskCache) {
+    let SharedMaskCache { mask_words: _, key_hash: _, key_off: _, key_len: _, row_idx: _, key_words: _, rows } = move sc;
+    clear_shared_cache_rows(move rows);
+}
+
+priv fn alloc_shared_cache(mask_words: u32) -> std.sync.Shared<std.sync.Mutex<SharedMaskCache>> {
+    let sc = SharedMaskCache {
+        mask_words,
+        key_hash: [],
+        key_off: [],
+        key_len: [],
+        row_idx: [],
+        key_words: [],
+        rows: [],
+    };
+    std.sync.Shared.new_mutex<SharedMaskCache>(move sc)
+}
+
+@inline
+priv fn retain_shared_cache(
+    cache: std.sync.Shared<std.sync.Mutex<SharedMaskCache>>,
+) -> std.sync.Shared<std.sync.Mutex<SharedMaskCache>> {
+    std.sync.Shared.share<std.sync.Mutex<SharedMaskCache>>(cache)
+}
+
+@inline
+priv fn release_shared_cache(move cache: std.sync.Shared<std.sync.Mutex<SharedMaskCache>>) {
+    std.sync.Shared.release_mutex_with<SharedMaskCache>(move cache, { move sc: SharedMaskCache =>
+        drop_shared_cache(move sc);
+    });
+}
+
+priv fn shared_cache_try_probe(
+    cache: std.sync.Shared<std.sync.Mutex<SharedMaskCache>>,
+    key_hash: u64,
+    key: [u32],
+    mw: u64,
+    mut out: [u32],
+) -> bool {
+    if out.len() < mw { return false };
+    let klen: u64 = key.len();
+    let hit_row: Option<std.sync.Shared<Vec<u32>>> = std.sync.Shared.with_mutex<SharedMaskCache, Option<std.sync.Shared<Vec<u32>>>>(cache, { mut sc: SharedMaskCache =>
+        if sc.row_idx.len() != SHARED_CACHE_SLOTS || sc.mask_words.to_u64() != mw { return .None };
+        let base_slot: u64 = key_hash & (SHARED_CACHE_SLOTS - 1u64);
+        let p: u64 = 0u64;
+        while p < SHARED_CACHE_PROBE {
+            let slot: u64 = (base_slot + p) & (SHARED_CACHE_SLOTS - 1u64);
+            let ri: i32 = sc.row_idx[slot];
+            if ri < 0i32 { break };
+            if sc.key_hash[slot] == key_hash && sc.key_len[slot].to_u64() == klen {
+                let off: u64 = sc.key_off[slot].to_u64();
+                let eq: bool = true;
+                let j: u64 = 0u64;
+                while j < klen {
+                    if sc.key_words[off + j] != key[j] { eq = false; break };
+                    j += 1u64;
+                };
+                if eq {
+                    return .Some(std.sync.Shared.share<Vec<u32>>(sc.rows[ri.to_u64()]))
+                };
+            };
+            p += 1u64;
+        };
+        .None
+    });
+    match move hit_row {
+        .Some(row) => {
+            std.sync.Shared.with<Vec<u32>, ()>(row, { rv: Vec<u32> =>
+                copy_words_fast(rv.view_of()[0..mw], mut out, mw);
+            });
+            std.sync.Shared.release<Vec<u32>>(move row);
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn shared_cache_try_insert(
+    cache: std.sync.Shared<std.sync.Mutex<SharedMaskCache>>,
+    key_hash: u64,
+    key: [u32],
+    mw: u64,
+    mask: [u32],
+) {
+    if mask.len() < mw || key.len() > 4096u64 { return };
+    let row_buf: Vec<u32> = Vec.with_capacity<u32>(mw);
+    append_copy_u32(mut row_buf, mask, mw);
+    let new_row_opt: Option<std.sync.Shared<Vec<u32>>> = .Some(std.sync.Shared.new<Vec<u32>>(move row_buf));
+    let old_rows: Vec<std.sync.Shared<Vec<u32>>> = [];
+    let klen: u64 = key.len();
+    std.sync.Shared.with_mutex<SharedMaskCache, ()>(cache, { mut sc: SharedMaskCache =>
+        if sc.mask_words.to_u64() != mw { return };
+        if sc.row_idx.len() == 0u64 {
+            sc.key_hash = Vec.filled<u64>(SHARED_CACHE_SLOTS, 0u64);
+            sc.key_off = Vec.filled<u32>(SHARED_CACHE_SLOTS, 0u32);
+            sc.key_len = Vec.filled<u32>(SHARED_CACHE_SLOTS, 0u32);
+            sc.row_idx = Vec.filled<i32>(SHARED_CACHE_SLOTS, -1i32);
+        };
+        if sc.key_words.len() + klen > SHARED_CACHE_KEY_CAP {
+            for i in 0..SHARED_CACHE_SLOTS { sc.row_idx[i] = -1i32; };
+            sc.key_words.clear();
+            while sc.rows.len() > 0u64 {
+                old_rows.push(pop_shared_row(mut sc.rows.items));
+            };
+        };
+        let base_slot: u64 = key_hash & (SHARED_CACHE_SLOTS - 1u64);
+        let target_slot: u64 = base_slot;
+        let p: u64 = 0u64;
+        while p < SHARED_CACHE_PROBE {
+            let slot: u64 = (base_slot + p) & (SHARED_CACHE_SLOTS - 1u64);
+            let ri: i32 = sc.row_idx[slot];
+            if ri < 0i32 {
+                target_slot = slot;
+                break
+            };
+            if sc.key_hash[slot] == key_hash && sc.key_len[slot].to_u64() == klen {
+                let off: u64 = sc.key_off[slot].to_u64();
+                let eq: bool = for j in 0..klen {
+                    if sc.key_words[off + j] != key[j] { break false };
+                } else { true };
+                if eq { return };
+            };
+            p += 1u64;
+        };
+        let taken: Option<std.sync.Shared<Vec<u32>>> = .None;
+        std.mem.swap(mut taken, mut new_row_opt);
+        let .Some(new_row) = move taken else { return };
+        let prev_r: i32 = sc.row_idx[target_slot];
+        let write_r: u64 = if prev_r >= 0i32 {
+            let wr: u64 = prev_r.to_u64();
+            old_rows.push(replace_shared_row(mut sc.rows.items, wr, move new_row));
+            wr
+        } else {
+            let nr: u64 = sc.rows.len();
+            sc.rows.push(move new_row);
+            nr
+        };
+        let off: u32 = sc.key_words.len().to_u32();
+        for j in 0..klen { sc.key_words.push(key[j]); };
+        sc.key_hash[target_slot] = key_hash;
+        sc.key_off[target_slot] = off;
+        sc.key_len[target_slot] = klen.to_u32();
+        sc.row_idx[target_slot] = write_r.to_i32();
+    });
+    if move new_row_opt is .Some(unused) {
+        std.sync.Shared.release<Vec<u32>>(move unused);
+    };
+    clear_shared_cache_rows(move old_rows);
+}
+
+/// Try L1 (per-matcher) then shared L2 (per-grammar) mask cache using embedded shared handles.
+/// Returns `0` on any successful fill (hit or miss), or a negative `ERR_*` code on failure.
+priv fn fill_matcher_with_cache(
+    v: VocabIndex,
+    g: CompiledGrammar,
+    cache: std.sync.Shared<std.sync.Mutex<SharedMaskCache>>,
+    mut m: Matcher,
+    mut key_scratch: Vec<u32>,
+    mut last_l2_hash: u64,
+    mut last_l2_valid: u8,
+    mut out: [u32],
+) -> i32 {
+    let mw: u64 = v.mask_words.to_u64();
+    if out.len() < mw { return ERR_ARGS };
+    let l1: i32 = try_fill_matcher_l1_only(mw, g, mut m, mut out);
+    if l1 == 1i32 { return 0i32 };
+    let can_cache: bool = matcher_is_cacheable(g, m);
+    let kh: u64 = 0u64;
+    if can_cache {
+        kh = build_matcher_cache_key(g, m, mut key_scratch);
+        if shared_cache_try_probe(cache, kh, key_scratch.view_of(), mw, mut out) {
+            if last_l2_valid != 0u8 && last_l2_hash == kh {
+                insert_matcher_l1_only(mw, g, mut m, out);
+            } else {
+                last_l2_hash = kh;
+                last_l2_valid = 1u8;
+            };
+            return 0i32
+        };
+    };
+    let rc: i32 = fill_matcher_bitmask_once(v, g, mut m, mut out);
+    if rc == 0i32 {
+        if can_cache {
+            shared_cache_try_insert(cache, kh, key_scratch.view_of(), mw, out);
+        } else if m.spec_depth == 0u32 && !m.has_override_stops && m.cur.trig == 0u16 && !m.cur.terminated {
+            if m.last_trans_seen_gen == m.state_gen {
+                if m.last_trans_mask.len() < mw {
+                    m.last_trans_mask.clear();
+                    append_copy_u32(mut m.last_trans_mask, out, mw);
+                } else {
+                    copy_words_fast(out[0..mw], mut m.last_trans_mask.items.slice_mut(0u64, mw), mw);
+                };
+                m.last_trans_gen = m.state_gen;
+            } else {
+                m.last_trans_seen_gen = m.state_gen;
+            };
+        };
+    };
+    rc
+}
+
+/// Package a compiled grammar into a shared `GrammarEntry` backed by a fresh `SharedMaskCache`.
+/// Consumes one retained reference on `vocab_h` and one `Shared<VocabIndex>` handle.
+priv fn wrap_grammar_entry(
+    vocab_h: u64,
+    vocab_id: u64,
+    n_tokens: u32,
+    mask_words: u32,
+    move vocab: std.sync.Shared<VocabIndex>,
+    move cg: CompiledGrammar,
+) -> u64 {
+    let ge = GrammarEntry {
+        vocab_h,
+        vocab_id,
+        n_tokens,
+        mask_words,
+        vocab: move vocab,
+        grammar: std.sync.Shared.new<CompiledGrammar>(move cg),
+        cache: alloc_shared_cache(mask_words),
+    };
+    match std.hot.try_box_new_shared_with_key<GrammarEntry>(move ge, GRAMMAR_KEY) {
+        .Ok(gh) => gh,
+        .Err(old) => {
+            drop_grammar_entry(move old);
+            release_vocab(vocab_h);
+            0u64
+        }
+    }
+}

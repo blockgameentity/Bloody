@@ -1,0 +1,541 @@
+/// The program's time: a monotonic clock, wall-clock UTC, the local time zone, and pausing.
+/// Fake it with `std.sys.Clock.Fixed` (all zero, sleeps return at once), `std.sys.Clock.Test`, or a
+/// layer of your own.
+///
+/// `wasm32-unknown-unknown` has no clock, so a module that reads `std.sys.Clock.Live` there fails to
+/// link. Import the host's time as a `shareable extern service` and provide a layer over it:
+/// `layer HostClock: std.sys.Clock needs { Host } { fn now() -> u64 { Host.now_ns() } .. }`.
+pub shareable service std.sys.Clock default std.sys.Clock.Live {
+    /// Nanoseconds from an arbitrary fixed point, for measuring elapsed time.
+    fn now() -> u64;
+    /// Wall-clock UTC time as a `std.time.Timestamp`.
+    fn wall() -> std.time.Timestamp;
+    /// Seconds east of UTC at `t` in the local time zone, daylight saving included (`3600` for
+    /// UTC+1, `-25200` for PDT). Fails `IoError` when the zone can't answer, rather than reading
+    /// as UTC.
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError };
+    /// Blocks for at least about `d` (microsecond resolution natively); a `d` of zero or less
+    /// returns at once.
+    fn sleep(d: std.time.Duration);
+}
+
+/// `struct tm` as `localtime_r` fills it, kept as words: nine `int`s, then `tm_gmtoff` at byte
+/// 40 (word 5) and `tm_zone` at byte 48 on arm64 macOS and x86_64 Linux alike.
+@derive(Copy)
+@repr(C)
+pub struct std.sys.CTm {
+    words: [i64; 7],
+}
+
+/// The C calls `std.sys.Clock.Live.zone_offset` makes. `localtime_r` returns its `tm` argument,
+/// or `0` when it fails. `shareable`: `localtime_r` is POSIX MT-Safe, so a fork worker holding
+/// `std.sys.Clock.Live` may ask the zone.
+@target(os: "linux", os: "macos", os: "wasm")
+priv shareable extern service std.sys.ZoneSys {
+    fn localtime_r(mut t: i64, mut tm: std.sys.CTm) -> i64 = "localtime_r";
+}
+
+/// The C call `std.sys.Clock.Live.sleep` makes: `usleep` (a `useconds_t`, so std asks for at
+/// most half a second at a time), `0` or `-1` with `errno` set.
+/// `shareable`: `usleep` is POSIX MT-Safe.
+@target(os: "linux", os: "macos", os: "wasm")
+pub shareable extern service std.sys.SleepSys {
+    fn usleep(us: i32) -> i32 = "usleep";
+}
+
+/// The WASI call `std.sys.Clock.Live`'s `now` and `wall` make on Wasm: wasi-libc's wrapper over the
+/// `clock_time_get` import, `0` or a WASI `errno`. `wasm32-unknown-unknown` has no such symbol, so the
+/// link refuses the module like it does for `getentropy`.
+@target(os: "wasm")
+priv shareable extern service WasiClockSys {
+    fn clock_time_get(clock: i32, precision: u64, mut ns: u64) -> i32 = "__wasi_clock_time_get";
+}
+
+/// WASI's `CLOCKID_REALTIME` and `CLOCKID_MONOTONIC`.
+priv const WASI_CLOCK_REALTIME: i32 = 0;
+priv const WASI_CLOCK_MONOTONIC: i32 = 1;
+
+/// Nanoseconds on WASI `clock`. Traps when the host refuses the read, since `0` would pass for a time.
+priv fn wasi_clock_ns(clock: i32) -> u64 {
+    if !(std.os.target() is .Wasm) { return 0 }
+    let ns: u64 = 0
+    let errno = provide { WasiClockSys } { WasiClockSys.clock_time_get(clock, 1, mut ns) }
+    assert errno == 0
+    ns
+}
+
+/// Next bounded usleep request after a wake, using elapsed time rather than assuming the
+/// previous request completed. Cap before rounding so even a u64.MAX budget fits.
+pub fn std.sys.sleep_step_us(ns: u64, elapsed: u64) -> i32 {
+    if elapsed >= ns { return 0 }
+    let step = std.num.min<u64>(ns - elapsed, 500_000_000)
+    ((step + 999) / 1000).to_i32()
+}
+
+/// The machine's clocks, on every backend but Metal. `zone_offset` uses a dynamic timezone
+/// lookup on Windows and `TZ` / `/etc/localtime` through `localtime_r` on POSIX; an instant it
+/// can't convert fails `IoError` rather than reading as UTC. `sleep` uses a high-resolution
+/// waitable timer on Windows (falling back to `Sleep`) and bounded `usleep` calls on POSIX; a
+/// signal only ends the current call, not the sleep. On non-WASM targets, native sleeps bracket
+/// the wait with `std.rt.enter_blocking(.Syscall)` / `exit_blocking` (fixing the monotonic
+/// deadline before handoff and subtracting handoff latency first) and slice long sleeps to
+/// `std.rt.pool_host_wait_slice_ns()`, calling `std.rt.pool_block_hint()` after each partial slice
+/// so queued work cannot strand when no rescue thread is running.
+///
+/// On Wasm every operation calls wasi-libc, so using one needs it on the link line. Without it, as
+/// on `wasm32-unknown-unknown`, the link fails on an undefined symbol (`__wasi_clock_time_get` for
+/// `now` and `wall`); provide your own layer over the host's time instead ([[std.sys.Clock]]).
+pub layer std.sys.Clock.Live: std.sys.Clock {
+    fn now() -> u64 {
+        if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_MONOTONIC) } else { std.rt.monotonic_ns() }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp {
+            ns: if std.os.target() is .Wasm { wasi_clock_ns(WASI_CLOCK_REALTIME).to_i64() } else { std.rt.wall_ns() },
+        }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if std.os.target() is .Windows {
+            std.sys.win_zone_offset(t)?
+        } else {
+            let secs: i64 = std.i64.div_floor(t.ns, 1000000000);
+            let tm: std.sys.CTm = std.sys.CTm { words: [0; 7] };
+            let ok: i64 = provide { std.sys.ZoneSys } { std.sys.ZoneSys.localtime_r(mut secs, mut tm) };
+            if ok == 0 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "")
+            } else {
+                tm.words[5]
+            }
+        }
+    }
+    fn sleep(d: std.time.Duration) {
+        if d.ns <= 0 { return }
+        let ns: u64 = d.ns.to_u64()
+        let start = std.rt.monotonic_ns()
+        let is_wasm = std.os.target() is .Wasm
+        let tok = if !is_wasm { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
+        defer std.rt.exit_blocking(tok)
+        let now0 = std.rt.monotonic_ns()
+        let elapsed0: u64 = if start != 0 && now0 > start { now0 - start } else { 0 }
+        if elapsed0 >= ns { return }
+        if std.os.target() is .Windows {
+            let rem0 = ns - elapsed0
+            let s0 = std.rt.pool_host_wait_slice_ns()
+            if s0 == 0 || rem0 <= s0 {
+                provide { std.os.Libc } { std.sys.win_sleep_ns(rem0) }
+                return
+            }
+            let deadline = start.saturating_add(ns)
+            loop (rem: u64 = rem0) {
+                let s = std.rt.pool_host_wait_slice_ns()
+                let step = if s == 0 || rem <= s { rem } else { s }
+                provide { std.os.Libc } { std.sys.win_sleep_ns(step) }
+                // Hand off first, then measure against the pre-handoff monotonic deadline.
+                if s != 0 && step < rem { std.rt.pool_block_hint() }
+                let now = std.rt.monotonic_ns()
+                let next = if start != 0 && now > start { deadline.saturating_sub(now) } else { rem.saturating_sub(step) }
+                if next == 0 { break }
+                continue(next)
+            }
+        } else {
+            loop (elapsed: u64 = elapsed0) {
+                if elapsed >= ns { break }
+                let rem = ns - elapsed
+                let slice = if !is_wasm { std.rt.pool_host_wait_slice_ns() } else { 0 }
+                let budget = if slice != 0 && slice < rem { slice } else { rem }
+                let us = std.sys.sleep_step_us(budget, 0)
+                if us == 0 { break }
+                let rc = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(us) }
+                // Hand off before checking elapsed time (including on native hosts whose clock
+                // returned 0) so a failed clock never skips the rescue-less slice hint.
+                if slice != 0 && slice < rem { std.rt.pool_block_hint() }
+                // The runtime has no monotonic clock on Wasm. Only credit completed calls there.
+                if start == 0 {
+                    let step = us.to_u64() * 1000
+                    if rc != 0 || step >= rem { break }
+                    continue(elapsed + step)
+                }
+                let now = std.rt.monotonic_ns()
+                if now < start { break }
+                continue(now - start)
+            }
+        }
+    }
+}
+
+/// Why a file, pipe, socket, or process operation failed. Removing a directory with children
+/// reports `NotEmpty`; a child that outlived its run budget reports `TimedOut`; writing to a
+/// closed pipe or socket (`EPIPE`) reports `BrokenPipe`; a non-blocking descriptor with nothing
+/// ready, or a non-blocking lock another holder has (`EAGAIN`/`EWOULDBLOCK`, Winsock
+/// `WSAEWOULDBLOCK`), reports `WouldBlock`.
+@derive(std.Eq, Copy)
+pub enum std.sys.IoKind {
+    NotFound,
+    /// Permission denied (`EACCES`).
+    Denied,
+    Exists,
+    NotDir,
+    IsDir,
+    Invalid,
+    Other { code: i32 },
+    NotEmpty,
+    TimedOut,
+    BrokenPipe,
+    /// A positional read asked for more bytes than the file still holds.
+    UnexpectedEof,
+    /// Nothing was ready and the descriptor or lock asked not to wait; retry once it is.
+    WouldBlock,
+    /// Operation not permitted (`EPERM`), distinct from `Denied` (`EACCES`).
+    NotPermitted,
+}
+
+/// The OS text for `kind` (`No such file or directory`), the one human message every
+/// formatter reads. `Other` asks the canonical errno table, so a code std names reads here
+/// exactly as it does in `strerror` on Linux, macOS, and Windows.
+pub fn std.sys.IoKind.message(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "No such file or directory",
+        std.sys.IoKind.Denied => "Permission denied",
+        .NotPermitted => "Operation not permitted",
+        std.sys.IoKind.Exists => "File exists",
+        std.sys.IoKind.NotDir => "Not a directory",
+        std.sys.IoKind.IsDir => "Is a directory",
+        std.sys.IoKind.NotEmpty => "Directory not empty",
+        std.sys.IoKind.Invalid => "Invalid argument",
+        std.sys.IoKind.TimedOut => "Operation timed out",
+        std.sys.IoKind.BrokenPipe => "Broken pipe",
+        std.sys.IoKind.UnexpectedEof => "Unexpected end of file",
+        std.sys.IoKind.WouldBlock => (std.os.Errno { code: std.os.EAGAIN }).message(),
+        std.sys.IoKind.Other { code } => (std.os.Errno { code }).message(),
+    }
+}
+
+impl std.Show for std.sys.IoKind {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// A failed file, process or network operation: why it failed, and the path, program or address
+/// it named.
+@derive(std.Eq)
+pub struct std.sys.IoError {
+    kind: std.sys.IoKind,
+    path: str,
+}
+
+impl std.Show for std.sys.IoError {
+    fn show(x: Self, mut s: str) {
+        if x.path.len > 0 {
+            s.push(x.path);
+            s.push(": ")
+        };
+        x.kind.show(mut s)
+    }
+}
+
+/// Where a child's stdin comes from: inherited from the caller (`Inherit`), connected to the
+/// host null device (`Null`), or fed through a pipe the caller owns (`Pipe`).
+@derive(Copy, std.Eq)
+pub enum std.sys.StdinMode {
+    Inherit,
+    Null,
+    Pipe,
+}
+
+/// Where a child's stdout or stderr goes: kept in `Output` (`Capture`), dropped (`Null`),
+/// written to the file at `path` (`File`), relative to the caller's directory rather than `cwd`,
+/// or inherited from the caller (`Inherit`). `File` creates the file when missing and truncates an
+/// existing regular file when `append` is `false` (the default), or opens in append mode without
+/// truncating (`O_APPEND` on POSIX; `FILE_APPEND_DATA | SYNCHRONIZE` with `OPEN_ALWAYS` on Windows)
+/// when `append` is `true`. Sending both streams to the same `File` path and `append` mode opens
+/// it once, like `>log 2>&1` (or `>>log 2>&1`).
+@derive(std.Eq)
+pub enum std.sys.Stream {
+    Capture,
+    Null,
+    /// Without `append`, an existing file can be emptied even if the program then fails to start.
+    File { path: str, append: bool = false },
+    Inherit,
+    /// Redirects `stderr` to `stdout` (like `2>&1`). Only valid on `stderr`; using it on `stdout`
+    /// fails `IoKind.Invalid`.
+    MergeStdout,
+}
+
+/// Options for streaming and inherited-stream child launches (`spawn_io`, `spawn_stdin_raw`,
+/// `spawn_stdout_raw`, `run_raw_inherit`). `spawn_io` supports `Stream.Capture`,
+/// `Stream.MergeStdout`, and `detached`; `Stream.Capture` and `detached` are forbidden on raw
+/// launches (failing `IoKind.Invalid`), and `spawn_stdout_raw` requires `stdout` to be
+/// `Stream.Inherit` as the placeholder for the owned pipe it creates.
+@derive(std.Eq)
+pub struct std.sys.SpawnOptions {
+    stdin: std.sys.StdinMode,
+    stdout: std.sys.Stream,
+    stderr: std.sys.Stream,
+    own_group: bool,
+    reset_sigpipe: bool,
+    /// Starts the child in a new session (`POSIX_SPAWN_SETSID` on POSIX;
+    /// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` without creating a kill-on-close Job Object
+    /// for this handle on Windows) so it has no controlling console and can outlive the caller once
+    /// released via [[std.sys.IoChild.detach]]. Implies process-group leadership on POSIX. On
+    /// Windows, skipping this handle's own Job Object means `abort()` or timeout terminates only
+    /// the direct child process (not grandchildren, unlike POSIX `kill(-pid)`), and the child
+    /// still inherits any enclosing Job Object the launcher itself belongs to. Only supported by
+    /// [[std.sys.spawn_io]].
+    detached: bool = false,
+}
+
+/// A child process to run (`std.sys.Process.run`): `program`, which `SystemProcess` looks up on
+/// `PATH` when it's a bare name; its `args` (not including `program`); its working directory `cwd`
+/// (the current directory when empty); where its `stdout` and `stderr` go (`Stream.Capture` from
+/// `std.sys.command`); and its run budget `timeout_ns`: a child still running past it is killed and
+/// the run fails `IoError` (`TimedOut`, naming `program`), losing the output it wrote so far. `0`,
+/// the default, means no budget.
+///
+/// On Windows, `SystemProcess` launches only `.exe` and `.com` executables directly
+/// ([[std.sys.WhichMode.BinaryOnly]]) and never implicitly searches the current directory for bare
+/// names. Batch files (`.bat`, `.cmd`) and other scripts are refused; run them through a shell
+/// with [[std.sys.shell_command]] or [[std.sys.Command.win_shell]].
+@derive(std.Eq)
+pub struct std.sys.Command {
+    program: str,
+    args: std.Vec<str>,
+    cwd: str,
+    /// `.None` inherits this process's environment. POSIX copies it as text and leaves out the
+    /// variables that carry Blood's profiling channel. `.Some(entries)` replaces all of it with
+    /// `KEY=VALUE` strings, and fails `IoKind.Invalid` on a missing `=`, an empty key or a NUL.
+    env: std.Option<std.Vec<str>> = std.Option.None,
+    stdout: std.sys.Stream,
+    stderr: std.sys.Stream,
+    timeout_ns: u64,
+    /// Optional raw Windows `CreateProcessW` argument tail appended verbatim after the quoted
+    /// `program` name without MSVCRT `\"` escaping (used for `cmd.exe /d /s /c "<raw>"`).
+    raw_win_args: std.Option<str> = std.Option.None,
+}
+
+/// A `Command` for `program` with no arguments and the current working directory.
+pub fn std.sys.command(program: str) -> std.sys.Command {
+    std.sys.Command {
+        program: program.clone(),
+        args: std.Vec.new(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+}
+
+pub fn std.sys.arg(mut cmd: std.sys.Command, a: str) {
+    cmd.args.push(a.clone())
+}
+
+/// Builds a Windows `cmd.exe` shell command (`"<comspec>" /d /s /c "<raw>"`) whose command
+/// string is passed verbatim inside `/s`'s outer quotes without MSVCRT `\"` escaping, while
+/// keeping `args` populated as `["/d", "/s", "/c", raw]` for inspection and test fakes.
+pub fn std.sys.Command.win_shell(comspec: str, raw: str) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.command(comspec);
+    c.args.push("/d");
+    c.args.push("/s");
+    c.args.push("/c");
+    c.args.push(raw.clone());
+    c.raw_win_args = std.Option.Some { value: "/d /s /c \"$raw\"" };
+    c
+}
+
+pub fn std.sys.in_dir(mut cmd: std.sys.Command, cwd: str) {
+    cmd.cwd = cwd.clone();
+}
+
+/// A command whose words are the OS bytes they are: `argv[0]` names the program, the rest are its
+/// arguments, and `cwd` is the directory it runs in (empty keeps the caller's own). A path the OS
+/// stores as bytes that are not UTF-8 reaches a child through this shape, so no caller has to make
+/// a `str` hold a name a decoder cannot carry. Runs via [[std.sys.run_bytes_batch]], [[std.sys.run_raw_inherit]], [[std.sys.spawn_stdin_raw]], and [[std.sys.spawn_stdout_raw]].
+pub struct std.sys.RawCommand {
+    argv: std.Vec<std.bytes.Bytes>,
+    cwd: str,
+    /// Optional explicit child environment (`None` inherits the host environment; `Some(env)`
+    /// replaces it without mutating the parent process, preserving raw bytes and duplicate order
+    /// on POSIX, and requiring valid WTF-8 with first-wins ASCII case-insensitive deduplication
+    /// on Windows).
+    env: std.Option<std.sys.EnvMap> = std.Option.None,
+    /// Optional raw Windows `CreateProcessW` argument tail appended verbatim after the quoted
+    /// `program` name without MSVCRT `\\"` escaping (matching `std.sys.Command.raw_win_args`).
+    raw_win_args: std.Option<str> = std.Option.None,
+}
+
+/// A `RawCommand` for `argv` with the current working directory.
+pub fn std.sys.RawCommand.new(move argv: std.Vec<std.bytes.Bytes>) -> std.sys.RawCommand {
+    std.sys.RawCommand { argv, cwd: "" }
+}
+
+/// Sets `cmd`'s own working directory: the process-wide one this run was started in is untouched.
+pub fn std.sys.RawCommand.in_dir(mut cmd: std.sys.RawCommand, cwd: str) {
+    cmd.cwd = cwd.clone();
+}
+
+/// Sets `cmd`'s run budget: a child still running past `ns` nanoseconds is killed and the run
+/// fails `IoError` (`TimedOut`).
+pub fn std.sys.timeout(mut cmd: std.sys.Command, ns: u64) {
+    cmd.timeout_ns = ns;
+}
+
+/// How a child process ended: the code it exited with, the signal that killed it, or `Unknown`
+/// for the states `waitpid` reports and neither names.
+@derive(std.Eq, Copy)
+pub enum std.sys.Exit {
+    Code { code: u8 },
+    Signal { number: u8 },
+    Unknown,
+}
+
+impl std.Show for std.sys.Exit {
+    fn show(x: Self, mut s: str) {
+        match x {
+            std.sys.Exit.Code { code } => {
+                s.push("code(");
+                s.push_u64(code.to_u64());
+                s.push(")")
+            },
+            std.sys.Exit.Signal { number } => {
+                s.push("signal(");
+                s.push_u64(number.to_u64());
+                s.push(")")
+            },
+            std.sys.Exit.Unknown => s.push("unknown"),
+        }
+    }
+}
+
+/// What a finished child process produced (`std.sys.Process.run`); a stream not sent to
+/// `Stream.Capture` reads `""`.
+///
+/// Captured `stdout` and `stderr` bytes are decoded as UTF-8 with [[std.text.from_utf8_lossy]],
+/// replacing each maximal ill-formed subsequence with `U+FFFD` without failing. Use
+/// [[std.sys.run_bytes]] (or [[std.sys.run_bytes_batch]]) for the exact undecoded bytes in
+/// [[std.sys.BytesOutput]].
+///
+/// On Windows, when a non-detached child inherits none of `stdin`, `stdout`, or `stderr` (the
+/// default for `Process.run` and `Process.run_status`, which connect `stdin` to `NUL`), it starts
+/// with `CREATE_NO_WINDOW`, so a console-subsystem child gets its own hidden console using the
+/// system's default OEM code page rather than the caller terminal's active code page (a prior
+/// `chcp 65001` does not carry over). Console tools such as `cmd` then emit non-ASCII text in that
+/// code page; unless it is 65001, any ill-formed UTF-8 subsequences are replaced with `U+FFFD`
+/// here. Inheriting a stream (`Stream.Inherit`, or `StdinMode.Inherit` on [[std.sys.spawn_io]])
+/// shares the caller's console (when it has one) and its active code page instead.
+@derive(std.Eq, std.Show)
+pub struct std.sys.Output {
+    status: std.sys.Exit,
+    /// Captured standard output, decoded lossily as UTF-8.
+    stdout: str,
+    /// Captured standard error, decoded lossily as UTF-8.
+    stderr: str,
+    /// The child outlived its `RunBudget`, so this run sent it `SIGKILL`: `status` is that
+    /// signal, not the program's own exit, and a caller that reports timeouts reads this instead
+    /// of guessing from the signal.
+    timed_out: bool = false,
+    /// The wall milliseconds the child ran, from spawn to reap (`0` for an answer that is no run:
+    /// a blank or unstarted slot).
+    elapsed_ms: u64 = 0,
+}
+
+/// A child that ran and did not exit zero (`std.sys.Process.run`): how it ended and everything
+/// it said, so the failure keeps the child's whole answer.
+@derive(std.Eq)
+pub struct std.sys.Nonzero {
+    output: std.sys.Output,
+}
+
+priv fn io_kind(code: i32) -> std.sys.IoKind {
+    if code == std.os.ENOENT {
+        std.sys.IoKind.NotFound
+    } else if code == std.os.EACCES {
+        std.sys.IoKind.Denied
+    } else if code == std.os.EPERM {
+        .NotPermitted
+    } else if code == std.os.EEXIST {
+        std.sys.IoKind.Exists
+    } else if code == std.os.ENOTDIR {
+        std.sys.IoKind.NotDir
+    } else if code == std.os.EISDIR {
+        std.sys.IoKind.IsDir
+    } else if code == std.os.ENOTEMPTY {
+        std.sys.IoKind.NotEmpty
+    } else if code == std.os.EINVAL {
+        std.sys.IoKind.Invalid
+    } else if code == std.os.ETIMEDOUT {
+        std.sys.IoKind.TimedOut
+    } else if code == std.os.EPIPE {
+        std.sys.IoKind.BrokenPipe
+    } else if code == std.os.EAGAIN {
+        std.sys.IoKind.WouldBlock
+    } else {
+        std.sys.IoKind.Other { code }
+    }
+}
+
+/// The `IoError` for `kind` at `path`: the one way a caller builds an io failure by name.
+pub fn std.sys.io(kind: std.sys.IoKind, path: str) -> std.sys.IoError {
+    std.sys.IoError { kind, path: path.clone() }
+}
+
+/// The `IoError` for `code`, the `errno` a host call failed with, at `path`: the same builder
+/// from the number the host reported. (`std.sys.Process`'s file reads it; a priv fn in this
+/// file cannot cross to it.)
+pub fn std.sys.io_of(code: i32, path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: io_kind(code), path: path.clone() }
+}
+
+/// Sealed, non-copyable, thread-pinned token minted by [[std.sys.SystemProcess]] to authorize
+/// native OS process spawning and signal-disposition changes in standalone `std.sys` helpers.
+/// Private fields restrict construction to `std.sys` inside `std`, the default layout excludes it
+/// from `@repr(C, union)` and FFI, and `std.Pinned` keeps it `!Portable` and `!Shareable`.
+pub struct std.sys.NativeSpawnToken {
+    priv _sealed: u8,
+    priv _pin: std.Pinned,
+}
+
+/// Running child processes and inspecting or signaling the current host's processes. The default
+/// layer is [[std.sys.SystemProcess]], which on Windows starts only `.exe` and `.com` files
+/// directly (see [[std.sys.WhichMode.BinaryOnly]]); invoke `.bat` and `.cmd` batch files through
+/// [[std.sys.shell_command]] or [[std.sys.Command.win_shell]].
+pub shareable service std.sys.Process default std.sys.SystemProcess {
+    /// Runs `cmd` and returns its status as data. Use [[std.sys.Process.run]] to require exit code zero.
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output from {} fails { std.sys.IoError };
+    /// The running program's own path as the platform states it (`std.os.self_path`).
+    fn self_path() -> str fails { std.sys.IoError };
+    /// This process's id (`getpid`).
+    fn pid() -> u32;
+    /// Sends `sig` to process `pid`: `0` asks only whether it exists, which is how a caller
+    /// holding a pid it wrote earlier tells a live writer from one that exited (`ESRCH`). A pid
+    /// of `0` or above `INT_MAX` would signal a process group, so it fails `EINVAL` instead. On
+    /// Windows, non-zero signals in `1..=255` terminate `pid` via `TerminateProcess` with
+    /// `0xC000_0009` (`SIGKILL`) or a customer-defined NTSTATUS sentinel (`0xE042_4C00 + sig`,
+    /// not `128 + sig`) decoded back to `Exit.Signal` on wait; values outside `0..=255` fail
+    /// `EINVAL`.
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno };
+    /// Makes `SIGPIPE` ignored by this process, so writing to a pipe no one reads fails `EPIPE`
+    /// at the write instead of ending the process. A failure leaves the disposition as it was and
+    /// is dropped, which is what every caller can do about it.
+    fn ignore_sigpipe();
+    /// Ends the process with exit status `code`. The machine layer never returns; a test's
+    /// layer may.
+    fn exit(code: u8);
+    /// Sealed token gating native OS dispatch in standalone `std.sys` helpers: the process runners
+    /// (`spawn_io`, `spawn_stdin`, `run_bytes`, `batch_run`, `run_prepared_batch`, `spawn_stdin_raw`,
+    /// `spawn_stdout_raw`, `run_raw_inherit`) fail `IoKind.Denied` on `None`, and
+    /// `ignore_sigpipe_scoped` returns an inactive guard. Defaults to `None` (and `priv` prevents
+    /// external calls and implicit `..` forwarding); only `SystemProcess` returns `Some`.
+    priv fn native_spawn_token() -> std.Option<std.sys.NativeSpawnToken> { std.Option.None }
+}
+
+/// Reports whether the active [[std.sys.Process]] layer authorizes native OS process spawning.
+/// Backed by the sealed `priv` operation `Process.native_spawn_token()`, so custom or
+/// `..`-forwarding layers cannot spoof `true`; only [[std.sys.SystemProcess]] returns `true`.
+pub fn std.sys.allows_native_spawn() -> bool needs { std.sys.Process } {
+    std.sys.Process.native_spawn_token() is std.Option.Some
+}
+
+/// System services. Code that reads the machine names the service in `needs { }`, and the code
+/// that calls it picks the layer with `provide { } { }`: `std.sys.Clock.Live` for the real thing,
+/// or a layer of its own (a fixed clock) so a test stays deterministic and cacheable.
+namespace std.sys;

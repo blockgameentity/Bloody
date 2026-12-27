@@ -1,0 +1,329 @@
+/// Patch-planning constants, route sorting, leaf packing, and parallel patch assembly.
+namespace blood.store_v2
+
+/// A tree patch of at least this many changes, or a cold prepare part of at
+/// least this many fresh definitions, packs and hashes on `PoolTasks` (a patch
+/// also buckets its changes by route instead of comparison-sorting them); a
+/// smaller batch stays on the serial path.
+priv const COLD_PAR_MIN: u64 = 512
+
+/// Parallel threshold that disables pooling and keeps a batch on the serial path.
+priv const SERIAL_PAR_MIN: u64 = std.u64.MAX
+
+/// Leaf slots in a radix tree: [[route]] keeps the low 12 bits of a key's digest.
+priv const ROUTES: u64 = 4096
+
+/// Leaf runs (or fresh definitions) one pool worker claims at a time.
+priv const COLD_PAR_TILE: u64 = 16
+
+/// Prepared output of [[prepare_patch]] against an immutable forest.
+priv enum PatchPlan {
+    Empty { root: blood_core.ContentDigest }
+    Ready { root: blood_core.ContentDigest, pages: Vec<(blood_core.ContentDigest, Vec<u8>)> }
+    Fallback
+}
+
+/// Stage the pages returned by [[PatchPlan.Ready]] in their precomputed serial order.
+pub fn Forest.stage_patch(mut f: Forest, move pages: Vec<(blood_core.ContentDigest, Vec<u8>)>) {
+    for page in move pages {
+        let (h, raw) = move page
+        let _ = f.stage_at(h, move raw)
+    }
+}
+
+priv fn all_routes_valid(edits: [Change]) -> bool {
+    for e in edits {
+        if e.route >= ROUTES || e.route != route(e.key.view_of()) { return false }
+    }
+    true
+}
+
+/// Sort `edits` by `(route, key)`, failing closed with `InvalidBatch` before allocating or
+/// mutating `edits` when any route lies at or past [[ROUTES]] or disagrees with [[route]]
+/// for its key, and with `Demand { address: root, damaged: true }` on duplicate keys. Uses
+/// [[route_sort]] once `edits.len() >= bucket_min`.
+priv fn sort_patch_edits(root: blood_core.ContentDigest, mut edits: Vec<Change>, bucket_min: u64) fails { Demand, blood_core.Conflict } {
+    if edits.len() >= bucket_min {
+        if !route_sort(mut edits) { fail blood_core.Conflict.InvalidBatch }
+    } else {
+        if !all_routes_valid(edits.view_of()) { fail blood_core.Conflict.InvalidBatch }
+        edits.sort_unstable_by(|a: Change, b: Change| -> Ordering {
+            if a.route == b.route { a.key.cmp(b.key) } else { a.route.cmp(b.route) }
+        })
+    }
+    for i in 1..edits.len() {
+        if edits[i - 1].key == edits[i].key { fail Demand { address: root, damaged: true } }
+    }
+}
+
+/// Order `edits` by (route, key), the order the comparison sort in
+/// [[Forest.patch_with]] gives, in O(n) moves: a counting sort places every change in its
+/// route's bucket, then each bucket (a few dozen changes) sorts by key alone. Returns
+/// `false`, without allocating or touching `edits`, when a route lies outside the tree or
+/// disagrees with [[route]] for its key.
+priv fn route_sort(mut edits: Vec<Change>) -> bool {
+    if !all_routes_valid(edits.view_of()) { return false }
+    let n = edits.len()
+    let starts = Vec.filled<u64>(ROUTES + 1, 0u64)
+    for e in edits {
+        starts[e.route + 1] = starts[e.route + 1] + 1
+    }
+    for r in 0..ROUTES { starts[r + 1] = starts[r + 1] + starts[r] }
+    let next = Vec.with_capacity<u64>(ROUTES)
+    for r in 0..ROUTES { next.push(starts[r]) }
+    let dest = Vec.with_capacity<u64>(n)
+    for e in edits {
+        dest.push(next[e.route])
+        next[e.route] = next[e.route] + 1
+    }
+    // Follow each cycle of the permutation: every swap puts one change at its final place.
+    for i in 0..n {
+        while dest[i] != i {
+            let j = dest[i]
+            edits.swap(i, j)
+            dest.swap(i, j)
+        }
+    }
+    for r in 0..ROUTES {
+        if starts[r + 1] - starts[r] > 1 {
+            let run: [Change] = edits.slice_mut(starts[r], starts[r + 1])
+            run.sort_unstable_by(|a: Change, b: Change| -> Ordering { a.key.cmp(b.key) })
+        }
+    }
+    true
+}
+
+/// One leaf's changes: `edits[start..end]`, all routed to `route`.
+@derive(Copy)
+priv struct LeafRun { route: u64, start: u64, end: u64 }
+
+/// One leaf run of a warm batch and the leaf it replaces (zero for an empty slot).
+@derive(Copy)
+priv struct WarmRun { route: u64, start: u64, end: u64, old: blood_core.ContentDigest }
+
+/// Slot count (fanout) of one radix directory page (`DIR_FANOUT * DIR_FANOUT == ROUTES`).
+priv const DIR_FANOUT: u64 = 64u64
+
+/// True when a non-zero directory page holds between 1 and [[DIR_FANOUT]] links.
+@inline
+priv fn dir_link_count_ok(count: u64) -> bool {
+    count > 0u64 && count <= DIR_FANOUT
+}
+
+/// True when `slot` lies in `0..DIR_FANOUT` and strictly follows `prev` when `index > 0`.
+@inline
+priv fn dir_slot_step_ok(slot: u64, index: u64, prev: u64) -> bool {
+    slot < DIR_FANOUT && (index == 0u64 || slot > prev)
+}
+
+/// True when `link` satisfies the canonical non-zero directory-entry invariant at `index`
+/// after `prev`: slot in `0..DIR_FANOUT`, strictly ascending, and non-zero child address.
+@inline
+priv fn dir_link_step_ok(link: Link, index: u64, prev: u64) -> bool {
+    dir_slot_step_ok(link.slot, index, prev) && !link.address.is_zero()
+}
+
+/// True when a directory page's links have strictly ascending slots inside `0..64`
+/// (empty and zero-address entries stay allowed for [[pair_links]]'s fast path).
+priv fn canonical_links(links: Vec<Link>) -> bool {
+    if links.len() > DIR_FANOUT { return false }
+    let prev = 0u64
+    for i in 0..links.len() {
+        let slot = links[i].slot
+        if !dir_slot_step_ok(slot, i, prev) { return false }
+        prev = slot
+    }
+    true
+}
+
+/// True when a non-zero directory page's links match [[dir_child]]: non-empty,
+/// strictly ascending slots inside `0..64`, and every child address non-zero.
+priv fn canonical_dir_links(links: Vec<Link>) -> bool {
+    if !dir_link_count_ok(links.len()) { return false }
+    let prev = 0u64
+    for i in 0..links.len() {
+        let link = links[i]
+        if !dir_link_step_ok(link, i, prev) { return false }
+        prev = link.slot
+    }
+    true
+}
+
+/// True when a non-zero leaf page's cells match [[leaf_range]]: non-empty with
+/// strictly ascending keys.
+priv fn canonical_cells(rows: Vec<Cell>) -> bool {
+    if rows.len() == 0u64 { return false }
+    for i in 1u64..rows.len() {
+        if !(rows[i - 1u64].key.cmp(rows[i].key) is .Less) { return false }
+    }
+    true
+}
+
+/// Decode a resident directory page for patching. A zero address is empty; any
+/// non-zero page must satisfy [[canonical_dir_links]].
+priv fn patch_dir_page(f: Forest, old: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
+    if old.is_zero() { return [] }
+    let links = forest_links(f, old)?
+    if !canonical_dir_links(links) { fail Demand { address: old, damaged: true } }
+    links
+}
+
+/// Decode a resident leaf page for patching. A zero address is empty; any
+/// non-zero page must satisfy [[canonical_cells]].
+priv fn patch_leaf_page(f: Forest, old: blood_core.ContentDigest) -> Vec<Cell> fails { Demand } {
+    if old.is_zero() { return [] }
+    let raw = f.bytes(old)?
+    let rows = blood_core.unpacked<Vec<Cell>>(raw) ?? fail Demand { address: old, damaged: true }
+    if !canonical_cells(rows) { fail Demand { address: old, damaged: true } }
+    rows
+}
+
+priv fn seal_links(links: Vec<Link>, mut pages: Vec<(blood_core.ContentDigest, Vec<u8>)>) -> Option<blood_core.ContentDigest> {
+    if links.len() == 0u64 { return .Some(blood_core.ContentDigest.zero()) }
+    let raw = blood_core.packed(links)
+    if raw.len() > MAX_FRAME { return .None }
+    let h = blood_core.blob_id(raw.view_of())
+    pages.push((h, move raw))
+    .Some(h)
+}
+
+priv fn finish_leaf(move raw: Vec<u8>) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    if raw.len() > MAX_FRAME { return .None }
+    let h = blood_core.blob_id(raw.view_of())
+    .Some((move raw, h))
+}
+
+/// The bytes [[Forest.patch_leaf]] seals for a run over an empty leaf: the
+/// `Vec<Cell>` wire form (a count, then each kept key and value, the layout
+/// [[leaf_range]] reads) written straight from the changes, so no cell is
+/// cloned. An all-delete run packs nothing; an oversized leaf returns `.None`.
+priv fn pack_cold_leaf(edits: [Change]) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    let count = 0u64
+    let size = 10u64
+    for e in edits {
+        if e.value is .Some(v) { count += 1u64; size += e.key.len() + v.len() + 20u64 }
+    }
+    if count == 0u64 { return .Some(([], blood_core.ContentDigest.zero())) }
+    let out = Vec.with_capacity<u8>(size)
+    bind.Pack.pack(count, mut out.items)
+    for e in edits {
+        if e.value is .Some(v) { bind.pack_u8_vec(e.key, mut out.items); bind.pack_u8_vec(v, mut out.items) }
+    }
+    finish_leaf(move out)
+}
+
+/// Merge, pack, and hash one warm leaf directly from `f` without copying the old
+/// leaf buffer. Missing, corrupt, non-canonical, or oversized leaves return `.None`
+/// so assembly falls back to the serial [[Forest.patch_dir]] error and staged prefix.
+priv fn pack_warm_leaf(f: Forest, edits: [Change], old: blood_core.ContentDigest) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+    if old.is_zero() { return pack_cold_leaf(edits) }
+    let .Ok(rows) = (try patch_leaf_page(f, old)) else { return .None }
+    let out = merge_cells(move rows, edits)
+    if out.len() == 0u64 { return .Some(([], blood_core.ContentDigest.zero())) }
+    finish_leaf(blood_core.packed(out))
+}
+
+priv fn drain_links_before(old: [Link], mut idx: u64, slot: u64, mut out: Vec<Link>) {
+    while idx < old.len && old[idx].slot < slot { out.push(old[idx]); idx += 1u64 }
+    if idx < old.len && old[idx].slot == slot { idx += 1u64 }
+}
+
+/// Assemble packed leaves into directory pages in exact [[Forest.patch_dir]]
+/// staging order (each mid's leaves by slot, the mid, then the top).
+priv fn assemble_patch(runs: [LeafRun], move leaves: Vec<Option<(Vec<u8>, blood_core.ContentDigest)>>, top_old: [Link], touched_mids: Vec<Vec<Link>>) -> PatchPlan {
+    if leaves.len() != runs.len { return .Fallback }
+    let pages: Vec<(blood_core.ContentDigest, Vec<u8>)> = Vec.with_capacity(runs.len + 65u64)
+    let top: Vec<Link> = []
+    let mid: Vec<Link> = Vec.with_capacity<Link>(64u64)
+    let empty: [Link] = []
+    let ti = 0u64
+    let mid_idx = 0u64
+    let mi = 0u64
+    let i = 0u64
+    for leaf in move leaves {
+        let run = runs[i]
+        let (hi, lo) = (run.route / 64u64, run.route % 64u64)
+        if i == 0u64 || runs[i - 1u64].route / 64u64 != hi {
+            drain_links_before(top_old, mut ti, hi, mut top)
+            if i != 0u64 { mid_idx += 1u64 }
+            mi = 0u64
+        }
+        i += 1u64
+        let mid_old: [Link] = if touched_mids.len() == 0u64 { empty } else { touched_mids[mid_idx].view_of() }
+        drain_links_before(mid_old, mut mi, lo, mut mid)
+        let .Some(row) = move leaf else { return .Fallback }
+        let (raw, address) = move row
+        if raw.len() != 0u64 { mid.push(Link { slot: lo, address }); pages.push((address, move raw)) }
+        if i == runs.len || runs[i].route / 64u64 != hi {
+            while mi < mid_old.len { mid.push(mid_old[mi]); mi += 1u64 }
+            let .Some(page) = seal_links(mid, mut pages) else { return .Fallback }
+            mid.clear()
+            if !page.is_zero() { top.push(Link { slot: hi, address: page }) }
+        }
+    }
+    while ti < top_old.len { top.push(top_old[ti]); ti += 1u64 }
+    let .Some(root) = seal_links(top, mut pages) else { return .Fallback }
+    .Ready { root, pages: move pages }
+}
+
+priv fn map_leaves<T: std.Shareable, U: std.Portable>(items: [T], parallel: bool, work: |T| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    if parallel && items.len >= 2u64 { return std.tasks.par_map_dynamic(items, COLD_PAR_TILE, work) }
+    let out: Vec<U> = Vec.with_capacity(items.len)
+    for item in items { out.push(work(item)) }
+    out
+}
+
+priv fn prepare_cold_patch(edits: [Change], runs: [LeafRun], parallel: bool) -> PatchPlan needs { std.tasks.Tasks } {
+    let leaves = map_leaves(runs, parallel, |run: LeafRun| -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+        pack_cold_leaf(edits[run.start..run.end])
+    })
+    assemble_patch(runs, move leaves, [], [])
+}
+
+priv fn prepare_warm_patch(f: Forest, root: blood_core.ContentDigest, edits: [Change], runs: [LeafRun], parallel: bool) -> PatchPlan needs { std.tasks.Tasks } {
+    let .Ok(top_old) = (try patch_dir_page(f, root)) else { return .Fallback }
+    let warm: Vec<WarmRun> = Vec.with_capacity(runs.len)
+    let touched_mids: Vec<Vec<Link>> = []
+    for i in 0..runs.len {
+        let run = runs[i]
+        let hi = run.route / 64u64
+        if i == 0u64 || runs[i - 1u64].route / 64u64 != hi {
+            let .Ok(links) = (try patch_dir_page(f, child(top_old, hi))) else { return .Fallback }
+            touched_mids.push(move links)
+        }
+        let old = child(touched_mids[touched_mids.len() - 1u64], run.route % 64u64)
+        warm.push(WarmRun { route: run.route, start: run.start, end: run.end, old })
+    }
+    let leaves = map_leaves(warm.view_of(), parallel, |w: WarmRun| -> Option<(Vec<u8>, blood_core.ContentDigest)> {
+        pack_warm_leaf(f, edits[w.start..w.end], w.old)
+    })
+    assemble_patch(runs, move leaves, top_old.view_of(), touched_mids)
+}
+
+priv fn prepare_sorted_patch(f: Forest, root: blood_core.ContentDigest, edits: [Change], parallel: bool) -> PatchPlan needs { std.tasks.Tasks } {
+    let runs: Vec<LeafRun> = []
+    let start = 0u64
+    while start < edits.len {
+        let end = start + 1u64
+        while end < edits.len && edits[end].route == edits[start].route { end += 1u64 }
+        runs.push(LeafRun { route: edits[start].route, start, end })
+        start = end
+    }
+    if root.is_zero() {
+        prepare_cold_patch(edits, runs.view_of(), parallel)
+    } else {
+        prepare_warm_patch(f, root, edits, runs.view_of(), parallel)
+    }
+}
+
+/// Sort, validate, pack and hash one radix tree update against immutable `f`, returning
+/// its pages in exact [[Forest.patch_dir]] staging order. Routes at or past [[ROUTES]] or
+/// disagreeing with [[route]] for their key fail with `InvalidBatch` and duplicate keys
+/// fail with `Demand { damaged: true }`.
+/// Missing, damaged, non-canonical, or oversized pages return `.Fallback` so
+/// [[Forest.patch_with]] emits the exact serial error and pre-failure staged prefix.
+priv fn prepare_patch(f: Forest, root: blood_core.ContentDigest, mut edits: Vec<Change>, par_min: u64) -> PatchPlan needs { std.tasks.Tasks } fails { Demand, blood_core.Conflict } {
+    if edits.len() == 0u64 { return .Empty { root } }
+    sort_patch_edits(root, mut edits, COLD_PAR_MIN)?
+    prepare_sorted_patch(f, root, edits.view_of(), edits.len() >= par_min)
+}

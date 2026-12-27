@@ -1,0 +1,939 @@
+/// Headerless 24-byte owned `str`: `{ ptr data, i64 len, i64 cap }`.
+/// Static literals and legacy borrowed slices carry `cap == 0`. New borrowed slices carry
+/// `STR_CAP_BORROWED`: neither is freed or mutated in place, but only the latter clones deeply.
+/// Owned heap strings carry signed `cap > 0` with `data == alloc_base` always.
+/// On freestanding `wasm32` (`std.os.target_os() == 3u8`) a block is one host allocation, taken and
+/// returned through `rt_alloc`/`rt_free`: no thread cache, slab, scrub or environment read is
+/// reachable from a `str` there.
+namespace std.rt;
+
+pub const STR_CAP_BORROWED: u64 = 0xB000_0000_0000_0000u64;
+pub const SSO_CEIL: u64 = 0xA000_0000_0000_0000u64;
+
+/// Whether the flags are latched with no sanitizer or profiler on, covering 32-byte, 64-byte, and
+/// extended-class (`57..=4096` B usable, classes `2..=14`) blocks so they may skip
+/// [[buf_alloc_checked]] and [[buf_free_bytes]] exactly as their own plain paths would. Matches
+/// [[CACHE_ALLOC_FAST_MASK]]: `TLS_FLAGS` must carry [[CACHE_SAN_INIT]] with neither
+/// [[CACHE_SAN_ACTIVE]] (scrub, nocache, guard) nor [[CACHE_PROF_SITES_ON]] active.
+@inline(always)
+@overflow(wrap)
+priv fn str_plain_cache() -> bool {
+    if std.os.target_os() == 3u8 { false }
+    else { (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT }
+}
+
+/// Whether a 32- or 64-byte drop may link inline: plain mode, not a worker, and the slow free path
+/// still unlatched (`ROOT_SAN_ONCE` reads `CACHE_SAN_INIT`, matching [[buf_free_bytes]]).
+@inline(always)
+@overflow(wrap)
+priv fn str_plain_free() -> bool {
+    if std.os.target_os() == 3u8 { false }
+    else {
+        (tls_get(TLS_FLAGS) & 0xFFFF_FFFFu64) == CACHE_SAN_INIT
+            && std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) == CACHE_SAN_INIT.to_u32()
+    }
+}
+
+/// Charges one plain-mode heap allocation of `bsz` bytes and zeroes its trailing guard word.
+@inline(always)
+@overflow(wrap)
+priv fn str_pop_charge(head: u64, bsz: u64, site: u64) -> u64 {
+    let used: u64 = rt_state_get(STATE_HEAP_ALLOCS);
+    if used >= rt_state_get(STATE_HEAP_DEADLINE) { rt_trap(TRAP_HEAP_BUDGET_EXCEEDED, site) }
+    rt_state_set(STATE_HEAP_ALLOCS, used + 1u64);
+    buf_heap_bytes_add(bsz);
+    let usable: u64 = bsz - BUF_GUARD_BYTES;
+    rt_store_u64(head, usable, 0u64);
+    usable
+}
+
+/// A class-`k` block (`k < SLAB_CLASSES`) charged to the heap budget at `site`, taken as
+/// [[cache_take]] would: the thread's free list first, else its current slab ([[slab_pop]]). Zero,
+/// and uncharged, when neither has one (no slab yet, or a full one), for [[str_block_for]].
+@inline(always)
+@overflow(wrap)
+priv fn str_block_take(k: u64, site: u64) -> u64 {
+    let head: u64 = cache_head(0u64, k);
+    if head >= 8u64 {
+        buf_heap_charge(site);
+        buf_heap_bytes_add(BUF_CACHE_MIN << k);
+        cache_set_head(0u64, k, cache_next(head));
+        return head
+    }
+    let table: u64 = tls_get(TLS_BUF_EXT);
+    let s: u64 = if table >= 8u64 { rt_load_u64(table, slab_cell(k, SLAB_CUR)) } else { 0u64 };
+    if s == 0u64 || (rt_load_u64(s, SLAB_FREE) == 0u64 && rt_load_u64(s, SLAB_BUMP) + (BUF_CACHE_MIN << k) > SLAB_BYTES) { return 0u64 }
+    buf_heap_charge(site);
+    buf_heap_bytes_add(BUF_CACHE_MIN << k);
+    slab_pop(s, k, false)
+}
+
+/// The capacity of the block [[str_block_for]] gives an `n`-byte payload.
+@inline(always)
+priv fn str_small_cap(n: u64) -> u64 { if n <= 24u64 { 24u64 } else { 56u64 } }
+
+/// A 32- or 64-byte block for a 1- to 56-byte payload under no sanitizer, charged at `site` and
+/// its guard word zeroed, without a call ([[str_block_take]]); zero for any other payload, or when
+/// no block is ready.
+@inline(always)
+priv fn str_block_for(n: u64, site: u64) -> u64 {
+    if n > 56u64 || !str_plain_cache() { return 0u64 }
+    let fresh: u64 = str_block_take(if n <= 24u64 { 0u64 } else { 1u64 }, site);
+    if fresh != 0u64 { rt_store_u64(fresh, str_small_cap(n), 0u64) }
+    fresh
+}
+
+/// A freestanding `wasm32` block for `n` payload bytes and its usable capacity: one host
+/// allocation of the class's span plus its trailing guard word, zeroed, charged to the heap budget
+/// at `site`. That target has no thread cache, slab, scrub or environment read to consult.
+@overflow(trap)
+priv fn str_wasm_alloc(n: u64, site: u64) -> (u64, u64) {
+    let ncap: u64 = buf_bytes_cap(n);
+    if n > ncap { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    buf_heap_charge(site);
+    let total: u64 = std.u64.wrapping_add(ncap, BUF_GUARD_BYTES);
+    let fresh: u64 = rt_alloc(total);
+    if fresh == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) };
+    buf_heap_bytes_add(total);
+    rt_store_u64(fresh, ncap, 0u64);
+    (fresh, ncap)
+}
+
+/// A block for `n > 0` payload bytes and its capacity: plain-mode TLS free list first, then
+/// [[str_block_for]], else [[buf_alloc_checked]] (a sanitizer, first use, or long payload).
+/// `@inline(always)` keeps the 3-class TLS free-list pop inline inside cross-shard callers such
+/// as [[str_copy_bytes_heap]] and [[str_join_alloc]] (it also expands inside `@cold`
+/// [[str_clone_val_slow]] and [[str_with_capacity_slow]], which keep their `@cold` attribute).
+@inline(always)
+@overflow(wrap)
+priv fn str_alloc(n: u64, site: u64) -> (u64, u64) {
+    if std.os.target_os() == 3u8 { return str_wasm_alloc(n, site) }
+    if n <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES
+        && (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT {
+        if n <= 24u64 {
+            let head: u64 = tls_get(TLS_BUF_HEAD_0);
+            if head >= 8u64 {
+                let usable: u64 = str_pop_charge(head, 32u64, site);
+                tls_set(TLS_BUF_HEAD_0, cache_next(head));
+                return (head, usable)
+            }
+        } else if n <= 56u64 {
+            let head: u64 = tls_get(TLS_BUF_HEAD_1);
+            if head >= 8u64 {
+                let usable: u64 = str_pop_charge(head, 64u64, site);
+                tls_set(TLS_BUF_HEAD_1, cache_next(head));
+                return (head, usable)
+            }
+        } else {
+            let k: u64 = buf_class_ext_fast(n);
+            let table: u64 = tls_get(TLS_BUF_EXT);
+            if table >= 8u64 {
+                let off: u64 = k << 3u64;
+                let head: u64 = rt_load_u64(table, off);
+                if head >= 8u64 {
+                    let usable: u64 = str_pop_charge(head, buf_alloc_size_fast(k), site);
+                    rt_store_u64(table, off, cache_next(head));
+                    return (head, usable)
+                }
+            }
+        }
+    };
+    let fresh: u64 = str_block_for(n, site);
+    if fresh != 0u64 { return (fresh, str_small_cap(n)) }
+    let ncap: u64 = buf_bytes_cap(n);
+    if n > ncap { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    (buf_alloc_checked(ncap, 1u64, site), ncap)
+}
+
+/// Deep-copies the `str` header `(data, len, cap)` by value and returns `(w0, w1, w2)` for the
+/// caller to store into its own slot: the slot's address never crosses the call. Immortal
+/// (`cap == 0`) and inline SSO (`cap < SSO_CEIL`) headers return unchanged; empty owned/borrowed
+/// headers return `(0, 0, 0)`; `1..=23`-byte payloads return inline SSO words (on 32-bit targets
+/// callers preserve both halves of `w0` for SSO bytes `4..8`). A 32- or 64-byte block from
+/// [[str_block_for]] (`24..=56`-byte payloads) costs no call: `24..=32` bytes copy via
+/// [[str_copy_to]] and `33..=56` via seven `u64` loads and stores (avoiding `memcpy`'s extra
+/// callee-saved spills; only the frame pointer for the cold budget trap remains); any other goes
+/// through [[str_clone_val_slow]], because [[str_alloc]]'s general
+/// path inline cost every clone 1-2% more instructions. Not `@inline` itself: forcing it into
+/// every clone site cost `str_join` 19% more instructions and `str_push` 25%.
+@overflow(wrap)
+pub fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) {
+    if cap.to_i64() <= 0i64 && cap != STR_CAP_BORROWED { return (data, len, cap) }
+    if len == 0u64 { return (0u64, 0u64, 0u64) }
+    if len <= 23u64 { return str_small_words(data, len) }
+    let fresh: u64 = str_block_for(len, 0u64);
+    if fresh == 0u64 { return str_clone_val_slow(data, len) }
+    if len <= 32 {
+        str_copy_to(fresh, data, len)
+    } else {
+        // `str_block_for` rejects `> 56` and the `if` takes `<= 32`, so `33 <= len <= 56`.
+        // `[0, 32)` and `[len - 24, len)` cover `[0, len)` without a gap (adjacent at 56).
+        rt_store_u64(fresh, 0, rt_load_u64(data, 0))
+        rt_store_u64(fresh, 8, rt_load_u64(data, 8))
+        rt_store_u64(fresh, 16, rt_load_u64(data, 16))
+        rt_store_u64(fresh, 24, rt_load_u64(data, 24))
+        rt_store_u64(fresh, len - 24, rt_load_u64(data, len - 24))
+        rt_store_u64(fresh, len - 16, rt_load_u64(data, len - 16))
+        rt_store_u64(fresh, len - 8, rt_load_u64(data, len - 8))
+    }
+    (fresh, len, str_small_cap(len))
+}
+
+/// [[str_clone_val]] through [[str_alloc]].
+@cold
+priv fn str_clone_val_slow(data: u64, n: u64) -> (u64, u64, u64) {
+    let (fresh, ncap): (u64, u64) = str_alloc(n, 0u64);
+    str_copy_to(fresh, data, n);
+    (fresh, n, ncap)
+}
+
+/// Links `data` onto `head` when distinct and under `limit`; duplicates fall through to [[str_free_slow]].
+@inline
+@overflow(wrap)
+priv fn str_free_link(data: u64, head: u64, limit: u64) -> bool {
+    if data == head { return false }
+    let depth: u64 = if head >= 8u64 { rt_load_u64(head, 8u64) } else { 0u64 };
+    if depth >= limit { return false }
+    rt_store_u64(data, 0u64, cache_encode_link(data, if head >= 8u64 { head } else { 0u64 }));
+    rt_store_u64(data, 8u64, depth + 1u64);
+    true
+}
+
+/// Frees the heap block `data` of an owned `str` with capacity `cap` (`cap.to_i64() <= 0` or
+/// `data == 0` is a no-op), without taking the slot's address: the class is
+/// `class_of(cap + BUF_GUARD_BYTES)`, so a 24-byte payload returns to the 32-byte class.
+/// [[str_plain_free]] guards the 32- and 64-byte inline free-list push (plain mode, not a worker,
+/// and `ROOT_SAN_ONCE` still `CACHE_SAN_INIT`), while [[str_plain_cache]] guards extended-class
+/// (`57..=4096` B usable, classes `2..=14`) blocks: a non-slab block whose `TLS_BUF_EXT` table
+/// exists links inline onto its class list when the list has room. A duplicate head skips inline
+/// linking in [[str_free_link]] and goes through [[str_free_slow]], which traps `double_free`
+/// ([[cache_give]]/[[cache_give_small]] for 32- and 64-byte blocks, and the O(1) head check in
+/// [[buf_free_bytes]] for extended classes, so plain mode never links a block to itself).
+/// Sanitized, profiled, unlatched, duplicate-head, full-list, and uncached blocks go through
+/// [[str_free_slow]]; extended-class (`2..=14`) blocks also fall back there when the `TLS_BUF_EXT`
+/// table is uninitialized or the block is slab-owned (32/64-byte blocks do not check `slab_holds`
+/// before linking inline). [[str_free_slow]] keeps [[cache_give]]'s slab release out of every drop
+/// site (+19% `str_join`).
+@inline
+@overflow(wrap)
+pub fn str_free_val(data: u64, cap: u64) {
+    if cap.to_i64() <= 0i64 || data == 0u64 { return }
+    if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if cap <= 24u64 {
+        if str_plain_free() && str_free_link(data, tls_get(TLS_BUF_HEAD_0), buf_cache_depth(0u64)) { tls_set(TLS_BUF_HEAD_0, data); return }
+    } else if cap <= 56u64 {
+        if str_plain_free() && str_free_link(data, tls_get(TLS_BUF_HEAD_1), buf_cache_depth(1u64)) { tls_set(TLS_BUF_HEAD_1, data); return }
+    } else if cap <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES {
+        if str_plain_cache() {
+            let table: u64 = tls_get(TLS_BUF_EXT);
+            if table >= 8u64 && !slab_holds(data) {
+                let k: u64 = buf_class_ext_fast(cap);
+                let off: u64 = k << 3u64;
+                if str_free_link(data, rt_load_u64(table, off), buf_cache_depth(k)) { rt_store_u64(table, off, data); return }
+            }
+        }
+    }
+    str_free_slow(data, cap)
+}
+
+/// [[str_free_val]] off the drop site: a 32- or 64-byte block under [[str_plain_cache]] (full
+/// list, duplicate head, another non-zero low-32 `TLS_FLAGS` bit such as `BLK_WORKER_BIT` or
+/// `POOL_ARENA_CAP_MASK`, or `ROOT_SAN_ONCE != CACHE_SAN_INIT`) goes through [[cache_give]] for
+/// that class alone; everything else (an active sanitizer or profiler, unlatched flags, an extended
+/// class that skipped the inline link, or any other longer block) takes [[buf_free_bytes]].
+@cold
+@overflow(wrap)
+priv fn str_free_slow(data: u64, cap: u64) {
+    if (data & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+    if std.os.target_os() == 3u8 { rt_free(data); return }
+    if cap <= 56u64 && str_plain_cache() { cache_give(if cap <= 24u64 { 0u64 } else { 1u64 }, data, false) }
+    else { buf_free_bytes(data, std.u64.wrapping_add(cap, BUF_GUARD_BYTES)) }
+}
+
+/// Little-endian `u32` at `p + off` from four byte loads, which LLVM folds into one 32-bit load.
+@inline(always)
+priv fn str_load_u32(p: u64, off: u64) -> u64 {
+    rt_load_u8(p, off).to_u64() | (rt_load_u8(p, off + 1u64).to_u64() << 8u64)
+        | (rt_load_u8(p, off + 2u64).to_u64() << 16u64) | (rt_load_u8(p, off + 3u64).to_u64() << 24u64)
+}
+
+/// Little-endian `u32` at `p + off` as four byte stores, which LLVM folds into one 32-bit store.
+@inline(always)
+priv fn str_store_u32(p: u64, off: u64, w: u64) {
+    rt_store_u8(p, off, w.to_u8());
+    rt_store_u8(p, off + 1u64, (w >> 8u64).to_u8());
+    rt_store_u8(p, off + 2u64, (w >> 16u64).to_u8());
+    rt_store_u8(p, off + 3u64, (w >> 24u64).to_u8())
+}
+
+/// The `k` bytes at `src + at` zero-extended, reading exactly those `k` (`k <= 8`): a short literal
+/// that ends a `.rodata` page is never read past its last byte, and unused bytes stay zero.
+@inline(always)
+@overflow(wrap)
+priv fn str_small_word(src: u64, at: u64, k: u64) -> u64 {
+    if k >= 8u64 { rt_load_u64(src, at) }
+    else if k == 0u64 { 0u64 }
+    else if k >= 4u64 { str_load_u32(src, at) | (str_load_u32(src, at + k - 4u64) << ((k - 4u64) << 3u64)) }
+    else if k == 3u64 { rt_load_u8(src, at).to_u64() | (rt_load_u8(src, at + 1u64).to_u64() << 8u64) | (rt_load_u8(src, at + 2u64).to_u64() << 16u64) }
+    else if k == 2u64 { rt_load_u8(src, at).to_u64() | (rt_load_u8(src, at + 1u64).to_u64() << 8u64) }
+    else { rt_load_u8(src, at).to_u64() }
+}
+
+/// The three little-endian SSO words holding the `n` bytes at `src` (`1 <= n <= 23`), with the
+/// length tag in the top byte of word 2.
+@inline(always)
+@overflow(wrap)
+priv fn str_small_words(src: u64, n: u64) -> (u64, u64, u64) {
+    let w0: u64 = str_small_word(src, 0u64, if n < 8u64 { n } else { 8u64 });
+    let w1: u64 = if n <= 8u64 { 0u64 } else { str_small_word(src, 8u64, if n < 16u64 { n - 8u64 } else { 8u64 }) };
+    let w2: u64 = if n <= 16u64 { 0u64 } else { str_small_word(src, 16u64, n - 16u64) };
+    (w0, w1, w2 | ((0x80u64 | n) << 56u64))
+}
+
+/// The inline (SSO) `str` holding the `n` bytes at `src`, for `1 <= n <= 23`: the value's own three
+/// words, its length in the top five bits of word 2, and no block. [[str_place_parts]]'s rule reads
+/// it back from wherever it is stored, so a copy of the value carries its bytes and stays valid.
+@inline(always)
+@overflow(wrap)
+priv fn str_small(src: u64, n: u64) -> str {
+    let (w0, w1, w2): (u64, u64, u64) = str_small_words(src, n);
+    rt_str_from_parts(w0, w1, w2)
+}
+
+/// Overlapping-word equality: 1..3 bytes read first, middle and last; 4..7 two `u32`s; 8..16
+/// two `u64`s; 17..24 four overlapping ones; longer goes to `memcmp`.
+@inline
+pub fn str_equal(a: str, b: str) -> bool {
+    let (p, n, _) = rt_str_parts(a);
+    let (q, m, _) = rt_str_parts(b);
+    if n != m { false }
+    else if n == 0u64 || p == q { true }
+    else if n >= 8u64 && n <= 16u64 {
+        ((rt_load_u64(p, 0u64) ^ rt_load_u64(q, 0u64)) | (rt_load_u64(p, n - 8u64) ^ rt_load_u64(q, n - 8u64))) == 0u64
+    } else if n >= 4u64 && n < 8u64 {
+        ((str_load_u32(p, 0u64) ^ str_load_u32(q, 0u64)) | (str_load_u32(p, n - 4u64) ^ str_load_u32(q, n - 4u64))) == 0u64
+    } else if n < 4u64 {
+        let h: u64 = n >> 1u64;
+        ((rt_load_u8(p, 0u64) ^ rt_load_u8(q, 0u64)) | (rt_load_u8(p, h) ^ rt_load_u8(q, h)) | (rt_load_u8(p, n - 1u64) ^ rt_load_u8(q, n - 1u64))) == 0u8
+    } else if n <= 24u64 {
+        ((rt_load_u64(p, 0u64) ^ rt_load_u64(q, 0u64)) | (rt_load_u64(p, 8u64) ^ rt_load_u64(q, 8u64))
+            | (rt_load_u64(p, n - 16u64) ^ rt_load_u64(q, n - 16u64)) | (rt_load_u64(p, n - 8u64) ^ rt_load_u64(q, n - 8u64))) == 0u64
+    } else {
+        rt_memcmp(p, q, n) == 0i32
+    }
+}
+
+@inline
+priv fn str_boundary(p: u64, n: u64, i: u64) -> bool {
+    i == n || rt_load_u8(p, i) & 192u8 != 128u8
+}
+
+/// The emitter cutover's slice ABI: only immortal inputs keep cap zero. Short non-immortal inputs
+/// (`n <= 23`, covering every inline SSO value even after borrowed-read rehoming collapses its
+/// capacity word to `STR_CAP_BORROWED`) are copied inline into the returned value so a slice never
+/// borrows a temporary SSO argument cell; longer non-immortal lenders retain their byte pointer
+/// with `STR_CAP_BORROWED`.
+@overflow(wrap)
+pub fn str_slice_v2(s: str, start: u64, end: u64, borrowed: bool, site: u64) -> str {
+    let (p, n, cap) = rt_str_parts(s);
+    if start > end || end > n { rt_trap(TRAP_BOUNDS_CHECK, site) }
+    if !str_boundary(p, n, start) || !str_boundary(p, n, end) { rt_trap(TRAP_UTF8_BOUNDARY, site) }
+    let len: u64 = end - start;
+    if len == 0u64 { return rt_str_from_parts(0u64, 0u64, 0u64) }
+    if borrowed && (cap == 0u64 || (cap.to_i64() >= SSO_CEIL.to_i64() && n > 23u64)) {
+        return rt_str_from_parts(p + start, len, if cap == 0u64 { 0u64 } else { STR_CAP_BORROWED })
+    }
+    str_copy_bytes(p + start, len, site)
+}
+
+/// The high bit of every byte of a word: a word `w` is eight ASCII bytes when `w & STR_UTF8_HI` is zero.
+priv const STR_UTF8_HI: u64 = 0x8080_8080_8080_8080u64;
+
+/// Validates one UTF-8 sequence starting at `p[i]` (`i < n`, `p[i] >= 128`), returning
+/// `(true, width)` when valid or `(false, bad_at)` at the first invalid or truncated byte
+/// (matching `std.bytes.utf8_step`, so a valid prefix cut off at `n` reports `n`). Rejects
+/// overlong forms (lead `C0`/`C1`, `E0` below `A0`, `F0` below `90`), surrogates (`ED` above `9F`),
+/// code points past U+10FFFF (`F4` above `8F`, lead above `F4`), stray continuation bytes, and
+/// truncated tails, without reading past `p[n - 1]`.
+@overflow(wrap)
+priv fn str_utf8_seq(p: u64, n: u64, i: u64) -> (bool, u64) {
+    let b: u8 = rt_load_u8(p, i);
+    if b < 194u8 || b > 244u8 { return (false, i) }
+    let w: u64 = if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else { 2u64 };
+    let lo: u8 = if b == 224u8 { 160u8 } else if b == 240u8 { 144u8 } else { 128u8 };
+    let hi: u8 = if b == 237u8 { 159u8 } else if b == 244u8 { 143u8 } else { 191u8 };
+    if n - i < 2u64 { return (false, n) }
+    let second: u8 = rt_load_u8(p, i + 1u64);
+    if second < lo || second > hi { return (false, i + 1u64) }
+    if w >= 3u64 && str_boundary(p, n, i + 2u64) { return (false, i + 2u64) }
+    if w == 4u64 && str_boundary(p, n, i + 3u64) { return (false, i + 3u64) }
+    (true, w)
+}
+
+/// First invalid or truncated UTF-8 byte offset in `p[0..n]` (RFC 3629), or `None` when valid.
+/// Matches `std.bytes.validate_utf8` (a valid prefix cut off at the end reports `Some(n)`). ASCII
+/// goes eight bytes a load (SWAR): a word whose high bits are all clear is eight ASCII bytes, and
+/// a word that is not skips its ASCII prefix straight to the first byte at or above 128 (the
+/// lowest set high bit, little-endian), which `str_utf8_seq` checks exactly. A word is loaded only
+/// while eight bytes remain, so a C string with no guard bytes past its `NUL` is never read beyond
+/// `n`; the last 0 to 7 bytes go one at a time.
+@overflow(wrap)
+pub fn str_utf8_find_invalid(p: u64, n: u64) -> Option<u64> {
+    loop (i: u64 = 0u64) {
+        if i == n { break Option<u64>.None } else {
+            let high: u64 = if n - i >= 8u64 { rt_load_u64(p, i) & STR_UTF8_HI } else { (rt_load_u8(p, i) & 128u8).to_u64() };
+            if high == 0u64 { continue(if n - i >= 8u64 { i + 8u64 } else { i + 1u64 }) } else {
+                let at: u64 = i + (std.u64.trailing_zeros(high) >> 3u64);
+                let (ok, val): (bool, u64) = str_utf8_seq(p, n, at);
+                if !ok { break Option<u64>.Some(val) } else { continue(at + val) }
+            }
+        }
+    }
+}
+
+/// Whether `p[0..n]` is well-formed UTF-8 (RFC 3629).
+pub fn str_utf8_valid(p: u64, n: u64) -> bool {
+    str_utf8_find_invalid(p, n) is Option.None
+}
+
+/// The `k` bytes at `at` of `a[0..n]` and `b[0..m]` laid end to end, zero-extended: a run taken
+/// whole from one of them, or a run that crosses the join taken in two pieces.
+@overflow(wrap)
+priv fn str_join_word(a: u64, n: u64, b: u64, at: u64, k: u64) -> u64 {
+    let k1: u64 = n - at;
+    if at >= n { str_small_word(b, at - n, k) }
+    else if at + k <= n { str_small_word(a, at, k) }
+    else { str_small_word(a, at, k1) | (str_small_word(b, 0u64, k - k1) << (k1 << 3u64)) }
+}
+
+/// `a[0..n]` and `b[0..m]` joined inline, for a total of 1 to 23: the join's own three words.
+@overflow(wrap)
+priv fn str_small_join(a: u64, n: u64, b: u64, m: u64) -> str {
+    let total: u64 = n + m;
+    let w0: u64 = str_join_word(a, n, b, 0u64, if total < 8u64 { total } else { 8u64 });
+    let w1: u64 = if total <= 8u64 { 0u64 } else { str_join_word(a, n, b, 8u64, if total < 16u64 { total - 8u64 } else { 8u64 }) };
+    let w2: u64 = if total <= 16u64 { 0u64 } else { str_join_word(a, n, b, 16u64, total - 16u64) };
+    rt_str_from_parts(w0, w1, w2 | ((0x80u64 | total) << 56u64))
+}
+
+/// `n + m` payload bytes joined: inline up to 23, else one block of the class it needs.
+@overflow(trap)
+priv fn str_join_alloc(p: u64, n: u64, q: u64, m: u64, site: u64) -> str {
+    if n >= BUF_CAP_LIMIT || m >= BUF_CAP_LIMIT - n { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    let total: u64 = n + m;
+    if total > 0u64 && total <= 23u64 { return str_small_join(p, n, q, m) }
+    let (fresh, cap): (u64, u64) = str_alloc(total, site);
+    str_copy_to(fresh, p, n);
+    str_copy_to(fresh + n, q, m);
+    rt_str_from_parts(fresh, total, cap)
+}
+
+/// Copies `n` bytes from `src` into the separate block at `dst`: up to 32 as overlapping words,
+/// under 8 byte by byte, longer through `memcpy`. A short string's copy then costs no call, as a
+/// grown string's appended tail does on every regrowth.
+@inline(always)
+@overflow(wrap)
+priv fn str_copy_to(dst: u64, src: u64, n: u64) {
+    if n > 32u64 {
+        rt_memcpy(dst, 0u64, src, 0u64, n)
+    } else if n >= 16u64 {
+        rt_store_u64(dst, 0u64, rt_load_u64(src, 0u64));
+        rt_store_u64(dst, 8u64, rt_load_u64(src, 8u64));
+        if n > 24u64 { rt_store_u64(dst, n - 16u64, rt_load_u64(src, n - 16u64)) }
+        rt_store_u64(dst, n - 8u64, rt_load_u64(src, n - 8u64))
+    } else if n >= 8u64 {
+        rt_store_u64(dst, 0u64, rt_load_u64(src, 0u64));
+        rt_store_u64(dst, n - 8u64, rt_load_u64(src, n - 8u64))
+    } else if n >= 4u64 {
+        str_store_u32(dst, 0u64, str_load_u32(src, 0u64));
+        str_store_u32(dst, n - 4u64, str_load_u32(src, n - 4u64))
+    } else {
+        loop (i: u64 = 0u64) {
+            if i >= n { break }
+            else { rt_store_u8(dst, i, rt_load_u8(src, i)); continue(i + 1u64) }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn str_join(a: str, b: str, site: u64) -> str {
+    let (p, n, _) = rt_str_parts(a);
+    let (q, m, _) = rt_str_parts(b);
+    if n == 0u64 { return str_copy_bytes(q, m, site) }
+    if m == 0u64 { return str_copy_bytes(p, n, site) }
+    str_join_alloc(p, n, q, m, site)
+}
+
+/// The bytes the `str` cell at `place` holds: its data pointer, its length, and its capacity word.
+/// An inline (SSO) cell keeps its bytes in the cell itself and its length in the top five bits of
+/// the signed capacity word, so a reader that only tests `cap > 0` must ask here.
+@overflow(wrap)
+priv fn str_place_parts(place: u64) -> (u64, u64, u64) {
+    let cap: u64 = rt_load_u64(place, STR_CAP * 8u64);
+    if cap.to_i64() < SSO_CEIL.to_i64() { (place, (cap >> 56u64) & 31u64, cap) } else {
+        (rt_load_u64(place, STR_DATA * 8u64), rt_load_u64(place, STR_LEN * 8u64), cap)
+    }
+}
+
+/// Long-append tail (`n > 32`) split out of [[str_push_bytes]] so the `n == 1` and short
+/// in-place paths stay zero-frame leaves with no callee-saved register spills.
+@inline(never)
+@overflow(wrap)
+priv fn str_push_bytes_long(place: u64, p: u64, len: u64, cap: u64, q: u64, n: u64) -> str {
+    rt_memcpy(p + len, 0u64, q, 0u64, n);
+    rt_store_u64(place, STR_LEN * 8u64, len + n);
+    rt_str_from_parts(p, len + n, cap)
+}
+
+/// Appends the `n` bytes at `q` to the `str` cell at `place`: the cell's own room in place, else
+/// [[str_push_slow_place]]'s grow (in place while an inline cell still fits) or rebuild. The value
+/// returned is the cell's new `str`, which the caller stores back so the cell owns it, keeping one
+/// owner.
+@inline
+@overflow(wrap)
+pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str {
+    let cap: u64 = rt_load_u64(place, STR_CAP * 8u64);
+    let len: u64 = rt_load_u64(place, STR_LEN * 8u64);
+    if cap.to_i64() > 0i64 && len <= cap && n <= cap - len {
+        let p: u64 = rt_load_u64(place, STR_DATA * 8u64);
+        if p != 0u64 {
+            if n == 1u64 {
+                let next: u64 = len + n;
+                rt_store_u8(p, len, rt_load_u8(q, 0u64));
+                rt_store_u64(place, STR_LEN * 8u64, next);
+                return rt_str_from_parts(p, next, cap)
+            }
+            if n > 32u64 { return str_push_bytes_long(place, p, len, cap, q, n) }
+            str_copy_to(p + len, q, n);
+            rt_store_u64(place, STR_LEN * 8u64, len + n);
+            return rt_str_from_parts(p, len + n, cap)
+        }
+    };
+    str_push_slow_place(place, q, n, site)
+}
+
+/// Grows an owned, uncached heap `str` block (`cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES`,
+/// `len <= cap < total < BUF_CAP_LIMIT`) on non-wasm32 targets through [[buf_resize_aligned]],
+/// letting the host allocator resize in place or remap pages instead of keeping both blocks live.
+/// Preserves `0..len`, zeroes the trailing guard word at `ncap`, and returns `(fresh, ncap)`.
+@cold
+@overflow(trap)
+priv fn str_realloc_uncached(p: u64, len: u64, cap: u64, total: u64, site: u64) -> (u64, u64) {
+    if (p & 7) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+    let ncap = buf_bytes_cap(total)
+    if total > ncap { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    let flags = rt_sanitize_flags()
+    let fresh = buf_resize_aligned(
+        p, cap, len, ncap, BUF_CLASS_UNCACHED, 1, item_align(1), site, flags,
+    )
+    (fresh, ncap)
+}
+
+/// Rebuild continuation split out of [[str_push_slow_place]] so inline SSO appends that still fit
+/// within 23 bytes stay a zero-frame leaf with no callee-saved register spills.
+@cold
+priv fn str_push_grow(p: u64, len: u64, cap: u64, q: u64, n: u64, site: u64) -> str {
+    let is_heap = p != 0 && cap.to_i64() > 0
+    if std.os.target_os() != 3 && is_heap && len <= cap
+        && cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES {
+        if len >= BUF_CAP_LIMIT || n >= BUF_CAP_LIMIT - len {
+            rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site)
+        }
+        let total = len + n
+        if total > cap {
+            // Rebase a slice inside the live prefix after realloc; raw callers pointing into
+            // spare or guard bytes past len keep the copy-before-free path below.
+            let in_block = q >= p && q - p < cap + BUF_GUARD_BYTES
+            let in_live = in_block && q - p <= len && n <= len - (q - p)
+            if !in_block || in_live {
+                let off = if in_live { q - p } else { 0 }
+                let (fresh, ncap) = str_realloc_uncached(p, len, cap, total, site)
+                let src = if in_live { fresh + off } else { q }
+                str_copy_to(fresh + len, src, n)
+                return rt_str_from_parts(fresh, total, ncap)
+            }
+        }
+    }
+    let out = if len == 0 {
+        str_copy_bytes(q, n, site)
+    } else {
+        str_join_alloc(p, len, q, n, site)
+    }
+    if is_heap {
+        if (p & 7) != 0 { rt_trap(TRAP_DOUBLE_FREE, 0) }
+        if std.os.target_os() == 3 {
+            rt_free(p)
+        } else {
+            buf_free_bytes(p, std.u64.wrapping_add(cap, BUF_GUARD_BYTES))
+        }
+    }
+    out
+}
+
+/// [[str_push_bytes]]'s grow: appends in place while an inline cell still fits 23 bytes, else
+/// tail-calls [[str_push_grow]] to resize an uncached heap block or rebuild and free any owned
+/// heap block.
+@overflow(wrap)
+pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str {
+    let (p, len, cap) = str_place_parts(place);
+    if cap.to_i64() < SSO_CEIL.to_i64() && len < 24u64 && n <= 23u64 - len {
+        str_copy_to(place + len, q, n);
+        let total: u64 = len + n;
+        return rt_str_from_parts(rt_load_u64(place, 0u64), rt_load_u64(place, 8u64),
+            (rt_load_u64(place, 16u64) & 0x00ff_ffff_ffff_ffffu64) | ((0x80u64 | total) << 56u64))
+    }
+    str_push_grow(p, len, cap, q, n, site)
+}
+
+/// The `n` bytes at `p` as an owned `str`: inline up to 23 bytes, so a short slice or unchecked
+/// view allocates nothing, else a block of the class it needs.
+/// Heap half of [[str_copy_bytes]] kept out of line (`@inline(never)`) so inline SSO copies stay
+/// zero-frame leaves and `str_copy_bytes` does not pull `str_alloc` into unrelated shard leaf
+/// pools.
+@inline(never)
+@overflow(wrap)
+priv fn str_copy_bytes_heap(p: u64, n: u64, site: u64) -> str {
+    let (fresh, cap): (u64, u64) = str_alloc(n, site);
+    str_copy_to(fresh, p, n);
+    rt_str_from_parts(fresh, n, cap)
+}
+
+@inline
+@overflow(wrap)
+pub fn str_copy_bytes(p: u64, n: u64, site: u64) -> str {
+    if n == 1u64 { return rt_str_from_parts(rt_load_u8(p, 0u64).to_u64(), 0u64, 0x8100_0000_0000_0000u64) }
+    if n == 0u64 { return rt_str_from_parts(0u64, 0u64, 0u64) }
+    if n <= 23u64 { return str_small(p, n) }
+    str_copy_bytes_heap(p, n, site)
+}
+
+/// Usable heap capacity of `s`, or zero for static, empty, or inline strings.
+@overflow(wrap)
+pub fn str_cap(mut s: str) -> u64 {
+    let cell: std.sync.Atomic<[u64; 3]> = std.sync.Atomic.new<[u64; 3]>([0u64, 0u64, 0u64]);
+    let place: u64 = atomic_addr<[u64; 3]>(cell);
+    cell_store_at<str>(place, move s);
+    let cap: u64 = rt_load_u64(place, STR_CAP * 8u64);
+    s = cell_load_at<str>(place);
+    let _ = cell.into_inner();
+    if cap.to_i64() > 0i64 { cap } else { 0u64 }
+}
+
+/// The empty `str` a builder pushes into: one block of `cap` usable bytes, nothing filled.
+@cold
+priv fn str_with_capacity_slow(cap: u64, site: u64) -> str {
+    let (fresh, usable): (u64, u64) = str_alloc(cap, site);
+    rt_str_from_parts(fresh, 0u64, usable)
+}
+
+/// Keeps the 3-class TLS free-list pop inline directly (sharing [[str_pop_charge]] with
+/// [[str_alloc]]): staying strictly above `LEAF_TIER2_MAX_WOPS` (96) keeps this function out of
+/// the mirrorable leaf pool (avoiding sibling-leaf eviction and preserving the `@cold` boundary).
+@overflow(wrap)
+pub fn str_with_capacity(cap: u64, site: u64) -> str {
+    if cap == 0u64 { return rt_str_from_parts(0u64, 0u64, 0u64) }
+    if std.os.target_os() == 3u8 { return str_with_capacity_slow(cap, site) }
+    if cap <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES
+        && (tls_get(TLS_FLAGS) & CACHE_ALLOC_FAST_MASK) == CACHE_SAN_INIT {
+        if cap <= 24u64 {
+            let head: u64 = tls_get(TLS_BUF_HEAD_0);
+            if head >= 8u64 {
+                let usable: u64 = str_pop_charge(head, 32u64, site);
+                tls_set(TLS_BUF_HEAD_0, cache_next(head));
+                return rt_str_from_parts(head, 0u64, usable)
+            }
+        } else if cap <= 56u64 {
+            let head: u64 = tls_get(TLS_BUF_HEAD_1);
+            if head >= 8u64 {
+                let usable: u64 = str_pop_charge(head, 64u64, site);
+                tls_set(TLS_BUF_HEAD_1, cache_next(head));
+                return rt_str_from_parts(head, 0u64, usable)
+            }
+        } else {
+            let k: u64 = buf_class_ext_fast(cap);
+            let table: u64 = tls_get(TLS_BUF_EXT);
+            if table >= 8u64 {
+                let off: u64 = k << 3u64;
+                let head: u64 = rt_load_u64(table, off);
+                if head >= 8u64 {
+                    let usable: u64 = str_pop_charge(head, buf_alloc_size_fast(k), site);
+                    rt_store_u64(table, off, cache_next(head));
+                    return rt_str_from_parts(head, 0u64, usable)
+                }
+            }
+        }
+    };
+    str_with_capacity_slow(cap, site)
+}
+
+/// Empties an owned string without freeing its heap block. Read the moved owner's cell:
+/// a borrowed argument's capacity word describes the view, not the owner's allocation.
+@inline
+@overflow(wrap)
+pub fn str_clear(mut s: str) {
+    let cell: std.sync.Atomic<[u64; 3]> = std.sync.Atomic.new<[u64; 3]>([0u64, 0u64, 0u64]);
+    let place: u64 = atomic_addr<[u64; 3]>(cell);
+    cell_store_at<str>(place, move s);
+    let cap: u64 = rt_load_u64(place, STR_CAP * 8u64);
+    s = if cap.to_i64() > 0i64 {
+        rt_str_from_parts(rt_load_u64(place, STR_DATA * 8u64), 0u64, cap)
+    } else { "" };
+    let _ = cell.into_inner()
+}
+
+/// Ensures `s` can hold at least `spare` additional bytes without reallocating, keeping its
+/// existing bytes and length intact.
+///
+/// - Heap-owned (`cap.to_i64() > 0` and `data != 0`): returns unchanged when `len <= cap` and
+///   `len + spare <= cap`; otherwise grows an uncached block on non-wasm32 targets via
+///   [[buf_resize_aligned]] (or allocates via [[str_alloc]], copies `0..len`, and frees the old
+///   block) and writes the new header in place.
+/// - Inline SSO, empty, static (`cap == 0`), or borrowed (`STR_CAP_BORROWED`): returns unchanged
+///   when `len + spare <= 23` (fits inline with no heap allocation); otherwise allocates a block
+///   for `len + spare`, copies `0..len`, and writes the new header without freeing `data`.
+/// - Traps `TRAP_ARENA_OUT_OF_MEMORY` if `len + spare >= BUF_CAP_LIMIT` without overflowing.
+/// - Under the BIR VM, matching calls are intercepted by `vm_str_reserve` (trapping
+///   `ArenaOutOfMemory` on overflow, charging active allocation and byte budgets, and updating
+///   `Val.Str.cap`); the `std.perf.steps() != 0` early return runs only as an unintercepted
+///   fallback.
+@overflow(wrap)
+pub fn str_reserve(mut s: str, spare: u64, site: u64) {
+    if spare == 0u64 || std.perf.steps() != 0u64 { return () }
+    let slot: u64 = str_slot_addr(mut s);
+    let (p, len, cap) = str_place_parts(slot);
+    if len >= BUF_CAP_LIMIT || spare >= BUF_CAP_LIMIT - len {
+        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site);
+    }
+    let total: u64 = len + spare;
+    let is_heap: bool = cap.to_i64() > 0i64 && p != 0u64;
+    if is_heap {
+        if len <= cap && total <= cap { return () }
+    } else if total <= 23u64 {
+        return ()
+    }
+    let (fresh, usable) = if std.os.target_os() != 3
+        && is_heap && len <= cap && cap > BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES {
+        str_realloc_uncached(p, len, cap, total, site)
+    } else {
+        let (grown, ncap) = str_alloc(total, site)
+        if len > 0 && p != 0 { str_copy_to(grown, p, len) }
+        if is_heap { str_free_val(p, cap) }
+        (grown, ncap)
+    }
+    rt_store_u64(slot, STR_DATA * 8u64, fresh);
+    rt_store_u64(slot, STR_LEN * 8u64, len);
+    rt_store_u64(slot, STR_CAP * 8u64, usable);
+}
+
+/// Borrow token anchoring [[str_volatile_zero_span]]'s raw byte slice to the target range.
+@derive(Copy)
+priv struct StrZeroPin { addr: u64, len: u64 }
+
+/// Wrapper struct so `atomic_addr` can hand [[rt_slice_mut_at]] a `str` backing or slot slice.
+/// `@interior_mut` (never `@derive(Copy)`) because its address is taken via `atomic_addr`.
+@interior_mut
+priv struct StrZeroSliceSlot { slice: [u8] }
+
+@overflow(trap)
+priv fn str_zero_pin_slice(pin: StrZeroPin, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+@overflow(trap)
+priv fn str_zero_slice_addr(slot: StrZeroSliceSlot) -> u64 = @intrinsic("atomic_addr");
+
+@overflow(trap)
+priv fn str_slot_addr(mut s: str) -> u64 = @intrinsic("atomic_addr");
+
+/// Overwrites `len` bytes starting at `addr` with zero via `std.mem.volatile_zero` so LLVM
+/// cannot eliminate the writes as dead stores before free or scope exit.
+@inline
+@overflow(wrap)
+priv fn str_volatile_zero_span(addr: u64, len: u64) {
+    if addr == 0u64 || len == 0u64 { return }
+    let pin: StrZeroPin = StrZeroPin { addr, len };
+    let ro: [u8] = str_zero_pin_slice(pin, addr, len);
+    let slot: StrZeroSliceSlot = StrZeroSliceSlot { slice: ro };
+    let writable: [u8] = rt_slice_mut_at<u8>(str_zero_slice_addr(slot));
+    std.mem.volatile_zero(mut writable);
+    let _ = slot.slice.len
+}
+
+/// Package-private handle for a reserved, uninitialized trailing byte span of an owned heap `str`.
+/// Returned by [[str_spare_begin]] (`len == 0` under the BIR VM or when non-heap stays in 23-byte
+/// SSO), opened via [[str_spare_slot]] + [[rt_slice_mut_at]], and finalized by [[str_spare_commit]].
+/// Note: this `Copy` token does not borrow or pin `s`; callers must keep `s` live, exclusively
+/// held, and untouched until committing or discarding all token/slice copies. Failing or trapping
+/// before [[str_spare_commit]] leaves `s`'s length unchanged and its allocation valid.
+@derive(Copy)
+struct StrSpare {
+    priv addr: u64,
+    priv len: u64,
+}
+
+@inline
+@overflow(trap)
+fn str_spare_len(w: StrSpare) -> u64 { w.len }
+
+/// Reserves `spare` trailing bytes in `s` in place (reusing an existing heap block with zero
+/// allocations when `s` already has room) and returns a [[StrSpare]] token for `p + len .. p + len + spare`.
+/// Returns an empty token (`len == 0`) under the BIR VM (`std.perf.steps() != 0`), when
+/// `spare == 0`, or when `s` is non-heap and `s.len + spare <= 23` (keeping short strings in SSO).
+@overflow(wrap)
+fn str_spare_begin(mut s: str, spare: u64, site: u64) -> StrSpare {
+    if spare == 0u64 || std.perf.steps() != 0u64 { return StrSpare { addr: 0u64, len: 0u64 } }
+    let slot: u64 = str_slot_addr(mut s);
+    let (p0, len0, cap0) = str_place_parts(slot);
+    let is_heap0: bool = cap0.to_i64() > 0i64 && p0 != 0u64;
+    if !is_heap0 && len0 <= 23u64 && spare <= 23u64 - len0 {
+        return StrSpare { addr: 0u64, len: 0u64 }
+    }
+    if is_heap0 && len0 <= cap0 && spare <= cap0 - len0 {
+        return StrSpare { addr: p0 + len0, len: spare }
+    }
+    str_reserve(mut s, spare, site);
+    let slot1: u64 = str_slot_addr(mut s);
+    let (p1, len1, cap1) = str_place_parts(slot1);
+    if cap1.to_i64() <= 0i64 || p1 == 0u64 || len1 > cap1 || spare > cap1 - len1 {
+        return StrSpare { addr: 0u64, len: 0u64 }
+    }
+    StrSpare { addr: p1 + len1, len: spare }
+}
+
+/// Wrapper anchoring a [[StrSpare]] slice header in the caller's frame so the caller can invoke
+/// [[std.rt.rt_slice_mut_at]] without a closure or escaping `ScopedCell` borrow.
+@interior_mut
+struct StrSpareSlot {
+    priv slice: [u8],
+}
+
+@overflow(trap)
+priv fn str_spare_pin_slice(pin: StrSpare, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+@inline
+@overflow(trap)
+fn str_spare_slot(w: StrSpare) -> StrSpareSlot from { w } {
+    StrSpareSlot { slice: str_spare_pin_slice(w, w.addr, w.len) }
+}
+
+@overflow(trap)
+fn str_spare_slot_addr(slot: StrSpareSlot) -> u64 = @intrinsic("atomic_addr");
+
+@inline
+@overflow(trap)
+fn str_spare_slot_len(slot: StrSpareSlot) -> u64 { slot.slice.len }
+
+/// Advances `s`'s length by `written` bytes after the caller initialized `0..written` of `w`'s
+/// slice with valid UTF-8. Traps `TRAP_BOUNDS_CHECK` if `written > w.len` or if `s`'s backing
+/// header no longer matches `w` (`written == 0` returns immediately without validation).
+@inline
+@overflow(wrap)
+fn str_spare_commit(mut s: str, w: StrSpare, written: u64, site: u64) {
+    if written == 0u64 { return }
+    let slot: u64 = str_slot_addr(mut s);
+    let (p, len, cap) = str_place_parts(slot);
+    if written > w.len || cap.to_i64() <= 0i64 || p == 0u64 || len > cap
+        || written > cap - len || p + len != w.addr {
+        rt_trap(TRAP_BOUNDS_CHECK, site);
+    }
+    rt_store_u64(slot, STR_LEN * 8u64, len + written);
+}
+
+/// Overwrites the owned bytes of `s` with zero via volatile writes that the optimizer cannot
+/// drop, then leaves `s` empty.
+///
+/// - Heap-owned (`cap.to_i64() > 0` and `data != 0`): volatile-zeroes the full usable backing
+///   capacity `0..cap` (including spare bytes past `len`) and resets `len` to `0` while keeping
+///   the allocation and capacity for reuse.
+/// - Inline SSO (`cap.to_i64() < SSO_CEIL.to_i64()`): volatile-zeroes the caller's 24-byte slot
+///   directly in place (no intermediate stack copy), leaving the empty `str` (`{ 0, 0, 0 }`).
+/// - Static, empty, or borrowed (`cap == 0`, `STR_CAP_BORROWED`, or null `data`): never writes
+///   through `data` and volatile-zeroes the 24-byte slot directly in place to `{ 0, 0, 0 }`.
+///
+/// Under the BIR VM (`std.perf.steps() != 0`), raw memory intrinsics are skipped and `s` is reset
+/// to `""`.
+@cold
+@overflow(wrap)
+pub fn str_zeroize(mut s: str) {
+    if std.perf.steps() != 0u64 {
+        s = "";
+        return
+    }
+    let slot: u64 = str_slot_addr(mut s);
+    let cap: u64 = rt_load_u64(slot, STR_CAP * 8u64);
+    if cap.to_i64() > 0i64 {
+        let data: u64 = rt_load_u64(slot, STR_DATA * 8u64);
+        if data != 0u64 {
+            str_volatile_zero_span(data, cap);
+            rt_store_u64(slot, STR_LEN * 8u64, 0u64);
+            return
+        }
+    }
+    str_volatile_zero_span(slot, 24u64)
+}
+
+priv fn str_low_byte(c: u32) -> u8 = @intrinsic("cast");
+priv fn str_cont(c: u32) -> u8 { 128u8 | str_low_byte(c & 63u32) }
+
+/// The UTF-8 encoding of `input`, one to four bytes, inline: a character never allocates. `site`
+/// is the bootstrapped ABI's, kept for the emitter that names it.
+@overflow(wrap)
+pub fn str_char(input: u32, site: u64) -> str {
+    let c: u32 = if input > 1114111u32 || (input >= 55296u32 && input <= 57343u32) { 65533u32 } else { input };
+    let (w, n): (u64, u64) = if c < 128u32 {
+        (str_low_byte(c).to_u64(), 1u64)
+    } else if c < 2048u32 {
+        ((192u8 | str_low_byte(c >> 6u32)).to_u64() | (str_cont(c).to_u64() << 8u64), 2u64)
+    } else if c < 65536u32 {
+        ((224u8 | str_low_byte(c >> 12u32)).to_u64() | (str_cont(c >> 6u32).to_u64() << 8u64) | (str_cont(c).to_u64() << 16u64), 3u64)
+    } else {
+        ((240u8 | str_low_byte(c >> 18u32)).to_u64() | (str_cont(c >> 12u32).to_u64() << 8u64) | (str_cont(c >> 6u32).to_u64() << 16u64) | (str_cont(c).to_u64() << 24u64), 4u64)
+    };
+    rt_str_from_parts(w, 0u64, (0x80u64 | n) << 56u64)
+}
+
+@overflow(trap)
+priv fn str_buf_from_parts(
+    data: u64,
+    len: u64,
+    cap: u64,
+) -> buf<u8> = @intrinsic("rt_buf_from_parts")
+
+/// Transfers a non-empty heap-owned `str`'s backing block into an owned `buf<u8>` with length
+/// `len` and capacity `cap`, disarming `s` to empty so dropping `s` does not free the block.
+///
+/// Borrowing `mut s` keeps the caller's slot alive past the zero stores, and clearing `STR_CAP`
+/// first leaves no window with two owners. Returns `.None` without mutating `s` under the BIR VM
+/// (`std.perf.steps() != 0`) or when `s` is inline SSO, static (`cap == 0`), or borrowed
+/// (`STR_CAP_BORROWED`), so the caller copies `0..s.len()`. An empty heap-owned `str` returns
+/// `.Some(empty)` without disarming `s` so normal drop frees the reserved block. A malformed
+/// positive-capacity header with null `data` is cleared to empty and returns `.Some(empty)`
+/// without calling `rt_buf_from_parts`; a malformed `len > cap` or `cap >= BUF_CAP_LIMIT` traps
+/// `TRAP_BOUNDS_CHECK` before disarming.
+@inline
+@overflow(wrap)
+fn str_into_buf(mut s: str) -> Option<buf<u8>> {
+    if std.perf.steps() != 0 { return .None }
+    let slot: u64 = str_slot_addr(mut s)
+    let cap: u64 = rt_load_u64(slot, STR_CAP * 8)
+    if cap.to_i64() <= 0 { return .None }
+    let data: u64 = if std.os.target_os() == 3 {
+        cell_load_at<u32>(slot).to_u64()
+    } else {
+        rt_load_u64(slot, STR_DATA * 8)
+    }
+    if data == 0 {
+        rt_store_u64(slot, STR_CAP * 8, 0)
+        rt_store_u64(slot, STR_LEN * 8, 0)
+        rt_store_u64(slot, STR_DATA * 8, 0)
+        return .Some(std.buf.new<u8>())
+    }
+    let len: u64 = rt_load_u64(slot, STR_LEN * 8)
+    if len == 0 { return .Some(std.buf.new<u8>()) }
+    if len > cap || cap >= BUF_CAP_LIMIT { rt_trap(TRAP_BOUNDS_CHECK, 0) }
+    rt_store_u64(slot, STR_CAP * 8, 0)
+    rt_store_u64(slot, STR_LEN * 8, 0)
+    rt_store_u64(slot, STR_DATA * 8, 0)
+    .Some(str_buf_from_parts(data, len, cap))
+}
+
+namespace std;

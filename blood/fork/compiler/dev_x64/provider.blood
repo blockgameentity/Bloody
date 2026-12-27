@@ -1,0 +1,518 @@
+/// Cold path only. The ordinary LLVM provider owns Program state, optimized
+/// library code, glue and any companion functions. It is never modified by
+/// the loader. Direct function bodies do not enter a compiler or linker.
+namespace blood.dev_x64;
+
+/// Lock file leaf inside an x86_64 provider cache directory.
+pub const PROVIDER_LOCK_LEAF: str = "provider.lock"
+
+pub struct ProviderInput {
+    modules: Vec<str>
+    clang: str
+    toolchain: str
+    dependencies: Vec<u8>
+    link_args: Vec<str>
+    workers: u64
+    /// Optional compile flags folded into the module key and passed to `clang -c` when compiling
+    /// out of process. Empty defaults to PIC `-O0` flags with `-ffp-contract=off`.
+    compile_flags: Vec<str> = []
+    /// Optional linker selector (for example `"-fuse-ld=lld"` or `"--ld-path=..."`) inserted right
+    /// after `"-shared"` when linking the provider `.so`.
+    lld_flag: Option<str> = .None
+    /// Linker driver/linker identity folded into the `.link` recipe key so swapping linkers
+    /// never collides on a cached `.so`.
+    linker_id: str = ""
+    /// Compiler backend identity (for example `"libllvm:<digest>:O0:pic..."` or
+    /// `"clang:<digest>:O0:pic"`) folded into each module key so backends and opt levels never
+    /// collide.
+    compiler_id: str = ""
+    /// When true, link via two-pass `layer1_link_args` (first with a fixed zero-digest SONAME
+    /// placeholder to hash the linked image, then with `-Wl,-soname,libblood_rt_dev-<digest>.so`
+    /// and `-Wl,--build-id=none`) instead of the monolithic `provider_link_args`.
+    layer1_link: bool = false
+    /// Target triple used when probing and re-verifying the pinned toolchain.
+    pub tool_target: str = "x86_64-unknown-linux-gnu"
+    /// Optional pre-captured toolchain snapshot that must match `clang`, its effective linker,
+    /// and (when in-process) `libLLVM` under `lock_provider` and immediately before publishing
+    /// `.o`, `.digest`, `.so`, or `.link`. When `None`, entry points capture the live snapshot.
+    pub pinned_tool: Option<blood.emit.DevProviderTool> = .None
+}
+
+@derive(Copy)
+pub struct Provision { provider: blood.Hash, tools: u64 }
+
+/// Content-addressed build plan for one provider library under a verified `0700` root.
+/// When `hit` is `.Some`, callers skip compilation and linking altogether.
+pub struct ProviderPlan {
+    objects: Vec<str>
+    missing: Vec<u64>
+    link_args: Vec<str>
+    link_path: str
+    hit: Option<blood.Hash>
+    flags: Vec<str>
+    link_name: str = ""
+    layer1_link: bool = false
+}
+
+priv const MAX_DIGEST_BYTES: u64 = 1024u64
+priv const STAGED_OBJECT_MODE: u32 = 420u32 // 0644
+priv const PRIVATE_FILE_MODE: u32 = 384u32 // 0600
+
+fn default_compile_flags() -> Vec<str> {
+    ["-fPIC", "-O0", "-ffp-contract=off", "-fno-omit-frame-pointer", "-Wno-override-module", "-Werror=frame-larger-than"]
+}
+
+priv fn provider_compile_config(clang: str, toolchain: str, compile_flags: Vec<str>, compiler_id: str) -> (Vec<str>, Vec<u8>) {
+    let flags = if compile_flags.len() > 0u64 { compile_flags.clone() } else { default_compile_flags() }
+    let module_compiler = if compiler_id != "" { compiler_id.clone() } else { clang.clone() }
+    let inputs = blood.dev.encode(((module_compiler, toolchain.clone()), (flags.clone(), compiler_id.clone())))
+    (flags, inputs)
+}
+
+/// Encoded module-compile configuration folded into every `.o` key by `plan_provider`.
+pub fn provider_compile_identity(clang: str, toolchain: str, compile_flags: Vec<str>, compiler_id: str) -> Vec<u8> {
+    let (_, inputs) = provider_compile_config(clang, toolchain, compile_flags, compiler_id)
+    inputs
+}
+
+/// Link argv passed to the provider driver by `plan_provider` (fixed flags, `objects`, caller
+/// `extra` link args, and standard runtime libraries).
+pub fn provider_link_args(lld_flag: Option<str>, objects: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let link_args: Vec<str> = ["-shared"]
+    if lld_flag is .Some(flag) && flag != "" { link_args.push(flag.clone()) }
+    link_args.push("-Wl,-Bsymbolic")
+    link_args.push("-Wl,-z,defs")
+    link_args.push("-Wl,-z,noexecstack")
+    for path in objects { link_args.push(path.clone()) }
+    for arg in extra { link_args.push(arg.clone()) }
+    link_args.push("-lm")
+    link_args.push("-ldl")
+    link_args.push("-pthread")
+    link_args
+}
+
+priv fn provider_plan_shape(root: str, src: ProviderInput) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, str, str) fails { blood.dev.Fallback } {
+    if src.toolchain == "" { fail decline("missing provider tool identity") }
+    let (flags, inputs) = provider_compile_config(src.clang, src.toolchain, src.compile_flags, src.compiler_id)
+    let objects: Vec<str> = Vec.with_capacity(src.modules.len())
+    let obj_names: Vec<str> = Vec.with_capacity(src.modules.len())
+    for ir in src.modules {
+        let key = std.hash.Blake3.derive_key("blood.x64.module.v3")
+        key.update(inputs.view_of())
+        key.update(std.bytes.of_str(ir))
+        let name = "${std.enc.hex_32(key.finish())}.o"
+        obj_names.push(name.clone())
+        objects.push("$root/$name")
+    }
+    let link_args = if src.layer1_link {
+        if src.link_args.len() != 0u64 { fail decline("unexpected extra link args for layer 1") }
+        layer1_link_args_raw(src.lld_flag, layer1_so_name(blood.zero_hash()), objects)
+    } else {
+        provider_link_args(src.lld_flag, objects, src.link_args)
+    }
+    let recipe = blood.dev.encode(((link_args.clone(), src.dependencies.clone()), (src.clang.clone(), src.linker_id.clone())))
+    let link_name = "${blood.digest("blood.x64.link.v3", recipe.view_of()).hex()}.link"
+    let link_path = "$root/$link_name"
+    (flags, objects, obj_names, link_args, link_name, link_path)
+}
+
+priv fn plan_recipe_matches(plan: ProviderPlan, flags: Vec<str>, objects: Vec<str>, link_args: Vec<str>, link_name: str, link_path: str, layer1_link: bool) -> bool {
+    plan.objects == objects && plan.link_args == link_args && plan.link_path == link_path
+        && plan.link_name == link_name && plan.flags == flags && plan.layer1_link == layer1_link
+}
+
+fn exposure(name: str) -> str {
+    "blood_dev_ptr_${blood.digest("blood.x64.exposure.v1", std.bytes.of_str(name)).hex()}"
+}
+
+/// The only inbound LLVM -> direct edge. A tail jump preserves all
+/// fastcc arguments (register and stack), sret and the return PC. The PLT
+/// address is invariant; its aligned slot is the sole redirection point.
+/// Outbound edges take the exact hidden symbol's address, not a new ABI.
+pub fn boundary_ir(names: Vec<str>, imports: Vec<str>) -> str fails { blood.dev.Fallback } {
+    let ir: str = "@blood_dev_plt = protected global ptr null, align 8\n"
+    ir.push("declare hidden void @__blood_rt_init()\ndeclare i32 @main(i32, ptr, ptr)\n")
+    ir.push("define i32 @blood_dev_entry(i32 %n, ptr %a, ptr %e) {\n  call void @__blood_rt_init()\n")
+    ir.push("  %r = call i32 @main(i32 %n, ptr %a, ptr %e)\n  ret i32 %r\n}\n")
+    ir.push("module asm \".text\"\n")
+    if names.len() > MAX_SLOTS { fail decline("too many entries") }
+    for i in 0..names.len() {
+        let name = names[i]
+        if !compiler.unit_sym_ok("@$name") { fail decline("invalid entry symbol") }
+        ir.push("module asm \".globl $name\"\nmodule asm \".hidden $name\"\nmodule asm \"$name:\"\n")
+        ir.push("module asm \"movq blood_dev_plt(%rip), %r11\"\n")
+        ir.push("module asm \"leaq ${i * ENTRY_BYTES}(%r11), %r11\"\nmodule asm \"jmp *%r11\"\n")
+    }
+    for name in imports {
+        if !compiler.unit_sym_ok("@$name") { fail decline("invalid provider symbol") }
+        ir.push("@$name = external global i8\n@${exposure(name)} = constant ptr @$name, align 8\n")
+    }
+    ir
+}
+
+fn hash_file(path: str) -> blood.Hash needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PROVIDER_MAX_BYTES) ?? fail decline("read $path")
+    blood.digest("blood.x64.file.v1", bytes.view_of())
+}
+
+fn read_digest_at(dir: std.os.DirFd, name: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+        defer std.os.close_quiet(move fd)
+        let st = fd.fstat() ?? fail decline("stat $name")
+        let size_i = std.sys.stat_size(st)
+        if size_i <= 0 || size_i.to_u64() > MAX_DIGEST_BYTES { fail decline("digest size") }
+        let size = size_i.to_u64()
+        let out: Vec<u8> = Vec.with_capacity(size)
+        let buf = std.bytes.Bytes.zeroed(MAX_DIGEST_BYTES + 1u64)
+        let raw = fd.borrow().raw_fd()
+        loop {
+            let chunk = buf.slice_mut(0u64, MAX_DIGEST_BYTES + 1u64)
+            let n = std.sys.read_raw(raw, mut chunk) ?? fail decline("read $name")
+            if n == 0u64 { break }
+            if out.len() + n > size { fail decline("digest grew") }
+            let view = buf.view_of()
+            for k in 0u64..n { out.push(view[k]) }
+        }
+        if out.len() != size { fail decline("digest short") }
+        .Some(blood.dev.decode<blood.Hash>(out.view_of()) ?? fail decline("digest decode"))
+    } catch { blood.dev.Fallback { .. } => .None }
+}
+
+fn verify_file_domain_at(dir: std.os.DirFd, root: str, name: str, domain: str, want: blood.Hash) -> bool needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = blood.dev.open_regular_at(dir, name, true)?
+        defer std.os.close_quiet(move fd)
+        hash_fd_domain(fd, "$root/$name", domain)? == want
+    } catch { blood.dev.Fallback { .. } => false }
+}
+
+fn verify_file_at(dir: std.os.DirFd, root: str, name: str, want: blood.Hash) -> bool needs { std.os.Libc } {
+    verify_file_domain_at(dir, root, name, FILE_DOMAIN, want)
+}
+
+/// Verify that `root/<provider>.so` lives inside a private `0700` UID-owned directory and is a
+/// UID-owned regular file (opened via `O_NOFOLLOW | O_NONBLOCK`) matching `provider`'s BLAKE3 digest.
+pub fn verify_provider(root: str, provider: blood.Hash) -> bool needs { std.os.Libc } {
+    try {
+        let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        verify_file_at(dir, root, "${provider.hex()}.so", provider)
+    } catch { blood.dev.Fallback { .. } => false }
+}
+
+fn write_digest(path: str, digest: blood.Hash) needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let bytes = blood.dev.encode(digest)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) ?? fail decline("publish $path")
+}
+
+fn ready_module_at(dir: std.os.DirFd, root: str, name: str) -> bool needs { std.os.Libc } {
+    let want = read_digest_at(dir, "$name.digest") ?? return false
+    verify_file_at(dir, root, name, want)
+}
+
+/// Compute content-addressed module paths and the `.link` recipe path under the verified `0700`
+/// directory `root`. Reuses a cached `.so` (and cached `.o` files) only when opened via `O_NOFOLLOW`
+/// + `O_NONBLOCK` as a UID-owned regular file whose BLAKE3 digest matches.
+pub fn plan_provider(root: str, src: ProviderInput) -> ProviderPlan needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (flags, objects, obj_names, link_args, link_name, link_path) = provider_plan_shape(root, src)?
+    let dir: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if read_digest_at(dir, link_name) is .Some(id) && verify_file_at(dir, root, "${id.hex()}.so", id) {
+        return ProviderPlan { objects, missing: [], link_args, link_path, hit: .Some(id), flags, link_name, layer1_link: src.layer1_link }
+    }
+    let missing: Vec<u64> = []
+    for i in 0u64..obj_names.len() {
+        if !ready_module_at(dir, root, obj_names[i]) { missing.push(i) }
+    }
+    ProviderPlan { objects, missing, link_args, link_path, hit: .None, flags, link_name, layer1_link: src.layer1_link }
+}
+
+priv fn staged_module_path(dir: str, slot: u64) -> str {
+    "$dir/m$slot.o"
+}
+
+priv fn staged_link_args(src: ProviderInput, plan: ProviderPlan, dir: str) -> (Vec<str>, Vec<str>) {
+    let objects = plan.objects.clone()
+    for at in plan.missing {
+        objects[at] = staged_module_path(dir, at)
+    }
+    let args = if src.layer1_link {
+        layer1_link_args_raw(src.lld_flag, layer1_so_name(blood.zero_hash()), objects)
+    } else {
+        provider_link_args(src.lld_flag, objects, src.link_args)
+    }
+    (objects, args)
+}
+
+priv fn resolve_provider_tool_pin(src: ProviderInput) -> blood.emit.DevProviderTool needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let live = blood.emit.dev_capture_provider_tool_literal(src.clang, src.tool_target, src.lld_flag, src.link_args)
+        ?? fail decline("cannot pin provider toolchain")
+    match src.pinned_tool {
+        .Some(want) => {
+            if live != want { fail decline("provider toolchain changed") }
+            want.clone()
+        }
+        .None => live
+    }
+}
+
+// Pre/post checks leave only the narrow A -> B -> A swap window while a child runs without fexecve.
+priv fn verify_provider_tool_pin(src: ProviderInput, want: blood.emit.DevProviderTool) needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let live = blood.emit.dev_capture_provider_tool_literal(src.clang, src.tool_target, src.lld_flag, src.link_args)
+        ?? fail decline("cannot verify provider toolchain")
+    if live != want { fail decline("provider toolchain changed during build") }
+}
+
+/// Only missing modules enter this bounded work queue. Outputs stay staged under `dir` until
+/// `link_provider` re-verifies `pin` and publishes them alongside the linked provider `.so`.
+priv fn build_missing_modules(src: ProviderInput, plan: ProviderPlan, dir: str, pin: blood.emit.DevProviderTool) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.Fallback } {
+    let cc_env = blood.emit.native_cc_env()
+    let tools: u64 = 0u64
+    let pos: u64 = 0u64
+    let width = if src.workers == 0u64 { 1u64 } else if src.workers > 16u64 { 16u64 } else { src.workers }
+    while pos < plan.missing.len() {
+        let jobs: Vec<std.sys.Command> = []
+        let slots: Vec<u64> = []
+        let bytes: u64 = 0u64
+        while pos < plan.missing.len() && jobs.len() < width {
+            let at = plan.missing[pos]
+            if jobs.len() > 0u64 && bytes + src.modules[at].len > 24u64 * 1024u64 * 1024u64 { break }
+            bytes += src.modules[at].len
+            let input = "$dir/m$at.ll"
+            let raw = std.bytes.of_str(src.modules[at])
+            std.sys.Fs.write_atomic(input, raw.view_of()) ?? fail decline("write provider module")
+            let cmd = x64_clang_cmd(src.clang, cc_env)
+            cmd.args.append_cloned(plan.flags)
+            cmd.args.push("-c"); cmd.args.push(input); cmd.args.push("-o"); cmd.args.push(staged_module_path(dir, at))
+            jobs.push(cmd)
+            slots.push(at)
+            pos += 1u64
+        }
+        if jobs.len() == 0u64 { continue }
+        if tools > 0u64 { verify_provider_tool_pin(src, pin)? }
+        let outs = std.sys.run_batch(jobs, width) ?? fail decline("start provider module compiler")
+        if outs.len() != slots.len() { fail decline("incomplete provider modules") }
+        tools += slots.len()
+        for k in 0u64..slots.len() {
+            let at = slots[k]
+            if outs[k].status != .Code(0) || blood.drive_core.stderr_has_stack_frame_overflow(outs[k].stderr) {
+                let tag = if outs[k].status == .Code(0) { "stack frame size exceeds limit" } else { "${outs[k].status}" }
+                fail decline("module $at $tag: ${outs[k].stderr}")
+            }
+            blood.dev.tighten_staged_regular(staged_module_path(dir, at), STAGED_OBJECT_MODE)?
+        }
+        verify_provider_tool_pin(src, pin)?
+    }
+    tools
+}
+
+priv fn stat_same_inode(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn is_single_leaf(name: str) -> bool {
+    (try std.os.validate_single_leaf_bytes_in(false, name)).is_ok()
+}
+
+/// Split POSIX `path` into `(parent, leaf)`, requiring a non-empty parent and single-entry `leaf`
+/// (rejecting empty paths, trailing slashes, and embedded NUL).
+priv fn split_private_parent(path: str, label: str) -> (str, str) fails { blood.dev.Fallback } {
+    if path.is_empty() || path.ends_with("/") || path.contains("\0") {
+        fail decline("invalid $label path")
+    }
+    let parent = std.path.parent_in(.Posix, path) ?? ""
+    let leaf = std.path.file_name_in(.Posix, path) ?? ""
+    if parent.is_empty() || !is_single_leaf(leaf) { fail decline("invalid $label path") }
+    (parent, leaf)
+}
+
+/// Split POSIX `path` via `split_private_parent` and open `parent` as a verified `0700`
+/// `blood.host.StageDir` without following a trailing symlink.
+priv fn open_private_stage_parent(
+    path: str, label: str,
+) -> (blood.host.StageDir, str) needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let (parent, leaf) = split_private_parent(path, label)?
+    let opts = blood.host.StageDir.OpenOptions { ownership: .Private }
+    let dir = try { blood.host.StageDir.open(parent, opts)? } catch {
+        blood.host.FsError { .. } => fail decline("open $label"),
+    }
+    (move dir, leaf)
+}
+
+/// Acquire a bounded exclusive advisory lock on a private `0600` regular file `leaf` in `dir`.
+priv fn lock_private_within(
+    dir: blood.host.StageDir, leaf: str, wait_ms: u64, label: str,
+    create: blood.host.StageDir.Create = .CreateMissing,
+) -> blood.host.Lock needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let opts = blood.host.Lock.Options { create, ownership: .Private, mode: PRIVATE_FILE_MODE }
+    let timeout = Option.Some(std.time.nanos(wait_ms.saturating_mul(1_000_000u64)))
+    try { dir.lock(leaf, opts, timeout)? } catch {
+        blood.host.FsError { kind, .. } => {
+            if kind is .TimedOut { fail decline("$label timeout") }
+            fail decline(label.clone())
+        }
+    }
+}
+
+/// Acquire the exclusive writer lock (`$root/provider.lock`) for a verified `0700` provider cache,
+/// without following a trailing symlink. Release with `blood.host.Lock.release`.
+/// Never called on a cache hit or against a read-only cache.
+pub fn lock_provider(
+    root: str,
+) -> blood.host.Lock needs { std.sys.Fs } fails { blood.dev.Fallback } {
+    let opts = blood.host.StageDir.OpenOptions { ownership: .Private }
+    let dir = try { blood.host.StageDir.open(root, opts)? } catch {
+        blood.host.FsError { kind: .InsecurePermissions, .. } =>
+            fail decline("expected private 0700 provider directory"),
+        blood.host.FsError { .. } => fail decline("open private 0700 provider directory"),
+    }
+    defer blood.host.StageDir.close(move dir)
+    let wait = blood.dev.PROVIDER_LOCK_WAIT_MS
+    lock_private_within(dir, PROVIDER_LOCK_LEAF, wait, "lock provider cache")?
+}
+
+/// Acquire `provider.lock` beneath the already-verified `dir`, then re-open `root` under the lock
+/// without following a trailing symlink and verify it is still a private `0700` directory with the
+/// same `(dev, ino)` as `dir`.
+priv fn lock_provider_pinned(
+    root: str, dir: std.os.DirFd,
+) -> blood.host.Lock needs { std.os.Libc, std.sys.Fs } fails { blood.dev.Fallback } {
+    let dir_st = dir.borrow().fstat() ?? fail decline("stat provider directory")
+    let dup = dir.open_dir_at_nofollow(".") ?? fail decline("open provider lock")
+    let stage = try { blood.host.StageDir.from_pinned(move dup, "provider")? } catch {
+        blood.host.FsError { .. } => fail decline("open provider lock"),
+    }
+    defer blood.host.StageDir.close(move stage)
+    let wait = blood.dev.PROVIDER_LOCK_WAIT_MS
+    let lock = lock_private_within(stage, PROVIDER_LOCK_LEAF, wait, "lock provider cache")?
+    errdefer blood.host.Lock.release(move lock)
+    let probe: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move probe)
+    let probe_st = probe.borrow().fstat() ?? fail decline("stat provider directory")
+    if !stat_same_inode(dir_st, probe_st) { fail decline("provider directory changed") }
+    move lock
+}
+
+priv fn x64_clang_cmd(clang: str, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(clang)
+    cmd.env = Option.Some(env.clone())
+    cmd
+}
+
+priv fn run_provider_link(clang: str, args: Vec<str>, out_path: str) needs { std.os.Libc, std.sys.Process } fails { blood.dev.Fallback } {
+    let link = x64_clang_cmd(clang, blood.emit.native_cc_env())
+    link.args = args.clone()
+    link.args.push("-o"); link.args.push(out_path.clone())
+    let out = std.sys.Process.run_status(link) ?? fail decline("start provider linker")
+    if out.status != .Code(0) || blood.drive_core.stderr_has_stack_frame_overflow(out.stderr) {
+        let tag = if out.status == .Code(0) { "stack frame size exceeds limit" } else { "${out.status}" }
+        fail decline("provider link $tag: ${out.stderr}")
+    }
+    blood.dev.tighten_staged_regular(out_path, LAUNCHER_MODE)?
+}
+
+priv fn link_provider(root: str, src: ProviderInput, plan: ProviderPlan, dir: str, tools: u64, pin: blood.emit.DevProviderTool) -> Provision needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.dev.Fallback } {
+    let (stage_objects, stage_args) = staged_link_args(src, plan, dir)
+    let lib = "$dir/lib.so"
+    let link_steps: u64 = 1u64
+    if plan.layer1_link {
+        let stage1 = "$dir/stage1.so"
+        run_provider_link(src.clang, stage_args, stage1)?
+        verify_provider_tool_pin(src, pin)?
+        let soname_id = hash_file(stage1)?
+        let final_args = layer1_link_args(src.lld_flag, soname_id, stage_objects)?
+        run_provider_link(src.clang, final_args, lib)?
+        link_steps = 2u64
+    } else {
+        run_provider_link(src.clang, stage_args, lib)?
+    }
+    let mod_digests: Vec<blood.Hash> = Vec.with_capacity(plan.missing.len())
+    for at in plan.missing {
+        mod_digests.push(hash_file(staged_module_path(dir, at))?)
+    }
+    let id = hash_file(lib)?
+    verify_provider_tool_pin(src, pin)?
+    for k in 0u64..plan.missing.len() {
+        let at = plan.missing[k]
+        std.sys.Fs.rename(staged_module_path(dir, at), plan.objects[at]) ?? fail decline("publish module $at")
+        write_digest("${plan.objects[at]}.digest", mod_digests[k])?
+    }
+    // Preserve `(ino, ctime)` when an identical verified `.so` is already installed.
+    if !verify_provider(root, id) {
+        std.sys.Fs.rename(lib, "$root/${id.hex()}.so") ?? fail decline("publish provider")
+    }
+    let rdir: std.os.DirFd = blood.dev.open_private_dir(root)?
+    defer std.os.DirFd.close_quiet(move rdir)
+    let need_link = if plan.link_name != "" {
+        read_digest_at(rdir, plan.link_name) != .Some(id)
+    } else { true }
+    if need_link { write_digest(plan.link_path, id)? }
+    Provision { provider: id, tools: tools + link_steps }
+}
+
+/// Publish precompiled object bytes (matching `plan.missing` in order) and link the provider `.so`
+/// while the caller already holds `lock_provider(root)` and obtained `plan` under that lock.
+/// Verifies that `plan`'s exact recipe and object keys match `src`, re-verifies the pinned
+/// toolchain before accepting a hit or publishing staged outputs, and leaves `root` untouched if
+/// the toolchain changes during linking.
+pub fn finish_provider_locked(root: str, src: ProviderInput, plan: ProviderPlan, move compiled: Vec<Vec<u8>>, tools_used: u64) -> Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let (flags, objects, _, link_args, link_name, link_path) = provider_plan_shape(root, src)?
+    if !plan_recipe_matches(plan, flags, objects, link_args, link_name, link_path, src.layer1_link) {
+        fail decline("provider plan does not match input")
+    }
+    let pin = resolve_provider_tool_pin(src)?
+    if plan.hit is .Some(id) {
+        let pdir: std.os.DirFd = blood.dev.open_private_dir(root)?
+        defer std.os.DirFd.close_quiet(move pdir)
+        if read_digest_at(pdir, plan.link_name) != .Some(id) || !verify_file_at(pdir, root, "${id.hex()}.so", id) {
+            fail decline("cached provider no longer matches plan")
+        }
+        verify_provider_tool_pin(src, pin)?
+        return Provision { provider: id, tools: 0u64 }
+    }
+    if compiled.len() != plan.missing.len() { fail decline("incomplete precompiled provider modules") }
+    let seen = Set.with_capacity<u64>(plan.missing.len())
+    for k in 0u64..plan.missing.len() {
+        let at = plan.missing[k]
+        if at >= plan.objects.len() { fail decline("provider module $at out of range") }
+        if !seen.insert(at) { fail decline("duplicate provider module slot $at") }
+    }
+    check_private_dir(root)?
+    provide { std.sys.Host } {
+        let dir = std.os.temp_dir(root, "build") ?? fail decline("create provider staging directory")
+        defer { let _ = try std.os.remove_all(dir) }
+        for k in 0u64..plan.missing.len() {
+            let at = plan.missing[k]
+            let raw = compiled[k].view_of()
+            std.sys.Fs.write_atomic(staged_module_path(dir, at), raw) ?? fail decline("stage module $at")
+        }
+        link_provider(root, src, plan, dir, tools_used, pin)?
+    }
+}
+
+pub fn provision(root: str, src: ProviderInput) -> Provision needs { std.os.Libc } fails { blood.dev.Fallback } {
+    let pin = resolve_provider_tool_pin(src)?
+    let plan = plan_provider(root, src)?
+    if plan.hit is .Some(id) {
+        verify_provider_tool_pin(src, pin)?
+        return Provision { provider: id, tools: 0u64 }
+    }
+    provide { std.sys.SystemFs } {
+        let lock = lock_provider(root)?
+        defer blood.host.Lock.release(move lock)
+        verify_provider_tool_pin(src, pin)?
+        let locked_plan = plan_provider(root, src)?
+        if locked_plan.hit is .Some(id) {
+            verify_provider_tool_pin(src, pin)?
+            return Provision { provider: id, tools: 0u64 }
+        }
+        provide { std.sys.Host } {
+            let dir = std.os.temp_dir(root, "build")
+                ?? fail decline("create provider staging directory")
+            defer { let _ = try std.os.remove_all(dir) }
+            let tools = build_missing_modules(src, locked_plan, dir, pin)?
+            link_provider(root, src, locked_plan, dir, tools, pin)?
+        }
+    }
+}

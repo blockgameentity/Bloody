@@ -1,0 +1,981 @@
+/// `jq`'s regex builtins on `pkg/regex`: `test`, `match`, `capture`, `scan`, `splits`, `sub`,
+/// `gsub`, with jq's own output shapes (codepoint offsets, named captures, `g`/`i`/`m`/`s`/`x`
+/// flags) and Oniguruma's flag letters mapped onto the engine's inline options.
+namespace bjq;
+
+/// The replacement is a filter over named captures. The other operands
+/// produce values, with different argument orders in jq's definitions.
+@derive(Copy)
+priv struct RegexCall {
+    priv op: Builtin,
+    priv pattern: NodeId,
+    priv flags: Option<NodeId>,
+    priv replace: Option<NodeId>,
+}
+
+priv fn match_form(op: Builtin) -> bool { op is .Test | .Match | .Capture }
+
+priv fn regex_call(op: Builtin, args: Vec<NodeId>) -> Option<RegexCall> {
+    let edit = op is .Sub | .Gsub
+    if !edit && !match_form(op) && !(op is .Scan | .Splits) && !(op is .Split && args.len() == 2) {
+        return .None
+    }
+    let f = if edit { 2u64 } else { 1u64 };
+    .Some(RegexCall {
+        op, pattern: args[0],
+        flags: if args.len() > f { .Some(args[f]) } else { .None },
+        replace: if edit { .Some(args[1]) } else { .None },
+    })
+}
+
+priv fn first_regex_operand(call: RegexCall) -> NodeId {
+    if match_form(call.op) && call.flags is .Some(id) { return id }
+    call.pattern
+}
+
+/// `match`, `test` and `capture` consume the flags first, then run
+/// the pattern filter for each result. `scan`, `splits`, `split/2` and
+/// substitutions bind `$re` first and stream `$flags` per jq 1.8's `builtin.jq`.
+priv fn regex_operand(
+    mut ast: Ast, id: NodeId, call: RegexCall, slot: u64, move arg: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if call.flags is .Some(node) {
+        let input = clone_value(ast.binds[slot])
+        let first = ast.binds.len()
+        ast.binds.push(move arg)
+        defer { truncate_vec_values_iter(mut ast.binds, first) }
+        let kind = ContKind.Second { slot, first }
+        let next = conts_prefix(Cont { id, env: ast.cur, kind }, conts, at)
+        let second = if match_form(call.op) { call.pattern } else { node }
+        eval_stage_limited(mut ast, second, next, 0, input, stop, mut sink)?
+        return
+    }
+    let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+    let failed: Option<Fault> = try {
+        if match_form(call.op) && !(arg is .Str) {
+            let .List { items } = arg else { fail runtime("${type_name(arg)} not a string or array") }
+            if items.len() == 0 { fail runtime("array not a string or array") }
+            let flags = if items.len() > 1 { items.get(1).clone() } else { Value.Null }
+            regex_run(mut ast, call, input, items.get(0), flags, conts, at, stop, mut sink)?
+        } else {
+            regex_run(mut ast, call, input, arg, .Null, conts, at, stop, mut sink)?
+        }
+        .None
+    } catch { err => .Some(err) }
+    ast.binds[slot] = move input
+    if failed is .Some(err) { fail err }
+}
+
+/// Oniguruma's `\y` and `\Y` assert a grapheme boundary, or its
+/// absence. At the edges of a pattern these are predicates on the
+/// match span; they never need to become capture groups.
+@derive(Copy)
+priv enum GraphemeEdge { Either, Break, Join }
+
+@derive(Copy)
+priv struct ReEdges {
+    priv start: GraphemeEdge = .Either,
+    priv end: GraphemeEdge = .Either,
+}
+
+priv fn matches_edge(hay: str, at: u64, edge: GraphemeEdge) -> bool {
+    if edge is .Either { return true }
+    if at == 0 || at == hay.len { return edge is .Break }
+    let first = std.text.prev_grapheme(hay, at)
+    let boundary = std.text.next_grapheme(hay, first) == at
+    boundary == (edge is .Break)
+}
+
+priv struct ReForm {
+    priv pattern: str,
+    priv global: bool,
+    priv skip_empty: bool,
+    priv longest: bool,
+    priv edges: ReEdges,
+    priv renamed: Map<str, str>,
+}
+
+/// Group-scoped `(?m)` / `(?x)` flags tracked while rewriting jq's non-multiline `$` to `\Z`.
+@derive(Copy)
+priv struct ReScope { priv m_mode: bool, priv x_mode: bool }
+
+priv enum CompiledRe {
+    Fast { m: regex.Matcher },
+    Pcre { m: regex.PcreMatcher },
+}
+
+priv struct ReMatch {
+    priv slots: Vec<Option<regex.Span>>,
+}
+
+priv fn re_match_get(rm: ReMatch, idx: u64) -> Option<regex.Span> {
+    if idx < rm.slots.len() { rm.slots[idx] } else { Option.None }
+}
+
+priv fn re_match_len(rm: ReMatch) -> u64 {
+    rm.slots.len()
+}
+
+priv fn re_capture_name(plan: RegexPlan, idx: u64) -> str {
+    let internal = match plan.code {
+        CompiledRe.Fast { m } => {
+            let names: [str] = m.capture_names()
+            if idx < names.len { names[idx].clone() } else { "" }
+        },
+        CompiledRe.Pcre { m } => {
+            let names: [str] = m.capture_names()
+            if idx < names.len { names[idx].clone() } else { "" }
+        },
+    }
+    if !plan.form.renamed.is_empty() {
+        if plan.form.renamed.get_cloned(internal) is .Some(source) { return source }
+    }
+    internal
+}
+
+priv fn re_is_match(cr: CompiledRe, hay: str) -> bool {
+    match cr {
+        CompiledRe.Fast { m } => regex.is_match(m, hay),
+        CompiledRe.Pcre { m } => m.is_match(hay),
+    }
+}
+
+priv fn re_prefix(c: u8) -> str {
+    if c == 105u8 { "(?i)" }
+    else if c == 109u8 { "(?s)" }
+    else if c == 120u8 { "(?x)" }
+    else if c == 112u8 { "(?s)" }
+    else { "" }
+}
+
+@inline
+priv fn is_inline_flag_byte(b: u8) -> bool {
+    b == 105u8 || b == 109u8 || b == 115u8 || b == 117u8 || b == 120u8 || b == 85u8 || b == 82u8 || b == '-'
+}
+
+priv struct NameIndex {
+    priv declared: Set<str>,
+    priv declared_ready: bool,
+    priv reserved: Set<str>,
+    priv reserved_ready: bool,
+    priv head: Map<str, u64>,
+    priv entries: Vec<str>,
+    priv prev: Vec<u64>,
+    priv renamed: Map<str, str>,
+    priv next_id: u64,
+}
+
+priv fn ensure_reserved_gen_names(re: str, mut ni: NameIndex) {
+    if ni.reserved_ready { return }
+    ni.reserved_ready = true
+    let n: u64 = re.len
+    let p: u64 = 0u64
+    while p < n {
+        let g: u64 = std.bytes.find_byte(re, p, n, 'g')
+        if g >= n { break }
+        let e: u64 = g + 1u64
+        while e < n && is_digit(re.byte(e)) { e += 1u64 }
+        if e > g + 1u64 { ni.reserved.insert(re[g..e].clone()) }
+        p = e
+    }
+}
+
+priv fn ensure_declared_names(re: str, mut ni: NameIndex) {
+    if ni.declared_ready { return }
+    ni.declared_ready = true
+    let n: u64 = re.len
+    let p: u64 = 2u64
+    let gt: u64 = 0u64
+    while p < n {
+        let lt: u64 = std.bytes.find_byte(re, p, n, '<')
+        if lt >= n { break }
+        if re.byte(lt - 2u64) == '(' && re.byte(lt - 1u64) == '?' {
+            if gt <= lt { gt = std.bytes.find_byte(re, lt + 1u64, n, '>') }
+            if gt >= n { break }
+            let next_open: u64 = std.bytes.find_byte(re, lt + 1u64, gt, '<')
+            if next_open == gt && gt > lt + 1u64 {
+                ni.declared.insert(re[lt + 1u64..gt].clone())
+            }
+        }
+        p = lt + 1u64
+    }
+}
+
+/// Oniguruma allows repeated capture names. The matchers need unique
+/// names, so give later groups a private spelling and restore the name
+/// when constructing jq's captures. Keep numeric group positions intact.
+priv fn group_name(re: str, i: u64, mut ni: NameIndex, mut out: std.bytes.Bytes) -> u64 {
+    let end = std.bytes.find_byte(re, i + 3, re.len, '>')
+    if end == re.len || end == i + 3 { return i }
+    let name = re[i + 3..end]
+    let old_head: u64 = ni.head.get_cloned(name) ?? std.u64.MAX
+    let internal = if old_head == std.u64.MAX {
+        name.clone()
+    } else {
+        ensure_reserved_gen_names(re, mut ni)
+        let picked: str = ""
+        loop {
+            let cand: str = "g${ni.next_id}"
+            ni.next_id += 1u64
+            if !ni.reserved.contains(cand) {
+                picked = move cand
+                break
+            }
+        }
+        ni.renamed.insert(picked.clone(), name.clone())
+        picked
+    }
+    out.push_str("(?<")
+    out.push_str(internal)
+    out.push_byte('>')
+    let idx: u64 = ni.entries.len()
+    ni.entries.push(move internal)
+    ni.prev.push(old_head)
+    ni.head.insert(name.clone(), idx)
+    end + 1
+}
+
+/// A name reference tries the most recent capture of that name first.
+priv fn back_reference(re: str, i: u64, ni: NameIndex, mut out: std.bytes.Bytes) -> u64 fails { Fault } {
+    let end = std.bytes.find_byte(re, i + 3, re.len, '>')
+    if end == re.len { return i }
+    let name = re[i + 3..end]
+    if name.len == 0 || is_digit(name.byte(0)) || name.byte(0) == '-' { return i }
+    let cur: u64 = ni.head.get_cloned(name) ?? std.u64.MAX
+    if cur == std.u64.MAX { fail runtime("Regex failure: undefined name <${name}> reference") }
+    let emitted = false
+    while cur != std.u64.MAX {
+        out.push_str(if emitted { "|" } else { "(?:" })
+        out.push_str("\\k<")
+        out.push_str(ni.entries[cur])
+        out.push_byte('>')
+        emitted = true
+        cur = ni.prev[cur]
+    }
+    out.push_byte(')')
+    end + 1
+}
+
+/// jq uses Oniguruma's Perl-NG syntax. An unrecognized letter escape
+/// usually quotes that letter; \x consumes up to two hex digits.
+priv fn re_escape(re: str, i: u64, mut ni: NameIndex, mut out: std.bytes.Bytes) -> u64 fails { Fault } {
+    let ch = re.byte(i + 1)
+    let at = i + 2
+    let next = if at < re.len { re.byte(at) } else { 0u8 }
+    if ch == 'Q' {
+        let j = at
+        while j + 1 < re.len && !(re.byte(j) == '\\' && re.byte(j + 1) == 'E') { j += 1 }
+        let end = if j + 1 < re.len { j + 2 } else { re.len }
+        out.push_str(re[i..end])
+        return end
+    }
+    if ch == 'g' && next == '<' {
+        let end = std.bytes.find_byte(re, at + 1, re.len, '>')
+        if end < re.len && end > at + 1 && is_word_start(re.byte(at + 1)) {
+            let name = re[at + 1..end]
+            let exists: bool = if std.bytes.find_byte(name, 0u64, name.len, '<') < name.len {
+                re.contains("(?<${name}>")
+            } else {
+                ensure_declared_names(re, mut ni)
+                ni.declared.contains(name)
+            }
+            if !exists {
+                fail runtime("Regex failure: undefined name <${name}> reference")
+            }
+        }
+    }
+    if ch == 'k' && next == '<' {
+        let end = back_reference(re, i, ni, mut out)?
+        if end > i { return end }
+    }
+    if ch == 'x' && next != '{' {
+        if std.num.digit_value(next) >= 16 { out.push_byte('x'); return at }
+        if at + 1 == re.len || std.num.digit_value(re.byte(at + 1)) >= 16 {
+            out.push_str("\\x0")
+            out.push_byte(next)
+            return at + 1
+        }
+    }
+    if ch == 'c' {
+        if at == re.len { fail runtime("Regex failure: end pattern at control") }
+        if next < 128 { out.push_byte(if next == '?' { 127u8 } else { next & 31 }); return at + 1 }
+    }
+    if ch == 'e' { out.push_str("\\x1b"); return at }
+    if ch == 'N' { out.push_str("[^\\n]"); return at }
+    if ch == 'O' { out.push_str("(?s:.)"); return at }
+    let literal = b"hijlmoquvCEFHIJLMTUV"
+    if std.bytes.find_byte(literal, 0, literal.len, ch) < literal.len
+        || ((ch == 'k' || ch == 'g') && next != '<' && next != 39 && next != '{')
+        || ((ch == 'p' || ch == 'P') && next != '{') {
+        out.push_byte(ch)
+        return at
+    }
+    let end = i + 1 + std.text.scalar_len(ch)
+    out.push_str(re[i..end])
+    end
+}
+
+/// Walk the pattern once outside classes, escapes and comments. In jq's
+/// default mode, an unescaped dollar matches before a single final LF.
+priv fn normalize_regex(
+    re: str, init_x: bool, longest: bool, mut ni: NameIndex, mut edges: ReEdges,
+) -> str fails { Fault } {
+    let n: u64 = re.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let stack: buf<ReScope> = std.buf.new<ReScope>()
+    let m_mode: bool = false
+    let x_mode: bool = init_x
+    let in_class: bool = false
+    let class_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = re.byte(i)
+        if in_class {
+            if c == '\\' && i + 1u64 < n {
+                out.push_byte(c)
+                let nb: u8 = re.byte(i + 1u64)
+                let w: u64 = if nb >= 128u8 { std.text.scalar_len(nb) } else { 1u64 }
+                let end: u64 = if i + 1u64 + w > n { n } else { i + 1u64 + w }
+                out.push_str(re[i + 1u64..end])
+                i = end
+                continue
+            }
+            if c == '[' && i + 1u64 < n && re.byte(i + 1u64) == ':' {
+                // POSIX class `[:...:]` inside `[...]`.
+                let j: u64 = i + 2u64
+                while j + 1u64 < n && !(re.byte(j) == ':' && re.byte(j + 1u64) == ']') { j = j + 1u64 }
+                let end: u64 = if j + 1u64 < n { j + 2u64 } else { n }
+                out.push_str(re[i..end])
+                i = end
+                continue
+            }
+            out.push_byte(c)
+            let at_head: bool = i == class_start || (i == class_start + 1u64 && re.byte(class_start) == 94u8)
+            if c == ']' && !at_head { in_class = false }
+            i = i + 1u64
+            continue
+        }
+        if x_mode && c == 35u8 {
+            let j: u64 = i + 1u64
+            while j < n && re.byte(j) != '\n' { j = j + 1u64 }
+            let end: u64 = if j < n { j + 1u64 } else { n }
+            out.push_str(re[i..end])
+            i = end
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            let next = re.byte(i + 1)
+            if (next == 'y' || next == 'Y') && (i == 0 || i + 2 == n) {
+                let edge = if next == 'y' { GraphemeEdge.Break } else { GraphemeEdge.Join }
+                if i == 0 { edges.start = edge } else { edges.end = edge }
+                i += 2
+                continue
+            }
+            i = re_escape(re, i, mut ni, mut out)?
+            continue
+        }
+        if c == '*' || c == '+' || c == '}' || (c == '?' && i > 0 && re.byte(i - 1) != '(') {
+            out.push_byte(c)
+            i += 1
+            // Repeating a Kleene star is still a Kleene star. Longest
+            // match search ignores a quantifier's preference for shorter runs.
+            if c == '*' { while i < n && re.byte(i) == '*' { i += 1 } }
+            if longest && i < n && re.byte(i) == '?' { i += 1 }
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            class_start = i + 1u64
+            out.push_byte(c)
+            i = i + 1u64
+            continue
+        }
+        if c == 36u8 && !m_mode {
+            out.push_str("\\Z")
+            i = i + 1u64
+            continue
+        }
+        if c == 41u8 {
+            if stack.len() > 0u64 {
+                let prev: ReScope = stack.pop()
+                m_mode = prev.m_mode
+                x_mode = prev.x_mode
+            }
+            out.push_byte(c)
+            i = i + 1u64
+            continue
+        }
+        if c == 40u8 && i + 1u64 < n && re.byte(i + 1u64) == 63u8 {
+            let k: u8 = if i + 2u64 < n { re.byte(i + 2u64) } else { 0u8 }
+            if k == '<' && i + 3 < n && re.byte(i + 3) != '!' && re.byte(i + 3) != '=' {
+                let end = group_name(re, i, mut ni, mut out)
+                if end > i {
+                    stack.push(ReScope { m_mode, x_mode })
+                    i = end
+                    continue
+                }
+            }
+            if k == 35u8 {
+                let j: u64 = i + 3u64
+                while j < n && re.byte(j) != 41u8 { j = j + 1u64 }
+                let end: u64 = if j < n { j + 1u64 } else { n }
+                out.push_str(re[i..end])
+                i = end
+                continue
+            }
+            if is_inline_flag_byte(k) {
+                let j: u64 = i + 2u64
+                let neg: bool = false
+                let nm: bool = m_mode
+                let nx: bool = x_mode
+                while j < n && is_inline_flag_byte(re.byte(j)) {
+                    let fb: u8 = re.byte(j)
+                    if fb == 45u8 { neg = true }
+                    else if fb == 109u8 { nm = !neg }
+                    else if fb == 120u8 { nx = !neg }
+                    j = j + 1u64
+                }
+                if j < n && re.byte(j) == ':' {
+                    stack.push(ReScope { m_mode, x_mode })
+                    m_mode = nm
+                    x_mode = nx
+                    out.push_str(re[i..j + 1u64])
+                    i = j + 1u64
+                    continue
+                }
+                if j < n && re.byte(j) == 41u8 {
+                    m_mode = nm
+                    x_mode = nx
+                    out.push_str(re[i..j + 1u64])
+                    i = j + 1u64
+                    continue
+                }
+            }
+            stack.push(ReScope { m_mode, x_mode })
+            out.push_byte(c)
+            i = i + 1u64
+            continue
+        }
+        if c == 40u8 {
+            stack.push(ReScope { m_mode, x_mode })
+            out.push_byte(c)
+            i = i + 1u64
+            continue
+        }
+        let w: u64 = if c >= 128u8 { std.text.scalar_len(c) } else { 1u64 }
+        let end: u64 = if i + w > n { n } else { i + w }
+        out.push_str(re[i..end])
+        i = end
+    }
+    out.to_str() ?? re.clone()
+}
+
+/// jq's flag letters: `g` global, `i` case-insensitive, `m` dot matches newline,
+/// `n` ignore empty matches, `s` `^`/`$` for the whole input, `p` both `m` and `s`, `x` extended,
+/// `l` longest match in the remaining text.
+priv fn re_form(re: str, flags: str) -> ReForm fails { Fault } {
+    let prefix: str = ""
+    let global: bool = false
+    let skip_empty: bool = false
+    let longest = false
+    let init_x: bool = false
+    for i in 0..flags.len {
+        let c: u8 = flags.byte(i)
+        if c == 103u8 { global = true }
+        else if c == 110u8 { skip_empty = true }
+        else if c == 108u8 { longest = true }
+        else if c == 115u8 { () }
+        else {
+            if c == 120u8 { init_x = true }
+            let p: str = re_prefix(c)
+            if p.len == 0u64 { fail runtime("${flags} is not a valid modifier string") }
+            prefix.push(p)
+        }
+    }
+    let ni = NameIndex { declared: Set.new(), declared_ready: false, reserved: Set.new(), reserved_ready: false, head: Map.new(), entries: [], prev: [], renamed: Map.new(), next_id: 0u64 }
+    let edges = ReEdges {}
+    let rewritten = normalize_regex(re, init_x, longest, mut ni, mut edges)?
+    ReForm { pattern: prefix.concat(rewritten), global, skip_empty, longest, edges, renamed: move ni.renamed }
+}
+
+priv fn re_failure(pattern: str, why: str) -> Fault {
+    let detail = match why {
+        "an unclosed character class" => if pattern.ends_with("[]") {
+            "empty char-class"
+        } else { "premature end of char-class" },
+        "a class range needs one scalar on each side, in order" => "empty range in char class",
+        "a group needs `)`" | "a capture group name needs `>`" => "end pattern with unmatched parenthesis",
+        "backreference to non-existent capture group" => "invalid backref number/name",
+        "an unmatched `)`" => "unmatched close parenthesis",
+        "a repetition has nothing before it to repeat" => "target of repeat operator is not specified",
+        "a repetition bound ends before it starts" => "upper is smaller than lower in repeat range",
+        "unknown POSIX character class" => "invalid POSIX bracket type",
+        "an unknown group prefix is refused" => if pattern.ends_with("(?") {
+            "end pattern in group"
+        } else { "undefined group option" },
+        "only `i`, `m`, `R`, `s`, `u`, `x` and `U` are flags here"
+        | "only `i`, `m`, `s`, `u`, `x` and `U` are flags here" => "end pattern in group",
+        "an unknown escape" => if pattern.ends_with("\\") { "end pattern at escape" } else { why.clone() },
+        _ => if why.ends_with("are flags here") { "end pattern in group" } else { why.clone() },
+    }
+    runtime("Regex failure: ${detail}")
+}
+
+/// Oniguruma reads `{start}`, `{end}`, `{start-half}`, and `{end-half}` after `\b` as literals,
+/// whereas `regex.Matcher` parses them as extended word-boundary assertions.
+priv fn has_named_word_bound(pattern: str) -> bool {
+    pattern.contains("\\b{") && (
+        pattern.contains("\\b{start}") || pattern.contains("\\b{end}")
+            || pattern.contains("\\b{start-half}") || pattern.contains("\\b{end-half}")
+    )
+}
+
+priv fn compile_re(pattern: str) -> CompiledRe fails { Fault } {
+    // The bounded backtracking engine handles lookaround, backreferences,
+    // \Z, and Oniguruma literal \b{...} braces. Ordinary patterns use the linear engine.
+    try {
+        if has_named_word_bound(pattern) || regex.needs_pcre(pattern) {
+            return .Pcre { m: regex.compile_pcre(pattern)? }
+        }
+        .Fast { m: regex.Matcher.compile(pattern, ucp: true)? }
+    } catch {
+        regex.Refused { why, .. } => fail re_failure(pattern, why),
+    }
+}
+
+priv fn num_value(n: i64) -> Value {
+    Value.Number { value: std.json.Number { text: i64_text(n) } }
+}
+
+/// Offset of the current match in bytes and in Unicode scalars. Count
+/// intervening scalars once instead of starting at byte zero for every hit.
+@derive(Copy)
+priv struct ReOffset { priv byte: u64 = 0, priv chars: u64 = 0 }
+
+priv fn re_offset(hay: str, base: ReOffset, pos: u64) -> u64 {
+    if pos < base.byte { return cp_offset(hay, pos) }
+    base.chars + cp_offset(hay[base.byte..pos], pos - base.byte)
+}
+
+priv fn capture_text(hay: str, cap: ReMatch, group: u64) -> Value {
+    if re_match_get(cap, group) is .Some(sp) { return .Str(hay[sp.lo..sp.hi].clone()) }
+    .Null
+}
+
+/// jq writes `string` before `length` for empty and unmatched groups.
+priv fn capture_object(
+    hay: str, base: ReOffset, cap: ReMatch, group: u64, move name: str,
+) -> Value {
+    let acc = ObjAccum.new()
+    if re_match_get(cap, group) is .Some(sp) {
+        acc.set("offset", num_value(re_offset(hay, base, sp.lo).to_i64()))
+        if sp.lo == sp.hi {
+            acc.set("string", .Str(""))
+            acc.set("length", num_value(0))
+        } else {
+            let count = cp_offset(hay[sp.lo..sp.hi], sp.hi - sp.lo)
+            acc.set("length", num_value(count.to_i64()))
+            acc.set("string", capture_text(hay, cap, group))
+        }
+    } else {
+        acc.set("offset", num_value(-1))
+        acc.set("string", .Null)
+        acc.set("length", num_value(0))
+    }
+    acc.set("name", if name.len == 0 { Value.Null } else { .Str(move name) })
+    acc.into_value()
+}
+
+priv fn match_object(plan: RegexPlan, hay: str, cap: ReMatch, mut base: ReOffset) -> Value {
+    let (lo, hi) = re_span0(cap, base.byte)
+    base = ReOffset { byte: lo, chars: re_offset(hay, base, lo) }
+    let acc = ObjAccum.new()
+    acc.set("offset", num_value(base.chars.to_i64()))
+    acc.set("length", num_value(cp_offset(hay[lo..hi], hi - lo).to_i64()))
+    acc.set("string", .Str(hay[lo..hi].clone()))
+    let groups = std.buf.new<Value>()
+    for g in 1..re_match_len(cap) {
+        groups.push(capture_object(hay, base, cap, g, re_capture_name(plan, g - 1)))
+    }
+    acc.set("captures", list_of(move groups))
+    acc.into_value()
+}
+
+priv fn scan_item(hay: str, cap: ReMatch) -> Value {
+    if re_match_len(cap) <= 1 { return capture_text(hay, cap, 0) }
+    let groups = std.buf.new<Value>()
+    for g in 1..re_match_len(cap) { groups.push(capture_text(hay, cap, g)) }
+    list_of(move groups)
+}
+
+priv fn from_fast_captures(cap: regex.Captures) -> ReMatch {
+    let total: u64 = cap.len()
+    let slots: Vec<Option<regex.Span>> = Vec.with_capacity(total)
+    for g in 0..total { slots.push(cap.get(g)) }
+    ReMatch { slots }
+}
+
+/// Where the whole match of one capture set sits, or `fallback` when the engine recorded none.
+priv fn re_span0(rm: ReMatch, fallback: u64) -> (u64, u64) {
+    match re_match_get(rm, 0u64) {
+        .Some(sp) => (sp.lo, sp.hi),
+        .None => (fallback, fallback),
+    }
+}
+
+/// The byte just past one UTF-8 scalar that starts at `at`: an empty match advances by a whole
+/// character, never into the middle of a multi-byte one. Answers `hay.len + 1` at end of input
+/// so a caller's loop can stop without a second bound.
+priv fn next_after_empty(hay: str, at: u64) -> u64 {
+    if at >= hay.len { return hay.len + 1u64 }
+    let b: u8 = hay.byte(at)
+    let step: u64 = if b >= 128u8 { std.text.scalar_len(b) } else { 1u64 }
+    at + (if step > 0u64 { step } else { 1u64 })
+}
+
+/// Both engines return byte spans. Validate them once before slicing a
+/// string, including for a pattern that explicitly selects byte mode.
+priv fn re_boundary(hay: str, at: u64) -> bool {
+    at <= hay.len && hay.is_char_boundary(at)
+}
+
+priv fn captures_at(cr: CompiledRe, hay: str, at: u64) -> Option<ReMatch> fails { Fault } {
+    let matched = match cr {
+        .Fast { m } => {
+            let .Some(cap) = m.captures_at(hay, at) else { return .None }
+            from_fast_captures(cap)
+        },
+        .Pcre { m } => {
+            let .Some(slots) = m.captures_at(hay, at) else { return .None }
+            ReMatch { slots }
+        },
+    }
+    for slot in matched.slots {
+        if slot is .Some(sp) && (sp.lo > sp.hi || !re_boundary(hay, sp.lo) || !re_boundary(hay, sp.hi)) {
+            fail runtime("Regex failure: invalid UTF-8 match boundary")
+        }
+    }
+    .Some(move matched)
+}
+
+priv struct RegexPlan {
+    priv form: ReForm,
+    priv code: CompiledRe,
+    priv end_at: Option<CompiledRe>,
+    priv nonempty: Option<CompiledRe>,
+}
+
+/// FIND_LONGEST searches the remaining string, not just the first
+/// position that matches. For ambiguous branches `find_at` can select
+/// a wider span than leftmost-first capture extraction. Pin the end to
+/// reconstruct its captures, keeping the original start context.
+priv fn match_from(plan: RegexPlan, hay: str, at: u64, ceiling: Option<u64>) -> Option<ReMatch> fails { Fault } {
+    let best: Option<ReMatch> = .None
+    let width = 0u64
+    let start = at
+    while start <= hay.len {
+        let .Some(cap) = captures_at(plan.code, hay, start)? else { break }
+        let (lo, hi) = re_span0(cap, start)
+        if lo < start { fail runtime("Regex failure: invalid match position") }
+        if lo == hi && lo < hay.len && plan.nonempty is .Some(alt) {
+            if captures_at(alt, hay, lo)? is .Some(found) { cap = move found }
+        }
+        if plan.form.longest && plan.code is .Fast { m } {
+            if regex.find_at(m, hay, lo) is .Some(sp) && sp.lo == lo && sp.hi > hi && re_boundary(hay, sp.hi) {
+                if cap.slots.len() == 1 { cap.slots[0] = .Some(sp) }
+                else if plan.end_at is .Some(end_at) && captures_at(end_at, hay[0..sp.hi], lo)? is .Some(exact) {
+                    cap = move exact
+                }
+            }
+        }
+        let (begin, end) = re_span0(cap, start)
+        if (end > begin || !plan.form.skip_empty)
+            && matches_edge(hay, begin, plan.form.edges.start) && matches_edge(hay, end, plan.form.edges.end) {
+            if !plan.form.longest { return .Some(move cap) }
+            if best is .None || end - begin > width {
+                width = end - begin
+                best = .Some(move cap)
+            }
+            if limit_reached(width, ceiling) || width >= hay.len - begin { break }
+        }
+        start = next_after_empty(hay, begin)
+        if plan.form.longest && start <= hay.len && width >= hay.len - start { break }
+    }
+    move best
+}
+
+priv struct RegexCursor {
+    priv at: u64 = 0,
+    priv ceiling: Option<u64> = .None,
+    priv echoes: u64 = 0,
+    priv matched: Vec<bool> = [],
+}
+
+priv fn collapse_empty_match(move cap: ReMatch, at: u64) -> ReMatch {
+    for slot in mut cap.slots {
+        if slot is .Some(_) {
+            slot = .Some(regex.Span { lo: at, hi: at })
+        }
+    }
+    move cap
+}
+
+priv fn echo_capture(at: u64, matched: Vec<bool>) -> ReMatch {
+    let slots: Vec<Option<regex.Span>> = Vec.with_capacity(matched.len())
+    for ok in matched {
+        slots.push(if ok { .Some(regex.Span { lo: at, hi: at }) } else { .None })
+    }
+    ReMatch { slots }
+}
+
+/// Tests whether `plan` still matches an empty span at a non-start interior position
+/// immediately after `hay[lo..next]` when no character matches ahead (what Oniguruma sees at
+/// continuation bytes `lo + 1..next` in jq 1.8's byte-stepped `f_match` loop).
+priv fn can_echo_empty(plan: RegexPlan, hay: str, lo: u64, next: u64) -> Option<Vec<bool>> fails { Fault } {
+    if !matches_edge(hay, next, plan.form.edges.start) || !matches_edge(hay, next, plan.form.edges.end) {
+        return .None
+    }
+    let width = next - lo
+    let probe = hay[lo..next].concat("\u{0000}")
+    let .Some(hit) = captures_at(plan.code, probe, width)? else { return .None }
+    let (hlo, hhi) = re_span0(hit, width)
+    if hlo != width || hhi != width { return .None }
+    let mask: Vec<bool> = Vec.with_capacity(hit.slots.len())
+    for slot in hit.slots { mask.push(slot is .Some(_)) }
+    .Some(move mask)
+}
+
+/// jq 1.8 resumes after an empty match by one *byte* (`start = base + region->end[0] + 1`) while
+/// reporting codepoint offsets via `jvp_utf8_next`. Never hand a partial UTF-8 character to
+/// `pkg/regex`: represent interior continuation-byte empty matches at the next scalar boundary,
+/// preserving which capture groups actually matched (`""` vs `null`).
+priv fn next_match(plan: RegexPlan, hay: str, mut cursor: RegexCursor) -> Option<ReMatch> fails { Fault } {
+    if cursor.echoes != 0 {
+        cursor.echoes -= 1
+        return .Some(echo_capture(cursor.at, cursor.matched))
+    }
+    if cursor.at > hay.len { return .None }
+    let .Some(cap) = match_from(plan, hay, cursor.at, cursor.ceiling)? else { return .None }
+    let (lo, hi) = re_span0(cap, cursor.at)
+    cursor.ceiling = .Some(hi - lo)
+    cursor.at = if plan.form.global { hi } else { hay.len + 1 }
+    if lo == hi {
+        if plan.form.global {
+            cursor.at = next_after_empty(hay, lo)
+            if cursor.at > lo + 1 && !plan.form.skip_empty {
+                if can_echo_empty(plan, hay, lo, cursor.at)? is .Some(mask) {
+                    cursor.echoes = cursor.at - lo - 1
+                    cursor.matched = move mask
+                }
+            }
+        }
+        return .Some(collapse_empty_match(move cap, lo))
+    }
+    .Some(move cap)
+}
+
+priv fn named_object(plan: RegexPlan, hay: str, cap: ReMatch) -> Value {
+    let acc = ObjAccum.new()
+    for g in 1..re_match_len(cap) {
+        let name = re_capture_name(plan, g - 1)
+        if name.len != 0 { acc.set(name, capture_text(hay, cap, g)) }
+    }
+    acc.into_value()
+}
+
+/// Some jq 1.8 definitions add "g" to the flags before the matcher's own
+/// argument checks (`"g" + $flags` in `scan`, `$flags + "g"` in `splits`/`split`/`gsub`).
+priv fn modifiers(op: Builtin, flags: Value) -> Value fails { Fault } {
+    if op is .Scan { return value_add(.Str("g"), flags)? }
+    if op is .Splits | .Split | .Gsub { return value_add(flags, .Str("g"))? }
+    flags.clone()
+}
+
+priv fn regex_plan(
+    op: Builtin, input: Value, pattern: Value, flags: Value,
+) -> RegexPlan fails { Fault } {
+    let opts = modifiers(op, flags)?
+    if !(input is .Str) { fail runtime("${describe(input)} cannot be matched, as it is not a string") }
+    let .Str(re) = pattern else { fail runtime("${describe(pattern)} is not a string") }
+    let form = match opts {
+        .Null => re_form(re, "")?,
+        .Str(text) => re_form(re, text)?,
+        _ => fail runtime("${describe(opts)} is not a string"),
+    }
+    let code = compile_re(form.pattern)?
+    let end_at: Option<CompiledRe> = if form.longest && code is .Fast { m } && m.capture_names().len != 0 {
+        .Some(compile_re("(?:${form.pattern})\\z")?)
+    } else { Option.None }
+    // With `n`, retry at the empty match's offset in the full haystack so `^`, `\A`, `\b`, and
+    // lookbehinds keep real left context; `(?!\G)` rejects matches that do not advance.
+    let nonempty: Option<CompiledRe> = if form.skip_empty {
+        .Some(compile_re("\\G(?:${form.pattern})(?!\\G)")?)
+    } else { .None }
+    RegexPlan { form, code, end_at, nonempty }
+}
+
+priv const REGEX_CACHE_CAP: u64 = 32u64
+
+priv struct RegexCacheEntry {
+    priv pattern: str,
+    priv flags: str,
+    priv plan: RegexPlan,
+}
+
+/// Each cache slot is a 1-element `buf<RegexCacheEntry>` so checking a plan out across recursive
+/// `mut ast` evaluation moves only a 24-byte buffer header instead of copying `RegexPlan` inline.
+priv fn regex_cache_remove(mut cache: buf<buf<RegexCacheEntry>>, at: u64) -> buf<RegexCacheEntry> {
+    let j: u64 = at
+    let last: u64 = cache.len() - 1u64
+    while j < last {
+        cache.swap(j, j + 1u64)
+        j += 1u64
+    }
+    cache.pop()
+}
+
+priv fn regex_cache_take(mut cache: buf<buf<RegexCacheEntry>>, pattern: str, flags: str) -> Option<buf<RegexCacheEntry>> {
+    let i: u64 = cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = cache.get(i).get(0u64)
+        if e.pattern == pattern && e.flags == flags {
+            return .Some(regex_cache_remove(mut cache, i))
+        }
+    }
+    .None
+}
+
+priv fn regex_cache_put(mut cache: buf<buf<RegexCacheEntry>>, move slot: buf<RegexCacheEntry>) {
+    let key = slot.get(0u64)
+    // Avoid duplicate entries if a nested evaluation compiled the same key while ours was checked out.
+    for i in 0..cache.len() {
+        let e = cache.get(i).get(0u64)
+        if e.pattern == key.pattern && e.flags == key.flags { return }
+    }
+    if cache.len() >= REGEX_CACHE_CAP {
+        let _ = regex_cache_remove(mut cache, 0u64)
+    }
+    cache.push(move slot)
+}
+
+priv fn regex_run_with_plan(
+    mut ast: Ast, call: RegexCall, hay: str, plan: RegexPlan,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let cursor = RegexCursor {}
+    if call.op is .Test {
+        let direct = !plan.form.skip_empty && plan.form.edges.start is .Either && plan.form.edges.end is .Either
+        let found = if direct { re_is_match(plan.code, hay) }
+            else { next_match(plan, hay, mut cursor)? is .Some(_) }
+        eval_pipe_limited(mut ast, conts, at, Value.Bool(found), stop, mut sink)?
+        return
+    }
+    if call.op is .Split | .Splits {
+        regex_split(mut ast, call.op, plan, hay, conts, at, stop, mut sink)?
+        return
+    }
+    if call.replace is .Some(filter) {
+        substitute(mut ast, plan, hay, filter, conts, at, stop, mut sink)?
+        return
+    }
+    let base = ReOffset {}
+    while !sink_reached(sink, stop) {
+        let .Some(cap) = next_match(plan, hay, mut cursor)? else { break }
+        let value = match call.op {
+            .Scan => scan_item(hay, cap),
+            .Capture => named_object(plan, hay, cap),
+            _ => match_object(plan, hay, cap, mut base),
+        }
+        eval_pipe_limited(mut ast, conts, at, value, stop, mut sink)?
+    }
+}
+
+priv fn regex_run(
+    mut ast: Ast, call: RegexCall, input: Value, pattern: Value, flags: Value,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let opts = modifiers(call.op, flags)?
+    let .Str(hay) = input else { fail runtime("${describe(input)} cannot be matched, as it is not a string") }
+    let .Str(re) = pattern else { fail runtime("${describe(pattern)} is not a string") }
+    let flag_text: str = match opts {
+        .Null => "",
+        .Str(text) => text,
+        _ => fail runtime("${describe(opts)} is not a string"),
+    }
+    let slot: buf<RegexCacheEntry> = match regex_cache_take(mut ast.regex_cache, re, flag_text) {
+        .Some(hit) => move hit,
+        .None => std.buf.one(RegexCacheEntry {
+            pattern: re.clone(),
+            flags: flag_text.clone(),
+            plan: regex_plan(call.op, input, pattern, flags)?,
+        }),
+    }
+    let failed: Option<Fault> = try {
+        regex_run_with_plan(mut ast, call, hay, slot.get(0u64).plan, conts, at, stop, mut sink)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    regex_cache_put(mut ast.regex_cache, move slot)
+    if failed is .Some(err) { fail err }
+}
+
+priv fn regex_split(
+    mut ast: Ast, op: Builtin, plan: RegexPlan, hay: str,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let parts = std.buf.new<Value>()
+    let prev = 0u64
+    let cursor = RegexCursor {}
+    loop {
+        let .Some(cap) = next_match(plan, hay, mut cursor)? else { break }
+        let (lo, hi) = re_span0(cap, prev)
+        let piece = Value.Str(if lo > prev { hay[prev..lo].clone() } else { "" })
+        prev = hi
+        if op is .Split { parts.push(move piece) }
+        else {
+            eval_pipe_limited(mut ast, conts, at, piece, stop, mut sink)?
+            if sink_reached(sink, stop) { return }
+        }
+    }
+    let value = Value.Str(hay[prev..hay.len].clone())
+    if op is .Split { parts.push(move value); value = list_of(move parts) }
+    eval_pipe_limited(mut ast, conts, at, value, stop, mut sink)?
+}
+
+/// jq zips the replacement filter's answers by ordinal. Append each
+/// capture's gap directly to its result string; no match or gap table.
+priv fn substitute(
+    mut ast: Ast, plan: RegexPlan, hay: str, filter: NodeId,
+    conts: Vec<Cont>, at: u64, stop: Option<u64>, mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let result: Vec<str> = []
+    let prev = 0u64
+    let cursor = RegexCursor {}
+    loop {
+        let .Some(cap) = next_match(plan, hay, mut cursor)? else { break }
+        let (lo, hi) = re_span0(cap, prev)
+        let values = eval(mut ast, filter, named_object(plan, hay, cap))?
+        for i in 0..values.len() {
+            if i == result.len() { result.push("") }
+            result[i].push(hay[prev..lo])
+            match values.get(i) {
+                .Str(text) => result[i].push(text),
+                .Null => (),
+                other => fail arithmetic_fault(.Str(hay[prev..lo].clone()), other, "added"),
+            }
+        }
+        prev = hi
+    }
+    if result.len() == 0 {
+        eval_pipe_limited(mut ast, conts, at, Value.Str(hay.clone()), stop, mut sink)?
+        return
+    }
+    for text in move result {
+        if sink_reached(sink, stop) { break }
+        text.push(hay[prev..hay.len])
+        eval_pipe_limited(mut ast, conts, at, Value.Str(move text), stop, mut sink)?
+    }
+}

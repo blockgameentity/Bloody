@@ -1,0 +1,895 @@
+/// ELF `.deplibs` policy for a native link: the `SHT_LLVM_DEPENDENT_LIBRARIES` and `.blood.deplibs` names an ELF64
+/// object or `ar` archive declares (using `binfmt` constants and header readers; on real disks,
+/// streaming via `read_at` so large static archives such as `libblood_std.a` are not buffered in
+/// full), and which of them a GNU `ld`/`gcc` link must spell as explicit, manifest-declared `-l<name>`.
+namespace blood.drive_core;
+
+/// Prefix in manifest `libs` that allowlists an optional ELF `.deplibs` library without
+/// forcing `-l<name>` when no linked object emits it.
+priv const OPTIONAL_LIB_PREFIX: str = "optional="
+
+/// Unwrap an `optional=<name>` manifest library entry when `<name>` is a valid plain library
+/// name that does not collide with a reserved linker or driver option.
+pub fn link_optional_lib_name(entry: str) -> Option<str> {
+    if !entry.starts_with(OPTIONAL_LIB_PREFIX) || entry.len <= OPTIONAL_LIB_PREFIX.len() {
+        return .None
+    }
+    let name = entry[OPTIONAL_LIB_PREFIX.len()..entry.len].clone()
+    if link_lib_name_ok(name) { Option.Some(name) } else { Option.None }
+}
+
+/// `SHF_COMPRESSED`: a section whose payload is a compressed-section header, never a name table.
+priv const ELF_SHF_COMPRESSED: u64 = 0x800u64
+/// NUL-terminated name of Blood's asm-free ELF dependent-library section (emitted with C data
+/// attributes so external packages compiled with `-fno-gnu-inline-asm` can declare optional libs).
+priv const BLOOD_DEPLIBS_SECTION_CSTR: str = ".blood.deplibs\0"
+
+/// Validate a non-zero `e_shstrndx` section header against the containing ELF64 image length.
+priv fn elf64_check_shstrtab_hdr(st: binfmt.Shdr, len: u64) -> Result<(), str> {
+    if (st.sh_flags & ELF_SHF_COMPRESSED) != 0u64 {
+        return .Err("compressed ELF section-header string table is not allowed")
+    }
+    if st.sh_type != compiler.SHT_STRTAB || st.sh_size == 0u64 {
+        return .Err("malformed ELF section-header string table")
+    }
+    if st.sh_offset > len || st.sh_size > len - st.sh_offset {
+        return .Err("out-of-bounds ELF section-header string table")
+    }
+    .Ok(())
+}
+
+/// Whether `strtab[off..]` begins with the exact NUL-terminated `.blood.deplibs` section name.
+priv fn elf64_strtab_is_blood_deplibs(strtab: [u8], off: u64) -> Result<bool, str> {
+    if off >= strtab.len() { return .Err("out-of-bounds ELF section name") }
+    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+    if off == 0u64 || strtab.len() - off < want { return .Ok(false) }
+    .Ok(std.bytes.eq(strtab[off..off + want], BLOOD_DEPLIBS_SECTION_CSTR))
+}
+
+priv fn has_elf_magic(b: [u8]) -> bool {
+    b.len() >= 4 && b[0] == 0x7fu8 && b[1] == 0x45u8 && b[2] == 0x4cu8 && b[3] == 0x46u8
+}
+
+priv fn has_ar_magic(b: [u8]) -> bool {
+    std.bytes.starts_with(b, b"!<arch>\n")
+}
+
+priv fn has_thin_ar_magic(b: [u8]) -> bool {
+    std.bytes.starts_with(b, b"!<thin>\n")
+}
+
+priv fn elf64_check_deplib_bytes(entry: [u8]) -> Result<(), str> {
+    if entry.len() == 0 || entry[0] == '-' || entry[0] == '@' {
+        return .Err("malformed ELF .deplibs entry")
+    }
+    if entry[0] == ':' {
+        return .Err("malformed ELF .deplibs entry: leading ':' is not allowed")
+    }
+    for i in 0..entry.len() {
+        let c = entry[i]
+        if c < ' ' || c == 127u8 || c == '/' || c == '\\' { return .Err("malformed ELF .deplibs entry") }
+    }
+    .Ok(())
+}
+
+/// Append NUL-terminated library names from one `.deplibs` or `.blood.deplibs` payload, failing
+/// closed on leading `-`/`@`/`:`, `/` or `\`, ASCII control or DEL bytes, invalid UTF-8, or
+/// unterminated trailing entries.
+priv fn elf64_push_deplibs_section(
+    mut out: Vec<str>, mut seen: Set<str>, sec: [u8],
+) -> Result<(), str> {
+    let start: u64 = 0
+    for i in 0..sec.len() {
+        if sec[i] != 0u8 { continue }
+        if i > start {
+            let chunk = sec[start..i]
+            if elf64_check_deplib_bytes(chunk) is .Err(err) { return .Err(err) }
+            let .Some(name) = (try std.bytes.to_str(chunk)).ok() else {
+                return .Err("invalid UTF-8 in ELF .deplibs entry")
+            }
+            if seen.insert_str_view(name) { out.push(name) }
+        }
+        start = i + 1
+    }
+    if start < sec.len() { return .Err("unterminated ELF .deplibs entry") }
+    .Ok(())
+}
+
+/// Append deduplicated library names from every `SHT_LLVM_DEPENDENT_LIBRARIES` section (and, for
+/// `ET_REL` objects, every `SHT_PROGBITS` `.blood.deplibs` section) of a parsed ELF64 image in
+/// section order. Always strict: refuses malformed/compressed `.shstrtab`, out-of-bounds
+/// `SHT_PROGBITS` section names, `SHF_COMPRESSED`, out-of-bounds or overlapping sections whose
+/// cumulative size exceeds the image, leading `-`/`@`/`:`, `/` or `\`, ASCII control or DEL bytes,
+/// invalid UTF-8, and unterminated trailing entries. `out` and `seen` may retain entries appended
+/// before an `.Err` is returned.
+pub fn push_elf64_file_deplibs(
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+    bytes: [u8],
+    file: binfmt.Elf64File,
+) -> Result<(), str> {
+    let sh_count = file.shdrs.len()
+    if sh_count == 0u64 { return .Ok(()) }
+    let si = if file.ehdr.e_type == binfmt.ET_REL { file.ehdr.e_shstrndx } else { 0u64 }
+    let strtab_span: Option<(u64, u64)> = if si == 0u64 {
+        .None
+    } else {
+        if si >= sh_count { return .Err("malformed ELF section-header string table") }
+        let st = file.shdrs[si]
+        if elf64_check_shstrtab_hdr(st, bytes.len()) is .Err(err) { return .Err(err) }
+        if bytes[st.sh_offset] != 0u8 || bytes[st.sh_offset + st.sh_size - 1u64] != 0u8 {
+            return .Err("malformed ELF section-header string table")
+        }
+        .Some((st.sh_offset, st.sh_size))
+    }
+    let scanned_bytes = 0u64
+    for sh in file.shdrs {
+        let is_deplibs = if sh.sh_type == binfmt.SHT_LLVM_DEPENDENT_LIBRARIES {
+            true
+        } else if sh.sh_type == compiler.SHT_PROGBITS {
+            match strtab_span {
+                .None => false
+                .Some((st_off, st_len)) => {
+                    match elf64_strtab_is_blood_deplibs(bytes[st_off..st_off + st_len], sh.sh_name.to_u64()) {
+                        .Ok(hit) => hit
+                        .Err(err) => return .Err(err)
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !is_deplibs { continue }
+        if (sh.sh_flags & ELF_SHF_COMPRESSED) != 0 {
+            return .Err("compressed ELF .deplibs section is not allowed")
+        }
+        let .Some(sec) = binfmt.span(bytes, sh.sh_offset, sh.sh_size) else {
+            return .Err("out-of-bounds ELF .deplibs section")
+        }
+        if sh.sh_size > bytes.len() - scanned_bytes {
+            return .Err("overlapping ELF .deplibs sections exceed image size")
+        }
+        scanned_bytes += sh.sh_size
+        if sec.len() == 0 { continue }
+        if elf64_push_deplibs_section(mut out, mut seen, sec) is .Err(err) { return .Err(err) }
+    }
+    .Ok(())
+}
+
+/// Append the names from every `ar` member that is itself an ELF64 image `binfmt` can parse.
+priv fn ar_push_deplibs_checked(
+    bytes: [u8], mut out: Vec<str>, mut seen: Set<str>,
+) -> Result<(), str> {
+    let .Some(archive) = binfmt.parse_ar(bytes) else {
+        return .Err("malformed ELF archive member header")
+    }
+    if archive.thin {
+        return .Err("unsupported thin archive cannot be verified for ELF .deplibs")
+    }
+    for m in archive.members {
+        if m.is_symbol_table || m.is_string_table || m.size == 0 { continue }
+        let .Some(member) = binfmt.span(bytes, m.data_offset, m.size) else {
+            return .Err("truncated ELF archive member payload")
+        }
+        if !has_elf_magic(member) { continue }
+        if elf64_push_deplibs_obj_checked(member, mut out, mut seen) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+/// Append the names an ELF64 object, or an `ar` archive of them, declares. For in-memory buffers
+/// `binfmt` owns every header, section-table and archive-header walk; on real disks
+/// `elf64_deplibs_from_system_fd` streams the same checks via `read_at`.
+priv fn elf64_push_deplibs_obj_checked(
+    bytes: [u8], mut out: Vec<str>, mut seen: Set<str>,
+) -> Result<(), str> {
+    let .Some(file) = binfmt.parse_elf64(bytes) else {
+        if has_elf_magic(bytes) { return .Err("malformed or unsupported ELF header") }
+        return .Ok(())
+    }
+    push_elf64_file_deplibs(mut out, mut seen, bytes, file)
+}
+
+priv fn elf64_push_deplibs_checked(
+    bytes: [u8], mut out: Vec<str>, mut seen: Set<str>,
+) -> Result<(), str> {
+    if bytes.len() == 0 { return .Err("empty ELF link input") }
+    if has_thin_ar_magic(bytes) {
+        return .Err("unsupported thin archive cannot be verified for ELF .deplibs")
+    }
+    if has_ar_magic(bytes) { return ar_push_deplibs_checked(bytes, mut out, mut seen) }
+    elf64_push_deplibs_obj_checked(bytes, mut out, mut seen)
+}
+
+priv const ELF_DEPLIBS_AR_MAX_MEMBERS: u64 = 100_000u64
+priv const ELF_DEPLIBS_AR_MAX_NAME: u64 = 4_096u64
+priv const ELF_DEPLIBS_AR_MAX_TOTAL_NAMES: u64 = 4_194_304u64
+priv const ELF_DEPLIBS_SHDR_CHUNK: u64 = 64u64 * 1024u64
+/// Maximum `.blood.deplibs\0` offsets indexed from a large `.shstrtab` before per-section reads.
+priv const ELF_DEPLIBS_MAX_STRTAB_HITS: u64 = 16u64
+/// Per-section probes required per 64 KiB streaming chunk before indexing a large `.shstrtab`
+/// (one 64 KiB `read_at` plus `std.bytes.find` scan costs roughly 8 to 12 15-byte probes in
+/// warm-cache wall time).
+priv const ELF_DEPLIBS_PROBES_PER_CHUNK: u64 = 16u64
+
+priv fn elf_deplibs_read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    if len == 0u64 { return true }
+    let done = 0u64
+    while done < len {
+        let want = len - done
+        let before = buf.len()
+        let got = (try std.sys.Fs.read_at(fd, at + done, want, mut buf)).ok() ?? return false
+        if got == 0u64 || got > want || buf.len() != before + got { return false }
+        done += got
+    }
+    true
+}
+
+priv fn elf_fd_bad_hdr() -> ElfFdScan {
+    .Msg { text: "malformed or unsupported ELF header" }
+}
+
+priv fn elf_deplibs_utf8_lossy_len(raw: [u8]) -> u64 {
+    let ascii = for i in 0u64..raw.len {
+        if raw[i] >= 0x80u8 { break false }
+    } else { true }
+    if ascii { raw.len } else { std.text.from_utf8_lossy(raw).len }
+}
+
+priv fn elf_deplibs_strict_decimal(raw: [u8]) -> Option<u64> {
+    if raw.len == 0u64 || raw[0] == ' ' || raw[0] == 0u8 || raw[raw.len - 1u64] == ' ' || raw[raw.len - 1u64] == 0u8 {
+        return .None
+    }
+    binfmt.parse_decimal(raw)
+}
+
+/// Outcome of scanning an open ELF64 or `ar` descriptor via `read_at`.
+priv enum ElfFdScan {
+    Ok
+    Io
+    Msg { text: str }
+}
+
+/// Collect `(data_offset, data_size)` spans for all non-table `ar` members using `read_at`,
+/// enforcing the same bounds and member-name rules as `binfmt.parse_ar` before inspecting any
+/// member payload.
+priv fn ar_collect_members_fd(fd: std.os.Fd, file_len: u64, mut scratch: std.bytes.Bytes, mut members: Vec<(u64, u64)>) -> ElfFdScan needs { std.sys.Fs } {
+    let strtab_off = 0u64
+    let strtab_len = 0u64
+    let total_name_bytes = 0u64
+    let at = 8u64
+    let guard = 0u64
+    let hdr_buf: [u8; 60] = [0u8; 60]
+    while at < file_len {
+        let rem = file_len - at
+        if rem == 1u64 {
+            if !elf_deplibs_read_exact(fd, at, 1u64, mut scratch) { return .Io }
+            if scratch.view_of()[0] == 10u8 { break }
+            return .Msg { text: "malformed ELF archive member header" }
+        }
+        if rem < 60u64 { return .Msg { text: "malformed ELF archive member header" } }
+        if !elf_deplibs_read_exact(fd, at, 60u64, mut scratch) { return .Io }
+        let hv = scratch.view_of()
+        if hv[58] != 96u8 || hv[59] != 10u8 { return .Msg { text: "malformed ELF archive member header" } }
+        for k in 0u64..60u64 { hdr_buf[k] = hv[k] }
+        let .Some(size) = binfmt.parse_decimal(hdr_buf[48u64..58u64]) else {
+            return .Msg { text: "malformed ELF archive member header" }
+        }
+        let data_at = at + 60u64
+        let after_hdr = rem - 60u64
+        if size > after_hdr { return .Msg { text: "malformed ELF archive member header" } }
+        let t0 = 0u64
+        let t1 = 16u64
+        while t0 < t1 && (hdr_buf[t0] == 32u8 || hdr_buf[t0] == 0u8) { t0 += 1u64 }
+        while t1 > t0 && (hdr_buf[t1 - 1u64] == 32u8 || hdr_buf[t1 - 1u64] == 0u8) { t1 -= 1u64 }
+        let tlen = t1 - t0
+        let first_slash = tlen > 0u64 && hdr_buf[t0] == 47u8
+        let is_symtab = first_slash && (tlen == 1u64 || (tlen == 7u64 && std.bytes.eq(hdr_buf[t0..t1], "/SYM64/")))
+        let is_strtab = first_slash && tlen == 2u64 && hdr_buf[t0 + 1u64] == 47u8
+        let data_off = data_at
+        let data_size = size
+        let name_len = 0u64
+        if is_strtab {
+            strtab_off = data_at
+            strtab_len = size
+            name_len = 2u64
+        } else if is_symtab {
+            name_len = if tlen == 1u64 { 1u64 } else { 7u64 }
+        } else if first_slash {
+            let .Some(off) = elf_deplibs_strict_decimal(hdr_buf[t0 + 1u64..t1]) else {
+                return .Msg { text: "malformed ELF archive member header" }
+            }
+            if off >= strtab_len { return .Msg { text: "malformed ELF archive member header" } }
+            let want = std.num.min<u64>(strtab_len - off, ELF_DEPLIBS_AR_MAX_NAME + 2u64)
+            if !elf_deplibs_read_exact(fd, strtab_off + off, want, mut scratch) { return .Io }
+            let nv = scratch.view_of()
+            let end = std.bytes.find_byte2(nv, 0u64, want, 10u8, 0u8)
+            if end > 1u64 && nv[end - 1u64] == 47u8 { end -= 1u64 }
+            if end > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
+            let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..end])
+            if dlen > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
+            name_len = dlen
+        } else if tlen >= 3u64 && hdr_buf[t0] == 35u8 && hdr_buf[t0 + 1u64] == 49u8 && hdr_buf[t0 + 2u64] == 47u8 {
+            let .Some(n) = elf_deplibs_strict_decimal(hdr_buf[t0 + 3u64..t1]) else {
+                return .Msg { text: "malformed ELF archive member header" }
+            }
+            if n > size || n > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
+            data_off = data_at + n
+            data_size = size - n
+            if n > 0u64 {
+                if !elf_deplibs_read_exact(fd, data_at, n, mut scratch) { return .Io }
+                let nv = scratch.view_of()
+                let z = std.bytes.find_byte(nv, 0u64, n, 0u8)
+                let dlen = elf_deplibs_utf8_lossy_len(nv[0u64..z])
+                if dlen > ELF_DEPLIBS_AR_MAX_NAME { return .Msg { text: "malformed ELF archive member header" } }
+                name_len = dlen
+            }
+        } else {
+            let ne = if tlen > 1u64 && hdr_buf[t1 - 1u64] == 47u8 { t1 - 1u64 } else { t1 }
+            name_len = elf_deplibs_utf8_lossy_len(hdr_buf[t0..ne])
+        }
+        if name_len > ELF_DEPLIBS_AR_MAX_TOTAL_NAMES - total_name_bytes {
+            return .Msg { text: "malformed ELF archive member header" }
+        }
+        total_name_bytes += name_len
+        if !is_symtab && !is_strtab {
+            members.push((data_off, data_size))
+        }
+        let pad = size & 1u64
+        if pad > after_hdr - size { return .Msg { text: "malformed ELF archive member header" } }
+        at = data_at + size + pad
+        guard += 1u64
+        if guard > ELF_DEPLIBS_AR_MAX_MEMBERS { return .Msg { text: "malformed ELF archive member header" } }
+    }
+    .Ok
+}
+
+/// Lookup strategy for an `ET_REL` object's `.shstrtab` when scanning through a file descriptor.
+priv enum StrtabMode {
+    Absent
+    Cached
+    Lazy { probes: u64, budget: u64 }
+    Indexed { hits: Vec<u64> }
+    PerSection
+}
+
+/// Bounds and active lookup strategy for one ELF64 object's `.shstrtab` inside `fd`.
+priv struct StrtabReader {
+    priv base: u64
+    priv len: u64
+    priv mode: StrtabMode
+}
+
+/// Stream `[st_base, st_base + st_len)` in overlapping `ELF_DEPLIBS_SHDR_CHUNK` windows, returning
+/// `.Some(.Indexed { hits })`, `.Some(.PerSection)` once hits exceed the cap, or `.None` on I/O.
+priv fn elf64_index_blood_deplibs_strtab(
+    fd: std.os.Fd,
+    st_base: u64,
+    st_len: u64,
+    mut strtab_buf: std.bytes.Bytes,
+) -> Option<StrtabMode> needs { std.sys.Fs } {
+    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+    let step = ELF_DEPLIBS_SHDR_CHUNK - (want - 1u64)
+    let hits: Vec<u64> = []
+    let pos = 0u64
+    while pos < st_len {
+        let rem = st_len - pos
+        let take = std.num.min<u64>(rem, ELF_DEPLIBS_SHDR_CHUNK)
+        if !elf_deplibs_read_exact(fd, st_base + pos, take, mut strtab_buf) { return .None }
+        let tv = strtab_buf.view_of()
+        let from = if pos == 0u64 { 1u64 } else { 0u64 }
+        while from < take {
+            let k = std.bytes.find(tv, from, take, BLOOD_DEPLIBS_SECTION_CSTR)
+            if k >= take { break }
+            if hits.len() >= ELF_DEPLIBS_MAX_STRTAB_HITS { return .Some(.PerSection) }
+            hits.push(pos + k)
+            from = k + 1u64
+        }
+        if take == rem { break }
+        pos += step
+    }
+    .Some(.Indexed { hits })
+}
+
+/// Check whether `.shstrtab` offset `off` names `.blood.deplibs` on a non-cached table, lazily
+/// indexing once probes reach the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and more sections remain.
+priv fn elf64_fd_strtab_is_blood_deplibs(
+    fd: std.os.Fd,
+    mut strtab: StrtabReader,
+    off: u64,
+    remaining: u64,
+    mut strtab_buf: std.bytes.Bytes,
+    mut sec_buf: std.bytes.Bytes,
+) -> Result<bool, ElfFdScan> needs { std.sys.Fs } {
+    if off >= strtab.len { return .Err(.Msg { text: "out-of-bounds ELF section name" }) }
+    let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+    if off == 0u64 || strtab.len - off < want { return .Ok(false) }
+    if strtab.mode is .Lazy { probes, budget } {
+        if budget >= remaining {
+            strtab.mode = .PerSection
+        } else if probes >= budget {
+            let .Some(next) = elf64_index_blood_deplibs_strtab(
+                fd, strtab.base, strtab.len, mut strtab_buf,
+            ) else {
+                return .Err(.Io)
+            }
+            strtab.mode = next
+        } else {
+            strtab.mode = .Lazy { probes: probes + 1u64, budget }
+        }
+    }
+    match strtab.mode {
+        .Indexed { hits } => {
+            for h in hits {
+                if h == off { return .Ok(true) }
+            }
+            .Ok(false)
+        }
+        .Lazy { .. } | .PerSection => {
+            if !elf_deplibs_read_exact(fd, strtab.base + off, want, mut sec_buf) {
+                return .Err(.Io)
+            }
+            .Ok(std.bytes.eq(sec_buf.view_of(), BLOOD_DEPLIBS_SECTION_CSTR))
+        }
+        .Absent | .Cached => .Ok(false)
+    }
+}
+
+/// Inspect one ELF64 image at `[base, base + len)` inside `fd` by reading only its 64-byte header,
+/// section header table (in bounded chunks), `.shstrtab` (cached up to `ELF_DEPLIBS_SHDR_CHUNK`,
+/// otherwise probed lazily up to the `ELF_DEPLIBS_PROBES_PER_CHUNK` budget and streamed once in
+/// overlapping chunks when more sections remain), and any `SHT_LLVM_DEPENDENT_LIBRARIES` or
+/// `.blood.deplibs` sections.
+priv fn elf64_push_deplibs_fd_obj(
+    fd: std.os.Fd,
+    base: u64,
+    len: u64,
+    mut scratch: std.bytes.Bytes,
+    mut sec_buf: std.bytes.Bytes,
+    mut strtab_buf: std.bytes.Bytes,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+) -> ElfFdScan needs { std.sys.Fs } {
+    let probe_len = std.num.min<u64>(len, 64u64)
+    if !elf_deplibs_read_exact(fd, base, probe_len, mut scratch) { return .Io }
+    let hv = scratch.view_of()
+    if !has_elf_magic(hv) { return .Ok }
+    if len < 64u64 || hv[4] != binfmt.ELF_CLASS64 || hv[5] != binfmt.ELF_DATA_2LSB || hv[6] != binfmt.ELF_VERSION_CURRENT {
+        return elf_fd_bad_hdr()
+    }
+    let e_type = std.bytes.load_u16_le(hv, 16u64)
+    let e_phoff = std.bytes.load_u64_le(hv, 32u64)
+    let e_shoff = std.bytes.load_u64_le(hv, 40u64)
+    let e_phentsize = std.bytes.load_u16_le(hv, 54u64).to_u64()
+    let e_phnum = std.bytes.load_u16_le(hv, 56u64)
+    let e_shentsize = std.bytes.load_u16_le(hv, 58u64).to_u64()
+    let e_shnum = std.bytes.load_u16_le(hv, 60u64).to_u64()
+    let e_shstrndx_raw = std.bytes.load_u16_le(hv, 62u64)
+    if e_shnum > 0u64 && e_shoff == 0u64 { return elf_fd_bad_hdr() }
+    if e_phnum > 0u16 && e_phoff == 0u64 { return elf_fd_bad_hdr() }
+
+    let sh_count = 0u64
+    let sh0_info = 0u64
+    let sh0_link = 0u64
+    if e_shoff != 0u64 {
+        if e_shentsize < 64u64 || e_shoff > len || e_shentsize > len - e_shoff {
+            return elf_fd_bad_hdr()
+        }
+        let room = (len - e_shoff) / e_shentsize
+        let init_count = if e_shnum == 0u64 { 1u64 } else { e_shnum }
+        if init_count > room { return elf_fd_bad_hdr() }
+        if e_shnum == 0u64 || e_phnum == binfmt.SHN_XINDEX || e_shstrndx_raw == binfmt.SHN_XINDEX {
+            if !elf_deplibs_read_exact(fd, base + e_shoff, 64u64, mut scratch) { return .Io }
+            let .Some(s0) = binfmt.read_shdr(scratch.view_of(), 0u64) else {
+                return elf_fd_bad_hdr()
+            }
+            sh0_info = s0.sh_info.to_u64()
+            sh0_link = s0.sh_link.to_u64()
+            sh_count = if e_shnum == 0u64 {
+                if s0.sh_size == 0u64 || s0.sh_size > room { return elf_fd_bad_hdr() }
+                s0.sh_size
+            } else { e_shnum }
+        } else {
+            sh_count = e_shnum
+        }
+    }
+    if e_phoff != 0u64 {
+        if e_phentsize < 56u64 { return elf_fd_bad_hdr() }
+        let pcount = if e_phnum == binfmt.SHN_XINDEX {
+            if sh_count == 0u64 { return elf_fd_bad_hdr() }
+            sh0_info
+        } else { e_phnum.to_u64() }
+        if e_phoff > len || e_phentsize > len - e_phoff || pcount > (len - e_phoff) / e_phentsize {
+            return elf_fd_bad_hdr()
+        }
+    }
+    if sh_count == 0u64 { return .Ok }
+
+    let shstrndx = if e_type != binfmt.ET_REL {
+        0u64
+    } else if e_shstrndx_raw == binfmt.SHN_XINDEX {
+        sh0_link
+    } else {
+        e_shstrndx_raw.to_u64()
+    }
+    let strtab = StrtabReader { base: 0u64, len: 0u64, mode: .Absent }
+    strtab_buf.clear()
+    if shstrndx != 0u64 {
+        if shstrndx >= sh_count {
+            return .Msg { text: "malformed ELF section-header string table" }
+        }
+        if !elf_deplibs_read_exact(fd, base + e_shoff + shstrndx * e_shentsize, 64u64, mut scratch) {
+            return .Io
+        }
+        let .Some(st) = binfmt.read_shdr(scratch.view_of(), 0u64) else {
+            return elf_fd_bad_hdr()
+        }
+        if elf64_check_shstrtab_hdr(st, len) is .Err(err) {
+            return .Msg { text: err }
+        }
+        let st_base = base + st.sh_offset
+        let st_len = st.sh_size
+        if st_len <= ELF_DEPLIBS_SHDR_CHUNK {
+            if !elf_deplibs_read_exact(fd, st_base, st_len, mut strtab_buf) { return .Io }
+            let tv = strtab_buf.view_of()
+            if tv[0u64] != 0u8 || tv[st_len - 1u64] != 0u8 {
+                return .Msg { text: "malformed ELF section-header string table" }
+            }
+            strtab = StrtabReader { base: st_base, len: st_len, mode: .Cached }
+        } else {
+            if !elf_deplibs_read_exact(fd, st_base, 1u64, mut scratch) { return .Io }
+            let first = scratch.view_of()[0u64]
+            if !elf_deplibs_read_exact(fd, st_base + st_len - 1u64, 1u64, mut scratch) {
+                return .Io
+            }
+            if first != 0u8 || scratch.view_of()[0u64] != 0u8 {
+                return .Msg { text: "malformed ELF section-header string table" }
+            }
+            let want = BLOOD_DEPLIBS_SECTION_CSTR.len()
+            let step = ELF_DEPLIBS_SHDR_CHUNK - (want - 1u64)
+            let chunks = 2u64 + (st_len - ELF_DEPLIBS_SHDR_CHUNK - 1u64) / step
+            let mode = if chunks > sh_count / ELF_DEPLIBS_PROBES_PER_CHUNK {
+                StrtabMode.PerSection
+            } else {
+                StrtabMode.Lazy { probes: 0u64, budget: chunks * ELF_DEPLIBS_PROBES_PER_CHUNK }
+            }
+            strtab = StrtabReader { base: st_base, len: st_len, mode }
+        }
+    }
+
+    let per_batch = std.num.max<u64>(1u64, ELF_DEPLIBS_SHDR_CHUNK / e_shentsize)
+    let scanned_bytes = 0u64
+    let idx = 0u64
+    while idx < sh_count {
+        let take = std.num.min<u64>(sh_count - idx, per_batch)
+        // Read only up through the 64-byte `Elf64_Shdr` prefix of the final entry in the batch so
+        // an oversized `e_shentsize` cannot push the allocation past `ELF_DEPLIBS_SHDR_CHUNK`.
+        let batch_bytes = (take - 1u64) * e_shentsize + 64u64
+        let batch_off = base + e_shoff + idx * e_shentsize
+        if !elf_deplibs_read_exact(fd, batch_off, batch_bytes, mut scratch) { return .Io }
+        let sv = scratch.view_of()
+        for j in 0u64..take {
+            let .Some(sh) = binfmt.read_shdr(sv, j * e_shentsize) else {
+                return elf_fd_bad_hdr()
+            }
+            let is_deplibs = if sh.sh_type == binfmt.SHT_LLVM_DEPENDENT_LIBRARIES {
+                true
+            } else if sh.sh_type == compiler.SHT_PROGBITS && strtab.len > 0u64 {
+                let off = sh.sh_name.to_u64()
+                if strtab.mode is .Cached {
+                    match elf64_strtab_is_blood_deplibs(strtab_buf.view_of(), off) {
+                        .Ok(hit) => hit
+                        .Err(err) => return .Msg { text: err }
+                    }
+                } else {
+                    let remaining = sh_count - (idx + j)
+                    match elf64_fd_strtab_is_blood_deplibs(
+                        fd, mut strtab, off, remaining, mut strtab_buf, mut sec_buf,
+                    ) {
+                        .Ok(hit) => hit
+                        .Err(scan) => return scan
+                    }
+                }
+            } else {
+                false
+            }
+            if !is_deplibs { continue }
+            if (sh.sh_flags & ELF_SHF_COMPRESSED) != 0u64 {
+                return .Msg { text: "compressed ELF .deplibs section is not allowed" }
+            }
+            if sh.sh_offset > len || sh.sh_size > len - sh.sh_offset {
+                return .Msg { text: "out-of-bounds ELF .deplibs section" }
+            }
+            if sh.sh_size > len - scanned_bytes {
+                return .Msg { text: "overlapping ELF .deplibs sections exceed image size" }
+            }
+            scanned_bytes += sh.sh_size
+            if sh.sh_size == 0u64 { continue }
+            if !elf_deplibs_read_exact(fd, base + sh.sh_offset, sh.sh_size, mut sec_buf) { return .Io }
+            if elf64_push_deplibs_section(mut out, mut seen, sec_buf.view_of()) is .Err(err) {
+                return .Msg { text: err }
+            }
+        }
+        idx += take
+    }
+    .Ok
+}
+
+priv fn elf64_deplibs_from_system_fd(
+    path: str,
+    mut scratch: std.bytes.Bytes,
+    mut sec_buf: std.bytes.Bytes,
+    mut strtab_buf: std.bytes.Bytes,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok()
+        ?? return .Err("unreadable ELF input `${path}`")
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let before = (try std.sys.Fs.stat_fd(fd)).ok()
+        ?? return .Err("unreadable ELF input `${path}`")
+    if !(before.kind is .File) { return .Err("unreadable ELF input `${path}`") }
+    let file_len = before.len
+    if file_len == 0u64 { return .Err("empty ELF link input `${path}`") }
+    let local_out: Vec<str> = []
+    let local_seen = Set.new<str>()
+    let head_len = std.num.min<u64>(file_len, 8u64)
+    if !elf_deplibs_read_exact(fd, 0u64, head_len, mut scratch) {
+        return .Err("unreadable ELF input `${path}`")
+    }
+    let scan: ElfFdScan = if has_thin_ar_magic(scratch.view_of()) {
+        .Msg { text: "unsupported thin archive cannot be verified for ELF .deplibs" }
+    } else if has_ar_magic(scratch.view_of()) {
+        let members: Vec<(u64, u64)> = []
+        match ar_collect_members_fd(fd, file_len, mut scratch, mut members) {
+            .Ok => {
+                let res = ElfFdScan.Ok
+                for m in members {
+                    let (moff, mlen) = m
+                    if mlen == 0 { continue }
+                    let ms = elf64_push_deplibs_fd_obj(
+                        fd, moff, mlen, mut scratch, mut sec_buf, mut strtab_buf, mut local_out, mut local_seen,
+                    )
+                    if !(ms is .Ok) {
+                        res = ms
+                        break
+                    }
+                }
+                res
+            }
+            other => other
+        }
+    } else {
+        elf64_push_deplibs_fd_obj(
+            fd, 0u64, file_len, mut scratch, mut sec_buf, mut strtab_buf, mut local_out, mut local_seen,
+        )
+    }
+    let after = (try std.sys.Fs.stat_fd(fd)).ok()
+    let unchanged = match after {
+        .Some(st) => before == st
+        .None => false
+    }
+    if !unchanged { return .Err("unreadable ELF input `${path}`") }
+    match scan {
+        .Io => return .Err("unreadable ELF input `${path}`")
+        .Msg { text } => return .Err("${text} in `${path}`")
+        .Ok => ()
+    }
+    for name in move local_out {
+        if seen.insert_str_view(name) { out.push(move name) }
+    }
+    .Ok(())
+}
+
+priv fn elf64_deplibs_from_disk_with_buf(
+    mut disk: Disk,
+    path: str,
+    mut scratch: std.bytes.Bytes,
+    mut sec_buf: std.bytes.Bytes,
+    mut strtab_buf: std.bytes.Bytes,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+) -> Result<(), str> {
+    if disk.is_system() {
+        return provide { std.sys.SystemFs } {
+            elf64_deplibs_from_system_fd(path, mut scratch, mut sec_buf, mut strtab_buf, mut out, mut seen)
+        }
+    }
+    let bytes = try { disk_read(mut disk, path)? } catch {
+        NotFound { .. } => return .Err("unreadable ELF input `${path}`")
+        IoFailed { .. } => return .Err("unreadable ELF input `${path}`")
+    }
+    if bytes.len() == 0 { return .Err("empty ELF link input `${path}`") }
+    match elf64_push_deplibs_checked(bytes.view_of(), mut out, mut seen) {
+        .Err(err) => .Err("${err} in `${path}`")
+        .Ok(()) => .Ok(())
+    }
+}
+
+/// Whether a pre-scanned [[LinkerSelection]] selects a non-`lld` linker (see [[ld_flags_linker_non_lld]]).
+priv fn ld_flags_selection_non_lld(sel: LinkerSelection) -> Option<bool> {
+    match sel {
+        .Default => .None
+        .Picked { ov } => .Some(!link_override_is_lld(ov))
+        .Ambiguous { candidates, open } => {
+            for ov in candidates {
+                if !link_override_is_lld(ov) { return .Some(true) }
+            }
+            if open { .None } else { .Some(false) }
+        }
+    }
+}
+
+/// The linker `ld_flags` select ([[ld_flags_effective_linker_override]]: the last `--ld-path=`,
+/// else the last `-fuse-ld=`): `Some(true)` for a non-`lld` one, `Some(false)` for `lld`, `None`
+/// when they select none. An ambiguous selection is non-`lld` when any token Clang might run
+/// names another linker, unknown when Clang might also run its default or a response file's
+/// pick (`open`), and `lld` only when every linker it might run names `lld`.
+pub fn ld_flags_linker_non_lld(ld_flags: Vec<str>) -> Option<bool> {
+    ld_flags_selection_non_lld(ld_flags_effective_linker_override(ld_flags))
+}
+
+/// Whether an ELF link must expand `.deplibs` into explicit `-l<name>` flags (`LinkLld.Absent`,
+/// non-Clang driver such as `gcc`, or an explicit non-`lld` `--ld-path=` / `-fuse-ld=` override). A
+/// Darwin, COFF or WebAssembly link has no `.deplibs` section to read.
+pub fn link_needs_elf_deplibs(target: Target, lld: LinkLld, cc_path: str, ld_flags: Vec<str>) -> bool {
+    if !(target.obj_format() is compiler.ObjFormat.Elf) { return false }
+    if !link_cc_is_clang(cc_path) { return true }
+    match ld_flags_linker_non_lld(ld_flags) {
+        .Some(non_lld) => non_lld
+        .None => lld is LinkLld.Absent
+    }
+}
+
+/// Plain, non-reserved library names passed explicitly as option-position `-l <name>` or
+/// `-l<name>` in `ld_flags`, skipping operands of two-argument driver flags.
+priv fn link_ld_flag_libs(ld_flags: Vec<str>) -> Set<str> {
+    let out = Set.new<str>()
+    let k: u64 = 0
+    while k < ld_flags.len() {
+        let f = ld_flags[k]
+        if f == "-l" {
+            if k + 1 < ld_flags.len() && link_lib_name_ok(ld_flags[k + 1]) {
+                let _ = out.insert_str_view(ld_flags[k + 1])
+            }
+            k = k + 2
+            continue
+        }
+        if cc_driver_flag_takes_next_arg(f) {
+            k = k + 2
+            continue
+        }
+        if f.starts_with("-l") && f.len > 2 && link_lib_name_ok(f[2u64..f.len]) {
+            let _ = out.insert_str_view(f[2u64..f.len])
+        }
+        k = k + 1
+    }
+    out
+}
+
+/// Library names declared by `inputs.libs` (including `optional=<name>` allowlist entries)
+/// plus any explicit `-l` in `inputs.ld_flags`.
+priv fn link_declared_libs(inputs: LinkInputs) -> Set<str> {
+    let declared = link_ld_flag_libs(inputs.ld_flags)
+    for l in inputs.libs {
+        match link_optional_lib_name(l) {
+            .Some(name) => { let _ = declared.insert(name) }
+            .None => if link_lib_name_ok(l) { let _ = declared.insert_str_view(l) }
+        }
+    }
+    declared
+}
+
+/// Materialize `optional=<name>` entries whose `<name>` actually appeared in linked ELF
+/// `.deplibs` sections (so `lld --no-dependent-libraries`, `ld.bfd`, and `gcc` all link them),
+/// and strip unreferenced optional entries so headless builds never pass missing `-l` flags.
+priv fn link_resolve_optional_libs(inputs: LinkInputs, deplibs: Vec<str>) -> LinkInputs {
+    let has_opt = false
+    let required = Set.new<str>()
+    for l in inputs.libs {
+        if link_optional_lib_name(l) is .Some(_) {
+            has_opt = true
+        } else {
+            let _ = required.insert_str_view(l)
+        }
+    }
+    if !has_opt { return inputs.clone() }
+    let dep_set = Set.new<str>()
+    for d in deplibs { let _ = dep_set.insert_str_view(d) }
+    let explicit_ld = link_ld_flag_libs(inputs.ld_flags)
+    let added_opt = Set.new<str>()
+    let libs: Vec<str> = []
+    for l in inputs.libs {
+        match link_optional_lib_name(l) {
+            .Some(name) => {
+                if dep_set.contains(name) && !required.contains(name) && !explicit_ld.contains(name) && added_opt.insert_str_view(name) {
+                    libs.push(name)
+                }
+            }
+            .None => libs.push(l.clone())
+        }
+    }
+    LinkInputs { libs, ..inputs.clone() }
+}
+
+/// First non-empty ELF `.deplibs` entry absent from `inputs`'s declared libraries, if any.
+priv fn link_first_undeclared_deplib(inputs: LinkInputs, deplibs: Vec<str>) -> Option<str> {
+    if deplibs.len() == 0 { return .None }
+    let declared = link_declared_libs(inputs)
+    for d in deplibs {
+        if d != "" && !declared.contains(d) { return .Some(d.clone()) }
+    }
+    Option.None
+}
+
+/// Promote already-declared `.deplibs` entries in `inputs.libs` ahead of remaining `inputs.libs`
+/// so GNU `ld` single-pass `--as-needed` links resolve archive deps against base libs such as `-lm`.
+priv fn link_order_deplibs(inputs: LinkInputs, deplibs: Vec<str>) -> LinkInputs {
+    let in_libs = Set.new<str>()
+    for l in inputs.libs { let _ = in_libs.insert_str_view(l) }
+    let promoted = Set.new<str>()
+    let libs: Vec<str> = []
+    for d in deplibs {
+        if in_libs.contains(d) && promoted.insert_str_view(d) { libs.push(d.clone()) }
+    }
+    if libs.len() == 0 { return inputs.clone() }
+    for l in inputs.libs {
+        if !promoted.contains(l) { libs.push(l.clone()) }
+    }
+    LinkInputs { libs, ..inputs.clone() }
+}
+
+/// Scan the link's deduplicated ELF64 objects once for `SHT_LLVM_DEPENDENT_LIBRARIES` and `.blood.deplibs`, refuse
+/// any entry not declared in `inputs.libs`, and materialize referenced `optional=<lib>` entries.
+priv fn link_inputs_scan_elf_deplibs(plan: LinkPlan, inputs: LinkInputs, mut disk: Disk) -> (LinkInputs, Vec<str>) fails { LinkFault } {
+    let deplibs: Vec<str> = []
+    let seen = Set.new<str>()
+    let scratch = std.bytes.Bytes.with_capacity(0u64)
+    let sec_buf = std.bytes.Bytes.with_capacity(0u64)
+    let strtab_buf = std.bytes.Bytes.with_capacity(0)
+    let objs = link_dedup_objects(plan, inputs)
+    for o in objs {
+        let res = elf64_deplibs_from_disk_with_buf(
+            mut disk, o, mut scratch, mut sec_buf, mut strtab_buf, mut deplibs, mut seen,
+        )
+        if res is .Err(err) {
+            fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1u32, stderr: err }
+        }
+    }
+    if link_first_undeclared_deplib(inputs, deplibs) is .Some(bad) {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1u32,
+            stderr: "undeclared ELF .deplibs library `$bad`: declare it in manifest `ffi` `libs`",
+        }
+    }
+    let resolved = link_resolve_optional_libs(inputs, deplibs)
+    (resolved, deplibs)
+}
+
+/// Apply the `.deplibs` library reorder; an empty `.deplibs` set or a 0- or 1-library list is
+/// unchanged by `link_order_deplibs`.
+priv fn link_apply_elf_deplibs_order(
+    move resolved: LinkInputs, move deplibs: Vec<str>,
+) -> LinkInputs {
+    if deplibs.len() == 0 || resolved.libs.len() <= 1u64 { return resolved }
+    link_order_deplibs(resolved, deplibs)
+}
+
+/// Resolve ELF `.deplibs` once for the effective inputs and, when `want_mold`, the mold inputs.
+priv fn link_inputs_resolve_elf_pair(plan: LinkPlan, inputs: LinkInputs, mut disk: Disk, base_reorder: bool, want_mold: bool) -> (LinkInputs, Option<LinkInputs>) fails { LinkFault } {
+    let (resolved, deplibs) = link_inputs_scan_elf_deplibs(plan, inputs, mut disk)?
+    if base_reorder {
+        let eff = link_apply_elf_deplibs_order(move resolved, move deplibs)
+        let mi: Option<LinkInputs> = if want_mold { Option.Some(eff.clone()) } else { Option.None }
+        return (eff, mi)
+    }
+    let mi: Option<LinkInputs> = if want_mold {
+        let mold_resolved = resolved.clone()
+        Option.Some(link_apply_elf_deplibs_order(move mold_resolved, move deplibs))
+    } else {
+        Option.None
+    }
+    (resolved, mi)
+}

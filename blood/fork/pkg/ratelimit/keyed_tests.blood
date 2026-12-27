@@ -1,0 +1,546 @@
+/// Unit, pruning, key-cap, zero-alloc, and multi-threaded concurrency tests for `KeyedLimiter`
+/// and `ShardedKeyedLimiter`.
+namespace ratelimit
+
+priv fn keyed_must_every(interval_ns: u64) -> Rate {
+    match (try Rate.every(interval_ns)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+}
+
+priv fn must_keyed<K: Eq + Hash>(cfg: KeyedConfig) -> KeyedLimiter<K> {
+    match (try KeyedLimiter.new<K>(cfg)) {
+        .Ok(l) => l,
+        .Err(_) => {
+            assert false
+            KeyedLimiter<K> {
+                config: cfg,
+                params: rate_params_new(Config { rate: cfg.rate, burst: cfg.burst }),
+                entries: Map.new<K, BucketState>(),
+            }
+        },
+    }
+}
+
+priv fn must_sharded<K: Eq + Hash + std.Portable>(cfg: KeyedConfig) -> ShardedKeyedLimiter<K> {
+    match (try ShardedKeyedLimiter.new<K>(cfg)) {
+        .Ok(l) => move l,
+        .Err(_) => {
+            assert false
+            match (try ShardedKeyedLimiter.new<K>(KeyedConfig.per_second(1, 1))) {
+                .Ok(fallback) => move fallback,
+                .Err(_) => must_sharded<K>(KeyedConfig.per_second(1, 1)),
+            }
+        },
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct TenantRoute {
+    priv tenant: u64,
+    priv route: u32,
+}
+
+test "KeyedLimiter isolates keys, prunes idle buckets, and enforces max_keys" {
+    // Reject non-power-of-two shards.
+    assert (try KeyedLimiter.new<u64>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 2,
+        shards: 3,
+    })).is_err()
+
+    let lim: KeyedLimiter<str> = must_keyed<str>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 2,
+        max_keys: 2,
+    })
+    assert lim.is_empty()
+    assert lim.available_tokens("alice", 0) == 2
+
+    // Fill key "alice" and "bob" at t = 0.
+    assert (lim.allow("alice", 0)?)
+    assert (lim.allow("alice", 0)?)
+    assert !(lim.allow("alice", 0)?)
+    assert (lim.allow("bob", 0)?)
+    assert lim.len() == 2
+
+    // Oversized weight on an absent key must NOT fail KeyLimitReached or insert an entry.
+    assert (lim.check_n("carol", 0, 5)?) == .ExceedsBurst
+    assert lim.len() == 2
+
+    // At t = 50, neither alice (needs 200) nor bob (needs 100) is full -> KeyLimitReached.
+    assert (try lim.allow("carol", 50)) == .Err(.KeyLimitReached)
+    assert lim.len() == 2
+
+    // At t = 100, bob is full (idle) while alice still has 100 ns debt -> lazy prune evicts bob!
+    assert (lim.allow("carol", 100)?)
+    assert lim.len() == 2
+
+    // Explicit retain_recent at t = 1000 evicts both alice and carol.
+    assert lim.retain_recent(1000) == 2
+    assert lim.is_empty()
+
+    // Zero-rate depleted bucket must NEVER be evicted as idle by retain_recent.
+    let zlim: KeyedLimiter<u64> = must_keyed<u64>(KeyedConfig {
+        rate: Rate.zero(),
+        burst: 1,
+    })
+    assert (zlim.allow(7, 0)?)
+    assert zlim.retain_recent(1_000_000_000) == 0
+    assert (zlim.check(7, 1_000_000_000)?) == .ExceedsBurst
+}
+
+test "KeyedLimiter supports pacing reservations, cancel, remove, and clear" {
+    let lim: KeyedLimiter<u64> = must_keyed<u64>(KeyedConfig {
+        rate: keyed_must_every(10),
+        burst: 1,
+    })
+    let r1: ReserveDecision = lim.reserve(42, 0, 100)?
+    assert r1.is_reserved()
+    let r2: ReserveDecision = lim.reserve(42, 0, 100)?
+    match r2 {
+        .Reserved(res) => {
+            assert res.wait_ns == 10 && res.ready_at_ns == 10
+            // Bucket has a future reservation -> NOT idle at t = 10, idle at t = 20.
+            assert lim.retain_recent(10) == 0
+            lim.cancel(42, 0, res)
+            assert lim.available_tokens(42, 10) == 1
+        },
+        _ => assert false,
+    }
+    assert lim.remove(42)
+    assert !lim.remove(42)
+    assert (lim.allow(99, 0)?)
+    lim.clear()
+    assert lim.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_keyed_hit_zero_alloc(mut lim: KeyedLimiter<u64>) -> u64 {
+    let ok_n: u64 = 0
+    for i: u64 in 0..500 {
+        let k: u64 = i % 16
+        if (lim.allow(k, i * 10) ?? false) {
+            ok_n += 1
+        }
+    }
+    ok_n
+}
+
+test "KeyedLimiter performs zero heap allocations on existing key hits" {
+    let lim: KeyedLimiter<u64> = must_keyed<u64>(KeyedConfig {
+        rate: keyed_must_every(20),
+        burst: 4,
+    })
+    for k: u64 in 0..16 {
+        let _ = lim.allow(k, 0)?
+    }
+    let n: u64 = run_keyed_hit_zero_alloc(mut lim)
+    assert n > 0
+}
+
+priv fn sharded_worker(
+    lim: ShardedKeyedLimiter<u64>,
+    keys: u64,
+    iters: u64,
+) -> u64 {
+    let allowed: u64 = 0
+    for i: u64 in 0..iters {
+        let k: u64 = i % keys
+        if (lim.allow_u64(k, 1000) ?? false) {
+            allowed += 1
+        }
+    }
+    allowed
+}
+
+test "ShardedKeyedLimiter enforces exact per-key bursts under 4-thread contention" {
+    let keys: u64 = 32
+    let burst: u64 = 10
+    let lim: ShardedKeyedLimiter<u64> = must_sharded<u64>(KeyedConfig {
+        rate: keyed_must_every(1_000_000),
+        burst,
+        shards: 16,
+    })
+    defer lim.release()
+    assert lim.shard_count() == 16
+
+    let total_ok: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { sharded_worker(lim, keys, 256) }
+            let f2 = fork { sharded_worker(lim, keys, 256) }
+            let f3 = fork { sharded_worker(lim, keys, 256) }
+            let f4 = fork { sharded_worker(lim, keys, 256) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+
+    assert total_ok == keys * burst
+    assert lim.len() == keys
+    // After idle refill, retain_recent_u64 prunes all 32 keys.
+    assert lim.retain_recent_u64(100_000_000) == keys
+}
+
+test "ShardedKeyedLimiter enforces global max_keys across shards for str and custom keys" {
+    let slim: ShardedKeyedLimiter<str> = must_sharded<str>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 2,
+        max_keys: 2,
+        shards: 8,
+    })
+    defer slim.release()
+    assert (slim.allow_str("k1", 0)?)
+    assert (slim.allow_str("k2", 0)?)
+    assert slim.len() == 2
+    assert (try slim.allow_str("k3", 50)) == .Err(.KeyLimitReached)
+    // At t = 100, both k1 and k2 are idle (1 token used = 100 ns) -> global prune frees room!
+    assert (slim.allow_str("k3", 100)?)
+    assert slim.len() == 1
+    assert slim.remove_str("k3")
+    assert slim.len() == 0
+
+    // Custom key type via shard_for.
+    let clim: ShardedKeyedLimiter<TenantRoute> = must_sharded<TenantRoute>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 2,
+        shards: 4,
+    })
+    let k: TenantRoute = TenantRoute { tenant: 7, route: 3 }
+    let ok1: bool = std.sync.Mutex.with<Shard<TenantRoute>, bool>(
+        clim.shard_for(k),
+        |mut sh: Shard<TenantRoute>| -> bool { sh.allow(k, 0) ?? false },
+    )
+    let ok2: bool = std.sync.Mutex.with<Shard<TenantRoute>, bool>(
+        clim.shard_for(k),
+        |mut sh: Shard<TenantRoute>| -> bool { sh.allow(k, 0) ?? false },
+    )
+    let ok3: bool = std.sync.Mutex.with<Shard<TenantRoute>, bool>(
+        clim.shard_for(k),
+        |mut sh: Shard<TenantRoute>| -> bool { sh.allow(k, 0) ?? false },
+    )
+    assert ok1 && ok2 && !ok3
+    clim.release()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_sharded_u64_hit_zero_alloc(lim: ShardedKeyedLimiter<u64>) -> u64 {
+    let ok_n: u64 = 0
+    for i: u64 in 0..500 {
+        let k: u64 = i % 16
+        if (lim.allow_u64(k, i * 10) ?? false) {
+            ok_n += 1
+        }
+    }
+    ok_n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_sharded_str_hit_zero_alloc(lim: ShardedKeyedLimiter<str>, keys: Vec<str>) -> u64 {
+    let ok_n: u64 = 0
+    for i: u64 in 0..500 {
+        let k: str = keys[i % 16]
+        if (lim.allow_str(k, i * 10) ?? false) {
+            ok_n += 1
+        }
+    }
+    ok_n
+}
+
+test "ShardedKeyedLimiter performs zero heap allocations on u64 and short str hits" {
+    let ulim: ShardedKeyedLimiter<u64> = must_sharded<u64>(KeyedConfig {
+        rate: keyed_must_every(20),
+        burst: 4,
+        shards: 8,
+    })
+    defer ulim.release()
+    for k: u64 in 0..16 {
+        let _ = ulim.allow_u64(k, 0)?
+    }
+    assert run_sharded_u64_hit_zero_alloc(ulim) > 0
+
+    let slim: ShardedKeyedLimiter<str> = must_sharded<str>(KeyedConfig {
+        rate: keyed_must_every(20),
+        burst: 4,
+        shards: 8,
+    })
+    defer slim.release()
+    let keys: Vec<str> = Vec.with_capacity<str>(16)
+    for k: u64 in 0..16 {
+        keys.push("user-00${k}")
+        let _ = slim.allow_str(keys[k], 0)?
+    }
+    assert run_sharded_str_hit_zero_alloc(slim, keys) > 0
+}
+
+test "ShardedKeyedLimiter preserves exact semantics across fast-table edge cases and migrations" {
+    // 1 shard so all keys exercise linear probing, backward-shift deletion, and overflow spill.
+    let ulim: ShardedKeyedLimiter<u64> = must_sharded<u64>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 3,
+        shards: 1,
+    })
+    defer ulim.release()
+
+    // Insert 40 keys (> 24 fast slots on 1 shard -> exercises both fast table and overflow spill),
+    // plus sentinel std.u64.MAX key!
+    for k: u64 in 0..40 {
+        assert (ulim.allow_u64(k, 0)?)
+        assert (ulim.allow_u64(k, 0)?)
+        assert ulim.available_tokens_u64(k, 0) == 1
+    }
+    assert (ulim.allow_u64(std.u64.MAX, 0)?)
+    assert ulim.available_tokens_u64(std.u64.MAX, 0) == 2
+    assert ulim.len() == 41
+
+    // Delete every even key (exercises Knuth Algorithm R backward-shift chains across fast table
+    // and overflow removal), then verify every odd key retains exact remaining tokens!
+    for k: u64 in 0..40 {
+        if k % 2 == 0 {
+            assert ulim.remove_u64(k)
+            assert !ulim.remove_u64(k)
+        }
+    }
+    assert ulim.len() == 21
+    for k: u64 in 0..40 {
+        if k % 2 == 1 {
+            assert ulim.available_tokens_u64(k, 0) == 1
+            assert (ulim.allow_u64(k, 0)?)
+            assert !(ulim.allow_u64(k, 0)?)
+        } else {
+            assert ulim.available_tokens_u64(k, 0) == 3
+        }
+    }
+
+    // Horizon migration: key 1 (in fast table) jumps to std.u64.MAX cleanly without losing state.
+    assert (ulim.allow_u64(1, std.u64.MAX)?)
+    assert (ulim.allow_u64(1, std.u64.MAX)?)
+    assert (ulim.allow_u64(1, std.u64.MAX)?)
+    assert !(ulim.allow_u64(1, std.u64.MAX)?)
+
+    // Reserve + cancel migration: key 3 (in fast table, 0 tokens left at t=0) reserves at t=0,
+    // migrates cleanly to overflow, and cancels restoring exact tokens.
+    match (ulim.reserve_u64(3, 0, 100)?) {
+        .Reserved(res) => {
+            assert res.wait_ns == 100 && res.ready_at_ns == 100
+            ulim.cancel_u64(3, 0, res)
+            assert ulim.available_tokens_u64(3, 100) == 1
+        },
+        _ => assert false,
+    }
+
+    ulim.clear()
+    assert ulim.len() == 0
+
+    // String length boundaries: 0, 1, 2, 3, 4, 7, 8, 15, 16, 23 (fast) and 24, 48 (overflow).
+    let slim: ShardedKeyedLimiter<str> = must_sharded<str>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 2,
+        shards: 1,
+    })
+    defer slim.release()
+    let samples: Vec<str> = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "abcdefg",
+        "abcdefgh",
+        "123456789012345",
+        "1234567890123456",
+        "12345678901234567890123",
+        "123456789012345678901234",
+        "tenant:550e8400-e29b-41d4-a716-446655440000-extra",
+    ]
+    for s in samples {
+        assert (slim.allow_str(s, 0)?)
+        assert slim.available_tokens_str(s, 0) == 1
+    }
+    assert slim.len() == samples.len()
+    // Ensure distinct short strings never alias each other.
+    for s in samples {
+        assert (slim.allow_str(s, 0)?)
+        assert !(slim.allow_str(s, 0)?)
+    }
+    // Remove a short key and a long key, then retain_recent after refill.
+    assert slim.remove_str("abcdefgh")
+    assert slim.remove_str("123456789012345678901234")
+    assert slim.len() == samples.len() - 2
+    assert slim.retain_recent_str(500) == samples.len() - 2
+    assert slim.len() == 0
+}
+
+priv fn sharded_reader_stress_worker(lim: ShardedKeyedLimiter<u64>, tid: u64) -> u64 {
+    let ok_n: u64 = 0
+    for i: u64 in 0..400 {
+        let k: u64 = (tid * 17 + i) % 64
+        let t: u64 = i * 50
+        if (lim.allow_u64(k, t) ?? false) {
+            ok_n += 1
+        }
+    }
+    ok_n
+}
+
+priv fn sharded_pruner_stress_worker(lim: ShardedKeyedLimiter<u64>) -> u64 {
+    let pruned: u64 = 0
+    for i: u64 in 0..40 {
+        pruned += lim.retain_recent_u64(i * 500)
+        let _ = lim.remove_u64(i % 16)
+    }
+    pruned
+}
+
+test "ShardedKeyedLimiter handles concurrent fast-path readers with quiescing pruner and remover" {
+    let lim: ShardedKeyedLimiter<u64> = must_sharded<u64>(KeyedConfig {
+        rate: keyed_must_every(100),
+        burst: 4,
+        shards: 8,
+    })
+    defer lim.release()
+
+    let (ok_total, _pruned): (u64, u64) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { sharded_reader_stress_worker(lim, 0) }
+            let f2 = fork { sharded_reader_stress_worker(lim, 1) }
+            let f3 = fork { sharded_reader_stress_worker(lim, 2) }
+            let f4 = fork { sharded_pruner_stress_worker(lim) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            (r1 + r2 + r3, r4)
+        }
+    }
+    assert ok_total > 0
+    let _ = lim.retain_recent_u64(1_000_000)
+    assert lim.len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_sharded_uuid_str_hit_zero_alloc(lim: ShardedKeyedLimiter<str>, keys: Vec<str>) -> u64 {
+    let ok_n: u64 = 0
+    for i: u64 in 0..400 {
+        let k: str = keys[i % 8]
+        if (lim.allow_str(k, i * 10) ?? false) {
+            ok_n += 1
+        }
+    }
+    ok_n
+}
+
+test "ShardedKeyedLimiter handles 24..=55 B inline strings zero-alloc and >55 B overflow without aliasing" {
+    let slim: ShardedKeyedLimiter<str> = must_sharded<str>(KeyedConfig {
+        rate: keyed_must_every(20),
+        burst: 3,
+        shards: 1,
+    })
+    defer slim.release()
+
+    // Cover every 8-byte word boundary up to 55 B (inline fast table) plus 56 B & 80 B (overflow),
+    // and strings differing only in their final byte!
+    let samples: Vec<str> = [
+        "123456789012345678901234",
+        "123456789012345678901235",
+        "1234567890123456789012345678901",
+        "12345678901234567890123456789012",
+        "tenant:550e8400-e29b-41d4-a716-44665544-u-0001",
+        "tenant:550e8400-e29b-41d4-a716-44665544-u-0002",
+        "1234567890123456789012345678901234567890123456789012345",
+        "12345678901234567890123456789012345678901234567890123456",
+        "very-long-key-exceeding-55-bytes-0123456789abcdef0123456789abcdef-tail-A",
+        "very-long-key-exceeding-55-bytes-0123456789abcdef0123456789abcdef-tail-B",
+    ]
+    for s in samples {
+        assert (slim.allow_str(s, 0)?)
+        assert slim.available_tokens_str(s, 0) == 2
+    }
+    assert slim.len() == samples.len()
+
+    // Invalid oversized reserve must NOT demote an inline fast-table key or change len.
+    assert (slim.reserve_str_n(samples[4], 0, 99, 100)?) == .ExceedsBurst
+    assert slim.len() == samples.len()
+
+    // Inline 46-byte UUID keys execute zero heap allocations on hit.
+    let uuid_keys: Vec<str> = Vec.with_capacity<str>(8)
+    for k: u64 in 0..8 {
+        let s: str = "tenant:550e8400-e29b-41d4-a716-44665544-z-000${k}"
+        uuid_keys.push(s)
+        let _ = slim.allow_str(uuid_keys[k], 1000)?
+    }
+    assert run_sharded_uuid_str_hit_zero_alloc(slim, uuid_keys) > 0
+
+    // Delete from middle of 1-shard 8-word fast table + overflow, then prune remaining.
+    assert slim.remove_str(samples[0])
+    assert slim.remove_str(samples[4])
+    assert slim.remove_str(samples[8])
+    assert !slim.remove_str(samples[4])
+    assert slim.available_tokens_str(samples[1], 0) == 2
+    assert slim.available_tokens_str(samples[5], 0) == 2
+    assert slim.available_tokens_str(samples[9], 0) == 2
+    let _ = slim.retain_recent_str(1_000_000)
+    assert slim.len() == 0
+}
+
+test "ShardedKeyedLimiter oversized reserve does not demote fast u64 key and clear tracks max_keys" {
+    let lim: ShardedKeyedLimiter<u64> = must_sharded<u64>(KeyedConfig {
+        rate: keyed_must_every(20),
+        burst: 4,
+        max_keys: 4,
+        shards: 4,
+    })
+    defer lim.release()
+    assert (lim.allow_u64(7, 0)?)
+    assert (lim.reserve_u64_n(7, 0, 9, 100)?) == .ExceedsBurst
+    assert lim.available_tokens_u64(7, 0) == 3
+    assert (lim.allow_u64(8, 0)?)
+    assert (lim.allow_u64(9, 0)?)
+    assert (lim.allow_u64(10, 0)?)
+    assert (try lim.allow_u64(11, 0)) == .Err(.KeyLimitReached)
+    lim.clear()
+    assert lim.len() == 0
+    assert (lim.allow_u64(11, 0)?)
+    assert lim.len() == 1
+}
+
+@derive(Copy)
+priv struct GuardedKey {
+    priv id: u64,
+    priv allow_hash: bool,
+}
+
+impl std.Eq for GuardedKey { fn eq(a: Self, b: Self) -> bool { a.id == b.id } }
+impl std.Hash for GuardedKey { fn hash(k: Self) -> u64 { assert k.allow_hash; k.id.hash() } }
+
+test "KeyedLimiter rejects over-burst requests before hashing the key" {
+    let seed: GuardedKey = GuardedKey { id: 1, allow_hash: true }
+    let hit: GuardedKey = GuardedKey { id: 1, allow_hash: false }
+    let miss: GuardedKey = GuardedKey { id: 2, allow_hash: false }
+
+    let lim = must_keyed<GuardedKey>(KeyedConfig { rate: keyed_must_every(100), burst: 2 })
+    assert (lim.allow(seed, 0)?)
+    assert (lim.check_n(hit, 0, 3)?) == .ExceedsBurst
+    assert (lim.check_n(miss, 0, 3)?) == .ExceedsBurst
+    assert (lim.reserve_n(hit, 0, 3, 1_000)?) == .ExceedsBurst
+    assert (lim.reserve_n(miss, 0, 3, 0)?) == .ExceedsBurst
+    assert lim.len() == 1
+
+    // Seed an entry directly so Map.index_of_opt would hash even when burst == 0.
+    let zero = must_keyed<GuardedKey>(KeyedConfig { rate: Rate.zero(), burst: 0 })
+    let _ = zero.entries.put(seed, bucket_state_new())
+    assert !(zero.allow(hit, 0)?)
+    assert (zero.check_n(hit, 0, 1)?) == .ExceedsBurst
+    assert (zero.reserve_n(hit, 0, 1, 0)?) == .ExceedsBurst
+    assert (zero.check_n(hit, 0, 0)?) == .Allowed
+    assert (zero.reserve_n(hit, 0, 0, 0)?).is_reserved()
+
+    let unlim = must_keyed<GuardedKey>(KeyedConfig { rate: Rate.unlimited(), burst: 0 })
+    assert (unlim.allow(hit, 0)?)
+    assert (unlim.check_n(hit, 0, 5)?) == .Allowed
+    assert (unlim.reserve_n(hit, 0, 5, 0)?).is_reserved()
+}

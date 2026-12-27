@@ -1,0 +1,621 @@
+/// Path assignment (`=`, `|=`, `op=`), `Fold`, owned writers, and `del` for `paths.blood`.
+namespace bjq;
+
+/// `=`, `|=` and `op=`: every value the right side makes updates every path the left side names.
+/// `|=` keeps the first value of each update and deletes a path whose update is empty; the rest
+/// set all paths of one result at once, so `(.a,.b) += 1` bumps both.
+priv fn eval_assign_into(
+    mut ast: Ast,
+    path: NodeId,
+    op: AssignOp,
+    rhs: NodeId,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if op is AssignOp.Update {
+        let prefix: Vec<PathStep> = Vec.new()
+        let paths: Vec<Path> = Vec.new()
+        paths_into(mut ast, path, input, mut prefix, mut paths)?
+        // Writes happen in the order the paths were written, each reading the value the one
+        // before it left (`(.a, .a.b) |= null` nests); a path whose update is `empty` is
+        // removed only at the end, from the end of each array, so it cannot renumber a path
+        // that another update still names (`[1,2,3] | (.[0],.[1]) |= empty` is `[3]`).
+        let base: Value = clone_value(input)
+        let dels: Vec<Path> = Vec.new()
+        let k: u64 = 0u64
+        while k < paths.len() {
+            let cur: Value = path_value(base, paths[k].steps.view_of(), 0u64)?
+            let updates: buf<Value> = std.buf.new<Value>()
+            eval_limited_buf(mut ast, rhs, cur, .Some(1), mut updates)?
+            if updates.len() == 0u64 {
+                dels.push(Path { steps: paths[k].steps.clone() })
+            } else {
+                base = path_set(base, paths[k].steps.view_of(), 0u64, clone_value(updates.get(0u64)))?
+            }
+            k = k + 1u64
+        }
+        base = delete_paths(move base, move dels)?
+        observe_value_depth(mut ast, base)
+        out.push(move base)
+        return
+    }
+    // `=` and `op=` read their right side before naming a path, so `5 | .a = empty` makes no
+    // output at all instead of failing to index 5 (jq 1.7). `|=` must read the path first: its
+    // right side runs on each old value.
+    let values: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut values) }
+    let held = eval_held(mut ast, rhs, input, mut values)
+    defer { drop_held_fault(mut held) }
+    for i in 0..values.len() {
+        let built = assign_value(mut ast, path, op, input, values.get(i))?
+        observe_value_depth(mut ast, built)
+        out.push(move built)
+    }
+    raise_held(mut ast, mut held)?
+}
+
+/// One assignment result. The paths are a filter too: evaluate it once for
+/// each right-hand value and against the original input each time.
+priv fn assign_value(
+    mut ast: Ast, path: NodeId, op: AssignOp, input: Value, rv: Value,
+) -> Value needs { QueryHost } fails { Fault } {
+    let prefix: Vec<PathStep> = []
+    let paths: Vec<Path> = []
+    paths_into(mut ast, path, input, mut prefix, mut paths)?
+    let binop = assign_binop(op)
+    let base: Value = clone_value(input)
+    let k: u64 = 0u64
+    while k < paths.len() {
+        base = if op is AssignOp.Set {
+            set_one(base, paths[k].steps.view_of(), rv)?
+        } else if op is AssignOp.Alt {
+            let cur: Value = path_value(base, paths[k].steps.view_of(), 0u64)?
+            if truthy(cur) { base } else { set_one(base, paths[k].steps.view_of(), rv)? }
+        } else {
+            let cur: Value = path_value(base, paths[k].steps.view_of(), 0u64)?
+            let nv: Value = binary(binop, cur, rv)?
+            path_set(base, paths[k].steps.view_of(), 0u64, nv)?
+        }
+        k = k + 1u64
+    }
+    base
+}
+
+/// `base` with the path set to `rv`, which every path of one result shares.
+priv fn set_one(move base: Value, steps: [PathStep], rv: Value) -> Value fails { Fault } {
+    path_set(base, steps, 0u64, clone_value(rv))?
+}
+
+/// The carried state of one active `reduce` or `foreach` fold.
+/// Sitting in a one-slot buffer lets each iteration move the owned `Value` out into the update
+/// and move the resulting `Value` back (`Value.Object(JsonObj)` carries its own `buf<u32>` hash
+/// index and moves in O(1) with zero buffer retains).
+pub struct Fold {
+    steps: u64 = 0,
+    acc_ub: u64 = FAST_WALK_DEPTH,
+    value: buf<Value>,
+    scratch: buf<Value>,
+}
+
+/// The initial accumulator is a separate owned root. Its bound must include
+/// the document's existing depth before a fold starts adding containers.
+pub fn Fold.new(move init: Value) -> Fold fails { Fault } {
+    let (value, depth) = check_owned_depth_measured(move init, MAX_TREE_DEPTH)?
+    Fold {
+        acc_ub: depth,
+        value: std.buf.one(move value),
+        scratch: std.buf.new<Value>(),
+    }
+}
+
+pub fn Fold.take_value(mut f: Fold) -> Value { std.buf.pop(mut f.value) }
+
+pub fn Fold.take_scratch(mut f: Fold) -> buf<Value> {
+    let s = move f.scratch
+    f.scratch = std.buf.new<Value>()
+    move s
+}
+
+pub fn Fold.put_scratch(mut f: Fold, move s: buf<Value>) {
+    f.scratch = move s
+}
+
+pub fn Fold.drain_iter(mut f: Fold) {
+    while f.value.len() > 0 { drop_value_iter(std.buf.pop(mut f.value)) }
+    while f.scratch.len() > 0 { drop_value_iter(std.buf.pop(mut f.scratch)) }
+}
+
+pub fn Fold.put_value(mut f: Fold, move v: Value) {
+    f.steps += 1
+    std.buf.push(mut f.value, move v)
+}
+
+pub fn Fold.set_value(mut f: Fold, move v: Value) {
+    while f.value.len() > 0 { drop_value_iter(std.buf.pop(mut f.value)) }
+    f.steps += 1
+    std.buf.push(mut f.value, move v)
+}
+
+/// Fast root-member writer moving an owned key name directly into the object on insertion.
+/// Fast 2-level `.outer[key] op= rhs` writer when both levels are objects, avoiding per-step
+/// `OwnedPlan` and `WriteFrame` allocations on hot nested dictionary folds.
+priv fn write_owned_nested_key_owned(
+    mut ast: Ast,
+    outer_name: str,
+    move key_str: str,
+    op: AssignOp,
+    rhs: NodeId,
+    move rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let outer_acc = take_object_accum(move v)
+    let outer_pos = outer_acc.find_pos(outer_name)
+    let inner_v = match outer_pos {
+        .Some(p) => take_slot(mut outer_acc.values, p),
+        .None => Value.Null,
+    }
+    let had_inner_obj = inner_v is .Object
+    let inner_acc = take_object_accum(move inner_v)
+    let inner_pos = inner_acc.find_pos(key_str)
+    let current = match inner_pos {
+        .Some(ip) => take_slot(mut inner_acc.values, ip),
+        .None => Value.Null,
+    }
+    let replacement = try {
+        updated_one_owned_rv(mut ast, op, rhs, move rv, move current, 2)?
+    } catch {
+        err => {
+            drop_value_iter(inner_acc.into_value())
+            drop_value_iter(outer_acc.into_value())
+            fail err
+        },
+    }
+    match move replacement {
+        .Some(checked) => {
+            match inner_pos {
+                .Some(ip) => put_slot(mut inner_acc.values, ip, move checked),
+                .None => inner_acc.push_unique_owned(move key_str, move checked),
+            }
+            let built_inner = inner_acc.into_value()
+            match outer_pos {
+                .Some(op_idx) => put_slot(mut outer_acc.values, op_idx, move built_inner),
+                .None => outer_acc.push_unique_owned(outer_name.clone(), move built_inner),
+            }
+        },
+        .None => {
+            if inner_pos is .Some(ip) {
+                close_gap(mut inner_acc.values, ip)
+                let ks = move inner_acc.keys
+                inner_acc.keys = without_name(move ks, ip)
+                inner_acc.rebuild_index()
+            }
+            if outer_pos is .Some(op_idx) {
+                if had_inner_obj {
+                    put_slot(mut outer_acc.values, op_idx, inner_acc.into_value())
+                } else {
+                    drop_value_iter(inner_acc.into_value())
+                    put_slot(mut outer_acc.values, op_idx, Value.Null)
+                }
+            } else {
+                drop_value_iter(inner_acc.into_value())
+            }
+        },
+    }
+    if 2 > ast.max_depth_ub { ast.max_depth_ub = 2 }
+    out.push(outer_acc.into_value())
+}
+
+priv fn write_owned_root_key_owned(
+    mut ast: Ast,
+    move name: str,
+    op: AssignOp,
+    rhs: NodeId,
+    move rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let acc = take_object_accum(move v)
+    let pos = acc.find_pos(name)
+    let current = match pos {
+        .Some(p) => take_slot(mut acc.values, p),
+        .None => Value.Null,
+    }
+    let replacement = try {
+        updated_one_owned_rv(mut ast, op, rhs, move rv, move current, 1)?
+    } catch {
+        err => {
+            drop_value_iter(acc.into_value())
+            fail err
+        },
+    }
+    match move replacement {
+        .Some(checked) => {
+            match pos {
+                .Some(p) => put_slot(mut acc.values, p, move checked),
+                .None => acc.push_unique_owned(move name, move checked),
+            }
+        },
+        .None => if pos is .Some(p) {
+            close_gap(mut acc.values, p)
+            let ks = move acc.keys
+            acc.keys = without_name(move ks, p)
+            acc.rebuild_index()
+        },
+    }
+    if 1 > ast.max_depth_ub { ast.max_depth_ub = 1 }
+    out.push(acc.into_value())
+}
+
+/// Fast root-member writer avoiding `WriteFrame` allocation when updating a single top-level key.
+priv fn write_owned_root_key(
+    mut ast: Ast,
+    name: str,
+    op: AssignOp,
+    rhs: NodeId,
+    move rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    write_owned_root_key_owned(mut ast, name.clone(), op, rhs, move rv, move v, mut out)?
+}
+
+priv fn drop_write_frames_iter(mut frames: buf<WriteFrame>) {
+    while frames.len() > 0 {
+        let f = frames.pop()
+        match move f {
+            .Member(mf) => drop_value_iter(mf.acc.into_value()),
+            .Element(ef) => drop_value_iter(list_of(move ef.items)),
+            .Slice(sf) => drop_value_iter(list_of(move sf.items)),
+        }
+    }
+}
+
+priv fn write_owned_slot(
+    mut ast: Ast,
+    steps: [PathStep],
+    iterate: bool,
+    op: AssignOp,
+    rhs: NodeId,
+    move rv: Value,
+    move v: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if !iterate && steps.len == 1 && v is .Object && steps[0] is .Key { name } {
+        write_owned_root_key(mut ast, name, op, rhs, move rv, move v, mut out)?
+        return
+    }
+    let frames = std.buf.new<WriteFrame>()
+    defer { drop_write_frames_iter(mut frames) }
+    let current = try { take_path(move v, steps, mut frames, .Replace)? } catch {
+        err => { drop_value_iter(move rv); fail err },
+    }
+    let eff_steps = if iterate { steps.len() } else { effective_path_depth(steps) }
+    let checked: Option<Value> = if iterate {
+        try { fail_iterate(current)? } catch {
+            err => { drop_value_iter(move current); drop_value_iter(move rv); fail err },
+        }
+        let made = std.buf.new<Value>()
+        try { update_all_owned(mut ast, op, rhs, rv, move current, mut made)? } catch {
+            err => { drop_value_iter(move rv); drain_buf_iter(mut made); fail err },
+        }
+        drop_value_iter(move rv)
+        .Some(graft_depth_guard(mut ast, made.pop(), eff_steps)?)
+    } else {
+        updated_one_owned_rv(mut ast, op, rhs, move rv, move current, eff_steps)?
+    }
+    let rebuilt = restore_path(steps, mut frames, move checked)?
+    if eff_steps > ast.max_depth_ub { ast.max_depth_ub = eff_steps }
+    out.push(move rebuilt)
+}
+
+/// Applies pre-enumerated `paths` (count > 1) directly onto owned `base` without re-evaluating
+/// `paths_into` or cloning `base` up front.
+priv fn apply_multi_paths_owned(
+    mut ast: Ast,
+    move paths: Vec<Path>,
+    op: AssignOp,
+    rhs: NodeId,
+    rv: Value,
+    move base_in: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let ps = move paths
+    let base: Value = move base_in
+    if op is AssignOp.Update {
+        let dels: Vec<Path> = Vec.new()
+        let k: u64 = 0u64
+        while k < ps.len() {
+            let cur: Value = path_value(base, ps[k].steps.view_of(), 0u64)?
+            let updates: buf<Value> = std.buf.new<Value>()
+            eval_limited_buf(mut ast, rhs, cur, .Some(1), mut updates)?
+            if updates.len() == 0u64 {
+                dels.push(Path { steps: ps[k].steps.clone() })
+            } else {
+                base = path_set(move base, ps[k].steps.view_of(), 0u64, updates.pop())?
+            }
+            k = k + 1u64
+        }
+        base = delete_paths(move base, move dels)?
+        observe_value_depth(mut ast, base)
+        out.push(move base)
+        return
+    }
+    let binop = assign_binop(op)
+    let k: u64 = 0u64
+    while k < ps.len() {
+        base = if op is AssignOp.Set {
+            set_one(move base, ps[k].steps.view_of(), rv)?
+        } else if op is AssignOp.Alt {
+            let cur: Value = path_value(base, ps[k].steps.view_of(), 0u64)?
+            if truthy(cur) { move base } else { set_one(move base, ps[k].steps.view_of(), rv)? }
+        } else {
+            let cur: Value = path_value(base, ps[k].steps.view_of(), 0u64)?
+            let nv: Value = binary(binop, cur, rv)?
+            path_set(move base, ps[k].steps.view_of(), 0u64, move nv)?
+        }
+        k = k + 1u64
+    }
+    observe_value_depth(mut ast, base)
+    out.push(move base)
+}
+
+/// `=`, `|=` and `op=` on an owned `Value`: every object inside `input` carries its own
+/// `buf<u32>` hash index, so root, nested, static, dynamic, and user-defined path updates
+/// all mutate `input` in place with O(1) member lookups and zero document clones.
+priv fn try_eval_key_str(ast: Ast, key: NodeId) -> Option<str> {
+    match ast.nodes[key.raw] {
+        Node.Literal { value: .Str { value: s } } => .Some(s.clone()),
+        Node.Var { index } => match ast.vars[index].value {
+            .Str { value: s } => .Some(s.clone()),
+            _ => .None,
+        },
+        Node.EnvVar { .. } | Node.CallParam { .. } => {
+            if resolve_env_var_ref(ast, key) is .Some(loc) {
+                let (fr, slot) = loc
+                if ast.frames[fr].vars[slot] is .Str { value: s } { return .Some(s.clone()) }
+            }
+            .None
+        },
+        Node.Binary { op: BinOp.Add, left, right } => {
+            if ast.nodes[left.raw] is Node.Literal { value: .Str { value: prefix_s } }
+                && ast.nodes[right.raw] is Node.Pipe { left: inner_l, right: inner_r }
+                && ast.nodes[inner_r.raw] is Node.Call { op: .Tostring, arg: .None }
+            {
+                let .Some(loc) = resolve_env_var_ref(ast, inner_l) else { return .None }
+                let (fr, slot) = loc
+                return .Some(format_prefixed_value_str(prefix_s, ast.frames[fr].vars[slot]))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn read_direct(ast: Ast, rhs: NodeId) -> Value fails { Fault } {
+    match ast.nodes[rhs.raw] {
+        Node.Literal { value } => clone_value(value),
+        Node.Var { index } => clone_value(ast.vars[index].value),
+        Node.EnvVar { levels, slot } => {
+            let fr = frame_at(ast, levels)
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            clone_value(ast.frames[fr].vars[slot])
+        },
+        _ => fail runtime("internal: expected a literal or variable"),
+    }
+}
+
+priv fn take_direct_or_rv(ast: Ast, rhs: NodeId, mut rv: buf<Value>) -> Value fails { Fault } {
+    if ast.nodes[rhs.raw] is .Literal | .Var | .EnvVar { read_direct(ast, rhs)? } else { rv.pop() }
+}
+
+priv fn eval_assign_owned_into(
+    mut ast: Ast,
+    path: NodeId,
+    op: AssignOp,
+    rhs: NodeId,
+    move input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let rv: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut rv) }
+    let literal_rhs: bool = match ast.nodes[rhs.raw] {
+        Node.Literal { .. } | Node.Var { .. } | Node.EnvVar { .. } => !(op is AssignOp.Update),
+        _ => false,
+    }
+    if !(op is AssignOp.Update) && !literal_rhs {
+        let held = eval_held(mut ast, rhs, input, mut rv)
+        defer { drop_held_fault(mut held) }
+        if rv.len() == 0u64 {
+            drop_value_iter(move input)
+            raise_held(mut ast, mut held)?
+            return
+        }
+        if rv.len() > 1 || held is .Some(_) {
+            for i in 0..rv.len() {
+                let built = assign_value(mut ast, path, op, input, rv.get(i))?
+                observe_value_depth(mut ast, built)
+                out.push(move built)
+            }
+            drop_value_iter(move input)
+            raise_held(mut ast, mut held)?
+            return
+        }
+    }
+    if owned_plan_of(ast, path) is .Some(owned) {
+        let steps = owned.steps.view_of()
+        let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+        write_owned_slot(mut ast, steps, owned.iterate, op, rhs, move rhs_v, move input, mut out)?
+        return
+    }
+    if ast.nodes[path.raw] is Node.DynIndex { target, key, optional: false } && !multiple(ast.flow, key) {
+        if ast.nodes[target.raw] is Node.Identity {
+            if input is .Object {
+                if try_eval_key_str(ast, key) is .Some(key_str) {
+                    let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                    write_owned_root_key_owned(mut ast, move key_str, op, rhs, move rhs_v, move input, mut out)?
+                    return
+                }
+            }
+            let keys = std.buf.new<Value>()
+            try {
+                if input is .Number | .Bool {
+                    eval_limited_buf(mut ast, key, input, .Some(1), mut keys)?
+                } else {
+                    eval_into(mut ast, key, input, mut keys)?
+                }
+            } catch {
+                err => { drop_value_iter(move input); fail err },
+            }
+            if keys.len() == 0 {
+                out.push(move input)
+                return
+            }
+            if keys.len() == 1 {
+                let k0 = keys.pop()
+                if input is .Object && k0 is .Str { .. } {
+                    let key_str = match move k0 { .Str { value } => move value, _ => "" }
+                    let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                    write_owned_root_key_owned(mut ast, move key_str, op, rhs, move rhs_v, move input, mut out)?
+                    return
+                }
+                let one_step: [PathStep; 1] = [dynamic_step(k0)]
+                let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                write_owned_slot(mut ast, one_step[0..1], false, op, rhs, move rhs_v, move input, mut out)?
+                return
+            }
+            let paths: Vec<Path> = []
+            let p: Vec<PathStep> = []
+            for ki in 0..keys.len() {
+                let step = dynamic_step(keys.get(ki))
+                try { project_rev_borrowed(input, mut p, step, mut paths)? } catch {
+                    err => { drop_value_iter(move input); fail err },
+                }
+            }
+            if op is .Update {
+                apply_multi_paths_owned(mut ast, move paths, op, rhs, Value.Null, move input, mut out)?
+            } else {
+                let rhs_v = try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } }
+                defer { drop_value_iter(move rhs_v) }
+                apply_multi_paths_owned(mut ast, move paths, op, rhs, rhs_v, move input, mut out)?
+            }
+            return
+        }
+        if ast.nodes[target.raw] is Node.Field { name: outer_name, optional: false } {
+            let can_fast_2: bool = match input {
+                .Object(obj) => match json_obj_find_idx(obj, outer_name) {
+                    .Some(p) => obj.values.get(p) is .Object | .Null,
+                    .None => true,
+                },
+                _ => false,
+            }
+            if can_fast_2 {
+                if try_eval_key_str(ast, key) is .Some(key_str) {
+                    let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                    write_owned_nested_key_owned(mut ast, outer_name, move key_str, op, rhs, move rhs_v, move input, mut out)?
+                    return
+                }
+                let keys = std.buf.new<Value>()
+                try { eval_into(mut ast, key, input, mut keys)? } catch {
+                    err => { drop_value_iter(move input); fail err },
+                }
+                if keys.len() == 0 {
+                    out.push(move input)
+                    return
+                }
+                if keys.len() == 1 && keys.get(0) is .Str { .. } {
+                    let k0 = keys.pop()
+                    let key_str = match move k0 { .Str { value } => move value, _ => "" }
+                    let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                    write_owned_nested_key_owned(mut ast, outer_name, move key_str, op, rhs, move rhs_v, move input, mut out)?
+                    return
+                }
+                // Fall back for multi-key or non-string dynamic key on `.outer[key]`:
+                if keys.len() == 1 {
+                    let steps_arr: [PathStep; 2] = [.Key { name: outer_name.clone() }, dynamic_step(keys.pop())]
+                    let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                    write_owned_slot(mut ast, steps_arr[0..2], false, op, rhs, move rhs_v, move input, mut out)?
+                    return
+                }
+                drain_buf_iter(mut keys)
+            }
+        }
+        if owned_plan_of(ast, target) is .Some(prefix_plan) && !prefix_plan.iterate {
+            let keys = std.buf.new<Value>()
+            try { eval_into(mut ast, key, input, mut keys)? } catch {
+                err => { drop_value_iter(move input); fail err },
+            }
+            if keys.len() == 0 {
+                out.push(move input)
+                return
+            }
+            if keys.len() == 1 {
+                let full_steps = move prefix_plan.steps
+                full_steps.push(dynamic_step(keys.pop()))
+                let steps_view = full_steps.view_of()
+                let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+                write_owned_slot(mut ast, steps_view, false, op, rhs, move rhs_v, move input, mut out)?
+                return
+            }
+            let base_steps = prefix_plan.steps.view_of()
+            let paths: Vec<Path> = []
+            let p = prefix_plan.steps.clone()
+            for ki in 0..keys.len() {
+                let step = dynamic_step(keys.get(ki))
+                try { walk_base_and_project_borrowed(input, base_steps, 0, mut p, step, mut paths)? } catch {
+                    err => { drop_value_iter(move input); fail err },
+                }
+            }
+            if op is .Update {
+                apply_multi_paths_owned(mut ast, move paths, op, rhs, Value.Null, move input, mut out)?
+            } else {
+                let rhs_v = try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } }
+                defer { drop_value_iter(move rhs_v) }
+                apply_multi_paths_owned(mut ast, move paths, op, rhs, rhs_v, move input, mut out)?
+            }
+            return
+        }
+    }
+    let prefix: Vec<PathStep> = []
+    let paths: Vec<Path> = []
+    try { paths_into(mut ast, path, input, mut prefix, mut paths)? } catch {
+        err => {
+            drop_value_iter(move input)
+            fail err
+        },
+    }
+    if paths.len() == 0 {
+        out.push(move input)
+        return
+    }
+    if paths.len() == 1 {
+        let steps = paths[0].steps.view_of()
+        let rhs_v = if op is .Update { Value.Null } else { try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } } }
+        write_owned_slot(mut ast, steps, false, op, rhs, move rhs_v, move input, mut out)?
+        return
+    }
+    if op is .Update {
+        apply_multi_paths_owned(mut ast, move paths, op, rhs, Value.Null, move input, mut out)?
+    } else {
+        let rhs_v = try { take_direct_or_rv(ast, rhs, mut rv)? } catch { err => { drop_value_iter(move input); fail err } }
+        defer { drop_value_iter(move rhs_v) }
+        apply_multi_paths_owned(mut ast, move paths, op, rhs, rhs_v, move input, mut out)?
+    }
+}
+
+/// `del(PATH)`: `delpaths([path(PATH)])`, with [[delete_paths]] applying jq's order.
+priv fn eval_del_into(mut ast: Ast, path: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let paths: Vec<Path> = Vec.new()
+    let prefix: Vec<PathStep> = Vec.new()
+    paths_into(mut ast, path, input, mut prefix, mut paths)?
+    out.push(delete_paths(clone_value(input), move paths)?)
+}
+
+priv fn eval_del_owned_into(mut ast: Ast, path: NodeId, move input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let paths: Vec<Path> = Vec.new()
+    let prefix: Vec<PathStep> = Vec.new()
+    try { paths_into(mut ast, path, input, mut prefix, mut paths)? } catch {
+        err => { drop_value_iter(move input); fail err },
+    }
+    out.push(delete_paths(move input, move paths)?)
+}

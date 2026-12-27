@@ -1,0 +1,2898 @@
+/// Lazy Tree-sitter query execution engine (`QueryCursor`), embedded `TreeCursor` with
+/// inherited fields / aliases / supertypes, bounded `CapChunk` freelist pool, and zero-dep
+/// predicate evaluator with `TextMatcher` and `PropertyProvider` hooks.
+/// Pure Blood: `deps: []`, zero `unsafe`.
+namespace tree_sitter
+
+priv const QC_NONE: u32 = std.u32.MAX
+priv const QC_NONE_U64: u64 = std.u64.MAX
+priv const QC_POINT_MAX: Point = Point { row: std.u32.MAX, col: std.u32.MAX }
+priv const QC_MAX_STATES: u64 = 1_048_576
+
+priv const QC_RES_NAMED: u8 = 1
+priv const QC_RES_MISSING: u8 = 2
+priv const QC_RES_EXTRA: u8 = 4
+priv const QC_RES_ERROR: u8 = 8
+
+/// Resolved, copyable handle to one visible CST node occurrence (analogous to C `TSNode`).
+/// Valid while `tree` is not cleared or compacted (`parse_incremental_from` preserves frozen ids).
+@derive(Copy)
+pub struct QueryNode {
+    pub id: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_point: Point,
+    pub end_point: Point,
+    pub symbol: u16,
+    pub alias_symbol: u16,
+    pub flags: u16,
+    priv resolved_flags: u8,
+    priv _pad: u8,
+}
+
+/// Return whether `n` is a named visible node (after applying any parent-assigned alias).
+@inline(always)
+pub fn QueryNode.is_named(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_NAMED) != 0
+}
+
+/// Return whether `n` is a synthetic `MISSING` node.
+@inline(always)
+pub fn QueryNode.is_missing(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_MISSING) != 0
+}
+
+/// Return whether `n` is an extra node (such as whitespace or a comment).
+@inline(always)
+pub fn QueryNode.is_extra(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_EXTRA) != 0
+}
+
+/// Return whether `n` is an `ERROR` node.
+@inline(always)
+pub fn QueryNode.is_error(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_ERROR) != 0
+}
+
+/// Return `n.alias_symbol` when aliased, or `n.symbol` otherwise (matches `ts_node_symbol`
+/// prior to `public_symbol` canonicalization).
+@inline(always)
+pub fn QueryNode.kind_symbol(n: QueryNode) -> u16 {
+    if n.alias_symbol != 0 { n.alias_symbol } else { n.symbol }
+}
+
+/// One captured node within a `QueryMatch`.
+@derive(Copy)
+pub struct QueryCapture {
+    pub node: QueryNode,
+    pub capture: CaptureId,
+}
+
+/// One completed (or definite in-progress) match returned by `query_cursor_next_match` or
+/// wrapped inside `QueryCaptureHit`. Read its captures with `query_cursor_captures(c, m)`.
+@derive(Copy, Eq)
+pub struct QueryMatch {
+    pub id: u32,
+    pub pattern: PatternId,
+    priv cap_start: u32,
+    pub capture_count: u16,
+}
+
+/// One capture returned in document order by `query_cursor_next_capture`.
+@derive(Copy, Eq)
+pub struct QueryCaptureHit {
+    pub info: QueryMatch,
+    pub capture_index: u16,
+}
+
+/// Byte + point half-open range (`[start, end)`).
+@derive(Copy)
+priv struct QcRange {
+    priv start_byte: u32,
+    priv end_byte: u32,
+    priv start_point: Point,
+    priv end_point: Point,
+}
+
+/// One frame on the embedded `TreeCursor` stack (mirrors `TreeCursorEntry` in `tree_cursor.h`).
+@derive(Copy)
+priv struct QcCursorEntry {
+    priv node_id: u32,
+    priv child_index: u32,
+    priv sibling_count: u32,
+    priv structural_child_index: u32,
+    priv parent_children_start: u64,
+    priv parent_prod_id: u16,
+    priv alias_symbol: u16,
+    priv start_byte: u32,
+    priv start_point: Point,
+    priv is_visible: bool,
+    priv is_extra: bool,
+    priv _pad: u16,
+}
+
+@derive(Copy, Eq)
+priv enum QcStep {
+    None,
+    Hidden,
+    Visible,
+}
+
+/// Result of `qc_current_status` (mirrors `ts_tree_cursor_current_status`).
+@derive(Copy)
+priv struct QcStatus {
+    priv field_id: u16,
+    priv supertype_len: u8,
+    priv has_later_siblings: bool,
+    priv has_later_named_siblings: bool,
+    priv can_have_later_same_field: bool,
+    priv supertypes: [u16; 8],
+}
+
+/// Work item for iterative `!field` checks across hidden wrapper nodes.
+@derive(Copy)
+priv struct QcFieldWork {
+    priv node_id: u32,
+    priv inherited_field: u16,
+    priv _pad: u16,
+}
+
+/// Fixed 4-element chunk inside the capture list freelist pool (168 bytes; indexed in place).
+priv struct CapChunk {
+    priv items: [QueryCapture; 4],
+    priv len: u8,
+    priv _pad: u8,
+    priv _pad2: u16,
+    priv next: u32,
+}
+
+/// Header for one live capture list (indexed by `QueryState.capture_list_id`).
+/// `(read_chunk, read_base)` caches the chunk starting at 4-aligned index `read_base` for the
+/// monotonic `consumed_capture_count` cursor (`O(1)` sequential access; `read_chunk == QC_NONE`
+/// only when empty or when `read_base == len` at a chunk boundary). `gen` is bumped on every
+/// acquire and clear/release/steal so `QueryCursor`'s `out_captures` cache never sees stale data.
+@derive(Copy)
+priv struct CapList {
+    priv head: u32,
+    priv tail: u32,
+    priv len: u32,
+    priv read_chunk: u32,
+    priv read_base: u32,
+    priv gen: u64,
+}
+
+/// Reusable, `match_limit`-bounded pool of capture lists (mirrors `CaptureListPool`).
+priv struct CapPool {
+    priv chunks: Vec<CapChunk>,
+    priv chunk_free: u32,
+    priv lists: Vec<CapList>,
+    priv list_free: Vec<u32>,
+    priv live_lists: u32,
+    priv max_lists: u32,
+    priv next_list_gen: u64,
+}
+
+/// In-progress or finished NFA match state (mirrors `QueryState` in `query.c`).
+@derive(Copy)
+priv struct QueryState {
+    priv id: u32,
+    priv capture_list_id: u32,
+    priv heap_insert_order: u64,
+    priv start_depth: u32,
+    priv step_index: u32,
+    priv pattern_index: u16,
+    priv consumed_capture_count: u16,
+    priv flags: u8, // bit 0: seeking_immediate, bit 1: has_in_progress_alts, bit 2: dead, bit 3: needs_parent, bit 4: skipped_quantifier
+    priv _pad: u8,
+    priv _pad2: u16,
+}
+
+priv const QS_SEEKING_IMM: u8 = 1
+priv const QS_HAS_ALTS: u8 = 2
+priv const QS_DEAD: u8 = 4
+priv const QS_NEEDS_PARENT: u8 = 8
+priv const QS_SKIPPED_QUANT: u8 = 16
+
+/// Reusable stateful cursor executing compiled `Query` objects against `Tree`s.
+/// Holds no borrowed references; callers must pass the same `(q, tree, lang)` throughout an
+/// `exec`..exhaustion run without clearing or compacting `tree`.
+pub struct QueryCursor {
+    priv stack: Vec<QcCursorEntry>,
+    priv root_alias_symbol: u16,
+    priv states: Vec<QueryState>,
+    priv finished_states: Vec<QueryState>,
+    priv finished_heap_size: u32,
+    priv pool: CapPool,
+    priv out_captures: Vec<QueryCapture>,
+    priv out_list_id: u32,
+    priv out_list_gen: u64,
+    priv out_tail_chunk: u32,
+    priv out_tail_off: u32,
+    priv named_work: Vec<u32>,
+    priv field_work: Vec<QcFieldWork>,
+    priv exp_ht_keys: Vec<u64>,
+    priv exp_ht_gen: Vec<u32>,
+    priv exp_gen: u32,
+    priv exp_count: u32,
+    priv depth: u32,
+    priv max_start_depth: u32,
+    priv included_range: QcRange,
+    priv containing_range: QcRange,
+    priv next_state_id: u32,
+    priv next_finished_id: u64,
+    priv on_visible_node: bool,
+    priv ascending: bool,
+    priv halted: bool,
+    priv did_exceed_match_limit: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Point, range, alias, and node helpers
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn qc_empty_node() -> QueryNode {
+    QueryNode {
+        id: 0,
+        start_byte: 0,
+        end_byte: 0,
+        start_point: point_zero(),
+        end_point: point_zero(),
+        symbol: 0,
+        alias_symbol: 0,
+        flags: 0,
+        resolved_flags: 0,
+        _pad: 0,
+    }
+}
+
+@inline(always)
+priv fn qc_empty_capture() -> QueryCapture {
+    QueryCapture {
+        node: qc_empty_node(),
+        capture: CaptureId.from_u32(0),
+    }
+}
+
+@inline(always)
+priv fn qc_point_eq(a: Point, b: Point) -> bool {
+    a.row == b.row && a.col == b.col
+}
+
+@inline(always)
+priv fn qc_point_lt(a: Point, b: Point) -> bool {
+    a.row < b.row || (a.row == b.row && a.col < b.col)
+}
+
+@inline(always)
+priv fn qc_point_lte(a: Point, b: Point) -> bool {
+    a.row < b.row || (a.row == b.row && a.col <= b.col)
+}
+
+@inline(always)
+priv fn qc_point_gt(a: Point, b: Point) -> bool {
+    a.row > b.row || (a.row == b.row && a.col > b.col)
+}
+
+@inline(always)
+priv fn qc_point_gte(a: Point, b: Point) -> bool {
+    a.row > b.row || (a.row == b.row && a.col >= b.col)
+}
+
+@inline(always)
+priv fn qc_full_range() -> QcRange {
+    QcRange {
+        start_byte: 0,
+        end_byte: std.u32.MAX,
+        start_point: point_zero(),
+        end_point: QC_POINT_MAX,
+    }
+}
+
+@inline
+priv fn qc_range_intersects(a: QcRange, b: QcRange) -> bool {
+    let is_empty = a.start_byte == a.end_byte
+    (a.end_byte > b.start_byte || (is_empty && a.end_byte == b.start_byte))
+        && (qc_point_gt(a.end_point, b.start_point) || (is_empty && qc_point_eq(a.end_point, b.start_point)))
+        && a.start_byte < b.end_byte
+        && qc_point_lt(a.start_point, b.end_point)
+}
+
+@inline
+priv fn qc_range_within(a: QcRange, b: QcRange) -> bool {
+    a.start_byte >= b.start_byte
+        && qc_point_gte(a.start_point, b.start_point)
+        && a.end_byte <= b.end_byte
+        && qc_point_lte(a.end_point, b.end_point)
+}
+
+/// Look up the alias symbol assigned by `prod_id` to `structural` child `ch_sym`, guarding
+/// empty `alias_sequences` when a grammar has no aliases.
+@inline(always)
+priv fn qc_lookup_alias(lang: Language, prod_id: u16, structural: u32, ch_sym: u16, is_extra: bool) -> u16 {
+    let max_a = lang.max_alias_seq_len
+    if is_extra || ch_sym == 0 || max_a == 0 || lang.alias_sequences.len() == 0 {
+        return 0
+    }
+    if prod_id.to_u32() < lang.production_id_count && structural < max_a {
+        let idx = prod_id.to_u64() * max_a.to_u64() + structural.to_u64()
+        if idx < lang.alias_sequences.len() {
+            return lang.alias_sequences[idx]
+        }
+    }
+    0
+}
+
+@inline(always)
+priv fn qc_hidden_has_visible(tree: Tree, n: Node) -> bool {
+    n.child_count > 0 && (n.flags & FLAG_HAS_VIS_COUNT) != 0 && hidden_vis_child_count(tree, n) > 0
+}
+
+/// Saturating `Point` addition preserving monotonicity (`qc_point_sat_add(a, b) >= a`) when a
+/// caller supplies a synthetic `QueryNode` near `std.u32.MAX`.
+@inline
+priv fn qc_point_sat_add(a: Point, b: Point) -> Point {
+    if b.row > 0 {
+        if a.row > std.u32.MAX - b.row {
+            QC_POINT_MAX
+        } else {
+            Point { row: a.row + b.row, col: b.col }
+        }
+    } else {
+        Point { row: a.row, col: a.col.saturating_add(b.col) }
+    }
+}
+
+@inline
+priv fn qc_node_end_point(tree: Tree, n: Node, start_pt: Point) -> Point {
+    if (n.flags & FLAG_HAS_NEWLINE) == 0 {
+        Point { row: start_pt.row, col: start_pt.col.saturating_add(n.size_bytes) }
+    } else {
+        let pe = node_point_extent(tree, n)
+        qc_point_sat_add(start_pt, Point { row: pe.size_row, col: pe.size_col })
+    }
+}
+
+@inline
+priv fn qc_make_query_node(tree: Tree, lang: Language, node_id: u32, start_byte: u32, start_pt: Point, alias_sym: u16) -> QueryNode {
+    let n = tree.nodes[node_id.to_u64()]
+    let end_byte = start_byte.saturating_add(n.size_bytes)
+    let end_pt = qc_node_end_point(tree, n, start_pt)
+    let eff_sym = if alias_sym != 0 { alias_sym } else { n.symbol }
+    let meta = q_sym_meta(lang, eff_sym)
+    let is_named = if alias_sym != 0 {
+        (meta & META_NAMED) != 0
+    } else {
+        (n.flags & FLAG_NAMED) != 0
+    }
+    let rf: u8 = (if is_named { QC_RES_NAMED } else { 0 })
+        | (if (n.flags & FLAG_IS_MISSING) != 0 { QC_RES_MISSING } else { 0 })
+        | (if (n.flags & FLAG_EXTRA) != 0 { QC_RES_EXTRA } else { 0 })
+        | (if eff_sym == SYM_ERROR || (n.flags & FLAG_IS_ERROR) != 0 { QC_RES_ERROR } else { 0 })
+    QueryNode {
+        id: node_id,
+        start_byte: start_byte,
+        end_byte: end_byte,
+        start_point: start_pt,
+        end_point: end_pt,
+        symbol: n.symbol,
+        alias_symbol: alias_sym,
+        flags: n.flags,
+        resolved_flags: rf,
+        _pad: 0,
+    }
+}
+
+@inline
+priv fn qc_entry_node(tree: Tree, lang: Language, stack: Vec<QcCursorEntry>, root_alias: u16, idx: u64) -> QueryNode {
+    let e = stack[idx]
+    let alias: u16 = if idx > 0 {
+        e.alias_symbol
+    } else if e.is_extra {
+        0
+    } else {
+        root_alias
+    }
+    qc_make_query_node(tree, lang, e.node_id, e.start_byte, e.start_point, alias)
+}
+
+@inline
+priv fn qc_parent_node_idx(stack: Vec<QcCursorEntry>) -> Option<u64> {
+    if stack.len() < 2 {
+        return .None
+    }
+    let i = stack.len() - 2
+    loop {
+        if i == 0 || stack[i].is_visible {
+            return .Some(i)
+        }
+        i -= 1
+    }
+}
+
+@inline
+priv fn qc_entry_field(lang: Language, prod_id: u16, structural: u32) -> u16 {
+    if prod_id.to_u32() >= lang.production_id_count {
+        return 0
+    }
+    let fms = lang.field_map_slices[prod_id.to_u64()]
+    let base = fms.index.to_u64()
+    let end = base + fms.length.to_u64()
+    let i = base
+    while i < end {
+        let fme = lang.field_map_entries[i]
+        if fme.inherited == 0 && fme.child_index.to_u32() == structural {
+            return fme.field_id
+        }
+        i += 1
+    }
+    0
+}
+
+@inline
+priv fn qc_may_have_field(lang: Language, n: Node, field_id: u16) -> bool {
+    if n.child_count == 0 || n.production_id.to_u32() >= lang.production_id_count {
+        return false
+    }
+    let fms = lang.field_map_slices[n.production_id.to_u64()]
+    let base = fms.index.to_u64()
+    let end = base + fms.length.to_u64()
+    let i = base
+    while i < end {
+        if lang.field_map_entries[i].field_id == field_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Iterative port of `ts_node_child_by_field_id` used for `!negated_field` checks.
+priv fn qc_node_has_field(tree: Tree, lang: Language, node_id: u32, field_id: u16, mut work: Vec<QcFieldWork>) -> bool {
+    let root = tree.nodes[node_id.to_u64()]
+    if !qc_may_have_field(lang, root, field_id) {
+        return false
+    }
+    work.clear()
+    work.push(QcFieldWork { node_id: node_id, inherited_field: 0, _pad: 0 })
+    while work.len() > 0 {
+        let top = work.len() - 1
+        let item = work[top]
+        work.truncate(top)
+        let cur = tree.nodes[item.node_id.to_u64()]
+        if cur.child_count == 0 {
+            continue
+        }
+        let cs = node_children_start(cur)
+        let cc = node_child_count(tree, cur).to_u64()
+        let structural: u32 = 0
+        let i: u64 = 0
+        while i < cc {
+            let cid = tree.children[cs + i]
+            let ch = tree.nodes[cid.to_u64()]
+            let is_extra = (ch.flags & FLAG_EXTRA) != 0
+            let a_sym = qc_lookup_alias(lang, cur.production_id, structural, ch.symbol, is_extra)
+            let ch_vis = a_sym != 0 || (ch.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0
+            let ef: u16 = 0
+            if !is_extra {
+                ef = qc_entry_field(lang, cur.production_id, structural)
+                if ef == 0 {
+                    ef = item.inherited_field
+                }
+                structural += 1
+            }
+            if ch_vis {
+                if ef == field_id {
+                    return true
+                }
+            } else if qc_hidden_has_visible(tree, ch) {
+                if ef == field_id || qc_may_have_field(lang, ch, field_id) {
+                    work.push(QcFieldWork { node_id: cid, inherited_field: ef, _pad: 0 })
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Iterative check whether hidden subtree `node_id` contains at least one immediate named visible child.
+priv fn qc_hidden_has_named(tree: Tree, lang: Language, node_id: u32, mut work: Vec<u32>) -> bool {
+    work.clear()
+    work.push(node_id)
+    while work.len() > 0 {
+        let top = work.len() - 1
+        let cur_id = work[top]
+        work.truncate(top)
+        let cur = tree.nodes[cur_id.to_u64()]
+        if cur.child_count == 0 {
+            continue
+        }
+        let cs = node_children_start(cur)
+        let cc = node_child_count(tree, cur).to_u64()
+        let structural: u32 = 0
+        let i: u64 = 0
+        while i < cc {
+            let cid = tree.children[cs + i]
+            let ch = tree.nodes[cid.to_u64()]
+            let is_extra = (ch.flags & FLAG_EXTRA) != 0
+            let a_sym = qc_lookup_alias(lang, cur.production_id, structural, ch.symbol, is_extra)
+            if !is_extra {
+                structural += 1
+            }
+            if a_sym != 0 {
+                if (q_sym_meta(lang, a_sym) & META_NAMED) != 0 {
+                    return true
+                }
+            } else if (ch.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0 {
+                if (ch.flags & FLAG_NAMED) != 0 {
+                    return true
+                }
+            } else if qc_hidden_has_visible(tree, ch) {
+                work.push(cid)
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+// -----------------------------------------------------------------------------
+// Embedded TreeCursor navigation (mirrors `tree_cursor.c`)
+// -----------------------------------------------------------------------------
+
+@inline
+priv fn qc_advance_sibling_entry(tree: Tree, lang: Language, e: QcCursorEntry) -> QcCursorEntry {
+    let cur = tree.nodes[e.node_id.to_u64()]
+    let next_idx = e.child_index + 1
+    let next_id = tree.children[e.parent_children_start + next_idx.to_u64()]
+    let next_n = tree.nodes[next_id.to_u64()]
+    let next_start_byte = e.start_byte.saturating_add(cur.size_bytes).saturating_add(next_n.pad_bytes)
+    let cur_end_pt = qc_node_end_point(tree, cur, e.start_point)
+    let next_start_pt = if (next_n.flags & FLAG_HAS_NEWLINE) == 0 {
+        Point { row: cur_end_pt.row, col: cur_end_pt.col.saturating_add(next_n.pad_bytes) }
+    } else {
+        let npe = node_point_extent(tree, next_n)
+        qc_point_sat_add(cur_end_pt, Point { row: npe.pad_row, col: npe.pad_col })
+    }
+    let next_struct = e.structural_child_index + if e.is_extra { 0 } else { 1 }
+    let next_extra = (next_n.flags & FLAG_EXTRA) != 0
+    let a_sym = qc_lookup_alias(lang, e.parent_prod_id, next_struct, next_n.symbol, next_extra)
+    let is_vis = a_sym != 0 || (next_n.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0
+    QcCursorEntry {
+        node_id: next_id,
+        child_index: next_idx,
+        sibling_count: e.sibling_count,
+        structural_child_index: next_struct,
+        parent_children_start: e.parent_children_start,
+        parent_prod_id: e.parent_prod_id,
+        alias_symbol: a_sym,
+        start_byte: next_start_byte,
+        start_point: next_start_pt,
+        is_visible: is_vis,
+        is_extra: next_extra,
+        _pad: 0,
+    }
+}
+
+/// Port of `ts_tree_cursor_goto_first_child_internal`.
+priv fn qc_goto_first_child_internal(mut stack: Vec<QcCursorEntry>, tree: Tree, lang: Language) -> QcStep {
+    let parent = stack[stack.len() - 1]
+    let pn = tree.nodes[parent.node_id.to_u64()]
+    if pn.child_count == 0 {
+        return .None
+    }
+    let cs = node_children_start(pn)
+    let cc = node_child_count(tree, pn)
+    let cid = tree.children[cs]
+    let ch = tree.nodes[cid.to_u64()]
+    let is_extra = (ch.flags & FLAG_EXTRA) != 0
+    let a_sym = qc_lookup_alias(lang, pn.production_id, 0, ch.symbol, is_extra)
+    let is_vis = a_sym != 0 || (ch.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0
+    let entry = QcCursorEntry {
+        node_id: cid,
+        child_index: 0,
+        sibling_count: cc,
+        structural_child_index: 0,
+        parent_children_start: cs,
+        parent_prod_id: pn.production_id,
+        alias_symbol: a_sym,
+        start_byte: parent.start_byte,
+        start_point: parent.start_point,
+        is_visible: is_vis,
+        is_extra: is_extra,
+        _pad: 0,
+    }
+    loop {
+        if entry.is_visible {
+            stack.push(entry)
+            return .Visible
+        }
+        let en = tree.nodes[entry.node_id.to_u64()]
+        if qc_hidden_has_visible(tree, en) {
+            stack.push(entry)
+            return .Hidden
+        }
+        if entry.child_index + 1 >= entry.sibling_count {
+            return .None
+        }
+        entry = qc_advance_sibling_entry(tree, lang, entry)
+    }
+}
+
+/// Port of `ts_tree_cursor_goto_next_sibling_internal` without mutating `stack` when returning `.None`.
+priv fn qc_goto_next_sibling_internal(mut stack: Vec<QcCursorEntry>, tree: Tree, lang: Language) -> QcStep {
+    let initial_size = stack.len()
+    if initial_size <= 1 {
+        return .None
+    }
+    let idx = initial_size - 1
+    while idx > 0 {
+        let entry = stack[idx]
+        if idx + 1 < initial_size && entry.is_visible {
+            break
+        }
+        while entry.child_index + 1 < entry.sibling_count {
+            entry = qc_advance_sibling_entry(tree, lang, entry)
+            if entry.is_visible {
+                stack[idx] = entry
+                stack.truncate(idx + 1)
+                return .Visible
+            }
+            let en = tree.nodes[entry.node_id.to_u64()]
+            if qc_hidden_has_visible(tree, en) {
+                stack[idx] = entry
+                stack.truncate(idx + 1)
+                return .Hidden
+            }
+        }
+        idx -= 1
+    }
+    .None
+}
+
+/// Port of `ts_tree_cursor_goto_parent`.
+priv fn qc_goto_parent(mut stack: Vec<QcCursorEntry>) -> bool {
+    let .Some(pi) = qc_parent_node_idx(stack) else {
+        return false
+    }
+    stack.truncate(pi + 1)
+    true
+}
+
+/// Port of `ts_tree_cursor_current_status`.
+priv fn qc_current_status(stack: Vec<QcCursorEntry>, tree: Tree, lang: Language, mut named_work: Vec<u32>) -> QcStatus {
+    let field_id: u16 = 0
+    let sup_len: u8 = 0
+    let supertypes: [u16; 8] = [0; 8]
+    let has_later_siblings = false
+    let has_later_named_siblings = false
+    let can_have_later_same = false
+    let later_without_field = false
+
+    let slen = stack.len()
+    if slen <= 1 {
+        return QcStatus {
+            field_id: 0,
+            supertype_len: 0,
+            has_later_siblings: false,
+            has_later_named_siblings: false,
+            can_have_later_same_field: false,
+            supertypes: supertypes,
+        }
+    }
+
+    let i = slen - 1
+    while i > 0 {
+        let entry = stack[i]
+        let en = tree.nodes[entry.node_id.to_u64()]
+        let entry_sym = if entry.alias_symbol != 0 { entry.alias_symbol } else { en.symbol }
+        let entry_meta = q_sym_meta(lang, entry_sym)
+        if i != slen - 1 && entry.is_visible {
+            break
+        }
+        if (entry_meta & META_SUPERTYPE) != 0 && sup_len < 8 {
+            supertypes[sup_len.to_u64()] = entry_sym
+            sup_len += 1
+        }
+
+        let pid = entry.parent_prod_id
+        let fm_base: u64 = 0
+        let fm_end: u64 = 0
+        if pid.to_u32() < lang.production_id_count {
+            let fms = lang.field_map_slices[pid.to_u64()]
+            fm_base = fms.index.to_u64()
+            fm_end = fm_base + fms.length.to_u64()
+        }
+
+        let find_later_no_field = false
+        if !entry.is_extra {
+            let entry_fid: u16 = 0
+            let mi = fm_base
+            while mi < fm_end {
+                let fme = lang.field_map_entries[mi]
+                if fme.inherited == 0 && fme.child_index.to_u32() == entry.structural_child_index {
+                    entry_fid = fme.field_id
+                    break
+                }
+                mi += 1
+            }
+            if entry_fid != 0 {
+                if field_id == 0 {
+                    field_id = entry_fid
+                    if has_later_siblings {
+                        can_have_later_same = true
+                    }
+                } else if later_without_field && entry_fid == field_id {
+                    can_have_later_same = true
+                }
+                later_without_field = false
+            }
+            if field_id != 0 {
+                let mj = fm_base
+                while mj < fm_end {
+                    let fme = lang.field_map_entries[mj]
+                    if fme.field_id == field_id && fme.child_index.to_u32() > entry.structural_child_index {
+                        can_have_later_same = true
+                        break
+                    }
+                    mj += 1
+                }
+            }
+            let parent_vis = (i - 1 == 0) || stack[i - 1].is_visible
+            find_later_no_field = field_id != 0 && !can_have_later_same && !later_without_field && !parent_vis
+        }
+
+        if !has_later_named_siblings || find_later_no_field {
+            let s_idx = entry.child_index + 1
+            let s_struct = entry.structural_child_index + if entry.is_extra { 0 } else { 1 }
+            while s_idx < entry.sibling_count {
+                let sid = tree.children[entry.parent_children_start + s_idx.to_u64()]
+                let sn = tree.nodes[sid.to_u64()]
+                let s_extra = (sn.flags & FLAG_EXTRA) != 0
+                let s_alias = qc_lookup_alias(lang, pid, s_struct, sn.symbol, s_extra)
+                let s_sym = if s_alias != 0 { s_alias } else { sn.symbol }
+                let s_meta = q_sym_meta(lang, s_sym)
+                let s_vis = s_alias != 0 || (sn.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0
+                let s_named = if s_alias != 0 {
+                    (s_meta & META_NAMED) != 0
+                } else {
+                    (sn.flags & FLAG_NAMED) != 0
+                }
+                if !s_vis && qc_hidden_has_visible(tree, sn) {
+                    s_vis = true
+                    s_named = qc_hidden_has_named(tree, lang, sid, mut named_work)
+                }
+                if s_vis {
+                    has_later_siblings = true
+                    if s_named {
+                        has_later_named_siblings = true
+                    }
+                    if find_later_no_field {
+                        let has_field = false
+                        if !s_extra {
+                            let mk = fm_base
+                            while mk < fm_end {
+                                let fme = lang.field_map_entries[mk]
+                                if fme.inherited == 0 && fme.child_index.to_u32() == s_struct {
+                                    has_field = true
+                                    break
+                                }
+                                mk += 1
+                            }
+                        }
+                        if !has_field {
+                            later_without_field = true
+                            find_later_no_field = false
+                        }
+                    }
+                }
+                if !s_extra {
+                    s_struct += 1
+                }
+                s_idx += 1
+                if has_later_named_siblings && !find_later_no_field {
+                    break
+                }
+            }
+        }
+        i -= 1
+    }
+
+    QcStatus {
+        field_id: field_id,
+        supertype_len: sup_len,
+        has_later_siblings: has_later_siblings,
+        has_later_named_siblings: has_later_named_siblings,
+        can_have_later_same_field: can_have_later_same,
+        supertypes: supertypes,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Bounded `CapChunk` capture list pool
+// -----------------------------------------------------------------------------
+
+priv fn qc_pool_new() -> CapPool {
+    CapPool {
+        chunks: Vec.with_capacity<CapChunk>(16),
+        chunk_free: QC_NONE,
+        lists: Vec.with_capacity<CapList>(16),
+        list_free: Vec.new<u32>(),
+        live_lists: 0,
+        max_lists: std.u32.MAX,
+        next_list_gen: 1,
+    }
+}
+
+@inline(always)
+priv fn qc_pool_next_gen(mut pool: CapPool) -> u64 {
+    let g = pool.next_list_gen
+    pool.next_list_gen = g.saturating_add(1)
+    g
+}
+
+priv fn qc_pool_reset(mut pool: CapPool) {
+    pool.chunks.clear()
+    pool.chunk_free = QC_NONE
+    pool.lists.clear()
+    pool.list_free.clear()
+    pool.live_lists = 0
+}
+
+@inline(always)
+priv fn qc_pool_is_empty(pool: CapPool) -> bool {
+    pool.live_lists >= pool.max_lists
+}
+
+@inline(always)
+priv fn qc_pool_len(pool: CapPool, list_id: u32) -> u32 {
+    if list_id == QC_NONE { 0 } else { pool.lists[list_id.to_u64()].len }
+}
+
+priv fn qc_pool_alloc_chunk(mut pool: CapPool) -> u32 {
+    if pool.chunk_free != QC_NONE {
+        let id = pool.chunk_free
+        pool.chunk_free = pool.chunks[id.to_u64()].next
+        pool.chunks[id.to_u64()].len = 0
+        pool.chunks[id.to_u64()].next = QC_NONE
+        return id
+    }
+    let id = pool.chunks.len().to_u32()
+    pool.chunks.push(CapChunk {
+        items: [qc_empty_capture(); 4],
+        len: 0,
+        _pad: 0,
+        _pad2: 0,
+        next: QC_NONE,
+    })
+    id
+}
+
+priv fn qc_pool_clear_list(mut pool: CapPool, list_id: u32) {
+    let cur = pool.lists[list_id.to_u64()].head
+    while cur != QC_NONE {
+        let nxt = pool.chunks[cur.to_u64()].next
+        pool.chunks[cur.to_u64()].next = pool.chunk_free
+        pool.chunk_free = cur
+        cur = nxt
+    }
+    let gen = qc_pool_next_gen(mut pool)
+    let li = list_id.to_u64()
+    pool.lists[li] = CapList { head: QC_NONE, tail: QC_NONE, len: 0, read_chunk: QC_NONE, read_base: 0, gen: gen }
+}
+
+priv fn qc_pool_acquire(mut pool: CapPool) -> u32 {
+    if pool.live_lists >= pool.max_lists {
+        return QC_NONE
+    }
+    pool.live_lists += 1
+    let gen = qc_pool_next_gen(mut pool)
+    if pool.list_free.len() > 0 {
+        let top = pool.list_free.len() - 1
+        let id = pool.list_free[top]
+        pool.list_free.truncate(top)
+        pool.lists[id.to_u64()] = CapList { head: QC_NONE, tail: QC_NONE, len: 0, read_chunk: QC_NONE, read_base: 0, gen: gen }
+        return id
+    }
+    let id = pool.lists.len().to_u32()
+    pool.lists.push(CapList { head: QC_NONE, tail: QC_NONE, len: 0, read_chunk: QC_NONE, read_base: 0, gen: gen })
+    id
+}
+
+priv fn qc_pool_release(mut pool: CapPool, list_id: u32) {
+    if list_id == QC_NONE {
+        return
+    }
+    qc_pool_clear_list(mut pool, list_id)
+    pool.list_free.push(list_id)
+    if pool.live_lists > 0 {
+        pool.live_lists -= 1
+    }
+}
+
+priv fn qc_pool_push(mut pool: CapPool, list_id: u32, cap: QueryCapture) {
+    let li = list_id.to_u64()
+    // Cap per-match captures at `std.u16.MAX` to match `QueryMatch.capture_count: u16` and
+    // prevent `consumed_capture_count` overflow or OOB `capture_index` in `next_capture`.
+    if pool.lists[li].len >= std.u16.MAX.to_u32() {
+        return
+    }
+    let tail = pool.lists[li].tail
+    if tail == QC_NONE || pool.chunks[tail.to_u64()].len >= 4 {
+        let cid = qc_pool_alloc_chunk(mut pool)
+        if tail == QC_NONE {
+            pool.lists[li].head = cid
+            pool.lists[li].read_chunk = cid
+            pool.lists[li].read_base = 0
+        } else {
+            pool.chunks[tail.to_u64()].next = cid
+            if pool.lists[li].read_chunk == QC_NONE && pool.lists[li].read_base == pool.lists[li].len {
+                pool.lists[li].read_chunk = cid
+            }
+        }
+        pool.lists[li].tail = cid
+        tail = cid
+    }
+    let tu = tail.to_u64()
+    let pos = pool.chunks[tu].len.to_u64()
+    pool.chunks[tu].items[pos] = cap
+    pool.chunks[tu].len += 1
+    pool.lists[li].len += 1
+}
+
+priv fn qc_pool_copy_into(mut pool: CapPool, dst_id: u32, src_id: u32) {
+    if src_id == QC_NONE {
+        return
+    }
+    let cur = pool.lists[src_id.to_u64()].head
+    while cur != QC_NONE {
+        let cu = cur.to_u64()
+        let clen = pool.chunks[cu].len.to_u64()
+        let nxt = pool.chunks[cu].next
+        let i: u64 = 0
+        while i < clen {
+            let item = pool.chunks[cu].items[i]
+            qc_pool_push(mut pool, dst_id, item)
+            i += 1
+        }
+        cur = nxt
+    }
+}
+
+@inline
+priv fn qc_pool_advance_read(mut pool: CapPool, list_id: u32, new_index: u32) {
+    if list_id == QC_NONE {
+        return
+    }
+    let li = list_id.to_u64()
+    if new_index <= pool.lists[li].read_base {
+        return
+    }
+    let cur = pool.lists[li].read_chunk
+    let base = pool.lists[li].read_base
+    if cur == QC_NONE && base == 0 {
+        cur = pool.lists[li].head
+    }
+    while cur != QC_NONE && new_index >= base + 4 {
+        cur = pool.chunks[cur.to_u64()].next
+        base += 4
+    }
+    pool.lists[li].read_chunk = cur
+    pool.lists[li].read_base = base
+}
+
+@inline
+priv fn qc_pool_get(pool: CapPool, list_id: u32, index: u32) -> QueryCapture {
+    let lst = pool.lists[list_id.to_u64()]
+    let (cur, rem) = if lst.read_chunk != QC_NONE && index >= lst.read_base {
+        (lst.read_chunk, index - lst.read_base)
+    } else {
+        (lst.head, index)
+    }
+    while rem >= 4 {
+        cur = pool.chunks[cur.to_u64()].next
+        rem -= 4
+    }
+    pool.chunks[cur.to_u64()].items[rem.to_u64()]
+}
+
+@inline
+priv fn qc_pool_last_node(pool: CapPool, list_id: u32) -> QueryNode {
+    let tu = pool.lists[list_id.to_u64()].tail.to_u64()
+    let tlen = pool.chunks[tu].len.to_u64()
+    pool.chunks[tu].items[tlen - 1].node
+}
+
+@inline(always)
+priv fn qc_invalidate_out(mut c: QueryCursor) {
+    c.out_list_id = QC_NONE
+    c.out_list_gen = 0
+    c.out_tail_chunk = QC_NONE
+    c.out_tail_off = 0
+}
+
+/// Materialize `list_id` into `c.out_captures`, reusing cached contents when `(list_id, gen)`
+/// matches and appending only newly pushed tail captures for growing in-progress matches so
+/// draining a `K`-capture match via `query_cursor_next_capture` is `O(K)` total.
+priv fn qc_materialize_for(mut c: QueryCursor, list_id: u32) -> (u32, u16) {
+    if list_id == QC_NONE {
+        c.out_captures.clear()
+        qc_invalidate_out(mut c)
+        return (0, 0)
+    }
+    let lst = c.pool.lists[list_id.to_u64()]
+    let cap_max = std.u16.MAX.to_u64()
+    let target = if lst.len.to_u64() < cap_max { lst.len.to_u64() } else { cap_max }
+    let same = c.out_list_id == list_id && c.out_list_gen == lst.gen
+    if same && c.out_captures.len() == target {
+        return (0, target.to_u16())
+    }
+    let (cur, off) = if same && c.out_captures.len() < target && c.out_tail_chunk != QC_NONE {
+        (c.out_tail_chunk, c.out_tail_off.to_u64())
+    } else {
+        c.out_captures.clear()
+        (lst.head, 0u64)
+    }
+    let last_chunk = cur
+    let last_off = off
+    while cur != QC_NONE && c.out_captures.len() < target {
+        let cu = cur.to_u64()
+        let clen = c.pool.chunks[cu].len.to_u64()
+        while off < clen && c.out_captures.len() < target {
+            c.out_captures.push(c.pool.chunks[cu].items[off])
+            off += 1
+        }
+        last_chunk = cur
+        last_off = off
+        if c.out_captures.len() >= target {
+            break
+        }
+        cur = c.pool.chunks[cu].next
+        off = 0
+    }
+    c.out_list_id = list_id
+    c.out_list_gen = lst.gen
+    c.out_tail_chunk = last_chunk
+    c.out_tail_off = last_off.to_u32()
+    (0, c.out_captures.len().to_u16())
+}
+
+// -----------------------------------------------------------------------------
+// State list, heap, and longest-match comparison helpers
+// -----------------------------------------------------------------------------
+
+priv fn qc_erase_state(mut states: Vec<QueryState>, idx: u64) {
+    let n = states.len()
+    let i = idx
+    while i + 1 < n {
+        states[i] = states[i + 1]
+        i += 1
+    }
+    states.truncate(n - 1)
+}
+
+priv fn qc_insert_state(mut states: Vec<QueryState>, idx: u64, st: QueryState) {
+    let n = states.len()
+    states.push(st)
+    let i = n
+    while i > idx {
+        states[i] = states[i - 1]
+        i -= 1
+    }
+    states[idx] = st
+}
+
+/// Compare two finished states by `(next unconsumed capture start_byte, pattern_index, insert_order)`.
+@inline
+priv fn qc_finished_precedes(a: QueryState, b: QueryState, pool: CapPool) -> bool {
+    let a_len = qc_pool_len(pool, a.capture_list_id)
+    let b_len = qc_pool_len(pool, b.capture_list_id)
+    if a.consumed_capture_count.to_u32() >= a_len {
+        return false
+    }
+    if b.consumed_capture_count.to_u32() >= b_len {
+        return true
+    }
+    let a_byte = qc_pool_get(pool, a.capture_list_id, a.consumed_capture_count.to_u32()).node.start_byte
+    let b_byte = qc_pool_get(pool, b.capture_list_id, b.consumed_capture_count.to_u32()).node.start_byte
+    if a_byte != b_byte {
+        return a_byte < b_byte
+    }
+    if a.pattern_index != b.pattern_index {
+        return a.pattern_index < b.pattern_index
+    }
+    a.heap_insert_order < b.heap_insert_order
+}
+
+priv fn qc_sift_down(mut states: Vec<QueryState>, start: u64, pool: CapPool) {
+    let size = states.len()
+    let idx = start
+    loop {
+        let smallest = idx
+        let left = 2 * idx + 1
+        let right = 2 * idx + 2
+        if left < size && qc_finished_precedes(states[left], states[smallest], pool) {
+            smallest = left
+        }
+        if right < size && qc_finished_precedes(states[right], states[smallest], pool) {
+            smallest = right
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp = states[idx]
+        states[idx] = states[smallest]
+        states[smallest] = tmp
+        idx = smallest
+    }
+}
+
+priv fn qc_sift_up(mut states: Vec<QueryState>, start: u64, pool: CapPool) {
+    let idx = start
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if qc_finished_precedes(states[idx], states[parent], pool) {
+            let tmp = states[idx]
+            states[idx] = states[parent]
+            states[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn qc_finished_pop(mut states: Vec<QueryState>, pool: CapPool) {
+    let n = states.len()
+    if n > 1 {
+        states[0] = states[n - 1]
+    }
+    states.truncate(n - 1)
+    if states.len() > 0 {
+        qc_sift_down(mut states, 0, pool)
+    }
+}
+
+priv fn qc_finished_erase_heap(mut states: Vec<QueryState>, idx: u64, pool: CapPool) {
+    let last = states.len() - 1
+    if idx == last {
+        states.truncate(last)
+        return
+    }
+    states[idx] = states[last]
+    states.truncate(last)
+    if idx > 0 && qc_finished_precedes(states[idx], states[(idx - 1) / 2], pool) {
+        qc_sift_up(mut states, idx, pool)
+    } else {
+        qc_sift_down(mut states, idx, pool)
+    }
+}
+
+priv fn qc_push_finished(mut c: QueryCursor, st: QueryState) {
+    let s = st
+    s.heap_insert_order = c.next_finished_id
+    c.next_finished_id = c.next_finished_id.saturating_add(1)
+    c.finished_states.push(s)
+}
+
+priv fn qc_heapify_finished(mut c: QueryCursor) {
+    let hs = c.finished_heap_size.to_u64()
+    while hs < c.finished_states.len() {
+        qc_sift_up(mut c.finished_states, hs, c.pool)
+        hs += 1
+    }
+    c.finished_heap_size = hs.to_u32()
+}
+
+@inline
+priv fn qc_compare_nodes(left: QueryNode, right: QueryNode) -> i32 {
+    if left.id != right.id || left.start_byte != right.start_byte {
+        if left.start_byte < right.start_byte { return -1 }
+        if left.start_byte > right.start_byte { return 1 }
+        if left.end_byte > right.end_byte { return -1 }
+        if left.end_byte < right.end_byte { return 1 }
+    }
+    0
+}
+
+/// Return `(left_contains_right, right_contains_left)` for two capture lists (mirrors `query.c`).
+priv fn qc_compare_captures(pool: CapPool, left_id: u32, right_id: u32) -> (bool, bool) {
+    let l_len = qc_pool_len(pool, left_id)
+    let r_len = qc_pool_len(pool, right_id)
+    let l_contains_r = true
+    let r_contains_l = true
+    if l_len == 0 && r_len == 0 {
+        return (true, true)
+    }
+    if l_len == 0 {
+        return (false, true)
+    }
+    if r_len == 0 {
+        return (true, false)
+    }
+    let lc = pool.lists[left_id.to_u64()].head
+    let rc = pool.lists[right_id.to_u64()].head
+    let li: u8 = 0
+    let ri: u8 = 0
+    while lc != QC_NONE && rc != QC_NONE {
+        let lu = lc.to_u64()
+        let ru = rc.to_u64()
+        let left = pool.chunks[lu].items[li.to_u64()]
+        let right = pool.chunks[ru].items[ri.to_u64()]
+        let adv_l = false
+        let adv_r = false
+        if left.node.id == right.node.id
+            && left.node.start_byte == right.node.start_byte
+            && left.capture == right.capture
+        {
+            adv_l = true
+            adv_r = true
+        } else {
+            let cmp = qc_compare_nodes(left.node, right.node)
+            if cmp < 0 {
+                r_contains_l = false
+                adv_l = true
+            } else if cmp > 0 {
+                l_contains_r = false
+                adv_r = true
+            } else {
+                r_contains_l = false
+                l_contains_r = false
+                adv_l = true
+                adv_r = true
+            }
+        }
+        if adv_l {
+            li += 1
+            if li >= pool.chunks[lu].len {
+                lc = pool.chunks[lu].next
+                li = 0
+            }
+        }
+        if adv_r {
+            ri += 1
+            if ri >= pool.chunks[ru].len {
+                rc = pool.chunks[ru].next
+                ri = 0
+            }
+        }
+        if !l_contains_r && !r_contains_l {
+            return (false, false)
+        }
+    }
+    if lc != QC_NONE {
+        r_contains_l = false
+    }
+    if rc != QC_NONE {
+        l_contains_r = false
+    }
+    (l_contains_r, r_contains_l)
+}
+
+@inline
+priv fn qc_state_precedes(pool: CapPool, a: QueryState, b: QueryState) -> bool {
+    if a.start_depth != b.start_depth {
+        return a.start_depth < b.start_depth
+    }
+    if a.pattern_index != b.pattern_index {
+        return a.pattern_index < b.pattern_index
+    }
+    let a_len = qc_pool_len(pool, a.capture_list_id)
+    let b_len = qc_pool_len(pool, b.capture_list_id)
+    if (a_len == 0) != (b_len == 0) {
+        return a_len == 0
+    }
+    if a_len == 0 {
+        return false
+    }
+    qc_pool_get(pool, a.capture_list_id, 0).node.start_byte
+        < qc_pool_get(pool, b.capture_list_id, 0).node.start_byte
+}
+
+priv fn qc_sort_states_by_capture(mut c: QueryCursor) {
+    let n = c.states.len()
+    let i: u64 = 1
+    while i < n {
+        if qc_state_precedes(c.pool, c.states[i], c.states[i - 1]) {
+            let key = c.states[i]
+            let j = i
+            loop {
+                c.states[j] = c.states[j - 1]
+                j -= 1
+                if j == 0 || !qc_state_precedes(c.pool, key, c.states[j - 1]) {
+                    break
+                }
+            }
+            c.states[j] = key
+        }
+        i += 1
+    }
+}
+
+/// Find the earliest unconsumed capture across all live in-progress states.
+/// Returns `(found, state_index, byte_offset, pattern_index, is_definite)`.
+priv fn qc_first_in_progress_capture(
+    mut c: QueryCursor,
+    q: Query,
+    check_definite: bool,
+) -> (bool, u64, u32, u32, bool) {
+    let found = false
+    let best_idx: u64 = QC_NONE.to_u64()
+    let best_byte: u32 = std.u32.MAX
+    let best_pat: u32 = std.u32.MAX
+    let is_def = false
+    let i: u64 = 0
+    while i < c.states.len() {
+        let st = c.states[i]
+        if (st.flags & QS_DEAD) != 0 {
+            i += 1
+            continue
+        }
+        let clen = qc_pool_len(c.pool, st.capture_list_id)
+        if st.consumed_capture_count.to_u32() >= clen {
+            i += 1
+            continue
+        }
+        let node = qc_pool_get(c.pool, st.capture_list_id, st.consumed_capture_count.to_u32()).node
+        // Uses `<=` without an empty-span exception to match `query.c:3642-3645`.
+        if node.end_byte <= c.included_range.start_byte
+            || qc_point_lte(node.end_point, c.included_range.start_point)
+        {
+            let next_c = c.states[i].consumed_capture_count + 1
+            c.states[i].consumed_capture_count = next_c
+            qc_pool_advance_read(mut c.pool, st.capture_list_id, next_c.to_u32())
+            continue
+        }
+        let sb = node.start_byte
+        let pi = st.pattern_index.to_u32()
+        if !found || sb < best_byte || (sb == best_byte && pi < best_pat) {
+            let step = q.steps[st.step_index.to_u64()]
+            let root_g = (step.flags & Q_FLAG_ROOT_GUARANTEED) != 0
+            if check_definite {
+                is_def = root_g && (step.flags & Q_FLAG_IS_IMMEDIATE) == 0
+            } else if root_g {
+                i += 1
+                continue
+            }
+            found = true
+            best_idx = i
+            best_byte = sb
+            best_pat = pi
+        }
+        i += 1
+    }
+    (found, best_idx, best_byte, best_pat, is_def)
+}
+
+/// Acquire a capture list id for a state, evicting the earliest-capturing live in-progress state
+/// (other than `preserve_idx`) when `match_limit` is reached.
+priv fn qc_prepare_capture_list(mut c: QueryCursor, q: Query, cur_id: u32, preserve_idx: u64) -> u32 {
+    if cur_id != QC_NONE {
+        return cur_id
+    }
+    let acquired = qc_pool_acquire(mut c.pool)
+    if acquired != QC_NONE {
+        return acquired
+    }
+    c.did_exceed_match_limit = true
+    let (found, victim_idx, _b, _p, _d) = qc_first_in_progress_capture(mut c, q, false)
+    if found && victim_idx != preserve_idx {
+        let stolen = c.states[victim_idx].capture_list_id
+        c.states[victim_idx].capture_list_id = QC_NONE
+        c.states[victim_idx].flags |= QS_DEAD
+        if stolen != QC_NONE {
+            qc_pool_clear_list(mut c.pool, stolen)
+        }
+        return stolen
+    }
+    QC_NONE
+}
+
+priv fn qc_capture_step(mut c: QueryCursor, q: Query, state_idx: u64, step: QueryStep, node: QueryNode) {
+    if (c.states[state_idx].flags & QS_DEAD) != 0 {
+        return
+    }
+    let lid = qc_prepare_capture_list(mut c, q, c.states[state_idx].capture_list_id, QC_NONE.to_u64())
+    if lid == QC_NONE {
+        c.states[state_idx].flags |= QS_DEAD
+        return
+    }
+    c.states[state_idx].capture_list_id = lid
+    let cs = step.cap_start.to_u64()
+    let cl = step.cap_len.to_u64()
+    let i: u64 = 0
+    while i < cl {
+        let cid = q.step_captures[cs + i]
+        qc_pool_push(mut c.pool, lid, QueryCapture { node: node, capture: CaptureId.from_u32(cid) })
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn qc_alloc_state_id(mut c: QueryCursor) -> u32 {
+    let id = c.next_state_id
+    c.next_state_id = if id + 1 == QC_NONE { 0 } else { id + 1 }
+    id
+}
+
+@inline(always)
+priv fn qc_exp_key(step_index: u32, flags: u8) -> u64 {
+    (step_index.to_u64() << 8)
+        | (flags & (QS_SEEKING_IMM | QS_SKIPPED_QUANT | QS_NEEDS_PARENT)).to_u64()
+}
+
+@overflow(wrap)
+priv fn qc_exp_hash(k: u64) -> u64 {
+    let x = k ^ (k >> 33)
+    let y = x * 18_397_679_294_719_823_053
+    y ^ (y >> 33)
+}
+
+@overflow(wrap)
+priv fn qc_exp_reset(mut c: QueryCursor) {
+    let g = c.exp_gen + 1
+    if g == 0 {
+        let i: u64 = 0
+        while i < c.exp_ht_gen.len() {
+            c.exp_ht_gen[i] = 0
+            i += 1
+        }
+        c.exp_gen = 1
+    } else {
+        c.exp_gen = g
+    }
+    c.exp_count = 0
+}
+
+priv fn qc_exp_try_insert(mut c: QueryCursor, key: u64) -> bool {
+    let cap = c.exp_ht_keys.len()
+    if cap == 0 || (c.exp_count.to_u64() + 1) * 2 > cap {
+        let new_cap: u64 = if cap == 0 { 16 } else { cap * 2 }
+        let nk = Vec.filled<u64>(new_cap, 0)
+        let ng = Vec.filled<u32>(new_cap, 0)
+        let mask = new_cap - 1
+        let gen = c.exp_gen
+        let i: u64 = 0
+        while i < cap {
+            if c.exp_ht_gen[i] == gen {
+                let k = c.exp_ht_keys[i]
+                let slot = qc_exp_hash(k) & mask
+                while ng[slot] == gen {
+                    slot = (slot + 1) & mask
+                }
+                nk[slot] = k
+                ng[slot] = gen
+            }
+            i += 1
+        }
+        c.exp_ht_keys = move nk
+        c.exp_ht_gen = move ng
+        cap = new_cap
+    }
+    let mask = cap - 1
+    let gen = c.exp_gen
+    let slot = qc_exp_hash(key) & mask
+    loop {
+        if c.exp_ht_gen[slot] != gen {
+            c.exp_ht_keys[slot] = key
+            c.exp_ht_gen[slot] = gen
+            c.exp_count += 1
+            return true
+        }
+        if c.exp_ht_keys[slot] == key {
+            return false
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+@inline
+priv fn qc_uncaptured_state_cap(max_lists: u32) -> u64 {
+    if max_lists == std.u32.MAX {
+        return QC_MAX_STATES
+    }
+    let ml = max_lists.to_u64()
+    if ml >= QC_MAX_STATES / 64 {
+        QC_MAX_STATES
+    } else {
+        ml * 64 + 64
+    }
+}
+
+priv fn qc_copy_state(mut c: QueryCursor, q: Query, state_idx: u64) -> bool {
+    let orig = c.states[state_idx]
+    let copy = orig
+    copy.capture_list_id = QC_NONE
+    if orig.capture_list_id != QC_NONE {
+        let new_lid = qc_prepare_capture_list(mut c, q, QC_NONE, state_idx)
+        if new_lid == QC_NONE {
+            return false
+        }
+        let src_lid = c.states[state_idx].capture_list_id
+        qc_pool_copy_into(mut c.pool, new_lid, src_lid)
+        if copy.consumed_capture_count > 0 {
+            qc_pool_advance_read(mut c.pool, new_lid, copy.consumed_capture_count.to_u32())
+        }
+        copy.capture_list_id = new_lid
+    } else {
+        // Bound in-progress uncaptured states strictly in proportion to `match_limit` (including
+        // 0 and 1) so uncaptured branching patterns cannot grow `c.states` without bound.
+        if c.states.len() >= qc_uncaptured_state_cap(c.pool.max_lists) {
+            c.did_exceed_match_limit = true
+            return false
+        }
+    }
+    qc_insert_state(mut c.states, state_idx + 1, copy)
+    true
+}
+
+priv fn qc_add_state(mut c: QueryCursor, q: Query, entry: PatternEntry) {
+    let step = q.steps[entry.step_index.to_u64()]
+    let sd = step.depth.to_u32()
+    if c.depth < sd {
+        return
+    }
+    if c.states.len() >= qc_uncaptured_state_cap(c.pool.max_lists) {
+        c.did_exceed_match_limit = true
+        return
+    }
+    let start_depth = c.depth - sd
+    let idx = c.states.len()
+    while idx > 0 {
+        let prev = c.states[idx - 1]
+        if prev.start_depth < start_depth {
+            break
+        }
+        if prev.start_depth == start_depth {
+            if prev.pattern_index == entry.pattern_index && prev.step_index == entry.step_index {
+                return
+            }
+            // Keep `<=` (matching `ts_query_cursor__add_state`) to preserve FIFO order within
+            // the same `(start_depth, pattern_index)` under `match_limit` tie-breaking.
+            if prev.pattern_index <= entry.pattern_index {
+                break
+            }
+        }
+        idx -= 1
+    }
+    let flags: u8 = QS_SEEKING_IMM | if sd == 1 { QS_NEEDS_PARENT } else { 0 }
+    qc_insert_state(mut c.states, idx, QueryState {
+        id: QC_NONE,
+        capture_list_id: QC_NONE,
+        heap_insert_order: QC_NONE_U64,
+        start_depth: start_depth,
+        step_index: entry.step_index,
+        pattern_index: entry.pattern_index,
+        consumed_capture_count: 0,
+        flags: flags,
+        _pad: 0,
+        _pad2: 0,
+    })
+}
+
+priv fn qc_step_is_fallible(q: Query, step_index: u32) -> bool {
+    let step = q.steps[step_index.to_u64()]
+    let i = step_index.to_u64() + 1
+    let n = q.steps.len()
+    while i < n && (q.steps[i].flags & (Q_FLAG_IS_PASS_THROUGH | Q_FLAG_IS_EPSILON)) != 0 {
+        i += 1
+    }
+    if i >= n {
+        return false
+    }
+    let next = q.steps[i]
+    next.depth != Q_STEP_DONE
+        && (next.depth > step.depth || (next.depth == step.depth && (next.flags & Q_FLAG_IS_IMMEDIATE) != 0))
+        && ((next.flags & Q_FLAG_PARENT_GUARANTEED) == 0 || step.symbol == 0)
+}
+
+priv fn qc_should_descend(c: QueryCursor, q: Query, node_intersects_range: bool) -> bool {
+    // Allow descending one extra level when a wildcard-root-skipped entry (`depth == 1`) can
+    // still start a pattern at `start_depth <= max_start_depth` (e.g. `(_ (id))` at depth 0).
+    let eff_max = if q.has_needs_parent && c.max_start_depth < std.u32.MAX {
+        c.max_start_depth + 1
+    } else {
+        c.max_start_depth
+    }
+    if node_intersects_range && c.depth < eff_max {
+        return true
+    }
+    let i: u64 = 0
+    while i < c.states.len() {
+        let st = c.states[i]
+        let next = q.steps[st.step_index.to_u64()]
+        if next.depth != Q_STEP_DONE && st.start_depth + next.depth.to_u32() > c.depth {
+            return true
+        }
+        i += 1
+    }
+    if c.depth >= eff_max {
+        return false
+    }
+    if !c.on_visible_node {
+        return q.has_rootless
+    }
+    false
+}
+
+/// Start matching every candidate entry in `entries[lo..hi]` on the current visible node.
+priv fn qc_try_start_slice(
+    mut c: QueryCursor,
+    q: Query,
+    entries: Vec<PatternEntry>,
+    lo: u64,
+    hi: u64,
+    node_intersects_range: bool,
+    parent_intersects_range: bool,
+    parent_is_error: bool,
+    field_id: u16,
+) {
+    let i = lo
+    while i < hi {
+        let pe = entries[i]
+        let step = q.steps[pe.step_index.to_u64()]
+        let sd = step.depth.to_u32()
+        if c.depth >= sd {
+            let start_depth = c.depth - sd
+            let ok_range = if pe.is_rooted {
+                node_intersects_range
+            } else {
+                parent_intersects_range && !parent_is_error
+            }
+            if ok_range && (step.field == 0 || step.field == field_id) && start_depth <= c.max_start_depth {
+                qc_add_state(mut c, q, pe)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Advance the embedded DFS cursor until at least one pattern completes (or a definite step is
+/// reached when `stop_on_definite` is true). Mirrors `ts_query_cursor__advance`.
+priv fn qc_advance(mut c: QueryCursor, q: Query, tree: Tree, lang: Language, stop_on_definite: bool) -> bool {
+    let did_match = false
+    loop {
+        if c.halted {
+            while c.states.len() > 0 {
+                let top = c.states.len() - 1
+                qc_pool_release(mut c.pool, c.states[top].capture_list_id)
+                c.states.truncate(top)
+            }
+            return did_match
+        }
+        if did_match {
+            return true
+        }
+
+        if c.ascending {
+            if c.on_visible_node {
+                let deleted: u64 = 0
+                let n = c.states.len()
+                let i: u64 = 0
+                while i < n {
+                    let st = c.states[i]
+                    let step = q.steps[st.step_index.to_u64()]
+                    if step.depth == Q_STEP_DONE && (st.start_depth > c.depth || c.depth == 0) {
+                        qc_push_finished(mut c, st)
+                        did_match = true
+                        deleted += 1
+                    } else if step.depth != Q_STEP_DONE && st.start_depth + step.depth.to_u32() > c.depth {
+                        qc_pool_release(mut c.pool, st.capture_list_id)
+                        deleted += 1
+                    } else if deleted > 0 {
+                        c.states[i - deleted] = st
+                    }
+                    i += 1
+                }
+                if deleted > 0 {
+                    c.states.truncate(n - deleted)
+                }
+            }
+
+            let step_res = qc_goto_next_sibling_internal(mut c.stack, tree, lang)
+            match step_res {
+                .Visible => {
+                    if !c.on_visible_node {
+                        c.depth += 1
+                        c.on_visible_node = true
+                    }
+                    c.ascending = false
+                },
+                .Hidden => {
+                    if c.on_visible_node {
+                        c.depth -= 1
+                        c.on_visible_node = false
+                    }
+                    c.ascending = false
+                },
+                .None => {
+                    if qc_goto_parent(mut c.stack) {
+                        if c.on_visible_node {
+                            c.depth -= 1
+                        } else {
+                            c.on_visible_node = true
+                        }
+                    } else {
+                        c.halted = true
+                    }
+                },
+            }
+        } else {
+            let cur_idx = c.stack.len() - 1
+            let node = qc_entry_node(tree, lang, c.stack, c.root_alias_symbol, cur_idx)
+            let parent_opt = qc_parent_node_idx(c.stack)
+            let parent_intersects_range = true
+            let parent_is_error = false
+            if parent_opt is .Some(pidx) {
+                let pn = qc_entry_node(tree, lang, c.stack, c.root_alias_symbol, pidx)
+                let pr = QcRange {
+                    start_byte: pn.start_byte,
+                    end_byte: pn.end_byte,
+                    start_point: pn.start_point,
+                    end_point: pn.end_point,
+                }
+                parent_intersects_range = qc_range_intersects(pr, c.included_range)
+                let psym = q_canon_sym(q.public_sym, pn.kind_symbol())
+                parent_is_error = psym == SYM_ERROR || pn.is_error()
+            }
+            let nr = QcRange {
+                start_byte: node.start_byte,
+                end_byte: node.end_byte,
+                start_point: node.start_point,
+                end_point: node.end_point,
+            }
+            let node_intersects_range = parent_intersects_range && qc_range_intersects(nr, c.included_range)
+            let node_intersects_containing = qc_range_intersects(nr, c.containing_range)
+            let node_within_containing = qc_range_within(nr, c.containing_range)
+
+            if node_within_containing && c.on_visible_node {
+                let symbol = q_canon_sym(q.public_sym, node.kind_symbol())
+                let is_named = node.is_named()
+                let is_missing = node.is_missing()
+                let status = qc_current_status(c.stack, tree, lang, mut c.named_work)
+                let is_err = symbol == SYM_ERROR || node.is_error()
+                let eff_sym: u16 = if is_err { SYM_ERROR } else { symbol }
+
+                // 1. Wildcard root entries (bucket 0, skipped on `ERROR`).
+                if !is_err && q.sym_pat_off.len() > 1 {
+                    let wlo = q.sym_pat_off[0].to_u64()
+                    let whi = q.sym_pat_off[1].to_u64()
+                    if wlo < whi {
+                        qc_try_start_slice(mut c, q, q.pattern_map, wlo, whi, node_intersects_range, parent_intersects_range, parent_is_error, status.field_id)
+                    }
+                    // 2. Standalone supertype root entries (indexed by supertype symbol).
+                    let si: u8 = 0
+                    while si < status.supertype_len {
+                        let sup = status.supertypes[si.to_u64()].to_u64()
+                        if sup + 1 < q.sym_pat_off.len() {
+                            let slo = q.sym_pat_off[sup].to_u64()
+                            let shi = q.sym_pat_off[sup + 1].to_u64()
+                            if slo < shi {
+                                qc_try_start_slice(mut c, q, q.pattern_map, slo, shi, node_intersects_range, parent_intersects_range, parent_is_error, status.field_id)
+                            }
+                        }
+                        si += 1
+                    }
+                }
+
+                // 3. Exact symbol root entries (or `error_pats` for `SYM_ERROR`).
+                if eff_sym == SYM_ERROR {
+                    if q.error_pats.len() > 0 {
+                        qc_try_start_slice(mut c, q, q.error_pats, 0, q.error_pats.len(), node_intersects_range, parent_intersects_range, parent_is_error, status.field_id)
+                    }
+                } else {
+                    let su = eff_sym.to_u64()
+                    if su + 1 < q.sym_pat_off.len() {
+                        let lo = q.sym_pat_off[su].to_u64()
+                        let hi = q.sym_pat_off[su + 1].to_u64()
+                        if lo < hi {
+                            qc_try_start_slice(mut c, q, q.pattern_map, lo, hi, node_intersects_range, parent_intersects_range, parent_is_error, status.field_id)
+                        }
+                    }
+                }
+
+                // 4. Advance all active in-progress states at `c.depth`.
+                let j: u64 = 0
+                while j < c.states.len() {
+                    let st = c.states[j]
+                    if (st.flags & QS_DEAD) != 0 {
+                        qc_pool_release(mut c.pool, st.capture_list_id)
+                        qc_erase_state(mut c.states, j)
+                        continue
+                    }
+                    c.states[j].flags &= (255 ^ QS_HAS_ALTS)
+                    let step = q.steps[st.step_index.to_u64()]
+                    if step.depth == Q_STEP_DONE || st.start_depth + step.depth.to_u32() != c.depth {
+                        j += 1
+                        continue
+                    }
+
+                    let step_missing = (step.flags & Q_FLAG_IS_MISSING) != 0
+                    let step_named = (step.flags & Q_FLAG_IS_NAMED) != 0
+                    let step_imm = (step.flags & Q_FLAG_IS_IMMEDIATE) != 0
+                    let step_last = (step.flags & Q_FLAG_IS_LAST_CHILD) != 0
+
+                    let does_match = if step.symbol == 0 {
+                        if step_missing {
+                            is_missing
+                        } else {
+                            !is_err && (is_named || !step_named)
+                        }
+                    } else {
+                        eff_sym == step.symbol && (!step_missing || is_missing)
+                    }
+
+                    let later_can_match = status.has_later_siblings
+                    if (step_imm && is_named && (st.flags & QS_SKIPPED_QUANT) == 0)
+                        || (st.flags & QS_SEEKING_IMM) != 0
+                    {
+                        later_can_match = false
+                    }
+                    if step_last && status.has_later_named_siblings {
+                        does_match = false
+                    }
+                    if step.supertype_symbol != 0 && does_match {
+                        let has_sup = false
+                        let sk: u8 = 0
+                        while sk < status.supertype_len {
+                            if status.supertypes[sk.to_u64()] == step.supertype_symbol {
+                                has_sup = true
+                                break
+                            }
+                            sk += 1
+                        }
+                        if !has_sup {
+                            does_match = false
+                        }
+                    }
+                    if step.field != 0 {
+                        if step.field == status.field_id {
+                            if !status.can_have_later_same_field {
+                                later_can_match = false
+                            }
+                        } else {
+                            does_match = false
+                        }
+                    }
+                    if step.neg_len > 0 && does_match {
+                        let ns = step.neg_start.to_u64()
+                        let nl = step.neg_len.to_u64()
+                        let ni: u64 = 0
+                        while ni < nl {
+                            let nfid = q.negated_fields[ns + ni]
+                            if qc_node_has_field(tree, lang, node.id, nfid, mut c.field_work) {
+                                does_match = false
+                                break
+                            }
+                            ni += 1
+                        }
+                    }
+
+                    if !does_match {
+                        if !later_can_match {
+                            qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+                            qc_erase_state(mut c.states, j)
+                        } else {
+                            j += 1
+                        }
+                        continue
+                    }
+
+                    let copy_count: u64 = 0
+                    if later_can_match
+                        && ((step.flags & Q_FLAG_CONTAINS_CAPTURES) != 0 || qc_step_is_fallible(q, st.step_index))
+                    {
+                        if qc_copy_state(mut c, q, j) {
+                            copy_count += 1
+                        }
+                    }
+
+                    // If wildcard root optimization deferred matching the parent node, resolve it now.
+                    if (c.states[j].flags & QS_NEEDS_PARENT) != 0 {
+                        if parent_opt is .Some(pidx) {
+                            let pnode = qc_entry_node(tree, lang, c.stack, c.root_alias_symbol, pidx)
+                            let pr = QcRange {
+                                start_byte: pnode.start_byte,
+                                end_byte: pnode.end_byte,
+                                start_point: pnode.start_point,
+                                end_point: pnode.end_point,
+                            }
+                            c.states[j].flags &= (255 ^ QS_NEEDS_PARENT)
+                            if !qc_range_within(pr, c.containing_range) {
+                                qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+                                c.states[j].capture_list_id = QC_NONE
+                                c.states[j].flags |= QS_DEAD
+                            } else {
+                                let wi = st.step_index.to_u64()
+                                while wi > 0 {
+                                    wi -= 1
+                                    let ws = q.steps[wi]
+                                    if (ws.flags & Q_FLAG_CTRL_MASK) == 0 && ws.depth == 0 {
+                                        let w_named = (ws.flags & Q_FLAG_IS_NAMED) != 0
+                                        if pnode.is_error() || (w_named && !pnode.is_named()) {
+                                            qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+                                            c.states[j].capture_list_id = QC_NONE
+                                            c.states[j].flags |= QS_DEAD
+                                        } else if ws.cap_len > 0 {
+                                            qc_capture_step(mut c, q, j, ws, pnode)
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                        } else {
+                            qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+                            c.states[j].capture_list_id = QC_NONE
+                            c.states[j].flags |= QS_DEAD
+                        }
+                    }
+
+                    if step.cap_len > 0 {
+                        qc_capture_step(mut c, q, j, step, node)
+                    }
+
+                    if (c.states[j].flags & QS_DEAD) != 0 {
+                        qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+                        qc_erase_state(mut c.states, j)
+                        j += copy_count
+                        continue
+                    }
+
+                    let next_si = st.step_index + 1
+                    c.states[j].step_index = next_si
+                    let next_step = q.steps[next_si.to_u64()]
+                    if step.symbol == 0 && !step_named && (next_step.flags & Q_FLAG_IS_IMMEDIATE) != 0 {
+                        c.states[j].flags |= QS_SEEKING_IMM
+                    } else {
+                        c.states[j].flags &= (255 ^ QS_SEEKING_IMM)
+                    }
+                    c.states[j].flags &= (255 ^ QS_SKIPPED_QUANT)
+                    if stop_on_definite && (next_step.flags & Q_FLAG_ROOT_GUARANTEED) != 0 {
+                        did_match = true
+                    }
+
+                    // Expand dead-ends, pass-throughs, epsilon forks, and alternatives iteratively
+                    // with a visited-(step, mode) set so zero-width cycles cannot loop or OOM.
+                    if next_step.alt_step != Q_STEP_NONE {
+                        qc_exp_reset(mut c)
+                        let _ = qc_exp_try_insert(mut c, qc_exp_key(next_si, c.states[j].flags))
+                        let k = j
+                        let end_idx = j + 1
+                        while k < end_idx {
+                            let cur_flags = c.states[k].flags
+                            if (cur_flags & QS_DEAD) != 0 {
+                                k += 1
+                                continue
+                            }
+                            let csi = c.states[k].step_index
+                            let cs = q.steps[csi.to_u64()]
+                            if cs.alt_step != Q_STEP_NONE {
+                                let block_skip = (cs.flags & Q_FLAG_ALT_IS_SKIP) != 0
+                                    && (cs.flags & Q_FLAG_IS_LAST_CHILD) != 0
+                                    && status.has_later_named_siblings
+                                let alt_flags = cur_flags
+                                if (cs.flags & Q_FLAG_ALT_IS_SKIP) != 0 {
+                                    if (cs.flags & Q_FLAG_IS_IMMEDIATE) == 0 {
+                                        let skip_target = q.steps[cs.alt_step.to_u64()]
+                                        if skip_target.depth == cs.depth {
+                                            alt_flags |= QS_SKIPPED_QUANT
+                                        }
+                                    } else if (cs.flags & Q_FLAG_SKIP_FIRST_CHILD) != 0
+                                        || ((cs.flags & Q_FLAG_CTRL_MASK) == 0 && csi > 0 && q.steps[csi.to_u64() - 1].depth < cs.depth)
+                                    {
+                                        alt_flags |= QS_SEEKING_IMM
+                                    }
+                                }
+                                if (cs.flags & Q_FLAG_IS_DEAD_END) != 0 {
+                                    if !block_skip && qc_exp_try_insert(mut c, qc_exp_key(cs.alt_step, alt_flags)) {
+                                        c.states[k].step_index = cs.alt_step
+                                        c.states[k].flags = alt_flags
+                                    } else {
+                                        qc_pool_release(mut c.pool, c.states[k].capture_list_id)
+                                        c.states[k].capture_list_id = QC_NONE
+                                        c.states[k].flags |= QS_DEAD
+                                        k += 1
+                                    }
+                                    continue
+                                }
+                                let is_pt = (cs.flags & Q_FLAG_IS_PASS_THROUGH) != 0
+                                let is_fall = is_pt || (cs.flags & Q_FLAG_IS_EPSILON) != 0
+                                if is_pt {
+                                    alt_flags |= QS_SEEKING_IMM
+                                }
+                                let want_alt = !block_skip && qc_exp_try_insert(mut c, qc_exp_key(cs.alt_step, alt_flags))
+                                if is_fall {
+                                    let want_ft = qc_exp_try_insert(mut c, qc_exp_key(csi + 1, cur_flags))
+                                    if want_ft {
+                                        c.states[k].step_index = csi + 1
+                                        if want_alt && qc_copy_state(mut c, q, k) {
+                                            end_idx += 1
+                                            copy_count += 1
+                                            c.states[k + 1].step_index = cs.alt_step
+                                            c.states[k + 1].flags = alt_flags
+                                        }
+                                    } else if want_alt {
+                                        c.states[k].step_index = cs.alt_step
+                                        c.states[k].flags = alt_flags
+                                    } else {
+                                        qc_pool_release(mut c.pool, c.states[k].capture_list_id)
+                                        c.states[k].capture_list_id = QC_NONE
+                                        c.states[k].flags |= QS_DEAD
+                                        k += 1
+                                    }
+                                    continue
+                                }
+                                if want_alt && qc_copy_state(mut c, q, k) {
+                                    end_idx += 1
+                                    copy_count += 1
+                                    c.states[k + 1].step_index = cs.alt_step
+                                    c.states[k + 1].flags = alt_flags
+                                }
+                                k += 1
+                            } else {
+                                k += 1
+                            }
+                        }
+                    }
+
+                    j += 1 + copy_count
+                }
+
+                // 5. Stable-sort and enforce longest-match deduplication + harvest finished states.
+                qc_sort_states_by_capture(mut c)
+                let dj: u64 = 0
+                while dj < c.states.len() {
+                    if (c.states[dj].flags & QS_DEAD) != 0 {
+                        qc_pool_release(mut c.pool, c.states[dj].capture_list_id)
+                        qc_erase_state(mut c.states, dj)
+                        continue
+                    }
+                    let did_remove = false
+                    let dk = dj + 1
+                    while dk < c.states.len() {
+                        let st = c.states[dj]
+                        let other = c.states[dk]
+                        if other.start_depth != st.start_depth || other.pattern_index != st.pattern_index {
+                            break
+                        }
+                        if (other.flags & QS_DEAD) != 0 {
+                            dk += 1
+                            continue
+                        }
+                        let st_len = qc_pool_len(c.pool, st.capture_list_id)
+                        let ot_len = qc_pool_len(c.pool, other.capture_list_id)
+                        if st_len > 0 && ot_len > 0 {
+                            let ot_first = qc_pool_get(c.pool, other.capture_list_id, 0).node.start_byte
+                            let st_last = qc_pool_last_node(c.pool, st.capture_list_id).end_byte
+                            if ot_first > st_last {
+                                break
+                            }
+                        }
+                        let (l_contains_r, r_contains_l) = qc_compare_captures(c.pool, st.capture_list_id, other.capture_list_id)
+                        let st_seek = (st.flags & QS_SEEKING_IMM) != 0
+                        let ot_seek = (other.flags & QS_SEEKING_IMM) != 0
+                        if l_contains_r {
+                            if st.step_index == other.step_index && (ot_seek || !st_seek) {
+                                qc_pool_release(mut c.pool, other.capture_list_id)
+                                qc_erase_state(mut c.states, dk)
+                                continue
+                            }
+                            c.states[dk].flags |= QS_HAS_ALTS
+                        }
+                        if r_contains_l {
+                            if st.step_index == other.step_index && (st_seek || !ot_seek) {
+                                qc_pool_release(mut c.pool, st.capture_list_id)
+                                qc_erase_state(mut c.states, dj)
+                                did_remove = true
+                                break
+                            }
+                            c.states[dj].flags |= QS_HAS_ALTS
+                        }
+                        dk += 1
+                    }
+                    if did_remove {
+                        continue
+                    }
+                    let st = c.states[dj]
+                    let nstep = q.steps[st.step_index.to_u64()]
+                    if nstep.depth == Q_STEP_DONE && (st.flags & QS_HAS_ALTS) == 0 {
+                        qc_push_finished(mut c, st)
+                        qc_erase_state(mut c.states, dj)
+                        did_match = true
+                        continue
+                    }
+                    dj += 1
+                }
+            }
+
+            if node_intersects_containing && qc_should_descend(c, q, node_intersects_range) {
+                let down = qc_goto_first_child_internal(mut c.stack, tree, lang)
+                match down {
+                    .Visible => {
+                        c.depth += 1
+                        c.on_visible_node = true
+                        continue
+                    },
+                    .Hidden => {
+                        c.on_visible_node = false
+                        continue
+                    },
+                    .None => {},
+                }
+            }
+            c.ascending = true
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Public `QueryCursor` API
+// -----------------------------------------------------------------------------
+
+/// Allocate a new reusable `QueryCursor` with unbounded range, depth, and match limit.
+pub fn query_cursor_new() -> QueryCursor {
+    QueryCursor {
+        stack: Vec.with_capacity<QcCursorEntry>(32),
+        root_alias_symbol: 0,
+        states: Vec.with_capacity<QueryState>(16),
+        finished_states: Vec.with_capacity<QueryState>(16),
+        finished_heap_size: 0,
+        pool: qc_pool_new(),
+        out_captures: Vec.with_capacity<QueryCapture>(16),
+        out_list_id: QC_NONE,
+        out_list_gen: 0,
+        out_tail_chunk: QC_NONE,
+        out_tail_off: 0,
+        named_work: Vec.with_capacity<u32>(16),
+        field_work: Vec.with_capacity<QcFieldWork>(16),
+        exp_ht_keys: Vec.new<u64>(),
+        exp_ht_gen: Vec.new<u32>(),
+        exp_gen: 0,
+        exp_count: 0,
+        depth: 0,
+        max_start_depth: std.u32.MAX,
+        included_range: qc_full_range(),
+        containing_range: qc_full_range(),
+        next_state_id: 0,
+        next_finished_id: 0,
+        on_visible_node: true,
+        ascending: false,
+        halted: true,
+        did_exceed_match_limit: false,
+    }
+}
+
+/// Reset internal cursor state while keeping allocated `Vec` capacities and range/depth/limit config.
+priv fn qc_reset_common(mut c: QueryCursor) {
+    c.stack.clear()
+    c.states.clear()
+    c.finished_states.clear()
+    c.finished_heap_size = 0
+    qc_pool_reset(mut c.pool)
+    c.out_captures.clear()
+    qc_invalidate_out(mut c)
+    c.next_state_id = 0
+    c.next_finished_id = 0
+    c.depth = 0
+    c.on_visible_node = true
+    c.ascending = false
+    c.halted = false
+    c.did_exceed_match_limit = false
+}
+
+/// Begin iterating matches rooted at `root_id` (assumed at tree root offset `0`; use
+/// `query_cursor_exec_at` for a non-root `QueryNode` so coordinates remain absolute).
+pub fn query_cursor_exec(mut c: QueryCursor, tree: Tree, root_id: u32) {
+    qc_reset_common(mut c)
+    c.root_alias_symbol = 0
+    if root_id == NODE_NONE || root_id.to_u64() >= tree.nodes.len() {
+        c.halted = true
+        return
+    }
+    let rn = tree.nodes[root_id.to_u64()]
+    let start_pt = if (rn.flags & FLAG_HAS_NEWLINE) == 0 {
+        Point { row: 0, col: rn.pad_bytes }
+    } else {
+        let pe = node_point_extent(tree, rn)
+        Point { row: pe.pad_row, col: pe.pad_col }
+    }
+    c.stack.push(QcCursorEntry {
+        node_id: root_id,
+        child_index: 0,
+        sibling_count: 1,
+        structural_child_index: 0,
+        parent_children_start: 0,
+        parent_prod_id: 0,
+        alias_symbol: 0,
+        start_byte: rn.pad_bytes,
+        start_point: start_pt,
+        is_visible: true,
+        is_extra: (rn.flags & FLAG_EXTRA) != 0,
+        _pad: 0,
+    })
+}
+
+/// Begin iterating matches starting at `tree`'s root node.
+pub fn query_cursor_exec_root(mut c: QueryCursor, tree: Tree) {
+    query_cursor_exec(mut c, tree, tree.root)
+}
+
+/// Begin iterating matches rooted at `node`, preserving its absolute byte/point position and alias.
+pub fn query_cursor_exec_at(mut c: QueryCursor, tree: Tree, node: QueryNode) {
+    qc_reset_common(mut c)
+    if node.id == NODE_NONE || node.id.to_u64() >= tree.nodes.len() {
+        c.root_alias_symbol = 0
+        c.halted = true
+        return
+    }
+    let rn = tree.nodes[node.id.to_u64()]
+    let is_extra = (rn.flags & FLAG_EXTRA) != 0
+    c.root_alias_symbol = if is_extra { 0 } else { node.alias_symbol }
+    c.stack.push(QcCursorEntry {
+        node_id: node.id,
+        child_index: 0,
+        sibling_count: 1,
+        structural_child_index: 0,
+        parent_children_start: 0,
+        parent_prod_id: 0,
+        alias_symbol: 0,
+        start_byte: node.start_byte,
+        start_point: node.start_point,
+        is_visible: true,
+        is_extra: is_extra,
+        _pad: 0,
+    })
+}
+
+/// Restrict returned matches/captures to intersect `[start, end)`. Passing `end == 0` removes
+/// the upper bound (`std.u32.MAX`). Returns `false` if `start > end`.
+pub fn query_cursor_set_byte_range(mut c: QueryCursor, start: u32, end: u32) -> bool {
+    let eff_end = if end == 0 { std.u32.MAX } else { end }
+    if start > eff_end {
+        return false
+    }
+    c.included_range.start_byte = start
+    c.included_range.end_byte = eff_end
+    true
+}
+
+/// Restrict returned matches/captures to intersect `[start, end)`. Passing `end == (0, 0)` removes
+/// the upper bound. Returns `false` if `start > end`.
+pub fn query_cursor_set_point_range(mut c: QueryCursor, start: Point, end: Point) -> bool {
+    let eff_end = if end.row == 0 && end.col == 0 { QC_POINT_MAX } else { end }
+    if qc_point_gt(start, eff_end) {
+        return false
+    }
+    c.included_range.start_point = start
+    c.included_range.end_point = eff_end
+    true
+}
+
+/// Restrict matching nodes to lie completely within `[start, end)`. Passing `end == 0` unbounds.
+pub fn query_cursor_set_containing_byte_range(mut c: QueryCursor, start: u32, end: u32) -> bool {
+    let eff_end = if end == 0 { std.u32.MAX } else { end }
+    if start > eff_end {
+        return false
+    }
+    c.containing_range.start_byte = start
+    c.containing_range.end_byte = eff_end
+    true
+}
+
+/// Restrict matching nodes to lie completely within `[start, end)`. Passing `end == (0, 0)` unbounds.
+pub fn query_cursor_set_containing_point_range(mut c: QueryCursor, start: Point, end: Point) -> bool {
+    let eff_end = if end.row == 0 && end.col == 0 { QC_POINT_MAX } else { end }
+    if qc_point_gt(start, eff_end) {
+        return false
+    }
+    c.containing_range.start_point = start
+    c.containing_range.end_point = eff_end
+    true
+}
+
+/// Set the maximum number of simultaneous in-progress/pending capture lists tracked by `c`.
+/// When finite, total in-progress states added or copied without captures are also capped at `limit * 64 + 64` (clamped to
+/// `1_048_576`) to prevent unbounded memory growth on uncaptured branching queries.
+pub fn query_cursor_set_match_limit(mut c: QueryCursor, limit: u32) {
+    c.pool.max_lists = limit
+}
+
+/// Return the active match limit for `c`.
+@inline(always)
+pub fn query_cursor_match_limit(c: QueryCursor) -> u32 {
+    c.pool.max_lists
+}
+
+/// Return whether `c` evicted an in-progress match due to `match_limit` during the latest run.
+@inline(always)
+pub fn query_cursor_did_exceed_match_limit(c: QueryCursor) -> bool {
+    c.did_exceed_match_limit
+}
+
+/// Cap the visible depth at which new patterns may begin (`Some(0)` matches only at the root).
+pub fn query_cursor_set_max_start_depth(mut c: QueryCursor, depth: Option<u32>) {
+    c.max_start_depth = depth ?? std.u32.MAX
+}
+
+/// Return the borrowed capture slice for `m`, valid until the next `next_match`, `next_capture`,
+/// or `exec` call on `c`.
+pub fn query_cursor_captures(c: QueryCursor, m: QueryMatch) -> [QueryCapture] from { c } {
+    let cnt = m.capture_count.to_u64()
+    let s = m.cap_start.to_u64()
+    let len = c.out_captures.len()
+    if cnt == 0 || s > len || cnt > len - s {
+        return c.out_captures[0..0]
+    }
+    c.out_captures[s..s + cnt]
+}
+
+/// Remove a pending or in-progress match with `match_id` so none of its remaining captures yield.
+pub fn query_cursor_remove_match(mut c: QueryCursor, match_id: u32) {
+    if match_id == QC_NONE {
+        return
+    }
+    if c.finished_heap_size > 0 {
+        qc_heapify_finished(mut c)
+    }
+    let i: u64 = 0
+    while i < c.finished_states.len() {
+        if c.finished_states[i].id == match_id {
+            qc_pool_release(mut c.pool, c.finished_states[i].capture_list_id)
+            if c.finished_heap_size > 0 {
+                qc_finished_erase_heap(mut c.finished_states, i, c.pool)
+                c.finished_heap_size = c.finished_states.len().to_u32()
+            } else {
+                qc_erase_state(mut c.finished_states, i)
+            }
+            return
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < c.states.len() {
+        if c.states[j].id == match_id {
+            qc_pool_release(mut c.pool, c.states[j].capture_list_id)
+            qc_erase_state(mut c.states, j)
+            return
+        }
+        j += 1
+    }
+}
+
+/// Return the next completed match in FIFO discovery order (matches `ts_query_cursor_next_match`).
+/// Each match retains at most `65,535` captures (`std.u16.MAX`).
+pub fn query_cursor_next_match(mut c: QueryCursor, q: Query, tree: Tree, lang: Language) -> Option<QueryMatch> {
+    if c.finished_states.len() == 0 {
+        if !qc_advance(mut c, q, tree, lang, false) {
+            return .None
+        }
+    }
+    if c.finished_heap_size > 0 {
+        qc_heapify_finished(mut c)
+    }
+    let best_idx: u64 = 0
+    if c.finished_heap_size > 0 {
+        let i: u64 = 1
+        while i < c.finished_states.len() {
+            if c.finished_states[i].heap_insert_order < c.finished_states[best_idx].heap_insert_order {
+                best_idx = i
+            }
+            i += 1
+        }
+    }
+    let st = c.finished_states[best_idx]
+    let id = if st.id == QC_NONE {
+        qc_alloc_state_id(mut c)
+    } else {
+        st.id
+    }
+    let (cap_start, cap_count) = qc_materialize_for(mut c, st.capture_list_id)
+    qc_pool_release(mut c.pool, st.capture_list_id)
+    qc_invalidate_out(mut c)
+    if c.finished_heap_size > 0 {
+        qc_finished_erase_heap(mut c.finished_states, best_idx, c.pool)
+        c.finished_heap_size = c.finished_states.len().to_u32()
+    } else {
+        qc_erase_state(mut c.finished_states, best_idx)
+    }
+    .Some(QueryMatch {
+        id: id,
+        pattern: PatternId.from_u16(st.pattern_index),
+        cap_start: cap_start,
+        capture_count: cap_count,
+    })
+}
+
+/// Return the next capture ordered by `(start_byte, pattern_index, discovery_order)`
+/// (matches `ts_query_cursor_next_capture`).
+/// Each match retains at most `65,535` captures (`std.u16.MAX`). Zero-width captures whose end
+/// lies at `included_range.start` (including `0..0` under the default range) are skipped, matching
+/// `query.c:3642-3645` and `4794-4802` (while `query_cursor_next_match` retains them).
+pub fn query_cursor_next_capture(mut c: QueryCursor, q: Query, tree: Tree, lang: Language) -> Option<QueryCaptureHit> {
+    loop {
+        qc_heapify_finished(mut c)
+        let (found_unf, unf_idx, unf_byte, unf_pat, unf_def) = qc_first_in_progress_capture(mut c, q, true)
+
+        let have_fin = false
+        let fin_byte = unf_byte
+        let fin_pat = unf_pat
+        while c.finished_states.len() > 0 {
+            let st = c.finished_states[0]
+            let clen = qc_pool_len(c.pool, st.capture_list_id)
+            if st.consumed_capture_count.to_u32() >= clen {
+                qc_pool_release(mut c.pool, st.capture_list_id)
+                qc_finished_pop(mut c.finished_states, c.pool)
+                c.finished_heap_size = c.finished_states.len().to_u32()
+                continue
+            }
+            let node = qc_pool_get(c.pool, st.capture_list_id, st.consumed_capture_count.to_u32()).node
+            let precedes = node.end_byte <= c.included_range.start_byte
+                || qc_point_lte(node.end_point, c.included_range.start_point)
+            let follows = node.start_byte >= c.included_range.end_byte
+                || qc_point_gte(node.start_point, c.included_range.end_point)
+            if precedes || follows {
+                let next_c = c.finished_states[0].consumed_capture_count + 1
+                c.finished_states[0].consumed_capture_count = next_c
+                qc_pool_advance_read(mut c.pool, st.capture_list_id, next_c.to_u32())
+                qc_sift_down(mut c.finished_states, 0, c.pool)
+                continue
+            }
+            let sb = node.start_byte
+            let pi = st.pattern_index.to_u32()
+            if sb < fin_byte || (sb == fin_byte && pi < fin_pat) {
+                have_fin = true
+            }
+            break
+        }
+
+        if have_fin {
+            if c.finished_states[0].id == QC_NONE {
+                c.finished_states[0].id = qc_alloc_state_id(mut c)
+            }
+            let st = c.finished_states[0]
+            let (cap_start, cap_count) = qc_materialize_for(mut c, st.capture_list_id)
+            let cap_idx = st.consumed_capture_count
+            let next_c = cap_idx + 1
+            c.finished_states[0].consumed_capture_count = next_c
+            qc_pool_advance_read(mut c.pool, st.capture_list_id, next_c.to_u32())
+            qc_sift_down(mut c.finished_states, 0, c.pool)
+            return .Some(QueryCaptureHit {
+                info: QueryMatch {
+                    id: st.id,
+                    pattern: PatternId.from_u16(st.pattern_index),
+                    cap_start: cap_start,
+                    capture_count: cap_count,
+                },
+                capture_index: cap_idx,
+            })
+        }
+
+        if unf_def && found_unf {
+            let st = c.states[unf_idx]
+            let node = qc_pool_get(c.pool, st.capture_list_id, st.consumed_capture_count.to_u32()).node
+            if node.start_byte >= c.included_range.end_byte
+                || qc_point_gte(node.start_point, c.included_range.end_point)
+            {
+                let next_c = c.states[unf_idx].consumed_capture_count + 1
+                c.states[unf_idx].consumed_capture_count = next_c
+                qc_pool_advance_read(mut c.pool, st.capture_list_id, next_c.to_u32())
+                continue
+            }
+            if st.id == QC_NONE {
+                c.states[unf_idx].id = qc_alloc_state_id(mut c)
+                st = c.states[unf_idx]
+            }
+            let (cap_start, cap_count) = qc_materialize_for(mut c, st.capture_list_id)
+            let cap_idx = st.consumed_capture_count
+            let next_c = cap_idx + 1
+            c.states[unf_idx].consumed_capture_count = next_c
+            qc_pool_advance_read(mut c.pool, st.capture_list_id, next_c.to_u32())
+            return .Some(QueryCaptureHit {
+                info: QueryMatch {
+                    id: st.id,
+                    pattern: PatternId.from_u16(st.pattern_index),
+                    cap_start: cap_start,
+                    capture_count: cap_count,
+                },
+                capture_index: cap_idx,
+            })
+        }
+
+        if qc_pool_is_empty(c.pool) && found_unf {
+            // Flag the eviction so callers are never silently missing matches (note: pinned C
+            // `tree-sitter @ dd909459` `query.c:4858-4870` omits this assignment).
+            c.did_exceed_match_limit = true
+            qc_pool_release(mut c.pool, c.states[unf_idx].capture_list_id)
+            qc_erase_state(mut c.states, unf_idx)
+        }
+
+        if !qc_advance(mut c, q, tree, lang, true) && c.finished_states.len() == 0 {
+            return .None
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Zero-dependency predicate evaluation
+// -----------------------------------------------------------------------------
+
+/// Caller-supplied regex matcher for `#match?`, `#not-match?`, `#any-match?`, `#any-not-match?`.
+/// `regex_id` is the interned `StringId` in `Query`, allowing callers to pre-compile matchers
+/// indexed by `regex_id.index()` before iterating. Matches are unanchored (substring search).
+pub trait TextMatcher {
+    fn is_match(mut s: Self, regex_id: StringId, text: [u8]) -> bool
+}
+
+/// Default `TextMatcher` returning `false` for every regex predicate when no regex engine is wired.
+@derive(Copy)
+pub struct NoRegexMatcher {}
+
+impl TextMatcher for NoRegexMatcher {
+    @inline(always)
+    fn is_match(mut _s: NoRegexMatcher, _regex_id: StringId, _text: [u8]) -> bool {
+        false
+    }
+}
+
+/// Caller-supplied property oracle for `#is?` and `#is-not?` predicates.
+/// `capture` carries the optional `@name` operand (e.g. `(#is? @x local)`).
+pub trait PropertyProvider {
+    fn has_property(s: Self, capture: Option<CaptureId>, key: [u8], value: Option<[u8]>) -> bool
+}
+
+/// Default `PropertyProvider` reporting all properties absent (`#is-not?` passes, `#is?` fails).
+@derive(Copy)
+pub struct NoProperties {}
+
+impl PropertyProvider for NoProperties {
+    @inline(always)
+    fn has_property(_s: NoProperties, _capture: Option<CaptureId>, _key: [u8], _value: Option<[u8]>) -> bool {
+        false
+    }
+}
+
+@inline
+priv fn qc_node_slice(node: QueryNode, src: [u8]) -> [u8] from { src } {
+    let sb = node.start_byte.to_u64()
+    let eb = node.end_byte.to_u64()
+    if sb <= eb && eb <= src.len() {
+        src[sb..eb]
+    } else {
+        src[0..0]
+    }
+}
+
+priv fn qc_next_cap_idx(captures: [QueryCapture], target: CaptureId, from: u64) -> Option<u64> {
+    for i in from..captures.len() {
+        if captures[i].capture == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@inline
+priv fn qc_slice_len_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        std.slice.cmp(a, b)
+    }
+}
+
+/// Returns `(both_non_empty, all_equal)` across `c1 x c2` in `O(|captures|)` with zero allocation.
+priv fn qc_caps_all_equal(captures: [QueryCapture], src: [u8], c1: CaptureId, c2: CaptureId) -> (bool, bool) {
+    let .Some(first1) = qc_next_cap_idx(captures, c1, 0) else { return (false, true) }
+    let .Some(first2) = qc_next_cap_idx(captures, c2, 0) else { return (false, true) }
+    let ref_txt = qc_node_slice(captures[first1].node, src)
+    for i in first1 + 1..captures.len() {
+        if captures[i].capture == c1 && !qc_node_slice(captures[i].node, src).eq(ref_txt) {
+            return (true, false)
+        }
+    }
+    for i in first2..captures.len() {
+        if captures[i].capture == c2 && !qc_node_slice(captures[i].node, src).eq(ref_txt) {
+            return (true, false)
+        }
+    }
+    (true, true)
+}
+
+/// Returns whether any pair in `c1 x c2` has identical node text. Uses a zero-alloc linear scan
+/// when either side has size `<= 1` or `c1 == c2`, a small direct scan when `n1 * n2 <= 32`, and
+/// deterministic sort + binary search on the smaller side (`O((n1 + n2) log min(n1, n2))`, pure
+/// and collision-attack free) otherwise.
+priv fn qc_caps_any_equal(captures: [QueryCapture], src: [u8], c1: CaptureId, c2: CaptureId) -> bool {
+    if c1 == c2 {
+        return qc_next_cap_idx(captures, c1, 0) is .Some(_)
+    }
+    let n1: u64 = 0
+    let n2: u64 = 0
+    let first1: u64 = 0
+    let first2: u64 = 0
+    for i in 0..captures.len() {
+        let cap = captures[i].capture
+        if cap == c1 {
+            if n1 == 0 { first1 = i }
+            n1 += 1
+        } else if cap == c2 {
+            if n2 == 0 { first2 = i }
+            n2 += 1
+        }
+    }
+    if n1 == 0 || n2 == 0 {
+        return false
+    }
+    let (small_cap, small_n, small_first, big_cap, big_n) = if n1 <= n2 {
+        (c1, n1, first1, c2, n2)
+    } else {
+        (c2, n2, first2, c1, n1)
+    }
+    if small_n == 1 {
+        let ts = qc_node_slice(captures[small_first].node, src)
+        for i in 0..captures.len() {
+            if captures[i].capture == big_cap && qc_node_slice(captures[i].node, src).eq(ts) {
+                return true
+            }
+        }
+        return false
+    }
+    let small = Vec.with_capacity<u64>(small_n)
+    for i in small_first..captures.len() {
+        if captures[i].capture == small_cap {
+            small.push(i)
+        }
+    }
+    if small_n <= 8 && big_n <= 32 / small_n {
+        for i in 0..captures.len() {
+            if captures[i].capture == big_cap {
+                let tb = qc_node_slice(captures[i].node, src)
+                for si in small {
+                    if qc_node_slice(captures[si].node, src).eq(tb) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    small.sort_by(|a: u64, b: u64| -> std.Ordering {
+        qc_slice_len_cmp(qc_node_slice(captures[a].node, src), qc_node_slice(captures[b].node, src))
+    })
+    let sv = small.view_of()
+    for i in 0..captures.len() {
+        if captures[i].capture == big_cap {
+            let tb = qc_node_slice(captures[i].node, src)
+            if (try std.slice.binary_search_by(sv, |si: u64| -> std.Ordering {
+                qc_slice_len_cmp(qc_node_slice(captures[si].node, src), tb)
+            })).is_ok() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate all standard predicates attached to `pat` (`#eq?`, `#not-eq?`, `#any-eq?`,
+/// `#any-not-eq?`, `#match?`, `#not-match?`, `#any-match?`, `#any-not-match?`, `#any-of?`,
+/// `#not-any-of?`, `#is?`, `#is-not?`). Directives such as `#set!`, `#strip!`, `#offset!`, and
+/// `#select-adjacent!` are ignored here and remain accessible via `query_predicates_for_pattern`.
+///
+/// Universal (`all`) predicates require every captured node (or every pair in `c1 x c2` for
+/// capture-to-capture `#eq?` / `#not-eq?`) to satisfy the condition, returning `true` vacuously
+/// when 0 nodes or pairs exist. Existential (`any-*`) predicates require at least one captured
+/// node (or at least one pair in `c1 x c2`) to satisfy the condition, returning `false` when no
+/// node/pair matches (including empty captures). Note: this intentionally differs from pinned
+/// Rust `tree-sitter @ dd909459` (`lib/binding_rust/lib.rs:3536-3590`), which zips capture lists
+/// in lockstep with an equal-length check for `EqCapture` and returns `true` at the end of
+/// `EqString` / `MatchString` / equal-length `EqCapture` when no element matches.
+///
+/// Known predicates with invalid arity or operand kinds return `false` (fail closed). Nodes whose
+/// byte span lies outside `src` resolve to the empty slice `""` without trapping.
+pub fn query_eval_predicates<M: TextMatcher, P: PropertyProvider>(
+    q: Query,
+    pat: PatternId,
+    captures: [QueryCapture],
+    src: [u8],
+    mut matcher: M,
+    props: P,
+) -> bool {
+    let steps = query_predicates_for_pattern(q, pat)
+    let n = steps.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && !(steps[i] is .Done) {
+            i += 1
+        }
+        let end = i
+        if i < n {
+            i += 1
+        }
+        if end <= start {
+            continue
+        }
+        let .Text(op_id) = steps[start] else {
+            continue
+        }
+        let op = query_string_value(q, op_id)
+        let argc = end - start - 1
+
+        if op.eq("eq?") || op.eq("not-eq?") || op.eq("any-eq?") || op.eq("any-not-eq?") {
+            if argc != 2 {
+                return false
+            }
+            let .Capture(c1) = steps[start + 1] else {
+                return false
+            }
+            let is_pos = op.eq("eq?") || op.eq("any-eq?")
+            let match_all = op.eq("eq?") || op.eq("not-eq?")
+            match steps[start + 2] {
+                .Capture(c2) => {
+                    if match_all == is_pos {
+                        let (both, all_eq) = qc_caps_all_equal(captures, src, c1, c2)
+                        if is_pos {
+                            if both && !all_eq { return false }
+                        } else if !both || all_eq {
+                            return false
+                        }
+                    } else if qc_caps_any_equal(captures, src, c1, c2) != is_pos {
+                        return false
+                    }
+                },
+                .Text(sid) => {
+                    let want = query_string_value(q, sid)
+                    let p1 = qc_next_cap_idx(captures, c1, 0)
+                    let any_ok = false
+                    while p1 is .Some(i1) {
+                        let t1 = qc_node_slice(captures[i1].node, src)
+                        let eq = t1.eq(want)
+                        if eq != is_pos && match_all {
+                            return false
+                        }
+                        if eq == is_pos && !match_all {
+                            any_ok = true
+                            break
+                        }
+                        p1 = qc_next_cap_idx(captures, c1, i1 + 1)
+                    }
+                    if !match_all && !any_ok {
+                        return false
+                    }
+                },
+                .Done => { return false },
+            }
+        } else if op.eq("match?") || op.eq("not-match?") || op.eq("any-match?") || op.eq("any-not-match?") {
+            if argc != 2 {
+                return false
+            }
+            let .Capture(c1) = steps[start + 1] else {
+                return false
+            }
+            let .Text(rid) = steps[start + 2] else {
+                return false
+            }
+            let is_pos = op.eq("match?") || op.eq("any-match?")
+            let match_all = op.eq("match?") || op.eq("not-match?")
+            let p1 = qc_next_cap_idx(captures, c1, 0)
+            let any_ok = false
+            while p1 is .Some(i1) {
+                let t1 = qc_node_slice(captures[i1].node, src)
+                let matched = TextMatcher.is_match(mut matcher, rid, t1)
+                if matched != is_pos && match_all {
+                    return false
+                }
+                if matched == is_pos && !match_all {
+                    any_ok = true
+                    break
+                }
+                p1 = qc_next_cap_idx(captures, c1, i1 + 1)
+            }
+            if !match_all && !any_ok {
+                return false
+            }
+        } else if op.eq("any-of?") || op.eq("not-any-of?") {
+            if argc < 1 {
+                return false
+            }
+            let .Capture(c1) = steps[start + 1] else {
+                return false
+            }
+            let va = start + 2
+            while va < end {
+                if !(steps[va] is .Text(_)) {
+                    return false
+                }
+                va += 1
+            }
+            let is_pos = op.eq("any-of?")
+            let p1 = qc_next_cap_idx(captures, c1, 0)
+            while p1 is .Some(i1) {
+                let t1 = qc_node_slice(captures[i1].node, src)
+                let hit = false
+                let a = start + 2
+                while a < end {
+                    if steps[a] is .Text(sid) {
+                        if t1.eq(query_string_value(q, sid)) {
+                            hit = true
+                            break
+                        }
+                    }
+                    a += 1
+                }
+                if hit != is_pos {
+                    return false
+                }
+                p1 = qc_next_cap_idx(captures, c1, i1 + 1)
+            }
+        } else if op.eq("is?") || op.eq("is-not?") {
+            if argc < 1 || argc > 3 {
+                return false
+            }
+            let is_pos = op.eq("is?")
+            let cap_id: Option<CaptureId> = .None
+            let key_id: Option<StringId> = .None
+            let val_id: Option<StringId> = .None
+            let a = start + 1
+            while a < end {
+                match steps[a] {
+                    .Capture(cid) => {
+                        if !(cap_id is .None) {
+                            return false
+                        }
+                        cap_id = .Some(cid)
+                    },
+                    .Text(sid) => {
+                        if key_id is .None {
+                            key_id = .Some(sid)
+                        } else if val_id is .None {
+                            val_id = .Some(sid)
+                        } else {
+                            return false
+                        }
+                    },
+                    .Done => { return false },
+                }
+                a += 1
+            }
+            let .Some(kid) = key_id else {
+                return false
+            }
+            let key = query_string_value(q, kid)
+            let val: Option<[u8]> = match val_id {
+                .Some(vid) => .Some(query_string_value(q, vid)),
+                .None => .None,
+            }
+            let present = PropertyProvider.has_property(props, cap_id, key, val)
+            if present != is_pos {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Evaluate predicates using `matcher` and `NoProperties` (`#is-not?` passes, `#is?` fails).
+pub fn query_eval_text_predicates<M: TextMatcher>(
+    q: Query,
+    pat: PatternId,
+    captures: [QueryCapture],
+    src: [u8],
+    mut matcher: M,
+) -> bool {
+    query_eval_predicates(q, pat, captures, src, mut matcher, NoProperties {})
+}
+
+/// Evaluate exact and property-less predicates (`NoRegexMatcher` + `NoProperties`).
+pub fn query_eval_exact_predicates(
+    q: Query,
+    pat: PatternId,
+    captures: [QueryCapture],
+    src: [u8],
+) -> bool {
+    let nr = NoRegexMatcher {}
+    query_eval_predicates(q, pat, captures, src, mut nr, NoProperties {})
+}

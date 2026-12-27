@@ -1,0 +1,591 @@
+/// Tests for the native token-passing backend (`std/rt/det/runtime.blood`): exclusion, replay,
+/// parking, virtual time, early halts, and fault delivery on real OS threads, then turn words and
+/// trap recording on a run block with no threads.
+///
+/// Workers record what they saw in a shared word block and the root thread asserts on it, so a
+/// failure names the check rather than a worker.
+///
+/// Each test skips on `det_runtime_supported` alone, which is already false on the VM.
+/// `vm_case_flags` now skips `std.rt.fibers_active`, so probe-only callers stay native on the
+/// current compiler, though the v0.0.22 seed still routes `fibers_active` callers to the VM.
+namespace std.rt;
+
+/// A zeroed block of `words` `u64`s for one run; free it with `rt_free_host`.
+priv fn drt_words(words: u64) -> u64 {
+    let base = rt_alloc_host(words * 8u64)
+    assert base != 0u64
+    for i in 0..words { rt_store_u64(base, i * 8u64, 0u64) }
+    base
+}
+
+priv fn drt_load(ctx: u64, word: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(ctx + word * 8u64, std.sync.Ordering.SeqCst)
+}
+
+priv fn drt_store(ctx: u64, word: u64, value: u64) {
+    std.rt.atomic_store_at<u64>(ctx + word * 8u64, value, std.sync.Ordering.SeqCst)
+}
+
+/// Adds one to `word` and returns the value before.
+priv fn drt_bump(ctx: u64, word: u64) -> u64 {
+    std.rt.atomic_fetch_add_at<u64>(ctx + word * 8u64, 1u64, std.sync.Ordering.SeqCst)
+}
+
+/// Enters the region counted by word 0, counting an overlap in word 1, and lingers long enough for
+/// a second running worker to be caught inside.
+priv fn drt_enter(ctx: u64) {
+    if drt_bump(ctx, 0u64) != 0u64 { let _ = drt_bump(ctx, 1u64) }
+    for i in 0..256 { let _ = std.u64.black_box(i) }
+}
+
+priv fn drt_leave(ctx: u64) {
+    let _ = std.rt.atomic_fetch_sub_at<u64>(ctx, 1u64, std.sync.Ordering.SeqCst)
+}
+
+/// Counts completed yields in word 2.
+priv fn drt_exclusive_worker(_worker: u64, ctx: u64) {
+    drt_enter(ctx)
+    for _i in 0..20 {
+        drt_leave(ctx)
+        if !det_yield() { return }
+        drt_enter(ctx)
+        let _ = drt_bump(ctx, 2u64)
+    }
+    drt_leave(ctx)
+}
+
+test "det runtime: only one worker runs at a time" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(3u64)
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(11u64), .None, false, [], 4u64, drt_exclusive_worker, ctx)
+    let (inside, overlaps, yields) = (drt_load(ctx, 0u64), drt_load(ctx, 1u64), drt_load(ctx, 2u64))
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert overlaps == 0u64
+    assert inside == 0u64
+    assert yields == 80u64
+    // The first dispatch, one after each yield, and one after every finish but the last.
+    assert report.turns == 84u64
+    assert report.choices.len() == 0u64
+}
+
+/// Appends its index to the log after word 0, which holds the log's length.
+priv fn drt_log_worker(worker: u64, ctx: u64) {
+    for _i in 0..10 {
+        let at = drt_bump(ctx, 0u64)
+        drt_store(ctx, at + 1u64, worker)
+        if !det_yield() { return }
+    }
+}
+
+/// Runs three logging workers with recording on and returns the order they ran in.
+priv fn drt_log_run(config: DetSchedConfig, guided: Option<Vec<DetChoice>>) -> (Vec<u64>, DetRunReport) {
+    let ctx = drt_words(31u64)
+    let report = DetRuntime.run_workers(config, guided, true, [], 3u64, drt_log_worker, ctx)
+    let order: Vec<u64> = []
+    for i in 0..drt_load(ctx, 0u64) { order.push(drt_load(ctx, i + 1u64)) }
+    rt_free_host(ctx)
+    (move order, move report)
+}
+
+test "det runtime: a seed fixes the interleaving and its recorded choices replay it" {
+    if !det_runtime_supported() { return }
+    let config = DetSchedConfig { seed: 7u64, policy: DetPolicy.pct(3u32, 30u64) }
+    let (order, recorded) = drt_log_run(config, .None)
+    let (again_order, again) = drt_log_run(config, .None)
+    assert recorded.end == .AllDone
+    assert order.len() == 30u64
+    assert again_order == order
+    assert again == recorded
+
+    let guided = DetSchedConfig { seed: 991u64, policy: .Guided }
+    let (replay_order, replay) = drt_log_run(guided, .Some(recorded.choices.clone()))
+    assert replay.end == .AllDone
+    assert replay_order == order
+    assert !replay.diverged
+    assert replay.choices == recorded.choices
+}
+
+test "det runtime: different seeds reach different interleavings" {
+    if !det_runtime_supported() { return }
+    let (first, _) = drt_log_run(DetSchedConfig.with_seed(0u64), .None)
+    let differing: u64 = 0u64
+    for seed in 1..9 {
+        let (order, report) = drt_log_run(DetSchedConfig.with_seed(seed), .None)
+        assert report.end == .AllDone
+        if order != first { differing += 1u64 }
+    }
+    assert differing > 0u64
+}
+
+/// Word 0 holds the `u32` ready flag, word 1 the published value, word 2 how many consumers read it.
+priv fn drt_publish_worker(worker: u64, ctx: u64) {
+    if worker == 0u64 {
+        if !det_yield() { return }
+        std.rt.atomic_store_at<u64>(ctx + 8u64, 42u64, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u32>(ctx, 1u32, std.sync.Ordering.Release)
+        det_wake_all(ctx)
+        return
+    }
+    while std.rt.atomic_load_at<u32>(ctx, std.sync.Ordering.Acquire) == 0u32 {
+        if !det_park(ctx, 0u32) { return }
+    }
+    if std.rt.atomic_load_at<u64>(ctx + 8u64, std.sync.Ordering.Relaxed) == 42u64 { let _ = drt_bump(ctx, 2u64) }
+}
+
+test "det runtime: parked consumers wake to the published value under every seed" {
+    if !det_runtime_supported() { return }
+    for seed in 0..32 {
+        let ctx = drt_words(3u64)
+        let report = DetRuntime.run_workers(DetSchedConfig.with_seed(seed), .None, false, [], 3u64, drt_publish_worker, ctx)
+        let readers = drt_load(ctx, 2u64)
+        rt_free_host(ctx)
+        assert report.end == .AllDone
+        assert readers == 2u64
+    }
+}
+
+/// Parks on word 0, which holds `0`, while expecting `1`. Word 1 counts parks that returned `true`.
+priv fn drt_stale_worker(_worker: u64, ctx: u64) {
+    if det_park(ctx, 1u32) { let _ = drt_bump(ctx, 1u64) }
+    if det_park_timeout(ctx, 1u32, 5u64) { let _ = drt_bump(ctx, 1u64) }
+}
+
+test "det runtime: a stale expected value returns without parking" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(2u64)
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(1u64), .None, false, [], 1u64, drt_stale_worker, ctx)
+    let returned = drt_load(ctx, 1u64)
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert returned == 2u64
+    assert report.turns == 1u64
+}
+
+/// Sleeps ten virtual seconds per index, plus ten, then records the clock in its own word.
+priv fn drt_clock_worker(worker: u64, ctx: u64) {
+    if det_sleep_ns((worker + 1u64) * 10_000_000_000u64) { drt_store(ctx, worker, det_now_ns()) }
+}
+
+test "det runtime: sleeps advance the virtual clock instead of waiting" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(2u64)
+    let began = std.perf.now_ns()
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(3u64), .None, false, [], 2u64, drt_clock_worker, ctx)
+    let elapsed = std.u64.saturating_sub(std.perf.now_ns(), began)
+    let (short, long) = (drt_load(ctx, 0u64), drt_load(ctx, 1u64))
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert short == 10_000_000_000u64
+    assert long >= 20_000_000_000u64
+    // Half the shorter sleep, so only a run that really slept can miss it.
+    assert elapsed < 5_000_000_000u64
+}
+
+/// Nobody wakes word 0, so only the timeout can end the park. Word 1 holds the clock afterwards.
+priv fn drt_timeout_worker(_worker: u64, ctx: u64) {
+    if det_park_timeout(ctx, 0u32, 5_000u64) { drt_store(ctx, 1u64, det_now_ns()) }
+}
+
+test "det runtime: a timed park resumes at its virtual deadline" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(2u64)
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(5u64), .None, false, [], 1u64, drt_timeout_worker, ctx)
+    let resumed_at = drt_load(ctx, 1u64)
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert resumed_at == 5_000u64
+}
+
+/// Waits on the other worker's flag (words 0 and 1), which neither sets. Word 2 counts parks that
+/// reported the halt.
+priv fn drt_deadlock_worker(worker: u64, ctx: u64) {
+    if !det_park(ctx + (1u64 - worker) * 8u64, 0u32) { let _ = drt_bump(ctx, 2u64) }
+}
+
+test "det runtime: a deadlock halts every parked worker" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(3u64)
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(2u64), .None, false, [], 2u64, drt_deadlock_worker, ctx)
+    let halted = drt_load(ctx, 2u64)
+    rt_free_host(ctx)
+    assert report.end == .Deadlock
+    assert halted == 2u64
+}
+
+/// Yields until the run halts, then counts itself in word 0.
+priv fn drt_spin_worker(_worker: u64, ctx: u64) {
+    while det_yield() { let _ = drt_bump(ctx, 1u64) }
+    let _ = drt_bump(ctx, 0u64)
+}
+
+test "det runtime: max_turns ends a livelock" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(2u64)
+    let config = DetSchedConfig { seed: 4u64, max_turns: 10u64 }
+    let report = DetRuntime.run_workers(config, .None, false, [], 2u64, drt_spin_worker, ctx)
+    let stopped = drt_load(ctx, 0u64)
+    rt_free_host(ctx)
+    assert report.end == .Livelock
+    assert report.turns == 10u64
+    assert stopped <= 2u64 && stopped > 0u64
+}
+
+/// Sets word 0 when the queued fault arrives and word 1 when the queue is then empty.
+priv fn drt_fault_worker(_worker: u64, ctx: u64) {
+    if det_take_fault() is .Some(fault) && fault == .SpawnEagain { drt_store(ctx, 0u64, 1u64) }
+    if det_take_fault() is .None { drt_store(ctx, 1u64, 1u64) }
+}
+
+test "det runtime: a queued fault reaches the worker once and is recorded" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(2u64)
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(6u64), .None, true, [DetFault.SpawnEagain], 1u64, drt_fault_worker, ctx)
+    let (seen, drained) = (drt_load(ctx, 0u64), drt_load(ctx, 1u64))
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert seen == 1u64
+    assert drained == 1u64
+    assert report.choices.len() == 2u64
+    assert report.choices[1u64] == .Fault { kind: .SpawnEagain, skip: 0u64 }
+}
+
+/// Stores the wire code of each fault it takes in words 0..5, then sets word 5 when the queue is empty.
+priv fn drt_all_faults_worker(_worker: u64, ctx: u64) {
+    for i in 0u64..DET_FAULTS.len() {
+        drt_store(ctx, i, det_fault_code(det_take_fault()))
+    }
+    if det_take_fault() is .None { drt_store(ctx, 5u64, 1u64) }
+}
+
+test "det runtime: DetFault wire codec round-trips every variant and rejects out-of-range codes" {
+    assert det_fault_code(.None) == 0u64
+    assert det_fault_from_code(0u64) is .None
+    assert det_fault_from_code(DET_FAULTS.len() + 1u64) is .None
+    assert det_fault_from_code(std.u64.MAX) is .None
+    for i in 0u64..DET_FAULTS.len() {
+        assert det_fault_code(.Some(DET_FAULTS[i])) == i + 1u64
+        let decoded = det_fault_from_code(i + 1u64)
+        assert decoded is .Some(fault) && fault == DET_FAULTS[i]
+        for j in 0u64..i {
+            assert DET_FAULTS[i] != DET_FAULTS[j]
+        }
+    }
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(6u64)
+    let faults: Vec<DetFault> = [DetFault.SpawnEagain, DetFault.RescueDead, DetFault.IoSlotFlip, DetFault.ExportTrap, DetFault.U32Wrap]
+    let report = DetRuntime.run_workers(DetSchedConfig.with_seed(13u64), .None, true, faults, 1u64, drt_all_faults_worker, ctx)
+    let c0 = drt_load(ctx, 0u64)
+    let c1 = drt_load(ctx, 1u64)
+    let c2 = drt_load(ctx, 2u64)
+    let c3 = drt_load(ctx, 3u64)
+    let c4 = drt_load(ctx, 4u64)
+    let c5 = drt_load(ctx, 5u64)
+    rt_free_host(ctx)
+    assert report.end == .AllDone
+    assert c0 == 1u64 && c1 == 2u64 && c2 == 3u64 && c3 == 4u64 && c4 == 5u64
+    assert c5 == 1u64
+}
+
+/// Worker 0 counts itself in word 3 and returns. The others yield until the run halts, then count
+/// themselves in word 0, and in word 1 each operation that still answered as if the run were live.
+priv fn drt_after_halt_worker(worker: u64, ctx: u64) {
+    if worker == 0u64 {
+        let _ = drt_bump(ctx, 3u64)
+        return
+    }
+    while det_yield() { let _ = drt_bump(ctx, 2u64) }
+    let _ = drt_bump(ctx, 0u64)
+    if det_yield() { let _ = drt_bump(ctx, 1u64) }
+    if det_park(ctx + 32u64, 0u32) { let _ = drt_bump(ctx, 1u64) }
+    if det_sleep_ns(1u64) { let _ = drt_bump(ctx, 1u64) }
+    if det_take_fault() is .Some(_) { let _ = drt_bump(ctx, 1u64) }
+}
+
+test "det runtime: operations after a halt answer at once, with one worker already retired" {
+    if !det_runtime_supported() { return }
+    let ctx = drt_words(5u64)
+    let config = DetSchedConfig { seed: 8u64, max_turns: 60u64 }
+    let report = DetRuntime.run_workers(config, .None, false, [DetFault.SpawnEagain], 3u64, drt_after_halt_worker, ctx)
+    let (stopped, live, retired) = (drt_load(ctx, 0u64), drt_load(ctx, 1u64), drt_load(ctx, 3u64))
+    rt_free_host(ctx)
+    assert report.end == .Livelock
+    assert report.turns == 60u64
+    assert retired == 1u64
+    assert stopped == 2u64
+    assert live == 0u64
+}
+
+/// A run block whose core has `count` tasks but no threads. Free it with `drt_block_free`.
+priv fn drt_block(count: u64) -> u64 {
+    let bytes = DET_RUN_WORKERS + count * DET_WORKER_BYTES
+    let run = cell_alloc_aligned(bytes, DET_RUN_ALIGN)
+    let state_a = cell_alloc_aligned(std.mem.size_of<DetRunState>(), std.mem.align_of<DetRunState>())
+    assert run != 0u64 && state_a != 0u64
+    for word in 0..(bytes / 8u64) { rt_store_u64(run, word * 8u64, 0u64) }
+    rt_store_u64(run, DET_RUN_STATE, state_a)
+    rt_store_u64(run, DET_RUN_COUNT, count)
+    let st = DetRunState { core: DetSchedCore.with_seed(9u64), end: .Unsupported }
+    for _i in 0..count { let _ = st.core.spawn() }
+    std.rt.cell_store_at<DetRunState>(state_a, move st)
+    run
+}
+
+priv fn drt_block_free(run: u64) {
+    let state_a = rt_load_u64(run, DET_RUN_STATE)
+    det_drop_state(move std.rt.cell_load_at<DetRunState>(state_a))
+    cell_free_aligned(state_a, std.mem.align_of<DetRunState>())
+    cell_free_aligned(run, DET_RUN_ALIGN)
+}
+
+priv fn drt_turn(run: u64, worker: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(det_worker_at(run, worker) + DET_WORKER_TURN, std.sync.Ordering.Acquire)
+}
+
+/// Retires worker `worker` of a `drt_block` run as its thread would after a clean exit.
+priv fn drt_finish(run: u64, worker: u64) {
+    let task_raw = DetTaskId.new(worker.to_u32(), 0u32).raw()
+    let hook = rt_job_parts_fn(|| -> () { det_finish_into(run, task_raw, 0u32) })
+    let _ = det_locked_run(run, hook)
+    let _ = std.u64.black_box(hook.1)
+}
+
+/// Runs a hook that ends in `trap`, returning what `det_locked_run` caught. A real trap would end
+/// this process, so the hook leaves the word that `det_locked_run` reads a caught one from.
+/// Targets `RtMode.Program` tests: under `RtMode.Library`, `@blood_rt_run_job` clears
+/// `TLS_JOB_TRAP_CODE` on normal return.
+priv fn drt_trap_locked(run: u64, trap: u8) -> u8 {
+    let hook = rt_job_parts_fn(|| -> () { tls_set(TLS_JOB_TRAP_CODE, trap.to_u64()) })
+    let caught = det_locked_run(run, hook)
+    let _ = std.u64.black_box(hook.1)
+    caught
+}
+
+test "det runtime: a finished worker gives up its turn word with the token" {
+    if !det_runtime_supported() { return }
+    let run = drt_block(2u64)
+    let misaligned = run % DET_RUN_ALIGN
+    let dispatch = rt_job_parts_fn(|| -> () { det_dispatch_first(run) })
+    let dispatch_trap = det_locked_run(run, dispatch)
+    let _ = std.u64.black_box(dispatch.1)
+    let first: u64 = if drt_turn(run, 0u64) == DET_TURN_RUN { 0u64 } else { 1u64 }
+    let second = 1u64 - first
+    let before = (drt_turn(run, first), drt_turn(run, second))
+    drt_finish(run, first)
+    let passed = (drt_turn(run, first), drt_turn(run, second))
+    let early = det_halted(run)
+    drt_finish(run, second)
+    let ended = (drt_turn(run, first), drt_turn(run, second))
+    let (halted, poisoned, trap) = (det_halted(run), det_poisoned(run), det_first_trap(run))
+    drt_block_free(run)
+    assert misaligned == 0u64
+    assert dispatch_trap == 0u8
+    assert before == (DET_TURN_RUN, DET_TURN_PARKED)
+    assert passed == (DET_TURN_PARKED, DET_TURN_RUN)
+    assert !early
+    assert ended == (DET_TURN_HALT, DET_TURN_HALT)
+    assert halted
+    assert !poisoned
+    assert trap == 0u8
+}
+
+test "det runtime: a run keeps the first trap recorded" {
+    if !det_runtime_supported() { return }
+    let run = drt_words(DET_RUN_WORKERS / 8u64)
+    let none = det_first_trap(run)
+    // As a worker records the trap its own job ended in, before it takes the lock.
+    std.rt.atomic_store_at<u32>(run + DET_RUN_TRAP, TRAP_BOUNDS_CHECK.to_u32(), std.sync.Ordering.Release)
+    let caught = drt_trap_locked(run, TRAP_ASSERTION_FAILED)
+    let kept = det_first_trap(run)
+    let poisoned = det_poisoned(run)
+    rt_free_host(run)
+    assert none == 0u8
+    assert caught == TRAP_ASSERTION_FAILED
+    assert kept == TRAP_BOUNDS_CHECK
+    assert poisoned
+}
+
+test "det runtime: a trapped controller call poisons the run and releases its lock" {
+    if !det_runtime_supported() { return }
+    let run = drt_block(2u64)
+    let slot = DetTlsSlot { rt_ptr: run, turn_addr: det_worker_at(run, 0u64) + DET_WORKER_TURN }
+    let slot_a = det_tls_slot_addr(slot)
+    tls_set(TLS_DET_SCHED, slot_a)
+    // Nobody has parked on `run`, so a live run answers this wake at once.
+    let live = det_hook_run(DET_OP_WAKE_ONE, run, run, 0u64, 0u64)
+    let caught = drt_trap_locked(run, TRAP_BOUNDS_CHECK)
+    let (poisoned, halted) = (det_poisoned(run), det_halted(run))
+    let turns = (drt_turn(run, 0u64), drt_turn(run, 1u64))
+
+    // With no state address, any later load of the state would fault.
+    let state_a = rt_load_u64(run, DET_RUN_STATE)
+    rt_store_u64(run, DET_RUN_STATE, 0u64)
+    let later = det_hook_run(DET_OP_WAKE_ONE, run, run, 0u64, 0u64)
+    let restored = det_sched_slot() == slot_a
+    tls_set(TLS_DET_SCHED, 0u64)
+    let _ = std.u64.black_box(slot_a)
+    drt_finish(run, 1u64)
+    let lock = std.rt.atomic_load_at<u32>(run + DET_RUN_LOCK, std.sync.Ordering.Acquire)
+    let trap = det_first_trap(run)
+    let unread = tls_get(TLS_JOB_TRAP_CODE)
+    rt_store_u64(run, DET_RUN_STATE, state_a)
+    drt_block_free(run)
+    assert live == 1u64
+    assert caught == TRAP_BOUNDS_CHECK
+    assert poisoned
+    assert halted
+    assert turns == (DET_TURN_HALT, DET_TURN_HALT)
+    assert later == 0u64
+    assert restored
+    assert lock == DET_LOCK_FREE
+    assert trap == TRAP_BOUNDS_CHECK
+    assert unread == 0u64
+}
+
+test "det runtime: operations are inert outside a run" {
+    assert det_sched_slot() == 0u64
+    assert !det_yield()
+    assert !det_sleep_ns(1u64)
+    assert det_now_ns() == 0u64
+    assert det_take_fault() is .None
+}
+
+test "det runtime: c4 unwind cleanup and state/cell handoffs clear parts safely" {
+    if !det_runtime_supported() { return }
+    let saved_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    let saved_head: u64 = tls_get(TLS_UNWIND_CLEANUP_HEAD)
+    let saved_trap: u64 = tls_get(TLS_JOB_TRAP_CODE)
+    defer {
+        tls_set(TLS_JOB_TRAP_CODE, saved_trap)
+        tls_set(TLS_UNWIND_CLEANUP_HEAD, saved_head)
+        tls_set(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+    }
+    let state_align = std.mem.align_of<DetRunState>()
+
+    // 1. Store/take toggles state_live around the parts and preserves the state's end and turns.
+    let core = DetSchedCore.with_seed(11u64)
+    let _ = core.spawn()
+    let _ = core.step_handoff()
+    assert core.turns() == 1u64
+    let state_a = cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align)
+    let run_a = cell_alloc_aligned(DET_RUN_WORKERS + DET_WORKER_BYTES, DET_RUN_ALIGN)
+    assert state_a != 0u64 && run_a != 0u64
+    let parts = DetRunParts { run: run_a, state: state_a, state_align }
+    let parts_a = det_run_parts_addr(parts)
+    assert rt_load_u64(parts_a, DET_PARTS_STATE_LIVE) == 0u64
+    det_run_store_state(parts_a, state_a, move core, DetRuntimeEnd.Livelock)
+    assert rt_load_u64(parts_a, DET_PARTS_STATE_LIVE) == 1u64
+    let (core2, end2) = det_run_take_state(parts_a, state_a)
+    assert rt_load_u64(parts_a, DET_PARTS_STATE_LIVE) == 0u64
+    assert end2 == .Livelock
+    assert core2.turns() == 1u64
+    let taken = DetRunState { core: move core2, end: end2 }
+    det_drop_state(move taken)
+    det_run_release_cells(parts_a)
+    assert rt_load_u64(parts_a, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_a, DET_PARTS_STATE) == 0u64
+    det_run_release_cells(parts_a)
+    assert rt_load_u64(parts_a, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_a, DET_PARTS_STATE) == 0u64
+    let _ = std.u64.black_box(parts_a)
+
+    // 2. state_live == 0 frees an uninitialized state cell and a poisoned run without reading it.
+    let raw_state = cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align)
+    let raw_run = cell_alloc_aligned(DET_RUN_WORKERS + DET_WORKER_BYTES, DET_RUN_ALIGN)
+    assert raw_state != 0u64 && raw_run != 0u64
+    std.rt.atomic_store_at<u32>(raw_run + DET_RUN_POISON, 0xDEAD_BEEFu32, std.sync.Ordering.Release)
+    let parts_c = DetRunParts { run: raw_run, state: raw_state, state_align }
+    let parts_ca = det_run_parts_addr(parts_c)
+    det_run_cleanup(parts_ca)
+    assert rt_load_u64(parts_ca, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_ca, DET_PARTS_STATE) == 0u64
+    assert rt_load_u64(parts_ca, DET_PARTS_STATE_LIVE) == 0u64
+    let _ = std.u64.black_box(parts_ca)
+
+    // 3. A poisoned run skips dropping a live state, so a sentinel state cell is freed safely.
+    let dead_state = cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align)
+    let dead_run = cell_alloc_aligned(DET_RUN_WORKERS + DET_WORKER_BYTES, DET_RUN_ALIGN)
+    assert dead_state != 0u64 && dead_run != 0u64
+    for word in 0..(std.mem.size_of<DetRunState>() / 8u64) { rt_store_u64(dead_state, word * 8u64, 0x1u64) }
+    std.rt.atomic_store_at<u32>(dead_run + DET_RUN_POISON, 1u32, std.sync.Ordering.Release)
+    let parts_d = DetRunParts { run: dead_run, state: dead_state, state_live: 1u64, state_align }
+    let parts_da = det_run_parts_addr(parts_d)
+    det_run_cleanup(parts_da)
+    assert rt_load_u64(parts_da, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_da, DET_PARTS_STATE) == 0u64
+    assert rt_load_u64(parts_da, DET_PARTS_STATE_LIVE) == 0u64
+    let _ = std.u64.black_box(parts_da)
+
+    // 4. A depth-2 cleanup node survives unwind_cleanups(2), then unwind_cleanups(1) runs
+    //    det_run_cleanup on a live unpoisoned state, frees both cells, zeroes parts, and pops it.
+    tls_set(TLS_UNWIND_CLEANUP_HEAD, 0u64)
+    tls_set(TLS_JOB_TRAP_CODE, 0u64)
+    let live_state = cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align)
+    let live_run = cell_alloc_aligned(DET_RUN_WORKERS + DET_WORKER_BYTES, DET_RUN_ALIGN)
+    assert live_state != 0u64 && live_run != 0u64
+    for word in 0..((DET_RUN_WORKERS + DET_WORKER_BYTES) / 8u64) { rt_store_u64(live_run, word * 8u64, 0u64) }
+    let live_core = DetSchedCore.with_seed(13u64)
+    let _ = live_core.spawn()
+    let parts_b = DetRunParts { run: live_run, state: live_state, state_align }
+    let parts_ba = det_run_parts_addr(parts_b)
+    det_run_store_state(parts_ba, live_state, move live_core, DetRuntimeEnd.Deadlock)
+    let cleanup = rt_job_parts_fn(|| -> () { det_run_cleanup(parts_ba) })
+    let cleanup_env: u64 = if cleanup.2 == 0u64 { 0u64 } else { cleanup.1 }
+    let outer = CleanupNode {}
+    let outer_a = cleanup_node_addr(outer)
+    let inner = CleanupNode {}
+    let inner_a = cleanup_node_addr(inner)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    unwind_cleanup_push(outer_a, 0u64, 0u64)
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 2u64)
+    unwind_cleanup_push(inner_a, cleanup.0, cleanup_env)
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == inner_a
+    unwind_cleanups(2u64)
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == inner_a
+    assert rt_load_u64(parts_ba, DET_PARTS_STATE_LIVE) == 1u64
+    assert rt_load_u64(parts_ba, DET_PARTS_RUN) == live_run
+    assert rt_load_u64(parts_ba, DET_PARTS_STATE) == live_state
+    unwind_cleanups(1u64)
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == outer_a
+    assert rt_load_u64(parts_ba, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_ba, DET_PARTS_STATE) == 0u64
+    assert rt_load_u64(parts_ba, DET_PARTS_STATE_LIVE) == 0u64
+    unwind_cleanup_pop(outer_a)
+    assert tls_get(TLS_UNWIND_CLEANUP_HEAD) == 0u64
+    let _ = std.u64.black_box(cleanup.1)
+    let _ = std.u64.black_box(inner_a)
+    let _ = std.u64.black_box(outer_a)
+    let _ = std.u64.black_box(parts_ba)
+
+    // 5. The zero-entry lifecycle path starts no threads, leaves threads_live clear, and frees cleanly.
+    let lif_run = drt_words(DET_RUN_WORKERS / 8u64)
+    let lif_parts = DetRunParts {}
+    let lif_parts_a = det_run_parts_addr(lif_parts)
+    det_run_lifecycle(lif_run, 1u64, 0u64, (0u64, 0u64, 0u64), lif_parts_a)
+    assert std.rt.atomic_load_at<u64>(lif_run + DET_RUN_STARTED, std.sync.Ordering.Acquire) == 0u64
+    assert rt_load_u64(lif_parts_a, DET_PARTS_THREADS_LIVE) == 0u64
+    let _ = std.u64.black_box(lif_parts_a)
+    rt_free_host(lif_run)
+
+    // 6. While threads_live is set, det_run_cleanup leaves state and run untouched (no UAF on
+    //    an unisolated HostExport unwind); clearing it lets cleanup drop and free both.
+    let busy_state = cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align)
+    let busy_run = cell_alloc_aligned(DET_RUN_WORKERS + DET_WORKER_BYTES, DET_RUN_ALIGN)
+    assert busy_state != 0u64 && busy_run != 0u64
+    for word in 0..((DET_RUN_WORKERS + DET_WORKER_BYTES) / 8u64) { rt_store_u64(busy_run, word * 8u64, 0u64) }
+    let busy_core = DetSchedCore.with_seed(17u64)
+    let _ = busy_core.spawn()
+    let parts_e = DetRunParts { run: busy_run, state: busy_state, state_align, threads_live: 1u64 }
+    let parts_ea = det_run_parts_addr(parts_e)
+    det_run_store_state(parts_ea, busy_state, move busy_core, DetRuntimeEnd.Deadlock)
+    det_run_cleanup(parts_ea)
+    assert rt_load_u64(parts_ea, DET_PARTS_RUN) == busy_run
+    assert rt_load_u64(parts_ea, DET_PARTS_STATE) == busy_state
+    assert rt_load_u64(parts_ea, DET_PARTS_STATE_LIVE) == 1u64
+    rt_store_u64(parts_ea, DET_PARTS_THREADS_LIVE, 0u64)
+    det_run_cleanup(parts_ea)
+    assert rt_load_u64(parts_ea, DET_PARTS_RUN) == 0u64
+    assert rt_load_u64(parts_ea, DET_PARTS_STATE) == 0u64
+    assert rt_load_u64(parts_ea, DET_PARTS_STATE_LIVE) == 0u64
+    let _ = std.u64.black_box(parts_ea)
+}

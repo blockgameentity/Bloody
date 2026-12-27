@@ -1,0 +1,306 @@
+/// CFG borrow/interior-mut key walks (`CheckKeyKind`, `check_cfg_key_walk`, `check_cfg_arg_can_lend`)
+/// and call-argument deferral and staged-temp drop predicates (`check_call_arg_deferred`..`check_call_drops_temp`) for `check.blood`.
+namespace blood.own;
+
+/// Strict under-approximation of `blood.prove.own_borrow_types` (`View | Mut | Slice | Closure`
+/// reachable by value; excludes `Fn`, `Str`, scope-ref `u64` nominals, closed shells, and open
+/// `Param`s). Memoized per instantiated `tm_open` frame identity.
+@derive(Copy)
+priv enum CheckKeyKind { Borrows, InteriorMut }
+
+priv fn check_cfg_key_walk(kind: CheckKeyKind, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, mut done: Vec<ReachMemo>, key: ArgKey, mut stack: Vec<u32>, depth: u32) -> CheckReach {
+    let cap_no = check_reach_cap(false)
+    if depth >= MAX_TYPE_DEPTH { return cap_no }
+    let .Some(k) = check_unwrap_key(g, env, mut m, key) else { return cap_no }
+    let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return cap_no }
+    match node {
+        blood.TyNode.Closure => if kind is .Borrows { CHECK_REACH_YES } else { CHECK_REACH_NO }
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem } =>
+            if kind is .Borrows { CHECK_REACH_YES } else { check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: k.home, ty: elem }, mut stack, depth + 1u32) }
+        blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } =>
+            check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: k.home, ty: elem }, mut stack, depth + 1u32)
+        blood.TyNode.Tuple { items } => {
+            let out = CHECK_REACH_NO
+            for it in items {
+                let r = check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: k.home, ty: it }, mut stack, depth + 1u32)
+                if check_reach_merge(mut out, r) { return out }
+            }
+            out
+        }
+        blood.TyNode.Named | blood.TyNode.Variant => {
+            let .Some((id, r)) = check_open_sig_key(g, env, mut m, k) else { return cap_no }
+            if r >= env.sig_count() { return if kind is .InteriorMut { cap_no } else { CHECK_REACH_NO } }
+            if env.shell(r) is .Some(facts) {
+                return if kind is .InteriorMut {
+                    CheckReach { hit: facts.test(blood.SHELL_INLINE_CELL) != 0u8, capped: false, min_cycle: std.u64.MAX }
+                } else {
+                    CHECK_REACH_NO
+                }
+            }
+            if check_reach_enter(stack, done, id) is .Some(cached) { return cached }
+            let iu = id.to_u64()
+            let saved = stack.len()
+            stack.push(id)
+            let sig = env.sig_view(r)
+            let res = match sig.node {
+                blood.SigNode.Struct { interior_mut, fields, .. } => {
+                    if kind is .InteriorMut && interior_mut { CHECK_REACH_YES } else {
+                        let out = CHECK_REACH_NO
+                        for fd in fields {
+                            let cr = check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: id, ty: fd.ty }, mut stack, depth + 1u32)
+                            if check_reach_merge(mut out, cr) { break }
+                        }
+                        out
+                    }
+                }
+                blood.SigNode.Enum { variants, .. } => {
+                    let scope = m.keys[iu].scope
+                    let out = CHECK_REACH_NO
+                    for vi in 0..variants.len() {
+                        if scope is VariantScope.One { index: v } && v != vi { continue }
+                        for fd in variants[vi].fields {
+                            let cr = check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: id, ty: fd.ty }, mut stack, depth + 1u32)
+                            if check_reach_merge(mut out, cr) { break }
+                        }
+                        if out.hit { break }
+                    }
+                    out
+                }
+                blood.SigNode.Refined { base } =>
+                    check_cfg_key_walk(kind, g, env, mut m, mut done, ArgKey { home: id, ty: base }, mut stack, depth + 1u32)
+                _ => CHECK_REACH_NO
+            }
+            stack.truncate(saved)
+            check_reach_finish(mut done, iu, saved, res)
+        }
+        _ => CHECK_REACH_NO
+    }
+}
+
+priv fn check_cfg_key_borrows(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, mut done: Vec<ReachMemo>, key: ArgKey, mut stack: Vec<u32>, depth: u32) -> CheckReach {
+    check_cfg_key_walk(.Borrows, g, env, mut m, mut done, key, mut stack, depth)
+}
+
+/// Strict under-approximation of `compiler.interior_mut` (`has_interior_mut_walk` in `abi.blood`),
+/// transitive across `View`, `Mut`, `Slice`, `Buf`, `Array`, `Tuple`, structs, enums, and refined
+/// types. Returns `true` only when provably `@interior_mut` (including `std.tasks.ScopeFrame` via
+/// its `@interior_mut` cell fields and shells reporting `SHELL_INLINE_CELL`).
+priv fn check_cfg_key_interior_mut(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, mut done: Vec<ReachMemo>, key: ArgKey, mut stack: Vec<u32>, depth: u32) -> CheckReach {
+    check_cfg_key_walk(.InteriorMut, g, env, mut m, mut done, key, mut stack, depth)
+}
+/// Whether `key` is `u8` or `simd<u8, W>` (matching `own_arg_can_lend_scan`'s `str` <-> `u8` rule).
+priv fn check_key_is_u8(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, key: ArgKey) -> bool {
+    let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, key.home, key.ty)? } catch { blood.Unsupported { .. } => return false }
+    match node {
+        blood.TyNode.Int { signed: false, bits: 8 } => true
+        blood.TyNode.Simd { lane, .. } => {
+            let .Some(lk) = check_unwrap_key(g, env, mut m, ArgKey { home: key.home, ty: lane }) else { return false }
+            let ln = try { tm_node(g.header.hash, g.types, env, 0u32, m, lk.home, lk.ty)? } catch { blood.Unsupported { .. } => return false }
+            ln is blood.TyNode.Int { signed: false, bits: 8 }
+        }
+        _ => false
+    }
+}
+/// Push the fields of `k`'s struct or eligible enum variants onto `work`; fails closed on a
+/// non-struct/enum sig node or out-of-range signature.
+priv fn check_push_sig_fields(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, k: ArgKey, mut work: Vec<ArgKey>) -> bool {
+    let .Some((id, r)) = check_open_sig_key(g, env, mut m, k) else { return false }
+    let iu = id.to_u64()
+    if r >= env.sig_count() { return false }
+    let sig = env.sig_view(r)
+    match sig.node {
+        blood.SigNode.Struct { fields, .. } => for fd in fields { work.push(ArgKey { home: id, ty: fd.ty }) }
+        blood.SigNode.Enum { variants, .. } => {
+            let scope = m.keys[iu].scope
+            for vi in 0..variants.len() {
+                if scope is VariantScope.One { index: v } && v != vi { continue }
+                for fd in variants[vi].fields { work.push(ArgKey { home: id, ty: fd.ty }) }
+            }
+        }
+        _ => return false
+    }
+    true
+}
+/// Strict under-approximation of `blood.prove.own_arg_can_lend(..., false)`: returns `true` only
+/// when `staged_target_can_borrow` (`lower_bir.blood`) is guaranteed to return `true` after
+/// monomorphization, failing closed to `false` on unknown/overflowed/parametric mismatches.
+priv fn check_cfg_arg_can_lend(g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, pty: blood.TyId, target_ty: blood.TyId) -> bool {
+    let cap = 128u64
+    let arg_list: Vec<ArgKey> = []
+    let arg_has_str = false
+    let arg_has_u8 = false
+    let work: Vec<ArgKey> = [ArgKey { home: 0u32, ty: pty }]
+    while work.len() > 0 {
+        let raw = work.pop() ?? break
+        let .Some(k) = check_unwrap_key(g, env, mut m, raw) else { return false }
+        if arg_list.contains(k) { continue }
+        if arg_list.len() >= cap { return false }
+        arg_list.push(k)
+        let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return false }
+        match node {
+            blood.TyNode.Closure | blood.TyNode.Fn => return true
+            blood.TyNode.Str => { arg_has_str = true }
+            blood.TyNode.Int { signed: false, bits: 8 } | blood.TyNode.Simd => if check_key_is_u8(g, env, mut m, k) { arg_has_u8 = true }
+            blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => work.push(ArgKey { home: k.home, ty: elem })
+            blood.TyNode.Tuple { items } => for it in items { work.push(ArgKey { home: k.home, ty: it }) }
+            blood.TyNode.Named | blood.TyNode.Variant => if !check_push_sig_fields(g, env, mut m, k, mut work) { return false }
+            _ => ()
+        }
+    }
+    let seen: Vec<ArgKey> = []
+    work.push(ArgKey { home: 0u32, ty: target_ty })
+    while work.len() > 0 {
+        let raw = work.pop() ?? break
+        let .Some(k) = check_unwrap_key(g, env, mut m, raw) else { return false }
+        if seen.contains(k) { continue }
+        if seen.len() >= cap { return false }
+        seen.push(k)
+        let node = try { tm_node(g.header.hash, g.types, env, 0u32, m, k.home, k.ty)? } catch { blood.Unsupported { .. } => return false }
+        let elem_opt: Option<blood.TyId> = match node {
+            blood.TyNode.Slice { elem } | blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => .Some(elem)
+            _ => .None
+        }
+        if elem_opt is .Some(elem) {
+            let .Some(ek) = check_unwrap_key(g, env, mut m, ArgKey { home: k.home, ty: elem }) else { return false }
+            let en = try { tm_node(g.header.hash, g.types, env, 0u32, m, ek.home, ek.ty)? } catch { blood.Unsupported { .. } => return false }
+            if (en is blood.TyNode.Str && arg_has_u8) || (check_key_is_u8(g, env, mut m, ek) && arg_has_str) { return true }
+            for ak in arg_list {
+                if check_arg_key_eq(g, env, mut m, ak, ek, 0u32) { return true }
+            }
+            work.push(ek)
+            continue
+        }
+        match node {
+            blood.TyNode.Closure | blood.TyNode.Fn => return true
+            blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => work.push(ArgKey { home: k.home, ty: elem })
+            blood.TyNode.Tuple { items } => for it in items { work.push(ArgKey { home: k.home, ty: it }) }
+            blood.TyNode.Named | blood.TyNode.Variant => if !check_push_sig_fields(g, env, mut m, k, mut work) { return false }
+            _ => ()
+        }
+    }
+    false
+}
+/// Whether `target_ty` is guaranteed to satisfy `staged_target_can_borrow` for staged arg type `pty`,
+/// reusing `ctx.memo` and `ctx.borrows_memo`.
+priv fn check_call_target_defers(g: blood.cfg.Cfg, env: blood.Sigs, mut ctx: CheckTempCtx, pty: blood.TyId, target_ty: blood.TyId) -> bool {
+    let m = std.mem.take(mut ctx.memo) ?? type_memo_new()
+    let bdone = std.mem.take(mut ctx.borrows_memo)
+    let stack: Vec<u32> = []
+    let borrows = check_cfg_key_borrows(g, env, mut m, mut bdone, ArgKey { home: 0u32, ty: target_ty }, mut stack, 0u32).hit
+    ctx.borrows_memo = move bdone
+    let ok = borrows && check_cfg_arg_can_lend(g, env, mut m, pty, target_ty)
+    ctx.memo = .Some(move m)
+    ok
+}
+/// Strict under-approximation of `staged_escape_target_can_borrow` (`lower_bir.blood`): transitive
+/// `@interior_mut` targets (including `ScopeFrame`) defer under any binder; `Binder.Mut` and
+/// `Binder.Move` borrow-bearing handle targets defer when `check_call_target_defers` proves a lend.
+priv fn check_call_escape_target_defers(g: blood.cfg.Cfg, env: blood.Sigs, mut ctx: CheckTempCtx, pty: blood.TyId, binder: blood.Binder, target_ty: blood.TyId) -> bool {
+    let m = std.mem.take(mut ctx.memo) ?? type_memo_new()
+    let idone = std.mem.take(mut ctx.imut_memo)
+    let stack: Vec<u32> = []
+    let is_imut = check_cfg_key_interior_mut(g, env, mut m, mut idone, ArgKey { home: 0u32, ty: target_ty }, mut stack, 0u32).hit
+    ctx.memo = .Some(move m)
+    ctx.imut_memo = move idone
+    if is_imut { return true }
+    if binder is blood.Binder.View { return false }
+    check_call_target_defers(g, env, mut ctx, pty, target_ty)
+}
+/// Strict under-approximation of `staged_call_arg_borrows` (`lower_bir.blood`): returns `true`
+/// only when lowering is guaranteed to defer the post-call `DropSlot` of staged argument `sa_idx`
+/// to return cleanup / loop replacement (via a borrow-capable return, a sibling `Binder.Mut` or
+/// `Binder.Move` borrow-bearing handle, a transitive `@interior_mut` target such as `ScopeFrame`
+/// under any binder, or an inspected capture of a name-only `Callee.Local` closure). Fails closed
+/// to `false` on missing rows, ambiguity, `Binder.Move` staged args, and by-value or
+/// param-wrapped projected `Arg.Site`s.
+priv fn check_call_arg_deferred(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut ctx: CheckTempCtx, callee: blood.Callee, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, sa_idx: u64) -> bool {
+    if sa_idx >= args.len() || sa_idx >= conventions.len() || conventions[sa_idx] is blood.Binder.Move { return false }
+    let pty: blood.TyId = match args[sa_idx] {
+        blood.cfg.Arg.Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti >= g.temps.rows.len() { return false }
+            g.temps.rows[ti]
+        }
+        blood.cfg.Arg.Site { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return false }
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi >= g.places.rows.len() { return false }
+            let pl = g.places.rows[pi]
+            let pti = blood.Ordinal.index(pl.ty)
+            if pl.steps.len() > 0 {
+                let m = std.mem.take(mut ctx.memo) ?? type_memo_new()
+                let is_param = check_unwrap_is_param(g, env, mut m, pl.ty)
+                ctx.memo = .Some(move m)
+                if flow_by_value(g, d, pl.ty) || pti >= d.type_own.len() || d.type_own[pti].may_be_value_nominal || is_param {
+                    return false
+                }
+            }
+            pl.ty
+        }
+    }
+    let di = blood.Ordinal.index(dst)
+    if di < g.temps.rows.len() && check_call_target_defers(g, env, mut ctx, pty, g.temps.rows[di]) { return true }
+    for j in 0..args.len() {
+        if j == sa_idx || j >= conventions.len() { continue }
+        let aty_opt: Option<blood.TyId> = match args[j] {
+            blood.cfg.Arg.Temp { temp } => {
+                let ti = blood.Ordinal.index(temp)
+                if ti < g.temps.rows.len() { .Some(g.temps.rows[ti]) } else { .None }
+            }
+            blood.cfg.Arg.Site { site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui < g.uses.rows.len() {
+                    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+                    if pi < g.places.rows.len() { .Some(g.places.rows[pi].ty) } else { .None }
+                } else { .None }
+            }
+        }
+        if aty_opt is .Some(aty) && check_call_escape_target_defers(g, env, mut ctx, pty, conventions[j], aty) { return true }
+    }
+    if callee is blood.Callee.Local { local } && local >= g.header.param_count {
+        let .Some(captures) = blood.cfg.staged_local_closure_captures(g, local) else { return false }
+        for cui in captures {
+            let ux = blood.Ordinal.index(cui)
+            if ux >= g.uses.rows.len() { return false }
+            let u = g.uses.rows[ux]
+            let px = blood.Ordinal.index(u.place)
+            if px >= g.places.rows.len() { return false }
+            let cap_binder = match u.how {
+                blood.cfg.Use.Mut => blood.Binder.Mut
+                blood.cfg.Use.View => blood.Binder.View
+                blood.cfg.Use.Move | blood.cfg.Use.Value | blood.cfg.Use.Copy => blood.Binder.Move
+            }
+            if check_call_escape_target_defers(g, env, mut ctx, pty, cap_binder, g.places.rows[px].ty) { return true }
+        }
+    }
+    false
+}
+/// If `arg` at index `j` is staged into a scratch `BirSlotKind.Temp` by `Op.Call`
+/// (`lower_bir.blood`), returns the staged `TempId`.
+priv fn check_call_arg_staged_temp(g: blood.cfg.Cfg, temp_kinds: Vec<u8>, arg: blood.cfg.Arg, conventions: Vec<blood.Binder>, j: u64) -> Option<blood.cfg.TempId> {
+    let can_stage = j < conventions.len() && !(conventions[j] is blood.Binder.Move)
+    match arg {
+        blood.cfg.Arg.Temp { temp } => if can_stage { .Some(temp) } else { .None }
+        blood.cfg.Arg.Site { site } => {
+            let .Some(temp) = check_site_defined_temp(g, site, temp_kinds) else { return .None }
+            let ui = blood.Ordinal.index(site)
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if g.places.rows[pi].steps.len() > 0 || can_stage {
+                .Some(temp)
+            } else { .None }
+        }
+    }
+}
+/// Whether a call with `callee`, `args`, and `conventions` stages `want` into a scratch slot and
+/// emits an immediate post-call `DropSlot` (`!staged_call_arg_borrows` in `lower_bir` /
+/// `emit_bir_ops`).
+priv fn check_call_drops_temp(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut ctx: CheckTempCtx, callee: blood.Callee, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, want: blood.cfg.TempId) -> bool {
+    let wti = blood.Ordinal.index(want)
+    if wti >= ctx.kinds.len() || (ctx.kinds[wti] & 2u8) != 0u8 || !check_temp_counted_ctx(g, env, d, mut ctx, want) { return false }
+    for j in 0..args.len() {
+        let .Some(temp) = check_call_arg_staged_temp(g, ctx.kinds, args[j], conventions, j) else { continue }
+        if temp == want && !check_call_arg_deferred(g, env, d, mut ctx, callee, dst, args, conventions, j) { return true }
+    }
+    false
+}

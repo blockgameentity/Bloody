@@ -1,0 +1,669 @@
+/// Profile JSONL receipts, baseline pinning, and report rendering for `blood profile`.
+namespace blood.drive;
+
+/// Builds a serializable JSONL receipt from a completed run's target & summary.
+pub fn profile_make_receipt(
+    t: ProfileTarget, s: ProfileSummary, req: ProfileRequest, failure: Option<ProfileFailure>,
+    duel: Option<ProfileDuel>, threads: Option<ProfileThreadSweep>,
+) -> ProfileReceipt {
+    ProfileReceipt {
+        schema: PROFILE_RECEIPT_SCHEMA_V2, tag: match req.save { .Some(tag) => prof_named_tag(tag), .None => "" },
+        build_mode: t.build_mode.clone(), args: req.args.clone(), unit: "ns", run_results: s.run_results.clone(), failure: failure.clone(),
+        rival_run_results: match duel { .Some(d) => d.rival.run_results.clone(), .None => [] },
+        threads: threads.clone(),
+        entry: t.entry.clone(), def_hash: t.def_hash.clone(), head: t.head.clone(), cpu: t.cpu.clone(), triple: t.triple.clone(), emit_hash: t.emit_hash.clone(), checksum: t.checksum, runs: s.runs, bytes: s.bytes, wall_ns: s.wall_ns, rss_bytes: s.rss_bytes, size_bytes: s.stripped_bytes, text_bytes: s.text_bytes, insns: s.insns, cycles: s.cycles, ipc: s.ipc, branch_misses: s.branch_misses, l1d_misses: s.l1d_misses, dtlb_misses: s.dtlb_misses, llc_misses: s.llc_misses, fe_stall_pct: s.fe_stall_pct, be_stall_pct: s.be_stall_pct, stlf: s.stlf, heap_allocs: s.heap_allocs, heap_bytes: s.heap_bytes, buffer_copies: s.buffer_copies,
+        wall_samples: s.wall_samples.clone(), mad_pct: s.mad_pct, iqr_pct: s.iqr_pct,
+        loadavg_1m: s.loadavg_1m, cpu_count: s.cpu_count, warmup: s.warmup,
+        user_ns: s.user_ns, sys_ns: s.sys_ns, no_checksum: req.no_checksum, allow_exit: req.allow_exit.clone(),
+        alloc_source: if s.heap_allocs is Option.Some || s.heap_bytes is Option.Some || s.buffer_copies is Option.Some { Option.Some { value: PROFILE_ALLOC_SOURCE_STATS_V1 } } else { Option.None } }
+}
+
+/// Appends one canonical receipt line to `path` atomically (leaves `ReceiptBank` `StageIds`
+/// untouched). Serializes concurrent read-modify-write appends with a blocking exclusive `flock`
+/// on the sibling `<path>.lock` regular file, opened `O_RDONLY | O_CREAT | O_NONBLOCK |
+/// O_NOFOLLOW` and never truncated, written, or unlinked — so an existing `<path>.lock` (such as
+/// `Cargo.lock` or a `--bin` ending in `.lock`) is left byte-for-byte untouched and concurrent
+/// writers coordinate on one inode. Rejects non-regular lock targets (`ELOOP` for symlinks,
+/// `EISDIR` for directories, `EINVAL` otherwise) and non-file receipt paths (empty fails
+/// `ENOENT`; embedded NUL, trailing separators, roots, `.`, and `..` fail `EINVAL`) before
+/// creating any parent directory or lock file. Invalid receipts fail `EINVAL`.
+pub fn profile_save_receipt_jsonl(path: str, rec: ProfileReceipt) needs { std.os.Libc } fails { std.os.Errno } {
+    profile_save_receipt_jsonl_with(path, rec, true)?
+}
+
+/// Body of [[profile_save_receipt_jsonl]] (with `wait = false` failing `EAGAIN` immediately):
+/// validates the receipt and `path`, ensures the parent directory exists, then holds the
+/// exclusive `flock` on `<path>.lock` across the read-modify-write.
+priv fn profile_save_receipt_jsonl_with(path: str, rec: ProfileReceipt, wait: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    if !prof_valid_receipt(rec) { fail std.os.Errno { code: std.os.EINVAL } }
+    profile_validate_receipt_path(path)?
+    std.fs_ops.ensure_parent(path)?
+    let lock_fd = profile_lock_receipt("${path}.lock", wait)?
+    defer std.os.close_quiet(move lock_fd)
+    profile_save_receipt_jsonl_locked(path, rec)?
+}
+
+/// Opens and exclusively locks the sibling `<path>.lock` regular file without writing or
+/// truncating it (never unlinked on close, so concurrent writers coordinate on the same inode).
+/// `wait` false fails `EAGAIN` at once via [[std.os.lock_file]]; `wait` true blocks via
+/// [[std.os.lock_file_blocking]] (`std.os.flock` retries `EINTR`). Rejects non-regular targets
+/// via `fstat` (`EISDIR`/`EINVAL`) and closes the descriptor on any failure.
+priv fn profile_lock_receipt(lock_path: str, wait: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if wait { std.os.lock_file_blocking(lock_path)? } else { std.os.lock_file(lock_path)? }
+}
+
+/// Validates `path` as a writable receipt file path before any parent directory or lock file is
+/// created: empty paths fail `ENOENT`; embedded NUL, trailing separators, roots, `.`, and `..`
+/// leaves fail `EINVAL`.
+priv fn profile_validate_receipt_path(path: str) fails { std.os.Errno } {
+    profile_validate_receipt_path_in(std.path.host_flavor(), path)?
+}
+
+/// Flavor-explicit body of [[profile_validate_receipt_path]]; a valid file name already implies
+/// `parent_in` is `.Some`, so only the leaf needs checking.
+priv fn profile_validate_receipt_path_in(flavor: std.path.PathFlavor, path: str) fails { std.os.Errno } {
+    if path.len() == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    if std.path.is_sep_in(flavor, path.byte(path.len() - 1u64)) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let os_p: std.path.OsPath = std.path.OsPath.from_str(path)
+    let .Some(_) = os_p.file_name_in(flavor) else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+/// Reads `path` and atomically writes it back with `rec`'s canonical JSONL line appended; the
+/// caller holds the sibling `<path>.lock` exclusive writer lock.
+priv fn profile_save_receipt_jsonl_locked(path: str, rec: ProfileReceipt) needs { std.os.Libc } fails { std.os.Errno } {
+    let existing = match ws_read_regular(path) {
+        WsRead.Bytes { bytes } => try { bytes.to_str()? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        WsRead.Missing => ""
+        WsRead.Symlink => fail std.os.Errno { code: std.os.ELOOP }
+        _ => fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if existing.len() > 0 && !existing.ends_with("\n") { existing.push("\n") }
+    existing.push("${std.json.encode<ProfileReceipt>(rec)}\n")
+    let raw = std.bytes.of_str(existing); std.fs_ops.write_atomic(path, raw.view_of())?
+}
+
+fn prof_named_tag(raw: str) -> str {
+    if profile_resolve_receipt_path(raw) == raw { "" } else { raw.clone() }
+}
+
+fn prof_incompatible(rec: ProfileReceipt, key: ProfileBaselineKey) -> str {
+    if rec.entry != key.entry { return "expected entry '${key.entry}', found '${rec.entry}'" }
+    if key.tag != "" && rec.tag != key.tag { return "expected tag '${key.tag}', found '${rec.tag}'" }
+    if rec.triple != key.triple { return "expected target '${key.triple}', found '${rec.triple}'" }
+    if rec.cpu != key.cpu { return "expected CPU '${key.cpu}', found '${rec.cpu}'" }
+    if rec.build_mode != key.build_mode { return "expected build mode '${key.build_mode}', found '${rec.build_mode}'" }
+    if rec.args != key.args { return "different argument vector for '${key.entry}'" }
+    if rec.bytes != key.bytes { return "expected --bytes ${key.bytes}, found ${rec.bytes}" }
+    if rec.unit != "ns" { return "expected wall time unit 'ns', found '${rec.unit}'" }
+    ""
+}
+
+fn prof_valid_receipt(rec: ProfileReceipt) -> bool {
+    if rec.schema != PROFILE_RECEIPT_SCHEMA_V2 || rec.entry == "" || rec.runs == 0 || rec.run_results.len() != rec.runs { return false }
+    if rec.wall_samples.len() != 0 && rec.wall_samples.len() != rec.runs { return false }
+    if rec.run_results[0].checksum != rec.checksum { return false }
+    if rec.rival_run_results.len() != 0 && rec.rival_run_results.len() != rec.runs { return false }
+    if rec.threads is .Some(sweep) {
+        for row in sweep.rows { if sweep.runs == 0 || row.run_results.len() != sweep.runs { return false } }
+    }
+    if rec.failure is .Some(f) { return f.verdict == "FAILED_RUN" || f.verdict == "CHECKSUM_MISMATCH" }
+    true
+}
+
+/// Category of a `--compare` baseline receipt failure.
+@derive(Copy)
+priv enum ProfileBaselineError.Kind {
+    Missing
+    Unreadable
+    Malformed
+    Incompatible
+}
+
+/// Failure while loading, decoding, or matching a `--compare` baseline receipt.
+priv struct ProfileBaselineError {
+    priv kind: ProfileBaselineError.Kind
+    priv path: str
+    priv message: str
+}
+
+/// Renders a [[prof_pin_baseline]] failure through [[prof_k2_error]], keeping exit `1` for
+/// missing or unreadable receipts and exit `3` for invalid or incompatible receipts.
+priv fn prof_pin_error_rendered(err: ProfileBaselineError, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let (kind, prefix, code): (str, str, u8) = match err.kind {
+        .Missing => ("baseline_missing", "cannot read --compare baseline", 1)
+        .Unreadable => ("baseline_unreadable", "cannot read --compare baseline", 1)
+        .Malformed => ("baseline_malformed", "--compare baseline", 3)
+        .Incompatible => ("baseline_incompatible", "--compare baseline", 3)
+    }
+    blood.diag.Rendered { code, ..prof_k2_error(kind, "$prefix `${err.path}`: ${err.message}", fmt) }
+}
+
+/// Validates the entire JSONL receipt file, returning the latest compatible row or a classified
+/// failure (`.Malformed` or `.Incompatible`) with its diagnostic message.
+priv fn profile_decode_receipt_jsonl(
+    text: str,
+    key: ProfileBaselineKey,
+) -> Result<ProfileReceipt, (ProfileBaselineError.Kind, str)> {
+    let matched: Option<ProfileReceipt> = .None
+    let kind: ProfileBaselineError.Kind = .Malformed
+    let why = "INVALID_BASELINE: receipt file is empty"
+    let saw_entry = false
+    let line: u64 = 0
+    for raw in text.split("\n") {
+        line += 1
+        let t = raw.trim()
+        if t.len() == 0 { continue }
+        let rec = try { std.json.decode<ProfileReceipt>(t)? } catch {
+            std.json.Bad { .. } => return .Err((.Malformed, "INVALID_BASELINE: malformed JSONL line $line (expected $PROFILE_RECEIPT_SCHEMA_V2)"))
+        }
+        if !prof_valid_receipt(rec) {
+            return .Err((.Malformed, "INVALID_BASELINE: invalid schema, entry or run evidence on line $line"))
+        }
+        let reason = prof_incompatible(rec, key)
+        if reason == "" { matched = .Some(rec) }
+        else if !saw_entry || rec.entry == key.entry {
+            saw_entry = rec.entry == key.entry
+            kind = .Incompatible
+            why = "INCOMPATIBLE_BASELINE: $reason (line $line)"
+        }
+    }
+    match matched { .Some(rec) => .Ok(rec), .None => .Err((kind, why)) }
+}
+
+/// Anchor a resolved bare-tag tail onto `root` via [[blood.drive_core.join_root_rel_for]],
+/// leaving explicit paths (`resolved == raw`) and empty or `.` roots unchanged.
+priv fn anchor_resolved_tag(root: str, raw: str, move resolved: str, style: blood.drive_core.PathStyle) -> str {
+    if resolved == raw || root == "" || root == "." {
+        resolved
+    } else {
+        blood.drive_core.join_root_rel_for(root, resolved, style)
+    }
+}
+
+priv fn profile_resolve_receipt_for(root: str, raw: str, style: blood.drive_core.PathStyle) -> str {
+    anchor_resolved_tag(root, raw, profile_resolve_receipt_path(raw), style)
+}
+
+priv fn profile_resolve_receipt_in(root: str, raw: str) -> str {
+    profile_resolve_receipt_for(root, raw, blood.drive_core.host_path_style())
+}
+
+/// Pin before running any child. Even a workload writing its own receipt path cannot move the baseline.
+priv fn prof_pin_baseline(
+    req: ProfileRequest,
+    triple: str,
+    cpu: str,
+    mode: str,
+    root: str,
+    entry_key: str,
+) -> Option<ProfileReceipt> needs { std.os.Libc } fails { ProfileBaselineError } {
+    let .Some(tag) = req.compare else { return .None }
+    let path = profile_resolve_receipt_in(root, tag)
+    let text = match ws_read_regular(path) {
+        .Bytes { bytes } => try { bytes.to_str()? } catch {
+            std.Malformed { .. } => fail ProfileBaselineError { kind: .Malformed, path, message: "INVALID_BASELINE: receipt is not UTF-8" }
+        }
+        .Missing => fail ProfileBaselineError { kind: .Missing, path, message: "file not found" }
+        .Symlink => fail ProfileBaselineError { kind: .Unreadable, path, message: "is a symbolic link" }
+        .Special => fail ProfileBaselineError { kind: .Unreadable, path, message: "not a regular file or ${checkout_too_big_msg(blood.drive_core.PKG_MANIFEST_MAX_BYTES)}" }
+        .Changed => fail ProfileBaselineError { kind: .Unreadable, path, message: "changed while it was read" }
+        .Unreadable => fail ProfileBaselineError { kind: .Unreadable, path, message: "not readable" }
+    }
+    let key = ProfileBaselineKey {
+        entry: entry_key.clone(), cpu: cpu.clone(), triple: triple.clone(), build_mode: mode.clone(),
+        args: req.args.clone(), bytes: req.bytes, tag: prof_named_tag(tag),
+    }
+    match profile_decode_receipt_jsonl(text, key) {
+        .Ok(rec) => .Some(rec)
+        .Err((kind, message)) => fail ProfileBaselineError { kind, path, message }
+    }
+}
+
+fn prof_receipt_failure_with(rec: ProfileReceipt, expected: Option<u64>, side: str, no_checksum: bool) -> Option<ProfileFailure> {
+    if rec.failure is .Some(f) { return .Some(ProfileFailure { verdict: f.verdict.clone(), reason: "$side: ${f.reason}" }) }
+    if prof_run_failure_with(rec.run_results, expected, side, rec.allow_exit, no_checksum) is .Some(f) { return .Some(f.clone()) }
+    if prof_run_failure_with(rec.rival_run_results, expected, "$side rival", rec.allow_exit, no_checksum) is .Some(f) { return .Some(f.clone()) }
+    if rec.threads is .Some(sweep) {
+        for row in sweep.rows {
+            if prof_run_failure_with(row.run_results, expected, "$side threads=${row.threads}", rec.allow_exit, no_checksum) is .Some(f) { return .Some(f.clone()) }
+        }
+    }
+    .None
+}
+
+fn prof_compare_failure_with(tag: str, base: ProfileReceipt, cur: ProfileReceipt, no_checksum: bool) -> Option<ProfileFailure> {
+    let key = ProfileBaselineKey {
+        entry: cur.entry.clone(), cpu: cur.cpu.clone(), triple: cur.triple.clone(), build_mode: cur.build_mode.clone(),
+        args: cur.args.clone(), bytes: cur.bytes, tag: prof_named_tag(tag),
+    }
+    if !prof_valid_receipt(base) || !prof_valid_receipt(cur) {
+        return .Some(ProfileFailure { verdict: "INVALID_BASELINE", reason: "invalid receipt or incomplete run evidence" })
+    }
+    let why = prof_incompatible(base, key)
+    if why != "" { return .Some(ProfileFailure { verdict: "INCOMPATIBLE_BASELINE", reason: why }) }
+    if base.no_checksum && !no_checksum {
+        return .Some(ProfileFailure { verdict: "INCOMPATIBLE_BASELINE", reason: "baseline was recorded with --no-checksum; pass --no-checksum to compare" })
+    }
+    if prof_receipt_failure_with(base, base.checksum, "baseline", no_checksum) is .Some(f) { return .Some(f.clone()) }
+    if prof_receipt_failure_with(cur, base.checksum, "current", no_checksum) is .Some(f) { return .Some(f.clone()) }
+    if base.run_results.len() > 0 && cur.run_results.len() > 0 {
+        let base_code = base.run_results[0].exit_code
+        for i in 0..base.run_results.len() {
+            if base.run_results[i].exit_code != base_code {
+                return .Some(ProfileFailure { verdict: "INCOMPATIBLE_BASELINE", reason: "baseline run ${i + 1}: inconsistent exit code" })
+            }
+        }
+        for i in 0..cur.run_results.len() {
+            if cur.run_results[i].exit_code != base_code {
+                return .Some(ProfileFailure { verdict: "INCOMPATIBLE_BASELINE", reason: "current run ${i + 1}: exit code differs from baseline" })
+            }
+        }
+    }
+    .None
+}
+
+priv fn prof_det_grew(cur: Option<u64>, prev: Option<u64>, pct_gate: f64) -> bool {
+    match (cur, prev) { (Option.Some(c), Option.Some(p)) => if p == 0 { c > 0 } else { c > p && (c - p).to_f64() * 100.0 / p.to_f64() > pct_gate }, _ => false }
+}
+
+/// Compares `cur` against `base` via [[profile_judge_compare_with]] (Decision #124 & M2) with
+/// checksum enforcement enabled (use [[profile_judge_compare_with]] to opt into `--no-checksum`).
+priv fn profile_judge_compare(base_tag: str, base: ProfileReceipt, cur: ProfileReceipt) -> (ProfileCompare, u8) {
+    profile_judge_compare_with(base_tag, base, cur, false)
+}
+
+priv fn prof_mark_evicted(ch: str, prefix: str, cb: blood.emit.ShardBucket, bucket_of: Map<str, blood.emit.ShardBucket>, memo_of: Map<str, blood.Hash>, mirrored: Map<blood.emit.ShardBucket, Set<blood.Hash>>, facts: Map<str, ProfBirFacts>, mut ev: Map<str, str>) {
+    if bucket_of.lookup(ch) is Option.Some(tb) && tb != cb && facts.lookup(ch) is Option.Some(cf) {
+        if profile_leaf_tier(cf.leaf) is Option.Some(tier) {
+            let ok = if memo_of.lookup(ch) is Option.Some(cm) && mirrored.lookup(cb) is Option.Some(ms) { ms.contains(cm) } else { false }
+            if !ok { ev.insert(ch.clone(), "$prefix${cf.name} (${cf.leaf.wops} wops, $tier)") }
+        }
+    }
+}
+
+priv fn prof_sig_is_program_ret(types: blood.Types, ret: blood.TyId) -> bool {
+    let ri = blood.Ordinal.index(ret)
+    if ri >= types.nodes.len() { return false }
+    match types.nodes[ri] {
+        blood.TyNode.Unit => true
+        blood.TyNode.Int { signed: false, bits: 8u8 } => true
+        _ => false
+    }
+}
+
+priv fn prof_shell_arg(s: str) -> str {
+    let clean = prof_sanitize_ctrl(s)
+    if clean == "" { return "''" }
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == ':' || b == '-' || b == '/'
+        if !ok {
+            let esc = std.text.replace(clean, "'", "'\\''")
+            return "'$esc'"
+        }
+    }
+    clean
+}
+
+/// Formats a zero-sample line. The macOS `sample` backend omits the short-workload suffix because
+/// `prof_sample_zero_hint` reports `<50ms` empty captures and idle rescue-thread exclusion can also
+/// leave zero retained samples; other backends have neither note.
+priv fn zero_samples_line(prefix: str, sp: ProfileSamples) -> str {
+    let suffix = if sp.backend == .Some("sample") { "" } else { " (workload too short)" }
+    "$prefix: 0 ${sp.event} samples$suffix"
+}
+
+priv fn prof_render_callers(sp: ProfileSamples, pat: str, mut lines: Vec<str>) {
+    let spat = prof_sanitize_ctrl(pat)
+    if sp.hot_fns.len() == 0u64 {
+        lines.push("")
+        if sp.total_samples == 0u64 {
+            lines.push(zero_samples_line("CALLERS", sp))
+        } else {
+            lines.push("CALLERS: no sampled functions matching '$spat' (${sp.mapped_samples}/${sp.total_samples} mapped)")
+        }
+        return
+    }
+    let hpct = prof_asm_diff_pad_l("pct", 6u64)
+    let hcnt = prof_asm_diff_pad_l("count", 6u64)
+    for hf in sp.hot_fns {
+        let sfn = prof_sanitize_ctrl(hf.fn_name)
+        let sfile = prof_sanitize_ctrl(hf.file)
+        let hloc = if sfile != "" && hf.line > 0u32 { " ($sfile:${hf.line})" } else if sfile != "" { " ($sfile)" } else { "" }
+        lines.push("")
+        lines.push("CALLERS of $sfn$hloc  (${hf.samples} self, ${prof_fmt_f64(hf.self_pct, 1u8)}%  /  ${hf.incl_samples} incl, ${prof_fmt_f64(hf.incl_pct, 1u8)}%)")
+        if hf.callers.len() == 0u64 {
+            lines.push("  (no callers recorded)")
+            continue
+        }
+        lines.push("  $hpct  $hcnt  caller")
+        let ctot = 0u64
+        for c in hf.callers {
+            ctot = profile_sat_add_u64(ctot, c.count)
+            let pct_s = "${prof_asm_diff_pad_l(prof_fmt_f64(c.pct, 1u8), 5u64)}%"
+            let cnt_raw = "${c.count}"
+            let cnt_s = prof_asm_diff_pad_l(cnt_raw, 6u64)
+            let sloc = prof_sanitize_ctrl(c.loc)
+            let cloc = if sloc != "" { " ($sloc)" } else { "" }
+            lines.push("  $pct_s  $cnt_s  ${prof_sanitize_ctrl(c.fn_name)}$cloc")
+        }
+        if ctot < hf.samples {
+            lines.push("  (${hf.samples - ctot} of ${hf.samples} self samples had no caller frame)")
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum ProfileSectionKind { Lines, Verbatim }
+
+@derive(Copy)
+priv struct ProfileSectionMark {
+    priv start: u64
+    priv kind: ProfileSectionKind = .Lines
+    priv tone: blood.diag.ReportTone = .Neutral
+}
+
+/// Renders a `ProfileReport` as strict `blood.profile.v1` JSON or concise text (normally `<= 35`
+/// lines, `<= 40` with a `ProfileStaticCensus` under `--static`, expanded when `--alloc` or `--heap-live` is set).
+pub fn render_profile(rep: ProfileReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json { return blood.diag.Rendered.json(rep, rep.exit_code) }
+    if rep.profdata is Option.Some(pd) { return render_profile_profdata(rep, pd) }
+    let max_lines = if rep.static_census is Option.Some { PROFILE_STATIC_MAX_TEXT_LINES } else { PROFILE_MAX_TEXT_LINES }
+    let lines: Vec<str> = []; let marks: Vec<ProfileSectionMark> = []; let t = rep.target
+    let rss_lbl = if rep.alloc is .Some || rep.heap_live is .Some { "instrumentation rss" } else { "rss" }
+    let ck_s = match t.checksum { Option.Some(value) => "  ck=${prof_hex_u64(value)}", Option.None => "" }
+    let header_meta = "cpu=${t.cpu}  mode=${t.build_mode}  def=${t.def_hash}  std=${t.std_store} (${if t.std_store_ok { "ok" } else { "STALE" }})$ck_s"
+    lines.push("profile ${t.entry}  $header_meta")
+    if rep.failure is .Some(f) {
+        marks.push(ProfileSectionMark { start: lines.len(), tone: .Error })
+        lines.push("${f.verdict}: ${f.reason}")
+        marks.push(ProfileSectionMark { start: lines.len() })
+    }
+    if rep.summary is Option.Some(s) {
+        let b_s = if s.bytes > 0 { ", ${prof_fmt_kib(s.bytes)}" } else { "" }
+        let w_s = if s.warmup > 0 { " +${s.warmup}w" } else { "" }
+        let tp_s = match s.mb_per_s { Option.Some(m) => " (${prof_fmt_f64(m, 1u8)} MB/s)", Option.None => "" }
+        let rss_s = match s.rss_bytes { Option.Some(r) => prof_fmt_kib(r), Option.None => "n/a" }
+        let ld_s = match (s.loadavg_1m, s.cpu_count) { (Option.Some(l1), Option.Some(c)) => "  load ${prof_fmt_f64(l1, 2u8)}/$c", _ => "" }
+        lines.push("run (med of ${s.runs}$w_s$b_s): wall ${prof_fmt_f64(s.wall_ms, 2u8)}ms$tp_s  $rss_lbl $rss_s  text ${prof_fmt_kib(s.text_bytes)}  stripped ${prof_fmt_kib(s.stripped_bytes)}$ld_s")
+        let ipc_s = match s.ipc { Option.Some(v) => prof_fmt_f64(v, 2u8), Option.None => "n/a" }
+        let ipb_s = match s.insns_per_byte { Option.Some(v) => " (${prof_fmt_f64(v, 2u8)}/B)", Option.None => "" }
+        let cpb_s = match s.cycles_per_byte { Option.Some(v) => " (${prof_fmt_f64(v, 2u8)}/B)", Option.None => "" }
+        lines.push("pmu: insns ${prof_fmt_opt_count(s.insns)}$ipb_s  cycles ${prof_fmt_opt_count(s.cycles)}$cpb_s  ipc $ipc_s  br-miss ${prof_fmt_opt_count(s.branch_misses)}  l1d ${prof_fmt_opt_count(s.l1d_misses)}  dtlb ${prof_fmt_opt_count(s.dtlb_misses)}  llc ${prof_fmt_opt_count(s.llc_misses)}")
+        lines.push("stalls & mem: fe ${prof_fmt_opt_pct(s.fe_stall_pct)}  be ${prof_fmt_opt_pct(s.be_stall_pct)}  stlf ${prof_fmt_opt_count(s.stlf)}  allocs ${prof_fmt_opt_count(s.heap_allocs)}  buf-copies ${prof_fmt_opt_count(s.buffer_copies)}  regime=${s.regime}")
+        if s.retention is Option.Some(rt) {
+            lines.push("retain (exit): slab mapped ${prof_fmt_kib(rt.slab_mapped_bytes)} (kept ${prof_fmt_kib(rt.slab_kept_bytes)})  arena heap ${prof_fmt_kib(rt.arena_heap_live_bytes)} (peak ${prof_fmt_kib(rt.arena_heap_peak_bytes)})  region ${prof_fmt_kib(rt.arena_region_live_bytes)} (peak ${prof_fmt_kib(rt.arena_region_peak_bytes)})")
+        }
+    } else if t.build_mode == "samply" {
+        if rep.exit_code != 0u8 {
+            lines.push("samply: failed (${t.triple})")
+        } else if rep.samply_path is Option.Some(sp) {
+            lines.push("samply: saved profile to $sp (${t.triple})")
+        } else {
+            lines.push("samply: recorded (${t.triple})")
+        }
+    } else if rep.asm is Option.Some(a) {
+        let tl = if a.tool != "" { a.tool.clone() } else { "none" }
+        let src = if a.has_source { "lines" } else { "off" }
+        lines.push("asm: filter='${a.filter}'  matches=${a.total_matches}  tool=$tl  source=$src  (${t.triple}, 0 runs)")
+    } else if rep.static_census is Option.Some(sc) { lines.push("static: ${sc.objects_scanned}/${sc.objects_total} objects scanned (${t.triple}, 0 runs)") }
+    else { lines.push("static: ${t.objects_scanned} objects scanned (${t.triple}, 0 runs)") }
+    if rep.note is Option.Some(n) && n != "" {
+        for nl in n.split("\n") { if nl != "" { lines.push("note: $nl") } }
+    }
+    if t.build_mode == "samply" {
+        let text = ""; for ln in lines { text.push(ln); text.push("\n") }
+        return blood.diag.Rendered { text, code: rep.exit_code }
+    }
+    if rep.asm is Option.Some(a) {
+        if a.ambiguous {
+            lines.push("")
+            lines.push("MATCHING FUNCTIONS (top ${a.candidates.len()} of ${a.total_matches} for --fn '${a.filter}'; narrow --fn or pass --limit N):")
+            for c in a.candidates {
+                let loc = if c.file != "" { "  (${c.file})" } else { "" }
+                lines.push("  ${c.size_bytes}B  ${c.fn_name}$loc")
+            }
+            if a.truncated > 0u64 { lines.push("  ... (+${a.truncated} more)") }
+        } else {
+            for f in a.fns {
+                lines.push("")
+                let loc = if f.file != "" { " (${f.file})" } else { "" }
+                lines.push("ASM ${f.fn_name}$loc  ${f.size_bytes}B  [${f.sym}]")
+                for dl in move f.text.split("\n") { lines.push(move dl) }
+            }
+            if a.truncated > 0u64 { lines.push("... (+${a.truncated} more matching functions; pass a higher --limit or narrow --fn)") }
+        }
+        if a.diff is Option.Some(d) {
+            prof_asm_diff_render_tty(d, mut lines)
+        }
+        if rep.mca is Option.Some(m) {
+            let port_s = if m.bottleneck_port != "" { "${m.bottleneck_port} (${prof_fmt_f64(m.bottleneck_pressure, 2u8)}/iter)" } else { "none" }
+            lines.push("")
+            lines.push("MCA (${m.fn_name}, -mcpu=${m.mcpu}, ${m.insns} insns, ${m.iterations} iters, ${m.tool})")
+            lines.push("  uOps ${m.total_uops} (${prof_fmt_f64(m.uops_per_iter, 1u8)}/iter)  RThroughput ${prof_fmt_f64(m.block_rthroughput, 2u8)}  IPC ${prof_fmt_f64(m.ipc, 2u8)}  bottleneck: $port_s")
+            lines.push("note: llvm-mca models straight-line throughput (branches/calls approximate)")
+        }
+        let text = ""; for ln in lines { text.push(ln); text.push("\n") }
+        return blood.diag.Rendered { text, code: rep.exit_code }
+    }
+    let alloc_lines: u64 = match rep.alloc {
+        Option.Some(al) => {
+            let ov_n = match al.overflow_count { Option.Some(oc) if oc > 0u64 => 1u64, _ => 0u64 }
+            let rt_n = match al.runtime_sites { Option.Some(rs) => if rs.len() > 0u64 || ov_n > 0u64 { 1u64 + rs.len() } else { 0u64 }, Option.None => 0u64 }
+            let st_n = if al.sites.len() > 0 { 1u64 + al.sites.len() } else { 0u64 }
+            1u64 + rt_n + ov_n + st_n
+        }
+        Option.None => 0u64
+    }
+    let live_lines: u64 = match rep.heap_live {
+        Option.Some(hl) => {
+            let ov_n = match hl.overflow_count { Option.Some(oc) if oc > 0u64 => 1u64, _ => 0u64 }
+            let st_n = if hl.sites.len() > 0u64 || ov_n > 0u64 { 1u64 + hl.sites.len() } else { 0u64 }
+            1u64 + st_n + ov_n
+        }
+        Option.None => 0u64
+    }
+    if alloc_lines + live_lines > 0u64 && max_lines < 20u64 + alloc_lines + live_lines { max_lines = 20u64 + alloc_lines + live_lines }
+    let thr_lines: u64 = match rep.threads { Option.Some(ts) => if ts.rows.len() == 0 { 0u64 } else { 1u64 + ((ts.rows.len() + 2u64) / 3u64) }, Option.None => 0u64 }
+    let cmp_lines: u64 = match rep.compare { Option.Some(c) => if c.hint is Option.Some { 4u64 } else { 3u64 }, Option.None => 0u64 }
+    let tail_reserve: u64 = (if rep.saved is Option.Some { 1u64 } else { 0u64 }) + cmp_lines + (if rep.duel is Option.Some { 4u64 } else { 0u64 }) + (if rep.mca is Option.Some { 3u64 } else { 0u64 }) + alloc_lines + live_lines + thr_lines
+    let has_p3 = rep.duel is Option.Some || rep.mca is Option.Some || rep.alloc is Option.Some || rep.heap_live is Option.Some || rep.threads is Option.Some
+    let has_samp = match rep.samples { Option.Some(sp) => sp.hot_fns.len() > 0, Option.None => false }
+    if rep.samples is Option.Some(sp) {
+        if sp.callers_filter is Option.Some(pat) {
+            let before = lines.len()
+            marks.push(ProfileSectionMark { start: before })
+            prof_render_callers(sp, pat, mut lines)
+            let added = lines.len() - before
+            if max_lines < 20u64 + added + tail_reserve { max_lines = 20u64 + added + tail_reserve }
+        } else if sp.hot_fns.len() > 0 {
+            let max_f = if has_p3 { 3u64 } else { 5u64 }
+            let room_f = if lines.len() + 4 + tail_reserve < max_lines { max_lines - (lines.len() + 4 + tail_reserve) } else { 0u64 }
+            let fc = if sp.hot_fns.len() < max_f { if sp.hot_fns.len() < room_f { sp.hot_fns.len() } else { room_f } } else if max_f < room_f { max_f } else { room_f }
+            if fc > 0 {
+                let lost_s = if sp.lost > 0 { ", lost=${sp.lost}" } else { "" }
+                let has_est = for i in 0..fc { if sp.hot_fns[i].est_insns is Option.Some { break true } } else { false }
+                let est_note = if has_est { "; ~insns scaled from mapped cycle samples" } else { "" }
+                marks.push(ProfileSectionMark { start: lines.len() })
+                lines.push(""); lines.push("HOT FUNCTIONS (${sp.event} @ ${sp.freq_hz}Hz, ${sp.mapped_samples}/${sp.total_samples} mapped$lost_s$est_note)")
+                for i in 0..fc {
+                    let hf = sp.hot_fns[i]
+                    let loc = if hf.file != "" && hf.line > 0 { " (${hf.file}:${hf.line})" } else if hf.file != "" { " (${hf.file})" } else { "" }
+                    let est = match hf.est_insns { Option.Some(ei) => "  ~${prof_fmt_count(ei)} insns", Option.None => "" }
+                    let via = match hf.top_caller { Option.Some(vc) => "  via $vc", Option.None => "" }
+                    lines.push("  ${prof_fmt_f64(hf.self_pct, 1u8)}% (${prof_fmt_f64(hf.incl_pct, 1u8)}%)$est  ${hf.fn_name}$loc$via")
+                }
+            }
+            if sp.hot_lines.len() > 0 {
+                let max_l = if has_p3 { 3u64 } else { 5u64 }
+                let room_l = if lines.len() + 4 + tail_reserve < max_lines { max_lines - (lines.len() + 4 + tail_reserve) } else { 0u64 }
+                let lc = if sp.hot_lines.len() < max_l { if sp.hot_lines.len() < room_l { sp.hot_lines.len() } else { room_l } } else if max_l < room_l { max_l } else { room_l }
+                if lc > 0 {
+                    marks.push(ProfileSectionMark { start: lines.len() })
+                    lines.push(""); lines.push("HOT LINES (inline-unfolded file:line:col)")
+                    for i in 0..lc {
+                        let hl = sp.hot_lines[i]
+                        let inl = match hl.inlined_into { Option.Some(ic) => "  [inlined <- $ic]", Option.None => "" }
+                        lines.push("  ${prof_fmt_f64(hl.self_pct, 1u8)}% (${hl.samples})  ${hl.fn_name}  ${hl.file}:${hl.line}:${hl.col}$inl")
+                    }
+                }
+            }
+            if fc > 0u64 && t.entry != "" && !psamp_is_unresolved(sp.hot_fns[0u64].fn_name) && sp.backend != Option.Some("libprof.so") && sp.event != "sigprof" && lines.len() + 1u64 + tail_reserve <= max_lines {
+                let target_arg = if t.build_mode == "bin" { "--bin ${prof_shell_arg(t.entry)}" } else { prof_shell_arg(t.entry) }
+                marks.push(ProfileSectionMark { start: lines.len(), kind: .Verbatim })
+                lines.push("next: blood profile $target_arg --callers ${prof_shell_arg(sp.hot_fns[0u64].fn_name)}")
+            }
+        } else if sp.total_samples == 0 {
+            lines.push(zero_samples_line("samples", sp))
+        } else {
+            lines.push("samples: no matching sampled functions (${sp.mapped_samples}/${sp.total_samples} mapped)")
+        }
+    }
+    if rep.static_census is Option.Some(sc) {
+        let reserve_after = tail_reserve + (if rep.findings.len() > 0 { 10u64 } else { 2u64 }) + (if rep.hot.len() > 0 { 5u64 } else { 0u64 })
+        let budget = if lines.len() + reserve_after < max_lines { max_lines - (lines.len() + reserve_after) } else if lines.len() + tail_reserve < max_lines { max_lines - (lines.len() + tail_reserve) } else { 0u64 }
+        marks.push(ProfileSectionMark { start: lines.len() })
+        for cl in move profile_render_static_census(sc, budget) { lines.push(move cl) }
+    }
+    if rep.hot.len() > 0 && lines.len() + 4 + tail_reserve < max_lines {
+        let hlim = if has_p3 { 2u64 } else if has_samp { 3u64 } else { 5u64 }
+        let room_h = max_lines - (lines.len() + 4 + tail_reserve)
+        let hc0 = if rep.hot.len() < hlim { rep.hot.len() } else { hlim }
+        let hc = if hc0 < room_h { hc0 } else { room_h }
+        if hc > 0 {
+            marks.push(ProfileSectionMark { start: lines.len() })
+            lines.push(""); lines.push("STATIC FUNCTIONS (top $hc of ${rep.hot.len()}, objdump=${t.objdump ?? "off"})")
+            for i in 0..hc { let h = rep.hot[i]; let simd = if h.vmovmskps_ops > 0 { " vmovmskps=${h.vmovmskps_ops}" } else if h.zmm_ops > 0 { " zmm=${h.zmm_ops}" } else if h.avx2_ops > 0 { " avx2=${h.avx2_ops}" } else { "" }; lines.push("  ${h.size_bytes}B  vec=${h.vec_bytes}B  frame=${h.frame_bytes}B  spills=${h.spills}  traps=${h.traps}$simd  ${h.fn_name}") }
+        }
+    }
+    if lines.len() + 2 + tail_reserve <= max_lines {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        lines.push("")
+        if rep.findings.len() == 0 { lines.push("FINDINGS: 0 (${t.objects_scanned} objects clean)") } else {
+            lines.push("FINDINGS (${rep.findings.len()} total, ${t.objects_scanned} objects)")
+            let shown: u64 = 0
+            for f in rep.findings {
+                if lines.len() + 3 + tail_reserve > max_lines { break }
+                let loc = if f.file != "" && f.line > 0 { " (${f.file}:${f.line})" } else if f.file != "" { " (${f.file})" } else { "" }
+                lines.push(" ${shown + 1}. ${prof_kind_info(f.kind).1} ${f.fn_name}$loc count=${f.count}: ${f.cause}"); lines.push("    fix: ${f.fix}"); shown += 1
+            }
+            if shown < rep.findings.len() && lines.len() + 1 + tail_reserve <= max_lines { lines.push("  ... (+${rep.findings.len() - shown} more; pass --json for full list)") }
+        }
+    }
+    if rep.duel is Option.Some(d) {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        let tie_s = if d.ties > 0 { "-${d.ties}t" } else { "" }
+        let ci_s = if d.checksum_ok || d.checksum_status == "skipped" { " [${prof_fmt_f64(d.ci_lo, 2u8)}..${prof_fmt_f64(d.ci_hi, 2u8)}]" } else { "" }
+        let ld_s = match (d.loadavg_1m, d.cpu_count) { (Option.Some(l1), Option.Some(c)) => "  load ${prof_fmt_f64(l1, 2u8)}/$c", _ => "" }
+        lines.push("DUEL (--against ${d.rival_cmd}, ${d.runs}x ${d.schedule}, wins ${d.blood_wins}-${d.rival_wins}$tie_s, ck=${d.checksum_status}): ${prof_render_verdict(d.verdict, d.reason)} ${prof_fmt_f64(d.wall_ratio, 2u8)}x$ci_s (rival/blood, 95% CI)")
+        let bipc = match d.blood.ipc { Option.Some(v) => prof_fmt_f64(v, 2u8), Option.None => "n/a" }
+        let ripc = match d.rival.ipc { Option.Some(v) => prof_fmt_f64(v, 2u8), Option.None => "n/a" }
+        lines.push("  blood: ${prof_fmt_f64(d.blood.wall_ms, 2u8)}ms  insns ${prof_fmt_opt_count(d.blood.insns)}  cyc ${prof_fmt_opt_count(d.blood.cycles)}  ipc $bipc  br ${prof_fmt_opt_count(d.blood.branch_misses)}  l1d ${prof_fmt_opt_count(d.blood.l1d_misses)}  $rss_lbl ${prof_fmt_opt_kib(d.blood.rss_bytes)}  bin ${prof_fmt_opt_kib(d.blood.stripped_bytes)}")
+        lines.push("  rival: ${prof_fmt_f64(d.rival.wall_ms, 2u8)}ms  insns ${prof_fmt_opt_count(d.rival.insns)}  cyc ${prof_fmt_opt_count(d.rival.cycles)}  ipc $ripc  br ${prof_fmt_opt_count(d.rival.branch_misses)}  l1d ${prof_fmt_opt_count(d.rival.l1d_misses)}  rss ${prof_fmt_opt_kib(d.rival.rss_bytes)}  bin ${prof_fmt_opt_kib(d.rival.stripped_bytes)}")
+        lines.push("  ratio (rival/blood): wall ${prof_fmt_f64(d.wall_ratio, 2u8)}x  insns ${prof_fmt_ratio(d.insns_ratio)}  cyc ${prof_fmt_ratio(d.cycles_ratio)}  rss ${prof_fmt_ratio(d.rss_ratio)}  bin ${prof_fmt_ratio(d.size_ratio)}$ld_s")
+    }
+    if rep.mca is Option.Some(m) {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        let port_s = if m.bottleneck_port != "" { "${m.bottleneck_port} (${prof_fmt_f64(m.bottleneck_pressure, 2u8)}/iter)" } else { "none" }
+        lines.push("MCA (${m.fn_name}, -mcpu=${m.mcpu}, ${m.insns} insns, ${m.iterations} iters, ${m.tool})")
+        lines.push("  uOps ${m.total_uops} (${prof_fmt_f64(m.uops_per_iter, 1u8)}/iter)  RThroughput ${prof_fmt_f64(m.block_rthroughput, 2u8)}  IPC ${prof_fmt_f64(m.ipc, 2u8)}  bottleneck: $port_s")
+        lines.push("note: llvm-mca models straight-line throughput (branches/calls approximate)")
+    }
+    if rep.alloc is Option.Some(al) {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        let bpa_s = match al.bytes_per_alloc { Option.Some(v) => " (${prof_fmt_f64(v, 1u8)} B/alloc)", Option.None => "" }
+        let rt_len: u64 = match al.runtime_sites { Option.Some(rs) => rs.len(), Option.None => 0u64 }
+        let inc_s = match al.incomplete { Option.Some(true) => "  (incomplete — concurrent exit or OOM)", _ => "" }
+        lines.push("ALLOC: allocs ${prof_fmt_opt_count(al.heap_allocs)}  bytes ${prof_fmt_opt_kib(al.heap_bytes)}$bpa_s  buf-copies ${prof_fmt_opt_count(al.buffer_copies)}  runtime-sites=$rt_len  static-relocs=${al.sites.len()}$inc_s")
+        let has_ov: bool = match al.overflow_count { Option.Some(oc) if oc > 0u64 => true, _ => false }
+        if al.runtime_sites is Option.Some(rs) && (rs.len() > 0u64 || has_ov) {
+            lines.push("RUNTIME ALLOC SITES (${rs.len()}):")
+            for st in rs {
+                let s_fn = prof_sanitize_ctrl(st.fn_name)
+                let s_loc = prof_sanitize_ctrl(st.loc)
+                let loc_s = if s_loc != "" { " ($s_loc)" } else { "" }
+                let call_s = match st.caller {
+                    Option.Some(c) if c != "" => {
+                        let sc = prof_sanitize_ctrl(c)
+                        let via_s = match st.first_non_std {
+                            Option.Some(ns) if ns != "" && ns != c && ns != st.fn_name => "  [via ${prof_sanitize_ctrl(ns)}]"
+                            _ => ""
+                        }
+                        "  <- $sc$via_s"
+                    }
+                    _ => ""
+                }
+                lines.push("  ${prof_fmt_kib(st.bytes)}  ${st.count}x  elem=${st.elem_size}B  $s_fn$loc_s$call_s")
+            }
+            if al.overflow_count is Option.Some(oc) && oc > 0 {
+                let ob = al.overflow_bytes ?? 0u64
+                lines.push("  ${prof_fmt_kib(ob)}  ${oc}x  <overflow> (table full or 64 KiB cap)")
+            }
+        }
+        if al.sites.len() > 0 {
+            lines.push("STATIC ALLOC RELOCS (${al.sites.len()}):")
+            for st in al.sites { lines.push("  ${st.fn_name} (alloc=${st.alloc_relocs} copy=${st.copy_relocs}, ${st.top_reloc})") }
+        }
+    }
+    if rep.heap_live is Option.Some(hl) {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        let drop_s = if hl.dropped > 0u64 { "  dropped ${hl.dropped}" } else { "" }
+        let inc_s = match hl.incomplete { Option.Some(true) => "  (incomplete — concurrent exit, contention, or OOM)", _ => "" }
+        lines.push("HEAP LIVE (at exit): count ${hl.live_count}  bytes ${prof_fmt_kib(hl.live_bytes)}  peak ${prof_fmt_kib(hl.peak_bytes)}$drop_s$inc_s")
+        let has_ov: bool = match hl.overflow_count { Option.Some(oc) if oc > 0u64 => true, _ => false }
+        if hl.sites.len() > 0u64 || has_ov {
+            lines.push("LIVE HEAP SITES (${hl.sites.len()}):")
+            for st in hl.sites {
+                let s_fn = prof_sanitize_ctrl(st.fn_name)
+                let s_loc = prof_sanitize_ctrl(st.loc)
+                let loc_s = if s_loc != "" { " ($s_loc)" } else { "" }
+                lines.push("  ${prof_fmt_kib(st.bytes)}  ${st.count}x  elem=${st.elem_size}B  $s_fn$loc_s")
+            }
+            if hl.overflow_count is Option.Some(oc) && oc > 0u64 {
+                let ob = hl.overflow_bytes ?? 0u64
+                lines.push("  ${prof_fmt_kib(ob)}  ${oc}x  <overflow> (table full or 64 KiB cap)")
+            }
+        }
+    }
+    if rep.threads is Option.Some(ts) && ts.rows.len() > 0 {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        lines.push("THREADS (med of ${ts.runs}, base t=${ts.base_threads}, BLOOD_THREADS/RAYON_NUM_THREADS)")
+        let ti: u64 = 0
+        while ti < ts.rows.len() {
+            let row_s = " "
+            let end = if ti + 3 < ts.rows.len() { ti + 3 } else { ts.rows.len() }
+            for k in ti..end {
+                let r = ts.rows[k]
+                row_s.push(" t=${r.threads}: ${prof_fmt_f64(r.wall_ms, 2u8)}ms (${prof_fmt_f64(r.speedup, 2u8)}x, ${prof_fmt_f64(r.efficiency_pct, 1u8)}%)")
+            }
+            lines.push(row_s); ti = end
+        }
+    }
+    if rep.saved is .Some(sp) {
+        marks.push(ProfileSectionMark { start: lines.len(), kind: .Verbatim })
+        lines.push("SAVED: $sp")
+    }
+    if rep.compare is Option.Some(c) {
+        marks.push(ProfileSectionMark { start: lines.len() })
+        let ipc_d = match c.d_ipc { Option.Some(v) => "${if v >= 0.0 { "+" } else { "" }}${prof_fmt_f64(v, 2u8)}", Option.None => "n/a" }
+        let al_d = match c.d_heap_allocs { Option.Some(v) => "${if v >= 0i64 { "+" } else { "" }}$v", Option.None => "n/a" }
+        let ci_s = match (c.ratio_ci_lo, c.ratio_ci_hi) { (Option.Some(lo), Option.Some(hi)) => " [${prof_fmt_f64(lo, 2u8)}..${prof_fmt_f64(hi, 2u8)}]", _ => "" }
+        let mad_s = match c.cur_mad_pct { Option.Some(m) => " mad=${prof_fmt_f64(m, 1u8)}%", Option.None => "" }
+        let hdr = if c.verdict == "NOISE" { prof_render_verdict(c.verdict, c.note) } else { "${c.verdict} — ${c.note}" }
+        lines.push("COMPARE (${c.base_tag}): $hdr")
+        lines.push("  pmu: insns ${prof_fmt_delta_pct(c.d_insns_pct)}  cycles ${prof_fmt_delta_pct(c.d_cycles_pct)}  ipc $ipc_d  br-miss ${prof_fmt_delta_pct(c.d_branch_misses_pct)}")
+        lines.push("  run: wall ${prof_fmt_delta_pct(c.d_wall_pct)}$ci_s$mad_s (${if c.d_wall_ms >= 0.0 { "+" } else { "" }}${prof_fmt_f64(c.d_wall_ms, 2u8)}ms)  size ${if c.d_size_bytes >= 0i64 { "+" } else { "" }}${c.d_size_bytes}B  allocs $al_d  ck=${c.checksum_status}")
+        if c.hint is Option.Some(h) && h != "" { lines.push("  hint: $h") }
+    }
+    let cap = if lines.len() <= max_lines { lines.len() } else { max_lines }
+    let text = ""; for i in 0..cap { text.push(lines[i]); text.push("\n") }
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || rep.exit_code != 0 { .Some(build_profile_doc(t.entry, header_meta, lines, marks, cap, rep.exit_code)) } else { .None }
+    blood.diag.Rendered { text, code: rep.exit_code, doc }
+}

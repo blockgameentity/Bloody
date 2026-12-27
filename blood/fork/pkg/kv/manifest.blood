@@ -1,0 +1,630 @@
+/// Atomic versioned `MANIFEST-<08x>` (32-byte `BLAKE3` seal) + checksummed `CURRENT`
+/// pointer written via temp-file sync, atomic rename, and directory fsync.
+namespace kv
+
+priv const MANIFEST_MAGIC: u64 = 0x3130_304e_414d_3242u64
+priv const CURRENT_MAGIC: u64 = 0x3130_3052_5543_3242u64
+priv const MANIFEST_VERSION: u32 = 1u32
+priv const CURRENT_LEN: u64 = 24u64
+/// Exact encoded length of an empty pre-WAL bootstrap `MANIFEST` (40B header, 5 level counts,
+/// blob count, and 32B seal).
+priv const BOOTSTRAP_MANIFEST_LEN: u64 = 40u64 + NUM_LEVELS * 4u64 + 4u64 + SST_SEAL_LEN
+/// Maximum encoded `MANIFEST-<id>` file size enforced on both commit and open/repair (64 MiB).
+priv const MAX_MANIFEST_BYTES: u64 = 67_108_864u64
+priv const MANIFEST_SEAL_DOMAIN: str = "blood.kv.manifest.v1"
+
+pub struct ManifestState {
+    pub version_id: u32,
+    pub next_seq: u64,
+    pub flushed_seq: u64,
+    pub wal_id: u32,
+    pub next_file_id: u32,
+    pub levels: Vec<Vec<SstFileMeta>>,
+    pub blobs: Vec<BlobFileMeta>,
+}
+
+pub fn ManifestState.empty() -> ManifestState {
+    let levels: Vec<Vec<SstFileMeta>> = Vec.with_capacity<Vec<SstFileMeta>>(NUM_LEVELS)
+    for _l: u64 in 0u64..NUM_LEVELS { levels.push(Vec.new<SstFileMeta>()) }
+    ManifestState {
+        version_id: 0u32, next_seq: 1u64, flushed_seq: 0u64,
+        wal_id: 1u32, next_file_id: 2u32, levels, blobs: Vec.new<BlobFileMeta>(),
+    }
+}
+
+/// Pre-bootstrap state committed as the initial empty `MANIFEST`/`CURRENT` before creating the
+/// first active WAL segment (`wal_id == 0` until the segment is created, opened, and committed).
+pub fn ManifestState.bootstrap() -> ManifestState {
+    let levels: Vec<Vec<SstFileMeta>> = Vec.with_capacity<Vec<SstFileMeta>>(NUM_LEVELS)
+    for _l: u64 in 0u64..NUM_LEVELS { levels.push(Vec.new<SstFileMeta>()) }
+    ManifestState {
+        version_id: 0u32, next_seq: 1u64, flushed_seq: 0u64,
+        wal_id: 0u32, next_file_id: 1u32, levels, blobs: Vec.new<BlobFileMeta>(),
+    }
+}
+
+pub fn ManifestState.alloc_id(mut st: ManifestState) -> u32 fails { Error } {
+    if st.next_file_id == 0xffff_ffffu32 { fail Error.Exhausted }
+    let id: u32 = st.next_file_id
+    st.next_file_id = id + 1u32
+    id
+}
+
+pub fn ManifestState.has_sst(st: ManifestState, id: u32) -> bool {
+    for l: u64 in 0u64..st.levels.len() {
+        for i: u64 in 0u64..st.levels[l].len() { if st.levels[l][i].id == id { return true } }
+    }
+    false
+}
+
+pub fn ManifestState.has_blob(st: ManifestState, id: u32) -> bool {
+    for i: u64 in 0u64..st.blobs.len() { if st.blobs[i].id == id { return true } }
+    false
+}
+
+pub fn ManifestState.total_sst_count(st: ManifestState) -> u64 {
+    let n: u64 = 0u64
+    for l: u64 in 0u64..st.levels.len() { n = n + st.levels[l].len() }
+    n
+}
+
+priv fn dup_manifest(st: ManifestState) -> ManifestState {
+    let levels: Vec<Vec<SstFileMeta>> = Vec.with_capacity<Vec<SstFileMeta>>(NUM_LEVELS)
+    for l: u64 in 0u64..NUM_LEVELS {
+        let row: Vec<SstFileMeta> = Vec.with_capacity<SstFileMeta>(st.levels[l].len())
+        for i: u64 in 0u64..st.levels[l].len() { row.push(dup_sst_meta(st.levels[l][i])) }
+        levels.push(row)
+    }
+    let blobs: Vec<BlobFileMeta> = Vec.with_capacity<BlobFileMeta>(st.blobs.len())
+    for i: u64 in 0u64..st.blobs.len() { blobs.push(st.blobs[i]) }
+    ManifestState {
+        version_id: st.version_id, next_seq: st.next_seq, flushed_seq: st.flushed_seq,
+        wal_id: st.wal_id, next_file_id: st.next_file_id, levels, blobs,
+    }
+}
+
+/// Exact encoded byte length of `st` under [[encode_manifest]] (saturating at `u64::MAX`):
+/// 40-byte header, per-level counts, 77 bytes + key bounds per table, blob count, 60 bytes per
+/// blob, and the trailing 32-byte seal.
+priv fn manifest_encoded_len(st: ManifestState) -> u64 {
+    let total: u64 = BOOTSTRAP_MANIFEST_LEN
+    for l: u64 in 0u64..NUM_LEVELS {
+        for i: u64 in 0u64..st.levels[l].len() {
+            total = sat_add_u64(total, sat_add_u64(77u64, sat_add_u64(st.levels[l][i].min_key.len(), st.levels[l][i].max_key.len())))
+        }
+    }
+    let blobs_len: u64 = st.blobs.len()
+    let blobs_bytes: u64 = if blobs_len > std.u64.MAX / 60u64 { std.u64.MAX } else { blobs_len * 60u64 }
+    sat_add_u64(total, blobs_bytes)
+}
+
+pub fn kv.internal.encode_manifest(st: ManifestState) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(manifest_encoded_len(st))
+    out.push_u64_le(MANIFEST_MAGIC); out.push_u32_le(MANIFEST_VERSION); out.push_u32_le(st.version_id)
+    out.push_u64_le(st.next_seq); out.push_u64_le(st.flushed_seq)
+    out.push_u32_le(st.wal_id); out.push_u32_le(st.next_file_id)
+    for l: u64 in 0u64..NUM_LEVELS {
+        let count: u64 = st.levels[l].len()
+        out.push_u32_le(count.to_u32())
+        for i: u64 in 0u64..count {
+            out.push_u32_le(st.levels[l][i].id); out.push_byte(st.levels[l][i].level)
+            out.push_u64_le(st.levels[l][i].file_size); out.push_u64_le(st.levels[l][i].entries)
+            out.push_u64_le(st.levels[l][i].min_seq); out.push_u64_le(st.levels[l][i].max_seq)
+            {
+                let mk: [u8] = st.levels[l][i].min_key.view_of()
+                let xk: [u8] = st.levels[l][i].max_key.view_of()
+                out.push_u32_le(mk.len.to_u32()); if mk.len > 0u64 { out.push_bytes(mk) }
+                out.push_u32_le(xk.len.to_u32()); if xk.len > 0u64 { out.push_bytes(xk) }
+            }
+            let seal: [u8; 32] = st.levels[l][i].seal
+            for k: u64 in 0u64..32u64 { out.push_byte(seal[k]) }
+        }
+    }
+    out.push_u32_le(st.blobs.len().to_u32())
+    for i: u64 in 0u64..st.blobs.len() {
+        let bm: BlobFileMeta = st.blobs[i]
+        out.push_u32_le(bm.id); out.push_u64_le(bm.file_size)
+        out.push_u64_le(bm.record_count); out.push_u64_le(bm.total_val_bytes)
+        for k: u64 in 0u64..32u64 { out.push_byte(bm.seal[k]) }
+    }
+    let seal: [u8; 32] = blake3_domain_seal(MANIFEST_SEAL_DOMAIN, out.view_of())
+    for k: u64 in 0u64..32u64 { out.push_byte(seal[k]) }
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+@inline
+priv fn encode_manifest(st: ManifestState) -> Vec<u8> {
+    kv.internal.encode_manifest(st)
+}
+
+priv fn read_seal32(src: [u8], at: u64) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 { s[i] = src[at + i] }
+    s
+}
+
+priv fn decode_manifest(src: [u8], expected_id: u32) -> ManifestState fails { Error } {
+    if src.len < 40u64 + SST_SEAL_LEN { fail Error.Corrupt }
+    let body_end: u64 = src.len - SST_SEAL_LEN
+    if !std.crypto.ct_eq(blake3_domain_seal(MANIFEST_SEAL_DOMAIN, src[0u64..body_end]), read_seal32(src, body_end)) {
+        fail Error.Corrupt
+    }
+    if std.bytes.load_u64_le(src, 0u64) != MANIFEST_MAGIC { fail Error.Corrupt }
+    if std.bytes.load_u32_le(src, 8u64) != MANIFEST_VERSION { fail Error.Corrupt }
+    let version_id: u32 = std.bytes.load_u32_le(src, 12u64)
+    if version_id != expected_id { fail Error.Corrupt }
+    let next_seq: u64 = std.bytes.load_u64_le(src, 16u64)
+    let flushed_seq: u64 = std.bytes.load_u64_le(src, 24u64)
+    let wal_id: u32 = std.bytes.load_u32_le(src, 32u64)
+    let next_file_id: u32 = std.bytes.load_u32_le(src, 36u64)
+    if next_seq == 0u64 || next_seq > MAX_SEQ + 1u64 || flushed_seq >= next_seq
+        || version_id == 0u32 || next_file_id <= wal_id || next_file_id <= version_id { fail Error.Corrupt }
+    let seen_sst: std.Set<u32> = std.Set.new<u32>()
+    let at: u64 = 40u64
+    let levels: Vec<Vec<SstFileMeta>> = Vec.with_capacity<Vec<SstFileMeta>>(NUM_LEVELS)
+    for l: u64 in 0u64..NUM_LEVELS {
+        if !fits_to(body_end, at, 4u64) { fail Error.Corrupt }
+        let count: u64 = std.bytes.load_u32_le(src, at).to_u64()
+        at = at + 4u64
+        let row: Vec<SstFileMeta> = Vec.with_capacity<SstFileMeta>(if count > 64u64 { 64u64 } else { count })
+        for _i: u64 in 0u64..count {
+            if !fits_to(body_end, at, 41u64) { fail Error.Corrupt }
+            let id: u32 = std.bytes.load_u32_le(src, at)
+            if id == 0u32 || id >= next_file_id || seen_sst.contains(id) { fail Error.Corrupt }
+            seen_sst.insert(id)
+            let level: u8 = src[at + 4u64]
+            if level.to_u64() != l { fail Error.Corrupt }
+            let file_size: u64 = std.bytes.load_u64_le(src, at + 5u64)
+            let entries: u64 = std.bytes.load_u64_le(src, at + 13u64)
+            let min_seq: u64 = std.bytes.load_u64_le(src, at + 21u64)
+            let max_seq: u64 = std.bytes.load_u64_le(src, at + 29u64)
+            if file_size < SST_FOOTER_LEN || entries == 0u64 || min_seq > max_seq || max_seq > flushed_seq { fail Error.Corrupt }
+            let min_klen: u64 = std.bytes.load_u32_le(src, at + 37u64).to_u64()
+            at = at + 41u64
+            if min_klen > MAX_KEY_LEN || !fits_to(body_end, at, min_klen) { fail Error.Corrupt }
+            let min_key: Vec<u8> = owned_vec(src[at..at + min_klen]); at = at + min_klen
+            if !fits_to(body_end, at, 4u64) { fail Error.Corrupt }
+            let max_klen: u64 = std.bytes.load_u32_le(src, at).to_u64(); at = at + 4u64
+            if max_klen > MAX_KEY_LEN || !fits_to(body_end, at, max_klen) { fail Error.Corrupt }
+            let max_key: Vec<u8> = owned_vec(src[at..at + max_klen]); at = at + max_klen
+            if std.bytes.cmp(min_key.view_of(), max_key.view_of()) is std.Ordering.Greater { fail Error.Corrupt }
+            if l >= 1u64 && row.len() > 0u64 {
+                if !(std.bytes.cmp(row[row.len() - 1u64].max_key.view_of(), min_key.view_of()) is std.Ordering.Less) {
+                    fail Error.Corrupt
+                }
+            }
+            if !fits_to(body_end, at, 32u64) { fail Error.Corrupt }
+            let seal: [u8; 32] = read_seal32(src, at); at = at + 32u64
+            row.push(SstFileMeta { id, level, file_size, entries, min_seq, max_seq, min_key, max_key, seal })
+        }
+        levels.push(row)
+    }
+    if !fits_to(body_end, at, 4u64) { fail Error.Corrupt }
+    let bcount: u64 = std.bytes.load_u32_le(src, at).to_u64(); at = at + 4u64
+    let seen_blob: std.Set<u32> = std.Set.new<u32>()
+    let blobs: Vec<BlobFileMeta> = Vec.with_capacity<BlobFileMeta>(if bcount > 64u64 { 64u64 } else { bcount })
+    for _i: u64 in 0u64..bcount {
+        if !fits_to(body_end, at, 60u64) { fail Error.Corrupt }
+        let bid: u32 = std.bytes.load_u32_le(src, at)
+        let bsize: u64 = std.bytes.load_u64_le(src, at + 4u64)
+        if bid == 0u32 || bid >= next_file_id || seen_blob.contains(bid) || bsize < BLOB_HEADER_LEN + BLOB_TRAILER_LEN {
+            fail Error.Corrupt
+        }
+        seen_blob.insert(bid)
+        let bm: BlobFileMeta = BlobFileMeta {
+            id: bid,
+            file_size: bsize,
+            record_count: std.bytes.load_u64_le(src, at + 12u64),
+            total_val_bytes: std.bytes.load_u64_le(src, at + 20u64),
+            seal: read_seal32(src, at + 28u64),
+        }
+        at = at + 60u64
+        blobs.push(bm)
+    }
+    if at != body_end { fail Error.Corrupt }
+    let st: ManifestState = ManifestState { version_id, next_seq, flushed_seq, wal_id, next_file_id, levels, blobs }
+    if wal_id == 0u32 && (next_seq != 1u64 || flushed_seq != 0u64 || st.total_sst_count() != 0u64 || st.blobs.len() != 0u64) {
+        fail Error.Corrupt
+    }
+    st
+}
+
+priv fn encode_current(manifest_id: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CURRENT_LEN)
+    out.push_u64_le(CURRENT_MAGIC); out.push_u32_le(MANIFEST_VERSION); out.push_u32_le(manifest_id)
+    let crc: u64 = xxh64(out.view_of())
+    out.push_u64_le(crc)
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+priv fn decode_current(src: [u8]) -> u32 fails { Error } {
+    if src.len != CURRENT_LEN { fail Error.Corrupt }
+    if std.bytes.load_u64_le(src, 0u64) != CURRENT_MAGIC { fail Error.Corrupt }
+    if std.bytes.load_u32_le(src, 8u64) != MANIFEST_VERSION { fail Error.Corrupt }
+    if xxh64(src[0u64..16u64]) != std.bytes.load_u64_le(src, 16u64) { fail Error.Corrupt }
+    std.bytes.load_u32_le(src, 12u64)
+}
+
+/// Whether `CURRENT` still matches `old_id` (absent when `old_id == 0`, otherwise cleanly
+/// decoded to `old_id`). Any read, symlink, decode, or node-kind error answers `false` so
+/// callers keep newly staged files rather than deleting files a swapped `CURRENT` may name.
+priv fn current_unchanged(dir: str, old_id: u32) -> bool needs { std.sys.Fs } {
+    let bytes_r: std.Result<Option<Vec<u8>>, Error> = try fs_read_regular_opt(current_file_path(dir), CURRENT_LEN)
+    match bytes_r {
+        .Ok(.None) => old_id == 0u32
+        .Ok(.Some(c_bytes)) => {
+            if old_id == 0u32 { return false }
+            match (try decode_current(c_bytes.view_of())) {
+                .Ok(id) => id == old_id
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+/// Whether `CURRENT` still decodes cleanly to `want_id`. On any read, symlink, or decode
+/// failure it answers `false` so uncommitted outputs are kept rather than deleted.
+priv fn current_still_names(dir: str, want_id: u32) -> bool needs { std.sys.Fs } {
+    want_id != 0u32 && current_unchanged(dir, want_id)
+}
+
+/// Durably removes a staged `MANIFEST-<new_id>`: absent answers `true` (a pre-effect rename left
+/// nothing to sync), a verified removal answers whether syncing `dir` succeeded, and any unlink or
+/// stat failure answers `false` so callers keep uncommitted outputs, advance `next_file_id`, and
+/// mark `current_ambiguous` (poisoning `db.wal` on flush and explicit maintenance, whereas
+/// `auto_compact` isolates the fault without poisoning `db.wal`).
+priv fn remove_staged_manifest_durable(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    let checked: std.Result<bool, Error> = try {
+        std.Result<bool, Error>.Ok { value: remove_file_or_symlink_checked(path)? }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    match checked {
+        std.Result.Err { .. } => false
+        std.Result.Ok { value } => if value { (try fs_sync_dir(dir)).is_ok() } else { true }
+    }
+}
+
+/// Durably commits a new versioned `MANIFEST` and swaps `CURRENT`. Both `.tmp` files are written,
+/// `Stable`-synced, and closed before `CURRENT` is touched, `MANIFEST-<new_id>` is renamed and
+/// directory-synced before `CURRENT` is renamed, and `current_dirty` becomes `true` across the
+/// final `CURRENT` rename + directory sync. It also stays or becomes `true` on each pre-swap
+/// failure handler: a `MANIFEST` rename failure when `new_id == old_id` or the staged manifest
+/// cannot be durably removed and directory-synced, a post-`MANIFEST` rename dir-sync failure
+/// when `new_id == old_id` or the staged manifest cannot be durably removed and directory-synced,
+/// or a `CURRENT` rename failure (which clears it only when `new_id != old_id`, `CURRENT` is
+/// confirmed unchanged, and durable cleanup succeeds); callers
+/// then keep uncommitted outputs, advance `next_file_id`, and mark `current_ambiguous`, poisoning
+/// `db.wal` on flush and explicit maintenance (whereas `auto_compact` isolates the fault without
+/// poisoning `db.wal`).
+priv fn manifest_commit_tracked(dir: str, mut st: ManifestState, mut current_dirty: bool) needs { std.sys.Fs } fails { Error } {
+    if manifest_encoded_len(st) > MAX_MANIFEST_BYTES { fail Error.Exhausted }
+    let old_id: u32 = st.version_id
+    let new_id: u32 = st.alloc_id()?
+    st.version_id = new_id
+    let m_path: str = manifest_file_path(dir, new_id)
+    let c_path: str = current_file_path(dir)
+    fs_refuse_symlink(m_path)?
+    fs_refuse_symlink(c_path)?
+    let m_tmp: str = "${m_path}.tmp"
+    let c_tmp: str = "${c_path}.tmp"
+    let m_bytes: Vec<u8> = encode_manifest(st)
+    assert m_bytes.len() <= MAX_MANIFEST_BYTES
+    let c_bytes: Vec<u8> = encode_current(new_id)
+    fs_stage_tmp(m_tmp, m_bytes.view_of())?
+    if (try fs_stage_tmp(c_tmp, c_bytes.view_of())) is .Err(error) {
+        fs_remove_quiet(m_tmp)
+        fail error
+    }
+    try { std.sys.Fs.rename(m_tmp, m_path)? } catch {
+        std.sys.IoError { .. } => {
+            fs_remove_quiet(m_tmp)
+            fs_remove_quiet(c_tmp)
+            if new_id == old_id || !remove_staged_manifest_durable(dir, m_path) { current_dirty = true }
+            fail Error.Io
+        }
+    }
+    if (try fs_sync_dir(dir)) is .Err(error) {
+        fs_remove_quiet(c_tmp)
+        if new_id == old_id || !remove_staged_manifest_durable(dir, m_path) { current_dirty = true }
+        fail error
+    }
+    current_dirty = true
+    try { std.sys.Fs.rename(c_tmp, c_path)? } catch {
+        std.sys.IoError { .. } => {
+            fs_remove_quiet(c_tmp)
+            if new_id != old_id && current_unchanged(dir, old_id) && remove_staged_manifest_durable(dir, m_path) {
+                current_dirty = false
+            }
+            fail Error.Io
+        }
+    }
+    fs_sync_dir(dir)?
+    current_dirty = false
+    if old_id != 0u32 && old_id != new_id { fs_remove_quiet(manifest_file_path(dir, old_id)) }
+}
+
+/// Durably commits a new versioned `MANIFEST` and swaps `CURRENT` atomically with dir fsync.
+priv fn manifest_commit(dir: str, mut st: ManifestState) needs { std.sys.Fs } fails { Error } {
+    let dirty: bool = false
+    manifest_commit_tracked(dir, mut st, mut dirty)?
+}
+
+priv fn is_kv_artifact_name(name: str) -> bool {
+    name == "CURRENT"
+        || name.starts_with("CURRENT.")
+        || name.starts_with("MANIFEST-")
+        || name.ends_with(".sst")
+        || name.ends_with(".b2b")
+        || name.ends_with(".wal")
+        || name.ends_with(".log")
+        || is_torn_wal_name(name)
+        || is_kv_temp_name(name)
+}
+
+/// Whether `MANIFEST-<id>` at `path` is the uncommitted pre-WAL bootstrap stage (`wal_id == 0`,
+/// `next_seq == 1`, `flushed_seq == 0`, zero tables and blobs) left when power failed between
+/// syncing that initial manifest's directory entry and renaming `CURRENT`. Any manifest naming a
+/// WAL segment (`wal_id != 0`, including [[ManifestState.empty]]) answers `false`.
+priv fn is_pre_wal_bootstrap_manifest(path: str, id: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = fs_read_regular(path, BOOTSTRAP_MANIFEST_LEN)?
+    match (try decode_manifest(bytes.view_of(), id)) {
+        .Ok(st) => st.wal_id == 0u32
+        std.Result.Err { .. } => false
+    }
+}
+
+/// Readies a directory without `CURRENT` for a fresh database. Only regular engine temp files
+/// ([[is_kv_temp_name]]) and at most one pre-WAL `wal_id == 0` bootstrap `MANIFEST` are removed;
+/// any non-regular temp entry (such as a temp-named directory) or any `wal-*.log` (even
+/// header-only), `MANIFEST-*` with `wal_id != 0`, `*.sst`, `*.b2b`, or `wal-*.log.torn-*`
+/// is refused (see [[repair_current]]) without modifying any entry on disk.
+priv fn bootstrap_clean_temps(dir: str) needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    let temps: Vec<str> = Vec.new<str>()
+    let pre_wal_manifests: u64 = 0u64
+    for i: u64 in 0u64..entries.len() {
+        if is_kv_temp_name(entries[i].name) {
+            let full: str = std.path.join(dir, entries[i].name)
+            fs_refuse_symlink(full)?
+            temps.push(full)
+        } else if parse_artifact_name(entries[i].name) is ArtifactName.Manifest { id } {
+            let full: str = std.path.join(dir, entries[i].name)
+            if pre_wal_manifests > 0u64 || !is_pre_wal_bootstrap_manifest(full, id)? {
+                fail Error.Corrupt
+            }
+            pre_wal_manifests += 1u64
+            temps.push(full)
+        } else if is_kv_artifact_name(entries[i].name) {
+            fail Error.Corrupt
+        }
+    }
+    if temps.len() == 0u64 { return }
+    for i: u64 in 0u64..temps.len() {
+        try { std.sys.Fs.remove(temps[i])? } catch { std.sys.IoError { .. } => fail Error.Io }
+    }
+    fs_sync_dir(dir)?
+}
+
+/// Ensures an empty bootstrap manifest (`wal_id == 0`, before the first WAL segment is published)
+/// never coexists with SST, blob, torn-WAL, or frame-bearing WAL data files.
+priv fn bootstrap_verify_no_data(dir: str) needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    for i: u64 in 0u64..entries.len() {
+        if is_kv_temp_name(entries[i].name) { continue }
+        if is_torn_wal_name(entries[i].name) { fail Error.Corrupt }
+        match parse_artifact_name(entries[i].name) {
+            ArtifactName.Sst { .. } | ArtifactName.Blob { .. } => fail Error.Corrupt
+            ArtifactName.Wal { id } => {
+                let full: str = std.path.join(dir, entries[i].name)
+                let bytes: Vec<u8> = fs_read_regular(full, WAL_SEG_HEADER_LEN)?
+                if bytes.len() != WAL_SEG_HEADER_LEN { fail Error.Corrupt }
+                wal_verify_seg_header(bytes.view_of(), id, 1u64)?
+            }
+            ArtifactName.Manifest { .. } | ArtifactName.Other => ()
+        }
+    }
+}
+
+/// Loads `CURRENT` and its sealed `MANIFEST-<id>`. When `CURRENT` is absent, removes only engine
+/// temp files and answers `None`, refusing `open` with `Error.Corrupt` if any committed
+/// `MANIFEST-*`, `*.sst`, `*.b2b`, `*.wal`/`*.log`, or `.torn-*` artifact is present.
+pub fn kv.internal.manifest_load(dir: str) -> Option<ManifestState> needs { std.sys.Fs } fails { Error } {
+    let c_path: str = current_file_path(dir)
+    let .Some(c_bytes) = fs_read_regular_opt(c_path, CURRENT_LEN)? else {
+        bootstrap_clean_temps(dir)?
+        return Option<ManifestState>.None
+    }
+    let man_id: u32 = decode_current(c_bytes.view_of())?
+    let m_path: str = manifest_file_path(dir, man_id)
+    let .Some(m_bytes) = fs_read_regular_opt(m_path, MAX_MANIFEST_BYTES)? else { fail Error.Corrupt }
+    let st: ManifestState = decode_manifest(m_bytes.view_of(), man_id)?
+    Option<ManifestState>.Some { value: st }
+}
+
+@inline
+priv fn manifest_load(dir: str) -> Option<ManifestState> needs { std.sys.Fs } fails { Error } {
+    kv.internal.manifest_load(dir)?
+}
+
+/// Sweeps unreferenced temp files ([[is_kv_temp_name]]), `.sst`, `.b2b`, `MANIFEST-*`, and
+/// superseded `wal-*.log` orphans. Newer orphan `MANIFEST-<id>` entries (`id > st.version_id`)
+/// are removed with checked unlink + directory sync, failing `Io` on failure, so `repair_current`
+/// cannot later resurrect an uncommitted manifest over subsequent writes to the active WAL; older
+/// superseded manifests stay best-effort.
+/// A directory listing that cannot be read fails `Io` instead of passing as "nothing to sweep":
+/// an unreadable directory is a fault to report, never a reason to skip the sweep silently.
+priv fn manifest_sweep_orphans(dir: str, st: ManifestState) needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    let sst_set: std.Set<u32> = std.Set.new<u32>()
+    let blob_set: std.Set<u32> = std.Set.new<u32>()
+    if entries.len() >= KV_INDEX_MIN {
+        let total_sst: u64 = st.total_sst_count()
+        if total_sst >= KV_INDEX_MIN {
+            sst_set = std.Set.with_capacity<u32>(total_sst)
+            for l: u64 in 0u64..st.levels.len() {
+                for j: u64 in 0u64..st.levels[l].len() { let _ = sst_set.insert(st.levels[l][j].id) }
+            }
+        }
+        if st.blobs.len() >= KV_INDEX_MIN {
+            blob_set = std.Set.with_capacity<u32>(st.blobs.len())
+            for j: u64 in 0u64..st.blobs.len() { let _ = blob_set.insert(st.blobs[j].id) }
+        }
+    }
+    let removed_newer_manifest: bool = false
+    for i: u64 in 0u64..entries.len() {
+        let full: str = std.path.join(dir, entries[i].name)
+        if is_kv_temp_name(entries[i].name) {
+            fs_remove_quiet(full)
+        } else {
+            let kind: ArtifactName = parse_artifact_name(entries[i].name)
+            match kind {
+                ArtifactName.Manifest { id } => {
+                    if id > st.version_id {
+                        if remove_file_or_symlink_checked(full)? { removed_newer_manifest = true }
+                    } else if id != st.version_id {
+                        fs_remove_quiet(full)
+                    }
+                }
+                ArtifactName.Wal { id } => if id != st.wal_id { fs_remove_quiet(full) },
+                ArtifactName.Sst { id } => {
+                    let orphan: bool = if !sst_set.is_empty() { !sst_set.contains(id) } else { !st.has_sst(id) }
+                    if orphan { fs_remove_quiet(full) }
+                }
+                ArtifactName.Blob { id } => {
+                    let orphan: bool = if !blob_set.is_empty() { !blob_set.contains(id) } else { !st.has_blob(id) }
+                    if orphan { fs_remove_quiet(full) }
+                }
+                ArtifactName.Other => ()
+            }
+        }
+    }
+    if removed_newer_manifest { fs_sync_dir(dir)? }
+}
+
+/// Whether `MANIFEST-<id>` in `dir` could be live: it decodes under its seal, every table and blob
+/// file it names is present and matches its seal in full, and its active WAL has replayable
+/// contents ([[wal_scan_for]]): the expected segment header, a frame chain that starts right after
+/// `flushed_seq` with no damage, and frames reaching `next_seq - 1`. A missing or damaged file
+/// answers `false`; a read that fails (`Io`) proves nothing either way, so it fails the repair
+/// instead, before any manifest is set aside. Read-only verification does not require the WAL
+/// to have the single link needed for a subsequent mutable open.
+priv fn repair_verifies(dir: str, id: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    let checked: std.Result<(), Error> = try {
+        let path: str = manifest_file_path(dir, id)
+        let bytes: Vec<u8> = fs_read_regular(path, MAX_MANIFEST_BYTES)?
+        let st: ManifestState = decode_manifest(bytes.view_of(), id)?
+        let (tables, blobs) = load_tables_and_blobs(dir, st, .Full, .Drop)?
+        close_all_tables(move tables)
+        close_all_blobs(move blobs)
+        if st.wal_id == 0u32 {
+            bootstrap_verify_no_data(dir)?
+        } else {
+            let wp: str = wal_file_path(dir, st.wal_id)
+            let _ = wal_stream_verify_for(wp, st)?
+        }
+        std.Result<(), Error>.Ok { value: () }
+    } catch { e => std.Result<(), Error>.Err { error: e } }
+    match checked {
+        std.Result.Ok { .. } => true
+        .Err(error) => {
+            if error is Error.Io { fail Error.Io }
+            false
+        }
+    }
+}
+
+/// Newest first: the manifest ids present in `dir`.
+priv fn repair_candidates(dir: str) -> Vec<u32> needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => fail Error.Io }
+    let ids: Vec<u32> = Vec.new<u32>()
+    for i: u64 in 0u64..entries.len() {
+        if parse_artifact_name(entries[i].name) is ArtifactName.Manifest { id } {
+            ids.push(id)
+            let k: u64 = ids.len() - 1u64
+            while k > 0u64 && ids[k - 1u64] < ids[k] {
+                let up: u32 = ids[k - 1u64]
+                ids[k - 1u64] = ids[k]
+                ids[k] = up
+                k -= 1u64
+            }
+        }
+    }
+    ids
+}
+
+priv const MAX_QUARANTINE_SUFFIX: u64 = 10_000u64
+
+/// Atomically hard-links `src_path` to the first unused quarantine name (`<src_path>.bad`, then
+/// `<src_path>.bad.1`, `<src_path>.bad.2`, ... up to `MAX_QUARANTINE_SUFFIX`) via `Fs.link_os`
+/// so a check-then-rename race cannot overwrite an existing file. Non-`Exists` errors fail `Io`
+/// without falling back to a replacing rename.
+priv fn repair_link_quarantine(src_path: str) needs { std.sys.Fs } fails { Error } {
+    for n: u64 in 0u64..(MAX_QUARANTINE_SUFFIX + 1u64) {
+        let cand: str = if n == 0u64 { "${src_path}.bad" } else { "${src_path}.bad.${n}" }
+        match (try std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str(cand))) {
+            std.Result.Ok { .. } => return
+            .Err(error) => {
+                if !(error.kind is std.sys.IoKind.Exists) { fail Error.Io }
+            }
+        }
+    }
+    fail Error.Exhausted
+}
+
+priv fn repair_pick(dir: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<u32> = repair_candidates(dir)?
+    for i: u64 in 0u64..ids.len() {
+        if repair_verifies(dir, ids[i])? {
+            let c_bytes: Vec<u8> = encode_current(ids[i])
+            let c_path: str = current_file_path(dir)
+            fs_write_durable(c_path, c_bytes.view_of())?
+            // Only after `CURRENT` is durably published, quarantine rejected newer manifests
+            // under non-colliding `.bad` / `.bad.<n>` names via atomic link + remove and flush
+            // `dir` (even if a remove or later candidate fails once any link succeeded).
+            if i > 0u64 {
+                let quarantined_any: bool = false
+                let q_err: Option<Error> = Option<Error>.None
+                for j: u64 in 0u64..i {
+                    let src_path: str = manifest_file_path(dir, ids[j])
+                    match (try repair_link_quarantine(src_path)) {
+                        std.Result.Ok { .. } => { quarantined_any = true }
+                        .Err(error) => { q_err = Option<Error>.Some { value: error }; break }
+                    }
+                    if (try std.sys.Fs.remove(src_path)) is .Err(_) { q_err = Option<Error>.Some { value: Error.Io }; break }
+                }
+                match q_err {
+                    .None => {
+                        if quarantined_any { fs_sync_dir(dir)? }
+                    }
+                    .Some(error) => {
+                        if quarantined_any { let _ = (try fs_sync_dir(dir)).ok() }
+                        fail error
+                    }
+                }
+            }
+            return ids[i]
+        }
+    }
+    fail Error.Corrupt
+}
+
+/// Durably points `CURRENT` at the newest `MANIFEST-<id>` in `dir` that [[repair_verifies]], then
+/// atomically hard-links every newer manifest that did not to a non-colliding
+/// `MANIFEST-<id>.bad` (or `.bad.<n>`) name, unlinks the original, syncs `dir` (including on
+/// partial quarantine failure once any link succeeded), and returns the adopted id. This is the
+/// operator's answer to a lost or damaged `CURRENT`; `open` itself never guesses. Writes only an
+/// unreadable newer state held are not recovered, and the next `open` sweeps the table and blob
+/// files only that state named: copy the directory first if they matter. Fails `Corrupt` when no
+/// manifest qualifies, `Io` (leaving manifests untouched) when a file cannot be read or `CURRENT`
+/// cannot be published, and `Locked` while a handle holds `dir`.
+pub fn repair_current(dir: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let lock_fd: std.os.Fd = lock_dir_acquire(dir)?
+    let picked: std.Result<u32, Error> = try {
+        std.Result<u32, Error>.Ok { value: repair_pick(dir)? }
+    } catch { e => std.Result<u32, Error>.Err { error: e } }
+    std.sys.close_quiet(move lock_fd)
+    match picked {
+        .Ok(value) => value
+        .Err(error) => fail error
+    }
+}

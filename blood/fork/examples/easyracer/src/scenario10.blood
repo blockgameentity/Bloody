@@ -1,0 +1,125 @@
+namespace scenario10
+
+/// Failure surfaced when scenario 10's load reporter or blocker request fails.
+pub struct Failed { pub msg: str }
+
+/// Hashes across `workers` pool tasks until `stop` is cancelled.
+priv fn burn(stop: std.tasks.CancelToken, workers: u64) needs { std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _core in 0..workers {
+            tasks.push_linear(fork {
+                let digest = [0u8; 32]
+                let next = [0u8; 32]
+                while !stop.is_cancelled() {
+                    for _round in 0..20_000 {
+                        std.crypto.sha256_into(digest, mut next)
+                        std.crypto.sha256_into(next, mut digest)
+                    }
+                }
+            })
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+}
+
+/// Process CPU ticks (utime + stime) from Linux `/proc/self/stat` (USER_HZ = 100).
+/// Scans backwards for the final `") "` per proc(5) in case the binary name contains `") "`.
+priv fn cpu_ticks() -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/stat") ?? ""
+    let b = std.bytes.of_str(stat)
+    let pos = 0u64
+    let found = false
+    if b.len() >= 2 {
+        let i = b.len() - 2
+        loop {
+            if b[i] == ')' && b[i + 1] == ' ' {
+                pos = i
+                found = true
+                break
+            }
+            if i == 0 { break }
+            i -= 1
+        }
+    }
+    if !found { return 0 }
+    let tail = stat[pos..stat.len()].clone()
+    let fields = tail.split(" ")
+    if fields.len() <= 13 { return 0 }
+    (std.num.parse_u64(fields[12]) ?? 0) + (std.num.parse_u64(fields[13]) ?? 0)
+}
+
+/// Reports process load once per second until the server responds 20x (or 40x on failure).
+/// Cancels `outer` when exiting so an early 40x never leaves the burner scope hanging.
+priv fn report(base: str, id: str, cores: u64, outer: std.tasks.CancelToken) -> Result<str, str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    defer outer.cancel()
+    let ticks = cpu_ticks()
+    let at = std.sys.Clock.now()
+    loop {
+        if (try std.tasks.sleep(std.time.seconds(1))) is .Err(_) {
+            break Result<str, str>.Err("cancelled")
+        }
+        let now_ticks = cpu_ticks()
+        let now = std.sys.Clock.now()
+        let elapsed_ns = if now > at { now - at } else { 1 }
+        let seconds = elapsed_ns.to_f64() / 1e9
+        let delta_ticks = if now_ticks > ticks { now_ticks - ticks } else { 0 }
+        let load = std.f64.clamp(delta_ticks.to_f64() / (100.0 * seconds * cores.to_f64()), 0.0, 1.0)
+        ticks = now_ticks
+        at = now
+        let reply: Option<http.ClientResponse> = try { http.Client.get(easyracer.url(base, 10, "?$id=$load"))? }
+        match reply {
+            .Some(resp) => {
+                let status = resp.status
+                let body = resp.text() ?? ""
+                if status >= 200u16 && status < 300u16 {
+                    break Result<str, str>.Ok(body)
+                }
+                if status >= 400u16 {
+                    break Result<str, str>.Err(body)
+                }
+            }
+            .None => break Result<str, str>.Err("load request failed"),
+        }
+    }
+}
+
+/// Saturates CPU cores while GET /10?<id> stays open; reports load every second in parallel.
+pub fn run(base: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { Failed }
+{
+    let id = "${std.sys.Clock.now()}-${std.sync.next_unique_id()}"
+    let cores = std.num.max<u64>(std.tasks.Tasks.width(), 1)
+    scope {
+        let outer = std.tasks.scope_token()
+        let reporter = fork { report(base, id, cores, outer) }
+        let blocker_err: Option<str> = scope {
+            let stop = std.tasks.scope_token()
+            let burners = fork { burn(stop, cores) }
+            let b_err: Option<str> = try {
+                let _ = http.Client.get(easyracer.url(base, 10, "?$id"))?.filter_status_ok()?
+                .None
+            } catch {
+                http.ClientError.Request { .. } => .Some("blocker request error")
+                http.ClientError.Response { status, .. } => .Some("blocker returned HTTP $status")
+            }
+            stop.cancel()
+            burners.join_ok()
+            b_err
+        }
+        if blocker_err is .Some { outer.cancel() }
+        match reporter.join_ok() {
+            .Ok(body) => body
+            .Err(msg) => {
+                if msg == "cancelled" && blocker_err is .Some(reason) {
+                    fail Failed { msg: reason }
+                } else {
+                    fail Failed { msg }
+                }
+            }
+        }
+    }
+}

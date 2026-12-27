@@ -1,0 +1,505 @@
+/// Stream decoding, filter dispatch, and PNG/TIFF predictor reversal.
+namespace pdf
+
+/// Maps a zlib inflate error into the corresponding `Error`.
+@cold
+priv fn map_flate_err(err: std.compress.deflate.Error) -> Error {
+    match err {
+        .OutputTooLarge => .LimitExceeded { what: "stream decoded size" },
+        .BlockLimit => .LimitExceeded { what: "deflate block count" },
+        _ => .BadDecompress { msg: "FlateDecode: $err" },
+    }
+}
+
+/// Controls whether a `FlateDecode` stage accepts one trailing PDF EOL marker after Adler-32.
+/// Only the outermost (stage 0) filter reads raw stream bytes bounded by `/Length`.
+@derive(Copy)
+priv enum TailMode {
+    AllowTrailingEol,
+    Exact,
+}
+
+/// Accepts an empty tail or one PDF EOL marker (LF, CR, or CRLF) after a complete zlib stream.
+/// Some PDF writers count the EOL before `endstream` in `/Length` (ISO 32000-1 7.3.8.1-7.3.8.2);
+/// checking after inflate preserves Adler-32 trailers ending in 0x0A or 0x0D while still rejecting
+/// non-EOL trailing bytes.
+priv fn check_flate_tail(raw: [u8], consumed: u64) fails { Error } {
+    let tail = raw[consumed..raw.len()]
+    let ok = match tail.len() {
+        0 => true,
+        1 => tail[0] == '\n' || tail[0] == '\r',
+        2 => tail[0] == '\r' && tail[1] == '\n',
+        _ => false,
+    }
+    if !ok { fail map_flate_err(.Malformed) }
+}
+
+priv fn flate_options(raw_len: u64, limit: u64) -> std.compress.deflate.Options {
+    let hint = if raw_len <= 209_715u64 {
+        std.num.min<u64>(limit, std.num.max<u64>(raw_len * 5u64, 256u64))
+    } else {
+        0u64
+    }
+    std.compress.deflate.Options { max_out: limit, max_blocks: MAX_DEFLATE_BLOCKS, size_hint: hint }
+}
+
+priv fn apply_flate_parms(main: [u8], arena: ObjArena, objstm: [u8], parms_opt: Option<ObjId>, move inflated: Vec<u8>, limit: u64) -> Vec<u8> fails { Error } {
+    if parms_opt is .Some(pid) {
+        match arena_get(arena, pid) {
+            .Dict { .. } => {
+                if dict_int_or(main, arena, objstm, pid, "Predictor", 1)? == 1 {
+                    return inflated
+                }
+                let dec = apply_predictor(main, arena, objstm, pid, inflated.view_of())?
+                if dec.len() > limit { fail .LimitExceeded { what: "stream decoded size" } }
+                return dec
+            },
+            .Null => (),
+            .Ref { .. } => fail .Unsupported { what: "indirect /DecodeParms" },
+            _ => fail .BadDecompress { msg: "invalid /DecodeParms entry" },
+        }
+    }
+    inflated
+}
+
+priv fn copy_raw_stream(raw: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if raw.len() > limit { fail .LimitExceeded { what: "stream length" } }
+    let b = std.bytes.Bytes.with_capacity(raw.len()); b.push_bytes(raw); b.into_vec()
+}
+
+/// Decodes a stream reusing `scratch` and `out_buf`. Returns `1` when unfiltered (read `raw`
+/// directly), `0` for retainable FlateDecode (`raw.len() <= 209_715`), or `2` to drop.
+priv fn decode_stream_fast(
+    main: [u8], arena: ObjArena, objstm: [u8], dict_id: ObjId, raw: [u8], limit: u64,
+    mut scratch: std.compress.deflate.InflateScratch, mut out_buf: Vec<u8>,
+) -> u8 fails { Error } {
+    let .Some(fid) = dict_get(main, arena, objstm, dict_id, "Filter") else {
+        if raw.len() > limit { fail .LimitExceeded { what: "stream length" } }
+        return 1u8
+    }
+    match arena_get(arena, fid) {
+        .Array { len: 0u32, .. } => { if raw.len() > limit { fail .LimitExceeded { what: "stream length" } }; return 1u8 },
+        .Name(sp) => {
+            let pool = arena.pool.view_of()
+            if span_eq(main, pool, objstm, sp, "FlateDecode") || span_eq(main, pool, objstm, sp, "Fl") {
+                out_buf.clear()
+                let opts = flate_options(raw.len(), limit)
+                let res = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+                    raw, opts, mut scratch, mut out_buf,
+                ) catch { e => fail map_flate_err(e) }
+                check_flate_tail(raw, res.consumed) catch { e => {
+                    out_buf.clear()
+                    fail e
+                } }
+                let parms = dict_get(main, arena, objstm, dict_id, "DecodeParms")
+                if parms is .Some(_) { out_buf = apply_flate_parms(main, arena, objstm, parms, std.mem.replace(mut out_buf, []), limit)? }
+                return if raw.len() > 209_715u64 { 2u8 } else { 0u8 }
+            }
+        },
+        _ => {},
+    }
+    out_buf = decode_stream_with_dict(main, arena, objstm, dict_id, raw, limit)?
+    2u8
+}
+
+pub fn decode_stream_with_dict(
+    main: [u8],
+    arena: ObjArena,
+    objstm: [u8],
+    dict_id: ObjId,
+    raw: [u8],
+    limit: u64,
+) -> Vec<u8> fails { Error } {
+    let filter_opt = dict_get(main, arena, objstm, dict_id, "Filter")
+    let .Some(fid) = filter_opt else { return copy_raw_stream(raw, limit)? }
+    let parms_opt = dict_get(main, arena, objstm, dict_id, "DecodeParms")
+    match arena_get(arena, fid) {
+        .Name(sp) => apply_single_filter(main, arena, objstm, sp, parms_opt, raw, limit, .AllowTrailingEol)?,
+        .Array { start, len } => {
+            if len == 0 { return copy_raw_stream(raw, limit)? }
+            if len == 1 {
+                let item = arena.items[start.to_u64()]
+                let .Name(sp) = arena_get(arena, item) else {
+                    fail .Unsupported { what: "non-name stream filter" }
+                }
+                let p0 = extract_array_parm(arena, parms_opt, 0)?
+                return apply_single_filter(main, arena, objstm, sp, p0, raw, limit, .AllowTrailingEol)?
+            }
+            // Apply filter chain in order (bounded to <= 8 filters); avoid copying raw up front.
+            if len > 8 { fail .LimitExceeded { what: "filter chain length" } }
+            let item0 = arena.items[start.to_u64()]
+            let .Name(sp0) = arena_get(arena, item0) else {
+                fail .Unsupported { what: "non-name stream filter" }
+            }
+            let p0 = extract_array_parm(arena, parms_opt, 0u64)?
+            let cur = apply_single_filter(main, arena, objstm, sp0, p0, raw, limit, .AllowTrailingEol)?
+            for i in 1u64..len.to_u64() {
+                let item = arena.items[start.to_u64() + i]
+                let .Name(sp) = arena_get(arena, item) else {
+                    fail .Unsupported { what: "non-name stream filter" }
+                }
+                let pi = extract_array_parm(arena, parms_opt, i)?
+                cur = apply_single_filter(main, arena, objstm, sp, pi, cur.view_of(), limit, .Exact)?
+            }
+            cur
+        },
+        _ => fail .Unsupported { what: "invalid /Filter entry" },
+    }
+}
+
+priv fn extract_array_parm(arena: ObjArena, parms_opt: Option<ObjId>, idx: u64) -> Option<ObjId> fails { Error } {
+    match parms_opt {
+        .Some(pid) => match arena_get(arena, pid) {
+            .Array { start, len } => {
+                if idx < len.to_u64() {
+                    let v = arena.items[start.to_u64() + idx]
+                    match arena_get(arena, v) {
+                        .Dict { .. } => .Some(v),
+                        .Null => .None,
+                        .Ref { .. } => fail .Unsupported { what: "indirect /DecodeParms entry" },
+                        _ => fail .BadDecompress { msg: "invalid /DecodeParms array entry" },
+                    }
+                } else {
+                    .None
+                }
+            },
+            .Dict { .. } => .Some(pid),
+            .Null => .None,
+            .Ref { .. } => fail .Unsupported { what: "indirect /DecodeParms" },
+            _ => fail .BadDecompress { msg: "invalid /DecodeParms entry" },
+        },
+        .None => .None,
+    }
+}
+
+priv fn apply_single_filter(
+    main: [u8],
+    arena: ObjArena,
+    objstm: [u8],
+    name_span: ByteSpan,
+    parms_opt: Option<ObjId>,
+    raw: [u8],
+    limit: u64,
+    tail: TailMode,
+) -> Vec<u8> fails { Error } {
+    let pool = arena.pool.view_of()
+    if span_eq(main, pool, objstm, name_span, "FlateDecode") || span_eq(main, pool, objstm, name_span, "Fl") {
+        let opts = flate_options(raw.len(), limit)
+        let inflated = match tail {
+            .AllowTrailingEol => {
+                let decoded: Vec<u8> = []
+                let result = std.compress.deflate.inflate_zlib_consumed_into(
+                    raw, opts, mut decoded,
+                ) catch { error => fail map_flate_err(error) }
+                check_flate_tail(raw, result.consumed)?
+                decoded
+            },
+            .Exact => std.compress.deflate.inflate_zlib(raw, opts) catch {
+                error => fail map_flate_err(error)
+            },
+        }
+        return apply_flate_parms(main, arena, objstm, parms_opt, move inflated, limit)?
+    }
+    if span_eq(main, pool, objstm, name_span, "ASCIIHexDecode") || span_eq(main, pool, objstm, name_span, "AHx") {
+        let eod = std.bytes.find_byte(raw, 0u64, raw.len(), '>')
+        let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(eod / 2u64 + 1u64, limit))
+        decode_hex_into_bounded(raw, 0u64, eod, mut out, limit, true)?
+        return out.into_vec()
+    }
+    let fname = span_to_str_lossy(main, pool, objstm, name_span)
+    fail .Unsupported { what: "stream filter /$fname" }
+}
+
+priv fn dict_int_or(main: [u8], arena: ObjArena, objstm: [u8], dict_id: ObjId, key: [u8], def: u64) -> u64 fails { Error } {
+    match dict_get(main, arena, objstm, dict_id, key) {
+        .None => def,
+        .Some(id) => match arena_get(arena, id) {
+            .Int(v) => if v >= 0 { v.to_u64() } else { fail .BadDecompress { msg: "invalid /DecodeParms integer" } },
+            _ => fail .BadDecompress { msg: "invalid /DecodeParms integer" },
+        },
+    }
+}
+
+priv fn apply_predictor(
+    main: [u8],
+    arena: ObjArena,
+    objstm: [u8],
+    parms_id: ObjId,
+    data: [u8],
+) -> Vec<u8> fails { Error } {
+    let pred = dict_int_or(main, arena, objstm, parms_id, "Predictor", 1)?
+    if pred == 1 {
+        return data.to_vec()
+    }
+    let colors = dict_int_or(main, arena, objstm, parms_id, "Colors", 1)?
+    let bpc = dict_int_or(main, arena, objstm, parms_id, "BitsPerComponent", 8)?
+    let columns = dict_int_or(main, arena, objstm, parms_id, "Columns", 1)?
+    if colors == 0 || colors > 16 || columns == 0 || columns > 1_000_000 {
+        fail .BadDecompress { msg: "invalid predictor geometry" }
+    }
+    if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16 {
+        fail .BadDecompress { msg: "invalid BitsPerComponent" }
+    }
+    let bpp = (colors * bpc + 7) / 8
+    let row_bytes = (columns * colors * bpc + 7) / 8
+    if row_bytes == 0 || row_bytes > 16_777_216 {
+        fail .BadDecompress { msg: "invalid predictor row width" }
+    }
+    if pred == 2u64 {
+        if bpc != 8u64 || data.len() % row_bytes != 0u64 {
+            fail .BadDecompress { msg: "unsupported TIFF predictor layout" }
+        }
+        let rows = data.len() / row_bytes
+        let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+        {
+            let o: [u8] = out.slice_mut(0u64, data.len())
+            for r in 0u64..rows {
+                let base = r * row_bytes
+                unfilter_sub_row(data[base..base + row_bytes], mut o[base..base + row_bytes], bpp)
+            }
+        }
+        return out
+    }
+    if pred >= 10u64 && pred <= 15u64 {
+        let stride = row_bytes + 1u64
+        if data.len() % stride != 0u64 {
+            fail .BadDecompress { msg: "truncated PNG predictor stream" }
+        }
+        return apply_png_predictor(data, data.len() / stride, row_bytes, bpp)?
+    }
+    fail .Unsupported { what: "predictor $pred" }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unfilter_sub_row(src: [u8], mut dst: [u8], bpp: u64) {
+    let n = src.len()
+    if bpp == 1u64 {
+        let c: u64 = 0u64; let zero = std.simd.u8x16.splat(0u8); let spl15 = std.simd.u8x16.splat(15u8); let carry = zero
+        while c + 16u64 <= n {
+            let v = std.simd.u8x16.load(src, c)
+            v = v + std.simd.u8x16.alignr(zero, v, 15u32)
+            v = v + std.simd.u8x16.alignr(zero, v, 14u32)
+            v = v + std.simd.u8x16.alignr(zero, v, 12u32)
+            v = v + std.simd.u8x16.alignr(zero, v, 8u32) + carry
+            std.simd.u8x16.store(v, mut dst, c)
+            carry = std.simd.u8x16.swizzle(v, spl15); c += 16u64
+        }
+        let acc: u8 = if c > 0u64 { dst[c - 1u64] } else { 0u8 }
+        while c < n { acc += src[c]; dst[c] = acc; c += 1u64 }
+        return
+    }
+    if bpp == 4u64 && n >= 16u64 {
+        let c: u64 = 0u64; let zero = std.simd.u8x16.splat(0u8)
+        let idx4 = std.simd.u8x16.from_array([12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8, 12u8, 13u8, 14u8, 15u8])
+        let carry = zero
+        while c + 16u64 <= n {
+            let v = std.simd.u8x16.load(src, c)
+            v = v + std.simd.u8x16.alignr(zero, v, 12u32)
+            v = v + std.simd.u8x16.alignr(zero, v, 8u32) + carry
+            std.simd.u8x16.store(v, mut dst, c)
+            carry = std.simd.u8x16.swizzle(v, idx4); c += 16u64
+        }
+        while c < n { dst[c] = src[c] + dst[c - 4u64]; c += 1u64 }
+        return
+    }
+    let head = if bpp < n { bpp } else { n }
+    for i in 0u64..head { dst[i] = src[i] }
+    for c in head..n { dst[c] = src[c] + dst[c - bpp] }
+}
+
+/// Exact branchless 8-bit PNG Paeth (`is_paeth`) or floor-average across 16 unsigned lanes.
+/// Wrapping arithmetic is exact: `max - min >= 0` and `diag` wins only when `up` and `left`
+/// strictly straddle `diag` with `|pa - pb| < min(pa, pb)`.
+@inline(always)
+@overflow(wrap)
+priv fn pred_ap16(left: simd<u8, 16>, up: simd<u8, 16>, diag: simd<u8, 16>, is_paeth: bool) -> simd<u8, 16> {
+    if !is_paeth { return (left & up) + ((left ^ up) >> std.simd.u8x16.splat(1u8)) }
+    let a = std.simd.u8x16.max(up, diag) - std.simd.u8x16.min(up, diag)
+    let b = std.simd.u8x16.max(left, diag) - std.simd.u8x16.min(left, diag)
+    let closer = (std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b)) < std.simd.u8x16.min(a, b)
+    std.simd.u8x16.select(((up < diag) ^ (left < diag)) & closer, diag, std.simd.u8x16.select(a <= b, left, up))
+}
+
+@inline(always)
+priv fn load_u32x4(buf: [u8], p0: u64, p1: u64, p2: u64, p3: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut t, 0u64, std.bytes.load_u32_le(buf, p0)); std.bytes.store_u32_le_slice(mut t, 4u64, std.bytes.load_u32_le(buf, p1))
+    std.bytes.store_u32_le_slice(mut t, 8u64, std.bytes.load_u32_le(buf, p2)); std.bytes.store_u32_le_slice(mut t, 12u64, std.bytes.load_u32_le(buf, p3))
+    std.simd.u8x16.load(t, 0u64)
+}
+
+@inline(always)
+priv fn store_u32x4(v: simd<u8, 16>, mut o: [u8], p0: u64, p1: u64, p2: u64, p3: u64) {
+    let t: [u8; 16] = [0u8; 16]; std.simd.u8x16.store(v, mut t, 0u64)
+    std.bytes.store_u32_le_slice(mut o, p0, std.bytes.load_u32_le(t, 0u64)); std.bytes.store_u32_le_slice(mut o, p1, std.bytes.load_u32_le(t, 4u64))
+    std.bytes.store_u32_le_slice(mut o, p2, std.bytes.load_u32_le(t, 8u64)); std.bytes.store_u32_le_slice(mut o, p3, std.bytes.load_u32_le(t, 12u64))
+}
+
+@overflow(wrap)
+priv fn unfilter_ap_span(data: [u8], sb: u64, mut o: [u8], pb: u64, db: u64, start: u64, end: u64, bpp: u64, is_paeth: bool) {
+    let c = start; let head = std.num.min<u64>(bpp, end)
+    while c < head { let up = o[pb + c]; o[db + c] = data[sb + c] + (if is_paeth { up } else { up >> 1u8 }); c += 1u64 }
+    if is_paeth {
+        while c < end { o[db + c] = data[sb + c] + paeth_predictor(o[db + c - bpp].to_i32(), o[pb + c].to_i32(), o[pb + c - bpp].to_i32()); c += 1u64 }
+    } else {
+        while c < end { o[db + c] = data[sb + c] + ((o[db + c - bpp].to_u32() + o[pb + c].to_u32()) >> 1u32).to_u8(); c += 1u64 }
+    }
+}
+
+@overflow(wrap)
+priv fn wave4_edges(data: [u8], s0: u64, stride: u64, mut o: [u8], rp: u64, r0: u64, rb: u64, c: u64, bpp: u64, is_paeth: bool, tail: bool) {
+    for k in 0u64..4u64 {
+        let sk = s0 + k * stride; let rk = r0 + k * rb; let pk = if k == 0u64 { rp } else { rk - rb }
+        let d = (3u64 - k) * bpp
+        if tail { unfilter_ap_span(data, sk, mut o, pk, rk, c + d, rb, bpp, is_paeth) }
+        else { unfilter_ap_span(data, sk, mut o, pk, rk, 0u64, d + bpp, bpp, is_paeth) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wave4_b1_step(s: simd<u8, 16>, p: u8, mut left: simd<u8, 16>, mut diag: simd<u8, 16>, mut ov: simd<u8, 16>, zero: simd<u8, 16>, is_paeth: bool) {
+    let up = std.simd.u8x16.alignr(std.simd.u8x16.splat(p), left, 15u32)
+    let cur = s + pred_ap16(left, up, diag, is_paeth)
+    ov = std.simd.u8x16.alignr(std.simd.u8x16.alignr(zero, cur, 4u32), ov, 12u32)
+    diag = up; left = cur
+}
+
+/// 4-row diagonal `u8x16` wavefront for PNG Avg/Paeth with `bpp` in `{1, 3, 4}` and `rb >= 24`.
+@overflow(wrap)
+priv fn unfilter_wave4(data: [u8], s0: u64, stride: u64, mut o: [u8], rp: u64, r0: u64, rb: u64, bpp: u64, is_paeth: bool) {
+    let s1 = s0 + stride; let s2 = s1 + stride; let s3 = s2 + stride
+    let r1 = r0 + rb; let r2 = r1 + rb; let r3 = r2 + rb
+    let b2 = bpp * 2u64; let b3 = bpp * 3u64
+    wave4_edges(data, s0, stride, mut o, rp, r0, rb, 0u64, bpp, is_paeth, false)
+    let c = bpp
+    if bpp == 1u64 {
+        let left = std.simd.u8x16.from_array([o[r0 + 3u64], o[r1 + 2u64], o[r2 + 1u64], o[r3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let diag = std.simd.u8x16.from_array([o[rp + 3u64], o[r0 + 2u64], o[r1 + 1u64], o[r2], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let tr = std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])
+        let tr_rev = std.simd.u8x16.from_array([12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3])
+        let zero = std.simd.u8x16.splat(0u8); let lim = rb - 7u64
+        while c <= lim {
+            let sv = std.simd.u8x16.swizzle(load_u32x4(data, s0 + c + 3u64, s1 + c + 2u64, s2 + c + 1u64, s3 + c), tr)
+            let ov = zero; let pc = rp + c + 3u64
+            wave4_b1_step(sv, o[pc], mut left, mut diag, mut ov, zero, is_paeth)
+            wave4_b1_step(std.simd.u8x16.alignr(sv, zero, 4u32), o[pc + 1u64], mut left, mut diag, mut ov, zero, is_paeth)
+            wave4_b1_step(std.simd.u8x16.alignr(sv, zero, 8u32), o[pc + 2u64], mut left, mut diag, mut ov, zero, is_paeth)
+            wave4_b1_step(std.simd.u8x16.alignr(sv, zero, 12u32), o[pc + 3u64], mut left, mut diag, mut ov, zero, is_paeth)
+            store_u32x4(std.simd.u8x16.swizzle(ov, tr_rev), mut o, r0 + c + 3u64, r1 + c + 2u64, r2 + c + 1u64, r3 + c)
+            c += 4u64
+        }
+    } else {
+        let left = load_u32x4(o, r0 + b3, r1 + b2, r2 + bpp, r3); let diag = load_u32x4(o, rp + b3, r0 + b2, r1 + bpp, r2)
+        let lim = rb - b3 - 4u64
+        while c <= lim {
+            let bt: [u8; 16] = [0u8; 16]; std.bytes.store_u32_le_slice(mut bt, 12u64, std.bytes.load_u32_le(o, rp + c + b3))
+            let up = std.simd.u8x16.alignr(std.simd.u8x16.load(bt, 0u64), left, 12u32)
+            let cur = load_u32x4(data, s0 + c + b3, s1 + c + b2, s2 + c + bpp, s3 + c) + pred_ap16(left, up, diag, is_paeth)
+            store_u32x4(cur, mut o, r0 + c + b3, r1 + c + b2, r2 + c + bpp, r3 + c)
+            diag = up; left = cur; c += bpp
+        }
+    }
+    wave4_edges(data, s0, stride, mut o, rp, r0, rb, c, bpp, is_paeth, true)
+}
+
+@overflow(wrap)
+priv fn unfilter_ap_row(data: [u8], sb: u64, mut o: [u8], pb: u64, db: u64, n: u64, bpp: u64, is_paeth: bool) {
+    let head = std.num.min<u64>(bpp, n)
+    unfilter_ap_span(data, sb, mut o, pb, db, 0u64, head, bpp, is_paeth)
+    if bpp == 1u64 && n > 1u64 {
+        if is_paeth {
+            let a = o[db].to_i32(); let cp = o[pb].to_i32()
+            for c in 1u64..n { let b = o[pb + c].to_i32(); let v = data[sb + c] + paeth_predictor(a, b, cp); o[db + c] = v; a = v.to_i32(); cp = b }
+        } else {
+            let a = o[db].to_u32()
+            for c in 1u64..n { a = (data[sb + c].to_u32() + ((a + o[pb + c].to_u32()) >> 1u32)) & 255u32; o[db + c] = a.to_u8() }
+        }
+        return
+    }
+    if (bpp == 3u64 || bpp == 4u64) && n >= 8u64 {
+        let a = load_u32x4(o, db, db, db, db)
+        let cp = load_u32x4(o, pb, pb, pb, pb)
+        let c = bpp; let lim = n - 4u64
+        while c <= lim {
+            let b = load_u32x4(o, pb + c, pb + c, pb + c, pb + c)
+            let cur = load_u32x4(data, sb + c, sb + c, sb + c, sb + c) + pred_ap16(a, b, cp, is_paeth)
+            let t: [u8; 16] = [0u8; 16]; std.simd.u8x16.store(cur, mut t, 0u64)
+            std.bytes.store_u32_le_slice(mut o, db + c, std.bytes.load_u32_le(t, 0u64))
+            a = cur; cp = b; c += bpp
+        }
+        unfilter_ap_span(data, sb, mut o, pb, db, c, n, bpp, is_paeth)
+        return
+    }
+    unfilter_ap_span(data, sb, mut o, pb, db, head, n, bpp, is_paeth)
+}
+
+@overflow(wrap)
+priv fn apply_png_predictor(data: [u8], rows: u64, row_bytes: u64, bpp: u64) -> Vec<u8> fails { Error } {
+    let stride = row_bytes + 1u64; let total = rows * row_bytes; let dlen = data.len()
+    let head = std.num.min<u64>(bpp, row_bytes)
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    {
+        let o: [u8] = out.slice_mut(0u64, total)
+        let r: u64 = 0u64
+        while r < rows {
+            let src_base = r * stride; let dst_base = r * row_bytes; let sb = src_base + 1u64
+            let filt = data[src_base]; let src: [u8] = data[sb..sb + row_bytes]
+            if filt == 0u8 {
+                let _ = std.slice.copy_bytes(mut o[dst_base..dst_base + row_bytes], src)
+            } else if filt == 1u8 {
+                unfilter_sub_row(src, mut o[dst_base..dst_base + row_bytes], bpp)
+            } else if filt == 2u8 {
+                if r == 0u64 {
+                    let _ = std.slice.copy_bytes(mut o[dst_base..dst_base + row_bytes], src)
+                } else if row_bytes <= 8u64 && dst_base + 8u64 <= total && src_base + 9u64 <= dlen {
+                    let up_n_lim = std.num.min<u64>(rows, std.num.min<u64>((total - 8u64) / row_bytes + 1u64, (dlen - 9u64) / stride + 1u64))
+                    let prev_w = std.bytes.load_u64_le(o, dst_base - row_bytes)
+                    while r < up_n_lim && data[src_base] == 2u8 {
+                        let cur_w = std.bytes.load_u64_le(data, src_base + 1u64)
+                        prev_w = ((prev_w & 0x7F7F_7F7F_7F7F_7F7Fu64) + (cur_w & 0x7F7F_7F7F_7F7F_7F7Fu64)) ^ ((prev_w ^ cur_w) & 0x8080_8080_8080_8080u64)
+                        std.bytes.store_u64_le_slice(mut o, dst_base, prev_w)
+                        r += 1u64; src_base += stride; dst_base += row_bytes
+                    }
+                    continue
+                } else {
+                    let pb = dst_base - row_bytes; let c: u64 = 0u64
+                    while c + 32u64 <= row_bytes { std.simd.u8x32.store(std.simd.u8x32.load(src, c) + std.simd.u8x32.load(o, pb + c), mut o, dst_base + c); c += 32u64 }
+                    if c + 16u64 <= row_bytes { std.simd.u8x16.store(std.simd.u8x16.load(src, c) + std.simd.u8x16.load(o, pb + c), mut o, dst_base + c); c += 16u64 }
+                    while c < row_bytes { o[dst_base + c] = src[c] + o[pb + c]; c += 1u64 }
+                }
+            } else if filt == 3u8 || filt == 4u8 {
+                let is_p = filt == 4u8
+                if r == 0u64 {
+                    if is_p { unfilter_sub_row(src, mut o[dst_base..dst_base + row_bytes], bpp) }
+                    else {
+                        for c in 0u64..head { o[dst_base + c] = src[c] }
+                        for c in head..row_bytes { o[dst_base + c] = src[c] + (o[dst_base + c - bpp] >> 1u8) }
+                    }
+                } else if r + 4u64 <= rows && row_bytes >= 24u64 && (bpp == 1u64 || bpp == 3u64 || bpp == 4u64) && data[src_base + stride] == filt && data[src_base + stride * 2u64] == filt && data[src_base + stride * 3u64] == filt {
+                    unfilter_wave4(data, sb, stride, mut o, dst_base - row_bytes, dst_base, row_bytes, bpp, is_p)
+                    r += 4u64; continue
+                } else {
+                    unfilter_ap_row(data, sb, mut o, dst_base - row_bytes, dst_base, row_bytes, bpp, is_p)
+                }
+            } else { fail .BadDecompress { msg: "unknown PNG filter byte" } }
+            r += 1u64
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i32_abs(x: i32) -> i32 {
+    let m = x >> 31i32; (x ^ m) - m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paeth_predictor(a: i32, b: i32, c: i32) -> u8 {
+    let da = b - c; let db = a - c
+    let pa = i32_abs(da); let pb = i32_abs(db); let pc = i32_abs(da + db)
+    if pa <= pb && pa <= pc { a.to_u8() } else if pb <= pc { b.to_u8() } else { c.to_u8() }
+}

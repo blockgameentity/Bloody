@@ -1,0 +1,832 @@
+/// Demand-driven move specialization (`f$own<mask>`): a function that copies a borrowed
+/// parameter whole into an owner (`LoadPlace` + `OwnershipOp.Copy`) gets a private twin that
+/// takes that parameter by `Move` and takes the slot instead of copying it, and every
+/// same-package caller that drops the argument right after the call moves it in. Moving preserves
+/// the value's existing backing capacity (`cap >= len`, matching `std.Vec.cap`'s non-deterministic
+/// hint contract) instead of shrinking via copy-and-free. The original stays for every other
+/// caller, function value and root, so a declined rewrite costs nothing.
+/// Only the Release emit runs it (`emit_specialize_owned`), between its scan's decode and merge.
+/// Its own cold scan (each unit's mask, each caller's call sites) lives in `own_sink_scan.blood`.
+namespace blood.link;
+
+/// Move twins kept per callee, most-called argument masks first.
+priv const SINK_MAX_MASKS: u64 = 2
+
+/// A parameter slot along a path: not reached, still borrowed, moved out, or either.
+@derive(Copy, Eq)
+priv enum SinkState { Unset, Live, Taken, Maybe }
+
+/// How one instruction touches a parameter slot: not at all, as its whole owning copy, as a
+/// read a move must precede, or in a way no move survives.
+@derive(Copy)
+priv enum SinkTouch { Clear, Sink, Use, Bad }
+
+/// A call (block, instruction) whose arguments in `hit` can move into candidate unit `callee`.
+@derive(Copy)
+priv struct SinkSite { priv bi: u64, priv ii: u64, priv callee: u64, priv hit: u64 }
+
+/// One moved argument: the instruction after the call that dropped it, and the staged slot the
+/// caller now takes (`None` for an owned register already passed by value).
+priv struct SinkArg { priv j: u64, priv drop_at: u64, priv slot: Option<u32>, priv reg: u32 }
+
+/// A call rewritten to twin `spec` (`specs[at]`) with the arguments in `mask` moved.
+priv struct SinkPick { priv bi: u64, priv ii: u64, priv mask: u64, priv spec: blood.Hash, priv at: u64 }
+
+priv struct SinkSpec { priv mask: u64, priv unit: LinkUnit, priv used: bool }
+
+/// A twin to mint: callee `units[k]` (tally row `ks`) moving the arguments in `mask`, under
+/// symbol `sym` (hash `sh`) and unit id `sid`.
+priv struct SinkCand { priv k: u64, priv ks: u64, priv mask: u64, priv sym: compiler.SymbolName, priv sh: compiler.SymbolHash, priv sid: blood.Hash }
+
+priv fn sink_join(a: SinkState, b: SinkState) -> SinkState {
+    if a == SinkState.Unset || a == b { b } else if b == SinkState.Unset { a } else { SinkState.Maybe }
+}
+
+/// Whether register `r` is in `taint` (one past its end counts as tainted).
+priv fn sink_hot(r: u32, taint: Vec<bool>) -> bool { r.to_u64() >= taint.len() || taint[r.to_u64()] }
+
+/// Lower-case hex of `m` without leading zeros (`$own` names spell their argument mask in it).
+priv fn sink_mask_hex(m: u64) -> str {
+    let out: str = ""
+    for k in 0..16 { let nib = (m >> ((15 - k) * 4)) & 15u64; if nib != 0 || out.len > 0 || k == 15 { out.push_byte(std.enc.hex_digit_lower(nib) & 127u8) } }
+    out
+}
+
+/// `$own` twin of canonical unit `base` moving the arguments in `mask`:
+/// `<s|c><64 hex of base>_<hex mask>` (`s` for `UnitId.Symbol`, `c` for `UnitId.Content`), which
+/// `emit_parse_own_base` reads back. Because `UnitId.Content` still carries store-local `lu.id`,
+/// excluding store-local definition ids relies on `sink_has_pkg` (via `sink_mask_of`) restricting
+/// candidates to named `.Public` and `.Private` symbols.
+priv fn sink_own_symbol(base: UnitId, mask: u64) -> compiler.SymbolName {
+    let tag = match base {
+        .Symbol => "s"
+        .Content => "c"
+    }
+    compiler.private_symbol("$$own", "${tag}${unit_id_hex(base, 64)}_${sink_mask_hex(mask)}")
+}
+
+priv fn sink_shape_ok(f: compiler.BirFunction, fr: compiler.BirFrames) -> bool {
+    let .Some(c) = f.counted else { return false }
+    let nb = f.blocks.len()
+    if nb == 0 || !compiler.counted_bounds_ok(c, f) || c.blocks.len() != nb || fr.blocks.len() != nb { return false }
+    if fr.regs.len() != f.reg_types.len() || c.regs.len() != f.reg_types.len() || fr.slots.len() != f.slots.len() || c.slots.len() != f.slots.len() { return false }
+    for b in 0..nb { let n = f.blocks[b].insts.len(); if c.blocks[b].insts.len() != n || fr.blocks[b].insts.len() != n || c.blocks[b].entry.len() != f.slots.len() { return false } }
+    true
+}
+
+/// `lu`'s function and exact frames, or `None` for a body this pass leaves alone, through a reused
+/// probe row: the frame check reads only how many refs there are.
+priv fn sink_decode_with(lu: LinkUnit, mut probe: Vec<compiler.BirRef>) -> Option<DecodedUnit> {
+    if lu.unit.body.len() == 0 || lu.refs.len() != lu.unit.refs.len() { return Option.None }
+    resize_probe_refs(mut probe, lu.refs.len())
+    let at: u64 = 0
+    let d = read_function_and_frames(lu.unit.body.view_of(), mut at, probe, lu.unit.types) ?? return Option.None
+    if at != lu.unit.body.len() || !sink_shape_ok(d.function, d.frames) { return Option.None }
+    Option.Some(d)
+}
+
+priv fn sink_owning_ty(types: Vec<compiler.BirTypeNode>, t: u32) -> bool {
+    if t.to_u64() >= types.len() { return false }
+    match types[t.to_u64()] {
+        compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple | compiler.BirTypeNode.Array => true
+        _ => false
+    }
+}
+
+priv fn sink_any_owning(types: Vec<compiler.BirTypeNode>) -> bool {
+    for i in 0..types.len() { if sink_owning_ty(types, i.to_u32()) { break true } } else { false }
+}
+
+/// Whether any type in `roots` (over `types`, nominal refs through `defs`) has a view, slice,
+/// `mut`, closure or function value in its structure; each nominal it holds goes on `todo`.
+priv fn sink_tys_borrow(types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>, move roots: Vec<u32>, mut todo: Vec<LayoutId>) -> bool {
+    let seen: Vec<bool> = Vec.filled(types.len(), false)
+    let stack = move roots
+    while stack.len() > 0 {
+        let ti = (stack.pop() ?? break).to_u64()
+        if ti >= types.len() { return true }
+        if seen[ti] { continue }; seen[ti] = true
+        match types[ti] {
+            compiler.BirTypeNode.View | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Closure | compiler.BirTypeNode.Fn => return true
+            compiler.BirTypeNode.Tuple { items } => { for x in items { stack.push(x) } }
+            compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.RuntimeCell { elem, .. } => stack.push(elem)
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => {
+                if def.to_u64() >= defs.len() { return true }
+                let .Some(h) = defs[def.to_u64()] else { return true }
+                todo.push(layout_id_content(h))
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Whether any type in `roots` of a unit (`refs` its resolved refs) can carry a borrow out of
+/// the function, through its tuples, arrays, buffers and every field of its structs and enums. A
+/// nominal `nominals` lacks counts as a borrow.
+priv fn sink_roots_borrow(types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.Hash>>, move roots: Vec<u32>, nominals: Map<LayoutId, NominalLayout>) -> bool {
+    let todo: Vec<LayoutId> = []
+    if sink_tys_borrow(types, refs, move roots, mut todo) { return true }
+    let done: Set<LayoutId> = Set.new()
+    while todo.len() > 0 {
+        let lid = todo.pop() ?? break
+        if !done.insert(lid) { continue }
+        let .Some(nl) = nominals.get_view(lid) else { return true }
+        let hit = match nl {
+            NominalLayout.Struct { fields, types: nt, defs: nd, .. } => sink_tys_borrow(nt, [Option.Some(d.hash) for d in nd], [x.ty for x in fields], mut todo)
+            NominalLayout.Enum { variants, types: nt, defs: nd, .. } => {
+                let tys: Vec<u32> = []
+                for v in variants { for x in v.fields { tys.push(x.ty) } }
+                sink_tys_borrow(nt, [Option.Some(d.hash) for d in nd], move tys, mut todo)
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn sink_mem_root(m: compiler.BirMem) -> u32 { match m { compiler.BirMem.Root { at } => at.root, compiler.BirMem.Through { at, .. } => at.root } }
+
+priv fn sink_op_touch(o: compiler.OwnershipOp, s: u32) -> bool {
+    match o {
+        compiler.OwnershipOp.Read { access, .. } | compiler.OwnershipOp.Take { access, .. } | compiler.OwnershipOp.Copy { access, .. }
+        | compiler.OwnershipOp.Lend { access, .. } | compiler.OwnershipOp.Fill { access, .. } | compiler.OwnershipOp.Replace { access, .. }
+        | compiler.OwnershipOp.Drop { access, .. } | compiler.OwnershipOp.BeginEdit { access, .. } | compiler.OwnershipOp.CommitEdit { access, .. } => sink_mem_root(access) == s
+        compiler.OwnershipOp.ScopeEnd { slots } => slots.contains(s)
+        _ => false
+    }
+}
+
+priv fn sink_ops_touch(ops: Vec<compiler.OwnershipOp>, s: u32) -> bool { for o in ops { if sink_op_touch(o, s) { break true } } else { false } }
+
+/// An empty operand row for `sink_fill_locals` to refill per instruction.
+priv fn sink_no_locals() -> compiler.LocalOperands { compiler.LocalOperands { defs: Vec.new(), reads: Vec.new(), slots: Vec.new(), writes: Vec.new(), places: Vec.new() } }
+
+/// `lo` refilled as `compiler.local_operands(op)`, reusing its rows.
+priv fn sink_fill_locals(op: compiler.BirOp, mut lo: compiler.LocalOperands) {
+    lo.defs.truncate(0); lo.reads.truncate(0); lo.slots.truncate(0); lo.writes.truncate(0); lo.places.truncate(0)
+    compiler.BirIds.push_locals(op, mut lo)
+}
+
+priv fn sink_names_slot(inst: compiler.BirInst, lo: compiler.LocalOperands, s: u32) -> bool { lo.slots.contains(s) || (inst.ownership is Option.Some(o) && sink_op_touch(o, s)) }
+
+priv fn sink_any_tainted(regs: Vec<u32>, taint: Vec<bool>) -> bool { for r in regs { if sink_hot(r, taint) { break true } } else { false } }
+
+/// The destination of `inst` when it copies all of slot `s` into a register (`LoadPlace` whose
+/// solved row is a whole-slot `Copy`): the copy a move of `s` replaces.
+priv fn sink_whole_copy(inst: compiler.BirInst, s: u32) -> Option<u32> {
+    if inst.op is compiler.BirOp.LoadPlace { dst, place } && place.root == s && place.projections.len() == 0
+        && inst.ownership is Option.Some(compiler.OwnershipOp.Copy { dst: cd, access: compiler.BirMem.Root { at } })
+        && cd == dst && at.root == s && at.projections.len() == 0 {
+        return Option.Some(dst)
+    }
+    Option.None
+}
+
+/// The register an ownership row reads, if any.
+priv fn sink_row_read(o: Option<compiler.OwnershipOp>) -> Option<u32> {
+    let .Some(op) = o else { return Option.None }
+    match op {
+        compiler.OwnershipOp.Fill { src, .. } | compiler.OwnershipOp.Replace { src, .. } | compiler.OwnershipOp.CommitEdit { src, .. }
+        | compiler.OwnershipOp.DropValue { src } | compiler.OwnershipOp.CopyReg { src, .. } => Option.Some(compiler.operand_reg(src))
+        compiler.OwnershipOp.LendValue { src, .. } => Option.Some(src)
+        _ => Option.None
+    }
+}
+
+/// Whether `inst` reads a register in `taint`, through its op or its ownership row.
+priv fn sink_reads_taint(inst: compiler.BirInst, lo: compiler.LocalOperands, taint: Vec<bool>) -> bool {
+    sink_any_tainted(lo.reads, taint) || (sink_row_read(inst.ownership) is Option.Some(r) && sink_hot(r, taint))
+}
+
+/// Whether register `di`, defined by `inst` from a tainted input, may still point into it: all
+/// but unit, bool, a length, byte, comparison or tag, and a fresh owned copy of a `str`.
+priv fn sink_taints_def(inst: compiler.BirInst, f: compiler.BirFunction, fr: compiler.BirFrames, types: Vec<compiler.BirTypeNode>, di: u64) -> bool {
+    let t = f.reg_types[di].to_u64()
+    if t >= types.len() { return true }
+    if types[t] is compiler.BirTypeNode.Unit || types[t] is compiler.BirTypeNode.Bool { return false }
+    match inst.op {
+        compiler.BirOp.StrLen | compiler.BirOp.BufLen | compiler.BirOp.SliceLen | compiler.BirOp.StrByte | compiler.BirOp.StrEq | compiler.BirOp.ExtractEnumTag => false
+        _ => !(types[t] is compiler.BirTypeNode.Str && inst.ownership is Option.Some(compiler.OwnershipOp.Copy { .. }) && fr.regs[di] is compiler.BirRegOwn.Owned)
+    }
+}
+
+/// Registers that may still point into slot `slot` (whole copies aside) or register `reg`: every
+/// value an instruction but `skip` (the call being rewritten) derives from one, closed to a
+/// fixpoint. They must be dead once it moves. `lo` is scratch.
+priv fn sink_taint(f: compiler.BirFunction, fr: compiler.BirFrames, types: Vec<compiler.BirTypeNode>, slot: Option<u32>, reg: Option<u32>, skip: Option<(u64, u64)>, mut lo: compiler.LocalOperands) -> Vec<bool> {
+    let n = f.reg_types.len()
+    let taint: Vec<bool> = Vec.filled(n, false)
+    if reg is Option.Some(r) && r.to_u64() < n { taint[r.to_u64()] = true }
+    loop {
+        let grew = false
+        for bi in 0..f.blocks.len() {
+            for ii in 0..f.blocks[bi].insts.len() {
+                if skip is Option.Some(at) && at.0 == bi && at.1 == ii { continue }
+                let inst = f.blocks[bi].insts[ii]
+                sink_fill_locals(inst.op, mut lo)
+                let seeded = slot is Option.Some(s) && sink_whole_copy(inst, s) is Option.None && sink_names_slot(inst, lo, s)
+                if seeded || sink_reads_taint(inst, lo, taint) {
+                    for d in lo.defs {
+                        let di = d.to_u64()
+                        if di < n && !taint[di] && sink_taints_def(inst, f, fr, types, di) { taint[di] = true; grew = true }
+                    }
+                }
+            }
+        }
+        if !grew { break () } else { continue }
+    }
+    taint
+}
+
+/// Whether `inst` keeps slot `slot` (its whole copies aside) and every register in `taint` inside
+/// the function: it touches none, or it is one of a fixed set of reads, projections and pure
+/// computations under a bookkeeping ownership row. Any other op (including `Call`, until paired
+/// with a `body_nocapture` proof) may retain backing through FFI or interior mutability. `lo`
+/// holds `inst`'s local operands.
+priv fn sink_op_safe(inst: compiler.BirInst, lo: compiler.LocalOperands, slot: Option<u32>, taint: Vec<bool>) -> bool {
+    let hits_slot = slot is Option.Some(s) && sink_whole_copy(inst, s) is Option.None && sink_names_slot(inst, lo, s)
+    if !hits_slot && !sink_reads_taint(inst, lo, taint) { return true }
+    if inst.ownership is Option.Some(o) && !(o is compiler.OwnershipOp.Read || o is compiler.OwnershipOp.Copy || o is compiler.OwnershipOp.CopyReg || o is compiler.OwnershipOp.Lend || o is compiler.OwnershipOp.LendValue || o is compiler.OwnershipOp.End) { return false }
+    match inst.op {
+        compiler.BirOp.LoadPlace | compiler.BirOp.LendPlace | compiler.BirOp.Copy | compiler.BirOp.ExtractField | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField
+        | compiler.BirOp.StrLen | compiler.BirOp.StrByte | compiler.BirOp.StrEq | compiler.BirOp.StrSlice | compiler.BirOp.BufLen | compiler.BirOp.SliceLen | compiler.BirOp.CheckBounds
+        | compiler.BirOp.Binary | compiler.BirOp.Unary | compiler.BirOp.Cast | compiler.BirOp.MakeTuple | compiler.BirOp.MakeStruct | compiler.BirOp.MakeEnum | compiler.BirOp.ConstructRec => true
+        compiler.BirOp.BufGet { take, .. } => !take
+        compiler.BirOp.BufSlice { writable, .. } => !writable
+        _ => false
+    }
+}
+
+/// Whether an ownership row stores a register in `taint` into a place.
+priv fn sink_row_escapes(o: compiler.OwnershipOp, taint: Vec<bool>) -> bool {
+    match o {
+        compiler.OwnershipOp.Fill { src, .. } | compiler.OwnershipOp.Replace { src, .. } | compiler.OwnershipOp.CommitEdit { src, .. } => sink_hot(compiler.operand_reg(src), taint)
+        _ => false
+    }
+}
+
+/// Whether a frame row of block `b` (around an instruction or on an edge) stores a tainted value.
+priv fn sink_frames_escape(fr: compiler.BirFrames, b: u64, taint: Vec<bool>) -> bool {
+    for fx in fr.blocks[b].insts { for o in fx.before { if sink_row_escapes(o, taint) { return true } }; for o in fx.after { if sink_row_escapes(o, taint) { return true } } }
+    for e in fr.blocks[b].edges { for o in e { if sink_row_escapes(o, taint) { return true } } }
+    false
+}
+
+/// Whether, past the call at (`bi`, `ii`) and its drop at `drop_at`, every instruction, frame
+/// row and return of the caller keeps slot `slot` and `taint` inside (`sink_op_safe`); a store
+/// of an untainted value into the slot itself only sets it up. `lo` is scratch.
+priv fn sink_caller_clear(f: compiler.BirFunction, fr: compiler.BirFrames, slot: Option<u32>, taint: Vec<bool>, bi: u64, ii: u64, drop_at: u64, mut lo: compiler.LocalOperands) -> bool {
+    for b in 0..f.blocks.len() {
+        if sink_frames_escape(fr, b, taint) { return false }
+        for k in 0..f.blocks[b].insts.len() {
+            if b == bi && (k == ii || k == drop_at) { continue }
+            let inst = f.blocks[b].insts[k]
+            sink_fill_locals(inst.op, mut lo)
+            if slot is Option.Some(x) && inst.op is compiler.BirOp.StorePlace { place, .. } && place.root == x && !sink_reads_taint(inst, lo, taint) { continue }
+            if !sink_op_safe(inst, lo, slot, taint) { return false }
+        }
+        if f.blocks[b].term is compiler.BirTerminator.Return { value, .. } && sink_hot(value, taint) { return false }
+    }
+    true
+}
+
+priv fn sink_touch(f: compiler.BirFunction, fr: compiler.BirFrames, c: compiler.FnOwnership, bi: u64, ii: u64, s: u32, mut lo: compiler.LocalOperands) -> SinkTouch {
+    let inst = f.blocks[bi].insts[ii]
+    let fx = fr.blocks[bi].insts[ii]
+    if sink_ops_touch(fx.before, s) || sink_ops_touch(fx.after, s) { return SinkTouch.Bad }
+    for ch in c.blocks[bi].insts[ii].changes { if ch.slot == s { return SinkTouch.Bad } }
+    if sink_whole_copy(inst, s) is Option.Some(dst) {
+        let di = dst.to_u64()
+        if fx.before.len() == 0 && fx.after.len() == 0 && di < fr.regs.len() && fr.regs[di] is compiler.BirRegOwn.Owned && !c.regs[di].borrowed { return SinkTouch.Sink }
+        return SinkTouch.Use
+    }
+    sink_fill_locals(inst.op, mut lo)
+    if !sink_names_slot(inst, lo, s) { return SinkTouch.Clear }
+    if lo.writes.contains(s) { return SinkTouch.Bad }
+    match inst.op {
+        compiler.BirOp.TakeSlot | compiler.BirOp.DropSlot | compiler.BirOp.TakeRec | compiler.BirOp.MakeFn | compiler.BirOp.MakeStackFn => SinkTouch.Bad
+        _ => if inst.ownership is Option.None || inst.ownership is Option.Some(compiler.OwnershipOp.Read { .. }) || inst.ownership is Option.Some(compiler.OwnershipOp.Copy { .. }) { SinkTouch.Use } else { SinkTouch.Bad }
+    }
+}
+
+/// Every block's entry state once the sinks of one parameter move, or `None` when a path cannot
+/// take it: a merge of moved and kept (`Maybe`), an unreachable block, a use or a tainted read
+/// after the move, an op that may let it escape (`sink_op_safe`), a tainted return, an edge
+/// effect, or no sink at all. `lo` is scratch.
+priv fn sink_flow(f: compiler.BirFunction, fr: compiler.BirFrames, s: u32, touch: Vec<Vec<SinkTouch>>, taint: Vec<bool>, mut lo: compiler.LocalOperands) -> Option<Vec<SinkState>> {
+    let nb = f.blocks.len()
+    let entry: Vec<SinkState> = Vec.filled(nb, SinkState.Unset)
+    let queued: Vec<bool> = Vec.filled(nb, false)
+    entry[0] = SinkState.Live; queued[0] = true
+    let work: Vec<u64> = [0u64]
+    while work.len() > 0 {
+        let b = work.pop() ?? break
+        queued[b] = false
+        let st = entry[b]
+        for t in touch[b] { if t is SinkTouch.Sink { st = if st is SinkState.Live { SinkState.Taken } else { SinkState.Maybe } } }
+        for succ in compiler.successors(f.blocks[b].term) {
+            let si = succ.to_u64()
+            if si >= nb { return Option.None }
+            let j = sink_join(entry[si], st)
+            if j != entry[si] { entry[si] = j; if !queued[si] { queued[si] = true; work.push(si) } }
+        }
+    }
+    let sinks: u64 = 0
+    for b in 0..nb {
+        let st = entry[b]
+        if st is SinkState.Unset || st is SinkState.Maybe { return Option.None }
+        if sink_frames_escape(fr, b, taint) { return Option.None }
+        for ii in 0..touch[b].len() {
+            let inst = f.blocks[b].insts[ii]
+            sink_fill_locals(inst.op, mut lo)
+            if !sink_op_safe(inst, lo, Option.Some(s), taint) || (st is SinkState.Taken && sink_reads_taint(inst, lo, taint)) { return Option.None }
+            match touch[b][ii] {
+                SinkTouch.Clear => ()
+                SinkTouch.Sink => { if !(st is SinkState.Live) { return Option.None }; st = SinkState.Taken; sinks += 1 }
+                _ => if !(st is SinkState.Live) { return Option.None }
+            }
+        }
+        for e in fr.blocks[b].edges { if e.len() != 0 { return Option.None } }
+        if f.blocks[b].term is compiler.BirTerminator.Return { value, .. } && sink_hot(value, taint) { return Option.None }
+    }
+    if sinks == 0 { Option.None } else { Option.Some(entry) }
+}
+
+priv fn sink_param_flow(f: compiler.BirFunction, fr: compiler.BirFrames, c: compiler.FnOwnership, types: Vec<compiler.BirTypeNode>, p: compiler.BirParam, mut lo: compiler.LocalOperands) -> Option<Vec<SinkState>> {
+    let s = p.slot
+    let si = s.to_u64()
+    if !(p.convention is compiler.ParamConvention.Read) || si >= f.slots.len() { return Option.None }
+    let named: u64 = 0
+    for q in f.params { if q.slot == s { named += 1 } }
+    let sl = f.slots[si]
+    if named != 1 || !(sl.kind is compiler.BirSlotKind.ParamBorrow) || sl.guarded || !(fr.slots[si] is compiler.BirSlotOwn.Ordinary) || c.slots[si].borrowed || c.slots[si].needs_zero { return Option.None }
+    if !sink_owning_ty(types, p.ty) || !(c.blocks[0].entry[si] is compiler.SlotState.Init) { return Option.None }
+    for fl in fr.flags { if fl.root == s { return Option.None } }
+    let touch: Vec<Vec<SinkTouch>> = Vec.with_capacity(f.blocks.len())
+    let any_sink = false
+    for bi in 0..f.blocks.len() {
+        let row: Vec<SinkTouch> = Vec.with_capacity(f.blocks[bi].insts.len())
+        for ii in 0..f.blocks[bi].insts.len() {
+            let t = sink_touch(f, fr, c, bi, ii, s, mut lo)
+            if t is SinkTouch.Bad { return Option.None }
+            if t is SinkTouch.Sink { any_sink = true }
+            row.push(t)
+        }
+        touch.push(move row)
+    }
+    if !any_sink { return Option.None }
+    let taint = sink_taint(f, fr, types, Option.Some(s), Option<u32>.None, Option<(u64, u64)>.None, mut lo)
+    sink_flow(f, fr, s, touch, taint, mut lo)
+}
+
+/// Whether `f` names itself (a recursive call, a function value or a callback of itself): its
+/// twin's own ref would call the twin with the original's borrowed arguments.
+priv fn sink_names_def(f: compiler.BirFunction) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            let hit = match inst.op {
+                compiler.BirOp.Call { callee, .. } => callee == f.def
+                compiler.BirOp.MakeFn { code, .. } => code == f.def
+                compiler.BirOp.MakeStackFn { code, .. } => code == f.def
+                compiler.BirOp.CCall { sig, .. } => for cb in sig.callbacks { if cb.target is Option.Some(t) && t == f.def { break true } } else { false }
+                _ => false
+            }
+            if hit { return true }
+        }
+    }
+    false
+}
+
+/// Each parameter's move flow (`None` where it cannot move), empty for a function this pass
+/// leaves alone: exported, arena, effect-wired, self-naming, returning a borrow, or fallible with a
+/// failure row a twin could not keep as is (`sink_fails_ok`, `sink_fails_ref_ok`).
+priv fn sink_flows(lu: LinkUnit, d: DecodedUnit, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> Vec<Option<Vec<SinkState>>> {
+    let f = d.function
+    let fr = d.frames
+    let none: Vec<Option<Vec<SinkState>>> = []
+    let .Some(c) = f.counted else { return none }
+    if f.export_name is Option.Some || f.uses_arena || f.params.len() == 0 || !sink_fails_ok(f, lu.unit.types) { return none }
+    if f.wired.len() != 0 || f.needs.len() != 0 || f.call_caps.len() != 0 { return none }
+    let di = f.def.to_u64()
+    if di >= lu.refs.len() || !(lu.unit.refs[di] is blood.UnitRef.Here) || !(lu.refs[di] is Option.Some(me) && me.eq(lu.id)) || !sink_fails_ref_ok(lu, f) { return none }
+    // A fallible body returns its own `ResultOf` enum, which `nominals` does not hold: what it
+    // can carry out is its variants' payloads.
+    let roots: Vec<u32> = []
+    if f.fails is Option.Some(fen) { for v in fen.variants { for x in v.fields { roots.push(x.ty) } } } else { roots.push(f.return_type) }
+    if sink_roots_borrow(lu.unit.types, lu.refs, move roots, nominals) || sink_names_def(f) { return none }
+    if blood.prove.bir_fn_has_proof_sites(f) && sink_fn_has_field_alias_hazard(f, lu.unit.types, lu.refs, nominals, deep_im) { return none }
+    for b in f.blocks { if b.term is compiler.BirTerminator.Return { value, .. } && (value.to_u64() >= c.regs.len() || c.regs[value.to_u64()].borrowed || fr.regs[value.to_u64()] is compiler.BirRegOwn.Borrowed) { return none } }
+    let lo = sink_no_locals()
+    let flows: Vec<Option<Vec<SinkState>>> = Vec.with_capacity(f.params.len())
+    for i in 0..f.params.len() { flows.push(if i < 64 { sink_param_flow(f, fr, c, lu.unit.types, f.params[i], mut lo) } else { Option<Vec<SinkState>>.None }) }
+    flows
+}
+
+/// The instruction after the call at `ii` that drops what it lent, past only other plain slot
+/// drops (and, for an owned register, other value drops), each without effects.
+priv fn sink_drop_after(f: compiler.BirFunction, fr: compiler.BirFrames, c: compiler.FnOwnership, bi: u64, ii: u64, slot: Option<u32>, reg: Option<u32>) -> Option<u64> {
+    let insts = f.blocks[bi].insts
+    for k in ii + 1..insts.len() {
+        let fx = fr.blocks[bi].insts[k]
+        if fx.before.len() != 0 || fx.after.len() != 0 { return Option.None }
+        let ch = c.blocks[bi].insts[k].changes
+        let inst = insts[k]
+        if inst.op is compiler.BirOp.DropSlot { slot: y } && inst.ownership is Option.Some(compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at }, flag: Option.None, reuse: Option.None }) && at.root == y && at.projections.len() == 0 {
+            for cg in ch { if cg.slot != y { return Option.None } }
+            if slot is Option.Some(x) && x == y { return Option.Some(k) }
+            // Only a plain owner drops past the moved argument: a lending staging slot (or a
+            // borrowed one) could still hold a loan of it.
+            let yi = y.to_u64()
+            if yi >= fr.slots.len() || yi >= c.slots.len() || !(fr.slots[yi] is compiler.BirSlotOwn.Ordinary) || c.slots[yi].borrowed { return Option.None }
+            continue
+        }
+        if reg is Option.Some(r) && inst.op is compiler.BirOp.ContractEnd && inst.ownership is Option.Some(compiler.OwnershipOp.DropValue { src: compiler.BirValueUse.Consume { reg: q } }) && ch.len() == 0 {
+            if q == r { return Option.Some(k) }
+            continue
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+/// Whether no argument but `j` names `slot`, reads a register tainted by the moved value, or
+/// lends through a borrowed staging slot.
+priv fn sink_others_clear(args: Vec<compiler.BirCallArg>, j: u64, slot: Option<u32>, taint: Vec<bool>, fr: compiler.BirFrames) -> bool {
+    for k in 0..args.len() {
+        if k == j { continue }
+        match args[k] {
+            compiler.BirCallArg.ByPlace { place, .. } => {
+                if slot is Option.Some(x) && place.root == x { return false }
+                if place.root.to_u64() >= fr.slots.len() || fr.slots[place.root.to_u64()] is compiler.BirSlotOwn.LendingTemp { return false }
+                for p in place.projections { if p is compiler.BirProj.Index { index, .. } && (index.to_u64() >= taint.len() || taint[index.to_u64()]) { return false } }
+            }
+            compiler.BirCallArg.ByValue { reg, .. } => if reg.to_u64() >= taint.len() || taint[reg.to_u64()] { return false }
+        }
+    }
+    true
+}
+
+/// Argument `j` of the call at (`bi`, `ii`) when the caller drops it right after the call, so
+/// it can move instead: a whole owned slot lent `ByPlace`, or an owned register passed `ByValue`,
+/// with no alias of it the caller could still hold while the callee owns it (`sink_caller_clear`).
+/// The cheap drop check runs before the taint fixpoint. `lo` is scratch.
+priv fn sink_arg_match(f: compiler.BirFunction, fr: compiler.BirFrames, c: compiler.FnOwnership, types: Vec<compiler.BirTypeNode>, bi: u64, ii: u64, j: u64, mut lo: compiler.LocalOperands) -> Option<SinkArg> {
+    let compiler.BirOp.Call { args, .. } = f.blocks[bi].insts[ii].op else { return Option.None }
+    let fx = fr.blocks[bi].insts[ii]
+    if j >= args.len() || fx.before.len() != 0 || fx.after.len() != 0 { return Option.None }
+    match args[j] {
+        compiler.BirCallArg.ByPlace { place, convention } => {
+            let x = place.root
+            let xi = x.to_u64()
+            if !(convention is compiler.ParamConvention.Read) || place.projections.len() != 0 || xi >= f.slots.len() { return Option.None }
+            let sl = f.slots[xi]
+            if sl.guarded || !(fr.slots[xi] is compiler.BirSlotOwn.Ordinary) || c.slots[xi].borrowed || c.slots[xi].needs_zero || !sink_owning_ty(types, sl.ty) { return Option.None }
+            if !(sl.kind is compiler.BirSlotKind.Local || sl.kind is compiler.BirSlotKind.Temp || sl.kind is compiler.BirSlotKind.ParamSink || sl.kind is compiler.BirSlotKind.ParamValue) { return Option.None }
+            let at = sink_drop_after(f, fr, c, bi, ii, Option.Some(x), Option<u32>.None) ?? return Option.None
+            let taint = sink_taint(f, fr, types, Option.Some(x), Option<u32>.None, Option.Some((bi, ii)), mut lo)
+            if !sink_others_clear(args, j, Option.Some(x), taint, fr) || !sink_caller_clear(f, fr, Option.Some(x), taint, bi, ii, at, mut lo) { return Option.None }
+            Option.Some(SinkArg { j, drop_at: at, slot: Option.Some(x), reg: 0 })
+        }
+        compiler.BirCallArg.ByValue { reg, convention } => {
+            let ri = reg.to_u64()
+            if !(convention is compiler.ParamConvention.Read) || ri >= fr.regs.len() || !(fr.regs[ri] is compiler.BirRegOwn.Owned) || c.regs[ri].borrowed || c.regs[ri].needs_zero || !sink_owning_ty(types, f.reg_types[ri]) { return Option.None }
+            let at = sink_drop_after(f, fr, c, bi, ii, Option<u32>.None, Option.Some(reg)) ?? return Option.None
+            let taint = sink_taint(f, fr, types, Option<u32>.None, Option.Some(reg), Option.Some((bi, ii)), mut lo)
+            if !sink_others_clear(args, j, Option<u32>.None, taint, fr) || !sink_caller_clear(f, fr, Option<u32>.None, taint, bi, ii, at, mut lo) { return Option.None }
+            Option.Some(SinkArg { j, drop_at: at, slot: Option<u32>.None, reg })
+        }
+    }
+}
+
+priv fn sink_tally(mut tally: Vec<(u64, u64)>, mask: u64) {
+    for i in 0..tally.len() { if tally[i].0 == mask { tally[i] = (mask, tally[i].1 + 1); return } }
+    tally.push((mask, 1u64))
+}
+
+/// `ch` with slot `s` going `Uninit`, kept in the strictly ascending slot order
+/// `counted_bounds_ok` demands.
+priv fn sink_with_change(ch: Vec<compiler.SlotChange>, s: u32) -> Vec<compiler.SlotChange> {
+    let out: Vec<compiler.SlotChange> = Vec.with_capacity(ch.len() + 1)
+    let placed = false
+    for cg in ch {
+        if !placed && cg.slot > s { out.push(compiler.SlotChange { slot: s, state: compiler.SlotState.Uninit }); placed = true }
+        out.push(cg)
+    }
+    if !placed { out.push(compiler.SlotChange { slot: s, state: compiler.SlotState.Uninit }) }
+    out
+}
+
+/// Whether `term` exits the function via a path where `sink_spec_callee` must append an
+/// explicit `DropSlot` for a still-live moved parameter (matched exhaustively so future
+/// terminator variants cannot silently skip drops).
+priv fn sink_term_drops_live(term: compiler.BirTerminator) -> bool {
+    match term {
+        compiler.BirTerminator.Return | compiler.BirTerminator.Interrupt => true
+        compiler.BirTerminator.Jump | compiler.BirTerminator.Branch | compiler.BirTerminator.Switch | compiler.BirTerminator.Trap => false
+    }
+}
+
+/// `lu` with the parameters in `mask` taken by `Move`: each whole copy becomes a `TakeSlot`, a
+/// drop lands before every return or interrupt exit the parameter reaches unmoved, and the frames and counted rows
+/// move in lockstep. `None` when the twin does not repack. `probe` is a reused probe row.
+priv fn sink_spec_callee(lu: LinkUnit, mask: u64, sid: blood.Hash, sym: compiler.SymbolName, inputs: SinkInputs, mut probe: Vec<compiler.BirRef>) -> Option<LinkUnit> {
+    let .Some(d) = sink_decode_with(lu, mut probe) else { return Option.None }
+    let flows = sink_flows(lu, d, inputs.nominals, inputs.deep_im)
+    let DecodedUnit { function: f, frames: fr } = move d
+    let c = (f.counted ?? return Option.None).clone()
+    let def = f.def.to_u64()
+    let lo = sink_no_locals()
+    // `sink_param_flow` declines a parameter whose slot any other parameter shares.
+    for i in 0..f.params.len() {
+        if i >= 64 || ((mask >> i) & 1u64) == 0 { continue }
+        if i >= flows.len() { return Option.None }
+        let .Some(entry) = flows[i] else { return Option.None }
+        let s = f.params[i].slot
+        let si = s.to_u64()
+        f.params[i].convention = compiler.ParamConvention.Move
+        f.slots[si].kind = compiler.BirSlotKind.ParamSink
+        for bi in 0..f.blocks.len() {
+            let st = entry[bi]
+            let trap_filler = f.blocks[bi].insts.len() == 0 && f.blocks[bi].term is compiler.BirTerminator.Trap && for e in c.blocks[bi].entry { if !(e is compiler.SlotState.Maybe) { break false } } else { true }
+            if !trap_filler { c.blocks[bi].entry[si] = if st is SinkState.Taken { compiler.SlotState.Uninit } else { compiler.SlotState.Init } }
+            for ii in 0..f.blocks[bi].insts.len() {
+                if !(sink_touch(f, fr, c, bi, ii, s, mut lo) is SinkTouch.Sink) { continue }
+                let dst = sink_whole_copy(f.blocks[bi].insts[ii], s) ?? return Option.None
+                if !(st is SinkState.Live) { return Option.None }
+                f.blocks[bi].insts[ii].op = compiler.BirOp.TakeSlot { dst, slot: s }
+                f.blocks[bi].insts[ii].ownership = Option.Some(compiler.OwnershipOp.Take { dst, access: compiler.BirMem.Root { at: compiler.BirPlace { root: s, projections: [] } } })
+                c.blocks[bi].insts[ii].changes = sink_with_change(c.blocks[bi].insts[ii].changes, s)
+                st = SinkState.Taken
+            }
+            if st is SinkState.Live && sink_term_drops_live(f.blocks[bi].term) {
+                f.blocks[bi].insts.push(compiler.BirInst { ownership: Option.Some(compiler.OwnershipOp.Drop { access: compiler.BirMem.Root { at: compiler.BirPlace { root: s, projections: [] } }, flag: Option.None, reuse: Option.None }), origin: Option.None, op: compiler.BirOp.DropSlot { slot: s }, body_start: 0, body_len: 0 })
+                fr.blocks[bi].insts.push(compiler.BirInstEffects { before: [], after: [] })
+                c.blocks[bi].insts.push(compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [compiler.SlotChange { slot: s, state: compiler.SlotState.Uninit }] })
+            }
+        }
+    }
+    f.counted = Option.Some(move c)
+    if !sink_verified(lu, f, inputs, []) { return Option.None }
+    let refs = lu.refs.clone()
+    refs[def] = Option.Some(sid)
+    let (hash, strings, body) = reencode_unit_body(
+        lu, lu.unit.types, lu.unit.refs, move f, move fr,
+    ) ?? return Option.None
+    Option.Some(LinkUnit { id: sid, unit: blood.Unit { hash, strings, body, ..lu.unit.clone() }, refs, nominals: lu.nominals.clone(), symbol: Option.Some(sym.clone()), origin: LinkOrigin.Plain })
+}
+
+/// The caller ref that resolves to twin `spec` in place of ref `old`, appended once per pair.
+priv fn sink_ref_for(mut urefs: Vec<blood.UnitRef>, mut rrefs: Vec<Option<blood.Hash>>, mut added: Vec<(u32, blood.Hash, u32)>, old: u32, spec: blood.Hash) -> Option<u32> {
+    for (o, s, n) in added { if o == old && s.eq(spec) { return Option.Some(n) } }
+    if old.to_u64() >= urefs.len() { return Option.None }
+    let n = urefs.len().to_u32()
+    let r = urefs[old.to_u64()].clone()
+    urefs.push(move r)
+    rrefs.push(Option.Some(spec))
+    added.push((old, spec, n))
+    Option.Some(n)
+}
+
+/// `f.call_muts` once its calls moved to twins (`added`: old ref, twin, new ref): each new ref
+/// inherits its original's row, and a row no remaining `Call` names goes (the direct unit build
+/// maps only the refs a body still uses).
+priv fn sink_remap_call_muts(f: compiler.BirFunction, added: Vec<(u32, blood.Hash, u32)>) -> Vec<compiler.BirCallMut> {
+    let all = f.call_muts.clone()
+    for (old, _s, nref) in added {
+        let has = for cm in all { if cm.callee == nref { break true } } else { false }
+        let at = for i in 0..all.len() { if all[i].callee == old { break Option.Some(i) } } else { Option<u64>.None }
+        if !has && at is Option.Some(i) { let args = all[i].args.clone(); all.push(compiler.BirCallMut { callee: nref, args }) }
+    }
+    let live: Set<u32> = Set.new()
+    for b in f.blocks { for inst in b.insts { if inst.op is compiler.BirOp.Call { callee, .. } { let _ = live.insert(callee) } } }
+    all.retain(|cm| live.contains(cm.callee))
+    all
+}
+
+/// `lu` with each picked call moving its arguments into its twin: a staged slot is taken right
+/// before the call, the argument passes `ByValue` by `Move`, the drop after the call goes, and
+/// the frames and counted rows move in lockstep. `None` leaves the caller as it was. `probe` is a
+/// reused probe row.
+priv fn sink_rewrite_caller(lu: LinkUnit, picks: Vec<SinkPick>, inputs: SinkInputs, mut probe: Vec<compiler.BirRef>) -> Option<LinkUnit> {
+    let .Some(d) = sink_decode_with(lu, mut probe) else { return Option.None }
+    let DecodedUnit { function: f, frames: fr } = move d
+    let c = (f.counted ?? return Option.None).clone()
+    let types = lu.unit.types
+    let lo = sink_no_locals()
+    let found: Vec<Vec<SinkArg>> = Vec.with_capacity(picks.len())
+    for pk in picks {
+        let compiler.BirOp.Call { args, .. } = f.blocks[pk.bi].insts[pk.ii].op else { return Option.None }
+        let row: Vec<SinkArg> = []
+        for j in 0..args.len() { if ((pk.mask >> j) & 1u64) != 0 { row.push(sink_arg_match(f, fr, c, types, pk.bi, pk.ii, j, mut lo) ?? return Option.None) } }
+        found.push(move row)
+    }
+    let urefs = lu.unit.refs.clone()
+    let rrefs = lu.refs.clone()
+    let added: Vec<(u32, blood.Hash, u32)> = []
+    for bi in 0..f.blocks.len() {
+        let mine: Vec<u64> = []
+        for pi in 0..picks.len() { if picks[pi].bi == bi { mine.push(pi) } }
+        if mine.len() == 0 { continue }
+        let old_i = std.mem.take(mut f.blocks[bi].insts)
+        let old_e = std.mem.take(mut fr.blocks[bi].insts)
+        let old_c = std.mem.take(mut c.blocks[bi].insts)
+        let n = old_i.len()
+        let gone: Vec<bool> = Vec.filled(n, false)
+        for pi in mine { for a in found[pi] { if a.drop_at >= n || gone[a.drop_at] { return Option.None }; gone[a.drop_at] = true } }
+        let ni: Vec<compiler.BirInst> = Vec.with_capacity(n + picks.len())
+        let ne: Vec<compiler.BirInstEffects> = Vec.with_capacity(n + picks.len())
+        let nc: Vec<compiler.InstOwnership> = Vec.with_capacity(n + picks.len())
+        for ii in 0..n {
+            if gone[ii] { continue }
+            let hit = for pi in mine { if picks[pi].ii == ii { break Option.Some(pi) } } else { Option<u64>.None }
+            let .Some(pi) = hit else { ni.push(old_i[ii].clone()); ne.push(old_e[ii].clone()); nc.push(old_c[ii].clone()); continue }
+            let compiler.BirOp.Call { dst, callee, args } = old_i[ii].op else { return Option.None }
+            let new_args = args.clone()
+            let cnt = old_c[ii].clone()
+            for a in found[pi] {
+                let r: u32 = match a.slot {
+                    Option.Some(x) => {
+                        let nr = f.reg_types.len().to_u32()
+                        f.reg_types.push(f.slots[x.to_u64()].ty)
+                        fr.regs.push(compiler.BirRegOwn.Owned)
+                        c.regs.push(compiler.RcFlags { borrowed: false, needs_zero: c.slots[x.to_u64()].needs_zero })
+                        ni.push(compiler.BirInst { ownership: Option.Some(compiler.OwnershipOp.Take { dst: nr, access: compiler.BirMem.Root { at: compiler.BirPlace { root: x, projections: [] } } }), origin: old_i[ii].origin, op: compiler.BirOp.TakeSlot { dst: nr, slot: x }, body_start: 0, body_len: 0 })
+                        ne.push(compiler.BirInstEffects { before: [], after: [] })
+                        nc.push(compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [compiler.SlotChange { slot: x, state: compiler.SlotState.Uninit }] })
+                        nr
+                    }
+                    Option.None => a.reg
+                }
+                new_args[a.j] = compiler.BirCallArg.ByValue { reg: r, convention: compiler.ParamConvention.Move }
+                if !cnt.dead_uses.contains(r) { cnt.dead_uses.push(r) }
+                // `sink_others_clear` keeps `r` to one read in this call (`single_use_dead` is per instruction).
+                if !cnt.single_use_dead.contains(r) { cnt.single_use_dead.push(r) }
+            }
+            let nref = sink_ref_for(mut urefs, mut rrefs, mut added, callee, picks[pi].spec) ?? return Option.None
+            ni.push(compiler.BirInst { ownership: Option.None, origin: old_i[ii].origin, op: compiler.BirOp.Call { dst, callee: nref, args: new_args }, body_start: old_i[ii].body_start, body_len: old_i[ii].body_len })
+            ne.push(old_e[ii].clone())
+            nc.push(move cnt)
+        }
+        f.blocks[bi].insts = move ni
+        fr.blocks[bi].insts = move ne
+        c.blocks[bi].insts = move nc
+    }
+    f.counted = Option.Some(move c)
+    if f.call_muts.len() > 0 { f.call_muts = sink_remap_call_muts(f, added) }
+    if !sink_verified(lu, f, inputs, added) { return Option.None }
+    let (hash, strings, body) = reencode_unit_body(
+        lu, types, urefs, move f, move fr,
+    ) ?? return Option.None
+    Option.Some(LinkUnit {
+        unit: blood.Unit { hash, strings, refs: urefs, body, ..lu.unit.clone() },
+        refs: rrefs, ..lu.clone()
+    })
+}
+
+/// Re-encodes a rewritten `(f, fr)` against `lu`'s string table and returns
+/// `(hash, strings, body)`. Preserves `std.Malformed` tags `23` (encode) and
+/// `24` (hash) for [[strip_release_dbg_unit]].
+priv fn reencode_unit_body(
+    lu: LinkUnit, types: Vec<compiler.BirTypeNode>, refs: Vec<blood.UnitRef>,
+    move f: compiler.BirFunction, move fr: compiler.BirFrames,
+) -> (blood.Hash, Vec<str>, Vec<u8>) fails { std.Malformed } {
+    let strings = lu.unit.strings.clone()
+    let index = string_index(strings)
+    let (_, body) = try {
+        write_exact_indexed_owned(move f, move fr, mut strings, mut index, 0)?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 23u64 }
+    }
+    let hash = solved_hash(
+        strings, types, refs, body,
+        lu.unit.type_args, lu.unit.group, lu.unit.forwarded_caps,
+    ) ?? fail std.Malformed { at: 24u64 }
+    (hash, move strings, move body)
+}
+
+/// Mint `f$own<mask>` twins for the (at most `SINK_MAX_MASKS`) argument masks most callers can
+/// move into each candidate, rewrite those callers in place and return their indices, and append
+/// every called twin after the original units (`hash_before` order), so no index moves. `roots`,
+/// `runtime` and units whose return may borrow (through `nominals`) are never specialized. Twins
+/// get no `blood.Sigs` row: `callee_abi_of` reads their `Move` ABI, and `failure_set_of` the
+/// failure set of a fallible one, from their own body. When
+/// `candidates` covers every unit, a unit it marks `false` (`fn_may_sink` ruled it out) gets mask
+/// `0` without a decode; any other length (`[]`) decodes every unit. `scalars` supplies
+/// baked constant slices keyed by the definition hashes in the original units.
+pub fn specialize_owned_units(mut units: Vec<LinkUnit>, roots: Vec<blood.Hash>, runtime: Vec<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, candidates: Vec<bool>, move scalars: Vec<(blood.Hash, UnitConstSlice)> = []) -> Vec<u64> {
+    let n = units.len()
+    if n < 2 { return [] }
+    let deep_im = nominal_deep_interior_mut_set(nominals)
+    let skip: Set<blood.Hash> = Set.with_capacity(roots.len() + runtime.len())
+    for r in roots { let _ = skip.insert(r) }
+    for r in runtime { let _ = skip.insert(r) }
+    let masks = sink_scan_masks(units, skip, nominals, deep_im, candidates)
+    let any_mask = for m in masks { if m != 0 { break true } } else { false }
+    if !any_mask { return [] }
+    // Only candidates resolve (`sink_ref_target`); a later unit with the same id still shadows one.
+    let by_id: Map<blood.Hash, u64> = Map.new()
+    for i in 0..n { let uid = units[i].id; if masks[i] != 0 { by_id.insert(uid, i) } else if by_id.len() > 0 { let _ = by_id.remove(uid) } }
+    let sites = sink_scan_sites(units, masks, by_id, nominals, deep_im)
+    // Sparse per-callee tallies: `slot_of` maps a callee to its row, walked in ascending callee order.
+    let slot_of: Map<u64, u64> = Map.new()
+    let tally: Vec<Vec<(u64, u64)>> = []
+    let keys: Vec<u64> = []
+    for row in sites {
+        for st in row.1 {
+            let at = match slot_of.get_cloned(st.callee) {
+                Option.Some(x) => x
+                Option.None => { slot_of.insert(st.callee, tally.len()); tally.push(Vec.new<(u64, u64)>()); keys.push(st.callee); tally.len() - 1 }
+            }
+            sink_tally(mut tally[at], st.hit)
+        }
+    }
+    if keys.len() == 0 { return [] }
+    keys.sort()
+    // Each callee's top masks, ascending callee then most-called (smaller on a tie) mask first.
+    let cands: Vec<SinkCand> = []
+    let want_ids: Set<blood.Hash> = Set.new()
+    let want_syms: Set<compiler.SymbolHash> = Set.new()
+    for k in keys {
+        let .Some(ks) = slot_of.get_cloned(k) else { continue }
+        let t = tally[ks].clone()
+        t.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } })
+        for q in 0..std.num.min<u64>(t.len(), SINK_MAX_MASKS) {
+            let sym = sink_own_symbol(unit_id_of(units[k]), t[q].0)
+            let sh = compiler.symbol_hash(sym)
+            let sid = sym_unit_id(sh)
+            let _ = want_ids.insert(sid); let _ = want_syms.insert(sh)
+            cands.push(SinkCand { k, ks, mask: t[q].0, sym, sh, sid })
+        }
+    }
+    // A twin never reuses a unit's id or symbol. Every twin's symbol is `Private` in the `$own`
+    // file, so only such units hash theirs; every unit's id is checked.
+    let taken_ids: Set<blood.Hash> = Set.new()
+    let taken_syms: Set<compiler.SymbolHash> = Set.new()
+    for u in units {
+        if want_ids.contains(u.id) { let _ = taken_ids.insert(u.id) }
+        if u.symbol is Option.Some(s) && s is compiler.SymbolName.Private { file, .. } && file == "$$own" {
+            let sh = compiler.symbol_hash(s)
+            if want_syms.contains(sh) { let _ = taken_syms.insert(sh) }
+        }
+    }
+    let inputs = SinkInputs { units, nominals, deep_im }
+    for i in 0..n { inputs.by_id.insert(units[i].id, i) }
+    for (h, slice) in move scalars { inputs.scalars.insert(h, move slice) }
+    let built = sink_build_twins(inputs, cands, taken_ids, taken_syms)
+    let specs: Vec<SinkSpec> = []
+    let pick_of: Vec<Vec<u64>> = [Vec.new<u64>() for _i in 0..tally.len()]
+    let ci: u64 = 0
+    for b in move built {
+        let cd = cands[ci]
+        ci += 1
+        // In `cands` order, as one serial pass: an earlier twin claims its id and symbol.
+        if taken_ids.contains(cd.sid) || taken_syms.contains(cd.sh) { continue }
+        let .Some(spec) = move b else { continue }
+        pick_of[cd.ks].push(specs.len())
+        specs.push(SinkSpec { mask: cd.mask, unit: move spec, used: false })
+        let _ = taken_ids.insert(cd.sid); let _ = taken_syms.insert(cd.sh)
+    }
+    let touched: Vec<u64> = []
+    if specs.len() == 0 { return touched }
+    let jobs: Vec<(u64, Vec<SinkPick>)> = []
+    for row in sites {
+        let picks: Vec<SinkPick> = []
+        for st in row.1 {
+            let .Some(ks) = slot_of.get_cloned(st.callee) else { continue }
+            // `pick_of[ks]` is ordered most-called (then smaller mask) first, so pick the matching
+            // twin that moves the most arguments; strict `>` keeps that order on a popcount tie.
+            let best: Option<(u64, u64)> = .None
+            for at in pick_of[ks] {
+                let m = specs[at].mask
+                if (m & st.hit) != m { continue }
+                let bits = m.popcount()
+                if best is .Some((_, prev)) && bits <= prev { continue }
+                best = .Some((at, bits))
+            }
+            if best is .Some((at, _)) {
+                picks.push(SinkPick { bi: st.bi, ii: st.ii, mask: specs[at].mask, spec: specs[at].unit.id, at })
+            }
+        }
+        if picks.len() > 0 { jobs.push((row.0, move picks)) }
+    }
+    let SinkInputs { by_id, scalars: scalar_map, .. } = move inputs
+    let twin_by_id: Map<blood.Hash, u64> = Map.new()
+    for i in 0..specs.len() { twin_by_id.insert(specs[i].unit.id, i) }
+    let call_inputs = SinkInputs { units, twins: .Some(specs), nominals, deep_im, by_id: move by_id, twin_by_id: move twin_by_id, scalars: move scalar_map }
+    let rewritten = sink_rewrite_callers(call_inputs, jobs)
+    let ji: u64 = 0
+    for r in move rewritten {
+        let job = jobs[ji]
+        ji += 1
+        let .Some(nu) = move r else { continue }
+        units[job.0] = move nu
+        touched.push(job.0)
+        for pk in job.1 { specs[pk.at].used = true }
+    }
+    let twins: Vec<LinkUnit> = []
+    for sp in move specs { let SinkSpec { unit, used, .. } = move sp; if used { twins.push(move unit) } }
+    twins.sort_by(|x: LinkUnit, y: LinkUnit| -> Ordering { if blood.hash_before(x.id, y.id) { Ordering.Less } else if x.id.eq(y.id) { Ordering.Equal } else { Ordering.Greater } })
+    units.append_move(move twins)
+    touched
+}

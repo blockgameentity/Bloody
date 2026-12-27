@@ -1,0 +1,726 @@
+/// Studio dynamics & broadcast mastering (`@budget(max_heap_allocs: 0)` on all inner loops):
+/// `SidechainDucker` (kick-triggered ducking), `TransientShaper` (drum snap/sustain), `GlueCompressor`
+/// (SSL G-Series stereo bus with a 110 Hz sidechain HPF and a zero-`libm` gain computer), and ITU-R
+/// BS.1770-4 gated LUFS + LRA + 4x polyphase true peak under a 192-sample lookahead brickwall limiter
+/// that masters buffers (`master_buffer_lufs`) and cyclic loops seam-warm (`master_loop`).
+namespace audio
+
+/// Musical kick-triggered sidechain envelope ducker.
+@derive(Copy)
+pub struct SidechainDucker {
+    gain: f32 = 1.0
+    min_gain: f32 = 0.53
+    cur_min: f32 = 0.53
+    hold_rem: u32 = 0u32
+    ducking: bool = false
+    att_c: f32 = 0.024
+    rel_c: f32 = 0.00032
+}
+
+pub fn SidechainDucker.new(pump_db: f32) -> SidechainDucker {
+    let d = SidechainDucker {}
+    d.set_pump_db(pump_db)
+    d
+}
+
+@budget(max_heap_allocs: 0)
+pub fn duck_depth_db(pump_db: f32) -> f32 {
+    clamp_f32(-pump_db.abs(), -18.0, 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SidechainDucker.set_pump_db(mut d: SidechainDucker, pump_db: f32) {
+    d.min_gain = db_to_lin(duck_depth_db(pump_db))
+    d.att_c = 1.0 - fast_exp(-1.0 / (0.0026 * SR_F32))
+    d.rel_c = 1.0 - fast_exp(-1.0 / (0.135 * SR_F32))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SidechainDucker.trigger_kick(mut d: SidechainDucker, vel: f32) {
+    if d.min_gain < 0.995 && vel > 0.15 {
+        let v = clamp_f32(vel, 0.0, 1.0)
+        let target = 1.0 - (1.0 - d.min_gain) * v
+        d.cur_min = if d.ducking && d.cur_min < target { d.cur_min } else { target }
+        d.ducking = true
+        d.hold_rem = (0.016 * SR_F32).to_u32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SidechainDucker.step(mut d: SidechainDucker, l: f32, r: f32) -> (f32, f32) {
+    if d.ducking {
+        d.gain = d.gain + d.att_c * (d.cur_min - d.gain)
+        if (d.gain - d.cur_min).abs() < 0.015 {
+            if d.hold_rem > 0u32 { d.hold_rem -= 1u32 } else { d.ducking = false }
+        }
+    } else if d.gain < 0.9999 {
+        d.gain = d.gain + d.rel_c * (1.0 - d.gain)
+    } else {
+        d.gain = 1.0
+    }
+    (l * d.gain, r * d.gain)
+}
+
+/// Differential dual-envelope drum transient shaper (`attack in [-1..+1]`, `sustain in [-1..+1]`).
+@derive(Copy)
+pub struct TransientShaper {
+    fast_env: f32 = 0.0
+    slow_env: f32 = 0.0
+}
+
+pub fn TransientShaper.new() -> TransientShaper { TransientShaper {} }
+
+@budget(max_heap_allocs: 0)
+pub fn TransientShaper.step(mut ts: TransientShaper, l: f32, r: f32, punch: f32, tight: f32) -> (f32, f32) {
+    let peak = if l.abs() > r.abs() { l.abs() } else { r.abs() }
+    let fc = if peak > ts.fast_env { 0.026 } else { 0.0017 }
+    let sc = if peak > ts.slow_env { 0.0011 } else { 0.00032 }
+    ts.fast_env = denorm_guard(ts.fast_env + fc * (peak - ts.fast_env))
+    ts.slow_env = denorm_guard(ts.slow_env + sc * (peak - ts.slow_env))
+
+    let diff = (ts.fast_env - ts.slow_env) / (ts.slow_env + 0.025)
+    let att_amt = (clamp_f32(punch, 0.0, 1.0) - 0.35) * 0.75
+    let sus_amt = (0.5 - clamp_f32(tight, 0.0, 1.0)) * 0.30
+    let delta = if diff >= 0.0 { clamp_f32(diff, 0.0, 1.4) * att_amt } else { clamp_f32(-diff, 0.0, 1.0) * sus_amt }
+    let g = clamp_f32(1.0 + delta, 0.45, 1.85)
+    (l * g, r * g)
+}
+
+/// Fast IEEE-754 `log2(x)` (`x > 0`, `< 1e-6` error across normal floats, zero `libm`).
+@budget(max_heap_allocs: 0)
+priv fn fast_log2(x: f32) -> f32 {
+    if !(x > 1.0e-12) { return -40.0 }
+    let bits = std.f32.to_bits(x)
+    let mant = bits & 0x007FFFFFu32
+    let exp_i = ((bits + 0x004AFB0Du32) >> 23u32).to_i32() - 127i32
+    let m_base = if mant >= 0x003504F3u32 { 0x3F000000u32 } else { 0x3F800000u32 }
+    let m = std.f32.from_bits(mant | m_base)
+    let u = (m - 1.0) / (m + 1.0)
+    let u2 = u * u
+    exp_i.to_f32() + u * (2.88539008 + u2 * (0.96179669 + u2 * (0.57707802 + u2 * 0.41219858)))
+}
+
+/// SSL G-Series style stereo bus Glue compressor with 110 Hz sidechain HPF, power-sum linking, and parallel mix.
+@derive(Copy)
+pub struct GlueCompressor {
+    sc_hp_l: CytomicSvf = CytomicSvf {}
+    sc_hp_r: CytomicSvf = CytomicSvf {}
+    env_lin: f32 = 0.0
+    thresh_db: f32 = -12.0
+    ratio: f32 = 4.0
+    makeup_lin: f32 = 1.18
+    mix: f32 = 0.72
+}
+
+pub fn GlueCompressor.new(thresh_db: f32, ratio: f32, makeup_db: f32, mix: f32) -> GlueCompressor {
+    GlueCompressor {
+        sc_hp_l: CytomicSvf.new(110.0, 0.707)
+        sc_hp_r: CytomicSvf.new(110.0, 0.707)
+        thresh_db
+        ratio: clamp_f32(ratio, 1.2, 12.0)
+        makeup_lin: db_to_lin(makeup_db)
+        mix: clamp_f32(mix, 0.0, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GlueCompressor.step(mut c: GlueCompressor, l: f32, r: f32) -> (f32, f32) {
+    let hl = c.sc_hp_l.step(SvfMode.HighPass, l)
+    let hr = c.sc_hp_r.step(SvfMode.HighPass, r)
+    c.sc_hp_l.flush_denorm()
+    c.sc_hp_r.flush_denorm()
+    // Power-sum stereo linking (`sqrt(0.5*(L^2 + R^2))`) + `fast_log2` gain computer (zero `libm`).
+    let det = std.f32.sqrt(0.5 * (hl * hl + hr * hr))
+    let coeff = if det > c.env_lin { 0.0021 } else { 0.00018 }
+    c.env_lin = denorm_guard(c.env_lin + coeff * (det - c.env_lin))
+
+    let gr = c.gain_lin()
+    let dry = 1.0 - c.mix
+    (l * dry + (l * gr) * c.mix, r * dry + (r * gr) * c.mix)
+}
+
+/// Linear wet gain multiplier (`10^(gr_db/20) * makeup_lin`) for the compressor's current detector level.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn GlueCompressor.gain_lin(c: GlueCompressor) -> f32 {
+    let env_db = if c.env_lin <= 1.0e-6 { -120.0 } else { fast_log2(c.env_lin) * 6.02059991 }
+    let over = env_db - c.thresh_db
+    let slope = 1.0 - (1.0 / c.ratio)
+    let gr_db = if over <= -2.0 {
+        0.0
+    } else if over < 2.0 {
+        let k = over + 2.0
+        -slope * (k * k) * 0.125
+    } else {
+        -slope * over
+    }
+    db_to_lin(gr_db) * c.makeup_lin
+}
+
+// =============================================================================
+// ITU-R BS.1770-4 Loudness Metering & 4x Polyphase Lookahead True-Peak Limiter
+// =============================================================================
+
+@derive(Copy)
+struct KWeightBiquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+fn KWeightBiquad.step(mut f: KWeightBiquad, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// Stage 1 BS.1770-4 pre-filter (acoustic head high-shelf): the exact 48 kHz coefficients, otherwise
+/// the bilinear transform of the same analog prototype at `sr` (24 kHz, 44.1 kHz, 96 kHz, ...).
+@budget(max_heap_allocs: 0)
+fn k_weight_stage1(sr: u32) -> KWeightBiquad {
+    if sr == 48000u32 {
+        return KWeightBiquad { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285, a1: -1.69065929318241, a2: 0.73248077421585 }
+    }
+    let fs = if sr == 0u32 { SR_F64 } else { sr.to_f64() }
+    let f0 = 1681.974450955533
+    let q = 0.7071752369554196
+    let k = std.f64.tan(std.f64.PI * f0 / fs)
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    KWeightBiquad { b0: (vh + vb * k / q + k * k) / a0, b1: 2.0 * (k * k - vh) / a0, b2: (vh - vb * k / q + k * k) / a0, a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0 }
+}
+
+/// Stage 2 BS.1770-4 RLB high-pass weighting filter, exact at 48 kHz and bilinear-derived
+/// elsewhere. Table 2's unnormalized `(1, -2, 1)` carries `a0_ref` (+0.043 dB) passband gain,
+/// preserved via `a0_ref / a0` so other rates match the 48 kHz response.
+@budget(max_heap_allocs: 0)
+fn k_weight_stage2(sr: u32) -> KWeightBiquad {
+    if sr == 48000u32 || sr == 0u32 {
+        return KWeightBiquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 }
+    }
+    let fs = sr.to_f64()
+    let f0 = 38.13547087602444
+    let q = 0.5003270373238773
+    let k_ref = std.f64.tan(std.f64.PI * f0 / 48000.0)
+    let a0_ref = 1.0 + k_ref / q + k_ref * k_ref
+    let k = std.f64.tan(std.f64.PI * f0 / fs)
+    let a0 = 1.0 + k / q + k * k
+    let b0 = a0_ref / a0
+    KWeightBiquad {
+        b0
+        b1: -2.0 * b0
+        b2: b0
+        a1: 2.0 * (k * k - 1.0) / a0
+        a2: (1.0 - k / q + k * k) / a0
+    }
+}
+
+/// The one BS.1770-4 K-weighting chain + 100 ms hop accumulator behind every loudness read:
+/// `measure_lufs` (whole buffer) and `master_window_lufs` (its window and its 1/16-rate estimate)
+/// filter and hop through exactly this code, at exactly one sample rate.
+struct KWeightHopMeter {
+    s1_l: KWeightBiquad
+    s2_l: KWeightBiquad
+    s1_r: KWeightBiquad
+    s2_r: KWeightBiquad
+    hop_len: u64
+    cur_sum: f64
+    cur_n: u64
+    hop_e: Vec<f64>
+}
+
+fn KWeightHopMeter.new(sr: u32, frames: u64) -> KWeightHopMeter {
+    let rate = if sr == 0u32 { SR } else { sr }
+    let hop_len = if rate >= 10u32 { (rate / 10u32).to_u64() } else { 1 }
+    KWeightHopMeter {
+        s1_l: k_weight_stage1(rate)
+        s2_l: k_weight_stage2(rate)
+        s1_r: k_weight_stage1(rate)
+        s2_r: k_weight_stage2(rate)
+        hop_len
+        cur_sum: 0.0
+        cur_n: 0
+        hop_e: Vec.with_capacity(frames / hop_len + 2)
+    }
+}
+
+/// Filters one stereo frame and returns its K-weighted energy `kl^2 + kr^2`.
+@inline
+@budget(max_heap_allocs: 0)
+fn KWeightHopMeter.frame(mut m: KWeightHopMeter, xl: f64, xr: f64) -> f64 {
+    let kl = m.s2_l.step(m.s1_l.step(xl))
+    let kr = m.s2_r.step(m.s1_r.step(xr))
+    kl * kl + kr * kr
+}
+
+/// Folds `frames` frames of K-weighted energy `e` into the running 100 ms hop.
+@inline
+@budget(max_heap_allocs: 0)
+fn KWeightHopMeter.push(mut m: KWeightHopMeter, e: f64, frames: u64) {
+    m.cur_sum = m.cur_sum + e * frames.to_f64()
+    m.cur_n += frames
+    if m.cur_n >= m.hop_len {
+        m.hop_e.push(m.cur_sum / m.cur_n.to_f64())
+        m.cur_sum = 0.0
+        m.cur_n = 0
+    }
+}
+
+const TP_FIR_P1: [f64; 12] = [-0.001222644522, 0.006816039766, -0.021591465532, 0.055688593945, -0.144771881999, 0.879320459384, 0.304509200873, -0.116300742968, 0.056051316162, -0.025776200864, 0.009960170894, -0.002682845139]
+const TP_FIR_P2: [f64; 12] = [-0.000877961502, 0.006791864312, -0.023533827844, 0.062718685021, -0.158411792641, 0.601494718666, 0.649321430256, -0.200498239555, 0.095047075585, -0.044799060729, 0.018304088323, -0.005556979892]
+const TP_FIR_P3: [f64; 12] = [0.0, 0.003248952176, -0.012621257018, 0.035163408029, -0.088115830511, 0.271476819982, 0.913892583989, -0.175934354797, 0.080460957033, -0.038569045286, 0.016517717384, -0.005519950981]
+/// Trailing zero frames needed to drain the 12-tap polyphase FIR delay line at buffer end.
+priv const TP_FIR_FLUSH: u64 = 11
+
+/// Builds 12 pre-rotated 12-tap FIR rows (`rot[head * 12 + j] = coefs[(head + 12 - j) % 12]`)
+/// so per-sample 4x true-peak evaluation executes 12 contiguous FMAs with zero `% 12` modulos.
+@budget(max_heap_allocs: 0)
+priv fn tp_build_rot(coefs: [f64; 12]) -> [f64; 144] {
+    let rot: [f64; 144] = [0.0; 144]
+    for head in 0..12 {
+        let base = head * 12
+        for j in 0..12 { rot[base + j] = coefs[(head + 12 - j) % 12] }
+    }
+    rot
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn tp_dot12_rot(hist: [f64; 12], rot: [f64; 144], b: u64) -> f64 {
+    assert b <= 132
+    hist[0] * rot[b] + hist[1] * rot[b + 1] + hist[2] * rot[b + 2] + hist[3] * rot[b + 3]
+        + hist[4] * rot[b + 4] + hist[5] * rot[b + 5] + hist[6] * rot[b + 6] + hist[7] * rot[b + 7]
+        + hist[8] * rot[b + 8] + hist[9] * rot[b + 9] + hist[10] * rot[b + 10] + hist[11] * rot[b + 11]
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn tp_step_stereo(mut hist_l: [f64; 12], mut hist_r: [f64; 12], mut head: u64, xl: f64, xr: f64, r1: [f64; 144], r2: [f64; 144], r3: [f64; 144]) -> f64 {
+    assert head < 12
+    head = if head + 1 == 12 { 0 } else { head + 1 }
+    hist_l[head] = xl
+    hist_r[head] = xr
+    let b = head * 12
+    let pk = if xl.abs() > xr.abs() { xl.abs() } else { xr.abs() }
+    let p1l = tp_dot12_rot(hist_l, r1, b).abs()
+    let p2l = tp_dot12_rot(hist_l, r2, b).abs()
+    let p3l = tp_dot12_rot(hist_l, r3, b).abs()
+    let p1r = tp_dot12_rot(hist_r, r1, b).abs()
+    let p2r = tp_dot12_rot(hist_r, r2, b).abs()
+    let p3r = tp_dot12_rot(hist_r, r3, b).abs()
+    if p1l > pk { pk = p1l }
+    if p2l > pk { pk = p2l }
+    if p3l > pk { pk = p3l }
+    if p1r > pk { pk = p1r }
+    if p2r > pk { pk = p2r }
+    if p3r > pk { pk = p3r }
+    pk
+}
+
+/// Evaluates ITU-R BS.1770-4 gated integrated LUFS and max 400 ms momentary LUFS from 100 ms hops.
+priv fn gated_lufs_from_hops(hop_e: [f64], cur_sum: f64, cur_n: u64) -> (f32, f32, Vec<f64>) {
+    let blocks: Vec<f64> = []
+    if hop_e.len >= 4 {
+        for i in 0..(hop_e.len - 3) { blocks.push((hop_e[i] + hop_e[i + 1] + hop_e[i + 2] + hop_e[i + 3]) * 0.25) }
+    } else if hop_e.len > 0 {
+        let s: f64 = 0.0
+        for i in 0..hop_e.len { s = s + hop_e[i] }
+        blocks.push(s / hop_e.len.to_f64())
+    } else if cur_n > 0 {
+        blocks.push(cur_sum / cur_n.to_f64())
+    }
+
+    let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_sum: f64 = 0.0
+    let abs_cnt: u64 = 0
+    let max_z: f64 = 0.0
+    for i in 0..blocks.len() {
+        let z = blocks[i]
+        if z > max_z { max_z = z }
+        if z > abs_thresh { abs_sum = abs_sum + z; abs_cnt += 1 }
+    }
+    let max_mom: f32 = if max_z <= 1.0e-12 { -120.0 } else { (-0.691 + 10.0 * std.f64.log10(max_z)).to_f32() }
+    let lufs: f32 = -120.0
+    if abs_cnt > 0 {
+        let rel_thresh = (abs_sum / abs_cnt.to_f64()) * 0.1
+        let rel_sum: f64 = 0.0
+        let rel_cnt: u64 = 0
+        for i in 0..blocks.len() {
+            let z = blocks[i]
+            if z > abs_thresh && z > rel_thresh { rel_sum = rel_sum + z; rel_cnt += 1 }
+        }
+        if rel_cnt > 0 { lufs = (-0.691 + 10.0 * std.f64.log10(rel_sum / rel_cnt.to_f64())).to_f32() }
+    }
+    (lufs, max_mom, blocks)
+}
+
+@derive(Eq, Show, Copy)
+pub struct LufsStats {
+    integrated_lufs: f32
+    max_momentary_lufs: f32
+    lra_lu: f32
+    true_peak_dbtp: f32
+    clipped_samples: u64
+}
+
+/// Measures ITU-R BS.1770-4 integrated LUFS, max 400 ms momentary LUFS, LRA (10th..95th pct),
+/// and 4x oversampled polyphase FIR true peak (`dBTP`), draining the 12-tap FIR tail with zeros.
+pub fn measure_lufs(samples: [f32], sr: u32) -> LufsStats {
+    measure_lufs_inner(samples, sr, true)
+}
+
+priv fn measure_lufs_inner(samples: [f32], sr: u32, compute_lra: bool) -> LufsStats {
+    let frames = samples.len / 2
+    if frames == 0 {
+        return LufsStats { integrated_lufs: -120.0, max_momentary_lufs: -120.0, lra_lu: 0.0, true_peak_dbtp: -120.0, clipped_samples: 0 }
+    }
+    let rate = if sr == 0u32 { SR } else { sr }
+    let meter = KWeightHopMeter.new(rate, frames)
+    let r1 = tp_build_rot(TP_FIR_P1)
+    let r2 = tp_build_rot(TP_FIR_P2)
+    let r3 = tp_build_rot(TP_FIR_P3)
+
+    let hist_l: [f64; 12] = [0.0; 12]
+    let hist_r: [f64; 12] = [0.0; 12]
+    let head: u64 = 0
+    let peak_abs: f64 = 0.0
+    let clipped: u64 = 0
+
+    for fi in 0..frames {
+        let xl = samples[fi * 2].to_f64()
+        let xr = samples[fi * 2 + 1].to_f64()
+        if xl.abs() >= 1.0 { clipped += 1 }
+        if xr.abs() >= 1.0 { clipped += 1 }
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, xl, xr, r1, r2, r3)
+        if tp > peak_abs { peak_abs = tp }
+
+        let ke = meter.frame(xl, xr)
+        meter.push(ke, 1u64)
+    }
+    for _ in 0..TP_FIR_FLUSH {
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, 0.0, 0.0, r1, r2, r3)
+        if tp > peak_abs { peak_abs = tp }
+    }
+
+    let (lufs, max_mom, blocks) = gated_lufs_from_hops(meter.hop_e.view_of(), meter.cur_sum, meter.cur_n)
+    let lra_lu: f32 = 0.0
+    if compute_lra {
+        let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+        let st_blocks: Vec<f64> = []
+        let st_abs_sum: f64 = 0.0
+        let st_abs_cnt: u64 = 0
+        let n_hops = meter.hop_e.len()
+        if n_hops >= 30 {
+            st_blocks.reserve(n_hops - 29)
+            let win_sum: f64 = 0.0
+            for k in 0..30 { win_sum = win_sum + meter.hop_e[k] }
+            let z0 = win_sum / 30.0
+            st_blocks.push(z0)
+            if z0 > abs_thresh { st_abs_sum = st_abs_sum + z0; st_abs_cnt += 1 }
+            for i in 30..n_hops {
+                win_sum = win_sum + meter.hop_e[i] - meter.hop_e[i - 30]
+                let z = win_sum / 30.0
+                st_blocks.push(z)
+                if z > abs_thresh { st_abs_sum = st_abs_sum + z; st_abs_cnt += 1 }
+            }
+        } else {
+            st_blocks = move blocks
+            for i in 0..st_blocks.len() {
+                if st_blocks[i] > abs_thresh { st_abs_sum = st_abs_sum + st_blocks[i]; st_abs_cnt += 1 }
+            }
+        }
+        let uvals: Vec<u64> = []
+        if st_abs_cnt > 0 {
+            let lra_rel = (st_abs_sum / st_abs_cnt.to_f64()) * 0.01
+            for i in 0..st_blocks.len() {
+                let z = st_blocks[i]
+                if z > abs_thresh && z > lra_rel {
+                    let v = ((-0.691 + 10.0 * std.f64.log10(z)) * 1000.0).to_i64() + 200_000i64
+                    uvals.push(if v < 0i64 { 0u64 } else { v.to_u64() })
+                }
+            }
+        }
+        if uvals.len() >= 2 {
+            uvals.sort_u64()
+            let i10 = (uvals.len() * 10) / 100
+            let i95 = (uvals.len() * 95) / 100
+            let idx95 = if i95 >= uvals.len() { uvals.len() - 1 } else { i95 }
+            lra_lu = (uvals[idx95].to_f64() - uvals[i10].to_f64()).to_f32() * 0.001
+        }
+    }
+
+    LufsStats { integrated_lufs: lufs, max_momentary_lufs: max_mom, lra_lu, true_peak_dbtp: lin_to_db(peak_abs), clipped_samples: clipped }
+}
+
+const LIM_LA: u64 = 192
+const LIM_MASK: u64 = 255
+const LIM_MA: u64 = 90
+const DEC_FRAMES: u64 = 16
+
+/// Shared O(1) monotonic-deque lookahead + 90 ms release + C1 dual-boxcar smoother for full & decimated passes.
+@derive(Copy)
+struct LimiterSmooth {
+    dq_idx: [u64; 256] = [0; 256]
+    dq_val: [f64; 256] = [1.0; 256]
+    dq_head: u64 = 0
+    dq_len: u64 = 0
+    g_env: f64 = 1.0
+    ma1: [f64; 90] = [1.0; 90]
+    ma2: [f64; 90] = [1.0; 90]
+    ma1_sum: f64 = 90.0
+    ma2_sum: f64 = 90.0
+    ma_pos: u64 = 0
+    seeded: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn LimiterSmooth.push_and_smooth(mut sm: LimiterSmooth, t: u64, g_raw: f64, la: u64, ma_len: u64, rel_c: f64) -> f64 {
+    if t >= la && sm.dq_len > 0 && sm.dq_idx[sm.dq_head] <= t - la {
+        sm.dq_head = (sm.dq_head + 1) & LIM_MASK
+        sm.dq_len -= 1
+    }
+    while sm.dq_len > 0 {
+        let back = (sm.dq_head + sm.dq_len - 1) & LIM_MASK
+        if sm.dq_val[back] >= g_raw { sm.dq_len -= 1 } else { break }
+    }
+    let push_pos = (sm.dq_head + sm.dq_len) & LIM_MASK
+    sm.dq_idx[push_pos] = t
+    sm.dq_val[push_pos] = g_raw
+    sm.dq_len += 1
+
+    if t + 1 < la { return 1.0 }
+    let out_fi = t + 1 - la
+    let g_min = sm.dq_val[sm.dq_head]
+    let inv_ma = 1.0 / ma_len.to_f64()
+    if !sm.seeded {
+        sm.g_env = g_min
+        for k in 0..ma_len { sm.ma1[k] = g_min; sm.ma2[k] = g_min }
+        sm.ma1_sum = g_min * ma_len.to_f64()
+        sm.ma2_sum = g_min * ma_len.to_f64()
+        sm.seeded = true
+    } else if g_min < sm.g_env {
+        sm.g_env = g_min
+    } else {
+        sm.g_env = g_min + rel_c * (sm.g_env - g_min)
+    }
+    sm.ma1_sum = sm.ma1_sum - sm.ma1[sm.ma_pos] + sm.g_env
+    sm.ma1[sm.ma_pos] = sm.g_env
+    let s1 = sm.ma1_sum * inv_ma
+    sm.ma2_sum = sm.ma2_sum - sm.ma2[sm.ma_pos] + s1
+    sm.ma2[sm.ma_pos] = s1
+    sm.ma_pos = if sm.ma_pos + 1 >= ma_len { 0 } else { sm.ma_pos + 1 }
+
+    if (out_fi & 4095) == 4095 {
+        let r1_s: f64 = 0.0
+        let r2_s: f64 = 0.0
+        for k in 0..ma_len { r1_s = r1_s + sm.ma1[k]; r2_s = r2_s + sm.ma2[k] }
+        sm.ma1_sum = r1_s
+        sm.ma2_sum = r2_s
+    }
+    clamp_f64(sm.ma2_sum * inv_ma, 0.0, 1.0)
+}
+
+/// Zero-allocation 192-sample lookahead C1-smoothed 4x true-peak brickwall limiter into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn apply_true_peak_limiter(raw: [f32], mut dst: Vec<f32>, sr: u32, mul: f64, lim_ceil: f64) {
+    let frames = raw.len / 2
+    if frames == 0 || dst.len() < frames * 2 { return }
+    let r1 = tp_build_rot(TP_FIR_P1)
+    let r2 = tp_build_rot(TP_FIR_P2)
+    let r3 = tp_build_rot(TP_FIR_P3)
+
+    let delay_l: [f64; 256] = [0.0; 256]
+    let delay_r: [f64; 256] = [0.0; 256]
+    let hist_l: [f64; 12] = [0.0; 12]
+    let hist_r: [f64; 12] = [0.0; 12]
+    let f_head: u64 = 0
+    let fs = if sr == 0u32 { SR_F64 } else { sr.to_f64() }
+    let rel_c = std.f64.exp(-1.0 / (0.090 * fs))
+    let sm = LimiterSmooth {}
+
+    let total_steps = frames + LIM_LA - 1
+    for t in 0..total_steps {
+        let xl = if t < frames { raw[t * 2].to_f64() * mul } else { 0.0 }
+        let xr = if t < frames { raw[t * 2 + 1].to_f64() * mul } else { 0.0 }
+        let slot = t & LIM_MASK
+        delay_l[slot] = xl
+        delay_r[slot] = xr
+        let tp = tp_step_stereo(mut hist_l, mut hist_r, mut f_head, xl, xr, r1, r2, r3)
+        let g_raw = if tp > lim_ceil { lim_ceil / tp } else { 1.0 }
+        let g_smooth = sm.push_and_smooth(t, g_raw, LIM_LA, LIM_MA, rel_c)
+        if t + 1 >= LIM_LA {
+            let out_fi = t + 1 - LIM_LA
+            let out_slot = out_fi & LIM_MASK
+            dst[out_fi * 2] = (delay_l[out_slot] * g_smooth).to_f32()
+            dst[out_fi * 2 + 1] = (delay_r[out_slot] * g_smooth).to_f32()
+        }
+    }
+}
+
+/// Fast 1/16-rate (`3 kHz`) limiter gain + gated BS.1770-4 LUFS estimator over `[eval_start .. eval_end)`.
+priv fn decimated_limited_lufs(blk_tp: [f64], blk_ke_mean: [f64], total_frames: u64, eval_start: u64, eval_end: u64, sr: u32, mul: f64, lim_ceil: f64) -> f32 {
+    let n_blk = blk_tp.len
+    if n_blk == 0 || eval_end <= eval_start { return -120.0 }
+    let rate = if sr == 0u32 { SR } else { sr }
+    let la_b: u64 = 12
+    let ma_b: u64 = 6
+    let rel_b = std.f64.exp(-(DEC_FRAMES.to_f64()) / (0.090 * rate.to_f64()))
+    let sm = LimiterSmooth {}
+    let meter = KWeightHopMeter.new(rate, eval_end - eval_start)
+    let mul2 = mul * mul
+
+    for t in 0..(n_blk + la_b - 1) {
+        let tp = if t < n_blk { blk_tp[t] * mul } else { 0.0 }
+        let g_raw = if tp > lim_ceil { lim_ceil / tp } else { 1.0 }
+        let g_sm = sm.push_and_smooth(t, g_raw, la_b, ma_b, rel_b)
+        if t + 1 >= la_b {
+            let out_b = t + 1 - la_b
+            let b0 = out_b * DEC_FRAMES
+            let b1 = if b0 + DEC_FRAMES < total_frames { b0 + DEC_FRAMES } else { total_frames }
+            let ov0 = if b0 > eval_start { b0 } else { eval_start }
+            let ov1 = if b1 < eval_end { b1 } else { eval_end }
+            if ov1 > ov0 {
+                let e_per_frame = blk_ke_mean[out_b] * mul2 * g_sm * g_sm
+                let rem_ov = ov1 - ov0
+                while rem_ov > 0 {
+                    let space = meter.hop_len - meter.cur_n
+                    let take = if rem_ov < space { rem_ov } else { space }
+                    meter.push(e_per_frame, take)
+                    rem_ov -= take
+                }
+            }
+        }
+    }
+    let (lufs, _, _) = gated_lufs_from_hops(meter.hop_e.view_of(), meter.cur_sum, meter.cur_n)
+    lufs
+}
+
+priv const MASTER_MIN_GAIN_DB: f64 = -60.0
+/// Cap upward makeup gain so sparse tracks carrying only a quiet room-tone floor are never boosted
+/// by +50 dB into loud constant hiss (still enough to lift a -40 LUFS clip to -16 LUFS).
+priv const MASTER_MAX_GAIN_DB: f64 = 24.0
+
+/// Core decimated-search + full-rate true-peak master (up to two `drive_db` polish updates)
+/// evaluating loudness on `[eval_start .. eval_end)`.
+priv fn master_window_lufs(raw: [f32], sr: u32, eval_start: u64, eval_frames: u64, target_lufs: f32, ceiling_dbtp: f32) -> Vec<f32> {
+    let total_frames = raw.len / 2
+    let eval_end = eval_start + eval_frames
+    if total_frames == 0 || eval_frames == 0 || eval_end > total_frames { return raw.to_vec() }
+    let rate = if sr == 0u32 { SR } else { sr }
+    let n_blk = (total_frames + DEC_FRAMES - 1) / DEC_FRAMES
+    let blk_tp: Vec<f64> = Vec.filled(n_blk, 0.0)
+    let blk_ke_mean: Vec<f64> = Vec.filled(n_blk, 0.0)
+
+    let meter = KWeightHopMeter.new(rate, eval_frames)
+    let r1 = tp_build_rot(TP_FIR_P1)
+    let r2 = tp_build_rot(TP_FIR_P2)
+    let r3 = tp_build_rot(TP_FIR_P3)
+    let hist_l: [f64; 12] = [0.0; 12]
+    let hist_r: [f64; 12] = [0.0; 12]
+    let head: u64 = 0
+
+    for b in 0..n_blk {
+        let f0 = b * DEC_FRAMES
+        let f1 = if f0 + DEC_FRAMES < total_frames { f0 + DEC_FRAMES } else { total_frames }
+        let b_tp: f64 = 0.0
+        let b_ke: f64 = 0.0
+        for fi in f0..f1 {
+            let xl = raw[fi * 2].to_f64()
+            let xr = raw[fi * 2 + 1].to_f64()
+            let tp = tp_step_stereo(mut hist_l, mut hist_r, mut head, xl, xr, r1, r2, r3)
+            if tp > b_tp { b_tp = tp }
+            let ke = meter.frame(xl, xr)
+            b_ke = b_ke + ke
+            // The hop starts at the evaluation window, so the K-chain runs over the whole pre-roll
+            // while only [eval_start, eval_end) counts toward loudness.
+            if fi >= eval_start && fi < eval_end { meter.push(ke, 1u64) }
+        }
+        blk_tp[b] = b_tp
+        blk_ke_mean[b] = b_ke / (f1 - f0).to_f64()
+    }
+
+    let (init_lufs, _, _) = gated_lufs_from_hops(meter.hop_e.view_of(), meter.cur_sum, meter.cur_n)
+    if init_lufs <= -100.0 { return raw.to_vec() }
+
+    let lim_ceil = clamp_f64(std.f64.pow(10.0, (ceiling_dbtp.to_f64() - 0.10) / 20.0), 0.01, 0.995)
+    let drive_db = clamp_f64((target_lufs - init_lufs).to_f64(), MASTER_MIN_GAIN_DB, MASTER_MAX_GAIN_DB)
+    let prev_est: f64 = -120.0
+
+    for iter in 0..6 {
+        let mul = std.f64.pow(10.0, drive_db / 20.0)
+        let est = decimated_limited_lufs(blk_tp.view_of(), blk_ke_mean.view_of(), total_frames, eval_start, eval_end, rate, mul, lim_ceil)
+        let err = target_lufs.to_f64() - est.to_f64()
+        if err.abs() <= 0.02 { break }
+        if iter > 0 && err > 0.0 && (est.to_f64() - prev_est) < 0.01 { break }
+        prev_est = est.to_f64()
+        let next_db = clamp_f64(drive_db + err, MASTER_MIN_GAIN_DB, MASTER_MAX_GAIN_DB)
+        if next_db == drive_db { break }
+        drive_db = next_db
+    }
+
+    let work: Vec<f32> = Vec.filled(raw.len, 0.0)
+    let prev_lufs: f64 = -120.0
+    let last_tp: f32 = ceiling_dbtp
+    // Run at most two `drive_db` polish updates; `polish == 2` renders the second update
+    // and refreshes `last_tp` instead of discarding it, without computing an unused third.
+    for polish in 0..3 {
+        let mul = std.f64.pow(10.0, drive_db / 20.0)
+        apply_true_peak_limiter(raw, mut work, rate, mul, lim_ceil)
+        let rep = measure_lufs_inner(work.view_of()[eval_start * 2 .. eval_end * 2], rate, false)
+        last_tp = rep.true_peak_dbtp
+        if polish == 2 { break }
+        let err = target_lufs.to_f64() - rep.integrated_lufs.to_f64()
+        if err.abs() <= 0.05 && rep.true_peak_dbtp <= ceiling_dbtp { break }
+        if polish > 0 && err > 0.0 && (rep.integrated_lufs.to_f64() - prev_lufs) < 0.02 { break }
+        prev_lufs = rep.integrated_lufs.to_f64()
+        let next_db = clamp_f64(drive_db + err, MASTER_MIN_GAIN_DB, MASTER_MAX_GAIN_DB)
+        if next_db == drive_db { break }
+        drive_db = next_db
+    }
+
+    if last_tp > ceiling_dbtp {
+        let trim = std.f64.pow(10.0, (ceiling_dbtp.to_f64() - last_tp.to_f64() - 0.05) / 20.0).to_f32()
+        for item in mut work { item = item * trim }
+    }
+    work
+}
+
+/// Masters `raw_buf` cleanly to `target_lufs` (ITU-R BS.1770-4) with `true_peak_dbtp <= ceiling_dbtp`.
+pub fn master_buffer_lufs(raw_buf: Buffer, target_lufs: f32, ceiling_dbtp: f32) -> Buffer {
+    let sr = if raw_buf.sample_rate == 0u32 { SR } else { raw_buf.sample_rate }
+    let frames = raw_buf.frames()
+    if frames == 0 { return Buffer.silent(sr, 0) }
+    Buffer { sample_rate: sr, samples: master_window_lufs(raw_buf.samples.view_of(), sr, 0, frames, target_lufs, ceiling_dbtp) }
+}
+
+/// Masters a cyclic loop across `[tail_preroll | loop | head_postroll]` (`preroll_ms` on each side),
+/// measuring BS.1770-4 LUFS and 4x true peak strictly on the middle `loop` window and returning the
+/// exact middle `loop` frames so limiter lookahead, FIR history, and release match across the wrap seam.
+pub fn master_loop(loop_buf: Buffer, target_lufs: f32, ceiling_dbtp: f32, preroll_ms: f32) -> Buffer {
+    let sr = if loop_buf.sample_rate == 0u32 { SR } else { loop_buf.sample_rate }
+    let n = loop_buf.frames()
+    if n == 0 { return Buffer.silent(sr, 0) }
+    let req_warm = ns_to_frame(ms_to_ns(preroll_ms.to_f64()), sr)
+    let warm = if req_warm > LIM_LA { req_warm } else { LIM_LA }
+    let ext_frames = n + 2 * warm
+    let ext: Vec<f32> = Vec.filled(ext_frames * 2, 0.0)
+    let base_off = (n - (warm % n)) % n
+    for i in 0..ext_frames {
+        let src = (base_off + i) % n
+        ext[i * 2] = loop_buf.samples[src * 2]
+        ext[i * 2 + 1] = loop_buf.samples[src * 2 + 1]
+    }
+    let mastered = master_window_lufs(ext.view_of(), sr, warm, n, target_lufs, ceiling_dbtp)
+    let out: Vec<f32> = Vec.with_capacity(n * 2)
+    let start_idx = warm * 2
+    for k in 0..(n * 2) { out.push(mastered[start_idx + k]) }
+    Buffer { sample_rate: sr, samples: out }
+}

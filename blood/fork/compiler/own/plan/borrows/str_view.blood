@@ -1,0 +1,510 @@
+/// Lazy `PlanStrViewIndex` and view-only/parked-read analysis helpers
+/// split verbatim from `borrows.blood`.
+namespace blood.own;
+
+/// Which terminators reference a temp.
+@derive(Copy)
+priv enum TermUseKind {
+    None
+    ReturnOnly
+    OtherOnly
+    Both
+}
+
+@inline
+priv fn TermUseKind.mark_return(k: TermUseKind) -> TermUseKind {
+    match k { TermUseKind.ReturnOnly | TermUseKind.Both => k, TermUseKind.None => TermUseKind.ReturnOnly, TermUseKind.OtherOnly => TermUseKind.Both }
+}
+
+@inline
+priv fn TermUseKind.mark_other(k: TermUseKind) -> TermUseKind {
+    match k { TermUseKind.OtherOnly | TermUseKind.Both => k, TermUseKind.None => TermUseKind.OtherOnly, TermUseKind.ReturnOnly => TermUseKind.Both }
+}
+
+@inline
+priv fn TermUseKind.has_return(k: TermUseKind) -> bool { k is TermUseKind.ReturnOnly || k is TermUseKind.Both }
+
+@inline
+priv fn TermUseKind.has_other(k: TermUseKind) -> bool { k is TermUseKind.OtherOnly || k is TermUseKind.Both }
+
+/// Escaping rules for `StrSlice` reuse in `plan_temp_only_viewed`:
+/// - `Static`: `cap == 0` immortal source (or `view str` `Plain` destination, which never calls
+///   `str_slice_v2`), so `view_return` and terminal `Lend`/`StrSlice` stay admissible.
+/// - `BorrowedStr`: non-static `str` destination (`TempStorage.Counted`), where `str_slice_v2`
+///   copies `n <= 23` inline into this frame's stack slot; the slice and every view derived from
+///   it (`StrSlice`, `Lend`, `lent_args` calls, parked locals, `Deref` reads) must stay inside
+///   this frame (`view_return` forced off, `edge_args` rejected, `use_consumer` required).
+@derive(Copy)
+priv enum SliceViewMode { Static, BorrowedStr }
+
+@derive(Copy)
+priv struct StrViewQuery {
+    priv g: view blood.cfg.Cfg
+    priv p: view blood.cfg.Plan
+    priv local_loans: view Vec<u32>
+    priv sv: view PlanStrViewIndex
+    priv use_consumer: view Vec<blood.cfg.OpId>
+    priv view_return: bool
+    priv mode: SliceViewMode
+}
+
+/// Lazy index built on the first lent `StrSlice` in `plan_reg_temp_own` so
+/// `plan_temp_only_viewed`, `plan_local_only_viewed`, and `plan_read_parked_indexed` avoid
+/// rescanning blocks, ops, uses, and `Facts.{transient_args,lent_args}`. Both `OpId` and
+/// `ArgAt.arg` are `u32`, so `(op << 32) | arg` uniquely packs every `ArgAt`.
+priv struct PlanStrViewIndex {
+    priv built: bool = false
+    priv term_flags: Vec<TermUseKind> = []
+    priv temp_read_off: Vec<u32> = []
+    priv temp_read_ops: Vec<u32> = []
+    priv fill_count: Vec<u32> = []
+    priv has_bind: Vec<bool> = []
+    priv temp_fill_off: Vec<u32> = []
+    priv temp_fill_locals: Vec<u32> = []
+    priv local_use_off: Vec<u32> = []
+    priv local_use_ids: Vec<u32> = []
+    priv transient_set: Set<u64> = Set.new<u64>()
+    priv lent_set: Set<u64> = Set.new<u64>()
+}
+
+priv struct PlanStrViewSink {
+    priv cur_op: u32
+    priv last_op: Vec<u64>
+    priv counts: Vec<u32>
+    priv pairs: Vec<(u32, u32)>
+}
+
+@inline
+priv fn plan_sv_record_temp(temp: blood.cfg.TempId, mut s: PlanStrViewSink) {
+    let ti = blood.Ordinal.index(temp)
+    let cur = s.cur_op.to_u64()
+    if ti < s.last_op.len() && s.last_op[ti] != cur {
+        s.last_op[ti] = cur
+        s.counts[ti] += 1u32
+        s.pairs.push((ti.to_u32(), s.cur_op))
+    }
+}
+
+@inline
+priv fn plan_sv_record_place(g: blood.cfg.Cfg, place: blood.cfg.PlaceId, mut s: PlanStrViewSink) {
+    let pi = blood.Ordinal.index(place)
+    if g.places.rows[pi].root is blood.cfg.Root.Temp { temp } { plan_sv_record_temp(temp, mut s) }
+    let slen = g.places.rows[pi].steps.len()
+    for si in 0..slen {
+        if g.places.rows[pi].steps[si] is blood.cfg.Step.Element { at } { plan_sv_record_temp(at, mut s) }
+    }
+}
+
+impl blood.cfg.RoleSink for PlanStrViewSink {
+    @inline
+    fn role(mut s: Self, g: blood.cfg.Cfg, r: blood.cfg.Role) {
+        match r {
+            blood.cfg.Role.AsWritten { site } => plan_sv_record_place(g, g.use_site(site).place, mut s)
+            blood.cfg.Role.Stated { touch } => if !(touch.access is blood.cfg.Access.Define) {
+                match touch.operand {
+                    blood.cfg.Operand.Temp { temp } => plan_sv_record_temp(temp, mut s)
+                    blood.cfg.Operand.Place { place } => plan_sv_record_place(g, place, mut s)
+                    blood.cfg.Operand.Site { site } => plan_sv_record_place(g, g.use_site(site).place, mut s)
+                    blood.cfg.Operand.Local => ()
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn plan_sv_arg_key(oi: u64, arg: u32) -> u64 {
+    (oi << 32u64) | arg.to_u64()
+}
+
+@inline
+priv fn plan_local_has_loan(local_loans: Vec<u32>, local: blood.LocalId) -> bool {
+    let li = blood.Ordinal.index(local)
+    li < local_loans.len() && local_loans[li] != std.u32.MAX
+}
+
+priv fn plan_str_view_index_ensure(mut idx: PlanStrViewIndex, g: blood.cfg.Cfg, facts: blood.Facts) {
+    if idx.built { return }
+    idx.built = true
+    let nt = g.temps.rows.len()
+    let nl = g.locals.rows.len()
+    let nops = g.ops.rows.len()
+    if nt > 0 && g.blocks.rows.len() > 0 {
+        let term_flags: Vec<TermUseKind> = Vec.filled(nt, TermUseKind.None)
+        for bi in 0..g.blocks.rows.len() {
+            let blk = g.blocks.rows[bi]
+            let term = blk.term
+            if blood.cfg.temp_term(term) is .Some(value) {
+                let ti = blood.Ordinal.index(value)
+                if ti < nt {
+                    term_flags[ti] = if term is blood.cfg.Term.Return { term_flags[ti].mark_return() } else { term_flags[ti].mark_other() }
+                }
+            }
+            for ea in blk.edge_args {
+                for a in ea.args {
+                    let ti = blood.Ordinal.index(a)
+                    if ti < nt { term_flags[ti] = term_flags[ti].mark_other() }
+                }
+            }
+        }
+        idx.term_flags = move term_flags
+    }
+    if nops > 0 && (nt > 0 || nl > 0) {
+        if nl > 0 {
+            idx.fill_count = Vec.filled(nl, 0u32)
+            idx.has_bind = Vec.filled(nl, false)
+        }
+        let sink = PlanStrViewSink {
+            cur_op: 0u32,
+            last_op: if nt > 0 { Vec.filled(nt, std.u64.MAX) } else { [] },
+            counts: if nt > 0 { Vec.filled(nt, 0u32) } else { [] },
+            pairs: if nt > 0 { Vec.with_capacity<(u32, u32)>(nops * 2u64) } else { [] },
+        }
+        let fill_counts: Vec<u32> = []
+        let fill_pairs: Vec<(u32, u32)> = []
+        for oi in 0..nops {
+            if nt > 0 {
+                sink.cur_op = oi.to_u32()
+                blood.cfg.Cfg.each_role<PlanStrViewSink>(g, g.ops.rows[oi], mut sink)
+            }
+            if nl > 0 {
+                match g.ops.rows[oi] {
+                    blood.cfg.Op.Fill { dst, src } => {
+                        let pl = g.place_view(dst)
+                        if pl.root is blood.cfg.Root.Local { local } {
+                            let li = blood.Ordinal.index(local)
+                            if li < nl {
+                                idx.fill_count[li] += 1u32
+                                if pl.steps.len() == 0 && nt > 0 {
+                                    let si = blood.Ordinal.index(src)
+                                    if si < nt {
+                                        if fill_counts.len() == 0 { fill_counts = Vec.filled(nt, 0u32) }
+                                        fill_counts[si] += 1u32
+                                        fill_pairs.push((si.to_u32(), li.to_u32()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    blood.cfg.Op.Bind { local } => {
+                        let li = blood.Ordinal.index(local)
+                        if li < nl { idx.has_bind[li] = true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let PlanStrViewSink { counts: read_counts, pairs: read_pairs, .. } = move sink
+        if read_pairs.len() > 0 {
+            let (off, ops) = live_shell_pack_csr(nt, mut read_counts, read_pairs)
+            idx.temp_read_off = move off
+            idx.temp_read_ops = move ops
+        }
+        if fill_pairs.len() > 0 {
+            let (foff, flocs) = live_shell_pack_csr(nt, mut fill_counts, fill_pairs)
+            idx.temp_fill_off = move foff
+            idx.temp_fill_locals = move flocs
+        }
+    }
+    let nu = g.uses.rows.len()
+    if nl > 0 && nu > 0 {
+        let counts = Vec.filled(nl, 0u32)
+        let pairs: Vec<(u32, u32)> = []
+        for ui in 0..nu {
+            if g.place_view(g.uses.rows[ui].place).root is blood.cfg.Root.Local { local } {
+                let li = blood.Ordinal.index(local)
+                if li < nl {
+                    counts[li] += 1u32
+                    pairs.push((li.to_u32(), ui.to_u32()))
+                }
+            }
+        }
+        if pairs.len() > 0 {
+            let (uoff, uids) = live_shell_pack_csr(nl, mut counts, pairs)
+            idx.local_use_off = move uoff
+            idx.local_use_ids = move uids
+        }
+    }
+    if facts.transient_args.len() > 0 {
+        let ts = Set.with_capacity<u64>(facts.transient_args.len())
+        for i in 0..facts.transient_args.len() {
+            let at = facts.transient_args[i]
+            let _ = ts.insert(plan_sv_arg_key(blood.Ordinal.index(at.op), at.arg))
+        }
+        idx.transient_set = move ts
+    }
+    if facts.lent_args.len() > 0 {
+        let ls = Set.with_capacity<u64>(facts.lent_args.len())
+        for i in 0..facts.lent_args.len() {
+            let at = facts.lent_args[i]
+            let _ = ls.insert(plan_sv_arg_key(blood.Ordinal.index(at.op), at.arg))
+        }
+        idx.lent_set = move ls
+    }
+}
+
+@inline
+priv fn plan_arg_is_transient(sv: PlanStrViewIndex, oi: u64, arg: u32) -> bool {
+    sv.transient_set.len() > 0 && sv.transient_set.contains(plan_sv_arg_key(oi, arg))
+}
+
+@inline
+priv fn plan_arg_is_lent(sv: PlanStrViewIndex, oi: u64, arg: u32) -> bool {
+    sv.lent_set.len() > 0 && sv.lent_set.contains(plan_sv_arg_key(oi, arg))
+}
+
+priv fn plan_is_view_str_ty(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= g.types.nodes.len() { return false }
+    let blood.TyNode.View { elem } = g.types.nodes[i] else { return false }
+    let ei = blood.Ordinal.index(elem)
+    ei < g.types.nodes.len() && g.types.nodes[ei] is blood.TyNode.Str
+}
+
+/// Whether `ty` is a plain copy-by-value primitive scalar carrying no pointer, view, or heap handle.
+priv fn plan_is_plain_scalar_ty(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    i < g.types.nodes.len() && g.types.nodes[i] is blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float
+}
+
+/// Whether `u` (`ui`, `pi`) is a read-only `Op.Read` projecting a plain scalar element (e.g.
+/// `pbytes[i]` of type `u8` from a slice derived from a borrowed `str`): loading a scalar by value
+/// cannot retain a pointer into an inline SSO slot. Rejects `Use.Mut`/`Use.Copy`/`Use.Move`,
+/// taking releases, non-`Op.Read` ops (such as `Lend` taking `view u8`), and any separate
+/// `use_consumer` that is not itself view-only (e.g. `leak(pbytes[i], 0)` taking `view u8`).
+priv fn plan_scalar_proj_read_only_viewed(q: StrViewQuery, ui: u64, pi: u64, u: blood.cfg.UseSite, depth: u64) -> bool {
+    if !(u.how is blood.cfg.Use.View | blood.cfg.Use.Value) { return false }
+    if !plan_is_plain_scalar_ty(q.g, q.g.places.rows[pi].ty) { return false }
+    if !q.g.places.rows[pi].steps.all(|s| s is blood.cfg.Step.Element | blood.cfg.Step.Deref) { return false }
+    let Option.Some(uoi) = checked_op_index(q.g, u.op) else { return false }
+    let blood.cfg.Op.Read { dst: read } = q.g.ops.rows[uoi] else { return false }
+    let ri = blood.Ordinal.index(read)
+    if ri >= q.g.temps.rows.len() || !plan_is_plain_scalar_ty(q.g, q.g.temps.rows[ri]) { return false }
+    if ui < q.p.release.rows.len() && !(q.p.release.rows[ui] is blood.Release.Read || q.p.release.rows[ui] is blood.Release.Copy) { return false }
+    let uc = q.use_consumer
+    if ui >= uc.len() { return !(q.mode is SliceViewMode.BorrowedStr) }
+    if uc[ui] == u.op { return true }
+    let Option.Some(ci) = checked_op_index(q.g, uc[ui]) else { return false }
+    plan_site_only_viewed(q, ci, ui, depth)
+}
+
+priv fn plan_op_only_viewed(q: StrViewQuery, oi: u64, temp: blood.cfg.TempId, depth: u64) -> bool {
+    match q.g.ops.rows[oi] {
+        blood.cfg.Op.Call { dst, args, conventions } => for j in 0..args.len() {
+            if !plan_arg_reads_temp(q.g, args[j], temp) { continue }
+            if !(j < conventions.len() && conventions[j] is blood.Binder.View) { break false }
+            let arg = j.to_u32()
+            if plan_arg_is_transient(q.sv, oi, arg) { continue }
+            // Kept only as a borrow in the result (`trim_view(s[lo..hi]) == want`): the result
+            // views these bytes, so it must itself only be viewed.
+            if !(depth > 0 && plan_arg_is_lent(q.sv, oi, arg) && plan_temp_only_viewed_with(q, dst, depth - 1)) { break false }
+        } else { true }
+        blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.StrSlice, args } => {
+            if args.len() == 3 && args[0] is blood.cfg.Arg.Temp { temp: t } && t == temp
+                && !plan_arg_reads_temp(q.g, args[1], temp) && !plan_arg_reads_temp(q.g, args[2], temp) {
+                !(q.mode is SliceViewMode.BorrowedStr) || (depth > 0 && plan_temp_only_viewed_with(q, dst2, depth - 1))
+            } else { false }
+        }
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrLen, args } => args.len() == 1
+        // A comparison (`trim_view(s[lo..hi]) == want`) reads both sides into a bool.
+        blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Binary { op } } => plan_compares(op)
+        blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.Lend, args } =>
+            args.len() == 1 && args[0] is blood.cfg.Arg.Temp { temp: t } && t == temp
+                && (!(q.mode is SliceViewMode.BorrowedStr) || (depth > 0 && plan_temp_only_viewed_with(q, dst2, depth - 1)))
+        // Any other intrinsic views an argument its row keeps nothing of (`str_byte`).
+        blood.cfg.Op.Intrinsic { row, args } => {
+            let ok = for j in 0..args.len() {
+                if !plan_arg_reads_temp(q.g, args[j], temp) { continue }
+                if q.mode is SliceViewMode.BorrowedStr && !(blood.intrinsics.binder_at(row, args.len(), j) is blood.Binder.View) { break false }
+                if !plan_arg_is_transient(q.sv, oi, j.to_u32()) { break false }
+            } else { true }
+            ok
+        }
+        blood.cfg.Op.Fill { dst, src, .. } => depth > 0 && src == temp && plan_local_only_viewed(q, dst, depth - 1)
+        // A read of the whole temp, or through its view (a call's `view str` result read on
+        // into `==`), passes the view on; a copying read retains it.
+        blood.cfg.Op.Read { dst, site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= q.g.uses.rows.len() { false } else {
+                let u = q.g.uses.rows[ui]
+                if u.how is blood.cfg.Use.Copy || u.how is blood.cfg.Use.Mut { false } else {
+                    let pi = blood.Ordinal.index(u.place)
+                    if pi >= q.g.places.rows.len() { false } else {
+                        let place = q.g.places.rows[pi]
+                        let projected = place.root == (blood.cfg.Root.Temp { temp }) && place.steps.len() != 0 && !place.steps.all(|s| s is blood.cfg.Step.Deref)
+                        if projected {
+                            !place.steps.any(|s| match s { blood.cfg.Step.Element { at } => at == temp, _ => false })
+                                && plan_scalar_proj_read_only_viewed(q, ui, pi, u, depth)
+                        } else {
+                            depth > 0 && place.root == (blood.cfg.Root.Temp { temp }) && place.steps.all(|s| s is blood.cfg.Step.Deref)
+                                && !(ui < q.p.release.rows.len() && q.p.release.rows[ui] is blood.Release.Copy && !plan_is_view_str_ty(q.g, q.g.places.rows[pi].ty))
+                                && plan_temp_only_viewed_with(q, dst, depth - 1)
+                        }
+                    }
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn plan_site_only_viewed(q: StrViewQuery, ci: u64, ui: u64, depth: u64) -> bool {
+    match q.g.ops.rows[ci] {
+        blood.cfg.Op.Call { dst, args, conventions, .. } => {
+            let matched = false
+            let ok = for j in 0..args.len() {
+                let blood.cfg.Arg.Site { site } = args[j] else { continue }
+                if blood.Ordinal.index(site) != ui { continue }
+                matched = true
+                if !(j < conventions.len() && conventions[j] is blood.Binder.View) { break false }
+                let arg = j.to_u32()
+                if plan_arg_is_transient(q.sv, ci, arg) { continue }
+                if !(depth > 0 && plan_arg_is_lent(q.sv, ci, arg) && plan_temp_only_viewed_with(q, dst, depth - 1)) { break false }
+            } else { true }
+            ok && matched
+        }
+        // `emit_bir` does not emit `Arg.Site` for `StrSlice`: fail closed.
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrSlice, .. } => false
+        blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.StrLen, args } => args.len() == 1 && args[0] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui
+        blood.cfg.Op.Intrinsic { dst: dst2, row: blood.intrinsics.IntrinsicId.Lend, args } =>
+            args.len() == 1 && args[0] is blood.cfg.Arg.Site { site } && blood.Ordinal.index(site) == ui
+                && (!(q.mode is SliceViewMode.BorrowedStr) || (depth > 0 && plan_temp_only_viewed_with(q, dst2, depth - 1)))
+        blood.cfg.Op.Intrinsic { row, args } => {
+            let matched = false
+            let ok = for j in 0..args.len() {
+                let blood.cfg.Arg.Site { site } = args[j] else { continue }
+                if blood.Ordinal.index(site) != ui { continue }
+                matched = true
+                if !(blood.intrinsics.binder_at(row, args.len(), j) is blood.Binder.View) { break false }
+                if !plan_arg_is_transient(q.sv, ci, j.to_u32()) { break false }
+            } else { true }
+            ok && matched
+        }
+        blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Binary { op }, .. } => plan_compares(op)
+        _ => false
+    }
+}
+
+priv fn plan_temp_only_viewed_with(q: StrViewQuery, temp: blood.cfg.TempId, depth: u64) -> bool {
+    if !q.sv.built { return false }
+    let allow_ret = q.view_return && !(q.mode is SliceViewMode.BorrowedStr)
+    let idx = q.sv
+    let ti = blood.Ordinal.index(temp)
+    if ti < idx.term_flags.len() {
+        let tf = idx.term_flags[ti]
+        if tf.has_other() || (!allow_ret && tf.has_return()) { return false }
+    }
+    if ti + 1 >= idx.temp_read_off.len() { return true }
+    let lo = idx.temp_read_off[ti].to_u64()
+    let hi = idx.temp_read_off[ti + 1].to_u64()
+    for k in lo..hi {
+        if !plan_op_only_viewed(q, idx.temp_read_ops[k].to_u64(), temp, depth) { return false }
+    }
+    true
+}
+
+/// Whether every read of `temp` only views it, as a call's `view` argument, the text a
+/// `str_slice` slices, a `str -> view str` coercion (`Lend`), or the value a `-> view str`
+/// body returns (`view_return`: the writer lends it as `0..len` and frees nothing), so a slice of
+/// borrowed or static text lends its bytes instead of copying them into an
+/// owned temp. A `-> str` return still copies.
+/// A call argument counts as a view only where the callee keeps nothing of it
+/// (`Facts.transient_args`): the runtime marks a no-copy slice as unowned (`cap == 0`), so a
+/// callee's `.copy()` of one would retain nothing and outlive the text it points into. One it
+/// keeps only as a borrow in its result (`Facts.lent_args`) counts where that result is itself
+/// only viewed, `depth` hops on.
+/// Returns `false` when `sv` has not been populated by `plan_str_view_index_ensure`.
+priv fn plan_temp_only_viewed(g: blood.cfg.Cfg, p: blood.cfg.Plan, local_loans: Vec<u32>, sv: PlanStrViewIndex, use_consumer: Vec<blood.cfg.OpId>, temp: blood.cfg.TempId, view_return: bool, mode: SliceViewMode, depth: u64) -> bool {
+    plan_temp_only_viewed_with(StrViewQuery { g, p, local_loans, sv, use_consumer, view_return, mode }, temp, depth)
+}
+
+priv fn plan_local_use_only_viewed(q: StrViewQuery, ui: u64, lends: bool, depth: u64) -> bool {
+    if ui >= q.g.uses.rows.len() { return false }
+    let u = q.g.uses.rows[ui]
+    if u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Copy { return false }
+    let pi = blood.Ordinal.index(u.place)
+    if pi >= q.g.places.rows.len() { return false }
+    if q.g.places.rows[pi].steps.len() != 0 { return plan_scalar_proj_read_only_viewed(q, ui, pi, u, depth) }
+    let takes = u.how is blood.cfg.Use.Move || (ui < q.p.release.rows.len() && q.p.release.rows[ui] is blood.Release.Take)
+    if takes && !lends { return false }
+    // A copy acquires: retaining a no-copy slice (`cap == 0`) owns nothing, so the copy would
+    // outlive the text it points into (`let cut = hex[0..8].copy(); "#$cut"`, Stage B2).
+    if ui < q.p.release.rows.len() && q.p.release.rows[ui] is blood.Release.Copy && !plan_is_view_str_ty(q.g, q.g.places.rows[pi].ty) { return false }
+    let Option.Some(uoi) = checked_op_index(q.g, u.op) else { return false }
+    if q.mode is SliceViewMode.BorrowedStr && ui >= q.use_consumer.len() { return false }
+    if q.g.ops.rows[uoi] is blood.cfg.Op.Read { dst: read } {
+        if !plan_temp_only_viewed_with(q, read, depth) { return false }
+        if ui < q.use_consumer.len() && q.use_consumer[ui] != u.op {
+            let Option.Some(ci) = checked_op_index(q.g, q.use_consumer[ui]) else { return false }
+            return plan_site_only_viewed(q, ci, ui, depth)
+        }
+        true
+    } else {
+        ui < q.use_consumer.len() && q.use_consumer[ui] == u.op && plan_site_only_viewed(q, uoi, ui, depth)
+    }
+}
+
+/// Whether the place a `Fill` stores into is a whole non-parameter local that this one store
+/// fills and that is only ever read into temps that only view it: the local a `-> view str`
+/// body parks a `str` in before it returns a view of it. A `move` or taking read
+/// (`let sub = s[0..1]; move sub`) empties the slot, so it is allowed only where the local holds
+/// a view loan: such a local lends and owns nothing, and `plan_read_parked_indexed` makes those reads
+/// plain reads. Out of a local that owns its value, the move takes it, and the slice copies.
+priv fn plan_local_only_viewed(q: StrViewQuery, dst: blood.cfg.PlaceId, depth: u64) -> bool {
+    let dpi = blood.Ordinal.index(dst)
+    if dpi >= q.g.places.rows.len() { return false }
+    let target = q.g.places.rows[dpi]
+    let blood.cfg.Root.Local { local } = target.root else { return false }
+    let li = blood.Ordinal.index(local)
+    if target.steps.len() != 0 || li.to_u32() < q.g.header.param_count { return false }
+    let idx = q.sv
+    if li >= idx.fill_count.len() || li >= idx.has_bind.len() || idx.has_bind[li] || idx.fill_count[li] != 1 { return false }
+    let lends = plan_local_has_loan(q.local_loans, local)
+    if li + 1 >= idx.local_use_off.len() { return true }
+    let lo = idx.local_use_off[li].to_u64()
+    let hi = idx.local_use_off[li + 1].to_u64()
+    for k in lo..hi {
+        if !plan_local_use_only_viewed(q, idx.local_use_ids[k].to_u64(), lends, depth) { return false }
+    }
+    true
+}
+
+/// The local `temp`, now lent, is parked in lends: its taking reads become plain reads
+/// (`plan_untake_use`), each laid out borrowed even where `plan_registers` passed it before
+/// this slice (op order is not program order), and a read parked onward in another lending local
+/// is followed `depth` hops, as far as `plan_temp_only_viewed` admits
+/// (`let a = s[0..1]; let b = move a; move b`).
+/// Returns without modifying `p` or `layout` when `sv` has not been built.
+priv fn plan_read_parked_indexed(g: blood.cfg.Cfg, flow: FlowResult, local_loans: Vec<u32>, sv: PlanStrViewIndex, mut loan_idx: PlanLoanIndex, mut p: blood.cfg.Plan, mut layout: blood.cfg.TempLayout, temp: blood.cfg.TempId, depth: u64) fails { blood.Unsupported } {
+    if !sv.built { return }
+    let ti = blood.Ordinal.index(temp)
+    if ti + 1u64 >= sv.temp_fill_off.len() { return }
+    let flo = sv.temp_fill_off[ti].to_u64()
+    let fhi = sv.temp_fill_off[ti + 1u64].to_u64()
+    for fk in flo..fhi {
+        let li = sv.temp_fill_locals[fk].to_u64()
+        if li >= local_loans.len() || local_loans[li] == std.u32.MAX { continue }
+        if li + 1u64 >= sv.local_use_off.len() { continue }
+        let ulo = sv.local_use_off[li].to_u64()
+        let uhi = sv.local_use_off[li + 1u64].to_u64()
+        for uk in ulo..uhi {
+            let ui = sv.local_use_ids[uk].to_u64()
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi >= g.places.rows.len() || g.places.rows[pi].steps.len() != 0 { continue }
+            plan_untake_use(g, mut p, ui, g.uses.rows[ui].op, false)?
+        }
+        for uk in ulo..uhi {
+            let ui = sv.local_use_ids[uk].to_u64()
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            if pi >= g.places.rows.len() || g.places.rows[pi].steps.len() != 0 { continue }
+            let Option.Some(uoi) = checked_op_index(g, g.uses.rows[ui].op) else { continue }
+            let blood.cfg.Op.Read { dst: read } = g.ops.rows[uoi] else { continue }
+            let uid: blood.cfg.UseId = blood.Ordinal.of(ui)
+            let ri = blood.Ordinal.index(read)
+            if ri < layout.kinds.len() && ui < p.release.rows.len() && p.release.rows[ui] is blood.Release.Read && layout.kinds[ri].storage is blood.cfg.TempStorage.Counted && !(layout.kinds[ri].own is blood.cfg.TempOwn.Borrowed) && !(layout.kinds[ri].own is blood.cfg.TempOwn.Static) {
+                layout.kinds[ri].own = blood.cfg.TempOwn.Borrowed { loan: plan_use_loan(g, flow, Option.Some(read), uid, mut loan_idx, mut p) }
+            }
+            if depth > 0 { plan_read_parked_indexed(g, flow, local_loans, sv, mut loan_idx, mut p, mut layout, read, depth - 1)? }
+        }
+    }
+}

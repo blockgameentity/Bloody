@@ -1,0 +1,553 @@
+/// `std.Tape` wire-layout validation, bounded default-value synthesis, and heap materialization.
+namespace blood.eval
+
+/// Field and enum-variant names the VM reads/writes when materializing and syncing an
+/// already-identified `std.Tape` struct. Struct identity itself comes from `compiler.STD_TAPE_NAME`
+/// in `m.names` (stamped by the linker), never from inspecting fields.
+@derive(Copy)
+priv enum TapeWire {
+    Draws, Spans, At, Depth, Rejected, Rng, Mode, Bad,
+    ZerosOnly, BiasEdges, Tracing,
+    State, Width, LenSlot, Start, End,
+    Explore, ShrinkCandidate, StrictReplay, Absent, Present
+}
+
+@inline
+priv fn tape_wire_is(name: str, member: TapeWire) -> bool {
+    let expected = match member {
+        .Draws => "draws", .Spans => "spans", .At => "at", .Depth => "depth",
+        .Rejected => "rejected", .Rng => "rng", .Mode => "mode", .Bad => "bad",
+        .ZerosOnly => "zeros_only", .BiasEdges => "bias_edges", .Tracing => "tracing",
+        .State => "state", .Width => "width", .LenSlot => "len_slot", .Start => "start", .End => "end",
+        .Explore => "Explore", .ShrinkCandidate => "ShrinkCandidate", .StrictReplay => "StrictReplay",
+        .Absent => "None", .Present => "Some"
+    }
+    name == expected
+}
+
+priv fn tape_ty_is_u64(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Scalar(.U64)
+}
+
+priv fn tape_ty_is_bool(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Bool
+}
+
+/// Whether every linked canonical `std.Tape.{pick,uint_span,int_span,pick_any,reject,mark}` callee in `m`
+/// takes `Struct { def: want }` as its first parameter.
+priv fn tape_linked_ops_match(m: compiler.BirModule, want: u32) -> bool {
+    for i in 0..m.functions.len() {
+        let fdef = m.functions[i].def.to_u64()
+        if fdef < m.refs.len() && m.refs[fdef] is .Callee(sym) {
+            if tape_op_for_sym(sym) is .Some {
+                let ps = m.functions[i].function.params
+                if ps.len() == 0 || ps[0].ty.to_u64() >= m.types.len() { return false }
+                let .Struct(def) = m.types[ps[0].ty.to_u64()] else { return false }
+                if def != want { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn tape_wire_is_core_field(name: str) -> bool {
+    tape_wire_is(name, .Draws) || tape_wire_is(name, .Spans)
+        || tape_wire_is(name, .At) || tape_wire_is(name, .Depth)
+        || tape_wire_is(name, .Rejected) || tape_wire_is(name, .Rng)
+        || tape_wire_is(name, .Mode) || tape_wire_is(name, .Bad)
+}
+
+priv fn tape_buf_elem_ty(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Buf(elem) => .Some(elem),
+        .Struct(def) => {
+            let .Some(sk) = compiler.struct_at(m, def) else { return .None }
+            let s = m.structs[sk.to_u64()]
+            if s.linear || !(s.repr is .Default) || s.align != 0 || s.fields.len() != 1 { return .None }
+            let fty = s.fields[0].ty.to_u64()
+            if fty < m.types.len() && m.types[fty] is .Buf(elem) { .Some(elem) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn tape_wire_struct_ok(m: compiler.BirModule, ty: u32, req: Vec<TapeWire>, mut budget: TapeDefaultBudget) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Struct(def) = m.types[ty.to_u64()] else { return false }
+    let .Some(sk) = compiler.struct_at(m, def) else { return false }
+    let s = m.structs[sk.to_u64()]
+    if s.linear || !(s.repr is .Default) || s.align != 0 { return false }
+    for r in req {
+        let .Some(i) = tape_struct_field(s.fields, r) else { return false }
+        if !tape_ty_is_u64(m, s.fields[i].ty) { return false }
+    }
+    for f in s.fields {
+        let is_req = for r in req { if tape_wire_is(f.name, r) { break true } } else { false }
+        if !is_req && !tape_can_default(m, f.ty, 0, mut budget) { return false }
+    }
+    true
+}
+
+/// Validates that an already-authenticated `std.Tape` struct carries every required wire field and
+/// enum variant uniquely with expected arity, and that any extra bookkeeping field can be safely
+/// default-initialized without positional fallbacks or placeholder `Val.Unit` values.
+priv fn tape_wire_fields_ok(m: compiler.BirModule, fs: Vec<compiler.BirField>) -> bool {
+    let budget = TapeDefaultBudget {}
+    let .Some(draws_i) = tape_struct_field(fs, .Draws) else { return false }
+    let .Some(dt) = tape_buf_elem_ty(m, fs[draws_i].ty) else { return false }
+    if !tape_ty_is_u64(m, dt) { return false }
+    let .Some(spans_i) = tape_struct_field(fs, .Spans) else { return false }
+    let .Some(st) = tape_buf_elem_ty(m, fs[spans_i].ty) else { return false }
+    if !tape_wire_struct_ok(m, st, [.LenSlot, .Start, .End], mut budget) { return false }
+    let .Some(at_i) = tape_struct_field(fs, .At) else { return false }
+    if !tape_ty_is_u64(m, fs[at_i].ty) { return false }
+    let .Some(depth_i) = tape_struct_field(fs, .Depth) else { return false }
+    if !tape_ty_is_u64(m, fs[depth_i].ty) { return false }
+    let .Some(rej_i) = tape_struct_field(fs, .Rejected) else { return false }
+    if !tape_ty_is_bool(m, fs[rej_i].ty) { return false }
+    let .Some(rng_i) = tape_struct_field(fs, .Rng) else { return false }
+    let .Some(mode_i) = tape_struct_field(fs, .Mode) else { return false }
+    let .Some(bad_i) = tape_struct_field(fs, .Bad) else { return false }
+    let rng_ty = fs[rng_i].ty
+    if !(tape_ty_is_u64(m, rng_ty) || tape_wire_struct_ok(m, rng_ty, [.State], mut budget)) { return false }
+    let mode_ty = fs[mode_i].ty
+    if tape_enum_variant(m, mode_ty, .Explore, 0) is .None
+        || tape_enum_variant(m, mode_ty, .ShrinkCandidate, 0) is .None
+        || tape_enum_variant(m, mode_ty, .StrictReplay, 0) is .None { return false }
+    let bad_ty = fs[bad_i].ty
+    if tape_enum_variant(m, bad_ty, .Absent, 0) is .None { return false }
+    let .Some(some_tag) = tape_enum_variant(m, bad_ty, .Present, 1) else { return false }
+    let .Some(drift_ty) = tape_enum_variant_field_ty(m, bad_ty, some_tag) else { return false }
+    if !tape_wire_struct_ok(m, drift_ty, [.At, .Width], mut budget) { return false }
+    let seen_zeros_only = false
+    let seen_bias_edges = false
+    let seen_tracing = false
+    for f in fs {
+        if tape_wire_is(f.name, .ZerosOnly) {
+            if seen_zeros_only || !tape_ty_is_bool(m, f.ty) { return false }
+            seen_zeros_only = true
+        } else if tape_wire_is(f.name, .BiasEdges) {
+            if seen_bias_edges || !tape_ty_is_bool(m, f.ty) { return false }
+            seen_bias_edges = true
+        } else if tape_wire_is(f.name, .Tracing) {
+            if seen_tracing || !tape_ty_is_bool(m, f.ty) { return false }
+            seen_tracing = true
+        } else if !tape_wire_is_core_field(f.name) && !tape_can_default(m, f.ty, 0, mut budget) {
+            return false
+        }
+    }
+    true
+}
+
+/// Single canonical BIR check for `std.Tape`: identity comes strictly from a non-linear,
+/// default-layout `BirRef.Layout` struct row stamped with `compiler.STD_TAPE_NAME` in `m.names`
+/// by the linker and matching every linked `std.Tape.*` callee receiver; once authenticated,
+/// required wire fields/variants and defaultability of extra fields are checked so
+/// materialization and write-back never use positional fallbacks. Shared by `vm_fibers` and `sim`.
+pub fn tape_struct_def(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let .Struct(def) = m.types[ty.to_u64()] else { return .None }
+    if def.to_u64() >= m.refs.len() || !(m.refs[def.to_u64()] is .Layout) { return .None }
+    let k = compiler.struct_at(m, def) ?? return .None
+    let s = m.structs[k.to_u64()]
+    if s.linear || !(s.repr is .Default) || s.align != 0 { return .None }
+    let is_tape = for row in m.names {
+        if row.def == def && row.name == compiler.STD_TAPE_NAME { break true }
+    } else { false }
+    if !is_tape { return .None }
+    if !tape_linked_ops_match(m, def) || !tape_wire_fields_ok(m, s.fields) { return .None }
+    .Some(def)
+}
+
+priv fn tape_struct_field(fs: Vec<compiler.BirField>, member: TapeWire) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..fs.len() {
+        if tape_wire_is(fs[i].name, member) {
+            if found is .Some { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn tape_ty_is_struct(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Struct
+}
+
+priv fn tape_buf_val(m: compiler.BirModule, ty: u32, move items: Vec<Val>, mut h: Heap) -> Val {
+    let bv = heap_own_raw(mut h, move .Buf(items))
+    if tape_ty_is_struct(m, ty) { heap_own_raw(mut h, move .Record([bv])) } else { bv }
+}
+
+priv fn tape_enum_variant(m: compiler.BirModule, ty: u32, member: TapeWire, want_arity: u64) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let .Enum(def) = m.types[ty.to_u64()] else { return .None }
+    let .Some(k) = compiler.enum_at(m, def) else { return .None }
+    let e = m.enums[k.to_u64()]
+    if e.linear || !(e.repr is .Default) || e.align != 0 { return .None }
+    let vs = e.variants
+    let found: Option<u32> = .None
+    for i in 0..vs.len() {
+        if tape_wire_is(vs[i].name, member) {
+            if found is .Some || vs[i].fields.len() != want_arity { return .None }
+            found = .Some(i.to_u32())
+        }
+    }
+    found
+}
+
+priv fn tape_enum_variant_field_ty(m: compiler.BirModule, ty: u32, tag: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let .Enum(def) = m.types[ty.to_u64()] else { return .None }
+    let .Some(k) = compiler.enum_at(m, def) else { return .None }
+    let vs = m.enums[k.to_u64()].variants
+    if tag.to_u64() < vs.len() && vs[tag.to_u64()].fields.len() == 1 { .Some(vs[tag.to_u64()].fields[0].ty) } else { .None }
+}
+
+priv const TAPE_DEFAULT_MAX_DEPTH: u64 = 8
+priv const TAPE_DEFAULT_MAX_NODES: u64 = 4096
+
+@derive(Copy)
+priv enum TapeDefaultMemo { Visiting, Bad, TooDeep { min_height: u64 }, Ok { height: u64, nodes: u64 } }
+
+priv struct TapeDefaultBudget {
+    priv memo: Map<u32, TapeDefaultMemo> = Map.new(),
+    priv total: u64 = 0,
+}
+
+@derive(Copy)
+priv struct TapeCostAcc {
+    priv max_h: u64 = 0,
+    priv total: u64 = 1,
+}
+
+priv fn tape_cost_acc_start(len: u64, depth: u64) -> Option<TapeDefaultMemo> {
+    if len >= TAPE_DEFAULT_MAX_NODES { return .Some(.Bad) }
+    if len == 0 { return .Some(.Ok { height: 0, nodes: 1 }) }
+    if depth + 1 >= TAPE_DEFAULT_MAX_DEPTH { return .Some(.TooDeep(1)) }
+    .None
+}
+
+priv fn tape_cost_acc_add(m: compiler.BirModule, child_ty: u32, child_depth: u64, mut memo: Map<u32, TapeDefaultMemo>, mut acc: TapeCostAcc) -> Option<TapeDefaultMemo> {
+    match tape_default_cost(m, child_ty, child_depth, mut memo) {
+        .Ok { height: ch, nodes: cn } => {
+            if ch > acc.max_h { acc.max_h = ch }
+            if cn > TAPE_DEFAULT_MAX_NODES - acc.total { return .Some(.Bad) }
+            acc.total += cn
+            .None
+        }
+        .TooDeep(min_height) => .Some(.TooDeep(min_height + 1)),
+        .Visiting | .Bad => .Some(.Bad),
+    }
+}
+
+priv fn tape_cost_acc_finish(acc: TapeCostAcc) -> TapeDefaultMemo {
+    .Ok { height: acc.max_h + 1, nodes: acc.total }
+}
+
+/// Computes `ty`'s defaultability and exact `(height, nodes)` at `depth`, stopping before
+/// `TAPE_DEFAULT_MAX_DEPTH` without inserting into `memo` at the cutoff. Depth-only refusals cache
+/// a lower bound (`TooDeep { min_height }`) rather than `Bad` so a shared type stays valid when
+/// revisited at a shallower depth while recursion stays bounded and diamonds remain linear.
+priv fn tape_default_cost(m: compiler.BirModule, ty: u32, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if depth >= TAPE_DEFAULT_MAX_DEPTH { return .TooDeep(0) }
+    if ty.to_u64() >= m.types.len() { return .Bad }
+    let allow_h = TAPE_DEFAULT_MAX_DEPTH - 1 - depth
+    if memo.get_cloned(ty) is .Some(cached) {
+        match cached {
+            .Ok { height, nodes } => return if height > allow_h { .TooDeep(height) } else { .Ok { height, nodes } },
+            .TooDeep(min_height) => { if min_height > allow_h { return .TooDeep(min_height) } }
+            .Visiting | .Bad => return .Bad,
+        }
+    }
+    memo.insert(ty, .Visiting)
+    let res: TapeDefaultMemo = match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar | .Str | .Buf => .Ok { height: 0, nodes: 1 },
+        .Tuple(items) => tape_default_items_cost(m, items, depth, mut memo),
+        .Array { elem, len } => {
+            let count = len.to_u64()
+            if count >= TAPE_DEFAULT_MAX_NODES || count > SEQ_MAX_ITEMS {
+                .Bad
+            } else {
+                match tape_default_cost(m, elem, depth + 1, mut memo) {
+                    .Ok { height: eh, nodes: en } => {
+                        let h = eh + 1
+                        if count == 0 { .Ok { height: h, nodes: 1 } }
+                        else if en > (TAPE_DEFAULT_MAX_NODES - 1) / count { .Bad }
+                        else { .Ok { height: h, nodes: 1 + count * en } }
+                    }
+                    .TooDeep(min_height) => .TooDeep(min_height + 1),
+                    .Visiting | .Bad => .Bad,
+                }
+            }
+        }
+        .Struct(def) => match compiler.struct_at(m, def) {
+            .Some(sk) => {
+                let s = m.structs[sk.to_u64()]
+                if s.linear || s.repr is .Union { .Bad }
+                else { tape_default_fields_cost(m, s.fields, depth, mut memo) }
+            }
+            .None => .Bad,
+        },
+        .Enum(def) => match compiler.enum_at(m, def) {
+            .Some(ek) => {
+                let e = m.enums[ek.to_u64()]
+                if e.linear || e.variants.len() == 0 { .Bad }
+                else { tape_default_fields_cost(m, e.variants[0].fields, depth, mut memo) }
+            }
+            .None => .Bad,
+        },
+        _ => .Bad,
+    }
+    memo.insert(ty, res)
+    res
+}
+
+priv fn tape_default_fields_cost(m: compiler.BirModule, fields: Vec<compiler.BirField>, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if tape_cost_acc_start(fields.len(), depth) is .Some(done) { return done }
+    let acc = TapeCostAcc {}
+    for f in fields {
+        if tape_cost_acc_add(m, f.ty, depth + 1, mut memo, mut acc) is .Some(stop) { return stop }
+    }
+    tape_cost_acc_finish(acc)
+}
+
+priv fn tape_default_items_cost(m: compiler.BirModule, items: Vec<u32>, depth: u64, mut memo: Map<u32, TapeDefaultMemo>) -> TapeDefaultMemo {
+    if tape_cost_acc_start(items.len(), depth) is .Some(done) { return done }
+    let acc = TapeCostAcc {}
+    for it in items {
+        if tape_cost_acc_add(m, it, depth + 1, mut memo, mut acc) is .Some(stop) { return stop }
+    }
+    tape_cost_acc_finish(acc)
+}
+
+priv fn tape_can_default(m: compiler.BirModule, ty: u32, depth: u64, mut budget: TapeDefaultBudget) -> bool {
+    let .Ok { nodes, .. } = tape_default_cost(m, ty, depth, mut budget.memo) else { return false }
+    if nodes > TAPE_DEFAULT_MAX_NODES - budget.total { return false }
+    budget.total += nodes
+    true
+}
+
+/// Host-byte accounting mode for `tape_default_val_in`: `tape_materialize` uses `.Raw`
+/// (unbilled, including initial frame binding in `tape_bind_frame`), while `tape_write_back`
+/// uses `.Billed` so nested default cells fit inside `clk.bytes_max` and carry exact `*_billed`
+/// entries for GC.
+@derive(Copy)
+priv enum TapeBill {
+    Raw,
+    Billed { used: u64, limit: u64 },
+    Exhausted,
+}
+
+priv fn tape_bill_take(mut bill: TapeBill, bytes: u64) -> Option<u64> {
+    match bill {
+        .Raw => .Some(0)
+        .Billed { used, limit } => {
+            if bytes <= limit - used {
+                bill = .Billed { used: used + bytes, limit }
+                .Some(bytes)
+            } else {
+                bill = .Exhausted
+                .None
+            }
+        }
+        .Exhausted => .None
+    }
+}
+
+priv fn tape_default_val(m: compiler.BirModule, ty: u32, depth: u64, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap) -> Option<Val> {
+    let bill: TapeBill = .Raw
+    tape_default_val_in(m, ty, depth, mut rem, mut memo, mut h, mut bill)
+}
+
+priv fn tape_default_val_in(m: compiler.BirModule, ty: u32, depth: u64, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap, mut bill: TapeBill) -> Option<Val> {
+    if depth >= TAPE_DEFAULT_MAX_DEPTH || rem == 0 || ty.to_u64() >= m.types.len() { return .None }
+    rem -= 1
+    match m.types[ty.to_u64()] {
+        .Unit => .Some(.Unit)
+        .Bool => .Some(.Bool(false))
+        .Scalar => .Some(.Bits(0))
+        .Str => .Some(.Str { s: "" })
+        .Buf => {
+            let hb = tape_bill_take(mut bill, heap_buf_spend(0).host_bytes) ?? return .None
+            .Some(heap_own_billed(mut h, move .Buf([]), hb))
+        }
+        .Tuple(items) => {
+            let count = items.len()
+            if count > rem { return .None }
+            let hb = tape_bill_take(mut bill, heap_cell_bytes(count)) ?? return .None
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for it in items {
+                let .Some(v) = tape_default_val_in(m, it, depth + 1, mut rem, mut memo, mut h, mut bill) else { return .None }
+                out.push(v)
+            }
+            .Some(heap_own_billed(mut h, move .Record(out), hb))
+        }
+        .Array { elem, len } => {
+            let count = len.to_u64()
+            if count > rem || count > SEQ_MAX_ITEMS { return .None }
+            if count == 0 {
+                if tape_default_cost(m, elem, depth + 1, mut memo) is .Ok {
+                    let hb = tape_bill_take(mut bill, heap_cell_bytes(0)) ?? return .None
+                    return .Some(heap_own_billed(mut h, move .Record([]), hb))
+                }
+                return .None
+            }
+            let hb = tape_bill_take(mut bill, heap_cell_bytes(count)) ?? return .None
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let .Some(v) = tape_default_val_in(m, elem, depth + 1, mut rem, mut memo, mut h, mut bill) else { return .None }
+                out.push(v)
+            }
+            .Some(heap_own_billed(mut h, move .Record(out), hb))
+        }
+        .Struct(def) => {
+            let .Some(sk) = compiler.struct_at(m, def) else { return .None }
+            let s = m.structs[sk.to_u64()]
+            if s.linear || s.repr is .Union { return .None }
+            let count = s.fields.len()
+            if count > rem { return .None }
+            let hb = tape_bill_take(mut bill, heap_cell_bytes(count)) ?? return .None
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for sf in s.fields {
+                let .Some(v) = tape_default_val_in(m, sf.ty, depth + 1, mut rem, mut memo, mut h, mut bill) else { return .None }
+                out.push(v)
+            }
+            .Some(heap_own_billed(mut h, move .Record(out), hb))
+        }
+        .Enum(def) => {
+            let .Some(ek) = compiler.enum_at(m, def) else { return .None }
+            let e = m.enums[ek.to_u64()]
+            if e.linear || e.variants.len() == 0 { return .None }
+            let count = e.variants[0].fields.len()
+            if count > rem { return .None }
+            let hb = tape_bill_take(mut bill, heap_cell_bytes(count)) ?? return .None
+            let out: Vec<Val> = Vec.with_capacity(count)
+            for vf in e.variants[0].fields {
+                let .Some(v) = tape_default_val_in(m, vf.ty, depth + 1, mut rem, mut memo, mut h, mut bill) else { return .None }
+                out.push(v)
+            }
+            .Some(heap_own_billed(mut h, move .Enum { variant: 0, fields: out }, hb))
+        }
+        _ => .None
+    }
+}
+
+priv fn tape_rng_fields(m: compiler.BirModule, ty: u32, state: u64, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap, mut bill: TapeBill) -> Option<Vec<Val>> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let .Struct(def) = m.types[ty.to_u64()] else { return .None }
+    let .Some(sk) = compiler.struct_at(m, def) else { return .None }
+    let rfs = m.structs[sk.to_u64()].fields
+    let out: Vec<Val> = Vec.with_capacity(rfs.len())
+    for rf in rfs {
+        if tape_wire_is(rf.name, .State) {
+            out.push(.Bits(state))
+        } else {
+            let .Some(v) = tape_default_val_in(m, rf.ty, 0, mut rem, mut memo, mut h, mut bill) else { return .None }
+            out.push(v)
+        }
+    }
+    .Some(out)
+}
+
+priv fn tape_drift_fields(m: compiler.BirModule, ty: u32, d: std.tape.Drift, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap, mut bill: TapeBill) -> Option<Vec<Val>> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let .Struct(def) = m.types[ty.to_u64()] else { return .None }
+    let .Some(sk) = compiler.struct_at(m, def) else { return .None }
+    let dfs = m.structs[sk.to_u64()].fields
+    let out: Vec<Val> = Vec.with_capacity(dfs.len())
+    for df in dfs {
+        if tape_wire_is(df.name, .At) {
+            out.push(.Bits(d.at))
+        } else if tape_wire_is(df.name, .Width) {
+            out.push(.Bits(d.width))
+        } else {
+            let .Some(v) = tape_default_val_in(m, df.ty, 0, mut rem, mut memo, mut h, mut bill) else { return .None }
+            out.push(v)
+        }
+    }
+    .Some(out)
+}
+
+/// Resolves the `Option<std.tape.Drift>` variant tag and optional `Drift` record fields for `bad`.
+priv fn tape_bad_parts(m: compiler.BirModule, bad_ty: u32, bad: Option<std.tape.Drift>, mut rem: u64, mut memo: Map<u32, TapeDefaultMemo>, mut h: Heap, mut bill: TapeBill) -> Option<(u32, Option<Vec<Val>>)> {
+    match bad {
+        .None => {
+            let tag = tape_enum_variant(m, bad_ty, .Absent, 0) ?? return .None
+            .Some((tag, .None))
+        }
+        .Some(d) => {
+            let tag = tape_enum_variant(m, bad_ty, .Present, 1) ?? return .None
+            let dty = tape_enum_variant_field_ty(m, bad_ty, tag) ?? return .None
+            let dfields = tape_drift_fields(m, dty, d, mut rem, mut memo, mut h, mut bill) ?? return .None
+            .Some((tag, .Some(dfields)))
+        }
+    }
+}
+
+/// Materializes host `t` as a guest `std.Tape` record matching `sdef`'s declared fields by name on
+/// `h`, filling any extra bookkeeping field with its zero/default value, and returning the new
+/// record value plus its nested `rng` cell id (when present) so harness identity survives
+/// copy-on-write field updates (`t.enter()`, `t.mark()`, `t.reject()`). Returns `None` if a
+/// required variant/field is missing or an extra field cannot be default-initialized.
+/// Only `zeros_only`, `bias_edges`, and `tracing` are mirrored; `max_draws` and
+/// `draw_limit_triggered` stay zero-defaulted until `std.Tape.draw_limit_hit`/`set_draw_limit` are also mirrored back into `cap.tape` (avoiding one-way sticky-flag desync where a cooperatively bounded guest aborts while host `draw_limit_triggered` stays `false`), and harness tapes start with empty `spans` on entry while `tape_write_back` preserves guest `spans`.
+priv fn tape_materialize(m: compiler.BirModule, sdef: u32, t: std.Tape, mut h: Heap) -> Option<(Val, Option<CellId>)> {
+    let .Some(k) = compiler.struct_at(m, sdef) else { return .None }
+    let fs = m.structs[k.to_u64()].fields
+    let out: Vec<Val> = Vec.with_capacity(fs.len())
+    let rem = TAPE_DEFAULT_MAX_NODES
+    let memo = Map.new()
+    let bill: TapeBill = .Raw
+    let rng_id: Option<CellId> = .None
+    for f in fs {
+        let v: Val = if tape_wire_is(f.name, .Draws) {
+            let draw_vals = [Val.Bits(d) for d in t.draws]
+            tape_buf_val(m, f.ty, move draw_vals, mut h)
+        } else if tape_wire_is(f.name, .Spans) {
+            tape_buf_val(m, f.ty, [], mut h)
+        } else if tape_wire_is(f.name, .At) {
+            .Bits(t.at)
+        } else if tape_wire_is(f.name, .Depth) {
+            .Bits(t.depth)
+        } else if tape_wire_is(f.name, .Rejected) {
+            .Bool(t.rejected)
+        } else if tape_wire_is(f.name, .Rng) {
+            let rv: Val = if tape_ty_is_struct(m, f.ty) {
+                let .Some(rfields) = tape_rng_fields(m, f.ty, t.rng.state, mut rem, mut memo, mut h, mut bill) else { return .None }
+                heap_own_raw(mut h, move .Record(rfields))
+            } else {
+                .Bits(t.rng.state)
+            }
+            if rv is .Cell(id) { rng_id = .Some(id) }
+            rv
+        } else if tape_wire_is(f.name, .Mode) {
+            let member: TapeWire = match t.mode {
+                .Explore => .Explore
+                .ShrinkCandidate => .ShrinkCandidate
+                .StrictReplay => .StrictReplay
+            }
+            let .Some(mode_tag) = tape_enum_variant(m, f.ty, member, 0) else { return .None }
+            heap_own_raw(mut h, move .Enum { variant: mode_tag, fields: [] })
+        } else if tape_wire_is(f.name, .Bad) {
+            let (tag, drift) = tape_bad_parts(m, f.ty, t.bad, mut rem, mut memo, mut h, mut bill) ?? return .None
+            let fields: Vec<Val> = match move drift {
+                .None => []
+                .Some(dfields) => [heap_own_raw(mut h, move .Record(dfields))]
+            }
+            heap_own_raw(mut h, move .Enum { variant: tag, fields })
+        } else if tape_wire_is(f.name, .ZerosOnly) {
+            .Bool(t.zeros_only)
+        } else if tape_wire_is(f.name, .BiasEdges) {
+            .Bool(t.bias_edges)
+        } else if tape_wire_is(f.name, .Tracing) {
+            .Bool(t.tracing)
+        } else {
+            let .Some(dv) = tape_default_val(m, f.ty, 0, mut rem, mut memo, mut h) else { return .None }
+            dv
+        }
+        out.push(v)
+    }
+    .Some((heap_own_raw(mut h, move .Record(out)), rng_id))
+}

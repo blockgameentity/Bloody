@@ -1,0 +1,748 @@
+/// `bsed`'s bytecode virtual machine: the GNU `sed 4.9` cycle (address ranges, pattern and hold
+/// spaces, the chomped-record output model, the append queue) over a `Program` from `parser.blood`.
+///
+/// One staging buffer (`VmState.out`) collects stdout bytes, so `run_vm` (an `OutWriter`) and
+/// `run_vm_bytes` (a `Bytes`) run the identical cycle loop and differ only in where a flush lands.
+/// `Program` and `CliConfig` are read-only, so every step borrows them instead of owning them.
+namespace bsed
+
+/// Staged stdout bytes are handed to the driver's sink once they reach this many bytes.
+pub const VM_FLUSH_MARK: u64 = 262144u64;
+
+/// Minimum dead prefix required before `vm_buf_compact_half` shifts a buffer's tail back to 0.
+priv const VM_COMPACT_MIN: u64 = 4096u64;
+
+/// One thing queued by `a`, `r` or `R`, written at the next read (or by `q`) in command order.
+@derive(Copy)
+priv enum AppendItem {
+    Text { text_id: TextId },
+    ReadFile { path_id: ReadFileId },
+    ReadLine { rfile_id: ReadLineFileId },
+}
+
+/// How one cycle ended: keep going, or stop with `q`/`Q`'s status.
+@derive(Copy)
+priv enum VmCycle {
+    Continue,
+    Finished,
+    Quit { code: u8 },
+}
+
+/// How a run of cycles ended (EOF/broken pipe, or explicit `q`/`Q`).
+@derive(Copy)
+priv enum VmRunStatus {
+    Finished,
+    Quit { code: u8 },
+}
+
+/// The `sed` machine. `ps` is the pattern space and `hs` the hold space, each remembering whether
+/// its record lacked its trailing separator (`ps_chomped`, `hs_chomped`); `pending_sep` is the
+/// separator a chomped record owes the next output, exactly like GNU's `missing_newline`.
+/// The logical pattern space is always `ps[ps_start..ps.len()]` (`D` advances `ps_start` and
+/// compacts lazily, so draining a multi-line pattern space stays O(1) amortized) and the logical
+/// hold space is always `hs[hs_start..hs.len()]` (`G;h` folds into room left in front of it, so
+/// a stack-growing script prepends instead of copying the whole hold space). `x` swaps both
+/// buffers and cursors in O(1).
+priv struct VmState {
+    priv sep: u8,
+    priv separate: bool,
+    priv posix: bool,
+    /// `-n`, `--quiet` or a `#n` script becomes the default of not printing the pattern space.
+    priv quiet: bool,
+    /// `-u` / `--unbuffered`: flush staged output after every cycle and before blocking reads.
+    priv unbuffered: bool,
+    /// Latched once stdout reports `BrokenPipe` so reads and cycle flushes stop cleanly.
+    priv broken_pipe: bool,
+    /// True when the primary output stream is stdout rather than an `-i` temporary file, so
+    /// `w /dev/stdout` and `W /dev/stdout` stage into `out` in exact execution order.
+    priv out_is_stdout: bool,
+    priv reader: LineReader,
+    priv re_scratch: RegexScratch,
+    priv ps: std.bytes.Bytes,
+    /// Where the logical pattern space starts inside `ps` (always `<= ps.len()`).
+    priv ps_start: u64,
+    priv hs: std.bytes.Bytes,
+    /// Where the logical hold space starts inside `hs` (always `<= hs.len()`): the fold leaves
+    /// headroom in front so a prepend copies only the new record.
+    priv hs_start: u64,
+    priv hs_chomped: bool,
+    /// Reusable scratch: `N`'s next record, `s///`'s result, `l`'s text, `r`'s file bytes.
+    priv scratch: std.bytes.Bytes,
+    /// Staged stdout bytes.
+    priv out: std.bytes.Bytes,
+    priv range_states: Vec<RangeState>,
+    priv append_queue: Vec<AppendItem>,
+    /// Per `w` file: a chomped record was written, so the next write owes a separator.
+    priv wpend: Vec<bool>,
+    /// Per `R` file: its text, the read cursor and whether it has been loaded yet.
+    priv rbufs: Vec<std.bytes.Bytes>,
+    priv rpos: Vec<u64>,
+    priv rloaded: Vec<bool>,
+    /// The regex `//` reuses: the last non-empty regex any address or `s///` evaluated.
+    priv last_regex: Option<RegexId>,
+    /// Per `prog.regexes` slot: true once compiled for or already reused by `s///`, mirroring GNU
+    /// sed 4.9's `REG_NOSUB` on address regexes (which checks `max_group` once on first `s//.../`
+    /// reuse, and only outside `--posix`).
+    priv regex_has_sub: Vec<bool>,
+    priv subst_flag: bool,
+    priv line_num: u64,
+    priv ps_chomped: bool,
+    priv pending_sep: bool,
+    priv cur_name: std.bytes.Bytes,
+    /// Current input file index once at least one record has been read, or `None` before the first.
+    priv cur_file_idx: Option<u64>,
+}
+
+// ============================================================================
+// Output primitives: GNU's `output_line` and `output_missing_newline`
+// ============================================================================
+
+/// Writes the separator a chomped record owes, if any.
+@inline
+priv fn vm_emit_sep_if_pending(mut out: std.bytes.Bytes, sep: u8, mut pending: bool) {
+    if pending {
+        out.push_byte(sep)
+        pending = false
+    }
+}
+
+/// GNU's `output_line`: settle any owed separator, write `data`, then either the record's
+/// separator (`add_sep`) or a debt the next output pays.
+priv fn vm_emit_line(mut out: std.bytes.Bytes, data: [u8], sep: u8, add_sep: bool, mut pending: bool) {
+    vm_emit_sep_if_pending(mut out, sep, mut pending)
+    if data.len > 0u64 { out.push_bytes(data) }
+    if add_sep {
+        out.push_byte(sep)
+    } else {
+        pending = true
+    }
+}
+
+/// Writes insert or change text followed by the record separator.
+priv fn vm_emit_text(mut out: std.bytes.Bytes, text: [u8], sep: u8, mut pending: bool) {
+    vm_emit_sep_if_pending(mut out, sep, mut pending)
+    out.push_bytes(text)
+    out.push_byte(sep)
+}
+
+/// Writes the pattern space, honouring its chomped flag.
+priv fn vm_emit_ps(mut st: VmState) {
+    vm_emit_line(mut st.out, vm_ps_view(st.ps, st.ps_start), st.sep, !st.ps_chomped, mut st.pending_sep)
+}
+
+/// Writes the first line of the pattern space, honouring its chomped flag when single-line.
+priv fn vm_emit_first_line(mut st: VmState) {
+    let start: u64 = st.ps_start
+    let total: u64 = st.ps.len()
+    let at: u64 = std.bytes.find_byte(st.ps.view_of(), start, total, st.sep)
+    if at < total {
+        vm_emit_line(mut st.out, st.ps.view_range(start, at), st.sep, true, mut st.pending_sep)
+    } else {
+        vm_emit_line(mut st.out, st.ps.view_range(start, total), st.sep, !st.ps_chomped, mut st.pending_sep)
+    }
+}
+
+// ============================================================================
+// Pattern and hold space
+// ============================================================================
+
+/// Logical bytes `ps[start..ps.len()]` of the pattern space, taking the buffer and cursor directly
+/// so callers can hold mutable borrows on sibling `VmState` fields (`out`, `hs`, `scratch`).
+@inline
+priv fn vm_ps_view(ps: std.bytes.Bytes, start: u64) -> [u8] {
+    ps.view_range(start, ps.len())
+}
+
+/// Empties the pattern space and resets its logical start cursor to 0.
+@inline
+priv fn vm_ps_clear(mut st: VmState) {
+    st.ps.clear()
+    st.ps_start = 0u64
+}
+
+/// Shifts a cursor-backed buffer's tail back to byte 0 once at least `VM_COMPACT_MIN` bytes and at
+/// least half of the buffer are dead prefix, keeping repeated advances O(1) amortized.
+@inline
+priv fn vm_buf_compact_half(mut buf: std.bytes.Bytes, mut start: u64) {
+    let total: u64 = buf.len()
+    if start >= VM_COMPACT_MIN && start >= total - start {
+        buf.consume(start)
+        start = 0u64
+    }
+}
+
+/// Replaces the whole hold space (`h`), dropping any prepend headroom.
+priv fn vm_hs_set(mut hs: std.bytes.Bytes, data: [u8]) {
+    hs.clear()
+    hs.push_bytes(data)
+}
+
+/// Appends `sep` and then `data` to the hold space (`H`).
+priv fn vm_hs_append(mut hs: std.bytes.Bytes, sep: u8, data: [u8]) {
+    hs.push_byte(sep)
+    hs.push_bytes(data)
+}
+
+/// Puts `data` and then `sep` in front of the logical hold space `hs[start..]`, answering the new
+/// logical start. A buffer that already has `data.len + 1` bytes of headroom copies only `data`
+/// (O(data.len), never the whole hold space); one that does not grows its headroom geometrically
+/// first, so a fold that runs on every line stays O(total bytes) instead of O(lines * total).
+priv fn vm_hs_prepend(mut hs: std.bytes.Bytes, start: u64, data: [u8], sep: u8) -> u64 {
+    let need: u64 = data.len + 1u64
+    if start >= need {
+        let new_start: u64 = start - need
+        hs.copy_from_slice(new_start, data, 0u64, data.len)
+        hs.set(new_start + data.len, sep)
+        return new_start
+    }
+    let cur_len: u64 = hs.len() - start
+    let extra: u64 = if cur_len > need { cur_len } else { need }
+    let headroom: u64 = if extra < 4096u64 { 4096u64 } else { extra }
+    let total: u64 = headroom + need + cur_len
+    let fresh: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+    fresh.copy_from_slice(headroom, data, 0u64, data.len)
+    fresh.set(headroom + data.len, sep)
+    fresh.copy_from_slice(headroom + need, hs.view_range(start, hs.len()), 0u64, cur_len)
+    hs = move fresh
+    headroom
+}
+
+// ============================================================================
+// `l`
+// ============================================================================
+
+/// The `l` display of byte `b` in `dst[0..4]`: printable ASCII as itself (with `\` doubled), the
+/// named escapes, and everything else as three octal digits. Returns how many bytes it wrote.
+priv fn vm_list_form(b: u8, mut dst: [u8]) -> u64 {
+    if b >= ' ' && b <= '~' {
+        dst[0] = b
+        if b == '\\' {
+            dst[1] = '\\'
+            return 2u64
+        }
+        return 1u64
+    }
+    dst[0] = '\\'
+    if b == 7u8 {
+        dst[1] = 'a'
+        return 2u64
+    }
+    if b == 8u8 {
+        dst[1] = 'b'
+        return 2u64
+    }
+    if b == 12u8 {
+        dst[1] = 'f'
+        return 2u64
+    }
+    if b == 10u8 {
+        dst[1] = 'n'
+        return 2u64
+    }
+    if b == 13u8 {
+        dst[1] = 'r'
+        return 2u64
+    }
+    if b == 9u8 {
+        dst[1] = 't'
+        return 2u64
+    }
+    if b == 11u8 {
+        dst[1] = 'v'
+        return 2u64
+    }
+    dst[1] = '0' + b / 64u8
+    dst[2] = '0' + (b / 8u8) % 8u8
+    dst[3] = '0' + b % 8u8
+    4u64
+}
+
+/// `l`: escaped, `$`-terminated pattern space, wrapped with a trailing `\` every `width` columns
+/// (splitting an escape when the column limit falls inside one), exactly as GNU sed does.
+priv fn vm_do_list(mut st: VmState, width: u64) {
+    vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+    let total: u64 = st.ps.len()
+    let col: u64 = 0u64
+    let form: [u8; 4] = [0u8; 4]
+    for i in st.ps_start..total {
+        let b: u8 = st.ps.byte(i)
+        let olen: u64 = vm_list_form(b, mut form)
+        if width > 0u64 && col + olen >= width {
+            st.out.push_byte('\\')
+            st.out.push_byte(st.sep)
+            col = 0u64
+        }
+        st.out.push_bytes(form[0u64..olen])
+        col += olen
+    }
+    st.out.push_byte('$')
+    st.out.push_byte(st.sep)
+}
+
+// ============================================================================
+// The cycle
+// ============================================================================
+
+/// Runs the program over the pattern space once, from `pc = 0`, and reports whether the run ends.
+priv fn vm_exec_cycle(prog: Program, mut st: VmState, mut out: OutWriter, mut wfiles: WriteFileTable) -> VmCycle needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let code_len: u64 = prog.instrs.len()
+    let pc: u64 = 0u64
+    let autoprint: bool = true
+    let quitting: bool = false
+    let quit_code: u8 = 0u8
+    while pc < code_len {
+        let cur_pc: u64 = pc
+        let inst: Instr = prog.instrs[pc]
+        pc += 1u64
+        let op: Op = inst.op
+        let mk: MatchKind = vm_eval_addr(prog, mut st, mut out, inst.addr)?
+        if st.broken_pipe { return .Finished }
+        if mk is .No {
+            // A failed address skips the command. A '{' is the one command that acts on failure:
+            // it jumps past its block. The range state was already advanced by address evaluation.
+            if op is .JumpIfNo { target } { pc = target.to_u64() }
+            continue
+        }
+        match op {
+            // Unreachable: a '{' whose address matched falls through into its block.
+            .JumpIfNo { .. } => (),
+            .Subst { subst_id } => {
+                let sid: u64 = subst_id.raw.to_u64()
+                let re_idx: u64 = vm_resolve_regex(mut st, prog.substs[sid].re)?
+                if !st.regex_has_sub[re_idx] {
+                    st.regex_has_sub[re_idx] = true
+                    if !st.posix && prog.regexes[re_idx].num_groups < prog.substs[sid].max_group {
+                        fail make_error("invalid reference on `s' command's RHS")
+                    }
+                }
+                st.scratch.clear()
+                let hit: bool = apply_subst_on_slice(prog.substs[sid], prog.regexes[re_idx], re_idx, vm_ps_view(st.ps, st.ps_start), mut st.re_scratch, mut st.scratch)?
+                if hit {
+                    vm_swap_scratch_into_ps(mut st)
+                    st.subst_flag = true
+                    if prog.substs[sid].print { vm_emit_ps(mut st) }
+                    if prog.substs[sid].write_file is .Some(wf) {
+                        vm_write_ps_file(mut st, mut wfiles, wf)?
+                    }
+                }
+            },
+            .Translit { lut_id } => {
+                let lid: u64 = lut_id.raw.to_u64()
+                let total: u64 = st.ps.len()
+                for i in st.ps_start..total {
+                    let b: u8 = st.ps.byte(i)
+                    let mapped: u8 = prog.luts[lid][b.to_u64()]
+                    st.ps.set(i, mapped)
+                }
+            },
+            .Delete => {
+                vm_ps_clear(mut st)
+                autoprint = false
+                break
+            },
+            .DeleteFirstLine => {
+                let total: u64 = st.ps.len()
+                let at: u64 = std.bytes.find_byte(st.ps.view_of(), st.ps_start, total, st.sep)
+                if at < total {
+                    st.ps_start = at + 1u64
+                    vm_buf_compact_half(mut st.ps, mut st.ps_start)
+                    pc = 0u64
+                    if !vm_flush_if_due(mut st, mut out)? { return VmCycle.Finished }
+                } else {
+                    vm_ps_clear(mut st)
+                    autoprint = false
+                    break
+                }
+            },
+            .Print => { vm_emit_ps(mut st) },
+            .PrintFirstLine => { vm_emit_first_line(mut st) },
+            .Next => {
+                if !st.quiet { vm_emit_ps(mut st) }
+                if st.separate {
+                    let last: bool = vm_is_last_line(mut st, mut out)?
+                    if st.broken_pipe { return .Finished }
+                    if last {
+                        autoprint = false
+                        break
+                    }
+                }
+                if !vm_read_cycle_line(prog, mut st, mut out)? {
+                    autoprint = false
+                    break
+                }
+            },
+            .NextAppend => {
+                if st.separate {
+                    let last: bool = vm_is_last_line(mut st, mut out)?
+                    if st.broken_pipe { return .Finished }
+                    if last {
+                        if !st.posix && !st.quiet { vm_emit_ps(mut st) }
+                        vm_flush_appends(prog, mut st)
+                        autoprint = false
+                        break
+                    }
+                }
+                let res: LineReadResult = vm_read_record_raw(mut st, mut out)?
+                if st.broken_pipe {
+                    autoprint = false
+                    break
+                }
+                if !res.has_line {
+                    if !st.posix && !st.quiet { vm_emit_ps(mut st) }
+                    vm_flush_appends(prog, mut st)
+                    autoprint = false
+                    break
+                }
+                vm_flush_appends(prog, mut st)
+                vm_apply_read_meta(mut st, res)
+                vm_buf_compact_half(mut st.ps, mut st.ps_start)
+                st.ps.push_byte(st.sep)
+                st.ps.push_bytes(st.scratch.view_of())
+            },
+            .HoldCopy => {
+                vm_hs_set(mut st.hs, vm_ps_view(st.ps, st.ps_start))
+                st.hs_start = 0u64
+                st.hs_chomped = st.ps_chomped
+            },
+            .HoldAppend => {
+                vm_buf_compact_half(mut st.hs, mut st.hs_start)
+                vm_hs_append(mut st.hs, st.sep, vm_ps_view(st.ps, st.ps_start))
+                st.hs_chomped = st.ps_chomped
+            },
+            .GetCopy => {
+                vm_ps_clear(mut st)
+                st.ps.push_bytes(st.hs.view_range(st.hs_start, st.hs.len()))
+                st.ps_chomped = st.hs_chomped
+            },
+            .GetAppend => {
+                // GNU's `G;h;d` on a stack script copies the whole growing hold space twice per
+                // line. When unaddressed `h` and a fold-eligible `d` follow this `G` and the `d`
+                // address already holds (the usual `$!d`), the three commands are one prepend (see
+                // `vm_addr_is_pure` for why probing `$` early is safe): the hold space
+                // becomes `ps + sep + hs`, the pattern space is discarded, and nothing is
+                // autoprinted — bit-for-bit what the three steps build, in O(ps.len) per line.
+                let folded: bool = false
+                if pc + 1u64 < code_len {
+                    let h: Instr = prog.instrs[pc]
+                    let del: Instr = prog.instrs[pc + 1u64]
+                    if (h.op is .HoldCopy) && h.addr.is_unaddressed() && (del.op is .Delete) && vm_addr_is_pure(del.addr) {
+                        let dmk: MatchKind = vm_eval_addr(prog, mut st, mut out, del.addr)?
+                        if st.broken_pipe { return .Finished }
+                        if !(dmk is .No) {
+                            let new_start: u64 = vm_hs_prepend(mut st.hs, st.hs_start, vm_ps_view(st.ps, st.ps_start), st.sep)
+                            st.hs_start = new_start
+                            vm_ps_clear(mut st)
+                            autoprint = false
+                            folded = true
+                        }
+                    }
+                }
+                if folded { break }
+                vm_buf_compact_half(mut st.ps, mut st.ps_start)
+                st.ps.push_byte(st.sep)
+                st.ps.push_bytes(st.hs.view_range(st.hs_start, st.hs.len()))
+                st.ps_chomped = st.hs_chomped
+            },
+            .Exchange => {
+                // Both spaces carry their own start cursor, so `x` swaps buffers and cursors in
+                // O(1) without shifting any dead prefix or folded-in prepend headroom.
+                let keep: std.bytes.Bytes = move st.ps
+                st.ps = move st.hs
+                st.hs = move keep
+                let keep_start: u64 = st.ps_start
+                st.ps_start = st.hs_start
+                st.hs_start = keep_start
+                let was: bool = st.ps_chomped
+                st.ps_chomped = st.hs_chomped
+                st.hs_chomped = was
+            },
+            .LineNum => {
+                vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+                st.out.push_u64(st.line_num)
+                st.out.push_byte(st.sep)
+            },
+            .List { width } => { vm_do_list(mut st, width) },
+            .Append { text } => {
+                if text is .Some(text_id) {
+                    st.append_queue.push(AppendItem.Text { text_id })
+                }
+            },
+            .Insert { text } => {
+                if text is .Some(text_id) {
+                    vm_emit_text(mut st.out, prog.texts[text_id.raw.to_u64()].view_of(), st.sep, mut st.pending_sep)
+                }
+            },
+            .Change { text } => {
+                if mk is .End {
+                    if text is .Some(text_id) {
+                        vm_emit_text(mut st.out, prog.texts[text_id.raw.to_u64()].view_of(), st.sep, mut st.pending_sep)
+                    }
+                }
+                vm_ps_clear(mut st)
+                autoprint = false
+                break
+            },
+            .Quit { code } => {
+                if !st.quiet { vm_emit_ps(mut st) }
+                vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+                vm_flush_appends(prog, mut st)
+                quit_code = code
+                quitting = true
+                autoprint = false
+                break
+            },
+            .QuitSilent { code } => {
+                quit_code = code
+                quitting = true
+                autoprint = false
+                break
+            },
+            .ReadFile { path_id } => {
+                st.append_queue.push(AppendItem.ReadFile { path_id })
+            },
+            .ReadLine { rfile_id } => {
+                vm_ensure_rfile(prog, mut st, rfile_id)
+                st.append_queue.push(AppendItem.ReadLine { rfile_id })
+            },
+            .WriteFile { wfile_id } => { vm_write_ps_file(mut st, mut wfiles, wfile_id)? },
+            .WriteFirstLine { wfile_id } => { vm_write_first_file(mut st, mut wfiles, wfile_id)? },
+            .Branch { target } => {
+                if !vm_take_branch(target, cur_pc, mut pc, mut st, mut out)? { return VmCycle.Finished }
+            },
+            .TestBranch { target } => {
+                if st.subst_flag {
+                    st.subst_flag = false
+                    if !vm_take_branch(target, cur_pc, mut pc, mut st, mut out)? { return VmCycle.Finished }
+                }
+            },
+            .TestFailBranch { target } => {
+                let was: bool = st.subst_flag
+                st.subst_flag = false
+                if !was {
+                    if !vm_take_branch(target, cur_pc, mut pc, mut st, mut out)? { return VmCycle.Finished }
+                }
+            },
+            .FileName => {
+                vm_emit_sep_if_pending(mut st.out, st.sep, mut st.pending_sep)
+                st.out.push_bytes(st.cur_name.view_of())
+                st.out.push_byte(st.sep)
+            },
+            .ClearPS => { vm_ps_clear(mut st) },
+            .Nop => (),
+        }
+    }
+    if quitting { return VmCycle.Quit { code: quit_code } }
+    if autoprint && !st.quiet { vm_emit_ps(mut st) }
+    if !st.broken_pipe { vm_flush_appends(prog, mut st) }
+    VmCycle.Continue
+}
+
+/// One cycle: read a record, then run the program over it.
+priv fn vm_step(prog: Program, mut st: VmState, mut out: OutWriter, mut wfiles: WriteFileTable) -> VmCycle needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    if !vm_read_cycle_line(prog, mut st, mut out)? { return VmCycle.Finished }
+    vm_exec_cycle(prog, mut st, mut out, mut wfiles)?
+}
+
+/// Runs cycles until the run ends or stdout's pipe closes, flushing staged bytes per cycle under
+/// `-u` and whenever `st.out` reaches `VM_FLUSH_MARK`.
+priv fn vm_run_chunk(prog: Program, mut st: VmState, mut out: OutWriter, mut wfiles: WriteFileTable) -> VmRunStatus needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    loop {
+        let cycle: VmCycle = vm_step(prog, mut st, mut out, mut wfiles)?
+        match cycle {
+            .Continue => (),
+            .Finished => return VmRunStatus.Finished,
+            .Quit { code } => return VmRunStatus.Quit { code },
+        }
+        if !vm_flush_if_due(mut st, mut out)? { return VmRunStatus.Finished }
+    }
+}
+
+// ============================================================================
+// Drivers
+// ============================================================================
+
+/// State preserved across separate `-i` input files: pending `w` separators, the last
+/// evaluated regex for `//`, and which `prog.regexes` slots are already subexpression-ready.
+/// Mirrors GNU sed 4.9, which keeps regex and `w` state across `-i` files while constructing a
+/// fresh per-file state for hold space, pattern space, line numbers, ranges, `t`, and queues.
+priv struct VmSharedState {
+    priv wpend: Vec<bool>,
+    priv last_regex: Option<RegexId>,
+    priv regex_has_sub: Vec<bool>,
+}
+
+/// Initializes shared cross-file VM state for `prog`.
+priv fn vm_shared_new(prog: Program) -> VmSharedState {
+    let regex_has_sub: Vec<bool> = Vec.filled(prog.regexes.len(), false)
+    for i in 0..prog.substs.len() {
+        if prog.substs[i].re is .Some(id) {
+            let idx: u64 = id.raw.to_u64()
+            if idx < regex_has_sub.len() { regex_has_sub[idx] = true }
+        }
+    }
+    VmSharedState {
+        wpend: Vec.filled(prog.write_files.len(), false),
+        last_regex: .None,
+        regex_has_sub: move regex_has_sub,
+    }
+}
+
+/// Builds the machine: sizes the range and per-file tables from the program and takes `reader`
+/// and `shared` over. Callers own the shared [[WriteFileTable]] and [[VmSharedState]] so `-i`
+/// keeps `w` files and regex state across input files while resetting all per-file VM state.
+priv fn VmState.new(prog: Program, cfg: CliConfig, move reader: LineReader, out_is_stdout: bool, move shared: VmSharedState) -> VmState {
+    let sep: u8 = sep_byte(cfg.sep)
+    let re_scratch: RegexScratch = RegexScratch.for_program(prog)
+
+    let nr: u64 = prog.read_line_files.len()
+    let rbufs: Vec<std.bytes.Bytes> = Vec.with_capacity(nr)
+    let rpos: Vec<u64> = Vec.filled(nr, 0u64)
+    let rloaded: Vec<bool> = Vec.filled(nr, false)
+    for _i in 0..nr {
+        rbufs.push(std.bytes.Bytes.new())
+    }
+
+    let nslots: u64 = prog.num_range_slots.to_u64()
+    let range_states: Vec<RangeState> = Vec.filled(nslots, RangeState {})
+    let VmSharedState { wpend, last_regex, regex_has_sub } = move shared
+
+    VmState {
+        sep,
+        separate: cfg.mode is .Separate,
+        posix: cfg.posix,
+        quiet: prog.quiet || cfg.quiet,
+        unbuffered: cfg.buffering is .Unbuffered,
+        broken_pipe: false,
+        out_is_stdout,
+        reader: move reader,
+        re_scratch: move re_scratch,
+        ps: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+        ps_start: 0u64,
+        hs: std.bytes.Bytes.new(),
+        hs_start: 0u64,
+        hs_chomped: false,
+        scratch: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+        range_states: move range_states,
+        append_queue: [],
+        wpend: move wpend,
+        rbufs: move rbufs,
+        rpos: move rpos,
+        rloaded: move rloaded,
+        last_regex,
+        regex_has_sub: move regex_has_sub,
+        subst_flag: false,
+        line_num: 0u64,
+        ps_chomped: false,
+        pending_sep: false,
+        cur_name: std.bytes.Bytes.new(),
+        cur_file_idx: .None,
+    }
+}
+
+/// Closes `st`'s input reader, returning `(had_error, shared)` so callers can carry pending `w`
+/// separators and regex state across `-i` input files (and restore `shared` on error exits too).
+priv fn vm_finish(move st: VmState) -> (bool, VmSharedState) needs { std.sys.Fs } {
+    let had_io_error: bool = st.reader.had_error
+    let VmState { reader, wpend, last_regex, regex_has_sub, .. } = move st
+    reader.close()
+    (had_io_error, VmSharedState { wpend: move wpend, last_regex, regex_has_sub: move regex_has_sub })
+}
+
+/// Runs `prog` over `files` (standard input when empty) into `out`, writing `w`/`W`/`s///w`
+/// commands to the caller-owned `wfiles` table and restoring `shared` on every exit.
+priv fn run_vm_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter, mut wfiles: WriteFileTable, mut shared: VmSharedState) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let reader: LineReader = LineReader.new(files, cfg.sep, cfg.mode)
+    let cur_shared: VmSharedState = std.mem.replace(mut shared, VmSharedState { wpend: [], last_regex: .None, regex_has_sub: [] })
+    let st: VmState = VmState.new(prog, cfg, move reader, out.is_stdout(), move cur_shared)
+    let loop_res: Result<(u8, bool, WriteStatus), SedError> = try {
+        let (exit_code, did_quit): (u8, bool) = match vm_run_chunk(prog, mut st, mut out, mut wfiles)? {
+            .Finished => (0u8, false),
+            .Quit { code } => (code, true),
+        }
+        let tail: WriteStatus = out.write_bytes(st.out.view_of())?
+        st.out.clear()
+        let flushed: WriteStatus = out.flush()?
+        let status: WriteStatus = if st.broken_pipe || (tail is .BrokenPipe) || (flushed is .BrokenPipe) {
+            WriteStatus.BrokenPipe
+        } else {
+            WriteStatus.Ok
+        };
+        .Ok((exit_code, did_quit, status))
+    } catch {
+        e => .Err(e),
+    }
+    match loop_res {
+        .Err(err) => {
+            let (_, next_shared) = vm_finish(move st)
+            shared = move next_shared
+            fail err
+        },
+        .Ok((exit_code, did_quit, tail)) => {
+            let (had_io_error, next_shared) = vm_finish(move st)
+            shared = move next_shared
+            if tail is .BrokenPipe { return StreamResult { code: 0u8, had_io_error, quit: did_quit } }
+            let code: u8 = if exit_code == 0u8 && had_io_error { 2u8 } else { exit_code }
+            StreamResult { code, had_io_error, quit: did_quit }
+        },
+    }
+}
+
+/// Runs `prog` over `files` (standard input when empty) into `out`, opening and closing every `w`
+/// file once for the whole stream.
+priv fn run_vm(prog: Program, cfg: CliConfig, files: [str], mut out: OutWriter) -> StreamResult needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let wfiles: WriteFileTable = WriteFileTable.open_all(prog.write_files.view_of(), cfg.buffering)?
+    let shared: VmSharedState = vm_shared_new(prog)
+    let res: Result<StreamResult, SedError> = try {
+        .Ok(run_vm_with(prog, cfg, files, mut out, mut wfiles, mut shared)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Err(err) => {
+            wfiles.close_quiet()
+            fail err
+        },
+        .Ok(sr) => {
+            wfiles.flush_and_close()?
+            sr
+        },
+    }
+}
+
+/// Runs `prog` over one in-memory stream, appending the output to `out_bytes` (for tests).
+priv fn run_vm_bytes(prog: Program, cfg: CliConfig, input: [u8], mut out_bytes: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    provide { NullSedHost } {
+        let wfiles: WriteFileTable = WriteFileTable.open_all(prog.write_files.view_of(), cfg.buffering)?
+        let shared: VmSharedState = vm_shared_new(prog)
+        let out: OutWriter = out_writer_buffer()
+        let reader: LineReader = line_reader_from_bytes(input, cfg.sep)
+        let st: VmState = VmState.new(prog, cfg, move reader, true, move shared)
+        let loop_res: Result<u8, SedError> = try {
+            let exit_code: u8 = match vm_run_chunk(prog, mut st, mut out, mut wfiles)? {
+                .Finished => 0u8,
+                .Quit { code } => code,
+            }
+            let _ = out.write_bytes(st.out.view_of())?
+            st.out.clear();
+            .Ok(exit_code)
+        } catch {
+            e => .Err(e),
+        }
+        match loop_res {
+            .Err(err) => {
+                let _ = vm_finish(move st)
+                out.close_quiet()
+                wfiles.close_quiet()
+                fail err
+            },
+            .Ok(exit_code) => {
+                out_writer_drain_into(mut out, mut out_bytes)
+                out.close_quiet()
+                let _ = vm_finish(move st)
+                wfiles.flush_and_close()?
+                exit_code
+            },
+        }
+    }
+}

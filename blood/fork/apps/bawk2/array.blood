@@ -1,0 +1,1054 @@
+/// Layer 4 dependencies (`std`, `defs`, `value`).
+/// Paged SoA associative array keyed by `std.crypto.SipKey` (SipHash-1-3).
+///
+/// Layout and ownership invariants:
+/// - `ArrKey` is 16 bytes (4 per 64-byte cache line) pointing at immutable raw key bytes
+///   packed into 1 MiB bump-allocated `key_chunks` (zero per-key heap allocations).
+/// - Entries live in exact 65,536-entry pages (`key_pages`, `payload_pages`, `tag_pages`),
+///   paying 25 bytes/entry for numeric arrays without vector-doubling copies.
+/// - `str_id_pages` is allocated lazily on the first non-`STR_EMPTY` string/`Strnum` value
+///   and holds `StrId` handles belonging strictly to `Vm.str_pool` (no private string pool).
+///   Every write, delete, and clear passes through `replace_slot` / `drop_slot`.
+/// - The open-addressed table pairs power-of-two `slots` (`0` = empty, `0xffff_ffff` = tomb,
+///   else `entry_idx + 1`) with a 1-byte-per-slot `ctrl` array of 7-bit `h2` hash tags
+///   (`0x80..=0xff`) so linear probing stays inside a cache line before touching `slots`.
+/// - While `active_iters > 0`, entry indices are strictly append-only: `delete_key` marks
+///   `ARR_TAG_DEAD` and never compacts or calls `clear()` (even on the final live element).
+///   Reinsertions receive fresh indices `>= limit` and are skipped by open iterators.
+///   Deferred compaction or `clear()` runs once `active_iters` drops back to `0`.
+namespace bawk2;
+
+pub const ARR_TAG_DEAD: u8 = 0u8;
+pub const ARR_TAG_UNINIT: u8 = 1u8;
+pub const ARR_TAG_INT: u8 = 2u8;
+pub const ARR_TAG_FLOAT: u8 = 3u8;
+pub const ARR_TAG_STR: u8 = 4u8;
+pub const ARR_TAG_STRNUM: u8 = 5u8;
+
+pub const ARR_PAGE_SHIFT: u64 = 16;
+pub const ARR_PAGE_SIZE: u64 = 65_536;
+pub const ARR_SLOT_EMPTY: u32 = 0u32;
+pub const ARR_SLOT_TOMB: u32 = 0xffff_ffffu32;
+
+priv const ARR_PAGE_MASK: u64 = 0xffffu64;
+priv const ARR_KEY_CHUNK_CAP: u64 = 1_048_576u64;
+priv const ARR_MIN_SLOTS: u64 = 16u64;
+priv const ARR_RETAIN_MAX_SLOTS: u64 = 65_536u64;
+priv const ARR_COMPACT_SLACK: u64 = 64u64;
+
+/// 1-byte `ctrl` slot tags paired 1:1 with `slots` (`0x80 | h7` = occupied).
+priv const CTRL_EMPTY: u8 = 0x00u8;
+priv const CTRL_TOMB: u8 = 0x01u8;
+priv const CTRL_FULL_BIT: u8 = 0x80u8;
+
+@derive(Copy, std.Eq)
+pub struct ArrKey {
+    pub hash_hi: u32,
+    pub chunk_id: u32,
+    pub chunk_off: u32,
+    pub key_len: u32,
+}
+
+pub struct AwkArray {
+    pub key_chunks: Vec<std.bytes.Bytes>,
+    pub key_pages: Vec<Vec<ArrKey>>,
+    pub payload_pages: Vec<Vec<u64>>,
+    pub tag_pages: Vec<Vec<u8>>,
+    pub str_id_pages: Vec<Vec<StrId>>,
+    pub slots: Vec<u32>,
+    pub entry_count: u64,
+    pub live_count: u64,
+    pub used_slots: u64,
+    pub active_iters: u32,
+    pub clear_epoch: u64,
+    pub split_keys: bool,
+    pub has_last: bool,
+    pub last_hash: u64,
+    pub last_idx: u64,
+    priv ctrl: Vec<u8> = [],
+    priv sip_cache: Option<std.crypto.SipKey> = .None,
+    priv last_slot_pos: u64 = 0,
+    priv has_last_slot: bool = false,
+    priv hash_lo_pages: Vec<Vec<u32>> = [],
+    priv last_key_len: u32 = 0u32,
+    priv last_key_b0: u8 = 0u8,
+    priv last_key_bm: u8 = 0u8,
+    priv last_key_bl: u8 = 0u8,
+}
+
+pub fn AwkArray.new() -> AwkArray {
+    AwkArray {
+        key_chunks: [], key_pages: [], payload_pages: [], tag_pages: [],
+        str_id_pages: [], slots: [], entry_count: 0, live_count: 0,
+        used_slots: 0, active_iters: 0u32, clear_epoch: 0, split_keys: false,
+        has_last: false, last_hash: 0, last_idx: 0, ctrl: [], sip_cache: .None,
+        last_slot_pos: 0, has_last_slot: false, hash_lo_pages: [],
+        last_key_len: 0u32, last_key_b0: 0u8, last_key_bm: 0u8, last_key_bl: 0u8,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key(key: [u8], sip: std.crypto.SipKey) -> u64 {
+    awk_hash_key(key, sip)
+}
+
+/// Parses a canonical decimal integer in `1..=limit` (no leading zeros, no signs/spaces)
+/// and returns its 0-based `split_keys` entry index.
+@inline
+@overflow(wrap)
+priv fn parse_canonical_split_idx(key: [u8], limit: u64) -> Option<u64> {
+    let n: u64 = key.len
+    if n == 0 || n > 19 { return .None }
+    let b0: u8 = key[0]
+    if b0 < '1' || b0 > '9' { return .None }
+    let v: u64 = (b0 - '0').to_u64()
+    let i: u64 = 1
+    while i < n {
+        let c: u8 = key[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    if v <= limit { .Some(v - 1) } else { .None }
+}
+
+@inline(always) @overflow(wrap)
+priv fn h2_tag(h: u64) -> u8 { CTRL_FULL_BIT | (h >> 57).to_u8() }
+
+@inline(always)
+priv fn key_slice_at(chunks: Vec<std.bytes.Bytes>, cid: u32, off: u32, len: u32) -> [u8] {
+    if len == 0u32 { return "" }
+    let lo: u64 = off.to_u64()
+    chunks[cid.to_u64()].view_range(lo, lo + len.to_u64())
+}
+
+@inline(always) @overflow(wrap)
+priv fn key_bytes_eq(chunks: Vec<std.bytes.Bytes>, ek: ArrKey, key: [u8]) -> bool {
+    let n: u64 = key.len
+    if ek.key_len.to_u64() != n { return false }
+    if n == 0 { return true }
+    let lo: u64 = ek.chunk_off.to_u64()
+    let chunk: [u8] = chunks[ek.chunk_id.to_u64()].view_of()
+    if n >= 8 && n <= 16 {
+        let tail: u64 = n - 8
+        return std.bytes.load_u64_le(chunk, lo) == std.bytes.load_u64_le(key, 0)
+            && std.bytes.load_u64_le(chunk, lo + tail) == std.bytes.load_u64_le(key, tail)
+    }
+    if n >= 4 && n < 8 {
+        let tail: u64 = n - 4
+        return std.bytes.load_u32_le(chunk, lo) == std.bytes.load_u32_le(key, 0)
+            && std.bytes.load_u32_le(chunk, lo + tail) == std.bytes.load_u32_le(key, tail)
+    }
+    if n <= 3 {
+        return chunk[lo] == key[0] && (n == 1 || (chunk[lo + n - 1] == key[n - 1] && (n == 2 || chunk[lo + 1] == key[1])))
+    }
+    std.bytes.eq(chunk[lo..(lo + n)], key)
+}
+
+@inline(always) @overflow(wrap)
+priv fn entry_matches(chunks: Vec<std.bytes.Bytes>, ek: ArrKey, h_hi: u32, key: [u8]) -> bool {
+    ek.hash_hi == h_hi && key_bytes_eq(chunks, ek, key)
+}
+
+/// Returns `true` iff live entry `idx` (`< entry_count`) has exact key bytes `key`.
+@inline(always) @overflow(wrap)
+pub fn AwkArray.key_eq_at(arr: AwkArray, idx: u64, key: [u8]) -> bool
+    requires idx < arr.entry_count
+{
+    let p: u64 = idx >> ARR_PAGE_SHIFT
+    let s: u64 = idx & ARR_PAGE_MASK
+    arr.tag_pages[p][s] != ARR_TAG_DEAD && key_bytes_eq(arr.key_chunks, arr.key_pages[p][s], key)
+}
+
+/// Smallest power-of-two capacity `>= ARR_MIN_SLOTS` keeping `(need + 1) * 4 < cap * 3`.
+@inline
+priv fn table_cap_for(need: u64) -> u64 {
+    let cap: u64 = ARR_MIN_SLOTS
+    let target: u64 = (need + 1) * 4
+    while cap * 3 <= target { cap = cap * 2 }
+    cap
+}
+
+/// Bump-allocates `key` into the trailing 1 MiB chunk (or a dedicated chunk if oversized).
+priv fn push_key_into_chunks(mut chunks: Vec<std.bytes.Bytes>, key: [u8]) -> (u32, u32, u32) {
+    if key.len == 0 { return (0u32, 0u32, 0u32) }
+    let klen: u32 = key.len.to_u32()
+    if chunks.len() == 0 && key.len <= ARR_KEY_CHUNK_CAP {
+        let init_cap: u64 = if key.len < 64 { 64 } else { key.len }
+        let first: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+        first.push_bytes(key)
+        chunks.push(move first)
+        return (0u32, 0u32, klen)
+    }
+    if chunks.len() > 0 {
+        let last_cid: u64 = chunks.len() - 1
+        let cur_len: u64 = chunks[last_cid].len()
+        if cur_len < ARR_KEY_CHUNK_CAP && key.len <= ARR_KEY_CHUNK_CAP - cur_len {
+            chunks[last_cid].push_bytes(key)
+            return (last_cid.to_u32(), cur_len.to_u32(), klen)
+        }
+    }
+    let cap: u64 = if key.len > ARR_KEY_CHUNK_CAP { key.len } else { ARR_KEY_CHUNK_CAP }
+    let next_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    next_chunk.push_bytes(key)
+    let new_cid: u32 = chunks.len().to_u32()
+    chunks.push(move next_chunk);
+    (new_cid, 0u32, klen)
+}
+
+/// Lazily creates `str_id_pages` matching `key_pages`, initialized with `STR_EMPTY`.
+priv fn AwkArray.ensure_str_id_pages(mut arr: AwkArray) {
+    while arr.str_id_pages.len() < arr.key_pages.len() {
+        let pid: u64 = arr.str_id_pages.len()
+        let plen: u64 = arr.key_pages[pid].len()
+        let cap: u64 = if pid == 0 && arr.key_pages.len() == 1 { plen } else { ARR_PAGE_SIZE }
+        let pg: Vec<StrId> = Vec.with_capacity(cap)
+        for _i in 0..plen { pg.push(STR_EMPTY) }
+        arr.str_id_pages.push(move pg)
+    }
+}
+
+/// Appends one entry across the paged SoA columns and returns its global `entry_idx`.
+priv fn AwkArray.push_raw_entry(mut arr: AwkArray, ek: ArrKey, h_lo: u32, payload: u64, tag: u8) -> u64 {
+    let idx: u64 = arr.entry_count
+    let p: u64 = idx >> ARR_PAGE_SHIFT
+    let has_strs: bool = arr.str_id_pages.len() > 0
+    if p >= arr.key_pages.len() {
+        let cap: u64 = if p == 0 { 0 } else { ARR_PAGE_SIZE }
+        arr.key_pages.push(Vec.with_capacity(cap))
+        arr.hash_lo_pages.push(Vec.with_capacity(cap))
+        arr.payload_pages.push(Vec.with_capacity(cap))
+        arr.tag_pages.push(Vec.with_capacity(cap))
+        if has_strs { arr.str_id_pages.push(Vec.with_capacity(cap)) }
+    }
+    arr.key_pages[p].push(ek)
+    arr.hash_lo_pages[p].push(h_lo)
+    arr.payload_pages[p].push(payload)
+    arr.tag_pages[p].push(tag)
+    if has_strs { arr.str_id_pages[p].push(STR_EMPTY) }
+    arr.entry_count = idx + 1
+    idx
+}
+
+@inline
+priv fn AwkArray.clear_str_id_at(mut arr: AwkArray, p: u64, s: u64) {
+    if p < arr.str_id_pages.len() { arr.str_id_pages[p][s] = STR_EMPTY }
+}
+
+@inline(always)
+priv fn AwkArray.store_num_at(mut arr: AwkArray, p: u64, s: u64, x: f64) -> f64 {
+    let nv: Val = Val.num(x)
+    arr.tag_pages[p][s] = if nv.is_int() { ARR_TAG_INT } else { ARR_TAG_FLOAT }
+    arr.payload_pages[p][s] = nv.payload
+    x
+}
+
+/// Reconstructs the `Val` stored at `(p, s)` without retaining its `StrId`.
+@inline(always)
+priv fn AwkArray.read_entry_val(arr: AwkArray, p: u64, s: u64) -> Val {
+    let t: u8 = arr.tag_pages[p][s]
+    if t == ARR_TAG_INT { return Val.int(arr.payload_pages[p][s].to_i64()) }
+    if t == ARR_TAG_FLOAT { return Val.float(std.f64.from_bits(arr.payload_pages[p][s])) }
+    if t == ARR_TAG_STR {
+        let sid: StrId = if p < arr.str_id_pages.len() { arr.str_id_pages[p][s] } else { STR_EMPTY }
+        return Val.str_val(sid)
+    }
+    if t == ARR_TAG_STRNUM {
+        let sid: StrId = if p < arr.str_id_pages.len() { arr.str_id_pages[p][s] } else { STR_EMPTY }
+        return Val.strnum(sid, std.f64.from_bits(arr.payload_pages[p][s]))
+    }
+    Val.uninit()
+}
+
+/// Stores an already-owned `new_val` at `(p, s)`, releasing any prior `StrId` via `replace_slot`.
+priv fn AwkArray.write_entry_val(mut arr: AwkArray, mut pool: StrPool, p: u64, s: u64, new_val: Val) {
+    let old_t: u8 = arr.tag_pages[p][s]
+    if old_t <= ARR_TAG_FLOAT && (new_val.is_int() || new_val.is_float()) {
+        arr.tag_pages[p][s] = if new_val.is_int() { ARR_TAG_INT } else { ARR_TAG_FLOAT }
+        arr.payload_pages[p][s] = new_val.payload
+        return
+    }
+    let slot: Val = arr.read_entry_val(p, s)
+    replace_slot(mut pool, mut slot, new_val)
+    if slot.is_int() {
+        arr.tag_pages[p][s] = ARR_TAG_INT
+        arr.payload_pages[p][s] = slot.payload
+        arr.clear_str_id_at(p, s)
+        return
+    }
+    if slot.is_float() {
+        arr.tag_pages[p][s] = ARR_TAG_FLOAT
+        arr.payload_pages[p][s] = slot.payload
+        arr.clear_str_id_at(p, s)
+        return
+    }
+    if slot.has_str_id() {
+        let sid: StrId = slot.str_id()
+        arr.tag_pages[p][s] = if slot.is_str() { ARR_TAG_STR } else { ARR_TAG_STRNUM }
+        arr.payload_pages[p][s] = if slot.is_str() { 0u64 } else { slot.payload }
+        if sid != STR_EMPTY {
+            arr.ensure_str_id_pages()
+            arr.str_id_pages[p][s] = sid
+        } else {
+            arr.clear_str_id_at(p, s)
+        }
+        return
+    }
+    // `Uninit` (or unpinned `RecSpan`, which callers must pin before calling `set`).
+    arr.tag_pages[p][s] = ARR_TAG_UNINIT
+    arr.payload_pages[p][s] = 0u64
+    arr.clear_str_id_at(p, s)
+}
+
+@inline(always)
+priv fn AwkArray.set_last_meta(mut arr: AwkArray, idx: u64, h: u64, has_slot: bool, spos: u64, key: [u8]) {
+    let n: u64 = key.len
+    arr.has_last = true
+    arr.last_idx = idx
+    arr.last_hash = h
+    arr.has_last_slot = has_slot
+    arr.last_slot_pos = spos
+    arr.last_key_len = n.to_u32()
+    if n > 0 {
+        arr.last_key_b0 = key[0]
+        arr.last_key_bm = key[n >> 1]
+        arr.last_key_bl = key[n - 1]
+    } else {
+        arr.last_key_b0 = 0u8
+        arr.last_key_bm = 0u8
+        arr.last_key_bl = 0u8
+    }
+}
+
+@inline(always)
+priv fn AwkArray.check_last_bytes_h(arr: AwkArray, key: [u8], pre_h: u64) -> Option<u64> {
+    let n: u64 = key.len
+    if !arr.has_last || arr.last_key_len.to_u64() != n { return .None }
+    if n > 0 && (arr.last_key_bl != key[n - 1] || arr.last_key_b0 != key[0] || arr.last_key_bm != key[n >> 1]) { return .None }
+    if pre_h != 0u64 && arr.last_hash != 0u64 && pre_h != arr.last_hash { return .None }
+    let li: u64 = arr.last_idx
+    if li < arr.entry_count {
+        let lp: u64 = li >> ARR_PAGE_SHIFT
+        let ls: u64 = li & ARR_PAGE_MASK
+        if arr.tag_pages[lp][ls] != ARR_TAG_DEAD {
+            let ek: ArrKey = arr.key_pages[lp][ls]
+            if ek.key_len.to_u64() == key.len {
+                if key.len == 0 { return .Some(li) }
+                let lo: u64 = ek.chunk_off.to_u64()
+                if std.bytes.eq(arr.key_chunks[ek.chunk_id.to_u64()].view_range(lo, lo + key.len), key) {
+                    return .Some(li)
+                }
+            }
+        }
+    }
+    .None
+}
+
+@inline
+pub fn AwkArray.set_last_idx(mut arr: AwkArray, idx: u64) {
+    arr.has_last = true
+    arr.last_idx = idx
+    arr.last_hash = 0u64
+    arr.has_last_slot = false
+    if idx < arr.entry_count {
+        let ek: ArrKey = arr.key_pages[idx >> ARR_PAGE_SHIFT][idx & ARR_PAGE_MASK]
+        arr.last_key_len = ek.key_len
+        arr.last_key_b0 = if ek.key_len > 0u32 { arr.key_chunks[ek.chunk_id.to_u64()].view_of()[ek.chunk_off.to_u64()] } else { 0u8 }
+    } else {
+        arr.last_key_len = 0u32
+        arr.last_key_b0 = 0u8
+    }
+}
+
+@inline
+priv fn AwkArray.should_compact(arr: AwkArray) -> bool {
+    arr.entry_count > arr.live_count * 2 + ARR_COMPACT_SLACK
+}
+
+/// Compacts live entries into dense pages and repacked 1 MiB key chunks.
+/// Caller MUST guarantee `active_iters == 0` and call `rebuild_table` immediately after.
+/// Live `StrId` ownership transfers directly with zero retain/release traffic.
+priv fn AwkArray.compact_entries(mut arr: AwkArray) {
+    let old_total: u64 = arr.entry_count
+    let has_strs: bool = arr.str_id_pages.len() > 0
+    let fresh: AwkArray = AwkArray.new()
+    for i in 0..old_total {
+        let p: u64 = i >> ARR_PAGE_SHIFT
+        let s: u64 = i & ARR_PAGE_MASK
+        let t: u8 = arr.tag_pages[p][s]
+        if t != ARR_TAG_DEAD {
+            let old_ek: ArrKey = arr.key_pages[p][s]
+            let (ncid, noff, nklen) = if old_ek.key_len == 0u32 {
+                (0u32, 0u32, 0u32)
+            } else {
+                let ks: [u8] = key_slice_at(arr.key_chunks, old_ek.chunk_id, old_ek.chunk_off, old_ek.key_len)
+                push_key_into_chunks(mut fresh.key_chunks, ks)
+            }
+            let new_ek: ArrKey = ArrKey { hash_hi: old_ek.hash_hi, chunk_id: ncid, chunk_off: noff, key_len: nklen }
+            let new_idx: u64 = fresh.push_raw_entry(new_ek, arr.hash_lo_pages[p][s], arr.payload_pages[p][s], t)
+            if has_strs && (t == ARR_TAG_STR || t == ARR_TAG_STRNUM) && p < arr.str_id_pages.len() {
+                let sid: StrId = arr.str_id_pages[p][s]
+                if sid != STR_EMPTY {
+                    fresh.ensure_str_id_pages()
+                    fresh.str_id_pages[new_idx >> ARR_PAGE_SHIFT][new_idx & ARR_PAGE_MASK] = sid
+                }
+            }
+        }
+    }
+    arr.key_chunks = move fresh.key_chunks
+    arr.key_pages = move fresh.key_pages
+    arr.hash_lo_pages = move fresh.hash_lo_pages
+    arr.payload_pages = move fresh.payload_pages
+    arr.tag_pages = move fresh.tag_pages
+    arr.str_id_pages = move fresh.str_id_pages
+    arr.entry_count = fresh.entry_count
+    arr.has_last = false
+    arr.has_last_slot = false
+    arr.split_keys = false
+}
+
+/// Rebuilds `slots` and `ctrl` to power-of-two `new_cap`, preserving every live `entry_idx`.
+@overflow(wrap)
+priv fn AwkArray.rebuild_table(mut arr: AwkArray, new_cap: u64, _sip: std.crypto.SipKey, compacted: bool) {
+    let new_slots: Vec<u32> = Vec.filled<u32>(new_cap, ARR_SLOT_EMPTY)
+    let new_ctrl: Vec<u8> = Vec.filled<u8>(new_cap, CTRL_EMPTY)
+    let mask: u64 = new_cap - 1
+    let used: u64 = 0
+    if !compacted && arr.slots.len() > 0 {
+        for old_pos in 0..arr.slots.len() {
+            let c: u8 = arr.ctrl[old_pos]
+            if c != CTRL_EMPTY && c != CTRL_TOMB {
+                let raw: u32 = arr.slots[old_pos]
+                let idx: u64 = (raw - 1u32).to_u64()
+                let p: u64 = idx >> ARR_PAGE_SHIFT
+                let s: u64 = idx & ARR_PAGE_MASK
+                let h: u64 = (arr.key_pages[p][s].hash_hi.to_u64() << 32) | arr.hash_lo_pages[p][s].to_u64()
+                let pos: u64 = h & mask
+                while new_ctrl[pos] != CTRL_EMPTY { pos = (pos + 1) & mask }
+                new_ctrl[pos] = c
+                new_slots[pos] = raw
+                used += 1
+            }
+        }
+    } else {
+        for idx in 0..arr.entry_count {
+            let p: u64 = idx >> ARR_PAGE_SHIFT
+            let s: u64 = idx & ARR_PAGE_MASK
+            if arr.tag_pages[p][s] != ARR_TAG_DEAD {
+                let ek: ArrKey = arr.key_pages[p][s]
+                let h: u64 = (ek.hash_hi.to_u64() << 32) | arr.hash_lo_pages[p][s].to_u64()
+                let pos: u64 = h & mask
+                while new_ctrl[pos] != CTRL_EMPTY { pos = (pos + 1) & mask }
+                new_ctrl[pos] = h2_tag(h)
+                new_slots[pos] = (idx + 1).to_u32()
+                used += 1
+            }
+        }
+    }
+    arr.slots = move new_slots
+    arr.ctrl = move new_ctrl
+    arr.used_slots = used
+    arr.has_last = false
+    arr.has_last_slot = false
+}
+
+priv fn AwkArray.ensure_capacity(mut arr: AwkArray, sip: std.crypto.SipKey) {
+    let cap: u64 = arr.slots.len()
+    if cap == 0 {
+        arr.rebuild_table(ARR_MIN_SLOTS, sip, false)
+        return
+    }
+    if (arr.used_slots + 1) * 4 >= cap * 3 {
+        let compacted: bool = arr.active_iters == 0u32 && arr.should_compact()
+        if compacted { arr.compact_entries() }
+        let next_cap: u64 = if arr.live_count * 4 <= cap { cap } else { cap * 2 }
+        arr.rebuild_table(next_cap, sip, compacted)
+    }
+}
+
+priv fn AwkArray.compact_deferred(mut arr: AwkArray) {
+    if arr.sip_cache is .Some(sip) {
+        arr.compact_entries()
+        arr.rebuild_table(table_cap_for(arr.live_count), sip, true)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn AwkArray.find_entry_with_hash_pos(arr: AwkArray, key: [u8], h: u64) -> Option<(u64, u64)> {
+    let tag: u8 = h2_tag(h)
+    let h_hi: u32 = (h >> 32).to_u32()
+    let mask: u64 = arr.ctrl.len() - 1
+    let pos: u64 = h & mask
+    loop {
+        let c: u8 = arr.ctrl[pos]
+        if c == CTRL_EMPTY { return .None }
+        if c == tag {
+            let idx: u64 = (arr.slots[pos] - 1u32).to_u64()
+            let ek: ArrKey = arr.key_pages[idx >> ARR_PAGE_SHIFT][idx & ARR_PAGE_MASK]
+            if entry_matches(arr.key_chunks, ek, h_hi, key) { return .Some((idx, pos)) }
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+@overflow(wrap)
+@cold
+priv fn AwkArray.ensure_entry_slow(mut arr: AwkArray, key: [u8], h: u64, sip: std.crypto.SipKey) -> (u64, u64) {
+    arr.sip_cache = .Some(sip)
+    arr.ensure_capacity(sip)
+    let tag: u8 = h2_tag(h)
+    let h_hi: u32 = (h >> 32).to_u32()
+    let mask: u64 = arr.ctrl.len() - 1
+    let pos: u64 = h & mask
+    let first_tomb: Option<u64> = .None
+    loop {
+        let c: u8 = arr.ctrl[pos]
+        if c == CTRL_EMPTY {
+            let insert_pos: u64 = match first_tomb {
+                .Some(tp) => tp,
+                .None => {
+                    arr.used_slots += 1
+                    pos
+                },
+            }
+            let (cid, coff, klen) = push_key_into_chunks(mut arr.key_chunks, key)
+            let ek: ArrKey = ArrKey { hash_hi: h_hi, chunk_id: cid, chunk_off: coff, key_len: klen }
+            let idx: u64 = arr.push_raw_entry(ek, (h & 0xffff_ffffu64).to_u32(), 0u64, ARR_TAG_UNINIT)
+            arr.ctrl[insert_pos] = tag
+            arr.slots[insert_pos] = (idx + 1).to_u32()
+            arr.live_count += 1
+            arr.split_keys = (idx == 0 || arr.split_keys)
+                && arr.active_iters == 0u32
+                && arr.live_count == arr.entry_count
+                && (parse_canonical_split_idx(key, idx + 1) is .Some(si) && si == idx)
+            return (idx, insert_pos)
+        }
+        if c == CTRL_TOMB {
+            if first_tomb is .None { first_tomb = .Some(pos) }
+        } else if c == tag {
+            let idx: u64 = (arr.slots[pos] - 1u32).to_u64()
+            let ek: ArrKey = arr.key_pages[idx >> ARR_PAGE_SHIFT][idx & ARR_PAGE_MASK]
+            if entry_matches(arr.key_chunks, ek, h_hi, key) { return (idx, pos) }
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+/// Ensures `key` exists (inserting `Uninit` if absent) using optional precomputed `pre_h` (`0` = compute).
+/// Does not take `StrPool`, so callers may borrow `key` directly from `StrPool` before mutating it.
+pub fn AwkArray.ensure_entry_h(mut arr: AwkArray, key: [u8], pre_h: u64, sip: std.crypto.SipKey) -> u64 {
+    if arr.split_keys {
+        if parse_canonical_split_idx(key, arr.entry_count) is .Some(idx) {
+            return idx
+        }
+    }
+    if arr.check_last_bytes_h(key, pre_h) is .Some(li) {
+        return li
+    }
+    let h: u64 = if pre_h != 0u64 { pre_h } else { hash_key(key, sip) }
+    if arr.ctrl.len() > 0 {
+        if arr.find_entry_with_hash_pos(key, h) is .Some((idx0, pos)) {
+            arr.set_last_meta(idx0, h, true, pos, key)
+            return idx0
+        }
+    }
+    let (idx, spos) = arr.ensure_entry_slow(key, h, sip)
+    arr.set_last_meta(idx, h, true, spos, key)
+    idx
+}
+
+@inline(always)
+pub fn AwkArray.read_entry_at(arr: AwkArray, idx: u64) -> Val {
+    arr.read_entry_val(idx >> ARR_PAGE_SHIFT, idx & ARR_PAGE_MASK)
+}
+
+@inline
+pub fn AwkArray.write_entry_at(mut arr: AwkArray, mut pool: StrPool, idx: u64, new_val: Val) {
+    arr.write_entry_val(mut pool, idx >> ARR_PAGE_SHIFT, idx & ARR_PAGE_MASK, new_val)
+}
+
+/// Combined `ensure_entry_h` + `add_num_at` on one `mut arr` borrow (returns resolved `last_hash`
+/// when available so callers can cache per-record field hashes without re-indexing `globals_arr`).
+@inline(always)
+pub fn AwkArray.ensure_add_num_h(
+    mut arr: AwkArray,
+    mut pool: StrPool,
+    key: [u8],
+    pre_h: u64,
+    sip: std.crypto.SipKey,
+    delta: f64,
+    consts: [u8],
+    spans: [ByteSpan],
+) -> u64 {
+    let eidx: u64 = arr.ensure_entry_h(key, pre_h, sip)
+    let _ = arr.add_num_at(mut pool, eidx, delta, consts, spans)
+    if pre_h == 0u64 && !arr.split_keys && arr.has_last { arr.last_hash } else { 0u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn AwkArray.add_int_at(mut arr: AwkArray, idx: u64, delta_i: i64) -> bool {
+    let p: u64 = idx >> ARR_PAGE_SHIFT; let s: u64 = idx & ARR_PAGE_MASK
+    let t: u8 = arr.tag_pages[p][s]
+    if t == ARR_TAG_INT {
+        let cur: i64 = arr.payload_pages[p][s].to_i64()
+        if delta_i >= 0 && cur <= I53_MAX - delta_i { arr.payload_pages[p][s] = (cur + delta_i).to_u64(); return true }
+    } else if t == ARR_TAG_UNINIT && delta_i >= 0 && delta_i <= I53_MAX {
+        arr.tag_pages[p][s] = ARR_TAG_INT; arr.payload_pages[p][s] = delta_i.to_u64(); return true
+    }
+    false
+}
+
+@inline(always)
+pub fn AwkArray.add_num_at(
+    mut arr: AwkArray,
+    mut pool: StrPool,
+    idx: u64,
+    delta: f64,
+    consts: [u8],
+    spans: [ByteSpan],
+) -> f64 {
+    let p: u64 = idx >> ARR_PAGE_SHIFT
+    let s: u64 = idx & ARR_PAGE_MASK
+    let t: u8 = arr.tag_pages[p][s]
+    if t == ARR_TAG_INT {
+        let cur: i64 = arr.payload_pages[p][s].to_i64()
+        if delta == 1.0 && cur < I53_MAX {
+            let nxt: i64 = cur + 1
+            arr.payload_pages[p][s] = nxt.to_u64()
+            return nxt.to_f64()
+        }
+        if delta == -1.0 && cur > I53_MIN {
+            let nxt: i64 = cur - 1
+            arr.payload_pages[p][s] = nxt.to_u64()
+            return nxt.to_f64()
+        }
+        return arr.store_num_at(p, s, cur.to_f64() + delta)
+    }
+    if t == ARR_TAG_UNINIT {
+        if delta == 1.0 {
+            arr.tag_pages[p][s] = ARR_TAG_INT
+            arr.payload_pages[p][s] = 1u64
+            return 1.0
+        }
+        if delta == -1.0 {
+            arr.tag_pages[p][s] = ARR_TAG_INT
+            arr.payload_pages[p][s] = (-1i64).to_u64()
+            return -1.0
+        }
+        return arr.store_num_at(p, s, 0.0 + delta)
+    }
+    if t == ARR_TAG_FLOAT {
+        return arr.store_num_at(p, s, std.f64.from_bits(arr.payload_pages[p][s]) + delta)
+    }
+    let old_n: f64 = val_to_num(arr.read_entry_val(p, s), pool, consts, spans)
+    let new_n: f64 = old_n + delta
+    arr.write_entry_val(mut pool, p, s, Val.num(new_n))
+    new_n
+}
+
+@inline
+pub fn AwkArray.len(arr: AwkArray) -> u64 {
+    arr.live_count
+}
+
+@inline(always)
+priv fn AwkArray.lookup_idx_h(mut arr: AwkArray, key: [u8], pre_h: u64, sip: std.crypto.SipKey) -> Option<u64> {
+    if arr.live_count == 0 { return .None }
+    if arr.split_keys {
+        return match parse_canonical_split_idx(key, arr.entry_count) {
+            .Some(idx) => { arr.set_last_meta(idx, 0u64, false, 0, key); .Some(idx) },
+            .None => .None,
+        }
+    }
+    if arr.ctrl.len() == 0 { return .None }
+    if arr.check_last_bytes_h(key, pre_h) is .Some(li) { return .Some(li) }
+    let h: u64 = if pre_h != 0u64 { pre_h } else { hash_key(key, sip) }
+    match arr.find_entry_with_hash_pos(key, h) {
+        .Some((idx, pos)) => { arr.set_last_meta(idx, h, true, pos, key); .Some(idx) },
+        .None => .None,
+    }
+}
+
+pub fn AwkArray.contains_h(mut arr: AwkArray, key: [u8], pre_h: u64, sip: std.crypto.SipKey) -> bool {
+    arr.lookup_idx_h(key, pre_h, sip) is .Some(_)
+}
+
+@inline
+pub fn AwkArray.contains(mut arr: AwkArray, key: [u8], sip: std.crypto.SipKey) -> bool {
+    arr.contains_h(key, 0u64, sip)
+}
+
+/// Looks up `key` without vivifying; returns `None` when absent.
+/// Returned `Val` is NOT retained; caller uses `copy_slot` when storing into a slot.
+pub fn AwkArray.get(mut arr: AwkArray, key: [u8], sip: std.crypto.SipKey) -> Option<Val> {
+    match arr.lookup_idx_h(key, 0u64, sip) {
+        .Some(idx) => .Some(arr.read_entry_val(idx >> ARR_PAGE_SHIFT, idx & ARR_PAGE_MASK)),
+        .None => .None,
+    }
+}
+
+/// Looks up `key`, inserting `Val.uninit()` if absent (AWK read vivification).
+/// Returned `Val` is NOT retained; caller uses `copy_slot` when storing into a slot.
+pub fn AwkArray.get_or_vivify(mut arr: AwkArray, key: [u8], sip: std.crypto.SipKey) -> Val {
+    let idx: u64 = arr.ensure_entry_h(key, 0u64, sip)
+    arr.read_entry_val(idx >> ARR_PAGE_SHIFT, idx & ARR_PAGE_MASK)
+}
+
+/// Stores an already-owned `new_val` at `key`, releasing any prior `StrId` into `pool`.
+pub fn AwkArray.set(mut arr: AwkArray, mut pool: StrPool, key: [u8], new_val: Val, sip: std.crypto.SipKey) {
+    let idx: u64 = arr.ensure_entry_h(key, 0u64, sip)
+    arr.write_entry_val(mut pool, idx >> ARR_PAGE_SHIFT, idx & ARR_PAGE_MASK, new_val)
+}
+
+/// Adds `delta` numerically to `arr[key]` (vivifying if absent) and returns the new value.
+pub fn AwkArray.add_num(
+    mut arr: AwkArray,
+    mut pool: StrPool,
+    key: [u8],
+    delta: f64,
+    consts: [u8],
+    spans: [ByteSpan],
+    sip: std.crypto.SipKey,
+) -> f64 {
+    let idx: u64 = arr.ensure_entry_h(key, 0u64, sip)
+    arr.add_num_at(mut pool, idx, delta, consts, spans)
+}
+
+@inline
+priv fn AwkArray.tombstone_at(mut arr: AwkArray, idx: u64, pos: u64) -> Val {
+    let p: u64 = idx >> ARR_PAGE_SHIFT
+    let s: u64 = idx & ARR_PAGE_MASK
+    let slot: Val = arr.read_entry_val(p, s)
+    arr.tag_pages[p][s] = ARR_TAG_DEAD
+    arr.payload_pages[p][s] = 0u64
+    arr.clear_str_id_at(p, s)
+    arr.ctrl[pos] = CTRL_TOMB
+    arr.slots[pos] = ARR_SLOT_TOMB
+    arr.live_count -= 1
+    arr.split_keys = false
+    arr.has_last = false
+    arr.has_last_slot = false
+    slot
+}
+
+/// Removes `key` from the table without touching `StrPool`, returning the displaced `Val` (if any).
+/// Caller MUST drop the returned `Val` and call `arr.clear(mut pool)` if `live_count == 0 && active_iters == 0`.
+@overflow(wrap)
+pub fn AwkArray.unlink_key_h(mut arr: AwkArray, key: [u8], pre_h: u64, sip: std.crypto.SipKey) -> Option<Val> {
+    let cap: u64 = arr.ctrl.len()
+    if cap == 0 || arr.live_count == 0 { return .None }
+    if arr.split_keys && (parse_canonical_split_idx(key, arr.entry_count) is .None) {
+        return .None
+    }
+    if arr.check_last_bytes_h(key, pre_h) is .Some(li) {
+        let want: u32 = (li + 1).to_u32()
+        if arr.has_last_slot && arr.last_slot_pos < cap && arr.slots[arr.last_slot_pos] == want {
+            return .Some(arr.tombstone_at(li, arr.last_slot_pos))
+        }
+        let lp: u64 = li >> ARR_PAGE_SHIFT
+        let ls: u64 = li & ARR_PAGE_MASK
+        let h: u64 = (arr.key_pages[lp][ls].hash_hi.to_u64() << 32) | arr.hash_lo_pages[lp][ls].to_u64()
+        let mask: u64 = cap - 1
+        let pos: u64 = h & mask
+        loop {
+            let c: u8 = arr.ctrl[pos]
+            if c == CTRL_EMPTY { return .None }
+            if c != CTRL_TOMB && arr.slots[pos] == want {
+                return .Some(arr.tombstone_at(li, pos))
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let h: u64 = if pre_h != 0u64 { pre_h } else { hash_key(key, sip) }
+    match arr.find_entry_with_hash_pos(key, h) {
+        .Some((idx, pos)) => .Some(arr.tombstone_at(idx, pos)),
+        .None => .None,
+    }
+}
+
+/// Deletes `key`, releasing its `StrId` into `pool`. While `active_iters > 0`, marks
+/// `ARR_TAG_DEAD` without compacting or calling `clear()`.
+pub fn AwkArray.delete_key(mut arr: AwkArray, mut pool: StrPool, key: [u8], sip: std.crypto.SipKey) {
+    if arr.unlink_key_h(key, 0u64, sip) is .Some(v) {
+        let slot: Val = v
+        drop_slot(mut pool, mut slot)
+        if arr.live_count == 0 && arr.active_iters == 0u32 { arr.clear(mut pool) }
+    }
+}
+
+@inline(always)
+priv fn AwkArray.write_strnum_tag(mut arr: AwkArray, p: u64, s: u64, is_sn: bool, sn_bits: u64) {
+    arr.tag_pages[p][s] = if is_sn { ARR_TAG_STRNUM } else { ARR_TAG_STR }
+    arr.payload_pages[p][s] = if is_sn { sn_bits } else { 0u64 }
+}
+
+/// Zero-`Result` single-page in-place overwrite for an existing `split_keys` entry when
+/// `slice` is empty or fits inside the entry's uniquely owned `StrPool` buffer (`refs == 1`).
+/// Returns `false` when the caller must fall back to `reuse_split_entry`.
+@inline
+@overflow(wrap)
+pub fn AwkArray.reuse_split_entry_inplace(mut arr: AwkArray, mut pool: StrPool, s: u64, slice: [u8]) -> bool {
+    let old_tag: u8 = arr.tag_pages[0][s]
+    let old_sid: StrId = if old_tag == ARR_TAG_STR || old_tag == ARR_TAG_STRNUM { arr.str_id_pages[0][s] } else { STR_EMPTY }
+    if slice.len == 0 {
+        if old_sid.is_dyn() { pool.release(old_sid) }
+        arr.tag_pages[0][s] = ARR_TAG_STR
+        arr.payload_pages[0][s] = 0u64
+        arr.str_id_pages[0][s] = STR_EMPTY
+        return true
+    }
+    if !old_sid.is_dyn() { return false }
+    let idx: u64 = old_sid.index()
+    if pool.refs[idx] != 1u32 { return false }
+    let cap: u64 = pool.bufs[idx].bytes.cap()
+    if cap < slice.len || cap > STR_POOL_MAX_REUSE_CAP { return false }
+    pool.bufs[idx].bytes.clear()
+    pool.bufs[idx].bytes.push_bytes(slice)
+    pool.hashes[idx] = 0u64
+    let b0: u8 = slice[0]
+    let maybe_num: bool = (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' || b0 <= ' ' || (b0 | 32u8) == 'i' || (b0 | 32u8) == 'n'
+    let (is_sn, sn_bits) = if maybe_num { parse_strnum_bits(slice) } else { (false, 0u64) }
+    arr.write_strnum_tag(0, s, is_sn, sn_bits)
+    true
+}
+
+/// Overwrites existing `split_keys` entry `idx` in place, reusing its `StrPool` slot when `refs == 1`.
+pub fn AwkArray.reuse_split_entry(mut arr: AwkArray, mut pool: StrPool, idx: u64, slice: [u8]) fails { RuntimeError } {
+    let p: u64 = idx >> ARR_PAGE_SHIFT
+    let s: u64 = idx & ARR_PAGE_MASK
+    if p == 0 && arr.str_id_pages.len() > 0 && arr.reuse_split_entry_inplace(mut pool, s, slice) {
+        return
+    }
+    let old_tag: u8 = arr.tag_pages[p][s]
+    let old_sid: StrId = if (old_tag == ARR_TAG_STR || old_tag == ARR_TAG_STRNUM) && p < arr.str_id_pages.len() {
+        arr.str_id_pages[p][s]
+    } else {
+        STR_EMPTY
+    }
+    let nid: StrId = pool.replace_bytes(old_sid, slice)?
+    if slice.len == 0 {
+        arr.tag_pages[p][s] = ARR_TAG_STR
+        arr.payload_pages[p][s] = 0u64
+        arr.clear_str_id_at(p, s)
+        return
+    }
+    let (is_sn, sn_bits) = parse_strnum_bits(slice)
+    arr.write_strnum_tag(p, s, is_sn, sn_bits)
+    if p >= arr.str_id_pages.len() { arr.ensure_str_id_pages() }
+    arr.str_id_pages[p][s] = nid
+}
+
+/// Shrinks a single-page `split_keys` array from `entry_count` down to `new_count` (`0 < new_count < entry_count`),
+/// releasing trailing `StrId`s and keeping `split_keys == true`. Returns `false` if multi-page.
+@overflow(wrap)
+pub fn AwkArray.shrink_split_tail(mut arr: AwkArray, mut pool: StrPool, new_count: u64, sip: std.crypto.SipKey) -> bool {
+    if arr.key_pages.len() != 1 || arr.key_chunks.len() > 1 || arr.ctrl.len() == 0 {
+        return false
+    }
+    let old_count: u64 = arr.entry_count
+    let first_ek: ArrKey = arr.key_pages[0][new_count]
+    if first_ek.chunk_id != 0u32 { return false }
+    let has_strs: bool = arr.str_id_pages.len() == 1
+    let mask: u64 = arr.ctrl.len() - 1
+    for idx in new_count..old_count {
+        let ek: ArrKey = arr.key_pages[0][idx]
+        let h: u64 = (ek.hash_hi.to_u64() << 32) | arr.hash_lo_pages[0][idx].to_u64()
+        let want: u32 = (idx + 1).to_u32()
+        let pos: u64 = h & mask
+        loop {
+            let c: u8 = arr.ctrl[pos]
+            if c == CTRL_EMPTY { break }
+            if c != CTRL_TOMB && arr.slots[pos] == want {
+                arr.ctrl[pos] = CTRL_TOMB
+                arr.slots[pos] = ARR_SLOT_TOMB
+                break
+            }
+            pos = (pos + 1) & mask
+        }
+        if has_strs {
+            let t: u8 = arr.tag_pages[0][idx]
+            if t == ARR_TAG_STR || t == ARR_TAG_STRNUM {
+                let sid: StrId = arr.str_id_pages[0][idx]
+                if sid.is_dyn() { pool.release(sid) }
+            }
+        }
+    }
+    arr.key_pages[0].truncate(new_count)
+    arr.hash_lo_pages[0].truncate(new_count)
+    arr.payload_pages[0].truncate(new_count)
+    arr.tag_pages[0].truncate(new_count)
+    if has_strs { arr.str_id_pages[0].truncate(new_count) }
+    if arr.key_chunks.len() == 1 && first_ek.chunk_off.to_u64() <= arr.key_chunks[0].len() {
+        arr.key_chunks[0].truncate(first_ek.chunk_off.to_u64())
+    }
+    arr.entry_count = new_count
+    arr.live_count = new_count
+    arr.has_last = false
+    arr.has_last_slot = false
+    arr.split_keys = true
+    true
+}
+
+/// Clears all entries, releasing every live `StrId` into `pool`, and increments `clear_epoch`.
+/// Retains the first key chunk (up to 1 MiB), first entry page, and small slot table
+/// (up to 65,536 slots) so repeated `split`/`delete` loops avoid allocation churn.
+@overflow(wrap)
+pub fn AwkArray.clear(mut arr: AwkArray, mut pool: StrPool) {
+    arr.has_last = false
+    arr.has_last_slot = false
+    arr.clear_epoch += 1
+    arr.split_keys = false
+    arr.sip_cache = .None
+    if arr.entry_count == 0 && arr.used_slots == 0 && arr.key_chunks.len() == 0 && arr.slots.len() == 0 {
+        return
+    }
+    if arr.str_id_pages.len() > 0 {
+        for p in 0..arr.str_id_pages.len() {
+            let plen: u64 = arr.tag_pages[p].len()
+            for s in 0..plen {
+                let t: u8 = arr.tag_pages[p][s]
+                if t == ARR_TAG_STR || t == ARR_TAG_STRNUM {
+                    let slot: Val = arr.read_entry_val(p, s)
+                    drop_slot(mut pool, mut slot)
+                }
+            }
+        }
+        if arr.str_id_pages.len() > 1 { arr.str_id_pages.truncate(1) }
+        if arr.str_id_pages.len() == 1 { arr.str_id_pages[0].clear() }
+    }
+    if arr.key_chunks.len() > 1 { arr.key_chunks.truncate(1) }
+    if arr.key_chunks.len() == 1 {
+        if arr.key_chunks[0].cap() <= ARR_KEY_CHUNK_CAP { arr.key_chunks[0].clear() } else { arr.key_chunks.clear() }
+    }
+    if arr.key_pages.len() > 1 {
+        arr.key_pages.truncate(1)
+        arr.hash_lo_pages.truncate(1)
+        arr.payload_pages.truncate(1)
+        arr.tag_pages.truncate(1)
+    }
+    if arr.key_pages.len() == 1 {
+        arr.key_pages[0].clear()
+        arr.hash_lo_pages[0].clear()
+        arr.payload_pages[0].clear()
+        arr.tag_pages[0].clear()
+    }
+    if arr.slots.len() <= ARR_RETAIN_MAX_SLOTS {
+        for i in 0..arr.slots.len() {
+            arr.slots[i] = ARR_SLOT_EMPTY
+            arr.ctrl[i] = CTRL_EMPTY
+        }
+    } else {
+        arr.slots = []
+        arr.ctrl = []
+    }
+    arr.entry_count = 0
+    arr.live_count = 0
+    arr.used_slots = 0
+}
+
+/// Begins a lazy iteration, incrementing `active_iters` and capturing `(entry_count, clear_epoch)`.
+/// The caller initializes `cursor: u64 = 0` and passes it to `iter_next_idx`.
+@inline
+pub fn AwkArray.iter_begin(mut arr: AwkArray) -> (u64, u64) {
+    arr.active_iters += 1u32;
+    (arr.entry_count, arr.clear_epoch)
+}
+
+/// Advances `cursor` to the next live entry index `< limit` when `clear_epoch` matches.
+/// Returns `.Some(idx)` with `cursor` set to `idx + 1`, or `.None` when exhausted or invalidated.
+pub fn AwkArray.iter_next_idx(arr: AwkArray, mut cursor: u64, limit: u64, clear_epoch: u64) -> Option<u64> {
+    if arr.clear_epoch != clear_epoch { return .None }
+    let bound: u64 = if limit < arr.entry_count { limit } else { arr.entry_count }
+    let cur: u64 = cursor
+    while cur < bound {
+        let p: u64 = cur >> ARR_PAGE_SHIFT
+        let base: u64 = p << ARR_PAGE_SHIFT
+        let page_end: u64 = base + ARR_PAGE_SIZE
+        let stop: u64 = if page_end < bound { page_end } else { bound }
+        let j: u64 = cur - base
+        let end_s: u64 = stop - base
+        while j < end_s {
+            if arr.tag_pages[p][j] != ARR_TAG_DEAD {
+                let idx: u64 = base + j
+                cursor = idx + 1
+                return .Some(idx)
+            }
+            j += 1
+        }
+        cur = stop
+    }
+    cursor = bound;
+    .None
+}
+
+/// Clears `out` and copies the key bytes of live entry `entry_idx` into `out`.
+/// Leaves `out` empty if `entry_idx` is out of range, dead, or the empty key.
+pub fn AwkArray.copy_key_into(arr: AwkArray, entry_idx: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    if entry_idx >= arr.entry_count { return }
+    let p: u64 = entry_idx >> ARR_PAGE_SHIFT
+    let s: u64 = entry_idx & ARR_PAGE_MASK
+    if arr.tag_pages[p][s] == ARR_TAG_DEAD { return }
+    let ek: ArrKey = arr.key_pages[p][s]
+    if ek.key_len > 0u32 {
+        out.push_bytes(key_slice_at(arr.key_chunks, ek.chunk_id, ek.chunk_off, ek.key_len))
+    }
+}
+
+/// Copies the key bytes of live entry `entry_idx` directly into `pool` without an intermediate buffer.
+pub fn AwkArray.alloc_key_str(arr: AwkArray, entry_idx: u64, mut pool: StrPool) -> StrId fails { RuntimeError } {
+    if entry_idx >= arr.entry_count { return STR_EMPTY }
+    let p: u64 = entry_idx >> ARR_PAGE_SHIFT
+    let s: u64 = entry_idx & ARR_PAGE_MASK
+    if arr.tag_pages[p][s] == ARR_TAG_DEAD { return STR_EMPTY }
+    let ek: ArrKey = arr.key_pages[p][s]
+    if ek.key_len == 0u32 { return STR_EMPTY }
+    pool.alloc_bytes(key_slice_at(arr.key_chunks, ek.chunk_id, ek.chunk_off, ek.key_len))?
+}
+
+/// Ends an iterator, decrementing `active_iters` and running deferred `clear()` or
+/// compaction once `active_iters` drops to `0`.
+pub fn AwkArray.iter_end(mut arr: AwkArray, mut pool: StrPool) {
+    if arr.active_iters == 0u32 { return }
+    arr.active_iters -= 1u32
+    if arr.active_iters == 0u32 {
+        if arr.live_count == 0 {
+            if arr.entry_count > 0 || arr.used_slots > 0 { arr.clear(mut pool) }
+        } else if arr.should_compact() {
+            arr.compact_deferred()
+        }
+    }
+}
+
+/// Reusable pool of `AwkArray` allocations for function-local arrays (`LocalSlot.OwnedArr`).
+pub struct ArrayPool {
+    pub arrays: Vec<AwkArray>,
+    pub free_ids: Vec<u32>,
+}
+
+pub fn ArrayPool.new() -> ArrayPool {
+    ArrayPool { arrays: [], free_ids: [] }
+}
+
+pub fn ArrayPool.alloc(mut ap: ArrayPool) -> u32 {
+    let reused: Option<u32> = try { .Some(ap.free_ids.pop()?) } catch { NotFound { .. } => .None }
+    match reused {
+        .Some(id) => id,
+        .None => {
+            let id: u32 = ap.arrays.len().to_u32()
+            ap.arrays.push(AwkArray.new())
+            id
+        },
+    }
+}
+
+pub fn ArrayPool.release(mut ap: ArrayPool, id: u32, mut pool: StrPool) {
+    let idx: u64 = id.to_u64()
+    if idx < ap.arrays.len() {
+        ap.arrays[idx].clear(mut pool)
+        ap.arrays[idx].active_iters = 0u32
+        ap.free_ids.push(id)
+    }
+}

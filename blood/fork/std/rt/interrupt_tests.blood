@@ -1,0 +1,1195 @@
+/// Internal interrupt-mask, continuation-state and job-identity TLS slot tests.
+namespace std.rt;
+
+test "TLS_MASK_DEPTH and TLS_CONT_STATE occupy words 35 and 36 cleanly" {
+    assert TLS_MASK_DEPTH == 280u64 && TLS_MASK_DEPTH / 8u64 == 35u64
+    assert TLS_CONT_STATE == 288u64 && TLS_CONT_STATE / 8u64 == 36u64
+    assert TLS_CONT_STATE + 8 <= TLS_BYTES
+    assert TLS_MASK_DEPTH != TLS_LOCKDEP && TLS_MASK_DEPTH != std.hot.TLS_HELD_HOT_LEASE
+    assert TLS_MASK_DEPTH != std.hot.TLS_HOT_LEASE_UNWIND_ABI && TLS_MASK_DEPTH != TLS_CONT_STATE
+    assert TLS_CONT_STATE != TLS_CANCEL_WAIT && TLS_CONT_STATE != TLS_UNWIND_CLEANUP_HEAD
+    assert CONT_STATE_RUNNING == 0u64 && CONT_STATE_INTERRUPTED == 0xFFFF_FFFF_FFFF_FFFFu64
+}
+
+test "interrupt_mask_enter/leave nest, ignore bare pending bit, and preserve pending on leave" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+
+    assert !interrupt_masked()
+    assert interrupt_state_get() == CONT_STATE_RUNNING
+
+    // Bare pending bit (bit 63) with depth 0 does not count as masked.
+    tls_set(TLS_MASK_DEPTH, TLS_MASK_PENDING_BIT)
+    assert !interrupt_masked()
+
+    // Nested enter/leave increments depth and preserves upper pending bit.
+    let p0 = interrupt_mask_enter()
+    assert interrupt_masked()
+    assert tls_get(TLS_MASK_DEPTH) == (TLS_MASK_PENDING_BIT | 1u64)
+    let p1 = interrupt_mask_enter()
+    assert tls_get(TLS_MASK_DEPTH) == (TLS_MASK_PENDING_BIT | 2u64)
+
+    // Clear pending while inner mask is active, then latch it again after inner leave.
+    tls_set(TLS_MASK_DEPTH, 2u64)
+    interrupt_mask_leave(p1)
+    assert interrupt_masked() && tls_get(TLS_MASK_DEPTH) == 1u64
+    tls_set(TLS_MASK_DEPTH, TLS_MASK_PENDING_BIT | 1u64)
+    interrupt_mask_leave(p0)
+    assert !interrupt_masked() && tls_get(TLS_MASK_DEPTH) == TLS_MASK_PENDING_BIT
+
+    // Save/clear/restore and state_get/set round-trip cleanly.
+    interrupt_state_set(CONT_STATE_INTERRUPTED)
+    assert interrupt_state_get() == CONT_STATE_INTERRUPTED
+    let (sm, ss) = interrupt_save_clear()
+    assert sm == TLS_MASK_PENDING_BIT && ss == CONT_STATE_INTERRUPTED
+    assert tls_get(TLS_MASK_DEPTH) == 0u64 && interrupt_state_get() == CONT_STATE_RUNNING
+    interrupt_restore(sm, ss)
+    assert tls_get(TLS_MASK_DEPTH) == TLS_MASK_PENDING_BIT && interrupt_state_get() == CONT_STATE_INTERRUPTED
+    interrupt_clear()
+    assert tls_get(TLS_MASK_DEPTH) == 0u64 && interrupt_state_get() == CONT_STATE_RUNNING
+    interrupt_restore(orig_mask, orig_state)
+}
+
+test "interrupt_shield_enter/leave count only masks entered inside and keep depth and pending" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+
+    let p0 = interrupt_mask_enter()
+    let s0 = interrupt_mask_word()
+    interrupt_shield_enter(s0)
+    assert !interrupt_masked()
+    let p1 = interrupt_mask_enter()
+    assert interrupt_masked()
+    let s1 = interrupt_mask_word()
+    interrupt_shield_enter(s1)
+    assert !interrupt_masked()
+    tls_set(TLS_MASK_DEPTH, tls_get(TLS_MASK_DEPTH) | TLS_MASK_PENDING_BIT)
+    // As a scope's exit runs it: in a `defer` of its own, whose end keeps the upper bits.
+    let p2 = interrupt_mask_enter()
+    interrupt_shield_leave(s1)
+    interrupt_mask_leave(p2)
+    assert interrupt_masked()
+    interrupt_mask_leave(p1)
+    assert !interrupt_masked()
+    interrupt_shield_leave(s0)
+    assert interrupt_masked() && tls_get(TLS_MASK_DEPTH) == (TLS_MASK_PENDING_BIT | 1u64)
+    interrupt_mask_leave(p0)
+    assert !interrupt_masked()
+    interrupt_restore(orig_mask, orig_state)
+}
+
+test "cancel_scope_state and scope_watches return uncancelled while masked and isolate forked jobs" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            tok.cancel()
+            assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+            assert std.tasks.scope_cancelled()
+            assert std.tasks.scope_watches(tok)
+
+            let prev = interrupt_mask_enter()
+            assert cancel_scope_state() == CANCEL_SCOPE_NONE
+            assert !std.tasks.scope_cancelled()
+            assert !std.tasks.scope_watches(tok)
+
+            // Forked/helped child must not inherit the caller's mask or interrupt state.
+            interrupt_state_set(CONT_STATE_INTERRUPTED)
+            let child = fork { (interrupt_masked(), interrupt_state_get()) }
+            let (child_masked, child_state) = child.join_ok()
+            assert !child_masked && child_state == CONT_STATE_RUNNING
+            assert interrupt_masked() && interrupt_state_get() == CONT_STATE_INTERRUPTED
+            interrupt_mask_leave(prev)
+        }
+    }
+    interrupt_restore(orig_mask, orig_state)
+    assert !interrupt_masked()
+}
+
+priv struct RtInterruptTestErr { code: u64 }
+
+priv fn rt_interrupt_fail(code: u64) -> () fails { RtInterruptTestErr } {
+    fail RtInterruptTestErr { code }
+}
+
+/// Fails with an errdefer that checks it runs masked inside a cancelled task scope.
+priv fn rt_interrupt_errdefer_fail() -> u64 fails { RtInterruptTestErr } {
+    errdefer {
+        assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+        assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+        assert cancel_scope_state() == CANCEL_SCOPE_NONE
+        assert !std.tasks.scope_cancelled()
+    }
+    fail RtInterruptTestErr { code: 1u64 }
+}
+
+priv fn rt_interrupt_defer_early_return(flag: bool) -> u64 {
+    {
+        defer {
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+        }
+        if flag { return 5u64 }
+    }
+    9u64
+}
+
+priv fn rt_interrupt_defer_for_break() -> u64 {
+    let acc = 0u64
+    {
+        defer {
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+            for x in [1u64, 2u64, 3u64] {
+                acc = acc + x
+                if x == 2u64 { break }
+            }
+            assert acc == 13u64
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+        }
+        acc = 10u64
+    }
+    acc
+}
+
+priv fn rt_interrupt_defer_block_call(job: || -> u64) -> u64 {
+    let out = 0u64
+    defer {
+        assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+        out = job()
+    }
+    out = 1u64
+    out
+}
+
+priv fn rt_interrupt_defer_fails() -> u64 fails { RtInterruptTestErr } {
+    defer { let _ = rt_interrupt_fail(5u64)? }
+    1u64
+}
+
+priv fn rt_interrupt_nested_defer_fails() -> u64 fails { RtInterruptTestErr } {
+    defer { let _ = rt_interrupt_fail(9u64)? }
+    {
+        defer { let _ = rt_interrupt_fail(8u64)? }
+        fail RtInterruptTestErr { code: 1u64 }
+    }
+    0u64
+}
+
+test "defer and errdefer automatically mask cancel_scope_state and nest depth" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let tok = std.tasks.scope_token()
+            tok.cancel()
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+            assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+            assert std.tasks.scope_cancelled()
+            tls_set(TLS_MASK_DEPTH, TLS_MASK_PENDING_BIT)
+            {
+                defer {
+                    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+                    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+                    assert cancel_scope_state() == CANCEL_SCOPE_NONE
+                    assert !std.tasks.scope_cancelled()
+                    {
+                        defer {
+                            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 2u64
+                            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+                            assert cancel_scope_state() == CANCEL_SCOPE_NONE
+                            assert !std.tasks.scope_cancelled()
+                        }
+                        assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+                    }
+                    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+                    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+                    assert cancel_scope_state() == CANCEL_SCOPE_NONE
+                    assert !std.tasks.scope_cancelled()
+                }
+            }
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+            assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+            assert std.tasks.scope_cancelled()
+
+            let err_masked: bool = try {
+                let _ = rt_interrupt_errdefer_fail()?;
+                false
+            } catch { RtInterruptTestErr { code } => code == 1u64 }
+            assert err_masked
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+            assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_PENDING_BIT) == TLS_MASK_PENDING_BIT
+            assert cancel_scope_state() == CANCEL_SCOPE_CANCELLED
+            assert std.tasks.scope_cancelled()
+        }
+    }
+    interrupt_restore(orig_mask, orig_state)
+}
+
+test "early return and failing defer restore TLS_MASK_DEPTH cleanly" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+    assert rt_interrupt_defer_early_return(true) == 5u64
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    assert rt_interrupt_defer_early_return(false) == 9u64
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    assert rt_interrupt_defer_for_break() == 13u64
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    assert rt_interrupt_defer_block_call(|| -> u64 {
+        assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 1u64
+        42u64
+    }) == 1u64
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    let caught_defer_fail: bool = try {
+        let _ = rt_interrupt_defer_fails()?;
+        false
+    } catch { RtInterruptTestErr { code } => code == 5u64 }
+    assert caught_defer_fail
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    let caught_nested: u64 = try {
+        let _ = rt_interrupt_nested_defer_fails()?;
+        0u64
+    } catch { RtInterruptTestErr { code } => code }
+    assert caught_nested == 1u64
+    assert (tls_get(TLS_MASK_DEPTH) & TLS_MASK_DEPTH_MASK) == 0u64
+    interrupt_restore(orig_mask, orig_state)
+}
+
+priv fn int_zero_host(bytes: u64) -> u64 {
+    let p: u64 = rt_alloc_host(bytes)
+    assert p != 0u64
+    for i: u64 in 0u64..(bytes >> 3u64) { rt_store_u64(p, i << 3u64, 0u64) }
+    p
+}
+
+priv fn int_run_blocking(live: u64, job: || -> ()) -> u64 {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    let node: u64 = blocking_node_new(live, code, env, pay)
+    assert node != 0u64
+    blocking_run_node(node, false, false)
+    pay
+}
+
+test "TASK_BOX_INTERRUPTED marks equal 8, stay distinct, and combine additively" {
+    assert TASK_BOX_INTERRUPTED_MARK == 8u64
+    assert std.tasks.TASK_BOX_INTERRUPTED == 8u64
+    assert (TASK_BOX_INTERRUPTED_MARK & (TASK_BOX_DONE_MARK | TASK_BOX_CANCELLED_MARK | TASK_BOX_TRAPPED_MARK)) == 0u64
+    assert (TASK_BOX_INTERRUPTED_MARK | TASK_BOX_CANCELLED_MARK) == 10u64
+    assert (TASK_BOX_INTERRUPTED_MARK | TASK_BOX_TRAPPED_MARK) == 12u64
+}
+
+test "pool_waited treats DONE and INTERRUPTED bits as terminal" {
+    let cell: u64 = rt_alloc_host(32u64)
+    assert cell != 0u64
+    defer rt_free_host(cell)
+    std.rt.atomic_store_at<u64>(cell, 0u64, std.sync.Ordering.Release)
+    assert !pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_CANCELLED_MARK, std.sync.Ordering.Release)
+    assert !pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_TRAPPED_MARK, std.sync.Ordering.Release)
+    assert !pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_DONE_MARK, std.sync.Ordering.Release)
+    assert pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    assert pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_INTERRUPTED_MARK | TASK_BOX_CANCELLED_MARK, std.sync.Ordering.Release)
+    assert pool_waited(0u64, cell, 0u64)
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_INTERRUPTED_MARK | TASK_BOX_TRAPPED_MARK, std.sync.Ordering.Release)
+    assert pool_waited(0u64, cell, 0u64)
+}
+
+test "pool_wait_check_trap returns for untrapped INTERRUPTED/DONE boxes and re-traps when stamped" {
+    let live: u64 = int_zero_host(8u64)
+    let cell: u64 = int_zero_host(32u64)
+    defer { rt_free_host(cell); rt_free_host(live) }
+    assert live_mark_trap(live, TRAP_BOUNDS_CHECK)
+
+    // Untrapped TASK_BOX_INTERRUPTED_MARK (8) returns cleanly and leaves `cell` for the caller.
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    pool_wait_check_trap(live, cell)
+    assert std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire) == TASK_BOX_INTERRUPTED_MARK
+
+    // Untrapped TASK_BOX_DONE_MARK (1) control also returns cleanly and leaves `cell` intact.
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_DONE_MARK, std.sync.Ordering.Release)
+    pool_wait_check_trap(live, cell)
+    assert std.rt.atomic_load_at<u64>(cell, std.sync.Ordering.Acquire) == TASK_BOX_DONE_MARK
+
+    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    // Trapped INTERRUPTED | TRAPPED_MARK (12) re-traps (exit 101) instead of returning.
+    std.rt.atomic_store_at<u64>(cell, TASK_BOX_INTERRUPTED_MARK | TASK_BOX_TRAPPED_MARK, std.sync.Ordering.Release)
+    let st: i32 = provide { std.test.TrapChild } {
+        std.test.run_child(|| -> () { pool_wait_check_trap(live, cell) })?
+    }
+    assert (st & 127i32) == 0i32 && ((st >> 8i32) & 255i32) == 101i32
+}
+
+test "unwind_tls_boxes and scope_meta reclaim TASK_BOX_INTERRUPTED_MARK without calling drop_code" {
+    if std.perf.steps() != 0u64 { return }
+    let saved_ubh: u64 = tls_get(TLS_UNWIND_BOX_HEAD)
+    let saved_trap: u64 = tls_get(TLS_JOB_TRAP_CODE)
+    let saved_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    defer {
+        tls_set(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+        tls_set(TLS_JOB_TRAP_CODE, saved_trap)
+        tls_set(TLS_UNWIND_BOX_HEAD, saved_ubh)
+    }
+    let (dcode, _denv, _dpay) = rt_job_parts_fn(|| -> () {
+        tls_set(TLS_JOB_TRAP_CODE, tls_get(TLS_JOB_TRAP_CODE) + 1u64)
+    })
+    assert dcode != 0u64
+
+    // Quiesced (pre-handoff and post-handoff) and unquiesced interrupted boxes skip drop_code;
+    // the DONE control box invokes drop_code exactly once.
+    let c_q0: u64 = int_zero_host(32u64); let n_q0: u64 = int_zero_host(BNODE_BYTES)
+    let c_qh: u64 = int_zero_host(32u64); let n_qh: u64 = int_zero_host(BNODE_BYTES)
+    let c_un: u64 = int_zero_host(32u64); let n_un: u64 = int_zero_host(BNODE_BYTES)
+    let c_dn: u64 = int_zero_host(32u64); let n_dn: u64 = int_zero_host(BNODE_BYTES)
+    std.rt.atomic_store_at<u64>(c_q0, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_q0 + 8u64, n_q0 | 1u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_qh, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_qh + 8u64, n_qh | 1u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_un, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_un + 8u64, n_un | 1u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_dn, TASK_BOX_DONE_MARK, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_dn + 8u64, n_dn | 1u64, std.sync.Ordering.Release)
+
+    let nodes: [u64; 4] = [n_q0, n_qh, n_un, n_dn]
+    let cells: [u64; 4] = [c_q0, c_qh, c_un, c_dn]
+    let depths: [u64; 4] = [
+        2u64,
+        2u64 | BNODE_DEPTH_HANDOFF_BIT | BNODE_DEPTH_QUIESCED_BIT,
+        2u64 | BNODE_DEPTH_HANDOFF_BIT,
+        2u64,
+    ]
+    for i: u64 in 0u64..4u64 {
+        let cur: u64 = nodes[i]
+        std.rt.atomic_store_at<u64>(cur + BNODE_PREV, if i == 0u64 { 0u64 } else { nodes[i - 1u64] }, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(cur + BNODE_NEXT, if i == 3u64 { 0u64 } else { nodes[i + 1u64] }, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(cur + BNODE_CELL, cells[i], std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(cur + BNODE_DROP, dcode, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(cur + BNODE_DEPTH, depths[i], std.sync.Ordering.Relaxed)
+    }
+    tls_set(TLS_UNWIND_BOX_HEAD, n_q0)
+    tls_set(TLS_JOB_TRAP_CODE, 0u64)
+    unwind_tls_boxes(1u64)
+    assert tls_get(TLS_UNWIND_BOX_HEAD) == 0u64
+    assert tls_get(TLS_JOB_TRAP_CODE) == 1u64
+
+    // scope_meta_cancel_boxes + scope_meta_finish_at transition 8 -> 10 without drop ownership
+    // and free the box without invoking drop_code (unlike the DONE control box).
+    let page: u64 = int_zero_host(POOL_PAGE_BYTES)
+    let live: u64 = int_zero_host(8u64)
+    let cancel: u64 = int_zero_host(8u64)
+    let meta: u64 = int_zero_host(SMETA_BYTES)
+    defer { rt_free_host(meta); rt_free_host(cancel); rt_free_host(live); rt_free_host(page) }
+    tls_set(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    scope_meta_register_at(page, meta, live, cancel, 0u64)
+    let c_sm_int: u64 = int_zero_host(32u64)
+    let c_sm_done: u64 = int_zero_host(32u64)
+    std.rt.atomic_store_at<u64>(c_sm_int, TASK_BOX_INTERRUPTED_MARK, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(c_sm_done, TASK_BOX_DONE_MARK, std.sync.Ordering.Release)
+    assert scope_box_register_at(page, live, c_sm_int, dcode)
+    assert scope_box_register_at(page, live, c_sm_done, dcode)
+    scope_meta_cancel_boxes(page, live)
+    assert std.rt.atomic_load_at<u64>(c_sm_int, std.sync.Ordering.Acquire) == (TASK_BOX_INTERRUPTED_MARK | TASK_BOX_CANCELLED_MARK)
+    assert std.rt.atomic_load_at<u64>(c_sm_done, std.sync.Ordering.Acquire) == (TASK_BOX_DONE_MARK | TASK_BOX_CANCELLED_MARK)
+    tls_set(TLS_JOB_TRAP_CODE, 0u64)
+    scope_meta_finish_at(page, live)
+    assert tls_get(TLS_JOB_TRAP_CODE) == 1u64
+}
+
+test "blocking_run_node, OffPoolTasks, and blocking_worker_recover isolate interrupt mask and state" {
+    if std.perf.steps() != 0 { return }
+    let (orig_mask, orig_state) = interrupt_save_clear()
+    let live: u64 = int_zero_host(8u64)
+    defer rt_free_host(live)
+    let obs: u64 = int_zero_host(16u64)
+    defer rt_free_host(obs)
+    let saved_ctx: u64 = tls_get(TLS_WORKER_CTX)
+    let saved_run: u64 = tls_get(TLS_POOL_RUN_HEAD)
+    let saved_pb: u64 = tls_get(TLS_PENDING_BOX)
+    let saved_pd: u64 = tls_get(TLS_PENDING_DROP)
+    let saved_cc: u64 = tls_get(TLS_CANCEL_CELL)
+    let saved_ch: u64 = tls_get(TLS_CANCEL_HUB)
+    let saved_tag: u64 = tls_get(TLS_POOL_ROOT_TAG)
+    defer {
+        tls_set(TLS_POOL_ROOT_TAG, saved_tag)
+        tls_set(TLS_CANCEL_HUB, saved_ch)
+        tls_set(TLS_CANCEL_CELL, saved_cc)
+        tls_set(TLS_PENDING_DROP, saved_pd)
+        tls_set(TLS_PENDING_BOX, saved_pb)
+        tls_set(TLS_POOL_RUN_HEAD, saved_run)
+        tls_set(TLS_WORKER_CTX, saved_ctx)
+    }
+
+    let prev = interrupt_mask_enter()
+    interrupt_state_set(CONT_STATE_INTERRUPTED)
+    let want_mask: u64 = tls_get(TLS_MASK_DEPTH)
+
+    // Inline capture (pay <= JOB_INLINE = 40 B) running on the calling thread.
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    let pay_inline: u64 = int_run_blocking(live, || -> () {
+        let sm: u64 = if interrupt_masked() { 1u64 } else { 0u64 }
+        std.rt.atomic_store_at<u64>(obs, sm, std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(obs + 8u64, interrupt_state_get(), std.sync.Ordering.Release)
+        let _ = interrupt_mask_enter()
+        interrupt_state_set(0x1234u64)
+    })
+    assert pay_inline <= JOB_INLINE
+    assert std.rt.atomic_load_at<u64>(obs, std.sync.Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(obs + 8u64, std.sync.Ordering.Acquire) == CONT_STATE_RUNNING
+    assert tls_get(TLS_MASK_DEPTH) == want_mask && interrupt_state_get() == CONT_STATE_INTERRUPTED
+
+    // Heap capture (pay > JOB_INLINE = 40 B) running on the calling thread.
+    let w0: u64 = std.u64.black_box(1u64)
+    let w1: u64 = std.u64.black_box(2u64)
+    let w2: u64 = std.u64.black_box(3u64)
+    let w3: u64 = std.u64.black_box(4u64)
+    let w4: u64 = std.u64.black_box(5u64)
+    let w5: u64 = std.u64.black_box(6u64)
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    let pay_heap: u64 = int_run_blocking(live, || -> () {
+        let sum: u64 = w0 + w1 + w2 + w3 + w4 + w5
+        let sm: u64 = if interrupt_masked() { 1u64 } else { 0u64 }
+        std.rt.atomic_store_at<u64>(obs, sm | (sum << 8u64), std.sync.Ordering.Release)
+        std.rt.atomic_store_at<u64>(obs + 8u64, interrupt_state_get(), std.sync.Ordering.Release)
+        let _ = interrupt_mask_enter()
+        interrupt_state_set(0x5678u64)
+    })
+    assert pay_heap > JOB_INLINE
+    assert std.rt.atomic_load_at<u64>(obs, std.sync.Ordering.Acquire) == (21u64 << 8u64)
+    assert std.rt.atomic_load_at<u64>(obs + 8u64, std.sync.Ordering.Acquire) == CONT_STATE_RUNNING
+    assert tls_get(TLS_MASK_DEPTH) == want_mask && interrupt_state_get() == CONT_STATE_INTERRUPTED
+
+    // OffPoolTasks forks (inline and heap captures) stay isolated across caller and reused workers.
+    provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            // The scope's own shield is part of the word until it exits.
+            let scope_mask: u64 = tls_get(TLS_MASK_DEPTH)
+            assert !interrupt_masked() && (scope_mask & TLS_MASK_DEPTH_MASK) == want_mask
+            let c_small = fork {
+                let r = (interrupt_masked(), interrupt_state_get())
+                let _ = interrupt_mask_enter()
+                interrupt_state_set(0x2222u64)
+                r
+            }
+            let (sm1, ss1) = c_small.join_ok()
+            assert !sm1 && ss1 == CONT_STATE_RUNNING
+            assert tls_get(TLS_MASK_DEPTH) == scope_mask && interrupt_state_get() == CONT_STATE_INTERRUPTED
+
+            let c_big = fork {
+                let sum = w0 + w1 + w2 + w3 + w4 + w5
+                let r = (interrupt_masked(), interrupt_state_get(), sum)
+                let _ = interrupt_mask_enter()
+                interrupt_state_set(0x3333u64)
+                r
+            }
+            let (sm2, ss2, sum2) = c_big.join_ok()
+            assert !sm2 && ss2 == CONT_STATE_RUNNING && sum2 == 21u64
+            assert tls_get(TLS_MASK_DEPTH) == scope_mask && interrupt_state_get() == CONT_STATE_INTERRUPTED
+        }
+    }
+    assert tls_get(TLS_MASK_DEPTH) == want_mask
+    interrupt_mask_leave(prev)
+
+    // blocking_worker_recover clears both TLS_MASK_DEPTH (including pending bit) and TLS_CONT_STATE.
+    tls_set(TLS_MASK_DEPTH, TLS_MASK_PENDING_BIT | 3u64)
+    interrupt_state_set(CONT_STATE_INTERRUPTED)
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    let wctx = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64, live, heap: 0u64, trap: 0u64 }
+    let wctx_a: u64 = worker_ctx_addr(wctx)
+    tls_set(TLS_WORKER_CTX, wctx_a)
+    blocking_worker_recover(wctx_a, TRAP_BOUNDS_CHECK)
+    let _ = std.u64.black_box(wctx_a)
+    let cleared = tls_get(TLS_MASK_DEPTH) == 0u64 && interrupt_state_get() == CONT_STATE_RUNNING
+    interrupt_restore(orig_mask, orig_state)
+    assert cleared
+}
+
+test "TLS_JOB_ID, TLS_JOB_ID_CUR and TLS_JOB_ID_END occupy words 37..39 and the inline bit splits off" {
+    assert TLS_JOB_ID == 296u64 && TLS_JOB_ID / 8u64 == 37u64
+    assert TLS_JOB_ID_CUR == 304u64 && TLS_JOB_ID_CUR / 8u64 == 38u64
+    assert TLS_JOB_ID_END == 312u64 && TLS_JOB_ID_END / 8u64 == 39u64
+    assert TLS_JOB_ID_END + 8 <= TLS_BYTES
+    for off in [
+        TLS_LOCKDEP, TLS_DET_SCHED, std.hot.TLS_HELD_HOT_LEASE, std.hot.TLS_HOT_LEASE_UNWIND_ABI,
+        TLS_MASK_DEPTH, TLS_CONT_STATE,
+    ] {
+        assert off != TLS_JOB_ID && off != TLS_JOB_ID_CUR && off != TLS_JOB_ID_END
+    }
+    assert (JOB_INLINE_BIT | JOB_ID_MASK) == std.u64.MAX && (JOB_INLINE_BIT & JOB_ID_MASK) == 0u64
+    assert TLS_CONT_END == 336u64 && TLS_CONT_END / 8u64 == 42u64 && TLS_CONT_END + 8u64 <= TLS_BYTES
+    assert TLS_PREEMPT_PTR == 344u64 && TLS_PREEMPT_PTR / 8u64 == 43u64 && TLS_PREEMPT_PTR + 8u64 <= TLS_BYTES
+    assert TLS_CONT_END != TLS_CONT_STATE && TLS_CONT_END != TLS_JOB_ID && TLS_CONT_END != TLS_JOB_ID_CUR && TLS_CONT_END != TLS_JOB_ID_END && TLS_CONT_END != TLS_BOX_HEAD_16 && TLS_CONT_END != TLS_BOX_DEPTH_16
+    let saved_end = tls_get(TLS_CONT_END)
+    let (saved_m, saved_s) = interrupt_save_clear()
+    tls_set(TLS_CONT_END, 0x1234u64)
+    interrupt_clear()
+    let cleared_end = tls_get(TLS_CONT_END) == 0u64
+    tls_set(TLS_CONT_END, saved_end)
+    interrupt_restore(saved_m, saved_s)
+    assert cleared_end
+}
+
+/// Writes this thread's three job-identity words.
+priv fn int_job_ids_put(id: u64, cur: u64, end: u64) {
+    tls_set(TLS_JOB_ID, id)
+    tls_set(TLS_JOB_ID_CUR, cur)
+    tls_set(TLS_JOB_ID_END, end)
+}
+
+/// Zeroes this thread's three job-identity words, so the next mint claims a fresh stride, and
+/// returns what they held for [[int_job_ids_put]].
+priv fn int_job_ids_take() -> (u64, u64, u64) {
+    let saved: (u64, u64, u64) = (tls_get(TLS_JOB_ID), tls_get(TLS_JOB_ID_CUR), tls_get(TLS_JOB_ID_END))
+    int_job_ids_put(0u64, 0u64, 0u64)
+    saved
+}
+
+test "current_job_id mints lazily, stays stable, and keeps the inline bit across nested jobs" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+
+    // A child entered before its parent ever asked still gets an id of its own.
+    let unasked: u64 = job_id_enter(false)
+    assert unasked == 0u64
+    let c1: u64 = current_job_id()
+    assert c1 != 0u64 && current_job_id() == c1
+    assert !job_forked_inline()
+    job_id_restore(unasked)
+    let p1: u64 = current_job_id()
+    assert p1 != 0u64 && p1 != c1 && current_job_id() == p1
+    assert !job_forked_inline()
+
+    // The inline bit is readable before the id is minted, survives minting, and never leaks into it.
+    let parent: u64 = job_id_enter(true)
+    assert parent == p1
+    assert job_forked_inline() && tls_get(TLS_JOB_ID) == JOB_INLINE_BIT
+    let in1: u64 = current_job_id()
+    assert in1 != 0u64 && in1 != p1 && in1 != c1 && (in1 & JOB_INLINE_BIT) == 0u64
+    assert job_forked_inline() && current_job_id() == in1
+
+    // A nested job that was not forked inline hides both, and each restore brings its own back.
+    let inlined: u64 = job_id_enter(false)
+    assert inlined == (in1 | JOB_INLINE_BIT)
+    assert !job_forked_inline()
+    let h1: u64 = current_job_id()
+    assert h1 != 0u64 && h1 != in1 && h1 != p1 && h1 != c1
+    job_id_restore(inlined)
+    assert current_job_id() == in1 && job_forked_inline()
+    job_id_restore(parent)
+    assert current_job_id() == p1 && !job_forked_inline()
+
+    // job_id_clear drops the id and the inline bit but keeps drawing from the same stride.
+    let _ = job_id_enter(true)
+    let next: u64 = tls_get(TLS_JOB_ID_CUR)
+    let stride_end: u64 = tls_get(TLS_JOB_ID_END)
+    job_id_clear()
+    assert tls_get(TLS_JOB_ID) == 0u64 && !job_forked_inline()
+    assert tls_get(TLS_JOB_ID_CUR) == next && tls_get(TLS_JOB_ID_END) == stride_end
+    assert next < stride_end && current_job_id() == next
+    assert tls_get(TLS_JOB_ID_CUR) == next + 1u64 && tls_get(TLS_JOB_ID_END) == stride_end
+}
+
+/// Mints every id of the last stride below [[JOB_ID_MASK]], then asks for one more, which must
+/// trap. Returns early on a wrong id or cache, so a caller expecting the trap sees a clean exit.
+/// Moves [[ROOT_UNIQUE_ID]], so it only runs in a `std.test.TrapChild`.
+priv fn int_job_ids_past_mask() {
+    let root: u64 = root_at(ROOT_UNIQUE_ID)
+    std.rt.atomic_store_at<u64>(root, JOB_ID_MASK - JOB_ID_STRIDE, std.sync.Ordering.Relaxed)
+    int_job_ids_put(0u64, 0u64, 0u64)
+    for i in 0u64..JOB_ID_STRIDE {
+        let _ = job_id_enter(false)
+        if current_job_id() != JOB_ID_MASK - JOB_ID_STRIDE + 1u64 + i { return }
+    }
+    if std.rt.atomic_load_at<u64>(root, std.sync.Ordering.Relaxed) != JOB_ID_MASK { return }
+    if tls_get(TLS_JOB_ID_END) != JOB_INLINE_BIT { return }
+    let _ = job_id_enter(false)
+    let _ = current_job_id()
+}
+
+test "job ids fill a stride, keep increasing across the refill, and trap past JOB_ID_MASK" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+
+    // Other threads may draw from the counter meanwhile, so its advance is only bounded below.
+    let root: u64 = root_at(ROOT_UNIQUE_ID)
+    let before: u64 = std.rt.atomic_load_at<u64>(root, std.sync.Ordering.Relaxed)
+    let first: u64 = 0u64
+    let last: u64 = before
+    for i in 0u64..(JOB_ID_STRIDE + 5u64) {
+        let prev: u64 = job_id_enter(false)
+        let id: u64 = current_job_id()
+        job_id_restore(prev)
+        assert id != 0u64 && id > last
+        last = id
+        if i == 0u64 { first = id }
+        if i + 1u64 == JOB_ID_STRIDE {
+            assert id == first + JOB_ID_STRIDE - 1u64
+            assert tls_get(TLS_JOB_ID_CUR) == tls_get(TLS_JOB_ID_END)
+            assert std.rt.atomic_load_at<u64>(root, std.sync.Ordering.Relaxed) >= before + JOB_ID_STRIDE
+        }
+    }
+    assert std.rt.atomic_load_at<u64>(root, std.sync.Ordering.Relaxed) >= before + 2u64 * JOB_ID_STRIDE
+    assert tls_get(TLS_JOB_ID_END) - tls_get(TLS_JOB_ID_CUR) == JOB_ID_STRIDE - 5u64
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("integer_overflow", || -> () { int_job_ids_past_mask() })
+    }
+}
+
+/// Enters `n` jobs in turn and returns their ids, with a `std.sync.next_unique_id` draw after every
+/// hundredth, starting from a fresh stride and leaving this thread's identity words as it found them.
+priv fn int_job_ids_mint(n: u64) -> Vec<u64> {
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let ids: Vec<u64> = Vec.with_capacity<u64>(n + n / 100u64)
+    for i in 1u64..=n {
+        let prev: u64 = job_id_enter(false)
+        ids.push(current_job_id())
+        job_id_restore(prev)
+        if i % 100u64 == 0u64 { ids.push(std.sync.next_unique_id()) }
+    }
+    ids
+}
+
+test "job ids and next_unique_id never overlap across PoolTasks workers" {
+    if std.os.target_os() >= 2 || std.perf.steps() != 0 { return }
+    let all: Vec<u64> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { int_job_ids_mint(1100u64) }
+            let b = fork { int_job_ids_mint(1100u64) }
+            let c = fork { int_job_ids_mint(1100u64) }
+            let d = fork { int_job_ids_mint(1100u64) }
+            let out: Vec<u64> = a.join_ok()
+            out.append_move(b.join_ok())
+            out.append_move(c.join_ok())
+            out.append_move(d.join_ok())
+            out
+        }
+    }
+    // Four workers, each with 1,100 job ids and 11 next_unique_id draws.
+    assert all.len() == 4444u64
+    all.sort_u64()
+    let last: u64 = 0u64
+    for id in all {
+        assert id > last
+        last = id
+    }
+}
+
+/// What a job sees of its own identity: its id (`0` if two reads disagree), its inline flag and its
+/// thread.
+@derive(Copy)
+priv struct IntJobSeen { id: u64, inlined: bool, tid: u64 }
+
+/// A job's view of itself before and after it joins the child it forks, and that child's own view.
+@derive(Copy)
+priv struct IntJobFamily { before: IntJobSeen, child: IntJobSeen, after: IntJobSeen }
+
+priv fn int_job_seen() -> IntJobSeen {
+    let id: u64 = current_job_id()
+    let again: u64 = current_job_id()
+    IntJobSeen { id: if again == id { id } else { 0u64 }, inlined: job_forked_inline(), tid: pool_tid() }
+}
+
+priv fn int_job_family() -> IntJobFamily needs { std.tasks.Tasks } {
+    let before: IntJobSeen = int_job_seen()
+    let child: IntJobSeen = scope {
+        let t = fork { int_job_seen() }
+        t.join_ok()
+    }
+    IntJobFamily { before, child, after: int_job_seen() }
+}
+
+/// Whether the job in `fam`, forked on thread `tid`, kept its id and flag across its child, and
+/// neither job reads as forked inline away from the thread that forked it.
+priv fn int_family_ok(fam: IntJobFamily, tid: u64) -> bool {
+    fam.after.id == fam.before.id && fam.after.inlined == fam.before.inlined
+        && (!fam.before.inlined || fam.before.tid == tid)
+        && (!fam.child.inlined || fam.child.tid == fam.before.tid)
+}
+
+/// Whether every id in `ids` is nonzero and appears once.
+priv fn int_ids_distinct(ids: [u64]) -> bool {
+    for i: u64 in 0u64..ids.len() {
+        if ids[i] == 0u64 { return false }
+        for k: u64 in 0u64..i { if ids[k] == ids[i] { return false } }
+    }
+    true
+}
+
+/// Writes the running job's raw [[TLS_JOB_ID]] word, its id, and the raw word again to the three
+/// words at `obs`.
+priv fn int_job_note(obs: u64) {
+    rt_store_u64(obs, 0u64, tls_get(TLS_JOB_ID))
+    rt_store_u64(obs, 8u64, current_job_id())
+    rt_store_u64(obs, 16u64, tls_get(TLS_JOB_ID))
+}
+
+/// Whether the job that wrote `obs` ([[int_job_note]]) started without an id, marked inline exactly
+/// when `inlined`, and minted one beside that mark.
+priv fn int_job_noted(obs: u64, inlined: bool) -> bool {
+    let start: u64 = if inlined { JOB_INLINE_BIT } else { 0u64 }
+    let id: u64 = rt_load_u64(obs, 8u64)
+    id != 0u64 && rt_load_u64(obs, 0u64) == start && rt_load_u64(obs, 16u64) == (start | id)
+}
+
+priv fn int_live_count(live: u64) -> u64 { std.rt.atomic_load_at<u64>(live, std.sync.Ordering.SeqCst) & LIVE_COUNT }
+
+priv fn int_run_inline(live: u64, job: || -> ()) {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    std.rt.atomic_store_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    pool_run_inline(live, code, env, pay)
+}
+
+/// A pool page of its own with no worker and none to start, since it is not the root page.
+priv fn int_lone_page() -> u64 {
+    let page: u64 = int_zero_host(POOL_PAGE_BYTES)
+    pool_st(page + POOL_WIDTH_OFF, 2u64)
+    std.rt.atomic_store_at<u64>(page + POOL_SPAWNED_OFF, 1u64, std.sync.Ordering.Release)
+    std.rt.atomic_store_at<u64>(page + POOL_P_MASK_OFF, 1u64, std.sync.Ordering.SeqCst)
+    page
+}
+
+/// Gives `page` an empty injector ring with fork stamps, laid out as [[pool_inject_with]] does.
+priv fn int_stamped_inj(page: u64) -> u64 {
+    let ring: u64 = int_zero_host((INJ_SLOTS << 6u64) + (INJ_SLOTS << 3u64))
+    pool_st(page + INJ_RING_OFF, ring)
+    pool_st(page + INJ_STAMPS_OFF, ring + (INJ_SLOTS << 6u64))
+    ring
+}
+
+/// Writes `job` into the queue slot at `s`, counted on `live`.
+priv fn int_put_job(s: u64, live: u64, job: || -> ()) {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    assert pay <= JOB_INLINE
+    pool_copy_inline_env(s, env, pay)
+    pool_st(s + JOB_CODE, code)
+    pool_st(s + JOB_LIVE, live)
+    pool_st(s + JOB_PAY, job_pack_pay(pay, 0u32))
+    let _ = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+}
+
+/// Queues `job` on the deque `d`, stamped if `d` is, counted on `live`.
+priv fn int_queue_job(d: u64, live: u64, job: || -> ()) {
+    let b: u64 = pool_ld(d + DQ_BOTTOM)
+    int_put_job(rt_load_u64(d, DQ_RING) + ((b & RING_MASK) << 6u64), live, job)
+    let st_a: u64 = dq_stamp_addr(d, b)
+    if st_a != 0u64 { pool_st(st_a, dq_next_push_seq(d)) }
+    std.rt.atomic_store_at<u64>(d + DQ_BOTTOM, b + 1u64, std.sync.Ordering.Release)
+}
+
+/// Queues `job` on `page`'s injector ring, stamped if the ring is, counted on `live`.
+priv fn int_queue_inj(page: u64, live: u64, job: || -> ()) {
+    let ring: u64 = pool_ld(page + INJ_RING_OFF)
+    let t: u64 = pool_ld(page + INJ_TAIL_OFF)
+    int_put_job(inj_slot(ring, pool_inj_cap(page) - 1, t), live, job)
+    let _ = pool_inj_stamp_write(page, ring, t)
+    std.rt.atomic_store_at<u64>(page + INJ_TAIL_OFF, t + 1u64, std.sync.Ordering.Release)
+}
+
+/// Forks `job` into `page`'s injector, counted on `live`.
+priv fn int_inject_job(page: u64, live: u64, job: || -> ()) -> bool {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    let _ = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    pool_inject_on(page, live, code, env, pay, 0u32)
+}
+
+/// Forks `job` from the full deque `d`, which spills to `page`'s injector, counted on `live`.
+priv fn int_spill_job(page: u64, d: u64, live: u64, job: || -> ()) -> bool {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    let _ = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+    pool_spill_and_inject_on(page, d, live, code, env, pay, 0u32)
+}
+
+/// Runs `job` on this thread the way a fork the blocking pool refused does, and returns its packet
+/// size.
+priv fn int_fork_blocking(live: u64, job: || -> ()) -> u64 {
+    let (code, env, pay) = rt_job_parts_fn(job)
+    assert blocking_run_inline(live, code, env, pay)
+    pay
+}
+
+/// Runs a worker recovery on this thread, then puts back every TLS word it resets but [[TLS_JOB_ID]].
+priv fn int_recover(recover: || -> ()) {
+    let offs: [u64; 7] = [
+        TLS_WORKER_CTX, TLS_POOL_RUN_HEAD, TLS_POOL_ROOT_TAG, TLS_PENDING_BOX, TLS_PENDING_DROP,
+        TLS_CANCEL_CELL, TLS_CANCEL_HUB,
+    ]
+    let saved: [u64; 7] = [0u64; 7]
+    for i: u64 in 0u64..7u64 { saved[i] = tls_get(offs[i]) }
+    let (mask, state) = interrupt_save_clear()
+    recover()
+    interrupt_restore(mask, state)
+    for i: u64 in 0u64..7u64 { tls_set(offs[i], saved[i]) }
+}
+
+test "PoolTasks jobs and the jobs they fork each get their own id and leave the caller's alone" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+
+    let parent: IntJobSeen = int_job_seen()
+    let (a, b, c) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ta = fork { int_job_family() }
+            let tb = fork { int_job_family() }
+            let tc = fork { int_job_family() }
+            (ta.join_ok(), tb.join_ok(), tc.join_ok())
+        }
+    }
+    let after: IntJobSeen = int_job_seen()
+    assert !parent.inlined && !after.inlined && after.id == parent.id
+    assert int_ids_distinct([parent.id, a.before.id, a.child.id, b.before.id, b.child.id, c.before.id, c.child.id])
+    assert int_family_ok(a, parent.tid) && int_family_ok(b, parent.tid) && int_family_ok(c, parent.tid)
+}
+
+test "a pooled job is marked inline only when a fork drains it, and each run restores the word below" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+
+    let page: u64 = int_lone_page()
+    let ring: u64 = int_zero_host(RING_SLOTS << 6u64)
+    let inj: u64 = int_zero_host(INJ_SLOTS << 6u64)
+    let live: u64 = int_zero_host(8u64)
+    let nested_live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(56u64)
+    defer {
+        rt_free_host(obs); rt_free_host(nested_live); rt_free_host(live)
+        rt_free_host(inj); rt_free_host(ring); rt_free_host(page)
+    }
+    let d0: u64 = page_deque_at(page, 0u64)
+    rt_store_u64(d0, DQ_RING, ring)
+    pool_st(page + INJ_RING_OFF, inj)
+    let parent: u64 = current_job_id()
+
+    // The owner's pop, as a worker or a helping join makes it, around a nested inline fork.
+    int_queue_job(d0, live, || -> () {
+        int_job_note(obs)
+        int_run_inline(nested_live, || -> () { int_job_note(obs + 24u64) })
+        rt_store_u64(obs, 48u64, tls_get(TLS_JOB_ID))
+    })
+    let popped: bool = pool_pop_run_on(page, 0u64, d0, false)
+    let helped: u64 = rt_load_u64(obs, 8u64)
+    let nested: u64 = rt_load_u64(obs, 32u64)
+    assert popped && int_live_count(live) == 0u64 && int_live_count(nested_live) == 0u64
+    assert int_job_noted(obs, false) && int_job_noted(obs + 24u64, true)
+    assert rt_load_u64(obs, 48u64) == helped && tls_get(TLS_JOB_ID) == parent
+
+    // Slot 0's fork finds no worker and drains its deque.
+    int_queue_job(d0, live, || -> () { int_job_note(obs) })
+    pool_drain_slot0_on(page, d0, live, true)
+    let drained: u64 = rt_load_u64(obs, 8u64)
+    assert int_live_count(live) == 0u64
+    assert int_job_noted(obs, true) && tls_get(TLS_JOB_ID) == parent
+
+    // A fork with no slot finds no worker and drains the injector.
+    let queued: bool = int_inject_job(page, live, || -> () { int_job_note(obs) })
+    let injected: u64 = rt_load_u64(obs, 8u64)
+    assert queued && int_live_count(live) == 0u64
+    assert int_job_noted(obs, true) && tls_get(TLS_JOB_ID) == parent
+    assert int_ids_distinct([parent, helped, nested, drained, injected])
+}
+
+test "a slot-0 fork drain marks only the job it just pushed inline, never an older sibling" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let page: u64 = int_lone_page()
+    let ring: u64 = int_zero_host(RING_BLOCK_BYTES)
+    let live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(144u64)
+    defer { rt_free_host(obs); rt_free_host(live); rt_free_host(ring); rt_free_host(page) }
+    let d0: u64 = page_deque_at(page, 0u64)
+    rt_store_u64(d0, DQ_RING, ring)
+    rt_store_u64(d0, DQ_STAMPS, ring + (RING_SLOTS << 6u64))
+    let parent: u64 = current_job_id()
+
+    // The fork that pushed the newer job drains both.
+    int_queue_job(d0, live, || -> () { int_job_note(obs) })
+    int_queue_job(d0, live, || -> () { int_job_note(obs + 24u64) })
+    pool_drain_slot0_on(page, d0, live, true)
+    assert int_live_count(live) == 0u64
+    assert int_job_noted(obs, false) && int_job_noted(obs + 24u64, true)
+
+    // A drain with no job of its own marks neither.
+    int_queue_job(d0, live, || -> () { int_job_note(obs + 48u64) })
+    int_queue_job(d0, live, || -> () { int_job_note(obs + 72u64) })
+    pool_drain_slot0_on(page, d0, live)
+    assert int_live_count(live) == 0u64
+    assert int_job_noted(obs + 48u64, false) && int_job_noted(obs + 72u64, false)
+
+    // A joiner already claimed the newer job, which stays that joiner's to count off. Dropping its
+    // tombstone does not pass the mark on to the older one.
+    int_queue_job(d0, live, || -> () { int_job_note(obs + 96u64) })
+    int_queue_job(d0, live, || -> () { int_job_note(obs + 120u64) })
+    let claimed: u64 = dq_stamp_addr(d0, pool_ld(d0 + DQ_BOTTOM) - 1u64)
+    pool_st(claimed, pool_ld(claimed) | STAMP_CLAIMED)
+    pool_drain_slot0_on(page, d0, live, true)
+    assert int_live_count(live) == 1u64 && !pool_own_work(d0)
+    assert int_job_noted(obs + 96u64, false) && rt_load_u64(obs, 128u64) == 0u64
+    assert tls_get(TLS_JOB_ID) == parent
+    assert int_ids_distinct([
+        parent, rt_load_u64(obs, 8u64), rt_load_u64(obs, 32u64), rt_load_u64(obs, 56u64), rt_load_u64(obs, 80u64),
+        rt_load_u64(obs, 104u64),
+    ])
+}
+
+test "an injector fork drain marks only the job it just queued inline, with and without fork stamps" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let bare: u64 = int_lone_page()
+    let inj: u64 = int_zero_host(INJ_SLOTS << 6u64)
+    let page: u64 = int_lone_page()
+    let live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(120u64)
+    defer { rt_free_host(obs); rt_free_host(live); rt_free_host(page); rt_free_host(inj); rt_free_host(bare) }
+    let parent: u64 = current_job_id()
+
+    // A synthetic ring has no stamps, so only a position no compaction moved names the fork's job.
+    pool_st(bare + INJ_RING_OFF, inj)
+    int_queue_inj(bare, live, || -> () { int_job_note(obs) })
+    let gen: u64 = pool_ld(bare + INJ_COMPACT_GEN_OFF)
+    assert pool_inj_take_exact_on(bare, live, 0u64, gen + 1u64, 0u64).code == 0u64
+    let bare_ok: bool = int_inject_job(bare, live, || -> () { int_job_note(obs + 24u64) })
+    assert bare_ok && int_live_count(live) == 0u64 && pool_inj_stamps(bare, inj) == 0u64
+    assert int_job_noted(obs, false) && int_job_noted(obs + 24u64, true)
+
+    // The ring a first fork allocates carries its stamps in the same block.
+    defer {
+        let r: u64 = pool_ld(page + INJ_RING_OFF)
+        if r != 0u64 { pool_ring_free(r, (INJ_SLOTS << 6u64) + (INJ_SLOTS << 3u64)) }
+    }
+    let first_ok: bool = int_inject_job(page, live, || -> () { int_job_note(obs + 48u64) })
+    let ring: u64 = pool_ld(page + INJ_RING_OFF)
+    assert first_ok && ring != 0u64 && pool_inj_stamps(page, ring) == ring + (INJ_SLOTS << 6u64)
+    assert int_live_count(live) == 0u64 && int_job_noted(obs + 48u64, true)
+    int_queue_inj(page, live, || -> () { int_job_note(obs + 72u64) })
+    let next_ok: bool = int_inject_job(page, live, || -> () { int_job_note(obs + 96u64) })
+    assert next_ok && int_live_count(live) == 0u64
+    assert int_job_noted(obs + 72u64, false) && int_job_noted(obs + 96u64, true)
+    assert tls_get(TLS_JOB_ID) == parent
+    assert int_ids_distinct([
+        parent, rt_load_u64(obs, 8u64), rt_load_u64(obs, 32u64), rt_load_u64(obs, 56u64), rt_load_u64(obs, 80u64),
+        rt_load_u64(obs, 104u64),
+    ])
+}
+
+test "a compaction before a fork's drain neither loses its injected job nor marks an older sibling inline" {
+    if std.perf.steps() != 0 { return }
+    assert INJ_TAIL_OFF + 8u64 <= INJ_COMPACT_GEN_OFF && INJ_COMPACT_GEN_OFF + 8u64 <= INJ_TOMBSTONES_OFF
+    assert INJ_TOMBSTONES_OFF + 8u64 <= INJ_STAMPS_OFF && INJ_STAMPS_OFF + 8u64 <= INJ_SEQ_OFF
+    assert INJ_SEQ_OFF + 8u64 <= BLK_LOCK_OFF
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let page: u64 = int_lone_page()
+    let ring: u64 = int_stamped_inj(page)
+    let live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(24u64)
+    defer { rt_free_host(obs); rt_free_host(live); rt_free_host(ring); rt_free_host(page) }
+    let stamps: u64 = pool_inj_stamps(page, ring)
+
+    // A tombstone, the older job, then the fork's own, which is only taken here and never run.
+    int_put_job(inj_slot(ring, INJ_MASK, 1u64), live, || -> () { int_job_note(obs) })
+    pool_st(inj_slot(ring, INJ_MASK, 2u64) + JOB_CODE, 0xB0Bu64)
+    pool_st(inj_slot(ring, INJ_MASK, 2u64) + JOB_LIVE, live)
+    pool_st(stamps + 8u64, 10u64)
+    pool_st(stamps + 16u64, 20u64)
+    pool_st(page + INJ_TOMBSTONES_OFF, 1u64)
+    pool_st(page + INJ_TAIL_OFF, 3u64)
+    let gen0: u64 = pool_ld(page + INJ_COMPACT_GEN_OFF)
+    assert pool_inj_compact_locked(page, ring) == 2u64
+    assert pool_ld(page + INJ_COMPACT_GEN_OFF) == gen0 + 1u64
+    assert pool_ld(inj_slot(ring, INJ_MASK, 1u64) + JOB_CODE) == 0xB0Bu64
+    assert pool_ld(stamps) == 10u64 && pool_ld(stamps + 8u64) == 20u64 && pool_ld(stamps + 16u64) == 0u64
+
+    // The stamp follows the job to its new position. Once taken, nothing answers in its place.
+    assert pool_inj_take_exact_on(page, live, 2u64, gen0, 20u64).code == 0xB0Bu64
+    assert pool_inj_take_exact_on(page, live, 2u64, gen0, 20u64).code == 0u64
+    assert pool_inj_take_exact_on(page, live, 0u64, gen0 + 1u64, 99u64).code == 0u64
+    assert int_live_count(live) == 1u64 && pool_inj_has_work_on(page)
+    pool_inj_drain_after_fork_on(page, live, 2u64, gen0, 20u64)
+    assert int_live_count(live) == 0u64 && !pool_inj_has_work_on(page)
+    assert int_job_noted(obs, false)
+}
+
+test "a spilling fork marks its own job inline and not the older deque job it moves to the injector" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let page: u64 = int_lone_page()
+    let inj: u64 = int_stamped_inj(page)
+    let ring: u64 = int_zero_host(RING_BLOCK_BYTES)
+    let live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(48u64)
+    defer {
+        rt_free_host(obs); rt_free_host(live); rt_free_host(ring)
+        rt_free_host(inj); rt_free_host(page)
+    }
+    let d0: u64 = page_deque_at(page, 0u64)
+    rt_store_u64(d0, DQ_RING, ring)
+    rt_store_u64(d0, DQ_STAMPS, ring + (RING_SLOTS << 6u64))
+    let parent: u64 = current_job_id()
+
+    // A spill stops at half a ring, so one job past that moves only the oldest. The rest stay empty.
+    int_queue_job(d0, live, || -> () { int_job_note(obs) })
+    pool_st(d0 + DQ_BOTTOM, (RING_SLOTS >> 1u64) + 1u64)
+    let spilled: bool = int_spill_job(page, d0, live, || -> () { int_job_note(obs + 24u64) })
+    assert spilled && pool_ld(d0 + DQ_TOP) == 1u64
+    assert int_live_count(live) == 0u64 && !pool_inj_has_work_on(page)
+    assert int_job_noted(obs, false) && int_job_noted(obs + 24u64, true)
+    assert tls_get(TLS_JOB_ID) == parent
+    assert int_ids_distinct([parent, rt_load_u64(obs, 8u64), rt_load_u64(obs, 32u64)])
+}
+
+test "pool_run_inline marks its job inline and restores the caller's word on return and on unwind" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let live: u64 = int_zero_host(8u64)
+    let nested_live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(56u64)
+    let node: u64 = int_zero_host(24u64)
+    defer { rt_free_host(node); rt_free_host(obs); rt_free_host(nested_live); rt_free_host(live) }
+
+    let parent: u64 = current_job_id()
+    int_run_inline(live, || -> () {
+        int_job_note(obs)
+        int_run_inline(nested_live, || -> () { int_job_note(obs + 24u64) })
+        rt_store_u64(obs, 48u64, tls_get(TLS_JOB_ID))
+    })
+    let outer: u64 = rt_load_u64(obs, 8u64)
+    let inner: u64 = rt_load_u64(obs, 32u64)
+    assert int_live_count(live) == 0u64 && int_live_count(nested_live) == 0u64
+    assert int_job_noted(obs, true) && int_job_noted(obs + 24u64, true)
+    assert int_ids_distinct([parent, outer, inner])
+    assert rt_load_u64(obs, 48u64) == (outer | JOB_INLINE_BIT)
+    assert current_job_id() == parent && !job_forked_inline()
+
+    // What an `@export` trap unwinds is the frame `pool_run_inline` linked, here under a scope node of
+    // its own so no enclosing run goes with it. The second count is for the return after the unwind.
+    {
+        let saved_scope: u64 = rt_state_get(STATE_ACTIVE_SCOPE)
+        defer rt_state_set(STATE_ACTIVE_SCOPE, saved_scope)
+        rt_state_set(STATE_ACTIVE_SCOPE, node)
+        int_run_inline(live, || -> () {
+            int_job_note(obs)
+            let _ = std.rt.atomic_fetch_add_at<u64>(live, 1u64, std.sync.Ordering.SeqCst)
+            unwind_runs_at(node, 0u64)
+            // The unwind also left the run's profiling count, which the normal return leaves again.
+            let _ = rt_prof_job_enter()
+            rt_store_u64(obs, 48u64, tls_get(TLS_JOB_ID))
+        })
+    }
+    assert int_live_count(live) == 0u64 && int_job_noted(obs, true)
+    assert rt_load_u64(obs, 48u64) == parent && tls_get(TLS_JOB_ID) == parent
+}
+
+test "OffPoolTasks jobs keep their own ids, and worker recovery clears the id and the inline mark" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let live: u64 = int_zero_host(8u64)
+    let obs: u64 = int_zero_host(96u64)
+    defer { rt_free_host(obs); rt_free_host(live) }
+    let parent: IntJobSeen = int_job_seen()
+
+    // Both packet layouts, run for a waiter or worker and by the job's own refused fork.
+    let w0: u64 = std.u64.black_box(0u64)
+    let w1: u64 = std.u64.black_box(0u64)
+    let w2: u64 = std.u64.black_box(0u64)
+    let w3: u64 = std.u64.black_box(0u64)
+    let w4: u64 = std.u64.black_box(0u64)
+    let w5: u64 = std.u64.black_box(0u64)
+    std.rt.atomic_store_at<u64>(live, 4u64, std.sync.Ordering.SeqCst)
+    let small_help: u64 = int_run_blocking(live, || -> () { int_job_note(obs) })
+    assert tls_get(TLS_JOB_ID) == parent.id
+    let small_fork: u64 = int_fork_blocking(live, || -> () { int_job_note(obs + 24u64) })
+    assert tls_get(TLS_JOB_ID) == parent.id
+    let big_help: u64 = int_run_blocking(live, || -> () { int_job_note(obs + 48u64 + w0 + w1 + w2 + w3 + w4 + w5) })
+    assert tls_get(TLS_JOB_ID) == parent.id
+    let big_fork: u64 = int_fork_blocking(live, || -> () { int_job_note(obs + 72u64 + w0 + w1 + w2 + w3 + w4 + w5) })
+    assert tls_get(TLS_JOB_ID) == parent.id
+    assert int_live_count(live) == 0u64
+    assert small_help <= JOB_INLINE && small_fork <= JOB_INLINE && big_help > JOB_INLINE && big_fork > JOB_INLINE
+    assert int_job_noted(obs, false) && int_job_noted(obs + 24u64, true)
+    assert int_job_noted(obs + 48u64, false) && int_job_noted(obs + 72u64, true)
+
+    let (a, b) = provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let ta = fork { int_job_family() }
+            let tb = fork { int_job_family() }
+            (ta.join_ok(), tb.join_ok())
+        }
+    }
+    let after: IntJobSeen = int_job_seen()
+    assert !parent.inlined && !after.inlined && after.id == parent.id
+    assert int_family_ok(a, parent.tid) && int_family_ok(b, parent.tid)
+    assert int_ids_distinct([
+        parent.id, rt_load_u64(obs, 8u64), rt_load_u64(obs, 32u64), rt_load_u64(obs, 56u64), rt_load_u64(obs, 80u64),
+        a.before.id, a.child.id, b.before.id, b.child.id,
+    ])
+
+    std.rt.atomic_store_at<u64>(live, 2u64, std.sync.Ordering.SeqCst)
+    let blk_ctx = WorkerCtx { slot: BLOCKING_ENTRY_ARG, is_blk: 1u64, live }
+    let blk_a: u64 = worker_ctx_addr(blk_ctx)
+    tls_set(TLS_JOB_ID, parent.id | JOB_INLINE_BIT)
+    int_recover(|| -> () { blocking_worker_recover(blk_a, TRAP_BOUNDS_CHECK) })
+    let _ = std.u64.black_box(blk_a)
+    assert tls_get(TLS_JOB_ID) == 0u64 && !job_forked_inline()
+    let pool_ctx = WorkerCtx { slot: 1u64, live }
+    let pool_a: u64 = worker_ctx_addr(pool_ctx)
+    tls_set(TLS_JOB_ID, parent.id | JOB_INLINE_BIT)
+    int_recover(|| -> () { pool_worker_recover(1u64, pool_a, TRAP_BOUNDS_CHECK) })
+    let _ = std.u64.black_box(pool_a)
+    assert tls_get(TLS_JOB_ID) == 0u64 && !job_forked_inline()
+    assert int_live_count(live) == 0u64
+}
+
+test "unwind_runs_at restores the raw TLS_JOB_ID word each trapped run replaced" {
+    if std.perf.steps() != 0 { return }
+    let (orig_id, orig_cur, orig_end) = int_job_ids_take()
+    defer int_job_ids_put(orig_id, orig_cur, orig_end)
+    let outer_node: u64 = int_zero_host(24u64)
+    let inner_node: u64 = int_zero_host(24u64)
+    defer { rt_free_host(inner_node); rt_free_host(outer_node) }
+    let saved_run: u64 = tls_get(TLS_POOL_RUN_HEAD)
+    let saved_tag: u64 = tls_get(TLS_POOL_ROOT_TAG)
+    defer {
+        tls_set(TLS_POOL_ROOT_TAG, saved_tag)
+        tls_set(TLS_POOL_RUN_HEAD, saved_run)
+    }
+
+    // An inline job's id and mark, under the run of a job it helped, under the run that trapped.
+    let caller: u64 = current_job_id() | JOB_INLINE_BIT
+    let _ = job_id_enter(false)
+    let helped: u64 = current_job_id()
+    let _ = job_id_enter(false)
+    let trapped: u64 = current_job_id()
+    assert int_ids_distinct([caller & JOB_ID_MASK, helped, trapped])
+    let outer = PoolRunFrame {
+        cell: saved_run, scope_node: outer_node, page: 0u64, slot: POOL_MAX_SLOTS, exec_depth: HELP_DEPTH_MAX,
+        prev_help: 0u64, prev_root_tag: saved_tag, live: 0u64, heap_env: 0u64, prev_job_id: caller,
+    }
+    let outer_a: u64 = run_frame_addr(outer)
+    let inner = PoolRunFrame {
+        cell: outer_a, scope_node: inner_node, page: 0u64, slot: POOL_MAX_SLOTS, exec_depth: HELP_DEPTH_MAX,
+        prev_help: 0u64, prev_root_tag: saved_tag, live: 0u64, heap_env: 0u64, prev_job_id: helped,
+    }
+    let inner_a: u64 = run_frame_addr(inner)
+    tls_set(TLS_POOL_RUN_HEAD, inner_a)
+    unwind_runs_at(inner_node, 0u64)
+    assert tls_get(TLS_POOL_RUN_HEAD) == outer_a && tls_get(TLS_JOB_ID) == helped
+    unwind_runs_at(outer_node, 0u64)
+    let _ = std.u64.black_box(inner_a)
+    let _ = std.u64.black_box(outer_a)
+    assert tls_get(TLS_POOL_RUN_HEAD) == saved_run && tls_get(TLS_JOB_ID) == caller
+    assert job_forked_inline() && (current_job_id() | JOB_INLINE_BIT) == caller
+}

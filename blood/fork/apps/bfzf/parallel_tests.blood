@@ -1,0 +1,345 @@
+/// Early-stop gate, slice bucket sort, deferred Unicode probe, and streaming `--no-sort` tests.
+namespace bfzf
+
+priv const PAD32_NL: str = "................................\n"
+priv const PAD64: str = "................................................................"
+
+priv fn filter_text(
+    text: [u8], o: Options, mut out: std.bytes.Bytes, stream: bool,
+) -> bool needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let stage: buf<u8> = std.buf.new<u8>()
+    filter_chunk(text, o, o.limit, mut out, mut stage, stream)? > 0
+}
+
+priv fn run_raw_words(
+    raw: [std.bytes.Bytes],
+) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { RawFault, OutFault, std.sys.IoError } {
+    run_options(parse_raw_args_from(raw)?, .Buffered)?
+}
+
+priv fn exec_stream_words(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let raw = raw_words(args)
+    exec_raw_words_with(raw.view_of(), .NativeStream)
+}
+
+priv fn parallel_hits(
+    text: [u8], plan: QueryPlan, mode: fuzzy.CaseMode, sep: u8, cap: u64, jobs: u64,
+) -> Vec<fuzzy.ScanHit> needs { std.tasks.Tasks } {
+    let width = if jobs <= 1 { 1u64 } else { std.num.min(jobs, std.tasks.Tasks.width()) }
+    let parts = split_records(text, sep, width)
+    if parts.len() <= 1 {
+        return collect_hits(text, plan, mode, sep, Records { pos: 0, stop: text.len() }, cap)
+    }
+    let runs = parallel_collect_runs(text, parts.view_of(), plan, "", mode, sep, false, false, cap)
+    let size: u64 = 0
+    for run in runs { size += run.len() }
+    merge_runs(runs.view_of(), size, cap)
+}
+
+priv fn push_pad(mut out: std.bytes.Bytes, blocks: u64) {
+    for _ in 0u64..blocks { out.push_str(PAD64) }
+}
+
+priv fn run_streamed(
+    text: [u8], args: [str],
+) -> (bool, Vec<u8>) needs { std.tasks.Tasks } fails { RawFault, std.sys.IoError } {
+    let o = parse_words(args)?
+    let out = std.bytes.Bytes.new()
+    let stage: buf<u8> = std.buf.new<u8>()
+    provide { std.sys.Stdio.Capture } {
+        let ok = filter_chunk(text, o, o.limit, mut out, mut stage, true)? > 0
+        (ok, std.sys.Stdio.Capture.stdout_bytes())
+    }
+}
+
+priv fn assert_par_eq(
+    text: [u8], base_args: [str],
+) needs { std.tasks.Tasks } fails { RawFault, std.sys.IoError } {
+    let a1: Vec<str> = ["-j", "1"]
+    let ap: Vec<str> = ["-j", "${MAX_JOBS}"]
+    for a in base_args { a1.push(a.clone()) }
+    for a in base_args { ap.push(a.clone()) }
+    let (ok1, out1) = run_streamed(text, a1.view_of())?
+    let (okp, outp) = run_streamed(text, ap.view_of())?
+    assert okp == ok1
+    assert std.bytes.eq(outp.view_of(), out1.view_of())
+}
+
+priv fn fake_stat(kind: std.sys.FileKind, dev: u64, inode: u64, inode_hi: u64) -> std.sys.Stat {
+    std.sys.Stat { kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode, inode_hi, dev }
+}
+
+/// Runs `--no-sort -f hit rec.txt` appending to `rec.txt` (`.None` calls public `exec_raw_words`).
+priv fn assert_append_once(
+    want: [u8], mode: Option<StdioMode>,
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = want.len()
+    let args = raw_words(["--no-sort", "-f", "hit", "rec.txt"])
+    provide { std.sys.Stdio = AppendFileStdio("rec.txt", n * 3u64) } {
+        let rc = match mode {
+            .None => exec_str_words(["--no-sort", "-f", "hit", "rec.txt"]),
+            .Some(m) => exec_raw_words_with(args.view_of(), m),
+        }
+        assert rc == 0u8
+    }
+    let got = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("rec.txt", mut got)?
+    assert got.len() == n * 2u64
+    assert std.bytes.eq(got.view_of()[0..n], want)
+    assert std.bytes.eq(got.view_of()[n..n * 2u64], want)
+}
+
+/// Overrides `stat_fd` for `target_fd` (or any fd when `target_fd < 0`); `.None` fails `Invalid`.
+priv layer FakeFdStatFs(target_fd: i32, reply: Option<std.sys.Stat>): std.sys.Fs
+    needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if target_fd < 0i32 || fd.borrow().raw_fd() == target_fd {
+            let .Some(st) = reply else { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+            return st
+        }
+        std.sys.Fs.stat_fd(fd)?
+    }
+    ..
+}
+
+priv layer AppendFileStdio(path: str, max_len: u64): std.sys.Stdio
+    needs { std.sys.Fs, std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.stat(path)?.len + bytes.len() > max_len {
+            fail std.sys.io(std.sys.IoKind.Invalid, path)
+        }
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "has_at_least_bytes stops early and matches exact 65536 boundary" {
+    assert has_at_least_bytes(b"", '\n', 0)
+    assert !has_at_least_bytes(b"ab", '\n', 3)
+    let buf = std.bytes.Bytes.with_capacity(STAGE_CAP * 2u64 + 16u64)
+    for _ in 0u64..(PAR_MIN_RECORDS - 1u64) { buf.push_byte('\n') }
+    push_pad(mut buf, (STAGE_CAP * 2u64 - PAR_MIN_RECORDS) / 64u64)
+    assert !has_at_least_bytes(buf.view_of(), '\n', PAR_MIN_RECORDS)
+    buf.push_byte('\n')
+    assert has_at_least_bytes(buf.view_of(), '\n', PAR_MIN_RECORDS)
+    assert !has_at_least_bytes(buf.view_of(), '\n', PAR_MIN_RECORDS + 1u64)
+    let head = std.bytes.Bytes.with_capacity(STAGE_CAP + 64u64)
+    for _ in 0u64..PAR_MIN_RECORDS { head.push_byte('\n') }
+    push_pad(mut head, STAGE_CAP / 64u64)
+    assert has_at_least_bytes(head.view_of(), '\n', PAR_MIN_RECORDS)
+}
+
+test "split_records and bucket_order_slices handle empty and skewed runs" {
+    assert split_records(b"", '\n', 8).len() == 0u64
+    assert split_records(b"single_no_nl", '\n', 4).len() == 1u64
+    assert split_records(b"single_nl\n", '\n', 4).len() == 1u64
+    assert split_records(b"a\nb\nc\n", '\n', 0).len() == 1u64
+    let cases: [([u8], u8, u64); 3] = [
+        (b"a\nb\nc\n", '\n', 3u64), (b"\n\n\n\n", '\n', 4u64), (b"x\0\0y\0z", 0u8, 8u64),
+    ]
+    for (data, sep, chunks) in cases {
+        let parts = split_records(data, sep, chunks)
+        let cur: u64 = 0
+        for i in 0u64..parts.len() {
+            assert parts[i].pos == cur
+            assert parts[i].stop > parts[i].pos
+            if i + 1 < parts.len() { assert data[parts[i].stop - 1] == sep }
+            cur = parts[i].stop
+        }
+        assert cur == data.len()
+    }
+    let r1: Vec<fuzzy.ScanHit> = []
+    let r2: Vec<fuzzy.ScanHit> = []
+    let flat: Vec<fuzzy.ScanHit> = []
+    for i in 0u64..300u64 {
+        let len_cr = ((8u64 + (i % 5u64)) << 1u64) | (i & 1u64)
+        let h = fuzzy.ScanHit { start: i * 80u64 + 3u64, len_cr, score: (i % 7u64).to_i64() - 3i64 }
+        if i < 140u64 { r1.push(h) } else { r2.push(h) }
+        flat.push(h)
+    }
+    let empty: [fuzzy.ScanHit; 0] = []
+    let runs: [[fuzzy.ScanHit]; 4] = [empty, r1.view_of(), empty, r2.view_of()]
+    for mode in 0u8..3u8 {
+        let hi_s: i64 = 0
+        let hi_f: i64 = 0
+        let got = bucket_order_slices(runs, flat.len(), mode, mut hi_s)
+        assert got is .Some
+        assert got == bucket_order_mode(flat.view_of(), mode, mut hi_f)
+        assert hi_s == hi_f
+    }
+}
+
+test "deferred BufProbe and slice bucket sort match serial on >= 65536-line input" {
+    let buf = std.bytes.Bytes.with_capacity(PAR_MIN_BYTES + 131_072u64)
+    for i in 0u64..66_000u64 {
+        if i % 200u64 == 0u64 { buf.push_str("pkg/socket_krnl_$i/main.blood\r\n") }
+        else { buf.push_str(PAD32_NL) }
+    }
+    buf.push_str("\u{017f}ocket_tail\n\u{212a}rnl_tail\ncaf\u{00e9}_tail")
+    assert buf.len() >= PAR_MIN_BYTES
+    let queries: [Vec<str>; 8] = [
+        ["-f", "main"], ["--score", "-f", "main"], ["--score", "-f", "krnl"],
+        ["--score", "-f", "'socket"], ["--color=always", "-f", "'socket"],
+        ["-f", "caf\u{00e9}"], ["-f", "zzzz_\u{00e9}"], ["--limit", "5", "-f", "main"],
+    ]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for q in queries { assert_par_eq(buf.view_of(), q.view_of())? }
+        // Both < 65536-line and single-part-after-split inputs resolve the deferred probe on 1T.
+        let skew = std.bytes.Bytes.with_capacity(PAR_MIN_BYTES + PAR_MIN_RECORDS + 64u64)
+        for _ in 0u64..PAR_MIN_RECORDS { skew.push_byte('\n') }
+        push_pad(mut skew, PAR_MIN_BYTES / 64u64)
+        skew.push_str("\u{017f}ocket_caf\u{00e9}")
+        assert_par_eq(skew.view_of(), ["--score", "-f", "'socket"])?
+        assert_par_eq(skew.view_of()[PAR_MIN_RECORDS..skew.len()], ["-f", "caf\u{00e9}"])?
+    }
+}
+
+test "stream_nosort stops early, preserves split boundaries, and keeps I/O error parity" {
+    let big = std.bytes.Bytes.with_capacity(STAGE_CAP * 3u64)
+    big.push_str("hit_1\nhit_2\nhit_3\nhit_4\n")
+    push_pad(mut big, (STAGE_CAP * 2u64) / 64u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(big.view_of())
+        assert exec_stream_words(["--no-sort", "--limit", "3", "hit"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "hit_1\nhit_2\nhit_3\n"
+        assert std.sys.Stdio.Capture.stdin_left() > 0u64
+    }
+    let edge = std.bytes.Bytes.with_capacity(STAGE_CAP * 3u64)
+    edge.push_str("alpha_0\n\n\0beta_0\0\n")
+    while edge.len() + 65u64 < STAGE_CAP { edge.push_str(PAD64) }
+    while edge.len() + 2u64 < STAGE_CAP { edge.push_byte('x') }
+    edge.push_str("a\r\n")
+    push_pad(mut edge, STAGE_CAP / 64u64 + 16u64)
+    edge.push_str("_beta_1\nbeta_tail")
+    let e_args: [Vec<str>; 4] = [
+        ["--no-sort", "-f", "a$"], ["--no-sort", "--limit", "3", "-f", "alpha | beta"],
+        ["--no-sort", "--limit=5", "-f", ""],
+        ["--no-sort", "--read0", "--print0", "--limit=2", "-f", "beta"],
+    ]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs } {
+        for args in e_args {
+            let (ok, want) = run_streamed(edge.view_of(), args.view_of())?
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed(edge.view_of())
+                assert exec_stream_words(args.view_of()) == (if ok { 0u8 } else { 1u8 })
+                assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes().view_of(), want.view_of())
+            }
+        }
+    }
+    provide { std.sim.SimDisk, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.SimFs, std.sys.Stdio.Capture } {
+            std.sys.write_text("ok.txt", "hit_a\nhit_b\nhit_c\n")?
+            std.sys.write_text("empty.txt", "")?
+            std.sys.Fs.make_dir_all("sub")?
+            assert exec_stream_words(["--no-sort", "--limit", "0", "hit", "missing.txt"]) == 2u8
+            assert exec_stream_words(["--no-sort", "--limit", "5", "hit", "missing.txt"]) == 2u8
+            assert exec_stream_words(["--no-sort", "--limit", "0", "hit", "sub"]) == 2u8
+            assert exec_stream_words(["--no-sort", "--limit", "0", "hit", "ok.txt"]) == 0u8
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+            assert exec_stream_words(["--no-sort", "--limit", "0", "zzz", "ok.txt"]) == 1u8
+            assert exec_stream_words(["--no-sort", "--limit", "0", "-f", "", "empty.txt"]) == 1u8
+            assert exec_stream_words(["--no-sort", "--limit", "2", "hit", "ok.txt"]) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "hit_a\nhit_b\n"
+        }
+        provide { std.sys.SimFs, std.sys.Stdio.BrokenPipe } {
+            assert exec_stream_words(["--no-sort", "--limit", "2", "hit", "ok.txt"]) == 0u8
+        }
+    }
+}
+
+test "stream_nosort caps spans, shrinks oversized buffers, and buffers self-append" {
+    let sample: [u8] = b"a\n0123456789\nz\nz\nz\nz\n"
+    assert next_stream_span(sample, 0, '\n', 6) == 2u64
+    assert next_stream_span(sample, 2, '\n', 6) == 13u64
+    assert next_stream_span(sample, 13, '\n', 6) == 19u64
+    assert next_stream_span(sample, 19, '\n', 6) == 21u64
+    assert next_stream_span(b"0123456789", 0, '\n', 4) == 10u64
+    let huge = std.bytes.Bytes.with_capacity(STREAM_MAX_BYTES * 2u64 + 64u64)
+    huge.push_str("head\ntail")
+    consume_stream_buf(mut huge, 5)
+    assert huge.cap() == STREAM_MAX_BYTES
+    assert std.bytes.eq(huge.view_of(), b"tail")
+    let keep = std.bytes.Bytes.with_capacity(STREAM_MAX_BYTES * 2u64)
+    keep.push_str("ab")
+    consume_stream_buf(mut keep, 1)
+    assert keep.cap() == STREAM_MAX_BYTES * 2u64
+    // Oversized record (> STREAM_MAX_BYTES) followed by dense short matching records.
+    let over = std.bytes.Bytes.with_capacity(STREAM_MAX_BYTES + 2_048u64)
+    push_pad(mut over, STREAM_MAX_BYTES / 64u64 + 1u64)
+    over.push_byte('\n')
+    for _ in 0u64..200u64 { over.push_str("z\n") }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Null } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(over.view_of())
+            assert exec_stream_words(["--no-sort", "-f", "z"]) == 0u8
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 400u64
+        }
+        assert stat_raw_fd(-1i32) is .None
+        provide { std.sys.Fs = FakeFdStatFs(9i32, .None) } {
+            assert stat_raw_fd(9i32) is .None
+        }
+        provide { std.sys.Fs = FakeFdStatFs(9i32, .Some(fake_stat(.File, 0, 0, 5))) } {
+            assert stat_raw_fd(9i32) is .Some(s) && s.file_id() is .Some(id) && id.high == 5u64
+        }
+        let rec = std.bytes.Bytes.with_capacity(STAGE_CAP * 2u64 + 65_536u64)
+        for _ in 0u64..16_000u64 { rec.push_str("hit_............................\n") }
+        let rec_str = rec.to_str()?
+        // Public exec_raw_words always buffers to EOF; matching real MemFs FileId also buffers.
+        std.sys.write_text("rec.txt", rec_str)?
+        assert_append_once(rec.view_of(), .None)?
+        std.sys.write_text("rec.txt", rec_str)?
+        let .Some(out_id) = std.sys.Fs.stat("rec.txt")?.file_id()
+            else { fail std.sys.io(.Invalid, "rec.txt") }
+        assert_append_once(rec.view_of(), .Some(.NativeFile { out_id: .Some(out_id) }))?
+        // Fail closed on equal/missing FileId or stat_fd Err; stream only on distinct or non-File.
+        let same_st = fake_stat(.File, out_id.dev, out_id.low, out_id.high)
+        let zero_st = fake_stat(.File, 1, 0, 0)
+        let diff_st = fake_stat(.File, out_id.dev, out_id.low + 1u64, out_id.high)
+        let diff_hi = fake_stat(.File, out_id.dev, out_id.low, out_id.high + 1u64)
+        let cases: [(Option<std.sys.FileId>, Option<std.sys.Stat>, bool); 8] = [
+            (.Some(out_id), .Some(same_st), true),
+            (.None, .Some(zero_st), true),
+            (.Some(out_id), .Some(zero_st), true),
+            (.None, .Some(same_st), true),
+            (.Some(out_id), .None, true),
+            (.Some(out_id), .Some(diff_st), false),
+            (.Some(out_id), .Some(diff_hi), false),
+            (.None, .Some(fake_stat(.Other, 1, 7, 0)), false),
+        ]
+        let args_in = raw_words(["--no-sort", "--limit", "1", "-f", "hit"])
+        for (oid, reply, must_buf) in cases {
+            let mode = StdioMode.NativeFile { out_id: oid }
+            provide { std.sys.Fs = FakeFdStatFs(0i32, reply), std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed(rec.view_of())
+                assert exec_raw_words_with(args_in.view_of(), mode) == 0u8
+                let left = std.sys.Stdio.Capture.stdin_left()
+                assert if must_buf { left == 0u64 } else { left > 0u64 }
+            }
+            if must_buf {
+                std.sys.write_text("rec.txt", rec_str)?
+                provide { std.sys.Fs = FakeFdStatFs(-1i32, reply) } {
+                    assert_append_once(rec.view_of(), .Some(mode))?
+                }
+            }
+        }
+        // stat_fd Err still exits 2 on a directory; NativeStream skips input stat_fd.
+        std.sys.Fs.make_dir_all("sub")?
+        let args_dir = raw_words(["--no-sort", "-f", "hit", "sub"])
+        provide { std.sys.Fs = FakeFdStatFs(-1i32, .None), std.sys.Stdio.Capture } {
+            let m = StdioMode.NativeFile { out_id: .Some(out_id) }
+            assert exec_raw_words_with(args_dir.view_of(), m) == 2u8
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+            std.sys.Stdio.Capture.feed(rec.view_of())
+            assert exec_raw_words_with(args_in.view_of(), .NativeStream) == 0u8
+            assert std.sys.Stdio.Capture.stdin_left() > 0u64
+        }
+        provide { std.sys.Fs = FakeFdStatFs(0i32, .Some(diff_st)), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(rec.view_of())
+            assert exec_raw_words(args_in.view_of()) == 0u8
+            assert std.sys.Stdio.Capture.stdin_left() == 0u64
+        }
+    }
+}

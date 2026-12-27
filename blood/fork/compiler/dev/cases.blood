@@ -1,0 +1,1004 @@
+/// A separately spawned, single-threaded supervisor owns the mapping. Test
+/// code, its process environment, globals, arena and signal handlers always
+/// live in a fresh child. Crashes never resume in the parent or another test.
+namespace blood.dev;
+
+pub const PR_SET_PDEATHSIG: i32 = 1i32
+pub const SYS_PIDFD_OPEN: i64 = 434i64
+
+
+@derive(Copy)
+@repr(C)
+priv struct DarwinSignalStack {
+    priv sp: u64 = 0
+    priv size: u64 = 0
+    priv flags: i32 = 0
+}
+
+@target(os: "linux", os: "macos")
+priv extern service WorkerSys {
+    @target(os: "linux")
+    fn clear_env() -> i32 = "clearenv";
+    @target(os: "macos")
+    fn unsetenv(key: str) -> i32 = "unsetenv";
+    @target(os: "linux")
+    fn parent_pid() -> i32 = "getppid";
+    @target(os: "linux")
+    fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl";
+    @target(os: "linux")
+    fn pidfd(nr: i64, ...pid: i64, flags: i64) -> i64 = "syscall";
+    @target(os: "macos")
+    fn sigaltstack(stack: Option<DarwinSignalStack>, mut previous: DarwinSignalStack) -> i32 = "sigaltstack";
+    fn fork_case() -> i32 fails { std.os.Errno } = "fork";
+    fn wait_id(idtype: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    fn group(pid: i32, pgid: i32) -> i32 = "setpgid";
+    fn dup(fd: i32, dst: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn chdir(dir: str) -> i32 = "chdir";
+    fn setenv(key: str, value: str, replace: i32) -> i32 = "setenv";
+    @indirect fn invoke(fp: u64, argc: i32, argv: Vec<str>, envp: Vec<str>) -> i32
+}
+
+priv service WaitIdProbe {
+    fn wait_id(idtype: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno }
+}
+
+priv layer SystemWaitIdProbe: WaitIdProbe needs { WorkerSys } {
+    fn wait_id(idtype: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno } {
+        if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+        WorkerSys.wait_id(idtype, id, mut info, options)?
+    }
+}
+
+@derive(bind.Pack)
+pub struct WorkerCase {
+    args: Vec<str>
+    cwd: str
+    env: Vec<str>
+    timeout_ns: u64
+}
+
+@derive(bind.Pack)
+pub struct WorkerCaseResult {
+    status: i32
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    timed_out: bool
+    elapsed_ms: u64
+    truncated: bool
+}
+
+@derive(bind.Pack)
+pub struct WorkerReply { pid: u32, results: Vec<WorkerCaseResult>, run_ns: u64 }
+
+pub struct WorkerOutputs { pid: u32, outputs: Vec<std.sys.BytesOutput>, run_ns: u64 }
+
+priv fn case_exit(code: i32) -> std.sys.Exit {
+    if code < 0 && code >= -255 { return .Signal { number: (0 - code).to_u8() } }
+    if code >= 0 && code <= 255 { return .Code { code: code.to_u8() } }
+    .Unknown
+}
+
+pub fn worker_results(reply: WorkerReply) -> WorkerOutputs {
+    let outputs: Vec<std.sys.BytesOutput> = Vec.with_capacity(reply.results.len())
+    for r in reply.results {
+        outputs.push(std.sys.BytesOutput {
+            status: case_exit(r.status), stdout: r.stdout.clone(), stderr: r.stderr.clone(),
+            timed_out: r.timed_out, elapsed_ms: r.elapsed_ms, truncated: r.truncated,
+        })
+    }
+    WorkerOutputs { pid: reply.pid, outputs, run_ns: reply.run_ns }
+}
+
+pub fn readable(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return false }
+    if ms == 0i32 { return std.os.term_poll(fd, std.os.POLLIN, 0i32) > 0i32 }
+    let deadline = if ms > 0 { std.rt.add_sat_u64(std.rt.monotonic_ns(), ms.to_u64() * 1_000_000u64) } else { 0u64 }
+    let left = ms
+    loop {
+        let rc: i32 = std.os.term_poll(fd, std.os.POLLIN, left)
+        if rc >= 0i32 { return rc > 0i32 }
+        if rc != -std.os.EINTR { return false }
+        if ms >= 0i32 {
+            left = std.os.remaining_ms(deadline, std.rt.monotonic_ns())
+            if left <= 0i32 { return false }
+        }
+    }
+}
+
+pub fn command(program: str, c: WorkerCase) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = c.args.clone()
+    cmd.cwd = c.cwd.clone()
+    cmd.timeout_ns = c.timeout_ns
+    cmd.env = .Some(c.env.clone())
+    cmd
+}
+
+// The batch poller and supervisor sockets predate the first pipes. A later
+// launch may fill low holes while an earlier child's read ends are still live.
+fn track_pipe(mut high: i32, pipe: std.sys.PipePair) {
+    if pipe.read > high { high = pipe.read }
+    if pipe.write > high { high = pipe.write }
+}
+
+fn close_case_fds(ready: i32, high: i32) needs { std.os.Libc } {
+    if high < 3i32 { return }
+    for fd in 3..high.to_u64() + 1 {
+        if fd.to_i32() != ready { std.sys.close_raw(fd.to_i32()) }
+    }
+}
+
+/// Duplicate `src` onto `dst` via `dup2`, retrying on `EINTR`. Returns `false` off POSIX or on
+/// any other errno.
+pub fn dup2_retry(src: i32, dst: i32) -> bool {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    provide { WorkerSys } {
+        loop {
+            match (try WorkerSys.dup(src, dst)) {
+                .Ok(_) => return true
+                .Err(e) => if e.code != std.os.EINTR { return false }
+            }
+        }
+    }
+}
+
+priv fn case_entry(cmd: std.sys.Command, entry: u64, mask: std.sys.SigSet, out: i32, err: i32, ready: i32, high: i32) -> i32 needs { WorkerSys, std.sys.ProcSys, std.os.Libc } {
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return 1 }
+    // Only the child creates its group. No test can observe inherited
+    // descriptors, the supervisor's blocked mask or a partial environment.
+    if out <= 2i32 || err <= 2i32 || out == err || (ready >= 0i32 && (ready <= 2i32 || ready == out || ready == err)) { return 1 }
+    if WorkerSys.group(0, 0) != 0 || !dup2_retry(out, 1) || !dup2_retry(err, 2) { return 1 }
+    close_case_fds(ready, high)
+    let prior = std.sys.SigSet { words: [0; 16] }
+    let restore = mask
+    if std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut restore, mut prior) != 0 { return 1 }
+    invoke_case(cmd, entry, ready)
+}
+
+/// Extract the owned variable name from a raw `KEY=VALUE` `environ` entry.
+/// Returns `None` when `=` is absent, the name is empty, or the name is not valid UTF-8.
+fn env_entry_key(entry: [u8]) -> Option<str> {
+    let eq = std.bytes.find_byte_opt(entry, 61u8) ?? return .None
+    if eq == 0u64 { return .None }
+    .Some(std.bytes.to_str(entry[0u64..eq]) ?? return .None)
+}
+
+/// Raw `environ` walk restricted to post-fork macOS cleanup and `cases_tests.blood`; intentionally
+/// bypasses `std.sys.Env.vars_bytes` so `clear_darwin_env` always observes (and fails closed on)
+/// bare or empty-key entries as well as live `unsetenv` mutations even if `Env` is snapshot-backed.
+fn raw_process_environ() -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    loop (i: u64 = 0u64) {
+        match std.rt.env_bytes_at(i) {
+            .Some(entry) => {
+                out.push(move entry)
+                continue(i + 1u64)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Clear every inherited variable on macOS, which has no `clearenv(3)`.
+/// Snapshots raw `environ` keys (`_NSGetEnviron()`) before calling `unsetenv`
+/// so mutation never shifts the array mid-scan. Fails closed (`false`) if any entry lacks `=`,
+/// has an empty or non-UTF-8 key, `unsetenv` returns non-zero, or any entry remains afterward.
+fn clear_darwin_env() -> bool needs { WorkerSys } {
+    if std.os.target_os() != 1u8 { return false }
+    let raw_entries: Vec<std.bytes.Bytes> = raw_process_environ()
+    let keys: Vec<str> = Vec.with_capacity(raw_entries.len())
+    for row in raw_entries {
+        keys.push(env_entry_key(row.view_of()) ?? return false)
+    }
+    for key in keys {
+        if WorkerSys.unsetenv(key) != 0 { return false }
+    }
+    raw_process_environ().len() == 0u64
+}
+
+/// Called only in a freshly forked child (from a single-threaded supervisor), after it has
+/// detached all supervisor FDs and restored the target signal mask. Clears the inherited
+/// environment (`clearenv` on Linux; snapshot-and-`unsetenv` on macOS), refuses `cmd.env == None`
+/// with exit code `1` (callers must pass an explicit environment), installs `cmd.env`, switches
+/// to `cmd.cwd`, writes the ready byte when `ready >= 0`, and invokes `entry`. Returns `1`
+/// before signaling `ready` on any setup failure.
+pub fn child_main(cmd: std.sys.Command, entry: u64, ready: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return 1 }
+    provide { WorkerSys } { invoke_case(cmd, entry, ready) }
+}
+
+priv fn invoke_case(cmd: std.sys.Command, entry: u64, ready: i32) -> i32 needs { WorkerSys, std.os.Libc } {
+    if std.os.target_os() != 1u8 && std.os.target_os() != 0u8 { return 1 }
+    let env = cmd.env ?? return 1
+    if std.os.linux() && WorkerSys.clear_env() != 0 { return 1 }
+    if std.os.target_os() == 1u8 && !clear_darwin_env() { return 1 }
+    // Drop any pre-fork supervisor env snapshot so the child rebuilds from its own `environ`
+    // (nothing between here and `WorkerSys.invoke` reads `Env.Snapshot`).
+    std.rt.atomic_store_at<u64>(std.rt.root_at(std.rt.ROOT_ENV_SNAPSHOT), 0u64, std.sync.Ordering.Release)
+    if WorkerSys.chdir(cmd.cwd) != 0 { return 1 }
+    for word in env {
+        let pair = std.text.split_once(word, "=") ?? return 1
+        if WorkerSys.setenv(pair.before, pair.after, 1) != 0 { return 1 }
+    }
+    let argv: Vec<str> = [cmd.program.clone()]
+    for word in cmd.args { argv.push(word.clone()) }
+    if ready >= 0 {
+        std.os.write_raw_all(ready, b"R") ?? return 1
+        std.sys.close_raw(ready)
+    }
+    let status = WorkerSys.invoke(entry, argv.len().to_i32(), argv, env)
+    flush_stdio()
+    status
+}
+
+pub const MAX_DRAIN_PER_CALL: u64 = 1_048_576u64
+
+priv struct CaseSlot {
+    priv index: u64
+    priv pid: i32
+    priv pidfd: i32 = -1i32
+    priv pidfd_ready: bool = false
+    priv out_fd: i32
+    priv err_fd: i32
+    priv out: Vec<u8> = []
+    priv err: Vec<u8> = []
+    priv started: u64
+    priv limit_ns: u64
+    priv timed_out: bool = false
+    priv truncated: bool = false
+}
+
+priv enum ReadyState {
+    Ready,
+    Disconnected,
+    TimedOut,
+    Failed,
+}
+
+priv enum DrainMode {
+    Yield,
+    Final,
+}
+
+priv enum DrainResult {
+    More,
+    Eof,
+    Overflow,
+    Error,
+}
+
+/// A sentinel `WorkerCaseResult` for an uncompleted case slot (status `256`).
+pub fn blank_case_result() -> WorkerCaseResult {
+    WorkerCaseResult { status: 256i32, stdout: [], stderr: [], timed_out: false, elapsed_ms: 0u64, truncated: false }
+}
+
+priv fn exit_code_of(raw_status: i32) -> i32 {
+    match std.sys.wait_exit(raw_status) {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => 256i32
+    }
+}
+
+priv fn hold_batch_signals() -> std.sys.SigSet needs { std.sys.ProcSys } {
+    let prior = std.sys.SigSet { words: [0u64; 16] }
+    if !(std.os.target() is .Linux | .MacOs) { return prior }
+    let guard = std.sys.SigSet { words: [0u64; 16] }
+    guard.words[0] = std.sys.BATCH_GUARD_BITS
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut guard, mut prior)
+    prior
+}
+
+priv fn release_batch_signals(prior: std.sys.SigSet) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let set = prior
+    let was = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut set, mut was)
+}
+
+priv fn batch_signal_pending(prior: std.sys.SigSet) -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.sigpending(mut set)
+    (set.words[0] & std.sys.BATCH_GUARD_BITS & ~prior.words[0]) != 0u64
+}
+
+/// Request `SIGKILL` if `parent` dies, then check `getppid()` to close the fork-to-prctl race.
+priv fn arm_pdeathsig(parent: i32) needs { WorkerSys, std.sys.ProcSys } {
+    if !std.os.linux() { return }
+    let _ = WorkerSys.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64(), 0u64, 0u64, 0u64)
+    if WorkerSys.parent_pid() != parent { std.sys.ProcSys._exit(126i32) }
+}
+
+/// Returns `true` when `SIGCHLD` is `SIG_IGN` or sets `SA_NOCLDWAIT` (so the kernel may auto-reap
+/// exiting children without leaving a zombie pinned for `WNOWAIT`/`reap_pid`), or if querying
+/// `sigaction(2)` fails.
+priv fn sigchld_auto_reaps() -> bool needs { std.sys.ProcSys } {
+    if std.os.linux() {
+        let old = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        loop {
+            match (try std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .None, mut old)) {
+                .Ok(_) => return old.handler == std.os.SIG_IGN || (old.flags & 0x0000_0002i32) != 0i32
+                .Err(e) => if e.code != std.os.EINTR { return true }
+            }
+        }
+    }
+    if std.os.target_os() == 1u8 {
+        let old = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+        loop {
+            match (try std.sys.ProcSys.darwin_sigaction(std.os.SIGCHLD, .None, mut old)) {
+                .Ok(_) => return old.handler == std.os.SIG_IGN || (old.flags & 0x0020i32) != 0i32
+                .Err(e) => if e.code != std.os.EINTR { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Signal both the case's process group `-pid` and `pid` directly. Call only while `pid` is still
+/// an unreaped direct child. Calling `kill(pid, SIGKILL)` unconditionally ensures a case that
+/// switched process groups while leaving a grandchild in `-pid` is still terminated.
+priv fn kill_case_group(pid: i32) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) || pid <= 1i32 { return }
+    let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+}
+
+@derive(Copy)
+priv enum CleanupOwnership {
+    KillAndReap,
+    Skip,
+}
+
+/// Fallback ownership check via `waitpid(pid, &st, WNOHANG)` when `waitid` fails with a
+/// non-`ECHILD` error (e.g. `ENOSYS` or `EPERM`). Returns `.KillAndReap` only while `waitpid`
+/// reports `pid` is still running (`0`). When `waitpid` returns `pid` (just reaped by us),
+/// `ECHILD` (lost/auto-reaped), or another error, returns `.Skip` without signaling or reaping again.
+priv fn cleanup_ownership_on_waitid_err(pid: i32) -> CleanupOwnership needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Linux | .MacOs) || pid <= 1i32 { return .Skip }
+    let st = std.sys.SpawnStatus { value: 0i32 }
+    loop {
+        match (try std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)) {
+            .Ok(done) => return if done == 0i32 { .KillAndReap } else { .Skip }
+            .Err(e) => if e.code != std.os.EINTR { return .Skip }
+        }
+    }
+}
+
+priv fn probe_cleanup_ownership(pid: i32) -> CleanupOwnership needs { WaitIdProbe, std.sys.ProcSys } {
+    if pid <= 1i32 { return .Skip }
+    match (try probe_child_nowait(pid)) {
+        .Ok(.Running) | .Ok(.Exited) => .KillAndReap
+        .Ok(.Lost) => .Skip
+        .Err(_) => cleanup_ownership_on_waitid_err(pid)
+    }
+}
+
+priv fn kill_and_reap_if_owned(pid: i32) needs { WaitIdProbe, std.sys.ProcSys } {
+    if pid <= 1i32 || sigchld_auto_reaps() { return }
+    if probe_cleanup_ownership(pid) is .KillAndReap {
+        kill_case_group(pid)
+        let _ = reap_pid(pid)
+    }
+}
+
+/// Non-blocking check for client disconnect (EOF, `POLLHUP`, `POLLERR`, `POLLNVAL`) or unexpected
+/// post-commit socket readability. After sending the commit packet, the worker protocol sends no
+/// further bytes until the worker replies, so any readiness event cancels the running batch.
+priv fn client_disconnected(fd: i32) -> bool needs { std.os.Libc } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return false }
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    loop {
+        fds.items[0].revents = 0i16
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), 0i32)) {
+            .Ok(n) => return n > 0i32 && fds.items[0].revents != 0i16
+            .Err(e) => if e.code != std.os.EINTR { return false }
+        }
+    }
+}
+
+priv fn wait_ready_or_cancel(ready_fd: i32, client_fd: i32, ms: i32) -> ReadyState needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return .Failed }
+    let fds = std.os.poll_batch(ready_fd, std.os.POLLIN)
+    let nfds: u64 = if client_fd >= 0i32 {
+        fds.items[1] = std.os.PollFd { fd: client_fd, events: std.os.POLLIN, revents: 0i16 }
+        2u64
+    } else {
+        1u64
+    }
+    let deadline = if ms > 0i32 { deadline_after_ms(ms.to_u64()) } else { 0u64 }
+    let left = ms
+    loop {
+        fds.items[0].revents = 0i16
+        if nfds == 2u64 { fds.items[1].revents = 0i16 }
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), left)) {
+            .Ok(n) => {
+                if n > 0i32 {
+                    if nfds == 2u64 && fds.items[1].revents != 0i16 { return .Disconnected }
+                    if fds.items[0].revents != 0i16 { return .Ready }
+                }
+            }
+            .Err(e) => if e.code != std.os.EINTR { return .Failed }
+        }
+        if ms >= 0i32 {
+            left = std.os.remaining_ms(deadline, std.rt.monotonic_ns())
+            if left == 0i32 { return .TimedOut }
+        }
+    }
+}
+
+priv fn deregister_slot_fds(mut poller: std.sys.Poller, slot: CaseSlot) needs { std.sys.Poll } {
+    if slot.out_fd >= 0i32 { std.sys.Poll.deregister(mut poller, slot.out_fd) ?? () }
+    if slot.err_fd >= 0i32 { std.sys.Poll.deregister(mut poller, slot.err_fd) ?? () }
+}
+
+priv fn close_slot_fds_polled(mut poller: std.sys.Poller, mut slot: CaseSlot) needs { std.os.Libc, std.sys.Poll } {
+    if slot.out_fd >= 0i32 {
+        if !slot.timed_out { std.sys.Poll.deregister(mut poller, slot.out_fd) ?? () }
+        std.sys.close_raw(slot.out_fd)
+        slot.out_fd = -1i32
+    }
+    if slot.err_fd >= 0i32 {
+        if !slot.timed_out { std.sys.Poll.deregister(mut poller, slot.err_fd) ?? () }
+        std.sys.close_raw(slot.err_fd)
+        slot.err_fd = -1i32
+    }
+    if slot.pidfd >= 0i32 {
+        if !slot.pidfd_ready { std.sys.Poll.deregister(mut poller, slot.pidfd) ?? () }
+        std.sys.close_raw(slot.pidfd)
+        slot.pidfd = -1i32
+    }
+}
+
+priv fn cleanup_active(mut active: Vec<CaseSlot>) needs { std.os.Libc, std.sys.ProcSys, WaitIdProbe } {
+    if !(std.os.target() is .Linux | .MacOs) { active.clear(); return }
+    let auto_reap = sigchld_auto_reaps()
+    for item in mut active {
+        let pid = item.pid
+        if pid > 1i32 {
+            if auto_reap {
+                item.pid = -1i32
+            } else if probe_cleanup_ownership(pid) is .KillAndReap {
+                kill_case_group(pid)
+            } else {
+                item.pid = -1i32
+            }
+        }
+        if item.out_fd >= 0i32 { std.sys.close_raw(item.out_fd); item.out_fd = -1i32 }
+        if item.err_fd >= 0i32 { std.sys.close_raw(item.err_fd); item.err_fd = -1i32 }
+        if item.pidfd >= 0i32 { std.sys.close_raw(item.pidfd); item.pidfd = -1i32 }
+    }
+    for item in mut active {
+        let pid = item.pid
+        if pid > 1i32 {
+            let _ = reap_pid(pid)
+            item.pid = -1i32
+        }
+    }
+    active.clear()
+}
+
+/// Drain up to `MAX_DRAIN_PER_CALL` bytes from non-blocking pipe `fd` into `out`.
+/// Returns `.Overflow` on the first byte past `max_capture` (matching `std.sys.run_prepared_batch`'s
+/// `EFBIG` hard stop so an untimed writer cannot hold the worker open indefinitely).
+priv fn drain_case_pipe_limited(
+    fd: i32,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<u8>,
+    mut truncated: bool,
+    mode: DrainMode,
+    max_capture: u64,
+) -> DrainResult needs { std.os.Libc } {
+    if fd < 0i32 { return .Error }
+    let drained: u64 = 0u64
+    while drained < MAX_DRAIN_PER_CALL {
+        let want = MAX_DRAIN_PER_CALL - drained
+        let chunk = if want < std.sys.READ_CHUNK { want } else { std.sys.READ_CHUNK }
+        let slice = scratch.slice_mut(0u64, chunk)
+        let n = match (try std.sys.read_raw(fd, mut slice)) {
+            .Ok(got) => got
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return .More }
+                return .Error
+            }
+        }
+        if n == 0u64 { return .Eof }
+        drained += n
+        if out.len() >= max_capture || n > max_capture - out.len() {
+            return .Overflow
+        }
+        out.push_bytes(slice[0u64..n])
+    }
+    if mode is .Final {
+        loop {
+            let probe = scratch.slice_mut(0u64, 1u64)
+            match (try std.sys.read_raw(fd, mut probe)) {
+                .Ok(got) => {
+                    if got == 0u64 { return .Eof }
+                    if out.len() >= max_capture { return .Overflow }
+                    truncated = true
+                    return .More
+                }
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    return if e.code == std.os.EAGAIN { .More } else { .Error }
+                }
+            }
+        }
+    }
+    .More
+}
+
+priv fn find_active_slot(active: Vec<CaseSlot>, index: u64) -> Option<u64> {
+    for i in 0u64..active.len() {
+        if active[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn count_watched_fds(active: Vec<CaseSlot>) -> u64 {
+    let open: u64 = 0u64
+    for i in 0u64..active.len() {
+        if active[i].pidfd >= 0i32 && !active[i].pidfd_ready { open += 1u64 }
+        if active[i].timed_out { continue }
+        if active[i].out_fd >= 0i32 { open += 1u64 }
+        if active[i].err_fd >= 0i32 { open += 1u64 }
+    }
+    open
+}
+
+priv fn poll_timeout_ns(active: Vec<CaseSlot>, open: u64, idle_us: i32) -> u64 {
+    let now = std.rt.monotonic_ns()
+    let cap: u64 = if open == 0u64 { idle_us.to_u64() * 1000u64 } else { 10_000_000u64 }
+    for i in 0u64..active.len() {
+        if active[i].timed_out && cap > 1_000_000u64 { cap = 1_000_000u64 }
+        let limit_ns = active[i].limit_ns
+        if limit_ns > 0u64 {
+            let started = active[i].started
+            let spent = if now > started { now - started } else { 0u64 }
+            if spent >= limit_ns { return 0u64 }
+            let left = limit_ns - spent
+            if left < cap { cap = left }
+        }
+    }
+    if cap < 1_000_000u64 { 1_000_000u64 } else { cap }
+}
+
+@derive(Copy)
+priv enum ProbeWait {
+    Running,
+    Exited,
+    Lost,
+}
+
+/// Non-blocking exit probe via `waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT)`.
+/// Leaves an exited child as an unreaped zombie so its PID/PGID cannot be recycled while the
+/// caller kills its process group and runs the final pipe drain on every exit before calling
+/// `reap_pid`. Returns `.Lost` on `ECHILD` so callers never signal a released/recycled PID.
+priv fn probe_child_nowait(pid: i32) -> ProbeWait needs { WaitIdProbe } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX test worker" } }
+    if pid <= 0i32 { return .Lost }
+    let p_pid: i32 = 1i32
+    let wexited: i32 = 4i32
+    let wnowait: i32 = if std.os.target() is .Linux { 0x0100_0000i32 } else { 0x0000_0020i32 }
+    let opts: i32 = wexited | std.sys.WNOHANG | wnowait
+    loop {
+        let info = std.sys.WaitSigInfo.zero()
+        match (try WaitIdProbe.wait_id(p_pid, pid.to_u32(), mut info, opts)) {
+            .Ok(_) => {
+                let info_pid = if std.os.target() is .Linux { info.word4 } else { info.word3 }
+                return if info.signo != 0i32 && info_pid == pid { .Exited } else { .Running }
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.ECHILD { return .Lost }
+                fail Fallback { reason: "wait test case" }
+            }
+        }
+    }
+}
+
+/// Poll slice in milliseconds bounded by both `rem_ready` and the earliest active slot deadline.
+/// Returns `0` when at least one active slot's deadline has already elapsed at `now`.
+priv fn ready_poll_slice_ms(active: Vec<CaseSlot>, now: u64, rem_ready: i32) -> i32 {
+    if rem_ready <= 0i32 { return 0i32 }
+    let slice: i32 = rem_ready
+    for i in 0u64..active.len() {
+        let limit_ns = active[i].limit_ns
+        if limit_ns == 0u64 { continue }
+        let started = active[i].started
+        let spent = if now > started { now - started } else { 0u64 }
+        if spent >= limit_ns { return 0i32 }
+        let left_ms = std.os.remaining_ms(limit_ns, spent)
+        if left_ms < slice { slice = left_ms }
+    }
+    slice
+}
+
+/// Kill any active slot whose deadline elapsed while still running; clear `limit_ns` on already-
+/// exited expired slots (without setting `timed_out`) so startup polling does not spin on them.
+priv fn expire_active_deadlines(mut active: Vec<CaseSlot>, mut poller: std.sys.Poller) needs { WaitIdProbe, std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { Fallback } {
+    for item in mut active {
+        let limit_ns = item.limit_ns
+        if limit_ns == 0u64 { continue }
+        let now = std.rt.monotonic_ns()
+        let started = item.started
+        if !(now > started && now - started >= limit_ns) { continue }
+        let pid = item.pid
+        match probe_child_nowait(pid)? {
+            .Running => {
+                kill_case_group(pid)
+                item.timed_out = true
+                item.limit_ns = 0u64
+                deregister_slot_fds(mut poller, item)
+            }
+            .Exited => { item.limit_ns = 0u64 }
+            .Lost => {
+                item.pid = -1i32
+                fail Fallback { reason: "wait test case" }
+            }
+        }
+    }
+}
+
+/// Wait up to `timeout_ms` for `ready_fd` (or `client_fd` disconnect / signal) while servicing
+/// active sibling deadlines so a slow child startup cannot mask an over-deadline sibling.
+priv fn wait_ready_with_active(
+    ready_fd: i32,
+    client_fd: i32,
+    timeout_ms: u64,
+    mask: std.sys.SigSet,
+    mut active: Vec<CaseSlot>,
+    mut poller: std.sys.Poller,
+) -> ReadyState needs { WaitIdProbe, std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { Fallback } {
+    let ready_deadline = deadline_after_ms(timeout_ms)
+    loop {
+        if batch_signal_pending(mask) { fail Fallback { reason: "worker interrupted" } }
+        let now = std.rt.monotonic_ns()
+        let rem_ready = std.os.remaining_ms(ready_deadline, now)
+        if rem_ready == 0i32 { return .TimedOut }
+        let step_ms = ready_poll_slice_ms(active, now, rem_ready)
+        if step_ms == 0i32 {
+            expire_active_deadlines(mut active, mut poller)?
+            continue
+        }
+        match wait_ready_or_cancel(ready_fd, client_fd, step_ms) {
+            .TimedOut => expire_active_deadlines(mut active, mut poller)?
+            other => return other
+        }
+    }
+}
+
+/// Darwin copies the provider's signal handlers and mapping across fork, but
+/// clears the thread's alternate stack. Restore it before unblocking signals.
+priv fn fork_test_case() -> i32 needs { WorkerSys, std.sys.ProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if std.os.linux() { return WorkerSys.fork_case()? }
+    let stack = DarwinSignalStack {}
+    let enabled = WorkerSys.sigaltstack(.None, mut stack) == 0 && stack.sp != 0 && stack.flags == 0
+    let pid = WorkerSys.fork_case()?
+    if pid == 0 && enabled {
+        let old = DarwinSignalStack {}
+        if WorkerSys.sigaltstack(.Some(stack), mut old) != 0 { std.sys.ProcSys._exit(1) }
+    }
+    pid
+}
+
+priv fn launch_case_slot(
+    cmd: std.sys.Command,
+    mask: std.sys.SigSet,
+    entry: u64,
+    trace: Option<CaseTrace>,
+    index: u64,
+    client_fd: i32,
+    mut active: Vec<CaseSlot>,
+    mut high: i32,
+    mut poller: std.sys.Poller,
+) -> CaseSlot needs { WorkerSys, WaitIdProbe, std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX test worker" } }
+    let out = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let err = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let ready = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let started = std.rt.monotonic_ns()
+    let handed_off = false
+    defer {
+        if ready.read >= 0i32 { std.sys.close_raw(ready.read) }
+        if ready.write >= 0i32 { std.sys.close_raw(ready.write) }
+        if out.write >= 0i32 { std.sys.close_raw(out.write) }
+        if err.write >= 0i32 { std.sys.close_raw(err.write) }
+        if !handed_off && out.read >= 0i32 { std.sys.close_raw(out.read) }
+        if !handed_off && err.read >= 0i32 { std.sys.close_raw(err.read) }
+    }
+    let _ = std.sys.ProcSys.pipe(mut out) ?? fail Fallback { reason: "could not start test case" }
+    let _ = std.sys.ProcSys.pipe(mut err) ?? fail Fallback { reason: "could not start test case" }
+    let _ = std.sys.ProcSys.pipe(mut ready) ?? fail Fallback { reason: "could not start test case" }
+    track_pipe(mut high, out)
+    track_pipe(mut high, err)
+    track_pipe(mut high, ready)
+    let parent = std.os.current_pid().to_i32()
+    flush_stdio()
+    let pid = fork_test_case() ?? fail Fallback { reason: "could not start test case" }
+    if pid == 0i32 {
+        arm_pdeathsig(parent)
+        if trace is .Some(t) { std.rt.cell_store_at<u64>(t.pointer, t.words + index * 8u64) }
+        let status = case_entry(cmd, entry, mask, out.write, err.write, ready.write, high)
+        std.sys.ProcSys._exit(status)
+    }
+    // Separate setup failure (EOF) from every possible user exit code.
+    // Also watch `client_fd` so a driver abort during setup kills the child promptly.
+    std.sys.close_raw(ready.write)
+    ready.write = -1i32
+    if pid <= 1i32 { fail Fallback { reason: "could not start test case" } }
+    let ack = [0u8; 1]
+    let ready_state = try {
+        wait_ready_with_active(ready.read, client_fd, 5000u64, mask, mut active, mut poller)?
+    } catch {
+        err => {
+            kill_and_reap_if_owned(pid)
+            fail err
+        }
+    }
+    match ready_state {
+        .Disconnected => {
+            kill_and_reap_if_owned(pid)
+            fail Fallback { reason: "worker client disconnected" }
+        }
+        .Failed | .TimedOut => {
+            kill_and_reap_if_owned(pid)
+            fail Fallback { reason: "could not start test case" }
+        }
+        .Ready => {
+            let got = loop {
+                match (try std.sys.read_raw(ready.read, mut ack)) {
+                    .Ok(n) => break n
+                    .Err(e) => if e.code != std.os.EINTR { break 0u64 }
+                }
+            }
+            if got != 1u64 {
+                kill_and_reap_if_owned(pid)
+                fail Fallback { reason: "could not start test case" }
+            }
+        }
+    }
+    let pfd: i32 = if std.os.linux() {
+        WorkerSys.pidfd(SYS_PIDFD_OPEN, pid.to_i64(), 0i64).to_i32()
+    } else {
+        -1i32
+    }
+    if pfd >= 0i32 && pfd > high { high = pfd }
+    let nb_ok = (try std.os.fcntl_nonblocking(out.read, true)).is_ok()
+        && (try std.os.fcntl_nonblocking(err.read, true)).is_ok()
+    let base_tok = 1u64 + index * 3u64
+    let out_reg = nb_ok && (try std.sys.Poll.register(mut poller, out.read, std.sys.Token { raw: base_tok }, std.sys.Interest.of(.Readable))).is_ok()
+    let err_reg = out_reg && (try std.sys.Poll.register(mut poller, err.read, std.sys.Token { raw: base_tok + 1u64 }, std.sys.Interest.of(.Readable))).is_ok()
+    let pfd_reg = err_reg && (pfd < 0i32 || (try std.sys.Poll.register(mut poller, pfd, std.sys.Token { raw: base_tok + 2u64 }, std.sys.Interest.of(.Readable))).is_ok())
+    if !pfd_reg {
+        if err_reg { std.sys.Poll.deregister(mut poller, err.read) ?? () }
+        if out_reg { std.sys.Poll.deregister(mut poller, out.read) ?? () }
+        if pfd >= 0i32 { std.sys.close_raw(pfd) }
+        kill_and_reap_if_owned(pid)
+        fail Fallback { reason: "register test case descriptors" }
+    }
+    handed_off = true
+    CaseSlot { index, pid, pidfd: pfd, pidfd_ready: false, out_fd: out.read, err_fd: err.read, started, limit_ns: cmd.timeout_ns }
+}
+
+/// Run `cmds` in isolated forked children with up to `width` active at once.
+/// When `client_fd >= 0`, watches it (without closing it) for EOF/HUP/ERR or unexpected
+/// readability and immediately stops refilling, kills (`SIGKILL`) and reaps every active child
+/// process group, and fails with `Fallback` so the caller can retire its listener and exit.
+pub fn run_cases(entry: u64, cmds: Vec<std.sys.Command>, width: u64, client_fd: i32) -> WorkerReply fails { Fallback } {
+    run_prepared_cases(entry, cmds, width, .None, client_fd)?
+}
+
+/// Local only. Each child installs its own shared word address into a
+/// fork-private pointer before invocation. The owner keeps one u64 per
+/// command mapped until the entire batch returns, including on failure.
+@derive(Copy)
+pub struct CaseTrace { pointer: u64, words: u64 }
+
+/// The POSIX window launches at most once per command in submission order, returning results in
+/// submission order. On Linux each child arms `PR_SET_PDEATHSIG` and is watched via `pidfd_open`
+/// (falling back to `waitid(..., WNOWAIT)` polling when unavailable). Exited children stay
+/// unreaped (`WNOWAIT`) across process-group `SIGKILL` and final pipe drain so their PID/PGID
+/// cannot be recycled before `reap_pid`. When `client_fd >= 0`, monitors the borrowed descriptor
+/// for disconnect/readability before each launch, during readiness handshake, and during every
+/// poll wait, aborting and reaping all active process groups on trigger. Exceeding
+/// `std.sys.MAX_CAPTURE_BYTES` on stdout or stderr also fails closed and cleans up all active
+/// child process groups. Callers must invoke this from a single-threaded supervisor with a stable
+/// `SIGCHLD` disposition (not `SIG_IGN` or `SA_NOCLDWAIT`).
+pub fn run_prepared_cases(entry: u64, cmds: Vec<std.sys.Command>, width: u64, trace: Option<CaseTrace>, client_fd: i32) -> WorkerReply fails { Fallback } {
+    run_prepared_cases_capped(entry, cmds, width, trace, client_fd, 2i32, std.sys.MAX_CAPTURE_BYTES)?
+}
+
+/// Like `run_prepared_cases`, closing descriptors up through `base_high` (in addition to
+/// descriptors opened during the batch) in each child and failing closed on the first byte
+/// past `max_capture` on either stdout or stderr.
+pub fn run_prepared_cases_capped(entry: u64, cmds: Vec<std.sys.Command>, width: u64, trace: Option<CaseTrace>, client_fd: i32, base_high: i32, max_capture: u64) -> WorkerReply fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX test worker" } }
+    if provide { std.os.Libc } { client_disconnected(client_fd) } {
+        fail Fallback { reason: "worker client disconnected" }
+    }
+    if cmds.len() == 0u64 {
+        return WorkerReply { pid: std.os.current_pid(), results: [], run_ns: 0u64 }
+    }
+    provide { std.os.Libc, WorkerSys, std.sys.ProcSys, std.sys.Poll.Live } {
+        provide { SystemWaitIdProbe } {
+            run_prepared_cases_with_probe(entry, cmds, width, trace, client_fd, base_high, max_capture)?
+        }
+    }
+}
+
+priv fn run_prepared_cases_with_probe(entry: u64, cmds: Vec<std.sys.Command>, width: u64, trace: Option<CaseTrace>, client_fd: i32, base_high: i32, max_capture: u64) -> WorkerReply needs { std.os.Libc, WorkerSys, WaitIdProbe, std.sys.ProcSys, std.sys.Poll } fails { Fallback } {
+    if !(std.os.target() is .Linux | .MacOs) { fail Fallback { reason: "POSIX test worker" } }
+    let start = std.rt.monotonic_ns()
+    let limit = if width < 1u64 { 1u64 } else if width > 64u64 { 64u64 } else { width }
+    let results: Vec<WorkerCaseResult> = Vec.with_capacity(cmds.len())
+    for _ in 0u64..cmds.len() { results.push(blank_case_result()) }
+    {
+        if sigchld_auto_reaps() { fail Fallback { reason: "SIGCHLD is ignored or auto-reaped" } }
+        let prior = hold_batch_signals()
+        defer release_batch_signals(prior)
+        let poller = std.sys.Poll.open() ?? fail Fallback { reason: "open test poller" }
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        let high: i32 = if base_high < 2i32 { 2i32 } else { base_high }
+        if poller.fd > high { high = poller.fd }
+        if client_fd >= 0i32 {
+            if client_fd > high { high = client_fd }
+            std.sys.Poll.register(mut poller, client_fd, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))
+                ?? fail Fallback { reason: "watch worker client" }
+        }
+        let active: Vec<CaseSlot> = []
+        defer cleanup_active(mut active)
+        let scratch = std.bytes.Bytes.zeroed(std.sys.READ_CHUNK)
+        let events: Vec<std.sys.PollEvent> = []
+        let next: u64 = 0u64
+        let idle_us: i32 = 1000i32
+        while next < cmds.len() || active.len() > 0u64 {
+            if batch_signal_pending(prior) { fail Fallback { reason: "worker interrupted" } }
+            if client_disconnected(client_fd) { fail Fallback { reason: "worker client disconnected" } }
+            while active.len() < limit && next < cmds.len() {
+                if batch_signal_pending(prior) { fail Fallback { reason: "worker interrupted" } }
+                if client_disconnected(client_fd) { fail Fallback { reason: "worker client disconnected" } }
+                let slot = launch_case_slot(cmds[next], prior, entry, trace, next, client_fd, mut active, mut high, mut poller)?
+                active.push(move slot)
+                next += 1u64
+                idle_us = 1000i32
+            }
+            let reaped = false
+            let i: u64 = 0u64
+            while i < active.len() {
+                if client_disconnected(client_fd) { fail Fallback { reason: "worker client disconnected" } }
+                let pid = active[i].pid
+                let exited = match probe_child_nowait(pid)? {
+                    .Lost => {
+                        // Child was already reaped externally (e.g. `SIGCHLD = SIG_IGN`); drop
+                        // ownership before failing so `cleanup_active` never signals a recycled PID.
+                        active[i].pid = -1i32
+                        fail Fallback { reason: "wait test case" }
+                    }
+                    .Exited => true
+                    .Running => false
+                }
+                if exited {
+                    // Keep `pid` in `active` (unreaped zombie via `WNOWAIT`) across the group
+                    // kill and final drain so its PID/PGID cannot be recycled before `reap_pid`.
+                    // Surviving grandchildren in the child's process group are killed before the
+                    // final drain, and an overflow still triggers `defer cleanup_active`.
+                    kill_case_group(pid)
+                    let out_fd = active[i].out_fd
+                    if out_fd >= 0i32 {
+                        let out_drain = drain_case_pipe_limited(out_fd, mut scratch, mut active[i].out, mut active[i].truncated, .Final, max_capture)
+                        if out_drain is .Overflow { fail Fallback { reason: "test output exceeded limit" } }
+                        if out_drain is .Error { fail Fallback { reason: "test output read failed" } }
+                    }
+                    let err_fd = active[i].err_fd
+                    if err_fd >= 0i32 {
+                        let err_drain = drain_case_pipe_limited(err_fd, mut scratch, mut active[i].err, mut active[i].truncated, .Final, max_capture)
+                        if err_drain is .Overflow { fail Fallback { reason: "test output exceeded limit" } }
+                        if err_drain is .Error { fail Fallback { reason: "test output read failed" } }
+                    }
+                    let raw_status = match reap_pid(pid) {
+                        .Some(st) => st
+                        .None => {
+                            active[i].pid = -1i32
+                            fail Fallback { reason: "wait test case" }
+                        }
+                    }
+                    let slot = active.swap_remove(i) ?? break
+                    slot.pid = -1i32
+                    close_slot_fds_polled(mut poller, mut slot)
+                    let now = std.rt.monotonic_ns()
+                    let elapsed = if now > slot.started { (now - slot.started) / 1_000_000u64 } else { 0u64 }
+                    results[slot.index] = WorkerCaseResult {
+                        status: exit_code_of(raw_status),
+                        stdout: move slot.out,
+                        stderr: move slot.err,
+                        timed_out: slot.timed_out,
+                        elapsed_ms: elapsed,
+                        truncated: slot.truncated,
+                    }
+                    reaped = true
+                } else {
+                    let now = std.rt.monotonic_ns()
+                    let limit_ns = active[i].limit_ns
+                    let started = active[i].started
+                    if limit_ns > 0u64 && now > started && now - started >= limit_ns {
+                        kill_case_group(pid)
+                        active[i].timed_out = true
+                        active[i].limit_ns = 0u64
+                        deregister_slot_fds(mut poller, active[i])
+                    }
+                    i += 1u64
+                }
+            }
+            if reaped { idle_us = 1000i32 }
+            if active.len() == 0u64 || (reaped && next < cmds.len()) { continue }
+            let open = count_watched_fds(active)
+            let wait_ns = poll_timeout_ns(active, open, idle_us)
+            let moved = false
+            if open > 0u64 || client_fd >= 0i32 {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+                    ?? fail Fallback { reason: "poll test cases" }
+                if client_fd >= 0i32 {
+                    for k in 0u64..events.len() {
+                        let ev = events[k]
+                        if (ev.readable || ev.hangup || ev.error) && ev.token.raw == 0u64 {
+                            fail Fallback { reason: "worker client disconnected" }
+                        }
+                    }
+                }
+                for k in 0u64..events.len() {
+                    let ev = events[k]
+                    if !(ev.readable || ev.hangup || ev.error) || ev.token.raw == 0u64 { continue }
+                    let raw_tok = ev.token.raw - 1u64
+                    let slot_idx = raw_tok / 3u64
+                    let kind = raw_tok % 3u64
+                    let .Some(pos) = find_active_slot(active, slot_idx) else { continue }
+                    if kind == 2u64 {
+                        if !active[pos].pidfd_ready && active[pos].pidfd >= 0i32 {
+                            std.sys.Poll.deregister(mut poller, active[pos].pidfd) ?? ()
+                        }
+                        active[pos].pidfd_ready = true
+                        moved = true
+                        continue
+                    }
+                    if active[pos].timed_out { continue }
+                    let is_err = kind == 1u64
+                    let fd = if is_err { active[pos].err_fd } else { active[pos].out_fd }
+                    if fd < 0i32 { continue }
+                    let drained = if is_err {
+                        drain_case_pipe_limited(fd, mut scratch, mut active[pos].err, mut active[pos].truncated, .Yield, max_capture)
+                    } else {
+                        drain_case_pipe_limited(fd, mut scratch, mut active[pos].out, mut active[pos].truncated, .Yield, max_capture)
+                    }
+                    match drained {
+                        .Overflow => fail Fallback { reason: "test output exceeded limit" }
+                        .Error => fail Fallback { reason: "test output read failed" }
+                        .Eof => {
+                            moved = true
+                            std.sys.Poll.deregister(mut poller, fd) ?? ()
+                            std.sys.close_raw(fd)
+                            if is_err { active[pos].err_fd = -1i32 } else { active[pos].out_fd = -1i32 }
+                        }
+                        .More => { moved = true }
+                    }
+                }
+            } else {
+                let nap_us = (wait_ns / 1000u64).to_i32()
+                if nap_us > 0i32 {
+                    let _ = provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(nap_us) }
+                }
+            }
+            if moved || open > 0u64 {
+                idle_us = 1000i32
+            } else if !reaped {
+                idle_us = if idle_us >= std.sys.BATCH_GUARD_BEAT_US { std.sys.BATCH_GUARD_BEAT_US } else { idle_us * 2i32 }
+            }
+        }
+    }
+    let end = std.rt.monotonic_ns()
+    WorkerReply { pid: std.os.current_pid(), results, run_ns: if end > start { end - start } else { 0u64 } }
+}

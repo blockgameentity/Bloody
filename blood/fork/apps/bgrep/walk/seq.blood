@@ -1,0 +1,630 @@
+/// Shared walked-file matcher (`search_walked_in_dir`) and zero-lock `-j 1` sequential tree walk
+/// built on `std.os.DirCursor`, `std.os.DirFd.open_path_bytes`, and `DirFd.open_file_at_in`.
+namespace bgrep
+
+/// Bundled per-walk file-matching configuration (avoids positional `bool` flag parameters).
+@derive(Copy)
+pub struct WalkFileCfg { pub color: bool, pub shape: Shape, pub early_64k: bool, pub sink_mode: SinkMode, pub expect_reg: bool = false, pub trust_short: bool = false, pub allow_mmap: bool = false }
+
+/// Bundled sequential walk flags.
+@derive(Copy)
+pub struct SeqCfg { pub in_repo: bool, pub color: bool, pub sort_entries: bool, pub sink_mode: SinkMode }
+
+/// Outcome of `search_walked_in_dir`: either finished (`Done`) or deferred `Load.Huge` fd.
+pub linear enum WalkFileStep {
+    Done { res: Result<FileHit, i32> },
+    Huge { fd: std.os.Fd, size: u64, key: Option<FragmentKey>, existing_pos: u64 },
+}
+
+priv fn stream_64k_in_dir(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx,
+) -> Result<FileHit, i32> needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = dir.open_file_at_in(names, off, len)?
+        defer std.os.close_quiet(move fd)
+        if scratch.cap() > READ_BLOCK { scratch = std.bytes.Bytes.with_capacity(READ_BLOCK) } else { scratch.clear() }
+        let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+        let known_sz: u64 = 0u64
+        if fcfg.allow_mmap && fcfg.expect_reg && std.os.linux() && opts.walk_mmap
+            && !opts.binary && !opts.null_data && !opts.multiline && (opts.fragments is .None)
+            && is_count_only(opts) && ((opts.encoding is Encoding.Auto) || (opts.encoding is Encoding.None))
+            && (try { let _ = fd.lseek(0i64, std.os.SEEK_CUR)?; true } catch { std.os.Errno { .. } => false }) {
+            if scratch.cap() < READ_BLOCK { scratch = std.bytes.Bytes.with_capacity(READ_BLOCK) }
+            let got: u64 = scratch.read_from_fd(fd, READ_BLOCK)?
+            let has_bom: bool = (opts.encoding is Encoding.Auto) && !(detect_bom(scratch.view_of()) is BomKind.None)
+            let has_nul: bool = !opts.text && got > 0u64 && find_nul_range(scratch.view_of(), 0u64, got) < got
+            if has_bom || has_nul {
+                scratch.clear()
+                let _ = fd.lseek(0i64, std.os.SEEK_SET)?
+            } else if got == READ_BLOCK {
+                let cut: u64 = last_line_end(scratch.view_of(), 0u64)
+                let early_hit: bool = cut > 0u64 && count_part(scratch.view_of()[0u64..cut], opts, engine, file_limit(opts))? > 0u64
+                if !early_hit {
+                    known_sz = std.os.regular_file_size(fd)
+                    if known_sz >= HUGE && known_sz <= WALK_MMAP_MAX {
+                        if try_search_walked_huge_mapped(shown, opts, engine, fd, known_sz, mut scratch, mut out, mut ctx, paint, fcfg.shape, fcfg.sink_mode)? is .Some(hit) {
+                            return .Ok(hit)
+                        }
+                    }
+                }
+            }
+        }
+        let late_size: u64 = if late_nul_named(opts, .Walked) { std.os.regular_file_size(fd) } else { 0u64 }
+        .Ok(huge_search_serial(shown, opts, engine, mut scratch, mut out, mut ctx, paint, fcfg.shape, fd, late_size, .Walked, READ_BLOCK, fcfg.sink_mode)?)
+    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+}
+
+/// Shared walked-file reader/matcher opening `names[off..off + len]` (NUL-terminated) directly via
+/// `dir.open_file_at_in`. Handles `early_64k`, `Binary`, `Whole`, and `HugeBom` in one place.
+priv enum WalkLoaded {
+    Whole,
+    Step { step: WalkFileStep },
+}
+
+priv fn load_walked_in_dir(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+) -> WalkLoaded needs { std.os.Libc } {
+    let learn: bool = false
+    let existing_pos: u64 = 0
+    if opts.fragments is .Some(c) {
+        match probe_fragments(c, frag_bytes, dir, names, off, len) {
+            .Skip => return .Step { step: WalkFileStep.Done { res: .Ok(no_hit()) } },
+            .Search => (),
+            .Learn { existing_pos: ep } => { learn = true; existing_pos = ep },
+        }
+    }
+    let key: Option<FragmentKey> = .None
+    let loaded: Load = if learn {
+        let fd = try { dir.open_file_at_in(names, off, len)? } catch {
+            std.os.Errno { code } => return .Step { step: WalkFileStep.Done { res: .Err(code) } },
+        }
+        let policy = read_policy(opts)
+        policy.expect_reg = fcfg.expect_reg
+        if opts.fragments is .Some(c) {
+            if (try fd.fstat()) is .Ok(st) { key = fragment_key(c, st) }
+            if key is .Some(k) { policy.known_size = .Some(k.size.to_u64()) }
+        }
+        read_lean_fd64(move fd, mut scratch, policy, WALKED_WHOLE_MAX)
+    } else {
+        let policy = read_policy(opts)
+        policy.expect_reg = fcfg.expect_reg
+        lean_read_in_dir(dir, names, off, len, mut scratch, policy, fcfg.trust_short && fcfg.expect_reg)
+    }
+    match move loaded {
+        .Failed { code } => .Step { step: WalkFileStep.Done { res: .Err(code) } },
+        .Binary { at, stream, peek_len } => {
+            let can_stream: bool = stream || at >= READ_BLOCK
+            // No complete line within an unstripped BOM_PEEK before the NUL: skip reopening.
+            if !can_stream && !opts.binary && !(opts.mode is .FilesWithoutMatch)
+                && (at < peek_len || line_begin(scratch.view_of(), peek_len) == 0)
+            {
+                if key is .Some(k) {
+                    if opts.fragments is .Some(c) { learn_fragment_row(c, frag_bytes, mut log, k, existing_pos, scratch.view_of(), true) }
+                }
+                return .Step { step: WalkFileStep.Done { res: .Ok(no_hit()) } }
+            }
+            let late_nul: bool = at >= READ_BLOCK && late_nul_named(opts, .Walked)
+            let r: Result<FileHit, i32> = if late_nul {
+                stream_64k_in_dir(dir, names, off, len, shown, opts, engine, fcfg, mut scratch, mut out, mut ctx)
+            } else if opts.binary {
+                if can_stream && !binary_scans_full(opts) {
+                    stream_64k_in_dir(dir, names, off, len, shown, opts, engine, fcfg, mut scratch, mut out, mut ctx)
+                } else {
+                    try {
+                        let fd2: std.os.Fd = dir.open_file_at_in(names, off, len)?
+                        defer std.os.close_quiet(move fd2)
+                        .Ok(search_binary_fd(shown, opts, engine, fcfg.color, fcfg.shape, at, fd2, mut scratch, mut out, mut ctx, fcfg.sink_mode)?)
+                    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+                }
+            } else if (opts.mode is .List) && opts.invert {
+                .Ok(no_hit())
+            } else if opts.mode is .FilesWithoutMatch {
+                .Ok(skipped_binary_hit(opts))
+            } else if can_stream {
+                stream_64k_in_dir(dir, names, off, len, shown, opts, engine, fcfg, mut scratch, mut out, mut ctx)
+            } else if reports_walked_binary_prefix(opts, at, peek_len) {
+                try {
+                    let fd2: std.os.Fd = dir.open_file_at_in(names, off, len)?
+                    defer std.os.close_quiet(move fd2)
+                    .Ok(search_walked_binary_prefix_fd(shown, opts, engine, fcfg.color, fcfg.shape, at, peek_len, fd2, mut scratch, mut out, mut ctx, fcfg.sink_mode)?)
+                } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+            } else {
+                .Ok(no_hit())
+            }
+            .Step { step: WalkFileStep.Done { res: r } }
+        },
+        .Whole => {
+            if key is .Some(k) {
+                if opts.fragments is .Some(c) { learn_fragment_row(c, frag_bytes, mut log, k, existing_pos, scratch.view_of(), false) }
+            }
+            .Whole
+        },
+        .Huge { fd: hfd, size } => .Step { step: WalkFileStep.Huge { fd: hfd, size, key, existing_pos } },
+        .HugeBom { fd: bfd, size, tc } => {
+            defer std.os.close_quiet(move bfd)
+            let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+            let r: Result<FileHit, i32> = try {
+                .Ok(search_huge_bom(shown, opts, engine, tc, bfd, size, .Walked, mut scratch, mut out, mut ctx, paint, fcfg.shape, fcfg.sink_mode)?)
+            } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+            .Step { step: WalkFileStep.Done { res: r } }
+        },
+    }
+}
+
+priv fn finish_walked_huge(
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+    move hfd: std.os.Fd, size: u64, key: Option<FragmentKey>, existing_pos: u64,
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+) -> Result<FileHit, i32> needs { std.os.Libc } {
+    defer std.os.close_quiet(move hfd)
+    let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+    let acc: FragmentAccum = if key is .Some(_) {
+        if opts.fragments is .Some(c) { FragmentAccum.begin(c, frag_bytes, existing_pos) } else { FragmentAccum {} }
+    } else { FragmentAccum {} }
+    try {
+        let mapped: Option<FileHit> = if fcfg.allow_mmap && (key is .None) {
+            try_search_walked_huge_mapped(shown, opts, engine, hfd, size, mut scratch, mut out, mut ctx, paint, fcfg.shape, fcfg.sink_mode)?
+        } else { .None }
+        match mapped {
+            .Some(hit) => .Ok(hit),
+            .None => .Ok(huge_search_serial_learn(shown, opts, engine, mut scratch, mut out, mut ctx, paint, fcfg.shape, hfd, size, .Walked, CHUNK, fcfg.sink_mode, mut acc, key, mut log)?),
+        }
+    } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+}
+
+pub fn search_walked_in_dir(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    shown: [u8], opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+) -> WalkFileStep needs { std.os.Libc } {
+    if fcfg.shape is .Context { Ctx.begin_file(mut ctx) }
+    // `-z`: a compressed file (by case-insensitive suffix, or by magic in its first bytes) decodes
+    // into the same streaming search every walker already shares. A tool-only format runs its tool
+    // through the process layer this worker provides for the call, so a walked `.bz2` decodes too.
+    if opts.search_zip {
+        let entry_name: [u8] = names.view_of()[off..off + len]
+        if zip_dir_file_is_compressed(dir, names, off, len, entry_name) {
+            let r: Result<FileHit, i32> = try {
+                let fd: std.os.Fd = dir.open_file_at_in(names, off, len)?
+                defer std.os.close_quiet(move fd)
+                provide { std.sys.ProcSys } {
+                    .Ok(search_compressed_in_dir(shown, entry_name, opts, engine, fcfg.color, fcfg.shape, fd, mut out, mut ctx, fcfg.sink_mode)?)
+                }
+            } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+            return WalkFileStep.Done { res: r }
+        }
+    }
+    // `--null-data` records end at NUL and may hold newlines, so a walked file streams record by
+    // record at every size: the serial loop holds an unterminated record in `carry` and hands each
+    // finished one to the record-aware scan, so a NUL run or a multi-gigabyte file never reads whole.
+    if opts.null_data {
+        let r: Result<FileHit, i32> = try {
+            let fd: std.os.Fd = dir.open_file_at_in(names, off, len)?
+            defer std.os.close_quiet(move fd)
+            // A record's NUL is a terminator, never a binary marker; `\r` means nothing across records.
+            let o: Options = copy_options(opts)
+            o.crlf = false
+            o.text = true
+            scratch.clear()
+            let paint: Paint = make_paint(shown, o, fcfg.color, fcfg.shape)
+            .Ok(huge_search_serial(shown, o, engine, mut scratch, mut out, mut ctx, paint, fcfg.shape, fd, std.os.regular_file_size(fd), .Walked, CHUNK, fcfg.sink_mode)?)
+        } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+        return WalkFileStep.Done { res: r }
+    }
+    if fcfg.early_64k {
+        return WalkFileStep.Done { res: stream_64k_in_dir(dir, names, off, len, shown, opts, engine, fcfg, mut scratch, mut out, mut ctx) }
+    }
+    match load_walked_in_dir(dir, names, off, len, shown, opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log) {
+        .Step { step } => step,
+        .Whole => {
+            let r: Result<FileHit, i32> = try {
+                if is_direct_human(opts, fcfg.color, fcfg.shape) {
+                    let data: [u8] = scratch.view_of()
+                    let limit: Option<u64> = file_limit(opts)
+                    let taken: std.bytes.Bytes = move out
+                    out = std.bytes.Bytes.new()
+                    let (hh, returned) = scan_human_block(data, shown, 1, opts, engine, limit, move taken)?
+                    out = move returned
+                    let searched: u64 = if hh.matched_lines > 0 && reached_limit(hh.matched_lines, limit) { hh.last_full_end } else { data.len }
+                    .Ok(FileHit { matched: hh.matched_lines > 0, matched_lines: hh.matched_lines, matches: 0, searched })
+                } else {
+                    let paint: Paint = make_paint(shown, opts, fcfg.color, fcfg.shape)
+                    .Ok(search_slice_live(shown, opts, engine, fcfg.color, scratch.view_of(), .Checked, mut out, mut ctx, paint, fcfg.shape, fcfg.sink_mode)?)
+                }
+            } catch { std.os.Errno { code } => .Err(code), NotFound {} => .Err(std.os.EINVAL) }
+            WalkFileStep.Done { res: r }
+        },
+    }
+}
+
+/// Runs `search_walked_in_dir` and handles `Load.Huge` serially via `huge_search_serial`.
+/// Zero-alloc direct walked-file searcher taking a reusable `shown_buf` so the common human-output
+/// path moves `shown_buf` into `HumanSink` and returns it without copying the path per file.
+pub fn search_walked_direct_reuse(
+    dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64,
+    mut shown_buf: std.bytes.Bytes, opts: Options, engine: Engine, fcfg: WalkFileCfg, frag_bytes: [u8],
+    mut scratch: std.bytes.Bytes, mut out: std.bytes.Bytes, mut ctx: Ctx, mut log: FragmentLog,
+) -> Result<FileHit, i32> needs { std.os.Libc } {
+    let step: WalkFileStep = if !opts.search_zip && !opts.null_data && !fcfg.early_64k && is_direct_human(opts, fcfg.color, fcfg.shape) {
+        match load_walked_in_dir(dir, names, off, len, shown_buf.view_of(), opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log) {
+            .Whole => {
+                let data: [u8] = scratch.view_of()
+                let limit: Option<u64> = file_limit(opts)
+                let res: Result<FileHit, i32> = try {
+                    let hh: HumanHit = scan_human_block_reuse(data, mut shown_buf, 1, opts, engine, limit, mut out)?
+                    let searched: u64 = if hh.matched_lines > 0 && reached_limit(hh.matched_lines, limit) { hh.last_full_end } else { data.len }
+                    .Ok(FileHit { matched: hh.matched_lines > 0, matched_lines: hh.matched_lines, matches: 0, searched })
+                } catch { std.os.Errno { code } => .Err(code) }
+                WalkFileStep.Done { res }
+            },
+            .Step { step } => step,
+        }
+    } else {
+        search_walked_in_dir(dir, names, off, len, shown_buf.view_of(), opts, engine, fcfg, frag_bytes, mut scratch, mut out, mut ctx, mut log)
+    }
+    match move step {
+        .Done { res } => res,
+        .Huge { fd: hfd, size, key, existing_pos } => finish_walked_huge(
+            shown_buf.view_of(), opts, engine, fcfg, frag_bytes,
+            move hfd, size, key, existing_pos, mut scratch, mut out, mut ctx, mut log,
+        ),
+    }
+}
+
+
+
+
+
+pub fn open_dir_cstr(path_cstr: std.bytes.Bytes, follow_final: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let flen: u64 = if path_cstr.len() > 0 { path_cstr.len() - 1 } else { 0 }
+    std.os.DirFd.open_path_bytes(path_cstr.view_of()[0..flen], follow_final)?
+}
+
+/// The `(dev, ino)` chain of `root_path`'s canonicalized self and every parent up to `/`.
+/// The path stays raw bytes: a non-UTF-8 root walks its exact parent names, while a UTF-8 root
+/// is canonicalized first so symlinked ancestors compare by target inode. A non-UTF-8 root that
+/// is relative stops at its first component, so it continues from the cwd it is nested under and
+/// walks that to `/`; otherwise a symlink inside a relative `pear\xff` could point above it.
+/// This is the half of `rg`'s `-L` loop detection that lives *above* the search root: without it
+/// `par/pear/up -> ..` (a symlink to `par`) is only caught one hop too late, after files outside
+/// `par/pear` have already been searched and printed.
+pub fn follow_ancestor_ids(root_path: [u8]) -> Vec<DevIno> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<DevIno> = []
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cur: std.bytes.Bytes = path_bytes(root_path)
+    if root_path.is_valid_utf8() {
+        let text: str = path_lossy(root_path)
+        let canon: str = try { std.sys.Fs.resolve(text)? } catch { std.sys.IoError { .. } => std.path.normalize_in(flavor, text) }
+        cur = path_bytes(canon)
+    }
+    let chained_cwd: bool = false
+    let go: bool = true
+    while go {
+        if path_dev_ino_bytes(cur.view_of()) is .Some { value: id } {
+            if !ancestors_contain(out.view_of(), id) { out.push(id) }
+        }
+        let up: Option<std.bytes.Bytes> = parent_path_bytes(cur.view_of())
+        match move up {
+            .Some { value: p } => {
+                if p.len() == 0 || std.bytes.eq(p.view_of(), cur.view_of()) { go = false } else { cur = p }
+            },
+            .None => {
+                // A relative root has no absolute parent of its own: whatever it is nested
+                // under is reached through the cwd, so chain there and keep walking to `/`.
+                let under: Option<std.bytes.Bytes> = if chained_cwd || path_is_abs_bytes(cur.view_of()) {
+                    .None
+                } else {
+                    chained_cwd = true
+                    cwd_path_bytes()
+                }
+                match move under {
+                    .Some { value: c } => {
+                        if std.bytes.eq(c.view_of(), cur.view_of()) { go = false } else { cur = c }
+                    },
+                    .None => go = false,
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The `-L` loop-detection seed for a walk root: the open root directory's own `(dev, ino)` plus
+/// every canonical ancestor from [[follow_ancestor_ids]]. A symlinked directory whose target is
+/// any of these is an ancestor loop and is reported instead of descended into.
+pub fn follow_root_ancestors(root_dir: std.os.DirFd, root_path: [u8]) -> Vec<DevIno> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<DevIno> = if dir_dev_ino(root_dir) is .Some { value: id } { [id] } else { [] }
+    for id in follow_ancestor_ids(root_path) {
+        if !ancestors_contain(out.view_of(), id) { out.push(id) }
+    }
+    out
+}
+
+priv const SEQ_MAX_KEPT_DIRS: u64 = 16u64
+
+priv struct SeqFrame {
+    priv depth: u64,
+    priv rel: std.bytes.Bytes,
+    priv path_cstr: std.bytes.Bytes,
+    priv names: std.bytes.Bytes,
+    priv spans: Vec<walk.RawDirItem>,
+    priv next_i: u64,
+    priv ig: walk.DirIgnore,
+    priv ancestors: Vec<DevIno>,
+    priv trust_short: Option<bool> = .None,
+    priv kept_fd: i32 = -1i32,
+}
+
+priv fn close_kept_seq_dirs(mut stack: Vec<SeqFrame>, mut open_dirs: u64) needs { std.os.Libc } {
+    for item in mut stack {
+        let raw: i32 = item.kept_fd
+        if raw >= 0i32 {
+            item.kept_fd = -1i32
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(raw))
+        }
+    }
+    open_dirs = 0u64
+}
+
+priv fn open_seq_child_dir(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, follow: bool) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
+    try {
+        if follow { .Ok(dir.open_dir_at_in(names, off, len)?) }
+        else { .Ok(dir.open_dir_at_nofollow_in(names, off, len)?) }
+    } catch { std.os.Errno { code } => .Err(code) }
+}
+
+priv fn open_seq_frame_dir(path_cstr: std.bytes.Bytes, follow: bool) -> Result<std.os.DirFd, i32> needs { std.os.Libc } {
+    try { .Ok(open_dir_cstr(path_cstr, follow)?) } catch { std.os.Errno { code } => .Err(code) }
+}
+
+pub fn seq_search_dir_fd(
+    root_path: [u8], shown_prefix: [u8], move root_dir: std.os.DirFd, root_ig: walk.RootIgnore,
+    move root_dig: walk.DirIgnore, root_errors: [str], move root_names: std.bytes.Bytes, move root_spans: Vec<walk.RawDirItem>,
+    excludes: [walk.Glob], opts: Options, engine: Engine, scfg: SeqCfg, frag_bytes: [u8],
+    mut totals: Totals, mut sink: std.bytes.Bytes, mut ctx: Ctx,
+) -> ParDirOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, walk.DarwinBulkSys } fails { std.os.Errno } {
+    let matched: bool = false
+    let had_error: bool = false
+    for bad in root_errors { had_error = true; if !opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+    let shape: Shape = file_shape(opts)
+    let fcfg: WalkFileCfg = WalkFileCfg { color: scfg.color, shape, early_64k: is_early_stream(opts, shape), sink_mode: scfg.sink_mode, allow_mmap: opts.walk_mmap }
+    let lcfg: ListCfg = ListCfg { has_excludes: excludes.len > 0, sort_entries: scfg.sort_entries }
+    let has_glob_or_exc: bool = opts.globs.len() > 0 || excludes.len() > 0
+    let has_pos_glob: bool = opts.globs.len() > 0 && walk.has_positive_glob(opts.globs.view_of())
+    let no_entry_filters: bool = !has_glob_or_exc && !opts.types.has_inc && !opts.types.has_exc && opts.no_ignore && !root_ig.custom.has_any_rules()
+    let glob_prefix: std.bytes.Bytes = if has_glob_or_exc { glob_prefix_bytes_for(shown_prefix) } else { std.bytes.Bytes.new() }
+    let need_path: bool = !(opts.quiet && !opts.json)
+    let is_files_mode: bool = opts.mode is .Files
+    let plain_files: bool = is_files_mode && !scfg.color && (opts.path_separator is .None)
+    let files_term: u8 = if opts.null_sep { 0u8 } else { NL }
+    let shown_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dent_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ig_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let glob_scratch: walk.EntryScratch = walk.EntryScratch.new()
+    let log = FragmentLog {}
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_BLOCK)
+    let root_anc: Vec<DevIno> = if opts.follow { follow_root_ancestors(root_dir, root_path) } else { [] }
+    let stack: Vec<SeqFrame> = [SeqFrame {
+        depth: 0, rel: std.bytes.Bytes.new(), path_cstr: make_cstr_bytes(root_path), names: move root_names, spans: move root_spans,
+        next_i: 0, ig: root_dig, ancestors: root_anc,
+    }]
+    let open_dirs: u64 = 0u64
+    defer close_kept_seq_dirs(mut stack, mut open_dirs)
+    let rem_dir: Option<std.os.DirFd> = loop (cur_pre: Option<std.os.DirFd> = .Some(move root_dir)) {
+        let fr: SeqFrame = try { stack.pop()? } catch { NotFound {} => break move cur_pre }
+        let kept_raw: i32 = fr.kept_fd
+        fr.kept_fd = -1i32
+        if kept_raw >= 0i32 { open_dirs -= 1u64 }
+        let dir_res: Result<std.os.DirFd, i32> = match move cur_pre {
+            .Some(d) => {
+                if kept_raw >= 0i32 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(kept_raw)) }
+                .Ok(move d)
+            },
+            .None => if kept_raw >= 0i32 {
+                .Ok(std.os.DirFd.from_raw(kept_raw))
+            } else {
+                match move open_seq_frame_dir(fr.path_cstr, fr.rel.len() == 0 || opts.follow) {
+                    .Err(code) => if code == std.os.EMFILE && open_dirs > 0u64 {
+                        close_kept_seq_dirs(mut stack, mut open_dirs)
+                        open_seq_frame_dir(fr.path_cstr, fr.rel.len() == 0 || opts.follow)
+                    } else {
+                        .Err(code)
+                    },
+                    .Ok(d) => .Ok(move d),
+                }
+            },
+        }
+        let dir: std.os.DirFd = match move dir_res {
+            .Ok(d) => move d,
+            .Err(code) => {
+                had_error = true
+                if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(join_root_rel(root_path, fr.rel.view_of()), code)) }
+                continue(.None)
+            },
+        }
+        let glob_parent: std.bytes.Bytes = if has_glob_or_exc {
+            make_glob_parent_bytes(glob_prefix.view_of(), fr.rel.view_of())
+        } else {
+            std.bytes.Bytes.new()
+        }
+        if need_path || (is_files_mode && !opts.quiet) {
+            format_shown_dir_into(mut shown_buf, shown_prefix, fr.rel.view_of())
+        } else {
+            shown_buf.clear()
+        }
+        let dir_shown_len: u64 = shown_buf.len()
+        let saved_parent_fd: i32 = -1i32
+        let next_pre: Option<std.os.DirFd> = {
+            defer {
+                if saved_parent_fd < 0i32 { std.os.DirFd.close_quiet(move dir) }
+                else { let _ = std.os.DirFd.into_raw(move dir); () }
+            }
+            loop {
+                if fr.next_i >= fr.spans.len() { break .None }
+                let sp: walk.RawDirItem = fr.spans[fr.next_i]
+                fr.next_i += 1
+                let off: u64 = sp.off.to_u64(); let len: u64 = sp.len.to_u64()
+                let is_dir: bool = sp.kind is std.sys.FileKind.Dir
+                let is_broken_sym: bool = opts.follow && (sp.kind is std.sys.FileKind.Symlink)
+                let keep: bool = if no_entry_filters {
+                    opts.hidden || !(sp.hidden || (len > 0 && fr.names.view_of()[off] == '.'))
+                } else {
+                    keep_dir_entry_with(opts, excludes, root_ig, fr.ig, glob_parent.view_of(), fr.rel.view_of(), fr.names.view_of()[off..off + len], sp, has_pos_glob, mut ig_scratch, mut glob_scratch)
+                }
+                if !keep { continue }
+                if is_broken_sym {
+                    had_error = true
+                    if !opts.no_messages {
+                        let eshown: std.bytes.Bytes = format_shown_leaf(shown_prefix, fr.rel.view_of(), fr.names.view_of()[off..off + len], true)
+                        let code: i32 = broken_symlink_errno(dir, fr.names, off, len)
+                        std.sys.Stdio.eprintln(fmt_errno_msg(eshown.view_of(), code))
+                    }
+                    continue
+                }
+                if is_dir {
+                    if !can_descend_depth(opts, fr.depth) { continue }
+                    if one_fs_crosses(opts, dir, fr.names, off, len) { continue }
+                    let lf: [u8] = fr.names.view_of()[off..off + len]
+                    let (crel, ccstr) = (join_rel_bytes(fr.rel.view_of(), lf), walk.join_path_cstr(fr.path_cstr, lf))
+                    let opened_c: Result<std.os.DirFd, i32> = match move open_seq_child_dir(dir, fr.names, off, len, opts.follow) {
+                        .Err(code) => if code == std.os.EMFILE && open_dirs > 0u64 {
+                            close_kept_seq_dirs(mut stack, mut open_dirs)
+                            open_seq_child_dir(dir, fr.names, off, len, opts.follow)
+                        } else {
+                            .Err(code)
+                        },
+                        .Ok(d) => .Ok(move d),
+                    }
+                    match move opened_c {
+                        .Err(code) => { had_error = true; if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(join_root_rel(root_path, crel.view_of()), code)) } },
+                        .Ok(cdir) => {
+                            let canc: Vec<DevIno> = []
+                            if opts.follow {
+                                if dir_dev_ino(cdir) is .Some(cid) {
+                                    if ancestors_contain(fr.ancestors.view_of(), cid) {
+                                        std.os.DirFd.close_quiet(move cdir)
+                                        had_error = true
+                                        if !opts.no_messages { std.sys.Stdio.eprintln(fmt_loop_msg(join_root_rel(root_path, crel.view_of()))) }
+                                        continue
+                                    }
+                                    canc = fr.ancestors.clone()
+                                    canc.push(cid)
+                                } else {
+                                    canc = fr.ancestors.clone()
+                                }
+                            }
+                            let cnames: std.bytes.Bytes = std.bytes.Bytes.new()
+                            let cspans: Vec<walk.RawDirItem> = []
+                            let dots_res: Result<walk.DirMeta, i32> = try {
+                                .Ok(bgrep_list_dir_raw(cdir, opts, lcfg, mut dent_buf, mut cnames, mut cspans)?)
+                            } catch { std.os.Errno { code } => .Err(code) }
+                            match dots_res {
+                                .Err(code) => {
+                                    std.os.DirFd.close_quiet(move cdir)
+                                    had_error = true
+                                    if !opts.no_messages { std.sys.Stdio.eprintln(fmt_errno_msg(join_root_rel(root_path, crel.view_of()), code)) }
+                                },
+                                .Ok(cdots) => {
+                                    let cig: walk.DirIgnore = fr.ig.clone_state()
+                                    if !opts.no_ignore {
+                                        let may_open_ig: bool = (cdots.local_git is .Some) || cdots.has_gitignore || cdots.has_ignore || cdots.has_rgignore
+                                        if may_open_ig && open_dirs > 0u64 {
+                                            close_kept_seq_dirs(mut stack, mut open_dirs)
+                                        }
+                                        let werrs: Vec<str> = []
+                                        let cdisp: std.bytes.Bytes = join_root_rel_bytes(root_path, crel.view_of())
+                                        let _ = cig.extend_in_dir_options(cdir, cdisp.view_of(), crel.view_of(), cdots, gitignore_policy(opts), ignore_opts(opts), mut werrs)
+                                        resolve_walk_errors(mut werrs)
+                                        for bad in werrs { had_error = true; if !opts.no_messages { std.sys.Stdio.eprintln(fmt_walk_err(bad)) } }
+                                    }
+                                    let cdepth: u64 = fr.depth + 1
+                                    if fr.next_i < fr.spans.len() {
+                                        if !opts.search_zip && open_dirs < SEQ_MAX_KEPT_DIRS {
+                                            saved_parent_fd = dir.raw_fd()
+                                            fr.kept_fd = saved_parent_fd
+                                            open_dirs += 1u64
+                                        }
+                                        stack.push(move fr)
+                                    }
+                                    stack.push(SeqFrame { depth: cdepth, rel: crel, path_cstr: ccstr, names: move cnames, spans: move cspans, next_i: 0, ig: move cig, ancestors: move canc })
+                                    break .Some(move cdir)
+                                },
+                            }
+                        },
+                    }
+                } else if file_exceeds_max_size(dir, fr.names, off, len, opts) {
+                    continue
+                } else if is_files_mode {
+                    if !opts.quiet {
+                        shown_buf.truncate(dir_shown_len)
+                        shown_buf.push_bytes(fr.names.view_of()[off..off + len])
+                        if plain_files {
+                            shown_buf.push_byte(files_term)
+                            sink.push_bytes(shown_buf.view_of())
+                        } else {
+                            push_path(mut sink, shown_buf.view_of(), opts, scfg.color)
+                        }
+                    }
+                    matched = true
+                    if opts.stop_on_match() { close_kept_seq_dirs(mut stack, mut open_dirs); stack.clear(); break .None }
+                    if should_flush(scfg.sink_mode, sink.len()) { flush(mut sink)? }
+                } else {
+                    shown_buf.truncate(dir_shown_len)
+                    if need_path { shown_buf.push_bytes(fr.names.view_of()[off..off + len]) }
+                    let cur_ts: Option<bool> = fr.trust_short
+                    let trust_short: bool = match cur_ts {
+                        .Some(v) => v,
+                        .None => {
+                            let v: bool = lean_trusts_short_eof(dir, opts.follow)
+                            fr.trust_short = .Some(v)
+                            v
+                        },
+                    }
+                    let fcfg_file: WalkFileCfg = WalkFileCfg { expect_reg: sp.kind is std.sys.FileKind.File, trust_short, ..fcfg }
+                    let file_res: Result<FileHit, i32> = match search_walked_direct_reuse(dir, fr.names, off, len, mut shown_buf, opts, engine, fcfg_file, frag_bytes, mut scratch, mut sink, mut ctx, mut log) {
+                        .Err(code) => if code == std.os.EMFILE && open_dirs > 0u64 {
+                            close_kept_seq_dirs(mut stack, mut open_dirs)
+                            shown_buf.truncate(dir_shown_len)
+                            if need_path { shown_buf.push_bytes(fr.names.view_of()[off..off + len]) }
+                            search_walked_direct_reuse(dir, fr.names, off, len, mut shown_buf, opts, engine, fcfg_file, frag_bytes, mut scratch, mut sink, mut ctx, mut log)
+                        } else {
+                            .Err(code)
+                        },
+                        .Ok(hit) => .Ok(hit),
+                    }
+                    match file_res {
+                        .Err(code) => {
+                            if code == std.os.EPIPE { fail std.os.Errno { code } }
+                            had_error = true
+                            if !opts.no_messages {
+                                if need_path && shown_buf.len() > 0 {
+                                    std.sys.Stdio.eprintln(fmt_errno_msg(shown_buf.view_of(), code))
+                                } else {
+                                    let eshown: std.bytes.Bytes = format_shown_leaf(shown_prefix, fr.rel.view_of(), fr.names.view_of()[off..off + len], true)
+                                    std.sys.Stdio.eprintln(fmt_errno_msg(eshown.view_of(), code))
+                                }
+                            }
+                        },
+                        .Ok(hit) => {
+                            if record_hit(mut totals, hit) { matched = true; if opts.stop_on_match() { close_kept_seq_dirs(mut stack, mut open_dirs); stack.clear(); break .None } }
+                        },
+                    }
+                    shrink_scratch_if_large(mut scratch)
+                    if should_flush(scfg.sink_mode, sink.len()) { flush(mut sink)? }
+                }
+            }
+        }
+        continue(move next_pre)
+    }
+    match move rem_dir {
+        .Some(d) => std.os.DirFd.close_quiet(move d),
+        .None => (),
+    }
+    if !(scfg.sink_mode is .Buffer) && sink.len() > 0 { flush(mut sink)? }
+    if opts.fragments is .Some(c) { save_fragments(c, frag_bytes, log) }
+    ParDirOutcome { matched, had_error, peak_buffered_bytes: 0 }
+}

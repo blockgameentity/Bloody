@@ -1,0 +1,1188 @@
+/// The copy lint over a checked CFG: what each `Use.Copy` is (`CopyKind`), whether it is the
+/// last read or inside a loop.
+/// `rules.blood`'s `lint_core` runs it once per checked body (closures included), and
+/// `rules_tests.blood` drives it directly for its nesting bound.
+namespace blood.lint;
+
+/// How a finding names a copied type: called only when a copy finding actually fires.
+fn copy_ty_name(subject: LintSubject, types: blood.Types, id: blood.TyId) -> str {
+    let Option.Some(idx) = peel_sig_ty_idx(types, id) else { return "this type" }
+    match types.nodes[idx] {
+        blood.TyNode.Named { slot, .. } => copy_slot_name(subject, slot)
+        blood.TyNode.Bool => "bool"
+        blood.TyNode.Int { signed, bits } => if signed { "i$bits" } else { "u$bits" }
+        blood.TyNode.Float { bits } => "f$bits"
+        blood.TyNode.Str => "str"
+        _ => "this type"
+    }
+}
+
+/// The name of the definition a checked graph's slot path names, through `subject.env`: the
+/// graph numbers its slots as the checked env does, while the presentation lists the stored
+/// draft's slots in their own order, so a bare index into it can name an unrelated callee.
+/// `"this type"` when the env cannot name the row.
+priv fn copy_slot_name(subject: LintSubject, slot: blood.SlotPath) -> str {
+    let Option.Some(row) = blood.row_at(subject.env, slot) else { return "this type" }
+    let r = row.to_u64()
+    if r < subject.env.names.len() && subject.env.names[r] != "" { blood.ingest.vis_label(subject.env.names[r]) } else { "this type" }
+}
+
+@derive(Copy)
+enum CopyOf { Value, Other }
+@derive(Copy)
+struct CopyBrief { kind: blood.own.CopyKind, implicit_copy: bool }
+@derive(Copy)
+struct CopySite { place: blood.cfg.PlaceId, local: Option<u32>, whole: bool, depth: u32, of: CopyOf, lit: bool, ty: blood.TyId }
+@derive(Copy)
+enum WriteState { Unseen, Once { depth: u32 }, Many }
+
+priv struct CopyBodyScope {
+    priv is_closure: bool = false
+    priv params: Vec<blood.LocalId> = []
+    priv captures: Vec<blood.LocalId> = []
+}
+
+priv fn copy_scope_is_capture(scope: CopyBodyScope, li: u64) -> bool {
+    if !scope.is_closure { return false }
+    for cid: blood.LocalId in scope.captures {
+        if blood.Ordinal.index(cid) == li { return true }
+    }
+    false
+}
+
+priv fn copy_scope_is_param(g: blood.cfg.Cfg, scope: CopyBodyScope, li: u64) -> bool {
+    if !scope.is_closure { return li < g.header.param_count.to_u64() }
+    if copy_scope_is_capture(scope, li) { return false }
+    for pid: blood.LocalId in scope.params {
+        if blood.Ordinal.index(pid) == li { return true }
+    }
+    false
+}
+
+priv fn copy_scope_for_closure(cl: blood.cfg.CfgClosure) -> CopyBodyScope {
+    CopyBodyScope { is_closure: true, params: cl.params.clone(), captures: cl.captures.clone() }
+}
+
+/// Lazy walk of a Cfg: `ready` avoids building the walk unless a copy actually reaches
+/// `copy_is_last_use` or `copy_invariant`; `def_op` fills lazily for `copy_invariant`,
+/// `copy_is_read_borrow_arg`, and `copy_call_borrow_clobbered` (`.ClobberCheck`).
+priv struct CopyWalk {
+    priv ready: bool
+    priv reads: Vec<u32>
+    priv writes: Vec<WriteState>
+    priv mut_depth: Vec<u32>
+    priv owns: Vec<bool>
+    priv def_op: Vec<u32>
+    priv partial_writes: Vec<bool> = []
+    priv unknown_partial_write: bool = false
+    priv open: Vec<bool> = []
+    priv move_arg_ready: bool = false
+    priv move_arg_temps: Set<u64> = Set.new<u64>()
+    priv captured_ready: bool = false
+    priv captured: Set<u64> = Set.new<u64>()
+    priv consume: CopyConsumeIndex = CopyConsumeIndex {}
+    priv scope: CopyBodyScope = CopyBodyScope {}
+}
+
+@inline
+fn empty_copy_walk() -> CopyWalk {
+    CopyWalk { ready: false, reads: [], writes: [], mut_depth: [], owns: [], def_op: [] }
+}
+
+@inline
+fn copy_read(mut w: CopyWalk, local: u64) { if local < w.reads.len() { w.reads[local] = w.reads[local] + 1 } }
+
+@inline
+fn copy_bind(mut w: CopyWalk, i: u64, depth: u32, owns: bool) {
+    if i >= w.writes.len() { return }
+    match w.writes[i] {
+        WriteState.Unseen => { w.writes[i] = WriteState.Once { depth }; w.owns[i] = owns }
+        WriteState.Once { .. } | WriteState.Many => { w.writes[i] = WriteState.Many; w.owns[i] = false }
+    }
+}
+
+@inline
+fn op_depth(depth: Vec<u32>, op: blood.cfg.OpId) -> u32 {
+    let oi = blood.Ordinal.index(op)
+    if oi < depth.len() { depth[oi] } else { 0u32 }
+}
+
+@inline @overflow(wrap)
+fn push_edge(s: blood.cfg.BlockId, n: u64, mut succ_to: Vec<u32>, mut pred_deg: Vec<u32>) {
+    let si = blood.Ordinal.index(s)
+    if si < n {
+        succ_to.push(si.to_u32())
+        pred_deg[si] = pred_deg[si] + 1
+    }
+}
+
+/// Lowest common ancestor of two already-processed RPO indices in a Cooper-Harvey-Kennedy `idom`
+/// table (where `idom[0] == 0` and `idom[i] < i` for every `i > 0`).
+@inline
+priv fn copy_rpo_intersect(idom: Vec<u32>, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while x != y {
+        while x > y { x = idom[x.to_u64()] }
+        while y > x { y = idom[y.to_u64()] }
+    }
+    x
+}
+
+/// Whether RPO node `anc` dominates `node` in `idom` (both in `0..nr`).
+@inline
+priv fn copy_rpo_dominates(idom: Vec<u32>, anc: u32, node: u32) -> bool {
+    let cur = node
+    while cur > anc { cur = idom[cur.to_u64()] }
+    cur == anc
+}
+
+priv struct CopyDepths { ops: Vec<u32>, blocks: Vec<u32> }
+
+@overflow(wrap)
+priv fn cfg_succ_pred_csr(g: blood.cfg.Cfg) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = g.blocks.rows.len()
+    let succ_off: Vec<u32> = Vec.with_capacity(n + 1)
+    let succ_to: Vec<u32> = Vec.with_capacity(n * 2)
+    let pred_deg: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        succ_off.push(succ_to.len().to_u32())
+        match g.blocks.rows[i].term {
+            blood.cfg.Term.Goto { to } => push_edge(to, n, mut succ_to, mut pred_deg)
+            blood.cfg.Term.Branch { yes, no, .. } => {
+                push_edge(yes, n, mut succ_to, mut pred_deg)
+                push_edge(no, n, mut succ_to, mut pred_deg)
+            }
+            blood.cfg.Term.Switch { arms, default, .. } => {
+                for a in arms { push_edge(a.to, n, mut succ_to, mut pred_deg) }
+                if default is Option.Some(value) { push_edge(value, n, mut succ_to, mut pred_deg) }
+            }
+            blood.cfg.Term.Fallible { ok, failures, interrupt } => {
+                push_edge(ok, n, mut succ_to, mut pred_deg)
+                for f in failures { push_edge(f.to, n, mut succ_to, mut pred_deg) }
+                if interrupt is Option.Some(value) { push_edge(value, n, mut succ_to, mut pred_deg) }
+            }
+            _ => ()
+        }
+    }
+    succ_off.push(succ_to.len().to_u32())
+    let pred_off: Vec<u32> = Vec.with_capacity(n + 1)
+    let pred_cur: Vec<u32> = Vec.with_capacity(n)
+    let sum: u32 = 0
+    for i in 0..n { pred_off.push(sum); pred_cur.push(sum); sum = sum + pred_deg[i] }
+    pred_off.push(sum)
+    let pred_to: Vec<u32> = Vec.filled(sum.to_u64(), 0u32)
+    for i in 0..n {
+        for e in succ_off[i].to_u64()..succ_off[i + 1].to_u64() {
+            let si = succ_to[e].to_u64()
+            let slot = pred_cur[si].to_u64()
+            pred_to[slot] = i.to_u32()
+            pred_cur[si] = pred_cur[si] + 1
+        }
+    }
+    (succ_off, succ_to, pred_off, pred_to)
+}
+
+/// Advances a nonzero generation stamp, zeroing `mark` before wrapping past `std.u32.MAX`.
+@inline @overflow(wrap)
+priv fn copy_next_stamp(stamp: u32, mut mark: Vec<u32>) -> u32 {
+    if stamp == std.u32.MAX {
+        for i in 0..mark.len() { mark[i] = 0u32 }
+        return 1u32
+    }
+    stamp + 1u32
+}
+
+/// The natural-loop depth around each op and block. Returns empty `Vec`s (all depths 0) when the
+/// CFG has zero loop heads or an out-of-range entry. Each reachable `loop_head` `h` increments only
+/// blocks in its dominated natural loop (reachable blocks reaching an `h`-dominated backedge
+/// predecessor without crossing `h`), using one iterative RPO immediate-dominator pass
+/// (Cooper-Harvey-Kennedy). Directly matches `Term` variants so zero per-block `Vec<BlockId>`
+/// allocations occur.
+@overflow(wrap)
+priv fn copy_depths(g: blood.cfg.Cfg) -> CopyDepths {
+    let n = g.blocks.rows.len()
+    let entry = blood.Ordinal.index(g.entry)
+    if entry >= n { return CopyDepths { ops: [], blocks: [] } }
+    let has_loop = for h in 0..n {
+        if g.blocks.rows[h].loop_head is Option.Some { break true }
+    } else { false }
+    if !has_loop { return CopyDepths { ops: [], blocks: [] } }
+    let (succ_off, succ_to, pred_off, pred_to) = cfg_succ_pred_csr(g)
+    let undef: u32 = std.u32.MAX
+    let rank: Vec<u32> = Vec.filled(n, undef)
+    let todo: Vec<u32> = Vec.with_capacity(n)
+    let stack_e: Vec<u32> = Vec.with_capacity(n)
+    let rpo: Vec<u32> = Vec.with_capacity(n)
+    rank[entry] = 0u32
+    todo.push(entry.to_u32())
+    stack_e.push(succ_off[entry])
+    while todo.len() > 0u64 {
+        let top = todo.len() - 1u64
+        let u = todo[top].to_u64()
+        let ei = stack_e[top].to_u64()
+        if ei < succ_off[u + 1u64].to_u64() {
+            stack_e[top] = (ei + 1u64).to_u32()
+            let v = succ_to[ei].to_u64()
+            if rank[v] == undef {
+                rank[v] = 0u32
+                todo.push(v.to_u32())
+                stack_e.push(succ_off[v])
+            }
+        } else {
+            todo.truncate(top)
+            stack_e.truncate(top)
+            rpo.push(u.to_u32())
+        }
+    }
+    let nr = rpo.len()
+    let lo: u64 = 0u64
+    let hi = nr
+    while lo + 1u64 < hi {
+        hi = hi - 1u64
+        let tmp = rpo[lo]
+        rpo[lo] = rpo[hi]
+        rpo[hi] = tmp
+        lo = lo + 1u64
+    }
+    let any_reach_loop = false
+    for i in 0u64..nr {
+        let b = rpo[i].to_u64()
+        rank[b] = i.to_u32()
+        if !any_reach_loop && g.blocks.rows[b].loop_head is Option.Some { any_reach_loop = true }
+    }
+    let block: Vec<u32> = Vec.filled(n, 0u32)
+    if !any_reach_loop {
+        return CopyDepths { ops: Vec.filled(g.ops.rows.len(), 0u32), blocks: block }
+    }
+    let idom: Vec<u32> = Vec.filled(nr, undef)
+    idom[0] = 0u32
+    let changed = true
+    while changed {
+        changed = false
+        for i in 1u64..nr {
+            let b = rpo[i].to_u64()
+            let iu = i.to_u32()
+            let pick = undef
+            for e in pred_off[b].to_u64()..pred_off[b + 1u64].to_u64() {
+                let pr = rank[pred_to[e].to_u64()]
+                if pr != undef && pr != iu && idom[pr.to_u64()] != undef {
+                    pick = if pick == undef { pr } else { copy_rpo_intersect(idom, pick, pr) }
+                }
+            }
+            if pick != undef && idom[i] != pick {
+                idom[i] = pick
+                changed = true
+            }
+        }
+    }
+    let loop_mark: Vec<u32> = Vec.filled(n, 0u32)
+    let loop_stamp: u32 = 0u32
+    for ri in 0u64..nr {
+        let h = rpo[ri].to_u64()
+        if g.blocks.rows[h].loop_head is Option.None { continue }
+        let hr = ri.to_u32()
+        todo.clear()
+        let has_backedge = false
+        for e in pred_off[h].to_u64()..pred_off[h + 1u64].to_u64() {
+            let p = pred_to[e].to_u64()
+            let pr = rank[p]
+            if pr != undef && copy_rpo_dominates(idom, hr, pr) {
+                if !has_backedge {
+                    has_backedge = true
+                    loop_stamp = copy_next_stamp(loop_stamp, mut loop_mark)
+                    loop_mark[h] = loop_stamp
+                    block[h] = block[h] + 1u32
+                }
+                if loop_mark[p] != loop_stamp {
+                    loop_mark[p] = loop_stamp
+                    block[p] = block[p] + 1u32
+                    todo.push(p.to_u32())
+                }
+            }
+        }
+        // Every popped block `at` is strictly dominated by `h`, so any reachable predecessor of
+        // `at` other than `h` is also strictly dominated by `h`.
+        loop {
+            let at = (todo.pop() ?? break ()).to_u64()
+            for e in pred_off[at].to_u64()..pred_off[at + 1u64].to_u64() {
+                let prev = pred_to[e].to_u64()
+                if rank[prev] != undef && loop_mark[prev] != loop_stamp {
+                    loop_mark[prev] = loop_stamp
+                    block[prev] = block[prev] + 1u32
+                    todo.push(prev.to_u32())
+                }
+            }
+        }
+    }
+    let out: Vec<u32> = Vec.filled(g.ops.rows.len(), 0u32)
+    for bi in 0..n {
+        let bd = block[bi]
+        if bd != 0u32 {
+            for op in g.blocks.rows[bi].ops { let oi = blood.Ordinal.index(op); if oi < out.len() { out[oi] = bd } }
+        }
+    }
+    CopyDepths { ops: out, blocks: block }
+}
+
+/// Whether each temp surely owns its storage and borrows nothing.
+fn copy_temps_fresh(g: blood.cfg.Cfg) -> Vec<bool> {
+    let tn = g.temps.rows.len()
+    let tyn = g.types.nodes.len()
+    let out: Vec<bool> = Vec.with_capacity(tn)
+    for t in 0..tn {
+        let ti = blood.Ordinal.index(g.temps.rows[t])
+        out.push(ti < tyn && g.types.nodes[ti] is blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float)
+    }
+    let un = g.uses.rows.len()
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            blood.cfg.Op.Read { dst, site } => {
+                let si = blood.Ordinal.index(site); let di = blood.Ordinal.index(dst)
+                if di < tn && si < un && g.uses.rows[si].how is blood.cfg.Use.Copy { out[di] = true }
+            }
+            blood.cfg.Op.Make { dst, parts } => {
+                let di = blood.Ordinal.index(dst)
+                let fresh = di < tn && (for p in parts { let pi = blood.Ordinal.index(p); if pi >= tn || !out[pi] { break false } } else { true })
+                if fresh { out[di] = true }
+            }
+            blood.cfg.Op.Pure { dst, scalar, .. } => {
+                let di = blood.Ordinal.index(dst)
+                if di < tn && !(scalar is blood.cfg.Scalar.QuoteDef || scalar is blood.cfg.Scalar.Const) { out[di] = true }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// What a builtin copy of place `p` reads.
+fn copy_of(g: blood.cfg.Cfg, p: blood.cfg.Place) -> CopyOf {
+    let n = g.types.nodes.len()
+    let at = blood.Ordinal.index(p.ty)
+    if p.steps.len() != 0 && p.steps[p.steps.len() - 1] is blood.cfg.Step.Deref {
+        return CopyOf.Other
+    }
+    if at < n && g.types.nodes[at] is blood.TyNode.View | blood.TyNode.Mut { CopyOf.Other } else { CopyOf.Value }
+}
+
+/// Fast-path ownership classification for scalar and `str` types with zero `TypeMemo` work.
+@inline
+fn fast_copy_brief(types: blood.Types, ki: u64) -> Option<CopyBrief> {
+    if ki >= types.nodes.len() { return Option.None }
+    match types.nodes[ki] {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float =>
+            Option.Some(CopyBrief { kind: blood.own.CopyKind.Bits, implicit_copy: true })
+        blood.TyNode.Str =>
+            Option.Some(CopyBrief { kind: blood.own.CopyKind.Owner, implicit_copy: false })
+        _ => Option.None
+    }
+}
+
+priv fn query_copy_brief_lazy(
+    grants: blood.own.TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    ty: blood.TyId,
+) -> Option<CopyBrief> {
+    let ki = blood.Ordinal.index(ty)
+    if ki >= types.nodes.len() { return Option.None }
+    if fast_copy_brief(types, ki) is Option.Some(value) { return Option.Some(value) }
+    let m = Option.take(mut memo) ?? blood.own.type_memo_new()
+    let res = query_copy_brief(grants, types, env, mut m, mut root, ty)
+    memo = Option<blood.own.TypeMemo>.Some(move m)
+    res
+}
+
+/// Classify a single `ty` under `Strict` using borrowed `types` and `env`.
+fn query_copy_brief(
+    grants: blood.own.TypeGrants,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut memo: blood.own.TypeMemo,
+    mut root: Vec<blood.own.StackFrame>,
+    ty: blood.TyId,
+) -> Option<CopyBrief> {
+    let ki = blood.Ordinal.index(ty)
+    if ki >= types.nodes.len() { return Option.None }
+    if fast_copy_brief(types, ki) is Option.Some(value) { return Option.Some(value) }
+    match blood.own.TypeQuery.copy_facts_in(grants, types, env, mut memo, mut root, ty) {
+        Option.Some(facts) => Option.Some(CopyBrief { kind: facts.kind, implicit_copy: facts.implicit_copy })
+        Option.None => Option.None
+    }
+}
+
+fn ensure_copy_walk(g: blood.cfg.Cfg, depth: Vec<u32>, need_fresh: bool, mut w: CopyWalk) {
+    if w.ready { return }
+    w.ready = true
+    let n = g.locals.rows.len()
+    let fresh = if need_fresh { copy_temps_fresh(g) } else { [] }
+    w.reads = Vec.filled(n, 0u32)
+    w.writes = Vec.filled(n, WriteState.Unseen)
+    w.mut_depth = Vec.filled(n, 0u32)
+    w.owns = Vec.filled(n, false)
+    w.partial_writes = Vec.filled(n, false)
+    w.unknown_partial_write = false
+    if !w.scope.is_closure {
+        let pc = g.header.param_count.to_u64()
+        let p_lim = if pc < n { pc } else { n }
+        for p in 0..p_lim {
+            copy_bind(mut w, p, 0, g.locals.rows[p].binder is blood.Binder.Move)
+        }
+    } else {
+        for pid: blood.LocalId in w.scope.params {
+            let p = blood.Ordinal.index(pid)
+            if p < n && !copy_scope_is_capture(w.scope, p) {
+                copy_bind(mut w, p, 0, g.locals.rows[p].binder is blood.Binder.Move)
+            }
+        }
+        // Captures are written outside this body and not owned here, so they never look local.
+        for cid: blood.LocalId in w.scope.captures {
+            let c = blood.Ordinal.index(cid)
+            if c < n { w.writes[c] = WriteState.Many }
+        }
+    }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, src } => {
+                let dpi = blood.Ordinal.index(dst)
+                if dpi >= g.places.rows.len() { w.unknown_partial_write = true; continue }
+                let place = g.places.rows[dpi]
+                if place.root is blood.cfg.Root.Local { local } {
+                    let i = blood.Ordinal.index(local)
+                    if i < n {
+                        let d = if oi < depth.len() { depth[oi] } else { 0 }
+                        if d > w.mut_depth[i] { w.mut_depth[i] = d }
+                        if place.steps.len() == 0 {
+                            let si = blood.Ordinal.index(src)
+                            let owns = need_fresh && si < fresh.len() && fresh[si]
+                            copy_bind(mut w, i, d, owns)
+                        } else {
+                            w.partial_writes[i] = true
+                        }
+                    } else {
+                        w.unknown_partial_write = true
+                    }
+                }
+            }
+            blood.cfg.Op.Bind { local, .. } => {
+                let i = blood.Ordinal.index(local)
+                let d = if oi < depth.len() { depth[oi] } else { 0u32 }
+                if i < n && d > w.mut_depth[i] { w.mut_depth[i] = d }
+                copy_bind(mut w, i, d, false)
+            }
+            _ => ()
+        }
+    }
+    for u in 0..g.uses.rows.len() {
+        let site = g.uses.rows[u]
+        let pi = blood.Ordinal.index(site.place)
+        if pi >= g.places.rows.len() { continue }
+        let place = g.places.rows[pi]
+        if place.root is blood.cfg.Root.Local { local } {
+            let l = blood.Ordinal.index(local)
+            copy_read(mut w, l)
+            if site.how is blood.cfg.Use.Mut && l < n && depth.len() != 0 {
+                let d = op_depth(depth, site.op)
+                if d > w.mut_depth[l] { w.mut_depth[l] = d }
+            }
+        }
+    }
+}
+
+priv fn copy_is_last_use(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    depth: Vec<u32>,
+    mut w: CopyWalk,
+    mut dot_idx: CopyDotIndex,
+    mut bw: BorrowWalk,
+    site: CopySite,
+    op: blood.cfg.OpId,
+    span: u32,
+) -> bool {
+    let Option.Some(local) = site.local else { return false }
+    let i = local.to_u64()
+    if copy_scope_is_capture(w.scope, i) { return false }
+    if !(site.of is CopyOf.Value) || !site.whole || i >= g.locals.rows.len() || !(g.locals.rows[i].role is blood.LocalRole.User) { return false }
+    ensure_copy_walk(g, depth, true, mut w)
+    if i >= w.writes.len() || !w.owns[i] || w.reads[i] != 1 { return false }
+    if w.unknown_partial_write || (i < w.partial_writes.len() && w.partial_writes[i] && copy_has_later_partial_write(g, w, mut bw, op, i)) { return false }
+    let WriteState.Once { depth: wd } = w.writes[i] else { return false }
+    if wd != site.depth { return false }
+    if !(g.locals.rows[i].binder is blood.Binder.Move) && copy_is_omitted_move_arg(subject, g, mut w, mut dot_idx, op, span) { return false }
+    !copy_local_captured(g, mut w, i)
+}
+
+fn copy_local_invariant(w: CopyWalk, local: blood.LocalId, loop_depth: u32) -> bool {
+    let i = blood.Ordinal.index(local)
+    i < w.writes.len() && w.writes[i] is WriteState.Once { depth } && depth < loop_depth && w.mut_depth[i] < loop_depth
+}
+
+fn ensure_def_op(g: blood.cfg.Cfg, mut w: CopyWalk) {
+    if w.def_op.len() != 0 { return }
+    let tn = g.temps.rows.len()
+    w.def_op = Vec.filled(tn, std.u32.MAX)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Read { dst, .. }
+            | blood.cfg.Op.Make { dst, .. }
+            | blood.cfg.Op.Call { dst, .. }
+            | blood.cfg.Op.Intrinsic { dst, .. }
+            | blood.cfg.Op.Pure { dst, .. }
+            | blood.cfg.Op.Closure { dst, .. } => {
+                let ti = blood.Ordinal.index(dst)
+                if ti < tn { w.def_op[ti] = oi.to_u32() }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn copy_invariant(g: blood.cfg.Cfg, depth: Vec<u32>, need_fresh: bool, mut w: CopyWalk, site: CopySite) -> bool {
+    ensure_copy_walk(g, depth, need_fresh, mut w)
+    ensure_def_op(g, mut w)
+    let places: Vec<blood.cfg.PlaceId> = [site.place]
+    let temps: Vec<blood.cfg.TempId> = []
+    loop (steps: u32 = 0) {
+        if places.len() == 0 && temps.len() == 0 { break true }
+        if steps >= 32 { break false }
+        if places.len() > 0 {
+            let pid = places.pop() ?? break false
+            let pi = blood.Ordinal.index(pid)
+            if pi >= g.places.rows.len() { break false }
+            let p = g.places.rows[pi]
+            match p.root {
+                blood.cfg.Root.Local { local } => if !copy_local_invariant(w, local, site.depth) { break false }
+                blood.cfg.Root.Temp { temp } => temps.push(temp)
+                blood.cfg.Root.Arena { .. } => break false
+            }
+            for st in p.steps {
+                if st is blood.cfg.Step.Element { at } { temps.push(at) }
+            }
+            continue(steps + 1)
+        } else {
+            let tid = temps.pop() ?? break false
+            let ti = blood.Ordinal.index(tid)
+            if ti >= w.def_op.len() { break false }
+            let oi = w.def_op[ti]
+            if oi == std.u32.MAX { break false }
+            match g.ops.rows[oi.to_u64()] {
+                blood.cfg.Op.Read { site: rs, .. } => {
+                    let u = blood.Ordinal.index(rs)
+                    if u >= g.uses.rows.len() { break false }
+                    places.push(g.uses.rows[u].place)
+                }
+                blood.cfg.Op.Pure { scalar, args, .. } => {
+                    if scalar is blood.cfg.Scalar.QuoteDef { break false }
+                    let ok = for a in args {
+                        match a {
+                            blood.cfg.Arg.Site { site: as_ } => {
+                                let u = blood.Ordinal.index(as_)
+                                if u >= g.uses.rows.len() || g.uses.rows[u].how is blood.cfg.Use.Mut { break false }
+                                places.push(g.uses.rows[u].place)
+                            }
+                            blood.cfg.Arg.Temp { temp } => temps.push(temp)
+                        }
+                    } else { true }
+                    if !ok { break false }
+                }
+                _ => break false
+            }
+            continue(steps + 1)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum CopyFix { RedundantSelfCopy, NeedlessLit, NeedlessLastUse, NeedlessBorrow }
+
+fn emit_copy_fix(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    ty: blood.TyId,
+    at: blood.Site,
+    fix: CopyFix,
+    mut out: LintReport,
+) {
+    let name = copy_ty_name(subject, g.types, ty)
+    match fix {
+        CopyFix.RedundantSelfCopy => flag_finding(mut out, RuleId.RedundantSelfCopy, subject.def_name, at, "redundant copy of `$name`, which copies on its own", "remove the copy: every use of the value copies it")
+        CopyFix.NeedlessLit => flag_finding(mut out, RuleId.NeedlessClone, subject.def_name, at, "copy of a `$name` literal", "remove the copy: a literal already owns its value")
+        CopyFix.NeedlessLastUse => flag_finding(mut out, RuleId.NeedlessClone, subject.def_name, at, "copy of `$name` at its last use", "remove the copy: nothing reads the value afterwards, so it moves for free")
+        CopyFix.NeedlessBorrow => LintReport.push(mut out, LintFinding {
+            rule: RuleId.NeedlessClone,
+            severity: Severity.Advice,
+            def_name: subject.def_name.clone(),
+            site: at,
+            message: "copy of `$name` passed to a read-borrow parameter",
+            suggestion: Option<str>.Some { value: "remove the copy: the parameter already borrows it" },
+        })
+    }
+}
+
+@derive(Copy)
+struct CopyFixFlags { copies_now: bool, spread_is_some: bool }
+
+@derive(Copy)
+struct CopyJudgeFlags { copies_now: bool, spread_is_some: bool, spread_owner: bool }
+
+priv fn copy_fix(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    depth: Vec<u32>,
+    mut w: CopyWalk,
+    mut dot_idx: CopyDotIndex,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    site: CopySite,
+    op: blood.cfg.OpId,
+    span: u32,
+    own: CopyBrief,
+    flags: CopyFixFlags,
+    allowed_mask: RuleMask,
+) -> Option<CopyFix> {
+    let copies_now = flags.copies_now
+    let kind: CopyFix = match site.of {
+        .Other => return .None
+        .Value => {
+            if own.implicit_copy && copies_now && rule_on(allowed_mask, .RedundantSelfCopy) && (!copy_ty_open(g, mut w, site.ty) || copy_param_return(g, w.scope, site, op))
+                && !copy_call_borrow_clobbered(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, site, op, span) { .RedundantSelfCopy }
+            else if own.kind is .Owner && rule_on(allowed_mask, .NeedlessClone) && site.lit { .NeedlessLit }
+            else if own.kind is .Owner && rule_on(allowed_mask, .NeedlessClone) && copy_is_last_use(subject, g, depth, mut w, mut dot_idx, mut bw, site, op, span) { .NeedlessLastUse }
+            else if own.kind is .Owner && rule_on(allowed_mask, .NeedlessClone) && !flags.spread_is_some && !copy_ty_open(g, mut w, site.ty)
+                && copy_is_read_borrow_arg(subject, g, mut w, mut dot_idx, mut bw, mut tc_grants, mut memo, mut root, site, op, span) { .NeedlessBorrow }
+            else { return .None }
+        }
+    }
+    .Some(kind)
+}
+
+/// Whether `ty` holds a type parameter, behind a `view` or a slice too: a `T: std.Copy` instance
+/// may be a slice, so the checker reads a `T` out of a read place as a view
+/// (`flow_read_only_open`). One bottom-up pass per body answers every site: a child's id is below
+/// its parent's (`below`).
+fn copy_ty_open(g: blood.cfg.Cfg, mut w: CopyWalk, ty: blood.TyId) -> bool {
+    let n = g.types.nodes.len()
+    if w.open.len() != n {
+        w.open = Vec.filled(n, false)
+        for i in 0..n {
+            let node = g.types.nodes[i]
+            w.open[i] = node is blood.TyNode.Param || blood.ty_children(node).any(|c| blood.Ordinal.index(c) >= i || w.open[blood.Ordinal.index(c)])
+        }
+    }
+    let i = blood.Ordinal.index(ty)
+    i >= n || w.open[i]
+}
+
+/// Whether the open copy read by `op` is one whose plain read the checker accepts too: a read
+/// parameter's value, reached without a deref, handed straight back as the result. Anywhere else
+/// (a loop binder's, a callee's, a store's, an aggregate's or a binding's) the plain read is a view
+/// the checker may refuse to keep, so its written copy stays.
+fn copy_param_return(g: blood.cfg.Cfg, scope: CopyBodyScope, site: CopySite, op: blood.cfg.OpId) -> bool {
+    let oi = blood.Ordinal.index(op)
+    let pi = blood.Ordinal.index(site.place)
+    if oi >= g.ops.rows.len() || pi >= g.places.rows.len() { return false }
+    let blood.cfg.Op.Read { dst, .. } = g.ops.rows[oi] else { return false }
+    let place = g.places.rows[pi]
+    let blood.cfg.Root.Local { local } = place.root else { return false }
+    let li = blood.Ordinal.index(local)
+    if !copy_scope_is_param(g, scope, li) || li >= g.locals.rows.len() || !(g.locals.rows[li].binder is blood.Binder.View) { return false }
+    if place.steps.any(|st| st is blood.cfg.Step.Deref) { return false }
+    g.blocks.rows.any(|blk| blk.term is blood.cfg.Term.Return { value } && value == dst)
+}
+
+@inline
+priv fn copy_place_is_bits(g: blood.cfg.Cfg, place: blood.cfg.Place) -> bool {
+    fast_copy_brief(g.types, blood.Ordinal.index(place.ty)) is Option.Some { value }
+        && value.kind is blood.own.CopyKind.Bits
+}
+
+@inline
+priv fn copy_place_has_deref(place: blood.cfg.Place) -> bool {
+    place.steps.any(|st| st is blood.cfg.Step.Deref)
+}
+
+priv fn copy_site_consumes(g: blood.cfg.Cfg, root: blood.cfg.Root, site: blood.cfg.UseId, conv: blood.Binder) -> bool {
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() { return false }
+    let u = g.uses.rows[ui]
+    if u.how is blood.cfg.Use.Copy { return false }
+    let pi = blood.Ordinal.index(u.place)
+    if pi >= g.places.rows.len() { return false }
+    let place = g.places.rows[pi]
+    if place.root != root { return false }
+    if u.how is blood.cfg.Use.Mut || conv is blood.Binder.Mut { return true }
+    (u.how is blood.cfg.Use.Move || conv is blood.Binder.Move) && !copy_place_has_deref(place) && !copy_place_is_bits(g, place)
+}
+
+priv fn copy_arg_consumes(g: blood.cfg.Cfg, root: blood.cfg.Root, arg: blood.cfg.Arg, conv: blood.Binder) -> bool {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => root == blood.cfg.Root.Temp { temp } && !(conv is blood.Binder.View)
+        blood.cfg.Arg.Site { site } => copy_site_consumes(g, root, site, conv)
+    }
+}
+
+priv fn copy_push_root(mut work: Vec<blood.cfg.Root>, mut seen: Vec<blood.cfg.Root>, root: blood.cfg.Root) {
+    for r: blood.cfg.Root in seen { if r == root { return } }
+    seen.push(root)
+    work.push(root)
+}
+
+priv fn copy_op_consumes(
+    g: blood.cfg.Cfg,
+    w: CopyWalk,
+    root: blood.cfg.Root,
+    op: blood.cfg.Op,
+    op_d: u32,
+    loop_depth: u32,
+    mut work: Vec<blood.cfg.Root>,
+    mut seen: Vec<blood.cfg.Root>,
+) -> bool {
+    let uses_n = g.uses.rows.len()
+    let places_n = g.places.rows.len()
+    match op {
+        blood.cfg.Op.Call { args, conventions, .. } => {
+            for k: u64 in 0..args.len() {
+                let conv = if k < conventions.len() { conventions[k] } else { blood.Binder.Move }
+                if copy_arg_consumes(g, root, args[k], conv) { break true }
+            } else { false }
+        }
+        blood.cfg.Op.Intrinsic { row, args, .. } => {
+            let alen = args.len()
+            for k: u64 in 0..alen {
+                let conv = blood.intrinsics.binder_at(row, alen, k)
+                if copy_arg_consumes(g, root, args[k], conv) { break true }
+            } else { false }
+        }
+        blood.cfg.Op.Make { parts, .. } => {
+            if root is blood.cfg.Root.Temp { temp } {
+                for p: blood.cfg.TempId in parts { if p == temp { break true } } else { false }
+            } else { false }
+        }
+        blood.cfg.Op.Fill { dst, src } => {
+            let dpi = blood.Ordinal.index(dst)
+            if dpi < places_n {
+                let dp = g.places.rows[dpi]
+                if dp.root == root && dp.steps.len() != 0 { return true }
+            }
+            if root is blood.cfg.Root.Temp { temp } && temp == src {
+                if dpi >= places_n { return true }
+                let dp = g.places.rows[dpi]
+                if dp.steps.len() != 0 { return true }
+                match dp.root {
+                    blood.cfg.Root.Local { local } => {
+                        let li = blood.Ordinal.index(local)
+                        if li >= w.writes.len() { return true }
+                        let WriteState.Once { depth: wd } = w.writes[li] else { return true }
+                        if wd < loop_depth { return true }
+                        copy_push_root(mut work, mut seen, dp.root)
+                    }
+                    // `CfgBuilder.lower_joins` lowers block-param joins to `Root.Temp` slots
+                    // filled on each incoming edge and moved out at the join block entry.
+                    blood.cfg.Root.Temp { .. } => {
+                        if op_d < loop_depth { return true }
+                        copy_push_root(mut work, mut seen, dp.root)
+                    }
+                    blood.cfg.Root.Arena { .. } => return true
+                }
+            }
+            false
+        }
+        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= uses_n { return false }
+            let u = g.uses.rows[ui]
+            let pi = blood.Ordinal.index(u.place)
+            if pi >= places_n { return false }
+            let place = g.places.rows[pi]
+            if place.root != root || u.how is blood.cfg.Use.Copy { return false }
+            if u.how is blood.cfg.Use.Mut { return true }
+            if !copy_place_has_deref(place) && !copy_place_is_bits(g, place) {
+                match op {
+                    blood.cfg.Op.Read { dst, .. } => {
+                        if u.how is blood.cfg.Use.Move {
+                            if place.steps.len() == 0 && root is blood.cfg.Root.Temp {
+                                if op_d < loop_depth { return true }
+                                copy_push_root(mut work, mut seen, blood.cfg.Root.Temp { temp: dst })
+                            } else { return true }
+                        } else if u.how is blood.cfg.Use.Value {
+                            copy_push_root(mut work, mut seen, blood.cfg.Root.Temp { temp: dst })
+                        }
+                    }
+                    blood.cfg.Op.Bind { local, .. } => {
+                        let li = blood.Ordinal.index(local)
+                        if li < w.writes.len() && w.writes[li] is WriteState.Once { depth: wd } && wd >= loop_depth {
+                            copy_push_root(mut work, mut seen, blood.cfg.Root.Local { local })
+                        } else { return true }
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+        blood.cfg.Op.Closure { closure, captures, .. } => {
+            let ci = blood.Ordinal.index(closure)
+            let closures_n = g.closures.rows.len()
+            for k: u64 in 0..captures.len() {
+                let mode = if ci < closures_n && k < g.closures.rows[ci].capture_modes.len() {
+                    g.closures.rows[ci].capture_modes[k]
+                } else { blood.Binder.View }
+                if copy_site_consumes(g, root, captures[k], mode) { break true }
+            } else { false }
+        }
+        blood.cfg.Op.SpliceMut { site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= uses_n { return false }
+            let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+            pi < places_n && g.places.rows[pi].root == root
+        }
+        _ => false
+    }
+}
+
+/// Target block for out-edge index `edge`, matching `blood.cfg.term_targets` without allocating.
+priv fn copy_term_target(t: blood.cfg.Term, edge: u64) -> Option<blood.cfg.BlockId> {
+    match t {
+        blood.cfg.Term.Goto { to } => if edge == 0u64 { Option.Some(to) } else { Option.None }
+        blood.cfg.Term.Branch { yes, no, .. } => {
+            if edge == 0u64 { Option.Some(yes) } else if edge == 1u64 { Option.Some(no) } else { Option.None }
+        }
+        blood.cfg.Term.Switch { arms, default, .. } => {
+            if edge < arms.len() { Option.Some(arms[edge].to) }
+            else if edge == arms.len() { default }
+            else { Option.None }
+        }
+        blood.cfg.Term.Fallible { ok, failures, interrupt } => {
+            if edge == 0u64 { Option.Some(ok) }
+            else if edge - 1u64 < failures.len() { Option.Some(failures[edge - 1u64].to) }
+            else if edge == failures.len() + 1u64 { interrupt }
+            else { Option.None }
+        }
+        blood.cfg.Term.Return { .. }
+        | blood.cfg.Term.Raise { .. }
+        | blood.cfg.Term.Unreachable
+        | blood.cfg.Term.Trap { .. }
+        | blood.cfg.Term.Interrupt
+        | blood.cfg.Term.Open
+        | blood.cfg.Term.Nonlocal { .. } => Option.None
+    }
+}
+
+/// Follow forwarded out-edge arguments matching `temp` into the target block's matching parameter.
+/// Returns `true` when an edge exits the loop (`block_depth[target] < loop_depth`) or is malformed;
+/// otherwise enqueues the parameter temp into `work`/`seen` to inspect its downstream uses.
+priv fn copy_edges_consume(
+    g: blood.cfg.Cfg,
+    block_depth: Vec<u32>,
+    blk: blood.cfg.Block,
+    temp: blood.cfg.TempId,
+    loop_depth: u32,
+    mut work: Vec<blood.cfg.Root>,
+    mut seen: Vec<blood.cfg.Root>,
+) -> bool {
+    let blocks_n = g.blocks.rows.len()
+    let bd_n = block_depth.len()
+    for e: blood.cfg.EdgeArgs in blk.edge_args {
+        let e_len = e.args.len()
+        for ai: u64 in 0..e_len {
+            if e.args[ai] != temp { continue }
+            let Option.Some(target) = copy_term_target(blk.term, e.edge.to_u64()) else { return true }
+            let tb = blood.Ordinal.index(target)
+            if tb >= blocks_n { return true }
+            let td = if tb < bd_n { block_depth[tb] } else { 0u32 }
+            if td < loop_depth { return true }
+            let params = g.blocks.rows[tb].params
+            if ai >= params.len() { return true }
+            copy_push_root(mut work, mut seen, blood.cfg.Root.Temp { temp: params[ai].temp })
+        }
+    }
+    false
+}
+
+priv fn judge_copy_site(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    depth: Vec<u32>,
+    block_depth: Vec<u32>,
+    mut w: CopyWalk,
+    mut dot_idx: CopyDotIndex,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    site: CopySite,
+    op: blood.cfg.OpId,
+    span: u32,
+    own: CopyBrief,
+    flags: CopyJudgeFlags,
+    allowed_mask: RuleMask,
+    mut out: LintReport,
+) {
+    let copies_now = flags.copies_now
+    let spread_is_some = flags.spread_is_some
+    let spread_owner = flags.spread_owner
+    let at: blood.Site = if span == std.u32.MAX { blood.Site.Whole } else { blood.Site.Expr { id: span } }
+    let fix = copy_fix(subject, g, depth, mut w, mut dot_idx, mut bw, mut tc_grants, mut memo, mut root, site, op, span, own, CopyFixFlags { copies_now, spread_is_some }, allowed_mask)
+    let clones_owner = own.kind is blood.own.CopyKind.Owner && (!spread_is_some || spread_owner)
+    // Keep `CloneInLoop` warnings active on `NeedlessBorrow` sites so loop clones never downgrade
+    // from warning to advice; suppress the duplicate non-fixable `NeedlessClone` advice instead.
+    let hoistable = clones_owner && !site.lit && !(fix is Option.Some(CopyFix.NeedlessLit | CopyFix.NeedlessLastUse))
+    let fires_loop = hoistable && rule_on(allowed_mask, RuleId.CloneInLoop) && site.depth > 0
+        && copy_invariant(g, depth, rule_on(allowed_mask, RuleId.NeedlessClone), mut w, site)
+        && !copy_is_consumed(g, depth, block_depth, mut w, op, site.depth)
+    let is_borrow = fix is Option.Some(CopyFix.NeedlessBorrow)
+    if fix is Option.Some(r) && !(fires_loop && is_borrow) {
+        emit_copy_fix(subject, g, site.ty, at, r, mut out)
+    }
+    if fires_loop {
+        let name = copy_ty_name(subject, g.types, site.ty)
+        let hint = if is_borrow {
+            "remove the copy: the parameter already borrows it, or allow `clone_in_loop` in blood-lint.json"
+        } else {
+            "copy once outside the loop and read a view inside it, or allow `clone_in_loop` in blood-lint.json"
+        }
+        flag_finding(mut out, RuleId.CloneInLoop, subject.def_name, at, "copy of `$name` allocates on every loop iteration", hint)
+    }
+}
+
+fn copy_use_ty(g: blood.cfg.Cfg, op: blood.cfg.OpId, fallback: blood.TyId) -> Option<blood.TyId> {
+    let oi = blood.Ordinal.index(op)
+    if oi >= g.ops.rows.len() { return Option.None }
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Read { dst, .. } => {
+            let di = blood.Ordinal.index(dst)
+            if di < g.temps.rows.len() { Option.Some(g.temps.rows[di]) } else { Option.None }
+        }
+        _ => Option.Some(fallback)
+    }
+}
+
+/// Summary of `Use.Copy` rows in one CFG used to skip ownership queries and `copy_depths`.
+@derive(Copy)
+priv struct CopyUseScan {
+    priv first_copy: u64
+    priv need_own: bool
+    priv has_str_copy: bool
+}
+
+/// Skip the compiler-synthesized callback publish flag (`callback_emit_publish_arm`),
+/// which reads a `bool` with `Use.Copy` under the failing expression's span.
+@inline
+priv fn copy_is_publish_local(g: blood.cfg.Cfg, place: blood.cfg.Place) -> bool {
+    if g.header.publish_local is Option.Some(pl) {
+        if place.root is blood.cfg.Root.Local { local } && blood.Ordinal.index(local) == pl.to_u64() {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the first valid `Use.Copy` and whether any copy needs ownership queries or is `str`
+/// (non-`Bits` fast-path). `Bits`-only CFGs never read `CopySite.depth` and skip `copy_depths`.
+priv fn copy_scan_uses(subject: LintSubject, g: blood.cfg.Cfg) -> CopyUseScan {
+    let un = g.uses.rows.len()
+    let pn = g.places.rows.len()
+    let first_copy: u64 = un
+    let need_own = false
+    let has_str_copy = false
+    for u in 0u64..un {
+        let s = g.uses.rows[u]
+        if !(s.how is blood.cfg.Use.Copy) { continue }
+        let pi = blood.Ordinal.index(s.place)
+        if pi >= pn { continue }
+        if copy_is_publish_local(g, g.places.rows[pi]) { continue }
+        if first_copy == un { first_copy = u }
+        let raw_span = g.op_span(s.op) ?? std.u32.MAX
+        if raw_span != std.u32.MAX && spread_copy_base(subject, g, raw_span, s.place) is Option.Some {
+            need_own = true
+            break
+        }
+        let Option.Some(ty) = copy_use_ty(g, s.op, g.places.rows[pi].ty) else { continue }
+        match fast_copy_brief(g.types, blood.Ordinal.index(ty)) {
+            Option.Some(brief) => if !(brief.kind is blood.own.CopyKind.Bits) { has_str_copy = true }
+            Option.None => { need_own = true; break }
+        }
+    }
+    CopyUseScan { first_copy, need_own, has_str_copy }
+}
+
+priv fn check_cfg_copies_in(subject: LintSubject, allowed_mask: RuleMask, has_synthetic: bool, synthetic: Set<u32>, g: blood.cfg.Cfg, scope: CopyBodyScope, closure_fuel: u64, mut dot_idx: CopyDotIndex, mut seen: Set<u32>, mut out: LintReport) {
+    let un = g.uses.rows.len()
+    let pn = g.places.rows.len()
+    let scan = copy_scan_uses(subject, g)
+    let first_copy = scan.first_copy
+    let need_own = scan.need_own
+
+    if first_copy < un {
+        let need_needless = rule_on(allowed_mask, RuleId.NeedlessClone)
+        let need_loop = rule_on(allowed_mask, RuleId.CloneInLoop)
+        let depths = if (need_own || scan.has_str_copy) && (need_needless || need_loop) {
+            copy_depths(g)
+        } else {
+            CopyDepths { ops: [], blocks: [] }
+        }
+        let depth = depths.ops
+        let block_depth = depths.blocks
+        let w = empty_copy_walk()
+        if scope.is_closure { w.scope = CopyBodyScope { is_closure: true, params: scope.params.clone(), captures: scope.captures.clone() } }
+        let bw = empty_borrow_walk()
+        let seen_unspanned: Set<u32> = Set.new<u32>()
+        let memo: Option<blood.own.TypeMemo> = Option<blood.own.TypeMemo>.None
+        let root: Vec<blood.own.StackFrame> = []
+        if !need_own {
+            let tc_grants: Option<blood.own.TypeGrants> = Option<blood.own.TypeGrants>.None
+            for u in first_copy..un {
+                let site = g.uses.rows[u]
+                if !(site.how is blood.cfg.Use.Copy) { continue }
+                let pi = blood.Ordinal.index(site.place)
+                if pi >= pn { continue }
+                if copy_is_publish_local(g, g.places.rows[pi]) { continue }
+                let span = g.op_span(site.op) ?? std.u32.MAX
+                if has_synthetic && span != std.u32.MAX && synthetic.contains(span) { continue }
+                if span == std.u32.MAX {
+                    if !seen_unspanned.insert(blood.Ordinal.index(site.op).to_u32()) { continue }
+                } else if !seen.insert(span) { continue }
+                let place = g.places.rows[pi]
+                let local: Option<u32> = match place.root { blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32()), _ => Option.None }
+                let Option.Some(ty) = copy_use_ty(g, site.op, place.ty) else { continue }
+                let Option.Some(own) = fast_copy_brief(g.types, blood.Ordinal.index(ty)) else { continue }
+                let lit = span != std.u32.MAX && copy_of_str_lit(subject, span)
+                let copy = CopySite { place: site.place, local, whole: place.steps.len() == 0, depth: op_depth(depth, site.op), of: copy_of(g, place), lit, ty }
+                judge_copy_site(subject, g, depth, block_depth, mut w, mut dot_idx, mut bw, mut tc_grants, mut memo, mut root, copy, site.op, span, own, CopyJudgeFlags { copies_now: own.implicit_copy, spread_is_some: false, spread_owner: false }, allowed_mask, mut out)
+            }
+        } else {
+            let tc_grants: Option<blood.own.TypeGrants> = Option<blood.own.TypeGrants>.Some(blood.own.type_grants(g.header.hash, g.types, subject.env, g.evidence, g.header.linear_params))
+            let tyn = g.types.nodes.len()
+            for u in first_copy..un {
+                let site = g.uses.rows[u]
+                if !(site.how is blood.cfg.Use.Copy) { continue }
+                let raw_span = g.op_span(site.op) ?? std.u32.MAX
+                if has_synthetic && raw_span != std.u32.MAX && synthetic.contains(raw_span) { continue }
+                let spi = blood.Ordinal.index(site.place)
+                if spi < pn && copy_is_publish_local(g, g.places.rows[spi]) { continue }
+                let spread = spread_copy_base(subject, g, raw_span, site.place)
+                let (span, pid) = spread ?? (raw_span, site.place)
+                if has_synthetic && span != std.u32.MAX && synthetic.contains(span) { continue }
+                let pi = blood.Ordinal.index(pid)
+                if pi >= pn { continue }
+                if copy_is_publish_local(g, g.places.rows[pi]) { continue }
+                if span == std.u32.MAX {
+                    if !seen_unspanned.insert(blood.Ordinal.index(site.op).to_u32()) { continue }
+                } else if !seen.insert(span) { continue }
+                let place = g.places.rows[pi]
+                let local: Option<u32> = match place.root { blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32()), _ => Option.None }
+                let ty = if spread is Option.Some { place.ty } else {
+                    let Option.Some(ct) = copy_use_ty(g, site.op, place.ty) else { continue }
+                    ct
+                }
+                if blood.Ordinal.index(ty) >= tyn { continue }
+                let own_opt = match tc_grants {
+                    Option.Some(grants) => query_copy_brief_lazy(grants, g.types, subject.env, mut memo, mut root, ty)
+                    Option.None => Option<CopyBrief>.None
+                }
+                let Option.Some(own) = own_opt else { continue }
+                let lit = span != std.u32.MAX && copy_of_str_lit(subject, span)
+                let d = op_depth(depth, site.op)
+                let copy = CopySite { place: pid, local, whole: place.steps.len() == 0, depth: d, of: copy_of(g, place), lit, ty }
+                let sp_some = spread is Option.Some
+                let sp_owner = sp_some && own.kind is blood.own.CopyKind.Owner && d > 0 && need_loop && match tc_grants {
+                    Option.Some(grants) => spread_copies_owner(g, grants, subject.env, mut memo, mut root, raw_span, u)
+                    Option.None => false
+                }
+                judge_copy_site(subject, g, depth, block_depth, mut w, mut dot_idx, mut bw, mut tc_grants, mut memo, mut root, copy, site.op, span, own, CopyJudgeFlags { copies_now: true, spread_is_some: sp_some, spread_owner: sp_owner }, allowed_mask, mut out)
+            }
+        }
+    }
+
+    if closure_fuel > 0u64 {
+        for i in 0..g.closures.rows.len() {
+            check_cfg_copies_in(subject, allowed_mask, has_synthetic, synthetic, g.closures.rows[i].body, copy_scope_for_closure(g.closures.rows[i]), closure_fuel - 1u64, mut dot_idx, mut seen, mut out)
+        }
+    }
+}
+
+priv fn check_cfg_copies_root_in(
+    subject: LintSubject,
+    allowed_mask: RuleMask,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    g: blood.cfg.Cfg,
+    scope: CopyBodyScope,
+    fuel: u64,
+    mut dot_idx: CopyDotIndex,
+    mut seen: Set<u32>,
+    mut out: LintReport,
+) {
+    if g.blocks.rows.len() != 0 {
+        check_cfg_copies_in(subject, allowed_mask, has_synthetic, synthetic, g, scope, fuel, mut dot_idx, mut seen, mut out)
+        return
+    }
+    if g.uses.rows.len() != 0 {
+        let step_mask = rule_mask_or(allowed_mask, rule_mask_or(rule_bit(RuleId.NeedlessClone), rule_bit(RuleId.CloneInLoop)))
+        if rule_on(step_mask, RuleId.RedundantSelfCopy) {
+            check_cfg_copies_in(subject, step_mask, has_synthetic, synthetic, g, scope, 0u64, mut dot_idx, mut seen, mut out)
+        }
+    }
+    if fuel > 0u64 {
+        for i in 0..g.closures.rows.len() {
+            check_cfg_copies_root_in(subject, allowed_mask, has_synthetic, synthetic, g.closures.rows[i].body, copy_scope_for_closure(g.closures.rows[i]), fuel - 1u64, mut dot_idx, mut seen, mut out)
+        }
+    }
+}
+
+priv fn check_cfg_copies_root_cfg(subject: LintSubject, allowed_mask: RuleMask, has_synthetic: bool, synthetic: Set<u32>, g: blood.cfg.Cfg, fuel: u64, mut seen: Set<u32>, mut out: LintReport) {
+    let dot_idx = CopyDotIndex {}
+    check_cfg_copies_root_in(subject, allowed_mask, has_synthetic, synthetic, g, CopyBodyScope {}, fuel, mut dot_idx, mut seen, mut out)
+}
+
+fn spread_copy_base(subject: LintSubject, g: blood.cfg.Cfg, span: u32, pid: blood.cfg.PlaceId) -> Option<(u32, blood.cfg.PlaceId)> {
+    if span == std.u32.MAX || span.to_u64() >= subject.def.exprs.len() { return Option.None }
+    let std.meta.ExprNode.StructUpdate { base, .. } = subject.def.exprs[span.to_u64()] else { return Option.None }
+    let pi = blood.Ordinal.index(pid)
+    if pi >= g.places.rows.len() { return Option.None }
+    let p = g.places.rows[pi]
+    if p.steps.len() == 0 || !(p.steps[p.steps.len() - 1] is blood.cfg.Step.Field) { return Option.None }
+    match p.up {
+        Option.Some(up) if blood.Ordinal.index(up) < g.places.rows.len() => Option.Some((base.id.to_u32(), up))
+        _ => Option.None
+    }
+}
+
+fn spread_copies_owner(
+    g: blood.cfg.Cfg,
+    grants: blood.own.TypeGrants,
+    env: blood.Sigs,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    raw_span: u32,
+    from: u64,
+) -> bool {
+    for j in from..g.uses.rows.len() {
+        let s = g.uses.rows[j]
+        if !(s.how is blood.cfg.Use.Copy) || !(g.op_span(s.op) is Option.Some(sp) && sp == raw_span) { continue }
+        let pi = blood.Ordinal.index(s.place)
+        if pi >= g.places.rows.len() { continue }
+        let fty = g.places.rows[pi].ty
+        if query_copy_brief_lazy(grants, g.types, env, mut memo, mut root, fty) is Option.Some(fb) && fb.kind is blood.own.CopyKind.Owner {
+            return true
+        }
+    }
+    false
+}
+
+fn copy_of_str_lit(subject: LintSubject, e: u32) -> bool {
+    if e.to_u64() >= subject.def.exprs.len() { return false }
+    let std.meta.ExprNode.Call { args, .. } = subject.def.exprs[e.to_u64()] else { return false }
+    if args.len() != 1 || args[0].value.id >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[args[0].value.id] {
+        std.meta.ExprNode.Str { .. } => true
+        std.meta.ExprNode.Lit { lit } => lit is std.meta.Literal.Str
+        _ => false
+    }
+}
+

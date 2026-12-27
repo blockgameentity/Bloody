@@ -1,0 +1,167 @@
+/// Integration regression tests for `blood bench` peak RSS isolation (#1039):
+/// verifies that each benchmark's reported `peak_rss_bytes` reflects only that benchmark child's
+/// own post-`execve` high-water RSS, not the parent `blood` compiler's RSS or a prior allocating
+/// benchmark's RSS.
+namespace blood.drive;
+
+@derive(std.Json)
+priv struct BenchRssJsonRow {
+    name: str,
+    rss_bytes: Option<u64> = Option.None,
+    peak_rss_bytes: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+priv struct BenchRssJsonEnvelope {
+    ok: bool,
+    benchmarks: Vec<BenchRssJsonRow> = [],
+}
+
+priv fn br_repo_root() -> str needs { std.sys.Fs } {
+    for prefix in ["", "../", "../../"] {
+        if std.sys.Fs.exists("${prefix}std/perf.blood") ?? false {
+            return prefix.clone()
+        }
+    }
+    ""
+}
+
+priv fn br_copy_std_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        let sp = "$src/${e.name}"
+        let dp = "$dst/${e.name}"
+        if e.kind is std.sys.FileKind.Dir {
+            br_copy_std_tree(sp, dp)?
+        } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && e.name != "tests.blood" {
+            let bytes = std.sys.Fs.read(sp)?
+            std.sys.Fs.write(dp, bytes)?
+        }
+    }
+}
+
+priv fn br_run_bench(
+    root: str,
+    inv: CliInvocation,
+    mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    try { exec_bench_v2(inv, root, mut lib, id, mut prof)? } catch {
+        blood.drive_core.IoFailed { path, code } => b2b_fault(blood.drive_core.IoFailed { path, code })
+        blood.drive_core.BackingRefused { dir, .. } => blood.diag.Rendered { text: "error: $dir: backing refused\n", code: 2u8 }
+        blood.drive_core.Corrupt { what, at } => blood.diag.Rendered { text: "error: corrupt $what at $at\n", code: 2u8 }
+    }
+}
+
+priv fn br_find_row(rows: Vec<BenchRssJsonRow>, name: str) -> Option<BenchRssJsonRow> {
+    for r in rows {
+        if r.name == name {
+            return Option.Some(r.clone())
+        }
+    }
+    Option.None
+}
+
+test "bench: peak_rss_bytes is isolated from parent compiler RSS and prior allocating benchmarks" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let repo = br_repo_root()
+        if !(std.sys.Fs.exists("${repo}std/perf.blood") ?? false) { return }
+
+        // Bloat this parent process by 64 MiB so its mm->hiwater_rss sits far above a tiny
+        // benchmark child; Linux `getrusage(RUSAGE_SELF)` in the child would inherit this floor.
+        let parent_bloat: Vec<u8> = Vec.filled(67_108_864u64, 0x5Au8)
+        assert parent_bloat[0u64].black_box() == 0x5Au8
+        assert parent_bloat[67_108_863u64].black_box() == 0x5Au8
+        let parent_peak: u64 = std.perf.peak_rss_bytes() ?? 0u64
+        assert parent_peak >= 67_108_864u64
+
+        let dir = blood.drive_core.scratch_work_dir("bench-rss-iso")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let root = "$dir/ws"
+        let base = blood.Hash { a: 10, b: 39, c: 10, d: 39 }
+        let (std_lib, id) = match tgt_std_store(repo, base) {
+            Option.Some((lib, run_id)) => {
+                b2b_put(root, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+                (lib, run_id)
+            }
+            Option.None => {
+                br_copy_std_tree("${repo}std", "$root/std")?
+                b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+                b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+                (QueryStd {}, blood.emit.BinaryIdentity.from_hash(base, "")?)
+            }
+        }
+        b2b_put(root, "app/package.blood", "Package { name: \"app\" }\n")
+        let bench_src = std.text.join([
+            "namespace app;",
+            "",
+            "pub fn bench_alloc_36m(mut b: std.perf.Bencher) -> u64 {",
+            "    let held: Vec<u8> = Vec.with_capacity<u8>(37_748_736u64)",
+            "    for i: u64 in 0u64..37_748_736u64 {",
+            "        held.push((i & 255u64).to_u8())",
+            "    }",
+            "    let acc: u64 = 0u64",
+            "    while b.step() {",
+            "        acc = acc.wrapping_add(held[0u64].to_u64() + held[37_748_735u64].to_u64())",
+            "    }",
+            "    acc",
+            "}",
+            "",
+            "pub fn bench_tiny_zero(mut b: std.perf.Bencher) -> u64 {",
+            "    let acc: u64 = 0u64",
+            "    while b.step() {",
+            "        let s: u64 = 0u64",
+            "        for i in 0u64..1000u64 { s += i }",
+            "        acc = acc.wrapping_add(s)",
+            "    }",
+            "    acc",
+            "}",
+            "",
+        ], "\n")
+        b2b_put(root, "app/main.blood", bench_src)
+
+        let req = BenchRequest {
+            opts: blood.runner.BenchOptions {
+                samples: 2u64,
+                warmup_ms: Option.Some(0u64),
+                min_ms: Option.Some(1u64),
+            },
+        }
+        let inv = CliInvocation {
+            format: blood.diag.RenderFormat.Json,
+            ..b2b_inv("$dir/db", Command.Bench { req })
+        }
+        let out = br_run_bench(root.clone(), inv, mut std_lib, id)
+        if out.code != 0u8 {
+            provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(out.text) }
+        }
+        assert out.code == 0u8
+
+        let env: BenchRssJsonEnvelope = std.json.decode<BenchRssJsonEnvelope>(out.text.trim())?
+        assert env.ok
+        assert env.benchmarks.len() == 2u64
+
+        let Option.Some(alloc_row) = br_find_row(env.benchmarks, "app.bench_alloc_36m") else {
+            assert false; return
+        }
+        let Option.Some(tiny_row) = br_find_row(env.benchmarks, "app.bench_tiny_zero") else {
+            assert false; return
+        }
+        let Option.Some(alloc_peak) = alloc_row.peak_rss_bytes else { assert false; return }
+        let Option.Some(tiny_peak) = tiny_row.peak_rss_bytes else { assert false; return }
+
+        // The 36 MiB allocating benchmark captures its real peak RSS (>= 32 MiB after Linux
+        // per-thread rss_stat batching slack) even after `held` drops before `b.finish()`.
+        assert alloc_peak >= 33_554_432u64
+        // The tiny zero-alloc benchmark (running right after `bench_alloc_36m` under a >=64 MiB
+        // parent compiler/test process) reports its own tiny RSS, not parent or sibling RSS.
+        assert tiny_peak > 0u64
+        assert tiny_peak < 33_554_432u64
+        assert tiny_peak < parent_peak / 2u64
+        assert alloc_peak >= tiny_peak + 25_165_824u64
+    }
+}

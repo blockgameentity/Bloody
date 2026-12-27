@@ -1,0 +1,808 @@
+/// Deterministic tests for `pkg/schedule/run.blood` using the in-memory `MockClock`
+/// layers where `Clock.sleep(d)` advances the virtual clock and records `d.ns` with zero real
+/// sleeping.
+namespace schedule
+
+priv struct MockClockState {
+    priv now_ns: u64,
+    priv sleeps: Vec<u64>,
+}
+
+priv shareable service MockClockCtl {
+    fn now() -> u64;
+    fn advance(ns: u64);
+    fn record_sleep(ns: u64);
+    fn reading() -> u64;
+    fn sleeps() -> Vec<u64>;
+}
+
+priv layer MockClockCtlMem: MockClockCtl {
+    let state: std.sync.Shared<std.sync.Mutex<MockClockState>> =
+        std.sync.Shared.new_mutex<MockClockState>(MockClockState { now_ns: 0, sleeps: [] })
+
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex<MockClockState, u64>(state, |mut st: MockClockState| -> u64 {
+            st.now_ns
+        })
+    }
+
+    fn advance(ns: u64) {
+        std.sync.Shared.with_mutex<MockClockState, ()>(state, |mut st: MockClockState| {
+            st.now_ns = std.u64.saturating_add(st.now_ns, ns)
+        })
+    }
+
+    fn record_sleep(ns: u64) {
+        std.sync.Shared.with_mutex<MockClockState, ()>(state, |mut st: MockClockState| {
+            st.sleeps.push(ns)
+            st.now_ns = std.u64.saturating_add(st.now_ns, ns)
+        })
+    }
+
+    fn reading() -> u64 {
+        std.sync.Shared.with_mutex<MockClockState, u64>(state, |mut st: MockClockState| -> u64 {
+            st.now_ns
+        })
+    }
+
+    fn sleeps() -> Vec<u64> {
+        std.sync.Shared.with_mutex<MockClockState, Vec<u64>>(state, |mut st: MockClockState| -> Vec<u64> {
+            st.sleeps.clone()
+        })
+    }
+}
+
+priv layer MockClock: std.sys.Clock needs { MockClockCtl } {
+    fn now() -> u64 { MockClockCtl.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { MockClockCtl.record_sleep(d.ns.to_u64()) } }
+}
+
+@derive(Copy)
+priv struct HintErr {
+    priv code: u64,
+    priv retry_after_ns: Option<u64>,
+}
+
+priv fn u64s_eq(got: Vec<u64>, want: [u64]) -> bool {
+    if got.len() != want.len {
+        return false
+    }
+    for i in 0..want.len {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "retry succeeds on first attempt without sleeping" {
+    provide { MockClockCtlMem, MockClock } {
+        MockClockCtl.advance(500)
+        let seen: Vec<u64> = []
+        let sched: Schedule = exponential(100).with_recurs(3)?
+        let res: Result<u64, u64> = retry(sched, 0, |attempt: u64| -> Result<u64, u64> {
+            seen.push(attempt)
+            Result<u64, u64>.Ok { value: 42 }
+        })
+        match res {
+            Result.Ok { value } => assert value == 42,
+            Result.Err { .. } => assert false,
+        }
+        assert u64s_eq(seen, [0u64])
+        assert MockClockCtl.sleeps().len() == 0
+        assert MockClockCtl.reading() == 500
+    }
+}
+
+test "retry fails twice then succeeds on attempt 2 with exact recorded delays" {
+    provide { MockClockCtlMem, MockClock } {
+        let seen: Vec<u64> = []
+        let sched: Schedule = exponential(100).with_recurs(4)?
+        let res: Result<u64, u64> = retry(sched, 0, |attempt: u64| -> Result<u64, u64> {
+            seen.push(attempt)
+            if attempt < 2 {
+                Result<u64, u64>.Err { error: attempt }
+            } else {
+                Result<u64, u64>.Ok { value: 99 }
+            }
+        })
+        match res {
+            Result.Ok { value } => assert value == 99,
+            Result.Err { .. } => assert false,
+        }
+        assert u64s_eq(seen, [0u64, 1u64, 2u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [100u64, 200u64])
+        assert MockClockCtl.reading() == 300
+    }
+}
+
+test "retry exhausts schedule and returns the last error" {
+    // Non-zero delays record exactly 2 sleeps for 3 attempts (0, 1, 2).
+    provide { MockClockCtlMem, MockClock } {
+        let seen: Vec<u64> = []
+        let sched: Schedule = spaced(25).with_recurs(2)?
+        let res: Result<u64, u64> = retry(sched, 0, |attempt: u64| -> Result<u64, u64> {
+            seen.push(attempt)
+            Result<u64, u64>.Err { error: attempt + 10 }
+        })
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 12,
+        }
+        assert u64s_eq(seen, [0u64, 1u64, 2u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [25u64, 25u64])
+        assert MockClockCtl.reading() == 50
+    }
+
+    // Bare recurs(2) runs 3 attempts (0, 1, 2) and skips zero-nanosecond Sleep calls.
+    provide { MockClockCtlMem, MockClock } {
+        let seen: Vec<u64> = []
+        let res: Result<u64, u64> = retry(recurs(2), 0, |attempt: u64| -> Result<u64, u64> {
+            seen.push(attempt)
+            Result<u64, u64>.Err { error: attempt }
+        })
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 2,
+        }
+        assert u64s_eq(seen, [0u64, 1u64, 2u64])
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    // never() executes once with 0 sleeps and returns the first error.
+    provide { MockClockCtlMem, MockClock } {
+        let calls: u64 = 0
+        let res: Result<u64, u64> = retry(never(), 0, |_attempt: u64| -> Result<u64, u64> {
+            calls += 1
+            Result<u64, u64>.Err { error: 7 }
+        })
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 7,
+        }
+        assert calls == 1
+        assert MockClockCtl.sleeps().len() == 0
+    }
+}
+
+test "retry_if stops immediately on non-retryable error without sleeping" {
+    provide { MockClockCtlMem, MockClock } {
+        let calls: u64 = 0
+        let checks: u64 = 0
+        let sched: Schedule = spaced(50).with_recurs(5)?
+        let res: Result<u64, u64> = retry_if(
+            sched,
+            0,
+            |_attempt: u64| -> Result<u64, u64> {
+                calls += 1
+                Result<u64, u64>.Err { error: 400 }
+            },
+            |code: u64| -> bool {
+                checks += 1
+                code >= 500
+            },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 400,
+        }
+        assert calls == 1 && checks == 1
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    provide { MockClockCtlMem, MockClock } {
+        let calls: u64 = 0
+        let sched: Schedule = spaced(50).with_recurs(5)?
+        let res: Result<u64, u64> = retry_if(
+            sched,
+            0,
+            |attempt: u64| -> Result<u64, u64> {
+                calls += 1
+                let code: u64 = if attempt == 0 {
+                    503
+                } else if attempt == 1 {
+                    502
+                } else {
+                    404
+                }
+                Result<u64, u64>.Err { error: code }
+            },
+            |code: u64| -> bool { code >= 500 },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 404,
+        }
+        assert calls == 3
+        assert u64s_eq(MockClockCtl.sleeps(), [50u64, 50u64])
+    }
+}
+
+test "retry_with_hint honors Option.Some hints, falls back on Option.None, and respects caps" {
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = spaced(100).with_recurs(4)?.capped(1000)?
+        let res: Result<u64, HintErr> = retry_with_hint(
+            sched,
+            0,
+            |attempt: u64| -> Result<u64, HintErr> {
+                if attempt == 0 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(500) } }
+                } else if attempt == 1 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 503, retry_after_ns: Option.None } }
+                } else if attempt == 2 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(50) } }
+                } else if attempt == 3 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(5000) } }
+                } else {
+                    Result<u64, HintErr>.Ok { value: 7 }
+                }
+            },
+            |err: HintErr| -> Option<u64> { err.retry_after_ns },
+        )
+        match res {
+            Result.Ok { value } => assert value == 7,
+            Result.Err { .. } => assert false,
+        }
+        assert u64s_eq(MockClockCtl.sleeps(), [500u64, 100u64, 100u64, 1000u64])
+        assert MockClockCtl.reading() == 1700
+    }
+
+    // Hint that would exceed max_elapsed stops proactively without sleeping.
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = spaced(100).max_elapsed(250)?
+        let res: Result<u64, HintErr> = retry_with_hint(
+            sched,
+            0,
+            |attempt: u64| -> Result<u64, HintErr> {
+                if attempt == 0 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 503, retry_after_ns: Option.None } }
+                } else {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(200) } }
+                }
+            },
+            |err: HintErr| -> Option<u64> { err.retry_after_ns },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error.code == 429,
+        }
+        assert u64s_eq(MockClockCtl.sleeps(), [100u64])
+        assert MockClockCtl.reading() == 100
+    }
+}
+
+test "repeat and repeat_while run at least once, stop early, and return the final value" {
+    provide { MockClockCtlMem, MockClock } {
+        let out: u64 = repeat(never(), 0, |attempt: u64| -> u64 { attempt + 10 })
+        assert out == 10
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    provide { MockClockCtlMem, MockClock } {
+        let seen: Vec<u64> = []
+        let sched: Schedule = exponential(10).with_recurs(2)?
+        let out: u64 = repeat(sched, 0, |attempt: u64| -> u64 {
+            seen.push(attempt)
+            attempt + 10
+        })
+        assert out == 12
+        assert u64s_eq(seen, [0u64, 1u64, 2u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [10u64, 20u64])
+    }
+
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = spaced(30).with_recurs(5)?
+        let out: u64 = repeat_while(
+            sched,
+            0,
+            |attempt: u64| -> u64 { attempt },
+            |val: u64| -> bool { val < 2 },
+        )
+        assert out == 2
+        assert u64s_eq(MockClockCtl.sleeps(), [30u64, 30u64])
+    }
+
+    provide { MockClockCtlMem, MockClock } {
+        let calls: u64 = 0
+        let sched: Schedule = spaced(30).with_recurs(5)?
+        let out: u64 = repeat_while(
+            sched,
+            0,
+            |attempt: u64| -> u64 {
+                calls += 1
+                attempt + 1
+            },
+            |_val: u64| -> bool { false },
+        )
+        assert calls == 1 && out == 1
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = spaced(15).with_recurs(1)?
+        let out: u64 = repeat_while(
+            sched,
+            0,
+            |attempt: u64| -> u64 { attempt },
+            |_val: u64| -> bool { true },
+        )
+        assert out == 1
+        assert u64s_eq(MockClockCtl.sleeps(), [15u64])
+    }
+}
+
+test "runners handle non-copy str values, reusable schedules, entry anchoring, and jitter parity" {
+    // Non-copy heap-backed str payloads and errors across retry, retry_if, and repeat_while.
+    provide { MockClockCtlMem, MockClock } {
+        let base: Schedule = spaced(20).with_recurs(3)?
+        let ok_res: Result<str, str> = retry(base, 0, |attempt: u64| -> Result<str, str> {
+            if attempt == 0 {
+                Result<str, str>.Err { error: "transient-heap-allocated-error-exceeding-inline-cap" }
+            } else {
+                Result<str, str>.Ok { value: "success-heap-allocated-payload-exceeding-inline-cap" }
+            }
+        })
+        match ok_res {
+            Result.Ok { value } => assert value == "success-heap-allocated-payload-exceeding-inline-cap",
+            Result.Err { .. } => assert false,
+        }
+
+        // Reuse `base` without cloning.
+        let err_res: Result<str, str> = retry_if(
+            base,
+            0,
+            |_attempt: u64| -> Result<str, str> {
+                Result<str, str>.Err { error: "fatal-heap-allocated-error-exceeding-inline-capacity" }
+            },
+            |err: str| -> bool { err != "fatal-heap-allocated-error-exceeding-inline-capacity" },
+        )
+        match err_res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == "fatal-heap-allocated-error-exceeding-inline-capacity",
+        }
+
+        let repeated: str = repeat_while(
+            base,
+            0,
+            |attempt: u64| -> str {
+                if attempt == 0 {
+                    "pending-heap-allocated-value-exceeding-inline-cap"
+                } else {
+                    "final-heap-allocated-value-exceeding-inline-capacity"
+                }
+            },
+            |val: str| -> bool { val == "pending-heap-allocated-value-exceeding-inline-cap" },
+        )
+        assert repeated == "final-heap-allocated-value-exceeding-inline-capacity"
+        assert u64s_eq(MockClockCtl.sleeps(), [20u64, 20u64])
+    }
+
+    // Origin anchors before attempt 0: fixed(100) accounts for op execution time and skips 0-ns overrun.
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = fixed(100).with_recurs(2)?
+        let res: Result<u64, u64> = retry(sched, 0, |attempt: u64| -> Result<u64, u64> {
+            if attempt == 0 {
+                MockClockCtl.advance(40)
+                Result<u64, u64>.Err { error: 0 }
+            } else if attempt == 1 {
+                MockClockCtl.advance(120)
+                Result<u64, u64>.Err { error: 1 }
+            } else {
+                Result<u64, u64>.Ok { value: 1 }
+            }
+        })
+        match res {
+            Result.Ok { value } => assert value == 1,
+            Result.Err { .. } => assert false,
+        }
+        assert u64s_eq(MockClockCtl.sleeps(), [60u64])
+        assert MockClockCtl.reading() == 220
+    }
+
+    // Deterministic jittered retry matches dry_run's positive delays for the same seed.
+    provide { MockClockCtlMem, MockClock } {
+        let sj: Schedule = exponential(ms(100)).capped(secs(5))?.jittered(Jitter.Full)?.with_recurs(6)?
+        let trace: Vec<Step> = dry_run(sj, 0, 20, 424242)
+        let want: Vec<u64> = []
+        for i in 0..trace.len() {
+            match trace[i] {
+                Step.Continue { delay_ns, .. } => {
+                    if delay_ns > 0 {
+                        want.push(delay_ns)
+                    }
+                },
+                Step.Done => (),
+            }
+        }
+        let res: Result<u64, u64> = retry(sj, 424242, |attempt: u64| -> Result<u64, u64> {
+            Result<u64, u64>.Err { error: attempt }
+        })
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 6,
+        }
+        assert u64s_eq(MockClockCtl.sleeps(), want.view_of())
+    }
+}
+
+test "repeat chunks u64.MAX delay into i64.MAX sleeps without clamping" {
+    provide { MockClockCtlMem, MockClock } {
+        let times: Vec<u64> = []
+        let sched: Schedule = spaced(std.u64.MAX).with_recurs(1)?
+        let out: u64 = repeat(sched, 0, |attempt: u64| -> u64 {
+            times.push(MockClockCtl.reading())
+            attempt
+        })
+        let max_chunk: u64 = std.i64.MAX.to_u64()
+        assert out == 1
+        assert u64s_eq(MockClockCtl.sleeps(), [max_chunk, max_chunk, 1u64])
+        assert u64s_eq(times, [0u64, std.u64.MAX])
+        assert MockClockCtl.reading() == std.u64.MAX
+    }
+}
+test "retry_with honors should_retry and hint_ns without a budget" {
+    provide { MockClockCtlMem, MockClock } {
+        let sched: Schedule = spaced(100).with_recurs(4)?.capped(1000)?
+        let checks: u64 = 0
+        let hints: u64 = 0
+        let res: Result<u64, HintErr> = retry_with(
+            sched,
+            0,
+            |attempt: u64| -> Result<u64, HintErr> {
+                if attempt == 0 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(500) } }
+                } else if attempt == 1 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 503, retry_after_ns: Option.None } }
+                } else if attempt == 2 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(50) } }
+                } else if attempt == 3 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(5000) } }
+                } else {
+                    Result<u64, HintErr>.Ok { value: 7 }
+                }
+            },
+            |err: HintErr| -> bool {
+                checks += 1
+                err.code == 429 || err.code == 503
+            },
+            |err: HintErr| -> Option<u64> {
+                hints += 1
+                err.retry_after_ns
+            },
+        )
+        match res {
+            Result.Ok { value } => assert value == 7,
+            Result.Err { .. } => assert false,
+        }
+        assert checks == 4 && hints == 4
+        assert u64s_eq(MockClockCtl.sleeps(), [500u64, 100u64, 100u64, 1000u64])
+        assert MockClockCtl.reading() == 1700
+    }
+
+    // Non-retryable error exits before hint lookup and sleep.
+    provide { MockClockCtlMem, MockClock } {
+        let calls: u64 = 0
+        let hint_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with(
+            spaced(50).with_recurs(5)?,
+            0,
+            |_attempt: u64| -> Result<u64, u64> {
+                calls += 1
+                Result<u64, u64>.Err { error: 400 }
+            },
+            |code: u64| -> bool { code >= 500 },
+            |_code: u64| -> Option<u64> {
+                hint_calls += 1
+                Option.None
+            },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 400,
+        }
+        assert calls == 1 && hint_calls == 0
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    // Ok on attempt 0 returns immediately without calling should_retry or hint_ns.
+    provide { MockClockCtlMem, MockClock } {
+        let should_calls: u64 = 0
+        let hint_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with(
+            spaced(50).with_recurs(5)?,
+            0,
+            |_attempt: u64| -> Result<u64, u64> { Result<u64, u64>.Ok { value: 11 } },
+            |_code: u64| -> bool {
+                should_calls += 1
+                true
+            },
+            |_code: u64| -> Option<u64> {
+                hint_calls += 1
+                Option.None
+            },
+        )
+        match res {
+            Result.Ok { value } => assert value == 11,
+            Result.Err { .. } => assert false,
+        }
+        assert should_calls == 0 && hint_calls == 0
+        assert MockClockCtl.sleeps().len() == 0
+    }
+}
+
+test "retry_with_budget refills budget on attempt 0 and skips spend on non-retryable errors" {
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.with_initial(10, 4, 2)
+        let should_calls: u64 = 0
+        let hint_calls: u64 = 0
+        let cost_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with_budget(
+            spaced(50).with_recurs(5)?,
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> { Result<u64, u64>.Ok { value: 11 } },
+            |_code: u64| -> bool {
+                should_calls += 1
+                true
+            },
+            |_code: u64| -> Option<u64> {
+                hint_calls += 1
+                Option.None
+            },
+            |_code: u64| -> u64 {
+                cost_calls += 1
+                3u64
+            },
+        )
+        match res {
+            Result.Ok { value } => assert value == 11,
+            Result.Err { .. } => assert false,
+        }
+        assert budget.available() == 6
+        assert should_calls == 0 && hint_calls == 0 && cost_calls == 0
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    // Non-retryable error exits before hint lookup, step, cost, budget spend, and sleep.
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.with_initial(10, 5, 1)
+        let calls: u64 = 0
+        let checks: u64 = 0
+        let hint_calls: u64 = 0
+        let cost_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with_budget(
+            spaced(50).with_recurs(5)?,
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> {
+                calls += 1
+                Result<u64, u64>.Err { error: 400 }
+            },
+            |code: u64| -> bool {
+                checks += 1
+                code >= 500
+            },
+            |_code: u64| -> Option<u64> {
+                hint_calls += 1
+                Option.None
+            },
+            |_code: u64| -> u64 {
+                cost_calls += 1
+                2u64
+            },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 400,
+        }
+        assert calls == 1 && checks == 1
+        assert budget.available() == 5
+        assert hint_calls == 0 && cost_calls == 0
+        assert MockClockCtl.sleeps().len() == 0
+    }
+}
+
+test "retry_with_budget does not spend or call cost on terminal Step.Done errors" {
+    // never() yields Step.Done on attempt 0; hint_ns is consulted for the step, cost is not.
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.new(5, 0)
+        let calls: u64 = 0
+        let hint_calls: u64 = 0
+        let cost_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with_budget(
+            never(),
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> {
+                calls += 1
+                Result<u64, u64>.Err { error: 9 }
+            },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> {
+                hint_calls += 1
+                Option.Some(250)
+            },
+            |_code: u64| -> u64 {
+                cost_calls += 1
+                1u64
+            },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 9,
+        }
+        assert calls == 1 && hint_calls == 1
+        assert cost_calls == 0
+        assert budget.available() == 5
+        assert MockClockCtl.sleeps().len() == 0
+    }
+
+    // recurs(1) continues once (spending once, zero delay) and terminates Done without spending.
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.new(5, 0)
+        let seen: Vec<u64> = []
+        let cost_calls: u64 = 0
+        let res: Result<u64, u64> = retry_with_budget(
+            recurs(1),
+            0,
+            budget,
+            |attempt: u64| -> Result<u64, u64> {
+                seen.push(attempt)
+                Result<u64, u64>.Err { error: attempt }
+            },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 {
+                cost_calls += 1
+                1u64
+            },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 1,
+        }
+        assert u64s_eq(seen, [0u64, 1u64])
+        assert cost_calls == 1
+        assert budget.available() == 4
+        assert MockClockCtl.sleeps().len() == 0
+    }
+}
+
+test "retry_with_budget stops immediately when the borrowed budget cannot cover cost" {
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.new(2, 0)
+        let seen: Vec<u64> = []
+        let res: Result<u64, u64> = retry_with_budget(
+            spaced(50).with_recurs(10)?,
+            0,
+            budget,
+            |attempt: u64| -> Result<u64, u64> {
+                seen.push(attempt)
+                Result<u64, u64>.Err { error: 503 }
+            },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 { 1u64 },
+        )
+        match res {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 503,
+        }
+        assert u64s_eq(seen, [0u64, 1u64, 2u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [50u64, 50u64])
+        assert budget.available() == 0
+    }
+}
+
+test "retry_with_budget combines per-error cost and hint delays with reward on success" {
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.new(10, 1)
+        let costs: Vec<u64> = []
+        let res: Result<u64, HintErr> = retry_with_budget(
+            spaced(100).with_recurs(5)?,
+            0,
+            budget,
+            |attempt: u64| -> Result<u64, HintErr> {
+                if attempt == 0 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(500) } }
+                } else if attempt == 1 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 503, retry_after_ns: Option.None } }
+                } else if attempt == 2 {
+                    Result<u64, HintErr>.Err { error: HintErr { code: 429, retry_after_ns: Option.Some(50) } }
+                } else {
+                    Result<u64, HintErr>.Ok { value: 7 }
+                }
+            },
+            |err: HintErr| -> bool { err.code == 429 || err.code == 503 },
+            |err: HintErr| -> Option<u64> { err.retry_after_ns },
+            |err: HintErr| -> u64 {
+                let c: u64 = if err.code == 429 { 2u64 } else { 5u64 }
+                costs.push(c)
+                c
+            },
+        )
+        match res {
+            Result.Ok { value } => assert value == 7,
+            Result.Err { .. } => assert false,
+        }
+        assert u64s_eq(costs, [2u64, 5u64, 2u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [500u64, 100u64, 100u64])
+        assert budget.available() == 2
+    }
+}
+
+test "retry_with_budget borrows one budget across calls and stops when exhausted" {
+    provide { MockClockCtlMem, MockClock } {
+        let budget = RetryBudget.new(3, 0)
+        let res1: Result<u64, u64> = retry_with_budget(
+            spaced(20).with_recurs(1)?,
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> { Result<u64, u64>.Err { error: 1 } },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 { 1u64 },
+        )
+        match res1 {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 1,
+        }
+        assert budget.available() == 2
+        assert u64s_eq(MockClockCtl.sleeps(), [20u64])
+
+        let res2: Result<u64, u64> = retry_with_budget(
+            spaced(20).with_recurs(1)?,
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> { Result<u64, u64>.Err { error: 2 } },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 { 1u64 },
+        )
+        match res2 {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 2,
+        }
+        assert budget.available() == 1
+        assert u64s_eq(MockClockCtl.sleeps(), [20u64, 20u64])
+
+        let res3: Result<u64, u64> = retry_with_budget(
+            spaced(20).with_recurs(1)?,
+            0,
+            budget,
+            |_attempt: u64| -> Result<u64, u64> { Result<u64, u64>.Err { error: 3 } },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 { 1u64 },
+        )
+        match res3 {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 3,
+        }
+        assert budget.available() == 0
+        assert u64s_eq(MockClockCtl.sleeps(), [20u64, 20u64, 20u64])
+
+        let seen: Vec<u64> = []
+        let res4: Result<u64, u64> = retry_with_budget(
+            spaced(20).with_recurs(1)?,
+            0,
+            budget,
+            |attempt: u64| -> Result<u64, u64> {
+                seen.push(attempt)
+                Result<u64, u64>.Err { error: 4 }
+            },
+            |_code: u64| -> bool { true },
+            |_code: u64| -> Option<u64> { Option.None },
+            |_code: u64| -> u64 { 1u64 },
+        )
+        match res4 {
+            Result.Ok { .. } => assert false,
+            Result.Err { error } => assert error == 4,
+        }
+        assert u64s_eq(seen, [0u64])
+        assert u64s_eq(MockClockCtl.sleeps(), [20u64, 20u64, 20u64])
+        assert budget.available() == 0
+    }
+}

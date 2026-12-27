@@ -1,0 +1,549 @@
+/// Spatial grid, parallel shifts, bounds, port placement, label relocation, and clipping.
+namespace mermaid
+
+@inline(always)
+priv fn rte_grid_cell(v: f64, lo: f64, inv: f64, lim: u64) -> u64 {
+    let t = (v - lo) * inv
+    if t <= 0.0 { 0u64 } else if t >= (lim - 1u64).to_f64() { lim - 1u64 } else { t.to_u64() }
+}
+
+priv fn rte_grid_new(min_x: f64, min_y: f64, max_x: f64, max_y: f64, cap: u64, has_bounds: bool) -> RteGrid {
+    if !has_bounds || cap <= 16u64 || !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) {
+        return RteGrid { active: false, gw: 0, gh: 0, min_x: 0.0, min_y: 0.0, inv_cx: 0.0, inv_cy: 0.0, head: [], next: [], item: [], overflow: [] }
+    }
+    let dim: u64 = if cap >= 512u64 { 32u64 } else if cap >= 128u64 { 24u64 } else { 16u64 }
+    let df = dim.to_f64()
+    let cw = if max_x - min_x > 16.0 * df { (max_x - min_x) / df } else { 16.0 }
+    let ch = if max_y - min_y > 16.0 * df { (max_y - min_y) / df } else { 16.0 }
+    RteGrid {
+        active: true, gw: dim, gh: dim, min_x, min_y, inv_cx: 1.0 / cw, inv_cy: 1.0 / ch,
+        head: Vec.filled(dim * dim, RTE_GRID_EMPTY), next: Vec.with_capacity(cap * 2u64), item: Vec.with_capacity(cap * 2u64), overflow: [],
+    }
+}
+
+priv fn rte_grid_insert(mut g: RteGrid, id: u32, r: Rect) {
+    if !g.active { return }
+    let rx1 = r.x + r.w; let ry1 = r.y + r.h
+    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || !std.f32.is_finite(rx1) || !std.f32.is_finite(ry1) {
+        g.overflow.push(id); return
+    }
+    let cx0 = rte_grid_cell(r.x.to_f64(), g.min_x, g.inv_cx, g.gw); let cy0 = rte_grid_cell(r.y.to_f64(), g.min_y, g.inv_cy, g.gh)
+    let cx1 = rte_grid_cell(rx1.to_f64(), g.min_x, g.inv_cx, g.gw); let cy1 = rte_grid_cell(ry1.to_f64(), g.min_y, g.inv_cy, g.gh)
+    if cx1 < cx0 || cy1 < cy0 || (cx1 - cx0 + 1u64) * (cy1 - cy0 + 1u64) > 64u64 { g.overflow.push(id); return }
+    for cy in cy0..=cy1 {
+        let row = cy * g.gw
+        for cx in cx0..=cx1 {
+            let cell = row + cx; let slot = g.item.len().to_u32()
+            g.item.push(id); g.next.push(g.head[cell]); g.head[cell] = slot
+        }
+    }
+}
+
+@inline
+priv fn rte_next_tick(mut ctx: RteCutCtx) -> u32 {
+    if ctx.tick == RTE_GRID_EMPTY {
+        for item in mut ctx.stamp { item = 0u32 }
+        ctx.tick = 1u32
+    } else {
+        ctx.tick += 1u32
+    }
+    ctx.tick
+}
+
+@inline
+priv fn rte_ep_slot(n_nodes: u64, idx: u64, sub: Option<SubgraphId>) -> u64 {
+    if sub is .Some(s) { n_nodes + s.index() } else { idx }
+}
+
+priv fn rte_label_key(tag: u8, id: u64, sub: u64) -> u64 {
+    let buf: [u8; 17] = [0u8; 17]
+    buf[0] = tag
+    for i in 0..8 {
+        buf[1 + i] = ((id >> (i * 8)) & 255u64).to_u8()
+        buf[9 + i] = ((sub >> (i * 8)) & 255u64).to_u8()
+    }
+    std.hash.xxh64(buf, 0x4d45_524d_4149_4431u64)
+}
+
+priv fn rte_endpoint_rect(placed: PlacedGraph, nid: NodeId, sid: Option<SubgraphId>) -> Option<(Rect, NodeShape)> {
+    if sid is .Some(s) {
+        let si = s.index()
+        if si < placed.subgraphs.len() { .Some((placed.subgraphs[si].rect, .Rounded)) } else { .None }
+    } else {
+        let ni = nid.index()
+        if ni < placed.nodes.len() { .Some((placed.nodes[ni].rect, placed.nodes[ni].shape)) } else { .None }
+    }
+}
+
+priv fn rte_pair_key(pe: PlacedEdge) -> u64 {
+    let a = lay_endpoint_tag(pe.from.index(), pe.from_subgraph)
+    let b = lay_endpoint_tag(pe.to.index(), pe.to_subgraph)
+    lay_pair_key(a, b)
+}
+
+priv fn rte_compute_parallel_shifts(placed: PlacedGraph) -> Vec<f32> {
+    let n_edges = placed.edges.len()
+    let shifts: Vec<f32> = Vec.filled(n_edges, 0.0f32)
+    let any_par = for ei in 0..n_edges {
+        let pe = placed.edges[ei]
+        if pe.parallel_count > 1 && !pe.self_loop && !(pe.line is .Invisible) && pe.dummy_points.len() == 0 {
+            break true
+        }
+    } else { false }
+    if !any_par { return shifts }
+    let group_idx: Map<u64, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    for ei in 0..n_edges {
+        let pe = placed.edges[ei]
+        if pe.self_loop || pe.line is .Invisible || pe.dummy_points.len() > 0 || pe.parallel_count <= 1 {
+            continue
+        }
+        let pk = rte_pair_key(pe)
+        match group_idx.get_cloned(pk) {
+            .Some(bi) => buckets[bi].push(ei),
+            .None => {
+                let bi = buckets.len()
+                group_idx.insert(pk, bi)
+                buckets.push([ei])
+            },
+        }
+    }
+    for bi in 0..buckets.len() {
+        let list = buckets[bi]
+        if list.len() <= 1 { continue }
+        let pe = placed.edges[list[0]]
+        let .Some((sr, _)) = rte_endpoint_rect(placed, pe.from, pe.from_subgraph) else { continue }
+        let .Some((dr, _)) = rte_endpoint_rect(placed, pe.to, pe.to_subgraph) else { continue }
+        let ta = lay_endpoint_tag(pe.from.index(), pe.from_subgraph)
+        let tb = lay_endpoint_tag(pe.to.index(), pe.to_subgraph)
+        let c_a = if ta < tb { sr.center() } else { dr.center() }
+        let c_b = if ta < tb { dr.center() } else { sr.center() }
+        let dx = c_b.x - c_a.x
+        let dy = c_b.y - c_a.y
+        let len = std.f32.max(1.0, std.f32.hypot(dx, dy))
+        let px = std.f32.abs(-dy / len)
+        let py = std.f32.abs(dx / len)
+
+        let spans: Vec<f32> = Vec.with_capacity(list.len())
+        let total: f32 = 0.0
+        for k in 0..list.len() {
+            let le = placed.edges[list[k]]
+            let sp = if le.label_lines.len() > 0 {
+                let lw = le.label_w + RTE_LABEL_PAD_X * 2.0 + RTE_LABEL_CUT_PAD_X * 2.0
+                let lh = le.label_h + RTE_LABEL_PAD_Y * 2.0 + RTE_LABEL_CUT_PAD_Y * 2.0
+                std.f32.max(RTE_PAR_MIN_SPAN, px * lw + py * lh)
+            } else {
+                RTE_PAR_MIN_SPAN
+            }
+            spans.push(sp)
+            total += sp
+            if k > 0 { total += RTE_PAR_GAP }
+        }
+        let cursor = -total * 0.5
+        for k in 0..list.len() {
+            shifts[list[k]] = cursor + spans[k] * 0.5
+            cursor += spans[k] + RTE_PAR_GAP
+        }
+    }
+    shifts
+}
+
+priv fn rte_expand_bounds(
+    r: Rect,
+    mut has: bool,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) {
+    if !has {
+        min_x = r.x; min_y = r.y; max_x = r.right(); max_y = r.bottom(); has = true
+    } else {
+        min_x = std.f32.min(min_x, r.x)
+        min_y = std.f32.min(min_y, r.y)
+        max_x = std.f32.max(max_x, r.right())
+        max_y = std.f32.max(max_y, r.bottom())
+    }
+}
+
+priv fn rte_expand_pt(
+    p: Pt,
+    mut has: bool,
+    mut min_x: f32,
+    mut min_y: f32,
+    mut max_x: f32,
+    mut max_y: f32,
+) {
+    if !has {
+        min_x = p.x; min_y = p.y; max_x = p.x; max_y = p.y; has = true
+    } else {
+        min_x = std.f32.min(min_x, p.x)
+        min_y = std.f32.min(min_y, p.y)
+        max_x = std.f32.max(max_x, p.x)
+        max_y = std.f32.max(max_y, p.y)
+    }
+}
+
+priv fn rte_port_offset(idx: u32, count: u32, span: f32) -> f32 {
+    if count <= 1 { return 0.0 }
+    let half = (count - 1).to_f32() * 0.5
+    let raw = (idx.to_f32() - half) * RTE_PORT_GAP
+    let lim = std.f32.max(0.0, span * 0.35)
+    std.f32.clamp(raw, -lim, lim)
+}
+
+priv fn rte_port_point(shape: NodeShape, r: Rect, target: Pt, idx: u32, count: u32) -> Pt {
+    let base = tri_boundary_point(shape, r, target)
+    if count <= 1 { return base }
+    let c = r.center()
+    let dx = std.f32.abs(target.x - c.x) / std.f32.max(1.0, r.w * 0.5)
+    let dy = std.f32.abs(target.y - c.y) / std.f32.max(1.0, r.h * 0.5)
+    if dx >= dy {
+        let off = rte_port_offset(idx, count, r.h)
+        if std.f32.abs(off) <= 0.05 { return base }
+        let margin = r.h * 0.15
+        let ny = std.f32.clamp(base.y + off, r.y + margin, r.bottom() - margin)
+        tri_boundary_point(shape, r, Pt.new(base.x, ny))
+    } else {
+        let off = rte_port_offset(idx, count, r.w)
+        if std.f32.abs(off) <= 0.05 { return base }
+        let margin = r.w * 0.15
+        let nx = std.f32.clamp(base.x + off, r.x + margin, r.right() - margin)
+        tri_boundary_point(shape, r, Pt.new(nx, base.y))
+    }
+}
+
+@inline
+priv fn rte_label_clear(r: Rect, placed_lbls: Vec<Rect>, lbl_grid: RteGrid, nodes: Vec<PlacedNode>, node_grid: RteGrid) -> bool {
+    !rte_hits_any_rect(r, placed_lbls, lbl_grid, -2.0) && !rte_hits_any_node(r, nodes, node_grid, -1.0)
+}
+
+priv fn rte_relocate_label(
+    orig: Rect,
+    wps: Vec<Pt>,
+    horiz: bool,
+    is_self_loop: bool,
+    placed_lbls: Vec<Rect>,
+    lbl_grid: RteGrid,
+    nodes: Vec<PlacedNode>,
+    node_grid: RteGrid,
+    has_right: bool,
+    cur_right: f32,
+) -> Rect {
+    if rte_label_clear(orig, placed_lbls, lbl_grid, nodes, node_grid) { return orig }
+    let found_lbl = false
+    let best_lbl = orig
+    if is_self_loop {
+        let v_step = orig.h + 6.0
+        for si in 1..=24 {
+            let off = v_step * si.to_f32()
+            let c1 = Rect.new(orig.x, orig.y - off, orig.w, orig.h)
+            if rte_label_clear(c1, placed_lbls, lbl_grid, nodes, node_grid) { return c1 }
+            let c2 = Rect.new(orig.x, orig.y + off, orig.w, orig.h)
+            if rte_label_clear(c2, placed_lbls, lbl_grid, nodes, node_grid) { return c2 }
+        }
+        let h_step = orig.w + 6.0
+        for si in 1..=8 {
+            let c3 = Rect.new(orig.x + h_step * si.to_f32(), orig.y, orig.w, orig.h)
+            if rte_label_clear(c3, placed_lbls, lbl_grid, nodes, node_grid) { return c3 }
+        }
+        return if has_right { Rect.new(cur_right, orig.y, orig.w, orig.h) } else { orig }
+    }
+    let ts: [f32; 8] = [0.32, 0.68, 0.24, 0.76, 0.4, 0.6, 0.16, 0.84]
+    for ti in 0..8 {
+        let pt = rte_sample_polyline(wps, ts[ti])
+        let cand = Rect.new(pt.x - orig.w * 0.5, pt.y - orig.h * 0.5, orig.w, orig.h)
+        if !rte_hits_any_rect(cand, placed_lbls, lbl_grid, -2.0) {
+            if !rte_hits_any_node(cand, nodes, node_grid, -1.0) {
+                return cand
+            } else if !found_lbl {
+                best_lbl = cand
+                found_lbl = true
+            }
+        }
+    }
+    let along_step = if horiz { orig.h + 6.0 } else { orig.w + 6.0 }
+    for si in 1..=24 {
+        let off = along_step * si.to_f32()
+        let c1 = if horiz { Rect.new(orig.x, orig.y - off, orig.w, orig.h) } else { Rect.new(orig.x - off, orig.y, orig.w, orig.h) }
+        if rte_label_clear(c1, placed_lbls, lbl_grid, nodes, node_grid) { return c1 }
+        let c2 = if horiz { Rect.new(orig.x, orig.y + off, orig.w, orig.h) } else { Rect.new(orig.x + off, orig.y, orig.w, orig.h) }
+        if rte_label_clear(c2, placed_lbls, lbl_grid, nodes, node_grid) { return c2 }
+    }
+    let across_step = if horiz { orig.w + 6.0 } else { orig.h + 6.0 }
+    for si in 1..=8 {
+        let off = across_step * si.to_f32()
+        let c1 = if horiz { Rect.new(orig.x - off, orig.y, orig.w, orig.h) } else { Rect.new(orig.x, orig.y - off, orig.w, orig.h) }
+        if rte_label_clear(c1, placed_lbls, lbl_grid, nodes, node_grid) { return c1 }
+        let c2 = if horiz { Rect.new(orig.x + off, orig.y, orig.w, orig.h) } else { Rect.new(orig.x, orig.y + off, orig.w, orig.h) }
+        if rte_label_clear(c2, placed_lbls, lbl_grid, nodes, node_grid) { return c2 }
+    }
+    if has_right { Rect.new(cur_right, orig.y, orig.w, orig.h) } else if found_lbl { best_lbl } else { orig }
+}
+
+priv fn rte_clip_seg_rect(a: Pt, b: Pt, r: Rect) -> Option<RteInterval> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    let p_arr: [f32; 4] = [-dx, dx, -dy, dy]
+    let q_arr: [f32; 4] = [a.x - r.x, r.right() - a.x, a.y - r.y, r.bottom() - a.y]
+    for i in 0..4 {
+        let p = p_arr[i]
+        let q = q_arr[i]
+        if std.f32.abs(p) < 1e-6 {
+            if q < 0.0 { return .None }
+        } else {
+            let t = q / p
+            if p < 0.0 {
+                if t > t1 { return .None }
+                if t > t0 { t0 = t }
+            } else {
+                if t < t0 { return .None }
+                if t < t1 { t1 = t }
+            }
+        }
+    }
+    if t1 <= t0 + 1e-7 { .None } else { .Some(RteInterval { lo: t0, hi: t1 }) }
+}
+
+@inline
+priv fn rte_node_excluded(ni: u64, nodes: Vec<PlacedNode>, flt: RteNodeFilter) -> bool {
+    if ni == flt.skip0 || ni == flt.skip1 { return true }
+    if flt.has_src_sub && Rect.contains_rect(flt.src_sub, nodes[ni].rect, 0.5) { return true }
+    flt.has_dst_sub && Rect.contains_rect(flt.dst_sub, nodes[ni].rect, 0.5)
+}
+
+priv fn rte_grid_clip(
+    a: Pt, b: Pt, rects: Vec<Rect>, g: RteGrid, s_minx: f32, s_maxx: f32, s_miny: f32, s_maxy: f32,
+    finite_q: bool, stamp_off: u64, tick: u32, filter_nodes: bool, nodes: Vec<PlacedNode>, flt: RteNodeFilter, mut ctx: RteCutCtx,
+) {
+    if finite_q && g.active {
+        let cx0 = rte_grid_cell(s_minx.to_f64() - 0.1, g.min_x, g.inv_cx, g.gw); let cy0 = rte_grid_cell(s_miny.to_f64() - 0.1, g.min_y, g.inv_cy, g.gh)
+        let cx1 = rte_grid_cell(s_maxx.to_f64() + 0.1, g.min_x, g.inv_cx, g.gw); let cy1 = rte_grid_cell(s_maxy.to_f64() + 0.1, g.min_y, g.inv_cy, g.gh)
+        for cy in cy0..=cy1 {
+            let row = cy * g.gw
+            for cx in cx0..=cx1 {
+                let cur = g.head[row + cx]
+                while cur != RTE_GRID_EMPTY {
+                    let id = g.item[cur.to_u64()].to_u64()
+                    if ctx.stamp[stamp_off + id] != tick {
+                        ctx.stamp[stamp_off + id] = tick
+                        let cr = rects[id]
+                        if cr.x + cr.w >= s_minx && cr.x <= s_maxx && cr.y + cr.h >= s_miny && cr.y <= s_maxy && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) {
+                            if rte_clip_seg_rect(a, b, cr) is .Some(iv) { ctx.holes.push(iv) }
+                        }
+                    }
+                    cur = g.next[cur.to_u64()]
+                }
+            }
+        }
+        for i in 0u64..g.overflow.len() {
+            let id = g.overflow[i].to_u64(); let cr = rects[id]
+            if cr.x + cr.w >= s_minx && cr.x <= s_maxx && cr.y + cr.h >= s_miny && cr.y <= s_maxy && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) {
+                if rte_clip_seg_rect(a, b, cr) is .Some(iv) { ctx.holes.push(iv) }
+            }
+        }
+    } else {
+        for id in 0..rects.len() {
+            let cr = rects[id]
+            if cr.x + cr.w >= s_minx && cr.x <= s_maxx && cr.y + cr.h >= s_miny && cr.y <= s_maxy && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) {
+                if rte_clip_seg_rect(a, b, cr) is .Some(iv) { ctx.holes.push(iv) }
+            }
+        }
+    }
+}
+
+priv fn rte_emit_cut_line(
+    a: Pt, b: Pt, lbl_cuts: Vec<Rect>, lbl_grid: RteGrid, exp_nodes: Vec<Rect>, nodes: Vec<PlacedNode>,
+    node_grid: RteGrid, flt: RteNodeFilter, mut ctx: RteCutCtx, sw: f32, dash_p: f32, col: color.Rgba, grp: u32, mut strokes: Vec<Stroke>,
+) {
+    let seg_len = std.f32.hypot(b.x - a.x, b.y - a.y)
+    if seg_len < 0.1 { return }
+    let s_minx = std.f32.min(a.x, b.x); let s_maxx = std.f32.max(a.x, b.x)
+    let s_miny = std.f32.min(a.y, b.y); let s_maxy = std.f32.max(a.y, b.y)
+    let finite_q = std.f32.is_finite(s_minx) && std.f32.is_finite(s_maxx) && std.f32.is_finite(s_miny) && std.f32.is_finite(s_maxy)
+    ctx.holes.clear()
+    let tick: u32 = if finite_q && (lbl_grid.active || (flt.include_nodes && node_grid.active)) { rte_next_tick(mut ctx) } else { 0u32 }
+    if lbl_cuts.len() > 0 {
+        rte_grid_clip(a, b, lbl_cuts, lbl_grid, s_minx, s_maxx, s_miny, s_maxy, finite_q, exp_nodes.len(), tick, false, nodes, flt, mut ctx)
+    }
+    if flt.include_nodes && exp_nodes.len() > 0 {
+        rte_grid_clip(a, b, exp_nodes, node_grid, s_minx, s_maxx, s_miny, s_maxy, finite_q, 0u64, tick, true, nodes, flt, mut ctx)
+    }
+    let hn = ctx.holes.len()
+    if hn == 0 {
+        strokes.push(rte_line_stroke(a, b, sw, dash_p, col, 1, grp))
+        return
+    }
+    if hn > 1 {
+        rte_sort_intervals(mut ctx.holes)
+    }
+    let eps_t = std.f32.min(1e-3, 0.25 / seg_len)
+    let cursor: f32 = 0.0
+    for i in 0..hn {
+        let h = ctx.holes[i]
+        if h.lo > cursor + eps_t {
+            let pa = Pt.new(a.x + (b.x - a.x) * cursor, a.y + (b.y - a.y) * cursor)
+            let pb = Pt.new(a.x + (b.x - a.x) * h.lo, a.y + (b.y - a.y) * h.lo)
+            strokes.push(rte_line_stroke(pa, pb, sw, dash_p, col, 1, grp))
+        }
+        if h.hi > cursor { cursor = h.hi }
+    }
+    if cursor < 1.0 - eps_t {
+        let pa = Pt.new(a.x + (b.x - a.x) * cursor, a.y + (b.y - a.y) * cursor)
+        strokes.push(rte_line_stroke(pa, b, sw, dash_p, col, 1, grp))
+    }
+}
+
+priv fn rte_quad_hits_any(a: Pt, c: Pt, b: Pt, lbl_cuts: Vec<Rect>, lbl_grid: RteGrid, exp_nodes: Vec<Rect>, nodes: Vec<PlacedNode>, node_grid: RteGrid, flt: RteNodeFilter) -> bool {
+    let min_x = std.f32.min(a.x, std.f32.min(c.x, b.x)); let min_y = std.f32.min(a.y, std.f32.min(c.y, b.y))
+    let max_x = std.f32.max(a.x, std.f32.max(c.x, b.x)); let max_y = std.f32.max(a.y, std.f32.max(c.y, b.y))
+    let bb = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+    if lbl_cuts.len() > 0 && rte_grid_overlaps(bb, lbl_cuts, lbl_grid, -0.01, false, false, nodes, flt) { return true }
+    flt.include_nodes && exp_nodes.len() > 0 && rte_grid_overlaps(bb, exp_nodes, node_grid, -0.01, false, true, nodes, flt)
+}
+
+priv fn rte_emit_cut_quad(
+    a: Pt,
+    c: Pt,
+    b: Pt,
+    lbl_cuts: Vec<Rect>,
+    lbl_grid: RteGrid,
+    exp_nodes: Vec<Rect>,
+    nodes: Vec<PlacedNode>,
+    node_grid: RteGrid,
+    flt: RteNodeFilter,
+    mut ctx: RteCutCtx,
+    sw: f32,
+    dash_p: f32,
+    col: color.Rgba,
+    grp: u32,
+    mut strokes: Vec<Stroke>,
+) {
+    if !rte_quad_hits_any(a, c, b, lbl_cuts, lbl_grid, exp_nodes, nodes, node_grid, flt) {
+        strokes.push(rte_quad_stroke(a, c, b, sw, dash_p, col, 1, grp))
+        return
+    }
+    let steps: u64 = 8
+    let prev = a
+    for i in 1..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let omt = 1.0 - t
+        let nx = omt * omt * a.x + 2.0 * omt * t * c.x + t * t * b.x
+        let ny = omt * omt * a.y + 2.0 * omt * t * c.y + t * t * b.y
+        let cur = Pt.new(nx, ny)
+        rte_emit_cut_line(prev, cur, lbl_cuts, lbl_grid, exp_nodes, nodes, node_grid, flt, mut ctx, sw, dash_p, col, grp, mut strokes)
+        prev = cur
+    }
+}
+
+priv fn rte_shift_toward(a: Pt, b: Pt, dist: f32) -> Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.hypot(dx, dy)
+    if len <= dist + 0.05 || len < 1e-4 { return a }
+    let f = dist / len
+    Pt.new(a.x + dx * f, a.y + dy * f)
+}
+
+priv fn rte_grid_overlaps(r: Rect, list: Vec<Rect>, g: RteGrid, eps: f32, use_nodes: bool, filter_nodes: bool, nodes: Vec<PlacedNode>, flt: RteNodeFilter) -> bool {
+    let rx1 = r.x + r.w; let ry1 = r.y + r.h
+    if g.active && std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(rx1) && std.f32.is_finite(ry1) {
+        let pad: f64 = if eps < 0.0 { (-eps).to_f64() + 0.5 } else { 0.5 }
+        let cx0 = rte_grid_cell(r.x.to_f64() - pad, g.min_x, g.inv_cx, g.gw); let cy0 = rte_grid_cell(r.y.to_f64() - pad, g.min_y, g.inv_cy, g.gh)
+        let cx1 = rte_grid_cell(rx1.to_f64() + pad, g.min_x, g.inv_cx, g.gw); let cy1 = rte_grid_cell(ry1.to_f64() + pad, g.min_y, g.inv_cy, g.gh)
+        for cy in cy0..=cy1 {
+            let row = cy * g.gw
+            for cx in cx0..=cx1 {
+                let cur = g.head[row + cx]
+                while cur != RTE_GRID_EMPTY {
+                    let id = g.item[cur.to_u64()].to_u64()
+                    let cand = if use_nodes { nodes[id].rect } else { list[id] }
+                    if Rect.overlaps(r, cand, eps) && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) { return true }
+                    cur = g.next[cur.to_u64()]
+                }
+            }
+        }
+        for i in 0u64..g.overflow.len() {
+            let id = g.overflow[i].to_u64()
+            let cand = if use_nodes { nodes[id].rect } else { list[id] }
+            if Rect.overlaps(r, cand, eps) && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) { return true }
+        }
+        return false
+    }
+    let n = if use_nodes { nodes.len() } else { list.len() }
+    for id in 0..n {
+        let cand = if use_nodes { nodes[id].rect } else { list[id] }
+        if Rect.overlaps(r, cand, eps) && (!filter_nodes || !rte_node_excluded(id, nodes, flt)) { return true }
+    }
+    false
+}
+
+@inline
+priv fn rte_hits_any_rect(r: Rect, list: Vec<Rect>, g: RteGrid, eps: f32) -> bool {
+    rte_grid_overlaps(r, list, g, eps, false, false, [], RteNodeFilter { include_nodes: false, skip0: 0, skip1: 0, has_src_sub: false, has_dst_sub: false, src_sub: Rect {}, dst_sub: Rect {} })
+}
+
+@inline
+priv fn rte_hits_any_node(r: Rect, nodes: Vec<PlacedNode>, g: RteGrid, eps: f32) -> bool {
+    rte_grid_overlaps(r, [], g, eps, true, false, nodes, RteNodeFilter { include_nodes: false, skip0: 0, skip1: 0, has_src_sub: false, has_dst_sub: false, src_sub: Rect {}, dst_sub: Rect {} })
+}
+
+priv fn rte_sample_polyline(pts: Vec<Pt>, t: f32) -> Pt {
+    let n = pts.len()
+    if n == 0 { return Pt {} }
+    if n == 1 { return pts[0] }
+    let total: f32 = 0.0
+    for i in 0..(n - 1) {
+        total += std.f32.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+    }
+    if total < 1e-4 { return pts[0] }
+    let target = std.f32.clamp(t, 0.0, 1.0) * total
+    let acc: f32 = 0.0
+    for i in 0..(n - 1) {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let seg = std.f32.hypot(b.x - a.x, b.y - a.y)
+        if acc + seg >= target && seg > 1e-6 {
+            let f = (target - acc) / seg
+            return Pt.new(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        }
+        acc += seg
+    }
+    pts[n - 1]
+}
+
+priv fn rte_sift_down(mut a: Vec<RteInterval>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let child = root * 2 + 1
+        if child >= end { break }
+        let swap_idx = root
+        if a[swap_idx].lo < a[child].lo { swap_idx = child }
+        if child + 1 < end && a[swap_idx].lo < a[child + 1].lo { swap_idx = child + 1 }
+        if swap_idx == root { break }
+        let tmp = a[root]
+        a[root] = a[swap_idx]
+        a[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn rte_sort_intervals(mut a: Vec<RteInterval>) {
+    let n = a.len()
+    if n < 2 { return }
+    let i = n / 2
+    while i > 0 {
+        i -= 1
+        rte_sift_down(mut a, i, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = a[0]
+        a[0] = a[end]
+        a[end] = tmp
+        rte_sift_down(mut a, 0, end)
+    }
+}

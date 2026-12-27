@@ -1,0 +1,943 @@
+/// Multi-threaded non-blocking `std.sys.Poll` loopback load generator for the
+/// HTTP/1.1 keep-alive workloads and the HTTP/2 multiplexed gRPC unary workload.
+/// Reuses `http.parse_reply_head_span`, `http.H2Conn`, `grpc.parse_response_headers`,
+/// `grpc.parse_trailers`, `grpc.ResponseHead.finish`, `grpc.frame_message`, and
+/// `grpc.Deframer`.
+namespace bench.io_uring
+
+priv const HTTP_READ_CHUNK: u64 = 16_384u64
+priv const GRPC_READ_CHUNK: u64 = 65_536u64
+priv const CONNECT_RETRY_NS: u64 = 5_000_000u64
+
+@derive(Copy)
+priv struct InFlight {
+    priv seq: u64
+    priv sent_ns: u64
+    priv phase: Phase
+}
+
+@derive(Copy, std.Eq)
+priv enum PollMode {
+    ReadOnly
+    ReadWrite
+}
+
+priv struct HttpConn {
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv tx_sent: u64 = 0u64
+    priv mode: PollMode = .ReadOnly
+    priv in_flight: Option<InFlight> = .None
+}
+
+@derive(Copy, std.Eq)
+priv enum StreamEnd {
+    Open
+    Closed
+}
+
+priv struct GrpcFlight {
+    priv stream: u32
+    priv seq: u64
+    priv sent_ns: u64
+    priv phase: Phase
+    priv head: Option<grpc.ResponseHead> = .None
+    priv body: Vec<u8>
+}
+
+priv struct GrpcConn {
+    priv h2: http.H2Conn
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv tx_sent: u64 = 0u64
+    priv mode: PollMode = .ReadOnly
+    priv active: Vec<GrpcFlight>
+}
+
+priv struct WorkerResult {
+    priv completed: u64 = 0u64
+    priv digest: u64 = 0u64
+    priv end_ns: u64 = 0u64
+    priv latencies: Vec<u64>
+    priv failure: Option<RunError> = .None
+}
+
+@derive(Copy)
+priv struct WorkerSlice {
+    priv conns: u64
+    priv warmup_count: u64
+    priv req_start: u64
+    priv req_count: u64
+    priv deadline_ns: u64
+}
+
+priv struct StartGate {
+    priv total: u64
+    priv arrived: std.sync.Atomic<u64>
+    priv failed: std.sync.Atomic<u64>
+    priv start_ns: std.sync.Atomic<u64>
+    priv go: std.sync.WaitFlag
+}
+
+@derive(Copy, std.Eq)
+priv enum IoStep {
+    Done
+    Blocked
+    Eof
+    Failed
+}
+
+priv fn gate_new(total: u64) -> StartGate {
+    StartGate {
+        total,
+        arrived: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(0u64),
+        start_ns: std.sync.Atomic.new(0u64),
+        go: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn gate_close(move gate: StartGate) {
+    let StartGate { total: _, arrived: _, failed: _, start_ns: _, go } = move gate
+    go.close()
+}
+
+priv fn gate_abort(gate: StartGate) {
+    gate.failed.store(1u64, .Release)
+    gate.go.notify_all()
+}
+
+/// Synchronizes all client workers after connect and warmup so `start_ns` marks
+/// the exact start of the timed phase. Returns `false` if a peer failed or timed out.
+priv fn gate_wait(gate: StartGate, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    if gate.failed.load(.Acquire) != 0u64 { return false }
+    let count: u64 = gate.arrived.fetch_add(1u64, .AcqRel) + 1u64
+    if count == gate.total {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            gate_abort(gate)
+            return false
+        }
+        gate.start_ns.store(now, .Release)
+        gate.go.notify_all()
+        return gate.failed.load(.Acquire) == 0u64
+    }
+    loop {
+        if gate.go.is_set() {
+            return gate.failed.load(.Acquire) == 0u64
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            gate_abort(gate)
+            return false
+        }
+        let _ = gate.go.wait_timeout(deadline_ns - now)
+    }
+}
+
+priv fn is_transient(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock || err.is_interrupted()
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    err.kind is .Other { code } && code == std.os.ECONNREFUSED
+}
+
+priv fn connect_with_retry(port: u16, deadline_ns: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock }
+    fails { RunError }
+{
+    let addr = std.sys.SocketAddr.localhost(port)
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+        }
+        let timeout: Option<std.os.Timespec> = std.sys.poll_timespec(.Some(deadline_ns - now))
+        match (try std.sys.Net.connect(addr, timeout)) {
+            .Ok(fd) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    std.sys.Net.close_quiet(move fd)
+                    fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+                }
+                if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(err) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail run_error_from_io("set_nonblocking", err.kind)
+                }
+                return fd
+            }
+            .Err(err) => {
+                if is_refused(err) || err.is_interrupted() {
+                    let after: u64 = std.sys.Clock.now()
+                    if after >= deadline_ns {
+                        fail RunError { message: "connect 127.0.0.1:${port} timed out" }
+                    }
+                    let wait_ns: u64 = std.num.min<u64>(CONNECT_RETRY_NS, deadline_ns - after)
+                    std.sys.Clock.sleep(std.time.nanos(wait_ns))
+                    continue
+                }
+                fail run_error_from_io("connect 127.0.0.1:${port}", err.kind)
+            }
+        }
+    }
+}
+
+priv fn close_all_fds(move fds: Vec<std.os.Fd>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for fd in move fds {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn open_connected_fds(port: u16, count: u64, deadline_ns: u64, mut poller: std.sys.Poller) -> Vec<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { RunError }
+{
+    let fds: Vec<std.os.Fd> = Vec.new()
+    for i in 0u64..count {
+        let fd: std.os.Fd = match (try connect_with_retry(port, deadline_ns)) {
+            .Ok(f) => f
+            .Err(err) => {
+                close_all_fds(move fds, mut poller)
+                fail err
+            }
+        }
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))) is .Err(err) {
+            std.sys.Net.close_quiet(move fd)
+            close_all_fds(move fds, mut poller)
+            fail run_error_from_io("poll register", err.kind)
+        }
+        fds.push(move fd)
+    }
+    fds
+}
+
+priv fn flush_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut tx_sent: u64) -> IoStep needs { std.sys.Net } {
+    while tx_sent < tx.len() {
+        match (try std.sys.Net.send_from(fd, tx, tx_sent)) {
+            .Ok(n) => {
+                if n == 0u64 { return .Blocked }
+                tx_sent += n
+            }
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                if err.kind is .WouldBlock { return .Blocked }
+                return .Failed
+            }
+        }
+    }
+    tx.clear()
+    tx_sent = 0u64
+    .Done
+}
+
+priv fn sync_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    slot: u64,
+    mut current: PollMode,
+    desired: PollMode,
+) needs { std.sys.Poll } fails { RunError } {
+    if current == desired { return }
+    let interest = match desired {
+        .ReadWrite => std.sys.Interest.of(.Readable).with(.Writable)
+        .ReadOnly => std.sys.Interest.of(.Readable)
+    }
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Err(err) {
+        fail run_error_from_io("poll modify", err.kind)
+    }
+    current = desired
+}
+
+@derive(Copy, std.Eq)
+priv enum HttpRead {
+    Blocked
+    Data
+    DataThenEof
+    Eof
+    Failed
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum ReplyOutcome {
+    Pending
+    Completed
+}
+
+priv fn recv_once(fd: std.os.Fd, mut rx: std.bytes.Bytes, chunk: u64) -> IoStep needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut rx, chunk)) {
+        .Ok(n) => if n == 0u64 { .Eof } else { .Done }
+        .Err(err) => if is_transient(err) { .Blocked } else { .Failed }
+    }
+}
+
+/// Drains all currently readable bytes from a non-blocking HTTP/1.1 socket up
+/// to `MAX_REPLY_BUF + 1` so queued surplus bytes (including across an
+/// `HTTP_READ_CHUNK` boundary) are caught before reusing or retiring the socket.
+priv fn recv_http_available(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> HttpRead needs { std.sys.Net } {
+    let got_any: bool = false
+    loop {
+        if rx.len() > MAX_REPLY_BUF { return .Data }
+        let cap: u64 = std.num.min<u64>(HTTP_READ_CHUNK, (MAX_REPLY_BUF + 1u64) - rx.len())
+        match (try std.sys.Net.recv_upto(fd, mut rx, cap)) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return if got_any { .DataThenEof } else { .Eof }
+                }
+                got_any = true
+            }
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                if err.kind is .WouldBlock {
+                    return if got_any { .Data } else { .Blocked }
+                }
+                return .Failed
+            }
+        }
+    }
+}
+
+priv fn drain_http_reply(
+    workload: Workload,
+    items: [str],
+    fd: std.os.Fd,
+    mut conn: HttpConn,
+    deadline_ns: u64,
+    mut out: WorkerResult,
+) -> ReplyOutcome needs { std.sys.Net, std.sys.Clock } fails { RunError } {
+    let saw_eof: bool = match recv_http_available(fd, mut conn.rx) {
+        .Blocked => return .Pending
+        .Failed => fail RunError { message: "http recv failed" }
+        .Eof => fail RunError { message: "http server closed keep-alive connection early" }
+        .Data => false
+        .DataThenEof => true
+    }
+    let .Some(flight) = conn.in_flight else {
+        fail parity_error("http unsolicited response bytes")
+    }
+    if conn.rx.len() > MAX_REPLY_BUF {
+        fail parity_error("http response exceeded buffer limit")
+    }
+    let outcome: ReplyOutcome = match step_http_reply(conn.rx.view_of()) {
+        .NeedMore => .Pending
+        .Invalid => fail parity_error("http malformed or unexpected response framing")
+        .Complete { status, body_start, body_len, total } => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let body: [u8] = conn.rx.view_of()[body_start..body_start + body_len]
+            let body_ok: bool = if workload is .HttpWorker {
+                std.bytes.eq(body, items[flight.seq % SEED_ROWS])
+            } else {
+                std.bytes.eq(body, HTTP_OK_BODY)
+            }
+            if status != 200u16 || !body_ok {
+                fail parity_error("http parity mismatch for seq ${flight.seq}: status=${status} len=${body_len}")
+            }
+            check_deadline(now_ns, deadline_ns)?
+            if flight.phase is .Timed {
+                out.digest = out.digest.wrapping_add(digest_entry(flight.seq, status, body))
+                out.latencies.push(if now_ns >= flight.sent_ns { now_ns - flight.sent_ns } else { 0u64 })
+                out.completed += 1u64
+            }
+            conn.rx.consume(total)
+            conn.in_flight = .None
+            .Completed
+        }
+    }
+    if saw_eof {
+        fail RunError { message: "http server closed keep-alive connection early" }
+    }
+    outcome
+}
+
+@inline
+priv fn check_deadline(now_ns: u64, deadline_ns: u64) fails { RunError } {
+    if now_ns >= deadline_ns {
+        fail RunError { message: "load timed out waiting for server replies" }
+    }
+}
+
+priv fn poll_until(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline_ns: u64) -> u64
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { RunError }
+{
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        check_deadline(now, deadline_ns)?
+        events.clear()
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now))) {
+            .Ok(n) => {
+                check_deadline(std.sys.Clock.now(), deadline_ns)?
+                return n
+            }
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                fail run_error_from_io("poll wait", err.kind)
+            }
+        }
+    }
+}
+
+priv fn encode_http_request(workload: Workload, seq: u64, mut tx: std.bytes.Bytes) {
+    if workload is .HttpWorker {
+        let id: u64 = item_id_for(seq)
+        tx.push_str("GET /item?id=${id} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    } else {
+        tx.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    }
+}
+
+priv fn http_issue_and_flush(
+    workload: Workload,
+    phase: Phase,
+    slot: u64,
+    fd: std.os.Fd,
+    mut conn: HttpConn,
+    mut poller: std.sys.Poller,
+    mut next_seq: u64,
+    end_seq: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RunError } {
+    if conn.in_flight is .None && next_seq < end_seq {
+        let seq: u64 = next_seq
+        next_seq += 1u64
+        encode_http_request(workload, seq, mut conn.tx)
+        conn.in_flight = .Some(InFlight { seq, sent_ns: std.sys.Clock.now(), phase })
+    }
+    if conn.tx_sent < conn.tx.len() {
+        let step: IoStep = flush_tx(fd, mut conn.tx, mut conn.tx_sent)
+        if step is .Failed { fail RunError { message: "http send failed" } }
+    }
+    let desired: PollMode = if conn.tx_sent < conn.tx.len() { .ReadWrite } else { .ReadOnly }
+    sync_interest(mut poller, fd, slot, mut conn.mode, desired)?
+}
+
+priv fn run_http_phase(
+    workload: Workload,
+    phase: Phase,
+    start_seq: u64,
+    count: u64,
+    deadline_ns: u64,
+    items: [str],
+    fds: [std.os.Fd],
+    mut conns: Vec<HttpConn>,
+    mut poller: std.sys.Poller,
+    mut out: WorkerResult,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RunError } {
+    check_deadline(std.sys.Clock.now(), deadline_ns)?
+    if count == 0u64 { return }
+    let next_seq: u64 = start_seq
+    let end_seq: u64 = start_seq + count
+    let done: u64 = 0u64
+    for i in 0u64..conns.len() {
+        if next_seq >= end_seq { break }
+        http_issue_and_flush(workload, phase, i, fds[i], mut conns[i], mut poller, mut next_seq, end_seq)?
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    while done < count {
+        let n: u64 = poll_until(mut poller, mut events, deadline_ns)?
+        for ei in 0u64..n {
+            let ev: std.sys.PollEvent = events[ei]
+            let slot: u64 = ev.token.raw
+            if slot >= conns.len() { continue }
+            if ev.writable && conns[slot].tx_sent < conns[slot].tx.len() {
+                if flush_tx(fds[slot], mut conns[slot].tx, mut conns[slot].tx_sent) is .Failed {
+                    fail RunError { message: "http send failed" }
+                }
+            }
+            if ev.readable || ev.hangup || ev.error {
+                if drain_http_reply(workload, items, fds[slot], mut conns[slot], deadline_ns, mut out)? is .Completed {
+                    done += 1u64
+                }
+            }
+            http_issue_and_flush(workload, phase, slot, fds[slot], mut conns[slot], mut poller, mut next_seq, end_seq)?
+        }
+    }
+}
+
+priv fn run_http_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGate) -> WorkerResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let out = WorkerResult { latencies: Vec.with_capacity(slice.req_count) }
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p
+        .Err(err) => {
+            gate_abort(gate)
+            out.failure = .Some(run_error_from_io("poll open", err.kind))
+            return out
+        }
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let fds: Vec<std.os.Fd> = match (try open_connected_fds(cfg.port, slice.conns, slice.deadline_ns, mut poller)) {
+        .Ok(v) => v
+        .Err(err) => {
+            gate_abort(gate)
+            out.failure = .Some(move err)
+            return out
+        }
+    }
+    defer close_all_fds(move fds, mut poller)
+    let conns: Vec<HttpConn> = Vec.with_capacity(slice.conns)
+    for _ in 0u64..slice.conns {
+        conns.push(HttpConn {
+            rx: std.bytes.Bytes.with_capacity(512u64),
+            tx: std.bytes.Bytes.with_capacity(128u64),
+        })
+    }
+    let items: Vec<str> = if cfg.workload is .HttpWorker { build_item_table() } else { [] }
+    if (try run_http_phase(cfg.workload, .Warmup, 0u64, slice.warmup_count, slice.deadline_ns, items.view_of(), fds.view_of(), mut conns, mut poller, mut out)) is .Err(err) {
+        gate_abort(gate)
+        out.failure = .Some(move err)
+        return out
+    }
+    if !gate_wait(gate, slice.deadline_ns) {
+        out.failure = .Some(RunError { message: "start barrier aborted or timed out" })
+        return out
+    }
+    if (try run_http_phase(cfg.workload, .Timed, slice.req_start, slice.req_count, slice.deadline_ns, items.view_of(), fds.view_of(), mut conns, mut poller, mut out)) is .Err(err) {
+        out.failure = .Some(move err)
+        return out
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    if (try check_deadline(end_ns, slice.deadline_ns)) is .Err(err) {
+        out.failure = .Some(move err)
+        return out
+    }
+    out.end_ns = end_ns
+    out
+}
+
+priv fn find_grpc_flight(active: [GrpcFlight], stream: u32) -> Option<u64> {
+    for i in 0u64..active.len() {
+        if active[i].stream == stream { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_grpc_flight(mut active: Vec<GrpcFlight>, idx: u64, stream: u32) -> GrpcFlight fails { RunError } {
+    active.swap_remove(idx) catch {
+        std.NotFound => fail RunError { message: "grpc stream ${stream} disappeared from active table" }
+    }
+}
+
+priv fn apply_grpc_headers(
+    mut flight: GrpcFlight,
+    headers: Vec<http.H2Field>,
+    stream_end: StreamEnd,
+) fails { RunError } {
+    if flight.head is .Some {
+        fail parity_error("grpc duplicate initial headers for seq ${flight.seq}")
+    }
+    if stream_end is .Closed {
+        match (try grpc.parse_trailers_only(headers)) {
+            .Ok(_) => fail parity_error("grpc trailers-only reply missing unary payload for seq ${flight.seq}")
+            .Err(_) => fail parity_error("grpc invalid trailers-only headers for seq ${flight.seq}")
+        }
+    }
+    let head: grpc.ResponseHead = match (try grpc.parse_response_headers(headers)) {
+        .Ok(h) => h
+        .Err(_) => fail parity_error("grpc invalid response headers for seq ${flight.seq}")
+    }
+    if head.http_status != 200u16 {
+        fail parity_error("grpc http status ${head.http_status} for seq ${flight.seq}")
+    }
+    if !head.content_type.is_grpc() {
+        fail parity_error("grpc unsupported content-type for seq ${flight.seq}")
+    }
+    if !(head.encoding is .Identity) {
+        fail parity_error("grpc unexpected encoding for seq ${flight.seq}")
+    }
+    flight.head = .Some(move head)
+}
+
+priv fn apply_grpc_data(
+    mut flight: GrpcFlight,
+    bytes: [u8],
+    stream_end: StreamEnd,
+) fails { RunError } {
+    if flight.head is .None {
+        fail parity_error("grpc data before initial headers for seq ${flight.seq}")
+    }
+    if flight.body.len() + bytes.len() > MAX_REPLY_BUF {
+        fail parity_error("grpc response exceeded buffer limit for seq ${flight.seq}")
+    }
+    flight.body.push_bytes(bytes)
+    if stream_end is .Closed {
+        fail parity_error("grpc stream ended on DATA without trailers for seq ${flight.seq}")
+    }
+}
+
+priv fn finish_grpc_flight(
+    move flight: GrpcFlight,
+    trailers_raw: Vec<http.H2Field>,
+    limits: grpc.EnvelopeLimits,
+    now_ns: u64,
+    mut out: WorkerResult,
+) fails { RunError } {
+    let GrpcFlight { stream: _, seq, sent_ns, phase, head, body } = move flight
+    let .Some(resp_head) = move head else {
+        fail parity_error("grpc trailers before initial headers for seq ${seq}")
+    }
+    let trailers: grpc.Trailers = match (try grpc.parse_trailers(trailers_raw)) {
+        .Ok(t) => t
+        .Err(_) => fail parity_error("grpc invalid trailers for seq ${seq}")
+    }
+    if (try resp_head.finish(trailers)) is .Err(_) {
+        fail parity_error("grpc status mismatch for seq ${seq}")
+    }
+    let deframer: grpc.Deframer = grpc.Deframer.new(.Identity, limits)
+    let msgs: Vec<Vec<u8>> = []
+    if (try deframer.feed(body.view_of(), mut msgs)) is .Err(_) {
+        fail parity_error("grpc envelope decode failed for seq ${seq}")
+    }
+    if (try deframer.finish()) is .Err(_) {
+        fail parity_error("grpc truncated envelope for seq ${seq}")
+    }
+    let want: [u8; 32] = make_grpc_payload(seq)
+    if msgs.len() != 1u64 || !std.bytes.eq(msgs[0u64].view_of(), want) {
+        fail parity_error("grpc payload parity mismatch for seq ${seq}")
+    }
+    if phase is .Timed {
+        out.digest = out.digest.wrapping_add(digest_entry(seq, 200u16, msgs[0u64].view_of()))
+        out.latencies.push(if now_ns >= sent_ns { now_ns - sent_ns } else { 0u64 })
+        out.completed += 1u64
+    }
+}
+
+priv fn grpc_open_one(
+    mut conn: GrpcConn,
+    phase: Phase,
+    seq: u64,
+    limits: grpc.EnvelopeLimits,
+) needs { std.sys.Clock } fails { RunError } {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", GRPC_ECHO_PATH),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    let payload: [u8; 32] = make_grpc_payload(seq)
+    let framed: Vec<u8> = match (try grpc.frame_message(payload, .Identity, limits)) {
+        .Ok(v) => v
+        .Err(_) => fail RunError { message: "grpc frame_message failed" }
+    }
+    let sid: u32 = match (try conn.h2.open_stream(move fields, false, mut conn.tx)) {
+        .Ok(id) => id
+        .Err(_) => fail RunError { message: "h2 open_stream failed" }
+    }
+    if (try conn.h2.send_data(sid, framed.view_of(), true, mut conn.tx)) is .Err(_) {
+        fail RunError { message: "h2 send_data failed" }
+    }
+    conn.active.push(GrpcFlight {
+        stream: sid,
+        seq,
+        sent_ns: std.sys.Clock.now(),
+        phase,
+        body: Vec.with_capacity(GRPC_PAYLOAD_LEN + 5u64),
+    })
+}
+
+priv fn grpc_refill_and_flush(
+    phase: Phase,
+    max_streams: u64,
+    limits: grpc.EnvelopeLimits,
+    slot: u64,
+    fd: std.os.Fd,
+    mut conn: GrpcConn,
+    mut poller: std.sys.Poller,
+    mut next_seq: u64,
+    end_seq: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RunError } {
+    while conn.active.len() < max_streams && next_seq < end_seq {
+        let seq: u64 = next_seq
+        next_seq += 1u64
+        grpc_open_one(mut conn, phase, seq, limits)?
+    }
+    if conn.tx_sent < conn.tx.len() {
+        if flush_tx(fd, mut conn.tx, mut conn.tx_sent) is .Failed {
+            fail RunError { message: "grpc send failed" }
+        }
+    }
+    let desired: PollMode = if conn.tx_sent < conn.tx.len() { .ReadWrite } else { .ReadOnly }
+    sync_interest(mut poller, fd, slot, mut conn.mode, desired)?
+}
+
+priv fn grpc_drain_rx(
+    mut conn: GrpcConn,
+    limits: grpc.EnvelopeLimits,
+    deadline_ns: u64,
+    mut done: u64,
+    mut out: WorkerResult,
+) needs { std.sys.Clock } fails { RunError } {
+    let at: u64 = 0u64
+    let total: u64 = conn.rx.len()
+    while at < total {
+        let prev: u64 = at
+        let ev_opt: Option<http.H2StreamEvent> = match (try conn.h2.receive_stream(conn.rx.view_of(), mut at, mut conn.tx)) {
+            .Ok(ev) => ev
+            .Err(_) => fail RunError { message: "h2 receive_stream failed" }
+        }
+        let .Some(ev) = move ev_opt else {
+            if at == prev { break }
+            continue
+        }
+        match move ev {
+            .Headers { stream, headers, end_stream } => {
+                let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
+                    fail RunError { message: "grpc headers for unknown stream ${stream}" }
+                }
+                let stream_end: StreamEnd = if end_stream { .Closed } else { .Open }
+                apply_grpc_headers(mut conn.active[idx], headers, stream_end)?
+            }
+            .Data { stream, bytes, end_stream } => {
+                if !end_stream && bytes.len() > 0u64 {
+                    if (try conn.h2.release_stream_capacity_lazy(stream, bytes.len(), mut conn.tx)) is .Err(_) {
+                        fail RunError { message: "h2 release_stream_capacity_lazy failed" }
+                    }
+                }
+                let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
+                    fail RunError { message: "grpc data for unknown stream ${stream}" }
+                }
+                let stream_end: StreamEnd = if end_stream { .Closed } else { .Open }
+                apply_grpc_data(mut conn.active[idx], bytes.view_of(), stream_end)?
+            }
+            .Trailers { stream, trailers } => {
+                let .Some(idx) = find_grpc_flight(conn.active.view_of(), stream) else {
+                    fail RunError { message: "grpc trailers for unknown stream ${stream}" }
+                }
+                let flight: GrpcFlight = take_grpc_flight(mut conn.active, idx, stream)?
+                let now_ns: u64 = std.sys.Clock.now()
+                finish_grpc_flight(move flight, trailers, limits, now_ns, mut out)?
+                check_deadline(now_ns, deadline_ns)?
+                done += 1u64
+            }
+            .Informational => ()
+            .Reset { stream, code } => fail RunError { message: "grpc stream ${stream} reset with code ${code}" }
+            .GoAway { code, .. } => fail RunError { message: "grpc server sent GOAWAY code ${code}" }
+        }
+    }
+    if at > 0u64 { conn.rx.consume(at) }
+}
+
+priv fn run_grpc_phase(
+    phase: Phase,
+    max_streams: u64,
+    start_seq: u64,
+    count: u64,
+    deadline_ns: u64,
+    fds: [std.os.Fd],
+    mut conns: Vec<GrpcConn>,
+    mut poller: std.sys.Poller,
+    mut out: WorkerResult,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RunError } {
+    check_deadline(std.sys.Clock.now(), deadline_ns)?
+    if count == 0u64 { return }
+    let limits = grpc.EnvelopeLimits.default()
+    let next_seq: u64 = start_seq
+    let end_seq: u64 = start_seq + count
+    let done: u64 = 0u64
+    for i in 0u64..conns.len() {
+        grpc_refill_and_flush(phase, max_streams, limits, i, fds[i], mut conns[i], mut poller, mut next_seq, end_seq)?
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    while done < count {
+        let n: u64 = poll_until(mut poller, mut events, deadline_ns)?
+        for ei in 0u64..n {
+            let ev: std.sys.PollEvent = events[ei]
+            let slot: u64 = ev.token.raw
+            if slot >= conns.len() { continue }
+            if ev.writable && conns[slot].tx_sent < conns[slot].tx.len() {
+                if flush_tx(fds[slot], mut conns[slot].tx, mut conns[slot].tx_sent) is .Failed {
+                    fail RunError { message: "grpc send failed" }
+                }
+            }
+            if ev.readable || ev.hangup || ev.error {
+                let rstep: IoStep = recv_once(fds[slot], mut conns[slot].rx, GRPC_READ_CHUNK)
+                if rstep is .Failed { fail RunError { message: "grpc recv failed" } }
+                if rstep is .Eof { fail RunError { message: "grpc server closed connection early" } }
+                if rstep is .Done {
+                    grpc_drain_rx(mut conns[slot], limits, deadline_ns, mut done, mut out)?
+                }
+            }
+            grpc_refill_and_flush(phase, max_streams, limits, slot, fds[slot], mut conns[slot], mut poller, mut next_seq, end_seq)?
+        }
+    }
+}
+
+priv fn run_grpc_worker_task(cfg: LoadConfig, slice: WorkerSlice, gate: StartGate) -> WorkerResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let out = WorkerResult { latencies: Vec.with_capacity(slice.req_count) }
+    let poller: std.sys.Poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p
+        .Err(err) => {
+            gate_abort(gate)
+            out.failure = .Some(run_error_from_io("poll open", err.kind))
+            return out
+        }
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let fds: Vec<std.os.Fd> = match (try open_connected_fds(cfg.port, slice.conns, slice.deadline_ns, mut poller)) {
+        .Ok(v) => v
+        .Err(err) => {
+            gate_abort(gate)
+            out.failure = .Some(move err)
+            return out
+        }
+    }
+    defer close_all_fds(move fds, mut poller)
+    let conns: Vec<GrpcConn> = Vec.with_capacity(slice.conns)
+    for _ in 0u64..slice.conns {
+        let tx = std.bytes.Bytes.with_capacity(4096u64)
+        let h2 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+        conns.push(GrpcConn {
+            h2,
+            rx: std.bytes.Bytes.with_capacity(16_384u64),
+            tx,
+            active: Vec.with_capacity(cfg.streams),
+        })
+    }
+    if (try run_grpc_phase(.Warmup, cfg.streams, 0u64, slice.warmup_count, slice.deadline_ns, fds.view_of(), mut conns, mut poller, mut out)) is .Err(err) {
+        gate_abort(gate)
+        out.failure = .Some(move err)
+        return out
+    }
+    if !gate_wait(gate, slice.deadline_ns) {
+        out.failure = .Some(RunError { message: "start barrier aborted or timed out" })
+        return out
+    }
+    if (try run_grpc_phase(.Timed, cfg.streams, slice.req_start, slice.req_count, slice.deadline_ns, fds.view_of(), mut conns, mut poller, mut out)) is .Err(err) {
+        out.failure = .Some(move err)
+        return out
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    if (try check_deadline(end_ns, slice.deadline_ns)) is .Err(err) {
+        out.failure = .Some(move err)
+        return out
+    }
+    out.end_ns = end_ns
+    out
+}
+
+priv fn make_worker_slice(cfg: LoadConfig, eff_threads: u64, tid: u64, deadline_ns: u64) -> WorkerSlice {
+    let (_, conns) = split_range(cfg.conns, eff_threads, tid)
+    let (_, warmup_count) = split_range(cfg.warmup, eff_threads, tid)
+    let (req_start, req_count) = split_range(cfg.requests, eff_threads, tid)
+    WorkerSlice { conns, warmup_count, req_start, req_count, deadline_ns }
+}
+
+priv fn run_one_worker(cfg: LoadConfig, slice: WorkerSlice, gate: StartGate) -> WorkerResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if cfg.workload is .GrpcUnary {
+        run_grpc_worker_task(cfg, slice, gate)
+    } else {
+        run_http_worker_task(cfg, slice, gate)
+    }
+}
+
+priv fn run_load(cfg: LoadConfig) -> LoadReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { RunError }
+{
+    let eff_threads: u64 = std.num.min<u64>(cfg.threads, cfg.conns)
+    let carriers: u64 = std.tasks.Tasks.carrier_limit()
+    if eff_threads > carriers {
+        fail RunError { message: "effective client threads (${eff_threads}) exceeds carrier_limit (${carriers})" }
+    }
+    let timeout_ns: u64 = cfg.timeout.ns.to_u64()
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ns
+    let gate: StartGate = gate_new(eff_threads)
+    let results: Vec<WorkerResult> = scope {
+        let jobs: Vec<std.tasks.Task<WorkerResult, std.tasks.NoError>> = Vec.new()
+        for tid in 1u64..eff_threads {
+            let job: std.tasks.Task<WorkerResult, std.tasks.NoError> = fork {
+                run_one_worker(cfg, make_worker_slice(cfg, eff_threads, tid, deadline_ns), gate)
+            }
+            jobs.push(move job)
+        }
+        let collected: Vec<WorkerResult> = Vec.with_capacity(eff_threads)
+        collected.push(run_one_worker(cfg, make_worker_slice(cfg, eff_threads, 0u64, deadline_ns), gate))
+        for job in move jobs {
+            collected.push(job.join_ok())
+        }
+        collected
+    }
+    let start_ns: u64 = gate.start_ns.load(.Acquire)
+    gate_close(move gate)
+
+    let completed: u64 = 0u64
+    let errors: u64 = 0u64
+    let digest: u64 = 0u64
+    let end_ns: u64 = start_ns
+    let first_failure: Option<RunError> = .None
+    let all_lats: Vec<u64> = Vec.with_capacity(cfg.requests)
+    for r in move results {
+        let WorkerResult { completed: rc, digest: rd, end_ns: rend, latencies, failure } = move r
+        completed += rc
+        digest = digest.wrapping_add(rd)
+        if rend > end_ns { end_ns = rend }
+        if move failure is .Some(err) {
+            errors += 1u64
+            let replace: bool = match first_failure {
+                .None => true
+                .Some(prev) => prev.kind is .Execution && err.kind is .Parity
+            }
+            if replace { first_failure = .Some(move err) }
+        }
+        all_lats.append_move(move latencies)
+    }
+    std.slice.sort_u64(mut all_lats)
+    let elapsed_ns: u64 = if start_ns > 0u64 && end_ns > start_ns { end_ns - start_ns } else { 0u64 }
+    let rps: f64 = if elapsed_ns > 0u64 {
+        (completed.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let want_digest: u64 = expected_digest(cfg.workload, cfg.requests)
+    let (outcome, parity_ok, error): (str, bool, Option<str>) = match move first_failure {
+        .Some(err) => {
+            let tag: str = match err.kind {
+                .Parity => "parity_failed"
+                .Execution => "error"
+            }
+            (tag, false, .Some(err.message))
+        }
+        .None => {
+            if completed == cfg.requests {
+                if digest == want_digest {
+                    ("ok", true, .None)
+                } else {
+                    ("parity_failed", false, .Some("aggregate digest mismatch"))
+                }
+            } else {
+                ("error", false, .Some("incomplete request count: ${completed}/${cfg.requests}"))
+            }
+        }
+    }
+    let min_us: u64 = if all_lats.len() > 0u64 { ns_to_us(all_lats[0u64]) } else { 0u64 }
+    let max_us: u64 = if all_lats.len() > 0u64 { ns_to_us(all_lats[all_lats.len() - 1u64]) } else { 0u64 }
+    let eff_streams: u64 = if cfg.workload is .GrpcUnary { cfg.streams } else { 1u64 }
+    LoadReport {
+        workload: cfg.workload.name(),
+        conns: cfg.conns,
+        threads: eff_threads,
+        streams: eff_streams,
+        warmup: cfg.warmup,
+        requests: cfg.requests,
+        completed,
+        errors,
+        elapsed_ns,
+        rps,
+        p50_us: percentile_us(all_lats.view_of(), 50u64),
+        p95_us: percentile_us(all_lats.view_of(), 95u64),
+        p99_us: percentile_us(all_lats.view_of(), 99u64),
+        min_us,
+        max_us,
+        digest: format_digest(digest),
+        expected_digest: format_digest(want_digest),
+        outcome,
+        parity_ok,
+        error,
+    }
+}

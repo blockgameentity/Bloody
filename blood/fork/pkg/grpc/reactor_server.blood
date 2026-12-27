@@ -1,0 +1,1097 @@
+/// Shared epoll/kqueue gRPC ReactorServer: one Poller per worker thread multiplexes every
+/// connection's read/write readiness, reads and writes in tight non-blocking batches and never
+/// allocates a per-connection poller. Also provides a fast unary hook that runs a complete
+/// protobuf decode/encode directly into a reusable scratch buffer and answers through the
+/// direct HTTP/2 gRPC OK writer when the wire preconditions allow it.
+namespace grpc;
+
+/// Handler hook for a single unary request after full header/frame validation.
+/// Implementations must append the encoded response message to `out` and preserve its 5-byte
+/// framing prefix (and any earlier bytes reserved by the caller); returns `.None` for OK or a
+/// gRPC status.
+pub trait FastUnaryHandler {
+    fn handle_unary_into(mut h: Self, path: str, payload: [u8], mut out: std.bytes.Bytes) -> Option<Status>;
+}
+
+priv const RC_LISTENER_TOKEN: u64 = 0
+priv const RC_ACCEPT_BUDGET: u64 = 256
+/// How long a listener the kernel cannot accept from stays paused before re-arming (100 ms,
+/// matching `pkg/http/server/reactor.blood`).
+priv const RC_ACCEPT_BACKOFF_NS: u64 = 100_000_000u64
+/// Consecutive timed transient failures allowed while disarming or re-arming a paused listener
+/// before failing.
+priv const RC_MAX_REARM_RETRIES: u64 = 8u64
+/// Consecutive non-fatal accept errors stepped over before ending a turn.
+priv const RC_ACCEPT_RETRIES: u64 = 64u64
+priv const RC_READ_CHUNK: u64 = 65_536
+priv const RC_READ_BATCH_MAX: u64 = 262_144
+priv const RC_WRITE_BUF_CAP: u64 = 524_288
+priv const RC_INPUT_CAP: u64 = 65_536
+priv const RC_OUTPUT_CAP: u64 = 65_536
+/// Read-suppression threshold (not a hard allocation cap): once queued outbound bytes reach
+/// this mark, `InterestFlag.Readable` interest is cleared until writes drain below it.
+priv const RC_OUT_HIGH_WATER: u64 = 1_048_576u64
+/// Maximum time a half-closed or protocol-failed slot waits to drain queued response/GOAWAY bytes.
+priv const RC_CLOSE_DRAIN_NS: u64 = 5_000_000_000u64
+/// Maximum time a read-paused (high-water) connection may go without write progress before close.
+priv const RC_WRITE_STALL_NS: u64 = 30_000_000_000u64
+/// Bytes reserved ahead of an inline gRPC reply payload (9-byte DATA header + 5-byte envelope).
+priv const RC_GRPC_FRAME_PREFIX: u64 = 14u64
+
+@derive(Copy, Eq)
+priv enum RcFlush { Drained, Blocked, Failed }
+
+@derive(Copy, Eq)
+priv enum RcIo { Blocked, Failed }
+
+priv fn rc_step_of(err: std.sys.IoError) -> RcIo {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => RcIo.Blocked,
+        std.sys.IoKind.Other { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR { RcIo.Blocked } else { RcIo.Failed }
+        },
+        _ => RcIo.Failed,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RcAcceptErr { Empty, Retry, Starved, Failed }
+
+/// Classifies an `accept(2)` failure into empty, bounded per-connection retry, resource starvation
+/// backoff, or unrecoverable listener-descriptor failure.
+///
+/// Only genuinely unrecoverable listener-descriptor/syscall errors (`EBADF`, `ENOTSOCK`, `ENOSYS`)
+/// are fatal. `EINVAL` stays `Retry` to match `pkg/http/server/reactor.blood` because
+/// `std.sys.Net.accept_nonblocking` applies `std.os.stream_options` after `accept(2)`, which can
+/// return `EINVAL` on macOS when a peer resets mid-accept. Per-connection transient network errors
+/// returned by Linux `accept(2)` (e.g. `ENETUNREACH`, `EHOSTUNREACH`, `ECONNABORTED`, `EPROTO`,
+/// `ENOPROTOOPT`, `EHOSTDOWN`, `ECONNRESET`, `ETIMEDOUT`, `EPERM`, `EOPNOTSUPP`) and unknown
+/// errnos fall through to `Retry` so one bad peer cannot take down the server.
+priv fn rc_accept_classify(err: std.sys.IoError) -> RcAcceptErr {
+    let code: i32 = http.errno_of(err)
+    if code == std.os.EAGAIN {
+        RcAcceptErr.Empty
+    } else if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS ||
+        code == std.os.ENOMEM {
+        RcAcceptErr.Starved
+    } else if code == std.os.EBADF || code == std.os.ENOTSOCK || code == std.os.ENOSYS {
+        RcAcceptErr.Failed
+    } else {
+        RcAcceptErr.Retry
+    }
+}
+
+/// Whether a failed listener `Poll.register` or `Poll.deregister` is a transient resource or
+/// signal error worth retrying after [[RC_ACCEPT_BACKOFF_NS]]. Permanent errors such as `EBADF`
+/// and `EINVAL` fail immediately.
+priv fn rc_is_transient_rearm_error(err: std.sys.IoError) -> bool {
+    let code: i32 = http.errno_of(err)
+    code == std.os.ENOMEM || code == std.os.ENOSPC || code == std.os.ENOBUFS ||
+        code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.EAGAIN ||
+        code == std.os.EINTR
+}
+
+@derive(Copy, Eq)
+priv struct RcAcceptState {
+    armed: bool = true
+    paused_until: Option<u64> = Option.None
+    rearm_failures: u64 = 0
+}
+
+@inline(always)
+priv fn rc_accept_needs_prepare(state: RcAcceptState) -> bool {
+    !state.armed || state.paused_until is .Some(_)
+}
+
+@inline(always)
+priv fn rc_accept_ready(state: RcAcceptState) -> bool {
+    state.armed && state.paused_until is .None
+}
+
+/// Records a failed listener disarm or re-arm attempt, advancing the backoff deadline and
+/// failing immediately on permanent errors or once [[RC_MAX_REARM_RETRIES]] consecutive transient
+/// failures occur.
+priv fn rc_accept_record_ctl_failure(
+    mut state: RcAcceptState,
+    now_ns: u64,
+    move err: std.sys.IoError,
+) fails { std.sys.IoError } {
+    state.paused_until = Option.Some { value: rc_saturating_add(now_ns, RC_ACCEPT_BACKOFF_NS) }
+    if !rc_is_transient_rearm_error(err) {
+        state.rearm_failures = RC_MAX_REARM_RETRIES
+        fail move err
+    }
+    if state.rearm_failures < RC_MAX_REARM_RETRIES {
+        state.rearm_failures += 1
+    }
+    if state.rearm_failures >= RC_MAX_REARM_RETRIES {
+        fail move err
+    }
+}
+
+/// Deregisters an armed listener during accept backoff, bounding consecutive failures under
+/// [[RC_MAX_REARM_RETRIES]] and leaving `state.armed` unchanged when deregistration fails.
+priv fn rc_accept_disarm(
+    mut state: RcAcceptState,
+    mut poll: std.sys.Poller,
+    listener: i32,
+    now_ns: u64,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let ok: bool = try {
+        std.sys.Poll.deregister(mut poll, listener)?
+        true
+    } catch {
+        err => {
+            rc_accept_record_ctl_failure(mut state, now_ns, move err)?
+            false
+        }
+    }
+    if ok {
+        state.armed = false
+        state.rearm_failures = 0
+    }
+}
+
+/// Stops watching a starved listener so a level-triggered poller cannot report it ready every
+/// turn. Permanent `Poll.deregister` errors and [[RC_MAX_REARM_RETRIES]] consecutive transient
+/// failures propagate; otherwise the listener stays armed until [[rc_accept_prepare]] backs off
+/// or disarms it.
+priv fn rc_accept_pause(
+    mut state: RcAcceptState,
+    mut poll: std.sys.Poller,
+    listener: i32,
+    now_ns: u64,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    state.paused_until = Option.Some { value: rc_saturating_add(now_ns, RC_ACCEPT_BACKOFF_NS) }
+    if state.armed {
+        rc_accept_disarm(mut state, mut poll, listener, now_ns)?
+    } else {
+        state.rearm_failures = 0
+    }
+}
+
+/// Drives paused listener disarm/re-arm before `Poll.wait`. Early wakeups on a disarmed listener
+/// return the remaining backoff without burning retry budget. If the listener remained armed after
+/// a failed `Poll.deregister`, sleeps the remaining backoff directly (avoiding a level-triggered
+/// tight-poll) and retries disarm under [[RC_MAX_REARM_RETRIES]] if the deadline has not elapsed.
+/// Permanent errors and [[RC_MAX_REARM_RETRIES]] consecutive transient failures propagate while
+/// keeping a saturated retry deadline.
+priv fn rc_accept_prepare(
+    mut state: RcAcceptState,
+    mut poll: std.sys.Poller,
+    listener: i32,
+    now_ns: u64,
+) -> Option<u64> needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if state.paused_until is .Some(until) {
+        if now_ns < until {
+            let rem: u64 = until - now_ns
+            if !state.armed {
+                return Option.Some { value: rem }
+            }
+            let sleep_ns: u64 = if rem < RC_ACCEPT_BACKOFF_NS { rem } else { RC_ACCEPT_BACKOFF_NS }
+            std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+            let after_ns: u64 = std.sys.Clock.now()
+            if after_ns >= until {
+                state.paused_until = Option.None
+                return Option.None
+            }
+            rc_accept_disarm(mut state, mut poll, listener, after_ns)?
+            if !state.armed {
+                return Option.Some { value: until - after_ns }
+            }
+            let next_until: u64 = rc_saturating_add(after_ns, RC_ACCEPT_BACKOFF_NS)
+            return Option.Some { value: next_until - after_ns }
+        }
+        state.paused_until = Option.None
+    }
+    if state.armed {
+        return Option.None
+    }
+    let armed: bool = try {
+        std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: RC_LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        err => {
+            rc_accept_record_ctl_failure(mut state, now_ns, move err)?
+            false
+        }
+    }
+    if armed {
+        state.armed = true
+        state.rearm_failures = 0
+        return Option.None
+    }
+    match state.paused_until {
+        .Some { value: until } => Option.Some { value: if until > now_ns { until - now_ns } else { 0u64 } },
+        .None => Option.None,
+    }
+}
+
+priv fn rc_min_timeout(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b,
+        .Some { value: av } => match b {
+            .None => Option.Some { value: av },
+            .Some { value: bv } => Option.Some { value: if bv < av { bv } else { av } },
+        },
+    }
+}
+
+priv fn rc_take<T>(mut cell: Option<T>) -> Option<T> {
+    let out: Option<T> = move cell
+    cell = Option.None
+    out
+}
+
+priv fn rc_inboxes_new(count: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>> {
+    let boxes: Vec<Vec<i32>> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let empty: Vec<i32> = []
+        boxes.push(move empty)
+    }
+    std.sync.Shared.new_mutex<Vec<Vec<i32>>>(move boxes)
+}
+
+priv fn rc_recv(fd: i32, mut into: std.bytes.Bytes, spare: u64) -> std.Result<u64, std.sys.IoError>
+    needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let out: std.Result<u64, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Net.recv_upto(f, mut into, spare)? }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+/// Spare read size: a fresh/empty buffer asks for one full 64 KiB chunk without growing the
+/// 64 KiB pre-allocated capacity; partial-frame bytes ask only for the available capacity
+/// (at least 4 KiB so a small frame can always complete), keeping the steady-state buffer small.
+priv fn rc_read_spare(input: std.bytes.Bytes, fresh: bool) -> u64 {
+    if fresh { return RC_READ_CHUNK }
+    let cap: u64 = input.cap()
+    if cap < RC_READ_CHUNK { return RC_READ_CHUNK }
+    let avail: u64 = cap - input.len()
+    if avail >= RC_READ_CHUNK { RC_READ_CHUNK }
+    else if avail >= 4096u64 { avail }
+    else { 4096u64 }
+}
+
+priv fn rc_send(fd: i32, tx: std.bytes.Bytes, from: u64) -> std.Result<u64, std.sys.IoError>
+    needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let out: std.Result<u64, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+priv fn flush_slot_output(fd: i32, mut output: std.bytes.Bytes, mut out_at: u64) -> RcFlush
+    needs { std.sys.Net } {
+    while out_at < output.len() {
+        match rc_send(fd, output, out_at) {
+            .Ok(n) => {
+                if n == 0 { return .Failed }
+                out_at += n
+            },
+            .Err(error) => match rc_step_of(error) {
+                .Blocked => return .Blocked,
+                .Failed => return .Failed,
+            },
+        }
+    }
+    output.clear()
+    out_at = 0
+    .Drained
+}
+
+priv fn rc_accept(listener: i32) -> std.Result<i32, std.sys.IoError> needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(listener)
+    let out: std.Result<i32, std.sys.IoError> = try {
+        let client: std.os.Fd = std.sys.Net.accept_nonblocking(f)?
+        std.Result.Ok { value: std.os.into_raw(move client) }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+priv fn rc_close(fd: i32) needs { std.sys.Net } {
+    if fd >= 0 {
+        std.sys.Net.close(std.os.from_raw(fd)) ?? ()
+    }
+}
+
+priv fn rc_register(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool
+    needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn rc_modify(mut poll: std.sys.Poller, fd: i32, token: u64, interest: std.sys.Interest) -> bool
+    needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: token }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn rc_deregister(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+}
+
+priv fn rc_interest(want_read: bool, want_write: bool) -> std.sys.Interest {
+    let bits: std.sys.Interest = std.sys.Interest.empty()
+    if want_read { bits = bits.with(.Readable) }
+    if want_write { bits = bits.with(.Writable) }
+    bits
+}
+
+@inline
+priv fn rc_queued_len(out_at: u64, output: std.bytes.Bytes) -> u64 {
+    if out_at < output.len() { output.len() - out_at } else { 0u64 }
+}
+
+/// Compacts `input[in_at..]` to index 0 only when drained (`in_at >= total`) or at least half
+/// consumed (`in_at >= total - in_at`), keeping repeated partial-frame parsing amortized O(1)
+/// while bounding retained consumed prefix bytes strictly below the unread tail.
+@inline
+priv fn rc_compact_input(mut input: std.bytes.Bytes, mut in_at: u64, shrink_empty: bool) {
+    let total: u64 = input.len()
+    if in_at >= total {
+        input.clear()
+        in_at = 0u64
+        if shrink_empty && input.cap() > 16_384u64 { input = std.bytes.Bytes.new() }
+    } else if in_at > 0u64 {
+        let rem: u64 = total - in_at
+        if in_at >= rem {
+            input.copy_within(0u64, in_at, rem)
+            input.truncate(rem)
+            in_at = 0u64
+        }
+    }
+}
+
+priv fn rc_next_gen(mut gen_next: u64) -> u64 {
+    let gen: u64 = gen_next
+    gen_next += 1
+    if gen_next > 0xffff_ffffu64 { gen_next = 1 }
+    gen
+}
+
+priv fn rc_register_flushed(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    gen: u64,
+    idx: u64,
+    flushed: RcFlush,
+    queued0: u64,
+    mut want_write: bool,
+    mut read_paused: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match flushed {
+        .Failed => { rc_close(fd); return false },
+        .Blocked => want_write = true,
+        .Drained => (),
+    }
+    read_paused = queued0 >= RC_OUT_HIGH_WATER
+    let interest: std.sys.Interest = rc_interest(!read_paused, want_write)
+    let token: u64 = (gen << 32) | (idx & 0xffff_ffffu64)
+    if !rc_register(mut poll, fd, token, interest) { rc_close(fd); return false }
+    true
+}
+
+priv fn rc_prepare_and_wait(
+    listener: i32,
+    mut accept: RcAcceptState,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout: Option<u64>,
+    has_now: bool,
+    now_ns: u64,
+) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wait_timeout = timeout
+    try {
+        if listener >= 0 && rc_accept_needs_prepare(accept) {
+            let now_acc: u64 = if has_now { now_ns } else { std.sys.Clock.now() }
+            let wait_ns = rc_accept_prepare(mut accept, mut poll, listener, now_acc)?
+            wait_timeout = rc_min_timeout(wait_timeout, wait_ns)
+        }
+        std.Result.Ok { value: std.sys.Poll.wait(mut poll, mut events, wait_timeout)? }
+    } catch {
+        err => std.Result.Err { error: err },
+    }
+}
+
+priv fn rc_sync_interest(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    gen: u64,
+    idx: u64,
+    mut want_write: bool,
+    mut read_paused: bool,
+    queued: u64,
+    closing: bool,
+) -> bool needs { std.sys.Poll } {
+    let need_write: bool = queued > 0
+    let need_pause: bool = closing || queued >= RC_OUT_HIGH_WATER
+    if need_write == want_write && need_pause == read_paused { return true }
+    let token: u64 = (gen << 32) | (idx & 0xffff_ffffu64)
+    if rc_modify(mut poll, fd, token, rc_interest(!need_pause, need_write)) {
+        want_write = need_write
+        read_paused = need_pause
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rc_record_root_err(
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    err: std.sys.IoError,
+) {
+    let copy_err: std.sys.IoError = std.sys.IoError { kind: err.kind, path: err.path.clone() }
+    std.sync.Shared.with_mutex<Option<std.sys.IoError>, ()>(root_err, |mut slot: Option<std.sys.IoError>| {
+        if slot is .None { slot = Option.Some { value: copy_err } }
+    })
+}
+
+priv fn rc_take_root_err(
+    move root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) -> Option<std.sys.IoError> {
+    match std.sync.Shared.try_unwrap_mutex<Option<std.sys.IoError>>(move root_err) {
+        .Ok { value: v } => v,
+        .Err { error: leftover } => {
+            std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move leftover)
+            Option.None
+        },
+    }
+}
+
+priv struct RcWorkerWake {
+    worker_id: u64
+    wake: std.sys.Waker
+}
+
+priv fn rc_close_wakers(move ch: std.sync.Channel<RcWorkerWake>) {
+    ch.close_drain(|move item: RcWorkerWake| {
+        let RcWorkerWake { wake, .. } = move item
+        wake.release()
+    })
+}
+
+/// Whether a serving loop ends: a worker of this server ended, or the task scope the server runs in was
+/// cancelled.
+priv fn rc_stopping(stop: std.sync.WaitFlag) -> bool { stop.is_set() || std.tasks.scope_cancelled() }
+
+priv fn rc_worker_fail(
+    stop: std.sync.WaitFlag,
+    publish: bool,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    acc_wake: Vec<std.sys.Waker>,
+    move error: std.sys.IoError,
+) -> Option<std.sys.IoError> {
+    if !stop.is_set() {
+        if publish {
+            rc_record_root_err(root_err, error)
+            stop.notify_all()
+            if acc_wake.len_linear() > 0 { acc_wake[0].wake() }
+        }
+        Option.Some { value: move error }
+    } else {
+        Option.None
+    }
+}
+
+priv fn rc_open_worker_poll(
+    worker_id: u64,
+    listener: i32,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    publish: bool,
+) -> Option<std.sys.Poller> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            if publish {
+                if !stop.is_set() { rc_record_root_err(root_err, err) }
+                stop.notify_all()
+                wakers.close()
+            }
+            fail err
+        },
+    }
+    if listener >= 0 {
+        if !rc_register(mut poll, listener, RC_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+            let err: std.sys.IoError = std.sys.io(std.sys.IoKind.Invalid, "listener register")
+            if publish {
+                if !stop.is_set() { rc_record_root_err(root_err, err) }
+                stop.notify_all()
+                wakers.close()
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        }
+    }
+    let wake: std.sys.Waker = try {
+        poll.waker(std.sys.WAKE_TOKEN)?
+    } catch {
+        err => {
+            if publish {
+                if !stop.is_set() { rc_record_root_err(root_err, err) }
+                stop.notify_all()
+                wakers.close()
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        },
+    }
+    if publish {
+        match wakers.send(RcWorkerWake { worker_id, wake: move wake }) {
+            .Ok(_) => (),
+            .Err(error) => {
+                let was_closed: bool = match move error {
+                    .Full(item) => { let RcWorkerWake { wake: w, .. } = move item; w.release(); false },
+                    .Closed(item) => { let RcWorkerWake { wake: w, .. } = move item; w.release(); true },
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                if was_closed { return Option.None }
+                let err: std.sys.IoError = std.sys.io(std.sys.IoKind.Invalid, "waker publish")
+                if !stop.is_set() { rc_record_root_err(root_err, err) }
+                stop.notify_all()
+                wakers.close()
+                fail err
+            },
+        }
+    } else {
+        wake.release()
+    }
+    Option.Some { value: move poll }
+}
+
+priv fn rc_stop_workers(
+    stop: std.sync.WaitFlag,
+    move wake_handles: Vec<std.sys.Waker>,
+    ready_ch: std.sync.Channel<RcWorkerWake>,
+) {
+    stop.notify_all()
+    ready_ch.close()
+    loop {
+        match ready_ch.try_recv() {
+            .Ok { value: item } => {
+                let RcWorkerWake { wake: w, .. } = move item
+                w.wake()
+                w.release()
+            },
+            .Err { .. } => break,
+        }
+    }
+    std.Vec.drain_with<std.sys.Waker>(move wake_handles, |move w: std.sys.Waker| {
+        w.wake()
+        w.release()
+    })
+}
+
+priv fn rc_inbox_push(
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    target: u64,
+    fd: i32,
+) -> bool {
+    std.sync.Shared.with_mutex<Vec<Vec<i32>>, bool>(inboxes, |mut boxes: Vec<Vec<i32>>| -> bool {
+        if target < boxes.len() {
+            boxes[target].push(fd)
+            true
+        } else {
+            false
+        }
+    })
+}
+
+priv fn rc_inbox_drain(
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    wid: u64,
+) -> Vec<i32> {
+    std.sync.Shared.with_mutex<Vec<Vec<i32>>, Vec<i32>>(inboxes, |mut boxes: Vec<Vec<i32>>| -> Vec<i32> {
+        let fds: Vec<i32> = if wid < boxes.len() {
+            Vec.with_capacity(boxes[wid].len())
+        } else {
+            []
+        }
+        if wid < boxes.len() {
+            while boxes[wid].len() > 0 {
+                let fd: i32 = boxes[wid].pop() ?? -1
+                if fd < 0 { break }
+                fds.push(fd)
+            }
+        }
+        fds
+    })
+}
+
+priv fn rc_close_inboxes(inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>) needs { std.sys.Net } {
+    let leftovers: Vec<i32> = []
+    std.sync.Shared.with_mutex<Vec<Vec<i32>>, ()>(inboxes, |mut boxes: Vec<Vec<i32>>| {
+        for i in 0..boxes.len() {
+            for j in 0..boxes[i].len() {
+                let fd: i32 = boxes[i][j]
+                if fd >= 0 { leftovers.push(fd) }
+            }
+            boxes[i].clear()
+        }
+    })
+    for fd in move leftovers {
+        rc_close(fd)
+    }
+}
+
+@inline(always)
+priv fn rc_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv enum RcAcceptStep { Break, Continue, Failed(std.sys.IoError) }
+
+priv fn rc_accept_handle_err(
+    move error: std.sys.IoError,
+    listener: i32,
+    mut accept: RcAcceptState,
+    mut poll: std.sys.Poller,
+    mut retries: u64,
+) -> RcAcceptStep needs { std.sys.Poll, std.sys.Clock } {
+    match rc_accept_classify(error) {
+        .Empty => { accept.rearm_failures = 0; .Break }
+        .Retry => if retries >= RC_ACCEPT_RETRIES { .Break } else { retries += 1; .Continue }
+        .Starved => {
+            let pause_err: Option<std.sys.IoError> = try {
+                rc_accept_pause(mut accept, mut poll, listener, std.sys.Clock.now())?
+                Option.None
+            } catch { err => Option.Some { value: err } }
+            match pause_err { .Some(err) => .Failed(err), .None => .Break }
+        }
+        .Failed => .Failed(error)
+    }
+}
+
+priv fn rc_finish_single_inbox(
+    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    move no_wake: Vec<std.sys.Waker>,
+    move outcome: std.Result<(), std.sys.IoError>,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.Vec.drain_with<std.sys.Waker>(move no_wake, |move w: std.sys.Waker| { w.release() })
+    rc_close_inboxes(inboxes)
+    std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+    match move outcome {
+        .Ok { .. } => (),
+        .Err { error } => fail error,
+    }
+}
+
+priv fn rc_finish_in_place(
+    move wakers: std.sync.Channel<RcWorkerWake>,
+    move stop: std.sync.WaitFlag,
+    move root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    move outcome: std.Result<(), std.sys.IoError>,
+) fails { std.sys.IoError } {
+    let _ = rc_take_root_err(move root_err)
+    std.sync.WaitFlag.close(move stop)
+    rc_close_wakers(move wakers)
+    match move outcome {
+        .Ok { .. } => (),
+        .Err { error } => fail error,
+    }
+}
+
+priv fn rc_join_io_jobs(
+    move jobs: Vec<std.tasks.Task<(), std.sys.IoError>>,
+    move init_err: Option<std.sys.IoError>,
+) -> Option<std.sys.IoError> needs { std.tasks.Tasks } {
+    let err_out = move init_err
+    for job in move jobs {
+        if std.tasks.Task.join<(), std.sys.IoError>(move job) is .Err { error } && err_out is .None {
+            err_out = Option.Some { value: error }
+        }
+    }
+    err_out
+}
+
+priv fn rc_shard_stop(
+    res: std.Result<(), std.sys.IoError>,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) {
+    if res is .Err { error } { rc_record_root_err(root_err, error) }
+    let empty_w: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    rc_stop_workers(stop, move empty_w, wakers)
+}
+
+priv fn rc_finish_shards(
+    move wakers: std.sync.Channel<RcWorkerWake>,
+    move stop: std.sync.WaitFlag,
+    move root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    move first_err: Option<std.sys.IoError>,
+) fails { std.sys.IoError } {
+    rc_close_wakers(move wakers)
+    std.sync.WaitFlag.close(move stop)
+    match rc_take_root_err(move root_err) {
+        .Some { value: err } => fail err,
+        .None => if move first_err is .Some(err) { fail err },
+    }
+}
+
+priv fn rc_shard_fds(shards: http.ListenerShards, count: u64) -> Vec<i32> {
+    let borrowed: Vec<std.os.BorrowedFd> = shards.borrowed()
+    [borrowed[i].raw_fd() for i in 0..count]
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+priv fn rc_single_setup(addr: u32, port: u16) -> (std.os.Fd, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port), std.sys.ListenOptions { backlog: 1024 })?
+    let nb: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.None
+    } catch {
+        err => Option.Some { value: err }
+    }
+    match nb {
+        .Some { value: err } => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+        .None => (),
+    }
+    let raw: i32 = fd.borrow().raw_fd()
+    (fd, raw)
+}
+
+/// Binds the acceptor-plus-workers listener and opens its acceptor poller and waker, closing
+/// everything opened so far before failing. Shared by [[serve_reactor]] and [[serve_unary_reactor]].
+priv fn rc_acceptor_open(addr: u32, port: u16) -> (std.os.Fd, i32, std.sys.Poller, Vec<std.sys.Waker>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (lfd, lraw) = rc_single_setup(addr, port)?
+    let opened: std.Result<std.sys.Poller, std.sys.IoError> = try {
+        std.Result.Ok { value: (std.sys.Poll.open()?) }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    let acceptor: std.sys.Poller = match opened {
+        .Ok { value: poll } => poll,
+        .Err { error } => {
+            std.sys.Net.close_quiet(move lfd)
+            fail error
+        },
+    }
+    if !rc_register(mut acceptor, lraw, RC_LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut acceptor) ?? ()
+        std.sys.Net.close_quiet(move lfd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "acceptor register")
+    }
+    let acc_wake_res: std.Result<std.sys.Waker, std.sys.IoError> = try {
+        std.Result.Ok { value: (acceptor.waker(std.sys.WAKE_TOKEN)?) }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    let acc_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    match move acc_wake_res {
+        .Ok { value: w } => acc_wake.push_linear(move w),
+        .Err { error } => {
+            std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+            std.sys.Poll.close(mut acceptor) ?? ()
+            std.sys.Net.close_quiet(move lfd)
+            fail error
+        },
+    }
+    (lfd, lraw, acceptor, acc_wake)
+}
+
+/// Acceptor loop for the acceptor-plus-workers path: waits for every worker's waker indexed by
+/// `worker_id`, round-robins accepted fds into `inboxes` while waking only the target worker, and
+/// pauses/re-arms the listener with bounded backoff on transient resource exhaustion until
+/// [[rc_stopping]] or a fatal error occurs. Returns the error that ended the loop, if any.
+priv fn rc_acceptor_loop(
+    mut acceptor: std.sys.Poller,
+    lraw: i32,
+    count: u64,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    ready_ch: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wake_handles: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let wake_by_worker: Vec<Option<u64>> = Vec.with_capacity(count)
+    for _i in 0..count {
+        wake_by_worker.push(Option.None)
+    }
+    let got: u64 = 0
+    while got < count {
+        let got_w: std.Result<RcWorkerWake, std.sync.ChannelClosed> = try {
+            std.Result.Ok { value: (ready_ch.recv()?) }
+        } catch {
+            err => std.Result.Err { error: err }
+        }
+        match move got_w {
+            .Ok { value: item } => {
+                let RcWorkerWake { worker_id, wake } = move item
+                if worker_id < count && wake_by_worker[worker_id] is .None {
+                    wake_by_worker[worker_id] = Option.Some { value: wake_handles.len_linear() }
+                    wake_handles.push_linear(move wake)
+                    got += 1
+                } else {
+                    wake.release()
+                }
+            },
+            .Err { .. } => break,
+        }
+    }
+    let aevents: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let next_worker: u64 = 0
+    let accept_state: RcAcceptState = RcAcceptState {}
+    let run_err: Option<std.sys.IoError> = Option.None
+    while count > 0 && got == count && !rc_stopping(stop) {
+        let timeout: Option<u64> = if rc_accept_needs_prepare(accept_state) {
+            let rearm_res: std.Result<Option<u64>, std.sys.IoError> = try {
+                std.Result.Ok { value: rc_accept_prepare(mut accept_state, mut acceptor, lraw, std.sys.Clock.now())? }
+            } catch {
+                err => std.Result.Err { error: err },
+            }
+            match rearm_res {
+                .Ok { value: wait_ns } => wait_ns,
+                .Err { error } => {
+                    if !stop.is_set() {
+                        rc_record_root_err(root_err, error)
+                        run_err = Option.Some { value: error }
+                    }
+                    break
+                },
+            }
+        } else {
+            Option.None
+        }
+        let wait_res: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok { value: (std.sys.Poll.wait(mut acceptor, mut aevents, timeout)?) }
+        } catch {
+            err => std.Result.Err { error: err }
+        }
+        let ready_n: u64 = match wait_res {
+            .Err { error } => {
+                if !stop.is_set() {
+                    rc_record_root_err(root_err, error)
+                    run_err = Option.Some { value: error }
+                }
+                break
+            },
+            .Ok { value: n } => n,
+        }
+        if rc_stopping(stop) { break }
+        if !rc_accept_ready(accept_state) { continue }
+        let listener_ready: bool = false
+        for i in 0..ready_n {
+            if aevents[i].token.raw == RC_LISTENER_TOKEN {
+                listener_ready = true
+                break
+            }
+        }
+        if !listener_ready { continue }
+        let accepted: u64 = 0
+        let retries: u64 = 0
+        let fatal: Option<std.sys.IoError> = Option.None
+        while accepted < RC_ACCEPT_BUDGET {
+            let res = rc_accept(lraw)
+            match res {
+                .Ok { value: fd } => {
+                    retries = 0
+                    accept_state.rearm_failures = 0
+                    let target: u64 = next_worker
+                    next_worker = (next_worker + 1u64) % count
+                    if rc_inbox_push(inboxes, target, fd) {
+                        if target < wake_by_worker.len() {
+                            if wake_by_worker[target] is .Some(wi) {
+                                wake_handles[wi].wake()
+                            }
+                        }
+                    } else {
+                        rc_close(fd)
+                    }
+                    accepted += 1
+                },
+                .Err { error } => {
+                    match rc_accept_classify(error) {
+                        .Empty => {
+                            accept_state.rearm_failures = 0
+                            break
+                        },
+                        .Retry => {
+                            if retries >= RC_ACCEPT_RETRIES { break }
+                            retries += 1
+                            continue
+                        },
+                        .Starved => {
+                            let pause_err: Option<std.sys.IoError> = try {
+                                rc_accept_pause(mut accept_state, mut acceptor, lraw, std.sys.Clock.now())?
+                                Option.None
+                            } catch {
+                                err => Option.Some { value: err },
+                            }
+                            if pause_err is .Some(err) { fatal = Option.Some { value: err } }
+                            break
+                        },
+                        .Failed => {
+                            fatal = Option.Some { value: error }
+                            break
+                        },
+                    }
+                },
+            }
+        }
+        if fatal is .Some(error) {
+            if !stop.is_set() {
+                rc_record_root_err(root_err, error)
+                run_err = Option.Some { value: error }
+            }
+            break
+        }
+    }
+    rc_stop_workers(stop, move wake_handles, ready_ch)
+    std.sys.Poll.close(mut acceptor) ?? ()
+    run_err
+}
+
+/// Releases the acceptor-plus-workers state, then fails with the recorded root-cause error, else
+/// with `result`'s error.
+priv fn rc_acceptor_close(
+    move lfd: std.os.Fd,
+    move acc_wake: Vec<std.sys.Waker>,
+    move ready_ch: std.sync.Channel<RcWorkerWake>,
+    move inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    move stop: std.sync.WaitFlag,
+    move root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    move result: std.Result<(), std.sys.IoError>,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.Vec.drain_with<std.sys.Waker>(move acc_wake, |move w: std.sys.Waker| { w.release() })
+    rc_close_wakers(move ready_ch)
+    rc_close_inboxes(inboxes)
+    std.sync.Shared.release_mutex<Vec<Vec<i32>>>(move inboxes)
+    std.sync.WaitFlag.close(move stop)
+    std.sys.Net.close_quiet(move lfd)
+    let orig_err: Option<std.sys.IoError> = rc_take_root_err(move root_err)
+    match result {
+        .Ok { .. } => if orig_err is .Some(err) { fail err },
+        .Err { error } => match orig_err {
+            .Some { value: err } => fail err,
+            .None => fail error,
+        },
+    }
+}
+
+/// Serves full unary and streaming gRPC calls on `workers` event-loop workers (using
+/// `SO_REUSEPORT` shards on Linux and an acceptor + worker pool elsewhere) until a worker fails or the
+/// task scope around the server is cancelled.
+/// Responses default to `identity` encoding (matching [[serve_unary_reactor]] and gRPC convention:
+/// `grpc-accept-encoding` advertises client decoder support rather than requesting compression).
+/// Handlers can opt into gzip before sending headers via [[ServerCall.enable_gzip_response]]
+/// (which checks the peer's advertised capability); payloads smaller than the 20-byte RFC 1952
+/// gzip floor still emit as uncompressed frames. For `workers > 1`, prefer
+/// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
+/// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+pub fn serve_reactor<H: ServerHandler>(
+    addr: u32,
+    port: u16,
+    workers: u64,
+    make_handler: |u64| -> H from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count: u64 = if workers < 1 { 1 } else { workers }
+    if count <= 1 {
+        let (lfd, lraw) = rc_single_setup(addr, port)?
+        defer std.sys.Net.close_quiet(move lfd)
+        reactor_worker_in_place<H>(0, lraw, make_handler)?
+        return
+    }
+    if std.os.SO_REUSEPORT == 15 {
+        let shards: http.ListenerShards = http.listen_shards(addr, port, count)?
+        let fds = rc_shard_fds(shards, count)
+        defer shards.close()
+        serve_reactor_shards<H>(fds, make_handler)?
+        return
+    }
+    let (lfd, lraw, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
+    let inboxes = rc_inboxes_new(count)
+    let ready_ch: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let result: std.Result<(), std.sys.IoError> = scope {
+        let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
+        for i in 0..count {
+            let job: std.tasks.Task<(), std.sys.IoError> = fork {
+                run_reactor_worker<H>(i, -1, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler)?
+            }
+            jobs.push_linear(move job)
+        }
+        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(mut acceptor, lraw, count, inboxes, ready_ch, stop, root_err)
+        match rc_join_io_jobs(move jobs, move acc_err) {
+            .None => std.Result.Ok { value: () },
+            .Some { value: error } => std.Result.Err { error: error },
+        }
+    }
+    rc_acceptor_close(move lfd, move acc_wake, move ready_ch, move inboxes, move stop, move root_err, move result)?
+}
+
+/// Serves unary gRPC connections over `workers` fast-path workers (`io_uring` when available on
+/// Linux, falling back to [[std.sys.Poll]]), as long as [[serve_reactor]] does. For `workers > 1`, prefer
+/// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
+/// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+pub fn serve_unary_reactor<H: FastUnaryHandler>(
+    addr: u32,
+    port: u16,
+    workers: u64,
+    make_handler: |u64| -> H from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count: u64 = if workers < 1 { 1 } else { workers }
+    if count <= 1 {
+        let (lfd, lraw) = rc_single_setup(addr, port)?
+        defer std.sys.Net.close_quiet(move lfd)
+        unary_worker_in_place<H>(0, lraw, make_handler)?
+        return
+    }
+    if std.os.SO_REUSEPORT == 15 {
+        let shards: http.ListenerShards = http.listen_shards(addr, port, count)?
+        let fds = rc_shard_fds(shards, count)
+        defer shards.close()
+        serve_unary_shards<H>(fds, make_handler)?
+        return
+    }
+    let (lfd, lraw, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
+    let inboxes = rc_inboxes_new(count)
+    let ready_ch: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let result: std.Result<(), std.sys.IoError> = scope {
+        let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
+        for i in 0..count {
+            let job: std.tasks.Task<(), std.sys.IoError> = fork {
+                run_unary_worker<H>(i, -1, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler)?
+            }
+            jobs.push_linear(move job)
+        }
+        let acc_err: Option<std.sys.IoError> = rc_acceptor_loop(mut acceptor, lraw, count, inboxes, ready_ch, stop, root_err)
+        match rc_join_io_jobs(move jobs, move acc_err) {
+            .None => std.Result.Ok { value: () },
+            .Some { value: error } => std.Result.Err { error: error },
+        }
+    }
+    rc_acceptor_close(move lfd, move acc_wake, move ready_ch, move inboxes, move stop, move root_err, move result)?
+}

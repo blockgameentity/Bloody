@@ -1,0 +1,631 @@
+/// `--compare <baseline.json>`: read a saved `--export-json` report and judge this run against it.
+///
+/// The baseline's samples come from another process on another day, so there are no ABBA pairs to
+/// cancel drift with. [[welch.blood]] answers that case directly: Welch's two-sided t-test for the
+/// p-value, a percentile bootstrap for the median-ratio interval, and the same `ratio > 1.0 means
+/// candidate faster` convention the paired judge uses. Everything is read lean — the block only
+/// needs each row's name, medians, and wall samples.
+namespace bbench
+
+/// The subset of a saved row's `stats` object the comparison reads. Missing keys answer `0.0`.
+@derive(std.Json, Copy)
+pub struct BaselineStats {
+    median_s: f64 = 0.0,
+    mean_s: f64 = 0.0,
+    stddev_s: f64 = 0.0,
+    iqr_s: f64 = 0.0,
+    p95_s: f64 = 0.0,
+    cv_pct: f64 = 0.0,
+    runs: u64 = 0,
+}
+
+/// One saved command row.
+@derive(std.Json)
+pub struct BaselineRow {
+    index: u64 = 0,
+    name: str = "",
+    is_baseline: bool = false,
+    disqualified: bool = false,
+    stats: BaselineStats = BaselineStats {},
+    samples_s: Vec<f64> = [],
+}
+
+/// The saved report's schema and rows; every other top-level key is skipped by the decoder.
+@derive(std.Json)
+pub struct BaselineDoc {
+    schema: str = "",
+    results: Vec<BaselineRow> = [],
+}
+
+/// Valid bounds for saved baseline durations in seconds: comfortably brackets every positive
+/// `Sample.wall_ns: u64` duration/median (`0.5e-9` s to `~1.84e10` s) while preventing reciprocal,
+/// percentage, or scaling overflow in `f64`.
+priv const MIN_BASELINE_DURATION_S: f64 = 1.0e-12
+priv const MAX_BASELINE_DURATION_S: f64 = 1.0e12
+
+priv fn valid_baseline_sample_s(s: f64) -> bool {
+    s.is_finite() && s >= MIN_BASELINE_DURATION_S && s <= MAX_BASELINE_DURATION_S
+}
+
+/// Validates that `doc` is a genuine `bbench.v1` baseline report whose rows carry usable positive
+/// finite medians and positive finite sample durations.
+priv fn validate_baseline_doc(doc: BaselineDoc, path: str) -> Result<(), str> {
+    if doc.schema.len == 0 {
+        return .Err("--compare '$path': missing \"schema\": \"$SCHEMA_V1\" (not a bbench JSON report)")
+    }
+    if doc.schema != SCHEMA_V1 {
+        return .Err("--compare '$path': unsupported baseline schema '${doc.schema}' (expected '$SCHEMA_V1')")
+    }
+    if doc.results.len() == 0 {
+        return .Err("--compare '$path': baseline report has no results")
+    }
+    for i in 0..doc.results.len() {
+        let row: BaselineRow = doc.results[i]
+        if row.name.len == 0 {
+            return .Err("--compare '$path': baseline results[$i] is missing a command name")
+        }
+        if !row.stats.median_s.is_finite() || row.stats.median_s < 0.0
+            || row.stats.median_s > MAX_BASELINE_DURATION_S
+            || !row.stats.mean_s.is_finite() || row.stats.mean_s < 0.0
+            || row.stats.mean_s > MAX_BASELINE_DURATION_S
+        {
+            return .Err("--compare '$path': baseline results[$i] ('${row.name}') has negative, non-finite, or out-of-range timing stats")
+        }
+        let med: f64 = row.stats.median_s
+        if !valid_baseline_sample_s(med) {
+            return .Err("--compare '$path': baseline results[$i] ('${row.name}') has unusable median duration (expected in [1e-12, 1e12] s)")
+        }
+        if row.samples_s.len() == 0u64 {
+            return .Err("--compare '$path': baseline results[$i] ('${row.name}') has no timing samples")
+        }
+        for s in row.samples_s.view_of() {
+            if !valid_baseline_sample_s(s) {
+                return .Err("--compare '$path': baseline results[$i] ('${row.name}') has unusable non-positive, non-finite, or out-of-range duration in samples_s")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Reads, decodes, and validates a `--export-json` baseline, naming the flag and path in every
+/// refusal so the failure reads as a command-line problem (exit `2`), not a benchmark verdict.
+priv fn load_baseline(path: str) -> Result<BaselineDoc, str> needs { std.sys.Fs } {
+    let body: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("--compare '$path': cannot read baseline report"),
+        std.Malformed { .. } => .Err("--compare '$path': baseline is not valid UTF-8"),
+    }
+    let text: str = match body {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let doc: BaselineDoc = try { std.json.decode<BaselineDoc>(text)? } catch {
+        std.json.Bad { .. } => return .Err("--compare '$path': baseline is not a bbench JSON report"),
+    }
+    match validate_baseline_doc(doc, path) {
+        .Ok(_) => .Ok(doc),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The saved row this run's row is compared against: same label first (a rerun may reorder
+/// commands), then the same position.
+priv fn find_baseline_row(rows: [BaselineRow], name: str, index: u64) -> Option<u64> {
+    for i in 0..rows.len {
+        if rows[i].name == name { return .Some(i) }
+    }
+    if index < rows.len { .Some(index) } else { .None }
+}
+
+/// Raw wall nanoseconds of the current row's samples.
+priv fn current_ns(samples: [Sample]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(samples.len)
+    for s in samples { out.push(s.wall_ns.to_f64()) }
+    out
+}
+
+priv fn unscored_comparison_row(index: u64, name: str, status: ComparisonStatus, baseline_median_s: f64, current_median_s: f64, verdict: str) -> ComparisonRow {
+    ComparisonRow {
+        index,
+        name: name.clone(),
+        status,
+        baseline_median_s,
+        current_median_s,
+        ratio: 1.0,
+        ci_lo: 1.0,
+        ci_hi: 1.0,
+        p_value: 1.0,
+        significant: false,
+        delta_pct: 0.0,
+        direction: ComparisonDirection.None,
+        regression: false,
+        verdict: verdict.clone(),
+    }
+}
+
+/// One row's comparison against its baseline, or a named reason it could not be judged.
+priv fn compare_row(index: u64, name: str, disqualified: bool, current_median_s: f64, cur_s: [f64], rows: [BaselineRow]) -> ComparisonRow {
+    let cur_med: f64 = current_median_s
+    let base_idx: Option<u64> = find_baseline_row(rows, name, index)
+    let base_row: BaselineRow = match base_idx {
+        .None => return unscored_comparison_row(index, name, ComparisonStatus.MissingBaseline, 0.0, cur_med, "no baseline row with this name or position"),
+        .Some(i) => rows[i],
+    }
+    let base_med: f64 = base_row.stats.median_s
+    if disqualified || base_row.disqualified {
+        let verdict: str = if disqualified && base_row.disqualified {
+            "baseline and current parity DIFFER: not scored"
+        } else if base_row.disqualified {
+            "baseline parity DIFFER: not scored"
+        } else {
+            "parity DIFFER: not scored"
+        }
+        return unscored_comparison_row(index, name, ComparisonStatus.Disqualified, base_med, cur_med, verdict)
+    }
+    if !valid_baseline_sample_s(cur_med) || !valid_baseline_sample_s(base_med) {
+        return unscored_comparison_row(index, name, ComparisonStatus.NoSamples, base_med, cur_med, "zero-duration run: no honest ratio")
+    }
+    let ratio: f64 = base_med / cur_med
+    let delta_pct: f64 = (cur_med / base_med - 1.0) * 100.0
+    let base_s: [f64] = base_row.samples_s.view_of()
+    let samples_valid: bool = true
+    for s in base_s {
+        if !valid_baseline_sample_s(s) {
+            samples_valid = false
+            break
+        }
+    }
+    let judged: bool = samples_valid && base_s.len >= 2u64 && cur_s.len >= 2u64
+    let (raw_lo, raw_hi): (f64, f64) = if judged {
+        median_ratio_ci95(cur_s, base_s)
+    } else {
+        (ratio, ratio)
+    }
+    // The interval always brackets the reported ratio, so no printed row can say
+    // `1.2x [0.9..1.1]` when there were too few samples to resample.
+    let lo: f64 = if raw_lo < ratio { raw_lo } else { ratio }
+    let hi: f64 = if raw_hi > ratio { raw_hi } else { ratio }
+    let w: WelchTest = if judged {
+        welch_test(base_s, cur_s)
+    } else {
+        WelchTest { t_stat: 0.0, df: 0.0, p_value: 1.0, significant: false, n_a: base_s.len, n_b: cur_s.len }
+    }
+    let direction: ComparisonDirection = compare_direction(w, delta_pct)
+    let regression: bool = direction is .Slower
+    ComparisonRow {
+        index,
+        name: name.clone(),
+        status: if judged { ComparisonStatus.Compared } else { ComparisonStatus.NoBaselineSamples },
+        baseline_median_s: base_med,
+        current_median_s: cur_med,
+        ratio,
+        ci_lo: lo,
+        ci_hi: hi,
+        p_value: w.p_value,
+        significant: w.significant,
+        delta_pct,
+        direction,
+        regression,
+        verdict: verdict_phrase(ratio, delta_pct, w),
+    }
+}
+
+/// Counts significant regressions and decides the `--fail-on-regression` gate. The threshold is
+/// "slower by more than this percent", so an improvement can never fail a gate even at `0`.
+priv fn finalize_comparison(move rows: Vec<ComparisonRow>, move path: str, threshold: Option<f64>) -> ComparisonReport {
+    let regressions: u64 = 0
+    let failed: bool = false
+    for i in 0..rows.len() {
+        let row: ComparisonRow = rows[i]
+        if row.regression {
+            regressions += 1
+            match threshold {
+                .Some(pct) => if row.delta_pct > pct { failed = true },
+                .None => (),
+            }
+        }
+    }
+    ComparisonReport {
+        baseline: path,
+        fail_on_regression_pct: threshold,
+        regressions,
+        failed,
+        rows,
+    }
+}
+
+/// One JSONL record consumed by `--ingest-jsonl <FILE>`.
+@derive(std.Json)
+pub struct IngestLine {
+    name: str = "",
+    wall_ns: Option<u64> = Option.None,
+    round: Option<u64> = Option.None,
+    seq: Option<u64> = Option.None,
+    predecessor: Option<u64> = Option.None,
+    exit_code: Option<i32> = Option.None,
+    stdout_bytes: Option<u64> = Option.None,
+    digest: Option<str> = Option.None,
+    peak_rss_bytes: Option<u64> = Option.None,
+    instructions: Option<u64> = Option.None,
+    cycles: Option<u64> = Option.None,
+    branch_misses: Option<u64> = Option.None,
+    hw_time_enabled: Option<u64> = Option.None,
+    hw_time_running: Option<u64> = Option.None,
+    bytes: Option<u64> = Option.None,
+    coded_bytes: Option<u64> = Option.None,
+}
+
+/// One grouped command series produced from `--ingest-jsonl`.
+struct IngestGroup {
+    name: str,
+    samples: Vec<Sample>,
+    first_exit: i32,
+    first_stdout_bytes: Option<u64>,
+    first_digest: Option<str>,
+    /// True iff every ingested sample in this group supplied a non-empty digest.
+    has_digest: bool,
+    internal_error: str,
+    input_bytes: Option<u64>,
+    coded_bytes: Option<u64>,
+}
+
+/// Validated, ordered result of parsing a `--ingest-jsonl` file.
+struct IngestBundle {
+    groups: Vec<IngestGroup>,
+    hw_mux_min_pct: Option<f64>,
+}
+
+fn find_group_index(groups: [IngestGroup], name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Validates and records PMU residency into `min_pct` for both live `--hw` and ingested samples.
+/// - `(.None, .None)`: rejected in `Strict` mode when `has_hw` is true; accepted otherwise.
+/// - One-sided: rejected in `Strict` mode; accepted in `Relaxed` mode with `min_pct` unchanged.
+/// - `run > en`: rejected in both modes.
+/// - `en == 0`: records `0.0%` in `min_pct`; rejected in `Strict` mode, accepted in `Relaxed`.
+/// - `en > 0`: updates `min_pct` (replacing any non-finite value) via `std.perf.mux_residency_pct`;
+///   `!std.perf.is_full_mux` rejected in `Strict` mode.
+fn update_hw_mux(
+    source: str,
+    has_hw: bool,
+    enabled: Option<u64>,
+    running: Option<u64>,
+    mux_mode: HwMuxMode,
+    mut min_pct: Option<f64>,
+) -> Result<(), str> {
+    let strict: bool = mux_mode is .Strict
+    match (enabled, running) {
+        (.None, .None) => {
+            if strict && has_hw {
+                .Err("--strict-hw-mux: $source is missing hw_time_enabled and hw_time_running")
+            } else {
+                .Ok(())
+            }
+        },
+        (.Some(_), .None) | (.None, .Some(_)) => {
+            if strict {
+                .Err("--strict-hw-mux: $source must set both hw_time_enabled and hw_time_running")
+            } else {
+                .Ok(())
+            }
+        },
+        (.Some(en), .Some(run)) => {
+            if run > en {
+                return .Err("$source: hw_time_running ($run) exceeds hw_time_enabled ($en)")
+            }
+            if en == 0u64 {
+                min_pct = .Some(0.0)
+                if strict {
+                    return .Err("--strict-hw-mux: $source has hw_time_enabled=0 (residency 0.0%)")
+                }
+                return .Ok(())
+            }
+            let pct: f64 = std.perf.mux_residency_pct(.Some(en), .Some(run)) ?? 0.0
+            match min_pct {
+                .None => min_pct = .Some(pct),
+                .Some(prev) => if !prev.is_finite() || pct < prev { min_pct = .Some(pct) },
+            }
+            if strict && !std.perf.is_full_mux(.Some(en), .Some(run)) {
+                return .Err("--strict-hw-mux: $source was multiplexed ($run / $en, residency ${fmt_f64(pct, 1)}%)")
+            }
+            .Ok(())
+        },
+    }
+}
+
+fn record_hw_mux(
+    row: IngestLine,
+    path: str,
+    line_no: u64,
+    mux_mode: HwMuxMode,
+    mut min_pct: Option<f64>,
+) -> Result<(), str> {
+    let has_hw: bool = row.instructions.is_some() || row.cycles.is_some() || row.branch_misses.is_some()
+    let src: str = "sample '${row.name}' at '$path':$line_no"
+    update_hw_mux(src, has_hw, row.hw_time_enabled, row.hw_time_running, mux_mode, mut min_pct)
+}
+
+fn ingest_row_hw(row: IngestLine) -> Option<std.perf.HwSample> {
+    if row.instructions is .None && row.cycles is .None && row.branch_misses is .None {
+        return .None
+    }
+    .Some(std.perf.HwSample {
+        instructions: row.instructions,
+        cycles: row.cycles,
+        branch_misses: row.branch_misses,
+        cache_misses: .None,
+        time_enabled: row.hw_time_enabled,
+        time_running: row.hw_time_running,
+    })
+}
+
+/// Reorders ingested command groups so `requested_names` come first (keeping unlisted groups in
+/// their input order) and remaps every sample's `predecessor` via `old_idx -> new_idx`
+/// (out-of-range or unmapped indices become `None`).
+fn reorder_ingest_groups(raw: Vec<IngestGroup>, requested_names: [str]) -> Result<Vec<IngestGroup>, str> {
+    let n: u64 = raw.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let old_to_new: Vec<Option<u64>> = Vec.filled(n, .None)
+    let out: Vec<IngestGroup> = Vec.with_capacity(n)
+    for nm in requested_names {
+        let .Some(idx) = find_group_index(raw.view_of(), nm) else {
+            return .Err("--ingest-jsonl: --name '$nm' does not match any command in the JSONL file")
+        }
+        if used[idx] {
+            return .Err("--ingest-jsonl: duplicate --name '$nm'")
+        }
+        used[idx] = true
+        old_to_new[idx] = .Some(out.len())
+        out.push(raw[idx].clone())
+    }
+    for i in 0..n {
+        if !used[i] {
+            old_to_new[i] = .Some(out.len())
+            out.push(raw[i].clone())
+        }
+    }
+    for gi in 0..out.len() {
+        for si in 0..out[gi].samples.len() {
+            if out[gi].samples[si].predecessor is .Some(old_p) {
+                out[gi].samples[si].predecessor = if old_p < old_to_new.len() { old_to_new[old_p] } else { .None }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Exclusive upper bound on ingested `wall_ns` (`2^62` ns, ~146 years), rejecting absurd values.
+const MAX_INGEST_WALL_NS: u64 = 4_611_686_018_427_387_904u64
+
+/// Parses and validates JSONL sample text (one JSON object per non-blank line).
+fn parse_ingest_jsonl(
+    text: str,
+    path: str,
+    mux_mode: HwMuxMode,
+    requested_names: [str],
+) -> Result<IngestBundle, str> {
+    let groups: Vec<IngestGroup> = []
+    let min_pct: Option<f64> = .None
+    let suite_input_bytes: Option<u64> = .None
+    let line_no: u64 = 0u64
+    let global_seq: u64 = 0u64
+    let saw_explicit_round: bool = false
+    let saw_omitted_round: bool = false
+    for raw_line in text.split("\n") {
+        line_no += 1u64
+        let trimmed: str = raw_line.trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let row: IngestLine = try { std.json.decode<IngestLine>(trimmed)? } catch {
+            std.json.Bad { .. } => return .Err("--ingest-jsonl '$path':$line_no: malformed JSON"),
+        }
+        if row.name.len() == 0u64 {
+            return .Err("--ingest-jsonl '$path':$line_no: missing or empty 'name'")
+        }
+        let .Some(wall_ns) = row.wall_ns else {
+            return .Err("--ingest-jsonl '$path':$line_no: missing 'wall_ns'")
+        }
+        if wall_ns >= MAX_INGEST_WALL_NS {
+            return .Err("--ingest-jsonl '$path':$line_no: 'wall_ns' ($wall_ns) exceeds maximum supported duration")
+        }
+        if row.bytes is .Some(b) {
+            if b == 0u64 {
+                return .Err("--ingest-jsonl '$path':$line_no: 'bytes' must be greater than 0")
+            }
+            if suite_input_bytes is .Some(sb) && sb != b {
+                return .Err("--ingest-jsonl '$path':$line_no: conflicting 'bytes' ($b != $sb)")
+            }
+            suite_input_bytes = .Some(b)
+        }
+        let norm_digest: Option<str> = match row.digest {
+            .None => .None,
+            .Some(d) => match normalize_hex_digest(d) {
+                .Some(hex) => .Some(hex),
+                .None => return .Err("--ingest-jsonl '$path':$line_no: 'digest' must be a 64-character hexadecimal string"),
+            },
+        }
+        if record_hw_mux(row, path, line_no, mux_mode, mut min_pct) is .Err(e) {
+            return .Err(e)
+        }
+        let exit_code: i32 = row.exit_code ?? 0i32
+        let hw: Option<std.perf.HwSample> = ingest_row_hw(row)
+        let g_idx: u64 = match find_group_index(groups.view_of(), row.name) {
+            .Some(idx) => idx,
+            .None => {
+                let idx: u64 = groups.len()
+                groups.push(IngestGroup {
+                    name: row.name.clone(),
+                    samples: [],
+                    first_exit: exit_code,
+                    first_stdout_bytes: row.stdout_bytes,
+                    first_digest: norm_digest.clone(),
+                    has_digest: norm_digest.is_some(),
+                    internal_error: "",
+                    input_bytes: row.bytes,
+                    coded_bytes: row.coded_bytes,
+                })
+                idx
+            },
+        }
+        if row.round.is_some() {
+            saw_explicit_round = true
+        } else {
+            saw_omitted_round = true
+        }
+        let local_idx: u64 = groups[g_idx].samples.len()
+        let sample: Sample = Sample {
+            round: row.round ?? local_idx,
+            seq: row.seq ?? global_seq,
+            wall_ns,
+            peak_rss_bytes: row.peak_rss_bytes ?? 0u64,
+            user_ns: 0u64,
+            sys_ns: 0u64,
+            minor_faults: .None,
+            major_faults: .None,
+            voluntary_csw: .None,
+            involuntary_csw: .None,
+            exit_code,
+            predecessor: row.predecessor,
+            hw,
+            hw_time_enabled: row.hw_time_enabled,
+            hw_time_running: row.hw_time_running,
+            hw_mux_status: hw_mux_status_of(row.hw_time_enabled, row.hw_time_running),
+        }
+        if local_idx > 0u64 {
+            let new_err: str = ""
+            let conflict_err: str = ""
+            let fill_bytes: bool = false
+            let fill_coded: bool = false
+            {
+                let g: IngestGroup = groups[g_idx]
+                if g.internal_error.len() == 0u64 {
+                    if exit_code != g.first_exit {
+                        new_err = "inconsistent sample exit code ${fmt_exit_code(exit_code)} != ${fmt_exit_code(g.first_exit)}"
+                    } else if g.first_digest.is_some() != norm_digest.is_some() {
+                        new_err = "inconsistent sample digest presence"
+                    } else if g.first_digest is .Some(fd) && norm_digest is .Some(nd) && fd != nd {
+                        new_err = "inconsistent sample digest $nd != $fd"
+                    } else if g.first_stdout_bytes.is_some() != row.stdout_bytes.is_some() {
+                        new_err = "inconsistent sample stdout_bytes presence"
+                    } else if g.first_stdout_bytes is .Some(fb) && row.stdout_bytes is .Some(nb) && fb != nb {
+                        new_err = "inconsistent sample stdout_bytes $nb != $fb"
+                    }
+                }
+                if g.input_bytes is .Some(prev_b) && row.bytes is .Some(cur_b) && prev_b != cur_b {
+                    conflict_err = "--ingest-jsonl '$path':$line_no: conflicting 'bytes' ($cur_b != $prev_b) for '${row.name}'"
+                } else if g.coded_bytes is .Some(prev_cb) && row.coded_bytes is .Some(cur_cb) && prev_cb != cur_cb {
+                    conflict_err = "--ingest-jsonl '$path':$line_no: conflicting 'coded_bytes' ($cur_cb != $prev_cb) for '${row.name}'"
+                }
+                fill_bytes = g.input_bytes is .None
+                fill_coded = g.coded_bytes is .None
+            }
+            if conflict_err.len() > 0u64 {
+                return .Err(conflict_err)
+            }
+            if new_err.len() > 0u64 {
+                groups[g_idx].internal_error = new_err
+            }
+            if fill_bytes && row.bytes is .Some(b) {
+                groups[g_idx].input_bytes = .Some(b)
+            }
+            if fill_coded && row.coded_bytes is .Some(cb) {
+                groups[g_idx].coded_bytes = .Some(cb)
+            }
+        }
+        if norm_digest is .None {
+            groups[g_idx].has_digest = false
+        }
+        groups[g_idx].samples.push(sample)
+        global_seq += 1u64
+    }
+    if groups.len() == 0u64 {
+        return .Err("--ingest-jsonl '$path': file contains no samples")
+    }
+    for gi in 0..groups.len() {
+        if groups[gi].samples.len() > 1u64 {
+            groups[gi].samples.sort_by(|a: Sample, b: Sample| -> std.Ordering {
+                if a.round < b.round {
+                    std.Ordering.Less
+                } else if a.round > b.round {
+                    std.Ordering.Greater
+                } else if a.seq < b.seq {
+                    std.Ordering.Less
+                } else if a.seq > b.seq {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            })
+        }
+    }
+    let ordered: Vec<IngestGroup> = match reorder_ingest_groups(groups, requested_names) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if ordered.len() >= 2u64 && saw_explicit_round && saw_omitted_round {
+        return .Err("--ingest-jsonl '$path': cannot mix rows with and without 'round' when comparing multiple commands")
+    }
+    if validate_ingest_rounds(ordered.view_of(), path) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(IngestBundle { groups: ordered, hw_mux_min_pct: min_pct })
+}
+
+/// Validates that multi-command ingested groups share identical, duplicate-free sorted `round`
+/// sequences before paired speedup analysis (preventing unrelated-index pairing or truncation).
+fn validate_ingest_rounds(groups: [IngestGroup], path: str) -> Result<(), str> {
+    if groups.len() < 2u64 {
+        return .Ok(())
+    }
+    for gi in 0..groups.len() {
+        let g: IngestGroup = groups[gi]
+        if g.samples.len() > 1u64 {
+            for k in 1..g.samples.len() {
+                if g.samples[k].round <= g.samples[k - 1u64].round {
+                    if g.samples[k].round == g.samples[k - 1u64].round {
+                        return .Err("--ingest-jsonl '$path': duplicate round ${g.samples[k].round} for command '${g.name}'")
+                    }
+                    return .Err("--ingest-jsonl '$path': unsorted round ${g.samples[k].round} after ${g.samples[k - 1u64].round} for command '${g.name}'")
+                }
+            }
+        }
+    }
+    let base: IngestGroup = groups[0]
+    let want_len: u64 = base.samples.len()
+    for gi in 1..groups.len() {
+        let g: IngestGroup = groups[gi]
+        if g.samples.len() != want_len {
+            return .Err("--ingest-jsonl '$path': command '${g.name}' has ${g.samples.len()} sample(s), expected $want_len to match baseline '${base.name}'")
+        }
+        for k in 0..want_len {
+            if g.samples[k].round != base.samples[k].round {
+                return .Err("--ingest-jsonl '$path': round mismatch for command '${g.name}' (got ${g.samples[k].round}, baseline '${base.name}' has ${base.samples[k].round})")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Reads and parses a `--ingest-jsonl <FILE>` input file from disk.
+fn load_ingest_jsonl(
+    path: str,
+    mux_mode: HwMuxMode,
+    requested_names: [str],
+) -> Result<IngestBundle, str> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .Err("--ingest-jsonl: path cannot be empty")
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("--ingest-jsonl '$path': cannot read file"),
+        std.Malformed { .. } => return .Err("--ingest-jsonl '$path': file is not valid UTF-8"),
+    }
+    parse_ingest_jsonl(text, path, mux_mode, requested_names)
+}

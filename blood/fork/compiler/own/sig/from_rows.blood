@@ -1,0 +1,173 @@
+namespace blood.own;
+
+/// Resolved borrow contract for a bodiless `trait` or `service` operation.
+/// Both the caller side (`sg_trait_op`) and the impl/layer side (`impl_op_unlisted_borrow`,
+/// `body_verify_impl_ops`) read this single helper so they cannot disagree.
+pub enum EffectiveFrom {
+    Rows { rows: Vec<blood.SigFromRow> },
+    Ambiguous { count: u32, multiple_self: bool },
+}
+
+/// Whether `rows` already states a `Result` `from` row (including `from {}`).
+pub fn op_has_result_from(rows: Vec<blood.SigFromRow>) -> bool {
+    for row in rows { if row.root is blood.SigEscaping.Result { return true } }
+    false
+}
+
+priv fn op_param_is_callable(env: blood.Sigs, row: u32, ty: blood.TyId) -> bool {
+    let r = row.to_u64()
+    if r >= env.sig_count() { return false }
+    let i = blood.Ordinal.index(ty)
+    let sig = env.sig_view(r)
+    i < sig.types.nodes.len() && sig.types.nodes[i] is blood.TyNode.Fn | blood.TyNode.Closure
+}
+
+priv fn op_param_may_lend(env: blood.Sigs, row: u32, is_trait: bool, p: blood.SigParam) -> bool {
+    if op_param_is_callable(env, row, p.ty) { return false }
+    match p.binder {
+        blood.Binder.Mut => true
+        blood.Binder.Move => sig_ty_may_borrow(env, row, is_trait, p.ty)
+        blood.Binder.View => sig_ty_may_borrow(env, row, is_trait, p.ty) || !sig_ty_by_value(env, row, is_trait, p.ty)
+    }
+}
+
+/// Effective `from` rows for bodiless operation `op` declared on signature `row`:
+/// - a written `Result` row (including `from {}`) stays verbatim;
+/// - a return type with `!holds_ref` (including bare/wrapped type params and `Self`) yields `from {}`;
+/// - a return type with `holds_ref` borrows nothing with 0 borrowable inputs, the sole input with 1,
+///   the unique non-`move` `Self` input with 2+ inputs, and is otherwise `Ambiguous`.
+pub fn effective_op_from(env: blood.Sigs, row: u32, op: blood.SigOp) -> EffectiveFrom {
+    if op_has_result_from(op.from) { return EffectiveFrom.Rows { rows: op.from.clone() } }
+    let out = op.from.clone()
+    let r = row.to_u64()
+    if r >= env.sig_count() {
+        out.push(blood.SigFromRow { root: blood.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let sig = env.sig_view(r)
+    let is_trait = sig.node is blood.SigNode.Trait
+    if !sig_ty_holds_ref(env, row, op.ret) {
+        out.push(blood.SigFromRow { root: blood.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let lends: Vec<u32> = []
+    for i in 0..op.params.len() {
+        if op_param_may_lend(env, row, is_trait, op.params[i]) { lends.push(i.to_u32()) }
+    }
+    if lends.len() == 0 {
+        out.push(blood.SigFromRow { root: blood.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    if lends.len() == 1 {
+        out.push(blood.SigFromRow { root: blood.SigEscaping.Result, origins: [blood.SigSource { selection: blood.SigSelection.Value, param: lends[0], steps: [] }] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let self_lends: Vec<u32> = []
+    if is_trait {
+        let nodes = sig.types.nodes
+        for idx in lends {
+            let p = op.params[idx.to_u64()]
+            if !(p.binder is blood.Binder.Move) && sig_ty_is_self(nodes, p.ty) { self_lends.push(idx) }
+        }
+    }
+    if self_lends.len() == 1 {
+        out.push(blood.SigFromRow { root: blood.SigEscaping.Result, origins: [blood.SigSource { selection: blood.SigSelection.Value, param: self_lends[0], steps: [] }] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    EffectiveFrom.Ambiguous { count: lends.len().to_u32(), multiple_self: self_lends.len() > 1 }
+}
+
+/// First ambiguity diagnostic across a `trait` or non-foreign `service` header's operations.
+pub fn check_header_op_from(env: blood.Sigs, row: u32) -> Option<blood.Diag> {
+    let r = row.to_u64()
+    if r >= env.sig_count() { return Option.None }
+    let sig = env.sig_view(r)
+    let ops = match sig.node {
+        blood.SigNode.Trait { ops, .. } => ops
+        blood.SigNode.Service { foreign: false, ops, .. } => ops
+        _ => return Option.None
+    }
+    for op in ops {
+        if effective_op_from(env, row, op) is EffectiveFrom.Ambiguous { count, multiple_self } {
+            let hint = if multiple_self {
+                "the operation ${op.name}'s result holds a borrow, and ${count} parameters can lend it (multiple `Self` parameters): name the one it lends (`-> T from { <parameter> }`), or return an owned value"
+            } else {
+                "the operation ${op.name}'s result holds a borrow, and ${count} parameters can lend it: name the one it lends (`-> T from { <parameter> }`), write `from {}` if it borrows nothing, or return an owned value"
+            }
+            return Option.Some(blood.Diag { site: blood.Site.Whole, code: blood.Code.TypeMismatch, args: [blood.DiagArg.Word { text: hint }] })
+        }
+    }
+    Option.None
+}
+
+/// A `from` source path, translated in the op's own type table: positions, named struct fields
+/// (through `view`/`mut`) and elements. A concrete moved source must retain references; a generic
+/// moved formal (e.g. `move v: T` in `trait Sink<T> { fn eat(x: Self, move v: T) -> T from { v } }`)
+/// retains references whenever its instantiated call argument does (or stays generic), and yields
+/// `None` at non-borrowing concrete instantiations (`T = u64`) after validating `source.steps`.
+priv fn sg_from_path(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, n: u32, row: u32, params: Vec<blood.SigParam>, args: Vec<blood.cfg.Arg>, source: blood.SigSource) -> Option<blood.ParamPath> fails { blood.Unsupported } {
+    let p = source.param.to_u64()
+    if p >= params.len() || p >= args.len() { fail sg_gap(n, blood.Feature.Region) }
+    let drop_non_ref = false
+    if params[p].binder is blood.Binder.Move {
+        let aty = sg_arg_ty(g, args[p])
+        let ai = blood.Ordinal.index(aty)
+        let may_borrow = sg_may_borrow(domains, aty) || (ai < domains.type_own.len() && domains.type_own[ai].kind_refused is Option.Some)
+        if !may_borrow {
+            let sig = env.sig_view(row.to_u64())
+            let is_trait = sig.node is blood.SigNode.Trait
+            if !sg_ty_has_param(sig.types, params[p].ty, is_trait) {
+                fail sg_gap(n, blood.Feature.Region)
+            }
+            drop_non_ref = true
+        }
+    }
+    let table = row
+    let ty: Option<blood.TyId> = Option.Some { value: params[p].ty }
+    let steps: Vec<blood.PathStep> = []
+    for step in source.steps {
+        let node = sg_sig_node(env, table, ty, 0)
+        match step {
+            blood.SigFromStep.Position { index } => {
+                ty = match node { Option.Some { value: blood.TyNode.Tuple { items } } => if index.to_u64() < items.len() { Option.Some { value: items[index.to_u64()] } } else { fail sg_gap(n, blood.Feature.Region) }, _ => Option<blood.TyId>.None }
+                steps.push(blood.PathStep.Field { index })
+            }
+            blood.SigFromStep.Element => {
+                ty = match node {
+                    Option.Some { value: blood.TyNode.Slice { elem } } | Option.Some { value: blood.TyNode.Buf { elem } } | Option.Some { value: blood.TyNode.Array { elem, .. } } => Option.Some { value: elem }
+                    _ => Option<blood.TyId>.None
+                }
+                steps.push(blood.PathStep.Element)
+            }
+            blood.SigFromStep.Field { name } => {
+                let Option.Some { value: blood.TyNode.Named { slot, .. } } = node else { fail sg_gap(n, blood.Feature.Region) }
+                let next = blood.row_from(env, table, slot) ?? fail sg_gap(n, blood.Feature.Region)
+                let next_sig = env.sig_view(next.to_u64())
+                let blood.SigNode.Struct { fields, repr, .. } = next_sig.node else { fail sg_gap(n, blood.Feature.Region) }
+                let found: Option<u64> = Option.None
+                for i: u64 in 0..fields.len() { if fields[i].name == name { found = Option.Some { value: i }; break } }
+                let index = found ?? fail sg_gap(n, blood.Feature.Region)
+                table = next
+                ty = Option.Some { value: fields[index].ty }
+                steps.push(if repr is blood.StructRepr.Union { blood.PathStep.UnionField { index: index.to_u32() } } else { blood.PathStep.Field { index: index.to_u32() } })
+            }
+            blood.SigFromStep.Rest | blood.SigFromStep.Repeat => fail sg_gap(n, blood.Feature.Region)
+        }
+    }
+    if drop_non_ref { return Option.None }
+    Option.Some { value: blood.ParamPath { input: source.param, steps } }
+}
+
+/// The node `ty` names in row `table`'s own types, seen through `view`/`mut`.
+priv fn sg_sig_node(env: blood.Sigs, table: u32, ty: Option<blood.TyId>, depth: u32) -> Option<blood.TyNode> {
+    let Option.Some { value: t } = ty else { return Option<blood.TyNode>.None }
+    if depth > 8 || table.to_u64() >= env.sig_count() { return Option<blood.TyNode>.None }
+    let sig = env.sig_view(table.to_u64())
+    let nodes = sig.types.nodes
+    let i = blood.Ordinal.index(t)
+    if i >= nodes.len() { return Option<blood.TyNode>.None }
+    match nodes[i] {
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => sg_sig_node(env, table, Option.Some { value: elem }, depth + 1)
+        _ => Option.Some { value: nodes[i].clone() }
+    }
+}

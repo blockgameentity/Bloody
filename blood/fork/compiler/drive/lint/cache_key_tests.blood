@@ -1,0 +1,677 @@
+/// Driver tests for `blood-lint.json` `cache_keys`: config loading, ordinal >= 64 `allow`,
+/// verdict-cache invalidation, scoped cross-file `CacheKeyDuplicateDomain` (including owner-file
+/// spans), transitive same-file callee summaries (including `@overflow(wrap)` merging and waivers),
+/// and width 1 vs width 4 parity.
+namespace blood.drive
+
+priv fn write_cache_key_workspace(root: str) needs { std.sys.Fs } {
+    b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \"pkg/core\", \"compiler\"] }\n")
+    b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+    b2b_put(root, "std/lib.blood", """
+namespace std
+pub struct std.Vec<T> { pub count: u64 }
+pub fn std.Vec.sort<T>(mut v: std.Vec<T>) {}
+pub fn std.slice.sort_u32(mut xs: [u32]) {}
+pub fn std.slice.sort_u64_stable(mut xs: [u64]) {}
+pub fn std.hash.blake3(data: [u8]) -> [u8; 32] { [0; 32] }
+pub service std.r#test.Asserts { fn check(site: u64, ok: bool) }
+pub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic("test_check") }
+pub fn std.rt.buf_flush() {}
+pub fn std.rt.str_clone_val(_data: u64, _len: u64, _cap: u64) -> (u64, u64, u64) { (0, 0, 0) }
+pub fn std.rt.str_free_val(_data: u64, _cap: u64) {}
+""")
+    b2b_put(root, "pkg/core/package.blood", "Package { name: \"blood_core\", src: \".\" }\n")
+    b2b_put(root, "pkg/core/identity.blood", """
+namespace blood_core
+pub struct ContentDigest { pub a: u64 }
+pub const SHARED_DOMAIN: str = "blood.shared.v1"
+pub const OWNER_ONLY_DOMAIN: str = "blood.owner_only.v1"
+pub fn digest(tag: str, bytes: [u8]) -> ContentDigest { ContentDigest { a: 1 } }
+""")
+    b2b_put(root, "compiler/package.blood", "Package { name: \"compiler\", src: \".\", deps: [Dep { name: \"blood_core\" }] }\n")
+}
+
+test "cache_keys config honors ordinal 64+ allow rules and invalidates cached verdicts" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-cache")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/sample.blood", """
+namespace sample
+pub fn raw_call(data: [u8]) -> [u8; 32] { std.hash.blake3(data) }
+""")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": false}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 11 }, "")?
+        // Seal `BranchGreen` first so the scoped lint call writes a verdict-cache entry.
+        let sealed = b2b_check(root, db, identity)
+        assert sealed.code == 0
+        let invocation = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/sample.blood"], fix: .None })
+        }
+        let off_run = b2b_lint(root, invocation, identity)
+        assert off_run.code == 0
+        assert !off_run.text.contains("cache_key_raw_blake3")
+
+        // Plant a sentinel under cache_keys=false and verify toggling cache_keys=true misses it.
+        let cached_file = lc_file(db)
+        assert cached_file != ""
+        assert lc_plant(cached_file, "planted-off\n")
+        assert b2b_lint(root, invocation, identity).text == "planted-off\n"
+
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true}\n")
+        let on_run = b2b_lint(root, invocation, identity)
+        assert on_run.code == 0
+        assert on_run.text.contains("cache_key_raw_blake3")
+
+        // Suppressing an ordinal >= 64 rule (`cache_key_raw_blake3`) via `allow` hides it and misses the cache.
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"cache_key_raw_blake3\"]}\n")
+        let allowed_run = b2b_lint(root, invocation, identity)
+        assert allowed_run.code == 0
+        assert !allowed_run.text.contains("cache_key_raw_blake3")
+
+        // Also check lint_cache_config byte encoding directly differs across cache_keys.
+        let bytes_off: Vec<u8> = []
+        let bytes_on: Vec<u8> = []
+        lint_cache_config(blood.lint.LintConfig { cache_keys: false }, mut bytes_off)
+        lint_cache_config(blood.lint.LintConfig { cache_keys: true }, mut bytes_on)
+        assert bytes_off != bytes_on
+    }
+}
+
+test "scoped duplicate-domain lint keeps owner-file spans and ignores test files" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-dup")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        // Escaped `v` (`\x76`) in an unselected file must still match the uncompressed UTF-8 prefilter.
+        b2b_put(root, "compiler/peer.blood", r#"namespace peer
+pub const PEER_DOMAIN: str = "blood.shared.\x761"
+"#)
+        b2b_put(root, "compiler/peer_tests.blood", """
+namespace peer
+pub const TEST_ONLY_DUP: str = "blood.owner_only.v1"
+""")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 12 }, "")?
+        let invocation = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["pkg/core/identity.blood"], fix: .None })
+        }
+        let owner_run = b2b_lint(root, invocation, identity)
+        assert owner_run.code == 0
+        assert !owner_run.text.contains("cache_key_domain_literal")
+        assert owner_run.text.contains("cache_key_duplicate_domain")
+        assert owner_run.text.contains("blood.shared.v1")
+        assert owner_run.text.contains("compiler/peer.blood")
+        assert owner_run.text.contains("\"file\":\"pkg/core/identity.blood\"")
+        assert !owner_run.text.contains("blood.owner_only.v1")
+
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"cache_key_duplicate_domain\"]}\n")
+        let suppressed = b2b_lint(root, invocation, identity)
+        assert suppressed.code == 0
+        assert !suppressed.text.contains("cache_key_duplicate_domain")
+    }
+}
+
+test "transitive cache-key helper lint honors waivers and matches across worker widths" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-parity")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/work.blood", """
+namespace work
+pub const DUP_DOMAIN: str = "blood.shared.v1"
+priv fn leaf_sort(mut items: std.Vec<u64>) { items.sort() }
+@inline
+priv fn mid_sort(mut items: std.Vec<u64>, n: u64) -> u64 {
+    leaf_sort(mut items)
+    n + 1
+}
+priv fn leaf_hash(raw: [u8]) -> blood_core.ContentDigest {
+    blood_core.digest("blood.work.v1", raw)
+}
+pub fn flagged_caller(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    let _ = mid_sort(mut items, 1)
+    leaf_hash(raw)
+}
+pub fn waived_caller(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    let _ = mid_sort(mut items, 1) // cache-key: order-independent: canonical set
+    leaf_hash(raw)
+}
+pub fn wrapper_caller(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    let _ = waived_caller(mut items, raw)
+    flagged_caller(mut items, raw)
+}
+@inline
+priv fn add_one(n: u64) -> u64 { n + 1 }
+@overflow(wrap)
+pub fn wrap_caller(mut items: std.Vec<u64>, raw: [u8], n: u64) -> blood_core.ContentDigest {
+    let next = add_one(n)
+    let _ = mid_sort(mut items, next + 1)
+    leaf_hash(raw)
+}
+pub fn pad00(x: u64) -> u64 { x }
+pub fn pad01(x: u64) -> u64 { x }
+pub fn pad02(x: u64) -> u64 { x }
+pub fn pad03(x: u64) -> u64 { x }
+pub fn pad04(x: u64) -> u64 { x }
+pub fn pad05(x: u64) -> u64 { x }
+pub fn pad06(x: u64) -> u64 { x }
+pub fn pad07(x: u64) -> u64 { x }
+pub fn pad08(x: u64) -> u64 { x }
+pub fn pad09(x: u64) -> u64 { x }
+pub fn pad10(x: u64) -> u64 { x }
+pub fn pad11(x: u64) -> u64 { x }
+pub fn pad12(x: u64) -> u64 { x }
+pub fn pad13(x: u64) -> u64 { x }
+pub fn pad14(x: u64) -> u64 { x }
+pub fn pad15(x: u64) -> u64 { x }
+""")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 13 }, "")?
+        let checked = b2b_check(root, db, identity)
+        assert checked.code == 0
+        let config = blood.lint.LintConfig { cache_keys: true }
+        let invocation = b2b_inv(db, .Lint { targets: [], fix: .None })
+        let owner = qvl_open(invocation)?
+        let profile = blood.drive_core.RunProfile.with_sink(.Off)
+        let std_lib = QueryStd {}
+        let .Ok(.Ready { read, .. }) = qv2_b2b_prepare_lint_scoped(invocation, root, mut std_lib, identity, move owner, [], config, mut profile)? else {
+            fail blood.drive_core.Corrupt { what: "expected Ready lint prep", at: 0 }
+        }
+        let session = read.cs
+        defer session.close()
+        let entries = read.entries.view_of()
+        let decls = read.decls.view_of()
+        let entry_at = Map.new<blood_core.DefId, u64>()
+        for index in 0..entries.len() { entry_at.insert(entries[index].id, index) }
+        let decl_at = Map.new<blood_core.DefName, u64>()
+        for index in 0..decls.len() { decl_at.insert(decls[index].name.clone(), index) }
+        let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
+
+        let names_one = Map.new<blood_core.DefId, str>()
+        let (report_one, _fixes_one, contexts_one, paths_one) = lint_k2_stream_report_with(
+            mut session, read.sites, entries, decls, read.mounted_std,
+            .None, .None, wiring, config, entry_at, decl_at, mut names_one, 1,
+        )?
+        let names_four = Map.new<blood_core.DefId, str>()
+        let (report_four, _fixes_four, contexts_four, paths_four) = lint_k2_stream_report_with(
+            mut session, read.sites, entries, decls, read.mounted_std,
+            .None, .None, wiring, config, entry_at, decl_at, mut names_four, 4,
+        )?
+        assert report_one.findings == report_four.findings
+        assert paths_one.len() == paths_four.len()
+        assert contexts_one.len() == contexts_four.len()
+        let rendered_one = blood.diag.render_lint_with_contexts(report_one, contexts_one, .Json)
+        let rendered_four = blood.diag.render_lint_with_contexts(report_four, contexts_four, .Json)
+        assert rendered_one.text == rendered_four.text
+        assert rendered_one.code == rendered_four.code
+
+        // Verify transitive sort-in-hash, waiver, @overflow(wrap) merge, and owner-file duplicate span.
+        let saw_flagged = false
+        let saw_waived = false
+        let saw_wrapper = false
+        let saw_wrap_sort = false
+        let saw_wrap_arithmetic = false
+        let saw_owner_duplicate = false
+        for finding in report_one.findings {
+            if finding.rule == .CacheKeySortInHash && finding.def_name == "work.flagged_caller" { saw_flagged = true }
+            if finding.rule == .CacheKeySortInHash && finding.def_name == "work.waived_caller" { saw_waived = true }
+            if finding.rule == .CacheKeySortInHash && finding.def_name == "work.wrapper_caller" { saw_wrapper = true }
+            if finding.rule == .CacheKeySortInHash && finding.def_name == "work.wrap_caller" { saw_wrap_sort = true }
+            if finding.rule == .CheckedArithInWrapHelper && finding.def_name == "work.wrap_caller" { saw_wrap_arithmetic = true }
+            if finding.rule == .CacheKeyDuplicateDomain && finding.def_name == "blood_core.SHARED_DOMAIN" { saw_owner_duplicate = true }
+        }
+        assert saw_flagged
+        assert !saw_waived
+        assert !saw_wrapper
+        assert saw_wrap_sort
+        assert saw_wrap_arithmetic
+        assert saw_owner_duplicate
+        assert contexts_one.contains("blood_core.SHARED_DOMAIN")
+        assert paths_one.get_cloned("blood_core.SHARED_DOMAIN") == .Some("pkg/core/identity.blood")
+    }
+}
+
+test "lint_k2_merge_cache_key_callee preserves existing wrap summary fields" {
+    let merged: Vec<blood.lint.LintCalleeSummary> = [blood.lint.LintCalleeSummary {
+        slot: 3,
+        name: "work.helper",
+        path: "compiler/work.blood",
+        overflow_wrap: false,
+        inline_marked: true,
+        checked_arith: true,
+    }]
+    lint_k2_merge_cache_key_callee(mut merged, 3, "work.helper", "compiler/work.blood", blood.lint.HelperFacts {})
+    assert merged.len() == 1
+    assert !merged[0].hashes
+    assert !merged[0].sorts
+    lint_k2_merge_cache_key_callee(mut merged, 3, "work.helper", "compiler/work.blood", blood.lint.HelperFacts { sorts: true })
+    assert merged.len() == 1
+    assert merged[0].inline_marked
+    assert merged[0].checked_arith
+    assert !merged[0].hashes
+    assert merged[0].sorts
+    lint_k2_merge_cache_key_callee(mut merged, 3, "work.helper", "compiler/work.blood", blood.lint.HelperFacts { hashes: true })
+    assert merged.len() == 1
+    assert merged[0].inline_marked
+    assert merged[0].checked_arith
+    assert merged[0].hashes
+    assert merged[0].sorts
+    lint_k2_merge_cache_key_callee(mut merged, 4, "work.other", "compiler/work.blood", blood.lint.HelperFacts { hashes: true })
+    assert merged.len() == 2
+    assert merged[1].slot == 4
+    assert !merged[1].inline_marked
+    assert !merged[1].checked_arith
+    assert merged[1].hashes
+    assert !merged[1].sorts
+}
+
+test "warm sealed scoped duplicate-domain lint finds untouched peers and empty domains" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-warm-dup")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/peer.blood", r#"namespace peer
+pub const PEER_DOMAIN: str = "blood.shared.\x761"
+"#)
+        b2b_put(root, "compiler/peer_tests.blood", """
+namespace peer
+pub const TEST_ONLY_DUP: str = "blood.owner_only.v1"
+""")
+        b2b_put(root, "compiler/empty_a.blood", """
+namespace empty_a
+pub const EMPTY_DOMAIN: str = ""
+""")
+        b2b_put(root, "compiler/empty_b.blood", """
+namespace empty_b
+pub const EMPTY_DOMAIN: str = ""
+""")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 14 }, "")?
+        // Seal before the first scoped lint so the warm path-only fast path omits untouched peers
+        // from `decl_at` and `sites.names`.
+        let sealed = b2b_check(root, db, identity)
+        assert sealed.code == 0
+
+        let owner_inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["pkg/core/identity.blood"], fix: .None })
+        }
+        let first_run = b2b_lint(root, owner_inv, identity)
+        assert first_run.code == 0
+        assert first_run.text.contains("cache_key_duplicate_domain")
+        assert first_run.text.contains("blood.shared.v1")
+        assert first_run.text.contains("compiler/peer.blood")
+        assert first_run.text.contains("\"file\":\"pkg/core/identity.blood\"")
+        assert !first_run.text.contains("blood.owner_only.v1")
+
+        // Cached replay must preserve the duplicate-domain finding and hit the stored entry.
+        let cached_file = lc_file(db)
+        assert cached_file != ""
+        let replay_run = b2b_lint(root, owner_inv, identity)
+        assert replay_run.code == first_run.code && replay_run.text == first_run.text
+        assert lc_plant(cached_file, "cached-dup-hit\n")
+        assert b2b_lint(root, owner_inv, identity).text == "cached-dup-hit\n"
+
+        // Empty domain literal in a scoped run conservatively admits peers and finds the duplicate.
+        let empty_inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/empty_a.blood"], fix: .None })
+        }
+        let empty_run = b2b_lint(root, empty_inv, identity)
+        assert empty_run.code == 0
+        assert empty_run.text.contains("cache_key_domain_literal")
+        assert empty_run.text.contains("cache_key_duplicate_domain")
+        assert empty_run.text.contains("compiler/empty_b.blood")
+
+        // Suppressing `cache_key_domain_literal` alone still reports `cache_key_duplicate_domain`.
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"cache_key_domain_literal\"]}\n")
+        let dup_only = b2b_lint(root, empty_inv, identity)
+        assert dup_only.code == 0
+        assert !dup_only.text.contains("cache_key_domain_literal")
+        assert dup_only.text.contains("cache_key_duplicate_domain")
+    }
+}
+
+test "contract-only hashing does not mask a sort-only helper when checked or unchecked" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-contract")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/contract.blood", """
+namespace contract
+priv fn sort_with_requires(mut items: std.Vec<u64>, raw: [u8])
+    requires blood_core.digest("blood.contract_pre.v1", raw).a == 1
+{
+    items.sort()
+}
+priv fn sort_with_ensures(mut items: std.Vec<u64>, raw: [u8]) -> u64
+    ensures { out => out == 0 && blood_core.digest("blood.contract_post.v1", raw).a == 1 }
+{
+    items.sort()
+    0
+}
+pub fn caller_requires(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    sort_with_requires(mut items, raw)
+    blood_core.digest("blood.caller_pre.v1", raw)
+}
+pub fn caller_ensures(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    let _ = sort_with_ensures(mut items, raw)
+    blood_core.digest("blood.caller_post.v1", raw)
+}
+priv fn leaf_sort_u32(mut items: [u32]) { items.sort_u32() }
+priv fn mid_sort_u32(mut items: [u32]) { leaf_sort_u32(mut items) }
+priv fn leaf_sort_u64_stable(mut items: [u64]) { items.sort_u64_stable() }
+pub fn caller_u32(mut items: [u32], raw: [u8]) -> blood_core.ContentDigest {
+    mid_sort_u32(mut items)
+    blood_core.digest("blood.caller_u32.v1", raw)
+}
+pub fn caller_u64_stable(mut items: [u64], raw: [u8]) -> blood_core.ContentDigest {
+    leaf_sort_u64_stable(mut items)
+    blood_core.digest("blood.caller_u64s.v1", raw)
+}
+""")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"cache_key_domain_literal\"]}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 15 }, "")?
+        let checked = b2b_check(root, db, identity)
+        assert checked.code == 0
+        let inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/contract.blood"], fix: .None })
+        }
+        let checked_run = b2b_lint(root, inv, identity)
+        assert checked_run.code == 0
+        assert checked_run.text.contains("cache_key_sort_in_hash")
+        assert checked_run.text.contains("hashing function `contract.caller_requires`")
+        assert checked_run.text.contains("hashing function `contract.caller_ensures`")
+        assert checked_run.text.contains("hashing function `contract.caller_u32`")
+        assert checked_run.text.contains("hashing function `contract.caller_u64_stable`")
+        assert !checked_run.text.contains("hashing function `contract.sort_with_requires`")
+        assert !checked_run.text.contains("hashing function `contract.sort_with_ensures`")
+
+        // Unchecked path: inspect the same stored forms with a cold, empty-roots session so neither
+        // helper nor caller has a `TypedCore`, exercising `AllUnchecked` and `def_root_call_slots`.
+        let config = blood.lint.LintConfig { cache_keys: true }
+        let _ = config.allowed.insert(.CacheKeyDomainLiteral)
+        let cold_report = ck_cold_lint_report(
+            dir, root, db, identity, config, "compiler/contract.blood",
+            ["sort_with_requires", "sort_with_ensures", "leaf_sort_u32", "mid_sort_u32", "leaf_sort_u64_stable"],
+        )?
+        let saw_req_caller = false
+        let saw_ens_caller = false
+        let saw_u32_caller = false
+        let saw_u64_stable_caller = false
+        let saw_helper = false
+        for finding in cold_report.findings {
+            if finding.rule != .CacheKeySortInHash { continue }
+            if finding.def_name == "contract.caller_requires" { saw_req_caller = true }
+            if finding.def_name == "contract.caller_ensures" { saw_ens_caller = true }
+            if finding.def_name == "contract.caller_u32" { saw_u32_caller = true }
+            if finding.def_name == "contract.caller_u64_stable" { saw_u64_stable_caller = true }
+            if finding.def_name.contains("sort_with_") { saw_helper = true }
+        }
+        assert saw_req_caller
+        assert saw_ens_caller
+        assert saw_u32_caller
+        assert saw_u64_stable_caller
+        assert !saw_helper
+    }
+}
+
+test "scoped duplicate-domain lint finds untouched peers above the byte-prefilter threshold" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-many-dom")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        let selected_src = "namespace many\n"
+        let count = DOMAIN_PREFILTER_MAX_NEEDLES + 2
+        let match_domain = "blood.many_${count - 1}.v1"
+        for index in 0..count {
+            selected_src.push("pub const D_${index}_DOMAIN: str = \"blood.many_${index}.v1\"\n")
+        }
+        b2b_put(root, "compiler/many.blood", selected_src)
+        b2b_put(root, "compiler/peer.blood", "namespace peer\npub struct Empty {}\npub const MATCH_DOMAIN: str = \"$match_domain\"\npub const OTHER_DOMAIN: str = \"blood.unrelated.v1\"\n")
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"cache_key_domain_literal\", \"unwired_export\"]}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 16 }, "")?
+        assert b2b_check(root, db, identity).code == 0
+        let inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/many.blood"], fix: .None })
+        }
+        let result = b2b_lint(root, inv, identity)
+        assert result.code == 0
+        assert result.text.contains("cache_key_duplicate_domain")
+        assert result.text.contains(match_domain)
+        assert result.text.contains("compiler/peer.blood")
+        assert !result.text.contains("blood.many_0.v1")
+        assert !result.text.contains("blood.unrelated.v1")
+    }
+}
+
+test "contract-only check helpers still satisfy AssertlessTest with cache_keys off and on" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-contract-chk")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/contract_check.blood", """
+namespace contract_check
+priv fn check_positive(value: u64) -> bool { value > 0 }
+priv fn guard_and_hash(value: u64, raw: [u8]) -> bool {
+    check_positive(value) && blood_core.digest("blood.guard.v1", raw).a == 1
+}
+priv fn plain_positive(value: u64) -> bool { value > 0 }
+priv fn via_requires(value: u64) requires check_positive(value) {}
+priv fn via_ensures(value: u64) -> u64 ensures { out => check_positive(out) } { value }
+priv fn via_transitive_and_sort(mut items: std.Vec<u64>, value: u64, raw: [u8])
+    requires guard_and_hash(value, raw)
+{
+    items.sort()
+}
+priv fn via_plain(value: u64) requires plain_positive(value) {}
+pub fn hash_caller(mut items: std.Vec<u64>, raw: [u8]) -> blood_core.ContentDigest {
+    via_transitive_and_sort(mut items, 1, raw)
+    blood_core.digest("blood.hash_caller.v1", raw)
+}
+test "requires check passes" { via_requires(1) }
+test "ensures check passes" { let _ = via_ensures(1) }
+test "transitive contract check passes" {
+    let items = std.Vec<u64> { count: 0 }
+    via_transitive_and_sort(mut items, 1, [])
+}
+test "plain contract stays assertless" { via_plain(1) }
+""")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 17 }, "")?
+        assert b2b_check(root, db, identity).code == 0
+        let inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/contract_check.blood"], fix: .None })
+        }
+
+        // `cache_keys: false` exercises `.ChecksOnly`.
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": false, \"allow\": [\"unwired_export\"]}\n")
+        let off_run = b2b_lint(root, inv, identity)
+        assert off_run.text.contains("assertless_test")
+        assert off_run.text.contains("plain contract stays assertless")
+        assert !off_run.text.contains("requires check passes")
+        assert !off_run.text.contains("ensures check passes")
+        assert !off_run.text.contains("transitive contract check passes")
+
+        // `cache_keys: true` exercises `.AllChecked`: `checks` still crosses the contract edge,
+        // while `hashes` does not mask `via_transitive_and_sort`'s sort-only body.
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": true, \"allow\": [\"unwired_export\", \"cache_key_domain_literal\"]}\n")
+        let on_run = b2b_lint(root, inv, identity)
+        assert on_run.text.contains("assertless_test")
+        assert on_run.text.contains("plain contract stays assertless")
+        assert !on_run.text.contains("requires check passes")
+        assert !on_run.text.contains("ensures check passes")
+        assert !on_run.text.contains("transitive contract check passes")
+        assert on_run.text.contains("cache_key_sort_in_hash")
+        assert on_run.text.contains("hashing function `contract_check.hash_caller`")
+        assert !on_run.text.contains("hashing function `contract_check.via_transitive_and_sort`")
+    }
+}
+
+/// Runs `lint_k2_stream_report_with` against a cold, empty-roots `QuerySession` for `target`,
+/// asserting that every `compiler` entry in `helper_labels` lacks a `TypedCore`.
+priv fn ck_cold_lint_report(
+    dir: str,
+    root: str,
+    db: str,
+    identity: blood.emit.BinaryIdentity,
+    config: blood.lint.LintConfig,
+    target: str,
+    helper_labels: [str],
+) -> blood.lint.LintReport
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.test.Asserts }
+    fails { blood.drive_core.Corrupt, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.query.QueryFault }
+{
+    let prep_inv = b2b_inv(db, .Lint { targets: [], fix: .None })
+    let prep_owner = qvl_open(prep_inv)?
+    let profile = blood.drive_core.RunProfile.with_sink(.Off)
+    let std_lib = QueryStd {}
+    let .Ok(.Ready { read, .. }) = qv2_b2b_prepare_lint_scoped(prep_inv, root, mut std_lib, identity, move prep_owner, [], config, mut profile)? else {
+        fail blood.drive_core.Corrupt { what: "expected Ready lint prep", at: 0 }
+    }
+    let prep_session = read.cs
+    prep_session.close()
+    let entries = read.entries.view_of()
+    let decls = read.decls.view_of()
+    let entry_at = Map.new<blood_core.DefId, u64>()
+    for index in 0..entries.len() { entry_at.insert(entries[index].id, index) }
+    let decl_at = Map.new<blood_core.DefName, u64>()
+    for index in 0..decls.len() { decl_at.insert(decls[index].name.clone(), index) }
+
+    let cold_owner = qvl_open(prep_inv)?
+    let cold_req = qv2_request("$dir/empty-cache", .Check { names: [] }, identity)
+    cold_req.scope = .Roots([])
+    cold_req.mode = .Cold
+    let cold_cs = blood.query.QuerySession.inspect(move cold_owner, cold_req)?
+    defer cold_cs.close()
+    let unchecked_helpers: u64 = 0
+    for entry in entries {
+        if entry.name.pkg != "compiler" { continue }
+        let matched = for label in helper_labels {
+            if entry.name.label == label { break true }
+        } else { false }
+        if matched {
+            assert lint_k2_core(mut cold_cs, entry.id)? is .None
+            unchecked_helpers += 1
+        }
+    }
+    assert unchecked_helpers == helper_labels.len()
+
+    let target_set = Set.new<str>()
+    let _ = target_set.insert(target.clone())
+    let wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
+    let cold_names = Map.new<blood_core.DefId, str>()
+    let (cold_report, _fixes, _contexts, _paths) = lint_k2_stream_report_with(
+        mut cold_cs, read.sites, entries, decls, read.mounted_std,
+        .Some(target_set), .None, wiring, config, entry_at, decl_at, mut cold_names, 1,
+    )?
+    cold_report
+}
+
+test "deferred .expect() and .check_all() helpers re-scan with ChecksUnchecked when TypedCore is absent" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "lint-ck-deferred-chk")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let db = "$dir/db"
+        write_cache_key_workspace(root)
+        b2b_put(root, "compiler/verify_stub.blood", std.text.join([
+            "namespace verify",
+            "pub struct ReachTracker {}",
+            "pub fn ReachTracker.expect(mut _rt: ReachTracker) { () }",
+            "pub fn ReachTracker.check_all(_rt: ReachTracker) -> bool { true }",
+            "",
+        ], "\n"))
+        b2b_put(root, "compiler/deferred_check.blood", std.text.join([
+            "namespace deferred_check",
+            "pub struct Checker {}",
+            "pub fn Checker.expect(_c: Checker) { () }",
+            "priv fn rt_expect(mut rt: verify.ReachTracker) { rt.expect() }",
+            "priv fn rt_check_all(rt: verify.ReachTracker) { let _ = rt.check_all(); () }",
+            "priv fn other_expect(c: Checker) { c.expect() }",
+            "priv fn plain_noop() { () }",
+            "test \"rt expect caller\" { let rt = verify.ReachTracker {}; rt_expect(mut rt) }",
+            "test \"rt check_all caller\" { let rt = verify.ReachTracker {}; rt_check_all(rt) }",
+            "test \"other expect caller\" { let c = Checker {}; other_expect(c) }",
+            "test \"plain caller\" { plain_noop() }",
+            "",
+        ], "\n"))
+        b2b_put(root, "blood-lint.json", "{\"cache_keys\": false, \"allow\": [\"unwired_export\"]}\n")
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 4, c: 2, d: 18 }, "")?
+        assert b2b_check(root, db, identity).code == 0
+
+        // Checked path (`cache_keys: false` -> `.ChecksOnly` with `TypedCore`): `verify.ReachTracker`
+        // `.expect()` and `.check_all()` stay non-checking while `Checker.expect()` counts as checking.
+        let inv = CliInvocation {
+            format: .Json,
+            ..b2b_inv(db, .Lint { targets: ["compiler/deferred_check.blood"], fix: .None })
+        }
+        let checked_run = b2b_lint(root, inv, identity)
+        assert checked_run.code == 1
+        assert checked_run.text.contains("assertless_test")
+        assert checked_run.text.contains("rt expect caller")
+        assert checked_run.text.contains("rt check_all caller")
+        assert checked_run.text.contains("plain caller")
+        assert !checked_run.text.contains("other expect caller")
+
+        // Unchecked path: inspect the same stored forms with a cold, empty-roots session so no
+        // helper has a `TypedCore`, exercising `lint_k2_helper_step`'s `.ChecksUnchecked` re-scan
+        // when `draft.open.len() != 0` (and keeping `plain_noop` assertless when `open` is empty).
+        let config = blood.lint.LintConfig { cache_keys: false }
+        let _ = config.allowed.insert(.UnwiredExport)
+        let cold_report = ck_cold_lint_report(
+            dir, root, db, identity, config, "compiler/deferred_check.blood",
+            ["rt_expect", "rt_check_all", "other_expect", "plain_noop"],
+        )?
+        let saw_rt_expect = false
+        let saw_rt_check_all = false
+        let saw_other_expect = false
+        let saw_plain = false
+        for finding in cold_report.findings {
+            if finding.rule != .AssertlessTest { continue }
+            if finding.def_name.contains("rt expect caller") { saw_rt_expect = true }
+            if finding.def_name.contains("rt check_all caller") { saw_rt_check_all = true }
+            if finding.def_name.contains("other expect caller") { saw_other_expect = true }
+            if finding.def_name.contains("plain caller") { saw_plain = true }
+        }
+        assert !saw_rt_expect
+        assert !saw_rt_check_all
+        assert !saw_other_expect
+        assert saw_plain
+    }
+}

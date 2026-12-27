@@ -1,0 +1,345 @@
+namespace blood.check;
+
+/// Why a foreign call's C signature cannot be built: the op or a type is missing from what the
+/// body declares (`Declaration`), or `foreign_signature` refuses the op (`Refused`).
+@derive(Copy)
+pub enum ForeignCallGap { Declaration, Refused }
+
+priv fn foreign_callbacks(sigs: blood.Sigs, row: u32, svc_op: blood.SigOp, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, target_dst: blood.cfg.TempId, f: ForeignSig, arg_count: u64) -> Option<Vec<compiler.CCallback>> {
+    let n_cb = f.callbacks.len()
+    if n_cb == 0 { return .Some([]) }
+    if row.to_u64() >= sigs.sig_count() || arg_count + n_cb < f.params.len() { return .None }
+    let extra = arg_count + n_cb - f.params.len()
+    let target: Option<u32> = if n_cb == 1 && !env.call_refs.is_empty() && g.ops.rows.len() > 0 {
+        let keys = env.call_refs.keys_view()
+        let vals = env.call_refs.values_view()
+        let best_op: u64 = g.ops.rows.len()
+        let found: Option<u32> = Option.None
+        for i in 0..keys.len {
+            let oi = blood.Ordinal.index(keys[i])
+            if oi < best_op && g.ops.rows[oi] is blood.cfg.Op.Call { dst } && dst == target_dst {
+                best_op = oi
+                found = Option.Some(vals[i])
+            }
+        }
+        found
+    } else { Option.None }
+    let out: Vec<compiler.CCallback> = Vec.with_capacity(n_cb)
+    let svc_sig = sigs.sig_view(row.to_u64())
+    let svc_types = svc_sig.types
+    for ci in 0..n_cb {
+        let fcb = f.callbacks[ci]
+        let cb_params: Vec<compiler.CParam> = Vec.with_capacity(fcb.params.len())
+        let need_cb_fn = fcb.ret is ForeignRet.Record || (for fp in fcb.params { if fp is ForeignParam.Record { break true } } else { false })
+        // A record C passes or takes back by value is laid out from the foreign op's own
+        // declared callback signature, never from post-lift `Op.Call.args[pi]`.
+        let cb_node: Option<u64> = if need_cb_fn { foreign_cb_sig_node(svc_types, svc_op, f, ci) } else { .None }
+        let ok = for j in 0..fcb.params.len() {
+            match fcb.params[j] {
+                ForeignParam.C { param } => cb_params.push(param)
+                ForeignParam.Record => {
+                    let .Some(pty) = foreign_cb_param_ty(svc_types, cb_node, j) else { break false }
+                    let .Some(def) = foreign_cb_record_def(sigs, row, env, g, pty) else { break false }
+                    cb_params.push(compiler.CParam.StructVal { def })
+                }
+            }
+        } else { true }
+        if !ok { return .None }
+        let cb_ret: compiler.CRet = match fcb.ret {
+            ForeignRet.C { ret } => ret
+            ForeignRet.Record => {
+                let .Some(rt) = foreign_cb_ret_ty(svc_types, cb_node) else { return .None }
+                let .Some(def) = foreign_cb_record_def(sigs, row, env, g, rt) else { return .None }
+                compiler.CRet.StructVal { def }
+            }
+        }
+        // Pre-lower multi-callback calls pass one argument per declared parameter (each callback
+        // occupies its own slot), so splitting `1` per callback keeps intervening records aligned
+        // and lets `lower_closures` bind each callback independently.
+        let captures: u64 = if n_cb > 1 && arg_count == f.params.len() { 1 } else if ci == 0 { extra } else { 0 }
+        out.push(compiler.CCallback { params: cb_params, ret: cb_ret, target: if ci == 0 { target } else { Option.None }, captures, ctx_param: fcb.ctx_param })
+    }
+    .Some(out)
+}
+
+/// The callback ordinal parameter `p` declares, for both `CParam.Callback` and `CParam.Block`.
+priv fn foreign_cb_param_index(p: ForeignParam) -> Option<u64> {
+    match p {
+        ForeignParam.C { param } => match param {
+            compiler.CParam.Callback { index } | compiler.CParam.Block { index, .. } => .Some(index.to_u64())
+            _ => .None
+        }
+        ForeignParam.Record => .None
+    }
+}
+
+/// The callable node index of callback ordinal `ci` on foreign op `op`, read from the
+/// service's own signature rather than post-lift `Op.Call.args`.
+priv fn foreign_cb_sig_node(types: blood.Types, op: blood.SigOp, f: ForeignSig, ci: u64) -> Option<u64> {
+    let pi: Option<u64> = for p in 0..f.params.len() {
+        if foreign_cb_param_index(f.params[p]) is .Some(value) && value == ci {
+            break Option.Some(p)
+        }
+    } else { Option<u64>.None }
+    let .Some(p_idx) = pi else { return .None }
+    if p_idx >= op.params.len() { return .None }
+    let ty = op.params[p_idx].ty
+    if foreign_cb_node(types, ty) is .Some(ni) { return .Some(ni) }
+    // A `CParam.Block` may wrap its callable signature (`BlockView<F>`, `OnceBlock<F>`, `ObjcBlock<F>`).
+    if f.params[p_idx] is ForeignParam.C { param: compiler.CParam.Block { .. } } {
+        let idx = blood.Ordinal.index(ty)
+        if idx < types.nodes.len() && types.nodes[idx] is blood.TyNode.Named { args, .. } && args.len() == 1 {
+            return foreign_cb_node(types, args[0])
+        }
+    }
+    .None
+}
+
+priv fn foreign_cb_param_ty(types: blood.Types, cb_node: Option<u64>, j: u64) -> Option<blood.TyId> {
+    let .Some(ni) = cb_node else { return .None }
+    if ni >= types.nodes.len() { return .None }
+    match types.nodes[ni] {
+        blood.TyNode.Fn { params, .. } | blood.TyNode.Closure { params, .. } => if j < params.len() { .Some(params[j].ty) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn foreign_cb_ret_ty(types: blood.Types, cb_node: Option<u64>) -> Option<blood.TyId> {
+    let .Some(ni) = cb_node else { return .None }
+    if ni >= types.nodes.len() { return .None }
+    match types.nodes[ni] {
+        blood.TyNode.Fn { ret, .. } | blood.TyNode.Closure { ret, .. } => .Some(ret)
+        _ => .None
+    }
+}
+
+/// The target nominal row (and optionally accumulated slot hops in `hops`) for a zero-arg record
+/// type `ty` in `sigs` at `row`, unwrapping any `SigNode.Refined` aliases (matching
+/// `c_abi_named` / `c_abi_ret`).
+priv fn foreign_record_row(sigs: blood.Sigs, row: u32, ty: blood.TyId, mut hops: Vec<u16>, collect_hops: bool) -> Option<u32> {
+    let cur_row = row
+    let cur_ty = ty
+    let depth: u32 = 0
+    while depth <= FOREIGN_DEPTH {
+        if cur_row.to_u64() >= sigs.sig_count() { return .None }
+        let cur_sig = sigs.sig_view(cur_row.to_u64())
+        let types = cur_sig.types
+        let idx = blood.Ordinal.index(cur_ty)
+        if idx >= types.nodes.len() { return .None }
+        let blood.TyNode.Named { slot, args } = types.nodes[idx] else { return .None }
+        if args.len() != 0 { return .None }
+        let target = c_abi_row(sigs, cur_row, slot) ?? return .None
+        if target.to_u64() >= sigs.sig_count() { return .None }
+        if collect_hops { hops.append_copy(slot.slots) }
+        let tsig = sigs.sig_view(target.to_u64())
+        if tsig.generics.len() != 0 { return .None }
+        match tsig.node {
+            blood.SigNode.Refined { base } => {
+                depth = foreign_deeper(depth) ?? return .None
+                cur_row = target
+                cur_ty = base
+            }
+            blood.SigNode.Struct | blood.SigNode.Enum => return .Some(target)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Whether `a` and `b` name the same signature row or the same non-zero definition digest.
+priv fn foreign_same_row(sigs: blood.Sigs, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= sigs.defs.len() || bu >= sigs.defs.len() { return false }
+    let da = sigs.defs[au]
+    !da.eq(blood.zero_hash()) && da.eq(sigs.defs[bu])
+}
+
+/// The unit's record (struct or tagged enum) layout id for zero-arg nominal `rec_row`, read from
+/// `env.unit_refs` when populated (by `plan_start`), or from `g.types` / `env.types` in direct
+/// `WriteEnv` tests without `unit_refs`.
+priv fn foreign_record_def(sigs: blood.Sigs, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, rec_row: u32) -> Option<u32> {
+    if env.unit_refs.len() > 0 {
+        for i in 0..env.unit_refs.len() {
+            if env.unit_refs[i] is blood.UnitRef.Slot { slot, type_args, evidence } && type_args.len() == 0 && evidence.len() == 0 {
+                if i < env.module.refs.len() && env.module.refs[i] is compiler.BirRef.Layout {
+                    if blood.row_at(sigs, slot) is .Some(r) && foreign_same_row(sigs, r, rec_row) {
+                        return .Some(i.to_u32())
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    for ti in 0..g.types.nodes.len() {
+        if ti >= env.types.len() { break }
+        if g.types.nodes[ti] is blood.TyNode.Named { slot, args } && args.len() == 0 {
+            if blood.row_at(sigs, slot) is .Some(r) && foreign_same_row(sigs, r, rec_row) {
+                let bt = env.types[ti].to_u64()
+                if bt < env.module.types.len() {
+                    match env.module.types[bt] {
+                        compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => return .Some(def)
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The unit's layout id for a callback's by-value record type `ty` declared on service `row`.
+priv fn foreign_cb_record_def(sigs: blood.Sigs, row: u32, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, ty: blood.TyId) -> Option<u32> {
+    let empty: Vec<u16> = []
+    let .Some(rec_row) = foreign_record_row(sigs, row, ty, mut empty, false) else { return .None }
+    foreign_record_def(sigs, env, g, rec_row)
+}
+
+/// Every zero-arg by-value record (`CParam.StructVal` / `CRet.StructVal`) named inside a callback
+/// of foreign op `(slot, op_idx)`, as a `SlotPath` rooted at the caller's `sigs`.
+/// `plan_translate_types` interns these before `plan_lay_out` so lifted or bare callbacks whose
+/// records never appear in the caller's own `Cfg.types` still have layouts in the unit.
+pub fn foreign_cb_record_paths(sigs: blood.Sigs, slot: u16, op_idx: u32) -> Vec<blood.SlotPath> {
+    let out: Vec<blood.SlotPath> = []
+    if slot.to_u64() >= sigs.slot.len() { return out }
+    let row = sigs.slot[slot.to_u64()]
+    if row.to_u64() >= sigs.sig_count() { return out }
+    let svc_sig = sigs.sig_view(row.to_u64())
+    let blood.SigNode.Service { ops, foreign: true } = svc_sig.node else { return out }
+    if op_idx.to_u64() >= ops.len() { return out }
+    let svc_op = ops[op_idx.to_u64()]
+    let f_opt: Option<ForeignSig> = try { Option.Some(foreign_signature(sigs, row, svc_op)?) } catch { ForeignRefused {} => Option.None }
+    let .Some(f) = f_opt else { return out }
+    if f.callbacks.len() == 0 { return out }
+    for ci in 0..f.callbacks.len() {
+        let fcb = f.callbacks[ci]
+        let need_cb_fn = fcb.ret is ForeignRet.Record || (for fp in fcb.params { if fp is ForeignParam.Record { break true } } else { false })
+        if !need_cb_fn { continue }
+        let cb_node = foreign_cb_sig_node(svc_sig.types, svc_op, f, ci)
+        if cb_node is .None { continue }
+        for j in 0..fcb.params.len() {
+            if fcb.params[j] is ForeignParam.Record {
+                if foreign_cb_param_ty(svc_sig.types, cb_node, j) is .Some(pty) {
+                    let hops: Vec<u16> = Vec.with_capacity(2)
+                    hops.push(slot)
+                    if foreign_record_row(sigs, row, pty, mut hops, true) is Option.Some {
+                        out.push(blood.SlotPath { slots: move hops })
+                    }
+                }
+            }
+        }
+        if fcb.ret is ForeignRet.Record {
+            if foreign_cb_ret_ty(svc_sig.types, cb_node) is .Some(rt) {
+                let hops: Vec<u16> = Vec.with_capacity(2)
+                hops.push(slot)
+                if foreign_record_row(sigs, row, rt, mut hops, true) is Option.Some {
+                    out.push(blood.SlotPath { slots: move hops })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `compiler.CSignature` a foreign service op call lowers to, or `None` when `op` is no such
+/// call or carries a shape no `CCall` takes. `sigs` is the body's env; `env` maps its types to BIR.
+pub fn foreign_call_sig(sigs: blood.Sigs, env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, op: blood.cfg.Op) -> Option<compiler.CSignature> fails { ForeignCallGap } {
+    let blood.cfg.Op.Call { dst, callee: blood.Callee.Op { slot, op: op_idx }, args, type_args, evidence } = op else { return .None }
+    if type_args.len() != 0 || evidence.len() != 0 || slot.to_u64() >= sigs.slot.len() { return .None }
+    let row = sigs.slot[slot.to_u64()]
+    if row.to_u64() >= sigs.sig_count() { return .None }
+    let sig = sigs.sig_view(row.to_u64())
+    let blood.SigNode.Service { ops, foreign: true } = sig.node else { return .None }
+    if op_idx.to_u64() >= ops.len() { fail ForeignCallGap.Declaration }
+    let svc_op = ops[op_idx.to_u64()]
+    let f = try { foreign_signature(sigs, row, svc_op)? } catch { ForeignRefused {} => fail ForeignCallGap.Refused }
+    let .Some(callbacks) = foreign_callbacks(sigs, row, svc_op, env, g, dst, f, args.len()) else { return .None }
+    let cparams: Vec<compiler.CParam> = Vec.with_capacity(f.params.len())
+    let k: u64 = 0
+    let ok = for i in 0..f.params.len() {
+        match f.params[i] {
+            ForeignParam.C { param } => {
+                cparams.push(param)
+                k = k + match param { compiler.CParam.Callback { index } | compiler.CParam.Block { index, .. } => callbacks[index.to_u64()].captures, _ => 1 }
+            }
+            ForeignParam.Record => {
+                if k >= args.len() { break false }
+                let aty = match args[k] {
+                    blood.cfg.Arg.Temp { temp } => foreign_bir_type(env, g.temp_ty(temp))?
+                    blood.cfg.Arg.Site { site } => foreign_bir_type(env, g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].ty)?
+                }
+                match env.module.types[aty.to_u64()] {
+                    compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => { cparams.push(compiler.CParam.StructVal { def }); k = k + 1 }
+                    _ => break false
+                }
+            }
+        }
+    } else { k == args.len() }
+    if !ok { return .None }
+    let cret_opt: Option<compiler.CRet> = match f.ret {
+        ForeignRet.C { ret } => .Some(ret)
+        ForeignRet.Record => match env.module.types[foreign_bir_type(env, g.temp_ty(dst))?.to_u64()] {
+            compiler.BirTypeNode.Struct { def } | compiler.BirTypeNode.Enum { def } => .Some(compiler.CRet.StructVal { def })
+            _ => .None
+        }
+    }
+    match cret_opt {
+        .Some(cret) => {
+            let symbol = std.mem.take(mut f.symbol)
+            let ctx_params: Vec<u8> = match f.ctx_param { Option.Some(i) => [i], Option.None => [] }
+            .Some(compiler.CSignature { symbol, kind: f.kind, params: cparams, ret: cret, errno: f.errno, variadic_from: f.variadic_from, callbacks, target_mask: f.target_mask, ctx_params })
+        }
+        .None => .None
+    }
+}
+
+/// The unit's BIR type id for body type `ty`.
+priv fn foreign_bir_type(env: blood.cfg.WriteEnv, ty: blood.TyId) -> u32 fails { ForeignCallGap } {
+    let i = blood.Ordinal.index(ty)
+    if i >= env.types.len() || env.types[i].to_u64() >= env.module.types.len() { fail ForeignCallGap.Declaration }
+    env.types[i]
+}
+
+/// The parameter pairs `(i, j)` of a foreign call that must reach disjoint storage under LLVM
+/// `ptr noalias`: `i` crosses as a `noalias` pointer and `j` as any other pointer into the
+/// caller's memory, so C may write through `i` what it reads through `j`.
+pub fn foreign_noalias_pairs(sig: ForeignSig) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..sig.params.len() {
+        if !foreign_param_noalias(sig.params[i]) { continue }
+        for j in 0..sig.params.len() {
+            if j != i && foreign_param_ptr(sig.params[j]) { out.push((i.to_u32(), j.to_u32())) }
+        }
+    }
+    out
+}
+
+/// Whether a C parameter crosses with LLVM `ptr noalias` (writable slice, out-sink, or pointer).
+pub fn foreign_param_noalias(p: ForeignParam) -> bool {
+    match p {
+        ForeignParam.C { param } => match param {
+            compiler.CParam.Slice { writable } => writable
+            compiler.CParam.SlicePtr { writable, .. } => writable
+            compiler.CParam.StructPtr { writable, .. } => writable
+            compiler.CParam.ScalarPtr { .. } | compiler.CParam.TargetIntPtr { .. } => true
+            compiler.CParam.HandlePtr { .. } => true
+            _ => false
+        }
+        ForeignParam.Record => false
+    }
+}
+
+/// Whether a C parameter passes a pointer into caller-owned memory (writable or read-only).
+pub fn foreign_param_ptr(p: ForeignParam) -> bool {
+    match p {
+        ForeignParam.C { param } => match param {
+            compiler.CParam.Slice { .. } | compiler.CParam.SlicePtr { .. } | compiler.CParam.StructPtr { .. }
+            | compiler.CParam.ScalarPtr { .. } | compiler.CParam.TargetIntPtr { .. } | compiler.CParam.HandlePtr { .. }
+            | compiler.CParam.IoVecs | compiler.CParam.CStr => true
+            _ => false
+        }
+        ForeignParam.Record => false
+    }
+}
+

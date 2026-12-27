@@ -1,0 +1,725 @@
+namespace md
+
+/// What a matched delimiter pair wraps.
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Em
+    Strong
+    Del
+}
+
+/// Output mode shared by plain-text and inline-token helpers across HTML and ANSI renderers.
+@derive(Copy)
+priv enum RenderMode {
+    Html
+    Xhtml
+    Ansi
+}
+
+/// No link/entry inside compact dense `u64` arrays and intrusive tag lists.
+priv const INL_NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Whether an inline line break is soft (`\n`) or hard (`<br>\n`).
+@derive(Copy, Eq, Show)
+pub enum BreakKind {
+    Soft
+    Hard
+}
+
+/// One parsed inline event emitted by `Inlines.parse`.
+///
+/// Borrowed byte slices are valid only for the duration of the callback. `Text` is already
+/// entity- and escape-decoded, and `Code` has line feeds folded to spaces with a matching pair
+/// of outer spaces stripped per CommonMark; raw NUL bytes are left to the caller's renderer.
+/// `Open`/`Close`, `Link`/`EndLink`, and `Image`/`EndImage` are always emitted in balanced pairs.
+/// On `Autolink`, `safe` matches the HTML renderer's URL policy: always `true` for `Email` and
+/// `Www` (where callers prepend `mailto:` or `http://`), and checked via the safe-scheme
+/// allowlist for `Uri` and `Address`. Angle-bracket `Uri` autolinks have character references
+/// decoded without backslash unescaping; bare GFM `Uri` and `Www` autolinks are kept verbatim,
+/// while bare GFM `Email` and `Address` autolinks are matched on decoded text.
+@derive(Copy)
+pub enum Inline {
+    Text { text: [u8] }
+    Code { text: [u8] }
+    Html { text: [u8] }
+    Autolink { kind: AutoKind, text: [u8], safe: bool }
+    Open { tag: Tag }
+    Close { tag: Tag }
+    Link { dest: [u8], title: Option<[u8]>, safe: bool }
+    EndLink
+    Image { dest: [u8], title: Option<[u8]>, safe: bool }
+    EndImage
+    Break { kind: BreakKind }
+}
+
+/// Zero-allocation inline token shared by HTML and ANSI renderers.
+/// Keeping the source/autolink kind in the enum tag fits every variant in 24 bytes (instead of 32).
+@derive(Copy)
+priv enum Tok {
+    TextSrc { st: u64, en: u64 }
+    TextPool { st: u64, en: u64 }
+    Code { st: u64, en: u64 }
+    Html { st: u64, en: u64 }
+    AutoUri { st: u64, en: u64 }
+    AutoUriPool { st: u64, en: u64 }
+    AutoEmail { st: u64, en: u64 }
+    AutoEmailPool { st: u64, en: u64 }
+    AutoAddr { st: u64, en: u64 }
+    AutoAddrPool { st: u64, en: u64 }
+    AutoWww { st: u64, en: u64 }
+    Open { slot: u64 }
+    Close { slot: u64 }
+    Break { kind: BreakKind }
+    Delim { slot: u64 }
+}
+
+@inline(always)
+priv fn tok_autolink(span: AutoHit) -> Tok {
+    let en = auto_end(span)
+    if auto_kind(span) is .Uri { .AutoUri { st: span.st, en } }
+    else { .AutoWww { st: span.st, en } }
+}
+
+/// Decodes CommonMark §2.5 character references (without backslash unescaping) in `raw` into
+/// `pool`, starting at `first`. Returns `.None` when no valid reference occurs so callers keep
+/// the source span.
+@cold
+priv fn decode_angle_uri(raw: [u8], first: u64, mut pool: Out) -> Option<Span> {
+    let n = raw.len()
+    let start: Option<u64> = .None
+    let seg = 0
+    let amp = first
+    while amp < n {
+        let (next, packed) = entity_lookup(raw, amp)
+        if next != 0 {
+            if start is .None { start = .Some(out_len(pool)) }
+            if amp > seg { out_bytes(mut pool, raw[seg..amp]) }
+            entity_push(mut pool, packed)
+            seg = next
+            amp = std.bytes.find_byte(raw, next, n, '&')
+        } else {
+            amp = std.bytes.find_byte(raw, amp + 1, n, '&')
+        }
+    }
+    let .Some(s0) = start else { return .None }
+    if seg < n { out_bytes(mut pool, raw[seg..n]) }
+    .Some(Span { start: s0, end: out_len(pool) })
+}
+
+/// Builds a token for a `<...>` autolink. Only `Uri` autolinks can contain `;` (so only they
+/// can hold character references); spans without a valid reference stay zero-copy.
+@inline(always)
+priv fn angle_autolink_token(sb: [u8], span: AutoHit, mut pool: Out) -> Tok {
+    let en = auto_end(span)
+    if auto_kind(span) is .Uri {
+        let amp = std.bytes.find_byte(sb, span.st, en, '&')
+        if amp < en && decode_angle_uri(sb[span.st..en], amp - span.st, mut pool) is .Some(sp) {
+            return .AutoUriPool { st: sp.start, en: sp.end }
+        }
+        return .AutoUri { st: span.st, en }
+    }
+    .AutoEmail { st: span.st, en }
+}
+
+/// Intrusive linked-list node for opening/closing tags collected on a delimiter run.
+@derive(Copy)
+priv struct TagNode {
+    priv tag: Tag
+    priv next: u64
+}
+
+/// Flat `copy` delimiter entry stored in `InlScratch.delims` with zero per-delimiter `Vec`s.
+@derive(Copy)
+priv struct Delim {
+    priv ch: u8
+    priv can_open: bool
+    priv can_close: bool
+    priv orig_len: u64
+    priv literal: u64
+    priv opens_head: u64
+    priv closes_head: u64
+    priv closes_tail: u64
+}
+
+/// Pending accumulated plain text before flushing to `Tok.Text`.
+@derive(Copy)
+priv enum TextRun {
+    Empty
+    Src { st: u64, en: u64 }
+    Pool { st: u64, en: u64 }
+}
+
+/// Three-phase lazy acceleration table for adversarial inputs: direct linear scan until the
+/// first miss trips the guard, then one O(N) table build reused thereafter.
+priv enum LazyVec {
+    Direct
+    Tripped
+    Built { table: Vec<u64> }
+}
+
+@derive(Copy)
+priv enum BracketKind {
+    Link
+    Image
+}
+
+@derive(Copy)
+priv struct Bracket {
+    priv at: u64
+    priv token: u64
+    priv first: u64
+    priv kind: BracketKind
+    priv prior_link: u64
+}
+
+/// Source bytes for a plain inline link, decoded bytes in this paragraph,
+/// or the shared document book for a reference. Destination and optional
+/// title always live together. An explicit empty title is not an absent one.
+@derive(Copy)
+priv enum Origin {
+    Source
+    Paragraph
+    Document
+}
+
+@derive(Copy)
+priv struct Target {
+    priv origin: Origin
+    priv dest: Span
+    priv title: Option<Span>
+    priv safe: bool
+    priv url_safe: bool = false
+}
+
+@derive(Copy)
+priv struct Link {
+    priv kind: BracketKind
+    priv target: Target
+}
+
+@inline
+priv fn target_bytes(s: [u8], sc: InlScratch, origin: Origin) -> [u8] {
+    match origin {
+        .Source => s,
+        .Paragraph => sc.pool.view_of(),
+        .Document => sc.refs.bytes.view_of(),
+    }
+}
+
+@inline
+priv fn link_dest(s: [u8], sc: InlScratch, t: Target) -> [u8] {
+    let bytes = target_bytes(s, sc, t.origin)
+    bytes[t.dest.start..t.dest.end]
+}
+
+/// Reusable inline scratch arenas shared across an entire document render.
+priv struct InlScratch {
+    priv flavor: Flavor
+    priv refs: RefBook
+    priv brackets: Vec<Bracket>
+    priv links: Vec<Link>
+    priv toks: Vec<Tok>
+    priv delims: Vec<Delim>
+    priv tags: Vec<TagNode>
+    priv dstack: DStack
+    priv html_tags: TagWriter
+    priv pool: Out
+}
+
+priv fn inl_scratch_new() -> InlScratch {
+    InlScratch {
+        flavor: .Document, refs: ref_book_new(), brackets: [], links: [],
+        toks: [],
+        delims: [],
+        tags: [],
+        dstack: dstack_new(),
+        html_tags: TagWriter { mode: .Html, parents: [] },
+        pool: Out.new(0),
+    }
+}
+
+/// The angle scanner stops at another '<', so a run of unmatched openers
+/// cannot repeatedly search the entire paragraph for a closing '>'.
+@inline
+priv fn angle_at(s: [u8], at: u64, flavor: Flavor) -> AutoHit {
+    let st = at + 1
+    let en = std.bytes.find_byte2(s, st, s.len, '<', '>')
+    if en == s.len || s[en] != '>' { return AUTO_NONE }
+    let u = s[st..en]
+    let .Some(kind) = angle_link(u) else { return AUTO_NONE }
+    if flavor is .Document && kind is .Uri {
+        if (u.len == 8 && inl_ci_prefix_b(u, "https://")) ||
+            (u.len == 7 && (inl_ci_prefix_b(u, "http://") || inl_ci_prefix_b(u, "mailto:"))) {
+            return AUTO_NONE
+        }
+    }
+    auto_pack(kind, st, en)
+}
+
+/// One lexical pass. Code, HTML and angle autolinks consume their whole spans
+/// before brackets get a chance to close. A second pass over tokens, not
+/// source bytes, resolves emphasis in each successful link's scope.
+@inline(always)
+priv fn has_raw_email(flavor: Flavor, bytes: [u8]) -> bool {
+    flavor is .Gfm && auto_is_some(find_email_from(bytes, 0u64))
+}
+
+@overflow(wrap)
+priv fn inl_parse_into(sb: [u8], mut sc: InlScratch) -> bool {
+    let bare: AutoHit = if sc.flavor is .Gfm { bare_next(sb, 0) } else { AUTO_NONE }
+    let first_hit = inl_special_at_b(sb, 0, auto_start(bare, sb.len))
+    if first_hit == sb.len && !has_raw_email(sc.flavor, sb) { return false }
+    inl_parse_rest(sb, 0, first_hit, bare, mut sc)
+    true
+}
+
+/// Keep the complete source: delimiter flanking at the start of the
+/// remaining text still depends on the byte before it.
+@inline(always)
+priv fn inl_parse_rest_probe(sb: [u8], from: u64, first_hit: u64, probe: u64, mut sc: InlScratch) { inl_parse_rest_ex(sb, from, first_hit, AUTO_NONE, probe, mut sc) }
+
+@inline(always)
+priv fn inl_parse_rest(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, mut sc: InlScratch) { inl_parse_rest_ex(sb, from, first_hit, initial, INL_NONE, mut sc) }
+
+@overflow(wrap)
+priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, init_probe: u64, mut sc: InlScratch) {
+    let slen = sb.len
+    let bare = initial
+    let probe: u64 = init_probe
+    let probe_from: u64 = from
+    let stop: u64 = if probe < slen { auto_probe_min_start(sb, from, probe) } else { auto_start(bare, slen) }
+    sc.toks.clear(); sc.delims.clear(); sc.tags.clear(); sc.pool.clear()
+    sc.brackets.clear(); sc.links.clear()
+    if slen >= 64u64 { sc.toks.reserve(std.num.min<u64>(slen >> 3u64, 64u64)) }
+    let ticks = LazyVec.Direct
+    let raw = RawScan {}
+    let last_link: u64 = 0; let paren: u64 = 0; let mbase: u64 = 0u64; let mmask: u64 = 0u64
+    let tr = TextRun.Empty
+    if first_hit > from { tr_push_src(mut tr, mut sc.pool, sb, from, first_hit) }
+    let i = first_hit
+    while i < slen {
+        if stop < i {
+            if probe < slen && probe >= i { probe_from = i; stop = auto_probe_min_start(sb, i, probe) }
+            else { probe = INL_NONE; bare = bare_next(sb, i); stop = auto_start(bare, slen) }
+        }
+        let hit = if i == first_hit { i } else { inl_next_special(sb, i, stop, mut mbase, mut mmask) }
+        if hit > i { tr_push_src(mut tr, mut sc.pool, sb, i, hit); i = hit }
+        if i >= slen { break }
+        if i == stop && probe < slen { bare = bare_next_from(sb, probe_from, probe); probe = INL_NONE; stop = auto_start(bare, slen); if i != stop { continue } }
+        if i == stop && auto_is_some(bare) {
+            // A bare URL inside a label cannot swallow the closing ']' or
+            // its destination. Continue normal inline parsing of that label.
+            if sc.brackets.len() > 0 {
+                bare = bare_next(sb, auto_end(bare))
+                stop = auto_start(bare, slen)
+                continue
+            }
+            let span = bare_finish(sb, bare)
+            tr_flush(mut tr, mut sc.toks)
+            sc.toks.push(tok_autolink(span))
+            i = auto_end(span)
+            continue
+        }
+        let b: u8 = sb[i]
+        if b == '\\' {
+            if i + 1u64 >= slen {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64); i = i + 1u64
+            } else {
+                let nb: u8 = sb[i + 1u64]
+                if nb == 10u8 {
+                    tr_flush(mut tr, mut sc.toks); sc.toks.push(Tok.Break { kind: BreakKind.Hard }); i = i + 2u64
+                } else if inl_punct(nb) {
+                    tr_push_byte(mut tr, mut sc.pool, sb, nb); i = i + 2u64
+                } else {
+                    tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64); i = i + 1u64
+                }
+            }
+        } else if b == 96u8 {
+            let n: u64 = run_len_b(sb, i, slen, 96u8)
+            match lazy_find_tick_in(mut ticks, sb, i, n) {
+                .Some(end) => {
+                    tr_flush(mut tr, mut sc.toks); sc.toks.push(Tok.Code { st: i + n, en: end }); i = end + n
+                }
+                .None => { tr_push_src(mut tr, mut sc.pool, sb, i, i + n); i = i + n }
+            }
+        } else if b == '*' || b == '_' || b == '~' {
+            let n = run_len_b(sb, i, slen, b)
+            // GitHub accepts matching runs of one or two, while the document
+            // renderer consumes pairs from longer runs. CommonMark has no strike.
+            if b == '~' && (sc.flavor is .CommonMark ||
+                (sc.flavor is .Gfm && n > 2) || (sc.flavor is .Document && n < 2)) {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + n)
+                i += n
+                continue
+            }
+            let (can_open, can_close) = run_flanks(sb, i, n, b)
+            if !can_open && !can_close {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + n)
+            } else {
+                tr_flush(mut tr, mut sc.toks)
+                let slot: u64 = sc.delims.len()
+                sc.delims.push(Delim { ch: b, orig_len: n, literal: n, can_open, can_close, opens_head: INL_NONE, closes_head: INL_NONE, closes_tail: INL_NONE })
+                sc.toks.push(Tok.Delim { slot })
+            }
+            i = i + n
+        } else if b == '[' || (b == '!' && i + 1 < slen && sb[i + 1] == '[') {
+            // Without definitions or bare links to suppress, no opener
+            // after the last ')' can matter. Search each byte at most once.
+            if i >= paren && probe >= slen && !auto_is_some(bare) && sc.refs.map.len() == 0 {
+                paren = std.bytes.find_byte(sb, i, slen, ')')
+            }
+            if paren == slen {
+                let step: u64 = if b == '[' { run_len_b(sb, i, slen, '[') } else { 1u64 }
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + step)
+                i += step
+                continue
+            }
+            tr_flush(mut tr, mut sc.toks)
+            i = push_brackets(mut sc, sb, i, last_link)
+        } else if b == ']' && sc.brackets.len() > 0 {
+            if close_bracket(sb, i, mut last_link, mut tr, mut sc) is .Some(after) {
+                i = after
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+                i += 1
+            }
+        } else if b == ']' {
+            let step: u64 = run_len_b(sb, i, slen, ']')
+            tr_push_src(mut tr, mut sc.pool, sb, i, i + step)
+            i += step
+        } else if b == '!' {
+            tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+            i += 1
+        } else if b == 38u8 {
+            let (next, e) = entity_lookup(sb, i)
+            if next != 0u64 {
+                let pst: u64 = tr_open_pool(mut tr, mut sc.pool, sb)
+                entity_push(mut sc.pool, e)
+                tr = TextRun.Pool { st: pst, en: out_len(sc.pool) }
+                i = next
+            } else {
+                // Not a reference: the `&` and the plain run after it stay one text run.
+                let nx: u64 = inl_next_special(sb, i + 1u64, stop, mut mbase, mut mmask)
+                tr_push_src(mut tr, mut sc.pool, sb, i, nx)
+                i = nx
+            }
+        } else if b == '<' {
+            let aspan = angle_at(sb, i, sc.flavor)
+            if auto_is_some(aspan) {
+                tr_flush(mut tr, mut sc.toks)
+                sc.toks.push(angle_autolink_token(sb, aspan, mut sc.pool))
+                i = auto_end(aspan) + 1
+            } else if raw_inline_end(sb, i, mut raw) is .Some(end) {
+                tr_flush(mut tr, mut sc.toks)
+                sc.toks.push(.Html { st: i, en: end })
+                i = end
+            } else {
+                tr_push_src(mut tr, mut sc.pool, sb, i, i + 1)
+                i += 1
+            }
+        } else {
+            let kind = line_break(mut tr, sb, i)
+            tr_flush(mut tr, mut sc.toks)
+            sc.toks.push(.Break { kind })
+            i = i + 1u64
+        }
+    }
+    tr_flush(mut tr, mut sc.toks)
+    if sc.delims.len() > 1u64 {
+        if sc.links.len() == 0u64 {
+            inl_resolve_delims_flat(mut sc.delims, mut sc.tags, mut sc.dstack)
+        } else {
+            inl_resolve_delims(sc.toks.view_of(), mut sc.delims, mut sc.tags, mut sc.dstack)
+        }
+    }
+    if sc.flavor is .Gfm {
+        let plen = out_len(sc.pool)
+        if std.bytes.find_byte(sb, from, slen, '@') < slen
+            || (plen > 0u64 && std.bytes.find_byte(sc.pool.view_of(), 0u64, plen, '@') < plen)
+        {
+            inl_autolink_emails(sb, mut sc)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn find_email_from(bytes: [u8], from: u64) -> AutoHit {
+    let n = bytes.len()
+    let floor = from
+    let search = from
+    while search < n {
+        let at = std.bytes.find_byte(bytes, search, n, '@')
+        if at >= n { return AUTO_NONE }
+        let hit = auto_email_at(bytes, at, floor)
+        if auto_is_some(hit) { return hit }
+        search = at + 1u64
+        floor = at + 1u64
+    }
+    AUTO_NONE
+}
+
+priv fn push_email_text(mut out: Vec<Tok>, st: u64, en: u64, in_pool: bool) {
+    if en <= st { return }
+    out.push(if in_pool { .TextPool { st, en } } else { .TextSrc { st, en } })
+}
+
+@overflow(wrap)
+priv fn emit_email_splits(
+    bytes: [u8],
+    base: u64,
+    in_pool: bool,
+    first: AutoHit,
+    mut out: Vec<Tok>,
+) {
+    let cur: u64 = 0u64
+    let hit = first
+    while auto_is_some(hit) {
+        let st = hit.st
+        let en = auto_end(hit)
+        push_email_text(mut out, base + cur, base + st, in_pool)
+        let is_addr = auto_kind(hit) is .Address
+        let tok: Tok = if in_pool {
+            if is_addr { .AutoAddrPool { st: base + st, en: base + en } }
+            else { .AutoEmailPool { st: base + st, en: base + en } }
+        } else if is_addr {
+            .AutoAddr { st: base + st, en: base + en }
+        } else {
+            .AutoEmail { st: base + st, en: base + en }
+        }
+        out.push(tok)
+        cur = en
+        hit = find_email_from(bytes, cur)
+    }
+    push_email_text(mut out, base + cur, base + bytes.len(), in_pool)
+}
+
+@overflow(wrap)
+priv fn flush_email_run(
+    sb: [u8],
+    run_st: u64,
+    run_en: u64,
+    has_at: bool,
+    mut sc: InlScratch,
+    mut tmp: Out,
+    mut out: Vec<Tok>,
+) {
+    if run_st >= run_en { return }
+    if !has_at {
+        for k in run_st..run_en { out.push(sc.toks[k]) }
+        return
+    }
+    if run_en - run_st == 1u64 {
+        let t = sc.toks[run_st]
+        match t {
+            .TextSrc { st, en } => {
+                let bytes = sb[st..en]
+                let hit = find_email_from(bytes, 0u64)
+                if auto_is_some(hit) { emit_email_splits(bytes, st, false, hit, mut out) }
+                else { out.push(t) }
+            }
+            .TextPool { st, en } => {
+                let bytes = out_view_range(sc.pool, st, en)
+                let hit = find_email_from(bytes, 0u64)
+                if auto_is_some(hit) { emit_email_splits(bytes, st, true, hit, mut out) }
+                else { out.push(t) }
+            }
+            _ => out.push(t),
+        }
+        return
+    }
+    tmp.clear()
+    for k in run_st..run_en {
+        match sc.toks[k] {
+            .TextSrc { st, en } => if en > st { out_bytes(mut tmp, sb[st..en]) },
+            .TextPool { st, en } => {
+                if en > st { out_bytes(mut tmp, out_view_range(sc.pool, st, en)) }
+            }
+            .Delim { slot } => out_repeat(mut tmp, '_', sc.delims[slot].literal),
+            _ => (),
+        }
+    }
+    let bytes = tmp.view_of()
+    let hit = find_email_from(bytes, 0u64)
+    if !auto_is_some(hit) {
+        for k in run_st..run_en { out.push(sc.toks[k]) }
+        return
+    }
+    let p0 = out_len(sc.pool)
+    out_bytes(mut sc.pool, bytes)
+    if sc.toks[run_st] is .Delim { slot } && sc.delims[slot].closes_head != INL_NONE {
+        sc.delims[slot].literal = 0u64
+        out.push(.Delim { slot })
+    }
+    emit_email_splits(bytes, p0, true, hit, mut out)
+    if sc.toks[run_en - 1u64] is .Delim { slot } && sc.delims[slot].opens_head != INL_NONE {
+        sc.delims[slot].literal = 0u64
+        out.push(.Delim { slot })
+    }
+}
+
+/// Matches GFM email and `mailto:`/`xmpp:` autolinks over decoded, consolidated text runs after
+/// delimiter resolution, skipping link subtrees to match cmark-gfm's postprocess pass.
+@cold @overflow(wrap)
+priv fn inl_autolink_emails(sb: [u8], mut sc: InlScratch) {
+    let n = sc.toks.len()
+    let out: Vec<Tok> = []
+    out.reserve(n)
+    let tmp = Out.new(0u64)
+    let link_depth: u64 = 0u64
+    let run_st: u64 = 0u64
+    let run_en: u64 = 0u64
+    let has_at = false
+    for i in 0u64..n {
+        let t = sc.toks[i]
+        if link_depth > 0u64 {
+            match t {
+                .Open { slot } => if sc.links[slot].kind is .Link { link_depth += 1u64 },
+                .Close { slot } => if sc.links[slot].kind is .Link { link_depth -= 1u64 },
+                _ => (),
+            }
+            out.push(t)
+            continue
+        }
+        match t {
+            .TextSrc { st, en } => {
+                if run_st == run_en { run_st = i }
+                run_en = i + 1u64
+                if !has_at && std.bytes.find_byte(sb, st, en, '@') < en { has_at = true }
+            }
+            .TextPool { st, en } => {
+                if run_st == run_en { run_st = i }
+                run_en = i + 1u64
+                if !has_at && std.bytes.find_byte(sc.pool.view_of(), st, en, '@') < en {
+                    has_at = true
+                }
+            }
+            .Delim { slot } => {
+                let d = sc.delims[slot]
+                let has_close = d.closes_head != INL_NONE
+                let has_open = d.opens_head != INL_NONE
+                if d.ch == '_' && d.literal > 0u64 && !(has_close && has_open) {
+                    if has_close {
+                        flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+                        run_st = i
+                        run_en = i + 1u64
+                        has_at = false
+                    } else {
+                        if run_st == run_en { run_st = i }
+                        run_en = i + 1u64
+                        if has_open {
+                            flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+                            run_st = 0u64
+                            run_en = 0u64
+                            has_at = false
+                        }
+                    }
+                } else {
+                    flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+                    run_st = 0u64
+                    run_en = 0u64
+                    has_at = false
+                    out.push(t)
+                }
+            }
+            .Open { slot } => {
+                flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+                run_st = 0u64
+                run_en = 0u64
+                has_at = false
+                if sc.links[slot].kind is .Link { link_depth += 1u64 }
+                out.push(t)
+            }
+            _ => {
+                flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+                run_st = 0u64
+                run_en = 0u64
+                has_at = false
+                out.push(t)
+            }
+        }
+    }
+    flush_email_run(sb, run_st, run_en, has_at, mut sc, mut tmp, mut out)
+    sc.toks = move out
+}
+
+priv fn parse_inlines_with(mut inl: InlScratch, mut scratch: Out, text: [u8], emit: Inline -> ()) {
+    if text.len == 0u64 { return }
+    if !inl_parse_into(text, mut inl) {
+        emit(.Text { text })
+        return
+    }
+    let toks = inl.toks.view_of()
+    let delims = inl.delims.view_of()
+    let tags = inl.tags.view_of()
+    let links = inl.links.view_of()
+    for t in toks {
+        match t {
+            .TextSrc { st, en } => if en > st { emit(.Text { text: text[st..en] }) },
+            .TextPool { st, en } => if en > st { emit(.Text { text: out_view_range(inl.pool, st, en) }) },
+            .Code { st, en } => emit_inline_code(text[st..en], mut scratch, emit),
+            .Html { st, en } => emit(.Html { text: text[st..en] }),
+            .AutoUri { st, en } => {
+                let url = text[st..en]
+                emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoUriPool { st, en } => {
+                let url = out_view_range(inl.pool, st, en)
+                emit(.Autolink { kind: .Uri, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoEmail { st, en } => emit(.Autolink { kind: .Email, text: text[st..en], safe: true }),
+            .AutoEmailPool { st, en } => {
+                emit(.Autolink { kind: .Email, text: out_view_range(inl.pool, st, en), safe: true })
+            }
+            .AutoAddr { st, en } => {
+                let url = text[st..en]
+                emit(.Autolink { kind: .Address, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoAddrPool { st, en } => {
+                let url = out_view_range(inl.pool, st, en)
+                emit(.Autolink { kind: .Address, text: url, safe: safe_url_bytes(url) })
+            }
+            .AutoWww { st, en } => emit(.Autolink { kind: .Www, text: text[st..en], safe: true }),
+            .Open { slot } => {
+                let link = links[slot]
+                let dest = link_dest(text, inl, link.target)
+                let title: Option<[u8]> = match link.target.title {
+                    .Some(sp) => .Some(target_bytes(text, inl, link.target.origin)[sp.start..sp.end]),
+                    .None => .None,
+                }
+                match link.kind {
+                    .Link => emit(.Link { dest, title, safe: link.target.safe }),
+                    .Image => emit(.Image { dest, title, safe: link.target.safe }),
+                }
+            }
+            .Close { slot } => {
+                match links[slot].kind {
+                    .Link => emit(.EndLink),
+                    .Image => emit(.EndImage),
+                }
+            }
+            .Break { kind } => emit(.Break { kind }),
+            .Delim { slot } => emit_inline_delim(delims, slot, tags, mut scratch, emit),
+        }
+    }
+}
+
+/// Parse inline Markdown inside `text` using the document's `Flavor` and accumulated link
+/// reference definitions, invoking `emit` for each inline event in order.
+/// Matching the built-in renderers, an image whose entire label is another image
+/// (`![![a](u)](v)`) collapses onto the outer image's target while preserving the inner alt text.
+pub fn Inlines.parse(mut sc: Inlines, text: [u8], emit: Inline -> ()) {
+    parse_inlines_with(mut sc.inl, mut sc.cell_buf, text, emit)
+}
+
+/// Parse inline Markdown inside a pipe-table header or body `cell`, unescaping `\|` sequences
+/// first (including inside backtick code spans) to match GFM table rules and the built-in HTML
+/// and ANSI renderers.
+pub fn Inlines.parse_cell(mut sc: Inlines, cell: [u8], emit: Inline -> ()) {
+    if std.bytes.find_byte(cell, 0u64, cell.len, 92u8) == cell.len {
+        parse_inlines_with(mut sc.inl, mut sc.cell_buf, cell, emit)
+        return
+    }
+    sc.cell_unesc.clear()
+    unescape_pipes_into(mut sc.cell_unesc, cell, 0u64, cell.len)
+    parse_inlines_with(mut sc.inl, mut sc.cell_buf, sc.cell_unesc.view_of(), emit)
+}

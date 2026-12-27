@@ -1,0 +1,303 @@
+/// Dense-or-sparse `u32` ID set (`std.IdSet`) and deduplicated FIFO `u64` worklist
+/// (`std.Worklist`).
+///
+/// Both types share a single hybrid membership table backed by [[std.BitSet]] for indices below
+/// an immutable threshold `cap <= std.BitSet.MAX_BITS` (`64` IDs per `u64` word, grown lazily)
+/// and `std.Set` for indices at or above `cap`. Compact ID ranges stay bit-packed and cache-dense
+/// while sparse high IDs (up to `std.u32.MAX` or `std.u64.MAX`) spill into the hash set without
+/// allocating a giant bitset or silently overflowing [[std.BitSet.MAX_BITS]].
+///
+/// `std.Worklist` carries `u64` IDs to match Blood's native container indexing, [[std.BitSet]],
+/// and the majority of compiler graph/BFS traversals, while `std.IdSet` carries `u32` IDs for
+/// compact definition and entity identifier sets (generalizing the compiler's `DefIdSet`).
+namespace std;
+
+/// Default dense/sparse threshold and eager pre-reservation ceiling (`4096` IDs = `512` bytes of
+/// dense bitset storage).
+priv const WL_DEFAULT_CAP: u64 = std.IdSet.DEFAULT_CAP.to_u64();
+
+/// Shared dense-below-`cap` / sparse-at-or-above-`cap` membership set backing [[std.IdSet]] and
+/// [[std.Worklist]].
+///
+/// Invariants:
+/// - `cap <= std.BitSet.MAX_BITS`, immutable after construction, so every index routed to `dense`
+///   is strictly in range for [[std.BitSet.set]].
+/// - `dense` and `sparse` partition the key space strictly at `idx < cap` vs `idx >= cap`, so no
+///   ID can appear in both; `dense_count` tracks `dense.len()` so `dense_count + sparse.len()` is the exact cardinality.
+priv struct DenseSparse<T> {
+    dense: std.BitSet,
+    dense_count: u64,
+    sparse: std.Set<T>,
+    cap: u64,
+}
+
+/// Builds an empty `DenseSparse<T>` with dense threshold `min(cap, std.BitSet.MAX_BITS)` and
+/// eager bitset reservation clamped to `min(eager_reserve, cap, WL_DEFAULT_CAP)`.
+@inline
+priv fn ds_with_cap<T>(cap: u64, eager_reserve: u64) -> DenseSparse<T> {
+    let effective_cap: u64 = if cap > std.BitSet.MAX_BITS { std.BitSet.MAX_BITS } else { cap }
+    let capped_reserve: u64 = if eager_reserve > effective_cap { effective_cap } else { eager_reserve }
+    let reserve: u64 = if capped_reserve > WL_DEFAULT_CAP { WL_DEFAULT_CAP } else { capped_reserve }
+    let dense: std.BitSet = if reserve == 0u64 {
+        std.BitSet.new()
+    } else {
+        std.BitSet.with_capacity(reserve)
+    }
+    DenseSparse<T> {
+        dense,
+        dense_count: 0u64,
+        sparse: std.Set.new<T>(),
+        cap: effective_cap,
+    }
+}
+
+/// Whether `key` (with numeric index `idx`) is present in `s`.
+@inline
+priv fn ds_contains<T: std.Eq + std.Hash>(s: DenseSparse<T>, idx: u64, key: T) -> bool {
+    if idx < s.cap {
+        s.dense.get(idx)
+    } else {
+        s.sparse.contains(key)
+    }
+}
+
+/// Inserts `key` (with numeric index `idx`), returning `true` iff it was not already present.
+///
+/// Checks `dense.get` before calling `dense.set` because [[std.BitSet.set]] returns `true` for
+/// any in-bounds index even when the bit is already set.
+@inline
+priv fn ds_insert<T: std.Eq + std.Hash>(mut s: DenseSparse<T>, idx: u64, move key: T) -> bool {
+    if idx < s.cap {
+        if s.dense.get(idx) {
+            false
+        } else {
+            let _ = s.dense.set(idx)
+            s.dense_count += 1u64
+            true
+        }
+    } else {
+        s.sparse.insert(move key)
+    }
+}
+
+/// Removes `key` (with numeric index `idx`), returning `true` iff it was present.
+@inline
+priv fn ds_remove<T: std.Eq + std.Hash>(mut s: DenseSparse<T>, idx: u64, key: T) -> bool {
+    if idx < s.cap {
+        let removed: bool = s.dense.clear(idx)
+        if removed { s.dense_count -= 1u64 }
+        removed
+    } else {
+        s.sparse.remove(key)
+    }
+}
+
+/// Number of distinct elements stored in `s` (`O(1)`).
+@inline
+priv fn ds_len<T>(s: DenseSparse<T>) -> u64 {
+    s.dense_count + s.sparse.len()
+}
+
+/// Whether `s` holds zero elements (`O(1)`).
+@inline
+priv fn ds_is_empty<T>(s: DenseSparse<T>) -> bool {
+    s.dense_count == 0u64 && s.sparse.is_empty()
+}
+
+/// Removes every element from `s` while keeping its dense threshold and backing capacity.
+@inline
+priv fn ds_clear<T>(mut s: DenseSparse<T>) {
+    s.dense.clear_all()
+    s.dense_count = 0u64
+    s.sparse.clear()
+}
+
+/// A set of `u32` IDs stored densely in a [[std.BitSet]] for `id < cap` and sparsely in a
+/// `std.Set<u32>` for `id >= cap`.
+///
+/// Dense IDs pack `64` per `u64` word (`8x` tighter than `buf<bool>`), while sparse or sentinel
+/// IDs up to `std.u32.MAX` never force a giant bitset allocation.
+pub struct std.IdSet {
+    priv inner: DenseSparse<u32>,
+}
+
+/// Default exclusive upper bound for dense bitset storage in [[std.IdSet]] (`4096` IDs = `512`
+/// bytes when populated).
+pub const std.IdSet.DEFAULT_CAP: u32 = 4096u32;
+
+/// Creates an empty `IdSet` using [[std.IdSet.DEFAULT_CAP]] as its dense threshold.
+/// Allocates nothing until the first insert.
+@inline
+pub fn std.IdSet.new() -> std.IdSet {
+    std.IdSet {
+        inner: ds_with_cap<u32>(WL_DEFAULT_CAP, 0u64),
+    }
+}
+
+/// Creates an empty `IdSet` that stores `id < cap` in the dense bitset and `id >= cap` in the
+/// sparse set.
+///
+/// `cap` is clamped to [[std.BitSet.MAX_BITS]] (`1_073_741_824`) so no dense insert can ever
+/// exceed the bitset ceiling, and eager bitset pre-reservation is clamped to
+/// `min(cap, std.IdSet.DEFAULT_CAP)` so large thresholds grow lazily instead of allocating
+/// `cap / 8` bytes up front. Passing `0` yields a pure sparse set with no allocation.
+@inline
+pub fn std.IdSet.with_dense_cap(cap: u32) -> std.IdSet {
+    let c: u64 = cap.to_u64()
+    std.IdSet {
+        inner: ds_with_cap<u32>(c, c),
+    }
+}
+
+/// Whether `id` is currently in `s` (`O(1)`).
+@inline
+pub fn std.IdSet.contains(s: std.IdSet, id: u32) -> bool {
+    ds_contains<u32>(s.inner, id.to_u64(), id)
+}
+
+/// Inserts `id` into `s`, returning `true` iff `id` was not already present (matching
+/// `std.Set.insert`).
+@inline
+pub fn std.IdSet.insert(mut s: std.IdSet, id: u32) -> bool {
+    ds_insert<u32>(mut s.inner, id.to_u64(), id)
+}
+
+/// Removes `id` from `s`, returning `true` iff `id` was present.
+@inline
+pub fn std.IdSet.remove(mut s: std.IdSet, id: u32) -> bool {
+    ds_remove<u32>(mut s.inner, id.to_u64(), id)
+}
+
+/// Number of distinct IDs in `s` (`O(1)`).
+@inline
+pub fn std.IdSet.len(s: std.IdSet) -> u64 {
+    ds_len<u32>(s.inner)
+}
+
+/// Whether `s` contains zero IDs (`O(1)`).
+@inline
+pub fn std.IdSet.is_empty(s: std.IdSet) -> bool {
+    ds_is_empty<u32>(s.inner)
+}
+
+/// Removes every ID from `s` while retaining its dense threshold and backing capacity for reuse.
+@inline
+pub fn std.IdSet.clear(mut s: std.IdSet) {
+    ds_clear<u32>(mut s.inner)
+}
+
+/// An empty `std.IdSet` with no heap allocation.
+impl std.Default for std.IdSet {
+    @inline
+    fn default() -> Self {
+        std.IdSet.new()
+    }
+}
+
+/// A deduplicated FIFO worklist of `u64` IDs for BFS and reachability traversals.
+///
+/// Deduplication is **ever-seen** since creation or the last [[std.Worklist.clear]]: calling
+/// [[std.Worklist.push]] marks an ID seen and enqueues it at the back only if it has not been
+/// pushed or passed to [[std.Worklist.mark_seen]] before. Popping an ID does not remove it from
+/// the seen set, so cyclic graphs terminate without revisiting nodes; call
+/// [[std.Worklist.clear]] to reset both the queue and the seen set while reusing allocations.
+///
+/// Backed by [[std.VecDeque]] plus the shared dense-or-sparse seen set (bit-packed below the
+/// dense threshold, spilling to `std.Set<u64>` at or above it), so sparse IDs up to
+/// `std.u64.MAX` never allocate a giant bitset.
+pub struct std.Worklist {
+    priv queue: std.VecDeque<u64>,
+    priv seen: DenseSparse<u64>,
+}
+
+/// Creates an empty `Worklist` without allocating until the first push or mark.
+@inline
+pub fn std.Worklist.new() -> std.Worklist {
+    std.Worklist {
+        queue: std.VecDeque.new<u64>(),
+        seen: ds_with_cap<u64>(WL_DEFAULT_CAP, 0u64),
+    }
+}
+
+/// Creates an empty `Worklist` sized for roughly `cap` IDs.
+///
+/// Eager pre-reservation for both the queue and the dense seen bitset is clamped to
+/// `min(cap, 4096)` so huge or untrusted capacities never trap or allocate eagerly. IDs below
+/// `clamp(cap, 4096, std.BitSet.MAX_BITS)` stay in the dense bitset and larger IDs spill to
+/// `std.Set<u64>`. Passing `0` allocates nothing, matching [[std.Worklist.new]].
+@inline
+pub fn std.Worklist.with_capacity(cap: u64) -> std.Worklist {
+    let reserve: u64 = if cap > WL_DEFAULT_CAP { WL_DEFAULT_CAP } else { cap }
+    let dense_cap: u64 = if cap > WL_DEFAULT_CAP { cap } else { WL_DEFAULT_CAP }
+    std.Worklist {
+        queue: std.VecDeque.with_capacity<u64>(reserve),
+        seen: ds_with_cap<u64>(dense_cap, reserve),
+    }
+}
+
+/// Marks `id` seen and appends it to the back of the queue iff it has not been seen yet.
+/// Returns `true` iff `id` was newly queued.
+@inline
+pub fn std.Worklist.push(mut w: std.Worklist, id: u64) -> bool {
+    if !ds_insert<u64>(mut w.seen, id, id) {
+        return false
+    }
+    w.queue.push_back(id)
+    true
+}
+
+/// Removes and returns the oldest queued ID, or `std.Option.None` when the queue is empty.
+/// Does not clear `id` from the seen set.
+@inline
+pub fn std.Worklist.pop(mut w: std.Worklist) -> std.Option<u64> {
+    w.queue.pop_front()
+}
+
+/// Whether `id` has been pushed or marked seen since creation or the last [[std.Worklist.clear]]
+/// (including IDs that have already been popped).
+@inline
+pub fn std.Worklist.has_seen(w: std.Worklist, id: u64) -> bool {
+    ds_contains<u64>(w.seen, id, id)
+}
+
+/// Marks `id` seen without enqueueing it, returning `true` iff `id` was not already seen.
+/// Useful for pre-excluding nodes before a traversal starts.
+@inline
+pub fn std.Worklist.mark_seen(mut w: std.Worklist, id: u64) -> bool {
+    ds_insert<u64>(mut w.seen, id, id)
+}
+
+/// Number of items currently waiting in the queue (not counting popped or `mark_seen`-only IDs).
+@inline
+pub fn std.Worklist.len(w: std.Worklist) -> u64 {
+    w.queue.len()
+}
+
+/// Total number of distinct IDs ever seen since creation or the last [[std.Worklist.clear]].
+@inline
+pub fn std.Worklist.seen_len(w: std.Worklist) -> u64 {
+    ds_len<u64>(w.seen)
+}
+
+/// Whether the queue has no remaining items (`O(1)`). May be `true` while [[std.Worklist.seen_len]]
+/// is non-zero after draining or calling [[std.Worklist.mark_seen]].
+@inline
+pub fn std.Worklist.is_empty(w: std.Worklist) -> bool {
+    w.queue.is_empty()
+}
+
+/// Clears both the queue and the seen set while retaining backing capacity for reuse across
+/// traversals. Previously seen IDs can be pushed again after `clear`.
+@inline
+pub fn std.Worklist.clear(mut w: std.Worklist) {
+    w.queue.clear()
+    ds_clear<u64>(mut w.seen)
+}
+
+/// An empty `std.Worklist` with no heap allocation.
+impl std.Default for std.Worklist {
+    @inline
+    fn default() -> Self {
+        std.Worklist.new()
+    }
+}

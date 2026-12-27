@@ -1,0 +1,129 @@
+/// Check-time padding validation for `@repr(C, nopad)` struct declarations. Concrete structs are
+/// checked in full; generic structs validate their maximal leading prefix of concrete non-self
+/// fields (or the full struct when every field is concrete, e.g. phantom type parameters).
+/// Concrete instantiations of generic `@repr(C, nopad)` structs are validated post-monomorphization
+/// via shared `compiler.layout_fault` (`stage_unit`, `link_bir_named`, and LLVM emission).
+namespace blood.query
+
+priv fn nopad_hole_site(hole: compiler.NopadHole) -> blood.Site {
+    match hole.before_field {
+        .Some(_) => .Decl { part: .StructField { index: hole.hole_before } }
+        .None => .Decl { part: .Header }
+    }
+}
+
+/// Marks every visited node in `seen`; `seen` stays reusable across calls only while every
+/// earlier call returned `true` (so each marked node's entire reachable subtree is concrete).
+priv fn nopad_ty_is_concrete(
+    types: blood.Types, root: blood.TyId, mut seen: Vec<bool>, mut stack: Vec<u64>,
+) -> bool {
+    let n = types.nodes.len()
+    stack.clear()
+    stack.push(blood.Ordinal.index(root))
+    loop {
+        let idx = stack.pop() ?? break true
+        if idx >= n { break false }
+        if seen[idx] { continue }
+        seen[idx] = true
+        let node = types.nodes[idx]
+        if node is .Param | .Infer | .Never | .Mut | .Variant { break false }
+        if node is .Named { slot, .. } && (slot.forwarded || slot.slots.len() == 0) { break false }
+        let ci: u64 = 0
+        while blood.ty_child_at(node, ci) is .Some(child) {
+            stack.push(blood.Ordinal.index(child))
+            ci += 1
+        }
+    }
+}
+
+priv fn nopad_concrete_prefix(types: blood.Types, fields: Vec<blood.SigField>) -> u64 {
+    // Breaking on the first `false` keeps `seen` valid for subsequent fields.
+    let seen = Vec.filled(types.nodes.len(), false)
+    let stack: Vec<u64> = []
+    let count: u64 = 0
+    for f in fields {
+        if !nopad_ty_is_concrete(types, f.ty, mut seen, mut stack) { break }
+        count += 1
+    }
+    count
+}
+
+/// Evaluates padding under both 64-bit and 32-bit pointer widths, observing `host_triple_key()`
+/// (derived from `close_target_key()`) only when the two disagree so pointer-width-independent
+/// structs stay free of target-input reads. When no target triple is pinned, returns `.None` so
+/// pointer-width-dependent checks wait for target-pinned post-monomorphization/link lowering.
+priv fn nopad_pick_hole<R: blood_core.Reads>(
+    mut ctx: R,
+    module: compiler.BirModule,
+    def: u32,
+    scope: compiler.NopadScope,
+) -> Option<compiler.NopadHole> fails { blood_core.ReadFault } {
+    let memo_wide = compiler.abi_memo_at(module, .B64)
+    let memo_narrow = compiler.abi_memo_at(module, .B32)
+    let hole_wide = compiler.nopad_hole(module, mut memo_wide, def, scope)
+    let hole_narrow = compiler.nopad_hole(module, mut memo_narrow, def, scope)
+    if hole_wide == hole_narrow { return hole_wide }
+    match pinned_target_ptr_width(mut ctx)? {
+        .Some(.B32) => hole_narrow
+        .Some(.B64) => hole_wide
+        .None => .None
+    }
+}
+
+priv fn nopad_check_module<R: blood_core.Reads>(
+    mut ctx: R,
+    module: compiler.BirModule,
+    member_name: blood_core.DefName,
+    scope: compiler.NopadScope,
+) fails { blood_core.ReadFault, blood.Rejected } {
+    let .Some(hole) = nopad_pick_hole(mut ctx, module, 0, scope)? else { return }
+    let label = blood.declared_join(member_name.ns, blood.ingest.vis_label(member_name.label))
+    let text = compiler.nopad_hole_message(hole, .Some("`$label`"), scope)
+    fail blood.Rejected { diags: [blood.Diag { code: .InvalidRepr, site: nopad_hole_site(hole), args: [.Word { text }] }] }
+}
+
+/// Validates a member's own `@repr(C, nopad)` struct declaration when `own_row` declares one.
+priv fn check_nopad_declaration<R: blood_core.Reads>(
+    mut ctx: R,
+    env: blood.Sigs,
+    own_row: u32,
+    member_name: blood_core.DefName,
+) fails { blood_core.ReadFault, blood.Rejected } {
+    let n = env.sig_count()
+    let row = own_row.to_u64()
+    if row >= n || env.defs.len() != n || env.edges.len() != n || env.lineages.len() != n { return }
+    let own_sig = env.sig_view(row)
+    let .Struct { origin, fields, ownership, repr: .C { nopad: true }, align, interior_mut, lang, .. } = own_sig.node else { return }
+    if fields.len() == 0 { return }
+    if own_sig.generics.len() == 0 {
+        let work = env.clone()
+        let rows = blood.link.hash_rows(work.defs)
+        let .Some(module) = blood.link.lower_nominal_struct_module(move work, move rows, env.defs[row], "query.nopad") else { return }
+        nopad_check_module(mut ctx, module, member_name, .Exact)?
+        return
+    }
+    let prefix_len = nopad_concrete_prefix(own_sig.types, fields)
+    if prefix_len < 2 && prefix_len < fields.len() { return }
+    let full = prefix_len == fields.len()
+    let synth_sig = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [],
+        types: own_sig.types.clone(),
+        node: .Struct {
+            origin,
+            fields: [fields[i].clone() for i in 0..prefix_len],
+            ownership,
+            repr: .C { nopad: true },
+            align: if full { align } else { 0 },
+            interior_mut,
+            lang: lang.clone(),
+        },
+        values: [],
+    }
+    let .Some(module) = blood.link.lower_synthetic_nominal_module(
+        env, synth_sig, env.edges[row].clone(), [],
+        own_sig.hash, "b2.query.nopad_prefix.v1", "query.nopad",
+    ) else { return }
+    let scope: compiler.NopadScope = if full { .Exact } else { .LeadingPrefix }
+    nopad_check_module(mut ctx, module, member_name, scope)?
+}

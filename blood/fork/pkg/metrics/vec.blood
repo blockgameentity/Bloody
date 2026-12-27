@@ -1,0 +1,1494 @@
+/// Thread-safe labeled metric families (`CounterVec`, `FloatCounterVec`, `GaugeVec`,
+/// `FloatGaugeVec`, `HistogramVec`).
+///
+/// All five labeled families share one concrete `MetricVecCore` backed by:
+/// - boxed `Mutex<Vec<MasterTable>>` (24-byte lock slot; zero `memmove` on lock/unlock),
+/// - lean flat open-addressed `buckets: Vec<u32>` + `hashes: Vec<u32>` hash index,
+/// - contiguous `label_pool: Vec<str>` (zero per-series `Vec<str>` allocations),
+/// - flat 16-byte `MetricSlot` array (no outer `Option` wrapper, no nested enum dispatch),
+/// - shared `HistogramSpec` across all series in a `HistogramVec`,
+/// - 64 cache-line-padded per-thread reader caches activated automatically on mutex contention
+///   (`gen`-versioned for linearizable `remove`/`clear` invalidation),
+/// - lazy pre-rendered SSO-friendly Prometheus label strings and dirty-tracked sorted export order.
+namespace metrics
+
+priv const VEC_CACHE_SLOTS: u64 = 64u64
+priv const VEC_CACHE_MASK: u64 = 63u64
+priv const BUCKET_EMPTY: u32 = 0u32
+priv const BUCKET_TOMBSTONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy)
+priv enum SlotKind {
+    Counter,
+    FloatCounter,
+    Gauge,
+    FloatGauge,
+    Histogram,
+}
+
+@derive(Copy)
+priv enum MetricOp {
+    AddU64 { delta: u64 },
+    AddF64 { delta: f64 },
+    SetI64 { val: i64 },
+    AddI64 { delta: i64 },
+    SetF64 { val: f64 },
+    Observe { val: f64 },
+}
+
+/// Flat 16-byte handle slot (`tag + 8-byte Shared pointer`), including `Empty` so `slots`
+/// requires no outer `Option` wrapper and hot updates dispatch in one step.
+priv enum MetricSlot {
+    Empty,
+    CounterCompact { box_cell: std.sync.Shared<CounterCompactBox> },
+    CounterStriped { core: std.sync.Shared<CounterStripedCore> },
+    FloatCounterCompact { box_cell: std.sync.Shared<CounterCompactBox> },
+    FloatCounterStriped { core: std.sync.Shared<CounterStripedCore> },
+    Gauge { box_cell: std.sync.Shared<GaugeBox> },
+    FloatGauge { box_cell: std.sync.Shared<FloatGaugeBox> },
+    Histogram { core: std.sync.Shared<HistogramCore> },
+}
+
+@inline
+priv fn slot_is_empty(s: MetricSlot) -> bool {
+    s is MetricSlot.Empty
+}
+
+@inline
+priv fn slot_share(s: MetricSlot) -> MetricSlot {
+    match s {
+        .Empty => MetricSlot.Empty,
+        .CounterCompact { box_cell } => MetricSlot.CounterCompact {
+            box_cell: std.sync.Shared.share<CounterCompactBox>(box_cell),
+        },
+        .CounterStriped { core } => MetricSlot.CounterStriped {
+            core: std.sync.Shared.share<CounterStripedCore>(core),
+        },
+        .FloatCounterCompact { box_cell } => MetricSlot.FloatCounterCompact {
+            box_cell: std.sync.Shared.share<CounterCompactBox>(box_cell),
+        },
+        .FloatCounterStriped { core } => MetricSlot.FloatCounterStriped {
+            core: std.sync.Shared.share<CounterStripedCore>(core),
+        },
+        .Gauge { box_cell } => MetricSlot.Gauge {
+            box_cell: std.sync.Shared.share<GaugeBox>(box_cell),
+        },
+        .FloatGauge { box_cell } => MetricSlot.FloatGauge {
+            box_cell: std.sync.Shared.share<FloatGaugeBox>(box_cell),
+        },
+        .Histogram { core } => MetricSlot.Histogram {
+            core: std.sync.Shared.share<HistogramCore>(core),
+        },
+    }
+}
+
+@inline
+priv fn slot_close(move s: MetricSlot) {
+    match move s {
+        .Empty => (),
+        .CounterCompact { box_cell } => std.sync.Shared.release<CounterCompactBox>(move box_cell),
+        .CounterStriped { core } => std.sync.Shared.release<CounterStripedCore>(move core),
+        .FloatCounterCompact { box_cell } => std.sync.Shared.release<CounterCompactBox>(move box_cell),
+        .FloatCounterStriped { core } => std.sync.Shared.release<CounterStripedCore>(move core),
+        .Gauge { box_cell } => std.sync.Shared.release<GaugeBox>(move box_cell),
+        .FloatGauge { box_cell } => std.sync.Shared.release<FloatGaugeBox>(move box_cell),
+        .Histogram { core } => Histogram { inner: move core }.close(),
+    }
+}
+
+@inline
+priv fn slot_apply_at(s: MetricSlot, op: MetricOp, stripe: u64) {
+    match s {
+        .Empty => (),
+        .CounterCompact { box_cell } => match op {
+            MetricOp.AddU64 { delta } => if delta != 0u64 { counter_compact_add(box_cell, delta) },
+            _ => (),
+        },
+        .CounterStriped { core } => match op {
+            MetricOp.AddU64 { delta } => if delta != 0u64 { counter_striped_add_at(core, delta, stripe) },
+            _ => (),
+        },
+        .FloatCounterCompact { box_cell } => match op {
+            MetricOp.AddF64 { delta } => if delta != 0.0 { float_counter_compact_add(box_cell, delta) },
+            _ => (),
+        },
+        .FloatCounterStriped { core } => match op {
+            MetricOp.AddF64 { delta } => if delta != 0.0 { float_counter_striped_add_at(core, delta, stripe) },
+            _ => (),
+        },
+        .Gauge { box_cell } => match op {
+            MetricOp.SetI64 { val } => gauge_box_set(box_cell, val),
+            MetricOp.AddI64 { delta } => { let _ = gauge_box_add(box_cell, delta) },
+            _ => (),
+        },
+        .FloatGauge { box_cell } => match op {
+            MetricOp.SetF64 { val } => float_gauge_box_set(box_cell, val),
+            MetricOp.AddF64 { delta } => { let _ = float_gauge_box_add(box_cell, delta) },
+            _ => (),
+        },
+        .Histogram { core } => match op {
+            MetricOp.Observe { val } => histogram_core_observe_at(core, val, stripe),
+            _ => (),
+        },
+    }
+}
+
+priv fn slot_make(kind: SlotKind, created: u64, spec: Option<std.sync.Shared<HistogramSpec>>) -> MetricSlot {
+    match kind {
+        SlotKind.Counter => if created < VEC_HOT_STRIPED_LIMIT {
+            MetricSlot.CounterStriped { core: counter_striped_box_new() }
+        } else {
+            MetricSlot.CounterCompact { box_cell: counter_compact_box_new() }
+        },
+        SlotKind.FloatCounter => if created < VEC_HOT_STRIPED_LIMIT {
+            MetricSlot.FloatCounterStriped { core: counter_striped_box_new() }
+        } else {
+            MetricSlot.FloatCounterCompact { box_cell: counter_compact_box_new() }
+        },
+        SlotKind.Gauge => MetricSlot.Gauge { box_cell: gauge_box_new() },
+        SlotKind.FloatGauge => MetricSlot.FloatGauge { box_cell: float_gauge_box_new() },
+        SlotKind.Histogram => {
+            let striped: bool = created < HIST_HOT_STRIPED_LIMIT
+            let h: Histogram = match spec {
+                .Some(sp) => histogram_from_spec(sp, striped),
+                .None => Histogram.with_default_buckets(),
+            }
+            let Histogram { inner } = move h
+            MetricSlot.Histogram { core: move inner }
+        },
+    }
+}
+
+priv struct MasterTable {
+    kind: SlotKind,
+    num_labels: u64,
+    label_names: Vec<str>,
+    spec: Option<std.sync.Shared<HistogramSpec>>,
+    /// Open-addressed power-of-two table: `0` = empty, `slot + 1` = occupied, `u32.MAX` = tombstone.
+    buckets: Vec<u32>,
+    /// High-32-bit hash tags parallel to `slots` for instant mismatch rejection.
+    hashes: Vec<u32>,
+    /// Flat 16-byte metric handle slots (`MetricSlot.Empty` when freed).
+    slots: Vec<MetricSlot>,
+    /// Contiguous label values: series `slot` owns `label_pool[slot * num_labels .. (slot + 1) * num_labels]`.
+    label_pool: Vec<str>,
+    /// Lazily populated Prometheus label renderings (`k1="v1",k2="v2"`), empty until first export.
+    rendered: Vec<str>,
+    free_slots: Vec<u32>,
+    sorted_slots: Vec<u32>,
+    sorted_dirty: bool,
+    rendered_dirty: bool,
+    used_buckets: u64,
+    live_count: u64,
+    total_created: u64,
+}
+
+priv struct CacheSlot {
+    hash: u64,
+    labels: Vec<str>,
+    metric: MetricSlot,
+}
+
+priv struct ReaderCache {
+    seen_gen: u64,
+    slots: Vec<CacheSlot>,
+}
+
+priv struct MetricVecCore {
+    num_labels: u64,
+    contended: std.sync.Atomic<u8>,
+    gen: std.sync.Atomic<u64>,
+    master: std.sync.Mutex<Vec<MasterTable>>,
+    readers: Vec<std.sync.CachePadded<std.sync.Mutex<ReaderCache>>>,
+}
+
+priv fn reader_cache_new() -> ReaderCache {
+    ReaderCache {
+        seen_gen: 0u64,
+        slots: Vec.new<CacheSlot>(),
+    }
+}
+
+priv fn reader_cache_clear(mut cache: ReaderCache) {
+    for slot in mut cache.slots {
+        let old: MetricSlot = std.mem.replace(mut slot.metric, MetricSlot.Empty)
+        slot_close(move old)
+        slot.hash = 0u64
+        slot.labels.clear()
+    }
+}
+
+priv fn reader_cache_close(move cache: ReaderCache) {
+    let ReaderCache { slots, .. } = move cache
+    for slot in move slots {
+        let CacheSlot { metric, .. } = move slot
+        slot_close(move metric)
+    }
+}
+
+priv fn reader_cache_ensure_slots(mut cache: ReaderCache) {
+    if !cache.slots.is_empty() {
+        return
+    }
+    cache.slots.reserve(VEC_CACHE_SLOTS)
+    for _ in 0u64..VEC_CACHE_SLOTS {
+        cache.slots.push(CacheSlot {
+            hash: 0u64,
+            labels: Vec.new<str>(),
+            metric: MetricSlot.Empty,
+        })
+    }
+}
+
+priv fn master_table_close(move tbl: MasterTable) {
+    let MasterTable { spec, slots, .. } = move tbl
+    match move spec {
+        .Some(sp) => std.sync.Shared.release<HistogramSpec>(move sp),
+        .None => (),
+    }
+    for s in move slots {
+        slot_close(move s)
+    }
+}
+
+priv fn metric_vec_core_new(
+    kind: SlotKind,
+    label_names: [str],
+    allow_le: bool,
+    move spec: Option<std.sync.Shared<HistogramSpec>>,
+) -> std.sync.Shared<MetricVecCore> fails { Error } {
+    errdefer match move spec {
+        .Some(sp) => std.sync.Shared.release<HistogramSpec>(move sp),
+        .None => (),
+    }
+    validate_label_names(label_names, allow_le)?
+    let names_owned: Vec<str> = clone_str_slice(label_names)
+    let tbl: MasterTable = MasterTable {
+        kind,
+        num_labels: label_names.len,
+        label_names: move names_owned,
+        spec: move spec,
+        buckets: Vec.new<u32>(),
+        hashes: Vec.new<u32>(),
+        slots: Vec.new<MetricSlot>(),
+        label_pool: Vec.new<str>(),
+        rendered: Vec.new<str>(),
+        free_slots: Vec.new<u32>(),
+        sorted_slots: Vec.new<u32>(),
+        sorted_dirty: false,
+        rendered_dirty: false,
+        used_buckets: 0u64,
+        live_count: 0u64,
+        total_created: 0u64,
+    }
+    let box_tbl: Vec<MasterTable> = Vec.with_capacity(1u64)
+    box_tbl.push(move tbl)
+    let readers: Vec<std.sync.CachePadded<std.sync.Mutex<ReaderCache>>> =
+        Vec.with_capacity(VEC_READER_STRIPES)
+    for _ in 0u64..VEC_READER_STRIPES {
+        readers.push(std.sync.CachePadded.new<std.sync.Mutex<ReaderCache>>(
+            std.sync.Mutex.new<ReaderCache>(reader_cache_new()),
+        ))
+    }
+    let core: MetricVecCore = MetricVecCore {
+        num_labels: label_names.len,
+        contended: std.sync.Atomic.new<u8>(0u8),
+        gen: std.sync.Atomic.new<u64>(0u64),
+        master: std.sync.Mutex.new<Vec<MasterTable>>(move box_tbl),
+        readers: move readers,
+    }
+    std.sync.Shared.new<MetricVecCore>(move core)
+}
+
+priv fn metric_vec_core_close(move sh: std.sync.Shared<MetricVecCore>) {
+    std.sync.Shared.release_with<MetricVecCore>(move sh, |move core: MetricVecCore| {
+        let MetricVecCore { master, readers, .. } = move core
+        let box_tbl: Vec<MasterTable> = std.sync.Mutex.into_inner<Vec<MasterTable>>(move master)
+        for tbl in move box_tbl {
+            master_table_close(move tbl)
+        }
+        for padded in move readers {
+            let rm: std.sync.Mutex<ReaderCache> = std.sync.CachePadded.into_inner<std.sync.Mutex<ReaderCache>>(move padded)
+            let cache: ReaderCache = std.sync.Mutex.into_inner<ReaderCache>(move rm)
+            reader_cache_close(move cache)
+        }
+    })
+}
+
+@inline(always)
+priv fn pool_labels_eq(pool: [str], base: u64, label_values: [str]) -> bool {
+    let n: u64 = label_values.len
+    if n == 2u64 {
+        return str_eq_fast(pool[base], label_values[0]) && str_eq_fast(pool[base + 1u64], label_values[1])
+    }
+    if n == 1u64 {
+        return str_eq_fast(pool[base], label_values[0])
+    }
+    for i in 0u64..n {
+        if !str_eq_fast(pool[base + i], label_values[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn master_find_slot(tbl: MasterTable, h: u64, label_values: [str]) -> Option<u64> {
+    let cap: u64 = tbl.buckets.len()
+    if cap == 0u64 {
+        return Option<u64>.None
+    }
+    let mask: u64 = cap - 1u64
+    let tag: u32 = (h >> 32u64).to_u32()
+    let bkts: [u32] = tbl.buckets.view_of()
+    let hashes: [u32] = tbl.hashes.view_of()
+    let pool: [str] = tbl.label_pool.view_of()
+    let k: u64 = tbl.num_labels
+    let pos: u64 = h & mask
+    loop {
+        let raw: u32 = bkts[pos]
+        if raw == BUCKET_EMPTY {
+            return Option<u64>.None
+        }
+        if raw != BUCKET_TOMBSTONE {
+            let slot: u64 = (raw - 1u32).to_u64()
+            if hashes[slot] == tag && pool_labels_eq(pool, slot * k, label_values) {
+                return Option<u64>.Some(slot)
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn master_rehash(mut tbl: MasterTable, new_cap: u64) {
+    let new_buckets: Vec<u32> = Vec.with_capacity(new_cap)
+    for _ in 0u64..new_cap {
+        new_buckets.push(BUCKET_EMPTY)
+    }
+    let mask: u64 = new_cap - 1u64
+    let k: u64 = tbl.num_labels
+    let pool: [str] = tbl.label_pool.view_of()
+    let n_slots: u64 = tbl.slots.len()
+    for slot in 0u64..n_slots {
+        if !slot_is_empty(tbl.slots[slot]) {
+            let base: u64 = slot * k
+            let h: u64 = hash_label_slice(pool[base..(base + k)])
+            let pos: u64 = h & mask
+            while new_buckets[pos] != BUCKET_EMPTY {
+                pos = (pos + 1u64) & mask
+            }
+            new_buckets[pos] = (slot + 1u64).to_u32()
+        }
+    }
+    tbl.buckets = move new_buckets
+    tbl.used_buckets = tbl.live_count
+}
+
+@overflow(wrap)
+priv fn master_insert_entry(mut tbl: MasterTable, h: u64, label_values: [str], move metric: MetricSlot) -> u64 {
+    let cap: u64 = tbl.buckets.len()
+    if cap == 0u64 {
+        master_rehash(mut tbl, 16u64)
+    } else if (tbl.used_buckets + 1u64) * 4u64 >= cap * 3u64 {
+        let next_cap: u64 = if tbl.live_count * 2u64 >= cap { cap << 1u64 } else { cap }
+        master_rehash(mut tbl, next_cap)
+    }
+
+    let k: u64 = tbl.num_labels
+    let tag: u32 = (h >> 32u64).to_u32()
+    let slot: u64 = match (try tbl.free_slots.pop()) {
+        .Ok(free_idx) => {
+            let idx: u64 = free_idx.to_u64()
+            let prev: MetricSlot = std.mem.replace(mut tbl.slots[idx], move metric)
+            slot_close(move prev)
+            tbl.hashes[idx] = tag
+            let base: u64 = idx * k
+            for i in 0u64..k {
+                tbl.label_pool[base + i] = label_values[i].clone()
+            }
+            if idx < tbl.rendered.len() {
+                tbl.rendered[idx] = ""
+            }
+            idx
+        },
+        .Err(_) => {
+            let idx: u64 = tbl.slots.len()
+            tbl.slots.push(move metric)
+            tbl.hashes.push(tag)
+            for i in 0u64..k {
+                tbl.label_pool.push(label_values[i].clone())
+            }
+            idx
+        },
+    }
+
+    let mask: u64 = tbl.buckets.len() - 1u64
+    let pos: u64 = h & mask
+    loop {
+        let raw: u32 = tbl.buckets[pos]
+        if raw == BUCKET_EMPTY {
+            tbl.buckets[pos] = (slot + 1u64).to_u32()
+            tbl.used_buckets += 1u64
+            break
+        }
+        if raw == BUCKET_TOMBSTONE {
+            tbl.buckets[pos] = (slot + 1u64).to_u32()
+            break
+        }
+        pos = (pos + 1u64) & mask
+    }
+
+    tbl.live_count += 1u64
+    tbl.total_created += 1u64
+    tbl.sorted_dirty = true
+    tbl.rendered_dirty = true
+    slot
+}
+
+@overflow(wrap)
+priv fn master_remove_entry(mut tbl: MasterTable, h: u64, label_values: [str]) -> bool {
+    let cap: u64 = tbl.buckets.len()
+    if cap == 0u64 {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let tag: u32 = (h >> 32u64).to_u32()
+    let k: u64 = tbl.num_labels
+    let pos: u64 = h & mask
+    loop {
+        let raw: u32 = tbl.buckets[pos]
+        if raw == BUCKET_EMPTY {
+            return false
+        }
+        if raw != BUCKET_TOMBSTONE {
+            let slot: u64 = (raw - 1u32).to_u64()
+            if tbl.hashes[slot] == tag && pool_labels_eq(tbl.label_pool.view_of(), slot * k, label_values) {
+                tbl.buckets[pos] = BUCKET_TOMBSTONE
+                let old: MetricSlot = std.mem.replace(mut tbl.slots[slot], MetricSlot.Empty)
+                slot_close(move old)
+                tbl.hashes[slot] = 0u32
+                let base: u64 = slot * k
+                for i in 0u64..k {
+                    tbl.label_pool[base + i] = ""
+                }
+                if slot < tbl.rendered.len() {
+                    tbl.rendered[slot] = ""
+                }
+                tbl.free_slots.push(slot.to_u32())
+                tbl.live_count -= 1u64
+                tbl.sorted_dirty = true
+                tbl.rendered_dirty = true
+                return true
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+}
+
+priv fn cmp_pool_slots(pool: [str], k: u64, a: u32, b: u32) -> std.Ordering {
+    let ba: u64 = a.to_u64() * k
+    let bb: u64 = b.to_u64() * k
+    for i in 0u64..k {
+        let ord: std.Ordering = std.Ord.cmp(pool[ba + i], pool[bb + i])
+        if !(ord is std.Ordering.Equal) {
+            return ord
+        }
+    }
+    std.Ordering.Equal
+}
+
+/// Ensures `tbl.sorted_slots` contains every live slot sorted lexicographically by label values.
+/// Only re-sorts when `sorted_dirty` is `true` (after an insert, remove, or clear).
+priv fn master_ensure_sorted(mut tbl: MasterTable) {
+    if !tbl.sorted_dirty {
+        return
+    }
+    tbl.sorted_slots.clear()
+    tbl.sorted_slots.reserve(tbl.live_count)
+    for i in 0u64..tbl.slots.len() {
+        if !slot_is_empty(tbl.slots[i]) {
+            tbl.sorted_slots.push(i.to_u32())
+        }
+    }
+    let n: u64 = tbl.sorted_slots.len()
+    let k: u64 = tbl.num_labels
+    if n > 1u64 && k > 0u64 {
+        let pool: [str] = tbl.label_pool.view_of()
+        if n <= 32u64 {
+            for i in 1u64..n {
+                let key_slot: u32 = tbl.sorted_slots[i]
+                let j: u64 = i
+                while j > 0u64 {
+                    let prev_slot: u32 = tbl.sorted_slots[j - 1u64]
+                    let ord: std.Ordering = cmp_pool_slots(pool, k, prev_slot, key_slot)
+                    if ord is std.Ordering.Greater {
+                        tbl.sorted_slots[j] = prev_slot
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+                tbl.sorted_slots[j] = key_slot
+            }
+        } else {
+            let scratch: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                scratch.push(0u32)
+            }
+            let width: u64 = 1u64
+            while width < n {
+                let lo: u64 = 0u64
+                while lo < n {
+                    let mid: u64 = if lo + width < n { lo + width } else { n }
+                    let hi: u64 = if lo + (width << 1u64) < n { lo + (width << 1u64) } else { n }
+                    let l: u64 = lo
+                    let r: u64 = mid
+                    let out_i: u64 = lo
+                    while l < mid && r < hi {
+                        let ls: u32 = tbl.sorted_slots[l]
+                        let rs: u32 = tbl.sorted_slots[r]
+                        let ord: std.Ordering = cmp_pool_slots(pool, k, ls, rs)
+                        if !(ord is std.Ordering.Greater) {
+                            scratch[out_i] = ls
+                            l += 1u64
+                        } else {
+                            scratch[out_i] = rs
+                            r += 1u64
+                        }
+                        out_i += 1u64
+                    }
+                    while l < mid {
+                        scratch[out_i] = tbl.sorted_slots[l]
+                        l += 1u64
+                        out_i += 1u64
+                    }
+                    while r < hi {
+                        scratch[out_i] = tbl.sorted_slots[r]
+                        r += 1u64
+                        out_i += 1u64
+                    }
+                    for p in lo..hi {
+                        tbl.sorted_slots[p] = scratch[p]
+                    }
+                    lo += width << 1u64
+                }
+                width = width << 1u64
+            }
+        }
+    }
+    tbl.sorted_dirty = false
+}
+
+/// Lazily populates `tbl.rendered` on export for every live slot whose rendered label string
+/// has not yet been built. Subsequent scrapes incur zero rendering work.
+priv fn master_ensure_rendered(mut tbl: MasterTable) {
+    if !tbl.rendered_dirty {
+        return
+    }
+    let k: u64 = tbl.num_labels
+    if k == 0u64 {
+        tbl.rendered_dirty = false
+        return
+    }
+    let n_slots: u64 = tbl.slots.len()
+    if tbl.rendered.len() < n_slots {
+        tbl.rendered.reserve(n_slots - tbl.rendered.len())
+        while tbl.rendered.len() < n_slots {
+            tbl.rendered.push("")
+        }
+    }
+    let names: [str] = tbl.label_names.view_of()
+    let pool: [str] = tbl.label_pool.view_of()
+    for i in 0u64..tbl.sorted_slots.len() {
+        let slot: u64 = tbl.sorted_slots[i].to_u64()
+        if tbl.rendered[slot].is_empty() {
+            let base: u64 = slot * k
+            tbl.rendered[slot] = render_label_values(names, pool[base..(base + k)])
+        }
+    }
+    tbl.rendered_dirty = false
+}
+
+priv fn vec_store_cache_entry(
+    core: MetricVecCore,
+    stripe: u64,
+    gen_before: u64,
+    h: u64,
+    label_values: [str],
+    move metric: MetricSlot,
+) {
+    if std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire) != gen_before {
+        slot_close(move metric)
+        return
+    }
+    let pending: MetricSlot = move metric
+    let rs: [std.sync.CachePadded<std.sync.Mutex<ReaderCache>>] = core.readers.view_of()
+    let leftover: MetricSlot = std.sync.Mutex.with<ReaderCache, MetricSlot>(
+        rs[stripe].value,
+        |mut cache: ReaderCache| -> MetricSlot {
+            let cur_gen: u64 = std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire)
+            if cur_gen != gen_before {
+                return MetricSlot.Empty
+            }
+            if cache.seen_gen != cur_gen {
+                reader_cache_clear(mut cache)
+                cache.seen_gen = cur_gen
+            }
+            reader_cache_ensure_slots(mut cache)
+            let s: u64 = (h >> 6u64) & VEC_CACHE_MASK
+            let incoming: MetricSlot = std.mem.replace(mut pending, MetricSlot.Empty)
+            let prev: MetricSlot = std.mem.replace(mut cache.slots[s].metric, move incoming)
+            cache.slots[s].hash = h
+            cache.slots[s].labels = clone_str_slice(label_values)
+            move prev
+        },
+    )
+    slot_close(move pending)
+    slot_close(move leftover)
+}
+
+priv fn vec_try_reader_apply(
+    core: MetricVecCore,
+    stripe: u64,
+    cur_gen: u64,
+    h: u64,
+    label_values: [str],
+    op: MetricOp,
+) -> bool {
+    let rs: [std.sync.CachePadded<std.sync.Mutex<ReaderCache>>] = core.readers.view_of()
+    std.sync.Mutex.with<ReaderCache, bool>(
+        rs[stripe].value,
+        |mut cache: ReaderCache| -> bool {
+            if cache.seen_gen != cur_gen {
+                reader_cache_clear(mut cache)
+                cache.seen_gen = cur_gen
+                return false
+            }
+            if cache.slots.is_empty() {
+                return false
+            }
+            let s: u64 = (h >> 6u64) & VEC_CACHE_MASK
+            if cache.slots[s].hash == h && label_slice_eq(cache.slots[s].labels.view_of(), label_values) {
+                if !slot_is_empty(cache.slots[s].metric) {
+                    slot_apply_at(cache.slots[s].metric, op, stripe)
+                    return true
+                }
+            }
+            false
+        },
+    )
+}
+
+priv fn vec_master_apply_and_share(
+    core: MetricVecCore,
+    h: u64,
+    label_values: [str],
+    op: MetricOp,
+    stripe: u64,
+) -> (MetricSlot, u64) {
+    std.sync.Mutex.with<Vec<MasterTable>, (MetricSlot, u64)>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| -> (MetricSlot, u64) {
+            let gen_at: u64 = std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire)
+            match master_find_slot(box_tbl[0], h, label_values) {
+                .Some(slot) => {
+                    slot_apply_at(box_tbl[0].slots[slot], op, stripe)
+                    (slot_share(box_tbl[0].slots[slot]), gen_at)
+                },
+                .None => {
+                    let m: MetricSlot = slot_make(box_tbl[0].kind, box_tbl[0].total_created, box_tbl[0].spec)
+                    slot_apply_at(m, op, stripe)
+                    let copy_m: MetricSlot = slot_share(m)
+                    let _ = master_insert_entry(mut box_tbl[0], h, label_values, move m)
+                    (move copy_m, gen_at)
+                },
+            }
+        },
+    )
+}
+
+priv fn vec_master_try_apply(
+    core: MetricVecCore,
+    h: u64,
+    label_values: [str],
+    op: MetricOp,
+) -> Option<()> {
+    std.sync.Mutex.try_with<Vec<MasterTable>, ()>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| {
+            match master_find_slot(box_tbl[0], h, label_values) {
+                .Some(slot) => slot_apply_at(box_tbl[0].slots[slot], op, 0u64),
+                .None => {
+                    let m: MetricSlot = slot_make(box_tbl[0].kind, box_tbl[0].total_created, box_tbl[0].spec)
+                    slot_apply_at(m, op, 0u64)
+                    let _ = master_insert_entry(mut box_tbl[0], h, label_values, move m)
+                },
+            }
+        },
+    )
+}
+
+priv fn vec_apply_on_core(core: MetricVecCore, label_values: [str], op: MetricOp) -> bool {
+    if label_values.len != core.num_labels {
+        return false
+    }
+    let h: u64 = hash_label_slice(label_values)
+    let is_contended: bool = std.sync.Atomic.load<u8>(core.contended, std.sync.Ordering.Acquire) != 0u8
+    if is_contended {
+        let stripe: u64 = reader_stripe_index()
+        let cur_gen: u64 = std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire)
+        if vec_try_reader_apply(core, stripe, cur_gen, h, label_values, op) {
+            return true
+        }
+        let (cached, gen_at): (MetricSlot, u64) = vec_master_apply_and_share(core, h, label_values, op, stripe)
+        vec_store_cache_entry(core, stripe, gen_at, h, label_values, move cached)
+        return true
+    }
+
+    let tried: Option<()> = vec_master_try_apply(core, h, label_values, op)
+    if tried is .Some(_) {
+        return true
+    }
+
+    std.sync.Atomic.store<u8>(core.contended, 1u8, std.sync.Ordering.Release)
+    let stripe: u64 = reader_stripe_index()
+    let (cached, gen_at): (MetricSlot, u64) = vec_master_apply_and_share(core, h, label_values, op, stripe)
+    vec_store_cache_entry(core, stripe, gen_at, h, label_values, move cached)
+    true
+}
+
+priv fn vec_apply_or_create(
+    sh: std.sync.Shared<MetricVecCore>,
+    label_values: [str],
+    op: MetricOp,
+) fails { Error } {
+    let ok_len: bool = std.sync.Shared.with<MetricVecCore, bool>(sh, |core: MetricVecCore| -> bool {
+        vec_apply_on_core(core, label_values, op)
+    })
+    if !ok_len {
+        fail Error.LabelCountMismatch
+    }
+}
+
+priv fn vec_try_reader_get(
+    core: MetricVecCore,
+    stripe: u64,
+    cur_gen: u64,
+    h: u64,
+    label_values: [str],
+) -> MetricSlot {
+    let rs: [std.sync.CachePadded<std.sync.Mutex<ReaderCache>>] = core.readers.view_of()
+    std.sync.Mutex.with<ReaderCache, MetricSlot>(
+        rs[stripe].value,
+        |mut cache: ReaderCache| -> MetricSlot {
+            if cache.seen_gen != cur_gen {
+                reader_cache_clear(mut cache)
+                cache.seen_gen = cur_gen
+                return MetricSlot.Empty
+            }
+            if cache.slots.is_empty() {
+                return MetricSlot.Empty
+            }
+            let s: u64 = (h >> 6u64) & VEC_CACHE_MASK
+            if cache.slots[s].hash == h && label_slice_eq(cache.slots[s].labels.view_of(), label_values) {
+                return slot_share(cache.slots[s].metric)
+            }
+            MetricSlot.Empty
+        },
+    )
+}
+
+priv fn vec_master_get_and_gen(core: MetricVecCore, h: u64, label_values: [str]) -> (MetricSlot, u64) {
+    std.sync.Mutex.with<Vec<MasterTable>, (MetricSlot, u64)>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| -> (MetricSlot, u64) {
+            let gen_at: u64 = std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire)
+            match master_find_slot(box_tbl[0], h, label_values) {
+                .Some(slot) => (slot_share(box_tbl[0].slots[slot]), gen_at),
+                .None => {
+                    let m: MetricSlot = slot_make(box_tbl[0].kind, box_tbl[0].total_created, box_tbl[0].spec)
+                    let ret: MetricSlot = slot_share(m)
+                    let _ = master_insert_entry(mut box_tbl[0], h, label_values, move m)
+                    (move ret, gen_at)
+                },
+            }
+        },
+    )
+}
+
+priv fn vec_get_on_core(core: MetricVecCore, label_values: [str]) -> Result<MetricSlot, Error> {
+    if label_values.len != core.num_labels {
+        return Result<MetricSlot, Error>.Err(Error.LabelCountMismatch)
+    }
+    let h: u64 = hash_label_slice(label_values)
+    if std.sync.Atomic.load<u8>(core.contended, std.sync.Ordering.Acquire) != 0u8 {
+        let stripe: u64 = reader_stripe_index()
+        let cur_gen: u64 = std.sync.Atomic.load<u64>(core.gen, std.sync.Ordering.Acquire)
+        let from_cache: MetricSlot = vec_try_reader_get(core, stripe, cur_gen, h, label_values)
+        if !slot_is_empty(from_cache) {
+            return Result<MetricSlot, Error>.Ok(move from_cache)
+        }
+        slot_close(move from_cache)
+        let (out, gen_at): (MetricSlot, u64) = vec_master_get_and_gen(core, h, label_values)
+        let to_cache: MetricSlot = slot_share(out)
+        vec_store_cache_entry(core, stripe, gen_at, h, label_values, move to_cache)
+        return Result<MetricSlot, Error>.Ok(move out)
+    }
+    let tried: Option<MetricSlot> = std.sync.Mutex.try_with<Vec<MasterTable>, MetricSlot>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| -> MetricSlot {
+            match master_find_slot(box_tbl[0], h, label_values) {
+                .Some(slot) => slot_share(box_tbl[0].slots[slot]),
+                .None => {
+                    let m: MetricSlot = slot_make(box_tbl[0].kind, box_tbl[0].total_created, box_tbl[0].spec)
+                    let ret: MetricSlot = slot_share(m)
+                    let _ = master_insert_entry(mut box_tbl[0], h, label_values, move m)
+                    move ret
+                },
+            }
+        },
+    )
+    match move tried {
+        .Some(out) => Result<MetricSlot, Error>.Ok(move out),
+        .None => {
+            std.sync.Atomic.store<u8>(core.contended, 1u8, std.sync.Ordering.Release)
+            let stripe: u64 = reader_stripe_index()
+            let (out, gen_at): (MetricSlot, u64) = vec_master_get_and_gen(core, h, label_values)
+            let to_cache: MetricSlot = slot_share(out)
+            vec_store_cache_entry(core, stripe, gen_at, h, label_values, move to_cache)
+            Result<MetricSlot, Error>.Ok(move out)
+        },
+    }
+}
+
+priv fn vec_get_or_create_slot(
+    sh: std.sync.Shared<MetricVecCore>,
+    label_values: [str],
+) -> MetricSlot fails { Error } {
+    let res: Result<MetricSlot, Error> = std.sync.Shared.with<MetricVecCore, Result<MetricSlot, Error>>(
+        sh,
+        |core: MetricVecCore| -> Result<MetricSlot, Error> {
+            vec_get_on_core(core, label_values)
+        },
+    )
+    match move res {
+        .Ok(m) => move m,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn vec_lookup_on_core(core: MetricVecCore, label_values: [str]) -> Result<MetricSlot, Error> {
+    if label_values.len != core.num_labels {
+        return Result<MetricSlot, Error>.Err(Error.LabelCountMismatch)
+    }
+    let h: u64 = hash_label_slice(label_values)
+    let got: MetricSlot = std.sync.Mutex.with<Vec<MasterTable>, MetricSlot>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| -> MetricSlot {
+            match master_find_slot(box_tbl[0], h, label_values) {
+                .Some(slot) => slot_share(box_tbl[0].slots[slot]),
+                .None => MetricSlot.Empty,
+            }
+        },
+    )
+    Result<MetricSlot, Error>.Ok(move got)
+}
+
+priv fn vec_lookup_existing_slot(
+    sh: std.sync.Shared<MetricVecCore>,
+    label_values: [str],
+) -> MetricSlot fails { Error } {
+    let res: Result<MetricSlot, Error> = std.sync.Shared.with<MetricVecCore, Result<MetricSlot, Error>>(
+        sh,
+        |core: MetricVecCore| -> Result<MetricSlot, Error> {
+            vec_lookup_on_core(core, label_values)
+        },
+    )
+    match move res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn vec_remove_on_core(core: MetricVecCore, label_values: [str]) -> Result<bool, Error> {
+    if label_values.len != core.num_labels {
+        return Result<bool, Error>.Err(Error.LabelCountMismatch)
+    }
+    let h: u64 = hash_label_slice(label_values)
+    let removed: bool = std.sync.Mutex.with<Vec<MasterTable>, bool>(
+        core.master,
+        |mut box_tbl: Vec<MasterTable>| -> bool {
+            let ok: bool = master_remove_entry(mut box_tbl[0], h, label_values)
+            if ok {
+                let _ = std.sync.Atomic.fetch_add<u64>(core.gen, 1u64, std.sync.Ordering.Release)
+            }
+            ok
+        },
+    )
+    Result<bool, Error>.Ok(removed)
+}
+
+priv fn vec_remove_series(sh: std.sync.Shared<MetricVecCore>, label_values: [str]) -> bool fails { Error } {
+    let res: Result<bool, Error> = std.sync.Shared.with<MetricVecCore, Result<bool, Error>>(
+        sh,
+        |core: MetricVecCore| -> Result<bool, Error> {
+            vec_remove_on_core(core, label_values)
+        },
+    )
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn vec_clear_on_core(core: MetricVecCore) {
+    std.sync.Mutex.with<Vec<MasterTable>, ()>(core.master, |mut box_tbl: Vec<MasterTable>| {
+        while !box_tbl[0].slots.is_empty() {
+            match move (try box_tbl[0].slots.pop()) {
+                .Ok(s) => slot_close(move s),
+                .Err(_) => break,
+            }
+        }
+        box_tbl[0].buckets.clear()
+        box_tbl[0].hashes.clear()
+        box_tbl[0].label_pool.clear()
+        box_tbl[0].rendered.clear()
+        box_tbl[0].free_slots.clear()
+        box_tbl[0].sorted_slots.clear()
+        box_tbl[0].used_buckets = 0u64
+        box_tbl[0].live_count = 0u64
+        box_tbl[0].sorted_dirty = false
+        box_tbl[0].rendered_dirty = false
+        let _ = std.sync.Atomic.fetch_add<u64>(core.gen, 1u64, std.sync.Ordering.Release)
+    })
+}
+
+priv fn vec_clear_series(sh: std.sync.Shared<MetricVecCore>) {
+    std.sync.Shared.with<MetricVecCore, ()>(sh, |core: MetricVecCore| {
+        vec_clear_on_core(core)
+    })
+}
+
+priv fn vec_len_on_core(core: MetricVecCore) -> u64 {
+    std.sync.Mutex.with<Vec<MasterTable>, u64>(core.master, |mut box_tbl: Vec<MasterTable>| -> u64 {
+        box_tbl[0].live_count
+    })
+}
+
+priv fn vec_len(sh: std.sync.Shared<MetricVecCore>) -> u64 {
+    std.sync.Shared.with<MetricVecCore, u64>(sh, |core: MetricVecCore| -> u64 {
+        vec_len_on_core(core)
+    })
+}
+
+priv fn vec_names_on_core(core: MetricVecCore) -> Vec<str> {
+    std.sync.Mutex.with<Vec<MasterTable>, Vec<str>>(core.master, |mut box_tbl: Vec<MasterTable>| -> Vec<str> {
+        clone_str_slice(box_tbl[0].label_names.view_of())
+    })
+}
+
+priv fn vec_label_names(sh: std.sync.Shared<MetricVecCore>) -> Vec<str> {
+    std.sync.Shared.with<MetricVecCore, Vec<str>>(sh, |core: MetricVecCore| -> Vec<str> {
+        vec_names_on_core(core)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CounterVec
+// ---------------------------------------------------------------------------
+
+/// Thread-safe labeled family of monotonic `u64` [[Counter]] metrics.
+pub struct CounterVec {
+    priv inner: std.sync.Shared<MetricVecCore>,
+}
+
+/// Creates a new `CounterVec` with the declared `label_names`.
+pub fn CounterVec.new(label_names: [str]) -> CounterVec fails { Error } {
+    CounterVec {
+        inner: metric_vec_core_new(SlotKind.Counter, label_names, true, Option<std.sync.Shared<HistogramSpec>>.None)?,
+    }
+}
+
+/// Returns another handle sharing the same underlying `CounterVec`.
+@inline
+pub fn CounterVec.share(v: CounterVec) -> CounterVec {
+    CounterVec { inner: std.sync.Shared.share<MetricVecCore>(v.inner) }
+}
+
+/// Releases this handle to the `CounterVec`.
+pub fn CounterVec.close(move v: CounterVec) {
+    let CounterVec { inner } = move v
+    metric_vec_core_close(move inner)
+}
+
+/// Returns a copy of the declared label names.
+pub fn CounterVec.label_names(v: CounterVec) -> Vec<str> {
+    vec_label_names(v.inner)
+}
+
+/// Returns the number of active label series in `v`.
+pub fn CounterVec.len(v: CounterVec) -> u64 {
+    vec_len(v.inner)
+}
+
+/// Returns a [[Counter]] handle for `label_values`, creating the series if absent.
+/// Pre-resolving a handle avoids map lookups on hot update loops.
+pub fn CounterVec.get_or_create(v: CounterVec, label_values: [str]) -> Counter fails { Error } {
+    match move vec_get_or_create_slot(v.inner, label_values)? {
+        .CounterCompact { box_cell } => Counter { inner: CounterInner.Compact { box_cell: move box_cell } },
+        .CounterStriped { core } => Counter { inner: CounterInner.Striped { core: move core } },
+        other => {
+            slot_close(move other)
+            assert false
+            Counter.new()
+        },
+    }
+}
+
+/// Increments the counter series for `label_values` by `1`.
+pub fn CounterVec.inc(v: CounterVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddU64 { delta: 1u64 })?
+}
+
+/// Adds `delta` to the counter series for `label_values`.
+pub fn CounterVec.add(v: CounterVec, label_values: [str], delta: u64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddU64 { delta })?
+}
+
+/// Returns the current value for `label_values`, or `.None` if that series does not exist.
+pub fn CounterVec.get(v: CounterVec, label_values: [str]) -> Option<u64> fails { Error } {
+    match move vec_lookup_existing_slot(v.inner, label_values)? {
+        .CounterCompact { box_cell } => {
+            let val: u64 = counter_compact_get(box_cell)
+            std.sync.Shared.release<CounterCompactBox>(move box_cell)
+            Option<u64>.Some(val)
+        },
+        .CounterStriped { core } => {
+            let val: u64 = counter_striped_get(core)
+            std.sync.Shared.release<CounterStripedCore>(move core)
+            Option<u64>.Some(val)
+        },
+        other => {
+            slot_close(move other)
+            Option<u64>.None
+        },
+    }
+}
+
+/// Removes the series for `label_values`, returning `true` if it existed.
+pub fn CounterVec.remove(v: CounterVec, label_values: [str]) -> bool fails { Error } {
+    vec_remove_series(v.inner, label_values)?
+}
+
+/// Removes all series from `v`.
+pub fn CounterVec.clear(v: CounterVec) {
+    vec_clear_series(v.inner)
+}
+
+// ---------------------------------------------------------------------------
+// FloatCounterVec
+// ---------------------------------------------------------------------------
+
+/// Thread-safe labeled family of monotonic `f64` [[FloatCounter]] metrics.
+pub struct FloatCounterVec {
+    priv inner: std.sync.Shared<MetricVecCore>,
+}
+
+/// Creates a new `FloatCounterVec` with the declared `label_names`.
+pub fn FloatCounterVec.new(label_names: [str]) -> FloatCounterVec fails { Error } {
+    FloatCounterVec {
+        inner: metric_vec_core_new(SlotKind.FloatCounter, label_names, true, Option<std.sync.Shared<HistogramSpec>>.None)?,
+    }
+}
+
+/// Returns another handle sharing the same underlying `FloatCounterVec`.
+@inline
+pub fn FloatCounterVec.share(v: FloatCounterVec) -> FloatCounterVec {
+    FloatCounterVec { inner: std.sync.Shared.share<MetricVecCore>(v.inner) }
+}
+
+/// Releases this handle to the `FloatCounterVec`.
+pub fn FloatCounterVec.close(move v: FloatCounterVec) {
+    let FloatCounterVec { inner } = move v
+    metric_vec_core_close(move inner)
+}
+
+/// Returns a copy of the declared label names.
+pub fn FloatCounterVec.label_names(v: FloatCounterVec) -> Vec<str> {
+    vec_label_names(v.inner)
+}
+
+/// Returns the number of active label series in `v`.
+pub fn FloatCounterVec.len(v: FloatCounterVec) -> u64 {
+    vec_len(v.inner)
+}
+
+/// Returns a [[FloatCounter]] handle for `label_values`, creating the series if absent.
+pub fn FloatCounterVec.get_or_create(v: FloatCounterVec, label_values: [str]) -> FloatCounter fails { Error } {
+    match move vec_get_or_create_slot(v.inner, label_values)? {
+        .FloatCounterCompact { box_cell } => FloatCounter { inner: CounterInner.Compact { box_cell: move box_cell } },
+        .FloatCounterStriped { core } => FloatCounter { inner: CounterInner.Striped { core: move core } },
+        other => {
+            slot_close(move other)
+            assert false
+            FloatCounter.new()
+        },
+    }
+}
+
+/// Increments the float counter series for `label_values` by `1.0`.
+pub fn FloatCounterVec.inc(v: FloatCounterVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta: 1.0 })?
+}
+
+/// Adds non-negative `delta` to the float counter series for `label_values`.
+/// Validates `delta` before creating a new series so invalid deltas never pollute cardinality.
+pub fn FloatCounterVec.add(v: FloatCounterVec, label_values: [str], delta: f64) fails { Error } {
+    if delta.is_nan() {
+        fail Error.InvalidCounterDelta
+    }
+    if delta < 0.0 {
+        fail Error.NegativeCounterDelta
+    }
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta })?
+}
+
+/// Returns the current value for `label_values`, or `.None` if absent.
+pub fn FloatCounterVec.get(v: FloatCounterVec, label_values: [str]) -> Option<f64> fails { Error } {
+    match move vec_lookup_existing_slot(v.inner, label_values)? {
+        .FloatCounterCompact { box_cell } => {
+            let val: f64 = float_counter_compact_get(box_cell)
+            std.sync.Shared.release<CounterCompactBox>(move box_cell)
+            Option<f64>.Some(val)
+        },
+        .FloatCounterStriped { core } => {
+            let val: f64 = float_counter_striped_get(core)
+            std.sync.Shared.release<CounterStripedCore>(move core)
+            Option<f64>.Some(val)
+        },
+        other => {
+            slot_close(move other)
+            Option<f64>.None
+        },
+    }
+}
+
+/// Removes the series for `label_values`, returning `true` if it existed.
+pub fn FloatCounterVec.remove(v: FloatCounterVec, label_values: [str]) -> bool fails { Error } {
+    vec_remove_series(v.inner, label_values)?
+}
+
+/// Removes all series from `v`.
+pub fn FloatCounterVec.clear(v: FloatCounterVec) {
+    vec_clear_series(v.inner)
+}
+
+// ---------------------------------------------------------------------------
+// GaugeVec
+// ---------------------------------------------------------------------------
+
+/// Thread-safe labeled family of `i64` [[Gauge]] metrics.
+pub struct GaugeVec {
+    priv inner: std.sync.Shared<MetricVecCore>,
+}
+
+/// Creates a new `GaugeVec` with the declared `label_names`.
+pub fn GaugeVec.new(label_names: [str]) -> GaugeVec fails { Error } {
+    GaugeVec {
+        inner: metric_vec_core_new(SlotKind.Gauge, label_names, true, Option<std.sync.Shared<HistogramSpec>>.None)?,
+    }
+}
+
+/// Returns another handle sharing the same underlying `GaugeVec`.
+@inline
+pub fn GaugeVec.share(v: GaugeVec) -> GaugeVec {
+    GaugeVec { inner: std.sync.Shared.share<MetricVecCore>(v.inner) }
+}
+
+/// Releases this handle to the `GaugeVec`.
+pub fn GaugeVec.close(move v: GaugeVec) {
+    let GaugeVec { inner } = move v
+    metric_vec_core_close(move inner)
+}
+
+/// Returns a copy of the declared label names.
+pub fn GaugeVec.label_names(v: GaugeVec) -> Vec<str> {
+    vec_label_names(v.inner)
+}
+
+/// Returns the number of active label series in `v`.
+pub fn GaugeVec.len(v: GaugeVec) -> u64 {
+    vec_len(v.inner)
+}
+
+/// Returns a [[Gauge]] handle for `label_values`, creating the series if absent.
+pub fn GaugeVec.get_or_create(v: GaugeVec, label_values: [str]) -> Gauge fails { Error } {
+    match move vec_get_or_create_slot(v.inner, label_values)? {
+        .Gauge { box_cell } => Gauge { inner: move box_cell },
+        other => {
+            slot_close(move other)
+            assert false
+            Gauge.new()
+        },
+    }
+}
+
+/// Sets the gauge series for `label_values` to `value`.
+pub fn GaugeVec.set(v: GaugeVec, label_values: [str], value: i64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.SetI64 { val: value })?
+}
+
+/// Increments the gauge series for `label_values` by `1`.
+pub fn GaugeVec.inc(v: GaugeVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddI64 { delta: 1i64 })?
+}
+
+/// Decrements the gauge series for `label_values` by `1`.
+pub fn GaugeVec.dec(v: GaugeVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddI64 { delta: -1i64 })?
+}
+
+/// Adds `delta` to the gauge series for `label_values`.
+pub fn GaugeVec.add(v: GaugeVec, label_values: [str], delta: i64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddI64 { delta })?
+}
+
+/// Subtracts `delta` from the gauge series for `label_values`.
+pub fn GaugeVec.sub(v: GaugeVec, label_values: [str], delta: i64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddI64 { delta: 0i64.wrapping_sub(delta) })?
+}
+
+/// Returns the current value for `label_values`, or `.None` if absent.
+pub fn GaugeVec.get(v: GaugeVec, label_values: [str]) -> Option<i64> fails { Error } {
+    match move vec_lookup_existing_slot(v.inner, label_values)? {
+        .Gauge { box_cell } => {
+            let val: i64 = gauge_box_get(box_cell)
+            std.sync.Shared.release<GaugeBox>(move box_cell)
+            Option<i64>.Some(val)
+        },
+        other => {
+            slot_close(move other)
+            Option<i64>.None
+        },
+    }
+}
+
+/// Removes the series for `label_values`, returning `true` if it existed.
+pub fn GaugeVec.remove(v: GaugeVec, label_values: [str]) -> bool fails { Error } {
+    vec_remove_series(v.inner, label_values)?
+}
+
+/// Removes all series from `v`.
+pub fn GaugeVec.clear(v: GaugeVec) {
+    vec_clear_series(v.inner)
+}
+
+// ---------------------------------------------------------------------------
+// FloatGaugeVec
+// ---------------------------------------------------------------------------
+
+/// Thread-safe labeled family of `f64` [[FloatGauge]] metrics.
+pub struct FloatGaugeVec {
+    priv inner: std.sync.Shared<MetricVecCore>,
+}
+
+/// Creates a new `FloatGaugeVec` with the declared `label_names`.
+pub fn FloatGaugeVec.new(label_names: [str]) -> FloatGaugeVec fails { Error } {
+    FloatGaugeVec {
+        inner: metric_vec_core_new(SlotKind.FloatGauge, label_names, true, Option<std.sync.Shared<HistogramSpec>>.None)?,
+    }
+}
+
+/// Returns another handle sharing the same underlying `FloatGaugeVec`.
+@inline
+pub fn FloatGaugeVec.share(v: FloatGaugeVec) -> FloatGaugeVec {
+    FloatGaugeVec { inner: std.sync.Shared.share<MetricVecCore>(v.inner) }
+}
+
+/// Releases this handle to the `FloatGaugeVec`.
+pub fn FloatGaugeVec.close(move v: FloatGaugeVec) {
+    let FloatGaugeVec { inner } = move v
+    metric_vec_core_close(move inner)
+}
+
+/// Returns a copy of the declared label names.
+pub fn FloatGaugeVec.label_names(v: FloatGaugeVec) -> Vec<str> {
+    vec_label_names(v.inner)
+}
+
+/// Returns the number of active label series in `v`.
+pub fn FloatGaugeVec.len(v: FloatGaugeVec) -> u64 {
+    vec_len(v.inner)
+}
+
+/// Returns a [[FloatGauge]] handle for `label_values`, creating the series if absent.
+pub fn FloatGaugeVec.get_or_create(v: FloatGaugeVec, label_values: [str]) -> FloatGauge fails { Error } {
+    match move vec_get_or_create_slot(v.inner, label_values)? {
+        .FloatGauge { box_cell } => FloatGauge { inner: move box_cell },
+        other => {
+            slot_close(move other)
+            assert false
+            FloatGauge.new()
+        },
+    }
+}
+
+/// Sets the float gauge series for `label_values` to `value`.
+pub fn FloatGaugeVec.set(v: FloatGaugeVec, label_values: [str], value: f64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.SetF64 { val: value })?
+}
+
+/// Increments the float gauge series for `label_values` by `1.0`.
+pub fn FloatGaugeVec.inc(v: FloatGaugeVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta: 1.0 })?
+}
+
+/// Decrements the float gauge series for `label_values` by `1.0`.
+pub fn FloatGaugeVec.dec(v: FloatGaugeVec, label_values: [str]) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta: -1.0 })?
+}
+
+/// Adds `delta` to the float gauge series for `label_values`.
+pub fn FloatGaugeVec.add(v: FloatGaugeVec, label_values: [str], delta: f64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta })?
+}
+
+/// Subtracts `delta` from the float gauge series for `label_values`.
+pub fn FloatGaugeVec.sub(v: FloatGaugeVec, label_values: [str], delta: f64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.AddF64 { delta: 0.0 - delta })?
+}
+
+/// Returns the current value for `label_values`, or `.None` if absent.
+pub fn FloatGaugeVec.get(v: FloatGaugeVec, label_values: [str]) -> Option<f64> fails { Error } {
+    match move vec_lookup_existing_slot(v.inner, label_values)? {
+        .FloatGauge { box_cell } => {
+            let val: f64 = float_gauge_box_get(box_cell)
+            std.sync.Shared.release<FloatGaugeBox>(move box_cell)
+            Option<f64>.Some(val)
+        },
+        other => {
+            slot_close(move other)
+            Option<f64>.None
+        },
+    }
+}
+
+/// Removes the series for `label_values`, returning `true` if it existed.
+pub fn FloatGaugeVec.remove(v: FloatGaugeVec, label_values: [str]) -> bool fails { Error } {
+    vec_remove_series(v.inner, label_values)?
+}
+
+/// Removes all series from `v`.
+pub fn FloatGaugeVec.clear(v: FloatGaugeVec) {
+    vec_clear_series(v.inner)
+}
+
+// ---------------------------------------------------------------------------
+// HistogramVec
+// ---------------------------------------------------------------------------
+
+/// Thread-safe labeled family of [[Histogram]] metrics sharing validated upper bounds.
+pub struct HistogramVec {
+    priv spec: std.sync.Shared<HistogramSpec>,
+    priv inner: std.sync.Shared<MetricVecCore>,
+}
+
+/// Creates a new `HistogramVec` with `label_names` (rejecting `"le"`) and finite strictly
+/// increasing `buckets`.
+pub fn HistogramVec.new(label_names: [str], buckets: [f64]) -> HistogramVec fails { Error } {
+    let spec: std.sync.Shared<HistogramSpec> = histogram_spec_new(buckets)?
+    let spec_for_core: std.sync.Shared<HistogramSpec> = std.sync.Shared.share<HistogramSpec>(spec)
+    errdefer std.sync.Shared.release<HistogramSpec>(move spec)
+    let core: std.sync.Shared<MetricVecCore> = metric_vec_core_new(
+        SlotKind.Histogram,
+        label_names,
+        false,
+        Option<std.sync.Shared<HistogramSpec>>.Some(move spec_for_core),
+    )?
+    HistogramVec {
+        spec: move spec,
+        inner: move core,
+    }
+}
+
+/// Creates a new `HistogramVec` with Prometheus's default latency buckets.
+pub fn HistogramVec.with_default_buckets(label_names: [str]) -> HistogramVec fails { Error } {
+    let b: Vec<f64> = default_buckets()
+    HistogramVec.new(label_names, b.view_of())?
+}
+
+/// Returns another handle sharing the same underlying `HistogramVec`.
+@inline
+pub fn HistogramVec.share(v: HistogramVec) -> HistogramVec {
+    HistogramVec {
+        spec: std.sync.Shared.share<HistogramSpec>(v.spec),
+        inner: std.sync.Shared.share<MetricVecCore>(v.inner),
+    }
+}
+
+/// Releases this handle to the `HistogramVec`.
+pub fn HistogramVec.close(move v: HistogramVec) {
+    let HistogramVec { spec, inner } = move v
+    metric_vec_core_close(move inner)
+    std.sync.Shared.release<HistogramSpec>(move spec)
+}
+
+/// Returns a copy of the declared label names.
+pub fn HistogramVec.label_names(v: HistogramVec) -> Vec<str> {
+    vec_label_names(v.inner)
+}
+
+/// Returns a copy of the configured finite upper bounds.
+pub fn HistogramVec.bounds(v: HistogramVec) -> Vec<f64> {
+    clone_spec_bounds(v.spec)
+}
+
+/// Returns the number of active label series in `v`.
+pub fn HistogramVec.len(v: HistogramVec) -> u64 {
+    vec_len(v.inner)
+}
+
+/// Returns a [[Histogram]] handle for `label_values`, creating the series if absent.
+pub fn HistogramVec.get_or_create(v: HistogramVec, label_values: [str]) -> Histogram fails { Error } {
+    match move vec_get_or_create_slot(v.inner, label_values)? {
+        .Histogram { core } => Histogram { inner: move core },
+        other => {
+            slot_close(move other)
+            assert false
+            Histogram.with_default_buckets()
+        },
+    }
+}
+
+/// Records one observation `value` in the histogram series for `label_values`.
+pub fn HistogramVec.observe(v: HistogramVec, label_values: [str], value: f64) fails { Error } {
+    vec_apply_or_create(v.inner, label_values, MetricOp.Observe { val: value })?
+}
+
+/// Returns a cumulative snapshot for `label_values`, or `.None` if absent.
+pub fn HistogramVec.snapshot(v: HistogramVec, label_values: [str]) -> Option<HistogramSnapshot> fails { Error } {
+    match move vec_lookup_existing_slot(v.inner, label_values)? {
+        .Histogram { core } => {
+            let h: Histogram = Histogram { inner: move core }
+            let snap: HistogramSnapshot = h.snapshot()
+            h.close()
+            Option<HistogramSnapshot>.Some(move snap)
+        },
+        other => {
+            slot_close(move other)
+            Option<HistogramSnapshot>.None
+        },
+    }
+}
+
+/// Removes the series for `label_values`, returning `true` if it existed.
+pub fn HistogramVec.remove(v: HistogramVec, label_values: [str]) -> bool fails { Error } {
+    vec_remove_series(v.inner, label_values)?
+}
+
+/// Removes all series from `v`.
+pub fn HistogramVec.clear(v: HistogramVec) {
+    vec_clear_series(v.inner)
+}

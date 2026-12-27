@@ -1,0 +1,835 @@
+/// Fail-closed incremental byte patching for the two executable containers the pure-Blood
+/// toolchain emits. `patch_elf64_image` proves the window sits inside an executable `PT_LOAD`
+/// (and inside `.text` when the image names it) before it writes a byte, then re-parses both
+/// header tables to prove the patch corrupted nothing. `patch_macho64_image` proves the window
+/// sits strictly inside `__TEXT,__text` and never overlaps `LC_CODE_SIGNATURE`, applies it, and
+/// re-hashes **only** the 4 KiB pages the window dirtied inside the existing `CS_CodeDirectory`,
+/// so a one-page edit costs one SHA-256 page hash instead of a full `sign_adhoc` pass over the
+/// whole image. `elf64_find_symbol` locates the function a patch is aimed at by name. Every plan
+/// carries an optional expected pre-image, so a patch refuses rather than corrupts when the bytes
+/// are not what the caller believed. Zero `unsafe`, zero FFI, no filesystem: each function is a
+/// pure transformation of the image bytes it is handed.
+namespace binfmt
+
+/// `PF_X`: the program header segment is executable.
+pub const PF_X: u32 = 1
+/// The fixed 64-byte `Elf64_Ehdr` no patch window may touch.
+pub const ELF64_EHDR_LEN: u64 = 64
+/// `SHT_SYMTAB`: the linker's full symbol table.
+pub const SHT_SYMTAB: u32 = 2
+/// `SHT_DYNSYM`: the dynamic symbol table.
+pub const SHT_DYNSYM: u32 = 11
+/// `STT_FUNC`: the symbol names a function or other executable code.
+pub const STT_FUNC: u8 = 2
+/// The 4 KiB page a `CodeDirectory` hashes, in bytes: the same page size the directory stores.
+pub const PATCH_PAGE_BYTES: u64 = CS_PAGE_BYTES
+/// Maximum number of substring-only miss offsets cached in `seen_miss` per symbol table.
+priv const ELF64_SUBSTR_MISS_CAP: u64 = 4096u64
+
+/// One fail-closed byte patch: `new_bytes` replaces the same-length window at `file_offset`, and
+/// when `old_bytes` is non-empty the window must currently hold exactly those bytes (an empty
+/// pre-image means "overwrite whatever is there").
+pub struct PatchPlan {
+    pub file_offset: u64
+    pub old_bytes: Vec<u8>
+    pub new_bytes: Vec<u8>
+}
+
+/// A plan that overwrites its window without a pre-image check.
+pub fn patch_plan(file_offset: u64, new_bytes: [u8]) -> PatchPlan {
+    PatchPlan { file_offset: file_offset, old_bytes: [], new_bytes: std.slice.to_vec(new_bytes) }
+}
+
+/// A plan that refuses unless its window still holds `old_bytes`.
+pub fn patch_plan_checked(file_offset: u64, old_bytes: [u8], new_bytes: [u8]) -> PatchPlan {
+    PatchPlan { file_offset: file_offset, old_bytes: std.slice.to_vec(old_bytes), new_bytes: std.slice.to_vec(new_bytes) }
+}
+
+/// Why a patch is refused. Every variant names the fact that failed, so a caller can log the
+/// refusal instead of reading a partially patched image.
+@derive(Eq, Show, Copy)
+pub enum PatchError {
+    /// `new_bytes` is empty, so the patch would write nothing.
+    EmptyPatch
+    /// A pre-image was supplied at a different length than its replacement.
+    LengthMismatch { old_len: u64, new_len: u64 }
+    /// The window leaves the image.
+    OutOfBounds { at: u64, len: u64, image_len: u64 }
+    /// The image is not a little-endian 64-bit ELF.
+    NotElf64
+    /// The ELF is not `ET_EXEC`/`ET_DYN`, has bad fixed sizes, or has an unreadable `.shstrtab`.
+    UnsupportedElf
+    /// No executable `PT_LOAD` holds the whole window.
+    OutsideExecutableSegment { at: u64 }
+    /// A `.text` section exists and does not hold the whole window.
+    OutsideTextSection { at: u64 }
+    /// The window would overwrite the program- or section-header table.
+    OverlapsHeaderTable { at: u64 }
+    /// The window does not currently hold the plan's pre-image.
+    PreimageMismatch { at: u64 }
+    /// The program- or section-header table changed across the patch.
+    HeaderTableChanged { at: u64 }
+    /// The image is not a thin 64-bit Mach-O.
+    NotMachO64
+    /// A universal binary; patch one slice, never the container.
+    FatUnsupported
+    /// The Mach-O has no `LC_CODE_SIGNATURE`.
+    NoCodeSignature
+    /// The window overlaps the signature blob.
+    CrossesCodeSignature { at: u64 }
+    /// The Mach-O has no executable `__TEXT,__text` section.
+    NoTextSection
+    /// The window leaves `__TEXT,__text`.
+    OutsideMachText { at: u64 }
+    /// The signature blob is not one ad-hoc SHA-256 4 KiB `CS_CodeDirectory`.
+    BadCodeDirectory
+    /// A dirtied page has no hash slot inside the signature blob.
+    CodeSlotOutOfRange { page: u64 }
+}
+
+/// What an ELF64 patch proved and wrote.
+@derive(Eq, Show, Copy)
+pub struct ElfPatchReceipt {
+    /// First file offset the patch wrote.
+    pub file_offset: u64
+    /// Number of bytes the patch wrote.
+    pub len: u64
+    /// Virtual address of the executable `PT_LOAD` holding the window.
+    pub segment_vaddr: u64
+    /// File offset of that segment.
+    pub segment_offset: u64
+    /// File size of that segment.
+    pub segment_filesz: u64
+    /// 4 KiB pages the window touches (informational: ELF carries no page hashes).
+    pub pages_touched: u64
+}
+
+/// What a Mach-O patch proved, wrote and re-hashed.
+@derive(Eq, Show, Copy)
+pub struct MachPatchReceipt {
+    /// First file offset the patch wrote.
+    pub file_offset: u64
+    /// Number of code bytes the patch wrote.
+    pub len: u64
+    /// Virtual address of `__TEXT,__text`.
+    pub section_addr: u64
+    /// File offset of `__TEXT,__text`.
+    pub section_offset: u64
+    /// First 4 KiB page the patch dirtied.
+    pub first_page: u64
+    /// Number of `CodeDirectory` page hashes recomputed (1 for a one-page edit).
+    pub pages_rehashed: u64
+    /// File offset of the `CS_CodeDirectory` that was updated.
+    pub directory_offset: u64
+    /// File offset of the first re-hashed slot.
+    pub first_slot_offset: u64
+    /// Bytes in the image after the patch (the signature never changes its length).
+    pub image_len: u64
+}
+
+/// A function symbol resolved against the image that names it.
+@derive(Eq, Show, Copy)
+pub struct Elf64SymbolAt {
+    /// Virtual address the symbol names.
+    pub vaddr: u64
+    /// File offset that address translates to through its `PT_LOAD`.
+    pub file_offset: u64
+    /// Byte size the symbol table entry declares.
+    pub size: u64
+}
+
+/// The plan's window end, refusing an empty patch, a pre-image/replacement length mismatch and a
+/// window that leaves `image_len`.
+pub fn patch_window_ok(at: u64, old_len: u64, new_len: u64, image_len: u64) -> Result<u64, PatchError> {
+    if new_len == 0 { return .Err(.EmptyPatch) }
+    if old_len != 0 && old_len != new_len {
+        return .Err(.LengthMismatch { old_len: old_len, new_len: new_len })
+    }
+    let end: u64 = match checked_add(at, new_len) {
+        .Some(v) => v,
+        .None => return .Err(.OutOfBounds { at: at, len: new_len, image_len: image_len }),
+    }
+    if end > image_len { return .Err(.OutOfBounds { at: at, len: new_len, image_len: image_len }) }
+    .Ok(end)
+}
+
+/// Whether `[a, a + a_len)` shares a byte with `[b, b + b_len)`. An empty range shares nothing,
+/// and a range whose end would wrap answers "overlap" so an untrusted offset can never fail open.
+pub fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 { return false }
+    let a_end: u64 = match checked_add(a, a_len) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let b_end: u64 = match checked_add(b, b_len) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    a < b_end && b < a_end
+}
+
+/// `start / 4096`, the page index a file offset falls on.
+pub fn page_of(at: u64) -> u64 { at / PATCH_PAGE_BYTES }
+
+/// The SHA-256 of `bytes[at .. at + len)`, or all zeros when the range is empty or outside.
+pub fn region_digest(bytes: [u8], at: u64, len: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    if len == 0 || at > bytes.len || len > bytes.len - at { return out }
+    std.crypto.sha256_into(bytes[at..at + len], mut out)
+    out
+}
+
+/// Whether `bytes[at .. end)` still holds `old`; an empty `old` accepts anything.
+pub fn patch_preimage_ok(bytes: [u8], at: u64, end: u64, old: [u8]) -> bool {
+    if old.len == 0 { return true }
+    if at > bytes.len || end > bytes.len || end < at || old.len != end - at { return false }
+    std.bytes.eq(bytes[at..end], old)
+}
+
+/// Overwrites `image[at .. at + new.len)` with `new`; the caller has already proved the window.
+pub fn patch_write(mut image: Vec<u8>, at: u64, new: [u8]) {
+    if at >= image.len() || new.len == 0 { return }
+    let avail: u64 = image.len() - at
+    let take: u64 = if new.len < avail { new.len } else { avail }
+    let _ = std.slice.copy_bytes(mut image.slice_mut(at, at + take), new[0..take])
+}
+
+/// The first `PT_LOAD` that is executable and holds `[at, end)` inside its file bytes.
+pub fn find_executable_segment(file: Elf64File, at: u64, end: u64, image_len: u64) -> Option<Phdr> {
+    let i: u64 = 0
+    while i < file.phdrs.len() {
+        let ph: Phdr = file.phdrs[i]
+        if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0 {
+            let seg_end: Option<u64> = checked_add(ph.p_offset, ph.p_filesz)
+            if seg_end is .Some(stop) {
+                if at >= ph.p_offset && end <= stop && stop <= image_len { return .Some(ph) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The `(value, size)` of the first defined symbol called `name` in `.symtab` or `.dynsym`.
+/// Function symbols win over any other definition that shares the name, so a data label never
+/// shadows the code a caller asked for.
+pub fn elf64_symbol_vaddr(bytes: [u8], file: Elf64File, name: str) -> Option<(u64, u64)> {
+    elf64_symbol_vaddr_matching(bytes, file, name, true)
+}
+
+/// Result of scanning one ELF64 string table for a non-empty, NUL-free, U+FFFD-free needle.
+///
+/// `min_pos` is the image-byte offset where the NUL-delimited segment containing the first
+/// occurrence of the needle begins (initialized to `st_off` when absent), so no `pos < min_pos`
+/// can match. Callers inspect four mutually exclusive priority states:
+/// - `skip_tab`: no symbol in the table can match (the needle is absent, or `exact` is true and
+///   its sole occurrence is not NUL- or `st_end`-terminated; `unique` is also true in that case).
+/// - `!skip_tab && unique`: the needle occurs once; a symbol matches iff `name_off` lies in the
+///   inclusive range `[uniq_lo, uniq_hi]`.
+/// - `!skip_tab && use_spans`: `!exact` and the needle occurs more than once; sorted disjoint
+///   inclusive `(seg_lo, last_match)` image-byte spans were appended to the caller's `match_spans`.
+/// - `!skip_tab && !unique && !use_spans`: `exact` is true and the needle occurs more than once;
+///   the caller checks each symbol directly while skipping any `pos < min_pos`.
+@derive(Copy)
+priv struct Elf64StrtabIndex {
+    priv unique: bool
+    priv uniq_lo: u64
+    priv uniq_hi: u64
+    priv min_pos: u64
+    priv skip_tab: bool
+    priv use_spans: bool
+}
+
+/// Returns the last start index of `nb` (`nb.len > 0`) in `bytes[from..end]` in O(end - from)
+/// time using KMP, lazily initializing the prefix table `lps` once per caller scan.
+/// Returns `from` when `nb` does not appear (callers pass an already-matched start `from`).
+priv fn kmp_last_match(bytes: [u8], from: u64, end: u64, nb: [u8], mut lps: Vec<u64>) -> u64 {
+    let m: u64 = nb.len
+    if m == 0u64 || end <= from || end - from < m { return from }
+    if lps.is_empty() {
+        lps = Vec.filled<u64>(m, 0u64)
+        let len: u64 = 0u64
+        let i: u64 = 1u64
+        while i < m {
+            while len > 0u64 && nb[i] != nb[len] { len = lps[len - 1u64] }
+            if nb[i] == nb[len] { len += 1u64 }
+            lps[i] = len
+            i += 1u64
+        }
+    }
+    let last: u64 = from
+    let j: u64 = 0u64
+    let i: u64 = from
+    while i < end {
+        let b: u8 = bytes[i]
+        while j > 0u64 && b != nb[j] { j = lps[j - 1u64] }
+        if b == nb[j] { j += 1u64 }
+        if j == m {
+            last = i + 1u64 - m
+            j = lps[j - 1u64]
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// Scans `bytes[st_off..st_end]` once for `nb` (`nb.len > 0`, NUL-free, U+FFFD-free) and appends
+/// sorted disjoint inclusive `(seg_lo, last_match)` image-byte spans to `match_spans` when `exact`
+/// is false and `nb` occurs more than once.
+/// Precondition: `st_off <= st_end <= bytes.len`.
+priv fn prescan_elf64_strtab(bytes: [u8], st_off: u64, st_end: u64, nb: [u8], exact: bool, mut match_spans: Vec<(u64, u64)>) -> Elf64StrtabIndex {
+    let unique: bool = false
+    let uniq_lo: u64 = 0u64
+    let uniq_hi: u64 = 0u64
+    let min_pos: u64 = st_off
+    let skip_tab: bool = false
+    let use_spans: bool = false
+    let h0: u64 = std.bytes.find(bytes, st_off, st_end, nb)
+    if h0 >= st_end {
+        skip_tab = true
+    } else {
+        let lo: u64 = h0
+        while lo > st_off && bytes[lo - 1u64] != 0u8 { lo -= 1u64 }
+        min_pos = lo
+        let h1: u64 = std.bytes.find(bytes, h0 + 1u64, st_end, nb)
+        if h1 >= st_end {
+            unique = true
+            uniq_lo = if exact { h0 - st_off } else { lo - st_off }
+            uniq_hi = h0 - st_off
+            if exact && h0 + nb.len < st_end && bytes[h0 + nb.len] != 0u8 { skip_tab = true }
+        } else if !exact {
+            use_spans = true
+            let lps: Vec<u64> = []
+            let cur: u64 = h0
+            let cur_lo: u64 = lo
+            loop {
+                let end: u64 = std.bytes.find_byte(bytes, cur + nb.len, st_end, 0u8)
+                let last: u64 = if !lps.is_empty() {
+                    kmp_last_match(bytes, cur, end, nb, mut lps)
+                } else {
+                    let l: u64 = cur
+                    loop {
+                        let nxt: u64 = std.bytes.find(bytes, l + 1u64, end, nb)
+                        if nxt >= end { break }
+                        let overlap: bool = nxt - l < nb.len
+                        l = nxt
+                        if overlap {
+                            l = kmp_last_match(bytes, nxt, end, nb, mut lps)
+                            break
+                        }
+                    }
+                    l
+                }
+                match_spans.push((cur_lo, last))
+                if end >= st_end { break }
+                let next_h: u64 = std.bytes.find(bytes, end + 1u64, st_end, nb)
+                if next_h >= st_end { break }
+                let nlo: u64 = next_h
+                while nlo > end + 1u64 && bytes[nlo - 1u64] != 0u8 { nlo -= 1u64 }
+                cur = next_h
+                cur_lo = nlo
+            }
+        }
+    }
+    Elf64StrtabIndex {
+        unique: unique
+        uniq_lo: uniq_lo
+        uniq_hi: uniq_hi
+        min_pos: min_pos
+        skip_tab: skip_tab
+        use_spans: use_spans
+    }
+}
+
+/// Whether `pos` lies inside any sorted, disjoint inclusive `(lo, hi)` span.
+@inline
+priv fn in_elf64_match_spans(spans: [(u64, u64)], pos: u64) -> bool {
+    let slo: u64 = 0u64
+    let shi: u64 = spans.len
+    while slo < shi {
+        let mid: u64 = slo + ((shi - slo) >> 1u64)
+        if spans[mid].0 <= pos { slo = mid + 1u64 } else { shi = mid }
+    }
+    slo > 0u64 && pos <= spans[slo - 1u64].1
+}
+
+/// First index in sorted `vals` with `vals[i] > key`, or `vals.len` if none.
+@inline
+priv fn elf64_upper_bound_u64(vals: [u64], key: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = vals.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if vals[mid] <= key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Inserts half-open window `[lo, hi)` at `idx` (`idx <= mw_lo.len()`) into the parallel sorted
+/// disjoint miss-window lists.
+/// Precondition: `mw_lo.len() == mw_hi.len()`.
+priv fn insert_elf64_miss_window(mut mw_lo: Vec<u64>, mut mw_hi: Vec<u64>, idx: u64, lo: u64, hi: u64) {
+    let n: u64 = mw_lo.len()
+    mw_lo.push(lo)
+    mw_hi.push(hi)
+    let j: u64 = n
+    while j > idx {
+        let prev_lo: u64 = mw_lo[j - 1u64]
+        let prev_hi: u64 = mw_hi[j - 1u64]
+        mw_lo[j] = prev_lo
+        mw_hi[j] = prev_hi
+        j -= 1u64
+    }
+    mw_lo[idx] = lo
+    mw_hi[idx] = hi
+}
+
+/// The `(value, size)` of the first defined symbol whose name answers `matches`, where `exact`
+/// selects a whole-name comparison and otherwise a substring one (the mangled
+/// `blood$pkg.name$hash` spelling a linked image carries).
+pub fn elf64_symbol_vaddr_matching(bytes: [u8], file: Elf64File, needle: str, exact: bool) -> Option<(u64, u64)> {
+    let nb: [u8] = needle
+    if std.bytes.find_byte(nb, 0u64, nb.len, 0u8) < nb.len { return .None }
+    let has_fffd: bool = std.bytes.find(nb, 0u64, nb.len, "\u{FFFD}") < nb.len
+    let fallback: Option<(u64, u64)> = .None
+    let i: u64 = 0u64
+    while i < file.shdrs.len() {
+        let sh: Shdr = file.shdrs[i]
+        if (sh.sh_type == SHT_SYMTAB || sh.sh_type == SHT_DYNSYM) && sh.sh_link.to_u64() < file.shdrs.len() {
+            let strtab: Shdr = file.shdrs[sh.sh_link.to_u64()]
+            let entsize: u64 = if sh.sh_entsize >= 24u64 { sh.sh_entsize } else { 24u64 }
+            if span(bytes, sh.sh_offset, sh.sh_size) is .Some(syms) {
+                let count: u64 = syms.len / entsize
+                let st_off: u64 = strtab.sh_offset
+                let st_sz: u64 = strtab.sh_size
+                let st_in: bool = st_off <= bytes.len
+                let st_len: u64 = if st_in {
+                    let av: u64 = bytes.len - st_off
+                    if st_sz < av { st_sz } else { av }
+                } else { 0u64 }
+                let st_end: u64 = if st_in { st_off + st_len } else { 0u64 }
+                // Pre-scan strtab when needle is non-empty, NUL-free, and U+FFFD-free.
+                let unique: bool = false
+                let uniq_lo: u64 = 0u64
+                let uniq_hi: u64 = 0u64
+                let min_pos: u64 = st_off
+                let skip_tab: bool = false
+                let use_spans: bool = false
+                let match_spans: Vec<(u64, u64)> = []
+                let seen_miss: std.Set<u64> = std.Set.new<u64>()
+                // Single hot verified NUL-free, needle-free half-open suffix `[miss_lo, miss_hi)`
+                // ending at a NUL byte or `st_end` (empty when `miss_lo == miss_hi`), backed by a
+                // lazily populated, strictly bounded sorted disjoint list of long miss windows
+                // (always containing `[miss_lo, miss_hi)` when non-empty).
+                let scanned: u64 = 0u64
+                let miss_lo: u64 = 0u64
+                let miss_hi: u64 = 0u64
+                let mw_lo: Vec<u64> = []
+                let mw_hi: Vec<u64> = []
+                let min_seg: u64 = if (st_len >> 8u64) > 64u64 { st_len >> 8u64 } else { 64u64 }
+                let mw_cap: u64 = if count < 256u64 { count } else { 256u64 }
+                if !has_fffd && nb.len > 0u64 {
+                    if st_len < nb.len {
+                        skip_tab = true
+                    } else if count >= 64u64 && st_len <= count.wrapping_mul(128u64) {
+                        let idx: Elf64StrtabIndex = prescan_elf64_strtab(bytes, st_off, st_end, nb, exact, mut match_spans)
+                        unique = idx.unique
+                        uniq_lo = idx.uniq_lo
+                        uniq_hi = idx.uniq_hi
+                        min_pos = idx.min_pos
+                        skip_tab = idx.skip_tab
+                        use_spans = idx.use_spans
+                    }
+                } else if has_fffd && count >= 64u64 && st_in && std.bytes.is_ascii(bytes[st_off..st_end]) {
+                    skip_tab = true
+                }
+                if !skip_tab {
+                    let k: u64 = 0u64
+                    let at: u64 = 0u64
+                    while k < count {
+                        let shndx: u16 = std.bytes.load_u16_le(syms, at + 6u64)
+                        let info: u8 = syms[at + 4u64]
+                        if shndx != 0u16 && ((info & 0xFu8) == STT_FUNC || fallback is .None) {
+                            let value: u64 = std.bytes.load_u64_le(syms, at + 8u64)
+                            let name_off: u64 = std.bytes.load_u32_le(syms, at).to_u64()
+                            if value != 0u64 && name_off < st_sz {
+                                let hit: bool = if st_in && name_off < st_len {
+                                    let pos: u64 = st_off + name_off
+                                    if !has_fffd {
+                                        if unique {
+                                            name_off >= uniq_lo && name_off <= uniq_hi
+                                        } else if nb.len == 0u64 {
+                                            !exact || bytes[pos] == 0u8
+                                        } else if pos < min_pos {
+                                            false
+                                        } else if exact {
+                                            let rem: u64 = st_end - pos
+                                            if nb.len > rem || (nb.len < rem && bytes[pos + nb.len] != 0u8)
+                                                || bytes[pos] != nb[0u64] || bytes[pos + nb.len - 1u64] != nb[nb.len - 1u64]
+                                                || (count >= 64u64 && seen_miss.contains(name_off))
+                                            {
+                                                false
+                                            } else if std.bytes.eq(bytes[pos..pos + nb.len], nb) {
+                                                true
+                                            } else {
+                                                if count >= 64u64 { let _ = seen_miss.insert(name_off) }
+                                                false
+                                            }
+                                        } else if use_spans {
+                                            in_elf64_match_spans(match_spans.view_of(), pos)
+                                        } else if pos >= miss_lo && pos < miss_hi {
+                                            false
+                                        } else if !seen_miss.is_empty() && seen_miss.contains(name_off) {
+                                            false
+                                        } else {
+                                            let mw_len: u64 = mw_lo.len()
+                                            let cached: bool = false
+                                            let next_idx: u64 = 0u64
+                                            let has_next: bool = false
+                                            let next_lo: u64 = st_end
+                                            let next_hi: u64 = st_end
+                                            if mw_len > 0u64 {
+                                                next_idx = elf64_upper_bound_u64(mw_lo.view_of(), pos)
+                                                if next_idx > 0u64 && pos < mw_hi[next_idx - 1u64] {
+                                                    miss_lo = mw_lo[next_idx - 1u64]
+                                                    miss_hi = mw_hi[next_idx - 1u64]
+                                                    cached = true
+                                                } else if next_idx < mw_len {
+                                                    has_next = true
+                                                    next_lo = mw_lo[next_idx]
+                                                    next_hi = mw_hi[next_idx]
+                                                }
+                                            } else if miss_lo < miss_hi && pos < miss_lo {
+                                                has_next = true
+                                                next_lo = miss_lo
+                                                next_hi = miss_hi
+                                            }
+                                            if cached {
+                                                false
+                                            } else {
+                                                if scanned >= st_len {
+                                                    match_spans.clear()
+                                                    let idx: Elf64StrtabIndex = prescan_elf64_strtab(bytes, st_off, st_end, nb, false, mut match_spans)
+                                                    unique = idx.unique
+                                                    uniq_lo = idx.uniq_lo
+                                                    uniq_hi = idx.uniq_hi
+                                                    min_pos = idx.min_pos
+                                                    skip_tab = idx.skip_tab
+                                                    use_spans = idx.use_spans
+                                                    if skip_tab || pos < min_pos {
+                                                        false
+                                                    } else if unique {
+                                                        name_off >= uniq_lo && name_off <= uniq_hi
+                                                    } else {
+                                                        in_elf64_match_spans(match_spans.view_of(), pos)
+                                                    }
+                                                } else {
+                                                let raw_end: u64 = std.bytes.find_byte(bytes, pos, next_lo, 0u8)
+                                                let hit_next: bool = has_next && raw_end == next_lo
+                                                let end: u64 = if hit_next { next_hi } else { raw_end }
+                                                let find_end: u64 = if hit_next {
+                                                    let tail: u64 = nb.len - 1u64
+                                                    if next_hi - next_lo > tail { next_lo + tail } else { next_hi }
+                                                } else {
+                                                    end
+                                                }
+                                                scanned = scanned.saturating_add(raw_end - pos)
+                                                let ok: bool = if find_end - pos >= nb.len {
+                                                    scanned = scanned.saturating_add(find_end - pos)
+                                                    std.bytes.find(bytes, pos, find_end, nb) < find_end
+                                                } else {
+                                                    false
+                                                }
+                                                if !ok {
+                                                    if pos <= st_off && end >= st_end {
+                                                        skip_tab = true
+                                                    } else if hit_next {
+                                                        if mw_len > 0u64 { mw_lo[next_idx] = pos }
+                                                        miss_lo = pos
+                                                        miss_hi = end
+                                                    } else if end > pos {
+                                                        let cur_len: u64 = end - pos
+                                                        if mw_len > 0u64 {
+                                                            if cur_len >= min_seg && mw_len < mw_cap {
+                                                                insert_elf64_miss_window(mut mw_lo, mut mw_hi, next_idx, pos, end)
+                                                                miss_lo = pos
+                                                                miss_hi = end
+                                                            } else if cur_len >= 64u64 && seen_miss.len() < ELF64_SUBSTR_MISS_CAP {
+                                                                let _ = seen_miss.insert(name_off)
+                                                            }
+                                                        } else {
+                                                            let hot_len: u64 = miss_hi - miss_lo
+                                                            if hot_len == 0u64 {
+                                                                miss_lo = pos
+                                                                miss_hi = end
+                                                            } else if cur_len >= min_seg && hot_len >= min_seg && mw_cap >= 2u64 {
+                                                                if pos < miss_lo {
+                                                                    mw_lo.push(pos)
+                                                                    mw_hi.push(end)
+                                                                    mw_lo.push(miss_lo)
+                                                                    mw_hi.push(miss_hi)
+                                                                } else {
+                                                                    mw_lo.push(miss_lo)
+                                                                    mw_hi.push(miss_hi)
+                                                                    mw_lo.push(pos)
+                                                                    mw_hi.push(end)
+                                                                }
+                                                                miss_lo = pos
+                                                                miss_hi = end
+                                                            } else if cur_len > hot_len {
+                                                                miss_lo = pos
+                                                                miss_hi = end
+                                                            } else if cur_len >= 64u64 && seen_miss.len() < ELF64_SUBSTR_MISS_CAP {
+                                                                let _ = seen_miss.insert(name_off)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ok
+                                                }
+                                            }
+                                        }
+                                    } else if count >= 64u64 && seen_miss.contains(name_off) {
+                                        false
+                                    } else {
+                                        let end: u64 = std.bytes.find_byte(bytes, pos, st_end, 0u8)
+                                        let found: str = std.text.from_utf8_lossy(bytes[pos..end])
+                                        let ok: bool = if exact { found == needle } else { found.contains(needle) }
+                                        if !ok && count >= 64u64 { let _ = seen_miss.insert(name_off) }
+                                        ok
+                                    }
+                                } else if st_in && name_off == st_len {
+                                    nb.len == 0u64
+                                } else {
+                                    false
+                                }
+                                if skip_tab { break }
+                                if hit {
+                                    let entry: (u64, u64) = (value, std.bytes.load_u64_le(syms, at + 16u64))
+                                    if (info & 0xFu8) == STT_FUNC { return .Some(entry) }
+                                    fallback = .Some(entry)
+                                }
+                            }
+                        }
+                        k += 1u64
+                        at += entsize
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    fallback
+}
+
+/// The file coordinates of the defined symbol `name`, or `None` when no symbol table names it or
+/// its virtual address falls outside every `PT_LOAD`.
+pub fn elf64_find_symbol(bytes: [u8], file: Elf64File, name: str) -> Option<Elf64SymbolAt> {
+    let found: (u64, u64) = match elf64_symbol_vaddr(bytes, file, name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let value: u64 = found.0
+    let size: u64 = found.1
+    match vaddr_to_offset(file, value) {
+        .Some(off) => .Some(Elf64SymbolAt { vaddr: value, file_offset: off, size: size }),
+        .None => .None,
+    }
+}
+
+/// The file coordinates of the first defined function whose name contains `needle`, for the
+/// mangled `blood$pkg.name$hash` symbols the toolchain's own symbol table uses.
+pub fn elf64_find_mangled_symbol(bytes: [u8], file: Elf64File, needle: str) -> Option<Elf64SymbolAt> {
+    let found: (u64, u64) = match elf64_symbol_vaddr_matching(bytes, file, needle, false) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let value: u64 = found.0
+    let size: u64 = found.1
+    match vaddr_to_offset(file, value) {
+        .Some(off) => .Some(Elf64SymbolAt { vaddr: value, file_offset: off, size: size }),
+        .None => .None,
+    }
+}
+
+/// Patches one window of an ELF64 image in place. The window must sit inside an executable
+/// `PT_LOAD` (and inside `.text` when a section table names one), must not touch the 64-byte image
+/// header or either header table, and must match the plan's pre-image when one is given.
+/// Afterwards both header tables are compared against their pre-patch digests and the whole file is
+/// re-parsed, so a patch that moved a structural byte is a refusal rather than a broken binary.
+pub fn patch_elf64_image(mut image: Vec<u8>, plan: PatchPlan) -> Result<ElfPatchReceipt, PatchError> {
+    let image_len: u64 = image.len()
+    let at: u64 = plan.file_offset
+    let old: [u8] = plan.old_bytes.view_of()
+    let new: [u8] = plan.new_bytes.view_of()
+    let end: u64 = patch_window_ok(at, old.len, new.len, image_len)?
+    let file: Elf64File = match parse_elf64(image.view_of()) {
+        .Some(f) => f,
+        .None => return .Err(.NotElf64),
+    }
+    if !(file.ehdr.e_type == ET_EXEC || file.ehdr.e_type == ET_DYN) { return .Err(.UnsupportedElf) }
+    if file.ehdr.e_ehsize != 64 || file.ehdr.e_phentsize != 56 { return .Err(.UnsupportedElf) }
+    // A section-table entry size the reader does not decode would leave `shdrs` empty and skip the
+    // `.text` proof, so a table that exists must use the fixed 64-byte `Elf64_Shdr`.
+    if (file.ehdr.e_shoff != 0 || file.ehdr.e_shnum != 0) && file.ehdr.e_shentsize != 64 {
+        return .Err(.UnsupportedElf)
+    }
+    // The image header is not a section, and no plan has business inside its 64 bytes.
+    if ranges_overlap(at, new.len, 0, ELF64_EHDR_LEN) { return .Err(.OverlapsHeaderTable { at: 0 }) }
+    let ph_at: u64 = file.ehdr.e_phoff
+    // The parsed table's own length, not `e_phnum`: `SHN_XINDEX` puts the real count elsewhere.
+    let ph_len: u64 = file.phdrs.len() * file.ehdr.e_phentsize.to_u64()
+    let sh_at: u64 = file.ehdr.e_shoff
+    let sh_len: u64 = file.ehdr.e_shnum * file.ehdr.e_shentsize.to_u64()
+    if ranges_overlap(at, new.len, ph_at, ph_len) { return .Err(.OverlapsHeaderTable { at: ph_at }) }
+    if ranges_overlap(at, new.len, sh_at, sh_len) { return .Err(.OverlapsHeaderTable { at: sh_at }) }
+    let segment: Phdr = match find_executable_segment(file, at, end, image_len) {
+        .Some(ph) => ph,
+        .None => return .Err(.OutsideExecutableSegment { at: at }),
+    }
+    let text: Option<u64> = find_section(image.view_of(), file, ".text")
+    if text is .Some(index) {
+        let sh: Shdr = file.shdrs[index]
+        let sec_end: u64 = match checked_add(sh.sh_offset, sh.sh_size) {
+            .Some(v) => v,
+            .None => return .Err(.OutsideTextSection { at: at }),
+        }
+        if at < sh.sh_offset || end > sec_end { return .Err(.OutsideTextSection { at: at }) }
+    } else if file.shdrs.len() > 0 && file.ehdr.e_shstrndx != 0 {
+        // An unreadable or unterminated `.shstrtab` must not hide `.text` and skip its proof.
+        let shstr: [u8] = match section_bytes(image.view_of(), file, file.ehdr.e_shstrndx) {
+            .Some(raw) => raw,
+            .None => return .Err(.UnsupportedElf),
+        }
+        if shstr.len() == 0 || shstr[shstr.len() - 1] != 0u8 { return .Err(.UnsupportedElf) }
+        let i: u64 = 0
+        while i < file.shdrs.len() {
+            if file.shdrs[i].sh_name.to_u64() >= shstr.len() { return .Err(.UnsupportedElf) }
+            i += 1
+        }
+    }
+    if !patch_preimage_ok(image.view_of(), at, end, old) { return .Err(.PreimageMismatch { at: at }) }
+    let ph_before: [u8; 32] = region_digest(image.view_of(), ph_at, ph_len)
+    let sh_before: [u8; 32] = region_digest(image.view_of(), sh_at, sh_len)
+    patch_write(mut image, at, new)
+    if parse_elf64(image.view_of()) is .None { return .Err(.HeaderTableChanged { at: at }) }
+    if !std.bytes.eq(region_digest(image.view_of(), ph_at, ph_len), ph_before) {
+        return .Err(.HeaderTableChanged { at: ph_at })
+    }
+    if !std.bytes.eq(region_digest(image.view_of(), sh_at, sh_len), sh_before) {
+        return .Err(.HeaderTableChanged { at: sh_at })
+    }
+    .Ok(ElfPatchReceipt {
+        file_offset: at
+        len: new.len
+        segment_vaddr: segment.p_vaddr
+        segment_offset: segment.p_offset
+        segment_filesz: segment.p_filesz
+        pages_touched: page_of(end - 1) - page_of(at) + 1
+    })
+}
+
+/// A thin Mach-O 64 image, refusing a universal container explicitly.
+pub fn thin_macho(bytes: [u8]) -> Result<Mach64File, PatchError> {
+    match mach_magic(bytes) {
+        .Universal => .Err(.FatUnsupported),
+        .Other => .Err(.NotMachO64),
+        .Thin64 => match parse_macho64(bytes) {
+            .Some(f) => .Ok(f),
+            .None => .Err(.NotMachO64),
+        },
+    }
+}
+
+/// Whether the `[at, end)` window leaves `__TEXT,__text`, never touches `LC_CODE_SIGNATURE`, and
+/// never touches the load commands, answering the section it proved.
+pub fn macho_text_window(file: Mach64File, at: u64, end: u64, parts: SignatureParts) -> Result<Section64, PatchError> {
+    let sec: Section64 = match section_by_name(file, "__TEXT", "__text") {
+        .Some(s) => s,
+        .None => return .Err(.NoTextSection),
+    }
+    if !sec.executable() { return .Err(.NoTextSection) }
+    let sec_off: u64 = sec.offset.to_u64()
+    let sec_end: u64 = match checked_add(sec_off, sec.size) {
+        .Some(v) => v,
+        .None => return .Err(.NoTextSection),
+    }
+    if at < sec_off || end > sec_end || end < at { return .Err(.OutsideMachText { at: at }) }
+    if ranges_overlap(at, end - at, parts.dataoff, parts.datasize) {
+        return .Err(.CrossesCodeSignature { at: parts.dataoff })
+    }
+    let cmds_end: u64 = match checked_add(32, file.header.sizeofcmds.to_u64()) {
+        .Some(v) => v,
+        .None => return .Err(.NotMachO64),
+    }
+    if ranges_overlap(at, end - at, 0, cmds_end) { return .Err(.OverlapsHeaderTable { at: at }) }
+    .Ok(sec)
+}
+
+/// Patches one window of a signed Mach-O 64 image in place and re-hashes exactly the 4 KiB pages
+/// the window dirtied in its existing `CS_CodeDirectory`. The window must sit strictly inside
+/// `__TEXT,__text`, must match the plan's pre-image when one is given, and is refused when the
+/// signature is missing or is not one ad-hoc SHA-256 4 KiB directory. Load commands are compared
+/// against their pre-patch digest afterwards, so a patch can never move the image's structure.
+pub fn patch_macho64_image(mut image: Vec<u8>, plan: PatchPlan) -> Result<MachPatchReceipt, PatchError> {
+    let image_len: u64 = image.len()
+    let at: u64 = plan.file_offset
+    let old: [u8] = plan.old_bytes.view_of()
+    let new: [u8] = plan.new_bytes.view_of()
+    let end: u64 = patch_window_ok(at, old.len, new.len, image_len)?
+    let file: Mach64File = thin_macho(image.view_of())?
+    let parts: SignatureParts = match signature_parts(file) {
+        .Some(p) => p,
+        .None => return .Err(.NoCodeSignature),
+    }
+    let sig_end: u64 = match checked_add(parts.dataoff, parts.datasize) {
+        .Some(v) => v,
+        .None => return .Err(.NoCodeSignature),
+    }
+    if sig_end > image_len { return .Err(.NoCodeSignature) }
+    let sec: Section64 = macho_text_window(file, at, end, parts)?
+    let dir: CodeDirectoryRef = read_code_directory(image.view_of(), parts) ?? (return .Err(.BadCodeDirectory))
+    let first_page: u64 = page_of(at)
+    let last_page: u64 = page_of(end - 1)
+    if end > dir.code_limit { return .Err(.CodeSlotOutOfRange { page: last_page }) }
+    let first_slot: u64 = dir.file_off + dir.hash_offset + first_page * CS_HASH_SIZE.to_u64()
+    let last_slot_end: u64 = dir.file_off + dir.hash_offset + (last_page + 1) * CS_HASH_SIZE.to_u64()
+    if last_slot_end > sig_end { return .Err(.CodeSlotOutOfRange { page: last_page }) }
+    if !patch_preimage_ok(image.view_of(), at, end, old) { return .Err(.PreimageMismatch { at: at }) }
+    let cmds_before: [u8; 32] = region_digest(image.view_of(), 0, 32 + file.header.sizeofcmds.to_u64())
+    patch_write(mut image, at, new)
+    let page: u64 = first_page
+    while page <= last_page {
+        let start: u64 = page * PATCH_PAGE_BYTES
+        let stop: u64 = if start + PATCH_PAGE_BYTES > dir.code_limit { dir.code_limit } else { start + PATCH_PAGE_BYTES }
+        let digest: [u8; 32] = [0u8; 32]
+        std.crypto.sha256_into(image.view_of()[start..stop], mut digest)
+        let slot: u64 = dir.file_off + dir.hash_offset + page * CS_HASH_SIZE.to_u64()
+        patch_write(mut image, slot, digest)
+        page += 1
+    }
+    if !std.bytes.eq(region_digest(image.view_of(), 0, 32 + file.header.sizeofcmds.to_u64()), cmds_before) {
+        return .Err(.HeaderTableChanged { at: 0 })
+    }
+    .Ok(MachPatchReceipt {
+        file_offset: at
+        len: new.len
+        section_addr: sec.addr
+        section_offset: sec.offset.to_u64()
+        first_page: first_page
+        pages_rehashed: last_page - first_page + 1
+        directory_offset: dir.file_off
+        first_slot_offset: first_slot
+        image_len: image_len
+    })
+}
+
+/// The `LC_CODE_SIGNATURE` bytes of a thin Mach-O, or `None` when it is unsigned or truncated.
+pub fn code_signature_bytes(bytes: [u8]) -> Option<[u8]> {
+    let file: Mach64File = match thin_macho(bytes) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let parts: SignatureParts = signature_parts(file)?
+    span(bytes, parts.dataoff, parts.datasize)
+}

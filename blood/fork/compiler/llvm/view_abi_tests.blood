@@ -1,0 +1,1778 @@
+/// View ABI, zero-count view emission, and thin/wide view operations.
+namespace compiler;
+
+priv fn view_wire(m: BirModule) -> BirWire {
+    BirWire {
+        target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false,
+        module: m.clone(), library: Option<AbiPlan>.None,
+    }
+}
+
+priv fn view_empty_io() -> InstOwnership {
+    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+}
+
+priv fn view_plain_rc() -> RcFlags { RcFlags { borrowed: false, needs_zero: false } }
+
+priv fn view_inst(op: BirOp) -> BirInst {
+    BirInst { origin: Option<u32>.None, op: op.clone(), body_start: 0, body_len: 0 }
+}
+
+priv fn view_read(dst: u32, place: BirPlace) -> BirInst {
+    BirInst {
+        origin: Option<u32>.None,
+        op: BirOp.LoadPlace { dst, place: place.clone() },
+        ownership: Option<OwnershipOp>.Some(OwnershipOp.Read { dst, access: BirMem.Root { at: place.clone() }, loan: 0 }),
+        body_start: 0, body_len: 0,
+    }
+}
+
+priv fn view_fn(def: u32, params: Vec<BirParam>, return_type: u32, slots: Vec<BirSlot>, reg_types: Vec<u32>, insts: Vec<BirInst>, ret: u32) -> BirFunction {
+    let n_regs = reg_types.len()
+    let n_slots = slots.len()
+    let n_insts = insts.len()
+    BirFunction {
+        def, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None,
+        params: params.clone(), return_type, slots: slots.clone(), reg_types: reg_types.clone(),
+        blocks: [BirBlock { id: 0, label: "entry", insts: insts.clone(), term: BirTerminator.Return { value: ret, origin: Option<u32>.None }, loop_origin: Option<u32>.None }],
+        uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [],
+        counted: Option<FnOwnership>.Some { value: FnOwnership {
+            regs: Vec.filled(n_regs, view_plain_rc()),
+            slots: Vec.filled(n_slots, view_plain_rc()),
+            blocks: [BlockOwnership { dead_on_entry: [], entry: Vec.filled(n_slots, SlotState.Init), insts: Vec.filled(n_insts, view_empty_io()) }],
+        } },
+    }
+}
+
+priv fn view_base_module(types: Vec<BirTypeNode>, funcs: Vec<BirFunctionEntry>, names: Vec<BirName>, refs: Vec<BirRef>) -> BirModule {
+    let m = unit_empty_module()
+    m.types = types.clone()
+    m.functions = funcs.clone()
+    m.names = names.clone()
+    m.refs = refs.clone()
+    m
+}
+
+test "view str is 16-byte UnpackedSlice and thin view T is 8-byte RefPtr with noalias readonly" {
+    let m = unit_empty_module()
+    m.types = [
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 0 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.Slice { elem: 2 },
+        BirTypeNode.View { elem: 4 },
+    ]
+    let memo = emit_memo(m)
+    let vs_sa = type_size_align(m, mut memo.abi, 1)
+    assert vs_sa.size == 16 && vs_sa.align == 8
+    assert llvm_ty(m, mut memo, 1) == "{ ptr, i64 }"
+    let vu_sa = type_size_align(m, mut memo.abi, 3)
+    assert vu_sa.size == 8 && vu_sa.align == 8
+    assert llvm_ty(m, mut memo, 3) == "ptr"
+    let pa_vs = param_abi(m, mut memo.abi, 1, ParamConvention.Read)
+    assert pa_vs == ParamAbi.UnpackedSlice { elem_align: 1, access: SliceAccess.Read, elem_size: 1 }
+    assert render_param_type(pa_vs, AbiSite.Signature) == "ptr noalias readonly align 1"
+    assert return_abi(m, mut memo.abi, 1) == RetAbi.Scalar { value: AbiValue.Slice }
+    let pa_vu = param_abi(m, mut memo.abi, 3, ParamConvention.Read)
+    assert pa_vu == ParamAbi.RefPtr { align: 8, access: RefAccess.Read, via: RefVia.ThinView, size: 8 }
+    assert render_param_type(pa_vu, AbiSite.Signature) == "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    assert return_abi(m, mut memo.abi, 3) == RetAbi.Scalar { value: AbiValue.Pointer }
+    let pa_vsl = param_abi(m, mut memo.abi, 5, ParamConvention.Read)
+    assert pa_vsl == ParamAbi.UnpackedSlice { elem_align: 8, access: SliceAccess.Read, elem_size: 8 }
+    assert render_param_type(pa_vsl, AbiSite.Signature) == "ptr noalias readonly align 8"
+    let pa_plain_sl = param_abi(m, mut memo.abi, 4, ParamConvention.Read)
+    assert render_param_type(pa_plain_sl, AbiSite.Signature) == "ptr noalias readonly align 8"
+}
+
+test "view str StrSlice, StrLen, StrByte, and StrEq emit 2-word IR with zero retain or str_slice calls" {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 0 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Bool,
+    ]
+    let p = BirPlace { root: 0, projections: [] }
+    let f = view_fn(
+        0,
+        [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        1,
+        [BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [1, 2, 2, 1, 2, 3, 4],
+        [
+            view_read(0, p),
+            view_inst(BirOp.Const { dst: 1, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } }),
+            view_inst(BirOp.StrLen { dst: 2, src: 0 }),
+            view_inst(BirOp.StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: Bounds.Checked }),
+            view_inst(BirOp.StrLen { dst: 4, src: 3 }),
+            view_inst(BirOp.StrByte { dst: 5, src: 3, index: 1, bounds: Bounds.Checked }),
+            view_inst(BirOp.StrEq { dst: 6, lhs: 0, rhs: 3 }),
+        ],
+        3,
+    )
+    let m = view_base_module(types, [BirFunctionEntry { def: 0, function: f }], [BirName { def: 0, name: "demo.view_slice" }], [tcallee(0x4001)])
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("define hidden fastcc { ptr, i64 }")
+    assert ir.contains("(ptr noalias readonly align 1 %arg_0_ptr, i64 noundef %arg_0_len)")
+    assert ir.contains("insertvalue { ptr, i64 }")
+    assert ir.contains("extractvalue { ptr, i64 }")
+    assert ir.contains("and i8")
+    assert ir.contains("-64")
+    assert ir.contains("-128")
+    assert ir.contains("@memcmp(")
+    assert !ir.contains("__blood_retain")
+    assert !ir.contains("__blood_release")
+    assert !ir.contains("str_slice")
+    assert !ir.contains("str_equal")
+}
+
+test "BufStrView into view str emits 2-word result with zero header refcount increment" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Buf { elem: 0 },
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+    ]
+    m.refs = [tcallee(1)]
+    m.runtime = [BirName { def: 0, name: "std.rt.str_utf8_valid" }, BirName { def: 0, name: "std.rt.str_copy_bytes" }]
+    let f = view_fn(
+        0,
+        [],
+        3,
+        [BirSlot { id: 0, name: "b", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }],
+        [4, 4, 3, 2],
+        [],
+        2,
+    )
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: f.counted ?? FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.Some(1) }) }
+    let out_view = ""
+    push_buf_resize(mut out_view, mut fe, c, m, mut memo, BirOp.BufStrView { dst: 2, place: BirPlace { root: 0, projections: [] }, from: 0, to: 1, bounds: Bounds.Checked })?
+    assert out_view.contains("insertvalue { ptr, i64 }")
+    assert !out_view.contains("%bvrc_")
+    assert !out_view.contains("__blood_retain")
+    assert !out_view.contains("insertvalue { ptr, i64, i64 }")
+
+    let out_str = ""
+    push_buf_resize(mut out_str, mut fe, c, m, mut memo, BirOp.BufStrView { dst: 3, place: BirPlace { root: 0, projections: [] }, from: 0, to: 1, bounds: Bounds.Checked })?
+    assert out_str.contains("call fastcc { ptr, i64, i64 }")
+    assert !out_str.contains("__blood_retain")
+}
+
+/// A thin `view u64` crosses as the `u64*` it is: the callee's `Deref` reads `%arg_0` itself (no
+/// `load ptr` through a `T**`), and the caller hands its own view on with no staging slot.
+test "thin view Deref load and ByValue view call pass T* with no ptr staging" {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.View { elem: 0 },
+    ]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_read(0, BirPlace { root: 0, projections: [BirProj.Deref { elem_ty: 0, mutable: false }] })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "v", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "v", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [1, 0],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ],
+        1,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.caller" }, BirName { def: 1, name: "demo.read_view" }],
+        [tcallee(0x4003), tcallee(0x4004)],
+    )
+    let callee_ir = emit_fn_unit(fixture_unit_input(view_wire(m), 1, StepCount.Off, false)?)?
+    assert callee_ir.contains("(ptr noalias nonnull readonly nocapture align 8 dereferenceable(8) %arg_0)")
+    assert callee_ir.contains("= load i64, ptr %arg_0, align 8")
+    assert !callee_ir.contains("load ptr, ptr %arg_0")
+    let caller_ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert caller_ir.contains("call fastcc i64")
+    assert caller_ir.contains("(ptr %r_0)")
+    assert !caller_ir.contains("alloca ptr, align 8\n  %cs")
+    assert !ta_call_text(caller_ir).contains("noalias nonnull readonly align 8")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "a2b2_thin_view_callee", callee_ir)?
+        ir_judge(cc, "a2b2_thin_view_caller", caller_ir)?
+    }
+}
+
+test "native TestCheck quotes str and view str and escapes terminal controls across stderr chunks" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let controls = "\x1b[31mboom\r\0\x7f\u{9b}\t\nλ🚀\\x0d\\"
+        let escaped = "\\x1b[31mboom\\x0d\\x00\\x7f\\x9b\t\nλ🚀\\\\x0d\\\\"
+        // The opening quote and 251 bytes leave exactly four bytes for the first escape.
+        let prefix = ""
+        for _i in 0..251 { prefix.push("a") }
+        let rhs = "$prefix$controls"
+        let f = view_fn(0,
+            [BirParam { name: "rhs", slot: 0, ty: 1, convention: ParamConvention.Read }], 4,
+            [BirSlot { id: 0, name: "rhs", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+            [0, 1, 2, 3, 4], [
+                view_inst(BirOp.StrConst { dst: 0, value: controls.clone() }),
+                view_read(1, BirPlace { root: 0, projections: [] }),
+                view_inst(BirOp.StrEq { dst: 2, lhs: 0, rhs: 1 }),
+                view_inst(BirOp.Const { dst: 3, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 42 } }),
+                view_inst(BirOp.TestCheck { site: 3, ok: 2 }),
+                view_inst(BirOp.Const { dst: 4, value: BirLiteral.Unit }),
+            ], 4)
+        let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+        own.regs[0].borrowed = true
+        own.regs[1].borrowed = true
+        f.counted = Option.Some(own)
+        let m = view_base_module(
+            [BirTypeNode.Str, BirTypeNode.View { elem: 0 }, BirTypeNode.Bool, ty_scalar(BirScalar.U64), BirTypeNode.Unit],
+            [BirFunctionEntry { def: 0, function: f }], [], [tcallee(0xD12)])
+        let wire = view_wire(m)
+        wire.target = ir_judge_host_target()
+        let input = fixture_unit_input(wire, 0, StepCount.Off, false)?
+        let ir = emit_fn_unit(input)?
+        assert std.text.count(ir, "call void @__blood_rt_write_err_escaped(") == 2
+        push_cstr_global(mut ir, "@.rhs", rhs)
+        // Slash flush boundaries: 250/251 a's plus `\`, and 249 a's plus `\` then ESC where
+        // the slash lands on used 252 (no flush) and ESC crosses at 256.
+        let bs = "\\"
+        let a249 = ""
+        for _i in 0..249 { a249.push("a") }
+        let a250 = "${a249}a"
+        let a251 = "${a250}a"
+        let slash1 = "${a250}${bs}"
+        let slash2 = "${a251}${bs}"
+        let slash3 = "${a249}${bs}\x1b"
+        push_cstr_global(mut ir, "@.slash1", slash1)
+        push_cstr_global(mut ir, "@.slash2", slash2)
+        push_cstr_global(mut ir, "@.slash3", slash3)
+        let enc1 = "\"${a250}${bs}${bs}\""
+        let enc2 = "\"${a251}${bs}${bs}\""
+        let enc3 = "\"${a249}${bs}${bs}${bs}x1b\""
+        ir.push("\ndefine i32 @main() {\nentry:\n  call void @__blood_rt_write_err_escaped(ptr @.slash1, i64 ${slash1.len}, ptr @.check_string)\n  call void @__blood_rt_write_err_escaped(ptr @.slash2, i64 ${slash2.len}, ptr @.check_string)\n  call void @__blood_rt_write_err_escaped(ptr @.slash3, i64 ${slash3.len}, ptr @.check_string)\n  call fastcc void ${input.self_sym.fn_sym.raw}(ptr @.rhs, i64 ${rhs.len})\n  ret i32 0\n}\n")
+        let rt = test_rt_input()
+        rt.target = ir_judge_host_target()
+        let runtime = unit_rt_ir(rt)?
+        push_blame_cstr_hidden(mut runtime, input.self_sym.blame_sym.raw, "check-text", rt_input_target(rt)?)
+        let dir = std.os.temp_dir("/tmp", "blood-check-text")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/check.ll", ir)?
+        shard_test_write("$dir/runtime.ll", runtime)?
+        let exe = "$dir/check${std.os.EXE_SUFFIX}"
+        let cmd = std.sys.command(cc)
+        for arg in ["-Wno-override-module", "-O2", "$dir/check.ll", "$dir/runtime.ll", "-o", exe.clone()] { std.sys.arg(mut cmd, arg) }
+        let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        if !(built.status is std.sys.Exit.Code { code: 0 }) { std.os.print(built.stderr)? }
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let run = std.sys.command(exe)
+        let failed = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        assert failed.status is std.sys.Exit.Code { code: 1 }
+        assert failed.stderr.starts_with("${enc1}${enc2}${enc3}")
+        assert failed.stderr.ends_with("\"$escaped\" != \"$prefix$escaped\"\n")
+    }
+}
+
+@derive(Copy)
+priv struct ViewAbiPair { priv a: u64, priv b: u64 }
+priv struct ViewAbiBox { priv label: str, priv items: Vec<u64> }
+
+priv fn va_vec_len(d: view Vec<u64>) -> u64 { d.len() }
+priv fn va_vec_idx(d: view Vec<u64>, i: u64) -> u64 { d[i] }
+priv fn va_vec_get(d: view Vec<u64>, i: u64) -> u64 { try { d.get(i)? } catch { NotFound {} => 9999 } }
+priv fn va_vec_plain_len(d: Vec<u64>) -> u64 { d.len() }
+priv fn va_vec_forward_plain(d: view Vec<u64>) -> u64 { va_vec_plain_len(d) }
+priv fn va_vec_forward_view(d: view Vec<u64>) -> u64 { va_vec_len(d) }
+
+priv fn va_vec_str_len(d: view Vec<str>) -> u64 { d.len() }
+priv fn va_vec_str_item_len(d: view Vec<str>, i: u64) -> u64 { d[i].len }
+priv fn va_vec_str_copy(d: view Vec<str>, i: u64) -> str { d[i].clone() }
+priv fn va_vec_str_plain_len(d: Vec<str>) -> u64 { d.len() }
+priv fn va_vec_str_forward(d: view Vec<str>) -> u64 { va_vec_str_plain_len(d) }
+
+priv fn va_pair_sum(p: view ViewAbiPair) -> u64 { p.a + p.b }
+priv fn va_pair_plain_sum(p: ViewAbiPair) -> u64 { p.a + p.b }
+priv fn va_pair_forward(p: view ViewAbiPair) -> u64 { va_pair_plain_sum(p) }
+priv fn va_box_stats(b: view ViewAbiBox) -> u64 { b.label.len + b.items.len() + b.items[0] }
+priv fn va_box_plain_stats(b: ViewAbiBox) -> u64 { b.label.len + b.items.len() }
+priv fn va_box_forward(b: view ViewAbiBox) -> u64 { va_box_plain_stats(b) }
+
+priv fn va_u64_plain(x: u64) -> u64 { x + 1 }
+priv fn va_u64_view(x: view u64) -> u64 { va_u64_plain(x) }
+priv fn va_str_plain_len(s: str) -> u64 { s.len }
+priv fn va_str_view_call(s: view str) -> bool { va_str_plain_len(s) == 5 && s.starts_with("hel") }
+priv fn va_buf_view(b: view buf<u64>, i: u64) -> u64 { b.len() * 100 + b.get(i) }
+
+test "ByPlace thin view to plain Struct/u64 and view str to plain str emit deref/widening IR" {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Buf { elem: 0 },
+        BirTypeNode.Struct { def: 2 },
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.View { elem: 0 },
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 5 },
+    ]
+    let plain_vec = view_fn(
+        1,
+        [BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } })],
+        0,
+    )
+    let plain_u64 = view_fn(
+        2,
+        [BirParam { name: "x", slot: 0, ty: 0, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "x", ty: 0, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } })],
+        0,
+    )
+    let plain_str = view_fn(
+        3,
+        [BirParam { name: "s", slot: 0, ty: 5, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "s", ty: 5, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 } })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [
+            BirParam { name: "d", slot: 0, ty: 3, convention: ParamConvention.Read },
+            BirParam { name: "x", slot: 1, ty: 4, convention: ParamConvention.Read },
+            BirParam { name: "s", slot: 2, ty: 6, convention: ParamConvention.Read },
+        ],
+        0,
+        [
+            BirSlot { id: 0, name: "d", ty: 3, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+            BirSlot { id: 1, name: "x", ty: 4, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+            BirSlot { id: 2, name: "s", ty: 6, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+        ],
+        [0, 0, 0, 3, 0],
+        [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] }),
+            view_inst(BirOp.Call { dst: 1, callee: 2, args: [BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read }] }),
+            view_inst(BirOp.Call { dst: 2, callee: 3, args: [BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Read }] }),
+            view_read(3, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 4, callee: 1, args: [BirCallArg.ByValue { reg: 3, convention: ParamConvention.Read }] }),
+        ],
+        4,
+    )
+    let m = view_base_module(
+        types,
+        [
+            BirFunctionEntry { def: 0, function: caller },
+            BirFunctionEntry { def: 1, function: plain_vec },
+            BirFunctionEntry { def: 2, function: plain_u64 },
+            BirFunctionEntry { def: 3, function: plain_str },
+        ],
+        [
+            BirName { def: 0, name: "demo.view_callers" },
+            BirName { def: 1, name: "demo.plain_vec" },
+            BirName { def: 2, name: "demo.plain_u64" },
+            BirName { def: 3, name: "demo.plain_str" },
+        ],
+        [
+            tcallee(0x4010),
+            tcallee(0x4011),
+            tcallee(0x4012),
+            tcallee(0x4013),
+            BirRef.Layout { id: LayoutHash { a: 0x4014, b: 0, c: 0, d: 0 } },
+        ],
+    )
+    m.structs = [BirStructDef { def: 4, fields: [BirField { name: "items", ty: 1 }], field_ranges: [Option.None] }]
+    m.struct_order = [4]
+    m.types[2] = BirTypeNode.Struct { def: 4 }
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("%vderef_")
+    assert ir.contains("ptr noalias nonnull readonly nocapture align 8 dereferenceable(24) %arg_0,")
+    assert !ir.contains("= load ptr, ptr %arg_0, align 8")
+    assert ir.contains("= load ptr, ptr %vcell_1, align 8")
+    assert ir.contains("%varg_")
+    assert ir.contains("= load i64, ptr %vderef_")
+    assert ir.contains("insertvalue { ptr, i64, i64 } %svs1_")
+    assert ir.contains("ptr %r_3")
+}
+
+test "view Vec<u64> parameter works end-to-end for len, indexing, get, forwarding, local view, and rvalue" {
+    let v: Vec<u64> = Vec.new()
+    for i in 0..100 { v.push(i * 3) }
+    assert va_vec_len(v) == 100
+    assert va_vec_idx(v, 0) == 0
+    assert va_vec_idx(v, 1) == 3
+    assert va_vec_idx(v, 99) == 297
+    assert va_vec_get(v, 50) == 150
+    assert va_vec_get(v, 100) == 9999
+    assert va_vec_forward_plain(v) == 100
+    assert va_vec_forward_view(v) == 100
+    let w: view Vec<u64> = v
+    assert w.len() == 100
+    assert w[0] == 0 && w[99] == 297
+    assert va_vec_len(w) == 100
+    assert va_vec_plain_len(w) == 100
+    v.push(999)
+    assert va_vec_len(v) == 101 && va_vec_idx(v, 100) == 999
+    assert va_vec_len(Vec.filled<u64>(3, 7u64)) == 3
+    assert va_vec_idx(Vec.filled<u64>(3, 7u64), 2) == 7
+    assert va_buf_view(v.items, 2) == 10106
+}
+
+test "view Vec<str>, view MyStruct, view u64, and view str parameters work end-to-end" {
+    let vs: Vec<str> = ["alpha", "beta", "gamma"]
+    assert va_vec_str_len(vs) == 3
+    assert va_vec_str_item_len(vs, 0) == 5
+    assert va_vec_str_item_len(vs, 1) == 4
+    assert va_vec_str_copy(vs, 2) == "gamma"
+    assert va_vec_str_forward(vs) == 3
+    assert vs.len() == 3
+
+    let p = ViewAbiPair { a: 11, b: 31 }
+    assert va_pair_sum(p) == 42
+    assert va_pair_forward(p) == 42
+    assert va_pair_sum(ViewAbiPair { a: 7, b: 35 }) == 42
+
+    let b = ViewAbiBox { label: "hello", items: [100, 200] }
+    assert va_box_stats(b) == 107
+    assert va_box_forward(b) == 7
+    assert b.items.len() == 2
+
+    let n: u64 = 41
+    assert va_u64_view(n) == 42
+    assert va_u64_view(41u64) == 42
+
+    let s = "hello"
+    assert va_str_view_call(s)
+}
+
+test "store_le into a slice held in a slot loads the slot's { ptr, len } pair" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Slice { elem: 0 }, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Unit]
+    let f = view_fn(0, [], 3, [BirSlot { id: 0, name: "b", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }], [2, 2], [], 0)
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: f.counted ?? FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.Some(1) }) }
+    let out = ""
+    push_rt_view(mut out, mut fe, c, m, mut memo, BirOp.StoreLe { place: BirPlace { root: 0, projections: [] }, width: WordWidth.U64, value: 0, index: 1, bounds: Bounds.Checked })?
+    assert out.contains("load { ptr, i64 }, ptr %slot_0, align 8")
+    assert out.contains("store i64 %r_0, ptr %stp_")
+    let vz_out = ""
+    push_rt_view(mut vz_out, mut fe, c, m, mut memo, BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } })?
+    assert vz_out.contains("icmp ne i64 ")
+    assert vz_out.contains("call void @llvm.memset.p0.i64(ptr writeonly align 1 ")
+    assert vz_out.contains(", i8 0, i64 ")
+    assert vz_out.contains(", i1 true)")
+    let m_bb = empty_module()
+    m_bb.types = [BirTypeNode.Bool, ty_scalar(BirScalar.U64)]
+    let f_bb = view_fn(0, [], 1, [], [0, 0, 1, 1], [], 0)
+    let memo_bb = emit_memo(m_bb)
+    let c_bb = FnCtx { f: f_bb.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_bb, mut memo_bb.abi, f_bb), ownership: FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe_bb = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 0 }, key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.None }
+    let e_bb = Emit { memo: memo_bb, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    push_scalar_op(mut e_bb, mut fe_bb, c_bb, m_bb, BirOp.BlackBox { dst: 1, ty: 0, src: 0 })?
+    push_scalar_op(mut e_bb, mut fe_bb, c_bb, m_bb, BirOp.BlackBox { dst: 3, ty: 1, src: 2 })?
+    assert e_bb.out.contains("\"=r,0,~{memory}\"(i32 %bbz_")
+    assert e_bb.out.contains("\"=r,0,~{memory}\"(i64 %r_2)")
+}
+
+/// A `bool` is `i1` in a register and one whole byte in memory: a parameter spilled to its slot is
+/// zero-extended and stored as `i8`, and a slot read is an `i8` load LLVM may assume is 0 or 1,
+/// truncated. No `i1` store leaves bits 1..7 of a byte a niche or tag read later reads.
+test "a bool slot stores its whole byte and loads it back with a 0..2 range" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Bool, BirTypeNode.Tuple { items: [0u32, 0] }]
+    let f = view_fn(
+        0,
+        [BirParam { name: "a", slot: 0, ty: 0, convention: ParamConvention.Move }],
+        0,
+        [
+            BirSlot { id: 0, name: "a", ty: 0, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Ordinary },
+            BirSlot { id: 1, name: "b", ty: 0, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        ],
+        [0, 0],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 }),
+            view_read(1, BirPlace { root: 1, projections: [] }),
+        ],
+        1,
+    )
+    let m = view_base_module(types, [BirFunctionEntry { def: 0, function: f }], [BirName { def: 0, name: "demo.bool_slot" }], [tcallee(0x4021)])
+    let memo = emit_memo(m)
+    assert mem_ty(m, mut memo, 0) == "i8" && llvm_ty(m, mut memo, 0) == "i1"
+    assert llvm_ty(m, mut memo, 1) == "{ i8, i8 }"
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("zext i1 ")
+    assert ir.contains("store i8 ")
+    assert ir.contains("load i8, ptr ")
+    assert ir.contains("!range !{i8 0, i8 2}")
+    assert ir.contains("trunc i8 ")
+    assert !ir.contains("store i1 %")
+    assert !ir.contains("load i1, ")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "a2b2_bool_byte", ir)?
+    }
+}
+
+/// Two thin views of one record, handed to one callee as `view Atomic<u64>` (or `Mutex<T>`) does:
+/// a thin view's argument is the `T*` it holds, so the pointer is loaded out of a view whose place
+/// `blood.place` compares instead of the bytes it addresses, and an `@interior_mut` pointee is
+/// shared by definition. A call site may not turn either into `noalias`: two distinct handles can
+/// name one atomic, and LLVM's `noalias` would licence hoisting one handle's `load atomic` over
+/// the other's `atomicrmw`. A plain record's read view keeps the `readonly` upgrade, which is
+/// unobservable because the callee cannot write through it and no other argument is written.
+priv fn atomic_view_pair(interior_mut: bool) -> BirWire {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_struct(2), BirTypeNode.View { elem: 2 }, BirTypeNode.Bool]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 3, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 3, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 3, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 3, kind: BirSlotKind.ParamBorrow },
+    ]
+    let callee = view_fn(1, params.clone(), 4, slots.clone(), [4], [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Bool { value: true } })], 0)
+    let caller = view_fn(0, params.clone(), 4, slots.clone(), [4, 4], [
+        view_inst(BirOp.Call { dst: 0, callee: 1, args: [
+            BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+            BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read },
+        ] }),
+        view_inst(BirOp.Const { dst: 1, value: BirLiteral.Bool { value: true } }),
+    ], 1)
+    let m = view_base_module(types, [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }], [
+        BirName { def: 0, name: "demo.two_views" },
+        BirName { def: 1, name: "demo.bump" },
+    ], [tcallee(0xE01), tcallee(0xE02), tlayout(0xE03)])
+    m.structs = [BirStructDef { def: 2, fields: fields([("cell", 1)]), field_ranges: no_ranges(), interior_mut }]
+    m.struct_order = [2]
+    view_wire(m)
+}
+
+
+test "signature noalias is withheld from two view Atomic handles and kept for a plain read view while direct calls emit bare ptr" {
+    let atomic_ir = emit_fn_unit(fixture_unit_input(atomic_view_pair(true), 0, StepCount.Off, false)?)?
+    assert ta_occurrences(ta_call_text(atomic_ir), "ptr noalias") == 0
+    assert ta_call_text(atomic_ir).contains("(ptr %arg_0, ptr %arg_1)")
+    assert atomic_ir.contains("(ptr nonnull align 8 dereferenceable(8), ptr nonnull align 8 dereferenceable(8))")
+    // The signature shares the same pointee: writable (the callee may bump the counter) and never
+    // exclusive; direct calls emit bare `ptr` and inherit the declaration/definition attributes.
+    let atomic_callee = ta_define_text(emit_fn_unit(fixture_unit_input(atomic_view_pair(true), 1, StepCount.Off, false)?)?)
+    assert atomic_callee.contains("ptr nonnull align 8 dereferenceable(8) %arg_0")
+    assert !atomic_callee.contains("readonly") && !atomic_callee.contains("noalias")
+    let plain_ir = emit_fn_unit(fixture_unit_input(atomic_view_pair(false), 0, StepCount.Off, false)?)?
+    assert ta_occurrences(ta_call_text(plain_ir), "ptr noalias") == 0
+    assert ta_call_text(plain_ir).contains("(ptr %arg_0, ptr %arg_1)")
+    assert plain_ir.contains("(ptr noalias nonnull readonly nocapture align 8 dereferenceable(8), ptr noalias nonnull readonly nocapture align 8 dereferenceable(8))")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "a2b2_atomic_views", atomic_ir)?
+        ir_judge(cc, "a2b2_plain_view", plain_ir)?
+    }
+}
+
+/// A fieldless enum read by value crosses as a `RefVia.Place` pointer, and its register has no
+/// `%areg_` cell: the value goes to a call scratch slot first, so the call names a `ptr` holding
+/// the tag instead of an SSA name the function never defines.
+test "a ByValue fieldless enum read spills to its call slot instead of an undefined areg name" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Enum { def: 2 }, BirTypeNode.Unit]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "c", slot: 0, ty: 0, convention: ParamConvention.Read }],
+        1,
+        [BirSlot { id: 0, name: "c", ty: 0, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [1],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "c", slot: 0, ty: 0, convention: ParamConvention.Move }],
+        1,
+        [BirSlot { id: 0, name: "c", ty: 0, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Ordinary }],
+        [0, 1],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ],
+        1,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.enum_caller" }, BirName { def: 1, name: "demo.take_color" }],
+        [tcallee(0x5201), tcallee(0x5202), tlayout(0x5203)],
+    )
+    m.enums = [BirEnumDef { def: 2, variants: [variant("Red", [], no_ranges()), variant("Green", [], no_ranges())], group: [] }]
+    m.enum_order = [2]
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert !ir.contains("%areg_")
+    assert ir.contains("%call_arg_0_1_0 = alloca i8, align 1")
+    assert ir.contains("store i8 %r_0, ptr %call_arg_0_1_0, align 1")
+    // One argument has no sibling to prove itself disjoint from, so the staged spill is shared:
+    // its value could have been built from memory no argument names.
+    assert ta_call_text(ir).contains("ptr %call_arg_0_1_0")
+    assert !ta_call_text(ir).contains("noalias")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "w05_enum_spill", ir)?
+    }
+}
+
+/// The `[u8]` header, its wide `view`, and a thin `view` of that wide view: `u8`, `[u8]`,
+/// `view [u8]` and `view (view [u8])` at 0..3, with `()` at 4.
+priv fn va_header_types() -> Vec<BirTypeNode> {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Scalar { scalar: BirScalar.U8 }, ty_slice(0), BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }, BirTypeNode.Unit]
+    types
+}
+
+/// A `view (view [u8])` place names the `{ ptr, i64 }` header behind its `ptr`: the call peels the
+/// thin view with one `load ptr` before loading the pair, instead of reading 16 bytes out of an
+/// 8-byte slot.
+test "a ByPlace thin view of a slice header peels to the pair before loading it" {
+    let callee = view_fn(
+        1,
+        [BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        4,
+        [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [4],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "v", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        4,
+        [BirSlot { id: 0, name: "v", ty: 3, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [4],
+        [view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] })],
+        0,
+    )
+    let m = view_base_module(
+        va_header_types(),
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.forward_outer" }, BirName { def: 1, name: "demo.take_view" }],
+        [tcallee(0x5301), tcallee(0x5302)],
+    )
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("= load ptr, ptr %vcell_0, align 8")
+    assert ir.contains("= load { ptr, i64 }, ptr %vderef_")
+    assert ta_call_text(ir).contains("ptr %cslp_")
+}
+
+/// A `view (view [u8])` value is a `ptr` to the header, so the callee's `(ptr, len)` argument loads
+/// the pair through it: `extractvalue` of a `ptr` names no pair.
+test "a ByValue thin view of a slice header loads the pair it points at" {
+    let callee = view_fn(
+        1,
+        [BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        4,
+        [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [4],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "v", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        4,
+        [BirSlot { id: 0, name: "v", ty: 3, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [3, 4],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ],
+        1,
+    )
+    let m = view_base_module(
+        va_header_types(),
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.forward_value" }, BirName { def: 1, name: "demo.take_view" }],
+        [tcallee(0x5303), tcallee(0x5304)],
+    )
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("= load { ptr, i64 }, ptr %r_0, align 8")
+    assert !ir.contains("extractvalue { ptr, i64 } %r_0")
+    assert ta_call_text(ir).contains("ptr %cslp_")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "w09_byvalue_header", ir)?
+    }
+}
+
+/// A capture of `view (view [u8])` or `view (view str)` into a wide `view` parameter: the env slot
+/// must point at the header the value addresses, never at an 8-byte `ptr` cell the thunk would then
+/// read 16 bytes from.
+test "a ByValue wide view capture points the env slot at the pair, never at a ptr cell" {
+    let m = empty_module()
+    m.types = va_header_types()
+    let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 4, slots: [], reg_types: [3], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let memo = emit_memo(m)
+    let no = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [no], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None }
+    let out = ""
+    let as_pair = param_abi(m, mut memo.abi, 2, ParamConvention.Read)
+    assert env_capture_cell(mut out, mut fe, c, m, mut memo, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }, as_pair, 2)? == "%r_0"
+    let cells = ""
+    push_ir_allocas(mut cells, take_entry_allocas(mut fe))
+    assert cells.len == 0 && out.len == 0
+
+    let ms = empty_module()
+    ms.types = [BirTypeNode.Str, BirTypeNode.View { elem: 0 }, BirTypeNode.View { elem: 1 }, BirTypeNode.Unit]
+    let fs = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 3, slots: [], reg_types: [2], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let memos = emit_memo(ms)
+    let cs = FnCtx { f: fs.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(ms, mut memos.abi, fs), ownership: FnOwnership { slots: [], regs: [no], blocks: [] }, strings: static_strings() }
+    let fes = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None }
+    let out_str = ""
+    let as_text = param_abi(ms, mut memos.abi, 1, ParamConvention.Read)
+    assert env_capture_cell(mut out_str, mut fes, cs, ms, mut memos, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }, as_text, 1)? == "%r_0"
+    let cells_str = ""
+    push_ir_allocas(mut cells_str, take_entry_allocas(mut fes))
+    assert cells_str.len == 0 && out_str.len == 0
+}
+
+/// A `view str` parameter this function keeps as its SSA pair has no storage to address, so a callee
+/// that reads a thin `view (view str)` of it gets a copy of the pair in a scratch slot instead of
+/// `BodyGap("SSA slice is not addressable")`.
+test "a ByPlace SSA slice handed to a thin view of itself stages its pair" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Str, BirTypeNode.View { elem: 0 }, BirTypeNode.View { elem: 1 }, BirTypeNode.Unit]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        3,
+        [BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [3],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "v", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        3,
+        [BirSlot { id: 0, name: "v", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [3],
+        [view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] })],
+        0,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.pass_text" }, BirName { def: 1, name: "demo.take_outer_text" }],
+        [tcallee(0x5401), tcallee(0x5402)],
+    )
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert ir.contains("%call_arg_0_0_0 = alloca { ptr, i64 }, align 8")
+    assert ir.contains("%css0_")
+    assert ir.contains("ptr %arg_0_ptr, 0")
+    // A single staged header names no second pointer whose disjointness it could promise.
+    assert ta_call_text(ir).contains("ptr %call_arg_0_0_0")
+    assert !ta_call_text(ir).contains("noalias")
+}
+
+/// A `view str` value handed to a closure's `str` parameter is staged into a scratch handle
+/// (`CallStage.ViewStrAsStr`). The closure's environment pointer may reach anything a capture
+/// holds, so the staged argument may not claim `noalias`.
+priv fn va_closure_view_str_wire() -> BirWire {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit,
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.Closure { params: [BirFnParam { ty: 1, convention: ParamConvention.Read }], ret: 0, forwards_fails: false },
+    ]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [2, 3, 0],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.MakeFn { dst: 1, code: 1, captures: [] }),
+            view_inst(BirOp.CallFn { dst: 2, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ],
+        2,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.closure_view" }, BirName { def: 1, name: "demo.take_str" }],
+        [tcallee(0x5701), tcallee(0x5702)],
+    )
+    view_wire(m)
+}
+
+test "a staged view str closure argument never claims noalias" {
+    let ir = emit_fn_unit(fixture_unit_input(va_closure_view_str_wire(), 0, StepCount.Off, false)?)?
+    assert ir.contains("%call_arg_0_2_0 = alloca { ptr, i64, i64 }, align 8")
+    let call = ta_call_text(ir)
+    assert call.contains("%call_arg_0_2_0")
+    assert !call.contains("noalias")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "w05c_closure_staged_view", ir)?
+    }
+}
+
+/// A staged `CallStage.OwnedValue` struct carrying a `RuntimeCell` is written by the callee even
+/// through a `Read` parameter, and a second `mut` place beside it may name one of the bytes the
+/// staged owner reaches. `noalias` covers that reachable memory, not just the scratch cell, so the
+/// staged argument is shared.
+priv fn va_staged_cell_pair_wire() -> BirWire {
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.RuntimeCell { kind: RuntimeCellKind.Shared, elem: 1 },
+        BirTypeNode.Struct { def: 2 },
+    ]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "h", slot: 0, ty: 3, convention: ParamConvention.Read },
+         BirParam { name: "p", slot: 1, ty: 1, convention: ParamConvention.Inout }],
+        0,
+        [BirSlot { id: 0, name: "h", ty: 3, kind: BirSlotKind.ParamBorrow },
+         BirSlot { id: 1, name: "p", ty: 1, kind: BirSlotKind.ParamInout }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0, [], 0,
+        [BirSlot { id: 0, name: "h", ty: 3, kind: BirSlotKind.Local },
+         BirSlot { id: 1, name: "p", ty: 1, kind: BirSlotKind.Local }],
+        [3, 0],
+        [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [
+                BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Inout },
+            ] }),
+        ],
+        1,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.staged_cell" }, BirName { def: 1, name: "demo.touch" }],
+        [tcallee(0x5703), tcallee(0x5704), tlayout(0x5705)],
+    )
+    m.structs = [BirStructDef { def: 2, fields: fields([("cell", 2)]), field_ranges: no_ranges(), interior_mut: true }]
+    m.struct_order = [2]
+    view_wire(m)
+}
+
+test "a staged owner carrying a runtime cell stays shared beside a writing argument and emits bare ptr on direct calls" {
+    let w = va_staged_cell_pair_wire()
+    let ir = emit_fn_unit(fixture_unit_input(w, 0, StepCount.Off, false)?)?
+    assert ir.contains("%call_arg_0_1_0 = alloca")
+    let call = ta_call_text(ir)
+    assert call.contains("%call_arg_0_1_0")
+    assert !call.contains("noalias")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "w05c_staged_cell", ir)?
+    }
+}
+
+/// The control: a staged SSA slice header beside a disjoint `str` read emits bare `ptr` at the
+/// direct call site and keeps `noalias` on the callee declaration.
+priv fn va_staged_disjoint_pair_wire() -> BirWire {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Str, BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "a", slot: 0, ty: 3, convention: ParamConvention.Read },
+         BirParam { name: "b", slot: 1, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "a", ty: 3, kind: BirSlotKind.ParamBorrow },
+         BirSlot { id: 1, name: "b", ty: 1, kind: BirSlotKind.ParamBorrow }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "a", slot: 0, ty: 2, convention: ParamConvention.Read },
+         BirParam { name: "b", slot: 1, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "a", ty: 2, kind: BirSlotKind.ParamBorrow },
+         BirSlot { id: 1, name: "b", ty: 1, kind: BirSlotKind.ParamBorrow }],
+        [0],
+        [view_inst(BirOp.Call { dst: 0, callee: 1, args: [
+            BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+            BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read },
+        ] })],
+        0,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.staged_disjoint" }, BirName { def: 1, name: "demo.take_two" }],
+        [tcallee(0x5706), tcallee(0x5707)],
+    )
+    view_wire(m)
+}
+
+test "a staged SSA slice header beside a disjoint read emits bare ptr and keeps declaration attributes" {
+    let ir = emit_fn_unit(fixture_unit_input(va_staged_disjoint_pair_wire(), 0, StepCount.Off, false)?)?
+    assert ir.contains("%call_arg_0_0_0 = alloca { ptr, i64 }, align 8")
+    let call = ta_call_text(ir)
+    assert ta_occurrences(call, "ptr noalias") == 0
+    assert call.contains("(ptr %call_arg_0_0_0, ptr %arg_1)")
+    assert ir.contains("(ptr noalias nonnull readonly nocapture align 8 dereferenceable(16), ptr noalias nonnull readonly nocapture align 8 dereferenceable(24))")
+}
+
+/// Two places of one plain record, handed to one callee as `RefVia.Place` pointers: `write` picks a
+/// callee that also writes through its second pointer. A forwarded `ParamBorrow` place is not this
+/// frame's storage — the caller above may have handed both arguments the same record — so a call
+/// beside any writing argument may say `noalias` on neither pointer.
+priv fn va_place_pair_wire(write: bool) -> BirWire {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Struct { def: 2 }, BirTypeNode.Bool]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 2, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 2, convention: if write { ParamConvention.Inout } else { ParamConvention.Read } },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 2, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 2, kind: if write { BirSlotKind.ParamInout } else { BirSlotKind.ParamBorrow } },
+    ]
+    let callee = view_fn(1, params.clone(), 3, slots.clone(), [3], [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Bool { value: true } })], 0)
+    let caller = view_fn(0, params.clone(), 3, slots.clone(), [3, 3], [
+        view_inst(BirOp.Call { dst: 0, callee: 1, args: [
+            BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+            BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read },
+        ] }),
+        view_inst(BirOp.Const { dst: 1, value: BirLiteral.Bool { value: true } }),
+    ], 1)
+    let m = view_base_module(types, [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }], [
+        BirName { def: 0, name: "demo.two_places" },
+        BirName { def: 1, name: "demo.pair" },
+    ], [tcallee(0x5501), tcallee(0x5502), tlayout(0x5503)])
+    m.structs = [BirStructDef { def: 2, fields: fields([("cell", 1)]), field_ranges: no_ranges() }]
+    m.struct_order = [2]
+    view_wire(m)
+}
+
+test "direct calls emit bare ptr for forwarded read and written place pairs" {
+    let w_plain = va_place_pair_wire(false)
+    let w_written = va_place_pair_wire(true)
+    let plain = emit_fn_unit(fixture_unit_input(w_plain, 0, StepCount.Off, false)?)?
+    assert ta_occurrences(ta_call_text(plain), "ptr noalias") == 0
+    assert ta_call_text(plain).contains("(ptr %arg_0, ptr %arg_1)")
+    let written = emit_fn_unit(fixture_unit_input(w_written, 0, StepCount.Off, false)?)?
+    assert ta_occurrences(ta_call_text(written), "ptr noalias") == 0
+    assert ta_call_text(written).contains("(ptr %arg_0, ptr %arg_1)")
+}
+
+/// A `view (view u64)` place read as the `u64` it holds: one `load ptr` per thin level, then the
+/// scalar load. Peeling once would read a `view u64` cell as a `u64`.
+test "a ByPlace doubly thin view of a scalar peels every level before loading it" {
+    let types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }]
+    let callee = view_fn(
+        1,
+        [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let caller = view_fn(
+        0,
+        [BirParam { name: "v", slot: 0, ty: 3, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "v", ty: 3, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] })],
+        0,
+    )
+    let m = view_base_module(
+        types,
+        [BirFunctionEntry { def: 0, function: caller }, BirFunctionEntry { def: 1, function: callee }],
+        [BirName { def: 0, name: "demo.forward_double" }, BirName { def: 1, name: "demo.take_u64" }],
+        [tcallee(0x5601), tcallee(0x5602)],
+    )
+    let ir = emit_fn_unit(fixture_unit_input(view_wire(m), 0, StepCount.Off, false)?)?
+    assert std.text.count(ir, "= load ptr, ptr %vcell_0, align 8") == 1
+    assert std.text.count(ir, "= load ptr, ptr %vderef_") == 1
+    assert ir.contains("= load i64, ptr %vderef_")
+    assert ta_call_text(ir).contains("i64 %varg_")
+}
+
+/// A heap env's cell holds the captured register's own type, which a `view (view u64)` capture may
+/// sit two levels above the `u64` the parameter reads: the thunk peels one `load ptr` per level.
+test "env_capture_arg peels every thin view level between a heap env cell and its parameter" {
+    let m = unit_empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }]
+    let memo = emit_memo(m)
+    let out = ""
+    let args: Vec<str> = Vec.new()
+    let pa = param_abi(m, mut memo.abi, 1, ParamConvention.Read)
+    env_capture_arg(mut out, m, mut memo.abi, pa, 1, 3, "%cell", "%v", "", mut args)
+    assert std.text.count(out, "load ptr, ptr ") == 2
+    assert out.contains("%v.p0 = load ptr, ptr %cell")
+    assert out.contains("%v.p1 = load ptr, ptr %v.p0")
+    assert out.contains("load i64, ptr %v.p1")
+    assert args.len() == 1
+}
+
+/// A `view (view u64)` register captured for a `view u64` parameter names the `view u64` cell its
+/// `ptr` addresses, and a `view (view str)` captured for a `str` names the pair its `ptr`
+/// addresses: either env slot points at the cell the thunk reads, never at an 8-byte `ptr`.
+test "a ByValue deep thin view capture points the env slot at the cell its value addresses" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }]
+    let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [3], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let memo = emit_memo(m)
+    let no = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [no], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.None }
+    let out = ""
+    let as_view = param_abi(m, mut memo.abi, 2, ParamConvention.Read)
+    assert env_capture_cell(mut out, mut fe, c, m, mut memo, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }, as_view, 2)? == "%r_0"
+    let cells = ""
+    push_ir_allocas(mut cells, take_entry_allocas(mut fe))
+    assert cells.len == 0 && out.len == 0
+
+    let ms = empty_module()
+    ms.types = [BirTypeNode.Unit, BirTypeNode.Str, BirTypeNode.View { elem: 1 }, BirTypeNode.View { elem: 2 }]
+    let fs = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 0, slots: [], reg_types: [3], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let memos = emit_memo(ms)
+    let cs = FnCtx { f: fs.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(ms, mut memos.abi, fs), ownership: FnOwnership { slots: [], regs: [no], blocks: [] }, strings: static_strings() }
+    let fes = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0"], next: 0 }, key: tsym(2), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.None }
+    let out_str = ""
+    let as_text = param_abi(ms, mut memos.abi, 1, ParamConvention.Read)
+    let text_cell = env_capture_cell(mut out_str, mut fes, cs, ms, mut memos, BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }, as_text, 1)?
+    assert text_cell != "%r_0"
+    assert out_str.contains("= load { ptr, i64 }, ptr %r_0, align 8")
+    assert out_str.contains("insertvalue { ptr, i64, i64 }")
+}
+
+/// A borrowed `str` destination writes the SSO shape with `insertvalue`, and every use names the
+/// value it just defined (`%stsv0_<w>`), never the unrelated buffer-view temporary.
+test "BufStrView into a borrowed str names the insertvalue it defined" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Buf { elem: 0 },
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+    ]
+    m.refs = [tcallee(1)]
+    m.runtime = [BirName { def: 0, name: "std.rt.str_utf8_valid" }, BirName { def: 0, name: "std.rt.str_copy_bytes" }]
+    let f0 = view_fn(
+        0,
+        [],
+        3,
+        [BirSlot { id: 0, name: "b", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }],
+        [4, 4, 3, 2],
+        [],
+        2,
+    )
+    let own = f0.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    own.regs[3] = RcFlags { borrowed: true, needs_zero: false }
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f0.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f0), ownership: own, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 7 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.Some(1) }) }
+    let out = ""
+    push_buf_resize(mut out, mut fe, c, m, mut memo, BirOp.BufStrView { dst: 3, place: BirPlace { root: 0, projections: [] }, from: 0, to: 1, bounds: Bounds.Checked })?
+    assert out.contains("%stsv0_10 = insertvalue { ptr, i64, i64 } poison")
+    assert out.contains("= insertvalue { ptr, i64, i64 } %stsv0_10, i64")
+    assert !out.contains("%stsv0_7")
+}
+
+priv fn va_emit_vz(m: BirModule, slot_ty: u32, target: LlvmTarget) -> str fails { BodyGap } {
+    let f = view_fn(0, [], 0, [BirSlot { id: 0, name: "s", ty: slot_ty, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }], [0], [], 0)
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0"], next: 0 }, key: tsym(9), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.None }
+    let out = ""
+    push_rt_view(mut out, mut fe, c, m, mut memo, BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } })?
+    out
+}
+
+test "VolatileZero scales byte count by element stride, sets alignment, guards overflow, and elides ZSTs" {
+    let m = empty_module()
+    m.refs = [BirRef.Layout { id: LayoutHash { a: 77, b: 0, c: 0, d: 0 } }]
+    m.types = [
+        BirTypeNode.Unit,                         // 0
+        ty_scalar(BirScalar.U32),                 // 1
+        ty_scalar(BirScalar.U64),                 // 2
+        BirTypeNode.Array { elem: 1, len: 2 },    // 3: [u32; 2] (size 8, align 4)
+        BirTypeNode.Array { elem: 1, len: 0 },    // 4: [u32; 0] (size 0, align 4)
+        BirTypeNode.Struct { def: 0 },            // 5: Pair { a: u32, b: u64 } (size 16, align 8)
+        BirTypeNode.Slice { elem: 2 },            // 6: [u64]
+        BirTypeNode.Slice { elem: 3 },            // 7: [[u32; 2]]
+        BirTypeNode.Slice { elem: 5 },            // 8: [Pair]
+        BirTypeNode.Slice { elem: 0 },            // 9: [()]
+        BirTypeNode.Slice { elem: 4 },            // 10: [[u32; 0]]
+    ]
+    m.structs = [BirStructDef { def: 0, fields: [BirField { name: "a", ty: 1 }, BirField { name: "b", ty: 2 }], field_ranges: [Option.None, Option.None], copy: true }]
+    m.struct_order = [0]
+    let ir_u64 = va_emit_vz(m, 6u32, LlvmTarget.X86_64Linux)?
+    assert ir_u64.contains("icmp ugt i64 ") && ir_u64.contains(", 1152921504606846975")
+    assert ir_u64.contains("mul nuw nsw i64 ") && ir_u64.contains(", 8")
+    assert ir_u64.contains("call void @llvm.memset.p0.i64(ptr writeonly align 8 ") && ir_u64.contains(", i1 true)")
+
+    let ir_arr = va_emit_vz(m, 7u32, LlvmTarget.X86_64Linux)?
+    assert ir_arr.contains("mul nuw nsw i64 ") && ir_arr.contains(", 8")
+    assert ir_arr.contains("call void @llvm.memset.p0.i64(ptr writeonly align 4 ") && ir_arr.contains(", i1 true)")
+
+    let ir_pair = va_emit_vz(m, 8u32, LlvmTarget.X86_64Linux)?
+    assert ir_pair.contains("mul nuw nsw i64 ") && ir_pair.contains(", 16")
+    assert ir_pair.contains("call void @llvm.memset.p0.i64(ptr writeonly align 8 ") && ir_pair.contains(", i1 true)")
+
+    let ir_wasm = va_emit_vz(m, 6u32, LlvmTarget.Wasm32Wasi)?
+    assert ir_wasm.contains(", 268435455")
+    assert ir_wasm.contains("call void @llvm.trap()")
+
+    // Unit has size 0 in BIR layout, so [()] emits no memset.
+    assert !va_emit_vz(m, 9u32, LlvmTarget.X86_64Linux)?.contains("llvm.memset")
+    // Zero-length arrays have size 0, so [[u32; 0]] emits no memset.
+    assert !va_emit_vz(m, 10u32, LlvmTarget.X86_64Linux)?.contains("llvm.memset")
+
+    let pm = emit_memo(m)
+    let decls: Vec<EmitRow> = []
+    collect_op_decls_isa(m, LlvmTarget.X86_64Linux, SimdIsa.Generic, false, TargetCpuAttrs {}, BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } }, mut pm, mut decls)?
+    assert decls.any(|d| d.key == "@llvm.memset.p0.i64") && decls.any(|d| d.key == "@llvm.trap")
+
+    // Unit-level decl collection and standalone emit_fn_unit must also declare @llvm.trap when
+    // VolatileZero is the only op in the function (op_may_add_c_decl).
+    let pm_u = emit_memo(m)
+    let udecls = collect_unit_c_decls(m, LlvmTarget.X86_64Linux, [BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } }], mut pm_u)?
+    assert udecls.any(|d| d.key == "@llvm.memset.p0.i64") && udecls.any(|d| d.key == "@llvm.trap")
+
+    let mu = unit_empty_module()
+    mu.refs = [tcallee(0x7072)]
+    mu.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Slice { elem: 1 }]
+    let fn_u = ir_probe_fn(
+        0,
+        [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Inout }],
+        [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamInout }],
+        0,
+        [0],
+        [
+            ir_probe_inst(BirOp.VolatileZero { place: BirPlace { root: 0, projections: [] } }),
+            ir_probe_const(0, BirLiteral.Unit),
+        ],
+        0,
+    )
+    mu.functions = [BirFunctionEntry { def: 0, function: fn_u }]
+    let ir_unit = emit_fn_unit(ir_probe_unit(view_wire(mu), [])?)?
+    assert ir_unit.contains("call void @llvm.trap()") && ir_unit.split("declare void @llvm.trap()").len() == 2
+    if std.os.linux() {
+        provide { std.os.Libc } {
+            let cc = ir_judge_cc()
+            if cc != "" { ir_judge(cc, "vz_unit_trap", ir_unit)? }
+        }
+    }
+}
+
+test "load_le emits raw aligned-1 load on little-endian and @llvm.bswap on big-endian" {
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Slice { elem: 0 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Unit,
+    ]
+    let f = view_fn(0, [], 3, [], [1, 2, 2, 2], [], 0)
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: f.counted ?? FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 0, origin: Option<u32>.Some(1) }) }
+    let out32 = ""
+    push_rt_view(mut out32, mut fe, c, m, mut memo, BirOp.LoadLe { dst: 2, is_u64: false, src: 0, index: 1, bounds: Bounds.Proved })?
+    assert out32.contains("load i32, ptr %llp_")
+    assert out32.contains(", align 1")
+    assert !out32.contains("@llvm.bswap")
+    let out64 = ""
+    push_rt_view(mut out64, mut fe, c, m, mut memo, BirOp.LoadLe { dst: 2, is_u64: true, src: 0, index: 1, bounds: Bounds.Proved })?
+    assert out64.contains("load i64, ptr %llp_")
+    assert out64.contains(", align 1")
+    assert !out64.contains("@llvm.bswap")
+    let le32 = ""
+    emit_load_le_word(mut le32, fe, 5, "%r_2", "i32", true)
+    assert le32 == "  %r_2 = load i32, ptr %llp_5, align 1\n"
+    let be32 = ""
+    emit_load_le_word(mut be32, fe, 5, "%r_2", "i32", false)
+    assert be32 == "  %llraw_5 = load i32, ptr %llp_5, align 1\n  %r_2 = call i32 @llvm.bswap.i32(i32 %llraw_5)\n"
+    let le64 = ""
+    emit_load_le_word(mut le64, fe, 6, "%r_3", "i64", true)
+    assert le64 == "  %r_3 = load i64, ptr %llp_6, align 1\n"
+    let be64 = ""
+    emit_load_le_word(mut be64, fe, 6, "%r_3", "i64", false)
+    assert be64 == "  %llraw_6 = load i64, ptr %llp_6, align 1\n  %r_3 = call i64 @llvm.bswap.i64(i64 %llraw_6)\n"
+
+    // Unit preamble declaration collection gates LoadLe/StoreLe through op_may_add_c_decl and
+    // declares @llvm.bswap.<ity> exclusively on big-endian targets.
+    let pl = BirPlace { root: 0, projections: [] }
+    let load32 = BirOp.LoadLe { dst: 2, is_u64: false, src: 0, index: 1, bounds: Bounds.Proved }
+    let load64 = BirOp.LoadLe { dst: 2, is_u64: true, src: 0, index: 1, bounds: Bounds.Proved }
+    let store16 = BirOp.StoreLe { place: pl.clone(), width: WordWidth.U16, value: 0, index: 1, bounds: Bounds.Proved }
+    let store32 = BirOp.StoreLe { place: pl.clone(), width: WordWidth.U32, value: 0, index: 1, bounds: Bounds.Proved }
+    let store64 = BirOp.StoreLe { place: pl, width: WordWidth.U64, value: 0, index: 1, bounds: Bounds.Proved }
+    assert op_may_add_c_decl(load32, .X86_64Linux)
+    assert op_may_add_c_decl(load64, .X86_64Linux)
+    assert op_may_add_c_decl(store16, .X86_64Linux)
+    assert op_may_add_c_decl(store32, .X86_64Linux)
+    assert op_may_add_c_decl(store64, .X86_64Linux)
+    let pm = emit_memo(m)
+    let le_unit = collect_unit_c_decls(m, LlvmTarget.X86_64Linux, [load32.clone(), load64.clone(), store16.clone(), store32.clone(), store64.clone()], mut pm)?
+    assert !le_unit.any(|d| d.key.starts_with("@llvm.bswap."))
+    let le_rows: Vec<EmitRow> = []
+    let be_rows: Vec<EmitRow> = []
+    push_le_word_decls(mut le_rows, load32, Endian.Little)
+    push_le_word_decls(mut le_rows, load64, Endian.Little)
+    push_le_word_decls(mut le_rows, store16, Endian.Little)
+    push_le_word_decls(mut le_rows, store32, Endian.Little)
+    push_le_word_decls(mut le_rows, store64, Endian.Little)
+    assert le_rows.len() == 0u64
+    push_le_word_decls(mut be_rows, load32, Endian.Big)
+    push_le_word_decls(mut be_rows, load64, Endian.Big)
+    push_le_word_decls(mut be_rows, store16, Endian.Big)
+    push_le_word_decls(mut be_rows, store32, Endian.Big)
+    push_le_word_decls(mut be_rows, store64, Endian.Big)
+    assert be_rows.len() == 5u64
+    assert be_rows[0].key == "@llvm.bswap.i32" && be_rows[0].text == row_line("declare i32 @llvm.bswap.i32(i32) nounwind readnone") && be_rows[0].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
+    assert be_rows[1].key == "@llvm.bswap.i64" && be_rows[1].text == row_line("declare i64 @llvm.bswap.i64(i64) nounwind readnone") && be_rows[1].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
+    assert be_rows[2].key == "@llvm.bswap.i16" && be_rows[2].text == row_line("declare i16 @llvm.bswap.i16(i16) nounwind readnone") && be_rows[2].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
+    assert be_rows[3].key == be_rows[0].key && be_rows[3].text == be_rows[0].text && be_rows[3].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
+    assert be_rows[4].key == be_rows[1].key && be_rows[4].text == be_rows[1].text && be_rows[4].kind is RowKind.Declare { kind: DeclKind.RuntimeFn }
+}
+
+priv fn va_str_view_types() -> Vec<BirTypeNode> {
+    [
+        BirTypeNode.Unit,
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.View { elem: 3 },
+        BirTypeNode.Closure { params: [BirFnParam { ty: 1, convention: ParamConvention.Read }], ret: 0, forwards_fails: false },
+        BirTypeNode.Closure { params: [BirFnParam { ty: 0, convention: ParamConvention.Read }], ret: 0, forwards_fails: false },
+        BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false },
+    ]
+}
+
+priv fn va_str_view_wire(caller: BirFunction, callee: BirFunction) -> BirWire {
+    let m = view_base_module(
+        va_str_view_types(),
+        [BirFunctionEntry { def: 0, function: caller.clone() }, BirFunctionEntry { def: 1, function: callee.clone() }],
+        [BirName { def: 0, name: "demo.sv_caller" }, BirName { def: 1, name: "demo.sv_callee" }],
+        [tcallee(0x5781), tcallee(0x5782)],
+    )
+    view_wire(m)
+}
+
+priv fn va_take_str_fn() -> BirFunction {
+    view_fn(
+        1,
+        [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "s", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+}
+
+priv fn va_deref_str_place(root: u32) -> BirPlace {
+    BirPlace { root, projections: [BirProj.Deref { elem_ty: 1, mutable: false }] }
+}
+
+priv fn va_emit_str_view_caller(caller: BirFunction, callee: BirFunction) -> str fails { BodyGap, std.Malformed } {
+    emit_fn_unit(fixture_unit_input(va_str_view_wire(caller, callee), 0, StepCount.Off, false)?)?
+}
+
+test "dereferenced and nested view str call arguments stage as borrowed str" {
+    let callee = va_take_str_fn()
+    let cap_tag = "i64 ${str_cap_borrowed_word()}, 2"
+    let local_vs = BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }
+    let deref_arg = BirCallArg.ByPlace { place: va_deref_str_place(0), convention: ParamConvention.Read }
+
+    // Direct call from a local `view str` slot with a trailing `Deref(str)`.
+    let ir_direct = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vs.clone()], [0], [view_inst(BirOp.Call { dst: 0, callee: 1, args: [deref_arg.clone()] })], 0),
+        callee,
+    )?
+    assert ir_direct.contains("%call_arg_0_0_0 = alloca { ptr, i64, i64 }, align 8")
+    assert ir_direct.contains("= load { ptr, i64 }, ptr %slot_0, align 8")
+    assert ir_direct.contains(cap_tag)
+    assert ta_call_text(ir_direct).contains("ptr %call_arg_0_0_0")
+    assert !ta_call_text(ir_direct).contains("%slot_0")
+
+    // Direct call from an unpacked `view str` parameter (`SsaSlice`) with a trailing `Deref(str)`.
+    let param_vs = BirParam { name: "v", slot: 0, ty: 2, convention: ParamConvention.Read }
+    let slot_pvs = BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }
+    let ir_ssa = va_emit_str_view_caller(
+        view_fn(0, [param_vs], 0, [slot_pvs], [0], [view_inst(BirOp.Call { dst: 0, callee: 1, args: [deref_arg.clone()] })], 0),
+        callee,
+    )?
+    assert ir_ssa.contains("insertvalue { ptr, i64, i64 } poison, ptr %arg_0_ptr, 0")
+    assert ir_ssa.contains("i64 %arg_0_len, 1") && ir_ssa.contains(cap_tag)
+    assert ta_call_text(ir_ssa).contains("ptr %call_arg_0_0_0")
+
+    // Indirect `CallFn` from a local `view str` slot with a trailing `Deref(str)`.
+    let ir_ind = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vs], [5, 0], [
+            view_inst(BirOp.MakeFn { dst: 0, code: 1, captures: [] }),
+            view_inst(BirOp.CallFn { dst: 1, callee: 0, args: [deref_arg] }),
+        ], 1),
+        callee,
+    )?
+    assert ir_ind.contains("%call_arg_0_1_0 = alloca { ptr, i64, i64 }, align 8")
+    assert ir_ind.contains("= load { ptr, i64 }, ptr %slot_0, align 8") && ir_ind.contains(cap_tag)
+    let ind_call = ta_call_text(ir_ind)
+    assert ind_call.contains("%call_arg_0_1_0") && !ind_call.contains("%slot_0") && !ind_call.contains("noalias")
+
+    // Nested `view (view str)` and `view (view (view str))` passed by value and by place.
+    let local_vvs = BirSlot { id: 0, name: "vv", ty: 3, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }
+    let local_vvvs = BirSlot { id: 0, name: "vvv", ty: 4, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }
+    let ir_bv2 = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vvs.clone()], [3, 0], [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ], 1),
+        callee,
+    )?
+    assert ir_bv2.contains("= load { ptr, i64 }, ptr %r_0, align 8") && !ir_bv2.contains("%vderef_")
+    assert ir_bv2.contains(cap_tag) && ta_call_text(ir_bv2).contains("ptr %call_arg_0_1_0")
+
+    let ir_bv3 = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vvvs], [4, 0], [
+            view_read(0, BirPlace { root: 0, projections: [] }),
+            view_inst(BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }),
+        ], 1),
+        callee,
+    )?
+    assert ir_bv3.contains("= load ptr, ptr %r_0, align 8")
+    assert ir_bv3.contains("= load { ptr, i64 }, ptr %vderef_")
+    assert ir_bv3.contains(cap_tag) && ta_call_text(ir_bv3).contains("ptr %call_arg_0_1_0")
+
+    let param_vvs = BirParam { name: "vv", slot: 0, ty: 3, convention: ParamConvention.Read }
+    let slot_pvvs = BirSlot { id: 0, name: "vv", ty: 3, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }
+    let ir_bp2 = va_emit_str_view_caller(
+        view_fn(0, [param_vvs], 0, [slot_pvvs], [0], [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }] }),
+        ], 0),
+        callee,
+    )?
+    assert ir_bp2.contains("= load ptr, ptr %vcell_0, align 8")
+    assert ir_bp2.contains("= load { ptr, i64 }, ptr %vderef_")
+    assert ir_bp2.contains(cap_tag) && ta_call_text(ir_bp2).contains("ptr %call_arg_0_0_0")
+
+    let double_deref = BirPlace { root: 0, projections: [
+        BirProj.Deref { elem_ty: 2, mutable: false },
+        BirProj.Deref { elem_ty: 1, mutable: false },
+    ] }
+    let ir_bp2d = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vvs], [0], [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [BirCallArg.ByPlace { place: double_deref, convention: ParamConvention.Read }] }),
+        ], 0),
+        callee,
+    )?
+    assert ir_bp2d.contains("= load ptr, ptr %slot_0, align 8")
+    assert ir_bp2d.contains("= load { ptr, i64 }, ptr %deref_")
+    assert ir_bp2d.contains(cap_tag) && ta_call_text(ir_bp2d).contains("ptr %call_arg_0_0_0")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "va_deref_str_direct", ir_direct)?
+        ir_judge(cc, "va_deref_str_ssa", ir_ssa)?
+        ir_judge(cc, "va_deref_str_ind", ir_ind)?
+        ir_judge(cc, "va_deref_str_bv2", ir_bv2)?
+        ir_judge(cc, "va_deref_str_bv3", ir_bv3)?
+        ir_judge(cc, "va_deref_str_bp2", ir_bp2)?
+        ir_judge(cc, "va_deref_str_bp2d", ir_bp2d)?
+    }
+}
+
+test "dereferenced view str captures keep pair width for view str and stage for str" {
+    let cap_tag = "i64 ${str_cap_borrowed_word()}, 2"
+    let local_vs = BirSlot { id: 0, name: "v", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }
+    let deref_arg = BirCallArg.ByPlace { place: va_deref_str_place(0), convention: ParamConvention.Read }
+
+    // Direct `env_capture_cell`: `str` stages a borrowed handle; `view str` reuses the pair cell.
+    let m = empty_module()
+    m.types = va_str_view_types()
+    let f = view_fn(0, [], 0, [local_vs.clone()], [0], [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })], 0)
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: f.counted ?? FnOwnership { regs: [], slots: [], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["0"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: Option.None }
+    let pa_str = param_abi(m, mut memo.abi, 1, ParamConvention.Read)
+    let pa_view = param_abi(m, mut memo.abi, 2, ParamConvention.Read)
+    let out_str = ""
+    let cell_str = env_capture_cell(mut out_str, mut fe, c, m, mut memo, deref_arg.clone(), pa_str, 1)?
+    let allocs_str = ""
+    push_ir_allocas(mut allocs_str, take_entry_allocas(mut fe))
+    assert cell_str.starts_with("%etc_")
+    assert allocs_str.contains("$cell_str = alloca { ptr, i64, i64 }, align 8")
+    assert out_str.contains("= load { ptr, i64 }, ptr %slot_0, align 8")
+    assert !out_str.contains("load { ptr, i64, i64 }, ptr %slot_0")
+    assert out_str.contains(cap_tag)
+
+    let out_view = ""
+    let cell_view = env_capture_cell(mut out_view, mut fe, c, m, mut memo, deref_arg.clone(), pa_view, 2)?
+    assert cell_view == "%slot_0" && out_view.len() == 0 && take_entry_allocas(mut fe).len() == 0
+
+    // Full `MakeStackFn` units: `[1 x ptr]` stack env and `|| -> ()` task packet (`ByValStr`).
+    let body_env = view_fn(
+        1,
+        [BirParam { name: "u", slot: 0, ty: 0, convention: ParamConvention.Read },
+         BirParam { name: "s", slot: 1, ty: 1, convention: ParamConvention.Read }],
+        0,
+        [BirSlot { id: 0, name: "u", ty: 0, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+         BirSlot { id: 1, name: "s", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+    let ir_env = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vs.clone()], [6, 0], [
+            view_inst(BirOp.MakeStackFn { dst: 0, code: 1, captures: [deref_arg.clone()] }),
+            view_inst(BirOp.Const { dst: 1, value: BirLiteral.Unit }),
+        ], 1),
+        body_env,
+    )?
+    assert ir_env.contains("= load { ptr, i64 }, ptr %slot_0, align 8")
+    assert !ir_env.contains("store ptr %slot_0, ptr %se_")
+    assert ir_env.contains(cap_tag)
+
+    let ir_pkt = va_emit_str_view_caller(
+        view_fn(0, [], 0, [local_vs], [7, 0], [
+            view_inst(BirOp.MakeStackFn { dst: 0, code: 1, captures: [deref_arg] }),
+            view_inst(BirOp.Const { dst: 1, value: BirLiteral.Unit }),
+        ], 1),
+        va_take_str_fn(),
+    )?
+    assert ir_pkt.contains("= load { ptr, i64 }, ptr %slot_0, align 8")
+    assert !ir_pkt.contains("load { ptr, i64, i64 }, ptr %slot_0")
+    assert ir_pkt.contains("= load { ptr, i64, i64 }, ptr %etc_")
+    assert ir_pkt.contains(cap_tag)
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "va_deref_str_cap_env", ir_env)?
+        ir_judge(cc, "va_deref_str_cap_pkt", ir_pkt)?
+    }
+}
+
+priv fn va_opt_eq<T: std.Eq>(got: Option<view T>, want: T) -> bool {
+    match got {
+        .Some(x) => x == want
+        .None => false
+    }
+}
+
+priv fn va_opt_apply<T>(got: Option<view T>, f: view T -> u64) -> u64 {
+    match got {
+        .Some(x) => f(x)
+        .None => 0
+    }
+}
+
+priv fn va_run_pred(f: () -> bool) -> bool { f() }
+
+priv fn va_run_unit(f: () -> ()) { f() }
+
+priv fn va_opt_cap_eq<T: std.Eq>(got: Option<view T>, want: T) -> bool {
+    match got {
+        .Some(x) => {
+            let matched = false
+            va_run_unit(|| { if x == want { matched = true } })
+            matched && va_run_pred(|| x == want)
+        }
+        .None => false
+    }
+}
+
+priv fn va_opt_clone<T: std.Clone>(got: Option<view T>) -> Option<T> {
+    match got {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+priv fn va_clone_from_temp_map(prefix: str) -> str {
+    let m: std.OrderedMap<u64, str> = std.OrderedMap.new()
+    let val = "${prefix}-payload-longer-than-inline-storage-0123456789"
+    let _ = m.insert(1, val)
+    let copied = va_opt_clone(m.get_view(1)) ?? ""
+    let _ = m.insert(1, "replaced-payload-longer-than-inline-storage-9876543210")
+    copied
+}
+
+test "generic Option of view str supports equality, indirect calls, captures, and clone" {
+    let long_s = "alpha-payload-longer-than-inline-storage-0123456789"
+    let short_s = "short"
+    let m: std.OrderedMap<u64, str> = std.OrderedMap.new()
+    let _ = m.insert(1, long_s.clone())
+    let _ = m.insert(2, short_s.clone())
+    assert va_opt_eq(m.get_view(1), long_s)
+    assert va_opt_eq(m.get_view(2), short_s)
+    assert !va_opt_eq(m.get_view(1), short_s)
+    assert va_opt_apply(m.get_view(1), |s| s.len()) == long_s.len()
+    assert va_opt_apply(m.get_view(2), |s| s.len()) == short_s.len()
+    assert va_opt_cap_eq(m.get_view(1), long_s)
+    assert va_opt_cap_eq(m.get_view(2), short_s)
+    assert va_clone_from_temp_map("alpha") == long_s
+    assert (va_opt_clone(m.get_view(2)) ?? "") == short_s
+}
+
+priv fn va_take_two_str_fn() -> BirFunction {
+    view_fn(
+        1,
+        [
+            BirParam { name: "a", slot: 0, ty: 1, convention: ParamConvention.Read },
+            BirParam { name: "b", slot: 1, ty: 1, convention: ParamConvention.Read },
+        ],
+        0,
+        [
+            BirSlot { id: 0, name: "a", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+            BirSlot { id: 1, name: "b", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+        ],
+        [0],
+        [view_inst(BirOp.Const { dst: 0, value: BirLiteral.Unit })],
+        0,
+    )
+}
+
+test "two-argument str calls stage dereferenced view str in distinct slots on 64-bit and wasm32" {
+    let callee = va_take_two_str_fn()
+    let cap_tag_64 = "i64 ${str_cap_borrowed_word()}, 2"
+    let cap_tag_32 = "i64 ${str_cap_borrowed_word()}, 3"
+    let param_s = BirParam { name: "k", slot: 0, ty: 1, convention: ParamConvention.Read }
+    let slot_s = BirSlot { id: 0, name: "k", ty: 1, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary }
+    let slot_v = BirSlot { id: 1, name: "v", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }
+    let key_arg = BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }
+    let view_arg = BirCallArg.ByPlace { place: va_deref_str_place(1), convention: ParamConvention.Read }
+
+    // (str, deref view str): only the second argument is staged.
+    let ir_rhs = va_emit_str_view_caller(
+        view_fn(0, [param_s.clone()], 0, [slot_s.clone(), slot_v.clone()], [0], [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [key_arg.clone(), view_arg.clone()] }),
+        ], 0),
+        callee,
+    )?
+    assert ir_rhs.contains("%call_arg_0_0_0 = alloca { ptr, i64, i64 }, align 8")
+    assert ir_rhs.contains(cap_tag_64)
+    let call_rhs = ta_call_text(ir_rhs)
+    assert call_rhs.contains("ptr %arg_0, ptr %call_arg_0_0_0") && !call_rhs.contains("%slot_1")
+
+    // (deref view str, str): only the first argument is staged.
+    let ir_lhs = va_emit_str_view_caller(
+        view_fn(0, [param_s.clone()], 0, [slot_s.clone(), slot_v.clone()], [0], [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [view_arg.clone(), key_arg.clone()] }),
+        ], 0),
+        callee,
+    )?
+    assert ir_lhs.contains("%call_arg_0_0_0 = alloca { ptr, i64, i64 }, align 8")
+    assert ir_lhs.contains(cap_tag_64)
+    let call_lhs = ta_call_text(ir_lhs)
+    assert call_lhs.contains("ptr %call_arg_0_0_0, ptr %arg_0") && !call_lhs.contains("%slot_1")
+
+    // (deref view str, deref view str) from the same slot: two distinct 24-byte slots.
+    let ir_both = va_emit_str_view_caller(
+        view_fn(0, [param_s.clone()], 0, [slot_s.clone(), slot_v.clone()], [0], [
+            view_inst(BirOp.Call { dst: 0, callee: 1, args: [view_arg.clone(), view_arg.clone()] }),
+        ], 0),
+        callee,
+    )?
+    assert ir_both.contains("%call_arg_0_0_0 = alloca { ptr, i64, i64 }, align 8")
+    assert ir_both.contains("%call_arg_0_0_1 = alloca { ptr, i64, i64 }, align 8")
+    let call_both = ta_call_text(ir_both)
+    assert call_both.contains("ptr %call_arg_0_0_0, ptr %call_arg_0_0_1") && !call_both.contains("%slot_1")
+
+    // wasm32 (32-bit pointer): stages the padded 24-byte `{ ptr, i32, i64, i64 }` borrowed handle.
+    let caller_w = view_fn(0, [param_s], 0, [slot_s, slot_v], [0], [
+        view_inst(BirOp.Call { dst: 0, callee: 1, args: [key_arg, view_arg] }),
+    ], 0)
+    let w32 = va_str_view_wire(caller_w, callee)
+    w32.target = "wasm32-unknown-unknown"
+    let ir_w32 = emit_fn_unit(fixture_unit_input(w32, 0, StepCount.Off, false)?)?
+    assert ir_w32.contains("%call_arg_0_0_0 = alloca { ptr, i32, i64, i64 }, align 8")
+    assert ir_w32.contains("= load { ptr, i64 }, ptr %slot_1, align 8")
+    assert ir_w32.contains(cap_tag_32)
+    let call_w32 = ta_call_text(ir_w32)
+    assert call_w32.contains("ptr %arg_0, ptr %call_arg_0_0_0") && !call_w32.contains("%slot_1")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "va_deref_str_rhs", ir_rhs)?
+        ir_judge(cc, "va_deref_str_lhs", ir_lhs)?
+        ir_judge(cc, "va_deref_str_both", ir_both)?
+    }
+}
+
+priv struct VaRows<K> {
+    keys: Vec<K>,
+}
+
+priv struct VaHolder<K> {
+    item: K,
+}
+
+priv trait VaTag {
+    fn va_tag_len(x: Self) -> u64
+    fn va_tag_eq(a: Self, b: Self) -> bool
+}
+
+impl VaTag for str {
+    fn va_tag_len(x: Self) -> u64 { x.len() }
+    fn va_tag_eq(a: Self, b: Self) -> bool { a == b }
+}
+
+priv fn VaRows.at<K>(r: VaRows<K>, i: u64) -> view K { r.keys[i] }
+priv fn VaRows.get_opt<K>(r: VaRows<K>, i: u64) -> Option<view K> {
+    if i < r.keys.len() { .Some(r.keys[i]) } else { .None }
+}
+priv fn VaHolder.peek<K>(h: VaHolder<K>) -> view K { h.item }
+
+priv fn va_cmp_k<K: std.Ord>(a: K, b: K) -> std.Ordering { std.Ord.cmp(a, b) }
+priv fn va_hash_k<K: std.Hash>(x: K) -> u64 { std.Hash.hash(x) }
+priv fn va_show_k<K: std.Show>(x: K) -> str {
+    let out = ""
+    std.Show.show(x, mut out)
+    out
+}
+priv fn va_clone_k<K: std.Clone>(x: K) -> K { x.clone() }
+priv fn va_clone_view<K: std.Clone>(v: view K) -> K { v.to_owned() }
+priv fn va_tag_len_k<K: VaTag>(x: K) -> u64 { VaTag.va_tag_len(x) }
+priv fn va_tag_eq_k<K: VaTag>(a: K, b: K) -> bool { VaTag.va_tag_eq(a, b) }
+priv fn va_take_eq<K: std.Eq>(a: K, b: K) -> bool { a == b }
+
+priv fn VaRows.has<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool { key == r.at(i) }
+priv fn VaRows.has_rev<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool { r.at(i) == key }
+priv fn VaRows.same<K: std.Eq>(r: VaRows<K>, i: u64, j: u64) -> bool { r.at(i) == r.at(j) }
+priv fn VaRows.ne<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool { key != r.at(i) && r.at(i) != key }
+priv fn VaRows.has_let<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool {
+    let v = r.at(i)
+    key == v && v == key && v == v
+}
+priv fn VaRows.cmp_at<K: std.Ord>(r: VaRows<K>, i: u64, key: K) -> std.Ordering { va_cmp_k<K>(r.at(i), key) }
+priv fn VaRows.cmp_rev<K: std.Ord>(r: VaRows<K>, i: u64, key: K) -> std.Ordering { std.Ord.cmp(key, r.at(i)) }
+priv fn VaRows.cmp_pair<K: std.Ord>(r: VaRows<K>, i: u64, j: u64) -> std.Ordering { va_cmp_k<K>(r.at(i), r.at(j)) }
+priv fn VaRows.lt_at<K: std.Ord>(r: VaRows<K>, i: u64, key: K) -> bool { r.at(i) < key && key > r.at(i) }
+priv fn VaRows.hash_at<K: std.Hash>(r: VaRows<K>, i: u64) -> u64 { va_hash_k<K>(r.at(i)) }
+priv fn VaRows.show_at<K: std.Show>(r: VaRows<K>, i: u64) -> str { va_show_k<K>(r.at(i)) }
+priv fn VaRows.clone_eq<K: std.Clone + std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool { va_clone_k<K>(r.at(i)) == key }
+priv fn VaRows.tag_len_at<K: VaTag>(r: VaRows<K>, i: u64) -> u64 { va_tag_len_k<K>(r.at(i)) }
+priv fn VaRows.tag_eq_at<K: VaTag>(r: VaRows<K>, i: u64, key: K) -> bool {
+    VaTag.va_tag_eq(key, r.at(i)) && va_tag_eq_k<K>(r.at(i), key)
+}
+priv fn VaRows.via_generic<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool {
+    va_take_eq<K>(r.at(i), key) && va_take_eq(key, r.at(i)) && va_take_eq<K>(r.at(i), r.at(i))
+}
+priv fn VaRows.via_closure<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool {
+    let v = r.at(i)
+    va_run_pred(|| key == v && v == key)
+}
+priv fn VaRows.via_fn_arg<K>(r: VaRows<K>, i: u64, f: view K -> u64) -> u64 { f(r.at(i)) }
+priv fn VaRows.via_opt<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool {
+    match r.get_opt(i) {
+        .Some(v) => key == v && v == key
+        .None => false
+    }
+}
+priv fn VaRows.via_tuple<K: std.Eq>(r: VaRows<K>, i: u64, key: K) -> bool {
+    let p = (r.at(i), i)
+    key == p.0 && p.0 == key
+}
+priv fn va_view_eq<K: std.Eq>(v: view K, key: K) -> bool { key == v && v == key }
+priv fn va_dyn_str(a: str, b: str) -> str { "${a}${b}" }
+
+test "generic view K return works with Eq, Ord, Hash, Show, Clone, custom traits, and generic fns" {
+    let empty = va_dyn_str("", "")
+    let s1 = va_dyn_str("ap", "ple")
+    let s2 = va_dyn_str("pe", "ar")
+    let s3 = va_dyn_str("pl", "um")
+    let s22 = va_dyn_str("01234567890", "12345678901")
+    let s23 = va_dyn_str("012345678901", "23456789012")
+    let long1 = va_dyn_str("alpha-heap-string-longer-than-", "thirty-two-bytes-0123456789")
+    let long2 = va_dyn_str("omega-heap-string-longer-than-", "thirty-two-bytes-9876543210")
+
+    let r: VaRows<str> = VaRows {
+        keys: [empty.clone(), s1.clone(), s2.clone(), s3.clone(), s22.clone(), s23.clone(), long1.clone(), long2.clone(), "apple"],
+    }
+    let want: Vec<str> = [empty, s1.clone(), s2.clone(), s3, s22, s23, long1.clone(), long2, "apple"]
+    for i in 0..want.len() {
+        let w = want[i].clone()
+        assert r.has(i, w)
+        assert r.has_rev(i, w)
+        assert r.same(i, i)
+        assert r.has_let(i, w)
+        assert r.cmp_at(i, w) is .Equal
+        assert r.cmp_rev(i, w) is .Equal
+        assert r.cmp_pair(i, i) is .Equal
+        assert r.hash_at(i) == std.Hash.hash(w)
+        assert r.show_at(i) == va_show_k(w)
+        assert r.clone_eq(i, w)
+        assert r.tag_len_at(i) == w.len()
+        assert r.tag_eq_at(i, w)
+        assert r.via_generic(i, w)
+        assert r.via_closure(i, w)
+        assert r.via_fn_arg(i, |s| s.len()) == w.len()
+        assert r.via_opt(i, w)
+        assert r.via_tuple(i, w)
+        assert w == r.at(i) && r.at(i) == w
+    }
+    assert r.same(1, 8)
+    assert !r.same(1, 2)
+    assert r.ne(1, s2)
+    assert r.lt_at(1, s2)
+    assert r.cmp_at(1, s2) is .Less
+    assert r.cmp_rev(1, s2) is .Greater
+    assert r.cmp_pair(6, 7) is .Less
+
+    let h: VaHolder<str> = VaHolder { item: va_dyn_str("ki", "wi") }
+    assert va_view_eq(h.peek(), "kiwi")
+
+    let sub: view str = long1[6..17]
+    assert va_view_eq(sub, "heap-string")
+
+    let tmp: VaRows<str> = VaRows { keys: [va_dyn_str("temp-heap-string-longer-than-", "thirty-two-bytes-abcdef")] }
+    let cloned = va_clone_view(tmp.at(0))
+    tmp.keys[0] = va_dyn_str("zzzz-heap-string-longer-than-", "thirty-two-bytes-zzzzzz")
+    assert cloned == "temp-heap-string-longer-than-thirty-two-bytes-abcdef"
+
+    let nums: Vec<u64> = [10, 20, 30]
+    let other: Vec<u64> = [10, 20, 30]
+    let sv: view [u64] = nums[0..3]
+    let ov: [u64] = other[0..3]
+    assert va_view_eq(sv, ov)
+}

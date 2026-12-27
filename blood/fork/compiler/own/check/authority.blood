@@ -1,0 +1,1363 @@
+/// Write/take authority (`check_authority`), Law M1 handle writability (`ElementAt`, `SlotReach`,
+/// `HandleLoans`, `check_loan_set_writable`), and exclusivity/overlap checks (`check_exclusive`) for `check.blood`.
+namespace blood.own;
+
+/// A write or take of `place`: `borrow` marks the write a callee's `mut` projection
+/// (`s.fd.bump()`, `b.items.push_linear(x)`), a borrow that keeps the value in place. Bridging an
+/// intact `linear struct`'s field is no disassembly: the shell stays whole and the field's own
+/// obligation stays owed, so a `mut` projection reaches a linear field (and a linear field's own
+/// fields) while a take of the field, a store that replaces it, and an intrinsic that moves or
+/// drops elements in place (`buf` push/set/truncate) still name `ElementLinear`, and a write into
+/// an unopened `linear enum` (`CrossedTarget.Blocked`) still fails closed as `NestedPrefix`.
+priv fn check_authority(ctx: CheckBodyCtx, cur: StateCursor, place: blood.cfg.PlaceId, write: bool, take: bool, borrow: bool, id: blood.cfg.OpId, mut out: CheckResult) fails { blood.Unsupported } {
+    let pi = blood.Ordinal.index(place)
+    let path = flow_path(ctx.g, ctx.domains, place)
+    let ix = blood.Ordinal.index(path)
+    if (write || take) && ctx.domains.place_crosses_linear[pi] {
+        let target = if pi < ctx.domains.place_crossed_target.len() { ctx.domains.place_crossed_target[pi] } else { CrossedTarget.Blocked }
+        let fill_op = ctx.g.ops.rows[blood.Ordinal.index(id)] is blood.cfg.Op.Fill
+        if take || target is CrossedTarget.Blocked || (target is CrossedTarget.Linear && !fill_op && !borrow) {
+            let reason = if take || target is CrossedTarget.Linear { blood.PartialGap.ElementLinear } else { blood.PartialGap.NestedPrefix }
+            fail own_ownership_gap(ctx.g.op_site(id), reason, check_path_local(ctx.domains, path))
+        }
+    }
+    if (write || take) && pi < ctx.domains.place_crosses_cell.len() && ctx.domains.place_crosses_cell[pi] {
+        let reason = if take { blood.PartialGap.ElementLinear } else { blood.PartialGap.NestedPrefix }
+        fail own_ownership_gap(ctx.g.op_site(id), reason, check_path_local(ctx.domains, path))
+    }
+    if !write && !take { return }
+    if ctx.domains.tree.paths[ix].root is blood.cfg.Root.Local { local } && ctx.domains.local_root_cap[blood.Ordinal.index(local)] == RootCap.ReadOnly {
+        if take {
+            out.diags.push(CheckDiag { code: blood.Code.MovedReadParam, site: ctx.g.op_site(id), why: Why.ReadParam { param: blood.Ordinal.index(local).to_u32(), local: Option.None } })
+        } else {
+            check_note(ctx.g, mut out, id, blood.Code.CannotMutateImmutableBorrow, Option.Some(path), ctx.domains)
+        }
+    } else {
+        let oi = blood.Ordinal.index(id)
+        let has_steps = ctx.g.places.rows[pi].steps.len() > 0
+        let is_whole_fill = !take && !has_steps && oi < ctx.g.ops.rows.len() && ctx.g.ops.rows[oi] is .Fill
+        if !is_whole_fill {
+            let access: PlaceAccess = if take { .Take { ty: ctx.g.places.rows[pi].ty, has_steps } } else { .Write }
+            check_in_place_authority(ctx.g, ctx.domains, ctx.mode, ctx.flow, cur, path, access, id, mut out)
+        }
+    }
+    if !check_handles_writable(ctx.g, ctx.env, ctx.domains, ctx.flow, cur, path) { check_note(ctx.g, mut out, id, blood.Code.CannotMutateImmutableBorrow, Option.Some(path), ctx.domains) }
+    if take && ctx.domains.tree.paths[ix].has_deref { fail own_ownership_gap(ctx.g.op_site(id), blood.PartialGap.ElementLinear, check_path_local(ctx.domains, path)) }
+}
+
+@derive(Copy)
+priv enum PlaceAccess {
+    Write
+    Take { ty: blood.TyId, has_steps: bool }
+}
+
+priv fn check_read_feeds_exit(g: blood.cfg.Cfg, mode: ModeResult, oi: u64, dst: blood.cfg.TempId) -> bool {
+    if oi >= mode.rpo.op_block.len() { return false }
+    let bi = blood.Ordinal.index(mode.rpo.op_block[oi])
+    if bi >= g.blocks.rows.len() { return false }
+    match g.blocks.rows[bi].term {
+        .Return(value) => value == dst
+        .Raise { value, .. } => value == dst
+        _ => false
+    }
+}
+/// Rejects taking an owning/linear value out of, or mutating in place, a local or temp whose own
+/// storage (or an enclosing `Storage` ancestor) currently holds an in-place borrow loan of an
+/// owning/linear value. A `.Take` skips its own slot for a whole-slot `Op.Read` of a `.Lent`
+/// `Root.Temp`, a non-`Move` read not taking from a `Borrowed` `Root.Local` of an
+/// `own_may_copy_owned` type, or a read directly feeding a `Return` or `Raise` terminator, so
+/// borrow-forwarding joins and return-site diagnostics stay at the consuming sink. A non-`Move`
+/// `Release.Take` from a `Borrowed` `Root.Local` of an `own_may_copy_owned` type is NOT skipped,
+/// because `plan` retains on `Op.Bind`, `BufGet`, and `Release.Read`-fed `Op.Fill`, not on a
+/// `Release.Take` from a `Borrowed` local. A non-`.Lent` whole-slot `Root.Temp` `Op.Read` (such
+/// as a mixed join from `lower_joins` or `close_gap`) requires `.Uncopyable` because the borrowed
+/// arm retains an independent copy for `own_may_copy_owned` types while `flow_step_read` keeps
+/// in-place `Use` loans for downstream owning sinks; explicit `Root.Local` non-exit `move` reads
+/// and all projected takes require `.AnyOwned` (and projected takes also inspect strict
+/// `Storage` ancestors, since `flow_copy_paths` does not copy an ancestor's root loan). A
+/// `holds_ref && linear` take (such as a `Task`) requires `.Linear` on `path` itself, matching
+/// `check_owned_path`; and
+/// `ScopeFrame` anchor loans on non-`ScopeFrame` roots or paths are skipped. A write to a
+/// non-`Borrowed` `Root.Local` (`Owned` or `OwnedLending`) requires `.Uncopyable`, since
+/// bind/fill retains an independent copy for `own_may_copy_owned` rows; `Borrowed` locals and
+/// temps require `.AnyOwned`. The accepting walk allocates nothing; refusal may allocate
+/// evidence.
+priv fn check_in_place_authority(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, cur: StateCursor, path: OwnPathId, access: PlaceAccess, id: blood.cfg.OpId, mut out: CheckResult) {
+    if cur.origins.touched.len() == 0 { return }
+    let ix = blood.Ordinal.index(path)
+    if ix >= d.tree.paths.len() || flow_behind_handle(d, path) { return }
+    let oi = blood.Ordinal.index(id)
+    let want: InPlaceWant = .AnyOwned
+    let skip_self = false
+    let target_closure_lent = false
+    let target_ref_linear = false
+    match access {
+        .Write => {
+            if d.tree.paths[ix].root is .Local(local) {
+                let lu = blood.Ordinal.index(local)
+                let pinned_copy = lu < mode.local_storage.len() && !(mode.local_storage[lu] is .Borrowed)
+                // Matches `mode_lending_locals` and `plan_reg_binds`: `Owned` and
+                // `OwnedLending` locals stay `Ordinary` slots and receive an independent retain
+                // copy for `own_may_copy_owned` types, preserving copy-on-bind on `Op.Bind`,
+                // `BufGet`, and `Release.Read`-fed `Op.Fill`; `Borrowed` locals and temps
+                // require `.AnyOwned`.
+                want = if pinned_copy { .Uncopyable } else { .AnyOwned }
+            }
+        }
+        .Take { ty, has_steps } => {
+            let ti = blood.Ordinal.index(ty)
+            if ti < d.type_own.len() && !own_requires_owned(d.type_own[ti]) { return }
+            let is_whole_read = !has_steps && oi < g.ops.rows.len() && g.ops.rows[oi] is .Read
+            let is_temp_read = is_whole_read && d.tree.paths[ix].root is .Temp
+            want = if is_temp_read { .Uncopyable } else { .AnyOwned }
+            let is_borrowed_local = d.tree.paths[ix].root is .Local(local)
+                && (blood.Ordinal.index(local) >= mode.local_storage.len()
+                    || mode.local_storage[blood.Ordinal.index(local)] is .Borrowed)
+            let borrowed_copy_local = is_borrowed_local
+                && (ti >= d.type_own.len() || own_may_copy_owned(d.type_own[ti]))
+            skip_self = is_whole_read
+                && g.ops.rows[oi] is .Read { dst, site }
+                && ((d.tree.paths[ix].root is .Temp
+                        && blood.Ordinal.index(dst) < mode.temp_mode.len()
+                        && mode.temp_mode[blood.Ordinal.index(dst)] is .Lent)
+                    || (!borrowed_copy_local
+                        && blood.Ordinal.index(site) < g.uses.rows.len()
+                        && !(g.uses.rows[blood.Ordinal.index(site)].how is .Move))
+                    || check_read_feeds_exit(g, mode, oi, dst))
+            target_closure_lent = !has_steps && ti < d.type_own.len() && own_closure_lent(d.type_own[ti])
+            target_ref_linear = ti < d.type_own.len() && d.type_own[ti].holds_ref && d.type_own[ti].linear
+        }
+    }
+    let root_has_sf = match flow_root_ty(g, d.tree.paths[ix].root) {
+        .Some(rty) => blood.Ordinal.index(rty) >= d.type_own.len() || type_has_scope_frame(d, rty)
+        .None => true
+    }
+    let at: Option<OwnPathId> = if skip_self { d.tree.paths[ix].up } else { .Some(path) }
+    let ws = cur.origins.word_stride.to_u64()
+    let n = flow.loans.metas.len()
+    while at is .Some(level) {
+        let lx = blood.Ordinal.index(level)
+        at = d.tree.paths[lx].up
+        if path_handle(d, level) != .Storage { continue }
+        let .Some(slot) = d.path_view_slot[lx] else { continue }
+        let off = cur.origins.slot_off[blood.Ordinal.index(slot)]
+        if off == std.u32.MAX { continue }
+        let level_want: InPlaceWant = if level == path && target_ref_linear { .Linear } else { want }
+        let skip_sf_anchor = !root_has_sf && !path_has_scope_frame(d, level)
+        let base = off.to_u64()
+        for wi in 0..ws {
+            let word = cur.origins.words[base + wi]
+            while word != 0 {
+                let li = (wi << 6) + word.trailing_zeros()
+                word = word & (word - 1)
+                if li >= n { break }
+                if !check_in_place_loan(g, d, flow.loans, li, level_want) { continue }
+                if skip_sf_anchor && check_scope_frame_anchor_loan(g, d, flow.loans, li) { continue }
+                if level == path && target_closure_lent && access is .Take { ty, .. } && check_closure_read_use_exempt(g, d, flow.loans, li, d.type_own[blood.Ordinal.index(ty)]) { continue }
+                if check_callable_origin(g, flow.loans, li) { continue }
+                match access {
+                    .Take => {
+                        let before = out.diags.len()
+                        check_emit_borrowed_take(g, d, flow, cur, id, path, check_path_local(d, path), li, .Move, mut out)
+                        if out.diags.len() > before && before < std.u32.MAX.to_u64()
+                            && out.diags[before].code is .ViewEscapes
+                            && oi < g.ops.rows.len() && g.ops.rows[oi] is .Read {
+                            if out.refused_reads.len() < g.ops.rows.len() {
+                                out.refused_reads = Vec.filled(g.ops.rows.len(), std.u32.MAX)
+                            }
+                            out.refused_reads[oi] = before.to_u32()
+                        }
+                    }
+                    .Write => {
+                        let site = g.op_site(id)
+                        let who = check_path_local(d, path)
+                        let dup = out.diags.any({ dg => dg.code is .CannotMutateImmutableBorrow && dg.site == site && match (dg.why, who) {
+                            (.Local(dl), .Some(wl)) => dl == wl
+                            (.Plain, .None) => true
+                            _ => false
+                        } })
+                        if !dup { check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d) }
+                    }
+                }
+                return
+            }
+        }
+    }
+}
+/// Whether a write to `path` has authority at every handle it goes through: none is a `view`,
+/// and each `mut` or slice handle holds loans, all `mut`. An owned buffer or array is no handle.
+/// A held entry loan (`flow_held_entry_slot`) names what a `mut` parameter's slot holds, not
+/// what a handle borrows, so it neither grants nor refuses: a slice cut from that slot
+/// (`values.push(v); slice_mut(mut values, ..)`) writes through its own `mut` loan.
+priv fn check_handles_writable(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, path: OwnPathId) -> bool {
+    let memo: Option<TypeMemo> = .None
+    check_handles_writable_in(g, env, d, flow, cur, path, mut memo)
+}
+priv fn check_handles_writable_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, path: OwnPathId, mut memo: Option<TypeMemo>) -> bool {
+    let ix = blood.Ordinal.index(path)
+    if ix >= d.tree.paths.len() { return false }
+    let at = flow_root(d, d.tree.paths[ix].root) ?? return false
+    for step in d.tree.paths[ix].steps {
+        if step is blood.PathStep.Deref {
+            let hk = path_handle(d, at)
+            if hk == HandleKind.Storage || hk == HandleKind.Slice {
+                if !check_subtree_handles_writable(g, Option.Some { value: env }, d, flow, cur, at) { return false }
+            } else if !check_handle_lent_mut_in(g, Option.Some { value: env }, d, flow, cur, at) {
+                return false
+            }
+        } else if step is blood.PathStep.Element {
+            let hk = path_handle(d, at)
+            if hk == HandleKind.Storage {
+                let m = std.mem.take(mut memo) ?? type_memo_new()
+                let elem = check_element_at_in(g, env, d, mut m, at)
+                let ok = match elem {
+                    // A buffer's or array's own element slot: storing there writes the slot.
+                    ElementAt.Slot => true
+                    // A generic `T` place's elements are its instance's (`check_generic_writable`).
+                    ElementAt.Generic => check_generic_writable(d, flow, cur, at)
+                    // No type of the value projects an `Element` here (a struct, enum, tuple or
+                    // scalar): a callee summary's open position the call could not place
+                    // (`callee_instance_paths`), so the write reaches every handle the value holds.
+                    ElementAt.Open => check_value_handles_writable(g, env, d, flow, cur, at, mut m)
+                }
+                memo = .Some(move m)
+                if !ok { return false }
+            }
+            // A `view T` lends nothing at `Element` unless `T` itself holds elements: a
+            // generic ceiling's `Element` on a `view str` instance (`mut A` with `A = view
+            // str`) names none, and what a callee stores there is the escape check's
+            // (`view_escapes`), not a write through the view.
+            if hk != HandleKind.View || check_view_element_is_place(g, env, d, at) {
+                if !check_handle_lent_mut_in(g, Option.Some { value: env }, d, flow, cur, at) { return false }
+            }
+        }
+        // A step the tree does not hold cannot be placed, so its writability cannot be proved.
+        at = flow_child(d, at, step) ?? return false
+    }
+    true
+}
+/// What an `Element` step names on a value's own storage.
+@derive(Copy)
+priv enum ElementAt {
+    /// A buffer's or array's own element slot.
+    Slot
+    /// The elements of a generic `T`'s instance.
+    Generic
+    /// Nothing the value's type projects: a summary's open position (`Box { v: RO }` handed to
+    /// `feed<Box<[u64]>>`, a tuple), judged over every handle the value holds. A step the type
+    /// cannot place is no slot either, so it fails closed the same way.
+    Open
+}
+priv fn check_element_at_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, at: OwnPathId) -> ElementAt {
+    match flow_path_node_in(g, env, d, mut memo, at) {
+        Option.Some { value: blood.TyNode.Buf { .. } } | Option.Some { value: blood.TyNode.Array { .. } } | Option.Some { value: blood.TyNode.Slice { .. } } => ElementAt.Slot
+        Option.Some { value: blood.TyNode.Param { .. } } => ElementAt.Generic
+        _ => ElementAt.Open
+    }
+}
+/// Whether a generic `T` place's elements may be written: its value is no copy of read-only
+/// memory. `T = [u64]` makes a copy of a read parameter `x: T` that very slice, so `let mut y =
+/// x; f(mut y)` (or `x.clone()`) would write what `x` looks at: the copy carries `x`'s read-only
+/// bound (`flow_static_bound`, minted at entry), as a value read through a read-only reference
+/// carries that reference's. A view a callee's escape row stored there (`sink.on_line(data, ..)`
+/// into `mut sink: S`) is a borrow the value may hold, not a copy of it, and an owned `T` holds none.
+priv fn check_generic_writable(d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> bool {
+    let words = flow_path_words(d, cur.origins, check_handle_slot_path(d, at), false)
+    !own_bits(words, flow.loans.metas.len()).any(|li| flow_static_bound(flow.loans.metas[li]))
+}
+/// Whether `Element` at a `view T` names elements at all: only `T`'s own handles have any
+/// (`view [u64]`), never `view str`'s or `view S`'s. `T` is read past the view's `Deref` in
+/// the place's own projection (`flow_path_node_past`), so a nominal's `view` field names its
+/// `T` in that nominal's table, not this body's.
+priv fn check_view_element_is_place(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, at: OwnPathId) -> bool {
+    if !(flow_path_node(g, env, d, at) is Option.Some(blood.TyNode.View)) { return false }
+    match flow_path_node_past(g, env, d, at, blood.PathStep.Deref) {
+        Option.Some { value: blood.TyNode.Slice { .. } } | Option.Some { value: blood.TyNode.Buf { .. } } | Option.Some { value: blood.TyNode.Array { .. } } | Option.Some { value: blood.TyNode.Tuple { .. } } | Option.Some { value: blood.TyNode.Param { .. } } => true
+        _ => false
+    }
+}
+/// Whether writing what the value at `at` holds is writable: every view slot under it is judged
+/// by what it stands for (`check_slot_reach`). A shared borrow a slice or `mut` handle holds
+/// (`Box { v: RO }`'s `v`, or one a collapsed container keeps at its `Storage` slot, the `[[RO]]`
+/// of a `([[[u64]; 1]; 1], u64)`) is the write's to answer for, and so is a copy bound on a
+/// generic `T` it holds (`let c = b` of a read `b: Box<T>`). A `view`, a `str` key or a callable
+/// names nothing a write through the value could break, and neither does any handle behind a
+/// `view` it holds (`path: view [u8]` of a read `[u8]` in a sink handed to `drive<S>(mut s)`).
+priv fn check_value_slot_writable(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, sp: OwnPathId) -> bool {
+    match check_slot_reach(g, env, d, sp) {
+        SlotReach.Handle => !(check_handle_loans_in(g, Option.Some { value: env }, d, flow, cur, sp, true, check_self_storage_slot(d, sp)) is HandleLoans.Shared)
+        SlotReach.Generic => check_generic_writable(d, flow, cur, sp)
+        SlotReach.Contents => true
+    }
+}
+priv fn check_value_handles_writable(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor,
+    at: OwnPathId, mut memo: TypeMemo,
+) -> bool {
+    for sp in check_open_slots(g, env, d, at, mut memo) {
+        if !check_value_slot_writable(g, env, d, flow, cur, sp) { return false }
+    }
+    true
+}
+/// The view slots a write at the open position `at` may go through (`ElementAt.Open`): each slot at
+/// or under `at` and behind no `view`, plus the catch-alls holding what a type cut folded there.
+/// Empty when the value reaches no handle.
+priv fn check_open_slots(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, at: OwnPathId, mut memo: TypeMemo,
+) -> Vec<OwnPathId> {
+    let out: Vec<OwnPathId> = []
+    let ix = blood.Ordinal.index(at)
+    if flow_root_ty(g, d.tree.paths[ix].root) is Option.Some { value: ty } {
+        let steps = if d.tree.paths[ix].has_element && flow_ty_node_in(g, env, mut memo, ty, d.tree.paths[ix].steps) is Option.None {
+            match check_collapsed_steps(g, env, ty, d.tree.paths[ix].steps) {
+                Option.Some { value: past } => past
+                Option.None => d.tree.paths[ix].steps.clone(),
+            }
+        } else {
+            d.tree.paths[ix].steps.clone()
+        }
+        if !check_type_reaches_handle_in(g, env, mut memo, ty, steps) { return out }
+    }
+    let (root, fold, catch_slot) = match flow_root(d, d.tree.paths[ix].root) {
+        Option.Some { value: rp } => flow_open_anchor_slots(d, rp, d.tree.paths[ix].steps, at),
+        Option.None => (at, Option<OwnPathId>.None, Option<OwnPathId>.None),
+    }
+    if flow_has_slot(d, root) {
+        let stack: Vec<OwnPathId> = [root]
+        while stack.try_pop() is .Some(node) {
+            let ni = blood.Ordinal.index(node)
+            if d.path_view_slot[ni] is .Some && !path_is_scope_frame(d, node) { out.push(node) }
+            if node != root && path_handle(d, node) == .View { continue }
+            for ch in d.tree.child_lists[ni] { stack.push(ch) }
+        }
+    }
+    if fold is .Some(f) { out.push(f) }
+    if catch_slot is .Some(cr) { out.push(cr) }
+    out
+}
+/// Whether a `view` handle stands strictly between `at` and the slot `sp` under it: what a view
+/// lends is never written through it, so a write through the value at `at` cannot reach it.
+priv fn check_behind_view_under(d: BodyDomains, at: OwnPathId, sp: OwnPathId) -> bool {
+    let up = d.tree.paths[blood.Ordinal.index(sp)].up
+    while up is Option.Some(value) {
+        if value == at { return false }
+        if path_handle(d, value) == HandleKind.View { return true }
+        up = d.tree.paths[blood.Ordinal.index(value)].up
+    }
+    false
+}
+/// What a view slot's loans stand for, once a collapsed element chain is followed.
+@derive(Copy)
+priv enum SlotReach {
+    /// A slice or `mut` handle, or a slot that may stand for one (a collapsed field, a catch-all):
+    /// its loans are what a write through it borrows.
+    Handle
+    /// A generic `T`'s value: an instance may be a handle (`check_generic_writable`).
+    Generic
+    /// A `view`, a `str` or a callable: nothing a write through the value reaches.
+    Contents
+}
+/// A `Storage` slot of an array or buffer is the one slot its collapsed element chain keeps
+/// (`collect_view_paths_walk`), so it stands for the first handle or `T` down that chain. A slot
+/// no type projects literally (`x.0[].xs` of `([[S; 1]; 1], u64)`, a field under a collapsed
+/// element) is read past the elements the collapse folded, or judged as a handle when no type
+/// places it; a composite's own slot (the catch-all a type cut at `MAX_TYPE_DEPTH` or
+/// `MAX_VIEW_PATHS` keeps for every handle under it) is judged as a handle whenever the
+/// composite may hold one: fail closed.
+priv fn check_slot_reach(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, sp: OwnPathId) -> SlotReach {
+    let ix = blood.Ordinal.index(sp)
+    if ix >= d.tree.paths.len() { return SlotReach.Handle }
+    let hk = path_handle(d, sp)
+    if hk == HandleKind.Slice || hk == HandleKind.Mut { return SlotReach.Handle }
+    if hk == HandleKind.View { return SlotReach.Contents }
+    let ty = match d.tree.paths[ix].root {
+        blood.cfg.Root.Arena => return SlotReach.Contents
+        blood.cfg.Root.Local { local } => {
+            if blood.Ordinal.index(local) >= g.locals.rows.len() { return SlotReach.Handle }
+            g.local_of(local).ty
+        }
+        blood.cfg.Root.Temp { temp } => {
+            if blood.Ordinal.index(temp) >= g.temps.rows.len() { return SlotReach.Handle }
+            g.temp_ty(temp)
+        }
+    }
+    if blood.Ordinal.index(ty) >= g.types.nodes.len() { return SlotReach.Handle }
+    let steps = d.tree.paths[ix].steps.clone()
+    for _ in 0..SG_MUT_DEPTH {
+        match flow_ty_node(g, env, ty, steps) {
+            Option.Some { value: blood.TyNode.Array { .. } } | Option.Some { value: blood.TyNode.Buf { .. } } => steps.push(blood.PathStep.Element)
+            Option.Some { value: blood.TyNode.Slice { .. } } | Option.Some { value: blood.TyNode.Mut { .. } } => return SlotReach.Handle
+            Option.Some { value: blood.TyNode.Param { .. } } => return SlotReach.Generic
+            // A catch-all keeps every handle its composite holds: judged as a handle if the
+            // type reaches any slice, `mut` or `T` (`check_type_reaches_handle`).
+            Option.Some { value: blood.TyNode.Named { .. } } | Option.Some { value: blood.TyNode.Tuple { .. } } | Option.Some { value: blood.TyNode.Variant { .. } } => return if check_type_reaches_handle(g, env, ty, steps) { SlotReach.Handle } else { SlotReach.Contents }
+            // A field under a collapsed element (`x.0[].xs`) is read past the elements the
+            // collapse folded (`x.0[][].xs`); a path no type places at all fails closed.
+            Option.None => {
+                let past = check_collapsed_steps(g, env, ty, steps) ?? return SlotReach.Handle
+                if past.len() == steps.len() { return SlotReach.Handle }
+                steps = past
+            }
+            _ => return SlotReach.Contents
+        }
+    }
+    // A chain deeper than any walk is judged as the handle it most likely is: fail closed.
+    SlotReach.Handle
+}
+/// `steps` with the `Element`s a collapsed container folded put back: before each field step taken
+/// on an array, buffer or slice, its element chain is followed to the value the field belongs to
+/// (`x.0[].xs` of `([[S; 1]; 1], u64)` is `x.0[][].xs`). None when a step still lands nowhere.
+priv enum CollapsedSteps {
+    Exact { steps: Vec<blood.PathStep> }
+    Exhausted
+    None
+}
+priv fn check_collapsed_steps_status(
+    g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, steps: Vec<blood.PathStep>,
+) -> CollapsedSteps {
+    let dh = g.header.hash
+    let memo = type_memo_new()
+    let cur = ArgKey { home: 0, ty }
+    let out: Vec<blood.PathStep> = []
+    for step in steps {
+        if !(step is .Element) {
+            let .Some((next, used)) = own_peel_elements(
+                dh, g.types, env, mut memo, cur, SG_MUT_DEPTH,
+            ) else {
+                return .Exhausted
+            }
+            for _ in 0..used { out.push(.Element) }
+            cur = next
+        }
+        cur = own_project_step(dh, g.types, env, mut memo, cur, step) ?? return .None
+        out.push(step)
+    }
+    if steps.len() > 0 {
+        let base = own_unwrap_refined(dh, g.types, env, mut memo, cur) ?? return .None
+        let ok = try {
+            let _ = tm_node(dh, g.types, env, 0, memo, base.home, base.ty)?
+            true
+        } catch { blood.Unsupported => false }
+        if !ok { return .None }
+    }
+    .Exact { steps: out }
+}
+priv fn check_collapsed_steps(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, steps: Vec<blood.PathStep>) -> Option<Vec<blood.PathStep>> {
+    match check_collapsed_steps_status(g, env, ty, steps) {
+        CollapsedSteps.Exact { steps: out } => Option.Some(out)
+        CollapsedSteps.Exhausted | CollapsedSteps.None => Option.None
+    }
+}
+/// Whether the value at `steps` of `ty` may hold a reference or a generic `T` (`TypeQ.Reference`,
+/// `TypeQ.HasParam`): what a composite's catch-all slot may hold a handle in. A value of owned
+/// data alone (`Vec`, `Map`, `str`, scalars) holds none, whatever its loans say.
+priv fn check_type_reaches_handle_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>) -> bool {
+    let key = own_project_key(g.header.hash, g.types, env, mut memo, ty, steps) ?? return true
+    let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+    let stack: Vec<StackFrame> = []
+    if tm_is_or(grants, g.types, env, mut memo, TypeQ.Reference, mut stack, key.home, key.ty, 1, true) { return true }
+    tm_is_or(grants, g.types, env, mut memo, TypeQ.HasParam, mut stack, key.home, key.ty, 1, true)
+}
+priv fn check_type_reaches_handle(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, steps: Vec<blood.PathStep>) -> bool {
+    let memo = type_memo_new()
+    check_type_reaches_handle_in(g, env, mut memo, ty, steps)
+}
+/// Whether a write through the handle at `at` has authority: it is no `view`, and a `mut` or
+/// slice handle holds loans, all `mut` or a direct (non-`Deref`) `mut` parameter's held-entry slot.
+/// Storage is no handle.
+priv fn check_handle_lent_mut(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> bool {
+    check_handle_lent_mut_in(g, Option<view blood.Sigs>.None, d, flow, cur, at)
+}
+priv fn check_handle_lent_mut_in(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> bool {
+    let handle = path_handle(d, at)
+    if handle == HandleKind.View { return false }
+    if handle != HandleKind.Mut && handle != HandleKind.Slice { return true }
+    let words = flow_path_words(d, cur.origins, check_handle_slot_path(d, at), false)
+    check_words_writable_or_held(g, env, d, flow, cur, words, true, Option<OwnPathId>.None)
+}
+/// Whether a held-entry slot is safe to authorize through (`authorize`) or harmless beside a real
+/// `Mut` loan. In authorize mode it must reach a slice through no view (and without `env`, no
+/// `Named` field); in coexist mode a non-view slot reached through a non-view prefix suffices.
+/// When the signature env is absent, a direct walk over the collected type nodes decides.
+priv fn check_held_entry_slot_safe(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, slot: OwnPathId, authorize: bool) -> bool {
+    let sx = blood.Ordinal.index(slot)
+    if sx >= d.tree.paths.len() { return false }
+    if d.tree.paths[sx].has_deref { return false }
+    let root = flow_root(d, d.tree.paths[sx].root) ?? return false
+    let ty = flow_root_ty(g, d.tree.paths[sx].root) ?? return false
+    if env is Option.Some { value: e } {
+        let full = match check_collapsed_steps_status(g, e, ty, d.tree.paths[sx].steps) {
+            CollapsedSteps.Exact { steps } => steps,
+            CollapsedSteps.Exhausted | CollapsedSteps.None => return false,
+        }
+        let pref: Vec<blood.PathStep> = []
+        for step in full {
+            match flow_ty_node(g, e, ty, pref) {
+                Option.Some { value: blood.TyNode.View { .. } } | Option.None => return false,
+                _ => ()
+            }
+            pref.push(step)
+        }
+        if !authorize && !check_type_reaches_handle(g, e, ty, full) { return true }
+        if d.catch_all_roots.contains(root) { return false }
+        let memo = type_memo_new()
+        if !view_paths_uncut(g.header.hash, g.types, e, d.type_own, mut memo, 0u32, ty) { return false }
+        if !authorize {
+            match flow_ty_node(g, e, ty, full) {
+                Option.Some { value: blood.TyNode.View { .. } } | Option.Some { value: blood.TyNode.Mut { .. } } | Option.None => return false,
+                _ => return true,
+            }
+        }
+        let probe = full
+        for _ in 0..SG_MUT_DEPTH {
+            match flow_ty_node(g, e, ty, probe) {
+                Option.Some { value: blood.TyNode.Array { .. } } | Option.Some { value: blood.TyNode.Buf { .. } } => probe.push(blood.PathStep.Element),
+                Option.Some { value: blood.TyNode.Slice { .. } } => return true,
+                _ => return false,
+            }
+        }
+        return false
+    }
+    if d.catch_all_roots.contains(root) { return false }
+    if !authorize {
+        let ti = blood.Ordinal.index(ty)
+        if ti < d.type_own.len() {
+            let own = d.type_own[ti]
+            if !own.holds_ref && !own.has_closure && own.kind_refused is Option.None { return true }
+        }
+        let cur = ty
+        for step in d.tree.paths[sx].steps {
+            if step is blood.PathStep.Element {
+                let ni = blood.Ordinal.index(cur)
+                if ni >= g.types.nodes.len() { return false }
+                match g.types.nodes[ni] {
+                    blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => cur = elem,
+                    blood.TyNode.Named { .. } | blood.TyNode.Param { .. } => return true,
+                    _ => return false,
+                }
+            } else if step is blood.PathStep.Field { index } {
+                for _ in 0..SG_MUT_DEPTH {
+                    let ni = blood.Ordinal.index(cur)
+                    if ni >= g.types.nodes.len() { return false }
+                    match g.types.nodes[ni] {
+                        blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => cur = elem,
+                        _ => break,
+                    }
+                }
+                let ni = blood.Ordinal.index(cur)
+                if ni >= g.types.nodes.len() { return false }
+                match g.types.nodes[ni] {
+                    blood.TyNode.Tuple { items } => {
+                        let fi = index.to_u64()
+                        if fi >= items.len() { return false }
+                        cur = items[fi]
+                    }
+                    blood.TyNode.Named { .. } => return true,
+                    _ => return false,
+                }
+            } else {
+                return false
+            }
+        }
+        let ni = blood.Ordinal.index(cur)
+        if ni >= g.types.nodes.len() { return false }
+        // Recursive `Named` structs mixing `[view S]` with a `Mut` loan under no-`env` callers are
+        // covered once `ctx.env` threads into `check_handle_lent_mut` in `check`/`calls`.
+        return !(g.types.nodes[ni] is blood.TyNode.View || g.types.nodes[ni] is blood.TyNode.Mut)
+    }
+    let cur = ty
+    for step in d.tree.paths[sx].steps {
+        if step is blood.PathStep.Element {
+            let ni = blood.Ordinal.index(cur)
+            if ni >= g.types.nodes.len() { return false }
+            match g.types.nodes[ni] {
+                blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => cur = elem,
+                _ => return false,
+            }
+        } else if step is blood.PathStep.Field { index } {
+            for _ in 0..SG_MUT_DEPTH {
+                let ni = blood.Ordinal.index(cur)
+                if ni >= g.types.nodes.len() { return false }
+                match g.types.nodes[ni] {
+                    blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => cur = elem,
+                    _ => break,
+                }
+            }
+            let ni = blood.Ordinal.index(cur)
+            if ni >= g.types.nodes.len() { return false }
+            match g.types.nodes[ni] {
+                blood.TyNode.Tuple { items } => {
+                    let fi = index.to_u64()
+                    if fi >= items.len() { return false }
+                    cur = items[fi]
+                }
+                _ => return false,
+            }
+        } else {
+            return false
+        }
+    }
+    for _ in 0..SG_MUT_DEPTH {
+        let ni = blood.Ordinal.index(cur)
+        if ni >= g.types.nodes.len() { return false }
+        match g.types.nodes[ni] {
+            blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => cur = elem,
+            blood.TyNode.Slice { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+/// Fail-closed authority check for a truncated subtree at `at` (`mut_formal_changes` hit a depth
+/// or path cap, or an unopenable nominal). Every slice or `mut` handle at or under `at` must be
+/// lent `mut`, and any non-scope `Storage` slot (a `MAX_TYPE_DEPTH`/`MAX_VIEW_PATHS` catch-all or
+/// generic `Param`) covering or under `at` must also hold only `mut` / held-entry loans.
+priv fn check_slot_writable_if_tracked(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, sp: OwnPathId) -> Option<bool> {
+    let hk = path_handle(d, sp)
+    if hk == HandleKind.Slice || hk == HandleKind.Mut {
+        return Option.Some(check_handle_loans_in(g, env, d, flow, cur, sp, true, Option<OwnPathId>.None) is HandleLoans.Mut)
+    }
+    if hk == HandleKind.Storage && !path_is_scope_frame(d, sp) {
+        return Option.Some(check_storage_slot_writable(g, env, d, flow, cur, sp))
+    }
+    Option.None
+}
+priv fn check_subtree_handles_writable(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> bool {
+    let roots = flow_trunc_roots(d, at)
+    let found = false
+    for sp in d.view_slots {
+        if !roots.any(|r| own_path_covers(d.tree, r, sp)) { continue }
+        if check_slot_writable_if_tracked(g, env, d, flow, cur, sp) is Option.Some(ok) {
+            found = true
+            if !ok { return false }
+        }
+    }
+    // Check each root's covering catch-all fold slot directly (without inserting `fold` into
+    // `roots`, which would sweep unrelated sibling slots) so a writable tracked field cannot mask
+    // a spilled read-only sibling in a split-cut 0- or 1-`Element` aggregate.
+    let seen_folds: Vec<OwnPathId> = []
+    for r in roots {
+        let Option.Some(fold) = flow_fold_slot(d, r) else { continue }
+        if seen_folds.contains(fold) || roots.any(|q| own_path_covers(d.tree, q, fold)) { continue }
+        seen_folds.push(fold)
+        if check_slot_writable_if_tracked(g, env, d, flow, cur, fold) is Option.Some(ok) && !ok { return false }
+    }
+    if found { return true }
+    let up = d.tree.paths[blood.Ordinal.index(at)].up
+    while up is Option.Some(cur_up) {
+        if d.path_view_slot[blood.Ordinal.index(cur_up)] is Option.Some {
+            return check_slot_writable_if_tracked(g, env, d, flow, cur, cur_up) ?? true
+        }
+        up = d.tree.paths[blood.Ordinal.index(cur_up)].up
+    }
+    true
+}
+/// Whether a catch-all or generic `Storage` view slot is writable: no shared borrow, and at least
+/// one `mut` borrow or a `mut` parameter's held-entry slot (`flow_held_entry_slot`).
+priv fn check_storage_slot_writable(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> bool {
+    let words = flow_path_words(d, cur.origins, at, false)
+    let skip_self = if path_handle(d, at) == HandleKind.Storage && !d.tree.paths[blood.Ordinal.index(at)].has_deref { Option.Some { value: at } } else { Option<OwnPathId>.None }
+    check_words_writable_or_held(g, env, d, flow, cur, words, true, skip_self)
+}
+/// Whether a loan set is writable: every borrow is `mut`, or it is a `mut` parameter's held-entry
+/// slot (`flow_held_entry_slot`), which names the slot's contents rather than a borrow.
+priv fn check_words_writable_or_held(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, words: Vec<u64>, check_held: bool, skip_self: Option<OwnPathId>) -> bool {
+    match check_loan_set_writable_in(g, env, d, flow, cur, words, check_held, skip_self) {
+        HandleLoans.Mut => true
+        HandleLoans.Shared => false
+        HandleLoans.None => check_words_held_entry(g, env, d, flow, words, check_held, skip_self)
+    }
+}
+/// What the borrows a `mut` or slice handle holds say about writing through it.
+@derive(Copy)
+priv enum HandleLoans {
+    /// No borrow: memory no loan tracks (`cell_load_at`, a foreign call).
+    None
+    /// Every borrow is lent `mut`.
+    Mut
+    /// Some borrow is lent only to read.
+    Shared
+}
+/// What the loans in `seed` say about writing through the storage they name, closed over the
+/// places they are lent *from* (`flow.loans.lender_pool`): a `mut` reborrow of a read-only slice
+/// is a view of it, however many `let`s, fields, calls or sub-slices the reborrow chain runs
+/// through (`let s = RO`, `let t = s`, `mut t[0..1]`, `fn touch(mut s: [u64])`), so the chain's
+/// view is found wherever it sits (Law M1). A `view T` value stored *inside* storage is that
+/// storage's contents, not its storage (`check_loan_is_contents`), so a container holding views
+/// stays writable. A lender is read at its own slot (`flow_path_words`, no subtree): what a place
+/// holds is not what it is.
+/// The loans at `slot` (`flow_path_words`, no subtree), less external `own_entry_held` loans (a
+/// read parameter's open root, a `view` parameter's `Storage` field, or a `Callable` entry loan)
+/// copied from another root into this frame's own uncut `Storage` slot as contents
+/// (`let d = xs.view_of_mut(); d[0] = x[0]; d[1] = x[1]`). Never clears on a handle, behind a
+/// handle, or when either `slot` or the loan's home slot is folded (a collapsed
+/// `x: [[[u64]; 1]; 1]` stores its read-only slice borrow on `x[]`). `LoanSource.Static` bounds
+/// and lenderless `Held` entry loans stay intact.
+priv fn check_slot_words(
+    g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, slot: OwnPathId,
+) -> Vec<u64> {
+    let words = flow_path_words(d, cur.origins, slot, false)
+    if path_handle(d, slot) != .Storage || flow_behind_handle(d, slot)
+        || flow_path_folded(d, slot) {
+        return words
+    }
+    let slot_root = d.tree.paths[blood.Ordinal.index(slot)].root
+    for pl in own_bits(words, loans.metas.len()) {
+        let meta = loans.metas[pl]
+        if !(meta.source is .External) || meta.lender_len == 0
+            || !own_entry_held(g, d, loans, pl) {
+            continue
+        }
+        let home = loans.lender_pool[meta.lender_off.to_u64()]
+        if !flow_path_folded(d, home) && d.tree.paths[blood.Ordinal.index(home)].root != slot_root {
+            own_clear(mut words, 0, pl)
+        }
+    }
+    words
+}
+/// Whether `words` contains at least one non-`Static`, non-skipped loan.
+priv fn check_has_active_loan(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, words: Vec<u64>) -> bool {
+    for li in own_bits(words, loans.metas.len()) {
+        if !(loans.metas[li].source is LoanSource.Static) && !check_parent_is_skipped(g, d, loans, li) {
+            return true
+        }
+    }
+    false
+}
+/// Whether `target_raw` is separated from `parents_raw` after transitive parent expansion: either
+/// they share no non-skipped, non-static-view loan, or every shared loan is cut between
+/// `sep_a_raw` and `target_raw` by `check_split_disjoint`.
+priv fn check_loan_sets_separated(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, lw: u64, parents_raw: Vec<u64>, sep_a_raw: Vec<u64>, target_raw: Vec<u64>) -> bool {
+    let n = loans.metas.len()
+    let ba = parents_raw.clone()
+    let bb = target_raw.clone()
+    live_expand(loans, mut ba)
+    live_expand(loans, mut bb)
+    let any_shared = false
+    for k in 0..lw { ba[k] = ba[k] & bb[k] }
+    for si2 in own_bits(ba, n) {
+        let is_static_view = loans.metas[si2].source is LoanSource.Static && loans.metas[si2].kind == blood.LoanKind.View
+        if is_static_view || check_parent_is_skipped(g, d, loans, si2) {
+            own_clear(mut ba, 0, si2)
+        } else {
+            any_shared = true
+        }
+    }
+    if !any_shared { return true }
+    check_split_disjoint(loans, lw, sep_a_raw, target_raw, ba)
+}
+/// Whether `lender` is a slice handle whose elements cannot hold handles and whose own header loan
+/// set currently holds at least one active loan separated from `parents_raw` (cut against
+/// `sep_a_raw` when sharing ancestors).
+priv fn check_split_handle_rebound(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, lw: u64, lender: OwnPathId, parents_raw: Vec<u64>, sep_a_raw: Vec<u64>) -> bool {
+    if flow_path_slice_elem_can_hold(d, g, lender) { return false }
+    let hdr_raw = flow_inherited_words(d, cur.origins, flow_read_path(d, lender))
+    if hdr_raw.len() != lw || !check_has_active_loan(g, d, loans, hdr_raw) { return false }
+    check_loan_sets_separated(g, d, loans, lw, parents_raw, sep_a_raw, hdr_raw)
+}
+/// Whether non-slot-address `Reborrow` loan `li`'s reference-handle `lender` has been rebound away
+/// from `li`'s acquisition-time parents relative to `seed_raw`.
+priv fn check_split_reborrow_lender_rebound(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, lw: u64, li: u64, lender: OwnPathId, seed_raw: Vec<u64>) -> bool {
+    let n = loans.metas.len()
+    if li >= n || lw == 0 || !check_parent_words_valid(n, lw, loans.parent_words.len()) { return false }
+    let meta = loans.metas[li]
+    if meta.parents.len() == 0 { return false }
+    if !(meta.starts is blood.cfg.Point.BlockEntry) {
+        if checked_op_index(g, meta.site) is Option.None { return false }
+        if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return false }
+        if check_slot_loan(g, d, loans, li) { return false }
+    }
+    let ba_raw = Vec.filled(lw, 0u64)
+    for p in meta.parents {
+        let pi = blood.Ordinal.index(p)
+        if pi >= n { return false }
+        own_set(mut ba_raw, 0, pi)
+    }
+    if !check_has_active_loan(g, d, loans, ba_raw) { return false }
+    check_split_handle_rebound(g, d, loans, cur, lw, lender, ba_raw, seed_raw)
+}
+/// Whether `li` is a non-slot-address `SliceSplitAtMut` `Reborrow` result loan on a single
+/// non-handle-bearing slice `lender` whose acquisition-time parents (`meta.parents`) are disjoint
+/// from (or split-cut from) `lender`'s current header loans (and, when `!overlapped`, `path`'s
+/// current handle header and subtree loans), so accessing after rebinding `lender` does not falsely
+/// conflict with `li`'s stale handle lender. Fails closed (`false`) if `lender` can hold handles,
+/// either side holds no active non-static loan, any parent is out of range, or `parent_words` is
+/// invalid.
+priv fn check_split_whole_rebind_clear(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, li: u64, path: OwnPathId, overlapped: bool) -> bool {
+    if !flow.has_split_half || !flow.has_opaque { return false }
+    let loans = flow.loans
+    let n = loans.metas.len()
+    let lw = flow.slabs.loan_words_stride.to_u64()
+    if li >= n || lw == 0 || !check_parent_words_valid(n, lw, loans.parent_words.len()) { return false }
+    let meta = loans.metas[li]
+    if !(meta.role is LoanRole.Result) || !(meta.source is LoanSource.Reborrow) || meta.lender_len != 1u16 || meta.parents.len() == 0 { return false }
+    let Option.Some(si) = checked_op_index(g, meta.site) else { return false }
+    if !(g.ops.rows[si] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.SliceSplitAtMut, .. }) { return false }
+    if check_slot_loan(g, d, loans, li) { return false }
+    let off = meta.lender_off.to_u64()
+    if !check_lender_paths_valid(loans, d, off, 1u64, LenderPathCheck.PathsOnly) { return false }
+    let lender = loans.lender_pool[off]
+    if !handle_is_ref(path_handle(d, lender)) || flow_path_slice_elem_can_hold(d, g, lender) { return false }
+    let ba_raw = Vec.filled(lw, 0u64)
+    for p in meta.parents {
+        let pi = blood.Ordinal.index(p)
+        if pi >= n { return false }
+        own_set(mut ba_raw, 0, pi)
+    }
+    if !check_has_active_loan(g, d, loans, ba_raw) { return false }
+    if overlapped {
+        if !own_path_covers(d.tree, lender, path) || flow_holder_base(d, path) != flow_holder_base(d, lender) { return false }
+        return check_split_handle_rebound(g, d, loans, cur, lw, lender, ba_raw, ba_raw)
+    }
+    if !check_split_handle_rebound(g, d, loans, cur, lw, lender, ba_raw, ba_raw) { return false }
+    let hp = flow_holder_base(d, path)
+    if !handle_is_ref(path_handle(d, hp)) { return false }
+    let path_raw = flow_inherited_words(d, cur.origins, flow_read_path(d, hp))
+    if path_raw.len() != lw || !check_has_active_loan(g, d, loans, path_raw) { return false }
+    let sub_raw = flow_read_words(d, cur.origins, flow_read_path(d, path))
+    if sub_raw.len() != lw { return false }
+    live_or(mut path_raw, 0, sub_raw, 0, lw)
+    check_loan_sets_separated(g, d, loans, lw, ba_raw, ba_raw, path_raw)
+}
+/// Whether loan `pi` is skipped by `check_loan_set_writable` (a held-entry slot marker, a
+/// `CopiedStrParam` taint, a closure identity, or a non-`mut` view stored as container contents).
+/// Returns `false` (fail-closed) if `pi` is out of range or has invalid lender paths.
+priv fn check_parent_is_skipped(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, pi: u64) -> bool {
+    if pi >= loans.metas.len() { return false }
+    let meta = loans.metas[pi]
+    if flow_held_entry_slot(d, meta) is Option.Some
+        || meta.source is LoanSource.CopiedStrParam
+        || flow_is_closure_identity(meta) {
+        return true
+    }
+    if meta.kind == blood.LoanKind.Mut { return false }
+    if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), LenderPathCheck.PathsOnly) {
+        return false
+    }
+    check_loan_is_contents(g, d, loans, pi)
+}
+priv fn check_is_split_whole_site(g: blood.cfg.Cfg, meta: LoanMeta) -> bool {
+    meta.role is LoanRole.Result
+        && checked_op_index(g, meta.site) is Option.Some(si)
+        && g.ops.rows[si] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.SliceSplitAtMut, .. }
+}
+priv fn check_lender_origin_words(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, lender: OwnPathId) -> Vec<u64> {
+    // A lender deeper than every view slot (a collapsed nested container's `Element.Element`,
+    // `let a: [[[u64]; 1]; 1] = [[RO]]`) stores its loans at the nearest slot above it, so
+    // both are read: the slot is the loan that governs that storage.
+    let words = check_slot_words(g, d, loans, cur, lender)
+    let slot = check_handle_slot_path(d, lender)
+    if slot != lender { live_or(mut words, 0, check_slot_words(g, d, loans, cur, slot), 0, words.len()) }
+    words
+}
+/// Whether every visited non-skipped split loan reaches a visited grounded non-split writable loan
+/// through active parents (or active lender-slot loans when a `split_whole` has no active parents).
+/// Rejects ungrounded split cycles even when paired with a grounded `Mut` loan in the same seed.
+priv fn check_splits_grounded(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, cur: StateCursor, seen: Vec<bool>) -> bool {
+    let n = loans.metas.len()
+    let grounded = Vec.filled(n, false)
+    let splits: Vec<u64> = []
+    let by_parents: Vec<bool> = []
+    for i in 0..n {
+        if !seen[i] || check_parent_is_skipped(g, d, loans, i) { continue }
+        let meta = loans.metas[i]
+        let uses_parents = meta.source is .SplitHalf || meta.handed_out
+        if !uses_parents && !check_is_split_whole_site(g, meta) {
+            grounded[i] = true
+            continue
+        }
+        let has_parent = uses_parents
+        if !has_parent {
+            for p in meta.parents {
+                if !check_parent_is_skipped(g, d, loans, blood.Ordinal.index(p)) { has_parent = true; break }
+            }
+        }
+        splits.push(i)
+        by_parents.push(has_parent)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for si in 0..splits.len() {
+            let li = splits[si]
+            if grounded[li] { continue }
+            let meta = loans.metas[li]
+            let ok = false
+            if by_parents[si] {
+                for p in meta.parents {
+                    let pi = blood.Ordinal.index(p)
+                    if pi < n && grounded[pi] { ok = true; break }
+                }
+            } else {
+                let off = meta.lender_off.to_u64()
+                let len = meta.lender_len.to_u64()
+                for k in 0..len {
+                    let words = check_lender_origin_words(g, d, loans, cur, loans.lender_pool[off + k])
+                    for pl in own_bits(words, n) {
+                        if grounded[pl] { ok = true; break }
+                    }
+                    if ok { break }
+                }
+            }
+            if ok {
+                grounded[li] = true
+                changed = true
+            }
+        }
+    }
+    for li in splits {
+        if !grounded[li] { return false }
+    }
+    true
+}
+priv fn check_loan_set_writable(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, seed: Vec<u64>) -> HandleLoans {
+    check_loan_set_writable_in(g, Option<view blood.Sigs>.None, d, flow, cur, seed, false, Option<OwnPathId>.None)
+}
+priv fn check_loan_set_writable_in(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, seed: Vec<u64>, check_held: bool, skip_self: Option<OwnPathId>) -> HandleLoans {
+    let n = flow.loans.metas.len()
+    let seen = Vec.filled(n, false)
+    let queue: Vec<u64> = own_bits(seed, n)
+    let out = HandleLoans.None
+    let saw_split = false
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let li = queue[qi]
+        qi = qi + 1
+        if li >= n || seen[li] { continue }
+        seen[li] = true
+        let meta = flow.loans.metas[li]
+        if flow_held_entry_slot(d, meta) is Option.Some { value: slot } {
+            let is_self = match skip_self { Option.Some { value: s } => s == slot, Option.None => false }
+            if check_held && !is_self && !check_held_entry_slot_safe(g, env, d, slot, false) { return HandleLoans.Shared }
+            continue
+        }
+        if check_parent_is_skipped(g, d, flow.loans, li) { continue }
+        if meta.kind != blood.LoanKind.Mut {
+            // A `move` formal is the callee's own value: a write through a copy of it writes what
+            // the caller handed over, and the caller is the one who authorized it
+            // (`flow_entry_move_formal` names that write in this body's summary). Its entry loan is
+            // an obligation carried outward, never a read-only borrow of this frame, so it grants
+            // the write here: `fn drive<I>(move iter: I) { let mut cur = iter
+            // std.Iter.next(mut cur) }` mutates its own copy, and `drive(move RO)` is still refused
+            // at the call.
+            if !flow_entry_move_formal(g, d, flow.loans, li) { return HandleLoans.Shared }
+        }
+        // `handed_out` loans carry their true backing provenance in `meta.parents` (their lender is
+        // the moved argument, which may be a non-cross-block `Temp` or a rebound local), so treat
+        // them like `SplitHalf`: follow `meta.parents` and fail closed on zero active parents.
+        let uses_parents = meta.source is .SplitHalf || meta.handed_out
+        let is_split_whole_site = !uses_parents && check_is_split_whole_site(g, meta)
+        let split_whole = false
+        if uses_parents || is_split_whole_site {
+            saw_split = true
+            let active_parents: u64 = 0
+            for p in meta.parents {
+                let pi = blood.Ordinal.index(p)
+                if pi >= n { return HandleLoans.Shared }
+                if !check_parent_is_skipped(g, d, flow.loans, pi) { active_parents = active_parents + 1 }
+            }
+            if uses_parents {
+                if active_parents == 0 { return HandleLoans.Shared }
+            } else if active_parents > 0 {
+                split_whole = true
+            }
+        }
+        if uses_parents || split_whole {
+            for p in meta.parents {
+                let pi = blood.Ordinal.index(p)
+                if !seen[pi] { queue.push(pi) }
+            }
+        } else {
+            if is_split_whole_site && check_held {
+                for p in meta.parents {
+                    let pi = blood.Ordinal.index(p)
+                    if pi < n && !seen[pi] && flow_held_entry_slot(d, flow.loans.metas[pi]) is Option.Some { queue.push(pi) }
+                }
+            }
+            if !is_split_whole_site { out = HandleLoans.Mut }
+            let off = meta.lender_off.to_u64()
+            let len = meta.lender_len.to_u64()
+            if is_split_whole_site && len > 0 && !check_lender_paths_valid(flow.loans, d, off, len, LenderPathCheck.PathsOnly) {
+                return HandleLoans.Shared
+            }
+            let active_lenders: u64 = 0
+            for k in 0..len {
+                let words = check_lender_origin_words(g, d, flow.loans, cur, flow.loans.lender_pool[off + k])
+                for pl in own_bits(words, n) {
+                    if is_split_whole_site && pl < n && !check_parent_is_skipped(g, d, flow.loans, pl) {
+                        active_lenders = active_lenders + 1
+                    }
+                    if !seen[pl] { queue.push(pl) }
+                }
+            }
+            if is_split_whole_site && active_lenders == 0 { return HandleLoans.Shared }
+        }
+    }
+    if saw_split && !check_splits_grounded(g, d, flow.loans, cur, seen) { return HandleLoans.Shared }
+    out
+}
+/// Whether `words` holds a held-entry loan: a `mut` parameter's open position (`v.items[]`), which
+/// names what the slot holds and lends nothing. When authorizing a write through it, every such
+/// slot must pass the strict held-entry check.
+priv fn check_words_held_entry(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, words: Vec<u64>, check_held: bool, skip_self: Option<OwnPathId>) -> bool {
+    let n = flow.loans.metas.len()
+    let saw = false
+    for wi in 0..words.len() {
+        let word = words[wi]
+        while word != 0 {
+            let li = wi * 64 + word.trailing_zeros()
+            word = word & (word - 1)
+            if li >= n { break }
+            if flow_held_entry_slot(d, flow.loans.metas[li]) is Option.Some { value: slot } {
+                let is_self = match skip_self { Option.Some { value: s } => s == slot, Option.None => false }
+                if check_held && !is_self && !check_held_entry_slot_safe(g, env, d, slot, true) { return false }
+                saw = true
+            }
+        }
+    }
+    saw
+}
+/// The tracked view slot `at`'s loans are stored on: its collapsed projection (`flow_read_path`:
+/// `a[0][0].xs` of `[[S; 1]; 1]` is `a[].xs`), or failing a slot there the nearest one above it (a
+/// path cut at `MAX_TYPE_DEPTH`/`MAX_VIEW_PATHS`).
+priv fn check_handle_slot_path(d: BodyDomains, at: OwnPathId) -> OwnPathId {
+    let cur = flow_read_path(d, at)
+    while d.path_view_slot[blood.Ordinal.index(cur)] is Option.None {
+        match d.tree.paths[blood.Ordinal.index(cur)].up {
+            Option.Some { value } => cur = value
+            Option.None => break
+        }
+    }
+    cur
+}
+/// Whether `li` is the view a `view T` value stored in storage carries, not that storage's own:
+/// an entry loan of a place behind a `view` handle (`Holder { v: y }` with `y: view u64`, the
+/// holder stored in a `buf<Holder>` `b`). Such a loan is a value `b` holds; writing an element
+/// of `b` writes no part of what `y` looks at, so it says nothing about the storage a handle
+/// reaches. A read parameter's entry loan is its storage (`let a = [items, items]` then
+/// `f(mut a)` writes what `items` looks at), and only a `view` handle is no storage at all.
+priv fn check_loan_is_contents(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if !(meta.role is LoanRole.Entry) || meta.lender_len == 0 { return false }
+    let lender = loans.lender_pool[meta.lender_off.to_u64()]
+    if path_handle(d, lender) != HandleKind.View { return false }
+    // A formal's own place is the borrow the formal *is*, not a view value stored in storage:
+    // `move v: view S` holds the caller's `S` where it stands, so a write through its field
+    // is the caller's storage (`flow_entry_move_formal`).
+    let blood.cfg.Root.Local { local } = d.tree.paths[blood.Ordinal.index(lender)].root else { return true }
+    blood.Ordinal.index(local) >= g.header.param_count.to_u64()
+}
+/// A held entry loan (`flow_held_entry_slot`) names a slot, not a borrow, so it says nothing.
+/// The handle's loans are closed over the places they are lent from (`check_loan_set_writable`):
+/// a slice cut `mut` from a read-only one is a view of it, however many `let`s, fields, calls or
+/// sub-slices the reborrow chain runs through (Law M1).
+priv fn check_self_storage_slot(d: BodyDomains, path: OwnPathId) -> Option<OwnPathId> {
+    let slot = check_handle_slot_path(d, path)
+    if path_handle(d, path) == HandleKind.Storage
+        && path_handle(d, slot) == HandleKind.Storage
+        && !d.tree.paths[blood.Ordinal.index(slot)].has_deref {
+        Option.Some { value: slot }
+    } else {
+        Option<OwnPathId>.None
+    }
+}
+priv fn check_handle_loans(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId) -> HandleLoans {
+    check_handle_loans_in(g, Option<view blood.Sigs>.None, d, flow, cur, at, false, Option<OwnPathId>.None)
+}
+priv fn check_handle_loans_in(g: blood.cfg.Cfg, env: Option<view blood.Sigs>, d: BodyDomains, flow: FlowResult, cur: StateCursor, at: OwnPathId, check_held: bool, skip_self: Option<OwnPathId>) -> HandleLoans {
+    check_loan_set_writable_in(g, env, d, flow, cur, flow_path_words(d, cur.origins, check_handle_slot_path(d, at), false), check_held, skip_self)
+}
+priv fn check_overlap(d: BodyDomains, flow: FlowResult, loan: u64, path: OwnPathId) -> bool {
+    let meta = flow.loans.metas[loan]
+    for k in 0..meta.lender_len.to_u64() {
+        if own_path_overlaps(d.tree, path, flow.loans.lender_pool[meta.lender_off.to_u64() + k]) { return true }
+    }
+    false
+}
+/// ORs into `bits` the loans each handle above `at` holds itself (`u` for `u[i]`): what goes
+/// through `u[i]` goes through `u` too. A folded slot also keeps what lies deeper, which the
+/// access may change, so it says nothing here.
+priv fn check_handles_above(d: BodyDomains, sc: OriginScratch, at: OwnPathId, mut bits: Vec<u64>) {
+    let cur = at
+    while d.tree.paths[blood.Ordinal.index(cur)].has_element
+        || d.tree.paths[blood.Ordinal.index(cur)].has_deref {
+        let up = flow_holder_base(d, cur)
+        if up == cur { break }
+        cur = up
+        if path_handle(d, cur) != HandleKind.Storage && !flow_path_folded(d, cur) {
+            flow_path_or_into(d, sc, cur, false, mut bits)
+        }
+    }
+}
+/// The loans an access may overlap without conflict: its own use loan, the loans the place it
+/// names holds (it reaches its referent through them, `path` may be that referent), and for a
+/// path through a handle or element the loans of every handle on the way.
+priv fn check_exempt(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur: StateCursor, path: OwnPathId, site: Option<blood.cfg.UseId>) -> Vec<u64> {
+    let bits = Vec.filled(flow.slabs.loan_words_stride.to_u64(), 0u64)
+    if site is Option.Some(value) {
+        if flow.loans.use_loan[blood.Ordinal.index(value)] is Option.Some(loan) { own_set(mut bits, 0, blood.Ordinal.index(loan)) }
+        let place = flow_path(g, d, g.use_site(value).place)
+        // A call through t[i].field also checks its resolved lender (e.g. v.items).
+        // That path no longer names t, but the access still goes through t's loan.
+        // Include the original handle, never a child lent out of its elements.
+        let base = if place != path && (d.tree.paths[blood.Ordinal.index(place)].has_element || d.tree.paths[blood.Ordinal.index(place)].has_deref) { flow_holder_base(d, place) } else { place }
+        let via_base = base != place && path_handle(d, base) != HandleKind.Storage
+        // Nothing held there: no loan to expand or exempt, and no words to build.
+        if flow_path_any(d, cur.origins, place, true) || (via_base && flow_path_any(d, cur.origins, base, false)) {
+            let held = flow_path_words(d, cur.origins, place, true)
+            if via_base {
+                flow_path_or_into(d, cur.origins, base, false, mut held)
+                check_handles_above(d, cur.origins, base, mut held)
+            }
+            live_expand(flow.loans, mut held)
+            let n = flow.loans.metas.len()
+            for wi in 0..held.len() {
+                let word = held[wi]
+                while word != 0 {
+                    let li = wi * 64 + word.trailing_zeros()
+                    word = word & (word - 1)
+                    if li >= n { break }
+                    if check_borrows_own_storage(d, flow, li, place) { own_clear(mut held, 0, li) }
+                }
+            }
+            live_or(mut bits, 0, held, 0, bits.len())
+        }
+    }
+    let ix = blood.Ordinal.index(path)
+    if d.tree.paths[ix].has_element || d.tree.paths[ix].has_deref {
+        let holder = flow_holder_base(d, path)
+        let hi = blood.Ordinal.index(holder)
+        if d.tree.paths[hi].has_element || d.tree.paths[hi].has_deref
+            || flow_path_any(d, cur.origins, holder, false) {
+            // Only the holders' loans are expanded: re-expanding `bits` would put back the
+            // self-borrows just cleared from `held` through their children.
+            let inherited = flow_path_words(d, cur.origins, holder, false)
+            check_handles_above(d, cur.origins, holder, mut inherited)
+            live_expand(flow.loans, mut inherited)
+            live_or(mut bits, 0, inherited, 0, bits.len())
+        }
+    }
+    bits
+}
+/// Whether loan `li` borrows storage `place` itself owns: a lender above it, or one at or under it
+/// reached with no handle on the way (one field of a struct viewing another). A place never
+/// passes such a loan on: moving or changing it frees what the loan reads.
+priv fn check_borrows_own_storage(d: BodyDomains, flow: FlowResult, li: u64, place: OwnPathId) -> bool {
+    let meta = flow.loans.metas[li]
+    for k in 0..meta.lender_len.to_u64() {
+        let lender = flow.loans.lender_pool[meta.lender_off.to_u64() + k]
+        if lender != place && own_path_covers(d.tree, lender, place) { return true }
+        if !own_path_covers(d.tree, place, lender) { continue }
+        // A handle strictly between the lender and `place` puts the lender behind a reference; the
+        // lender's own type does not (`o.r = &o.s` with `s: [u64]` borrows `o`'s slot).
+        let behind = lender == place && path_handle(d, place) != HandleKind.Storage
+        let at = if lender == place { Option<OwnPathId>.None } else { d.tree.paths[blood.Ordinal.index(lender)].up }
+        while at is Option.Some(value) {
+            if value == place { break }
+            if path_handle(d, value) != HandleKind.Storage { behind = true; break }
+            at = d.tree.paths[blood.Ordinal.index(value)].up
+        }
+        if !behind { return true }
+    }
+    false
+}
+/// Access target and options checked against live loans by `check_exclusive`.
+@derive(Copy)
+priv struct ExclusiveCheck {
+    id: blood.cfg.OpId
+    path: OwnPathId
+    exclusive: bool
+    site: Option<blood.cfg.UseId>
+    refill: Option<blood.cfg.PlaceId>
+}
+priv fn check_exclusive(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck, also: Vec<u64>, mut out: CheckResult) {
+    let w = ctx.live.loan_stride.to_u64()
+    let oi = blood.Ordinal.index(at.id)
+    // `solve_live` sizes rows as `ocount * lw`; a short `before_op_active` is unreachable today.
+    let .Some(base) = check_live_row_base(ctx.live.before_op_active, oi, w) else { return }
+    let has_res = check_live_row_base(ctx.live.before_op_reserved, oi, w) is .Some
+    let exempt = check_exempt(ctx.g, ctx.domains, ctx.flow, cur, at.path, at.site)
+    if also.len() > 0 { live_or(mut exempt, 0, also, 0, exempt.len()) }
+    let n = ctx.flow.loans.metas.len()
+    // Different copies can reach the same storage without overlapping lender paths.
+    let opaque = ctx.flow.has_opaque
+    // A consuming `.Move`/`.Value` `Op.Read` on a slot-only path (such as
+    // `CfgBuilder.lower_joins` moving a joined slice-bearing value out of its join slot) empties
+    // only the slot and writes none of the backing allocation. Require `holds_ref` to match
+    // `flow_step_read`, which preserves all origins on `Release.Take` when `holds_ref` is set.
+    let is_read_move = if opaque && at.exclusive && at.refill is .None
+        && oi < ctx.g.ops.rows.len()
+        && at.site is .Some(s)
+        && ctx.g.ops.rows[oi] is .Read { site: op_site, .. } && op_site == s {
+        let u = ctx.g.use_site(s)
+        (u.how is .Move | .Value) && own_place_holds_ref(ctx.g, ctx.domains, u.place, false)
+    } else { false }
+    let slot_only = opaque && (at.refill is .Some || is_read_move)
+        && !check_store_reaches_opaque(ctx.domains, at.path)
+    let found = false
+    for wi in 0..w {
+        if found { break }
+        let word = ctx.live.before_op_active[base + wi] & ~(if wi < exempt.len() { exempt[wi] } else { 0u64 })
+        while word != 0 {
+        let li = wi * 64 + word.trailing_zeros()
+        word = word & (word - 1)
+        if li >= n { break }
+        let meta = ctx.flow.loans.metas[li]
+        if meta.starts is blood.cfg.Point.BlockEntry { continue }
+        let repaired = false
+        if at.refill is Option.Some(dst) {
+            for v in cur.vacancies { if blood.Ordinal.index(v.guard_loan) == li && check_refill(ctx.g, ctx.domains, ctx.mode, cur, dst, v) { repaired = true } }
+        }
+        if repaired { continue }
+        let overlapped = check_overlap(ctx.domains, ctx.flow, li, at.path)
+        let sole = meta.kind == .Mut && !meta.handed_out
+        if !overlapped {
+            if !opaque || (!at.exclusive && !sole) { continue }
+            if slot_only && (at.refill is .Some || meta.kind is .View) { continue }
+            if !check_opaque_conflict(ctx.domains, ctx.flow, cur, li, at.path) { continue }
+        }
+        if at.refill is Option.Some && check_through_handle(ctx.g, ctx.domains, ctx.mode, ctx.flow, li, at.path) { continue }
+        if check_split_whole_rebind_clear(ctx.g, ctx.domains, ctx.flow, cur, li, at.path, overlapped) { continue }
+        let conflict = at.exclusive
+        if !conflict && sole {
+            if !(has_res && own_bit(ctx.live.before_op_reserved, base, li)) {
+                conflict = true
+            } else {
+                let tlo = ctx.domains.op_touch_off[oi].to_u64()
+                let thi = ctx.domains.op_touch_off[oi + 1].to_u64()
+                for ti in tlo..thi {
+                    if ctx.domains.op_touches[ti].operand is blood.cfg.Operand.Site { site: used } {
+                        let ui = blood.Ordinal.index(used)
+                        if ctx.flow.loans.use_loan[ui] is Option.Some(value) && blood.Ordinal.index(value) == li && ctx.mode.rpo.use_consumer[ui] == at.id { conflict = true; break }
+                    }
+                }
+            }
+        }
+        if conflict {
+            let lender: Option<u32> = if meta.lender_len > 0 {
+                match ctx.domains.tree.paths[blood.Ordinal.index(ctx.flow.loans.lender_pool[meta.lender_off.to_u64()])].root {
+                    blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32())
+                    _ => Option.None
+                }
+            } else { Option.None }
+            let holder = check_arg_holds(ctx.g, ctx.domains, cur, at.id, li)
+            if check_same_call(ctx.g, meta.site, at.id) || holder is Option.Some {
+                let arg_op: Option<blood.cfg.OpId> = match at.site { Option.Some { value: s } => Option.Some { value: ctx.g.use_site(s).op }, Option.None => Option.None }
+                let other_op: Option<blood.cfg.OpId> = match holder { Option.Some { value: blood.cfg.Arg.Site { site: s } } => Option.Some { value: ctx.g.use_site(s).op }, _ => Option.None }
+                out.diags.push(CheckDiag { code: blood.Code.CallAliases, site: ctx.g.op_site(at.id), why: Why.CallLoan { lender, borrow_op: meta.site, arg_op, other_op } })
+            } else {
+                // The owner written and the local holding the view of it: a rebound holder names
+                // what it holds a view of (`lender`), an owner names the view holding it.
+                let owner = check_path_local(ctx.domains, at.path)
+                let held = check_live_view_holder(ctx, cur, .Some(base), li, owner, lender)
+                let holder_is_owner = held is Option.Some && held == owner
+                let view_holder = if holder_is_owner { Option<u32>.None } else { held }
+                let named_lender = if holder_is_owner && lender != owner { lender } else { Option<u32>.None }
+                out.diags.push(CheckDiag { code: blood.Code.LiveView, site: ctx.g.op_site(at.id), why: Why.Loan { local: owner, lender: named_lender, view_holder, borrow_op: Option.Some(meta.site) } })
+            }
+            found = true
+            break
+        }
+        }
+    }
+}
+/// Whether the borrow made at `borrow` and the access at `at` meet as one call's arguments: a
+/// closure passed to the call `at` (`take(mut x, || x)`), or two closures passed to one call
+/// (`take_two(|| { x = 1 }, || x)`). Such a conflict is the call's aliasing (`CallAliases`).
+priv fn check_same_call(g: blood.cfg.Cfg, borrow: blood.cfg.OpId, at: blood.cfg.OpId) -> bool {
+    let blood.cfg.Op.Closure { dst: made } = g.ops.rows[blood.Ordinal.index(borrow)] else { return false }
+    match g.ops.rows[blood.Ordinal.index(at)] {
+        blood.cfg.Op.Call { args } => args.any(|a| a is blood.cfg.Arg.Temp { temp } && temp == made)
+        blood.cfg.Op.Closure { dst: other } => {
+            for op in g.ops.rows {
+                let blood.cfg.Op.Call { args } = op else { continue }
+                let both = 0u64
+                for a in args { if a is blood.cfg.Arg.Temp { temp } && (temp == made || temp == other) { both += 1 } }
+                if both >= 2 { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The argument of the call `at` that holds loan `li`, if one does: the conflict is between that
+/// call's own arguments (`let alias = buf; touch(mut buf, alias)`), named as the call's aliasing.
+priv fn check_arg_holds(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, at: blood.cfg.OpId, li: u64) -> Option<blood.cfg.Arg> {
+    let blood.cfg.Op.Call { args } = g.ops.rows[blood.Ordinal.index(at)] else { return Option.None }
+    for a in args {
+        if flow_arg_path(g, d, a) is Option.Some(p) && flow_path_has_bit(d, cur.origins, p, true, li) { return Option.Some(a) }
+    }
+    Option.None
+}
+
+/// Whether loan `li` borrows its lender's slot itself: a `Lend` or a call argument that lends
+/// its slot (`flow_slot_address`), or a closure's capture. A stack environment borrows every
+/// slot. Only a task packet can snapshot a shared capture. The parent loans still protect any
+/// referents of the copy.
+priv fn check_slot_loan(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if meta.starts is blood.cfg.Point.BlockEntry { return false }
+    if meta.role is LoanRole.Result { return flow_slot_address(g, loans, li) }
+    if !(meta.role is LoanRole.Use) || meta.lender_len != 1 { return false }
+    let blood.cfg.Op.Closure { dst, closure, captures } = g.ops.rows[blood.Ordinal.index(meta.site)] else { return false }
+    let path = loans.lender_pool[meta.lender_off.to_u64()]
+    let ix = blood.Ordinal.index(path)
+    if d.tree.paths[ix].has_element || d.tree.paths[ix].has_deref { return false }
+    if !(meta.kind is blood.LoanKind.View) { return true }
+    let blood.TyNode.Closure { params, ret, forwards_fails } = g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))] else { return true }
+    let adapted = blood.Ordinal.index(closure) < g.closures.rows.len() && !(g.closure_view(closure).adapter is blood.cfg.CallbackAdapter.None)
+    if forwards_fails || adapted { return true }
+    if !blood.task_packet_shape(params.len(), g.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Unit, captures.len()) { return true }
+    !d.tree.paths[ix].packet_value
+}
+
+/// Whether `root`'s type is a closure-bearing owning/refused root (or out of range, fail-closed):
+/// `mode` assigns such locals `StorageMode.Borrowed` when not written in place, even though they
+/// still own storage rather than acting as pure non-owning aliases.
+priv fn root_is_closure_own(g: blood.cfg.Cfg, d: BodyDomains, root: blood.cfg.Root) -> bool {
+    let ty = match root {
+        blood.cfg.Root.Local { local } => {
+            if blood.Ordinal.index(local) >= g.locals.rows.len() { return true }
+            g.local_of(local).ty
+        }
+        blood.cfg.Root.Temp { temp } => {
+            if blood.Ordinal.index(temp) >= g.temps.rows.len() { return true }
+            g.temp_ty(temp)
+        }
+        blood.cfg.Root.Arena => return false
+    }
+    let ti = blood.Ordinal.index(ty)
+    ti >= d.type_own.len() || is_closure_own_root(d.type_own[ti])
+}
+
+/// Overwriting a handle (`view`, slice or `mut`) or rebinding a lent local (an alias that owns
+/// no storage, such as a `match` scrutinee bound to `v[0]`) leaves what it refers to alone, so a
+/// borrow taken through it (`let a = h; h = other`, a loop's `continue(args)`) keeps only its
+/// referent's loans, as an assignment kills such loans in Rust. Closure-bearing owning/refused
+/// roots (`is_closure_own_root`) are not pure aliases even when `flow_root_lent` holds, and a
+/// borrow of a handle's own slot still conflicts.
+priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, li: u64, path: OwnPathId) -> bool {
+    let meta = flow.loans.metas[li]
+    if meta.lender_len == 0 { return false }
+    let ix = blood.Ordinal.index(path)
+    // An address taken through an element or dereference below the slot can outlive a rebind.
+    // A slot reached through a reference (`Reborrow`, a slice of a `Vec`'s buffer) is still the
+    // slot itself: a call that lends it sees every write to it (`id(s[0].v)`).
+    if (meta.source is LoanSource.FrameLocal || meta.source is LoanSource.Reborrow || meta.role is LoanRole.Use) && check_slot_loan(g, d, flow.loans, li) {
+        for k in 0..meta.lender_len.to_u64() {
+            let lx = blood.Ordinal.index(flow.loans.lender_pool[meta.lender_off.to_u64() + k])
+            let below = d.tree.paths[lx].steps.len() > d.tree.paths[ix].steps.len() && (for j in d.tree.paths[ix].steps.len()..d.tree.paths[lx].steps.len() { if d.tree.paths[lx].steps[j] is blood.PathStep.Element || d.tree.paths[lx].steps[j] is blood.PathStep.Deref { break true } } else { false })
+            if !below { return false }
+        }
+    }
+    let root = d.tree.paths[ix].root
+    let through = if path_handle(d, path) != HandleKind.Storage { meta.source is LoanSource.Reborrow }
+        else if d.tree.paths[ix].steps.len() == 0 && !root_is_closure_own(g, d, root) && flow_root_lent(mode, root) { meta.source is LoanSource.Reborrow || meta.source is LoanSource.LentHeap || meta.source is LoanSource.FrameLocal }
+        else { false }
+    if !through { return false }
+    for k in 0..meta.lender_len.to_u64() {
+        if !own_path_covers(d.tree, path, flow.loans.lender_pool[meta.lender_off.to_u64() + k]) { return false }
+    }
+    true
+}

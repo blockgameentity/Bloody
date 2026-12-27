@@ -1,0 +1,2870 @@
+namespace bsqlite
+
+// Targeted tests for FastRange resident resume, in-tx fast DML
+// and resident PK dispatch, step_on_owner split, reset inlining, and FFI bounds.
+
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+@derive(Copy)
+priv struct BufferSnapshot {
+    priv kind: DrainBufKind,
+    priv pos: u32,
+    priv len: u32,
+    priv has_keys: bool,
+    priv vals_len: u64,
+}
+
+priv fn range_buffer_snapshot(st: u64) -> BufferSnapshot fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    defer put_child(move child)
+    BufferSnapshot {
+        kind: child.data[0].stmt.rb_kind,
+        pos: child.data[0].stmt.rb_pos,
+        len: child.data[0].stmt.rb_len,
+        has_keys: child.data[0].stmt.rb_has_keys,
+        vals_len: child.data[0].stmt.rb_vals.len(),
+    }
+}
+
+priv fn w8_try_resume(db: u64, st: u64) -> bool {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => return false }
+    let parent = match claim_db(db) {
+        .Ok(c) => move c,
+        .Err(_) => { put_child(move child); return false }
+    }
+    let ok = try_resume_range(mut parent.data[0].db, mut child.data[0].stmt)
+    put_db(move parent)
+    put_child(move child)
+    ok
+}
+
+priv fn w8_scan_digest(
+    st: u64, lo: i64, hi: i64, ncols: u32,
+) -> (u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert abi_bind_int64(st, 1, lo) == ABI_OK
+    assert abi_bind_int64(st, 2, hi) == ABI_OK
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let n = 0u64
+    loop {
+        let rc = call_child(st, .Step)
+        if rc == ABI_DONE { break }
+        assert rc == ABI_ROW
+        for c in 0u32..ncols {
+            let k = w9_col_type(st, c)?
+            h = w9_mix(h, k.to_i64())
+            if k != 5u32 { h = w9_mix(h, api_int(st, c)?) }
+        }
+        n += 1
+    }
+    // Stepping past DONE must stay DONE cleanly.
+    assert call_child(st, .Step) == ABI_DONE
+    assert call_child(st, .Reset) == ABI_OK
+    (n, h)
+}
+
+priv fn w8_run_range_shapes(fast: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db = w9_open_wal(if fast { "/w8_fast.db" } else { "/w8_slow.db" }, 512, fast)?
+    assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT);") == ABI_OK
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4)")?
+    // 260 rows on 512-byte pages span multiple B-tree leaves.
+    for i in 1i64..261i64 {
+        assert abi_bind_int64(ins, 1, i) == ABI_OK
+        assert abi_bind_int64(ins, 2, i % 17) == ABI_OK
+        assert abi_bind_int64(ins, 3, -i * 1000) == ABI_OK
+        assert abi_bind_int64(ins, 4, i * 1_000_003 - 50_000_000) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        assert call_child(ins, .Reset) == ABI_OK
+    }
+    // Rowid varint boundary rows (1/2/3/4/9-byte) and wide integer serial types.
+    let special_ids: [i64; 7] = [1000, 16_383, 16_384, 2_097_151, 2_097_152, 268_435_456, std.i64.MAX]
+    let special_vals: [i64; 7] = [0, 1, -1, 127, 32_767, 140_737_488_355_327, std.i64.MIN]
+    for i in 0..7 {
+        assert abi_bind_int64(ins, 1, special_ids[i]) == ABI_OK
+        if i % 2 == 0 { assert abi_bind(ins, 2, .Null) == ABI_OK }
+        else { assert abi_bind_int64(ins, 2, -128) == ABI_OK }
+        assert abi_bind_int64(ins, 3, if i == 3 { 8_388_607 } else { -32_768 }) == ABI_OK
+        assert abi_bind_int64(ins, 4, special_vals[i]) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        assert call_child(ins, .Reset) == ABI_OK
+    }
+    assert call_child(ins, .Finish) == ABI_OK
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+
+    // Mixed types, short record via ALTER TABLE, and REAL affinity table.
+    assert api_exec(db, b"ALTER TABLE t ADD COLUMN trailing INT;") == ABI_OK
+    assert api_exec(db, b"UPDATE t SET trailing = 77 WHERE id = 50;") == ABI_OK
+    assert api_exec(db, b"INSERT INTO t VALUES(300, 'skip-text', 3.9, '-42xyz', x'3939');") == ABI_OK
+    assert api_exec(db, b"INSERT INTO t VALUES(301, 'text-col', 10, 999, NULL);") == ABI_OK
+    assert api_exec(db, b"INSERT INTO t VALUES(302, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 11, 222, NULL);") == ABI_OK
+    assert api_exec(db, b"CREATE TABLE rf(id INTEGER PRIMARY KEY, x REAL); INSERT INTO rf VALUES(1, 5), (2, 7.5), (3, NULL);") == ABI_OK
+    assert api_exec(db, b"CREATE TABLE wide(id INTEGER PRIMARY KEY, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, c7 INT, c8 INT, c9 INT); INSERT INTO wide VALUES(1,1,2,3,4,5,6,7,8,9),(2,9,8,7,6,5,4,3,2,1);") == ABI_OK
+
+    // Warm pool inside WAL transaction with PK probes so leaves are pooled.
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let pk = api_prepare(db, b"SELECT c FROM t WHERE id = ?1")?
+    for i in 1i64..261i64 {
+        if i % 4 == 0 {
+            assert abi_bind_int64(pk, 1, i) == ABI_OK
+            assert call_child(pk, .Step) == ABI_ROW
+            assert call_child(pk, .Reset) == ABI_OK
+        }
+    }
+    assert call_child(pk, .Finish) == ABI_OK
+
+    let acc = 0xcbf2_9ce4_8422_2325u64
+    let s2 = api_prepare(db, b"SELECT id, c FROM t WHERE id BETWEEN ?1 AND ?2")?
+    let s2_cases: [(i64, i64, u64); 6] = [
+        (500, 600, 0), (42, 42, 1), (10, 109, 100),
+        (1, 260, 260), (299, 302, 3), (1000, std.i64.MAX, 7),
+    ]
+    let h100 = 0u64
+    for (lo, hi, want) in s2_cases {
+        let (n, h) = w8_scan_digest(s2, lo, hi, 2)?
+        assert n == want
+        if lo == 10 && hi == 109 { h100 = h }
+        acc = w9_mix(acc, h.to_i64())
+    }
+
+    // Mid-range reset & verify try_resume_range fires when fast_paths=1.
+    assert abi_bind_int64(s2, 1, 10) == ABI_OK
+    assert abi_bind_int64(s2, 2, 109) == ABI_OK
+    assert call_child(s2, .Step) == ABI_ROW
+    assert api_int(s2, 0)? == 10
+    let resumed = 0u64
+    for expected in 11i64..26i64 {
+        if w8_try_resume(db, s2) { resumed += 1 }
+        else { assert call_child(s2, .Step) == ABI_ROW }
+        assert api_int(s2, 0)? == expected
+    }
+    if fast { assert resumed > 0 } else { assert resumed == 0 }
+    assert call_child(s2, .Reset) == ABI_OK
+    let (nafter, hafter) = w8_scan_digest(s2, 10, 109, 2)?
+    assert nafter == 100 && hafter == h100
+    assert call_child(s2, .Finish) == ABI_OK
+
+    // need == 0 (rowid only), out-of-order + duplicate columns, trailing NULL, LIMIT, REAL affinity, need > 8.
+    let s_id = api_prepare(db, b"SELECT id, id FROM t WHERE id BETWEEN ?1 AND ?2")?
+    let (nid, hid) = w8_scan_digest(s_id, 5, 25, 2)?
+    assert nid == 21
+    assert call_child(s_id, .Finish) == ABI_OK
+
+    let s_all = api_prepare(db, b"SELECT c, id, a, trailing, c FROM t WHERE id BETWEEN ?1 AND ?2")?
+    let (na, ha) = w8_scan_digest(s_all, 48, 52, 5)?
+    assert na == 5
+    let (nb, hb) = w8_scan_digest(s_all, 300, 301, 5)?
+    assert nb == 2
+    assert call_child(s_all, .Finish) == ABI_OK
+
+    acc = w9_mix(w9_mix(w9_mix(acc, hid.to_i64()), ha.to_i64()), hb.to_i64())
+    let extra_cases: [(str, i64, i64, u64); 3] = [
+        ("SELECT id, b FROM t WHERE id BETWEEN ?1 AND ?2 LIMIT 3", 1, 200, 3),
+        ("SELECT id, x FROM rf WHERE id BETWEEN ?1 AND ?2", 1, 3, 3),
+        ("SELECT id, c9 FROM wide WHERE id BETWEEN ?1 AND ?2", 1, 2, 2),
+    ]
+    for (sql, lo, hi, want) in extra_cases {
+        let st = rs_prepare(db, sql)?
+        let (n, h) = w8_scan_digest(st, lo, hi, 2)?
+        assert n == want
+        assert call_child(st, .Finish) == ABI_OK
+        acc = w9_mix(acc, h.to_i64())
+    }
+
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+    assert close_handle(db) == ABI_OK
+    acc
+}
+
+test "FastRange shapes, types, boundaries, and mid-range reset match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        let fast_h = w8_run_range_shapes(true)?
+        let slow_h = w8_run_range_shapes(false)?
+        assert fast_h == slow_h
+    }
+}
+
+test "FastRange type coercion (NULL/INT/REAL/TEXT/BLOB) and out-of-range/stale FFI handles" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        assert api_exec(db, b"CREATE TABLE m(id INTEGER PRIMARY KEY, v ANY); INSERT INTO m VALUES(1, NULL),(2, -9),(3, 4.9),(4, '123abc'),(5, x'3738');") == ABI_OK
+        let st = api_prepare(db, b"SELECT id, v FROM m WHERE id BETWEEN ?1 AND ?2")?
+
+        // Out-of-range bind/column & invalid handles.
+        assert abi_bind_int64(st, 0, 1) == ABI_RANGE
+        assert abi_bind_int64(st, 3, 1) == ABI_RANGE
+        assert abi_bind_int64(0, 1, 1) == ABI_MISUSE
+        assert abi_bind_int64(db, 1, 1) == ABI_MISUSE
+        let cv = 77i64
+        assert c_bs_column_int64(0, 0, mut cv) == ABI_MISUSE && cv == 0
+        assert c_bs_column_int64(db, 0, mut cv) == ABI_MISUSE && cv == 0
+        assert c_bs_column_int64(st, 0, mut cv) == ABI_MISUSE && cv == 0
+        assert c_bs_column_int64(st, 2, mut cv) == ABI_RANGE && cv == 0
+        assert call_child(0, .Step) == ABI_MISUSE
+        assert call_child(db, .Step) == ABI_MISUSE
+        assert call_child(0, .Reset) == ABI_MISUSE
+        assert call_child(db, .Reset) == ABI_MISUSE
+        // Valid reset clears prior child diagnostic.
+        assert call_child(st, .Reset) == ABI_OK
+
+        assert abi_bind_int64(st, 1, 1) == ABI_OK
+        assert abi_bind_int64(st, 2, 5) == ABI_OK
+        let want: [i64; 5] = [0, -9, 4, 123, 78]
+        for i in 0..5 {
+            assert call_child(st, .Step) == ABI_ROW
+            assert api_int(st, 0)? == (i + 1).to_i64()
+            assert api_int(st, 1)? == want[i]
+            assert c_bs_column_int64(st, 2, mut cv) == ABI_RANGE && cv == 0
+        }
+        assert call_child(st, .Step) == ABI_DONE
+        assert call_child(st, .Finish) == ABI_OK
+
+        // Stale finalized statement handle.
+        assert call_child(st, .Step) == ABI_MISUSE
+        assert c_bs_column_int64(st, 0, mut cv) == ABI_MISUSE && cv == 0
+        assert call_child(st, .Reset) == ABI_MISUSE
+        assert abi_bind_int64(st, 1, 1) == ABI_MISUSE
+        assert close_handle(db) == ABI_OK
+    }
+}
+
+priv fn w8_run_concurrent(fast: bool) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db = w9_open_wal(if fast { "/w8_cf.db" } else { "/w8_cs.db" }, 512, fast)?
+    assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2)")?
+    for i in 1i64..41i64 {
+        assert abi_bind_int64(ins, 1, i) == ABI_OK
+        assert abi_bind_int64(ins, 2, i * 10) == ABI_OK
+        assert call_child(ins, .Step) == ABI_DONE
+        assert call_child(ins, .Reset) == ABI_OK
+    }
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+
+    // Two concurrent FastRange statements (owner frame + sibling frame) + writer mid-scan.
+    let s1 = api_prepare(db, b"SELECT id, v FROM t WHERE id BETWEEN 1 AND 20")?
+    let s2 = api_prepare(db, b"SELECT id, v FROM t WHERE id BETWEEN 10 AND 30")?
+    let upd = api_prepare(db, b"UPDATE t SET v = v + 5 WHERE id = ?1")?
+    let del = api_prepare(db, b"DELETE FROM t WHERE id = ?1")?
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let done1 = false
+    let done2 = false
+    let step_i = 0u64
+    while !done1 || !done2 {
+        if !done1 {
+            let rc = call_child(s1, .Step)
+            if rc == ABI_ROW {
+                h = w9_mix(w9_mix(w9_mix(h, 1), api_int(s1, 0)?), api_int(s1, 1)?)
+            } else {
+                assert rc == ABI_DONE
+                done1 = true
+            }
+        }
+        if step_i == 4 {
+            assert abi_bind_int64(ins, 1, 15) == ABI_OK
+            assert abi_bind_int64(ins, 2, 999) == ABI_OK
+            assert call_child(ins, .Step) == abi_code(.Constraint)
+            assert call_child(ins, .Reset) == abi_code(.Constraint)
+            assert abi_bind_int64(upd, 1, 15) == ABI_OK
+            assert call_child(upd, .Step) == ABI_DONE
+            assert call_child(upd, .Reset) == ABI_OK
+            assert abi_bind_int64(del, 1, 16) == ABI_OK
+            assert call_child(del, .Step) == ABI_DONE
+            assert call_child(del, .Reset) == ABI_OK
+        }
+        if !done2 {
+            let rc = call_child(s2, .Step)
+            if rc == ABI_ROW {
+                h = w9_mix(w9_mix(w9_mix(h, 2), api_int(s2, 0)?), api_int(s2, 1)?)
+            } else {
+                assert rc == ABI_DONE
+                done2 = true
+            }
+        }
+        step_i += 1
+    }
+    for st in [s1, s2, ins, upd, del] { assert call_child(st, .Finish) == ABI_OK }
+    assert close_handle(db) == ABI_OK
+    h
+}
+
+test "concurrent sibling FastRange + writer matches fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        assert w8_run_concurrent(true)? == w8_run_concurrent(false)?
+    }
+}
+
+priv fn w8_check_dml_and_returning(fast: bool) -> i64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db = api_open()?
+    assert api_exec(db, if fast { b"PRAGMA bsqlite_fast_paths=1;" } else { b"PRAGMA bsqlite_fast_paths=0;" }) == ABI_OK
+    assert api_exec(db, b"CREATE TABLE d(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+
+    // In-tx prepared fast INSERT/UPDATE/DELETE and constraint failure.
+    let ins = api_prepare(db, b"INSERT INTO d VALUES(?1, ?2)")?
+    assert abi_bind_int64(ins, 1, 1) == ABI_OK && abi_bind_int64(ins, 2, 10) == ABI_OK
+    assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+    assert abi_bind_int64(ins, 1, 2) == ABI_OK && abi_bind_int64(ins, 2, 20) == ABI_OK
+    assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+    // Duplicate PK must fail with Constraint and preserve prior rows.
+    assert abi_bind_int64(ins, 1, 1) == ABI_OK && abi_bind_int64(ins, 2, 99) == ABI_OK
+    assert call_child(ins, .Step) == abi_code(.Constraint)
+    assert call_child(ins, .Reset) == abi_code(.Constraint)
+    assert call_child(ins, .Finish) == ABI_OK
+
+    let upd = api_prepare(db, b"UPDATE d SET v = v + 5 WHERE id = ?1")?
+    assert abi_bind_int64(upd, 1, 2) == ABI_OK
+    assert call_child(upd, .Step) == ABI_DONE && call_child(upd, .Reset) == ABI_OK
+    assert call_child(upd, .Finish) == ABI_OK
+
+    let ret = api_prepare(db, b"INSERT INTO d VALUES(3, 30) RETURNING id, v")?
+    assert call_child(ret, .Step) == ABI_ROW
+    assert api_int(ret, 0)? == 3 && api_int(ret, 1)? == 30
+    assert call_child(ret, .Step) == ABI_DONE
+    assert call_child(ret, .Finish) == ABI_OK
+
+    let del = api_prepare(db, b"DELETE FROM d WHERE id = ?1")?
+    assert abi_bind_int64(del, 1, 1) == ABI_OK
+    assert call_child(del, .Step) == ABI_DONE && call_child(del, .Reset) == ABI_OK
+    assert call_child(del, .Finish) == ABI_OK
+
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+    let q = api_prepare(db, b"SELECT changes(), total_changes(), last_insert_rowid(), (SELECT SUM(v) FROM d)")?
+    assert call_child(q, .Step) == ABI_ROW
+    let ch = api_int(q, 0)?
+    let tot = api_int(q, 1)?
+    let rid = api_int(q, 2)?
+    let sum = api_int(q, 3)?
+    assert call_child(q, .Step) == ABI_DONE
+    assert call_child(q, .Finish) == ABI_OK
+    assert close_handle(db) == ABI_OK
+    assert sum == 55 && rid == 3 && ch == 1
+    tot
+}
+
+test "in-tx fast DML, constraint failure, RETURNING, and counters match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        assert w8_check_dml_and_returning(true)? == w8_check_dml_and_returning(false)?
+    }
+}
+
+priv fn w8_col_f64(st: u64, col: u32) -> f64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    defer put_child(move child)
+    let .Ok(cell) = try child.data[0].stmt.column(col) else { fail Error.Usage }
+    match cell {
+        .Real(x) => x,
+        .Int(i) => i.to_f64(),
+        _ => 0.0,
+    }
+}
+
+priv fn w8_col_text_hash(st: u64, col: u32, h0: u64) -> u64 fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    defer put_child(move child)
+    let .Ok(cell) = try child.data[0].stmt.column(col) else { fail Error.Usage }
+    let bytes: [u8] = match cell {
+        .Text(b) | .Blob(b) => b.view_of(),
+        _ => [],
+    }
+    let h = w9_mix(h0, bytes.len().to_i64())
+    let lim = std.num.min(bytes.len(), 64u64)
+    for i in 0..lim {
+        h = w9_mix(h, bytes[i].to_u64().to_i64())
+    }
+    h
+}
+
+priv fn w8_hash_row(st: u64, ncols: u32, h0: u64) -> u64 fails { Error } {
+    let h = h0
+    for c in 0..ncols {
+        let t = w9_col_type(st, c)?
+        h = w9_mix(h, t.to_i64())
+        if t == ABI_FLOAT {
+            let fv = w8_col_f64(st, c)?
+            let bits = fv.to_bits()
+            h = w9_mix(h, (bits & 0xffff_ffffu64).to_i64())
+            h = w9_mix(h, (bits >> 32).to_i64())
+        } else if t == ABI_TEXT || t == ABI_BLOB {
+            h = w8_col_text_hash(st, c, h)?
+        } else if t == ABI_NULL {
+            h = w9_mix(h, 0)
+        } else {
+            h = w9_mix(h, api_int(st, c)?)
+        }
+    }
+    h
+}
+
+priv fn drain_hash_rows(
+    st: u64, ncols: u32, start_rows: u64, start_hash: u64,
+) -> (u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let rows = start_rows
+    let h = start_hash
+    loop {
+        let rc = call_child(st, .Step)
+        if rc == ABI_DONE { break }
+        std.test.assert_msg(rc == ABI_ROW, "drain step rc: got $rc, want $ABI_ROW")
+        h = w8_hash_row(st, ncols, h)?
+        rows += 1
+    }
+    (rows, h)
+}
+
+priv fn step_expected_ids(
+    st: u64, lo: i64, hi: i64, start_hash: u64,
+) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let h = start_hash
+    for expected in lo..hi {
+        let rc = call_child(st, .Step)
+        std.test.assert_msg(rc == ABI_ROW, "step id $expected rc: got $rc, want $ABI_ROW")
+        let got = api_int(st, 0)?
+        std.test.assert_msg(got == expected, "step id: got $got, want $expected")
+        h = w8_hash_row(st, 2, h)?
+    }
+    h
+}
+
+priv fn bind_value(st: u64, idx: u32, val: Binding) needs { std.test.Asserts } {
+    let rc = match val {
+        .Int(v) => abi_bind_int64(st, idx, v),
+        _ => abi_bind(st, idx, val),
+    }
+    std.test.assert_msg(rc == ABI_OK, "bind idx $idx rc: got $rc, want $ABI_OK")
+}
+
+priv fn insert_indexed_row(
+    ins: u64, id: i64, k: i64, s: i64, v: Binding, r: Binding, pad: [u8],
+) needs { std.sys.Fs, std.test.Asserts } {
+    let vals: [Binding; 6] = [.Int(id), .Int(k), .Int(s), v, r, .Text(pad)]
+    for i in 0u64..6u64 { bind_value(ins, (i + 1u64).to_u32(), vals[i]) }
+    let step_rc = call_child(ins, .Step)
+    std.test.assert_msg(step_rc == ABI_DONE, "insert id $id step: got $step_rc, want $ABI_DONE")
+    let reset_rc = call_child(ins, .Reset)
+    std.test.assert_msg(reset_rc == ABI_OK, "insert id $id reset: got $reset_rc, want $ABI_OK")
+}
+
+@derive(Copy)
+priv enum MemoReset { Clear, Keep }
+
+priv fn assert_resume_rejected_intact(
+    db: u64, k: i64, first_id: i64, memo: MemoReset, next_id: Option<i64>,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = api_prepare(db, b"SELECT id, v FROM t WHERE k = ?1")?
+    bind_value(st, 1, .Int(k))
+    let rc0 = call_child(st, .Step)
+    std.test.assert_msg(rc0 == ABI_ROW, "k=$k first step: got $rc0, want $ABI_ROW")
+    let id0 = api_int(st, 0)?
+    std.test.assert_msg(id0 == first_id, "k=$k first id: got $id0, want $first_id")
+    if memo is .Clear {
+        let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+        held.data[0].db.session.pager.memo.leaf.page = 0
+        held.data[0].db.session.pager.memo.leaf.gen = 0
+        put_db(move held)
+    }
+    let (req0, lm0) = rs_seek_state(db)?
+    let resumed = w8_try_resume(db, st)
+    let (req1, lm1) = rs_seek_state(db)?
+    std.test.assert_msg(!resumed && req1 == req0,
+        "k=$k resume: got ($resumed, $req1), want (false, $req0)")
+    let same_loc = lm1.gen == lm0.gen && lm1.root == lm0.root &&
+        lm1.page == lm0.page && lm1.slot == lm0.slot
+    let got_loc = "${lm1.gen}/${lm1.root}/${lm1.page}/${lm1.slot}"
+    let want_loc = "${lm0.gen}/${lm0.root}/${lm0.page}/${lm0.slot}"
+    std.test.assert_msg(same_loc, "k=$k memo loc: got $got_loc, want $want_loc")
+    let same_span = lm1.incarnation.raw == lm0.incarnation.raw &&
+        lm1.low == lm0.low && lm1.high == lm0.high
+    let got_span = "${lm1.incarnation.raw}:${lm1.low}..${lm1.high}"
+    let want_span = "${lm0.incarnation.raw}:${lm0.low}..${lm0.high}"
+    std.test.assert_msg(same_span, "k=$k memo span: got $got_span, want $want_span")
+    if next_id is .Some(want_id) {
+        let rc1 = call_child(st, .Step)
+        std.test.assert_msg(rc1 == ABI_ROW, "k=$k next step: got $rc1, want $ABI_ROW")
+        let id1 = api_int(st, 0)?
+        std.test.assert_msg(id1 == want_id, "k=$k next id: got $id1, want $want_id")
+    }
+    let rcd = call_child(st, .Step)
+    std.test.assert_msg(rcd == ABI_DONE, "k=$k done step: got $rcd, want $ABI_DONE")
+    let rcf = call_child(st, .Finish)
+    std.test.assert_msg(rcf == ABI_OK, "k=$k finish: got $rcf, want $ABI_OK")
+}
+
+priv fn w8_digest_sql(
+    db: u64, sql: [u8], bind_k: Option<i64>, ncols: u32,
+) -> (u64, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = api_prepare(db, sql)?
+    if bind_k is .Some(k) { bind_value(st, 1, .Int(k)) }
+    let (n, h) = drain_hash_rows(st, ncols, 0u64, FNV_OFFSET)?
+    assert call_child(st, .Finish) == ABI_OK
+    (n, h)
+}
+
+test "IndexInt2 resident resume, multi-leaf, shapes, LIMIT, and NULL/REAL/overflow bail match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/w8_idx_fast.db" } else { "/w8_idx_slow.db" }
+            let db = w9_open_wal(path, 512, fast)?
+            assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, s INT, v INT, r REAL, pad TEXT); CREATE INDEX ix_k ON t(k); CREATE INDEX ix_ks_desc ON t(k, s DESC);") == ABI_OK
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?
+            let big = Vec.filled(1200u64, 'Z')
+
+            // k = 1: one row.
+            insert_indexed_row(ins, 1, 1, 0, .Int(1), .Real(1.0), b"short")
+
+            // k = 2: two rows.
+            for i in 0i64..2i64 {
+                insert_indexed_row(ins, 2 + i, 2, i, .Int(i * 7 - 50), .Real(i.to_f64()), b"short")
+            }
+
+            // k = 3: 300 rows, crossing RANGE_BUF_CAP=128 and multiple 512-byte index/table leaves.
+            for i in 0i64..300i64 {
+                insert_indexed_row(ins, 4 + i, 3, i, .Int(i * 7 - 50), .Real(i.to_f64()), b"short")
+            }
+
+            // k = 4: NULL at row 0, TEXT at row 5, REAL at row 10, overflow payload at row 15.
+            for i in 0i64..20i64 {
+                let v: Binding = if i == 0 { .Null }
+                    else if i == 5 { .Text(b"txt") }
+                    else if i == 10 { .Real(3.5) }
+                    else { .Int(i * 7 - 50) }
+                let pad: [u8] = if i == 15 { big.view_of() } else { b"short" }
+                insert_indexed_row(ins, 304 + i, 4, i, v, .Real(i.to_f64()), pad)
+            }
+
+            // k = 5: distinct s values for the composite DESC index and REAL r affinity.
+            for i in 0i64..10i64 {
+                insert_indexed_row(ins, 324 + i, 5, 10 - i, .Int(i * 100), .Real(i.to_f64() + 0.5), b"short")
+            }
+
+            // k = 6: single overflowing row.
+            insert_indexed_row(ins, 334, 6, 0, .Int(1), .Real(0.5), big.view_of())
+
+            // k = 7: normal then overflowing row, so a resume attempt lands on overflow first.
+            for i in 0i64..2i64 {
+                let pad: [u8] = if i == 1 { big.view_of() } else { b"short" }
+                insert_indexed_row(ins, 335 + i, 7, i, .Int(1 + i), .Real(i.to_f64()), pad)
+            }
+
+            // k = 8: two overflowing rows, so resume after an overflowing first row still lands on overflow.
+            for i in 0i64..2i64 {
+                insert_indexed_row(ins, 337 + i, 8, i, .Int(1 + i), .Real(i.to_f64()), big.view_of())
+            }
+
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        let fdb = w9_open_wal("/w8_idx_fast.db", 512, true)?
+        let sdb = w9_open_wal("/w8_idx_slow.db", 512, false)?
+        let cases: [(str, i64, bool, u32, u64); 17] = [
+            ("SELECT id, v FROM t WHERE k = ?1", 0, true, 2, 0),
+            ("SELECT id, v FROM t WHERE k = ?1", 1, true, 2, 1),
+            ("SELECT id, v FROM t WHERE k = ?1", 2, true, 2, 2),
+            ("SELECT id, v FROM t WHERE k = ?1", 3, true, 2, 300),
+            ("SELECT id, v FROM t WHERE k = ?1", 4, true, 2, 20),
+            ("SELECT v, id FROM t WHERE k = 3", 0, false, 2, 300),
+            ("SELECT s, v FROM t WHERE k = 3", 0, false, 2, 300),
+            ("SELECT id, id FROM t WHERE k = 3", 0, false, 2, 300),
+            ("SELECT id, r FROM t WHERE k = 5", 0, false, 2, 10),
+            ("SELECT id, s FROM t WHERE k = 5 ORDER BY s DESC", 0, false, 2, 10),
+            ("SELECT id, v FROM t WHERE k IN (1, 2, 5)", 0, false, 2, 13),
+            ("SELECT id, v FROM t WHERE k = 3 LIMIT 1", 0, false, 2, 1),
+            ("SELECT id, v FROM t WHERE k = 3 LIMIT 2", 0, false, 2, 2),
+            ("SELECT id, v FROM t WHERE k = 3 LIMIT 5", 0, false, 2, 5),
+            ("SELECT id, v FROM t WHERE k = 3 LIMIT 130", 0, false, 2, 130),
+            ("SELECT id, v FROM t WHERE k = 3 LIMIT 5 OFFSET 3", 0, false, 2, 5),
+            ("SELECT id, v FROM t WHERE k = 3 AND id BETWEEN 10 AND 50", 0, false, 2, 41),
+        ]
+        for (sql, k, use_bind, ncols, want) in cases {
+            let sqlb: Vec<u8> = std.bytes.of_str(sql)
+            let bind_k: Option<i64> = if use_bind { .Some(k) } else { .None }
+            let (frows, fhash) = w8_digest_sql(fdb, sqlb.view_of(), bind_k, ncols)?
+            let (srows, shash) = w8_digest_sql(sdb, sqlb.view_of(), bind_k, ncols)?
+            assert frows == want && srows == want && fhash == shash
+        }
+
+        // REAL affinity column reports ABI_FLOAT on both paths.
+        let rf_fast = api_prepare(fdb, b"SELECT id, r FROM t WHERE k = 5")?
+        assert call_child(rf_fast, .Step) == ABI_ROW
+        assert w9_col_type(rf_fast, 1)? == ABI_FLOAT
+        assert call_child(rf_fast, .Finish) == ABI_OK
+        let rf_slow = api_prepare(sdb, b"SELECT id, r FROM t WHERE k = 5")?
+        assert call_child(rf_slow, .Step) == ABI_ROW
+        assert w9_col_type(rf_slow, 1)? == ABI_FLOAT
+        assert call_child(rf_slow, .Finish) == ABI_OK
+
+        // RW writer handle: step 2 rows enters IndexInt2 with keys retained.
+        let rq = api_prepare(fdb, b"SELECT id, v FROM t WHERE k = ?1")?
+        assert abi_bind_int64(rq, 1, 3) == ABI_OK
+        assert call_child(rq, .Step) == ABI_ROW
+        assert call_child(rq, .Step) == ABI_ROW
+        let rw = range_buffer_snapshot(rq)?
+        assert rw.kind is .IndexInt2 && rw.len > 0 && rw.len.to_u64() <= RANGE_BUF_CAP && rw.has_keys
+        let bs_empty: [u8; 0] = []
+        let bs_out = 0u32
+        assert provide { FixedClockLayer } { bind_and_step_child(rq, BAS_FLAG_STEP, bs_empty, mut bs_out) } == ABI_ROW
+        assert api_int(rq, 0)? == 6
+        // Non-empty binds without reset while rb_len > 0 are rejected.
+        let bs_k5 = Vec<u8>.new()
+        bas_rec_i64(mut bs_k5, 1u32, 5i64)
+        assert provide { FixedClockLayer } { bind_and_step_child(rq, BAS_FLAG_STEP, bs_k5.view_of(), mut bs_out) } == ABI_MISUSE
+        // RESET_FIRST | STEP re-binds to k = 5 while rb_len > 0, matching fast_paths=0.
+        let (slow_k5_n, slow_k5_h) = w8_digest_sql(sdb, b"SELECT id, v FROM t WHERE k = ?1", .Some(5), 2)?
+        assert provide { FixedClockLayer } { bind_and_step_child(rq, BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP, bs_k5.view_of(), mut bs_out) } == ABI_ROW
+        assert api_int(rq, 0)? == 324 && api_int(rq, 1)? == 0
+        let (k5_n, k5_h) = drain_hash_rows(rq, 2, 1u64, w8_hash_row(rq, 2, FNV_OFFSET)?)?
+        assert k5_n == 10u64 && k5_n == slow_k5_n && k5_h == slow_k5_h
+        assert call_child(rq, .Reset) == ABI_OK
+        assert call_child(rq, .Finish) == ABI_OK
+
+        // Rejected phase-B overflow at the first resumable row leaves requests and leaf memo intact.
+        assert_resume_rejected_intact(fdb, 7, 335, .Clear, .Some(336))?
+
+        // Exhausted one-row overflow query returns false from resume (cursor at end) without perturbing requests/memo.
+        assert_resume_rejected_intact(fdb, 6, 334, .Keep, .None)?
+
+        // Two overflowing rows: resume after an overflowing first row still lands on overflow.
+        assert_resume_rejected_intact(fdb, 8, 337, .Clear, .Some(338))?
+
+        // Positive non-overflow control: resume succeeds on an ordinary indexed query.
+        let oq_ctrl = api_prepare(fdb, b"SELECT id, v FROM t WHERE k = ?1")?
+        assert abi_bind_int64(oq_ctrl, 1, 3) == ABI_OK
+        assert call_child(oq_ctrl, .Step) == ABI_ROW
+        assert api_int(oq_ctrl, 0)? == 4
+        assert w8_try_resume(fdb, oq_ctrl)
+        assert call_child(oq_ctrl, .Finish) == ABI_OK
+
+        assert close_handle(fdb) == ABI_OK
+        assert close_handle(sdb) == ABI_OK
+
+        // RO reader handle: step 2 rows enters IndexInt2 without retaining keys.
+        let ro = 0u64
+        let ro_rc = match (try abi_open("/w8_idx_fast.db", ABI_READER)) {
+            .Ok(c) => publish_db(move c, mut ro),
+            .Err(e) => abi_code(e),
+        }
+        assert ro_rc == ABI_OK && ro != 0
+        assert api_exec(ro, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        let rq_ro = api_prepare(ro, b"SELECT id, v FROM t WHERE k = ?1")?
+        assert abi_bind_int64(rq_ro, 1, 3) == ABI_OK
+        assert call_child(rq_ro, .Step) == ABI_ROW
+        assert call_child(rq_ro, .Step) == ABI_ROW
+        let rrb = range_buffer_snapshot(rq_ro)?
+        assert rrb.kind is .IndexInt2 && rrb.len > 0 && rrb.len.to_u64() <= RANGE_BUF_CAP && !rrb.has_keys
+        assert call_child(rq_ro, .Reset) == ABI_OK
+        assert call_child(rq_ro, .Finish) == ABI_OK
+        assert api_exec(ro, b"COMMIT;") == ABI_OK
+        assert close_handle(ro) == ABI_OK
+    }
+}
+
+test "IndexInt2 mid-batch DML, sibling lookup, reset, and mixed drain match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        for fast in [true, false] {
+            let path = if fast { "/w8_idx2_fast.db" } else { "/w8_idx2_slow.db" }
+            let db = w9_open_wal(path, 512, fast)?
+            assert api_exec(db, b"CREATE TABLE u(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ux_k ON u(k);") == ABI_OK
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let ins = api_prepare(db, b"INSERT INTO u VALUES(?1, ?2, ?3)")?
+            for i in 1i64..41i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 3) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 10) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            for i in 41i64..51i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 5) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 100) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        // 4096-byte 200-row fixture for mixed step/drain checks in E.
+        for fast in [true, false] {
+            let path = if fast { "/w8_idx2_4k_fast.db" } else { "/w8_idx2_4k_slow.db" }
+            let db = w9_open_wal(path, 4096, fast)?
+            assert api_exec(db, b"CREATE TABLE u4(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ux4_k ON u4(k);") == ABI_OK
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let ins = api_prepare(db, b"INSERT INTO u4 VALUES(?1, ?2, ?3)")?
+            for i in 1i64..201i64 {
+                assert abi_bind_int64(ins, 1, i) == ABI_OK
+                assert abi_bind_int64(ins, 2, 3) == ABI_OK
+                assert abi_bind_int64(ins, 3, i * 10) == ABI_OK
+                assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+            }
+            assert call_child(ins, .Finish) == ABI_OK
+            assert api_exec(db, b"COMMIT;") == ABI_OK
+            assert api_exec(db, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+            assert close_handle(db) == ABI_OK
+        }
+
+        let saved: [(u64, u64); 6] = [(0u64, 0u64); 6]
+
+        for fast in [true, false] {
+            let db = w9_open_wal(if fast { "/w8_idx2_fast.db" } else { "/w8_idx2_slow.db" }, 512, fast)?
+
+            // A. Mid-batch DML on the same connection.
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let st = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
+            assert abi_bind_int64(st, 1, 3) == ABI_OK
+            let h = step_expected_ids(st, 1, 3, FNV_OFFSET)?
+            if fast {
+                let rb = range_buffer_snapshot(st)?
+                assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
+            }
+            h = step_expected_ids(st, 3, 6, h)?
+            assert api_exec(db, b"DELETE FROM u WHERE id = 2;") == ABI_OK
+            assert api_exec(db, b"INSERT INTO u VALUES(100, 3, 999);") == ABI_OK
+            assert api_exec(db, b"UPDATE u SET v = 777 WHERE id = 25;") == ABI_OK
+            let (rows, h_end) = drain_hash_rows(st, 2, 5u64, h)?
+            assert rows > 5u64
+            assert call_child(st, .Finish) == ABI_OK
+            assert api_exec(db, b"ROLLBACK;") == ABI_OK
+            if fast { saved[0] = (rows, h_end) } else { assert rows == saved[0].0 && h_end == saved[0].1 }
+
+            // A2. Mid-batch DML with consumed == 0 (rb_pos == 0) on populated IndexInt2.
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let st0 = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
+            assert abi_bind_int64(st0, 1, 3) == ABI_OK
+            let h0 = step_expected_ids(st0, 1, 3, FNV_OFFSET)?
+            if fast {
+                let rb = range_buffer_snapshot(st0)?
+                assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.pos == 0
+            }
+            assert api_exec(db, b"INSERT INTO u VALUES(100, 3, 999);") == ABI_OK
+            assert api_exec(db, b"DELETE FROM u WHERE id = 2;") == ABI_OK
+            assert api_exec(db, b"UPDATE u SET v = 777 WHERE id = 25;") == ABI_OK
+            let (rows0, h0_end) = drain_hash_rows(st0, 2, 2u64, h0)?
+            assert rows0 > 2u64
+            assert call_child(st0, .Finish) == ABI_OK
+            assert api_exec(db, b"ROLLBACK;") == ABI_OK
+            if fast { saved[1] = (rows0, h0_end) } else { assert rows0 == saved[1].0 && h0_end == saved[1].1 }
+
+            // B. Mid-batch sibling PK lookup invalidates rb_gate without mutating.
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let stb = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
+            assert abi_bind_int64(stb, 1, 3) == ABI_OK
+            let hb = step_expected_ids(stb, 1, 3, FNV_OFFSET)?
+            if fast {
+                let rb = range_buffer_snapshot(stb)?
+                assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
+            }
+            let pk = api_prepare(db, b"SELECT v FROM u WHERE id = ?1")?
+            assert abi_bind_int64(pk, 1, 30) == ABI_OK
+            assert call_child(pk, .Step) == ABI_ROW
+            assert api_int(pk, 0)? == 300
+            assert call_child(pk, .Finish) == ABI_OK
+            let (rowsb, hb_end) = drain_hash_rows(stb, 2, 2u64, hb)?
+            assert rowsb == 40u64
+            assert call_child(stb, .Finish) == ABI_OK
+            assert api_exec(db, b"ROLLBACK;") == ABI_OK
+            if fast { saved[2] = (rowsb, hb_end) } else { assert rowsb == saved[2].0 && hb_end == saved[2].1 }
+
+            // C. Mid-batch reset and re-bind to k = 5.
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let stc = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
+            assert abi_bind_int64(stc, 1, 3) == ABI_OK
+            assert call_child(stc, .Step) == ABI_ROW
+            assert call_child(stc, .Step) == ABI_ROW
+            if fast {
+                let rb = range_buffer_snapshot(stc)?
+                assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
+            }
+            assert call_child(stc, .Reset) == ABI_OK
+            assert abi_bind_int64(stc, 1, 5) == ABI_OK
+            let (rowsc, hc) = drain_hash_rows(stc, 2, 0u64, FNV_OFFSET)?
+            assert rowsc == 10u64
+            assert call_child(stc, .Finish) == ABI_OK
+            assert api_exec(db, b"ROLLBACK;") == ABI_OK
+            if fast { saved[3] = (rowsc, hc) } else { assert rowsc == saved[3].0 && hc == saved[3].1 }
+
+            // D. Mixed step_child_live into IndexInt2 then drain_child protocol.
+            assert api_exec(db, b"BEGIN;") == ABI_OK
+            let drain_st = api_prepare(db, b"SELECT id, v FROM u WHERE k = ?1")?
+            assert abi_bind_int64(drain_st, 1, 3) == ABI_OK
+            let hd = 0xcbf2_9ce4_8422_2325u64
+            let rowsd = 0u64
+            assert provide { FixedClockLayer } { step_child_live(drain_st) } == ABI_ROW
+            hd = w8_hash_row(drain_st, 2, hd)?
+            rowsd += 1
+            assert provide { FixedClockLayer } { step_child_live(drain_st) } == ABI_ROW
+            hd = w8_hash_row(drain_st, 2, hd)?
+            rowsd += 1
+            if fast {
+                let rb = range_buffer_snapshot(drain_st)?
+                assert rb.kind is .IndexInt2 && rb.len > 0 && rb.len.to_u64() <= RANGE_BUF_CAP && rb.has_keys
+            }
+            let tags: Vec<u8> = Vec.filled(129u64 * 2u64, 0u8)
+            let vals: Vec<u64> = Vec.filled(129u64 * 2u64, 0u64)
+            let bytes: Vec<u8> = Vec.filled(4097u64, 0x5au8)
+            let empty: [u8; 0] = []
+            let out_rows = 0u32
+            let out_bytes = 0u32
+            let out_status = 0i32
+            let pend_adv = 0u32
+            let arm_step = 2u64
+            let has_bytes = false
+            let saw_drain = 0u64
+            loop {
+                if arm_step < 2u64 {
+                    if pend_adv > 0u32 {
+                        assert drain_child(drain_st, 2, 0, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+                        pend_adv = 0
+                    }
+                    let rc = provide { FixedClockLayer } { step_child_live(drain_st) }
+                    if rc == ABI_DONE { break }
+                    assert rc == ABI_ROW
+                    hd = w8_hash_row(drain_st, 2, hd)?
+                    rowsd += 1
+                    arm_step += 1
+                    continue
+                }
+                let rc = if has_bytes {
+                    drain_child(drain_st, 2, 64, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut bytes.slice_mut(0, 4096u64), mut out_rows, mut out_bytes, mut out_status)
+                } else {
+                    drain_child(drain_st, 2, 64, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status)
+                }
+                assert rc == ABI_OK
+                pend_adv = 0
+                if out_status == DRAIN_NEED_BYTES && !has_bytes {
+                    has_bytes = true
+                    continue
+                }
+                if out_rows == 0u32 {
+                    arm_step = 1
+                    continue
+                }
+                if has_bytes { assert bytes[4096u64] == 0x5au8 }
+                saw_drain += out_rows.to_u64()
+                let is_b1 = out_status == DRAIN_RANGE_B1 || out_status == DRAIN_RANGE_B1_STEP_NEXT
+                let rb_base = if is_b1 { 1u32 } else { 0u32 }
+                let is_rng = out_status >= DRAIN_RANGE_ROWS
+                for r in 0..out_rows.to_u64() {
+                    let base = r * 2u64
+                    for c in 0..2u64 {
+                        let tag = tags[base + c].to_u32()
+                        let raw = vals[base + c]
+                        assert tag == ABI_INTEGER
+                        hd = w9_mix(hd, tag.to_i64())
+                        hd = w9_mix(hd, raw.to_i64())
+                    }
+                    rowsd += 1
+                }
+                if is_rng && out_rows > rb_base { pend_adv = out_rows - rb_base }
+                if out_status == DRAIN_ROWS_STEP_NEXT || out_status == DRAIN_RANGE_ROWS_STEP_NEXT || out_status == DRAIN_RANGE_B1_STEP_NEXT {
+                    arm_step = 1
+                }
+            }
+            if pend_adv > 0u32 {
+                assert drain_child(drain_st, 2, 0, pend_adv, mut tags.view_of_mut(), mut vals.view_of_mut(), mut empty, mut out_rows, mut out_bytes, mut out_status) == ABI_OK
+            }
+            assert rowsd == 40u64
+            assert call_child(drain_st, .Finish) == ABI_OK
+            assert api_exec(db, b"ROLLBACK;") == ABI_OK
+            if fast {
+                assert saw_drain > 0u64
+                saved[4] = (rowsd, hd)
+            } else {
+                assert rowsd == saved[4].0 && hd == saved[4].1
+            }
+            assert close_handle(db) == ABI_OK
+
+            // E. 4096-byte 200-row scan: step -> drain_child lock-free, then drain_index_batch -> step rb_vals growth.
+            let path4 = if fast { "/w8_idx2_4k_fast.db" } else { "/w8_idx2_4k_slow.db" }
+            let db4 = w9_open_wal(path4, 4096, fast)?
+            assert api_exec(db4, b"BEGIN;") == ABI_OK
+            if fast {
+                assert api_exec(db4, b"SELECT SUM(v) FROM u4;") == ABI_OK
+                let s5 = api_prepare(db4, b"SELECT id, v FROM u4 WHERE k = ?1")?
+                assert abi_bind_int64(s5, 1, 3) == ABI_OK
+                // Baseline: pager requests for 2 steps only. claim_db/put_db bumps db_gate
+                // and invalidates rb_gate, so never interleave it inside a lock-free run.
+                let req_a0 = rs_seek_state(db4)?.0
+                assert call_child(s5, .Step) == ABI_ROW
+                assert api_int(s5, 0)? == 1 && api_int(s5, 1)? == 10
+                assert call_child(s5, .Step) == ABI_ROW
+                assert api_int(s5, 0)? == 2 && api_int(s5, 1)? == 20
+                let rb5a = range_buffer_snapshot(s5)?
+                assert rb5a.kind is .IndexInt2 && rb5a.len.to_u64() == RANGE_BUF_CAP && rb5a.pos == 0u32
+                assert call_child(s5, .Reset) == ABI_OK
+                let req_a1 = rs_seek_state(db4)?.0
+                let delta_step2 = req_a1 - req_a0
+
+                let req0 = rs_seek_state(db4)?.0
+                assert abi_bind_int64(s5, 1, 3) == ABI_OK
+                assert call_child(s5, .Step) == ABI_ROW
+                assert api_int(s5, 0)? == 1 && api_int(s5, 1)? == 10
+                assert call_child(s5, .Step) == ABI_ROW
+                assert api_int(s5, 0)? == 2 && api_int(s5, 1)? == 20
+                let rb5 = range_buffer_snapshot(s5)?
+                assert rb5.kind is .IndexInt2 && rb5.len.to_u64() == RANGE_BUF_CAP && rb5.pos == 0u32
+                let tags5: Vec<u8> = Vec.filled(16u64, 0u8)
+                let vals5: Vec<u64> = Vec.filled(16u64, 0u64)
+                let empty5: [u8; 0] = []
+                let or5 = 0u32
+                let ob5 = 0u32
+                let os5 = 0i32
+                let drain_steps: [(u32, u64, bool); 3] = [(0, 3, false), (5, 8, true), (0, 8, false)]
+                for (adv, base_id, check_pos) in drain_steps {
+                    let drc = drain_child(
+                        s5, 2, 5, adv, mut tags5.view_of_mut(), mut vals5.view_of_mut(),
+                        mut empty5, mut or5, mut ob5, mut os5,
+                    )
+                    assert drc == ABI_OK && or5 == 5u32 && ob5 == 0u32
+                    for r in 0u64..5u64 {
+                        let i = r * 2u64
+                        assert tags5[i] == ABI_INTEGER.to_u8() && tags5[i + 1u64] == ABI_INTEGER.to_u8()
+                        assert vals5[i] == base_id + r && vals5[i + 1u64] == (base_id + r) * 10u64
+                    }
+                    if check_pos {
+                        let rb5b = range_buffer_snapshot(s5)?
+                        assert rb5b.kind is .IndexInt2 && rb5b.pos == 5u32
+                    }
+                }
+                assert call_child(s5, .Reset) == ABI_OK
+                let req1 = rs_seek_state(db4)?.0
+                assert req1 - req0 == delta_step2
+                assert call_child(s5, .Finish) == ABI_OK
+
+                // drain_index_batch fills rb_vals to 129 over rows 130..200, then reset + step 2 grows it to 256.
+                let xst = api_prepare(db4, b"SELECT id, v FROM u4 WHERE k = ?1")?
+                assert abi_bind_int64(xst, 1, 3) == ABI_OK
+                assert call_child(xst, .Step) == ABI_ROW
+                assert api_int(xst, 0)? == 1 && api_int(xst, 1)? == 10
+                let tagsx: Vec<u8> = Vec.filled(RANGE_BUF_CAP * 2u64, 0u8)
+                let valsx: Vec<u64> = Vec.filled(RANGE_BUF_CAP * 2u64, 0u64)
+                let emptyx: [u8; 0] = []
+                let orx = 0u32
+                let obx = 0u32
+                let osx = 0i32
+                assert drain_child(xst, 2, 128, 0, mut tagsx.view_of_mut(), mut valsx.view_of_mut(), mut emptyx, mut orx, mut obx, mut osx) == ABI_OK
+                assert orx == 128u32 && obx == 0u32
+                assert tagsx[0] == ABI_INTEGER.to_u8() && tagsx[1] == ABI_INTEGER.to_u8()
+                assert valsx[0] == 2u64 && valsx[1] == 20u64
+                assert valsx[127u64 * 2u64] == 129u64 && valsx[127u64 * 2u64 + 1u64] == 1290u64
+                let rbx0 = range_buffer_snapshot(xst)?
+                assert rbx0.kind is .Index && rbx0.vals_len == 129u64
+                assert drain_child(xst, 2, 129, 128, mut tagsx.view_of_mut(), mut valsx.view_of_mut(), mut emptyx, mut orx, mut obx, mut osx) == ABI_OK
+                assert orx == 71u32 && obx == 0u32
+                assert tagsx[0] == ABI_INTEGER.to_u8() && tagsx[1] == ABI_INTEGER.to_u8()
+                assert valsx[0] == 130u64 && valsx[1] == 1300u64
+                assert valsx[70u64 * 2u64] == 200u64 && valsx[70u64 * 2u64 + 1u64] == 2000u64
+                assert range_buffer_snapshot(xst)?.vals_len == 129u64
+                assert call_child(xst, .Reset) == ABI_OK
+                assert range_buffer_snapshot(xst)?.vals_len == 129u64
+                let h5 = 0xcbf2_9ce4_8422_2325u64
+                let n5 = 0u64
+                loop {
+                    let rc = call_child(xst, .Step)
+                    if rc == ABI_DONE { break }
+                    assert rc == ABI_ROW
+                    if n5 == 1u64 {
+                        let rb = range_buffer_snapshot(xst)?
+                        assert rb.kind is .IndexInt2 && rb.len > 0u32 && rb.vals_len >= 256u64
+                    }
+                    h5 = w8_hash_row(xst, 2, h5)?
+                    n5 += 1
+                }
+                assert n5 == 200u64
+                assert call_child(xst, .Finish) == ABI_OK
+                saved[5] = (n5, h5)
+            } else {
+                let (n5s, h5s) = w8_digest_sql(db4, b"SELECT id, v FROM u4 WHERE k = ?1", .Some(3), 2)?
+                assert n5s == 200u64 && saved[5].0 == n5s && saved[5].1 == h5s
+            }
+            assert api_exec(db4, b"ROLLBACK;") == ABI_OK
+            assert close_handle(db4) == ABI_OK
+        }
+    }
+}
+
+priv fn w8_patch_real4k(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let page_size = 4096u64
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+    let pages = bytes.len() / page_size
+    let patched = 0u64
+    let pgno = 2u64
+    while pgno <= pages {
+        let base = (pgno - 1u64) * page_size
+        if bytes[base] == 0x0du8 {
+            let count = be16(bytes.view_of(), base + 3u64)?.to_u64()
+            let c = 0u64
+            while c < count {
+                let ptr = be16(bytes.view_of(), base + 8u64 + c * 2u64)?.to_u64()
+                let cell = base + ptr
+                let (plen, after_plen) = varint(bytes.view_of(), cell)?
+                let (rowid, payload) = varint(bytes.view_of(), after_plen)?
+                let pend = payload + plen
+                if pend > base + page_size || pend > bytes.len() { fail Error.Corrupt }
+                let (hdr_len, first) = varint(bytes.view_of(), payload)?
+                let body_start = payload + hdr_len
+                if body_start > pend { fail Error.Corrupt }
+                let at = first
+                let body_off = body_start
+                while at < body_start {
+                    let (st, next) = varint(bytes.view_of(), at)?
+                    let w = serial_len(st)?
+                    if st == 7u64 {
+                        if next != at + 1u64 || body_off + 8u64 > pend { fail Error.Corrupt }
+                        bytes[at] = 6u8
+                        std.bytes.store_u64_be_slice(mut bytes.view_of_mut(), body_off, rowid)
+                        patched += 1u64
+                    }
+                    body_off += w
+                    at = next
+                }
+                c += 1u64
+            }
+        }
+        pgno += 1u64
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch { _ => fail Error.Io }
+    patched
+}
+
+priv fn w8_build_4k_300(
+    path: str, fast: bool,
+) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let db = w9_open_wal(path, 4096, fast)?
+    assert api_exec(db, b"CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, s INT, v INT, r REAL, pad TEXT); CREATE INDEX ix_k ON t(k); CREATE INDEX ix_ks_desc ON t(k, s DESC);") == ABI_OK
+    assert api_exec(db, b"BEGIN;") == ABI_OK
+    let ins = api_prepare(db, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?
+    for i in 1i64..301i64 {
+        insert_indexed_row(ins, i, 3, i, .Int(i * 10), .Int(i), b"short")
+    }
+    assert call_child(ins, .Finish) == ABI_OK
+    assert api_exec(db, b"COMMIT;") == ABI_OK
+    assert api_exec(db, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+    assert close_handle(db) == ABI_OK
+    let _ = try std.sys.Fs.remove("$path-wal")
+    let _ = try std.sys.Fs.remove("$path-shm")
+    let patched = w8_patch_real4k(path)?
+    assert patched > 0
+    patched
+}
+
+test "IndexInt2 4096-byte refill, composite binds, REAL affinity, and TEXT bail match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        assert w8_build_4k_300("/w8_4k_fast.db", true)? == 300u64
+        assert w8_build_4k_300("/w8_4k_slow.db", false)? == 300u64
+        let fdb = w9_open_wal("/w8_4k_fast.db", 4096, true)?
+        let sdb = w9_open_wal("/w8_4k_slow.db", 4096, false)?
+        assert api_exec(fdb, b"BEGIN;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(v) FROM t;") == ABI_OK
+        assert api_exec(sdb, b"BEGIN;") == ABI_OK
+
+        let (base_n, base_h) = w8_digest_sql(sdb, b"SELECT id, v FROM t WHERE k = 3", .None, 2)?
+        assert base_n == 300u64
+
+        // RW writer handle: step 2 rows enters IndexInt2 with full buffer and keys retained.
+        let wq = api_prepare(fdb, b"SELECT id, v FROM t WHERE k = 3")?
+        assert call_child(wq, .Step) == ABI_ROW
+        assert api_int(wq, 0)? == 1 && api_int(wq, 1)? == 10
+        assert call_child(wq, .Step) == ABI_ROW
+        assert api_int(wq, 0)? == 2 && api_int(wq, 1)? == 20
+        let wrb = range_buffer_snapshot(wq)?
+        assert wrb.kind is .IndexInt2 && wrb.len.to_u64() == RANGE_BUF_CAP && wrb.has_keys
+        assert call_child(wq, .Reset) == ABI_OK
+        assert call_child(wq, .Finish) == ABI_OK
+
+        // Integral stored in a REAL-affinity column reports ABI_FLOAT and matches fast_paths=0.
+        let rq_f = api_prepare(fdb, b"SELECT id, r FROM t WHERE k = 3")?
+        assert call_child(rq_f, .Step) == ABI_ROW
+        assert w9_col_type(rq_f, 1)? == ABI_FLOAT
+        assert w8_col_f64(rq_f, 1)? == 1.0
+        assert call_child(rq_f, .Step) == ABI_ROW
+        assert w9_col_type(rq_f, 1)? == ABI_FLOAT
+        assert w8_col_f64(rq_f, 1)? == 2.0
+        assert !w8_try_resume(fdb, rq_f)
+        assert call_child(rq_f, .Finish) == ABI_OK
+        let rq_s = api_prepare(sdb, b"SELECT id, r FROM t WHERE k = 3")?
+        assert call_child(rq_s, .Step) == ABI_ROW
+        assert w9_col_type(rq_s, 1)? == ABI_FLOAT
+        assert call_child(rq_s, .Finish) == ABI_OK
+        let (rn_f, rh_f) = w8_digest_sql(fdb, b"SELECT id, r FROM t WHERE k = 3", .None, 2)?
+        let (rn_s, rh_s) = w8_digest_sql(sdb, b"SELECT id, r FROM t WHERE k = 3", .None, 2)?
+        assert rn_f == 300u64 && rn_s == 300u64 && rh_f == rh_s
+
+        // TEXT projection bails out of IndexInt2 resume and matches fast_paths=0.
+        let pq = api_prepare(fdb, b"SELECT id, pad FROM t WHERE k = 3")?
+        let hpad0 = step_expected_ids(pq, 1, 3, FNV_OFFSET)?
+        assert !w8_try_resume(fdb, pq)
+        let (npad, hpad) = drain_hash_rows(pq, 2, 2u64, hpad0)?
+        assert npad == 300u64
+        assert call_child(pq, .Finish) == ABI_OK
+        let (pn_s, ph_s) = w8_digest_sql(sdb, b"SELECT id, pad FROM t WHERE k = 3", .None, 2)?
+        assert npad == pn_s && hpad == ph_s
+
+        // Parameterized composite index reaches resume_index_int2 and matches fast_paths=0.
+        let cq_f = api_prepare(fdb, b"SELECT id, s FROM t WHERE k = ?1 AND s BETWEEN ?2 AND ?3")?
+        assert abi_bind_int64(cq_f, 1, 3) == ABI_OK
+        assert abi_bind_int64(cq_f, 2, 10) == ABI_OK
+        assert abi_bind_int64(cq_f, 3, 200) == ABI_OK
+        let hc_f = 0xcbf2_9ce4_8422_2325u64
+        let nc_f = 0u64
+        assert call_child(cq_f, .Step) == ABI_ROW
+        hc_f = w8_hash_row(cq_f, 2, hc_f)?
+        nc_f += 1
+        assert call_child(cq_f, .Step) == ABI_ROW
+        let crb = range_buffer_snapshot(cq_f)?
+        assert crb.kind is .IndexInt2 && crb.len > 0u32 && crb.len.to_u64() <= RANGE_BUF_CAP
+        hc_f = w8_hash_row(cq_f, 2, hc_f)?
+        nc_f += 1
+        let (nc_f, hc_f) = drain_hash_rows(cq_f, 2, nc_f, hc_f)?
+        assert nc_f == 191u64
+        assert call_child(cq_f, .Finish) == ABI_OK
+        let cq_s = api_prepare(sdb, b"SELECT id, s FROM t WHERE k = ?1 AND s BETWEEN ?2 AND ?3")?
+        assert abi_bind_int64(cq_s, 1, 3) == ABI_OK
+        assert abi_bind_int64(cq_s, 2, 10) == ABI_OK
+        assert abi_bind_int64(cq_s, 3, 200) == ABI_OK
+        let (nc_s, hc_s) = drain_hash_rows(cq_s, 2, 0u64, FNV_OFFSET)?
+        assert nc_s == 191u64 && nc_s == nc_f && hc_s == hc_f
+        assert call_child(cq_s, .Finish) == ABI_OK
+
+        assert api_exec(fdb, b"COMMIT;") == ABI_OK
+        assert api_exec(sdb, b"COMMIT;") == ABI_OK
+        assert close_handle(fdb) == ABI_OK
+        assert close_handle(sdb) == ABI_OK
+
+        // RO reader handle: full 128-row refill and complete 300-row consumption to DONE.
+        let ro = 0u64
+        let ro_rc = match (try abi_open("/w8_4k_fast.db", ABI_READER)) {
+            .Ok(c) => publish_db(move c, mut ro),
+            .Err(e) => abi_code(e),
+        }
+        assert ro_rc == ABI_OK && ro != 0
+        assert api_exec(ro, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        assert api_exec(ro, b"SELECT SUM(v) FROM t;") == ABI_OK
+        let rq_ro = api_prepare(ro, b"SELECT id, v FROM t WHERE k = 3")?
+        let hr = 0xcbf2_9ce4_8422_2325u64
+        let nr = 0u64
+        assert call_child(rq_ro, .Step) == ABI_ROW
+        assert api_int(rq_ro, 0)? == 1 && api_int(rq_ro, 1)? == 10
+        hr = w8_hash_row(rq_ro, 2, hr)?
+        nr += 1
+        assert call_child(rq_ro, .Step) == ABI_ROW
+        assert api_int(rq_ro, 0)? == 2 && api_int(rq_ro, 1)? == 20
+        let rrb = range_buffer_snapshot(rq_ro)?
+        assert rrb.kind is .IndexInt2 && rrb.len.to_u64() == RANGE_BUF_CAP && !rrb.has_keys
+        hr = w8_hash_row(rq_ro, 2, hr)?
+        nr += 1
+        let (nr, hr) = drain_hash_rows(rq_ro, 2, nr, hr)?
+        assert nr == 300u64 && nr == base_n && hr == base_h
+        assert call_child(rq_ro, .Finish) == ABI_OK
+        assert api_exec(ro, b"COMMIT;") == ABI_OK
+        assert close_handle(ro) == ABI_OK
+    }
+}
+
+priv fn w8_rs_read_once(st: u64) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let rc: i32 = call_child(st, .Step)
+    let k = 0u32
+    let v = 0i64
+    if rc == ABI_ROW {
+        k = w9_col_type(st, 0)?
+        v = if k == ABI_FLOAT {
+            w8_col_f64(st, 0)?.to_bits().to_i64()
+        } else if k == ABI_TEXT || k == ABI_BLOB {
+            w8_col_text_hash(st, 0, 0xcbf2_9ce4_8422_2325u64)?.to_i64()
+        } else if k == ABI_NULL {
+            0i64
+        } else {
+            api_int(st, 0)?
+        }
+        assert call_child(st, .Step) == ABI_DONE
+    }
+    let fin = call_child(st, .Finish)
+    assert fin == ABI_OK || (rc != ABI_ROW && fin == rc)
+    (rc, k, v)
+}
+
+priv fn eval_range_sum(
+    db: u64, sql: str, binds: [Binding],
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = rs_prepare(db, sql)?
+    for i in 0u64..binds.len() { bind_value(st, (i + 1u64).to_u32(), binds[i]) }
+    w8_rs_read_once(st)?
+}
+
+priv fn match_range_sum(
+    fdb: u64, sdb: u64, sql: str, binds: [Binding],
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let (rc_f, kf, vf) = eval_range_sum(fdb, sql, binds)?
+    let (rc_s, ks, vs) = eval_range_sum(sdb, sql, binds)?
+    std.test.assert_msg(rc_f == rc_s, "range sum rc for $sql: got $rc_f, want $rc_s")
+    if rc_f == ABI_ROW {
+        std.test.assert_msg(kf == ks && vf == vs,
+            "range sum val for $sql: got ($kf, $vf), want ($ks, $vs)")
+    }
+    (rc_f, kf, vf)
+}
+
+priv fn w8_rs_eval_sql(
+    db: u64, sql: str,
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    eval_range_sum(db, sql, [])?
+}
+
+priv fn w8_rs_eval_i64(
+    db: u64, sql: str, lo: i64, hi: i64,
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    eval_range_sum(db, sql, [.Int(lo), .Int(hi)])?
+}
+
+priv fn w8_rs_match_sql(
+    fdb: u64, sdb: u64, sql: str,
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    match_range_sum(fdb, sdb, sql, [])?
+}
+
+priv fn w8_rs_match_i64(
+    fdb: u64, sdb: u64, sql: str, lo: i64, hi: i64,
+) -> (i32, u32, i64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    match_range_sum(fdb, sdb, sql, [.Int(lo), .Int(hi)])?
+}
+
+priv fn w8_rs_plan_on(st: u64) -> bool fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let on = child.data[0].stmt.plan.range_sum.root != 0
+    put_child(move child)
+    on
+}
+
+priv fn w8_rs_plan_root(
+    db: u64, sql: str, binds: bool,
+) -> bool needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = rs_prepare(db, sql)?
+    if binds {
+        assert abi_bind_int64(st, 1, 1) == ABI_OK && abi_bind_int64(st, 2, 500) == ABI_OK
+    }
+    let r = try w8_rs_plan_on(st)
+    assert call_child(st, .Finish) == ABI_OK
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn w8_rs_single_row(st: u64) -> bool fails { Error } {
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let single = child.data[0].stmt.state is .SingleRow
+    put_child(move child)
+    single
+}
+
+@derive(Copy)
+priv enum StepExpect { PlanSingleRow, SingleRow, PlanBail, Bail }
+
+priv fn assert_range_sum_step(
+    db: u64, sql: [u8], binds: [Binding], expect: StepExpect, kind: u32, want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = api_prepare(db, sql)?
+    for i in 0u64..binds.len() { bind_value(st, (i + 1u64).to_u32(), binds[i]) }
+    if expect is .PlanSingleRow || expect is .PlanBail {
+        let on = w8_rs_plan_on(st)?
+        std.test.assert_msg(on, "range_sum plan_on: got $on, want true")
+    }
+    let rc = call_child(st, .Step)
+    std.test.assert_msg(rc == ABI_ROW, "range_sum step: got $rc, want $ABI_ROW")
+    let want_single = expect is .PlanSingleRow || expect is .SingleRow
+    let got_single = w8_rs_single_row(st)?
+    std.test.assert_msg(got_single == want_single, "single_row: got $got_single, want $want_single")
+    let got_kind = w9_col_type(st, 0)?
+    std.test.assert_msg(got_kind == kind, "range_sum kind: got $got_kind, want $kind")
+    if kind != ABI_NULL {
+        let got_val = api_int(st, 0)?
+        std.test.assert_msg(got_val == want, "range_sum val: got $got_val, want $want")
+    }
+    let rcd = call_child(st, .Step)
+    let rcf = call_child(st, .Finish)
+    std.test.assert_msg(rcd == ABI_DONE && rcf == ABI_OK,
+        "range_sum close: got ($rcd, $rcf), want ($ABI_DONE, $ABI_OK)")
+}
+
+priv fn w8_rs_check_resident_sum(
+    fdb: u64, sdb: u64, sql: str, want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert_range_sum_step(fdb, sql, [], .PlanSingleRow, ABI_INTEGER, want)?
+    let (rcs, ks, vs) = w8_rs_eval_sql(sdb, sql)?
+    std.test.assert_msg(rcs == ABI_ROW && ks == ABI_INTEGER && vs == want,
+        "slow sum for $sql: got ($rcs, $ks, $vs), want ($ABI_ROW, $ABI_INTEGER, $want)")
+}
+
+priv fn w8_rs_check_bail_i64(
+    db: u64, sql: [u8], want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert_range_sum_step(db, sql, [], .PlanBail, ABI_INTEGER, want)?
+}
+
+priv fn w8_rs_check_single_bound(
+    fdb: u64, sql: [u8], lo: i64, hi: i64, kind: u32, want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert_range_sum_step(fdb, sql, [.Int(lo), .Int(hi)], .SingleRow, kind, want)?
+}
+
+priv fn w8_rs_range_root(db: u64, sql: str) -> u32 needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let st = rs_prepare(db, sql)?
+    let child = match claim_child(st) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    let root = child.data[0].stmt.plan.range_sum.root
+    put_child(move child)
+    assert call_child(st, .Finish) == ABI_OK
+    root
+}
+
+priv fn w8_rs_single_i64(
+    db: u64, sql: str, want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert_range_sum_step(db, sql, [], .PlanSingleRow, ABI_INTEGER, want)?
+}
+
+priv fn w8_rs_single_bound_i64(
+    db: u64, sql: str, lo: i64, hi: i64, want: i64,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    assert_range_sum_step(db, sql, [.Int(lo), .Int(hi)], .PlanSingleRow, ABI_INTEGER, want)?
+}
+
+test "FastRangeSum resident SUM/COUNT over rowid ranges matches fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        // Seed a 512-byte-page WAL database with varied records, gaps, overflow,
+        // mixed v types, NULL runs, tiny records, and an ALTER TABLE default column.
+        let seed = w9_open_wal("/w8_rs.db", 512, true)?
+        assert api_exec(seed, b"PRAGMA wal_autocheckpoint=0;") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, r REAL, s TEXT); CREATE TABLE e(id INTEGER PRIMARY KEY, v INT); CREATE TABLE tiny(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(seed, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(seed, b"INSERT INTO t VALUES(?1, ?2, ?3, ?4)")?
+        let big = Vec.filled(1200u64, 'Z')
+        for i in 1i64..501i64 {
+            if i >= 150 && i <= 155 { continue }
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            if i == 300 { assert abi_bind(ins, 2, .Text(b"abc")) == ABI_OK }
+            else if i == 301 { assert abi_bind(ins, 2, .Real(2.5)) == ABI_OK }
+            else if i == 400 { assert abi_bind_int64(ins, 2, 9223372036854775800i64) == ABI_OK }
+            else if i == 401 { assert abi_bind_int64(ins, 2, 100) == ABI_OK }
+            else if i % 17 == 0 || (i >= 200 && i <= 205) { assert abi_bind(ins, 2, .Null) == ABI_OK }
+            else {
+                let mod_vals: [i64; 11] = [
+                    0, 1, -1, 100, -10000, 100000, 1_000_000_000,
+                    -10_000_000_000, 1_000_000_000_000_000, -100000, 42,
+                ]
+                assert abi_bind_int64(ins, 2, mod_vals[(i % 11).to_u64()]) == ABI_OK
+            }
+            let rf = if i % 2 == 0 { i.to_f64() } else { i.to_f64() + 0.25 }
+            assert abi_bind(ins, 3, .Real(rf)) == ABI_OK
+            if i == 250 { assert abi_bind(ins, 4, .Text(big.view_of())) == ABI_OK }
+            else { assert abi_bind(ins, 4, .Text(b"short")) == ABI_OK }
+            assert call_child(ins, .Step) == ABI_DONE && call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        let tins = api_prepare(seed, b"INSERT INTO tiny VALUES(?1, ?2)")?
+        for i in 1i64..51i64 {
+            let tv = if i == 10 { 0i64 } else if i == 11 { 1i64 } else { i * 3 }
+            assert abi_bind_int64(tins, 1, i) == ABI_OK && abi_bind_int64(tins, 2, tv) == ABI_OK
+            assert call_child(tins, .Step) == ABI_DONE && call_child(tins, .Reset) == ABI_OK
+        }
+        assert call_child(tins, .Finish) == ABI_OK
+        assert api_exec(seed, b"COMMIT;") == ABI_OK
+
+        assert api_exec(seed, b"CREATE TABLE t_add(id INTEGER PRIMARY KEY, a INT); INSERT INTO t_add VALUES(1, 10), (2, 20);") == ABI_OK
+        assert api_exec(seed, b"ALTER TABLE t_add ADD COLUMN b INT DEFAULT 5; INSERT INTO t_add VALUES(3, 30, 7);") == ABI_OK
+        assert api_exec(seed, b"ALTER TABLE t_add ADD COLUMN c INT; INSERT INTO t_add(id, a, b, c) VALUES(4, 40, 8, 12);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t_desc(id INTEGER PRIMARY KEY, v INT, k INT); CREATE INDEX idx_t_desc ON t_desc(id DESC); INSERT INTO t_desc VALUES(1, -1, 10), (2, 1, 20), (3, 9223372036854775807, 30);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t_kidx(id INTEGER PRIMARY KEY, v INT, k INT); CREATE INDEX idx_t_k ON t_kidx(k); INSERT INTO t_kidx VALUES(1, 5, 1), (2, 6, 2);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t_bigid(id INTEGER PRIMARY KEY, v INT); INSERT INTO t_bigid VALUES(-1000, 3), (10000000, 4), (9223372036854775807, 5);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE noipk(v INT, x INT); INSERT INTO noipk VALUES(10, 1), (20, 2), (30, 3);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE w7(a INT, b INT, c INT, d INT, e INT, f INT, g INT); INSERT INTO w7 VALUES(1, 2, 3, 4, 5, 6, 7), (2, 3, 4, 5, 6, 7, 8), (3, 4, 5, 6, 7, 8, 9);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE w10(a INT, b INT, c INT, d INT, e INT, f INT, g INT, h INT, i INT, j INT); INSERT INTO w10 VALUES(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), (2, 3, 4, 5, 6, 7, 8, 9, 10, 11), (3, 4, 5, 6, 7, 8, 9, 10, 11, 12);") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t_wor(id INT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO t_wor VALUES(1, 4), (2, 5);") == ABI_OK
+        assert api_exec(seed, b"CREATE VIEW v_t AS SELECT id, v FROM t;") == ABI_OK
+        assert api_exec(seed, b"CREATE TABLE t_gen(id INTEGER PRIMARY KEY, a INT, s INT GENERATED ALWAYS AS (a * 2) STORED, u INT GENERATED ALWAYS AS (a + 1) VIRTUAL); INSERT INTO t_gen(id, a) VALUES(1, 3), (2, 4);") == ABI_OK
+
+        // Separate committed WAL update so WAL frames exist over the main image.
+        assert api_exec(seed, b"BEGIN;") == ABI_OK
+        assert api_exec(seed, b"UPDATE t SET v = COALESCE(v, 0) + 7 WHERE id = 42;") == ABI_OK
+        assert api_exec(seed, b"COMMIT;") == ABI_OK
+        assert close_handle(seed) == ABI_OK
+
+        let fdb = 0u64
+        let frc = match (try abi_open("/w8_rs.db", ABI_WRITER)) {
+            .Ok(c) => publish_db(move c, mut fdb),
+            .Err(e) => abi_code(e),
+        }
+        assert frc == ABI_OK && fdb != 0
+        assert api_exec(fdb, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        let sdb = 0u64
+        let src = match (try abi_open("/w8_rs.db", ABI_WRITER)) {
+            .Ok(c) => publish_db(move c, mut sdb),
+            .Err(e) => abi_code(e),
+        }
+        assert src == ABI_OK && sdb != 0
+        assert api_exec(sdb, b"PRAGMA bsqlite_fast_paths=0; BEGIN;") == ABI_OK
+
+        // Warm fdb's page cache and warm sdb's catalog/cache.
+        assert api_exec(fdb, b"SELECT SUM(v) FROM t;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(v) FROM t;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(v) FROM tiny;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(v) FROM t_bigid;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(v) FROM t_bigid;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(v) FROM noipk;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(g) FROM w7;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(a) FROM w10;") == ABI_OK
+
+        // Eligible shapes install a resident FastRangeSum plan.
+        let on_shapes: [(str, bool); 5] = [
+            ("SELECT SUM(v) FROM t", false),
+            ("SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", true),
+            ("SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", true),
+            ("SELECT SUM(id) FROM t WHERE id BETWEEN ?1 AND ?2", true),
+            ("SELECT SUM(v) FROM t WHERE id >= ?1 AND id <= ?2", true),
+        ]
+        for (sql, binds) in on_shapes { assert w8_rs_plan_root(fdb, sql, binds)? }
+
+        // Ineligible shapes keep range_sum.root == 0.
+        let off_shapes: [(str, bool); 6] = [
+            ("SELECT SUM(v) + 1 FROM t", false),
+            ("SELECT SUM(r) FROM t", false),
+            ("SELECT SUM(DISTINCT v) FROM t", false),
+            ("SELECT SUM(v) FROM t WHERE v > 0", false),
+            ("SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2 LIMIT 0", true),
+            ("SELECT SUM(v) FROM t WHERE id >= ?1 AND id >= ?2", true),
+        ]
+        for (sql, binds) in off_shapes { assert !w8_rs_plan_root(fdb, sql, binds)? }
+
+        // Warmed fdb executes resident_range_sum and lands in .SingleRow.
+        let (rc_ws, _, want_sum_10_120) = w8_rs_eval_i64(sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 10, 120)?
+        assert rc_ws == ABI_ROW
+        let (rc_wc, _, want_cnt_10_120) = w8_rs_eval_i64(sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 10, 120)?
+        assert rc_wc == ABI_ROW
+
+        let restep_cases: [(str, i64); 2] = [
+            ("SELECT SUM(v) FROM t WHERE id BETWEEN 10 AND 120", want_sum_10_120),
+            ("SELECT COUNT(*) FROM t WHERE id BETWEEN 10 AND 120", want_cnt_10_120),
+        ]
+        for (sql, want) in restep_cases {
+            let q = rs_prepare(fdb, sql)?
+            assert w8_rs_plan_on(q)?
+            for pass in 0..2 {
+                if pass == 1 { assert call_child(q, .Reset) == ABI_OK }
+                assert call_child(q, .Step) == ABI_ROW
+                assert w8_rs_single_row(q)? && api_int(q, 0)? == want
+                assert call_child(q, .Step) == ABI_DONE
+            }
+            assert call_child(q, .Finish) == ABI_OK
+        }
+
+        // Reset + re-bind reuse across values and the all-NULL slice.
+        let (rc_w1, _, want_sum_1_5) = w8_rs_eval_i64(sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 5)?
+        assert rc_w1 == ABI_ROW
+        let qreb = api_prepare(fdb, b"SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2")?
+        assert abi_bind_int64(qreb, 1, 10) == ABI_OK && abi_bind_int64(qreb, 2, 120) == ABI_OK
+        assert call_child(qreb, .Step) == ABI_ROW
+        assert w8_rs_single_row(qreb)? && api_int(qreb, 0)? == want_sum_10_120
+        assert call_child(qreb, .Step) == ABI_DONE && call_child(qreb, .Reset) == ABI_OK
+        assert abi_bind_int64(qreb, 1, 1) == ABI_OK && abi_bind_int64(qreb, 2, 5) == ABI_OK
+        assert call_child(qreb, .Step) == ABI_ROW
+        assert api_int(qreb, 0)? == want_sum_1_5
+        assert call_child(qreb, .Step) == ABI_DONE && call_child(qreb, .Reset) == ABI_OK
+        assert abi_bind_int64(qreb, 1, 200) == ABI_OK && abi_bind_int64(qreb, 2, 205) == ABI_OK
+        assert call_child(qreb, .Step) == ABI_ROW
+        assert w9_col_type(qreb, 0)? == ABI_NULL
+        assert call_child(qreb, .Step) == ABI_DONE
+        assert call_child(qreb, .Finish) == ABI_OK
+
+        // SUM(v) across single-leaf, multi-leaf, gaps, WAL frame, overflow, mixed types and overflow arithmetic.
+        let sum_ranges: [(i64, i64); 14] = [
+            (1, 5), (1, 190), (50, 199), (1, 1), (500, 500),
+            (240, 260), (295, 305), (399, 402), (10, 120), (1, 500),
+            (150, 155), (100, 50), (999, 1000), (42, 42),
+        ]
+        for (lo, hi) in sum_ranges {
+            let _ = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", lo, hi)?
+        }
+        let (rc_ov, _, _) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 399, 402)?
+        assert rc_ov != ABI_ROW
+        let (rc42, kw42, vw42) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 42, 42)?
+        assert rc42 == ABI_ROW && kw42 == ABI_INTEGER && vw42 == -99993
+
+        // All-NULL slice: SUM is NULL, COUNT is 6.
+        let (rcn, kn, vn) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 200, 205)?
+        assert rcn == ABI_ROW && kn == ABI_NULL && vn == 0
+        let (rccn, kcn, vcn) = w8_rs_match_i64(fdb, sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 200, 205)?
+        assert rccn == ABI_ROW && kcn == ABI_INTEGER && vcn == 6
+
+        // Empty ranges: SUM is NULL, COUNT is 0.
+        let empty_ranges: [(i64, i64); 3] = [(150, 155), (100, 50), (999, 1000)]
+        for (lo, hi) in empty_ranges {
+            let (rcs, ks, _) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", lo, hi)?
+            assert rcs == ABI_ROW && ks == ABI_NULL
+            let (rcc, kc, vc) = w8_rs_match_i64(fdb, sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", lo, hi)?
+            assert rcc == ABI_ROW && kc == ABI_INTEGER && vc == 0
+        }
+
+        // COUNT(*) multi-leaf, full-table, and unbounded.
+        let (rcc1, kc1, vc1) = w8_rs_match_i64(fdb, sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 200)?
+        assert rcc1 == ABI_ROW && kc1 == ABI_INTEGER && vc1 == 194
+        let (rcc2, kc2, vc2) = w8_rs_match_i64(fdb, sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 500)?
+        assert rcc2 == ABI_ROW && kc2 == ABI_INTEGER && vc2 == 494
+        let (rccu, kcu, vcu) = w8_rs_match_sql(fdb, sdb, "SELECT COUNT(*) FROM t")?
+        assert rccu == ABI_ROW && kcu == ABI_INTEGER && vcu == 494
+
+        // SUM(id) multi-leaf.
+        let (rci, ki, vi) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(id) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 200)?
+        assert rci == ABI_ROW && ki == ABI_INTEGER && vi == 19185
+
+        // NULL bounds make the comparison UNKNOWN, so SUM returns NULL.
+        let null_sql = "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2"
+        let null_pairs: [(Binding, Binding); 3] = [(.Null, .Int(50)), (.Int(1), .Null), (.Null, .Null)]
+        for (b1, b2) in null_pairs {
+            let (rcn_i, kn_i, _) = match_range_sum(fdb, sdb, null_sql, [b1, b2])?
+            assert rcn_i == ABI_ROW && kn_i == ABI_NULL
+        }
+
+        // Non-integer bounds.
+        let (rcrb, krb, _) = match_range_sum(fdb, sdb, null_sql, [.Real(1.5), .Real(10.5)])?
+        assert rcrb == ABI_ROW && krb == ABI_INTEGER
+        let (rctb, ktb, vtb) = match_range_sum(fdb, sdb, null_sql, [.Text(b"1"), .Text(b"10")])?
+        assert rctb == ABI_ROW && ktb == ABI_INTEGER && vtb == 999_990_999_990_142
+
+        // >= / <= bounds and flipped operand order.
+        let (rcge, kge, vge) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE id >= ?1 AND id <= ?2", 10, 120)?
+        assert rcge == ABI_ROW && kge == ABI_INTEGER && vge == want_sum_10_120
+        let (rcfl, kfl, vfl) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t WHERE ?1 <= id AND id <= ?2", 10, 120)?
+        assert rcfl == ABI_ROW && kfl == ABI_INTEGER && vfl == want_sum_10_120
+
+        // Direct resident .SingleRow checks on the warmed fdb: unbounded
+        // COUNT(*), SUM(id), inverted and NULL bounds, >=/<= and flipped order.
+        // row 250 overflows 512B max_local, so count_leaf_local_only bails to NeedFs
+        w8_rs_check_bail_i64(fdb, b"SELECT COUNT(*) FROM t", 494)?
+        w8_rs_single_bound_i64(fdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 200, 194)?
+        let _ = w8_rs_eval_sql(fdb, "SELECT COUNT(*) FROM tiny")?
+        w8_rs_single_i64(fdb, "SELECT COUNT(*) FROM tiny", 50)?
+        w8_rs_check_single_bound(fdb, b"SELECT SUM(id) FROM t WHERE id BETWEEN ?1 AND ?2", 1, 200, ABI_INTEGER, 19185)?
+        w8_rs_check_single_bound(fdb, b"SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 100, 50, ABI_NULL, 0)?
+        for (b1, b2) in null_pairs {
+            assert_range_sum_step(fdb, null_sql, [b1, b2], .SingleRow, ABI_NULL, 0)?
+        }
+        w8_rs_check_single_bound(fdb, b"SELECT SUM(v) FROM t WHERE id >= ?1 AND id <= ?2", 10, 120, ABI_INTEGER, want_sum_10_120)?
+        w8_rs_check_single_bound(fdb, b"SELECT SUM(v) FROM t WHERE ?1 <= id AND id <= ?2", 10, 120, ABI_INTEGER, want_sum_10_120)?
+
+        // Literal bounds and unbounded SUM(v).
+        let _ = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t WHERE id BETWEEN 10 AND 20")?
+        let _ = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t WHERE id >= 490")?
+        let _ = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t WHERE id <= 15")?
+        let _ = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t")?
+
+        // tiny: short records (total < 8) exercise Int1HdrCache when u - body >= 8 and match fast_paths=0.
+        let (rct1, kt1, vt1) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM tiny WHERE id BETWEEN ?1 AND ?2", 1, 50)?
+        assert rct1 == ABI_ROW && kt1 == ABI_INTEGER && vt1 == 3763
+        let (rct2, kt2, vt2) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM tiny WHERE id BETWEEN ?1 AND ?2", 10, 12)?
+        assert rct2 == ABI_ROW && kt2 == ABI_INTEGER && vt2 == 37
+        // Warmed tiny still executes on the resident path even when every record is shorter than 8 bytes.
+        w8_rs_single_i64(fdb, "SELECT SUM(v) FROM tiny WHERE id BETWEEN 1 AND 50", 3763)?
+
+        // t_add: ALTER TABLE ADD COLUMN DEFAULT b is rejected at prepare time by local_col, still yields 17 on both paths.
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(b) FROM t_add WHERE id BETWEEN 1 AND 3", false)?
+        let (rca, ka, va) = w8_rs_match_sql(fdb, sdb, "SELECT SUM(b) FROM t_add WHERE id BETWEEN 1 AND 3")?
+        assert rca == ABI_ROW && ka == ABI_INTEGER && va == 17
+        // ADD COLUMN c (no DEFAULT) plans on; short records 1..3 hit the runtime si >= fcount bailout and still yield 12.
+        let q_addc = api_prepare(fdb, b"SELECT SUM(c) FROM t_add WHERE id BETWEEN 1 AND 4")?
+        assert w8_rs_plan_on(q_addc)?
+        let (rc_ac, k_ac, v_ac) = w8_rs_read_once(q_addc)?
+        let (rc_acs, k_acs, v_acs) = w8_rs_eval_sql(sdb, "SELECT SUM(c) FROM t_add WHERE id BETWEEN 1 AND 4")?
+        assert rc_ac == ABI_ROW && k_ac == ABI_INTEGER && v_ac == 12
+        assert rc_ac == rc_acs && k_ac == k_acs && v_ac == v_acs
+
+        // Empty table e.
+        let (rce, ke, ve) = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM e")?
+        assert rce == ABI_ROW && ke == ABI_NULL && ve == 0
+        let (rcec, kec, vec) = w8_rs_match_sql(fdb, sdb, "SELECT COUNT(*) FROM e")?
+        assert rcec == ABI_ROW && kec == ABI_INTEGER && vec == 0
+
+        // REAL affinity: SUM(r) stays ABI_FLOAT, including a single integral value.
+        let (rcr, kr, _) = w8_rs_match_sql(fdb, sdb, "SELECT SUM(r) FROM t")?
+        assert rcr == ABI_ROW && kr == ABI_FLOAT
+        let (rcr1, kr1, _) = w8_rs_match_sql(fdb, sdb, "SELECT SUM(r) FROM t WHERE id BETWEEN 2 AND 2")?
+        assert rcr1 == ABI_ROW && kr1 == ABI_FLOAT
+
+        // Automatic descending index: planner picks idx_t_desc, so FastRangeSum must not override it.
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN 1 AND 3", false)?
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN ?1 AND ?2", true)?
+        let (rc_didx, _, _) = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN 1 AND 3")?;
+        assert rc_didx != ABI_ROW
+        let _ = w8_rs_match_sql(fdb, sdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN 1 AND 2")?
+        let _ = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN ?1 AND ?2", 1, 3)?
+        let _ = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t_desc WHERE id BETWEEN ?1 AND ?2", 1, 2)?
+        let q_descni = api_prepare(fdb, b"SELECT SUM(v) FROM t_desc NOT INDEXED WHERE id BETWEEN 1 AND 3")?
+        assert w8_rs_plan_on(q_descni)?
+        let (rc_dn, k_dn, v_dn) = w8_rs_read_once(q_descni)?
+        let (rc_ds, k_ds, v_ds) = w8_rs_eval_sql(sdb, "SELECT SUM(v) FROM t_desc NOT INDEXED WHERE id BETWEEN 1 AND 3")?
+        assert rc_dn == ABI_ROW && k_dn == ABI_INTEGER && v_dn == std.i64.MAX
+        assert rc_dn == rc_ds && k_dn == k_ds && v_dn == v_ds
+
+        // Unrelated secondary index keeps FastRangeSum active; unbounded COUNT(*) keeps pick_count_index.
+        assert w8_rs_plan_root(fdb, "SELECT SUM(v) FROM t_kidx WHERE id BETWEEN ?1 AND ?2", true)?
+        assert !w8_rs_plan_root(fdb, "SELECT COUNT(*) FROM t_kidx", false)?
+        let _ = w8_rs_match_i64(fdb, sdb, "SELECT SUM(v) FROM t_kidx WHERE id BETWEEN ?1 AND ?2", 1, 2)?
+
+        // COUNT(*) NULL bounds return INTEGER 0 on both paths.
+        let cnt_null_sql = "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2"
+        for (b1, b2) in null_pairs {
+            let (rcnc, knc, vnc) = match_range_sum(fdb, sdb, cnt_null_sql, [b1, b2])?
+            assert rcnc == ABI_ROW && knc == ABI_INTEGER && vnc == 0
+        }
+
+        // Mixed (NULL, text) and (text, NULL) bounds validate both slots and bail to the full path.
+        let mixed_pairs: [(Binding, Binding); 2] = [(.Null, .Text(b"abc")), (.Text(b"abc"), .Null)]
+        for (b1, b2) in mixed_pairs {
+            let qmf = api_prepare(fdb, b"SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2")?
+            let qms = api_prepare(sdb, b"SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2")?
+            assert abi_bind(qmf, 1, b1) == ABI_OK && abi_bind(qmf, 2, b2) == ABI_OK
+            assert abi_bind(qms, 1, b1) == ABI_OK && abi_bind(qms, 2, b2) == ABI_OK
+            assert call_child(qmf, .Step) == ABI_ROW
+            assert !w8_rs_single_row(qmf)?
+            assert w9_col_type(qmf, 0)? == ABI_NULL
+            assert call_child(qmf, .Step) == ABI_DONE && call_child(qmf, .Finish) == ABI_OK
+            assert call_child(qms, .Step) == ABI_ROW
+            assert w9_col_type(qms, 0)? == ABI_NULL
+            assert call_child(qms, .Step) == ABI_DONE && call_child(qms, .Finish) == ABI_OK
+        }
+
+        // t_bigid: negative and >= 4-byte varint rowids, i64 bounds, and SUM(id) overflow.
+        let qbig = api_prepare(fdb, b"SELECT SUM(v) FROM t_bigid WHERE id BETWEEN ?1 AND ?2")?
+        let big_ranges: [(i64, i64); 4] = [
+            (-1000, 10000000), (std.i64.MIN, std.i64.MAX), (std.i64.MAX, std.i64.MAX), (std.i64.MIN, std.i64.MIN),
+        ]
+        for (lo, hi) in big_ranges {
+            let (rc_bs, k_bs, v_bs) = w8_rs_eval_i64(sdb, "SELECT SUM(v) FROM t_bigid WHERE id BETWEEN ?1 AND ?2", lo, hi)?
+            assert abi_bind_int64(qbig, 1, lo) == ABI_OK && abi_bind_int64(qbig, 2, hi) == ABI_OK
+            assert call_child(qbig, .Step) == ABI_ROW
+            assert w8_rs_single_row(qbig)?
+            assert w9_col_type(qbig, 0)? == k_bs
+            if k_bs != ABI_NULL { assert api_int(qbig, 0)? == v_bs }
+            assert call_child(qbig, .Step) == ABI_DONE && call_child(qbig, .Reset) == ABI_OK
+        }
+        assert call_child(qbig, .Finish) == ABI_OK
+        let (rc_bidov, _, _) = w8_rs_match_i64(fdb, sdb, "SELECT SUM(id) FROM t_bigid WHERE id BETWEEN ?1 AND ?2", 10000000, std.i64.MAX)?
+        assert rc_bidov != ABI_ROW
+
+        // COUNT(*) stays resident on a local-only slice but bails when row 250 spills to overflow pages.
+        assert_range_sum_step(fdb, cnt_null_sql, [.Int(10), .Int(120)], .SingleRow,
+            ABI_INTEGER, want_cnt_10_120)?
+        assert_range_sum_step(fdb, cnt_null_sql, [.Int(240), .Int(260)], .PlanBail, ABI_INTEGER, 21)?
+        let (rccov, kcov, vcov) = w8_rs_match_i64(fdb, sdb, "SELECT COUNT(*) FROM t WHERE id BETWEEN ?1 AND ?2", 240, 260)?
+        assert rccov == ABI_ROW && kcov == ABI_INTEGER && vcov == 21
+
+        // slot == 0, hdr_len == 8 (7 cols), and hdr_len > 8 (10 cols).
+        w8_rs_check_resident_sum(fdb, sdb, "SELECT SUM(v) FROM noipk", 60)?
+        w8_rs_check_resident_sum(fdb, sdb, "SELECT SUM(g) FROM w7", 24)?
+        w8_rs_check_resident_sum(fdb, sdb, "SELECT SUM(a) FROM w10", 6)?
+        w8_rs_check_resident_sum(fdb, sdb, "SELECT SUM(g) FROM w10", 24)?
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(i) FROM w10", false)?
+
+        // Ineligible shapes: WITHOUT ROWID, a view, and generated columns.
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(v) FROM t_wor", false)?
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(v) FROM v_t", false)?
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(s) FROM t_gen", false)?
+        assert !w8_rs_plan_root(fdb, "SELECT SUM(u) FROM t_gen", false)?
+
+        // Mid-row Reset and Finish directly from .SingleRow release reader activity cleanly.
+        let qalias = api_prepare(fdb, b"SELECT SUM(v) AS sv FROM t WHERE id BETWEEN 10 AND 120")?
+        assert w8_rs_plan_on(qalias)?
+        assert call_child(qalias, .Step) == ABI_ROW
+        assert w8_rs_single_row(qalias)?
+        let ncol = 0u32
+        assert abi_count(qalias, false, mut ncol) == ABI_OK && ncol == 1
+        assert call_child(qalias, .Reset) == ABI_OK
+        assert call_child(qalias, .Step) == ABI_ROW
+        assert w8_rs_single_row(qalias)? && api_int(qalias, 0)? == want_sum_10_120
+        assert call_child(qalias, .Finish) == ABI_OK
+        let (rc_af, k_af, v_af) = w8_rs_eval_sql(fdb, "SELECT SUM(v) FROM t WHERE id BETWEEN 1 AND 5")?
+        assert rc_af == ABI_ROW && k_af == ABI_INTEGER && v_af == want_sum_1_5
+
+        // Uncommitted same-tx write on fdb must bail from resident fast path.
+        assert api_exec(fdb, b"COMMIT;") == ABI_OK
+        assert api_exec(sdb, b"COMMIT;") == ABI_OK
+        assert api_exec(fdb, b"BEGIN;") == ABI_OK
+        assert api_exec(fdb, b"INSERT INTO t VALUES(600, 999, 1.0, 'new');") == ABI_OK
+        assert_range_sum_step(fdb, null_sql, [.Int(590), .Int(610)], .Bail, ABI_INTEGER, 999)?
+        assert api_exec(fdb, b"ROLLBACK;") == ABI_OK
+        let (rcrb2, krb2, _) = w8_rs_eval_i64(fdb, "SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2", 590, 610)?
+        assert rcrb2 == ABI_ROW && krb2 == ABI_NULL
+
+        // Toggling fast_paths off with an already-prepared range statement rebinds cleanly.
+        let tog = api_prepare(fdb, b"SELECT SUM(v) FROM t WHERE id BETWEEN ?1 AND ?2")?
+        assert w8_rs_plan_on(tog)?
+        assert abi_bind_int64(tog, 1, 10) == ABI_OK && abi_bind_int64(tog, 2, 120) == ABI_OK
+        assert call_child(tog, .Step) == ABI_ROW
+        assert api_int(tog, 0)? == want_sum_10_120
+        assert call_child(tog, .Step) == ABI_DONE && call_child(tog, .Reset) == ABI_OK
+        assert api_exec(fdb, b"PRAGMA bsqlite_fast_paths=0;") == ABI_OK
+        assert abi_bind_int64(tog, 1, 10) == ABI_OK && abi_bind_int64(tog, 2, 120) == ABI_OK
+        assert call_child(tog, .Step) == ABI_ROW
+        assert api_int(tog, 0)? == want_sum_10_120
+        assert call_child(tog, .Step) == ABI_DONE && call_child(tog, .Reset) == ABI_OK
+        assert !w8_rs_plan_on(tog)?
+        assert abi_bind_int64(tog, 1, 200) == ABI_OK && abi_bind_int64(tog, 2, 205) == ABI_OK
+        assert call_child(tog, .Step) == ABI_ROW
+        assert w9_col_type(tog, 0)? == ABI_NULL
+        assert call_child(tog, .Step) == ABI_DONE
+        assert call_child(tog, .Finish) == ABI_OK
+
+        assert close_handle(fdb) == ABI_OK
+        assert close_handle(sdb) == ABI_OK
+    }
+}
+
+test "FastRangeSum 3-level tree, resident gates, and corrupt bailout" {
+    provide { std.sys.MemFs } {
+        // (a) 3-level (sp >= 2) B-tree: 450 rows with 95-byte pads span two
+        // interior levels on 512-byte pages.
+        let depth_db = w9_open_wal("/w8_rs_deep.db", 512, true)?
+        assert api_exec(depth_db, b"CREATE TABLE d(id INTEGER PRIMARY KEY, v INT, pad TEXT);") == ABI_OK
+        assert api_exec(depth_db, b"BEGIN;") == ABI_OK
+        let dins = api_prepare(depth_db, b"INSERT INTO d VALUES(?1, ?2, ?3)")?
+        // total ~102 < 0x80 so fast_short_leaf_cell stays on the resident path
+        let pad = Vec.filled(95u64, 'p')
+        for i in 1i64..451i64 {
+            assert abi_bind_int64(dins, 1, i) == ABI_OK && abi_bind_int64(dins, 2, i) == ABI_OK
+            assert abi_bind(dins, 3, .Text(pad.view_of())) == ABI_OK
+            assert call_child(dins, .Step) == ABI_DONE && call_child(dins, .Reset) == ABI_OK
+        }
+        assert call_child(dins, .Finish) == ABI_OK
+        assert api_exec(depth_db, b"COMMIT; PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        let droot = w8_rs_range_root(depth_db, "SELECT SUM(v) FROM d")?
+        assert close_handle(depth_db) == ABI_OK
+        let dbytes: Vec<u8> = std.sys.Fs.read("/w8_rs_deep.db")?
+        let dview: [u8] = dbytes.view_of()
+        let root_off = (droot.to_u64() - 1u64) * 512u64
+        assert dview[root_off] == 0x05u8
+        let first_ptr = be16(dview, root_off + 12u64)?.to_u64()
+        let child_pg = be32(dview, root_off + first_ptr)?
+        let child_off = (child_pg.to_u64() - 1u64) * 512u64
+        assert dview[child_off] == 0x05u8
+
+        let dro = 0u64
+        let drc = match (try abi_open("/w8_rs_deep.db", ABI_READER)) {
+            .Ok(c) => publish_db(move c, mut dro),
+            .Err(e) => abi_code(e),
+        }
+        assert drc == ABI_OK && dro != 0
+        assert api_exec(dro, b"PRAGMA cache_size=1000; PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        assert api_exec(dro, b"SELECT SUM(v) FROM d;") == ABI_OK
+        w8_rs_single_i64(dro, "SELECT SUM(v) FROM d", 101475)?
+        w8_rs_single_i64(dro, "SELECT COUNT(*) FROM d", 450)?
+        w8_rs_single_bound_i64(dro, "SELECT SUM(v) FROM d WHERE id BETWEEN ?1 AND ?2", 100, 400, 75250)?
+        w8_rs_single_bound_i64(dro, "SELECT SUM(v) FROM d WHERE id BETWEEN ?1 AND ?2", 440, 450, 4895)?
+        assert api_exec(dro, b"COMMIT;") == ABI_OK
+        assert close_handle(dro) == ABI_OK
+
+        // (b) PrivateVolume direct resident step honors fast_paths.
+        let pv_w = w9_open_wal("/w8_rs_pv.db", 512, true)?
+        assert api_exec(pv_w, b"CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(pv_w, b"INSERT INTO p VALUES(1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10);") == ABI_OK
+        assert api_exec(pv_w, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        assert close_handle(pv_w) == ABI_OK
+        let pimg: Vec<u8> = std.sys.Fs.read("/w8_rs_pv.db")?
+        let vdb = 0u64
+        assert abi_open_volume(pimg.view_of(), ABI_READER, mut vdb) == ABI_OK && vdb != 0
+        let vst = api_prepare(vdb, b"SELECT SUM(v) FROM p")?
+        assert w8_rs_plan_on(vst)?
+        assert call_child(vst, .Step) == ABI_ROW
+        assert api_int(vst, 0)? == 55
+        assert call_child(vst, .Step) == ABI_DONE
+        assert call_child(vst, .Reset) == ABI_OK
+        {
+            let child = match claim_child(vst) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_child(move child)
+            let parent = match claim_db(vdb) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move parent)
+            let got = try_step_resident(mut parent.data[0].db, mut child.data[0].stmt)
+            assert got is .Row
+            assert child.data[0].stmt.state is .SingleRow
+        }
+        assert call_child(vst, .Reset) == ABI_OK
+        {
+            let child = match claim_child(vst) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_child(move child)
+            let parent = match claim_db(vdb) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move parent)
+            parent.data[0].db.session.pager.fast_paths = false
+            let got = try_step_resident(mut parent.data[0].db, mut child.data[0].stmt)
+            assert got is .NeedFs
+            assert child.data[0].stmt.state is .Ready
+            parent.data[0].db.session.pager.fast_paths = true
+        }
+
+        // (c) A corrupt resident cell makes resident_range_sum bail to NeedFs
+        // and seek_undo restores the request count.
+        {
+            let child = match claim_child(vst) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            let parent = match claim_db(vdb) {
+                .Ok(c) => move c,
+                .Err(_) => { put_child(move child); fail Error.Busy }
+            }
+            let root = child.data[0].stmt.plan.range_sum.root
+            let rs = child.data[0].stmt.plan.range_sum
+            let nslots = parent.data[0].db.session.pager.pool.frames.len()
+            let slot = nslots
+            let fi = 0u64
+            while fi < nslots && slot == nslots {
+                if parent.data[0].db.session.pager.pool.frames[fi] is .Some(f) {
+                    if f.tag.page.raw == root { slot = fi }
+                }
+                fi += 1
+            }
+            assert slot < nslots
+            let hdr_off = if root == 1u32 { 100u64 } else { 0u64 }
+            let slab = parent.data[0].db.session.pager.pool.slabs[slot].view_range(hdr_off, hdr_off + 16u64)
+            let cell_off = (slab[8].to_u64() << 8) | slab[9].to_u64()
+            std.bytes.Bytes.set(mut parent.data[0].db.session.pager.pool.slabs[slot], cell_off, 0u8)
+            let req_before = parent.data[0].db.session.pager.requests
+            let vals: [OwnedVal] = []
+            let out_val: OwnedVal = .Null
+            let step = resident_range_sum(mut parent.data[0].db.session, rs, vals, mut out_val)
+            assert step is .NeedFs
+            assert parent.data[0].db.session.pager.requests == req_before
+            put_db(move parent)
+            put_child(move child)
+        }
+        assert call_child(vst, .Finish) == ABI_OK
+        assert close_handle(vdb) == ABI_OK
+
+        // (d) Exclusive WAL and pinned rollback read take the resident range-sum gate.
+        let ex = w9_open_wal("/w8_rs_excl.db", 512, true)?
+        assert api_exec(ex, b"CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(ex, b"INSERT INTO p VALUES(1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10);") == ABI_OK
+        assert api_exec(ex, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        assert api_exec(ex, b"PRAGMA journal_mode=WAL;") == ABI_OK
+        assert api_exec(ex, b"PRAGMA locking_mode=EXCLUSIVE;") == ABI_OK
+        assert api_exec(ex, b"BEGIN;") == ABI_OK
+        {
+            let held = match claim_db(ex) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            assert exclusive_wal(held.data[0].db.session.pager)
+            put_db(move held)
+        }
+        assert api_exec(ex, b"SELECT SUM(v) FROM p;") == ABI_OK
+        w8_rs_single_i64(ex, "SELECT SUM(v) FROM p", 55)?
+        assert api_exec(ex, b"COMMIT;") == ABI_OK
+        assert close_handle(ex) == ABI_OK
+
+        let rbw = 0u64
+        let rbw_rc = match (try abi_open("/w8_rs_rb.db", ABI_WRITER)) {
+            .Ok(c) => publish_db(move c, mut rbw),
+            .Err(e) => abi_code(e),
+        }
+        assert rbw_rc == ABI_OK && rbw != 0
+        assert api_exec(rbw, b"PRAGMA bsqlite_fast_paths=1; PRAGMA page_size=512; PRAGMA journal_mode=DELETE; CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(rbw, b"INSERT INTO p VALUES(1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9),(10,10);") == ABI_OK
+        assert close_handle(rbw) == ABI_OK
+        let rb = 0u64
+        let rb_rc = match (try abi_open("/w8_rs_rb.db", ABI_READER)) {
+            .Ok(c) => publish_db(move c, mut rb),
+            .Err(e) => abi_code(e),
+        }
+        assert rb_rc == ABI_OK && rb != 0
+        assert api_exec(rb, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        assert api_exec(rb, b"SELECT SUM(v) FROM p;") == ABI_OK
+        {
+            let held = match claim_db(rb) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            assert pinned_rollback_read(held.data[0].db.session.pager)
+            put_db(move held)
+        }
+        w8_rs_single_i64(rb, "SELECT SUM(v) FROM p", 55)?
+        assert api_exec(rb, b"COMMIT;") == ABI_OK
+        assert close_handle(rb) == ABI_OK
+    }
+}
+
+priv fn assert_short_int(
+    mut buf: Vec<u8>, usable: u64, off: u64, data: [u8], st: u8, want: i64,
+) needs { std.test.Asserts } {
+    for i in 0u64..data.len() { buf[off + i] = data[i] }
+    let got = fast_page_int_short(buf.view_of(), usable, off, st)
+    std.test.assert_msg(got == want, "short int st=$st off=$off: got $got, want $want")
+}
+
+priv fn padded_bytes(len: u64, fill: u8, prefix: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, fill)
+    for i in 0u64..prefix.len() { out[i] = prefix[i] }
+    out
+}
+
+priv fn assert_decode_int2_ok(
+    buf: [u8], total: u64, rowid: i64, s0: u8, s1: u8, need: u64,
+    mut hc: Int2HdrCache, want0: i64, want1: i64,
+) needs { std.test.Asserts } {
+    let v0 = 777i64
+    let v1 = -888i64
+    let ok = decode_local_int2(buf, buf.len(), 0u64, total, rowid, s0, s1, need, mut hc, mut v0, mut v1)
+    std.test.assert_msg(ok && v0 == want0 && v1 == want1,
+        "decode_local_int2 total=$total: got ($ok, $v0, $v1), want (true, $want0, $want1)")
+}
+
+priv fn single_cell_page(off: u64, cell: [u8]) -> Vec<u8> {
+    let page: Vec<u8> = Vec.filled(64u64, 0u8)
+    page[1] = off.to_u8()
+    for i in 0u64..cell.len() { page[off + i] = cell[i] }
+    page
+}
+
+test "Int2HdrCache, Int1HdrCache, and fast_page_int_short handle multi-shape, collisions, and exact slices" {
+    // hdr_cache_key masks only surviving header bytes and rejects zero-length or >8 headers.
+    assert hdr_cache_key(0x7766_5544_3322_1100u64) == 0u64
+    assert hdr_cache_key(0x7766_5544_3322_1109u64) == 0u64
+    assert hdr_cache_key(0x7766_5544_3322_1180u64) == 0u64
+    assert hdr_cache_key(0x7766_5544_3322_1101u64) == 1u64
+    assert hdr_cache_key(0x7766_5544_3322_1105u64) == 0x44_3322_1105u64
+    assert hdr_cache_key(0x7766_5544_3322_1108u64) == 0x7766_5544_3322_1108u64
+
+    // fast_page_int_short exact-length slices (u == slice.len()).
+    let neg_trillion: [u8; 8] = [0xff, 0xff, 0xff, 0x17, 0x2b, 0x5a, 0xf0, 0x00]
+    let max_i64_be: [u8; 8] = [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    let b8: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert_short_int(mut b8, 8, 7, [0x80], 1, -128)
+    assert_short_int(mut b8, 8, 7, [0xff], 1, -1)
+    assert_short_int(mut b8, 8, 7, [0x7f], 1, 127)
+    assert_short_int(mut b8, 8, 6, [0x80, 0x00], 2, -32768)
+    assert_short_int(mut b8, 8, 6, [0xff, 0xfe], 2, -2)
+    assert_short_int(mut b8, 8, 6, [0x12, 0x34], 2, 4660)
+    assert_short_int(mut b8, 8, 5, [0x80, 0x00, 0x00], 3, -8_388_608)
+    assert_short_int(mut b8, 8, 5, [0xff, 0xff, 0xfd], 3, -3)
+    assert_short_int(mut b8, 8, 5, [0x12, 0x34, 0x56], 3, 1_193_046)
+    assert_short_int(mut b8, 8, 0, neg_trillion, 6, -1_000_000_000_000)
+    assert_short_int(mut b8, 8, 0, max_i64_be, 6, std.i64.MAX)
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 0u8) == 0i64
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 7u8) == 0i64
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 8u8) == 0i64
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 9u8) == 1i64
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 10u8) == 0i64
+    assert fast_page_int_short(b8.view_of(), 8u64, 0u64, 12u8) == 0i64
+
+    let b12: Vec<u8> = Vec.filled(12u64, 0x11u8)
+    assert_short_int(mut b12, 12, 4, neg_trillion, 6, -1_000_000_000_000)
+    assert_short_int(mut b12, 12, 6, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06], 5, 1_108_152_157_446)
+    assert_short_int(mut b12, 12, 8, [0x80, 0x00, 0x00, 0x00], 4, -2_147_483_648)
+    assert_short_int(mut b12, 12, 8, [0xff, 0xff, 0xff, 0xfc], 4, -4)
+    assert_short_int(mut b12, 12, 8, [0x12, 0x34, 0x56, 0x78], 4, 305_419_896)
+
+    let b13: Vec<u8> = Vec.filled(13u64, 0x22u8)
+    assert_short_int(mut b13, 13, 5, neg_trillion, 6, -1_000_000_000_000)
+    assert_short_int(mut b13, 13, 5, max_i64_be, 6, std.i64.MAX)
+    assert_short_int(mut b13, 13, 7, [0x80, 0x00, 0x00, 0x00, 0x00, 0x00], 5, -140_737_488_355_328)
+    assert_short_int(mut b13, 13, 9, [0xff, 0xff, 0xff, 0xfc], 4, -4)
+
+    // u < slice.len(): sentinel bytes at and after index u must not leak into values.
+    let pad: Vec<u8> = Vec.filled(32u64, 0xeeu8)
+    let pu = 13u64
+    assert_short_int(mut pad, pu, 12, [0x80], 1, -128)
+    assert_short_int(mut pad, pu, 5, neg_trillion, 6, -1_000_000_000_000)
+    assert_short_int(mut pad, pu, 7, [0x80, 0x00, 0x00, 0x00, 0x00, 0x00], 5, -140_737_488_355_328)
+    assert_short_int(mut pad, pu, 9, [0xff, 0xff, 0xff, 0xfc], 4, -4)
+
+    // decode_local_int2 with one Int2HdrCache: five shapes on exact and padded slices.
+    let hc = Int2HdrCache {}
+    let shape_payloads: Vec<Vec<u8>> = [
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x11u8, 0xffu8, 0xfeu8, 0x00u8, 0x12u8, 0xd6u8, 0x87u8],
+        [5u8, 0u8, 1u8, 3u8, 4u8, 0x11u8, 0xffu8, 0xffu8, 0xfdu8, 0xffu8, 0x8bu8, 0x34u8, 0x4fu8],
+        [5u8, 0u8, 8u8, 2u8, 4u8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x85u8],
+        [5u8, 0u8, 9u8, 2u8, 4u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x2au8],
+        [5u8, 0u8, 9u8, 3u8, 4u8, 0x01u8, 0x00u8, 0x00u8, 0xffu8, 0xfeu8, 0x79u8, 0x61u8],
+    ]
+    let shape_v0: [i64; 5] = [-2i64, -3i64, 32767i64, -32768i64, 65536i64]
+    let shape_v1: [i64; 5] = [1_234_567i64, -7_654_321i64, -123i64, 42i64, -99_999i64]
+    let si = 0u64
+    for pl in shape_payloads {
+        let total = pl.len()
+        let buf = padded_bytes(total + 16u64, 0xeeu8, pl.view_of())
+        for usable in [total, total + 16u64] {
+            for _pass in 0..2u64 {
+                assert_decode_int2_ok(buf.view_of()[0u64..usable], total, 99, 2, 3, 4,
+                    mut hc, shape_v0[si], shape_v1[si])
+            }
+        }
+        si += 1u64
+    }
+    // Multiple non-colliding shape keys coexist in the direct-mapped cache.
+    let k0 = 0x0000_0004_0201_0005u64
+    let k1 = 0x0000_0004_0301_0005u64
+    assert hdr_cache_slot(k0) != hdr_cache_slot(k1)
+    assert hc.keys[hdr_cache_slot(k0)] == k0 && (hc.meta[hdr_cache_slot(k0)] & 0xffu64) == 12u64
+    assert hc.keys[hdr_cache_slot(k1)] == k1 && (hc.meta[hdr_cache_slot(k1)] & 0xffu64) == 13u64
+
+    // Explicit same-slot collision eviction on A = [5,0,1,2,4] and B = [5,0,8,3,4].
+    let ka = 0x0000_0004_0201_0005u64
+    let kb = 0x0000_0004_0308_0005u64
+    assert ka != kb && hdr_cache_slot(ka) == hdr_cache_slot(kb) && hdr_cache_slot(ka) < 8u64
+    let ab_payloads: Vec<Vec<u8>> = [
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x11u8, 0xfeu8, 0xd4u8, 0xffu8, 0xfeu8, 0x1du8, 0xc0u8],
+        [5u8, 0u8, 8u8, 3u8, 4u8, 0x00u8, 0x01u8, 0xf4u8, 0x00u8, 0x0fu8, 0x12u8, 0x06u8],
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x22u8, 0xffu8, 0xfeu8, 0x00u8, 0x0bu8, 0xdeu8, 0x31u8],
+        [5u8, 0u8, 8u8, 3u8, 4u8, 0xfeu8, 0xeeu8, 0x90u8, 0xffu8, 0xffu8, 0xffu8, 0xd6u8],
+    ]
+    let ab_v0: [i64; 4] = [-300i64, 500i64, -2i64, -70_000i64]
+    let ab_v1: [i64; 4] = [-123_456i64, 987_654i64, 777_777i64, -42i64]
+    let ab: Vec<u8> = Vec.filled(32u64, 0xeeu8)
+    let ab_slot = hdr_cache_slot(ka)
+    let ab_keys: [u64; 4] = [ka, kb, ka, kb]
+    let ai = 0u64
+    for pl in ab_payloads {
+        for j in 0u64..12u64 { ab[j] = pl[j] }
+        assert_decode_int2_ok(ab.view_of(), 12, 7, 2, 3, 4, mut hc, ab_v0[ai], ab_v1[ai])
+        assert hc.keys[ab_slot] == ab_keys[ai]
+        ai += 1u64
+    }
+
+    // Corrupt total mismatch after warming A ([5,0,1,2,4], total 12) leaves outputs untouched.
+    let warm = padded_bytes(32, 0xee, [5, 0, 1, 2, 4, 0x11, 0xff, 0xfe, 0x00, 0x12, 0xd6, 0x87])
+    assert_decode_int2_ok(warm.view_of(), 12, 5, 2, 3, 4, mut hc, -2, 1_234_567)
+    let v0w = 0i64
+    let v1w = 0i64
+    let bad13: [u8] = warm.view_of()[0u64..13u64]
+    v0w = 777i64; v1w = -888i64
+    assert !decode_local_int2(bad13, 13u64, 0u64, 13u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut v0w, mut v1w)
+    assert v0w == 777i64 && v1w == -888i64
+    v0w = 777i64; v1w = -888i64
+    assert !decode_local_int2(bad13, 13u64, 0u64, 11u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut v0w, mut v1w)
+    assert v0w == 777i64 && v1w == -888i64
+
+    // NULL (st=0) and REAL (st=7) after warming reject and leave outputs untouched.
+    let rn = padded_bytes(24, 0xee, [5, 0, 1, 0, 4, 0x11, 0, 0, 0, 0])
+    v0w = 777i64; v1w = -888i64
+    assert !decode_local_int2(rn.view_of(), 24u64, 0u64, 10u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut v0w, mut v1w)
+    assert v0w == 777i64 && v1w == -888i64
+    let rr = padded_bytes(32, 0xee, [5, 0, 1, 7, 4])
+    v0w = 777i64; v1w = -888i64
+    assert !decode_local_int2(rr.view_of(), 32u64, 0u64, 18u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut v0w, mut v1w)
+    assert v0w == 777i64 && v1w == -888i64
+    let r0: Vec<u8> = Vec.filled(16u64, 0u8)
+    r0[0] = 0u8
+    v0w = 777i64; v1w = -888i64
+    assert !decode_local_int2(r0.view_of(), 16u64, 0u64, 1u64, 5i64, 2u8, 3u8, 4u64, mut hc, mut v0w, mut v1w)
+    assert v0w == 777i64 && v1w == -888i64
+
+    // hdr_len=1 with both slots ROWID and no fields.
+    let one: Vec<u8> = Vec.filled(16u64, 0u8)
+    one[0] = 1u8
+    let hc_one = Int2HdrCache {}
+    for _pass in 0..2u64 {
+        assert_decode_int2_ok(one.view_of(), 1, -77, RANGE_ROWID, RANGE_ROWID, 0, mut hc_one, -77, -77)
+    }
+    assert hc_one.keys[hdr_cache_slot(1u64)] == 1u64
+    assert_decode_int2_ok(one.view_of()[0u64..1u64], 1, -77, RANGE_ROWID, RANGE_ROWID, 0,
+        mut hc_one, -77, -77)
+    assert hc_one.keys[hdr_cache_slot(1u64)] == 1u64
+    let hc_one_fresh = Int2HdrCache {}
+    assert_decode_int2_ok(one.view_of()[0u64..1u64], 1, -77, RANGE_ROWID, RANGE_ROWID, 0,
+        mut hc_one_fresh, -77, -77)
+    for si_k in 0u64..8u64 { assert hc_one_fresh.keys[si_k] == 0u64 }
+
+    // hdr_len=8 (cached) warmed and hit twice, including exact-length slice u=15.
+    let r8 = padded_bytes(32, 0xee, [8, 0, 1, 2, 1, 1, 1, 1, 0x11, 0xfe, 0xfd, 0x7a, 0x22, 0x33, 0x44])
+    assert_decode_int2_ok(r8.view_of(), 15, 5, 2, 3, 4, mut hc, -259, 122)
+    let kr8 = hdr_cache_key(std.bytes.load_u64_le(r8.view_of(), 0u64))
+    assert kr8 != 0u64
+    assert hc.keys[hdr_cache_slot(kr8)] == kr8 && (hc.meta[hdr_cache_slot(kr8)] & 0xffu64) == 15u64
+    for usable in [32u64, 15u64, 15u64] {
+        assert_decode_int2_ok(r8.view_of()[0u64..usable], 15, 5, 2, 3, 4, mut hc, -259, 122)
+    }
+
+    // hdr_len=9 uncached miss path, with exact decoded values.
+    let r9 = padded_bytes(40, 0xee,
+        [9, 0, 1, 2, 1, 1, 1, 1, 1, 0x11, 0x12, 0x34, 0xfb, 0x22, 0x33, 0x44, 0x55])
+    let hc_r9 = Int2HdrCache {}
+    assert_decode_int2_ok(r9.view_of(), 17, 5, 2, 3, 4, mut hc_r9, 4660, -5)
+    for si_k in 0u64..8u64 { assert hc_r9.keys[si_k] == 0u64 && hc_r9.meta[si_k] == 0u64 }
+
+    // Very short exact slice total=5/u=5 takes the uncached miss path; padded warms and hits.
+    let tiny = padded_bytes(16, 0xee, [5, 0, 8, 9, 8])
+    let hc_tiny5 = Int2HdrCache {}
+    assert_decode_int2_ok(tiny.view_of()[0u64..5u64], 5, 5, 2, 3, 4, mut hc_tiny5, 1, 0)
+    for si_k in 0u64..8u64 { assert hc_tiny5.keys[si_k] == 0u64 }
+    let ktiny = hdr_cache_key(std.bytes.load_u64_le(tiny.view_of(), 0u64))
+    assert ktiny != 0u64
+    for _pass in 0..2u64 {
+        assert_decode_int2_ok(tiny.view_of(), 5, 5, 2, 3, 4, mut hc, 1, 0)
+        assert hc.keys[hdr_cache_slot(ktiny)] == ktiny
+    }
+
+    // Asymmetric RANGE_ROWID slots: exact-length (u == total) and padded (u = 32), warm + hit each.
+    let asym = padded_bytes(32, 0xee, [5, 0, 1, 2, 4, 0x05, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44])
+    let asym_cases: [(u8, u8, i64, i64); 2] = [(RANGE_ROWID, 3u8, -77i64, 287_454_020i64), (2u8, RANGE_ROWID, 258i64, -77i64)]
+    for (as0, as1, aw0, aw1) in asym_cases {
+        for usable in [12u64, 32u64] {
+            let hca = Int2HdrCache {}
+            for _pass in 0..2u64 {
+                assert_decode_int2_ok(asym.view_of()[0u64..usable], 12, -77, as0, as1, 4,
+                    mut hca, aw0, aw1)
+            }
+        }
+    }
+
+    // need=2 rejects on a fresh cache leaving outputs untouched and no slots written.
+    let hcn = Int2HdrCache {}
+    let v0t = 777i64
+    let v1t = -888i64
+    assert !decode_local_int2(warm.view_of(), 32u64, 0u64, 12u64, 5i64, 1u8, 2u8, 2u64, mut hcn, mut v0t, mut v1t)
+    assert v0t == 777i64 && v1t == -888i64
+    for si_k in 0u64..8u64 { assert hcn.keys[si_k] == 0u64 }
+    // hct stays strictly on (s0=1, s1=2, need=3).
+    let hct = Int2HdrCache {}
+    assert_decode_int2_ok(warm.view_of(), 12, 5, 1, 2, 3, mut hct, 17, -2)
+    let s_ka = hdr_cache_slot(ka)
+    assert hct.keys[s_ka] == ka && (hct.meta[s_ka] & 0xffu64) == 12u64
+    let m_ka = hct.meta[s_ka]
+    assert_decode_int2_ok(warm.view_of(), 13, 5, 1, 2, 3, mut hct, 17, -2)
+    assert hct.keys[s_ka] == ka && hct.meta[s_ka] == m_ka
+    assert_decode_int2_ok(warm.view_of(), 12, 5, 1, 2, 3, mut hct, 17, -2)
+    assert hct.keys[s_ka] == ka
+
+    // Reserved tail serial type 10 is rejected by hdr_tail_matches and never cached.
+    // Multi-byte tail serial type 0x80 is rejected the same way and never cached.
+    for (tail_st, want_key) in [(10u8, 0x0000_000a_0201_0005u64), (0x80u8, 0x0000_0080_0201_0005u64)] {
+        let res = padded_bytes(32, 0xee, [5, 0, 1, 2, tail_st, 0x11, 0xff, 0xfe, 0, 0, 0, 0])
+        assert hdr_cache_key(std.bytes.load_u64_le(res.view_of(), 0u64)) == want_key
+        let hc_res = Int2HdrCache {}
+        assert_decode_int2_ok(res.view_of(), 12, 5, 1, 2, 3, mut hc_res, 17, -2)
+        for si_k in 0u64..8u64 { assert hc_res.keys[si_k] == 0u64 }
+    }
+
+    // sum_leaf_int_range synthetic page: 13 cells descending from u=256.
+    let payloads: Vec<Vec<u8>> = [
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x11u8, 0xffu8, 0xfeu8, 0x00u8, 0x01u8, 0x86u8, 0xa0u8],
+        [5u8, 0u8, 8u8, 3u8, 4u8, 0x00u8, 0x01u8, 0x2cu8, 0x00u8, 0x07u8, 0xa1u8, 0x20u8],
+        [5u8, 0u8, 1u8, 0u8, 4u8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8],
+        [8u8, 0u8, 1u8, 2u8, 1u8, 1u8, 1u8, 1u8, 0x11u8, 0xfeu8, 0xfdu8, 0x22u8, 0x33u8, 0x44u8, 0x55u8],
+        [9u8, 0u8, 1u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0x11u8, 0x04u8, 0xd2u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8],
+        [5u8, 0u8, 1u8, 8u8, 4u8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8],
+        [5u8, 0u8, 1u8, 9u8, 4u8, 0x11u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8],
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x12u8, 0x00u8, 0x6fu8, 0x00u8, 0x00u8, 0x00u8, 0x2au8],
+        [5u8, 0u8, 8u8, 3u8, 4u8, 0xffu8, 0xa9u8, 0x32u8, 0x00u8, 0x00u8, 0x00u8, 0x2au8],
+        [5u8, 0u8, 1u8, 2u8, 4u8, 0x13u8, 0x00u8, 0x07u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8],
+        [5u8, 0u8, 9u8, 2u8, 4u8, 0x02u8, 0x2bu8, 0x00u8, 0x00u8, 0x00u8, 0x2au8],
+        [5u8, 0u8, 9u8, 3u8, 4u8, 0xfeu8, 0xeeu8, 0x90u8, 0x00u8, 0x00u8, 0x00u8, 0x2au8],
+        [5u8, 0u8, 8u8, 9u8, 8u8],
+    ]
+    let pg: Vec<u8> = Vec.filled(256u64, 0u8)
+    let cursor = 256u64
+    let count = 0u64
+    for pl in payloads {
+        let total = pl.len()
+        let off = cursor - (2u64 + total)
+        assert off >= 64u64
+        pg[off] = total.to_u8()
+        pg[off + 1u64] = (count + 1u64).to_u8()
+        for j in 0u64..total { pg[off + 2u64 + j] = pl[j] }
+        let ptr = count << 1
+        pg[ptr] = (off >> 8).to_u8()
+        pg[ptr + 1u64] = (off & 0xffu64).to_u8()
+        cursor = off
+        count += 1u64
+    }
+    assert count == 13u64 && cursor >= 64u64
+    let hc1 = Int1HdrCache {}
+    let acc = 0i64
+    let seen = 0u64
+    assert sum_leaf_int_range(pg.view_of(), 256u64, 0u64, 64u64, 0u64, 13u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == -90_274i64 && seen == 12u64
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(pg.view_of(), 256u64, 0u64, 64u64, 0u64, 13u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == -90_274i64 && seen == 12u64
+    let k_s9 = 0x0000_0004_0209_0005u64
+    assert hc1.keys[hdr_cache_slot(ka)] == ka && (hc1.meta[hdr_cache_slot(ka)] & 0xffu32) == 12u32
+    assert hdr_cache_slot(k_s9) != hdr_cache_slot(ka) && hc1.keys[hdr_cache_slot(k_s9)] == k_s9
+    // payloads[11] also hashes to slot 4, so isolate the null shape in a fresh cache.
+    let hc_null = Int1HdrCache {}
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(pg.view_of(), 256u64, 0u64, 64u64, 2u64, 3u64, 2u8, 4u64, mut hc_null, mut acc, mut seen)
+    assert acc == 0i64 && seen == 0u64
+    for si_k in 0u64..8u64 { assert hc_null.keys[si_k] == 0u64 && hc_null.meta[si_k] == 0u32 }
+
+    // Tiny 5-byte cell flush against u reuses the same hc and exercises rem < 8.
+    let tp = single_cell_page(57, [5, 9, 5, 0, 8, 9, 8])
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(tp.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == 1i64 && seen == 1u64
+
+    // Corrupt total mismatch on a second call reusing the warmed hc returns false.
+    let cp = single_cell_page(49, [13, 3, 5, 0, 1, 2, 4])
+    acc = 0i64; seen = 0u64
+    assert !sum_leaf_int_range(cp.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == 0i64 && seen == 0u64
+    assert hc1.keys[hdr_cache_slot(ka)] == ka && (hc1.meta[hdr_cache_slot(ka)] & 0xffu32) == 12u32
+
+    // Signed overflow on a cached row holding 5: acc = MAX - 1 must return false.
+    let opg = single_cell_page(32, [12, 1, 5, 0, 1, 2, 4, 0x11, 0x00, 0x05, 0, 0, 0, 0])
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(opg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == 5i64 && seen == 1u64
+    assert hc1.keys[hdr_cache_slot(ka)] == ka
+    acc = std.i64.MAX - 1i64
+    seen = 3u64
+    assert !sum_leaf_int_range(opg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == std.i64.MAX - 1i64 && seen == 3u64
+
+    // Fresh-cache miss overflow leaves acc/seen untouched and does not cache the shape.
+    let hco = Int1HdrCache {}
+    acc = std.i64.MAX - 1i64
+    seen = 7u64
+    assert !sum_leaf_int_range(opg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hco, mut acc, mut seen)
+    assert acc == std.i64.MAX - 1i64 && seen == 7u64
+    assert hco.keys[hdr_cache_slot(ka)] == 0u64 && hco.meta[hdr_cache_slot(ka)] == 0u32
+
+    // Negative overflow on both fresh miss and warmed hit.
+    let opg_neg = single_cell_page(32, [12, 1, 5, 0, 1, 2, 4, 0x11, 0xff, 0xfe, 0, 0, 0, 0])
+    let hcneg = Int1HdrCache {}
+    acc = std.i64.MIN + 1i64
+    seen = 4u64
+    assert !sum_leaf_int_range(opg_neg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hcneg, mut acc, mut seen)
+    assert acc == std.i64.MIN + 1i64 && seen == 4u64
+    assert hcneg.keys[hdr_cache_slot(ka)] == 0u64 && hcneg.meta[hdr_cache_slot(ka)] == 0u32
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(opg_neg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == -2i64 && seen == 1u64
+    assert hc1.keys[hdr_cache_slot(ka)] == ka
+    acc = std.i64.MIN + 1i64
+    seen = 5u64
+    assert !sum_leaf_int_range(opg_neg.view_of(), 64u64, 0u64, 32u64, 0u64, 1u64, 2u8, 4u64, mut hc1, mut acc, mut seen)
+    assert acc == std.i64.MIN + 1i64 && seen == 5u64
+
+    // RANGE_ROWID sums 1, 2, and 3-byte rowid varints accurately.
+    let rp: Vec<u8> = Vec.filled(128u64, 0u8)
+    rp[0] = 0u8; rp[1] = 121u8
+    rp[121] = 5u8; rp[122] = 5u8
+    rp[2] = 0u8; rp[3] = 113u8
+    rp[113] = 5u8; rp[114] = 0x82u8; rp[115] = 0x2cu8
+    rp[4] = 0u8; rp[5] = 106u8
+    rp[106] = 5u8; rp[107] = 127u8
+    rp[6] = 0u8; rp[7] = 97u8
+    rp[97] = 5u8; rp[98] = 0x81u8; rp[99] = 0x80u8; rp[100] = 0x00u8
+    let hcr = Int1HdrCache {}
+    acc = 0i64; seen = 0u64
+    assert sum_leaf_int_range(rp.view_of(), 128u64, 0u64, 32u64, 0u64, 4u64, RANGE_ROWID, 0u64, mut hcr, mut acc, mut seen)
+    assert acc == 16_816i64 && seen == 4u64
+}
+
+test "multi-shape FastRangeSum, FastRange, and IndexInt2 match fast_paths 1/0" {
+    provide { std.sys.MemFs } {
+        let seed = w9_open_wal("/w8_hc.db", 512, true)?
+        assert api_exec(seed, b"PRAGMA wal_autocheckpoint=0;") == ABI_OK
+        // m7 has hdr_len = 8 (max cached); m8 has hdr_len = 9 (uncached).
+        assert api_exec(seed, b"CREATE TABLE m(id INTEGER PRIMARY KEY, kind INT, score INT, val INT); CREATE INDEX idx_m_kind ON m(kind); CREATE TABLE m7(id INTEGER PRIMARY KEY, a INT, b INT, c INT, d INT, e INT, f INT); CREATE TABLE m8(id INTEGER PRIMARY KEY, a INT, b INT, c INT, d INT, e INT, f INT, g INT);") == ABI_OK
+        assert api_exec(seed, b"BEGIN;") == ABI_OK
+        let ws: [i64; 8] = [-128i64, 30_000i64, -8_000_000i64, 2_147_483_647i64, 1_000_000_000_000i64, -9_000_000_000_000_000i64, 0i64, 1i64]
+        let score_all = 0i64
+        let score_20_37 = 0i64
+        let val_all = 0i64
+        let val_10_90 = 0i64
+        let mi = api_prepare(seed, b"INSERT INTO m VALUES(?1, ?2, ?3, ?4)")?
+        for i in 1i64..181i64 {
+            assert abi_bind_int64(mi, 1, i) == ABI_OK
+            assert abi_bind_int64(mi, 2, i % 2) == ABI_OK
+            let sc = ws[(i % 8).to_u64()]
+            if i % 19 == 0 {
+                assert abi_bind(mi, 3, .Null) == ABI_OK
+            } else {
+                assert abi_bind_int64(mi, 3, sc) == ABI_OK
+                score_all += sc
+                if i >= 20i64 && i <= 37i64 { score_20_37 += sc }
+            }
+            let vv = ws[((i * 3) % 8).to_u64()]
+            assert abi_bind_int64(mi, 4, vv) == ABI_OK
+            val_all += vv
+            if i >= 10i64 && i <= 90i64 { val_10_90 += vv }
+            assert call_child(mi, .Step) == ABI_DONE && call_child(mi, .Reset) == ABI_OK
+        }
+        assert call_child(mi, .Finish) == ABI_OK
+        let sum_f7 = 0i64
+        let m7i = api_prepare(seed, b"INSERT INTO m7 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+        let k7 = 0u64
+        while k7 < 40u64 {
+            assert abi_bind_int64(m7i, 1, k7.to_i64() + 1) == ABI_OK
+            for j in 0u64..6u64 {
+                let v = ws[(k7 + j) % 8u64]
+                assert abi_bind_int64(m7i, (2u64 + j).to_u32(), v) == ABI_OK
+                if j == 5u64 { sum_f7 += v }
+            }
+            assert call_child(m7i, .Step) == ABI_DONE && call_child(m7i, .Reset) == ABI_OK
+            k7 += 1u64
+        }
+        assert call_child(m7i, .Finish) == ABI_OK
+        let sum_g8 = 0i64
+        let m8i = api_prepare(seed, b"INSERT INTO m8 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+        let k8 = 0u64
+        while k8 < 20u64 {
+            assert abi_bind_int64(m8i, 1, k8.to_i64() + 1) == ABI_OK
+            for j in 0u64..7u64 {
+                let v = ws[(k8 * 2u64 + j) % 8u64]
+                assert abi_bind_int64(m8i, (2u64 + j).to_u32(), v) == ABI_OK
+                if j == 6u64 { sum_g8 += v }
+            }
+            assert call_child(m8i, .Step) == ABI_DONE && call_child(m8i, .Reset) == ABI_OK
+            k8 += 1u64
+        }
+        assert call_child(m8i, .Finish) == ABI_OK
+        assert api_exec(seed, b"COMMIT;") == ABI_OK
+        assert close_handle(seed) == ABI_OK
+
+        let fdb = 0u64
+        let frc = match (try abi_open("/w8_hc.db", ABI_WRITER)) {
+            .Ok(c) => publish_db(move c, mut fdb),
+            .Err(e) => abi_code(e),
+        }
+        assert frc == ABI_OK && fdb != 0
+        assert api_exec(fdb, b"PRAGMA bsqlite_fast_paths=1; BEGIN;") == ABI_OK
+        let sdb = 0u64
+        let src = match (try abi_open("/w8_hc.db", ABI_WRITER)) {
+            .Ok(c) => publish_db(move c, mut sdb),
+            .Err(e) => abi_code(e),
+        }
+        assert src == ABI_OK && sdb != 0
+        assert api_exec(sdb, b"PRAGMA bsqlite_fast_paths=0; BEGIN;") == ABI_OK
+
+        // Warm both caches so fast scans run resident and bails exercise exact-length slices.
+        assert api_exec(fdb, b"SELECT SUM(score) FROM m WHERE id BETWEEN 1 AND 180;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(val) FROM m WHERE id BETWEEN 1 AND 180;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(f) FROM m7 WHERE id BETWEEN 1 AND 40;") == ABI_OK
+        assert api_exec(fdb, b"SELECT SUM(g) FROM m8 WHERE id BETWEEN 1 AND 20;") == ABI_OK
+        assert api_exec(fdb, b"SELECT id, val FROM m WHERE kind = 1;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(score) FROM m WHERE id BETWEEN 1 AND 180;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(val) FROM m WHERE id BETWEEN 1 AND 180;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(f) FROM m7 WHERE id BETWEEN 1 AND 40;") == ABI_OK
+        assert api_exec(sdb, b"SELECT SUM(g) FROM m8 WHERE id BETWEEN 1 AND 20;") == ABI_OK
+
+        assert w8_rs_plan_root(fdb, "SELECT SUM(score) FROM m WHERE id BETWEEN ?1 AND ?2", true)?
+        assert w8_rs_plan_root(fdb, "SELECT SUM(val) FROM m WHERE id BETWEEN ?1 AND ?2", true)?
+        assert w8_rs_plan_root(fdb, "SELECT SUM(f) FROM m7 WHERE id BETWEEN ?1 AND ?2", true)?
+        assert w8_rs_plan_root(fdb, "SELECT SUM(g) FROM m8 WHERE id BETWEEN ?1 AND ?2", true)?
+        w8_rs_single_bound_i64(fdb, "SELECT SUM(score) FROM m WHERE id BETWEEN ?1 AND ?2", 20, 37, score_20_37)?
+        w8_rs_single_bound_i64(fdb, "SELECT SUM(val) FROM m WHERE id BETWEEN ?1 AND ?2", 10, 90, val_10_90)?
+        w8_rs_single_bound_i64(fdb, "SELECT SUM(f) FROM m7 WHERE id BETWEEN ?1 AND ?2", 1, 40, sum_f7)?
+        w8_rs_single_bound_i64(fdb, "SELECT SUM(g) FROM m8 WHERE id BETWEEN ?1 AND ?2", 1, 20, sum_g8)?
+
+        let sum_cases: [(str, i64, i64, Option<i64>); 8] = [
+            ("SELECT SUM(score) FROM m WHERE id BETWEEN ?1 AND ?2", 1, 180, .Some(score_all)),
+            ("SELECT SUM(score) FROM m WHERE id BETWEEN ?1 AND ?2", 20, 37, .Some(score_20_37)),
+            ("SELECT SUM(val) FROM m WHERE id BETWEEN ?1 AND ?2", 1, 180, .Some(val_all)),
+            ("SELECT SUM(val) FROM m WHERE id BETWEEN ?1 AND ?2", 10, 90, .Some(val_10_90)),
+            ("SELECT SUM(f) FROM m7 WHERE id BETWEEN ?1 AND ?2", 1, 40, .Some(sum_f7)),
+            ("SELECT SUM(f) FROM m7 WHERE id BETWEEN ?1 AND ?2", 5, 35, .None),
+            ("SELECT SUM(g) FROM m8 WHERE id BETWEEN ?1 AND ?2", 1, 20, .Some(sum_g8)),
+            ("SELECT SUM(g) FROM m8 WHERE id BETWEEN ?1 AND ?2", 3, 18, .None),
+        ]
+        for (sql, lo, hi, want) in sum_cases {
+            let (rc, k, v) = w8_rs_match_i64(fdb, sdb, sql, lo, hi)?
+            assert rc == ABI_ROW && k == ABI_INTEGER
+            if want is .Some(wv) { assert v == wv }
+        }
+
+        let digest_cases: [(str, u64); 6] = [
+            ("SELECT id, val FROM m WHERE id BETWEEN 1 AND 180", 180u64),
+            ("SELECT id, val FROM m WHERE kind = 1", 90u64),
+            // Non-ROWID projection (score, val) matches count and digest across fast_paths 1/0.
+            ("SELECT score, val FROM m WHERE kind = 1", 90u64),
+            ("SELECT id, val FROM m WHERE kind = 1 LIMIT 40", 40u64),
+            ("SELECT id, score FROM m WHERE kind = 0 AND score IS NOT NULL", 86u64),
+            ("SELECT id, val FROM m WHERE kind = 0", 90u64),
+        ]
+        for (sql, want) in digest_cases {
+            let (nf, hf) = w8_digest_sql(fdb, sql, .None, 2)?
+            let (ns, hs) = w8_digest_sql(sdb, sql, .None, 2)?
+            assert nf == want && ns == want && hf == hs
+        }
+
+        // Range and index cursors resume from a resident row and buffer subsequent rows.
+        let sr = api_prepare(fdb, b"SELECT id, val FROM m WHERE id BETWEEN 1 AND 180")?
+        assert call_child(sr, .Step) == ABI_ROW
+        assert w8_try_resume(fdb, sr)
+        assert w9_rb_state(sr)?.1 > 0u32
+        let n_r = 2u64
+        loop {
+            let rc = call_child(sr, .Step)
+            if rc == ABI_DONE { break }
+            assert rc == ABI_ROW
+            n_r += 1u64
+        }
+        assert n_r == 180u64
+        assert call_child(sr, .Finish) == ABI_OK
+
+        let sk = api_prepare(fdb, b"SELECT id, val FROM m WHERE kind = ?1")?
+        assert abi_bind_int64(sk, 1, 1) == ABI_OK
+        // Check across steps: the first row of kind = 1 may sit at the end of an index leaf.
+        let saw_idx2 = false
+        let n_k = 0u64
+        loop {
+            let rc = call_child(sk, .Step)
+            if rc == ABI_DONE { break }
+            assert rc == ABI_ROW
+            n_k += 1u64
+            let rb = range_buffer_snapshot(sk)?
+            if rb.kind is .IndexInt2 && rb.len > 0u32 { saw_idx2 = true }
+        }
+        assert saw_idx2 && n_k == 90u64
+        assert call_child(sk, .Finish) == ABI_OK
+
+        assert api_exec(fdb, b"COMMIT;") == ABI_OK
+        assert api_exec(sdb, b"COMMIT;") == ABI_OK
+        assert close_handle(fdb) == ABI_OK
+        assert close_handle(sdb) == ABI_OK
+    }
+}
+
+@derive(Copy)
+priv enum FreeblockExpect { Absent, Present }
+
+priv fn assert_leaf_reverify_sets_local(
+    db: u64, freeblock: FreeblockExpect,
+) needs { std.test.Asserts } fails { Error } {
+    let want_fb = freeblock is .Present
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    defer put_db(move held)
+    let n = held.data[0].db.session.pager.pool.frames.len()
+    let slot = n
+    for fi in 0..n {
+        if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+           f.tag.page.raw >= 2u32 && f.tag.version is .Main(_) {
+            let page = held.data[0].db.session.pager.pool.slabs[fi].view_range(0, 8)
+            let has_fb = std.bytes.load_u16_be(page, 1) != 0u16
+            if page[0] == PAGE_LEAF_TABLE && has_fb == want_fb {
+                slot = fi
+                break
+            }
+        }
+    }
+    std.test.assert_msg(slot < n, "leaf slot (freeblock=$want_fb): got $slot, want < $n")
+    let .Some(f0) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+    let f = f0
+    f.layout = .Unchecked
+    f.layout_local = false
+    held.data[0].db.session.pager.pool.frames[slot] = .Some(f)
+    let .Some(fu) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+    let cleared = fu.layout is .Unchecked && !fu.layout_local
+    std.test.assert_msg(cleared, "cleared leaf layout: got $cleared, want true")
+    let fast_ok = {
+        let g = held.data[0].db.session.pager.pool.geometry
+        let slab = held.data[0].db.session.pager.pool.slabs[slot].view_range(0, g.usable)
+        verify_seek_table_fast(slab, fu.tag.page, g) is .Some
+    }
+    let want_fast = !want_fb
+    std.test.assert_msg(fast_ok == want_fast, "verify_seek_table_fast: got $fast_ok, want $want_fast")
+    forget_proven(mut held.data[0].db.session.pager.pool, fu.tag)
+    let ticket = ticket_for(FrameId { raw: slot.to_u32() }, fu)
+    let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, ticket)?
+    let .Some(f1) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+    let same_epoch = match f1.layout {
+        .Table(ep, _) => ep.raw == f1.content.raw,
+        _ => false,
+    }
+    let is_tbl = f1.layout is .Table(_, _)
+    std.test.assert_msg(is_tbl && same_epoch && f1.layout_local,
+        "reverified leaf: got ($is_tbl, $same_epoch, ${f1.layout_local}), want (true, true, true)")
+}
+
+@derive(Copy)
+priv enum FrameVersionFilter { MainOnly, Any }
+
+@derive(Copy)
+priv enum LocalProof { Absent, Present }
+
+priv fn assert_leaf_layout_local(
+    db: u64, page: u32, version: FrameVersionFilter, proof: LocalProof,
+) needs { std.test.Asserts } fails { Error } {
+    let want_local = proof is .Present
+    let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+    defer put_db(move held)
+    let n = held.data[0].db.session.pager.pool.frames.len()
+    let seen = false
+    for fi in 0..n {
+        if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+           f.tag.page.raw == page &&
+           (version is .Any || f.tag.version is .Main(_)) &&
+           f.layout is .Table(_, sl) &&
+           sl.header.kind == PAGE_LEAF_TABLE {
+            seen = true
+            std.test.assert_msg(f.layout_local == want_local,
+                "page $page layout_local: got ${f.layout_local}, want $want_local")
+        }
+    }
+    std.test.assert_msg(seen, "page $page leaf seen: got $seen, want true")
+}
+
+test "Frame.layout_local caches all-local leaf proof for resident COUNT(*)" {
+    provide { std.sys.MemFs } {
+        let path = "/w8_rs_lc.db"
+        let db = w9_open_wal(path, 512, true)?
+        assert api_exec(db, b"CREATE TABLE lc(id INTEGER PRIMARY KEY, v INT);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        let ins = api_prepare(db, b"INSERT INTO lc VALUES(?1, ?2)")?
+        for i in 1i64..121i64 {
+            assert abi_bind_int64(ins, 1, i) == ABI_OK
+            assert abi_bind_int64(ins, 2, i) == ABI_OK
+            assert call_child(ins, .Step) == ABI_DONE
+            assert call_child(ins, .Reset) == ABI_OK
+        }
+        assert call_child(ins, .Finish) == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert api_exec(db, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        assert api_exec(db, b"SELECT SUM(v) FROM lc;") == ABI_OK
+
+        // A warmed leaf with no freeblock verifies through verify_seek_table_fast,
+        // which itself sets layout_local = true (no mark_local).
+        assert_leaf_reverify_sets_local(db, .Absent)?
+
+        w8_rs_single_i64(db, "SELECT COUNT(*) FROM lc", 120)?
+        {
+            let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let leaves = 0u64
+            let interiors = 0u64
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw >= 2u32 && f.layout is .Table(_, sl) {
+                    if sl.header.kind == PAGE_LEAF_TABLE {
+                        assert f.layout_local
+                        leaves += 1u64
+                    } else if sl.header.kind == PAGE_INTERIOR_TABLE {
+                        assert !f.layout_local
+                        interiors += 1u64
+                    }
+                }
+            }
+            assert leaves >= 2u64 && interiors >= 1u64
+        }
+
+        w8_rs_single_i64(db, "SELECT COUNT(*) FROM lc", 120)?
+        w8_rs_single_bound_i64(db, "SELECT COUNT(*) FROM lc WHERE id BETWEEN ?1 AND ?2", 20, 100, 81)?
+
+        let target_pg = 0u32
+        let target_low = 0i64
+        {
+            let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let slot = n
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw >= 2u32 && f.tag.version is .Main(_) && f.layout_local &&
+                   f.layout is .Table(_, sl) && sl.header.kind == PAGE_LEAF_TABLE &&
+                   sl.header.count >= 4u64 && proven_page(held.data[0].db.session.pager.pool, f.tag) {
+                    slot = fi
+                    break
+                }
+            }
+            assert slot < n
+            let .Some(f0) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+            let ticket = ticket_for(FrameId { raw: slot.to_u32() }, f0)
+            target_pg = f0.tag.page.raw
+            target_low = match f0.layout {
+                .Table(_, sl) => sl.low,
+                _ => fail Error.Corrupt,
+            }
+            let f = f0
+            f.layout = .Unchecked
+            f.layout_local = false
+            held.data[0].db.session.pager.pool.frames[slot] = .Some(f)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, ticket)?
+            let .Some(f1) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+            let (layout_ok, low1) = match f1.layout {
+                .Table(ep, sl) => (ep.raw == f1.content.raw, sl.low),
+                _ => (false, 0i64),
+            }
+            assert layout_ok && low1 == target_low
+            assert !f1.layout_local
+        }
+        assert target_pg >= 2u32
+        {
+            let held = match claim_db(db) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let slot = n
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw == target_pg && f.tag.version is .Main(_) && f.layout is .Table(_, _) {
+                    slot = fi
+                    break
+                }
+            }
+            assert slot < n
+            let .Some(f0) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+            let .Main(ep) = f0.tag.version else { fail Error.Corrupt }
+            proven_bits_forget(mut held.data[0].db.session.pager.pool.proven_main, ep.raw, target_pg.to_u64())
+            assert !proven_page(held.data[0].db.session.pager.pool, f0.tag) &&
+                proven_layout(held.data[0].db.session.pager.pool, f0.tag) is .Some
+            let ticket = ticket_for(FrameId { raw: slot.to_u32() }, f0)
+            let f = f0
+            f.layout = .Unchecked
+            f.layout_local = false
+            held.data[0].db.session.pager.pool.frames[slot] = .Some(f)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, ticket)?
+            let .Some(f1) = held.data[0].db.session.pager.pool.frames[slot] else { fail Error.Corrupt }
+            assert f1.layout is .Table && !f1.layout_local
+        }
+
+        w8_rs_single_bound_i64(db, "SELECT COUNT(*) FROM lc WHERE id BETWEEN ?1 AND ?2", target_low, target_low + 1i64, 2)?
+        assert_leaf_layout_local(db, target_pg, .MainOnly, .Absent)?
+
+        w8_rs_single_i64(db, "SELECT COUNT(*) FROM lc", 120)?
+        assert_leaf_layout_local(db, target_pg, .MainOnly, .Present)?
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+
+        // Freeblock-bearing leaves take verify_seek_page_slow_local on a fresh open.
+        assert api_exec(db, b"BEGIN;") == ABI_OK
+        assert api_exec(db, b"DELETE FROM lc WHERE id % 2 = 0;") == ABI_OK
+        assert api_exec(db, b"COMMIT;") == ABI_OK
+        assert api_exec(db, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        assert close_handle(db) == ABI_OK
+
+        let db2 = w9_open_wal(path, 512, true)?
+        assert api_exec(db2, b"BEGIN;") == ABI_OK
+        assert api_exec(db2, b"SELECT SUM(v) FROM lc;") == ABI_OK
+
+        // A warmed freeblock-bearing leaf rejects the fast verifier, so
+        // verify_seek_page_slow_local runs and itself sets layout_local = true.
+        assert_leaf_reverify_sets_local(db2, .Present)?
+
+        w8_rs_single_i64(db2, "SELECT COUNT(*) FROM lc", 60)?
+        let one_pg = 0u32
+        {
+            let held = match claim_db(db2) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let leaves = 0u64
+            let freeblock_leaves = 0u64
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw >= 2u32 && f.layout is .Table(_, sl) {
+                    if sl.header.kind == PAGE_LEAF_TABLE {
+                        assert f.layout_local
+                        leaves += 1u64
+                        if std.bytes.load_u16_be(held.data[0].db.session.pager.pool.slabs[fi].view_range(0, 8), 1) != 0u16 {
+                            freeblock_leaves += 1u64
+                        }
+                        if sl.low <= 1i64 && 1i64 <= sl.high { one_pg = f.tag.page.raw }
+                    }
+                }
+            }
+            assert leaves >= 1u64 && freeblock_leaves >= 1u64 && one_pg >= 2u32
+        }
+
+        assert api_exec(db2, b"UPDATE lc SET v = 999 WHERE id = 1;") == ABI_OK
+        {
+            let held = match claim_db(db2) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let seen_private = false
+            let priv_slot = n
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw == one_pg && f.tag.version is .Private(_) {
+                    seen_private = true
+                    priv_slot = fi
+                    assert !f.layout_local
+                }
+            }
+            assert seen_private && priv_slot < n
+
+            // patch_page: true -> false invalidation of layout_local.
+            let .Some(p0) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            let pt0 = ticket_for(FrameId { raw: priv_slot.to_u32() }, p0)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, pt0)?
+            let .Some(p1) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert p1.layout is .Table && p1.layout_local
+            let pt1 = ticket_for(FrameId { raw: priv_slot.to_u32() }, p1)
+            let pp1 = permit_page(held.data[0].db.session.pager, PageId { raw: one_pg }, .Existing)?
+            let pw1 = writable_known(mut held.data[0].db.session.pager, move pp1, pt1)?
+            patch_page(mut held.data[0].db.session.pager, move pw1, .Replace(0u32, b"\x0d"))?
+            let .Some(p2) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert p2.layout is .Unchecked && !p2.layout_local &&
+                p2.tag.page.raw == one_pg && p2.tag.version is .Private(_)
+
+            // commit_private_slot: true -> false invalidation of layout_local.
+            let ct0 = ticket_for(FrameId { raw: priv_slot.to_u32() }, p2)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, ct0)?
+            let .Some(c1) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert c1.layout is .Table && c1.layout_local
+            let ct1 = ticket_for(FrameId { raw: priv_slot.to_u32() }, c1)
+            let stp = tr_stamp_private(mut held.data[0].db.session.pager, PageId { raw: one_pg })?
+            let _ = commit_private_slot(mut held.data[0].db.session.pager, priv_slot, ct1, stp)?
+            let .Some(c2) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert c2.layout is .Unchecked && !c2.layout_local &&
+                c2.tag.page.raw == one_pg && c2.tag.version is .Private(_)
+
+            // restamp: true -> false invalidation of layout_local.
+            let rt0 = ticket_for(FrameId { raw: priv_slot.to_u32() }, c2)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, rt0)?
+            let .Some(r1) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert r1.layout is .Table && r1.layout_local
+            let _ = restamp(mut held.data[0].db.session.pager, FrameId { raw: priv_slot.to_u32() })?
+            let .Some(r2) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert r2.layout is .Unchecked && !r2.layout_local &&
+                r2.tag.page.raw == one_pg && r2.tag.version is .Private(_)
+
+            // edit_slab_page: true -> false invalidation, last before ROLLBACK.
+            let et0 = ticket_for(FrameId { raw: priv_slot.to_u32() }, r2)
+            let _ = cache_seek_layout(mut held.data[0].db.session.pager.pool, et0)?
+            let .Some(e1) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert e1.layout is .Table && e1.layout_local
+            let (hdr_kind, hdr_first, hdr_count, hdr_content, cell0_off) = match e1.layout {
+                .Table(_, sl) => {
+                    let usable = held.data[0].db.session.pager.pool.geometry.usable
+                    let slab = held.data[0].db.session.pager.pool.slabs[priv_slot].view_range(0, usable)
+                    (sl.header.kind, sl.header.first, sl.header.count, sl.header.content,
+                     std.bytes.load_u16_be(slab, sl.header.first).to_u64())
+                }
+                _ => fail Error.Corrupt,
+            }
+            let real_node = Node {
+                kind: node_kind(hdr_kind)?, first: hdr_first.to_u32(), count: hdr_count.to_u32(),
+                content: hdr_content.to_u32(), right: .None, free_bytes: 0u32,
+            }
+            let et1 = ticket_for(FrameId { raw: priv_slot.to_u32() }, e1)
+            let ep1 = permit_page(held.data[0].db.session.pager, PageId { raw: one_pg }, .Existing)?
+            let ew1 = writable_known(mut held.data[0].db.session.pager, move ep1, et1)?
+            let _ = edit_slab_page(mut held.data[0].db.session.pager, move ew1, PageId { raw: one_pg }, .Local(real_node, .Swap(0u32), cell0_off, true, empty_free_plan(), .Raw), b"okay")?
+            let .Some(e2) = held.data[0].db.session.pager.pool.frames[priv_slot] else { fail Error.Corrupt }
+            assert e2.layout is .Unchecked && !e2.layout_local &&
+                e2.tag.page.raw == one_pg && e2.tag.version is .Private(_)
+        }
+        assert api_exec(db2, b"ROLLBACK;") == ABI_OK
+
+        // Overflowing leaf: insert 600-byte BLOB row beyond max_local.
+        assert api_exec(db2, b"BEGIN;") == ABI_OK
+        assert api_exec(db2, b"INSERT INTO lc VALUES(200, zeroblob(600));") == ABI_OK
+        assert api_exec(db2, b"COMMIT;") == ABI_OK
+        assert api_exec(db2, b"PRAGMA wal_checkpoint(TRUNCATE);") == ABI_OK
+        assert close_handle(db2) == ABI_OK
+
+        let db3 = w9_open_wal(path, 512, true)?
+        assert api_exec(db3, b"BEGIN;") == ABI_OK
+        assert api_exec(db3, b"SELECT SUM(CASE WHEN typeof(v) = 'integer' THEN v ELSE 0 END) FROM lc;") == ABI_OK
+        w8_rs_check_bail_i64(db3, b"SELECT COUNT(*) FROM lc", 61)?
+
+        let ov_pg = 0u32
+        let ov_low = 0i64
+        {
+            let held = match claim_db(db3) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let found = false
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw >= 2u32 && f.layout is .Table(_, sl) &&
+                   sl.header.kind == PAGE_LEAF_TABLE && sl.low <= 200i64 && 200i64 <= sl.high {
+                    found = true
+                    ov_pg = f.tag.page.raw
+                    ov_low = sl.low
+                    assert !f.layout_local
+                }
+            }
+            assert found && ov_pg >= 2u32 && ov_low < 200i64
+        }
+
+        w8_rs_single_bound_i64(db3, "SELECT COUNT(*) FROM lc WHERE id BETWEEN ?1 AND ?2", ov_low, ov_low, 1)?
+        w8_rs_check_bail_i64(db3, b"SELECT COUNT(*) FROM lc", 61)?
+        assert_leaf_layout_local(db3, ov_pg, .Any, .Absent)?
+        assert api_exec(db3, b"COMMIT;") == ABI_OK
+
+        // Updating a previously all-local leaf to overflow makes resident COUNT(*) bail.
+        assert api_exec(db3, b"BEGIN;") == ABI_OK
+        assert api_exec(db3, b"UPDATE lc SET v = zeroblob(600) WHERE id = 1;") == ABI_OK
+        assert api_exec(db3, b"COMMIT;") == ABI_OK
+        assert api_exec(db3, b"BEGIN;") == ABI_OK
+        assert api_exec(db3, b"SELECT SUM(CASE WHEN typeof(v) = 'integer' THEN v ELSE 0 END) FROM lc;") == ABI_OK
+        w8_rs_check_bail_i64(db3, b"SELECT COUNT(*) FROM lc WHERE id BETWEEN 1 AND 199", 60)?
+        w8_rs_check_bail_i64(db3, b"SELECT COUNT(*) FROM lc", 61)?
+        {
+            let held = match claim_db(db3) { .Ok(c) => move c, .Err(_) => fail Error.Busy }
+            defer put_db(move held)
+            let n = held.data[0].db.session.pager.pool.frames.len()
+            let seen = false
+            for fi in 0..n {
+                if held.data[0].db.session.pager.pool.frames[fi] is .Some(f) &&
+                   f.tag.page.raw >= 2u32 && f.tag.version is .Wal(_, _) &&
+                   f.layout is .Table(_, sl) &&
+                   sl.header.kind == PAGE_LEAF_TABLE && sl.low <= 1i64 && 1i64 <= sl.high {
+                    seen = true
+                    assert !f.layout_local
+                }
+            }
+            assert seen
+        }
+        assert api_exec(db3, b"COMMIT;") == ABI_OK
+        assert close_handle(db3) == ABI_OK
+    }
+}
+
+test "scan_index_leaf_int_eq matches compact integer keys and stops for fallback on other cells" {
+    let page: Vec<u8> = Vec.filled(512, 0)
+    // Compact PAGE_LEAF_INDEX cells: [len, 3, t0, t1, key..., rowid...].
+    // Valid pointer at offset 4 (inside the 8-byte page header) to isolate the first >= 8 check.
+    page[4] = 0; page[5] = 128
+    // Slot 0 at 128: (key=7, rowid=10)
+    page[8] = 0; page[9] = 128
+    page[128] = 5; page[129] = 3; page[130] = 1; page[131] = 1; page[132] = 7; page[133] = 10
+    // Slot 1 at 144: (key=7, rowid=20)
+    page[10] = 0; page[11] = 144
+    page[144] = 5; page[145] = 3; page[146] = 1; page[147] = 1; page[148] = 7; page[149] = 20
+    // Slot 2 at 506..512 (tail of page, exercises fast_page_int_short): (key=7, rowid=30)
+    page[12] = 1; page[13] = 250
+    page[506] = 5; page[507] = 3; page[508] = 1; page[509] = 1; page[510] = 7; page[511] = 30
+    // Slot 3 at 160: (key=8, rowid=40)
+    page[14] = 0; page[15] = 160
+    page[160] = 5; page[161] = 3; page[162] = 1; page[163] = 1; page[164] = 8; page[165] = 40
+
+    let h = PageLayout { kind: PAGE_LEAF_INDEX, first: 8, count: 4, content: 128 }
+    let rids = [0i64; 4]
+    let ats = [0i64; 4]
+    let (m, next_at, done) = scan_index_leaf_int_eq(page.view_of(), h, 0, 7, 0, 100, 4, mut rids, mut ats)
+    assert m == 3
+    assert next_at == 3
+    assert done
+    assert rids[0] == 10 && rids[1] == 20 && rids[2] == 30
+    assert ats[0] == 1 && ats[1] == 2 && ats[2] == 3
+
+    let (mf, nf, df) = scan_index_leaf_int_eq(page.view_of(), h, 0, 7, 15, 25, 4, mut rids, mut ats)
+    assert mf == 1
+    assert nf == 3
+    assert df
+    assert rids[0] == 20
+    assert ats[0] == 2
+
+    let (mc, nc, dc) = scan_index_leaf_int_eq(page.view_of(), h, 0, 7, 0, 100, 2, mut rids, mut ats)
+    assert mc == 2
+    assert nc == 2
+    assert !dc
+
+    let h3 = PageLayout { kind: PAGE_LEAF_INDEX, first: 8, count: 3, content: 128 }
+    let (me, ne, de) = scan_index_leaf_int_eq(page.view_of(), h3, 0, 7, 0, 100, 3, mut rids, mut ats)
+    assert me == 3
+    assert ne == 3
+    assert de
+
+    let (ok2, k2, r2) = read_arity1_int_cell(page.view_of(), h, 2)
+    assert ok2
+    assert k2 == 7
+    assert r2 == 30
+    assert !read_arity1_int_cell(page.view_of(), h, 4).0
+    let hbad = PageLayout { kind: PAGE_LEAF_INDEX, first: 4, count: 1, content: 128 }
+    assert !read_arity1_int_cell(page.view_of(), hbad, 0).0
+
+    // Serial 8 (0) and 9 (1) constant integers, followed by REAL (7), NULL (0), or TEXT (15).
+    let bad: [(u8, u8); 3] = [(7, 12), (0, 4), (15, 5)]
+    let hb = PageLayout { kind: PAGE_LEAF_INDEX, first: 8, count: 2, content: 128 }
+    for (st, total) in bad {
+        let bp: Vec<u8> = Vec.filled(512, 0)
+        // Slot 0: (key=0 [serial 8], rowid=1 [serial 9])
+        bp[8] = 0; bp[9] = 128
+        bp[128] = 3; bp[129] = 3; bp[130] = 8; bp[131] = 9
+        // Slot 1: non-integer key serial type
+        bp[10] = 0; bp[11] = 160
+        bp[160] = total; bp[161] = 3; bp[162] = st; bp[163] = 1
+        let (mb, nb, db) = scan_index_leaf_int_eq(bp.view_of(), hb, 0, 0, 0, 100, 4, mut rids, mut ats)
+        assert mb == 1
+        assert nb == 1
+        assert !db
+        assert rids[0] == 1
+        assert ats[0] == 1
+    }
+}

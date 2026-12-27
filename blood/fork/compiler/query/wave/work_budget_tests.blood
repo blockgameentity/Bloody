@@ -1,0 +1,1893 @@
+namespace blood.query;
+
+// Work budgets as exact counters (`WorkLedger`), never a clock: one program at two sizes must do
+// the same warm work, and a cold check of the larger one must run the parallel frontier.
+// Twelve files and four workers sit above both scheduler cliffs the CLI applies: more than eight
+// files fan ingest out (`blood.drive.qv2_workers`), and 64 or more seeds with more than one
+// worker enter `frontier_phase`.
+
+priv const BUDGET_FILES: u64 = 12
+priv const BUDGET_WORKERS: u64 = 4
+
+test "failed rebase writes leave the accepted seal and both lazy readers usable" {
+    let cut_after_staging = false
+    for cut in 1..160 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                let request = cutoff_request()
+                std.sys.Fs.make_dir_all(request.cache_dir)?
+                let pin = log_pin()?
+                let wave = Wave { domains: request.domains, parameters: Map.new() }
+                let cache = open_cache(pin, request)?
+                // Two small runs force the next install to rebase both packs.
+                for i in 1..4 {
+                    let product = member_product(blood_core.DefId { hi: 7, lo: i }, .Link)
+                    let probe = blood_core.Probe { product, domain: request.domains.link }
+                    let word = cache.ordinals.task(product)?
+                    let out = log_output(i)
+                    let facet = stage_blob(mut cache, product, out, blood_core.projection(out), .None)?
+                    wave.computed.insert(product, [out])
+                    replace_memo(mut cache, word, .Some(Memo { probe, reads: [], peers: [], outputs: [facet] }))?
+                    if i < 3 { engine_install(mut cache, request, pin.fence, mut wave) }
+                }
+                let parent = read_seal(request.cache_dir)?
+                assert parent.image.length - parent.image.base > parent.image.base / 4
+                let reader = open_cache(pin, request)?
+                assert reader.rows.len() == 0 && reader.ordinals.values.len() == 0
+                let staged = cache.stats.work.staged_segment_bytes
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                engine_install(mut cache, request, pin.fence, mut wave)
+                if read_seal(request.cache_dir)? != parent { continue }
+                if cache.stats.work.staged_segment_bytes > staged { cut_after_staging = true }
+                assert cache.ordinals.prefix == parent.intern_len
+                assert open_cache(pin, request)?.parent == .Some(parent)
+                let product = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Link)
+                let probe = blood_core.Probe { product, domain: request.domains.link }
+                let row = read_memo(mut reader, probe)? ?? fail NotFound {}
+                assert read_blob(mut reader, output_key(product, .DevInput), row.outputs[0].blob)? == log_output(2)
+            }
+        }
+    }
+    assert cut_after_staging
+}
+
+test "a pinned close can verify a bake through another root's lazy helper" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let first = blood_core.DefId { hi: IMAGE_WRITER, lo: 3 }
+            let one = member_product(first, .Test)
+            let two = member_product(blood_core.DefId { hi: IMAGE_WRITER, lo: 4 }, .Test)
+            let q = image_request(first, .Test)
+            q.scope = .Roots([one, two])
+            let source = "fn helper() -> u64 { 42 }\nconst C: u64 = helper()\ntest \"t1\" { let _ = helper() }\ntest \"t2\" { let _ = C }"
+            let green = real_check(source, q)?
+            assert green.selected_link(one)?.units.len() == 2
+            assert green.selected_link(two)?.units.len() == 1
+            let changed = std.text.replace(source, "let _ = helper()", "let _ = helper() + 1")
+            let warm = real_check("/// doc\n$changed", q)?
+            assert warm.is_clean()
+            // Close t2 first. Its constant depends on the digest of helper's
+            // body, but only t1 needs the body itself at runtime.
+            let program = warm.closed(two)?
+            assert program.consts.len() == 1
+        }
+    }
+}
+
+test "an equal fresh projection pays for the shared path once and never certifies it for another pin" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let cache = engine_fresh(log_pin()?, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new() }
+            let leaf = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check)
+            let _ = wave.produced.insert(leaf)
+            wave.computed.insert(leaf, [log_output(1)])
+            let prior = leaf
+            let digest = blood_core.projection(log_output(1)).digest
+            let shared = 0u32
+            for i in 2..20 {
+                // Two callers share the last edge of a chain. Only its leaf
+                // has run on the new pin, with the same bytes as before.
+                let product = member_product(blood_core.DefId { hi: 7, lo: i }, .Check)
+                let probe = blood_core.Probe { product, domain: request.domains.check }
+                let target = output_key(prior, .DevInput)
+                let read = observe_node(mut cache.ordinals, product, blood_core.Read { selector: .Output(target), seen: .Present(digest) })?
+                let out = log_output(i)
+                let facet = stage_blob(mut cache, product, out, blood_core.projection(out), .None)?
+                let memo = Memo { probe, reads: [read], peers: [], outputs: [facet] }
+                if i < 18 {
+                    let task = cache.ordinals.task(product)?
+                    replace_memo(mut cache, task, .Some(move memo))?
+                    prior = product
+                    digest = blood_core.projection(out).digest
+                    continue
+                }
+                if i == 18 { shared = read }
+                let root: Vec<Memo> = [move memo]
+                assert read == shared && reads_hold(mut cache, mut wave, root.view_of())?
+                assert wave.held.contains(shared) && !wave.verified_clean.contains(product)
+                // The same edge, but a different pin: the new answer wins.
+                let changed = Wave { domains: request.domains, parameters: Map.new() }
+                let _ = changed.produced.insert(leaf)
+                changed.computed.insert(leaf, [log_output(0)])
+                assert !reads_hold(mut cache, mut changed, root.view_of())?
+                assert !changed.held.contains(shared)
+            }
+        }
+    }
+}
+test "one unit asks for all its constants together and reopens them together" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let n: u64 = 32
+            let text = ""
+            let names: Vec<str> = []
+            for i in 0..n {
+                text.push("const C$i: u64 = 1\n")
+                names.push("C$i")
+            }
+            text.push("fn main() -> u64 { ${std.text.join(names, " + ")} }\n")
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: n + 1 }
+            let root = member_product(id, .Link)
+            let req = image_request(id, .Link)
+            for cold in [true, false] {
+                let cs = real_check(text, req)?
+                assert cs.result.stats.seal_hit != cold
+                let program = cs.closed(root)?
+                assert program.consts.len() == n
+                let stats = cs.ledger()
+                assert stats.work.close_passes == 1
+                assert stats.rerun[phase_code(.Unit)] + stats.rerun[phase_code(.CountedUnit)] <= 3
+            }
+            let broken = std.text.replace(text, "C17: u64 = 1", "C17: u64 = false")
+            let warm = real_check(broken, req)?
+            budget_refused(mut warm, root)
+            let back = real_check(text, req)?
+            assert back.result.stats.seal_hit
+            let restored = back.closed(root)?
+            assert restored.consts.len() == n
+            assert back.ledger().work.close_passes == 1
+            req.mode = .Cold
+            let refused = real_check(broken, req)?
+            budget_refused(mut refused, root)
+        }
+    }
+}
+
+test "a type ring reads each member once across external signature demands" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let pair = "struct A { next: buf<B>, x: X, y: Y }\nstruct B { prev: buf<A>, z: Z }"
+            let tags = "struct X { n: u8 }\nstruct Y { n: u8 }\nstruct Z { n: u8 }"
+            let text = "$pair\n$tags\nfn pick(k: A) -> u8 { k.x.n }"
+            let pick = blood_core.DefId { hi: 7, lo: 6 }
+            let request = cutoff_request()
+            request.scope = .Roots([member_product(pick, .Access)])
+            let cs = real_check(text, request)?
+            assert cs.is_clean() && cs.result.stats.checks == 1
+            assert cs.ledger().work.nominal_loads == 2
+        }
+    }
+}
+
+priv fn budget_chain(n: u64) -> str {
+    let text = "fn f0() -> u64 { 3 }\n"
+    for i in 1..(n - 1) { text.push("fn f$i() -> u64 { f${i - 1}() }\n") }
+    text.push("fn main() -> u64 { f${n - 2}() }\n")
+    text
+}
+
+test "one selected caller settles a deep chain without native recursion" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let n: u64 = 512
+            let main = blood_core.DefId { hi: 7, lo: n }
+            let request = cutoff_request()
+            request.scope = .Roots([member_product(main, .Access)])
+            request.copy_answers = false
+            let answer = real_check(budget_chain(n), request)?
+            assert answer.is_clean()
+            assert answer.result.stats.completed == 1 && answer.result.stats.checks == n
+            assert answer.ledger().work.solve_depth >= n
+        }
+    }
+}
+
+test "a full close reads a chain once, including after a sealed replay" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let n: u64 = 16
+            let text = budget_chain(n)
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: n }
+            let root = member_product(id, .Link)
+            let request = image_request(id, .Link)
+            for cold in [true, false] {
+                let cs = real_check(text, request)?
+                assert cs.result.stats.seal_hit != cold
+                assert cs.result.stats.roots == 1 && cs.result.stats.completed == 1
+                let plan = cs.selected_link(root)?
+                let program = cs.closed(root)?
+                let work = cs.ledger().work
+                assert program.graph_nodes.len() == n && plan.units.len() == n
+                assert work.close_passes == 1 && work.close_reads <= 5 * n
+                assert (work.link_bytes != 0) == cold
+                assert cs.selected_inputs(root, plan.units)?.len() == n
+            }
+        }
+    }
+}
+
+// Cold ratchets at 128 functions, measured on this commit (the counts are deterministic: a frontier
+// worker reads one fixed horizon). They fail the moment a cold check solves more groups outside the
+// frontier or accepts fewer proposals inside it. This graph has no recursive components.
+// A parentless cold seal holds no forward page
+// to scan, so it must never fall back to one foreign reader scan.
+priv const COLD_SERIAL_SOLVES_MAX: u64 = 0
+priv const COLD_POOL_READY_MIN: u64 = 384
+
+/// `n` functions in strata of sixteen across twelve namespaces, each calling two in the stratum
+/// below. `edited` is a leaf with one caller at every size, so a warm edit to it has the same
+/// neighbourhood at 16 and at 128.
+priv fn budget_units(n: u64, edit: u64) -> Vec<blood.ingest.DeltaOp> {
+    let texts: Vec<str> = []
+    for k in 0..BUDGET_FILES { texts.push("namespace app.m$k;\n") }
+    texts[0].push("fn edited(x: u64) -> u64 { x + $edit }\n")
+    for i in 0..n {
+        let body = if i == 0 { "app.m0.edited(x)" } else if i < 16 { "x + $i" } else {
+            let a = i - 16
+            let b = i - 15
+            "app.m${a % BUDGET_FILES}.f$a(x) + app.m${b % BUDGET_FILES}.f$b(x)"
+        }
+        texts[i % BUDGET_FILES].push("fn f$i(x: u64) -> u64 { $body }\n")
+    }
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for k in 0..BUDGET_FILES {
+        ops.push(blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: "m$k.blood", batch: "app", text: texts[k].clone() } })
+    }
+    ops
+}
+
+/// One process: recover the store, bind the files, check.
+priv fn budget_check(dir: str, n: u64, edit: u64, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    let owner = blood.store_v2.recover_tip("$dir/store")?
+    let delta = blood.ingest.IngestDelta { ops: budget_units(n, edit) }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], request.workers, Map.new<blood.PackageId, str>(), mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    QuerySession.check(move owner, request)?
+}
+
+priv struct BudgetRun {
+    priv clean: bool, priv cold: QueryStats, priv repeat: QueryStats, priv edit: QueryStats
+    /// K2 pages a new session reads to open the store, and the node pairs a new session compares
+    /// to admit the one-edit delta and the whole history from genesis.
+    priv open_pages: u64, priv edit_delta: u64, priv genesis_delta: u64
+}
+
+/// A cold check, the same check again, then one body edit to `edited`, each in a new process.
+priv fn budget_run(n: u64) -> BudgetRun needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    let dir = "/n$n"
+    std.sys.Fs.make_dir_all("$dir/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("$dir/store", 7, "app", mut cuts)?
+    let request = cutoff_request()
+    request.cache_dir = "$dir/cache"
+    request.workers = BUDGET_WORKERS
+    let cold = budget_check(dir, n, 1, request)?
+    let repeat = budget_check(dir, n, 1, request)?
+    let edit = budget_check(dir, n, 2, request)?
+    let opened = blood.store_v2.recover_tip("$dir/store")?
+    let open_pages = opened.reads().pages
+    opened.admit_delta(repeat.result.owner.head)?
+    let genesis = blood.store_v2.recover_tip("$dir/store")?
+    genesis.admit_delta(blood.store_v2.Store.new(7, "app").head().id())?
+    BudgetRun {
+        clean: cold.is_clean() && repeat.is_clean() && edit.is_clean(), cold: cold.ledger(), repeat: repeat.ledger(), edit: edit.ledger()
+        open_pages, edit_delta: opened.reads().delta_nodes, genesis_delta: genesis.reads().delta_nodes
+    }
+}
+
+test "a warm body edit costs the same at 16 and 128 functions, and a cold 128 runs the parallel frontier" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let runs: Vec<BudgetRun> = [budget_run(16)?, budget_run(128)?]
+            for r in runs {
+                assert r.clean
+                // The same question again: the seal answers, nothing is produced or faulted in.
+                assert r.repeat.seal_hit && r.repeat.producers == 0 && r.repeat.work.blobs_read == 0
+                assert r.repeat.work.projected_units == 0 && r.repeat.work.staged_segment_bytes == 0
+            }
+            let large = runs.pop() ?? fail NotFound {}
+            let small = runs.pop() ?? fail NotFound {}
+            // Zero slope: one body edit does the same work beside 16 or 128 unrelated functions.
+            assert large.edit.producers == small.edit.producers && large.edit.producers <= 12
+            assert large.edit.work.blobs_read == small.edit.work.blobs_read
+            // Every read the edit records is an observation, and neither size records one the other misses.
+            assert small.edit.work.observations > 0 && large.edit.work.observations == small.edit.work.observations
+            // K2: opening grows with tree depth only, one edit's delta follows one changed path, and
+            // the whole history from genesis is linear in size (8x the functions, never 64x the walk).
+            assert large.open_pages < 2 * small.open_pages
+            assert small.edit_delta != 0 && large.edit_delta <= 2 * small.edit_delta
+            assert small.genesis_delta != 0 && large.genesis_delta <= 8 * small.genesis_delta
+            // Even the small wave uses the frontier. Both sizes stay out of the ring solver.
+            assert small.cold.work.pool_ready >= 3 * 16 && large.cold.work.pool_ready >= COLD_POOL_READY_MIN
+            assert large.cold.work.serial_group_solves <= COLD_SERIAL_SOLVES_MAX
+            assert large.cold.work.foreign_scans == 0 && large.cold.work.observations > 0
+        }
+    }
+}
+
+test "a cold check waits on each member's own Check instead of running a doomed Access pass" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/own"
+            std.sys.Fs.make_dir_all("$dir/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("$dir/store", 7, "app", mut cuts)?
+            let request = cutoff_request()
+            request.cache_dir = "$dir/cache"
+            request.workers = BUDGET_WORKERS
+            let cold = budget_check(dir, 16, 1, request)?
+            assert cold.is_clean()
+            let stats = cold.ledger()
+            // Every Access is a root seeded beside its own Check. Only `f0` calls another
+            // member, so only its Access can still wait, on that callee's loan.
+            assert stats.passes[phase_code(.Access)] >= 17 && stats.rerun[phase_code(.Access)] <= 1
+            assert stats.work.serial_group_solves == 0
+        }
+    }
+}
+
+priv fn budget_refused(mut cs: QuerySession, root: blood_core.Product) needs { std.sys.Fs } {
+    assert !cs.is_clean() && cs.result.stats.failed_roots == 1
+    assert (try cs.selected_link(root)) is .Err(.Unsettled)
+    assert (try cs.closed(root)) is .Err(.Unsettled)
+}
+
+test "a pinned close collects the layouts of many constants on one sealed replay" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let n: u64 = 12
+            let text = ""
+            let refs: Vec<str> = []
+            for i in 0..n {
+                text.push("struct S$i { v: u64 }\nconst C$i: S$i = S$i { v: 1 }\n")
+                refs.push("C$i.v")
+            }
+            text.push("fn main() -> u64 { ${std.text.join(refs, " + ")} }\n")
+            text.push("fn other() -> u64 { 1 }\n")
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: n * 2 + 1 }
+            let root = member_product(id, .Link)
+            let req = image_request(id, .Link)
+            let first = real_check(text, req)?
+            assert first.is_clean()
+            // An unrelated leaf edit: the link and every ladder row stay on the clean prefix.
+            let edited = std.text.replace(text, "fn other() -> u64 { 1 }", "fn other() -> u64 { 2 }")
+            assert edited != text
+            let warm = real_check("/// doc\n$edited", req)?
+            assert warm.is_clean()
+            let program = warm.closed(root)?
+            assert program.consts.len() == n
+            assert warm.ledger().work.close_passes == 1
+        }
+    }
+}
+
+/// A nominal ladder `levels` edges deep behind one constant: `S0` is a struct, every odd level an
+/// enum carrying the level below, every even level a struct holding it. `main` names only the top
+/// level and its constant, so each lower level is one more signature edge from the root.
+priv fn budget_ladder(levels: u64) -> str {
+    let text = "struct S0 { v: u64 }\n"
+    for i in 1..(levels + 1) {
+        if i % 2 == 1 { text.push("enum S$i {\n    A(S${i - 1})\n    B\n}\n") }
+        else { text.push("struct S$i { a: S${i - 1}, n: u64 }\n") }
+    }
+    text.push("const C: S$levels = S$levels { a: .B, n: 1 }\n")
+    text.push("fn main() -> u64 { C.n }\n")
+    text
+}
+
+test "a close opens a whole nominal ladder from its top rung and closes it as a cold close does" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let levels: u64 = 8
+            let text = budget_ladder(levels)
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: levels + 3 }
+            let root = member_product(id, .Link)
+            let req = image_request(id, .Link)
+            assert real_check(text, req)?.is_clean()
+            let warm = real_check(text, req)?
+            assert warm.result.stats.seal_hit
+            // A wave that trusts its clean prefix has replayed none of the rungs. A walk learns one
+            // signature edge level per pass, so it used to stop once per rung; the close now opens
+            // the whole ladder from the top rung alone before its first walk.
+            for lo in 1..(levels + 2) {
+                let rung = blood_core.DefId { hi: IMAGE_WRITER, lo }
+                let _ = warm.reader.wave.computed.remove(member_product(rung, .Contract))
+                let _ = warm.reader.wave.memo.signatures.remove(rung)
+                let _ = warm.reader.wave.memo.fields.remove(rung)
+            }
+            let pin = warm.reader.cache.pin.fence
+            let recorder = WaveRecorder { at: pin.head, product: root }
+            let seen = Set.new<blood_core.DefId>()
+            let top = blood_core.DefId { hi: IMAGE_WRITER, lo: levels + 1 }
+            open_layout_closure(mut warm.reader.owner, mut warm.reader.cache, pin, mut warm.reader.wave, mut recorder, mut seen, [top])?
+            // S8 down to S1 are signature edges. S0, a plain value payload, is no edge of S1: the
+            // unit's own nominals name it, and the close seeds those too.
+            assert seen.len() == levels && warm.reader.cache.stats.work.close_preopened == levels
+            for lo in 2..(levels + 2) {
+                assert warm.reader.wave.computed.contains(member_product(blood_core.DefId { hi: IMAGE_WRITER, lo }, .Contract))
+            }
+            let program = warm.closed(root)?
+            let work = warm.ledger().work
+            assert work.close_passes == 1 && work.close_retries == 0
+            assert work.close_miss_signature + work.close_miss_fields + work.close_miss_const + work.close_miss_input == 0
+            let cold = cold_at_tip(req)?
+            let fresh = cold.closed(root)?
+            assert program.nominal_order == fresh.nominal_order && program.nominal_order.len() == levels + 1
+            assert program.sigs.lineages == fresh.sigs.lineages && program.sigs.defs == fresh.sigs.defs
+            assert program.consts.len() == 1 && fresh.consts.len() == 1
+            assert [u.content for u in program.units] == [u.content for u in fresh.units]
+            assert warm.replay_evidence()?.0 == cold.replay_evidence()?.0
+        }
+    }
+}
+
+test "a pinned close opens constants used only by the selected runtime" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let n: u64 = 8
+            let text = ""
+            let refs: Vec<str> = []
+            for i in 0..n {
+                text.push("const C$i: u64 = 1\n")
+                refs.push("C$i")
+            }
+            text.push("fn main() -> u64 { 4 }\nfn shim() -> u64 { ${std.text.join(refs, " + ")} }\n")
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: n + 1 }
+            let root = member_product(id, .Link)
+            let req = image_request(id, .Link)
+            let rt = RuntimeRoot { name: "std.rt.monotonic_ns", id: blood_core.DefId { hi: IMAGE_WRITER, lo: n + 2 } }
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "aarch64-apple-darwin", dev_image: true, runtime: [rt] }))
+            let first = real_check(text, req)?
+            assert first.is_clean()
+            let warm = real_check(text, req)?
+            assert warm.result.stats.seal_hit
+            let program = warm.closed(root)?
+            assert program.consts.len() == n
+            // The shim is a unit but no graph node: its constants open from its body, before the walk.
+            let work = warm.ledger().work
+            assert work.close_passes == 1 && work.close_retries == 0 && work.close_miss_input == 0
+        }
+    }
+}
+
+/// The `.Fields` output reads one Contract's memo records, as task word ordinals.
+priv fn budget_fields_reads(mut cs: QuerySession, req: QueryRequest, id: blood_core.DefId) -> Vec<u64> needs { std.sys.Fs } fails { CacheFault, NotFound } {
+    let probe = blood_core.Probe { domain: req.domains.at(.Contract), product: member_product(id, .Contract) }
+    let memo = read_memo(mut cs.reader.cache, probe)? ?? fail NotFound {}
+    let out: Vec<u64> = []
+    for ordinal in memo.reads {
+        let .Output { task, facet, .. } = cs.reader.cache.ordinals.observation(ordinal)? else { continue }
+        if facet is .Fields { out.push(task.to_u64()) }
+    }
+    out
+}
+
+test "a nominal ladder's contracts read only their direct field dependency" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let levels: u64 = 8
+            let cs = real_check(budget_ladder(levels), req)?
+            assert cs.is_clean()
+            let ids = Map.new<str, blood_core.DefId>()
+            for answer in cs.result.answers {
+                let .Member(id) = answer.product.subject else { continue }
+                if cs.binding(id) is .Some(name) { ids.insert(name.label.clone(), id) }
+            }
+            for i in 0..(levels + 1) {
+                let id = ids.get_cloned("S$i") ?? fail NotFound {}
+                let fields = budget_fields_reads(mut cs, req, id)?
+                if i == 0 {
+                    assert fields.len() == 0
+                } else {
+                    let lower = ids.get_cloned("S${i - 1}") ?? fail NotFound {}
+                    let lower_word = cs.reader.cache.ordinals.task(member_product(lower, .Contract))?
+                    assert fields.len() == 1 && fields[0] == lower_word
+                }
+            }
+        }
+    }
+}
+
+/// One cold CutoffStage check of the seeded store in its own cache directory.
+priv fn budget_cold_stats(dir: str, move scope: QueryScope, workers: u64) -> QueryStats
+    needs { std.sys.Fs, std.sys.Process }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let request = cutoff_request()
+    request.cache_dir = dir.clone()
+    request.workers = workers
+    request.scope = scope
+    let result = run_query(blood.store_v2.recover_tip("/store")?, CutoffStage<WaveRecorder> {}, request, .WhenClean)?.result
+    assert result.issues.len() == 0
+    result.stats
+}
+
+/// Cold roots list each member's Contract below its Check (`seed_key`), so past one frontier tile
+/// no Check waits on its own header on the round-barrier path (`workers = 1`). On the barrier-free
+/// DAG path (`run_frontier_dag`), `CutoffStage` refuses the joint Contract offer (so
+/// `await_contract` does not park a Check), and fewer than `BUDGET_WORKERS * DAG_PACKET_MAX`
+/// Contracts can remain unadmitted when Check dispatch starts, bounding reruns strictly below that
+/// window. Listed Check and Access roots keep the old shape, where every Check waits once. A
+/// skipped package seeds no Contract either.
+test "cold roots settle every own Contract before its Check and skip it with the package" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let n = FRONTIER_TILE + FRONTIER_TILE / 2
+            let edits: Vec<blood_core.EditOp> = []
+            let roots: Vec<blood_core.Product> = []
+            for i in 1..(n + 1) {
+                let body = draft_definition(cutoff_member("", "x", "u64", "v$i", []))?
+                let birth = blood_core.Birth.Fresh(blood_core.DraftId { index: i.to_u32() })
+                edits.push(.CreateDef { birth, name: blood.store_v2.named("main", "seeded", "m$i"), body })
+                let id = blood_core.DefId { hi: 7, lo: i }
+                roots.push(member_product(id, .Check))
+                roots.push(member_product(id, .Access))
+            }
+            let owner = blood.store_v2.recover_tip("/store")?
+            let _ = ingest_k2(mut owner, move edits)?
+            owner.publish(mut cuts)?
+            let check = phase_code(.Check)
+            let ws_barrier = budget_cold_stats("/cold/ws-barrier", .Workspace([]), 1)?
+            let ws = budget_cold_stats("/cold/ws", .Workspace([]), BUDGET_WORKERS)?
+            let listed = budget_cold_stats("/cold/roots", .Roots(move roots), BUDGET_WORKERS)?
+            let skipped = budget_cold_stats("/cold/skip", .Default(["main"]), BUDGET_WORKERS)?
+            // Contract is no verdict root: the same n verdicts, checks and completions either way.
+            assert ws_barrier.roots == n
+            assert ws_barrier.completed == n
+            assert ws_barrier.checks == n
+            assert ws_barrier.work.dag_packets == 0
+            assert ws_barrier.rerun[check] == 0
+            assert ws.roots == n && ws.completed == n && ws.checks == n
+            assert listed.roots == n && listed.completed == n && listed.checks == n
+            if ws.work.dag_packets == 0 {
+                assert ws.rerun[check] == 0
+            } else {
+                assert ws.rerun[check] < BUDGET_WORKERS * DAG_PACKET_MAX
+            }
+            assert listed.rerun[check] >= n
+            assert skipped.roots == 0 && skipped.producers == 0 && skipped.passes[phase_code(.Contract)] == 0
+        }
+    }
+}
+
+test "a wide pool takes four frontier tiles per round and a narrow one keeps one" {
+    assert frontier_tile(1) == FRONTIER_TILE && frontier_tile(4) == 1024 && frontier_tile(15) == FRONTIER_TILE
+    assert frontier_tile(16) == 4096 && frontier_tile(32) == FRONTIER_TILE * 4
+}
+
+/// `QueryStage` behind one extra own-Binding read on Contract. A joint offer then records a read,
+/// so this stage refuses it, and the frontier never waits a Check on its own Contract for it.
+@derive(Copy)
+priv struct SoloContractStage {}
+
+impl blood_core.Stage<WaveRecorder> for SoloContractStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product.phase is .Contract && product.subject is .Member(id) {
+            let _ = required(mut ctx, .Input(blood.store_v2.member(id, .Binding)))?
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+/// One cold check of `src` in its own cache directory, listing only each member's Check.
+priv fn budget_listed_checks<S: blood_core.Stage<WaveRecorder> + std.Copy>(dir: str, src: str, n: u64, stage: S) -> QueryStats needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    std.sys.Fs.make_dir_all(dir)?
+    let request = cutoff_request()
+    request.cache_dir = dir.clone()
+    request.workers = BUDGET_WORKERS
+    request.scope = .Roots([member_product(blood_core.DefId { hi: 7, lo: i }, .Check) for i in 1..(n + 1)])
+    let result = run_query(real_owner(src)?, stage, request, .WhenClean)?.result
+    assert result.issues.len() == 0
+    result.stats
+}
+
+/// Listed Check roots seed no Contract, so every Check's first pass used to stop at its own
+/// signature (`qt_types_start`) and retry. A joining stage waits on that Contract instead: the
+/// same leaves rerun at least one pass fewer per Check than a stage that refuses the offer.
+test "a cold Check waits on its own Contract instead of running a pass that only asks for it" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let n: u64 = 8
+            let src = ""
+            for i in 1..(n + 1) { src.push("fn f$i(x: u64) -> u64 { x + $i }\n") }
+            let check = phase_code(.Check)
+            let joined = budget_listed_checks("/joined", src, n, QueryStage<WaveRecorder> {})?
+            let solo = budget_listed_checks("/solo", src, n, SoloContractStage {})?
+            assert joined.checks == n && solo.checks == n
+            assert solo.rerun[check] >= n && joined.rerun[check] + n <= solo.rerun[check]
+        }
+    }
+}
+
+/// Open rank-gate states (`.Open`, `cut == 0`, `cut == u32.MAX`, and unranked `u32.MAX` fallback
+/// strata) must not latch `rank_floor` to `u32.MAX` when arrivals refill `bands` before advance.
+test "rank_floor does not latch open at u32.MAX across continuous frontier arrivals" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let req = cutoff_request()
+        let store = blood.store_v2.Store.new(7, "rank")
+        let c = engine_fresh(CacheStamp { snapshot: store.head(), fence: store.fence() }, req)
+        let w = Wave { domains: req.domains, parameters: Map.new(), ranked: true }
+        let _ = w.invalidated.insert(member_product(blood_core.DefId { hi: 99, lo: 0 }, .Access))
+        let f = ReadyFrontier {
+            bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64), solve_width: 1,
+        }
+        let max = std.u32.MAX
+        // `.Tried(4)` -> `.Open(4)` keeps `rank_floor` at 0; real loop order re-arms at `cut == 5`.
+        for (lo, rank) in [(1u64, 10u32), (2u64, 20u32)] {
+            let arrival = f.enqueue(member_product(blood_core.DefId { hi: 99, lo }, .Access), 1)
+            f.rank_wait.push(ReadyTask { rank, arrival })
+        }
+        for (want_cap, want_floor) in [(10u32, 10u32), (max, 0u32)] {
+            f.at[5] = f.bands[5].len()
+            w.cut = .Some(4)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+        }
+        assert f.rank_fallback is .Open(p) && p == 4
+        f.at[5] = f.bands[5].len()
+        let _ = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 3 }, .Access), 1)
+        // Stay open at 4, re-arm at 5, and re-arm after transient `0` and all-settled `u32.MAX`.
+        for (cut, want_cap, want_floor) in [
+            (4u32, max, 0u32), (5u32, 5u32, 5u32),
+            (0u32, max, 5u32), (6u32, 6u32, 6u32),
+            (max, max, 6u32), (7u32, 7u32, 7u32),
+        ] {
+            w.cut = .Some(cut)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+            if cut == 5 { assert f.rank_fallback is .Idle }
+        }
+        // Unranked `u32.MAX` stratum opens directly (no partial-drain bounce), then re-arms at 8.
+        for lo in [4u64, 5u64] {
+            let arrival = f.enqueue(member_product(blood_core.DefId { hi: 99, lo }, .Access), 1)
+            f.rank_wait.push(ReadyTask { rank: max, arrival })
+        }
+        f.at[5] = f.bands[5].len()
+        for (cut, want_cap, want_floor, step) in [
+            (7u32, max, 0u32, 1u64), (7u32, max, 0u32, 0u64), (8u32, 8u32, 8u32, 0u64),
+        ] {
+            w.cut = .Some(cut)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+            if step == 1 { assert f.rank_fallback is .Open(p) && p == 7 }
+            f.at[5] += step
+        }
+        assert f.rank_fallback is .Idle
+        // Finite `.Tried(8)` floor (20) clears once `cut` passes 8 across a non-empty burst.
+        let arrival6 = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 6 }, .Access), 1)
+        f.rank_wait.push(ReadyTask { rank: 20, arrival: arrival6 })
+        f.at[5] = f.bands[5].len()
+        assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+        assert f.rank_cap == 20
+        assert f.rank_floor == 20
+        f.at[5] = f.bands[5].len()
+        let _ = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 7 }, .Access), 1)
+        w.cut = .Some(9)
+        assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+        assert f.rank_cap == 9
+        assert f.rank_floor == 9
+        assert f.rank_fallback is .Idle
+    }
+}
+
+/// A warm `.Access` `prior_ring` settles a peer's dirty external `.Access` callee on the frontier
+/// before entering `frontier_solve` (both when the peer's `.Check` replays from its prior memo and
+/// when the peer's `.Check` recomputes with fresh lookahead hints), and still converges when the
+/// edited callee closes a larger cycle back into the ring.
+test "warm prior_ring settles peer external Access callees on the frontier before solving" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let leaf_v1 = "fn leaf(x: u64) -> u64 { x + 1 }"
+            let f_v1 = "fn f(x: u64, n: u64) -> u64 { if n == 0 { x } else { g(x, n - 1) } }"
+            let g_v1 = "fn g(x: u64, n: u64) -> u64 { if n == 0 { leaf(x) } else { f(x, n - 1) } }"
+            let req = cutoff_request()
+            let first = real_check("$leaf_v1\n$f_v1\n$g_v1", req)?
+            assert first.is_clean()
+
+            let f_id = find_def_id(mut first, "f", 12)?
+            let g_id = find_def_id(mut first, "g", 12)?
+            let leaf_id = find_def_id(mut first, "leaf", 12)?
+            let f_acc = member_product(f_id, .Access)
+            let g_acc = member_product(g_id, .Access)
+            let leaf_acc = member_product(leaf_id, .Access)
+            let root_f = cutoff_request()
+            root_f.scope = .Roots([f_acc])
+            let access_band = frontier_band(.Access)
+
+            // 1. Peer `g` unchanged (replayed `.Check`, prior-memo loan read of `leaf`).
+            let leaf_v2 = "fn leaf(x: u64) -> u64 { x + 2 }"
+            let f_v2 = "fn f(x: u64, n: u64) -> u64 { if n == 0 { x + 1 } else { g(x, n - 1) } }"
+            let warm_prior = QuerySession.inspect(real_owner("$leaf_v2\n$f_v2\n$g_v1")?, root_f)?
+            assert warm_prior.is_clean()
+            assert warm_prior.result.stats.rebuilds == 0
+            assert warm_prior.result.stats.ring_calls == 1
+            assert warm_prior.result.stats.ring_done == 2
+            assert warm_prior.result.stats.phases[access_band].ready >= 1
+            assert warm_prior.reader.wave.produced.contains(leaf_acc)
+
+            // 2. `f` unchanged, peer `g` edited: exercises peer `.Check` wait + `f.hints` peek.
+            let g_v2 = "fn g(x: u64, n: u64) -> u64 { if n == 0 { leaf(x)+1 } else { f(x, n-1) } }"
+            let warm_hint = QuerySession.inspect(real_owner("$leaf_v2\n$f_v1\n$g_v2")?, root_f)?
+            assert warm_hint.is_clean()
+            assert warm_hint.result.stats.rebuilds == 0
+            assert warm_hint.result.stats.ring_calls == 1
+            assert warm_hint.result.stats.ring_done == 2
+            assert warm_hint.result.stats.phases[access_band].ready >= 1
+            assert warm_hint.reader.wave.produced.contains(leaf_acc)
+
+            // 3. Edited `leaf` calls back into `f` or parked sibling `g` without deadlock.
+            let root_both = cutoff_request()
+            root_both.scope = .Roots([f_acc, g_acc])
+            let leaf_f = "fn leaf(x: u64) -> u64 { if x == 0 { 0 } else { f(x - 1, 0) } }"
+            let leaf_g = "fn leaf(x: u64) -> u64 { if x == 0 { 0 } else { g(x - 1, 0) } }"
+            for (cyc_src, cyc_req) in [
+                ("$leaf_f\n$f_v2\n$g_v1", root_f),
+                ("$leaf_g\n$f_v1\n$g_v1", root_both),
+            ] {
+                let warm_cyc = QuerySession.inspect(real_owner(cyc_src)?, cyc_req)?
+                let cold_req = cyc_req.clone()
+                cold_req.mode = .Cold
+                let cold_cyc = QuerySession.inspect(real_owner(cyc_src)?, cold_req)?
+                assert warm_cyc.is_clean()
+                assert cold_cyc.is_clean()
+                assert warm_cyc.result.stats.ring_done == 3
+                for acc in [f_acc, g_acc] {
+                    let got = warm_cyc.reader.wave.computed.get_cloned(acc)
+                    assert got is .Some(_)
+                    assert got == cold_cyc.reader.wave.computed.get_cloned(acc)
+                }
+            }
+        }
+    }
+}
+
+priv fn total_frontier_readers(f: ReadyFrontier) -> u64 {
+    let sum: u64 = 0
+    for t in f.todo { sum += t.readers.len() }
+    sum
+}
+
+/// Simultaneously ready members of a wide `prior_ring` (`N = 80 > FRONTIER_AHEAD_SCAN = 64`)
+/// coalesce onto one leader with `O(N)` wait edges (both for missing peer `.Check`s and for `N`
+/// external `.Access` callees) and defer across non-empty rounds without re-walking `replay_group`.
+test "warm prior_ring coalesces ready peers to one leader and defers without rescanning" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let seeded = real_check("fn seed() -> u64 { 0 }", req)?
+            assert seeded.is_clean()
+            let seal = read_seal(req.cache_dir)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let c = engine_fresh(CacheStamp.of(owner), req)
+            c.parent = .Some(seal)
+
+            let n: u64 = 80
+            let total = 2 * n
+            let ok_key = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9001 }, .Form)
+            let bad_key = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9002 }, .Form)
+            let ring_p: Vec<blood_core.Product> = [
+                member_product(blood_core.DefId { hi: 7, lo: 100 + k }, .Access) for k in 0..total
+            ]
+            let ring_t: Vec<u64> = []
+            for p in ring_p { ring_t.push(c.ordinals.task(p)?) }
+            let dom = req.domains.access
+            for k in 0..total {
+                let next = ring_t[(k + 1) % total]
+                let key = if k + 1 == total { bad_key } else { ok_key }
+                let rd = observe_node(
+                    mut c.ordinals, ring_p[k],
+                    blood_core.Read { selector: .Input(key), seen: .Absent },
+                )?
+                let peer = Peer { task: next.to_u32(), facet: .DevInput }
+                let _ = pr_store(mut c, dom, ring_p[k], [rd], [peer], k + 1)?
+                set_link(mut c, GroupLink { task: ring_t[k], next })?
+            }
+
+            let w = Wave { domains: req.domains, parameters: Map.new() }
+            let _ = w.changed.insert(bad_key)
+            let f = ReadyFrontier {
+                bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64), solve_width: 1,
+            }
+            let stage = QueryStage<WaveRecorder> {}
+            let band = member_rank(.Access)
+
+            // 1. Even members `A_i` ready with settled `.Check`; odd `B_i.Check` uncomputed.
+            let a0: u64 = 0
+            for k in 0..n {
+                let aid = blood_core.DefId { hi: 7, lo: 100 + 2 * k }
+                w.computed.insert(member_product(aid, .Check), [])
+                let idx = f.enqueue(ring_p[2 * k], 1)
+                if k == 0 { a0 = idx }
+            }
+            let out: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut out)?
+            assert out.len() == 0
+            assert total_frontier_readers(f) == 2 * n - 1
+            assert f.todo[a0].readers.len() == n - 1
+            assert w.ring_walk_count == 1
+            assert c.stats.work.proof_reads > 0
+            assert c.stats.work.proof_reads <= total
+
+            // 2. Settle `B_i.Check` with `N` distinct external `.Access` hints (> 64 scan cap)
+            // and enqueue all `B_i.Access` behind `A_0`.
+            let exts: Vec<blood_core.Product> = []
+            for k in 0..n {
+                let bid = blood_core.DefId { hi: 7, lo: 100 + 2 * k + 1 }
+                let eid = blood_core.DefId { hi: 7, lo: 1000 + k }
+                let ep = member_product(eid, .Access)
+                w.computed.insert(member_product(bid, .Check), [])
+                w.computed.insert(member_product(eid, .Check), [])
+                f.hints.insert(ring_p[2 * k + 1], [ep])
+                exts.push(ep)
+            }
+            f.wake(w)?
+            let ck_band = member_rank(.Check)
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, ck_band, 1024, mut out)?
+            for k in 0..n { let _ = f.enqueue(ring_p[2 * k + 1], 1) }
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut out)?
+            assert out.len() == n
+            assert f.todo[a0].early.len() == n
+            assert f.todo[a0].readers.len() == total - 1
+            assert total_frontier_readers(f) == n + total - 1
+            assert w.ring_walk_count == 2
+
+            // 3. Settle externals, then defer across 4 non-empty rounds with zero re-walks.
+            for ep in exts { w.computed.insert(ep, []) }
+            f.wake(w)?
+            let dummy = member_product(blood_core.DefId { hi: 7, lo: 5000 }, .Check)
+            let busy: Vec<Claim> = [Claim { product: dummy, gap: .None }]
+            assert frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut busy)?
+            assert busy.len() == 1
+            assert f.bands[band].len() == 0
+            assert f.todo[a0].ahead is .Released
+            assert w.ring_walk_count == 3
+            let reads_before = c.stats.work.proof_reads
+            for _ in 0..4 {
+                let r: Vec<Claim> = [Claim { product: dummy, gap: .None }]
+                assert frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut r)?
+                assert r.len() == 1
+                assert f.bands[band].len() == 0
+            }
+            assert w.ring_walk_count == 3
+            assert c.stats.work.proof_reads == reads_before
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(band)
+
+            // 4. Empty-`tasks` drain pops the deferred leader and replays the ring once clean.
+            w.changed.clear()
+            let drain: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, band, 1024, mut drain)?
+            assert w.computed.contains(ring_p[0])
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? is .None
+
+            // 5. Wide sparse callback (`A -> X -> C_1..C_N -> A`) installs `2N + 1` edges and
+            // releases as one `N + 2` sink (scan count verified in the dedicated test below).
+            let w4 = wave_empty(req.domains)
+            let _ = w4.changed.insert(bad_key)
+            for k in 0..total { w4.computed.insert(pr_product(100 + k, .Check), []) }
+            let x_p = pr_product(3000, .Access)
+            w4.computed.insert(pr_product(3000, .Check), [])
+            let f4 = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            f4.hints.insert(ring_p[1], [x_p])
+            f4.hints.insert(x_p, [ring_p[2 + k] for k in 0..n])
+            let a4 = f4.enqueue(ring_p[0], 1)
+            let out4: Vec<Claim> = []
+            assert !frontier_tasks(mut f4, mut c, mut owner, mut w4, stage, band, 1024, mut out4)?
+            assert out4.len() == 0
+            assert total_frontier_readers(f4) == 2 * n + 1
+            let sinks4 = frontier_ready_sinks(f4, w4)?
+            assert sinks4.len() == 1
+            assert sinks4[0].members.len() == n + 2
+            assert frontier_release(mut f4, w4, sinks4[0])?
+            assert total_frontier_readers(f4) == 0
+            assert f4.todo[a4].ahead is .Released
+
+            // 6. Reverse-ordered `A_k` stay linear both after `retire_member` splices `A_0` out
+            // (`n + n - 2` edges, 1 ring walk) and on an already-open chain (`n` edges).
+            let w_ret = wave_empty(req.domains)
+            retire_member(mut c, mut w_ret, blood_core.DefId { hi: 7, lo: 100 })?
+            assert link_of(mut c, ring_t[0])? is .None
+            for (open_chain, want_edges) in [(false, n + (n - 2)), (true, n)] {
+                if open_chain { clear_link(mut c, ring_t[1])? }
+                let wr = wave_empty(req.domains)
+                let _ = wr.changed.insert(bad_key)
+                let fr = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+                for j in 0..(n - 1) {
+                    let k = n - 1 - j
+                    wr.computed.insert(pr_product(100 + 2 * k, .Check), [])
+                    let _ = fr.enqueue(ring_p[2 * k], 1)
+                }
+                let outr: Vec<Claim> = []
+                let stop = frontier_tasks(
+                    mut fr, mut c, mut owner, mut wr, stage, band, 1024, mut outr,
+                )?
+                assert !stop
+                assert total_frontier_readers(fr) == want_edges
+                if !open_chain { assert wr.ring_walk_count == 1 }
+                assert fr.refusal.tainted.contains(ring_p[2 * (n - 1)])
+                assert fr.refusal.tainted.contains(ring_p[2])
+            }
+
+            // Released reverse-ordered peers on an open chain defer without re-parking cascades.
+            let w_rel = wave_empty(req.domains)
+            let _ = w_rel.changed.insert(bad_key)
+            for k in 0..n { w_rel.computed.insert(ring_p[2 * k + 1], []) }
+            let f_rel = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            for j in 0..(n - 1) {
+                let k = n - 1 - j
+                w_rel.computed.insert(pr_product(100 + 2 * k, .Check), [])
+                let idx = f_rel.enqueue(ring_p[2 * k], 1)
+                f_rel.todo[idx].ahead = .Released
+            }
+            let out_rel: Vec<Claim> = []
+            let rel_stop = frontier_tasks(
+                mut f_rel, mut c, mut owner, mut w_rel, stage, band, 1024, mut out_rel,
+            )?
+            assert rel_stop
+            assert out_rel.len() == 1
+            assert total_frontier_readers(f_rel) == 0
+
+            // 7. Retiring one side of a 2-member ring clears the survivor's link (no self-loop).
+            let (t_a, _) = pr_store(mut c, dom, pr_product(4000, .Access), [], [], 1)?
+            let (t_b, _) = pr_store(mut c, dom, pr_product(4001, .Access), [], [], 2)?
+            set_link(mut c, GroupLink { task: t_a, next: t_b })?
+            set_link(mut c, GroupLink { task: t_b, next: t_a })?
+            retire_member(mut c, mut w_ret, blood_core.DefId { hi: 7, lo: 4000 })?
+            assert link_of(mut c, t_b)? is .None
+        }
+    }
+}
+
+/// `frontier_release` detaches a wide sparse sink (`A -> X -> C_1..C_N -> A`) in one linear pass
+/// while preserving external readers/waits and detaching demanded members before speculative ones.
+test "frontier_release detaches a wide callback sink in linear scans" {
+    let n: u64 = 128
+    let w = wave_empty(cutoff_request().domains)
+    let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+    let a_p = pr_product(0, .Access)
+    let x_p = pr_product(1, .Access)
+    let a = f.enqueue(a_p, 0)
+    let x = f.enqueue(x_p, 0)
+    let ext = f.enqueue(pr_product(2, .Access), 0)
+    let ext2 = f.enqueue(pr_product(3, .Access), 0)
+    let members: Vec<blood_core.Product> = [a_p, x_p]
+    f.todo[a].needs = 1
+    f.todo[x].readers.push(a)
+    f.todo[ext].needs = 1
+    f.todo[a].readers.push(ext)
+    for k in 0..n {
+        let cp = pr_product(10 + k, .Access)
+        let ci = f.enqueue(cp, 0)
+        f.todo[x].needs += 1
+        f.todo[ci].readers.push(x)
+        f.todo[ci].needs = 1
+        f.todo[a].readers.push(ci)
+        members.push(cp)
+    }
+    f.todo[ext2].needs = 1
+    f.todo[a].readers.push(ext2)
+    let band = member_rank(.Access)
+    f.bands[band].clear()
+    assert frontier_release_scans(mut f, w, QueryGroup { members })? ==
+        .Some((n + 2) + (2 * n + 3))
+    assert f.todo[a].readers == [ext, ext2]
+    assert f.todo[ext].needs == 1
+    assert f.todo[ext2].needs == 1
+    assert f.bands[band].len() == n + 2
+
+    // Mixed speculative + demanded: free pair drops `sf` and queues `df` once; externally blocked
+    // pair leaves `sb` `.Aborting` and `db` waiting (`needs == 1`).
+    let ps = [pr_product(500 + k, .Access) for k in 0..4u64]
+    let sf = f.enqueue(ps[0], 0)
+    let df = f.enqueue(ps[1], 0)
+    let sb = f.enqueue(ps[2], 0)
+    let db = f.enqueue(ps[3], 0)
+    f.todo[sf].kind = .Speculative
+    f.todo[sb].kind = .Speculative
+    for (u, v, needs) in [(sf, df, 1u64), (df, sf, 1u64), (sb, db, 2u64), (db, sb, 2u64)] {
+        f.todo[u].needs = needs
+        f.todo[v].readers.push(u)
+    }
+    let (sf_p, df_p, sb_p, db_p) = (ps[0], ps[1], ps[2], ps[3])
+    // Settled speculative peer reached via `sf.readers` cascade keeps its refusal provenance.
+    let sc_p = pr_product(504, .Access)
+    w.computed.insert(sc_p, [])
+    let sc = f.enqueue(sc_p, 0)
+    f.todo[sc].kind = .Speculative
+    f.todo[sc].needs = 1
+    f.todo[sf].readers.push(sc)
+    for sp in [sf_p, sb_p, sc_p] {
+        let _ = f.refusal.tainted.insert(sp)
+        f.refusal.deps.insert(sp, [a_p])
+    }
+    f.bands[band].clear()
+    assert frontier_release(mut f, w, QueryGroup { members: ps })?
+    assert f.todo[sf].kind is .Dropped
+    assert !f.refusal.tainted.contains(sf_p) && !f.refusal.deps.contains(sf_p)
+    assert f.todo[df].ahead is .Released
+    assert f.todo[sb].kind is .Aborting
+    assert f.todo[sb].needs == 1
+    assert f.refusal.tainted.contains(sb_p) && f.refusal.deps.contains(sb_p)
+    assert f.todo[sc].kind is .Dropped
+    assert f.refusal.tainted.contains(sc_p) && f.refusal.deps.contains(sc_p)
+    assert f.todo[db].ahead is .Released
+    assert f.todo[db].needs == 1
+    assert f.bands[band] == [df]
+    assert f.refusal.tainted.contains(df_p) && f.refusal.tainted.contains(db_p)
+    // Re-promoting a fully dropped speculative claim leaves it untainted.
+    assert f.enqueue(sf_p, 0) == sf
+    assert f.todo[sf].kind is .Demanded && !f.refusal.tainted.contains(sf_p)
+}
+
+@derive(Copy)
+priv struct PairRingStage {}
+
+impl blood_core.Stage<WaveRecorder> for PairRingStage {
+    fn produce(
+        _stage: Self, mut ctx: WaveRecorder, product: blood_core.Product,
+    ) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let .Member(id) = product.subject else { fail blood_core.ReadFault.Inconsistent }
+        let anchor = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 1 }, .Binding)
+        let _ = required(mut ctx, .Input(anchor))?
+        let peer_lo = if id.lo % 2 == 1 { id.lo + 1 } else { id.lo - 1 }
+        let peer = pr_product(peer_lo, .Access)
+        let _ = blood_core.Reads.observe(mut ctx, .Output(output_key(peer, .ControlFlowLoan)))?
+        [blood_core.Output { facet: .ControlFlowLoan, answer: .Ready([1u8]) }]
+    }
+}
+
+priv fn budget_in_read(
+    mut c: Cache, p: blood_core.Product, k: blood_core.InputKey,
+) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    observe_node(mut c.ordinals, p, blood_core.Read { selector: .Input(k), seen: .Absent })?
+}
+
+priv fn budget_store_facet(
+    mut c: Cache, domain: blood_core.DomainDigest, p: blood_core.Product,
+    facet: blood_core.Facet, reads: Vec<u32>, val: u64,
+) -> blood_core.ContentDigest needs { std.sys.Fs } fails { CacheFault } {
+    let out = blood_core.Output { facet, answer: .Ready(blood_core.packed(val)) }
+    let proj = blood_core.projection(out)
+    let saved = stage_blob(mut c, p, out, proj, .None)?
+    cache_object_insert(mut c, output_key(p, facet), move out)
+    let task = c.ordinals.task(p)?
+    let probe = blood_core.Probe { domain, product: p }
+    let memo = Memo { probe, reads: reads.clone(), peers: [], outputs: [saved] }
+    replace_memo(mut c, task, .Some(memo))?
+    proj.digest
+}
+
+/// Warm `.Suspect` claims wait once on already-queued direct `.Output` providers (never enqueueing
+/// unqueued ones) without opening lazy facets; dispatched `.Access` claims pre-open lazy
+/// `ControlFlowLoan` and `TypedCore` facets; and `ring_ready` defers leading rings behind non-ring
+/// tasks and drains all ready leaders together once `tasks` is empty.
+test "warm frontier awaits queued suspects, opens lazy facets, and drains ready rings together" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let g1 = "fn g1(n: u64) -> u64 { if n == 0 { 2 } else { f1(n - 1) } }"
+            let g2 = "fn g2(n: u64) -> u64 { if n == 0 { 4 } else { f2(n - 1) } }"
+            let g_src = "$g1\n$g2"
+            let f1_v1 = "fn f1(n: u64) -> u64 { if n == 0 { 1 } else { g1(n - 1) } }"
+            let f2_v1 = "fn f2(n: u64) -> u64 { if n == 0 { 3 } else { g2(n - 1) } }"
+            assert real_check("$f1_v1\n$f2_v1\n$g_src", req)?.is_clean()
+            let seal = read_seal(req.cache_dir)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let c = engine_fresh(CacheStamp.of(owner), req)
+            c.parent = .Some(seal)
+            let stage = QueryStage<WaveRecorder> {}
+            let ok_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9101 }, .Form)
+            let bad_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9102 }, .Form)
+
+            // 1. `.Contract` suspect waits on all queued providers once; unqueued stays absent.
+            let (d1, d2, du) = (
+                pr_product(201, .Contract), pr_product(202, .Contract), pr_product(203, .Contract),
+            )
+            let (c_q, c_u) = (pr_product(204, .Contract), pr_product(205, .Contract))
+            let cdom = req.domains.at(.Contract)
+            let (_, dg1) = pr_store(mut c, cdom, d1, [budget_in_read(mut c, d1, bad_k)?], [], 11)?
+            let (_, dg2) = pr_store(mut c, cdom, d2, [budget_in_read(mut c, d2, bad_k)?], [], 12)?
+            let (_, dgu) = pr_store(mut c, cdom, du, [budget_in_read(mut c, du, bad_k)?], [], 13)?
+            let r1 = pr_out_read(mut c, c_q, d1, .DevInput, .Present(dg1))?
+            let r2 = pr_out_read(mut c, c_q, d2, .DevInput, .Present(dg2))?
+            let ru = pr_out_read(mut c, c_u, du, .DevInput, .Present(dgu))?
+            let _ = pr_store(mut c, cdom, c_q, [r1, r2], [], 14)?
+            let _ = pr_store(mut c, cdom, c_u, [ru], [], 15)?
+            let w = wave_empty(req.domains)
+            let _ = w.changed.insert(bad_k)
+            let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let cb = member_rank(.Contract)
+            let _ = f.enqueue(d1, 1)
+            let _ = f.enqueue(d2, 1)
+            let ci = f.enqueue(c_q, 1)
+            let _ = f.enqueue(c_u, 1)
+            let out: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, cb, 64, mut out)?
+            assert out.len() == 3
+            assert !f.index.contains(du)
+            assert !f.todo[ci].started && f.todo[ci].needs == 2 && f.todo[ci].ahead is .Suspect
+            assert !f.refusal.tainted.contains(c_q)
+            w.computed.insert(d1, [log_output(11)])
+            w.computed.insert(d2, [log_output(12)])
+            f.wake(w)?
+            let out2: Vec<Claim> = []
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, cb, 64, mut out2)?
+            assert out2.len() == 0 && !f.todo[ci].started && w.computed.contains(c_q)
+
+            // 1b. Wide refused wakeup: `.Suspect` and already-tainted waiters record 0 `deps`.
+            let ww = wave_empty(req.domains)
+            ww.had_issues = true
+            let fw = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let (p_susp, p_taint) = (pr_product(250, .Contract), pr_product(251, .Contract))
+            let (isusp, itaint) = (fw.enqueue(p_susp, 1), fw.enqueue(p_taint, 1))
+            fw.todo[isusp].ahead = .Suspect
+            fw.todo[itaint].ahead = .Waiting
+            let _ = fw.refusal.tainted.insert(p_taint)
+            for k in 0..80u64 {
+                let dp = pr_product(500 + k, .Contract)
+                let di = fw.enqueue(dp, 1)
+                fw.todo[di].readers.push(isusp)
+                fw.todo[di].readers.push(itaint)
+                fw.todo[isusp].needs += 1
+                fw.todo[itaint].needs += 1
+                ww.computed.insert(dp, [blood_core.Output {
+                    facet: .Signature, answer: .Rejected([]),
+                }])
+            }
+            fw.wake(ww)?
+            assert fw.todo[isusp].needs == 0 && fw.todo[itaint].needs == 0
+            assert !fw.refusal.tainted.contains(p_susp) && !fw.refusal.deps.contains(p_susp)
+            assert !fw.refusal.deps.contains(p_taint)
+
+            // 2. `.Access` suspect keeps lazy `TypedCore` closed on replay; refuted/hinted opens.
+            let adom = req.domains.at(.Access)
+            let kdom = req.domains.at(.Check)
+            let (cal_d, cal_c) = (pr_product(301, .Access), pr_product(302, .Access))
+            let (a_ok, a_ref, a_hint) = (
+                pr_product(303, .Access), pr_product(304, .Access), pr_product(305, .Access),
+            )
+            let rd_cd = budget_in_read(mut c, cal_d, bad_k)?
+            let rd_cc = budget_in_read(mut c, cal_c, ok_k)?
+            let d_dg = budget_store_facet(mut c, adom, cal_d, .ControlFlowLoan, [rd_cd], 21)?
+            let _ = budget_store_facet(mut c, adom, cal_c, .ControlFlowLoan, [rd_cc], 22)?
+            let (ck_ok, ck_ref) = (pr_product(303, .Check), pr_product(304, .Check))
+            let rd_ko = budget_in_read(mut c, ck_ok, ok_k)?
+            let rd_kr = budget_in_read(mut c, ck_ref, ok_k)?
+            let _ = budget_store_facet(mut c, kdom, ck_ok, .TypedCore, [rd_ko], 31)?
+            let _ = budget_store_facet(mut c, kdom, ck_ref, .TypedCore, [rd_kr], 32)?
+            let ra_ok = pr_out_read(mut c, a_ok, cal_d, .ControlFlowLoan, .Present(d_dg))?
+            let ra_ref = pr_out_read(mut c, a_ref, cal_d, .ControlFlowLoan, .Present(d_dg))?
+            let _ = pr_store(mut c, adom, a_ok, [ra_ok], [], 41)?
+            let _ = pr_store(mut c, adom, a_ref, [ra_ref], [], 42)?
+            let wa = wave_empty(req.domains)
+            let _ = wa.changed.insert(bad_k)
+            for ck in [pr_product(301, .Check), ck_ok, ck_ref, pr_product(305, .Check)] {
+                wa.computed.insert(ck, [])
+            }
+            wa.computed.insert(cal_c, [])
+            let tc_ok = output_key(ck_ok, .TypedCore)
+            let tc_ref = output_key(ck_ref, .TypedCore)
+            let cfl_c = output_key(cal_c, .ControlFlowLoan)
+            let cfl_d = output_key(cal_d, .ControlFlowLoan)
+            let _ = wa.lazy_facets.insert(tc_ok)
+            let _ = wa.lazy_facets.insert(tc_ref)
+            let _ = wa.lazy_facets.insert(cfl_c)
+            let fa = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let ab = member_rank(.Access)
+            let _ = fa.enqueue(cal_d, 1)
+            let i_ok = fa.enqueue(a_ok, 1)
+            let i_ref = fa.enqueue(a_ref, 1)
+            let _ = fa.enqueue(a_hint, 1)
+            fa.hints.insert(a_hint, [cal_c])
+            let oa: Vec<Claim> = []
+            assert !frontier_tasks(mut fa, mut c, mut owner, mut wa, stage, ab, 64, mut oa)?
+            assert oa.len() == 2 && !fa.todo[i_ok].started && !fa.todo[i_ref].started
+            assert wa.lazy_facets.contains(tc_ok) && wa.lazy_facets.contains(tc_ref)
+            assert !wa.lazy_facets.contains(cfl_c)
+            // Replay `cal_d` lazily with matching digest; mark `a_ref` refuted to test wakeup open.
+            wa.computed.insert(cal_d, [])
+            wa.memo.digests.insert(cfl_d, d_dg)
+            let _ = wa.lazy_facets.insert(cfl_d)
+            fa.todo[i_ref].replay = .Refuted
+            fa.wake(wa)?
+            let oa2: Vec<Claim> = []
+            assert !frontier_tasks(mut fa, mut c, mut owner, mut wa, stage, ab, 64, mut oa2)?
+            assert oa2.len() == 1 && oa2[0].product == a_ref && wa.computed.contains(a_ok)
+            assert wa.lazy_facets.contains(tc_ok) && !wa.lazy_facets.contains(tc_ref)
+            assert !wa.lazy_facets.contains(cfl_d)
+
+            // 3. Leading rings defer behind a non-ring task, then both drain in one empty call.
+            let (r1a, r1b, r2a, r2b) = (
+                pr_product(401, .Access), pr_product(402, .Access),
+                pr_product(403, .Access), pr_product(404, .Access),
+            )
+            for (pa, pb, v) in [(r1a, r1b, 51u64), (r2a, r2b, 53u64)] {
+                let (ta, tb) = (c.ordinals.task(pa)?, c.ordinals.task(pb)?)
+                let rda = budget_in_read(mut c, pa, bad_k)?
+                let rdb = budget_in_read(mut c, pb, bad_k)?
+                let (ppa, ppb) = (
+                    Peer { task: tb.to_u32(), facet: .DevInput },
+                    Peer { task: ta.to_u32(), facet: .DevInput },
+                )
+                let _ = pr_store(mut c, adom, pa, [rda], [ppa], v)?
+                let _ = pr_store(mut c, adom, pb, [rdb], [ppb], v + 1)?
+                set_link(mut c, GroupLink { task: ta, next: tb })?
+                set_link(mut c, GroupLink { task: tb, next: ta })?
+            }
+            let wr = wave_empty(req.domains)
+            let _ = wr.changed.insert(bad_k)
+            let solo = pr_product(405, .Access)
+            for lo in 401..406 { wr.computed.insert(pr_product(lo, .Check), []) }
+            let fr = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let ir1 = fr.enqueue(r1a, 1)
+            let ir2 = fr.enqueue(r2a, 1)
+            let _ = fr.enqueue(solo, 1)
+            let or1: Vec<Claim> = []
+            assert frontier_tasks(mut fr, mut c, mut owner, mut wr, stage, ab, 64, mut or1)?
+            assert or1.len() == 1 && or1[0].product == solo && fr.ring_ready[ab].len() == 2
+            wr.computed.insert(r1b, [])
+            wr.computed.insert(r2b, [])
+            let or2: Vec<Claim> = []
+            assert frontier_tasks(mut fr, mut c, mut owner, mut wr, stage, ab, 64, mut or2)?
+            assert fr.ring_ready[ab].len() == 0 && fr.bands[ab] == [ir1, ir2]
+
+            // 4. One empty-`tasks` call solves two unshrunk 2-member rings (skipping the redundant
+            //    same-call replay on the first), and a warm `.Roots` inspect solves two real rings.
+            let wr2 = wave_empty(req.domains)
+            wr2.publication = .ReadOnly
+            let _ = wr2.changed.insert(bad_k)
+            for lo in 401..405 { wr2.computed.insert(pr_product(lo, .Check), []) }
+            let fr2 = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let _ = fr2.enqueue(r1a, 1)
+            let _ = fr2.enqueue(r2a, 1)
+            let or3: Vec<Claim> = []
+            let solved = frontier_tasks(
+                mut fr2, mut c, mut owner, mut wr2, PairRingStage {}, ab, 64, mut or3,
+            )?
+            assert solved
+            assert or3.len() == 0 && fr2.ring_ready[ab].len() == 0
+            for rp in [r1a, r1b, r2a, r2b] { assert wr2.computed.contains(rp) }
+            assert wr2.ring_walk_count == 3
+
+            let f1_v2 = "fn f1(n: u64) -> u64 { if n == 0 { 11 } else { g1(n - 1) } }"
+            let f2_v2 = "fn f2(n: u64) -> u64 { if n == 0 { 13 } else { g2(n - 1) } }"
+            let root_req = cutoff_request()
+            root_req.scope = .Roots([pr_product(1, .Access), pr_product(2, .Access)])
+            let warm = QuerySession.inspect(real_owner("$f1_v2\n$f2_v2\n$g_src")?, root_req)?
+            assert warm.reader.cache.parent is .Some(_)
+            assert warm.is_clean() && warm.result.stats.ring_calls == 2
+        }
+    }
+}
+
+
+@derive(Copy)
+priv struct AnchorCheckStage { anchor: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for AnchorCheckStage {
+    fn produce(
+        stage: Self, mut ctx: WaveRecorder, _product: blood_core.Product,
+    ) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let key = blood.store_v2.member(stage.anchor, .Binding)
+        let _ = required(mut ctx, .Input(key))?
+        [blood_core.Output { facet: .Diagnostics, answer: .Ready([]) }]
+    }
+}
+
+priv fn budget_set_rank(
+    mut c: Cache, domain: blood_core.DomainDigest, p: blood_core.Product, rank: u32,
+) needs { std.sys.Fs } fails { CacheFault, NotFound } {
+    let probe = blood_core.Probe { domain, product: p }
+    let .Some((at, si)) = read_memo_slot(mut c, probe)? else { fail NotFound {} }
+    c.rows[at].memos[si].rank = rank
+}
+
+/// Fresh warm `.Check`/`.Access` dispatches batch-admit prior K2 inputs, serve only
+/// already-proven-clean `.Contract`/`.Access` facets with zero `proof_reads` (skipping dirty/gapped
+/// waves and unresolved dirty chains), and open lazy facets without enqueueing claims; warm
+/// `.Access`-on-`.Access` lookahead and suspect waits keep `.Unknown` edges past
+/// `FRONTIER_AHEAD_SCAN` while `frontier_release` breaks cycles; `await_prior_ring_deps` skips a
+/// `.Suspect` peer's partial `early` list; and clean warm `.Check` rounds cap at `tile / 4`.
+test "warm frontier pre-admits known-clean prior reads and keeps wide access waits" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let first = real_check("fn leaf() -> u64 { 1 }\nfn gone() -> u64 { 2 }", req)?
+            assert first.is_clean()
+            let leaf_id = find_def_id(mut first, "leaf", 12)?
+            let rm_id = find_def_id(mut first, "gone", 12)?
+            first.close()
+            let seal = read_seal(req.cache_dir)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let c = engine_fresh(CacheStamp.of(owner), req)
+            c.parent = .Some(seal)
+            let stage = QueryStage<WaveRecorder> {}
+            let cdom = req.domains.at(.Contract)
+            let kdom = req.domains.at(.Check)
+            let adom = req.domains.at(.Access)
+            let ok_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9201 }, .Form)
+            let bad_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9202 }, .Form)
+            let rm_k = blood.store_v2.member(rm_id, .Form)
+            let leaf_k = blood.store_v2.member(leaf_id, .Form)
+            let at = owner.view().fence().head
+            assert (try blood_core.SnapshotSource.fetch(owner.view(), at, leaf_k)).is_err()
+            assert (try blood_core.SnapshotSource.fetch(owner.view(), at, rm_k)).is_err()
+
+            // 1. Prior-memo pre-admission serves only O(1) known-clean facets (0 proof_reads),
+            //    respects every guard (including peer-bearing and scheduled), and enqueues nothing.
+            let c_clean = pr_product(601, .Contract)
+            let c_inv = pr_product(602, .Contract)
+            let c_ta = pr_product(603, .Contract)
+            let c_rm = member_product(rm_id, .Contract)
+            let c_q = pr_product(604, .Contract)
+            let c_sched = pr_product(607, .Contract)
+            let c_cut = pr_product(608, .Contract)
+            let c_peer = pr_product(609, .Contract)
+            let a_lazy = pr_product(605, .Access)
+            let chk = pr_product(606, .Check)
+            let chk_reads: Vec<u32> = [
+                budget_in_read(mut c, chk, bad_k)?,
+                budget_in_read(mut c, chk, leaf_k)?,
+                budget_in_read(mut c, chk, rm_k)?,
+            ]
+            for (cp, val) in [
+                (c_clean, 61u64), (c_inv, 62u64), (c_ta, 63u64), (c_rm, 64u64),
+                (c_q, 65u64), (c_sched, 68u64), (c_cut, 69u64),
+            ] {
+                let rd = budget_in_read(mut c, cp, ok_k)?
+                let dg = budget_store_facet(mut c, cdom, cp, .Signature, [rd], val)?
+                chk_reads.push(pr_out_read(mut c, chk, cp, .Signature, .Present(dg))?)
+            }
+            budget_set_rank(mut c, cdom, c_cut, 2u32)?
+            let t_peer = c.ordinals.task(c_clean)?
+            let (_, dg_peer) = pr_store(
+                mut c, cdom, c_peer, [budget_in_read(mut c, c_peer, ok_k)?],
+                [Peer { task: t_peer.to_u32(), facet: .DevInput }], 70,
+            )?
+            chk_reads.push(pr_out_read(mut c, chk, c_peer, .DevInput, .Present(dg_peer))?)
+            let dg_lazy = budget_store_facet(
+                mut c, adom, a_lazy, .ControlFlowLoan, [budget_in_read(mut c, a_lazy, ok_k)?], 66,
+            )?
+            chk_reads.push(pr_out_read(mut c, chk, a_lazy, .ControlFlowLoan, .Present(dg_lazy))?)
+            let _ = pr_store(mut c, kdom, chk, chk_reads, [], 67)?
+            let lazy_key = output_key(a_lazy, .ControlFlowLoan)
+            let w = wave_empty(req.domains)
+            w.facets_only = true
+            w.ranked = true
+            w.cut = .Some(5u32)
+            for vc in [c_clean, c_inv, c_ta, c_rm, c_q, c_sched, c_peer] {
+                let _ = w.verified_clean.insert(vc)
+            }
+            let _ = w.changed.insert(bad_k)
+            let _ = w.invalidated.insert(c_inv)
+            let _ = w.target_affected.insert(c_ta)
+            let _ = w.removed.insert(rm_id)
+            let _ = w.scheduled.insert(c_sched)
+            w.computed.insert(pr_product(606, .Contract), [])
+            w.computed.insert(a_lazy, [])
+            let _ = w.lazy_facets.insert(lazy_key)
+            let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let _ = f.enqueue(c_q, 1)
+            let i_chk = f.enqueue(chk, 1)
+            f.todo[i_chk].replay = .Refuted
+            let out: Vec<Claim> = []
+            let kb = member_rank(.Check)
+            let pr0 = c.stats.work.proof_reads
+            assert !frontier_tasks(mut f, mut c, mut owner, mut w, stage, kb, 64, mut out)?
+            assert c.stats.work.proof_reads == pr0
+            assert out.len() == 1 && out[0].product == chk
+            let fetched = try blood_core.SnapshotSource.fetch(owner.view(), at, leaf_k)
+            assert fetched is .Ok { value } && value.stability is .Sealed
+            assert (try blood_core.SnapshotSource.fetch(owner.view(), at, rm_k)).is_err()
+            assert w.admitted.contains(leaf_k) && !w.admitted.contains(rm_k)
+            assert f.saved.contains(output_key(c_clean, .Signature))
+            assert f.saved.contains(output_key(c_cut, .Signature))
+            for skipped in [c_inv, c_ta, c_rm, c_q, c_sched] {
+                assert !f.saved.contains(output_key(skipped, .Signature))
+            }
+            assert !f.saved.contains(output_key(c_peer, .DevInput))
+            assert !w.lazy_facets.contains(lazy_key)
+            for unqueued in [c_clean, c_cut, c_inv, c_ta, c_rm, c_sched, c_peer] {
+                assert !f.index.contains(unqueued)
+            }
+            // `selection_clean` serves with 0 proof_reads; reconcile, dirty, gapped, and
+            // `!facets_only` waves all skip serving uncomputed facets.
+            for mode in 0..5u64 {
+                let wc = wave_empty(req.domains)
+                wc.facets_only = mode != 4
+                if mode == 0 { wc.selection = true; wc.selection_from_parent = true }
+                else { let _ = wc.verified_clean.insert(c_clean) }
+                if mode == 1 { wc.reconcile = true }
+                if mode == 2 { wc.had_issues = true }
+                if mode == 3 { wc.gap = .Some(.UnknownReach) }
+                let _ = wc.changed.insert(bad_k)
+                wc.computed.insert(pr_product(606, .Contract), [])
+                let fc = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+                let ic = fc.enqueue(chk, 1)
+                fc.todo[ic].replay = .Refuted
+                let out_c: Vec<Claim> = []
+                let pr_m = c.stats.work.proof_reads
+                assert !frontier_tasks(mut fc, mut c, mut owner, mut wc, stage, kb, 64, mut out_c)?
+                assert c.stats.work.proof_reads == pr_m
+                assert fc.saved.contains(output_key(c_clean, .Signature)) == (mode == 0)
+            }
+
+            // 1b. Removed fan-out over a dirty chain g_7 -> ... -> g_0 performs 0 speculative
+            //     proof_reads in both single-batch and repeat-round `.Access` dispatches.
+            let ab = member_rank(.Access)
+            let chain_n: u64 = 8
+            let chain_ps = [pr_product(620 + k, .Access) for k in 0..chain_n]
+            let chain_reads: Vec<u32> = []
+            let prev_dg = dg_lazy
+            let acc1 = pr_product(640, .Access)
+            let acc2 = pr_product(641, .Access)
+            for k in 0..chain_n {
+                let gp = chain_ps[k]
+                let rd = if k == 0 {
+                    budget_in_read(mut c, gp, bad_k)?
+                } else {
+                    pr_out_read(mut c, gp, chain_ps[k - 1], .ControlFlowLoan, .Present(prev_dg))?
+                }
+                prev_dg = budget_store_facet(mut c, adom, gp, .ControlFlowLoan, [rd], 100 + k)?
+                budget_set_rank(mut c, adom, gp, (5 + k).to_u32())?
+                chain_reads.push(pr_out_read(mut c, acc1, gp, .ControlFlowLoan, .Present(prev_dg))?)
+            }
+            chain_reads.push(pr_out_read(mut c, acc1, a_lazy, .ControlFlowLoan, .Present(dg_lazy))?)
+            let _ = pr_store(mut c, adom, acc1, chain_reads, [], 120)?
+            let r_tail = pr_out_read(
+                mut c, acc2, chain_ps[chain_n - 1], .ControlFlowLoan, .Present(prev_dg),
+            )?
+            let _ = pr_store(mut c, adom, acc2, [r_tail], [], 121)?
+            for ranked in [false, true] {
+                let wd = wave_empty(req.domains)
+                wd.facets_only = true
+                wd.publication = .ReadOnly
+                if ranked {
+                    wd.ranked = true
+                    wd.cut = .Some(5u32)
+                    let _ = wd.invalidated.insert(chain_ps[0])
+                }
+                let _ = wd.changed.insert(bad_k)
+                wd.computed.insert(pr_product(640, .Check), [])
+                wd.computed.insert(pr_product(641, .Check), [])
+                wd.computed.insert(a_lazy, [])
+                let _ = wd.lazy_facets.insert(lazy_key)
+                let fd = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+                let pr_d = c.stats.work.proof_reads
+                for ap in [acc1, acc2] {
+                    let ia = fd.enqueue(ap, 1)
+                    fd.todo[ia].replay = .Refuted
+                    let od: Vec<Claim> = []
+                    assert !frontier_tasks(mut fd, mut c, mut owner, mut wd, stage, ab, 64, mut od)?
+                    assert od.len() == 1 && od[0].product == ap
+                    assert c.stats.work.proof_reads == pr_d
+                }
+                assert !wd.lazy_facets.contains(lazy_key)
+                for gp in chain_ps {
+                    assert !fd.saved.contains(output_key(gp, .ControlFlowLoan))
+                }
+            }
+
+            // 2. Warm `.Access -> .Access` keeps `.Unknown` waits (hints and queued suspects),
+            //    still skips `.Found`, and cold or `.Contract` pairs still skip `.Unknown`.
+            let ww = wave_empty(req.domains)
+            let fw = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let hub_p = pr_product(700, .Access)
+            let tgt_p = pr_product(701, .Access)
+            let susp_p = pr_product(702, .Access)
+            let hub = fw.enqueue(hub_p, 1)
+            let tgt = fw.enqueue(tgt_p, 1)
+            for k in 0..FRONTIER_AHEAD_SCAN + 1 {
+                let leaf = fw.enqueue(pr_product(710 + k, .Access), 1)
+                fw.todo[hub].needs += 1
+                fw.todo[leaf].readers.push(hub)
+                fw.todo[hub].early.push(leaf)
+            }
+            fw.todo[hub].ahead = .Waiting
+            assert fw.reach(ww, hub, tgt) is .Unknown
+            assert fw.await_hints(ww, tgt, [hub_p])
+            assert fw.todo[tgt].early == [hub] && !fw.refusal.tainted.contains(tgt_p)
+            assert fw.loops == 1
+            // Direct `.Found` edge is still skipped and taints the reader.
+            let dir_p = pr_product(703, .Access)
+            let dir = fw.enqueue(dir_p, 1)
+            assert fw.await_hints(ww, dir, [tgt_p])
+            assert !fw.await_hints(ww, tgt, [dir_p])
+            assert fw.refusal.tainted.contains(tgt_p)
+            // Warm queued-suspect `.Access` also waits across `.Unknown` without starting.
+            let dg_hub = budget_store_facet(
+                mut c, adom, hub_p, .ControlFlowLoan, [budget_in_read(mut c, hub_p, bad_k)?], 71,
+            )?
+            let r_susp = pr_out_read(mut c, susp_p, hub_p, .ControlFlowLoan, .Present(dg_hub))?
+            let _ = pr_store(mut c, adom, susp_p, [r_susp], [], 72)?
+            let _ = ww.changed.insert(bad_k)
+            ww.computed.insert(pr_product(702, .Check), [])
+            fw.bands[ab].clear()
+            fw.at[ab] = 0
+            let susp = fw.enqueue(susp_p, 1)
+            let out_s: Vec<Claim> = []
+            assert !frontier_tasks(mut fw, mut c, mut owner, mut ww, stage, ab, 64, mut out_s)?
+            assert out_s.len() == 0 && !fw.todo[susp].started && fw.todo[susp].ahead is .Suspect
+            assert !fw.refusal.tainted.contains(susp_p)
+            // Cold `.Access` and warm `.Contract` still skip `.Unknown`.
+            for (reconcile, phase) in [
+                (true, blood_core.Phase.Access), (false, blood_core.Phase.Contract),
+            ] {
+                let ws = wave_empty(req.domains)
+                ws.reconcile = reconcile
+                let fs = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+                let hp = pr_product(800, phase)
+                let tp = pr_product(801, phase)
+                let hi = fs.enqueue(hp, 1)
+                let ti = fs.enqueue(tp, 1)
+                for k in 0..FRONTIER_AHEAD_SCAN + 1 {
+                    let li = fs.enqueue(pr_product(810 + k, phase), 1)
+                    fs.todo[hi].needs += 1
+                    fs.todo[li].readers.push(hi)
+                    fs.todo[hi].early.push(li)
+                }
+                fs.todo[hi].ahead = .Waiting
+                assert !fs.await_hints(ws, ti, [hp])
+                assert fs.refusal.tainted.contains(tp)
+            }
+
+            // 3. A `.Suspect` ring peer's partial `early` list does not hide its prior memo reads.
+            let (ra, rb) = (pr_product(901, .Access), pr_product(902, .Access))
+            let (ext_q, ext_u) = (pr_product(903, .Access), pr_product(904, .Access))
+            let dg_eq = budget_store_facet(
+                mut c, adom, ext_q, .ControlFlowLoan, [budget_in_read(mut c, ext_q, bad_k)?], 81,
+            )?
+            let dg_eu = budget_store_facet(
+                mut c, adom, ext_u, .ControlFlowLoan, [budget_in_read(mut c, ext_u, bad_k)?], 82,
+            )?
+            let (ta, tb) = (c.ordinals.task(ra)?, c.ordinals.task(rb)?)
+            let rda = budget_in_read(mut c, ra, bad_k)?
+            let rdb_q = pr_out_read(mut c, rb, ext_q, .ControlFlowLoan, .Present(dg_eq))?
+            let rdb_u = pr_out_read(mut c, rb, ext_u, .ControlFlowLoan, .Present(dg_eu))?
+            // Open `GroupLink` tail (`rb` has `peers: []`, the reachable `.Suspect` peer shape).
+            let ppa = Peer { task: tb.to_u32(), facet: .ControlFlowLoan }
+            let _ = pr_store(mut c, adom, ra, [rda], [ppa], 83)?
+            let _ = pr_store(mut c, adom, rb, [rdb_q, rdb_u], [], 84)?
+            set_link(mut c, GroupLink { task: ta, next: tb })?
+            let wr = wave_empty(req.domains)
+            let _ = wr.changed.insert(bad_k)
+            wr.computed.insert(pr_product(901, .Check), [])
+            wr.computed.insert(pr_product(902, .Check), [])
+            let fr = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let ieq = fr.enqueue(ext_q, 1)
+            let irb = fr.enqueue(rb, 1)
+            fr.todo[irb].needs = 1
+            fr.todo[ieq].readers.push(irb)
+            fr.todo[irb].early.push(ieq)
+            fr.todo[irb].ahead = .Suspect
+            fr.bands[ab].clear()
+            fr.at[ab] = 0
+            let _ = fr.enqueue(ra, 1)
+            let out_r: Vec<Claim> = []
+            assert !frontier_tasks(mut fr, mut c, mut owner, mut wr, stage, ab, 64, mut out_r)?
+            assert out_r.len() == 0 && fr.index.contains(ext_u)
+
+            // 4. `frontier_release` breaks a warm `.Access` cycle closed past `FRONTIER_AHEAD_SCAN`
+            //    (mixed spec+dem tainting is pinned in the `frontier_release` test above).
+            let wm = wave_empty(req.domains)
+            let fm = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let cyc_n = FRONTIER_AHEAD_SCAN + 2
+            let cyc_ps = [pr_product(1000 + k, .Access) for k in 0..cyc_n]
+            let cyc_is = [fm.enqueue(p, 1) for p in cyc_ps]
+            for k in 0..cyc_n {
+                let next_p = cyc_ps[(k + 1) % cyc_n]
+                assert fm.await_hints(wm, cyc_is[k], [next_p])
+            }
+            let sinks = frontier_ready_sinks(fm, wm)?
+            assert sinks.len() == 1 && sinks[0].members.len() == cyc_n
+            assert frontier_release(mut fm, wm, sinks[0])?
+            for ci in cyc_is {
+                assert fm.todo[ci].ahead is .Released && fm.todo[ci].needs == 0
+            }
+
+            // 5. Warm `.Check` rounds cap at `FRONTIER_TILE / 4`; cold rounds keep `FRONTIER_TILE`.
+            let leaf_bind = blood.store_v2.member(leaf_id, .Binding)
+            let _ = fetch_input(mut owner, owner.view().fence(), leaf_bind)?
+            let batch_n = FRONTIER_TILE / 4 + 4
+            for (reconcile, expect_batches) in [(false, 2u64), (true, 1u64)] {
+                let ct = engine_fresh(CacheStamp.of(owner), req)
+                if !reconcile { ct.parent = .Some(read_seal(req.cache_dir)?) }
+                let wt = wave_empty(req.domains)
+                wt.reconcile = reconcile
+                wt.publication = .ReadOnly
+                for k in 0..batch_n {
+                    let p = pr_product(2000 + k, .Check)
+                    let _ = wt.scheduled.insert(p)
+                    wt.pending.push(p)
+                }
+                let anchor_stage = AnchorCheckStage { anchor: leaf_id }
+                run_frontier(mut ct, mut owner, mut wt, anchor_stage, 1, [])?
+                assert wt.computed.len() == batch_n
+                assert ct.stats.phases[1].batches == expect_batches
+                ct.close()
+            }
+        }
+    }
+}
+
+/// On a failing warm check with `copy_answers = false` (`facets_only = true`, matching the CLI
+/// driver), `pre_admit_prior_reads` stops once the wave is dirty and never eagerly proves an
+/// unchanged sibling `.Access` callee of a blocked caller before `member_refusal_causes` asks.
+test "failing warm check with copy_answers false defers sibling Access proof" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            req.copy_answers = false
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let tail = "pub fn side(x: u64) -> u64 { x + 2 }\n"
+            tail.push("pub fn mid(x: u64) -> u64 { leaf(x) + side(x) }\n")
+            let good = real_check("pub fn leaf(x: u64) -> u64 { x + 1 }\n$tail", req)?
+            assert good.is_clean()
+            good.close()
+
+            let bad = real_check("pub fn leaf(x: u64) -> u64 { x + true }\n$tail", req)?
+            defer bad.close()
+            assert !bad.is_clean()
+            assert bad.reader.wave.facets_only && bad.reader.wave.ranked
+            let id_leaf = find_def_id(mut bad, "leaf", 64)?
+            let id_side = find_def_id(mut bad, "side", 64)?
+            let id_mid = find_def_id(mut bad, "mid", 64)?
+            let side_acc = member_product(id_side, .Access)
+            let mid_acc = member_product(id_mid, .Access)
+            assert !bad.reader.wave.verified_clean.contains(side_acc)
+            let reads_before = bad.reader.cache.stats.work.proof_reads
+            let mid_inst = member_product(id_mid, .Instance)
+            let blk = blood_core.Output { facet: .Diagnostics, answer: .Blocked([1u8]) }
+            bad.reader.wave.computed.insert(mid_inst, [blk])
+            let _ = bad.reader.wave.refusal.verified.insert(mid_inst)
+            bad.reader.wave.refusal.deps.insert(mid_inst, [mid_acc])
+            assert bad.member_refusal_causes([id_mid], id_leaf) == [MemberRefusal.Refused]
+            assert bad.reader.cache.stats.work.proof_reads > reads_before
+        }
+    }
+}
+
+/// `clean_prefix` advances its lazy min-heap while armed inside `run_frontier`, preserves `cut` on
+/// no-op `retire_deferred`, fails closed on broken heap invariants, drops the heap on every
+/// `run_frontier` exit (normal and error) so outside `wave.cut = .None` resets always scan exact
+/// state with no heap, and shares eligibility with `cached_clean_prefix`; `preadmit_seen` stays
+/// unallocated when an invalid ordinal fails `observation` and honors `rank == 0` / `rank == cut`.
+test "clean_prefix advances lazily via min-heap and preadmit_seen validates before growing" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let req = cutoff_request()
+            std.sys.Fs.make_dir_all(req.cache_dir)?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let first = real_check("fn seed() -> u64 { 1 }", req)?
+            assert first.is_clean()
+            first.close()
+            let seal = read_seal(req.cache_dir)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let c = engine_fresh(CacheStamp.of(owner), req)
+            c.parent = .Some(seal)
+            let cdom = req.domains.at(.Contract)
+            let kdom = req.domains.at(.Check)
+            let ok_k = blood.store_v2.member(blood_core.DefId { hi: 7, lo: 9301 }, .Form)
+            let p10 = pr_product(810, .Contract)
+            let p20 = pr_product(820, .Contract)
+            let p30 = pr_product(830, .Contract)
+            let p25 = pr_product(825, .Contract)
+            let p5 = pr_product(805, .Contract)
+            let p4 = pr_product(804, .Contract)
+            let p0 = pr_product(800, .Contract)
+            let p_miss = pr_product(899, .Contract)
+            let dgs: Vec<blood_core.ContentDigest> = []
+            let seeded = [
+                (p10, 10u32), (p20, 20u32), (p30, 30u32), (p25, 25u32),
+                (p5, 5u32), (p4, 4u32), (p0, 0u32),
+            ]
+            for (p, r) in seeded {
+                let rd = budget_in_read(mut c, p, ok_k)?
+                let dg = budget_store_facet(mut c, cdom, p, .Signature, [rd], r.to_u64() + 1)?
+                budget_set_rank(mut c, cdom, p, r)?
+                dgs.push(dg)
+            }
+            let stage = QueryStage<WaveRecorder> {}
+
+            // 1. Armed heap (`run_frontier` scope): lazy advance, `wake_task`, no-op vs retiring
+            //    `retire_deferred`, rewinds, post-drain push, and fail-closed invariant checks.
+            let w = wave_empty(req.domains)
+            w.ranked = true
+            w.publication = .ReadOnly
+            w.cut_queue = .Some(CutQueue {})
+            for p in [p10, p20, p30] { let _ = w.invalidated.insert(p) }
+            assert clean_prefix(mut c, mut w)? == 10u32
+            assert w.cut_queue is .Some(q) && q.cursor == 3 && q.heap.len() == 3
+            w.computed.insert(p30, [])
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 10u32
+            assert w.cut_queue is .Some(q) && q.heap.len() == 3
+            wake_task(mut w, p25)
+            assert clean_prefix(mut c, mut w)? == 10u32
+            assert w.cut_queue is .Some(q) && q.cursor == 4
+            wake_task(mut w, p5)
+            assert clean_prefix(mut c, mut w)? == 5u32
+            w.computed.insert(p5, [])
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 10u32
+            w.deferred.push(p5)
+            retire_deferred(mut c, mut w)?
+            w.deferred.push(p_miss)
+            retire_deferred(mut c, mut w)?
+            assert w.cut == .Some(10u32)
+            w.deferred.push(p10)
+            retire_deferred(mut c, mut w)?
+            assert w.cut is .None && clean_prefix(mut c, mut w)? == 20u32
+            c.graph.rewinds.insert(0u32, [(4u32, 20u32)])
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 4u32
+            let _ = c.graph.rewinds.remove(0u32)
+            wake_task(mut w, p0)
+            assert clean_prefix(mut c, mut w)? == 0u32
+            for p in [p0, p20, p25] { w.computed.insert(p, []) }
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == std.u32.MAX
+            assert w.cut_queue is .Some(q) && q.heap.is_empty()
+            wake_task(mut w, p4)
+            assert clean_prefix(mut c, mut w)? == 4u32
+            assert w.cut_queue is .Some(q) && q.cursor == 7 && q.heap.len() == 1
+            budget_set_rank(mut c, cdom, p4, 9u32)?
+            w.cut = .None
+            assert (try clean_prefix(mut c, mut w)) is .Err(.Invariant) && w.cut_queue is .None
+            budget_set_rank(mut c, cdom, p4, 4u32)?
+            w.cut_queue = .Some(CutQueue { cursor: 99 })
+            assert (try clean_prefix(mut c, mut w)) is .Err(.Invariant) && w.cut_queue is .None
+
+            // 2. `run_frontier` drops `cut_queue` on exit; outside it, `wave.cut = .None` scans
+            //    directly without allocating (even after `wake_task`, re-pin, or buried swap).
+            w.computed.insert(p4, [])
+            w.cut_queue = .Some(CutQueue {})
+            run_frontier(mut c, mut owner, mut w, stage, 1, [])?
+            assert w.cut_queue is .None
+            assert clean_prefix(mut c, mut w)? == std.u32.MAX && w.cut_queue is .None
+            wake_task(mut w, p_miss)
+            let _ = w.computed.remove(p20)
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 20u32 && w.cut_queue is .None
+            let _ = w.computed.remove(p5)
+            w.cut = .None
+            w.cut = .Some(9u32)
+            wake_task(mut w, pr_product(898, .Contract))
+            assert clean_prefix(mut c, mut w)? == 5u32 && w.cut_queue is .None
+            let _ = w.computed.remove(p30)
+            w.invalidated.clear()
+            for p in [p20, p30] { let _ = w.invalidated.insert(p) }
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 20u32
+            w.invalidated.clear()
+            for p in [p20, p5] { let _ = w.invalidated.insert(p) }
+            w.cut = .None
+            assert clean_prefix(mut c, mut w)? == 5u32 && w.cut_queue is .None
+
+            // 3. `cached_clean_prefix` shares `clean_prefix_allowed`.
+            assert cached_clean_prefix(w) == 5u32
+            w.selection = true
+            assert cached_clean_prefix(w) == 0u32
+            w.selection = false
+            w.had_issues = true
+            assert cached_clean_prefix(w) == 0u32
+            w.had_issues = false
+            w.gap = .Some(.UnknownReach)
+            assert cached_clean_prefix(w) == 0u32
+            w.gap = .None
+            w.ranked = false
+            assert cached_clean_prefix(w) == 0u32
+
+            // 4. `pre_admit_prior_reads` rank boundaries (`0` and `cut` skipped, `< cut` served),
+            //    corrupt ordinal rejected before `preadmit_seen` grows, and `run_frontier` error
+            //    exit clearing `cut_queue`.
+            let kb = member_rank(.Check)
+            let chk = pr_product(850, .Check)
+            let rds: Vec<u32> = [
+                pr_out_read(mut c, chk, p0, .Signature, .Present(dgs[6]))?,
+                pr_out_read(mut c, chk, p4, .Signature, .Present(dgs[5]))?,
+                pr_out_read(mut c, chk, p5, .Signature, .Present(dgs[4]))?,
+            ]
+            let _ = pr_store(mut c, kdom, chk, rds, [], 90)?
+            let wp = wave_empty(req.domains)
+            wp.facets_only = true
+            wp.ranked = true
+            wp.cut = .Some(5u32)
+            wp.computed.insert(pr_product(850, .Contract), [])
+            let fp = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let ic = fp.enqueue(chk, 1)
+            fp.todo[ic].replay = .Refuted
+            let out: Vec<Claim> = []
+            let pr0 = c.stats.work.proof_reads
+            assert !frontier_tasks(mut fp, mut c, mut owner, mut wp, stage, kb, 64, mut out)?
+            assert c.stats.work.proof_reads == pr0
+            assert fp.saved.contains(output_key(p4, .Signature))
+            assert !fp.saved.contains(output_key(p0, .Signature))
+            assert !fp.saved.contains(output_key(p5, .Signature))
+            assert fp.preadmit_seen.word_len() != 0
+
+            let bad_chk = pr_product(851, .Check)
+            let _ = pr_store(mut c, kdom, bad_chk, [MAX_ORDINAL], [], 91)?
+            let wb = wave_empty(req.domains)
+            wb.facets_only = true
+            wb.ranked = true
+            wb.computed.insert(pr_product(851, .Contract), [])
+            let fb = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+            let ib = fb.enqueue(bad_chk, 1)
+            fb.todo[ib].replay = .Refuted
+            let out_b: Vec<Claim> = []
+            let bad_res = try frontier_tasks(
+                mut fb, mut c, mut owner, mut wb, stage, kb, 64, mut out_b,
+            )
+            assert bad_res is .Err(.Cache(.Damaged))
+            assert fb.preadmit_seen.word_len() == 0
+            wb.pending.push(bad_chk)
+            let rf_res = try run_frontier(mut c, mut owner, mut wb, stage, 1, [])
+            assert rf_res is .Err(.Cache(.Damaged)) && wb.cut_queue is .None
+        }
+    }
+}

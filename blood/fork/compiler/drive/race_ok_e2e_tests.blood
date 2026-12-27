@@ -1,0 +1,644 @@
+/// End-to-end VM and native LLVM runtime proofs for `race_ok { ... }`.
+/// Kept as an embedded source fixture compiled by this checkout's driver so the pinned seed does
+/// not have to parse `race_ok` directly during bootstrap.
+namespace blood.drive;
+
+priv fn ro_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    let parent: str = if tmp != "" { tmp } else { "/tmp" }
+    std.os.temp_dir(parent, "race-ok-e2e")?
+}
+
+priv fn ro_write(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)?
+}
+
+priv const RACE_OK_APP_SRC: str = """
+namespace race_ok_e2e;
+
+struct E1 { msg: str }
+struct E2 { code: u64, msg: str }
+
+fn mk_long(prefix: str, n: u64) -> str {
+    let s = prefix.clone()
+    for _ in 0u64..n { s.push("-heap-payload") }
+    s
+}
+
+fn fail_e1(label: str) -> str fails { E1 } {
+    fail E1 { msg: mk_long(label, 4u64) }
+}
+
+fn fail_e2(code: u64, label: str) -> str fails { E2 } {
+    fail E2 { code, msg: mk_long(label, 4u64) }
+}
+
+fn infallible_fallback() -> u64 needs { std.tasks.Tasks } {
+    race_ok {
+        { fail E1 { msg: mk_long("drop-me", 4u64) } },
+        42u64,
+    }
+}
+
+fn single_ok() -> u64 needs { std.tasks.Tasks } {
+    race_ok { 7u64 }
+}
+
+fn single_fail() -> u64 needs { std.tasks.Tasks } fails { E1 } {
+    race_ok { { fail E1 { msg: mk_long("solo", 4u64) } } }
+}
+
+fn nested_ok() -> u64 needs { std.tasks.Tasks } {
+    race_ok {
+        race_ok {
+            { fail E1 { msg: mk_long("inner", 4u64) } },
+            9u64,
+        },
+        { fail E2 { code: 99u64, msg: mk_long("outer", 4u64) } },
+    }
+}
+
+fn contextual_ident(race_ok: u64) -> u64 {
+    race_ok + 3u64
+}
+
+fn inferred_diverging_cases() -> bool needs { std.tasks.Tasks } {
+    let n = race_ok { fail std.NotFound {}, 42u64 }
+    if n != 42u64 { return false }
+    let n3 = race_ok { fail std.NotFound {}, fail E1 { msg: mk_long("skip", 4u64) }, 77u64 }
+    if n3 != 77u64 { return false }
+    let s = race_ok { fail E1 { msg: mk_long("drop", 4u64) }, mk_long("kept", 4u64) }
+    if s != mk_long("kept", 4u64) { return false }
+    let r_ok = try {
+        let r = race { fail std.NotFound {}, 42u64 }
+        r == 42u64
+    } catch {
+        std.NotFound {} => true
+    }
+    if !r_ok { return false }
+    let both_fail = try {
+        race_ok {
+            fail E1 { msg: mk_long("b1", 4u64) },
+            fail E2 { code: 2u64, msg: mk_long("b2", 4u64) },
+        }
+    } catch {
+        E1 { msg } => msg == mk_long("b1", 4u64)
+        E2 { .. } => false
+    }
+    if !both_fail { return false }
+    let all_fail = try {
+        all { fail E1 { msg: mk_long("a1", 4u64) }, mk_long("sib", 4u64) }
+    } catch {
+        E1 { msg } => msg == mk_long("a1", 4u64)
+    }
+    all_fail
+}
+
+fn run_vm_cases() -> bool needs { std.tasks.Tasks } {
+    // 1. Fast-fail (arm 0 fails immediately with owned str) + slow-ok (arm 1 sleeps and returns owned str).
+    let slow_cancelled = std.sync.Atomic.new(0u64)
+    let got_slow: str = race_ok {
+        fail_e1("fast-fail")?,
+        scope {
+            std.tasks.fiber_sleep(1_000_000u64)
+            let tok = std.tasks.scope_token()
+            if tok.is_cancelled() { slow_cancelled.store(1u64, std.sync.Ordering.Release) }
+            mk_long("slow-ok", 4u64)
+        },
+    }
+    if std.sync.Atomic.into_inner(move slow_cancelled) != 0u64 { return false }
+    if got_slow != mk_long("slow-ok", 4u64) { return false }
+
+    // 2. Fast-ok cancels slow-ok sibling.
+    let sibling_saw_cancel = std.sync.Atomic.new(0u64)
+    let got_fast: str = race_ok {
+        mk_long("fast-ok", 4u64),
+        scope {
+            let tok = std.tasks.scope_token()
+            if tok.wait_timeout(5_000_000_000u64) {
+                sibling_saw_cancel.store(1u64, std.sync.Ordering.Release)
+            }
+            mk_long("late-ok", 4u64)
+        },
+    }
+    if std.sync.Atomic.into_inner(move sibling_saw_cancel) != 1u64 { return false }
+    if got_fast != mk_long("fast-ok", 4u64) { return false }
+
+    // 3. All-fail with distinct error types: arm 1 fails FIRST, arm 0 fails SECOND -> deterministic arm 0 error (E1).
+    let arm0_cancelled = std.sync.Atomic.new(0u64)
+    let err_tag: str = try {
+        let _ = race_ok {
+            scope {
+                std.tasks.fiber_sleep(1_000_000u64)
+                let tok = std.tasks.scope_token()
+                if tok.is_cancelled() { arm0_cancelled.store(1u64, std.sync.Ordering.Release) }
+                fail_e1("first-in-source")?
+            },
+            fail_e2(2u64, "second-in-source")?,
+        }
+        "unexpected-ok"
+    } catch {
+        E1 { msg } => if msg == mk_long("first-in-source", 4u64) { "e1" } else { "e1-bad" }
+        E2 { .. } => "e2"
+    }
+    if std.sync.Atomic.into_inner(move arm0_cancelled) != 0u64 { return false }
+    if err_tag != "e1" { return false }
+
+    // 4. Infallible fallback arm, single arm (ok & fail), nested, contextual identifier.
+    if infallible_fallback() != 42u64 { return false }
+    if single_ok() != 7u64 { return false }
+    let solo_err = try { let _ = single_fail()?; false } catch { E1 { msg } => msg == mk_long("solo", 4u64) }
+    if !solo_err { return false }
+    if nested_ok() != 9u64 { return false }
+    if contextual_ident(4u64) != 7u64 { return false }
+    if !inferred_diverging_cases() { return false }
+    true
+}
+
+fn run_threaded_cases() -> bool needs { std.tasks.Tasks } {
+    // 1. Fast-fail (arm 0 fails immediately) + slow-ok (arm 1 waits for arm 0's failure signal) -> no cancel, returns arm 1.
+    let failed0 = std.sync.WaitFlag.new()
+    defer failed0.close()
+    let slow_cancelled = std.sync.Atomic.new(0u64)
+    let got_slow: str = race_ok {
+        {
+            failed0.notify_all()
+            fail_e1("thr-fast-fail")?
+        },
+        scope {
+            let _ = failed0.wait_timeout(5_000_000_000u64)
+            let tok = std.tasks.scope_token()
+            // Brief wait should NOT wake via cancellation.
+            if tok.wait_timeout(5_000_000u64) {
+                slow_cancelled.store(1u64, std.sync.Ordering.Release)
+            }
+            mk_long("thr-slow-ok", 4u64)
+        },
+    }
+    if std.sync.Atomic.into_inner(move slow_cancelled) != 0u64 { return false }
+    if got_slow != mk_long("thr-slow-ok", 4u64) { return false }
+
+    // 2. Fast-ok cancels slow-ok sibling.
+    let sibling_saw_cancel = std.sync.Atomic.new(0u64)
+    let got_fast: str = race_ok {
+        mk_long("thr-fast-ok", 4u64),
+        scope {
+            let tok = std.tasks.scope_token()
+            if tok.wait_timeout(5_000_000_000u64) {
+                sibling_saw_cancel.store(1u64, std.sync.Ordering.Release)
+            }
+            mk_long("thr-late-ok", 4u64)
+        },
+    }
+    if std.sync.Atomic.into_inner(move sibling_saw_cancel) != 1u64 { return false }
+    if got_fast != mk_long("thr-fast-ok", 4u64) { return false }
+
+    // 3. All-fail: arm 1 fails FIRST, arm 0 waits until arm 1 signals and fails SECOND -> deterministic arm 0 error (E1).
+    let failed1 = std.sync.WaitFlag.new()
+    defer failed1.close()
+    let arm0_cancelled = std.sync.Atomic.new(0u64)
+    let err_tag: str = try {
+        let _ = race_ok {
+            scope {
+                let _ = failed1.wait_timeout(5_000_000_000u64)
+                let tok = std.tasks.scope_token()
+                if tok.wait_timeout(5_000_000u64) {
+                    arm0_cancelled.store(1u64, std.sync.Ordering.Release)
+                }
+                fail_e1("thr-first")?
+            },
+            {
+                failed1.notify_all()
+                fail_e2(7u64, "thr-second")?
+            },
+        }
+        "unexpected-ok"
+    } catch {
+        E1 { msg } => if msg == mk_long("thr-first", 4u64) { "e1" } else { "e1-bad" }
+        E2 { .. } => "e2"
+    }
+    if std.sync.Atomic.into_inner(move arm0_cancelled) != 0u64 { return false }
+    if err_tag != "e1" { return false }
+
+    // 4. Both arms succeed: owned str loser is cleanly dropped without leak/corruption.
+    let both_ok: str = race_ok { mk_long("a", 5u64), mk_long("b", 5u64) }
+    if both_ok != mk_long("a", 5u64) && both_ok != mk_long("b", 5u64) { return false }
+
+    // 5. Fallback, single-arm, nested, contextual ident.
+    if infallible_fallback() != 42u64 { return false }
+    if single_ok() != 7u64 { return false }
+    let solo_err = try { let _ = single_fail()?; false } catch { E1 { msg } => msg == mk_long("solo", 4u64) }
+    if !solo_err { return false }
+    if nested_ok() != 9u64 { return false }
+    if contextual_ident(4u64) != 7u64 { return false }
+    if !inferred_diverging_cases() { return false }
+    true
+}
+
+test "race_ok runtime on Tasks.Deterministic VM" {
+    assert provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { run_vm_cases() }
+}
+
+fn main() -> u8 {
+    let ok_det = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        infallible_fallback() == 42u64 && single_ok() == 7u64 && nested_ok() == 9u64
+    }
+    let ok_pool = provide { std.tasks.Tasks = std.tasks.PoolTasks } { run_threaded_cases() }
+    if ok_det && ok_pool { 0u8 } else { 1u8 }
+}
+"""
+
+test "drive e2e: race_ok runs on VM and native LLVM under RT scrub" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"race_ok_e2e\"\n    src: \"src\"\n}\n")?
+        ro_write("$dir/src/app.blood", RACE_OK_APP_SRC)?
+        let db = "$dir/db"
+        tgt_test_with_std(db, dir, "src/app.blood", .Vm, 1, mut std_lib, std_id)?
+        let llvm_bin = "$dir/app-llvm"
+        let build_rep = tgt_run_with_std(tgt_inv(db, Command.Build { entry: "race_ok_e2e.main", out: llvm_bin.clone() }), dir, mut std_lib, std_id)?
+        if build_rep.code != 0u8 { std.os.eprint("build rep: ${build_rep.text}")? }
+        assert build_rep.code == 0u8
+        let run_cmd = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1", llvm_bin.clone()] { std.sys.arg(mut run_cmd, arg) }
+        std.sys.timeout(mut run_cmd, 30_000_000_000u64)
+        let run_out = std.sys.Process.run_status(run_cmd)?
+        if blood.drive_core.exit_code(run_out.status) != 0 {
+            std.os.eprint("native stdout: ${run_out.stdout}\nnative stderr: ${run_out.stderr}") ?? ()
+        }
+        assert blood.drive_core.exit_code(run_out.status) == 0
+    }
+}
+
+priv const RACE_OK_UNWIND_PROBE: str = """
+namespace std.tasks;
+
+priv struct RoErr1 { msg: str }
+priv struct RoErr2 { code: u64, msg: str }
+@derive(Copy) priv enum RoSmall { A }
+
+priv fn ro_unwind_check(ok: bool) requires ok {}
+
+priv fn ro_unwind_big() -> str {
+    let s = ""
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for _i: u64 in 0u64..800u64 { s.push(chunk) }
+    s
+}
+
+priv fn ro_unwind_may_fail(ok: bool) -> str fails { RoErr2 } {
+    if ok { ro_unwind_big() } else { fail RoErr2 { code: 2u64, msg: ro_unwind_big() } }
+}
+
+priv layer RoTrapExitDetTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) { det_scope_exit(frame); ro_unwind_check(false) }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job)) }
+    fn join(task_id: u64, cell: TaskCell) { if !try_native_join(task_id, cell.addr) { fiber_join(task_id) } }
+    fn join_raw(move task: Task<(), NoError>) { det_join_raw(move task) }
+    fn cancel(token: CancelToken) { det_cancel(token) }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { 1u64 }
+    fn carrier_limit() -> u64 { 64u64 }
+}
+
+priv layer RoTrapExitBlkTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64) }
+    fn scope_exit(frame: ScopeFrame) {
+        if std.rt.fibers_active() { det_scope_exit(frame) } else { blocking_scope_exit(frame) }
+        ro_unwind_check(false)
+    }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        det_task_done(scope_task_cancel_key(frame), if std.rt.fibers_active() { det_fork_id(frame, job) } else { blocking_fork_id(frame, job) })
+    }
+    fn join(task_id: u64, cell: TaskCell) {
+        if std.rt.fibers_active() { fiber_join(task_id) } else { std.rt.task_native_join(task_id, cell.addr) }
+    }
+    fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Blocking) } }
+    fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { 4u64 }
+    fn carrier_limit() -> u64 { 64u64 }
+}
+
+@export("ro_unwind_ok_infallible")
+fn ro_unwind_ok_infallible() -> u64 {
+    provide { Tasks = PoolTasks } {
+        let out: str = race_ok {
+            { fail RoErr1 { msg: ro_unwind_big() } },
+            ro_unwind_big(),
+        }
+        out.len()
+    }
+}
+
+@export("ro_unwind_ok_fallible")
+fn ro_unwind_ok_fallible() -> u64 {
+    provide { Tasks = PoolTasks } {
+        try {
+            let out: str = race_ok {
+                { fail RoErr1 { msg: ro_unwind_big() } },
+                ro_unwind_may_fail(true)?,
+            }
+            out.len()
+        } catch {
+            RoErr1 { .. } => 1u64
+            RoErr2 { .. } => 2u64
+        }
+    }
+}
+
+@export("ro_unwind_trap_infallible_det")
+fn ro_unwind_trap_infallible_det() -> u64 {
+    provide { Tasks = RoTrapExitDetTasks } {
+        let out: str = race_ok {
+            { fail RoErr1 { msg: ro_unwind_big() } },
+            ro_unwind_big(),
+        }
+        out.len()
+    }
+}
+
+@export("ro_unwind_trap_infallible_blk")
+fn ro_unwind_trap_infallible_blk() -> u64 {
+    provide { Tasks = RoTrapExitBlkTasks } {
+        let out: str = race_ok {
+            { fail RoErr1 { msg: ro_unwind_big() } },
+            ro_unwind_big(),
+        }
+        out.len()
+    }
+}
+
+@export("ro_unwind_trap_infallible_join2")
+fn ro_unwind_trap_infallible_join2() -> u64 {
+    provide { Tasks = PoolTasks } {
+        let failed0 = std.sync.WaitFlag.new()
+        defer failed0.close()
+        let out: str = race_ok {
+            {
+                let e = ro_unwind_big()
+                failed0.notify_all()
+                fail RoErr1 { msg: e }
+            },
+            {
+                let _ = failed0.wait_timeout(5_000_000_000u64)
+                ro_unwind_check(false)
+                ro_unwind_big()
+            },
+        }
+        out.len()
+    }
+}
+
+@export("ro_unwind_trap_multi_infallible")
+fn ro_unwind_trap_multi_infallible() -> u64 {
+    provide { Tasks = RoTrapExitDetTasks } {
+        let out: str = race_ok {
+            { fail RoSmall.A },
+            { fail RoErr1 { msg: ro_unwind_big() } },
+            ro_unwind_big(),
+        }
+        out.len()
+    }
+}
+
+@export("ro_unwind_trap_fallible_blk")
+fn ro_unwind_trap_fallible_blk() -> u64 {
+    provide { Tasks = RoTrapExitBlkTasks } {
+        try {
+            let out: str = race_ok {
+                { fail RoErr1 { msg: ro_unwind_big() } },
+                ro_unwind_may_fail(true)?,
+            }
+            out.len()
+        } catch {
+            RoErr1 { .. } => 1u64
+            RoErr2 { .. } => 2u64
+        }
+    }
+}
+
+@export("ro_unwind_trap_fallible_all_fail_blk")
+fn ro_unwind_trap_fallible_all_fail_blk() -> u64 {
+    provide { Tasks = RoTrapExitBlkTasks } {
+        try {
+            let out: str = race_ok {
+                { fail RoErr1 { msg: ro_unwind_big() } },
+                ro_unwind_may_fail(false)?,
+            }
+            out.len()
+        } catch {
+            RoErr1 { .. } => 1u64
+            RoErr2 { .. } => 2u64
+        }
+    }
+}
+
+@export("ro_unwind_trap_fallible_join2")
+fn ro_unwind_trap_fallible_join2() -> u64 {
+    provide { Tasks = PoolTasks } {
+        let failed0 = std.sync.WaitFlag.new()
+        defer failed0.close()
+        try {
+            let out: str = race_ok {
+                {
+                    let e = ro_unwind_big()
+                    failed0.notify_all()
+                    fail RoErr1 { msg: e }
+                },
+                {
+                    let _ = failed0.wait_timeout(5_000_000_000u64)
+                    ro_unwind_check(false)
+                    ro_unwind_may_fail(true)?
+                },
+            }
+            out.len()
+        } catch {
+            RoErr1 { .. } => 1u64
+            RoErr2 { .. } => 2u64
+        }
+    }
+}
+"""
+
+priv const RACE_OK_UNWIND_HOST: str = """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void __libc_free(void *);
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_track = 0;
+static const char *g_case = "";
+static void *g_live[1024];
+static void *g_freed[1024];
+static unsigned long g_allocs = 0, g_frees = 0, g_double_free = 0;
+static int in_band(size_t n) { return n >= 90000 && n <= 262144; }
+static void note_alloc(void *p, size_t n) {
+  if (!p || !in_band(n)) return;
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) {
+      if (g_freed[i] == p) g_freed[i] = 0;
+    }
+    for (int i = 0; i < 1024; i++) {
+      if (!g_live[i]) { g_live[i] = p; break; }
+    }
+    g_allocs++;
+  }
+  pthread_mutex_unlock(&g_mu);
+}
+static int take_live(void *p) {
+  int found = 0;
+  if (!p) return 0;
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) {
+      if (g_live[i] == p) {
+        g_live[i] = 0;
+        for (int j = 0; j < 1024; j++) {
+          if (!g_freed[j]) { g_freed[j] = p; break; }
+        }
+        g_frees++;
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      for (int i = 0; i < 1024; i++) {
+        if (g_freed[i] == p) {
+          g_double_free++;
+          fprintf(stderr, "DOUBLE_FREE %s: ptr=%p\\n", g_case, p);
+          fflush(stderr);
+          _exit(99);
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_mu);
+  return found;
+}
+static void restore_live(void *p) {
+  pthread_mutex_lock(&g_mu);
+  if (g_track) {
+    for (int i = 0; i < 1024; i++) {
+      if (g_freed[i] == p) { g_freed[i] = 0; break; }
+    }
+    for (int i = 0; i < 1024; i++) {
+      if (!g_live[i]) { g_live[i] = p; break; }
+    }
+    if (g_frees > 0) g_frees--;
+  }
+  pthread_mutex_unlock(&g_mu);
+}
+void *malloc(size_t n) { void *p = __libc_malloc(n); note_alloc(p, n); return p; }
+void *calloc(size_t a, size_t b) { void *p = __libc_calloc(a, b); note_alloc(p, a * b); return p; }
+void *realloc(void *p, size_t n) {
+  int had = take_live(p);
+  void *q = __libc_realloc(p, n);
+  if (!q && n != 0) { if (had) restore_live(p); return 0; }
+  note_alloc(q, n);
+  return q;
+}
+void free(void *p) { (void)take_live(p); __libc_free(p); }
+static void reset_track(const char *name) {
+  pthread_mutex_lock(&g_mu);
+  g_case = name;
+  g_track = 1;
+  for (int i = 0; i < 1024; i++) { g_live[i] = 0; g_freed[i] = 0; }
+  g_allocs = 0;
+  g_frees = 0;
+  g_double_free = 0;
+  pthread_mutex_unlock(&g_mu);
+}
+static int check_case(const char *name, unsigned long want_min) {
+  pthread_mutex_lock(&g_mu);
+  unsigned long a = g_allocs, f = g_frees, df = g_double_free;
+  g_track = 0;
+  pthread_mutex_unlock(&g_mu);
+  if (df != 0 || a < want_min || a != f) {
+    fprintf(stderr, "LEAK %s: allocs=%lu frees=%lu double_free=%lu want_min=%lu\\n", name, a, f, df, want_min);
+    return 0;
+  }
+  return 1;
+}
+typedef uint64_t (*u_fn)(void);
+int main(int argc, char **argv) {
+  alarm(25);
+  if (argc < 2) return 1;
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 2; }
+  u_fn ok_inf = (u_fn)dlsym(h, "ro_unwind_ok_infallible");
+  u_fn ok_fall = (u_fn)dlsym(h, "ro_unwind_ok_fallible");
+  u_fn trap_det = (u_fn)dlsym(h, "ro_unwind_trap_infallible_det");
+  u_fn trap_blk = (u_fn)dlsym(h, "ro_unwind_trap_infallible_blk");
+  u_fn trap_j2 = (u_fn)dlsym(h, "ro_unwind_trap_infallible_join2");
+  u_fn trap_multi = (u_fn)dlsym(h, "ro_unwind_trap_multi_infallible");
+  u_fn trap_fall = (u_fn)dlsym(h, "ro_unwind_trap_fallible_blk");
+  u_fn trap_fall_both = (u_fn)dlsym(h, "ro_unwind_trap_fallible_all_fail_blk");
+  u_fn trap_fall_j2 = (u_fn)dlsym(h, "ro_unwind_trap_fallible_join2");
+  if (!ok_inf || !ok_fall || !trap_det || !trap_blk || !trap_j2 || !trap_multi || !trap_fall || !trap_fall_both || !trap_fall_j2) return 3;
+  reset_track("ok_infallible"); if (ok_inf() != 102400) return 10; if (!check_case("ok_infallible", 2)) return 11;
+  reset_track("ok_fallible"); if (ok_fall() != 102400) return 12; if (!check_case("ok_fallible", 2)) return 13;
+  reset_track("trap_infallible_det"); if (trap_det() != 0) return 14; if (!check_case("trap_infallible_det", 2)) return 15;
+  reset_track("trap_infallible_blk"); if (trap_blk() != 0) return 16; if (!check_case("trap_infallible_blk", 2)) return 17;
+  reset_track("trap_infallible_join2"); if (trap_j2() != 0) return 18; if (!check_case("trap_infallible_join2", 1)) return 19;
+  reset_track("trap_multi_infallible"); if (trap_multi() != 0) return 24; if (!check_case("trap_multi_infallible", 2)) return 25;
+  reset_track("trap_fallible_blk"); if (trap_fall() != 0) return 20; if (!check_case("trap_fallible_blk", 2)) return 21;
+  reset_track("trap_fallible_all_fail_blk"); if (trap_fall_both() != 0) return 26; if (!check_case("trap_fallible_all_fail_blk", 2)) return 27;
+  reset_track("trap_fallible_join2"); if (trap_fall_j2() != 0) return 28; if (!check_case("trap_fallible_join2", 1)) return 29;
+  reset_track("ok_infallible_after"); if (ok_inf() != 102400) return 22; if (!check_case("ok_infallible_after", 2)) return 23;
+  return 0;
+}
+"""
+
+test "cdylib: race_ok exported unwind keeps suppressed heap error slots live until unlink" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() { return }
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        ro_write("$dir/std/tasks_race_ok_unwind_probe.blood", RACE_OK_UNWIND_PROBE)?
+        ro_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        ro_write("$dir/package.blood", "Package {\n    name: \"race_ok_unwind\"\n    src: \"src\"\n}\n")?
+        ro_write("$dir/src/lib.blood", "namespace race_ok_unwind;\nfn unused() -> u64 { 0u64 }\n")?
+        let lib_path = "$dir/librace_ok_unwind.so"
+        let inv = parse_args(["build", "--dev", "--cdylib", "std.tasks", "-o", lib_path.clone()], "$dir/db", blood.diag.RenderFormat.Compact)?
+        let rep = tgt_run(inv, dir)?
+        if rep.code != 0u8 { std.os.eprint("cdylib rep: ${rep.text}")? }
+        assert rep.code == 0u8
+        ro_write("$dir/host.c", RACE_OK_UNWIND_HOST)?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-std=c11", "-O2", "-pthread", "-rdynamic", "$dir/host.c", "-o", "$dir/host", "-ldl"] { std.sys.arg(mut cc, arg) }
+        let cc_out = std.sys.Process.run_status(cc)?
+        if blood.drive_core.exit_code(cc_out.status) != 0 { std.os.eprint("cc stderr: ${cc_out.stderr}") ?? () }
+        assert blood.drive_core.exit_code(cc_out.status) == 0
+        let run = std.sys.command("/usr/bin/env")
+        for arg in ["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1", "$dir/host", lib_path] { std.sys.arg(mut run, arg) }
+        std.sys.timeout(mut run, 25_000_000_000u64)
+        let out = std.sys.Process.run_status(run)?
+        if blood.drive_core.exit_code(out.status) != 0 {
+            std.os.eprint("race_ok unwind host rc=${blood.drive_core.exit_code(out.status)} stderr=${out.stderr}") ?? ()
+        }
+        assert blood.drive_core.exit_code(out.status) == 0
+    }
+}

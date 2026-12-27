@@ -1,0 +1,1365 @@
+/// The manifest value shapes and the decoder that reads them: a `Package { .. }` or
+/// `Workspace { .. }` file is plain Blood data, read with the compiler's own lexer and no item
+/// grammar, and a field this schema does not know is refused rather than dropped. Also the bytes
+/// and text one manifest file may be read through.
+namespace blood.drive_core;
+
+/// A capability an edge may grant. Closed on purpose: the sandbox checks this same set, so a
+/// package can name every power it uses and nothing it cannot.
+@derive(Eq, Copy)
+pub enum Cap {
+    Fs, Net, Process, Env, Stdio, Tty
+    Clock, Random, Db, Scheduler
+}
+
+/// One target OS's native build inputs. `c_sources` compile before link; the rest pass through.
+/// `c_sources`, `include_dirs` and `lib_dirs` are written relative to the package's own directory.
+/// `units` is never written in a manifest: `pkg_native_link` fills it with one group per package
+/// it merges, and the native compile reads a source's flags from its own group. The flat
+/// `c_sources`, `include_dirs` and `c_flags` stay the merged union a fingerprint or a staged
+/// `--emit-ir` bundle reads.
+pub struct LinkSpec {
+    c_sources: Vec<str> = []
+    include_dirs: Vec<str> = []
+    c_flags: Vec<str> = []
+    libs: Vec<str> = []
+    lib_dirs: Vec<str> = []
+    frameworks: Vec<str> = []
+    ld_flags: Vec<str> = []
+    units: Vec<NativeUnitGroup> = []
+    /// Packages whose FFI symbols this link checked, including those with no C sources.
+    ffi_packages: Vec<str> = []
+    /// Sorted unique `@export`/`@c_fn` C symbol names defined in FFI-reached packages when this
+    /// link carries native code (`c_sources`, `libs`, `frameworks`, or `ld_flags`). Empty when
+    /// no native code is linked.
+    pub native_callbacks: Vec<str> = []
+    /// Resolved Windows PE resource metadata for the entry package on ordinary (non-test) Windows
+    /// links. Never written in a `Link` block; `PkgNativeResolver.resolve` fills it from the entry
+    /// package's `name`, `version`, and optional `windows` section alone.
+    pub win_res: Option<WinResMeta> = .None
+}
+
+/// Optional Windows PE resource metadata declared by `Package { windows: Windows { .. } }`.
+/// Kept outside `Ffi` so pure-Blood packages can embed an icon and `VERSIONINFO` strings without
+/// enabling `ffi` or `allow_ffi`. `icon` is relative to the package's own directory; `product`,
+/// `description`, `company`, and `copyright` map 1:1 to `ProductName`, `FileDescription`,
+/// `CompanyName`, and `LegalCopyright`.
+@derive(Eq, bind.Pack)
+pub struct WindowsSpec {
+    pub icon: str = ""
+    pub product: str = ""
+    pub description: str = ""
+    pub company: str = ""
+    pub copyright: str = ""
+}
+
+/// Resolved Windows PE resource metadata carried from the entry package to `win_res` and link
+/// proofs. Empty strings keep `WinResSpec`'s defaults (and omit optional `CompanyName`,
+/// `LegalCopyright`, and icon resources). `icon` is resolved under the entry package's directory.
+@derive(Eq, bind.Pack)
+pub struct WinResMeta {
+    pub version: str = ""
+    pub icon: str = ""
+    pub product: str = ""
+    pub description: str = ""
+    pub company: str = ""
+    pub copyright: str = ""
+}
+
+/// Whether `l` links native C/ObjC sources, native libraries, frameworks, or linker flags that
+/// may reference Blood `@c_fn`/`@export` symbols directly by C name.
+pub fn LinkSpec.has_native_code(l: LinkSpec) -> bool {
+    l.c_sources.len() != 0 || l.libs.len() != 0 || l.frameworks.len() != 0 || l.ld_flags.len() != 0
+}
+
+/// One package's share of a merged native link: the `c_sources` it declares and the only
+/// `include_dirs` and `c_flags` they compile with, resolved under the package (`pkg` is its
+/// directory). Package A's `-D` or `-I` never reaches package B's `.c`.
+@derive(Eq, bind.Pack)
+pub struct NativeUnitGroup {
+    pkg: str = ""
+    sources: Vec<str> = []
+    include_dirs: Vec<str> = []
+    c_flags: Vec<str> = []
+    name: str = ""
+    root: str = ""
+    is_external: bool = false
+}
+
+priv fn pkg_ffi_add_counts(sec: LinkSpec, mut srcs: Set<str>, mut libs: Set<str>) {
+    for s in sec.c_sources { let _ = srcs.insert_str_view(s) }
+    for l in sec.libs { let _ = libs.insert_str_view(l) }
+}
+
+/// Count unique `c_sources` and `libs` declared across `ffi`'s common and target-OS sections.
+pub fn pkg_ffi_counts(ffi: FfiSpec) -> (u64, u64) {
+    let srcs = Set.new<str>()
+    let libs = Set.new<str>()
+    pkg_ffi_add_counts(ffi.common, mut srcs, mut libs)
+    pkg_ffi_add_counts(ffi.macos, mut srcs, mut libs)
+    pkg_ffi_add_counts(ffi.linux, mut srcs, mut libs)
+    pkg_ffi_add_counts(ffi.windows, mut srcs, mut libs)
+    (srcs.len(), libs.len())
+}
+
+/// Compact capability label for `ffi` (e.g. `ffi (2 c_sources, 1 lib)`), shared by package
+/// lock/fetch output and capability reporting so native C never hides behind a bare `allow_ffi`.
+pub fn pkg_ffi_summary(ffi: FfiSpec) -> str {
+    let (sc, lc) = pkg_ffi_counts(ffi)
+    let sw = if sc == 1u64 { "c_source" } else { "c_sources" }
+    let lw = if lc == 1u64 { "lib" } else { "libs" }
+    "ffi ($sc $sw, $lc $lw)"
+}
+
+/// What a package may reach through FFI: the symbol names (exact, or a trailing-`*` prefix glob)
+/// its `extern service` and `@export` may write, and the link inputs per target OS.
+pub struct FfiSpec {
+    symbols: Vec<str> = []
+    common: LinkSpec = LinkSpec {}
+    macos: LinkSpec = LinkSpec {}
+    linux: LinkSpec = LinkSpec {}
+    windows: LinkSpec = LinkSpec {}
+}
+
+/// One load batch: the name a file's batch column shows, its marks, and the git-style pathspecs
+/// that claim files (`*` crosses `/`; a pathspec in `exclude` is removed from this batch only).
+/// `marks` is `ManifestMark`, the loader's one mark enum, so a `package.blood` batch and a
+/// `MANIFEST` batch name a mark the same way.
+pub struct Batch {
+    name: str
+    marks: Vec<ManifestMark> = []
+    include: Vec<str> = []
+    exclude: Vec<str> = []
+}
+
+/// Where a dependency comes from: a workspace member by name (`.Workspace`), an official
+/// toolchain-lockstep Blood package (`.Blood`), a local path (`.Path`), or a Git remote (`.Git`,
+/// with `url`, at most one selector `rev`/`tag`/`branch`, optional `version`/`hash`, and optional
+/// confined subdirectory `path`).
+pub enum DepSource {
+    Workspace
+    Blood
+    Path { path: str }
+    Git { url: str = "", rev: str = "", tag: str = "", branch: str = "", version: str = "", hash: str = "", path: str = "" }
+}
+
+/// Whether `source` names an external (locked) dependency rather than a local workspace or path edge.
+pub fn DepSource.is_external(source: DepSource) -> bool {
+    match source {
+        DepSource.Blood => true
+        DepSource.Git { url, rev, tag, branch, hash, .. } => url != "" || rev != "" || tag != "" || branch != "" || hash != ""
+        DepSource.Workspace | DepSource.Path { .. } => false
+    }
+}
+
+pub struct DepSpec {
+    name: str
+    source: DepSource = DepSource.Workspace
+    caps: Vec<Cap> = []
+    allow_ffi: bool = false
+    /// The exact `@export`/`@c_fn` C names an external (`.Blood` or `.Git`) dependency granted
+    /// `allow_ffi` may define: a native callback is a root no Blood caller wires, so only the root
+    /// manifest's own word lets a fetched package write one (`pkg_check_cached`).
+    allow_callbacks: Vec<str> = []
+}
+
+/// A root-only approval of a transitive dependency's authority (Law S1). A `Dep` imports; a
+/// `Grant` imports nothing and only approves what a package the root never names directly asked
+/// its parent for. `via` is the chain the request travels, from a root `Dep` to the approved
+/// package (`["http", "tls"]`), and every hop must be an edge the fetched manifests really write;
+/// `package.lock` remains the single source of exact tree-hash pinning, so routine updates keep
+/// the grant as long as `via` still matches the locked graph and requested authority does not
+/// widen. `caps`, `allow_ffi` and `allow_callbacks` are the most it may hold: the locked entry may
+/// hold less, never more. Only the checkout's root `workspace.blood` or root `package.blood`
+/// approves: a member's or a fetched package's `grants` approve nothing, and a lock cannot create
+/// one.
+pub struct Grant {
+    via: Vec<str>
+    caps: Vec<Cap> = []
+    allow_ffi: bool = false
+    allow_callbacks: Vec<str> = []
+}
+
+/// A package: what it is called, what it may do, and what it depends on. `trust` is a claim
+/// only the root `workspace.blood` vouches for (`pkg_table`); a lone package is `User`.
+/// `caps` and `test_caps` are optional (Model B): a local package that writes neither derives its
+/// authority from the closed `needs {}` graph its code declares, so the manifest pins no ceiling
+/// over it. Writing `caps: []` pins a pure ceiling instead, and any written `caps` list is still
+/// enforced exactly (Dual-Accept). A dependency's own manifest can only narrow what its `Dep` edge
+/// grants (`pkg_check_cached`), so external code stays default-deny.
+pub struct PackageManifest {
+    name: str
+    trust: blood.PackageTrust = blood.PackageTrust.User
+    version: str = "0.1.0"
+    src: str = ""
+    entry: str = ""
+    caps: Option<Vec<Cap>> = Option<Vec<Cap>>.None
+    test_caps: Option<Vec<Cap>> = Option<Vec<Cap>>.None
+    ffi: Option<FfiSpec> = Option<FfiSpec>.None
+    /// Optional Windows PE icon and `VERSIONINFO` overrides for binaries rooted in this package.
+    pub windows: Option<WindowsSpec> = .None
+    batches: Vec<Batch> = []
+    unloaded: Vec<str> = []
+    deps: Vec<DepSpec> = []
+    /// Test-only dependencies: resolved and locked for the checkout's own packages, never
+    /// fetched, locked, or loaded for a fetched external dependency.
+    test_deps: Vec<DepSpec> = []
+    /// Root-only approvals for transitive dependencies' authority (`Grant`); empty everywhere else.
+    grants: Vec<Grant> = []
+    /// Optional root-only Blood compiler version pin (`X.Y.Z`, no leading `v`).
+    /// Allowed only on standalone `package.blood`; rejected when `workspace.blood` is present.
+    toolchain: str = ""
+}
+
+/// A workspace: the packages a bare command sees, the optional default subset of member paths,
+/// plus root-only transitive `Grant` approvals (including for virtual workspaces without a root
+/// `package.blood`).
+pub struct WorkspaceManifest {
+    members: Vec<str>
+    default: Vec<str> = []
+    grants: Vec<Grant> = []
+    /// Optional Blood compiler version pin (`X.Y.Z`, no leading `v`).
+    toolchain: str = ""
+}
+
+/// Every way reading a manifest can be refused. Each names the field and the span it was read
+/// from, so the message points at the text and never at a line the reader counted.
+pub enum ManifestError {
+    /// The value is not the constructor the reader wanted.
+    ExpectedTag { at: blood.TextSpan, want: str }
+    /// A required field is missing.
+    MissingField { at: blood.TextSpan, tag: str, name: str }
+    /// A field this schema has no place for, so a typo cannot be silently dropped.
+    UnknownField { at: blood.TextSpan, tag: str, name: str }
+    /// A value of the wrong shape for its field.
+    WrongShape { at: blood.TextSpan, field: str, want: str }
+    /// A `$@@` hole in a manifest string: manifests are data, never code.
+    Interpolated { at: blood.TextSpan, field: str }
+    /// One key written twice in a keyed map.
+    DuplicateKey { at: blood.TextSpan, field: str, key: str }
+    /// A word this schema does not know, such as a capability it does not grant.
+    UnknownWord { at: blood.TextSpan, field: str, word: str }
+    /// A version, schema number or other number that does not parse.
+    BadNumber { at: blood.TextSpan, field: str, text: str }
+    /// A `Link` path that leaves its package, or a flag the build will not hand `clang` (`pkg_link_ok`).
+    UnsafeLink { at: blood.TextSpan, field: str, text: str }
+    /// A locked dep that outran its `package.blood` edge, or names a dep the manifest never wrote.
+    LockRefused { dep: str, what: str }
+    /// Two requirements pin one `(name, version)` to different values.
+    PinConflict { name: str, version: str, field: str }
+}
+
+/// One workspace file the loader could not read, and — when its bytes are there but hold
+/// something else — where and why, so a reader that knows only its own refusal can still name
+/// the fault.
+pub enum WorkspaceFault {
+    /// A file the checkout's own manifests require is missing.
+    Missing { path: str }
+    /// A file's bytes could not be read.
+    Unreadable { path: str }
+    /// A file's bytes are not the value its name promises; `at` is `line:col: message`.
+    Malformed { path: str, at: str }
+}
+
+/// One manifest capability's written word and host mapping. The manifest schema stays closed to
+/// its 10 `Cap` variants: `Ffi`, `Unsafe` and `Poll` are not manifest spellings.
+priv struct PkgCapSpec {
+    word: str
+    host: blood.Cap
+}
+
+/// Every manifest capability variant, as a typed list for parsing and the derived mask. The list
+/// is never indexed by an ordinal: each entry maps through the exhaustive `pkg_cap_spec`.
+priv const PKG_CAPS: [Cap; 10] = [
+    Cap.Fs, Cap.Net, Cap.Process, Cap.Env, Cap.Stdio, Cap.Tty,
+    Cap.Clock, Cap.Random, Cap.Db, Cap.Scheduler,
+]
+
+/// The one source of truth for a manifest capability's word and host mapping. Exhaustive over the
+/// closed `Cap`, so a capability has exactly one word and one bit and no arm falls back.
+priv fn pkg_cap_spec(c: Cap) -> PkgCapSpec {
+    match c {
+        Cap.Fs => PkgCapSpec { word: "Fs", host: blood.Cap.Fs },
+        Cap.Net => PkgCapSpec { word: "Net", host: blood.Cap.Net },
+        Cap.Process => PkgCapSpec { word: "Process", host: blood.Cap.Process },
+        Cap.Env => PkgCapSpec { word: "Env", host: blood.Cap.Env },
+        Cap.Stdio => PkgCapSpec { word: "Stdio", host: blood.Cap.Stdio },
+        Cap.Tty => PkgCapSpec { word: "Tty", host: blood.Cap.Tty },
+        Cap.Clock => PkgCapSpec { word: "Clock", host: blood.Cap.Clock },
+        Cap.Random => PkgCapSpec { word: "Random", host: blood.Cap.Random },
+        Cap.Db => PkgCapSpec { word: "Db", host: blood.Cap.Db },
+        Cap.Scheduler => PkgCapSpec { word: "Scheduler", host: blood.Cap.Scheduler },
+    }
+}
+
+/// The capability a written name names, or None when it names none.
+priv fn pkg_cap_of(word: str) -> Option<Cap> {
+    for c in PKG_CAPS {
+        if pkg_cap_spec(c).word == word { return Option<Cap>.Some(c) }
+    }
+    Option<Cap>.None
+}
+
+/// The word `caps` writes for `c`, so a refusal quotes the text the manifest itself wrote.
+/// `pkg_manifest_tests` pins the round trip with `pkg_cap_of`.
+pub fn pkg_cap_word(c: Cap) -> str {
+    pkg_cap_spec(c).word
+}
+
+/// The constructor a value is, as its tag and fields. An update (..Base) and every non-construct
+/// expression is refused, because a manifest is data.
+priv fn pkg_tag(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    want: str,
+    field: Option<str> = .None,
+) -> (str, Vec<blood.SurfaceExprField>) fails { ManifestError } {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        blood.SurfaceExprKind.Construct { head, fields, update } => {
+            if update is .Some(_) { fail ManifestError.WrongShape { at: e.span, field: "update", want: "a literal constructor, not an update" } }
+            let tag = match tree.exprs[head.index()].kind {
+                blood.SurfaceExprKind.Path { name } => name.clone(),
+                blood.SurfaceExprKind.ImplicitVariant { name } => name.clone(),
+                _ => ""
+            }
+            (tag, fields.clone())
+        }
+        _ => match field {
+            .Some(f) => fail ManifestError.WrongShape {
+                at: e.span,
+                field: f.clone(),
+                want: "${want} { .. }",
+            }
+            .None => fail ManifestError.ExpectedTag { at: e.span, want: want.clone() }
+        }
+    }
+}
+
+/// Validate that every field in `fields` is listed in `allow` and appears at most once.
+priv fn pkg_check_fields(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, want: str, allow: Vec<str>) -> Vec<blood.SurfaceExprField> fails { ManifestError } {
+    try { blood.resolve.data_check_fields(tree, fields.view_of(), allow.view_of())? } catch {
+        err => match err {
+            .UnknownField { at, name } => fail .UnknownField { at, tag: want.clone(), name }
+            .DuplicateField { at, name } => fail .DuplicateKey { at, field: want.clone(), key: name }
+            .MissingField { at, .. } | .Interpolated { at } | .WrongShape { at, .. } =>
+                fail .WrongShape { at, field: want.clone(), want: "valid fields" }
+        }
+    }
+    fields.clone()
+}
+
+/// Variant name for `.Variant` or `<enum_name>.Variant`.
+priv fn pkg_variant_head(tree: blood.Surface, id: blood.SurfaceExprId, enum_name: str) -> Option<str> {
+    match tree.exprs[id.index()].kind {
+        blood.SurfaceExprKind.ImplicitVariant { name } => Option<str>.Some(name.clone()),
+        blood.SurfaceExprKind.Field { base, name } => match tree.exprs[base.index()].kind {
+            blood.SurfaceExprKind.Path { name: b } if b == enum_name => Option<str>.Some(name.clone()),
+            _ => Option<str>.None,
+        },
+        _ => Option<str>.None,
+    }
+}
+
+/// The fields of a constructor whose tag must be `want`, each named in `allow`: a field this
+/// schema does not know is refused, so a misspelt `cap` cannot silently vanish.
+priv fn pkg_fields(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    want: str,
+    allow: Vec<str>,
+    field: Option<str> = .None,
+) -> Vec<blood.SurfaceExprField> fails { ManifestError } {
+    let (tag, fields) = pkg_tag(tree, id, want, field)?
+    if tag != want { fail ManifestError.ExpectedTag { at: tree.exprs[id.index()].span, want: want.clone() } }
+    pkg_check_fields(tree, fields, want, allow)?
+}
+
+/// The value of one named field, or None when the manifest left it out.
+priv fn pkg_field(fields: Vec<blood.SurfaceExprField>, name: str) -> Option<blood.SurfaceExprId> {
+    blood.resolve.data_field(fields.view_of(), name)
+}
+
+/// The value of a field `tag` at `id` cannot do without.
+priv fn pkg_need(tree: blood.Surface, id: blood.SurfaceExprId, fields: Vec<blood.SurfaceExprField>, tag: str, name: str) -> blood.SurfaceExprId fails { ManifestError } {
+    try { blood.resolve.data_require(tree, id, fields.view_of(), name)? } catch {
+        _ => fail .MissingField { at: tree.exprs[id.index()].span, tag: tag.clone(), name: name.clone() }
+    }
+}
+
+/// A literal string, with its quotes and escapes decoded. A raw `r"..."` string stays literal;
+/// a double-quoted `$...`-interpolated string is refused here: a manifest must be pure data, so a
+/// value can never run code.
+priv fn pkg_text(tree: blood.Surface, id: blood.SurfaceExprId, field: str) -> str fails { ManifestError } {
+    try { blood.resolve.data_text(tree, id)? } catch {
+        blood.resolve.DataError.Interpolated { at } => fail .Interpolated { at, field: field.clone() }
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: field.clone(), want: "a quoted string" }
+    }
+}
+
+/// A text field, `default` when the manifest left it out.
+priv fn pkg_text_or(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str, default: str) -> str fails { ManifestError } {
+    match pkg_field(fields, name) { .Some(value) => pkg_text(tree, value, name)?, .None => default.clone() }
+}
+
+/// A `true` or `false` field, false when the manifest left it out.
+priv fn pkg_flag(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> bool fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, name) else { return false }
+    try { blood.resolve.data_bool(tree, id)? } catch {
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: name.clone(), want: "true or false" }
+    }
+}
+
+/// A list field's items; every list a manifest holds is empty when left out.
+priv fn pkg_list(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str, want: str) -> Vec<blood.SurfaceExprId> fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, name) else { return Vec.new<blood.SurfaceExprId>() }
+    try { blood.resolve.data_list(tree, id)? } catch {
+        _ => fail .WrongShape { at: tree.exprs[id.index()].span, field: name.clone(), want: want.clone() }
+    }
+}
+
+/// A list of quoted strings.
+priv fn pkg_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> Vec<str> fails { ManifestError } {
+    [pkg_text(tree, it, name)? for it in pkg_list(tree, fields, name, "a list of strings")?]
+}
+
+/// A word written `.Net` or as the path `Net`.
+priv fn pkg_word(tree: blood.Surface, id: blood.SurfaceExprId, field: str, want: str) -> str fails { ManifestError } {
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        blood.SurfaceExprKind.ImplicitVariant { name } => name.clone(),
+        blood.SurfaceExprKind.Path { name } => name.clone(),
+        _ => fail ManifestError.WrongShape { at: e.span, field: field.clone(), want: want.clone() }
+    }
+}
+
+/// A capability list, or `None` when the manifest left the field out. Omitted is not empty: the
+/// field's absence is what lets a local package derive its authority from `needs {}`.
+priv fn pkg_caps_opt(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> Option<Vec<Cap>> fails { ManifestError } {
+    match pkg_field(fields, name) {
+        .Some(_) => Option<Vec<Cap>>.Some(pkg_caps(tree, fields, name)?),
+        .None => Option<Vec<Cap>>.None,
+    }
+}
+
+/// A list of capabilities such as `.Net`.
+priv fn pkg_caps(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> Vec<Cap> fails { ManifestError } {
+    let out: Vec<Cap> = []
+    for it in pkg_list(tree, fields, name, "a list of capabilities")? {
+        let word = pkg_word(tree, it, name, "a capability such as .Net")?
+        out.push(pkg_cap_of(word) ?? fail ManifestError.UnknownWord { at: tree.exprs[it.index()].span, field: name.clone(), word })
+    }
+    out
+}
+
+/// A list of batch marks: `.Early`, `.Group`, `.Leaf` or `.Test`.
+priv fn pkg_marks(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Vec<ManifestMark> fails { ManifestError } {
+    let out: Vec<ManifestMark> = []
+    for it in pkg_list(tree, fields, "marks", "a list of marks")? {
+        let word = pkg_word(tree, it, "marks", "a mark such as .Early")?
+        out.push(match word {
+            "Early" => ManifestMark.Early, "Group" => ManifestMark.Group, "Leaf" => ManifestMark.Leaf,
+            "Test" => ManifestMark.Test,
+            _ => fail ManifestError.UnknownWord { at: tree.exprs[it.index()].span, field: "marks", word: word.clone() }
+        })
+    }
+    out
+}
+
+/// One `Batch { .. }` value.
+priv fn pkg_batch(tree: blood.Surface, id: blood.SurfaceExprId) -> Batch fails { ManifestError } {
+    let fields = pkg_fields(
+        tree, id, "Batch", ["name", "marks", "include", "exclude"], .Some("batches"),
+    )?
+    Batch {
+        name: pkg_text(tree, pkg_need(tree, id, fields, "Batch", "name")?, "name")?,
+        marks: pkg_marks(tree, fields)?,
+        include: pkg_strs(tree, fields, "include")?,
+        exclude: pkg_strs(tree, fields, "exclude")?,
+    }
+}
+
+/// Exact Windows GUI subsystem linker switch admitted in `ffi.windows.ld_flags` (shared with
+/// `link_proof`'s Windows `ld_flags` classifier).
+pub const WINDOWS_GUI_SUBSYSTEM_FLAG: str = "-Wl,/SUBSYSTEM:WINDOWS"
+
+priv const WINDOWS_DELAYLOAD_FLAG_PREFIX: str = "-Wl,/DELAYLOAD:"
+priv const WINDOWS_DELAYLOAD_DLL_MAX_LEN: u64 = 64
+
+/// Whether `v` is `-Wl,/DELAYLOAD:<name>.dll` for a strict bare ASCII DLL basename (1 to 60 stem
+/// bytes in `[A-Za-z0-9._-]`, no leading `-` or `.`, no `..`, ASCII case-insensitive `.dll`
+/// suffix, at most 64 bytes total). Shared with `link_proof`'s Windows `ld_flags` classifier.
+pub fn windows_delayload_flag_allowed(v: str) -> bool {
+    if !v.starts_with(WINDOWS_DELAYLOAD_FLAG_PREFIX) { return false }
+    let name = v[WINDOWS_DELAYLOAD_FLAG_PREFIX.len()..v.len()]
+    if name.len() <= 4 || name.len() > WINDOWS_DELAYLOAD_DLL_MAX_LEN { return false }
+    if !ascii_ends_with_ignore_case(name, ".dll") { return false }
+    if name.contains("..") { return false }
+    let first = name.byte(0)
+    if first == '-' || first == '.' { return false }
+    let stem_len = name.len() - 4
+    for i in 0..stem_len {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Which loader's `-rpath` rules apply to a `Link` section or link target.
+@derive(Copy)
+pub enum RpathTarget {
+    /// Mach-O (`macos` `Link` section or Apple target): admits dyld's `@loader_path`,
+    /// `@executable_path`, and `@rpath` tokens (at most one `..` segment).
+    MachO
+    /// Any non-Mach-O section (`common`, `linux`, `windows`) or target: refuses `@`-prefixed
+    /// rpaths because GNU `ld`, `ld.lld`, and `lld-link` expand `@file` response files.
+    Other
+}
+
+/// One `Link { .. }` value, or an empty one when the field is left out.
+priv fn pkg_link(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> LinkSpec fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, name) else { return LinkSpec {} }
+    let link = pkg_fields(
+        tree,
+        id,
+        "Link",
+        ["c_sources", "include_dirs", "c_flags", "libs", "lib_dirs", "frameworks", "ld_flags"],
+        .Some(name.clone()),
+    )?
+    LinkSpec {
+        c_sources: pkg_link_strs(tree, link, name, "c_sources")?,
+        include_dirs: pkg_link_strs(tree, link, name, "include_dirs")?,
+        c_flags: pkg_link_strs(tree, link, name, "c_flags")?,
+        libs: pkg_link_strs(tree, link, name, "libs")?,
+        lib_dirs: pkg_link_strs(tree, link, name, "lib_dirs")?,
+        frameworks: pkg_link_strs(tree, link, name, "frameworks")?,
+        ld_flags: pkg_link_strs(tree, link, name, "ld_flags")?,
+    }
+}
+
+/// One `Link` list, every entry one `pkg_link_ok` accepts for `name` under `section`.
+priv fn pkg_link_strs(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, section: str, name: str) -> Vec<str> fails { ManifestError } {
+    let out: Vec<str> = []
+    for it in pkg_list(tree, fields, name, "a list of strings")? {
+        let v = pkg_text(tree, it, name)?
+        if !pkg_link_ok(section, name, v) { fail ManifestError.UnsafeLink { at: tree.exprs[it.index()].span, field: name.clone(), text: v.clone() } }
+        out.push(v)
+    }
+    out
+}
+
+/// What a package's `Link` may hand the build. Its sources, include and library dirs stay inside
+/// the package (`pkg_link_confined`); its flags are language, macro, warning and optimisation
+/// flags, `-I`/`-L` dirs inside it or a system tree, an `-rpath` allowed for `section`, the
+/// operand-free Wasm linker switches `--export-memory` and `--allow-undefined`, and (in
+/// `windows.ld_flags` only) the exact Windows GUI subsystem switch `-Wl,/SUBSYSTEM:WINDOWS` and
+/// bare-basename `-Wl,/DELAYLOAD:<name>.dll`. Nothing that runs code in `clang` or `ld` or writes
+/// or reads a file of its choosing gets through: `-Xclang`, `-fplugin`, `-load`, `-fuse-ld`,
+/// `@file`, `-MF`, `-Wl,--plugin`, `--allow-undefined-file` and every flag not listed are refused.
+priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
+    if field == "c_flags" {
+        c_flag_allowed(v, false)
+    } else if field == "ld_flags" {
+        if v == "-pthread" || v == "--export-memory" || v == "--allow-undefined" { return true }
+        if section == "windows" && (v == WINDOWS_GUI_SUBSYSTEM_FLAG || windows_delayload_flag_allowed(v)) {
+            return true
+        }
+        if v.starts_with("-L") { return pkg_flag_dir(v[2u64..v.len()]) }
+        let target: RpathTarget = if section == "macos" { .MachO } else { .Other }
+        v.starts_with("-Wl,-rpath,") && pkg_rpath_ok(v[11u64..v.len()], target)
+    } else if field == "libs" {
+        link_lib_entry_ok(v)
+    } else if field == "frameworks" {
+        link_framework_name_ok(v)
+    } else { pkg_link_confined(v) }
+}
+
+/// The one `c_flags` allowlist. The manifest decoder (`pkg_link_ok`) asks it of each flag a
+/// package writes, and the native compile and its cache proof ask it again of the flags a link
+/// hands `clang` (`c_flags_refused`). Every flag it admits is one self-contained argument, so
+/// none of them reads the next argument as its value: a separate `-I dir`, `-Xlinker x` or
+/// `-Xclang x`, a trailing flag left without its operand, and an `@file` response file anywhere
+/// are refused rather than skipped past. `resolved` reads `-I` as the build spells it after
+/// resolving it under its package (any absolute or checkout-relative dir); a manifest's own `-I`
+/// stays inside its package or one system header tree.
+pub fn c_flag_allowed(v: str, resolved: bool) -> bool {
+    if v == "-fobjc-arc" || v == "-fno-objc-arc" || v == "-fPIC" || v == "-fvisibility=hidden" || v == "-ffp-contract=off" || v == "-fno-fast-math" || v == "-fno-strict-aliasing" || v == "-fno-common" || v == "-fsigned-char" || v == "-funsigned-char" || v == "-pthread" || v == "-g" || v == "-w" { return true }
+    if v.starts_with("-I") {
+        let dir = v[2u64..v.len]
+        if !resolved { return pkg_flag_dir(dir) }
+        if dir.len() == 0 || dir.starts_with("=") || dir.starts_with("-") { return false }
+        for i in 0..dir.len() { let b = dir.byte(i); if b < 32 || b == 127 { return false } }
+        return true
+    }
+    if v.starts_with("-std=") { return pkg_flag_word(v, 5) }
+    (v.starts_with("-O") || v.starts_with("-D") || v.starts_with("-U") || v.starts_with("-W")) && pkg_flag_word(v, 2)
+}
+
+/// The first of `flags` the resolved `c_flag_allowed` refuses, or `None` when `clang` may take
+/// the whole list as written.
+priv fn c_flags_refused(flags: Vec<str>) -> Option<str> {
+    for f in flags { if !c_flag_allowed(f, true) { return .Some(f.clone()) } }
+    Option.None
+}
+
+/// Whether `p` is a non-empty slash-separated relative path with no empty, `.`, or `..` segments
+/// (which also rejects leading/trailing `/` and `//`).
+priv fn pkg_clean_rel_segments(p: str) -> bool {
+    !p.starts_with("/") && p != "." && p != ".." && !p.starts_with("../")
+        && std.path.is_normalized(p)
+}
+
+/// A `Dep.path` that selects a package inside a fetched Git repository: relative, no `..` or
+/// `.` step, no leading `/`, no Windows drive or UNC root, no backslash or NUL, and no empty
+/// segment. It is `pkg_dep_path_confined` with the repository root as `from`, plus the stricter
+/// spelling Git needs: the path must already be canonical. `pkg_fetch` joins it under the
+/// repository root and re-resolves the result before reading, so a symlink can never walk the
+/// selection outside the fetched tree.
+pub fn pkg_git_path_confined(p: str) -> bool {
+    if p == "" || path_is_abs(p) || p.contains("\\") { return false }
+    for i in 0..p.len() { let b = p.byte(i); if b == 0u8 || b <= 32u8 || b == 127u8 { return false } }
+    if !pkg_clean_rel_segments(p) { return false }
+    match pkg_dep_path_confined("", p) {
+        .Some(want) => want == p,
+        .None => false
+    }
+}
+
+/// A path relative to its package that never steps out of it: no leading `/` or `~`, no `..`
+/// step, no `:` (Windows drive letters such as `C:/evil.c` or `C:rel.c`), no `$` loader token,
+/// and nothing a driver could read as a flag or a response file (`@file`, a space).
+priv fn pkg_link_confined(p: str) -> bool {
+    if p == "" || p.starts_with("/") || p.starts_with("~") || p.starts_with("-") || p.contains("\\") || p.contains(":") || p.contains(",") || p.contains("@") || p.contains("$") || !pkg_plain_bytes(p) { return false }
+    for seg in p.split("/") { if seg == ".." { return false } }
+    true
+}
+
+/// A `-I`/`-L` dir: one inside the package, or a system header or library tree.
+priv fn pkg_flag_dir(p: str) -> bool {
+    if p.contains(":") || p.contains("@") || p.contains("$") || p.contains("\\") { return false }
+    if pkg_link_confined(p) { return true }
+    if p.contains("..") || p.contains(",") || !pkg_plain_bytes(p) { return false }
+    pkg_system_dir(p)
+}
+
+/// One of the system header or library trees a flag may name from outside its package.
+priv fn pkg_system_dir(p: str) -> bool {
+    for root in ["/usr/include", "/usr/local/include", "/usr/lib", "/usr/local/lib", "/opt/homebrew/include", "/opt/homebrew/lib"] {
+        if p == root || p.starts_with("${root}/") { return true }
+    }
+    false
+}
+
+/// Whether `p` is one of dyld's `@loader_path`, `@executable_path`, or `@rpath` tokens (bare or
+/// followed by `/...`), with no second `@` and at most one `..` segment (e.g. `../lib` or
+/// `../Frameworks`).
+pub fn rpath_is_apple_token(p: str) -> bool {
+    if !p.starts_with("@") || p[1u64..p.len()].contains("@") { return false }
+    let ups: u64 = 0
+    for seg in p.split("/") { if seg == ".." { ups = ups + 1u64 } }
+    for root in ["@loader_path", "@executable_path", "@rpath"] {
+        if p == root { return true }
+        if p.starts_with("${root}/") { return ups <= 1u64 }
+    }
+    false
+}
+
+/// An `-rpath` dir: one linker argument with no space, control byte, `:`, `,`, `\`, or `$` token
+/// (including `$ORIGIN`, deferred to a follow-up). A dir without a leading `@` must be one system
+/// tree (`pkg_system_dir`), never a bare relative path (which `ld.so` resolves against the
+/// process working directory) or an arbitrary absolute path. A leading `@` is accepted only for
+/// `RpathTarget.MachO` (`macos` `Link` settings) and only for dyld's `@loader_path`,
+/// `@executable_path`, or `@rpath`; on other targets `@word` is a linker response file.
+priv fn pkg_rpath_ok(p: str, target: RpathTarget) -> bool {
+    if p == "" || p.contains(":") || p.contains(",") || p.contains("\\") || !pkg_plain_bytes(p) {
+        return false
+    }
+    if p.contains("$") { return false }
+    if !p.starts_with("@") {
+        for seg in p.split("/") { if seg == ".." { return false } }
+        return !p.contains("@") && pkg_system_dir(p)
+    }
+    target is .MachO && rpath_is_apple_token(p)
+}
+
+/// No space or control byte: a response file a driver writes splits on them.
+priv fn pkg_plain_bytes(p: str) -> bool {
+    for i in 0..p.len() { let b = p.byte(i); if b <= 32 || b == 127 { return false } }
+    true
+}
+
+/// Whether `name` is a safe Git tag, branch, or ref name: non-empty, not `@`, no leading `-`, no
+/// whitespace or ASCII control bytes (including NUL and DEL), no leading/trailing `/` or `.`, no
+/// `..`, `//`, `@{`, `\`, `:`, `*`, `?`, `[`, `~`, or `^`, and no empty, dot-prefixed,
+/// dot-suffixed, or `.lock`-suffixed path component.
+pub fn pkg_git_ref_name_ok(name: str) -> bool {
+    if name == "" || name == "@" || name.starts_with("-") || !pkg_plain_bytes(name) { return false }
+    if name.starts_with("/") || name.ends_with("/") || name.ends_with(".") { return false }
+    if name.contains("..") || name.contains("//") || name.contains(":") || name.contains("@{") || name.contains("\\") {
+        return false
+    }
+    for seg in name.split("/") {
+        if seg == "" || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '*' || b == '?' || b == '[' || b == '~' || b == '^' { return false }
+    }
+    true
+}
+
+/// Whether `s[from..]` is one plain word (letters, digits, `_ + - . =`): nothing a driver splits
+/// into a second argument.
+priv fn pkg_flag_word(s: str, from: u64) -> bool {
+    if from >= s.len() { return false }
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 43 || b == 45 || b == 46 || b == 61) { return false }
+    }
+    true
+}
+
+/// The `Ffi` a `.Some { value: .. }` holds, or the `Ffi { .. }` written directly.
+priv fn pkg_ffi_value(tree: blood.Surface, id: blood.SurfaceExprId) -> FfiSpec fails { ManifestError } {
+    let (tag, _) = pkg_tag(tree, id, "Ffi", .Some("ffi"))?
+    let target_id = if tag == "Some" {
+        let some_fields = pkg_fields(tree, id, "Some", ["value"], .Some("ffi"))?
+        pkg_need(tree, id, some_fields, "Some", "value")?
+    } else { id }
+    let ffi = pkg_fields(
+        tree, target_id, "Ffi", ["symbols", "common", "macos", "linux", "windows"], .Some("ffi"),
+    )?
+    FfiSpec {
+        symbols: pkg_strs(tree, ffi, "symbols")?,
+        common: pkg_link(tree, ffi, "common")?,
+        macos: pkg_link(tree, ffi, "macos")?,
+        linux: pkg_link(tree, ffi, "linux")?,
+        windows: pkg_link(tree, ffi, "windows")?,
+    }
+}
+
+/// The `ffi` field: left out or `.None` is no FFI at all.
+priv fn pkg_ffi(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Option<FfiSpec> fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "ffi") else { return Option<FfiSpec>.None }
+    let e = tree.exprs[id.index()]
+    match e.kind {
+        blood.SurfaceExprKind.ImplicitVariant { name: word } => if word == "None" { Option<FfiSpec>.None }
+            else { fail ManifestError.UnknownWord { at: e.span, field: "ffi", word: word.clone() } },
+        _ => Option<FfiSpec>.Some(pkg_ffi_value(tree, id)?)
+    }
+}
+
+/// Whether `p` is a confined, canonical package-relative `.ico` path: passes [[pkg_link_confined]]
+/// and [[pkg_clean_rel_segments]], has no trailing-dot or Windows reserved device segment (such as
+/// `CON.ico` or `NUL/app.ico`), and ends in an ASCII case-insensitive `.ico` suffix with a
+/// non-empty stem.
+priv fn pkg_windows_icon_ok(p: str) -> bool {
+    if !pkg_link_confined(p) || !pkg_clean_rel_segments(p) { return false }
+    let parts = p.split("/")
+    for seg in parts {
+        if seg.ends_with(".") || win_reserved_device(seg) is .Some { return false }
+    }
+    let leaf = parts[parts.len() - 1]
+    leaf.len() > 4 && ascii_ends_with_ignore_case(leaf, ".ico")
+}
+
+priv fn pkg_windows_icon(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "icon") else { return "" }
+    let v = pkg_text(tree, id, "icon")?
+    let at = tree.exprs[id.index()].span
+    if !pkg_link_confined(v) || !pkg_clean_rel_segments(v) {
+        fail ManifestError.UnsafeLink { at, field: "icon", text: v }
+    }
+    if !pkg_windows_icon_ok(v) {
+        fail ManifestError.WrongShape {
+            at,
+            field: "icon",
+            want: "a package-relative .ico file path (not a Windows reserved device name)",
+        }
+    }
+    v
+}
+
+priv fn pkg_windows_text(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, name: str) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, name) else { return "" }
+    let v = pkg_text(tree, id, name)?
+    let at = tree.exprs[id.index()].span
+    if v == "" {
+        fail ManifestError.WrongShape {
+            at,
+            field: name.clone(),
+            want: "a non-empty string (omit the field to keep the default)",
+        }
+    }
+    if pkg_has_nul(v) {
+        fail ManifestError.WrongShape {
+            at,
+            field: name.clone(),
+            want: "a string without NUL bytes",
+        }
+    }
+    if win_res_utf16_len(v) > WIN_RES_MAX_STR_WCHARS {
+        fail ManifestError.WrongShape {
+            at,
+            field: name.clone(),
+            want: "a string of at most 512 UTF-16 code units",
+        }
+    }
+    v
+}
+
+/// The optional `windows: Windows { .. }` section on a `Package`.
+priv fn pkg_windows(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Option<WindowsSpec> fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "windows") else { return .None }
+    let win = pkg_fields(
+        tree,
+        id,
+        "Windows",
+        ["icon", "product", "description", "company", "copyright"],
+        .Some("windows"),
+    )?
+    .Some(WindowsSpec {
+        icon: pkg_windows_icon(tree, win)?,
+        product: pkg_windows_text(tree, win, "product")?,
+        description: pkg_windows_text(tree, win, "description")?,
+        company: pkg_windows_text(tree, win, "company")?,
+        copyright: pkg_windows_text(tree, win, "copyright")?,
+    })
+}
+
+/// Parse and validate a `Dep.source` expression (`DepSource` enum, matching `DepSpec` 1-to-1).
+priv fn pkg_dep_source(tree: blood.Surface, id: blood.SurfaceExprId) -> DepSource fails { ManifestError } {
+    let e = tree.exprs[id.index()]
+    let at = e.span
+    let want_source = "one of .Workspace, .Blood, .Path { .. }, or .Git { .. }"
+    match e.kind {
+        blood.SurfaceExprKind.ImplicitVariant { .. } | blood.SurfaceExprKind.Field { .. } => {
+            let .Some(variant) = pkg_variant_head(tree, id, "DepSource") else {
+                fail ManifestError.WrongShape { at, field: "source", want: want_source }
+            }
+            if variant == "Workspace" { return DepSource.Workspace }
+            if variant == "Blood" { return DepSource.Blood }
+            if variant == "Path" { fail ManifestError.WrongShape { at, field: "source", want: ".Path { path: \"...\" }" } }
+            if variant == "Git" { fail ManifestError.WrongShape { at, field: "source", want: ".Git { url: \"...\", .. }" } }
+            fail ManifestError.UnknownWord { at, field: "source", word: variant }
+        }
+        blood.SurfaceExprKind.Construct { head, fields, update } => {
+            if update is .Some(_) { fail ManifestError.WrongShape { at, field: "update", want: "a literal constructor, not an update" } }
+            let .Some(variant) = pkg_variant_head(tree, head, "DepSource") else {
+                fail ManifestError.WrongShape { at, field: "source", want: want_source }
+            }
+            if variant == "Workspace" || variant == "Blood" {
+                fail ManifestError.WrongShape { at, field: "source", want: ".${variant} (takes no fields)" }
+            }
+            if variant == "Path" {
+                let sfields = pkg_check_fields(tree, fields, "DepSource.Path", ["path"])?
+                let path = pkg_text(tree, pkg_need(tree, id, sfields, "DepSource.Path", "path")?, "path")?
+                if path == "" { fail ManifestError.WrongShape { at, field: "path", want: "a non-empty local path for a Path dependency" } }
+                return DepSource.Path { path }
+            }
+            if variant == "Git" {
+                let sfields = pkg_check_fields(tree, fields, "DepSource.Git", ["url", "rev", "tag", "branch", "version", "hash", "path"])?
+                let url = pkg_text(tree, pkg_need(tree, id, sfields, "DepSource.Git", "url")?, "url")?
+                if url == "" { fail ManifestError.WrongShape { at, field: "url", want: "a non-empty url for a Git dependency" } }
+                let rev = pkg_text_or(tree, sfields, "rev", "")?
+                let tag = pkg_text_or(tree, sfields, "tag", "")?
+                let branch = pkg_text_or(tree, sfields, "branch", "")?
+                let version = pkg_text_or(tree, sfields, "version", "")?
+                let hash = pkg_text_or(tree, sfields, "hash", "")?
+                let path = pkg_text_or(tree, sfields, "path", "")?
+                if hash != "" && !pkg_pin_hash_ok(hash) {
+                    fail ManifestError.WrongShape { at, field: "hash", want: "`blake3:` and 64 lower-case hex digits" }
+                }
+                if path != "" && !pkg_git_path_confined(path) {
+                    fail ManifestError.WrongShape { at, field: "path", want: "a relative subdirectory inside the fetched Git repository" }
+                }
+                let selectors: u64 = (if rev != "" { 1u64 } else { 0u64 }) + (if tag != "" { 1u64 } else { 0u64 }) + (if branch != "" { 1u64 } else { 0u64 })
+                if selectors > 1u64 {
+                    let sel_field = if rev != "" { "rev" } else { "tag" }
+                    fail ManifestError.WrongShape { at, field: sel_field, want: "at most one of rev, tag, or branch" }
+                }
+                if tag != "" && !pkg_git_ref_name_ok(tag) {
+                    fail ManifestError.WrongShape { at, field: "tag", want: "a valid Git tag name" }
+                }
+                if branch != "" && (branch == "HEAD" || !pkg_git_ref_name_ok(branch)) {
+                    fail ManifestError.WrongShape { at, field: "branch", want: "a valid Git branch name" }
+                }
+                if url.starts_with("github:") {
+                    let (norm_url, norm_rev, norm_tag, norm_branch) = try {
+                        blood.drive.pkg_normalize_github_git_source(url, rev, tag, branch)?
+                    } catch {
+                        blood.drive.PkgFault { why } => fail ManifestError.WrongShape { at, field: "url", want: why }
+                    }
+                    url = norm_url
+                    rev = norm_rev
+                    tag = norm_tag
+                    branch = norm_branch
+                }
+                return DepSource.Git { url, rev, tag, branch, version, hash, path }
+            }
+            fail ManifestError.UnknownWord { at, field: "source", word: variant }
+        }
+        _ => fail ManifestError.WrongShape { at, field: "source", want: want_source }
+    }
+}
+
+/// One `Dep { .. }` value, validated into its single `DepSource` variant (defaults to `.Workspace`).
+priv fn pkg_dep(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    field: Option<str> = .None,
+) -> DepSpec fails { ManifestError } {
+    let fields = pkg_fields(
+        tree, id, "Dep", ["name", "source", "caps", "allow_ffi", "allow_callbacks"], field,
+    )?
+    let at = tree.exprs[id.index()].span
+    let name = pkg_text(tree, pkg_need(tree, id, fields, "Dep", "name")?, "name")?
+    let source = match pkg_field(fields, "source") {
+        .Some(src_id) => pkg_dep_source(tree, src_id)?
+        .None => DepSource.Workspace
+    }
+    let caps = pkg_caps(tree, fields, "caps")?
+    let allow_ffi = pkg_flag(tree, fields, "allow_ffi")?
+    let allow_callbacks = pkg_strs(tree, fields, "allow_callbacks")?
+    for cb in allow_callbacks {
+        if !blood.export_name_ok(cb) { fail ManifestError.WrongShape { at, field: "allow_callbacks", want: "C identifiers an @export or @c_fn may name" } }
+    }
+    if allow_callbacks.len() != 0 && (!allow_ffi || !source.is_external()) {
+        fail ManifestError.WrongShape { at, field: "allow_callbacks", want: "callbacks approved only on an external (.Blood or .Git) dependency that is also granted allow_ffi: true" }
+    }
+    DepSpec { name, source, caps, allow_ffi, allow_callbacks: lock_names_sorted(allow_callbacks) }
+}
+
+/// One `Grant { .. }` value: a chain of at least two distinct dependency names (a direct
+/// dependency's authority stays on its own `Dep` edge) and some authority to approve.
+priv fn pkg_grant_value(tree: blood.Surface, id: blood.SurfaceExprId) -> Grant fails { ManifestError } {
+    let fields = pkg_fields(
+        tree, id, "Grant", ["via", "caps", "allow_ffi", "allow_callbacks"], .Some("grants"),
+    )?
+    let at = tree.exprs[id.index()].span
+    let _ = pkg_need(tree, id, fields, "Grant", "via")?
+    let via = pkg_strs(tree, fields, "via")?
+    if via.len() < 2 { fail ManifestError.WrongShape { at, field: "via", want: "the dependency chain from a root Dep to the approved package: at least two names" } }
+    for i in 0..via.len() {
+        if via[i] == "" { fail ManifestError.WrongShape { at, field: "via", want: "dependency names" } }
+        for j in 0..i { if via[j] == via[i] { fail ManifestError.WrongShape { at, field: "via", want: "a chain naming each package once" } } }
+    }
+    let caps = pkg_caps(tree, fields, "caps")?
+    let allow_ffi = pkg_flag(tree, fields, "allow_ffi")?
+    let allow_callbacks = pkg_strs(tree, fields, "allow_callbacks")?
+    for cb in allow_callbacks {
+        if !blood.export_name_ok(cb) { fail ManifestError.WrongShape { at, field: "allow_callbacks", want: "C identifiers an @export or @c_fn may name" } }
+    }
+    if allow_callbacks.len() != 0 && !allow_ffi { fail ManifestError.WrongShape { at, field: "allow_callbacks", want: "callbacks approved only beside allow_ffi: true" } }
+    if caps.len() == 0 && !allow_ffi { fail ManifestError.WrongShape { at, field: "grants", want: "a Grant approving caps or allow_ffi" } }
+    Grant { via, caps, allow_ffi, allow_callbacks: lock_names_sorted(allow_callbacks) }
+}
+
+/// The `trust` word, `.User` when left out.
+priv fn pkg_trust(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> blood.PackageTrust fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "trust") else { return blood.PackageTrust.User }
+    let word = pkg_word(tree, id, "trust", "a trust such as .Std")?
+    match word {
+        "User" => blood.PackageTrust.User, "Compiler" => blood.PackageTrust.Compiler, "Std" => blood.PackageTrust.Std,
+        _ => fail ManifestError.UnknownWord { at: tree.exprs[id.index()].span, field: "trust", word: word.clone() }
+    }
+}
+
+/// A package's `src`, confined to the package's own directory (via [[pkg_link_confined]], so `$`,
+/// `@`, `:`, `,`, `\`, `..`, leading `/` or `~`, spaces, and control bytes are also refused): an
+/// absolute path or a `..` step would let a manifest load files, and its batch pathspecs claim
+/// them, outside the package.
+priv fn pkg_src_text(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "src") else { return "" }
+    let v = pkg_text(tree, id, "src")?
+    if v != "" && (!pkg_link_confined(v) || v.contains("//")) { fail ManifestError.UnsafeLink { at: tree.exprs[id.index()].span, field: "src", text: v.clone() } }
+    v
+}
+
+/// One `Dep` list field (`deps` or `test_deps`). Refuses duplicates within the list and any
+/// name already present in `existing` (every `deps` entry is already available to tests).
+priv fn pkg_dep_list(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>, field: str, existing: Set<str>) -> Vec<DepSpec> fails { ManifestError } {
+    let dep_ids = pkg_list(tree, fields, field, "a list of Dep")?
+    let deps: Vec<DepSpec> = [pkg_dep(tree, it, .Some(field.clone()))? for it in dep_ids.view_of()]
+    let seen = Set.new<str>()
+    for i in 0..deps.len() {
+        if !seen.insert_str_view(deps[i].name) {
+            fail ManifestError.DuplicateKey { at: tree.exprs[dep_ids[i].index()].span, field: field.clone(), key: deps[i].name.clone() }
+        }
+        if existing.contains_str(deps[i].name) {
+            fail ManifestError.WrongShape {
+                at: tree.exprs[dep_ids[i].index()].span,
+                field: field.clone(),
+                want: "dependency '${deps[i].name}' is already in deps (deps are also available to tests); remove it from test_deps",
+            }
+        }
+    }
+    deps
+}
+
+/// Whether `v` is a strict `X.Y.Z` toolchain version pin (three ASCII decimal numbers,
+/// no leading `v`, no whitespace or path characters, no leading zero on multi-digit segments).
+pub fn pkg_toolchain_version_ok(v: str) -> bool {
+    if v == "" || v.len() > 64u64 { return false }
+    let segs: u64 = 0u64
+    for seg in v.split(".") {
+        segs += 1u64
+        if seg == "" || (seg.len() > 1u64 && seg.byte(0u64) == '0') { return false }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if !(b >= '0' && b <= '9') { return false }
+        }
+    }
+    segs == 3u64
+}
+
+/// Parse and validate the optional `toolchain` field on a `Package` or `Workspace`.
+priv fn pkg_toolchain_field(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "toolchain") else { return "" }
+    let v = pkg_text(tree, id, "toolchain")?
+    if !pkg_toolchain_version_ok(v) {
+        fail ManifestError.WrongShape {
+            at: tree.exprs[id.index()].span,
+            field: "toolchain",
+            want: "a version pin like \"0.0.16\" (X.Y.Z, no leading 'v')",
+        }
+    }
+    v
+}
+
+/// Extract the optional `toolchain` pin from a `Workspace { .. }` or `Package { .. }` manifest
+/// without failing on unknown newer fields, so an older driver can still dispatch to a newer pinned
+/// toolchain. Fails with `ManifestError` if `toolchain` is malformed or duplicated (converting the
+/// parser's duplicate-field refusal for `toolchain` into `ManifestError.DuplicateKey`).
+pub fn pkg_toolchain_extract_pin(source: str) -> Option<str> fails { blood.Rejected, ManifestError } {
+    let (tree, root) = try { blood.parse_data_expr(source)? } catch {
+        blood.Rejected { diags } => {
+            for d in diags {
+                for arg in d.args {
+                    if arg is blood.DiagArg.Word { text } && text.starts_with("duplicate field `toolchain`") {
+                        let at = match d.site {
+                            blood.Site.Text { lo, hi } => blood.TextSpan { lo, hi }
+                            _ => blood.TextSpan { lo: 0u32, hi: 0u32 }
+                        }
+                        fail ManifestError.DuplicateKey {
+                            at,
+                            field: "manifest",
+                            key: "toolchain",
+                        }
+                    }
+                }
+            }
+            fail blood.Rejected { diags }
+        }
+    }
+    let (tag, fields) = pkg_tag(tree, root, "Workspace or Package")?
+    if tag != "Workspace" && tag != "Package" { return Option<str>.None }
+    let found = false
+    let pin = ""
+    for f in fields {
+        if f.name != "toolchain" { continue }
+        if found {
+            fail ManifestError.DuplicateKey { at: tree.exprs[f.value.index()].span, field: tag.clone(), key: "toolchain" }
+        }
+        found = true
+        let v = pkg_text(tree, f.value, "toolchain")?
+        if !pkg_toolchain_version_ok(v) {
+            fail ManifestError.WrongShape {
+                at: tree.exprs[f.value.index()].span,
+                field: "toolchain",
+                want: "a version pin like \"0.0.16\" (X.Y.Z, no leading 'v')",
+            }
+        }
+        pin = v
+    }
+    if found { Option<str>.Some(pin) } else { Option<str>.None }
+}
+
+/// A package's `name`, refused where it is written when `pkg_name_fault` says no path, link name or
+/// store label could carry it.
+priv fn pkg_name_text(tree: blood.Surface, id: blood.SurfaceExprId) -> str fails { ManifestError } {
+    let v = pkg_text(tree, id, "name")?
+    if pkg_name_fault(v) is .Some(fault) { fail ManifestError.WrongShape { at: tree.exprs[id.index()].span, field: "name", want: pkg_name_want(v, fault) } }
+    v
+}
+
+/// One `Package { .. }` value. A dep name written twice (including across `deps` and `test_deps`)
+/// is refused so each manifest gives one canonical edge per dependency name.
+priv fn pkg_package(tree: blood.Surface, id: blood.SurfaceExprId) -> PackageManifest fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Package", ["name", "trust", "version", "src", "entry", "caps", "test_caps", "ffi", "windows", "batches", "unloaded", "deps", "test_deps", "grants", "toolchain"])?
+    let deps = pkg_dep_list(tree, fields, "deps", Set.new<str>())?
+    let dep_names = Set.new<str>()
+    for d in deps { let _ = dep_names.insert_str_view(d.name) }
+    let test_deps = pkg_dep_list(tree, fields, "test_deps", dep_names)?
+    let grants = pkg_grants(tree, fields)?
+    PackageManifest {
+        name: pkg_name_text(tree, pkg_need(tree, id, fields, "Package", "name")?)?,
+        trust: pkg_trust(tree, fields)?,
+        version: pkg_text_or(tree, fields, "version", "0.1.0")?,
+        src: pkg_src_text(tree, fields)?,
+        entry: pkg_text_or(tree, fields, "entry", "")?,
+        caps: pkg_caps_opt(tree, fields, "caps")?,
+        test_caps: pkg_caps_opt(tree, fields, "test_caps")?,
+        ffi: pkg_ffi(tree, fields)?,
+        windows: pkg_windows(tree, fields)?,
+        batches: [pkg_batch(tree, it)? for it in pkg_list(tree, fields, "batches", "a list of Batch")?],
+        unloaded: pkg_strs(tree, fields, "unloaded")?,
+        deps,
+        test_deps,
+        grants,
+        toolchain: pkg_toolchain_field(tree, fields)?,
+    }
+}
+
+/// A `Package { .. }` file.
+pub fn pkg_decode(source: str) -> PackageManifest fails { blood.Rejected, ManifestError } {
+    let (tree, root) = blood.parse_data_expr(source)?
+    pkg_package(tree, root)?
+}
+
+/// One `grants` list field on a `Package` or `Workspace`. Refuses duplicate target package names
+/// so the lock gate never picks one approval by order.
+priv fn pkg_grants(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> Vec<Grant> fails { ManifestError } {
+    let grant_ids = pkg_list(tree, fields, "grants", "a list of Grant")?
+    let grants: Vec<Grant> = [pkg_grant_value(tree, it)? for it in grant_ids.view_of()]
+    let approved = Set.new<str>()
+    for i in 0..grants.len() {
+        let last = grants[i].via.len() - 1
+        if !approved.insert_str_view(grants[i].via[last]) { fail ManifestError.DuplicateKey { at: tree.exprs[grant_ids[i].index()].span, field: "grants", key: grants[i].via[last].clone() } }
+    }
+    grants
+}
+
+priv fn pkg_has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len(), 0u8) < s.len()
+}
+
+priv fn pkg_rel_has_hidden_or_empty_seg(rel: str) -> bool {
+    rel == "" || rel.starts_with("/") || rel.ends_with("/") || rel.starts_with(".")
+        || rel.contains("//") || rel.contains("/.")
+}
+
+/// Whether `entry` is declared by `members`: an exact (folded) member entry, a single non-hidden
+/// non-escaping child covered by `<parent>/*`, or any non-hidden non-escaping descendant covered
+/// by `<parent>/**` / `**`.
+priv fn pkg_workspace_default_covered(members: Vec<str>, entry: str) -> bool {
+    let want = pkg_fold_dir(entry)
+    for member in members {
+        if pkg_has_nul(member) || member.contains("//") || pkg_member_escapes(member) { continue }
+        if pkg_fold_dir(member) == want { return true }
+        let is_deep = member == "**" || member.ends_with("/**")
+        if !is_deep && !member.ends_with("/*") { continue }
+        let parent = if member == "**" { "." }
+            else if is_deep { pkg_fold_dir(member[0u64..member.len() - 3].clone()) }
+            else { pkg_fold_dir(member[0u64..member.len() - 2].clone()) }
+        if parent == "." {
+            if want != "." {
+                if is_deep {
+                    if !pkg_rel_has_hidden_or_empty_seg(want) { return true }
+                } else if !want.starts_with(".") && !want.contains("/") { return true }
+            }
+        } else {
+            let prefix = "${parent}/"
+            if want.starts_with(prefix) {
+                let leaf = want[prefix.len()..want.len()]
+                if is_deep {
+                    if !pkg_rel_has_hidden_or_empty_seg(leaf) { return true }
+                } else if leaf != "" && !leaf.starts_with(".") && !leaf.contains("/") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `entry` names a declared workspace member: a non-empty, well-formed, non-escaping,
+/// non-cache path covered by `members` (exact, `<parent>/*`, `<parent>/**`, or `**`). Shared by
+/// `default` validation and the load member hint so both use one exact membership predicate.
+pub fn pkg_workspace_member_covers(members: Vec<str>, entry: str) -> bool {
+    entry != ""
+        && !pkg_has_nul(entry)
+        && !entry.contains("//")
+        && !pkg_member_escapes(entry)
+        && !pkg_member_cache(entry)
+        && pkg_workspace_default_covered(members, entry)
+}
+
+/// A `Workspace { .. }` file.
+pub fn pkg_workspace_decode(source: str) -> WorkspaceManifest fails { blood.Rejected, ManifestError } {
+    let (tree, root) = blood.parse_data_expr(source)?
+    let fields = pkg_fields(tree, root, "Workspace", ["members", "default", "grants", "toolchain"])?
+    let _ = pkg_need(tree, root, fields, "Workspace", "members")?
+    let members = pkg_strs(tree, fields, "members")?
+    let default: Vec<str> = []
+    for it in pkg_list(tree, fields, "default", "a list of strings")? {
+        let entry = pkg_text(tree, it, "default")?
+        if !pkg_workspace_member_covers(members, entry) {
+            fail ManifestError.WrongShape { at: tree.exprs[it.index()].span, field: "default", want: "a member path declared in 'members'" }
+        }
+        default.push(entry)
+    }
+    WorkspaceManifest { members, default, grants: pkg_grants(tree, fields)?, toolchain: pkg_toolchain_field(tree, fields)? }
+}
+
+
+/// A manifest file's bytes through one descriptor opened `O_NOFOLLOW | O_NONBLOCK` whose `fstat`
+/// must say regular file: a link swapped into the name fails `ELOOP`, and a FIFO or device is
+/// refused instead of blocking the load forever. The bytes come from that descriptor, never a
+/// second look at the path.
+priv fn pkg_file_bytes_bounded(path: str, max_bytes: u64, symlink_msg: str, too_big_msg: str) -> Vec<u8> needs { std.os.Libc } fails { WorkspaceFault } {
+    if pkg_kind_at(path) is .Symlink {
+        fail .Malformed { path: path.clone(), at: symlink_msg.clone() }
+    }
+    let fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { fail .Missing { path: path.clone() } }
+            if code == std.os.ELOOP { fail .Malformed { path: path.clone(), at: symlink_msg.clone() } }
+            fail .Unreadable { path: path.clone() }
+        }
+    }
+    let raw = fd.raw
+    defer { std.os.close_quiet(move fd) }
+    let st = try { fd.fstat()? } catch { std.os.Errno { .. } => fail .Unreadable { path: path.clone() } }
+    let held = std.sys.stat_meta(st)
+    if !(held.kind is .File) { fail .Malformed { path: path.clone(), at: "is not a regular file" } }
+    if held.len > max_bytes { fail .Malformed { path: path.clone(), at: too_big_msg.clone() } }
+    let bytes = std.bytes.Bytes.with_capacity(held.len + 1)
+    let got = try { bytes.read_at(raw, 0, held.len + 1)? } catch { std.os.Errno { .. } => fail .Unreadable { path: path.clone() } }
+    if got != held.len { fail .Malformed { path: path.clone(), at: "changed while it was read" } }
+    bytes.into_vec()
+}
+
+priv fn pkg_file_bytes(path: str) -> Vec<u8> needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_file_bytes_bounded(
+        path,
+        PKG_MANIFEST_MAX_BYTES,
+        "is a symbolic link, and a manifest is a regular file inside the checkout",
+        "is larger than 16 MiB, and a manifest is one small file",
+    )?
+}
+
+/// A manifest file's raw bytes through `disk`, exactly as they lie: a system path opens
+/// `O_NOFOLLOW` and `fstat`s regular (`pkg_file_bytes`), and a `Mem` tree answers from its own
+/// table, so one rule serves both.
+priv fn pkg_file_raw(mut disk: Disk, path: str) -> Vec<u8> needs { std.os.Libc } fails { WorkspaceFault } {
+    if disk.is_system() { return pkg_file_bytes(path)? }
+    match try { disk_read_bounded(mut disk, path, PKG_MANIFEST_MAX_BYTES)? } catch {
+        NotFound {} => fail WorkspaceFault.Missing { path: path.clone() }
+        IoFailed { .. } => fail WorkspaceFault.Unreadable { path: path.clone() }
+    } {
+        .Ok { bytes } => bytes
+        .TooBig { .. } => fail .Malformed { path: path.clone(), at: "is larger than 16 MiB, and a manifest is one small file" }
+    }
+}
+
+/// A manifest file's text: its bytes as UTF-8, and the fault when they are not there or not text.
+pub fn pkg_file_text(mut disk: Disk, path: str) -> str needs { std.os.Libc } fails { WorkspaceFault } {
+    let bytes = pkg_file_raw(mut disk, path)?
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail WorkspaceFault.Malformed { path: path.clone(), at: "the bytes are not text" }
+    }
+}
+
+/// A manifest error's plain message without a synthetic `line:col:` or file prefix.
+pub fn pkg_error_plain(err: ManifestError) -> str {
+    match err {
+        ManifestError.ExpectedTag { want, .. } => "expected ${want}"
+        ManifestError.MissingField { tag, name, .. } => "${tag} needs a field '${name}'"
+        ManifestError.UnknownField { tag, name, .. } => "${tag} has no field '${name}'"
+        ManifestError.WrongShape { field, want, .. } => "'${field}' wants ${want}"
+        ManifestError.Interpolated { field, .. } => "'${field}' is one literal, not a hole"
+        ManifestError.DuplicateKey { field, key, .. } => if field == "grants" {
+            "'grants' names '${key}' twice: keep one Grant per target package (keyed by the last name in 'via'), merge caps, allow_ffi, and allow_callbacks, and root 'via' in 'deps' when used outside tests"
+        } else {
+            "'${field}' names '${key}' twice"
+        }
+        ManifestError.UnknownWord { field, word, .. } => pkg_unknown_word_plain(field, word)
+        ManifestError.BadNumber { field, text, .. } => "'${text}' is not a ${field} number"
+        ManifestError.UnsafeLink { field, text, .. } => "'${text}' is not allowed in '${field}': a path stays inside its package, and a flag is a language, macro, warning, optimisation or system-dir flag"
+        ManifestError.LockRefused { dep, what } => "`${dep}` exceeds its package.blood edge: ${what}"
+        ManifestError.PinConflict { name, version, field } => "`${name} ${version}` is pinned twice with different ${field}"
+    }
+}
+
+/// An unknown word's message. A capability list names the closed set it accepts, and `Time`,
+/// `Zone` and `Sleep`, which merged into `Clock` after v0.0.11, name their replacement.
+priv fn pkg_unknown_word_plain(field: str, word: str) -> str {
+    if field != "caps" && field != "test_caps" { return "'${word}' is not a ${field}" }
+    if word == "Time" || word == "Zone" || word == "Sleep" {
+        return "'${word}' is no longer a capability: it merged into 'Clock' after v0.0.11, so write .Clock in '${field}'"
+    }
+    let words: Vec<str> = []
+    for c in PKG_CAPS { words.push(pkg_cap_word(c)) }
+    "'${word}' is not a capability in '${field}' (valid: ${std.text.join(words, ", ")})"
+}
+
+/// The span a manifest error names, or None when it names no spot (a lock entry checked
+/// against its edge, or two conflicting pins).
+priv fn pkg_error_span(err: ManifestError) -> Option<blood.TextSpan> {
+    match err {
+        ManifestError.ExpectedTag { at, .. } => Option.Some(at)
+        ManifestError.MissingField { at, .. } => Option.Some(at)
+        ManifestError.UnknownField { at, .. } => Option.Some(at)
+        ManifestError.WrongShape { at, .. } => Option.Some(at)
+        ManifestError.Interpolated { at, .. } => Option.Some(at)
+        ManifestError.DuplicateKey { at, .. } => Option.Some(at)
+        ManifestError.UnknownWord { at, .. } => Option.Some(at)
+        ManifestError.BadNumber { at, .. } => Option.Some(at)
+        ManifestError.UnsafeLink { at, .. } => Option.Some(at)
+        ManifestError.LockRefused { .. } => Option.None
+        ManifestError.PinConflict { .. } => Option.None
+    }
+}
+
+/// A manifest value the decoder refused, as `line:col: message` at the spot it names. A refusal
+/// that names no spot (a lock entry checked against its edge) is the plain message: the caller
+/// already prefixes the file, and a made-up `1:1:` would point at nothing.
+pub fn pkg_error_at(source: str, err: ManifestError) -> str {
+    pkg_error_at_span(source, err, pkg_error_span(err))
+}
+
+/// A manifest value decoded from a synthetic snippet that starts `prefix_len` bytes into a larger
+/// generated source: the error's span is clamped to the snippet and shifted back into it before
+/// formatting. A refusal that names no spot stays the plain message.
+pub fn pkg_error_at_shifted(source: str, err: ManifestError, prefix_len: u64) -> str {
+    match pkg_error_span(err) {
+        .Some(at) => {
+            let (lo, hi) = pkg_shift_span(at.lo, at.hi, prefix_len, source.len())
+            pkg_error_at_span(source, err, Option.Some(blood.TextSpan { lo, hi }))
+        }
+        .None => pkg_error_plain(err)
+    }
+}
+
+/// A byte span from a synthetic snippet whose text starts `prefix_len` bytes into a larger source:
+/// clamp both ends to the snippet, then shift back into it. Reversed spans collapse to their low
+/// end.
+pub fn pkg_shift_span(lo: u32, hi: u32, prefix_len: u64, snippet_len: u64) -> (u32, u32) {
+    let hi_bound = prefix_len.saturating_add(snippet_len)
+    let lo_c = pkg_clamp_u64(lo.to_u64(), prefix_len, hi_bound) - prefix_len
+    let hi_raw = pkg_clamp_u64(hi.to_u64(), prefix_len, hi_bound) - prefix_len
+    let hi_c = if hi_raw < lo_c { lo_c } else { hi_raw }
+    (lo_c.to_u32(), hi_c.to_u32())
+}
+
+priv fn pkg_error_at_span(source: str, err: ManifestError, at: Option<blood.TextSpan>) -> str {
+    match at {
+        .Some(value) => "${pkg_at(source, value)}${pkg_error_plain(err)}"
+        .None => pkg_error_plain(err)
+    }
+}
+
+priv fn pkg_clamp_u64(value: u64, lo: u64, hi: u64) -> u64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+/// `line:col: ` for a byte span in `source`.
+priv fn pkg_at(source: str, at: blood.TextSpan) -> str {
+    let spot = format_location("", byte_to_line_col(source, at.lo.to_u64()))
+    "${spot}: "
+}

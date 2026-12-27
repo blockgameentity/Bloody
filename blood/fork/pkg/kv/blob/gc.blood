@@ -1,0 +1,212 @@
+/// WiscKey blob garbage collector: drops unreferenced `.b2b` files and rewrites live values
+/// out of sparse blob segments in a single atomic `MANIFEST` commit.
+namespace kv;
+
+priv fn tally_live_blob_usage(st: ManifestState, tables: [OpenTable], mem: MemTable) -> (Vec<u64>, Vec<u64>, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = st.blobs.len()
+    let live_bytes: Vec<u64> = Vec { items: std.buf.filled<u64>(n, 0u64) }
+    let live_refs: Vec<u64> = Vec { items: std.buf.filled<u64>(n, 0u64) }
+    let pinned_by_mem: Vec<bool> = Vec { items: std.buf.filled<bool>(n, false) }
+    if n == 0u64 { return (live_bytes, live_refs, pinned_by_mem) }
+    // Manifest decode rejects duplicate blob ids, so id -> slot is exact.
+    let blob_idx: std.Map<u32, u64> = std.Map.with_capacity<u32, u64>(n)
+    for bi: u64 in 0u64..n { blob_idx.insert(st.blobs[bi].id, bi) }
+    let slot_idx: std.Map<u32, u64> = build_table_slot_index(tables)
+    for l: u64 in 0u64..NUM_LEVELS {
+        for i: u64 in 0u64..st.levels[l].len() {
+            let slot: u64 = lookup_table_slot(tables, slot_idx, st.levels[l][i].id)?
+            let it: TableIter = TableIter.new_raw()
+            table_iter_seek_first_parts(mut it, tables[slot].backing, tables[slot].meta)?
+            while it.valid() {
+                if it.kind() is ValueKind.BlobRef {
+                    let ptr: BlobPtr = it.blob_ptr()?
+                    if blob_idx.get_cloned(ptr.file_id) is .Some(bi) {
+                        live_bytes[bi] = sat_add_u64(live_bytes[bi], ptr.len.to_u64())
+                        live_refs[bi] = sat_add_u64(live_refs[bi], 1u64)
+                    }
+                }
+                table_iter_next_parts(mut it, tables[slot].backing, tables[slot].meta)?
+            }
+        }
+    }
+    if !mem.is_empty() {
+        let mit: MemIter = MemIter.new()
+        mit.seek_first(mem)?
+        while mit.valid() {
+            if mit.kind() is ValueKind.BlobRef {
+                let ptr: BlobPtr = BlobPtr.decode(mem.iter_val(mit))?
+                if blob_idx.get_cloned(ptr.file_id) is .Some(bi) {
+                    live_bytes[bi] = sat_add_u64(live_bytes[bi], ptr.len.to_u64())
+                    live_refs[bi] = sat_add_u64(live_refs[bi], 1u64)
+                    pinned_by_mem[bi] = true
+                }
+            }
+            mit.next(mem)?
+        }
+    }
+    (live_bytes, live_refs, pinned_by_mem)
+}
+
+priv fn table_touches_blobs(t: OpenTable, targets: [u32], target_set: std.Set<u32>) -> bool needs { std.sys.Fs } fails { Error } {
+    let probe: TableIter = TableIter.new_raw()
+    table_iter_seek_first_parts(mut probe, t.backing, t.meta)?
+    while probe.valid() {
+        if probe.kind() is ValueKind.BlobRef {
+            let ptr: BlobPtr = probe.blob_ptr()?
+            if id_in_set_or_slice(target_set, targets, ptr.file_id) { return true }
+        }
+        table_iter_next_parts(mut probe, t.backing, t.meta)?
+    }
+    false
+}
+
+/// Closes and removes the `.b2b` and `.sst` files a blob GC installed before `CURRENT` was
+/// touched; no manifest names them.
+priv fn abort_blob_gc_outputs(dir: str, move new_blobs: Vec<OpenBlob>, move new_tables: Vec<OpenTable>) needs { std.sys.Fs } {
+    close_and_remove_blobs(dir, move new_blobs)
+    for t in move new_tables { close_and_remove_table(dir, move t) }
+}
+
+priv fn run_blob_gc_tracked(
+    dir: str, opts: Config, mut st: ManifestState, mut tables: Vec<OpenTable>,
+    mut blobs: Vec<OpenBlob>, mem: MemTable, min_dead_pct: u64, mode: BackingMode, mut current_dirty: bool,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if st.blobs.len() == 0u64 { return 0u64 }
+    let (live_bytes, live_refs, pinned_by_mem) = tally_live_blob_usage(st, tables.view_linear(), mem)?
+    let drop_blobs: Vec<u32> = Vec.new<u32>()
+    let rewrite_blobs: Vec<u32> = Vec.new<u32>()
+    for bi: u64 in 0u64..st.blobs.len() {
+        let tot: u64 = st.blobs[bi].total_val_bytes
+        if live_refs[bi] == 0u64 {
+            drop_blobs.push(st.blobs[bi].id)
+        } else if !pinned_by_mem[bi] && tot > live_bytes[bi] && min_dead_pct <= 100u64 {
+            let lhs = (tot - live_bytes[bi]).mul_wide(100u64)
+            let rhs = tot.mul_wide(min_dead_pct)
+            if lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo >= rhs.lo) {
+                rewrite_blobs.push(st.blobs[bi].id)
+                drop_blobs.push(st.blobs[bi].id)
+            }
+        }
+    }
+    if drop_blobs.len() == 0u64 { return 0u64 }
+    let next_st: ManifestState = dup_manifest(st)
+    let new_blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+    let new_tables: Vec<OpenTable> = Vec.new_linear<OpenTable>()
+    let drop_ssts: Vec<u32> = Vec.new<u32>()
+    if rewrite_blobs.len() > 0u64 {
+        let slot_idx: std.Map<u32, u64> = build_table_slot_index(tables.view_linear())
+        let rewrite_set: std.Set<u32> = build_id_set(rewrite_blobs.view_of())
+        let sink: BlobSink = blob_sink_new()
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let val_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let ptr_enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_PTR_LEN)
+        let blob_idx: std.Map<u32, u64> = std.Map.new<u32, u64>()
+        let blob_hits: u64 = 0u64
+        let prev_blob_metas: u64 = next_st.blobs.len()
+        let rerr: Option<Error> = try {
+            for l: u64 in 0u64..NUM_LEVELS {
+                for i: u64 in 0u64..next_st.levels[l].len() {
+                    let tid: u32 = next_st.levels[l][i].id
+                    let (slot, touches, tmeta) = {
+                        let ts: [OpenTable] = tables.view_linear()
+                        let s: u64 = lookup_table_slot(ts, slot_idx, tid)?
+                        (s, table_touches_blobs(ts[s], rewrite_blobs.view_of(), rewrite_set)?, ts[s].meta)
+                    }
+                    if !touches { continue }
+                    let nid: u32 = next_st.alloc_id()?
+                    let out: SstSink = SstSink.new()
+                    let write_r: std.Result<(), Error> = try {
+                        SstSink.open(
+                            mut out, dir, nid, sst_opts_for_level(opts, l.to_u8()),
+                            tmeta.file_len, tmeta.entries, SST_STREAM_BOUND,
+                        )?
+                        let it: TableIter = TableIter.new_raw()
+                        {
+                            let ts: [OpenTable] = tables.view_linear()
+                            table_iter_seek_first_parts(mut it, ts[slot].backing, tmeta)?
+                        }
+                        while it.valid() {
+                            let rewritten: bool = false
+                            if it.kind() is ValueKind.BlobRef {
+                                let ptr: BlobPtr = it.blob_ptr()?
+                                if id_in_set_or_slice(rewrite_set, rewrite_blobs.view_of(), ptr.file_id) {
+                                    resolve_blob_into_lazy(blobs.view_linear(), mut blob_idx, mut blob_hits, ptr, mut scratch, mut val_buf)?
+                                    let np: BlobPtr = blob_sink_add(mut sink,
+                                        dir, opts.blob_file_max_bytes, mut next_st, mut new_blobs,
+                                        it.key_view(), it.seq(), val_buf.view_of(),
+                                    )?
+                                    ptr_enc.clear(); np.encode_into(mut ptr_enc)
+                                    out.add(it.key_view(), it.seq(), ValueKind.BlobRef, ptr_enc.view_of())?
+                                    rewritten = true
+                                }
+                            }
+                            if !rewritten {
+                                out.add(it.key_view(), it.seq(), it.kind(), it.val_view())?
+                            }
+                            {
+                                let ts: [OpenTable] = tables.view_linear()
+                                table_iter_next_parts(mut it, ts[slot].backing, tmeta)?
+                            }
+                        }
+                        let (fm, ot) = out.install(dir, nid, l.to_u8())?
+                        push_installed_table(mut new_tables, move ot, mode, opts.verify_on_open)?
+                        next_st.levels[l][i] = fm
+                        std.Result.Ok { value: () }
+                    } catch { e => std.Result.Err { error: e } }
+                    match write_r {
+                        .Ok(_) => { drop_ssts.push(tid); out.close() }
+                        .Err(error) => { out.close(); fail error }
+                    }
+                }
+            }
+            blob_sink_seal_open(mut sink, mut next_st, mut new_blobs)?
+            if mode is .Mapped {
+                let added_metas: [BlobFileMeta] = next_st.blobs.view_of()[prev_blob_metas..]
+                map_open_blobs(mut new_blobs, added_metas, opts.verify_on_open, .KeepPread)?
+            }
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        match rerr {
+            .Some(fault) => {
+                blob_sink_close(move sink)
+                abort_blob_gc_outputs(dir, move new_blobs, move new_tables)
+                fail fault
+            }
+            .None => blob_sink_close(move sink)
+        }
+    }
+    let drop_blob_set: std.Set<u32> = build_id_set(drop_blobs.view_of())
+    let kept_bm: Vec<BlobFileMeta> = Vec.new<BlobFileMeta>()
+    for i: u64 in 0u64..next_st.blobs.len() {
+        let bm: BlobFileMeta = next_st.blobs[i]
+        if !id_in_set_or_slice(drop_blob_set, drop_blobs.view_of(), bm.id) { kept_bm.push(bm) }
+    }
+    next_st.blobs = kept_bm
+    let c_err: Option<Error> = try { manifest_commit_tracked(dir, mut next_st, mut current_dirty)?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+    if c_err is .Some(fault) {
+        if !current_dirty {
+            abort_blob_gc_outputs(dir, move new_blobs, move new_tables)
+        } else {
+            // `CURRENT` may already name `next_st`: keep its files and never reuse their ids.
+            close_all_blobs(move new_blobs)
+            close_all_tables(move new_tables)
+            if next_st.next_file_id > st.next_file_id { st.next_file_id = next_st.next_file_id }
+        }
+        fail fault
+    }
+    append_open_blobs(mut blobs, move new_blobs)
+    append_open_tables(mut tables, move new_tables)
+    if drop_ssts.len() > 0u64 { close_and_drop_tables(dir, mut tables, drop_ssts.view_of()) }
+    let prev_ob: Vec<OpenBlob> = std.mem.replace(mut blobs, Vec.new_linear<OpenBlob>())
+    for ob in move prev_ob {
+        if id_in_set_or_slice(drop_blob_set, drop_blobs.view_of(), ob.id) {
+            let OpenBlob { id: bid, backing, .. } = move ob
+            let _ = (try backing_close(move backing)).ok()
+            fs_remove_quiet(blob_file_path(dir, bid))
+        } else {
+            blobs.push_linear(move ob)
+        }
+    }
+    st = next_st
+    drop_blobs.len()
+}

@@ -1,0 +1,538 @@
+/// Child processes for the harness. Spawning goes through `std.sys.ProcSys` (`posix_spawnp`):
+/// every child leads its own process group, starts with default signal dispositions and an empty
+/// mask, and talks through non-blocking pipes that one `poll` loop pumps. That loop is what
+/// `std.sys` does not offer yet: a stdin writer that streams while stdout is read, stdout closed by
+/// the reader mid-stream (`early-close`), `SIGINT` after a byte count, a group `SIGKILL` on
+/// timeout, and `wait4`'s peak resident set. Promoting it to `std.sys` is a follow-up.
+namespace bconform;
+
+/// The POSIX calls `std.sys.ProcSys` does not bind: descriptor I/O and polling, closing a
+/// descriptor in the child, reaping with resource usage, and four corpus fixture calls.
+@target(os = "linux", os = "macos")
+priv extern service PosixProc {
+    fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn poll(mut fds: std.os.PollBatch, nfds: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn wait4(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut ru: CRusage) -> i32 fails { std.os.Errno } = "wait4";
+    fn symlink(target: std.ffi.CStr, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn utimes(path: std.ffi.CStr, times: TimeVals) -> i32 fails { std.os.Errno } = "utimes";
+}
+
+/// `struct rusage` as 18 words on LP64 Linux and macOS; word 4 is `ru_maxrss` (KiB on Linux,
+/// bytes on macOS).
+@derive(Copy)
+@repr(C)
+priv struct CRusage {
+    priv words: [i64; 18],
+}
+
+/// `struct timeval[2]` for `utimes`: seconds then microseconds, access time then modification
+/// time (macOS keeps microseconds in the low half of the second word, which little-endian fills).
+@derive(Copy)
+@repr(C)
+priv struct TimeVals {
+    priv words: [i64; 4],
+}
+
+priv const SIGINT: i32 = 2
+priv const SIGKILL: i32 = 9
+priv const WNOHANG: i32 = 1
+/// `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK`.
+priv const SPAWN_FLAGS: i16 = 14
+/// Signals the child starts at `SIG_DFL` whatever this process did: `SIGHUP`, `SIGINT`, `SIGQUIT`,
+/// `SIGALRM` and `SIGTERM` (bit `n - 1` for signal `n`, the same numbers on both hosts). `SIGPIPE`
+/// stays ignored, as `run` sets it: a child sees `EPIPE` on a closed stdout and picks its own exit,
+/// which is what the recorded manifests hold (`jq` exits 2, `rg` 1, `gawk` re-raises `SIGPIPE`).
+priv const SIGDEF_BITS: u64 = 24583
+priv const READ_CHUNK: u64 = 65536
+/// The longest one `poll` sleeps, so a budget is seen promptly.
+priv const POLL_SLICE_MS: u64 = 50
+priv const KILL_GRACE_NS: u64 = 200_000_000
+
+/// Where a child's stdin comes from.
+pub enum StdinSrc {
+    Null,
+    File { path: str },
+    Bytes { data: Vec<u8> },
+    /// `chunks` repetitions of `chunk`, or with `random` the SHA-256 digest of `chunk:index` each.
+    Generated { chunk: str, chunks: u64, random: bool },
+}
+
+/// Where a child's stdout goes: captured, captured until the reader closes it (after `after`
+/// bytes, or after the first newline when `after` is 0), closed before exec, or `/dev/full`.
+@derive(Copy, Eq)
+pub enum StdoutMode {
+    Capture,
+    EarlyClose { after: u64 },
+    Closed,
+    Full,
+}
+
+/// One child to run: `program` (an absolute path or a `PATH` name), `args` after it, `cwd`, the
+/// complete `env`, its streams, its wall-clock budget and the stdout byte count that sends `SIGINT`.
+pub struct RunSpec {
+    program: str
+    args: Vec<str>
+    cwd: str
+    env: Vec<str>
+    stdin: StdinSrc = .Null
+    stdout: StdoutMode = .Capture
+    timeout_ms: u64
+    interrupt_after: u64 = 0
+}
+
+/// How a child ended: an exit code, a signal, or never started.
+@derive(Copy, Eq)
+pub enum RunExit {
+    Code { code: u8 },
+    Signal { number: u8 },
+    NotStarted,
+}
+
+/// What one run observed. `stdout` holds what the reader kept (only the first line or the first
+/// `after` bytes for `early-close`).
+pub struct RunOut {
+    exit: RunExit = .NotStarted
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+    wall_us: u64 = 0
+    timed_out: bool = false
+    interrupt_sent: bool = false
+    peak_rss: u64 = 0
+    error: Option<str> = .None
+}
+
+/// The run's exit code, `None` for a signal or a child that never started.
+pub fn RunOut.code(r: RunOut) -> Option<u64> {
+    if r.exit is .Code { code } { .Some(code.to_u64()) } else { .None }
+}
+
+/// The name of the signal that ended the run (`SIGPIPE`), `None` otherwise.
+pub fn RunOut.signal_name(r: RunOut) -> Option<str> {
+    match r.exit {
+        .Signal { number } => .Some(signal_label(number)),
+        _ => .None,
+    }
+}
+
+/// The host's name for signal `n` (`SIGPIPE`), or `SIG<n>` for one it has no name for.
+pub fn signal_label(n: u8) -> str {
+    let common: [str; 16] = ["", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "", "SIGFPE", "SIGKILL", "", "SIGSEGV", "", "SIGPIPE", "SIGALRM", "SIGTERM"]
+    let linux: [str; 16] = ["SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"]
+    let darwin: [str; 16] = ["SIGURG", "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2"]
+    let i: u64 = n.to_u64()
+    let name: str = if i < 16 && common[i].len() > 0 {
+        common[i].clone()
+    } else if i == 7 {
+        if std.os.linux() { "SIGBUS" } else { "SIGEMT" }
+    } else if i == 10 {
+        if std.os.linux() { "SIGUSR1" } else { "SIGBUS" }
+    } else if i == 12 {
+        if std.os.linux() { "SIGUSR2" } else { "SIGSYS" }
+    } else if i >= 16 && i < 32 {
+        if std.os.linux() { linux[i - 16].clone() } else { darwin[i - 16].clone() }
+    } else {
+        ""
+    }
+    if name.len() > 0 { name } else { "SIG${i}" }
+}
+
+/// This process's environment, one `KEY=VALUE` entry each.
+pub fn host_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let k: str = std.text.from_utf8_lossy(e.key.view_of())
+        let v: str = std.text.from_utf8_lossy(e.value.view_of())
+        env.push("${k}=${v}")
+    }
+    env
+}
+
+/// Closes `fd` if it is open and marks it closed (`-1`).
+priv fn close_fd(mut fd: i32) needs { PosixProc } {
+    if fd >= 0 {
+        let _ = try { PosixProc.close(fd)? } catch { std.os.Errno { .. } => 0i32 }
+        fd = -1
+    }
+}
+
+/// A fresh close-on-exec pipe, `None` when the host refuses one.
+priv fn open_pipe() -> Option<std.sys.PipePair> needs { PosixProc, std.sys.ProcSys } {
+    let fds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
+    let ok: bool = try { std.sys.ProcSys.pipe(mut fds)? == 0 } catch { std.os.Errno { .. } => false }
+    if !ok { return .None }
+    let _ = try { PosixProc.fcntl(fds.read, std.os.F_SETFD, std.os.FD_CLOEXEC)? } catch { std.os.Errno { .. } => 0i32 }
+    let _ = try { PosixProc.fcntl(fds.write, std.os.F_SETFD, std.os.FD_CLOEXEC)? } catch { std.os.Errno { .. } => 0i32 }
+    .Some(fds)
+}
+
+priv fn set_nonblocking(fd: i32) needs { PosixProc } {
+    if fd < 0 { return }
+    let flags: i32 = try { PosixProc.fcntl(fd, std.os.F_GETFL, 0)? } catch { std.os.Errno { .. } => 0i32 }
+    let _ = try { PosixProc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// The descriptors one run holds: the child's ends until spawn, the parent's until end of file.
+@derive(Copy)
+priv struct Pipes {
+    priv in_child: i32 = -1
+    priv in_parent: i32 = -1
+    priv out_child: i32 = -1
+    priv out_parent: i32 = -1
+    priv err_child: i32 = -1
+    priv err_parent: i32 = -1
+}
+
+priv fn Pipes.close_child(mut p: Pipes) needs { PosixProc } {
+    close_fd(mut p.in_child)
+    close_fd(mut p.out_child)
+    close_fd(mut p.err_child)
+}
+
+priv fn Pipes.close_all(mut p: Pipes) needs { PosixProc } {
+    p.close_child()
+    close_fd(mut p.in_parent)
+    close_fd(mut p.out_parent)
+    close_fd(mut p.err_parent)
+}
+
+/// Opens the pipes `spec` needs; `false` when one cannot be made.
+priv fn open_pipes(spec: RunSpec, mut p: Pipes) -> bool needs { PosixProc, std.sys.ProcSys } {
+    if spec.stdin is .Bytes { .. } || spec.stdin is .Generated { .. } {
+        let .Some(fds) = open_pipe() else { return false }
+        p.in_child = fds.read
+        p.in_parent = fds.write
+    }
+    if spec.stdout == .Capture || spec.stdout is .EarlyClose { .. } {
+        let .Some(fds) = open_pipe() else { return false }
+        p.out_child = fds.write
+        p.out_parent = fds.read
+    }
+    let .Some(fds) = open_pipe() else { return false }
+    p.err_child = fds.write
+    p.err_parent = fds.read
+    true
+}
+
+/// The file actions for `spec`'s streams and working directory: `0` or the failing errno.
+priv fn build_actions(spec: RunSpec, p: Pipes, mut actions: std.sys.SpawnActions) -> i32 needs { PosixProc, std.sys.ProcSys } {
+    let rc: i32 = match spec.stdin {
+        .Null => std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0),
+        .File { path } => std.sys.ProcSys.actions_open(mut actions, 0, path, std.os.O_RDONLY, 0),
+        _ => std.sys.ProcSys.actions_dup(mut actions, p.in_child, 0),
+    }
+    if rc != 0 { return rc }
+    rc = match spec.stdout {
+        .Closed => PosixProc.actions_close(mut actions, 1),
+        .Full => std.sys.ProcSys.actions_open(mut actions, 1, "/dev/full", std.os.O_WRONLY, 0),
+        _ => std.sys.ProcSys.actions_dup(mut actions, p.out_child, 1),
+    }
+    if rc != 0 { return rc }
+    rc = std.sys.ProcSys.actions_dup(mut actions, p.err_child, 2)
+    if rc != 0 || spec.cwd.len() == 0 { return rc }
+    std.sys.actions_dir(mut actions, spec.cwd)
+}
+
+/// Spawns `spec` as the leader of a new process group: the pid, or the failing errno as `Err`.
+priv fn spawn(spec: RunSpec, p: Pipes) -> Result<i32, i32> needs { PosixProc, std.sys.ProcSys } {
+    let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return .Err(std.os.ENOMEM) }
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        return .Err(std.os.ENOMEM)
+    }
+    let defaults: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = SIGDEF_BITS
+    let mask: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    let rc: i32 = build_actions(spec, p, mut actions)
+    if rc == 0 { rc = std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_FLAGS) }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0) }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults) }
+    if rc == 0 { rc = std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask) }
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 }
+    if rc == 0 {
+        let argv: Vec<str> = [spec.program.clone()]
+        for a in spec.args { argv.push(a.clone()) }
+        let acts: std.sys.SpawnActions = actions
+        let set: std.sys.SpawnAttrs = attrs
+        rc = try { std.sys.ProcSys.spawn_attrs(mut pid, spec.program, .Some(acts), .Some(set), argv, spec.env)? } catch { std.os.Errno { code } => code }
+    }
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if rc != 0 { .Err(rc) } else if pid.value <= 0 { .Err(std.os.ECHILD) } else { .Ok(pid.value) }
+}
+
+/// Sends `SIGKILL` to `pid`'s process group, and to `pid` alone when `fallback` and the group
+/// signal fails (the child never made its group). A `pid` of 0 or 1, or a negative one, is never
+/// signalled: `kill(0)`, `kill(-1)` and `kill(1)` would reach this runner's own group, every
+/// process it may signal, or `init`.
+priv fn kill_group(pid: i32, fallback: bool) needs { std.sys.ProcSys } {
+    if pid <= 1 { return }
+    if std.sys.ProcSys.kill(0 - pid, SIGKILL) < 0 && fallback { let _ = std.sys.ProcSys.kill(pid, SIGKILL) }
+}
+
+/// The stdin bytes still to write: the current chunk, where in it the writer is, and which chunk
+/// comes next. `done` once every chunk is out or the reader has gone.
+priv struct Feed {
+    priv chunk: Vec<u8> = []
+    priv at: u64 = 0
+    priv next: u64 = 0
+    priv done: bool = false
+}
+
+/// Loads the next chunk of `src` into `f`, or marks it done.
+priv fn Feed.refill(mut f: Feed, src: StdinSrc) {
+    f.at = 0
+    match src {
+        .Bytes { data } => {
+            if f.next == 0 && data.len() > 0 { f.chunk = data.clone() } else { f.done = true }
+        },
+        .Generated { chunk, chunks, random } => {
+            if f.next >= chunks {
+                f.done = true
+            } else if random {
+                let h: [u8; 32] = std.crypto.sha256(std.bytes.of_str("$chunk:${f.next}"))
+                f.chunk = []
+                f.chunk.push_bytes(h)
+            } else {
+                f.chunk = std.bytes.of_str(chunk)
+            }
+        },
+        _ => f.done = true,
+    }
+    f.next += 1
+}
+
+/// Reads what `fd` holds into `into` once: the bytes read, `0` at end of file or on a hard error,
+/// `None` when nothing is ready yet.
+priv fn read_some(fd: i32, mut into: Vec<u8>) -> Option<u64> needs { PosixProc } {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(READ_CHUNK, 0)
+        let got: Result<i64, i32> = try { .Ok(PosixProc.read(fd, mut buf)?) } catch { std.os.Errno { code } => .Err(code) }
+        match got {
+            .Ok(n) => {
+                if n > 0 { into.push_bytes(buf[0..n.to_u64()]) }
+                .Some(if n > 0 { n.to_u64() } else { 0 })
+            },
+            .Err(code) => if code == std.os.EAGAIN || code == std.os.EINTR { .None } else { .Some(0) },
+        }
+    }
+}
+/// Writes `f` into the non-blocking `fd` until it would block: `false` once every byte is out or
+/// the reader has gone, so the caller closes it.
+priv fn pump(fd: i32, mut f: Feed, src: StdinSrc) -> bool needs { PosixProc } {
+    loop {
+        if f.done { break false }
+        if f.at >= f.chunk.len() {
+            f.refill(src)
+            continue
+        }
+        let wrote: Result<i64, i32> = try { .Ok(PosixProc.write(fd, f.chunk[f.at..])?) } catch { std.os.Errno { code } => .Err(code) }
+        match wrote {
+            .Ok(n) => if n > 0 { f.at += n.to_u64() } else { f.done = true },
+            .Err(code) => if code == std.os.EAGAIN {
+                break true
+            } else if code != std.os.EINTR {
+                f.done = true
+            },
+        }
+        continue
+    }
+}
+
+/// Keeps `chunk` in `out` as `mode` reads stdout: all of it, or for `EarlyClose` the part before
+/// the cut. `true` when the reader closes stdout here; `seen` counts the bytes read before `chunk`.
+priv fn keep_stdout(mode: StdoutMode, seen: u64, chunk: [u8], mut out: Vec<u8>) -> bool {
+    match mode {
+        .EarlyClose { after } => if after > 0 {
+            let left: u64 = if after > seen { after - seen } else { 0 }
+            let take: u64 = if chunk.len() < left { chunk.len() } else { left }
+            out.push_bytes(chunk[0..take])
+            chunk.len() >= left
+        } else {
+            let nl: Option<u64> = for i in 0..chunk.len() {
+                if chunk[i] == '\n' { break .Some(i) }
+            } else {
+                .None
+            }
+            match nl {
+                .Some(i) => {
+                    out.push_bytes(chunk[0..i + 1])
+                    true
+                },
+                .None => {
+                    out.push_bytes(chunk)
+                    false
+                },
+            }
+        },
+        _ => {
+            out.push_bytes(chunk)
+            false
+        },
+    }
+}
+
+/// Sleeps `ms` milliseconds in `poll`.
+priv fn nap(ms: i32) needs { PosixProc } {
+    let fds: std.os.PollBatch = std.os.poll_batch(-1, 0)
+    let _ = try { PosixProc.poll(mut fds, std.ffi.CNfds.from_u64(0), ms)? } catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// Runs `spec` to its end and reports what it observed. A child that cannot start answers
+/// `NotStarted` with `error` set. A child past its budget has its whole group killed. Every
+/// descriptor is closed, the child is reaped, and its group gets a final `SIGKILL`.
+pub fn run(spec: RunSpec) -> RunOut needs { PosixProc, std.sys.ProcSys, std.sys.Clock, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    let started: u64 = std.sys.Clock.now()
+    let out: RunOut = RunOut {}
+    let p: Pipes = Pipes {}
+    if !open_pipes(spec, mut p) {
+        p.close_all()
+        out.error = .Some("cannot open a pipe for ${spec.program}")
+        return out
+    }
+    let pid: i32 = match spawn(spec, p) {
+        .Ok(pid) => pid,
+        .Err(code) => {
+            p.close_all()
+            out.error = .Some("spawn ${spec.program} failed (errno ${code.to_i64()})")
+            out.wall_us = (std.sys.Clock.now() - started) / 1000
+            return out
+        },
+    }
+    p.close_child()
+    set_nonblocking(p.in_parent)
+    set_nonblocking(p.out_parent)
+    set_nonblocking(p.err_parent)
+    let feed: Feed = Feed {}
+    let budget_ns: u64 = spec.timeout_ms * 1000000
+    loop (seen: u64 = 0) {
+        let elapsed: u64 = std.sys.Clock.now() - started
+        if !out.timed_out && elapsed >= budget_ns {
+            out.timed_out = true
+            kill_group(pid, true)
+        } else if out.timed_out && elapsed >= budget_ns + KILL_GRACE_NS {
+            break
+        }
+        if p.in_parent >= 0 && !pump(p.in_parent, mut feed, spec.stdin) { close_fd(mut p.in_parent) }
+        if p.out_parent < 0 && p.err_parent < 0 { break }
+        let left_ms: u64 = if out.timed_out { POLL_SLICE_MS } else { (budget_ns - elapsed) / 1000000 + 1 }
+        let wait_ms: u64 = if left_ms < POLL_SLICE_MS { left_ms } else { POLL_SLICE_MS }
+        let fds: std.os.PollBatch = std.os.poll_batch(p.in_parent, std.os.POLLOUT)
+        fds.items[1] = std.os.PollFd { fd: p.out_parent, events: std.os.POLLIN, revents: 0 }
+        fds.items[2] = std.os.PollFd { fd: p.err_parent, events: std.os.POLLIN, revents: 0 }
+        let _ = try { PosixProc.poll(mut fds, std.ffi.CNfds.from_u64(3), wait_ms.to_i32())? } catch { std.os.Errno { .. } => 0i32 }
+        if fds.items[2].revents != 0 && read_some(p.err_parent, mut out.stderr) is .Some(0) { close_fd(mut p.err_parent) }
+        if fds.items[1].revents == 0 { continue(seen) }
+        let chunk: Vec<u8> = []
+        let got: u64 = match read_some(p.out_parent, mut chunk) {
+            .None => continue(seen),
+            .Some(n) => n,
+        }
+        if got == 0 {
+            close_fd(mut p.out_parent)
+            continue(seen)
+        }
+        if keep_stdout(spec.stdout, seen, chunk, mut out.stdout) { close_fd(mut p.out_parent) }
+        let total: u64 = seen + got
+        if spec.interrupt_after > 0 && !out.interrupt_sent && total >= spec.interrupt_after {
+            out.interrupt_sent = pid > 1 && std.sys.ProcSys.kill(pid, SIGINT) == 0
+        }
+        continue(total)
+    }
+    p.close_all()
+    reap(pid, budget_ns, started, mut out)
+    // The child is reaped, so its pid may already be reused: only its group is signalled.
+    kill_group(pid, false)
+    out.wall_us = (std.sys.Clock.now() - started) / 1000
+    out
+}
+
+/// Waits for `pid` without blocking past its budget (killing its group once the budget is spent),
+/// and records its exit and peak resident set in `out`.
+priv fn reap(pid: i32, budget_ns: u64, started: u64, mut out: RunOut) needs { PosixProc, std.sys.ProcSys, std.sys.Clock } {
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+    let ru: CRusage = CRusage { words: [0; 18] }
+    loop {
+        let rc: i32 = try { PosixProc.wait4(pid, mut status, WNOHANG, mut ru)? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 } }
+        if rc < 0 { break }
+        if rc == pid {
+            out.exit = match std.sys.wait_exit(status.value) {
+                .Code { code } => .Code { code },
+                .Signal { number } => .Signal { number },
+                .Unknown => .NotStarted,
+            }
+            let rss: i64 = ru.words[4]
+            out.peak_rss = if rss <= 0 { 0 } else if std.os.linux() { rss.to_u64() * 1024 } else { rss.to_u64() }
+            break
+        }
+        if !out.timed_out && std.sys.Clock.now() - started >= budget_ns {
+            out.timed_out = true
+            kill_group(pid, true)
+        }
+        nap(2)
+        continue
+    }
+}
+
+/// Makes `path` a symbolic link to `target`; `false` when the host refuses.
+pub fn make_symlink(target: str, path: str) -> bool needs { PosixProc } {
+    provide { Arena } {
+        try { PosixProc.symlink(std.ffi.CStr.from_str(target)?, std.ffi.CStr.from_str(path)?)? == 0 } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+/// Sets `path`'s permission bits to `mode`; `false` when the host refuses.
+pub fn set_mode(path: str, mode: u32) -> bool needs { PosixProc } {
+    provide { Arena } {
+        try { PosixProc.chmod(std.ffi.CStr.from_str(path)?, mode)? == 0 } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+/// Makes a FIFO at `path`; `false` when the host refuses.
+pub fn make_fifo(path: str) -> bool needs { PosixProc } {
+    provide { Arena } {
+        try { PosixProc.mkfifo(std.ffi.CStr.from_str(path)?, 420)? == 0 } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+
+/// Sets `path`'s access and modification times to `secs` seconds since the epoch.
+pub fn set_mtime(path: str, secs: i64) -> bool needs { PosixProc } {
+    let t: TimeVals = TimeVals { words: [secs, 0, secs, 0] }
+    provide { Arena } {
+        try { PosixProc.utimes(std.ffi.CStr.from_str(path)?, t)? == 0 } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}
+/// `set_mode`, failing `Fatal` naming `path` when the host refuses.
+pub fn must_set_mode(path: str, mode: u32) needs { PosixProc } fails { Fatal } {
+    if !set_mode(path, mode) { fail Fatal { msg: "chmod $path to mode ${mode.to_u64()} failed" } }
+}
+
+/// `make_symlink`, failing `Fatal` naming `path` when the host refuses.
+pub fn must_make_symlink(target: str, path: str) needs { PosixProc } fails { Fatal } {
+    if !make_symlink(target, path) { fail Fatal { msg: "symlink $path -> $target failed" } }
+}
+
+/// `set_mtime`, failing `Fatal` naming `path` when the host refuses.
+pub fn must_set_mtime(path: str, secs: i64) needs { PosixProc } fails { Fatal } {
+    if !set_mtime(path, secs) { fail Fatal { msg: "set mtime of $path to $secs failed" } }
+}

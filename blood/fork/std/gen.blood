@@ -1,0 +1,269 @@
+/// std.gen: property-test generation over `std.Tape` through the `@prelude` `std.Gen` service.
+/// One `take_tape` / `put_tape` pair wraps each draw step so nested `Gen.*` calls, `std.draw`,
+/// and `std.sim` share one replayable choice stream.
+///
+/// Usage is lexically scoped through `provide { std.Gen.Memory(h) }`, because Blood closures
+/// bind services lexically at their definition site (never from a callee-side `provide`):
+/// `let h = std.gen.open(std.gen.State { tape }); let out = provide { std.Gen.Memory(h) } { ... };
+/// let final_st = std.gen.close(move h)`. On a `fails` exit, register a `defer` that calls
+/// `std.gen.close(move h)` before the `provide` so the linear handle is always consumed and the
+/// updated state collected.
+namespace std;
+
+/// One `Gen.sometimes` observation recorded by `std.Gen.Memory`.
+@derive(std.Eq, std.Show)
+pub struct std.gen.SometimesEvent {
+    label: str,
+    hit: bool,
+}
+
+/// Mutable state owned by one `std.Gen.Memory` layer: the active tape and recorded `sometimes` events.
+pub struct std.gen.State {
+    tape: std.Tape,
+    events: Vec<std.gen.SometimesEvent> = [],
+}
+
+priv struct GenInner {
+    state: std.gen.State,
+    checkout: u64 = 0u64,
+}
+
+priv fn next_checkout_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+priv fn gen_empty_inner() -> GenInner {
+    GenInner { state: gen_empty_state() }
+}
+
+@prelude
+pub service std.Gen {
+    /// Moves the active trial's tape out for one atomic draw step and returns it with a unique
+    /// non-zero checkout token; the caller must pass the same token to `put_tape` on the same
+    /// `std.Gen` instance before calling any other `Gen` operation.
+    fn take_tape() -> (std.Tape, u64);
+    /// Returns the trial's tape previously taken with `take_tape` and its matching `token`;
+    /// implementations must trap unless `token` matches the active checkout.
+    fn put_tape(move tape: std.Tape, token: u64);
+    /// Records a `sometimes` coverage observation (`label`, whether `cond` held in this call).
+    fn sometimes(label: str, cond: bool);
+}
+
+priv fn gen_empty_state() -> std.gen.State {
+    std.gen.State { tape: std.tape.fresh(0), events: [] }
+}
+
+/// Linear handle to one `std.Gen.Memory` state: opened with [[std.gen.open]] and consumed by
+/// [[std.gen.close]], which recovers the final tape and `sometimes` events. Keeping the state
+/// private stops callers from bypassing `close` or sharing the underlying mutex.
+pub linear struct std.gen.Handle {
+    priv state: std.sync.Shared<std.sync.Mutex<GenInner>>
+}
+
+/// Allocates a linear [[std.gen.Handle]] owning `state` for use with `std.Gen.Memory`.
+pub fn std.gen.open(move state: std.gen.State) -> std.gen.Handle {
+    std.gen.Handle { state: std.sync.Shared.new_mutex<GenInner>(GenInner { state: move state }) }
+}
+
+/// Swaps `tape` with a fresh empty tape and opens a linear [[std.gen.Handle]] owning the
+/// previous tape; [[std.gen.close_into]] writes the final tape back into `tape`.
+pub fn std.gen.open_from(mut tape: std.Tape) -> std.gen.Handle {
+    let owned: std.Tape = std.mem.replace(mut tape, std.tape.fresh(0))
+    std.gen.open(std.gen.State { tape: move owned, events: [] })
+}
+
+/// Consumes `handle`, writes its final tape back into `tape`, and returns the recorded
+/// `sometimes` events.
+pub fn std.gen.close_into(move handle: std.gen.Handle, mut tape: std.Tape) -> Vec<std.gen.SometimesEvent> {
+    let std.gen.State { tape: final_tape, events } = std.gen.close(move handle)
+    tape = move final_tape
+    events
+}
+
+/// Consumes `handle`, traps if a tape is still checked out, releases the shared state, and
+/// returns the final `State` (updated tape plus recorded `sometimes` events).
+pub fn std.gen.close(move handle: std.gen.Handle) -> std.gen.State {
+    let std.gen.Handle { state } = move handle
+    let collected: GenInner = gen_empty_inner()
+    std.sync.Shared.with_mutex<GenInner, ()>(state, |mut st: GenInner| {
+        collected = std.mem.replace(mut st, gen_empty_inner())
+    })
+    std.sync.Shared.release_mutex<GenInner>(move state)
+    assert collected.checkout == 0u64
+    collected.state
+}
+
+/// In-memory `std.Gen` layer backed by one [[std.gen.Handle]]'s shared state. Provide it
+/// lexically, e.g. `provide { std.Gen.Memory(handle) } { ... }`; closures defined inside that
+/// block resolve `std.Gen` to this layer, while closures defined outside keep their outer binding.
+pub layer std.Gen.Memory(handle: std.gen.Handle): std.Gen {
+    fn take_tape() -> (std.Tape, u64) {
+        let tok: u64 = next_checkout_id()
+        let out: Option<std.Tape> = .None
+        std.sync.Shared.with_mutex<GenInner, ()>(handle.state, |mut st: GenInner| {
+            assert st.checkout == 0u64
+            st.checkout = tok
+            out = .Some(std.mem.replace(mut st.state.tape, std.tape.fresh(0)))
+        })
+        let v: std.Tape = match out {
+            .Some(v) => v,
+            .None => std.tape.fresh(0),
+        }
+        (v, tok)
+    }
+    fn put_tape(move tape: std.Tape, token: u64) {
+        let incoming: Option<std.Tape> = .Some(move tape)
+        std.sync.Shared.with_mutex<GenInner, ()>(handle.state, |mut st: GenInner| {
+            let taken: Option<std.Tape> = incoming
+            incoming = .None
+            if taken is .Some(val) {
+                assert token != 0u64 && st.checkout == token
+                st.checkout = 0u64
+                st.state.tape = move val
+            }
+        })
+    }
+    fn sometimes(label: str, cond: bool) {
+        std.sync.Shared.with_mutex<GenInner, ()>(handle.state, |mut st: GenInner| {
+            assert st.checkout == 0u64
+            std.gen.record_sometimes(mut st.state.events, label, cond)
+        })
+    }
+}
+
+/// Records one `sometimes` observation into `events`, deduplicating by `label` and upgrading
+/// `hit` to true once any call reports `cond`.
+pub fn std.gen.record_sometimes(mut events: Vec<std.gen.SometimesEvent>, label: str, cond: bool) {
+    for elem in mut events {
+        if elem.label == label {
+            if cond {
+                elem.hit = true
+            }
+            return
+        }
+    }
+    events.push(std.gen.SometimesEvent { label: label.clone(), hit: cond })
+}
+
+priv fn gen_tape<R>(f: |mut std.Tape| -> R fails E) -> R needs { std.Gen } fails E {
+    let (t, tok): (std.Tape, u64) = std.Gen.take_tape()
+    defer { std.Gen.put_tape(move t, tok) }
+    f(mut t)?
+}
+
+/// Draws any `std.Draw` value from the active trial's tape.
+pub fn std.Gen.any<T: std.Draw>() -> T needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> T { std.Draw.draw<T>(mut t) })
+}
+
+/// Draws a boolean choice from the active trial's tape.
+pub fn std.Gen.bool() -> bool needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> bool { t.bool() })
+}
+
+/// Draws one choice in `0..n`.
+pub fn std.Gen.below(n: u64) -> u64 needs { std.Gen } requires n >= 1 {
+    gen_tape(|mut t: std.Tape| -> u64 { t.pick(n) })
+}
+
+/// Draws an inclusive `u64` in `lo..=hi`.
+pub fn std.Gen.range(lo: u64, hi: u64) -> u64 needs { std.Gen } requires lo <= hi {
+    gen_tape(|mut t: std.Tape| -> u64 { t.uint_span(lo, hi) })
+}
+
+/// Draws an inclusive `i64` in `lo..=hi`.
+pub fn std.Gen.range_i64(lo: i64, hi: i64) -> i64 needs { std.Gen } requires lo <= hi {
+    gen_tape(|mut t: std.Tape| -> i64 { t.int_span(lo, hi) })
+}
+
+/// Draws a byte vector of length `0..=max` from the active trial's tape.
+pub fn std.Gen.bytes(max: u64) -> Vec<u8> needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> Vec<u8> { t.bytes(max) })
+}
+
+/// Picks one element of `xs` uniformly from the active trial's tape.
+pub fn std.Gen.one_of<T>(xs: [T]) -> view T from { xs } needs { std.Gen } requires xs.len() >= 1 {
+    xs[std.Gen.below(xs.len())]
+}
+
+/// The active tape's current draw cursor.
+pub fn std.Gen.cursor() -> u64 needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> u64 { t.at })
+}
+
+/// Marks slots `start..cursor` as one element of the collection whose length was drawn at
+/// `len_slot`.
+pub fn std.Gen.mark(len_slot: u64, start: u64) needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| { t.mark(len_slot, start) })
+}
+
+/// Marks the active trial as rejected without stopping execution; `blood test` skips it only when
+/// it returns cleanly (see [[std.Tape.reject]]).
+pub fn std.Gen.reject() needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| { t.reject() })
+}
+
+/// Whether the active trial has been marked rejected.
+pub fn std.Gen.is_rejected() -> bool needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> bool { t.rejected })
+}
+
+/// Records `(name, value)` as a witness note when the active tape's `tracing` is enabled; does
+/// zero formatting or allocation when it is off.
+pub fn std.Gen.show<T: std.Show>(name: str, value: T) needs { std.Gen } {
+    let (t, tok): (std.Tape, u64) = std.Gen.take_tape()
+    defer { std.Gen.put_tape(move t, tok) }
+    t.show(name, value)
+}
+
+/// Runs `draw` directly against the active trial's tape; a `reject()` inside stays recorded.
+pub fn std.Gen.from<T>(draw: |mut std.Tape| -> T from {} fails E) -> T needs { std.Gen } fails E {
+    let (t, tok): (std.Tape, u64) = std.Gen.take_tape()
+    defer { std.Gen.put_tape(move t, tok) }
+    draw(mut t)?
+}
+
+/// Draws a vector of `0..=max` elements using `elem`, releasing the tape across each element call
+/// and marking each element's draws as one span.
+pub fn std.Gen.vec<T>(max: u64, elem: || -> T fails E) -> Vec<T> needs { std.Gen } fails E {
+    let len_slot: u64 = std.Gen.cursor()
+    let n: u64 = std.Gen.range(0u64, max)
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    for _: u64 in 0..n {
+        let start: u64 = std.Gen.cursor()
+        defer { std.Gen.mark(len_slot, start) }
+        out.push(elem()?)
+    }
+    out
+}
+
+/// Calls `each` for each index in `0..n` where `n` is drawn in `0..=max`, releasing the tape
+/// across each call and marking each iteration's draws as one span.
+pub fn std.Gen.repeat(max: u64, each: |u64| -> () fails E) needs { std.Gen } fails E {
+    let len_slot: u64 = std.Gen.cursor()
+    let n: u64 = std.Gen.range(0u64, max)
+    for i: u64 in 0u64..n {
+        let start: u64 = std.Gen.cursor()
+        defer { std.Gen.mark(len_slot, start) }
+        each(i)?
+    }
+}
+
+/// Draws a printable-ASCII string of length `0..=max`.
+pub fn std.gen.ascii(max: u64) -> str needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> str { t.ascii(max) })
+}
+
+/// Draws a valid UTF-8 string of length `0..=max` Unicode scalars.
+pub fn std.gen.utf8(max: u64) -> str needs { std.Gen } {
+    gen_tape(|mut t: std.Tape| -> str { t.utf8(max) })
+}
+
+/// Draws a byte vector of length `0..=max` via [[std.draw.bytes_biased]], choosing from `palette`
+/// with probability `pct%` and uniformly from `0..=255` otherwise when `0 < pct < 100`. When
+/// `palette` is empty or `pct == 0`, falls back to [[std.draw.bytes]] and inherits `fresh_biased`
+/// edge bias via `Draw for u8`.
+pub fn std.gen.bytes_biased(max: u64, palette: [u8], pct: u64) -> Vec<u8> needs { std.Gen } requires pct <= 100u64 {
+    gen_tape(|mut t: std.Tape| -> Vec<u8> { std.draw.bytes_biased(mut t, max, palette, pct) })
+}

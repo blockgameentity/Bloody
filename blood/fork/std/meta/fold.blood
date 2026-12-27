@@ -1,0 +1,275 @@
+/// One depth-first traversal for the unary derivers. A visit emits the constructor header
+/// and schedules its fields in source order on one zero-copy `buf<view Self>` worklist (`values`),
+/// `jobs`, and (when the target holds `Vec<Self>`) a `buf<u64>` item-index stack (`w_idxs`).
+/// `Mark` saves an enclosing hash or closing token without popping `values`.
+/// `Unordered`: the OR of every field's `unordered` into one bool, as `Hash` mixes into one
+/// u64. The same walk, so a deep tree costs no host frame per level.
+namespace std;
+
+priv enum Fold { Hash, Show, Json { cx: JsonCx }, Unordered }
+priv struct Folder { pub kind: Fold, pub sig: std.meta.FnSig }
+
+/// One FNV-1a step in a deriver's builder: `(h ^ part) * FNV_PRIME`.
+priv fn fnv_mix(mut b: std.meta.Builder, h: std.meta.Expr, part: std.meta.Expr) -> std.meta.Expr {
+    let prime: u64 = std.hash.FNV_PRIME
+    quote { ($h ^ $part) * $prime }
+}
+
+priv fn fold_text(mut b: std.meta.Builder, s: std.meta.Schema, w: Folder, text: str) -> std.meta.Expr {
+    let lit = quote { $text }
+    show_call(mut b, s.trait_def, w.sig, lit)
+}
+
+priv fn unary_part(mut b: std.meta.Builder, s: std.meta.Schema, w: Folder, value: std.meta.Expr) -> std.meta.Expr {
+    quote { $(s.trait_def).$(w.sig.name)($value) }
+}
+
+priv fn view_stack(mut b: std.meta.Builder, target: std.meta.Def) -> std.meta.Stack {
+    std.meta.Stack { name: "values", elem: view_ty(mut b, target) }
+}
+
+priv fn idx_stack(mut b: std.meta.Builder) -> std.meta.Stack {
+    std.meta.Stack { name: "w_idxs", elem: std.meta.u64_ty(mut b) }
+}
+
+priv fn fold_requeue_self(mut b: std.meta.Builder, target: std.meta.Def, pc: std.meta.Expr) -> std.meta.Expr {
+    let (values, cur) = (view_stack(mut b, target), std.meta.local(mut b, "w_v"))
+    let (keep, job) = (std.meta.stack_append(mut b, values, cur), std.meta.job_push(mut b, pc, false))
+    quote { $keep; $job }
+}
+
+/// One field of a visit. A direct `Self` field pushes a borrowed `view Self` onto `values`.
+priv fn fold_field(mut b: std.meta.Builder, s: std.meta.Schema, mask: buf<u8>, w: Folder, f: std.meta.Field, i: u64, first: bool, part: bool) -> std.meta.Expr {
+    let acc: std.meta.Expr = std.meta.local(mut b, "acc")
+    let value: std.meta.Expr = std.meta.local(mut b, "v_".concat(f.name))
+    let stmts: std.Vec<std.meta.Expr> = []
+    match w.kind {
+        Fold.Show => stmts.push(fold_text(mut b, s, w, (if i == 0 { " { " } else { ", " }).concat(f.name.concat(if part { ": " } else { ": ()" })))),
+        Fold.Json { .. } => stmts.push(json_put_lit(mut b, (if !first { "," } else { "" }).concat(json_lit(f.name)).concat(":"))),
+        Fold.Hash | Fold.Unordered => (),
+    }
+    if std.meta.target_field(s, f) {
+        if w.kind is Fold.Hash { stmts.push(std.meta.job_push(mut b, acc, true)) }
+        let vt: std.meta.Ty = view_ty(mut b, s.target)
+        let stack: std.meta.Expr = std.meta.local(mut b, "values")
+        let job: std.meta.Expr = std.meta.job_push(mut b, quote { 0u64 }, false)
+        stmts.push(quote { { let w_kid: $(vt) = $value; std.buf.push(mut $stack, move w_kid); $job } })
+    } else if part {
+        match w.kind {
+            Fold.Hash => {
+                let hp = if field_uses_array_loop(s, mask, f, std.meta.is_read(w.sig.params[0].convention)) {
+                    hash_array_expr(mut b, s, mask, w.sig, f.ty, value, 0)
+                } else {
+                    unary_part(mut b, s, w, value)
+                }
+                acc = fnv_mix(mut b, acc, hp)
+            },
+            Fold.Show => {
+                let step = if field_uses_array_loop(s, mask, f, std.meta.is_read(w.sig.params[0].convention)) {
+                    show_array_expr(mut b, s, mask, w.sig, f.ty, value, 0)
+                } else {
+                    show_call(mut b, s.trait_def, w.sig, value)
+                }
+                stmts.push(step)
+            },
+            Fold.Json { .. } => { let fs = std.meta.field_self(f); stmts.push(json_encode_call(mut b, s, w.sig, fs, value)) },
+            Fold.Unordered => {
+                let flag = if field_uses_array_loop(s, mask, f, true) {
+                    ord_unordered_array_expr(mut b, s, mask, w.sig.name, f.ty, value, 0)
+                } else {
+                    unary_part(mut b, s, w, value)
+                }
+                acc = quote { $acc || $flag }
+            },
+        }
+    }
+    quote { ..$stmts; $acc }
+}
+
+/// The dispatch test for field `i`'s job: its pc is `i + 1`.
+priv fn fold_at(mut b: std.meta.Builder, i: u64) -> std.meta.Expr {
+    let pc = std.meta.local(mut b, "w_pc")
+    let field = i + 1
+    quote { $pc == $field }
+}
+
+/// Field `i`, a `Vec<Self>`, one item per step: pops its full-width `u64` cursor `w_idx` from
+/// `w_idxs`, schedules `w_idx + 1`, an optional running-hash mark, then a borrowed `view Self` for
+/// item `w_idx` itself, walking in order with zero clones.
+priv fn fold_items(mut b: std.meta.Builder, s: std.meta.Schema, w: Folder, f: std.meta.Field, i: u64, first: bool) -> std.meta.Expr {
+    let (pc, zero, one) = (std.meta.local(mut b, "w_pc"), quote { 0u64 }, quote { 1u64 })
+    let idxs = idx_stack(mut b)
+    let pop_k = std.meta.stack_pop(mut b, idxs)
+    let k: std.meta.Expr = std.meta.local(mut b, "w_idx")
+    let at_first: std.meta.Expr = quote { $k == $zero }
+    let value: std.meta.Expr = std.meta.local(mut b, "v_".concat(f.name))
+    let acc: std.meta.Expr = std.meta.local(mut b, "acc")
+    let basis: std.meta.Expr = { let basis: u64 = std.hash.FNV_BASIS; quote { $basis } }
+    let running: std.meta.Expr = match w.kind {
+        Fold.Hash => quote { if $at_first { $basis } else { $acc } },
+        Fold.Show | Fold.Json { .. } | Fold.Unordered => acc,
+    }
+    let (open, more, close): (std.Vec<std.meta.Expr>, std.Vec<std.meta.Expr>, std.Vec<std.meta.Expr>) = ([], [], [])
+    let nothing: std.meta.Expr = quote { () }
+    match w.kind {
+        Fold.Show => {
+            open.push(fold_text(mut b, s, w, (if i == 0 { " { " } else { ", " }).concat(f.name.concat(": ["))))
+            close.push(fold_text(mut b, s, w, "]"))
+            let comma: std.meta.Expr = fold_text(mut b, s, w, ", ")
+            more.push(quote { if $at_first { $nothing } else { $comma } })
+        },
+        Fold.Json { .. } => {
+            open.push(json_put_lit(mut b, (if !first { "," } else { "" }).concat(json_lit(f.name)).concat(":[")))
+            close.push(json_put_lit(mut b, "]"))
+            let comma: std.meta.Expr = json_put_lit(mut b, ",")
+            more.push(quote { if $at_first { $nothing } else { $comma } })
+        },
+        Fold.Hash => open.push(std.meta.job_push(mut b, acc, true)),
+        Fold.Unordered => (),
+    }
+    more.push(fold_requeue_self(mut b, s.target, pc))
+    more.push(std.meta.stack_append(mut b, idxs, quote { $k + $one }))
+    if w.kind is .Hash { more.push(std.meta.job_push(mut b, running, true)) }
+    let head = quote { if $at_first { ..$open; $nothing } else { $nothing } }
+    let job = std.meta.job_push(mut b, zero, false)
+    let vt = view_ty(mut b, s.target)
+    let stack = std.meta.local(mut b, "values")
+    let step = quote {
+        $head;
+        if $k < std.buf.len($value.items) {
+            let item: $(vt) = std.buf.get($value.items, $k);
+            ..$more;
+            std.buf.push(mut $stack, move item);
+            $job;
+            ()
+        } else { ..$close; () };
+        $running
+    }
+    std.meta.let_expr(mut b, "w_idx", std.meta.u64_ty(mut b), pop_k, step)
+}
+
+/// One variant's (or a struct walked as one variant's) step: enter (`w_pc == 0`) schedules one job
+/// per part field (with a direct leaf fast path for `Fold.Hash` on structs when every `Vec<Self>`
+/// is empty); dispatch handles one.
+priv fn fold_case(mut b: std.meta.Builder, s: std.meta.Schema, mask: buf<u8>, w: Folder, v: std.meta.Variant, tag: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let n: u64 = v.fields.len()
+    let (zero, acc) = (quote { 0u64 }, std.meta.local(mut b, "acc"))
+    let stmts: std.Vec<std.meta.Expr> = []
+    let (count, total): (u64, u64) = (0, 0)
+    let (is_json, show_all) = (w.kind is Fold.Json, w.kind is Fold.Show)
+    let allow_array: bool = match w.kind {
+        Fold.Hash | Fold.Show => std.meta.is_read(w.sig.params[0].convention),
+        Fold.Unordered => true,
+        Fold.Json { .. } => false,
+    }
+    let parts: std.Vec<bool> = []
+    for j in 0..n {
+        let fj: std.meta.Field = v.fields[j]
+        let participates: bool = (is_json && fj.refined is std.Option.Some) || std.meta.target_field(s, fj) || array_field_takes_part_in(s, mask, fj, allow_array)?
+        if is_json && participates { total += 1 }
+        parts.push(participates)
+    }
+    if match w.kind {
+        Fold.Show => n != 0,
+        Fold.Json { .. } => total != 0,
+        Fold.Hash | Fold.Unordered => false,
+    } {
+        stmts.push(std.meta.job_push(mut b, zero, true))
+    }
+    let dispatch: std.meta.Expr = acc
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        let f: std.meta.Field = v.fields[i]
+        let part: bool = parts[i]
+        if part || show_all {
+            if part { count += 1 }
+            let pc: std.meta.Expr = quote { $(i + 1) }
+            let items: bool = vec_of_target(s, f)
+            stmts.push(fold_requeue_self(mut b, s.target, pc))
+            if items { stmts.push(std.meta.stack_append(mut b, idx_stack(mut b), zero)) }
+            let action: std.meta.Expr = if items { fold_items(mut b, s, w, f, i, count == total) } else { fold_field(mut b, s, mask, w, f, i, count == total, part) }
+            let at_field: std.meta.Expr = fold_at(mut b, i)
+            dispatch = quote { if $at_field { $action } else { $dispatch } }
+        }
+    }
+    let is_enum: bool = target_is_enum(s)
+    match w.kind {
+        .Json(_) => stmts.push(json_put_lit(mut b, if count != 0 { "{".concat(json_lit(v.name)).concat(":{") } else { json_lit(v.name) })),
+        .Hash => {
+            let (basis, idx) = ({ let basis: u64 = std.hash.FNV_BASIS; quote { $basis } }, quote { $tag })
+            acc = if is_enum { fnv_mix(mut b, basis, idx) } else { basis }
+        },
+        .Show => {
+            let tname: str = target_name(s)
+            stmts.push(fold_text(mut b, s, w, if is_enum { tname.concat(".").concat(v.name) } else { tname }))
+        },
+        .Unordered => (),
+    }
+    let pc = std.meta.local(mut b, "w_pc")
+    let on_visit: std.meta.Expr = if !is_enum && w.kind is .Hash {
+        let ops: std.Vec<std.meta.Operand> = std.meta.local_ops("v_", v.fields)
+        let guard: std.meta.Expr = empty_vec_targets_guard(mut b, s, v.fields, ops)
+        let leaf: std.meta.Expr = hash_fields(mut b, s, w.sig, v.fields, ops, false, 0u64, mask)?
+        quote { if $guard { $leaf } else { ..$stmts; $acc } }
+    } else {
+        quote { ..$stmts; $acc }
+    }
+    quote { if $pc == 0 { $on_visit } else { $dispatch } }
+}
+
+priv fn fold_arms(mut b: std.meta.Builder, s: std.meta.Schema, w: Folder, variants: std.Vec<std.meta.Variant>) -> std.Vec<std.meta.MatchArm> fails { std.meta.Refused } {
+    let mask: buf<u8> = impl_mask_for(s)
+    let arms: std.Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let v = variants[i]
+        let (p, fc) = (target_bind_pat(mut b, s, v, "v_"), fold_case(mut b, s, mask, w, v, i)?)
+        arms.push(std.meta.arm(mut b, p, fc))
+    }
+    arms
+}
+
+priv fn fold_walk(mut b: std.meta.Builder, s: std.meta.Schema, w: Folder, variants: std.Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (jobs, values) = (std.meta.job_stack(mut b), view_stack(mut b, s.target))
+    let (acc, saved) = (std.meta.local(mut b, "acc"), std.meta.local(mut b, "w_pc"))
+    let res: std.meta.Expr = match w.kind {
+        Fold.Hash => fnv_mix(mut b, saved, acc),
+        Fold.Show | Fold.Json { .. } | Fold.Unordered => acc,
+    }
+    let marks: std.Vec<std.meta.Expr> = []
+    match w.kind {
+        Fold.Show => marks.push(fold_text(mut b, s, w, " }")),
+        Fold.Json { .. } => marks.push(json_put_lit(mut b, "}}")),
+        Fold.Hash | Fold.Unordered => (),
+    }
+    let (u64t, boolt, vt, zero, is_u) = (std.meta.u64_ty(mut b), std.meta.push_ty(mut b, std.meta.TyNode.Bool), view_ty(mut b, s.target), quote { 0u64 }, w.kind is Fold.Unordered)
+    let (acc_ty, acc_i, ft) = (if is_u { boolt } else { u64t }, if is_u { quote { false } } else { zero }, quote { false })
+    let (wv, arms) = (std.meta.local(mut b, "w_v"), fold_arms(mut b, s, w, variants)?)
+    let node_s = quote { match $wv { ..$arms } }
+    let (im, na, np, nm) = (std.meta.local(mut b, "is_mark"), std.meta.local(mut b, "next_acc"), std.meta.local(mut b, "next_pc"), std.meta.local(mut b, "next_mark"))
+    let popv = std.meta.stack_pop(mut b, values)
+    let disp = quote {
+        if $nm {
+            continue($wv, $np, true, $na)
+        } else {
+            let next_v: $(vt) = $popv;
+            continue(next_v, $np, false, $na)
+        }
+    }
+    let ans = match w.kind {
+        Fold.Hash | Fold.Unordered => na,
+        Fold.Show | Fold.Json { .. } => quote { () },
+    }
+    let (end, ej, pop_j) = (quote { break $ans }, std.meta.stack_empty(mut b, jobs), std.meta.job_pop(mut b, "next_pc", "next_mark", disp))
+    let (step_v, bd) = (quote { if $im { ..$marks; $res } else { $node_s } }, quote { if $ej { $end } else { $pop_j } })
+    // The result and each continuation share next_acc across quote fragments.
+    let body = std.meta.let_expr(mut b, "next_acc", acc_ty, step_v, bd)
+    let inits: std.Vec<std.meta.LoopInit> = [
+        std.meta.LoopInit { name: "w_v", ty: vt, value: std.meta.param(mut b, 0u32) },
+        std.meta.LoopInit { name: "w_pc", ty: u64t, value: zero },
+        std.meta.LoopInit { name: "is_mark", ty: boolt, value: ft },
+        std.meta.LoopInit { name: "acc", ty: acc_ty, value: acc_i },
+    ]
+    let run = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+    let wrapped = std.meta.stack_local(mut b, jobs, std.meta.stack_local(mut b, values, run))
+    if has_vec_target(s) { std.meta.stack_local(mut b, idx_stack(mut b), wrapped) } else { wrapped }
+}

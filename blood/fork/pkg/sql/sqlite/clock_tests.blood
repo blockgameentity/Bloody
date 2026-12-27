@@ -1,0 +1,156 @@
+/// Clock-stamping regression tests for `sql.sqlite`.
+namespace sql.sqlite
+
+priv fn first_text(rows: sql.Rows) -> str {
+    assert rows.items.len() == 1u64
+    let .Text(s) = rows.items[0].vals[0] else { assert false; return "" }
+    s.clone()
+}
+
+test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock" {
+    // Clock.Fixed always yields Unix epoch (1970-01-01 00:00:00), never bsqlite's 2026-12-15 fallback.
+    provide { std.sys.Clock.Fixed, Memory } {
+        sql.exec_script("CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP)")?
+        let _ = sql.exec("INSERT INTO ev(id) VALUES(1)", [])?
+        assert sql.scalar<str>("SELECT datetime('now')", [])? == "1970-01-01 00:00:00"
+        assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 1", [])? == "1970-01-01 00:00:00"
+    }
+
+    // Clock.Test advances per statement across exec, cached stmt_id, run_batch, exec_script, tx, and ALTER TABLE ADD.
+    provide { std.sys.Clock.Test } {
+        // 2024-05-06 07:08:09 UTC = 1714979289s
+        std.sys.Clock.Test.advance(std.time.seconds(1_714_979_289))
+        provide { Memory } {
+            sql.exec_script("CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP)")?
+            let _ = sql.exec("INSERT INTO ev(id) VALUES(1)", [])?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 1", [])? == "2024-05-06 07:08:09"
+            assert sql.scalar<str>("SELECT datetime('now')", [])? == "2024-05-06 07:08:09"
+
+            // Advance 11s and reuse a cached prepared statement (stmt_id = 42) + insert default.
+            let .Rows { rows: c0 } = sql.Db.run(.Auto, .Query, "SELECT datetime('now')", [], 42u64)? else { assert false; return }
+            assert first_text(c0) == "2024-05-06 07:08:09"
+            std.sys.Clock.Test.advance(std.time.seconds(11))
+            let .Rows { rows: c1 } = sql.Db.run(.Auto, .Query, "SELECT datetime('now')", [], 42u64)? else { assert false; return }
+            assert first_text(c1) == "2024-05-06 07:08:20"
+            let _ = sql.exec("INSERT INTO ev(id) VALUES(2)", [])?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 2", [])? == "2024-05-06 07:08:20"
+
+            // Stepping clock: each op in run_batch gets a fresh wall-clock stamp.
+            std.sys.Clock.Test.set_step(std.time.seconds(3))
+            let outs = sql.Db.run_batch(.Auto, [
+                sql.BatchOp { kind: .Query, sql: "SELECT datetime('now')", params: [] },
+                sql.BatchOp { kind: .Query, sql: "SELECT datetime('now')", params: [] },
+            ])?
+            std.sys.Clock.Test.set_step(std.time.seconds(0))
+            let .Rows { rows: r0 } = outs[0] else { assert false; return }
+            let .Rows { rows: r1 } = outs[1] else { assert false; return }
+            assert first_text(r0) == "2024-05-06 07:08:20"
+            assert first_text(r1) == "2024-05-06 07:08:23"
+
+            // exec_script stamps once on entry even across multiple statements under a stepping clock (:26).
+            std.sys.Clock.Test.set_step(std.time.seconds(3))
+            sql.exec_script("INSERT INTO ev(id) VALUES(3); INSERT INTO ev(id) VALUES(6);")?
+            std.sys.Clock.Test.set_step(std.time.seconds(0))
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 3", [])? == "2024-05-06 07:08:26"
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 6", [])? == "2024-05-06 07:08:26"
+            // After 1 read stepping by 3s, clock is at :29; advance 1s to :30.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+
+            // ALTER TABLE ADD ... DEFAULT CURRENT_TIMESTAMP on an empty table uses the stamped clock on insert/read.
+            let _ = sql.exec("CREATE TABLE ev2(id INTEGER PRIMARY KEY)", [])?
+            let _ = sql.exec("ALTER TABLE ev2 ADD COLUMN added TEXT DEFAULT CURRENT_TIMESTAMP", [])?
+            let _ = sql.exec("INSERT INTO ev2(id) VALUES(1)", [])?
+            assert sql.scalar<str>("SELECT added FROM ev2 WHERE id = 1", [])? == "2024-05-06 07:08:30"
+
+            // Transactions advance per statement as well.
+            let _ = sql.tx(|mut tx: sql.Tx| -> () {
+                let _ = sql.Db.run(.In(tx.id()), .Exec, "INSERT INTO ev(id) VALUES(4)", [], 0u64)?
+                std.sys.Clock.Test.advance(std.time.seconds(5))
+                let _ = sql.Db.run(.In(tx.id()), .Exec, "INSERT INTO ev(id) VALUES(5)", [], 0u64)?
+            })?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 4", [])? == "2024-05-06 07:08:30"
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 5", [])? == "2024-05-06 07:08:35"
+
+            // Prepared .Command paths (batch COMMIT, REINDEX, PRAGMA foreign_key_check) and prepared .Schema
+            // (DROP TABLE FK cascade firing an AFTER DELETE trigger) execute cleanly with the advanced clock.
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = sql.exec("CREATE INDEX idx_ev_ts ON ev(ts)", [])?
+            let _ = sql.exec("REINDEX idx_ev_ts", [])?
+            let _ = sql.Db.run_batch(.Auto, [
+                sql.BatchOp { kind: .Exec, sql: "BEGIN IMMEDIATE", params: [] },
+                sql.BatchOp { kind: .Exec, sql: "INSERT INTO ev(id) VALUES(7)", params: [] },
+                sql.BatchOp { kind: .Exec, sql: "COMMIT", params: [] },
+            ])?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 7", [])? == "2024-05-06 07:08:45"
+            let .Rows { rows: fkc } = sql.Db.run(.Auto, .Query, "PRAGMA foreign_key_check", [], 0u64)? else { assert false; return }
+            assert fkc.items.len() == 0u64
+            let _ = sql.exec("CREATE TABLE fp(id INTEGER PRIMARY KEY)", [])?
+            let _ = sql.exec("CREATE TABLE fc(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fp(id) ON DELETE CASCADE)", [])?
+            let _ = sql.exec("CREATE TABLE fl(ts TEXT)", [])?
+            let _ = sql.exec("CREATE TRIGGER ft AFTER DELETE ON fc BEGIN INSERT INTO fl(ts) VALUES(datetime('now')); END", [])?
+            let _ = sql.exec("INSERT INTO fp(id) VALUES(1)", [])?
+            let _ = sql.exec("INSERT INTO fc(id, pid) VALUES(1, 1)", [])?
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = sql.exec("DROP TABLE fp", [])?
+            assert sql.scalar<str>("SELECT ts FROM fl", [])? == "2024-05-06 07:08:55"
+        }
+
+        // MemoryWith migrations also observe std.sys.Clock.
+        let migs: Vec<sql.Migration> = [
+            sql.Migration { version: 1i64, name: "init", up: "CREATE TABLE m(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP); INSERT INTO m(id) VALUES(1);" },
+        ]
+        provide { MemoryWith(migrations: move migs) } {
+            assert sql.scalar<str>("SELECT ts FROM m WHERE id = 1", [])? == "2024-05-06 07:08:55"
+        }
+    }
+
+    // Clock.Live produces current UTC epoch matching std.sys.Clock.wall() (not 2026-12-15 fallback).
+    provide { std.sys.Clock.Live, Memory } {
+        let before_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        sql.exec_script("CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP)")?
+        let _ = sql.exec("INSERT INTO ev(id) VALUES(1)", [])?
+        let got_s: i64 = sql.scalar<i64>("SELECT unixepoch('now')", [])?
+        let def_s: i64 = sql.scalar<i64>("SELECT unixepoch(ts) FROM ev WHERE id = 1", [])?
+        let after_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+        assert got_s >= before_s - 1i64 && got_s <= after_s + 1i64
+        assert def_s >= before_s - 1i64 && def_s <= after_s + 1i64
+        assert got_s != 1797350400i64
+    }
+}
+
+test "sql.sqlite.Open stamps writer and reopened WAL reader connections from std.sys.Clock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-clock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "clock.db")
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_714_979_289))
+        provide { Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP)")?
+            let _ = sql.exec("INSERT INTO ev(id) VALUES(1)", [])?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 1", [])? == "2024-05-06 07:08:09"
+        }
+
+        let probe = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+        let expected_readers = if supports_wal_readers() { 2u64 } else { 0u64 }
+        assert pool_reader_count(probe) == expected_readers
+        pool_close(move probe)
+
+        provide { Open(db_path, readers: 2u64) } {
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+            if supports_wal_readers() {
+                // Hold the sole writer open so .Auto queries must execute on a WAL reader connection.
+                let tid: u64 = sql.Db.begin(.Immediate)?
+                assert sql.scalar<str>("SELECT datetime('now')", [])? == "2024-05-06 07:09:09"
+                std.sys.Clock.Test.advance(std.time.seconds(15))
+                assert sql.scalar<str>("SELECT datetime('now')", [])? == "2024-05-06 07:09:24"
+                sql.Db.rollback(tid)?
+            } else {
+                assert sql.scalar<str>("SELECT datetime('now')", [])? == "2024-05-06 07:09:09"
+            }
+            let _ = sql.exec("INSERT INTO ev(id) VALUES(2)", [])?
+            let want_ts: str = if supports_wal_readers() { "2024-05-06 07:09:24" } else { "2024-05-06 07:09:09" }
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 2", [])? == want_ts
+        }
+    }
+}

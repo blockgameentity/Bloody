@@ -1,0 +1,929 @@
+/// Dynamic word-packed bitset (`std.BitSet`) backed by a canonical `std.Vec<u64>`.
+///
+/// Bits are indexed by `u64` in `0..std.BitSet.MAX_BITS` (`1_073_741_824` bits, `128 MiB` max)
+/// and stored little-endian across 64-bit words: bit `i` lives at word `i >> 6`, bit `i & 63`.
+///
+/// Canonical invariant: `words` never retains trailing zero words (`words.len() == 0` or the
+/// final word is non-zero). `std.Eq`, `std.Hash`, `is_subset`, and `is_disjoint` also ignore
+/// trailing zero words directly so equality and hashing are invariant to storage length.
+/// `len()` and `count_ones()` both report the number of set bits via `std.u64.popcount` (with a
+/// Harley-Seal `simd<u64, 4>` CSA kernel for `>= 64` words), and scans (`first_set`, `next_set`,
+/// `for_each_set`, `to_vec`) skip zero blocks and advance through set bits with
+/// `std.u64.trailing_zeros` and `std.u64.clear_lowest`.
+///
+/// Indices at or above `std.BitSet.MAX_BITS` (including `std.u64.MAX`) never overflow or trap:
+/// `get`, `set`, `clear`, and `toggle` return `false` without mutating or allocating, `next_set`
+/// returns `std.Option.None`, and `with_capacity` returns an empty set when `bits > MAX_BITS`.
+namespace std;
+
+/// A dynamically growing set of non-negative `u64` bit indices, packed 64 bits per `u64` word.
+pub struct std.BitSet {
+    priv words: std.Vec<u64>,
+}
+
+/// Maximum number of `u64` words a `std.BitSet` may hold (`16_777_216` words = `128 MiB`).
+pub const std.BitSet.MAX_WORDS: u64 = 16_777_216u64;
+
+/// Exclusive upper bound on valid bit indices (`1_073_741_824` bits, `0..MAX_BITS`).
+pub const std.BitSet.MAX_BITS: u64 = 1_073_741_824u64;
+
+@inline priv fn bs_vsplat(x: u64) -> simd<u64, 4> = @intrinsic("simd_splat");
+@inline priv fn bs_vload(xs: [u64], at: u64) -> simd<u64, 4> = @intrinsic("simd_load_slice");
+@inline priv fn bs_vstore(v: simd<u64, 4>, mut dst: [u64], at: u64) = @intrinsic("simd_store_slice");
+@inline priv fn bs_vpopcnt(v: simd<u64, 4>) -> simd<u64, 4> = @intrinsic("simd_popcount");
+@inline priv fn bs_vsum(v: simd<u64, 4>) -> u64 = @intrinsic("simd_reduce_add");
+@inline(always) priv fn bs_vany(v: simd<u64, 4>) -> bool { (v != bs_vsplat(0)).any() }
+
+@inline(always)
+priv fn bs_csa(mut l: simd<u64, 4>, b: simd<u64, 4>, c: simd<u64, 4>) -> simd<u64, 4> {
+    let u: simd<u64, 4> = l ^ b
+    let h: simd<u64, 4> = (l & b) | (u & c)
+    l = u ^ c
+    h
+}
+
+/// Static zero chunk used to zero-extend `words` in place without dropping retained capacity.
+priv const BS_ZERO64: [u64; 64] = [0u64; 64];
+
+/// Minimum `u64` words needed to hold `bits` bits, or `0` when `bits == 0` or `bits > MAX_BITS`.
+@inline
+priv fn bs_words_for(bits: u64) -> u64 {
+    if bits == 0u64 || bits > std.BitSet.MAX_BITS {
+        0u64
+    } else {
+        ((bits - 1u64) >> 6u64) + 1u64
+    }
+}
+
+/// Index past the last non-zero word in `words` (`0` when every word is zero).
+/// Kept as a tiny leaf loop so `@inline` predicates stay leaf and avoid callee-save spills.
+@inline
+priv fn bs_trimmed_len(words: std.Vec<u64>) -> u64 {
+    let v: [u64] = words.view_of()
+    let n: u64 = v.len
+    while n > 0u64 && v[n - 1u64] == 0u64 {
+        n -= 1u64
+    }
+    n
+}
+
+/// Cold trim path for when the highest stored word is zero, skipping 8-word zero blocks.
+@cold
+@overflow(wrap)
+priv fn bs_trim_cold(mut words: std.Vec<u64>) {
+    let keep: u64 = {
+        let v: [u64] = words.view_of()
+        let n: u64 = v.len
+        while n >= 8u64 && !bs_vany(bs_vload(v, n - 8u64) | bs_vload(v, n - 4u64)) { n -= 8u64 }
+        while n > 0u64 && v[n - 1u64] == 0u64 { n -= 1u64 }
+        n
+    }
+    if keep < words.len() { words.truncate(keep) }
+}
+
+/// Drops any trailing zero words from `words` in place without releasing backing capacity.
+@inline
+priv fn bs_trim(mut words: std.Vec<u64>) {
+    let n: u64 = words.len()
+    if n > 0u64 && words[n - 1u64] == 0u64 {
+        bs_trim_cold(mut words)
+    }
+}
+
+/// Cold backward scan for the highest index `i < start` with `(av[i] & bv[i]) != 0`.
+@cold
+@overflow(wrap)
+priv fn bs_trimmed_and_slow(av: [u64], bv: [u64], start: u64) -> u64 {
+    let n: u64 = start
+    assert av.len >= n && bv.len >= n
+    while n >= 8u64 {
+        let p: u64 = n - 8u64
+        if bs_vany((bs_vload(av, p) & bs_vload(bv, p)) | (bs_vload(av, p + 4u64) & bs_vload(bv, p + 4u64))) {
+            break
+        }
+        n = p
+    }
+    while n > 0u64 && (av[n - 1u64] & bv[n - 1u64]) == 0u64 {
+        n -= 1u64
+    }
+    n
+}
+
+/// Index past the last word `i < common` where `(av[i] & bv[i]) != 0`.
+@inline
+priv fn bs_trimmed_and_len(av: [u64], bv: [u64], common: u64) -> u64 {
+    if common == 0u64 || (av[common - 1u64] & bv[common - 1u64]) != 0u64 {
+        common
+    } else {
+        bs_trimmed_and_slow(av, bv, common - 1u64)
+    }
+}
+
+/// Cold out-of-bounds grow path for `set` and `toggle`, preserving retained backing capacity.
+@cold
+priv fn bs_set_grow(mut s: std.BitSet, i: u64) -> bool {
+    if i >= std.BitSet.MAX_BITS {
+        return false
+    }
+    let wi: u64 = i >> 6u64
+    let mask: u64 = 1u64 << (i & 63u64)
+    let len: u64 = s.words.len()
+    let gap: u64 = wi - len
+    if gap == 0u64 { s.words.push(mask); return true }
+    s.words.reserve(gap + 1u64)
+    if gap <= 4u64 {
+        for _ in len..wi { s.words.push(0u64) }
+    } else {
+        let pos: u64 = len
+        while wi - pos >= 64u64 {
+            s.words.items.copy_from_slice(pos, BS_ZERO64, 0u64, 64u64)
+            pos += 64u64
+        }
+        if pos < wi { s.words.items.copy_from_slice(pos, BS_ZERO64, 0u64, wi - pos) }
+    }
+    s.words.push(mask)
+    true
+}
+
+/// Cold bulk append of `bv[from..from + count]` onto the end of `words`.
+@cold
+priv fn bs_append_slice(mut words: std.Vec<u64>, bv: [u64], from: u64, count: u64) {
+    words.reserve(count)
+    words.items.copy_from_slice(from, bv, from, count)
+}
+
+/// Allocates a tight copy of `v[0..n]` without zero-initializing the backing buffer first.
+priv fn bs_clone_range(v: [u64], n: u64) -> std.BitSet {
+    if n == 0u64 {
+        return std.BitSet.new()
+    }
+    std.BitSet { words: v[0..n].to_vec() }
+}
+
+/// Outlined 16-vector (64-word) Harley-Seal CSA popcount kernel for `>= 64`-word bitsets.
+@overflow(wrap)
+priv fn bs_count_ones_bulk(v: [u64]) -> u64 {
+    let n: u64 = v.len
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    if n >= 64u64 {
+    let z: simd<u64, 4> = bs_vsplat(0u64)
+    let ones: simd<u64, 4> = z; let twos: simd<u64, 4> = z; let fours: simd<u64, 4> = z
+    let eights: simd<u64, 4> = z; let total: simd<u64, 4> = z
+    let lim: u64 = n - 64u64
+    while i <= lim {
+        let ta: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i), bs_vload(v, i + 4u64))
+        let tb: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 8u64), bs_vload(v, i + 12u64))
+        let fa: simd<u64, 4> = bs_csa(mut twos, ta, tb)
+        let tc: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 16u64), bs_vload(v, i + 20u64))
+        let td: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 24u64), bs_vload(v, i + 28u64))
+        let fb: simd<u64, 4> = bs_csa(mut twos, tc, td)
+        let ea: simd<u64, 4> = bs_csa(mut fours, fa, fb)
+        let te: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 32u64), bs_vload(v, i + 36u64))
+        let tf: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 40u64), bs_vload(v, i + 44u64))
+        let fc: simd<u64, 4> = bs_csa(mut twos, te, tf)
+        let tg: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 48u64), bs_vload(v, i + 52u64))
+        let th: simd<u64, 4> = bs_csa(mut ones, bs_vload(v, i + 56u64), bs_vload(v, i + 60u64))
+        let fd: simd<u64, 4> = bs_csa(mut twos, tg, th)
+        let eb: simd<u64, 4> = bs_csa(mut fours, fc, fd)
+        let s16: simd<u64, 4> = bs_csa(mut eights, ea, eb)
+        total = total + bs_vpopcnt(s16)
+        i += 64u64
+    }
+    acc = (bs_vsum(total) << 4u64) + (bs_vsum(bs_vpopcnt(eights)) << 3u64)
+        + (bs_vsum(bs_vpopcnt(fours)) << 2u64) + (bs_vsum(bs_vpopcnt(twos)) << 1u64) + bs_vsum(bs_vpopcnt(ones))
+    }
+    if n >= 4u64 && i <= n - 4u64 {
+        let lim4: u64 = n - 4u64
+        while i <= lim4 {
+            acc += v[i].popcount() + v[i + 1u64].popcount() + v[i + 2u64].popcount() + v[i + 3u64].popcount()
+            i += 4u64
+        }
+    }
+    while i < n {
+        acc += v[i].popcount()
+        i += 1u64
+    }
+    acc
+}
+
+/// Creates an empty bitset without allocating.
+@inline
+pub fn std.BitSet.new() -> std.BitSet {
+    std.BitSet { words: std.Vec.new<u64>() }
+}
+
+/// Creates an empty bitset with capacity pre-reserved for at least `bits` bits.
+/// Returns an empty unallocated bitset when `bits == 0` or `bits > std.BitSet.MAX_BITS`.
+@inline
+pub fn std.BitSet.with_capacity(bits: u64) -> std.BitSet {
+    let n: u64 = bs_words_for(bits)
+    if n == 0u64 {
+        std.BitSet.new()
+    } else {
+        std.BitSet { words: std.Vec.with_capacity<u64>(n) }
+    }
+}
+
+/// The number of set bits in `s` (alias of [[std.BitSet.count_ones]]).
+@inline
+pub fn std.BitSet.len(s: std.BitSet) -> u64 {
+    std.BitSet.count_ones(s)
+}
+
+/// The number of active `u64` words stored in `s` (always `0` when empty).
+@inline
+pub fn std.BitSet.word_len(s: std.BitSet) -> u64 {
+    s.words.len()
+}
+
+/// Whether `s` contains zero set bits (`O(1)` under the canonical trimmed-word invariant).
+@inline
+pub fn std.BitSet.is_empty(s: std.BitSet) -> bool {
+    s.words.len() == 0u64
+}
+
+/// Counts the number of set bits in `s` in `O(words)` time using `std.u64.popcount`.
+@inline
+pub fn std.BitSet.count_ones(s: std.BitSet) -> u64 {
+    let v: [u64] = s.words.view_of()
+    let n: u64 = v.len
+    if n >= 64u64 { return bs_count_ones_bulk(v) }
+    let total: u64 = 0u64
+    for i: u64 in 0..n {
+        total += v[i].popcount()
+    }
+    total
+}
+
+/// Whether bit `i` is set in `s` (`O(1)`). Returns `false` for any out-of-range index,
+/// including `std.u64.MAX`.
+@inline
+pub fn std.BitSet.get(s: std.BitSet, i: u64) -> bool {
+    let wi: u64 = i >> 6u64
+    if wi >= s.words.len() {
+        return false
+    }
+    s.words[wi].bit(i & 63u64)
+}
+
+/// Sets bit `i` in `s`, growing `words` with zero words as needed (`O(1)` when already in range).
+/// Returns `true` when `i < std.BitSet.MAX_BITS` (bit `i` is now set), or `false` without
+/// mutating or allocating when `i >= std.BitSet.MAX_BITS` (including `std.u64.MAX`).
+@inline
+pub fn std.BitSet.set(mut s: std.BitSet, i: u64) -> bool {
+    let wi: u64 = i >> 6u64
+    if wi >= s.words.len() {
+        return bs_set_grow(mut s, i)
+    }
+    let mask: u64 = 1u64 << (i & 63u64)
+    s.words[wi] = s.words[wi] | mask
+    true
+}
+
+/// Clears bit `i` in `s`, trimming trailing zero words if the highest word becomes zero.
+/// Returns `true` if bit `i` was previously set, or `false` if it was already clear or
+/// out of range (including `std.u64.MAX`).
+@inline
+pub fn std.BitSet.clear(mut s: std.BitSet, i: u64) -> bool {
+    let wi: u64 = i >> 6u64
+    let len: u64 = s.words.len()
+    if wi >= len {
+        return false
+    }
+    let mask: u64 = 1u64 << (i & 63u64)
+    let old: u64 = s.words[wi]
+    if (old & mask) == 0u64 {
+        return false
+    }
+    let next: u64 = old & ~mask
+    s.words[wi] = next
+    if next == 0u64 && wi + 1u64 == len {
+        bs_trim_cold(mut s.words)
+    }
+    true
+}
+
+/// Flips bit `i` in `s`, returning the bit's new state (`true` if now set, `false` if now clear).
+/// Returns `false` without mutating or allocating when `i >= std.BitSet.MAX_BITS`.
+@inline
+pub fn std.BitSet.toggle(mut s: std.BitSet, i: u64) -> bool {
+    let wi: u64 = i >> 6u64
+    let len: u64 = s.words.len()
+    if wi >= len {
+        return bs_set_grow(mut s, i)
+    }
+    let mask: u64 = 1u64 << (i & 63u64)
+    let next: u64 = s.words[wi] ^ mask
+    s.words[wi] = next
+    if next == 0u64 && wi + 1u64 == len {
+        bs_trim_cold(mut s.words)
+    }
+    (next & mask) != 0u64
+}
+
+/// Clears every bit in `s` while keeping its allocated backing capacity for reuse.
+@inline
+pub fn std.BitSet.clear_all(mut s: std.BitSet) {
+    s.words.clear()
+}
+
+/// 16-word/4-word SIMD skip scan for `first_set`, `next_set`, and sparse `to_vec`.
+@inline(always)
+@overflow(wrap)
+priv fn bs_next_set_bulk(v: [u64], start: u64) -> std.Option<u64> {
+    let n: u64 = v.len
+    let w: u64 = start
+    if n >= 16u64 && w <= n - 16u64 {
+        let lim16: u64 = n - 16u64
+        while w <= lim16 {
+            let m0: simd<u64, 4> = bs_vload(v, w) | bs_vload(v, w + 4u64)
+            let m1: simd<u64, 4> = bs_vload(v, w + 8u64) | bs_vload(v, w + 12u64)
+            if bs_vany(m0 | m1) { break }
+            w += 16u64
+        }
+    }
+    if n >= 4u64 {
+        let lim4: u64 = n - 4u64
+        while w <= lim4 && !bs_vany(bs_vload(v, w)) { w += 4u64 }
+    }
+    while w < n {
+        let word: u64 = v[w]
+        if word != 0u64 {
+            return std.Option<u64>.Some((w << 6u64) | word.trailing_zeros())
+        }
+        w += 1u64
+    }
+    std.Option<u64>.None
+}
+
+/// The smallest set bit index in `s`, or `std.Option.None` when `s` is empty.
+@inline
+pub fn std.BitSet.first_set(s: std.BitSet) -> std.Option<u64> {
+    let v: [u64] = s.words.view_of()
+    if v.len == 0u64 {
+        return std.Option<u64>.None
+    }
+    let w0: u64 = v[0u64]
+    if w0 != 0u64 {
+        return std.Option<u64>.Some(w0.trailing_zeros())
+    }
+    bs_next_set_bulk(v, 1u64)
+}
+
+/// The smallest set bit index `>= from` in `s`, or `std.Option.None` if none exists.
+/// Safe for `from == std.u64.MAX` (returns `None`).
+@inline
+pub fn std.BitSet.next_set(s: std.BitSet, from: u64) -> std.Option<u64> {
+    let v: [u64] = s.words.view_of()
+    let wi: u64 = from >> 6u64
+    if wi >= v.len {
+        return std.Option<u64>.None
+    }
+    let bi: u64 = from & 63u64
+    let first: u64 = v[wi] & ~bi.mask_below()
+    if first != 0u64 {
+        return std.Option<u64>.Some((wi << 6u64) | first.trailing_zeros())
+    }
+    let nxt: u64 = wi + 1u64
+    if nxt >= v.len {
+        return std.Option<u64>.None
+    }
+    let w1: u64 = v[nxt]
+    if w1 != 0u64 {
+        return std.Option<u64>.Some((nxt << 6u64) | w1.trailing_zeros())
+    }
+    bs_next_set_bulk(v, nxt + 1u64)
+}
+
+/// The largest set bit index in `s`, or `std.Option.None` when `s` is empty.
+@inline
+pub fn std.BitSet.last_set(s: std.BitSet) -> std.Option<u64> {
+    let n: u64 = bs_trimmed_len(s.words)
+    if n == 0u64 {
+        return std.Option<u64>.None
+    }
+    let wi: u64 = n - 1u64
+    std.Option<u64>.Some((wi << 6u64) | (63u64 - s.words[wi].leading_zeros()))
+}
+
+/// Calls `f` on every set bit index in `s` in ascending order.
+@inline
+pub fn std.BitSet.for_each_set(s: std.BitSet, f: |u64| -> () fails E) fails E {
+    let v: [u64] = s.words.view_of()
+    for wi: u64 in 0..v.len {
+        let w: u64 = v[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            f(base | w.trailing_zeros())?
+            w = w.clear_lowest()
+        }
+    }
+}
+
+/// Collects every set bit index in `s` in ascending order into a newly allocated `std.Vec<u64>`.
+pub fn std.BitSet.to_vec(s: std.BitSet) -> std.Vec<u64> {
+    let cnt: u64 = std.BitSet.count_ones(s)
+    if cnt == 0u64 {
+        return std.Vec.new<u64>()
+    }
+    let out: std.Vec<u64> = std.Vec.with_capacity<u64>(cnt)
+    let v: [u64] = s.words.view_of()
+    let n: u64 = v.len
+    if n >= 32u64 && cnt <= (n >> 2u64) {
+        let wi: u64 = 0u64
+        while wi < n {
+            match bs_next_set_bulk(v, wi) {
+                std.Option.None => { return out },
+                std.Option.Some(bit) => {
+                    let nw: u64 = bit >> 6u64
+                    let w: u64 = v[nw]
+                    let base: u64 = nw << 6u64
+                    while w != 0u64 { out.push(base | w.trailing_zeros()); w = w.clear_lowest() }
+                    wi = nw + 1u64
+                },
+            }
+        }
+        return out
+    }
+    for wi: u64 in 0..n {
+        let w: u64 = v[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 { out.push(base | w.trailing_zeros()); w = w.clear_lowest() }
+    }
+    out
+}
+
+/// Output-word threshold where a zero-filled `Vec<u64>` plus indexed `simd<u64, 4>` slice stores
+/// (`bs_combine_slice`) cleanly beats `Vec.with_capacity` + `push` across all four set ops.
+priv const BS_SLICE_FILL_MIN: u64 = 16u64;
+
+@derive(Copy)
+priv enum BsOp { Or, And, AndNot, Xor }
+
+@inline(always) priv fn bs_vop(a: simd<u64, 4>, b: simd<u64, 4>, op: BsOp) -> simd<u64, 4> {
+    match op { BsOp.Or => a | b, BsOp.And => a & b, BsOp.AndNot => a & ~b, BsOp.Xor => a ^ b }
+}
+@inline(always) priv fn bs_sop(a: u64, b: u64, op: BsOp) -> u64 {
+    match op { BsOp.Or => a | b, BsOp.And => a & b, BsOp.AndNot => a & ~b, BsOp.Xor => a ^ b }
+}
+
+/// Applies `op` in place to the 4-word lane slice at `at` and returns the changed-bit mask.
+@inline(always)
+priv fn bs_vstep_changed(mut sv: [u64], bv: [u64], at: u64, op: BsOp) -> simd<u64, 4> {
+    let a: simd<u64, 4> = bs_vload(sv, at)
+    let r: simd<u64, 4> = bs_vop(a, bs_vload(bv, at), op)
+    bs_vstore(r, mut sv, at)
+    a ^ r
+}
+
+/// Applies `op` in place across `sv[0..n]` and `bv[0..n]` in 16-word (4x `u64x4`) blocks,
+/// returning `true` iff at least one bit in `sv[0..n]` changed.
+@inline(always)
+@overflow(wrap)
+priv fn bs_apply_in_place(mut sv: [u64], bv: [u64], n: u64, op: BsOp) -> bool {
+    assert sv.len >= n && bv.len >= n
+    let i: u64 = 0u64
+    let vec_changed: bool = false
+    if n >= 4u64 {
+        let vdiff: simd<u64, 4> = bs_vsplat(0u64)
+        if n >= 16u64 {
+            let lim16: u64 = n - 16u64
+            while i <= lim16 {
+                let d0: simd<u64, 4> = bs_vstep_changed(mut sv, bv, i, op)
+                let d1: simd<u64, 4> = bs_vstep_changed(mut sv, bv, i + 4u64, op)
+                let d2: simd<u64, 4> = bs_vstep_changed(mut sv, bv, i + 8u64, op)
+                let d3: simd<u64, 4> = bs_vstep_changed(mut sv, bv, i + 12u64, op)
+                vdiff = vdiff | ((d0 | d1) | (d2 | d3))
+                i += 16u64
+            }
+        }
+        let lim4: u64 = n - 4u64
+        while i <= lim4 {
+            vdiff = vdiff | bs_vstep_changed(mut sv, bv, i, op)
+            i += 4u64
+        }
+        vec_changed = bs_vany(vdiff)
+    }
+    let sdiff: u64 = 0u64
+    while i < n {
+        let a: u64 = sv[i]
+        let r: u64 = bs_sop(a, bv[i], op)
+        sv[i] = r
+        sdiff = sdiff | (a ^ r)
+        i += 1u64
+    }
+    vec_changed || sdiff != 0u64
+}
+
+/// Writes `op(av[i], bv[i])` into `ov[i]` across `0..n` in 16-word (4x `u64x4`) blocks.
+@inline(always)
+@overflow(wrap)
+priv fn bs_apply_out(mut ov: [u64], av: [u64], bv: [u64], n: u64, op: BsOp) {
+    assert av.len >= n && bv.len >= n && ov.len >= n
+    let i: u64 = 0u64
+    if n >= 16u64 {
+        let lim16: u64 = n - 16u64
+        while i <= lim16 {
+            bs_vstore(bs_vop(bs_vload(av, i), bs_vload(bv, i), op), mut ov, i)
+            bs_vstore(bs_vop(bs_vload(av, i + 4u64), bs_vload(bv, i + 4u64), op), mut ov, i + 4u64)
+            bs_vstore(bs_vop(bs_vload(av, i + 8u64), bs_vload(bv, i + 8u64), op), mut ov, i + 8u64)
+            bs_vstore(bs_vop(bs_vload(av, i + 12u64), bs_vload(bv, i + 12u64), op), mut ov, i + 12u64)
+            i += 16u64
+        }
+    }
+    if n >= 4u64 {
+        let lim4: u64 = n - 4u64
+        while i <= lim4 { bs_vstore(bs_vop(bs_vload(av, i), bs_vload(bv, i), op), mut ov, i); i += 4u64 }
+    }
+    while i < n { ov[i] = bs_sop(av[i], bv[i], op); i += 1u64 }
+}
+
+/// Combines trimmed `av[0..an]` and `bv[0..bn]` into a freshly filled `Vec<u64>` via `simd<u64, 4>`
+/// slice writes and bulk tail copies. Callers trim when high words can cancel (`AndNot`, `Xor`).
+priv fn bs_combine_slice(av: [u64], an: u64, bv: [u64], bn: u64, op: BsOp) -> std.Vec<u64> {
+    let common: u64 = if an < bn { an } else { bn }
+    let max_n: u64 = if an > bn { an } else { bn }
+    let out_n: u64 = match op {
+        BsOp.And => common,
+        BsOp.AndNot => an,
+        BsOp.Or => max_n,
+        BsOp.Xor => max_n,
+    }
+    let out: std.Vec<u64> = std.Vec.filled<u64>(out_n, 0u64)
+    {
+        let ov = out.slice_mut(0, out_n)
+        match op {
+            BsOp.Or => bs_apply_out(mut ov, av, bv, common, BsOp.Or),
+            BsOp.And => bs_apply_out(mut ov, av, bv, common, BsOp.And),
+            BsOp.AndNot => bs_apply_out(mut ov, av, bv, common, BsOp.AndNot),
+            BsOp.Xor => bs_apply_out(mut ov, av, bv, common, BsOp.Xor),
+        }
+    }
+    if !(op is BsOp.And) {
+        if an > common {
+            out.items.copy_from_slice(common, av, common, an - common)
+        } else if bn > common && !(op is BsOp.AndNot) {
+            out.items.copy_from_slice(common, bv, common, bn - common)
+        }
+    }
+    out
+}
+
+/// Shared in-place union `s ∪ other`; forced inline so `union_with` drops unused change tracking.
+@inline(always)
+priv fn bs_union_in_place(mut s: std.BitSet, other: std.BitSet) -> bool {
+    let bn: u64 = bs_trimmed_len(other.words)
+    if bn == 0u64 {
+        return false
+    }
+    let an: u64 = s.words.len()
+    let bv: [u64] = other.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    let changed: bool = false
+    if common > 0u64 {
+        let sv = s.words.slice_mut(0, common)
+        changed = bs_apply_in_place(mut sv, bv, common, BsOp.Or)
+    }
+    if bn > an {
+        let add: u64 = bn - an
+        if add <= 4u64 { for i: u64 in an..bn { s.words.push(bv[i]) } } else { bs_append_slice(mut s.words, bv, an, add) }
+        return true
+    }
+    changed
+}
+
+/// Replaces `s` with the union `s ∪ other` in place (`O(words)`).
+pub fn std.BitSet.union_with(mut s: std.BitSet, other: std.BitSet) {
+    let _ = bs_union_in_place(mut s, other)
+}
+
+/// Replaces `s` with the union `s ∪ other` in place (`O(words)`), returning `true` iff at least
+/// one bit in `s` changed.
+pub fn std.BitSet.union_changed(mut s: std.BitSet, other: std.BitSet) -> bool {
+    bs_union_in_place(mut s, other)
+}
+
+/// Shared allocating combine for `union` (`Or`), `difference` (`AndNot`), and
+/// `symmetric_difference` (`Xor`); forced inline so constant `op` folds away.
+@inline(always)
+priv fn bs_combine_new(a: std.BitSet, b: std.BitSet, op: BsOp) -> std.BitSet {
+    let an: u64 = bs_trimmed_len(a.words)
+    let bn: u64 = bs_trimmed_len(b.words)
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    if an == 0u64 {
+        return if op is BsOp.AndNot { std.BitSet.new() } else { bs_clone_range(bv, bn) }
+    }
+    if bn == 0u64 { return bs_clone_range(av, an) }
+    let common: u64 = if an < bn { an } else { bn }
+    let out_n: u64 = if op is BsOp.AndNot || an > bn { an } else { bn }
+    let out: std.Vec<u64> = if out_n >= BS_SLICE_FILL_MIN {
+        bs_combine_slice(av, an, bv, bn, op)
+    } else {
+        let w: std.Vec<u64> = std.Vec.with_capacity<u64>(out_n)
+        for i: u64 in 0..common {
+            w.push(match op {
+                BsOp.Or => av[i] | bv[i],
+                BsOp.AndNot => av[i] & ~bv[i],
+                BsOp.Xor => av[i] ^ bv[i],
+                BsOp.And => av[i] & bv[i],
+            })
+        }
+        if an > common {
+            w.items.copy_from_slice(common, av, common, an - common)
+        } else if bn > common && !(op is BsOp.AndNot) {
+            w.items.copy_from_slice(common, bv, common, bn - common)
+        }
+        w
+    }
+    if (op is BsOp.AndNot && an == common) || (op is BsOp.Xor && an == bn) {
+        bs_trim(mut out)
+    }
+    std.BitSet { words: out }
+}
+
+/// Returns the union `a ∪ b` as a new `std.BitSet` (`O(words)`).
+pub fn std.BitSet.union(a: std.BitSet, b: std.BitSet) -> std.BitSet { bs_combine_new(a, b, BsOp.Or) }
+
+/// Shared in-place intersection `s ∩ other`; forced inline so `intersection_with` drops unused
+/// change tracking.
+@inline(always)
+priv fn bs_intersection_in_place(mut s: std.BitSet, other: std.BitSet) -> bool {
+    let an: u64 = s.words.len()
+    if an == 0u64 {
+        return false
+    }
+    let bn: u64 = bs_trimmed_len(other.words)
+    let raw_common: u64 = if an < bn { an } else { bn }
+    let bv: [u64] = other.words.view_of()
+    if raw_common == 1u64 {
+        let old: u64 = s.words[0u64]
+        let w: u64 = old & bv[0u64]
+        if w == 0u64 {
+            s.words.clear()
+            return true
+        }
+        s.words[0u64] = w
+        if an > 1u64 {
+            s.words.truncate(1u64)
+            return true
+        }
+        return w != old
+    }
+    let common: u64 = if raw_common >= 8u64 { bs_trimmed_and_len(s.words.view_of(), bv, raw_common) } else { raw_common }
+    if common == 0u64 { s.words.clear(); return true }
+    let changed: bool = {
+        let sv = s.words.slice_mut(0, common)
+        bs_apply_in_place(mut sv, bv, common, BsOp.And)
+    }
+    if common < an {
+        s.words.truncate(common)
+        changed = true
+    }
+    if raw_common < 8u64 { bs_trim(mut s.words) }
+    changed
+}
+
+/// Replaces `s` with the intersection `s ∩ other` in place (`O(words)`).
+pub fn std.BitSet.intersection_with(mut s: std.BitSet, other: std.BitSet) {
+    let _ = bs_intersection_in_place(mut s, other)
+}
+
+/// Replaces `s` with the intersection `s ∩ other` in place (`O(words)`), returning `true` iff at
+/// least one bit in `s` changed.
+pub fn std.BitSet.intersection_changed(mut s: std.BitSet, other: std.BitSet) -> bool {
+    bs_intersection_in_place(mut s, other)
+}
+
+/// Returns the intersection `a ∩ b` as a new `std.BitSet` (`O(words)`).
+pub fn std.BitSet.intersection(a: std.BitSet, b: std.BitSet) -> std.BitSet {
+    let an: u64 = bs_trimmed_len(a.words)
+    let bn: u64 = bs_trimmed_len(b.words)
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let raw_common: u64 = if an < bn { an } else { bn }
+    let common: u64 = bs_trimmed_and_len(av, bv, raw_common)
+    if common == 0u64 {
+        return std.BitSet.new()
+    }
+    if common >= BS_SLICE_FILL_MIN {
+        return std.BitSet { words: bs_combine_slice(av, common, bv, common, BsOp.And) }
+    }
+    let out: std.Vec<u64> = std.Vec.with_capacity<u64>(common)
+    for i: u64 in 0..common {
+        out.push(av[i] & bv[i])
+    }
+    std.BitSet { words: out }
+}
+
+/// Shared in-place difference `s \ other`; forced inline so `difference_with` drops unused change
+/// tracking.
+@inline(always)
+priv fn bs_difference_in_place(mut s: std.BitSet, other: std.BitSet) -> bool {
+    let an: u64 = s.words.len()
+    let bn: u64 = bs_trimmed_len(other.words)
+    if an == 0u64 || bn == 0u64 {
+        return false
+    }
+    let common: u64 = if an < bn { an } else { bn }
+    let bv: [u64] = other.words.view_of()
+    let changed: bool = {
+        let sv = s.words.slice_mut(0, common)
+        bs_apply_in_place(mut sv, bv, common, BsOp.AndNot)
+    }
+    if common == an { bs_trim(mut s.words) }
+    changed
+}
+
+/// Replaces `s` with the difference `s \ other` in place (`O(words)`).
+pub fn std.BitSet.difference_with(mut s: std.BitSet, other: std.BitSet) {
+    let _ = bs_difference_in_place(mut s, other)
+}
+
+/// Replaces `s` with the difference `s \ other` in place (`O(words)`), returning `true` iff at
+/// least one bit in `s` changed.
+pub fn std.BitSet.difference_changed(mut s: std.BitSet, other: std.BitSet) -> bool {
+    bs_difference_in_place(mut s, other)
+}
+
+/// Returns the difference `a \ b` as a new `std.BitSet` (`O(words)`).
+pub fn std.BitSet.difference(a: std.BitSet, b: std.BitSet) -> std.BitSet { bs_combine_new(a, b, BsOp.AndNot) }
+
+/// Replaces `s` with the symmetric difference `s △ other` in place (`O(words)`).
+pub fn std.BitSet.symmetric_difference_with(mut s: std.BitSet, other: std.BitSet) {
+    let bn: u64 = bs_trimmed_len(other.words)
+    if bn == 0u64 {
+        return
+    }
+    let an: u64 = s.words.len()
+    let bv: [u64] = other.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    if common > 0u64 {
+        let sv = s.words.slice_mut(0, common)
+        let _ = bs_apply_in_place(mut sv, bv, common, BsOp.Xor)
+    }
+    if bn > an {
+        let add: u64 = bn - an
+        if add <= 4u64 { for i: u64 in an..bn { s.words.push(bv[i]) } } else { bs_append_slice(mut s.words, bv, an, add) }
+    } else {
+        bs_trim(mut s.words)
+    }
+}
+
+/// Returns the symmetric difference `a △ b` as a new `std.BitSet` (`O(words)`).
+pub fn std.BitSet.symmetric_difference(a: std.BitSet, b: std.BitSet) -> std.BitSet { bs_combine_new(a, b, BsOp.Xor) }
+
+/// Outlined 16-word/4-word `simd<u64, 4>` OR-reduced suffix scan (`1..n`) shared by
+/// `is_subset` (`AndNot`), `is_disjoint` (`And`), and `eq` (`Xor`).
+@inline(always)
+@overflow(wrap)
+priv fn bs_none_bulk(av: [u64], bv: [u64], n: u64, op: BsOp) -> bool {
+    assert av.len >= n && bv.len >= n
+    let i: u64 = 1u64
+    if n >= 17u64 {
+        let lim16: u64 = n - 16u64
+        while i <= lim16 {
+            let d0: simd<u64, 4> = bs_vop(bs_vload(av, i), bs_vload(bv, i), op) | bs_vop(bs_vload(av, i + 4u64), bs_vload(bv, i + 4u64), op)
+            let d1: simd<u64, 4> = bs_vop(bs_vload(av, i + 8u64), bs_vload(bv, i + 8u64), op) | bs_vop(bs_vload(av, i + 12u64), bs_vload(bv, i + 12u64), op)
+            if bs_vany(d0 | d1) { return false }
+            i += 16u64
+        }
+    }
+    if n >= 4u64 {
+        let lim4: u64 = n - 4u64
+        while i <= lim4 {
+            if bs_vany(bs_vop(bs_vload(av, i), bs_vload(bv, i), op)) { return false }
+            i += 4u64
+        }
+    }
+    while i < n { if bs_sop(av[i], bv[i], op) != 0u64 { return false }; i += 1u64 }
+    true
+}
+
+priv fn bs_is_subset_bulk(av: [u64], bv: [u64], an: u64) -> bool {
+    bs_none_bulk(av, bv, an, BsOp.AndNot)
+}
+
+priv fn bs_is_disjoint_bulk(av: [u64], bv: [u64], common: u64) -> bool {
+    bs_none_bulk(av, bv, common, BsOp.And)
+}
+
+/// Whether every bit set in `a` is also set in `b` (`a ⊆ b`, `O(words)`).
+@inline
+pub fn std.BitSet.is_subset(a: std.BitSet, b: std.BitSet) -> bool {
+    let an: u64 = bs_trimmed_len(a.words)
+    if an == 0u64 {
+        return true
+    }
+    let bn: u64 = bs_trimmed_len(b.words)
+    if an > bn {
+        return false
+    }
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    if (av[0u64] & ~bv[0u64]) != 0u64 { return false }
+    if an >= 16u64 { return bs_is_subset_bulk(av, bv, an) }
+    for i: u64 in 1..an {
+        if (av[i] & ~bv[i]) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `a` and `b` share no set bits (`a ∩ b = ∅`, `O(words)`).
+@inline
+pub fn std.BitSet.is_disjoint(a: std.BitSet, b: std.BitSet) -> bool {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    if common == 0u64 { return true }
+    if (av[0u64] & bv[0u64]) != 0u64 { return false }
+    if common >= 16u64 { return bs_is_disjoint_bulk(av, bv, common) }
+    for i: u64 in 1..common {
+        if (av[i] & bv[i]) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Drops trailing zero words and reallocates the backing buffer tightly to the active words
+/// (releasing all heap storage when `s` is empty).
+pub fn std.BitSet.shrink_to_fit(mut s: std.BitSet) {
+    bs_trim(mut s.words)
+    let n: u64 = s.words.len()
+    if n == 0u64 {
+        s.words = std.Vec.new<u64>()
+        return
+    }
+    if s.words.cap() <= n { return }
+    s.words = s.words.view_of().to_vec()
+}
+
+priv fn bs_eq_bulk(av: [u64], bv: [u64], an: u64) -> bool {
+    bs_none_bulk(av, bv, an, BsOp.Xor)
+}
+
+/// Equality over the mathematical set of active bits, invariant to trailing zero words.
+impl std.Eq for std.BitSet {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        let an: u64 = bs_trimmed_len(a.words)
+        let bn: u64 = bs_trimmed_len(b.words)
+        if an != bn {
+            return false
+        }
+        if an == 0u64 {
+            return true
+        }
+        let av: [u64] = a.words.view_of()
+        let bv: [u64] = b.words.view_of()
+        if av[0u64] != bv[0u64] { return false }
+        if an >= 16u64 { return bs_eq_bulk(av, bv, an) }
+        for i: u64 in 1..an {
+            if av[i] != bv[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// Hash over the trimmed active words, consistent with [[std.Eq]] for `std.BitSet`.
+impl std.Hash for std.BitSet {
+    fn hash(s: Self) -> u64 {
+        let n: u64 = bs_trimmed_len(s.words)
+        std.slice.hash(s.words.view_of()[0..n])
+    }
+}
+
+/// An empty `std.BitSet` with no heap allocation.
+impl std.Default for std.BitSet {
+    fn default() -> Self {
+        std.BitSet.new()
+    }
+}
+
+/// Formats `s` as `BitSet {b0, b1, ...}` in ascending index order.
+impl std.Show for std.BitSet {
+    fn show(s: Self, mut out: str) {
+        out.push("BitSet {")
+        let first: bool = true
+        let v: [u64] = s.words.view_of()
+        for wi: u64 in 0..v.len {
+            let w: u64 = v[wi]
+            let base: u64 = wi << 6u64
+            while w != 0u64 {
+                if !first {
+                    out.push(", ")
+                }
+                first = false
+                out.push_u64(base | w.trailing_zeros())
+                w = w.clear_lowest()
+            }
+        }
+        out.push("}")
+    }
+}

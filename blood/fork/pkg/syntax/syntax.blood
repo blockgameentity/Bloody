@@ -1,0 +1,3732 @@
+/// Zero-C line-oriented syntax lexer (`namespace syntax`) for Blood, Rust, Swift, Kotlin,
+/// TypeScript/JS, Python, Shell, JSON, C, SQL, YAML/TOML, Diff, plain text, and the opt-in
+/// generic mode (`Lang.Generic`). The scanner itself
+/// allocates zero heap bytes; in `lex_line`, the caller-owned `out: Vec<Span>` grows only if the
+/// caller did not pre-reserve capacity for emitted spans.
+namespace syntax
+
+/// The visual token class a byte span carries.
+@derive(std.Eq, std.Show, Copy)
+pub enum Tone {
+    Plain,
+    Space,
+    Keyword,
+    StringLit,
+    Comment,
+    Number,
+    Type,
+    Function,
+    Property,
+    Parameter,
+    Variable,
+    Constant,
+    Operator,
+    Punctuation,
+    Addition,
+    Deletion,
+    Info,
+}
+
+/// One lexed run on a line: the exclusive end byte offset and its tone.
+@derive(Copy, Eq)
+pub struct Run {
+    pub end: u64,
+    pub tone: Tone,
+}
+
+/// A half-open `[start, end)` byte span on a line with its tone.
+@derive(std.Eq, std.Show, Copy)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub tone: Tone,
+}
+
+/// The supported highlighting languages.
+@derive(Copy, Eq)
+pub enum Lang {
+    Plain,
+    Generic,
+    Blood,
+    Rust,
+    Swift,
+    Kotlin,
+    WebScript,
+    Python,
+    Shell,
+    Json,
+    C,
+    Sql,
+    Config,
+    Diff,
+}
+
+/// Maximum failed regex lookahead bytes per direct `next` call (and backward context scan cap
+/// when calling `next` at a non-contiguous offset). `lex_line` instead shares a per-line
+/// failed-probe budget equal to `line.len()`, so a regex probe succeeds when it fits in the
+/// remaining budget.
+priv const SYNTAX_REGEX_NEXT_CAP: u64 = 1024u64
+
+/// Maximum nested WebScript template-literal depth tracked across lines.
+priv const SYNTAX_TEMPLATE_MAX_DEPTH: u8 = 8u8
+
+/// Sticky overflow sentinel for per-template `${...}` brace nesting (`u16::MAX`). Counts up to
+/// `SYNTAX_TEMPLATE_BRACE_OVERFLOW - 1` are tracked exactly per level; once saturated, closing
+/// braces do not decrement the counter so an interpolation cannot unwind early.
+priv const SYNTAX_TEMPLATE_BRACE_OVERFLOW: u16 = 0xFFFFu16
+
+/// Sticky overflow sentinel for per-template persisted parenthesis nesting depth (`u8::MAX`).
+priv const SYNTAX_TPL_PAREN_OVERFLOW: u8 = 0xFFu8
+
+/// Maximum nested shell substitution / `case` frames persisted across lines in `State.ShellSub`.
+priv const SYNTAX_SHELL_SAVE_DEPTH: u64 = 30u64
+
+/// Inline delimiter byte prefix stored in `State.Heredoc` (exact match up to this length).
+priv const SYNTAX_HEREDOC_INLINE_LEN: u64 = 21u64
+
+/// `Lexer.flags` bit enabling JSX/TSX closing-tag veto on `</tag>` (`start("jsx")` / `start("tsx")`).
+/// In `.WebScript` mode, bits 1..7 store the upper 7 bits of the `for (...)` header bitmask
+/// (combined paren+brace nesting depths `8..14`) outside `State.Template`.
+/// In `.Shell` mode, bits 0, 6, and 7 are unused by the flags below and hold the snapshotted
+/// 3-bit line-entry state mode (`SH_ENTRY_*`) while a mid-line `next` walk is active.
+/// In `.C` mode, bit 0 is reused as `SYNTAX_FLAG_C_ESC` and bit 1 as `SYNTAX_FLAG_C_BLOCK_STAR`.
+priv const SYNTAX_FLAG_JSX: u8 = 1u8
+/// `Lexer.flags` bit set in `.C` mode when an open `"` or `'` literal ended a physical line with
+/// an unmatched `\` immediately before a phase-2 trailing splice `\` (for example `"path\\`),
+/// carrying the escape onto the start of the next physical line (cleared when closed/unspliced).
+priv const SYNTAX_FLAG_C_ESC: u8 = 1u8
+/// `Lexer.flags` bit set in `.C` mode when an open `/*...*/` block comment ended a physical line
+/// with `*` immediately before a trailing `\` splice (preserved across backslash-only lines).
+priv const SYNTAX_FLAG_C_BLOCK_STAR: u8 = 2u8
+
+/// `Lexer.flags` bit set when a `.Shell` run just closed an outermost `$(...)` / `$((...))`
+/// command substitution so an immediately following `#` (or EOL `\`) stays in the same word.
+priv const SYNTAX_FLAG_SHELL_NO_CMT: u8 = 2u8
+
+/// `Lexer.flags` bit set when an outer `.Shell` `.Normal` line ended with a word-continuing
+/// unescaped trailing `\` so a leading `#` at byte 0 of the next line is not a comment.
+priv const SYNTAX_FLAG_SHELL_CONT_WORD: u8 = 4u8
+
+/// `Lexer.flags` bit set mid-line when a `.Shell` `<<` / `<<-` heredoc opener is tracked
+/// for EOL activation (its 31-bit byte offset and validity bit live in `ws.masks` and its
+/// 16-bit tag in `tpl_block`). Empty/invalid delimiters stay tracked so a later same-line
+/// delimiter edit still activates at EOL when valid.
+priv const SYNTAX_FLAG_SHELL_HEREDOC: u8 = 8u8
+
+/// `Lexer.flags` bit set when a `.Shell` line ends with an unescaped trailing `\` continuation
+/// (even after whitespace), deferring any pending heredoc until an unescaped newline.
+priv const SYNTAX_FLAG_SHELL_EOL_CONT: u8 = 16u8
+
+/// `Lexer.flags` bit set when `State.HeredocPending` was interrupted mid-delimiter by an
+/// unescaped trailing `\` line continuation; `hash` holds the unfinalized FNV-1a state until
+/// the delimiter terminates without a trailing `\`.
+priv const SYNTAX_FLAG_SHELL_HD_DELIM_CONT: u8 = 32u8
+
+/// Mask of persistent/mid-line `.Shell` flag bits (bits 1..5), excluding the 3-bit line-entry
+/// mode packed into bits 0, 6, and 7.
+priv const SYNTAX_FLAG_SHELL_KEEP_MASK: u8 = 0x3Eu8
+/// Mask of the 3-bit `.Shell` line-entry mode packed into `Lexer.flags` bits 0, 6, and 7.
+priv const SYNTAX_FLAG_SHELL_ENTRY_MASK: u8 = 0xC1u8
+
+/// `WsPacked.masks` bit 31 in `.Shell` mode marking that the tracked `<<` / `<<-` opener at bits
+/// 0..30 parsed a valid delimiter when recorded (so a later valid opener only replaces an
+/// empty or invalid candidate opener).
+priv const SYNTAX_SHELL_HD_VALID: u32 = 0x8000_0000u32
+/// Mask of the 31-bit `.Shell` heredoc opener byte offset stored in `WsPacked.masks` bits 0..30.
+priv const SYNTAX_SHELL_HD_AT_MASK: u32 = 0x7FFF_FFFFu32
+
+/// Sticky upper bound for the 16-bit `.Shell` `(( ... ))` arithmetic nesting counter stored in
+/// the low 16 bits of `WsPacked.packed` (high 16 bits snapshot the line-entry counter mid-line).
+priv const SYNTAX_SHELL_ARITH_MAX: u32 = 0xFFFFu32
+
+/// 3-bit `.Shell` line-entry mode snapshotted into `Lexer.flags` bits 0, 6, and 7 at `at == 0`
+/// so bounded mid-line prefix-state replay starts from the inherited cross-line state.
+priv const SH_ENTRY_NORMAL: u8 = 0u8
+priv const SH_ENTRY_CONT: u8 = 1u8
+priv const SH_ENTRY_DQ: u8 = 2u8
+priv const SH_ENTRY_SQ: u8 = 3u8
+priv const SH_ENTRY_ANSIC: u8 = 4u8
+priv const SH_ENTRY_OTHER: u8 = 5u8
+priv const SH_ENTRY_NOFP: u8 = 6u8
+
+/// O(1) 32-byte tail fingerprint used by `SH_ENTRY_NOFP` fresh mid-line continuations past
+/// `SYNTAX_REGEX_NEXT_CAP` so repeated mid-line calls stay O(1) while catching local `$(x)` -> `foo)` edits.
+priv fn syntax_shell_tail_fp(bytes: [u8], pos: u64, n: u64) -> u64 {
+    let from: u64 = if pos > 32u64 { pos - 32u64 } else { 0u64 }
+    syntax_fnv_range(bytes, from, pos, syntax_fnv_step(SYNTAX_FNV_BASIS, n))
+}
+
+/// Forward O(1)-per-token WebScript regex-start tracker state shared by `lex_line`, contiguous
+/// `next` calls, bounded mid-line prefix replay, and template-literal expressions so comments,
+/// newlines, nested parentheses, and statement-vs-object braces never lose context.
+@derive(Copy, Eq)
+priv enum WsPrev {
+    Stmt,
+    Allow,
+    Disallow,
+    AfterDot,
+    CtrlKw,
+    DeclType,
+    Decl,
+    AfterDefault,
+}
+
+/// Sticky upper bound for 11-bit packed `WsCtx` parenthesis and brace nesting depths.
+priv const SYNTAX_WS_DEPTH_MAX: u32 = 0x7FFu32
+priv const SYNTAX_WS_CASE_DEPTH_SHIFT: u32 = 0u32
+priv const SYNTAX_WS_CASE_STATE_SHIFT: u32 = 4u32
+priv const SYNTAX_WS_CASE_STATE_MAX: u32 = 14u32
+priv const SYNTAX_WS_CASE_MASK: u32 = 0xFFu32
+priv const SYNTAX_WS_ANCHOR_MAX: u32 = 15u32
+/// 32-bit `WsCtx.ext` stack of up to 4 nested active `switch` `case` labels (8 bits each, slot 0
+/// innermost in bits `0..7`), persisted in the top half of `Lexer.next_fp` outside
+/// `State.Template` (leaving 32 bits for the WebScript rolling FNV-1a fingerprint, since
+/// `(h ^ b).wrapping_mul(P) & FP_MASK` commutes with `mod 2^32`):
+/// - byte bits `0..3`: `case_depth` (`1..=14` when `case_state > 0`, `0` otherwise, strictly increasing)
+/// - byte bits `4..7`: `case_state` (`1..=14`, `1` = active `switch` `case` expression, `2..=14` = nested `?`;
+///   exceeding `14` pops that label conservatively instead of clamping and firing `:` early)
+/// All 32 bits fit losslessly in `Lexer.next_fp[0..31]` for plain top-level templates; 12-bit
+/// `ext12` slots in nested `${...}` templates keep slot 0 plus one enclosing `case_state == 1`
+/// depth (`1..=14` in bits `8..11`); suspended outer-slot bytes `1..=98` keep non-`.Decl` slot 0
+/// (`case_state <= 7`), `99..=126` keep `.Decl`/`.DeclType` with `angle_depth` `0..=1` and
+/// `case_state == 1`, and `0x80..=0xFF` hold full 7-bit `.Decl` `angle_depth`.
+priv const SYNTAX_WS_EXT_SHIFT: u64 = 32u64
+priv const SYNTAX_WS_EXT_MASK: u32 = 0xFFFF_FFFFu32
+priv const SYNTAX_WS_EXT12_MASK: u32 = 0xFFFu32
+priv const SYNTAX_WS_EXT_HI_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const SYNTAX_WS_FP_MASK: u64 = 0x0000_0000_FFFF_FFFFu64
+/// Packed layout of a long-line (`n > SYNTAX_REGEX_NEXT_CAP`) WebScript mid-line cursor across
+/// `Lexer.tpl_block` (16 bits) and `Lexer.next_fp[0..31]` (32 bits):
+/// - `tpl_block[0..10]` (11 bits): exact lookahead offset `ahead` in `1..=1024` (`0` is reserved
+///   exclusively for full-line-hashed `n <= 1024` cursors).
+/// - `tpl_block[11..15]` (low 5 bits) + `next_fp[21..31]` (high 11 bits): 16-bit `look_tag` over
+///   `(n, bytes[max(0, at - 2)..at + ahead])`, verified on every entry (including `at > 1024`).
+/// - `next_fp[0..20]` (21 bits): running FNV-1a `consumed_fp` over `(n, bytes[0..at])`.
+priv const SYNTAX_WS_AHEAD_MASK: u64 = 0x7FFu64
+priv const SYNTAX_WS_LONG_FP_MASK: u64 = 0x001F_FFFFu64
+priv const SYNTAX_WS_LONG_FP_BITS: u64 = 21u64
+priv const SYNTAX_WS_TAG_LO_BITS: u64 = 5u64
+priv const SYNTAX_WS_TAG_LO_MASK: u64 = 0x1Fu64
+priv const SYNTAX_WS_TAG_LO_SHIFT: u64 = 11u64
+
+/// Sticky upper bound for 7-bit packed `WsCtx` declaration generic/object-type nesting depth.
+priv const SYNTAX_WS_ANGLE_MAX: u32 = 0x7Fu32
+
+/// Auxiliary tag (bits 0..3) packed into `WsCtx.packed` bits 25..28 when `prev` is not `.Decl`.
+/// Tags 6..9 and 11..13 are strictly intra-line pending declaration states finalized before EOL,
+/// `//`, or template packing so `WsCtx` never looks ahead past the current token; tag 10 combines
+/// `VAR_DECL` with `LINE_START` after bare `let`/`const`/`var` and demotes back in `clear_line_start`.
+/// Tags 14 and 15 track a quoted TypeScript `module "x"` header awaiting `{` (surviving trivia/EOL
+/// for Allman-style bodies while falling back cleanly to a shorthand ambient module on any other token).
+priv const SYNTAX_WS_AUX_TAG_MASK: u32 = 15u32
+priv const SYNTAX_WS_AUX_CTRL_PAREN: u32 = 1u32
+priv const SYNTAX_WS_AUX_LINE_START: u32 = 2u32
+priv const SYNTAX_WS_AUX_VAR_DECL: u32 = 3u32
+priv const SYNTAX_WS_AUX_ASI_KW: u32 = 4u32
+priv const SYNTAX_WS_AUX_FOR_KW: u32 = 5u32
+priv const SYNTAX_WS_AUX_ASYNC: u32 = 6u32
+priv const SYNTAX_WS_AUX_PEND_FN: u32 = 7u32
+priv const SYNTAX_WS_AUX_PEND_FN_STAR: u32 = 8u32
+priv const SYNTAX_WS_AUX_PEND_CLASS: u32 = 9u32
+priv const SYNTAX_WS_AUX_VAR_DECL_LS: u32 = 10u32
+priv const SYNTAX_WS_AUX_ABSTRACT: u32 = 11u32
+priv const SYNTAX_WS_AUX_DECLARE: u32 = 12u32
+priv const SYNTAX_WS_AUX_PEND_TS_DECL: u32 = 13u32
+priv const SYNTAX_WS_AUX_PEND_TS_MOD_BODY: u32 = 14u32
+priv const SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS: u32 = 15u32
+
+/// Number of nesting depths tracked in each `WsCtx` bitmask (`ctrl_mask` and `block_mask`).
+priv const SYNTAX_WS_MASK_BITS: u32 = 12u32
+priv const SYNTAX_WS_MASK_MAX: u32 = 0xFFFu32
+/// Control-parenthesis bit capacity in `State.Template.ctrl_mask` (bits 24..31 hold the low 8
+/// bits of the concatenated per-interpolation `for` header bitmask across all active slots).
+priv const SYNTAX_TPL_CTRL_BITS: u32 = 24u32
+/// Combined `paren_depth + brace_depth` slots tracked for `for (...)` headers in `WsCtx.masks` bits 24..31.
+priv const SYNTAX_WS_FOR_BITS: u32 = 8u32
+/// Extended `for (...)` header depth cap combining `WsCtx.masks` bits 24..31 and `Lexer.flags` bits 1..7.
+priv const SYNTAX_WS_FOR_EXT_BITS: u32 = 15u32
+
+/// Sentinel `Lexer.next_at` value when no contiguous `next` cursor is active outside
+/// `State.Template` (bit 31 stays clear so tagged template spill words never collide with it).
+priv const SYNTAX_NEXT_MISMATCH: u32 = 0x7FFF_FFFEu32
+priv const SYNTAX_NEXT_NONE: u32 = 0x7FFF_FFFFu32
+/// `Lexer.next_at` bit 31 tagging a `State.Template` `for`-header spill word so a manually
+/// overwritten `Lexer.state = State.Template { .. }` after a mid-line `next` cursor or
+/// `SYNTAX_NEXT_NONE` cannot be mistaken for packed `next_fp` / `next_at` template metadata.
+/// Non-contiguous `next` calls while in `State.Template` eagerly reset outer `ws` via
+/// `set_next_none` instead of reserving a separate sentinel bit, leaving all 31 low bits free.
+priv const SYNTAX_TPL_NEXT_TAG: u32 = 0x8000_0000u32
+/// Mask and bit width of the `for`-header overflow word in `Lexer.next_at[0..30]` while in
+/// `State.Template` (31 bits; stores up to 47 bits when all 7 outer interpolation slots are
+/// active, and up to 64 bits when 4 or fewer outer slots are active; bits beyond this bound are
+/// truncated, matching the 24-bit `ctrl_mask` and 16-bit `block_mask` caps). When `hi_used <= 19`,
+/// active-slot `extra` (12 bits) packs at bits 19..30; when `hi_used <= 7`, enclosing `outer_ext`
+/// (12 bits) also packs at bits 7..18 (`SYNTAX_TPL_OUTER_EXT_SHIFT`). For `hi_used >= 8`,
+/// `outer_ext` is stored inside `WsPacked.packed` via `syntax_tpl_pack_outer_ws` instead.
+priv const SYNTAX_TPL_FOR_HI_MASK: u32 = 0x7FFF_FFFFu32
+priv const SYNTAX_TPL_FOR_HI_BITS: u32 = 31u32
+priv const SYNTAX_TPL_OUTER_EXT_SHIFT: u32 = 7u32
+
+/// 64-bit FNV-1a offset basis and prime for the `next` contiguous-line identity fingerprint.
+priv const SYNTAX_FNV_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const SYNTAX_FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+/// Compact 8-byte `Lexer` storage for WebScript `WsCtx.{masks, packed}` (keeping `Lexer` at 64
+/// bytes; the 32-bit `WsCtx.ext` lives in `Lexer.next_fp[32..63]` outside `State.Template`,
+/// losslessly in `Lexer.next_fp[0..31]` during a plain top-level template (`depth == 1 && braces[0] == 0`),
+/// or compacted via `syntax_ws_pack_ext12` in `Lexer.next_at[7..18]` (`hi_used <= 7`) / `packed`
+/// via unused `WsPrev` tags `1, 3, 4, 5, 7` (`hi_used >= 8`) for nested interpolations). In `.Shell` mode,
+/// `masks` holds a mid-line heredoc opener byte offset
+/// in bits 0..30 (plus `SYNTAX_SHELL_HD_VALID` in bit 31), the low 16 bits of `packed` hold the
+/// active `(( ... ))` arithmetic nesting counter (`0` outside, `1 + inner_parens` inside, sticky at
+/// `SYNTAX_SHELL_ARITH_MAX`), and the high 16 bits hold the line-entry counter snapshot while a
+/// mid-line `next` walk is active (cleared to `0` at EOL).
+@derive(Copy, Eq)
+priv struct WsPacked {
+    priv masks: u32 = 0u32,
+    priv packed: u32 = 0u32,
+}
+
+/// Stack-only WebScript regex-start tracker (never embedded directly in `Lexer` or `LexScan`,
+/// keeping both structs at 64 bytes). Loaded/stored on `Lexer` via `load_ws` / `store_ws`.
+@derive(Copy, Eq)
+priv struct WsCtx {
+    /// Bits 0..11: `ctrl_mask` (`(` at depth `d` opened a control/declaration header).
+    /// Bits 12..23: `block_mask` (`{` at depth `d` opened a statement block, not an object literal).
+    /// Bits 24..31: `for_mask` (delimiter opened at combined `paren_depth + brace_depth == d`
+    /// is an active `for (...)` header, cleared on `of`, `;`, or the matching close delimiter;
+    /// top-level WebScript extends depths `8..14` into `Lexer.flags` bits 1..7).
+    priv masks: u32 = 0u32,
+    /// Bits 0..2: `WsPrev` (0..7); bits 3..13: `paren_depth` (0..2047, sticky at max);
+    /// bits 14..24: `brace_depth` (0..2047, sticky at max);
+    /// bits 25..31: `angle_depth` (0..127, sticky at max) while in `.Decl`, or `aux_tag` (0..15) otherwise.
+    priv packed: u32 = 0u32,
+    /// 32-bit stack of up to 4 nested `(case_depth, case_state)` 8-bit `switch` `case` labels
+    /// (innermost in bits `0..7`, preserved across `.Decl` transitions).
+    priv ext: u32 = 0u32,
+}
+
+/// Inspectable summary of the active cross-line lexing construct (40 bytes, 32-byte payload).
+///
+/// **Checkpoint contract:** `State` alone is NOT a complete incremental checkpoint. To stay at
+/// 64 bytes, `Lexer` stores companion cross-line metadata in private fields (`ws`, `tpl_block`,
+/// `flags`, and suspended `Template` `.Decl` depths / `for`-header spill bits in `next_fp`/`next_at`).
+/// Incremental callers must copy and compare the full `Lexer` value: `a.state() == b.state()`
+/// doesn't mean that both lexers go on the same way.
+@derive(Copy, Eq)
+pub enum State {
+    Normal,
+    BlockComment { depth: u64 },
+    /// Inside a C `//` line comment continued across a physical line via a trailing `\`.
+    LineComment,
+    /// Inside a WebScript template literal: `depth` in `1..=SYNTAX_TEMPLATE_MAX_DEPTH`;
+    /// `braces[depth - 1]` is the active `${...}` brace nesting where `0` means template text
+    /// and `SYNTAX_TEMPLATE_BRACE_OVERFLOW` is a sticky overflow sentinel; `in_block` tracks an
+    /// open `/*...*/` comment inside `${...}`; `quote` holds `34` or `39` for a
+    /// backslash-continued string literal; `ws_prev` is an opaque packed byte holding the deepest
+    /// active interpolation's context (`0x80 | angle_depth` for `.Decl` `0..=127`, `0..=11` for the
+    /// 12 non-`.Decl` `(WsPrev, aux_tag)` pairs, and `12..=116` for `case_state` `1..=3` ×
+    /// `case_delta` `0..=4` × 7 case-reachable pairs; outer suspended interpolation slots pack into
+    /// `Lexer.next_fp` using `0x80 | angle_depth` for `.Decl`, `99..=126` for `.Decl` with
+    /// `angle_depth` `0..=1` and live `case_state == 1`, and `1..=98` for non-`.Decl` `case` anchors); `ctrl_mask` low
+    /// 24 bits and `parens` pack suspended control-parenthesis bits across all active interpolation
+    /// levels (with 16-bit `block_mask` in `Lexer.tpl_block`), while `ctrl_mask` bits 24..31 (8 bits),
+    /// unused `Lexer.next_fp` outer-slot bytes (8..=56 bits), and up to 31 bits in `Lexer.next_at`
+    /// bits 0..30 pack the concatenated `for` header bitmask (up to 47 bits when all 7 outer
+    /// interpolation slots are active, and up to 64 bits when 4 or fewer outer slots are active; bits
+    /// beyond this bound are truncated, matching the 24-bit `ctrl_mask` and 16-bit `block_mask` caps).
+    /// Unused upper bits of `Lexer.next_at[0..30]` carry active-slot 12-bit `extra` in bits 19..30
+    /// whenever `hi_used <= 19`, plus the enclosing 12-bit `WsCtx.ext` in bits 7..18 when
+    /// `hi_used <= 7`. For `hi_used >= 8` (including all 47 `for_bits`), enclosing `WsCtx.ext`
+    /// compacts into `Lexer.ws.packed` via unused `WsPrev` tags `1, 3, 4, 5, 7` (see
+    /// `syntax_tpl_pack_outer_ws`; when `hi_used >= 8`, `ext` is dropped only for
+    /// `.Disallow` with `p >= 32 && b >= 32 && (p >= 256 || b >= 256)`, or `.Decl` with
+    /// `(p >= 32 || b >= 32) && (p >= 128 || b >= 128 || angle_depth >= 8)`).
+    Template {
+        depth: u8,
+        in_block: bool,
+        quote: u8 = 0,
+        ws_prev: u8 = 0,
+        ctrl_mask: u32 = 0u32,
+        braces: [u16; 8],
+        parens: [u8; 8] = [0u8; 8],
+    },
+    /// Inside an unclosed shell `$(...)` or `${...}` substitution (or an outer double-quoted
+    /// string paused inside a nested substitution), storing up to `SYNTAX_SHELL_SAVE_DEPTH`
+    /// frames packed as kind, active quote, and command-position, plus `cont_word` when the
+    /// preceding line ended with a word-continuing trailing backslash.
+    ShellSub {
+        depth: u8,
+        cont_word: bool = false,
+        frames: [u8; 30],
+    },
+    /// Inside a shell heredoc body (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`).
+    /// Stores the full 64-bit FNV-1a hash (mixed with byte length), exact length (clamped at
+    /// `0xFFFF`), tab-stripping flag (`<<-`), and the first `SYNTAX_HEREDOC_INLINE_LEN` bytes
+    /// of the unquoted delimiter for collision-free matching on standard delimiters (32-byte payload).
+    Heredoc {
+        hash: u64,
+        len: u16,
+        strip_tabs: bool,
+        delim: [u8; 21],
+    },
+    /// Deferred shell heredoc whose opening line ended with an unescaped trailing backslash `\`.
+    /// Subsequent physical lines still lex as normal shell code until a line ends without `\`,
+    /// at which point it transitions into `State.Heredoc` (32-byte payload).
+    HeredocPending {
+        hash: u64,
+        len: u16,
+        strip_tabs: bool,
+        delim: [u8; 21],
+    },
+    TripleDouble,
+    TripleSingle,
+    QuoteDouble,
+    QuoteSingle,
+    /// Inside a Bash ANSI-C single-quoted string (`$'...'`), where backslashes escape `'`.
+    QuoteAnsiC,
+    RawString { hashes: u64 },
+    /// Inside a unified diff hunk with remaining old/new line counts from `@@ -a,b +c,d @@`.
+    DiffHunk { old_rem: u64, new_rem: u64 },
+}
+
+/// A line lexer for one language, carrying all cross-line state (64 bytes, `Copy`, `Eq`).
+/// Copy the full `Lexer` value (`let snap: Lexer = lexer`) to snapshot or restore a paused stream.
+///
+/// **WebScript brace & `/` contract:** To stay 64 bytes with zero heap allocation and without a
+/// full expression parser, `{` opens a statement block after `;`/`{`/`}`, control headers,
+/// declarations, and `switch` `case`/`default` `:` (up to 4 simultaneously active nested `case`
+/// labels at `case_depth` 1..=14, `case_state` 1..=14, balancing up to 13 nested `?`/`:` ternaries
+/// per label; a 14th nested `?` pops that label back to expression context instead of clamping,
+/// while an unparenthesized TypeScript inline object-type
+/// return annotation inside a `case` expression shares `:` with the `case` label; across nested
+/// multiline templates, 12-bit `ext12` keeps the innermost label plus one enclosing `case_state == 1`
+/// depth when the slot fits, and drops back to expression context when `hi_used > 19` (no
+/// active 12-bit extra slot) if the active slot is in `.Decl`, a non-case pair (`pid >= 7`:
+/// post-control-paren `.Stmt`, post-`const`/`let`/`var` or post-ASI-keyword `.Disallow`,
+/// post-`for` `.CtrlKw`, or `.AfterDefault`), `case_state >= 4`, or `case_delta >= 5`; when a
+/// suspended outer interpolation is paused inside `.Decl`/`.DeclType` with `angle_depth >= 2` or
+/// `case_state >= 2` (or non-`.Decl` `case_state >= 8`); or when `hi_used >= 8` and the enclosing `WsCtx` falls outside the compact
+/// `outer_ws` bounds (`.Disallow` with `paren >= 32 && brace >= 32` and either `>= 256`, `.Decl`
+/// with `(paren >= 32 || brace >= 32)` and `(paren >= 128 || brace >= 128 || angle >= 8)`, or
+/// `.Stmt`)). A line-start
+/// `{` immediately after a value expression with no `;` (e.g. `x\n{} /re/`) is conservatively
+/// treated as an expression/body brace so multiline `function`/`class` expression bodies, return
+/// types, and heritage expressions (e.g. `class extends {Base}.Base\n{} / re/`) keep `/` as division.
+@derive(Copy, Eq)
+pub struct Lexer {
+    pub language: Lang = .Plain
+    priv flags: u8 = 0u8
+    priv tpl_block: u16 = 0u16
+    /// Mid-line contiguous `next` cursor offset (`0` at EOL, `SYNTAX_NEXT_NONE` when invalidated)
+    /// outside `State.Template`. While `state` is a `.WebScript` `State.Template` (which only pauses
+    /// at EOL), bit 31 is `SYNTAX_TPL_NEXT_TAG` (non-contiguous calls eagerly reset outer `ws`),
+    /// and bits 0..30 spill up to 31 overflow bits of the concatenated `for`-header bitmask (8 in
+    /// `ctrl_mask[24..31]`, 8..=56 in unused `next_fp` outer-slot bytes, and up to 31 in `next_at[0..30]`:
+    /// up to 47 bits when all 7 outer interpolation slots are active, and up to 64 bits when 4 or
+    /// fewer outer slots are active; bits beyond this bound are truncated). Unused upper bits also
+    /// carry active-slot `extra` in bits 19..30 when `hi_used <= 19`, and outer 12-bit `WsCtx.ext`
+    /// in bits 7..18 when `hi_used <= 7` (for `hi_used >= 8`, outer `WsCtx.ext` compacts into
+    /// `Lexer.ws.packed` via `syntax_tpl_pack_outer_ws`).
+    priv next_at: u32 = 0u32
+    /// Full 64-bit FNV-1a fingerprint while a mid-line `.Shell` `next` cursor is active. Outside
+    /// `State.Template` in `.WebScript`, bits 32..63 persist the 32-bit `WsCtx.ext` `case` stack
+    /// (up to 4 × 8-bit `(case_depth, case_state)` entries) and bits 0..31 hold the 32-bit
+    /// rolling FNV-1a fingerprint while a mid-line `next` cursor is active. During a plain
+    /// top-level tagged `.WebScript` `State.Template` (`depth == 1 && braces[0] == 0`), bits 0..31
+    /// preserve outer `WsCtx.ext` losslessly. While `state` is a tagged `.WebScript` `State.Template`
+    /// with active/nested `${...}`,
+    /// packs suspended outer interpolation `.Decl`/`ext` slots at bits `8*s..8*s+8`, and remaining
+    /// unused slot bytes store overflow bits of the concatenated per-interpolation `for` header
+    /// bitmask (starting at bit 8, after `State.Template.ctrl_mask` bits 24..31, before spilling
+    /// further into `next_at[0..30]`) so `Lexer` stays 64 bytes without shrinking stacks.
+    priv next_fp: u64 = 0u64
+    /// Summary of the active cross-line construct, which `Lexer.state` reads (sealed `priv` so
+    /// callers cannot assign `a.state = b.state` independently of companion metadata in `ws`,
+    /// `tpl_block`, `flags`, `next_fp`, and `next_at`). Copy the complete `Lexer` to checkpoint or
+    /// call `Lexer.reset` to restart.
+    priv state: State = .Normal
+    priv ws: WsPacked = WsPacked {}
+}
+
+/// The cross-line construct the lexer is inside, such as a block comment. It's a summary, not a
+/// checkpoint: see [[State]].
+@inline
+pub fn Lexer.state(lexer: Lexer) -> State { lexer.state }
+
+/// The exclusive end of a scan and whether its closing delimiter was seen (64 bytes, `Copy`).
+@derive(Copy)
+priv struct LexScan {
+    priv end: u64
+    priv depth: u64 = 0
+    priv tpl_decl: u64 = 0u64
+    priv ctrl_mask: u32 = 0u32
+    priv tpl_for_hi: u32 = 0u32
+    priv block_mask: u16 = 0u16
+    priv closed: bool
+    priv trailing_escape: bool = false
+    priv braces: [u16; 8] = [0u16; 8]
+    priv parens: [u8; 8] = [0u8; 8]
+    priv in_block: bool = false
+    priv quote: u8 = 0
+    priv ws_prev_packed: u8 = 0u8
+}
+
+priv fn Lexer.is_jsx(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_JSX) != 0u8
+}
+
+priv fn Lexer.has_c_esc(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_C_ESC) != 0u8
+}
+
+priv fn Lexer.set_c_esc(mut lexer: Lexer, escaped: bool) {
+    if escaped {
+        lexer.flags = lexer.flags | SYNTAX_FLAG_C_ESC
+    } else {
+        lexer.flags = lexer.flags & 0xFEu8
+    }
+}
+
+priv fn Lexer.has_c_block_star(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_C_BLOCK_STAR) != 0u8
+}
+
+priv fn Lexer.set_c_block_star(mut lexer: Lexer, pending: bool) {
+    if pending {
+        lexer.flags = lexer.flags | SYNTAX_FLAG_C_BLOCK_STAR
+    } else {
+        lexer.flags = lexer.flags & 0xFDu8
+    }
+}
+
+priv fn Lexer.has_shell_no_cmt(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_SHELL_NO_CMT) != 0u8
+}
+
+priv fn Lexer.has_shell_cont_word(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_SHELL_CONT_WORD) != 0u8
+}
+
+priv fn Lexer.has_shell_heredoc(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_SHELL_HEREDOC) != 0u8
+}
+
+priv fn Lexer.has_shell_heredoc_valid(lexer: Lexer) -> bool {
+    lexer.has_shell_heredoc() && (lexer.ws.masks & SYNTAX_SHELL_HD_VALID) != 0u32
+}
+
+priv fn Lexer.shell_heredoc_at(lexer: Lexer) -> u64 {
+    (lexer.ws.masks & SYNTAX_SHELL_HD_AT_MASK).to_u64()
+}
+
+priv fn Lexer.has_shell_eol_cont(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_SHELL_EOL_CONT) != 0u8
+}
+
+priv fn Lexer.has_shell_hd_delim_cont(lexer: Lexer) -> bool {
+    (lexer.flags & SYNTAX_FLAG_SHELL_HD_DELIM_CONT) != 0u8
+}
+
+priv fn Lexer.shell_arith(lexer: Lexer) -> u32 {
+    lexer.ws.packed & SYNTAX_SHELL_ARITH_MAX
+}
+
+priv fn Lexer.shell_entry_arith(lexer: Lexer) -> u32 {
+    (lexer.ws.packed >> 16u32) & SYNTAX_SHELL_ARITH_MAX
+}
+
+priv fn Lexer.set_shell_arith(mut lexer: Lexer, ap: u32) {
+    if lexer.language is .Shell {
+        let ws0: WsPacked = lexer.ws
+        ws0.packed = (ws0.packed & 0xFFFF_0000u32) | (ap & SYNTAX_SHELL_ARITH_MAX)
+        lexer.ws = ws0
+    }
+}
+
+priv fn Lexer.in_shell_arith(lexer: Lexer) -> bool {
+    lexer.shell_arith() > 0u32
+}
+
+priv fn Lexer.shell_entry_mode(lexer: Lexer) -> u8 {
+    let f: u32 = lexer.flags.to_u32()
+    ((f & 1u32) | ((f >> 5u32) & 6u32)).to_u8()
+}
+
+priv fn Lexer.save_shell_entry(mut lexer: Lexer) {
+    if lexer.language is .Shell {
+        let cur: u32 = lexer.ws.packed & SYNTAX_SHELL_ARITH_MAX
+        let ws0: WsPacked = lexer.ws
+        ws0.packed = cur | (cur << 16u32)
+        lexer.ws = ws0
+        let mode: u8 = if (lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. }) {
+            if lexer.has_shell_cont_word() { SH_ENTRY_CONT } else { SH_ENTRY_NORMAL }
+        } else if lexer.state is .QuoteDouble {
+            SH_ENTRY_DQ
+        } else if lexer.state is .QuoteSingle {
+            SH_ENTRY_SQ
+        } else if lexer.state is .QuoteAnsiC {
+            SH_ENTRY_ANSIC
+        } else {
+            SH_ENTRY_OTHER
+        }
+        lexer.set_shell_entry_mode(mode)
+    }
+}
+
+priv fn Lexer.set_shell_entry_mode(mut lexer: Lexer, mode: u8) {
+    let m: u32 = mode.to_u32()
+    let packed: u8 = ((m & 1u32) | ((m & 6u32) << 5u32)).to_u8()
+    lexer.flags = (lexer.flags & SYNTAX_FLAG_SHELL_KEEP_MASK) | packed
+}
+
+priv fn Lexer.clear_shell_entry(mut lexer: Lexer) {
+    if lexer.language is .Shell {
+        let ws0: WsPacked = lexer.ws
+        ws0.packed = ws0.packed & SYNTAX_SHELL_ARITH_MAX
+        lexer.ws = ws0
+        lexer.flags = lexer.flags & SYNTAX_FLAG_SHELL_KEEP_MASK
+    }
+}
+
+priv fn Lexer.clear_shell_no_cmt_flag(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xFDu8
+}
+
+priv fn Lexer.clear_shell_cont_word(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xFBu8
+}
+
+priv fn Lexer.set_shell_heredoc(mut lexer: Lexer, bytes: [u8], hd_at: u64, n: u64, valid: bool) {
+    lexer.flags = lexer.flags | SYNTAX_FLAG_SHELL_HEREDOC
+    let ws0: WsPacked = lexer.ws
+    let flag: u32 = if valid { SYNTAX_SHELL_HD_VALID } else { 0u32 }
+    ws0.masks = (hd_at.to_u32() & SYNTAX_SHELL_HD_AT_MASK) | flag
+    lexer.ws = ws0
+    lexer.tpl_block = syntax_shell_hd_tag(bytes, hd_at, n)
+}
+
+priv fn Lexer.record_shell_heredoc(mut lexer: Lexer, bytes: [u8], hd_at: u64, n: u64, mut budget: u64) {
+    if lexer.has_shell_heredoc_valid() || !syntax_shell_is_heredoc_open(bytes, hd_at, n) {
+        return
+    }
+    match syntax_shell_parse_heredoc_budgeted(bytes, hd_at, n, mut budget) {
+        .Ok(_) | .Exhausted => lexer.set_shell_heredoc(bytes, hd_at, n, true),
+        .Invalid => {
+            if !lexer.has_shell_heredoc() {
+                lexer.set_shell_heredoc(bytes, hd_at, n, false)
+            }
+        },
+    }
+}
+
+priv fn Lexer.clear_shell_heredoc(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xF7u8
+    if lexer.language is .Shell {
+        let ws0: WsPacked = lexer.ws
+        ws0.masks = 0u32
+        lexer.ws = ws0
+        lexer.tpl_block = 0u16
+    }
+}
+
+priv fn Lexer.clear_shell_eol_cont(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xEFu8
+}
+
+priv fn Lexer.clear_shell_hd_delim_cont(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xDFu8
+}
+
+priv fn Lexer.clear_shell_arith(mut lexer: Lexer) {
+    if lexer.language is .Shell {
+        let ws0: WsPacked = lexer.ws
+        ws0.packed = 0u32
+        lexer.ws = ws0
+        lexer.flags = lexer.flags & SYNTAX_FLAG_SHELL_KEEP_MASK
+    }
+}
+
+/// Updates the shell `(( ... ))` arithmetic nesting counter across a punctuation run `[start, end)`.
+/// Encodes `0` outside arithmetic and `1 + inner_parens` inside (sticky at `SYNTAX_SHELL_ARITH_MAX`),
+/// preserving the high-16-bit line-entry snapshot.
+priv fn Lexer.advance_shell_arith(mut lexer: Lexer, bytes: [u8], start: u64, end: u64) {
+    let orig: u32 = lexer.shell_arith()
+    let ap: u32 = orig
+    let k: u64 = start
+    while k < end {
+        let c: u8 = bytes[k]
+        if ap == 0u32 {
+            if c == 40u8 && k + 1u64 < end && bytes[k + 1u64] == 40u8 {
+                ap = 1u32
+                k += 2u64
+                continue
+            }
+        } else if ap == 1u32 {
+            if c == 40u8 {
+                ap = 2u32
+            } else if c == 41u8 && k + 1u64 < end && bytes[k + 1u64] == 41u8 {
+                ap = 0u32
+                k += 2u64
+                continue
+            }
+        } else if ap < SYNTAX_SHELL_ARITH_MAX {
+            if c == 40u8 {
+                ap += 1u32
+            } else if c == 41u8 {
+                ap -= 1u32
+            }
+        }
+        k += 1u64
+    }
+    if ap != orig { lexer.set_shell_arith(ap) }
+}
+
+priv fn syntax_tpl_is_plain(depth: u8, braces: [u16; 8]) -> bool {
+    depth == 1u8 && braces[0u64] == 0u16
+}
+
+priv fn Lexer.is_plain_tpl(lexer: Lexer) -> bool {
+    if lexer.state is State.Template { depth, braces, .. } {
+        syntax_tpl_is_plain(depth, braces)
+    } else {
+        false
+    }
+}
+
+priv fn Lexer.load_ws(lexer: Lexer) -> WsCtx {
+    if lexer.state is State.Template { depth, braces, parens, .. } {
+        if lexer.has_tpl_decl() {
+            if syntax_tpl_is_plain(depth, braces) {
+                let ext: u32 = (lexer.next_fp & SYNTAX_WS_EXT_MASK.to_u64()).to_u32()
+                return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext }
+            }
+            if syntax_tpl_has_outer_ext_slot(syntax_tpl_hi_used(depth, braces, parens)) {
+                let e12: u32 = (lexer.next_at >> SYNTAX_TPL_OUTER_EXT_SHIFT) & SYNTAX_WS_EXT12_MASK
+                return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext: syntax_ws_unpack_ext12(e12) }
+            }
+            let (packed, e12) = syntax_tpl_unpack_outer_ws(lexer.ws.packed)
+            return WsCtx { masks: lexer.ws.masks, packed, ext: syntax_ws_unpack_ext12(e12) }
+        }
+        return WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext: 0u32 }
+    }
+    let ext: u32 = if lexer.language is .WebScript {
+        ((lexer.next_fp >> SYNTAX_WS_EXT_SHIFT) & SYNTAX_WS_EXT_MASK.to_u64()).to_u32()
+    } else {
+        0u32
+    }
+    WsCtx { masks: lexer.ws.masks, packed: lexer.ws.packed, ext }
+}
+
+priv fn Lexer.store_ws(mut lexer: Lexer, ws: WsCtx) {
+    if lexer.state is State.Template { depth, braces, parens, .. } {
+        if lexer.has_tpl_decl() {
+            if syntax_tpl_is_plain(depth, braces) {
+                lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
+                lexer.next_fp = (ws.ext & SYNTAX_WS_EXT_MASK).to_u64()
+                lexer.next_at = SYNTAX_TPL_NEXT_TAG
+                return
+            }
+            if syntax_tpl_has_outer_ext_slot(syntax_tpl_hi_used(depth, braces, parens)) {
+                lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
+                let clear: u32 = SYNTAX_WS_EXT12_MASK << SYNTAX_TPL_OUTER_EXT_SHIFT
+                let e12: u32 = syntax_ws_pack_ext12(ws.ext)
+                lexer.next_at = (lexer.next_at & (0xFFFF_FFFFu32 ^ clear)) | (e12 << SYNTAX_TPL_OUTER_EXT_SHIFT)
+            } else {
+                lexer.ws = WsPacked { masks: ws.masks, packed: syntax_tpl_pack_outer_ws(ws) }
+            }
+            return
+        }
+        lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
+        return
+    }
+    lexer.ws = WsPacked { masks: ws.masks, packed: ws.packed }
+    if lexer.language is .WebScript {
+        let e: u32 = ws.ext & SYNTAX_WS_EXT_MASK
+        lexer.next_fp = (lexer.next_fp & SYNTAX_WS_FP_MASK) | (e.to_u64() << SYNTAX_WS_EXT_SHIFT)
+    }
+}
+
+priv fn Lexer.ws_fp(lexer: Lexer) -> u64 {
+    if lexer.has_tpl_decl() { 0u64 } else { lexer.next_fp & SYNTAX_WS_FP_MASK }
+}
+
+priv fn Lexer.set_ws_fp(mut lexer: Lexer, fp: u64) {
+    if (lexer.language is .WebScript) && !(lexer.state is State.Template { .. }) {
+        lexer.next_fp = (lexer.next_fp & SYNTAX_WS_EXT_HI_MASK) | (fp & SYNTAX_WS_FP_MASK)
+    }
+}
+
+priv fn Lexer.clear_ws_line_start(mut lexer: Lexer) {
+    let ws0: WsCtx = lexer.load_ws()
+    ws0.clear_line_start()
+    lexer.store_ws(ws0)
+}
+
+priv fn Lexer.reset_ws(mut lexer: Lexer) {
+    lexer.store_ws(WsCtx {})
+    lexer.flags = lexer.flags & SYNTAX_FLAG_JSX
+    if !(lexer.state is State.Template { .. }) { lexer.tpl_block = 0u16 }
+}
+
+/// True when `next_fp` and `next_at[0..30]` hold packed `.WebScript` `State.Template` metadata
+/// rather than a mid-line `next` cursor fingerprint. Requires `SYNTAX_TPL_NEXT_TAG` (bit 31) so a
+/// caller that overwrites `Lexer.state` independently after a mid-line `next` call cannot leak a
+/// stale line fingerprint or byte offset (under the full-`Lexer` checkpoint contract).
+priv fn Lexer.has_tpl_decl(lexer: Lexer) -> bool {
+    (lexer.language is .WebScript)
+        && (lexer.state is State.Template { .. })
+        && (lexer.next_at & SYNTAX_TPL_NEXT_TAG) != 0u32
+}
+
+priv fn Lexer.tpl_decl(lexer: Lexer) -> u64 {
+    if lexer.has_tpl_decl() && !lexer.is_plain_tpl() { lexer.next_fp } else { 0u64 }
+}
+
+priv fn Lexer.tpl_for_hi(lexer: Lexer) -> u32 {
+    if lexer.has_tpl_decl() && !lexer.is_plain_tpl() { lexer.next_at & SYNTAX_TPL_FOR_HI_MASK } else { 0u32 }
+}
+
+priv fn Lexer.is_next_at_zero(lexer: Lexer) -> bool {
+    lexer.has_tpl_decl() || lexer.next_at == 0u32
+}
+
+priv fn Lexer.clear_next_at(mut lexer: Lexer) {
+    if !lexer.has_tpl_decl() { lexer.next_at = 0u32 }
+    if (lexer.language is .WebScript) && !(lexer.state is State.Template { .. }) { lexer.tpl_block = 0u16 }
+}
+
+priv fn Lexer.set_next_none(mut lexer: Lexer) {
+    if lexer.has_tpl_decl() {
+        lexer.reset_ws()
+    } else {
+        lexer.next_at = SYNTAX_NEXT_NONE
+        if (lexer.language is .WebScript) && !(lexer.state is State.Template { .. }) { lexer.tpl_block = 0u16 }
+    }
+}
+
+/// Marks a WebScript lexer as recovering from a rejected/skipped mid-line cursor until the next
+/// line-start (`at == 0`) or `lex_line`, preventing subsequent untracked calls from leaking a
+/// newly opened multiline state (such as `BlockComment` or `Template`) across lines.
+priv fn Lexer.set_next_mismatch(mut lexer: Lexer) {
+    if lexer.has_tpl_decl() {
+        lexer.reset_ws()
+    } else {
+        lexer.next_at = SYNTAX_NEXT_MISMATCH
+        if (lexer.language is .WebScript) && !(lexer.state is State.Template { .. }) { lexer.tpl_block = 0u16 }
+    }
+}
+
+/// True when a WebScript lexer outside `State.Template` currently holds either an unfinished
+/// mid-line cursor (`0 < next_at < SYNTAX_NEXT_MISMATCH`) or `SYNTAX_NEXT_MISMATCH`.
+priv fn Lexer.ws_has_live_or_mismatch(lexer: Lexer) -> bool {
+    !(lexer.state is State.Template { .. }) && lexer.next_at != 0u32 && lexer.next_at <= SYNTAX_NEXT_MISMATCH
+}
+
+/// Invalidates an unfinished WebScript cursor on a past-EOF (or UTF-8-aligned-to-EOF) call,
+/// promoting live mid-line cursors to `SYNTAX_NEXT_MISMATCH` while preserving completed-line cursors.
+priv fn Lexer.ws_invalidate_at_eof(mut lexer: Lexer) {
+    if lexer.is_next_at_zero() { return }
+    let poison: bool = lexer.ws_has_live_or_mismatch()
+    lexer.clear_next_fp()
+    if poison {
+        lexer.reset_ws()
+        lexer.set_next_mismatch()
+    } else {
+        lexer.set_next_none()
+    }
+}
+
+priv fn Lexer.clear_next_fp(mut lexer: Lexer) {
+    if !lexer.has_tpl_decl() {
+        lexer.next_fp = if (lexer.language is .WebScript) && !(lexer.state is State.Template { .. }) {
+            lexer.next_fp & SYNTAX_WS_EXT_HI_MASK
+        } else {
+            0u64
+        }
+    }
+}
+
+priv fn Lexer.clear_shell_no_cmt(mut lexer: Lexer) {
+    lexer.flags = lexer.flags & 0xFDu8
+    if lexer.language is .Shell {
+        lexer.next_at = SYNTAX_NEXT_NONE
+        lexer.next_fp = 0u64
+    }
+}
+
+/// Resets per-line shell cursor/heredoc state when `next` is called at or past EOL.
+priv fn Lexer.clear_shell_at_eof(mut lexer: Lexer) {
+    if lexer.next_at != 0u32 {
+        lexer.clear_shell_cont_word()
+        lexer.clear_shell_heredoc()
+        lexer.clear_shell_eol_cont()
+        lexer.clear_shell_arith()
+        lexer.clear_shell_no_cmt()
+    } else {
+        lexer.clear_shell_entry()
+        lexer.clear_shell_heredoc()
+        lexer.clear_shell_eol_cont()
+        lexer.clear_shell_no_cmt_flag()
+    }
+}
+
+priv fn Lexer.apply_shell_heredoc(mut lexer: Lexer, scan: ShellHeredocScan, eol_cont: bool) {
+    if scan.delim_cont || eol_cont {
+        if scan.delim_cont { lexer.flags = lexer.flags | SYNTAX_FLAG_SHELL_HD_DELIM_CONT }
+        lexer.state = State.HeredocPending {
+            hash: scan.hash,
+            len: scan.len,
+            strip_tabs: scan.strip_tabs,
+            delim: scan.delim,
+        }
+    } else {
+        lexer.state = State.Heredoc {
+            hash: scan.hash,
+            len: scan.len,
+            strip_tabs: scan.strip_tabs,
+            delim: scan.delim,
+        }
+    }
+}
+
+priv fn Lexer.commit_shell_heredoc(mut lexer: Lexer, bytes: [u8], n: u64) {
+    let eol_cont: bool = lexer.has_shell_eol_cont()
+    lexer.clear_shell_eol_cont()
+    if lexer.state is State.HeredocPending { hash, len, strip_tabs, delim } {
+        if lexer.has_shell_hd_delim_cont() {
+            lexer.clear_shell_hd_delim_cont()
+            match syntax_shell_scan_heredoc_delim(bytes, 0u64, n, strip_tabs, hash, len.to_u64(), delim) {
+                .Some(scan) => lexer.apply_shell_heredoc(scan, eol_cont),
+                .None => { lexer.state = .Normal },
+            }
+        } else if !eol_cont {
+            lexer.state = State.Heredoc { hash, len, strip_tabs, delim }
+        }
+        lexer.clear_shell_heredoc()
+        return
+    }
+    lexer.clear_shell_hd_delim_cont()
+    if !lexer.has_shell_heredoc() { return }
+    if lexer.state is .Normal {
+        let hd_at: u64 = lexer.shell_heredoc_at()
+        if hd_at < n {
+            match syntax_shell_parse_heredoc(bytes, hd_at, n) {
+                .Some(scan) => lexer.apply_shell_heredoc(scan, eol_cont),
+                .None => (),
+            }
+        }
+    }
+    lexer.clear_shell_heredoc()
+}
+
+priv fn syntax_is_line_continued_quote(lang: Lang, state: State) -> bool {
+    (lang is .C || lang is .WebScript || lang is .Python)
+        && (state is .QuoteDouble || state is .QuoteSingle)
+}
+
+/// Returns `n` with an optional trailing LF or CRLF stripped, clamped at `at`.
+priv fn syntax_strip_line_end(bytes: [u8], at: u64, n: u64) -> u64 {
+    let end: u64 = n
+    if end > at && bytes[end - 1u64] == 10u8 { end -= 1u64 }
+    if end > at && bytes[end - 1u64] == 13u8 { end -= 1u64 }
+    end
+}
+
+/// True when a C physical line slice `bytes[at..n]` ends with `\` before an optional LF/CRLF.
+priv fn syntax_c_ends_with_splice(bytes: [u8], at: u64, n: u64) -> bool {
+    let end: u64 = syntax_strip_line_end(bytes, at, n)
+    end > at && bytes[end - 1u64] == 92u8
+}
+
+/// Scans a C `"` or `'` literal honoring ISO C phase-2 splicing: any single trailing `\` before
+/// optional LF/CRLF continues the literal regardless of preceding backslash parity, carrying any
+/// leftover unmatched `\` immediately before the splice in `SYNTAX_FLAG_C_ESC`.
+priv fn syntax_scan_c_quote(mut lexer: Lexer, bytes: [u8], from: u64, n: u64, quote: u8, open_state: State) -> Run {
+    let body_end: u64 = syntax_strip_line_end(bytes, from, n)
+    let spliced: bool = body_end > from && bytes[body_end - 1u64] == 92u8
+    let scan_end: u64 = if spliced { body_end - 1u64 } else { body_end }
+    let escaped: bool = !(lexer.state is .Normal) && from == 0u64 && lexer.has_c_esc()
+    let i: u64 = from
+    if escaped && i < scan_end {
+        escaped = false
+        i += 1u64
+    }
+    while i < scan_end {
+        i = std.bytes.find_byte2(bytes, i, scan_end, 92u8, quote)
+        if i >= scan_end { break }
+        if bytes[i] == 92u8 {
+            if i + 1u64 < scan_end {
+                i += 2u64
+            } else {
+                escaped = true
+                break
+            }
+        } else {
+            lexer.state = .Normal
+            lexer.set_c_esc(false)
+            return Run { end: i + 1u64, tone: .StringLit }
+        }
+    }
+    if spliced {
+        lexer.state = open_state
+        lexer.set_c_esc(escaped)
+    } else {
+        lexer.state = .Normal
+        lexer.set_c_esc(false)
+    }
+    Run { end: n, tone: .StringLit }
+}
+
+/// Scans a C `/*...*/` block comment honoring ISO C phase-2 splicing: any single trailing `\`
+/// before optional LF/CRLF is deleted before matching `*/`, carrying a trailing `*` immediately
+/// before the splice in `SYNTAX_FLAG_C_BLOCK_STAR` (preserved across backslash-only lines and
+/// matched against a leading `/` only when resuming at byte 0 of the next physical line).
+priv fn syntax_scan_c_block(mut lexer: Lexer, bytes: [u8], from: u64, n: u64, start_depth: u64, resuming: bool) -> Run {
+    let body_end: u64 = syntax_strip_line_end(bytes, from, n)
+    let spliced: bool = body_end > from && bytes[body_end - 1u64] == 92u8
+    let scan_end: u64 = if spliced { body_end - 1u64 } else { body_end }
+    let prev_star: bool = resuming && from == 0u64 && lexer.has_c_block_star()
+    let i: u64 = from
+    while i < scan_end {
+        if prev_star {
+            let c: u8 = bytes[i]
+            if c == 47u8 {
+                lexer.state = .Normal
+                lexer.set_c_block_star(false)
+                return Run { end: i + 1u64, tone: .Comment }
+            }
+            prev_star = c == 42u8
+            i += 1u64
+        } else {
+            i = std.bytes.find_byte(bytes, i, scan_end, 42u8)
+            if i >= scan_end { break }
+            prev_star = true
+            i += 1u64
+        }
+    }
+    let depth: u64 = if start_depth == 0u64 { 1u64 } else { start_depth }
+    lexer.state = State.BlockComment { depth: depth }
+    lexer.set_c_block_star(spliced && prev_star)
+    Run { end: n, tone: .Comment }
+}
+
+/// Map a language name or common alias to its lexer language, case-insensitively.
+/// `"generic"` selects the opt-in `Lang.Generic` mode; unknown names return `Lang.Plain`.
+/// Note: `jsonc` and `json5` intentionally alias strict `Lang.Json` (no comment syntax).
+pub fn lang_from_name(name: str) -> Lang {
+    let (lo, hi) = syntax_trim_bounds(name)
+    if lo >= hi { return .Plain }
+    let trimmed = name[lo..hi]
+    match hi - lo {
+        1u64 => { if syntax_word_ci(trimmed, "c") || syntax_word_ci(trimmed, "h") || syntax_word_ci(trimmed, "m") { return .C } },
+        2u64 => { if syntax_word_ci(trimmed, "kt") { return .Kotlin }; if syntax_word_ci(trimmed, "rs") { return .Rust }; if syntax_word_ci(trimmed, "ts") || syntax_word_ci(trimmed, "js") { return .WebScript }; if syntax_word_ci(trimmed, "py") { return .Python }; if syntax_word_ci(trimmed, "sh") { return .Shell }; if syntax_word_ci(trimmed, "cc") || syntax_word_ci(trimmed, "mm") { return .C } },
+        3u64 => { if syntax_word_ci(trimmed, "yml") { return .Config }; if syntax_word_ci(trimmed, "kts") { return .Kotlin }; if syntax_word_ci(trimmed, "tsx") || syntax_word_ci(trimmed, "mts") || syntax_word_ci(trimmed, "cts") || syntax_word_ci(trimmed, "jsx") || syntax_word_ci(trimmed, "mjs") || syntax_word_ci(trimmed, "cjs") { return .WebScript }; if syntax_word_ci(trimmed, "py3") { return .Python }; if syntax_word_ci(trimmed, "zsh") || syntax_word_ci(trimmed, "ksh") { return .Shell }; if syntax_word_ci(trimmed, "cpp") || syntax_word_ci(trimmed, "cxx") || syntax_word_ci(trimmed, "c++") || syntax_word_ci(trimmed, "hpp") || syntax_word_ci(trimmed, "hxx") { return .C }; if syntax_word_ci(trimmed, "sql") { return .Sql } },
+        4u64 => { if syntax_word_ci(trimmed, "yaml") || syntax_word_ci(trimmed, "toml") { return .Config }; if syntax_word_ci(trimmed, "rust") { return .Rust }; if syntax_word_ci(trimmed, "bash") || syntax_word_ci(trimmed, "fish") { return .Shell }; if syntax_word_ci(trimmed, "json") { return .Json }; if syntax_word_ci(trimmed, "objc") { return .C }; if syntax_word_ci(trimmed, "tsql") { return .Sql }; if syntax_word_ci(trimmed, "diff") { return .Diff } },
+        5u64 => { if syntax_word_ci(trimmed, "swift") { return .Swift }; if syntax_word_ci(trimmed, "blood") { return .Blood }; if syntax_word_ci(trimmed, "shell") { return .Shell }; if syntax_word_ci(trimmed, "jsonc") || syntax_word_ci(trimmed, "json5") { return .Json }; if syntax_word_ci(trimmed, "obj-c") { return .C }; if syntax_word_ci(trimmed, "mysql") || syntax_word_ci(trimmed, "plsql") { return .Sql }; if syntax_word_ci(trimmed, "patch") || syntax_word_ci(trimmed, "udiff") { return .Diff } },
+        6u64 => { if syntax_word_ci(trimmed, "kotlin") { return .Kotlin }; if syntax_word_ci(trimmed, "python") { return .Python }; if syntax_word_ci(trimmed, "sqlite") { return .Sql } },
+        7u64 => { if syntax_word_ci(trimmed, "generic") { return .Generic }; if syntax_word_ci(trimmed, "python3") { return .Python }; if syntax_word_ci(trimmed, "console") { return .Shell }; if syntax_word_ci(trimmed, "sqlite3") { return .Sql } },
+        8u64 => { if syntax_word_ci(trimmed, "postgres") { return .Sql } },
+        10u64 => { if syntax_word_ci(trimmed, "typescript") || syntax_word_ci(trimmed, "javascript") { return .WebScript }; if syntax_word_ci(trimmed, "objectivec") { return .C }; if syntax_word_ci(trimmed, "postgresql") { return .Sql } },
+        11u64 => { if syntax_word_ci(trimmed, "objective-c") { return .C } },
+        _ => (),
+    }
+    .Plain
+}
+
+priv fn syntax_shell_replay_range(
+    line: str, start_at: u64, end_at: u64, entry_arith: u32, entry_mode: u8, check_heredoc: bool, init_budget: u64,
+) -> ShellReplay {
+    let full_bytes: [u8] = line
+    let full_n: u64 = line.len()
+    let stop: u64 = if end_at > full_n { full_n } else { end_at }
+    let init_state: State = if entry_mode == SH_ENTRY_DQ {
+        .QuoteDouble
+    } else if entry_mode == SH_ENTRY_SQ {
+        .QuoteSingle
+    } else if entry_mode == SH_ENTRY_ANSIC {
+        .QuoteAnsiC
+    } else {
+        .Normal
+    }
+    let init_flags: u8 = if entry_mode == SH_ENTRY_CONT { SYNTAX_FLAG_SHELL_CONT_WORD } else { 0u8 }
+    let tmp: Lexer = Lexer {
+        language: .Shell,
+        flags: init_flags,
+        state: init_state,
+        ws: WsPacked { masks: 0u32, packed: entry_arith & SYNTAX_SHELL_ARITH_MAX },
+    }
+    let straddle_end: u64 = 0u64
+    let straddle_tone: Tone = .Plain
+    let budget: u64 = init_budget
+    let pos: u64 = if start_at > stop { stop } else { start_at }
+    while pos < stop {
+        let run: Run = syntax_next_ctx(mut tmp, full_bytes, line, pos, full_n, mut budget)
+        let clamped: u64 = if run.end > full_n { full_n } else { run.end }
+        let next_pos: u64 = if clamped <= pos {
+            syntax_align(full_bytes, pos + 1u64, full_n)
+        } else {
+            clamped
+        }
+        if next_pos > stop {
+            straddle_end = next_pos
+            straddle_tone = run.tone
+        }
+        pos = next_pos
+    }
+    if !check_heredoc { tmp.clear_shell_heredoc() }
+    ShellReplay { lexer: tmp, straddle_end, straddle_tone }
+}
+
+/// Applies `syntax_shell_replay_prefix(line, at, ...)` onto `lexer` from its snapshotted line-entry
+/// mode and arithmetic depth, preserving an active `State.HeredocPending` when replay stays in
+/// `.Normal`, transferring EOL continuation flags when a straddling token reaches `n`, and
+/// retaining `SYNTAX_FLAG_SHELL_NO_CMT` while `end_pos < n` immediately follows a closing `)`
+/// so subsequent suffix edits at `end_pos` (e.g. ` ` -> `#` or EOL `\`) preserve it until consumed.
+/// Returns the straddling `Run` (`end > at`) when replay crossed `at`, or `Run { end: 0, tone: .Plain }`.
+priv fn syntax_apply_shell_replay(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64) -> Run {
+    let entry_mode: u8 = lexer.shell_entry_mode()
+    let entry_arith: u32 = lexer.shell_entry_arith()
+    let was_hd_pending: bool = lexer.state is State.HeredocPending { .. }
+    let had_hd_delim_cont: bool = lexer.has_shell_hd_delim_cont()
+    let replay: ShellReplay = syntax_shell_replay_prefix(line, at, entry_arith, entry_mode, true)
+    let tmp: Lexer = replay.lexer
+    let straddle_end: u64 = if replay.straddle_end > at { replay.straddle_end } else { 0u64 }
+    let straddle_tone: Tone = if straddle_end > 0u64 { replay.straddle_tone } else { .Plain }
+    let next_flags: u8 = lexer.flags & SYNTAX_FLAG_SHELL_ENTRY_MASK
+    let next_hd_at: u32 = 0u32
+    let next_hd_tag: u16 = 0u16
+    if was_hd_pending && (tmp.state is .Normal) {
+        if had_hd_delim_cont { next_flags = next_flags | SYNTAX_FLAG_SHELL_HD_DELIM_CONT }
+    } else {
+        lexer.state = tmp.state
+        if !was_hd_pending && tmp.has_shell_heredoc() {
+            next_flags = next_flags | SYNTAX_FLAG_SHELL_HEREDOC
+            next_hd_at = tmp.ws.masks
+            next_hd_tag = tmp.tpl_block
+        }
+    }
+    if straddle_end == n {
+        next_flags = next_flags | (tmp.flags & (SYNTAX_FLAG_SHELL_CONT_WORD | SYNTAX_FLAG_SHELL_EOL_CONT))
+    }
+    let end_pos: u64 = if straddle_end > 0u64 { straddle_end } else { at }
+    let can_no_cmt: bool = (lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. })
+    if can_no_cmt
+        && tmp.has_shell_no_cmt()
+        && end_pos > 0u64
+        && end_pos < n
+        && bytes[end_pos - 1u64] == 41u8 {
+        next_flags = next_flags | SYNTAX_FLAG_SHELL_NO_CMT
+    }
+    lexer.flags = next_flags
+    let ws0: WsPacked = lexer.ws
+    ws0.masks = next_hd_at
+    lexer.ws = ws0
+    lexer.tpl_block = next_hd_tag
+    lexer.set_shell_arith(tmp.shell_arith())
+    Run { end: straddle_end, tone: straddle_tone }
+}
+
+/// Bounded forward check (for non-contiguous `next` calls) returning true when the `)` at
+/// `close_at` closes an outermost `$(...)` / `$((...))` command substitution in `line[0..=close_at]`.
+/// Replays the complete prefix through `syntax_next_ctx` whenever `close_at + 1 <= SYNTAX_REGEX_NEXT_CAP`
+/// so quotes, ANSI-C `$'...'` escapes, comments, and `case` patterns share the forward scanner.
+priv fn syntax_shell_is_cmdsub_close(line: str, close_at: u64) -> bool {
+    if close_at == 0u64 || close_at >= line.len() { return false }
+    let end_at: u64 = close_at + 1u64
+    if end_at > SYNTAX_REGEX_NEXT_CAP { return false }
+    let replay: ShellReplay = syntax_shell_replay_prefix(line, end_at, 0u32, SH_ENTRY_NORMAL, false)
+    replay.straddle_end == 0u64 && (replay.lexer.state is .Normal) && replay.lexer.has_shell_no_cmt()
+}
+
+/// Replays `line[0..at]` forward with `WsCtx` (using `syntax_next_ctx` so it never recurses into
+/// `syntax_ws_regex_probe_jsx`), matching `lex_line` at token boundaries for regex literals,
+/// strings, templates, comments, spread `...`, and statement-vs-object braces.
+priv fn syntax_ws_replay_prefix(line: str, at: u64, full_bytes: [u8], full_n: u64, jsx: bool) -> WsRegexProbe {
+    let prefix: view str = line[0u64..at]
+    let pbytes: [u8] = prefix
+    let tmp: Lexer = Lexer {
+        language: .WebScript,
+        flags: if jsx { SYNTAX_FLAG_JSX } else { 0u8 },
+        state: .Normal,
+    }
+    let re_budget: u64 = at
+    let pos: u64 = 0u64
+    let last_tone: Tone = .Plain
+    let last_start: u64 = 0u64
+    while pos < at {
+        let run: Run = syntax_next_ctx(mut tmp, pbytes, prefix, pos, at, mut re_budget)
+        let end: u64 = if run.end > at {
+            at
+        } else if run.end <= pos {
+            syntax_align(pbytes, pos + 1u64, at)
+        } else {
+            run.end
+        }
+        syntax_advance_ws(mut tmp, pbytes, prefix, pos, end, run.tone)
+        last_tone = run.tone
+        last_start = pos
+        pos = end
+    }
+    if tmp.state is .Normal {
+        if (last_tone is .Comment) && at - last_start >= 2u64
+            && pbytes[last_start] == 47u8 && pbytes[last_start + 1u64] == 47u8 {
+            return .Unknown
+        }
+        return if tmp.load_ws().allows_regex(full_bytes, at, full_n, jsx) { .Allow } else { .Disallow }
+    }
+    if tmp.state is State.Template { depth, braces, in_block, quote, ws_prev, .. } {
+        if !in_block && quote == 0u8 && depth >= 1u8 && depth <= SYNTAX_TEMPLATE_MAX_DEPTH
+            && braces[(depth - 1u8).to_u64()] > 0u16 {
+            let (p, _angle) = syntax_tpl_unpack_ws_prev(ws_prev)
+            if syntax_ws_prev_allows_regex(p) && (!jsx || !syntax_ws_is_jsx_close(full_bytes, at, full_n)) {
+                return .Allow
+            }
+            return .Disallow
+        }
+        return .Unknown
+    }
+    .Unknown
+}
+
+priv fn syntax_tpl_pack_outer_decl(ws: WsCtx) -> u8 {
+    let cs_raw: u32 = ws.case_state()
+    let cd: u32 = ws.case_depth()
+    let has_case: bool = cs_raw > 0u32 && cs_raw <= 7u32 && cd > 0u32 && cd < SYNTAX_WS_ANCHOR_MAX
+    let cs: u32 = if has_case { cs_raw } else { 0u32 }
+    if (ws.prev() is .Decl) || (ws.prev() is .DeclType) {
+        let angle: u32 = ws.angle_depth() & SYNTAX_WS_ANGLE_MAX
+        // 99..=126: .Decl with angle_depth 0..=1 and live case_state == 1, case_depth 1..=14.
+        if has_case && cs == 1u32 && angle <= 1u32 {
+            return (99u32 + angle * 14u32 + (cd - 1u32)).to_u8()
+        }
+        return (0x80u32 | angle).to_u8()
+    }
+    // 0: no case anchor; 1..=98: case_state 1..=7 × case_depth 1..=14.
+    if has_case {
+        return (1u32 + (cs - 1u32) * 14u32 + (cd - 1u32)).to_u8()
+    }
+    0u8
+}
+
+/// Compacts a normalized outer `WsCtx` (`prev` in `{.Disallow, .Decl, .Stmt}`; `.Disallow` has
+/// `aux` strictly `0` or `SYNTAX_WS_AUX_LINE_START`) into `WsPacked.packed` when `ext != 0` and a
+/// tagged `State.Template` needs `Lexer.next_at[7..18]` for `for_bits` (`hi_used >= 8`), using the
+/// five unused `WsPrev` tags (`1, 3, 4, 5, 7`; canonical tags are `0` `.Stmt`, `2` `.Disallow`,
+/// `6` `.Decl`):
+/// - tag `3` (`.Disallow`, `b < 32`): `p:11 @ 3`, `b:5 @ 14`, `ext:12 @ 19`, `ls:1 @ 31`
+/// - tag `7` (`.Disallow`, `p < 32`): `p:5 @ 3`, `b:11 @ 8`, `ext:12 @ 19`, `ls:1 @ 31`
+/// - tag `5` (`.Disallow`, `p < 256 && b < 256`): `p:8 @ 3`, `b:8 @ 11`, `ext:12 @ 19`, `ls:1 @ 31`
+/// - tag `4` (`.Decl`, `p < 32 && b < 32`): `p:5 @ 3`, `b:5 @ 8`, `ext:12 @ 13`, `ang:7 @ 25`
+/// - tag `1` (`.Decl`, `p < 128 && b < 128 && ang < 8`): `p:7 @ 3`, `b:7 @ 10`, `ext:12 @ 17`, `ang:3 @ 29`
+/// Outside these ranges (only reachable when `hi_used >= 8`),
+/// returns `ws.packed` unchanged so `p`, `b`, and `ang` stay uncorrupted and only `ext` is dropped.
+priv fn syntax_tpl_pack_outer_ws(ws: WsCtx) -> u32 {
+    let ext: u32 = syntax_ws_pack_ext12(ws.ext)
+    if ext == 0u32 { return ws.packed }
+    let p: u32 = ws.paren_depth()
+    let b: u32 = ws.brace_depth()
+    if ws.prev() is .Disallow {
+        let ls: u32 = if ws.at_line_start() { 1u32 } else { 0u32 }
+        if b < 32u32 {
+            return 3u32 | (p << 3u32) | (b << 14u32) | (ext << 19u32) | (ls << 31u32)
+        }
+        if p < 32u32 {
+            return 7u32 | (p << 3u32) | (b << 8u32) | (ext << 19u32) | (ls << 31u32)
+        }
+        if p < 256u32 && b < 256u32 {
+            return 5u32 | (p << 3u32) | (b << 11u32) | (ext << 19u32) | (ls << 31u32)
+        }
+        return ws.packed
+    }
+    if ws.prev() is .Decl {
+        let ang: u32 = ws.angle_depth() & SYNTAX_WS_ANGLE_MAX
+        if p < 32u32 && b < 32u32 {
+            return 4u32 | (p << 3u32) | (b << 8u32) | (ext << 13u32) | (ang << 25u32)
+        }
+        if p < 128u32 && b < 128u32 && ang < 8u32 {
+            return 1u32 | (p << 3u32) | (b << 10u32) | (ext << 17u32) | (ang << 29u32)
+        }
+        return ws.packed
+    }
+    ws.packed
+}
+
+/// Decodes a compact `WsPacked.packed` word written by `syntax_tpl_pack_outer_ws` back into
+/// canonical `(packed, ext)`. Canonical tags (`0` `.Stmt`, `2` `.Disallow`, `6` `.Decl`) return
+/// `(packed, 0u32)` unchanged.
+priv fn syntax_tpl_unpack_outer_ws(packed: u32) -> (u32, u32) {
+    let tag: u32 = packed & 7u32
+    if tag == 3u32 || tag == 7u32 || tag == 5u32 {
+        let p: u32 = 0u32
+        let b: u32 = 0u32
+        if tag == 3u32 {
+            p = (packed >> 3u32) & SYNTAX_WS_DEPTH_MAX
+            b = (packed >> 14u32) & 0x1Fu32
+        } else if tag == 7u32 {
+            p = (packed >> 3u32) & 0x1Fu32
+            b = (packed >> 8u32) & SYNTAX_WS_DEPTH_MAX
+        } else {
+            p = (packed >> 3u32) & 0xFFu32
+            b = (packed >> 11u32) & 0xFFu32
+        }
+        let ext: u32 = (packed >> 19u32) & SYNTAX_WS_EXT12_MASK
+        let aux: u32 = if (packed >> 31u32) != 0u32 { SYNTAX_WS_AUX_LINE_START } else { 0u32 }
+        return (syntax_ws_prev_tag(WsPrev.Disallow) | (p << 3u32) | (b << 14u32) | (aux << 25u32), ext)
+    }
+    if tag == 4u32 {
+        let p: u32 = (packed >> 3u32) & 0x1Fu32
+        let b: u32 = (packed >> 8u32) & 0x1Fu32
+        let ext: u32 = (packed >> 13u32) & SYNTAX_WS_EXT12_MASK
+        let ang: u32 = (packed >> 25u32) & SYNTAX_WS_ANGLE_MAX
+        return (syntax_ws_prev_tag(WsPrev.Decl) | (p << 3u32) | (b << 14u32) | (ang << 25u32), ext)
+    }
+    if tag == 1u32 {
+        let p: u32 = (packed >> 3u32) & 0x7Fu32
+        let b: u32 = (packed >> 10u32) & 0x7Fu32
+        let ext: u32 = (packed >> 17u32) & SYNTAX_WS_EXT12_MASK
+        let ang: u32 = (packed >> 29u32) & 7u32
+        return (syntax_ws_prev_tag(WsPrev.Decl) | (p << 3u32) | (b << 14u32) | (ang << 25u32), ext)
+    }
+    (packed, 0u32)
+}
+
+priv fn syntax_tpl_active_slot(depth: u8, braces: [u16; 8]) -> u8 {
+    let top: u8 = depth - 1u8
+    if braces[top.to_u64()] == 0u16 && top > 0u8 && braces[(top - 1u8).to_u64()] > 0u16 {
+        return top - 1u8
+    }
+    top
+}
+
+priv fn WsCtx.prev(ctx: WsCtx) -> WsPrev {
+    syntax_ws_prev_from_tag(ctx.packed & 7u32)
+}
+
+priv fn WsCtx.set_prev(mut ctx: WsCtx, prev: WsPrev) {
+    let base: u32 = if (prev is .Decl) && (ctx.prev() is .Decl) {
+        ctx.packed
+    } else {
+        // Clear bits 25..31 (angle_depth / aux_tag) while preserving depths and ext.
+        ctx.packed & 0x01FF_FFFFu32
+    }
+    ctx.packed = (base & 0xFFFF_FFF8u32) | syntax_ws_prev_tag(prev)
+}
+
+priv fn syntax_ws_pack_ext12(ext: u32) -> u32 {
+    let s0: u32 = ext & SYNTAX_WS_CASE_MASK
+    let s1: u32 = (ext >> 8u32) & SYNTAX_WS_CASE_MASK
+    let o1: u32 = if ((s1 >> SYNTAX_WS_CASE_STATE_SHIFT) & 0xFu32) == 1u32 { s1 & 0xFu32 } else { 0u32 }
+    s0 | (o1 << 8u32)
+}
+
+priv fn syntax_ws_unpack_ext12(e12: u32) -> u32 {
+    let s0: u32 = e12 & SYNTAX_WS_CASE_MASK
+    let d0: u32 = s0 & 0xFu32
+    let st0: u32 = (s0 >> SYNTAX_WS_CASE_STATE_SHIFT) & 0xFu32
+    if st0 == 0u32 || st0 > SYNTAX_WS_CASE_STATE_MAX || d0 == 0u32 || d0 >= SYNTAX_WS_ANCHOR_MAX {
+        return 0u32
+    }
+    let o1: u32 = (e12 >> 8u32) & 0xFu32
+    if o1 > 0u32 && o1 < d0 {
+        s0 | ((o1 | (1u32 << SYNTAX_WS_CASE_STATE_SHIFT)) << 8u32)
+    } else {
+        s0
+    }
+}
+
+priv fn WsCtx.case_depth(ctx: WsCtx) -> u32 {
+    (ctx.ext >> SYNTAX_WS_CASE_DEPTH_SHIFT) & 0xFu32
+}
+
+priv fn WsCtx.case_state(ctx: WsCtx) -> u32 {
+    (ctx.ext >> SYNTAX_WS_CASE_STATE_SHIFT) & 0xFu32
+}
+
+priv fn WsCtx.pop_case(mut ctx: WsCtx) {
+    ctx.ext = ctx.ext >> 8u32
+}
+
+priv fn WsCtx.push_case(mut ctx: WsCtx, d: u32) {
+    if d == 0u32 || d >= SYNTAX_WS_ANCHOR_MAX { return }
+    while ctx.case_state() > 0u32 && ctx.case_depth() >= d {
+        ctx.ext = ctx.ext >> 8u32
+    }
+    let entry: u32 = d | (1u32 << SYNTAX_WS_CASE_STATE_SHIFT)
+    ctx.ext = ((ctx.ext & 0x00FF_FFFFu32) << 8u32) | entry
+}
+
+priv fn WsCtx.set_case_single(mut ctx: WsCtx, st: u32, d: u32) {
+    if st > 0u32 && st <= SYNTAX_WS_CASE_STATE_MAX && d > 0u32 && d < SYNTAX_WS_ANCHOR_MAX {
+        ctx.ext = d | (st << SYNTAX_WS_CASE_STATE_SHIFT)
+    } else {
+        ctx.ext = 0u32
+    }
+}
+
+priv fn WsCtx.set_case_top_state(mut ctx: WsCtx, st: u32) {
+    if ctx.case_state() == 0u32 { return }
+    if st == 0u32 || st > SYNTAX_WS_CASE_STATE_MAX {
+        ctx.pop_case()
+    } else {
+        ctx.ext = (ctx.ext & 0xFFFF_FF0Fu32) | (st << SYNTAX_WS_CASE_STATE_SHIFT)
+    }
+}
+
+priv fn WsCtx.at_case_top(ctx: WsCtx) -> bool {
+    ctx.case_state() > 0u32
+        && (ctx.paren_depth() + ctx.brace_depth()) == ctx.case_depth()
+        && !ctx.in_obj_brace()
+}
+
+priv fn WsCtx.paren_depth(ctx: WsCtx) -> u32 {
+    (ctx.packed >> 3u32) & SYNTAX_WS_DEPTH_MAX
+}
+
+priv fn WsCtx.set_paren_depth(mut ctx: WsCtx, depth: u32) {
+    let clamped: u32 = if depth > SYNTAX_WS_DEPTH_MAX { SYNTAX_WS_DEPTH_MAX } else { depth }
+    ctx.packed = (ctx.packed & 0xFFFF_C007u32) | (clamped << 3u32)
+}
+
+priv fn WsCtx.brace_depth(ctx: WsCtx) -> u32 {
+    (ctx.packed >> 14u32) & SYNTAX_WS_DEPTH_MAX
+}
+
+priv fn WsCtx.set_brace_depth(mut ctx: WsCtx, depth: u32) {
+    let clamped: u32 = if depth > SYNTAX_WS_DEPTH_MAX { SYNTAX_WS_DEPTH_MAX } else { depth }
+    ctx.packed = (ctx.packed & 0xFE00_3FFFu32) | (clamped << 14u32)
+}
+
+priv fn WsCtx.angle_depth(ctx: WsCtx) -> u32 {
+    if ctx.prev() is .Decl { (ctx.packed >> 25u32) & SYNTAX_WS_ANGLE_MAX } else { 0u32 }
+}
+
+priv fn WsCtx.set_angle_depth(mut ctx: WsCtx, depth: u32) {
+    let clamped: u32 = if depth > SYNTAX_WS_ANGLE_MAX { SYNTAX_WS_ANGLE_MAX } else { depth }
+    ctx.packed = (ctx.packed & 0x01FF_FFFFu32) | (clamped << 25u32)
+}
+
+priv fn WsCtx.aux(ctx: WsCtx) -> u32 {
+    if ctx.prev() is .Decl { 0u32 } else { (ctx.packed >> 25u32) & SYNTAX_WS_AUX_TAG_MASK }
+}
+
+priv fn WsCtx.set_aux(mut ctx: WsCtx, tag: u32) {
+    if !(ctx.prev() is .Decl) {
+        ctx.packed = (ctx.packed & 0x01FF_FFFFu32) | ((tag & SYNTAX_WS_AUX_TAG_MASK) << 25u32)
+    }
+}
+
+priv fn WsCtx.tpl_aux_word(ctx: WsCtx) -> u16 {
+    if ctx.prev() is .Decl {
+        return (ctx.angle_depth() & SYNTAX_WS_ANGLE_MAX).to_u16()
+    }
+    let cs_raw: u32 = ctx.case_state()
+    let cs: u32 = if cs_raw > 0u32 && cs_raw <= 3u32 { cs_raw } else { 0u32 }
+    let cur_d: u32 = ctx.paren_depth() + ctx.brace_depth()
+    let cd: u32 = if cs > 0u32 && ctx.paren_depth() < SYNTAX_WS_DEPTH_MAX && ctx.brace_depth() < SYNTAX_WS_DEPTH_MAX {
+        let cdepth: u32 = ctx.case_depth()
+        if cur_d >= cdepth && cur_d - cdepth < 5u32 { cur_d - cdepth } else { 5u32 }
+    } else {
+        0u32
+    }
+    let raw_aux: u32 = ctx.aux()
+    let atag: u32 = if ctx.after_var_decl() {
+        SYNTAX_WS_AUX_VAR_DECL
+    } else if raw_aux <= SYNTAX_WS_AUX_FOR_KW {
+        raw_aux
+    } else {
+        0u32
+    }
+    (atag | (cs << 3u32) | (cd << 6u32)).to_u16()
+}
+
+priv fn WsCtx.restore_tpl_aux(mut ctx: WsCtx, word: u32) {
+    if ctx.prev() is .Decl {
+        ctx.set_angle_depth(word & SYNTAX_WS_ANGLE_MAX)
+        return
+    }
+    ctx.set_aux(word & 7u32)
+    let cur_d: u32 = ctx.paren_depth() + ctx.brace_depth()
+    let ok_d: bool = ctx.paren_depth() < SYNTAX_WS_DEPTH_MAX && ctx.brace_depth() < SYNTAX_WS_DEPTH_MAX
+    let cs: u32 = (word >> 3u32) & 7u32
+    let cd: u32 = (word >> 6u32) & 7u32
+    if ok_d && cs > 0u32 && cd < 5u32 && cur_d > cd && cur_d - cd < SYNTAX_WS_ANCHOR_MAX {
+        ctx.set_case_single(cs, cur_d - cd)
+    }
+}
+
+priv fn WsCtx.in_obj_brace(ctx: WsCtx) -> bool {
+    let bd: u32 = ctx.brace_depth()
+    bd > 0u32 && bd <= SYNTAX_WS_MASK_BITS && !ctx.get_block_bit(bd - 1u32)
+}
+
+priv fn WsCtx.aux_tag(ctx: WsCtx) -> u32 {
+    ctx.aux() & SYNTAX_WS_AUX_TAG_MASK
+}
+
+priv fn WsCtx.after_asi_kw(ctx: WsCtx) -> bool {
+    ((ctx.prev() is .Allow) || (ctx.prev() is .Disallow))
+        && ctx.aux_tag() == SYNTAX_WS_AUX_ASI_KW
+}
+
+priv fn WsCtx.after_for_kw(ctx: WsCtx) -> bool {
+    (ctx.prev() is .CtrlKw) && ctx.aux_tag() == SYNTAX_WS_AUX_FOR_KW
+}
+
+priv fn WsCtx.is_pend_decl(ctx: WsCtx) -> bool {
+    if !(ctx.prev() is .Disallow) { return false }
+    let t: u32 = ctx.aux_tag()
+    t >= SYNTAX_WS_AUX_PEND_FN && t <= SYNTAX_WS_AUX_PEND_CLASS
+}
+
+priv fn WsCtx.finalize_pending_decl(mut ctx: WsCtx) {
+    if ctx.prev() is .Disallow {
+        let t: u32 = ctx.aux_tag()
+        if t == SYNTAX_WS_AUX_ASYNC || t == SYNTAX_WS_AUX_ABSTRACT
+            || t == SYNTAX_WS_AUX_DECLARE || t == SYNTAX_WS_AUX_PEND_TS_DECL {
+            ctx.set_aux(0u32)
+        } else if t >= SYNTAX_WS_AUX_PEND_FN && t <= SYNTAX_WS_AUX_PEND_CLASS {
+            ctx.set_prev(.Decl)
+        }
+    }
+}
+
+priv fn WsCtx.mark_line_start(mut ctx: WsCtx) {
+    if ctx.after_asi_kw() {
+        ctx.set_prev(.Stmt)
+    } else if ctx.after_var_decl() {
+        ctx.set_aux(SYNTAX_WS_AUX_VAR_DECL_LS)
+    } else if (ctx.prev() is .Disallow)
+        && (ctx.aux_tag() == SYNTAX_WS_AUX_PEND_TS_MOD_BODY || ctx.aux_tag() == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS) {
+        ctx.set_aux(SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS)
+    } else if (ctx.prev() is .Disallow) && !ctx.is_pend_decl() {
+        ctx.set_aux(SYNTAX_WS_AUX_LINE_START)
+    }
+}
+
+priv fn WsCtx.clear_line_start(mut ctx: WsCtx) {
+    ctx.finalize_pending_decl()
+    if ctx.prev() is .Disallow {
+        let t: u32 = ctx.aux_tag()
+        if t == SYNTAX_WS_AUX_LINE_START {
+            ctx.set_aux(0u32)
+        } else if t == SYNTAX_WS_AUX_VAR_DECL_LS {
+            ctx.set_aux(SYNTAX_WS_AUX_VAR_DECL)
+        } else if t == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS {
+            ctx.set_aux(SYNTAX_WS_AUX_PEND_TS_MOD_BODY)
+        }
+    }
+}
+
+/// TypeScript contextual keywords tokenized as `Tone.Keyword` that are valid `interface`,
+/// `namespace`, or `module` names (excluding JS reserved words and infix/expression operators
+/// such as `in`, `instanceof`, `of`, `as`, `satisfies`, `extends`, `implements`, and `is`).
+priv fn syntax_ws_is_ts_decl_name_kw(w: str) -> bool {
+    w == "from" || w == "get" || w == "set" || w == "type" || w == "async" || w == "declare"
+        || w == "abstract" || w == "namespace" || w == "module" || w == "interface"
+        || w == "keyof" || w == "infer" || w == "asserts" || w == "override" || w == "readonly"
+        || w == "let" || w == "static" || w == "public" || w == "private" || w == "protected"
+        || w == "package" || w == "string" || w == "number" || w == "boolean" || w == "any"
+        || w == "unknown" || w == "never" || w == "object" || w == "bigint" || w == "symbol"
+}
+
+priv fn WsCtx.after_ctrl_paren(ctx: WsCtx) -> bool {
+    (ctx.prev() is .Stmt) && ctx.aux_tag() == SYNTAX_WS_AUX_CTRL_PAREN
+}
+
+priv fn WsCtx.at_line_start(ctx: WsCtx) -> bool {
+    if !(ctx.prev() is .Disallow) { return false }
+    let t: u32 = ctx.aux_tag()
+    t == SYNTAX_WS_AUX_LINE_START || t == SYNTAX_WS_AUX_VAR_DECL_LS || t == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS
+}
+
+priv fn WsCtx.after_var_decl(ctx: WsCtx) -> bool {
+    if !(ctx.prev() is .Disallow) { return false }
+    let t: u32 = ctx.aux_tag()
+    t == SYNTAX_WS_AUX_VAR_DECL || t == SYNTAX_WS_AUX_VAR_DECL_LS
+}
+
+priv fn WsCtx.ctrl_mask(ctx: WsCtx) -> u32 {
+    ctx.masks & SYNTAX_WS_MASK_MAX
+}
+
+priv fn WsCtx.block_mask(ctx: WsCtx) -> u32 {
+    (ctx.masks >> SYNTAX_WS_MASK_BITS) & SYNTAX_WS_MASK_MAX
+}
+
+priv fn WsCtx.for_state(ctx: WsCtx) -> u32 {
+    (ctx.masks >> 24u32) & 0xFFu32
+}
+
+priv fn WsCtx.set_for_state(mut ctx: WsCtx, state: u32) {
+    ctx.masks = (ctx.masks & 0x00FF_FFFFu32) | ((state & 0xFFu32) << 24u32)
+}
+
+priv fn WsCtx.set_for_bit(mut ctx: WsCtx, depth: u32, on: bool, for_hi: u32, cap: u32) -> u32 {
+    if depth >= cap { return for_hi }
+    if depth < SYNTAX_WS_FOR_BITS {
+        let bit: u32 = 1u32 << (depth + 24u32)
+        ctx.masks = if on { ctx.masks | bit } else { ctx.masks & (0xFFFF_FFFFu32 ^ bit) }
+        return for_hi
+    }
+    let bit: u32 = 1u32 << (depth - SYNTAX_WS_FOR_BITS)
+    if on { for_hi | bit } else { for_hi & (0xFFFF_FFFFu32 ^ bit) }
+}
+
+priv fn WsCtx.get_for_bit(ctx: WsCtx, depth: u32, for_hi: u32, cap: u32) -> bool {
+    if depth >= cap { return false }
+    if depth < SYNTAX_WS_FOR_BITS {
+        (ctx.masks & (1u32 << (depth + 24u32))) != 0u32
+    } else {
+        (for_hi & (1u32 << (depth - SYNTAX_WS_FOR_BITS))) != 0u32
+    }
+}
+
+priv fn WsCtx.in_for_header(ctx: WsCtx, for_hi: u32, cap: u32) -> bool {
+    let pd: u32 = ctx.paren_depth()
+    let bd: u32 = ctx.brace_depth()
+    pd > 0u32 && pd < SYNTAX_WS_DEPTH_MAX && bd < SYNTAX_WS_DEPTH_MAX
+        && ctx.get_for_bit(pd + bd - 1u32, for_hi, cap)
+}
+
+priv fn WsCtx.clear_top_for_bit(mut ctx: WsCtx, for_hi: u32, cap: u32) -> u32 {
+    let pd: u32 = ctx.paren_depth()
+    let bd: u32 = ctx.brace_depth()
+    if pd > 0u32 && pd < SYNTAX_WS_DEPTH_MAX && bd < SYNTAX_WS_DEPTH_MAX {
+        return ctx.set_for_bit(pd + bd - 1u32, false, for_hi, cap)
+    }
+    for_hi
+}
+
+priv fn WsCtx.set_ctrl_bit(mut ctx: WsCtx, depth: u32, on: bool) {
+    if depth < SYNTAX_WS_MASK_BITS {
+        let bit: u32 = 1u32 << depth
+        ctx.masks = if on { ctx.masks | bit } else { ctx.masks & (0xFFFF_FFFFu32 ^ bit) }
+    }
+}
+
+priv fn WsCtx.get_ctrl_bit(ctx: WsCtx, depth: u32) -> bool {
+    depth < SYNTAX_WS_MASK_BITS && (ctx.masks & (1u32 << depth)) != 0u32
+}
+
+priv fn WsCtx.set_block_bit(mut ctx: WsCtx, depth: u32, on: bool) {
+    if depth < SYNTAX_WS_MASK_BITS {
+        let bit: u32 = 1u32 << (depth + SYNTAX_WS_MASK_BITS)
+        ctx.masks = if on { ctx.masks | bit } else { ctx.masks & (0xFFFF_FFFFu32 ^ bit) }
+    }
+}
+
+priv fn WsCtx.get_block_bit(ctx: WsCtx, depth: u32) -> bool {
+    depth < SYNTAX_WS_MASK_BITS && (ctx.masks & (1u32 << (depth + SYNTAX_WS_MASK_BITS))) != 0u32
+}
+
+priv fn syntax_ws_is_line_term(bytes: [u8], i: u64, n: u64) -> bool {
+    let c: u8 = bytes[i]
+    if c == 10u8 || c == 13u8 { return true }
+    c == 0xE2u8 && i + 2u64 < n && bytes[i + 1u64] == 0x80u8
+        && (bytes[i + 2u64] == 0xA8u8 || bytes[i + 2u64] == 0xA9u8)
+}
+
+priv fn syntax_ws_line_comment_end(bytes: [u8], from: u64, n: u64) -> u64 {
+    let j: u64 = from
+    while j < n {
+        j = std.bytes.find_byte3(bytes, j, n, 10u8, 13u8, 0xE2u8)
+        if j >= n || syntax_ws_is_line_term(bytes, j, n) { break }
+        j += 1u64
+    }
+    j
+}
+
+priv fn WsCtx.allows_regex(ctx: WsCtx, bytes: [u8], at: u64, n: u64, jsx: bool) -> bool {
+    let ok: bool = syntax_ws_prev_allows_regex(ctx.prev())
+        || ((ctx.prev() is .Disallow) && ctx.aux_tag() == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS)
+    ok && (!jsx || !syntax_ws_is_jsx_close(bytes, at, n))
+}
+
+priv fn WsCtx.advance(mut ctx: WsCtx, bytes: [u8], line: str, start: u64, end: u64, tone: Tone) {
+    let _ = ctx.advance_with_for(bytes, line, start, end, tone, 0u32, SYNTAX_WS_FOR_BITS)
+}
+
+priv fn WsCtx.advance_with_for(
+    mut ctx: WsCtx, bytes: [u8], line: str, start: u64, end: u64, tone: Tone, for_hi: u32, cap: u32,
+) -> u32 {
+    let hi: u32 = for_hi
+    if start >= end { return hi }
+    if (tone is .Space) || (tone is .Comment) {
+        if (ctx.prev() is .Disallow) || ctx.after_asi_kw() {
+            let is_line_cmt: bool = (tone is .Comment) && end - start >= 2u64
+                && bytes[start] == 47u8 && bytes[start + 1u64] == 47u8
+            if is_line_cmt {
+                ctx.finalize_pending_decl()
+                return hi
+            }
+            if ctx.is_pend_decl() { return hi }
+            let si: u64 = if (tone is .Comment) && end - start >= 2u64
+                && bytes[start] == 47u8 && bytes[start + 1u64] == 42u8 {
+                start + 2u64
+            } else {
+                start
+            }
+            if syntax_ws_line_comment_end(bytes, si, end) < end {
+                ctx.mark_line_start()
+            }
+        }
+        return hi
+    }
+    let cur: WsPrev = ctx.prev()
+    if cur is .Disallow {
+        let pend: u32 = ctx.aux_tag()
+        if pend == SYNTAX_WS_AUX_ASYNC {
+            if (tone is .Keyword) && line[start..end] == "function" {
+                ctx.set_prev(.Stmt)
+            } else {
+                ctx.set_aux(0u32)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_ABSTRACT {
+            if (tone is .Keyword) && line[start..end] == "class" {
+                ctx.set_prev(.Stmt)
+            } else {
+                ctx.set_aux(0u32)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_DECLARE {
+            let dw: str = line[start..end]
+            let is_decl_kw: bool = (tone is .Keyword)
+                && (dw == "class" || dw == "abstract" || dw == "enum"
+                    || dw == "interface" || dw == "namespace" || dw == "module" || dw == "const")
+            if is_decl_kw {
+                ctx.set_prev(.Stmt)
+            } else if (tone is .Variable) && dw == "global" {
+                ctx.set_prev(.Decl)
+            } else {
+                ctx.set_aux(0u32)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_PEND_TS_DECL {
+            let is_quoted: bool = (tone is .StringLit) && (bytes[start] == 34u8 || bytes[start] == 39u8)
+            let is_ctx_kw: bool = (tone is .Keyword) && syntax_ws_is_ts_decl_name_kw(line[start..end])
+            if (tone is .Variable) || (tone is .Type) || (tone is .Constant) || is_ctx_kw {
+                ctx.set_prev(.Decl)
+            } else if is_quoted {
+                ctx.set_aux(SYNTAX_WS_AUX_PEND_TS_MOD_BODY)
+                return hi
+            } else {
+                ctx.set_aux(0u32)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_PEND_TS_MOD_BODY || pend == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS {
+            if (tone is .Punctuation) && bytes[start] == 123u8 {
+                ctx.set_prev(.Decl)
+            } else {
+                ctx.set_aux(if pend == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS {
+                    SYNTAX_WS_AUX_LINE_START
+                } else {
+                    0u32
+                })
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_PEND_FN {
+            if bytes[start] == 42u8 && end - start == 1u64 {
+                ctx.set_aux(SYNTAX_WS_AUX_PEND_FN_STAR)
+                return hi
+            }
+            let is_anon: bool = bytes[start] == 40u8 || bytes[start] == 60u8
+                || (bytes[start] == 42u8 && end - start >= 2u64 && bytes[start + 1u64] == 60u8)
+            if is_anon {
+                ctx.set_prev(.Disallow)
+            } else {
+                ctx.set_prev(.Decl)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_PEND_FN_STAR {
+            if bytes[start] == 40u8 || bytes[start] == 60u8 {
+                ctx.set_prev(.Disallow)
+            } else {
+                ctx.set_prev(.Decl)
+            }
+            cur = ctx.prev()
+        } else if pend == SYNTAX_WS_AUX_PEND_CLASS {
+            let is_anon: bool = bytes[start] == 123u8 || bytes[start] == 60u8
+                || ((tone is .Keyword) && line[start..end] == "extends")
+            if is_anon {
+                ctx.set_prev(.Disallow)
+            } else {
+                ctx.set_prev(.Decl)
+            }
+            cur = ctx.prev()
+        }
+    }
+    if tone is .Keyword {
+        if cur is .AfterDot {
+            ctx.set_prev(.Disallow)
+            return hi
+        }
+        if cur is .Decl {
+            if ctx.angle_depth() == 0u32 {
+                let dw: str = line[start..end]
+                if dw == "is" || dw == "extends" { ctx.set_prev(.DeclType) }
+            }
+            return hi
+        }
+        if cur is .DeclType {
+            if !syntax_ws_type_prefix_kw(line[start..end]) { ctx.set_prev(.Decl) }
+            return hi
+        }
+        let stmt_or_asi: bool = (cur is .Stmt) || (cur is .Disallow && ctx.at_line_start())
+        let decl_start: bool = stmt_or_asi || (cur is .AfterDefault)
+        let w: str = line[start..end]
+        if w == "for" {
+            ctx.set_prev(.CtrlKw)
+            ctx.set_aux(SYNTAX_WS_AUX_FOR_KW)
+        } else if syntax_ws_ctrl_keyword(w) {
+            ctx.set_prev(.CtrlKw)
+        } else if w == "await" {
+            if ctx.after_for_kw() {
+                ctx.set_prev(.CtrlKw)
+                ctx.set_aux(SYNTAX_WS_AUX_FOR_KW)
+            } else {
+                ctx.set_prev(.Allow)
+            }
+        } else if w == "else" || w == "do" || w == "try" || w == "finally" {
+            ctx.set_prev(.Stmt)
+        } else if w == "export" {
+            ctx.set_prev(if stmt_or_asi { .Stmt } else { .Disallow })
+        } else if w == "default" {
+            ctx.set_prev(if stmt_or_asi { .AfterDefault } else { .Allow })
+        } else if w == "case" {
+            let bdepth: u32 = ctx.brace_depth()
+            let pdepth: u32 = ctx.paren_depth()
+            let cd: u32 = pdepth + bdepth
+            let mark_case: bool = stmt_or_asi && bdepth > 0u32 && bdepth <= SYNTAX_WS_MASK_BITS
+                && ctx.get_block_bit(bdepth - 1u32)
+                && pdepth < SYNTAX_WS_DEPTH_MAX && cd < SYNTAX_WS_ANCHOR_MAX
+            ctx.set_prev(.Allow)
+            if mark_case {
+                ctx.push_case(cd)
+            }
+        } else if w == "async" && decl_start {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_ASYNC)
+        } else if w == "abstract" && decl_start {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_ABSTRACT)
+        } else if w == "declare" && stmt_or_asi {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_DECLARE)
+        } else if (w == "interface" || w == "namespace" || w == "module") && decl_start {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_PEND_TS_DECL)
+        } else if w == "enum" && (decl_start || ctx.after_var_decl()) {
+            ctx.set_prev(.Decl)
+        } else if w == "function" || w == "class" {
+            if decl_start && (cur is .Disallow) {
+                ctx.set_prev(.Disallow)
+                ctx.set_aux(if w == "function" { SYNTAX_WS_AUX_PEND_FN } else { SYNTAX_WS_AUX_PEND_CLASS })
+            } else if decl_start {
+                ctx.set_prev(.Decl)
+            } else {
+                ctx.set_prev(.Disallow)
+            }
+        } else if w == "const" || w == "let" || w == "var" {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_VAR_DECL)
+        } else if w == "of" {
+            if ctx.in_for_header(hi, cap) && (cur is .Disallow) && !ctx.after_var_decl() {
+                hi = ctx.clear_top_for_bit(hi, cap)
+                ctx.set_prev(.Allow)
+            } else {
+                ctx.set_prev(.Disallow)
+            }
+        } else if w == "return" || w == "throw" || w == "yield" {
+            ctx.set_prev(.Allow)
+            ctx.set_aux(SYNTAX_WS_AUX_ASI_KW)
+        } else if w == "break" || w == "continue" || w == "debugger" {
+            ctx.set_prev(.Disallow)
+            ctx.set_aux(SYNTAX_WS_AUX_ASI_KW)
+        } else if syntax_ws_expr_keyword(w) {
+            ctx.set_prev(.Allow)
+        } else {
+            ctx.set_prev(.Disallow)
+        }
+        return hi
+    }
+    if tone is .Punctuation {
+        let i: u64 = start
+        while i < end {
+            let c: u8 = bytes[i]
+            let p: WsPrev = ctx.prev()
+            if (p is .Decl) && ctx.angle_depth() > 0u32 {
+                let angle: u32 = ctx.angle_depth()
+                if c == 123u8 {
+                    let bdepth: u32 = ctx.brace_depth()
+                    ctx.set_block_bit(bdepth, false)
+                    hi = ctx.set_for_bit(ctx.paren_depth() + bdepth, false, hi, cap)
+                    if bdepth < SYNTAX_WS_DEPTH_MAX { ctx.set_brace_depth(bdepth + 1u32) }
+                    if angle < SYNTAX_WS_ANGLE_MAX { ctx.set_angle_depth(angle + 1u32) }
+                } else if c == 125u8 {
+                    let bdepth: u32 = ctx.brace_depth()
+                    if bdepth > 0u32 && bdepth < SYNTAX_WS_DEPTH_MAX {
+                        let next_bdepth: u32 = bdepth - 1u32
+                        hi = ctx.set_for_bit(ctx.paren_depth() + next_bdepth, false, hi, cap)
+                        ctx.set_brace_depth(next_bdepth)
+                    }
+                    if angle < SYNTAX_WS_ANGLE_MAX { ctx.set_angle_depth(angle - 1u32) }
+                }
+                i += 1u64
+                continue
+            }
+            if c == 40u8 {
+                let depth: u32 = ctx.paren_depth()
+                let is_for: bool = ctx.after_for_kw()
+                let is_ctrl: bool = (p is .CtrlKw) || (p is .Decl) || (p is .DeclType)
+                ctx.set_ctrl_bit(depth, is_ctrl)
+                hi = ctx.set_for_bit(depth + ctx.brace_depth(), is_for, hi, cap)
+                if depth < SYNTAX_WS_DEPTH_MAX { ctx.set_paren_depth(depth + 1u32) }
+                ctx.set_prev(.Allow)
+            } else if c == 41u8 {
+                let depth: u32 = ctx.paren_depth()
+                let was_ctrl: bool = false
+                if depth > 0u32 && depth < SYNTAX_WS_DEPTH_MAX {
+                    let next_depth: u32 = depth - 1u32
+                    hi = ctx.set_for_bit(next_depth + ctx.brace_depth(), false, hi, cap)
+                    was_ctrl = ctx.get_ctrl_bit(next_depth)
+                    ctx.set_paren_depth(next_depth)
+                }
+                if was_ctrl {
+                    ctx.set_prev(.Stmt)
+                    ctx.set_aux(SYNTAX_WS_AUX_CTRL_PAREN)
+                } else {
+                    ctx.set_prev(.Disallow)
+                }
+                let pnd: u32 = ctx.paren_depth() + ctx.brace_depth()
+                while ctx.case_state() > 0u32 && pnd < ctx.case_depth() { ctx.pop_case() }
+            } else if c == 123u8 {
+                let bdepth: u32 = ctx.brace_depth()
+                let cur_d: u32 = ctx.paren_depth() + bdepth
+                hi = ctx.set_for_bit(cur_d, false, hi, cap)
+                if p is .DeclType {
+                    ctx.set_block_bit(bdepth, false)
+                    if bdepth < SYNTAX_WS_DEPTH_MAX { ctx.set_brace_depth(bdepth + 1u32) }
+                    ctx.set_prev(.Decl)
+                    ctx.set_angle_depth(1u32)
+                } else {
+                    // See `Lexer` doc comment: a line-start `{` after `.Disallow` without `;` stays
+                    // conservatively an expression/body brace so multiline `function`/`class` bodies
+                    // and heritage expressions never misclassify trailing `/` as a regex literal.
+                    let is_block: bool = (p is .Stmt) || (p is .CtrlKw) || (p is .Decl)
+                    ctx.set_block_bit(bdepth, is_block)
+                    if bdepth < SYNTAX_WS_DEPTH_MAX { ctx.set_brace_depth(bdepth + 1u32) }
+                    ctx.set_prev(if is_block || (p is .Disallow) { .Stmt } else { .Allow })
+                }
+            } else if c == 125u8 {
+                let bdepth: u32 = ctx.brace_depth()
+                let was_block: bool = false
+                if bdepth > 0u32 && bdepth < SYNTAX_WS_DEPTH_MAX {
+                    let next_bdepth: u32 = bdepth - 1u32
+                    hi = ctx.set_for_bit(ctx.paren_depth() + next_bdepth, false, hi, cap)
+                    was_block = ctx.get_block_bit(next_bdepth)
+                    ctx.set_brace_depth(next_bdepth)
+                }
+                ctx.set_prev(if was_block { .Stmt } else { .Disallow })
+                let bnd: u32 = ctx.paren_depth() + ctx.brace_depth()
+                while ctx.case_state() > 0u32 && bnd < ctx.case_depth() {
+                    ctx.pop_case()
+                }
+            } else if c == 59u8 {
+                hi = ctx.clear_top_for_bit(hi, cap)
+                ctx.set_prev(.Stmt)
+                let cur_d: u32 = ctx.paren_depth() + ctx.brace_depth()
+                if ctx.case_state() > 0u32 && cur_d == ctx.case_depth() { ctx.pop_case() }
+            } else if c == 58u8 {
+                let cs: u32 = ctx.case_state()
+                let at_case_top: bool = ctx.at_case_top()
+                if (p is .Stmt && ctx.after_ctrl_paren()) || (p is .Decl) || (p is .DeclType) {
+                    ctx.set_prev(.DeclType)
+                } else if p is .AfterDefault {
+                    ctx.set_prev(.Stmt)
+                    if at_case_top { ctx.pop_case() }
+                } else if cs == 1u32 && at_case_top {
+                    ctx.set_prev(.Stmt)
+                    ctx.pop_case()
+                } else {
+                    if cs > 1u32 && at_case_top { ctx.set_case_top_state(cs - 1u32) }
+                    ctx.set_prev(.Allow)
+                }
+            } else if c == 46u8 {
+                if i + 2u64 < end && bytes[i + 1u64] == 46u8 && bytes[i + 2u64] == 46u8 {
+                    if !((p is .Decl) || (p is .DeclType)) { ctx.set_prev(.Allow) }
+                    i += 3u64
+                    continue
+                }
+                if p is .DeclType {
+                    ctx.set_prev(.Decl)
+                } else if !(p is .Decl) {
+                    ctx.set_prev(.AfterDot)
+                }
+            } else if c == 93u8 {
+                if (p is .Decl) || (p is .DeclType) {
+                    ctx.set_prev(.Decl)
+                } else {
+                    ctx.set_prev(.Disallow)
+                }
+            } else if c == 91u8 || c == 44u8 {
+                if (p is .Decl) || (p is .DeclType) {
+                    ctx.set_prev(.DeclType)
+                } else {
+                    ctx.set_prev(.Allow)
+                }
+            } else {
+                ctx.set_prev(.Allow)
+            }
+            i += 1u64
+        }
+        return hi
+    }
+    if tone is .Operator {
+        if !(cur is .Decl) && ctx.at_case_top() && end - start == 1u64 && bytes[start] == 63u8 {
+            let blen: u64 = bytes.len()
+            let opt_chain: bool = end < blen && bytes[end] == 46u8
+                && !(end + 1u64 < blen && bytes[end + 1u64] >= 48u8 && bytes[end + 1u64] <= 57u8)
+            let adj_q: bool = (end < blen && bytes[end] == 63u8)
+                || (start > 0u64 && bytes[start - 1u64] == 63u8)
+            if !opt_chain && !adj_q {
+                ctx.set_case_top_state(ctx.case_state() + 1u32)
+            }
+        }
+        let in_decl: bool = (cur is .Decl) || (cur is .DeclType)
+        if in_decl {
+            let angle: u32 = ctx.angle_depth()
+            let b0: u8 = bytes[start]
+            if angle == 0u32 && end - start == 1u64
+                && (b0 == 42u8 || b0 == 124u8 || b0 == 38u8 || b0 == 63u8) {
+                if b0 == 124u8 || b0 == 38u8 || b0 == 63u8 { ctx.set_prev(.DeclType) }
+                return hi
+            }
+            let lead_star: bool = (cur is .Decl) && angle == 0u32 && b0 == 42u8
+                && end - start > 1u64 && bytes[start + 1u64] == 60u8
+            let lead_join: bool = angle == 0u32 && (b0 == 124u8 || b0 == 38u8)
+                && end - start > 1u64 && bytes[start + 1u64] == 60u8
+            if angle > 0u32 || b0 == 60u8 || lead_star || lead_join {
+                let i: u64 = if lead_star { start + 1u64 } else { start }
+                let saw_angle: bool = false
+                let end_decl_type: bool = false
+                while i < end {
+                    let c: u8 = bytes[i]
+                    if c == 61u8 && i + 1u64 < end && bytes[i + 1u64] == 62u8 {
+                        i += 2u64
+                    } else if c == 60u8 && (angle > 0u32 || i + 1u64 == end || bytes[i + 1u64] != 61u8) {
+                        if angle < SYNTAX_WS_ANGLE_MAX { angle += 1u32 }
+                        saw_angle = true
+                        end_decl_type = false
+                        i += 1u64
+                    } else if c == 62u8 && angle > 0u32 {
+                        if angle < SYNTAX_WS_ANGLE_MAX { angle -= 1u32 }
+                        saw_angle = true
+                        end_decl_type = false
+                        i += 1u64
+                    } else if angle == 0u32 && (c == 124u8 || c == 38u8) && !end_decl_type
+                        && (i + 1u64 == end || bytes[i + 1u64] == 60u8) {
+                        end_decl_type = true
+                        i += 1u64
+                    } else if angle == 0u32 {
+                        break
+                    } else {
+                        i += 1u64
+                    }
+                }
+                if i == end && (saw_angle || angle > 0u32) {
+                    if end_decl_type && angle == 0u32 {
+                        ctx.set_prev(.DeclType)
+                    } else {
+                        if cur is .DeclType { ctx.set_prev(.Decl) }
+                        ctx.set_angle_depth(angle)
+                    }
+                    return hi
+                }
+                if cur is .Decl { ctx.set_angle_depth(angle) }
+            }
+        }
+        if end - start == 2u64 && bytes[start] == 61u8 && bytes[start + 1u64] == 62u8 {
+            if (cur is .Stmt && ctx.after_ctrl_paren()) || in_decl {
+                ctx.set_prev(.DeclType)
+            } else {
+                ctx.set_prev(.Stmt)
+            }
+            return hi
+        }
+        let last: u8 = bytes[end - 1u64]
+        let ln: u64 = line.len()
+        if last == 35u8 && !in_decl && syntax_ws_ident_start_at(bytes, end, ln) {
+            ctx.set_prev(.AfterDot)
+        } else if (last == 43u8 || last == 45u8) && end - start == 2u64 && bytes[start] == last {
+            ctx.set_prev(.Disallow)
+        } else if (cur is .Disallow) && !ctx.at_line_start() && !ctx.after_asi_kw()
+            && last == 33u8 && syntax_all_byte(bytes, start, end, 33u8) {
+            ctx.set_prev(.Disallow)
+        } else {
+            ctx.set_prev(.Allow)
+        }
+        return hi
+    }
+    if cur is .Decl { return hi }
+    if cur is .DeclType {
+        ctx.set_prev(.Decl)
+        return hi
+    }
+    ctx.set_prev(.Disallow)
+    hi
+}
+
+priv fn syntax_tpl_pack_scan(end: u64, depth: u8, braces: [u16; 8], ws_stack: [WsCtx; 8], in_block: bool, quote: u8) -> LexScan {
+    let parens: [u8; 8] = [0u8; 8]
+    let ctrl_mask: u32 = 0u32
+    let block_mask: u32 = 0u32
+    let active_slot: u8 = syntax_tpl_active_slot(depth, braces)
+    let tpl_decl: u64 = 0u64
+    let for_bits: u64 = 0u64
+    let f_off: u32 = 0u32
+    let p_off: u32 = 0u32
+    let b_off: u32 = 0u32
+    let s: u8 = 0u8
+    while s < depth {
+        let su: u64 = s.to_u64()
+        let b_raw: u16 = braces[su]
+        if b_raw > 0u16 {
+            let ws: WsCtx = ws_stack[su]
+            ws.finalize_pending_decl()
+            let pd: u32 = ws.paren_depth()
+            let p_over: bool = pd >= SYNTAX_TPL_PAREN_OVERFLOW.to_u32()
+            if p_over {
+                parens[su] = SYNTAX_TPL_PAREN_OVERFLOW
+                p_off = SYNTAX_TPL_CTRL_BITS
+            } else {
+                parens[su] = pd.to_u8()
+                let take_p: u32 = syntax_tpl_take(pd, p_off, SYNTAX_TPL_CTRL_BITS)
+                if take_p > 0u32 {
+                    ctrl_mask = ctrl_mask | ((ws.ctrl_mask() & syntax_ws_mask_slice(take_p)) << p_off)
+                }
+                p_off = if pd >= SYNTAX_TPL_CTRL_BITS - p_off { SYNTAX_TPL_CTRL_BITS } else { p_off + pd }
+            }
+            let b_over: bool = b_raw == SYNTAX_TEMPLATE_BRACE_OVERFLOW
+            let bd: u32 = if b_over { 0u32 } else { (b_raw - 1u16).to_u32() }
+            if b_over {
+                b_off = 16u32
+            } else {
+                let take_b: u32 = syntax_tpl_take(bd, b_off, 16u32)
+                if take_b > 0u32 {
+                    block_mask = block_mask | ((ws.block_mask() & syntax_ws_mask_slice(take_b)) << b_off)
+                }
+                b_off = if bd >= 16u32 - b_off { 16u32 } else { b_off + bd }
+            }
+            let fw: u32 = syntax_tpl_for_width(pd, bd, p_over, b_over)
+            if fw > 0u32 && f_off < 64u32 {
+                let rem_f: u32 = 64u32 - f_off
+                let take_f: u32 = if fw < rem_f { fw } else { rem_f }
+                let mask_f: u64 = (1u64 << take_f.to_u64()) - 1u64
+                for_bits = for_bits | ((ws.for_state().to_u64() & mask_f) << f_off.to_u64())
+                f_off += take_f
+            }
+            if s != active_slot {
+                tpl_decl = tpl_decl | (syntax_tpl_pack_outer_decl(ws).to_u64() << (su * 8u64))
+            }
+        }
+        s += 1u8
+    }
+    ctrl_mask = (ctrl_mask & 0x00FF_FFFFu32) | ((for_bits & 0xFFu64).to_u32() << 24u32)
+    let f_shift: u32 = 8u32
+    let fk: u8 = 0u8
+    while fk < SYNTAX_TEMPLATE_MAX_DEPTH && f_shift < 64u32 {
+        if !syntax_tpl_is_outer_slot(fk, depth, active_slot, braces) {
+            let f_byte: u64 = (for_bits >> f_shift.to_u64()) & 0xFFu64
+            tpl_decl = tpl_decl | (f_byte << (fk.to_u64() * 8u64))
+            f_shift += 8u32
+        }
+        fk += 1u8
+    }
+    let end_ws: WsCtx = ws_stack[active_slot.to_u64()]
+    end_ws.clear_line_start()
+    let hi_used: u32 = if f_off > f_shift { f_off - f_shift } else { 0u32 }
+    let tpl_for_hi: u32 = if hi_used > 0u32 {
+        let take: u32 = if hi_used < SYNTAX_TPL_FOR_HI_BITS { hi_used } else { SYNTAX_TPL_FOR_HI_BITS }
+        let mask: u64 = (1u64 << take.to_u64()) - 1u64
+        ((for_bits >> f_shift.to_u64()) & mask).to_u32()
+    } else {
+        0u32
+    }
+    let has_ws_extra: bool = hi_used + 12u32 <= SYNTAX_TPL_FOR_HI_BITS
+    if has_ws_extra {
+        // Pack compacted 12-bit active-slot `ext` (`syntax_ws_pack_ext12`) into bits 19..30.
+        // When `hi_used <= 7`, bits 7..18 stay free for the enclosing `Lexer`'s 12-bit `outer_ext`.
+        let extra: u32 = syntax_ws_pack_ext12(end_ws.ext)
+        tpl_for_hi = tpl_for_hi | (extra << (SYNTAX_TPL_FOR_HI_BITS - 12u32))
+    }
+    let ws_prev_packed: u8 = syntax_tpl_pack_ws_prev(end_ws.prev(), end_ws.tpl_aux_word().to_u32())
+    LexScan {
+        end,
+        depth: depth.to_u64(),
+        tpl_decl,
+        ctrl_mask,
+        tpl_for_hi,
+        block_mask: block_mask.to_u16(),
+        closed: false,
+        braces,
+        parens,
+        in_block,
+        quote,
+        ws_prev_packed,
+    }
+}
+
+priv fn syntax_tpl_for_need(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> u32 {
+    let need: u32 = 0u32
+    let s: u8 = 0u8
+    while s < depth {
+        let su: u64 = s.to_u64()
+        let b_raw: u16 = braces[su]
+        if b_raw > 0u16 {
+            let p_raw: u8 = parens[su]
+            let p_over: bool = p_raw == SYNTAX_TPL_PAREN_OVERFLOW
+            let pd: u32 = if p_over { 0u32 } else { p_raw.to_u32() }
+            let b_over: bool = b_raw == SYNTAX_TEMPLATE_BRACE_OVERFLOW
+            let bd: u32 = if b_over { 0u32 } else { (b_raw - 1u16).to_u32() }
+            let fw: u32 = syntax_tpl_for_width(pd, bd, p_over, b_over)
+            let rem: u32 = 64u32 - need
+            need += if fw < rem { fw } else { rem }
+        }
+        s += 1u8
+    }
+    need
+}
+
+priv fn syntax_tpl_hi_used(depth: u8, braces: [u16; 8], parens: [u8; 8]) -> u32 {
+    let d: u8 = if depth == 0u8 { 1u8 } else if depth > SYNTAX_TEMPLATE_MAX_DEPTH { SYNTAX_TEMPLATE_MAX_DEPTH } else { depth }
+    let active_slot: u8 = syntax_tpl_active_slot(d, braces)
+    let f_shift: u32 = 8u32
+    let fk: u8 = 0u8
+    while fk < SYNTAX_TEMPLATE_MAX_DEPTH && f_shift < 64u32 {
+        if !syntax_tpl_is_outer_slot(fk, d, active_slot, braces) {
+            f_shift += 8u32
+        }
+        fk += 1u8
+    }
+    let for_need: u32 = syntax_tpl_for_need(d, braces, parens)
+    if for_need > f_shift { for_need - f_shift } else { 0u32 }
+}
+
+/// True when `Lexer.next_at[7..18]` is free to hold the enclosing 12-bit `WsCtx.ext` alongside
+/// `for_bits` (`0..hi_used`) and active-slot `extra` (`19..30`). When false (`hi_used >= 8`),
+/// `outer_ext` is compacted into `Lexer.ws.packed` via `syntax_tpl_pack_outer_ws` instead.
+priv fn syntax_tpl_has_outer_ext_slot(hi_used: u32) -> bool {
+    hi_used + 24u32 <= SYNTAX_TPL_FOR_HI_BITS
+}
+
+/// Scans a WebScript template literal tracking up to `SYNTAX_TEMPLATE_MAX_DEPTH` (8) nested
+/// templates inside `${...}`, sharing `WsCtx` token transitions with `lex_line` and `next` and
+/// persisting a 24-bit `ctrl_mask`, 16-bit `block_mask`, and concatenated `for`-header mask
+/// (8 bits in `ctrl_mask[24..31]`, 8..=56 in unused `tpl_decl_in` outer-slot bytes, and 31 in
+/// `tpl_for_hi_in`: up to 47 bits when all 7 outer interpolation slots are active, and up to 64
+/// bits when 4 or fewer outer slots are active; bits beyond this bound are truncated, matching the
+/// 24-bit `ctrl_mask` and 16-bit `block_mask` caps) across newlines, the deepest active
+/// interpolation's `WsPrev` and
+/// generic angle-bracket depth, and every suspended outer interpolation's `.Decl` flag and 7-bit
+/// generic angle-bracket depth via `tpl_decl_in`.
+priv fn syntax_scan_template_from(
+    bytes: [u8], line: str, from: u64, n: u64,
+    depth_in: u8, braces_in: [u16; 8], parens_in: [u8; 8],
+    ctrl_mask_in: u32, block_mask_in: u16,
+    in_block_in: bool, quote_in: u8, ws_prev_in: u8, tpl_decl_in: u64, tpl_for_hi_in: u32,
+    jsx: bool, line_start: bool,
+    mut regex_budget: u64,
+) -> LexScan {
+    let i: u64 = from
+    let depth: u8 = if depth_in == 0u8 { 1u8 } else if depth_in > SYNTAX_TEMPLATE_MAX_DEPTH { SYNTAX_TEMPLATE_MAX_DEPTH } else { depth_in }
+    let braces: [u16; 8] = braces_in
+    let ws_stack: [WsCtx; 8] = [WsCtx {}; 8]
+    let active_slot: u8 = syntax_tpl_active_slot(depth, braces)
+    let (ws_prev_tag, ws_angle_in) = syntax_tpl_unpack_ws_prev(ws_prev_in)
+    let for_bits: u64 = ((ctrl_mask_in >> 24u32) & 0xFFu32).to_u64()
+    let f_shift: u32 = 8u32
+    let fk: u8 = 0u8
+    while fk < SYNTAX_TEMPLATE_MAX_DEPTH && f_shift < 64u32 {
+        if !syntax_tpl_is_outer_slot(fk, depth, active_slot, braces) {
+            let f_byte: u64 = (tpl_decl_in >> (fk.to_u64() * 8u64)) & 0xFFu64
+            for_bits = for_bits | (f_byte << f_shift.to_u64())
+            f_shift += 8u32
+        }
+        fk += 1u8
+    }
+    let hi_used: u32 = syntax_tpl_hi_used(depth, braces, parens_in)
+    let has_ws_extra: bool = hi_used + 12u32 <= SYNTAX_TPL_FOR_HI_BITS
+    let has_outer_slot: bool = syntax_tpl_has_outer_ext_slot(hi_used)
+    let for_hi_lim: u32 = if has_outer_slot {
+        SYNTAX_TPL_FOR_HI_BITS - 24u32
+    } else if has_ws_extra {
+        SYNTAX_TPL_FOR_HI_BITS - 12u32
+    } else {
+        SYNTAX_TPL_FOR_HI_BITS
+    }
+    if f_shift < 64u32 {
+        let take: u32 = if 64u32 - f_shift < for_hi_lim { 64u32 - f_shift } else { for_hi_lim }
+        let mask: u64 = (1u64 << take.to_u64()) - 1u64
+        for_bits = for_bits | ((tpl_for_hi_in.to_u64() & mask) << f_shift.to_u64())
+        f_shift += take
+    }
+    let for_cap: u32 = f_shift
+    let f_off: u32 = 0u32
+    let p_off: u32 = 0u32
+    let b_off: u32 = 0u32
+    let s: u8 = 0u8
+    while s < depth {
+        let su: u64 = s.to_u64()
+        let b_raw: u16 = braces[su]
+        if b_raw > 0u16 {
+            let init_ws: WsCtx = WsCtx {}
+            let p_raw: u8 = parens_in[su]
+            let p_over: bool = p_raw == SYNTAX_TPL_PAREN_OVERFLOW
+            let pd: u32 = if p_over { 0u32 } else { p_raw.to_u32() }
+            if p_over {
+                init_ws.set_paren_depth(SYNTAX_WS_DEPTH_MAX)
+                p_off = SYNTAX_TPL_CTRL_BITS
+            } else {
+                init_ws.set_paren_depth(pd)
+                let take_p: u32 = syntax_tpl_take(pd, p_off, SYNTAX_TPL_CTRL_BITS)
+                if take_p > 0u32 {
+                    init_ws.masks = init_ws.masks | ((ctrl_mask_in >> p_off) & syntax_ws_mask_slice(take_p))
+                }
+                p_off = if pd >= SYNTAX_TPL_CTRL_BITS - p_off { SYNTAX_TPL_CTRL_BITS } else { p_off + pd }
+            }
+            let b_over: bool = b_raw == SYNTAX_TEMPLATE_BRACE_OVERFLOW
+            let bd: u32 = if b_over { 0u32 } else { (b_raw - 1u16).to_u32() }
+            if b_over {
+                init_ws.set_brace_depth(SYNTAX_WS_DEPTH_MAX)
+                b_off = 16u32
+            } else {
+                init_ws.set_brace_depth(bd)
+                let take_b: u32 = syntax_tpl_take(bd, b_off, 16u32)
+                if take_b > 0u32 {
+                    init_ws.masks = init_ws.masks | (((block_mask_in.to_u32() >> b_off) & syntax_ws_mask_slice(take_b)) << SYNTAX_WS_MASK_BITS)
+                }
+                b_off = if bd >= 16u32 - b_off { 16u32 } else { b_off + bd }
+            }
+            let fw: u32 = syntax_tpl_for_width(pd, bd, p_over, b_over)
+            if fw > 0u32 && f_off < for_cap {
+                let rem_f: u32 = for_cap - f_off
+                let take_f: u32 = if fw < rem_f { fw } else { rem_f }
+                let mask_f: u64 = (1u64 << take_f.to_u64()) - 1u64
+                init_ws.set_for_state(((for_bits >> f_off.to_u64()) & mask_f).to_u32())
+                f_off += take_f
+            }
+            if s == active_slot {
+                init_ws.set_prev(ws_prev_tag)
+                init_ws.restore_tpl_aux(ws_angle_in)
+                if has_ws_extra {
+                    let extra: u32 = (tpl_for_hi_in >> (SYNTAX_TPL_FOR_HI_BITS - 12u32)) & SYNTAX_WS_EXT12_MASK
+                    let e: u32 = syntax_ws_unpack_ext12(extra)
+                    if e != 0u32 { init_ws.ext = e }
+                }
+                if line_start { init_ws.mark_line_start() }
+            } else {
+                let outer_decl: u8 = ((tpl_decl_in >> (su * 8u64)) & 0xFFu64).to_u8()
+                if (outer_decl & 0x80u8) != 0u8 {
+                    init_ws.set_prev(.Decl)
+                    init_ws.set_angle_depth((outer_decl & 0x7Fu8).to_u32())
+                } else {
+                    let ov: u32 = outer_decl.to_u32()
+                    if ov >= 99u32 && ov <= 126u32 {
+                        let r: u32 = ov - 99u32
+                        init_ws.set_prev(.Decl)
+                        init_ws.set_angle_depth(r / 14u32)
+                        init_ws.set_case_single(1u32, (r % 14u32) + 1u32)
+                    } else {
+                        init_ws.set_prev(.Disallow)
+                        if ov >= 1u32 && ov <= 98u32 {
+                            let r: u32 = ov - 1u32
+                            init_ws.set_case_single((r / 14u32) + 1u32, (r % 14u32) + 1u32)
+                        }
+                    }
+                }
+            }
+            ws_stack[su] = init_ws
+        }
+        s += 1u8
+    }
+    let in_block: bool = in_block_in
+    let quote: u8 = quote_in
+    while i < n {
+        if in_block {
+            if i + 1u64 < n && bytes[i] == 42u8 && bytes[i + 1u64] == 47u8 {
+                in_block = false
+                i += 2u64
+            } else {
+                if syntax_ws_is_line_term(bytes, i, n) {
+                    let bslot: u64 = (depth - 1u8).to_u64()
+                    let bws: WsCtx = ws_stack[bslot]
+                    if (bws.prev() is .Disallow) || bws.after_asi_kw() {
+                        bws.mark_line_start()
+                        ws_stack[bslot] = bws
+                    }
+                }
+                i += 1u64
+            }
+            continue
+        }
+        let slot: u64 = (depth - 1u8).to_u64()
+        if quote != 0u8 {
+            let q_start: u64 = i
+            let sub: LexScan = syntax_scan_quote_from(bytes, i, n, quote, .Escaped)
+            let q_ws: WsCtx = ws_stack[slot]
+            q_ws.advance(bytes, line, q_start, sub.end, .StringLit)
+            ws_stack[slot] = q_ws
+            i = sub.end
+            if sub.closed || !sub.trailing_escape { quote = 0u8 }
+            continue
+        }
+        let brace: u16 = braces[slot]
+        if brace == 0u16 {
+            i = std.bytes.find_byte3(bytes, i, n, 92u8, 96u8, 36u8)
+            if i >= n { break }
+            let c: u8 = bytes[i]
+            if c == 92u8 {
+                i += 2u64
+                if i > n { i = n }
+            } else if c == 96u8 {
+                depth -= 1u8
+                if depth == 0u8 {
+                    return LexScan { end: i + 1u64, closed: true }
+                }
+                let outer_slot: u64 = (depth - 1u8).to_u64()
+                let outer_ws: WsCtx = ws_stack[outer_slot]
+                if outer_ws.prev() is .DeclType {
+                    outer_ws.set_prev(.Decl)
+                } else if !(outer_ws.prev() is .Decl) {
+                    outer_ws.set_prev(.Disallow)
+                }
+                ws_stack[outer_slot] = outer_ws
+                i += 1u64
+            } else if c == 36u8 && i + 1u64 < n && bytes[i + 1u64] == 123u8 {
+                braces[slot] = 1u16
+                let inner_ws: WsCtx = WsCtx {}
+                inner_ws.set_prev(.Allow)
+                ws_stack[slot] = inner_ws
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            let c: u8 = bytes[i]
+            let ws: WsCtx = ws_stack[slot]
+            if syntax_ws_space_len(bytes, i, n) > 0u64 {
+                let saw_nl: bool = false
+                while i < n {
+                    let sw: u64 = syntax_ws_space_len(bytes, i, n)
+                    if sw == 0u64 { break }
+                    if syntax_ws_is_line_term(bytes, i, n) { saw_nl = true }
+                    i += sw
+                }
+                if saw_nl && ((ws.prev() is .Disallow) || ws.after_asi_kw()) {
+                    ws.mark_line_start()
+                    ws_stack[slot] = ws
+                }
+            } else if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                ws.finalize_pending_decl()
+                ws_stack[slot] = ws
+                let ce: u64 = syntax_ws_line_comment_end(bytes, i + 2u64, n)
+                if ce < n {
+                    i = ce
+                } else {
+                    return syntax_tpl_pack_scan(n, depth, braces, ws_stack, false, 0u8)
+                }
+            } else if c == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+                in_block = true
+                i += 2u64
+            } else if c == 47u8 {
+                let re_end: u64 = if ws.allows_regex(bytes, i, n, jsx) {
+                    syntax_scan_regex(bytes, i + 1u64, n, mut regex_budget)
+                } else {
+                    0u64
+                }
+                if re_end > 0u64 {
+                    ws.advance(bytes, line, i, re_end, .StringLit)
+                    ws_stack[slot] = ws
+                    i = re_end
+                } else {
+                    ws.advance(bytes, line, i, i + 1u64, .Operator)
+                    ws_stack[slot] = ws
+                    i += 1u64
+                }
+            } else if c == 34u8 || c == 39u8 {
+                let sub: LexScan = syntax_scan_quote_from(bytes, i + 1u64, n, c, .Escaped)
+                ws.advance(bytes, line, i, sub.end, .StringLit)
+                ws_stack[slot] = ws
+                i = sub.end
+                if !sub.closed && sub.trailing_escape { quote = c }
+            } else if c == 123u8 {
+                if brace < SYNTAX_TEMPLATE_BRACE_OVERFLOW { braces[slot] = brace + 1u16 }
+                ws.advance(bytes, line, i, i + 1u64, .Punctuation)
+                ws_stack[slot] = ws
+                i += 1u64
+            } else if c == 125u8 {
+                if brace < SYNTAX_TEMPLATE_BRACE_OVERFLOW { braces[slot] = brace - 1u16 }
+                if braces[slot] > 0u16 {
+                    ws.advance(bytes, line, i, i + 1u64, .Punctuation)
+                    ws_stack[slot] = ws
+                } else {
+                    ws_stack[slot] = WsCtx {}
+                }
+                i += 1u64
+            } else if c == 96u8 {
+                if depth < SYNTAX_TEMPLATE_MAX_DEPTH {
+                    ws.finalize_pending_decl()
+                    ws_stack[slot] = ws
+                    depth += 1u8
+                    let next_slot: u64 = (depth - 1u8).to_u64()
+                    braces[next_slot] = 0u16
+                    ws_stack[next_slot] = WsCtx {}
+                    i += 1u64
+                } else {
+                    let sub: LexScan = syntax_scan_quote_from(bytes, i + 1u64, n, 96u8, .Escaped)
+                    ws.advance(bytes, line, i, sub.end, .StringLit)
+                    ws_stack[slot] = ws
+                    i = sub.end
+                }
+            } else if syntax_is_digit(c) {
+                let end: u64 = syntax_scan_number(bytes, i, n)
+                ws.advance(bytes, line, i, end, .Number)
+                ws_stack[slot] = ws
+                i = end
+            } else if syntax_ident_start(.WebScript, c) {
+                let end: u64 = syntax_scan_word(.WebScript, bytes, i, n)
+                let tone: Tone = if syntax_script_keyword(line[i..end]) { .Keyword } else { .Variable }
+                ws.advance(bytes, line, i, end, tone)
+                ws_stack[slot] = ws
+                i = end
+            } else if syntax_is_operator(c) {
+                let end: u64 = syntax_scan_operator(.WebScript, bytes, i, n)
+                ws.advance(bytes, line, i, end, .Operator)
+                ws_stack[slot] = ws
+                i = end
+            } else if c == 46u8 && i + 2u64 < n && bytes[i + 1u64] == 46u8 && bytes[i + 2u64] == 46u8 {
+                ws.advance(bytes, line, i, i + 3u64, .Punctuation)
+                ws_stack[slot] = ws
+                i += 3u64
+            } else if syntax_is_punctuation(c) {
+                ws.advance(bytes, line, i, i + 1u64, .Punctuation)
+                ws_stack[slot] = ws
+                i += 1u64
+            } else {
+                let end: u64 = syntax_align(bytes, i + 1u64, n)
+                ws.advance(bytes, line, i, end, .Plain)
+                ws_stack[slot] = ws
+                i = end
+            }
+        }
+    }
+    syntax_tpl_pack_scan(n, depth, braces, ws_stack, in_block, quote)
+}
+
+/// Blood's 12 canonical scalars (`compiler/codec/type/derive.blood`) plus primitive `str`.
+priv fn syntax_blood_type(word: str) -> bool {
+    word == "u8" || word == "u16" || word == "u32" || word == "u64"
+        || word == "i8" || word == "i16" || word == "i32" || word == "i64"
+        || word == "f16" || word == "f32" || word == "f64" || word == "bool" || word == "str"
+}
+
+priv fn syntax_rust_type(word: str) -> bool {
+    syntax_blood_type(word) || word == "u128" || word == "usize"
+        || word == "i128" || word == "isize" || word == "char"
+}
+
+/// Blood `Keyword`, `ExprHead`, and `ContextWord` spellings from
+/// `compiler/syntax/parse/token/kinds.blood` (excluding wildcard `_` and `true`/`false`,
+/// which `syntax_constant` classifies as `.Constant`). Bidirectional parity with the compiler's
+/// token and scalar tables is enforced in `compiler/drive/skill_drift_tests.blood`.
+priv fn syntax_blood_keyword(word: str) -> bool {
+    match word.len() {
+        2u64 => match word.byte(0u64) {
+            97u8 => word == "as",
+            102u8 => word == "fn",
+            105u8 => word == "if" || word == "in" || word == "is",
+            _ => false,
+        },
+        3u64 => match word.byte(0u64) {
+            97u8 => word == "all",
+            102u8 => word == "for",
+            108u8 => word == "let",
+            109u8 => word == "mut",
+            112u8 => word == "pub",
+            116u8 => word == "try",
+            _ => false,
+        },
+        4u64 => match word.byte(0u64) {
+            83u8 => word == "Self",
+            99u8 => word == "copy",
+            101u8 => word == "else" || word == "enum",
+            102u8 => word == "fail" || word == "fork" || word == "from",
+            105u8 => word == "impl",
+            108u8 => word == "loop",
+            109u8 => word == "move",
+            112u8 => word == "priv" || word == "prop",
+            114u8 => word == "race",
+            115u8 => word == "self",
+            116u8 => word == "test" || word == "type",
+            118u8 => word == "view",
+            _ => false,
+        },
+        5u64 => match word.byte(0u64) {
+            98u8 => word == "break",
+            99u8 => word == "catch" || word == "const",
+            100u8 => word == "defer",
+            102u8 => word == "fails",
+            108u8 => word == "layer",
+            109u8 => word == "match",
+            110u8 => word == "needs",
+            113u8 => word == "quote",
+            114u8 => word == "recur",
+            115u8 => word == "scope",
+            116u8 => word == "trait",
+            119u8 => word == "where" || word == "while",
+            _ => false,
+        },
+        6u64 => match word.byte(0u64) {
+            97u8 => word == "assert",
+            98u8 => word == "bundle",
+            101u8 => word == "extern",
+            108u8 => word == "linear",
+            114u8 => word == "region" || word == "return",
+            115u8 => word == "struct",
+            _ => false,
+        },
+        7u64 => match word.byte(0u64) {
+            100u8 => word == "default",
+            101u8 => word == "ensures",
+            112u8 => word == "provide",
+            114u8 => word == "race_ok",
+            115u8 => word == "service",
+            _ => false,
+        },
+        8u64 => match word.byte(0u64) {
+            99u8 => word == "continue",
+            101u8 => word == "errdefer",
+            114u8 => word == "requires",
+            _ => false,
+        },
+        9u64 => word == "namespace" || word == "shareable",
+        12u64 => word == "with_timeout",
+        _ => false,
+    }
+}
+
+priv fn syntax_apply_template_scan(mut lexer: Lexer, scan: LexScan) -> Run {
+    if scan.closed {
+        if lexer.state is State.Template { .. } {
+            let outer_ws: WsCtx = lexer.load_ws()
+            lexer.state = .Normal
+            lexer.next_at = 0u32
+            lexer.next_fp = 0u64
+            if lexer.language is .WebScript { lexer.store_ws(outer_ws) }
+        } else {
+            lexer.state = .Normal
+        }
+        lexer.tpl_block = 0u16
+    } else {
+        let outer_ws: WsCtx = lexer.load_ws()
+        if lexer.language is .WebScript {
+            // Normalize `outer_ws` identically to the `.StringLit` transition that follows in
+            // `syntax_advance_ws`, restricting `prev` to `.Decl` or `.Disallow` (or `.Stmt` after
+            // `reset_ws`) so compact `syntax_tpl_pack_outer_ws` tags never collide.
+            outer_ws.finalize_pending_decl()
+            if outer_ws.prev() is .DeclType {
+                outer_ws.set_prev(.Decl)
+            } else if !(outer_ws.prev() is .Decl) {
+                outer_ws.set_prev(.Disallow)
+            }
+        }
+        lexer.state = State.Template {
+            depth: scan.depth.to_u8(),
+            in_block: scan.in_block,
+            quote: scan.quote,
+            ws_prev: scan.ws_prev_packed,
+            ctrl_mask: scan.ctrl_mask,
+            braces: scan.braces,
+            parens: scan.parens,
+        }
+        lexer.tpl_block = scan.block_mask
+        if lexer.language is .WebScript {
+            lexer.next_fp = scan.tpl_decl
+            lexer.next_at = SYNTAX_TPL_NEXT_TAG | (scan.tpl_for_hi & SYNTAX_TPL_FOR_HI_MASK)
+            lexer.store_ws(outer_ws)
+        } else {
+            lexer.next_fp = 0u64
+            lexer.next_at = 0u32
+        }
+    }
+    Run { end: scan.end, tone: .StringLit }
+}
+
+priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64, mut regex_budget: u64, ws_regex_ok: bool, shell_no_cmt: bool, shell_no_hd: bool) -> Run {
+    let lang = lexer.language
+    let jsx: bool = lexer.is_jsx()
+    let byte = bytes[at]
+    if lang is .Diff { return syntax_diff_run(mut lexer, bytes, at, n) }
+    if syntax_is_space(byte) || ((lang is .WebScript) && syntax_ws_space_len(bytes, at, n) > 0u64) {
+        if lang is .WebScript {
+            return Run { end: syntax_ws_next_nonspace(bytes, at, n), tone: .Space }
+        }
+        let j = at + 1u64
+        while j < n && syntax_is_space(bytes[j]) { j += 1u64 }
+        return Run { end: j, tone: .Space }
+    }
+    if lang is .Plain {
+        let j = at + 1u64
+        while j < n && !syntax_is_space(bytes[j]) { j += 1u64 }
+        return Run { end: j, tone: .Plain }
+    }
+    if has_slash_comment(lang)
+        && byte == 47u8 && at + 1u64 < n && bytes[at + 1u64] == 47u8 {
+        let ce: u64 = if lang is .WebScript { syntax_ws_line_comment_end(bytes, at + 2u64, n) } else { n }
+        if (lang is .C) && syntax_c_ends_with_splice(bytes, at + 2u64, n) {
+            lexer.state = .LineComment
+        }
+        return Run { end: ce, tone: .Comment }
+    }
+    if byte == 35u8 && has_hash_comment(lang)
+        && (!(lang is .Shell) || (!shell_no_cmt && syntax_shell_comment_ok(bytes, at))) {
+        return Run { end: n, tone: .Comment }
+    }
+    if lang is .Sql && byte == 45u8 && at + 1u64 < n && bytes[at + 1u64] == 45u8 {
+        return Run { end: n, tone: .Comment }
+    }
+    if syntax_has_block_comment(lang)
+        && byte == 47u8 && at + 1u64 < n && bytes[at + 1u64] == 42u8 {
+        if lang is .C {
+            return syntax_scan_c_block(mut lexer, bytes, at + 2u64, n, 1u64, false)
+        }
+        let scan = syntax_scan_block_from(bytes, at + 2u64, n, 1u64, syntax_nests_block_comment(lang))
+        if !scan.closed { lexer.state = State.BlockComment { depth: scan.depth } }
+        return Run { end: scan.end, tone: .Comment }
+    }
+    if lang is .WebScript && byte == 47u8 && ws_regex_ok {
+        let re_end = syntax_scan_regex(bytes, at + 1u64, n, mut regex_budget)
+        if re_end > 0u64 { return Run { end: re_end, tone: .StringLit } }
+    }
+    if lang is .C && byte == 35u8 && syntax_line_prefix_space(bytes, at) {
+        let j = at + 1u64
+        while j < n && (bytes[j] == 32u8 || bytes[j] == 9u8) { j += 1u64 }
+        while j < n && syntax_ident_cont(.C, bytes[j]) { j += 1u64 }
+        return Run { end: j, tone: .Keyword }
+    }
+    if has_at_attribute(lang) && byte == 64u8
+        && at + 1u64 < n && syntax_ident_start(lang, bytes[at + 1u64]) {
+        return Run { end: syntax_scan_word(lang, bytes, at + 1u64, n), tone: .Keyword }
+    }
+    if lang is .Blood && byte == 64u8 && at + 1u64 < n && bytes[at + 1u64] == 35u8 {
+        let j = at + 2u64
+        while j < n && syntax_is_lower_hex(bytes[j]) { j += 1u64 }
+        if j > at + 2u64 { return Run { end: j, tone: .Constant } }
+    }
+    if ((lang is .Python && (byte == 34u8 || byte == 39u8)) || ((lang is .Blood || lang is .Swift || lang is .Kotlin) && byte == 34u8))
+        && at + 2u64 < n && bytes[at + 1u64] == byte && bytes[at + 2u64] == byte {
+        let scan = syntax_scan_triple_from(bytes, at + 3u64, n, byte, !(lang is .Kotlin))
+        if !scan.closed {
+            lexer.state = if byte == 34u8 { .TripleDouble } else { .TripleSingle }
+        }
+        return Run { end: scan.end, tone: .StringLit }
+    }
+    if lang is .WebScript && byte == 96u8 {
+        let scan = syntax_scan_template_from(
+            bytes, line, at + 1u64, n, 1u8, [0u16; 8], [0u8; 8], 0u32, 0u16,
+            false, 0u8, syntax_tpl_pack_ws_prev(WsPrev.Allow, 0u32), 0u64, 0u32, jsx, false, mut regex_budget,
+        )
+        return syntax_apply_template_scan(mut lexer, scan)
+    }
+    if lang is .Shell && byte == 36u8 {
+        if at + 1u64 < n && bytes[at + 1u64] == 39u8 {
+            return syntax_scan_quote_run(mut lexer, bytes, at + 2u64, n, 39u8, .QuoteAnsiC)
+        }
+        let j = syntax_shell_dollar(mut lexer, bytes, line, at, n)
+        return Run { end: j, tone: if j > at + 1u64 { .Variable } else { .Operator } }
+    }
+    if byte == 34u8 {
+        if lang is .Json {
+            let scan = syntax_scan_quote_from(bytes, at + 1u64, n, 34u8, .Escaped)
+            let after = syntax_next_nonspace(bytes, scan.end, n)
+            let tone: Tone = if scan.closed && after < n && bytes[after] == 58u8 { .Property } else { .StringLit }
+            return Run { end: scan.end, tone: tone }
+        }
+        if lang is .Sql {
+            let run: Run = syntax_scan_quote_run(mut lexer, bytes, at + 1u64, n, 34u8, .QuoteDouble)
+            if !(lexer.state is .QuoteDouble) && run.end > at + 2u64 {
+                let inner_start: u64 = at + 1u64
+                let inner_end: u64 = run.end - 1u64
+                if syntax_sql_type(line[inner_start..inner_end]) {
+                    let after: u64 = syntax_next_nonspace(bytes, run.end, n)
+                    if (after >= n || bytes[after] != 46u8) && syntax_sql_in_cast_type(bytes, at) {
+                        return Run { end: run.end, tone: .Type }
+                    }
+                }
+            }
+            return run
+        }
+        if lang is .Shell {
+            return syntax_shell_double_quote(mut lexer, bytes, line, at + 1u64, n)
+        }
+        return syntax_scan_quote_run(mut lexer, bytes, at + 1u64, n, 34u8, .QuoteDouble)
+    }
+    if byte == 39u8 && !(lang is .Json || lang is .Swift) {
+        if lang is .Rust {
+            let end_char = syntax_rust_char_end(bytes, at, n)
+            if end_char > at + 1u64 { return Run { end: end_char, tone: .StringLit } }
+            if at + 1u64 < n && syntax_ident_start(.Rust, bytes[at + 1u64]) {
+                return Run { end: syntax_scan_word(.Rust, bytes, at + 1u64, n), tone: .Type }
+            }
+            return Run { end: at + 1u64, tone: .Punctuation }
+        }
+        return syntax_scan_quote_run(mut lexer, bytes, at + 1u64, n, 39u8, .QuoteSingle)
+    }
+    if lang is .Shell && byte == 92u8 {
+        if syntax_shell_is_eol_cont(bytes, at, n) {
+            if shell_no_cmt || (at > 0u64 && !syntax_shell_comment_ok(bytes, at)) {
+                lexer.flags = lexer.flags | SYNTAX_FLAG_SHELL_CONT_WORD
+            }
+            lexer.flags = lexer.flags | SYNTAX_FLAG_SHELL_EOL_CONT
+            return Run { end: n, tone: .Plain }
+        }
+        let end = if at + 1u64 < n { syntax_align(bytes, at + 2u64, n) } else { n }
+        return Run { end: end, tone: .Plain }
+    }
+    if syntax_is_digit(byte)
+        || (lang is .Json && byte == 45u8 && at + 1u64 < n && syntax_is_digit(bytes[at + 1u64])) {
+        let from = if syntax_is_digit(byte) { at } else { at + 1u64 }
+        return Run { end: syntax_scan_number(bytes, from, n), tone: .Number }
+    }
+    if lang is .Rust && (byte == 98u8 || byte == 99u8) && at + 2u64 < n
+        && bytes[at + 1u64] == 114u8 && (bytes[at + 2u64] == 34u8 || bytes[at + 2u64] == 35u8) {
+        let raw_end = syntax_try_raw_string(mut lexer, bytes, at + 1u64, n)
+        if raw_end > 0u64 { return Run { end: raw_end, tone: .StringLit } }
+    }
+    if (lang is .Blood || lang is .Rust) && byte == 114u8 && at + 1u64 < n {
+        let c1 = bytes[at + 1u64]
+        if c1 == 35u8 && at + 2u64 < n && syntax_ident_start(lang, bytes[at + 2u64]) {
+            let name_start = at + 2u64
+            let j = syntax_scan_word(lang, bytes, name_start, n)
+            let tone = syntax_classify_raw_ident(lang, line[name_start..j], bytes, at, name_start, j, n)
+            return Run { end: j, tone: tone }
+        }
+        if c1 == 34u8 || c1 == 35u8 {
+            let raw_end = syntax_try_raw_string(mut lexer, bytes, at, n)
+            if raw_end > 0u64 { return Run { end: raw_end, tone: .StringLit } }
+        }
+    }
+    if syntax_ident_start(lang, byte) {
+        let j = syntax_scan_word(lang, bytes, at, n)
+        let word = line[at..j]
+        let tone = syntax_classify_word(lang, word, bytes, at, j, n)
+        return Run { end: j, tone: tone }
+    }
+    if syntax_is_operator(byte) {
+        let end: u64 = syntax_scan_operator(lang, bytes, at, n)
+        if (lang is .Shell) && !shell_no_hd && !lexer.in_shell_arith()
+            && byte == 60u8 && at + 1u64 < n && bytes[at + 1u64] == 60u8
+            && !lexer.has_shell_heredoc_valid() && at < SYNTAX_NEXT_NONE.to_u64() {
+            lexer.record_shell_heredoc(bytes, at, n, mut regex_budget)
+        }
+        return Run { end, tone: .Operator }
+    }
+    if syntax_is_punctuation(byte) {
+        let j = at + 1u64
+        while j < n && syntax_is_punctuation(bytes[j]) {
+            if has_at_attribute(lang) && bytes[j] == 64u8 && j + 1u64 < n
+                && syntax_ident_start(lang, bytes[j + 1u64]) {
+                break
+            }
+            if lang is .Blood && bytes[j] == 64u8 && j + 2u64 < n && bytes[j + 1u64] == 35u8
+                && syntax_is_lower_hex(bytes[j + 2u64]) {
+                break
+            }
+            j += 1u64
+        }
+        if lang is .Shell { lexer.advance_shell_arith(bytes, at, j) }
+        return Run { end: j, tone: .Punctuation }
+    }
+    Run { end: syntax_align(bytes, at + 1u64, n), tone: .Plain }
+}
+
+/// Start lexing a line stream for the named language.
+/// JSX closing-tag disambiguation (`</tag>`) is enabled only for `jsx` and `tsx` (not `js`/`ts`).
+pub fn start(language: str) -> Lexer {
+    let (lo, hi) = syntax_trim_bounds(language)
+    let is_jsx: bool = lo < hi
+        && (syntax_word_ci(language[lo..hi], "jsx") || syntax_word_ci(language[lo..hi], "tsx"))
+    Lexer {
+        language: lang_from_name(language),
+        flags: if is_jsx { SYNTAX_FLAG_JSX } else { 0u8 },
+        state: .Normal,
+    }
+}
+
+/// Resets all cross-line lexer state and companion metadata back to `.Normal`, keeping the
+/// configured language and JSX/TSX mode (matching a fresh `start` call).
+pub fn Lexer.reset(mut lexer: Lexer) {
+    let lang: Lang = lexer.language
+    let keep_flags: u8 = if lang is .WebScript { lexer.flags & SYNTAX_FLAG_JSX } else { 0u8 }
+    lexer = Lexer {
+        language: lang,
+        flags: keep_flags,
+        state: .Normal,
+    }
+}
+
+priv fn syntax_advance_ws(mut lexer: Lexer, bytes: [u8], line: str, start: u64, end: u64, tone: Tone) {
+    let ws: WsCtx = lexer.load_ws()
+    let for_hi: u32 = (lexer.flags.to_u32() >> 1u32) & 0x7Fu32
+    let next_hi: u32 = ws.advance_with_for(bytes, line, start, end, tone, for_hi, SYNTAX_WS_FOR_EXT_BITS)
+    lexer.store_ws(ws)
+    lexer.flags = (lexer.flags & SYNTAX_FLAG_JSX) | ((next_hi & 0x7Fu32) << 1u32).to_u8()
+}
+
+/// Advances WebScript `WsCtx` for a run, keeping `SYNTAX_WS_AUX_PEND_TS_MOD_BODY` alive across
+/// continuation lines of a backslash-continued ambient module specifier string (demoting `_LS`).
+priv fn syntax_advance_ws_run(
+    mut lexer: Lexer, bytes: [u8], line: str, start: u64, end: u64, tone: Tone, resumed_quote: bool,
+) {
+    if resumed_quote {
+        let ws: WsCtx = lexer.load_ws()
+        if ws.prev() is .Disallow {
+            let t: u32 = ws.aux_tag()
+            if t == SYNTAX_WS_AUX_PEND_TS_MOD_BODY || t == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS {
+                if t == SYNTAX_WS_AUX_PEND_TS_MOD_BODY_LS {
+                    ws.set_aux(SYNTAX_WS_AUX_PEND_TS_MOD_BODY)
+                    lexer.store_ws(ws)
+                }
+                return
+            }
+        }
+    }
+    syntax_advance_ws(mut lexer, bytes, line, start, end, tone)
+}
+
+priv fn syntax_fnv_step(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(SYNTAX_FNV_PRIME)
+}
+
+priv fn syntax_fnv_range(bytes: [u8], lo: u64, hi: u64, seed: u64) -> u64 {
+    let h: u64 = seed
+    let i: u64 = lo
+    while i < hi {
+        h = syntax_fnv_step(h, bytes[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+
+/// Computes a 64-bit FNV-1a fingerprint over the full slice `bytes[0..n]` mixed with `n`.
+/// WebScript callers invoke this only when `line.len() <= SYNTAX_REGEX_NEXT_CAP`.
+priv fn syntax_line_fp(bytes: [u8], n: u64) -> u64 {
+    let h: u64 = syntax_fnv_step(SYNTAX_FNV_BASIS, n)
+    syntax_fnv_range(bytes, 0u64, n, h)
+}
+
+/// Computes the 64-bit FNV-1a fingerprint covering `line_len` and the entire prefix
+/// `bytes[0..end]`, matching the running hash accumulated across contiguous shell `next` calls.
+priv fn syntax_shell_prefix_fp(bytes: [u8], end: u64, line_len: u64) -> u64 {
+    let h: u64 = syntax_fnv_step(SYNTAX_FNV_BASIS, line_len)
+    syntax_fnv_range(bytes, 0u64, end, h)
+}
+
+/// Computes the 16-bit XOR-folded FNV-1a boundary/lookahead tag over `line_len` and
+/// `bytes[max(0, cursor - 2)..hi]` (covering 2 bytes behind `cursor` for `</`/`??` lookbehind
+/// and up to `SYNTAX_REGEX_NEXT_CAP` bytes ahead for token merges, failed regex probes, and JSX
+/// closing-tag scans). Verified on every long-line WebScript entry to reject length edits,
+/// suffix edits, and ABA edit-and-revert splices inside the active window.
+priv fn syntax_ws_look_tag(bytes: [u8], cursor: u64, hi: u64, line_len: u64) -> u64 {
+    let lo: u64 = if cursor >= 2u64 { cursor - 2u64 } else { 0u64 }
+    let h: u64 = syntax_fnv_range(bytes, lo, hi, syntax_fnv_step(SYNTAX_FNV_BASIS, line_len))
+    (h ^ (h >> 16u64) ^ (h >> 32u64) ^ (h >> 48u64)) & 0xFFFFu64
+}
+
+/// Context-driven lexer step (always uses `lexer.load_ws()`, never calls `syntax_ws_regex_probe_jsx`).
+priv fn syntax_next_ctx(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64, mut regex_budget: u64) -> Run {
+    let shell_no_cmt: bool = if lexer.language is .Shell {
+        let had: bool = lexer.has_shell_no_cmt()
+        let had_cont: bool = (at == 0u64) && lexer.has_shell_cont_word()
+        lexer.clear_shell_no_cmt_flag()
+        lexer.clear_shell_cont_word()
+        had || had_cont
+    } else {
+        false
+    }
+    if lexer.state is .Normal {
+        let ws_ok: bool = (lexer.language is .WebScript) && bytes[at] == 47u8
+            && lexer.load_ws().allows_regex(bytes, at, n, lexer.is_jsx())
+        return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, ws_ok, shell_no_cmt, false)
+    }
+    if lexer.state is State.DiffHunk { .. } { return syntax_diff_run(mut lexer, bytes, at, n) }
+    if lexer.state is State.ShellSub { depth, cont_word, frames } {
+        let is_dq: bool = depth > 0u8 && (frames[0u64] & SH_KIND_MASK) == SH_OUTER_DQ
+        let end: u64 = syntax_shell_scan(mut lexer, bytes, line, at, n, frames, depth, (at == 0u64) && cont_word, cont_word)
+        return Run { end, tone: if is_dq { .StringLit } else { .Variable } }
+    }
+    if lexer.state is State.Heredoc { hash, len, strip_tabs, delim } {
+        return syntax_shell_heredoc_run(mut lexer, bytes, at, n, hash, len, strip_tabs, delim)
+    }
+    if lexer.state is State.HeredocPending { hash, len, strip_tabs, delim } {
+        let pending: State = State.HeredocPending { hash, len, strip_tabs, delim }
+        lexer.state = .Normal
+        let run: Run = syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, false, shell_no_cmt, true)
+        if lexer.state is .Normal {
+            lexer.state = pending
+        } else {
+            lexer.clear_shell_hd_delim_cont()
+        }
+        lexer.clear_shell_heredoc()
+        return run
+    }
+    if lexer.state is .LineComment {
+        if !syntax_c_ends_with_splice(bytes, 0u64, n) { lexer.state = .Normal }
+        return Run { end: n, tone: .Comment }
+    }
+    if lexer.state is State.BlockComment { depth: depth } {
+        if lexer.language is .C {
+            return syntax_scan_c_block(mut lexer, bytes, at, n, depth, true)
+        }
+        let scan = syntax_scan_block_from(bytes, at, n, depth, syntax_nests_block_comment(lexer.language))
+        if scan.closed { lexer.state = .Normal } else { lexer.state = State.BlockComment { depth: scan.depth } }
+        return Run { end: scan.end, tone: .Comment }
+    }
+    if lexer.state is State.Template { depth, in_block, quote, ws_prev, ctrl_mask, braces, parens } {
+        let tpl_block: u16 = lexer.tpl_block
+        let tpl_decl: u64 = lexer.tpl_decl()
+        let tpl_for_hi: u32 = lexer.tpl_for_hi()
+        let jsx: bool = lexer.is_jsx()
+        let scan = syntax_scan_template_from(
+            bytes, line, at, n, depth, braces, parens, ctrl_mask, tpl_block,
+            in_block, quote, ws_prev, tpl_decl, tpl_for_hi, jsx, at == 0u64, mut regex_budget,
+        )
+        return syntax_apply_template_scan(mut lexer, scan)
+    }
+    if lexer.state is .TripleDouble {
+        let scan = syntax_scan_triple_from(bytes, at, n, 34u8, !(lexer.language is .Kotlin))
+        if scan.closed { lexer.state = .Normal }
+        return Run { end: scan.end, tone: .StringLit }
+    }
+    if lexer.state is .TripleSingle {
+        let scan = syntax_scan_triple_from(bytes, at, n, 39u8, true)
+        if scan.closed { lexer.state = .Normal }
+        return Run { end: scan.end, tone: .StringLit }
+    }
+    if lexer.state is .QuoteDouble {
+        if lexer.language is .Shell {
+            return syntax_shell_double_quote(mut lexer, bytes, line, at, n)
+        }
+        return syntax_scan_quote_run(mut lexer, bytes, at, n, 34u8, .QuoteDouble)
+    }
+    if lexer.state is .QuoteAnsiC {
+        return syntax_scan_quote_run(mut lexer, bytes, at, n, 39u8, .QuoteAnsiC)
+    }
+    if lexer.state is State.RawString { hashes: hashes } {
+        let scan = syntax_scan_raw_from(bytes, at, n, hashes)
+        if scan.closed { lexer.state = .Normal }
+        return Run { end: scan.end, tone: .StringLit }
+    }
+    syntax_scan_quote_run(mut lexer, bytes, at, n, 39u8, .QuoteSingle)
+}
+
+priv fn syntax_next_inner(mut lexer: Lexer, line: str, start_at: u64, mut regex_budget: u64, use_ctx: bool) -> Run {
+    let n = line.len()
+    if n == 0u64 {
+        if syntax_is_line_continued_quote(lexer.language, lexer.state) || (lexer.state is .LineComment) {
+            lexer.state = .Normal
+            if lexer.language is .C { lexer.set_c_esc(false) }
+        } else if (lexer.language is .C) && (lexer.state is State.BlockComment { .. }) {
+            lexer.set_c_block_star(false)
+        } else if lexer.state is State.Template { depth, in_block, quote, ws_prev, ctrl_mask, braces, parens } {
+            if !in_block && quote != 0u8 {
+                lexer.state = State.Template { depth, in_block, quote: 0u8, ws_prev, ctrl_mask, braces, parens }
+            }
+        } else if lexer.state is State.ShellSub { depth, cont_word, frames } {
+            let updated: [u8; 30] = frames
+            let changed: bool = false
+            let d: u64 = depth.to_u64()
+            if d >= 1u64 && d <= SYNTAX_SHELL_SAVE_DEPTH {
+                let pf: u8 = updated[d - 1u64]
+                if syntax_sh_has_pend_kw(pf) {
+                    if cont_word {
+                        if (pf & SH_KIND_MASK) == SH_CASE_IN {
+                            updated[d - 1u64] = SH_CASE_PAT | SH_CMD_POS
+                        } else {
+                            d -= 1u64
+                        }
+                    } else {
+                        updated[d - 1u64] = pf & (0xFFu8 ^ SH_PEND_KW)
+                    }
+                    changed = true
+                }
+            }
+            if d >= 1u64 && d <= SYNTAX_SHELL_SAVE_DEPTH {
+                let tf: u8 = updated[d - 1u64]
+                let tk: u8 = tf & SH_KIND_MASK
+                if (tf & SH_QUOTE_MASK) == SH_Q_NONE
+                    && (tk == SH_CMD || tk == SH_SUB || tk == SH_CASE_BODY) {
+                    let want: u8 = tk | SH_CMD_POS
+                    if tf != want {
+                        updated[d - 1u64] = want
+                        changed = true
+                    }
+                }
+            }
+            if d == 0u64 {
+                lexer.state = .Normal
+            } else if cont_word || changed {
+                lexer.state = State.ShellSub { depth: d.to_u8(), cont_word: false, frames: updated }
+            }
+        } else if lexer.state is State.Heredoc { len, .. } {
+            if len == 0u16 { lexer.state = .Normal }
+        } else if lexer.state is State.HeredocPending { hash, len, strip_tabs, delim } {
+            let was_cont: bool = lexer.has_shell_hd_delim_cont()
+            lexer.clear_shell_hd_delim_cont()
+            if was_cont && len == 0u16 {
+                lexer.state = .Normal
+            } else {
+                let final_hash: u64 = if was_cont { syntax_fnv_step(hash, len.to_u64()) } else { hash }
+                lexer.state = State.Heredoc { hash: final_hash, len, strip_tabs, delim }
+            }
+        } else if lexer.state is State.DiffHunk { old_rem, new_rem } {
+            let o: u64 = if old_rem > 0u64 { old_rem - 1u64 } else { 0u64 }
+            let r: u64 = if new_rem > 0u64 { new_rem - 1u64 } else { 0u64 }
+            lexer.state = if o == 0u64 && r == 0u64 { .Normal } else { State.DiffHunk { old_rem: o, new_rem: r } }
+        }
+        return Run { end: 0u64, tone: .Plain }
+    }
+    if start_at >= n { return Run { end: n, tone: .Plain } }
+    let bytes: [u8] = line
+    let at = syntax_align(bytes, start_at, n)
+    if at >= n { return Run { end: n, tone: .Plain } }
+    if !use_ctx && (lexer.state is .Normal) && (lexer.language is .WebScript) && bytes[at] == 47u8 {
+        let is_cmt: bool = at + 1u64 < n && (bytes[at + 1u64] == 47u8 || bytes[at + 1u64] == 42u8)
+        let jsx: bool = lexer.is_jsx()
+        let ok: bool = !is_cmt && syntax_ws_regex_allowed(bytes, line, at, n, jsx)
+        return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, ok, false, false)
+    }
+    if !use_ctx && ((lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. }))
+        && (lexer.language is .Shell) && bytes[at] == 35u8 {
+        if !lexer.has_shell_no_cmt() && at > 0u64 && bytes[at - 1u64] == 41u8
+            && syntax_shell_comment_ok(bytes, at)
+            && syntax_shell_is_cmdsub_close(line, at - 1u64) {
+            let hd_pend: bool = lexer.state is State.HeredocPending { .. }
+            return syntax_normal(mut lexer, bytes, line, at, n, mut regex_budget, false, true, hd_pend)
+        }
+    }
+    syntax_next_ctx(mut lexer, bytes, line, at, n, mut regex_budget)
+}
+
+/// Lex the next run from `line` at or after byte offset `start_at` (zero heap allocation).
+///
+/// Contiguous sequential calls (including starting at offset `0` of the next line after reaching
+/// EOL) preserve cross-line WebScript `WsCtx` and Shell state:
+/// - **Lines `<= 1024` bytes (`SYNTAX_REGEX_NEXT_CAP`):** WebScript verifies the full line with a
+///   32-bit FNV-1a fingerprint (top 32 bits of `next_fp` hold `WsCtx.ext`); Shell verifies
+///   `bytes[0..at]` with a 64-bit fingerprint and replays `0..at` on mismatch or unescaped `<<`,
+///   `((`, `))` straddling `at` for replayable line entries (`.Normal`, `.QuoteDouble`,
+///   `.QuoteSingle`, `.QuoteAnsiC`). Non-replayable entries (`SH_ENTRY_OTHER`, e.g. lines resuming
+///   from `State.ShellSub`, and `SH_ENTRY_NOFP` fresh continuations past `1024`) clear pending
+///   heredoc/arithmetic state on mismatch and cannot replay `0..at` on ambiguous `))` straddles,
+///   while still updating unescaped straddling `<<` and `((` directly.
+/// - **Lines `> 1024` bytes:** WebScript packs an exact 11-bit lookahead span `ahead`
+///   (`1..=1024`), a 16-bit XOR-folded FNV-1a window tag over `(n, bytes[max(0, at - 2)..at + ahead])`
+///   (covering `</`/`??` lookbehind, at least `4` boundary bytes, and the furthest byte read by
+///   any prior failed regex probe or JSX `</` scan), and a 21-bit running FNV-1a consumed-prefix
+///   hash over `(n, bytes[0..at])` across `tpl_block` and `next_fp[0..31]`. Every entry verifies
+///   the 16-bit window tag in `O(ahead)` (rejecting length changes, suffix edits, and ABA splices
+///   before running `syntax_next_inner`), verifies `consumed_fp` on every call with `at <= 1024`,
+///   and verifies `consumed_fp` once at EOL when the final run started past `1024`. Tracked calls
+///   keep using `WsCtx` for `/` (avoiding unverified backward reads into `0..at` and matching
+///   `lex_line` on unchanged long lines); any rejected, skipped, or past-EOF (including
+///   UTF-8-aligned-to-EOF or `start_at > 0` on an empty line) mid-line cursor marks the lexer as
+///   mismatched until the next line-start (`at == 0`) or `lex_line`, preserving completed-line
+///   cursors while resetting `WsCtx` and
+///   suppressing newly opened multiline states from leaking across lines. Shell (64-bit) advances
+///   a running FNV-1a prefix hash over `bytes[0..at]`, verified on every call with `at <= 1024`
+///   and once at EOL past `1024`.
+/// - **WebScript `WsCtx` bounds:** within the fixed 64-byte `Lexer` (alongside 12-bit
+///   `ctrl_mask`/`block_mask` and 15-bit `for_mask`), 32-bit `WsCtx.ext` stacks up to 4
+///   simultaneously active nested `switch` `case` labels (`case_depth` `1..=14`, `case_state`
+///   `1..=14`, balancing up to 13 nested `?`/`:` ternaries per label; a 14th nested `?` pops that
+///   label conservatively instead of clamping). All 4 labels survive plain top-level multiline
+///   templates losslessly; nested `${...}` templates compact the innermost label plus one enclosing
+///   `case_state == 1` depth into 12-bit `ext12` when the slot fits, and fall back to the innermost
+///   label (`case_state` `1..=3`, `case_delta` `0..=4`) when `hi_used > 19`.
+/// - **Non-cached mid-line calls:** invalidate the cursor; WebScript replays `0..start_at` when
+///   `<= 1024` bytes and otherwise runs a bounded backward probe (disallowing regex when unknown).
+/// - **Shell heredoc bound:** within the fixed 64-byte `Lexer`, at most one pending heredoc is
+///   tracked per logical command line, and a heredoc opener combined with an unclosed multiline
+///   quoted argument on the same line is not retained across the quote break.
+///
+/// Use `lex_line` for single-pass O(n) lexing with a shared `line.len()` probe budget and no
+/// per-call fingerprinting.
+pub fn next(mut lexer: Lexer, line: str, start_at: u64) -> Run {
+    let budget: u64 = SYNTAX_REGEX_NEXT_CAP
+    let n: u64 = line.len()
+    let is_ws: bool = lexer.language is .WebScript
+    let is_shell: bool = lexer.language is .Shell
+    if n == 0u64 && start_at == 0u64 {
+        let run: Run = syntax_next_inner(mut lexer, line, 0u64, mut budget, true)
+        if is_ws {
+            if !lexer.is_next_at_zero() {
+                lexer.reset_ws()
+            } else {
+                lexer.clear_ws_line_start()
+            }
+        }
+        if is_shell {
+            if lexer.next_at != 0u32 { lexer.clear_shell_arith() }
+            lexer.clear_shell_entry()
+            lexer.clear_shell_cont_word()
+            lexer.clear_shell_heredoc()
+            lexer.clear_shell_eol_cont()
+            lexer.clear_shell_no_cmt()
+        }
+        lexer.clear_next_fp()
+        lexer.clear_next_at()
+        return run
+    }
+    if start_at >= n {
+        if is_ws {
+            lexer.ws_invalidate_at_eof()
+        } else if is_shell {
+            lexer.clear_shell_at_eof()
+        }
+        return Run { end: n, tone: .Plain }
+    }
+    if !is_ws {
+        if is_shell {
+            let bytes: [u8] = line
+            let at: u64 = syntax_align(bytes, start_at, n)
+            if at >= n {
+                lexer.clear_shell_at_eof()
+                return Run { end: n, tone: .Plain }
+            }
+            let prev_next_at: u32 = lexer.next_at
+            let is_cont: bool = at > 0u64
+                && prev_next_at != SYNTAX_NEXT_NONE
+                && prev_next_at.to_u64() == at
+            let prev_hd_at: u64 = 0u64
+            let keep_hd: bool = false
+            let hd_dropped: bool = false
+            let can_replay_jump: bool = false
+            let prev_fp: u64 = if at == 0u64 {
+                if prev_next_at != 0u32 {
+                    lexer.clear_shell_cont_word()
+                    lexer.clear_shell_arith()
+                }
+                lexer.save_shell_entry()
+                lexer.clear_shell_heredoc()
+                lexer.clear_shell_eol_cont()
+                lexer.clear_shell_no_cmt()
+                syntax_fnv_step(SYNTAX_FNV_BASIS, n)
+            } else {
+                lexer.clear_shell_cont_word()
+                lexer.clear_shell_eol_cont()
+                let hd_at: u64 = lexer.shell_heredoc_at()
+                let had_prev_hd: bool = lexer.has_shell_heredoc()
+                let hd_at_open: bool = had_prev_hd
+                    && hd_at + 1u64 < at
+                    && syntax_shell_is_heredoc_open_capped(
+                        bytes,
+                        hd_at,
+                        n,
+                        if at > SYNTAX_REGEX_NEXT_CAP { 32u64 } else { hd_at },
+                        true,
+                    )
+                keep_hd = hd_at_open
+                    && syntax_shell_hd_tag(bytes, hd_at, n) == lexer.tpl_block
+                prev_hd_at = hd_at
+                hd_dropped = had_prev_hd && !keep_hd
+                if !keep_hd { lexer.clear_shell_heredoc() }
+                let has_saved_entry: bool = prev_next_at != 0u32 && prev_next_at != SYNTAX_NEXT_NONE
+                let jumped_into_hd: bool = hd_dropped && prev_hd_at < at && at <= prev_hd_at + 1u64
+                can_replay_jump = !is_cont
+                    && (keep_hd || jumped_into_hd)
+                    && at <= SYNTAX_REGEX_NEXT_CAP
+                    && has_saved_entry
+                    && lexer.shell_entry_mode() <= SH_ENTRY_ANSIC
+                if !is_cont && !can_replay_jump && prev_next_at != 0u32 {
+                    lexer.clear_shell_arith()
+                }
+                if is_cont { lexer.next_fp } else { 0u64 }
+            }
+            let need_no_cmt: bool = bytes[at] == 35u8
+                || (bytes[at] == 92u8 && syntax_shell_is_eol_cont(bytes, at, n))
+            let check_no_cmt: bool = is_cont
+                && lexer.has_shell_no_cmt()
+                && bytes[at - 1u64] == 41u8
+                && need_no_cmt
+            let is_hd_open: bool = bytes[at] == 60u8 && at + 1u64 < n && bytes[at + 1u64] == 60u8
+            let keep_no_cmt: bool = false
+            let replayed_shell: bool = false
+            let straddle: Run = Run { end: 0u64, tone: .Plain }
+            let fp_verified: bool = false
+            let track_fp: bool = at == 0u64 || is_cont
+            let run_fp: u64 = prev_fp
+            let entry_in: u8 = lexer.shell_entry_mode()
+            let entry_replayable: bool = entry_in <= SH_ENTRY_ANSIC
+            let straddle_lt_only: bool = is_cont && bytes[at - 1u64] == 60u8 && bytes[at] == 60u8
+            let straddle_arith_open_only: bool = is_cont && bytes[at - 1u64] == 40u8 && bytes[at] == 40u8
+            let straddle_arith_raw: bool = straddle_arith_open_only
+                || (is_cont && bytes[at - 1u64] == 41u8 && bytes[at] == 41u8)
+            let straddle_pair_raw: bool = straddle_lt_only || straddle_arith_raw
+            // Disjoint backward walks across distinct `<`/`(`/`)` boundaries keep total work O(n).
+            let straddle_lt_escaped: bool = straddle_pair_raw && syntax_shell_is_escaped(bytes, at - 1u64)
+            let straddle_lt: bool = straddle_lt_only && !straddle_lt_escaped
+            let straddle_arith_open: bool = straddle_arith_open_only && !straddle_lt_escaped
+            let straddle_pair: bool = straddle_pair_raw && !straddle_lt_escaped
+            let cont_ok: bool = false
+            let fix_arith_open: bool = false
+            if is_cont && at <= SYNTAX_REGEX_NEXT_CAP {
+                let got_fp: u64 = syntax_shell_prefix_fp(bytes, at, n)
+                fp_verified = true
+                if got_fp == prev_fp && !straddle_pair {
+                    cont_ok = true
+                    keep_no_cmt = check_no_cmt
+                    if (hd_dropped || (keep_hd && is_hd_open && n - prev_hd_at > 32u64))
+                        && !(lexer.state is State.HeredocPending { .. })
+                        && prev_hd_at + 1u64 < at {
+                        lexer.clear_shell_heredoc()
+                        lexer.record_shell_heredoc(bytes, prev_hd_at, n, mut budget)
+                    }
+                } else {
+                    run_fp = got_fp
+                    if entry_replayable {
+                        replayed_shell = true
+                        straddle = syntax_apply_shell_replay(mut lexer, bytes, line, at, n)
+                        keep_no_cmt = lexer.has_shell_no_cmt()
+                    } else if got_fp != prev_fp {
+                        lexer.clear_shell_heredoc()
+                        lexer.set_shell_arith(0u32)
+                    } else {
+                        if straddle_lt {
+                            // Restore any dropped earlier candidate, or refresh a retained >32-byte
+                            // candidate whose suffix may have changed after `<<`, before recording the
+                            // straddling opener (e.g. `) cat <<A x< EOF` -> `) cat <<A x<<EOF` or
+                            // `) cat <<...'' x< EOF` -> `...AA x<<EOF` under `SH_ENTRY_OTHER`).
+                            if (hd_dropped || (keep_hd && n - prev_hd_at > 32u64))
+                                && !(lexer.state is State.HeredocPending { .. })
+                                && prev_hd_at + 1u64 < at
+                                && syntax_shell_is_heredoc_open(bytes, prev_hd_at, n) {
+                                lexer.clear_shell_heredoc()
+                                lexer.record_shell_heredoc(bytes, prev_hd_at, n, mut budget)
+                            }
+                            if !lexer.has_shell_heredoc_valid()
+                                && (lexer.state is .Normal)
+                                && !lexer.in_shell_arith()
+                                && syntax_shell_is_heredoc_open(bytes, at - 1u64, n) {
+                                lexer.record_shell_heredoc(bytes, at - 1u64, n, mut budget)
+                            }
+                        }
+                        if straddle_arith_open
+                            && ((lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. }))
+                            && !lexer.in_shell_arith() {
+                            fix_arith_open = true
+                        }
+                    }
+                }
+            } else if is_cont {
+                let tag_ok: bool = if entry_in == SH_ENTRY_NOFP {
+                    syntax_shell_tail_fp(bytes, at, n) == prev_fp
+                } else {
+                    true
+                }
+                if !tag_ok {
+                    lexer.clear_shell_heredoc()
+                    lexer.set_shell_arith(0u32)
+                    track_fp = false
+                } else {
+                    keep_no_cmt = check_no_cmt
+                    let hd_cand_at: u64 = if is_hd_open { at } else if straddle_lt { at - 1u64 } else { n }
+                    if !(lexer.state is State.HeredocPending { .. })
+                        && prev_hd_at + 1u64 < at
+                        && (keep_hd || (hd_dropped && syntax_shell_is_heredoc_open(bytes, prev_hd_at, n))) {
+                        if hd_dropped {
+                            lexer.record_shell_heredoc(bytes, prev_hd_at, n, mut budget)
+                        } else if keep_hd
+                            && hd_cand_at < n
+                            && !lexer.has_shell_heredoc_valid()
+                            && (lexer.state is .Normal)
+                            && !lexer.in_shell_arith()
+                            && n - prev_hd_at > 32u64
+                            && syntax_shell_is_heredoc_open(bytes, hd_cand_at, n) {
+                            // Refresh an earlier invalid candidate (>32 bytes wide, whose suffix may have
+                            // been edited after `<<` without altering `next_fp`) only when this later
+                            // `<<` is itself valid/exhausted; afterward either `prev_hd_at` or `hd_cand_at`
+                            // is recorded valid, so this probe fires at most once per line (strictly O(n)).
+                            let probe_b: u64 = budget
+                            if !(syntax_shell_parse_heredoc_budgeted(bytes, hd_cand_at, n, mut probe_b) is .Invalid) {
+                                let refresh_b: u64 = SYNTAX_REGEX_NEXT_CAP
+                                lexer.clear_shell_heredoc()
+                                lexer.record_shell_heredoc(bytes, prev_hd_at, n, mut refresh_b)
+                            }
+                        }
+                    }
+                    if straddle_pair && entry_replayable {
+                        // Suffix edit `x< EOF` -> `x<<EOF` or `( x` -> `((x` / `))` past
+                        // 1024 keeps `next_fp` unchanged; perturb `run_fp` so EOL runs one O(n) replay.
+                        run_fp = run_fp ^ 1u64
+                    }
+                    if straddle_lt {
+                        if !lexer.has_shell_heredoc_valid()
+                            && (lexer.state is .Normal)
+                            && !lexer.in_shell_arith()
+                            && syntax_shell_is_heredoc_open(bytes, at - 1u64, n) {
+                            lexer.record_shell_heredoc(bytes, at - 1u64, n, mut budget)
+                        }
+                    }
+                    if !entry_replayable && straddle_arith_open
+                        && ((lexer.state is .Normal) || (lexer.state is State.HeredocPending { .. }))
+                        && !lexer.in_shell_arith() {
+                        fix_arith_open = true
+                    }
+                }
+            } else if !is_cont && (keep_hd || can_replay_jump) {
+                if can_replay_jump {
+                    replayed_shell = true
+                    straddle = syntax_apply_shell_replay(mut lexer, bytes, line, at, n)
+                    keep_no_cmt = lexer.has_shell_no_cmt()
+                } else {
+                    lexer.clear_shell_heredoc()
+                }
+            }
+            if !keep_no_cmt { lexer.clear_shell_no_cmt_flag() }
+            let prev_state: State = lexer.state
+            let prev_hd_delim_cont: bool = lexer.has_shell_hd_delim_cont()
+            let had_hd: bool = lexer.has_shell_heredoc()
+            let run: Run = if straddle.end > at {
+                straddle
+            } else {
+                syntax_next_inner(mut lexer, line, at, mut budget, keep_no_cmt || replayed_shell || cont_ok)
+            }
+            let end: u64 = if run.end > n { n } else { run.end }
+            if fix_arith_open && (run.tone is .Punctuation) {
+                lexer.set_shell_arith(0u32)
+                lexer.advance_shell_arith(bytes, at - 1u64, end)
+            }
+            if end == n {
+                let was_hd_pending: bool = prev_state is State.HeredocPending { .. }
+                let entry_mode: u8 = lexer.shell_entry_mode()
+                let entry_arith: u32 = lexer.shell_entry_arith()
+                let eol_replayable: bool = entry_mode <= SH_ENTRY_ANSIC
+                let fp_ok: bool = true
+                if is_cont && !fp_verified {
+                    let mismatch: bool = if entry_mode == SH_ENTRY_NOFP {
+                        syntax_shell_tail_fp(bytes, at, n) != prev_fp
+                    } else {
+                        syntax_shell_prefix_fp(bytes, at, n) != prev_fp || (eol_replayable && straddle_pair)
+                    }
+                    if mismatch {
+                        fp_ok = false
+                        if had_hd || entry_mode == SH_ENTRY_NOFP { lexer.clear_shell_heredoc() }
+                        lexer.clear_shell_arith()
+                    }
+                }
+                let do_replay: bool = false
+                let rep_from: u64 = 0u64
+                let rep_arith: u32 = entry_arith
+                let rep_mode: u8 = entry_mode
+                if !fp_ok && eol_replayable {
+                    do_replay = true
+                } else {
+                    let was_valid_hd: bool = lexer.has_shell_heredoc_valid()
+                    let was_hd_pos: u64 = lexer.shell_heredoc_at()
+                    lexer.commit_shell_heredoc(bytes, n)
+                    let can_replay: bool = if !eol_replayable {
+                        was_hd_pos < n && syntax_shell_is_heredoc_open(bytes, was_hd_pos, n)
+                    } else {
+                        true
+                    }
+                    if was_valid_hd && !was_hd_pending && (lexer.state is .Normal) && fp_ok
+                        && can_replay && n > SYNTAX_REGEX_NEXT_CAP {
+                        // `record_shell_heredoc` runs only in `.Normal` with `arith == 0` and no
+                        // earlier valid heredoc, so even when line entry was non-replayable (e.g.
+                        // `State.ShellSub` or `SH_ENTRY_NOFP`), replaying from `was_hd_pos` is exact.
+                        do_replay = true
+                        if !eol_replayable {
+                            rep_from = was_hd_pos
+                            rep_arith = 0u32
+                            rep_mode = SH_ENTRY_NORMAL
+                        }
+                    }
+                }
+                if do_replay {
+                    let rep: ShellReplay = syntax_shell_replay_range(line, rep_from, n, rep_arith, rep_mode, !was_hd_pending, n)
+                    let rlex: Lexer = rep.lexer
+                    if was_hd_pending && (rlex.state is .Normal) {
+                        lexer.state = prev_state
+                        let rflags: u8 = (lexer.flags & SYNTAX_FLAG_SHELL_ENTRY_MASK)
+                            | (rlex.flags & SYNTAX_FLAG_SHELL_KEEP_MASK)
+                        lexer.flags = if prev_hd_delim_cont {
+                            rflags | SYNTAX_FLAG_SHELL_HD_DELIM_CONT
+                        } else {
+                            rflags
+                        }
+                        lexer.clear_shell_heredoc()
+                        lexer.set_shell_arith(rlex.shell_arith())
+                        lexer.commit_shell_heredoc(bytes, n)
+                    } else {
+                        rlex.commit_shell_heredoc(bytes, n)
+                        lexer.clear_shell_heredoc()
+                        lexer.state = rlex.state
+                        lexer.flags = (lexer.flags & SYNTAX_FLAG_SHELL_ENTRY_MASK)
+                            | (rlex.flags & SYNTAX_FLAG_SHELL_KEEP_MASK)
+                        lexer.set_shell_arith(rlex.shell_arith())
+                    }
+                }
+                lexer.clear_shell_no_cmt_flag()
+                lexer.clear_shell_entry()
+                lexer.next_at = 0u32
+                lexer.next_fp = 0u64
+            } else if end > at && end < SYNTAX_NEXT_NONE.to_u64() {
+                lexer.clear_shell_cont_word()
+                lexer.clear_shell_eol_cont()
+                let save_no_cmt: bool = lexer.has_shell_no_cmt()
+                    && bytes[end - 1u64] == 41u8
+                if !save_no_cmt { lexer.clear_shell_no_cmt_flag() }
+                if track_fp {
+                    lexer.next_at = end.to_u32()
+                    lexer.next_fp = if lexer.shell_entry_mode() == SH_ENTRY_NOFP {
+                        syntax_shell_tail_fp(bytes, end, n)
+                    } else {
+                        syntax_fnv_range(bytes, at, end, run_fp)
+                    }
+                } else if replayed_shell || save_no_cmt {
+                    if !replayed_shell {
+                        lexer.clear_shell_entry()
+                        lexer.set_shell_entry_mode(if end > SYNTAX_REGEX_NEXT_CAP { SH_ENTRY_NOFP } else { SH_ENTRY_OTHER })
+                    }
+                    lexer.next_at = end.to_u32()
+                    lexer.next_fp = if lexer.shell_entry_mode() == SH_ENTRY_NOFP {
+                        syntax_shell_tail_fp(bytes, end, n)
+                    } else if is_cont {
+                        syntax_fnv_range(bytes, at, end, run_fp)
+                    } else {
+                        syntax_shell_prefix_fp(bytes, end, n)
+                    }
+                } else {
+                    lexer.clear_shell_entry()
+                    lexer.clear_shell_no_cmt()
+                }
+            } else {
+                lexer.clear_shell_entry()
+                lexer.clear_shell_cont_word()
+                lexer.clear_shell_heredoc()
+                lexer.clear_shell_eol_cont()
+                lexer.clear_shell_no_cmt()
+            }
+            return run
+        }
+        return syntax_next_inner(mut lexer, line, start_at, mut budget, false)
+    }
+    let bytes: [u8] = line
+    let at: u64 = syntax_align(bytes, start_at, n)
+    if at >= n {
+        lexer.ws_invalidate_at_eof()
+        return Run { end: n, tone: .Plain }
+    }
+    let full_line_hash: bool = n <= SYNTAX_REGEX_NEXT_CAP
+    let prev_fp: u64 = lexer.ws_fp()
+    let prev_next_at: u32 = lexer.next_at
+    let not_tpl: bool = !(lexer.state is State.Template { .. })
+    let cursor_match: bool = at > 0u64
+        && not_tpl
+        && prev_next_at < SYNTAX_NEXT_MISMATCH
+        && prev_next_at.to_u64() == at
+    let ahead_old: u64 = if cursor_match && !full_line_hash {
+        lexer.tpl_block.to_u64() & SYNTAX_WS_AHEAD_MASK
+    } else {
+        0u64
+    }
+    let tag_old: u64 = if cursor_match && !full_line_hash {
+        ((lexer.tpl_block.to_u64() >> SYNTAX_WS_TAG_LO_SHIFT) & SYNTAX_WS_TAG_LO_MASK)
+            | ((prev_fp >> SYNTAX_WS_LONG_FP_BITS) << SYNTAX_WS_TAG_LO_BITS)
+    } else {
+        0u64
+    }
+    let consumed_old: u64 = if cursor_match && !full_line_hash {
+        prev_fp & SYNTAX_WS_LONG_FP_MASK
+    } else {
+        0u64
+    }
+    let h_old: u64 = if cursor_match && !full_line_hash && ahead_old > 0u64 && ahead_old <= n - at {
+        at + ahead_old
+    } else {
+        0u64
+    }
+    let is_cont: bool = if at == 0u64 {
+        lexer.is_next_at_zero()
+    } else if !cursor_match {
+        false
+    } else if full_line_hash {
+        lexer.tpl_block == 0u16 && (syntax_line_fp(bytes, n) & SYNTAX_WS_FP_MASK) == prev_fp
+    } else if ahead_old == 0u64 || ahead_old > n - at {
+        false
+    } else if syntax_ws_look_tag(bytes, at, h_old, n) != tag_old {
+        false
+    } else if at <= SYNTAX_REGEX_NEXT_CAP {
+        (syntax_shell_prefix_fp(bytes, at, n) & SYNTAX_WS_LONG_FP_MASK) == consumed_old
+    } else {
+        true
+    }
+    let track: bool = is_cont || at == 0u64
+    let mismatch: bool = !track && lexer.ws_has_live_or_mismatch()
+    let run_fp: u64 = if !full_line_hash {
+        if at == 0u64 { syntax_fnv_step(SYNTAX_FNV_BASIS, n) & SYNTAX_WS_LONG_FP_MASK } else { consumed_old }
+    } else {
+        0u64
+    }
+    if at == 0u64 {
+        if !is_cont {
+            lexer.reset_ws()
+            lexer.clear_next_fp()
+        } else {
+            let ws0: WsCtx = lexer.load_ws()
+            ws0.mark_line_start()
+            lexer.store_ws(ws0)
+        }
+    }
+    let was_ws_normal: bool = lexer.state is .Normal
+    let was_ws_quote: bool = (lexer.state is .QuoteDouble) || (lexer.state is .QuoteSingle)
+    // Tracked calls always rely on `WsCtx` (plus the verified `[max(0, at - 2)..h_old]` window tag)
+    // so `/` past 1024 neither reads unverified `0..at - 2` bytes (preventing ABA probe flips) nor
+    // loses `WsCtx` parity with `lex_line` on unchanged long lines; EOL verifies `consumed_fp`.
+    let run: Run = syntax_next_inner(mut lexer, line, at, mut budget, track)
+    if track {
+        let end: u64 = if run.end > n { n } else { run.end }
+        if end > at {
+            if end == n && !full_line_hash && at > SYNTAX_REGEX_NEXT_CAP
+                && (syntax_shell_prefix_fp(bytes, at, n) & SYNTAX_WS_LONG_FP_MASK) != consumed_old {
+                lexer.state = .Normal
+                lexer.reset_ws()
+                lexer.clear_next_fp()
+                lexer.set_next_mismatch()
+                return run
+            }
+            syntax_advance_ws_run(mut lexer, bytes, line, at, end, run.tone, was_ws_quote)
+            if end == n {
+                lexer.clear_ws_line_start()
+                lexer.clear_next_fp()
+                lexer.clear_next_at()
+            } else if !(lexer.state is State.Template { .. }) && end < SYNTAX_NEXT_MISMATCH.to_u64() {
+                lexer.next_at = end.to_u32()
+                if !full_line_hash {
+                    let base_h: u64 = if n - end > 4u64 { end + 4u64 } else { n }
+                    let h_new: u64 = if h_old > base_h { h_old } else { base_h }
+                    if budget < SYNTAX_REGEX_NEXT_CAP {
+                        let raw_spent: u64 = (SYNTAX_REGEX_NEXT_CAP - budget) + 3u64
+                        let spent: u64 = if raw_spent > SYNTAX_REGEX_NEXT_CAP { SYNTAX_REGEX_NEXT_CAP } else { raw_spent }
+                        let re_h: u64 = if spent >= n - end { n } else { end + spent }
+                        if re_h > h_new { h_new = re_h }
+                    }
+                    if was_ws_normal && bytes[at] == 47u8 && (run.tone is .Operator) && end == at + 1u64
+                        && lexer.is_jsx() && at > 0u64 && bytes[at - 1u64] == 60u8
+                        && !(at >= 2u64 && bytes[at - 2u64] == 60u8) {
+                        let (_, jsx_h) = syntax_ws_jsx_close_scan(bytes, at, n)
+                        if jsx_h > h_new { h_new = jsx_h }
+                    }
+                    let ahead: u64 = h_new - end
+                    let tag: u64 = syntax_ws_look_tag(bytes, end, h_new, n)
+                    let consumed_new: u64 = syntax_fnv_range(bytes, at, end, run_fp) & SYNTAX_WS_LONG_FP_MASK
+                    lexer.set_ws_fp(consumed_new | ((tag >> SYNTAX_WS_TAG_LO_BITS) << SYNTAX_WS_LONG_FP_BITS))
+                    lexer.tpl_block = (ahead | ((tag & SYNTAX_WS_TAG_LO_MASK) << SYNTAX_WS_TAG_LO_SHIFT)).to_u16()
+                } else {
+                    lexer.set_ws_fp(if is_cont && at > 0u64 { prev_fp } else { syntax_line_fp(bytes, n) & SYNTAX_WS_FP_MASK })
+                    lexer.tpl_block = 0u16
+                }
+            } else {
+                lexer.clear_next_fp()
+                lexer.set_next_none()
+            }
+        } else {
+            lexer.clear_next_fp()
+            lexer.set_next_none()
+        }
+    } else if mismatch {
+        if was_ws_normal && !(lexer.state is .Normal) { lexer.state = .Normal }
+        lexer.reset_ws()
+        lexer.clear_next_fp()
+        lexer.set_next_mismatch()
+    } else {
+        lexer.clear_next_fp()
+        lexer.set_next_none()
+    }
+    run
+}
+
+/// Lexes `line` into `out` with a shared failed-regex-probe budget, returning failed bytes spent.
+/// The scanner itself allocates zero heap bytes; the caller-owned `out: Vec<Span>` grows only if
+/// the caller did not pre-reserve capacity for emitted spans.
+priv fn syntax_lex_line_budgeted(mut lexer: Lexer, line: str, mut out: Vec<Span>, initial_budget: u64) -> u64 {
+    out.clear()
+    let n: u64 = line.len()
+    let budget: u64 = initial_budget
+    let is_ws: bool = lexer.language is .WebScript
+    let is_shell: bool = lexer.language is .Shell
+    if is_shell {
+        if lexer.next_at != 0u32 {
+            lexer.clear_shell_cont_word()
+            lexer.clear_shell_arith()
+        }
+        lexer.clear_shell_entry()
+        lexer.clear_shell_heredoc()
+        lexer.clear_shell_eol_cont()
+        lexer.clear_shell_no_cmt()
+    }
+    if is_ws {
+        if !lexer.is_next_at_zero() {
+            lexer.reset_ws()
+            lexer.clear_next_fp()
+        } else if n > 0u64 {
+            let ws0: WsCtx = lexer.load_ws()
+            ws0.mark_line_start()
+            lexer.store_ws(ws0)
+        } else {
+            lexer.clear_ws_line_start()
+        }
+    }
+    if n == 0u64 {
+        let _ = syntax_next_inner(mut lexer, line, 0u64, mut budget, true)
+        if is_shell { lexer.clear_shell_cont_word() }
+        lexer.clear_next_fp()
+        lexer.clear_next_at()
+        return 0u64
+    }
+    let bytes: [u8] = line
+    let at: u64 = 0u64
+    while at < n {
+        let was_ws_quote: bool = is_ws && ((lexer.state is .QuoteDouble) || (lexer.state is .QuoteSingle))
+        let run: Run = syntax_next_inner(mut lexer, line, at, mut budget, true)
+        let clamped: u64 = if run.end > n { n } else { run.end }
+        let end: u64 = if clamped <= at { syntax_align(bytes, at + 1u64, n) } else { clamped }
+        if is_ws { syntax_advance_ws_run(mut lexer, bytes, line, at, end, run.tone, was_ws_quote) }
+        out.push(Span { start: at, end: end, tone: run.tone })
+        at = end
+    }
+    if is_shell {
+        lexer.commit_shell_heredoc(bytes, n)
+        lexer.clear_shell_no_cmt_flag()
+    } else if is_ws {
+        lexer.clear_ws_line_start()
+    }
+    lexer.clear_next_fp()
+    lexer.clear_next_at()
+    initial_budget - budget
+}
+
+/// Lex one line into `out` as contiguous, strictly increasing spans, clearing `out` first.
+/// The scanner itself allocates zero heap bytes; the caller-owned `out: Vec<Span>` grows only if
+/// the caller did not pre-reserve capacity for emitted spans. Shares a per-line failed WebScript
+/// regex lookahead budget of `line.len()` (each failed probe deducts its scanned bytes, and the
+/// active probe stops when the budget reaches zero), so pathological incomplete probes stay
+/// strictly O(n) while valid regexes whose body and closing `/` fit within the remaining budget
+/// scan intact.
+pub fn lex_line(mut lexer: Lexer, line: str, mut out: Vec<Span>) {
+    let _ = syntax_lex_line_budgeted(mut lexer, line, mut out, line.len())
+}

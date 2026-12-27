@@ -1,0 +1,936 @@
+/// Shared backing-pack cache reuse, verification, pinning, session arming, and overlay packing.
+namespace blood.store_v2;
+
+/// Canonical filename shared by `pin_backing_bytes` and `StdGenesis` inside `k2-std/<seal>`.
+priv fn backing_pack_path(dir: str) -> str {
+    "$dir/backing.pack"
+}
+
+@derive(Copy, Eq)
+priv enum PackOwnership {
+    Any,
+    Private,
+}
+
+/// POSIX mode bits never permitted on a staged or reused private data pack:
+/// special bits (`0o7000`), execute (`0o111`), and group/other write (`0o022`).
+priv const PACK_FORBIDDEN_MODE_BITS: u16 = 0o7133
+
+/// Target POSIX data-pack mode derived from `source_mode`: owner read+write
+/// (`0o600`) plus only the group/other read bits (`0o044`) the source itself
+/// permitted, stripping special (`0o7000`), group/other write (`0o022`), and
+/// execute (`0o111`) bits.
+priv fn pack_data_mode(source_mode: u16) -> u32 {
+    ((source_mode & 0o044) | 0o600).to_u32()
+}
+
+/// Whether `actual_mode` is an acceptable POSIX data-pack mode relative to
+/// `allowed_mode` (a source mode or [[pack_data_mode]] target): owner
+/// read+write (`0o600`), no [[PACK_FORBIDDEN_MODE_BITS]] (`0o7133`), and no
+/// group/other read bits (`0o044`) beyond `allowed_mode`.
+priv fn is_valid_pack_mode(actual_mode: u16, allowed_mode: u16) -> bool {
+    let looser_read = ((actual_mode & 0o044) & ~(allowed_mode & 0o044)) != 0
+    !looser_read && (actual_mode & PACK_FORBIDDEN_MODE_BITS) == 0 &&
+        (actual_mode & 0o600) == 0o600
+}
+
+/// Whether `path` currently exists and matches `expected` under `lstat` (never
+/// following symlinks).
+priv fn path_matches_stamp(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match lstat_if_present(path)? {
+        .Some(st) => same_stat_stamp(st, expected)
+        .None => false
+    }
+}
+
+/// Verifies that `copy_id` is present and distinct whenever `source_id` is present.
+priv fn check_copy_identity(
+    source_id: Option<std.sys.FileId>,
+    copy_id: Option<std.sys.FileId>,
+) fails { DiskFault } {
+    if source_id is .Some(sid) {
+        match copy_id {
+            .Some(dst_id) => if dst_id == sid { fail DiskFault.Corrupt }
+            .None => fail DiskFault.Unavailable
+        }
+    }
+}
+
+priv fn stat_fd_with_path(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => fail err.with_path(path)
+    }
+}
+
+priv fn read_at_with_path(
+    fd: std.os.Fd,
+    off: u64,
+    want: u64,
+    mut buf: std.bytes.Bytes,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.read_at(fd, off, want, mut buf)?
+    } catch {
+        err => fail err.with_path(path)
+    }
+}
+
+priv fn sync_regular_pack_with(
+    path: str,
+    expected: std.sys.Stat,
+    sync: Option<std.os.SyncMode>,
+    ownership: PackOwnership,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(expected.kind is .File) { fail DiskFault.Corrupt }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail DiskFault.Superseded
+        err => fail err
+    }
+    let matched = false
+    let had_nlink = expected.nlink != 0
+    try {
+        {
+            errdefer std.sys.close_quiet(move fd)
+            let fd_st = std.sys.Fs.stat_fd(fd)?
+            if same_stat_stamp(fd_st, expected) {
+                had_nlink = had_nlink || fd_st.nlink != 0
+                if ownership is .Private {
+                    if fd_st.nlink > 1 { fail DiskFault.Corrupt }
+                    if had_nlink && fd_st.nlink != 1 { fail DiskFault.Superseded }
+                }
+                if sync is .Some(mode) {
+                    std.sys.Fs.sync(fd, mode)?
+                    let fd_after = std.sys.Fs.stat_fd(fd)?
+                    if !same_stat_stamp(fd_after, expected) { fail DiskFault.Superseded }
+                    if ownership is .Private {
+                        if fd_after.nlink > 1 { fail DiskFault.Corrupt }
+                        if had_nlink && fd_after.nlink != 1 { fail DiskFault.Superseded }
+                    }
+                }
+                matched = true
+            }
+        }
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
+        err => fail err
+    }
+    if !matched { fail DiskFault.Superseded }
+    let .Some(post_st) = lstat_if_present(path)? else { fail DiskFault.Superseded }
+    if !same_stat_stamp(post_st, expected) { fail DiskFault.Superseded }
+    if ownership is .Private {
+        if post_st.nlink > 1 { fail DiskFault.Corrupt }
+        if had_nlink && post_st.nlink != 1 { fail DiskFault.Superseded }
+    }
+}
+
+/// Flush an already-verified regular pack file at `path` with `mode` without
+/// following symlinks, creating, or truncating it. Fails `DiskFault.Corrupt` if
+/// `expected` is non-regular, `DiskFault.Superseded` if the entry disappeared or
+/// drifted concurrently, and `std.sys.IoError` on other I/O failure.
+pub fn sync_regular_pack(
+    path: str,
+    expected: std.sys.Stat,
+    mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    sync_regular_pack_with(path, expected, .Some(mode), .Any)?
+}
+
+/// Open `path` with [[open_regular_read]] and verify its descriptor still matches
+/// `expected`, returning the verified descriptor and its `stat_fd` snapshot.
+/// Returns `.None` if the entry disappeared, is non-regular, or drifted concurrently.
+priv fn open_verified_regular(
+    path: str,
+    expected: std.sys.Stat,
+) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try {
+        open_regular_read(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => return .None
+        err => fail err
+    }
+    let fd_st: std.sys.Stat = {
+        errdefer std.sys.close_quiet(move fd)
+        stat_fd_with_path(fd, path)?
+    }
+    if !same_stat_stamp(fd_st, expected) {
+        std.sys.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, fd_st))
+}
+
+/// Flush an already-verified regular backing pack at `path` with `SyncMode.Stable`
+/// without following symlinks, creating, or truncating it. Returns `false` if
+/// `expected` is non-regular, the entry changed concurrently, or the host refuses
+/// a writable handle or flush (for example a read-only file or a Windows
+/// `FlushFileBuffers` restriction), so the caller falls back to `write_durable`.
+priv fn try_sync_existing_pack(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    try {
+        sync_regular_pack_with(path, expected, .Some(.Stable), .Any)?
+        true
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Atomically publish a freshly staged temp pack `tmp` at `to` and verify the
+/// landed entry still matches `expected` as a regular single-link file. Resets
+/// `renamed = false` on entry, sets `renamed = true` immediately once
+/// `Fs.rename(tmp, to)` succeeds (so callers can track whether `to` was
+/// replaced even if post-rename verification fails), and removes `tmp`
+/// best-effort if the rename itself fails so cleanup never masks the error.
+priv fn commit_staged_pack(
+    tmp: str,
+    to: str,
+    expected: std.sys.Stat,
+    mut renamed: bool,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    renamed = false
+    errdefer if !renamed { std.sys.Fs.remove(tmp) ?? () }
+    std.sys.Fs.rename(tmp, to)?
+    renamed = true
+    let .Some(landed) = lstat_if_present(to)? else { fail DiskFault.Superseded }
+    if !(landed.kind is .File) || landed.nlink > 1 { fail DiskFault.Corrupt }
+    if !same_stat_stamp(landed, expected) { fail DiskFault.Superseded }
+    if expected.nlink != 0 && landed.nlink != 1 { fail DiskFault.Superseded }
+}
+
+/// Whether a `set_file_mode` `IoError` represents a permissive-mount `chmod`
+/// refusal (`EPERM` -> `IoKind.NotPermitted`, `EACCES` -> `IoKind.Denied`, or
+/// `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS` -> `IoKind.Other { code }`), as opposed to real I/O or
+/// descriptor failures (`EIO`, `EROFS`, `EBADF`, `EINVAL`, `NotFound`).
+priv fn is_chmod_mount_refusal(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .NotPermitted => true
+        .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS ||
+            (std.os.target() is .MacOs && code == std.rt.TH_EOPNOTSUPP)
+        _ => false
+    }
+}
+
+priv enum StagedCopy {
+    InPlace(std.sys.Stat)
+    Restaged { path: str, stat: std.sys.Stat }
+}
+
+/// Stream an already-verified regular descriptor `src_fd` into a fresh
+/// exclusive sibling temp beside `to` created with POSIX `want_mode` (masked by
+/// the process umask) via [[open_exclusive_temp_inner]]. Validates the new
+/// descriptor with [[is_valid_pack_mode]] before the first write and again
+/// after writing, failing `DiskFault.Corrupt` (and removing the temp) on
+/// mismatch. Pass `PackOwnership.Private` when re-staging a private temp (so
+/// `src_fd` must stay single-link), or `PackOwnership.Any` when copying
+/// directly from a possibly multi-linked source carrying
+/// [[PACK_FORBIDDEN_MODE_BITS]].
+priv fn restage_with_mode(
+    src_fd: std.os.Fd,
+    src_path: str,
+    src_st: std.sys.Stat,
+    to: str,
+    want_mode: u32,
+    ownership: PackOwnership,
+) -> (str, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (dst_fd, dst_path) = open_exclusive_temp_inner(to, .Some(want_mode))?
+    errdefer std.sys.Fs.remove(dst_path) ?? ()
+    let dst_st = {
+        errdefer std.sys.close_quiet(move dst_fd)
+        // Reject mode-ignoring mounts or layers before writing any payload bytes.
+        let dst_init = stat_fd_with_path(dst_fd, dst_path)?
+        if !(dst_init.kind is .File) || dst_init.len != 0 || dst_init.nlink > 1 ||
+            !is_valid_pack_mode(dst_init.mode, want_mode.to_u16()) {
+            fail DiskFault.Corrupt
+        }
+        let buf = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+        let off: u64 = 0
+        while off < src_st.len {
+            let rem = src_st.len - off
+            let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+            buf.truncate(0)
+            let got = read_at_with_path(src_fd, off, want, mut buf, src_path)?
+            if got == 0 || got > want { fail DiskFault.Superseded }
+            try {
+                std.sys.Fs.write_all(dst_fd, buf.view_of())?
+            } catch {
+                err => fail err.with_path(dst_path)
+            }
+            off += got
+        }
+        let src_after = stat_fd_with_path(src_fd, src_path)?
+        if !same_stat_stamp(src_after, src_st) { fail DiskFault.Superseded }
+        if ownership is .Private {
+            if src_after.nlink > 1 { fail DiskFault.Corrupt }
+            if src_st.nlink != 0 && src_after.nlink != 1 { fail DiskFault.Superseded }
+        }
+        let dst_after = stat_fd_with_path(dst_fd, dst_path)?
+        if dst_init.nlink != 0 && dst_after.nlink == 0 { fail DiskFault.Superseded }
+        dst_after
+    }
+    try {
+        std.sys.Fs.close(move dst_fd)?
+    } catch {
+        err => fail err.with_path(dst_path)
+    }
+    if !(dst_st.kind is .File) || dst_st.len != src_st.len || dst_st.nlink > 1 ||
+        !is_valid_pack_mode(dst_st.mode, want_mode.to_u16()) {
+        fail DiskFault.Corrupt
+    }
+    let .Some(landed) = lstat_if_present(dst_path)? else { fail DiskFault.Superseded }
+    if !(landed.kind is .File) || landed.len != src_st.len || landed.nlink > 1 {
+        fail DiskFault.Corrupt
+    }
+    if !same_stat_stamp(landed, dst_st) { fail DiskFault.Superseded }
+    if dst_st.nlink != 0 && landed.nlink != 1 { fail DiskFault.Superseded }
+    (dst_path, landed)
+}
+
+/// Ensures data-pack POSIX mode (`(source_mode & 0o044) | 0o600`, stripping
+/// special (`0o7000`), group/other write (`0o022`), and execute (`0o111`) bits
+/// while adding owner-write on read-only sources such as `0o400` or `0o444`) on
+/// a staged copy without widening group/other read bits or re-resolving an
+/// unverified inode. When `native_fd` is available, re-checks `stat_fd` before
+/// closing and `lstat` after closing: non-file, length mismatch, `nlink > 1`, or
+/// a resulting mode rejected by [[is_valid_pack_mode]] (including after a
+/// tolerated mount refusal or ignored `chmod`) fails `DiskFault.Corrupt`, while
+/// a missing path, stamp drift (ignoring `ctime`), or a previously known
+/// `nlink` (from `copy_st`, `fd_st`, or `fd_after`) dropping to `0` fails
+/// `DiskFault.Superseded`. When the active `std.sys.Fs` layer returns
+/// `native_fd == .None`, re-stages the verified descriptor into a fresh
+/// exclusive sibling temp created with `want_mode` (masked by the process umask)
+/// so callers can still open it read-write to flush.
+priv fn ensure_staged_owner_writable(
+    tmp: str,
+    to: str,
+    copy_st: std.sys.Stat,
+    want_mode: u32,
+) -> StagedCopy needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some((fd, fd_st)) = open_verified_regular(tmp, copy_st)? else { fail DiskFault.Superseded }
+    if fd_st.nlink > 1 {
+        std.sys.close_quiet(move fd)
+        fail DiskFault.Corrupt
+    }
+    if copy_st.nlink != 0 && fd_st.nlink != 1 {
+        std.sys.close_quiet(move fd)
+        fail DiskFault.Superseded
+    }
+    if std.sys.Fs.native_fd(fd) is .None {
+        let (dst_path, dst_st) = {
+            errdefer std.sys.close_quiet(move fd)
+            restage_with_mode(fd, tmp, fd_st, to, want_mode, .Private)?
+        }
+        errdefer std.sys.Fs.remove(dst_path) ?? ()
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            err => fail err.with_path(tmp)
+        }
+        return .Restaged { path: dst_path, stat: dst_st }
+    }
+    let fd_after = try {
+        let after = {
+            errdefer std.sys.close_quiet(move fd)
+            if (fd_st.mode & 0o600) == 0o600 {
+                // Already owner read+write (e.g. a tighter `0o600` copy on a mount that
+                // refuses `chmod` to `0o644`): tolerate only expected mount-refusal errors
+                // and propagate unexpected failures (`EIO`/`EROFS`/`EBADF`). Any remaining
+                // forbidden or widened bits are still rejected by `is_valid_pack_mode` below.
+                if (try std.sys.set_file_mode(fd, want_mode)) is .Err(err) &&
+                    !is_chmod_mount_refusal(err.kind) {
+                    fail err
+                }
+            } else {
+                std.sys.set_file_mode(fd, want_mode)?
+            }
+            std.sys.Fs.stat_fd(fd)?
+        }
+        std.sys.Fs.close(move fd)?
+        after
+    } catch {
+        err => fail err.with_path(tmp)
+    }
+    if !(fd_after.kind is .File) || fd_after.len != copy_st.len || fd_after.nlink > 1 ||
+        !is_valid_pack_mode(fd_after.mode, want_mode.to_u16()) {
+        fail DiskFault.Corrupt
+    }
+    // POSIX `fchmod` updates `ctime`, not `mtime`; compare every stamp field except `mode`.
+    // The pre-chmod check ensures `copy_st.nlink != 0` implies `fd_st.nlink == 1`, so checking
+    // `fd_st.nlink != 0` here (and `fd_after.nlink != 0` below) carries every known link count.
+    let expected_after = std.sys.Stat { mode: fd_after.mode, ..copy_st }
+    if !same_stat_stamp(fd_after, expected_after) ||
+        (fd_st.nlink != 0 && fd_after.nlink != 1) {
+        fail DiskFault.Superseded
+    }
+    let .Some(refreshed) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
+    if !(refreshed.kind is .File) || refreshed.len != copy_st.len || refreshed.nlink > 1 {
+        fail DiskFault.Corrupt
+    }
+    if !same_stat_stamp(refreshed, fd_after) ||
+        (fd_after.nlink != 0 && refreshed.nlink != 1) {
+        fail DiskFault.Superseded
+    }
+    .InPlace(refreshed)
+}
+
+/// Stage a private-inode copy of regular file `from` into an exclusive sibling
+/// temp file beside `to`, verify `from` did not change, verify the staged copy
+/// is a regular single-link file whose `FileId` differs from `from`, and, when
+/// `sync` is `.Some(mode)`, flush it with `mode` (rechecking single-link
+/// ownership after `Fs.sync` and after closing the descriptor). When `sync` is
+/// `.None`, only `Fs.sync` is skipped; descriptor and post-close stamp and
+/// single-link checks still run.
+///
+/// On POSIX (`expected_source.mode != 0`), when `expected_source.mode` carries
+/// any bit in [[PACK_FORBIDDEN_MODE_BITS]] (`0o7133`: special, execute, or
+/// group/other write bits such as `0o664`/`0o755`/`0o1644`), streams directly
+/// from a verified source descriptor via [[restage_with_mode]] into an
+/// exclusive sibling temp created with `((mode & 0o044) | 0o600)` (masked by
+/// the process `umask`). On filesystems that honor the creation mode, forbidden
+/// bits are never transiently created on the staged temp (under `SystemFs`,
+/// `CopyMode.Preserve` already strips `0o7000`, so this avoids transient
+/// `0o111`/`0o022` bits there and `0o7000` on other layers); on mounts or
+/// layers that ignore the creation mode, [[restage_with_mode]] rejects an
+/// invalid destination mode with `DiskFault.Corrupt` before writing any payload
+/// bytes and re-checks after writing. Otherwise uses
+/// [[std.sys.Fs.copy_file_with]] with
+/// `CopyOverwrite.FailIfExists` (taking `fclonefileat` CoW clone on macOS APFS
+/// and `copy_file_range` kernel CoW reflink / copy on Linux, never
+/// hard-linking), copying with `CopyMode.Preserve` on POSIX and normalizing
+/// the staged file via [[ensure_staged_owner_writable]] whenever
+/// `(copy_st.mode & 0o7777)` differs from `((mode & 0o044) | 0o600)` (for
+/// example `0o400`/`0o444` or a layer that leaves extra bits), preserving
+/// restricted group/other read bits. When the active `std.sys.Fs` layer exposes
+/// `native_fd`, this runs in place and keeps CoW clones; when `native_fd`
+/// returns `.None`, it streams the verified copy into a second, non-CoW
+/// exclusive sibling temp created with that target mode (which may land tighter
+/// under the process `umask`), removes the first temp (if that removal fails,
+/// it attempts to remove the replacement and propagates the original removal
+/// error), and returns the replacement. The caller owns the returned
+/// `(tmp, copy_st)` and must publish it via [[commit_staged_pack]], flushing
+/// `to`'s parent directory when `sync` is `.Some(_)` (callers passing `.None`
+/// may skip the parent-directory flush too, matching `AtomicFile.commit_with`).
+priv fn stage_private_pack_copy(
+    from: str,
+    to: str,
+    expected_source: std.sys.Stat,
+    sync: Option<std.os.SyncMode>,
+) -> (str, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(expected_source.kind is .File) {
+        fail DiskFault.Corrupt
+    }
+    if !path_matches_stamp(from, expected_source)? { fail DiskFault.Superseded }
+    let src_id = expected_source.file_id()
+    // `Stat.mode` carries full POSIX `st_mode` (including `S_IFREG`), so `!= 0`
+    // distinguishes real POSIX files from virtual layers with no mode metadata.
+    let preserve_posix = !(std.os.target() is .Windows) && expected_source.mode != 0
+    let want_mode = pack_data_mode(expected_source.mode)
+    if preserve_posix && (expected_source.mode & PACK_FORBIDDEN_MODE_BITS) != 0 {
+        let .Some((src_fd, src_st)) = open_verified_regular(from, expected_source)?
+            else { fail DiskFault.Superseded }
+        let (staged, staged_st) = {
+            errdefer std.sys.close_quiet(move src_fd)
+            restage_with_mode(src_fd, from, src_st, to, want_mode, .Any)?
+        }
+        errdefer std.sys.Fs.remove(staged) ?? ()
+        try {
+            std.sys.Fs.close(move src_fd)?
+        } catch {
+            err => fail err.with_path(from)
+        }
+        if !path_matches_stamp(from, expected_source)? { fail DiskFault.Superseded }
+        check_copy_identity(src_id, staged_st.file_id())?
+        sync_regular_pack_with(staged, staged_st, sync, .Private)?
+        return (staged, staged_st)
+    }
+    let (dir, leaf, pid, seed) = sibling_temp_seed(to)
+    let copy_mode: std.sys.CopyMode = if preserve_posix { .Preserve } else { .Default }
+    for attempt in 0..TEMP_ATTEMPTS {
+        let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
+        let written: u64 = try {
+            std.sys.Fs.copy_file_with(from, tmp, std.sys.CopyOptions { overwrite: .FailIfExists, mode: copy_mode })?
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            err => {
+                // Revalidate `from` without overwriting `err` if `lstat` itself fails.
+                let src_ok: bool = (try path_matches_stamp(from, expected_source)).ok() ?? true
+                if !src_ok { fail DiskFault.Superseded }
+                fail err
+            }
+        }
+        let normalized = {
+            errdefer std.sys.Fs.remove(tmp) ?? ()
+            if !path_matches_stamp(from, expected_source)? { fail DiskFault.Superseded }
+            if written != expected_source.len { fail DiskFault.Corrupt }
+            let .Some(copy_st) = lstat_if_present(tmp)? else { fail DiskFault.Superseded }
+            if !(copy_st.kind is .File) || copy_st.len != expected_source.len ||
+                copy_st.nlink > 1 {
+                fail DiskFault.Corrupt
+            }
+            check_copy_identity(src_id, copy_st.file_id())?
+            if preserve_posix && (copy_st.mode & 0o7777) != want_mode.to_u16() {
+                ensure_staged_owner_writable(tmp, to, copy_st, want_mode)?
+            } else {
+                StagedCopy.InPlace(copy_st)
+            }
+        }
+        let (staged, staged_st) = match normalized {
+            .InPlace(next_st) => (tmp, next_st)
+            .Restaged { path, stat } => {
+                errdefer std.sys.Fs.remove(path) ?? ()
+                try {
+                    std.sys.Fs.remove(tmp)?
+                } catch {
+                    err => fail err.with_path(tmp)
+                }
+                (path, stat)
+            }
+        }
+        errdefer std.sys.Fs.remove(staged) ?? ()
+        check_copy_identity(src_id, staged_st.file_id())?
+        sync_regular_pack_with(staged, staged_st, sync, .Private)?
+        return (staged, staged_st)
+    }
+    fail std.sys.io(.Exists, to)
+}
+
+@derive(Copy, Eq)
+priv enum PackCompare {
+    Equal,
+    Drift,
+    Mismatch,
+}
+
+/// Stream-compare `from` and `to` in `COPY_CHUNK` slices while verifying both
+/// descriptors match their expected stamps and `to` is not multi-linked via
+/// `Stat.nlink` (`0` = unlinked or unavailable). Distinguishes concurrent
+/// metadata or post-read link-count drift (`.Drift`) from byte or pre-read
+/// multi-link mismatch (`.Mismatch`).
+priv fn compare_private_files(
+    from: str,
+    to: str,
+    before: std.sys.Stat,
+    target: std.sys.Stat,
+    size: u64,
+) -> PackCompare needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((from_fd, _)) = open_verified_regular(from, before)? else { return .Drift }
+    defer std.sys.close_quiet(move from_fd)
+    let .Some((to_fd, to_before)) = open_verified_regular(to, target)? else { return .Drift }
+    defer std.sys.close_quiet(move to_fd)
+    let had_nlink = target.nlink != 0 || to_before.nlink != 0
+    if to_before.nlink > 1 { return .Mismatch }
+    if had_nlink && to_before.nlink != 1 { return .Drift }
+    let a = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+    let b = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+    let off: u64 = 0
+    while off < size {
+        let want = if size - off > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { size - off }
+        a.truncate(0)
+        b.truncate(0)
+        if read_at_with_path(from_fd, off, want, mut a, from)? != want { return .Drift }
+        if read_at_with_path(to_fd, off, want, mut b, to)? != want { return .Drift }
+        if !std.bytes.eq(a.view_of(), b.view_of()) {
+            let stable = same_stat_stamp(stat_fd_with_path(from_fd, from)?, before) &&
+                same_stat_stamp(stat_fd_with_path(to_fd, to)?, target)
+            return if stable { .Mismatch } else { .Drift }
+        }
+        off += want
+    }
+    let from_after = stat_fd_with_path(from_fd, from)?
+    let to_after = stat_fd_with_path(to_fd, to)?
+    if !same_stat_stamp(from_after, before) || !same_stat_stamp(to_after, target) { return .Drift }
+    if to_after.nlink > 1 || (had_nlink && to_after.nlink != 1) { return .Drift }
+    if path_matches_stamp(from, before)? && path_matches_stamp(to, target)? { .Equal } else { .Drift }
+}
+
+/// Probes `path` for single-link ownership in one `lstat` via `Stat.nlink`.
+/// Returns `.Some(st)` when `path` is an existing regular file with `nlink > 1`
+/// (for example after `cp -al`, hard-linked snapshots, or a store seeded by an
+/// older toolchain), and `.None` when `path` is absent, non-regular, or has
+/// `nlink <= 1` (`0` = unavailable).
+pub fn shared_linked_pack_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(st) = lstat_if_present(path)? else { return .None }
+    if !(st.kind is .File) || st.nlink <= 1 { return .None }
+    .Some(st)
+}
+
+/// Verifies an already-open descriptor's `fd_stat` still names a single-link
+/// regular file matching `path` before an in-place append or tail truncation.
+/// Fails `DiskFault.Corrupt` when `fd_stat` is not a regular file, and
+/// `DiskFault.Superseded` when `path` is missing, drifts from `fd_stat`, has
+/// `nlink > 1`, or drops from a known `fd_stat.nlink` (`!= 0`) to a non-`1`
+/// path count. Here `nlink == 0` means unlinked or unavailable, matching
+/// [[shared_linked_pack_stat]]: an unlinked `path` fails via
+/// `lstat_if_present` or `same_stat_stamp`, and `path_stat.nlink > 1` is still
+/// rejected when `fd_stat.nlink == 0`.
+pub fn verify_single_link_pack(
+    path: str,
+    fd_stat: std.sys.Stat,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(fd_stat.kind is .File) { fail DiskFault.Corrupt }
+    if fd_stat.nlink > 1 { fail DiskFault.Superseded }
+    let .Some(path_stat) = lstat_if_present(path)? else { fail DiskFault.Superseded }
+    if !same_stat_stamp(fd_stat, path_stat) || path_stat.nlink > 1 ||
+        (fd_stat.nlink != 0 && path_stat.nlink != 1) {
+        fail DiskFault.Superseded
+    }
+}
+
+/// Detaches a multi-linked pack at `path` whose observed stat is `expected`
+/// onto a verified private copy flushed at `mode`. Fails `DiskFault.Superseded`
+/// if `path` disappeared, became non-regular, or drifted from `expected` before
+/// commit (never silently succeeding without detaching).
+priv fn detach_shared_pack_at_with(
+    path: str,
+    expected: std.sys.Stat,
+    mode: std.os.SyncMode,
+    mut detached: bool,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !path_matches_stamp(path, expected)? { fail DiskFault.Superseded }
+    let (tmp, copy_st) = stage_private_pack_copy(
+        path, path, expected, .Some(mode),
+    )?
+    let cmp: PackCompare = {
+        errdefer { std.sys.Fs.remove(tmp) ?? () }
+        compare_private_files(path, tmp, expected, copy_st, expected.len)?
+    }
+    match cmp {
+        .Equal => ()
+        .Drift => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail DiskFault.Superseded
+        }
+        .Mismatch => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail DiskFault.Corrupt
+        }
+    }
+    commit_staged_pack(tmp, path, copy_st, mut detached)?
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Detaches a multi-linked pack at `path` whose observed stat is `expected`
+/// onto a verified private copy flushed at `mode`. Fails `DiskFault.Superseded`
+/// if `path` disappeared, became non-regular, or drifted from `expected` before
+/// commit (never silently succeeding without detaching).
+pub fn detach_shared_pack_at(
+    path: str,
+    expected: std.sys.Stat,
+    mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let detached = false
+    detach_shared_pack_at_with(path, expected, mode, mut detached)?
+}
+
+/// Permanent single-link isolation invariant: if `path` is an existing regular
+/// file with `nlink > 1`, detach it onto a verified private copy flushed at
+/// `mode` and set `detached = true` immediately upon rename (so callers clear
+/// cached inode stamps even if the trailing directory sync fails). Fast O(1)
+/// `lstat` no-op leaving `detached = false` when `path` is absent, non-regular,
+/// or already single-link; fails `DiskFault.Superseded` on concurrent
+/// disappearance, metadata drift, or staged-copy link-count drift.
+priv fn detach_shared_pack_if_linked(
+    path: str,
+    mode: std.os.SyncMode,
+    mut detached: bool,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    detached = false
+    let .Some(st) = shared_linked_pack_stat(path)? else { return }
+    detach_shared_pack_at_with(path, st, mode, mut detached)?
+}
+
+/// Reuse an identical regular backing pack already at `path`, flushing both it
+/// and its parent directory at `SyncMode.Stable`; otherwise replace it durably
+/// through an exclusive sibling temp (`CreateNew`, `Stable` sync, close, rename,
+/// dir sync).
+///
+/// `k2-std/<seal>/backing.pack` is shared between `pin_backing_bytes` and
+/// `Session.save_genesis` and written at most once per seal, so every write and
+/// reuse uses `SyncMode.Stable`. An in-flight `pin_backing_bytes` during an `Ordered`
+/// publish cannot leave a volatile pack for `Session.save_genesis` or rename an
+/// `Ordered` temp over a `Stable` pack.
+priv fn ensure_backing_pack(path: str, raw: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        if identical_pack_stat(path, raw)? is .Some(st) && try_sync_existing_pack(path, st) {
+            let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+            return
+        }
+    }
+    std.sys.Fs.write_durable(path, raw, std.os.SyncMode.Stable)?
+}
+
+/// Whether `path` is a regular file holding exactly `expected`. This is a
+/// warm-cache question, never a proof of durability: a short, wrong-content or
+/// non-regular pack answers `false` so the caller can rewrite it (missing or
+/// unreadable fails with `IoError`, falling back to the local WAL), because a
+/// `DiskFault` here would abort a publish over a cache file it can simply
+/// repair. A private copy this store just staged is judged by the same bytes,
+/// and a mismatch there is the caller's cue to fail closed.
+///
+/// `lstat` must find a regular file at `path` itself (so a symlink there answers
+/// `false` without being followed), and the
+/// descriptor opened via [[open_verified_regular]] (`.ReadNonBlockNoFollow`,
+/// never following symlinks or blocking on FIFOs) must be that same inode with
+/// the same metadata before and after streaming `COPY_CHUNK` reads. A swap
+/// between the calls answers `false`; bytes are read only through that checked
+/// descriptor.
+priv fn identical_pack_stat_with(
+    path: str,
+    expected: [u8],
+    ownership: PackOwnership,
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, st, had_nlink)) = open_owned_pack(path, expected.len, ownership)? else {
+        return .None
+    }
+    let bytes_ok = try {
+        defer std.sys.close_quiet(move fd)
+        let chunk = std.bytes.Bytes.with_capacity(std.sys.COPY_CHUNK)
+        let off: u64 = 0
+        let matched = true
+        while off < expected.len() {
+            let rem = expected.len() - off
+            let want = if rem > std.sys.COPY_CHUNK { std.sys.COPY_CHUNK } else { rem }
+            chunk.truncate(0)
+            if std.sys.Fs.read_at(fd, off, want, mut chunk)? != want {
+                matched = false
+                break
+            }
+            if !std.bytes.eq(chunk.view_of(), expected[off..off + want]) {
+                matched = false
+                break
+            }
+            off += want
+        }
+        if matched {
+            let fd_after = std.sys.Fs.stat_fd(fd)?
+            same_stat_stamp(fd_after, st) && pack_ownership_ok(fd_after, ownership, had_nlink)
+        } else {
+            false
+        }
+    } catch {
+        err => fail err.with_path(path)
+    }
+    if !bytes_ok { return .None }
+    finish_owned_pack(path, st, ownership, had_nlink)?
+}
+
+@derive(Copy, Eq)
+priv enum NlinkSeen { Absent, Present }
+
+priv fn pack_ownership_ok(st: std.sys.Stat, ownership: PackOwnership, nlink: NlinkSeen) -> bool {
+    !(ownership is .Private) || (st.nlink <= 1 && (nlink is .Absent || st.nlink == 1))
+}
+
+/// Shared prologue for [[identical_pack_stat_with]] and [[read_private_pack]]: verifies `lstat`
+/// kind/length/nlink, opens via [[open_verified_regular]], and re-checks pre-read `stat_fd` nlink.
+priv fn open_owned_pack(
+    path: str, expected_len: u64, ownership: PackOwnership,
+) -> Option<(std.os.Fd, std.sys.Stat, NlinkSeen)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected_len > MAX_OBJECT { return .None }
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) || st.len != expected_len { return .None }
+    if ownership is .Private && st.nlink > 1 { return .None }
+    let .Some((fd, fd_before)) = open_verified_regular(path, st)? else { return .None }
+    let nlink = if st.nlink != 0 || fd_before.nlink != 0 {
+        NlinkSeen.Present
+    } else {
+        NlinkSeen.Absent
+    }
+    if !pack_ownership_ok(fd_before, ownership, nlink) {
+        std.sys.close_quiet(move fd)
+        return .None
+    }
+    .Some((move fd, st, nlink))
+}
+
+/// Shared post-close `lstat` check for [[identical_pack_stat_with]] and [[read_private_pack]].
+priv fn finish_owned_pack(
+    path: str, st: std.sys.Stat, ownership: PackOwnership, nlink: NlinkSeen,
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(ownership is .Private) { return .Some(st) }
+    match lstat_if_present(path)? {
+        .Some(post) if same_stat_stamp(post, st) && pack_ownership_ok(post, ownership, nlink) =>
+            .Some(post)
+        _ => .None
+    }
+}
+
+/// Read a regular file of `expected_len` bytes under the exact 4-point single-link private
+/// ownership protocol of [[identical_private_pack]], returning `.None` on any size, kind,
+/// link-count, short-read, or stat-stamp mismatch and attaching `path` to descriptor I/O errors.
+priv fn read_private_pack(
+    path: str, expected_len: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, st, had_nlink)) = open_owned_pack(path, expected_len, .Private)? else {
+        return .None
+    }
+    let loaded: Option<Vec<u8>> = try {
+        defer std.sys.close_quiet(move fd)
+        let data = std.bytes.Bytes.with_capacity(expected_len)
+        if std.sys.Fs.read_at(fd, 0u64, expected_len, mut data)? != expected_len {
+            .None
+        } else {
+            let fd_after = std.sys.Fs.stat_fd(fd)?
+            if same_stat_stamp(fd_after, st) && pack_ownership_ok(fd_after, .Private, had_nlink) {
+                .Some(data.into_vec())
+            } else {
+                .None
+            }
+        }
+    } catch {
+        err => fail err.with_path(path)
+    }
+    let .Some(bytes) = move loaded else { return .None }
+    if finish_owned_pack(path, st, .Private, had_nlink)? is .None { return .None }
+    .Some(move bytes)
+}
+
+priv fn identical_pack_stat(
+    path: str,
+    expected: [u8],
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    identical_pack_stat_with(path, expected, .Any)?
+}
+
+/// Like [[identical_pack_stat]], additionally requiring single-link private
+/// ownership (`nlink <= 1` on `lstat`, pre-read `stat_fd`, post-read `stat_fd`,
+/// and post-close `lstat`).
+priv fn identical_private_pack(path: str, expected: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    identical_pack_stat_with(path, expected, .Private)?.is_some()
+}
+
+/// A pack at genesis belongs to no accepted revision: the first publish
+/// advances the generation. Drop it so nothing mounts pages this HEAD never
+/// named, and a crashed or failed pin cannot poison a later audit.
+priv fn discard_backing(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pin = "$dir/backing"
+    if lstat_if_present(pin)? is .Some(_) { std.sys.Fs.remove(pin)? }
+    let seal = backing_seal_path(dir)
+    if lstat_if_present(seal)? is .Some(_) { std.sys.Fs.remove(seal)? }
+    let idx = backing_index_path(dir)
+    if (try std.sys.Fs.lstat(idx)).ok() is .Some(_) {
+        std.sys.Fs.remove(idx) ?? ()
+    }
+}
+
+/// Resolve the shared cache root from `std.sys.Env` using `blood.host.CacheEnv`,
+/// or `.None` when the environment names no valid user cache directory.
+pub fn default_backing_share() -> Option<str> needs { std.sys.Env } {
+    blood.host.CacheEnv.from_env().root()
+}
+
+/// Pin a private-inode copy of the shared pack under the owner's lock, before
+/// the HEAD swap. Cache eviction can never strand an accepted snapshot, and
+/// damage to one workspace's `$dir/backing` can never mutate the shared cache
+/// pack or any other workspace. `share` names the shared pack root (the parent
+/// of the driver's `k2-std`); `.None` or `""` declines pinning without
+/// consulting ambient environment.
+///
+/// The shared `backing.pack` under `k2-std/<seal>/` is always flushed at
+/// `SyncMode.Stable` inside [[ensure_backing_pack]] so an `Ordered` publish
+/// cannot leave a volatile pack for `Session.save_genesis` or rename over a
+/// `Stable` one, and the store's private `$dir/backing` copy is staged and
+/// flushed at `SyncMode.Stable` through [[stage_private_pack_copy]].
+///
+/// An absent share root, a read-only cache, a concurrent cache swap, or an I/O
+/// error during staging all mean the same thing: this store has no usable shared
+/// pack, so the caller keeps the normal local WAL (which `install` sweeps with
+/// [[discard_backing]]). A page over the shared format's page limit is the same
+/// answer: the pin declines and the edit still publishes through the local WAL,
+/// which holds far larger objects. A pack this store built and cannot verify is
+/// not an offer to decline; it is damage, so the pin fails closed after removing
+/// any `$dir/backing` rather than letting a torn pack claim to be published.
+priv fn pin_backing_bytes(
+    share: Option<str>, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DiskFault } {
+    let .Some(base) = share else { return .None }
+    try {
+        .Some(pin_pack_bytes(base, dir, f, count, seal)?)
+    } catch {
+        DiskFault.Unavailable | DiskFault.Limit | DiskFault.Superseded => .None
+        std.sys.IoError { .. } => .None
+        // A pack this store built that does not read back is damage: fail closed.
+        err => fail err
+    }
+}
+
+priv fn pin_pack_bytes(base: str, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    // `base` is already the pack root (the parent of `k2-std`).
+    if base == "" { fail DiskFault.Unavailable }
+    let raw = backing_bytes(f, count, seal)?
+    let root = "$base/k2-std/${std.text.to_hex(blood_core.packed(seal))}"
+    let path = backing_pack_path(root)
+    blood.host.make_cache_dir_all(root)?
+    ensure_backing_pack(path, raw.view_of())?
+    let src_st = std.sys.Fs.lstat(path)?
+    if !(src_st.kind is .File) || src_st.len != raw.len() || src_st.file_id() is .None {
+        fail DiskFault.Unavailable
+    }
+    let pin = "$dir/backing"
+    discard_backing(dir)?
+    errdefer { discard_backing(dir) ?? () }
+    let (tmp, copy_st) = stage_private_pack_copy(
+        path, pin, src_st, .Some(.Stable),
+    )?
+    let renamed = false
+    commit_staged_pack(tmp, pin, copy_st, mut renamed)?
+    if !identical_private_pack(pin, raw.view_of())? { fail DiskFault.Corrupt }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    if backing_index_from_staged(f, count, seal, raw.view_of()) is .Some(idx_bytes) {
+        try_write_backing_index(dir, idx_bytes.view_of())
+    }
+    move raw
+}
+
+/// True when this session holds an unpublished staged library prefix eligible
+/// for [[Session.seal_backing_in]] (`prefix != 0` at generation 0).
+pub fn Session.has_backing_prefix(s: Session) -> bool {
+    s.prefix != 0 && s.anchor.fence.generation.value == 0
+}
+
+/// Arm the staged library prefix for optional pinning under `share` (the parent
+/// of `k2-std`; `.None` skips pinning and keeps the full local WAL).
+pub fn Session.seal_backing_in(mut s: Session, seal: blood_core.ContentDigest, share: Option<str>) {
+    if s.has_backing_prefix() {
+        s.seal = .Some(seal)
+        s.share = share.clone()
+    }
+}
+
+/// Keep the small top-level directory pages needed by recover_tip local.
+/// No definition payload is repeated. Leave the staged list intact so a
+/// lost acknowledgment or failed install can retry the very same intent.
+/// Records any non-root prefix addresses omitted from the local overlay in
+/// `excluded` so the publisher can move them out of local `objects` after HEAD commits.
+priv fn overlay_addresses(
+    store: Store, prefix: u64, mut excluded: Vec<blood_core.ContentDigest>,
+) -> Vec<blood_core.ContentDigest> fails { DiskFault } {
+    let head = store.head()
+    let ix = store.pages.indexes(head) ?? fail DiskFault.Corrupt
+    let roots: Vec<blood_core.ContentDigest> = [head.image.definitions, head.image.bindings, head.image.assets, head.indexes,
+        ix.names, ix.candidates, ix.references, ix.retired, ix.asset_paths, ix.members]
+    let keys = store.pages.staged()
+    let local = keys[prefix..keys.len].to_vec()
+    if store.pages.std_prefix is .Some(g) {
+        for h in roots {
+            let held = match store.pages.std_raw {
+                .Resident(raw) =>
+                    (std_index_range(g, raw.view_of(), h) ?? fail DiskFault.Corrupt) is .Some(_)
+                .Lazy => (std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt) is .Some(_)
+            }
+            if held && !local.contains(h) { local.push(h) }
+        }
+    } else {
+        for h in keys[0..prefix] {
+            if roots.contains(h) { local.push(h) } else { excluded.push(h) }
+        }
+    }
+    ordered_addresses(local.view_of())
+}

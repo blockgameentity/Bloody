@@ -1,0 +1,727 @@
+/// Read-only `blood lsp` compiler backend layered over `blood.query.ResidentState`,
+/// `K2Read`, and `blood.lsp`'s sans-I/O `LspAction` / `LspReply` / `SnapshotStore` boundary.
+///
+/// Guarantees:
+/// - **Read-only against the user's checkout and `--db`:** when `k2_store_dir(db)/HEAD` exists,
+///   matches `branch`, and opens cleanly, opens it via `ResidentState.take_session` (verifying
+///   `current_on_disk()` before reusing) or `qv2_open` (shared `flock` only), stages unsaved
+///   `OpenDoc` overlays in memory via `ingest_mounted` (`Session.prepare*`, never `commit`/`publish`),
+///   and evaluates via `QuerySession.inspect_resident` (`Publication.ReadOnly`). `QueryStd.frozen`
+///   is always `true` so warm genesis/proof reads stay enabled while host-cache writes, exclusive
+///   locks, and auto-prune are suppressed. (Note: `store_v2` has a pre-existing best-effort
+///   `backing.idx` sidecar refresh when opening a writable store pinned to a backing pack whose
+///   index is missing or stale; read-only directories are tolerated safely.) When no matching
+///   `HEAD` exists or opening fails, isolates onto a private temporary scratch store via
+///   `scratch_work_dir` (deleted by `lsp_backend_close`) with `request.cache_dir = ""` so the
+///   workspace and `--db` are never modified or locked exclusively.
+/// - **Last-good index preservation:** parse/lex/import faults emit hydrated `Diagnostic`s
+///   immediately while retaining `snapshots`, `defs`, `defs_by_path`, and `expr_targets` so
+///   `hover`, `definition`, and `documentSymbol` stay responsive on surrounding lines via
+///   `blood.lsp.map_unchanged_offset_to_old` and `blood.lsp.map_offset_to_old`.
+///   Transient/infrastructure failures fail closed by returning `LspReply.None` (never publishing
+///   an empty diagnostic batch, and leaving the last-good index untouched on any pre-index failure)
+///   and log a short note to stderr.
+/// - **Reuse:** shares `daemon_opt_str_eq`, `daemon_std_stamp`, `resolve_std_store_with`,
+///   `query_std`, `QueryStd.overlay`, `query_v2_capture_with_overlays`, `qv2_runtime`, `k2_read_open_with`,
+///   `k2_need`, `k2_take_or_build_dot_index`, `k2_populate_dot_row`, `extract_def_sig_with`,
+///   `k2_slot_id`, `k2_dot_target_row`, `k2_is_unrouted_pinned_dot`,
+///   `blood.diag.hydrate_fault_with_peers`, `blood.lsp.uri_to_rel_path`, and
+///   `blood.lsp.sort_and_cap_workspace_symbols`.
+///
+/// All items stay `priv` inside `namespace blood.drive` for `lsp/handlers.blood`, `lsp/index.blood`,
+/// `cli.blood`, and tests.
+namespace blood.drive;
+
+/// Configuration for one `LspBackend` session.
+priv struct LspBackendConfig {
+    priv root: str = ""
+    priv db: str = ""
+    priv db_from_env: bool = false
+    priv slot: Option<str> = .None
+    priv cache_root: Option<str> = .None
+    priv branch: str = "main"
+    priv errors: blood.diag.ErrorLimit = .Default
+    /// Optional explicit `std-store` override (equivalent to `BLOOD_STD_STORE`, without mutating
+    /// process environment). Ignored when `root` itself contains a local `std/package.blood`.
+    priv std_store: Option<str> = .None
+    priv identity: blood.emit.BinaryIdentity
+}
+
+/// Compact owned index entry for a single K2 definition (holds no `store_v2.Session` or fds).
+priv struct LspDefInfo {
+    priv id: blood_core.DefId
+    priv def_index: u64
+    priv name: str
+    priv display: str
+    priv path: str
+    priv tag: str
+    priv is_upstream_std: bool
+    priv has_span: bool
+    priv sig: str
+    priv doc: str
+    priv span: blood.lsp.ByteSpan
+    priv selection_span: blood.lsp.ByteSpan
+    priv parent_def_index: Option<u64> = .None
+    priv container_name: Option<str> = .None
+}
+
+/// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
+priv struct LspStdTrait {
+    origin: blood.NominalOrigin
+    lo: u64
+    display: str
+    is_private: bool
+}
+
+/// Navigation metadata derived from a verified `StdNames` table.
+priv struct LspStdNav {
+    priv traits: Vec<LspStdTrait>
+    priv structural_heads: Vec<blood.query.ImplHead>
+}
+
+/// Single resident owner for the verified `StdNames` table and derived navigation metadata.
+priv struct LspStdCache {
+    priv memo: StdNamesMemo
+    priv nav: Option<LspStdNav> = .None
+}
+
+/// Resident in-process LSP backend holding `ResidentState`, frozen stamp-validated `QueryStd`,
+/// live unsaved `OpenDoc` overlays, and last-good `SnapshotStore` / `LspDefInfo` snapshot.
+priv struct LspBackend {
+    priv cfg: LspBackendConfig
+    /// Normalized workspace root keeping the client's symlink spelling when it resolves to
+    /// `cfg.root`, so synthesized URIs for closed files match the editor's workspace paths.
+    priv client_root: str = ""
+    priv roots_ready: bool = false
+    priv encoding: blood.lsp.PositionEncoding = .Utf16
+    priv resident: blood.query.ResidentState
+    priv scratch_db: Option<str> = .None
+    priv store_lease: Option<blood.drive_core.WorkspaceStore.Lease> = .None
+    priv std_loaded: bool = false
+    priv std_dir: Option<str> = .None
+    priv std_stamp: str = ""
+    priv std_lib: QueryStd = QueryStd { frozen: true }
+    priv std_cache: Option<LspStdCache> = .None
+    priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
+    priv uri_by_rel: Map<str, str> = Map.new()
+    priv snapshots: blood.lsp.SnapshotStore = blood.lsp.SnapshotStore.new()
+    priv nav_by_uri: Map<str, LspDocNav> = Map.new()
+    priv defs: Vec<LspDefInfo> = []
+    priv defs_by_path: Map<str, Vec<u64>> = Map.new()
+    /// Non-empty per-definition expression-target maps (`expr_id -> def_index`), keyed by
+    /// `LspDefInfo.def_index` (index into `defs`) and populated only for loaded open-document
+    /// definitions so closed definitions do not pay an inline `Map` header.
+    priv expr_targets: Map<u64, Map<u32, u64>> = Map.new()
+    priv has_indexed: bool = false
+}
+
+priv fn lsp_backend_new(move cfg: LspBackendConfig) -> LspBackend {
+    LspBackend {
+        cfg,
+        resident: blood.query.ResidentState.new(),
+    }
+}
+
+priv fn lsp_backend_close(mut be: LspBackend) needs { std.os.Libc } {
+    blood.query.ResidentState.close(mut be.resident)
+    release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut be.store_lease, .None))
+    be.std_loaded = false
+    be.std_dir = .None
+    be.std_stamp = ""
+    be.std_lib = QueryStd { frozen: true }
+    be.std_cache = .None
+    if be.scratch_db is .Some(dir) {
+        std.os.remove_all(dir) ?? ()
+        be.scratch_db = .None
+    }
+}
+
+priv fn lsp_log(msg: str) needs { std.os.Libc } {
+    let _ = try std.os.eprint("blood lsp: $msg\n")
+}
+
+priv fn lsp_normalize_abs(base: str, raw: str) -> str {
+    if raw.len() == 0u64 { return "" }
+    let flavor = std.path.host_flavor()
+    let joined = if std.path.is_abs_in(flavor, raw) {
+        raw.clone()
+    } else {
+        std.path.join_in(flavor, base, raw)
+    }
+    std.path.normalize_in(flavor, joined)
+}
+
+/// Resolves symlinks on `raw`, walking up to the longest existing ancestor when `raw` itself does
+/// not exist yet (e.g. an unsaved buffer inside a symlinked workspace directory).
+priv fn lsp_resolve_path(raw: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let norm = std.path.normalize_in(flavor, raw)
+    if (try std.sys.Fs.resolve(norm)) is .Ok(resolved) {
+        return std.path.normalize_in(flavor, resolved)
+    }
+    let cur = norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        let .Ok(par) = (try std.path.parent_in(flavor, cur)) else { break }
+        if par == cur { break }
+        let .Ok(seg) = (try std.path.file_name_in(flavor, cur)) else { break }
+        tail.push(seg)
+        cur = par
+        if (try std.sys.Fs.resolve(cur)) is .Ok(resolved) {
+            let out = std.path.normalize_in(flavor, resolved)
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                out = std.path.join_in(flavor, out, tail[i])
+            }
+            return std.path.normalize_in(flavor, out)
+        }
+    }
+    norm
+}
+
+priv fn lsp_path_to_rel(canon_root: str, abs_path: str) -> Option<str> needs { std.sys.Fs } {
+    if canon_root.len() == 0u64 || abs_path.len() == 0u64 { return .None }
+    let resolved = lsp_resolve_path(abs_path)
+    let .Ok(uri) = (try blood.lsp.path_to_uri(resolved)) else { return .None }
+    let .Ok(rel_opt) = (try blood.lsp.uri_to_rel_path(uri, canon_root)) else { return .None }
+    let .Some(rel) = rel_opt else { return .None }
+    if rel.len() == 0u64 || rel == "." { .None } else { .Some(rel) }
+}
+
+priv fn lsp_rel_path(canon_root: str, uri: str) -> Option<str> needs { std.sys.Fs } {
+    if canon_root.len() == 0u64 { return .None }
+    let .Ok(raw_path) = (try blood.lsp.uri_to_path(uri)) else { return .None }
+    lsp_path_to_rel(canon_root, raw_path)
+}
+
+priv fn lsp_client_root_for(abs_raw: str, canon_raw: str, canon_root: str) -> str needs { std.sys.Fs } {
+    if canon_raw == canon_root { return abs_raw.clone() }
+    let flavor = std.path.host_flavor()
+    let rel = std.path.relative_in(flavor, canon_root, canon_raw)
+    if std.path.is_abs_in(flavor, rel) || rel == ".." || rel.starts_with("../") || rel == "..\\" || rel.starts_with("..\\") {
+        return canon_root.clone()
+    }
+    let depth: u64 = 0u64
+    for part in rel.split("/") {
+        for sub in part.split("\\") {
+            if sub != "" && sub != "." { depth += 1u64 }
+        }
+    }
+    let cur = abs_raw.clone()
+    for _ in 0u64..depth {
+        let .Ok(par) = (try std.path.parent_in(flavor, cur)) else { return canon_root.clone() }
+        if par == cur { return canon_root.clone() }
+        cur = par
+    }
+    let norm_cur = std.path.normalize_in(flavor, cur)
+    if lsp_resolve_path(norm_cur) == canon_root { norm_cur } else { canon_root.clone() }
+}
+
+priv fn lsp_display_root(be: LspBackend) -> str {
+    if be.client_root.len() > 0u64 { be.client_root.clone() } else { be.cfg.root.clone() }
+}
+
+priv fn lsp_ensure_roots(mut be: LspBackend) needs { std.os.Libc, std.sys.Fs } {
+    if be.roots_ready || be.cfg.root.len() == 0u64 { return }
+    let cwd = blood.drive_core.call_cwd() ?? "/"
+    let abs_raw = lsp_normalize_abs(cwd, be.cfg.root)
+    let canon = lsp_resolve_path(abs_raw)
+    be.client_root = abs_raw
+    be.cfg.root = canon
+    if be.cfg.db.len() > 0u64 {
+        be.cfg.db = lsp_normalize_abs(cwd, be.cfg.db)
+    }
+    be.roots_ready = true
+}
+
+priv fn lsp_abs_uri(base_root: str, rel: str) -> Option<str> {
+    if base_root.len() == 0u64 || rel.len() == 0u64 { return .None }
+    let abs = lsp_normalize_abs(base_root, rel)
+    (try blood.lsp.path_to_uri(abs)).ok()
+}
+
+priv fn lsp_uri_for_rel(be: LspBackend, uri_by_rel: Map<str, str>, rel: str) -> Option<str> {
+    if blood.drive_core.pkg_external_dir(rel) {
+        let .Ok((base, sub)) = provide { std.os.Libc } { ing_external_package_target(be.cfg.root, rel, .None) } else { return .None }
+        return lsp_abs_uri(base, sub)
+    }
+    if uri_by_rel.get_cloned_str(rel) is .Some(u) { return .Some(u) }
+    lsp_abs_uri(lsp_display_root(be), rel)
+}
+
+priv fn lsp_is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn lsp_is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+/// Skips one `@attr` (plus optional balanced `(...)` arguments on the same/following lines),
+/// returning the byte index right after it.
+priv fn lsp_skip_attr(raw: [u8], start: u64, limit: u64) -> u64 {
+    let p = start + 1u64
+    while p < limit && (lsp_is_ident_byte(raw[p]) || raw[p] == 46u8) { p += 1u64 }
+    let q = p
+    while q < limit && lsp_is_hspace(raw[q]) { q += 1u64 }
+    if q < limit && raw[q] == 40u8 {
+        let depth: u64 = 0u64
+        let in_str = false
+        let esc = false
+        p = q
+        while p < limit {
+            let b = raw[p]
+            p += 1u64
+            if in_str {
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == 34u8 { in_str = false }
+            } else if b == 34u8 {
+                in_str = true
+            } else if b == 40u8 {
+                depth += 1u64
+            } else if b == 41u8 {
+                depth -= 1u64
+                if depth == 0u64 { break }
+            }
+        }
+    }
+    p
+}
+
+@derive(Copy)
+priv enum LspLabelKind {
+    Ident
+    Literal
+}
+
+/// Finds the last whole single-segment identifier matching `label` (including `r#`-prefixed
+/// spellings) in `raw[lo..hi]`.
+priv fn lsp_find_last_ident(raw: [u8], label: str, lo: u64, hi: u64) -> Option<blood.lsp.ByteSpan> {
+    let m = label.len()
+    let n = raw.len()
+    if m == 0 || hi < lo || hi - lo < m { return .None }
+    let found: Option<blood.lsp.ByteSpan> = .None
+    let i = lo
+    while hi - i >= m {
+        let before_ok = i == 0 || !lsp_is_ident_byte(raw[i - 1])
+        if before_ok && lsp_nav_read_ident_span(raw, i, hi) is .Some(head) {
+            let after_ok = head.hi == n || !lsp_is_ident_byte(raw[head.hi])
+            if after_ok && lsp_nav_ident_matches(raw, head, label) {
+                found = .Some(head)
+            }
+            i = head.hi
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+/// Locates `label` as the declared identifier (or trailing dotted suffix) or decoded quoted
+/// `test`/`prop` title of `stripped` via the parser's bounded item-head helper, returning its
+/// absolute file `ByteSpan` (or the first declaration-header line on fallback).
+priv fn lsp_find_selection_span(
+    stripped: str,
+    item_file_lo: u64,
+    label: str,
+    kind: LspLabelKind,
+    item_span: blood.lsp.ByteSpan,
+) -> blood.lsp.ByteSpan {
+    let name_kind: blood.ItemNameKind = match kind {
+        .Ident => .Ident
+        .Literal => .Quoted
+    }
+    let head = blood.parse_item_name_span(stripped, label, name_kind)
+    if head.name is .Some(sp) {
+        let lo = item_file_lo + sp.lo.to_u64()
+        let hi = item_file_lo + sp.hi.to_u64()
+        return blood.lsp.ByteSpan.clamp_within(blood.lsp.ByteSpan.new(lo, hi), item_span)
+    }
+    let bytes: [u8] = stripped
+    let sig_lo = head.head_lo
+    let sig_hi = std.bytes.find_byte(bytes, sig_lo, bytes.len(), '\n')
+    if sig_hi > sig_lo {
+        let fb = blood.lsp.ByteSpan.new(item_file_lo + sig_lo, item_file_lo + sig_hi)
+        blood.lsp.ByteSpan.clamp_within(fb, item_span)
+    } else {
+        item_span
+    }
+}
+
+@derive(Copy)
+priv enum LspTextSource {
+    Snapshot
+    Live
+}
+
+/// Computes an LSP `Range` against `(text, LineIndex)` for `rel` in one cache lookup, avoiding
+/// key clones and extra `(text, LineIndex)` clones on hits and inserts (a snapshot miss still
+/// retrieves via `SnapshotStore.get_cloned`, then moves its pair into `cache` without copying it
+/// again). Fallback order on a miss is snapshot (when `source` is `.Snapshot`), else live open
+/// document, else disk.
+priv fn lsp_with_file_text_range(
+    be: LspBackend,
+    uri_by_rel: Map<str, str>,
+    rel: str,
+    mut cache: Map<str, (str, blood.lsp.LineIndex)>,
+    source: LspTextSource,
+    compute: (str, blood.lsp.LineIndex) -> blood.lsp.Range,
+) -> Option<blood.lsp.Range> needs { std.sys.Fs } {
+    let key = match source {
+        .Snapshot => "s:$rel"
+        .Live => "l:$rel"
+    }
+    if cache.get_view_str(key) is .Some(pair) {
+        return .Some(compute(pair.0, pair.1))
+    }
+    let is_external = blood.drive_core.pkg_external_dir(rel)
+    if !is_external && uri_by_rel.get_view_str(rel) is .Some(uri) {
+        if source is .Snapshot {
+            if be.snapshots.get_cloned(uri) is .Some(snap) {
+                let range = compute(snap.text, snap.line_index)
+                cache.insert(key, (snap.text, snap.line_index))
+                return .Some(range)
+            }
+        }
+        if be.open_docs.get_view_str(uri) is .Some(doc) {
+            return .Some(compute(doc.text, doc.index))
+        }
+    }
+    let bytes: Vec<u8> = if is_external {
+        let .Ok((base, sub)) = provide { std.os.Libc } { ing_external_package_target(be.cfg.root, rel, .None) } else { return .None }
+        match provide { std.os.Libc } { checkout_read_under(base, sub, .None) } {
+            .Bytes { bytes: raw } => raw
+            _ => return .None
+        }
+    } else {
+        let abs = lsp_normalize_abs(be.cfg.root, rel)
+        (try std.sys.Fs.read(abs)).ok() ?? return .None
+    }
+    let text = (try std.text.from_utf8(bytes)).ok() ?? return .None
+    let idx = blood.lsp.LineIndex.build(text)
+    let range = compute(text, idx)
+    cache.insert(key, (text, idx))
+    .Some(range)
+}
+
+/// Converts `span` in `rel` to an LSP `Range` using the cached snapshot, else live open document,
+/// else disk text, without cloning `(text, LineIndex)` on cache hits, live reads, or disk inserts
+/// (a snapshot miss still calls `SnapshotStore.get_cloned` once before caching).
+priv fn lsp_cached_snapshot_range(
+    be: LspBackend,
+    rel: str,
+    span: blood.lsp.ByteSpan,
+    mut cache: Map<str, (str, blood.lsp.LineIndex)>,
+) -> Option<blood.lsp.Range> needs { std.sys.Fs } {
+    let enc = be.encoding
+    lsp_with_file_text_range(be, be.uri_by_rel, rel, mut cache, .Snapshot) { text, idx =>
+        span.to_range(idx, text, enc)
+    }
+}
+
+/// Builds a `LiveSpanMap` from the cached snapshot text for `rel` (populated by
+/// `lsp_cached_snapshot_range`), or an unchanged map when served directly from `live_text`.
+priv fn lsp_cached_snapshot_live_map(
+    cache: Map<str, (str, blood.lsp.LineIndex)>,
+    rel: str,
+    live_text: str,
+) -> blood.lsp.LiveSpanMap {
+    match cache.get_view_str("s:$rel") {
+        .Some(pair) => blood.lsp.LiveSpanMap.new(pair.0, live_text)
+        .None => blood.lsp.LiveSpanMap.new(live_text, live_text)
+    }
+}
+
+/// Resolves and caches the `QueryStd` sysroot for `be.cfg.root` (never probing process CWD `"."`).
+/// Sets `frozen = true` so warm genesis/proof reads work while host-cache writes, exclusive locks,
+/// and auto-prune are strictly suppressed. Fails closed on `IoFailed` / `BackingRefused`.
+priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let dir_opt: Option<str> = if !disk.is_system() || checkout_has_local_std(mut disk, be.cfg.root) {
+        .None
+    } else {
+        let env_override: Option<str> = match be.cfg.std_store {
+            .Some(s) => .Some(s.clone())
+            .None => provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
+        }
+        let exe: Option<str> = if env_override is .Some { .None } else { blood.drive_core.self_image_path() }
+        resolve_std_store_with(mut disk, be.cfg.db, env_override, exe)?
+    }
+    let stamp = daemon_std_stamp(dir_opt)
+    if be.std_loaded && daemon_opt_str_eq(be.std_dir, dir_opt) && be.std_stamp == stamp {
+        be.std_lib.frozen = true
+        return
+    }
+    let lib = match dir_opt {
+        .Some(dir) => query_std(mut disk, dir, be.cfg.identity.image)?
+        .None => QueryStd {}
+    }
+    lib.frozen = true
+    be.std_dir = dir_opt
+    be.std_stamp = move stamp
+    be.std_lib = move lib
+    be.std_cache = .None
+    be.std_loaded = true
+}
+
+priv fn lsp_ensure_scratch_db(mut be: LspBackend) -> Result<str, str> needs { std.os.Libc } {
+    if be.scratch_db is .Some(dir) { return .Ok(dir.clone()) }
+    match (try blood.drive_core.scratch_work_dir("blood-lsp")) {
+        .Ok(dir) => {
+            be.scratch_db = .Some(dir.clone())
+            .Ok(dir)
+        }
+        .Err(_) => .Err("cannot create scratch store for blood lsp")
+    }
+}
+
+/// Opens a K2 `Session` without advancing `HEAD` or taking exclusive locks on `be.cfg.db`,
+/// returning `(session, using_scratch)`. Uses the user's accepted store (shared lock only) when
+/// `HEAD` exists, matches `be.cfg.branch`, and opens cleanly; drops any cached session whose
+/// on-disk `HEAD` moved before reopening. Otherwise opens the private temporary scratch store.
+priv fn lsp_open_session(mut be: LspBackend) -> Result<(blood.store_v2.Session, bool), str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let user_store = k2_store_dir(be.cfg.db)
+    let backing = query_std_backing(be.std_lib)
+    let want_scope = blood.store_v2.branch_scope(blood.query.K2_WRITER, be.cfg.branch)
+    // An unreadable or foreign-backing user store falls back to scratch without mutating it.
+    if be.cfg.db.len() > 0u64 && admit_has_head(user_store) is .Ok(true) {
+        if blood.query.ResidentState.take_session(
+            mut be.resident, user_store, backing,
+        ) is .Some(owner) {
+            if owner.owner().scope == want_scope
+                && (owner.current_on_disk() ?? false)
+                && admit_require_backing_ready(owner) is .Ok(_)
+            {
+                return .Ok((move owner, false))
+            }
+            blood.query.ResidentState.close(mut be.resident)
+        }
+        if qv2_open(user_store, backing) is .Ok(owner) {
+            if owner.owner().scope == want_scope
+                && admit_require_backing_ready(owner) is .Ok(_)
+            {
+                return .Ok((move owner, false))
+            }
+        }
+        blood.query.ResidentState.close(mut be.resident)
+    }
+    let scratch = lsp_ensure_scratch_db(mut be)?
+    let scratch_store = k2_store_dir(scratch)
+    match move admit_has_head(scratch_store) {
+        .Ok(true) => {
+            if blood.query.ResidentState.take_session(
+                mut be.resident, scratch_store, backing,
+            ) is .Some(owner) {
+                if owner.owner().scope == want_scope
+                    && (owner.current_on_disk() ?? false)
+                    && admit_require_backing_ready(owner) is .Ok(_)
+                {
+                    return .Ok((move owner, true))
+                }
+                blood.query.ResidentState.close(mut be.resident)
+            }
+        }
+        .Ok(false) => ()
+        .Err(err) => return .Err(admit_open_error_text(err, scratch_store))
+    }
+    if (try std.os.mkdir_all(scratch)).is_err() {
+        return .Err("cannot create scratch directory for blood lsp")
+    }
+    match qv2_open_writer(scratch_store, blood.query.K2_WRITER, be.cfg.branch, backing) {
+        .Ok(owner) => {
+            if admit_require_backing_ready(owner) is .Err(err) {
+                return .Err(admit_open_error_text(err, scratch_store))
+            }
+            .Ok((move owner, true))
+        }
+        .Err(msg) => .Err(msg)
+    }
+}
+
+priv fn lsp_severity(sev: ws.Severity) -> u32 {
+    match sev {
+        .Error => blood.lsp.DIAG_ERROR
+        .Warning => blood.lsp.DIAG_WARNING
+        .Advice => blood.lsp.DIAG_HINT
+    }
+}
+
+/// Converts a 0-based line and 0-based Unicode scalar column (matching `byte_to_line_col`) into a
+/// UTF-8 byte offset inside `text`, clamped to line end / EOF.
+priv fn lsp_scalar_col_to_byte(idx: blood.lsp.LineIndex, text: str, line0: u64, col0: u64) -> u64 {
+    if line0 >= idx.line_count() { return text.len() }
+    let end = idx.line_end(text, line0)
+    let raw_start = if line0 == 0u64 && blood.drive_core.has_leading_utf8_bom(text) { 3u64 } else { idx.line_start(line0) }
+    let p = if raw_start > end { end } else { raw_start }
+    let left = col0
+    while left > 0u64 && p < end {
+        let step = std.text.scalar_len(text.byte(p))
+        if p + step > end { break }
+        p += step
+        left -= 1u64
+    }
+    p
+}
+
+priv fn lsp_ws_to_diagnostic(
+    be: LspBackend,
+    wd: ws.Diagnostic,
+    fallback_rel: str,
+    uri_by_rel: Map<str, str>,
+    upstream_paths: Set<str>,
+    mut file_cache: Map<str, (str, blood.lsp.LineIndex)>,
+    enc: blood.lsp.PositionEncoding,
+) -> Option<(str, blood.lsp.Diagnostic)> needs { std.sys.Fs } {
+    let raw_file = match wd.span {
+        .Some(fs) => fs.file ?? fallback_rel
+        .None => fallback_rel
+    }
+    let flavor = std.path.host_flavor()
+    let rel0: str = if std.path.is_abs_in(flavor, raw_file) {
+        lsp_path_to_rel(be.cfg.root, raw_file) ?? cli_path_key(raw_file)
+    } else {
+        cli_path_key(raw_file)
+    }
+    let redirected = false
+    let rel: str = if upstream_paths.contains_str(rel0) || rel0.len() == 0u64 {
+        let fb = if std.path.is_abs_in(flavor, fallback_rel) {
+            lsp_path_to_rel(be.cfg.root, fallback_rel) ?? cli_path_key(fallback_rel)
+        } else {
+            cli_path_key(fallback_rel)
+        }
+        if fb.len() > 0u64 && !upstream_paths.contains_str(fb) {
+            redirected = rel0.len() > 0u64 && fb != rel0
+            fb
+        } else { return .None }
+    } else {
+        rel0
+    }
+    let uri = lsp_uri_for_rel(be, uri_by_rel, rel) ?? return .None
+    let zero_pos = blood.lsp.Position { line: 0u32, character: 0u32 }
+    let zero_range = blood.lsp.Range { start: zero_pos, end: zero_pos }
+    let range = if redirected { zero_range } else { match wd.span {
+        .Some(fs) => {
+            let mapped = lsp_with_file_text_range(be, uri_by_rel, rel, mut file_cache, .Live) { text, idx =>
+                match (fs.byte_lo, fs.byte_hi) {
+                    (.Some(lo), .Some(hi)) => {
+                        let bspan = blood.lsp.ByteSpan.new(lo.to_u64(), if hi >= lo { hi.to_u64() } else { lo.to_u64() })
+                        bspan.to_range(idx, text, enc)
+                    }
+                    _ => match (fs.line, fs.col) {
+                        (.Some(ln), .Some(cl)) => {
+                            let l0 = if ln > 0u32 { (ln - 1u32).to_u64() } else { 0u64 }
+                            let c0 = if cl > 0u32 { (cl - 1u32).to_u64() } else { 0u64 }
+                            let off = lsp_scalar_col_to_byte(idx, text, l0, c0)
+                            let p = idx.offset_to_position(text, off, enc)
+                            blood.lsp.Range { start: p, end: p }
+                        }
+                        (.Some(ln), .None) => {
+                            let l0 = if ln > 0u32 { ln - 1u32 } else { 0u32 }
+                            let p = blood.lsp.Position { line: l0, character: 0u32 }
+                            blood.lsp.Range { start: p, end: p }
+                        }
+                        _ => zero_range
+                    }
+                }
+            }
+            match mapped {
+                .Some(r) => r
+                .None => match (fs.line, fs.col) {
+                    (.Some(ln), .Some(cl)) => {
+                        let l0 = if ln > 0u32 { ln - 1u32 } else { 0u32 }
+                        let c0 = if cl > 0u32 { cl - 1u32 } else { 0u32 }
+                        let p = blood.lsp.Position { line: l0, character: c0 }
+                        blood.lsp.Range { start: p, end: p }
+                    }
+                    (.Some(ln), .None) => {
+                        let l0 = if ln > 0u32 { ln - 1u32 } else { 0u32 }
+                        let p = blood.lsp.Position { line: l0, character: 0u32 }
+                        blood.lsp.Range { start: p, end: p }
+                    }
+                    _ => zero_range
+                }
+            }
+        }
+        .None => zero_range
+    } }
+    let msg = wd.message.clone()
+    if wd.fix is .Some(fix) && fix != "" && !msg.ends_with(fix) {
+        msg.push("\nhint: ")
+        msg.push(fix)
+    }
+    for note in wd.notes {
+        if note != "" {
+            msg.push("\nnote: ")
+            msg.push(note)
+        }
+    }
+    let code_opt: Option<str> = if wd.code != "" { .Some(wd.code.clone()) } else { .None }
+    .Some((uri, blood.lsp.Diagnostic {
+        range,
+        severity: .Some(lsp_severity(wd.severity)),
+        code: code_opt,
+        source: .Some(blood.lsp.DIAG_SOURCE_BLOOD),
+        message: move msg,
+    }))
+}
+
+priv fn lsp_build_diag_reply(
+    open_docs: Map<str, blood.lsp.OpenDoc>,
+    by_uri: Map<str, Vec<blood.lsp.Diagnostic>>,
+) -> blood.lsp.LspReply {
+    let active = Set.new<str>()
+    let batch: Vec<blood.lsp.PublishDiagnosticsParams> = []
+    let uris: Vec<str> = [u.clone() for u in open_docs.keys_view()]
+    uris.sort()
+    for uri in move uris {
+        let _ = active.insert(uri.clone())
+        let ver: Option<i64> = match open_docs.get_view_str(uri) {
+            .Some(d) => .Some(d.version)
+            .None => .None
+        }
+        let diags = by_uri.get_cloned_str(uri) ?? []
+        blood.lsp.sort_diagnostics(mut diags)
+        batch.push(blood.lsp.build_publish_diagnostics(uri, ver, move diags))
+    }
+    let extra_uris: Vec<str> = [u.clone() for u in by_uri.keys_view() if !open_docs.contains_str(u)]
+    extra_uris.sort()
+    for uri in move extra_uris {
+        let _ = active.insert(uri.clone())
+        let diags = by_uri.get_cloned_str(uri) ?? []
+        blood.lsp.sort_diagnostics(mut diags)
+        batch.push(blood.lsp.build_publish_diagnostics(uri, .None, move diags))
+    }
+    .Diagnostics { batch, active_uris: .Some(active) }
+}
+
+priv fn lsp_located_faults_reply(
+    be: LspBackend,
+    faults: Vec<blood.ingest.LocatedFault>,
+    delta: blood.ingest.IngestDelta,
+    uri_by_rel: Map<str, str>,
+    upstream_paths: Set<str>,
+) -> blood.lsp.LspReply needs { std.sys.Fs } {
+    let by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    let file_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+    let folded = qv2_fold_load_faults(faults, be.cfg.errors)
+    for idx in folded.order {
+        let lf = faults[idx]
+        let ctx = load_context(delta, lf.path)
+        for d in lf.diags {
+            let f = blood.drive_core.Fault.rejected(.Load, lf.path, [d.clone()])
+            let wd = blood.diag.hydrate_fault_with_peers(f, ctx, Map.new(), 0u32)
+            if lsp_ws_to_diagnostic(be, wd, lf.path, uri_by_rel, upstream_paths, mut file_cache, be.encoding) is .Some((uri, diag)) {
+                by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
+            }
+        }
+        if lf.diags.len() == 0u64 {
+            let f = blood.drive_core.Fault.rejected(.Load, lf.path, [])
+            let wd = blood.diag.hydrate_fault_with_peers(f, ctx, Map.new(), 0u32)
+            if lsp_ws_to_diagnostic(be, wd, lf.path, uri_by_rel, upstream_paths, mut file_cache, be.encoding) is .Some((uri, diag)) {
+                by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
+            }
+        }
+    }
+    lsp_build_diag_reply(be.open_docs, by_uri)
+}

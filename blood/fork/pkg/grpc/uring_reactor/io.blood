@@ -1,0 +1,569 @@
+/// `io_uring` SQ submission, cancellation, backpressure, deadline tracking, and slot buffer swaps.
+namespace grpc;
+
+priv fn ur_push_accept_once(mut ring: std.sys.Uring, listener: i32) -> (bool, bool) needs { std.sys.Net } {
+    if listener < 0 { return (false, false) }
+    let f: std.os.Fd = std.os.from_raw(listener)
+    let res: (bool, bool) = match std.sys.Net.native_fd(f) {
+        .Some(nat) => (ring.push_accept(nat, http.uring.user_data(http.uring.TAG_ACCEPT, 0, 0)), true),
+        .None => (false, false),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Returns `(queued, is_native)`.
+priv fn ur_push_accept(mut ring: std.sys.Uring, listener: i32) -> (bool, bool) needs { std.sys.Net } {
+    let (ok, native) = ur_push_accept_once(mut ring, listener)
+    if ok || !native { return (ok, native) }
+    http.uring.flush_sq(mut ring)
+    ur_push_accept_once(mut ring, listener)
+}
+
+priv fn ur_request_rx_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, mut meta: UringSlotMeta) {
+    if ur_meta_request_rx_cancel(mut meta) is .Some(target_ud) {
+        http.uring.push_cancel(mut ring, mut pending_cancel, target_ud)
+    }
+}
+
+priv fn ur_request_tx_cancel(mut ring: std.sys.Uring, mut pending_cancel: Vec<u64>, mut meta: UringSlotMeta, slot_gen: u64, idx: u64) {
+    if ur_meta_request_tx_cancel(mut meta, slot_gen, idx) is .Some(target_ud) {
+        http.uring.push_cancel(mut ring, mut pending_cancel, target_ud)
+    }
+}
+
+priv fn ur_pause_rx<H: FastUnaryHandler>(
+    mut ring: std.sys.Uring,
+    mut pending_cancel: Vec<u64>,
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+) needs { std.sys.Clock } {
+    if meta.closing || meta.rx_paused { return }
+    meta.rx_paused = true
+    ur_request_rx_cancel(mut ring, mut pending_cancel, mut meta)
+    let dl: u64 = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+    slot.stall_deadline = dl
+    slot.active_deadlines += 1u64
+    if total_deadlines == 0u64 || dl < earliest_deadline {
+        earliest_deadline = dl
+    }
+    total_deadlines += 1u64
+}
+
+priv fn ur_clear_stall_deadline<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+) {
+    if slot.stall_deadline > 0u64 {
+        slot.stall_deadline = 0u64
+        if slot.active_deadlines > 0u64 { slot.active_deadlines -= 1u64 }
+        if total_deadlines > 0u64 { total_deadlines -= 1u64 }
+        if total_deadlines == 0u64 { earliest_deadline = 0u64 }
+    }
+}
+
+@inline
+priv fn ur_slot_backpressured<H: FastUnaryHandler>(slot: UnarySlot<H>, meta: UringSlotMeta) -> bool {
+    let inflight: u64 = if meta.tx_inflight && meta.tx_off < meta.tx_len {
+        meta.tx_len - meta.tx_off
+    } else { 0u64 }
+    let queued: u64 = if slot.out_at < slot.output.len() {
+        slot.output.len() - slot.out_at
+    } else { 0u64 }
+    inflight + queued >= UR_SLOT_OUT_HIGH_WATER
+}
+
+priv fn ur_push_recv(mut ring: std.sys.Uring, fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    if fd < 0 { return false }
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let ok: bool = match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => {
+            if ring.push_recv_mshot(nat, ud) {
+                true
+            } else {
+                http.uring.flush_sq(mut ring)
+                ring.push_recv_mshot(nat, ud)
+            }
+        },
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+@derive(Copy, Eq)
+priv enum UrKickSend { Done, Full, InvalidFd }
+
+priv fn ur_arm_rx(
+    mut ring: std.sys.Uring,
+    fd: i32,
+    mut meta: UringSlotMeta,
+    mut gen_next: u64,
+    idx: u64,
+) -> bool needs { std.sys.Net } {
+    let rgen = http.uring.next_gen(mut gen_next)
+    let tag = if meta.poll_mode { http.uring.TAG_POLL } else { http.uring.TAG_RECV }
+    let rud = http.uring.user_data(tag, rgen, idx)
+    let armed: bool = if meta.poll_mode {
+        http.uring.push_poll(mut ring, fd, rud)
+    } else {
+        ur_push_recv(mut ring, fd, rud)
+    }
+    if armed {
+        ur_meta_arm_rx(mut meta, rud)
+    }
+    armed
+}
+
+priv fn ur_queue_drain(mut meta: UringSlotMeta, mut list: Vec<u64>, idx: u64) {
+    if !meta.drain_queued && !meta.closing {
+        meta.drain_queued = true
+        list.push(idx)
+    }
+}
+
+priv fn ur_queue_rearm(mut meta: UringSlotMeta, mut list: Vec<u64>, idx: u64) {
+    if !meta.recv_armed && !meta.rearm_queued && !meta.rx_paused && !meta.closing {
+        meta.rearm_queued = true
+        list.push(idx)
+    }
+}
+
+priv fn ur_queue_dirty(mut meta: UringSlotMeta, mut list: Vec<u64>, idx: u64) {
+    if !meta.tx_dirty && !meta.tx_inflight && !meta.tx_aborted {
+        meta.tx_dirty = true
+        list.push(idx)
+    }
+}
+
+priv fn ur_try_kick_send<H: FastUnaryHandler>(
+    mut ring: std.sys.Uring,
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    idx: u64,
+    allow_while_closing: bool,
+) -> UrKickSend needs { std.sys.Net } {
+    if meta.tx_inflight || meta.tx_aborted || slot.fd < 0 { return UrKickSend.Done }
+    if meta.closing && !allow_while_closing { return UrKickSend.Done }
+    if slot.out_at >= slot.output.len() {
+        slot.output.clear()
+        slot.out_at = 0u64
+        if slot.output.cap() > 4096u64 {
+            let old = http.uring.take_bytes(mut slot.output)
+            ur_put_tx(mut free_tx, move old)
+        }
+        return UrKickSend.Done
+    }
+    let ud = http.uring.user_data(http.uring.TAG_SEND, slot.gen, idx)
+    let send_len: u64 = slot.output.len()
+    let send_off: u64 = slot.out_at
+    let tx_owned = http.uring.take_bytes(mut slot.output)
+    slot.out_at = 0u64
+    match http.uring.push_send_retry(mut ring, slot.fd, move tx_owned, send_off, ud) {
+        .Queued => {
+            meta.tx_len = send_len
+            meta.tx_off = send_off
+            meta.tx_inflight = true
+            meta.tx_cancel_pending = false
+            UrKickSend.Done
+        },
+        .Empty { buf } => {
+            ur_put_tx(mut free_tx, move buf)
+            UrKickSend.Done
+        },
+        .Full { buf } => {
+            slot.output = move buf
+            slot.out_at = send_off
+            UrKickSend.Full
+        },
+        .InvalidFd { buf } => {
+            ur_put_tx(mut free_tx, move buf)
+            meta.tx_inflight = false
+            meta.tx_len = 0u64
+            meta.tx_off = 0u64
+            meta.tx_aborted = true
+            UrKickSend.InvalidFd
+        },
+    }
+}
+
+priv fn ur_clear_slot_deadlines<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    mut total_deadlines: u64,
+) {
+    if total_deadlines >= slot.active_deadlines {
+        total_deadlines -= slot.active_deadlines
+    } else {
+        total_deadlines = 0u64
+    }
+    slot.closing = false
+    slot.close_deadline = 0u64
+    slot.stall_deadline = 0u64
+    slot.active_deadlines = 0u64
+    slot.last_path_refs = 0u64
+    slot.calls.clear()
+}
+
+/// Transitions an open slot (`slot.fd >= 0`) to closed (`-1`), clears its state, and pushes `idx`
+/// onto `free_slots` exactly once. Repeat calls on an already-closed slot are no-ops.
+priv fn ur_reset_closed_slot<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    mut free_slots: Vec<u64>,
+    mut total_deadlines: u64,
+    mut gen_next: u64,
+    idx: u64,
+) {
+    if slot.fd < 0 { return }
+    slot.fd = -1
+    free_slots.push(idx)
+    slot.gen = http.uring.next_gen(mut gen_next)
+    ur_clear_slot_deadlines<H>(mut slot, mut total_deadlines)
+    slot.input = std.bytes.Bytes.new()
+    slot.in_at = 0u64
+    let so = http.uring.take_bytes(mut slot.output)
+    slot.out_at = 0u64
+    ur_put_tx(mut free_tx, move so)
+    meta = UringSlotMeta {}
+}
+
+/// Closes `slot.fd`, resets the slot, and records `idx` in `free_slots` only after
+/// `ur_meta_can_close` holds (no queued or in-flight RX/TX SQEs can reference `fd` or its buffers).
+priv fn ur_maybe_finish_close<H: FastUnaryHandler>(
+    ring: std.sys.Uring,
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    mut free_slots: Vec<u64>,
+    mut total_deadlines: u64,
+    mut accept_backoff: bool,
+    mut gen_next: u64,
+    idx: u64,
+) needs { std.sys.Net } {
+    if slot.fd < 0 { return }
+    let has_unsent: bool = slot.out_at < slot.output.len()
+    if !ur_meta_can_close(meta, has_unsent) { return }
+    let fd: i32 = slot.fd
+    http.uring.shutdown_rdwr(ring, fd)
+    ur_reset_closed_slot<H>(mut slot, mut meta, mut free_tx, mut free_slots, mut total_deadlines, mut gen_next, idx)
+    rc_close(fd)
+    accept_backoff = false
+}
+
+priv fn ur_mark_close<H: FastUnaryHandler>(
+    mut ring: std.sys.Uring,
+    mut pending_cancel: Vec<u64>,
+    mut pending_dirty: Vec<u64>,
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    mut free_slots: Vec<u64>,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+    mut accept_backoff: bool,
+    mut gen_next: u64,
+    idx: u64,
+) needs { std.sys.Net, std.sys.Clock } {
+    if slot.fd < 0 { return }
+    let prev_close_dl: u64 = if meta.closing { slot.close_deadline } else { 0u64 }
+    ur_clear_slot_deadlines<H>(mut slot, mut total_deadlines)
+    meta.closing = true
+    meta.rx_paused = false
+    slot.closing = true
+    if meta.tx_aborted && slot.output.cap() > 0u64 {
+        let so = http.uring.take_bytes(mut slot.output)
+        slot.out_at = 0u64
+        ur_put_tx(mut free_tx, move so)
+    } else if meta.tx_aborted {
+        slot.out_at = 0u64
+    }
+    ur_request_rx_cancel(mut ring, mut pending_cancel, mut meta)
+    let has_unsent: bool = slot.out_at < slot.output.len()
+    if meta.tx_aborted || (!meta.tx_inflight && !has_unsent) {
+        if meta.tx_inflight {
+            ur_request_tx_cancel(mut ring, mut pending_cancel, mut meta, slot.gen, idx)
+        }
+        if meta.recv_armed || meta.tx_inflight {
+            // Send FIN and unblock armed RX/POLL and aborted TX while keeping `fd` open until
+            // terminal CQEs arrive (preventing FD reuse against any queued/in-flight SQE).
+            http.uring.shutdown_rdwr(ring, slot.fd)
+        } else {
+            ur_maybe_finish_close<H>(ring, mut slot, mut meta, mut free_tx, mut free_slots, mut total_deadlines, mut accept_backoff, mut gen_next, idx)
+        }
+    } else {
+        if !meta.tx_inflight && has_unsent {
+            ur_queue_dirty(mut meta, mut pending_dirty, idx)
+        }
+        // Bound write-draining close (preserving an existing deadline so repeat calls cannot extend it).
+        let drain_dl: u64 = if prev_close_dl > 0u64 {
+            prev_close_dl
+        } else {
+            rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
+        }
+        slot.close_deadline = drain_dl
+        slot.active_deadlines = 1u64
+        if total_deadlines == 0u64 || drain_dl < earliest_deadline {
+            earliest_deadline = drain_dl
+        }
+        total_deadlines += 1u64
+        // Stop reads only; leave the write half open so the queued final reply or GOAWAY finishes
+        // before ur_maybe_finish_close runs shutdown_rdwr + close.
+        http.uring.shutdown_rd(ring, slot.fd)
+    }
+    if total_deadlines == 0u64 { earliest_deadline = 0u64 }
+}
+
+priv fn ur_expire_all<H: FastUnaryHandler>(
+    mut ring: std.sys.Uring,
+    mut slots: Vec<UnarySlot<H>>,
+    mut metas: Vec<UringSlotMeta>,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    mut free_slots: Vec<u64>,
+    mut pending_cancel: Vec<u64>,
+    mut pending_dirty: Vec<u64>,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+    mut accept_backoff: bool,
+    mut gen_next: u64,
+    now: u64,
+) needs { std.sys.Net, std.sys.Clock } {
+    for i in 0..slots.len() {
+        if slots[i].fd < 0 || slots[i].active_deadlines == 0u64 { continue }
+        if metas[i].closing {
+            if slots[i].close_deadline > 0u64 && now >= slots[i].close_deadline {
+                metas[i].tx_aborted = true
+                ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[i], mut metas[i], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, i)
+            }
+            continue
+        }
+        if slots[i].stall_deadline > 0u64 && now >= slots[i].stall_deadline {
+            metas[i].tx_aborted = true
+            ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[i], mut metas[i], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, i)
+            continue
+        }
+        unary_slot_expire<H>(mut slots[i], now)
+        match ur_try_kick_send<H>(mut ring, mut slots[i], mut metas[i], mut free_tx, i, false) {
+            .Done => (),
+            .Full => ur_queue_dirty(mut metas[i], mut pending_dirty, i),
+            .InvalidFd => {
+                ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[i], mut metas[i], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, i)
+                continue
+            },
+        }
+        if ur_slot_backpressured<H>(slots[i], metas[i]) && !metas[i].rx_paused {
+            ur_pause_rx<H>(mut ring, mut pending_cancel, mut slots[i], mut metas[i], mut total_deadlines, mut earliest_deadline)
+        }
+    }
+    let (total, next_min) = ur_recompute_deadlines<H>(slots)
+    total_deadlines = total
+    earliest_deadline = next_min
+}
+
+/// Recomputes `(total_deadlines, earliest_deadline)` across open slots, preserving saturated
+/// `std.u64.MAX` deadlines (tracking `has_min` so `std.u64.MAX` never collapses to `0`).
+priv fn ur_recompute_deadlines<H: FastUnaryHandler>(slots: Vec<UnarySlot<H>>) -> (u64, u64) {
+    let total: u64 = 0u64
+    let has_min: bool = false
+    let next_min: u64 = 0u64
+    for i in 0..slots.len() {
+        if slots[i].fd < 0 || slots[i].active_deadlines == 0u64 { continue }
+        total += slots[i].active_deadlines
+        if unary_slot_min_deadline<H>(slots[i]) is .Some(m) {
+            if !has_min || m < next_min {
+                next_min = m
+                has_min = true
+            }
+        }
+    }
+    if has_min { (total, next_min) } else { (0u64, 0u64) }
+}
+
+/// Poll-mode fast path for bulk-burst sockets: reads directly from the socket into the single
+/// L3-hot worker-shared `read_buf` (up to 256 KiB, zero extra provided-buffer copy), parses all
+/// complete frames via `unary_slot_parse`, and flushes synchronously through `write_buf` when no
+/// async `SEND` is in flight (spilling any partial tail to `slot.output` for async `SEND`).
+/// Returns `(should_close, hit_read_cap)`.
+@inline
+priv fn ur_swap_in_rx<H: FastUnaryHandler>(mut slot: UnarySlot<H>, mut read_buf: std.bytes.Bytes) -> bool {
+    let cur_rem: u64 = if slot.in_at < slot.input.len() { slot.input.len() - slot.in_at } else { 0u64 }
+    if cur_rem > 32_768u64 { return false }
+    read_buf.clear()
+    if cur_rem > 0u64 { read_buf.push_bytes(slot.input.view_range(slot.in_at, slot.input.len())) }
+    slot.input.clear()
+    slot.in_at = 0u64
+    ur_swap_bytes(mut slot.input, mut read_buf)
+    true
+}
+
+@inline
+priv fn ur_swap_in_tx<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    tx_inflight: bool,
+    mut write_buf: std.bytes.Bytes,
+    mut free_tx: Vec<std.bytes.Bytes>,
+) -> bool {
+    if !tx_inflight && slot.out_at >= slot.output.len() {
+        slot.output.clear()
+        slot.out_at = 0u64
+        write_buf.clear()
+        ur_swap_bytes(mut slot.output, mut write_buf)
+        return true
+    }
+    if slot.output.cap() == 0u64 {
+        slot.output = ur_take_tx(mut free_tx)
+        slot.out_at = 0u64
+    }
+    false
+}
+
+@inline
+priv fn ur_parse_track_deadlines<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    mut scratch: std.bytes.Bytes,
+    mut now_ns: u64,
+    mut now_valid: bool,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+) -> bool needs { std.sys.Clock } {
+    let before_dl: u64 = slot.active_deadlines
+    slot.min_added_deadline = std.u64.MAX
+    let conn_failed: bool = unary_slot_parse<H>(mut slot, mut scratch, mut now_ns, mut now_valid)
+    let after_dl: u64 = slot.active_deadlines
+    let min_added: u64 = slot.min_added_deadline
+    slot.min_added_deadline = std.u64.MAX
+    let was_total: u64 = total_deadlines
+    if after_dl > before_dl { total_deadlines += after_dl - before_dl }
+    else if before_dl > after_dl {
+        let g: u64 = before_dl - after_dl
+        if total_deadlines >= g { total_deadlines -= g } else { total_deadlines = 0u64 }
+    }
+    if total_deadlines == 0u64 { earliest_deadline = 0u64 }
+    else if was_total == 0u64 || min_added < earliest_deadline { earliest_deadline = min_added }
+    conn_failed
+}
+
+@inline
+priv fn ur_swap_out_rx<H: FastUnaryHandler>(mut slot: UnarySlot<H>, swapped_in: bool, mut read_buf: std.bytes.Bytes) {
+    let total_in: u64 = slot.input.len()
+    if swapped_in {
+        read_buf.clear()
+        if slot.in_at < total_in {
+            read_buf.push_bytes(slot.input.view_range(slot.in_at, total_in))
+        } else if read_buf.cap() > 16_384u64 {
+            read_buf = std.bytes.Bytes.new()
+        }
+        slot.input.clear()
+        slot.in_at = 0u64
+        if slot.input.cap() > 1_048_576u64 { slot.input = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX) }
+        ur_swap_bytes(mut slot.input, mut read_buf)
+    } else {
+        rc_compact_input(mut slot.input, mut slot.in_at, true)
+    }
+}
+
+@inline
+priv fn ur_swap_out_tx<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    min_flush_len: u64,
+    mut write_buf: std.bytes.Bytes,
+    mut free_tx: Vec<std.bytes.Bytes>,
+) -> bool needs { std.sys.Net } {
+    let failed: bool = false
+    let out_len: u64 = slot.output.len()
+    if slot.out_at < out_len && out_len >= min_flush_len {
+        if unary_slot_flush_place<H>(mut slot) is .Failed { failed = true }
+    }
+    let rem_out: u64 = if slot.out_at < slot.output.len() { slot.output.len() - slot.out_at } else { 0u64 }
+    if rem_out > 0u64 {
+        if write_buf.cap() == 0u64 { write_buf = ur_take_tx(mut free_tx) }
+        write_buf.clear()
+        write_buf.push_bytes(slot.output.view_range(slot.out_at, slot.output.len()))
+    } else {
+        write_buf.clear()
+        if write_buf.cap() > 4096u64 {
+            let old_w = http.uring.take_bytes(mut write_buf)
+            ur_put_tx(mut free_tx, move old_w)
+        }
+    }
+    slot.output.clear()
+    slot.out_at = 0u64
+    if slot.output.cap() > 1_048_576u64 { slot.output = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP) }
+    ur_swap_bytes(mut slot.output, mut write_buf)
+    failed
+}
+
+@inline
+priv fn ur_resume_paused_rx<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    mut meta: UringSlotMeta,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+    mut pending_rearm: Vec<u64>,
+    mut pending_drain: Vec<u64>,
+    idx: u64,
+) {
+    if slot.fd >= 0 && !meta.closing && meta.rx_paused && !ur_slot_backpressured<H>(slot, meta) {
+        meta.rx_paused = false
+        ur_clear_stall_deadline<H>(mut slot, mut total_deadlines, mut earliest_deadline)
+        ur_queue_rearm(mut meta, mut pending_rearm, idx)
+        if meta.poll_mode { ur_queue_drain(mut meta, mut pending_drain, idx) }
+    }
+}
+
+priv fn ur_poll_read_slot<H: FastUnaryHandler>(
+    mut slot: UnarySlot<H>,
+    tx_inflight: bool,
+    mut free_tx: Vec<std.bytes.Bytes>,
+    mut scratch: std.bytes.Bytes,
+    mut read_buf: std.bytes.Bytes,
+    mut write_buf: std.bytes.Bytes,
+    mut total_deadlines: u64,
+    mut earliest_deadline: u64,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Clock } {
+    let swapped_in: bool = ur_swap_in_rx<H>(mut slot, mut read_buf)
+    let swapped_out: bool = ur_swap_in_tx<H>(mut slot, tx_inflight, mut write_buf, mut free_tx)
+
+    let eof: bool = false
+    let conn_failed: bool = false
+    let hit_cap: bool = false
+    let unread: u64 = rc_queued_len(slot.in_at, slot.input)
+    if unread < RC_READ_BATCH_MAX {
+        loop {
+            let spare: u64 = RC_READ_BATCH_MAX - unread
+            match rc_recv(slot.fd, mut slot.input, spare) {
+                .Ok { value: n } => {
+                    if n == 0u64 { eof = true; break }
+                    unread = rc_queued_len(slot.in_at, slot.input)
+                    if unread >= RC_READ_BATCH_MAX { hit_cap = true; break }
+                },
+                .Err { error } => {
+                    match rc_step_of(error) {
+                        .Blocked => break,
+                        .Failed => { conn_failed = true; break },
+                    }
+                },
+            }
+        }
+    } else {
+        hit_cap = true
+    }
+
+    if !conn_failed {
+        conn_failed = ur_parse_track_deadlines<H>(mut slot, mut scratch, mut now_ns, mut now_valid, mut total_deadlines, mut earliest_deadline)
+    }
+    ur_swap_out_rx<H>(mut slot, swapped_in, mut read_buf)
+    if eof && !conn_failed {
+        let _: bool = try { slot.conn.finish()?; true } catch { http.H2Error { .. } => false }
+    }
+    if swapped_out && ur_swap_out_tx<H>(mut slot, 1u64, mut write_buf, mut free_tx) {
+        conn_failed = true
+    }
+    (eof || conn_failed, hit_cap)
+}

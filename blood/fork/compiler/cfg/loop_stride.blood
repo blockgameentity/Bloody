@@ -1,0 +1,862 @@
+namespace blood.cfg;
+
+/// How to re-establish a header's bound register in the preheader.
+priv enum BoundRow {
+    /// The header loads the bound from a slot: load it again before the loop.
+    Load { place: compiler.BirPlace },
+    /// The header compares against a literal: repeat the literal before the loop.
+    Const { value: compiler.BirLiteral },
+}
+
+/// The complement of a comparison: how to describe "the body is entered".
+priv fn ls_flip(op: compiler.BirBinOp) -> compiler.BirBinOp {
+    match op {
+        compiler.BirBinOp.Lt => compiler.BirBinOp.Ge
+        compiler.BirBinOp.Le => compiler.BirBinOp.Gt
+        compiler.BirBinOp.Gt => compiler.BirBinOp.Le
+        compiler.BirBinOp.Ge => compiler.BirBinOp.Lt
+        compiler.BirBinOp.Eq => compiler.BirBinOp.Ne
+        compiler.BirBinOp.Ne => compiler.BirBinOp.Eq
+        compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked
+        | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked
+        | compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntMulWrap
+        | compiler.BirBinOp.IntMulHigh | compiler.BirBinOp.BitAnd | compiler.BirBinOp.BitOr
+        | compiler.BirBinOp.BitXor | compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked
+        | compiler.BirBinOp.RotateRight | compiler.BirBinOp.RotateLeft | compiler.BirBinOp.FloatAdd
+        | compiler.BirBinOp.FloatSub | compiler.BirBinOp.FloatMul | compiler.BirBinOp.FloatDiv
+        | compiler.BirBinOp.FloatRem | compiler.BirBinOp.IntAddNoWrap | compiler.BirBinOp.IntSubNoWrap
+        | compiler.BirBinOp.IntMulNoWrap | compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.IntRemNonZero
+        | compiler.BirBinOp.ShlInRange | compiler.BirBinOp.ShrInRange | compiler.BirBinOp.ShlWrap
+        | compiler.BirBinOp.ShrWrap | compiler.BirBinOp.Clmul => op
+    }
+}
+
+priv fn ls_preds(f: compiler.BirFunction) -> Vec<Vec<u32>> {
+    let preds: Vec<Vec<u32>> = []
+    for b in 0..f.blocks.len() { preds.push(Vec.new<u32>()) }
+    for b in 0..f.blocks.len() {
+        for to in compiler.successors(f.blocks[b].term) {
+            if to.to_u64() < preds.len() { preds[to.to_u64()].push(b.to_u32()) }
+        }
+    }
+    preds
+}
+
+/// The blocks that lie on a multi-block cycle (SCC size > 1; single-block self-loops are excluded,
+/// matching `ls_shape`'s `latch != head` requirement). Delegates to `compiler.csr_sccs` over `f`'s
+/// successor edges.
+priv fn ls_cyclic(f: compiler.BirFunction) -> Vec<bool> {
+    let n = f.blocks.len()
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1)
+    let edge_targets: Vec<u64> = []
+    let raw_succs: Vec<u32> = []
+    for block in f.blocks {
+        edge_start.push(edge_targets.len())
+        raw_succs.clear()
+        compiler.term_push_succs(block.term, mut raw_succs)
+        for to in raw_succs {
+            let ti = to.to_u64()
+            if ti < n { edge_targets.push(ti) }
+        }
+    }
+    edge_start.push(edge_targets.len())
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    [sccs.at[c + 1] - sccs.at[c] > 1 for c in sccs.comp]
+}
+
+/// Blocks reachable from `from` without entering `avoid`: from the entry, those `avoid` does not dominate.
+priv fn ls_reach(f: compiler.BirFunction, from: u32, avoid: Option<u32>) -> Vec<bool> {
+    let seen: Vec<bool> = [false for _i in 0..f.blocks.len()]
+    let stack: Vec<u32> = [from]
+    loop {
+        if stack.len() == 0 { break () }
+        let cur = stack.pop() ?? from
+        if cur.to_u64() >= seen.len() || seen[cur.to_u64()] { continue }
+        if avoid is Option.Some(a) && a == cur { continue }
+        seen[cur.to_u64()] = true
+        for to in compiler.successors(f.blocks[cur.to_u64()].term) { stack.push(to) }
+        continue
+    }
+    seen
+}
+
+/// The natural loop of `head` and `latch`: `head` plus every block that reaches `latch`
+/// without passing `head`.
+priv fn ls_loop_blocks(preds: Vec<Vec<u32>>, head: u32, latch: u32) -> Vec<bool> {
+    let inside: Vec<bool> = [false for _i in 0..preds.len()]
+    inside[head.to_u64()] = true
+    let stack: Vec<u32> = []
+    if latch != head && !inside[latch.to_u64()] { inside[latch.to_u64()] = true; stack.push(latch) }
+    loop {
+        if stack.len() == 0 { break () }
+        let cur = stack.pop() ?? latch
+        for p in preds[cur.to_u64()] { if !inside[p.to_u64()] { inside[p.to_u64()] = true; stack.push(p) } }
+        continue
+    }
+    inside
+}
+
+/// The single definition site of `reg`, or None when it has none or several.
+priv fn ls_def(f: compiler.BirFunction, reg: u32) -> Option<(u64, u64)> {
+    let at: Option<(u64, u64)> = Option.None
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            for d in compiler.local_operands(f.blocks[bi].insts[ii].op).defs {
+                if d == reg {
+                    if at is Option.Some { return Option.None }
+                    at = Option.Some((bi, ii))
+                }
+            }
+        }
+    }
+    at
+}
+
+/// The unsigned literal `reg` holds through a short `Copy` chain.
+priv fn ls_lit(f: compiler.BirFunction, reg: u32, depth: u64) -> Option<u64> {
+    if depth > 4 { return Option.None }
+    let Option.Some((bi, ii)) = ls_def(f, reg) else { return Option.None }
+    match f.blocks[bi].insts[ii].op {
+        compiler.BirOp.Const { value: compiler.BirLiteral.Scalar { bits, .. } } => Option.Some(bits)
+        compiler.BirOp.Const { value: compiler.BirLiteral.Bool { value: b } } => Option.Some(if b { 1 } else { 0 })
+        compiler.BirOp.Copy { src, .. } => ls_lit(f, src, depth + 1)
+        _ => Option.None
+    }
+}
+
+/// A loop-carried or forwarded scalar must have no aliases or ownership effects anywhere in the
+/// function. Preheader loans, closure captures, by-place calls, and borrow-minting ops can remain
+/// live without naming their root; under `field_alias_hazard`, caller-backed parameter slots
+/// (`ParamBorrow`, `ParamInout`, move-pointer `ParamSink`) and `Read` by-place calls can alias too.
+priv fn ls_slot_exposed(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, slot: u32) -> bool {
+    if slot.to_u64() >= f.slots.len() { return true }
+    if field_alias_hazard && blood.prove.bir_slot_is_param_ref(types, f, slot) { return true }
+    for block in f.blocks {
+        for inst in block.insts {
+            let op_exp = compiler.any_op_place(inst.op, |place, acc| place.root == slot && match acc {
+                compiler.BirPlaceAccess.Lend
+                | compiler.BirPlaceAccess.AtomicAddr
+                | compiler.BirPlaceAccess.BufSliceWrite
+                | compiler.BirPlaceAccess.StackCapture { .. } => true
+                // C may keep the address a by-place argument hands it, whatever the convention says;
+                // under `field_alias_hazard`, any by-place `Read` call may also extract an address.
+                compiler.BirPlaceAccess.Call { convention } =>
+                    field_alias_hazard || !(convention is compiler.ParamConvention.Read) || inst.op is compiler.BirOp.CCall
+                compiler.BirPlaceAccess.Read =>
+                    inst.op is compiler.BirOp.RtBindBorrow | compiler.BirOp.RtSliceFromParts
+                        | compiler.BirOp.BufSlice | compiler.BirOp.BufStrView
+                compiler.BirPlaceAccess.Write | compiler.BirPlaceAccess.AtomicWrite => false
+            })
+            if op_exp { return true }
+            if inst.ownership is Option.Some(own) && blood.prove.bir_own_touches(own, slot) { return true }
+        }
+    }
+    false
+}
+
+/// Whether an unaliased slot is written anywhere inside the loop.
+priv fn ls_slot_written(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, inside: Vec<bool>, slot: u32) -> bool {
+    if ls_slot_exposed(types, f, field_alias_hazard, slot) { return true }
+    for bi in 0..f.blocks.len() {
+        if !inside[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            for w in compiler.local_operands(inst.op).writes { if w == slot { return true } }
+        }
+    }
+    false
+}
+
+priv fn ls_unwrap(types: Vec<compiler.BirTypeNode>, ty: u32) -> u32 {
+    if ty.to_u64() >= types.len() { return ty }
+    match types[ty.to_u64()] {
+        compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => elem
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.RuntimeCell => ty
+    }
+}
+
+/// Whether `ty` is a value that lives entirely in registers: a store of one cannot trap or drop.
+priv fn ls_bits_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let t = ls_unwrap(types, ty)
+    if t.to_u64() >= types.len() { return false }
+    match types[t.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } => true
+        compiler.BirTypeNode.Simd { .. } => true
+        compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+        | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+        | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+        | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => false
+    }
+}
+
+/// An instruction that cannot trap, write memory or call on a skipped iteration.
+priv fn ls_pure(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.Const { .. } | compiler.BirOp.Copy { .. } | compiler.BirOp.StrLen { .. } => true
+        // A length read through a projection walks its `Index` steps, and each can trap.
+        compiler.BirOp.SliceLen { place, .. } => place.projections.len() == 0
+        compiler.BirOp.BufLen { source, .. } => match source {
+            compiler.BirBufRead.Place { place } => place.projections.len() == 0
+            compiler.BirBufRead.Const { .. } => true
+        }
+        compiler.BirOp.Cast { kind, .. } => ls_cast_total(kind)
+        compiler.BirOp.LoadPlace { place, .. } => place.projections.len() == 0
+        compiler.BirOp.Binary { op: bin, .. } => match bin {
+            compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntAddNoWrap
+            | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntSubNoWrap
+            | compiler.BirBinOp.IntMulWrap | compiler.BirBinOp.IntMulNoWrap
+            | compiler.BirBinOp.BitAnd | compiler.BirBinOp.BitOr | compiler.BirBinOp.BitXor
+            | compiler.BirBinOp.Eq | compiler.BirBinOp.Ne | compiler.BirBinOp.Lt | compiler.BirBinOp.Le
+            | compiler.BirBinOp.Gt | compiler.BirBinOp.Ge => true
+            compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked
+            | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked
+            | compiler.BirBinOp.IntMulHigh | compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked
+            | compiler.BirBinOp.RotateRight | compiler.BirBinOp.RotateLeft | compiler.BirBinOp.FloatAdd
+            | compiler.BirBinOp.FloatSub | compiler.BirBinOp.FloatMul | compiler.BirBinOp.FloatDiv
+            | compiler.BirBinOp.FloatRem | compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.IntRemNonZero
+            | compiler.BirBinOp.ShlInRange | compiler.BirBinOp.ShrInRange | compiler.BirBinOp.ShlWrap
+            | compiler.BirBinOp.ShrWrap | compiler.BirBinOp.Clmul => false
+        }
+        compiler.BirOp.Unary { op: un, .. } => un is compiler.BirUnaryOp.BoolNot || un is compiler.BirUnaryOp.BitNot
+        _ => false
+    }
+}
+
+/// Whether a cast can neither trap nor allocate. Every kind is named, so a checked kind added
+/// later refuses the stride here until it is classified.
+priv fn ls_cast_total(kind: compiler.BirCastKind) -> bool {
+    match kind { compiler.BirCastKind.IntExtendSigned | compiler.BirCastKind.IntExtendUnsigned | compiler.BirCastKind.IntTrunc | compiler.BirCastKind.IntToFloatSigned | compiler.BirCastKind.IntToFloatUnsigned
+        | compiler.BirCastKind.FloatToIntSatSigned | compiler.BirCastKind.FloatToIntSatUnsigned | compiler.BirCastKind.FloatExtend | compiler.BirCastKind.FloatTrunc | compiler.BirCastKind.Bitcast => true }
+}
+
+/// A whole-slot store into a register-only slot with no ownership op: it cannot trap or drop.
+priv fn ls_quiet_store(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    if inst.ownership is Option.Some { return false }
+    match inst.op {
+        compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0 && place.root.to_u64() < f.slots.len() && ls_bits_ty(types, f.slots[place.root.to_u64()].ty)
+        _ => false
+    }
+}
+
+/// Forward an unexposed scalar binder through a straight-line predecessor chain. A join, an
+/// opaque/aliased write, or an ownership transfer ends the proof; no value crosses a back edge.
+priv fn ls_prior_src(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, inside: Vec<bool>, bi: u64, ii: u64, slot: u32, depth: u64) -> Option<u32> {
+    if depth > 6 || bi >= f.blocks.len() || bi >= inside.len() || !inside[bi] || ii > f.blocks[bi].insts.len() { return Option.None }
+    if depth == 0 && ls_slot_exposed(types, f, field_alias_hazard, slot) { return Option.None }
+    if blood.prove.bir_prior_src_with(types, f, bi, ii, slot, field_alias_hazard) is Option.Some(value) { return Option.Some(value) }
+    for i in 0..ii { if blood.prove.bir_slot_hazard_with(types, f, f.blocks[bi].insts[i], slot, field_alias_hazard) { return Option.None } }
+    if bi >= preds.len() || preds[bi].len() == 0 { return Option.None }
+    let first = preds[bi][0]
+    for p in preds[bi] { if p != first { return Option.None } }
+    let b = first.to_u64()
+    if b >= f.blocks.len() { return Option.None }
+    ls_prior_src(types, f, field_alias_hazard, preds, inside, b, f.blocks[b].insts.len(), slot, depth + 1)
+}
+
+/// Whether `reg` holds the induction's current value: a short `Copy` chain from the header's own
+/// read, a read of the induction slot, or a read of a pattern slot the body stored that value into
+/// (the binder `for` reads through). Every read must itself run inside the loop: a value loaded in
+/// the preheader is a constant for every iteration and cannot justify an iteration-dependent guard.
+priv fn ls_induction(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, inside: Vec<bool>, reg: u32, ind_reg: u32, ind_slot: u32, depth: u64) -> bool {
+    if reg == ind_reg { return true }
+    if depth > 6 { return false }
+    let Option.Some((bi, ii)) = ls_def(f, reg) else { return false }
+    match f.blocks[bi].insts[ii].op {
+        compiler.BirOp.Copy { src, .. } => ls_induction(types, f, field_alias_hazard, preds, inside, src, ind_reg, ind_slot, depth + 1)
+        compiler.BirOp.LoadPlace { place, .. } => {
+            if place.projections.len() != 0 || bi >= inside.len() || !inside[bi] { return false }
+            if place.root == ind_slot { return !ls_stored_before(f, bi, ii, ind_slot) }
+            match ls_prior_src(types, f, field_alias_hazard, preds, inside, bi, ii, place.root, 0) {
+                Option.Some(src) => ls_induction(types, f, field_alias_hazard, preds, inside, src, ind_reg, ind_slot, depth + 1)
+                Option.None => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether block `bi` stores `slot` before `ii`: a read of the induction after the latch's `+1`
+/// holds the next iteration's value, so a guard built on it would be off by one.
+priv fn ls_stored_before(f: compiler.BirFunction, bi: u64, ii: u64, slot: u32) -> bool {
+    for k in 0..ii { if f.blocks[bi].insts[k].op is compiler.BirOp.StorePlace { place, .. } && place.root == slot { return true } }
+    false
+}
+
+/// The instruction that adds one to the induction, reached from `reg` directly or through the one
+/// temp slot a counted loop stores the successor in. Returns its position so the scan below can
+/// treat it as non-trapping: `cursor < bound <= u64::MAX` makes `cursor + 1` impossible to wrap.
+priv fn ls_add_pos(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, inside: Vec<bool>, bi: u64, ii: u64, reg: u32, ind_reg: u32, ind_slot: u32, depth: u64) -> Option<(u64, u64)> {
+    if depth > 4 { return Option.None }
+    let Option.Some((db, di)) = ls_def(f, reg) else { return Option.None }
+    match f.blocks[db].insts[di].op {
+        compiler.BirOp.Binary { op, lhs, rhs, .. } => {
+            let adds = op is compiler.BirBinOp.IntAddChecked || op is compiler.BirBinOp.IntAddNoWrap || op is compiler.BirBinOp.IntAddWrap
+            if !adds { return Option.None }
+            let one_rhs = ls_lit(f, rhs, 0) is Option.Some(1) && ls_induction(types, f, field_alias_hazard, preds, inside, lhs, ind_reg, ind_slot, 0)
+            let one_lhs = ls_lit(f, lhs, 0) is Option.Some(1) && ls_induction(types, f, field_alias_hazard, preds, inside, rhs, ind_reg, ind_slot, 0)
+            if !one_rhs && !one_lhs { return Option.None }
+            Option.Some((db, di))
+        }
+        compiler.BirOp.LoadPlace { place, .. } => {
+            if place.projections.len() != 0 || place.root == ind_slot || db >= inside.len() || !inside[db] { return Option.None }
+            match ls_prior_src(types, f, field_alias_hazard, preds, inside, db, di, place.root, 0) {
+                Option.Some(src) => ls_add_pos(types, f, field_alias_hazard, preds, inside, db, di, src, ind_reg, ind_slot, depth + 1)
+                Option.None => Option.None
+            }
+        }
+        _ => Option.None
+    }
+}
+
+/// Whether the header is a compare over invariant reads, with its single compare definition.
+priv fn ls_head_ok(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, head: u32, cond: u32) -> bool {
+    let saw_cmp = false
+    for inst in f.blocks[head.to_u64()].insts {
+        if inst.op is compiler.BirOp.Binary { dst, op, .. } && dst == cond {
+            if saw_cmp { return false }
+            let compares = match op {
+                compiler.BirBinOp.Lt | compiler.BirBinOp.Le | compiler.BirBinOp.Gt | compiler.BirBinOp.Ge => true
+                compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked
+                | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked
+                | compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntMulWrap
+                | compiler.BirBinOp.IntMulHigh | compiler.BirBinOp.BitAnd | compiler.BirBinOp.BitOr
+                | compiler.BirBinOp.BitXor | compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked
+                | compiler.BirBinOp.RotateRight | compiler.BirBinOp.RotateLeft | compiler.BirBinOp.FloatAdd
+                | compiler.BirBinOp.FloatSub | compiler.BirBinOp.FloatMul | compiler.BirBinOp.FloatDiv
+                | compiler.BirBinOp.FloatRem | compiler.BirBinOp.Eq | compiler.BirBinOp.Ne
+                | compiler.BirBinOp.IntAddNoWrap | compiler.BirBinOp.IntSubNoWrap | compiler.BirBinOp.IntMulNoWrap
+                | compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.IntRemNonZero | compiler.BirBinOp.ShlInRange
+                | compiler.BirBinOp.ShrInRange | compiler.BirBinOp.ShlWrap | compiler.BirBinOp.ShrWrap
+                | compiler.BirBinOp.Clmul => false
+            }
+            if !compares { return false }
+            saw_cmp = true
+            continue
+        }
+        if !ls_pure(inst.op) || ls_range_claim(inst.op) || !ls_quiet_own(inst.ownership) || !ls_plain_defs(types, f, inst) { return false }
+    }
+    saw_cmp
+}
+
+/// A no-wrap op is proved for the values the original loop gives it. The strided header first runs
+/// at `i = c`, which can exceed every bound the original header saw (`c >= n`), so a claim the
+/// header makes about `i` may no longer hold there: the VM fails on it and LLVM gets poison.
+priv fn ls_range_claim(op: compiler.BirOp) -> bool {
+    op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }
+        || op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntSubNoWrap, .. }
+        || op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+}
+
+/// A canonical counted loop's frame: the preheader, the one latch, the body and exit edges, the
+/// induction it counts up from zero and the invariant bound it compares against.
+priv struct LoopShape {
+    priv enter: u32, priv head: u32, priv latch: u32, priv body: u32, priv exit: u32, priv inside: Vec<bool>,
+    priv ind_reg: u32, priv ind_slot: u32, priv ind_ty: u32, priv bool_ty: u32, priv bound_reg: u32, priv bound_row: Option<BoundRow>,
+}
+
+/// The counted loop headed at `head`, counting a `u64` cursor from zero.
+/// `preds` is `ls_preds(f)`; a head is a two-predecessor `Branch`, checked before any walk.
+priv fn ls_shape(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, head: u32) -> Option<LoopShape> {
+    if head.to_u64() >= f.blocks.len() || head.to_u64() >= preds.len() || preds[head.to_u64()].len() != 2 { return Option.None }
+    if f.budget is Option.Some { return Option.None }
+    let compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[head.to_u64()].term else { return Option.None }
+    let reach = ls_reach(f, head, Option.None)
+    let outside = ls_reach(f, 0, Option.Some(head))
+    let latch: Option<u32> = Option.None
+    let enter: Option<u32> = Option.None
+    for p in preds[head.to_u64()] {
+        if p.to_u64() >= reach.len() { return Option.None }
+        if outside[p.to_u64()] {
+            if enter is Option.Some { return Option.None }
+            enter = Option.Some(p)
+        } else if reach[p.to_u64()] {
+            if latch is Option.Some { return Option.None }
+            latch = Option.Some(p)
+        } else {
+            return Option.None
+        }
+    }
+    let Option.Some(latch) = latch else { return Option.None }
+    let Option.Some(ent) = enter else { return Option.None }
+    if latch == head { return Option.None }
+    let succ = compiler.successors(f.blocks[ent.to_u64()].term)
+    if succ.len() != 1 || succ[0] != head { return Option.None }
+    let inside = ls_loop_blocks(preds, head, latch)
+    if then_bb == else_bb || then_bb.to_u64() >= inside.len() || else_bb.to_u64() >= inside.len() { return Option.None }
+    if inside[then_bb.to_u64()] == inside[else_bb.to_u64()] { return Option.None }
+    let body = if inside[then_bb.to_u64()] { then_bb } else { else_bb }
+    let exit = if body == then_bb { else_bb } else { then_bb }
+    let body_true = body == then_bb
+    if !ls_head_ok(types, f, head, cond) { return Option.None }
+    let Option.Some((cb, ci)) = ls_def(f, cond) else { return Option.None }
+    if cb != head.to_u64() { return Option.None }
+    let compiler.BirOp.Binary { operand_ty: cmp_ty, op: raw, lhs: cl, rhs: cr, .. } = f.blocks[cb].insts[ci].op else { return Option.None }
+    let op = if body_true { raw } else { ls_flip(raw) }
+    let (ind_reg, bound_reg) = match op {
+        compiler.BirBinOp.Lt => (cl, cr)
+        compiler.BirBinOp.Gt => (cr, cl)
+        compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked
+        | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked
+        | compiler.BirBinOp.IntAddWrap | compiler.BirBinOp.IntSubWrap | compiler.BirBinOp.IntMulWrap
+        | compiler.BirBinOp.IntMulHigh | compiler.BirBinOp.BitAnd | compiler.BirBinOp.BitOr
+        | compiler.BirBinOp.BitXor | compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked
+        | compiler.BirBinOp.RotateRight | compiler.BirBinOp.RotateLeft | compiler.BirBinOp.FloatAdd
+        | compiler.BirBinOp.FloatSub | compiler.BirBinOp.FloatMul | compiler.BirBinOp.FloatDiv
+        | compiler.BirBinOp.FloatRem | compiler.BirBinOp.Eq | compiler.BirBinOp.Ne
+        | compiler.BirBinOp.Le | compiler.BirBinOp.Ge
+        | compiler.BirBinOp.IntAddNoWrap | compiler.BirBinOp.IntSubNoWrap | compiler.BirBinOp.IntMulNoWrap
+        | compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.IntRemNonZero | compiler.BirBinOp.ShlInRange
+        | compiler.BirBinOp.ShrInRange | compiler.BirBinOp.ShlWrap | compiler.BirBinOp.ShrWrap
+        | compiler.BirBinOp.Clmul => return Option.None
+    }
+    let Option.Some((hb, hi)) = ls_def(f, ind_reg) else { return Option.None }
+    if hb != head.to_u64() { return Option.None }
+    let compiler.BirOp.LoadPlace { place: ind_place, .. } = f.blocks[hb].insts[hi].op else { return Option.None }
+    if ind_place.projections.len() != 0 || ls_slot_exposed(types, f, field_alias_hazard, ind_place.root) { return Option.None }
+    if !ls_starts_zero(types, f, field_alias_hazard, ent, ind_place.root) { return Option.None }
+    if cond.to_u64() >= f.reg_types.len() { return Option.None }
+    let bool_ty = f.reg_types[cond.to_u64()]
+    if ind_reg.to_u64() >= f.reg_types.len() { return Option.None }
+    let ind_ty = f.reg_types[ind_reg.to_u64()]
+    if ind_ty.to_u64() >= types.len() || !(types[ind_ty.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }) { return Option.None }
+    // The latch's rewrite compares and subtracts as unsigned `ind_ty`: a signed or narrower header
+    // compare, or a bound of another type, would decide a different trip count than the rewrite.
+    if cmp_ty != ind_ty || bound_reg.to_u64() >= f.reg_types.len() || f.reg_types[bound_reg.to_u64()] != ind_ty { return Option.None }
+    let bound_row: Option<BoundRow> = Option.None
+    match ls_def(f, bound_reg) {
+        Option.Some((bb, bi)) => {
+            if bb == head.to_u64() {
+                match f.blocks[bb].insts[bi].op {
+                    compiler.BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => {
+                        if ls_slot_written(types, f, field_alias_hazard, inside, place.root) { return Option.None }
+                        bound_row = Option.Some(BoundRow.Load { place: place.clone() })
+                    }
+                    compiler.BirOp.Const { value } => {
+                        bound_row = Option.Some(BoundRow.Const { value: value })
+                    }
+                    _ => return Option.None
+                }
+            } else if bb != ent.to_u64() {
+                return Option.None
+            }
+        }
+        Option.None => return Option.None
+    }
+    Option.Some(LoopShape { enter: ent, head, latch, body, exit, inside, ind_reg, ind_slot: ind_place.root, ind_ty, bool_ty, bound_reg, bound_row })
+}
+
+/// Whether `reg` carries the zero literal through whole-slot copies and loads of unexposed slots.
+/// `for_range` saves the start into a local and initializes the cursor by loading it back
+/// (`Const 0 -> StorePlace(first) -> LoadPlace(first) -> StorePlace(cursor)`), so the chain, not
+/// just a direct constant store, is what a real counted loop shows.
+priv fn ls_zero_reg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, reg: u32, depth: u64) -> bool {
+    if depth > 5 { return false }
+    if ls_lit(f, reg, 0) is Option.Some(0) { return true }
+    let Option.Some((db, di)) = ls_def(f, reg) else { return false }
+    match f.blocks[db].insts[di].op {
+        compiler.BirOp.Copy { src, .. } => ls_zero_reg(types, f, field_alias_hazard, src, depth + 1)
+        compiler.BirOp.LoadPlace { place, .. } => {
+            if place.projections.len() != 0 || ls_slot_exposed(types, f, field_alias_hazard, place.root) { return false }
+            match blood.prove.bir_prior_src_with(types, f, db, di, place.root, field_alias_hazard) {
+                Option.Some(src) => ls_zero_reg(types, f, field_alias_hazard, src, depth + 1)
+                Option.None => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Whether the unexposed induction slot is stored a zero value last in `ent`, through the copy or
+/// load chain the lowering uses to save the range start.
+priv fn ls_starts_zero(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, ent: u32, slot: u32) -> bool {
+    if ent.to_u64() >= f.blocks.len() || ls_slot_exposed(types, f, field_alias_hazard, slot) { return false }
+    match blood.prove.bir_prior_src_with(types, f, ent.to_u64(), f.blocks[ent.to_u64()].insts.len(), slot, field_alias_hazard) {
+        Option.Some(src) => ls_zero_reg(types, f, field_alias_hazard, src, 0)
+        Option.None => false
+    }
+}
+
+priv fn ls_inst(move op: compiler.BirOp, move own: Option<compiler.OwnershipOp>, origin: Option<u32>) -> compiler.BirInst {
+    compiler.BirInst { ownership: own, origin, op, body_start: 0, body_len: 0 }
+}
+
+priv fn ls_no_rc() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+}
+
+/// One block's rows in a regrown ownership table: its first `keep` rows, then `pad` no-RC rows.
+@derive(Copy)
+priv struct OwnEdit { priv block: u32, priv keep: u64, priv pad: u64 }
+
+/// Regrow `f`'s solved ownership tables over a rewrite, keeping every existing change, dead-use and
+/// dead-on-entry row exactly as the planner wrote them: `n_regs` fresh plain registers, each edited
+/// block cut and padded, and the rewrite's one new block, if it adds one, appended.
+priv fn ls_rebuild_own(mut f: compiler.BirFunction, n_regs: u64, edits: Vec<OwnEdit>, new_block: Option<compiler.BlockOwnership>) {
+    let Option.Some(own) = f.counted else { return }
+    let blocks: Vec<compiler.BlockOwnership> = []
+    for bi in 0..own.blocks.len() {
+        let ob = own.blocks[bi]
+        let keep = ob.insts.len()
+        let pad: u64 = 0
+        for e in edits { if e.block.to_u64() == bi { if e.keep < keep { keep = e.keep }; pad = pad + e.pad } }
+        let insts = [ob.insts[ii].clone() for ii in 0..keep]
+        for _i in 0..pad { insts.push(ls_no_rc()) }
+        blocks.push(compiler.BlockOwnership { dead_on_entry: ob.dead_on_entry.clone(), entry: ob.entry.clone(), insts })
+    }
+    if new_block is Option.Some(b) { blocks.push(b.clone()) }
+    let regs = own.regs.clone()
+    for _i in 0..n_regs { regs.push(compiler.RcFlags { borrowed: false, needs_zero: false }) }
+    f.counted = Option.Some(compiler.FnOwnership { regs, slots: own.slots.clone(), blocks })
+}
+
+/// A counted loop whose body does nothing unless `i % k == c`: starting the cursor at `c` and
+/// stepping it by `k` visits exactly the iterations the filter lets through, in the same order.
+priv struct FilterPlan { priv shape: LoopShape, priv k: u64, priv c: u64, priv succ: u32 }
+
+priv fn ls_quiet_own(own: Option<compiler.OwnershipOp>) -> bool {
+    match own {
+        Option.None => true
+        Option.Some(o) => o is compiler.OwnershipOp.Read || o is compiler.OwnershipOp.Copy
+    }
+}
+
+/// An unsigned remainder by a non-zero literal: it cannot trap, so a skipped iteration loses nothing.
+priv fn ls_const_rem(f: compiler.BirFunction, ind_ty: u32, op: compiler.BirOp) -> bool {
+    let compiler.BirOp.Binary { operand_ty, op: bin, rhs, .. } = op else { return false }
+    (bin is compiler.BirBinOp.IntRemChecked || bin is compiler.BirBinOp.IntRemNonZero) && operand_ty == ind_ty
+        && (ls_lit(f, rhs, 0) ?? 0) > 0
+}
+
+/// A whole-slot store or take of `()` in a local or temp: the result an `if` without `else` writes
+/// on each arm and its join takes. A type with one value carries nothing a skipped iteration
+/// could lose, and moving one cannot trap, call or drop.
+priv fn ls_unit_move(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    let root: u32 = match inst.op {
+        compiler.BirOp.StorePlace { place, .. } if place.projections.len() == 0 => place.root
+        compiler.BirOp.TakeSlot { slot, .. } => slot
+        _ => return false
+    }
+    if !(ls_quiet_own(inst.ownership) || inst.ownership is Option.Some { value: compiler.OwnershipOp.Take { .. } }) { return false }
+    if root.to_u64() >= f.slots.len() { return false }
+    let slot = f.slots[root.to_u64()]
+    if !(slot.kind is compiler.BirSlotKind.Local || slot.kind is compiler.BirSlotKind.Temp) { return false }
+    slot.ty.to_u64() < types.len() && types[slot.ty.to_u64()] is compiler.BirTypeNode.Unit
+}
+
+/// Copying an owner can allocate even when its opcode is a whole-slot load.
+/// Only plain registers may disappear with an inactive iteration.
+priv fn ls_plain_defs(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    for reg in compiler.local_operands(inst.op).defs {
+        if reg.to_u64() >= f.reg_types.len() { return false }
+        let ty = f.reg_types[reg.to_u64()]
+        if ty.to_u64() >= types.len() { return false }
+        match types[ty.to_u64()] {
+            compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Simd => ()
+            compiler.BirTypeNode.Struct | compiler.BirTypeNode.Enum | compiler.BirTypeNode.Tuple
+            | compiler.BirTypeNode.Array | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+            | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn | compiler.BirTypeNode.Closure
+            | compiler.BirTypeNode.View | compiler.BirTypeNode.Mut | compiler.BirTypeNode.RuntimeCell => return false
+        }
+    }
+    true
+}
+
+/// Whether a skipped iteration running `inst` would leave nothing behind: a pure instruction
+/// with no ownership effect, or a unit-result move.
+priv fn ls_skippable(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    (ls_pure(inst.op) && ls_quiet_own(inst.ownership) && ls_plain_defs(types, f, inst)) || ls_unit_move(types, f, inst)
+}
+
+/// Whether the filter's false arm reaches the latch through skippable jump blocks.
+priv fn ls_skips_to(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inside: Vec<bool>, from: u32, latch: u32) -> bool {
+    let at = from
+    for _step in 0..f.blocks.len() {
+        if at == latch { return true }
+        let ai = at.to_u64()
+        if ai >= inside.len() || !inside[ai] { return false }
+        for inst in f.blocks[ai].insts { if !ls_skippable(types, f, inst) { return false } }
+        let compiler.BirTerminator.Jump { target } = f.blocks[ai].term else { return false }
+        at = target
+    }
+    false
+}
+
+/// The loop's only write to `slot`, when it is one whole store.
+priv fn ls_single_store(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, inside: Vec<bool>, slot: u32) -> Option<(u64, u64, u32)> {
+    if ls_slot_exposed(types, f, field_alias_hazard, slot) { return Option.None }
+    let at: Option<(u64, u64, u32)> = Option.None
+    for bi in 0..f.blocks.len() {
+        if !inside[bi] { continue }
+        for ii in 0..f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op
+            let hits = for w in compiler.local_operands(op).writes { if w == slot { break true } } else { false }
+            if !hits { continue }
+            let compiler.BirOp.StorePlace { place, src } = op else { return Option.None }
+            if at is Option.Some || place.projections.len() != 0 { return Option.None }
+            at = Option.Some((bi, ii, src))
+        }
+    }
+    at
+}
+
+/// Whether code after the loop could see what a skipped iteration leaves behind: a register the
+/// header, body top or latch defines, or a slot the body top or latch stores. A parameter slot
+/// (`mut x: u64`, a `ParamInout`) is seen by the caller after return, so storing one escapes.
+priv fn ls_stale_escapes(f: compiler.BirFunction, s: LoopShape, prefix: Vec<u32>) -> bool {
+    let regs: Set<u32> = Set.new()
+    let slots: Set<u32> = Set.new()
+    slots.insert(s.ind_slot)
+    let scanned = prefix.clone()
+    scanned.push(s.head)
+    scanned.push(s.latch)
+    for b in scanned {
+        for inst in f.blocks[b.to_u64()].insts {
+            let ops = compiler.local_operands(inst.op)
+            for d in ops.defs { regs.insert(d) }
+            for w in ops.writes {
+                if w.to_u64() >= f.slots.len() || !(f.slots[w.to_u64()].kind is compiler.BirSlotKind.Local || f.slots[w.to_u64()].kind is compiler.BirSlotKind.Temp) { return true }
+                slots.insert(w)
+            }
+        }
+    }
+    for bi in 0..f.blocks.len() {
+        if s.inside[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            let ops = compiler.local_operands(inst.op)
+            for r in ops.reads { if regs.contains(r) { return true } }
+            if inst.op is compiler.BirOp.StorePlace { place, .. } && place.projections.len() == 0 { continue }
+            for sl in ops.slots { if slots.contains(sl) { return true } }
+        }
+        let used: Option<u32> = match f.blocks[bi].term {
+            compiler.BirTerminator.Branch { cond, .. } => Option.Some(cond)
+            compiler.BirTerminator.Switch { discr, .. } => Option.Some(discr)
+            compiler.BirTerminator.Return { value, .. } => Option.Some(value)
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => Option.None
+        }
+        if used is Option.Some(r) && regs.contains(r) { return true }
+    }
+    false
+}
+
+/// Whether `slot` is unexposed and untouched in the loop header and every prefix instruction
+/// preceding `(block, at)`, so skipping earlier iterations cannot expose a stale value in `slot`.
+priv fn ls_written_before_use(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, s: LoopShape, prefix: Vec<u32>, block: u64, at: u64, slot: u32) -> bool {
+    if ls_slot_exposed(types, f, field_alias_hazard, slot) { return false }
+    for inst in f.blocks[s.head.to_u64()].insts { if compiler.local_operands(inst.op).slots.contains(slot) { return false } }
+    for b in prefix {
+        let n = if b.to_u64() == block { at } else { f.blocks[b.to_u64()].insts.len() }
+        for ii in 0..n { if compiler.local_operands(f.blocks[b.to_u64()].insts[ii].op).slots.contains(slot) { return false } }
+        if b.to_u64() == block { return true }
+    }
+    false
+}
+
+/// Whether the body top's store of `src` into `slot` leaves nothing a skipped iteration could
+/// carry: the value is the induction itself (the `i` binder), and the header and prefix never
+/// read the slot before this store, so every iteration overwrites it before it is seen. A store of any
+/// other value (`count = count + 1`) is loop-carried state the stride would skip.
+priv fn ls_fresh_store(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, s: LoopShape, prefix: Vec<u32>, block: u64, at: u64, slot: u32, src: u32) -> bool {
+    ls_induction(types, f, field_alias_hazard, preds, s.inside, src, s.ind_reg, s.ind_slot, 0) && ls_written_before_use(types, f, field_alias_hazard, s, prefix, block, at, slot)
+}
+
+/// The `for i in 0..n { if i % k == c { body } }` loop headed at `head`, when every instruction a
+/// skipped iteration runs is pure: a straight-line prefix computes the successor, binds `i`
+/// and tests the filter, the false arm reaches the latch, and the latch stores the successor; both
+/// may also move the `if`'s unit result (`ls_unit_move`).
+/// The body top stores only the successor temp and the `i` binder (`ls_fresh_store`).
+priv fn ls_filter_plan(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool, preds: Vec<Vec<u32>>, head: u32) -> Option<FilterPlan> {
+    let Option.Some(s) = ls_shape(types, f, field_alias_hazard, preds, head) else { return Option.None }
+    if preds[s.body.to_u64()].len() != 1 { return Option.None }
+    let prefix: Vec<u32> = [s.body]
+    let bi = s.body.to_u64()
+    for _ in 0..f.blocks.len() {
+        if f.blocks[bi].term is compiler.BirTerminator.Branch { break }
+        let compiler.BirTerminator.Jump { target } = f.blocks[bi].term else { return Option.None }
+        if target.to_u64() >= s.inside.len() || !s.inside[target.to_u64()] || prefix.contains(target) || target == s.latch { return Option.None }
+        if preds[target.to_u64()].len() != 1 { return Option.None }
+        prefix.push(target)
+        bi = target.to_u64()
+    }
+    let lb = s.latch.to_u64()
+    if lb == bi || !(f.blocks[lb].term is compiler.BirTerminator.Jump { target } && target == head) { return Option.None }
+    let lat = f.blocks[lb].insts
+    if lat.len() == 0 { return Option.None }
+    let last = lat.len() - 1
+    let compiler.BirOp.StorePlace { place: cur, src: succ } = lat[last].op else { return Option.None }
+    if cur.root != s.ind_slot || cur.projections.len() != 0 || !ls_quiet_own(lat[last].ownership) { return Option.None }
+    for ii in 0..last { if !ls_skippable(types, f, lat[ii]) { return Option.None } }
+    if succ.to_u64() >= f.reg_types.len() || f.reg_types[succ.to_u64()] != s.ind_ty { return Option.None }
+    for bj in 0..f.blocks.len() {
+        if !s.inside[bj] { continue }
+        let upto = if bj == lb { last } else { f.blocks[bj].insts.len() }
+        for ii in 0..upto { for x in compiler.local_operands(f.blocks[bj].insts[ii].op).writes { if x == s.ind_slot { return Option.None } } }
+    }
+    let Option.Some((wb, wi)) = ls_def(f, succ) else { return Option.None }
+    let compiler.BirOp.LoadPlace { place: tmp, .. } = f.blocks[wb].insts[wi].op else { return Option.None }
+    if wb != lb || tmp.projections.len() != 0 { return Option.None }
+    let Option.Some((sb, si, inc)) = ls_single_store(types, f, field_alias_hazard, s.inside, tmp.root) else { return Option.None }
+    if !prefix.contains(sb.to_u32()) { return Option.None }
+    let Option.Some(inc_at) = ls_add_pos(types, f, field_alias_hazard, preds, s.inside, sb, si, inc, s.ind_reg, s.ind_slot, 0) else { return Option.None }
+    if !prefix.contains(inc_at.0.to_u32()) { return Option.None }
+    let compiler.BirTerminator.Branch { cond, then_bb, else_bb, .. } = f.blocks[bi].term else { return Option.None }
+    if then_bb == else_bb { return Option.None }
+    for pb in prefix {
+        let pi = pb.to_u64()
+        for ii in 0..f.blocks[pi].insts.len() {
+            let inst = f.blocks[pi].insts[ii]
+            if !ls_quiet_own(inst.ownership) || !ls_plain_defs(types, f, inst) { return Option.None }
+            let increment = pi == inc_at.0 && ii == inc_at.1
+            if !(ls_pure(inst.op) || ls_quiet_store(types, f, inst) || increment || ls_const_rem(f, s.ind_ty, inst.op)) { return Option.None }
+            if inst.op is compiler.BirOp.StorePlace { place, src } {
+                if place.root == tmp.root {
+                    if !ls_written_before_use(types, f, field_alias_hazard, s, prefix, pi, ii, place.root) { return Option.None }
+                } else if !ls_fresh_store(types, f, field_alias_hazard, preds, s, prefix, pi, ii, place.root, src) {
+                    return Option.None
+                }
+            }
+        }
+    }
+    let Option.Some((cb, ci)) = ls_def(f, cond) else { return Option.None }
+    if cb != bi { return Option.None }
+    let compiler.BirOp.Binary { operand_ty: eq_ty, op: eq, lhs, rhs, .. } = f.blocks[cb].insts[ci].op else { return Option.None }
+    if eq_ty != s.ind_ty || !(eq is compiler.BirBinOp.Eq || eq is compiler.BirBinOp.Ne) { return Option.None }
+    let (rem_reg, c) = match (ls_lit(f, lhs, 0), ls_lit(f, rhs, 0)) {
+        (Option.None, Option.Some(value)) => (lhs, value)
+        (Option.Some(value), Option.None) => (rhs, value)
+        _ => return Option.None
+    }
+    let Option.Some((rb, ri)) = ls_def(f, rem_reg) else { return Option.None }
+    let compiler.BirOp.Binary { lhs: dividend, rhs: kr, .. } = f.blocks[rb].insts[ri].op else { return Option.None }
+    if rb != bi || !ls_const_rem(f, s.ind_ty, f.blocks[rb].insts[ri].op) { return Option.None }
+    let k = ls_lit(f, kr, 0) ?? 0
+    if k < 2 || c >= k || !ls_induction(types, f, field_alias_hazard, preds, s.inside, dividend, s.ind_reg, s.ind_slot, 0) { return Option.None }
+    let skip = if eq is compiler.BirBinOp.Eq { else_bb } else { then_bb }
+    if !ls_skips_to(types, f, s.inside, skip, s.latch) { return Option.None }
+    let skipped = prefix.clone()
+    let at = skip
+    for _ in 0..f.blocks.len() {
+        if at == s.latch { break }
+        skipped.push(at)
+        let compiler.BirTerminator.Jump { target } = f.blocks[at.to_u64()].term else { return Option.None }
+        at = target
+    }
+    if ls_stale_escapes(f, s, skipped) { return Option.None }
+    if f.counted is Option.Some(own) {
+        if lb >= own.blocks.len() || last >= own.blocks[lb].insts.len() { return Option.None }
+        let row = own.blocks[lb].insts[last]
+        for r in row.dead_uses { if r != succ { return Option.None } }
+        for r in row.single_use_dead { if r != succ { return Option.None } }
+    }
+    Option.Some(FilterPlan { shape: s, k, c, succ })
+}
+
+priv fn ls_new_reg(mut f: compiler.BirFunction, ty: u32) -> u32 {
+    let r = f.reg_types.len().to_u32()
+    f.reg_types.push(ty)
+    r
+}
+
+priv fn ls_u64(dst: u32, bits: u64) -> compiler.BirInst {
+    ls_inst(compiler.BirOp.Const { dst, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits } }, Option.None, Option.None)
+}
+
+/// Rewrite `plan`'s loop to visit only the filtered iterations: the preheader starts the cursor at
+/// `c`, and the latch, holding `succ = i + 1 <= n`, leaves when `n - succ <= k - 1` and otherwise
+/// stores `succ + (k - 1) < n` from a new step block. Neither can wrap for any `n <= u64::MAX`.
+///
+/// The stride arithmetic is emitted as trapping `Checked` ops, never as `Wrap`: a rewrite has no
+/// proof in hand, and a `Wrap` op is opaque to `Mode.Infer`'s `Checked -> NoWrap` upgrade, so
+/// emitting one here would silently retire a no-wrap opportunity the loop above the rewrite had.
+priv fn ls_stride_apply(mut f: compiler.BirFunction, move p: FilterPlan) {
+    let s = p.shape
+    let old_regs = f.reg_types.len()
+    let ei = s.enter.to_u64()
+    let li = s.latch.to_u64()
+    let start_r = ls_new_reg(mut f, s.ind_ty)
+    f.blocks[ei].insts.push(ls_u64(start_r, p.c))
+    f.blocks[ei].insts.push(ls_inst(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: s.ind_slot, projections: [] }, src: start_r }, Option.None, Option.None))
+    let last = f.blocks[li].insts.len() - 1
+    let Option.Some { value: store } = f.blocks[li].insts.try_pop() else { return }
+    let bound_r = s.bound_reg
+    if s.bound_row is Option.Some(row) {
+        bound_r = ls_new_reg(mut f, s.ind_ty)
+        match row {
+            BoundRow.Load { place } => {
+                let at = place.clone()
+                f.blocks[li].insts.push(ls_inst(
+                    compiler.BirOp.LoadPlace { dst: bound_r, place },
+                    Option.Some(compiler.OwnershipOp.Copy { dst: bound_r, access: compiler.BirMem.Root { at } }),
+                    Option.None))
+            }
+            BoundRow.Const { value } => f.blocks[li].insts.push(ls_inst(compiler.BirOp.Const { dst: bound_r, value }, Option.None, Option.None)),
+        }
+    }
+    let left_r = ls_new_reg(mut f, s.ind_ty)
+    let km1_r = ls_new_reg(mut f, s.ind_ty)
+    let more_r = ls_new_reg(mut f, s.bool_ty)
+    let next_r = ls_new_reg(mut f, s.ind_ty)
+    f.blocks[li].insts.push(ls_inst(compiler.BirOp.Binary { operand_ty: s.ind_ty, dst: left_r, op: compiler.BirBinOp.IntSubChecked, lhs: bound_r, rhs: p.succ }, Option.None, Option.None))
+    f.blocks[li].insts.push(ls_u64(km1_r, p.k - 1))
+    f.blocks[li].insts.push(ls_inst(compiler.BirOp.Binary { operand_ty: s.ind_ty, dst: more_r, op: compiler.BirBinOp.Gt, lhs: left_r, rhs: km1_r }, Option.None, Option.None))
+    let added = f.blocks[li].insts.len() - last
+    let step_id = f.blocks.len().to_u32()
+    let step_origin = f.blocks[li].loop_origin
+    f.blocks[li].term = compiler.BirTerminator.Branch { cond: more_r, then_bb: step_id, else_bb: s.exit, weights: Option.None }
+    f.blocks.push(compiler.BirBlock {
+        id: step_id, label: "stride_step",
+        insts: [
+            ls_inst(compiler.BirOp.Binary { operand_ty: s.ind_ty, dst: next_r, op: compiler.BirBinOp.IntAddChecked, lhs: p.succ, rhs: km1_r }, Option.None, Option.None),
+            compiler.BirInst { op: compiler.BirOp.StorePlace { place: compiler.BirPlace { root: s.ind_slot, projections: [] }, src: next_r }, ownership: move store.ownership, origin: store.origin, body_start: store.body_start, body_len: store.body_len },
+        ],
+        term: compiler.BirTerminator.Jump { target: s.head },
+        loop_origin: step_origin,
+    })
+    ls_fix_stride(mut f, s.enter, s.latch, last, f.reg_types.len() - old_regs, added, next_r)
+}
+
+/// Grow the ownership tables over the stride rewrite: two preheader rows, the latch's new test rows
+/// in place of its cursor store, and a step block entered in the latch's end state that carries
+/// the store's slot changes and the new source register's dead-use row.
+priv fn ls_fix_stride(mut f: compiler.BirFunction, enter: u32, latch: u32, last: u64, n_regs: u64, added: u64, next: u32) {
+    let Option.Some(own) = f.counted else { return }
+    let ob = own.blocks[latch.to_u64()]
+    let step_entry = ob.entry.clone()
+    for ii in 0..last { compiler.step_ownership(mut step_entry, ob.insts[ii]) }
+    let moved = if last < ob.insts.len() { ob.insts[last].clone() } else { ls_no_rc() }
+    moved.dead_uses = [next for _r in moved.dead_uses]
+    moved.single_use_dead = [next for _r in moved.single_use_dead]
+    let step = compiler.BlockOwnership { dead_on_entry: [], entry: step_entry, insts: [ls_no_rc(), moved] }
+    ls_rebuild_own(mut f, n_regs, [OwnEdit { block: enter, keep: std.u64.MAX, pad: 2 }, OwnEdit { block: latch, keep: last, pad: added }], Option.Some(step))
+}
+
+/// Skip only unobservable iterations of an unsigned modulo-filtered counted loop.
+/// Grow the existing ownership schedule for the scalar-only rewrite; never reschedule owners.
+priv fn hoist_loop_guards(types: Vec<compiler.BirTypeNode>, move f: compiler.BirFunction) -> compiler.BirFunction {
+    if f.budget is Option.Some { return f }
+    let filtered = false
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            if f.blocks[bi].insts[ii].op is compiler.BirOp.Binary { op, .. } && (op is compiler.BirBinOp.IntRemChecked || op is compiler.BirBinOp.IntRemNonZero) {
+                filtered = true
+                break
+            }
+        }
+        if filtered { break }
+    }
+    if !filtered { return f }
+    let out = f
+    let n_blocks = out.blocks.len()
+    let preds = ls_preds(out)
+    let cyclic = ls_cyclic(out)
+    if !cyclic.contains(true) { return out }
+    let field_alias_hazard = blood.prove.bir_fn_field_alias_hazard(types, out)
+    for h in 0..n_blocks {
+        if !cyclic[h] || preds[h].len() != 2 { continue }
+        if ls_filter_plan(types, out, field_alias_hazard, preds, h.to_u32()) is Option.Some(fp) { ls_stride_apply(mut out, fp); preds = ls_preds(out) }
+    }
+    out
+}

@@ -1,0 +1,921 @@
+/// Workspace path canonicalization, member discovery, and local grant helpers for manifest edits.
+namespace blood.drive_core;
+
+/// `s` with ASCII `/` converted to `\` (same byte length and UTF-8 boundaries).
+priv fn me_to_backslashes(s: str) -> str {
+    std.text.replace(s, "/", "\\")
+}
+
+/// Join `base` and `child`, treating `\` as a separator only when `win_sep` is true.
+priv fn me_join_child_in(win_sep: bool, base: str, child: str) -> str {
+    let style = if win_sep { PathStyle.Windows } else { PathStyle.Posix }
+    join_root_rel_for(base, child, style)
+}
+
+/// Join `base` and `child` without doubling a separator when `base` already ends in one.
+priv fn me_join_child(base: str, child: str) -> str {
+    me_join_child_in(std.os.target() is .Windows, base, child)
+}
+
+/// Package manifest path under `root` for the host separator flavor.
+priv fn me_pkg_file_of(root: str, dir: str) -> str {
+    pkg_file_of(root, dir)
+}
+
+/// Canonicalize `p` against `cwd` with forward slashes, preserving Win32 volume, UNC, verbatim,
+/// and device prefixes. Backslash-form `\\` prefixes are recognized on every host; slash-form
+/// `//` prefixes are UNC/device roots only on Windows (`win_slashes`), so POSIX `//foo` collapses
+/// to `/foo`. Separators normalize to `/` while a `\` probe copy runs through
+/// `std.path.parse_win_prefix`, preserving full share/device roots through mixed-separator
+/// verbatim paths (`\\?\UNC\srv\share/package.blood`) and Windows-flavor round-trips
+/// (`//?/UNC/srv/share/`). `\\.\UNC\<srv>\<share>` keeps the two-segment server/share root
+/// (matching `path_win_root_len`), so `..` clamps at the share.
+priv fn me_canon_path(p: str, cwd: Option<str>) -> str {
+    me_canon_path_in(std.os.target() is .Windows, p, cwd)
+}
+
+/// Flavor-explicit canonicalizer backing `me_canon_path` (tests pass `win_slashes` explicitly).
+priv fn me_canon_path_in(win_slashes: bool, p: str, cwd: Option<str>) -> str {
+    let raw = if path_is_abs(p) {
+        p.clone()
+    } else {
+        match cwd {
+            Option.Some(c) => me_join_child_in(true, c, p)
+            Option.None => p.clone()
+        }
+    }
+    let slashed = path_to_slashes(raw)
+    let is_unc_like = path_is_unc(raw)
+        || (win_slashes && raw.len() >= 2u64 && path_is_sep(raw.byte(0u64)) && path_is_sep(raw.byte(1u64)))
+    let (prefix, rest, rooted): (str, str, bool) = if is_unc_like {
+        let probe_bs = me_to_backslashes(slashed)
+        let probe = if probe_bs.len() >= 8u64
+            && probe_bs.byte(2u64) == '.'
+            && probe_bs.byte(3u64) == '\\'
+            && probe_bs.byte(7u64) == '\\'
+            && ascii_eq_ignore_case(probe_bs[4u64..7u64], "UNC") {
+            "\\\\?\\${probe_bs[4u64..probe_bs.len()].clone()}"
+        } else {
+            probe_bs
+        }
+        let wp = std.path.parse_win_prefix(probe)
+        match wp.kind {
+            std.path.WinPrefixKind.Relative | std.path.WinPrefixKind.DriveRel => ("", slashed.clone(), false)
+            std.path.WinPrefixKind.Rooted => {
+                if raw.len() == 2u64 {
+                    ("//", slashed[2u64..slashed.len()].clone(), true)
+                } else {
+                    ("/", slashed[wp.root_end..slashed.len()].clone(), true)
+                }
+            }
+            std.path.WinPrefixKind.Verbatim
+            | std.path.WinPrefixKind.VerbatimDrive
+            | std.path.WinPrefixKind.VerbatimUnc
+            | std.path.WinPrefixKind.Device
+            | std.path.WinPrefixKind.Unc
+            | std.path.WinPrefixKind.DriveAbs => {
+                let head = slashed[0u64..wp.prefix_end].clone()
+                let pfx = if head.ends_with("/") { head } else { "$head/" }
+                (pfx, slashed[wp.root_end..slashed.len()].clone(), true)
+            }
+        }
+    } else if slashed.starts_with("/") {
+        ("/", slashed[1u64..slashed.len()].clone(), true)
+    } else if path_is_drive_abs(slashed) {
+        (slashed[0u64..3u64].clone(), slashed[3u64..slashed.len()].clone(), true)
+    } else {
+        ("", slashed.clone(), false)
+    }
+    let parts: Vec<str> = []
+    for seg in rest.split("/") {
+        if seg == "" || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1u64] != ".." {
+                parts.truncate(parts.len() - 1u64)
+            } else if !rooted {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if rooted { "$prefix${std.text.join(parts, "/")}" }
+    else if parts.len() == 0 { "." }
+    else { std.text.join(parts, "/") }
+}
+
+/// Read the local package manifests rooted at `root` without consulting `package.lock` or any
+/// cache/network. Returns `(in_workspace, members, root_name)`, where `root_name` is the root
+/// `package.blood` name when present (even if `.` is not listed in `workspace.blood` `members`).
+pub fn manifest_workspace_members(mut disk: Disk, root: str) -> (bool, Vec<PkgFound>, str) needs { std.os.Libc } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let shape = pkg_shape(mut disk, clean)?
+    let (found, grant) = pkg_local_packages(mut disk, clean, shape)?
+    (shape.vouched, found, grant.name)
+}
+
+/// In-memory workspace snapshot produced by `manifest_workspace_override_snapshot`.
+pub struct ManifestWorkspaceOverride {
+    vouched: bool
+    found: Vec<PkgFound>
+    grant: PackageManifest
+    root_pkg: Option<PackageManifest>
+    target_index: Option<u64>
+    target_dir: str
+    target_manifest: PackageManifest
+}
+
+/// Build the complete list of local manifests (every workspace member plus an unlisted root
+/// `package.blood` at `.` when present).
+pub fn manifest_all_local(found: Vec<PkgFound>, root_pkg: Option<PackageManifest>) -> Vec<PkgFound> {
+    let out: Vec<PkgFound> = found.clone()
+    let has_root = for f in found { if pkg_at_root(f.dir) { break true } } else { false }
+    if !has_root {
+        if root_pkg is Option.Some(rp) {
+            out.push(PkgFound { dir: ".", manifest: rp.clone() })
+        }
+    }
+    out
+}
+
+/// Read-only filesystem surface for loading a single-pass workspace snapshot and its raw guards.
+pub service ManifestWorkspaceReader {
+    fn read_opt_text(path: str) -> Option<str> fails { WorkspaceFault };
+    fn expand_member(root: str, member: str) -> Vec<str> fails { WorkspaceFault };
+}
+
+/// Production `ManifestWorkspaceReader` backed by `pkg_file_text` and `pkg_expand_in`.
+pub layer SystemManifestWorkspaceReader: ManifestWorkspaceReader needs { std.os.Libc } {
+    fn read_opt_text(path: str) -> Option<str> fails { WorkspaceFault } {
+        let disk = system_disk()
+        try { Option.Some(pkg_file_text(mut disk, path)?) } catch {
+            WorkspaceFault.Missing { .. } => Option.None
+            err => fail err
+        }
+    }
+    fn expand_member(root: str, member: str) -> Vec<str> fails { WorkspaceFault } {
+        let disk = system_disk()
+        pkg_expand_in(mut disk, root, member)?
+    }
+}
+
+/// One raw manifest path captured while building a `ManifestWorkspaceSnapshot` (`Option.None` when absent).
+pub struct ManifestFileSnapshot {
+    path: str
+    text: Option<str>
+}
+
+/// In-memory workspace snapshot loaded in a single pass by `manifest_workspace_snapshot_with`.
+/// `files` and `wildcard_member_dirs` record the exact inputs parsed into `found`, `root_pkg`,
+/// and `grant`, so callers derive both the resolved graph and commit guards without re-reading disk.
+pub struct ManifestWorkspaceSnapshot {
+    vouched: bool
+    found: Vec<PkgFound>
+    all_local: Vec<PkgFound>
+    root_pkg: Option<PackageManifest>
+    grant: PackageManifest
+    root_name: str
+    ws_grants: Vec<Grant> = []
+    wildcard_member_dirs: Option<Vec<str>> = Option.None
+    files: Vec<ManifestFileSnapshot> = []
+}
+
+priv fn me_decode_package_text(path: str, text: str) -> PackageManifest fails { WorkspaceFault } {
+    try { pkg_decode(text)? } catch {
+        blood.Rejected { diags } => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_rejected_at(text, diags, "not a `Package { .. }` value") }
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
+    }
+}
+
+priv fn me_read_cached(
+    path: str,
+    cwd: Option<str>,
+    pre_key: str,
+    pre_text: Option<str>,
+    mut cache: Map<str, Option<str>>,
+    mut files: Vec<ManifestFileSnapshot>,
+) -> Option<str> needs { ManifestWorkspaceReader } fails { WorkspaceFault } {
+    let key = me_canon_path(path, cwd)
+    if cache.get_cloned(key) is Option.Some(hit) {
+        return hit
+    }
+    let val: Option<str> = if pre_text is Option.Some(t) && key == pre_key {
+        Option.Some(t.clone())
+    } else {
+        ManifestWorkspaceReader.read_opt_text(path)?
+    }
+    cache.insert(key, val.clone())
+    files.push(ManifestFileSnapshot { path: path.clone(), text: val.clone() })
+    val
+}
+
+priv fn me_validate_workspace_grant(
+    found: Vec<PkgFound>,
+    root_pkg: Option<PackageManifest>,
+    ws_grants: Vec<Grant>,
+    check_workspace: bool,
+) -> PackageManifest fails { WorkspaceFault } {
+    pkg_merge_and_check_workspace_grant(found, root_pkg, ws_grants, check_workspace, check_workspace)?
+}
+
+/// Read the workspace or standalone package at `root` in a single pass through
+/// `ManifestWorkspaceReader`, reading each manifest path and expanding each wildcard directory at
+/// most once (reusing `pre_text` when `pre_path` matches). Both the decoded graph and the raw
+/// `files` / `wildcard_member_dirs` guards come from those exact reads.
+pub fn manifest_workspace_snapshot_with(
+    root: str,
+    pre_path: str,
+    pre_text: Option<str>,
+) -> ManifestWorkspaceSnapshot needs { ManifestWorkspaceReader } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let cwd = call_cwd()
+    let pre_key = if pre_path != "" { me_canon_path(pre_path, cwd) } else { "" }
+    let cache = Map.new<str, Option<str>>()
+    let files: Vec<ManifestFileSnapshot> = []
+    let ws_file = me_join_child(clean, "workspace.blood")
+    let root_file = me_pkg_file_of(clean, ".")
+    let ws_text = me_read_cached(ws_file, cwd, pre_key, pre_text, mut cache, mut files)?
+    let dirs: Vec<str> = []
+    let has_wildcards = false
+    let ws_grants: Vec<Grant> = []
+    let vouched = false
+    let found: Vec<PkgFound> = []
+    let root_pkg: Option<PackageManifest> = Option.None
+    match ws_text {
+        Option.Some(wt) => {
+            vouched = true
+            let ws = try { pkg_workspace_decode(wt)? } catch {
+                blood.Rejected { diags } => fail WorkspaceFault.Malformed { path: ws_file.clone(), at: pkg_rejected_at(wt, diags, "not a `Workspace { .. }` value") }
+                err => fail WorkspaceFault.Malformed { path: ws_file.clone(), at: pkg_error_at(wt, err) }
+            }
+            ws_grants = ws.grants.clone()
+            let expanded_cache = Map.new<str, Vec<str>>()
+            for member in ws.members {
+                if pkg_member_escapes(member) {
+                    fail WorkspaceFault.Malformed { path: ws_file.clone(), at: "member `${member}` is not inside the checkout" }
+                }
+                let is_deep = member == "**" || member.ends_with("/**")
+                let is_wild = is_deep || member.ends_with("/*")
+                let expanded: Vec<str> = if is_wild {
+                    has_wildcards = true
+                    let raw_parent: str = if member == "**" {
+                        "."
+                    } else if is_deep {
+                        member[0u64..member.len() - 3u64].clone()
+                    } else {
+                        member[0u64..member.len() - 2u64].clone()
+                    }
+                    let parent = pkg_fold_dir(raw_parent.clone())
+                    let wdir = if parent == "." { "" } else { parent }
+                    let cache_key = if is_deep { "**:$wdir" } else { "*:$wdir" }
+                    if !raw_parent.contains("//") {
+                        match expanded_cache.get_cloned(cache_key) {
+                            Option.Some(cached_dirs) => cached_dirs
+                            Option.None => {
+                                let got = ManifestWorkspaceReader.expand_member(clean, member)?
+                                expanded_cache.insert(cache_key, got.clone())
+                                got
+                            }
+                        }
+                    } else {
+                        ManifestWorkspaceReader.expand_member(clean, member)?
+                    }
+                } else {
+                    ManifestWorkspaceReader.expand_member(clean, member)?
+                }
+                if is_wild {
+                    pkg_append_unique_dirs(mut dirs, move expanded)
+                } else {
+                    dirs.append_move(move expanded)
+                }
+            }
+            pkg_workspace_defaults_present(ws_file, ws.default, dirs)?
+            for dir in dirs {
+                let file = me_pkg_file_of(clean, dir)
+                let text = match me_read_cached(file, cwd, pre_key, pre_text, mut cache, mut files)? {
+                    Option.Some(t) => t
+                    Option.None => fail WorkspaceFault.Missing { path: file.clone() }
+                }
+                let manifest = me_decode_package_text(file, text)?
+                found.push(PkgFound { dir: dir.clone(), manifest })
+            }
+            root_pkg = for f in found {
+                if pkg_at_root(f.dir) { break Option.Some(f.manifest.clone()) }
+            } else {
+                match me_read_cached(root_file, cwd, pre_key, pre_text, mut cache, mut files)? {
+                    Option.Some(rt) => Option.Some(me_decode_package_text(root_file, rt)?)
+                    Option.None => Option.None
+                }
+            }
+        }
+        Option.None => {
+            let rt = match me_read_cached(root_file, cwd, pre_key, pre_text, mut cache, mut files)? {
+                Option.Some(t) => t
+                Option.None => fail WorkspaceFault.Missing { path: "package.blood" }
+            }
+            let manifest = me_decode_package_text(root_file, rt)?
+            dirs.push(".")
+            found.push(PkgFound { dir: ".", manifest: manifest.clone() })
+            root_pkg = Option.Some(manifest)
+        }
+    }
+    pkg_check_vouched_toolchain(vouched, clean, found, root_pkg)?
+    // pre_text is supplied by `blood pkg add`/`remove` when snapshotting the pre-edit manifest,
+    // so skipping `.Workspace` here lets `blood pkg remove <stale>` and `blood pkg add <dep> --blood`
+    // recover stale workspace edges; `blood pkg lock`/`update` pass Option.None and validate strictly.
+    let grant = me_validate_workspace_grant(found, root_pkg, ws_grants, pre_text is Option.None)?
+    let all_local = manifest_all_local(found, root_pkg)
+    let root_name = grant.name.clone()
+    let wildcard_member_dirs: Option<Vec<str>> = if has_wildcards { Option.Some(dirs) } else { Option.None }
+    ManifestWorkspaceSnapshot { vouched, found, all_local, root_pkg, grant, root_name, ws_grants, wildcard_member_dirs, files }
+}
+
+/// One missing authority grant on a local workspace dependency edge of the edited package.
+pub struct PkgLocalDeficit {
+    dep: DepSpec
+    test_only: bool
+    missing_caps: Vec<Cap>
+    missing_ffi: bool
+    total_caps: Vec<Cap>
+    total_ffi: bool
+    ffi_summary: str
+    has_local_ffi: bool = false
+    ffi_local_names: Vec<str> = []
+    ffi_external_deps: Vec<str> = []
+    ffi_grant_vias: Vec<str> = []
+}
+
+/// Synthesize the merged workspace `PackageManifest` grant surface from `found`, optional unlisted
+/// `root_pkg`, and already-merged root `grants`, matching `pkg_local_packages`.
+pub fn manifest_build_workspace_grant(
+    found: Vec<PkgFound>,
+    root_pkg: Option<PackageManifest>,
+    grants: Vec<Grant>,
+) -> PackageManifest {
+    let grant = for f in found {
+        if pkg_at_root(f.dir) {
+            let g = pkg_root_grant(f.manifest, f.manifest.deps.clone())
+            g.test_deps = f.manifest.test_deps.clone()
+            break g
+        }
+    } else {
+        match root_pkg {
+            Option.Some(rp) => {
+                let g = pkg_root_grant(rp, rp.deps.clone())
+                g.test_deps = rp.test_deps.clone()
+                g
+            }
+            Option.None => PackageManifest { name: "" }
+        }
+    }
+    grant.grants = grants.clone()
+    for f in found {
+        if pkg_at_root(f.dir) { continue }
+        grant.deps.append_move(move f.manifest.deps.clone())
+        grant.test_deps.append_move(move f.manifest.test_deps.clone())
+    }
+    grant
+}
+
+priv fn me_added_workspace_deps(prev: Vec<DepSpec>, next: Vec<DepSpec>) -> Vec<DepSpec> {
+    let out: Vec<DepSpec> = []
+    for d in next {
+        if !(d.source is DepSource.Workspace) { continue }
+        let existed = for p in prev {
+            if p.source is DepSource.Workspace && p.name == d.name { break true }
+        } else { false }
+        if !existed { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Substitute `edited` in memory for `override_manifest` within an already-loaded
+/// `ManifestWorkspaceSnapshot` without re-reading disk, then re-validate path deps, grants and
+/// the root-only `toolchain` field.
+pub fn manifest_workspace_override_snapshot(
+    root: str,
+    snap: ManifestWorkspaceSnapshot,
+    override_manifest: str,
+    edited: PackageManifest,
+) -> ManifestWorkspaceOverride fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let cwd = call_cwd()
+    let want_path = me_canon_path(override_manifest, cwd)
+    let found: Vec<PkgFound> = []
+    let matched_override = false
+    let target_index: Option<u64> = Option.None
+    let target_dir = "."
+    let prev_deps: Vec<DepSpec> = []
+    let prev_test_deps: Vec<DepSpec> = []
+    for f in snap.found {
+        let file = me_pkg_file_of(clean, f.dir)
+        let manifest = if me_canon_path(file, cwd) == want_path {
+            matched_override = true
+            target_index = Option.Some(found.len())
+            target_dir = f.dir.clone()
+            prev_deps = f.manifest.deps.clone()
+            prev_test_deps = f.manifest.test_deps.clone()
+            edited.clone()
+        } else {
+            f.manifest.clone()
+        }
+        found.push(PkgFound { dir: f.dir.clone(), manifest })
+    }
+    let root_pkg: Option<PackageManifest> = for f in found {
+        if pkg_at_root(f.dir) {
+            break Option.Some(f.manifest.clone())
+        }
+    } else {
+        match snap.root_pkg {
+            Option.Some(rp) => {
+                let root_file = me_pkg_file_of(clean, ".")
+                if me_canon_path(root_file, cwd) == want_path {
+                    matched_override = true
+                    target_dir = "."
+                    prev_deps = rp.deps.clone()
+                    prev_test_deps = rp.test_deps.clone()
+                    Option.Some(edited.clone())
+                } else {
+                    Option.Some(rp.clone())
+                }
+            }
+            Option.None => Option.None
+        }
+    }
+    if !matched_override {
+        fail WorkspaceFault.Malformed {
+            path: override_manifest.clone(),
+            at: "manifest is not a member of the workspace at '$clean'",
+        }
+    }
+    pkg_check_vouched_toolchain(snap.vouched, clean, found, root_pkg)?
+    // Validate workspace edges per edit rather than all at once so `blood pkg remove`/`add` can repair 2+ stale workspace edges one at a time while newly added unresolved `.Workspace` edges are still rejected.
+    let grant = me_validate_workspace_grant(found, root_pkg, snap.ws_grants, false)?
+    pkg_check_local_deps(found, target_dir, me_added_workspace_deps(prev_deps, edited.deps), true)?
+    pkg_check_local_deps(found, target_dir, me_added_workspace_deps(prev_test_deps, edited.test_deps), true)?
+    ManifestWorkspaceOverride {
+        vouched: snap.vouched,
+        found,
+        grant,
+        root_pkg,
+        target_index,
+        target_dir,
+        target_manifest: edited.clone(),
+    }
+}
+
+priv fn me_dep_is_external(source: DepSource) -> bool {
+    source.is_external()
+}
+
+priv fn me_fail_member_ceiling(dir: str, manifest_name: str, dep_name: str, c: Cap, test_only: bool) fails { WorkspaceFault } {
+    let ceiling = if test_only && !pkg_external_dir(dir) { "caps/test_caps" } else { "caps" }
+    let word = pkg_cap_word(c)
+    fail WorkspaceFault.Malformed {
+        path: pkg_manifest_name(dir),
+        at: "dependency '$dep_name' requires capability '.$word', which exceeds package '$manifest_name' own $ceiling ceiling",
+    }
+}
+
+priv fn me_fail_cap_escalation(dir: str, own: u32, edge: DepSpec, uncovered: Vec<Cap>, test_only: bool) fails { WorkspaceFault } {
+    try {
+        pkg_cap_check_edge(pkg_manifest_name(dir), own, edge, uncovered, test_only && !pkg_external_dir(dir))?
+    } catch {
+        err => fail pkg_refusal_to_workspace_fault(err)
+    }
+}
+
+priv fn me_check_external_edge_caps_list(dir: str, manifest_name: str, own: u32, edges: Vec<DepSpec>, test_only: bool) fails { WorkspaceFault } {
+    for edge in edges {
+        if !me_dep_is_external(edge.source) { continue }
+        for c in edge.caps {
+            if (own & pkg_cap_bit(c)) == 0u32 {
+                me_fail_member_ceiling(dir, manifest_name, edge.name, c, test_only)?
+            }
+        }
+    }
+}
+
+/// Check that every external dependency edge written in `deps` or `test_deps` of any local
+/// package stays within that package's ceiling: `caps` (`pkg_caps_declared`) for `deps` and
+/// `caps | test_caps` for `test_deps`, matching `pkg_caps_gate_with`.
+pub fn manifest_check_external_edge_ceilings(local_members: Vec<PkgFound>) fails { WorkspaceFault } {
+    for m in local_members {
+        let own = pkg_caps_declared(m.dir, m.manifest.caps)
+        me_check_external_edge_caps_list(m.dir, m.manifest.name, own, m.manifest.deps, false)?
+        let own_test = own | pkg_test_caps_declared(m.dir, m.manifest.test_caps)
+        me_check_external_edge_caps_list(m.dir, m.manifest.name, own_test, m.manifest.test_deps, true)?
+    }
+}
+
+/// Check that every local package declaring an external dependency edge to `dep_name` has a
+/// ceiling covering every capability in `need_caps`: `pkg_caps_declared` (`caps` alone) when the
+/// edge is in `deps`, or `caps | test_caps` when it is only in `test_deps`, matching
+/// `pkg_caps_gate_with`.
+pub fn manifest_check_member_dep_ceiling(local_members: Vec<PkgFound>, dep_name: str, need_caps: Vec<Cap>) fails { WorkspaceFault } {
+    if need_caps.len() == 0 { return }
+    for m in local_members {
+        let in_deps = for e in m.manifest.deps { if me_dep_is_external(e.source) && e.name == dep_name { break true } } else { false }
+        let in_test_deps = for e in m.manifest.test_deps { if me_dep_is_external(e.source) && e.name == dep_name { break true } } else { false }
+        if !in_deps && !in_test_deps { continue }
+        let own = pkg_caps_declared(m.dir, m.manifest.caps)
+        let ceiling = if in_deps { own } else { own | pkg_test_caps_declared(m.dir, m.manifest.test_caps) }
+        for c in need_caps {
+            if (ceiling & pkg_cap_bit(c)) == 0u32 {
+                me_fail_member_ceiling(m.dir, m.manifest.name, dep_name, c, !in_deps)?
+            }
+        }
+    }
+}
+
+priv fn pkg_check_external_in_all(local_len: u64, all: Vec<PkgFound>) fails { WorkspaceFault } {
+    for idx in local_len..all.len() {
+        let e = all[idx]
+        let en = e.manifest.name
+        if pkg_external_name_refusal(en) is Option.Some(at) {
+            fail WorkspaceFault.Malformed { path: pkg_manifest_name(e.dir), at }
+        }
+        try {
+            for j in 0..local_len {
+                pkg_check_external_against_local(e.dir, en, all[j].dir, all[j].manifest.name)?
+            }
+            pkg_check_specs(all, idx, e.dir, e.manifest.unloaded)?
+            for b in e.manifest.batches {
+                pkg_check_specs(all, idx, e.dir, b.include)?
+                pkg_check_specs(all, idx, e.dir, b.exclude)?
+            }
+        } catch {
+            err => fail pkg_refusal_to_workspace_fault(err)
+        }
+    }
+}
+
+/// Check fetched external package names, overlap against `local_members`, and external
+/// `unloaded`/batch pathspecs without comparing local members against each other (because
+/// `manifest_all_local` appends an unlisted root `package.blood` whose name may match a listed
+/// workspace member).
+pub fn manifest_check_external_members(
+    local_members: Vec<PkgFound>,
+    external: Vec<PkgFound>,
+) fails { WorkspaceFault } {
+    let local_len = local_members.len()
+    let all: Vec<PkgFound> = local_members.clone()
+    all.append_move(move external.clone())
+    pkg_check_external_in_all(local_len, all)?
+}
+
+/// Check fetched external packages via `manifest_check_external_members` and run
+/// `pkg_caps_gate_with` so `blood pkg` never writes a manifest or lockfile that `pkg_table`
+/// would reject on `blood check`.
+pub fn manifest_check_caps_gate(
+    local_members: Vec<PkgFound>,
+    external: Vec<PkgFound>,
+    grants: Vec<Grant>,
+    root_caps: Option<Vec<Cap>>,
+) fails { WorkspaceFault } {
+    let local_len = local_members.len()
+    let all: Vec<PkgFound> = local_members.clone()
+    all.append_move(move external.clone())
+    pkg_check_external_in_all(local_len, all)?
+    let root_own = pkg_caps_declared(".", root_caps)
+    try {
+        pkg_caps_gate_with(all, grants, root_own)?
+    } catch {
+        err => fail pkg_refusal_to_workspace_fault(err)
+    }
+}
+
+/// Reject cycles among local ordinary `deps` edges (`.Workspace` and `.Path`). `test_deps` cycles
+/// remain allowed (for example `a` `test_deps -> b` with `b` `deps -> a`), and external sources are
+/// skipped. Uses an explicit stack so deep dependency chains cannot overflow the call stack.
+priv fn pkg_check_local_cycles(found: Vec<PkgFound>) fails { WorkspaceFault } {
+    let color: Vec<u8> = Vec.filled(found.len(), 0u8)
+    let stack: Vec<(u64, u64)> = []
+    for start in 0..found.len() {
+        if color[start] != 0u8 { continue }
+        color[start] = 1u8
+        stack.push((start, 0u64))
+        while stack.len() != 0u64 {
+            let top = stack.len() - 1u64
+            let (u, di) = stack[top]
+            let f = found[u]
+            if di >= f.manifest.deps.len() {
+                color[u] = 2u8
+                stack.truncate(top)
+                continue
+            }
+            stack[top] = (u, di + 1u64)
+            let d = f.manifest.deps[di]
+            if d.source.is_external() { continue }
+            let Option.Some(v) = pkg_dep_index(found, f.dir, d) else { continue }
+            if color[v] == 1u8 {
+                fail WorkspaceFault.Malformed {
+                    path: pkg_manifest_name(f.dir),
+                    at: "dependency cycle involving '${f.manifest.name}' and '${found[v].manifest.name}'",
+                }
+            }
+            if color[v] == 0u8 {
+                color[v] = 1u8
+                stack.push((v, 0u64))
+            }
+        }
+    }
+}
+
+/// Walk ordinary `deps` edges carrying `allow_ffi: true` starting at `start`, plus matching
+/// ordinary root `Grant` FFI paths via `pkg_local_granted_ffi_matches` (matching `pkg_table` and
+/// `PkgNativeResolver`, which ignore `test_deps` for ordinary consumers). Continues past local
+/// `ffi` blocks so downstream local, external, and granted FFI packages are never hidden. Returns
+/// `(summary, has_local_ffi, local_names, external_dep_names, grant_vias)` when any local `ffi`,
+/// reachable external `allow_ffi: true` edge, or granted external FFI package is found.
+priv fn me_local_ffi_summary(
+    found: Vec<PkgFound>,
+    external: Vec<PkgFound>,
+    ffi_grants: Vec<Grant>,
+    start: u64,
+) -> Option<(str, bool, Vec<str>, Vec<str>, Vec<str>)> {
+    let seen = Set.new<u64>()
+    let queue: Vec<u64> = [start]
+    let qi: u64 = 0u64
+    let local_summary = ""
+    let local_names_raw: Vec<str> = []
+    let ext_deps: Vec<str> = []
+    while qi < queue.len() {
+        let idx = queue[qi]
+        qi = qi + 1u64
+        if !seen.insert(idx) { continue }
+        let f = found[idx]
+        if f.manifest.ffi is Option.Some(ffi) {
+            if local_summary == "" { local_summary = pkg_ffi_summary(ffi) }
+            if !local_names_raw.contains(f.manifest.name) { local_names_raw.push(f.manifest.name.clone()) }
+        }
+        for d in f.manifest.deps {
+            if !d.allow_ffi { continue }
+            if me_dep_is_external(d.source) {
+                if !ext_deps.contains(d.name) { ext_deps.push(d.name.clone()) }
+                continue
+            }
+            if pkg_dep_index(found, f.dir, d) is Option.Some(next) {
+                queue.push(next)
+            }
+        }
+    }
+    let grant_vias_raw: Vec<str> = []
+    if ffi_grants.len() > 0 && external.len() > 0 {
+        let all: Vec<PkgFound> = found.clone()
+        all.append_move(move external.clone())
+        let matches = pkg_local_granted_ffi_matches(all, [start], ffi_grants, false)
+        if matches.len() > 0 {
+            let starts: Vec<u64> = []
+            for m in matches {
+                starts.push(m.target)
+                grant_vias_raw.push(std.text.join(m.via, " -> "))
+            }
+            let reach = pkg_ffi_reachable(all, starts, [], false)
+            for i in found.len()..all.len() {
+                if reach.contains(i) {
+                    let name = all[i].manifest.name
+                    if !ext_deps.contains(name) { ext_deps.push(name.clone()) }
+                }
+            }
+        }
+    }
+    let local_names = lock_names_sorted(local_names_raw)
+    if local_names.len() > 0 {
+        return Option.Some((local_summary, true, local_names, ext_deps, lock_names_sorted(grant_vias_raw)))
+    }
+    if ext_deps.len() > 0 {
+        return Option.Some(("external dependency '${ext_deps[0]}'", false, [], ext_deps, lock_names_sorted(grant_vias_raw)))
+    }
+    Option.None
+}
+
+priv fn me_root_grant_matches_unmounted(grants: Vec<Grant>, root_own: u32, parent_name: view str, target_name: view str, c: Cap) -> bool {
+    if grants.len() == 0 || (root_own & pkg_cap_bit(c)) == 0u32 { return false }
+    for g in grants {
+        if g.via.len() >= 2 && g.via[g.via.len() - 2u64] == parent_name && g.via[g.via.len() - 1u64] == target_name && g.caps.contains(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn me_collect_edge_deficits(
+    found: Vec<PkgFound>,
+    external: Vec<PkgFound>,
+    dir: str,
+    manifest_name: str,
+    own: u32,
+    edges: Vec<DepSpec>,
+    test_only: bool,
+    grants: Vec<Grant>,
+    ffi_grants: Vec<Grant>,
+    root_own: u32,
+    added_dep: Option<DepSpec>,
+    added_test_only: bool,
+    mut out: Vec<PkgLocalDeficit>,
+) fails { WorkspaceFault } {
+    for edge in edges {
+        if me_dep_is_external(edge.source) {
+            for c in edge.caps {
+                if (own & pkg_cap_bit(c)) == 0u32 {
+                    me_fail_member_ceiling(dir, manifest_name, edge.name, c, test_only)?
+                }
+            }
+            continue
+        }
+        let Option.Some(j) = pkg_dep_index(found, dir, edge) else { continue }
+        let target = found[j].manifest
+        let need_caps: Vec<Cap> = []
+        for c in target.caps ?? [] {
+            if !need_caps.contains(c) { need_caps.push(c) }
+        }
+        for inner in target.deps {
+            if inner.caps.len() == 0 { continue }
+            let inner_local = pkg_dep_index(found, found[j].dir, inner) is Option.Some { .. }
+            for c in inner.caps {
+                if !inner_local && (own & pkg_cap_bit(c)) != 0u32 && me_root_grant_matches_unmounted(grants, root_own, target.name, inner.name, c) {
+                    continue
+                }
+                if !need_caps.contains(c) { need_caps.push(c) }
+            }
+        }
+        let missing_caps: Vec<Cap> = []
+        for c in need_caps {
+            if (own & pkg_cap_bit(c)) == 0u32 {
+                me_fail_member_ceiling(dir, manifest_name, edge.name, c, test_only)?
+            }
+            if !edge.caps.contains(c) && !missing_caps.contains(c) {
+                missing_caps.push(c)
+            }
+        }
+        let missing_ffi = false
+        let ffi_summary = ""
+        let has_local_ffi = false
+        let ffi_local_names: Vec<str> = []
+        let ffi_external_deps: Vec<str> = []
+        let ffi_grant_vias: Vec<str> = []
+        let is_added_path = edge.source is DepSource.Path { .. }
+            && test_only == added_test_only
+            && (match added_dep { Option.Some(ad) => ad.name == edge.name, Option.None => false })
+        if is_added_path {
+            if me_local_ffi_summary(found, external, ffi_grants, j) is Option.Some((summary, local_ffi, local_names, ext_deps, grant_vias)) {
+                has_local_ffi = local_ffi
+                ffi_local_names = local_names
+                ffi_external_deps = ext_deps
+                ffi_grant_vias = grant_vias
+                if !edge.allow_ffi {
+                    missing_ffi = true
+                    ffi_summary = summary
+                }
+            }
+        }
+        if missing_caps.len() > 0 || missing_ffi {
+            let sorted_missing = lock_caps_merge(missing_caps, [])
+            let total_caps = lock_caps_merge(edge.caps, sorted_missing)
+            let total_ffi = edge.allow_ffi || missing_ffi
+            out.push(PkgLocalDeficit {
+                dep: edge.clone(),
+                test_only,
+                missing_caps: sorted_missing,
+                missing_ffi,
+                total_caps,
+                total_ffi,
+                ffi_summary,
+                has_local_ffi,
+                ffi_local_names,
+                ffi_external_deps,
+                ffi_grant_vias,
+            })
+        }
+    }
+}
+
+/// Reject an external dependency shadowing a local package, and when `self_index` is `Some`,
+/// a local package depending on itself.
+priv fn me_check_local_edge_shadowing(
+    found: Vec<PkgFound>,
+    self_index: Option<u64>,
+    dir: str,
+    edges: Vec<DepSpec>,
+    local_names: Set<str>,
+) fails { WorkspaceFault } {
+    for d in edges {
+        if me_dep_is_external(d.source) {
+            if local_names.contains_str(d.name) {
+                fail WorkspaceFault.Malformed { path: pkg_manifest_name(dir), at: "external dependency '${d.name}' cannot shadow local package '${d.name}'" }
+            }
+        } else if self_index is Option.Some(i) {
+            if pkg_dep_index(found, dir, d) is Option.Some(j) && j == i {
+                fail WorkspaceFault.Malformed { path: pkg_manifest_name(dir), at: "dependency '${d.name}' cannot depend on itself" }
+            }
+        }
+    }
+}
+
+/// Validate the edited in-memory local workspace graph before writing `package.blood` or
+/// `package.lock`: duplicate roots/names, pathspecs, self-dependencies, local/external shadowing,
+/// dependency cycles, and local capability/FFI authority. `external` carries known external
+/// locked packages (mounted or synthesized with `.blood/pkgs/` dirs) so matching ordinary root
+/// `Grant` FFI paths trigger approval just as `pkg_table` links them. Returns structured deficits
+/// for edges on the edited package that can be approved with `caps` / `allow_ffi` (exit 3), and
+/// fails closed with `WorkspaceFault` on structural violations or caps-ceiling mismatches (exit 1).
+pub fn manifest_validate_local_graph(
+    ws: ManifestWorkspaceOverride,
+    added_dep: Option<DepSpec>,
+    added_test_only: bool,
+    external: Vec<PkgFound>,
+) -> Vec<PkgLocalDeficit> fails { WorkspaceFault } {
+    try {
+        let _ = pkg_check_member_entries(ws.found)?
+    } catch {
+        err => fail pkg_refusal_to_workspace_fault(err, pkg_manifest_name(ws.target_dir))
+    }
+    let local_names = Set.new<str>()
+    for f in ws.found {
+        let _ = local_names.insert_str_view(f.manifest.name)
+    }
+    if ws.grant.name != "" {
+        let _ = local_names.insert_str_view(ws.grant.name)
+    }
+    if ws.root_pkg is Option.Some(rp) && rp.name != "" {
+        let _ = local_names.insert_str_view(rp.name)
+    }
+    for i in 0..ws.found.len() {
+        let f = ws.found[i]
+        me_check_local_edge_shadowing(ws.found, Option.Some(i), f.dir, f.manifest.deps, local_names)?
+        me_check_local_edge_shadowing(ws.found, Option.Some(i), f.dir, f.manifest.test_deps, local_names)?
+    }
+    if ws.target_index is Option.None {
+        me_check_local_edge_shadowing(ws.found, Option.None, ws.target_dir, ws.target_manifest.deps, local_names)?
+        me_check_local_edge_shadowing(ws.found, Option.None, ws.target_dir, ws.target_manifest.test_deps, local_names)?
+    }
+    pkg_check_local_cycles(ws.found)?
+    let root_own = match ws.root_pkg {
+        Option.Some(rp) => pkg_caps_declared(".", rp.caps)
+        Option.None => pkg_derived_caps()
+    }
+    let own = pkg_caps_declared(ws.target_dir, ws.target_manifest.caps)
+    let own_test = own | pkg_test_caps_declared(ws.target_dir, ws.target_manifest.test_caps)
+    let ffi_grants = pkg_root_for(ws.grant, false).grants
+    let deficits: Vec<PkgLocalDeficit> = []
+    me_collect_edge_deficits(ws.found, external, ws.target_dir, ws.target_manifest.name, own, ws.target_manifest.deps, false, ws.grant.grants, ffi_grants, root_own, added_dep, added_test_only, mut deficits)?
+    me_collect_edge_deficits(ws.found, external, ws.target_dir, ws.target_manifest.name, own_test, ws.target_manifest.test_deps, true, ws.grant.grants, ffi_grants, root_own, added_dep, added_test_only, mut deficits)?
+    if deficits.len() > 0 {
+        return deficits
+    }
+    // Check remaining workspace-wide local capability monotonicity across all members.
+    let all_local = manifest_all_local(ws.found, ws.root_pkg)
+    for i in 0..all_local.len() {
+        let f = all_local[i]
+        let f_own = pkg_caps_declared(f.dir, f.manifest.caps)
+        let f_own_test = f_own | pkg_test_caps_declared(f.dir, f.manifest.test_caps)
+        me_check_member_caps_edges(all_local, f.dir, f.manifest.name, f_own, f.manifest.deps, false, ws.grant.grants, root_own)?
+        me_check_member_caps_edges(all_local, f.dir, f.manifest.name, f_own_test, f.manifest.test_deps, true, ws.grant.grants, root_own)?
+    }
+    deficits
+}
+
+priv fn me_check_member_caps_edges(
+    all_local: Vec<PkgFound>,
+    dir: str,
+    manifest_name: str,
+    own: u32,
+    edges: Vec<DepSpec>,
+    test_only: bool,
+    grants: Vec<Grant>,
+    root_own: u32,
+) fails { WorkspaceFault } {
+    for edge in edges {
+        if me_dep_is_external(edge.source) {
+            for c in edge.caps {
+                if (own & pkg_cap_bit(c)) == 0u32 {
+                    me_fail_member_ceiling(dir, manifest_name, edge.name, c, test_only)?
+                }
+            }
+            continue
+        }
+        let Option.Some(j) = pkg_dep_index(all_local, dir, edge) else { continue }
+        let target = all_local[j].manifest
+        let uncovered: Vec<Cap> = []
+        for c in target.caps ?? [] {
+            if (own & pkg_cap_bit(c)) == 0u32 || !edge.caps.contains(c) {
+                uncovered.push(c)
+            }
+        }
+        for inner in target.deps {
+            let inner_local = pkg_dep_index(all_local, all_local[j].dir, inner) is Option.Some { .. }
+            for c in inner.caps {
+                if !inner_local && (own & pkg_cap_bit(c)) != 0u32 && me_root_grant_matches_unmounted(grants, root_own, target.name, inner.name, c) {
+                    continue
+                }
+                if (own & pkg_cap_bit(c)) == 0u32 || !edge.caps.contains(c) {
+                    uncovered.push(c)
+                }
+            }
+        }
+        if uncovered.len() > 0 {
+            me_fail_cap_escalation(dir, own, edge, uncovered, test_only)?
+        }
+    }
+}

@@ -1,0 +1,827 @@
+/// RFC 1952 gzip in Blood: full header parsing (flags, FEXTRA/FNAME/FCOMMENT, FHCRC),
+/// concatenated members and per-member CRC-32/ISIZE verification around RFC 1951 DEFLATE bodies.
+/// [[compress]], [[compress_into]], [[compress_level]], [[compress_level_into]],
+/// [[compress_with_scratch_into]], and [[compress_level_with_scratch_into]] write a
+/// canonical member around `std.compress.deflate`. For one-shot
+/// [[decompress]] and [[decompress_into]], a plain stored first member, a small fixed-Huffman
+/// first member of a multi-member stream, and later plain stored/fixed members after a
+/// non-dynamic first member may take the direct fast paths; every other member body delegates to
+/// the shared `std.compress.deflate` codec (`inflate_consumed_into` or
+/// `inflate_consumed_with_scratch_into`), the one DEFLATE codec the workspace shares with zip
+/// and PNG. The resumable [[Decoder]] keeps dynamic tables of its own, because it must
+/// stop and resume on any chunk boundary: a member's decoded
+/// bytes are staged in a window of at most WINDOW + EMIT_HIGH bytes and handed to the caller in
+/// bounded steps, so a 500 MB log costs a fixed buffer, never the whole output.
+///
+/// `max_out` is a hard bound on a whole stream's output, never a sentinel: `0` admits only an
+/// empty result, and a caller whose input is bounded elsewhere passes `std.u64.MAX` (the same
+/// contract as zstd, deflate and brotli). Every allocation is proportional to a window, a Huffman
+/// table or that cap, never to a claimed size in the input.
+namespace std.compress.gzip
+
+/// Aggregate output cap used when a caller names none (64 MiB, like std.compress.zstd).
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864
+
+/// RFC 1951's maximum backward distance; also the history kept during streaming.
+pub const WINDOW: u64 = 32_768
+
+/// Pending decoded bytes that stop decoding so the window can be handed to the caller. Live window
+/// memory therefore stays at WINDOW + EMIT_HIGH + one match regardless of the output size.
+pub const EMIT_HIGH: u64 = 65_536
+
+/// Bytes one Reader read asks from its descriptor.
+pub const READ_CHUNK: u64 = 65_536
+
+/// Distance/Huffman root table width: one lookup covers every code of ten bits or fewer.
+pub const ROOT_BITS: u64 = 10
+
+/// Why a stream was refused; std.text.show writes the variant (e.g. Error.ChecksumMismatch).
+@derive(Eq, Show, Copy)
+pub enum Error { BadMagic, Corrupt, Truncated, ChecksumMismatch, OutputTooLarge }
+
+/// Per-stream decompression knobs. max_out is a hard bound on a stream's total decoded bytes (and
+/// so refuses a zip bomb before it fills memory): `0` admits only an empty stream, and a streaming
+/// caller that wants no lifetime cap passes `std.u64.MAX`.
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub max_out: u64 = DEFAULT_MAX_OUT
+}
+
+pub fn Options.standard() -> Options { Options {} }
+
+/// The RFC 1952 header fields still to parse, then the RFC 1951 block machine and the member trailer.
+@derive(Eq, Show, Copy)
+pub enum Phase {
+    Magic,
+    Method,
+    Flags,
+    Mtime,
+    Xfl,
+    Os,
+    ExtraLen,
+    Extra,
+    Name,
+    Comment,
+    HeaderCrc,
+    BlockHeader,
+    StoredLen,
+    StoredData,
+    Compressed,
+    Trailer,
+}
+
+/// LSB-first bit reader state. at is the cursor in the chunk handed to the current push; the
+/// 64-bit buffer keeps up to seven prefetched bytes alive across calls so a value split by a
+/// chunk boundary resumes without rewinding. Scalars may consume part of a value's bits when they
+/// run dry (the accumulator keeps them); composite units save and restore Bits instead.
+@derive(Eq, Show, Copy)
+pub struct Bits { pub at: u64, pub buffer: u64, pub count: u64 }
+
+pub fn Bits.empty() -> Bits { Bits { at: 0, buffer: 0, count: 0 } }
+
+// RFC 1951's length, distance and code-length tables live once in `std.compress.deflate`, the one
+// DEFLATE codec the workspace shares; this module reads them there instead of keeping a second copy.
+
+/// Little-endian fixed prefix of a canonical 10-byte gzip header (`ID1=0x1f, ID2=0x8b, CM=8, FLG=0`).
+priv const HEADER_MAGIC_PLAIN: u32 = 0x0008_8b1fu32
+
+/// Appends whole bytes to the accumulator until it holds `need` bits or the chunk runs out. A
+/// word goes in at once whenever four bytes remain, which never loses a bit: the loop only runs
+/// while fewer than `need <= 32` bits are held, so the shifted word always lands below bit 64.
+/// The accumulator itself is 64 bits wide, so one refill carries a literal, a match's length and
+/// its distance without another trip to memory.
+@inline
+priv fn refill(input: [u8], mut bits: Bits, need: u64) {
+    while bits.count < need {
+        if bits.at + 4 <= input.len {
+            bits.buffer |= std.bytes.load_u32_le(input, bits.at).to_u64() << bits.count
+            bits.at += 4
+            bits.count += 32
+        } else if bits.at < input.len {
+            bits.buffer |= input[bits.at].to_u64() << bits.count
+            bits.at += 1
+            bits.count += 8
+        } else {
+            return
+        }
+    }
+}
+
+/// Reads n <= 32 bits (LSB-first), or .None when the chunk cannot supply them yet. Refill only
+/// ever appends whole bytes to bits, so the bytes it took stay available to the next attempt.
+@inline
+priv fn take_bits(input: [u8], mut bits: Bits, n: u64) -> Option<u64> {
+    if n > 32 { return .None }
+    if bits.at > input.len { return .None }
+    if n > bits.count + ((input.len - bits.at) << 3) { return .None }
+    refill(input, mut bits, n)
+    let mask: u64 = if n == 0 { 0 } else { (1u64 << n) - 1 }
+    let value: u64 = bits.buffer & mask
+    bits.buffer >>= n
+    bits.count -= n
+    .Some(value)
+}
+
+@inline
+priv fn drop_bits(mut bits: Bits, n: u64) {
+    bits.buffer >>= n
+    bits.count -= n
+}
+
+/// Drops the bits of the current partial byte (they are RFC 1951 padding).
+@inline
+priv fn align_byte(mut bits: Bits) {
+    let drop: u64 = bits.count & 7
+    bits.buffer >>= drop
+    bits.count -= drop
+}
+
+@inline
+priv fn header_crc(crc: u32, byte: u8) -> u32 {
+    let one: [u8; 1] = [byte]
+    std.hash.crc32_from(crc, one)
+}
+
+/// The streaming RFC 1952 decoder. Input chunks are staged in `feed` so a Huffman code or a block
+/// header may straddle a chunk boundary and retry once more bytes arrive; output is staged in
+/// `win` (history plus pending bytes) and handed over in bounded steps. Live memory is therefore a
+/// fixed window plus one 64 KiB input stage, never the decoded size.
+pub struct Decoder {
+    priv opts: Options
+    priv phase: Phase
+    priv bits: Bits
+    priv feed: buf<u8>
+    priv have: u64
+    priv part: u64
+    priv flags: u64
+    priv hcrc: u32
+    priv extra_rem: u64
+    priv stored_rem: u64
+    priv last_block: bool
+    priv fixed_block: bool
+    priv lit: Huffman
+    priv dist: Huffman
+    priv win: buf<u8>
+    priv win_cap: u64
+    priv win_ring: bool
+    priv win_ring_pos: u64
+    priv emitted: u64
+    priv crc_at: u64
+    priv member_crc: u32
+    priv total: u64
+    priv member_out: u64
+    priv members: u64
+    priv seen_any: bool
+    priv finished: bool
+    /// A refusal found while decoded bytes remain undelivered: subsequent calls drain remaining
+    /// pending bytes under the caller's budget before surfacing it, without resuming decoding.
+    priv pending_err: Option<Error>
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder.with_options(Options {})
+}
+
+/// A decoder with explicit options; its window allocates lazily on the first decoded byte.
+pub fn Decoder.with_options(opts: Options) -> Decoder {
+    Decoder {
+        opts: opts,
+        phase: .Magic,
+        bits: Bits.empty(),
+        feed: std.buf.new<u8>(),
+        have: 0,
+        part: 0,
+        flags: 0,
+        hcrc: 0,
+        extra_rem: 0,
+        stored_rem: 0,
+        last_block: false,
+        fixed_block: false,
+        lit: huffman_empty(),
+        dist: huffman_empty(),
+        win: std.buf.new<u8>(),
+        win_cap: 0,
+        win_ring: false,
+        win_ring_pos: 0,
+        emitted: 0,
+        crc_at: 0,
+        member_crc: 0,
+        total: 0,
+        member_out: 0,
+        members: 0,
+        seen_any: false,
+        finished: false,
+        pending_err: .None,
+    }
+}
+
+/// Total bytes decoded so far, across every member.
+pub fn Decoder.bytes_out(d: Decoder) -> u64 { d.total }
+
+/// True once the stream reached a clean end (every member checksummed, nothing left to decode).
+pub fn Decoder.is_finished(d: Decoder) -> bool { d.finished }
+
+/// Compressed bytes staged inside the decoder and not yet turned into output. A streaming caller
+/// keeps this bounded by draining staged bytes before it reads another chunk.
+pub fn Decoder.staged_input(d: Decoder) -> u64 {
+    let len: u64 = d.feed.len()
+    if d.bits.at >= len { 0u64 } else { len - d.bits.at }
+}
+
+/// Complete gzip members decoded so far.
+pub fn Decoder.members(d: Decoder) -> u64 { d.members }
+
+@inline
+priv fn pending(d: Decoder) -> u64 { d.win.len() - d.emitted }
+
+/// Hashes every decoded byte that has not reached the member CRC yet.
+priv fn flush_crc(mut d: Decoder) {
+    if d.crc_at < d.win.len() {
+        d.member_crc = std.hash.crc32_from(d.member_crc, d.win.slice(d.crc_at, d.win.len()))
+        d.crc_at = d.win.len()
+    }
+}
+
+/// Emits pending window bytes (up to budget) into out, then keeps the last WINDOW bytes as history
+/// once everything pending has been handed over.
+priv fn drain(mut d: Decoder, budget: u64, mut out: Vec<u8>) -> u64 {
+    if budget == 0 { return 0 }
+    let n: u64 = std.num.min<u64>(pending(d), budget)
+    if n > 0 {
+        flush_crc(mut d)
+        out.push_bytes(d.win.slice(d.emitted, d.emitted + n))
+        d.emitted += n
+    }
+    if d.emitted == d.win.len() && d.win.len() >= EMIT_HIGH { compact(mut d) }
+    n
+}
+
+/// Restores a 32 KiB circular `stored_direct` history buffer to linear `[0..WINDOW)` order.
+@cold
+priv fn linearize_win(mut d: Decoder) {
+    if !d.win_ring { return }
+    let p: u64 = d.win_ring_pos; d.win_ring = false; d.win_ring_pos = 0u64
+    if p == 0u64 || d.win.len() != WINDOW || p >= WINDOW { return }
+    d.win.reserve(p); d.win.copy_within(WINDOW, 0u64, p); d.win.copy_within(0u64, p, WINDOW); d.win.truncate(WINDOW)
+}
+
+priv fn compact(mut d: Decoder) {
+    if d.win_ring { linearize_win(mut d) }
+    let len = d.win.len()
+    let keep = std.num.min<u64>(len, WINDOW)
+    if keep < len {
+        d.win.copy_within(0, len - keep, keep)
+        d.win.truncate(keep)
+    }
+    d.emitted = keep
+    d.crc_at = keep
+}
+
+/// Drops already-emitted bytes past `WINDOW` while preserving `WINDOW` history and all pending
+/// bytes, keeping `d.win.len() <= WINDOW + EMIT_HIGH` without compacting on every tiny chunk.
+priv fn compact_keep(mut d: Decoder) {
+    if d.win_ring { linearize_win(mut d) }
+    if d.emitted <= WINDOW { return }
+    let drop: u64 = d.emitted - WINDOW
+    let keep: u64 = d.win.len() - drop
+    if keep > 0u64 { d.win.copy_within(0u64, drop, keep) }
+    d.win.truncate(keep)
+    d.emitted = WINDOW
+    d.crc_at = if d.crc_at >= drop { d.crc_at - drop } else { 0u64 }
+}
+
+/// Drops feed bytes already consumed or staged inside `d.bits.buffer`.
+/// Defers shifting non-empty tails until at least half the buffer is consumed (or at most
+/// 4 unread bytes remain, keeping the 5-byte stored-header bridge fast path at offset 0)
+/// so incremental drains stay amortized `O(N)` rather than `O(N^2)`.
+priv fn compact_feed(mut d: Decoder) {
+    let consumed: u64 = d.bits.at
+    if consumed == 0 { return }
+    let len: u64 = d.feed.len()
+    if consumed >= len {
+        d.feed.truncate(0)
+        d.bits.at = 0
+        return
+    }
+    let rem: u64 = len - consumed
+    if rem > 4u64 && consumed < rem { return }
+    d.feed.copy_within(0, consumed, rem)
+    d.feed.truncate(rem)
+    d.bits.at = 0
+}
+
+/// Copies a backwards match of length from distance behind pos. Spans double, so every
+/// `copy_within` source is already written (including the RLE case distance == 1); each copy also
+/// grows the buffer's length over its write, so the window never exposes an unwritten hole.
+@overflow(wrap)
+priv fn copy_match(mut b: buf<u8>, pos: u64, distance: u64, length: u64) {
+    if distance >= length {
+        b.copy_within(pos, pos - distance, length)
+        return
+    }
+    let end: u64 = pos + length
+    let src: u64 = pos - distance
+    let at: u64 = pos
+    let span: u64 = distance
+    while at < end {
+        let chunk: u64 = std.num.min<u64>(span, end - at)
+        b.copy_within(at, src, chunk)
+        at += chunk
+        if span <= 8_192 { span = span * 2 }
+    }
+}
+
+/// True when adding add more bytes keeps the stream at or under its lifetime cap.
+@inline
+priv fn room(d: Decoder, add: u64) -> bool {
+    if d.total > d.opts.max_out { return false }
+    add <= d.opts.max_out - d.total
+}
+
+priv fn append_match(mut d: Decoder, distance: u64, length: u64) {
+    let start = d.win.len()
+    d.win.reserve(length)
+    copy_match(mut d.win, start, distance, length)
+    d.total += length
+    d.member_out += length
+}
+
+/// Compile-time packed `u32` fixed-Huffman tables (RFC 1951 3.2.6): 9-bit lit/len, 5-bit dist.
+priv fn build_fixed_lit_table() -> [u32; 512] {
+    let tbl: [u32; 512] = [LIT_TAG_INVALID; 512]
+    let next: [u32; 10] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 48u32, 400u32]
+    for sym in 0u64..288u64 {
+        let len: u64 = if sym < 144u64 { 8u64 } else if sym < 256u64 { 9u64 } else if sym < 280u64 { 7u64 } else { 8u64 }
+        let code: u32 = next[len]
+        next[len] = code + 1u32
+        let entry: u32 = pack_entry(sym.to_u32(), len.to_u32(), false)
+        let step: u64 = 1u64 << len
+        let idx: u64 = std.compress.deflate.reverse_bits(code, len).to_u64()
+        while idx < 512u64 { tbl[idx] = entry; idx += step }
+    }
+    tbl
+}
+
+priv fn build_fixed_dist_table() -> [u32; 32] {
+    let tbl: [u32; 32] = [DIST_TAG_INVALID; 32]
+    for sym in 0u64..32u64 {
+        tbl[std.compress.deflate.reverse_bits(sym.to_u32(), 5u64).to_u64()] = pack_entry(sym.to_u32(), 5u32, true)
+    }
+    tbl
+}
+
+priv const FIXED_LIT_TABLE: [u32; 512] = build_fixed_lit_table()
+priv const FIXED_DIST_TABLE: [u32; 32] = build_fixed_dist_table()
+
+priv fn fixed_lit_slow(input: [u8], mut bits: Bits) -> Option<u16> {
+    let code: u64 = 0u64
+    for len in 1u64..10u64 {
+        let bit: u64 = match take_bits(input, mut bits, 1u64) { .Some(v) => v, .None => return .None }
+        code = (code << 1u64) | bit
+        if len == 7u64 && code <= 23u64 { return .Some((256u64 + code).to_u16()) }
+        if len == 8u64 && code <= 199u64 {
+            return .Some((if code <= 191u64 { code - 48u64 } else { 280u64 + (code - 192u64) }).to_u16())
+        }
+        if len == 9u64 { return .Some((144u64 + (code - 400u64)).to_u16()) }
+    }
+    .None
+}
+
+priv fn fixed_dist_slow(input: [u8], mut bits: Bits) -> Option<u16> {
+    let raw: u64 = match take_bits(input, mut bits, 5u64) { .Some(v) => v, .None => return .None }
+    .Some(std.compress.deflate.reverse_bits(raw.to_u32(), 5u64).to_u16())
+}
+
+/// Ends the block just decoded: a last block aligns to a byte, checksums its member and moves to
+/// the trailer; any other block returns to the block header.
+priv fn finish_block(mut d: Decoder) {
+    d.have = 0
+    if d.last_block {
+        align_byte(mut d.bits)
+        flush_crc(mut d)
+        d.phase = .Trailer
+    } else {
+        d.phase = .BlockHeader
+    }
+}
+
+/// Starts a member with no history: whatever the previous member left behind is dropped, so its
+/// bytes can never be a back-reference target again. Bytes this member already staged for the
+/// caller move to the front, and `crc_at` starts above them because they are the old member's.
+priv fn reset_window(mut d: Decoder) {
+    d.win_ring = false; d.win_ring_pos = 0u64
+    let pending_n: u64 = pending(d)
+    if d.emitted > 0 && pending_n > 0 {
+        d.win.copy_within(0, d.emitted, pending_n)
+    }
+    d.win.truncate(pending_n)
+    d.emitted = 0
+    d.crc_at = pending_n
+}
+
+priv fn begin_member(mut d: Decoder) {
+    flush_crc(mut d)
+    reset_window(mut d)
+    d.member_crc = 0
+    d.member_out = 0
+    d.have = 0
+    d.part = 0
+    d.flags = 0
+    d.last_block = false
+    d.phase = .BlockHeader
+}
+
+priv fn header_dispatch(mut d: Decoder) {
+    d.have = 0
+    if (d.flags & 0x04) != 0 { d.phase = .ExtraLen } else { header_after_extra(mut d) }
+}
+
+priv fn header_after_extra(mut d: Decoder) {
+    d.have = 0
+    if (d.flags & 0x08) != 0 { d.phase = .Name } else { header_after_name(mut d) }
+}
+
+priv fn header_after_name(mut d: Decoder) {
+    d.have = 0
+    if (d.flags & 0x10) != 0 { d.phase = .Comment } else { header_after_comment(mut d) }
+}
+
+priv fn header_after_comment(mut d: Decoder) {
+    d.have = 0
+    d.part = 0
+    if (d.flags & 0x02) != 0 { d.phase = .HeaderCrc } else { begin_member(mut d) }
+}
+
+priv fn pump_src(mut d: Decoder, ext: [u8], use_ext: bool, eof: bool, budget: u64, mut out: Vec<u8>) -> (bool, u64) fails { Error } {
+    let produced: u64 = 0
+    while true {
+        produced += drain(mut d, budget - produced, mut out)
+        if produced >= budget { return (false, produced) }
+        let more: Option<bool> = try { .Some(run_src(mut d, ext, use_ext, eof)?) } catch { e => { d.pending_err = .Some(e); .None } }
+        match more {
+            .None => {
+                produced += drain(mut d, budget - produced, mut out)
+                if produced == 0 { if d.pending_err is .Some(e) { fail e } }
+                return (false, produced)
+            },
+            .Some(needed) => {
+                if needed { produced += drain(mut d, budget - produced, mut out); return (produced < budget, produced) }
+            },
+        }
+    }
+    fail Error.Corrupt
+}
+
+priv fn drain_error(mut d: Decoder, budget: u64, mut out: Vec<u8>) -> Option<u64> fails { Error } {
+    if d.pending_err is .Some(e) {
+        let drained: u64 = drain(mut d, budget, mut out)
+        if drained > 0 { return .Some(drained) }
+        fail e
+    }
+    .None
+}
+
+/// Copies a caller slice of raw stored-block bytes straight into `out` and CRC-32 when `d.feed`
+/// and pending output are empty, keeping only the sliding `WINDOW` history in `d.win`.
+priv fn stored_direct(mut d: Decoder, src: [u8], mut out: Vec<u8>) {
+    let n: u64 = src.len
+    if d.crc_at < d.win.len() { flush_crc(mut d) }
+    d.member_crc = std.hash.crc32_from(d.member_crc, src)
+    out.push_bytes(src)
+    if !(d.last_block && n == d.stored_rem) {
+        if n >= WINDOW {
+            d.win_ring = false; d.win_ring_pos = 0u64
+            d.win.truncate(0); d.win.reserve(WINDOW)
+            d.win.copy_from_slice(0, src, n - WINDOW, WINDOW)
+            d.emitted = WINDOW; d.crc_at = WINDOW
+        } else if d.win_ring {
+            let pos: u64 = d.win_ring_pos
+            let first: u64 = std.num.min<u64>(n, WINDOW - pos)
+            d.win.copy_from_slice(pos, src, 0u64, first)
+            if first < n { d.win.copy_from_slice(0u64, src, first, n - first) }
+            d.win_ring_pos = (pos + n) & (WINDOW - 1u64)
+        } else {
+            let ws: u64 = d.win.len()
+            if ws + n <= WINDOW {
+                d.win.reserve(if ws == 0u64 && d.stored_rem >= WINDOW { WINDOW } else { n })
+                d.win.copy_from_slice(ws, src, 0u64, n)
+                let wl: u64 = ws + n; d.emitted = wl; d.crc_at = wl
+                if wl == WINDOW { d.win_ring = true; d.win_ring_pos = 0u64 }
+            } else {
+                if ws > WINDOW { compact(mut d) }
+                let cur: u64 = d.win.len()
+                let tail: u64 = WINDOW - cur
+                if tail > 0u64 { d.win.reserve(tail); d.win.copy_from_slice(cur, src, 0u64, tail) }
+                let wrap: u64 = n - tail
+                if wrap > 0u64 { d.win.copy_from_slice(0u64, src, tail, wrap) }
+                d.win_ring = true; d.win_ring_pos = wrap
+                d.emitted = WINDOW; d.crc_at = WINDOW
+            }
+        }
+    }
+    d.total += n; d.member_out += n; d.stored_rem -= n; d.bits.at = 0
+    if d.stored_rem == 0 { finish_block(mut d) }
+}
+
+/// Returns (input bytes taken, output bytes appended). A successful call takes the entire
+/// chunk, even if output reaches `max_step_out`. Advance by the input count. To drain pending
+/// output without supplying more input, pass an empty chunk. Repeating a chunk adds it again.
+pub fn Decoder.push_bounded(mut d: Decoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>) -> (u64, u64) fails { Error } {
+    let budget: u64 = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    if drain_error(mut d, budget, mut out)? is .Some(drained) { return (chunk.len, drained) }
+    let off: u64 = 0u64
+    let flen: u64 = d.feed.len()
+    if flen > 0u64 && flen <= 4u64 && d.bits.at == 0u64 && d.bits.count == 0u64 && pending(d) == 0u64 && chunk.len >= 5u64 && d.phase is .BlockHeader {
+        let fv: [u8] = d.feed.view_of()
+        if (fv[0] & 6u8) == 0u8 {
+            let hdr: [u8; 5] = [0u8; 5]
+            for i in 0u64..flen { hdr[i] = fv[i] }
+            let need: u64 = 5u64 - flen
+            for i in 0u64..need { hdr[flen + i] = chunk[i] }
+            let len: u64 = std.bytes.load_u16_le(hdr, 1u64).to_u64()
+            if (len ^ 0xffffu64) == std.bytes.load_u16_le(hdr, 3u64).to_u64() {
+                d.feed.truncate(0u64)
+                d.last_block = (hdr[0] & 1u8) != 0u8
+                d.stored_rem = len; d.part = 0u64; d.have = 0u64; off = need
+                if len == 0u64 { finish_block(mut d) } else { d.phase = .StoredData }
+            }
+        }
+    }
+    if d.feed.len() == 0 && d.bits.at == 0 {
+        let produced: u64 = 0u64
+        while off < chunk.len && produced < budget && d.bits.count == 0u64 && pending(d) == 0u64 {
+            if d.phase is .StoredData && d.stored_rem > 0u64 {
+                let rem_max: u64 = if d.opts.max_out >= d.total { d.opts.max_out - d.total } else { 0u64 }
+                let take: u64 = std.num.min<u64>(std.num.min<u64>(chunk.len - off, d.stored_rem), budget - produced)
+                if take == 0u64 || take > rem_max { break }
+                stored_direct(mut d, chunk[off..off + take], mut out)
+                off += take; produced += take; continue
+            }
+            if d.phase is .BlockHeader && chunk.len - off >= 5u64 {
+                let b0: u8 = chunk[off]
+                if (b0 & 6u8) == 0u8 {
+                    let len: u64 = std.bytes.load_u16_le(chunk, off + 1u64).to_u64()
+                    if (len ^ 0xffffu64) == std.bytes.load_u16_le(chunk, off + 3u64).to_u64() {
+                        d.last_block = (b0 & 1u8) != 0u8
+                        d.stored_rem = len; d.part = 0u64; d.have = 0u64; off += 5u64
+                        if len == 0u64 { finish_block(mut d) } else { d.phase = .StoredData }
+                        continue
+                    }
+                }
+            }
+            if d.phase is .Magic && d.have == 0u64 && chunk.len - off >= 15u64 {
+                if std.bytes.load_u32_le(chunk, off) == HEADER_MAGIC_PLAIN && (chunk[off + 10u64] & 6u8) == 0u8 {
+                    off += 10u64; begin_member(mut d); continue
+                }
+            }
+            break
+        }
+        if off == chunk.len && off > 0u64 && pending(d) == 0u64 && d.pending_err is .None { return (chunk.len, produced) }
+        if produced >= budget {
+            let rem: u64 = chunk.len - off
+            d.feed.reserve(rem); d.feed.copy_from_slice(0, chunk, off, rem)
+            return (chunk.len, produced)
+        }
+        let rest: [u8] = chunk[off..chunk.len]
+        let made_res: Result<u64, Error> = try { let (_, m) = pump_src(mut d, rest, true, false, budget - produced, mut out)?; .Ok(m) } catch { e => .Err(e) }
+        match made_res {
+            .Ok(m) => {
+                produced += m
+                if d.bits.at < rest.len && d.pending_err is .None {
+                    let rem: u64 = rest.len - d.bits.at
+                    d.feed.reserve(rem); d.feed.copy_from_slice(0, rest, d.bits.at, rem)
+                }
+                d.bits.at = 0
+                return (chunk.len, produced)
+            },
+            .Err(e) => { d.bits.at = 0; if produced > 0 { return (chunk.len, produced) }; fail e },
+        }
+    }
+    if chunk.len > 0 {
+        compact_feed(mut d)
+        let at: u64 = d.feed.len(); d.feed.reserve(chunk.len); d.feed.copy_from_slice(at, chunk, 0, chunk.len)
+    }
+    let res: Result<u64, Error> = try { let (_, m) = pump_src(mut d, b"", false, false, budget, mut out)?; .Ok(m) } catch { e => .Err(e) }
+    compact_feed(mut d)
+    match res { .Ok(produced) => (chunk.len, produced), .Err(e) => fail e }
+}
+
+priv fn settle(mut d: Decoder, mut out: Vec<u8>, budget: u64) -> (bool, u64) fails { Error } {
+    if drain_error(mut d, budget, mut out)? is .Some(drained) { return (false, drained) }
+    let (idle, produced) = pump_src(mut d, b"", false, true, budget, mut out)?
+    compact_feed(mut d)
+    if !idle { return (false, produced) }
+    if d.phase is .Magic && d.have == 0 && d.bits.count == 0 && d.seen_any { return (true, produced) }
+    d.pending_err = .Some(Error.Truncated)
+    if produced > 0 { return (false, produced) }
+    fail Error.Truncated
+}
+
+/// Emits up to `max_step` bytes (`0` means every byte) of the tail at end of input, resuming
+/// across calls, and records `is_finished` once the stream ended cleanly. Unlike `finish`, the
+/// cap is the caller's step, so any remaining staged bytes are decoded and drained under that
+/// same step instead of being expanded past it.
+pub fn Decoder.finish_bounded(mut d: Decoder, max_step: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    if d.finished { return 0 }
+    let budget: u64 = if max_step == 0 { std.u64.MAX } else { max_step }
+    let (complete, made) = settle(mut d, mut out, budget)?
+    if complete { d.finished = true }
+    made
+}
+
+/// Completes the stream: decodes what the staged feed still holds, emits everything staged, then
+/// refuses unless the stream ended cleanly. Returns the total decoded byte count.
+pub fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>) -> u64 fails { Error } {
+    while true {
+        let (complete, _made) = settle(mut d, mut out, std.u64.MAX)?
+        if complete { break }
+    }
+    d.finished = true
+    d.total
+}
+
+/// RFC 1952 §2.3.1 `XFL` header byte for effective DEFLATE compression `level` (`0..=9`; values
+/// above `9` clamp to `9`): `2` for maximum compression (`9`), `4` for fastest compression (`1`),
+/// and `0` otherwise (`0` stored or `2..=8`).
+priv fn header_xfl(level: u8) -> u8 {
+    if level >= 9u8 {
+        0x02u8
+    } else if level == 1u8 {
+        0x04u8
+    } else {
+        0x00u8
+    }
+}
+
+/// Appends one RFC 1952 member for `input` onto `out` at compression `level` using reusable
+/// `scratch` buffers and returns the bytes appended, preserving any existing prefix: a canonical
+/// 10-byte header (`MTIME=0`, RFC 1952 `XFL` = `4` at level `1`, `2` at level `>= 9`, `0`
+/// otherwise, `OS=3`), an RFC 1951 DEFLATE body from
+/// `std.compress.deflate.deflate_level_with_scratch_into`, and the 8-byte `(CRC32, ISIZE)`
+/// trailer. Let `n = input.len()`. Warm calls perform zero heap allocations once `scratch` fits
+/// and `out` has enough capacity beyond its existing prefix for both the initial reserve hint and
+/// the complete emitted member (10-byte header, DEFLATE body, and 8-byte `(CRC32, ISIZE)`
+/// trailer). The reserve hint is `n + std.compress.deflate.stored_block_count(n) * 5 + 18` at
+/// level `0`; otherwise it is `n + 20` for `n < 4`, `n + 82` for `4..=1_024`, and `n / 2 + 82` for
+/// larger inputs. Emitting the DEFLATE body may also require transient per-block headroom in `out`
+/// while writing each block; see `std.compress.deflate.deflate_level_with_scratch_into` for those
+/// bounds.
+/// Output is byte-identical to [[compress_level_into]] across all levels and input sizes.
+/// Levels `0..=9` match `std.compress.deflate` (`0` emits stored blocks of at most 65,535 bytes;
+/// `6` is the default); values above `9` clamp to `9`. Every stream decodes with gzip, zlib, and
+/// this module.
+pub fn compress_level_with_scratch_into(input: [u8], level: u8, mut scratch: std.compress.deflate.CompressScratch, mut out: Vec<u8>) -> u64 {
+    let base: u64 = out.len()
+    let n: u64 = input.len()
+    let cap: u64 = if level == 0u8 {
+        n + std.compress.deflate.stored_block_count(n) * 5u64 + 18u64
+    } else if n < 4u64 {
+        n + 20u64
+    } else if n <= 1_024u64 {
+        n + 82u64
+    } else {
+        n / 2u64 + 82u64
+    }
+    out.reserve_u8(cap)
+    let head: [u8; 10] = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, header_xfl(level), 0x03u8]
+    out.push_bytes(head)
+    let _ = std.compress.deflate.deflate_level_with_scratch_into(input, level, mut scratch, mut out)
+    let crc: u32 = std.hash.crc32_from(0u32, input)
+    let isize: u32 = (n & 0xffff_ffffu64).to_u32()
+    let trailer: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut trailer, 0u64, crc)
+    std.bytes.store_u32_le_slice(mut trailer, 4u64, isize)
+    out.push_bytes(trailer)
+    out.len() - base
+}
+
+/// Appends one RFC 1952 member for `input` onto `out` at the default level (`6`) using reusable
+/// `scratch` buffers and returns the bytes appended. Warm zero-allocation requirements match
+/// [[compress_level_with_scratch_into]] (at `level = 6`). Output is byte-identical to
+/// [[compress_into]].
+pub fn compress_with_scratch_into(input: [u8], mut scratch: std.compress.deflate.CompressScratch, mut out: Vec<u8>) -> u64 {
+    compress_level_with_scratch_into(input, 6u8, mut scratch, mut out)
+}
+
+/// Appends one RFC 1952 member for `input` onto `out` at compression `level` and returns the
+/// bytes appended: a canonical 10-byte header (`MTIME=0`, RFC 1952 `XFL` = `4` at level `1`, `2`
+/// at level `>= 9`, `0` otherwise, `OS=3`), an RFC 1951 DEFLATE body from `std.compress.deflate`,
+/// and the 8-byte `(CRC32, ISIZE)` trailer. Delegates to [[compress_level_with_scratch_into]] with
+/// a fresh `std.compress.deflate.CompressScratch`. Levels `0..=9` match `std.compress.deflate`
+/// (`0` emits stored blocks of at most 65,535 bytes; `6` is the default); values above `9` clamp
+/// to `9`. Every stream decodes with gzip, zlib, and this module.
+pub fn compress_level_into(input: [u8], level: u8, mut out: Vec<u8>) -> u64 {
+    let scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    compress_level_with_scratch_into(input, level, mut scratch, mut out)
+}
+
+/// Appends one RFC 1952 member for `input` onto `out` at the default level (`6`) and returns the
+/// bytes appended.
+pub fn compress_into(input: [u8], mut out: Vec<u8>) -> u64 {
+    compress_level_into(input, 6u8, mut out)
+}
+
+/// Encodes `input` as one RFC 1952 member at compression `level` (`0..=9`; higher values clamp to
+/// `9`).
+pub fn compress_level(input: [u8], level: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = compress_level_into(input, level, mut out)
+    out
+}
+
+/// Encodes `input` as one RFC 1952 member at the default level (`6`): a canonical 10-byte header,
+/// an RFC 1951 DEFLATE body from `std.compress.deflate` (LZ77 plus fixed/dynamic Huffman, stored
+/// fallback), and the 8-byte `(CRC32, ISIZE)` trailer. Every stream decodes with gzip, zlib, and
+/// this module.
+pub fn compress(input: [u8]) -> Vec<u8> {
+    compress_level(input, 6u8)
+}
+
+/// A bounded reader over a borrowed descriptor: each next call fills the caller's buffer with at
+/// most max_step decoded bytes (64 KiB is a sensible step), reading compressed input only as the
+/// decoder needs it. Returns .None once the stream is complete; the descriptor stays the caller's.
+pub struct Reader {
+    priv dec: Decoder
+    priv fd: std.os.BorrowedFd
+    priv buf: std.bytes.Bytes
+    priv have: u64
+    priv at: u64
+    priv eof: bool
+    priv done: bool
+}
+
+pub fn Reader.open(move fd: std.os.BorrowedFd) -> Reader {
+    Reader.with_options(move fd, Options {})
+}
+
+pub fn Reader.with_options(move fd: std.os.BorrowedFd, opts: Options) -> Reader {
+    Reader {
+        dec: Decoder.with_options(opts),
+        fd: fd,
+        buf: std.bytes.Bytes.zeroed(READ_CHUNK),
+        have: 0,
+        at: 0,
+        eof: false,
+        done: false,
+    }
+}
+
+/// Appends up to max_step decoded bytes to out (`0` means a whole 64 KiB step) and returns how
+/// many, or .None at the end of the stream.
+pub fn Reader.next(mut r: Reader, mut out: Vec<u8>, max_step: u64) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno, Error } {
+    if r.done { return .None }
+    let budget: u64 = if max_step == 0 { READ_CHUNK } else { max_step }
+    while true {
+        // Drain whatever the decoder already staged before reading another chunk: a small step
+        // leaves decoded-but-unhanded input in the feed, and reading on top of it would grow the
+        // feed without bound on a high-ratio stream.
+        let (_, drained) = r.dec.push_bounded(r.buf.view_of()[0..0], budget, mut out)?
+        if drained > 0 { return .Some(drained) }
+        if r.at < r.have {
+            let chunk: [u8] = r.buf.view_of()[r.at..r.have]
+            r.at = r.have
+            let (_, made) = r.dec.push_bounded(chunk, budget, mut out)?
+            if made > 0 { return .Some(made) }
+            continue
+        }
+        if r.eof {
+            let fin: u64 = r.dec.finish_bounded(budget, mut out)?
+            if fin > 0 { return .Some(fin) }
+            r.done = true
+            return .None
+        }
+        let win: [u8] = r.buf.slice_mut(0, READ_CHUNK)
+        let got: u64 = r.fd.read(mut win)?
+        if got == 0 {
+            r.eof = true
+            r.have = 0
+            r.at = 0
+        } else {
+            r.have = got
+            r.at = 0
+        }
+    }
+    fail Error.Corrupt
+}
+
+pub fn Reader.bytes_out(r: Reader) -> u64 { r.dec.bytes_out() }
+
+/// Streams a gzip descriptor into sink in 64 KiB chunks under a hard lifetime cap (`max_out`,
+/// `std.u64.MAX` for none), never holding the output: `sink` returns false to stop early. Returns
+/// the number of bytes handed over.
+pub fn decompress_fd(move fd: std.os.BorrowedFd, max_out: u64, sink: |[u8]| -> bool) -> u64 needs { std.os.Libc } fails { std.os.Errno, Error } {
+    let reader: Reader = Reader.with_options(move fd, Options { max_out })
+    let buf: Vec<u8> = Vec.with_capacity_u8(READ_CHUNK)
+    let total: u64 = 0
+    while true {
+        buf.clear()
+        match reader.next(mut buf, READ_CHUNK)? {
+            .Some(n) => {
+                total += n
+                if !sink(buf.view_of()) { break }
+            },
+            .None => break,
+        }
+    }
+    total
+}

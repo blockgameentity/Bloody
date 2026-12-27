@@ -1,0 +1,577 @@
+/// Generic type-argument span tracking and widening finalization for `find --replace`.
+namespace blood.find;
+
+@derive(Copy)
+priv struct GenericArgSpan {
+    priv head_lo: u64
+    priv lt_lo: u64
+    priv gt_lo: u64
+    priv gt_hi: u64
+    priv fol_lo: u64
+    priv is_gt: bool
+    priv fol_nl_lparen: bool
+}
+
+priv fn collect_generic_spans_in_str(src: str, base: u64, is_hole: bool, depth: u32, mut out: Vec<GenericArgSpan>) -> bool {
+    if depth > 32u32 { return false }
+    if !src.contains("<") || !src.contains(">") { return true }
+    let toks: Vec<blood.LexToken> = try {
+        parse_guard_tokens(src, is_hole)?
+    } catch { blood.Rejected { .. } => return false }
+    let n = toks.len()
+    let c = blood.ParseCursor { tokens: toks, pos: 0u64, quote_depth: 0u32, pattern: false }
+    for ti in 0..n {
+        let kind = c.tokens[ti].kind
+        if kind is blood.Tok.Quoted {
+            let qt = c.tokens[ti].text.clone()
+            if qt.len >= 4u64 && qt.byte(0u64) == '"' && qt.contains(r"${") && qt.contains("<") && qt.contains(">") {
+                let qbase = base + c.tokens[ti].span.lo.to_u64()
+                let frame = try { blood.string_frame(qt, 0u64)? } catch {
+                    blood.Rejected { .. } => return false
+                }
+                for piece in frame.pieces {
+                    if piece is blood.StringPiece.Expr { lo, hi } {
+                        let .Some(hsrc) = slice_span(qt, lo, hi) else { return false }
+                        if !collect_generic_spans_in_str(hsrc, qbase + lo, true, depth + 1u32, mut out) {
+                            return false
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if ti == 0u64 || !(kind is blood.Tok.Punct { p: blood.Punct.Lt }) { continue }
+        if !is_generic_head(c.tokens, ti) { continue }
+        let hi_idx = generic_head_idx(c.tokens, ti)
+        c.pos = ti
+        if blood.expr_type_args_follow(c) {
+            if expr_type_args_end_idx(c.tokens, ti) is .Some(end_ti) {
+                let fol_ti = end_ti + 1u64
+                while fol_ti < n && (c.tokens[fol_ti].kind is blood.Tok.Doc) { fol_ti = fol_ti + 1u64 }
+                let fol_lo = base + (if fol_ti < n { c.tokens[fol_ti].span.lo.to_u64() } else { src.len })
+                let is_gt = c.tokens[end_ti].kind is blood.Tok.Punct { p: blood.Punct.Gt }
+                let word_primary = is_word_primary_generic(c.tokens, hi_idx)
+                let fol_nl_lparen = word_primary && fol_ti < n && c.tokens[fol_ti].newline
+                    && (c.tokens[fol_ti].kind is blood.Tok.Punct { p: blood.Punct.LParen })
+                out.push(GenericArgSpan {
+                    head_lo: base + c.tokens[hi_idx].span.lo.to_u64(),
+                    lt_lo: base + c.tokens[ti].span.lo.to_u64(),
+                    gt_lo: base + c.tokens[end_ti].span.lo.to_u64(),
+                    gt_hi: base + c.tokens[end_ti].span.hi.to_u64(),
+                    fol_lo,
+                    is_gt,
+                    fol_nl_lparen,
+                })
+            }
+        }
+    }
+    true
+}
+
+/// Collect every `< ... >` token span in `src` (recursing into interpolated string `${...}` holes
+/// with absolute byte offsets) where `blood.expr_type_args_follow` holds at a valid generic head
+/// (`is_generic_head`). Returns `Option.None` if `src` or any interpolation hole fails to lex.
+priv fn generic_type_arg_spans(src: str) -> Option<Vec<GenericArgSpan>> {
+    if !src.contains("<") || !src.contains(">") { return Option.Some([]) }
+    let out: Vec<GenericArgSpan> = []
+    if collect_generic_spans_in_str(src, 0u64, false, 0u32, mut out) { Option.Some(out) } else { Option.None }
+}
+
+priv fn generic_span_counts(src: str) -> (u64, u64) {
+    match generic_type_arg_spans(src) {
+        .Some(spans) => {
+            let nl: u64 = 0u64
+            for s in spans { if s.fol_nl_lparen { nl = nl + 1u64 } }
+            (spans.len(), nl)
+        }
+        .None => (0u64, 0u64)
+    }
+}
+
+priv fn generic_span_count(src: str) -> u64 {
+    generic_span_counts(src).0
+}
+
+priv fn captured_generic_counts(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: Template) -> (u64, u64) {
+    let total: u64 = 0u64
+    let nl_total: u64 = 0u64
+    for s in tpl.slots {
+        let .Hole { name, .. } = s.fill else { continue }
+        for c in hit.caps {
+            if c.name != name { continue }
+            for ei in c.exprs {
+                if span_of(spans, ei, ei) is .Some((clo, chi)) {
+                    if slice_span(body, clo, chi) is .Some(seg) {
+                        let (gc, nc) = generic_span_counts(seg)
+                        total = total + gc
+                        nl_total = nl_total + nc
+                    }
+                }
+            }
+            break
+        }
+    }
+    (total, nl_total)
+}
+
+@derive(Copy)
+priv struct EditMeta { priv single: bool, priv no_struct: bool, priv allowed_generics: u64, priv allowed_nl_calls: u64 }
+
+priv struct PlannedEdit { priv edit: Edit, priv single: bool, priv orig_count: u32 = 1u32, priv allowed_generics: u64 = 0u64, priv allowed_nl_calls: u64 = 0u64, priv no_struct: bool = false }
+
+priv struct DefRewriteCtx { priv id: blood_core.DefId, priv body: str, priv spans: Vec<blood.ingest.ExprSpan>, priv row: Option<u64> }
+
+priv fn edit_in_range(e: Edit, lo: u64, hi: u64, inc_lo_zero: bool, inc_hi_zero: bool) -> bool {
+    if e.lo != e.hi { return e.lo >= lo && e.hi <= hi }
+    if e.lo < lo || e.lo > hi { return false }
+    if lo == hi { return inc_lo_zero && inc_hi_zero }
+    if e.lo == lo { return inc_lo_zero }
+    if e.lo == hi { return inc_hi_zero }
+    true
+}
+
+priv fn apply_edits_range_opts(
+    body: str,
+    lo: u64,
+    hi: u64,
+    edits: Vec<PlannedEdit>,
+    inc_lo_zero: bool,
+    inc_hi_zero: bool,
+    skip_idx: Option<u64>,
+    keep_idx: Option<u64>,
+) -> Option<(str, Vec<u64>, Vec<u64>)> {
+    let out = ""
+    let new_los: Vec<u64> = []
+    let new_his: Vec<u64> = []
+    let pos = lo
+    let ei: u64 = 0u64
+    for pe in edits {
+        let e = pe.edit
+        let skipped = skip_idx is .Some(si) && ei == si
+        let kept = keep_idx is .Some(ki) && ei == ki && e.lo >= lo && e.hi <= hi
+        if skipped || !(kept || edit_in_range(e, lo, hi, inc_lo_zero, inc_hi_zero)) {
+            new_los.push(0u64)
+            new_his.push(0u64)
+            ei = ei + 1u64
+            continue
+        }
+        if e.lo > e.hi || e.lo < pos { return Option.None }
+        if e.lo > pos {
+            if !std.text.is_char_boundary(body, pos) || !std.text.is_char_boundary(body, e.lo) { return Option.None }
+            out.push(body[pos..e.lo])
+        }
+        let nlo = out.len
+        out.push(e.after)
+        new_los.push(nlo)
+        new_his.push(out.len)
+        pos = e.hi
+        ei = ei + 1u64
+    }
+    if hi > pos {
+        if !std.text.is_char_boundary(body, pos) || !std.text.is_char_boundary(body, hi) { return Option.None }
+        out.push(body[pos..hi])
+    }
+    Option.Some((out, new_los, new_his))
+}
+
+priv fn apply_edits_range(body: str, lo: u64, hi: u64, edits: Vec<PlannedEdit>) -> Option<(str, Vec<u64>, Vec<u64>)> {
+    apply_edits_range_opts(body, lo, hi, edits, true, true, Option.None, Option.None)
+}
+
+priv fn first_edit_ending_after(new_his: Vec<u64>, pos: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = new_his.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if new_his[mid] <= pos { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn edit_containing(pos: u64, new_los: Vec<u64>, new_his: Vec<u64>, mono: bool) -> Option<u64> {
+    if !mono {
+        return for i in 0..new_los.len() { if new_los[i] <= pos && pos < new_his[i] { break Option.Some(i) } } else { Option.None }
+    }
+    let i = first_edit_ending_after(new_his, pos)
+    if i < new_los.len() && new_los[i] <= pos { Option.Some(i) } else { Option.None }
+}
+
+priv fn orig_offset_of(new_pos: u64, edits: Vec<PlannedEdit>, new_los: Vec<u64>, new_his: Vec<u64>, body_len: u64, mono: bool) -> Option<u64> {
+    if mono {
+        let i = first_edit_ending_after(new_his, new_pos)
+        if i < edits.len() && new_pos >= new_los[i] { return Option.None }
+        let orig_cur = if i == 0u64 { 0u64 } else { edits[i - 1u64].edit.hi }
+        let new_cur = if i == 0u64 { 0u64 } else { new_his[i - 1u64] }
+        let off = orig_cur + (new_pos - new_cur)
+        return if i < edits.len() || off <= body_len { Option.Some(off) } else { Option.None }
+    }
+    let orig_cur: u64 = 0u64; let new_cur: u64 = 0u64
+    for i in 0..edits.len() {
+        if new_pos < new_los[i] { return Option.Some(orig_cur + (new_pos - new_cur)) }
+        if new_pos < new_his[i] { return Option.None }
+        orig_cur = edits[i].edit.hi; new_cur = new_his[i]
+    }
+    let off = orig_cur + (new_pos - new_cur)
+    if off <= body_len { Option.Some(off) } else { Option.None }
+}
+
+priv fn count_unchanged_orig_generics(os: Vec<GenericArgSpan>, cur: Vec<PlannedEdit>, wlo: u64, whi: u64) -> (u64, u64) {
+    let cnt: u64 = 0u64
+    let nl_cnt: u64 = 0u64
+    for s in os {
+        if s.head_lo < wlo || s.gt_hi > whi { continue }
+        let overlaps = for pe in cur {
+            if pe.edit.lo < s.gt_hi && s.head_lo < pe.edit.hi { break true }
+        } else { false }
+        if !overlaps {
+            cnt = cnt + 1u64
+            if s.fol_nl_lparen && s.fol_lo < whi {
+                let fol_in_edit = for pe in cur {
+                    if pe.edit.lo <= s.fol_lo && s.fol_lo < pe.edit.hi { break true }
+                } else { false }
+                if !fol_in_edit { nl_cnt = nl_cnt + 1u64 }
+            }
+        }
+    }
+    (cnt, nl_cnt)
+}
+
+priv fn splice_widened_edit(
+    move cur: Vec<PlannedEdit>,
+    ref_idx: u64,
+    wlo: u64,
+    whi: u64,
+    move w_before: str,
+    move w_after: str,
+    is_single: bool,
+    extra_allowed: u64,
+    extra_nl_calls: u64,
+) -> Vec<PlannedEdit> {
+    let ri = if ref_idx < cur.len() { ref_idx } else { 0u64 }
+    let ref_rule = cur[ri].edit.rule
+    let ref_id = cur[ri].edit.id
+    let ref_sym = cur[ri].edit.symbol.clone()
+    let ref_path = cur[ri].edit.path.clone()
+    let ref_expr = cur[ri].edit.expr
+    let merged_count: u32 = 0u32
+    let merged_allowed: u64 = extra_allowed
+    let merged_nl_calls: u64 = extra_nl_calls
+    let before_list: Vec<PlannedEdit> = []
+    let after_list: Vec<PlannedEdit> = []
+    let ei: u64 = 0u64
+    for pe in move cur {
+        if ei == ri || (pe.edit.hi > wlo && pe.edit.lo < whi) {
+            merged_count = merged_count + pe.orig_count
+            merged_allowed = merged_allowed + pe.allowed_generics
+            merged_nl_calls = merged_nl_calls + pe.allowed_nl_calls
+        } else if pe.edit.hi <= wlo {
+            before_list.push(pe)
+        } else {
+            after_list.push(pe)
+        }
+        ei = ei + 1u64
+    }
+    before_list.push(PlannedEdit {
+        edit: Edit { rule: ref_rule, id: ref_id, symbol: ref_sym, path: ref_path, lo: wlo, hi: whi, before: w_before, after: w_after, expr: ref_expr },
+        single: is_single,
+        orig_count: merged_count,
+        allowed_generics: merged_allowed,
+        allowed_nl_calls: merged_nl_calls,
+        no_struct: false,
+    })
+    before_list.append_move(move after_list)
+    before_list
+}
+
+@derive(Eq, std.Hash, Copy)
+priv struct GenericPairKey { priv lt: u64, priv gt: u64 }
+
+priv fn build_orig_pair_nl(orig_spans_opt: Option<Vec<GenericArgSpan>>) -> Map<GenericPairKey, bool> {
+    let .Some(os) = orig_spans_opt else { return Map.new() }
+    let m = Map.with_capacity<GenericPairKey, bool>(os.len())
+    for s in os {
+        let k = GenericPairKey { lt: s.lt_lo, gt: s.gt_lo }
+        if !m.contains(k) { m.insert(k, s.fol_nl_lparen) }
+    }
+    m
+}
+
+priv fn tally_same_edit_generics(spans: Vec<GenericArgSpan>, n_edits: u64, new_los: Vec<u64>, new_his: Vec<u64>, mono: bool) -> (Vec<u64>, Vec<u64>) {
+    let cnt = Vec.filled<u64>(n_edits, 0u64)
+    let nl = Vec.filled<u64>(n_edits, 0u64)
+    for s in spans {
+        let ha = edit_containing(s.head_lo, new_los, new_his, mono) ?? continue
+        if edit_containing(s.lt_lo, new_los, new_his, mono) is .Some(la) && la == ha
+            && edit_containing(s.gt_lo, new_los, new_his, mono) is .Some(ga) && ga == ha {
+            cnt[ha] += 1u64
+            if s.fol_nl_lparen && edit_containing(s.fol_lo, new_los, new_his, mono) is .Some(fa) && fa == ha { nl[ha] += 1u64 }
+        }
+    }
+    (cnt, nl)
+}
+
+priv fn can_wrap_planned_edit(pe: PlannedEdit) -> bool {
+    pe.single
+        && !(first_non_ws_byte(pe.edit.after) == '(' && wrapped(pe.edit.after))
+        && !(pe.no_struct && paren_wrap_changes_ctor_mode(pe.edit.after))
+}
+
+priv fn pick_edit_anchor(
+    cur: Vec<PlannedEdit>,
+    new_los: Vec<u64>,
+    new_his: Vec<u64>,
+    cs: GenericArgSpan,
+    fol_ed: Option<u64>,
+    lt_ed: Option<u64>,
+    gt_ed: Option<u64>,
+    head_ed: Option<u64>,
+) -> Option<u64> {
+    match fol_ed {
+        .Some(fi) => Option.Some(fi)
+        .None => match lt_ed {
+            .Some(li) => Option.Some(li)
+            .None => match gt_ed {
+                .Some(gi) => Option.Some(gi)
+                .None => match head_ed {
+                    .Some(hi_ed) => Option.Some(hi_ed)
+                    .None => for ei in 0..cur.len() {
+                        if new_los[ei] < cs.gt_hi && new_his[ei] > cs.head_lo { break Option.Some(ei) }
+                    } else { Option.None }
+                }
+            }
+        }
+    }
+}
+
+priv fn crosses_widen_bounds(cur: Vec<PlannedEdit>, ref_idx: u64, wlo: u64, whi: u64, alo: u64, ahi: u64) -> bool {
+    let ei: u64 = 0u64
+    for pe in cur {
+        let e = pe.edit
+        if alo == ahi && ei != ref_idx && e.lo == e.hi && e.lo == alo { return true }
+        if (e.lo < wlo && e.hi > wlo) || (e.lo < whi && e.hi > whi)
+            || (e.lo < alo && e.hi > alo) || (e.lo < ahi && e.hi > ahi) { return true }
+        ei = ei + 1u64
+    }
+    false
+}
+
+priv fn slice_composed_mid(
+    body: str,
+    lo: u64,
+    hi: u64,
+    cur: Vec<PlannedEdit>,
+    inc_lo_zero: bool,
+    inc_hi_zero: bool,
+    skip_idx: Option<u64>,
+) -> Option<str> {
+    match apply_edits_range_opts(body, lo, hi, cur, inc_lo_zero, inc_hi_zero, skip_idx, Option.None) {
+        .Some((text, _, _)) => Option.Some(text)
+        .None => Option.None
+    }
+}
+
+/// Compose a non-enclosing widen `[wlo, whi)` with existing edits `cur` around its anchor.
+/// Precondition: `w_after` was composed with both zero-length endpoints excluded
+/// (`inc_lo_zero = false, inc_hi_zero = false`), keeping `ref_idx` only when `wlo <= alo && whi >= ahi`
+/// (enclosing). Zero-length edits on either boundary are included in `mid` symmetrically so they
+/// stay outside `parenthesize(w_inner)` and `splice_widened_edit` absorbs them exactly once.
+priv fn compose_gt_merged(
+    cur: Vec<PlannedEdit>,
+    ref_idx: u64,
+    wlo: u64,
+    whi: u64,
+    body: str,
+    move w_after: str,
+) -> Option<(u64, u64, bool, str)> {
+    let alo = cur[ref_idx].edit.lo
+    let ahi = cur[ref_idx].edit.hi
+    if wlo <= alo && whi >= ahi {
+        return Option.Some((wlo, whi, true, w_after))
+    }
+    if whi <= alo {
+        let mid_inc_lo = whi > wlo && whi < ahi
+        let mid_inc_hi = alo > wlo && alo < ahi
+        if slice_composed_mid(body, whi, alo, cur, mid_inc_lo, mid_inc_hi, Option.Some(ref_idx)) is .Some(mid) {
+            return Option.Some((wlo, ahi, false, "${w_after}${mid}${cur[ref_idx].edit.after}"))
+        }
+        return Option.None
+    }
+    if wlo >= ahi {
+        let mid_inc_lo = ahi > alo && ahi < whi
+        let mid_inc_hi = wlo > alo && wlo < whi
+        if slice_composed_mid(body, ahi, wlo, cur, mid_inc_lo, mid_inc_hi, Option.Some(ref_idx)) is .Some(mid) {
+            return Option.Some((alo, whi, false, "${cur[ref_idx].edit.after}${mid}${w_after}"))
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+priv fn drop_all_planned(move cur: Vec<PlannedEdit>, mut unmapped: u32) -> Vec<PlannedEdit> {
+    for pe in move cur { unmapped = unmapped + pe.orig_count }
+    []
+}
+
+/// Verify and repair newly exposed `< ... >` generic-argument captures (including inside string
+/// interpolation `${...}` holes) and conservatively guard newline-separated `(` after `Applied`
+/// (now that `expr_word_primary` checks `!peek_newline(c)`) across the composed text of one
+/// definition after `kept_matches` and `disjoint_rules` have settled original spans.
+/// Tracks `head_lo` alongside `<`, `>`, and the following token, rejects same-edit generic pairs
+/// that exceed an edit's `allowed_generics` or `allowed_nl_calls`, guards `no_struct` wraps/widenings against
+/// constructor-mode flips, and uses `parenthesize` so trailing `//` comments cannot swallow `)`.
+/// Returns `edits` immediately when `ctx.body` and every edit `after` string contain neither `<`
+/// nor `>`. Otherwise fails closed (dropping remaining edits and counting `orig_count` in
+/// `unmapped`) whenever an offending edit cannot be identified, `apply_edits_range` fails, lexing
+/// fails without an original baseline, or the iteration budget is exhausted.
+priv fn finalize_def_generic_edits(
+    scope: Scope,
+    ctx: DefRewriteCtx,
+    move edits: Vec<PlannedEdit>,
+    mut unmapped: u32,
+) -> Vec<PlannedEdit> {
+    if edits.len() == 0u64 { return edits }
+    let has_angle = ctx.body.contains("<") || ctx.body.contains(">") || (for pe in edits {
+        if pe.edit.after.contains("<") || pe.edit.after.contains(">") { break true }
+    } else { false })
+    if !has_angle { return edits }
+    let eol = def_eol(scope, ctx.row)
+    let cur = edits
+    let orig_spans_opt = generic_type_arg_spans(ctx.body)
+    let orig_pair_nl = build_orig_pair_nl(orig_spans_opt)
+    let def_slots: Vec<OuterSlot> = []
+    let def_slots_built = false
+    let def_gt = DefGtIndex {}
+    let limit = cur.len() * 4u64 + 8u64
+    let step: u64 = 0u64
+    let verified = false
+    while step < limit && cur.len() > 0u64 {
+        step = step + 1u64
+        let .Some((composed, new_los, new_his)) = apply_edits_range(ctx.body, 0u64, ctx.body.len, cur) else { break }
+        if !composed.contains("<") || !composed.contains(">") { verified = true; break }
+        let .Some(comp_spans) = generic_type_arg_spans(composed) else {
+            if orig_spans_opt is .Some(_) { unmapped = unmapped + (cur.pop() ?? break).orig_count; continue }
+            break
+        }
+        let mono = for pe in cur { if pe.edit.hi > ctx.body.len { break false } } else { true }
+        let (same_cnts, same_nls) = tally_same_edit_generics(comp_spans, cur.len(), new_los, new_his, mono)
+        let bad_opt: Option<(u64, bool, Option<u64>, Option<u64>, Option<u64>, Option<u64>)> = for si in 0..comp_spans.len() {
+            let cs = comp_spans[si]
+            let head_ed = edit_containing(cs.head_lo, new_los, new_his, mono)
+            let lt_ed = edit_containing(cs.lt_lo, new_los, new_his, mono)
+            let gt_ed = edit_containing(cs.gt_lo, new_los, new_his, mono)
+            let fol_ed = edit_containing(cs.fol_lo, new_los, new_his, mono)
+            if head_ed is .Some(ha) && lt_ed is .Some(a) && gt_ed is .Some(b) && ha == a && a == b {
+                if same_cnts[a] > cur[a].allowed_generics { break Option.Some((si, false, head_ed, lt_ed, gt_ed, fol_ed)) }
+                let same_fol = fol_ed is .Some(fa) && fa == a
+                if cs.fol_nl_lparen && (!same_fol || same_nls[a] > cur[a].allowed_nl_calls) { break Option.Some((si, true, head_ed, lt_ed, gt_ed, fol_ed)) }
+                continue
+            }
+            if orig_offset_of(cs.lt_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(olt)
+                && orig_offset_of(cs.gt_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(ogt) {
+                if orig_pair_nl.get_cloned(GenericPairKey { lt: olt, gt: ogt }) is .Some(orig_nl) {
+                    if !(cs.fol_nl_lparen && !orig_nl) { continue }
+                    break Option.Some((si, true, head_ed, lt_ed, gt_ed, fol_ed))
+                }
+            }
+            break Option.Some((si, false, head_ed, lt_ed, gt_ed, fol_ed))
+        } else { Option.None }
+        let .Some((bi, is_new_nl_call, head_ed, lt_ed, gt_ed, fol_ed)) = bad_opt else { verified = true; break }
+        let cs = comp_spans[bi]
+        let same_lt_gt = match (lt_ed, gt_ed) { (.Some(li), .Some(gi)) => li == gi, _ => false }
+        let repaired = false
+        if is_new_nl_call {
+            if head_ed is .Some(ei) && same_lt_gt && (lt_ed is .Some(li) && li == ei)
+                && !(fol_ed is .Some(fa) && fa == ei) && can_wrap_planned_edit(cur[ei]) {
+                cur[ei].edit.after = parenthesize(cur[ei].edit.after, eol)
+                repaired = true
+            } else if head_ed is .None && lt_ed is .None && gt_ed is .None && fol_ed is .Some(fi)
+                && orig_offset_of(cs.head_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(oh)
+                && orig_offset_of(cs.gt_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(oglo) {
+                let oghi = oglo + (cs.gt_hi - cs.gt_lo)
+                let felo = cur[fi].edit.lo
+                let fehi = cur[fi].edit.hi
+                // Refuse any other edit inside the widened prefix or crossing its boundaries,
+                // including a zero-length edit at `felo` that `splice_widened_edit` would absorb.
+                let inner_overlap = for ei in 0..cur.len() {
+                    if ei != fi && cur[ei].edit.hi > oh && cur[ei].edit.lo < fehi { break true }
+                } else { false }
+                let overlap = oh >= oghi || oghi > felo || inner_overlap
+                    || crosses_widen_bounds(cur, fi, oh, fehi, felo, felo)
+                if !overlap && slice_span(ctx.body, oh, fehi) is .Some(w_before)
+                    && slice_span(ctx.body, oh, oghi) is .Some(app_text)
+                    && slice_span(ctx.body, oghi, felo) is .Some(gap) {
+                    let w_after = "${parenthesize(app_text, eol)}$gap${cur[fi].edit.after}"
+                    let (extra, extra_nl) = match orig_spans_opt {
+                        .Some(os) => count_unchanged_orig_generics(os, cur, oh, fehi)
+                        .None => (0u64, 0u64)
+                    }
+                    cur = splice_widened_edit(move cur, fi, oh, fehi, move w_before, move w_after, false, extra, extra_nl)
+                    repaired = true
+                }
+            }
+        } else if lt_ed is .Some(ei) && !same_lt_gt && can_wrap_planned_edit(cur[ei]) {
+            cur[ei].edit.after = parenthesize(cur[ei].edit.after, eol)
+            repaired = true
+        } else if gt_ed is .Some(ei) && !same_lt_gt && can_wrap_planned_edit(cur[ei]) {
+            cur[ei].edit.after = parenthesize(cur[ei].edit.after, eol)
+            repaired = true
+        } else if head_ed is .Some(ei) && !(lt_ed is .Some(li) && li == ei) && can_wrap_planned_edit(cur[ei]) {
+            cur[ei].edit.after = parenthesize(cur[ei].edit.after, eol)
+            repaired = true
+        } else if cs.is_gt && ctx.row is .Some(row) {
+            if orig_offset_of(cs.lt_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(olt) {
+                if orig_offset_of(cs.gt_lo, cur, new_los, new_his, ctx.body.len, mono) is .Some(ogt) {
+                    if find_gt_widen_span_cached(scope.defs[row].def, ctx.spans, ctx.body, olt, ogt, mut def_gt) is .Some((wlo, whi, w_id)) {
+                        let anchor_opt = pick_edit_anchor(cur, new_los, new_his, cs, fol_ed, lt_ed, gt_ed, head_ed)
+                        if anchor_opt is .Some(ref_idx) {
+                            if ref_idx < cur.len() {
+                                let alo = cur[ref_idx].edit.lo
+                                let ahi = cur[ref_idx].edit.hi
+                                let partial = crosses_widen_bounds(cur, ref_idx, wlo, whi, alo, ahi)
+                                if !partial {
+                                    let enclosing = wlo <= alo && whi >= ahi
+                                    let w_keep: Option<u64> = if enclosing { Option.Some(ref_idx) } else { Option.None }
+                                    if apply_edits_range_opts(ctx.body, wlo, whi, cur, false, false, Option.None, w_keep) is .Some((w_inner, _, _)) {
+                                        if !def_slots_built {
+                                            def_slots = build_outer_ctx(scope.defs[row].def, ctx.spans, scope.defs[row].open.view_of(), ctx.body)
+                                            def_slots_built = true
+                                        }
+                                        let w_no_struct = w_id < def_slots.len() && def_slots[w_id].gates.no_struct
+                                        if !w_no_struct || !paren_wrap_changes_ctor_mode(w_inner) {
+                                            let w_after = parenthesize(w_inner, eol)
+                                            let merged_opt = compose_gt_merged(cur, ref_idx, wlo, whi, ctx.body, move w_after)
+                                            if merged_opt is .Some((mlo, mhi, m_single, m_after)) {
+                                                if slice_span(ctx.body, mlo, mhi) is .Some(m_before) {
+                                                    let (extra, extra_nl) = match orig_spans_opt {
+                                                        .Some(os) => count_unchanged_orig_generics(os, cur, mlo, mhi)
+                                                        .None => (0u64, 0u64)
+                                                    }
+                                                    cur = splice_widened_edit(move cur, ref_idx, mlo, mhi, move m_before, move m_after, m_single, extra, extra_nl)
+                                                    repaired = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !repaired {
+            let drop_i = pick_edit_anchor(cur, new_los, new_his, cs, fol_ed, lt_ed, gt_ed, head_ed)
+            let .Some(di) = drop_i else { break }
+            let next_cur: Vec<PlannedEdit> = []
+            let idx: u64 = 0u64
+            for pe in move cur {
+                if idx == di { unmapped = unmapped + pe.orig_count }
+                else { next_cur.push(pe) }
+                idx = idx + 1u64
+            }
+            cur = next_cur
+        }
+    }
+    if !verified { return drop_all_planned(move cur, mut unmapped) }
+    cur
+}

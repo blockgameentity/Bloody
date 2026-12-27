@@ -1,0 +1,1850 @@
+/// Background PTY worker helpers (single-pane `dm_local_worker` and multiplexed
+/// `bt_mux_worker_main`) and poller watch synchronization for `bterm` (`namespace bterm`).
+namespace bterm
+
+@derive(Copy)
+priv struct DmA11yTracker {
+    paste_open: bool = false,
+    find_open: bool = false,
+    find_total: u64 = 0u64,
+    find_active: u64 = 0u64,
+}
+
+@derive(Copy)
+priv struct DmPendingResize {
+    size: vt.GridSize,
+    pixels: Option<vt.PixelSize>,
+}
+
+@derive(Copy)
+priv struct DmImeSnap {
+    active: bool = false,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct DmCursorIme {
+    cursor: ui.PointerCursor = ui.PointerCursor.Default,
+    ime: DmImeSnap = DmImeSnap {},
+}
+
+@derive(Copy)
+priv struct DmEventBatch {
+    saw_real: bool = false,
+    saw_user_input: bool = false,
+    saw_resize: bool = false,
+}
+
+@derive(Copy)
+priv struct DmWorkerCommit {
+    should_stop: bool = false,
+    got_data: bool = false,
+    read_paused: bool = false,
+    has_more_shared_tx: bool = false,
+    need_wake_ui: bool = false,
+}
+
+priv enum DmThreadedOutcome {
+    Done(u8),
+    Fallback {
+        local: ui.terminal.LocalSession,
+        app: DmApp,
+        kitty_limits: ui.terminal.KittyTransferLimits,
+    },
+}
+
+priv struct DmStepResult {
+    enter_present: bool = false,
+    need_draw: bool = false,
+    was_initial: bool = false,
+    ran_media_sync: bool = false,
+    still_media_pending: bool = false,
+    kind: ui.engine.FrameKind = ui.engine.FrameKind.Idle,
+    step_work_ns: u64 = 0u64,
+    announce: Option<str> = .None,
+    ci: DmCursorIme = DmCursorIme {},
+}
+
+priv struct DmLoopState {
+    ptr_x: f32 = 0.0,
+    ptr_y: f32 = 0.0,
+    raw_ptr_y: f32 = 0.0,
+    has_ptr: bool = false,
+    pane_buttons_down: u8 = 0u8,
+    titlebar_buttons_down: u8 = 0u8,
+    first_frame: bool = true,
+    open: bool = true,
+    exited: bool = false,
+    stream_closed: bool = false,
+    cursor_kind: ui.PointerCursor = ui.PointerCursor.Default,
+    a11y_tracker: DmA11yTracker = DmA11yTracker {},
+    frame_interval_ns: u64 = dm_MIN_FRAME_NS,
+    last_frame_work_ns: u64 = 0u64,
+    last_present_ns: u64 = 0u64,
+    has_presented: bool = false,
+    last_pty_active_ns: u64 = 0u64,
+    has_pty_active: bool = false,
+    last_ui_poll_ns: u64 = 0u64,
+    has_ui_polled: bool = false,
+    last_tick_ns: u64 = 0u64,
+    has_ticked: bool = false,
+    ime_has_state: bool = false,
+    ime_active: bool = false,
+    ime_x: f32 = 0.0,
+    ime_y: f32 = 0.0,
+    ime_w: f32 = 0.0,
+    ime_h: f32 = 0.0,
+    win_w: f32 = 0.0,
+    win_h: f32 = 0.0,
+    pending_show: bool = false,
+}
+
+priv struct DmWorkerInit {
+    local: ui.terminal.LocalSession,
+    poller: std.sys.Poller,
+    kitty_limits: ui.terminal.KittyTransferLimits,
+}
+
+priv struct DmShared {
+    app: DmApp,
+    worker_init: Option<DmWorkerInit>,
+    actions: Vec<ui.terminal.PaneAction>,
+    pending_copy: Option<str>,
+    actions_bytes: u64,
+    has_pending_bell: bool,
+    actions_paused: bool,
+    actions_wake_sent: bool,
+    pending_tx: ui.terminal.TxQueue,
+    pending_resize: Option<DmPendingResize>,
+    outcome: Option<DmPollOutcome>,
+    password_input: bool,
+    has_password_update: bool,
+    wake_posted: bool,
+    shutdown: bool,
+    inline_fallback: bool,
+    has_new_bytes: bool,
+    trace_bytes: u64,
+    trace_reads: u64,
+    trace_feed_ns: u64,
+}
+
+priv fn dm_close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.Log } {
+    try {
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        err => dm_report_io("PTY poller close failed", err),
+    }
+}
+
+priv fn dm_poll_wait(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+    mut reported_err: bool,
+) -> bool needs { std.sys.Poll, std.Log } {
+    try {
+        let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+        true
+    } catch {
+        err => {
+            if !reported_err {
+                reported_err = true
+                dm_report_io("PTY poller wait failed", err)
+            }
+            false
+        }
+    }
+}
+
+priv fn dm_sleep_backoff_ms(ms: u64) needs { std.sys.Clock } {
+    if ms > 0u64 {
+        let max_ms: u64 = (std.i64.MAX / 1_000_000i64).to_u64()
+        let clamped: u64 = if ms > max_ms { max_ms } else { ms }
+        std.sys.Clock.sleep(std.time.millis(clamped.to_i64()))
+    }
+}
+
+priv fn dm_wake_ui(host_handle: u64) -> bool needs { DmHostPostSys } {
+    host_handle != 0u64 && DmHostPostSys.post_event(host_handle, dm_EV_PTY_WAKE.to_u64(), 0u64, 0i64, 0i64) != 0u64
+}
+
+// `want` / `current`: 0 = none, 1 = readable, 2 = readable | writable, 3 = writable (read paused).
+priv fn dm_deregister_pty_watch(mut poller: std.sys.Poller, pty_fd: i32) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.deregister(mut poller, pty_fd)?
+        true
+    } catch {
+        err => err.kind is std.sys.IoKind.NotFound,
+    }
+}
+
+/// Watch state used when `Poll.modify` and its fallback `Poll.deregister` both fail so kernel
+/// registration is uncertain (Darwin drops both filters; Linux preserves the old one). Forces a
+/// deregister-before-register retry even if `want` returns to the pre-failure state.
+priv const dm_WATCH_UNKNOWN: u8 = 4u8
+
+/// Returns `true` if `current` retains a read or write interest that `want` no longer requests.
+/// Watch states: `0` = none, `1` = read, `2` = read+write, `3` = write, `4` = unknown.
+priv fn dm_watch_has_unwanted(current: u8, want: u8) -> bool {
+    if current == dm_WATCH_UNKNOWN {
+        return want != 2u8
+    }
+    let cur_r: bool = current == 1u8 || current == 2u8
+    let cur_w: bool = current == 2u8 || current == 3u8
+    let want_r: bool = want == 1u8 || want == 2u8
+    let want_w: bool = want == 2u8 || want == 3u8
+    (cur_r && !want_r) || (cur_w && !want_w)
+}
+
+/// Returns `true` when a deferred snapshot is waiting to draw outside a DEC 2026 sync hold,
+/// so `PaneState.tick` and animation-deadline poll clamping wait for the next paced frame.
+priv fn dm_should_defer_snapshot_tick(pane: ui.terminal.PaneState) -> bool {
+    (pane.sync_hold_since_ns is .None) && pane.has_pending_snapshot()
+}
+
+priv fn dm_sync_pty_watch_token(
+    mut poller: std.sys.Poller,
+    pty_fd: i32,
+    token: std.sys.Token,
+    want: u8,
+    mut current: u8,
+) -> bool needs { std.sys.Poll } {
+    if pty_fd < 0i32 || want == current {
+        return want == 0u8 || current == want
+    }
+    if current == dm_WATCH_UNKNOWN {
+        if !dm_deregister_pty_watch(mut poller, pty_fd) {
+            return false
+        }
+        current = 0u8
+        if want == 0u8 {
+            return true
+        }
+    }
+    let interest: std.sys.Interest = if want == 2u8 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want == 3u8 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let was_modify: bool = want != 0u8 && current != 0u8
+    let ok: bool = if want == 0u8 {
+        dm_deregister_pty_watch(mut poller, pty_fd)
+    } else {
+        try {
+            if current == 0u8 {
+                std.sys.Poll.register(mut poller, pty_fd, token, interest)?
+            } else {
+                std.sys.Poll.modify(mut poller, pty_fd, token, interest)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if ok {
+        current = want
+        return true
+    }
+    // Darwin `Poll.modify` drops both filters on error while Linux `epoll` keeps the old watch.
+    // Clear to `0` once deregister confirms removal (or `NotFound`); otherwise mark unknown so
+    // the next call retries deregister-then-register even if `want` reverts to the old state.
+    if was_modify {
+        current = if dm_deregister_pty_watch(mut poller, pty_fd) { 0u8 } else { dm_WATCH_UNKNOWN }
+    }
+    false
+}
+
+priv fn dm_sync_pty_watch(
+    mut poller: std.sys.Poller,
+    pty_fd: i32,
+    want: u8,
+    mut current: u8,
+) -> bool needs { std.sys.Poll } {
+    dm_sync_pty_watch_token(mut poller, pty_fd, dm_PTY_POLL_TOKEN, want, mut current)
+}
+
+priv fn dm_split_threaded_actions(
+    mut actions: Vec<ui.terminal.PaneAction>,
+    mut st: DmShared,
+    mut ui_out: Vec<ui.terminal.PaneAction>,
+) -> bool needs { std.Log } {
+    if actions.len() == 0u64 {
+        return false
+    }
+    let need_wake: bool = false
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained {
+        match move act {
+            .SendBytes(bytes) => {
+                if bytes.len() > 0u64 {
+                    if st.pending_tx.enqueue(bytes.view_of()) {
+                        need_wake = true
+                    } else {
+                        dm_report_io("PTY outbound queue full", std.sys.io(std.sys.IoKind.WouldBlock, "pty"))
+                    }
+                }
+            }
+            .ResizePty { size, pixels } => {
+                st.pending_resize = .Some(DmPendingResize { size, pixels })
+                need_wake = true
+            }
+            other => {
+                ui_out.push(move other)
+            }
+        }
+    }
+    need_wake
+}
+
+priv fn dm_kitty_notif_bytes(n: vt.KittyNotification) -> u64 {
+    let total: u64 = n.id.len() + n.payload_type.len() + n.app_name.len() + n.icon_name.len() + n.group.len() + n.occasion.len() + n.sound.len() + n.actions.len() + n.payload.len()
+    for kv in n.extras {
+        total += kv.key.len() + kv.value.len()
+    }
+    total
+}
+
+priv fn dm_action_bytes(act: ui.terminal.PaneAction) -> u64 {
+    match act {
+        .CopyText(s) => s.len(),
+        .TitleChanged(s) => s.len(),
+        .OpenLink(target) => match target {
+            .Url(u) => u.len(),
+            .File { path, .. } => path.len(),
+        },
+        .OscExt(ext) => match ext {
+            .KittyNotification { notification, .. } => dm_kitty_notif_bytes(notification),
+            .Notification { title, body } => title.len() + body.len(),
+            _ => 0u64,
+        },
+        .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .Bell | .CwdChanged(_) | .TmuxControl(_) => 0u64,
+    }
+}
+
+priv fn dm_action_fits(count: u64, bytes: u64, sz: u64) -> bool {
+    count == 0u64
+        || (count < dm_MAX_PENDING_UI_ACTIONS
+            && bytes <= dm_MAX_PENDING_UI_ACTION_BYTES
+            && sz <= dm_MAX_PENDING_UI_ACTION_BYTES - bytes)
+}
+
+priv fn osc_ext_is_queued(ext: vt.OscExtEvent) -> bool {
+    (ext is .KittyNotification) || (ext is .Notification)
+}
+
+@derive(Copy, Eq)
+priv enum OscStateChange {
+    Unhandled,
+    Unchanged,
+    Progress,
+    Pointer,
+}
+
+priv fn apply_pane_osc_state(
+    mut progress_slot: Option<PaneProgress>,
+    mut cursor_slot: Option<ui.PointerCursor>,
+    ext: vt.OscExtEvent,
+) -> OscStateChange {
+    match ext {
+        .Progress { state, progress } => {
+            let next = apply_progress(progress_slot, state, progress)
+            if next != progress_slot {
+                progress_slot = next
+                .Progress
+            } else {
+                .Unchanged
+            }
+        }
+        .PointerShape(name) => {
+            let next = apply_pointer_shape(cursor_slot, name)
+            if next != cursor_slot {
+                cursor_slot = next
+                .Pointer
+            } else {
+                .Unchanged
+            }
+        }
+        _ => .Unhandled,
+    }
+}
+
+/// Applies stateful single-pane `OSC 9;4` progress and `OSC 22` pointer-shape events directly to
+/// `app`, returning `true` when handled (so floods never occupy the bounded UI action queue).
+priv fn apply_app_osc_ext(mut app: DmApp, ext: vt.OscExtEvent) -> bool {
+    match apply_pane_osc_state(mut app.progress, mut app.pointer_cursor, ext) {
+        .Unhandled => false,
+        .Unchanged => true,
+        .Progress => { app.pane.dirty = true; true }
+        .Pointer => { app.cursor_dirty = true; true }
+    }
+}
+
+/// Attempts to enqueue (or coalesce) a single worker-produced UI action while strictly enforcing
+/// `dm_MAX_PENDING_UI_ACTIONS` and `dm_MAX_PENDING_UI_ACTION_BYTES`. A single oversized action is
+/// admitted when the queue is empty so delivery cannot deadlock; returns `.Some(act)` when full.
+/// `CopyText` is coalesced into `st.pending_copy` by `dm_worker_commit` before calling here.
+priv fn dm_try_queue_worker_action(
+    mut st: DmShared,
+    move act: ui.terminal.PaneAction,
+) -> Option<ui.terminal.PaneAction> {
+    match move act {
+        .OscExt(ext) => {
+            if !osc_ext_is_queued(ext) {
+                return .None
+            }
+            let wrapped: ui.terminal.PaneAction = ui.terminal.PaneAction.OscExt(move ext)
+            let sz: u64 = dm_action_bytes(wrapped)
+            if dm_action_fits(st.actions.len(), st.actions_bytes, sz) {
+                st.actions_bytes += sz
+                st.actions.push(move wrapped)
+                .None
+            } else {
+                .Some(move wrapped)
+            }
+        }
+        .Bell => {
+            if !st.has_pending_bell {
+                if st.actions.len() < dm_MAX_PENDING_UI_ACTIONS {
+                    st.has_pending_bell = true
+                    st.actions.push(ui.terminal.PaneAction.Bell)
+                } else {
+                    return .Some(ui.terminal.PaneAction.Bell)
+                }
+            }
+            .None
+        }
+        .TitleChanged(title) => {
+            let sz: u64 = title.len()
+            let i: u64 = 0u64
+            while i < st.actions.len() {
+                if st.actions[i] is ui.terminal.PaneAction.TitleChanged(old) {
+                    let old_len: u64 = old.len()
+                    let base: u64 = if st.actions_bytes >= old_len { st.actions_bytes - old_len } else { 0u64 }
+                    if st.actions.len() == 1u64 || (base <= dm_MAX_PENDING_UI_ACTION_BYTES && sz <= dm_MAX_PENDING_UI_ACTION_BYTES - base) {
+                        st.actions_bytes = base + sz
+                        st.actions[i] = ui.terminal.PaneAction.TitleChanged(move title)
+                        return .None
+                    } else {
+                        return .Some(ui.terminal.PaneAction.TitleChanged(move title))
+                    }
+                }
+                i += 1u64
+            }
+            if dm_action_fits(st.actions.len(), st.actions_bytes, sz) {
+                st.actions_bytes += sz
+                st.actions.push(ui.terminal.PaneAction.TitleChanged(move title))
+                .None
+            } else {
+                .Some(ui.terminal.PaneAction.TitleChanged(move title))
+            }
+        }
+        .OpenLink(target) => {
+            let wrapped: ui.terminal.PaneAction = ui.terminal.PaneAction.OpenLink(move target)
+            let sz: u64 = dm_action_bytes(wrapped)
+            if dm_action_fits(st.actions.len(), st.actions_bytes, sz) {
+                st.actions_bytes += sz
+                st.actions.push(move wrapped)
+                .None
+            } else {
+                .Some(move wrapped)
+            }
+        }
+        .SendBytes(_) | .ResizePty { .. } | .CopyText(_) | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => .None,
+    }
+}
+
+priv fn dm_drain_overflow_actions(
+    mut st: DmShared,
+    mut overflow: Vec<ui.terminal.PaneAction>,
+    mut head: u64,
+) {
+    while head < overflow.len() {
+        let act: ui.terminal.PaneAction = std.mem.replace(mut overflow[head], ui.terminal.PaneAction.Bell)
+        if dm_try_queue_worker_action(mut st, move act) is .Some(back) {
+            overflow[head] = move back
+            break
+        }
+        head += 1u64
+    }
+    if head >= overflow.len() {
+        overflow.clear()
+        head = 0u64
+    } else if head >= 16u64 && head * 2u64 >= overflow.len() {
+        overflow.drop_front(head)
+        head = 0u64
+    }
+}
+
+priv fn dm_drain_shared_actions(
+    mut st: DmShared,
+    mut out: Vec<ui.terminal.PaneAction>,
+) -> bool {
+    if std.mem.replace(mut st.pending_copy, .None) is .Some(text) {
+        out.push(ui.terminal.PaneAction.CopyText(move text))
+    }
+    if st.actions.len() == 0u64 {
+        if st.actions_paused {
+            st.actions_paused = false
+            st.actions_wake_sent = false
+            return true
+        }
+        return false
+    }
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut st.actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained { out.push(move act) }
+    st.actions_bytes = 0u64
+    st.has_pending_bell = false
+    st.actions_wake_sent = false
+    if st.actions_paused {
+        st.actions_paused = false
+        return true
+    }
+    false
+}
+
+priv fn dm_apply_password_update(mut st: DmShared) {
+    if st.has_password_update {
+        st.has_password_update = false
+        if st.app.pane.is_password_input() != st.password_input {
+            st.app.pane.set_password_input(st.password_input)
+            st.app.pane.dirty = true
+        }
+    }
+}
+
+priv fn dm_set_ui_waiting(ui_waiting: view std.sync.Shared<std.sync.Atomic<u32>>, v: u32) {
+    ui_waiting.with(|a: std.sync.Atomic<u32>| -> () { a.store(v, std.sync.Ordering.Release) })
+}
+
+priv fn dm_dispatch_clipboard_slice(
+    mut actions: Vec<ui.terminal.PaneAction>,
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<DmShared>>>,
+    ui_waiting: view std.sync.Shared<std.sync.Atomic<u32>>,
+    ui_turn: view std.sync.Shared<std.sync.Mutex<()>>,
+    sh: ui.Window,
+    now_ns: u64,
+    allow_paste_request: bool,
+    clipboard_policy: BtClipboardPolicy,
+    copy_origin: CopyOrigin,
+    mut deferred_ui: Vec<ui.terminal.PaneAction>,
+) -> bool needs { ui.WindowHost, std.Log } {
+    if actions.len() == 0u64 {
+        return false
+    }
+    let need_wake: bool = false
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained {
+        match move act {
+            .CopyText(text) => {
+                single_pane_write_clipboard(sh, text, clipboard_policy, copy_origin)
+            }
+            .RequestPaste => {
+                if allow_paste_request {
+                    if sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                        let follow_ui: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                        let paste_wake: bool = std.sync.Shared.with_mutex<(), bool>(ui_turn, |mut _t: ()| {
+                            dm_set_ui_waiting(ui_waiting, 1u32)
+                            std.sync.Shared.with_mutex<Vec<DmShared>, bool>(shared, |mut stb: Vec<DmShared>| {
+                                dm_set_ui_waiting(ui_waiting, 0u32)
+                            let follow_raw: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                            stb[0u64].app.pane.handle_input(ui.terminal.PaneInput.Paste(clip), now_ns, mut follow_raw)
+                            dm_split_threaded_actions(mut follow_raw, mut stb[0u64], mut follow_ui)
+                        })
+                        })
+                        if paste_wake { need_wake = true }
+                        if dm_dispatch_clipboard_slice(mut follow_ui, shared, ui_waiting, ui_turn, sh, now_ns, false, clipboard_policy, .Program, mut deferred_ui) {
+                            need_wake = true
+                        }
+                    }
+                }
+            }
+            other => {
+                deferred_ui.push(move other)
+            }
+        }
+    }
+    need_wake
+}
+
+priv fn dm_dispatch_threaded_ui_actions(
+    mut actions: Vec<ui.terminal.PaneAction>,
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<DmShared>>>,
+    ui_waiting: view std.sync.Shared<std.sync.Atomic<u32>>,
+    ui_turn: view std.sync.Shared<std.sync.Mutex<()>>,
+    sh: ui.Window,
+    mut native_title: str,
+    mut notif_buf: Vec<DmNotifPending>,
+    allow_local_reveal: bool,
+    clipboard_policy: BtClipboardPolicy,
+) needs { ui.WindowHost, ui.desktop.Host, std.Log } {
+    if actions.len() == 0u64 {
+        return
+    }
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained {
+        match move act {
+            .CopyText(text) => {
+                single_pane_write_clipboard(sh, text, clipboard_policy, .Program)
+            }
+            .Bell => {
+                let _ = sh.haptic(ui.HAPTIC_GENERIC)
+            }
+            .OpenLink(target) => {
+                dm_open_link(target, allow_local_reveal)
+            }
+            .OscExt(ext) => {
+                dm_handle_osc_ext(ext, mut notif_buf)
+            }
+            .TitleChanged(raw_title) => {
+                let next_title: str = dm_sanitize_title(raw_title)
+                if next_title != native_title {
+                    if sh.set_title(next_title) {
+                        native_title = next_title.clone()
+                    }
+                }
+                let nt_for_app: str = move next_title
+                std.sync.Shared.with_mutex<(), ()>(ui_turn, |mut _t: ()| {
+                    dm_set_ui_waiting(ui_waiting, 1u32)
+                    std.sync.Shared.with_mutex<Vec<DmShared>, ()>(shared, |mut stb: Vec<DmShared>| {
+                        dm_set_ui_waiting(ui_waiting, 0u32)
+                    if nt_for_app != stb[0u64].app.title {
+                        stb[0u64].app.title = move nt_for_app
+                        if stb[0u64].app.top_inset > 0.0 {
+                            stb[0u64].app.pane.dirty = true
+                        }
+                    }
+                })
+                })
+            }
+            .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => {}
+        }
+    }
+}
+
+priv fn dm_worker_commit(
+    mut st: DmShared,
+    rx_buf: std.bytes.Bytes,
+    now_ns: u64,
+    batch_bytes: u64,
+    batch_reads: u64,
+    eof: bool,
+    tx_dead: bool,
+    pwd_dirty: bool,
+    last_pwd: bool,
+    local_tx_used: u64,
+    tx_out_off: u64,
+    kitty_limits: ui.terminal.KittyTransferLimits,
+    trace_on: bool,
+    mut local_actions: Vec<ui.terminal.PaneAction>,
+    mut overflow_actions: Vec<ui.terminal.PaneAction>,
+    mut overflow_head: u64,
+    mut tx_out: std.bytes.Bytes,
+    mut resize_out: Option<DmPendingResize>,
+    mut reply_dropped: bool,
+) -> DmWorkerCommit needs { ui.terminal.KittyTransferSys, std.sys.Clock } {
+    if st.shutdown {
+        return DmWorkerCommit { should_stop: true }
+    }
+    if overflow_head < overflow_actions.len() {
+        dm_drain_overflow_actions(mut st, mut overflow_actions, mut overflow_head)
+    }
+    if eof || tx_dead {
+        if !st.pending_tx.is_empty() {
+            let n: u64 = st.pending_tx.pending_len()
+            st.pending_tx.consume(n)
+        }
+    } else if !st.pending_tx.is_empty() {
+        let used: u64 = local_tx_used + (tx_out.len() - tx_out_off)
+        let room: u64 = if used < ui.terminal.TX_QUEUE_CAP_BYTES { ui.terminal.TX_QUEUE_CAP_BYTES - used } else { 0u64 }
+        if room > 0u64 {
+            let pv: [u8] = st.pending_tx.pending_view()
+            let take: u64 = if pv.len < room { pv.len } else { room }
+            if take > 0u64 {
+                tx_out.push_bytes(pv[0u64..take])
+                st.pending_tx.consume(take)
+            }
+        }
+    }
+    let got_data: bool = false
+    if rx_buf.len() > 0u64 {
+        let f0: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
+        st.app.pane.feed_local_deferred(rx_buf.view_of(), now_ns, kitty_limits, mut local_actions)
+        if trace_on {
+            st.trace_feed_ns += dm_elapsed_ns(f0, std.sys.Clock.now())
+            st.trace_bytes += batch_bytes
+            st.trace_reads += batch_reads
+        }
+        let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut local_actions, Vec.new<ui.terminal.PaneAction>())
+        for act in move drained {
+            match move act {
+                .SendBytes(bytes) => {
+                    if !eof && !tx_dead && bytes.len() > 0u64 {
+                        let tx_used: u64 = local_tx_used + (tx_out.len() - tx_out_off)
+                        if tx_used <= ui.terminal.TX_QUEUE_CAP_BYTES && bytes.len() <= ui.terminal.TX_QUEUE_CAP_BYTES - tx_used {
+                            tx_out.push_bytes(bytes.view_of())
+                        } else {
+                            reply_dropped = true
+                        }
+                    }
+                }
+                .ResizePty { size, pixels } => { resize_out = .Some(DmPendingResize { size, pixels }) }
+                .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => {}
+                .CopyText(text) => {
+                    // Coalesce to the latest clipboard write immediately so overflowed
+                    // notifications cannot delay CopyText behind a subsequent host RequestPaste.
+                    st.pending_copy = .Some(move text)
+                }
+                .OscExt(ext) => {
+                    if !apply_app_osc_ext(mut st.app, ext) && osc_ext_is_queued(ext) {
+                        let wrapped = ui.terminal.PaneAction.OscExt(move ext)
+                        if overflow_head < overflow_actions.len() {
+                            overflow_actions.push(move wrapped)
+                        } else if dm_try_queue_worker_action(mut st, move wrapped) is .Some(back) {
+                            overflow_actions.push(move back)
+                        }
+                    }
+                }
+                other => {
+                    if overflow_head < overflow_actions.len() {
+                        overflow_actions.push(move other)
+                    } else if dm_try_queue_worker_action(mut st, move other) is .Some(back) {
+                        overflow_actions.push(move back)
+                    }
+                }
+            }
+        }
+        st.has_new_bytes = true
+        got_data = true
+    }
+    let media_paused: bool = (st.app.pane.sync_hold_since_ns is .Some(_)) && st.app.pane.has_pending_media_sync()
+    st.actions_paused = overflow_head < overflow_actions.len() || st.actions.len() >= dm_MAX_PENDING_UI_ACTIONS || st.actions_bytes >= dm_MAX_PENDING_UI_ACTION_BYTES
+    let has_more_shared_tx: bool = !eof && !tx_dead && !st.pending_tx.is_empty()
+    if !eof && (st.pending_resize is .Some(_)) {
+        resize_out = st.pending_resize
+        st.pending_resize = .None
+    }
+    if pwd_dirty {
+        st.password_input = last_pwd
+        st.has_password_update = true
+    }
+    let need_wake_ui: bool = false
+    if st.actions_paused && !st.actions_wake_sent {
+        st.actions_wake_sent = true
+        st.wake_posted = true
+        need_wake_ui = true
+    } else if !st.wake_posted && (got_data || pwd_dirty || st.actions.len() > 0u64 || (st.pending_copy is .Some(_))) {
+        st.wake_posted = true
+        need_wake_ui = true
+    }
+    // Keep draining RX independently of outbound TX backlog so a bidirectional PTY cannot deadlock.
+    DmWorkerCommit { should_stop: false, got_data, read_paused: media_paused || st.actions_paused, has_more_shared_tx, need_wake_ui }
+}
+
+priv fn dm_release_shared(move shared: std.sync.Shared<std.sync.Mutex<Vec<DmShared>>>) needs { pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
+    std.sync.Shared.release_mutex_with<Vec<DmShared>>(move shared, |move stb| {
+        for st in move stb {
+            let DmShared { worker_init, .. } = move st
+            if move worker_init is .Some(rem) {
+                let DmWorkerInit { local, poller, .. } = move rem
+                dm_close_poller(mut poller)
+                let _ = local.kill_and_close()
+            }
+        }
+    })
+}
+
+priv fn dm_shrink_tx_out(mut tx_out: std.bytes.Bytes, mut tx_out_off: u64) {
+    tx_out_off = 0u64
+    if tx_out.len() > 16_384u64 {
+        tx_out = std.bytes.Bytes.with_capacity(4096u64)
+    } else {
+        tx_out.clear()
+    }
+}
+
+priv fn dm_tx_out_consume(mut tx_out: std.bytes.Bytes, mut tx_out_off: u64, n: u64) {
+    tx_out_off += n
+    if tx_out_off >= tx_out.len() {
+        dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+        return
+    }
+    let rem: u64 = tx_out.len() - tx_out_off
+    if tx_out_off >= rem && tx_out_off >= 4096u64 {
+        tx_out.copy_within(0u64, tx_out_off, rem)
+        tx_out.truncate(rem)
+        tx_out_off = 0u64
+    }
+}
+
+priv fn dm_try_send_tx_slice(
+    mut local: ui.terminal.LocalSession,
+    slice: [u8],
+    mut hard_err: bool,
+) -> bool needs { pty.PtySys, std.os.Libc, std.Log } {
+    try {
+        let _ = local.send(slice)?
+        true
+    } catch {
+        err => {
+            if !(err.kind is std.sys.IoKind.WouldBlock) {
+                dm_report_io("PTY write failed", err)
+                hard_err = true
+            }
+            false
+        }
+    }
+}
+
+priv fn dm_local_worker(
+    pty_fd: i32,
+    parent_tid: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<DmShared>>>,
+    move ui_waiting: std.sync.Shared<std.sync.Atomic<u32>>,
+    move ui_turn: std.sync.Shared<std.sync.Mutex<()>>,
+    host_handle: u64,
+    trace_on: bool,
+) needs { DmHostPostSys, pty.PtySys, ui.terminal.KittyTransferSys, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock } {
+    defer {
+        std.sync.Shared.release_atomic<u32>(move ui_waiting)
+        std.sync.Shared.release_mutex<()>(move ui_turn)
+    }
+    // If `Tasks.fork` ran inline on the UI thread (OS thread budget exhausted), leave `worker_init`
+    // intact so `dm_run_local_threaded` recovers `LocalSession` and falls back to the sync loop.
+    if std.perf.thread_id() == parent_tid {
+        std.sync.Shared.with_mutex<Vec<DmShared>, ()>(shared, |mut stb: Vec<DmShared>| {
+            stb[0u64].inline_fallback = true
+        })
+        dm_release_shared(move shared)
+        return
+    }
+    let init_opt: Option<DmWorkerInit> = std.sync.Shared.with_mutex<Vec<DmShared>, Option<DmWorkerInit>>(shared, |mut stb: Vec<DmShared>| {
+        std.mem.replace(mut stb[0u64].worker_init, .None)
+    })
+    let .Some(init) = move init_opt else {
+        dm_release_shared(move shared)
+        return
+    }
+    let DmWorkerInit { local, poller, kitty_limits } = move init
+    let reg_state: u8 = 1u8
+    defer {
+        dm_close_poller(mut poller)
+        dm_release_shared(move shared)
+    }
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP)
+    let local_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let overflow_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let overflow_head: u64 = 0u64
+    let tx_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let tx_out_off: u64 = 0u64
+    let resize_out: Option<DmPendingResize> = .None
+    let eof: bool = false
+    let tx_dead: bool = false
+    let reported_stream_closed: bool = false
+    let reported_poll_err: bool = false
+    let read_paused: bool = false
+    let last_pwd_ns: Option<u64> = .None
+    let last_pwd: bool = false
+    let pwd_dirty: bool = false
+    let batch_reads: u64 = 0u64
+    let batch_bytes: u64 = 0u64
+    let total_commits: u64 = 0u64
+    let cached_now_ns: u64 = 0u64
+    let prev_full_read: bool = false
+    let spilling: bool = false
+    loop {
+        let hit_pending: bool = false
+        if !eof && !read_paused {
+            // Normal path: feed each ready chunk immediately (1 KiB on macOS TTYHOG, up to 64 KiB
+            // on Linux) so the child refills the kernel PTY buffer while VT parses in parallel.
+            // Spill path: only while `step_host_with` holds the mutex, drain 16 KiB slices up to
+            // `dm_MAX_POLL_BYTES` so the writer never blocks on TTYHOG.
+            let step_bytes: u64 = if spilling { dm_WORKER_BATCH_BYTES } else { 1u64 }
+            let next_target: u64 = rx_buf.len() + step_bytes
+            let cap_target: u64 = if next_target < dm_MAX_POLL_BYTES { next_target } else { dm_MAX_POLL_BYTES }
+            let retries: u64 = 0u64
+            while rx_buf.len() < cap_target {
+                let status: ui.terminal.PollRead = try {
+                    local.poll_read(mut rx_buf)?
+                } catch {
+                    err => {
+                        dm_report_io("PTY read failed", err)
+                        ui.terminal.PollRead.Eof
+                    }
+                }
+                match status {
+                    .Ready(n) => {
+                        batch_reads += 1u64
+                        batch_bytes += n
+                        prev_full_read = n >= dm_POSIX_FULL_READ_HINT
+                        retries = 0u64
+                    }
+                    .Pending => {
+                        if prev_full_read && retries < dm_POSIX_RETRY_READS {
+                            retries += 1u64
+                            continue
+                        }
+                        prev_full_read = false
+                        hit_pending = true
+                        break
+                    }
+                    .Eof => {
+                        prev_full_read = false
+                        eof = true
+                        break
+                    }
+                }
+            }
+        }
+        let clock_refreshed: bool = false
+        if cached_now_ns == 0u64 || rx_buf.len() == 0u64 || (total_commits & 15u64) == 0u64 {
+            cached_now_ns = std.sys.Clock.now()
+            clock_refreshed = true
+        }
+        // Sample termios `line_mode()` on a 50 ms schedule regardless of whether bytes arrived so
+        // `tcsetattr(~ECHO)` never stays invisible during idle sleeps or sustained output.
+        if !eof && clock_refreshed {
+            let due: bool = match last_pwd_ns {
+                .None => true,
+                .Some(prev) => cached_now_ns < prev || (cached_now_ns - prev) >= dm_LINE_MODE_CHECK_INTERVAL_NS,
+            }
+            if due {
+                last_pwd_ns = .Some(cached_now_ns)
+                let pw: bool = local.line_mode().is_password_prompt()
+                if pw != last_pwd {
+                    last_pwd = pw
+                    pwd_dirty = true
+                }
+            }
+        }
+        let was_read_paused: bool = read_paused
+        let local_tx_used: u64 = if eof || tx_dead { 0u64 } else { local.pending_tx_len() }
+        let reply_dropped: bool = false
+        // Yield to a waiting UI thread before taking `shared` so barging `try_with_mutex` cannot
+        // starve interactive input or redraws during sustained PTY floods. Strict lock order:
+        // `ui_turn` is released before acquiring `shared` (never held together by the worker).
+        let ui_wants: bool = ui_waiting.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) }) != 0u32
+        if ui_wants {
+            std.sync.Shared.with_mutex<(), ()>(ui_turn, |mut _t: ()| {})
+        }
+        let can_spill: bool = !hit_pending && !eof && !read_paused && !ui_wants && rx_buf.len() > 0u64 && rx_buf.len() < dm_MAX_POLL_BYTES
+        let commit_opt: Option<DmWorkerCommit> = if can_spill {
+            std.sync.Shared.try_with_mutex<Vec<DmShared>, DmWorkerCommit>(shared, |mut stb: Vec<DmShared>| {
+                dm_worker_commit(mut stb[0u64], rx_buf, cached_now_ns, batch_bytes, batch_reads, eof, tx_dead, pwd_dirty, last_pwd, local_tx_used, tx_out_off, kitty_limits, trace_on, mut local_actions, mut overflow_actions, mut overflow_head, mut tx_out, mut resize_out, mut reply_dropped)
+            })
+        } else {
+            .None
+        }
+        let commit: DmWorkerCommit = match commit_opt {
+            .Some(c) => {
+                spilling = false
+                c
+            }
+            .None => {
+                if can_spill {
+                    spilling = true
+                    continue
+                }
+                spilling = false
+                std.sync.Shared.with_mutex<Vec<DmShared>, DmWorkerCommit>(shared, |mut stb: Vec<DmShared>| {
+                    dm_worker_commit(mut stb[0u64], rx_buf, cached_now_ns, batch_bytes, batch_reads, eof, tx_dead, pwd_dirty, last_pwd, local_tx_used, tx_out_off, kitty_limits, trace_on, mut local_actions, mut overflow_actions, mut overflow_head, mut tx_out, mut resize_out, mut reply_dropped)
+                })
+            }
+        }
+        pwd_dirty = false
+        if reply_dropped {
+            dm_report_io("PTY reply queue full", std.sys.io(std.sys.IoKind.WouldBlock, "pty"))
+        }
+        total_commits += 1u64
+        if rx_buf.len() > dm_LOCAL_RX_CAP * 4u64 {
+            rx_buf = std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP)
+        } else {
+            rx_buf.clear()
+        }
+        batch_reads = 0u64
+        batch_bytes = 0u64
+        read_paused = commit.read_paused
+        if commit.should_stop {
+            let _ = dm_sync_pty_watch(mut poller, pty_fd, 0u8, mut reg_state)
+            let _ = local.kill_and_close()
+            return
+        }
+        let wrote_tx: bool = false
+        let tx_blocked: bool = false
+        let tx_pending: u64 = tx_out.len() - tx_out_off
+        if eof || tx_dead {
+            dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+        } else if tx_pending > 0u64 {
+            let send_res: Result<u64, std.sys.IoError> = try {
+                .Ok(local.send(tx_out.view_of()[tx_out_off..tx_out.len()])?)
+            } catch {
+                err => .Err(move err),
+            }
+            match move send_res {
+                .Ok(n) => {
+                    wrote_tx = n > 0u64
+                    dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+                }
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.WouldBlock {
+                        // Drain what fits into `local.tx` without dropping the remaining tail.
+                        let (flushed, flush_err) = dm_flush_local_tx_status(mut local)
+                        if flush_err {
+                            tx_dead = true
+                            local.clear_tx()
+                            dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+                        } else {
+                            if flushed > 0u64 { wrote_tx = true }
+                            let used_now: u64 = local.pending_tx_len()
+                            let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES { ui.terminal.TX_QUEUE_CAP_BYTES - used_now } else { 0u64 }
+                            let take_now: u64 = if room_now < tx_pending { room_now } else { tx_pending }
+                            if take_now > 0u64 {
+                                let hard_err: bool = false
+                                let sent_ok: bool = {
+                                    let sl: [u8] = tx_out.view_of()[tx_out_off..(tx_out_off + take_now)]
+                                    dm_try_send_tx_slice(mut local, sl, mut hard_err)
+                                }
+                                if sent_ok {
+                                    dm_tx_out_consume(mut tx_out, mut tx_out_off, take_now)
+                                    wrote_tx = true
+                                } else if hard_err {
+                                    tx_dead = true
+                                    local.clear_tx()
+                                    dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+                                }
+                            }
+                        }
+                        tx_blocked = !tx_dead && tx_out.len() > tx_out_off
+                    } else {
+                        dm_report_io("PTY write failed", err)
+                        tx_dead = true
+                        local.clear_tx()
+                        dm_shrink_tx_out(mut tx_out, mut tx_out_off)
+                    }
+                }
+            }
+        } else if local.has_pending_tx() {
+            let (flushed, flush_err) = dm_flush_local_tx_status(mut local)
+            if flush_err {
+                tx_dead = true
+                local.clear_tx()
+            } else if flushed > 0u64 {
+                wrote_tx = true
+            }
+        }
+        let resized: bool = false
+        if resize_out is .Some(r) {
+            resized = true
+            try {
+                local.resize(r.size, r.pixels)?
+            } catch {
+                err => dm_report_io("PTY resize failed", err)
+            }
+            resize_out = .None
+        }
+        if commit.need_wake_ui && !dm_wake_ui(host_handle) {
+            std.sync.Shared.with_mutex<Vec<DmShared>, ()>(shared, |mut stb: Vec<DmShared>| {
+                stb[0u64].wake_posted = false
+                stb[0u64].actions_wake_sent = false
+            })
+        }
+        if eof {
+            let eof_watch_ok: bool = dm_sync_pty_watch(mut poller, pty_fd, 0u8, mut reg_state)
+            if overflow_head < overflow_actions.len() {
+                cached_now_ns = 0u64
+                if !eof_watch_ok || !dm_poll_wait(mut poller, mut poll_events, .Some(dm_EXIT_REAP_POLL_NS), mut reported_poll_err) {
+                    dm_sleep_backoff_ms(20u64)
+                }
+                continue
+            }
+            match local.try_wait() {
+                .Some(status) => {
+                    let banner: str = dm_format_exit_status(status)
+                    std.sync.Shared.with_mutex<Vec<DmShared>, ()>(shared, |mut stb: Vec<DmShared>| {
+                        stb[0u64].outcome = .Some(DmPollOutcome.Exited { banner: move banner, status: .Some(status) })
+                        stb[0u64].password_input = false
+                        stb[0u64].has_password_update = true
+                        stb[0u64].wake_posted = true
+                    })
+                    let _ = dm_wake_ui(host_handle)
+                    let _ = local.close()
+                    return
+                }
+                .None => {
+                    if !reported_stream_closed {
+                        std.sync.Shared.with_mutex<Vec<DmShared>, ()>(shared, |mut stb: Vec<DmShared>| {
+                            stb[0u64].outcome = .Some(DmPollOutcome.StreamClosed)
+                            stb[0u64].password_input = false
+                            stb[0u64].has_password_update = true
+                            stb[0u64].wake_posted = true
+                        })
+                        reported_stream_closed = true
+                        let _ = dm_wake_ui(host_handle)
+                    }
+                    if !eof_watch_ok || !dm_poll_wait(mut poller, mut poll_events, .Some(dm_EXIT_REAP_POLL_NS), mut reported_poll_err) {
+                        dm_sleep_backoff_ms(20u64)
+                    }
+                }
+            }
+        } else if !commit.got_data && !wrote_tx && !resized && !(was_read_paused && !read_paused) {
+            let need_write_watch: bool = !tx_dead && (local.has_pending_tx() || tx_blocked || commit.has_more_shared_tx)
+            let want_reg: u8 = if read_paused {
+                if need_write_watch { 3u8 } else { 0u8 }
+            } else if need_write_watch {
+                2u8
+            } else {
+                1u8
+            }
+            let watch_ok: bool = dm_sync_pty_watch(mut poller, pty_fd, want_reg, mut reg_state)
+            let wait_now: u64 = std.sys.Clock.now()
+            let wait_ns: u64 = match last_pwd_ns {
+                .None => 0u64,
+                .Some(prev) => {
+                    let elapsed: u64 = dm_elapsed_ns(prev, wait_now)
+                    if elapsed >= dm_LINE_MODE_CHECK_INTERVAL_NS { 0u64 } else { dm_LINE_MODE_CHECK_INTERVAL_NS - elapsed }
+                }
+            }
+            let bounded_ns: u64 = if !watch_ok && wait_ns > dm_EXIT_REAP_POLL_NS { dm_EXIT_REAP_POLL_NS } else { wait_ns }
+            cached_now_ns = 0u64
+            if bounded_ns > 0u64 {
+                if !watch_ok && dm_watch_has_unwanted(reg_state, want_reg) {
+                    dm_sleep_backoff_ms((bounded_ns + 999_999u64) / 1_000_000u64)
+                } else if !dm_poll_wait(mut poller, mut poll_events, .Some(bounded_ns), mut reported_poll_err) {
+                    dm_sleep_backoff_ms(20u64)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multiplexed single-thread PTY worker for multi-window / multi-tab / multi-split panes.
+// ---------------------------------------------------------------------------
+
+priv const bt_MUX_WAKER_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+priv const bt_MUX_PANE_TOKEN_BASE: u64 = 100u64
+priv const bt_MUX_MAX_RX_PER_PANE: u64 = 2_097_152u64
+priv const bt_MUX_MAX_TX_PER_PANE: u64 = 16_777_216u64
+priv const bt_MUX_READ_CAP: u64 = 65_536u64
+priv const bt_MUX_COALESCE_MAX_BYTES: u64 = 262_144u64
+priv const bt_MUX_SHORT_POLL_NS: u64 = 10_000_000u64
+priv const bt_MUX_WIN_ACTIVE_POLL_NS: u64 = 2_000_000u64
+priv const bt_MUX_WIN_ACTIVE_WINDOW_NS: u64 = 100_000_000u64
+
+priv enum BtMuxCmd {
+    Add { mux_id: u64, local: ui.terminal.LocalSession },
+    Remove { mux_id: u64 },
+    Send { mux_id: u64, bytes: std.bytes.Bytes },
+    Resize { mux_id: u64, size: vt.GridSize, pixels: Option<vt.PixelSize> },
+}
+
+priv enum BtMuxEvent {
+    Output { mux_id: u64, bytes: std.bytes.Bytes },
+    Password { mux_id: u64, enabled: bool },
+    Exited { mux_id: u64, exit_status: pty.ExitStatus, status: str },
+    StreamClosed { mux_id: u64 },
+}
+
+priv struct BtMuxShared {
+    poller_init: Option<std.sys.Poller>,
+    cmds: Vec<BtMuxCmd>,
+    events: Vec<BtMuxEvent>,
+    queued_rx_bytes: Vec<(u64, u64)>,
+    host_handles: Vec<u64>,
+    wake_posted: bool,
+    shutdown: bool,
+    inline_fallback: bool,
+}
+
+priv struct BtMuxSlot {
+    mux_id: u64,
+    local: ui.terminal.LocalSession,
+    tx_buf: std.bytes.Bytes,
+    tx_off: u64,
+    fd: i32,
+    reg_state: u8,
+    draining: bool,
+    closed_sent: bool,
+    last_pw: bool,
+    last_pw_check_ns: u64,
+}
+
+/// Allocates heap-boxed shared state for the multiplexed PTY worker (single-element `Vec`
+/// invariant matching `DmShared` so each mutex acquire moves 24 B instead of the full struct).
+priv fn bt_mux_new_shared(
+    move poller: std.sys.Poller,
+    initial_host: u64,
+) -> std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> {
+    let hosts: Vec<u64> = Vec.new<u64>()
+    if initial_host != 0u64 {
+        hosts.push(initial_host)
+    }
+    let boxed: Vec<BtMuxShared> = Vec.with_capacity<BtMuxShared>(1u64)
+    boxed.push(BtMuxShared {
+        poller_init: .Some(move poller),
+        cmds: Vec.new<BtMuxCmd>(),
+        events: Vec.new<BtMuxEvent>(),
+        queued_rx_bytes: Vec.new<(u64, u64)>(),
+        host_handles: move hosts,
+        wake_posted: false,
+        shutdown: false,
+        inline_fallback: false,
+    })
+    std.sync.Shared.new_mutex<Vec<BtMuxShared>>(move boxed)
+}
+
+/// Releases one reference to `BtMuxShared`, closing any unconsumed poller and killing/closing
+/// any unconsumed `BtMuxCmd.Add` local sessions on the final drop.
+priv fn bt_mux_release_shared(
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+) needs { pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
+    std.sync.Shared.release_mutex_with<Vec<BtMuxShared>>(move shared, |move stb| {
+        for st in move stb {
+            let BtMuxShared { poller_init, cmds, .. } = move st
+            if move poller_init is .Some(poller) {
+                dm_close_poller(mut poller)
+            }
+            for cmd in move cmds {
+                match move cmd {
+                    .Add { local, .. } => {
+                        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                    }
+                    .Remove { .. } | .Send { .. } | .Resize { .. } => {}
+                }
+            }
+        }
+    })
+}
+
+/// Enqueues a command for the multiplexed PTY worker and wakes it after releasing the mutex.
+priv fn bt_mux_push_cmd(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    waker: std.sys.Waker,
+    move cmd: BtMuxCmd,
+) {
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+        stb[0u64].cmds.push(move cmd)
+    })
+    std.sys.Waker.wake(waker)
+}
+
+/// Replaces the set of UI host window handles posted to when worker events arrive.
+priv fn bt_mux_set_hosts(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    handles: [u64],
+) {
+    let next: Vec<u64> = Vec.with_capacity<u64>(handles.len)
+    for h in handles {
+        if h != 0u64 {
+            next.push(h)
+        }
+    }
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+        stb[0u64].host_handles = move next
+    })
+}
+
+/// Drains all pending worker events, clears the wake latch and per-pane RX byte counters, and
+/// wakes the worker after unlocking if any pane had reached `bt_MUX_MAX_RX_PER_PANE`.
+priv fn bt_mux_drain_events(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    waker: std.sys.Waker,
+) -> Vec<BtMuxEvent> {
+    let was_paused: bool = false
+    let events: Vec<BtMuxEvent> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Vec<BtMuxEvent>>(shared, |mut stb: Vec<BtMuxShared>| -> Vec<BtMuxEvent> {
+        let drained: Vec<BtMuxEvent> = std.mem.replace(mut stb[0u64].events, Vec.new<BtMuxEvent>())
+        stb[0u64].wake_posted = false
+        for pair in stb[0u64].queued_rx_bytes {
+            if pair.1 >= bt_MUX_MAX_RX_PER_PANE {
+                was_paused = true
+            }
+        }
+        stb[0u64].queued_rx_bytes.clear()
+        move drained
+    })
+    if was_paused {
+        std.sys.Waker.wake(waker)
+    }
+    events
+}
+
+/// Requests that the multiplexed PTY worker exit and wakes it after releasing the mutex.
+priv fn bt_mux_signal_shutdown(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    waker: std.sys.Waker,
+) {
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+        stb[0u64].shutdown = true
+    })
+    std.sys.Waker.wake(waker)
+}
+
+/// Returns `true` if `bt_mux_worker_main` executed inline on the caller thread and aborted.
+priv fn bt_mux_is_inline_fallback(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+) -> bool {
+    std.sync.Shared.with_mutex<Vec<BtMuxShared>, bool>(shared, |mut stb: Vec<BtMuxShared>| -> bool {
+        stb[0u64].inline_fallback
+    })
+}
+
+priv fn bt_mux_get_queued(entries: Vec<(u64, u64)>, mux_id: u64) -> u64 {
+    for pair in entries {
+        if pair.0 == mux_id {
+            return pair.1
+        }
+    }
+    0u64
+}
+
+priv fn bt_mux_add_queued(mut entries: Vec<(u64, u64)>, mux_id: u64, delta: u64) {
+    if delta == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let pair: (u64, u64) = entries[i]
+        if pair.0 == mux_id {
+            let next: u64 = if pair.1 <= std.u64.MAX - delta { pair.1 + delta } else { std.u64.MAX }
+            entries[i] = (mux_id, next)
+            return
+        }
+        i += 1u64
+    }
+    entries.push((mux_id, delta))
+}
+
+priv fn bt_mux_find_slot(slots: Vec<BtMuxSlot>, mux_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].mux_id == mux_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_mux_remove_slot(
+    mut slots: Vec<BtMuxSlot>,
+    mut poller: std.sys.Poller,
+    mux_id: u64,
+) needs { pty.PtySys, std.sys.Poll, std.os.Libc } {
+    if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
+        match slots.try_remove(idx) {
+            .Some(slot) => {
+                let BtMuxSlot { local, fd, reg_state, .. } = move slot
+                if fd >= 0i32 && reg_state != 0u8 {
+                    let _ = dm_deregister_pty_watch(mut poller, fd)
+                }
+                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn bt_mux_queue_tx_bytes(
+    mut slot: BtMuxSlot,
+    data: [u8],
+) needs { std.Log } {
+    if data.len == 0u64 {
+        return
+    }
+    let pending: u64 = if slot.tx_buf.len() > slot.tx_off {
+        slot.tx_buf.len() - slot.tx_off
+    } else {
+        0u64
+    }
+    if pending > bt_MUX_MAX_TX_PER_PANE || data.len > bt_MUX_MAX_TX_PER_PANE - pending {
+        std.Log.log(.Warn, "bterm", "PTY outbound overflow buffer full; dropping write", [
+            .Uint("pending", pending),
+            .Uint("incoming", data.len),
+            .Uint("limit", bt_MUX_MAX_TX_PER_PANE),
+        ])
+        return
+    }
+    slot.tx_buf.push_bytes(data)
+}
+
+priv fn bt_mux_flush_tx_parts(
+    mut local: ui.terminal.LocalSession,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_off: u64,
+) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if local.has_pending_tx() {
+        let (_, flush_err) = dm_flush_local_tx_status(mut local)
+        if flush_err {
+            local.clear_tx()
+            dm_shrink_tx_out(mut tx_buf, mut tx_off)
+            return
+        }
+    }
+    while tx_off < tx_buf.len() {
+        let pending: u64 = tx_buf.len() - tx_off
+        let used_now: u64 = local.pending_tx_len()
+        let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
+            ui.terminal.TX_QUEUE_CAP_BYTES - used_now
+        } else {
+            0u64
+        }
+        let take_now: u64 = if room_now < pending { room_now } else { pending }
+        if take_now == 0u64 {
+            break
+        }
+        let hard_err: bool = false
+        let off: u64 = tx_off
+        let sent_ok: bool = {
+            let sl: [u8] = tx_buf.view_of()[off..(off + take_now)]
+            dm_try_send_tx_slice(mut local, sl, mut hard_err)
+        }
+        if sent_ok {
+            dm_tx_out_consume(mut tx_buf, mut tx_off, take_now)
+        } else {
+            if hard_err {
+                local.clear_tx()
+                dm_shrink_tx_out(mut tx_buf, mut tx_off)
+            }
+            break
+        }
+    }
+}
+
+priv fn bt_mux_flush_tx_slot(
+    mut slot: BtMuxSlot,
+) needs { pty.PtySys, std.os.Libc, std.Log } {
+    bt_mux_flush_tx_parts(mut slot.local, mut slot.tx_buf, mut slot.tx_off)
+}
+
+priv fn bt_mux_send_tx_slot(
+    mut slot: BtMuxSlot,
+    data: [u8],
+) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if data.len == 0u64 {
+        return
+    }
+    if slot.tx_off < slot.tx_buf.len() {
+        bt_mux_queue_tx_bytes(mut slot, data)
+        bt_mux_flush_tx_slot(mut slot)
+        return
+    }
+    if slot.local.has_pending_tx() {
+        let (_, flush_err) = dm_flush_local_tx_status(mut slot.local)
+        if flush_err {
+            slot.local.clear_tx()
+            return
+        }
+    }
+    let sent: u64 = 0u64
+    while sent < data.len {
+        let rem: u64 = data.len - sent
+        let used_now: u64 = slot.local.pending_tx_len()
+        let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
+            ui.terminal.TX_QUEUE_CAP_BYTES - used_now
+        } else {
+            0u64
+        }
+        let take_now: u64 = if room_now < rem { room_now } else { rem }
+        if take_now == 0u64 {
+            break
+        }
+        let hard_err: bool = false
+        let sent_ok: bool = dm_try_send_tx_slice(mut slot.local, data[sent..(sent + take_now)], mut hard_err)
+        if sent_ok {
+            sent += take_now
+        } else if hard_err {
+            slot.local.clear_tx()
+            return
+        } else {
+            break
+        }
+    }
+    if sent < data.len {
+        bt_mux_queue_tx_bytes(mut slot, data[sent..data.len])
+    }
+}
+
+priv fn bt_mux_push_output_slice(mut out: Vec<BtMuxEvent>, mux_id: u64, data: [u8]) {
+    if data.len == 0u64 {
+        return
+    }
+    match out.try_pop() {
+        .Some(prev) => {
+            match move prev {
+                .Output { mux_id: prev_id, bytes: prev_bytes } => {
+                    if prev_id == mux_id
+                        && prev_bytes.len() <= bt_MUX_COALESCE_MAX_BYTES
+                        && data.len <= bt_MUX_COALESCE_MAX_BYTES - prev_bytes.len()
+                    {
+                        let merged: std.bytes.Bytes = move prev_bytes
+                        merged.push_bytes(data)
+                        out.push(BtMuxEvent.Output { mux_id: prev_id, bytes: move merged })
+                        return
+                    }
+                    out.push(BtMuxEvent.Output { mux_id: prev_id, bytes: move prev_bytes })
+                }
+                other => {
+                    out.push(move other)
+                }
+            }
+        }
+        .None => {}
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    chunk.push_bytes(data)
+    out.push(BtMuxEvent.Output { mux_id, bytes: move chunk })
+}
+
+priv fn bt_mux_push_event(mut out: Vec<BtMuxEvent>, move ev: BtMuxEvent) {
+    match move ev {
+        .Output { mux_id, bytes } => {
+            if bytes.len() == 0u64 {
+                return
+            }
+            match out.try_pop() {
+                .Some(prev) => {
+                    match move prev {
+                        .Output { mux_id: prev_id, bytes: prev_bytes } => {
+                            if prev_id == mux_id
+                                && prev_bytes.len() <= bt_MUX_COALESCE_MAX_BYTES
+                                && bytes.len() <= bt_MUX_COALESCE_MAX_BYTES - prev_bytes.len()
+                            {
+                                let merged: std.bytes.Bytes = move prev_bytes
+                                merged.push_bytes(bytes.view_of())
+                                out.push(BtMuxEvent.Output { mux_id: prev_id, bytes: move merged })
+                                return
+                            }
+                            out.push(BtMuxEvent.Output { mux_id: prev_id, bytes: move prev_bytes })
+                        }
+                        other => {
+                            out.push(move other)
+                        }
+                    }
+                }
+                .None => {}
+            }
+            out.push(BtMuxEvent.Output { mux_id, bytes: move bytes })
+        }
+        other => {
+            out.push(move other)
+        }
+    }
+}
+
+/// Entry point for the single-thread multiplexed PTY worker.
+///
+/// Mirrors `dm_local_worker`'s inline-fork guard so running on the UI thread leaves `poller_init`
+/// intact, sets `inline_fallback = true`, releases its handle, and returns immediately.
+priv fn bt_mux_worker_main(
+    parent_tid: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+) needs { pty.PtySys, DmHostPostSys, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock } {
+    if std.perf.thread_id() == parent_tid {
+        std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+            stb[0u64].inline_fallback = true
+        })
+        bt_mux_release_shared(move shared)
+        return
+    }
+    let poller_opt: Option<std.sys.Poller> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<std.sys.Poller>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<std.sys.Poller> {
+        std.mem.replace(mut stb[0u64].poller_init, .None)
+    })
+    let .Some(poller) = move poller_opt else {
+        bt_mux_release_shared(move shared)
+        return
+    }
+    let slots: Vec<BtMuxSlot> = Vec.new<BtMuxSlot>()
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
+    let out_events: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+    let queued_snap: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let batch_rx_bytes: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let hosts_to_wake: Vec<u64> = Vec.new<u64>()
+    let reported_poll_err: bool = false
+    let last_io_ns: u64 = 0u64
+    loop {
+        let step_opt: Option<Vec<BtMuxCmd>> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<Vec<BtMuxCmd>>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<Vec<BtMuxCmd>> {
+            if stb[0u64].shutdown {
+                .None
+            } else {
+                let taken: Vec<BtMuxCmd> = std.mem.replace(mut stb[0u64].cmds, Vec.new<BtMuxCmd>())
+                queued_snap.clear()
+                for pair in stb[0u64].queued_rx_bytes {
+                    queued_snap.push(pair)
+                }
+                .Some(move taken)
+            }
+        })
+        let .Some(cmds) = move step_opt else {
+            break
+        }
+        let had_cmds: bool = cmds.len() > 0u64
+        for cmd in move cmds {
+            match move cmd {
+                .Add { mux_id, local } => {
+                    bt_mux_remove_slot(mut slots, mut poller, mux_id)
+                    let pty_fd: i32 = match local.wait_handle().as_raw_fd() {
+                        .Some(fd) => fd,
+                        .None => -1i32,
+                    }
+                    slots.push(BtMuxSlot {
+                        mux_id,
+                        local: move local,
+                        tx_buf: std.bytes.Bytes.new(),
+                        tx_off: 0u64,
+                        fd: pty_fd,
+                        reg_state: 0u8,
+                        draining: false,
+                        closed_sent: false,
+                        last_pw: false,
+                        last_pw_check_ns: 0u64,
+                    })
+                }
+                .Remove { mux_id } => {
+                    bt_mux_remove_slot(mut slots, mut poller, mux_id)
+                }
+                .Send { mux_id, bytes } => {
+                    if bytes.len() > 0u64 {
+                        if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
+                            if !slots[idx].draining {
+                                bt_mux_send_tx_slot(mut slots[idx], bytes.view_of())
+                            }
+                        }
+                    }
+                }
+                .Resize { mux_id, size, pixels } => {
+                    if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
+                        if !slots[idx].draining {
+                            try {
+                                slots[idx].local.resize(size, pixels)?
+                            } catch {
+                                err => dm_report_io("PTY resize failed", err)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let hit_read_cap: bool = false
+        let need_reap_poll: bool = false
+        let now_ns: u64 = if slots.len() > 0u64 { std.sys.Clock.now() } else { 0u64 }
+        batch_rx_bytes.clear()
+        let i: u64 = 0u64
+        while i < slots.len() {
+            let slot_id: u64 = slots[i].mux_id
+            let removed: bool = false
+            if !slots[i].draining {
+                if slots[i].tx_off < slots[i].tx_buf.len() || slots[i].local.has_pending_tx() {
+                    bt_mux_flush_tx_slot(mut slots[i])
+                }
+                let cur_queued: u64 = bt_mux_get_queued(queued_snap, slot_id)
+                if cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                    rx_buf.clear()
+                    let reads: u64 = 0u64
+                    let saw_more: bool = false
+                    while reads < dm_POSIX_RETRY_READS && rx_buf.len() < bt_MUX_READ_CAP && cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                        let status: ui.terminal.PollRead = try {
+                            slots[i].local.poll_read(mut rx_buf)?
+                        } catch {
+                            err => {
+                                dm_report_io("PTY read failed", err)
+                                ui.terminal.PollRead.Eof
+                            }
+                        }
+                        match status {
+                            .Ready(n) => {
+                                reads += 1u64
+                                cur_queued += n
+                                if reads >= dm_POSIX_RETRY_READS || rx_buf.len() >= bt_MUX_READ_CAP {
+                                    saw_more = true
+                                }
+                            }
+                            .Pending => {
+                                break
+                            }
+                            .Eof => {
+                                slots[i].draining = true
+                                dm_shrink_tx_out(mut slots[i].tx_buf, mut slots[i].tx_off)
+                                let sfd: i32 = slots[i].fd
+                                let reg: u8 = slots[i].reg_state
+                                if sfd >= 0i32 && reg != 0u8 {
+                                    let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
+                                    let _ = dm_sync_pty_watch_token(mut poller, sfd, tok, 0u8, mut reg)
+                                    slots[i].reg_state = reg
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if rx_buf.len() > 0u64 {
+                        let got: u64 = rx_buf.len()
+                        bt_mux_push_output_slice(mut out_events, slot_id, rx_buf.view_of())
+                        bt_mux_add_queued(mut batch_rx_bytes, slot_id, got)
+                        bt_mux_add_queued(mut queued_snap, slot_id, got)
+                        if rx_buf.cap() > bt_MUX_READ_CAP * 4u64 {
+                            rx_buf = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
+                        } else {
+                            rx_buf.clear()
+                        }
+                    }
+                    if saw_more && !slots[i].draining && cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                        hit_read_cap = true
+                    }
+                }
+                if !slots[i].draining {
+                    let last_pw_ns: u64 = slots[i].last_pw_check_ns
+                    if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
+                        slots[i].last_pw_check_ns = now_ns
+                        let pw: bool = slots[i].local.line_mode().is_password_prompt()
+                        if pw != slots[i].last_pw {
+                            slots[i].last_pw = pw
+                            out_events.push(BtMuxEvent.Password { mux_id: slot_id, enabled: pw })
+                        }
+                    }
+                }
+            }
+            if slots[i].draining {
+                match slots[i].local.try_wait() {
+                    .Some(st) => {
+                        let status: str = dm_format_exit_status(st)
+                        out_events.push(BtMuxEvent.Exited { mux_id: slot_id, exit_status: st, status: move status })
+                        match slots.try_remove(i) {
+                            .Some(slot) => {
+                                let BtMuxSlot { local, fd, reg_state, .. } = move slot
+                                if fd >= 0i32 && reg_state != 0u8 {
+                                    let _ = dm_deregister_pty_watch(mut poller, fd)
+                                }
+                                let _ = ui.terminal.LocalSession.close(move local)
+                            }
+                            .None => {}
+                        }
+                        removed = true
+                    }
+                    .None => {
+                        need_reap_poll = true
+                        if !slots[i].closed_sent {
+                            out_events.push(BtMuxEvent.StreamClosed { mux_id: slot_id })
+                            slots[i].closed_sent = true
+                        }
+                    }
+                }
+            }
+            if !removed {
+                i += 1u64
+            }
+        }
+        if (had_cmds || out_events.len() > 0u64) && (std.os.target() is .Windows) {
+            last_io_ns = if now_ns > 0u64 { now_ns } else { std.sys.Clock.now() }
+        }
+        if out_events.len() > 0u64 {
+            hosts_to_wake.clear()
+            let should_wake: bool = false
+            std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+                let pending: Vec<BtMuxEvent> = std.mem.replace(mut out_events, Vec.new<BtMuxEvent>())
+                for ev in move pending {
+                    bt_mux_push_event(mut stb[0u64].events, move ev)
+                }
+                for pair in batch_rx_bytes {
+                    bt_mux_add_queued(mut stb[0u64].queued_rx_bytes, pair.0, pair.1)
+                }
+                queued_snap.clear()
+                for pair in stb[0u64].queued_rx_bytes {
+                    queued_snap.push(pair)
+                }
+                if !stb[0u64].wake_posted && stb[0u64].host_handles.len() > 0u64 {
+                    stb[0u64].wake_posted = true
+                    should_wake = true
+                    for h in stb[0u64].host_handles {
+                        hosts_to_wake.push(h)
+                    }
+                }
+            })
+            if should_wake {
+                let any_woke: bool = false
+                for h in hosts_to_wake {
+                    if dm_wake_ui(h) {
+                        any_woke = true
+                    }
+                }
+                if !any_woke {
+                    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+                        stb[0u64].wake_posted = false
+                    })
+                }
+            }
+        }
+        let need_short_poll: bool = false
+        let watch_has_unwanted: bool = false
+        let wi: u64 = 0u64
+        while wi < slots.len() {
+            let slot_id: u64 = slots[wi].mux_id
+            let slot_fd: i32 = slots[wi].fd
+            let is_draining: bool = slots[wi].draining
+            let want: u8 = if is_draining {
+                0u8
+            } else {
+                let read_paused: bool = bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
+                let has_tx: bool = slots[wi].local.has_pending_tx() || slots[wi].tx_off < slots[wi].tx_buf.len()
+                if read_paused {
+                    if has_tx { 3u8 } else { 0u8 }
+                } else if has_tx {
+                    2u8
+                } else {
+                    1u8
+                }
+            }
+            if slot_fd < 0i32 {
+                if !is_draining && want != 0u8 {
+                    need_short_poll = true
+                }
+            } else {
+                let reg: u8 = slots[wi].reg_state
+                let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
+                let ok: bool = dm_sync_pty_watch_token(mut poller, slot_fd, tok, want, mut reg)
+                slots[wi].reg_state = reg
+                if !ok {
+                    need_short_poll = true
+                    if dm_watch_has_unwanted(reg, want) {
+                        watch_has_unwanted = true
+                    }
+                }
+            }
+            wi += 1u64
+        }
+        if hit_read_cap {
+            continue
+        }
+        let timeout_ns: Option<u64> = if need_short_poll {
+            let win_active: bool = (std.os.target() is .Windows)
+                && last_io_ns > 0u64
+                && now_ns >= last_io_ns
+                && dm_elapsed_ns(last_io_ns, now_ns) < bt_MUX_WIN_ACTIVE_WINDOW_NS
+            .Some(if win_active { bt_MUX_WIN_ACTIVE_POLL_NS } else { bt_MUX_SHORT_POLL_NS })
+        } else if need_reap_poll {
+            .Some(dm_EXIT_REAP_POLL_NS)
+        } else if slots.len() > 0u64 {
+            .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
+        } else {
+            .None
+        }
+        if watch_has_unwanted {
+            dm_sleep_backoff_ms((bt_MUX_SHORT_POLL_NS + 999_999u64) / 1_000_000u64)
+        } else if !dm_poll_wait(mut poller, mut poll_events, timeout_ns, mut reported_poll_err) {
+            dm_sleep_backoff_ms(20u64)
+        }
+    }
+    for slot in move slots {
+        let BtMuxSlot { local, fd, reg_state, .. } = move slot
+        if fd >= 0i32 && reg_state != 0u8 {
+            let _ = dm_deregister_pty_watch(mut poller, fd)
+        }
+        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+    }
+    dm_close_poller(mut poller)
+    bt_mux_release_shared(move shared)
+}

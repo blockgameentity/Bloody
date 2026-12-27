@@ -1,0 +1,3250 @@
+/// blood-tools proof: init snippets for zsh/bash/fish with the interactive-only guard and the
+/// ready/only/all selections, the shim+unshim lifecycle (mode, marker, foreign refusal), real
+/// POSIX execution of a generated shim (blood hit, real no-match exit 1 that must NOT fall back,
+/// exit 2 fallback with a log line, BLOOD_SHIM_OFF bypass, two shim dirs on PATH that must not
+/// ping-pong, with and without dd on PATH, wildcard entries on PATH), the stderr contract a
+/// fallback owes the caller (Blood's diagnostic is dropped when the real tool answers, and
+/// replayed verbatim when nothing falls back, with the scratch file cleaned up either way), the
+/// no-mktemp path where stderr cannot be parked and the shim adds nothing of its own, the
+/// --no-fallback shim that never parks stderr at all, the jq-only exit-3 fallback that every
+/// other shim leaves alone, the quoted PATH hint a shell can run, what is_shim refuses (a link,
+/// a FIFO, a big file, a marker off line 2), a 0600 shim file repaired to executable, a symlink
+/// in the shim dir refused rather than replaced, CLI flag conflict validation, and status rows
+/// in both the human table and JSON.
+namespace blood_tools
+
+/// Create a new executable file at `path` with `content`, failing with `Exists` if any entry is
+/// already present, without exposing an incomplete file or another binary at `path`. Publishes a
+/// staged sibling through [[write_exec_with]] with [[Publish]] / `Publish.CreateOnly` (hard-link
+/// publication via `link_os`); see [[write_exec_with]] and [[WriteError]] for the staging and
+/// cleanup contract. Post-publication staging-cleanup or parent-directory flush failures leave
+/// the published file in place and are mapped to `std.sys.IoError`.
+priv fn write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        write_exec_with(path, content, .CreateOnly)?
+    } catch {
+        WriteError.Io { error } => fail error,
+        WriteError.Cleanup { tmp, kind } => fail std.sys.io(kind, tmp),
+        WriteError.SyncDir { dir, kind } => fail std.sys.io(kind, dir),
+    }
+}
+
+/// Turn \x01 into a literal shell dollar inside interpolated test-fixture strings.
+priv fn dollars(s: str) -> str {
+    std.text.replace(s, "\x01", "$")
+}
+
+/// The registry row a standard or b-star name names.
+fn tid(name: str) -> ToolId fails { Fault } {
+    ToolId.named(name)?
+}
+
+/// The registry-order tools the names name.
+fn tids(names: [str]) -> Vec<ToolId> fails { Fault } {
+    resolve_names(strvec(names))?
+}
+
+fn strvec(xs: [str]) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for x in xs { v.push(x.clone()) }
+    v
+}
+
+fn code(out: std.sys.Output) -> u8 {
+    match out.status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { .. } => 128u8,
+        std.sys.Exit.Unknown => 255u8,
+    }
+}
+
+/// Run the shim file directly through /bin/sh with args, the given environment and a timeout.
+fn exec_via_sh(shim: str, args: Vec<str>, env: Vec<str>, timeout_s: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, shim.clone())
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    if timeout_s > 0 { cmd.timeout_ns = timeout_s * 1000000000u64 }
+    cmd.env = Option.Some(env.clone())
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Run script through /bin/sh (so PATH resolves the shim by name), with env and a timeout.
+fn exec_via_shell(script: str, env: Vec<str>, timeout_s: u64) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.shell_command(script.clone())
+    if timeout_s > 0 { cmd.timeout_ns = timeout_s * 1000000000u64 }
+    cmd.env = Option.Some(env.clone())
+    std.sys.Process.run_status(cmd)?
+}
+
+fn real_mock() -> str {
+    dollars("#!/bin/sh\necho \"REAL \x01@\"\n")
+}
+
+fn blood_mock() -> str {
+    dollars("#!/bin/sh\ncase \"\x011\" in\n  --boom) exit 2 ;;\n  nomatch) echo BLOODNOMATCH >&2; exit 1 ;;\n  *) echo \"BLOOD \x01@\" ;;\nesac\n")
+}
+
+/// A Blood mock that also writes a diagnostic on stderr: --boom exits 2 (the fault every drop-in
+/// answers that way), --compile exits 3 (what bjq answers for a missing builtin or a filter that
+/// will not compile), --bad exits 1 (a real no-match) and --warn answers a hit on exit 0 after
+/// writing a diagnostic of its own.
+fn noisy_blood_mock() -> str {
+    dollars("#!/bin/sh\ncase \"\x011\" in\n  --boom) echo BLOODERR2 >&2; exit 2 ;;\n  --compile) echo BLOODERR3 >&2; exit 3 ;;\n  --bad) echo BLOODERR1 >&2; exit 1 ;;\n  --warn) echo BLOODWARN >&2; echo \"BLOOD \x01@\" ;;\n  *) echo \"BLOOD \x01@\" ;;\nesac\n")
+}
+
+/// A directory holding exactly the named host tools as symlinks, so a child PATH still carries
+/// mktemp, cat and rm while the standard tool under test stays unfindable. Answers whether every
+/// name resolved and linked.
+fn link_tools(dir: str, names: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ok: bool = true
+    for name in names {
+        let src: str = std.sys.which(name.clone(), std.sys.WhichMode.BinaryOnly) ?? ""
+        if src.len == 0 { ok = false }
+        if src.len > 0 {
+            if !make_symlink(src, "$dir/$name") { ok = false }
+        }
+    }
+    ok
+}
+
+/// Creates the FIFO `path` through `mkfifo` (a shim dir can hold one by accident).
+fn make_fifo(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd: std.sys.Command = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, path)
+    try { let _o: std.sys.Output = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+}
+
+/// Creates the symbolic link `link` pointing at `target` through `ln -s`.
+fn make_symlink(target: str, link: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link)
+    try { let _o: std.sys.Output = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+}
+
+/// The first line of s containing needle, trimmed, or "" when no line carries it.
+fn line_containing(s: str, needle: str) -> str {
+    let n: u64 = s.len
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i > n { break }
+        let at_end: bool = i == n
+        let is_nl: bool = if at_end { false } else { s.byte(i) == 10 }
+        if at_end || is_nl {
+            let line: str = s[start..i]
+            if line.contains(needle) { return line.trim() }
+            start = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry & CLI validation
+// ---------------------------------------------------------------------------------------------
+
+test "registry and help report 0.2.1 and the five shipped tools only" {
+    assert VERSION == "0.2.1"
+    assert TOOLS.len == 5
+    assert known_tools_line() == "  known: rg fd du jq awk (or bgrep bfd bdu bjq bawk)"
+    assert HELP.contains("Version 0.2.1.")
+    assert HELP.contains("drop-in ready set: rg fd.")
+    assert HELP.contains("rg fd du jq awk (or bgrep bfd bdu bjq bawk)")
+}
+
+test "init, shim and unshim refuse conflicting --all combinations and empty --only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-cli")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+
+        assert dispatch(strvec(["init", "zsh", "--all", "--only", "rg"])) == 2
+        assert dispatch(strvec(["init", "zsh", "--only", ""])) == 2
+        assert dispatch(strvec(["init", "zsh", "--only", ",,,"])) == 2
+        assert dispatch(strvec(["shim", "--dir", dir.clone(), "--all", "rg"])) == 2
+        assert dispatch(strvec(["shim", "--dir", dir.clone(), "--all", "nope"])) == 2
+        assert dispatch(strvec(["unshim", "--dir", dir.clone(), "--all", "rg"])) == 2
+    }
+}
+
+test "ToolId names each registry row by standard or b-star name and refuses any other name" {
+    assert ToolId.all().len() == TOOLS.len
+    assert tid("rg")? == tid("bgrep")?
+    assert tid("awk")?.standard() == "awk"
+    assert tid("bawk")?.blood() == "bawk"
+    assert tid("du")?.tier() is Tier.Preview
+    assert tid("jq")?.tier() is Tier.Preview
+    assert tid("jq")?.exit3()
+    assert !tid("rg")?.exit3()
+    assert !tid("fd")?.exit3()
+    assert !tid("du")?.exit3()
+    assert !tid("awk")?.exit3()
+    let ready: Vec<ToolId> = ToolId.ready()
+    assert ready.len() == 2
+    assert ready[0].standard() == "rg"
+    assert ready[1].standard() == "fd"
+    let picked: Vec<ToolId> = tids(["bawk", "rg", "awk"])?
+    assert picked.len() == 2
+    assert picked[0].standard() == "rg"
+    assert picked[1].standard() == "awk"
+    let missing: str = try {
+        let _ = ToolId.named("grep")?
+        ""
+    } catch {
+        Fault.Unknown { name } => name,
+        Fault.Shell { name } => name,
+        Fault.Usage { msg } => msg,
+    }
+    assert missing == "grep"
+}
+
+/// The `cli.Usage` message `parse_cli` reports for args, or `""` when parsing succeeds.
+fn cli_usage_msg(args: [str]) -> (u8, str) {
+    try {
+        let _ = parse_cli(strvec(args))?
+        (0u8, "")
+    } catch {
+        u => (u.code, u.message.clone()),
+    }
+}
+
+test "parse_cli parses subcommands, last-wins value options, switches, help and version via std.cli" {
+    let parsed: Command = parse_cli(strvec(["shim", "rg", "--dir=/a", "--no-fallback", "fd", "--dir", "/b"]))?
+    match parsed {
+        Command.Shim { all, no_fallback, dir, tools } => {
+            assert !all
+            assert no_fallback
+            assert (dir ?? "") == "/b"
+            assert tools.len() == 2
+            assert tools[0] == "rg"
+            assert tools[1] == "fd"
+        },
+        _ => assert false,
+    }
+    let st: Command = parse_cli(strvec(["status", "--json", "--dir=/s", "--log=/l1", "--log", "/l2"]))?
+    match st {
+        Command.Status { json, dir, log } => {
+            assert json
+            assert (dir ?? "") == "/s"
+            assert (log ?? "") == "/l2"
+        },
+        _ => assert false,
+    }
+    let (vc, vm): (u8, str) = cli_usage_msg(["--version"])
+    assert vc == 0
+    assert vm == "blood-tools $VERSION\n"
+    let (vsc, _): (u8, str) = cli_usage_msg(["-V"])
+    assert vsc == 0
+    let (hc, hm): (u8, str) = cli_usage_msg(["--help"])
+    assert hc == 0
+    assert hm.contains("init")
+    assert hm.contains("shim")
+    assert hm.contains("unshim")
+    assert hm.contains("status")
+    assert hm.contains("Version $VERSION.")
+    let (shc, shm): (u8, str) = cli_usage_msg(["shim", "--help"])
+    assert shc == 0
+    assert shm.contains("--no-fallback")
+    assert (parse_cli(strvec(["version"]))? is Command.Version)
+    assert (parse_cli(strvec(["help"]))? is Command.Help)
+}
+
+test "parse_cli refuses missing values, unknown flags, unexpected words and missing subcommands" {
+    let (mc, mm): (u8, str) = cli_usage_msg(["status", "--log"])
+    assert mc == 2
+    assert mm.contains("--log")
+    let (uc, um): (u8, str) = cli_usage_msg(["init", "zsh", "--json"])
+    assert uc == 2
+    assert um.contains("--json")
+    let (ec, em): (u8, str) = cli_usage_msg(["init", "zsh", "bash", "--only"])
+    assert ec == 2
+    assert em.contains("bash")
+    let (sc, sm): (u8, str) = cli_usage_msg(["status", "extra", "--dir"])
+    assert sc == 2
+    assert sm.contains("extra")
+    let (ac, am): (u8, str) = cli_usage_msg(["status", "--all"])
+    assert ac == 2
+    assert am.contains("--all")
+    let (nc, _): (u8, str) = cli_usage_msg([])
+    assert nc == 2
+    let (fc, fm): (u8, str) = cli_usage_msg(["frob"])
+    assert fc == 2
+    assert fm.contains("frob")
+}
+
+test "every subcommand answers a bad command line with exit 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-usage")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let nothing: Vec<str> = Vec.new()
+        assert dispatch(nothing) == 2
+        assert dispatch(strvec(["frob"])) == 2
+        assert dispatch(strvec(["init"])) == 2
+        assert dispatch(strvec(["init", "zsh", "bash"])) == 2
+        assert dispatch(strvec(["init", "tcsh"])) == 2
+        assert dispatch(strvec(["init", "zsh", "--only"])) == 2
+        assert dispatch(strvec(["init", "zsh", "--only=nope"])) == 2
+        assert dispatch(strvec(["init", "zsh", "--only=rg"])) == 0
+        assert dispatch(strvec(["shim", "--dir"])) == 2
+        assert dispatch(strvec(["shim", "--json", "--dir", dir.clone()])) == 2
+        assert dispatch(strvec(["unshim", "--dir", dir.clone(), "nope"])) == 2
+        assert dispatch(strvec(["status", "extra"])) == 2
+        assert dispatch(strvec(["status", "--all"])) == 2
+        assert dispatch(strvec(["status", "--dir"])) == 2
+        assert dispatch(strvec(["status", "--json", "--dir=$dir", "--log", "$dir/none.log"])) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------------------------
+
+test "init zsh, bash and fish each carry their interactive-only guard and the ready aliases" {
+    let z: str = init_snippet("zsh", ToolId.ready())?
+    assert z.contains("[[ -o interactive ]]")
+    assert z.contains("alias rg='bgrep'")
+    assert z.contains("alias fd='bfd'")
+    assert !z.contains("alias du=")
+    assert !z.contains("alias jq=")
+
+    let b: str = init_snippet("bash", ToolId.ready())?
+    assert b.contains("case $- in")
+    assert b.contains("*i*)")
+    assert b.contains("alias rg='bgrep'")
+
+    let f: str = init_snippet("fish", ToolId.ready())?
+    assert f.contains("if status is-interactive")
+    assert f.contains("alias rg bgrep")
+}
+
+test "init --all covers the five-tool suite and --only narrows to the names asked" {
+    let all: str = init_snippet("zsh", ToolId.all())?
+    let names: [str; 5] = ["rg", "fd", "du", "jq", "awk"]
+    for nm in names {
+        let needle: str = "alias $nm="
+        assert all.contains(needle)
+    }
+    let only: Vec<ToolId> = resolve_only("rg,jq")?
+    let s: str = init_snippet("zsh", only)?
+    assert s.contains("alias rg='bgrep'")
+    assert s.contains("alias jq='bjq'")
+    assert !s.contains("alias fd=")
+    let mixed: Vec<ToolId> = resolve_only("fd,bfd,du")?
+    assert mixed.len() == 2
+}
+
+test "an unknown --only name fails with the offending name, and a bad shell is refused" {
+    let caught: str = try {
+        let _ = resolve_only("rg,nope")?
+        ""
+    } catch {
+        Fault.Unknown { name } => name,
+        Fault.Shell { name } => name,
+        Fault.Usage { msg } => msg,
+    }
+    assert caught == "nope"
+    let badshell: str = try {
+        let _ = init_snippet("tcsh", ToolId.ready())?
+        ""
+    } catch {
+        Fault.Shell { name } => name,
+        Fault.Unknown { name } => name,
+        Fault.Usage { msg } => msg,
+    }
+    assert badshell == "tcsh"
+}
+
+// ---------------------------------------------------------------------------------------------
+// shim / unshim lifecycle
+// ---------------------------------------------------------------------------------------------
+
+test "shim_script carries the marker and write_exec makes a real 0755 executable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-shim")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let script: str = shim_script(tid("rg")?, dir.clone(), true)
+        assert script.contains("# blood-tools-shim v1 (rg -> bgrep)")
+        assert script.contains("find_cmd")
+        let p: str = "$dir/rg"
+        write_exec(p.clone(), script)?
+        let st: std.sys.Stat = std.sys.Fs.stat(p.clone())?
+        assert (st.mode & 73u16) != 0u16
+        assert is_shim(p.clone())
+    }
+}
+
+test "shim_apply installs shims, refuses a foreign file and never overwrites it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-apply")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let rc: u8 = shim_apply(dir.clone(), tids(["rg"])?, true)
+        assert rc == 0
+        assert is_shim("$dir/rg")
+        std.sys.Fs.write("$dir/fd".clone(), std.bytes.of_str("foreign-content\n"))?
+        let rc2: u8 = shim_apply(dir.clone(), tids(["fd"])?, true)
+        assert rc2 == 1
+        let kept: str = std.sys.Fs.read_text("$dir/fd".clone())?
+        assert kept == "foreign-content\n"
+    }
+}
+
+test "shim_apply makes an existing 0600 shim file executable again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-mode")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let p: str = "$dir/rg"
+        // std.sys.Fs.write lands a fresh file 0600: our bytes, but nothing a shell would run.
+        std.sys.Fs.write(p.clone(), std.bytes.of_str(shim_script(tid("rg")?, dir.clone(), true)))?
+        let before: std.sys.Stat = std.sys.Fs.stat(p.clone())?
+        assert is_shim(p.clone())
+        assert (before.mode & 73u16) == 0u16
+        let rc: u8 = shim_apply(dir.clone(), tids(["rg"])?, true)
+        assert rc == 0
+        let after: std.sys.Stat = std.sys.Fs.stat(p.clone())?
+        assert (after.mode & 73u16) != 0u16
+        assert is_shim(p.clone())
+    }
+}
+
+test "unshim removes only our shims and refuses to delete a foreign file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-unshim")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let _ = shim_apply(dir.clone(), tids(["rg", "awk"])?, true)
+        assert is_shim("$dir/rg")
+        assert is_shim("$dir/awk")
+        std.sys.Fs.write("$dir/fd".clone(), std.bytes.of_str("foreign\n"))?
+        let rc: u8 = dispatch(strvec(["unshim", "--dir", dir.clone(), "rg"]))
+        assert rc == 0
+        assert !(std.sys.Fs.exists("$dir/rg".clone()) ?? true)
+        let rc2: u8 = dispatch(strvec(["unshim", "--dir", dir.clone(), "fd"]))
+        assert rc2 == 1
+        assert (std.sys.Fs.exists("$dir/fd".clone()) ?? false)
+        let rc3: u8 = dispatch(strvec(["unshim", "--dir", dir.clone(), "--all"]))
+        assert rc3 == 0
+        assert !(std.sys.Fs.exists("$dir/awk".clone()) ?? true)
+        assert (std.sys.Fs.exists("$dir/fd".clone()) ?? false)
+    }
+}
+
+priv layer BtDenyListFs(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == blocked {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "unshim exits 0 only on NotFound and exits 1 on other list errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-unshim-err")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let missing: str = td.join("missing")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(strvec(["unshim", "--dir", missing, "--all"])) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no shim dir")
+
+        let blocked: str = absolute_dir(td.path())
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_denied: u8 = provide { BtDenyListFs(blocked) } {
+            dispatch(strvec(["unshim", "--dir", blocked.clone(), "--all"]))
+        }
+        assert rc_denied == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not read shim dir")
+
+        let not_dir: str = td.join("regular-file")?
+        std.sys.Fs.write(not_dir, std.bytes.of_str("x"))?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(strvec(["unshim", "--dir", not_dir])) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not read shim dir")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real POSIX execution of a generated shim
+// ---------------------------------------------------------------------------------------------
+
+test "a generated shim runs the Blood mock, and a real no-match exit 1 never falls back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-exec")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log"])
+
+        let ok: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["hello"]), env.clone(), 10)?
+        assert code(ok) == 0
+        assert ok.stdout.contains("BLOOD hello")
+
+        let nom: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["nomatch"]), env.clone(), 10)?
+        assert code(nom) == 1
+        assert !nom.stdout.contains("REAL")
+        let log_text: str = read_optional(log.clone())
+        assert log_text.len() == 0
+    }
+}
+
+test "exit 2 falls back to the real tool and writes one log line; BLOOD_SHIM_OFF bypasses" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-fallback")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log"])
+
+        let fb: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env.clone(), 10)?
+        assert code(fb) == 0
+        assert fb.stdout.contains("REAL --boom")
+        let logged: str = read_optional(log.clone())
+        assert count_tool(logged, "rg") == 1
+        assert logged.contains("reason=exit2")
+
+        let off_env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_OFF=1"])
+        let off: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["-n", "--hidden", "--flag=1", "hi"]), off_env, 10)?
+        assert code(off) == 0
+        assert off.stdout == "REAL -n --hidden --flag=1 hi\n"
+    }
+}
+
+test "an exit-2 fallback drops the Blood diagnostic and still streams the real tool's stdout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-quiet")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        let fb: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env, 10)?
+        assert code(fb) == 0
+        assert fb.stdout.contains("REAL --boom")
+        // The caller asked rg for a search, not for bjq's/bgrep's view of a flag it could not read:
+        // not one byte of Blood's diagnostic survives a run the real tool answered.
+        assert fb.stderr.len == 0
+        assert !fb.stderr.contains("BLOODERR2")
+        let logged: str = read_optional(log.clone())
+        assert count_tool(logged, "rg") == 1
+        assert logged.contains("reason=exit2")
+        // The scratch file stderr was parked in is gone once the fallback ran.
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+test "a run that never falls back replays the Blood binary's stderr verbatim, exit status and all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-verbatim")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        // Exit 1 is a real no-match: the shim never falls back, so nothing the Blood tool said is
+        // dropped and the caller reads it byte for byte.
+        let bad: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--bad"]), env, 10)?
+        assert code(bad) == 1
+        assert bad.stderr == "BLOODERR1\n"
+        assert !bad.stdout.contains("REAL")
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+
+        // Exit 2 with no real tool on PATH is still the Blood tool's own failure: replay, not silence.
+        let only: str = td.join("only")?
+        std.sys.Fs.make_dir_all(only.clone())?
+        write_exec("$only/bgrep".clone(), noisy_blood_mock())?
+        let util: str = td.join("util")?
+        std.sys.Fs.make_dir_all(util.clone())?
+        assert link_tools(util.clone(), strvec(["mktemp", "dd", "cat", "rm"]))
+        let no_real: Vec<str> = strvec(["PATH=$shims:$only:$util", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+        let unmatched: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), no_real, 10)?
+        assert code(unmatched) == 2
+        assert unmatched.stderr == "BLOODERR2\n"
+        assert !unmatched.stdout.contains("REAL")
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+        let left2: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left2.len() == 0
+    }
+}
+
+test "an exit 0 hit replays its own diagnostic and leaves the Blood stdout untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-hit")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        // A hit is the caller's own answer, so nothing is retried: stdout arrives as the Blood tool
+        // wrote it, not from a buffer, and the diagnostic it wrote is replayed rather than swallowed
+        // with the scratch file. Exit 0 parks stderr exactly as 1 and 2 do.
+        let warn: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--warn"]), env, 10)?
+        assert code(warn) == 0
+        assert warn.stdout == "BLOOD --warn\n"
+        assert warn.stderr == "BLOODWARN\n"
+        assert !warn.stdout.contains("REAL")
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+test "with no mktemp the shim fails closed on exit 2 and still falls back silently when missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-nomktemp")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        // A PATH of nothing but the shim dir and the two mocks: no mktemp/dd/cat/rm to prove stdout
+        // stayed empty, so exit 2 fails closed instead of risking replay, and Blood's stderr passes
+        // straight through with no extra shim diagnostic.
+        let log: str = td.join("nolog/fb.log")?
+        let env: Vec<str> = strvec(["PATH=$shims:$bin", "BLOOD_SHIM_LOG=$log"])
+        let no_fb: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env.clone(), 10)?
+        assert code(no_fb) == 2
+        assert !no_fb.stdout.contains("REAL")
+        assert no_fb.stderr == "BLOODERR2\n"
+        assert !(std.sys.Fs.exists(log.clone()) ?? true)
+        assert !(std.sys.Fs.exists(td.join("nolog")?.clone()) ?? true)
+
+        // When the Blood binary is absent altogether, nothing ran so fallback still succeeds, and a
+        // log under a missing directory stays silent.
+        let only_real: str = td.join("only_real")?
+        std.sys.Fs.make_dir_all(only_real.clone())?
+        write_exec("$only_real/rg".clone(), real_mock())?
+        let env_miss: Vec<str> = strvec(["PATH=$shims:$only_real", "BLOOD_SHIM_LOG=$log"])
+        let miss: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env_miss, 10)?
+        assert code(miss) == 0
+        assert miss.stdout.contains("REAL --boom")
+        assert miss.stderr.len == 0
+        assert !(std.sys.Fs.exists(log.clone()) ?? true)
+        assert !(std.sys.Fs.exists(td.join("nolog")?.clone()) ?? true)
+    }
+}
+
+test "the jq shim also falls back on exit 3, and no other shim reads 3 as a fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-jq3")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/jq".clone(), real_mock())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bjq".clone(), noisy_blood_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/jq".clone(), shim_script(tid("jq")?, shims.clone(), true))?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        // bjq answers a filter that will not compile with exit 3, so the real jq answers instead,
+        // with the Blood diagnostic dropped and reason=exit3 recorded for status to count.
+        let compiled: std.sys.Output = exec_via_sh("$shims/jq".clone(), strvec(["--compile"]), env.clone(), 10)?
+        assert code(compiled) == 0
+        assert compiled.stdout.contains("REAL --compile")
+        assert compiled.stderr.len == 0
+        let logged: str = read_optional(log.clone())
+        assert count_tool(logged, "jq") == 1
+        assert logged.contains("reason=exit3")
+
+        // Exit 2 keeps falling back for jq too, under its own reason.
+        let boom: std.sys.Output = exec_via_sh("$shims/jq".clone(), strvec(["--boom"]), env.clone(), 10)?
+        assert code(boom) == 0
+        assert boom.stdout.contains("REAL --boom")
+        assert boom.stderr.len == 0
+        let logged2: str = read_optional(log.clone())
+        assert count_tool(logged2, "jq") == 2
+        assert logged2.contains("reason=exit2")
+
+        // A shim whose tool is not jq leaves exit 3 alone: it is the Blood tool's own answer.
+        let other: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--compile"]), env, 10)?
+        assert code(other) == 3
+        assert other.stderr == "BLOODERR3\n"
+        assert !other.stdout.contains("REAL")
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+test "a wildcard entry on PATH is not glob-expanded against the working directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-glob")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let cwd: str = td.join("cwd")?
+        let trap_dir: str = td.join("cwd/trap-dir")?
+        std.sys.Fs.make_dir_all(trap_dir.clone())?
+        write_exec("$trap_dir/bgrep".clone(), "#!/bin/sh\necho TRAP\n")?
+
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+
+        let qcwd: str = shell_quote(cwd)
+        let qshim: str = shell_quote("$shims/rg")
+        let script: str = "cd $qcwd || exit 1\n$qshim safe\n"
+        let env: Vec<str> = strvec(["PATH=$shims:*:$bin:/usr/bin:/bin"])
+        let out: std.sys.Output = exec_via_shell(script, env, 10)?
+        assert code(out) == 0
+        assert out.stdout.contains("BLOOD safe")
+        assert !out.stdout.contains("TRAP")
+    }
+}
+
+test "a missing Blood binary falls back and logs, and the shim never loops when its dir is on PATH" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-loop")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/missing.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log"])
+        let miss: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["gone"]), env.clone(), 10)?
+        assert code(miss) == 0
+        assert miss.stdout.contains("REAL gone")
+        assert std.text.contains(read_optional(log.clone()), "reason=missing")
+
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        let looped: std.sys.Output = exec_via_shell("rg viash", env.clone(), 10)?
+        assert !looped.timed_out
+        assert code(looped) == 0
+        assert looped.stdout.contains("BLOOD viash")
+    }
+}
+
+test "a --no-fallback shim never falls back on exit 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-nofb")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), false))?
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin"])
+        let out: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env, 10)?
+        assert code(out) == 2
+        assert !out.stdout.contains("REAL")
+    }
+}
+
+test "a --no-fallback shim never parks stderr, so the Blood diagnostic reaches the caller" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-nofb-err")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), noisy_blood_mock())?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), false))?
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "TMPDIR=$tmp"])
+
+        // stderr is only parked for a shim that may fall back, so a --no-fallback shim leaves the
+        // Blood tool writing straight to the caller's stderr: no scratch file, no replay, nothing
+        // held back.
+        let out: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--boom"]), env, 10)?
+        assert code(out) == 2
+        assert out.stderr == "BLOODERR2\n"
+        assert !out.stdout.contains("REAL")
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shim-dir collisions, the printed PATH hint, and what counts as a shim file
+// ---------------------------------------------------------------------------------------------
+
+test "two shim dirs on PATH never ping-pong: the real tool past both runs, a bare PATH exits 127" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-2dirs")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let a: str = td.join("a")?
+        std.sys.Fs.make_dir_all(a.clone())?
+        let b: str = td.join("b")?
+        std.sys.Fs.make_dir_all(b.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        write_exec("$a/rg".clone(), shim_script(tid("rg")?, a.clone(), true))?
+        write_exec("$b/rg".clone(), shim_script(tid("rg")?, b.clone(), true))?
+
+        // Both shim dirs sit before the real tool, so each shim finds the other dir's shim first.
+        let both: Vec<str> = strvec(["PATH=$a:$b:$bin:/usr/bin:/bin"])
+        let hit: std.sys.Output = exec_via_shell("rg viash", both, 10)?
+        assert !hit.timed_out
+        assert code(hit) == 0
+        assert hit.stdout.contains("BLOOD viash")
+
+        // BLOOD_SHIM_OFF=1 resolves the real tool through the same search.
+        let off: Vec<str> = strvec(["PATH=$a:$b:$bin:/usr/bin:/bin", "BLOOD_SHIM_OFF=1"])
+        let off_hit: std.sys.Output = exec_via_shell("rg offbypass", off, 10)?
+        assert !off_hit.timed_out
+        assert code(off_hit) == 0
+        assert off_hit.stdout.contains("REAL offbypass")
+
+        // Two shim dirs and the real tool, no Blood binary: the second dir's shim is skipped and
+        // the real tool runs, so a host with no Blood still answers.
+        let real: str = td.join("real")?
+        std.sys.Fs.make_dir_all(real.clone())?
+        assert make_symlink("/bin/echo", "$real/rg".clone())
+        let log: str = td.join("log")?
+        let only_real: Vec<str> = strvec(["PATH=$a:$b:$real", "BLOOD_SHIM_LOG=$log"])
+        let no_blood: std.sys.Output = exec_via_shell("rg realonly", only_real, 10)?
+        assert !no_blood.timed_out
+        assert code(no_blood) == 0
+        assert no_blood.stdout.contains("realonly")
+
+        // A dd that refuses the read must not let the other dir's shim pass for a real tool: the
+        // read fallback still spots it, so 127 comes at once instead of a ping-pong.
+        let fakedd: str = td.join("fakedd")?
+        std.sys.Fs.make_dir_all(fakedd.clone())?
+        write_exec("$fakedd/dd".clone(), "#!/bin/sh\nexit 1\n")?
+        let bad_dd: Vec<str> = strvec(["PATH=$a:$b:$fakedd"])
+        let refused: std.sys.Output = exec_via_shell("rg gone", bad_dd, 10)?
+        assert !refused.timed_out
+        assert code(refused) == 127
+
+        // A truly bare PATH — only the two shim dirs — has neither a real tool nor dd. The read
+        // fallback still spots the other dir's shim without dd or any host binary, so the shim
+        // answers 127 at once instead of bouncing.
+        let bare: Vec<str> = strvec(["PATH=$a:$b"])
+        let gone: std.sys.Output = exec_via_shell("rg gone", bare, 10)?
+        assert !gone.timed_out
+        assert code(gone) == 127
+        assert gone.stderr.contains("neither bgrep nor rg is on PATH")
+
+        // Nor when the Blood path is bypassed.
+        let bare_off: Vec<str> = strvec(["PATH=$a:$b", "BLOOD_SHIM_OFF=1"])
+        let gone_off: std.sys.Output = exec_via_shell("rg gone", bare_off, 10)?
+        assert !gone_off.timed_out
+        assert code(gone_off) == 127
+        assert gone_off.stderr.contains("rg not found on PATH")
+
+        // A real binary past both dirs is still a candidate: the probe reads one KiB of it and
+        // never mistakes it for a shim.
+        let binary: Vec<str> = strvec(["PATH=$a:$b:$real:/usr/bin:/bin", "BLOOD_SHIM_OFF=1"])
+        let from_bin: std.sys.Output = exec_via_shell("rg binarypath", binary, 10)?
+        assert !from_bin.timed_out
+        assert code(from_bin) == 0
+        assert from_bin.stdout.contains("binarypath")
+    }
+}
+
+test "the PATH hint quotes the shim dir and the old PATH it prepends to, so a shell can run it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-hint")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let name: str = dollars("hint\x01(touch pwn)")
+        let dir: str = td.join(name)?
+        let rc: u8 = shim_apply(dir.clone(), tids(["rg"])?, true)
+        assert rc == 0
+        let printed: str = std.sys.Stdio.Capture.stdout_text()?
+        let hint: str = line_containing(printed, "export PATH=")
+        assert printed.contains("put $dir first on PATH")
+        assert hint.starts_with("export PATH='")
+        assert hint.ends_with(dollars(":\"\x01PATH\""))
+        assert !hint.contains("PATH=\"")
+
+        // A real sh runs the printed line, as a shell init would: the dir name is data, not a command,
+        // and an old PATH carrying a space comes back whole.
+        let qtd: str = shell_quote(td.path())
+        let script: str = dollars("cd $qtd || exit 1\n$hint\nprintf '%s' \"\x01PATH\"\n")
+        let old_path: str = "/usr/bin:/tmp/My Dir:/bin"
+        let out: std.sys.Output = exec_via_shell(script, strvec(["PATH=$old_path"]), 10)?
+        assert !out.timed_out
+        assert code(out) == 0
+        assert out.stdout == "$dir:$old_path"
+        let pwn: str = td.join("pwn")?
+        assert !(std.sys.Fs.exists(pwn.clone()) ?? true)
+    }
+}
+
+test "is_shim only accepts a small regular file whose second line is the header" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-isshim")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let shim: str = "$dir/rg"
+        write_exec(shim.clone(), shim_script(tid("rg")?, dir.clone(), true))?
+        assert is_shim(shim.clone())
+
+        // A link to a shim is a link: following it would make the target look like this entry.
+        let link: str = "$dir/link-rg"
+        assert make_symlink(shim.clone(), link.clone())
+        assert !is_shim(link.clone())
+
+        // A FIFO answers at once instead of blocking a read forever.
+        let fifo: str = "$dir/fifo-rg"
+        assert make_fifo(fifo.clone())
+        assert !is_shim(fifo.clone())
+
+        // The header belongs at the start of line 2: not line 3, not mid-line.
+        std.sys.Fs.write("$dir/line3".clone(), std.bytes.of_str("#!/bin/sh\n# a note\n# blood-tools-shim v1\n"))?
+        assert !is_shim("$dir/line3".clone())
+        std.sys.Fs.write("$dir/midline".clone(), std.bytes.of_str("#!/bin/sh\necho hi # blood-tools-shim\n"))?
+        assert !is_shim("$dir/midline".clone())
+
+        // More than 16 KiB is not a shim we wrote, even with the header in the right place.
+        let big: Vec<u8> = std.bytes.of_str(dollars("#!/bin/sh\n# blood-tools-shim v1 (rg -> bgrep)\n"))
+        let pad: Vec<u8> = Vec.filled<u8>(20000, 120u8)
+        big.push_bytes(pad.view_of())
+        std.sys.Fs.write("$dir/big".clone(), big)?
+        assert !is_shim("$dir/big".clone())
+
+        // The directory itself is not a shim.
+        assert !is_shim(dir.clone())
+    }
+}
+
+test "a symlink in the shim dir is refused, not replaced, so its target keeps the old shim" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-symlink")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let target: str = "$dir/rg"
+        write_exec(target.clone(), shim_script(tid("rg")?, dir.clone(), true))?
+        let link: str = "$dir/fd"
+        assert make_symlink(target.clone(), link.clone())
+
+        // fd is a link to another shim: refused, so neither the link nor its target changes.
+        let rc: u8 = shim_apply(dir.clone(), tids(["fd"])?, true)
+        assert rc == 1
+        assert std.text.contains(read_optional(target.clone()), "blood-tools-shim v1 (rg -> bgrep)")
+        let st: std.sys.Stat = std.sys.Fs.stat(link.clone())?
+        assert st.kind is std.sys.FileKind.Symlink
+
+        // write_exec (CreateOnly) refuses the existing symlink before staging.
+        let fd: ToolId = tid("fd")?
+        let wrote: bool = try {
+            write_exec(link.clone(), shim_script(fd, dir.clone(), true))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !wrote
+        assert std.text.contains(read_optional(target.clone()), "blood-tools-shim v1 (rg -> bgrep)")
+        let after: std.sys.Stat = std.sys.Fs.stat(link.clone())?
+        assert after.kind is std.sys.FileKind.Symlink
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------------------------
+
+test "count_tool reads the tool= field per line and ignores other tools" {
+    let log: str = "2026-01-01T00:00:00Z tool=rg blood=bgrep reason=exit2\n2026-01-01T00:00:01Z tool=fd blood=bfd reason=missing\n2026-01-01T00:00:02Z tool=rg blood=bgrep reason=missing\n"
+    assert count_tool(log.clone(), "rg") == 2
+    assert count_tool(log.clone(), "fd") == 1
+    assert count_tool(log.clone(), "du") == 0
+}
+
+test "status rows pick up an installed Blood tool, an active shim and fallback counts, in table and JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-status")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        write_exec("$bin/bgrep".clone(), blood_mock())?
+        let _ = shim_apply(shims.clone(), tids(["rg"])?, true)
+        let log: str = "$bin/status.log"
+        std.sys.Fs.write(log.clone(), std.bytes.of_str("2026-01-01T00:00:00Z tool=rg blood=bgrep reason=exit2\n"))?
+        let lt: str = read_optional(log.clone())
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin.clone())
+            let rows: Vec<StatusRow> = build_rows(shims.clone(), lt.clone())
+            assert rows.len() == 5
+            assert rows[0].installed
+            assert rows[0].shimmed
+            assert rows[0].fallbacks == 1
+            assert rows[0].tier == "ready"
+            assert !rows[1].installed
+            assert !rows[1].shimmed
+            let table: str = render_table(rows)
+            assert table.contains("TOOL")
+            assert table.contains("FALLBACKS")
+            assert table.contains("yes")
+
+            let rows2: Vec<StatusRow> = build_rows(shims.clone(), lt.clone())
+            let js: str = render_json(move rows2, shims.clone(), log.clone())
+            assert js.starts_with("{\n")
+            assert js.contains("\"version\": \"0.2.1\"")
+            assert js.contains("\"standard\": \"rg\"")
+            assert js.contains("\"installed\": true")
+            assert js.contains("\"shimmed\": true")
+            assert js.contains("\"fallbacks\": 1")
+            assert js.ends_with("}\n")
+        }
+    }
+}
+
+/// The status document as the JSON reader sees it, so the round-trip test covers every field.
+@derive(std.Json)
+struct JsonToolRow {
+    standard: str = "",
+    blood: str = "",
+    tier: str = "",
+    installed: bool = false,
+    shimmed: bool = false,
+    fallbacks: u64 = 0,
+}
+
+@derive(std.Json)
+struct JsonStatus {
+    version: str = "",
+    dir: str = "",
+    log: str = "",
+    tools: Vec<JsonToolRow> = [],
+}
+
+test "status --json escapes control bytes, quotes and backslashes so std.json reads it back" {
+    let dir: str = "/tmp/bt\tdir\nline \"q\" \\back"
+    let log: str = "$dir/fb\tlog\n"
+    let rows: Vec<StatusRow> = Vec.new()
+    rows.push(StatusRow { standard: "rg", blood: "bgrep", tier: "ready", installed: true, shimmed: false, fallbacks: 3 })
+
+    let js: str = render_json(move rows, dir.clone(), log.clone())
+    assert js.contains("\\t")
+    assert js.contains("\\n")
+    assert js.contains("\\\"")
+    assert js.contains("\\\\")
+
+    let doc: JsonStatus = std.json.decode<JsonStatus>(js)?
+    assert doc.version == VERSION
+    assert doc.dir == dir
+    assert doc.log == log
+    assert doc.tools.len() == 1
+    assert doc.tools[0].standard == "rg"
+    assert doc.tools[0].tier == "ready"
+    assert doc.tools[0].installed
+    assert !doc.tools[0].shimmed
+    assert doc.tools[0].fallbacks == 3
+}
+
+test "status --json for every registry tool is one valid std.json document in registry order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-json")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let rows: Vec<StatusRow> = build_rows(dir.clone(), "x tool=jq blood=bjq reason=exit3\n")
+        let js: str = render_json(move rows, dir.clone(), "$dir/fb.log")
+        assert js.ends_with("}\n")
+        let doc: JsonStatus = std.json.decode<JsonStatus>(js)?
+        assert doc.version == VERSION
+        assert doc.dir == dir
+        assert doc.log == "$dir/fb.log"
+        assert doc.tools.len() == TOOLS.len
+        for i in 0..TOOLS.len {
+            assert doc.tools[i].standard == TOOLS[i].standard
+            assert doc.tools[i].blood == TOOLS[i].blood
+            assert doc.tools[i].tier == tier_label(TOOLS[i].tier)
+            assert !doc.tools[i].shimmed
+        }
+        assert doc.tools[3].fallbacks == 1
+        assert doc.tools[0].fallbacks == 0
+    }
+}
+
+test "shim --all writes all five shims even when no Blood tool is installed yet" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-shim-all")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = td.path()
+        let rc: u8 = dispatch(strvec(["shim", "--all", "--dir", dir.clone()]))
+        assert rc == 0
+        let names: [str; 5] = ["rg", "fd", "du", "jq", "awk"]
+        for nm in names {
+            assert is_shim("$dir/$nm")
+        }
+    }
+}
+
+test "fallback shim installs signal cleanup traps, strips TMPDIR slash, and preserves SOH in shim_dir" {
+    let s: str = shim_script(tid("rg")?, "/tmp/shims", true)
+    assert s.contains(r#"trap 'if [ -n "$work" ]; then rm -rf -- "$work"; fi' EXIT"#)
+    assert s.contains("trap - EXIT INT TERM HUP")
+    assert s.contains(r#"tmpdir=${TMPDIR:-/tmp}"#)
+    assert s.len <= SHIM_MAX_BYTES
+    assert !s.contains("-t 0")
+
+    let soh_dir: str = "/tmp/a\x01b"
+    let s2: str = shim_script(tid("rg")?, soh_dir, true)
+    assert s2.contains("shim_dir='/tmp/a\x01b'")
+    assert !s2.contains(r#"shim_dir='/tmp/a$b'"#)
+}
+
+test "mid-run exit 2 after stdout (including a single NUL byte) never replays or duplicates output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-midout")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/jq".clone(), real_mock())?
+        let partial_mock: str = r#"#!/bin/sh
+case "$1" in
+  --partial) echo PARTIAL; echo BLOODERR2 >&2; exit 2 ;;
+  --nul) printf '\0'; echo BLOODNUL >&2; exit 2 ;;
+  --partial3) echo PARTIAL3; echo BLOODERR3 >&2; exit 3 ;;
+  *) echo "BLOOD $@" ;;
+esac
+"#
+        write_exec("$bin/bgrep".clone(), partial_mock.clone())?
+        write_exec("$bin/bjq".clone(), partial_mock)?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        write_exec("$shims/jq".clone(), shim_script(tid("jq")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        let part: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--partial"]), env.clone(), 10)?
+        assert code(part) == 2
+        assert part.stdout == "PARTIAL\n"
+        assert part.stderr == "BLOODERR2\n"
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+
+        let nul_file: str = "$tmp/nul.out"
+        let qshim: str = shell_quote("$shims/rg")
+        let qnul: str = shell_quote(nul_file.clone())
+        let nul: std.sys.Output = exec_via_shell("$qshim --nul >$qnul", env.clone(), 10)?
+        assert code(nul) == 2
+        assert nul.stderr == "BLOODNUL\n"
+        let nbytes: Vec<u8> = std.sys.Fs.read(nul_file.clone())?
+        assert nbytes.len() == 1
+        assert nbytes[0] == 0u8
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+
+        let p3: std.sys.Output = exec_via_sh("$shims/jq".clone(), strvec(["--partial3"]), env, 10)?
+        assert code(p3) == 3
+        assert p3.stdout == "PARTIAL3\n"
+        assert p3.stderr == "BLOODERR3\n"
+        assert count_tool(read_optional(log.clone()), "jq") == 0
+
+        // Only the test's own nul.out file remains in TMPDIR; every shim temp dir was cleaned up.
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 1
+    }
+}
+
+test "drained non-seekable stdin and consumed regular-file stdin never replay on exit 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-midin")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        let real_awk: str = r#"#!/bin/sh
+echo "REAL $(cat)"
+"#
+        let blood_awk: str = r#"#!/bin/sh
+case "$1" in
+  --drain) cat >/dev/null; echo BAWKERR >&2; exit 2 ;;
+  --refuse) echo BAWKFLAG >&2; exit 2 ;;
+  *) echo "BLOOD $(cat)" ;;
+esac
+"#
+        write_exec("$bin/awk".clone(), real_awk)?
+        write_exec("$bin/bawk".clone(), blood_awk)?
+        write_exec("$shims/awk".clone(), shim_script(tid("awk")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+        let qawk: str = shell_quote("$shims/awk")
+
+        // Piped stdin (non-seekable): drained mid-run exit 2 must NOT replay onto real awk.
+        let piped: std.sys.Output = exec_via_shell("printf 'line1\\nline2\\n' | $qawk --drain", env.clone(), 10)?
+        assert code(piped) == 2
+        assert piped.stdout.len == 0
+        assert piped.stderr == "BAWKERR\n"
+        assert count_tool(read_optional(log.clone()), "awk") == 0
+
+        // Piped stdin without draining still fails closed because a pipe is non-seekable.
+        let piped_ref: std.sys.Output = exec_via_shell("printf 'line1\\n' | $qawk --refuse", env.clone(), 10)?
+        assert code(piped_ref) == 2
+        assert piped_ref.stderr == "BAWKFLAG\n"
+        assert count_tool(read_optional(log.clone()), "awk") == 0
+
+        // Non-empty regular file consumed by bawk: must NOT replay against an advanced offset.
+        let data: str = td.join("in.txt")?
+        std.sys.Fs.write(data.clone(), std.bytes.of_str("payload"))?
+        let qdata: str = shell_quote(data.clone())
+        let drained_file: std.sys.Output = exec_via_shell("$qawk --drain <$qdata", env.clone(), 10)?
+        assert code(drained_file) == 2
+        assert drained_file.stdout.len == 0
+        assert drained_file.stderr == "BAWKERR\n"
+        assert count_tool(read_optional(log.clone()), "awk") == 0
+
+        // Empty regular file: safe to fall back on every platform when stdout stays empty.
+        let empty: str = td.join("empty.txt")?
+        std.sys.Fs.write(empty.clone(), [])?
+        let qempty: str = shell_quote(empty.clone())
+        let empty_fb: std.sys.Output = exec_via_shell("$qawk --refuse <$qempty", env.clone(), 10)?
+        assert code(empty_fb) == 0
+        assert empty_fb.stdout.contains("REAL")
+        assert empty_fb.stderr.len == 0
+        assert count_tool(read_optional(log.clone()), "awk") == 1
+
+        // Non-empty regular file untouched by bawk: falls back with full input where fdinfo is
+        // readable (Linux), and fails closed without replaying on platforms without it.
+        let untouched: std.sys.Output = exec_via_shell("$qawk --refuse <$qdata", env, 10)?
+        if std.sys.Fs.exists("/proc/self/fdinfo/0") ?? false {
+            assert code(untouched) == 0
+            assert untouched.stdout == "REAL payload\n"
+            assert untouched.stderr.len == 0
+            assert count_tool(read_optional(log.clone()), "awk") == 2
+        } else {
+            assert code(untouched) == 2
+            assert untouched.stderr == "BAWKFLAG\n"
+            assert count_tool(read_optional(log.clone()), "awk") == 1
+        }
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+test "stdout relay and probe failures exit nonzero and never fall back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-relay")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let bin: str = td.join("bin")?
+        std.sys.Fs.make_dir_all(bin.clone())?
+        let shims: str = td.join("shims")?
+        std.sys.Fs.make_dir_all(shims.clone())?
+        let tmp: str = td.join("tmp")?
+        std.sys.Fs.make_dir_all(tmp.clone())?
+        let mock: str = r#"#!/bin/sh
+case "$1" in
+  --one) printf x ;;
+  --many) printf 'hello world\n' ;;
+  --one-e2) printf x; echo BLOODERR2 >&2; exit 2 ;;
+  --empty-e2) echo BLOODERR2 >&2; exit 2 ;;
+  --empty-ok) exit 0 ;;
+  *) echo "BLOOD $@" ;;
+esac
+"#
+        write_exec("$bin/rg".clone(), real_mock())?
+        write_exec("$bin/bgrep".clone(), mock)?
+        write_exec("$shims/rg".clone(), shim_script(tid("rg")?, shims.clone(), true))?
+        let log: str = "$bin/fb.log"
+        let qshim: str = shell_quote("$shims/rg")
+        let env: Vec<str> = strvec(["PATH=$shims:$bin:/usr/bin:/bin", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        if std.sys.Fs.exists("/dev/full") ?? false {
+            // 1-byte output to /dev/full must fail nonzero (first `cat` failure is not masked).
+            let one: std.sys.Output = exec_via_shell("$qshim --one </dev/null >/dev/full", env.clone(), 10)?
+            assert code(one) != 0
+            assert count_tool(read_optional(log.clone()), "rg") == 0
+
+            // Multi-byte output to /dev/full must fail nonzero without falling back.
+            let many: std.sys.Output = exec_via_shell("$qshim --many </dev/null >/dev/full", env.clone(), 10)?
+            assert code(many) != 0
+            assert count_tool(read_optional(log.clone()), "rg") == 0
+
+            // Exit 2 with 1-byte output to /dev/full keeps exit 2, preserves stderr, never replays.
+            let one_e2: std.sys.Output = exec_via_shell("$qshim --one-e2 </dev/null >/dev/full", env.clone(), 10)?
+            assert code(one_e2) == 2
+            assert one_e2.stderr.contains("BLOODERR2")
+            assert count_tool(read_optional(log.clone()), "rg") == 0
+        }
+
+        // A failing probe (`dd` exits nonzero) propagates nonzero on exit 0 and blocks fallback on exit 2.
+        let util: str = td.join("util")?
+        std.sys.Fs.make_dir_all(util.clone())?
+        assert link_tools(util.clone(), strvec(["mktemp", "cat", "rm"]))
+        write_exec("$util/dd".clone(), "#!/bin/sh\nexit 7\n")?
+        let bad_dd_env: Vec<str> = strvec(["PATH=$shims:$bin:$util", "BLOOD_SHIM_LOG=$log", "TMPDIR=$tmp"])
+
+        let dd_ok: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--empty-ok"]), bad_dd_env.clone(), 10)?
+        assert code(dd_ok) == 7
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+
+        let dd_e2: std.sys.Output = exec_via_sh("$shims/rg".clone(), strvec(["--empty-e2"]), bad_dd_env, 10)?
+        assert code(dd_e2) == 2
+        assert dd_e2.stderr == "BLOODERR2\n"
+        assert count_tool(read_optional(log.clone()), "rg") == 0
+
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(tmp.clone())?
+        assert left.len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Atomic staging & publication (fault injection)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum BtFaultPoint {
+    None,
+    Write,
+    Chmod,
+    Sync,
+    Close,
+    Publish,
+    Remove,
+    SyncDir,
+}
+
+@derive(Copy, Eq)
+enum BtPlantPoint {
+    None,
+    Write,
+    Publish,
+}
+
+@derive(Copy, Eq)
+enum BtStageTamper {
+    None,
+    ReplaceInode,
+    ReplaceSymlink,
+    ChangeSize,
+    ChangeMode,
+    Unlink,
+}
+
+@derive(Copy, Eq)
+enum BtStatSpoof {
+    None,
+    Dev,
+    Inode,
+    InodeHi,
+    Kind,
+    Len,
+    Mode,
+    Modified,
+    Changed,
+    RevertTimestamps,
+}
+
+@derive(Copy, Eq)
+struct BtStatAdjust {
+    mod_shift: i64 = 0i64,
+    chg_shift: i64 = 0i64,
+    spoof: BtStatSpoof = BtStatSpoof.None,
+}
+
+@derive(Copy, Eq)
+enum BtOpenSwap {
+    None,
+    SymlinkToReal,
+    Fifo,
+}
+
+@derive(Copy, Eq)
+struct BtFaultState {
+    point: BtFaultPoint = BtFaultPoint.None,
+    plant_at: BtPlantPoint = BtPlantPoint.None,
+    plant_as_dir: bool = false,
+    stage_tamper: BtStageTamper = BtStageTamper.None,
+    stage_tamper_skip: u32 = 0u32,
+    stage_tamper_attempted: bool = false,
+    stage_tamper_done: bool = false,
+    close_ts_shift_mod: i64 = 0i64,
+    close_ts_shift_chg: i64 = 0i64,
+    close_ts_applied: bool = false,
+    stat_spoof: BtStatSpoof = BtStatSpoof.None,
+    stat_spoof_at: u32 = 0u32,
+    stat_spoof_applied: u32 = 0u32,
+    tamper_before_has: bool = false,
+    tamper_before_dev: u64 = 0u64,
+    tamper_before_inode: u64 = 0u64,
+    tamper_before_inode_hi: u64 = 0u64,
+    tamper_before_len: u64 = 0u64,
+    tamper_before_mode: u16 = 0u16,
+    open_swap: BtOpenSwap = BtOpenSwap.None,
+    open_swap_after_sync: bool = false,
+    open_swap_attempted: bool = false,
+    open_swap_done: bool = false,
+    fake_small_stat_fd: bool = false,
+    read_at_cap: u64 = 0u64,
+    short_read_calls: u32 = 0u32,
+    staged_mode: u32 = 0u32,
+    pin_open_calls: u32 = 0u32,
+    staged_stat_os_calls: u32 = 0u32,
+    unpinned_stage_stat_os: u32 = 0u32,
+    unpinned_publish: u32 = 0u32,
+    unpinned_remove: u32 = 0u32,
+    publish_live_fds: u32 = 0u32,
+    open_calls: u32 = 0u32,
+    open_nofollow_calls: u32 = 0u32,
+    open_ok_calls: u32 = 0u32,
+    close_calls: u32 = 0u32,
+    stat_calls: u32 = 0u32,
+    stat_fd_calls: u32 = 0u32,
+    read_text_calls: u32 = 0u32,
+    read_at_calls: u32 = 0u32,
+    open_new_calls: u32 = 0u32,
+    copy_calls: u32 = 0u32,
+    sync_calls: u32 = 0u32,
+    last_sync_stable: bool = false,
+    sync_before_close: bool = false,
+    sync_before_publish: bool = false,
+    sync_dir_calls: u32 = 0u32,
+    sync_dir_after_publish: bool = false,
+    remove_os_calls: u32 = 0u32,
+    publish_calls: u32 = 0u32,
+    link_os_calls: u32 = 0u32,
+    rename_os_calls: u32 = 0u32,
+}
+
+shareable service BtFaultCtrl {
+    fn reset(point: BtFaultPoint);
+    fn arm_plant(at: BtPlantPoint, path: str);
+    fn arm_plant_dir(at: BtPlantPoint, path: str);
+    fn take_plant(at: BtPlantPoint) -> str;
+    fn take_plant_entry(at: BtPlantPoint) -> (str, bool);
+    fn arm_stage_tamper(tamper: BtStageTamper);
+    fn arm_stage_tamper_after(tamper: BtStageTamper, skip: u32);
+    fn take_stage_tamper(path: str) -> BtStageTamper;
+    fn arm_close_ts_shift(mod_ns: i64, chg_ns: i64);
+    fn arm_stat_spoof(spoof: BtStatSpoof, at_call: u32);
+    fn staged_stat_adjust(path: str) -> BtStatAdjust;
+    fn on_stage_tamper_before(st: std.sys.Stat);
+    fn on_stage_tamper_done();
+    fn last_staged_path() -> str;
+    fn arm_open_swap(kind: BtOpenSwap, path: str, target: str, after_sync: bool);
+    fn take_open_swap(path: str) -> (BtOpenSwap, str);
+    fn on_open_swap_done();
+    fn arm_fake_small_stat_fd();
+    fn arm_read_at_cap(cap: u64);
+    fn snapshot() -> BtFaultState;
+    fn on_open(how: std.sys.OpenHow);
+    fn on_open_ok(staged: str);
+    fn on_pin_open_ok(path: str);
+    fn on_staged_stat_os(path: str);
+    fn on_open_new(mode: u32);
+    fn on_read_text();
+    fn on_stat();
+    fn on_stat_fd() -> bool;
+    fn on_read_at(want: u64) -> u64;
+    fn on_short_read();
+    fn on_write() -> bool;
+    fn on_native_fd() -> bool;
+    fn on_sync(how: std.os.SyncMode) -> bool;
+    fn on_close() -> bool;
+    fn on_publish(is_link: bool) -> bool;
+    fn on_remove_os() -> bool;
+    fn on_sync_dir() -> bool;
+    fn on_copy();
+}
+
+layer BtFaultCtrlLive: BtFaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<BtFaultState>> =
+        std.sync.Shared.new_mutex<BtFaultState>(BtFaultState {})
+    let plant: std.sync.Shared<std.sync.Mutex<str>> =
+        std.sync.Shared.new_mutex<str>("")
+    let staged_path: std.sync.Shared<std.sync.Mutex<str>> =
+        std.sync.Shared.new_mutex<str>("")
+    let swap_path: std.sync.Shared<std.sync.Mutex<str>> =
+        std.sync.Shared.new_mutex<str>("")
+    let swap_target: std.sync.Shared<std.sync.Mutex<str>> =
+        std.sync.Shared.new_mutex<str>("")
+
+    fn reset(point: BtFaultPoint) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s = BtFaultState { point: point }
+        })
+        std.sync.Shared.with_mutex<str, ()>(plant, |mut p: str| {
+            p = ""
+        })
+        std.sync.Shared.with_mutex<str, ()>(staged_path, |mut p: str| {
+            p = ""
+        })
+        std.sync.Shared.with_mutex<str, ()>(swap_path, |mut p: str| {
+            p = ""
+        })
+        std.sync.Shared.with_mutex<str, ()>(swap_target, |mut p: str| {
+            p = ""
+        })
+    }
+    fn arm_plant(at: BtPlantPoint, path: str) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.plant_at = at
+            s.plant_as_dir = false
+        })
+        std.sync.Shared.with_mutex<str, ()>(plant, |mut p: str| {
+            p = path.clone()
+        })
+    }
+    fn arm_plant_dir(at: BtPlantPoint, path: str) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.plant_at = at
+            s.plant_as_dir = true
+        })
+        std.sync.Shared.with_mutex<str, ()>(plant, |mut p: str| {
+            p = path.clone()
+        })
+    }
+    fn take_plant(at: BtPlantPoint) -> str {
+        let matched: bool = std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            if s.plant_at == at {
+                s.plant_at = BtPlantPoint.None
+                s.plant_as_dir = false
+                true
+            } else {
+                false
+            }
+        })
+        if matched {
+            std.sync.Shared.with_mutex<str, str>(plant, |mut p: str| -> str {
+                std.mem.replace<str>(mut p, "")
+            })
+        } else {
+            ""
+        }
+    }
+    fn take_plant_entry(at: BtPlantPoint) -> (str, bool) {
+        let matched: bool = std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            if s.plant_at == at {
+                s.plant_at = BtPlantPoint.None
+                true
+            } else {
+                false
+            }
+        })
+        if matched {
+            let as_dir: bool = std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+                let d: bool = s.plant_as_dir
+                s.plant_as_dir = false
+                d
+            })
+            let p: str = std.sync.Shared.with_mutex<str, str>(plant, |mut p: str| -> str {
+                std.mem.replace<str>(mut p, "")
+            })
+            (p, as_dir)
+        } else {
+            ("", false)
+        }
+    }
+    fn arm_stage_tamper(tamper: BtStageTamper) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.stage_tamper = tamper
+            s.stage_tamper_skip = 0u32
+            s.stage_tamper_attempted = false
+            s.stage_tamper_done = false
+            s.tamper_before_has = false
+        })
+    }
+    fn arm_stage_tamper_after(tamper: BtStageTamper, skip: u32) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.stage_tamper = tamper
+            s.stage_tamper_skip = skip
+            s.stage_tamper_attempted = false
+            s.stage_tamper_done = false
+            s.tamper_before_has = false
+        })
+    }
+    fn take_stage_tamper(path: str) -> BtStageTamper {
+        let matched: bool = std.sync.Shared.with_mutex<str, bool>(staged_path, |mut p: str| -> bool {
+            p.len() > 0u64 && p == path
+        })
+        if !matched {
+            return BtStageTamper.None
+        }
+        std.sync.Shared.with_mutex<BtFaultState, BtStageTamper>(state, |mut s: BtFaultState| -> BtStageTamper {
+            let got: BtStageTamper = s.stage_tamper
+            if !(got is BtStageTamper.None) {
+                if s.stage_tamper_skip > 0u32 {
+                    s.stage_tamper_skip = s.stage_tamper_skip - 1u32
+                    BtStageTamper.None
+                } else {
+                    s.stage_tamper = BtStageTamper.None
+                    s.stage_tamper_attempted = true
+                    got
+                }
+            } else {
+                got
+            }
+        })
+    }
+    fn arm_close_ts_shift(mod_ns: i64, chg_ns: i64) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.close_ts_shift_mod = mod_ns
+            s.close_ts_shift_chg = chg_ns
+            s.close_ts_applied = false
+        })
+    }
+    fn arm_stat_spoof(spoof: BtStatSpoof, at_call: u32) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.stat_spoof = spoof
+            s.stat_spoof_at = at_call
+            s.stat_spoof_applied = 0u32
+        })
+    }
+    fn staged_stat_adjust(path: str) -> BtStatAdjust {
+        let matched: bool = std.sync.Shared.with_mutex<str, bool>(staged_path, |mut p: str| -> bool {
+            p.len() > 0u64 && p == path
+        })
+        if !matched {
+            return BtStatAdjust {}
+        }
+        std.sync.Shared.with_mutex<BtFaultState, BtStatAdjust>(state, |mut s: BtFaultState| -> BtStatAdjust {
+            let mod_shift: i64 = if s.close_ts_applied { s.close_ts_shift_mod } else { 0i64 }
+            let chg_shift: i64 = if s.close_ts_applied { s.close_ts_shift_chg } else { 0i64 }
+            let spoof: BtStatSpoof = if !(s.stat_spoof is BtStatSpoof.None) && s.staged_stat_os_calls == s.stat_spoof_at {
+                s.stat_spoof_applied = s.stat_spoof_applied + 1u32
+                s.stat_spoof
+            } else {
+                BtStatSpoof.None
+            }
+            BtStatAdjust { mod_shift, chg_shift, spoof }
+        })
+    }
+    fn on_stage_tamper_before(st: std.sys.Stat) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.tamper_before_has = true
+            s.tamper_before_dev = st.dev
+            s.tamper_before_inode = st.inode
+            s.tamper_before_inode_hi = st.inode_hi
+            s.tamper_before_len = st.len
+            s.tamper_before_mode = st.mode
+        })
+    }
+    fn on_stage_tamper_done() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.stage_tamper_done = true
+        })
+    }
+    fn last_staged_path() -> str {
+        std.sync.Shared.with_mutex<str, str>(staged_path, |mut p: str| -> str { p.clone() })
+    }
+    fn arm_open_swap(kind: BtOpenSwap, path: str, target: str, after_sync: bool) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.open_swap = kind
+            s.open_swap_after_sync = after_sync
+            s.open_swap_attempted = false
+            s.open_swap_done = false
+        })
+        std.sync.Shared.with_mutex<str, ()>(swap_path, |mut p: str| {
+            p = path.clone()
+        })
+        std.sync.Shared.with_mutex<str, ()>(swap_target, |mut t: str| {
+            t = target.clone()
+        })
+    }
+    fn take_open_swap(path: str) -> (BtOpenSwap, str) {
+        let matched: bool = std.sync.Shared.with_mutex<str, bool>(swap_path, |mut p: str| -> bool {
+            p.len() > 0u64 && p == path
+        })
+        if !matched {
+            return (BtOpenSwap.None, "")
+        }
+        let kind: BtOpenSwap = std.sync.Shared.with_mutex<BtFaultState, BtOpenSwap>(state, |mut s: BtFaultState| -> BtOpenSwap {
+            if (s.open_swap is BtOpenSwap.None) || (s.open_swap_after_sync && s.sync_calls == 0u32) {
+                BtOpenSwap.None
+            } else {
+                let got: BtOpenSwap = s.open_swap
+                s.open_swap = BtOpenSwap.None
+                s.open_swap_attempted = true
+                got
+            }
+        })
+        if kind is BtOpenSwap.None {
+            return (BtOpenSwap.None, "")
+        }
+        let src: str = std.sync.Shared.with_mutex<str, str>(swap_target, |mut t: str| -> str {
+            std.mem.replace<str>(mut t, "")
+        })
+        (kind, src)
+    }
+    fn on_open_swap_done() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.open_swap_done = true
+        })
+    }
+    fn arm_fake_small_stat_fd() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.fake_small_stat_fd = true
+        })
+    }
+    fn arm_read_at_cap(cap: u64) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.read_at_cap = cap
+        })
+    }
+    fn snapshot() -> BtFaultState {
+        std.sync.Shared.with_mutex<BtFaultState, BtFaultState>(state, |mut s: BtFaultState| -> BtFaultState { s })
+    }
+    fn on_open(how: std.sys.OpenHow) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.open_calls = s.open_calls + 1u32
+            if how is std.sys.OpenHow.ReadNonBlockNoFollow {
+                s.open_nofollow_calls = s.open_nofollow_calls + 1u32
+            }
+        })
+    }
+    fn on_open_ok(staged: str) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.open_ok_calls = s.open_ok_calls + 1u32
+        })
+        if staged.len() > 0u64 {
+            std.sync.Shared.with_mutex<str, ()>(staged_path, |mut p: str| {
+                p = staged.clone()
+            })
+        }
+    }
+    fn on_pin_open_ok(path: str) {
+        let matched: bool = std.sync.Shared.with_mutex<str, bool>(staged_path, |mut p: str| -> bool {
+            p.len() > 0u64 && p == path
+        })
+        if !matched {
+            return
+        }
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.pin_open_calls = s.pin_open_calls + 1u32
+        })
+    }
+    fn on_staged_stat_os(path: str) {
+        let matched: bool = std.sync.Shared.with_mutex<str, bool>(staged_path, |mut p: str| -> bool {
+            p.len() > 0u64 && p == path
+        })
+        if !matched {
+            return
+        }
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.staged_stat_os_calls = s.staged_stat_os_calls + 1u32
+            if s.open_ok_calls <= s.close_calls {
+                s.unpinned_stage_stat_os = s.unpinned_stage_stat_os + 1u32
+            }
+        })
+    }
+    fn on_open_new(mode: u32) {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.open_new_calls = s.open_new_calls + 1u32
+            s.staged_mode = mode
+        })
+    }
+    fn on_read_text() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.read_text_calls = s.read_text_calls + 1u32
+        })
+    }
+    fn on_stat() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.stat_calls = s.stat_calls + 1u32
+        })
+    }
+    fn on_stat_fd() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            s.stat_fd_calls = s.stat_fd_calls + 1u32
+            if s.fake_small_stat_fd {
+                s.fake_small_stat_fd = false
+                true
+            } else {
+                false
+            }
+        })
+    }
+    fn on_read_at(want: u64) -> u64 {
+        std.sync.Shared.with_mutex<BtFaultState, u64>(state, |mut s: BtFaultState| -> u64 {
+            s.read_at_calls = s.read_at_calls + 1u32
+            if s.read_at_cap > 0u64 && want > s.read_at_cap {
+                s.read_at_cap
+            } else {
+                want
+            }
+        })
+    }
+    fn on_short_read() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.short_read_calls = s.short_read_calls + 1u32
+        })
+    }
+    fn on_write() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            s.point is BtFaultPoint.Write
+        })
+    }
+    fn on_native_fd() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            s.point is BtFaultPoint.Chmod
+        })
+    }
+    fn on_sync(how: std.os.SyncMode) -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            s.sync_calls = s.sync_calls + 1u32
+            s.last_sync_stable = how is std.os.SyncMode.Stable
+            s.point is BtFaultPoint.Sync
+        })
+    }
+    fn on_close() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            s.close_calls = s.close_calls + 1u32
+            if s.sync_calls > 0u32 {
+                s.sync_before_close = true
+            }
+            if s.open_new_calls > 0u32 && !s.close_ts_applied && (s.close_ts_shift_mod != 0i64 || s.close_ts_shift_chg != 0i64) {
+                s.close_ts_applied = true
+            }
+            s.point is BtFaultPoint.Close
+        })
+    }
+    fn on_publish(is_link: bool) -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            if s.sync_calls > 0u32 && s.last_sync_stable {
+                s.sync_before_publish = true
+            }
+            if s.open_ok_calls <= s.close_calls {
+                s.unpinned_publish = s.unpinned_publish + 1u32
+            }
+            s.publish_live_fds = if s.open_ok_calls >= s.close_calls {
+                s.open_ok_calls - s.close_calls
+            } else {
+                0u32
+            }
+            s.publish_calls = s.publish_calls + 1u32
+            if is_link {
+                s.link_os_calls = s.link_os_calls + 1u32
+            } else {
+                s.rename_os_calls = s.rename_os_calls + 1u32
+            }
+            s.point is BtFaultPoint.Publish
+        })
+    }
+    fn on_remove_os() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            if s.open_ok_calls <= s.close_calls {
+                s.unpinned_remove = s.unpinned_remove + 1u32
+            }
+            s.remove_os_calls = s.remove_os_calls + 1u32
+            s.point is BtFaultPoint.Remove
+        })
+    }
+    fn on_sync_dir() -> bool {
+        std.sync.Shared.with_mutex<BtFaultState, bool>(state, |mut s: BtFaultState| -> bool {
+            if s.publish_calls > 0u32 {
+                s.sync_dir_after_publish = true
+            }
+            s.sync_dir_calls = s.sync_dir_calls + 1u32
+            s.point is BtFaultPoint.SyncDir
+        })
+    }
+    fn on_copy() {
+        std.sync.Shared.with_mutex<BtFaultState, ()>(state, |mut s: BtFaultState| {
+            s.copy_calls = s.copy_calls + 1u32
+        })
+    }
+}
+
+layer BtFaultFs: std.sys.Fs needs { std.sys.Fs, BtFaultCtrl } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        BtFaultCtrl.on_read_text()
+        std.sys.Fs.read_text(path)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        BtFaultCtrl.on_stat()
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let spoof_small: bool = BtFaultCtrl.on_stat_fd()
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if spoof_small {
+            st.len = 64u64
+        }
+        st
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        BtFaultCtrl.on_open(how)
+        let (swap, src): (BtOpenSwap, str) = BtFaultCtrl.take_open_swap(path)
+        match swap {
+            BtOpenSwap.None => (),
+            BtOpenSwap.SymlinkToReal => {
+                let link_tmp: str = "$path.swaplink"
+                std.sys.Fs.symlink(src, link_tmp)?
+                std.sys.Fs.rename(link_tmp, path)?
+                BtFaultCtrl.on_open_swap_done()
+            },
+            BtOpenSwap.Fifo => {
+                std.sys.Fs.rename(src, path)?
+                BtFaultCtrl.on_open_swap_done()
+            },
+        }
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        BtFaultCtrl.on_open_ok("")
+        move fd
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let (plant, as_dir): (str, bool) = BtFaultCtrl.take_plant_entry(BtPlantPoint.Write)
+        if plant.len() > 0u64 {
+            if as_dir {
+                let _ = try std.sys.Fs.remove(plant)
+                std.sys.Fs.create_dir_mode(plant, 448u32)?
+            } else {
+                std.sys.Fs.write(plant, std.bytes.of_str("raced-foreign\n"))?
+            }
+        }
+        if BtFaultCtrl.on_write() {
+            fail std.sys.io(std.sys.IoKind.Denied, "")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if BtFaultCtrl.on_sync(how) {
+            fail std.sys.io(std.sys.IoKind.Denied, "")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let ask: u64 = BtFaultCtrl.on_read_at(len)
+        let got: u64 = std.sys.Fs.read_at(fd, at, ask, mut into)?
+        if ask < len && got > 0u64 && got < len {
+            BtFaultCtrl.on_short_read()
+        }
+        got
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        BtFaultCtrl.on_copy()
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        if BtFaultCtrl.on_native_fd() { std.Option.None } else { std.sys.Fs.native_fd(fd) }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let deny: bool = BtFaultCtrl.on_close()
+        std.sys.Fs.close(move fd)?
+        if deny { fail std.sys.io(std.sys.IoKind.Denied, "") }
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let is_new: bool = how is std.sys.OpenHow.CreateNew
+        if is_new {
+            BtFaultCtrl.on_open_new(mode)
+        }
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        BtFaultCtrl.on_open_ok(if is_new { path.display_safe() } else { "" })
+        if how is std.sys.OpenHow.ReadNonBlockNoFollow {
+            BtFaultCtrl.on_pin_open_ok(path.display_safe())
+        }
+        move fd
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let tmp_s: str = path.display_safe()
+        BtFaultCtrl.on_staged_stat_os(tmp_s)
+        let tamper: BtStageTamper = BtFaultCtrl.take_stage_tamper(tmp_s)
+        if !(tamper is BtStageTamper.None) {
+            let before_st: std.sys.Stat = std.sys.Fs.stat_os(path)?
+            BtFaultCtrl.on_stage_tamper_before(before_st)
+            match tamper {
+                BtStageTamper.None => (),
+                BtStageTamper.ReplaceInode => {
+                    let evil: std.path.OsPath = std.path.OsPath.from_str("$tmp_s.evil")
+                    {
+                        let efd: std.os.Fd = std.sys.Fs.open_mode_os(evil, std.sys.OpenHow.CreateNew, 384u32)?
+                        defer { std.sys.close_quiet(move efd) }
+                        let evil_bytes: Vec<u8> = Vec.filled<u8>(before_st.len, 35u8)
+                        std.sys.Fs.write_all(efd, evil_bytes.view_of())?
+                        if !(std.path.host_flavor() is std.path.PathFlavor.Windows) {
+                            std.sys.set_file_mode(efd, 493u32)?
+                        }
+                    }
+                    std.sys.Fs.rename_os(evil, path)?
+                },
+                BtStageTamper.ReplaceSymlink => {
+                    let saved_s: str = "$tmp_s.saved"
+                    let saved: std.path.OsPath = std.path.OsPath.from_str(saved_s)
+                    std.sys.Fs.rename_os(path, saved)?
+                    std.sys.Fs.symlink(saved_s, tmp_s)?
+                },
+                BtStageTamper.ChangeSize => {
+                    let afd: std.os.Fd = std.sys.Fs.open(tmp_s, std.sys.OpenHow.Append)?
+                    defer { std.sys.close_quiet(move afd) }
+                    std.sys.Fs.write_all(afd, std.bytes.of_str("#tamper\n").view_of())?
+                },
+                BtStageTamper.ChangeMode => {
+                    let mfd: std.os.Fd = std.sys.Fs.open(tmp_s, std.sys.OpenHow.ReadWriteNoFollow)?
+                    defer { std.sys.close_quiet(move mfd) }
+                    std.sys.set_file_mode(mfd, 420u32)?
+                },
+                BtStageTamper.Unlink => {
+                    std.sys.Fs.remove_os(path)?
+                },
+            }
+            BtFaultCtrl.on_stage_tamper_done()
+        }
+        let st: std.sys.Stat = std.sys.Fs.stat_os(path)?
+        let adj: BtStatAdjust = BtFaultCtrl.staged_stat_adjust(tmp_s)
+        if !(adj.spoof is BtStatSpoof.RevertTimestamps) {
+            if adj.mod_shift != 0i64 {
+                st.modified = std.time.Timestamp { ns: st.modified.ns + adj.mod_shift }
+            }
+            if adj.chg_shift != 0i64 {
+                st.changed = std.time.Timestamp { ns: st.changed.ns + adj.chg_shift }
+            }
+        }
+        match adj.spoof {
+            BtStatSpoof.None | BtStatSpoof.RevertTimestamps => (),
+            BtStatSpoof.Dev => { st.dev = st.dev.wrapping_add(1u64) },
+            BtStatSpoof.Inode => { st.inode = st.inode.wrapping_add(1u64) },
+            BtStatSpoof.InodeHi => { st.inode_hi = st.inode_hi.wrapping_add(1u64) },
+            BtStatSpoof.Kind => { st.kind = std.sys.FileKind.Symlink },
+            BtStatSpoof.Len => { st.len = st.len + 1u64 },
+            BtStatSpoof.Mode => { st.mode = if st.mode == 420u16 { 493u16 } else { 420u16 } },
+            BtStatSpoof.Modified => { st.modified = std.time.Timestamp { ns: st.modified.ns + 1000000000i64 } },
+            BtStatSpoof.Changed => { st.changed = std.time.Timestamp { ns: st.changed.ns + 1000000000i64 } },
+        }
+        st
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if BtFaultCtrl.on_remove_os() {
+            fail std.sys.io(std.sys.IoKind.Denied, path.display_safe())
+        }
+        std.sys.Fs.remove_os(path)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let plant: str = BtFaultCtrl.take_plant(BtPlantPoint.Publish)
+        if plant.len() > 0u64 {
+            std.sys.Fs.write(plant, std.bytes.of_str("raced-foreign\n"))?
+        }
+        if BtFaultCtrl.on_publish(false) {
+            fail std.sys.io(std.sys.IoKind.Denied, to.display_safe())
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let plant: str = BtFaultCtrl.take_plant(BtPlantPoint.Publish)
+        if plant.len() > 0u64 {
+            std.sys.Fs.write(plant, std.bytes.of_str("raced-foreign\n"))?
+        }
+        if BtFaultCtrl.on_publish(true) {
+            fail std.sys.io(std.sys.IoKind.Denied, to.display_safe())
+        }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if BtFaultCtrl.on_sync_dir() {
+            fail std.sys.io(std.sys.IoKind.Denied, dir.display_safe())
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    ..
+}
+
+test "write_exec and shim_apply stage in a 0600 sibling, sync durably, clean up on fault, and leave target untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, BtFaultCtrlLive } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-atomic")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        let fresh_dir: str = td.join("fresh")?
+        let old_dir: str = td.join("old")?
+        let direct_dir: str = td.join("direct")?
+        std.sys.Fs.make_dir_all(fresh_dir)?
+        std.sys.Fs.make_dir_all(old_dir)?
+        std.sys.Fs.make_dir_all(direct_dir)?
+
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+        let fresh_rg: str = "$fresh_dir/rg"
+        let old_rg: str = "$old_dir/rg"
+        let direct_rg: str = "$direct_dir/rg"
+
+        let orig: str = shim_script(rg_id, old_dir, false)
+        std.sys.Fs.write(old_rg, std.bytes.of_str(orig))?
+        let before: std.sys.Stat = std.sys.Fs.stat(old_rg)?
+        assert is_shim(old_rg)
+        if !is_win {
+            assert (before.mode & 511u16) == 384u16
+        }
+
+        let points: [BtFaultPoint; 5] = [
+            BtFaultPoint.Write,
+            BtFaultPoint.Chmod,
+            BtFaultPoint.Sync,
+            BtFaultPoint.Close,
+            BtFaultPoint.Publish,
+        ]
+        for pt in points {
+            if (pt is BtFaultPoint.Chmod) && is_win { continue }
+            let want_pub: u32 = if pt is BtFaultPoint.Publish { 1u32 } else { 0u32 }
+
+            // Fresh shim install: rg never appears, no /bin/sh copy, staging sibling is removed.
+            BtFaultCtrl.reset(pt)
+            let rc_fresh: u8 = provide { BtFaultFs } { shim_apply(fresh_dir, rg_ids, true) }
+            let snap_fresh: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_fresh == 1u8
+            assert !(std.sys.Fs.exists(fresh_rg) ?? true)
+            assert std.sys.Fs.list(fresh_dir)?.len() == 0u64
+            assert snap_fresh.copy_calls == 0u32
+            assert snap_fresh.open_new_calls == 1u32
+            assert snap_fresh.staged_mode == 384u32
+            assert snap_fresh.remove_os_calls == 1u32
+            assert snap_fresh.publish_calls == want_pub
+            assert snap_fresh.sync_dir_calls == 0u32
+            if pt is BtFaultPoint.Sync {
+                assert snap_fresh.sync_calls == 1u32 && snap_fresh.last_sync_stable
+            }
+
+            // Existing 0600 shim repair: original bytes and mode stay intact, no staging sibling left.
+            BtFaultCtrl.reset(pt)
+            let rc_old: u8 = provide { BtFaultFs } { shim_apply(old_dir, rg_ids, true) }
+            let snap_old: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_old == 1u8
+            assert std.sys.Fs.read_text(old_rg)? == orig
+            let after: std.sys.Stat = std.sys.Fs.stat(old_rg)?
+            assert after.mode == before.mode
+            assert std.sys.Fs.list(old_dir)?.len() == 1u64
+            assert snap_old.copy_calls == 0u32
+            assert snap_old.open_new_calls == 1u32
+            assert snap_old.staged_mode == 384u32
+            assert snap_old.remove_os_calls == 1u32
+            assert snap_old.publish_calls == want_pub
+            assert snap_old.sync_dir_calls == 0u32
+            if pt is BtFaultPoint.Sync {
+                assert snap_old.sync_calls == 1u32 && snap_old.last_sync_stable
+            }
+
+            // Direct write_exec on a fresh path: same clean failure and no sibling residue.
+            BtFaultCtrl.reset(pt)
+            let failed: bool = provide { BtFaultFs } {
+                try {
+                    write_exec(direct_rg, orig)?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+            }
+            let snap_dir: BtFaultState = BtFaultCtrl.snapshot()
+            assert failed
+            assert !(std.sys.Fs.exists(direct_rg) ?? true)
+            assert std.sys.Fs.list(direct_dir)?.len() == 0u64
+            assert snap_dir.copy_calls == 0u32
+            assert snap_dir.remove_os_calls == 1u32
+            assert snap_dir.publish_calls == want_pub
+            assert snap_dir.sync_dir_calls == 0u32
+            if pt is BtFaultPoint.Sync {
+                assert snap_dir.sync_calls == 1u32 && snap_dir.last_sync_stable
+            }
+        }
+
+        // Direct write_exec under CreateOnly refuses an existing directory before staging.
+        let sub_dir: str = td.join("sub")?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        let sub_kind: Option<std.sys.IoKind> = provide { BtFaultFs } {
+            try {
+                write_exec(sub_dir, orig)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+        }
+        assert sub_kind is .Some(.Exists)
+        assert BtFaultCtrl.snapshot().open_new_calls == 0u32
+
+        // Unfaulted install flushes the file (Stable) before close/publish and syncs the parent
+        // directory afterward, publishing mode 0755 with zero sibling residue.
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        let rc_ok_fresh: u8 = provide { BtFaultFs } { shim_apply(fresh_dir, rg_ids, true) }
+        let snap_ok_fresh: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_ok_fresh == 0u8
+        assert is_shim(fresh_rg)
+        assert std.sys.Fs.list(fresh_dir)?.len() == 1u64
+        assert snap_ok_fresh.copy_calls == 0u32
+        assert snap_ok_fresh.staged_mode == 384u32
+        assert snap_ok_fresh.sync_calls == 1u32 && snap_ok_fresh.last_sync_stable
+        assert snap_ok_fresh.sync_before_close && snap_ok_fresh.sync_before_publish
+        assert snap_ok_fresh.publish_calls == 1u32
+        assert snap_ok_fresh.remove_os_calls == 1u32
+        assert snap_ok_fresh.sync_dir_calls == 1u32 && snap_ok_fresh.sync_dir_after_publish
+        assert snap_ok_fresh.open_ok_calls == snap_ok_fresh.close_calls
+        if !is_win {
+            assert (std.sys.Fs.stat(fresh_rg)?.mode & 511u16) == 493u16
+            assert snap_ok_fresh.pin_open_calls == 1u32
+            assert snap_ok_fresh.staged_stat_os_calls == 2u32
+            assert snap_ok_fresh.unpinned_stage_stat_os == 0u32
+            assert snap_ok_fresh.unpinned_publish == 0u32
+            assert snap_ok_fresh.publish_live_fds == 1u32
+            assert snap_ok_fresh.unpinned_remove == 0u32
+        }
+
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        let rc_ok_old: u8 = provide { BtFaultFs } { shim_apply(old_dir, rg_ids, true) }
+        let snap_ok_old: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_ok_old == 0u8
+        let abs_old: str = absolute_dir(old_dir)
+        assert std.sys.Fs.read_text(old_rg)? == shim_script(rg_id, abs_old, true)
+        assert std.sys.Fs.list(old_dir)?.len() == 1u64
+        assert snap_ok_old.sync_calls == 1u32 && snap_ok_old.last_sync_stable
+        assert snap_ok_old.sync_before_close && snap_ok_old.sync_before_publish
+        assert snap_ok_old.publish_calls == 1u32
+        assert snap_ok_old.remove_os_calls == 0u32
+        assert snap_ok_old.sync_dir_calls == 1u32 && snap_ok_old.sync_dir_after_publish
+        assert snap_ok_old.open_ok_calls == snap_ok_old.close_calls
+        if !is_win {
+            assert (std.sys.Fs.stat(old_rg)?.mode & 511u16) == 493u16
+            assert snap_ok_old.pin_open_calls == 1u32
+            assert snap_ok_old.staged_stat_os_calls == 1u32
+            assert snap_ok_old.unpinned_stage_stat_os == 0u32
+            assert snap_ok_old.unpinned_publish == 0u32
+            assert snap_ok_old.publish_live_fds == 1u32
+        }
+    }
+}
+
+test "post-publication sync_dir and remove_os failures report error without removing the published target" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, BtFaultCtrlLive } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-postpub")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+
+        // 1. Fresh install: sync_dir_os fails after link_os + remove_os.
+        let fresh_dir: str = td.join("fresh")?
+        std.sys.Fs.make_dir_all(fresh_dir)?
+        let abs_fresh: str = absolute_dir(fresh_dir)
+        let fresh_rg: str = "$fresh_dir/rg"
+        std.sys.Stdio.Capture.clear_stderr()
+        BtFaultCtrl.reset(BtFaultPoint.SyncDir)
+        let rc_fresh: u8 = provide { BtFaultFs } { shim_apply(fresh_dir, rg_ids, true) }
+        let snap_fresh: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_fresh == 1u8
+        assert std.sys.Fs.read_text(fresh_rg)? == shim_script(rg_id, abs_fresh, true)
+        assert std.sys.Fs.list(fresh_dir)?.len() == 1u64
+        assert snap_fresh.publish_calls == 1u32
+        assert snap_fresh.remove_os_calls == 1u32
+        assert snap_fresh.sync_dir_calls == 1u32 && snap_fresh.sync_dir_after_publish
+        if !is_win {
+            assert (std.sys.Fs.stat(fresh_rg)?.mode & 511u16) == 493u16
+        }
+        let err_fresh: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_fresh.contains("could not sync")
+        assert err_fresh.contains(abs_fresh)
+
+        // 2. Existing shim replacement: sync_dir_os fails after rename_os; errdefer does not run.
+        let old_dir: str = td.join("old")?
+        std.sys.Fs.make_dir_all(old_dir)?
+        let abs_old: str = absolute_dir(old_dir)
+        let old_rg: str = "$old_dir/rg"
+        std.sys.Fs.write(old_rg, std.bytes.of_str(shim_script(rg_id, old_dir, false)))?
+        std.sys.Stdio.Capture.clear_stderr()
+        BtFaultCtrl.reset(BtFaultPoint.SyncDir)
+        let rc_old: u8 = provide { BtFaultFs } { shim_apply(old_dir, rg_ids, true) }
+        let snap_old: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_old == 1u8
+        assert std.sys.Fs.read_text(old_rg)? == shim_script(rg_id, abs_old, true)
+        assert std.sys.Fs.list(old_dir)?.len() == 1u64
+        assert snap_old.publish_calls == 1u32
+        assert snap_old.remove_os_calls == 0u32
+        assert snap_old.sync_dir_calls == 1u32 && snap_old.sync_dir_after_publish
+        let err_old: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_old.contains("could not sync")
+        assert err_old.contains(abs_old)
+
+        // 3. Direct write_exec (CreateOnly): sync_dir_os failure propagates IoError for parent dir,
+        // keeps the published file, and removes the staging sibling.
+        let direct_dir: str = td.join("direct")?
+        std.sys.Fs.make_dir_all(direct_dir)?
+        let direct_rg: str = "$direct_dir/rg"
+        let body: str = shim_script(rg_id, direct_dir, true)
+        BtFaultCtrl.reset(BtFaultPoint.SyncDir)
+        let direct_err: Option<std.sys.IoError> = provide { BtFaultFs } {
+            try {
+                write_exec(direct_rg, body)?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+        }
+        let direct_ok: bool = match direct_err {
+            Option.Some(e) => (e.kind is std.sys.IoKind.Denied) && e.path == direct_dir,
+            Option.None => false,
+        }
+        assert direct_ok
+        assert std.sys.Fs.read_text(direct_rg)? == body
+        assert std.sys.Fs.list(direct_dir)?.len() == 1u64
+        let snap_direct: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_direct.publish_calls == 1
+        assert snap_direct.link_os_calls == 1
+        assert snap_direct.rename_os_calls == 0
+        assert snap_direct.remove_os_calls == 1
+        assert snap_direct.sync_dir_calls == 1
+        assert snap_direct.sync_dir_after_publish
+
+        // 4. Fresh install: remove_os fails after link_os succeeds; target stays, sibling is named.
+        let rm_dir: str = td.join("rm")?
+        std.sys.Fs.make_dir_all(rm_dir)?
+        let abs_rm: str = absolute_dir(rm_dir)
+        let rm_rg: str = "$rm_dir/rg"
+        std.sys.Stdio.Capture.clear_stderr()
+        BtFaultCtrl.reset(BtFaultPoint.Remove)
+        let rc_rm: u8 = provide { BtFaultFs } { shim_apply(rm_dir, rg_ids, true) }
+        let snap_rm: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_rm == 1u8
+        assert snap_rm.publish_calls == 1u32
+        assert snap_rm.remove_os_calls == 1u32
+        assert snap_rm.sync_calls == 1u32 && snap_rm.last_sync_stable
+        assert snap_rm.sync_dir_calls == 1u32 && snap_rm.sync_dir_after_publish
+        assert std.sys.Fs.read_text(rm_rg)? == shim_script(rg_id, abs_rm, true)
+        if !is_win {
+            assert (std.sys.Fs.stat(rm_rg)?.mode & 511u16) == 493u16
+        }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(rm_dir)?
+        assert entries.len() == 2u64
+        let sibling: str = ""
+        for entry in entries {
+            if entry.name != "rg" {
+                sibling = entry.name.clone()
+            }
+        }
+        assert sibling.len() > 0u64
+        let err_rm: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_rm.contains("could not remove staging file")
+        assert err_rm.contains("$abs_rm/rg")
+        assert err_rm.contains(sibling)
+    }
+}
+
+test "shim_apply enforces the concurrent-replacement boundary at staging and publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, BtFaultCtrlLive } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-race")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+
+        // Planted during staging (before the final check): both fresh and replacement installs refuse.
+        let fresh_dir: str = td.join("fresh")?
+        std.sys.Fs.make_dir_all(fresh_dir)?
+        let fresh_rg: str = "$fresh_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_plant(BtPlantPoint.Write, fresh_rg)
+        let rc_fresh: u8 = provide { BtFaultFs } { shim_apply(fresh_dir, rg_ids, true) }
+        assert rc_fresh == 1u8
+        assert std.sys.Fs.read_text(fresh_rg)? == "raced-foreign\n"
+        assert std.sys.Fs.list(fresh_dir)?.len() == 1u64
+        assert BtFaultCtrl.snapshot().sync_dir_calls == 0u32
+
+        let old_dir: str = td.join("old")?
+        std.sys.Fs.make_dir_all(old_dir)?
+        let old_rg: str = "$old_dir/rg"
+        std.sys.Fs.write(old_rg, std.bytes.of_str(shim_script(rg_id, old_dir, false)))?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_plant(BtPlantPoint.Write, old_rg)
+        let rc_old: u8 = provide { BtFaultFs } { shim_apply(old_dir, rg_ids, true) }
+        assert rc_old == 1u8
+        assert std.sys.Fs.read_text(old_rg)? == "raced-foreign\n"
+        assert std.sys.Fs.list(old_dir)?.len() == 1u64
+        let snap_old: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_old.publish_calls == 0u32
+        assert snap_old.sync_dir_calls == 0u32
+
+        // Planted at publication (link_os) on a fresh install: refused atomically by Exists.
+        let pub_fresh_dir: str = td.join("pub-fresh")?
+        std.sys.Fs.make_dir_all(pub_fresh_dir)?
+        let pub_fresh_rg: str = "$pub_fresh_dir/rg"
+        std.sys.Stdio.Capture.clear_stderr()
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_plant(BtPlantPoint.Publish, pub_fresh_rg)
+        let rc_pub_fresh: u8 = provide { BtFaultFs } { shim_apply(pub_fresh_dir, rg_ids, true) }
+        let snap_pub_fresh: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_pub_fresh == 1u8
+        assert std.sys.Fs.read_text(pub_fresh_rg)? == "raced-foreign\n"
+        assert std.sys.Fs.list(pub_fresh_dir)?.len() == 1u64
+        assert snap_pub_fresh.publish_calls == 1u32
+        assert snap_pub_fresh.remove_os_calls == 1u32
+        assert snap_pub_fresh.sync_dir_calls == 0u32
+        assert BtFaultCtrl.take_plant(BtPlantPoint.Publish).len() == 0u64
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to overwrite non-shim file")
+
+        // Planted at publication (rename_os, after the final is_shim check) on an existing shim:
+        // pins the documented boundary — without atomic compare-and-rename, rename_os replaces it.
+        let pub_old_dir: str = td.join("pub-old")?
+        std.sys.Fs.make_dir_all(pub_old_dir)?
+        let abs_pub_old: str = absolute_dir(pub_old_dir)
+        let pub_old_rg: str = "$pub_old_dir/rg"
+        std.sys.Fs.write(pub_old_rg, std.bytes.of_str(shim_script(rg_id, pub_old_dir, false)))?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_plant(BtPlantPoint.Publish, pub_old_rg)
+        let rc_pub_old: u8 = provide { BtFaultFs } { shim_apply(pub_old_dir, rg_ids, true) }
+        let snap_pub_old: BtFaultState = BtFaultCtrl.snapshot()
+        assert rc_pub_old == 0u8
+        assert std.sys.Fs.read_text(pub_old_rg)? == shim_script(rg_id, abs_pub_old, true)
+        assert std.sys.Fs.list(pub_old_dir)?.len() == 1u64
+        assert snap_pub_old.publish_calls == 1u32
+        assert snap_pub_old.remove_os_calls == 0u32
+        assert snap_pub_old.sync_dir_calls == 1u32
+        assert BtFaultCtrl.take_plant(BtPlantPoint.Publish).len() == 0u64
+    }
+}
+
+test "is_shim uses a single nonblocking no-follow descriptor and rejects substituted symlinks, FIFOs, and oversized files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, BtFaultCtrlLive } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-isshim-fd")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        let root: str = absolute_dir(td.path())
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+
+        let real_dir: str = "$root/real"
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_shim: str = "$real_dir/rg"
+        let real_body: str = shim_script(rg_id, real_dir, true)
+        write_exec(real_shim, real_body)?
+
+        // 1. Regular shim: one ReadNonBlockNoFollow open, zero stat/read_text, descriptor closed.
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        assert provide { BtFaultFs } { is_shim(real_shim) }
+        let snap_reg: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_reg.open_calls == 1u32 && snap_reg.open_nofollow_calls == 1u32
+        assert snap_reg.open_ok_calls == 1u32 && snap_reg.close_calls == 1u32
+        assert snap_reg.stat_calls == 0u32 && snap_reg.read_text_calls == 0u32
+        assert snap_reg.stat_fd_calls == 1u32 && snap_reg.read_at_calls >= 1u32
+
+        // 2. Exact SHIM_MAX_BYTES regular shim is accepted; SHIM_MAX_BYTES + 1 is refused before read.
+        let hdr: str = "#!/bin/sh\n# blood-tools-shim v1 (rg -> bgrep)\n"
+        let exact_path: str = "$root/exact"
+        let exact_bytes: Vec<u8> = std.bytes.of_str(hdr)
+        let exact_pad: Vec<u8> = Vec.filled<u8>(SHIM_MAX_BYTES - exact_bytes.len(), 120u8)
+        exact_bytes.push_bytes(exact_pad.view_of())
+        assert exact_bytes.len() == SHIM_MAX_BYTES
+        std.sys.Fs.write(exact_path, exact_bytes)?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        assert provide { BtFaultFs } { is_shim(exact_path) }
+        let snap_exact: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_exact.open_nofollow_calls == 1u32 && snap_exact.open_ok_calls == snap_exact.close_calls
+        assert snap_exact.stat_calls == 0u32 && snap_exact.read_text_calls == 0u32
+
+        let over_path: str = "$root/over"
+        let over_bytes: Vec<u8> = std.bytes.of_str(hdr)
+        let over_pad: Vec<u8> = Vec.filled<u8>(SHIM_MAX_BYTES + 1u64 - over_bytes.len(), 120u8)
+        over_bytes.push_bytes(over_pad.view_of())
+        assert over_bytes.len() == SHIM_MAX_BYTES + 1u64
+        std.sys.Fs.write(over_path, over_bytes)?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        assert !(provide { BtFaultFs } { is_shim(over_path) })
+        let snap_over: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_over.open_nofollow_calls == 1u32 && snap_over.open_ok_calls == 1u32 && snap_over.close_calls == 1u32
+        assert snap_over.stat_fd_calls == 1u32 && snap_over.read_at_calls == 0u32
+        assert snap_over.stat_calls == 0u32 && snap_over.read_text_calls == 0u32
+
+        // 3. Concurrent growth past SHIM_MAX_BYTES after a small stat_fd is still rejected.
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_fake_small_stat_fd()
+        assert !(provide { BtFaultFs } { is_shim(over_path) })
+        let snap_grow: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_grow.open_nofollow_calls == 1u32 && snap_grow.open_ok_calls == 1u32 && snap_grow.close_calls == 1u32
+        assert snap_grow.read_at_calls >= 2u32
+
+        // 3b. Forced positive short reads: valid shim split across reads, growth up to exact
+        // SHIM_MAX_BYTES accepted, and growth to SHIM_MAX_BYTES + 1 probe byte rejected.
+        let short_path: str = "$root/short"
+        std.sys.Fs.write(short_path, std.bytes.of_str(hdr))?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_read_at_cap(7u64)
+        assert provide { BtFaultFs } { is_shim(short_path) }
+        let snap_short: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_short.open_nofollow_calls == 1u32 && snap_short.open_ok_calls == 1u32 && snap_short.close_calls == 1u32
+        assert snap_short.short_read_calls >= 6u32 && snap_short.read_at_calls >= 7u32
+
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_fake_small_stat_fd()
+        BtFaultCtrl.arm_read_at_cap(1024u64)
+        assert provide { BtFaultFs } { is_shim(exact_path) }
+        let snap_short_exact: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_short_exact.open_ok_calls == 1u32 && snap_short_exact.close_calls == 1u32
+        assert snap_short_exact.short_read_calls >= 15u32 && snap_short_exact.read_at_calls >= 17u32
+
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_fake_small_stat_fd()
+        BtFaultCtrl.arm_read_at_cap(1024u64)
+        assert !(provide { BtFaultFs } { is_shim(over_path) })
+        let snap_short_over: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_short_over.open_ok_calls == 1u32 && snap_short_over.close_calls == 1u32
+        assert snap_short_over.short_read_calls >= 15u32 && snap_short_over.read_at_calls >= 17u32
+
+        // 4. Invalid UTF-8 after a valid shim header is rejected and closed.
+        let bad_utf8_path: str = "$root/bad-utf8"
+        let bad_utf8: Vec<u8> = std.bytes.of_str(hdr)
+        bad_utf8.push(255u8)
+        bad_utf8.push(254u8)
+        std.sys.Fs.write(bad_utf8_path, bad_utf8)?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        assert !(provide { BtFaultFs } { is_shim(bad_utf8_path) })
+        let snap_utf8: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_utf8.open_ok_calls == 1u32 && snap_utf8.close_calls == 1u32
+
+        // 5. Directory (non-regular) is rejected without reading.
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        assert !(provide { BtFaultFs } { is_shim(real_dir) })
+        let snap_dir: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_dir.open_nofollow_calls == 1u32 && snap_dir.open_ok_calls == snap_dir.close_calls
+        assert snap_dir.read_at_calls == 0u32
+
+        if !is_win {
+            // 6. Symlink to a real shim substituted right at open is refused with zero stat/read_text.
+            let swap_sym: str = "$root/swap-sym"
+            write_exec(swap_sym, real_body)?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_open_swap(BtOpenSwap.SymlinkToReal, swap_sym, real_shim, false)
+            assert !(provide { BtFaultFs } { is_shim(swap_sym) })
+            let snap_sym: BtFaultState = BtFaultCtrl.snapshot()
+            assert snap_sym.open_swap_attempted && snap_sym.open_swap_done
+            assert snap_sym.open_calls == 1u32 && snap_sym.open_nofollow_calls == 1u32
+            assert snap_sym.open_ok_calls == 0u32 && snap_sym.close_calls == 0u32
+            assert snap_sym.stat_calls == 0u32 && snap_sym.read_text_calls == 0u32 && snap_sym.read_at_calls == 0u32
+
+            // 7. Writerless FIFO substituted right at open returns false without blocking or reading.
+            let fifo_src: str = "$real_dir/fifo-src"
+            assert make_fifo(fifo_src)
+            let swap_fifo: str = "$root/swap-fifo"
+            write_exec(swap_fifo, real_body)?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_open_swap(BtOpenSwap.Fifo, swap_fifo, fifo_src, false)
+            assert !(provide { BtFaultFs } { is_shim(swap_fifo) })
+            let snap_fifo: BtFaultState = BtFaultCtrl.snapshot()
+            assert snap_fifo.open_swap_attempted && snap_fifo.open_swap_done
+            assert snap_fifo.open_calls == 1u32 && snap_fifo.open_nofollow_calls == 1u32
+            assert snap_fifo.open_ok_calls == 1u32 && snap_fifo.close_calls == 1u32
+            assert snap_fifo.stat_fd_calls == 1u32 && snap_fifo.read_at_calls == 0u32
+            assert snap_fifo.stat_calls == 0u32 && snap_fifo.read_text_calls == 0u32
+
+            // 8. Final is_shim check during shim_apply refuses a symlink to a real shim swapped after staging.
+            let app_sym_dir: str = "$root/app-sym"
+            std.sys.Fs.make_dir_all(app_sym_dir)?
+            let app_sym_rg: str = "$app_sym_dir/rg"
+            write_exec(app_sym_rg, shim_script(rg_id, app_sym_dir, false))?
+            std.sys.Stdio.Capture.clear_stderr()
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_open_swap(BtOpenSwap.SymlinkToReal, app_sym_rg, real_shim, true)
+            let rc_sym: u8 = provide { BtFaultFs } { shim_apply(app_sym_dir, rg_ids, true) }
+            let snap_app_sym: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_sym == 1u8
+            assert snap_app_sym.open_swap_attempted && snap_app_sym.open_swap_done
+            assert snap_app_sym.publish_calls == 0u32 && snap_app_sym.rename_os_calls == 0u32
+            assert snap_app_sym.remove_os_calls == 1u32 && snap_app_sym.sync_dir_calls == 0u32
+            assert snap_app_sym.read_text_calls == 0u32 && snap_app_sym.open_ok_calls == snap_app_sym.close_calls
+            assert std.sys.Fs.stat(app_sym_rg)?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text(real_shim)? == real_body
+            assert std.sys.Fs.list(app_sym_dir)?.len() == 1u64
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to overwrite non-shim file")
+
+            // 9. Final is_shim check during shim_apply refuses a writerless FIFO swapped after staging.
+            let fifo_app_src: str = "$real_dir/fifo-app"
+            assert make_fifo(fifo_app_src)
+            let app_fifo_dir: str = "$root/app-fifo"
+            std.sys.Fs.make_dir_all(app_fifo_dir)?
+            let app_fifo_rg: str = "$app_fifo_dir/rg"
+            write_exec(app_fifo_rg, shim_script(rg_id, app_fifo_dir, false))?
+            std.sys.Stdio.Capture.clear_stderr()
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_open_swap(BtOpenSwap.Fifo, app_fifo_rg, fifo_app_src, true)
+            let rc_fifo: u8 = provide { BtFaultFs } { shim_apply(app_fifo_dir, rg_ids, true) }
+            let snap_app_fifo: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_fifo == 1u8
+            assert snap_app_fifo.open_swap_attempted && snap_app_fifo.open_swap_done
+            assert snap_app_fifo.publish_calls == 0u32 && snap_app_fifo.rename_os_calls == 0u32
+            assert snap_app_fifo.remove_os_calls == 1u32 && snap_app_fifo.sync_dir_calls == 0u32
+            assert snap_app_fifo.read_text_calls == 0u32 && snap_app_fifo.open_ok_calls == snap_app_fifo.close_calls
+            assert std.sys.Fs.stat(app_fifo_rg)?.kind is std.sys.FileKind.Other
+            assert std.sys.Fs.list(app_fifo_dir)?.len() == 1u64
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to overwrite non-shim file")
+        }
+    }
+}
+
+/// Verify that a staging tamper hook completed (not merely fired) and left the expected on-disk
+/// state at `tmp_path`, so a failed mutation cannot satisfy a generic refusal assertion.
+priv fn assert_tampered_stage(tmp_path: str, tamper: BtStageTamper, snap: BtFaultState, is_win: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    assert tmp_path.len() > 0u64
+    assert snap.stage_tamper_attempted && snap.stage_tamper_done && snap.tamper_before_has
+    let before_id: std.sys.FileId = std.sys.FileId {
+        dev: snap.tamper_before_dev,
+        low: snap.tamper_before_inode,
+        high: snap.tamper_before_inode_hi,
+    }
+    match tamper {
+        BtStageTamper.None => { assert false },
+        BtStageTamper.ReplaceInode => {
+            let st: std.sys.Stat = std.sys.Fs.stat(tmp_path)?
+            assert st.kind is std.sys.FileKind.File
+            assert st.file_id() != Option.Some(before_id)
+            assert st.len == snap.tamper_before_len
+            let got: Vec<u8> = std.sys.Fs.read(tmp_path)?
+            assert got.len() == snap.tamper_before_len
+            for b in got.view_of() { assert b == 35u8 }
+            if !is_win {
+                assert (st.mode & 511u16) == 493u16
+            }
+        },
+        BtStageTamper.ReplaceSymlink => {
+            let st: std.sys.Stat = std.sys.Fs.stat(tmp_path)?
+            assert st.kind is std.sys.FileKind.Symlink
+            let saved_s: str = "$tmp_path.saved"
+            assert std.sys.Fs.read_link(tmp_path)? == saved_s
+            assert std.sys.Fs.exists(saved_s) ?? false
+        },
+        BtStageTamper.ChangeSize => {
+            let st: std.sys.Stat = std.sys.Fs.stat(tmp_path)?
+            assert st.kind is std.sys.FileKind.File
+            assert st.len == snap.tamper_before_len + 8u64
+            assert std.sys.Fs.read_text(tmp_path)?.ends_with("#tamper\n")
+        },
+        BtStageTamper.ChangeMode => {
+            let st: std.sys.Stat = std.sys.Fs.stat(tmp_path)?
+            assert st.kind is std.sys.FileKind.File
+            assert (st.mode & 511u16) == 420u16
+            assert st.mode != snap.tamper_before_mode
+        },
+        BtStageTamper.Unlink => {
+            assert !(std.sys.Fs.exists(tmp_path) ?? true)
+        },
+    }
+}
+
+test "shim_apply and write_exec refuse publication when the staging entry changes before link or rename" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, BtFaultCtrlLive } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-stage-id")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        let root: str = absolute_dir(td.path())
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+
+        let tampers: [BtStageTamper; 5] = [
+            BtStageTamper.ReplaceInode,
+            BtStageTamper.ReplaceSymlink,
+            BtStageTamper.ChangeSize,
+            BtStageTamper.ChangeMode,
+            BtStageTamper.Unlink,
+        ]
+        let idx: u64 = 0u64
+        for tamper in tampers {
+            let idx_now: u64 = idx
+            idx = idx + 1u64
+            if is_win && ((tamper is BtStageTamper.ReplaceSymlink) || (tamper is BtStageTamper.ChangeMode)) {
+                continue
+            }
+
+            // 1. Fresh shim install (link_os path): refused before link_os, target never created.
+            let fresh_dir: str = "$root/fresh-$idx_now"
+            std.sys.Fs.make_dir_all(fresh_dir)?
+            let fresh_rg: str = "$fresh_dir/rg"
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_stage_tamper(tamper)
+            let rc_fresh: u8 = provide { BtFaultFs } { shim_apply(fresh_dir, rg_ids, true) }
+            let snap_fresh: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_fresh == 1u8
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), tamper, snap_fresh, is_win)?
+            assert snap_fresh.publish_calls == 0u32 && snap_fresh.link_os_calls == 0u32 && snap_fresh.rename_os_calls == 0u32
+            assert snap_fresh.remove_os_calls == 0u32 && snap_fresh.sync_dir_calls == 0u32
+            assert snap_fresh.open_ok_calls == snap_fresh.close_calls
+            if !is_win {
+                assert snap_fresh.pin_open_calls == 1u32 && snap_fresh.unpinned_stage_stat_os == 0u32
+            }
+            assert !(std.sys.Fs.exists(fresh_rg) ?? true)
+
+            // 2. Existing shim replacement (rename_os path): refused before rename_os, target intact.
+            let old_dir: str = "$root/old-$idx_now"
+            std.sys.Fs.make_dir_all(old_dir)?
+            let old_rg: str = "$old_dir/rg"
+            let old_body: str = shim_script(rg_id, old_dir, false)
+            std.sys.Fs.write(old_rg, std.bytes.of_str(old_body))?
+            let old_before: std.sys.Stat = std.sys.Fs.stat(old_rg)?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_stage_tamper(tamper)
+            let rc_old: u8 = provide { BtFaultFs } { shim_apply(old_dir, rg_ids, true) }
+            let snap_old: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_old == 1u8
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), tamper, snap_old, is_win)?
+            assert snap_old.publish_calls == 0u32 && snap_old.link_os_calls == 0u32 && snap_old.rename_os_calls == 0u32
+            assert snap_old.remove_os_calls == 0u32 && snap_old.sync_dir_calls == 0u32
+            assert snap_old.open_ok_calls == snap_old.close_calls
+            if !is_win {
+                assert snap_old.pin_open_calls == 1u32 && snap_old.unpinned_stage_stat_os == 0u32
+            }
+            assert std.sys.Fs.read_text(old_rg)? == old_body
+            let old_after: std.sys.Stat = std.sys.Fs.stat(old_rg)?
+            assert old_after.file_id() == old_before.file_id() && old_after.mode == old_before.mode
+
+            // 3. Direct write_exec_with (ReplaceShim) over an existing shim: refused with expected
+            // IoKind, target intact and no staging removal attempted.
+            let direct_dir: str = "$root/direct-$idx_now"
+            std.sys.Fs.make_dir_all(direct_dir)?
+            let direct_rg: str = "$direct_dir/rg"
+            let direct_orig = shim_script(rg_id, direct_dir, false)
+            let direct_new = shim_script(rg_id, direct_dir, true)
+            std.sys.Fs.write(direct_rg, std.bytes.of_str(direct_orig))?
+            let direct_before: std.sys.Stat = std.sys.Fs.stat(direct_rg)?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_stage_tamper(tamper)
+            let err_kind: Option<std.sys.IoKind> = provide { BtFaultFs } {
+                try {
+                    write_exec_with(direct_rg, direct_new, .ReplaceShim)?
+                    .None
+                } catch {
+                    WriteError.Io { error } => .Some(error.kind),
+                    WriteError.Cleanup => .None,
+                    WriteError.SyncDir => .None,
+                }
+            }
+            let kind_ok: bool = match err_kind {
+                .Some(k) => if tamper is .Unlink {
+                    k is .NotFound
+                } else {
+                    k is .Invalid
+                },
+                .None => false,
+            }
+            assert kind_ok
+            let snap_direct: BtFaultState = BtFaultCtrl.snapshot()
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), tamper, snap_direct, is_win)?
+            assert snap_direct.publish_calls == 0u32 && snap_direct.link_os_calls == 0u32 && snap_direct.rename_os_calls == 0u32
+            assert snap_direct.remove_os_calls == 0u32 && snap_direct.sync_dir_calls == 0u32
+            assert snap_direct.open_ok_calls == snap_direct.close_calls
+            if !is_win {
+                assert snap_direct.pin_open_calls == 1u32 && snap_direct.unpinned_stage_stat_os == 0u32
+            }
+            assert std.sys.Fs.read_text(direct_rg)? == direct_orig
+            let direct_after: std.sys.Stat = std.sys.Fs.stat(direct_rg)?
+            assert direct_after.file_id() == direct_before.file_id() && direct_after.mode == direct_before.mode
+        }
+        assert idx == 5u64
+    }
+}
+
+test "write_exec and shim_apply guard failure cleanup with staging identity and track metadata timestamps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, BtFaultCtrlLive } {
+        // 1. StagedId compares modified, changed, and high inode word; staged_same_file ignores ctime.
+        let base: std.sys.Stat = std.sys.Stat {
+            kind: std.sys.FileKind.File,
+            len: 12u64,
+            modified: std.time.Timestamp { ns: 100i64 },
+            inode: 99u64,
+            inode_hi: 3u64,
+            mode: 33261u16,
+            dev: 7u64,
+            changed: std.time.Timestamp { ns: 200i64 },
+        }
+        let want: StagedId = staged_id_of(base, "rg")?
+        assert staged_matches(base, want)
+        let diff_mod: std.sys.Stat = std.sys.Stat {
+            kind: std.sys.FileKind.File,
+            len: 12u64,
+            modified: std.time.Timestamp { ns: 101i64 },
+            inode: 99u64,
+            inode_hi: 3u64,
+            mode: 33261u16,
+            dev: 7u64,
+            changed: std.time.Timestamp { ns: 200i64 },
+        }
+        assert !staged_matches(diff_mod, want)
+        let diff_chg: std.sys.Stat = std.sys.Stat {
+            kind: std.sys.FileKind.File,
+            len: 12u64,
+            modified: std.time.Timestamp { ns: 100i64 },
+            inode: 99u64,
+            inode_hi: 3u64,
+            mode: 33261u16,
+            dev: 7u64,
+            changed: std.time.Timestamp { ns: 201i64 },
+        }
+        assert !staged_matches(diff_chg, want)
+        assert staged_same_file(diff_chg, want.file_id)
+        let diff_hi: std.sys.Stat = std.sys.Stat {
+            kind: std.sys.FileKind.File,
+            len: 12u64,
+            modified: std.time.Timestamp { ns: 100i64 },
+            inode: 99u64,
+            inode_hi: 4u64,
+            mode: 33261u16,
+            dev: 7u64,
+            changed: std.time.Timestamp { ns: 200i64 },
+        }
+        assert !staged_matches(diff_hi, want)
+
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-guard-rm")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let is_win: bool = std.path.host_flavor() is std.path.PathFlavor.Windows
+        let root: str = absolute_dir(td.path())
+        let rg_id: ToolId = tid("rg")?
+        let rg_ids: Vec<ToolId> = tids(["rg"])?
+
+        let tampers: [BtStageTamper; 5] = [
+            BtStageTamper.ReplaceInode,
+            BtStageTamper.ReplaceSymlink,
+            BtStageTamper.ChangeSize,
+            BtStageTamper.ChangeMode,
+            BtStageTamper.Unlink,
+        ]
+
+        // 2. ReplaceShim target refusal (foreign file planted during staging) + changed staging entry:
+        // neither the target nor the changed staging entry is removed.
+        let idx: u64 = 0u64
+        for tamper in tampers {
+            let idx_now: u64 = idx
+            idx = idx + 1u64
+            if is_win && ((tamper is BtStageTamper.ReplaceSymlink) || (tamper is BtStageTamper.ChangeMode)) {
+                continue
+            }
+            let dir: str = "$root/refuse-shim-$idx_now"
+            std.sys.Fs.make_dir_all(dir)?
+            let rg: str = "$dir/rg"
+            std.sys.Fs.write(rg, std.bytes.of_str(shim_script(rg_id, dir, false)))?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_plant(BtPlantPoint.Write, rg)
+            if is_win {
+                BtFaultCtrl.arm_stage_tamper_after(tamper, 1u32)
+            } else {
+                BtFaultCtrl.arm_stage_tamper(tamper)
+            }
+            let rc: u8 = provide { BtFaultFs } { shim_apply(dir, rg_ids, true) }
+            let snap: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc == 1u8
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), tamper, snap, is_win)?
+            assert snap.publish_calls == 0u32 && snap.remove_os_calls == 0u32 && snap.sync_dir_calls == 0u32
+            assert snap.open_ok_calls == snap.close_calls
+            if !is_win {
+                assert snap.pin_open_calls == 1u32 && snap.unpinned_stage_stat_os == 0u32
+            }
+            assert std.sys.Fs.read_text(rg)? == "raced-foreign\n"
+        }
+
+        // 3. ReplaceShim target refusal (directory planted during staging) + changed staging entry:
+        // the planted directory and changed staging entry stay untouched.
+        let dir_reg: str = "$root/refuse-reg"
+        std.sys.Fs.make_dir_all(dir_reg)?
+        let rg_reg: str = "$dir_reg/rg"
+        std.sys.Fs.write(rg_reg, std.bytes.of_str(shim_script(rg_id, dir_reg, false)))?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_plant_dir(BtPlantPoint.Write, rg_reg)
+        if is_win {
+            BtFaultCtrl.arm_stage_tamper_after(BtStageTamper.ReplaceInode, 1u32)
+        } else {
+            BtFaultCtrl.arm_stage_tamper(BtStageTamper.ReplaceInode)
+        }
+        let reg_err: Option<std.sys.IoKind> = provide { BtFaultFs } {
+            try {
+                write_exec_with(rg_reg, "#!/bin/sh\necho NEW\n", .ReplaceShim)?
+                .None
+            } catch {
+                WriteError.Io { error } => .Some(error.kind),
+                WriteError.Cleanup => .None,
+                WriteError.SyncDir => .None,
+            }
+        }
+        assert reg_err is .Some(.Exists)
+        let snap_reg: BtFaultState = BtFaultCtrl.snapshot()
+        assert_tampered_stage(BtFaultCtrl.last_staged_path(), BtStageTamper.ReplaceInode, snap_reg, is_win)?
+        assert snap_reg.publish_calls == 0u32 && snap_reg.remove_os_calls == 0u32 && snap_reg.sync_dir_calls == 0u32
+        assert snap_reg.open_ok_calls == snap_reg.close_calls
+        if !is_win {
+            assert snap_reg.pin_open_calls == 1u32 && snap_reg.unpinned_stage_stat_os == 0u32
+        }
+        assert std.sys.Fs.stat(rg_reg)?.kind is std.sys.FileKind.Dir
+
+        // 4. ReplaceShim target refusal via post-sync symlink swap + changed staging entry (POSIX).
+        if !is_win {
+            let real_dir: str = "$root/real-sym"
+            std.sys.Fs.make_dir_all(real_dir)?
+            let real_rg: str = "$real_dir/rg"
+            write_exec(real_rg, shim_script(rg_id, real_dir, true))?
+            let sym_dir: str = "$root/refuse-sym"
+            std.sys.Fs.make_dir_all(sym_dir)?
+            let sym_rg: str = "$sym_dir/rg"
+            write_exec(sym_rg, shim_script(rg_id, sym_dir, false))?
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_open_swap(BtOpenSwap.SymlinkToReal, sym_rg, real_rg, true)
+            BtFaultCtrl.arm_stage_tamper(BtStageTamper.ReplaceInode)
+            let rc_sym: u8 = provide { BtFaultFs } { shim_apply(sym_dir, rg_ids, true) }
+            let snap_sym: BtFaultState = BtFaultCtrl.snapshot()
+            assert rc_sym == 1u8
+            assert snap_sym.open_swap_attempted && snap_sym.open_swap_done
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), BtStageTamper.ReplaceInode, snap_sym, is_win)?
+            assert snap_sym.publish_calls == 0u32 && snap_sym.remove_os_calls == 0u32 && snap_sym.sync_dir_calls == 0u32
+            assert snap_sym.open_ok_calls == snap_sym.close_calls && snap_sym.unpinned_stage_stat_os == 0u32
+            assert std.sys.Fs.stat(sym_rg)?.kind is std.sys.FileKind.Symlink
+        }
+
+        // 5. Staging and close failure branches also verify identity before removing the sibling.
+        let fail_points: [BtFaultPoint; 4] = [
+            BtFaultPoint.Write,
+            BtFaultPoint.Chmod,
+            BtFaultPoint.Sync,
+            BtFaultPoint.Close,
+        ]
+        let fidx: u64 = 0u64
+        for pt in fail_points {
+            let fidx_now: u64 = fidx
+            fidx = fidx + 1u64
+            if (pt is BtFaultPoint.Chmod) && is_win { continue }
+            let fdir: str = "$root/fail-stage-$fidx_now"
+            std.sys.Fs.make_dir_all(fdir)?
+            let frg: str = "$fdir/rg"
+            BtFaultCtrl.reset(pt)
+            BtFaultCtrl.arm_stage_tamper(BtStageTamper.ReplaceInode)
+            let ferr: Option<std.sys.IoKind> = provide { BtFaultFs } {
+                try {
+                    write_exec(frg, "#!/bin/sh\necho STAGE\n")?
+                    Option.None
+                } catch {
+                    std.sys.IoError { kind, .. } => Option.Some(kind),
+                }
+            }
+            let want_kind: std.sys.IoKind = if pt is BtFaultPoint.Chmod {
+                std.sys.io_of(std.os.ENOTSUP, "").kind
+            } else {
+                std.sys.IoKind.Denied
+            }
+            let kind_ok: bool = match ferr {
+                Option.Some(k) => k == want_kind,
+                Option.None => false,
+            }
+            assert kind_ok
+            let fsnap: BtFaultState = BtFaultCtrl.snapshot()
+            assert_tampered_stage(BtFaultCtrl.last_staged_path(), BtStageTamper.ReplaceInode, fsnap, is_win)?
+            assert fsnap.publish_calls == 0u32 && fsnap.remove_os_calls == 0u32 && fsnap.sync_dir_calls == 0u32
+            assert fsnap.open_ok_calls == fsnap.close_calls
+            if !is_win {
+                assert fsnap.unpinned_stage_stat_os == 0u32
+            }
+            assert !(std.sys.Fs.exists(frg) ?? true)
+        }
+    }
+}
+
+/// Stage `body` in a private sibling of `target_s` under `BtFaultFs`, sync it, capture its
+/// pre-close `StagedId`, and publish through [[publish_unpinned]]. Returns `None` on success or
+/// `Some(kind)` for a `WriteError.Io` failure.
+priv fn stage_and_publish_unpinned(
+    target_s: str,
+    body: str,
+    how: Publish,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs, BtFaultCtrl } fails { std.sys.IoError } {
+    provide { BtFaultFs } {
+        let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(target_s, STAGE_MODE)?
+        let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move staged)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        let id_res: Result<StagedId, std.sys.IoKind> = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+            Result<StagedId, std.sys.IoKind>.Ok { value: staged_id_of(st, target_s)? }
+        } catch {
+            std.sys.IoError { kind, .. } => Result<StagedId, std.sys.IoKind>.Err { error: kind },
+        }
+        let id: StagedId = match id_res {
+            .Ok(v) => v,
+            .Err(kind) => {
+                std.sys.close_quiet(move fd)
+                fail std.sys.io(kind, target_s)
+            },
+        }
+        let target: std.path.OsPath = std.path.OsPath.from_str(target_s)
+        let dir: std.path.OsPath = parent_dir(target)
+        try {
+            publish_unpinned(move fd, tmp, target, dir, target_s, how, id)?
+            Option.None
+        } catch {
+            WriteError.Io { error } => Option.Some(error.kind),
+            WriteError.Cleanup { tmp: ctmp, kind } => fail std.sys.io(kind, ctmp),
+            WriteError.SyncDir { dir: sdir, kind } => fail std.sys.io(kind, sdir),
+        }
+    }
+}
+
+priv fn io_kind_eq(got: Option<std.sys.IoKind>, want: std.sys.IoKind) -> bool {
+    match got {
+        Option.Some(k) => k == want,
+        Option.None => false,
+    }
+}
+
+test "publish_unpinned refreshes timestamps after writer close while keeping identity and post-close checks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, BtFaultCtrlLive } {
+        // 1. staged_matches_stable ignores modified/changed, but rejects kind/file_id/len/mode.
+        let base: std.sys.Stat = std.sys.Stat {
+            kind: std.sys.FileKind.File,
+            len: 12u64,
+            modified: std.time.Timestamp { ns: 100i64 },
+            inode: 99u64,
+            inode_hi: 3u64,
+            mode: 33261u16,
+            dev: 7u64,
+            changed: std.time.Timestamp { ns: 200i64 },
+        }
+        let want: StagedId = staged_id_of(base, "rg")?
+        let diff_ts: std.sys.Stat = base
+        diff_ts.modified = std.time.Timestamp { ns: 105i64 }
+        diff_ts.changed = std.time.Timestamp { ns: 207i64 }
+        assert staged_matches_stable(diff_ts, want)
+        assert !staged_matches(diff_ts, want)
+
+        let diff_kind: std.sys.Stat = base
+        diff_kind.kind = std.sys.FileKind.Symlink
+        assert !staged_matches_stable(diff_kind, want)
+        let diff_dev: std.sys.Stat = base
+        diff_dev.dev = 8u64
+        assert !staged_matches_stable(diff_dev, want)
+        let diff_ino: std.sys.Stat = base
+        diff_ino.inode = 100u64
+        assert !staged_matches_stable(diff_ino, want)
+        let diff_hi: std.sys.Stat = base
+        diff_hi.inode_hi = 4u64
+        assert !staged_matches_stable(diff_hi, want)
+        let diff_len: std.sys.Stat = base
+        diff_len.len = 13u64
+        assert !staged_matches_stable(diff_len, want)
+        let diff_mode: std.sys.Stat = base
+        diff_mode.mode = 33188u16
+        assert !staged_matches_stable(diff_mode, want)
+
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-win-ts")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root: str = absolute_dir(td.path())
+        let body: str = "#!/bin/sh\necho SHIM\n"
+        let mod_shift: i64 = 5000000000i64
+        let chg_shift: i64 = 7000000000i64
+
+        // 2. Advancing modified/changed on writer close succeeds for both CreateOnly and
+        // ReplaceShim.
+        let create_dir: str = "$root/ok-create"
+        std.sys.Fs.make_dir_all(create_dir)?
+        let create_rg: str = "$create_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        assert stage_and_publish_unpinned(create_rg, body, Publish.CreateOnly)? is Option.None
+        let snap_create: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_create.close_ts_applied
+        assert snap_create.publish_calls == 1u32 && snap_create.link_os_calls == 1u32
+        assert snap_create.remove_os_calls == 1u32 && snap_create.sync_dir_calls == 1u32
+        assert snap_create.staged_stat_os_calls == 3u32
+        assert snap_create.open_ok_calls == snap_create.close_calls
+        assert std.sys.Fs.read_text(create_rg)? == body
+        assert std.sys.Fs.list(create_dir)?.len() == 1u64
+
+        let repl_dir: str = "$root/ok-replace"
+        std.sys.Fs.make_dir_all(repl_dir)?
+        let repl_rg: str = "$repl_dir/rg"
+        let repl_old = shim_script(tid("rg")?, repl_dir, false)
+        std.sys.Fs.write(repl_rg, std.bytes.of_str(repl_old))?
+        BtFaultCtrl.reset(BtFaultPoint.None)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        assert stage_and_publish_unpinned(repl_rg, body, .ReplaceShim)? is .None
+        let snap_repl: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_repl.close_ts_applied
+        assert snap_repl.publish_calls == 1u32 && snap_repl.rename_os_calls == 1u32
+        assert snap_repl.remove_os_calls == 0u32 && snap_repl.sync_dir_calls == 1u32
+        assert snap_repl.staged_stat_os_calls == 2u32
+        assert snap_repl.open_ok_calls == snap_repl.close_calls
+        assert std.sys.Fs.read_text(repl_rg)? == body
+        assert std.sys.Fs.list(repl_dir)?.len() == 1u64
+
+        // 3. Any timestamp change AFTER the post-close baseline (including reverting to the
+        // pre-close timestamp) is rejected as Invalid without publishing or deleting the sibling.
+        let post_spoofs: [BtStatSpoof; 3] = [
+            BtStatSpoof.Modified,
+            BtStatSpoof.Changed,
+            BtStatSpoof.RevertTimestamps,
+        ]
+        let pidx: u64 = 0u64
+        for spoof in post_spoofs {
+            let pnow: u64 = pidx
+            pidx = pidx + 1u64
+            let pdir: str = "$root/post-$pnow"
+            std.sys.Fs.make_dir_all(pdir)?
+            let prg: str = "$pdir/rg"
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+            BtFaultCtrl.arm_stat_spoof(spoof, 2u32)
+            let err: Option<std.sys.IoKind> = stage_and_publish_unpinned(prg, body, Publish.CreateOnly)?
+            assert io_kind_eq(err, std.sys.IoKind.Invalid)
+            let snap: BtFaultState = BtFaultCtrl.snapshot()
+            assert snap.close_ts_applied && snap.stat_spoof_applied == 1u32
+            assert snap.staged_stat_os_calls == 2u32
+            assert snap.publish_calls == 0u32 && snap.remove_os_calls == 0u32 && snap.sync_dir_calls == 0u32
+            assert snap.open_ok_calls == snap.close_calls
+            assert !(std.sys.Fs.exists(prg) ?? true)
+            let tmp_left: str = BtFaultCtrl.last_staged_path()
+            assert tmp_left.len() > 0u64
+            assert std.sys.Fs.exists(tmp_left) ?? false
+        }
+
+        // 4. Any file-id/volume, file-type, length, or mode change ACROSS close is rejected.
+        let close_spoofs: [BtStatSpoof; 6] = [
+            BtStatSpoof.Dev,
+            BtStatSpoof.Inode,
+            BtStatSpoof.InodeHi,
+            BtStatSpoof.Kind,
+            BtStatSpoof.Len,
+            BtStatSpoof.Mode,
+        ]
+        let cidx: u64 = 0u64
+        for spoof in close_spoofs {
+            let cnow: u64 = cidx
+            cidx = cidx + 1u64
+            let cdir: str = "$root/close-$cnow"
+            std.sys.Fs.make_dir_all(cdir)?
+            let crg: str = "$cdir/rg"
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+            BtFaultCtrl.arm_stat_spoof(spoof, 1u32)
+            let err: Option<std.sys.IoKind> = stage_and_publish_unpinned(crg, body, Publish.CreateOnly)?
+            assert io_kind_eq(err, std.sys.IoKind.Invalid)
+            let snap: BtFaultState = BtFaultCtrl.snapshot()
+            assert snap.close_ts_applied && snap.stat_spoof_applied == 1u32
+            assert snap.staged_stat_os_calls == 1u32
+            assert snap.publish_calls == 0u32 && snap.remove_os_calls == 0u32 && snap.sync_dir_calls == 0u32
+            assert snap.open_ok_calls == snap.close_calls
+            assert !(std.sys.Fs.exists(crg) ?? true)
+            let tmp_left: str = BtFaultCtrl.last_staged_path()
+            assert tmp_left.len() > 0u64
+            assert std.sys.Fs.exists(tmp_left) ?? false
+        }
+
+        // 5. Failed close cleans up when close advances timestamps and leaves a swapped sibling alone.
+        let cf_dir: str = "$root/close-fail-clean"
+        std.sys.Fs.make_dir_all(cf_dir)?
+        let cf_rg: str = "$cf_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.Close)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        assert io_kind_eq(stage_and_publish_unpinned(cf_rg, body, Publish.CreateOnly)?, std.sys.IoKind.Denied)
+        let snap_cf: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_cf.close_ts_applied && snap_cf.publish_calls == 0u32
+        assert snap_cf.remove_os_calls == 1u32 && snap_cf.sync_dir_calls == 0u32
+        assert std.sys.Fs.list(cf_dir)?.len() == 0u64
+
+        let cft_dir: str = "$root/close-fail-tamper"
+        std.sys.Fs.make_dir_all(cft_dir)?
+        let cft_rg: str = "$cft_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.Close)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        BtFaultCtrl.arm_stat_spoof(BtStatSpoof.Inode, 1u32)
+        assert io_kind_eq(stage_and_publish_unpinned(cft_rg, body, Publish.CreateOnly)?, std.sys.IoKind.Denied)
+        let snap_cft: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_cft.close_ts_applied && snap_cft.stat_spoof_applied == 1u32
+        assert snap_cft.remove_os_calls == 0u32
+        assert std.sys.Fs.exists(BtFaultCtrl.last_staged_path()) ?? false
+
+        // 6. Failed publish cleans up against the refreshed post-close baseline, not pre-close,
+        // and leaves the sibling alone if timestamps drift after the post-close baseline.
+        let pf_dir: str = "$root/pub-fail-clean"
+        std.sys.Fs.make_dir_all(pf_dir)?
+        let pf_rg: str = "$pf_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.Publish)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        assert io_kind_eq(stage_and_publish_unpinned(pf_rg, body, Publish.CreateOnly)?, std.sys.IoKind.Denied)
+        let snap_pf: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_pf.close_ts_applied && snap_pf.publish_calls == 1u32
+        assert snap_pf.remove_os_calls == 1u32 && snap_pf.sync_dir_calls == 0u32
+        assert std.sys.Fs.list(pf_dir)?.len() == 0u64
+
+        let pft_dir: str = "$root/pub-fail-tamper"
+        std.sys.Fs.make_dir_all(pft_dir)?
+        let pft_rg: str = "$pft_dir/rg"
+        BtFaultCtrl.reset(BtFaultPoint.Publish)
+        BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+        BtFaultCtrl.arm_stat_spoof(BtStatSpoof.Modified, 3u32)
+        assert io_kind_eq(stage_and_publish_unpinned(pft_rg, body, Publish.CreateOnly)?, std.sys.IoKind.Denied)
+        let snap_pft: BtFaultState = BtFaultCtrl.snapshot()
+        assert snap_pft.close_ts_applied && snap_pft.stat_spoof_applied == 1u32
+        assert snap_pft.publish_calls == 1u32 && snap_pft.remove_os_calls == 0u32
+        assert std.sys.Fs.exists(BtFaultCtrl.last_staged_path()) ?? false
+
+        // 7. End-to-end write_exec on Windows hosts routes through publish_unpinned.
+        if std.path.host_flavor() is std.path.PathFlavor.Windows {
+            let win_ok_dir: str = "$root/win-ok"
+            std.sys.Fs.make_dir_all(win_ok_dir)?
+            let win_ok_rg: str = "$win_ok_dir/rg"
+            BtFaultCtrl.reset(BtFaultPoint.None)
+            BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+            provide { BtFaultFs } { write_exec(win_ok_rg, body)? }
+            assert BtFaultCtrl.snapshot().close_ts_applied
+            assert std.sys.Fs.read_text(win_ok_rg)? == body
+            assert std.sys.Fs.list(win_ok_dir)?.len() == 1u64
+
+            let win_cf_dir: str = "$root/win-close-fail"
+            std.sys.Fs.make_dir_all(win_cf_dir)?
+            let win_cf_rg: str = "$win_cf_dir/rg"
+            BtFaultCtrl.reset(BtFaultPoint.Close)
+            BtFaultCtrl.arm_close_ts_shift(mod_shift, chg_shift)
+            let win_err: Option<std.sys.IoKind> = provide { BtFaultFs } {
+                try {
+                    write_exec(win_cf_rg, body)?
+                    Option.None
+                } catch {
+                    std.sys.IoError { kind, .. } => Option.Some(kind),
+                }
+            }
+            assert io_kind_eq(win_err, std.sys.IoKind.Denied)
+            assert BtFaultCtrl.snapshot().remove_os_calls == 1u32
+            assert std.sys.Fs.list(win_cf_dir)?.len() == 0u64
+        }
+    }
+}

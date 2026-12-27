@@ -1,0 +1,710 @@
+/// Runtime, atomic, park, global/const, SIMD lane, and SHA-256 intrinsic
+/// lowering for the shared native backend.
+namespace compiler;
+
+/// Raw offsets adjust the call's arguments; they never rewrite the BIR
+/// operands. Empty transfers have no libc call or access to either address.
+fn NativeCode.raw_addr(mut c: NativeCode, b: NativeBody, d: G, base: u32, off: u32) fails { NativeGap } {
+    c.get(b, d, base)?
+    c.get(b, .Tmp, off)?
+    c.add(d, .Tmp)
+}
+fn NativeCode.result_to(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
+    let ret = c.result()
+    c.put(b, dst, ret)?
+}
+fn NativeCode.mem_move(mut c: NativeCode, b: NativeBody, dst: u32, doff: u32, src: u32, soff: u32, len: u32, copy: bool) fails { NativeGap } {
+    c.raw_addr(b, .A0, dst, doff)?
+    c.raw_addr(b, .A1, src, soff)?
+    c.get(b, .A2, len)?
+    let done = c.label()
+    if c.x86() { c.zero_flags(.A2); c.branch(.Eq, done) } else { cbz(mut c.a, .X2, done) }
+    c.call_c(b, if copy { "memcpy" } else { "memmove" })
+    c.bind(done)
+}
+fn NativeCode.mem_cmp(mut c: NativeCode, b: NativeBody, dst: u32, lhs: u32, rhs: u32, len: u32) fails { NativeGap } {
+    let done = c.label()
+    let ret = c.result()
+    c.get(b, .A2, len)?
+    c.imm(ret, 0)
+    c.zero_flags(.A2)
+    c.branch(.Eq, done)
+    c.get(b, .A0, lhs)?
+    c.get(b, .A1, rhs)?
+    c.call_c(b, "memcmp")
+    c.canon(ret, .I32)
+    c.bind(done)
+    c.put(b, dst, ret)?
+}
+fn NativeCode.perf(mut c: NativeCode, b: NativeBody, dst: u32, counter: PerfCounter) fails { NativeGap } {
+    let ret = c.result()
+    match counter {
+        // The budget is a countdown, not a monotonic step counter.
+        .Steps => c.imm(ret, 0)
+        .NowNs => {
+            if !b.dev { fail NativeGap.Op(.PerfCounter) }
+            c.call_sym("blood_dev_monotonic_ns")
+        }
+        .HeapAllocs | .HeapBytes | .BufferCopies => {
+            if !b.dev { fail NativeGap.Op(.PerfCounter) }
+            let name = if counter is .HeapAllocs { "heap_allocs" } else if counter is .HeapBytes { "heap_bytes" } else { "buffer_copies" }
+            c.call_sym("blood_dev_${name}_address")
+            c.ld(ret, ret, 0)
+        }
+    }
+    c.put(b, dst, ret)?
+}
+
+/// Extracts the read-only `(data, len, cap)` triple of the `str` in `src`.
+fn NativeCode.str_parts(mut c: NativeCode, b: NativeBody, dst: u32, src: u32) fails { NativeGap } {
+    let at = b.reg(dst)
+    c.seq_reg(b, src)?
+    c.ld(.A2, .Ptr, 16)
+    c.pair(.Fp, at)
+    c.st(.Fp, at + 16, .A2)
+}
+/// Validate and assemble a `str` from `(data, len, owner)`, matching `llvm_rt_glue.blood`:
+/// inline SSO (`owner < SSO_CEIL`) skips bounds checks, non-SSO `data == 0` collapses to empty,
+/// and non-SSO `data != 0` traps on `len >= CAP_LIMIT` (unsigned) or `owner >= CAP_LIMIT` (signed).
+fn NativeCode.str_from(mut c: NativeCode, b: NativeBody, dst: u32, data: u32, len: u32, owner: u32) fails { NativeGap } {
+    let check = c.label()
+    let ready = c.label()
+    c.get(b, .Acc, data)?
+    c.get(b, .A3, len)?
+    c.get(b, .A2, owner)?
+    c.imm(.Tmp, std.rt.SSO_CEIL)
+    c.cmp(.A2, .Tmp)
+    c.branch(.Lt, ready)
+    c.zero_flags(.Acc)
+    c.branch(.Ne, check)
+    c.cstring(.Acc, "\n")
+    c.imm(.A3, 0)
+    c.imm(.A2, 0)
+    c.jump(ready)
+    c.bind(check)
+    c.imm(.Tmp, CAP_LIMIT)
+    c.cmp(.A3, .Tmp)
+    c.branch(.Hs, c.trap)
+    c.cmp(.A2, .Tmp)
+    c.branch(.Ge, c.trap)
+    c.bind(ready)
+    c.pair(.Fp, b.reg(dst))
+    c.st(.Fp, b.reg(dst) + 16, .A2)
+}
+fn NativeCode.job_parts(mut c: NativeCode, b: NativeBody, dst: u32, src: u32) {
+    let done = c.label()
+    c.copy_bytes(.Fp, b.reg(dst), .Fp, b.reg(src), 16)
+    c.ld(.Acc, .Fp, b.reg(src) + 8)
+    c.zero_flags(.Acc)
+    c.branch(.Eq, done)
+    c.ld(.Acc, .Acc, -8)
+    c.bind(done)
+    c.st(.Fp, b.reg(dst) + 16, .Acc)
+}
+
+/// Dynamic orders use the sequentially consistent mappings. On x64 TSO
+/// the raw release store is a MOV; an ordered store is an exchange. On
+/// ARM use RCsc LDAR/STLR and baseline acquire/release exclusive loops.
+priv fn atom_bytes(w: AtomWidth) -> u64 { match w { .U8 => 1, .U16 => 2, .U32 => 4, .U64 => 8 } }
+fn NativeCode.atom_addr(mut c: NativeCode, b: NativeBody, target: AtomTarget) fails { NativeGap } {
+    match target {
+        .Place { place } => c.place(b, place)?
+        .Addr { addr } => c.get(b, .Ptr, addr)?
+    }
+}
+fn NativeCode.atom_load(mut c: NativeCode, n: u64) {
+    if c.x86() { c.read(.Acc, .Ptr, 0, n) } else { a64_atomic(mut c.a, .Acquire, n, .X9, .X11) }
+}
+fn NativeCode.atom_store(mut c: NativeCode, n: u64, release: bool) {
+    if !c.x86() { a64_atomic(mut c.a, .Release, n, .X2, .X11) }
+    else if release { c.write(.Ptr, 0, .A2, n) }
+    else { x64_locked(mut c.x, .Exchange, n) }
+}
+fn NativeCode.rmw(mut c: NativeCode, op: AtomRmwOp, n: u64) {
+    if c.x86() { x64_rmw(mut c.x, op, n) } else { arm_rmw(mut c.a, op, n) }
+}
+/// A locked byte/word result may have stale upper bits. Atomic booleans
+/// convert every nonzero byte to true, not just its low bit.
+fn NativeCode.atom_result(mut c: NativeCode, b: NativeBody, ty: u32, n: u64) fails { NativeGap } {
+    if c.size(b, ty)? != n { fail NativeGap.Inst(.AtomicWidth) }
+    match b.m.types[ty.to_u64()] {
+        .Bool => { c.mask(.Acc, 255); c.zero_flags(.Acc); c.set(.Acc, .Ne) }
+        .Scalar(s) => c.canon(.Acc, s)
+        _ => fail NativeGap.Layout(ty)
+    }
+}
+fn NativeCode.compare_exchange(mut c: NativeCode, b: NativeBody, dst: u32, target: AtomTarget, expected: u32, desired: u32, n: u64) fails { NativeGap } {
+    let ty = b.ty(dst)
+    let second = c.offset(b, ty, .None, 1)?
+    if second.to_u64() < n || second.to_u64() >= c.size(b, ty)? { fail NativeGap.Inst(.InvalidCmpXchgPair) }
+    c.clear_reg(b, dst)
+    c.atom_addr(b, target)?
+    c.get(b, .A2, desired)?
+    if c.x86() {
+        c.get(b, .Acc, expected)?
+        x64_locked(mut c.x, .Compare, n)
+        c.set(.A3, .Eq)
+    } else {
+        c.get(b, .A3, expected)?
+        c.unsigned(.A3, n * 8)
+        arm_compare(mut c.a, n)
+    }
+    c.atom_result(b, b.ty(expected), n)?
+    c.write(.Fp, b.reg(dst) + second, .A3, 1)
+    c.write(.Fp, b.reg(dst), .Acc, n)
+}
+fn NativeCode.singleton(mut c: NativeCode, b: NativeBody, dst: u32, kind: RtSingleton) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
+    let name = match kind { .Tid => "tls_tid", .Root => "rt_root", .Tls => "rt_tls" }
+    c.call_sym("blood_dev_${name}_address")
+    c.result_to(b, dst)?
+}
+/// Increments the low-32-bit interrupt-mask depth in `TLS_MASK_DEPTH` (saturating at
+/// `TLS_MASK_DEPTH_MASK`, preserving upper bits including bit 63 pending), storing the prior 32-bit
+/// depth into `dst`.
+fn NativeCode.unwind_begin(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
+    let off = std.rt.TLS_MASK_DEPTH.to_i32()
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.ld(.A1, .Ptr, off)
+    c.mov(.Acc, .A1)
+    c.mask(.Acc, std.rt.TLS_MASK_DEPTH_MASK)
+    c.shr(.A2, .A1, 32)
+    c.shl(.A2, 32)
+    c.mov(.Tmp, .Acc)
+    c.imm(.A3, std.rt.TLS_MASK_DEPTH_MASK)
+    c.cmp(.Tmp, .A3)
+    let sat = c.label()
+    c.branch(.Hs, sat)
+    c.imm(.A3, 1u64)
+    c.add(.Tmp, .A3)
+    c.bind(sat)
+    c.or_bits(.A2, .Tmp)
+    c.st(.Ptr, off, .A2)
+    c.put(b, dst, .Acc)?
+}
+/// Restores the low-32-bit interrupt-mask depth in `TLS_MASK_DEPTH` from `prev` (zero-extended,
+/// never sign-extended from `i32`) while preserving upper bits including bit 63 pending.
+fn NativeCode.unwind_end(mut c: NativeCode, b: NativeBody, prev: u32) fails { NativeGap } {
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
+    let off = std.rt.TLS_MASK_DEPTH.to_i32()
+    c.get(b, .Acc, prev)?
+    c.mask(.Acc, std.rt.TLS_MASK_DEPTH_MASK)
+    c.reserve(16)
+    c.st(.Sp, 0, .Acc)
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.ld(.A1, .Sp, 0)
+    c.release(16)
+    c.ld(.A2, .Ptr, off)
+    c.shr(.A2, .A2, 32)
+    c.shl(.A2, 32)
+    c.or_bits(.A2, .A1)
+    c.st(.Ptr, off, .A2)
+}
+/// Takes a pending interruption: when TLS_CONT_STATE is CONT_STATE_INTERRUPTED, resets it to
+/// CONT_STATE_RUNNING and yields true; otherwise false.
+fn NativeCode.interrupt_take(mut c: NativeCode, b: NativeBody, dst: u32) fails { NativeGap } {
+    if b.f.signal_safe {
+        c.imm(.Acc, 0u64)
+        c.put(b, dst, .Acc)?
+        return
+    }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
+    let off = std.rt.TLS_CONT_STATE.to_i32()
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.imm(.Acc, 0u64)
+    let done = c.label()
+    c.ld(.A1, .Ptr, off)
+    c.imm(.A2, std.rt.CONT_STATE_INTERRUPTED)
+    c.cmp(.A1, .A2)
+    c.branch(.Ne, done)
+    c.imm(.A2, std.rt.CONT_STATE_RUNNING)
+    c.st(.Ptr, off, .A2)
+    c.imm(.Acc, 1u64)
+    c.bind(done)
+    c.put(b, dst, .Acc)?
+}
+/// Marks the current fiber interrupted in TLS_CONT_STATE.
+fn NativeCode.interrupt_set(mut c: NativeCode, b: NativeBody) fails { NativeGap } {
+    if b.f.signal_safe { return }
+    if !b.dev { fail NativeGap.Op(.NoTlsProvider) }
+    let off = std.rt.TLS_CONT_STATE.to_i32()
+    c.call_sym("blood_dev_rt_tls_address")
+    c.mov(.Ptr, c.result())
+    c.imm(.A1, std.rt.CONT_STATE_INTERRUPTED)
+    c.st(.Ptr, off, .A1)
+}
+fn NativeCode.park(mut c: NativeCode, b: NativeBody, op: ParkOp, addr: u32, expected: Option<u32>) fails { NativeGap } {
+    if c.on is .Aarch64MacOs {
+        if op is .Wait {
+            let exp = expected ?? fail NativeGap.Inst(.MissingWaitValue)
+            // Stage addr in .Tmp (X10, outside GP lanes and addr_scratch) so .A0 cannot
+            // clobber expected if .Park operands are ever assigned to GP lanes.
+            c.get(b, .Tmp, addr)?
+            c.get(b, .A1, exp)?
+            c.mov(.A0, .Tmp)
+            c.mask(.A1, 0xffff_ffff)
+            c.imm(.A2, 4)
+            c.imm(.A3, 0)
+            c.call_c(b, "os_sync_wait_on_address")
+        } else {
+            c.get(b, .A0, addr)?
+            c.imm(.A1, 4)
+            c.imm(.A2, 0)
+            let sym = if op is .WakeAll {
+                "os_sync_wake_by_address_all"
+            } else {
+                "os_sync_wake_by_address_any"
+            }
+            c.call_c(b, sym)
+        }
+        return
+    }
+    c.get(b, .A1, addr)?
+    // syscall(SYS_futex, address, {WAIT,WAKE}_PRIVATE, value, 0, 0, 0)
+    c.imm(.A0, if c.x86() { 202 } else { 98 })
+    c.imm(.A2, if op is .Wait { 128 } else { 129 })
+    if op is .Wait { c.get(b, .A3, expected ?? fail NativeGap.Inst(.MissingWaitValue))? }
+    else { c.imm(.A3, if op is .WakeOne { 1 } else { 2147483647 }) }
+    c.imm(.A4, 0)
+    c.imm(.A5, 0)
+    if c.x86() { c.reserve(16); c.imm(.Acc, 0); c.st(.Sp, 0, .Acc) } else { mov_imm64(mut c.a, .X6, 0) }
+    c.call_c(b, "syscall")
+    if c.x86() { c.release(16) }
+}
+
+fn NativeCode.global(mut c: NativeCode, b: NativeBody, def: u32) fails { NativeGap } {
+    let key = if c.x86() { native_lookup_sym(mut c, b.syms, def) } else { c.a.ext_syms.get_cloned(def) }
+    let name = key ?? fail NativeGap.Const(.MissingConstSymbol)
+    if b.dev { c.address(.Ptr, move name) }
+    else if c.x86() { lea_sym(mut c.x, .R11, name) }
+    else {
+        adrp_sym(mut c.a, .X16, name.clone())
+        add_pageoff_sym(mut c.a, .X16, .X16, name)
+        mov_reg(mut c.a, .X11, .X16)
+    }
+}
+
+/// A baked constant needs no import. A provider's global may itself contain
+/// pointers: use the slid address rather than copying its on-disk encoding.
+fn NativeCode.constant(mut c: NativeCode, b: NativeBody, dst: u32, def: u32) fails { NativeGap } {
+    if native_ensure_consts(mut c, b.m) {
+        let text: Option<str> = match c.consts { .Some(index) => static_const_text_in(b.m, index, def), .None => .None }
+        if text is .Some(t) { c.string(b, dst, t); return }
+        let lit: Option<BirLiteral> = match c.consts { .Some(index) => baked_const_literal_in(b.m, index, def, b.ty(dst)), .None => .None }
+        if lit is .Some(v) { c.literal(b, dst, v)?; return }
+    }
+    c.global(b, def)?
+    c.copy_from(b, dst, .Ptr, 0)?
+}
+
+/// BIR stores masks as one byte per predicate, even for wide elements.
+/// A4 always addresses FP+i; A5 addresses FP+i*stride. Both survive all
+/// scalar patterns except calls. Emit the loop body once, not W times.
+@derive(Copy)
+struct NativeLanes { s: BirScalar, w: u64, n: u64, mask: bool = false }
+
+priv fn native_lanes(b: NativeBody, ty: u32) -> NativeLanes fails { NativeGap } {
+    let v = match b.m.types[ty.to_u64()] {
+        .Simd { lane, width } => NativeLanes { s: lane, w: width.to_u64(), n: scalar_layout(lane).size }
+        .Array { elem, len } if b.m.types[elem.to_u64()] is .Bool => NativeLanes { s: .U8, w: len.to_u64(), n: 1, mask: true }
+        _ => fail NativeGap.Layout(ty)
+    }
+    if v.w == 0 || v.w > 64 { fail NativeGap.Layout(ty) }
+    v
+}
+fn NativeCode.lane_start(mut c: NativeCode, v: NativeLanes, first: u64) -> Label {
+    c.addr(.A4, .Fp, first.to_i32())
+    c.addr(.A5, .Fp, (first * v.n).to_i32())
+    let top = c.label()
+    c.bind(top)
+    top
+}
+fn NativeCode.lane_next(mut c: NativeCode, v: NativeLanes, top: Label) {
+    c.addr(.A4, .A4, 1)
+    c.addr(.A5, .A5, v.n.to_i32())
+    c.addr(.Tmp, .Fp, v.w.to_i32())
+    c.cmp(.A4, .Tmp)
+    c.branch(.Lo, top)
+}
+priv fn NativeCode.lane_save(mut c: NativeCode) {
+    c.reserve(16)
+    c.st(.Sp, 0, .A4)
+    c.st(.Sp, 8, .A5)
+}
+priv fn NativeCode.lane_restore(mut c: NativeCode) {
+    c.ld(.A4, .Sp, 0)
+    c.ld(.A5, .Sp, 8)
+    c.release(16)
+}
+fn NativeCode.lane_binary(mut c: NativeCode, b: NativeBody, dst: u32, ty: u32, op: BirBinOp, lhs: u32, rhs: u32) fails { NativeGap } {
+    let v = native_lanes(b, ty)?
+    // The vector zero check takes precedence over MIN/-1 in any lane.
+    if is_signed_int(v.s) && op is .IntDivChecked | .IntRemChecked {
+        let scan = c.lane_start(v, 0)
+        c.read(.Acc, .A5, b.reg(rhs), v.n)
+        c.zero_flags(.Acc)
+        c.guard(b, .Eq, .Kind(.DivisionByZero))
+        c.lane_next(v, scan)
+    }
+    let top = c.lane_start(v, 0)
+    if is_float(v.s) {
+        c.read(.Acc, .A5, b.reg(lhs), v.n)
+        c.fp_bits(v.s, 0)
+        c.read(.Acc, .A5, b.reg(rhs), v.n)
+        c.fp_bits(v.s, 1)
+        if op is .FloatRem { c.lane_save() }
+        c.fp_op(b, v.s, op)?
+        if op is .FloatRem { c.lane_restore() }
+    } else {
+        c.load_lane(.Acc, .A5, b.reg(lhs), v.n, .Some(v.s))
+        if op is .RotateLeft | .RotateRight { c.get(b, .A3, rhs)? }
+        else { c.load_lane(.A3, .A5, b.reg(rhs), v.n, .Some(v.s)) }
+        c.int_op(b, v.s, op)?
+    }
+    if native_cond(op, false) is .Some { c.write(.A4, b.reg(dst), .Acc, 1) }
+    else { c.write(.A5, b.reg(dst), .Acc, v.n) }
+    c.lane_next(v, top)
+}
+
+/// Lift the sign/carry position into bit 63, then use the same machine
+/// overflow flags and clamp endpoints for every element width.
+priv fn NativeCode.lane_sat(mut c: NativeCode, s: BirScalar, plus: bool) {
+    let pad = (64 - bit_width(s)).to_u32()
+    if pad > 0 { c.shl(.Acc, pad); c.shl(.A3, pad) }
+    let signed = is_signed_int(s)
+    if signed {
+        c.imm(.Ptr, 1u64 << 63)
+        c.imm(.Tmp, (1u64 << 63) - 1)
+        c.zero_flags(.Acc)
+        c.take_if(.Lt, .Tmp, .Ptr)
+    } else { c.imm(.Tmp, if plus { std.u64.MAX } else { 0 }) }
+    if plus { c.add(.Acc, .A3) } else { c.sub(.Acc, .A3) }
+    c.take_if(if signed { .Overflow } else if plus { .Carry } else { .Lo }, .Acc, .Tmp)
+    if pad > 0 { c.shr(.Acc, .Acc, pad) }
+}
+
+/// Gather eight low bits into the high byte of each product. `word`
+/// loads only the live tail, never the next frame cell.
+priv fn NativeCode.movemask(mut c: NativeCode, at: i32, width: u64) {
+    let i = 0u64
+    c.imm(.Acc, 0)
+    while i < width {
+        c.word(.A3, .Fp, at + i.to_i32(), if width - i < 8 { width - i } else { 8 }, false)
+        c.imm(.Tmp, 0x0101_0101_0101_0101)
+        c.and_bits(.A3, .Tmp)
+        c.imm(.Tmp, 0x0102_0408_1020_4080)
+        c.product(.A3, .Tmp)
+        c.shr(.A3, .A3, 56)
+        if i > 0 { c.shl(.A3, i.to_u32()) }
+        c.or_bits(.Acc, .A3)
+        i += 8
+    }
+}
+fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u32, kind: LaneOpKind, args: Vec<u32>, place: Option<BirPlace>, bounds: Bounds) fails { NativeGap } {
+    let v = native_lanes(b, ty)?
+    let count: u64 = match kind {
+        .Select | .Alignr | .Fma | .UDot | .SDot | .UsDot => 3
+        .ReduceAdd | .PopCount | .Movemask | .WidenU8 | .WidenI8 => 1
+        .Load | .LoadSlice | .Store | .StoreSlice | .SatAdd | .SatSub | .Swizzle | .Madd | .Compress => 2
+    }
+    if args.len() != count { fail NativeGap.Inst(.LaneArgs) }
+    let a = args[0]
+    if kind is .Load | .LoadSlice | .Store | .StoreSlice {
+        if kind.stores_place() {
+            let .Some(p) = place else { fail NativeGap.Inst(.LanePlace) }
+            c.sequence(b, p)?
+        } else { c.seq_reg(b, a)? }
+        let bytes = kind is .Load | .Store
+        c.element(b, args[1], bounds, if bytes { v.w * v.n } else { v.w }, if bytes { 1 } else { v.n })?
+        if kind.stores_place() { c.copy_to(b, .Ptr, 0, a)?; return }
+    }
+    let .Some(d) = dst else { fail NativeGap.Inst(.LaneResult) }
+    match kind {
+        .Store | .StoreSlice => fail NativeGap.Inst(.LaneStoreResult)
+        .Load | .LoadSlice => {
+            c.copy_from(b, d, .Ptr, 0)?
+            if v.mask && kind is .Load {
+                let top = c.lane_start(v, 0)
+                c.read(.Acc, .A4, b.reg(d), 1)
+                c.zero_flags(.Acc)
+                c.set(.Acc, .Ne)
+                c.write(.A4, b.reg(d), .Acc, 1)
+                c.lane_next(v, top)
+            }
+        }
+        .Movemask => { c.movemask(b.reg(a), v.w); c.put(b, d, .Acc)? }
+        .Alignr => {
+            c.get(b, .Acc, args[2])?
+            if !(bounds is .Proved) { c.imm(.Tmp, v.w); c.cmp(.Acc, .Tmp); c.guard(b, .Hi, .Kind(.BoundsCheck)) }
+            let area = native_align(2 * v.w, 16)
+            c.reserve(area)
+            c.copy_bytes(.Sp, 0, .Fp, b.reg(a), v.w)
+            c.copy_bytes(.Sp, v.w.to_i32(), .Fp, b.reg(args[1]), v.w)
+            c.addr(.Ptr, .Sp, 0)
+            c.add(.Ptr, .Acc)
+            c.copy_from(b, d, .Ptr, 0)?
+            c.release(area)
+        }
+        .ReduceAdd => {
+            c.read(.Acc, .Fp, b.reg(a), v.n)
+            if v.w > 1 {
+                let top = c.lane_start(v, 1)
+                if is_float(v.s) {
+                    c.fp_bits(v.s, 0)
+                    c.read(.Acc, .A5, b.reg(a), v.n)
+                    c.fp_bits(v.s, 1)
+                    c.fp_op(b, v.s, .FloatAdd)?
+                } else { c.read(.A3, .A5, b.reg(a), v.n); c.add(.Acc, .A3) }
+                c.lane_next(v, top)
+            }
+            c.put(b, d, .Acc)?
+        }
+        .UDot | .SDot | .UsDot => {
+            let is_us = kind is .UsDot
+            let signed_a = kind is .SDot
+            let signed_b = kind is .SDot || is_us
+            let ok_ret = if signed_b { v.s is .I32 } else { v.s is .U32 }
+            let ok_w = if is_us { v.w == 4 || v.w == 8 || v.w == 16 } else { v.w == 4 }
+            if !ok_ret || !ok_w || v.n != 4 || v.mask { fail NativeGap.Inst(.LaneDotResultShape) }
+            let want_in = v.w * 4
+            let accv = native_lanes(b, b.ty(args[0]))?
+            let av = native_lanes(b, b.ty(args[1]))?
+            let bv = native_lanes(b, b.ty(args[2]))?
+            let ok_acc = (if signed_b { accv.s is .I32 } else { accv.s is .U32 }) && accv.w == v.w && accv.n == 4 && !accv.mask
+            let ok_a = if signed_a { av.s is .I8 } else { av.s is .U8 }
+            let ok_b = if signed_b { bv.s is .I8 } else { bv.s is .U8 }
+            if !ok_acc || !ok_a || !ok_b || av.w != want_in || bv.w != want_in || av.n != 1 || bv.n != 1 || av.mask || bv.mask { fail NativeGap.Inst(.LaneDotOperandShape) }
+            let top = c.lane_start(v, 0)
+            c.read(.Acc, .A5, b.reg(args[0]), 4)
+            for j in 0..4 {
+                let off = j.to_i32()
+                c.read(.Tmp, .A5, b.reg(args[1]) + off, 1)
+                if signed_a { c.canon(.Tmp, .I8) }
+                c.mov(.A3, .Tmp)
+                c.read(.Tmp, .A5, b.reg(args[2]) + off, 1)
+                if signed_b { c.canon(.Tmp, .I8) }
+                c.product(.A3, .Tmp)
+                c.add(.Acc, .A3)
+            }
+            c.write(.A5, b.reg(d), .Acc, 4)
+            c.lane_next(v, top)
+        }
+        .Compress => fail NativeGap.Inst(.LaneOp)
+        .Madd => {
+            if !(v.s is .I32) || !(v.w == 4 || v.w == 8) || v.n != 4 { fail NativeGap.Inst(.LaneMaddResultShape) }
+            let av = native_lanes(b, b.ty(args[0]))?
+            let bv = native_lanes(b, b.ty(args[1]))?
+            let want_w = v.w * 2
+            if !(av.s is .I16) || !(bv.s is .I16) || av.w != want_w || bv.w != want_w || av.n != 2 || bv.n != 2 || av.mask || bv.mask { fail NativeGap.Inst(.LaneMaddOperandShape) }
+            let top = c.lane_start(v, 0)
+            c.load_lane(.Acc, .A5, b.reg(args[0]), 2, .Some(.I16))
+            c.load_lane(.Tmp, .A5, b.reg(args[1]), 2, .Some(.I16))
+            c.product(.Acc, .Tmp)
+            c.load_lane(.Tmp, .A5, b.reg(args[0]) + 2, 2, .Some(.I16))
+            c.load_lane(.A3, .A5, b.reg(args[1]) + 2, 2, .Some(.I16))
+            c.product(.Tmp, .A3)
+            c.add(.Acc, .Tmp)
+            c.write(.A5, b.reg(d), .Acc, 4)
+            c.lane_next(v, top)
+        }
+        .WidenU8 | .WidenI8 => {
+            if !(v.s is .I16) || v.n != 2 { fail NativeGap.Inst(.LaneWidenResultShape) }
+            let signed = kind is .WidenI8
+            let sv = native_lanes(b, b.ty(args[0]))?
+            let ok_lane = if signed { sv.s is .I8 } else { sv.s is .U8 }
+            if !ok_lane || sv.w != v.w || sv.n != 1 || sv.mask { fail NativeGap.Inst(.LaneWidenOperandShape) }
+            let top = c.lane_start(v, 0)
+            c.read(.Acc, .A4, b.reg(args[0]), 1)
+            if signed { c.canon(.Acc, .I8) }
+            c.write(.A5, b.reg(d), .Acc, 2)
+            c.lane_next(v, top)
+        }
+        .Select | .Swizzle | .SatAdd | .SatSub | .PopCount | .Fma => {
+            let top = c.lane_start(v, 0)
+            match kind {
+                .Select => {
+                    c.read(.Ptr, .A4, b.reg(a), 1)
+                    c.mask(.Ptr, 1)
+                    c.read(.A3, .A5, b.reg(args[1]), v.n)
+                    c.read(.Acc, .A5, b.reg(args[2]), v.n)
+                    c.zero_flags(.Ptr)
+                    c.take_if(.Ne, .Acc, .A3)
+                }
+                .Swizzle => {
+                    // Independent 16-byte shuffles, invalid selectors read zero.
+                    let skip = c.label()
+                    c.read(.A3, .A4, b.reg(args[1]), 1)
+                    c.imm(.Acc, 0)
+                    c.imm(.Tmp, 16)
+                    c.cmp(.A3, .Tmp)
+                    c.branch(.Hs, skip)
+                    c.mov(.Ptr, .A4)
+                    c.mask(.Ptr, 0xffff_ffff_ffff_fff0)
+                    c.add(.Ptr, .A3)
+                    c.read(.Acc, .Ptr, b.reg(a), 1)
+                    c.bind(skip)
+                }
+                .SatAdd | .SatSub => {
+                    c.read(.Acc, .A5, b.reg(a), v.n)
+                    c.read(.A3, .A5, b.reg(args[1]), v.n)
+                    c.lane_sat(v.s, kind is .SatAdd)
+                }
+                .PopCount => { c.read(.Acc, .A5, b.reg(a), v.n); c.count_bits(bit_width(v.s), .PopCount) }
+                .Fma => {
+                    for i in 0u64..3 {
+                        c.read(.Acc, .A5, b.reg(args[i]), v.n)
+                        c.fp_bits(v.s, i.to_u32())
+                    }
+                    c.lane_save()
+                    c.call_c(b, if v.s is .F32 { "fmaf" } else { "fma" })
+                    c.lane_restore()
+                    c.fp_out(v.s)
+                }
+                _ => fail NativeGap.Inst(.LaneOp)
+            }
+            c.write(.A5, b.reg(d), .Acc, v.n)
+            c.lane_next(v, top)
+        }
+    }
+}
+
+/// Emits literal [[SHA256_K]] data (not a host instruction stencil) into the constant pool or
+/// inline table and points `.A5` at it.
+priv fn NativeCode.sha_k(mut c: NativeCode) {
+    if c.x86() {
+        let _ = c.x.consts.align(4, 0)
+        let at = c.x.consts.len()
+        for k in SHA256_K { c.x.consts.push_u32_le(k) }
+        c.pool(.A5, at)
+    } else {
+        let next = c.label()
+        require_arm64_fit(adr_offset(mut c.a, .X5, 8))
+        c.jump(next)
+        for k in SHA256_K { c.a.bytes.push_u32_le(k) }
+        c.bind(next)
+    }
+}
+priv fn NativeCode.ror32(mut c: NativeCode, d: G, by: u32) {
+    if c.x86() { c.mov(d, .Ptr); x64_ror32(mut c.x, d.x(), by.to_u8()) }
+    else { a64_ror_w(mut c.a, d.arm(), .X11, by) }
+}
+priv fn NativeCode.sigma(mut c: NativeCode, x: u32, y: u32, z: u32, small: bool) {
+    c.ror32(.Acc, x)
+    c.ror32(.Tmp, y)
+    c.xor_bits(.Acc, .Tmp)
+    if small { c.shr(.Tmp, .Ptr, z) } else { c.ror32(.Tmp, z) }
+    c.xor_bits(.Acc, .Tmp)
+}
+
+/// Baseline SHA-256, without assuming SHA-NI or FEAT_SHA256. A2 is the
+/// state pointer, A3 the input, A4 the cursor into W[64] on the stack.
+/// Eight 32-bit working words follow W. Only the low 32 bits of sums
+/// are stored; all rotations and logical shifts receive zero-extended words.
+/// The 288 bytes of W and working words are zeroed before the frame is released.
+fn NativeCode.sha256(mut c: NativeCode, b: NativeBody, state: BirPlace, blocks: u32, bounds: Bounds) fails { NativeGap } {
+    c.sequence(b, state)?
+    if !(bounds is .Proved) { c.imm(.Tmp, 8); c.cmp(.A3, .Tmp); c.guard(b, .Lo, .Kind(.BoundsCheck)) }
+    c.mov(.A2, .Acc)
+    c.seq_reg(b, blocks)?
+    let done = c.label()
+    let block = c.label()
+    let input = c.label()
+    let extend = c.label()
+    let round = c.label()
+    c.shr(.A3, .A3, 6)
+    c.zero_flags(.A3)
+    c.branch(.Eq, done)
+    c.reserve(304)
+    c.st(.Sp, 288, .A3)
+    c.mov(.A3, .Acc)
+    c.bind(block)
+    c.addr(.A4, .Sp, 0)
+    c.addr(.A5, .Sp, 64)
+    c.bind(input)
+    c.read(.Acc, .A3, 0, 4)
+    if c.x86() { bswap(mut c.x, .Rax); c.shr(.Acc, .Acc, 32) } else { a64_rev_w(mut c.a, .X9, .X9) }
+    c.write(.A4, 0, .Acc, 4)
+    c.addr(.A3, .A3, 4)
+    c.addr(.A4, .A4, 4)
+    c.cmp(.A4, .A5)
+    c.branch(.Lo, input)
+    c.addr(.A5, .Sp, 256)
+    c.bind(extend)
+    c.read(.Ptr, .A4, -60, 4)
+    c.sigma(7, 18, 3, true)
+    c.mov(.A0, .Acc)
+    c.read(.Ptr, .A4, -8, 4)
+    c.sigma(17, 19, 10, true)
+    c.add(.Acc, .A0)
+    c.read(.Tmp, .A4, -64, 4)
+    c.add(.Acc, .Tmp)
+    c.read(.Tmp, .A4, -28, 4)
+    c.add(.Acc, .Tmp)
+    c.write(.A4, 0, .Acc, 4)
+    c.addr(.A4, .A4, 4)
+    c.cmp(.A4, .A5)
+    c.branch(.Lo, extend)
+    c.copy_bytes(.Sp, 256, .A2, 0, 32)
+    c.addr(.A4, .Sp, 0)
+    c.sha_k()
+    c.bind(round)
+    // T1 = h + S1(e) + (g ^ ((f ^ g) & e)) + W[t] + K[t].
+    c.read(.Ptr, .Sp, 272, 4)
+    c.sigma(6, 11, 25, false)
+    c.read(.A0, .Sp, 276, 4)
+    c.read(.Tmp, .Sp, 280, 4)
+    c.xor_bits(.A0, .Tmp)
+    c.and_bits(.A0, .Ptr)
+    c.xor_bits(.A0, .Tmp)
+    c.add(.A0, .Acc)
+    c.read(.Tmp, .Sp, 284, 4)
+    c.add(.A0, .Tmp)
+    c.read(.Tmp, .A4, 0, 4)
+    c.add(.A0, .Tmp)
+    c.read(.Tmp, .A5, 0, 4)
+    c.add(.A0, .Tmp)
+    // T2 = S0(a) + ((a & b) ^ ((a ^ b) & c)).
+    c.read(.Ptr, .Sp, 256, 4)
+    c.sigma(2, 13, 22, false)
+    c.read(.A1, .Sp, 260, 4)
+    c.mov(.Tmp, .A1)
+    c.and_bits(.A1, .Ptr)
+    c.xor_bits(.Tmp, .Ptr)
+    c.read(.Ptr, .Sp, 264, 4)
+    c.and_bits(.Tmp, .Ptr)
+    c.xor_bits(.A1, .Tmp)
+    c.add(.A1, .Acc)
+    for off in [280i32, 276, 272, 268, 264, 260, 256] {
+        c.read(.Tmp, .Sp, off, 4)
+        if off == 268 { c.add(.Tmp, .A0) }
+        c.write(.Sp, off + 4, .Tmp, 4)
+    }
+    c.add(.A0, .A1)
+    c.write(.Sp, 256, .A0, 4)
+    c.addr(.A5, .A5, 4)
+    c.addr(.A4, .A4, 4)
+    c.addr(.Tmp, .Sp, 256)
+    c.cmp(.A4, .Tmp)
+    c.branch(.Lo, round)
+    for i in 0i32..8 {
+        c.read(.Acc, .Sp, 256 + 4 * i, 4)
+        c.read(.Tmp, .A2, 4 * i, 4)
+        c.add(.Acc, .Tmp)
+        c.write(.A2, 4 * i, .Acc, 4)
+    }
+    c.ld(.Acc, .Sp, 288)
+    c.addr(.Acc, .Acc, -1)
+    c.st(.Sp, 288, .Acc)
+    c.zero_flags(.Acc)
+    c.branch(.Ne, block)
+    // Scrub W[0..64] and the working words a..h ([sp, sp + 288)) before the frame is released,
+    // so no message schedule or intermediate state outlives the op. `zero` clobbers only Tmp,
+    // A3 and A4, which are dead here; the digest already lives behind A2.
+    c.zero(.Sp, 0, 288)
+    c.release(304)
+    c.bind(done)
+}

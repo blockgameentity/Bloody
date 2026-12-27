@@ -1,0 +1,2570 @@
+namespace bsqlite
+
+priv fn isp_query_tsv(mut db: Database, sql: str) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    isp_params_tsv(mut db, sql, [])?
+}
+
+priv fn isp_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let p: Pager = Pager.open(path)?
+    defer Pager.close(move p)
+    let s: Schema = load_schema(mut p)?
+    for ix in s.indexes {
+        if name_eq(ix.name, name) { return ix.root }
+    }
+    fail Error.NotFound
+}
+
+priv fn isp_put_empty_idx_interior(mut img: Vec<u8>, pgno: u32, right_child: u32) {
+    let base: u64 = (pgno.to_u64() - 1) * 512
+    for i in 0u64..12u64 { img[base + i] = 0u8 }
+    img[base] = PAGE_INTERIOR_INDEX
+    h_put_be16(mut img, base + 5, 512u16)
+    h_put_be32(mut img, base + 8, right_child)
+}
+
+priv fn isp_eq_i64(a: [i64], b: [i64]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn isp_is_corrupt(mut db: Database, sql: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = db.query(sql)?
+        false
+    } catch {
+        e => e is .Corrupt
+    }
+}
+
+priv fn isp_step_is_corrupt(mut db: Database, sql: str) -> bool needs { std.sys.Fs } {
+    let prep: Result<Statement, Error> = try { .Ok(db.prepare(sql)?) } catch { e => .Err(e) }
+    match move prep {
+        .Err(e) => e is .Corrupt,
+        .Ok(st) => {
+            let hit: bool = try {
+                while st.step(mut db)? is .Row {}
+                false
+            } catch {
+                e => e is .Corrupt
+            }
+            match move Statement.cancel(move st, mut db) {
+                .Closed | .Failed(_) => {}
+                .WrongOwner(s) => { release_statement(move s); assert false }
+            }
+            hit
+        }
+    }
+}
+
+test "index trimmed order: ASC/DESC index x ORDER BY x LIMIT, ranges, composite prefix, and residuals" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/isp_order.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "PRAGMA page_size=512;
+             CREATE TABLE te(id INTEGER PRIMARY KEY, a INT, b INT);
+             CREATE INDEX ix_te ON te(a, b);
+             CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT, pad TEXT);
+             CREATE INDEX ix_aa ON t(a ASC, b ASC);
+             CREATE INDEX ix_ad ON t(a ASC, b DESC);
+             CREATE INDEX ix_da ON t(a DESC, b ASC);
+             CREATE INDEX ix_dd ON t(a DESC, b DESC);
+             CREATE INDEX ix_ba ON t(b ASC);
+             CREATE INDEX ix_bd ON t(b DESC);
+             CREATE INDEX ix_abc ON t(a, c, b);
+            ",
+        )?
+        // 73 is coprime to 200, so every row gets a distinct `b` in 1..=200.
+        let ins_t = "INSERT INTO t VALUES"
+        for i in 1i64..201i64 {
+            if i > 1 { ins_t.push(",") }
+            let a = i % 3
+            let b = ((i * 73) % 200) + 1
+            let c = i % 4
+            ins_t.push("($i,$a,$b,$c,'pppppppppppp')")
+        }
+        let _ = db.exec(ins_t)?
+
+        assert ix_rows(mut db, "SELECT id FROM te WHERE a = 1 ORDER BY b DESC LIMIT 5", [])? == ""
+        assert ix_rows(mut db, "SELECT id FROM te WHERE a = 1 ORDER BY b ASC LIMIT 1", [])? == ""
+
+        for dir in ["ASC", "DESC"] {
+            for lim in [1u64, 5u64, 25u64, 999u64] {
+                let base_sql = "SELECT id, b FROM t NOT INDEXED WHERE a = 1 ORDER BY b $dir LIMIT $lim"
+                let (want, _) = isp_query_tsv(mut db, base_sql)?
+                for hint in ["INDEXED BY ix_aa", "INDEXED BY ix_ad", "INDEXED BY ix_da", "INDEXED BY ix_dd"] {
+                    let sql = "SELECT id, b FROM t $hint WHERE a = 1 ORDER BY b $dir LIMIT $lim"
+                    let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+                    let (g1, p1) = isp_query_tsv(mut db, sql)?
+                    let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+                    let (g0, p0) = isp_query_tsv(mut db, sql)?
+                    assert g1 == want && g0 == want
+                    assert p1 is .IndexEq && p0 is .IndexEq
+                }
+            }
+        }
+        let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+
+        let range_preds = [
+            "b >= 20 AND b <= 80",
+            "b > 20 AND b < 80",
+            "b BETWEEN 20 AND 80",
+            "b > 120",
+            "b < 40",
+            "b > 80 AND b < 20",
+            "b > 50 AND b < 50",
+            "b >= 50 AND b < 50",
+            "b BETWEEN 80 AND 20",
+            "b > 999999",
+        ]
+        for pred in range_preds {
+            for dir in ["ASC", "DESC"] {
+                for lim in [1u64, 5u64, 500u64] {
+                    let (want, _) = isp_query_tsv(mut db, "SELECT id, b FROM t NOT INDEXED WHERE $pred ORDER BY b $dir LIMIT $lim")?
+                    for hint in ["INDEXED BY ix_ba", "INDEXED BY ix_bd"] {
+                        let (got, _) = isp_query_tsv(mut db, "SELECT id, b FROM t $hint WHERE $pred ORDER BY b $dir LIMIT $lim")?
+                        assert got == want
+                    }
+                }
+            }
+        }
+
+        // Composite 3-column prefix equality vs range and residual predicates disabling trim.
+        let extra = [
+            ("SELECT id, b FROM t INDEXED BY ix_abc WHERE a = 1 AND c = 0 ORDER BY b DESC LIMIT 3",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 AND c = 0 ORDER BY b DESC LIMIT 3"),
+            ("SELECT id, b FROM t INDEXED BY ix_abc WHERE a = 1 AND c = 0 ORDER BY b ASC LIMIT 3",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 AND c = 0 ORDER BY b ASC LIMIT 3"),
+            ("SELECT id, b FROM t INDEXED BY ix_abc WHERE a = 1 AND c > 1 ORDER BY b DESC LIMIT 4",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 AND c > 1 ORDER BY b DESC LIMIT 4"),
+            ("SELECT id, b FROM t INDEXED BY ix_aa WHERE a = 1 AND c = 2 ORDER BY b DESC LIMIT 3",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 AND c = 2 ORDER BY b DESC LIMIT 3"),
+            ("SELECT id, b FROM t INDEXED BY ix_aa WHERE a = 1 AND id < 50 ORDER BY b DESC LIMIT 3",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 AND id < 50 ORDER BY b DESC LIMIT 3"),
+            ("SELECT id, b FROM t INDEXED BY ix_aa WHERE a = 1 ORDER BY b DESC LIMIT 3 OFFSET 2",
+             "SELECT id, b FROM t NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 3 OFFSET 2"),
+            ("SELECT id, b AS bx FROM t INDEXED BY ix_aa WHERE a = 1 ORDER BY bx DESC LIMIT 3",
+             "SELECT id, b AS bx FROM t NOT INDEXED WHERE a = 1 ORDER BY bx DESC LIMIT 3"),
+            ("SELECT id, b AS b FROM t INDEXED BY ix_aa WHERE a = 1 ORDER BY b DESC LIMIT 3",
+             "SELECT id, b AS b FROM t NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 3"),
+        ]
+        for pair in extra {
+            let (got, _) = isp_query_tsv(mut db, pair.0)?
+            let (want, _) = isp_query_tsv(mut db, pair.1)?
+            assert got == want
+        }
+        assert isp_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_aa WHERE a = 1 AND a = 2 ORDER BY b DESC LIMIT 3")?.0 == ""
+        assert isp_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_aa WHERE a = 1 AND b = NULL ORDER BY b DESC LIMIT 3")?.0 == ""
+        assert isp_query_tsv(mut db, "SELECT id FROM t INDEXED BY ix_aa WHERE a = 1 ORDER BY b DESC LIMIT 0")?.0 == ""
+    }
+}
+
+test "index trimmed order: collation mismatch, NULL placement, ties, virtual column, and large table" {
+    provide { std.sys.MemFs } {
+      {
+        let db = Database.open_writer("/isp_edge.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "PRAGMA page_size=512;
+             CREATE TABLE tc(id INTEGER PRIMARY KEY, a INT, s TEXT);
+             CREATE INDEX ixc_bin ON tc(a, s);
+             CREATE INDEX ixc_nc ON tc(a, s COLLATE NOCASE);
+             INSERT INTO tc VALUES
+                 (1, 1, 'a'), (2, 1, 'B'), (3, 1, 'c'), (4, 1, 'D'), (5, 1, 'z'), (6, 1, 'Z'),
+                 (7, 2, 'a'), (8, 2, 'B'), (9, 2, 'y'), (10, 2, 'Z');
+             CREATE TABLE trt(id INTEGER PRIMARY KEY, a INT, s TEXT);
+             CREATE INDEX ixrt ON trt(a, s COLLATE RTRIM);
+             INSERT INTO trt VALUES (1, 1, 'a'), (2, 1, 'a '), (3, 1, char(97, 9));
+             CREATE TABLE tn(id INTEGER PRIMARY KEY, a INT, b INT);
+             CREATE INDEX ixn_a ON tn(a, b ASC);
+             CREATE INDEX ixn_d ON tn(a, b DESC);
+             CREATE INDEX ixnb_a ON tn(b ASC);
+             CREATE INDEX ixnb_d ON tn(b DESC);
+             INSERT INTO tn VALUES (1, 1, NULL), (2, 1, 10), (3, 1, 20), (4, 1, 30);
+             CREATE TABLE tt(id INTEGER PRIMARY KEY, a INT, b INT);
+             CREATE INDEX ixt ON tt(a, b);
+             INSERT INTO tt VALUES (1, 1, 10), (2, 1, 20), (3, 1, 10), (4, 1, 20), (5, 1, 30);
+             CREATE TABLE tv(id INTEGER PRIMARY KEY, a INT, b INT, v INT GENERATED ALWAYS AS (b * -1) VIRTUAL);
+             CREATE INDEX ixv ON tv(a, v);
+             INSERT INTO tv(id, a, b) VALUES (1, 1, 5), (2, 1, 1), (3, 1, 9), (4, 1, 3);",
+        )?
+
+        // BINARY vs NOCASE collation mismatches must disable trim.
+        assert isp_query_tsv(mut db, "SELECT s FROM tc INDEXED BY ixc_bin WHERE a = 1 ORDER BY s COLLATE NOCASE ASC LIMIT 2")?.0 == "a\nB\n"
+        assert isp_query_tsv(mut db, "SELECT lower(s) FROM tc INDEXED BY ixc_bin WHERE a = 1 ORDER BY s COLLATE NOCASE DESC LIMIT 2")?.0 == "z\nz\n"
+        assert isp_query_tsv(mut db, "SELECT s FROM tc INDEXED BY ixc_nc WHERE a = 1 ORDER BY s ASC LIMIT 2")?.0 == "B\nD\n"
+        assert isp_query_tsv(mut db, "SELECT s FROM tc INDEXED BY ixc_nc WHERE a = 1 ORDER BY s DESC LIMIT 2")?.0 == "z\nc\n"
+        let (nc_ok, nc_plan) = isp_query_tsv(mut db, "SELECT s FROM tc INDEXED BY ixc_nc WHERE a = 2 ORDER BY s COLLATE NOCASE DESC LIMIT 2")?
+        assert nc_ok == "Z\ny\n" && nc_plan is .IndexEq
+
+        // RTRIM vs BINARY mismatch ('a\t' < 'a ' in BINARY, 'a ' == 'a' < 'a\t' in RTRIM).
+        assert isp_query_tsv(mut db, "SELECT id FROM trt INDEXED BY ixrt WHERE a = 1 ORDER BY s COLLATE BINARY ASC LIMIT 2")?.0 == "1\n3\n"
+        assert isp_query_tsv(mut db, "SELECT id FROM trt INDEXED BY ixrt WHERE a = 1 ORDER BY s COLLATE RTRIM DESC LIMIT 1")?.0 == "3\n"
+
+        // NULLS FIRST / NULLS LAST and range queries excluding NULLs.
+        let null_orders = [
+            "ORDER BY b ASC LIMIT 2",
+            "ORDER BY b DESC LIMIT 2",
+            "ORDER BY b DESC LIMIT 4",
+            "ORDER BY b ASC NULLS LAST LIMIT 2",
+            "ORDER BY b DESC NULLS FIRST LIMIT 2",
+        ]
+        for ord in null_orders {
+            let (want, _) = isp_query_tsv(mut db, "SELECT id, b FROM tn NOT INDEXED WHERE a = 1 $ord")?
+            for hint in ["INDEXED BY ixn_a", "INDEXED BY ixn_d"] {
+                assert isp_query_tsv(mut db, "SELECT id, b FROM tn $hint WHERE a = 1 $ord")?.0 == want
+            }
+        }
+        for hint in ["INDEXED BY ixnb_a", "INDEXED BY ixnb_d"] {
+            assert isp_query_tsv(mut db, "SELECT id FROM tn $hint WHERE b < 25 ORDER BY b ASC LIMIT 5")?.0 == "2\n3\n"
+            assert isp_query_tsv(mut db, "SELECT id FROM tn $hint WHERE b < 25 ORDER BY b DESC LIMIT 5")?.0 == "3\n2\n"
+        }
+
+        // Ties: key multiset matches full sort, fast_paths 0/1 match, multi-column tie-break & DISTINCT stay exact.
+        assert isp_query_tsv(mut db, "SELECT b FROM tt WHERE a = 1 ORDER BY b DESC LIMIT 3")?.0 == "30\n20\n20\n"
+        let (t1, _) = isp_query_tsv(mut db, "SELECT id, b FROM tt WHERE a = 1 ORDER BY b DESC LIMIT 2")?
+        let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+        let (t0, _) = isp_query_tsv(mut db, "SELECT id, b FROM tt WHERE a = 1 ORDER BY b DESC LIMIT 2")?
+        let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+        assert t1 == t0
+        assert isp_query_tsv(mut db, "SELECT id FROM tt WHERE a = 1 ORDER BY b DESC, id ASC LIMIT 2")?.0 == "5\n2\n"
+        assert isp_query_tsv(mut db, "SELECT DISTINCT b FROM tt WHERE a = 1 ORDER BY b DESC LIMIT 2")?.0 == "30\n20\n"
+
+        // Virtual generated column key stays exact.
+        assert isp_query_tsv(mut db, "SELECT id, v FROM tv INDEXED BY ixv WHERE a = 1 ORDER BY v DESC LIMIT 2")?.0 == "2\t-1\n4\t-3\n"
+
+        // Fallible projection on an evicted row must still raise IntegerOverflow (parity with untrimmed index scan):
+        // reverse-direction LIMIT 1 would skip k=2 if trimmed; same-direction drops k=2 at `beats_heap_top`.
+        let _ = db.exec(
+            "CREATE TABLE tove(k INT, v INT);
+             CREATE INDEX ix_tove ON tove(k);
+             CREATE INDEX ix_tove_d ON tove(k DESC);
+             INSERT INTO tove VALUES (2, -9223372036854775808), (1, 7), (3, 9);",
+        )?
+        assert isp_query_tsv(mut db, "SELECT abs(v) FROM tove INDEXED BY ix_tove WHERE k > 0 ORDER BY k ASC LIMIT 1")?.0 == "7\n"
+        assert isp_query_tsv(mut db, "SELECT abs(v) FROM tove INDEXED BY ix_tove_d WHERE k > 0 ORDER BY k DESC LIMIT 1")?.0 == "9\n"
+        assert try { let _ = db.query("SELECT abs(v) FROM tove INDEXED BY ix_tove WHERE k > 0 ORDER BY k DESC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+        assert try { let _ = db.query("SELECT abs(v) FROM tove INDEXED BY ix_tove_d WHERE k > 0 ORDER BY k ASC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+
+        // Large table exceeding INDEX_PROBE_CAP (256): trimmed LIMIT 3 stays on IndexEq and reads far fewer pages.
+        let pad = ""
+        for _ in 0u64..80u64 { pad.push("p") }
+        let _ = db.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, a INT, b INT, pad TEXT); CREATE INDEX ixbig ON big(a, b);")?
+        let ins_big = "INSERT INTO big VALUES"
+        for i in 1i64..21i64 {
+            if i > 1 { ins_big.push(",") }
+            ins_big.push("($i,0,$i,'$pad')")
+        }
+        for i in 1i64..401i64 {
+            let id = 100 + i
+            ins_big.push(",($id,1,$i,'$pad')")
+        }
+        for i in 1i64..21i64 {
+            let id = 600 + i
+            ins_big.push(",($id,2,$i,'$pad')")
+        }
+        let _ = db.exec(ins_big)?
+      }
+
+        let ro1 = Database.open("/isp_edge.db")?
+        defer Database.close(move ro1)
+        assert probe_budget(ro1.session.pager) == INDEX_PROBE_CAP
+        let r_start = ro1.session.pager.requests
+        let (top3_d, p_d) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 ORDER BY b DESC LIMIT 3")?
+        let trim_reqs = ro1.session.pager.requests - r_start
+        assert top3_d == "500\t400\n499\t399\n498\t398\n" && p_d is .IndexEq
+
+        let ro2 = Database.open("/isp_edge.db")?
+        defer Database.close(move ro2)
+        let s_start = ro2.session.pager.requests
+        let (top3_ref, p_ref) = isp_query_tsv(mut ro2, "SELECT id, b FROM big NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 3")?
+        let scan_reqs = ro2.session.pager.requests - s_start
+        assert top3_ref == top3_d && !(p_ref is .IndexEq)
+        assert trim_reqs * 2 < scan_reqs
+
+        let (top3_a, p_a) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 ORDER BY b ASC LIMIT 3")?
+        assert top3_a == "101\t1\n102\t2\n103\t3\n" && p_a is .IndexEq
+        let (rng3, p_rng) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 AND b <= 250 ORDER BY b DESC LIMIT 3")?
+        assert rng3 == "350\t250\n349\t249\n348\t248\n" && p_rng is .IndexRange
+
+        // LIMIT exceeding probe_budget falls back cleanly without bypassing the cap; forced LIMIT stays bounded.
+        let (u300, pu300) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+        let (r300, _) = isp_query_tsv(mut ro1, "SELECT id, b FROM big NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+        assert u300 == r300 && pu300 is .TableScan
+        let (all_big, _) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 ORDER BY b DESC LIMIT 9999999")?
+        let (all_ref, _) = isp_query_tsv(mut ro1, "SELECT id, b FROM big NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 9999999")?
+        assert all_big == all_ref
+        let (f300, pf300) = isp_query_tsv(mut ro1, "SELECT id, b FROM big INDEXED BY ixbig WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+        assert f300 == r300 && pf300 is .IndexEq
+    }
+}
+
+test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles, depth, duplicate and stale" {
+    provide { std.sys.MemFs } {
+        // Overflowing 600-byte keys on 512-byte pages under a 4-frame pool.
+        {
+            let db = Database.open_writer("/isp_ov.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE tov(id INTEGER PRIMARY KEY, k TEXT); CREATE INDEX ix_tov ON tov(k); BEGIN;")?
+            for i in 0u64..24u64 {
+                let key: Vec<u8> = Vec.filled(600, 0x6du8)
+                key[0] = (0x61u8 + i.to_u8())
+                ix_exec_param(mut db, "INSERT INTO tov VALUES(?1, ?2)", [.Int((i + 1).to_i64()), .Text(move key)])?
+            }
+            let _ = db.exec("COMMIT;")?
+            let _ = db.exec("PRAGMA cache_size=4;")?
+            let (got, _) = isp_query_tsv(mut db, "SELECT id FROM tov WHERE k > 'd' ORDER BY k DESC LIMIT 3")?
+            let (want, _) = isp_query_tsv(mut db, "SELECT id FROM tov NOT INDEXED WHERE k > 'd' ORDER BY k DESC LIMIT 3")?
+            assert got == want
+        }
+        let ov_root = isp_index_root("/isp_ov.db", "ix_tov")?
+        {
+            let p = test_pager("/isp_ov.db", 4)?
+            defer Pager.close(move p)
+            let all_plan = IndexPlan { root: ov_root, arity: 1, access: .All }
+            let req0 = p.requests
+            let empty_out: Vec<i64> = []
+            index_rowids_rev(mut p, all_plan, b"", 0, mut empty_out)?
+            assert empty_out.len() == 0 && p.requests == req0
+
+            let lo = Edge { value: .LitText { off: 0, len: 1 }, inclusive: false }
+            let hi = Edge { value: .LitText { off: 1, len: 1 }, inclusive: true }
+            let bnd_plan = IndexPlan {
+                root: ov_root, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(lo), hi: .Some(hi), equal: false }),
+            }
+            let miss_lo = Edge { value: .LitText { off: 2, len: 1 }, inclusive: false }
+            let miss_plan = IndexPlan {
+                root: ov_root, arity: 1,
+                access: .Bounded(IndexKey { column: 0, coll: .Binary, desc: false }, .Text, Bounds { lo: .Some(miss_lo), hi: .None, equal: false }),
+            }
+            let miss_out: Vec<i64> = []
+            index_rowids_rev(mut p, miss_plan, b"ctz", 10, mut miss_out)?
+            assert miss_out.len() == 0
+
+            for plan in [all_plan, bnd_plan] {
+                let fwd: Vec<i64> = []
+                index_rowids(mut p, plan, b"ctz", 100, mut fwd)?
+                fwd.reverse()
+                for cap in [1u64, 5u64, 17u64, 100u64] {
+                    let rev: Vec<i64> = []
+                    index_rowids_rev(mut p, plan, b"ctz", cap, mut rev)?
+                    let want_len = if cap < fwd.len() { cap } else { fwd.len() }
+                    assert isp_eq_i64(rev.view_of(), fwd.view_of()[0..want_len])
+                }
+            }
+
+            // Two-phase LIKE plan is rejected cleanly by index_rowids_rev.
+            let sp = CompositeSpec { eq_count: 0u8, has_range: true, like_byte: 0x61u8 }
+            let like_plan = IndexPlan { root: ov_root, arity: 1, access: .Composite(sp) }
+            let lo_out: Vec<i64> = []
+            assert try { index_rowids_rev(mut p, like_plan, b"", 4, mut lo_out)?; false } catch { e => e is .Unsupported }
+        }
+
+        // Cycles, bad root/page kind, and depth > MAX_BTREE_DEPTH fail closed.
+        let img_cyc = numbered_pages(8)?
+        isp_put_empty_idx_interior(mut img_cyc, 2, 2)
+        isp_put_empty_idx_interior(mut img_cyc, 3, 4)
+        isp_put_empty_idx_interior(mut img_cyc, 4, 3)
+        let tbl_off: u64 = 4 * 512
+        for i in 0u64..8u64 { img_cyc[tbl_off + i] = 0u8 }
+        img_cyc[tbl_off] = PAGE_LEAF_TABLE
+        h_put_be16(mut img_cyc, tbl_off + 5, 512u16)
+        std.sys.Fs.write("/isp_cyc.db", img_cyc)?
+        {
+            let p = test_pager("/isp_cyc.db", 4)?
+            defer Pager.close(move p)
+            assert probe_budget(p) == INDEX_PROBE_CAP
+            for bad_root in [0u32, 1u32, 2u32, 3u32, 5u32] {
+                let bp = IndexPlan { root: bad_root, arity: 1, access: .All }
+                let out: Vec<i64> = []
+                assert try { index_rowids_rev(mut p, bp, b"", 4, mut out)?; false } catch { e => e is .Corrupt }
+            }
+            let oob = IndexPlan { root: 99, arity: 1, access: .All }
+            let oob_out: Vec<i64> = []
+            assert try { index_rowids_rev(mut p, oob, b"", 4, mut oob_out)?; false } catch { e => e is .Truncated }
+        }
+
+        let img_deep = numbered_pages(40)?
+        for pg in 2u32..35u32 { isp_put_empty_idx_interior(mut img_deep, pg, pg + 1) }
+        let leaf_off: u64 = 34 * 512
+        for i in 0u64..8u64 { img_deep[leaf_off + i] = 0u8 }
+        img_deep[leaf_off] = PAGE_LEAF_INDEX
+        h_put_be16(mut img_deep, leaf_off + 5, 512u16)
+        std.sys.Fs.write("/isp_deep.db", img_deep)?
+        {
+            let p = test_pager("/isp_deep.db", 4)?
+            defer Pager.close(move p)
+            let dp = IndexPlan { root: 2, arity: 1, access: .All }
+            let out: Vec<i64> = []
+            assert try { index_rowids_rev(mut p, dp, b"", 4, mut out)?; false } catch { e => e is .Corrupt }
+        }
+
+        let img_mid = numbered_pages(400)?
+        std.sys.Fs.write("/isp_mid.db", img_mid)?
+        {
+            let p = test_pager("/isp_mid.db", 4)?
+            defer Pager.close(move p)
+            assert probe_budget(p) == 400
+        }
+
+        // Corrupt duplicate rowid in a trimmed scan fails Corrupt.
+        {
+            let w = Database.open_writer("/isp_dup.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ixd ON td(a, b); INSERT INTO td VALUES (1, 1, 10), (2, 1, 20);")?
+        }
+        let dup_root = isp_index_root("/isp_dup.db", "ixd")?
+        let dup_img = std.sys.Fs.read("/isp_dup.db")?
+        let dup_rows: Vec<WriteRow> = [
+            WriteRow { id: 1, vals: [.Int(1), .Int(10)] },
+            WriteRow { id: 1, vals: [.Int(1), .Int(20)] },
+        ]
+        pack_tree(mut dup_img, 512, dup_root, .Index, dup_rows, [], [0, 1, -2])?
+        std.sys.Fs.write("/isp_dup.db", dup_img)?
+        {
+            let ro = Database.open("/isp_dup.db")?
+            defer Database.close(move ro)
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
+        }
+
+        // Stale index key truncated at LIMIT cap fails Corrupt instead of silently dropping row 3.
+        {
+            let w = Database.open_writer("/isp_stale_trim.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE ts(id INTEGER PRIMARY KEY, a TEXT, b INT); CREATE INDEX ixs ON ts(a, b); INSERT INTO ts VALUES (1, 'k001', 100), (2, 'k001', 90), (3, 'k001', 80);")?
+        }
+        let ts_root = jp_table_root("/isp_stale_trim.db", "ts")?
+        let ts_img = std.sys.Fs.read("/isp_stale_trim.db")?
+        let ts_leaves: Vec<u32> = []
+        jp_collect_table_leaves(ts_img.view_of(), ts_root, mut ts_leaves)?
+        assert jp_patch_in_pages(mut ts_img, ts_leaves.view_of(), [0x6bu8, 0x30u8, 0x30u8, 0x31u8, 100u8], 3, 0x32u8) == 1
+        std.sys.Fs.write("/isp_stale_trim.db", ts_img)?
+        {
+            let ro = Database.open("/isp_stale_trim.db")?
+            defer Database.close(move ro)
+            assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
+        }
+    }
+}
+
+test "count(*): predicates, affinity, collation, clauses, partial index, and stale/dangling index safety" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/isp_cnt.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE ce(id INTEGER PRIMARY KEY, k INT);
+             CREATE INDEX ixce ON ce(k);
+             CREATE TABLE c(id INTEGER PRIMARY KEY, k INT, u INT, z INT, s TEXT COLLATE NOCASE, t TEXT, a INT, b INT);
+             CREATE INDEX ix_ck ON c(k);
+             CREATE INDEX ix_cs ON c(s);
+             CREATE INDEX ix_ct ON c(t);
+             CREATE INDEX ix_cab ON c(a, b);
+             CREATE INDEX ix_cpart ON c(u) WHERE u > 0;
+             INSERT INTO c VALUES
+                 (1, 10, 5, 7, 'Alice', '10', 1, 1),
+                 (2, 10, 5, 8, 'alice', '010', 1, 2),
+                 (3, 20, 0, 7, 'ALICE', '20', 1, 3),
+                 (4, NULL, -1, 9, 'bob', '30', 1, 4),
+                 (5, NULL, NULL, NULL, 'Carol', NULL, 1, 5),
+                 (6, 10, 2, 8, 'dave', '40', 2, 1);",
+        )?
+        let cases = [
+            ("SELECT count(*) FROM ce", "0\n"),
+            ("SELECT count(*) FROM ce WHERE k = 1", "0\n"),
+            ("SELECT count(*) FROM c", "6\n"),
+            ("SELECT count(*) FROM c WHERE k = 10", "3\n"),
+            ("SELECT count(*) FROM c WHERE z = 7", "2\n"),
+            ("SELECT count(*) FROM c NOT INDEXED WHERE k = 10", "3\n"),
+            ("SELECT count(*) FROM c WHERE k = NULL", "0\n"),
+            ("SELECT count(*) FROM c WHERE k IS NULL", "2\n"),
+            ("SELECT count(*) FROM c WHERE k = '10'", "3\n"),
+            ("SELECT count(*) FROM c WHERE k = 10.0", "3\n"),
+            ("SELECT count(*) FROM c WHERE k = 'nope'", "0\n"),
+            ("SELECT count(*) FROM c WHERE s = 'alice'", "3\n"),
+            ("SELECT count(*) FROM c WHERE s = 'ALICE' COLLATE BINARY", "1\n"),
+            ("SELECT count(*) FROM c WHERE t = 10", "1\n"),
+            ("SELECT count(*) FROM c WHERE u = 5", "2\n"),
+            ("SELECT count(*) FROM c WHERE u = -1", "1\n"),
+            ("SELECT count(*) FROM c WHERE a = 1", "5\n"),
+            ("SELECT count(*) FROM c WHERE a = 1 AND b = 3", "1\n"),
+            ("SELECT count(*) FROM c WHERE a = 1 AND b > 2", "3\n"),
+            ("SELECT count(*) FROM c WHERE a = 1 AND u = 5", "2\n"),
+            ("SELECT count(*) FROM c WHERE k = 10 HAVING count(*) > 99", ""),
+            ("SELECT count(*) FROM c WHERE k = 10 HAVING count(*) >= 3", "3\n"),
+            ("SELECT a, count(*) FROM c WHERE k = 10 GROUP BY a ORDER BY a", "1\t2\n2\t1\n"),
+            ("SELECT DISTINCT count(*) FROM c WHERE k = 10", "3\n"),
+            ("SELECT count(*) FROM c WHERE k = 10 LIMIT 0", ""),
+            ("SELECT count(*) FROM c WHERE k = 10 LIMIT 1 OFFSET 1", ""),
+            ("SELECT count(*) FILTER (WHERE b > 2) FROM c WHERE a = 1", "3\n"),
+            ("SELECT count(*) + 1 FROM c WHERE k = 10", "4\n"),
+            ("SELECT count(*) FROM c WHERE k = 10 ORDER BY 1", "3\n"),
+        ]
+        for fp in [1u64, 0u64] {
+            let _ = db.exec("PRAGMA bsqlite_fast_paths = $fp")?
+            for pair in cases {
+                assert isp_query_tsv(mut db, pair.0)?.0 == pair.1
+            }
+            assert ix_rows(mut db, "SELECT count(*) FROM c WHERE k = ?1", [.Null])? == "0\n"
+            assert ix_rows(mut db, "SELECT count(*) FROM c WHERE k = ?1", [.Int(10)])? == "3\n"
+        }
+
+        // Without Coverage.Exact, stale/missing/dangling indexes never return a wrong COUNT(*).
+        {
+            let w = Database.open_writer("/isp_cs.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE cs(id INTEGER PRIMARY KEY, k TEXT, tag INT); CREATE INDEX ixcs ON cs(k); INSERT INTO cs VALUES (1, 'ztag1', 77), (2, 'ztag1', 88), (3, 'ztag2', 99);")?
+        }
+        let cs_root = jp_table_root("/isp_cs.db", "cs")?
+        let cs_img = std.sys.Fs.read("/isp_cs.db")?
+        let cs_leaves: Vec<u32> = []
+        jp_collect_table_leaves(cs_img.view_of(), cs_root, mut cs_leaves)?
+        assert jp_patch_in_pages(mut cs_img, cs_leaves.view_of(), [0x7au8, 0x74u8, 0x61u8, 0x67u8, 0x31u8, 77u8], 4, 0x39u8) == 1
+        std.sys.Fs.write("/isp_cs.db", cs_img)?
+        for as_writer in [false, true] {
+            let h = if as_writer { Database.open_writer("/isp_cs.db", "")? } else { Database.open("/isp_cs.db")? }
+            defer Database.close(move h)
+            for fp in [1u64, 0u64] {
+                let _ = h.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut h, "SELECT count(*) FROM cs WHERE k = 'ztag1'")? == 1
+                assert connection_int(mut h, "SELECT count(*) FROM cs")? == 3
+            }
+        }
+
+        {
+            let w = Database.open_writer("/isp_cm.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE cm(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ixcm ON cm(k); INSERT INTO cm VALUES (1, 10), (2, 20), (3, 30);")?
+        }
+        let cm_root = isp_index_root("/isp_cm.db", "ixcm")?
+        let cm_base = std.sys.Fs.read("/isp_cm.db")?
+        let cm_short = cm_base.clone()
+        let short_rows: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Int(10)] }]
+        pack_tree(mut cm_short, 512, cm_root, .Index, short_rows, [], [0, -2])?
+        std.sys.Fs.write("/isp_cm_short.db", cm_short)?
+        let cm_dang = cm_base.clone()
+        let dang_rows: Vec<WriteRow> = [WriteRow { id: 999, vals: [.Int(10)] }]
+        pack_tree(mut cm_dang, 512, cm_root, .Index, dang_rows, [], [0, -2])?
+        std.sys.Fs.write("/isp_cm_dang.db", cm_dang)?
+        for fp in [1u64, 0u64] {
+            {
+                let rs = Database.open("/isp_cm_short.db")?
+                defer Database.close(move rs)
+                let _ = rs.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut rs, "SELECT count(*) FROM cm")? == 3
+            }
+            {
+                let ws = Database.open_writer("/isp_cm_short.db", "")?
+                defer Database.close(move ws)
+                let _ = ws.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut ws, "SELECT count(*) FROM cm")? == 3
+            }
+            {
+                let rd = Database.open("/isp_cm_dang.db")?
+                defer Database.close(move rd)
+                let _ = rd.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert connection_int(mut rd, "SELECT count(*) FROM cm")? == 3
+                assert isp_is_corrupt(mut rd, "SELECT count(*) FROM cm WHERE k = 10")
+            }
+        }
+    }
+}
+
+priv fn isp_assert_fast_eq(mut db: Database, sql: str) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+    let fast = isp_query_tsv(mut db, sql)?
+    let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+    let slow = isp_query_tsv(mut db, sql)?
+    let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+    assert fast.0 == slow.0
+    fast
+}
+
+priv fn isp_assert_num_int(v: LocalNum, want: i64) {
+    assert v is .Int(got) && got == want
+}
+
+test "local_scan: header cache, tail-aligned integer reads, and BETWEEN bounds" {
+    let rec_a: [u8; 18] = [8u8, 1u8, 2u8, 3u8, 4u8, 8u8, 9u8, 0u8, 0xfbu8, 0xfeu8, 0xd4u8, 0xfeu8, 0xeeu8, 0x90u8, 0xffu8, 0xf0u8, 0xbdu8, 0xc0u8]
+    let rec_b: [u8; 10] = [3u8, 5u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0xffu8]
+    let rec_c: [u8; 12] = [3u8, 1u8, 6u8, 0x80u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let rec_short: [u8; 7] = [3u8, 1u8, 3u8, 0xd6u8, 0xffu8, 0xffu8, 0xfeu8]
+    let rec_128: Vec<u8> = Vec.filled(128, 0x61u8)
+    rec_128[0] = 4u8
+    rec_128[1] = 127u8
+    rec_128[2] = 127u8
+    rec_128[3] = 33u8
+    let rec_8: [u8; 8] = [3u8, 1u8, 4u8, 0xfbu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let rec_127: Vec<u8> = Vec.filled(127, 0x62u8)
+    rec_127[0] = 4u8
+    rec_127[1] = 127u8
+    rec_127[2] = 125u8
+    rec_127[3] = 33u8
+    let rec_h0: [u8; 8] = [0u8; 8]
+    let rec_h1: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+    let f = LocalFields.empty()
+    assert (try f.read(rec_a, 33u64)) is .Err(_)
+    f.read(rec_a, 0u64)?
+    assert f.count == 0
+    f.read(rec_a, 2u64)?
+    assert f.count == 2
+    isp_assert_num_int(f.num(rec_a, 1, .Field(0)), -5)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(1)), -300)
+    f.read(rec_a, 7u64)?
+    assert f.count == 7 && f.offs[3] == 14
+    isp_assert_num_int(f.num(rec_a, 1, .Field(0)), -5)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(1)), -300)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(2)), -70000)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(3)), -1000000)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(4)), 0)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(5)), 1)
+    assert f.num(rec_a, 1, .Field(6)) is .Null
+
+    let data = 0u64
+    let bytes = 0u64
+    let vals: Vec<OwnedVal> = []
+    f.own(rec_a, 1, .Field(3), .Integer, 1024, mut data, mut bytes, mut vals)?
+    assert vals.len() == 1 && vals[0] is .Int(v) && v == -1000000
+
+    f.read(rec_b, 2u64)?
+    assert f.count == 2 && f.offs[1] == 9
+    isp_assert_num_int(f.num(rec_b, 1, .Field(0)), -140737488355327)
+    isp_assert_num_int(f.num(rec_b, 1, .Field(1)), -1)
+
+    f.read(rec_a, 4u64)?
+    assert f.count == 4 && f.offs[3] == 14
+    isp_assert_num_int(f.num(rec_a, 1, .Field(0)), -5)
+    isp_assert_num_int(f.num(rec_a, 1, .Field(3)), -1000000)
+
+    f.read(rec_b, 2u64)?
+    assert f.count == 2 && f.offs[1] == 9
+    isp_assert_num_int(f.num(rec_b, 1, .Field(0)), -140737488355327)
+    isp_assert_num_int(f.num(rec_b, 1, .Field(1)), -1)
+
+    f.read(rec_c, 2u64)?
+    assert f.count == 2
+    isp_assert_num_int(f.num(rec_c, 1, .Field(0)), -128)
+    isp_assert_num_int(f.num(rec_c, 1, .Field(1)), -9223372036854775807)
+
+    f.read(rec_short, 2u64)?
+    assert f.count == 2
+    isp_assert_num_int(f.num(rec_short, 1, .Field(0)), -42)
+    isp_assert_num_int(f.num(rec_short, 1, .Field(1)), -2)
+
+    f.read(rec_128.view_of(), 3u64)?
+    assert f.count == 3 && f.offs[0] == 4 && f.offs[1] == 61 && f.offs[2] == 118
+    assert f.num(rec_128.view_of(), 1, .Field(0)) is .Other
+
+    f.read(rec_8, 2u64)?
+    assert f.count == 2
+    f.read(rec_8, 2u64)?
+    assert f.count == 2
+    isp_assert_num_int(f.num(rec_8, 1, .Field(0)), -5)
+    isp_assert_num_int(f.num(rec_8, 1, .Field(1)), -1)
+
+    f.read(rec_127.view_of(), 3u64)?
+    assert f.count == 3
+    f.read(rec_127.view_of(), 3u64)?
+    assert f.count == 3 && f.offs[0] == 4 && f.offs[1] == 61 && f.offs[2] == 117
+
+    assert (try f.read(rec_h0, 1u64)) is .Err(_)
+    assert (try f.read(rec_h1, 1u64)) is .Err(_)
+
+    f.read(rec_b, 2u64)?
+    assert f.count == 2 && f.offs[1] == 9
+    let rec_b_long: [u8; 11] = [3u8, 5u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0xffu8, 0u8]
+    f.read(rec_b_long, 1u64)?
+    assert f.count == 1
+    f.read(rec_b, 2u64)?
+    assert f.count == 2 && f.offs[1] == 9
+    isp_assert_num_int(f.num(rec_b, 1, .Field(0)), -140737488355327)
+    isp_assert_num_int(f.num(rec_b, 1, .Field(1)), -1)
+    assert (try f.read(rec_b_long, 2u64)) is .Err(_)
+    let rec_bad_tail: [u8; 10] = [3u8, 1u8, 10u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    f.read(rec_bad_tail, 1u64)?
+    assert f.count == 1
+    assert (try f.read(rec_bad_tail, 2u64)) is .Err(_)
+
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/isp_bet.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec(
+                "PRAGMA page_size=512;
+                 CREATE TABLE tbi(id INTEGER PRIMARY KEY, score INTEGER, tag INTEGER);
+                 INSERT INTO tbi VALUES
+                     (1, -9223372036854775807, 0), (2, -2001, 0), (3, -2000, 0), (4, 0, 0),
+                     (5, 1, 0), (6, 5, 0), (7, 2000, 0), (8, 2001, 0),
+                     (9, 9223372036854775807, 0), (10, NULL, 0);
+                 CREATE TABLE tbm(id INTEGER PRIMARY KEY, score INTEGER, txt TEXT, rl REAL);
+                 INSERT INTO tbm VALUES
+                     (1, 1.5, '1', 9007199254740992.0),
+                     (2, '2', '10', 1.5),
+                     (3, 'abc', '2', 5),
+                     (4, X'01', '9', 4),
+                     (5, 0, 1, 0),
+                     (6, 2, 2, 2.5),
+                     (7, 10, NULL, 10.0);",
+            )?
+
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id), SUM(score) FROM tbi WHERE score BETWEEN -2000 AND 2000")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(score) FROM tbi WHERE score BETWEEN +1 AND +5")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE score BETWEEN 10 AND 5")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE score NOT BETWEEN -2000 AND 2000")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE score BETWEEN -9223372036854775807 AND 9223372036854775807")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE id BETWEEN -5 AND 5")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT id, score FROM tbi WHERE score BETWEEN -2000 AND 2000 ORDER BY score LIMIT 4")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE score BETWEEN -(-9223372036854775807) AND 9223372036854775807")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbi WHERE score BETWEEN -9223372036854775808 AND -(-9223372036854775808)")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT tag, MIN(score) FROM tbi WHERE score BETWEEN -1 AND 0 GROUP BY tag")?
+
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id) FROM tbm WHERE score BETWEEN 0 AND 10")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id) FROM tbm WHERE txt BETWEEN 1 AND 9")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id) FROM tbm WHERE rl BETWEEN 1 AND 10")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tbm WHERE rl BETWEEN 9007199254740992 AND 9007199254740993")?
+        }
+        {
+            let p: Pager = Pager.open("/isp_bet.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(tbi_i) = s.table_index("tbi") else { fail Error.NotFound }
+            let .Some(tbm_i) = s.table_index("tbm") else { fail Error.NotFound }
+            let tbi: TableRef = TableRef { cols: s.tables[tbi_i].cols.view_of(), rowid_alias: s.tables[tbi_i].rowid_alias, root: s.tables[tbi_i].root }
+            let tbm: TableRef = TableRef { cols: s.tables[tbm_i].cols.view_of(), rowid_alias: s.tables[tbm_i].rowid_alias, root: s.tables[tbm_i].root }
+
+            let q1: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score BETWEEN -2000 AND 2000", tbi)?
+            assert local_filter(q1, tbi, q1.filter) is .None
+            assert agg_filter(q1, tbi, q1.filter) is .Some
+
+            let q2: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score BETWEEN +1 AND +5", tbi)?
+            assert agg_filter(q2, tbi, q2.filter) is .Some
+
+            let q3: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score NOT BETWEEN -2000 AND 2000", tbi)?
+            assert agg_filter(q3, tbi, q3.filter) is .None
+
+            let q4: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score BETWEEN -9223372036854775808 AND -(-9223372036854775808)", tbi)?
+            assert agg_filter(q4, tbi, q4.filter) is .None
+
+            let q5: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score BETWEEN -(1 COLLATE BINARY) AND 5", tbi)?
+            assert agg_filter(q5, tbi, q5.filter) is .None
+
+            let q6: Query = t5_bound_query("SELECT COUNT(*) FROM tbm WHERE txt BETWEEN 1 AND 9", tbm)?
+            assert agg_filter(q6, tbm, q6.filter) is .None
+
+            let q7: Query = t5_bound_query("SELECT COUNT(*) FROM tbm WHERE rl BETWEEN 1 AND 10", tbm)?
+            assert agg_filter(q7, tbm, q7.filter) is .None
+
+            let q8: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE score BETWEEN -2000 AND 2000 WINDOW w AS (ORDER BY tag)", tbi)?
+            assert agg_filter(q8, tbi, q8.filter) is .None
+
+            let q9: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE id = 3 AND score BETWEEN -2000 AND 2000", tbi)?
+            assert agg_filter(q9, tbi, q9.filter) is .None
+
+            let q10: Query = t5_bound_query("SELECT COUNT(*) FROM tbi WHERE id BETWEEN 1 AND 5 AND score BETWEEN -2000 AND 2000", tbi)?
+            assert agg_filter(q10, tbi, q10.filter) is .None
+            // Non-rowid BETWEEN remains gated out of `agg_filter` on grouped/sampled/bounded scans (see `local_scan.blood:agg_filter`).
+            let q11: Query = t5_bound_query("SELECT tag, MIN(score) FROM tbi WHERE score BETWEEN -1 AND 0 GROUP BY tag", tbi)?
+            assert agg_filter(q11, tbi, q11.filter) is .None
+        }
+        {
+            let src = std.sys.Fs.read("/isp_bet.db")?
+            std.sys.Fs.write("/isp_upd1.db", src)?
+            std.sys.Fs.write("/isp_upd0.db", src)?
+        }
+        let u1 = {
+            let db1 = Database.open_writer("/isp_upd1.db", "")?
+            defer Database.close(move db1)
+            let _ = db1.exec("PRAGMA bsqlite_fast_paths = 1")?
+            let _ = db1.exec("UPDATE tbi SET tag = 99 WHERE score BETWEEN -2000 AND 2000")?
+            let (rows, _) = isp_query_tsv(mut db1, "SELECT id, tag FROM tbi ORDER BY id")?
+            assert connection_int(mut db1, "SELECT COUNT(*) FROM tbi WHERE tag = 99")? == 5
+            rows
+        }
+        let u0 = {
+            let db0 = Database.open_writer("/isp_upd0.db", "")?
+            defer Database.close(move db0)
+            let _ = db0.exec("PRAGMA bsqlite_fast_paths = 0")?
+            let _ = db0.exec("UPDATE tbi SET tag = 99 WHERE score BETWEEN -2000 AND 2000")?
+            let (rows, _) = isp_query_tsv(mut db0, "SELECT id, tag FROM tbi ORDER BY id")?
+            rows
+        }
+        assert u1 == u0
+        {
+            let db = Database.open_writer("/isp_tc.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE tc(score INTEGER, v INTEGER); INSERT INTO tc VALUES (3, 20000000);")?
+        }
+        let tc_root = {
+            let p: Pager = Pager.open("/isp_tc.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tc") else { fail Error.NotFound }
+            s.tables[ti].root
+        }
+        let tc_img = std.sys.Fs.read("/isp_tc.db")?
+        let base: u64 = (tc_root.to_u64() - 1) * 512
+        let hits = 0u64
+        for off in base..(base + 509) {
+            if tc_img[off] == 3u8 && tc_img[off + 1] == 1u8 && tc_img[off + 2] == 4u8 && tc_img[off + 3] == 3u8 {
+                tc_img[off + 2] = 6u8
+                hits += 1
+            }
+        }
+        assert hits == 1
+        std.sys.Fs.write("/isp_tc_bad.db", tc_img)?
+        {
+            let bad = Database.open("/isp_tc_bad.db")?
+            defer Database.close(move bad)
+            let _ = bad.exec("PRAGMA bsqlite_fast_paths = 1")?
+            assert isp_is_corrupt(mut bad, "SELECT v FROM tc WHERE score BETWEEN 1 AND 2 ORDER BY score LIMIT 1")
+            assert isp_is_corrupt(mut bad, "SELECT COUNT(*), SUM(v) FROM tc WHERE score BETWEEN 1 AND 2")
+            assert isp_is_corrupt(mut bad, "SELECT COUNT(*) FROM tc WHERE score BETWEEN 1 AND 2 WINDOW w AS (PARTITION BY v)")
+            assert isp_is_corrupt(mut bad, "SELECT COUNT(*) FROM tc WHERE score BETWEEN 1 AND 2 WINDOW w AS (ORDER BY v)")
+            let _ = isp_assert_fast_eq(mut bad, "SELECT COUNT(*), SUM(score) FROM tc WHERE score BETWEEN 1 AND 2")?
+            let win_queries: [str] = [
+                "SELECT COUNT(*) FROM tc WINDOW w AS (PARTITION BY v)",
+                "SELECT COUNT(*) FROM tc WINDOW w AS (ORDER BY v)",
+                "SELECT score FROM tc WINDOW w AS (PARTITION BY v) ORDER BY score",
+                "SELECT score FROM tc WINDOW w AS (PARTITION BY v) ORDER BY score LIMIT 1",
+                "SELECT score FROM tc WHERE score BETWEEN 1 AND 2 WINDOW w AS (PARTITION BY v) ORDER BY score",
+                "SELECT score FROM tc WINDOW w AS (PARTITION BY v)",
+            ]
+            for fp in ["0", "1"] {
+                let _ = bad.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                for wq in win_queries {
+                    assert isp_is_corrupt(mut bad, wq)
+                    assert isp_step_is_corrupt(mut bad, wq)
+                }
+            }
+            let (cnt_ok, _) = isp_query_tsv(mut bad, "SELECT COUNT(*) FROM tc")?
+            assert cnt_ok == "1\n"
+        }
+        {
+            let dbi = Database.open_writer("/isp_tc_ix.db", "")?
+            defer Database.close(move dbi)
+            let _ = dbi.exec("PRAGMA page_size=512; CREATE TABLE tc(score INTEGER, v INTEGER); CREATE INDEX ix_tc_score ON tc(score); INSERT INTO tc VALUES (3, 20000000);")?
+        }
+        let tc_ix_root = {
+            let p: Pager = Pager.open("/isp_tc_ix.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tc") else { fail Error.NotFound }
+            let t_tc: TableRef = TableRef { cols: s.tables[ti].cols.view_of(), rowid_alias: s.tables[ti].rowid_alias, root: s.tables[ti].root }
+            let src = ScanSpec { root: t_tc.root, table: .Some(ti), index: .None }
+            let q_cnt = t5_bound_query("SELECT COUNT(*) FROM tc", t_tc)?
+            let q_cnt_w = t5_bound_query("SELECT COUNT(*) FROM tc WINDOW w AS (PARTITION BY v)", t_tc)?
+            assert is_count_star(q_cnt)
+            assert !is_count_star(q_cnt_w)
+            let q_eq = t5_bound_query("SELECT COUNT(*) FROM tc WHERE score = 3", t_tc)?
+            let q_eq_w = t5_bound_query("SELECT COUNT(*) FROM tc WHERE score = 3 WINDOW w AS (PARTITION BY v)", t_tc)?
+            let .Some(ix_eq) = choose_index(s, q_eq, t_tc)? else { fail Error.Corrupt }
+            let .Some(ix_eq_w) = choose_index(s, q_eq_w, t_tc)? else { fail Error.Corrupt }
+            assert is_count_star_eq(q_eq, ix_eq)
+            assert !is_count_star_eq(q_eq_w, ix_eq_w)
+            let q_ord = t5_bound_query("SELECT score FROM tc ORDER BY score", t_tc)?
+            let q_ord_w = t5_bound_query("SELECT score FROM tc WINDOW w AS (PARTITION BY v) ORDER BY score", t_tc)?
+            assert fast_topk_eligible(q_ord, t_tc)
+            assert !fast_topk_eligible(q_ord_w, t_tc)
+            let q_rng = t5_bound_query("SELECT score FROM tc", t_tc)?
+            let q_rng_w = t5_bound_query("SELECT score FROM tc WINDOW w AS (PARTITION BY v)", t_tc)?
+            let fr = range_projection(q_rng, src, s)
+            assert fr.count == 1 && fr.need == 1
+            q_rng.need = 2
+            let fr2 = range_projection(q_rng, src, s)
+            assert fr2.count == 1 && fr2.need == 2
+            q_rng.need_cmp = LOCAL_FIELDS + 1
+            assert range_projection(q_rng, src, s).count == 0
+            assert range_projection(q_rng_w, src, s).count == 0
+            t_tc.root
+        }
+        let tc_ix_img = std.sys.Fs.read("/isp_tc_ix.db")?
+        let ix_base: u64 = (tc_ix_root.to_u64() - 1) * 512
+        let ix_hits = 0u64
+        for off in ix_base..(ix_base + 509) {
+            if tc_ix_img[off] == 3u8 && tc_ix_img[off + 1] == 1u8 && tc_ix_img[off + 2] == 4u8 && tc_ix_img[off + 3] == 3u8 {
+                tc_ix_img[off + 2] = 6u8
+                ix_hits += 1
+            }
+        }
+        assert ix_hits == 1
+        std.sys.Fs.write("/isp_tc_ix_bad.db", tc_ix_img)?
+        {
+            let badi = Database.open("/isp_tc_ix_bad.db")?
+            defer Database.close(move badi)
+            for fp in ["0", "1"] {
+                let _ = badi.exec("PRAGMA bsqlite_fast_paths = $fp")?
+                assert isp_is_corrupt(mut badi, "SELECT COUNT(*) FROM tc WHERE score = 3 WINDOW w AS (PARTITION BY v)")
+                assert isp_is_corrupt(mut badi, "SELECT score FROM tc WHERE score = 3 WINDOW w AS (PARTITION BY v)")
+                assert isp_step_is_corrupt(mut badi, "SELECT score FROM tc WHERE score = 3 WINDOW w AS (PARTITION BY v)")
+            }
+            let (cnt_ix, _) = isp_query_tsv(mut badi, "SELECT COUNT(*) FROM tc WHERE score = 3")?
+            assert cnt_ix == "1\n"
+        }
+    }
+}
+
+test "index scan exhausted probe_budget: aggregate fast-path fallback and safety" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/isp_fb.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE tf(id INTEGER PRIMARY KEY, score INTEGER, cat INTEGER, note TEXT); CREATE INDEX ix_tf_score ON tf(score); BEGIN;")?
+            for i in 0u64..400u64 {
+                let note: Vec<u8> = [0x6eu8, 0x30u8 + (i % 5).to_u8()]
+                ix_exec_param(mut db, "INSERT INTO tf VALUES(?1, ?2, ?3, ?4)", [.Int((i + 1).to_i64()), .Int(i.to_i64() - 200), .Int((i % 7).to_i64()), .Text(move note)])?
+            }
+            let _ = db.exec("INSERT INTO tf VALUES (401, NULL, 0, 'n0'), (402, NULL, 1, 'n1'); COMMIT;")?
+
+            let (g1, p1) = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id), SUM(score) FROM tf WHERE score BETWEEN -150 AND 150")?
+            assert p1 is .TableScan
+            assert g1 == isp_query_tsv(mut db, "SELECT COUNT(*), SUM(id), SUM(score) FROM tf NOT INDEXED WHERE score BETWEEN -150 AND 150")?.0
+
+            let (_, p2) = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(score) FROM tf WHERE id BETWEEN 10 AND 390 AND score BETWEEN -150 AND 150")?
+            assert p2 is .RowidRange
+
+            let _ = isp_assert_fast_eq(mut db, "SELECT cat, COUNT(*), SUM(score) FROM tf WHERE score BETWEEN -150 AND 150 GROUP BY cat ORDER BY cat")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT cat, COUNT(DISTINCT note) FROM tf WHERE score BETWEEN -150 AND 150 GROUP BY cat ORDER BY cat")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT cat, COUNT(DISTINCT note) FROM tf WHERE score >= -150 AND score <= 150 GROUP BY cat ORDER BY cat")?
+            let (_, p_nar) = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(score) FROM tf WHERE score BETWEEN 0 AND 10")?
+            assert !(p_nar is .TableScan)
+            let (_, p_frc) = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(score) FROM tf INDEXED BY ix_tf_score WHERE score BETWEEN -150 AND 150")?
+            assert !(p_frc is .TableScan)
+            let (ge, pe) = isp_assert_fast_eq(mut db, "SELECT COUNT(*) FROM tf WHERE id > 500 AND id < 10 AND score BETWEEN -150 AND 150")?
+            assert ge == "0\n" && pe is .RowidRange
+        }
+        {
+            let p: Pager = Pager.open("/isp_fb.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tf") else { fail Error.NotFound }
+            let t_tf: TableRef = TableRef { cols: s.tables[ti].cols.view_of(), rowid_alias: s.tables[ti].rowid_alias, root: s.tables[ti].root }
+
+            let q_agg: Query = t5_bound_query("SELECT COUNT(*), SUM(id), SUM(score) FROM tf WHERE score BETWEEN -150 AND 150", t_tf)?
+            assert choose_index(s, q_agg, t_tf)? is .Some
+            assert fast_agg_plan(q_agg, t_tf) is .Some
+            let .Some(ap) = fast_agg_plan(q_agg, t_tf) else { fail Error.Corrupt }
+            assert fast_agg_collect_with_key(mut p, q_agg, t_tf, ap, default_hash_key())? is .Some
+            let q_gmin: Query = t5_bound_query("SELECT cat, MIN(score) FROM tf WHERE score BETWEEN -1 AND 0 GROUP BY cat", t_tf)?
+            assert agg_filter(q_gmin, t_tf, q_gmin.filter) is .None
+
+            let q_gs: Query = t5_bound_query("SELECT cat, COUNT(DISTINCT note) FROM tf WHERE score >= -150 AND score <= 150 GROUP BY cat ORDER BY cat", t_tf)?
+            assert choose_index(s, q_gs, t_tf)? is .Some
+            assert fast_agg_plan(q_gs, t_tf) is .None
+            assert fast_agg_plan(t5_bound_query("SELECT COUNT(*) FROM tf WHERE score >= -150 AND score <= 150 WINDOW w AS (PARTITION BY note)", t_tf)?, t_tf) is .None
+            assert gs_plan(t5_bound_query("SELECT cat, COUNT(*) FROM tf GROUP BY cat", t_tf)?, t_tf) is .Some
+            assert gs_plan(t5_bound_query("SELECT cat, COUNT(*) FROM tf GROUP BY cat WINDOW w AS (PARTITION BY note)", t_tf)?, t_tf) is .None
+        }
+        {
+            let pt_src = std.sys.Fs.read("/isp_fb.db")?
+            std.sys.Fs.write("/isp_pt.db", pt_src)?
+            let pt_w = Database.open_writer("/isp_pt.db", "")?
+            defer Database.close(move pt_w)
+            let _ = pt_w.exec("DROP INDEX ix_tf_score")?
+        }
+        let pt_root = {
+            let p: Pager = Pager.open("/isp_pt.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tf") else { fail Error.NotFound }
+            s.tables[ti].root
+        }
+        let pt_img = std.sys.Fs.read("/isp_pt.db")?
+        let pt_base: u64 = (pt_root.to_u64() - 1) * 512
+        assert pt_img[pt_base] == PAGE_INTERIOR_TABLE
+        let pt_cell = pt_base + page_cell_off(pt_img.view_range(pt_base, pt_base + 512), 0, 0)?
+        assert pt_cell >= pt_base + 12 && pt_cell + 4 < pt_base + 512
+        let pt_child = be32(pt_img.view_of(), pt_cell)?
+        assert pt_child != 0
+        let (pt_key, _) = page_varint(pt_img.view_of(), pt_cell + 4)
+        assert pt_key < 400
+        h_put_be32(mut pt_img, pt_cell, 0u32)
+        std.sys.Fs.write("/isp_pt_bad.db", pt_img)?
+        {
+            let pt_db = Database.open("/isp_pt_bad.db")?
+            defer Database.close(move pt_db)
+            let _ = pt_db.exec("PRAGMA bsqlite_fast_paths = 1")?
+            assert isp_is_corrupt(mut pt_db, "SELECT COUNT(*) FROM tf WHERE id = 400 AND score BETWEEN 1 AND 2")
+        }
+        {
+            let db = Database.open_writer("/isp_fb.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO tf VALUES (403, '10', 0, 'n0'), (404, 10.5, 0, 'n1'), (405, 'abc', 0, 'n2');")?
+            let _ = isp_assert_fast_eq(mut db, "SELECT COUNT(*), SUM(id), SUM(score) FROM tf WHERE score BETWEEN -150 AND 150")?
+        }
+        {
+            let w = Database.open_writer("/isp_fb_d.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INTEGER PRIMARY KEY, score INTEGER); CREATE INDEX ixd ON td(score); INSERT INTO td VALUES (1, 10), (2, 20), (3, 30);")?
+        }
+        let td_root = isp_index_root("/isp_fb_d.db", "ixd")?
+        let td_img = std.sys.Fs.read("/isp_fb_d.db")?
+        let dang_rows: Vec<WriteRow> = [WriteRow { id: 999, vals: [.Int(10)] }]
+        pack_tree(mut td_img, 512, td_root, .Index, dang_rows, [], [0, -2])?
+        std.sys.Fs.write("/isp_fb_d2.db", td_img)?
+        let rd = Database.open("/isp_fb_d2.db")?
+        defer Database.close(move rd)
+        let _ = rd.exec("PRAGMA bsqlite_fast_paths = 1")?
+        assert isp_is_corrupt(mut rd, "SELECT COUNT(*), SUM(score) FROM td WHERE score BETWEEN 5 AND 15")
+    }
+}
+
+priv fn isp_params_tsv(mut db: Database, sql: str, params: [OwnedVal]) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query_params(sql, params)?
+    let text = std.bytes.Bytes.new()
+    for r in 0..rs.rows.len() {
+        for c in 0..rs.rows[r].vals.len() {
+            if c > 0 { text.push_byte('\t') }
+            fs_cell(rs.rows[r].vals[c], mut text)
+        }
+        text.push_byte('\n')
+    }
+    (text.to_str() ?? "<bad>", rs.outcome.plan)
+}
+
+test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-column, overflow, secondary index, and O(log N) page requests (#902)" {
+    provide { std.sys.MemFs } {
+        // 1. Multi-column WITHOUT ROWID PK with mixed ASC/DESC + NOCASE collation, OFFSET, ranges, and fallback controls.
+        {
+            let db = Database.open_writer("/isp_wr902.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE wr_empty(f INT NOT NULL, m INT NOT NULL, PRIMARY KEY(f, m)) WITHOUT ROWID;
+                CREATE TABLE wr3(
+                    a INT NOT NULL,
+                    b TEXT COLLATE NOCASE NOT NULL,
+                    c INT NOT NULL,
+                    v INT,
+                    PRIMARY KEY(a ASC, b DESC, c ASC)
+                ) WITHOUT ROWID;
+                INSERT INTO wr3 VALUES
+                    (1, 'alpha', 10, 100),
+                    (1, 'Beta',  20, 200),
+                    (1, 'BETA',  30, 300),
+                    (1, 'gamma', 40, 400),
+                    (2, 'alpha', 10, 500),
+                    (2, 'delta', 20, 600);
+            """)?
+
+            assert isp_query_tsv(mut db, "SELECT m FROM wr_empty WHERE f = 1 ORDER BY m DESC LIMIT 5")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT f, m FROM wr_empty ORDER BY f DESC, m DESC LIMIT 5")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = -5 ORDER BY b DESC, c ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 999 ORDER BY b DESC, c ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 0")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 2 OFFSET 99")?.0 == ""
+
+            // Verified directly against SQLite 3.46.1 oracle.
+            let (q1, p1) = isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 2 OFFSET 1")?
+            assert q1 == "Beta\t20\nBETA\t30\n" && p1 is .IndexEq
+            let (q2, p2) = isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1")?
+            assert q2 == "BETA\t30\nBeta\t20\n" && p2 is .IndexEq
+            let (q3, p3) = isp_query_tsv(mut db, "SELECT a, b, c FROM wr3 ORDER BY a DESC, b ASC, c DESC LIMIT 3 OFFSET 1")?
+            assert q3 == "2\tdelta\t20\n1\talpha\t10\n1\tBETA\t30\n" && p3 is .PrimaryIndex
+            let (q4, p4) = isp_query_tsv(mut db, "SELECT a, b, c FROM wr3 ORDER BY a ASC, b DESC, c ASC LIMIT 3 OFFSET 2")?
+            assert q4 == "1\tBETA\t30\n1\talpha\t10\n2\tdelta\t20\n" && p4 is .PrimaryIndex
+
+            // Parameterized query_params and prepare + bind + step parity.
+            let (qp1, pp1) = isp_params_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = ? ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1", [.Int(1)])?
+            assert qp1 == "BETA\t30\nBeta\t20\n" && pp1 is .IndexEq
+            let st = db.prepare("SELECT b, c FROM wr3 WHERE a = ?1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1")?
+            let sr = try {
+                st.bind(1, .Int(1))?
+                assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"BETA") && st.column(1)? is .Int(30)
+                assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"Beta") && st.column(1)? is .Int(20)
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if sr is .Err(e) { fail e }
+
+            // Fallback controls: non-PK ORDER BY, mixed-direction mismatch, skipped PK column, collation mismatch, residual WHERE.
+            let fallbacks = [
+                ("SELECT b, v FROM wr3 WHERE a = 1 ORDER BY v DESC LIMIT 2",
+                 "SELECT b, v FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY v DESC LIMIT 2"),
+                ("SELECT a, v FROM wr3 ORDER BY v DESC LIMIT 3",
+                 "SELECT a, v FROM wr3 NOT INDEXED ORDER BY v DESC LIMIT 3"),
+                ("SELECT a, c FROM wr3 ORDER BY a ASC, b ASC, c ASC LIMIT 3",
+                 "SELECT a, c FROM wr3 NOT INDEXED ORDER BY a ASC, b ASC, c ASC LIMIT 3"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 ORDER BY c DESC LIMIT 2",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY c DESC LIMIT 2"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b COLLATE BINARY ASC, c ASC LIMIT 3",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY b COLLATE BINARY ASC, c ASC LIMIT 3"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 AND v >= 200 ORDER BY b ASC, c DESC LIMIT 2",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 AND v >= 200 ORDER BY b ASC, c DESC LIMIT 2"),
+            ]
+            for pair in fallbacks {
+                assert isp_query_tsv(mut db, pair.0)?.0 == isp_query_tsv(mut db, pair.1)?.0
+            }
+
+            // Fallible projection on an evicted row must NOT be skipped by trim.
+            let _ = db.exec("CREATE TABLE wr_ove(k INT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO wr_ove VALUES (1, 7), (2, -9223372036854775808), (3, 9);")?
+            assert try { let _ = db.query("SELECT abs(v) FROM wr_ove WHERE k > 0 ORDER BY k DESC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+            assert try { let _ = db.query("SELECT abs(v) FROM wr_ove ORDER BY k DESC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+
+            // Overflowing 600-byte keys & values on 512-byte pages under a 4-frame pool in scan_clustered_rev.
+            let _ = db.exec("CREATE TABLE wr_ov(f INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL, PRIMARY KEY(f, k)) WITHOUT ROWID; BEGIN;")?
+            for i in 0u64..20u64 {
+                let key: Vec<u8> = Vec.filled(600, 0x6du8)
+                key[0] = 0x61u8 + i.to_u8()
+                let pay: Vec<u8> = Vec.filled(600, 0x70u8)
+                pay[0] = 0x41u8 + i.to_u8()
+                ix_exec_param(mut db, "INSERT INTO wr_ov VALUES(1, ?1, ?2)", [.Text(move key), .Text(move pay)])?
+            }
+            let _ = db.exec("COMMIT; PRAGMA cache_size = 4;")?
+            let (ov_got, _) = isp_query_tsv(mut db, "SELECT substr(k, 1, 1), substr(pad, 1, 1) FROM wr_ov WHERE f = 1 AND k > 'c' ORDER BY k DESC LIMIT 3 OFFSET 1")?
+            let (ov_want, _) = isp_query_tsv(mut db, "SELECT substr(k, 1, 1), substr(pad, 1, 1) FROM wr_ov NOT INDEXED WHERE f = 1 AND k > 'c' ORDER BY k DESC LIMIT 3 OFFSET 1")?
+            assert ov_got == ov_want && ov_got == "s\tS\nr\tR\nq\tQ\n"
+        }
+
+        // 2. 10x table scaling O(log N + LIMIT) page-request proof (400 rows vs 4,000 rows on page_size = 512),
+        //    covering clustered PK prefix equality (ASC/DESC + OFFSET), unfiltered PK ORDER BY, and secondary index on WITHOUT ROWID.
+        for scale in [0u64, 1u64] {
+            let path = if scale == 0 { "/isp_wr_400.db" } else { "/isp_wr_4000.db" }
+            let n: i64 = if scale == 0 { 400 } else { 4000 }
+            let w = Database.open_writer(path, "")?
+            defer Database.close(move w)
+            let _ = w.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE a(
+                    f INTEGER NOT NULL,
+                    m INTEGER NOT NULL,
+                    extra INTEGER NOT NULL,
+                    pad TEXT NOT NULL,
+                    PRIMARY KEY(f, m)
+                ) WITHOUT ROWID;
+                CREATE INDEX a_fe ON a(f, extra);
+                BEGIN;
+            """)?
+            let pad = "0123456789abcdef0123456789abcdef0123456789abcdef"
+            for i in 0i64..n {
+                ix_exec_param(mut w, "INSERT INTO a VALUES(1, ?1, ?2, ?3)", [.Int(i), .Int(n - i), .Text(std.bytes.of_str(pad))])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+
+        let ro_s = Database.open("/isp_wr_400.db")?
+        defer Database.close(move ro_s)
+        let rs0 = ro_s.session.pager.requests
+        let (s_eq, _) = isp_query_tsv(mut ro_s, "SELECT m FROM a WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let req_400_eq = ro_s.session.pager.requests - rs0
+        assert s_eq == "399\n398\n397\n396\n395\n"
+
+        let rs1 = ro_s.session.pager.requests
+        let (s_po, _) = isp_params_tsv(mut ro_s, "SELECT m FROM a WHERE f = ? ORDER BY m ASC LIMIT 5 OFFSET 3", [.Int(1)])?
+        let req_400_po = ro_s.session.pager.requests - rs1
+        assert s_po == "3\n4\n5\n6\n7\n"
+
+        let rs2 = ro_s.session.pager.requests
+        let (s_uf, _) = isp_query_tsv(mut ro_s, "SELECT f, m FROM a ORDER BY f DESC, m DESC LIMIT 5")?
+        let req_400_uf = ro_s.session.pager.requests - rs2
+        assert s_uf == "1\t399\n1\t398\n1\t397\n1\t396\n1\t395\n"
+
+        let ro_l = Database.open("/isp_wr_4000.db")?
+        defer Database.close(move ro_l)
+        let rl0 = ro_l.session.pager.requests
+        let (l_eq, lp_eq) = isp_query_tsv(mut ro_l, "SELECT m FROM a WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let req_4000_eq = ro_l.session.pager.requests - rl0
+        assert l_eq == "3999\n3998\n3997\n3996\n3995\n" && lp_eq is .IndexEq
+
+        let rl1 = ro_l.session.pager.requests
+        let (l_po, lp_po) = isp_params_tsv(mut ro_l, "SELECT m FROM a WHERE f = ? ORDER BY m ASC LIMIT 5 OFFSET 3", [.Int(1)])?
+        let req_4000_po = ro_l.session.pager.requests - rl1
+        assert l_po == "3\n4\n5\n6\n7\n" && lp_po is .IndexEq
+
+        let rl2 = ro_l.session.pager.requests
+        let (l_uf, lp_uf) = isp_query_tsv(mut ro_l, "SELECT f, m FROM a ORDER BY f DESC, m DESC LIMIT 5")?
+        let req_4000_uf = ro_l.session.pager.requests - rl2
+        assert l_uf == "1\t3999\n1\t3998\n1\t3997\n1\t3996\n1\t3995\n" && lp_uf is .PrimaryIndex
+
+        let rl3 = ro_l.session.pager.requests
+        let (l_sec, lp_sec) = isp_query_tsv(mut ro_l, "SELECT m, extra FROM a WHERE f = 1 ORDER BY extra DESC LIMIT 4 OFFSET 1")?
+        let req_4000_sec = ro_l.session.pager.requests - rl3
+        assert l_sec == "1\t3999\n2\t3998\n3\t3997\n4\t3996\n" && lp_sec is .IndexEq
+
+        let ro_ref = Database.open("/isp_wr_4000.db")?
+        defer Database.close(move ro_ref)
+        let rref0 = ro_ref.session.pager.requests
+        let (ref_eq, _) = isp_query_tsv(mut ro_ref, "SELECT m FROM a NOT INDEXED WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let scan_4000_reqs = ro_ref.session.pager.requests - rref0
+        assert ref_eq == l_eq
+
+        // 10x table growth adds at most O(log 10) B-tree depth requests, and reads < 1/10th of NOT INDEXED pages.
+        assert req_4000_eq <= req_400_eq + 8 && req_4000_eq * 10 < scan_4000_reqs
+        assert req_4000_po <= req_400_po + 8 && req_4000_po * 10 < scan_4000_reqs
+        assert req_4000_uf <= req_400_uf + 8 && req_4000_uf * 10 < scan_4000_reqs
+        assert req_4000_sec * 8 < scan_4000_reqs
+
+        // 3. Trimmed WITHOUT ROWID secondary-index scans reject duplicate PK locators
+        //    (including collation-equivalent keys) and stale keys at the LIMIT cap.
+        {
+            let w = Database.open_writer("/isp_wr_dup.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INT PRIMARY KEY, a INT, b INT) WITHOUT ROWID; CREATE INDEX ixd ON td(a, b); INSERT INTO td VALUES (1, 1, 10), (2, 1, 20);")?
+        }
+        let wr_dup_root = isp_index_root("/isp_wr_dup.db", "ixd")?
+        let wr_dup_img = std.sys.Fs.read("/isp_wr_dup.db")?
+        let wr_dup_rows: Vec<WriteRow> = [
+            WriteRow { id: 0, vals: [.Int(1), .Int(10), .Int(1)] },
+            WriteRow { id: 0, vals: [.Int(1), .Int(20), .Int(1)] },
+        ]
+        pack_tree(mut wr_dup_img, 512, wr_dup_root, .Index, wr_dup_rows, [], [0, 1, 2])?
+        std.sys.Fs.write("/isp_wr_dup.db", wr_dup_img)?
+        {
+            let ro = Database.open("/isp_wr_dup.db")?
+            defer Database.close(move ro)
+            assert isp_query_tsv(mut ro, "SELECT id FROM td NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 2")?.0 == "2\n1\n"
+            assert isp_query_tsv(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 1")?.0 == "1\n"
+            assert probe_budget(ro.session.pager) == INDEX_PROBE_CAP && INDEX_PROBE_CAP == 256
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b ASC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 1 OFFSET 1")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b ASC LIMIT 1 OFFSET 1")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 257")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 257")
+        }
+
+        // Collation-equivalent duplicate PKs ('abc' vs 'ABC' under NOCASE) resolve to the same cell.
+        {
+            let w = Database.open_writer("/isp_wr_dup_nc.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE tn(id TEXT COLLATE NOCASE PRIMARY KEY, a INT, b INT) WITHOUT ROWID; CREATE INDEX ixn ON tn(a, b); INSERT INTO tn VALUES ('abc', 1, 10), ('xyz', 1, 20);")?
+        }
+        let nc_root = isp_index_root("/isp_wr_dup_nc.db", "ixn")?
+        let nc_img = std.sys.Fs.read("/isp_wr_dup_nc.db")?
+        let nc_rows: Vec<WriteRow> = [
+            WriteRow { id: 0, vals: [.Int(1), .Int(10), .Text(std.bytes.of_str("abc"))] },
+            WriteRow { id: 0, vals: [.Int(1), .Int(20), .Text(std.bytes.of_str("ABC"))] },
+        ]
+        pack_tree(mut nc_img, 512, nc_root, .Index, nc_rows, [], [0, 1, 2])?
+        std.sys.Fs.write("/isp_wr_dup_nc.db", nc_img)?
+        {
+            let ro = Database.open("/isp_wr_dup_nc.db")?
+            defer Database.close(move ro)
+            assert isp_query_tsv(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b DESC LIMIT 1")?.0 == "abc\n"
+            assert isp_is_corrupt(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b DESC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM tn WHERE a = 1 ORDER BY b ASC LIMIT 2")
+        }
+
+        // Stale secondary-index entry truncated at LIMIT cap fails Corrupt (DESC and ASC).
+        {
+            let w = Database.open_writer("/isp_wr_stale.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE ts(id INT PRIMARY KEY, a TEXT, b INT) WITHOUT ROWID; CREATE INDEX ixs ON ts(a, b); INSERT INTO ts VALUES (1, 'k002', 100), (2, 'k001', 90), (3, 'k002', 80);")?
+        }
+        let st_root = isp_index_root("/isp_wr_stale.db", "ixs")?
+        let st_img = std.sys.Fs.read("/isp_wr_stale.db")?
+        let st_rows: Vec<WriteRow> = [
+            WriteRow { id: 0, vals: [.Text(std.bytes.of_str("k001")), .Int(80), .Int(3)] },
+            WriteRow { id: 0, vals: [.Text(std.bytes.of_str("k001")), .Int(90), .Int(2)] },
+            WriteRow { id: 0, vals: [.Text(std.bytes.of_str("k001")), .Int(100), .Int(1)] },
+        ]
+        pack_tree(mut st_img, 512, st_root, .Index, st_rows, [], [0, 1, 2])?
+        std.sys.Fs.write("/isp_wr_stale.db", st_img)?
+        {
+            let ro = Database.open("/isp_wr_stale.db")?
+            defer Database.close(move ro)
+            assert isp_query_tsv(mut ro, "SELECT id FROM ts INDEXED BY ixs WHERE a = 'k001' ORDER BY b DESC")?.0 == "2\n"
+            assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b ASC LIMIT 2")
+        }
+
+        // Over-probe_budget DESC scan preserves reverse traversal (wide losing rows vs empty winners),
+        // and LIMIT > MAX_INDEX_IDS (1048577) matches NOT INDEXED on IndexEq.
+        {
+            let w = Database.open_writer("/isp_wr_over_budget.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=4096; CREATE TABLE tw(id INT PRIMARY KEY, a INT, b INT, pad TEXT) WITHOUT ROWID; CREATE INDEX ixw ON tw(a, b); BEGIN;")?
+            let wide: Vec<u8> = Vec.filled(8192, 0x77u8)
+            for i in 1i64..41i64 {
+                ix_exec_param(mut w, "INSERT INTO tw VALUES(?1, 1, ?1, ?2)", [.Int(i), .Text(wide.clone())])?
+            }
+            for i in 101i64..401i64 {
+                ix_exec_param(mut w, "INSERT INTO tw VALUES(?1, 1, ?1, '')", [.Int(i)])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+        {
+            let ro_desc = Database.open("/isp_wr_over_budget.db")?
+            defer Database.close(move ro_desc)
+            assert probe_budget(ro_desc.session.pager) == INDEX_PROBE_CAP
+            let rd0 = ro_desc.session.pager.requests
+            let (got_desc, plan_desc) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+            let req_desc = ro_desc.session.pager.requests - rd0
+            let (want_desc, _) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 300")?
+            assert got_desc == want_desc && plan_desc is .IndexEq
+
+            assert MAX_INDEX_IDS == 1_048_576
+            let (got_big, plan_big) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b DESC LIMIT 1048577")?
+            let (want_big, _) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 1048577")?
+            assert got_big == want_big && plan_big is .IndexEq
+
+            let ro_ref = Database.open("/isp_wr_over_budget.db")?
+            defer Database.close(move ro_ref)
+            let rr0 = ro_ref.session.pager.requests
+            let _ = isp_query_tsv(mut ro_ref, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b ASC LIMIT 300")?
+            let req_asc = ro_ref.session.pager.requests - rr0
+            assert req_desc + 40 < req_asc
+        }
+    }
+}
+
+priv fn isp_stmt_tsv(mut db: Database, mut st: Statement, params: [OwnedVal]) -> (str, u64, bool) needs { std.sys.Fs } fails { Error } {
+    st.reset(mut db)?
+    st.clear_bindings()?
+    for i in 0..params.len { st.bind((i + 1).to_u32(), params[i].clone())? }
+    let text = std.bytes.Bytes.new()
+    let req0 = db.session.pager.requests
+    let first_rowids = false
+    let first = true
+    while st.step(mut db)? == .Row {
+        if first {
+            first_rowids = st.reading.len() == 1 &&
+                st.reading[0].cursor.resume is .Rowids &&
+                st.reading[0].cursor.rows.len() == 0
+            first = false
+        }
+        for c in 0..st.column_count() {
+            if c > 0 { text.push_byte('\t') }
+            fs_cell(st.column(c)?, mut text)
+        }
+        text.push_byte('\n')
+    }
+    let spent = db.session.pager.requests - req0
+    (text.to_str() ?? "<bad>", spent, first_rowids)
+}
+
+priv fn isp_seed_invoice_lines(path: str, n: i64, idx_sql: str) needs { std.sys.Fs } fails { Error } {
+    let w = Database.open_writer(path, "")?
+    defer Database.close(move w)
+    let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE invoice_lines (id INTEGER PRIMARY KEY, invoice_id INTEGER NOT NULL, val INTEGER NOT NULL, pad TEXT NOT NULL); $idx_sql BEGIN;")?
+    // Interleave rowids across the table (`i + k * n`) and assign `val` in reverse of `id`
+    // so secondary-index order on `(invoice_id, val)` opposes `ORDER BY id`.
+    let pad = "0123456789abcdef0123456789abcdef"
+    let st = w.prepare("INSERT INTO invoice_lines VALUES (?1, ?2, ?3, ?4)")?
+    let ins = try {
+        for i in 1i64..=n {
+            for k in 0i64..4i64 {
+                st.bind(1, .Int(i + k * n))?
+                st.bind(2, .Int(i))?
+                st.bind(3, .Int((3 - k) * 50))?
+                st.bind(4, .Text(std.bytes.of_str(pad)))?
+                let _ = st.step(mut w)?
+                st.reset(mut w)?
+            }
+        }
+    }
+    checked_finish(move st, mut w)?
+    if ins is .Err(e) { fail e }
+    let _ = w.exec("COMMIT")?
+}
+
+priv fn isp_check_prep_vs_qp(mut db: Database, sql: str, ref_sql: str, params: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let (want_ref, _) = isp_params_tsv(mut db, ref_sql, params)?
+    let (want_qp, _) = isp_params_tsv(mut db, sql, params)?
+    let got_prep = fs_prepared(mut db, sql, params)?
+    assert want_qp == want_ref && got_prep == want_ref
+}
+
+test "prepared secondary-index WHERE col = ? ORDER BY id: O(log N) page requests and probe_budget fallback (#1282)" {
+    provide { std.sys.MemFs } {
+        // 1. 10x table scaling across single-col, composite (invoice_id, id),
+        //    reverse-ordered composite (invoice_id, val), and DESC indexes.
+        let idx_specs = [
+            ("single", "CREATE INDEX idx_inv ON invoice_lines(invoice_id);"),
+            ("comp_id", "CREATE INDEX idx_inv_id ON invoice_lines(invoice_id, id);"),
+            ("comp_val", "CREATE INDEX idx_inv_val ON invoice_lines(invoice_id, val);"),
+            ("desc", "CREATE INDEX idx_inv_desc ON invoice_lines(invoice_id DESC);"),
+        ]
+        for spec in idx_specs {
+            let tag = spec.0
+            let idx_sql = spec.1
+            let p_small = "/isp1282_${tag}_s.db"
+            let p_large = "/isp1282_${tag}_l.db"
+            isp_seed_invoice_lines(p_small, 150, idx_sql)?
+            isp_seed_invoice_lines(p_large, 1500, idx_sql)?
+
+            let ro_s = Database.open(p_small)?
+            defer Database.close(move ro_s)
+            let ro_l = Database.open(p_large)?
+            defer Database.close(move ro_l)
+
+            let sql_asc = "SELECT id, val FROM invoice_lines WHERE invoice_id = ? ORDER BY id"
+            let sql_desc = "SELECT id, val FROM invoice_lines WHERE invoice_id = ? ORDER BY id DESC"
+            let sql_lim = "SELECT id, val FROM invoice_lines WHERE invoice_id = ? ORDER BY id LIMIT 2 OFFSET 1"
+            let sql_lit = "SELECT id, val FROM invoice_lines WHERE invoice_id = 777 ORDER BY id"
+            let sql_rng = "SELECT id, val FROM invoice_lines WHERE invoice_id BETWEEN ?1 AND ?2 ORDER BY id DESC"
+
+            let st_s = ro_s.prepare(sql_asc)?
+            let (_, req_s, s_rowids) = try { isp_stmt_tsv(mut ro_s, mut st_s, [.Int(77)])? } catch { e => { test_close_statement(move st_s, mut ro_s); fail e } }
+            checked_finish(move st_s, mut ro_s)?
+            assert s_rowids
+
+            let st_l = ro_l.prepare(sql_asc)?
+            let (got_l, req_l, l_rowids) = try { isp_stmt_tsv(mut ro_l, mut st_l, [.Int(777)])? } catch { e => { test_close_statement(move st_l, mut ro_l); fail e } }
+            checked_finish(move st_l, mut ro_l)?
+            let (qp_l, qp_plan) = isp_params_tsv(mut ro_l, sql_asc, [.Int(777)])?
+            let r0 = ro_l.session.pager.requests
+            let (ref_l, _) = isp_params_tsv(mut ro_l, "SELECT id, val FROM invoice_lines NOT INDEXED WHERE invoice_id = ? ORDER BY id", [.Int(777)])?
+            let scan_l = ro_l.session.pager.requests - r0
+            assert l_rowids && qp_plan is .IndexEq && got_l == qp_l && got_l == ref_l
+            assert got_l == "777\t150\n2277\t100\n3777\t50\n5277\t0\n"
+            assert req_l <= req_s + 20 && req_l * 10 < scan_l
+
+            // DESC, LIMIT/OFFSET, literal prepared, and selective range all use the index and match query_params.
+            let st_d = ro_l.prepare(sql_desc)?
+            let (got_d, req_d, d_rowids) = try { isp_stmt_tsv(mut ro_l, mut st_d, [.Int(777)])? } catch { e => { test_close_statement(move st_d, mut ro_l); fail e } }
+            checked_finish(move st_d, mut ro_l)?
+            let (qp_d, qp_dp) = isp_params_tsv(mut ro_l, sql_desc, [.Int(777)])?
+            assert d_rowids && qp_dp is .IndexEq && got_d == qp_d && req_d * 10 < scan_l
+            assert got_d == "5277\t0\n3777\t50\n2277\t100\n777\t150\n"
+
+            let st_lm = ro_l.prepare(sql_lim)?
+            let (got_lm, req_lm, _) = try { isp_stmt_tsv(mut ro_l, mut st_lm, [.Int(777)])? } catch { e => { test_close_statement(move st_lm, mut ro_l); fail e } }
+            checked_finish(move st_lm, mut ro_l)?
+            assert got_lm == "2277\t100\n3777\t50\n" && req_lm * 10 < scan_l
+
+            let st_lit = ro_l.prepare(sql_lit)?
+            let (got_lit, req_lit, lit_rowids) = try { isp_stmt_tsv(mut ro_l, mut st_lit, [])? } catch { e => { test_close_statement(move st_lit, mut ro_l); fail e } }
+            checked_finish(move st_lit, mut ro_l)?
+            assert lit_rowids && got_lit == got_l && req_lit * 10 < scan_l
+
+            let st_rg = ro_l.prepare(sql_rng)?
+            let (got_rg, req_rg, _) = try { isp_stmt_tsv(mut ro_l, mut st_rg, [.Int(777), .Int(778)])? } catch { e => { test_close_statement(move st_rg, mut ro_l); fail e } }
+            checked_finish(move st_rg, mut ro_l)?
+            let (qp_rg, qp_rp) = isp_params_tsv(mut ro_l, sql_rng, [.Int(777), .Int(778)])?
+            assert qp_rp is .IndexRange && got_rg == qp_rg && req_rg * 8 < scan_l
+        }
+
+        // 2. Unforced probe hitting `probe_budget` (INDEX_PROBE_CAP = 256 on a small page-count DB)
+        //    falls back to a lazy `.Ordered` table pull without materializing rows or breaking LIMIT/OFFSET.
+        {
+            let w = Database.open_writer("/isp1282_fb.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size = 4096; CREATE TABLE big(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL); CREATE INDEX big_k ON big(k); BEGIN;")?
+            let ins = w.prepare("INSERT INTO big VALUES (?1, ?2, ?3)")?
+            let r = try {
+                for i in 1i64..=400i64 {
+                    ins.bind(1, .Int(i))?
+                    ins.bind(2, .Int(1))?
+                    ins.bind(3, .Int(i * 10))?
+                    let _ = ins.step(mut w)?
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if r is .Err(e) { fail e }
+            let _ = w.exec("COMMIT")?
+        }
+        {
+            let ro = Database.open("/isp1282_fb.db")?
+            defer Database.close(move ro)
+            assert page_count(ro.session.pager) < INDEX_PROBE_CAP
+            let st = ro.prepare("SELECT id, v FROM big WHERE k = ? ORDER BY id LIMIT 3 OFFSET 2")?
+            let run = try {
+                st.bind(1, .Int(1))?
+                assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 3 && test_integer(st, 1)? == 30
+                assert st.reading.len() == 1 && st.reading[0].cursor.resume is .Ordered && st.reading[0].cursor.rows.len() == 0
+                assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 4
+                assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 5
+                assert st.step(mut ro)? == .Done
+            }
+            checked_finish(move st, mut ro)?
+            if run is .Err(e) { fail e }
+
+            isp_check_prep_vs_qp(
+                mut ro,
+                "SELECT id, v FROM big WHERE k = ? ORDER BY id DESC LIMIT 3 OFFSET 2",
+                "SELECT id, v FROM big NOT INDEXED WHERE k = ? ORDER BY id DESC LIMIT 3 OFFSET 2",
+                [.Int(1)],
+            )?
+            isp_check_prep_vs_qp(
+                mut ro,
+                "SELECT id, v FROM big WHERE k = ? ORDER BY id",
+                "SELECT id, v FROM big NOT INDEXED WHERE k = ? ORDER BY id",
+                [.Int(1)],
+            )?
+        }
+    }
+}
+
+test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, residuals, rebinding, and corrupt index (#1282)" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/isp1282_edge.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE t(
+                    id INTEGER PRIMARY KEY,
+                    k INT,
+                    b INT,
+                    s TEXT COLLATE NOCASE,
+                    rt TEXT COLLATE RTRIM,
+                    sb TEXT COLLATE BINARY,
+                    r REAL,
+                    v INT
+                );
+                CREATE INDEX ix_kb ON t(k, b);
+                CREATE INDEX ix_kid_d ON t(k, id DESC);
+                CREATE INDEX ix_s ON t(s COLLATE NOCASE);
+                CREATE INDEX ix_rt ON t(rt COLLATE RTRIM);
+                CREATE INDEX ix_sb ON t(sb);
+                CREATE INDEX ix_r ON t(r);
+                CREATE INDEX ix_part ON t(v) WHERE b > 100;
+                INSERT INTO t VALUES
+                    (1,  2, 30, 'abc',  'a',     'Foo', 0.0,  10),
+                    (2,  2, 10, 'ABC',  'a  ',   'foo', -0.0, 20),
+                    (3,  2, 20, 'Abc',  'a ',    'FOO', 5.0,  30),
+                    (4,  NULL, 5, NULL, NULL,    NULL,  NULL, 10),
+                    (5,  2, 200, 'abc', 'b',     'Foo', 5.0,  10),
+                    (6,  9, 40, 'xyz',  'b   ',  'bar', 9007199254740992.0, 10);
+            """)?
+
+            // Ordering variants, NULL/NaN, affinity, collations, residuals, LIMIT/OFFSET.
+            let cases: Vec<(str, str, Vec<OwnedVal>)> = [
+                ("SELECT id FROM t WHERE k = ? ORDER BY id ASC", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id ASC", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id DESC", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id DESC", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY rowid DESC", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY rowid DESC", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id NULLS FIRST", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id NULLS FIRST", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id NULLS LAST", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id NULLS LAST", [.Int(2)]),
+                ("SELECT id AS rid FROM t WHERE k = ? ORDER BY rid", "SELECT id AS rid FROM t NOT INDEXED WHERE k = ? ORDER BY rid", [.Int(2)]),
+                ("SELECT id FROM t WHERE ? = k ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE ? = k ORDER BY id", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id", [.Null]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id", [.Real(std.f64.NAN)]),
+                ("SELECT id FROM t WHERE k IS NULL ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k IS NULL ORDER BY id", []),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id", [.Text(own_bytes(b"2"))]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id", [.Real(2.0)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id", [.Blob(own_bytes(b"2"))]),
+                ("SELECT id FROM t WHERE k = ?1 AND k = ?2 ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ?1 AND k = ?2 ORDER BY id", [.Int(2), .Int(9)]),
+                ("SELECT id FROM t WHERE k = ?1 AND b >= ?2 ORDER BY id DESC", "SELECT id FROM t NOT INDEXED WHERE k = ?1 AND b >= ?2 ORDER BY id DESC", [.Int(2), .Int(20)]),
+                ("SELECT id FROM t WHERE k = ?1 AND id >= 2 AND id <= 5 ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ?1 AND id >= 2 AND id <= 5 ORDER BY id", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ?1 AND id = ?2 ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ?1 AND id = ?2 ORDER BY id", [.Int(2), .Int(3)]),
+                ("SELECT id FROM t WHERE k = ?1 AND id > 10 AND id < 5 ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE k = ?1 AND id > 10 AND id < 5 ORDER BY id", [.Int(2)]),
+                ("SELECT id FROM t INDEXED BY ix_kid_d WHERE k = ? ORDER BY id ASC", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id ASC", [.Int(2)]),
+                ("SELECT id FROM t INDEXED BY ix_kb WHERE k = ? ORDER BY id ASC", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id ASC", [.Int(2)]),
+                ("SELECT id FROM t WHERE s = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE s = ? ORDER BY id", [.Text(own_bytes(b"aBc"))]),
+                ("SELECT id FROM t WHERE s = ? ORDER BY id DESC", "SELECT id FROM t NOT INDEXED WHERE s = ? ORDER BY id DESC", [.Text(own_bytes(b"aBc"))]),
+                ("SELECT id FROM t WHERE s = ? COLLATE BINARY ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE s = ? COLLATE BINARY ORDER BY id", [.Text(own_bytes(b"abc"))]),
+                ("SELECT id FROM t WHERE rt = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE rt = ? ORDER BY id", [.Text(own_bytes(b"a    "))]),
+                ("SELECT id FROM t WHERE sb = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE sb = ? ORDER BY id", [.Text(own_bytes(b"Foo"))]),
+                ("SELECT id FROM t WHERE sb = ? COLLATE NOCASE ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE sb = ? COLLATE NOCASE ORDER BY id", [.Text(own_bytes(b"foo"))]),
+                ("SELECT id FROM t WHERE r = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE r = ? ORDER BY id", [.Real(-0.0)]),
+                ("SELECT id FROM t WHERE r = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE r = ? ORDER BY id", [.Int(5)]),
+                ("SELECT id FROM t WHERE r = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE r = ? ORDER BY id", [.Int(9007199254740993)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id LIMIT 0", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id LIMIT 0", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id LIMIT 2 OFFSET 1", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id LIMIT 2 OFFSET 1", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id LIMIT 2 OFFSET 99", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id LIMIT 2 OFFSET 99", [.Int(2)]),
+                ("SELECT id FROM t WHERE k = ? ORDER BY id LIMIT -1", "SELECT id FROM t NOT INDEXED WHERE k = ? ORDER BY id LIMIT -1", [.Int(2)]),
+                // Partial index must not suppress unindexed rows on unforced query.
+                ("SELECT id FROM t WHERE v = ? ORDER BY id", "SELECT id FROM t NOT INDEXED WHERE v = ? ORDER BY id", [.Int(10)]),
+            ]
+            for i in 0..cases.len() {
+                isp_check_prep_vs_qp(mut db, cases[i].0, cases[i].1, cases[i].2.view_of())?
+            }
+
+            // Rebinding parameterized LIMIT/OFFSET and partial-step reset on one statement.
+            let st_lim = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id LIMIT ?2 OFFSET ?3")?
+            let lr = try {
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(2), .Int(1)])?.0 == "2\n3\n"
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(0), .Int(0)])?.0 == ""
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(1), .Int(2)])?.0 == "3\n"
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(-1), .Int(0)])?.0 == "1\n2\n3\n5\n"
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Null, .Int(2), .Int(0)])?.0 == ""
+                // Partial step, reset, then rebind to a different key.
+                st_lim.reset(mut db)?
+                st_lim.bind(1, .Int(2))?
+                st_lim.bind(2, .Int(4))?
+                st_lim.bind(3, .Int(0))?
+                assert st_lim.step(mut db)? == .Row && test_integer(st_lim, 0)? == 1
+                assert isp_stmt_tsv(mut db, mut st_lim, [.Int(9), .Int(4), .Int(0)])?.0 == "6\n"
+                // clear_bindings turns parameter 1 into NULL.
+                st_lim.reset(mut db)?
+                st_lim.clear_bindings()?
+                st_lim.bind(2, .Int(4))?
+                st_lim.bind(3, .Int(0))?
+                assert st_lim.step(mut db)? == .Done
+            }
+            checked_finish(move st_lim, mut db)?
+            if lr is .Err(e) { fail e }
+
+            // Rebind across value classes, DROP INDEX, CREATE INDEX, and fast_paths toggle.
+            let st_rb = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id")?
+            let rr = try {
+                ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
+                ix_check_param_reuse(mut db, mut st_rb, .Int(999), "")?
+                ix_check_param_reuse(mut db, mut st_rb, .Null, "")?
+                ix_check_param_reuse(mut db, mut st_rb, .Real(std.f64.NAN), "")?
+                ix_check_param_reuse(mut db, mut st_rb, .Int(9), "6\n")?
+                st_rb.reset(mut db)?
+                let _ = db.exec("DROP INDEX ix_kb; DROP INDEX ix_kid_d;")?
+                ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
+                st_rb.reset(mut db)?
+                let _ = db.exec("CREATE INDEX ix_k_new ON t(k);")?
+                let (after_idx, _, rowids_again) = isp_stmt_tsv(mut db, mut st_rb, [.Int(2)])?
+                assert after_idx == "1\n2\n3\n5\n" && rowids_again
+                st_rb.reset(mut db)?
+                let _ = db.exec("PRAGMA bsqlite_fast_paths = 0")?
+                ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
+                st_rb.reset(mut db)?
+                let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
+                ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
+            }
+            checked_finish(move st_rb, mut db)?
+            if rr is .Err(e) { fail e }
+
+            // Interleaved concurrent prepared statements on the same connection stay isolated.
+            let sa = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id")?
+            let sb = match (try db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id DESC")) {
+                .Ok(s) => move s,
+                .Err(e) => { test_close_statement(move sa, mut db); fail e }
+            }
+            let cr = try {
+                sa.bind(1, .Int(2))?
+                sb.bind(1, .Int(2))?
+                assert sa.step(mut db)? == .Row && test_integer(sa, 0)? == 1
+                assert sb.step(mut db)? == .Row && test_integer(sb, 0)? == 5
+                assert sa.step(mut db)? == .Row && test_integer(sa, 0)? == 2
+                assert sb.step(mut db)? == .Row && test_integer(sb, 0)? == 3
+                assert sa.step(mut db)? == .Row && test_integer(sa, 0)? == 3
+                assert sb.step(mut db)? == .Row && test_integer(sb, 0)? == 2
+                assert sa.step(mut db)? == .Row && test_integer(sa, 0)? == 5
+                assert sb.step(mut db)? == .Row && test_integer(sb, 0)? == 1
+                assert sa.step(mut db)? == .Done && sb.step(mut db)? == .Done
+            }
+            let fa = try checked_finish(move sa, mut db)
+            let fb = try checked_finish(move sb, mut db)
+            if cr is .Err(e) { fail e }
+            if fa is .Err(e) { fail e }
+            if fb is .Err(e) { fail e }
+        }
+
+        // Corrupt out-of-order rowids in a secondary index: prepared matches query_params (sorted).
+        {
+            let w = Database.open_writer("/isp1282_ooo.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE tov(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_tov ON tov(k); INSERT INTO tov VALUES (1, 7), (2, 7), (3, 7);")?
+        }
+        let ooo_root = isp_index_root("/isp1282_ooo.db", "ix_tov")?
+        let ooo_img = std.sys.Fs.read("/isp1282_ooo.db")?
+        let ooo_rows: Vec<WriteRow> = [
+            WriteRow { id: 3, vals: [.Int(7)] },
+            WriteRow { id: 1, vals: [.Int(7)] },
+            WriteRow { id: 2, vals: [.Int(7)] },
+        ]
+        pack_tree(mut ooo_img, 512, ooo_root, .Index, ooo_rows, [], [0, -2])?
+        std.sys.Fs.write("/isp1282_ooo.db", ooo_img)?
+        {
+            let ro = Database.open("/isp1282_ooo.db")?
+            defer Database.close(move ro)
+            let (qp_asc, _) = isp_params_tsv(mut ro, "SELECT id FROM tov WHERE k = ? ORDER BY id", [.Int(7)])?
+            assert fs_prepared(mut ro, "SELECT id FROM tov WHERE k = ? ORDER BY id", [.Int(7)])? == qp_asc && qp_asc == "1\n2\n3\n"
+            let (qp_desc, _) = isp_params_tsv(mut ro, "SELECT id FROM tov WHERE k = ? ORDER BY id DESC", [.Int(7)])?
+            assert fs_prepared(mut ro, "SELECT id FROM tov WHERE k = ? ORDER BY id DESC", [.Int(7)])? == qp_desc && qp_desc == "3\n2\n1\n"
+        }
+
+        // Stale index entry is filtered out identically to query_params.
+        {
+            let w = Database.open_writer("/isp1282_stale.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE ts(id INTEGER PRIMARY KEY, a TEXT, b INT); CREATE INDEX ixs ON ts(a); INSERT INTO ts VALUES (1, 'k001', 100), (2, 'k001', 90);")?
+        }
+        let ts_root = jp_table_root("/isp1282_stale.db", "ts")?
+        let ts_img = std.sys.Fs.read("/isp1282_stale.db")?
+        let ts_leaves: Vec<u32> = []
+        jp_collect_table_leaves(ts_img.view_of(), ts_root, mut ts_leaves)?
+        assert jp_patch_in_pages(mut ts_img, ts_leaves.view_of(), [0x6bu8, 0x30u8, 0x30u8, 0x31u8, 100u8], 3, 0x32u8) == 1
+        std.sys.Fs.write("/isp1282_stale.db", ts_img)?
+        {
+            let ro = Database.open("/isp1282_stale.db")?
+            defer Database.close(move ro)
+            let (want, _) = isp_params_tsv(mut ro, "SELECT id FROM ts WHERE a = ? ORDER BY id", [.Text(own_bytes(b"k001"))])?
+            let got = fs_prepared(mut ro, "SELECT id FROM ts WHERE a = ? ORDER BY id", [.Text(own_bytes(b"k001"))])?
+            assert got == want && want == "2\n"
+        }
+
+        // Small (< 256) corrupt duplicate rowids fail Corrupt on every sorted probe
+        // (unforced, forced INDEXED BY, ASC/DESC, LIMIT, prepared, and query_params).
+        for case_i in [0u64, 1u64] {
+            let path = if case_i == 0 { "/isp1282_dup2.db" } else { "/isp1282_dup4.db" }
+            {
+                let w = Database.open_writer(path, "")?
+                defer Database.close(move w)
+                let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE td(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_td ON td(k); INSERT INTO td VALUES (1, 7), (2, 7), (3, 7);")?
+            }
+            let droot = isp_index_root(path, "ix_td")?
+            let dimg = std.sys.Fs.read(path)?
+            let drows: Vec<WriteRow> = if case_i == 0 {
+                [WriteRow { id: 1, vals: [.Int(7)] }, WriteRow { id: 1, vals: [.Int(7)] }]
+            } else {
+                [
+                    WriteRow { id: 1, vals: [.Int(7)] },
+                    WriteRow { id: 2, vals: [.Int(7)] },
+                    WriteRow { id: 3, vals: [.Int(7)] },
+                    WriteRow { id: 2, vals: [.Int(7)] },
+                ]
+            }
+            pack_tree(mut dimg, 512, droot, .Index, drows, [], [0, -2])?
+            std.sys.Fs.write(path, dimg)?
+            let ro = Database.open(path)?
+            defer Database.close(move ro)
+            for sql in [
+                "SELECT id FROM td WHERE k = ? ORDER BY id",
+                "SELECT id FROM td WHERE k = ? ORDER BY id DESC",
+                "SELECT id FROM td WHERE k = ? ORDER BY id LIMIT 1",
+                "SELECT id FROM td INDEXED BY ix_td WHERE k = ? ORDER BY id",
+                "SELECT id FROM td INDEXED BY ix_td WHERE k = ? ORDER BY id DESC",
+            ] {
+                assert try { let _ = fs_prepared(mut ro, sql, [.Int(7)])?; false } catch { e => e is .Corrupt }
+                assert try { let _ = ro.query_params(sql, [.Int(7)])?; false } catch { e => e is .Corrupt }
+            }
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE k = 7 ORDER BY id")
+            assert isp_step_is_corrupt(mut ro, "SELECT id FROM td WHERE k = 7 ORDER BY id")
+        }
+
+        // Dangling rowid on an unmodified snapshot fails Corrupt when reached, not silently skipped.
+        {
+            let w = Database.open_writer("/isp1282_dang.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE dg(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_dg ON dg(k); INSERT INTO dg VALUES (1, 7), (2, 7);")?
+        }
+        let g_root = isp_index_root("/isp1282_dang.db", "ix_dg")?
+        let g_img = std.sys.Fs.read("/isp1282_dang.db")?
+        let g_rows: Vec<WriteRow> = [
+            WriteRow { id: 99, vals: [.Int(7)] },
+            WriteRow { id: 1, vals: [.Int(7)] },
+        ]
+        pack_tree(mut g_img, 512, g_root, .Index, g_rows, [], [0, -2])?
+        std.sys.Fs.write("/isp1282_dang.db", g_img)?
+        {
+            let ro = Database.open("/isp1282_dang.db")?
+            defer Database.close(move ro)
+            let st = ro.prepare("SELECT id FROM dg WHERE k = ? ORDER BY id")?
+            let dr = try {
+                st.bind(1, .Int(7))?
+                assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 1
+                assert try { let _ = st.step(mut ro)?; false } catch { e => e is .Corrupt }
+            }
+            assert (try checked_finish(move st, mut ro)) is .Err(.Corrupt)
+            if dr is .Err(e) { fail e }
+            assert fs_prepared(mut ro, "SELECT id FROM dg WHERE k = ? ORDER BY id LIMIT 1", [.Int(7)])? == "1\n"
+        }
+    }
+}
+
+test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evaluates lazily (#1282)" {
+    provide { std.sys.MemFs } {
+        // 1. 36 rows * 4 MiB = 144 MiB > MAX_RETAINED (128 MiB), below INDEX_PROBE_CAP (256).
+        //    Prepared streaming reads every row one at a time via `.Rowids` while query_params hits ResourceLimit.
+        {
+            let w = Database.open_writer("/isp1282_stream.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE s(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL); CREATE INDEX ix_s ON s(k); BEGIN;")?
+            let ins = w.prepare("INSERT INTO s VALUES (?1, ?2, ?3, ?4)")?
+            let pad = "0123456789abcdef0123456789abcdef"
+            let r = try {
+                for i in 1i64..=36i64 {
+                    ins.bind(1, .Int(i))?
+                    ins.bind(2, .Int(1))?
+                    ins.bind(3, .Int(i * 10))?
+                    ins.bind(4, .Text(std.bytes.of_str(pad)))?
+                    let _ = ins.step(mut w)?
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if r is .Err(e) { fail e }
+            let _ = w.exec("COMMIT")?
+        }
+        {
+            let ro = Database.open("/isp1282_stream.db")?
+            defer Database.close(move ro)
+            let big_sql = "SELECT id, zeroblob(4194304) FROM s WHERE k = ? ORDER BY id"
+            assert try { let _ = ro.query_params(big_sql, [.Int(1)])?; false } catch { e => e is .ResourceLimit }
+            let st = ro.prepare(big_sql)?
+            let sr = try {
+                st.bind(1, .Int(1))?
+                let seen = 0i64
+                while st.step(mut ro)? == .Row {
+                    seen += 1
+                    assert test_integer(st, 0)? == seen
+                    assert st.reading.len() == 1 && st.reading[0].cursor.resume is .Rowids && st.reading[0].cursor.rows.len() == 0
+                    assert match st.column(1)? { .Blob(b) => b.len() == 4_194_304u64, _ => false }
+                }
+                assert seen == 36
+            }
+            checked_finish(move st, mut ro)?
+            if sr is .Err(e) { fail e }
+            let st_f = ro.prepare("SELECT id, zeroblob(4194304) FROM s INDEXED BY ix_s WHERE k = ? ORDER BY id DESC LIMIT 2")?
+            let fr = try {
+                st_f.bind(1, .Int(1))?
+                assert st_f.step(mut ro)? == .Row && test_integer(st_f, 0)? == 36
+                assert st_f.step(mut ro)? == .Row && test_integer(st_f, 0)? == 35
+                assert st_f.step(mut ro)? == .Done
+            }
+            checked_finish(move st_f, mut ro)?
+            if fr is .Err(e) { fail e }
+        }
+
+        // 2. Lazy projection and lazy table-page fetch across distant leaves (no eager evaluation).
+        {
+            let w = Database.open_writer("/isp1282_lazy.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE lz(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL); CREATE INDEX ix_lz ON lz(k); BEGIN;")?
+            let ins = w.prepare("INSERT INTO lz VALUES (?1, ?2, ?3, ?4)")?
+            let pad = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+            let r = try {
+                for i in 1i64..=450i64 {
+                    let k: i64 = if i == 1 || i == 225 || i == 450 { 2 }
+                        else if i == 10 || i == 235 { 3 }
+                        else { 0 }
+                    let v: i64 = if i == 225 || i == 10 { std.i64.MIN } else { i * 5 }
+                    ins.bind(1, .Int(i))?
+                    ins.bind(2, .Int(k))?
+                    ins.bind(3, .Int(v))?
+                    ins.bind(4, .Text(std.bytes.of_str(pad)))?
+                    let _ = ins.step(mut w)?
+                    ins.reset(mut w)?
+                }
+            }
+            checked_finish(move ins, mut w)?
+            if r is .Err(e) { fail e }
+            let _ = w.exec("COMMIT")?
+        }
+        {
+            let ro = Database.open("/isp1282_lazy.db")?
+            defer Database.close(move ro)
+            let st_err = ro.prepare("SELECT id, abs(v) FROM lz WHERE k = ? ORDER BY id")?
+            let er = try {
+                st_err.bind(1, .Int(2))?
+                assert st_err.step(mut ro)? == .Row && test_integer(st_err, 0)? == 1 && test_integer(st_err, 1)? == 5
+                assert try { let _ = st_err.step(mut ro)?; false } catch { e => e is .IntegerOverflow }
+            }
+            assert (try checked_finish(move st_err, mut ro)) is .Err(.IntegerOverflow)
+            if er is .Err(e) { fail e }
+            assert fs_prepared(mut ro, "SELECT id, abs(v) FROM lz WHERE k = ? ORDER BY id LIMIT 1", [.Int(2)])? == "1\t5\n"
+            assert fs_prepared(mut ro, "SELECT id, abs(v) FROM lz WHERE k = ? ORDER BY id LIMIT 1 OFFSET 1", [.Int(3)])? == "235\t1175\n"
+
+            // Later rowids' table pages are fetched only when stepped to.
+            let st_pg = ro.prepare("SELECT id, pad FROM lz WHERE k = ? ORDER BY id")?
+            let pr = try {
+                st_pg.bind(1, .Int(2))?
+                assert st_pg.step(mut ro)? == .Row && test_integer(st_pg, 0)? == 1
+                let r1 = ro.session.pager.requests
+                assert st_pg.step(mut ro)? == .Row && test_integer(st_pg, 0)? == 225
+                let r2 = ro.session.pager.requests
+                assert st_pg.step(mut ro)? == .Row && test_integer(st_pg, 0)? == 450
+                let r3 = ro.session.pager.requests
+                assert st_pg.step(mut ro)? == .Done
+                assert r2 > r1 && r3 > r2
+            }
+            checked_finish(move st_pg, mut ro)?
+            if pr is .Err(e) { fail e }
+        }
+    }
+}
+
+test "prepared secondary-index ORDER BY id: DML, ROLLBACK, SAVEPOINT, WAL, and mid-step mutation reuse (#1282)" {
+    provide { std.sys.MemFs } {
+        for mode_i in [0u64, 1u64] {
+            let path = if mode_i == 0 { "/isp1282_dml_del.db" } else { "/isp1282_dml_wal.db" }
+            let jmode = if mode_i == 0 { "DELETE" } else { "WAL" }
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size = 512; PRAGMA journal_mode = $jmode; CREATE TABLE td(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL); CREATE INDEX ix_td_k ON td(k); INSERT INTO td VALUES (10, 1, 100), (20, 1, 200), (30, 2, 300);")?
+
+            let st_asc = db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id")?
+            let st_desc = match (try db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id DESC")) {
+                .Ok(s) => move s,
+                .Err(e) => { test_close_statement(move st_asc, mut db); fail e }
+            }
+            let run = try {
+                let (a0, _, r0) = isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?
+                let (d0, _, rd0) = isp_stmt_tsv(mut db, mut st_desc, [.Int(1)])?
+                assert r0 && rd0 && a0 == "10\t100\n20\t200\n" && d0 == "20\t200\n10\t100\n"
+
+                // Autocommit INSERT / UPDATE (value + indexed key move in/out) / DELETE; reuse with existing binding.
+                let _ = db.exec("INSERT INTO td VALUES (5, 1, 50), (25, 1, 250); UPDATE td SET v = 205 WHERE id = 20; UPDATE td SET k = 9 WHERE id = 10; UPDATE td SET k = 1 WHERE id = 30; DELETE FROM td WHERE id = 25;")?
+                st_asc.reset(mut db)?
+                let keep = std.bytes.Bytes.new()
+                while st_asc.step(mut db)? == .Row {
+                    fs_cell(st_asc.column(0)?, mut keep)
+                    keep.push_byte('\t')
+                    fs_cell(st_asc.column(1)?, mut keep)
+                    keep.push_byte('\n')
+                }
+                assert (keep.to_str() ?? "") == "5\t50\n20\t205\n30\t300\n"
+                assert isp_stmt_tsv(mut db, mut st_desc, [.Int(1)])?.0 == "30\t300\n20\t205\n5\t50\n"
+
+                // Explicit BEGIN / ROLLBACK.
+                let _ = db.exec("BEGIN; INSERT INTO td VALUES (1, 1, 11), (40, 1, 400); UPDATE td SET v = 999 WHERE id = 20; DELETE FROM td WHERE id = 5;")?
+                let (in_tx, _, r_tx) = isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?
+                assert r_tx && in_tx == "1\t11\n20\t999\n30\t300\n40\t400\n"
+                assert isp_stmt_tsv(mut db, mut st_desc, [.Int(1)])?.0 == "40\t400\n30\t300\n20\t999\n1\t11\n"
+                st_asc.reset(mut db)?
+                st_desc.reset(mut db)?
+                let _ = db.exec("ROLLBACK;")?
+                assert isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?.0 == "5\t50\n20\t205\n30\t300\n"
+                assert isp_stmt_tsv(mut db, mut st_desc, [.Int(1)])?.0 == "30\t300\n20\t205\n5\t50\n"
+
+                // SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT.
+                let _ = db.exec("BEGIN; INSERT INTO td VALUES (12, 1, 120); SAVEPOINT sp; INSERT INTO td VALUES (15, 1, 150); DELETE FROM td WHERE id = 30;")?
+                assert isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?.0 == "5\t50\n12\t120\n15\t150\n20\t205\n"
+                st_asc.reset(mut db)?
+                let _ = db.exec("ROLLBACK TO sp;")?
+                assert isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?.0 == "5\t50\n12\t120\n20\t205\n30\t300\n"
+                st_asc.reset(mut db)?
+                let _ = db.exec("RELEASE sp; COMMIT;")?
+                assert isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?.0 == "5\t50\n12\t120\n20\t205\n30\t300\n"
+
+                // Rolled-back DROP INDEX restores `.Rowids` index path on reuse.
+                st_asc.reset(mut db)?
+                let _ = db.exec("BEGIN; DROP INDEX ix_td_k;")?
+                let (dropped, _, r_drop) = isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?
+                assert !r_drop && dropped == "5\t50\n12\t120\n20\t205\n30\t300\n"
+                st_asc.reset(mut db)?
+                let _ = db.exec("ROLLBACK;")?
+                let (restored, _, r_rest) = isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?
+                assert r_rest && restored == "5\t50\n12\t120\n20\t205\n30\t300\n"
+
+                // Mid-step DELETE and UPDATE on the same connection do not trigger spurious Corrupt.
+                st_asc.reset(mut db)?
+                st_asc.bind(1, .Int(1))?
+                assert st_asc.step(mut db)? == .Row && test_integer(st_asc, 0)? == 5
+                let _ = db.exec("DELETE FROM td WHERE id = 12; UPDATE td SET k = 99 WHERE id = 20;")?
+                assert st_asc.step(mut db)? == .Row && test_integer(st_asc, 0)? == 30
+                assert st_asc.step(mut db)? == .Done
+            }
+            let fa = try checked_finish(move st_asc, mut db)
+            let fb = try checked_finish(move st_desc, mut db)
+            if run is .Err(e) { fail e }
+            if fa is .Err(e) { fail e }
+            if fb is .Err(e) { fail e }
+        }
+    }
+}
+
+test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT ROWID deferred-subquery secondary index" {
+    provide { std.sys.MemFs } {
+        // 1. Untrusted ASC NUMERIC-affinity single-column BINARY index certifies and seeks via .Prefix,
+        //    DESC NUMERIC stays uncertified, conjunctive INTEGER equality stays off .Prefix (so
+        //    mu_pick_range keeps an already-certified sibling index), and bare INTEGER equality in
+        //    mt_dml_proof (mu_select) returns .Primary via mu_eq_cmp when class counts are unavailable.
+        {
+            let db = Database.open_writer("/isp_num_dml.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE tn(id INTEGER PRIMARY KEY, a NUMERIC, pad TEXT);
+                CREATE INDEX ia ON tn(a);
+                CREATE TABLE ti(id INTEGER PRIMARY KEY, b INT, c INT);
+                CREATE INDEX ib ON ti(b);
+                CREATE INDEX ic ON ti(c);
+                INSERT INTO ti VALUES (1, 10, 1);
+                CREATE TABLE tnd(id INTEGER PRIMARY KEY, a NUMERIC);
+                CREATE INDEX iad ON tnd(a DESC);
+                INSERT INTO tnd VALUES (1, 10);
+                CREATE TABLE tnm(id INTEGER PRIMARY KEY, a NUMERIC);
+                CREATE INDEX iam ON tnm(a);
+                INSERT INTO tnm VALUES (1, 20), (2, 10), (3, 'abc');
+            """)?
+            let ins = db.prepare("INSERT INTO tn VALUES (?, ?, ?)")?
+            let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let load = try {
+                let _ = db.exec("BEGIN")?
+                for i in 1..=600i64 {
+                    ins.reset(mut db)?
+                    ins.bind(1, .Int(i))?
+                    ins.bind(2, .Int(i))?
+                    ins.bind(3, OwnedVal.text(pad))?
+                    assert ins.step(mut db)? == .Done
+                }
+                let _ = db.exec("COMMIT")?
+            }
+            let fin = try checked_finish(move ins, mut db)
+            load?; fin?
+        }
+        {
+            let db = Database.open_writer("/isp_num_dml.db", "")?
+            defer Database.close(move db)
+            assert !db.session.facts.trusted
+            fresh_catalog(mut db.session)?
+            assert !mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1) && !mt_cov_exact(db.session, 2) && !mt_cov_exact(db.session, 3)
+            let u1 = db.exec("UPDATE tn SET pad = 'u1' WHERE a = 10")?
+            assert u1.changes == 1
+            assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1) && !mt_cov_exact(db.session, 2) && !mt_cov_exact(db.session, 3)
+            // mu_select now sees certified exact coverage on ia and returns .Complete.
+            assert mt_dml_proof(mut db.session, "DELETE FROM tn WHERE a = 20")? is .Complete(_)
+            let r0 = db.session.pager.requests
+            let d1 = db.exec("DELETE FROM tn WHERE a = 20")?
+            let r_del = db.session.pager.requests - r0
+            assert d1.changes == 1
+            let (chk_u, _) = isp_query_tsv(mut db, "SELECT id, pad FROM tn WHERE id IN (10, 20) ORDER BY id")?
+            assert chk_u == "10\tu1\n"
+            // Adding a TEXT value into NUMERIC column a makes mu_tree_prefix_has_mixed_affinity true,
+            // so even with ia certified, mu_select safely falls back to .Primary and leaves TEXT intact.
+            let _ = db.exec("INSERT INTO tn VALUES (601, 'abc', 'txt')")?
+            assert mt_cov_exact(db.session, 0)
+            assert mt_dml_proof(mut db.session, "DELETE FROM tn WHERE a = 30")? is .Primary
+            let d2 = db.exec("DELETE FROM tn WHERE a = 30")?
+            assert d2.changes == 1
+            let (chk_t, _) = isp_query_tsv(mut db, "SELECT id, a, pad FROM tn WHERE id IN (30, 601) ORDER BY id")?
+            assert chk_t == "601\tabc\ttxt\n"
+            // Bare INTEGER equality in mt_dml_proof -> mu_select returns .Primary via mu_eq_cmp
+            // when class counts are unavailable (before mu_pick_range or mu_use_untrusted_prefix).
+            db.session.facts.current = .Unavailable
+            assert mt_dml_proof(mut db.session, "DELETE FROM ti WHERE b = 10")? is .Primary
+            // Conjunctive INTEGER predicate bypasses mu_eq_cmp and hits mu_use_untrusted_prefix:
+            // with ic pre-certified, ib (picked first by mu_find_index_prefix) stays uncertified
+            // because mu_use_untrusted_prefix excludes INTEGER affinity and mu_pick_range picks ic.
+            let dc = db.exec("DELETE FROM ti WHERE c = 99")?
+            assert dc.changes == 0 && !mt_cov_exact(db.session, 1) && mt_cov_exact(db.session, 2)
+            let dbc = db.exec("DELETE FROM ti WHERE b = 10 AND c = 99")?
+            assert dbc.changes == 0 && !mt_cov_exact(db.session, 1)
+            // DESC single-column NUMERIC index stays uncertified (mu_tree_prefix_has_mixed_affinity rejects non-ASC).
+            let dd = db.exec("DELETE FROM tnd WHERE a = 10")?
+            assert dd.changes == 1 && !mt_cov_exact(db.session, 3)
+            // Fresh-open mixed-affinity ASC NUMERIC index (containing TEXT 'abc') also stays uncertified
+            // (.Unknown) and falls back directly to the primary table without wasting a certification scan.
+            assert !mt_cov_exact(db.session, 4)
+            let dnm = db.exec("DELETE FROM tnm WHERE a = 10")?
+            assert dnm.changes == 1 && !mt_cov_exact(db.session, 4)
+            assert db.session.facts.coverage.len() <= 4 || db.session.facts.coverage[4] is .Unknown
+            let (chk_nm, _) = isp_query_tsv(mut db, "SELECT id, a FROM tnm ORDER BY id")?
+            assert chk_nm == "1\t20\n3\tabc\n"
+            let ro = Database.open("/isp_num_dml.db")?
+            defer Database.close(move ro)
+            let rs0 = ro.session.pager.requests
+            let (cnt, _) = isp_query_tsv(mut ro, "SELECT count(*) FROM tn NOT INDEXED WHERE a = 40")?
+            let r_scan = ro.session.pager.requests - rs0
+            assert cnt == "1\n"
+            assert r_del * 3 < r_scan
+        }
+        // 2. collect_deferred_targets on a WITHOUT ROWID table falls through to secondary-index lookup
+        //    when no PK prefix is pinned, certifying on untrusted opens and seeking in O(log N) when trusted.
+        {
+            let db = Database.open_writer("/isp_wr_def.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE tw(k1 INT, k2 INT, s INT, pad TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;
+                CREATE INDEX ixs ON tw(s);
+                CREATE TABLE twm(k NUMERIC PRIMARY KEY, s INT) WITHOUT ROWID;
+                CREATE INDEX ixms ON twm(s);
+                INSERT INTO twm VALUES (10, 10), ('abc', 20);
+                CREATE TABLE twd(k INT PRIMARY KEY, s NUMERIC) WITHOUT ROWID;
+                CREATE INDEX ixd ON twd(s DESC);
+                INSERT INTO twd VALUES (1, 10), (2, 20);
+                CREATE TABLE tag(s INT);
+                INSERT INTO tag VALUES (10), (20), (21);
+            """)?
+            let ins = db.prepare("INSERT INTO tw VALUES (?, ?, ?, ?)")?
+            let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let load = try {
+                let _ = db.exec("BEGIN")?
+                for i in 1..=600i64 {
+                    ins.reset(mut db)?
+                    ins.bind(1, .Int(i / 20))?
+                    ins.bind(2, .Int(i))?
+                    ins.bind(3, .Int(i))?
+                    ins.bind(4, OwnedVal.text(pad))?
+                    assert ins.step(mut db)? == .Done
+                }
+                let _ = db.exec("INSERT INTO tw VALUES (0, 1000, 20, 'dup'), (50, 1001, 20, 'dup2'); COMMIT;")?
+            }
+            let fin = try checked_finish(move ins, mut db)
+            load?; fin?
+        }
+        {
+            let db = Database.open_writer("/isp_wr_def.db", "")?
+            defer Database.close(move db)
+            assert !db.session.facts.trusted
+            fresh_catalog(mut db.session)?
+            assert !mt_cov_exact(db.session, 0)
+            let d1 = db.exec("DELETE FROM tw WHERE s = 10 AND EXISTS(SELECT 1 FROM tag WHERE tag.s = tw.s)")?
+            assert d1.changes == 1 && mt_cov_exact(db.session, 0)
+            let rd0 = db.session.pager.requests
+            let d0 = db.exec("DELETE FROM tw WHERE s = 999999 AND EXISTS(SELECT 1 FROM tag WHERE tag.s = tw.s)")?
+            let r_d0 = db.session.pager.requests - rd0
+            assert d0.changes == 0
+            assert r_d0 < 64
+            // Mixed-affinity PK prefix on twm (k = 10 with stored TEXT 'abc') also falls through
+            // to secondary index ixms and certifies it.
+            assert !mt_cov_exact(db.session, 1)
+            let dm = db.exec("DELETE FROM twm WHERE k = 10 AND s = 10 AND EXISTS(SELECT 1 FROM tag WHERE tag.s = twm.s)")?
+            assert dm.changes == 1 && mt_cov_exact(db.session, 1)
+            let (chkm, _) = isp_query_tsv(mut db, "SELECT k, s FROM twm")?
+            assert chkm == "abc\t20\n"
+            // Unusable DESC integer secondary index on a WITHOUT ROWID deferred DELETE
+            // stays uncertified (mu_tree_prefix_has_mixed_affinity rejects it before certification).
+            assert !mt_cov_exact(db.session, 2)
+            let ddesc = db.exec("DELETE FROM twd WHERE s = 10 AND EXISTS(SELECT 1 FROM tag WHERE tag.s = twd.s)")?
+            assert ddesc.changes == 1 && !mt_cov_exact(db.session, 2)
+            let (chkd, _) = isp_query_tsv(mut db, "SELECT k, s FROM twd")?
+            assert chkd == "2\t20\n"
+        }
+        {
+            let dbt = Database.open_writer_trusted("/isp_wr_def.db", "")?
+            defer Database.close(move dbt)
+            assert dbt.session.facts.trusted
+            let r0 = dbt.session.pager.requests
+            let u1 = dbt.exec("UPDATE tw SET pad = (SELECT 'hit' FROM tag WHERE tag.s = tw.s) WHERE s = 20")?
+            let r_seek = dbt.session.pager.requests - r0
+            assert u1.changes == 3
+            let rs_dml0 = dbt.session.pager.requests
+            let u_scan = dbt.exec("UPDATE tw SET pad = (SELECT 'hit' FROM tag WHERE tag.s = tw.s) WHERE s + 0 = 999999")?
+            let r_scan_dml = dbt.session.pager.requests - rs_dml0
+            assert u_scan.changes == 0
+            let rm0 = dbt.session.pager.requests
+            let u_miss = dbt.exec("UPDATE tw SET pad = (SELECT 'hit' FROM tag WHERE tag.s = tw.s) WHERE s = 999999")?
+            let r_miss = dbt.session.pager.requests - rm0
+            assert u_miss.changes == 0
+            assert r_miss < 64
+            assert r_miss * 8 < r_scan_dml
+            assert r_seek * 3 < r_scan_dml
+            // PK-prefix deferred subquery path still works cleanly alongside secondary-index fallback.
+            let u2 = dbt.exec("UPDATE tw SET pad = (SELECT 'pk' FROM tag WHERE tag.s = 21) WHERE k1 = 1 AND s = 21")?
+            assert u2.changes == 1
+            let (chk, _) = isp_query_tsv(mut dbt, "SELECT k1, k2, pad FROM tw WHERE k2 IN (10, 20, 21, 1000, 1001) ORDER BY k1, k2")?
+            assert chk == "0\t1000\thit\n1\t20\thit\n1\t21\tpk\n50\t1001\thit\n"
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_trim_unique_zero_alloc(mut ts: TrimSeen) fails { Error } {
+    trim_seen_check_unique(mut ts, .None)?
+}
+
+priv fn check_trim_scan_budget(mut p: Pager, s: Schema, t: TableRef, sql: str, untrimmed_sql: str, want_rows: u64, slot_bytes: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    let q = parse_read(sql, [], .None)?
+    bind_query(mut q, t)?
+    let .Some(plan) = choose_index(s, q, t)? else { fail .Corrupt }
+    let .Some((lim, rev)) = trim_index_order(s, q, t, plan, std.u64.MAX) else { fail .Corrupt }
+    assert lim == want_rows
+    let qu = parse_read(untrimmed_sql, [], .None)?
+    bind_query(mut qu, t)?
+    let .Some(pu) = choose_index(s, qu, t)? else { fail .Corrupt }
+    let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+
+    let base_acc = accumulator(q, false)
+    let _ = scan_secondary(mut p, q, t, s, plan, mut base_acc, mut out)?
+    let rows_ret = base_acc.results.retained
+    assert base_acc.results.rows.len() == want_rows && rows_ret > 0 && rows_ret % want_rows == 0
+    assert base_acc.seen == want_rows
+
+    // Table has want_rows + 1 matching rows (4 vs LIMIT 3). At exact want_rows headroom
+    // (no room left for TrimSeen alongside rows), LIMIT 3 verifies the 3-hit prefix in
+    // .VerifyOnly, drops TrimSeen, and emits the 3 rows in .EmitOnly without scanning row 4.
+    let row1 = rows_ret / want_rows
+    let exact_rows_seed = MAX_RETAINED - rows_ret
+    let trimmed_exact = accumulator(q, false)
+    trimmed_exact.results.retained = exact_rows_seed
+    let _ = scan_secondary(mut p, q, t, s, plan, mut trimmed_exact, mut out)?
+    assert trimmed_exact.results.rows.len() == want_rows && trimmed_exact.results.retained == MAX_RETAINED && trimmed_exact.seen == want_rows
+    // Untrimmed LIMIT (MAX_INDEX_IDS + 1) needs want_rows + 1 rows of headroom: it fails at
+    // exact want_rows headroom and succeeds at want_rows + 1 headroom.
+    let untrimmed_tight = accumulator(qu, false)
+    untrimmed_tight.results.retained = exact_rows_seed
+    assert (try scan_secondary(mut p, qu, t, s, pu, mut untrimmed_tight, mut out)) is .Err(.ResourceLimit)
+    let untrimmed_exact = accumulator(qu, false)
+    untrimmed_exact.results.retained = exact_rows_seed - row1
+    let _ = scan_secondary(mut p, qu, t, s, pu, mut untrimmed_exact, mut out)?
+    assert untrimmed_exact.results.rows.len() == want_rows + 1 && untrimmed_exact.results.retained == MAX_RETAINED
+    // One byte short of want_rows headroom: both queries fail identically.
+    let short_rows_seed = MAX_RETAINED - rows_ret + 1
+    let trimmed_short = accumulator(q, false)
+    trimmed_short.results.retained = short_rows_seed
+    assert (try scan_secondary(mut p, q, t, s, plan, mut trimmed_short, mut out)) is .Err(.ResourceLimit)
+    let untrimmed_short = accumulator(qu, false)
+    untrimmed_short.results.retained = short_rows_seed
+    assert (try scan_secondary(mut p, qu, t, s, pu, mut untrimmed_short, mut out)) is .Err(.ResourceLimit)
+    assert trimmed_short.results.rows.len() == untrimmed_short.results.rows.len()
+    assert trimmed_short.results.retained == untrimmed_short.results.retained
+
+    // Mid-scan emit fallback: room for TrimSeen plus want_rows - 1 rows, 1 byte short of
+    // holding TrimSeen alongside the want_rows-th row; drops buffered rows into .VerifyOnly,
+    // releases TrimSeen, and emits all want_rows in .EmitOnly.
+    let mid_seed = MAX_RETAINED - rows_ret - slot_bytes + 1
+    let mid_acc = accumulator(q, false)
+    mid_acc.results.retained = mid_seed
+    let _ = scan_secondary(mut p, q, t, s, plan, mut mid_acc, mut out)?
+    assert mid_acc.results.rows.len() == want_rows && mid_acc.seen == want_rows && mid_acc.results.retained == mid_seed + rows_ret
+
+    // Zero-retained-row scan (plan.all_stripped with emit rejecting every hit) fails Corrupt
+    // when TrimSeen fits and releases its charge via defer.
+    q.filter = .Some(push_node(mut q, .Lit(.Int(0))))
+    let filt_acc = accumulator(q, false)
+    assert (try scan_secondary(mut p, q, t, s, plan, mut filt_acc, mut out)) is .Err(.Corrupt)
+    assert filt_acc.results.retained == 0 && filt_acc.seen == 0
+    (rows_ret, rev)
+}
+
+test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-verifies in two passes" {
+    let c0 = TableCell { rowid: 0, payload_off: 16, total: 4, local: 4 }
+    let h1 = PrimaryHit { page: 2, cell: c0 }
+    let h2 = PrimaryHit { page: 2, cell: TableCell { rowid: 0, payload_off: 32, total: 4, local: 4 } }
+    let h3 = PrimaryHit { page: 3, cell: c0 }
+    let dummy_q = parse_read("SELECT 1", [], .None)?
+    // Untrimmed and LIMIT <= 1 skip tracking even with zero headroom.
+    let idle_limits: [Option<u64>; 3] = [.None, .Some(0), .Some(1)]
+    for lim in idle_limits {
+        let idle_acc = accumulator(dummy_q, false)
+        idle_acc.results.retained = MAX_RETAINED
+        let idle = trim_seen_new(lim, MAX_RETAINED)
+        trim_seen_record(mut idle, h1, mut idle_acc)?
+        assert idle.locators.len() == 0 && idle.charged == 0 && idle_acc.results.retained == MAX_RETAINED
+    }
+    // Distinct hits charge live Vec.cap() * 8 on native (reserved minimum on VM); duplicates fail Corrupt.
+    let ts_acc = accumulator(dummy_q, false)
+    let ts = trim_seen_new(.Some(3), 0)
+    trim_seen_record(mut ts, h1, mut ts_acc)?
+    let slot_bytes = ts.charged
+    assert slot_bytes >= 24 && ts_acc.results.retained == slot_bytes
+    if std.perf.steps() == 0 {
+        assert slot_bytes == ts.locators.cap() * 8
+    } else {
+        assert slot_bytes == 24
+    }
+    trim_seen_record(mut ts, h2, mut ts_acc)?
+    trim_seen_record(mut ts, h1, mut ts_acc)?
+    assert (try trim_seen_finish_pass(mut ts, 3, 3, mut ts_acc.results.retained)) is .Err(.Corrupt)
+    trim_seen_release(mut ts, mut ts_acc.results.retained)
+    assert ts_acc.results.retained == 0 && ts.charged == 0 && ts.locators.len() == 0
+
+    // Duplicate caught before failing ResourceLimit when a resize would exceed MAX_RETAINED with no rows to drop.
+    let dup_acc = accumulator(dummy_q, false)
+    let dup = trim_seen_new(.Some(20), 0)
+    let first_hit = PrimaryHit { page: 10, cell: c0 }
+    trim_seen_record(mut dup, first_hit, mut dup_acc)?
+    let initial_cap = dup.charged / 8
+    assert initial_cap >= 8
+    for i in 1u64..initial_cap {
+        trim_seen_record(mut dup, PrimaryHit { page: (10 + i).to_u32(), cell: c0 }, mut dup_acc)?
+    }
+    let dup_charged = dup.charged
+    let tight_acc = accumulator(dummy_q, false)
+    tight_acc.results.retained = MAX_RETAINED - 1
+    dup.base_retained = MAX_RETAINED - 1 - dup_charged
+    assert (try trim_seen_record(mut dup, first_hit, mut tight_acc)) is .Err(.Corrupt)
+    trim_seen_release(mut dup, mut dup_acc.results.retained)
+    assert dup_acc.results.retained == 0 && dup_charged == initial_cap * 8
+
+    // Distinct hit with insufficient headroom and no buffered rows fails ResourceLimit cleanly.
+    let fb_seed = MAX_RETAINED - 16
+    let fb_acc = accumulator(dummy_q, false)
+    fb_acc.results.retained = fb_seed
+    let fb = trim_seen_new(.Some(20), fb_seed)
+    assert (try trim_seen_record(mut fb, h3, mut fb_acc)) is .Err(.ResourceLimit)
+    assert fb.charged == 0 && fb.locators.len() == 0 && fb_acc.results.retained == fb_seed
+
+    // Uniqueness check above 16,384 shuffled locators runs with zero heap allocations.
+    let big_n: u64 = 20_000
+    let big_locs: Vec<u64> = Vec.with_capacity(big_n)
+    for i in 0u64..big_n {
+        big_locs.push(((i * 2_654_435_761u64) & 0xFFFF_FFFFu64) | 1u64 << 33)
+    }
+    let big_dup_locs = big_locs.clone()
+    let repeat_val = big_dup_locs[0]
+    big_dup_locs[big_n - 1] = repeat_val
+    let big_ts = TrimSeen { locators: move big_locs, limit: big_n, phase: .Combined }
+    check_trim_unique_zero_alloc(mut big_ts)?
+    let big_dup_ts = TrimSeen { locators: move big_dup_locs, limit: big_n, phase: .Combined }
+    assert (try check_trim_unique_zero_alloc(mut big_dup_ts)) is .Err(.Corrupt)
+
+    let row1_bytes: u64 = 0
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/isp_trim_budget.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b); INSERT INTO tb VALUES (1, 10), (2, 20), (3, 30), (4, 40);")?
+        }
+        {
+            let p: Pager = Pager.open("/isp_trim_budget.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let (asc_ret, asc_rev) = check_trim_scan_budget(mut p, s, t, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 3", "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 1048577", 3, slot_bytes)?
+            let (desc_ret, desc_rev) = check_trim_scan_budget(mut p, s, t, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 3", "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 1048577", 3, slot_bytes)?
+            assert !asc_rev && desc_rev && asc_ret == desc_ret
+            // LIMIT 1 leaves room only for its single emitted row (zero TrimSeen charge).
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            let q1 = parse_read("SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 1", [], .None)?
+            bind_query(mut q1, t)?
+            let .Some(p1) = choose_index(s, q1, t)? else { fail Error.Corrupt }
+            row1_bytes = asc_ret / 3
+            let a1 = accumulator(q1, false)
+            a1.results.retained = MAX_RETAINED - row1_bytes
+            let _ = scan_secondary(mut p, q1, t, s, p1, mut a1, mut out)?
+            assert a1.results.rows.len() == 1 && a1.results.retained == MAX_RETAINED
+            // Exact-fit 1-row LIMIT 2 still falls back to .VerifyOnly, releases TrimSeen, and emits the row.
+            let q1_lim2 = parse_read("SELECT b FROM tb WHERE b >= 40 ORDER BY b ASC LIMIT 2", [], .None)?
+            bind_query(mut q1_lim2, t)?
+            q1_lim2.resident = resident_slots(q1_lim2, t)
+            let .Some(p1_lim2) = choose_index(s, q1_lim2, t)? else { fail Error.Corrupt }
+            assert trim_index_order(s, q1_lim2, t, p1_lim2, std.u64.MAX) == .Some((2, false))
+            let a1_lim2 = accumulator(q1_lim2, false)
+            a1_lim2.results.retained = MAX_RETAINED - row1_bytes
+            let _ = scan_secondary(mut p, q1_lim2, t, s, p1_lim2, mut a1_lim2, mut out)?
+            assert a1_lim2.results.rows.len() == 1
+            assert a1_lim2.results.retained == MAX_RETAINED
+            // Per-row load_row (MAX_BUFFERED_RECORD) and projection ResourceLimit fail without entering .VerifyOnly.
+            let ov_page = std.bytes.Bytes.new()
+            ov_page.push_bytes(b"\x06\x01")
+            put_varint(mut ov_page, (MAX_BUFFERED_RECORD + 1) * 2 + 12)
+            let hdr_len = ov_page.len()
+            assert hdr_len == 6
+            ov_page.push_bytes(b"\x01\x00\x00\x00\x00\x02")
+            let ov_total = hdr_len + 1 + MAX_BUFFERED_RECORD + 1
+            let ov_cell = TableCell { rowid: 0, payload_off: 0, total: ov_total, local: hdr_len + 2 }
+            let saved_main = p.snap.main_bytes
+            let saved_ext = p.snap.head.extent
+            p.snap.main_bytes = ov_total + page_size(p) * 2
+            p.snap.head.extent = .Stored((ov_total / usable(p) + 2).to_u32())
+            let ov_b = ScanBuffers.empty()
+            let ov_acc = accumulator(q1_lim2, false)
+            let ov_ts = trim_seen_new(.Some(2), 0)
+            trim_seen_record(mut ov_ts, PrimaryHit { page: 2, cell: ov_cell }, mut ov_acc)?
+            let ov_res = try trim_seen_emit(mut ov_ts, mut p, q1_lim2, t, ov_page.view_of(), ov_cell, mut ov_b.rec, mut ov_b.bytes, mut ov_acc, mut out)
+            p.snap.main_bytes = saved_main
+            p.snap.head.extent = saved_ext
+            assert ov_res is .Err(.ResourceLimit)
+            assert ov_ts.phase is .Combined
+            assert ov_acc.results.admit_shortfall == 0
+            let q_zb = parse_read("SELECT zeroblob(67108865) FROM tb ORDER BY b ASC LIMIT 2", [], .None)?
+            bind_query(mut q_zb, t)?
+            let zb_acc = accumulator(q_zb, false)
+            let zb_ts = trim_seen_new(.Some(2), 0)
+            let zb_cell = TableCell { rowid: 0, payload_off: 0, total: 5, local: 5 }
+            trim_seen_record(mut zb_ts, PrimaryHit { page: 2, cell: zb_cell }, mut zb_acc)?
+            assert (try trim_seen_emit(mut zb_ts, mut p, q_zb, t, b"\x03\x01\x01\x01\x0a", zb_cell, mut ov_b.rec, mut ov_b.bytes, mut zb_acc, mut out)) is .Err(.ResourceLimit)
+            assert zb_ts.phase is .Combined
+        }
+        // Corrupt duplicate locator fails Corrupt when emit hits MAX_RETAINED and transitions to .VerifyOnly.
+        {
+            let w = Database.open_writer("/isp_trim_budget_dup.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b); INSERT INTO tb VALUES (1, 10), (2, 20);")?
+        }
+        let droot = isp_index_root("/isp_trim_budget_dup.db", "ixb")?
+        let dimg = std.sys.Fs.read("/isp_trim_budget_dup.db")?
+        let drows: Vec<WriteRow> = [
+            WriteRow { id: 0, vals: [.Int(10), .Int(1)] },
+            WriteRow { id: 0, vals: [.Int(20), .Int(1)] },
+        ]
+        pack_tree(mut dimg, 512, droot, .Index, drows, [], [0, 1])?
+        std.sys.Fs.write("/isp_trim_budget_dup.db", dimg)?
+        {
+            let p: Pager = Pager.open("/isp_trim_budget_dup.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            for sql in [
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 2",
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 2",
+            ] {
+                let q = parse_read(sql, [], .None)?
+                bind_query(mut q, t)?
+                let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+                let seed = MAX_RETAINED - row1_bytes - slot_bytes
+                let acc = accumulator(q, false)
+                acc.results.retained = seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut acc, mut out)) is .Err(.Corrupt)
+                assert acc.results.retained == seed
+                // Exact-fit hit 1 transitions to .VerifyOnly (shortfall == ts.charged) and catches duplicate hit 2.
+                let fit_seed = MAX_RETAINED - row1_bytes
+                let fit_acc = accumulator(q, false)
+                fit_acc.results.retained = fit_seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut fit_acc, mut out)) is .Err(.Corrupt)
+                assert fit_acc.results.retained == fit_seed
+                // One byte short of hit 1 cannot fit even without TrimSeen: fail ResourceLimit before scanning hit 2.
+                let over_seed = MAX_RETAINED - row1_bytes + 1
+                let over_acc = accumulator(q, false)
+                over_acc.results.retained = over_seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut over_acc, mut out)) is .Err(.ResourceLimit)
+                assert over_acc.results.rows.len() == 0
+                assert over_acc.results.retained == over_seed
+            }
+        }
+        // LIMIT 18 at exact 18-row headroom forces the 16->32 resize at hit 17 into .VerifyOnly.
+        // A clean 20-row table succeeds with 18 rows; a duplicate at hit 18 (matching pre-drop
+        // hit 1 or post-drop hit 17) still fails Corrupt in both ASC and DESC order.
+        {
+            let w = Database.open_writer("/isp_trim_budget_18.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=4096; CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b);")?
+            for i in 1i64..21i64 {
+                let _ = w.exec("INSERT INTO tb VALUES (${i}, ${i * 10});")?
+            }
+        }
+        let seed18 = MAX_RETAINED - 18u64 * row1_bytes
+        {
+            let p: Pager = Pager.open("/isp_trim_budget_18.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            for sql in [
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18",
+                "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18",
+            ] {
+                let q = parse_read(sql, [], .None)?
+                bind_query(mut q, t)?
+                let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+                let ok_acc = accumulator(q, false)
+                ok_acc.results.retained = seed18
+                let _ = scan_secondary(mut p, q, t, s, plan, mut ok_acc, mut out)?
+                assert ok_acc.results.rows.len() == 18 && ok_acc.seen == 18 && ok_acc.results.retained == MAX_RETAINED
+                let short_acc = accumulator(q, false)
+                short_acc.results.retained = seed18 + 1
+                assert (try scan_secondary(mut p, q, t, s, plan, mut short_acc, mut out)) is .Err(.ResourceLimit)
+                assert short_acc.results.rows.len() == 17
+            }
+        }
+        let root18 = isp_index_root("/isp_trim_budget_18.db", "ixb")?
+        let base_img18 = std.sys.Fs.read("/isp_trim_budget_18.db")?
+        let dup_cases: [(i64, i64, str); 4] = [
+            (18, 1, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18"),
+            (18, 17, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18"),
+            (3, 20, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18"),
+            (3, 4, "SELECT b FROM tb WHERE b >= 0 ORDER BY b DESC LIMIT 18"),
+        ]
+        for (bad_pos, target_id, sql) in dup_cases {
+            let img = base_img18.clone()
+            let rows: Vec<WriteRow> = Vec.with_capacity(20)
+            for i in 1i64..21i64 {
+                let pk = if i == bad_pos { target_id } else { i }
+                rows.push(WriteRow { id: 0, vals: [.Int(i * 10), .Int(pk)] })
+            }
+            pack_tree(mut img, 4096, root18, .Index, rows, [], [0, 1])?
+            std.sys.Fs.write("/isp_trim_budget_18_dup.db", img)?
+            let p: Pager = Pager.open("/isp_trim_budget_18_dup.db")?
+            defer Pager.close(move p)
+            let s: Schema = load_schema(mut p)?
+            let .Some(ti) = s.table_index("tb") else { fail Error.Corrupt }
+            let t: TableRef = table_ref_of(s.tables[ti])
+            let out = Output { buf: std.bytes.Bytes.new(), destination: .Discard }
+            let q = parse_read(sql, [], .None)?
+            bind_query(mut q, t)?
+            let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+            let acc = accumulator(q, false)
+            acc.results.retained = seed18
+            assert (try scan_secondary(mut p, q, t, s, plan, mut acc, mut out)) is .Err(.Corrupt)
+            assert acc.results.retained == seed18 && acc.results.rows.len() == 0
+        }
+    }
+}
+
+test "unfiltered ORDER BY on an indexed column with LIMIT uses a trimmed index scan" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/isp_order_only.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, rank INTEGER, tag TEXT, gone INTEGER NOT NULL, pad TEXT); CREATE INDEX by_rank ON t(rank); CREATE INDEX by_tag_nc ON t(tag COLLATE NOCASE); CREATE INDEX by_gone_part ON t(gone) WHERE gone = 0; CREATE TABLE td(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX by_k_desc ON td(k DESC); CREATE TABLE wr(id INTEGER PRIMARY KEY, rank INTEGER NOT NULL, v TEXT) WITHOUT ROWID; CREATE INDEX wr_by_rank ON wr(rank); CREATE INDEX wr_by_id ON wr(id, rank); CREATE TABLE emp(id INTEGER PRIMARY KEY, rank INTEGER); CREATE INDEX emp_rank ON emp(rank); BEGIN;")?
+            for i in 1..601 {
+                let r = 601 - i
+                let g: i64 = if i % 10 == 0 { 1 } else { 0 }
+                let _ = db.exec("INSERT INTO t VALUES($i, $r, 't$r', $g, 'padding-value-for-pages');")?
+                let _ = db.exec("INSERT INTO wr VALUES($i, $r, 'v$i');")?
+            }
+            let _ = db.exec("INSERT INTO t VALUES(601, NULL, 'Alpha', 0, 'p'), (602, NULL, 'beta', 0, 'p'), (603, 0, 'alpha2', 0, 'p');")?
+            let _ = db.exec("INSERT INTO td VALUES(1, 30), (2, NULL), (3, 10), (4, 20); COMMIT;")?
+        }
+        // Rowid table: ASC, DESC, OFFSET, covering and non-covering projections read far fewer pages than NOT INDEXED.
+        {
+            let ro_ix = Database.open("/isp_order_only.db")?
+            defer Database.close(move ro_ix)
+            let r0 = ro_ix.session.pager.requests
+            let (asc3, p_asc) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC LIMIT 3")?
+            let ix_reqs = ro_ix.session.pager.requests - r0
+            assert p_asc is .IndexScan
+
+            let ro_sc = Database.open("/isp_order_only.db")?
+            defer Database.close(move ro_sc)
+            let s0 = ro_sc.session.pager.requests
+            let (ref_asc3, p_ref) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC LIMIT 3")?
+            let sc_reqs = ro_sc.session.pager.requests - s0
+            assert p_ref is .TableScan
+            assert asc3 == ref_asc3
+            assert ix_reqs * 2 < sc_reqs
+
+            let (desc3, p_desc) = isp_query_tsv(mut ro_ix, "SELECT id, rank, pad FROM t ORDER BY rank DESC LIMIT 3")?
+            let (ref_desc3, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank, pad FROM t NOT INDEXED ORDER BY rank DESC LIMIT 3")?
+            assert p_desc is .IndexScan
+            assert desc3 == ref_desc3
+
+            let (off3, p_off) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC LIMIT 3 OFFSET 4")?
+            let (ref_off3, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC LIMIT 3 OFFSET 4")?
+            assert p_off is .IndexScan
+            assert off3 == ref_off3
+
+            let (z, p_z) = isp_query_tsv(mut ro_ix, "SELECT id FROM t ORDER BY rank LIMIT 0")?
+            assert z == "" && p_z is .LimitZero
+
+            // DESC index scanned both forward (DESC) and reverse (ASC), including NULLs.
+            let (dd, p_dd) = isp_query_tsv(mut ro_ix, "SELECT id, k FROM td ORDER BY k DESC LIMIT 2")?
+            assert p_dd is .IndexScan && dd == "1\t30\n4\t20\n"
+            let (da, p_da) = isp_query_tsv(mut ro_ix, "SELECT id, k FROM td ORDER BY k ASC LIMIT 2")?
+            assert p_da is .IndexScan && da == "2\t\n3\t10\n"
+
+            // Empty indexed table stays clean in both directions.
+            assert isp_query_tsv(mut ro_ix, "SELECT id FROM emp ORDER BY rank ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut ro_ix, "SELECT id FROM emp ORDER BY rank DESC LIMIT 3")?.0 == ""
+
+            // Non-native NULLS FIRST/LAST fall back to table scan and match NOT INDEXED.
+            let (nl, p_nl) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC NULLS LAST LIMIT 3")?
+            let (ref_nl, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC NULLS LAST LIMIT 3")?
+            assert p_nl is .TableScan && nl == ref_nl
+            let (nf, p_nf) = isp_query_tsv(mut ro_ix, "SELECT rank FROM t ORDER BY rank DESC NULLS FIRST LIMIT 3")?
+            let (ref_nf, _) = isp_query_tsv(mut ro_sc, "SELECT rank FROM t NOT INDEXED ORDER BY rank DESC NULLS FIRST LIMIT 3")?
+            assert p_nf is .TableScan && nf == ref_nf
+
+            // Collation: matching NOCASE uses index; BINARY mismatch falls back to table scan.
+            let (nc, p_nc) = isp_query_tsv(mut ro_ix, "SELECT id, tag FROM t ORDER BY tag COLLATE NOCASE ASC LIMIT 3")?
+            let (ref_nc, _) = isp_query_tsv(mut ro_sc, "SELECT id, tag FROM t NOT INDEXED ORDER BY tag COLLATE NOCASE ASC LIMIT 3")?
+            assert p_nc is .IndexScan && nc == ref_nc
+            let (bin, p_bin) = isp_query_tsv(mut ro_ix, "SELECT id, tag FROM t ORDER BY tag ASC LIMIT 3")?
+            let (ref_bin, _) = isp_query_tsv(mut ro_sc, "SELECT id, tag FROM t NOT INDEXED ORDER BY tag ASC LIMIT 3")?
+            assert p_bin is .TableScan && bin == ref_bin
+
+            // Partial index and residual WHERE on an unindexed column are not picked as order-only scans.
+            let (_, p_part) = isp_query_tsv(mut ro_ix, "SELECT id FROM t ORDER BY gone LIMIT 3")?
+            assert p_part is .TableScan
+            let (wh, p_wh) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
+            let (ref_wh, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
+            assert p_wh is .TableScan && wh == ref_wh
+
+            // LIMIT + OFFSET exceeding probe_budget falls back to table scan without wasting probes.
+            assert probe_budget(ro_ix.session.pager) == INDEX_PROBE_CAP
+            let (big, p_big) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank DESC LIMIT 300")?
+            let (ref_big, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank DESC LIMIT 300")?
+            assert p_big is .TableScan && big == ref_big
+
+            // Fallible projection (abs) is not trimmed so skipped rows cannot hide errors.
+            let (_, p_abs) = isp_query_tsv(mut ro_ix, "SELECT abs(rank) FROM t ORDER BY rank ASC LIMIT 3")?
+            assert p_abs is .TableScan
+
+            // WITHOUT ROWID: secondary index used for ORDER BY rank LIMIT, clustered PK preferred for ORDER BY id LIMIT.
+            let (wa, p_wa) = isp_query_tsv(mut ro_ix, "SELECT id, rank, v FROM wr ORDER BY rank ASC LIMIT 3")?
+            let (ref_wa, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank, v FROM wr NOT INDEXED ORDER BY rank ASC LIMIT 3")?
+            assert p_wa is .IndexScan && wa == ref_wa
+            let (wd, p_wd) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM wr ORDER BY rank DESC LIMIT 3 OFFSET 2")?
+            let (ref_wd, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM wr NOT INDEXED ORDER BY rank DESC LIMIT 3 OFFSET 2")?
+            assert p_wd is .IndexScan && wd == ref_wd
+            let (wp, p_wp) = isp_query_tsv(mut ro_ix, "SELECT id FROM wr ORDER BY id DESC LIMIT 3")?
+            assert p_wp is .PrimaryIndex && wp == "600\n599\n598\n"
+            let (wbig, p_wbig) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM wr ORDER BY rank ASC LIMIT 300")?
+            let (ref_wbig, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM wr NOT INDEXED ORDER BY rank ASC LIMIT 300")?
+            assert p_wbig is .PrimaryIndex && wbig == ref_wbig
+        }
+    }
+}

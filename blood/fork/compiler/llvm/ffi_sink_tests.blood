@@ -1,0 +1,390 @@
+/// FFI verification: explicit std.ffi.CStr + Arena, zero-copy (ptr, usize) str/view str,
+/// caller-owned out-sinks (Bytes, Vec<T>, StringPool), 0->1 MiB growth, single-pass UTF-8 trap,
+/// @budget(max_heap_allocs) charge & trap, and live Clang C11 (-std=c11 -Wall -Wextra -Werror) round-trip.
+namespace compiler;
+
+test "std.ffi.CStr builds short and >255B Arena-backed NUL strings, rejects interior NULs, and works with Libc.*_cstr" {
+    provide { Arena } {
+        let short_c = std.ffi.CStr.from_str("hello")?
+        assert short_c.as_ptr() != 0 && short_c.len() == 5 && short_c.to_str()? == "hello"
+        let big: str = ""
+        for i in 0..40 { big.push("0123456789abcdef") }
+        assert big.len == 640 && big.len > std.ffi.CSTR_STACK_MAX
+        let big_c = std.ffi.CStr.from_str(big)?
+        assert big_c.as_ptr() != 0 && big_c.len() == 640 && big_c.to_str()? == big
+        let nul_refused = try { let _ = std.ffi.CStr.from_str("ab\0cd")?; false } catch {
+            std.Malformed { at } => at == 2
+        }
+        assert nul_refused
+        provide { std.os.Libc } {
+            let path_key = std.ffi.CStr.from_str("PATH")?
+            assert provide { std.sys.EnvSys } { std.sys.EnvSys.getenv_cstr(path_key) } is Option.Some
+            let dir = std.os.temp_dir("/tmp", "blood-ffi-cstr")?
+            defer { std.os.remove_all(dir) ?? () }
+            let p1 = std.ffi.CStr.from_str("$dir/a.txt")?
+            let p2 = std.ffi.CStr.from_str("$dir/b.txt")?
+            let fd = std.os.Libc.open_cstr(p1, std.os.O_CREAT | std.os.O_RDWR | std.os.O_TRUNC, 384u32)?
+            let _ = std.os.close(std.os.from_raw(fd))?
+            let _ = std.os.Libc.rename_cstr(p1, p2)?
+            let _ = std.os.Libc.unlink_cstr(p2)?
+            ()
+        }
+    }
+}
+
+test "std.ffi.StringPool grows 0->1 MiB, reads UTF-8 spans in O(1), and rejects invalid UTF-8 tails" {
+    let pool = std.ffi.StringPool.new()
+    assert pool.len() == 0
+    let s0 = pool.push("hello")
+    let s1 = pool.push("λ-blood")
+    let chunk: str = ""
+    for i in 0..64 { chunk.push("0123456789abcdef") }
+    assert chunk.len == 1024
+    let last = s0
+    for i in 0..1024 { last = pool.push(chunk) }
+    assert pool.len() > 1048576 && pool.capacity() >= pool.len()
+    pool.validate_tail(0)
+    assert pool.get(s0) == "hello" && pool.get(s1) == "λ-blood" && pool.get(last) == chunk
+
+    // Invalid UTF-8 tail rejection is covered inside `std/ffi/sink_tests.blood` now that
+    // `StringPool.push_raw_unchecked` is sealed `priv` to preserve the O(1) `get` invariant.
+}
+
+/// The symbol the tests hand `unit_ffi_sink_ir` for `std.rt.buf_free_bytes`: a C harness links the
+/// sink without std.rt, so [[ffi_test_release_ir]] stands in for it.
+pub const FFI_TEST_RELEASE: str = "@__blood_ffi_test_release"
+
+/// `std.rt.buf_free_bytes` as far as a host-allocated sink block needs it: under
+/// `BLOOD_RT_SCRUB=1` its `bytes` read `0xDD`, then the host frees it.
+priv fn ffi_test_release_ir() -> str {
+    let ir: str = "source_filename = \"ffi_test_release\"\ndeclare void @free(ptr) nounwind\ndeclare ptr @getenv(ptr) nounwind\n"
+    ir.push("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
+    ir.push("@.scrub_env = private unnamed_addr constant [15 x i8] c\"BLOOD_RT_SCRUB\\00\", align 1\n")
+    ir.push("define hidden fastcc i8 $FFI_TEST_RELEASE(i64 %p, i64 %n) nounwind {\nentry:\n  %ptr = inttoptr i64 %p to ptr\n")
+    ir.push("  %e = call ptr @getenv(ptr nonnull @.scrub_env)\n  %has = icmp ne ptr %e, null\n  br i1 %has, label %c0, label %done\n")
+    ir.push("c0:\n  %b0 = load i8, ptr %e, align 1\n  %one = icmp eq i8 %b0, 49\n  br i1 %one, label %c1, label %done\n")
+    ir.push("c1:\n  %e1 = getelementptr inbounds i8, ptr %e, i64 1\n  %b1 = load i8, ptr %e1, align 1\n  %end = icmp eq i8 %b1, 0\n  br i1 %end, label %fill, label %done\n")
+    ir.push("fill:\n  call void @llvm.memset.p0.i64(ptr nonnull align 1 %ptr, i8 -35, i64 %n, i1 true)\n  br label %done\n")
+    ir.push("done:\n  call void @free(ptr %ptr)\n  ret i8 0\n}\n")
+    ir
+}
+
+priv fn ffi_sink_ctx(uses_arena: bool) -> (FnCtx, FnEmitter, EmitMemo, BirModule) {
+    let m = empty_module()
+    m.refs = [tcallee(1), tlayout(2), tlayout(3), tcallee(4)]
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Str,
+        BirTypeNode.View { elem: 3 },
+        BirTypeNode.Buf { elem: 1 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: [BirField { name: "data", ty: 5, align: 0 }, BirField { name: "len", ty: 2, align: 0 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0 },
+        BirStructDef { def: 2, fields: [BirField { name: "bytes", ty: 6, align: 0 }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0 },
+    ]
+    m.struct_order = [1, 2]
+    m.runtime = [BirName { def: 3, name: "std.rt.arena_alloc" }, BirName { def: 0, name: "std.rt.str_utf8_valid" }]
+    let f = sample_wire_or_empty().module.functions[0].function.clone()
+    f.return_type = 2
+    f.reg_types = [2]
+    f.uses_arena = uses_arena
+    f.params = [
+        BirParam { name: "s", slot: 0, ty: 3, convention: ParamConvention.Read },
+        BirParam { name: "vs", slot: 1, ty: 4, convention: ParamConvention.Read },
+        BirParam { name: "pool", slot: 2, ty: 7, convention: ParamConvention.Inout },
+    ]
+    f.slots = [
+        BirSlot { id: 0, name: "s", ty: 3, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "vs", ty: 4, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "pool", ty: 7, kind: BirSlotKind.ParamInout },
+    ]
+    let flags = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo(m)
+    let c = FnCtx {
+        f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f),
+        ownership: FnOwnership { slots: [flags, flags, flags], regs: [flags], blocks: [] },
+        strings: static_strings(),
+    }
+    let fe = FnEmitter {
+        frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%s0" }, SlotStorage.Ptr { name: "%s1" }, SlotStorage.Ptr { name: "%s2" }], regs: ["%r0"], next: 0 },
+        key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init, SlotState.Init, SlotState.Init], moved: [], at: Option.None,
+    }
+    (c, fe, memo, m)
+}
+
+test "ffi/cargs and ffi/ccall emit zero-copy str/view str, 256B+Arena CStr, and StringPool UTF-8 epilogue" {
+    let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = ffi_sink_ctx(true)
+    let sig_view = CSignature {
+        symbol: "c_str_sum", kind: FfiKind.Plain,
+        params: [CParam.Slice { writable: false }, CParam.Slice { writable: false }],
+        ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let ir_view = ""
+    c_call(mut ir_view, mut fe, c, m, mut memo, 0, Option.None, sig_view, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+        BirCallArg.ByPlace { place: BirPlace { root: 1, projections: [] }, convention: ParamConvention.Read },
+    ])?
+    assert ir_view.contains("call i64 (ptr, i64, ptr, i64) @c_str_sum(")
+    assert !ir_view.contains("@memchr") && !ir_view.contains("@malloc")
+
+    let sig_cstr = CSignature {
+        symbol: "c_open_path", kind: FfiKind.Plain,
+        params: [CParam.CStr], ret: CRet.Int { scalar: BirScalar.U64 },
+        errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let ir_cstr = ""
+    c_call(mut ir_cstr, mut fe, c, m, mut memo, 0, Option.None, sig_cstr, [
+        BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read },
+    ])?
+    assert ir_cstr.contains("icmp ult i64") && ir_cstr.contains(", 256")
+    assert ir_cstr.contains("@__blood_arena_wm") && !ir_cstr.contains("@malloc") && !ir_cstr.contains("@free")
+
+    let sig_pool = CSignature {
+        symbol: "c_fill_pool", kind: FfiKind.Plain,
+        params: [CParam.StructPtr { writable: true, nullable: false }],
+        ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let ir_pool = ""
+    c_call(mut ir_pool, mut fe, c, m, mut memo, 0, Option.None, sig_pool, [
+        BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Inout },
+    ])?
+    let sym_utf8 = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    assert ir_pool.contains("call fastcc i1 ${sym_utf8}(i64 %spaddr_")
+    assert ir_pool.contains("@__blood_trap_utf8_boundary")
+}
+
+test "Clang C11 round-trip verifies 0->1 MiB Bytes/Vec sinks, UTF-8 trap, @budget charge/trap, and zero-copy str" {
+    let sink_ir = unit_ffi_sink_ir(FFI_TEST_RELEASE, RtMode.Program)
+    assert sink_ir.contains("define hidden ptr @blood_bytes_extend(")
+    assert sink_ir.contains("define hidden ptr @blood_vec_extend(")
+    assert sink_ir.contains("define hidden i1 @blood_utf8_valid(")
+
+    let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = ffi_sink_ctx(false)
+    let body_pool = ""
+    c_call(mut body_pool, mut fe, c, m, mut memo, 0, Option.None, CSignature {
+        symbol: "c_fill_pool", kind: FfiKind.Plain,
+        params: [CParam.StructPtr { writable: true, nullable: false }],
+        ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [],
+    }, [BirCallArg.ByPlace { place: BirPlace { root: 2, projections: [] }, convention: ParamConvention.Inout }])?
+    let body_str = ""
+    c_call(mut body_str, mut fe, c, m, mut memo, 0, Option.None, CSignature {
+        symbol: "c_str_sum", kind: FfiKind.Plain,
+        params: [CParam.Slice { writable: false }],
+        ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [],
+    }, [BirCallArg.ByPlace { place: BirPlace { root: 0, projections: [] }, convention: ParamConvention.Read }])?
+
+    let sym_utf8 = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    let call_ir = "source_filename = \"ffi_ccall_probe\"\n"
+    call_ir.push("@.site_.fn_01000000000000000000000000000000_-1 = private constant [2 x i8] c\"s\\00\"\n")
+    call_ir.push("@.site_0_1 = private constant [2 x i8] c\"s\\00\"\n")
+    call_ir.push("declare void @c_fill_pool(ptr noalias nocapture) nounwind\n")
+    call_ir.push("declare i64 @c_str_sum(ptr nocapture readonly, i64) nounwind\n")
+    call_ir.push("declare i1 @blood_utf8_valid(ptr, i64) nounwind\n")
+    call_ir.push("define internal fastcc i1 $sym_utf8(i64 %addr, i64 %len) #0 {\nentry:\n  %p = inttoptr i64 %addr to ptr\n  %ok = call i1 @blood_utf8_valid(ptr %p, i64 %len)\n  ret i1 %ok\n}\n\n")
+    call_ir.push("declare hidden void @__blood_trap_utf8_boundary(ptr) cold noreturn nounwind\n\n")
+    call_ir.push("define void @blood_probe_pool(ptr %s2) #0 {\nentry:\n$body_pool  ret void\n}\n\n")
+    call_ir.push("define i64 @blood_probe_str(ptr %s0) #0 {\nentry:\n$body_str  ret i64 %r0\n}\n\n$UNIT_ATTRS")
+
+    if std.os.linux() { provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-ffi-sink-c11")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/sink_rt.ll", sink_ir)?
+        shard_test_write("$dir/release.ll", ffi_test_release_ir())?
+        shard_test_write("$dir/ccall.ll", call_ir)?
+        let h = "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <string.h>\n#include <stdlib.h>\n#include <malloc.h>\n#include <unistd.h>\n#include <sys/wait.h>\n"
+        h.push("_Thread_local uint64_t __blood_heap_allocs = 0;\n_Thread_local uint64_t __blood_heap_deadline = UINT64_MAX;\n")
+        h.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
+        h.push("void __blood_trap_utf8_boundary(const void *s) { (void)s; _exit(43); }\n")
+        h.push("void __blood_trap_heap_budget_exceeded(const void *s) { (void)s; _exit(44); }\n")
+        h.push("typedef struct { void *data; uint64_t data_len; uint64_t cap; uint64_t len; } blood_bytes_t;\n")
+        h.push("typedef struct { void *data; uint64_t len; uint64_t cap; } blood_vec_t;\n")
+        h.push("typedef struct { uint32_t off; uint32_t len; } blood_span_t;\n")
+        h.push("typedef struct { uint64_t a; uint64_t b; } AppRow;\n")
+        h.push("typedef struct { const uint8_t *ptr; uint64_t len; uint64_t cap; } blood_str_t;\n")
+        h.push("extern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\n")
+        h.push("extern uint8_t *blood_bytes_base(blood_bytes_t *out);\n")
+        h.push("extern void *blood_vec_extend(blood_vec_t *v, size_t count, size_t esz, size_t eal);\n")
+        h.push("extern bool blood_utf8_valid(const uint8_t *p, size_t n);\n")
+        h.push("extern void blood_probe_pool(blood_bytes_t *pool);\n")
+        h.push("extern uint64_t blood_probe_str(blood_str_t *s);\n")
+        h.push("static int g_bad_utf8 = 0;\n")
+        h.push("static blood_span_t strpool_push(blood_bytes_t *p, const char *s, size_t n) {\n")
+        h.push("  uint8_t *dst = blood_bytes_extend(p, n);\n  uint32_t off = (uint32_t)((uintptr_t)dst - (uintptr_t)blood_bytes_base(p));\n")
+        h.push("  if (n > 0) memcpy(dst, s, n);\n  return (blood_span_t){ off, (uint32_t)n };\n}\n")
+        h.push("void c_fill_pool(blood_bytes_t *p) {\n  if (!g_bad_utf8) { static const uint8_t ok[13] = { 'h','e','l','l','o','-',0xce,0xbb,'-',0xf0,0x9f,0x94,0xa5 }; (void)strpool_push(p, (const char *)ok, 13); }\n")
+        h.push("  else { static const uint8_t bad[3] = { 0xed, 0xa0, 0x80 }; uint8_t *d = blood_bytes_extend(p, 3); memcpy(d, bad, 3); }\n}\n")
+        h.push("uint64_t c_str_sum(const uint8_t *p, size_t n) { uint64_t acc = n * 1000ULL; for (size_t i = 0; i < n; i++) acc += p[i]; return acc; }\n")
+        h.push("static int expect_exit(void (*f)(void), int code) { pid_t p = fork(); if (!p) { f(); _exit(0); } int st = 0; waitpid(p, &st, 0); return WIFEXITED(st) && WEXITSTATUS(st) == code; }\n")
+        h.push("static void trap_utf8(void) { blood_bytes_t pool = {0,0,0,0}; g_bad_utf8 = 1; blood_probe_pool(&pool); }\n")
+        h.push("static void trap_budget(void) { blood_bytes_t b = {0,0,0,0}; __blood_heap_allocs = 0; __blood_heap_deadline = 2;\n  (void)blood_bytes_extend(&b, 64); (void)blood_bytes_extend(&b, 128); (void)blood_bytes_extend(&b, 256); }\n")
+        h.push("int main(void) {\n")
+        h.push("  blood_bytes_t b = {0,0,0,0};\n")
+        h.push("  for (size_t k = 0; k < 256; k++) { uint8_t *p = blood_bytes_extend(&b, 4096); memset(p, (int)(k & 0xff), 4096); }\n")
+        h.push("  if (b.len != 1048576 || b.cap < 1048576 || b.data_len != b.cap || ((uintptr_t)blood_bytes_base(&b) & 63) != 0) return 1;\n")
+        h.push("  const uint8_t *base = blood_bytes_base(&b);\n  for (size_t k = 0; k < 256; k++) if (base[k * 4096] != (uint8_t)(k & 0xff) || base[k * 4096 + 4095] != (uint8_t)(k & 0xff)) return 2;\n")
+        h.push("  free(b.data);\n")
+        h.push("  blood_vec_t v = {0,0,0};\n")
+        h.push("  for (uint64_t k = 0; k < 65536; k += 256) { AppRow *rows = (AppRow *)blood_vec_extend(&v, 256, sizeof(AppRow), _Alignof(AppRow));\n    for (uint64_t j = 0; j < 256; j++) { rows[j].a = k + j; rows[j].b = (k + j) * 3; } }\n")
+        h.push("  if (v.len != 65536 || v.cap < 65536) return 4;\n  const AppRow *all = (const AppRow *)v.data;\n  if (all[0].a != 0 || all[65535].a != 65535 || all[65535].b != 65535ULL * 3) return 5;\n  free(v.data);\n")
+        h.push("  blood_vec_t cls = {0,0,0}; uint64_t *cw = (uint64_t *)blood_vec_extend(&cls, 64, 8, 8);\n")
+        h.push("  if (cls.len != 64 || cls.cap != 64 || ((uintptr_t)cw & 15) != 0) return 11;\n")
+        h.push("  if (malloc_usable_size(cls.data) < 1024) return 12;\n")
+        h.push("  for (uint64_t i = 0; i < 64; i++) cw[i] = i;\n  free(cls.data);\n")
+        h.push("  blood_bytes_t fast = {0,0,0,0}; __blood_heap_allocs = 0; __blood_heap_deadline = 1;\n")
+        h.push("  (void)blood_bytes_extend(&fast, 16); (void)blood_bytes_extend(&fast, 16); (void)blood_bytes_extend(&fast, 16);\n")
+        h.push("  if (__blood_heap_allocs != 1 || fast.len != 48) return 6;\n  free(fast.data); __blood_heap_deadline = UINT64_MAX;\n")
+        // `Bytes.of_vec` leaves `data_len == len < cap`: an extend that fits must raise `data_len` too.
+        h.push("  { uint8_t *d = (uint8_t *)malloc(64); blood_bytes_t ov = { d, 2, 64, 2 }; (void)blood_bytes_extend(&ov, 10);\n    if (ov.len != 12 || ov.data_len != 12 || ov.cap != 64) return 13; free(d); }\n")
+        h.push("  if (!expect_exit(trap_budget, 44)) return 7;\n")
+        h.push("  blood_bytes_t pool = {0,0,0,0}; g_bad_utf8 = 0; blood_probe_pool(&pool);\n")
+        h.push("  if (pool.len != 13) return 8;\n  free(pool.data);\n  if (!expect_exit(trap_utf8, 43)) return 9;\n")
+        h.push("  static const uint8_t msg[5] = { 'b', 'l', 'o', 'o', 'd' };\n")
+        h.push("  blood_str_t bs = { msg, 5, 0 };\n  if (blood_probe_str(&bs) != 5000ULL + 'b' + 'l' + 'o' + 'o' + 'd') return 10;\n")
+        h.push("  return 0;\n}\n")
+        shard_test_write("$dir/harness.c", h)?
+        let out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/harness.c\" \"$$1/sink_rt.ll\" \"$$1/release.ll\" \"$$1/ccall.ll\" -o \"$$1/run\" && \"$$1/run\" && echo OK", "sh", dir.clone()])?
+        assert out.contains("OK")
+    } }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct FfiRawVec { data: u64, len: u64, cap: u64 }
+
+@derive(Copy)
+@repr(C)
+pub struct FfiRawBytes { data: u64, data_len: u64, cap: u64, len: u64 }
+
+pub extern service FfiSinkDl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, sym: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+    fn call_vec(mut v: FfiRawVec, mut dummy: u64, nmemb: u64, size: u64, cmp: u64) -> u64 = "bsearch";
+    fn call_bytes(mut b: FfiRawBytes, mut dummy: u64, nmemb: u64, size: u64, cmp: u64) -> u64 = "bsearch";
+}
+
+priv fn ffi_sink_drop_pair(fn_vec: u64, fn_bytes: u64, fn_grow: u64) -> bool needs { FfiSinkDl } {
+    let dummy: u64 = 0
+    let v = FfiRawVec { data: 0, len: 0, cap: 0 }
+    let _ = FfiSinkDl.call_vec(mut v, mut dummy, 1, 1, fn_vec)
+    let ok_v: bool = v.data != 0 && v.len == 1 && v.cap == 4
+    let b = FfiRawBytes { data: 0, data_len: 0, cap: 0, len: 0 }
+    let _ = FfiSinkDl.call_bytes(mut b, mut dummy, 1, 1, fn_bytes)
+    let ok_b: bool = b.data != 0 && b.data_len == 64 && b.cap == 64 && b.len == 10
+    let g = FfiRawVec { data: 0, len: 0, cap: 0 }
+    let _ = FfiSinkDl.call_vec(mut g, mut dummy, 1, 1, fn_vec)
+    let _ = FfiSinkDl.call_vec(mut g, mut dummy, 1, 1, fn_grow)
+    let ok_g: bool = g.data != 0 && g.len == 9 && g.cap == 16
+    if v.data != 0 { std.rt.buf_free_sized(v.data, v.cap, 8u64) }
+    if b.data != 0 { std.rt.buf_free_sized(b.data, b.cap, 1u64) }
+    if g.data != 0 { std.rt.buf_free_sized(g.data, g.cap, 8u64) }
+    ok_v && ok_b && ok_g
+}
+
+test "FFI buf_grow rounds a block up to its std.rt class and scrubs freed blocks under BLOOD_RT_SCRUB=1" {
+    let sink_ir = unit_ffi_sink_ir(FFI_TEST_RELEASE, RtMode.Program)
+    assert sink_ir.contains("%le32 = icmp ule i64 %tot_v, 32")
+    assert sink_ir.contains("%le512 = icmp ule i64 %tot_v, 512")
+    assert sink_ir.contains("%le4096 = icmp ule i64 %tot_v, 4096")
+    assert sink_ir.contains("%asz = select i1 %le32, i64 32, i64 %s1")
+    assert sink_ir.contains("%otot = add i64 %oib, 8\n  %oi = ptrtoint ptr %old_ptr to i64\n  %rel = call fastcc i8 @__blood_ffi_test_release(i64 %oi, i64 %otot)")
+    assert !sink_ir.contains("@free(") && !sink_ir.contains("BLOOD_RT_SCRUB")
+
+    if std.os.linux() { provide { std.os.Libc } { provide { FfiSinkDl } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-ffi-grow-class")?
+        shard_test_write("$dir/sink_rt.ll", sink_ir)?
+        shard_test_write("$dir/release.ll", ffi_test_release_ir())?
+        shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+
+        let dl_c = "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n#include <unistd.h>\n"
+        dl_c.push("_Thread_local uint64_t __blood_heap_allocs = 0;\n_Thread_local uint64_t __blood_heap_deadline = UINT64_MAX;\n")
+        dl_c.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
+        dl_c.push("void __blood_trap_heap_budget_exceeded(const void *s) { (void)s; _exit(44); }\n")
+        dl_c.push("typedef struct { void *data; uint64_t data_len; uint64_t cap; uint64_t len; } blood_bytes_t;\n")
+        dl_c.push("typedef struct { void *data; uint64_t len; uint64_t cap; } blood_vec_t;\n")
+        dl_c.push("extern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\n")
+        dl_c.push("extern void *blood_vec_extend(blood_vec_t *v, size_t count, size_t esz, size_t eal);\n")
+        dl_c.push("int fill_small_vec(const void *k, const void *b) { (void)b; uint64_t *p = (uint64_t *)blood_vec_extend((blood_vec_t *)(uintptr_t)k, 1, 8, 8); p[0] = 0x1122334455667788ULL; return 0; }\n")
+        dl_c.push("int fill_small_bytes(const void *k, const void *b) { (void)b; uint8_t *p = blood_bytes_extend((blood_bytes_t *)(uintptr_t)k, 10); memcpy(p, \"0123456789\", 10); return 0; }\n")
+        dl_c.push("int grow_small_vec(const void *k, const void *b) { (void)b; uint64_t *p = (uint64_t *)blood_vec_extend((blood_vec_t *)(uintptr_t)k, 8, 8, 8); for (uint64_t i = 0; i < 8; i++) p[i] = 100ULL + i; return 0; }\n")
+        shard_test_write("$dir/dl_helper.c", dl_c)?
+        let _ = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -shared -fPIC -O2 \"$$1/dl_helper.c\" \"$$1/sink_rt.ll\" \"$$1/release.ll\" -o \"$$1/libffi_grow.so\"", "sh", dir.clone()])?
+
+        let (handle, fn_vec, fn_bytes, fn_grow): (u64, u64, u64, u64) = provide { Arena } {
+            let so_p = std.ffi.CStr.from_str("$dir/libffi_grow.so")?
+            let h = FfiSinkDl.dlopen(so_p, 2)
+            assert h != 0
+            let fv = FfiSinkDl.dlsym(h, std.ffi.CStr.from_str("fill_small_vec")?)
+            let fb = FfiSinkDl.dlsym(h, std.ffi.CStr.from_str("fill_small_bytes")?)
+            let fg = FfiSinkDl.dlsym(h, std.ffi.CStr.from_str("grow_small_vec")?)
+            (h, fv, fb, fg)
+        }
+        assert fn_vec != 0 && fn_bytes != 0 && fn_grow != 0
+        for iter in 0..16 {
+            assert ffi_sink_drop_pair(fn_vec, fn_bytes, fn_grow)
+            let w1: Vec<u64> = Vec.with_capacity<u64>(15)
+            for i in 0..15 { w1.push(iter * 100u64 + i * 1000u64 + 7u64) }
+            let w2: Vec<u64> = Vec.with_capacity<u64>(15)
+            for i in 0..15 { w2.push(iter * 100u64 + i * 2000u64 + 9u64) }
+            let w3: Vec<u64> = Vec.with_capacity<u64>(31)
+            for i in 0..31 { w3.push(iter * 100u64 + i * 3000u64 + 11u64) }
+            assert w1.len() == 15 && w2.len() == 15 && w3.len() == 31
+            for i in 0..15 {
+                assert w1[i] == iter * 100u64 + i * 1000u64 + 7u64
+                assert w2[i] == iter * 100u64 + i * 2000u64 + 9u64
+            }
+            for i in 0..31 { assert w3[i] == iter * 100u64 + i * 3000u64 + 11u64 }
+        }
+        let _ = FfiSinkDl.dlclose(handle)
+
+        let asan_c = "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdlib.h>\n"
+        asan_c.push("typedef struct { void *data; uint64_t data_len; uint64_t cap; uint64_t len; } blood_bytes_t;\n")
+        asan_c.push("typedef struct { void *data; uint64_t len; uint64_t cap; } blood_vec_t;\n")
+        asan_c.push("extern uint8_t *blood_bytes_extend(blood_bytes_t *out, size_t n);\n")
+        asan_c.push("extern void *blood_vec_extend(blood_vec_t *v, size_t count, size_t esz, size_t eal);\n")
+        asan_c.push("static size_t blood_block(size_t tot) { size_t s = 32; while (s < tot) s <<= 1; return s > 4096 ? tot : s; }\n")
+        asan_c.push("static int fill_and_verify(void *p, size_t words) { uint64_t *u = (uint64_t *)p; for (size_t i = 0; i < words; i++) u[i] = 0xA5A50000ULL + (uint64_t)i; u[words] = 0; for (size_t i = 0; i < words; i++) if (u[i] != 0xA5A50000ULL + (uint64_t)i) return 0; return u[words] == 0; }\n")
+        asan_c.push("int main(void) {\n")
+        asan_c.push("  blood_vec_t v0 = {0,0,0}; uint64_t *vp = (uint64_t *)blood_vec_extend(&v0, 1, 8, 8); vp[0] = 42;\n")
+        asan_c.push("  if (v0.cap != 4 || !fill_and_verify(v0.data, blood_block(v0.cap * 8 + 8) / 8 - 1)) return 1; free(v0.data);\n")
+        asan_c.push("  blood_bytes_t b0 = {0,0,0,0}; uint8_t *bp = blood_bytes_extend(&b0, 10); memcpy(bp, \"0123456789\", 10);\n")
+        asan_c.push("  if (b0.cap != 64 || !fill_and_verify(b0.data, blood_block(b0.cap + 8) / 8 - 1)) return 2; free(b0.data);\n")
+        asan_c.push("  blood_vec_t v1 = {0,0,0}; (void)blood_vec_extend(&v1, 16, 8, 8);\n")
+        asan_c.push("  if (v1.cap != 16 || !fill_and_verify(v1.data, blood_block(v1.cap * 8 + 8) / 8 - 1)) return 3; free(v1.data);\n")
+        asan_c.push("  blood_vec_t v2 = {0,0,0}; (void)blood_vec_extend(&v2, 32, 8, 8);\n")
+        asan_c.push("  if (v2.cap != 32 || !fill_and_verify(v2.data, blood_block(v2.cap * 8 + 8) / 8 - 1)) return 4; free(v2.data);\n")
+        asan_c.push("  blood_vec_t vg = {0,0,0}; uint64_t *g0 = (uint64_t *)blood_vec_extend(&vg, 1, 8, 8); g0[0] = 99;\n")
+        asan_c.push("  uint64_t *g1 = (uint64_t *)blood_vec_extend(&vg, 8, 8, 8); g1[7] = 77;\n")
+        asan_c.push("  if (vg.len != 9 || ((uint64_t *)vg.data)[0] != 99 || ((uint64_t *)vg.data)[8] != 77) return 5; free(vg.data);\n")
+        asan_c.push("  return 0;\n}\n")
+        shard_test_write("$dir/asan_harness.c", asan_c)?
+        let asan_out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -fsanitize=address -O2 \"$$1/asan_harness.c\" \"$$1/sink_rt.ll\" \"$$1/release.ll\" \"$$1/rt.ll\" -o \"$$1/asan_run\" && BLOOD_RT_SCRUB=0 \"$$1/asan_run\" && BLOOD_RT_SCRUB= \"$$1/asan_run\" && BLOOD_RT_SCRUB=1 \"$$1/asan_run\" && echo ASAN_OK", "sh", dir.clone()])?
+        assert asan_out.contains("ASAN_OK")
+
+        let spy_c = "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n#include <stdlib.h>\n#include <unistd.h>\n"
+        spy_c.push("_Thread_local uint64_t __blood_heap_allocs = 0;\n_Thread_local uint64_t __blood_heap_deadline = UINT64_MAX;\n")
+        spy_c.push("void __blood_trap_arena_out_of_memory(const void *s) { (void)s; _exit(41); }\n")
+        spy_c.push("void __blood_trap_heap_budget_exceeded(const void *s) { (void)s; _exit(44); }\n")
+        spy_c.push("typedef struct { void *data; uint64_t len; uint64_t cap; } blood_vec_t;\n")
+        spy_c.push("extern void *blood_vec_extend(blood_vec_t *v, size_t count, size_t esz, size_t eal);\n")
+        spy_c.push("static void *g_expect = NULL; static int g_all_dd = -1; static uint64_t g_first = 0;\n")
+        spy_c.push("void free(void *p) { if (p != NULL && p == g_expect) { const uint8_t *b = (const uint8_t *)p; g_all_dd = 1; for (size_t i = 0; i < 40; i++) if (b[i] != 0xDD) g_all_dd = 0; memcpy(&g_first, p, 8); } }\n")
+        spy_c.push("int main(void) {\n")
+        spy_c.push("  blood_vec_t v = {0,0,0}; uint64_t *p0 = (uint64_t *)blood_vec_extend(&v, 1, 8, 8); p0[0] = 0x1122334455667788ULL;\n")
+        spy_c.push("  g_expect = v.data; (void)blood_vec_extend(&v, 8, 8, 8);\n")
+        spy_c.push("  const char *env = getenv(\"BLOOD_RT_SCRUB\"); int want = (env != NULL && env[0] == '1' && env[1] == '\\0');\n")
+        spy_c.push("  if (want) return (g_all_dd == 1) ? 0 : 1;\n")
+        spy_c.push("  return (g_all_dd == 0 && g_first == 0x1122334455667788ULL) ? 0 : 2;\n}\n")
+        shard_test_write("$dir/spy.c", spy_c)?
+        let spy_out = shard_test_command(["-c", "$cc -std=c11 -Wall -Wextra -Werror -Wno-override-module -O2 \"$$1/spy.c\" \"$$1/sink_rt.ll\" \"$$1/release.ll\" -o \"$$1/spy_run\" && BLOOD_RT_SCRUB=1 \"$$1/spy_run\" && BLOOD_RT_SCRUB=0 \"$$1/spy_run\" && BLOOD_RT_SCRUB= \"$$1/spy_run\" && echo SPY_OK", "sh", dir.clone()])?
+        assert spy_out.contains("SPY_OK")
+
+        std.os.remove_all(dir)?
+    } } }
+}

@@ -1,0 +1,477 @@
+/// LZ4 Frame Format v1.6.4 encoder and decoder.
+/// Supports independent blocks (`64 KiB`, `256 KiB`, `1 MiB`, `4 MiB`), linked-block decoding
+/// (via a 64 KiB sliding history prefix), uncompressed blocks, optional content size, optional
+/// block and content XXH32 checksums, legacy frames (`0x184c_2102`, `lz4 -l`, decode-only,
+/// including the v1.6.5 zero-size end marker), skippable frames, and concatenated frames.
+namespace lz4
+
+priv const FRAME_MAGIC: u32 = 0x184d_2204u32
+priv const LEGACY_MAGIC: u32 = 0x184c_2102
+priv const SKIP_MAGIC_MIN: u32 = 0x184d_2a50u32
+priv const SKIP_MAGIC_MAX: u32 = 0x184d_2a5fu32
+priv const BLOCK_UNCOMPRESSED_BIT: u32 = 0x8000_0000u32
+priv const LINKED_HIST: u64 = 65_536u64
+priv const LEGACY_BLOCK_SIZE: u64 = 8_388_608
+
+@inline(always)
+priv fn is_skippable_magic(magic: u32) -> bool {
+    magic >= SKIP_MAGIC_MIN && magic <= SKIP_MAGIC_MAX
+}
+
+@inline(always)
+priv fn is_frame_magic(magic: u32) -> bool {
+    magic == FRAME_MAGIC || magic == LEGACY_MAGIC || is_skippable_magic(magic)
+}
+
+@inline(always)
+priv fn block_size_bytes(bs: BlockSize) -> u64 {
+    match bs {
+        .K64 => 65_536u64,
+        .K256 => 262_144u64,
+        .M1 => 1_048_576u64,
+        .M4 => 4_194_304u64,
+    }
+}
+
+@inline(always)
+priv fn block_size_id(bs: BlockSize) -> u8 {
+    match bs {
+        .K64 => 4u8,
+        .K256 => 5u8,
+        .M1 => 6u8,
+        .M4 => 7u8,
+    }
+}
+
+priv fn decode_block_size(bd: u8) -> u64 fails { Error } {
+    if (bd & 0x8fu8) != 0u8 { fail Error.Corrupt }
+    let id: u8 = (bd >> 4u8) & 7u8
+    match id {
+        4u8 => 65_536u64,
+        5u8 => 262_144u64,
+        6u8 => 1_048_576u64,
+        7u8 => 4_194_304u64,
+        _ => fail Error.UnsupportedFeature,
+    }
+}
+
+@inline(always)
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push(v.to_u8())
+    out.push((v >> 8u32).to_u8())
+    out.push((v >> 16u32).to_u8())
+    out.push((v >> 24u32).to_u8())
+}
+
+priv fn ensure_tmp(mut scratch: CompressScratch, need: u64) {
+    if scratch.tmp.len() < need {
+        scratch.tmp = std.buf.filled<u8>(need, 0u8)
+    }
+}
+
+priv fn ensure_work(mut scratch: DecompressScratch, need: u64, keep_from: u64, keep_hist: u64) {
+    let cur: u64 = scratch.work.len()
+    if cur < need {
+        let doubled: u64 = if cur > std.u64.MAX / 2u64 { need } else { cur * 2u64 }
+        let cap: u64 = std.num.max<u64>(need, std.num.max<u64>(doubled, 4_096u64))
+        let next: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+        if keep_hist > 0u64 {
+            next.copy_from_slice(0u64, scratch.work.slice_u8(keep_from, keep_from + keep_hist), 0u64, keep_hist)
+        }
+        scratch.work = move next
+    }
+}
+
+/// Ensures `scratch.work` has at least `need_out` bytes available starting at `hist_end` while
+/// preserving the trailing `min(hist_end, LINKED_HIST)` history bytes when `!indep`. Compacts at
+/// most once per `LINKED_HIST` decoded bytes by keeping capacity at `>= 2 * LINKED_HIST + need_out`
+/// once the 64 KiB history window is full.
+priv fn ensure_work_slide(mut scratch: DecompressScratch, need_out: u64, mut hist_end: u64, indep: bool) {
+    if indep {
+        hist_end = 0u64
+        ensure_work(mut scratch, need_out, 0u64, 0u64)
+        return
+    }
+    let cur: u64 = scratch.work.len()
+    if need_out <= cur && hist_end <= cur - need_out {
+        return
+    }
+    let hist_start: u64 = if hist_end > LINKED_HIST { hist_end - LINKED_HIST } else { 0u64 }
+    let keep: u64 = hist_end - hist_start
+    if keep == LINKED_HIST {
+        let target: u64 = 2u64 * LINKED_HIST + need_out
+        if cur < target {
+            ensure_work(mut scratch, target, hist_start, keep)
+        } else if hist_start > 0u64 {
+            scratch.work.copy_within(0u64, hist_start, keep)
+        }
+        hist_end = keep
+    } else {
+        ensure_work(mut scratch, hist_end + need_out, 0u64, hist_end)
+    }
+}
+
+/// Appends one LZ4 Frame Format v1.6.4 frame containing `src` onto `out`, returning bytes written.
+@overflow(wrap)
+pub fn compress_frame_with_scratch_into(
+    src: [u8], options: FrameOptions, mut scratch: CompressScratch, mut out: Vec<u8>,
+) -> u64 {
+    let start_len: u64 = out.len()
+    let bsize: u64 = block_size_bytes(options.block_size)
+    let n: u64 = src.len
+    let max_blk: u64 = std.num.min<u64>(n, bsize)
+    let blocks: u64 = if n == 0u64 { 0u64 } else { (n + bsize - 1u64) / bsize }
+    // Every block writes at most `take` payload bytes (falling back to uncompressed), plus 4B size
+    // and optional 4B block checksum; frame wrapper is at most 15B header + 4B EndMark + 4B CC.
+    let est: u64 = 23u64 + n + blocks * (if options.block_checksum { 8u64 } else { 4u64 })
+    out.reserve_u8(est)
+
+    // Frame header: magic (4) + FLG (1) + BD (1) + optional C.Size (8) + HC (1).
+    let flg: u8 = 0x60u8 // version=01, B.Indep=1
+        | (if options.block_checksum { 0x10u8 } else { 0u8 })
+        | (if options.content_size { 0x08u8 } else { 0u8 })
+        | (if options.content_checksum { 0x04u8 } else { 0u8 })
+    let bd: u8 = block_size_id(options.block_size) << 4u8
+    let hdr = [0u8; 10]
+    hdr[0] = flg
+    hdr[1] = bd
+    let hlen: u64 = 2u64
+    if options.content_size {
+        let sz: u64 = n
+        for i: u64 in 0u64..8u64 {
+            hdr[2u64 + i] = (sz >> (i * 8u64)).to_u8()
+        }
+        hlen = 10u64
+    }
+    let hc: u8 = ((xxh32(hdr[0u64..hlen], 0u32) >> 8u32) & 0xffu32).to_u8()
+    push_u32_le(mut out, FRAME_MAGIC)
+    out.push_bytes(hdr[0u64..hlen])
+    out.push(hc)
+
+    let xh: Xxh32 = Xxh32.new(0u32)
+    let has_cc: bool = options.content_checksum
+    if max_blk > 1u64 {
+        ensure_tmp(mut scratch, max_blk - 1u64)
+    }
+    let tmp_buf: buf<u8> = std.mem.replace<buf<u8>>(mut scratch.tmp, std.buf.new<u8>())
+    defer { scratch.tmp = move tmp_buf }
+
+    let at: u64 = 0u64
+    while at < n {
+        let take: u64 = std.num.min<u64>(bsize, n - at)
+        let chunk: [u8] = src[at..at + take]
+        if has_cc { xh.update(chunk) }
+        // Fast path: compress directly into `tmp_buf` with cap `take - 1` so incompressible
+        // blocks immediately fall back to raw (uncompressed) storage with zero wasted work.
+        let wrote: u64 = if take > 1u64 {
+            let tmp_s: [u8] = tmp_buf.slice_u8_mut(0u64, take - 1u64)
+            compress_block_try(chunk, mut tmp_s, options.acceleration, mut scratch)
+        } else {
+            OVERFLOW_SENTINEL
+        }
+        if wrote < take {
+            push_u32_le(mut out, wrote.to_u32())
+            let cbytes: [u8] = tmp_buf.slice_u8(0u64, wrote)
+            out.push_bytes(cbytes)
+            if options.block_checksum { push_u32_le(mut out, xxh32(cbytes, 0u32)) }
+        } else {
+            push_u32_le(mut out, take.to_u32() | BLOCK_UNCOMPRESSED_BIT)
+            out.push_bytes(chunk)
+            if options.block_checksum { push_u32_le(mut out, xxh32(chunk, 0u32)) }
+        }
+        at += take
+    }
+
+    // EndMark
+    push_u32_le(mut out, 0u32)
+    if has_cc { push_u32_le(mut out, xh.finish()) }
+    out.len() - start_len
+}
+
+@derive(Copy)
+priv struct FrameHeader {
+    priv legacy: bool
+    priv indep: bool
+    priv has_bc: bool
+    priv has_cs: bool
+    priv has_cc: bool
+    priv bsize: u64
+    priv claimed_cs: u64
+}
+
+@derive(Copy)
+priv struct FrameBlock {
+    priv uncomp: bool
+    priv start: u64
+    priv len: u64
+}
+
+priv fn next_frame_header(src: [u8], mut ip: u64) -> Option<FrameHeader> fails { Error } {
+    let slen: u64 = src.len()
+    while ip < slen {
+        if slen - ip < 4u64 { fail Error.Truncated }
+        let magic: u32 = std.bytes.load_u32_le(src, ip)
+        ip += 4u64
+        if is_skippable_magic(magic) {
+            if slen - ip < 4u64 { fail Error.Truncated }
+            let skip: u64 = std.bytes.load_u32_le(src, ip).to_u64()
+            ip += 4u64
+            if skip > slen - ip { fail Error.Truncated }
+            ip += skip
+            continue
+        }
+        if magic == LEGACY_MAGIC {
+            return .Some(FrameHeader {
+                legacy: true,
+                indep: true,
+                has_bc: false,
+                has_cs: false,
+                has_cc: false,
+                bsize: LEGACY_BLOCK_SIZE,
+                claimed_cs: 0,
+            })
+        }
+        if magic != FRAME_MAGIC { fail Error.BadMagic }
+        if slen - ip < 3u64 { fail Error.Truncated }
+        let hdr_start: u64 = ip
+        let flg: u8 = src[ip]
+        let bd: u8 = src[ip + 1u64]
+        ip += 2u64
+        if (flg >> 6u8) != 1u8 { fail Error.UnsupportedVersion }
+        if (flg & 0x02u8) != 0u8 { fail Error.Corrupt }
+        let indep: bool = (flg & 0x20u8) != 0u8
+        let has_bc: bool = (flg & 0x10u8) != 0u8
+        let has_cs: bool = (flg & 0x08u8) != 0u8
+        let has_cc: bool = (flg & 0x04u8) != 0u8
+        let has_dict: bool = (flg & 0x01u8) != 0u8
+        if has_dict { fail Error.UnsupportedFeature }
+        let bsize: u64 = decode_block_size(bd)?
+        let claimed_cs: u64 = 0u64
+        if has_cs {
+            if slen - ip < 9u64 { fail Error.Truncated }
+            claimed_cs = std.bytes.load_u64_le(src, ip)
+            ip += 8u64
+        }
+        if slen - ip < 1u64 { fail Error.Truncated }
+        let want_hc: u8 = src[ip]
+        let got_hc: u8 = ((xxh32(src[hdr_start..ip], 0u32) >> 8u32) & 0xffu32).to_u8()
+        if got_hc != want_hc { fail Error.HeaderChecksumMismatch }
+        ip += 1u64
+        return .Some(FrameHeader { legacy: false, indep, has_bc, has_cs, has_cc, bsize, claimed_cs })
+    }
+    .None
+}
+
+priv fn read_frame_block(src: [u8], hdr: FrameHeader, mut ip: u64) -> Option<FrameBlock> fails { Error } {
+    let slen: u64 = src.len()
+    if hdr.legacy && ip == slen { return .None }
+    if slen - ip < 4u64 { fail Error.Truncated }
+    let raw_sz: u32 = std.bytes.load_u32_le(src, ip)
+    // Legacy frames have no required trailer; a known frame magic ends the frame unconsumed.
+    if hdr.legacy && is_frame_magic(raw_sz) { return .None }
+    ip += 4u64
+    // Standard EndMark; for legacy frames, the v1.6.5 (Linux kernel / lz4 >= 1.11.0) end marker.
+    if raw_sz == 0u32 { return .None }
+    let (uncomp, b_in, max_in) = if hdr.legacy {
+        // Legacy blocks are always compressed; bit 31 is part of the size, not a raw-block flag.
+        (false, raw_sz.to_u64(), compress_bound(LEGACY_BLOCK_SIZE))
+    } else {
+        ((raw_sz & BLOCK_UNCOMPRESSED_BIT) != 0, (raw_sz & 0x7fff_ffff).to_u64(), hdr.bsize)
+    }
+    if b_in > max_in { fail .Corrupt }
+    if b_in > slen - ip { fail Error.Truncated }
+    let start: u64 = ip
+    let blk: [u8] = src[ip..ip + b_in]
+    ip += b_in
+    if hdr.has_bc {
+        if slen - ip < 4u64 { fail Error.Truncated }
+        let want_bc: u32 = std.bytes.load_u32_le(src, ip)
+        ip += 4u64
+        if xxh32(blk, 0u32) != want_bc { fail Error.ChecksumMismatch }
+    }
+    .Some(FrameBlock { uncomp, start, len: b_in })
+}
+
+priv fn block_avail(hdr: FrameHeader, rem_out: u64, frame_written: u64) -> (u64, bool) fails { Error } {
+    let capped_by_limit: bool = hdr.bsize <= rem_out
+    let avail: u64 = if capped_by_limit { hdr.bsize } else { rem_out }
+    if hdr.has_cs {
+        if frame_written > hdr.claimed_cs { fail Error.Corrupt }
+        let cs_rem: u64 = hdr.claimed_cs - frame_written
+        if cs_rem <= avail {
+            avail = cs_rem
+            capped_by_limit = true
+        }
+    }
+    (avail, capped_by_limit)
+}
+
+@inline(always)
+priv fn check_uncomp_len(hdr: FrameHeader, fb_len: u64, rem_out: u64, frame_written: u64) fails { Error } {
+    if hdr.has_cs && (frame_written > hdr.claimed_cs || fb_len > hdr.claimed_cs - frame_written) {
+        fail Error.Corrupt
+    }
+    if fb_len > rem_out { fail Error.OutputTooLarge }
+}
+
+@inline(always)
+priv fn map_block_err(e: Error, capped: bool) -> Error {
+    if e is .OutputTooLarge && capped { return Error.Corrupt }
+    e
+}
+
+@inline(always)
+priv fn decompress_block_mapped(blk: [u8], mut ws: [u8], base: u64, capped: bool) -> u64 fails { Error } {
+    try { decompress_block_slice_at(blk, mut ws, base)? } catch { e => fail map_block_err(e, capped) }
+}
+
+priv fn verify_frame_trailer(src: [u8], hdr: FrameHeader, frame_written: u64, xh: Xxh32, mut ip: u64) fails { Error } {
+    if hdr.has_cs && frame_written != hdr.claimed_cs { fail Error.Corrupt }
+    if hdr.has_cc {
+        let slen: u64 = src.len()
+        if slen - ip < 4u64 { fail Error.Truncated }
+        let want_cc: u32 = std.bytes.load_u32_le(src, ip)
+        ip += 4u64
+        if xh.finish() != want_cc { fail Error.ChecksumMismatch }
+    }
+}
+
+/// Decodes one or more concatenated LZ4 frames (v1.6.4, legacy `0x184c_2102`, and skippable) from
+/// `src` onto `out` using reusable `scratch`, returning total bytes appended. On failure, `out` is
+/// truncated back to its prior length. `max_out` is a hard cap on appended bytes.
+pub fn decompress_frame_with_scratch_into(
+    src: [u8], max_out: u64, mut scratch: DecompressScratch, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    let slen: u64 = src.len()
+    let ip: u64 = 0u64
+    let written: u64 = 0u64
+    if slen == 0u64 { fail Error.Truncated }
+
+    while true {
+        let .Some(hdr) = next_frame_header(src, mut ip)? else { break }
+        if hdr.has_cs && hdr.claimed_cs > max_out - written { fail Error.OutputTooLarge }
+
+        // Bounded initial reserve (cap at min(claimed, max_out, 64 MiB, remaining * 256)).
+        let rem_in: u64 = slen - ip
+        let mul_cap: u64 = if rem_in > 262_144u64 { 67_108_864u64 } else { rem_in * 256u64 }
+        let hint: u64 = if hdr.has_cs {
+            std.num.min<u64>(hdr.claimed_cs, mul_cap)
+        } else {
+            std.num.min<u64>(max_out - written, std.num.min<u64>(rem_in, 4_194_304u64) * 4u64)
+        }
+        if hint > 0u64 { out.reserve_u8(hint) }
+
+        let xh: Xxh32 = Xxh32.new(0u32)
+        let frame_written: u64 = 0u64
+        let hist_end: u64 = 0u64
+
+        while true {
+            let .Some(fb) = read_frame_block(src, hdr, mut ip)? else { break }
+            let blk: [u8] = src[fb.start..fb.start + fb.len]
+            if fb.uncomp {
+                check_uncomp_len(hdr, fb.len, max_out - written, frame_written)?
+                out.push_bytes(blk)
+                if hdr.has_cc { xh.update(blk) }
+                if !hdr.indep && fb.len > 0u64 {
+                    if fb.len >= LINKED_HIST {
+                        ensure_work(mut scratch, LINKED_HIST, 0u64, 0u64)
+                        scratch.work.copy_from_slice(0u64, blk, fb.len - LINKED_HIST, LINKED_HIST)
+                        hist_end = LINKED_HIST
+                    } else {
+                        ensure_work_slide(mut scratch, fb.len, mut hist_end, false)
+                        scratch.work.copy_from_slice(hist_end, blk, 0u64, fb.len)
+                        hist_end += fb.len
+                    }
+                }
+                written += fb.len
+                frame_written += fb.len
+            } else {
+                let (avail, capped_by_limit): (u64, bool) = block_avail(hdr, max_out - written, frame_written)?
+                let max_exp: u64 = std.num.min<u64>(avail, fb.len * 255u64 + 64u64)
+                // Use existing capacity only, and bound zero-fill to 8x wire size plus slack.
+                // Small independent blocks can still grow incrementally if either bound fails.
+                let direct = hdr.indep && max_exp <= out.cap() - out.len() && max_exp <= fb.len * 8u64 + 64u64
+                let dec_n: u64 = if direct || (hdr.indep && avail <= 65_536u64) {
+                    let dn: u64 = try {
+                        if direct {
+                            out.write_zeroed_u8(max_exp, |mut ws: [u8]| -> u64 {
+                                decompress_block_slice_at(blk, mut ws, 0u64)?
+                            })
+                        } else {
+                            decompress_block_grow(blk, avail, mut out)?
+                        }
+                    } catch {
+                        e => fail map_block_err(e, capped_by_limit)
+                    }
+                    if hdr.has_cc {
+                        xh.update(out.view_of()[base + written..base + written + dn])
+                    }
+                    dn
+                } else {
+                    ensure_work_slide(mut scratch, max_exp, mut hist_end, hdr.indep)
+                    let hist_start: u64 = if !hdr.indep && hist_end > LINKED_HIST { hist_end - LINKED_HIST } else { 0u64 }
+                    let hist_off: u64 = hist_end - hist_start
+                    let ws: [u8] = scratch.work.slice_u8_mut(hist_start, hist_end + max_exp)
+                    let dn: u64 = decompress_block_mapped(blk, mut ws, hist_off, capped_by_limit)?
+                    let decoded: [u8] = scratch.work.slice_u8(hist_end, hist_end + dn)
+                    if hdr.has_cc { xh.update(decoded) }
+                    out.push_bytes(decoded)
+                    if !hdr.indep {
+                        hist_end += dn
+                    }
+                    dn
+                }
+                written += dec_n
+                frame_written += dec_n
+            }
+        }
+        verify_frame_trailer(src, hdr, frame_written, xh, mut ip)?
+    }
+    written
+}
+
+/// Decodes one or more concatenated LZ4 frames (v1.6.4, legacy `0x184c_2102`, and skippable) from
+/// `src` directly into `dst[0..]`, returning total bytes written.
+/// Both independent and linked-block frames decode in place without allocating scratch memory
+/// or zero-filling `dst`. Fails with `Error.OutputTooLarge` when `dst` is too small for the
+/// decoded output (or a frame's declared content size). May write wildcopy scratch bytes past
+/// the returned length (always strictly within `dst`), and on failure `dst` may be partially
+/// overwritten.
+pub fn decompress_frame_slice(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
+    let slen: u64 = src.len()
+    if slen == 0u64 { fail Error.Truncated }
+    let max_out: u64 = dst.len()
+    let ip: u64 = 0u64
+    let written: u64 = 0u64
+    while true {
+        let .Some(hdr) = next_frame_header(src, mut ip)? else { break }
+        if hdr.has_cs && hdr.claimed_cs > max_out - written { fail Error.OutputTooLarge }
+        let xh: Xxh32 = Xxh32.new(0u32)
+        let frame_written: u64 = 0u64
+        while true {
+            let .Some(fb) = read_frame_block(src, hdr, mut ip)? else { break }
+            let blk: [u8] = src[fb.start..fb.start + fb.len]
+            if fb.uncomp {
+                check_uncomp_len(hdr, fb.len, max_out - written, frame_written)?
+                if fb.len > 0u64 {
+                    let _ = std.slice.copy_bytes(mut dst[written..written + fb.len], blk)
+                }
+                if hdr.has_cc { xh.update(blk) }
+                written += fb.len
+                frame_written += fb.len
+            } else {
+                let (avail, capped): (u64, bool) = block_avail(hdr, max_out - written, frame_written)?
+                let hist_len: u64 = if hdr.indep { 0u64 } else { std.num.min<u64>(frame_written, LINKED_HIST) }
+                let ws_start: u64 = written - hist_len
+                let dn: u64 = decompress_block_mapped(blk, mut dst[ws_start..written + avail], hist_len, capped)?
+                if hdr.has_cc { xh.update(dst[written..written + dn]) }
+                written += dn
+                frame_written += dn
+            }
+        }
+        verify_frame_trailer(src, hdr, frame_written, xh, mut ip)?
+    }
+    written
+}

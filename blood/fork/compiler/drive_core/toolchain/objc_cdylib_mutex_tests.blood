@@ -1,0 +1,231 @@
+/// Live Darwin end-to-end check that a real `-O2` built `--cdylib` holding real
+/// `std.sync.Mutex` guards (`Shared.with_mutex` outer and inner) and binding only
+/// `objc_exception_throw` from Objective-C emits unwind tables and `@__blood_export_personality`,
+/// poisoning the inner mutex when an `NSException` unwinds out of `om_inner` while sparing the
+/// enclosing mutex and its writeback.
+namespace blood.drive;
+
+test "live Darwin cdylib: real Mutex.with inside throwing callback poisons inner mutex and spares outer" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"objc_mtx\"\n    src: \"src\"\n    ffi: .Some { value: Ffi {\n        symbols: [\"om_*\", \"objc_exception_throw\"]\n        macos: Link { c_sources: [\"helper.m\"], frameworks: [\"Foundation\"] }\n    } }\n}\n")?
+        hot_build_write("$dir/helper.m", "#import <Foundation/Foundation.h>\n#include <stdint.h>\n#include <stdio.h>\nextern __attribute__((visibility(\"hidden\"))) _Thread_local uint64_t __blood_rt_tls[64];\nextern void om_inner(void *exc);\ntypedef struct { uint64_t prev, state_a, owner_a, depth, wake_a, wake_b; } MNode;\nstatic volatile uint32_t *g_in_sa = NULL;\nstatic volatile uint64_t *g_in_oa = NULL;\nstatic uint64_t g_in_depth = 0;\nstatic uint64_t g_in_prev = 0;\n__attribute__((visibility(\"hidden\"))) void om_record_inner(void) {\n  g_in_depth = __blood_rt_tls[8];\n  MNode *n = (MNode *)(uintptr_t)__blood_rt_tls[7];\n  if (!n) return;\n  g_in_sa = (volatile uint32_t *)(uintptr_t)n->state_a;\n  g_in_oa = (volatile uint64_t *)(uintptr_t)n->owner_a;\n  g_in_prev = n->prev;\n}\n__attribute__((visibility(\"hidden\"))) int32_t om_catch_inner(void *exc) {\n  uint64_t out_depth = __blood_rt_tls[8];\n  uint64_t out_head = __blood_rt_tls[7];\n  if (out_depth != 1 || out_head == 0) return -1;\n  MNode *on = (MNode *)(uintptr_t)out_head;\n  volatile uint32_t *out_sa = (volatile uint32_t *)(uintptr_t)on->state_a;\n  g_in_sa = NULL; g_in_oa = NULL; g_in_depth = 0; g_in_prev = 0;\n  int caught = 0;\n  @try { om_inner(exc); }\n  @catch (id e) { (void)e; caught = 1; }\n  if (!caught) return -2;\n  if (g_in_depth != 2 || !g_in_sa || !g_in_oa || g_in_prev != out_head) return -3;\n  if (*g_in_sa != 3 || *g_in_oa != 0) { fprintf(stderr, \"inner sa=%u oa=%llu\\n\", *g_in_sa, (unsigned long long)*g_in_oa); return -4; }\n  if (__blood_rt_tls[8] != 1 || __blood_rt_tls[7] != out_head) return -5;\n  if (*out_sa != 1) return -6;\n  return 1;\n}\n")?
+        hot_build_write("$dir/src/lib.blood", "namespace objc_mtx;\nextern service ObjcHost {\n    fn throw_obj(e: std.ffi.Ptr<u8>) = \"objc_exception_throw\";\n    fn record_inner() = \"om_record_inner\";\n    fn catch_inner(e: std.ffi.Ptr<u8>) -> i32 = \"om_catch_inner\";\n}\n// Heap-backed `Shared<Mutex<u64>>` keeps the lock/owner words live for post-unwind inspection\n// after `om_inner` unwinds without running its deferred release (short-lived host child process).\n@export(\"om_inner\")\nfn om_inner(exc: std.ffi.Ptr<u8>) needs { ObjcHost } {\n    let inner = std.sync.Shared.new_mutex<u64>(20u64)\n    defer std.sync.Shared.release_mutex<u64>(move inner)\n    inner.with_mutex(|mut iv: u64| {\n        iv = 99u64\n        ObjcHost.record_inner()\n        ObjcHost.throw_obj(exc)\n    })\n}\n@export(\"om_run\")\nfn om_run(exc: std.ffi.Ptr<u8>) -> i32 needs { ObjcHost } {\n    let outer = std.sync.Shared.new_mutex<u64>(10u64)\n    defer std.sync.Shared.release_mutex<u64>(move outer)\n    let caught: i32 = outer.with_mutex(|mut ov: u64| -> i32 {\n        ov = 11u64\n        ObjcHost.catch_inner(exc)\n    })\n    let outer_poisoned: bool = outer.with(|om: std.sync.Mutex<u64>| -> bool { om.is_poisoned() })\n    let outer_val: u64 = if outer_poisoned { 0u64 } else { outer.with_mutex(|mut ov: u64| -> u64 { ov }) }\n    if caught != 1i32 { return caught }\n    if outer_poisoned { return 2i32 }\n    if outer_val != 11u64 { return 3i32 }\n    42i32\n}\n")?
+        let lib_path = "$dir/libobjc_mtx.dylib"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "objc_mtx", out: lib_path.clone(), dev: false, kind: blood.drive_core.LinkKind.CDylib }, mut std_lib, std_id)?
+        hot_build_write("$dir/host.m", "#import <Foundation/Foundation.h>\n#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\ntypedef int32_t (*run_fn)(void *);\ntypedef int32_t (*i32_fn)(void);\nint main(int argc, char **argv) {\n  if (argc < 2) return 1;\n  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n  if (!h) { fprintf(stderr, \"dlopen: %s\\n\", dlerror()); return 2; }\n  run_fn run = (run_fn)dlsym(h, \"om_run\");\n  i32_fn trap_code = (i32_fn)dlsym(h, \"blood_last_trap_code\");\n  if (!run || !trap_code) return 3;\n  @autoreleasepool {\n    NSException *e = [NSException exceptionWithName:@\"MtxBoom\" reason:@\"live\" userInfo:nil];\n    int32_t rc = run((__bridge void *)e);\n    int32_t tc = trap_code();\n    if (rc != 42 || tc != 0) { fprintf(stderr, \"om_run=%d trap=%d\\n\", rc, tc); return 10; }\n  }\n  return 0;\n}\n")?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-O2", "-fobjc-arc", "$dir/host.m", "-framework", "Foundation", "-o", "$dir/host"] { std.sys.arg(mut cc, arg) }
+        let cc_out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cc)? }
+        if !(cc_out.status is std.sys.Exit.Code { code: 0 }) { std.os.eprint(cc_out.stderr)? }
+        assert cc_out.status is std.sys.Exit.Code { code: 0 }
+        let run = std.sys.command("$dir/host")
+        std.sys.arg(mut run, lib_path)
+        std.sys.timeout(mut run, 10000000000u64)
+        let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !(out.status is std.sys.Exit.Code { code: 0 }) { std.os.eprint(out.stderr)? }
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+priv fn objc_test_otool_l(path: str) -> str needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.command("otool")
+    std.sys.arg(mut cmd, "-l")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { std.os.eprint(out.stderr)? }
+    assert out.status is .Code { code: 0 }
+    out.stdout
+}
+
+priv fn objc_test_has_imageinfo(path: str) -> bool
+    needs { std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    objc_test_otool_l(path)?.contains("__objc_imageinfo")
+}
+
+priv fn objc_test_rpath_provider(path: str) -> str needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let listing = objc_test_otool_l(path)?
+    let after_rpath = false
+    for line in listing.split("\n") {
+        let t = line.trim()
+        if t == "cmd LC_RPATH" {
+            after_rpath = true
+        } else if t.starts_with("cmd ") {
+            after_rpath = false
+        } else if after_rpath && t.starts_with("path ") {
+            let rest = t[5..t.len()].clone()
+            let parts = rest.split(" (offset ")
+            let dir = if parts.len() > 0 { parts[0].clone() } else { rest.clone() }
+            return "$dir/${blood.dev_arm64.DEV_DYLIB}"
+        }
+    }
+    fail std.sys.io(.NotFound, "missing LC_RPATH in $path")
+}
+
+priv fn objc_test_run_ok(path: str, arg: Option<str>) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.command(path)
+    if arg is .Some(a) { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { std.os.eprint(out.stderr)? }
+    assert out.status is .Code { code: 0 }
+}
+
+@derive(Copy)
+priv enum ObjcStdMount { Mounted, Vendored }
+
+priv fn objc_test_write_workspace(dir: str, std_mount: ObjcStdMount) needs { std.os.Libc } fails { std.os.Errno } {
+    objc_test_write_workspace_members(dir, "\".\"", std_mount)?
+}
+
+priv fn objc_test_write_workspace_members(dir: str, pkgs: str, std_mount: ObjcStdMount) needs { std.os.Libc } fails { std.os.Errno } {
+    let members = match std_mount { .Mounted => "[$pkgs]", .Vendored => "[$pkgs, \"std\"]" }
+    hot_build_write("$dir/workspace.blood", "Workspace { members: $members }\n")?
+}
+
+test "live Darwin direct-provide @objc executable works in release, dev, and arm64 dev without .m" {
+    if std.os.target_os() != 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_backend = bp_save_env(["BLOOD_DEV_BACKEND"])
+        defer { bp_restore_env(saved_backend) }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        objc_test_write_workspace(dir, if std_mounted { .Mounted } else { .Vendored })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"objc_pure\"\n    entry: \"objc_pure.main\"\n    ffi: Ffi {\n        symbols: [\"NSProcessInfo\", \"processInfo\", \"processorCount\"]\n        macos: Link { frameworks: [\"Foundation\"] }\n    }\n}\n")?
+        hot_build_write("$dir/main.blood", "namespace objc_pure\n@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }\nextern service Foundation {\n    @objc_class(\"NSProcessInfo\") fn process_info() -> Obj\n    @objc(\"processInfo\") fn shared(class: Obj) -> Obj\n    @objc(\"processorCount\") fn cpus(info: Obj) -> u64\n}\nfn keep_direct(x: u64) -> u64 { x + 1 }\npub fn main() -> u8 {\n    provide { Foundation } {\n        if keep_direct(Foundation.cpus(Foundation.shared(Foundation.process_info()))) > 1 { 0 } else { 1 }\n    }\n}\n")?
+
+        let db = "$dir/db"
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_pure.main", out: "$dir/pure_rel", dev: false }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo("$dir/pure_rel")?
+        objc_test_run_ok("$dir/pure_rel", .None)?
+
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_pure.main", out: "$dir/pure_dev", dev: true }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo("$dir/pure_dev")?
+        objc_test_run_ok("$dir/pure_dev", .None)?
+
+        if (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.Aarch64) }) {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "arm64")
+            k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_pure.main", out: "$dir/pure_arm64", dev: true, no_fallback: true }, mut std_lib, std_id)?
+            let image_target = objc_test_rpath_provider("$dir/pure_arm64")?
+            assert objc_test_has_imageinfo(image_target)?
+            objc_test_run_ok("$dir/pure_arm64", .None)?
+        }
+    }
+}
+
+test "live Darwin direct-provide @objc mixes cleanly with .m in release and dev" {
+    if std.os.target_os() != 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_backend = bp_save_env(["BLOOD_DEV_BACKEND"])
+        defer { bp_restore_env(saved_backend) }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        objc_test_write_workspace(dir, if std_mounted { .Mounted } else { .Vendored })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"objc_mixed\"\n    entry: \"objc_mixed.main\"\n    ffi: Ffi {\n        symbols: [\"NSProcessInfo\", \"processInfo\", \"processorCount\", \"objc_mix_cpus\"]\n        macos: Link { c_sources: [\"helper.m\"], frameworks: [\"Foundation\"] }\n    }\n}\n")?
+        hot_build_write("$dir/helper.m", "#import <Foundation/Foundation.h>\n#include <stdint.h>\nuint64_t objc_mix_cpus(void) {\n    return (uint64_t)[[NSProcessInfo processInfo] processorCount];\n}\n")?
+        hot_build_write("$dir/main.blood", "namespace objc_mixed\n@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }\nextern service Foundation {\n    @objc_class(\"NSProcessInfo\") fn process_info() -> Obj\n    @objc(\"processInfo\") fn shared(class: Obj) -> Obj\n    @objc(\"processorCount\") fn cpus(info: Obj) -> u64\n    fn mix_cpus() -> u64 = \"objc_mix_cpus\"\n}\npub fn main() -> u8 {\n    provide { Foundation } {\n        let a = Foundation.cpus(Foundation.shared(Foundation.process_info()))\n        let b = Foundation.mix_cpus()\n        if a > 0 && a == b { 0 } else { 1 }\n    }\n}\n")?
+
+        let db = "$dir/db"
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_mixed.main", out: "$dir/mixed_rel", dev: false }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo("$dir/mixed_rel")?
+        objc_test_run_ok("$dir/mixed_rel", .None)?
+
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_mixed.main", out: "$dir/mixed_dev", dev: true }, mut std_lib, std_id)?
+        assert objc_test_has_imageinfo("$dir/mixed_dev")?
+        objc_test_run_ok("$dir/mixed_dev", .None)?
+    }
+}
+
+test "live Darwin direct-provide @objc cdylib runs from plain C and plain binary omits __objc_imageinfo" {
+    if std.os.target_os() != 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/cdy")?
+        std.os.mkdir_all("$dir/plain")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        objc_test_write_workspace_members(dir, "\"cdy\", \"plain\"", if std_mounted { .Mounted } else { .Vendored })?
+        hot_build_write("$dir/cdy/package.blood", "Package {\n    name: \"objc_cdy\"\n    ffi: Ffi {\n        symbols: [\"NSProcessInfo\", \"processInfo\", \"processorCount\", \"objc_cdy_ok\"]\n        macos: Link { frameworks: [\"Foundation\"] }\n    }\n}\n")?
+        hot_build_write("$dir/cdy/lib.blood", "namespace objc_cdy\n@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }\nextern service Foundation {\n    @objc_class(\"NSProcessInfo\") fn process_info() -> Obj\n    @objc(\"processInfo\") fn shared(class: Obj) -> Obj\n    @objc(\"processorCount\") fn cpus(info: Obj) -> u64\n}\n@export(\"objc_cdy_ok\")\npub fn objc_cdy_ok() -> i32 {\n    provide { Foundation } {\n        if Foundation.cpus(Foundation.shared(Foundation.process_info())) > 0 { 1 } else { 0 }\n    }\n}\n")?
+        hot_build_write("$dir/plain/package.blood", "Package {\n    name: \"objc_plain\"\n    entry: \"objc_plain.main\"\n}\n")?
+        hot_build_write("$dir/plain/main.blood", "namespace objc_plain\npub fn main() -> u8 {\n    let a = \"objc:processInfo\"\n    let b = \"blood_objc_try\"\n    let c = \"objc_exception_throw\"\n    if a.len() + b.len() + c.len() > 0 { 0 } else { 1 }\n}\n")?
+
+        let db = "$dir/db"
+        let lib_path = "$dir/libobjc_cdy.dylib"
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_cdy", out: lib_path.clone(), dev: false, kind: .CDylib }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo(lib_path)?
+        hot_build_write("$dir/host.c", "#include <dlfcn.h>\n#include <stdio.h>\ntypedef int (*ok_fn)(void);\nint main(int argc, char **argv) {\n  if (argc < 2) return 1;\n  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n  if (!h) { fprintf(stderr, \"dlopen: %s\\n\", dlerror()); return 2; }\n  ok_fn f = (ok_fn)dlsym(h, \"objc_cdy_ok\");\n  if (!f) return 3;\n  return f() == 1 ? 0 : 4;\n}\n")?
+        let cc = std.sys.command(blood.drive_core.cc_program())
+        for arg in ["-O2", "$dir/host.c", "-o", "$dir/host"] { std.sys.arg(mut cc, arg) }
+        let cc_out = std.sys.Process.run_status(cc)?
+        if !(cc_out.status is .Code { code: 0 }) { std.os.eprint(cc_out.stderr)? }
+        assert cc_out.status is .Code { code: 0 }
+        objc_test_run_ok("$dir/host", .Some(lib_path))?
+
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_plain.main", out: "$dir/plain_rel", dev: false }, mut std_lib, std_id)?
+        assert !objc_test_has_imageinfo("$dir/plain_rel")?
+        objc_test_run_ok("$dir/plain_rel", .None)?
+    }
+}
+
+test "live Darwin incremental edit adding first direct-provide @objc call flips __objc_imageinfo on" {
+    if std.os.target_os() != 1 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_backend = bp_save_env(["BLOOD_DEV_BACKEND"])
+        defer { bp_restore_env(saved_backend) }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        objc_test_write_workspace(dir, if std_mounted { .Mounted } else { .Vendored })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"objc_inc\"\n    entry: \"objc_inc.main\"\n    ffi: Ffi {\n        symbols: [\"NSProcessInfo\", \"processInfo\", \"processorCount\"]\n        macos: Link { frameworks: [\"Foundation\"] }\n    }\n}\n")?
+        let header = "namespace objc_inc\n@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }\nextern service Foundation {\n    @objc_class(\"NSProcessInfo\") fn process_info() -> Obj\n    @objc(\"processInfo\") fn shared(class: Obj) -> Obj\n    @objc(\"processorCount\") fn cpus(info: Obj) -> u64\n}\nfn keep_direct(x: u64) -> u64 { x + 1 }\n"
+        hot_build_write("$dir/main.blood", "${header}pub fn main() -> u8 { if keep_direct(0) == 1 { 0 } else { 1 } }\n")?
+
+        let db = "$dir/db"
+        let is_arm64 = provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.Aarch64) }
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_rel", dev: false }, mut std_lib, std_id.clone())?
+        assert !objc_test_has_imageinfo("$dir/inc_rel")?
+        objc_test_run_ok("$dir/inc_rel", .None)?
+
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_dev", dev: true }, mut std_lib, std_id.clone())?
+        assert !objc_test_has_imageinfo("$dir/inc_dev")?
+        objc_test_run_ok("$dir/inc_dev", .None)?
+
+        if is_arm64 {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "arm64")
+            k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_arm64", dev: true, no_fallback: true }, mut std_lib, std_id.clone())?
+            assert !objc_test_has_imageinfo(objc_test_rpath_provider("$dir/inc_arm64")?)?
+            objc_test_run_ok("$dir/inc_arm64", .None)?
+        }
+
+        hot_build_write("$dir/main.blood", "${header}pub fn main() -> u8 {\n    provide { Foundation } {\n        if keep_direct(Foundation.cpus(Foundation.shared(Foundation.process_info()))) > 1 { 0 } else { 1 }\n    }\n}\n")?
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_rel", dev: false }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo("$dir/inc_rel")?
+        objc_test_run_ok("$dir/inc_rel", .None)?
+
+        k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_dev", dev: true }, mut std_lib, std_id.clone())?
+        assert objc_test_has_imageinfo("$dir/inc_dev")?
+        objc_test_run_ok("$dir/inc_dev", .None)?
+
+        if is_arm64 {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "arm64")
+            k2_build_expect_ok_std(dir, db, Command.Build { entry: "objc_inc.main", out: "$dir/inc_arm64", dev: true, no_fallback: true }, mut std_lib, std_id)?
+            assert objc_test_has_imageinfo(objc_test_rpath_provider("$dir/inc_arm64")?)?
+            objc_test_run_ok("$dir/inc_arm64", .None)?
+        }
+    }
+}

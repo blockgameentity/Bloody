@@ -1,0 +1,606 @@
+/// Tests for `std.os` Unix-domain stream sockets and effective process credentials:
+/// listen/connect/accept and `socketpair` round trips, close-on-exec, non-blocking mode, peer
+/// uid/gid identity, path validation, refusal without unlinking existing entries, and the target's
+/// `UNIX_PATH_MAX` boundary.
+namespace std.os.unix_tests;
+
+/// POSIX `F_GETFD` (1 on Linux and Darwin).
+priv const F_GETFD: i32 = 1;
+
+@target(os: "linux", os: "macos")
+priv shareable extern service UnixTestUmaskSys {
+    fn fork_child() -> i32 fails { std.os.Errno } = "fork";
+    fn umask(mask: u32) -> u32 = "umask";
+}
+
+priv fn fd_is_cloexec(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return false }
+    (std.os.Libc.fcntl(raw, F_GETFD, 0)? & std.os.FD_CLOEXEC) != 0
+}
+
+priv fn fd_is_nonblocking(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target_os() >= 2u8 { return false }
+    (std.os.Libc.fcntl(raw, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK) != 0
+}
+
+/// `0` when `unix_pair` (or `unix_pair_nonblocking`) succeeds (closing both ends), else its `errno`.
+priv fn pair_code(nonblocking: bool) -> i32 needs { std.os.Libc } {
+    try {
+        let (a, b): (std.os.Fd, std.os.Fd) = if nonblocking {
+            std.os.unix_pair_nonblocking()?
+        } else {
+            std.os.unix_pair()?
+        }
+        std.os.close_quiet(move a)
+        std.os.close_quiet(move b)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// `0` when `unix_connect(path)` succeeds (closing the descriptor), else its `errno`.
+priv fn connect_code(path: str) -> i32 needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_connect(path)?
+        std.os.close_quiet(move fd)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// `0` when `unix_listen(path, backlog)` succeeds (closing the descriptor), else its `errno`.
+priv fn listen_code(path: str, backlog: i32) -> i32 needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_listen(path, backlog)?
+        std.os.close_quiet(move fd)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// `0` when `unix_listen_with_mode(path, backlog, mode)` succeeds (closing the descriptor), else its `errno`.
+priv fn listen_with_mode_code(path: str, backlog: i32, mode: u32) -> i32 needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.unix_listen_with_mode(path, backlog, mode)?
+        std.os.close_quiet(move fd)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+test "unix-stream listen, connect and accept round-trip bytes, peer identity and close-on-exec" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_rt")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+
+        let listener: std.os.Fd = std.os.unix_listen(path, 8)?
+        defer std.os.close_quiet(move listener)
+        assert fd_is_cloexec(listener.borrow().raw_fd())?
+
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        assert fd_is_cloexec(client.borrow().raw_fd())?
+
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        assert fd_is_cloexec(server.borrow().raw_fd())?
+
+        let sent: Vec<u8> = std.bytes.of_str("ping")
+        std.os.send_all(client, sent.view_of())?
+        let buf: [u8; 8] = [0; 8]
+        let n: u64 = std.os.recv(server, mut buf)?
+        assert n == 4
+        assert buf[0] == 'p' && buf[1] == 'i' && buf[2] == 'n' && buf[3] == 'g'
+
+        let cp: std.os.UnixPeer = std.os.unix_peer(client)?
+        let sp: std.os.UnixPeer = std.os.unix_peer(server)?
+        assert std.os.current_euid() == .Some(cp.uid) && std.os.current_egid() == .Some(cp.gid)
+        assert std.os.current_euid() == .Some(sp.uid) && std.os.current_egid() == .Some(sp.gid)
+        let me: Option<i32> = if std.os.linux() {
+            .Some(std.os.current_pid().to_i32())
+        } else {
+            .None
+        }
+        assert cp.pid == me && sp.pid == me
+    }
+}
+
+test "unix_peer fails ENOTCONN on an unconnected listening socket" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_peer")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let refused: bool = try {
+            let _peer: std.os.UnixPeer = std.os.unix_peer(listener)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.ENOTCONN,
+        }
+        assert refused
+    }
+}
+
+test "unix-stream rejects invalid paths and existing entries without unlinking them" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        assert connect_code("") == std.os.EINVAL
+        assert listen_code("", 4) == std.os.EINVAL
+        assert connect_code("bad\0path") == std.os.EINVAL
+        assert listen_code("bad\0path", 4) == std.os.EINVAL
+
+        let overlong: str = "/"
+        for _ in 0..std.os.UNIX_PATH_MAX { overlong.push("a") }
+        assert overlong.len == std.os.UNIX_PATH_MAX + 1
+        assert connect_code(overlong) == std.os.ENAMETOOLONG
+        assert listen_code(overlong, 4) == std.os.ENAMETOOLONG
+
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_refuse")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let victim: str = std.path.join(root, "victim")
+        let body: Vec<u8> = std.bytes.of_str("keep me")
+        std.os.save_atomic(victim, body.view_of())?
+        assert listen_code(victim, 4) == std.os.EADDRINUSE
+        let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        std.os.read_file(victim, mut kept)?
+        assert kept.to_str_range(0, kept.len())? == "keep me"
+
+        let missing: str = std.path.join(root, "missing")
+        assert connect_code(missing) == std.os.ENOENT
+
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 4)?
+        defer std.os.close_quiet(move listener)
+        assert listen_code(path, 4) == std.os.EADDRINUSE
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+    }
+}
+
+test "closing a unix listener leaves its path for explicit unlink and stale dials fail" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_close")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 4)?
+        std.os.close(move listener)?
+
+        let st: std.sys.CStat = std.os.lstat(path)?
+        assert (std.sys.stat_mode(st) & 61440) == 49152
+        assert connect_code(path) == std.os.ECONNREFUSED
+        std.os.unlink(path)?
+        assert connect_code(path) == std.os.ENOENT
+    }
+}
+
+test "unix-stream binds and connects at UNIX_PATH_MAX" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_max")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let leaf_len: u64 = std.os.UNIX_PATH_MAX - root.len - 1
+        let leaf: str = ""
+        for _ in 0..leaf_len { leaf.push("a") }
+        let path: str = std.path.join(root, leaf)
+        assert path.len == std.os.UNIX_PATH_MAX
+
+        let listener: std.os.Fd = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let cp: std.os.UnixPeer = std.os.unix_peer(server)?
+        assert std.os.current_euid() == .Some(cp.uid) && std.os.current_egid() == .Some(cp.gid)
+    }
+}
+
+priv fn recv_empty_code(fd: std.os.Fd) -> Option<i32> needs { std.os.Libc } {
+    try {
+        let buf: [u8; 8] = [0; 8]
+        let _ = std.os.recv(fd, mut buf)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+}
+
+test "unix_pair and unix_pair_nonblocking set flags, round-trip, report peer and fail EPIPE on closed peer" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        for nonblocking in [false, true] {
+            let (a, b): (std.os.Fd, std.os.Fd) = if nonblocking {
+                std.os.unix_pair_nonblocking()?
+            } else {
+                std.os.unix_pair()?
+            }
+            defer std.os.close_quiet(move a)
+            defer std.os.close_quiet(move b)
+            let a_raw: i32 = a.borrow().raw_fd()
+            let b_raw: i32 = b.borrow().raw_fd()
+
+            assert fd_is_cloexec(a_raw)?
+            assert fd_is_cloexec(b_raw)?
+            assert fd_is_nonblocking(a_raw)? == nonblocking
+            assert fd_is_nonblocking(b_raw)? == nonblocking
+            if std.os.target() is .MacOs {
+                assert std.os.get_option(a, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? != 0
+                assert std.os.get_option(b, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? != 0
+            }
+            if nonblocking {
+                assert recv_empty_code(a) == .Some(std.os.EAGAIN)
+                assert recv_empty_code(b) == .Some(std.os.EAGAIN)
+            }
+
+            let ping: Vec<u8> = std.bytes.of_str("ping")
+            std.os.send_all(a, ping.view_of())?
+            let rx_b: [u8; 8] = [0; 8]
+            assert std.os.recv(b, mut rx_b)? == 4
+            assert rx_b[0] == 'p' && rx_b[1] == 'i' && rx_b[2] == 'n' && rx_b[3] == 'g'
+
+            let pong: Vec<u8> = std.bytes.of_str("pong")
+            std.os.send_all(b, pong.view_of())?
+            let rx_a: [u8; 8] = [0; 8]
+            assert std.os.recv(a, mut rx_a)? == 4
+            assert rx_a[0] == 'p' && rx_a[1] == 'o' && rx_a[2] == 'n' && rx_a[3] == 'g'
+
+            let pa: std.os.UnixPeer = std.os.unix_peer(a)?
+            let pb: std.os.UnixPeer = std.os.unix_peer(b)?
+            assert std.os.current_euid() == .Some(pa.uid) && std.os.current_egid() == .Some(pa.gid)
+            assert std.os.current_euid() == .Some(pb.uid) && std.os.current_egid() == .Some(pb.gid)
+            let me: Option<i32> = if std.os.linux() { .Some(std.os.current_pid().to_i32()) } else { .None }
+            assert pa.pid == me && pb.pid == me
+        }
+
+        let (tx, rx): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        std.os.close_quiet(move rx)
+        defer std.os.close_quiet(move tx)
+        let broken: Option<i32> = try {
+            let msg: Vec<u8> = std.bytes.of_str("bye")
+            std.os.send_all(tx, msg.view_of())?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code),
+        }
+        assert broken == .Some(std.os.EPIPE)
+    }
+}
+
+/// Counts entries in `dir` whose name starts with `.bs` (staging dir leak check).
+priv fn count_stage_dirs(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let hits: u64 = 0u64
+    for e in entries {
+        if e.name.len >= 3u64 && e.name.byte(0) == '.' && e.name.byte(1) == 'b' && e.name.byte(2) == 's' {
+            hits = hits + 1u64
+        }
+    }
+    hits
+}
+
+/// Waits for forked child `pid` retrying `EINTR`, returning its raw wait status.
+priv fn wait_child_status(pid: i32) -> std.sys.SpawnStatus needs { std.sys.ProcSys } fails { std.os.Errno } {
+    loop {
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+        let got: std.os.Attempt<std.sys.SpawnStatus> = try {
+            let _ = std.sys.ProcSys.wait(pid, mut st, 0)?
+            .Done(st)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(v) { break v }
+    }
+}
+
+/// Child-process body exercising `std.os.unix_listen_with_mode` under a fresh per-child `umask`,
+/// so process-global `umask` is never mutated in the test runner.
+priv fn child_check_os_modes(root: str) -> i32 needs { std.os.Libc, std.sys.Fs, UnixTestUmaskSys } {
+    try {
+        // Under permissive umask 0000, 0600 lands strictly at 0600 (never 0777) and round-trips.
+        let _ = UnixTestUmaskSys.umask(0o000u32)
+        let p600: str = std.path.join(root, "s600")
+        let l600: std.os.Fd = std.os.unix_listen_with_mode(p600, 8, 0o600u32)?
+        defer std.os.close_quiet(move l600)
+        if !fd_is_cloexec(l600.borrow().raw_fd())? { return 11i32 }
+        let st600: std.sys.CStat = std.os.lstat(p600)?
+        if (std.sys.stat_mode(st600) & 0o170000u16) != 0o140000u16 { return 12i32 }
+        if (std.sys.stat_mode(st600) & 0o7777u16) != 0o600u16 { return 13i32 }
+
+        let c600: std.os.Fd = std.os.unix_connect(p600)?
+        defer std.os.close_quiet(move c600)
+        let s600: std.os.Fd = std.os.unix_accept(l600)?
+        defer std.os.close_quiet(move s600)
+        let sent: Vec<u8> = std.bytes.of_str("mode")
+        std.os.send_all(c600, sent.view_of())?
+        let buf: [u8; 8] = [0; 8]
+        if std.os.recv(s600, mut buf)? != 4 { return 14i32 }
+        if !(buf[0] == 'm' && buf[1] == 'o' && buf[2] == 'd' && buf[3] == 'e') { return 15i32 }
+
+        // Under restrictive umask 0022, 0077, and 0177 (which clears owner exec on mkdir),
+        // staged publish still lands exact modes and round-trips cleanly.
+        let _ = UnixTestUmaskSys.umask(0o022u32)
+        let p660: str = std.path.join(root, "s660")
+        let l660: std.os.Fd = std.os.unix_listen_with_mode(p660, 4, 0o660u32)?
+        defer std.os.close_quiet(move l660)
+        if (std.sys.stat_mode(std.os.lstat(p660)?) & 0o7777u16) != 0o660u16 { return 16i32 }
+
+        let _ = UnixTestUmaskSys.umask(0o077u32)
+        let p640: str = std.path.join(root, "s640")
+        let l640: std.os.Fd = std.os.unix_listen_with_mode(p640, 4, 0o640u32)?
+        defer std.os.close_quiet(move l640)
+        if (std.sys.stat_mode(std.os.lstat(p640)?) & 0o7777u16) != 0o640u16 { return 17i32 }
+
+        let _ = UnixTestUmaskSys.umask(0o177u32)
+        let p177: str = std.path.join(root, "s177")
+        let l177: std.os.Fd = std.os.unix_listen_with_mode(p177, 4, 0o660u32)?
+        defer std.os.close_quiet(move l177)
+        if (std.sys.stat_mode(std.os.lstat(p177)?) & 0o7777u16) != 0o660u16 { return 18i32 }
+        let c177: std.os.Fd = std.os.unix_connect(p177)?
+        defer std.os.close_quiet(move c177)
+        let s177: std.os.Fd = std.os.unix_accept(l177)?
+        defer std.os.close_quiet(move s177)
+
+        // Extreme umask 0400 (clears owner read on mkdir -> 0300) and 0777 (0000 dir) both work.
+        let _ = UnixTestUmaskSys.umask(0o400u32)
+        let p400: str = std.path.join(root, "s400")
+        let l400: std.os.Fd = std.os.unix_listen_with_mode(p400, 4, 0o600u32)?
+        defer std.os.close_quiet(move l400)
+        if (std.sys.stat_mode(std.os.lstat(p400)?) & 0o7777u16) != 0o600u16 { return 22i32 }
+        let c400: std.os.Fd = std.os.unix_connect(p400)?
+        defer std.os.close_quiet(move c400)
+        let s400: std.os.Fd = std.os.unix_accept(l400)?
+        defer std.os.close_quiet(move s400)
+
+        let _ = UnixTestUmaskSys.umask(0o777u32)
+        let p777: str = std.path.join(root, "s777")
+        let l777: std.os.Fd = std.os.unix_listen_with_mode(p777, 4, 0o660u32)?
+        defer std.os.close_quiet(move l777)
+        if (std.sys.stat_mode(std.os.lstat(p777)?) & 0o7777u16) != 0o660u16 { return 23i32 }
+        let c777: std.os.Fd = std.os.unix_connect(p777)?
+        defer std.os.close_quiet(move c777)
+        let s777: std.os.Fd = std.os.unix_accept(l777)?
+        defer std.os.close_quiet(move s777)
+
+        // High bits, S_IFSOCK, and 0o7000 special bits are masked off to 0o777.
+        let pmask: str = std.path.join(root, "smask")
+        let lmask: std.os.Fd = std.os.unix_listen_with_mode(pmask, 4, 0xffff_0000u32 | 0o147600u32)?
+        defer std.os.close_quiet(move lmask)
+        if (std.sys.stat_mode(std.os.lstat(pmask)?) & 0o7777u16) != 0o600u16 { return 19i32 }
+
+        // Zero mode (0o000) is honored cleanly.
+        let p000: str = std.path.join(root, "s000")
+        let l000: std.os.Fd = std.os.unix_listen_with_mode(p000, 4, 0o000u32)?
+        defer std.os.close_quiet(move l000)
+        if (std.sys.stat_mode(std.os.lstat(p000)?) & 0o7777u16) != 0o000u16 { return 20i32 }
+
+        if count_stage_dirs(root)? != 0u64 { return 21i32 }
+        0i32
+    } catch {
+        std.os.Errno { code } => if code > 0 && code < 126 { code } else { 99i32 },
+        std.sys.IoError { .. } => 98i32,
+    }
+}
+
+test "unix_listen_with_mode sets exact socket mode independent of umask in isolated child, masks high bits, and leaves zero staging dirs" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.ProcSys, UnixTestUmaskSys } {
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_mode")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        let pid: i32 = UnixTestUmaskSys.fork_child()?
+        if pid == 0i32 {
+            let code: i32 = child_check_os_modes(root)
+            std.sys.ProcSys._exit(code)
+        }
+        let st: std.sys.SpawnStatus = wait_child_status(pid)?
+        assert std.sys.wait_exit(st.value) == std.sys.Exit.Code { code: 0u8 }
+        assert count_stage_dirs(root)? == 0u64
+    }
+}
+
+test "unix_listen_with_mode validates paths, refuses files/sockets/symlinks without touching them, and leaves zero staging dirs" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        assert listen_with_mode_code("", 4, 0o600u32) == std.os.EINVAL
+        assert listen_with_mode_code("bad\0path", 4, 0o600u32) == std.os.EINVAL
+
+        let overlong: str = "/"
+        for _ in 0..std.os.UNIX_PATH_MAX { overlong.push("a") }
+        assert listen_with_mode_code(overlong, 4, 0o600u32) == std.os.ENAMETOOLONG
+
+        let root: str = std.os.temp_dir("/tmp", "b2_unix_mrefuse")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+
+        // Trailing slash and dot leaf fail EADDRINUSE without leaving any staging dir.
+        let slash_path: str = root.clone()
+        slash_path.push("/")
+        assert listen_with_mode_code(slash_path, 4, 0o600u32) == std.os.EADDRINUSE
+        assert listen_with_mode_code(std.path.join(root, "."), 4, 0o600u32) == std.os.EADDRINUSE
+        assert count_stage_dirs(root)? == 0u64
+
+        // Parent too long for sibling staging dir fails ENAMETOOLONG cleanly before mkdir.
+        let deep: str = root.clone()
+        while deep.len + 14u64 <= std.os.UNIX_PATH_MAX { deep.push("a") }
+        let deep_sock: str = std.path.join(deep, "x")
+        if deep_sock.len <= std.os.UNIX_PATH_MAX {
+            assert listen_with_mode_code(deep_sock, 4, 0o600u32) == std.os.ENAMETOOLONG
+        }
+
+        // Existing regular file: EADDRINUSE, contents and mode untouched.
+        let victim: str = std.path.join(root, "victim")
+        let body: Vec<u8> = std.bytes.of_str("keep me")
+        std.os.save_atomic(victim, body.view_of())?
+        {
+            let vfd: std.os.Fd = std.os.open(victim, std.os.O_RDONLY, 0u32)?
+            defer std.os.close_quiet(move vfd)
+            std.os.fchmod(vfd.borrow().raw_fd(), 0o644u32)?
+        }
+        assert listen_with_mode_code(victim, 4, 0o600u32) == std.os.EADDRINUSE
+        assert (std.sys.stat_mode(std.os.lstat(victim)?) & 0o7777u16) == 0o644u16
+        let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        std.os.read_file(victim, mut kept)?
+        assert kept.to_str_range(0, kept.len())? == "keep me"
+        assert count_stage_dirs(root)? == 0u64
+
+        // Existing live symlink: EADDRINUSE, symlink intact, target mode still 0644 (never chmodded).
+        let live_link: str = std.path.join(root, "live.lnk")
+        std.os.symlink(victim, live_link)?
+        assert listen_with_mode_code(live_link, 4, 0o600u32) == std.os.EADDRINUSE
+        assert (std.sys.stat_mode(std.os.lstat(live_link)?) & 0o170000u16) == 0o120000u16
+        assert (std.sys.stat_mode(std.os.lstat(victim)?) & 0o7777u16) == 0o644u16
+        assert count_stage_dirs(root)? == 0u64
+
+        // Existing dangling symlink: EADDRINUSE, dangling symlink never overwritten or unlinked.
+        let dead_link: str = std.path.join(root, "dead.lnk")
+        std.os.symlink(std.path.join(root, "no_such_target"), dead_link)?
+        assert listen_with_mode_code(dead_link, 4, 0o600u32) == std.os.EADDRINUSE
+        assert (std.sys.stat_mode(std.os.lstat(dead_link)?) & 0o170000u16) == 0o120000u16
+        assert count_stage_dirs(root)? == 0u64
+
+        // Existing listening socket: EADDRINUSE, mode stays 0600, still accepts connections.
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen_with_mode(path, 4, 0o600u32)?
+        defer std.os.close_quiet(move listener)
+        assert listen_with_mode_code(path, 4, 0o666u32) == std.os.EADDRINUSE
+        assert (std.sys.stat_mode(std.os.lstat(path)?) & 0o7777u16) == 0o600u16
+        assert count_stage_dirs(root)? == 0u64
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+
+        // Write+exec-only parent dir (0300, no read bit) succeeds via O_PATH/O_SEARCH parent pin.
+        let wx_dir: str = std.path.join(root, "wx_only")
+        std.os.mkdir(wx_dir, 0o700u32)?
+        let wx_fd: std.os.Fd = std.os.open(wx_dir, std.os.O_RDONLY | std.os.o_directory(), 0u32)?
+        defer {
+            let _ = (try std.os.fchmod(wx_fd.borrow().raw_fd(), 0o700u32)).ok()
+            std.os.close_quiet(move wx_fd)
+        }
+        std.os.fchmod(wx_fd.borrow().raw_fd(), 0o300u32)?
+        let wx_sock: str = std.path.join(wx_dir, "s")
+        let wx_l: std.os.Fd = std.os.unix_listen_with_mode(wx_sock, 2, 0o600u32)?
+        defer std.os.close_quiet(move wx_l)
+        assert (std.sys.stat_mode(std.os.lstat(wx_sock)?) & 0o7777u16) == 0o600u16
+        let wx_c: std.os.Fd = std.os.unix_connect(wx_sock)?
+        defer std.os.close_quiet(move wx_c)
+        let wx_s: std.os.Fd = std.os.unix_accept(wx_l)?
+        defer std.os.close_quiet(move wx_s)
+        std.os.fchmod(wx_fd.borrow().raw_fd(), 0o700u32)?
+        assert count_stage_dirs(wx_dir)? == 0u64
+
+        // Non-ASCII UTF-8 parent directory succeeds cleanly and leaves zero staging dirs.
+        let utf8_dir: str = std.path.join(root, "café")
+        std.os.mkdir(utf8_dir, 0o700u32)?
+        let utf8_sock: str = std.path.join(utf8_dir, "s")
+        let utf8_l: std.os.Fd = std.os.unix_listen_with_mode(utf8_sock, 2, 0o600u32)?
+        defer std.os.close_quiet(move utf8_l)
+        assert (std.sys.stat_mode(std.os.lstat(utf8_sock)?) & 0o7777u16) == 0o600u16
+        assert count_stage_dirs(utf8_dir)? == 0u64
+
+        // Long leaf reaching UNIX_PATH_MAX still succeeds via short sibling stage dir.
+        let leaf_len: u64 = std.os.UNIX_PATH_MAX - root.len - 1u64
+        let leaf: str = ""
+        for _ in 0..leaf_len { leaf.push("z") }
+        let max_path: str = std.path.join(root, leaf)
+        assert max_path.len == std.os.UNIX_PATH_MAX
+        let max_l: std.os.Fd = std.os.unix_listen_with_mode(max_path, 2, 0o600u32)?
+        defer std.os.close_quiet(move max_l)
+        assert (std.sys.stat_mode(std.os.lstat(max_path)?) & 0o7777u16) == 0o600u16
+        assert count_stage_dirs(root)? == 0u64
+        let max_c: std.os.Fd = std.os.unix_connect(max_path)?
+        defer std.os.close_quiet(move max_c)
+        let max_s: std.os.Fd = std.os.unix_accept(max_l)?
+        defer std.os.close_quiet(move max_s)
+    }
+}
+
+test "unix-stream operations fail ENOSYS and credentials return None on windows and wasm" {
+    if std.os.target_os() < 2 { return }
+    assert std.os.current_euid() is .None
+    assert std.os.current_egid() is .None
+    provide { std.os.Libc } {
+        assert listen_code("/tmp/b2_unix_unsupported", 1) == std.os.ENOSYS
+        assert listen_with_mode_code("/tmp/b2_unix_unsupported", 1, 0o600u32) == std.os.ENOSYS
+        assert connect_code("/tmp/b2_unix_unsupported") == std.os.ENOSYS
+        assert pair_code(false) == std.os.ENOSYS
+        assert pair_code(true) == std.os.ENOSYS
+    }
+}
+
+namespace std.os;
+
+/// Raw kernel address layout, read from the private `UnixAddress`: Darwin writes `sun_len` (3 +
+/// path bytes), `sun_family` at 1, then the path at 2; Linux writes little-endian `sa_family` at 0
+/// and the path at 2; both terminate the path with NUL and pass `path.len + 3` as the length.
+test "unix sockaddr_un layout carries the terminated path at the target offset" {
+    if std.os.target_os() >= 2 { return }
+    let path = "/tmp/blood-unix/abc"
+    let addr: UnixAddress = unix_address_of(path)
+    assert unix_addr_len(path.len) == (path.len + 3).to_u32()
+    assert addr.bytes[2] == path.byte(0)
+    for i in 0..path.len { assert addr.bytes[2 + i] == path.byte(i) }
+    assert addr.bytes[2 + path.len] == 0
+    if std.os.macos() {
+        assert addr.bytes[0].to_u64() == 3 + path.len
+        assert addr.bytes[1] == std.os.AF_UNIX.to_u8()
+    } else {
+        assert addr.bytes[0] == std.os.AF_UNIX.to_u8() && addr.bytes[1] == 0
+    }
+}
+
+/// A fresh `AF_UNIX` socket that neither listened nor connected reports no peer: Linux's zeroed
+/// `SO_PEERCRED` `ucred` hits the fallback guard and Darwin's `getpeereid` fails `ENOTCONN`.
+test "unix_peer fails ENOTCONN on a fresh unconnected socket" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let fd: std.os.Fd = unix_socket()?
+        defer std.os.close_quiet(move fd)
+        let refused: bool = try {
+            let _peer: std.os.UnixPeer = std.os.unix_peer(fd)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.ENOTCONN,
+        }
+        assert refused
+    }
+}
+
+test "UnixPeer accessors return each distinct field alongside field reads in std.os" {
+    let with_pid: std.os.UnixPeer = std.os.UnixPeer { pid: .Some(42i32), uid: 1001u32, gid: 2002u32 }
+    assert with_pid.pid() == .Some(42i32) && with_pid.pid() == with_pid.pid
+    assert with_pid.uid() == 1001u32 && with_pid.uid() == with_pid.uid
+    assert with_pid.gid() == 2002u32 && with_pid.gid() == with_pid.gid
+    let no_pid: std.os.UnixPeer = std.os.UnixPeer { pid: .None, uid: 0u32, gid: 7u32 }
+    assert no_pid.pid() is .None && no_pid.uid() == 0u32 && no_pid.gid() == 7u32
+}
+
+namespace unix_peer_caller_tests;
+
+test "UnixPeer pid/uid/gid accessors work outside std.os and match socketpair peer credentials" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc } {
+        let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let pa: std.os.UnixPeer = std.os.unix_peer(a)?
+        let pb: std.os.UnixPeer = std.os.unix_peer(b)?
+        let me: Option<i32> = if std.os.linux() { .Some(std.os.current_pid().to_i32()) } else { .None }
+        assert pa.pid() == pa.pid && pb.pid() == pb.pid && pa.pid() == me && pb.pid() == me
+        assert pa.uid() == pa.uid && pb.uid() == pb.uid
+        assert pa.gid() == pa.gid && pb.gid() == pb.gid
+        assert std.os.current_euid() == .Some(pa.uid()) && std.os.current_egid() == .Some(pa.gid())
+        assert std.os.current_euid() == .Some(pb.uid()) && std.os.current_egid() == .Some(pb.gid())
+    }
+}

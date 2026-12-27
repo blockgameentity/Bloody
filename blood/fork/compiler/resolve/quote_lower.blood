@@ -1,0 +1,1473 @@
+/// Quotes the template tree cannot hold: a `let` and reads of it, a block of several parts
+/// (statements, statement splices, a tail), a call with positional or `mut` / `move` arguments
+/// or several list splices, and a match mixing written arms with spliced ones. Each such
+/// construct is rewritten, Surface to Surface, into the generator code that builds it: the
+/// std.meta builder calls, each result saved in a fresh `__q` let in template order, and the
+/// template keeps a splice of that let. What is left is a template the tree holds, resolved as
+/// before. A quote that needs none of this is left as written, so every existing quote keeps
+/// its bytes. Tests: quote_lower_tests.blood.
+namespace blood.resolve;
+
+/// One generator step: `let name: ty = value`, or with no name a statement run for its effect.
+pub struct QlStep { name: Option<str>, ty: Option<blood.SurfaceTyId>, value: blood.SurfaceExprId }
+
+/// The steps so far, the next fresh `__q` number, the generator scope the quote stands in, and
+/// the generated lets holding a `str` literal: a literal's `str` is a view, so every read of one
+/// copies where a builder node keeps an owned value.
+pub struct QlRun { scope: Scope, steps: Vec<QlStep> = [], next: u64 = 0, texts: Vec<str> = [], fallback: bool = false, priv pat_splices: u64 = 0 }
+
+/// A template `let` name and the generator local that holds its slot.
+pub struct QlBinder { name: str, slot: str, direct: bool = false, label: str = "", span: blood.TextSpan = blood.TextSpan { lo: 0, hi: 0 } }
+
+/// `quote { body }` at `q` as the generator code that builds it, or `Option.None` when the
+/// template tree holds it as written.
+pub fn quote_lower(mut c: Ctx, scope: Scope, q: blood.SurfaceExprId, body: blood.SurfaceExprId) -> Option<blood.SurfaceExprId> fails { blood.Rejected, blood.Unsupported } {
+    let r = QlRun { scope, next: ql_used(mut c) }
+    let tree = ql_tree(mut c, mut r, [], body)?
+    if r.steps.len() == 0 { return Option.None }
+    let at = c.s.exprs[q.index()].span
+    let quoted = ql_node(mut c, at, blood.SurfaceExprKind.Quote { body: tree })
+    Option.Some { value: ql_fold(mut c, move r.steps, quoted) }
+}
+
+priv fn ql_scan_name(name: str, hi: u64) -> u64 {
+    if name.len < 4 || name.byte(0) != '_' || name.byte(1) != '_' || name.byte(2) != 'q' { return hi }
+    let parsed: Option<u64> = try std.num.parse_u64(name[3u64..name.len])
+    if parsed is Option.Some { value: n } {
+        let next = if n == std.u64.MAX { std.u64.MAX } else { n + 1 }
+        if next > hi { next } else { hi }
+    } else { hi }
+}
+
+priv fn ql_name_taken(s: blood.Surface, steps: Vec<QlStep>, name: str) -> bool {
+    for step in steps {
+        if step.name is Option.Some { value } && value == name { return true }
+    }
+    for k: u64 in 0..s.exprs.len() {
+        match s.exprs[k].kind {
+            blood.SurfaceExprKind.Let { name: ln, .. } if ln == name => return true
+            blood.SurfaceExprKind.Path { name: pn } if pn == name => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Scan `s.exprs[from..to]` for the max `__q<N> + 1`, with zero string allocations.
+pub fn ql_scan_range(s: blood.Surface, from: u64, to: u64, start_hi: u64) -> u64 {
+    let hi: u64 = start_hi
+    for k: u64 in from..to {
+        match s.exprs[k].kind {
+            blood.SurfaceExprKind.Let { name, .. } => { hi = ql_scan_name(name, hi) }
+            blood.SurfaceExprKind.Path { name } => { hi = ql_scan_name(name, hi) }
+            _ => ()
+        }
+    }
+    hi
+}
+
+/// The `__q` names earlier lowerings in this surface already took, updated incrementally over
+/// newly appended entries of `c.s.exprs` (which is append-only within an item).
+pub fn ql_used(mut c: Ctx) -> u64 {
+    let n = c.s.exprs.len()
+    if c.ql_scanned < n {
+        c.ql_hi = ql_scan_range(c.s, c.ql_scanned, n, c.ql_hi)
+        c.ql_scanned = n
+    }
+    c.ql_hi
+}
+
+/// The steps as nested lets and statement blocks around `last`, the expression they lead to.
+/// The outermost wrapper keeps `last`'s span (the full `quote { ... }` span from `quote_lower`)
+/// so enclosing spans and rewrite captures cover the whole lowered quote; inner steps keep their
+/// own value spans.
+pub fn ql_fold(mut c: Ctx, move steps: Vec<QlStep>, last: blood.SurfaceExprId) -> blood.SurfaceExprId {
+    if steps.len() == 0 { return last }
+    let root_span = c.s.exprs[last.index()].span
+    let body = last
+    loop {
+        let step = steps.pop() ?? break
+        let at = if steps.len() == 0 { root_span } else { c.s.exprs[step.value.index()].span }
+        body = match step.name {
+            .Some(name) => ql_node(mut c, at, .Let { name, ty: step.ty, value: step.value, body })
+            .None => ql_node(mut c, at, .Block { stmts: [step.value], tail: .Some(body) })
+        }
+    }
+    body
+}
+
+/// Depth-guarded entry to `ql_tree_inner`.
+pub fn ql_tree(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> blood.SurfaceExprId fails { blood.Rejected, blood.Unsupported } {
+    let at = if e.index() < c.s.exprs.len() { c.s.exprs[e.index()].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+    let prev_depth = c.depth
+    enter_depth(mut c, at)?
+    defer { c.depth = prev_depth }
+    ql_tree_inner(mut c, mut r, binders, e)?
+}
+
+/// The template at `e` with each construct the tree cannot hold replaced by a splice of the
+/// generator let that builds it. A node whose children are unchanged is returned as it is.
+pub fn ql_tree_inner(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> blood.SurfaceExprId fails { blood.Rejected, blood.Unsupported } {
+    if e.index() >= c.s.exprs.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let span = c.s.exprs[e.index()].span
+    if ql_global(c.s, binders, e) { let _ = lookup(c, Scope {}, segments(c.s, e) ?? Vec.new<str>(), span)?; return e }
+    if ql_special(mut c, mut r, binders, e)? is Option.Some { value: built } { return ql_splice(mut c, r, span, built) }
+    let x = c.s.exprs[e.index()].clone()
+    match x.kind {
+        blood.SurfaceExprKind.Path { name } => fail unbound(x.span, name)
+        blood.SurfaceExprKind.Binary { op, lhs, rhs } => {
+            let a = ql_tree(mut c, mut r, binders, lhs)?
+            let b = ql_tree(mut c, mut r, binders, rhs)?
+            if a == lhs && b == rhs { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.Binary { op, lhs: a, rhs: b }) }
+        }
+        blood.SurfaceExprKind.Field { base, name } => {
+            let a = ql_tree(mut c, mut r, binders, base)?
+            if a == base { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.Field { base: a, name: name.clone() }) }
+        }
+        blood.SurfaceExprKind.SpliceField { base, name } => {
+            let a = ql_tree(mut c, mut r, binders, base)?
+            if a == base { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.SpliceField { base: a, name }) }
+        }
+        blood.SurfaceExprKind.Block { stmts, tail } => {
+            if stmts.len() == 0 && tail is Option.Some { value: only } {
+                let a = ql_tree(mut c, mut r, binders, only)?
+                if a == only { e } else { a }
+            } else if stmts.len() == 1 && tail is Option.None && stmts[0].index() < c.s.exprs.len() && c.s.exprs[stmts[0].index()].kind is blood.SurfaceExprKind.SpliceList { e }
+            else { let built = ql_block(mut c, mut r, binders, x)?; ql_splice(mut c, r, x.span, built) }
+        }
+        blood.SurfaceExprKind.Lit { spelling } => {
+            if spelling.len >= 3 && spelling.byte(0) == 'c' && spelling.byte(1) == '"' {
+                let text = cstr_literal_text(spelling, x.span)?
+                let inner = ql_node(mut c, x.span, blood.SurfaceExprKind.Lit { spelling: blood.print.quoted_item(text) })
+                let std_node = ql_node(mut c, x.span, blood.SurfaceExprKind.Path { name: "std" })
+                let ffi_node = ql_node(mut c, x.span, blood.SurfaceExprKind.Field { base: std_node, name: "ffi" })
+                let call = ql_node(mut c, x.span, blood.SurfaceExprKind.DotCall { recv: ffi_node, member: "cstr_static", type_args: [], args: [ql_view(inner)] })
+                return ql_tree_dot(mut c, mut r, binders, call, c.s.exprs[call.index()].clone())?
+            }
+            let lit = literal(spelling, x.span)?
+            if ql_lit_in_tree(lit) { e } else {
+                let built = ql_lit_expr(mut c, mut r, x.span, lit)
+                ql_splice(mut c, r, x.span, built)
+            }
+        }
+        blood.SurfaceExprKind.Unary | blood.SurfaceExprKind.If | blood.SurfaceExprKind.TailLoop | blood.SurfaceExprKind.While | blood.SurfaceExprKind.For | blood.SurfaceExprKind.Recur | blood.SurfaceExprKind.Break | blood.SurfaceExprKind.Return | blood.SurfaceExprKind.Defer | blood.SurfaceExprKind.Errdefer | blood.SurfaceExprKind.Move | blood.SurfaceExprKind.Repeat | blood.SurfaceExprKind.ByteSlice | blood.SurfaceExprKind.Is | blood.SurfaceExprKind.Propagate | blood.SurfaceExprKind.Fail | blood.SurfaceExprKind.Default | blood.SurfaceExprKind.Try | blood.SurfaceExprKind.Assign | blood.SurfaceExprKind.Construct | blood.SurfaceExprKind.Tuple | blood.SurfaceExprKind.Index | blood.SurfaceExprKind.List | blood.SurfaceExprKind.Comprehension | blood.SurfaceExprKind.Provide => {
+            let built = ql_form(mut c, mut r, binders, x)?
+            ql_splice(mut c, r, x.span, built)
+        }
+        .Let | .LetPat => {
+            let built = ql_value(mut c, mut r, binders, e)?
+            ql_splice(mut c, r, x.span, built)
+        }
+        blood.SurfaceExprKind.Call { .. } => ql_tree_call(mut c, mut r, binders, e, x)?
+        blood.SurfaceExprKind.DotCall { .. } => ql_tree_dot(mut c, mut r, binders, e, x)?
+        blood.SurfaceExprKind.QuoteRecord { head, .. } if head.index() < c.s.exprs.len() && !(c.s.exprs[head.index()].kind is blood.SurfaceExprKind.Splice) => {
+            let built = ql_construct(mut c, mut r, binders, x)?
+            ql_splice(mut c, r, x.span, built)
+        }
+        blood.SurfaceExprKind.QuoteMatch { .. } => ql_tree_match(mut c, mut r, binders, e, x)?
+        _ => e
+    }
+}
+
+pub fn ql_tree_call(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId, x: blood.SurfaceExpr) -> blood.SurfaceExprId fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.Call { callee, type_args, args } = x.kind else { return e }
+    if callee.index() >= c.s.exprs.len() { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    // A residual quote resolves its head in the generator's global scope. A template
+    // binder must instead call its fresh local, or be refused if it has only a quote slot.
+    if segments(c.s, callee) is .Some(parts) && parts.len() > 0 && ql_binder(binders, parts[0]) is .Some(b) {
+        if type_args.len() != 0 {
+            if parts.len() == 1 { fail binder_type_args_reject(x.span, parts[0]) }
+            fail gap(x.span, blood.Feature.Closure)
+        }
+        if parts.len() != 1 || b.label == "" { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote }) }
+        let list = ql_args(mut c, mut r, binders, x.span, args)?
+        let built = ql_ast(mut c, mut r, x.span, "CallClosure", ["closure", "args"], [b.label, list])
+        return ql_splice(mut c, r, x.span, built)
+    }
+    let head = match c.s.exprs[callee.index()].kind {
+        blood.SurfaceExprKind.SpliceField { .. } => ql_tree(mut c, mut r, binders, callee)?
+        _ => callee
+    }
+    if type_args.len() != 0 {
+        let (owner, member) = ql_member_head(mut c, x.span, head)
+        let built = ql_typed_call(mut c, mut r, binders, x.span, owner, member, type_args, args)?
+        return ql_splice(mut c, r, x.span, built)
+    }
+    if ql_args_hold(c.s, args) {
+        if head == callee { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.Call { callee: head, type_args: type_args.clone(), args: args.clone() }) }
+    } else {
+        let list = ql_args(mut c, mut r, binders, x.span, args)?
+        let spread = ql_spread(mut c, r, x.span, list)
+        ql_node(mut c, x.span, blood.SurfaceExprKind.Call { callee: head, type_args: type_args.clone(), args: [ql_view(spread)] })
+    }
+}
+
+/// A typed call's head: `$tr.name` or `$tr.$name` is the member of the spliced definition,
+/// with the member's name as generator code; any other head is the function itself.
+pub fn ql_member_head(mut c: Ctx, at: blood.TextSpan, head: blood.SurfaceExprId) -> (blood.SurfaceExprId, Option<blood.SurfaceExprId>) {
+    if head.index() >= c.s.exprs.len() { return (head, Option<blood.SurfaceExprId>.None) }
+    match c.s.exprs[head.index()].kind {
+        blood.SurfaceExprKind.Field { base, name } if base.index() < c.s.exprs.len() && c.s.exprs[base.index()].kind is blood.SurfaceExprKind.Splice => (base, Option.Some { value: ql_node(mut c, at, blood.SurfaceExprKind.Lit { spelling: blood.print.quoted_item(name) }) })
+        blood.SurfaceExprKind.SpliceField { base, name } if base.index() < c.s.exprs.len() && c.s.exprs[base.index()].kind is blood.SurfaceExprKind.Splice => (base, Option.Some { value: name })
+        _ => (head, Option<blood.SurfaceExprId>.None)
+    }
+}
+
+pub fn ql_tree_dot(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId, x: blood.SurfaceExpr) -> blood.SurfaceExprId fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.DotCall { recv, member, member_hi, type_args, args } = x.kind else { return e }
+    if recv.index() >= c.s.exprs.len() { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if type_args.len() != 0 {
+        if c.s.exprs[recv.index()].kind is blood.SurfaceExprKind.Splice {
+            let name = ql_node(mut c, x.span, blood.SurfaceExprKind.Lit { spelling: blood.print.quoted_item(member) })
+            let built = ql_typed_call(mut c, mut r, binders, x.span, recv, Option.Some { value: name }, type_args, args)?
+            return ql_splice(mut c, r, x.span, built)
+        }
+        if ql_global(c.s, binders, recv) {
+            let rspan = c.s.exprs[recv.index()].span
+            let at = if member_hi > rspan.lo && member_hi <= x.span.hi { blood.TextSpan { lo: rspan.lo, hi: member_hi } } else { x.span }
+            let field = ql_node(mut c, at, blood.SurfaceExprKind.Field { base: recv, name: member.clone() })
+            let built = ql_typed_call(mut c, mut r, binders, x.span, field, Option.None, type_args, args)?
+            return ql_splice(mut c, r, x.span, built)
+        }
+        fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+    let global = ql_global(c.s, binders, recv)
+    let base = if global { recv } else { ql_tree(mut c, mut r, binders, recv)? }
+    if ql_args_hold(c.s, args) {
+        if base == recv { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.DotCall { recv: base, member: member.clone(), member_hi, type_args: type_args.clone(), args: args.clone() }) }
+    } else {
+        let list = ql_args(mut c, mut r, binders, x.span, args)?
+        let spread = ql_spread(mut c, r, x.span, list)
+        ql_node(mut c, x.span, blood.SurfaceExprKind.DotCall { recv: base, member: member.clone(), member_hi, type_args: type_args.clone(), args: [ql_view(spread)] })
+    }
+}
+
+pub fn ql_tree_match(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId, x: blood.SurfaceExpr) -> blood.SurfaceExprId fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.QuoteMatch { scrutinee, arms } = x.kind else { return e }
+    let value = ql_tree(mut c, mut r, binders, scrutinee)?
+    if arms.len() == 1 && arms[0] is blood.SurfaceQuoteArm.Splice {
+        if value == scrutinee { e } else { ql_node(mut c, x.span, blood.SurfaceExprKind.QuoteMatch { scrutinee: value, arms: arms.clone() }) }
+    } else {
+        let list = ql_arms(mut c, mut r, binders, x.span, arms)?
+        let g = ql_path(mut c, r, x.span, list)
+        ql_node(mut c, x.span, blood.SurfaceExprKind.QuoteMatch { scrutinee: value, arms: [blood.SurfaceQuoteArm.Splice { expr: g }] })
+    }
+}
+
+/// A template binder read, or a `recv.copy()` whose recv is no global, as the generator let that
+/// builds it. Both `ql_tree` and `ql_value` ask this before their own cases, so a shape the
+/// tree cannot hold is lowered the same way whichever entry the parent used.
+pub fn ql_special(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> Option<str> fails { blood.Rejected, blood.Unsupported } {
+    let span = c.s.exprs[e.index()].span
+    let hit: Option<QlBinder> = if c.s.exprs[e.index()].kind is blood.SurfaceExprKind.Path { name } { ql_binder(binders, name) } else { Option.None }
+    if hit is .Some(b) {
+        return .Some(if b.direct { b.slot } else { ql_build(mut c, mut r, span, "std.meta.quote_read", [b.slot]) })
+    }
+    let copy_recv: Option<blood.SurfaceExprId> = if c.s.exprs[e.index()].kind is blood.SurfaceExprKind.DotCall { recv, member, type_args, args, .. } && ql_is_copy(member, type_args, args) && !ql_global(c.s, binders, recv) { Option.Some(recv) } else { Option.None }
+    if copy_recv is Option.Some(recv) { return Option.Some { value: ql_copy(mut c, mut r, binders, span, recv)? } }
+    Option.None
+}
+
+/// The template at `e` as a generator let holding the `std.meta.Expr` that builds it: a splice
+/// is the lone quote `quote { $g }`, so check lifts a u64, str or bool to its literal; a `let`
+/// or a block of parts is built here; anything else is a quote of what `ql_tree` leaves.
+/// Returns the let's name.
+/// Depth-guarded entry to `ql_value_inner`.
+pub fn ql_value(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> str fails { blood.Rejected, blood.Unsupported } {
+    let at = if e.index() < c.s.exprs.len() { c.s.exprs[e.index()].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+    let prev_depth = c.depth
+    enter_depth(mut c, at)?
+    defer { c.depth = prev_depth }
+    ql_value_inner(mut c, mut r, binders, e)?
+}
+
+pub fn ql_value_inner(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> str fails { blood.Rejected, blood.Unsupported } {
+    if e.index() >= c.s.exprs.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if ql_special(mut c, mut r, binders, e)? is Option.Some { value: name } {
+        return name
+    }
+    // A lone `quote { Name }` checks as `std.meta.Def`, not `std.meta.Expr`; wrap bare global
+    // definitions here so callers of `ql_value` always receive a `std.meta.Expr` while `ql_handle`
+    // and whole-quote paths keep returning `std.meta.Def`.
+    if ql_global(c.s, binders, e) {
+        let at = c.s.exprs[e.index()].span
+        let parts = segments(c.s, e) ?? Vec.new<str>()
+        let found = lookup_at_mut(mut c, Scope {}, parts, at, LookupSite.Item, LookupHint.Suggest)?
+        if found.rest.len() == 0 && found.meaning is Meaning.Def {
+            let target = ql_handle(mut c, mut r, e)
+            let type_args = ql_list(mut c, mut r, at, "std.meta.Ty")
+            return ql_ast(mut c, mut r, at, "Def", ["target", "type_args"], [target, type_args])
+        }
+    }
+    let x = c.s.exprs[e.index()].clone()
+    match x.kind {
+        blood.SurfaceExprKind.Splice { .. } => {
+            let lone = ql_node(mut c, x.span, blood.SurfaceExprKind.Quote { body: e })
+            ql_save(c, mut r, lone, Option.None)
+        }
+        blood.SurfaceExprKind.Let { .. } => ql_let(mut c, mut r, binders, x)?
+        .LetPat => quote_lower_let_pat(mut c, mut r, binders, x)?
+        .Block { stmts, tail: .Some(only) } if stmts.len() == 0 =>
+            ql_value(mut c, mut r, binders, only)?
+        blood.SurfaceExprKind.Block { .. } => ql_block(mut c, mut r, binders, x)?
+        _ => {
+            let t = ql_tree(mut c, mut r, binders, e)?
+            let quoted = ql_node(mut c, x.span, blood.SurfaceExprKind.Quote { body: t })
+            ql_save(c, mut r, quoted, Option.None)
+        }
+    }
+}
+
+/// `let name: T = value; body`: a slot for the name, then `std.meta.quote_let`. The body
+/// reads the name through the slot; the generator never sees the template name.
+pub fn ql_let(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.Let { name, ty, value, body } = x.kind else { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote }) }
+    let t = ql_decl_type(mut c, mut r, x.span, ty, "let binding")?
+    let v = ql_value(mut c, mut r, binders, value)?
+    let slot = ql_build(mut c, mut r, x.span, "std.meta.unit", [])
+    let inner = binders.clone()
+    inner.push(QlBinder { name: name.clone(), slot: slot.clone() })
+    let rest = ql_value(mut c, mut r, inner, body)?
+    ql_build(mut c, mut r, x.span, "std.meta.quote_let", [slot, t, v, rest])
+}
+
+/// Non-binding `let pat: T = value [else { otherwise }]; body` as `std.meta.ExprNode.Destructure`.
+/// `pat` lowers in test role (matching `control_let_pat_frame`); binding and spliced patterns are
+/// refused until `std.meta.PatNode` carries quote-slot provenance so quoted `let` stays hygienic.
+priv fn quote_lower_let_pat(
+    mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let .LetPat { pat, ty, value, otherwise, body } = x.kind else {
+        fail gap(x.span, .Construct { what: .Quote })
+    }
+    let at = x.span
+    let t = ql_decl_type(mut c, mut r, at, ty, "let binding")?
+    let v = ql_value(mut c, mut r, binders, value)?
+    let other = ql_opt_expr(mut c, mut r, binders, at, otherwise)?
+    let inner = binders.clone()
+    let splices_before = r.pat_splices
+    let p = ql_pat(mut c, mut r, mut inner, binders.len(), pat)?
+    if inner.len() != binders.len() || r.pat_splices != splices_before {
+        fail word_reject(
+            .NotBuiltYet,
+            at,
+            "a `let` pattern inside `quote { ... }` cannot bind variables or splice patterns yet; use a non-binding pattern such as `let _: $$(ty) = ...`, or bind a single name with `let x: $$(ty) = ...`",
+        )
+    }
+    let rest = ql_value(mut c, mut r, binders, body)?
+    ql_ast(
+        mut c, mut r, at, "Destructure",
+        ["ty", "value", "else_body", "pattern", "body"],
+        [t, v, other, p, rest],
+    )
+}
+
+/// A block of statements, statement splices and an optional tail: one `Vec<std.meta.Expr>`
+/// in written order, then `std.meta.block_tail` or `std.meta.block_stmts`.
+pub fn ql_block(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.Block { stmts, tail } = x.kind else { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote }) }
+    let list = ql_list(mut c, mut r, x.span, "std.meta.Expr")
+    for s: blood.SurfaceExprId in stmts {
+        if s.index() >= c.s.exprs.len() { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        if c.s.exprs[s.index()].kind is blood.SurfaceExprKind.SpliceList { expr: g } {
+            ql_extend(mut c, mut r, x.span, list, g)
+            continue
+        }
+        let item = ql_value(mut c, mut r, binders, s)?
+        let read = ql_path(mut c, r, x.span, item)
+        ql_push(mut c, mut r, x.span, list, read)
+    }
+    match tail {
+        Option.Some { value } => {
+            let t = ql_value(mut c, mut r, binders, value)?
+            ql_build(mut c, mut r, x.span, "std.meta.block_tail", [list, t])
+        }
+        Option.None => ql_build(mut c, mut r, x.span, "std.meta.block_stmts", [list])
+    }
+}
+
+/// `recv.copy()` or `recv.clone()` (blood.builtin_copy_member) on a value: the language copy, which
+/// `std.meta.copy_expr` builds.
+pub fn ql_is_copy(member: str, type_args: Vec<blood.SurfaceTyId>, args: Vec<blood.SurfaceArg>) -> bool { blood.builtin_copy_member(member) && type_args.len() == 0 && args.len() == 0 }
+
+pub fn ql_copy(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, recv: blood.SurfaceExprId) -> str fails { blood.Rejected, blood.Unsupported } {
+    let v = ql_value(mut c, mut r, binders, recv)?
+    ql_build(mut c, mut r, at, "std.meta.copy_expr", [v])
+}
+
+/// The tree's own call form: exactly one argument, a list splice read by view.
+pub fn ql_args_hold(s: blood.Surface, args: Vec<blood.SurfaceArg>) -> bool {
+    if args.len() != 1 { return false }
+    let a = args[0]
+    let aidx = blood.Ordinal.index(a.value)
+    if aidx >= s.exprs.len() { return false }
+    let x = s.exprs[aidx]
+    a.binder is blood.Binder.View && x.kind is blood.SurfaceExprKind.SpliceList
+}
+
+/// Call arguments as one `Vec<std.meta.CallArg>`: a written argument keeps its access (`mut`
+/// is `Inout`), and a list splice is appended whole.
+pub fn ql_args(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, args: Vec<blood.SurfaceArg>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.CallArg")
+    for a: blood.SurfaceArg in args {
+        if a.value.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        if c.s.exprs[a.value.index()].kind is blood.SurfaceExprKind.SpliceList { expr: g } {
+            if !(a.binder is blood.Binder.View) { fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+            ql_extend(mut c, mut r, at, list, g)
+            continue
+        }
+        let v = ql_value(mut c, mut r, binders, a.value)?
+        let convention = match a.binder { blood.Binder.View => "Read", blood.Binder.Mut => "Inout", blood.Binder.Move => "Move" }
+        let access = ql_path(mut c, r, at, "std.meta.Convention.$convention")
+        let read = ql_path(mut c, r, at, v)
+        let fields: Vec<blood.SurfaceExprField> = [blood.SurfaceExprField { name: "convention", value: access }, blood.SurfaceExprField { name: "value", value: read }]
+        let head = ql_path(mut c, r, at, "std.meta.CallArg")
+        let arg = ql_node(mut c, at, blood.SurfaceExprKind.Construct { head, fields, update: Option.None })
+        ql_push(mut c, mut r, at, list, arg)
+    }
+    list
+}
+
+/// Match arms as one `Vec<std.meta.MatchArm>`: a written arm is `std.meta.arm` over its
+/// pattern and body, or a `std.meta.MatchArm` with its guard, which reads the pattern's
+/// binders; a list splice is appended whole.
+pub fn ql_arms(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, arms: Vec<blood.SurfaceQuoteArm>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.MatchArm")
+    let base_len = binders.len()
+    let inner = binders.clone()
+    for a: blood.SurfaceQuoteArm in arms {
+        match a {
+            blood.SurfaceQuoteArm.Splice { expr: g } => ql_extend(mut c, mut r, at, list, g)
+            blood.SurfaceQuoteArm.Arm { arm } => {
+                inner.truncate(base_len)
+                let p = ql_pat(mut c, mut r, mut inner, base_len, arm.pat)?
+                let guard: Option<str> = match arm.guard {
+                    Option.Some { value } => Option.Some { value: ql_value(mut c, mut r, inner, value)? }
+                    Option.None => Option.None
+                }
+                let v = ql_value(mut c, mut r, inner, arm.body)?
+                let built = match guard {
+                    Option.None => ql_build(mut c, mut r, at, "std.meta.arm", [p, v])
+                    Option.Some { value: g } => {
+                        let yes = ql_literal(mut c, mut r, at, "true")
+                        ql_object(mut c, mut r, at, "std.meta.MatchArm", ["pat", "has_guard", "guard", "body"], [p, yes, g, v])
+                    }
+                }
+                let read = ql_path(mut c, r, at, built)
+                ql_push(mut c, mut r, at, list, read)
+            }
+        }
+    }
+    list
+}
+
+/// Depth-guarded entry to `ql_pat_inner` for test-role patterns (`match` and `catch` arms via
+/// `ql_arms`, `let` patterns via `quote_lower_let_pat`, and `is`).
+pub fn ql_pat(mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64, p: blood.SurfacePatId) -> str fails { blood.Rejected, blood.Unsupported } {
+    ql_pat_mapped(mut c, mut r, mut binders, base, .None, .Test, p)?
+}
+
+priv fn ql_pat_mapped(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, p: blood.SurfacePatId,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let at = if p.index() < c.s.pats.len() { c.s.pats[p.index()].span } else { blood.TextSpan { lo: 0, hi: 0 } }
+    let prev_depth = c.depth
+    enter_depth(mut c, at)?
+    defer { c.depth = prev_depth }
+    ql_pat_inner(mut c, mut r, mut binders, base, mapped, role, p)?
+}
+
+/// A written pattern as `std.meta.push_pat`: `_` and literals directly, others via `ql_pattern`.
+pub fn ql_pat_inner(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, p: blood.SurfacePatId,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    if p.index() >= c.s.pats.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let x = c.s.pats[p.index()].clone()
+    if !(x.kind is blood.SurfacePatKind.Wildcard || x.kind is blood.SurfacePatKind.Lit) {
+        return ql_pattern(mut c, mut r, mut binders, base, mapped, role, x)?
+    }
+    let node = match x.kind {
+        blood.SurfacePatKind.Wildcard => ql_path(mut c, r, x.span, "std.meta.PatNode.Wildcard")
+        blood.SurfacePatKind.Lit { spelling } => {
+            let lit = pat_literal(spelling, x.span)?
+            match lit {
+                std.meta.Literal.Int | std.meta.Literal.U8 | std.meta.Literal.U16 | std.meta.Literal.U32 | std.meta.Literal.U64
+                | std.meta.Literal.I8 | std.meta.Literal.I16 | std.meta.Literal.I32 | std.meta.Literal.I64
+                | std.meta.Literal.Char | std.meta.Literal.Str | std.meta.Literal.Bool => ()
+                _ => fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote })
+            }
+            let lit_node = ql_lit_node(mut c, r, x.span, lit)
+            let head = ql_path(mut c, r, x.span, "std.meta.PatNode.Lit")
+            ql_node(mut c, x.span, blood.SurfaceExprKind.Construct { head, fields: [blood.SurfaceExprField { name: "lit", value: lit_node }], update: Option.None })
+        }
+        _ => fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+    let built = ql_save(c, mut r, node, Option.None)
+    ql_build(mut c, mut r, x.span, "std.meta.push_pat", [built])
+}
+
+priv fn ql_has_binder(binders: Vec<QlBinder>, name: str) -> bool { for b in binders { if b.name == name { break true } } else { false } }
+
+/// A path or field chain that names a global: its first segment is no template binder.
+pub fn ql_global(s: blood.Surface, binders: Vec<QlBinder>, e: blood.SurfaceExprId) -> bool {
+    segments(s, e) is Option.Some { value: parts } && parts.len() > 0 && !ql_has_binder(binders, parts[0])
+}
+
+pub fn ql_binder(binders: Vec<QlBinder>, name: str) -> Option<QlBinder> {
+    for k: u64 in 0..binders.len() {
+        let b = binders[binders.len() - 1 - k]
+        if b.name == name { break .Some(b.clone()) }
+    } else { Option.None }
+}
+
+/// The next `__q` name not bound where the quote stands.
+/// If a source identifier saturates `u64.MAX`, falls back to scanning from `0` against both the
+/// enclosing scope and existing surface/step names, which cannot overflow or collide.
+pub fn ql_fresh(c: Ctx, mut r: QlRun) -> str {
+    if !r.fallback && r.next >= std.u64.MAX - 1 {
+        r.fallback = true
+        r.next = 0
+    }
+    loop (n: u64 = r.next) {
+        let name = "__q$n"
+        let free = level_of(c, r.scope, name) is Option.None && (!r.fallback || !ql_name_taken(c.s, r.steps, name))
+        if free {
+            if n < std.u64.MAX - 1 { r.next = n + 1 } else { r.fallback = true; r.next = 0 }
+            break name
+        }
+        if n < std.u64.MAX - 1 { continue(n + 1) } else { r.fallback = true; continue(0) }
+    }
+}
+
+/// Save `value` in a fresh let and return its name.
+pub fn ql_save(c: Ctx, mut r: QlRun, value: blood.SurfaceExprId, ty: Option<blood.SurfaceTyId>) -> str {
+    let name = ql_fresh(c, mut r)
+    r.steps.push(QlStep { name: Option.Some { value: name.clone() }, ty, value })
+    name
+}
+
+/// Save a generated `str` — a node name, or a spliced one — in a fresh let whose every read copies.
+pub fn ql_text_save(c: Ctx, mut r: QlRun, value: blood.SurfaceExprId) -> str {
+    let name = ql_save(c, mut r, value, Option.None)
+    r.texts.push(name.clone())
+    name
+}
+
+/// Call `builder(mut b, ..)` over the generator lets `args`, read by view, and save the
+/// `std.meta.Expr` it returns.
+pub fn ql_build(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, builder: str, args: Vec<str>) -> str {
+    let b = ql_path(mut c, r, at, "b")
+    let all: Vec<blood.SurfaceArg> = Vec.with_capacity<blood.SurfaceArg>(1 + args.len()); all.push(blood.SurfaceArg { binder: blood.Binder.Mut, value: b })
+    for name: str in args {
+        let read = ql_path(mut c, r, at, name)
+        all.push(ql_view(read))
+    }
+    let callee = ql_path(mut c, r, at, builder)
+    let call = ql_node(mut c, at, blood.SurfaceExprKind.Call { callee, type_args: [], args: all })
+    ql_save(c, mut r, call, Option.None)
+}
+
+/// A fresh `let list: std.Vec<elem> = []`.
+pub fn ql_list(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, elem: str) -> str {
+    let empty = ql_node(mut c, at, blood.SurfaceExprKind.List { items: [] })
+    ql_save(c, mut r, empty, Option.Some { value: ql_applied(mut c, at, "std.Vec", elem) })
+}
+
+/// A fresh `let none: std.Option<elem> = std.Option.None`: the let's type gives check the
+/// type argument a bare `std.Option.None` lacks.
+pub fn ql_none(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, elem: str) -> str {
+    let none = ql_path(mut c, r, at, "std.Option.None")
+    ql_save(c, mut r, none, Option.Some { value: ql_applied(mut c, at, "std.Option", elem) })
+}
+
+/// The type `outer<elem>`.
+pub fn ql_applied(mut c: Ctx, at: blood.TextSpan, outer: str, elem: str) -> blood.SurfaceTyId {
+    let e = ql_type(mut c, at, blood.SurfaceTypeKind.Path { name: elem.clone(), args: [] })
+    ql_type(mut c, at, blood.SurfaceTypeKind.Path { name: outer.clone(), args: [e] })
+}
+
+pub struct QlAppend { list: str, member: str, value: blood.SurfaceExprId }
+
+pub fn ql_push(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, list: str, item: blood.SurfaceExprId) { ql_method(mut c, mut r, at, QlAppend { list: list.clone(), member: "push", value: item }) }
+
+pub fn ql_extend(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, list: str, more: blood.SurfaceExprId) { ql_method(mut c, mut r, at, QlAppend { list: list.clone(), member: "append_cloned", value: more }) }
+
+pub fn ql_method(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, op: QlAppend) {
+    let recv = ql_path(mut c, r, at, op.list)
+    let call = ql_node(mut c, at, blood.SurfaceExprKind.DotCall { recv, member: op.member.clone(), type_args: [], args: [ql_view(op.value)] })
+    r.steps.push(QlStep { name: Option.None, ty: Option.None, value: call })
+}
+
+pub fn ql_view(value: blood.SurfaceExprId) -> blood.SurfaceArg { blood.SurfaceArg { binder: blood.Binder.View, value } }
+
+/// `$name` in the template, reading the generator let `name`.
+pub fn ql_splice(mut c: Ctx, r: QlRun, at: blood.TextSpan, name: str) -> blood.SurfaceExprId {
+    let g = ql_path(mut c, r, at, name)
+    ql_node(mut c, at, blood.SurfaceExprKind.Splice { expr: g })
+}
+
+/// `..$name` in the template.
+pub fn ql_spread(mut c: Ctx, r: QlRun, at: blood.TextSpan, name: str) -> blood.SurfaceExprId {
+    let g = ql_path(mut c, r, at, name)
+    ql_node(mut c, at, blood.SurfaceExprKind.SpliceList { expr: g })
+}
+
+/// A dotted name as the parser writes it: a `Path` for the first segment and a `Field` per dot.
+/// A generated `str` literal is a view, so a read the generated code keeps is `name.clone()`.
+pub fn ql_path(mut c: Ctx, r: QlRun, at: blood.TextSpan, name: str) -> blood.SurfaceExprId {
+    let parts = std.text.split(name, ".")
+    let e = ql_node(mut c, at, blood.SurfaceExprKind.Path { name: parts[0].clone() })
+    for k: u64 in 1..parts.len() {
+        let next = ql_node(mut c, at, blood.SurfaceExprKind.Field { base: e, name: parts[k].clone() })
+        e = next
+    }
+    if ql_text(r, name) { ql_node(mut c, at, blood.SurfaceExprKind.DotCall { recv: e, member: "clone", type_args: [], args: [] }) } else { e }
+}
+
+/// Whether `name` is a generated `str` literal let.
+pub fn ql_text(r: QlRun, name: str) -> bool {
+    for t: str in r.texts { if t == name { break true } } else { false }
+}
+
+pub fn ql_node(mut c: Ctx, at: blood.TextSpan, kind: blood.SurfaceExprKind) -> blood.SurfaceExprId { blood.push_expr(mut c.s, at, kind) }
+
+pub fn ql_type(mut c: Ctx, at: blood.TextSpan, move kind: blood.SurfaceTypeKind) -> blood.SurfaceTyId {
+    let id: blood.SurfaceTyId = blood.Ordinal.of(c.s.types.len())
+    c.s.types.push(blood.SurfaceType { span: at, kind })
+    id
+}
+
+priv fn ql_pat_surface(mut c: Ctx, at: blood.TextSpan, move kind: blood.SurfacePatKind) -> blood.SurfacePatId {
+    let id: blood.SurfacePatId = blood.Ordinal.of(c.s.pats.len())
+    c.s.pats.push(blood.SurfacePat { span: at, kind })
+    id
+}
+
+pub fn ql_object(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, head: str, keys: Vec<str>, vals: Vec<str>) -> str {
+    let fields: Vec<blood.SurfaceExprField> = Vec.with_capacity<blood.SurfaceExprField>(keys.len())
+    for i: u64 in 0..keys.len() { fields.push(blood.SurfaceExprField { name: keys[i].clone(), value: ql_path(mut c, r, at, vals[i]) }) }
+    let owner = ql_path(mut c, r, at, head)
+    let node = ql_node(mut c, at, blood.SurfaceExprKind.Construct { head: owner, fields, update: Option.None })
+    ql_save(c, mut r, node, Option.None)
+}
+
+pub fn ql_ast(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, variant: str, keys: Vec<str>, vals: Vec<str>) -> str {
+    let node = ql_object(mut c, mut r, at, "std.meta.ExprNode.$variant", keys, vals)
+    ql_build(mut c, mut r, at, "std.meta.push_expr", [node])
+}
+
+pub fn ql_literal(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, spelling: str) -> str {
+    let node = ql_node(mut c, at, blood.SurfaceExprKind.Lit { spelling: spelling.clone() })
+    ql_save(c, mut r, node, Option.None)
+}
+
+pub fn ql_string(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, text: str) -> str {
+    let name = ql_literal(mut c, mut r, at, blood.print.quoted_item(text))
+    r.texts.push(name.clone())
+    name
+}
+
+/// Whether `QuoteTree.Lit` / `quote_emit` already lowers `lit` without needing `quote_lower`.
+priv fn ql_lit_in_tree(lit: std.meta.Literal) -> bool {
+    match lit {
+        std.meta.Literal.Unit | std.meta.Literal.Bool | std.meta.Literal.Str | std.meta.Literal.U64 | std.meta.Literal.Int { high: 0, .. } => true
+        _ => false
+    }
+}
+
+priv fn ql_lit_field(mut c: Ctx, at: blood.TextSpan, move name: str, move spelling: str) -> blood.SurfaceExprField {
+    blood.SurfaceExprField { name, value: ql_node(mut c, at, blood.SurfaceExprKind.Lit { spelling }) }
+}
+
+/// Construct a `std.meta.Literal.<Variant>` surface expression from a parsed literal.
+priv fn ql_lit_node(mut c: Ctx, r: QlRun, at: blood.TextSpan, lit: std.meta.Literal) -> blood.SurfaceExprId {
+    let (variant, fields): (str, Vec<blood.SurfaceExprField>) = match lit {
+        std.meta.Literal.Unit => ("Unit", [])
+        std.meta.Literal.Bool { value } => ("Bool", [ql_lit_field(mut c, at, "value", if value { "true" } else { "false" })])
+        std.meta.Literal.U8 { value } => ("U8", [ql_lit_field(mut c, at, "value", "${value}u8")])
+        std.meta.Literal.U16 { value } => ("U16", [ql_lit_field(mut c, at, "value", "${value}u16")])
+        std.meta.Literal.U32 { value } => ("U32", [ql_lit_field(mut c, at, "value", "${value}u32")])
+        std.meta.Literal.U64 { value } => ("U64", [ql_lit_field(mut c, at, "value", "${value}u64")])
+        std.meta.Literal.I8 { value } => ("I8", [ql_lit_field(mut c, at, "value", "${value}i8")])
+        std.meta.Literal.I16 { value } => ("I16", [ql_lit_field(mut c, at, "value", "${value}i16")])
+        std.meta.Literal.I32 { value } => ("I32", [ql_lit_field(mut c, at, "value", "${value}i32")])
+        std.meta.Literal.I64 { value } => ("I64", [ql_lit_field(mut c, at, "value", "${value}i64")])
+        std.meta.Literal.F32 { bits } => ("F32", [ql_lit_field(mut c, at, "bits", "${bits}u32")])
+        std.meta.Literal.F64 { bits } => ("F64", [ql_lit_field(mut c, at, "bits", "${bits}u64")])
+        std.meta.Literal.Float { bits } => ("Float", [ql_lit_field(mut c, at, "bits", "${bits}u64")])
+        std.meta.Literal.Int { high, low } => ("Int", [ql_lit_field(mut c, at, "high", "${high}i64"), ql_lit_field(mut c, at, "low", "${low}u64")])
+        std.meta.Literal.Char { code } => ("Char", [ql_lit_field(mut c, at, "code", "${code}u32")])
+        std.meta.Literal.Str { value } => ("Str", [ql_lit_field(mut c, at, "value", blood.print.quoted_item(value))])
+    }
+    let kind = ql_path(mut c, r, at, "std.meta.Literal.$variant")
+    if fields.len() == 0 { kind }
+    else { ql_node(mut c, at, blood.SurfaceExprKind.Construct { head: kind, fields, update: Option.None }) }
+}
+
+priv fn ql_lit_expr(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, lit: std.meta.Literal) -> str {
+    let lit_node = ql_lit_node(mut c, r, at, lit)
+    let head = ql_path(mut c, r, at, "std.meta.ExprNode.Lit")
+    let node = ql_node(mut c, at, blood.SurfaceExprKind.Construct { head, fields: [blood.SurfaceExprField { name: "lit", value: lit_node }], update: Option.None })
+    let saved = ql_save(c, mut r, node, Option.None)
+    ql_build(mut c, mut r, at, "std.meta.push_expr", [saved])
+}
+
+pub fn ql_handle(mut c: Ctx, mut r: QlRun, e: blood.SurfaceExprId) -> str {
+    let x = c.s.exprs[e.index()].clone()
+    let value = match x.kind {
+        blood.SurfaceExprKind.Splice { expr } => expr
+        _ => ql_node(mut c, x.span, blood.SurfaceExprKind.Quote { body: e })
+    }
+    ql_save(c, mut r, value, Option.None)
+}
+
+priv fn ql_scalar_name(kind: std.meta.Scalar) -> str {
+    match kind {
+        std.meta.Scalar.U8 => "U8"
+        std.meta.Scalar.U16 => "U16"
+        std.meta.Scalar.U32 => "U32"
+        std.meta.Scalar.U64 => "U64"
+        std.meta.Scalar.I8 => "I8"
+        std.meta.Scalar.I16 => "I16"
+        std.meta.Scalar.I32 => "I32"
+        std.meta.Scalar.I64 => "I64"
+        std.meta.Scalar.F32 => "F32"
+        std.meta.Scalar.F64 => "F64"
+        std.meta.Scalar.F16 => "F16"
+        std.meta.Scalar.Bool => "Bool"
+    }
+}
+
+priv fn ql_ty_ast(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, variant: str, keys: Vec<str>, vals: Vec<str>) -> str {
+    let node = ql_object(mut c, mut r, at, "std.meta.TyNode.$variant", keys, vals)
+    ql_build(mut c, mut r, at, "std.meta.push_ty", [node])
+}
+
+priv fn ql_tys(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, items: Vec<blood.SurfaceTyId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.Ty")
+    for item: blood.SurfaceTyId in items {
+        let v = ql_ty(mut c, mut r, item)?
+        let read = ql_path(mut c, r, at, v)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    list
+}
+
+/// Lower a spliced or written surface type inside a quote to a `std.meta.Ty` builder step.
+pub fn ql_ty(mut c: Ctx, mut r: QlRun, id: blood.SurfaceTyId) -> str fails { blood.Rejected, blood.Unsupported } {
+    let idx = blood.Ordinal.index(id)
+    if idx >= c.s.types.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let at = c.s.types[idx].span
+    let prev_depth = c.depth
+    enter_depth(mut c, at)?
+    defer { c.depth = prev_depth }
+    ql_ty_inner(mut c, mut r, at, c.s.types[idx].kind.clone())?
+}
+
+priv fn ql_ty_inner(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, kind: blood.SurfaceTypeKind) -> str fails { blood.Rejected, blood.Unsupported } {
+    match kind {
+        blood.SurfaceTypeKind.Splice { expr } => ql_save(c, mut r, expr, Option.None)
+        blood.SurfaceTypeKind.Unit => ql_ty_ast(mut c, mut r, at, "Unit", [], [])
+        blood.SurfaceTypeKind.Slice { elem } => { let e = ql_ty(mut c, mut r, elem)?; ql_ty_ast(mut c, mut r, at, "Slice", ["elem"], [e]) }
+        blood.SurfaceTypeKind.Buf { elem } => { let e = ql_ty(mut c, mut r, elem)?; ql_ty_ast(mut c, mut r, at, "Buf", ["elem"], [e]) }
+        blood.SurfaceTypeKind.View { elem } => { let e = ql_ty(mut c, mut r, elem)?; ql_ty_ast(mut c, mut r, at, "View", ["elem"], [e]) }
+        blood.SurfaceTypeKind.Array { elem, len } => {
+            let e = ql_ty(mut c, mut r, elem)?
+            let n = ql_literal(mut c, mut r, at, "${len}u32")
+            ql_ty_ast(mut c, mut r, at, "Array", ["len", "elem"], [n, e])
+        }
+        blood.SurfaceTypeKind.Tuple { items } => {
+            let ts = ql_tys(mut c, mut r, at, items)?
+            ql_ty_ast(mut c, mut r, at, "Tuple", ["items"], [ts])
+        }
+        blood.SurfaceTypeKind.Simd { lane, width } => {
+            let w = ql_literal(mut c, mut r, at, "${width}u32")
+            ql_ty_ast(mut c, mut r, at, "Simd", ["lane", "width"], ["std.meta.Scalar.${ql_scalar_name(lane)}", w])
+        }
+        blood.SurfaceTypeKind.Path { name, args } => {
+            if blood.type_scalar(name) is Option.Some { value: scalar } {
+                if args.len() != 0 { fail word_reject(blood.Code.TypeArgument, at, "primitive type `$name` takes no type arguments") }
+                return ql_ty_ast(mut c, mut r, at, "Scalar", ["kind"], ["std.meta.Scalar.${ql_scalar_name(scalar)}"])
+            }
+            if name == "bool" || name == "str" || name == "Self" {
+                if args.len() != 0 {
+                    if name == "Self" { fail gap(at, blood.Feature.Construct { what: blood.Construct.TypeForm }) }
+                    fail word_reject(blood.Code.TypeArgument, at, "primitive type `$name` takes no type arguments")
+                }
+                let variant = match name { "bool" => "Bool", "str" => "Str", _ => "SelfType" }
+                return ql_ty_ast(mut c, mut r, at, variant, [], [])
+            }
+            let parts = std.text.split(name, ".")
+            let found = try { lookup(c, Scope {}, parts, at)? } catch {
+                blood.Rejected { diags } =>
+                    fail blood.Rejected { diags: mark_written_type(move diags) }
+                _ => ?
+            }
+            if found.rest.len() != 0 { fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+            match found.meaning {
+                Meaning.Member { name: variant, .. } => {
+                    if args.len() != 0 { fail variant_type_args_reject(at, name, variant) }
+                    let owner = std.text.join(parts.slice(0, parts.len() - 1), ".")
+                    let head = ql_path(mut c, r, at, owner)
+                    let target = ql_handle(mut c, mut r, head)
+                    let vname = ql_string(mut c, mut r, at, variant)
+                    ql_ty_ast(mut c, mut r, at, "Variant", ["target", "variant"], [target, vname])
+                }
+                Meaning.Def { .. } => {
+                    let head = ql_path(mut c, r, at, name)
+                    let def = ql_handle(mut c, mut r, head)
+                    let ts = ql_tys(mut c, mut r, at, args)?
+                    ql_ty_ast(mut c, mut r, at, "Named", ["def", "args"], [def, ts])
+                }
+                _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+            }
+        }
+        _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+}
+
+pub fn ql_decl_type(mut c: Ctx, mut r: QlRun, at: blood.TextSpan, ty: Option<blood.SurfaceTyId>, kind: str = "binder") -> str fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some { value: id } = ty else {
+        let example = if kind == "let binding" { "such as `let x: $$(ty) = ...`" }
+            else if kind == "for binding" { "such as `for x: $$(ty) in ..`" }
+            else if kind == "loop state" { "such as `loop (x: $$(ty) = ..)`" }
+            else if kind == "comprehension binding" { "such as `[x for x: $$(ty) in ..]`" }
+            else { "such as `$$(ty)`" }
+        fail word_reject(blood.Code.DeriveAttr, at, "a ${kind} inside `quote { ... }` needs an explicit type annotation, $example")
+    }
+    ql_ty(mut c, mut r, id)?
+}
+
+/// Whether a quoted slice's written upper bound is the unit expression `()`, perhaps inside
+/// grouping braces: check refuses it like `expr.blood`'s `slice_end` instead of silently
+/// reading it as an open bound. The parser spells `()` as `Lit { spelling: "()" }`; a synthetic
+/// empty tuple is matched too, as `expr.blood` lowers an empty tuple to the unit literal.
+/// Iterative and step-bounded so deeply nested braces or a cyclic synthetic block cannot loop.
+pub fn ql_written_unit(s: blood.Surface, id: blood.SurfaceExprId) -> bool {
+    loop (cur: blood.SurfaceExprId = id, steps: u64 = 0) {
+        if cur.index() >= s.exprs.len() || steps > s.exprs.len() { break false }
+        match s.exprs[cur.index()].kind {
+            blood.SurfaceExprKind.Lit { spelling } => break spelling == "()",
+            blood.SurfaceExprKind.Tuple { items } => break items.len() == 0,
+            blood.SurfaceExprKind.Block { stmts, tail } => {
+                if stmts.len() != 0 { break false }
+                match tail {
+                    Option.Some { value: only } => continue(only, steps + 1),
+                    Option.None => break true
+                }
+            }
+            _ => break false
+        }
+    }
+}
+
+pub fn ql_values(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, items: Vec<blood.SurfaceExprId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.Expr")
+    for item in items {
+        let v = ql_value(mut c, mut r, binders, item)?
+        let read = ql_path(mut c, r, at, v)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    list
+}
+
+pub fn ql_optional(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, value: Option<blood.SurfaceExprId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    match value {
+        Option.Some { value: inner } => ql_value(mut c, mut r, binders, inner)?
+        Option.None => ql_build(mut c, mut r, at, "std.meta.unit", [])
+    }
+}
+
+pub fn ql_form(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let at = x.span
+    match x.kind {
+        blood.SurfaceExprKind.If { cond, then_branch, else_branch } => {
+            let a = ql_value(mut c, mut r, binders, cond)?
+            let b = ql_value(mut c, mut r, binders, then_branch)?
+            let d = ql_optional(mut c, mut r, binders, at, else_branch)?
+            ql_ast(mut c, mut r, at, "If", ["cond", "then_branch", "else_branch"], [a, b, d])
+        }
+        blood.SurfaceExprKind.Unary { op, operand } => {
+            if operand.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            if op is std.meta.UnOp.Neg && c.s.exprs[operand.index()].kind is blood.SurfaceExprKind.Lit { spelling } && lit_takes_leading_minus(spelling) {
+                let lit = literal("-$spelling", at)?
+                ql_lit_expr(mut c, mut r, at, lit)
+            } else {
+                let oper = match op {
+                    std.meta.UnOp.Neg => "std.meta.UnOp.Neg"
+                    std.meta.UnOp.Not => "std.meta.UnOp.Not"
+                    std.meta.UnOp.BitNot => "std.meta.UnOp.BitNot"
+                }
+                let v = ql_value(mut c, mut r, binders, operand)?
+                ql_ast(mut c, mut r, at, "Unary", ["op", "operand"], [oper, v])
+            }
+        }
+        blood.SurfaceExprKind.Propagate { operand } => { let v = ql_value(mut c, mut r, binders, operand)?; ql_ast(mut c, mut r, at, "Propagate", ["value"], [v]) }
+        blood.SurfaceExprKind.Fail { value } => { let v = ql_value(mut c, mut r, binders, value)?; ql_ast(mut c, mut r, at, "Fail", ["value"], [v]) }
+        blood.SurfaceExprKind.Default { operand, fallback } => {
+            let v = ql_value(mut c, mut r, binders, operand)?
+            let fb = ql_value(mut c, mut r, binders, fallback)?
+            let on_fail = ql_object(mut c, mut r, at, "std.meta.OnFail.Default", ["fallback"], [fb])
+            ql_ast(mut c, mut r, at, "FailValue", ["value", "on_fail"], [v, on_fail])
+        }
+        blood.SurfaceExprKind.Break { value } => { let v = ql_optional(mut c, mut r, binders, at, value)?; ql_ast(mut c, mut r, at, "Break", ["value"], [v]) }
+        blood.SurfaceExprKind.Return { value } => { let v = ql_optional(mut c, mut r, binders, at, value)?; ql_ast(mut c, mut r, at, "Return", ["value"], [v]) }
+        blood.SurfaceExprKind.Defer { action, body } => {
+            let a = ql_value(mut c, mut r, binders, action)?
+            let v = ql_value(mut c, mut r, binders, body)?
+            ql_ast(mut c, mut r, at, "Defer", ["action", "body"], [a, v])
+        }
+        blood.SurfaceExprKind.Errdefer { action, body } => {
+            let a = ql_value(mut c, mut r, binders, action)?
+            let v = ql_value(mut c, mut r, binders, body)?
+            ql_ast(mut c, mut r, at, "Errdefer", ["action", "body"], [a, v])
+        }
+        blood.SurfaceExprKind.Move { value } => { let v = ql_value(mut c, mut r, binders, value)?; ql_ast(mut c, mut r, at, "Move", ["value"], [v]) }
+        blood.SurfaceExprKind.Repeat { value, len } => {
+            if len == 0 { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            let v = ql_value(mut c, mut r, binders, value)?
+            let n = ql_literal(mut c, mut r, at, "${len}u32")
+            ql_ast(mut c, mut r, at, "ArrayRepeat", ["len", "value"], [n, v])
+        }
+        blood.SurfaceExprKind.ByteSlice { base, lo, hi } => {
+            let b = ql_value(mut c, mut r, binders, base)?
+            let start = match lo {
+                Option.Some { value } => ql_value(mut c, mut r, binders, value)?
+                Option.None => {
+                    let zero = ql_literal(mut c, mut r, at, "0u64")
+                    ql_build(mut c, mut r, at, "std.meta.uint_lit", [zero])
+                }
+            }
+            let end = match hi {
+                Option.Some { value } => {
+                    if ql_written_unit(c.s, value) {
+                        fail blood.Rejected { diags: [blood.Diag { code: blood.Code.InvalidIndexType, site: span_site(c.s.exprs[value.index()].span), args: [] }] }
+                    }
+                    ql_value(mut c, mut r, binders, value)?
+                }
+                Option.None => ql_lit_expr(mut c, mut r, at, std.meta.Literal.Unit)
+            }
+            ql_ast(mut c, mut r, at, "ByteSlice", ["base", "start", "end"], [b, start, end])
+        }
+        blood.SurfaceExprKind.Is { value, pat } => {
+            let b = ql_value(mut c, mut r, binders, value)?
+            let inner = binders.clone()
+            let p = ql_pat(mut c, mut r, mut inner, binders.len(), pat)?
+            if inner.len() != binders.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+            ql_ast(mut c, mut r, at, "Is", ["base", "pattern"], [b, p])
+        }
+        blood.SurfaceExprKind.Recur { args } => { let v = ql_values(mut c, mut r, binders, at, args)?; ql_ast(mut c, mut r, at, "Recur", ["args"], [v]) }
+        blood.SurfaceExprKind.Tuple { items } => { let v = ql_values(mut c, mut r, binders, at, items)?; ql_ast(mut c, mut r, at, "Tuple", ["items"], [v]) }
+        blood.SurfaceExprKind.Assign { place, value } => {
+            let p = ql_value(mut c, mut r, binders, place)?
+            let v = ql_value(mut c, mut r, binders, value)?
+            ql_ast(mut c, mut r, at, "Assign", ["place", "value"], [p, v])
+        }
+        blood.SurfaceExprKind.Index { base, index } => {
+            let b = ql_value(mut c, mut r, binders, base)?
+            let i = ql_value(mut c, mut r, binders, index)?
+            ql_ast(mut c, mut r, at, "Index", ["base", "index"], [b, i])
+        }
+        blood.SurfaceExprKind.Try { body, arms, pass_on } => {
+            let v = ql_value(mut c, mut r, binders, body)?
+            let aa: Vec<blood.SurfaceQuoteArm> = [blood.SurfaceQuoteArm.Arm { arm } for arm in arms]
+            let a = ql_arms(mut c, mut r, binders, at, aa)?
+            let p = ql_literal(mut c, mut r, at, if pass_on { "true" } else { "false" })
+            ql_ast(mut c, mut r, at, "Try", ["body", "arms", "pass_on"], [v, a, p])
+        }
+        blood.SurfaceExprKind.TailLoop { init, body } => {
+            control_check_dup_inits(c.s, init)?
+            let inits = ql_list(mut c, mut r, at, "std.meta.LoopInit")
+            let inner = binders.clone()
+            for i in init {
+                let init_span = if i.value.index() < c.s.exprs.len() { c.s.exprs[i.value.index()].span } else { at }
+                let t = ql_decl_type(mut c, mut r, init_span, i.ty, "loop state")?
+                let v = ql_value(mut c, mut r, binders, i.value)?
+                let name = ql_bind(mut c, mut r, mut inner, at, i.name)
+                let item = ql_object(mut c, mut r, at, "std.meta.LoopInit", ["name", "ty", "value"], [name, t, v])
+                let read = ql_path(mut c, r, at, item)
+                ql_push(mut c, mut r, at, inits, read)
+            }
+            let v = ql_value(mut c, mut r, inner, body)?
+            ql_ast(mut c, mut r, at, "TailLoop", ["inits", "body"], [inits, v])
+        }
+        blood.SurfaceExprKind.While { cond, body } => {
+            let cv = ql_value(mut c, mut r, binders, cond)?; let bv = ql_value(mut c, mut r, binders, body)?
+            let ra = ql_list(mut c, mut r, at, "std.meta.Expr"); let again = ql_ast(mut c, mut r, at, "Recur", ["args"], [ra])
+            let stmts = ql_list(mut c, mut r, at, "std.meta.Expr"); let br = ql_path(mut c, r, at, bv); ql_push(mut c, mut r, at, stmts, br)
+            let yes = ql_literal(mut c, mut r, at, "true"); let step = ql_ast(mut c, mut r, at, "Block", ["stmts", "has_tail", "tail"], [stmts, yes, again])
+            let unit = ql_build(mut c, mut r, at, "std.meta.unit", []); let stop = ql_ast(mut c, mut r, at, "Break", ["value"], [unit])
+            let check = ql_ast(mut c, mut r, at, "If", ["cond", "then_branch", "else_branch"], [cv, step, stop])
+            let inits = ql_list(mut c, mut r, at, "std.meta.LoopInit"); ql_ast(mut c, mut r, at, "TailLoop", ["inits", "body"], [inits, check])
+        }
+        blood.SurfaceExprKind.List { items } => ql_list_expr(mut c, mut r, binders, at, items)?
+        blood.SurfaceExprKind.Comprehension { .. } => ql_comp(mut c, mut r, binders, x)?
+        blood.SurfaceExprKind.For { .. } => ql_for(mut c, mut r, binders, x)?
+        blood.SurfaceExprKind.Provide { items, body } => ql_provide(mut c, mut r, binders, at, items, body)?
+        blood.SurfaceExprKind.Construct { .. } => ql_construct(mut c, mut r, binders, x)?
+        _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+}
+
+/// Allocate a runtime-fresh binder name from `std.meta.unit(mut b)`'s monotonic slot id,
+/// so repeated expansions of one `quote` on the same `Builder` (in loops or helpers) emit
+/// distinct `PatNode.Bind` / `LoopInit` / `ListClause` names instead of one compile-time literal.
+pub fn ql_bind(mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, at: blood.TextSpan, name: str) -> str {
+    let slot = ql_build(mut c, mut r, at, "std.meta.unit", [])
+    let prefix = ql_node(mut c, at, blood.SurfaceExprKind.Lit { spelling: blood.print.quoted_item("__q") })
+    let slot_id = ql_path(mut c, r, at, "${slot}.id")
+    let callee = ql_path(mut c, r, at, "std.meta.numbered")
+    let call = ql_node(mut c, at, blood.SurfaceExprKind.Call { callee, type_args: [], args: [ql_view(prefix), ql_view(slot_id)] })
+    let text = ql_text_save(c, mut r, call)
+    let local = ql_ast(mut c, mut r, at, "Local", ["name"], [text.clone()])
+    binders.push(QlBinder { name: name.clone(), slot: local, direct: true, label: text.clone(), span: at })
+    text
+}
+
+/// `callee::<..>(..)` as `std.meta.ExprNode.Call`. With a `member` (generator code giving the
+/// name), `callee` is the definition that owns it: `$tr.pack::<$(t)>(..)` calls `pack` on `tr`.
+pub fn ql_typed_call(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, callee: blood.SurfaceExprId, member: Option<blood.SurfaceExprId>, types: Vec<blood.SurfaceTyId>, args: Vec<blood.SurfaceArg>) -> str fails { blood.Rejected, blood.Unsupported } {
+    if segments(c.s, callee) is .Some(parts) && parts.len() > 0 && ql_has_binder(binders, parts[0]) {
+        if parts.len() == 1 && member is .None && types.len() != 0 {
+            fail binder_type_args_reject(at, parts[0])
+        }
+        fail gap(at, blood.Feature.Closure)
+    }
+    let f = ql_handle(mut c, mut r, callee)
+    let has = ql_literal(mut c, mut r, at, if member is Option.Some { "true" } else { "false" })
+    let name = match member { Option.Some { value } => ql_text_save(c, mut r, value), Option.None => ql_string(mut c, mut r, at, "") }
+    let ts = ql_tys(mut c, mut r, at, types)?
+    let a = ql_args(mut c, mut r, binders, at, args)?
+    ql_ast(mut c, mut r, at, "Call", ["callee", "type_args", "has_member", "member", "args"], [f, ts, has, name, a])
+}
+
+pub fn ql_pattern(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, x: blood.SurfacePat,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let at = x.span
+    let node = match x.kind {
+        .Name { path } => match pat_name_kind(mut c, path, role, at)? {
+            .Item => {
+                let cname = Option.Some(path.clone())
+                return ql_variant_pat(
+                    mut c, mut r, mut binders, base, mapped, role, at, path, [], cname,
+                )?
+            }
+            .Bare => {
+                let name = ql_string(mut c, mut r, at, path)
+                let bare = ql_object(mut c, mut r, at, "std.meta.PatNode.Bare", ["name"], [name])
+                return ql_build(mut c, mut r, at, "std.meta.push_pat", [bare])
+            }
+            .Bind => {
+                let name = ql_pat_bind(mut c, mut r, mut binders, base, mapped, at, path)?
+                ql_object(mut c, mut r, at, "std.meta.PatNode.Bind", ["name"], [name])
+            }
+        }
+        .Variant { path, fields, .. } => {
+            let cname = pat_variant_const_name(x.kind, role)
+            return ql_variant_pat(
+                mut c, mut r, mut binders, base, mapped, role, at, path, fields, cname,
+            )?
+        }
+        .Splice { expr } => {
+            r.pat_splices += 1
+            return ql_save(c, mut r, expr, .None)
+        }
+        blood.SurfacePatKind.QuoteVariant { owner, variant, fields, .. } => {
+            let ty = ql_save(c, mut r, owner, Option.None)
+            let name: Option<str> = match variant { Option.Some { value } => Option.Some { value: ql_text_save(c, mut r, value) }, Option.None => Option.None }
+            return ql_nominal_pat(
+                mut c, mut r, mut binders, base, mapped, role, at, ty, name, fields,
+            )?
+        }
+        blood.SurfacePatKind.Tuple { items } => {
+            let list = ql_patterns(mut c, mut r, mut binders, base, mapped, role, at, items)?
+            ql_object(mut c, mut r, at, "std.meta.PatNode.Tuple", ["items"], [list])
+        }
+        blood.SurfacePatKind.Or { alts } => {
+            let list = ql_pat_or(mut c, mut r, mut binders, base, mapped, role, at, alts)?
+            ql_object(mut c, mut r, at, "std.meta.PatNode.Or", ["alts"], [list])
+        }
+        _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+    ql_build(mut c, mut r, at, "std.meta.push_pat", [node])
+}
+
+pub fn ql_patterns(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, at: blood.TextSpan,
+    pats: Vec<blood.SurfacePatId>,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.Pat")
+    for p in pats {
+        let item = ql_pat_mapped(mut c, mut r, mut binders, base, mapped, role, p)?
+        let read = ql_path(mut c, r, at, item)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    list
+}
+
+/// Lower an `Or` pattern so each alternative is checked against its own branch binders while
+/// reusing the first alternative's generated binder labels (mirroring `pat.blood`).
+priv fn ql_pat_or(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, at: blood.TextSpan,
+    alts: Vec<blood.SurfacePatId>,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let flat = pat_flatten_or_alts(c.s, alts, at)?
+    let list = ql_list(mut c, mut r, at, "std.meta.Pat")
+    let before = binders.len()
+    let first = ql_pat_mapped(mut c, mut r, mut binders, base, mapped, role, flat[0])?
+    let first_read = ql_path(mut c, r, at, first)
+    ql_push(mut c, mut r, at, list, first_read)
+    let bound = binders.len()
+    let allowed: Vec<QlBinder> = [binders[k].clone() for k: u64 in before..bound]
+    let alt_map: Option<Vec<QlBinder>> = Option.Some { value: allowed }
+    for k: u64 in 1..flat.len() {
+        binders.truncate(before)
+        let item = ql_pat_mapped(mut c, mut r, mut binders, base, alt_map, role, flat[k])?
+        if binders.len() != bound { fail gap(at, blood.Feature.Construct { what: blood.Construct.Destructure }) }
+        let read = ql_path(mut c, r, at, item)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    binders.truncate(before)
+    if alt_map is Option.Some { value: first_binders } {
+        for k: u64 in 0..first_binders.len() { binders.push(first_binders[k].clone()) }
+    }
+    list
+}
+
+/// A written nominal pattern: a path naming a variant is its enum and the variant's name; an
+/// unbraced item with `const_name` becomes `PatNode.Const`, and a braced struct stays
+/// `PatNode.Struct`. Fields a `..` skips are left out, which matches them.
+pub fn ql_variant_pat(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, at: blood.TextSpan,
+    path: str, fields: Vec<blood.SurfacePatField>, const_name: Option<str>,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    if path.starts_with(".") || blood.pat_has_self_head(path) {
+        fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+    let parts = std.text.split(path, ".")
+    let found = lookup(c, Scope {}, parts, at)?
+    if found.rest.len() != 0 { fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+    let (owner, variant): (str, Option<str>) = if found.meaning is Meaning.Member {
+        (std.text.join(parts.slice(0, parts.len() - 1), "."), Option.Some { value: parts[parts.len() - 1].clone() })
+    } else { (path.clone(), Option.None) }
+    let head = ql_path(mut c, r, at, owner)
+    let ty = ql_handle(mut c, mut r, head)
+    if variant is .None && const_name is .Some(cname) {
+        let name = ql_string(mut c, mut r, at, cname)
+        let node = ql_object(
+            mut c, mut r, at, "std.meta.PatNode.Const", ["ty", "name"], [ty, name],
+        )
+        return ql_build(mut c, mut r, at, "std.meta.push_pat", [node])
+    }
+    let name: Option<str> = match variant {
+        .Some(value) => .Some(ql_string(mut c, mut r, at, value))
+        .None => .None
+    }
+    ql_nominal_pat(mut c, mut r, mut binders, base, mapped, role, at, ty, name, fields)?
+}
+
+/// Emit `std.meta.PatNode.Variant` for enum variants and `std.meta.PatNode.Struct` for structs.
+pub fn ql_nominal_pat(
+    mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64,
+    mapped: Option<Vec<QlBinder>>, role: blood.PatRole, at: blood.TextSpan,
+    ty: str, variant: Option<str>, fields: Vec<blood.SurfacePatField>,
+) -> str fails { blood.Rejected, blood.Unsupported } {
+    let fs = ql_list(mut c, mut r, at, "std.meta.PatField")
+    for f in fields {
+        let name = ql_string(mut c, mut r, at, f.name)
+        let field_role = if f.shorthand { blood.PatRole.Binder } else { role }
+        let p = ql_pat_mapped(mut c, mut r, mut binders, base, mapped, field_role, f.pat)?
+        let field = ql_object(mut c, mut r, at, "std.meta.PatField", ["name", "pat"], [name, p])
+        let read = ql_path(mut c, r, at, field)
+        ql_push(mut c, mut r, at, fs, read)
+    }
+    let node = match variant {
+        Option.Some { value } => ql_object(mut c, mut r, at, "std.meta.PatNode.Variant", ["ty", "variant", "fields"], [ty.clone(), value.clone(), fs])
+        Option.None => ql_object(mut c, mut r, at, "std.meta.PatNode.Struct", ["ty", "fields"], [ty.clone(), fs])
+    }
+    ql_build(mut c, mut r, at, "std.meta.push_pat", [node])
+}
+
+priv fn ql_list_expr(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, items: Vec<blood.SurfaceExprId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let list = ql_list(mut c, mut r, at, "std.meta.ListItem")
+    for item: blood.SurfaceExprId in items {
+        if item.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        if c.s.exprs[item.index()].kind is blood.SurfaceExprKind.SpliceList { expr: g } {
+            let elem_name = ql_fresh(c, mut r)
+            let pat = ql_pat_surface(mut c, at, blood.SurfacePatKind.Name { path: elem_name.clone() })
+            let elem_ty = ql_type(mut c, at, blood.SurfaceTypeKind.Path { name: "std.meta.Expr", args: [] })
+            let elem_path = ql_path(mut c, r, at, elem_name)
+            let head = ql_path(mut c, r, at, "std.meta.ListItem.Value")
+            let val = ql_node(mut c, at, blood.SurfaceExprKind.Construct { head, fields: [blood.SurfaceExprField { name: "expr", value: elem_path }], update: Option.None })
+            let recv = ql_path(mut c, r, at, list)
+            let push_call = ql_node(mut c, at, blood.SurfaceExprKind.DotCall { recv, member: "push", type_args: [], args: [ql_view(val)] })
+            let loop_expr = ql_node(mut c, at, blood.SurfaceExprKind.For {
+                pat,
+                ty: Option.Some { value: elem_ty },
+                access: blood.Binder.View,
+                start: g,
+                end: Option.None,
+                body: push_call,
+                otherwise: Option.None,
+            })
+            r.steps.push(QlStep { name: Option.None, ty: Option.None, value: loop_expr })
+            continue
+        }
+        let v = ql_value(mut c, mut r, binders, item)?
+        let entry = ql_object(mut c, mut r, at, "std.meta.ListItem.Value", ["expr"], [v])
+        let read = ql_path(mut c, r, at, entry)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    let none = ql_none(mut c, mut r, at, "std.meta.ListClause")
+    ql_ast(mut c, mut r, at, "List", ["items", "clause"], [list, none])
+}
+
+priv fn ql_for_source(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, access: blood.Binder, start: blood.SurfaceExprId, end: Option<blood.SurfaceExprId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    let s = ql_value(mut c, mut r, binders, start)?
+    match end {
+        Option.Some { value } => {
+            let e = ql_value(mut c, mut r, binders, value)?
+            ql_object(mut c, mut r, at, "std.meta.ForSource.Range", ["start", "end"], [s, e])
+        }
+        Option.None => {
+            let conv = match access { blood.Binder.View => "std.meta.Convention.Read", blood.Binder.Mut => "std.meta.Convention.Inout", blood.Binder.Move => "std.meta.Convention.Move" }
+            ql_object(mut c, mut r, at, "std.meta.ForSource.Seq", ["access", "seq"], [conv, s])
+        }
+    }
+}
+
+priv fn ql_opt_expr(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, item: Option<blood.SurfaceExprId>) -> str fails { blood.Rejected, blood.Unsupported } {
+    match item {
+        Option.None => ql_none(mut c, mut r, at, "std.meta.Expr")
+        Option.Some { value } => {
+            let v = ql_value(mut c, mut r, binders, value)?
+            ql_object(mut c, mut r, at, "std.Option.Some", ["value"], [v])
+        }
+    }
+}
+
+priv fn ql_comp(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let .Comprehension { item, pat, ty, access, source, end, filter } = x.kind else {
+        fail gap(x.span, blood.Feature.Construct { what: .Quote })
+    }
+    let at = x.span
+    control_check_range_access(at, access, end)?
+    let t = ql_decl_type(mut c, mut r, at, ty, "comprehension binding")?
+    let src = ql_for_source(mut c, mut r, binders, at, access, source, end)?
+    if pat.index() >= c.s.pats.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let inner = binders.clone()
+    let binder = match c.s.pats[pat.index()].kind {
+        blood.SurfacePatKind.Name { path } => {
+            if path.contains(".") { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            ql_bind(mut c, mut r, mut inner, at, path)
+        }
+        blood.SurfacePatKind.Wildcard => ql_string(mut c, mut r, at, "")
+        _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.For })
+    }
+    let filt = ql_opt_expr(mut c, mut r, inner, at, filter)?
+    let v = ql_value(mut c, mut r, inner, item)?
+    let body = ql_object(mut c, mut r, at, "std.meta.ListItem.Value", ["expr"], [v])
+    let clause_val = ql_object(mut c, mut r, at, "std.meta.ListClause", ["ty", "source", "binder", "filter", "body"], [t, src, binder, filt, body])
+    let clause = ql_object(mut c, mut r, at, "std.Option.Some", ["value"], [clause_val])
+    let items = ql_list(mut c, mut r, at, "std.meta.ListItem")
+    ql_ast(mut c, mut r, at, "List", ["items", "clause"], [items, clause])
+}
+
+priv fn ql_reject_companion(mut c: Ctx, found: Resolved, at: blood.TextSpan) fails { blood.Rejected } {
+    match found.meaning {
+        Meaning.Member { owner, self_owner: false, name } if found.rest.len() == 0 =>
+            control_reject_unknown_layer(mut c, owner, name, at)?
+        Meaning.Def { target } if found.rest.len() == 1 =>
+            control_reject_unknown_layer(mut c, target, found.rest[0], at)?
+        _ => ()
+    }
+}
+
+/// Validate and lower a `Read` provider expression (`Service` RHS or `Binder.View` wiring item)
+/// inside `quote { provide { ... } { ... } }`, mirroring `control_provider_expr`. Rejects missing
+/// or file-private companion layers at `value`'s span and returns the static `Meaning.Def` target
+/// and spelling when `value` (after peeling single-tail blocks) names a global definition.
+priv fn ql_provider_value(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, value: blood.SurfaceExprId) -> (str, Option<(blood.Hash, str)>) fails { blood.Rejected, blood.Unsupported } {
+    if value.index() >= c.s.exprs.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let at = c.s.exprs[value.index()].span
+    let core = peel_single_block(c.s, value, c.s.exprs.len())
+    let static_def: Option<(blood.Hash, str)> = Option.None
+    if core.index() < c.s.exprs.len() {
+        if ql_global(c.s, binders, core) {
+            let parts = segments(c.s, core) ?? Vec.new<str>()
+            let core_at = c.s.exprs[core.index()].span
+            let found = lookup_at_mut(mut c, Scope {}, parts, core_at, LookupSite.Item, LookupHint.Suggest)?
+            ql_reject_companion(mut c, found, at)?
+            if found.rest.len() == 0 && found.meaning is Meaning.Def { target } {
+                static_def = Option.Some((target, std.text.join(parts, ".")))
+            }
+        } else if c.path != "" {
+            let dot_parts: Option<Vec<str>> = match c.s.exprs[core.index()].kind {
+                .DotCall { recv, member, type_args, .. } if type_args.len() == 0 && recv.index() < c.s.exprs.len() && ql_global(c.s, binders, recv) => {
+                    let parts = segments(c.s, recv) ?? Vec.new<str>()
+                    parts.push(member.clone())
+                    Option.Some(parts)
+                }
+                _ => Option.None
+            }
+            if dot_parts is Option.Some(parts) {
+                let hit: Option<Resolved> = try {
+                    Option.Some(lookup_at_mut(mut c, Scope {}, parts, at, LookupSite.Item, LookupHint.Quiet)?)
+                } catch {
+                    blood.Rejected => Option.None
+                    blood.Unsupported => Option.None
+                }
+                if hit is Option.Some(found) { ql_reject_companion(mut c, found, at)? }
+            }
+        }
+    }
+    (ql_value(mut c, mut r, binders, value)?, static_def)
+}
+
+/// `provide { ... } { body }` inside `quote`, mirroring `control_provide`: a `std.mem.Arena`
+/// entry wraps the remaining providers (or `body` alone) in `ExprNode.Region`, and other
+/// entries become `ExprNode.ProvideItems` in written order, rejecting duplicate static reads.
+priv fn ql_provide(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, at: blood.TextSpan, items: Vec<blood.SurfaceArg>, body: blood.SurfaceExprId) -> str fails { blood.Rejected, blood.Unsupported } {
+    let arena: Option<u64> = for i in 0..items.len() {
+        let item = items[i]
+        if item.value.index() < c.s.exprs.len() && ql_global(c.s, binders, item.value) && control_is_arena(c, Scope {}, item, at) { break Option.Some(i) }
+    } else { Option.None }
+    if arena is Option.Some && items.len() == 1 {
+        let inner = ql_value(mut c, mut r, binders, body)?
+        return ql_ast(mut c, mut r, at, "Region", ["body"], [inner])
+    }
+    let list = ql_list(mut c, mut r, at, "std.meta.ProvideItem")
+    let seen = Set.new<blood.Hash>()
+    for i in 0..items.len() {
+        if arena is Option.Some(skip) && i == skip { continue }
+        let item = items[i]
+        if item.value.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+        let assign: Option<(blood.SurfaceExprId, blood.SurfaceExprId)> = match c.s.exprs[item.value.index()].kind {
+            blood.SurfaceExprKind.Assign { place, value } => Option.Some((place, value))
+            _ => Option.None
+        }
+        let entry = match assign {
+            Option.Some((place, value)) => {
+                if place.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+                if !(c.s.exprs[place.index()].kind is blood.SurfaceExprKind.Splice) {
+                    let _ = control_provide_service(mut c, place, at)?
+                }
+                let service = ql_handle(mut c, mut r, place)
+                let (layer, _) = ql_provider_value(mut c, mut r, binders, value)?
+                ql_object(mut c, mut r, at, "std.meta.ProvideItem.Service", ["service", "layer"], [service, layer])
+            }
+            Option.None => {
+                let conv = match item.binder { blood.Binder.View => "std.meta.Convention.Read", blood.Binder.Mut => "std.meta.Convention.Inout", blood.Binder.Move => "std.meta.Convention.Move" }
+                let v = if item.binder is blood.Binder.View {
+                    let (lowered, static_def) = ql_provider_value(mut c, mut r, binders, item.value)?
+                    if static_def is Option.Some((target, spelling)) && !seen.insert(target) {
+                        fail control_dup_provider_reject(c, target, spelling, c.s.exprs[item.value.index()].span)
+                    }
+                    lowered
+                } else {
+                    ql_value(mut c, mut r, binders, item.value)?
+                }
+                let arg = ql_object(mut c, mut r, at, "std.meta.CallArg", ["convention", "value"], [conv, v])
+                ql_object(mut c, mut r, at, "std.meta.ProvideItem.Wiring", ["item"], [arg])
+            }
+        }
+        let read = ql_path(mut c, r, at, entry)
+        ql_push(mut c, mut r, at, list, read)
+    }
+    let inner = ql_value(mut c, mut r, binders, body)?
+    let provided = ql_ast(mut c, mut r, at, "ProvideItems", ["items", "body"], [list, inner])
+    if arena is Option.Some { ql_ast(mut c, mut r, at, "Region", ["body"], [provided]) } else { provided }
+}
+
+pub fn ql_for(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let blood.SurfaceExprKind.For { pat, ty, access, start, end, body, otherwise } = x.kind else { fail gap(x.span, blood.Feature.Construct { what: blood.Construct.Quote }) }
+    let at = x.span
+    control_check_range_access(at, access, end)?
+    let t = ql_decl_type(mut c, mut r, at, ty, "for binding")?
+    let source = ql_for_source(mut c, mut r, binders, at, access, start, end)?
+    let other = ql_opt_expr(mut c, mut r, binders, at, otherwise)?
+    let inner = binders.clone()
+    let p = ql_pat_mapped(mut c, mut r, mut inner, binders.len(), .None, .Binder, pat)?
+    let v = ql_value(mut c, mut r, inner, body)?
+    let each = ql_object(mut c, mut r, at, "std.meta.ForExpr", ["ty", "source", "else_body", "binder", "body"], [t, source, other, p, v])
+    ql_ast(mut c, mut r, at, "For", ["each"], [each])
+}
+
+pub fn ql_construct(mut c: Ctx, mut r: QlRun, binders: Vec<QlBinder>, x: blood.SurfaceExpr) -> str fails { blood.Rejected, blood.Unsupported } {
+    let at = x.span
+    let head = match x.kind { blood.SurfaceExprKind.Construct { head } => head, blood.SurfaceExprKind.QuoteRecord { head } => head, _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+    let owner = head
+    let variant: Option<str> = Option.None
+    if head.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    match c.s.exprs[head.index()].kind.clone() {
+        blood.SurfaceExprKind.SpliceField { base, name } => { owner = base; variant = Option.Some { value: ql_text_save(c, mut r, name) } }
+        blood.SurfaceExprKind.Field { base, name } => {
+            let is_variant = if segments(c.s, head) is Option.Some { value: parts } { lookup(c, Scope {}, parts, at)?.meaning is Meaning.Member } else { true }
+            if is_variant { owner = base; variant = Option.Some { value: ql_string(mut c, mut r, at, name) } }
+        }
+        _ => ()
+    }
+    let ty = ql_handle(mut c, mut r, owner)
+    let types = ql_list(mut c, mut r, at, "std.meta.Ty")
+    let base_update: Option<str> = Option.None
+    let fields = match x.kind {
+        blood.SurfaceExprKind.QuoteRecord { fields } => {
+            if fields.index() >= c.s.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+            let blood.SurfaceExprKind.SpliceList { expr } = c.s.exprs[fields.index()].kind else { fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote }) }
+            ql_save(c, mut r, expr, Option.None)
+        }
+        blood.SurfaceExprKind.Construct { fields, update } => {
+            if update is Option.Some && variant is Option.Some { fail enum_update_reject(at) }
+            let fs = ql_list(mut c, mut r, at, "std.meta.FieldInit")
+            for f in fields {
+                let n = ql_string(mut c, mut r, at, f.name)
+                let v = ql_value(mut c, mut r, binders, f.value)?
+                let item = ql_object(mut c, mut r, at, "std.meta.FieldInit", ["name", "value"], [n, v])
+                let read = ql_path(mut c, r, at, item)
+                ql_push(mut c, mut r, at, fs, read)
+            }
+            if update is Option.Some { value: base } {
+                base_update = Option.Some { value: ql_value(mut c, mut r, binders, base)? }
+            }
+            fs
+        }
+        _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Quote })
+    }
+    match (variant, base_update) {
+        (Option.None, Option.None) => ql_ast(mut c, mut r, at, "StructInit", ["ty", "type_args", "fields"], [ty, types, fields])
+        (Option.None, Option.Some { value: base }) => ql_ast(mut c, mut r, at, "StructUpdate", ["ty", "type_args", "fields", "base"], [ty, types, fields, base])
+        (Option.Some { value }, Option.None) => ql_ast(mut c, mut r, at, "EnumInit", ["ty", "type_args", "variant", "fields"], [ty, types, value, fields])
+        (Option.Some, Option.Some) => fail enum_update_reject(at)
+    }
+}
+
+/// Bind `name` inside a quoted pattern branch starting at `base`. Duplicates within the same
+/// branch fail with `DuplicateDefinition`; later `Or` alternatives (`mapped` is `Some`) reuse
+/// the first alternative's label and refuse binders absent from it.
+pub fn ql_pat_bind(mut c: Ctx, mut r: QlRun, mut binders: Vec<QlBinder>, base: u64, mapped: Option<Vec<QlBinder>>, at: blood.TextSpan, name: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    for k: u64 in base..binders.len() {
+        if binders[k].name == name {
+            fail dup_reject_at(at, binders[k].span, name)
+        }
+    }
+    match mapped {
+        Option.None => ql_bind(mut c, mut r, mut binders, at, name)
+        Option.Some { value: allowed } => {
+            for k: u64 in 0..allowed.len() {
+                if allowed[k].name == name {
+                    let label = allowed[k].label.clone()
+                    binders.push(QlBinder { name: name.clone(), slot: allowed[k].slot.clone(), direct: allowed[k].direct, label: label.clone(), span: at })
+                    return label
+                }
+            }
+            fail gap(at, blood.Feature.Construct { what: blood.Construct.Destructure })
+        }
+    }
+}

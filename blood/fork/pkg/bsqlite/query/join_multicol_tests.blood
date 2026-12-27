@@ -1,0 +1,552 @@
+namespace bsqlite;
+
+// Regression tests for multi-column equi-joins (#1522):
+// - composite hash joins (`Int2Lookup` for 2-int keys, prefix-free `Lookup` for N-key mixed/collated joins)
+// - composite index probing (`IndexProbe` + `CompositeSpec` on secondary, UNIQUE, DESC, collated, and WITHOUT ROWID indexes)
+// - SQLite semantic parity for NULLs, affinities, collations, LEFT JOIN ON vs WHERE, USING, duplicate/cross keys, and !all_safe ordering.
+
+priv fn mc_append_val(v: OwnedVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_bytes(b"NULL"),
+        .Int(x) => out.push_bytes("$x"),
+        .Real(x) => out.push_bytes("$x"),
+        .Text(b) => out.push_bytes(b.view_of()),
+        .Blob(b) => out.push_bytes(b.view_of()),
+    }
+}
+
+priv fn mc_rows(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in 0..rs.rows.len() {
+        for c in 0..rs.rows[r].vals.len() {
+            if c > 0 { out.push_byte(9u8) }
+            mc_append_val(rs.rows[r].vals[c], mut out)
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? "<bad>"
+}
+
+priv fn mc_stmt_rows(mut db: Database, mut st: Statement, params: [OwnedVal]) -> str needs { std.sys.Fs } fails { Error } {
+    st.reset(mut db)?
+    for i in 0..params.len {
+        st.bind((i + 1).to_u32(), params[i].clone())?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while st.step(mut db)? == .Row {
+        let cols: u32 = st.column_count()
+        for c in 0..cols {
+            if c > 0 { out.push_byte(9u8) }
+            mc_append_val(st.column(c)?, mut out)
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? "<bad>"
+}
+
+priv fn mc_probe_eq_and_unique(st: Statement, idx: u64) -> Option<(u8, bool)> {
+    match st.plan.body {
+        .Join(plans) => if plans.len() == 1 {
+            match plans[0].cached {
+                .Some(cs) => {
+                    if idx < cs.view().steps.len() {
+                        match cs.view().steps[idx].step {
+                            .ProbeIndex(ip, _) => .Some((ip.eq_count, ip.unique_single)),
+                            _ => .None,
+                        }
+                    } else { .None }
+                }
+                .None => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn mc_check_cached_probe(mut db: Database, sql: str, step_idx: u64, want_eq: u8, want_unique: bool, want_rows: str) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let got1: str = ""
+    let got2: str = ""
+    let meta: Option<(u8, bool)> = .None
+    let r = try {
+        got1 = mc_stmt_rows(mut db, mut st, [])?
+        meta = mc_probe_eq_and_unique(st, step_idx)
+        got2 = mc_stmt_rows(mut db, mut st, [])?
+    }
+    checked_finish(move st, mut db)?
+    if r is .Err(e) { fail e }
+    assert got1 == want_rows
+    assert got2 == want_rows
+    let .Some((eq, uniq)) = meta else {
+        assert "missing cached ProbeIndex for: $sql" == ""
+        return
+    }
+    assert eq == want_eq
+    assert uniq == want_unique
+}
+
+test "multicol join: low-cardinality prefix stress avoids ResourceLimit" {
+    // 8,000 rows x 2 tenants (4,000 per bucket): 1-key hashing on `tenant` would
+    // burn 32,000,000 join_steps (> 25M ResourceLimit); multi-key hashing visits 8,000.
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mc_stress.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(tenant INT, uid INT, tag TEXT, val INT);")?
+        let _ = db.exec("CREATE TABLE b(tenant INT, uid INT, tag TEXT, val INT);")?
+        let _ = db.exec("BEGIN;")?
+        let want_sum: i64 = 0
+        let want_sub: i64 = 0
+        let sa = db.prepare("INSERT INTO a VALUES (?, ?, ?, ?);")?
+        let r_a = try {
+            for x in 0i64..8000i64 {
+                let tn: i64 = x % 2
+                let uid: i64 = x / 2
+                let tag: str = "t${x % 7}"
+                let va: i64 = (x * 3) % 100
+                want_sum += va
+                if uid < 400 { want_sub += va }
+                sa.reset(mut db)?
+                sa.bind(1u32, OwnedVal.Int(tn))?
+                sa.bind(2u32, OwnedVal.Int(uid))?
+                sa.bind(3u32, OwnedVal.Text(own_bytes(tag)))?
+                sa.bind(4u32, OwnedVal.Int(va))?
+                let _ = sa.step(mut db)?
+            }
+        }
+        checked_finish(move sa, mut db)?
+        if r_a is .Err(e) { fail e }
+        let sb = db.prepare("INSERT INTO b VALUES (?, ?, ?, ?);")?
+        let r_b = try {
+            for x in 0i64..8000i64 {
+                let tn: i64 = x % 2
+                let uid: i64 = x / 2
+                let tag: str = "t${x % 7}"
+                let vb: i64 = (x * 5) % 100
+                want_sum += vb
+                if uid < 400 { want_sub += vb }
+                sb.reset(mut db)?
+                sb.bind(1u32, OwnedVal.Int(tn))?
+                sb.bind(2u32, OwnedVal.Int(uid))?
+                sb.bind(3u32, OwnedVal.Text(own_bytes(tag)))?
+                sb.bind(4u32, OwnedVal.Int(vb))?
+                let _ = sb.step(mut db)?
+            }
+        }
+        checked_finish(move sb, mut db)?
+        if r_b is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+
+        // 2-col INT INNER JOIN (Int2Lookup)
+        assert mc_rows(mut db, "SELECT count(*), sum(a.val + b.val) FROM a JOIN b ON a.tenant = b.tenant AND a.uid = b.uid;")? == "8000\t$want_sum\n"
+        // 2-col INT LEFT JOIN (Int2Lookup via plan_fixed)
+        assert mc_rows(mut db, "SELECT count(*), sum(a.val + b.val) FROM a LEFT JOIN b ON a.tenant = b.tenant AND a.uid = b.uid;")? == "8000\t$want_sum\n"
+        // 3-col (INT, INT, TEXT) INNER JOIN (generic multi-key Lookup)
+        assert mc_rows(mut db, "SELECT count(*), sum(a.val + b.val) FROM a JOIN b ON a.tenant = b.tenant AND a.uid = b.uid AND a.tag = b.tag;")? == "8000\t$want_sum\n"
+        // Non-unique 1-col secondary index on low-cardinality prefix must not preempt
+        // 2-key hash join on non-tiny outer inputs.
+        let _ = db.exec("CREATE INDEX idx_b_tenant ON b(tenant);")?
+        let _ = db.exec("CREATE INDEX idx_a_uid ON a(uid);")?
+        assert mc_rows(mut db, "SELECT count(*), sum(a.val + b.val) FROM a JOIN b ON a.tenant = b.tenant AND a.uid = b.uid WHERE a.uid < 400;")? == "800\t$want_sub\n"
+    }
+}
+
+test "multicol join: composite index probe (secondary, UNIQUE, DESC, WITHOUT ROWID, collated, cached reuse)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mc_idx.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE o(id INTEGER PRIMARY KEY, k1 INT, k2 INT, k3 TEXT, tnc TEXT COLLATE NOCASE, trt TEXT COLLATE RTRIM);")?
+        let _ = db.exec("INSERT INTO o VALUES (1, 1, 1, 't1', 'Alpha', 'p1  '), (2, 2, 2, 't2', 'BETA', 'p2'), (3, 1, NULL, 't1', 'Alpha', NULL), (4, NULL, 1, 't1', NULL, 'p1'), (5, 99, 99, 't9', 'NONE', 'p9');")?
+
+        let _ = db.exec("CREATE TABLE b_sec(k1 INT, k2 INT, k3 TEXT, val INT);")?
+        let _ = db.exec("CREATE TABLE b_uq(k1 INT, k2 INT, val INT, UNIQUE(k1, k2));")?
+        let _ = db.exec("CREATE TABLE b_desc(k1 INT, k2 INT, val INT);")?
+        let _ = db.exec("CREATE TABLE b_wr(k1 INT, k2 INT, val INT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE b_wr_sec(pk INTEGER PRIMARY KEY, k1 INT, k2 INT, val INT) WITHOUT ROWID;")?
+        let _ = db.exec("CREATE TABLE b_coll(tnc TEXT COLLATE NOCASE, trt TEXT COLLATE RTRIM, val INT);")?
+        let _ = db.exec("BEGIN;")?
+        for x in 0i64..200i64 {
+            let k1: i64 = x % 5
+            let k2: i64 = x / 5
+            let k3: str = "t${x % 5}"
+            let val: i64 = x * 10
+            let _ = db.exec("INSERT INTO b_sec VALUES ($k1, $k2, '$k3', $val);")?
+            let _ = db.exec("INSERT INTO b_uq VALUES ($k1, $k2, $val);")?
+            let _ = db.exec("INSERT INTO b_desc VALUES ($k1, $k2, $val);")?
+            let _ = db.exec("INSERT INTO b_wr VALUES ($k1, $k2, $val);")?
+            let _ = db.exec("INSERT INTO b_wr_sec VALUES ($x, $k1, $k2, $val);")?
+            let cname: str = if x % 4 == 0 { "alpha" } else if x % 4 == 1 { "beta" } else if x % 4 == 2 { "gamma" } else { "delta" }
+            let pad: str = if x % 2 == 0 { "p${x % 15} " } else { "p${x % 15}" }
+            let _ = db.exec("INSERT INTO b_coll VALUES ('$cname', '$pad', $x);")?
+        }
+        let _ = db.exec("INSERT INTO b_sec VALUES (1, 1, 't1', 9999), (1, NULL, 't1', -1), (NULL, 1, 't1', -2);")?
+        let _ = db.exec("INSERT INTO b_uq VALUES (1, NULL, -1), (1, NULL, -2);")?
+        let _ = db.exec("COMMIT;")?
+        let _ = db.exec("CREATE INDEX idx_b_sec2 ON b_sec(k1, k2);")?
+        let _ = db.exec("CREATE INDEX idx_b_sec3 ON b_sec(k1, k2, k3);")?
+        let _ = db.exec("CREATE INDEX idx_b_desc ON b_desc(k1 DESC, k2 ASC);")?
+        let _ = db.exec("CREATE INDEX idx_b_wr_sec ON b_wr_sec(k1, k2);")?
+        let _ = db.exec("CREATE INDEX idx_b_coll ON b_coll(tnc COLLATE NOCASE, trt COLLATE RTRIM);")?
+
+        // 2-col non-unique secondary index probe (eq_count == 2, unique_single == false)
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_sec b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id, b.val;", 1, 2u8, false, "1\t60\n1\t9999\n2\t120\n")?
+        // 3-col secondary index probe (eq_count == 3, unique_single == false)
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_sec b ON o.k1 = b.k1 AND o.k2 = b.k2 AND o.k3 = b.k3 ORDER BY o.id, b.val;", 1, 3u8, false, "1\t60\n1\t9999\n2\t120\n")?
+        // 2-col UNIQUE secondary index probe (eq_count == 2, unique_single == true)
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_uq b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id;", 1, 2u8, true, "1\t60\n2\t120\n")?
+        // 2-col mixed DESC/ASC secondary index probe
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_desc b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id;", 1, 2u8, false, "1\t60\n2\t120\n")?
+        // 2-col WITHOUT ROWID clustered PK probe (eq_count == 2, unique_single == true)
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_wr b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id;", 1, 2u8, true, "1\t60\n2\t120\n")?
+        // 2-col WITHOUT ROWID secondary index probe (eq_count == 2)
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_wr_sec b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id;", 1, 2u8, false, "1\t60\n2\t120\n")?
+        // 2-col collated (NOCASE, RTRIM) composite index probe
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o JOIN b_coll b ON o.tnc = b.tnc AND o.trt = b.trt ORDER BY o.id, b.val;", 1, 2u8, false, "1\t16\n1\t76\n1\t136\n1\t196\n2\t17\n2\t77\n2\t137\n2\t197\n")?
+        // LEFT JOIN over composite UNIQUE index preserves NULL-extended rows
+        mc_check_cached_probe(mut db, "SELECT o.id, b.val FROM o LEFT JOIN b_uq b ON o.k1 = b.k1 AND o.k2 = b.k2 ORDER BY o.id;", 1, 2u8, true, "1\t60\n2\t120\n3\tNULL\n4\tNULL\n5\tNULL\n")?
+
+        // Parameterized prepared statement cache reuse with composite ProbeIndex
+        let st = db.prepare("SELECT o.id, b.val FROM o JOIN b_wr b ON o.k1 = b.k1 AND o.k2 = b.k2 WHERE o.id = ?;")?
+        let p1: Vec<OwnedVal> = [OwnedVal.Int(1)]
+        let p2: Vec<OwnedVal> = [OwnedVal.Int(2)]
+        let p3: Vec<OwnedVal> = [OwnedVal.Int(3)]
+        let r = try {
+            assert mc_stmt_rows(mut db, mut st, p1.view_of())? == "1\t60\n"
+            assert mc_probe_eq_and_unique(st, 1) is .Some((2u8, true))
+            assert mc_stmt_rows(mut db, mut st, p2.view_of())? == "2\t120\n"
+            assert mc_stmt_rows(mut db, mut st, p3.view_of())? == ""
+        }
+        checked_finish(move st, mut db)?
+        if r is .Err(e) { fail e }
+    }
+}
+
+test "multicol join: SQLite parity for NULLs, LEFT JOIN, USING, affinities, collations, duplicates, residuals" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/mc_sem.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(k1 INT, k2 INT, k3 TEXT, val INT);")?
+        let _ = db.exec("CREATE TABLE b(k1 INT, k2 INT, k3 TEXT, val INT);")?
+        let _ = db.exec("INSERT INTO a VALUES (1,10,'x',100),(1,20,'y',200),(1,NULL,'z',300),(NULL,10,'w',400),(NULL,NULL,NULL,500),(2,10,'x',600),(1,10,'x',700);")?
+        let _ = db.exec("INSERT INTO b VALUES (1,10,'x',1),(1,10,'q',2),(1,20,'y',3),(1,NULL,'z',4),(NULL,10,'w',5),(NULL,NULL,NULL,6),(2,20,'x',7),(1,10,'x',8);")?
+
+        // Reversed operand order, WHERE-only equi-join, USING(k1, k2)
+        let want_inner: str = "1\t10\t100\t1\n1\t10\t100\t2\n1\t10\t100\t8\n1\t10\t700\t1\n1\t10\t700\t2\n1\t10\t700\t8\n1\t20\t200\t3\n"
+        assert mc_rows(mut db, "SELECT a.k1, a.k2, a.val, b.val FROM a JOIN b ON b.k2 = a.k2 AND a.k1 = b.k1 ORDER BY 1,2,3,4;")? == want_inner
+        assert mc_rows(mut db, "SELECT a.k1, a.k2, a.val, b.val FROM a, b WHERE a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY 1,2,3,4;")? == want_inner
+        assert mc_rows(mut db, "SELECT k1, k2, a.val, b.val FROM a JOIN b USING (k1, k2) ORDER BY 1,2,3,4;")? == want_inner
+        // Duplicate identical predicate and expression + equi predicate
+        assert mc_rows(mut db, "SELECT a.k1, a.k2, a.val, b.val FROM a JOIN b ON a.k1 = b.k1 AND a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY 1,2,3,4;")? == want_inner
+        assert mc_rows(mut db, "SELECT a.k1, a.k2, a.val, b.val FROM a JOIN b ON a.k1 + 0 = b.k1 AND a.k2 = b.k2 ORDER BY 1,2,3,4;")? == want_inner
+
+        // LEFT JOIN: unmatched rows + NULL keys + ON residual vs WHERE anti-join
+        assert mc_rows(mut db, "SELECT a.val, b.val FROM a LEFT JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY 1, 2;")? == "100\t1\n100\t2\n100\t8\n200\t3\n300\tNULL\n400\tNULL\n500\tNULL\n600\tNULL\n700\t1\n700\t2\n700\t8\n"
+        assert mc_rows(mut db, "SELECT a.val, b.val FROM a LEFT JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 AND b.val > 2 ORDER BY 1, 2;")? == "100\t8\n200\t3\n300\tNULL\n400\tNULL\n500\tNULL\n600\tNULL\n700\t8\n"
+        assert mc_rows(mut db, "SELECT a.val FROM a LEFT JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 AND b.val > 2 WHERE b.val IS NULL ORDER BY 1;")? == "300\n400\n500\n600\n"
+        // Multi-residual ON (partial strip fallback keeps exact 3VL)
+        assert mc_rows(mut db, "SELECT a.val, b.val FROM a LEFT JOIN b ON a.k1 = b.k1 AND a.val < 500 AND a.k2 = b.k2 AND b.val < 8 ORDER BY 1, 2;")? == "100\t1\n100\t2\n200\t3\n300\tNULL\n400\tNULL\n500\tNULL\n600\tNULL\n700\tNULL\n"
+        // `=` + `IS` preserves NULL IS NULL semantics
+        assert mc_rows(mut db, "SELECT a.val, b.val FROM a JOIN b ON a.k1 = b.k1 AND a.k2 IS b.k2 ORDER BY 1, 2;")? == "100\t1\n100\t2\n100\t8\n200\t3\n300\t4\n700\t1\n700\t2\n700\t8\n"
+
+        // Prefix-free composite byte boundaries & cross-column predicates
+        let _ = db.exec("CREATE TABLE p1(s1 TEXT, s2 TEXT, x INT, y INT);")?
+        let _ = db.exec("CREATE TABLE p2(s1 TEXT, s2 TEXT, x INT, y INT);")?
+        let _ = db.exec("INSERT INTO p1 VALUES ('ab','c',1,1),('a','bc',1,2),('','abc',2,2),('abc','',2,1);")?
+        let _ = db.exec("INSERT INTO p2 VALUES ('a','bc',1,1),('ab','c',1,2),('abc','',2,2),('','abc',2,1);")?
+        assert mc_rows(mut db, "SELECT p1.s1, p1.s2, p2.x, p2.y FROM p1 JOIN p2 ON p1.s1 = p2.s1 AND p1.s2 = p2.s2 ORDER BY 1, 2;")? == "\tabc\t2\t1\na\tbc\t1\t1\nab\tc\t1\t2\nabc\t\t2\t2\n"
+        assert mc_rows(mut db, "SELECT p1.x, p1.y, p2.x, p2.y FROM p1 JOIN p2 ON p1.x = p2.x AND p1.x = p2.y ORDER BY 1,2,3,4;")? == "1\t1\t1\t1\n1\t2\t1\t1\n2\t1\t2\t2\n2\t2\t2\t2\n"
+        assert mc_rows(mut db, "SELECT p1.x, p1.y, p2.x, p2.y FROM p1 JOIN p2 ON p1.x = p2.x AND p1.y = p2.x ORDER BY 1,2,3,4;")? == "1\t1\t1\t1\n1\t1\t1\t2\n2\t2\t2\t1\n2\t2\t2\t2\n"
+
+        // Mixed affinities & collations (INT/REAL 1 == 1.0, 0 == -0.0; NONE '1' != 1; NOCASE + RTRIM)
+        let _ = db.exec("CREATE TABLE m1(ni INT, nr REAL, tnc TEXT COLLATE NOCASE, trt TEXT COLLATE RTRIM, na);")?
+        let _ = db.exec("CREATE TABLE m2(ni INT, nr REAL, tnc TEXT COLLATE NOCASE, trt TEXT COLLATE RTRIM, na);")?
+        let _ = db.exec("INSERT INTO m1 VALUES (1, 1.0, 'Abc', 'hi  ', 1), (0, -0.0, 'x', 'x   ', '1'), (2, 2.5, 'zz', 'z', 1.0);")?
+        let _ = db.exec("INSERT INTO m2 VALUES (1, 1, 'abc', 'hi', 1.0), (0, 0.0, 'X', 'x', 1), (2, 2.5, 'ZZ', 'z ', '1');")?
+        assert mc_rows(mut db, "SELECT m1.ni, m2.ni FROM m1 JOIN m2 ON m1.ni = m2.nr AND m1.nr = m2.ni ORDER BY 1;")? == "0\t0\n1\t1\n"
+        assert mc_rows(mut db, "SELECT m1.ni, m2.ni FROM m1 JOIN m2 ON m1.tnc = m2.tnc AND m1.trt = m2.trt ORDER BY 1;")? == "0\t0\n1\t1\n2\t2\n"
+        // NONE affinity: 1 == 1.0 matches, '1' != 1 does NOT match
+        assert mc_rows(mut db, "SELECT m1.ni, m2.ni FROM m1 JOIN m2 ON m1.ni = m2.ni AND m1.na = m2.na ORDER BY 1;")? == "1\t1\n"
+
+        // 3-table star join + plan_fixed mixed ON + WHERE keys
+        let _ = db.exec("CREATE TABLE s1(id INT, k1 INT); CREATE TABLE s2(id INT, k2 INT); CREATE TABLE s3(k1 INT, k2 INT, v INT);")?
+        let _ = db.exec("INSERT INTO s1 VALUES (1,10),(2,20); INSERT INTO s2 VALUES (1,100),(2,200); INSERT INTO s3 VALUES (10,100,7),(20,200,9);")?
+        assert mc_rows(mut db, "SELECT s1.id, s3.v FROM s1 JOIN s2 ON s1.id = s2.id JOIN s3 ON s1.k1 = s3.k1 AND s2.k2 = s3.k2 ORDER BY 1;")? == "1\t7\n2\t9\n"
+        assert mc_rows(mut db, "SELECT a.val, b.val, s3.v FROM a JOIN b ON a.k1 = b.k1 LEFT JOIN s3 ON b.k1 = s3.k1 WHERE a.k2 = b.k2 ORDER BY 1, 2;")? == "100\t1\tNULL\n100\t2\tNULL\n100\t8\tNULL\n200\t3\tNULL\n700\t1\tNULL\n700\t2\tNULL\n700\t8\tNULL\n"
+
+        // !all_safe left-to-right ON evaluation barrier
+        let _ = db.exec("CREATE TABLE ea(k1 INT, k2 INT); CREATE TABLE eb(k1 INT, k2 INT);")?
+        let _ = db.exec("INSERT INTO ea VALUES (1, 10); INSERT INTO eb VALUES (1, 20);")?
+        assert (try db.query("SELECT ea.k1 FROM ea JOIN eb ON ea.k1 = eb.k1 AND abs(-9223372036854775807 - (eb.k2 - 19)) > 0 AND ea.k2 = eb.k2;")) is .Err(.IntegerOverflow)
+        assert mc_rows(mut db, "SELECT ea.k1 FROM ea JOIN eb ON ea.k1 = eb.k1 AND ea.k2 = eb.k2 AND abs(-9223372036854775807 - (eb.k2 - 19)) > 0;")? == ""
+    }
+}
+
+test "multicol join: composite key budget enforces MAX_RETAINED on build and probe sides" {
+    // 1. Direct build-side boundary check: one 4 KiB BLOB repeated across 4 join keys
+    //    encodes 4 * (9 + 4096) = 16,420 bytes (+ 112 map/run overhead = 16,532 bytes).
+    let big4k: Vec<u8> = Vec.filled(4096u64, 0xABu8)
+    let rel: Relation = Relation { cols: [], set_coll: [], in_coll: [], rows: [] }
+    rel.rows.push(OutRow { vals: [OwnedVal.Blob(big4k.clone())], keys: [], ord: 0, bytes: 0 })
+    let ks: Vec<JoinKey> = []
+    for i in 0u32..4u32 {
+        ks.push(JoinKey { left: i, right: 0, coll: .Binary, mode: .Direct, matched: expr_id(0), can_strip: true })
+    }
+    let ret_tight: u64 = MAX_RETAINED - 10_000
+    assert (try build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_tight)) is .Err(.ResourceLimit)
+    assert ret_tight == MAX_RETAINED - 10_000
+
+    let ret_short: u64 = MAX_RETAINED - 16_531
+    assert (try build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_short)) is .Err(.ResourceLimit)
+    assert ret_short == MAX_RETAINED - 16_531
+
+    let ret_exact: u64 = MAX_RETAINED - 16_532
+    let lk_exact: Lookup = build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_exact)?
+    assert lk_exact.runs.len() == 1 && ret_exact == MAX_RETAINED
+
+    // Duplicate row of an already-indexed 4-key BLOB needs only 16 extra bytes.
+    rel.rows.push(OutRow { vals: [OwnedVal.Blob(big4k)], keys: [], ord: 1, bytes: 0 })
+    let ret_dup: u64 = MAX_RETAINED - 16_548
+    let lk_dup: Lookup = build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_dup)?
+    assert lk_dup.runs.len() == 1 && lk_dup.runs[0].len() == 2 && ret_dup == MAX_RETAINED
+
+    // 2. End-to-end SQL build-side, probe-side (hash Lookup), and composite ProbeIndex
+    //    enforcement when one 8 KiB BLOB is repeated across 4 join columns.
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/mc_budget.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE ba(id INTEGER PRIMARY KEY, big BLOB, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            let _ = db.exec("CREATE TABLE bb(id INTEGER PRIMARY KEY, big BLOB, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            let _ = db.exec("CREATE TABLE bidx(id INTEGER PRIMARY KEY, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            // 5 outer rows each carrying an 8 KiB BLOB prove repeated rows reuse
+            // `key_peak` without cumulative overcharging (5 * 32,804 = 164,020 bytes
+            // total probed, succeeding at exact 1-row peak headroom).
+            let _ = db.exec("INSERT INTO ba VALUES (1, zeroblob(8192), X'01', X'01', X'01', X'01'), (2, zeroblob(8192), X'01', X'01', X'01', X'01'), (3, zeroblob(8192), X'01', X'01', X'01', X'01'), (4, zeroblob(8192), X'01', X'01', X'01', X'01'), (5, zeroblob(8192), X'01', X'01', X'01', X'01');")?
+            let _ = db.exec("INSERT INTO bb VALUES (1, zeroblob(8192), X'01', X'01', X'01', X'01');")?
+            let _ = db.exec("BEGIN;")?
+            for x in 0i64..80i64 {
+                let _ = db.exec("INSERT INTO bidx VALUES ($x, X'01', X'01', X'01', X'01');")?
+            }
+            let _ = db.exec("COMMIT;")?
+            let _ = db.exec("CREATE INDEX idx_bidx4 ON bidx(c1, c2, c3, c4);")?
+
+            // Normal multi-column BLOB joins succeed within budget.
+            assert mc_rows(mut db, "SELECT ba.id, bb.id FROM ba JOIN bb ON ba.big = bb.big AND ba.c1 = bb.c1 ORDER BY ba.id;")? == "1\t1\n2\t1\n3\t1\n4\t1\n5\t1\n"
+            assert mc_rows(mut db, "SELECT ba.id, bb.id FROM ba LEFT JOIN bb ON ba.big = bb.c1 AND ba.big = bb.c2 AND ba.big = bb.c3 AND ba.big = bb.c4 WHERE ba.id = 1;")? == "1\tNULL\n"
+        }
+
+        // Numeric TEXT preflight & bounded parsing: huge leading-zero integer/float
+        // strings never exceed 9 bytes once parsed and fail before parsing when cap < 9.
+        let nk: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Number, matched: expr_id(0), can_strip: true }
+        let zero_int: Vec<u8> = Vec.filled(4096u64, '0')
+        zero_int.push('4')
+        zero_int.push('2')
+        let zi_buf: Buf = Buf { row: zero_int.view_of(), lits: b"", agg: b"" }
+        let zi_val: Val = Val.Text { off: 0u32, len: zero_int.len().to_u32() }
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let scratch = std.bytes.Bytes.new()
+        assert (try append_join_bytes_capped(nk, zi_val, zi_buf, 8, mut scratch, mut kb)) is .Err(.ResourceLimit)
+        assert kb.len() == 0
+        append_join_bytes_capped(nk, zi_val, zi_buf, 9, mut scratch, mut kb)?
+        assert kb.len() == 9
+        let want_int: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_key(Val.Int(42), Buf { row: b"", lits: b"", agg: b"" }, mut want_int)
+        assert kb.view_of() == want_int.view_of()
+
+        // Leading zeros + trailing zeros float parses to exact 1.5 in 9 bytes.
+        let zero_flt: Vec<u8> = Vec.filled(2048u64, '0')
+        zero_flt.push('1')
+        zero_flt.push('.')
+        zero_flt.push('5')
+        for _ in 0u64..2048u64 { zero_flt.push('0') }
+        let zf_buf: Buf = Buf { row: zero_flt.view_of(), lits: b"", agg: b"" }
+        let zf_val: Val = Val.Text { off: 0u32, len: zero_flt.len().to_u32() }
+        kb.clear()
+        assert (try append_join_bytes_capped(nk, zf_val, zf_buf, 8, mut scratch, mut kb)) is .Err(.ResourceLimit)
+        append_join_bytes_capped(nk, zf_val, zf_buf, 9, mut scratch, mut kb)?
+        assert kb.len() == 9
+        let want_flt: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_key(Val.Real(1.5), Buf { row: b"", lits: b"", agg: b"" }, mut want_flt)
+        assert kb.view_of() == want_flt.view_of()
+
+        // Subnormal midpoint + sticky digit past 768 digits (2^-1075 + 10^-2076 -> 2^-1074 = 5e-324).
+        let sub_str: Vec<u8> = []
+        sub_str.push_bytes(b"2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125")
+        for _ in 0u64..1000u64 { sub_str.push('0') }
+        sub_str.push('1')
+        sub_str.push_bytes(b"e-324")
+        let sub_buf: Buf = Buf { row: sub_str.view_of(), lits: b"", agg: b"" }
+        let sub_val: Val = Val.Text { off: 0u32, len: sub_str.len().to_u32() }
+        kb.clear()
+        append_join_bytes_capped(nk, sub_val, sub_buf, 9, mut scratch, mut kb)?
+        let want_sub: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_key(Val.Real(std.f64.from_bits(1u64)), Buf { row: b"", lits: b"", agg: b"" }, mut want_sub)
+        assert kb.view_of() == want_sub.view_of()
+
+        let non_num: Vec<u8> = Vec.filled(4096u64, 'x')
+        let nn_buf: Buf = Buf { row: non_num.view_of(), lits: b"", agg: b"" }
+        let nn_val: Val = Val.Text { off: 0u32, len: non_num.len().to_u32() }
+        kb.clear()
+        assert (try append_join_bytes_capped(nk, nn_val, nn_buf, 4096 + 8, mut scratch, mut kb)) is .Err(.ResourceLimit)
+        assert kb.len() == 0
+        append_join_bytes_capped(nk, nn_val, nn_buf, 4096 + 9, mut scratch, mut kb)?
+        assert kb.len() == 4096u64 + 9u64
+
+        let p: Pager = Pager.open("/mc_budget.db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+
+        // Build-side rejection: bb.big (8 KiB) repeated 4x = 32,804 key bytes > 20,000 headroom.
+        let sql_build: str = "SELECT ba.id FROM ba JOIN bb NOT INDEXED ON ba.c1 = bb.big AND ba.c2 = bb.big AND ba.c3 = bb.big AND ba.c4 = bb.big"
+        let env_b: Scope = Scope { tables: [], retained: MAX_RETAINED - 20_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qb: Query = parse_select(sql_build)?
+        let rb: Relation = relation()
+        let ob: Output = Output.memory()
+        assert (try run_query(mut p, mut qb, s, mut env_b, Run { destination: .Tsv }, mut rb, mut ob)) is .Err(.ResourceLimit)
+        assert env_b.retained == MAX_RETAINED - 20_000 && env_b.tables.len() == 0
+
+        // Probe-side hash Lookup exact 1-byte boundary + multi-row peak reuse:
+        // bb packed materialization = 80 + 4 * (32 + 1) = 212 bytes;
+        // Lookup build = 4 * (9 + 1) + 112 = 152 bytes;
+        // 1 outer probe key = 4 * (9 + 8192) = 32,804 bytes; total = 33,168 bytes.
+        let sql_probe: str = "SELECT ba.id FROM ba JOIN bb NOT INDEXED ON ba.big = bb.c1 AND ba.big = bb.c2 AND ba.big = bb.c3 AND ba.big = bb.c4"
+        let probe_exact: u64 = 212u64 + 152u64 + 32_804u64
+        let env_p: Scope = Scope { tables: [], retained: MAX_RETAINED - (probe_exact - 1u64), statements: 0, params: [], hash_key: default_hash_key() }
+        let qp: Query = parse_select(sql_probe)?
+        let rp: Relation = relation()
+        let op: Output = Output.memory()
+        assert (try run_query(mut p, mut qp, s, mut env_p, Run { destination: .Tsv }, mut rp, mut op)) is .Err(.ResourceLimit)
+        assert env_p.retained == MAX_RETAINED - (probe_exact - 1u64) && env_p.tables.len() == 0
+
+        // Exact 1-row peak budget succeeds across all 5 outer rows (no cumulative overcharge).
+        let env_ok: Scope = Scope { tables: [], retained: MAX_RETAINED - probe_exact, statements: 0, params: [], hash_key: default_hash_key() }
+        let qok: Query = parse_select(sql_probe)?
+        let rok: Relation = relation()
+        let ook: Output = Output.memory()
+        let _ = run_query(mut p, mut qok, s, mut env_ok, Run { destination: .Tsv }, mut rok, mut ook)?
+        assert env_ok.retained == MAX_RETAINED - probe_exact && (ook.buf.to_str() ?? "") == ""
+
+        // Probe-side composite ProbeIndex exact 1-byte boundary + multi-row peak reuse:
+        // neither table is materialized; 1 outer probe key = 4 * 8192 = 32,768 bytes.
+        let sql_idx: str = "SELECT ba.id FROM ba JOIN bidx ON ba.big = bidx.c1 AND ba.big = bidx.c2 AND ba.big = bidx.c3 AND ba.big = bidx.c4"
+        let idx_exact: u64 = 32_768u64
+        let env_i: Scope = Scope { tables: [], retained: MAX_RETAINED - (idx_exact - 1u64), statements: 0, params: [], hash_key: default_hash_key() }
+        let qi: Query = parse_select(sql_idx)?
+        let ri: Relation = relation()
+        let oi: Output = Output.memory()
+        assert (try run_query(mut p, mut qi, s, mut env_i, Run { destination: .Tsv }, mut ri, mut oi)) is .Err(.ResourceLimit)
+        assert env_i.retained == MAX_RETAINED - (idx_exact - 1u64) && env_i.tables.len() == 0
+
+        // Exact 1-row peak budget succeeds across all 5 outer rows (no cumulative overcharge).
+        let env_iok: Scope = Scope { tables: [], retained: MAX_RETAINED - idx_exact, statements: 0, params: [], hash_key: default_hash_key() }
+        let qiok: Query = parse_select(sql_idx)?
+        let riok: Relation = relation()
+        let oiok: Output = Output.memory()
+        let _ = run_query(mut p, mut qiok, s, mut env_iok, Run { destination: .Tsv }, mut riok, mut oiok)?
+        assert env_iok.retained == MAX_RETAINED - idx_exact && (oiok.buf.to_str() ?? "") == ""
+
+        // NULL pre-scan: when a later join key is NULL, neither .Probe nor .ProbeIndex
+        // copies or charges an earlier 8 KiB BLOB key (succeeds with 1 KiB / 64 B headroom).
+        let sql_null_hash: str = "SELECT ba.id FROM ba JOIN bb NOT INDEXED ON ba.big = bb.c1 AND ba.c2 = bb.c2"
+        let sql_null_idx: str = "SELECT ba.id FROM ba JOIN bidx ON ba.big = bidx.c1 AND ba.c2 = bidx.c2"
+        {
+            let db2 = Database.open_writer("/mc_null_prescan.db", "")?
+            defer Database.close(move db2)
+            let _ = db2.exec("CREATE TABLE ba(id INTEGER PRIMARY KEY, big BLOB, c2 BLOB);")?
+            let _ = db2.exec("CREATE TABLE bb(id INTEGER PRIMARY KEY, c1 BLOB, c2 BLOB);")?
+            let _ = db2.exec("CREATE TABLE bidx(id INTEGER PRIMARY KEY, c1 BLOB, c2 BLOB);")?
+            let _ = db2.exec("INSERT INTO ba VALUES (1, zeroblob(8192), NULL);")?
+            let _ = db2.exec("INSERT INTO bb VALUES (1, X'01', X'01');")?
+            let _ = db2.exec("BEGIN;")?
+            for x in 0i64..80i64 {
+                let _ = db2.exec("INSERT INTO bidx VALUES ($x, X'01', X'01');")?
+            }
+            let _ = db2.exec("COMMIT;")?
+            let _ = db2.exec("CREATE INDEX idx_bidx2 ON bidx(c1, c2);")?
+        }
+        let p2: Pager = Pager.open("/mc_null_prescan.db")?
+        defer Pager.close(move p2)
+        let s2: Schema = load_schema(mut p2)?
+        let env_nh: Scope = Scope { tables: [], retained: MAX_RETAINED - 1024, statements: 0, params: [], hash_key: default_hash_key() }
+        let qnh: Query = parse_select(sql_null_hash)?
+        let rnh: Relation = relation()
+        let onh: Output = Output.memory()
+        let _ = run_query(mut p2, mut qnh, s2, mut env_nh, Run { destination: .Tsv }, mut rnh, mut onh)?
+        assert env_nh.retained == MAX_RETAINED - 1024 && (onh.buf.to_str() ?? "") == ""
+
+        let env_ni: Scope = Scope { tables: [], retained: MAX_RETAINED - 64, statements: 0, params: [], hash_key: default_hash_key() }
+        let qni: Query = parse_select(sql_null_idx)?
+        let rni: Relation = relation()
+        let oni: Output = Output.memory()
+        let _ = run_query(mut p2, mut qni, s2, mut env_ni, Run { destination: .Tsv }, mut rni, mut oni)?
+        assert env_ni.retained == MAX_RETAINED - 64 && (oni.buf.to_str() ?? "") == ""
+    }
+}
+
+test "multi-column join late-NaN pre-scan skips key 1 allocation and budget" {
+    let k0: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Direct, matched: expr_id(0), can_strip: true }
+    let k1: JoinKey = JoinKey { left: 1, right: 1, coll: .Binary, mode: .Direct, matched: expr_id(1), can_strip: true }
+    let ks: Vec<JoinKey> = [k0, k1]
+    let big8k: Vec<u8> = Vec.filled(8192u64, 0xABu8)
+
+    // 1. Hash build (`owned_is_null`): 8 KiB BLOB in key 1 + NaN in key 2 skips row with 64 B headroom.
+    let rel: Relation = relation()
+    rel.rows.push(OutRow { vals: [.Blob(big8k.clone()), .Real(std.f64.NAN)], keys: [], ord: 0, bytes: 0 })
+    let ret_build: u64 = MAX_RETAINED - 64u64
+    let lk: Lookup = build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_build)?
+    assert lk.runs.len() == 0 && ret_build == MAX_RETAINED - 64u64
+
+    // 2. Hash probe (`.Probe` via `val_is_null`) & index probe (`.ProbeIndex` via `val_is_null`):
+    //    8 KiB BLOB in key 1 + NaN in key 2 skips key encoding/copying with only 64 B headroom.
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/mc_nan_prescan.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY);")?
+        }
+        let p: Pager = Pager.open("/mc_nan_prescan.db")?
+        defer Pager.close(move p)
+        let schema: Schema = load_schema(mut p)?
+        let q: Query = parse_select("SELECT 1 FROM t")?
+        let t: TableRef = TableRef { cols: [], rowid_alias: .None, root: 0u32 }
+        let env: Scope = Scope { tables: [relation()], retained: MAX_RETAINED - 64u64, statements: 0, params: [], hash_key: default_hash_key() }
+        let ids: Vec<u64> = [0u64]
+        let scans: Vec<SourceScan> = []
+        let row_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        row_bytes.push_bytes(big8k.view_of())
+        let tuple: Tuple = Tuple {
+            values: [.Blob { off: 0u32, len: 8192u32 }, .Real(std.f64.NAN)],
+            bytes: move row_bytes,
+            key: std.bytes.Bytes.new(),
+        }
+        let probes: Vec<ProbeState> = [empty_probe_state()]
+        let acc: Acc = accumulator_with_key(q, false, default_hash_key())
+        let out: Output = Output.memory()
+
+        let hash_step: StepPlan = StepPlan {
+            source: 0u64, start: 0u64, width: 0u64, packed: false, packed_locals: [],
+            step: .Probe(move lk, .None), on_filters: [], post_filters: [],
+        }
+        let steps: Vec<StepPlan> = [move hash_step]
+        join_next(mut p, mut q, t, schema, env, ids.view_of(), scans.view_of(), steps.view_of(), 0u64, mut tuple, mut probes, mut acc, mut out)?
+        assert tuple.key.len() == 0 && tuple.key_peak == 0 && acc.tvf_retained == 0
+
+        let ik0: IndexKey = IndexKey { column: 0u32, coll: .Binary, desc: false }
+        let ik1: IndexKey = IndexKey { column: 1u32, coll: .Binary, desc: false }
+        let ip: IndexProbe = IndexProbe {
+            keys: [k0, k1, k0, k0],
+            index_keys: [ik0, ik1, ik0, ik0],
+            probe_affs: [.Blob, .Blob, .Blob, .Blob],
+            eq_count: 2u8,
+            table_idx: 0u64,
+            root: 0u32,
+            arity: 2u64,
+            tail: .Rowid,
+            unique_single: false,
+            slots: [],
+            primary: [],
+        }
+        let matched: bool = join_probe_index(mut p, mut q, t, schema, env, ids.view_of(), scans.view_of(), steps.view_of(), 0u64, ip, .None, tuple.bytes.len(), mut tuple, mut probes, mut acc, mut out)?
+        assert !matched && probes[0].key_buf.len() == 0 && probes[0].key_peak == 0 && acc.tvf_retained == 0
+    }
+}

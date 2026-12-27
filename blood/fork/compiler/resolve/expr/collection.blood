@@ -1,0 +1,409 @@
+/// Collection literals: a value comprehension becomes the canonical Vec constructor and push
+/// loop, and `[]` and Set literals become their std constructor and inserts. Moved from
+/// `expr.blood` unchanged; the expression walk there calls in.
+namespace blood.resolve;
+
+/// One comprehension loop clause: binder pattern, optional element type, access, range/seq,
+/// and optional filter.
+@derive(Copy)
+pub struct CompClause {
+    pat: blood.SurfacePatId
+    ty: Option<blood.SurfaceTyId>
+    access: blood.Binder
+    source: blood.SurfaceExprId
+    end: Option<blood.SurfaceExprId>
+    filter: Option<blood.SurfaceExprId>
+}
+
+/// One value comprehension's inputs for `expr_vec_clause`.
+@derive(Copy)
+pub struct VecComp { e: std.meta.Expr, clause: CompClause, item: blood.SurfaceExprId, new_vec: blood.Hash, push: blood.Hash }
+
+/// One `insert` call's fixed inputs for `expr_collection_insert`.
+@derive(Copy)
+pub struct CollInsert { level: u32, put: blood.Hash, item: blood.SurfaceExprId }
+
+/// Collect binder names introduced by surface pattern `p` (matching `pattern_walk`).
+priv fn collect_pat_names(
+    c: Ctx, p: blood.SurfacePatId, mut seen: Set<u64>, mut out: Set<str>,
+) {
+    let limit = c.s.pats.len()
+    let start = p.index()
+    if start >= limit { return }
+    match c.s.pats[start].kind {
+        .Name { path } => {
+            if !path.contains(".") && !blood.pat_bare_name(path) {
+                let _ = out.insert_str_view(path)
+            }
+            return
+        }
+        .Variant | .Tuple | .Or => ()
+        _ => return
+    }
+    let work: Vec<blood.SurfacePatId> = [p]
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        let pi = cur.index()
+        if pi >= limit || !seen.insert(pi) { continue }
+        match c.s.pats[pi].kind {
+            .Name { path } => if !path.contains(".") && !blood.pat_bare_name(path) {
+                let _ = out.insert_str_view(path)
+            }
+            .Variant { fields, .. } => {
+                for f in fields {
+                    if f.shorthand {
+                        if !f.name.contains(".") { let _ = out.insert_str_view(f.name) }
+                    } else {
+                        work.push(f.pat)
+                    }
+                }
+            }
+            .Tuple { items } => for item in items { work.push(item) }
+            .Or { alts } => for alt in alts { work.push(alt) }
+            _ => ()
+        }
+    }
+}
+
+/// Collect binder names exported by a comprehension filter (matching `condition_walk`).
+priv fn collect_filter_names(c: Ctx, e: blood.SurfaceExprId, mut out: Set<str>) {
+    let limit = c.s.exprs.len()
+    let root = peel_single_block(c.s, e, MAX_RESOLVE_DEPTH).index()
+    if root >= limit { return }
+    let seen_pats: Set<u64> = Set.new()
+    let (first_lhs, first_rhs) = match c.s.exprs[root].kind {
+        .Is { pat: p, .. } => { collect_pat_names(c, p, mut seen_pats, mut out); return }
+        .Binary { op: .And, lhs, rhs } => (lhs, rhs)
+        _ => return
+    }
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(root)
+    let work: Vec<blood.SurfaceExprId> = [first_rhs, first_lhs]
+    while work.len() > 0 {
+        let raw = work.pop() ?? break
+        let ei = peel_single_block(c.s, raw, MAX_RESOLVE_DEPTH).index()
+        if ei >= limit || !seen.insert(ei) { continue }
+        match c.s.exprs[ei].kind {
+            .Is { pat: p, .. } => collect_pat_names(c, p, mut seen_pats, mut out)
+            .Binary { op: .And, lhs, rhs } => { work.push(rhs); work.push(lhs) }
+            _ => ()
+        }
+    }
+}
+
+/// A value comprehension is the canonical Vec constructor and push loop. The constructor's
+/// result is left open for the enclosing slot. The synthetic binder gets a level but no
+/// source spelling in lexical lookup: even a reference to a global cannot be captured.
+/// Tested by comparing sealed bytes with the explicit loop, including a filter and shadowing.
+/// When the text states the element type (expr_vec_item_type), the let and `new` carry it, so
+/// an unannotated `let reads = [r for r: u32 in ..]` needs no hint (run_src_collection_tests).
+pub fn expr_vec_clause(mut c: Ctx, scope: Scope, comp: VecComp) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let cl = comp.clause
+    let vec: Option<blood.Hash> = std_binding(c, "Vec")
+    let filter_names: Set<str> = Set.new()
+    if cl.filter is .Some(flt) { collect_filter_names(c, flt, mut filter_names) }
+    let raw_item_ty = expr_vec_item_type(c, cl.pat, comp.item, cl.ty)?
+    // `Let -> Block -> For -> [If ->] Call(Vec.push)` adds 3 or 4 wire levels beyond `expr`'s
+    // `enter_depth` step.
+    let extra: u64 = if cl.filter is Option.Some { 4 } else { 3 }
+    if c.depth + c.wire_extra + extra >= MAX_WIRE_RESOLVE_DEPTH {
+        fail depth_reject(blood.TextSpan { lo: c.expr_offset, hi: c.expr_end })
+    }
+    let item_ty: Option<blood.SurfaceTyId> = match raw_item_ty {
+        .Some(w) => {
+            let shadowed = cl.pat.index() < c.s.pats.len() && match c.s.pats[cl.pat.index()].kind {
+                .Name { path } => filter_names.contains_str(path)
+                _ => false
+            }
+            if shadowed { Option.None } else { Option.Some(w) }
+        }
+        .None => Option.None
+    }
+    let evident: Option<std.meta.Ty> = match (item_ty, vec) {
+        (.Some(w), .Some(_)) => Option.Some(ty(mut c, w)?)
+        _ => Option.None
+    }
+    let t = match (evident, vec) {
+        (.Some(elem), .Some(h)) => {
+            let vec_ref = def_ref(mut c, h)
+            push_ty(mut c, std.meta.TyNode.Named { def: vec_ref, args: [elem] })
+        }
+        _ => control_ty(mut c, Option.None, blood.Open.LetType { expr: comp.e.id.to_u32() })?
+    }
+    let init = reserve_expr(mut c)
+    let new_ref = def_ref(mut c, comp.new_vec)
+    let new_args: Vec<std.meta.Ty> = match evident { .Some(elem) => [elem], .None => [] }
+    if evident is .None { add_open(mut c, blood.Open.TypeArgs { expr: init.id.to_u32() }) }
+    fill_expr(mut c, init, std.meta.ExprNode.Call { callee: new_ref, has_member: false, member: "", type_args: new_args, args: [] })
+    if cl.pat.index() >= c.s.pats.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let avoid: Set<str> = filter_names
+    let seen_pats: Set<u64> = Set.new()
+    collect_pat_names(c, cl.pat, mut seen_pats, mut avoid)
+    let (level, inner) = fresh_binder(mut c, scope, "list_", avoid)
+    let block = reserve_expr(mut c)
+    let prev_wire_extra = c.wire_extra
+    c.wire_extra = prev_wire_extra + 1
+    defer { c.wire_extra = prev_wire_extra }
+    let each = expr_collection_loop(mut c, inner, CollPut { level, put: comp.push, args: [], kind: CollKind.Push, item: comp.item }, cl)?
+    let tail = format_local(mut c, level)
+    fill_expr(mut c, block, std.meta.ExprNode.Block { stmts: [each], has_tail: true, tail })
+    std.meta.ExprNode.Let { ty: t, value: init, name: level_name(level), body: block }
+}
+
+/// The container owner (`"Set"` or `"Map"`, else `""`) and written type args when
+/// `written` resolves directly to `std.Set<T>` or `std.Map<K, V>`.
+pub fn coll_owner_args(c: Ctx, written: blood.SurfaceTyId, t: std.meta.Ty) -> (str, Vec<blood.SurfaceTyId>) {
+    let idx = blood.Ordinal.index(written)
+    if idx >= c.s.types.len() { return ("", []) }
+    if c.impl_self is .Some(for_ty) {
+        if c.s.types[idx].kind is blood.SurfaceTypeKind.Path { name, .. } {
+            if name == "Self" {
+                idx = blood.Ordinal.index(for_ty)
+                if idx >= c.s.types.len() { return ("", []) }
+            }
+        }
+    }
+    if c.s.types[idx].kind is blood.SurfaceTypeKind.Path { args: written_args, .. } && c.d.types[t.id] is std.meta.TyNode.Named { def, .. } && c.d.refs[def.id] is blood.DefRef.External { slot } {
+        let o = match written_args.len() { 1 => "Set", 2 => "Map", _ => "" }
+        if o != "" && std_binding(c, o) is .Some(h) && h == c.d.slots[slot.to_u64()].target {
+            return (o, written_args.clone())
+        }
+    }
+    ("", [])
+}
+
+/// Lower an empty `[]` default for a `std.Set<T>` or `std.Map<K, V>` field or parameter directly
+/// to `std.<Owner>.new<args>()` so the constructor enters the item's slots and `sig_of` carries
+/// it as a closed `SigValue.Call` (matching `Map.new()` / `Set.new()`). Non-empty literals, other
+/// types, and scopes without the constructor return `None` for normal expression resolution.
+priv fn expr_default_empty_collection(mut c: Ctx, written: blood.SurfaceTyId, t: std.meta.Ty, value: blood.SurfaceExprId) -> Option<std.meta.Expr> fails { blood.Rejected } {
+    if value.index() >= c.s.exprs.len() { return .None }
+    let .List { items } = c.s.exprs[value.index()].kind else { return .None }
+    if items.len() != 0 { return .None }
+    let (owner, _) = coll_owner_args(c, written, t)
+    if owner == "" { return .None }
+    let .Some(hash) = std_binding(c, "$owner.new") else { return .None }
+    let at = c.s.exprs[value.index()].span
+    if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+    // Reuse the already-resolved type arguments from `t` rather than re-running `tys` with
+    // `c.allow_self_type = false`, so trait-op defaults like `Map<Self, u64> = []` reach
+    // `sn_param_defaults_ix`'s `Self` diagnostic instead of failing early in `ty_path`.
+    let type_args = match c.d.types[t.id] {
+        .Named { args, .. } => args.clone()
+        _ => return .None
+    }
+    let call = reserve_expr_at(mut c, at.lo, at.hi)
+    let callee = def_ref(mut c, hash)
+    fill_expr(mut c, call, .Call { callee, has_member: false, member: "", type_args, args: [] })
+    .Some(call)
+}
+
+/// A bracket literal written into a `std.Set<T>` or `std.Map<K, V>` let is the host's load-time
+/// expansion (blood-syntax fill/list.rs): `{ let list_N: <written> = <container>.new<args>(); .. }`
+/// with one `insert` per item (`[a, b]` into a Set), or one insert loop for a comprehension,
+/// before the `list_N` tail. A Set loop discards insert's answer into a bool let. A Map is built
+/// only from an empty `[]`; a literal that can't build its container (items into a Map) is left to
+/// check, and an empty one under any other written type is a plain list with no TypeArgs open:
+/// its written type already says it is no Set or Map. Tested by comparing sealed bytes with the
+/// written constructor in run_src_close_tests and run_src_collection_tests.
+pub fn expr_empty_collection(mut c: Ctx, scope: Scope, written: blood.SurfaceTyId, t: std.meta.Ty, value: blood.SurfaceExprId) -> Option<std.meta.Expr> fails { blood.Rejected, blood.Unsupported } {
+    if value.index() >= c.s.exprs.len() { return Option.None }
+    match c.s.exprs[value.index()].kind {
+        blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. } => expr_empty_collection_slow(mut c, scope, written, t, value)?
+        _ => Option.None
+    }
+}
+
+priv fn expr_empty_collection_slow(mut c: Ctx, scope: Scope, written: blood.SurfaceTyId, t: std.meta.Ty, value: blood.SurfaceExprId) -> Option<std.meta.Expr> fails { blood.Rejected, blood.Unsupported } {
+    let kind = c.s.exprs[value.index()].kind.clone()
+    let empty = match kind { blood.SurfaceExprKind.List { items } => items.len() == 0, _ => false }
+    let (owner, args) = coll_owner_args(c, written, t)
+    let set = owner == "Set"
+    let builds = match kind {
+        blood.SurfaceExprKind.List { items } => owner != "" && (set || items.len() == 0)
+        blood.SurfaceExprKind.Comprehension { .. } => set
+        _ => false
+    }
+    let new_hash: Option<blood.Hash> = if builds { std_binding(c, "$owner.new") } else { Option.None }
+    let insert: Option<blood.Hash> = if builds && !empty { std_binding(c, "$owner.insert") } else { Option.None }
+    match new_hash {
+        .Some(hash) if empty || insert is Option.Some => {
+            let at = c.s.exprs[value.index()].span
+            // Called directly without `enter_depth` for `value`: count `Let` plus its nested `Call`,
+            // `Block -> Call`, or `Block -> For -> [If ->] Let -> Call` wrapper levels.
+            let prev_wire_extra = c.wire_extra
+            let extra: u64 = match insert {
+                .None => 1
+                .Some(_) => match kind {
+                    blood.SurfaceExprKind.List { .. } => 3
+                    blood.SurfaceExprKind.Comprehension { filter, .. } => if filter is Option.Some { 6 } else { 5 }
+                    _ => 1
+                }
+            }
+            if c.depth + prev_wire_extra + extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+            let e = reserve_expr_at(mut c, at.lo, at.hi)
+            let lt = ty(mut c, written)?
+            let call = reserve_expr_at(mut c, at.lo, at.hi)
+            let callee = def_ref(mut c, hash)
+            let type_args = tys(mut c, args)?
+            fill_expr(mut c, call, std.meta.ExprNode.Call { callee, has_member: false, member: "", type_args, args: [] })
+            let avoid: Set<str> = Set.new()
+            if kind is blood.SurfaceExprKind.Comprehension { pat: cp, filter: cf, .. } {
+                let seen_pats: Set<u64> = Set.new()
+                collect_pat_names(c, cp, mut seen_pats, mut avoid)
+                if cf is .Some(flt) { collect_filter_names(c, flt, mut avoid) }
+            }
+            let (level, inner) = fresh_binder(mut c, scope, "list_", avoid)
+            let body = match insert {
+                .None => format_local(mut c, level)
+                .Some(put) => {
+                    let block = reserve_expr_at(mut c, at.lo, at.hi)
+                    let stmts: Vec<std.meta.Expr> = []
+                    c.wire_extra = prev_wire_extra + 2
+                    defer { c.wire_extra = prev_wire_extra }
+                    match kind {
+                        blood.SurfaceExprKind.List { items } => for item in items { stmts.push(expr_collection_insert(mut c, inner, args, CollInsert { level, put, item })?) }
+                        .Comprehension { item, pat: p, ty: elem, access, source, end, filter } => {
+                            control_check_range_access(at, access, end)?
+                            let put_info = CollPut { level, put, args, kind: .Set, item }
+                            let cl = CompClause { pat: p, ty: elem, access, source, end, filter }
+                            stmts.push(expr_collection_loop(mut c, inner, put_info, cl)?)
+                        }
+                        _ => fail gap(c.s.exprs[value.index()].span, blood.Feature.Construct { what: blood.Construct.Malformed })
+                    }
+                    let tail = format_local(mut c, level)
+                    fill_expr(mut c, block, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+                    block
+                }
+            }
+            fill_expr(mut c, e, std.meta.ExprNode.Let { ty: lt, value: call, name: level_name(level), body })
+            Option.Some(e)
+        }
+        _ => if !empty { Option.None } else {
+            let at = c.s.exprs[value.index()].span
+            if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+            let (parent, parent_end) = (c.expr_offset, c.expr_end)
+            c.expr_offset = at.lo
+            c.expr_end = at.hi
+            let e = reserve_expr(mut c)
+            fill_expr(mut c, e, std.meta.ExprNode.List { items: [], clause: Option.None })
+            c.expr_offset = parent
+            c.expr_end = parent_end
+            Option.Some(e)
+        }
+    }
+}
+
+/// `<container>.insert<args>(mut list_N, value)`, the host's insert_call.
+pub fn expr_collection_insert(mut c: Ctx, scope: Scope, args: Vec<blood.SurfaceTyId>, call: CollInsert) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    let at = c.s.exprs[call.item.index()].span
+    if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+    let e = reserve_expr_at(mut c, at.lo, at.hi)
+    let callee = def_ref(mut c, call.put)
+    let type_args = tys(mut c, args)?
+    let recv = format_local(mut c, call.level)
+    let call_args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: std.meta.Convention.Inout, value: recv }]
+    let prev_wire_extra = c.wire_extra
+    c.wire_extra = prev_wire_extra + 1
+    defer { c.wire_extra = prev_wire_extra }
+    call_args.push(std.meta.CallArg { convention: std.meta.Convention.Read, value: expr(mut c, scope, call.item)? })
+    fill_expr(mut c, e, std.meta.ExprNode.Call { callee, has_member: false, member: "", type_args, args: call_args })
+    e
+}
+
+/// What one comprehension clause adds to: a Set's `[a, b]`, whose insert answer is a bool the
+/// loop discards into a let, or a value comprehension's Vec (`expr_vec_clause`), one push.
+@derive(Copy)
+pub enum CollKind {
+    Set
+    Push
+}
+
+/// One comprehension insert's fixed facts: the binder level it writes through, the
+/// container's `insert` (a Vec's `push`) hash and written type arguments, and the element expression.
+pub struct CollPut { level: u32, put: blood.Hash, args: Vec<blood.SurfaceTyId>, kind: CollKind, item: blood.SurfaceExprId }
+
+/// The host's clause_loop: `for binder: ty in source { [if filter {] insert [}] }`, where a Set's
+/// insert is `let _list_M: bool = insert(..); ()`. A value comprehension's push loop is this one too.
+/// The source keeps `scope`'s reach; the binder, filter and element sit in the `for` body the codec
+/// writes `loop_arity = 0` for, so `Scope.reach` says so too: a `recur` there counts that
+/// loop's zero states, and resolve refuses a different count before the seal (b3719).
+pub fn expr_collection_loop(mut c: Ctx, scope: Scope, coll: CollPut, cl: CompClause) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    let at = c.s.exprs[cl.source.index()].span
+    let prev_wire_extra = c.wire_extra
+    if c.depth + prev_wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+    defer { c.wire_extra = prev_wire_extra }
+    let each = reserve_expr_at(mut c, at.lo, at.hi)
+    let elem = control_ty(mut c, cl.ty, blood.Open.ForType { expr: each.id.to_u32() })?
+    c.wire_extra = prev_wire_extra + 1
+    let seq = control_source(mut c, scope, cl.access, cl.source, cl.end)?
+    let inner = scope
+    inner.reach = LoopReach.InLoop { arity: 0 }
+    let binder = pat_for_binder(mut c, mut inner, cl.pat)?
+    let body = if cl.filter is .Some(value) {
+        if c.depth + prev_wire_extra + 1 >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+        let branch = reserve_expr(mut c)
+        c.wire_extra = prev_wire_extra + 2
+        let cond = expr(mut c, inner, value)?
+        let kept = condition_scope(mut c, inner, value)
+        let yes = expr_collection_put(mut c, kept, coll)?
+        let no = unit_expr(mut c)
+        fill_expr(mut c, branch, std.meta.ExprNode.If { cond, then_branch: yes, else_branch: no })
+        branch
+    } else { expr_collection_put(mut c, inner, coll)? }
+    fill_expr(mut c, each, std.meta.ExprNode.For { each: std.meta.ForExpr { ty: elem, source: seq, binder, body, else_body: Option.None } })
+    each
+}
+
+/// One comprehension insert or push; a Set's answer goes into a discarded bool let.
+pub fn expr_collection_put(mut c: Ctx, scope: Scope, coll: CollPut) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    match coll.kind {
+        CollKind.Push => expr_vec_push(mut c, scope, coll.level, coll.item, coll.put)?
+        CollKind.Set => {
+            let at = c.s.exprs[coll.item.index()].span
+            if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+            let e = reserve_expr_at(mut c, at.lo, at.hi)
+            let bool_ty = push_ty(mut c, std.meta.TyNode.Bool)
+            let prev_wire_extra = c.wire_extra
+            c.wire_extra = prev_wire_extra + 1
+            defer { c.wire_extra = prev_wire_extra }
+            let value = expr_collection_insert(mut c, scope, coll.args, CollInsert { level: coll.level, put: coll.put, item: coll.item })?
+            c.binders.push("_list_${scope.depth}")
+            let inner = scope
+            bind(mut c, mut inner, "")
+            let unit = unit_expr(mut c)
+            fill_expr(mut c, e, std.meta.ExprNode.Let { ty: bool_ty, value, name: level_name(scope.depth), body: unit })
+            e
+        }
+    }
+}
+
+/// The element type a comprehension states itself: its item is the binder, whose type is
+/// written (`[r for r: u32 in xs if ..]`). The host fills an unannotated let from the item the
+/// same way (the pack prints `let reads: Vec<u32> = ..`); any other item stays open for check.
+/// The cone's access refuses a tuple of these surface kinds as a match scrutinee, so this is
+/// one `is` chain.
+pub fn expr_vec_item_type(c: Ctx, p: blood.SurfacePatId, item: blood.SurfaceExprId, written: Option<blood.SurfaceTyId>) -> Option<blood.SurfaceTyId> fails { blood.Unsupported } {
+    let pi = blood.Ordinal.index(p)
+    let ii = blood.Ordinal.index(item)
+    if pi >= c.s.pats.len() || ii >= c.s.exprs.len() {
+        fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed })
+    }
+    if written is .Some(w) && c.s.pats[pi].kind is blood.SurfacePatKind.Name { path } && c.s.exprs[ii].kind is blood.SurfaceExprKind.Path { name } && path == name && !path.contains(".") { Option.Some(w) } else { Option.None }
+}
+
+/// Push the clause value through the exact std binding, with an explicit mutable receiver.
+pub fn expr_vec_push(mut c: Ctx, scope: Scope, level: u32, item: blood.SurfaceExprId, push: blood.Hash) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    let at = c.s.exprs[item.index()].span
+    if c.depth + c.wire_extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(at) }
+    let e = reserve_expr_at(mut c, at.lo, at.hi)
+    let callee = def_ref(mut c, push)
+    add_open(mut c, blood.Open.TypeArgs { expr: e.id.to_u32() })
+    let recv = format_local(mut c, level)
+    let prev_wire_extra = c.wire_extra
+    c.wire_extra = prev_wire_extra + 1
+    defer { c.wire_extra = prev_wire_extra }
+    let value = expr(mut c, scope, item)?
+    fill_expr(mut c, e, std.meta.ExprNode.Call { callee, has_member: false, member: "", type_args: [], args: [std.meta.CallArg { convention: std.meta.Convention.Inout, value: recv }, std.meta.CallArg { convention: std.meta.Convention.Read, value }] })
+    e
+}

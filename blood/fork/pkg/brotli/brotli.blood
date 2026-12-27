@@ -1,0 +1,204 @@
+/// RFC 7932 Brotli decoded in Blood: the stream header's window size (WBITS 10..24), metadata,
+/// uncompressed and compressed meta-blocks, block type and block count switching for literals,
+/// insert-and-copy lengths and distances, simple and complex prefix codes (flat packed root and
+/// second-level tables), all four literal context modes with their context maps (zero-run coding
+/// and inverse move-to-front), the distance ring buffer with NPOSTFIX/NDIRECT, and the full
+/// 122,784-byte RFC 7932 static dictionary with all 121 word transforms.
+///
+/// Decoding reads the whole input once through a 64-bit LSB-first bit reader and appends to an
+/// owned output buffer, so max_out is a hard bound on a stream's total output, never a sentinel:
+/// `0` admits only an empty stream, and a caller whose input is bounded elsewhere passes
+/// `std.u64.MAX` (the same contract as zstd, deflate and gzip). Memory is proportional to the
+/// decoded output plus the prefix-code tables, never to a length claimed inside the input.
+namespace brotli
+
+/// Aggregate output cap used when a caller names none (64 MiB, like std.compress.gzip and zstd).
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864
+
+/// Why a stream was refused; std.text.show writes the variant (e.g. Error.Truncated).
+@derive(Eq, Show, Copy)
+pub enum Error { Truncated, InvalidStream, OutputTooLarge, TrailingGarbage }
+
+/// Longest prefix code in RFC 7932 (a code length of 15 bits).
+priv const MAX_BITS: u64 = 15
+/// Root width shared by standalone and pooled prefix-code tables (8-bit root, 256 slots).
+priv const ROOT_BITS: u64 = 8
+priv const ROOT_SIZE: u64 = 256
+priv const ROOT_MASK: u64 = 255
+/// Worst-case two-level canonical table size for `ROOT_BITS = 8`, `MAX_BITS = 15`:
+/// 630 entries for <= 256 symbols (padded to 640), 1080 entries for <= 704 symbols (padded to 1088).
+priv const MAX_HUFF_256: u64 = 640
+priv const MAX_HUFF_TABLE: u64 = 1088
+/// Sentinel marking a block type whose context map selects more than one distinct tree offset.
+priv const MIXED_TREE: u32 = 0xffff_ffffu32
+/// Command alphabet (RFC 7932 section 5).
+priv const CMD_SYMBOLS: u64 = 704
+/// A block type count of 1 leaves a category's block count unbounded for the meta-block.
+priv const WHOLE_BLOCK: u64 = 16_777_216
+
+/// Packed UTF-8 context LUT: `(LUT1[b] << 8) | LUT0[b]`, so each literal reads both previous-byte
+/// nibbles with a single indexed load instead of two.
+priv const LUT_UTF8: [u16; 256] = build_lut_utf8()
+
+@overflow(wrap)
+priv fn build_lut_utf8() -> [u16; 256] {
+    let out: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        out[i] = (LUT0[i].to_u16()) | (LUT1[i].to_u16() << 8u16)
+        i += 1u64
+    }
+    out
+}
+
+/// Packed `(base << 5) | nbits` for `NPOSTFIX == 0` distance codes (`adj = dc - ndirect - 16 < 48`).
+priv const DIST0_LUT: [u32; 64] = build_dist0_lut()
+
+@overflow(wrap)
+priv fn build_dist0_lut() -> [u32; 64] {
+    let out: [u32; 64] = [0u32; 64]
+    let adj: u64 = 0u64
+    while adj < 48u64 {
+        let nb: u64 = 1u64 + (adj >> 1u64)
+        let base: u64 = ((2u64 + (adj & 1u64)) << nb) - 3u64
+        out[adj] = ((base << 5u64) | nb).to_u32()
+        adj += 1u64
+    }
+    out
+}
+
+/// Ring-buffer offset (`0..=3`) and signed delta (`-3..=3`) for distance codes `0..16`
+/// (RFC 7932 section 4), derived from `SHORT_DELTA` so short distances decode branchlessly.
+priv const DIST_ROFF: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+priv const DIST_DELTA: [i8; 16] = build_dist_delta()
+
+@overflow(wrap)
+priv fn build_dist_delta() -> [i8; 16] {
+    let out: [i8; 16] = [0i8; 16]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        out[4u64 + i] = SHORT_DELTA[i]
+        out[10u64 + i] = SHORT_DELTA[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Packed command metadata indexed by `cmd & 1023` (bits 0..3 stay zero for the code length):
+/// bits 4..8 copy extra, 9..13 insert extra, bit 14 explicit distance (`cmd >= 128`), bit 15
+/// mid-refill needed (`i_ex + c_ex > 25`), bits 16..31 insert base, bits 32..47 copy base,
+/// bits 48..50 explicit-distance tag (`0` implicit, else `1 + distance_context(c_off)`; valid
+/// because RFC 7932 `COPY_OFF` entries `2, 3, 4` all have `COPY_EXTRA == 0`).
+priv const CMD_LUT: [u64; 1024] = build_cmd_lut()
+
+@overflow(wrap)
+priv fn build_cmd_lut() -> [u64; 1024] {
+    let out: [u64; 1024] = [0u64; 1024]
+    let cmd: u64 = 0u64
+    while cmd < CMD_SYMBOLS {
+        let cell: u64 = cmd >> 6u64
+        let ins_code: u64 = CMD_INSERT_BASE[cell].to_u64() + ((cmd >> 3u64) & 7u64)
+        let cpy_code: u64 = CMD_COPY_BASE[cell].to_u64() + (cmd & 7u64)
+        let i_off: u64 = INSERT_OFF[ins_code].to_u64()
+        let i_ex: u64 = INSERT_EXTRA[ins_code].to_u64()
+        let c_off: u64 = COPY_OFF[cpy_code].to_u64()
+        let c_ex: u64 = COPY_EXTRA[cpy_code].to_u64()
+        let expl: u64 = if cmd >= 128u64 { 1u64 << 14u64 } else { 0u64 }
+        let mid: u64 = if i_ex + c_ex > 25u64 { 1u64 << 15u64 } else { 0u64 }
+        let dctx: u64 = if c_off <= 4u64 { c_off - 2u64 } else { 3u64 }
+        let dtag: u64 = if cmd >= 128u64 { (1u64 + dctx) << 48u64 } else { 0u64 }
+        out[cmd] = (c_ex << 4u64) | (i_ex << 9u64) | expl | mid | (i_off << 16u64) | (c_off << 32u64) | dtag
+        cmd += 1u64
+    }
+    out
+}
+
+/// LSB-first bit reader state: `at` is the cursor into input, `buffer` keeps prefetched bytes, and
+/// `count` stays in `0..=63` so branchless refills never shift by 64.
+@derive(Eq, Show, Copy)
+pub struct Bits { pub at: u64, pub buffer: u64, pub count: u64 }
+
+pub fn Bits.empty() -> Bits { Bits { at: 0, buffer: 0, count: 0 } }
+
+/// Returns the low `n` bits set. Caller guarantees `n <= 63`.
+@inline(always)
+@overflow(wrap)
+priv fn bits_mask(n: u64) -> u64 { (1u64 << (n & 63u64)) - 1u64 }
+
+@cold
+@overflow(wrap)
+priv fn bits_fill_slow(input: [u8], b0: Bits) -> Bits {
+    let b: Bits = b0
+    while b.count < 56u64 && b.at < input.len {
+        b.buffer |= input[b.at].to_u64() << (b.count & 63u64)
+        b.at += 1u64
+        b.count += 8u64
+    }
+    b
+}
+
+/// Appends whole bytes of input until the accumulator holds 56..=63 bits (or input ends).
+/// The fast 64-bit load may leave the low uncredited bits of `input[b.at]` above bit `b.count`;
+/// subsequent refills OR the same byte back, and callers advancing `b.at` directly clear `buffer`.
+@inline
+@overflow(wrap)
+priv fn bits_fill(input: [u8], mut b: Bits) {
+    if b.count >= 56u64 { return }
+    if input.len >= 8u64 && b.at <= input.len - 8u64 {
+        b.buffer |= std.bytes.load_u64_le(input, b.at) << (b.count & 63u64)
+        b.at += (63u64 - b.count) >> 3u64
+        b.count |= 56u64
+        return
+    }
+    b = bits_fill_slow(input, b)
+}
+
+/// Reads n <= 32 bits, least significant first.
+@inline
+@overflow(wrap)
+priv fn take(input: [u8], mut b: Bits, n: u64) -> u64 fails { Error } {
+    if n > 32u64 { fail Error.InvalidStream }
+    if b.count < n {
+        bits_fill(input, mut b)
+        if b.count < n { fail Error.Truncated }
+    }
+    let sh: u64 = n & 63u64
+    let value: u64 = b.buffer & bits_mask(sh)
+    b.buffer >>= sh
+    b.count -= n
+    value
+}
+
+/// Discards `n` buffered bits. Caller guarantees `n <= 63` and `n <= b.count`.
+@inline
+@overflow(wrap)
+priv fn drop_bits(mut b: Bits, n: u64) {
+    b.buffer >>= n & 63u64
+    b.count -= n
+}
+
+/// Drops the bits of the current partial byte after proving they are zero (RFC 7932 requires
+/// the padding before literal data and at the end of a stream to be zeros).
+priv fn align_checked(input: [u8], mut b: Bits) fails { Error } {
+    if b.count < 8 { bits_fill(input, mut b) }
+    let pad: u64 = b.count & 7
+    if (b.buffer & bits_mask(pad)) != 0 { fail Error.InvalidStream }
+    b.buffer >>= pad
+    b.count -= pad
+}
+
+priv fn skip_bytes(input: [u8], mut b: Bits, count: u64) fails { Error } {
+    let left: u64 = count
+    while left > 0 && b.count >= 8 {
+        b.buffer >>= 8
+        b.count -= 8
+        left -= 1
+    }
+    if (b.count & 7) != 0 { fail Error.InvalidStream }
+    if left > 0 {
+        let avail: u64 = if b.at < input.len { input.len - b.at } else { 0 }
+        if avail < left { fail Error.Truncated }
+        b.buffer = 0
+        b.at += left
+    }
+}

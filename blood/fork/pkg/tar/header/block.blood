@@ -1,0 +1,558 @@
+/// 512-byte USTAR/GNU block decoding, checksum and format checks, and header writing.
+namespace tar
+
+@overflow(wrap)
+priv fn is_zero_block_512(b: [u8]) -> bool requires b.len == BLOCK_SIZE {
+    let a0 = std.simd.u8x32.load(b, 0u64) | std.simd.u8x32.load(b, 32u64)
+    let a1 = std.simd.u8x32.load(b, 64u64) | std.simd.u8x32.load(b, 96u64)
+    let a2 = std.simd.u8x32.load(b, 128u64) | std.simd.u8x32.load(b, 160u64)
+    let a3 = std.simd.u8x32.load(b, 192u64) | std.simd.u8x32.load(b, 224u64)
+    let b0 = std.simd.u8x32.load(b, 256u64) | std.simd.u8x32.load(b, 288u64)
+    let b1 = std.simd.u8x32.load(b, 320u64) | std.simd.u8x32.load(b, 352u64)
+    let b2 = std.simd.u8x32.load(b, 384u64) | std.simd.u8x32.load(b, 416u64)
+    let b3 = std.simd.u8x32.load(b, 448u64) | std.simd.u8x32.load(b, 480u64)
+    let all = ((a0 | a1) | (a2 | a3)) | ((b0 | b1) | (b2 | b3))
+    (all == std.simd.u8x32.splat(0u8)).all()
+}
+
+/// Index of the first NUL byte in `b[0..100]` (or `100` if none).
+@inline(always)
+@overflow(wrap)
+priv fn find_nul_100(b: [u8]) -> u64 requires b.len == BLOCK_SIZE {
+    let v0 = std.simd.u8x32.splat(0u8)
+    let m0: u32 = (std.simd.u8x32.load(b, 0u64) == v0).bitmask()
+    if m0 != 0u32 { return m0.trailing_zeros().to_u64() }
+    let m1: u32 = (std.simd.u8x32.load(b, 32u64) == v0).bitmask()
+    if m1 != 0u32 { return 32u64 + m1.trailing_zeros().to_u64() }
+    let m2: u32 = (std.simd.u8x32.load(b, 64u64) == v0).bitmask()
+    if m2 != 0u32 { return 64u64 + m2.trailing_zeros().to_u64() }
+    let m3: u32 = (std.simd.u8x32.load(b, 68u64) == v0).bitmask()
+    if m3 != 0u32 { return 68u64 + m3.trailing_zeros().to_u64() }
+    100u64
+}
+
+/// Index of the first NUL byte in `b[345..500]` (or `500` if none).
+@inline(always)
+@overflow(wrap)
+priv fn find_nul_prefix(b: [u8]) -> u64 requires b.len == BLOCK_SIZE {
+    let v0 = std.simd.u8x32.splat(0u8)
+    let m0: u32 = (std.simd.u8x32.load(b, 345u64) == v0).bitmask()
+    if m0 != 0u32 { return 345u64 + m0.trailing_zeros().to_u64() }
+    let m1: u32 = (std.simd.u8x32.load(b, 377u64) == v0).bitmask()
+    if m1 != 0u32 { return 377u64 + m1.trailing_zeros().to_u64() }
+    let m2: u32 = (std.simd.u8x32.load(b, 409u64) == v0).bitmask()
+    if m2 != 0u32 { return 409u64 + m2.trailing_zeros().to_u64() }
+    let m3: u32 = (std.simd.u8x32.load(b, 441u64) == v0).bitmask()
+    if m3 != 0u32 { return 441u64 + m3.trailing_zeros().to_u64() }
+    let m4: u32 = (std.simd.u8x32.load(b, 468u64) == v0).bitmask()
+    if m4 != 0u32 { return 468u64 + m4.trailing_zeros().to_u64() }
+    500u64
+}
+
+/// Whether `block` is an all-zero end-of-archive marker (any short block answers `false`).
+@inline
+priv fn is_zero_block(block: [u8]) -> bool {
+    if block.len < BLOCK_SIZE { return false }
+    if block[0] != 0u8 { return false }
+    is_zero_block_512(block[0..BLOCK_SIZE])
+}
+
+/// Zero bytes needed after `size` payload bytes to reach the next 512-byte boundary.
+@inline
+@overflow(wrap)
+priv fn pad_size(size: u64) -> u64 {
+    (0u64 - size) & 511u64
+}
+
+/// Append `count` zero bytes to `out` in place using the inline zero-fill loop.
+priv fn push_zero_bytes(mut out: Vec<u8>, count: u64) {
+    if count > 0u64 { out.resize_u8(out.len() + count, 0u8) }
+}
+
+/// Length (`0..=32`) of the NUL-terminated field at `b[off..off + 32]` if all bytes before the
+/// first NUL are ASCII; otherwise `std.u64.MAX`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_block_ascii32(b: [u8], off: u64) -> u64 requires b.len == BLOCK_SIZE && off <= 480u64 {
+    if b[off] == 0u8 { return 0u64 }
+    let v = std.simd.u8x32.load(b, off)
+    let zm: u32 = (v == std.simd.u8x32.splat(0u8)).bitmask()
+    let n: u64 = if zm != 0u32 { zm.trailing_zeros().to_u64() } else { 32u64 }
+    let valid: u32 = if n < 32u64 { (1u32 << n.to_u32()) - 1u32 } else { 0xffff_ffffu32 }
+    if ((v >= std.simd.u8x32.splat(128u8)).bitmask() & valid) != 0u32 { std.u64.MAX } else { n }
+}
+
+/// Sum all 512 bytes using widening AVX2/NEON `i16x16` accumulators (max lane `8 * 255 = 2040`),
+/// then replace the 8 checksum bytes at `148..156` with ASCII spaces.
+@inline(always)
+@overflow(wrap)
+priv fn block_sum_512(b: [u8]) -> u64 requires b.len == BLOCK_SIZE {
+    let a0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 0u64))
+    let a1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 16u64))
+    let a2 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 32u64))
+    let a3 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, 48u64))
+    let i: u64 = 64u64
+    while i < 512u64 {
+        a0 = a0 + std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, i))
+        a1 = a1 + std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, i + 16u64))
+        a2 = a2 + std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, i + 32u64))
+        a3 = a3 + std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, i + 48u64))
+        i += 64u64
+    }
+    let acc = (a0 + a1) + (a2 + a3)
+    let total: u64 = std.simd.i32x8.reduce_add(std.simd.i16x16.madd(acc, std.simd.i16x16.splat(1i16))).to_u64()
+    let cw: u64 = std.bytes.load_u64_le(b, 148u64)
+    let cm: u64 = 0x00ff_00ff_00ff_00ffu64
+    let cl: u64 = (cw & cm) + ((cw >> 8u64) & cm)
+    let csum: u64 = (cl * 0x0001_0001_0001_0001u64) >> 48u64
+    total + 256u64 - csum
+}
+
+/// Only a mismatching unsigned sum needs the historical signed comparison. The historical
+/// form stores the signed sum when every high-bit byte counts as negative; bsdtar, GNU tar,
+/// Go and Python tarfile all refuse a negative signed sum, and accepting its two's-complement
+/// encoding would create a parser differential. Match only the positive signed sum.
+@cold
+priv fn signed_matches(block: [u8], unsigned: u64, stored: u64) -> bool {
+    let delta: u64 = 0
+    for i in 0..BLOCK_SIZE {
+        if block[i] >= 128 && (i < 148 || i >= 156) { delta += 256 }
+    }
+    if unsigned < delta { return false }
+    stored + delta == unsigned
+}
+
+/// Pack 8 little-endian ASCII octal digits (most-significant digit at byte 0) into a 24-bit integer.
+@inline
+@overflow(wrap)
+priv fn swar_octal_8(w: u64) -> u64 {
+    let d: u64 = w & 0x0707_0707_0707_0707u64
+    let p: u64 = ((d * 0x0801u64) >> 8u64) & 0x003f_003f_003f_003fu64
+    let q: u64 = ((p * 0x0040_0001u64) >> 16u64) & 0x0000_0fff_0000_0fffu64
+    ((q & 0x0fffu64) << 12u64) | (q >> 32u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_checksum_field(b: [u8], at: u64) -> u64 fails { Error } requires b.len == BLOCK_SIZE {
+    let w: u64 = std.bytes.load_u64_le(b, 148u64)
+    if (w & 0x0000_f8f8_f8f8_f8f8u64) == 0x0000_3030_3030_3030u64 && ((w >> 48u64) & 0xdfdfu64) == 0u64 {
+        return swar_octal_8(w & 0x0000_0707_0707_0707u64) >> 6u64
+    }
+    parse_octal_u64(b[148..156], at, Field.Checksum)?
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_header_num8_u64(b: [u8], off: u64, at: u64, field: Field) -> u64 fails { Error }
+    requires off <= b.len && 8u64 <= b.len - off {
+    let w: u64 = std.bytes.load_u64_le(b, off)
+    if w == 0x0030_3030_3030_3030u64 { return 0u64 }
+    if (w & 0x00f8_f8f8_f8f8_f8f8u64) == 0x0030_3030_3030_3030u64 && ((w >> 56u64) & 0xdfu64) == 0u64 {
+        return swar_octal_8(w & 0x0007_0707_0707_0707u64) >> 3u64
+    }
+    parse_header_num_u64(b[off..off + 8u64], at, field)?
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_header_num12_u64(b: [u8], off: u64, at: u64, field: Field) -> u64 fails { Error }
+    requires off <= b.len && 12u64 <= b.len - off {
+    let w0: u64 = std.bytes.load_u64_le(b, off)
+    let w1: u32 = std.bytes.load_u32_le(b, off + 8u64)
+    if (w0 & 0xf8f8_f8f8_f8f8_f8f8u64) == 0x3030_3030_3030_3030u64
+        && (w1 & 0x00f8_f8f8u32) == 0x0030_3030u32
+        && ((w1 >> 24u32) & 0xdfu32) == 0u32
+    {
+        let lo: u64 = (((w1 & 7u32) << 6u32) | (((w1 >> 8u32) & 7u32) << 3u32) | ((w1 >> 16u32) & 7u32)).to_u64()
+        return (swar_octal_8(w0) << 9u64) | lo
+    }
+    parse_header_num_u64(b[off..off + 12u64], at, field)?
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_header_num12_i64(b: [u8], off: u64, at: u64, field: Field) -> i64 fails { Error }
+    requires off <= b.len && 12u64 <= b.len - off {
+    let w0: u64 = std.bytes.load_u64_le(b, off)
+    let w1: u32 = std.bytes.load_u32_le(b, off + 8u64)
+    if (w0 & 0xf8f8_f8f8_f8f8_f8f8u64) == 0x3030_3030_3030_3030u64
+        && (w1 & 0x00f8_f8f8u32) == 0x0030_3030u32
+        && ((w1 >> 24u32) & 0xdfu32) == 0u32
+    {
+        let lo: u64 = (((w1 & 7u32) << 6u32) | (((w1 >> 8u32) & 7u32) << 3u32) | ((w1 >> 16u32) & 7u32)).to_u64()
+        return ((swar_octal_8(w0) << 9u64) | lo).to_i64()
+    }
+    parse_header_num_i64(b[off..off + 12u64], at, field)?
+}
+
+/// Decode one header block, verifying its checksum and magic.
+///
+/// POSIX USTAR joins `prefix` and `name`; GNU stores atime/ctime where POSIX stores `prefix`, so
+/// its bytes 345..500 are never read as a prefix.
+@inline
+priv fn decode_raw_header(block: [u8], at: u64, opts: Options) -> RawHeader fails { Error } {
+    if block.len < BLOCK_SIZE { fail Error.Truncated { at } }
+    let b: [u8] = block[0..BLOCK_SIZE]
+    let stored: u64 = parse_checksum_field(b, at)?
+    let unsigned: u64 = block_sum_512(b)
+    if stored != unsigned && !(opts.allow_signed_checksum && signed_matches(b, unsigned, stored)) {
+        fail Error.Checksum { at }
+    }
+    let m8: u64 = std.bytes.load_u64_le(b, 257u64)
+    let m6: u64 = m8 & 0x0000_ffff_ffff_ffffu64
+    let layout: Layout = if m6 == 0x0000_0072_6174_7375u64 {
+        .Ustar
+    } else if m6 == 0x0000_2072_6174_7375u64 {
+        .Gnu
+    } else if opts.allow_v7 && m8 == 0u64 {
+        .V7
+    } else { fail Error.BadMagic { at } }
+    let mode_value: u64 = parse_header_num8_u64(b, 100u64, at, Field.Mode)?
+    if mode_value > 4_294_967_295u64 { fail Error.NumberOverflow { at, field: Field.Mode } }
+    let uid: u64 = parse_header_num8_u64(b, 108u64, at, Field.Uid)?
+    let gid: u64 = parse_header_num8_u64(b, 116u64, at, Field.Gid)?
+    let size: u64 = parse_header_num12_u64(b, 124u64, at, Field.Size)?
+    let mtime: i64 = parse_header_num12_i64(b, 136u64, at, Field.Mtime)?
+    RawHeader {
+        layout,
+        kind_flag: b[156],
+        size,
+        mode: mode_value.to_u32(),
+        uid,
+        gid,
+        mtime,
+    }
+}
+
+
+/// True when `p` names the archive root itself: every delimiter-separated segment is empty or
+/// `.`. `"./"`, `".//"`, `"././"`, `"/"`, `"."` and — with `allow_backslash` — `".\\/"`
+/// are roots; `"a/./"` and `""` are not.
+priv fn is_root_path(p: str, allow_backslash: bool) -> bool {
+    let n: u64 = p.len
+    if n == 0u64 { return false }
+    let bs: [u8] = p
+    let seg_len: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b == '/' || (allow_backslash && b == '\\') {
+            seg_len = 0u64
+        } else if seg_len == 0u64 && b == '.' {
+            seg_len = 1u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// The USTAR type flag for a supported entry kind.
+@inline
+priv fn kind_to_flag(kind: Kind) -> u8 {
+    match kind {
+        .Regular => '0',
+        .Directory => '5',
+        .Symlink => '2',
+        .Hardlink => '1',
+    }
+}
+
+/// Classify a tar entry's typeflag, effective path, and header layout into its [[Kind]].
+/// Shared by both reader paths and writer preflight so a regular file whose trailing separator
+/// would be read back as a directory is refused before emitting bytes.
+@inline
+priv fn resolve_entry_kind(flag: u8, path: str, layout: Layout, opts: Options, at: u64) -> Kind fails { Error } {
+    let last_ch: u8 = if path.len() > 0u64 { path.byte(path.len() - 1u64) } else { 0u8 }
+    let has_trail: bool = last_ch == '/' || (opts.allow_backslash && last_ch == '\\')
+    match flag {
+        // V7 has no '5' typeflag: a trailing slash is the only directory marker, even for root.
+        // NUL AREGTYPE also appears in USTAR/PAX, so only V7 promotes a root "./" to a skipped
+        // directory; USTAR/PAX root spellings stay regular and fail the reader's root check.
+        0u8 => if has_trail && (layout is .V7 || !is_root_path(path, opts.allow_backslash)) { .Directory } else { .Regular },
+        // USTAR/PAX '0' root spellings ("./", ".//", "././") stay regular, so the reader's root
+        // check refuses them instead of silently skipping a file that claimed to be the archive root.
+        '0' => if has_trail && !is_root_path(path, opts.allow_backslash) { .Directory } else { .Regular },
+        '1' => .Hardlink,
+        '2' => .Symlink,
+        '5' => .Directory,
+        other => fail Error.UnsupportedType { at, flag: other },
+    }
+}
+
+/// Verify that a record starting at `at` with `header_bytes` of framing and `size` payload bytes
+/// fits within `max_bytes` and leaves room inside `u64` for the two trailer blocks, plus alignment
+/// when `size > 0`. Zero-size records need no padding, so they remain admissible whenever both
+/// trailers fit; unrepresentable framing still fails without overflowing `at + header_bytes`.
+@inline
+priv fn check_entry_offset_bound(at: u64, header_bytes: u64, size: u64, max_bytes: u64, what: Blob) fails { Error } {
+    let reserve: u64 = if size == 0u64 { 2u64 * BLOCK_SIZE } else { 3u64 * BLOCK_SIZE }
+    let ceiling: u64 = std.u64.MAX - reserve
+    if at > ceiling || header_bytes > ceiling - at {
+        fail Error.TooLarge { at, what, len: size, cap: 0u64 }
+    }
+    let avail: u64 = ceiling - at - header_bytes
+    let cap: u64 = if avail < max_bytes { avail } else { max_bytes }
+    if size > cap {
+        fail Error.TooLarge { at, what, len: size, cap }
+    }
+}
+
+/// Check the exact wire representation before emitting any extension or header.
+/// PAX is the only format that can extend user and group names.
+priv fn check_format(h: Header, format: Format, opts: Options, at: u64) fails { Error } {
+    if h.mtime_nsec >= NANOS {
+        fail Error.BadNumber { at, field: .Mtime }
+    }
+    if h.mode.to_u64() > MAX_OCTAL_UID && !(format is .Gnu) {
+        fail Error.NumberOverflow { at, field: .Mode }
+    }
+    let flag: u8 = kind_to_flag(h.kind)
+    let layout: Layout = if format is .Gnu { .Gnu } else { .Ustar }
+    let wire_kind: Kind = resolve_entry_kind(flag, h.path, layout, opts, at)?
+    if wire_kind != h.kind {
+        fail Error.UnsupportedType { at, flag }
+    }
+    if !(format is .Pax) { let _ = check_non_pax_format(h, format is .Gnu, opts, at)? }
+}
+
+/// Validate USTAR or GNU format limits and return the USTAR split slash index (`0` if unused).
+priv fn check_non_pax_format(h: Header, is_gnu: bool, opts: Options, at: u64) -> u64 fails { Error } {
+    if h.mtime_nsec != 0u32 { fail Error.BadNumber { at, field: .Mtime } }
+    let id_max: u64 = if is_gnu { MAX_GNU_ID } else { MAX_OCTAL_UID }
+    if h.uid > id_max { fail Error.NumberOverflow { at, field: .Uid } }
+    if h.gid > id_max { fail Error.NumberOverflow { at, field: .Gid } }
+    let owner: u64 = std.num.max(h.uname.len(), h.gname.len())
+    if owner > 32u64 { fail Error.TooLarge { at, what: .Owner, len: owner, cap: 32u64 } }
+    let plen: u64 = h.path.len()
+    let llen: u64 = h.link.len()
+    if is_gnu {
+        let cap: u64 = opts.max_longlink_bytes
+        if plen > 100u64 && plen >= cap { fail Error.TooLarge { at, what: .LongName, len: plen + 1u64, cap } }
+        if llen > 100u64 && llen >= cap { fail Error.TooLarge { at, what: .LongLink, len: llen + 1u64, cap } }
+        return 0u64
+    }
+    if h.size > MAX_OCTAL_SIZE { fail Error.NumberOverflow { at, field: .Size } }
+    if h.mtime < 0 || h.mtime > MAX_OCTAL_SIZE.to_i64() { fail Error.NumberOverflow { at, field: .Mtime } }
+    let split: u64 = if plen > 100u64 {
+        ustar_split_index(h.path) ?? fail Error.TooLarge { at, what: .Path, len: plen, cap: 100u64 }
+    } else { 0u64 }
+    if llen > 100u64 { fail Error.TooLarge { at, what: .Link, len: llen, cap: 100u64 } }
+    split
+}
+
+@inline(always)
+@overflow(trap)
+priv fn copy_bytes_fast(mut dst: [u8], at: u64, src: [u8], n: u64)
+    requires at <= dst.len && n <= dst.len - at && n <= src.len {
+    if n > 0u64 { let _ = std.slice.copy_bytes(mut dst[at..at + n], src[0u64..n]) }
+}
+
+@cold
+priv fn utf8_floor_trunc(text: [u8], width: u64) -> u64 {
+    let n: u64 = width
+    while n > 0u64 && n < text.len && (text[n] & 192u8) == 128u8 { n -= 1u64 }
+    n
+}
+
+/// Copy up to `width` bytes (never splitting a UTF-8 code point) and return their byte sum.
+@inline(always)
+@overflow(wrap)
+priv fn put_text_sum(mut block: [u8], at: u64, width: u64, text: [u8]) -> u64 {
+    if at > block.len || width > block.len - at || width > 256u64 { return 0u64 }
+    let n: u64 = text.len
+    if n == 0u64 { return 0u64 }
+    if n > width { n = utf8_floor_trunc(text, width) }
+    if n > width || n > text.len { return 0u64 }
+    let mask: u64 = 0x00ff_00ff_00ff_00ffu64
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            let w: u64 = std.bytes.load_u64_le(text, i)
+            std.bytes.store_u64_le_slice(mut block, at + i, w)
+            acc += (w & mask) + ((w >> 8u64) & mask)
+            i += 8u64
+        }
+    }
+    let sum: u64 = (acc * 0x0001_0001_0001_0001u64) >> 48u64
+    let rem: u64 = n - i
+    if rem >= 4u64 {
+        let w4: u32 = std.bytes.load_u32_le(text, i)
+        std.bytes.store_u32_le_slice(mut block, at + i, w4)
+        let wu: u64 = w4.to_u64()
+        sum += (wu & 255u64) + ((wu >> 8u64) & 255u64) + ((wu >> 16u64) & 255u64) + (wu >> 24u64)
+        i += 4u64
+        rem -= 4u64
+    }
+    if rem >= 2u64 {
+        let c0: u8 = text[i]; let c1: u8 = text[i + 1u64]
+        block[at + i] = c0; block[at + i + 1u64] = c1
+        sum += c0.to_u64() + c1.to_u64(); i += 2u64; rem -= 2u64
+    }
+    if rem != 0u64 { let c: u8 = text[i]; block[at + i] = c; sum += c.to_u64() }
+    sum
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_octal_7_sum(mut block: [u8], at: u64, value: u64) -> u64
+    requires at <= block.len && 8u64 <= block.len - at {
+    if value == 0u64 { std.bytes.store_u64_le_slice(mut block, at, 0x0030_3030_3030_3030u64); return 336u64 }
+    let d: u64 = ((value >> 18u64) & 7u64)
+        | (((value >> 15u64) & 7u64) << 8u64)
+        | (((value >> 12u64) & 7u64) << 16u64)
+        | (((value >> 9u64) & 7u64) << 24u64)
+        | (((value >> 6u64) & 7u64) << 32u64)
+        | (((value >> 3u64) & 7u64) << 40u64)
+        | ((value & 7u64) << 48u64)
+    std.bytes.store_u64_le_slice(mut block, at, d | 0x0030_3030_3030_3030u64)
+    336u64 + ((d * 0x0101_0101_0101_0101u64) >> 56u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_octal_11_sum(mut block: [u8], at: u64, value: u64) -> u64
+    requires at <= block.len && 12u64 <= block.len - at {
+    if value == 0u64 { std.bytes.store_u64_le_slice(mut block, at, 0x3030_3030_3030_3030u64); std.bytes.store_u32_le_slice(mut block, at + 8u64, 0x0030_3030u32); return 528u64 }
+    let hi: u64 = value >> 9u64
+    let d0: u64 = ((hi >> 21u64) & 7u64)
+        | (((hi >> 18u64) & 7u64) << 8u64)
+        | (((hi >> 15u64) & 7u64) << 16u64)
+        | (((hi >> 12u64) & 7u64) << 24u64)
+        | (((hi >> 9u64) & 7u64) << 32u64)
+        | (((hi >> 6u64) & 7u64) << 40u64)
+        | (((hi >> 3u64) & 7u64) << 48u64)
+        | ((hi & 7u64) << 56u64)
+    let b8: u64 = (value >> 6u64) & 7u64
+    let b9: u64 = (value >> 3u64) & 7u64
+    let b10: u64 = value & 7u64
+    let w1: u32 = 0x0030_3030u32 | b8.to_u32() | (b9.to_u32() << 8u32) | (b10.to_u32() << 16u32)
+    std.bytes.store_u64_le_slice(mut block, at, d0 | 0x3030_3030_3030_3030u64)
+    std.bytes.store_u32_le_slice(mut block, at + 8u64, w1)
+    528u64 + ((d0 * 0x0101_0101_0101_0101u64) >> 56u64) + b8 + b9 + b10
+}
+
+@inline(always)
+priv fn put_num8_sum(mut block: [u8], at: u64, value: u64, format: Format, mut used_b256: bool) -> u64
+    requires at <= block.len && 8u64 <= block.len - at {
+    if value <= MAX_OCTAL_UID { put_octal_7_sum(mut block, at, value) }
+    else if format is .Gnu { put_base256_u64(mut block, at, 8u64, value); used_b256 = true; 0u64 }
+    else { std.bytes.store_u64_le_slice(mut block, at, 0x0030_3030_3030_3030u64); 336u64 }
+}
+
+@inline(always)
+priv fn put_num12_sum(mut block: [u8], at: u64, value: u64, format: Format, mut used_b256: bool) -> u64
+    requires at <= block.len && 12u64 <= block.len - at {
+    if value <= MAX_OCTAL_SIZE { put_octal_11_sum(mut block, at, value) }
+    else if format is .Gnu { put_base256_u64(mut block, at, 12u64, value); used_b256 = true; 0u64 }
+    else {
+        std.bytes.store_u64_le_slice(mut block, at, 0x3030_3030_3030_3030u64)
+        std.bytes.store_u32_le_slice(mut block, at + 8u64, 0x0030_3030u32)
+        528u64
+    }
+}
+
+/// Populate one pre-zeroed 512-byte header slot at `all[start..start + 512]` and accumulate the
+/// POSIX checksum incrementally over only the written fields.
+/// `split`: `0` = not yet computed, `std.u64.MAX` = unsplittable, `1..=155` = USTAR slash index.
+@overflow(wrap)
+priv fn write_header_into_block(mut all: [u8], start: u64, h: Header, format: Format, typeflag: u8, split: u64)
+    requires start <= all.len && BLOCK_SIZE <= all.len - start {
+    let pb: [u8] = h.path
+    let plen: u64 = pb.len
+    // 256 (eight checksum spaces) + magic sum ("ustar  \0" = 623, "ustar\000" = 655) + typeflag.
+    let is_gnu: bool = format is .Gnu
+    let sum: u64 = (if is_gnu { 879u64 } else { 911u64 }) + typeflag.to_u64()
+    if plen > 100u64 && !is_gnu {
+        let s: u64 = if split == 0u64 { ustar_split_index(pb) ?? std.u64.MAX } else { split }
+        if s < plen && s <= 155u64 {
+            sum += put_text_sum(mut all, start + 345u64, 155u64, pb[0..s])
+            sum += put_text_sum(mut all, start, 100u64, pb[s + 1u64..plen])
+        } else {
+            sum += put_text_sum(mut all, start, 100u64, pb)
+        }
+    } else if plen > 0u64 {
+        sum += put_text_sum(mut all, start, 100u64, pb)
+        if typeflag == '5' && plen < 100u64 && pb[plen - 1u64] != '/' {
+            all[start + plen] = '/'
+            sum += 47u64
+        }
+    }
+    let lb: [u8] = h.link
+    if lb.len > 0u64 { sum += put_text_sum(mut all, start + 157u64, 100u64, lb) }
+    all[start + 156u64] = typeflag
+    let used_b256: bool = false
+    sum += put_num8_sum(mut all, start + 100u64, h.mode.to_u64(), format, mut used_b256)
+    sum += put_num8_sum(mut all, start + 108u64, h.uid, format, mut used_b256)
+    sum += put_num8_sum(mut all, start + 116u64, h.gid, format, mut used_b256)
+    sum += put_num12_sum(mut all, start + 124u64, h.size, format, mut used_b256)
+    if h.mtime < 0 && is_gnu {
+        put_base256_i64(mut all, start + 136u64, 12u64, h.mtime)
+        used_b256 = true
+    } else {
+        sum += put_num12_sum(mut all, start + 136u64, h.mtime.to_u64(), format, mut used_b256)
+    }
+    let magic: u64 = if is_gnu { 0x0020_2072_6174_7375u64 } else { 0x3030_0072_6174_7375u64 }
+    std.bytes.store_u64_le_slice(mut all, start + 257u64, magic)
+    let ub: [u8] = h.uname
+    if ub.len > 0u64 { sum += put_text_sum(mut all, start + 265u64, 32u64, ub) }
+    let gb: [u8] = h.gname
+    if gb.len > 0u64 { sum += put_text_sum(mut all, start + 297u64, 32u64, gb) }
+    if used_b256 { sum = block_sum_512(all[start..start + BLOCK_SIZE]) }
+    let cw: u64 = 0x2000_3030_3030_3030u64
+        | ((sum >> 15u64) & 7u64)
+        | (((sum >> 12u64) & 7u64) << 8u64)
+        | (((sum >> 9u64) & 7u64) << 16u64)
+        | (((sum >> 6u64) & 7u64) << 24u64)
+        | (((sum >> 3u64) & 7u64) << 32u64)
+        | ((sum & 7u64) << 40u64)
+    std.bytes.store_u64_le_slice(mut all, start + 148u64, cw)
+}
+
+/// Append one 512-byte header directly into `out`.
+priv fn write_header_with_split(h: Header, format: Format, typeflag: u8, split: u64, mut out: Vec<u8>) {
+    let start: u64 = out.len()
+    out.resize_u8(start + BLOCK_SIZE, 0u8)
+    let all: [u8] = out.view_of_mut()
+    if start <= all.len && BLOCK_SIZE <= all.len - start {
+        write_header_into_block(mut all, start, h, format, typeflag, split)
+    }
+}
+
+/// Append a 512-byte header and a single zero-padded payload block (`data.len <= 512`) in one resize.
+@inline(always)
+priv fn write_header_and_small_data(mut out: Vec<u8>, h: Header, format: Format, typeflag: u8, split: u64, data: [u8]) {
+    let start: u64 = out.len()
+    out.resize_u8(start + 1024u64, 0u8)
+    let all: [u8] = out.view_of_mut()
+    if start <= all.len && 1024u64 <= all.len - start {
+        write_header_into_block(mut all, start, h, format, typeflag, split)
+        if data.len > 0u64 && data.len <= BLOCK_SIZE {
+            copy_bytes_fast(mut all, start + BLOCK_SIZE, data, data.len)
+        }
+    }
+}
+
+/// Emit one verified member or extension. The prefix area in the old GNU
+/// layout is reserved for times and sparse-file information, not a path.
+priv fn write_header_into(h: Header, format: Format, typeflag: u8, mut out: Vec<u8>) {
+    write_header_with_split(h, format, typeflag, 0u64, mut out)
+}
+
+/// Decode raw USTAR text bytes as UTF-8, failing `PaxMalformed` on invalid UTF-8.
+priv fn decode_ustar_text(raw: [u8], at: u64) -> str fails { Error } {
+    if raw.len == 0 { return "" }
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail Error.PaxMalformed { at }
+    }
+}
+
+@inline
+priv fn decode_ascii_text(raw: [u8], at: u64) -> str fails { Error } {
+    if raw.len == 0u64 { return "" }
+    try { std.bytes.to_str_ascii(raw)? } catch {
+        std.Malformed { .. } => fail Error.PaxMalformed { at }
+    }
+}

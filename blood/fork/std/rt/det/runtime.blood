@@ -1,0 +1,887 @@
+/// Native OS-thread backend for `DetSchedCore`: one thread per logical task, one shared token.
+///
+/// A worker runs only while its `turn` word is `DET_TURN_RUN`. Each `det_*` operation updates the
+/// core under one raw lock, moves the token as its `DetHandoff` says, and parks the caller until the
+/// token returns, so an interleaving depends only on the seed or the guided schedule. A worker that
+/// blocks on anything but a `det_*` call keeps the token and stalls the run.
+///
+/// The controller uses only raw locks and futexes, and clears `TLS_DET_SCHED` while it works, so a
+/// hooked primitive reached from here never re-enters it.
+///
+/// Under `RtMode.Library` a step-budget check can trap in any counted function. The functions that
+/// hold the lock, a thread or the token are therefore listed in
+/// `compiler.unit_name_is_step_uncounted`, and must call only intrinsics, externs and each other.
+/// Everything else they need runs inside `JobSys.run`, which catches its traps.
+namespace std.rt;
+
+/// Largest `count` that `DetRuntime.run_workers` accepts.
+pub const DET_MAX_WORKERS: u64 = 64u64
+
+/// Values of a worker's `turn` word: waiting for the token, holding it, or the run has halted.
+priv const DET_TURN_PARKED: u32 = 0u32
+priv const DET_TURN_RUN: u32 = 1u32
+priv const DET_TURN_HALT: u32 = 2u32
+
+/// Run block, `DET_RUN_ALIGN`-aligned: the `u32` raw lock, the `u32` done flag the root thread parks
+/// on, the `DetRunState` cell's address, the worker count, the entry job's `rt_job_parts` words, how
+/// many threads started, the `u32` first trap caught (`0` for none), the `u32` poison flag, then the
+/// worker records.
+///
+/// The poison flag is `1` once a controller call has trapped. The trap lost the `DetRunState` it had
+/// moved out, so the cell must never be loaded again.
+priv const DET_RUN_ALIGN: u64 = 64u64
+priv const DET_RUN_LOCK: u64 = 0u64
+priv const DET_RUN_DONE: u64 = 4u64
+priv const DET_RUN_STATE: u64 = 8u64
+priv const DET_RUN_COUNT: u64 = 16u64
+priv const DET_RUN_JOB_CODE: u64 = 24u64
+priv const DET_RUN_JOB_ENV: u64 = 32u64
+priv const DET_RUN_JOB_PAY: u64 = 40u64
+priv const DET_RUN_STARTED: u64 = 48u64
+priv const DET_RUN_TRAP: u64 = 56u64
+priv const DET_RUN_POISON: u64 = 60u64
+priv const DET_RUN_WORKERS: u64 = 64u64
+
+/// Values of the raw lock word: free, held, and held while another thread may be parked on it.
+priv const DET_LOCK_FREE: u32 = 0u32
+priv const DET_LOCK_HELD: u32 = 1u32
+priv const DET_LOCK_CONTENDED: u32 = 2u32
+/// How often a thread re-reads a held lock before it parks.
+priv const DET_LOCK_SPINS: u32 = 40u32
+
+/// Worker record, one cache line each: the `u32` turn, the run block's address, the packed
+/// `DetTaskId`, and the `pthread_t` the root thread joins.
+priv const DET_WORKER_BYTES: u64 = 64u64
+priv const DET_WORKER_TURN: u64 = 0u64
+priv const DET_WORKER_RUN: u64 = 8u64
+priv const DET_WORKER_TASK: u64 = 16u64
+priv const DET_WORKER_TID: u64 = 24u64
+
+/// How a `DetRuntime.run_workers` call ended.
+@derive(Copy, Eq, Show)
+pub enum DetRuntimeEnd {
+    /// Every worker returned from `entry`.
+    AllDone,
+    /// Live workers remained, none of them runnable or due to wake.
+    Deadlock,
+    /// The run used up `DetSchedConfig.max_turns`.
+    Livelock,
+    /// The host refused a thread, so no worker ran `entry`.
+    SpawnFailed,
+    /// `det_runtime_supported` is false here, so no worker ran `entry`.
+    Unsupported,
+}
+
+/// Result of one `DetRuntime.run_workers` call.
+@derive(Eq, Show)
+pub struct DetRunReport {
+    pub end: DetRuntimeEnd,
+    /// Turns dispatched.
+    pub turns: u64,
+    /// `DetSchedCore.trace_digest` over the whole run.
+    pub digest: u64,
+    /// Recorded schedule to replay as `guided`; empty unless recording was on.
+    pub choices: Vec<DetChoice>,
+    /// Whether the guided schedule could not be followed.
+    pub diverged: bool,
+}
+
+/// Entry point for native deterministic runs.
+@derive(Copy)
+pub struct DetRuntime {}
+
+/// Everything the run block's raw lock guards.
+priv struct DetRunState {
+    core: DetSchedCore,
+    end: DetRuntimeEnd,
+}
+
+/// Where a `det_locked_run` hook leaves its answer: whether there is one, then its value. It is
+/// pinned on the caller's stack, and `@interior_mut` matches the writes through its raw address.
+@repr(C) @interior_mut
+priv struct DetAnswer {
+    has: u64 = 0u64,
+    value: u64 = 0u64,
+}
+
+priv const DET_ANSWER_HAS: u64 = 0u64
+priv const DET_ANSWER_VALUE: u64 = 8u64
+
+/// What `det_alloc_run` hands back, pinned and written like a `DetAnswer`: the run block, the
+/// `DetRunState` cell, the worker threads' entry address, whether that cell holds a live
+/// `DetRunState` that teardown must drop, the cell's alignment, and whether worker threads may
+/// still be running (set inside `det_run_lifecycle` around thread creation through join so an
+/// unisolated `RtMode.HostExport` unwind never frees `run` under live workers). A word stays `0`
+/// if it got none.
+@repr(C) @interior_mut
+priv struct DetRunParts {
+    run: u64 = 0u64,
+    state: u64 = 0u64,
+    entry: u64 = 0u64,
+    state_live: u64 = 0u64,
+    state_align: u64 = 0u64,
+    threads_live: u64 = 0u64,
+}
+
+priv const DET_PARTS_RUN: u64 = 0u64
+priv const DET_PARTS_STATE: u64 = 8u64
+priv const DET_PARTS_ENTRY: u64 = 16u64
+priv const DET_PARTS_STATE_LIVE: u64 = 24u64
+priv const DET_PARTS_STATE_ALIGN: u64 = 32u64
+priv const DET_PARTS_THREADS_LIVE: u64 = 40u64
+
+/// The two `@c_fn` symbols below. Like `blood_rt_pool_entry` and `blood_rt_pool_hook`, both are
+/// internal runtime hooks emitted bare, with no trap boundary of their own, so each only forwards to
+/// a step-uncounted function that catches what it runs.
+@target(os = "linux", os = "macos")
+priv shareable extern service DetRuntimeSys {
+    @c_symbol("blood_rt_det_entry") fn entry() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_det_hook") fn hook() -> std.ffi.CFn<u64>;
+}
+
+priv fn det_tls_slot_addr(slot: DetTlsSlot) -> u64 = @intrinsic("atomic_addr");
+priv fn det_answer_addr(out: DetAnswer) -> u64 = @intrinsic("atomic_addr");
+priv fn det_run_parts_addr(parts: DetRunParts) -> u64 = @intrinsic("atomic_addr");
+
+/// Whether this thread can start a run: native code on Linux or macOS, outside the BIR VM.
+pub fn det_runtime_supported() -> bool {
+    std.os.target_os() < 2 && std.perf.steps() == 0
+}
+
+/// Runs `entry(worker, ctx)` for every `worker` in `0..count` on its own OS thread, one at a time in
+/// the order `config` picks, and returns once all of them have exited.
+///
+/// `guided` replays an earlier report's `choices`, `record` fills them in, and `faults` are handed
+/// out by `det_take_fault` in order. After an early halt every blocking `det_*` call returns `false`
+/// and its worker should return. A trap caught during the run is raised again here.
+pub fn DetRuntime.run_workers(
+    config: DetSchedConfig,
+    guided: Option<Vec<DetChoice>>,
+    record: bool,
+    faults: Vec<DetFault>,
+    count: u64,
+    entry: fn(u64, u64) -> (),
+    ctx: u64,
+) -> DetRunReport requires count >= 1u64 && count <= DET_MAX_WORKERS {
+    let init = DetRunState { core: DetSchedCore.new(config), end: .Unsupported }
+    if !det_runtime_supported() { return det_run_report(init) }
+    // A replay matches its recording only when these precede the first spawn.
+    init.core.set_recording(record)
+    if guided is .Some(choices) { init.core.set_guided(move choices.clone()) }
+    for fault in faults { init.core.queue_fault(fault) }
+    let job = rt_job_parts_fn(|| -> () { entry(rt_load_u64(det_sched_slot(), DET_TLS_TASK_SLOT), ctx) })
+    let report = det_run(move init, count, job)
+    // The workers borrowed the closure's environment from this frame.
+    let _ = std.u64.black_box(job.1)
+    report
+}
+
+priv fn det_run_report(st: DetRunState) -> DetRunReport {
+    DetRunReport {
+        end: st.end,
+        turns: st.core.turns(),
+        digest: st.core.trace_digest(),
+        choices: st.core.recorded_choices(),
+        diverged: st.core.guided_diverged(),
+    }
+}
+
+/// Runs `job` on `count` workers from the calling (root) thread, then joins them and frees the run.
+///
+/// Raising a trap skips every drop still due in this frame. Under an `@export` frame (`tracked`)
+/// a stack-pinned [[CleanupNode]] registers `det_run_cleanup` on `TLS_UNWIND_CLEANUP_HEAD`
+/// before any cell is allocated, so a trap anywhere after that frees the run block, the
+/// `DetRunState` cell and a live state; when untracked the trap path runs `det_run_cleanup`
+/// itself before raising.
+priv fn det_run(move init: DetRunState, count: u64, job: (u64, u64, u64)) -> DetRunReport {
+    if false { scope_unwind(0u64) }
+    let boot = move init
+    // A new core hands out slots in order, so a task's slot is also its worker index.
+    let ids = [0u64; 64]
+    for worker in 0..count {
+        let .Some(id) = boot.core.spawn() else { break }
+        ids[worker] = id.raw()
+    }
+    let bytes = DET_RUN_WORKERS + count * DET_WORKER_BYTES
+    let state_align = std.mem.align_of<DetRunState>()
+    let parts = DetRunParts { state_align }
+    let parts_a = det_run_parts_addr(parts)
+    let cnode = CleanupNode {}
+    let cnode_a = cleanup_node_addr(cnode)
+    let cleanup = rt_job_parts_fn(|| -> () { det_run_cleanup(parts_a) })
+    let cleanup_env: u64 = if cleanup.2 == 0u64 { 0u64 } else { cleanup.1 }
+    let tracked = tls_get(std.sync.TLS_EXPORT_DEPTH) != 0u64
+    if tracked { unwind_cleanup_push(cnode_a, cleanup.0, cleanup_env) }
+    defer {
+        if tracked { unwind_cleanup_pop(cnode_a) }
+        let _ = std.u64.black_box(cleanup.1)
+        let _ = std.u64.black_box(cnode_a)
+        let _ = std.u64.black_box(parts_a)
+    }
+    let alloc_trap = rt_try_run(rt_job_parts_fn(|| -> () { det_alloc_run(bytes, state_align, parts_a) }))
+    let run = rt_load_u64(parts_a, DET_PARTS_RUN)
+    let state_a = rt_load_u64(parts_a, DET_PARTS_STATE)
+    let entry_a = rt_load_u64(parts_a, DET_PARTS_ENTRY)
+    if alloc_trap != 0u8 || run == 0u64 || state_a == 0u64 {
+        if !tracked { det_run_release_cells(parts_a) }
+        det_drop_state(move boot)
+        return det_raise(if alloc_trap != 0u8 { alloc_trap } else { TRAP_ARENA_OUT_OF_MEMORY })
+    }
+    for word in 0..(bytes / 8u64) { rt_store_u64(run, word * 8u64, 0u64) }
+    rt_store_u64(run, DET_RUN_STATE, state_a)
+    rt_store_u64(run, DET_RUN_COUNT, count)
+    rt_store_u64(run, DET_RUN_JOB_CODE, job.0)
+    rt_store_u64(run, DET_RUN_JOB_ENV, job.1)
+    rt_store_u64(run, DET_RUN_JOB_PAY, job.2)
+    for worker in 0..count {
+        let rec = det_worker_at(run, worker)
+        rt_store_u64(rec, DET_WORKER_RUN, run)
+        rt_store_u64(rec, DET_WORKER_TASK, ids[worker])
+    }
+    let DetRunState { core: boot_core, end: boot_end } = move boot
+    det_run_store_state(parts_a, state_a, move boot_core, boot_end)
+
+    // Threads exist only inside `det_run_lifecycle`, so a trap on either side of it strands none.
+    let dispatch = rt_job_parts_fn(|| -> () { det_dispatch_first(run) })
+    det_run_lifecycle(run, count, entry_a, dispatch, parts_a)
+    let _ = std.u64.black_box(dispatch.1)
+    let started = std.rt.atomic_load_at<u64>(run + DET_RUN_STARTED, std.sync.Ordering.Acquire)
+
+    let run_trap = det_first_trap(run)
+    let poisoned = det_poisoned(run)
+    if poisoned || run_trap != 0u8 {
+        let trap = if run_trap != 0u8 { run_trap } else { TRAP_ARENA_OUT_OF_MEMORY }
+        if !tracked { det_run_cleanup(parts_a) }
+        return det_raise(trap)
+    }
+    let (core, end) = det_run_take_state(parts_a, state_a)
+    det_run_release_cells(parts_a)
+    let last = DetRunState { core: move core, end: if started < count { .SpawnFailed } else { end } }
+    det_run_report(last)
+}
+
+/// Stores `core` and `end` into the run's `DetRunState` cell and marks that cell live.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics, so no step check
+/// can trap between publishing the state and marking it live.
+@cold
+pub fn det_run_store_state(parts_a: u64, state_a: u64, move core: DetSchedCore, end: DetRuntimeEnd) {
+    std.rt.cell_store_at<DetRunState>(state_a, DetRunState { core: move core, end })
+    rt_store_u64(parts_a, DET_PARTS_STATE_LIVE, 1u64)
+}
+
+/// Loads the run's `DetRunState` cell, clears its live flag, and returns the state's core and end.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics, so no step check
+/// can trap between loading the state and clearing its live flag.
+@cold
+pub fn det_run_take_state(parts_a: u64, state_a: u64) -> (DetSchedCore, DetRuntimeEnd) {
+    let DetRunState { core, end } = std.rt.cell_load_at<DetRunState>(state_a)
+    rt_store_u64(parts_a, DET_PARTS_STATE_LIVE, 0u64)
+    (core, end)
+}
+
+/// Frees the run block and `DetRunState` cell recorded in `parts_a` and zeroes those words, so a
+/// second call is a no-op. While `ROOT_GUARD_STATE` is `GUARD_STATE_READY` it frees through
+/// `rt_free` so guarded-vault blocks return to the vault; otherwise it frees through the host.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics, externs, and the
+/// guarded-vault `rt_free` fallback, so no step check can trap between clearing and freeing the
+/// two cells when the guarded vault is off.
+@cold
+@overflow(wrap)
+pub fn det_run_release_cells(parts_a: u64) {
+    let state_a = rt_load_u64(parts_a, DET_PARTS_STATE)
+    let run = rt_load_u64(parts_a, DET_PARTS_RUN)
+    let state_align = rt_load_u64(parts_a, DET_PARTS_STATE_ALIGN)
+    rt_store_u64(parts_a, DET_PARTS_STATE, 0u64)
+    rt_store_u64(parts_a, DET_PARTS_RUN, 0u64)
+    let guarded = (state_a != 0u64 || run != 0u64) && std.os.target_os() != 3u8
+        && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_GUARD_STATE, std.sync.Ordering.Acquire) == GUARD_STATE_READY
+    if state_a != 0u64 {
+        let base = if state_align <= CELL_DIRECT_ALIGN { state_a } else { rt_load_u64(state_a - CELL_BASE_WORD, 0u64) }
+        if guarded { rt_free(base) } else { rt_free_host(base) }
+    }
+    if run != 0u64 {
+        let base = if DET_RUN_ALIGN <= CELL_DIRECT_ALIGN { run } else { rt_load_u64(run - CELL_BASE_WORD, 0u64) }
+        if guarded { rt_free(base) } else { rt_free_host(base) }
+    }
+}
+
+/// Frees what a `det_run` still owns after a trap, then clears the parts: drops a live
+/// `DetRunState` unless the run is poisoned, and releases both run cells. Returns early while
+/// `DET_PARTS_THREADS_LIVE` is set so an unisolated `RtMode.HostExport` unwind never frees cells
+/// that live worker threads may still reference. Runs from
+/// `unwind_cleanups` under a suspended step budget or from the untracked trap path.
+priv fn det_run_cleanup(parts_a: u64) {
+    if rt_load_u64(parts_a, DET_PARTS_THREADS_LIVE) != 0u64 { return }
+    let live = rt_load_u64(parts_a, DET_PARTS_STATE_LIVE)
+    let state_a = rt_load_u64(parts_a, DET_PARTS_STATE)
+    let run = rt_load_u64(parts_a, DET_PARTS_RUN)
+    rt_store_u64(parts_a, DET_PARTS_STATE_LIVE, 0u64)
+    if live != 0u64 && state_a != 0u64 && (run == 0u64 || !det_poisoned(run)) {
+        det_drop_state(move std.rt.cell_load_at<DetRunState>(state_a))
+    }
+    det_run_release_cells(parts_a)
+}
+
+/// Frees what `state` owns before its caller raises a trap.
+priv fn det_drop_state(move _state: DetRunState) {}
+
+/// Raises `trap` in the root thread. `rt_trap` never returns; the report only gives the path a value.
+priv fn det_raise(trap: u8) -> DetRunReport {
+    rt_trap(trap, 0u64)
+    DetRunReport { end: .SpawnFailed, turns: 0u64, digest: 0u64, choices: [], diverged: false }
+}
+
+/// Allocates a run's two cells into the `DetRunParts` at `parts_a` and readies the process for its
+/// threads. Each address is stored as soon as it is known, so a trap part way loses none.
+priv fn det_alloc_run(bytes: u64, state_align: u64, parts_a: u64) {
+    // Before any worker can own a slab, as in `spawn_worker_raw_publish`.
+    rt_latch_slow_free()
+    rt_store_u64(parts_a, DET_PARTS_ENTRY, det_entry_addr())
+    rt_store_u64(parts_a, DET_PARTS_RUN, cell_alloc_aligned(bytes, DET_RUN_ALIGN))
+    rt_store_u64(parts_a, DET_PARTS_STATE, cell_alloc_aligned(std.mem.size_of<DetRunState>(), state_align))
+}
+
+priv fn det_entry_addr() -> u64 {
+    if std.os.target_os() >= 2u8 { return 0u64 }
+    if false { let _ = det_worker_entry(0u64) }
+    std.ffi.CFn.raw(provide { DetRuntimeSys } { DetRuntimeSys.entry() })
+}
+
+/// Starts one joinable thread per worker record, runs `dispatch_hook` to hand out the first turn,
+/// waits for the run to halt, and joins every thread it started. `DET_RUN_STARTED` says how many
+/// that was; fewer than `count` means the host refused one, and then no worker runs its job.
+///
+/// When `entry_a` is non-zero it allocates and frees its own `THREAD_ATTR_BYTES` block around
+/// thread creation; no thread starts when `entry_a` is `0`. Raises a fatal trap when the host
+/// refused a join, so that thread may still be running.
+///
+/// When `parts_a` is non-zero, marks `DET_PARTS_THREADS_LIVE` around thread creation through join
+/// so `det_run_cleanup` skips freeing `run` and `state_a` if an unisolated `RtMode.HostExport`
+/// unwind leaves workers running.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics, externs and its listed
+/// siblings, so no step check can trap while a thread or the attribute block is live.
+@cold
+@overflow(wrap)
+pub fn det_run_lifecycle(run: u64, count: u64, entry_a: u64, dispatch_hook: (u64, u64, u64), parts_a: u64) {
+    if std.os.target_os() >= 2u8 { return }
+    if entry_a != 0u64 {
+        let attr_mem = rt_alloc_host(THREAD_ATTR_BYTES)
+        if attr_mem != 0u64 {
+            provide { ThreadAttrSys } {
+                let attr = ThreadPtr.Raw { addr: attr_mem }
+                if ThreadAttrSys.init(attr) == 0i32 {
+                    let sized = ThreadAttrSys.stack(attr, WORKER_STACK_BYTES) == 0i32
+                        && ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) == 0i32
+                    if sized && count > 0u64 && parts_a != 0u64 { rt_store_u64(parts_a, DET_PARTS_THREADS_LIVE, 1u64) }
+                    let worker: u64 = 0u64
+                    while sized && worker < count {
+                        let rec = run + DET_RUN_WORKERS + worker * DET_WORKER_BYTES
+                        if !det_posix_create_and_commit(attr_mem, entry_a, rec, run, worker + 1u64) { break }
+                        worker += 1u64
+                    }
+                    let _ = ThreadAttrSys.destroy(attr)
+                }
+            }
+            rt_free_host(attr_mem)
+        }
+    }
+    let started = std.rt.atomic_load_at<u64>(run + DET_RUN_STARTED, std.sync.Ordering.Acquire)
+    if started == count {
+        let _ = det_locked_run(run, dispatch_hook)
+        while std.rt.atomic_load_at<u32>(run + DET_RUN_DONE, std.sync.Ordering.Acquire) == 0u32 {
+            std.rt.park_u32_raw(run + DET_RUN_DONE, 0u32)
+        }
+    } else {
+        let worker: u64 = 0u64
+        while worker < started {
+            let turn_a = run + DET_RUN_WORKERS + worker * DET_WORKER_BYTES + DET_WORKER_TURN
+            std.rt.atomic_store_at<u32>(turn_a, DET_TURN_HALT, std.sync.Ordering.Release)
+            std.rt.wake_one_u32_raw(turn_a)
+            worker += 1u64
+        }
+    }
+    let all_joined = true
+    let joined: u64 = 0u64
+    while joined < started {
+        let tid = rt_load_u64(run + DET_RUN_WORKERS + joined * DET_WORKER_BYTES, DET_WORKER_TID)
+        let status: i32 = provide { ThreadSys } { ThreadSys.join(ThreadPtr.Raw { addr: tid }, .None) }
+        if status != 0i32 { all_joined = false }
+        joined += 1u64
+    }
+    if !all_joined {
+        // That thread may still use the run and the job in our caller's frame, so nothing is freed
+        // and no trap boundary may unwind past here.
+        let run_trap = std.rt.atomic_load_at<u32>(run + DET_RUN_TRAP, std.sync.Ordering.Acquire)
+        let run_trap_u8 = (run_trap & 0xFFu32).to_u8()
+        let kind = if run_trap_u8 != 0u8 { run_trap_u8 } else { TRAP_ASSERTION_FAILED }
+        rt_trap(kind | TRAP_FLAG_FATAL, 0u64)
+    }
+    if parts_a != 0u64 { rt_store_u64(parts_a, DET_PARTS_THREADS_LIVE, 0u64) }
+}
+
+/// Creates the thread for the worker record at `rec` and commits it: its `pthread_t` to the record,
+/// then `next_started` to `DET_RUN_STARTED`. Returns `false` when the host refused the thread.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics and
+/// `ThreadSys.create`, so no step check can trap between creating a thread and counting it.
+@cold
+@overflow(wrap)
+pub fn det_posix_create_and_commit(attr_a: u64, entry_a: u64, rec: u64, run: u64, next_started: u64) -> bool {
+    if std.os.target_os() >= 2u8 { return false }
+    let tid: u64 = 0u64
+    let attrs = std.Option<ThreadPtr>.Some { value: ThreadPtr.Raw { addr: attr_a } }
+    let created: bool = provide { ThreadSys } {
+        ThreadSys.create(mut tid, attrs, ThreadPtr.Raw { addr: entry_a }, ThreadPtr.Raw { addr: rec }) == 0i32
+    }
+    if created {
+        rt_store_u64(rec, DET_WORKER_TID, tid)
+        std.rt.atomic_store_at<u64>(run + DET_RUN_STARTED, next_started, std.sync.Ordering.Release)
+    }
+    created
+}
+
+@inline
+priv fn det_worker_at(run: u64, worker: u64) -> u64 { run + DET_RUN_WORKERS + worker * DET_WORKER_BYTES }
+
+@inline
+priv fn det_halted(run: u64) -> bool {
+    std.rt.atomic_load_at<u32>(run + DET_RUN_DONE, std.sync.Ordering.Acquire) != 0u32
+}
+
+@inline
+priv fn det_poisoned(run: u64) -> bool {
+    std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire) != 0u32
+}
+
+/// The first trap caught in the run, or `0`.
+@inline
+priv fn det_first_trap(run: u64) -> u8 {
+    std.rt.atomic_load_at<u32>(run + DET_RUN_TRAP, std.sync.Ordering.Acquire).to_u8()
+}
+
+/// Runs `hook`, an `rt_job_parts_fn` packet, with the run's raw lock held, and returns the trap it
+/// caught, or `0`.
+///
+/// A trap in `hook` never leaves the lock held: it is recorded unless an earlier one was, and it
+/// poisons and halts the run. Once a run is poisoned this returns `0` without running `hook`, so a
+/// caller that must know whether `hook` ran has it leave a `DetAnswer`.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics and `JobSys.run`, so no
+/// step check can trap with the lock held. That is why `std.rt.mutex_lock_raw`,
+/// `std.rt.mutex_unlock_raw` and `det_halt` are written out here.
+@cold
+@overflow(wrap)
+pub fn det_locked_run(run: u64, hook: (u64, u64, u64)) -> u8 {
+    let lock_a = run + DET_RUN_LOCK
+    let first = std.rt.atomic_cas_at<u32>(
+        lock_a, DET_LOCK_FREE, DET_LOCK_HELD, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+    )
+    let cur: u32 = first.0
+    let won: bool = first.1
+    let spins: u32 = 0u32
+    while cur == DET_LOCK_HELD && spins < DET_LOCK_SPINS {
+        cur = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+        spins += 1u32
+    }
+    // After parking once, claim the lock as contended: another thread may still be parked on it.
+    let claim: u32 = DET_LOCK_HELD
+    while !won {
+        if cur == DET_LOCK_FREE {
+            let retry = std.rt.atomic_cas_at<u32>(
+                lock_a, DET_LOCK_FREE, claim, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed,
+            )
+            cur = retry.0
+            won = retry.1
+        } else if cur == DET_LOCK_HELD && !std.rt.atomic_cas_at<u32>(
+            lock_a, DET_LOCK_HELD, DET_LOCK_CONTENDED, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        ).1 {
+            cur = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+        } else {
+            claim = DET_LOCK_CONTENDED
+            std.rt.park_u32_raw(lock_a, DET_LOCK_CONTENDED)
+            cur = std.rt.atomic_load_at<u32>(lock_a, std.sync.Ordering.Relaxed)
+        }
+    }
+
+    let trap: u32 = 0u32
+    if std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire) == 0u32 {
+        let tls: u64 = rt_tls_addr<RtTls>()
+        let prev_trap = rt_load_u64(tls, TLS_JOB_TRAP_CODE)
+        let prev_box = rt_load_u64(tls, TLS_PENDING_BOX)
+        let prev_drop = rt_load_u64(tls, TLS_PENDING_DROP)
+        rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64)
+        rt_store_u64(tls, TLS_PENDING_BOX, 0u64)
+        rt_store_u64(tls, TLS_PENDING_DROP, 0u64)
+        let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 }
+        provide { JobSys } { JobSys.run(hook.0, at) }
+        let _ = std.u64.black_box(hook.1)
+        let raw_trap = rt_load_u64(tls, TLS_JOB_TRAP_CODE)
+        rt_store_u64(tls, TLS_JOB_TRAP_CODE, prev_trap)
+        rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
+        rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
+        trap = (raw_trap & 0x7Fu64).to_u32()
+    }
+    if trap != 0u32 {
+        std.rt.atomic_store_at<u32>(run + DET_RUN_POISON, 1u32, std.sync.Ordering.Release)
+        let _ = std.rt.atomic_cas_at<u32>(
+            run + DET_RUN_TRAP, 0u32, trap, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        let count = rt_load_u64(run, DET_RUN_COUNT)
+        let worker: u64 = 0u64
+        while worker < count {
+            let turn_a = run + DET_RUN_WORKERS + worker * DET_WORKER_BYTES + DET_WORKER_TURN
+            std.rt.atomic_store_at<u32>(turn_a, DET_TURN_HALT, std.sync.Ordering.Release)
+            std.rt.wake_one_u32_raw(turn_a)
+            worker += 1u64
+        }
+        std.rt.atomic_store_at<u32>(run + DET_RUN_DONE, 1u32, std.sync.Ordering.Release)
+        std.rt.wake_one_u32_raw(run + DET_RUN_DONE)
+    }
+    if std.rt.atomic_swap_at<u32>(lock_a, DET_LOCK_FREE, std.sync.Ordering.Release) == DET_LOCK_CONTENDED {
+        std.rt.wake_one_u32_raw(lock_a)
+    }
+    trap.to_u8()
+}
+
+/// Runs `body` on the run's state and returns its answer. Call only from a `det_locked_run` hook: a
+/// trap in `body` loses the state, which is why it poisons the run.
+priv fn det_with_state(run: u64, body: |mut DetRunState| -> Option<u64>) -> Option<u64> {
+    let state_a = rt_load_u64(run, DET_RUN_STATE)
+    let st: DetRunState = std.rt.cell_load_at<DetRunState>(state_a)
+    defer std.rt.cell_store_at<DetRunState>(state_a, move st)
+    body(mut st)
+}
+
+/// Stores `answer` in the `DetAnswer` at `out_a`, or leaves it alone for `.None`.
+priv fn det_put_answer(out_a: u64, answer: Option<u64>) {
+    if answer is .Some(value) {
+        rt_store_u64(out_a, DET_ANSWER_VALUE, value)
+        rt_store_u64(out_a, DET_ANSWER_HAS, 1u64)
+    }
+}
+
+/// Publishes `turn` to the worker at `rec`, waking it unless the word tells it to wait.
+priv fn det_set_turn(rec: u64, turn: u32) {
+    std.rt.atomic_store_at<u32>(rec + DET_WORKER_TURN, turn, std.sync.Ordering.Release)
+    if turn != DET_TURN_PARKED { std.rt.wake_one_u32_raw(rec + DET_WORKER_TURN) }
+}
+
+/// Tells every worker to unwind and the root thread to start joining. Call with the lock held.
+priv fn det_halt(run: u64) {
+    for worker in 0..rt_load_u64(run, DET_RUN_COUNT) { det_set_turn(det_worker_at(run, worker), DET_TURN_HALT) }
+    std.rt.atomic_store_at<u32>(run + DET_RUN_DONE, 1u32, std.sync.Ordering.Release)
+    std.rt.wake_one_u32_raw(run + DET_RUN_DONE)
+}
+
+/// Takes one scheduling decision and moves the token, with the lock held: `.Some(1)` when the caller
+/// keeps the token, `.Some(0)` when the run halted, and `.None` when it is another worker's turn.
+priv fn det_pass_token(mut st: DetRunState, run: u64) -> Option<u64> {
+    let (step, handoff) = st.core.step_handoff()
+    match handoff {
+        .Continue => .Some(1u64),
+        .Switch { from, to } => {
+            det_set_turn(det_worker_at(run, from.slot_index()), DET_TURN_PARKED)
+            det_set_turn(det_worker_at(run, to.slot_index()), DET_TURN_RUN)
+            .None
+        },
+        .Dispatch { to } => {
+            det_set_turn(det_worker_at(run, to.slot_index()), DET_TURN_RUN)
+            .None
+        },
+        .Halt => {
+            st.end = match step {
+                .Deadlock(_) => DetRuntimeEnd.Deadlock,
+                .Livelock { .. } => DetRuntimeEnd.Livelock,
+                .AllDone | .Run(_) => DetRuntimeEnd.AllDone,
+            }
+            det_halt(run)
+            .Some(0u64)
+        },
+    }
+}
+
+/// `det_locked_run` hook that gives some worker the run's first turn.
+priv fn det_dispatch_first(run: u64) {
+    let _ = det_with_state(run, |mut st: DetRunState| -> Option<u64> { det_pass_token(mut st, run) })
+}
+
+/// `det_locked_run` hook that tells the core worker `task_raw` has taken its turn, answering `1`.
+priv fn det_ack_wake_into(run: u64, task_raw: u64, out_a: u64) {
+    let id = DetTaskId.from_raw(task_raw)
+    let answer = det_with_state(run, |mut st: DetRunState| -> Option<u64> {
+        let _ = st.core.ack_wake(id)
+        .Some(1u64)
+    })
+    det_put_answer(out_a, answer)
+}
+
+/// `det_locked_run` hook that retires worker `task_raw` and passes its token on. A worker that ended
+/// in `trap` halts the run instead, and one unwinding from a run that already halted has no token to
+/// pass.
+priv fn det_finish_into(run: u64, task_raw: u64, trap: u32) {
+    if trap != 0u32 {
+        det_halt(run)
+        return ()
+    }
+    if det_halted(run) { return () }
+    let id = DetTaskId.from_raw(task_raw)
+    let _ = det_with_state(run, |mut st: DetRunState| -> Option<u64> {
+        let _ = st.core.finish(id)
+        // The core no longer knows this worker, so `det_pass_token` cannot clear its turn.
+        det_set_turn(det_worker_at(run, id.slot_index()), DET_TURN_PARKED)
+        det_pass_token(mut st, run)
+    })
+}
+
+/// `det_locked_run` hook that applies `op` for worker `task_raw`. No answer means the token moved on
+/// and the caller must wait for its next turn.
+priv fn det_apply_into(run: u64, task_raw: u64, op: u64, a0: u64, a1: u64, a2: u64, out_a: u64) {
+    let id = DetTaskId.from_raw(task_raw)
+    let answer = det_with_state(run, |mut st: DetRunState| -> Option<u64> {
+        det_apply(mut st, run, id, op, a0, a1, a2)
+    })
+    det_put_answer(out_a, answer)
+}
+
+/// Gives this thread its signal stack and arena, then fills in the `DetTlsSlot` at `slot_a` for
+/// worker `task_raw`. Its `hook_fp` stays `0` when the host refused the arena.
+priv fn det_worker_boot_into(task_raw: u64, slot_a: u64) {
+    // A program with no arena rightly keeps a zero base, which `worker_try_enter_cap` accepts.
+    if rt_state_get(STATE_ARENA_BASE) == 0u64 && !worker_try_enter_cap(rt_state_get(STATE_ARENA_CAP)) { return () }
+    let id = DetTaskId.from_raw(task_raw)
+    rt_store_u64(slot_a, DET_TLS_TASK_SLOT, id.slot_index())
+    rt_store_u64(slot_a, DET_TLS_TASK_GEN, id.gen.to_u64())
+    rt_store_u64(slot_a, DET_TLS_HOOK_FP, det_hook_addr())
+}
+
+/// Runs the worker whose record is at `rec`: waits for its first turn, runs the entry job with a
+/// `DetTlsSlot` installed, passes the token on, and gives back what the thread holds. A trap caught
+/// on the way is recorded for the root thread to raise, unless an earlier one is.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics,
+/// [[rt_job_run_uncounted]], and `det_locked_run`, so no step check can trap while it holds the
+/// token or skip the teardown.
+@cold
+@overflow(wrap)
+pub fn det_worker_run(rec: u64) {
+    let run = rt_load_u64(rec, DET_WORKER_RUN)
+    let task_raw = rt_load_u64(rec, DET_WORKER_TASK)
+    let turn_a = rec + DET_WORKER_TURN
+    let tls: u64 = rt_tls_addr<RtTls>()
+
+    let turn = std.rt.atomic_load_at<u32>(turn_a, std.sync.Ordering.Acquire)
+    while turn == DET_TURN_PARKED {
+        std.rt.park_u32_raw(turn_a, DET_TURN_PARKED)
+        turn = std.rt.atomic_load_at<u32>(turn_a, std.sync.Ordering.Acquire)
+    }
+    let acked = false
+    if turn == DET_TURN_RUN {
+        let out = DetAnswer {}
+        let out_a = det_answer_addr(out)
+        let ack = rt_job_parts_fn(|| -> () { det_ack_wake_into(run, task_raw, out_a) })
+        let ack_trap = det_locked_run(run, ack)
+        let _ = std.u64.black_box(ack.1)
+        acked = ack_trap == 0u8 && rt_load_u64(out_a, DET_ANSWER_HAS) != 0u64
+        let _ = std.u64.black_box(out_a)
+    }
+
+    if acked {
+        let slot = DetTlsSlot { rt_ptr: run, turn_addr: turn_a }
+        let slot_a = det_tls_slot_addr(slot)
+        let boot = rt_job_parts_fn(|| -> () { det_worker_boot_into(task_raw, slot_a) })
+        let boot_at: u64 = if boot.2 == 0u64 { 0u64 } else { boot.1 }
+        let trap = rt_job_run_uncounted(boot.0, boot_at)
+        let _ = std.u64.black_box(boot.1)
+        if trap == 0u32 && rt_load_u64(slot_a, DET_TLS_HOOK_FP) == 0u64 { trap = TRAP_ARENA_OUT_OF_MEMORY.to_u32() }
+
+        if trap == 0u32 {
+            let job_env = rt_load_u64(run, DET_RUN_JOB_ENV)
+            let job_at: u64 = if rt_load_u64(run, DET_RUN_JOB_PAY) == 0u64 { 0u64 } else { job_env }
+            rt_store_u64(tls, TLS_DET_SCHED, slot_a)
+            trap = rt_job_run_uncounted(rt_load_u64(run, DET_RUN_JOB_CODE), job_at)
+            rt_store_u64(tls, TLS_DET_SCHED, 0u64)
+        }
+        let _ = std.u64.black_box(slot_a)
+
+        let ended = trap
+        if ended != 0u32 {
+            let _ = std.rt.atomic_cas_at<u32>(
+                run + DET_RUN_TRAP, 0u32, ended, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            )
+        }
+        let finish = rt_job_parts_fn(|| -> () { det_finish_into(run, task_raw, ended) })
+        let _ = det_locked_run(run, finish)
+        let _ = std.u64.black_box(finish.1)
+    }
+
+    let step: u64 = 0u64
+    while step < WORKER_RELEASE_STEPS {
+        let current = step
+        let leave = rt_job_parts_fn({ => worker_release_step(current) })
+        let leave_at: u64 = if leave.2 == 0u64 { 0u64 } else { leave.1 }
+        let trap = rt_job_run_uncounted(leave.0, leave_at)
+        let _ = std.u64.black_box(leave.1)
+        if trap != 0u32 {
+            let _ = std.rt.atomic_cas_at<u32>(
+                run + DET_RUN_TRAP, 0u32, trap, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+            )
+        }
+        step += 1u64
+    }
+}
+
+/// Thread body of the worker whose record is at `rec`.
+@c_fn("blood_rt_det_entry")
+pub fn det_worker_entry(rec: u64) -> u64 {
+    if rec == 0u64 { return 0u64 }
+    det_worker_run(rec)
+    0u64
+}
+
+priv fn det_hook_addr() -> u64 {
+    if std.os.target_os() >= 2u8 { return 0u64 }
+    if false { let _ = det_runtime_hook(0u64, 0u64, 0u64, 0u64, 0u64) }
+    std.ffi.CFn.raw(provide { DetRuntimeSys } { DetRuntimeSys.hook() })
+}
+
+/// Applies `op` for the calling worker and returns its answer once that worker holds the token
+/// again, or `0` once the run halted. `TLS_DET_SCHED` is clear meanwhile and restored on return.
+///
+/// Listed in `compiler.unit_name_is_step_uncounted`: it calls only intrinsics and `det_locked_run`,
+/// so no step check can trap with `TLS_DET_SCHED` clear or between giving up the token and waiting
+/// for it.
+@cold
+@overflow(wrap)
+pub fn det_hook_run(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    if std.os.target_os() == 3u8 || run == 0u64 { return 0u64 }
+    let tls: u64 = rt_tls_addr<RtTls>()
+    let slot_a = rt_load_u64(tls, TLS_DET_SCHED)
+    if slot_a == 0u64 { return 0u64 }
+    rt_store_u64(tls, TLS_DET_SCHED, 0u64)
+    // `DetTaskId.raw` written out, since a call to it would be counted.
+    let task_raw = (rt_load_u64(slot_a, DET_TLS_TASK_GEN) << 32u64) | rt_load_u64(slot_a, DET_TLS_TASK_SLOT)
+    let turn_a = rt_load_u64(slot_a, DET_TLS_TURN_ADDR)
+    let out = DetAnswer {}
+    let out_a = det_answer_addr(out)
+
+    let apply = rt_job_parts_fn(|| -> () { det_apply_into(run, task_raw, op, a0, a1, a2, out_a) })
+    let trap = det_locked_run(run, apply)
+    let _ = std.u64.black_box(apply.1)
+    let live = trap == 0u8 && std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire) == 0u32
+    if live && rt_load_u64(out_a, DET_ANSWER_HAS) == 0u64 {
+        // The token moved on. The answer stays `0` unless this worker gets another turn.
+        let turn = std.rt.atomic_load_at<u32>(turn_a, std.sync.Ordering.Acquire)
+        while turn == DET_TURN_PARKED {
+            std.rt.park_u32_raw(turn_a, DET_TURN_PARKED)
+            turn = std.rt.atomic_load_at<u32>(turn_a, std.sync.Ordering.Acquire)
+        }
+        if turn == DET_TURN_RUN {
+            let ack = rt_job_parts_fn(|| -> () { det_ack_wake_into(run, task_raw, out_a) })
+            trap = det_locked_run(run, ack)
+            let _ = std.u64.black_box(ack.1)
+        }
+    }
+    let poison = std.rt.atomic_load_at<u32>(run + DET_RUN_POISON, std.sync.Ordering.Acquire)
+    let answer: u64 = if trap == 0u8 && poison == 0u32 { rt_load_u64(out_a, DET_ANSWER_VALUE) } else { 0u64 }
+    let _ = std.u64.black_box(out_a)
+    rt_store_u64(tls, TLS_DET_SCHED, slot_a)
+    answer
+}
+
+/// Target of `det_sched_dispatch`: `det_hook_run` for the calling worker.
+@c_fn("blood_rt_det_hook")
+pub fn det_runtime_hook(op: u64, run: u64, a0: u64, a1: u64, a2: u64) -> u64 { det_hook_run(op, run, a0, a1, a2) }
+
+/// Applies `op` for worker `id` with the lock held. `.Some` answers the caller at once; `.None`
+/// means the token moved on and the caller must wait for its next turn.
+priv fn det_apply(mut st: DetRunState, run: u64, id: DetTaskId, op: u64, a0: u64, a1: u64, a2: u64) -> Option<u64> {
+    if op == DET_OP_NOW { return .Some(st.core.now_ns()) }
+    if det_halted(run) { return .Some(0u64) }
+    if op == DET_OP_TAKE_FAULT { return .Some(det_fault_code(st.core.take_fault())) }
+    if op == DET_OP_WAKE_ONE || op == DET_OP_WAKE_ALL {
+        // An address nobody has parked on has no key, and so no waiters.
+        if st.core.lookup_addr(a0) is .Some(key) {
+            if op == DET_OP_WAKE_ONE { let _ = st.core.wake_one(key) } else { let _ = st.core.wake_all(key) }
+        }
+        return .Some(1u64)
+    }
+    if op == DET_OP_PARK || op == DET_OP_PARK_TIMEOUT {
+        // Only the token holder runs, so no wake can slip in between this check and the park.
+        if std.rt.atomic_load_at<u32>(a0, std.sync.Ordering.Acquire).to_u64() != a1 { return .Some(1u64) }
+        let key = st.core.register_addr(a0)
+        if op == DET_OP_PARK { let _ = st.core.park(id, key, .None) } else { let _ = st.core.park_for(id, key, a2) }
+    } else if op == DET_OP_SLEEP {
+        let _ = st.core.sleep_for(id, a0)
+    } else if op == DET_OP_YIELD {
+        let _ = st.core.yield_now(id)
+    } else {
+        return .Some(0u64)
+    }
+    det_pass_token(mut st, run)
+}
+
+/// Shared wire ordering for `DET_OP_TAKE_FAULT`: `0` encodes `Option.None`, and `i + 1` encodes `DET_FAULTS[i]`.
+priv const DET_FAULTS: [DetFault; 5] = [
+    DetFault.SpawnEagain,
+    DetFault.RescueDead,
+    DetFault.IoSlotFlip,
+    DetFault.ExportTrap,
+    DetFault.U32Wrap,
+]
+
+/// `DET_OP_TAKE_FAULT`'s answer for `fault`, which `det_fault_from_code` decodes.
+priv fn det_fault_code(fault: Option<DetFault>) -> u64 {
+    let kind = match fault {
+        .None => return 0u64,
+        .Some(kind) => kind,
+    }
+    match kind {
+        .SpawnEagain | .RescueDead | .IoSlotFlip | .ExportTrap | .U32Wrap => (),
+    }
+    for i in 0u64..DET_FAULTS.len() {
+        if DET_FAULTS[i] == kind { return i + 1u64 }
+    }
+    0u64
+}
+
+/// Decodes a `DET_OP_TAKE_FAULT` wire code produced by `det_fault_code`.
+priv fn det_fault_from_code(code: u64) -> Option<DetFault> {
+    if code == 0u64 || code > DET_FAULTS.len() { return .None }
+    .Some(DET_FAULTS[code - 1u64])
+}
+
+/// Lets the scheduler pick who runs next. Returns `false` once the run halted or outside a run.
+pub fn det_yield() -> bool { det_sched_dispatch(DET_OP_YIELD, det_sched_slot(), 0u64, 0u64, 0u64) != 0u64 }
+
+/// Parks until a wake on `addr`, or returns at once when the `u32` there is not `expected`. Wakes
+/// can be spurious, so re-check the word. Returns `false` once the run halted or outside a run.
+pub fn det_park(addr: u64, expected: u32) -> bool {
+    det_sched_dispatch(DET_OP_PARK, det_sched_slot(), addr, expected.to_u64(), 0u64) != 0u64
+}
+
+/// `det_park` that also resumes once `timeout_ns` of virtual time has passed.
+pub fn det_park_timeout(addr: u64, expected: u32, timeout_ns: u64) -> bool {
+    det_sched_dispatch(DET_OP_PARK_TIMEOUT, det_sched_slot(), addr, expected.to_u64(), timeout_ns) != 0u64
+}
+
+/// Makes one worker parked on `addr` runnable, chosen by the scheduler. The caller keeps running.
+pub fn det_wake_one(addr: u64) { let _ = det_sched_dispatch(DET_OP_WAKE_ONE, det_sched_slot(), addr, 0u64, 0u64) }
+
+/// Makes every worker parked on `addr` runnable. The caller keeps running.
+pub fn det_wake_all(addr: u64) { let _ = det_sched_dispatch(DET_OP_WAKE_ALL, det_sched_slot(), addr, 0u64, 0u64) }
+
+/// Sleeps for `ns` of virtual time, which passes only while no worker can run. Returns `false` once
+/// the run halted or outside a run.
+pub fn det_sleep_ns(ns: u64) -> bool { det_sched_dispatch(DET_OP_SLEEP, det_sched_slot(), ns, 0u64, 0u64) != 0u64 }
+
+/// The run's virtual clock in nanoseconds, or `0` outside a run.
+pub fn det_now_ns() -> u64 { det_sched_dispatch(DET_OP_NOW, det_sched_slot(), 0u64, 0u64, 0u64) }
+
+/// Takes the fault due at this point (`DetSchedCore.take_fault`), or `.None` outside a run.
+pub fn det_take_fault() -> Option<DetFault> {
+    det_fault_from_code(det_sched_dispatch(DET_OP_TAKE_FAULT, det_sched_slot(), 0u64, 0u64, 0u64))
+}

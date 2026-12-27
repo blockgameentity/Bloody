@@ -1,0 +1,184 @@
+/// XZ stream checksums, error/check types, decode limits, and variable-length integers.
+namespace xz
+
+/// Default hard cap on decoded bytes (64 MiB), matching `std.compress` and `pkg/brotli`.
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864u64
+
+/// Default hard cap on an XZ LZMA2 dictionary size (64 MiB; `xz -9` uses 64 MiB, default 8 MiB).
+pub const DEFAULT_MAX_DICT: u64 = 67_108_864u64
+
+/// Default hard cap on the number of blocks in one call.
+pub const DEFAULT_MAX_BLOCKS: u64 = 65_536u64
+
+/// XZ integrity check type selected by the stream flags.
+@derive(Eq, Show, Copy)
+pub enum Check {
+    None,
+    Crc32,
+    Crc64,
+    Sha256,
+}
+
+pub fn Check.size(check: Check) -> u64 {
+    match check {
+        Check.None => 0u64,
+        Check.Crc32 => 4u64,
+        Check.Crc64 => 8u64,
+        Check.Sha256 => 32u64,
+    }
+}
+
+pub fn Check.id(check: Check) -> u8 {
+    match check {
+        Check.None => 0u8,
+        Check.Crc32 => 1u8,
+        Check.Crc64 => 4u8,
+        Check.Sha256 => 10u8,
+    }
+}
+
+/// Why an XZ stream was refused.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated,
+    BadMagic,
+    BadFooterMagic,
+    UnsupportedCheck,
+    UnsupportedFilter,
+    HeaderChecksumMismatch,
+    BlockHeaderChecksumMismatch,
+    IndexChecksumMismatch,
+    FooterChecksumMismatch,
+    Malformed,
+    Corrupt,
+    DictionaryTooLarge,
+    OutputTooLarge,
+    TooManyBlocks,
+    SizeMismatch,
+    IndexMismatch,
+    FooterMismatch,
+    ChecksumMismatch,
+    TrailingData,
+}
+
+/// CRC-64/XZ (reflected polynomial 0xC96C5795D7870F42, init/xorout all ones), slicing-by-8.
+/// Tables `n * 256 + i` advance byte `i` through `n + 1` zero bytes; `n = 0` is the plain table.
+priv const CRC64_TABLES: [u64; 2048] = build_crc64_tables()
+
+@overflow(wrap)
+priv fn build_crc64_tables() -> [u64; 2048] {
+    let out: [u64; 2048] = [0u64; 2048]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u64 = i
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 1u64) != 0u64 {
+                c = (c >> 1u64) ^ 0xc96c_5795_d787_0f42u64
+            } else {
+                c = c >> 1u64
+            }
+            k += 1u64
+        }
+        out[i] = c
+        i += 1u64
+    }
+    let n: u64 = 1u64
+    while n < 8u64 {
+        let j: u64 = 0u64
+        while j < 256u64 {
+            let v: u64 = out[(n - 1u64) * 256u64 + j]
+            out[n * 256u64 + j] = (v >> 8u64) ^ out[v & 0xffu64]
+            j += 1u64
+        }
+        n += 1u64
+    }
+    out
+}
+
+/// Continues a finalized CRC-64/XZ over `data` from `crc` (`crc64(d) == crc64_from(0u64, d)`).
+@overflow(wrap)
+pub fn crc64_from(crc: u64, data: [u8]) -> u64 {
+    let c: u64 = crc ^ std.u64.MAX
+    let n: u64 = data.len
+    let at: u64 = 0u64
+    while n - at >= 8u64 {
+        let x: u64 = c ^ std.bytes.load_u64_le(data, at)
+        c = CRC64_TABLES[7u64 * 256u64 + (x & 0xffu64)]
+            ^ CRC64_TABLES[6u64 * 256u64 + ((x >> 8u64) & 0xffu64)]
+            ^ CRC64_TABLES[5u64 * 256u64 + ((x >> 16u64) & 0xffu64)]
+            ^ CRC64_TABLES[4u64 * 256u64 + ((x >> 24u64) & 0xffu64)]
+            ^ CRC64_TABLES[3u64 * 256u64 + ((x >> 32u64) & 0xffu64)]
+            ^ CRC64_TABLES[2u64 * 256u64 + ((x >> 40u64) & 0xffu64)]
+            ^ CRC64_TABLES[1u64 * 256u64 + ((x >> 48u64) & 0xffu64)]
+            ^ CRC64_TABLES[x >> 56u64]
+        at += 8u64
+    }
+    while at < n {
+        let idx: u64 = (c ^ data[at].to_u64()) & 0xffu64
+        c = (c >> 8u64) ^ CRC64_TABLES[idx]
+        at += 1u64
+    }
+    c ^ std.u64.MAX
+}
+
+/// CRC-64/XZ of `data`.
+pub fn crc64(data: [u8]) -> u64 {
+    crc64_from(0u64, data)
+}
+
+pub fn crc32(data: [u8]) -> u32 {
+    std.hash.crc32_from(0u32, data)
+}
+
+/// Reads an unsigned base-128 VLI (9 bytes max, canonical) from `input[at..limit]`, advancing `at`.
+/// Consumption past `limit` is Truncated only when `limit` is the end of `input`; otherwise Malformed.
+priv fn read_vli(input: [u8], mut at: u64, limit: u64) -> u64 fails { Error } {
+    let lim: u64 = if limit > input.len { input.len } else { limit }
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let count: u64 = 0u64
+    while true {
+        if at >= lim {
+            if lim == input.len { fail Error.Truncated } else { fail Error.Malformed }
+        }
+        let b: u8 = input[at]
+        at += 1u64
+        count += 1u64
+        if count == 9u64 && (b & 0x80u8) != 0u8 { fail Error.Malformed }
+        value |= (b & 0x7fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 {
+            if count > 1u64 && b == 0u8 { fail Error.Malformed }
+            return value
+        }
+        if count >= 9u64 { fail Error.Malformed }
+        shift += 7u64
+    }
+    0u64
+}
+
+priv fn write_vli(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 128u64 {
+        out.push((v & 0x7fu64).to_u8() | 0x80u8)
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+/// Whether `stored` matches the check of `data` for `check`; `stored` has `Check.size(check)` bytes.
+priv fn check_matches(check: Check, data: [u8], stored: [u8]) -> bool {
+    match check {
+        Check.None => true,
+        Check.Crc32 => stored.len == 4u64 && std.bytes.load_u32_le(stored, 0u64) == crc32(data),
+        Check.Crc64 => stored.len == 8u64 && std.bytes.load_u64_le(stored, 0u64) == crc64(data),
+        Check.Sha256 => {
+            let digest: [u8; 32] = std.crypto.sha256(data)
+            if stored.len < 32u64 { return false }
+            for i: u64 in 0u64..32u64 {
+                if stored[i] != digest[i] { return false }
+            }
+            true
+        }
+    }
+}

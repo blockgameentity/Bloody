@@ -1,0 +1,1480 @@
+/// Fast-unary HTTP/2 connection state and worker loop for `reactor_server.blood`.
+namespace grpc;
+
+// ---------------------------------------------------------------------------
+// Unary reactor connection state
+// ---------------------------------------------------------------------------
+
+priv struct UnaryReq {
+    stream: u32
+    path: str = ""
+    /// True when the path lives in `UnarySlot.last_path`; `path` is then empty.
+    path_cached: bool = false
+    encoding: Compression
+    deframer: Deframer
+    deadline: Option<u64>
+    request_open: bool
+    payload: Vec<u8>
+    messages: u64
+}
+
+priv struct UnarySlot<H: FastUnaryHandler> {
+    gen: u64
+    fd: i32
+    input: std.bytes.Bytes
+    in_at: u64
+    output: std.bytes.Bytes
+    out_at: u64
+    want_write: bool
+    read_paused: bool = false
+    closing: bool = false
+    close_deadline: u64 = 0
+    stall_deadline: u64 = 0
+    conn: http.H2Conn
+    calls: Vec<UnaryReq>
+    active_deadlines: u64
+    /// Most recent dynamic-table :path cached on this connection; `last_path_refs` counts
+    /// in-flight calls borrowing it so a mixed-path connection never overwrites a live path.
+    last_path: str = ""
+    last_path_gen: u64 = 0
+    last_path_refs: u64 = 0
+    /// Secondary 3-slot cached dynamic-table `:path` ring (4 total with `last_path`), reused when
+    /// `last_path_refs == 0` so multi-method unary connections avoid cloning on every RPC.
+    alt_path_1: str = ""
+    alt_path_gen_1: u64 = 0
+    alt_path_2: str = ""
+    alt_path_gen_2: u64 = 0
+    alt_path_3: str = ""
+    alt_path_gen_3: u64 = 0
+    alt_path_next: u8 = 0
+    /// Reusable Deframer body buffer (capped at 128 KiB) to avoid per-RPC large allocations.
+    scratch_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Minimum deadline added since the worker last drained this slot's deadline delta.
+    min_added_deadline: u64 = std.u64.MAX
+    handler: H
+    limits: EnvelopeLimits
+}
+
+priv fn unary_slot_new<H: FastUnaryHandler>(gen: u64, fd: i32, move handler: H) -> UnarySlot<H> {
+    let output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let conn: http.H2Conn = http.H2Conn.open(.Server, http.H2Config.streaming(), mut output)
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    UnarySlot {
+        gen, fd, input, in_at: 0, output, out_at: 0, want_write: false,
+        conn, calls: [], active_deadlines: 0, handler, limits: EnvelopeLimits.default(),
+    }
+}
+
+priv fn unary_invoke<H: FastUnaryHandler>(
+    mut handler: H,
+    path_cached: bool,
+    path: str,
+    last_path: str,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> Option<Status> {
+    if path_cached {
+        handler.handle_unary_into(last_path, payload, mut out)
+    } else {
+        handler.handle_unary_into(path, payload, mut out)
+    }
+}
+
+priv fn UnarySlot.flush<H: FastUnaryHandler>(mut s: UnarySlot<H>) -> RcFlush needs { std.sys.Net } {
+    flush_slot_output(s.fd, mut s.output, mut s.out_at)
+}
+
+@inline
+priv fn UnarySlot.take_call<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32) -> Option<UnaryReq> {
+    for i in 0..s.calls.len() {
+        if s.calls[i].stream == stream {
+            return s.take_call_at(i)
+        }
+    }
+    Option.None
+}
+
+@inline
+priv fn UnarySlot.take_call_at<H: FastUnaryHandler>(mut s: UnarySlot<H>, index: u64) -> Option<UnaryReq> {
+    try {
+        let call: UnaryReq = s.calls.swap_remove(index)?
+        if call.deadline is .Some {
+            if s.active_deadlines > 0 { s.active_deadlines -= 1 }
+        }
+        if call.path_cached {
+            if s.last_path_refs > 0 { s.last_path_refs -= 1 }
+        }
+        Option.Some { value: move call }
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+priv fn UnarySlot.put_call<H: FastUnaryHandler>(mut s: UnarySlot<H>, move req: UnaryReq) {
+    match req.deadline {
+        .Some(d) => {
+            s.active_deadlines += 1
+            if d < s.min_added_deadline { s.min_added_deadline = d }
+        },
+        .None => (),
+    }
+    if req.path_cached { s.last_path_refs += 1 }
+    s.calls.push(move req)
+}
+
+@cold
+priv fn unary_send_error<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    status: Status,
+    request_open: bool,
+) {
+    let fallback: Status = Status.from_code(status.code)
+    let fields: Vec<http.H2Field> = trailers_only_headers(status, Metadata.new())
+    let sent: bool = try { s.conn.send_headers(stream, move fields, true, mut s.output)?; true } catch { http.H2Error { .. } => false }
+    if !sent {
+        let minimal: Vec<http.H2Field> = trailers_only_headers(fallback, Metadata.new())
+        let sent2: bool = try { s.conn.send_headers(stream, move minimal, true, mut s.output)?; true } catch { http.H2Error { .. } => false }
+        if !sent2 {
+            s.conn.reset(stream, http.H2Code.Internal, mut s.output)
+            return
+        }
+    }
+    if request_open {
+        s.conn.reset(stream, http.H2Code.NoError, mut s.output)
+    }
+}
+
+@cold
+priv fn unary_send_final<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    status: Status,
+    move metadata: Metadata,
+    had_headers: bool,
+) {
+    let fallback: Status = Status.from_code(status.code)
+    if had_headers {
+        let fields: Vec<http.H2Field> = response_trailers(status, move metadata)
+        let sent: bool = try { s.conn.send_trailers(stream, move fields, mut s.output)?; true } catch { http.H2Error { .. } => false }
+        if !sent {
+            let minimal: Vec<http.H2Field> = response_trailers(fallback, Metadata.new())
+            let sent2: bool = try { s.conn.send_trailers(stream, move minimal, mut s.output)?; true } catch { http.H2Error { .. } => false }
+            if !sent2 { s.conn.reset(stream, http.H2Code.Internal, mut s.output) }
+        }
+    } else {
+        let fields: Vec<http.H2Field> = trailers_only_headers(status, move metadata)
+        let sent: bool = try { s.conn.send_headers(stream, move fields, true, mut s.output)?; true } catch { http.H2Error { .. } => false }
+        if !sent {
+            let minimal: Vec<http.H2Field> = trailers_only_headers(fallback, Metadata.new())
+            let sent2: bool = try { s.conn.send_headers(stream, move minimal, true, mut s.output)?; true } catch { http.H2Error { .. } => false }
+            if !sent2 { s.conn.reset(stream, http.H2Code.Internal, mut s.output) }
+        }
+    }
+}
+
+priv fn unary_try_send_direct<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, payload: [u8]) -> bool {
+    try { s.conn.send_grpc_ok(stream, payload, mut s.output)? } catch { http.H2Error { .. } => false }
+}
+
+priv fn unary_send_ok_headers<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32) -> bool {
+    let head: Vec<http.H2Field> = response_headers(.Identity, Metadata.new())
+    let sent: bool = try { s.conn.send_headers(stream, move head, false, mut s.output)?; true } catch { http.H2Error { .. } => false }
+    if !sent { unary_send_error(mut s, stream, Status.internal("response headers could not be sent"), false) }
+    sent
+}
+
+priv fn unary_send_ok_body<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, bytes: [u8]) {
+    let send_error: Option<http.H2Error> = try {
+        s.conn.send_data(stream, bytes, false, mut s.output)?
+        Option.None
+    } catch { err => Option.Some { value: err } }
+    if send_error is .Some { value: err } {
+        unary_send_final(mut s, stream, server_h2_status(err), Metadata.new(), true)
+        return
+    }
+    let trailers: Vec<http.H2Field> = response_trailers(Status.ok(), Metadata.new())
+    let sent_tr: bool = try { s.conn.send_trailers(stream, move trailers, mut s.output)?; true } catch { http.H2Error { .. } => false }
+    if !sent_tr { s.conn.reset(stream, http.H2Code.Internal, mut s.output) }
+}
+
+priv fn unary_send_ok<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, payload: [u8]) {
+    if payload.len() > s.limits.max_send_message_bytes {
+        unary_send_error(mut s, stream, Status.resource_exhausted("message exceeds send limit"), false)
+        return
+    }
+    if unary_try_send_direct(mut s, stream, payload) || !unary_send_ok_headers(mut s, stream) { return }
+    let limits: EnvelopeLimits = s.limits
+    let framed: Option<Vec<u8>> = try {
+        Option.Some(server_frame_response(payload, .Identity, limits)?)
+    } catch {
+        status => {
+            unary_send_final(mut s, stream, status, Metadata.new(), true)
+            Option.None
+        },
+    }
+    let .Some(bytes) = framed else { return }
+    unary_send_ok_body(mut s, stream, bytes.view_of())
+}
+
+priv fn unary_send_ok_framed<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, mut scratch: std.bytes.Bytes) {
+    let total: u64 = scratch.len()
+    if total < 5u64 {
+        unary_send_error(mut s, stream, Status.internal("handler truncated response envelope"), false)
+        return
+    }
+    let payload_len: u64 = total - 5u64
+    if payload_len > s.limits.max_send_message_bytes {
+        unary_send_error(mut s, stream, Status.resource_exhausted("message exceeds send limit"), false)
+        return
+    }
+    if unary_try_send_direct(mut s, stream, scratch.view_of()[5u64..total]) { return }
+    if payload_len > 0xffff_ffffu64 {
+        unary_send_error(mut s, stream, Status.resource_exhausted("framed message exceeds 32-bit length"), false)
+        return
+    }
+    scratch.set(0u64, 0u8)
+    scratch.put_u32_be(1u64, payload_len.to_u32())
+    if !unary_send_ok_headers(mut s, stream) { return }
+    unary_send_ok_body(mut s, stream, scratch.view_of())
+}
+
+priv fn UnarySlot.finish_request<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    move req: UnaryReq,
+    mut scratch: std.bytes.Bytes,
+) {
+    let stream: u32 = req.stream
+    let finished: bool = try {
+        req.deframer.finish()?
+        true
+    } catch {
+        status => {
+            unary_send_error(mut s, stream, status, false)
+            false
+        },
+    }
+    if !finished { return }
+    if req.messages != 1 {
+        unary_send_error(mut s, stream, Status.internal("expected exactly one request message"), false)
+        return
+    }
+    let UnaryReq { stream, path, path_cached, encoding: _, deframer: _, deadline: _, request_open: _, payload, messages: _ } = move req
+    scratch.clear()
+    let env_pad: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0u8]
+    scratch.push_bytes(env_pad)
+    let outcome: Option<Status> = unary_invoke<H>(
+        mut s.handler, path_cached, path, s.last_path, payload.view_of(), mut scratch,
+    )
+    if payload.len() >= 1024u64 && payload.len() <= 131_072u64 {
+        let rec: std.bytes.Bytes = std.bytes.Bytes.from_vec(move payload)
+        if rec.cap() <= 131_072u64 {
+            rec.clear()
+            s.scratch_body = move rec
+        }
+    }
+    match move outcome {
+        .None => unary_send_ok_framed(mut s, stream, mut scratch),
+        .Some { value: status } => unary_send_error(mut s, stream, status, false),
+    }
+}
+
+priv fn unary_head_reject(
+    kind: u8,
+    method_ok: bool,
+    scheme_ok: bool,
+    authority_ok: bool,
+    path_valid: bool,
+    content_type_kind: u8,
+    grpc_encoding_kind: u8,
+) -> Option<Status> {
+    match kind {
+        http.H2_GRPC_ERR_UNIMPL_METHOD => Option.Some { value: Status.unimplemented("gRPC requires POST") },
+        http.H2_GRPC_ERR_INVALID_PATH => Option.Some { value: Status.invalid_argument("missing or malformed :path") },
+        http.H2_GRPC_ERR_UNIMPL_CT => Option.Some { value: Status.unimplemented("unsupported content-type") },
+        http.H2_GRPC_ERR_INTERNAL_DUP_CT => Option.Some { value: Status.internal("duplicate content-type") },
+        http.H2_GRPC_ERR_UNIMPL_ENC => Option.Some { value: Status.unimplemented("unsupported grpc-encoding") },
+        http.H2_GRPC_ERR_INTERNAL_DUP_ENC => Option.Some { value: Status.internal("duplicate grpc-encoding") },
+        http.H2_GRPC_ERR_INVALID_TIMEOUT => Option.Some { value: Status.invalid_argument("malformed grpc-timeout") },
+        http.H2_GRPC_ERR_BAD_PSEUDO => Option.Some { value: Status.internal("unexpected pseudo header") },
+        http.H2_GRPC_ERR_OK => {
+            if !method_ok {
+                Option.Some { value: Status.unimplemented("gRPC requires POST") }
+            } else if !scheme_ok || !authority_ok {
+                Option.Some { value: Status.internal("unexpected pseudo header") }
+            } else if !path_valid {
+                Option.Some { value: Status.invalid_argument("missing or malformed :path") }
+            } else if content_type_kind != 1 && content_type_kind != 2 {
+                Option.Some { value: Status.unimplemented("unsupported content-type") }
+            } else if grpc_encoding_kind == 3 {
+                Option.Some { value: Status.internal("duplicate grpc-encoding") }
+            } else if grpc_encoding_kind != 0 && grpc_encoding_kind != 1 {
+                Option.Some { value: Status.unimplemented("unsupported grpc-encoding") }
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.Some { value: Status.internal("unexpected grpc header state") },
+    }
+}
+
+@inline(always)
+priv fn unary_fast_slice_ok(
+    src: [u8],
+    start: u64,
+    stop: u64,
+    encoding: Compression,
+    pending: bool,
+    messages: u64,
+    max_recv: u64,
+) -> bool {
+    if !(encoding is .Identity) || pending || messages != 0 { return false }
+    if stop < start || stop > src.len { return false }
+    let frame_len: u64 = stop - start
+    if frame_len < 5 { return false }
+    if src[start] != 0u8 { return false }
+    let msg_len: u64 = std.bytes.load_u32_be(src, start + 1).to_u64()
+    if msg_len != frame_len - 5 { return false }
+    msg_len <= max_recv
+}
+
+priv fn UnarySlot.on_headers<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    move head: http.H2GrpcHead,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) needs { std.sys.Clock } {
+    let kind: u8 = head.status_err_kind
+    if kind == http.H2_GRPC_ERR_H2_PROTOCOL || kind == http.H2_GRPC_ERR_H2_ENHANCE_CALM { return }
+    let rejection: Option<Status> = unary_head_reject(
+        kind, head.method_ok, head.scheme_ok, head.authority_ok, head.path_valid,
+        head.content_type_kind, head.grpc_encoding_kind,
+    )
+    match rejection {
+        .Some { value: status } => {
+            unary_send_error(mut s, head.stream, status, !head.end_stream)
+            return
+        },
+        .None => (),
+    }
+    let stream: u32 = head.stream
+    let end_stream: bool = head.end_stream
+    let http.H2GrpcHead {
+        path,
+        path_gen,
+        path_slot,
+        grpc_encoding_kind,
+        has_timeout,
+        timeout_ns,
+        has_custom_meta,
+        custom_fields,
+        ..
+    } = move head
+    if has_custom_meta {
+        let meta_ok: bool = try {
+            metadata_validate_wire(custom_fields)?;
+            true
+        } catch {
+            status => {
+                unary_send_error(mut s, stream, status, !end_stream)
+                false
+            },
+        }
+        if !meta_ok { return }
+    }
+    let timeout_ns_opt: Option<u64> = if has_timeout {
+        Option.Some { value: timeout_ns }
+    } else {
+        Option.None
+    }
+    let deadline: Option<u64> = match timeout_ns_opt {
+        .Some { value: ns } => {
+            if !now_valid {
+                now_ns = std.sys.Clock.now()
+                now_valid = true
+            }
+            Option.Some { value: rc_saturating_add(now_ns, ns) }
+        },
+        .None => Option.None,
+    }
+    let due: bool = match deadline {
+        .Some(d) => now_ns >= d,
+        .None => false,
+    }
+    if due {
+        unary_send_error(mut s, stream, Status.deadline_exceeded("deadline exceeded"), !end_stream)
+        return
+    }
+    if end_stream {
+        unary_send_error(mut s, stream, Status.internal("expected exactly one request message"), false)
+        return
+    }
+    let req_path: str = path
+    let req_path_cached: bool = false
+    if path_gen != 0 {
+        if s.last_path_gen == path_gen {
+            req_path = ""
+            req_path_cached = true
+        } else if s.last_path_refs == 0 {
+            match s.conn.grpc_path_cached(path_slot, path_gen) {
+                .Some { value: p } => {
+                    s.last_path = move p
+                    s.last_path_gen = path_gen
+                    req_path = ""
+                    req_path_cached = true
+                },
+                .None => (),
+            }
+        } else {
+            match s.conn.grpc_path_cached(path_slot, path_gen) {
+                .Some { value: p } => { req_path = move p },
+                .None => (),
+            }
+        }
+    }
+    let encoding: Compression = if grpc_encoding_kind == 1 { Compression.Gzip } else { Compression.Identity }
+    let deframer: Deframer = if s.scratch_body.cap() > 0u64 {
+        let reused: std.bytes.Bytes = move s.scratch_body
+        s.scratch_body = std.bytes.Bytes.new()
+        reused.clear()
+        deframer_with_body(encoding, s.limits, move reused)
+    } else {
+        Deframer.new(encoding, s.limits)
+    }
+    let req = UnaryReq {
+        stream, path: req_path, path_cached: req_path_cached, encoding,
+        deframer,
+        deadline, request_open: true, payload: [], messages: 0,
+    }
+    s.put_call(req)
+}
+
+priv fn UnarySlot.on_data_inner<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    use_input: bool,
+    ext: [u8],
+    start: u64,
+    stop: u64,
+    end_stream: bool,
+    mut scratch: std.bytes.Bytes,
+) {
+    let received: u64 = if stop >= start { stop - start } else { 0 }
+    if !end_stream && received > 0 {
+        try {
+            s.conn.release_stream_capacity_lazy(stream, received, mut s.output)?
+        } catch {
+            http.H2Error { code, .. } => {
+                s.conn.reset(stream, code, mut s.output)
+                s.on_reset(stream)
+                return
+            },
+        }
+    }
+    let taken = s.take_call(stream)
+    let req: UnaryReq = match move taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    let fast: bool = end_stream && unary_fast_slice_ok(
+        if use_input { s.input.view_of() } else { ext }, start, stop, req.encoding, req.deframer.is_pending(), req.messages,
+        s.limits.max_recv_message_bytes,
+    )
+    if fast {
+        let mark: http.H2GrpcOkSave = s.conn.grpc_ok_save()
+        let pre_pos: u64 = s.output.len()
+        let began: Option<u64> = try {
+            s.conn.begin_grpc_ok_into(stream, mut s.output)?
+        } catch { http.H2Error { .. } => Option.None }
+        match began {
+            .Some { value: frame_pos } => {
+                let outcome: Option<Status> = unary_invoke<H>(
+                    mut s.handler, req.path_cached, req.path, s.last_path,
+                    if use_input { s.input.view_of()[start + 5u64 .. stop] } else { ext[5u64..stop] }, mut s.output,
+                )
+                match move outcome {
+                    .None => {
+                        let out_len: u64 = s.output.len()
+                        let reply_len: u64 = if out_len >= frame_pos + RC_GRPC_FRAME_PREFIX { out_len - (frame_pos + RC_GRPC_FRAME_PREFIX) } else { 0 }
+                        if reply_len > s.limits.max_send_message_bytes {
+                            s.output.truncate(pre_pos)
+                            s.conn.grpc_ok_restore(mark)
+                            unary_send_error(mut s, stream, Status.resource_exhausted("message exceeds send limit"), false)
+                        } else {
+                            let finish_err: Option<http.H2Error> = try {
+                                let _ = s.conn.finish_grpc_ok_into(stream, frame_pos, mut s.output)?
+                                Option.None
+                            } catch { err => Option.Some { value: err } }
+                            match finish_err {
+                                .None => (),
+                                .Some { value: err } => {
+                                    unary_send_final(mut s, stream, server_h2_status(err), Metadata.new(), true)
+                                },
+                            }
+                        }
+                    },
+                    .Some { value: status } => {
+                        s.output.truncate(pre_pos)
+                        s.conn.grpc_ok_restore(mark)
+                        unary_send_error(mut s, stream, status, false)
+                    },
+                }
+            },
+            .None => {
+                scratch.clear()
+                let outcome: Option<Status> = unary_invoke<H>(
+                    mut s.handler, req.path_cached, req.path, s.last_path,
+                    if use_input { s.input.view_range(start + 5, stop) } else { ext[5u64..stop] }, mut scratch,
+                )
+                match outcome {
+                    .None => unary_send_ok(mut s, stream, scratch.view_of()),
+                    .Some { value: status } => unary_send_error(mut s, stream, status, false),
+                }
+            },
+        }
+        return
+    }
+    let payloads: Vec<Vec<u8>> = []
+    // A non-draining budget of one message rejects a second (even partial) one before buffering or decompressing.
+    let rem_msgs: u64 = 1u64 - req.messages
+    let extra_message: bool = false
+    let fed: bool = try {
+        deframer_feed_bounded(
+            mut req.deframer, if use_input { s.input.view_range(start, stop) } else { ext }, mut payloads,
+            true, rem_msgs, std.u64.MAX, rem_msgs, std.u64.MAX, false, mut extra_message,
+        )?
+        true
+    } catch {
+        status => {
+            let reply: Status = if extra_message { Status.internal("expected exactly one request message") } else { status }
+            unary_send_error(mut s, stream, reply, !end_stream)
+            false
+        },
+    }
+    if !fed { return }
+    for payload in move payloads {
+        req.messages += 1
+        req.payload = move payload
+    }
+    if end_stream {
+        req.request_open = false
+        s.finish_request(req, mut scratch)
+    } else {
+        s.put_call(req)
+    }
+}
+
+priv fn UnarySlot.on_data_slice<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    start: u64,
+    stop: u64,
+    end_stream: bool,
+    mut scratch: std.bytes.Bytes,
+) {
+    s.on_data_inner(stream, true, [], start, stop, end_stream, mut scratch)
+}
+
+priv fn UnarySlot.on_data_bytes<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    move bytes: Vec<u8>,
+    end_stream: bool,
+    mut scratch: std.bytes.Bytes,
+) {
+    s.on_data_inner(stream, false, bytes.view_of(), 0u64, bytes.len(), end_stream, mut scratch)
+}
+
+priv fn UnarySlot.on_trailers<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    stream: u32,
+    mut scratch: std.bytes.Bytes,
+) {
+    let taken = s.take_call(stream)
+    let req: UnaryReq = match move taken {
+        .Some(found) => found,
+        .None => return,
+    }
+    req.request_open = false
+    s.finish_request(req, mut scratch)
+}
+
+priv fn UnarySlot.on_reset<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32) {
+    let taken = s.take_call(stream)
+    match move taken {
+        .Some { value: req } => {
+            let r = req
+            let _ = r.stream
+        },
+        .None => (),
+    }
+}
+
+priv fn UnarySlot.handle_event<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    move event: http.H2GrpcEvent,
+    mut scratch: std.bytes.Bytes,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) needs { std.sys.Clock } {
+    match move event {
+        .None => (),
+        .GrpcHeaders { head } => s.on_headers(move head, mut now_ns, mut now_valid),
+        .DataSlice { stream, start, stop, end_stream } => {
+            s.on_data_slice(stream, start, stop, end_stream, mut scratch)
+        },
+        .DataBytes { stream, bytes, end_stream } => {
+            s.on_data_bytes(stream, move bytes, end_stream, mut scratch)
+        },
+        .Trailers { stream, fields: _ } => s.on_trailers(stream, mut scratch),
+        .Reset { stream, code: _ } => s.on_reset(stream),
+    }
+}
+
+priv fn UnarySlot.expire_due<H: FastUnaryHandler>(mut s: UnarySlot<H>, now: u64) {
+    if s.active_deadlines == 0 { return }
+    let i: u64 = s.calls.len()
+    while i > 0 {
+        i -= 1
+        let due: bool = match s.calls[i].deadline {
+            .Some(d) => now >= d,
+            .None => false,
+        }
+        if !due { continue }
+        let sid: u32 = s.calls[i].stream
+        let taken = s.take_call_at(i)
+        let req = match move taken {
+            .Some(found) => found,
+            .None => continue,
+        }
+        let open: bool = req.request_open
+        unary_send_error(mut s, sid, Status.deadline_exceeded("deadline exceeded"), open)
+        if s.active_deadlines == 0 { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unary worker
+// ---------------------------------------------------------------------------
+
+priv struct UnaryWorker<H: FastUnaryHandler> {
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent>
+    slots: Vec<UnarySlot<H>>
+    scratch: std.bytes.Bytes
+    read_buf: std.bytes.Bytes
+    write_buf: std.bytes.Bytes
+    listener: i32
+    worker_id: u64
+    gen_next: u64
+    total_deadlines: u64 = 0
+    /// Lower bound on the earliest live call deadline across every slot; refreshed by expire_all.
+    earliest_deadline: u64 = 0
+    accept: RcAcceptState = RcAcceptState {}
+}
+
+priv struct UnaryReadOutcome {
+    eof: bool = false
+    io_failed: bool = false
+    conn_failed: bool = false
+    flush_failed: bool = false
+}
+
+priv fn unary_slot_flush_place<H: FastUnaryHandler>(mut s: UnarySlot<H>) -> RcFlush needs { std.sys.Net } {
+    s.flush()
+}
+
+priv fn unary_slot_expire<H: FastUnaryHandler>(mut s: UnarySlot<H>, now: u64) {
+    s.expire_due(now)
+}
+
+priv fn UnaryWorker.add_connection<H: FastUnaryHandler>(mut w: UnaryWorker<H>, fd: i32, move handler: H) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let idx: u64 = w.slots.len()
+    let reused: bool = false
+    for i in 0..w.slots.len() {
+        if w.slots[i].fd < 0 {
+            idx = i
+            reused = true
+            break
+        }
+    }
+    let gen: u64 = rc_next_gen(mut w.gen_next)
+    let s = unary_slot_new<H>(gen, fd, move handler)
+    let flushed = s.flush()
+    let queued0: u64 = rc_queued_len(s.out_at, s.output)
+    if !rc_register_flushed(mut w.poll, fd, gen, idx, flushed, queued0, mut s.want_write, mut s.read_paused) {
+        return false
+    }
+    if reused {
+        w.slots[idx] = move s
+    } else {
+        w.slots.push(move s)
+    }
+    true
+}
+
+priv fn UnaryWorker.accept_ready<H: FastUnaryHandler>(
+    mut w: UnaryWorker<H>,
+    make_handler: |u64| -> H from {},
+) -> Option<std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count: u64 = 0
+    let retries: u64 = 0
+    while count < RC_ACCEPT_BUDGET {
+        let res = rc_accept(w.listener)
+        match res {
+            .Ok { value: fd } => {
+                retries = 0
+                w.accept.rearm_failures = 0
+                let handler: H = make_handler(w.worker_id)
+                let _ = w.add_connection(fd, move handler)
+                count += 1
+            },
+            .Err { error } => match rc_accept_handle_err(move error, w.listener, mut w.accept, mut w.poll, mut retries) {
+                .Break => break,
+                .Continue => continue,
+                .Failed(err) => return Option.Some { value: err },
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn UnaryWorker.drain_inbox<H: FastUnaryHandler>(
+    mut w: UnaryWorker<H>,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    make_handler: |u64| -> H from {},
+) needs { std.sys.Net, std.sys.Poll } {
+    let wid: u64 = w.worker_id
+    let fds: Vec<i32> = rc_inbox_drain(inboxes, wid)
+    for fd in move fds {
+        let handler: H = make_handler(wid)
+        let _ = w.add_connection(fd, move handler)
+    }
+}
+
+priv fn UnaryWorker.close_slot_at<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if idx >= w.slots.len() { return }
+    let fd: i32 = w.slots[idx].fd
+    if fd < 0 { return }
+    let deadlines: u64 = w.slots[idx].active_deadlines
+    w.slots[idx].fd = -1
+    w.slots[idx].want_write = false
+    w.slots[idx].read_paused = false
+    w.slots[idx].closing = false
+    w.slots[idx].close_deadline = 0
+    w.slots[idx].stall_deadline = 0
+    w.slots[idx].active_deadlines = 0
+    w.slots[idx].last_path_refs = 0
+    w.slots[idx].calls.clear()
+    if deadlines > 0 {
+        if w.total_deadlines >= deadlines { w.total_deadlines -= deadlines } else { w.total_deadlines = 0 }
+        if w.total_deadlines == 0 { w.earliest_deadline = 0 }
+    }
+    rc_deregister(mut w.poll, fd)
+    rc_close(fd)
+}
+
+priv fn unary_sync_stall_deadline<H: FastUnaryHandler>(
+    mut w: UnaryWorker<H>,
+    idx: u64,
+    was_paused: bool,
+    now_paused: bool,
+    progressed: bool,
+) needs { std.sys.Clock } {
+    if w.slots[idx].closing { return }
+    if !was_paused && now_paused {
+        let dl: u64 = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+        w.slots[idx].stall_deadline = dl
+        w.slots[idx].active_deadlines += 1
+        if w.total_deadlines == 0 || dl < w.earliest_deadline { w.earliest_deadline = dl }
+        w.total_deadlines += 1
+    } else if was_paused && !now_paused {
+        if w.slots[idx].stall_deadline > 0 {
+            w.slots[idx].stall_deadline = 0
+            if w.slots[idx].active_deadlines > 0 { w.slots[idx].active_deadlines -= 1 }
+            if w.total_deadlines > 0 { w.total_deadlines -= 1 }
+            if w.total_deadlines == 0 { w.earliest_deadline = 0 }
+        }
+    } else if now_paused && progressed {
+        w.slots[idx].stall_deadline = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+    }
+}
+
+priv fn unary_slot_min_deadline<H: FastUnaryHandler>(s: UnarySlot<H>) -> Option<u64> {
+    if s.closing {
+        return if s.close_deadline > 0 { Option.Some { value: s.close_deadline } } else { Option.None }
+    }
+    if s.active_deadlines == 0 { return Option.None }
+    let earliest: Option<u64> = if s.stall_deadline > 0 { Option.Some { value: s.stall_deadline } } else { Option.None }
+    for j in 0..s.calls.len() {
+        match s.calls[j].deadline {
+            .Some(d) => match earliest {
+                .None => earliest = Option.Some { value: d },
+                .Some(e) => if d < e { earliest = Option.Some { value: d } },
+            },
+            .None => (),
+        }
+    }
+    earliest
+}
+
+priv fn UnaryWorker.expire_all<H: FastUnaryHandler>(mut w: UnaryWorker<H>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if w.total_deadlines == 0 { return }
+    if now < w.earliest_deadline { return }
+    for i in 0..w.slots.len() {
+        if w.slots[i].fd < 0 || w.slots[i].active_deadlines == 0 { continue }
+        if w.slots[i].closing {
+            if w.slots[i].close_deadline > 0 && now >= w.slots[i].close_deadline {
+                w.close_slot_at(i)
+            }
+            continue
+        }
+        if w.slots[i].stall_deadline > 0 && now >= w.slots[i].stall_deadline {
+            w.close_slot_at(i)
+            continue
+        }
+        unary_slot_expire<H>(mut w.slots[i], now)
+        let before_q: u64 = rc_queued_len(w.slots[i].out_at, w.slots[i].output)
+        let keep: bool = true
+        match unary_slot_flush_place<H>(mut w.slots[i]) {
+            .Failed => {
+                w.close_slot_at(i)
+                keep = false
+            },
+            _ => (),
+        }
+        if keep {
+            let queued: u64 = rc_queued_len(w.slots[i].out_at, w.slots[i].output)
+            w.sync_slot_interest(i, queued, queued < before_q)
+        }
+    }
+    // Only reached when the deadline lower bound passed; refresh both aggregates in one scan.
+    let total: u64 = 0
+    let earliest: u64 = 0
+    let has_earliest: bool = false
+    for i in 0..w.slots.len() {
+        if w.slots[i].fd < 0 || w.slots[i].active_deadlines == 0 { continue }
+        total += w.slots[i].active_deadlines
+        match unary_slot_min_deadline<H>(w.slots[i]) {
+            .Some { value: d } => {
+                if !has_earliest || d < earliest {
+                    earliest = d
+                    has_earliest = true
+                }
+            },
+            .None => (),
+        }
+    }
+    w.total_deadlines = total
+    w.earliest_deadline = if has_earliest { earliest } else { 0 }
+}
+
+/// Read once per readiness event (at most one extra read when the kernel filled a whole
+/// 64 KiB chunk), drain every complete frame/event, compact the input tail and flush output.
+/// Parses and dispatches all complete HTTP/2 frames currently buffered in `s.input[s.in_at..]`
+/// via the fused unary fast path and general fallback. Returns true on a fatal connection error.
+priv fn unary_slot_parse<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    mut scratch: std.bytes.Bytes,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) -> bool needs { std.sys.Clock } {
+    let conn_failed: bool = false
+    let max_recv: u64 = s.limits.max_recv_message_bytes
+    loop {
+        if s.in_at >= s.input.len() { break }
+        let fast = s.conn.try_grpc_unary(s.input.view_of(), mut s.in_at, max_recv, mut s.output)
+        if fast.ok {
+            if fast.has_timeout {
+                if !now_valid {
+                    now_ns = std.sys.Clock.now()
+                    now_valid = true
+                }
+                if fast.timeout_ns == 0 || rc_saturating_add(now_ns, fast.timeout_ns) <= now_ns {
+                    s.conn.abort_grpc_unary(fast.stream, fast.frame_pos, mut s.output)
+                    unary_send_error(mut s, fast.stream, Status.deadline_exceeded("deadline exceeded"), false)
+                    continue
+                }
+            }
+            let payload_slice: [u8] = s.input.view_of()[fast.start .. fast.stop]
+            let outcome: Option<Status> = if s.last_path_gen == fast.path_gen {
+                s.handler.handle_unary_into(s.last_path, payload_slice, mut s.output)
+            } else if s.alt_path_gen_1 == fast.path_gen {
+                s.handler.handle_unary_into(s.alt_path_1, payload_slice, mut s.output)
+            } else if s.alt_path_gen_2 == fast.path_gen {
+                s.handler.handle_unary_into(s.alt_path_2, payload_slice, mut s.output)
+            } else if s.alt_path_gen_3 == fast.path_gen {
+                s.handler.handle_unary_into(s.alt_path_3, payload_slice, mut s.output)
+            } else {
+                match s.conn.grpc_path_cached(fast.path_slot, fast.path_gen) {
+                    .Some { value: p } => {
+                        let res: Option<Status> = s.handler.handle_unary_into(p, payload_slice, mut s.output)
+                        if s.last_path_refs == 0u64 {
+                            let which: u8 = s.alt_path_next
+                            s.alt_path_next = if which >= 2u8 { 0u8 } else { which + 1u8 }
+                            if which == 0u8 {
+                                s.alt_path_1 = move s.last_path
+                                s.alt_path_gen_1 = s.last_path_gen
+                            } else if which == 1u8 {
+                                s.alt_path_2 = move s.last_path
+                                s.alt_path_gen_2 = s.last_path_gen
+                            } else {
+                                s.alt_path_3 = move s.last_path
+                                s.alt_path_gen_3 = s.last_path_gen
+                            }
+                            s.last_path = move p
+                            s.last_path_gen = fast.path_gen
+                        }
+                        res
+                    },
+                    .None => Option.Some { value: Status.internal("missing cached request path") },
+                }
+            }
+            match move outcome {
+                .None => {
+                    let out_len: u64 = s.output.len()
+                    let reply_len: u64 = if out_len >= fast.frame_pos + RC_GRPC_FRAME_PREFIX { out_len - (fast.frame_pos + RC_GRPC_FRAME_PREFIX) } else { 0 }
+                    if reply_len > s.limits.max_send_message_bytes {
+                        s.conn.abort_grpc_unary(fast.stream, fast.frame_pos, mut s.output)
+                        unary_send_error(mut s, fast.stream, Status.resource_exhausted("message exceeds send limit"), false)
+                    } else {
+                        let finish_err: Option<http.H2Error> = try {
+                            let _ = s.conn.finish_grpc_unary(fast.stream, fast.frame_pos, mut s.output)?
+                            Option.None
+                        } catch { err => Option.Some { value: err } }
+                        match finish_err {
+                            .None => (),
+                            .Some { value: err } => {
+                                unary_send_final(mut s, fast.stream, server_h2_status(err), Metadata.new(), true)
+                            },
+                        }
+                    }
+                },
+                .Some { value: status } => {
+                    s.conn.abort_grpc_unary(fast.stream, fast.frame_pos, mut s.output)
+                    unary_send_error(mut s, fast.stream, status, false)
+                },
+            }
+            continue
+        }
+        if !s.conn.has_complete_frame(s.input.view_of(), s.in_at) { break }
+        let before: u64 = s.in_at
+        let stop_loop: bool = false
+        try {
+            let ev: http.H2GrpcEvent = s.conn.receive_grpc(s.input.view_of(), mut s.in_at, mut s.output)?
+            if ev is .None {
+                stop_loop = true
+            } else {
+                if s.active_deadlines > 0 {
+                    now_ns = std.sys.Clock.now()
+                    now_valid = true
+                    unary_slot_expire<H>(mut s, now_ns)
+                }
+                s.handle_event(move ev, mut scratch, mut now_ns, mut now_valid)
+            }
+        } catch {
+            http.H2Error { stream, code: _ } => {
+                if stream != 0 {
+                    s.on_reset(stream)
+                    if s.in_at <= before { stop_loop = true }
+                } else {
+                    conn_failed = true
+                    stop_loop = true
+                }
+            },
+        }
+        if stop_loop { break }
+    }
+    conn_failed
+}
+
+priv fn unary_slot_readable<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>,
+    mut scratch: std.bytes.Bytes,
+    mut read_buf: std.bytes.Bytes,
+    mut write_buf: std.bytes.Bytes,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) -> UnaryReadOutcome needs { std.sys.Net, std.sys.Clock } {
+    // Borrow the worker-shared 256 KiB read_buf and 512 KiB write_buf for the fast path so
+    // per-connection buffers stay empty between wakes (keeping L2 cache hot and RSS bounded).
+    let swapped_in: bool = false
+    let cur_rem: u64 = if s.in_at < s.input.len() { s.input.len() - s.in_at } else { 0 }
+    if cur_rem == 0 {
+        s.input.clear()
+        s.in_at = 0
+        read_buf.clear()
+        let saved_in = move s.input
+        s.input = move read_buf
+        read_buf = move saved_in
+        swapped_in = true
+    } else if cur_rem <= 32_768 {
+        read_buf.clear()
+        read_buf.push_bytes(s.input.view_range(s.in_at, s.input.len()))
+        s.input.clear()
+        s.in_at = 0
+        let saved_in = move s.input
+        s.input = move read_buf
+        read_buf = move saved_in
+        swapped_in = true
+    }
+    let swapped_out: bool = false
+    if s.out_at >= s.output.len() {
+        s.output.clear()
+        s.out_at = 0
+        write_buf.clear()
+        let saved_out = move s.output
+        s.output = move write_buf
+        write_buf = move saved_out
+        swapped_out = true
+    }
+
+    let eof: bool = false
+    let io_failed: bool = false
+    let conn_failed: bool = false
+    if rc_queued_len(s.in_at, s.input) < RC_READ_BATCH_MAX {
+        let first: bool = true
+        loop {
+            let fresh: bool = first && s.in_at == 0 && s.input.len() == 0
+            let spare: u64 = if swapped_in {
+                RC_READ_BATCH_MAX - s.input.len()
+            } else if first {
+                rc_read_spare(s.input, fresh)
+            } else {
+                RC_READ_CHUNK
+            }
+            let res = rc_recv(s.fd, mut s.input, spare)
+            match res {
+                .Ok { value: n } => {
+                    if n == 0 {
+                        eof = true
+                        break
+                    }
+                    first = false
+                    if n < spare || rc_queued_len(s.in_at, s.input) >= RC_READ_BATCH_MAX { break }
+                },
+                .Err { error } => {
+                    match rc_step_of(error) {
+                        .Blocked => break,
+                        .Failed => {
+                            io_failed = true
+                            break
+                        },
+                    }
+                },
+            }
+        }
+    }
+    if !io_failed {
+        conn_failed = unary_slot_parse<H>(mut s, mut scratch, mut now_ns, mut now_valid)
+    }
+    let total: u64 = s.input.len()
+    if swapped_in {
+        if s.in_at < total {
+            read_buf.clear()
+            read_buf.push_bytes(s.input.view_range(s.in_at, total))
+        } else {
+            read_buf.clear()
+            if read_buf.cap() > 16_384 { read_buf = std.bytes.Bytes.new() }
+        }
+        s.input.clear()
+        s.in_at = 0
+        if s.input.cap() > 1_048_576 { s.input = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX) }
+        let back_in = move s.input
+        s.input = move read_buf
+        read_buf = move back_in
+    } else {
+        rc_compact_input(mut s.input, mut s.in_at, true)
+    }
+    let flush_failed: bool = false
+    if !io_failed {
+        match s.flush() {
+            .Failed => flush_failed = true,
+            _ => (),
+        }
+    }
+    if swapped_out {
+        let rem_out: u64 = if s.out_at < s.output.len() { s.output.len() - s.out_at } else { 0 }
+        if rem_out > 0 {
+            write_buf.clear()
+            write_buf.push_bytes(s.output.view_range(s.out_at, s.output.len()))
+        } else {
+            write_buf.clear()
+            if write_buf.cap() > 4096 { write_buf = std.bytes.Bytes.new() }
+        }
+        s.output.clear()
+        s.out_at = 0
+        if s.output.cap() > 1_048_576 { s.output = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP) }
+        let back_out = move s.output
+        s.output = move write_buf
+        write_buf = move back_out
+    } else if s.out_at >= s.output.len() && s.output.cap() > 4096 {
+        s.output = std.bytes.Bytes.new()
+        s.out_at = 0
+    }
+    if eof && !io_failed && !conn_failed && !flush_failed {
+        let _: bool = try { s.conn.finish()?; true } catch { http.H2Error { .. } => false }
+    }
+    UnaryReadOutcome { eof: eof, io_failed: io_failed, conn_failed: conn_failed, flush_failed: flush_failed }
+}
+
+priv fn UnaryWorker.handle_readable<H: FastUnaryHandler>(
+    mut w: UnaryWorker<H>,
+    idx: u64,
+    expected_gen: u64,
+    mut now_ns: u64,
+    mut now_valid: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if idx >= w.slots.len() { return }
+    if w.slots[idx].fd < 0 || w.slots[idx].gen != expected_gen { return }
+    if w.slots[idx].closing || w.slots[idx].read_paused { return }
+    let before_deadlines: u64 = w.slots[idx].active_deadlines
+    w.slots[idx].min_added_deadline = std.u64.MAX
+    let outcome: UnaryReadOutcome = unary_slot_readable<H>(
+        mut w.slots[idx], mut w.scratch, mut w.read_buf, mut w.write_buf, mut now_ns, mut now_valid,
+    )
+    let after_deadlines: u64 = w.slots[idx].active_deadlines
+    let min_added: u64 = w.slots[idx].min_added_deadline
+    w.slots[idx].min_added_deadline = std.u64.MAX
+    let was_total: u64 = w.total_deadlines
+    if after_deadlines > before_deadlines {
+        w.total_deadlines += after_deadlines - before_deadlines
+    } else if before_deadlines > after_deadlines {
+        let gone: u64 = before_deadlines - after_deadlines
+        if w.total_deadlines >= gone { w.total_deadlines -= gone } else { w.total_deadlines = 0 }
+    }
+    if w.total_deadlines == 0 {
+        w.earliest_deadline = 0
+    } else if was_total == 0 || min_added < w.earliest_deadline {
+        w.earliest_deadline = min_added
+    }
+    if outcome.io_failed || outcome.flush_failed {
+        w.close_slot_at(idx)
+        return
+    }
+    let queued: u64 = rc_queued_len(w.slots[idx].out_at, w.slots[idx].output)
+    if outcome.eof || outcome.conn_failed {
+        if queued == 0 {
+            w.close_slot_at(idx)
+            return
+        }
+        let dl: u64 = w.slots[idx].active_deadlines
+        w.slots[idx].last_path_refs = 0
+        w.slots[idx].calls.clear()
+        if dl > 0 {
+            if w.total_deadlines >= dl { w.total_deadlines -= dl } else { w.total_deadlines = 0 }
+        }
+        let drain_dl: u64 = rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
+        w.slots[idx].closing = true
+        w.slots[idx].stall_deadline = 0
+        w.slots[idx].close_deadline = drain_dl
+        w.slots[idx].active_deadlines = 1
+        if w.total_deadlines == 0 || drain_dl < w.earliest_deadline {
+            w.earliest_deadline = drain_dl
+        }
+        w.total_deadlines += 1
+    }
+    w.sync_slot_interest(idx, queued, false)
+}
+
+priv fn UnaryWorker.handle_writable<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64, expected_gen: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if idx >= w.slots.len() { return }
+    if w.slots[idx].fd < 0 || w.slots[idx].gen != expected_gen { return }
+    let before_queued: u64 = rc_queued_len(w.slots[idx].out_at, w.slots[idx].output)
+    let keep: bool = true
+    match unary_slot_flush_place<H>(mut w.slots[idx]) {
+        .Failed => {
+            w.close_slot_at(idx)
+            keep = false
+        },
+        _ => (),
+    }
+    if keep {
+        let queued: u64 = rc_queued_len(w.slots[idx].out_at, w.slots[idx].output)
+        if queued == 0 && w.slots[idx].closing {
+            w.close_slot_at(idx)
+            return
+        }
+        if queued == 0 && w.slots[idx].output.cap() > 4096 {
+            w.slots[idx].output = std.bytes.Bytes.new()
+            w.slots[idx].out_at = 0
+        }
+        w.sync_slot_interest(idx, queued, queued < before_queued)
+    }
+}
+
+priv fn UnaryWorker.sync_slot_interest<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64, queued: u64, progressed: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd: i32 = w.slots[idx].fd
+    let gen: u64 = w.slots[idx].gen
+    let ww: bool = w.slots[idx].want_write
+    let rp: bool = w.slots[idx].read_paused
+    let was_rp: bool = rp
+    let cl: bool = w.slots[idx].closing
+    if rc_sync_interest(mut w.poll, fd, gen, idx, mut ww, mut rp, queued, cl) {
+        w.slots[idx].want_write = ww
+        w.slots[idx].read_paused = rp
+        if was_rp != rp || (rp && progressed) {
+            unary_sync_stall_deadline<H>(mut w, idx, was_rp, rp, progressed)
+        }
+    } else {
+        w.close_slot_at(idx)
+    }
+}
+
+priv fn unary_worker_shutdown<H: FastUnaryHandler>(move w: UnaryWorker<H>) needs { std.sys.Net, std.sys.Poll } {
+    let UnaryWorker { poll, events, slots, scratch, read_buf, write_buf, listener, worker_id, gen_next, total_deadlines, earliest_deadline, accept } = move w
+    let _ = (events, scratch, read_buf, write_buf, listener, worker_id, gen_next, total_deadlines, earliest_deadline, accept)
+    let p = poll
+    for i in 0..slots.len() {
+        if slots[i].fd >= 0 {
+            rc_close(slots[i].fd)
+        }
+    }
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+priv fn run_unary_worker<H: FastUnaryHandler>(
+    worker_id: u64,
+    listener: i32,
+    inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<i32>>>>,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    acc_wake: Vec<std.sys.Waker>,
+    publish: bool,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(poll) = rc_open_worker_poll(worker_id, listener, wakers, stop, root_err, publish)? else { return }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let slots: Vec<UnarySlot<H>> = Vec.with_capacity(64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_OUTPUT_CAP)
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_READ_BATCH_MAX)
+    let write_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RC_WRITE_BUF_CAP)
+    let w = UnaryWorker {
+        poll, events, slots, scratch, read_buf, write_buf, listener, worker_id, gen_next: 1,
+        total_deadlines: 0, earliest_deadline: 0, accept: RcAcceptState { armed: listener >= 0 },
+    }
+    let loop_err: Option<std.sys.IoError> = Option.None
+    loop {
+        if rc_stopping(stop) || w.listener < -1 { break }
+        let timeout: Option<u64> = Option.None
+        let now: u64 = 0
+        let now_valid: bool = false
+        if w.total_deadlines > 0 {
+            now = std.sys.Clock.now()
+            now_valid = true
+            if now >= w.earliest_deadline {
+                w.expire_all(now)
+            }
+            if w.total_deadlines > 0 {
+                if w.earliest_deadline > now {
+                    timeout = Option.Some { value: w.earliest_deadline - now }
+                } else {
+                    timeout = Option.Some { value: 0u64 }
+                }
+            }
+        }
+        let ready_n: u64 = match rc_prepare_and_wait(w.listener, mut w.accept, mut w.poll, mut w.events, timeout, now_valid, now) {
+            .Ok { value: n } => n,
+            .Err { error } => {
+                loop_err = rc_worker_fail(stop, publish, root_err, acc_wake, move error)
+                break
+            },
+        }
+        if rc_stopping(stop) { break }
+        let wake_now: u64 = 0
+        let wake_valid: bool = false
+        if w.total_deadlines > 0 {
+            wake_now = std.sys.Clock.now()
+            wake_valid = true
+            if wake_now >= w.earliest_deadline {
+                w.expire_all(wake_now)
+            }
+        }
+        let accept_failed: bool = false
+        for i in 0..ready_n {
+            let ev: std.sys.PollEvent = w.events[i]
+            let raw: u64 = ev.token.raw
+            if raw == RC_LISTENER_TOKEN {
+                if w.listener >= 0 && rc_accept_ready(w.accept) {
+                    if w.accept_ready(make_handler) is .Some(error) {
+                        loop_err = rc_worker_fail(stop, publish, root_err, acc_wake, move error)
+                        accept_failed = true
+                        break
+                    }
+                }
+                continue
+            }
+            if raw == std.sys.WAKE_TOKEN.raw {
+                w.drain_inbox(inboxes, make_handler)
+                continue
+            }
+            let idx: u64 = raw & 0xffff_ffffu64
+            let gen: u64 = raw >> 32
+            if idx >= w.slots.len() { continue }
+            if ev.readable || ev.hangup {
+                if w.total_deadlines > 0 {
+                    wake_now = std.sys.Clock.now()
+                    wake_valid = true
+                    if wake_now >= w.earliest_deadline {
+                        w.expire_all(wake_now)
+                    }
+                }
+                if idx < w.slots.len() && w.slots[idx].fd >= 0 && w.slots[idx].gen == gen {
+                    w.handle_readable(idx, gen, mut wake_now, mut wake_valid)
+                }
+            }
+            if ev.writable {
+                if idx < w.slots.len() && w.slots[idx].fd >= 0 && w.slots[idx].gen == gen {
+                    w.handle_writable(idx, gen)
+                }
+            }
+            if ev.error {
+                if idx < w.slots.len() && w.slots[idx].fd >= 0 && w.slots[idx].gen == gen {
+                    w.close_slot_at(idx)
+                }
+            }
+        }
+        if accept_failed { break }
+    }
+    unary_worker_shutdown<H>(move w)
+    if loop_err is .Some(err) { fail err }
+}
+
+priv fn unary_worker_shared<H: FastUnaryHandler>(
+    worker_id: u64,
+    listener: i32,
+    wakers: std.sync.Channel<RcWorkerWake>,
+    stop: std.sync.WaitFlag,
+    root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    stop_wake: Vec<std.sys.UringWake>,
+    publish: bool,
+    allow_uring: bool,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    // On Linux, prefer io_uring only when both Net (native socket fd) and Poll (kernel-backed
+    // Poller) are host-backed so virtual Net layers and mock Poll layers are never bypassed.
+    if allow_uring && std.os.linux() && listener >= 0 {
+        if rc_stopping(stop) { return }
+        if http.uring.is_native_fd(listener) {
+            let probe = std.sys.Poll.open()?
+            let is_system_poller = probe.is_system()
+            std.sys.Poll.close(mut probe)?
+            if is_system_poller {
+                match try_run_unary_uring(worker_id, listener, stop, stop_wake, make_handler)? {
+                    .Stopped => return,
+                    .Unavailable => if rc_stopping(stop) { return },
+                }
+            }
+        }
+    }
+    let inboxes = rc_inboxes_new(1u64)
+    let no_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        run_unary_worker<H>(worker_id, listener, inboxes, wakers, stop, root_err, no_wake, publish, make_handler)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    rc_finish_single_inbox(move inboxes, move no_wake, move outcome)?
+}
+
+priv fn unary_worker_in_place<H: FastUnaryHandler>(
+    worker_id: u64,
+    listener: i32,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let stop_wake: Vec<std.sys.UringWake> = Vec.new_linear<std.sys.UringWake>()
+    let outcome: std.Result<(), std.sys.IoError> = try {
+        unary_worker_shared<H>(worker_id, listener, wakers, stop, root_err, stop_wake, false, true, make_handler)?
+        std.Result.Ok { value: () }
+    } catch {
+        err => std.Result.Err { error: err }
+    }
+    std.Vec.drain_with<std.sys.UringWake>(move stop_wake, |move w: std.sys.UringWake| { std.sys.UringWake.close(move w) })
+    rc_finish_in_place(move wakers, move stop, move root_err, move outcome)?
+}
+
+/// Runs `listeners.len()` independent `FastUnaryHandler` shard workers sharing a stop flag,
+/// poll wake channel, and (on Linux when >1 shard) a sealed `UringWake` `eventfd` so siblings
+/// blocked inside `io_uring_enter` wake immediately when any shard exits.
+priv fn serve_unary_shards<H: FastUnaryHandler>(
+    listeners: Vec<i32>,
+    make_handler: |u64| -> H from {},
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count: u64 = listeners.len()
+    if count == 0u64 { return }
+    let wakers: std.sync.Channel<RcWorkerWake> = std.sync.Channel.new<RcWorkerWake>(0u64)
+    let stop = std.sync.WaitFlag.new()
+    let stop_wake: Vec<std.sys.UringWake> = Vec.new_linear<std.sys.UringWake>()
+    if count > 1u64 && std.os.linux() {
+        for lid in listeners {
+            if lid < 0 { continue }
+            let lf: std.os.Fd = std.os.from_raw(lid)
+            let opened: Option<std.sys.UringWake> = match std.sys.Net.native_fd(lf) {
+                .Some { value: lnat } => std.sys.UringWake.open(lnat),
+                .None => Option.None,
+            }
+            let _ = std.os.into_raw(move lf)
+            match move opened {
+                .Some { value: w } => stop_wake.push_linear(move w),
+                .None => (),
+            }
+            break
+        }
+    }
+    // Only allow io_uring in multi-shard mode when we hold a UringWake handle to interrupt siblings.
+    let allow_uring: bool = count <= 1u64 || stop_wake.len_linear() > 0u64
+    let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
+    let first_err: Option<std.sys.IoError> = scope {
+        let jobs: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear()
+        for i in 0..count {
+            let lid: i32 = listeners[i]
+            let job: std.tasks.Task<(), std.sys.IoError> = fork {
+                let res: std.Result<(), std.sys.IoError> = try {
+                    unary_worker_shared<H>(i, lid, wakers, stop, root_err, stop_wake, true, allow_uring, make_handler)?
+                    std.Result.Ok { value: () }
+                } catch {
+                    err => std.Result.Err { error: err }
+                }
+                rc_shard_stop(res, wakers, stop, root_err)
+                if stop_wake.len_linear() > 0u64 { stop_wake[0].signal() }
+                match res {
+                    .Ok { .. } => (),
+                    .Err { error } => fail error,
+                }
+            }
+            jobs.push_linear(move job)
+        }
+        rc_join_io_jobs(move jobs, Option.None)
+    }
+    std.Vec.drain_with<std.sys.UringWake>(move stop_wake, |move w: std.sys.UringWake| { std.sys.UringWake.close(move w) })
+    rc_finish_shards(move wakers, move stop, move root_err, move first_err)?
+}
+
+// Package-private helpers for sibling grpc tests (private inherent methods are file-scoped).
+priv fn rc_t_unary_on_data_slice<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, start: u64, stop: u64, end_stream: bool, mut scratch: std.bytes.Bytes) {
+    s.on_data_slice(stream, start, stop, end_stream, mut scratch)
+}
+priv fn rc_t_unary_on_data_bytes<H: FastUnaryHandler>(mut s: UnarySlot<H>, stream: u32, move bytes: Vec<u8>, end_stream: bool, mut scratch: std.bytes.Bytes) {
+    s.on_data_bytes(stream, move bytes, end_stream, mut scratch)
+}
+priv fn rc_t_unary_add_conn<H: FastUnaryHandler>(mut w: UnaryWorker<H>, fd: i32, move handler: H) -> bool needs { std.sys.Net, std.sys.Poll } {
+    w.add_connection(fd, move handler)
+}
+priv fn rc_t_unary_readable<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64, gen: u64, mut now: u64, mut nv: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.handle_readable(idx, gen, mut now, mut nv)
+}
+priv fn rc_t_unary_writable<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64, gen: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.handle_writable(idx, gen)
+}
+priv fn rc_t_unary_expire_all<H: FastUnaryHandler>(mut w: UnaryWorker<H>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.expire_all(now)
+}

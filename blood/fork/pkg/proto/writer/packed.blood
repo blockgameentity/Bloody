@@ -1,0 +1,404 @@
+// Kernel: sum_varint_len_* and write_packed_*_body use SIMD threshold-popcount sizing, 8-lane single-byte packing, and length-dependent wide varint stores, with scalar tails.
+// Reference: pkg/proto/packed_tests.blood#ref_encode_packed_varints
+// Test: pkg/proto/packed_tests.blood#packed varint encoders and sizers match ref_encode_packed_varints across thresholds and lengths
+/// Packed varint body encoders, SIMD extra-byte counters, and `sum_varint_len_*` helpers.
+namespace proto
+
+/// Gathers byte 0 of each little-endian 32-bit lane in `bytes` into one `u32`.
+@inline(always)
+priv fn pack_low_bytes(bytes: [u8; 16]) -> u32 {
+    let mask = std.simd.u8x16.from_array(PACK4_U8)
+    let shuffled = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), mask)
+    let scratch = [0u8; 16]
+    std.simd.u8x16.store(shuffled, mut scratch, 0)
+    std.bytes.load_u32_le(scratch, 0)
+}
+
+@inline(always)
+priv fn pack_u32x4(v: simd<u32, 4>) -> u32 {
+    let scratch = [0u8; 16]
+    std.simd.u32x4.store(v, mut scratch, 0)
+    pack_low_bytes(scratch)
+}
+
+@inline(always)
+priv fn pack_i32x4(v: simd<i32, 4>) -> u32 {
+    let scratch = [0u8; 16]
+    std.simd.i32x4.store(v, mut scratch, 0)
+    pack_low_bytes(scratch)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_u32x4_pair(lo: simd<u32, 4>, hi: simd<u32, 4>) -> u64 {
+    pack_u32x4(lo).to_u64() | (pack_u32x4(hi).to_u64() << 32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_i32x4_pair(lo: simd<i32, 4>, hi: simd<i32, 4>) -> u64 {
+    pack_i32x4(lo).to_u64() | (pack_i32x4(hi).to_u64() << 32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_encode_i32x4(v: simd<i32, 4>) -> simd<i32, 4> {
+    (v << 1i32) ^ (v >> 31i32)
+}
+
+/// Element-level encoding hooks shared by all six packed varint body writers and length sizers.
+/// `fast_slack` is the maximum number of bytes `store_fast` may write at `offset`: 8 for `uint32`
+/// and `sint32` (even though their encoded length is at most 5), and 10 for `int32` and 64-bit.
+priv trait VarintEncoder<T> {
+    fn fast_slack(e: Self) -> u64
+    fn to_wire_u64(e: Self, value: T) -> u64
+    fn pack_eight(e: Self, values: [T], at: u64) -> u64
+    fn store_fast(e: Self, mut dst: [u8], offset: u64, value: T) -> u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_eight_scalar<T: Copy, E: VarintEncoder<T>>(encoder: E, values: [T], at: u64) -> u64 {
+    VarintEncoder.to_wire_u64(encoder, values[at])
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 1]) << 8)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 2]) << 16)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 3]) << 24)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 4]) << 32)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 5]) << 40)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 6]) << 48)
+        | (VarintEncoder.to_wire_u64(encoder, values[at + 7]) << 56)
+}
+
+@derive(Copy) priv struct VarintEncoder.Uint64 {}
+@derive(Copy) priv struct VarintEncoder.Uint32 {}
+@derive(Copy) priv struct VarintEncoder.Int64 {}
+@derive(Copy) priv struct VarintEncoder.Int32 {}
+@derive(Copy) priv struct VarintEncoder.Sint32 {}
+@derive(Copy) priv struct VarintEncoder.Sint64 {}
+
+impl VarintEncoder<u64> for VarintEncoder.Uint64 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 10 }
+    @inline(always) fn to_wire_u64(_e: Self, value: u64) -> u64 { value }
+    @inline(always) fn pack_eight(e: Self, values: [u64], at: u64) -> u64 { pack_eight_scalar(e, values, at) }
+    @inline(always) fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: u64) -> u64 {
+        store_varint_fast(mut dst, offset, value)
+    }
+}
+
+impl VarintEncoder<u32> for VarintEncoder.Uint32 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 8 }
+    @inline(always) fn to_wire_u64(_e: Self, value: u32) -> u64 { value.to_u64() }
+    @inline(always) @overflow(wrap)
+    fn pack_eight(_e: Self, values: [u32], at: u64) -> u64 {
+        pack_u32x4_pair(std.simd.u32x4.load_slice(values, at), std.simd.u32x4.load_slice(values, at + 4))
+    }
+    @inline(always) fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: u32) -> u64 {
+        store_varint32_fast(mut dst, offset, value)
+    }
+}
+
+impl VarintEncoder<i64> for VarintEncoder.Int64 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 10 }
+    @inline(always) fn to_wire_u64(_e: Self, value: i64) -> u64 { value.to_u64() }
+    @inline(always) fn pack_eight(e: Self, values: [i64], at: u64) -> u64 { pack_eight_scalar(e, values, at) }
+    @inline(always) fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: i64) -> u64 {
+        store_varint_fast(mut dst, offset, value.to_u64())
+    }
+}
+
+impl VarintEncoder<i32> for VarintEncoder.Int32 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 10 }
+    @inline(always) fn to_wire_u64(_e: Self, value: i32) -> u64 { value.to_i64().to_u64() }
+    @inline(always) @overflow(wrap)
+    fn pack_eight(_e: Self, values: [i32], at: u64) -> u64 {
+        pack_i32x4_pair(std.simd.i32x4.load_slice(values, at), std.simd.i32x4.load_slice(values, at + 4))
+    }
+    @inline(always) @overflow(wrap)
+    fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: i32) -> u64 {
+        if value >= 0 { return store_varint32_fast(mut dst, offset, value.to_u32()) }
+        // Negative `int32` always sign-extends to 10 bytes: `0xffff_fff0_8080_8080` sets the
+        // continuation bits on bytes 0..=3 plus the sign and continuation bits on bytes 4..=7,
+        // and `0x01ff` writes the trailing `0xff, 0x01` in little-endian order.
+        let bits = value.to_u32().to_u64()
+        let low_bytes = spread4(bits) | ((bits & 0xf000_0000) << 4) | 0xffff_fff0_8080_8080
+        std.bytes.store_u64_le_slice(mut dst, offset, low_bytes)
+        std.bytes.store_u16_le_slice(mut dst, offset + 8, 0x01ff)
+        offset + 10
+    }
+}
+
+impl VarintEncoder<i32> for VarintEncoder.Sint32 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 8 }
+    @inline(always) fn to_wire_u64(_e: Self, value: i32) -> u64 { zigzag32(value).to_u64() }
+    @inline(always) @overflow(wrap)
+    fn pack_eight(_e: Self, values: [i32], at: u64) -> u64 {
+        let lo = zigzag_encode_i32x4(std.simd.i32x4.load_slice(values, at))
+        let hi = zigzag_encode_i32x4(std.simd.i32x4.load_slice(values, at + 4))
+        pack_i32x4_pair(lo, hi)
+    }
+    @inline(always) fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: i32) -> u64 {
+        store_varint32_fast(mut dst, offset, zigzag32(value))
+    }
+}
+
+impl VarintEncoder<i64> for VarintEncoder.Sint64 {
+    @inline(always) fn fast_slack(_e: Self) -> u64 { 10 }
+    @inline(always) fn to_wire_u64(_e: Self, value: i64) -> u64 { zigzag64(value) }
+    @inline(always) fn pack_eight(e: Self, values: [i64], at: u64) -> u64 { pack_eight_scalar(e, values, at) }
+    @inline(always) fn store_fast(_e: Self, mut dst: [u8], offset: u64, value: i64) -> u64 {
+        store_varint_fast(mut dst, offset, zigzag64(value))
+    }
+}
+
+/// Encodes `values` into an exact-sized `dst` slice. When `dst.len() == values.len()`, every
+/// element fits in one byte so `pack_eight` emits 8 bytes per store.
+@inline(always)
+@overflow(wrap)
+priv fn write_packed_body<T: Copy, E: VarintEncoder<T>>(mut dst: [u8], values: [T], encoder: E) {
+    let total = dst.len()
+    let n = values.len()
+    if total == n {
+        let i = 0u64
+        while n - i >= 8 {
+            std.bytes.store_u64_le_slice(mut dst, i, VarintEncoder.pack_eight(encoder, values, i))
+            i += 8
+        }
+        while i < n {
+            dst[i] = VarintEncoder.to_wire_u64(encoder, values[i]).to_u8()
+            i += 1
+        }
+        return
+    }
+    let offset = 0u64
+    let i = 0u64
+    let slack = VarintEncoder.fast_slack(encoder)
+    if total >= slack {
+        let fast_end = total - slack
+        while i < n && offset <= fast_end {
+            offset = VarintEncoder.store_fast(encoder, mut dst, offset, values[i])
+            i += 1
+        }
+    }
+    while i < n {
+        offset = store_varint_exact(mut dst, offset, VarintEncoder.to_wire_u64(encoder, values[i]))
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn write_packed_u64_body(mut dst: [u8], values: [u64]) {
+    write_packed_body(mut dst, values, VarintEncoder.Uint64 {})
+}
+
+@inline(always)
+priv fn write_packed_u32_body(mut dst: [u8], values: [u32]) {
+    write_packed_body(mut dst, values, VarintEncoder.Uint32 {})
+}
+
+@inline(always)
+priv fn write_packed_i64_body(mut dst: [u8], values: [i64]) {
+    write_packed_body(mut dst, values, VarintEncoder.Int64 {})
+}
+
+@inline(always)
+priv fn write_packed_i32_body(mut dst: [u8], values: [i32]) {
+    write_packed_body(mut dst, values, VarintEncoder.Int32 {})
+}
+
+@inline(always)
+priv fn write_packed_sint32_body(mut dst: [u8], values: [i32]) {
+    write_packed_body(mut dst, values, VarintEncoder.Sint32 {})
+}
+
+@inline(always)
+priv fn write_packed_sint64_body(mut dst: [u8], values: [i64]) {
+    write_packed_body(mut dst, values, VarintEncoder.Sint64 {})
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_varint_len64<T: Copy, E: VarintEncoder<T>>(encoder: E, values: [T]) -> u64 {
+    let n = values.len()
+    let total = 0u64
+    let i = 0u64
+    while n - i >= 4 {
+        let a = VarintEncoder.to_wire_u64(encoder, values[i])
+        let b = VarintEncoder.to_wire_u64(encoder, values[i + 1])
+        let c = VarintEncoder.to_wire_u64(encoder, values[i + 2])
+        let d = VarintEncoder.to_wire_u64(encoder, values[i + 3])
+        if ((a | b | c | d) & ~127u64) == 0 {
+            total += 4
+        } else {
+            total += varint_len(a) + varint_len(b) + varint_len(c) + varint_len(d)
+        }
+        i += 4
+    }
+    while i < n {
+        total += varint_len(VarintEncoder.to_wire_u64(encoder, values[i]))
+        i += 1
+    }
+    total
+}
+
+/// Minimum unsigned values requiring 2, 3, 4, and 5 varint bytes.
+priv const VARINT_THRESHOLDS: [i32; 4] = [1 << 7, 1 << 14, 1 << 21, 1 << 28]
+
+/// Minimum folded `sint32` magnitudes requiring 2, 3, 4, and 5 zigzag varint bytes.
+priv const SINT32_THRESHOLDS: [i32; 4] = [1 << 6, 1 << 13, 1 << 20, 1 << 27]
+
+/// Packs four 8-lane threshold masks into one `u32` so a single popcount totals extra bytes.
+@inline(always)
+@overflow(wrap)
+priv fn count_threshold_masks(
+    at_least_two: simd<bool, 8>,
+    at_least_three: simd<bool, 8>,
+    at_least_four: simd<bool, 8>,
+    at_least_five: simd<bool, 8>,
+) -> u64 {
+    let packed = at_least_two.bitmask()
+        | (at_least_three.bitmask() << 8)
+        | (at_least_four.bitmask() << 16)
+        | (at_least_five.bitmask() << 24)
+    packed.popcount().to_u64()
+}
+
+/// Counts how many of the four byte-length thresholds each lane meets or exceeds.
+@inline(always)
+priv fn count_at_least_i32x8(v: simd<i32, 8>, thresholds: [i32; 4]) -> u64 {
+    count_threshold_masks(
+        v >= std.simd.i32x8.splat(thresholds[0]),
+        v >= std.simd.i32x8.splat(thresholds[1]),
+        v >= std.simd.i32x8.splat(thresholds[2]),
+        v >= std.simd.i32x8.splat(thresholds[3]),
+    )
+}
+
+@inline(always)
+priv fn has_multibyte_i32x8(v: simd<i32, 8>) -> bool {
+    ((v >= std.simd.i32x8.splat(128)) | (v < std.simd.i32x8.splat(0))).any()
+}
+
+/// 8-lane SIMD extra-byte sizing hooks (bytes beyond the mandatory first byte per element).
+priv trait VarintSizer32<T, V> {
+    fn load(s: Self, values: [T], at: u64) -> V
+    fn has_multibyte(s: Self, v: V) -> bool
+    fn has_multibyte_four(s: Self, v0: V, v1: V, v2: V, v3: V) -> bool
+    fn extra_bytes(s: Self, v: V) -> u64
+}
+
+impl VarintSizer32<u32, simd<u32, 8>> for VarintEncoder.Uint32 {
+    @inline(always) fn load(_s: Self, values: [u32], at: u64) -> simd<u32, 8> {
+        std.simd.u32x8.load_slice(values, at)
+    }
+    @inline(always) fn has_multibyte(_s: Self, v: simd<u32, 8>) -> bool {
+        (v >= std.simd.u32x8.splat(128)).any()
+    }
+    @inline(always) fn has_multibyte_four(_s: Self, v0: simd<u32, 8>, v1: simd<u32, 8>, v2: simd<u32, 8>, v3: simd<u32, 8>) -> bool {
+        (((v0 | v1) | (v2 | v3)) >= std.simd.u32x8.splat(128)).any()
+    }
+    @inline(always) fn extra_bytes(_s: Self, v: simd<u32, 8>) -> u64 {
+        count_threshold_masks(
+            v >= std.simd.u32x8.splat(VARINT_THRESHOLDS[0].to_u32()),
+            v >= std.simd.u32x8.splat(VARINT_THRESHOLDS[1].to_u32()),
+            v >= std.simd.u32x8.splat(VARINT_THRESHOLDS[2].to_u32()),
+            v >= std.simd.u32x8.splat(VARINT_THRESHOLDS[3].to_u32()),
+        )
+    }
+}
+
+impl VarintSizer32<i32, simd<i32, 8>> for VarintEncoder.Int32 {
+    @inline(always) fn load(_s: Self, values: [i32], at: u64) -> simd<i32, 8> {
+        std.simd.i32x8.load_slice(values, at)
+    }
+    @inline(always) fn has_multibyte(_s: Self, v: simd<i32, 8>) -> bool {
+        has_multibyte_i32x8(v)
+    }
+    @inline(always) fn has_multibyte_four(_s: Self, v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>) -> bool {
+        has_multibyte_i32x8((v0 | v1) | (v2 | v3))
+    }
+    @inline(always) @overflow(wrap)
+    fn extra_bytes(_s: Self, v: simd<i32, 8>) -> u64 {
+        let negative = (v < std.simd.i32x8.splat(0)).bitmask().popcount().to_u64()
+        count_at_least_i32x8(v, VARINT_THRESHOLDS) + negative * 9
+    }
+}
+
+impl VarintSizer32<i32, simd<i32, 8>> for VarintEncoder.Sint32 {
+    @inline(always) fn load(_s: Self, values: [i32], at: u64) -> simd<i32, 8> {
+        std.simd.i32x8.load_slice(values, at)
+    }
+    @inline(always) @overflow(wrap)
+    fn has_multibyte(_s: Self, v: simd<i32, 8>) -> bool {
+        // `v` is in `-64..=63` (1-byte zigzag) iff wrapping `v + 64` is in `0..=127`.
+        has_multibyte_i32x8(v + std.simd.i32x8.splat(64))
+    }
+    @inline(always) @overflow(wrap)
+    fn has_multibyte_four(_s: Self, v0: simd<i32, 8>, v1: simd<i32, 8>, v2: simd<i32, 8>, v3: simd<i32, 8>) -> bool {
+        let bias = std.simd.i32x8.splat(64)
+        has_multibyte_i32x8(((v0 + bias) | (v1 + bias)) | ((v2 + bias) | (v3 + bias)))
+    }
+    @inline(always) fn extra_bytes(_s: Self, v: simd<i32, 8>) -> u64 {
+        let magnitude = std.simd.i32x8.select(v < std.simd.i32x8.splat(0), ~v, v)
+        count_at_least_i32x8(magnitude, SINT32_THRESHOLDS)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_varint_len32<T: Copy, V: Copy, S: VarintEncoder<T> + VarintSizer32<T, V>>(
+    sizer: S,
+    values: [T],
+) -> u64 {
+    let n = values.len()
+    let extra = 0u64
+    let i = 0u64
+    while n - i >= 32 {
+        let v0 = VarintSizer32.load(sizer, values, i)
+        let v1 = VarintSizer32.load(sizer, values, i + 8)
+        let v2 = VarintSizer32.load(sizer, values, i + 16)
+        let v3 = VarintSizer32.load(sizer, values, i + 24)
+        if VarintSizer32.has_multibyte_four(sizer, v0, v1, v2, v3) {
+            extra += VarintSizer32.extra_bytes(sizer, v0)
+                + VarintSizer32.extra_bytes(sizer, v1)
+                + VarintSizer32.extra_bytes(sizer, v2)
+                + VarintSizer32.extra_bytes(sizer, v3)
+        }
+        i += 32
+    }
+    while n - i >= 8 {
+        let v = VarintSizer32.load(sizer, values, i)
+        if VarintSizer32.has_multibyte(sizer, v) {
+            extra += VarintSizer32.extra_bytes(sizer, v)
+        }
+        i += 8
+    }
+    while i < n {
+        extra += varint_len(VarintEncoder.to_wire_u64(sizer, values[i])) - 1
+        i += 1
+    }
+    n + extra
+}
+
+priv fn sum_varint_len_u64(values: [u64]) -> u64 {
+    sum_varint_len64(VarintEncoder.Uint64 {}, values)
+}
+
+priv fn sum_varint_len_u32(values: [u32]) -> u64 {
+    sum_varint_len32(VarintEncoder.Uint32 {}, values)
+}
+
+priv fn sum_varint_len_i64(values: [i64]) -> u64 {
+    sum_varint_len64(VarintEncoder.Int64 {}, values)
+}
+
+priv fn sum_varint_len_i32(values: [i32]) -> u64 {
+    sum_varint_len32(VarintEncoder.Int32 {}, values)
+}
+
+priv fn sum_varint_len_sint32(values: [i32]) -> u64 {
+    sum_varint_len32(VarintEncoder.Sint32 {}, values)
+}
+
+priv fn sum_varint_len_sint64(values: [i64]) -> u64 {
+    sum_varint_len64(VarintEncoder.Sint64 {}, values)
+}

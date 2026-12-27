@@ -1,0 +1,1340 @@
+/// Low-level JSON emission and pretty-printing: escaped strings, numbers, literals, and lengths.
+///
+/// Pick `std.json.encode` / `encode_pretty` for `@derive(std.Json)` types, or `std.json.Writer`
+/// (`std/json/writer.blood`) for dynamic streaming output with automatic commas, colons, and
+/// rollback scopes. Use the helpers here when implementing `std.Json.to_json` or writing straight
+/// into a buffer: `put*` counts/writes into a fixed `mut [u8]` at `mut at`, `push*` appends into
+/// a growable `std.bytes.Bytes`, `*_encoded_len` computes exact quoted byte lengths, and
+/// `format_pretty*` indents existing RFC 8259 JSON text.
+namespace std;
+
+/// SWAR escape mask (`"`, `\`, `< 0x20`), ignoring `0x7f` and UTF-8 bytes `>= 0x80` via `& ~w`.
+@inline @overflow(wrap)
+priv fn swar_esc(w: u64) -> u64 {
+    ((((w ^ 0x2222_2222_2222_2222) - 0x0101_0101_0101_0101)
+        | ((w ^ 0x5c5c_5c5c_5c5c_5c5c) - 0x0101_0101_0101_0101)
+        | (w - 0x2020_2020_2020_2020)) & ~w) & 0x8080_8080_8080_8080
+}
+
+@inline @overflow(wrap)
+priv fn swar_esc32(w: u32) -> u32 {
+    ((((w ^ 0x2222_2222) - 0x0101_0101)
+        | ((w ^ 0x5c5c_5c5c) - 0x0101_0101)
+        | (w - 0x2020_2020)) & ~w) & 0x8080_8080
+}
+
+/// The lanes of `x` a JSON string escapes (`"`, `\`, `< 0x20`).
+@inline(always)
+priv fn esc_lanes16(x: simd<u8, 16>) -> simd<bool, 16> {
+    (x < std.simd.u8x16.splat(32u8)) | (x == std.simd.u8x16.splat(34u8)) | (x == std.simd.u8x16.splat(92u8))
+}
+
+/// [[std.json.find_escape]] past its inline case: `bytes.len - from > 16`.
+@overflow(wrap)
+priv fn find_escape_wide(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let at: u64 = from
+    if n - at <= 32 {
+        let m0: u32 = esc_lanes16(std.simd.u8x16.load(bytes, at)).bitmask()
+        if m0 != 0u32 { return at + m0.trailing_zeros().to_u64() }
+        let m1: u32 = esc_lanes16(std.simd.u8x16.load(bytes, n - 16)).bitmask()
+        if m1 != 0u32 { return (n - 16) + m1.trailing_zeros().to_u64() }
+        return n
+    }
+    let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+    let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+    let x0: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+    let m0: u32 = ((x0 < v32) | (x0 == vq) | (x0 == vb)).bitmask()
+    if m0 != 0u32 { return at + m0.trailing_zeros().to_u64() }
+    at += 32
+    if n >= 128 {
+        let lim128: u64 = n - 128
+        while at <= lim128 {
+            let x0: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+            let x1: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 32)
+            let x2: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 64)
+            let x3: simd<u8, 32> = std.simd.u8x32.load(bytes, at + 96)
+            let h0: simd<bool, 32> = (x0 < v32) | (x0 == vq) | (x0 == vb)
+            let h1: simd<bool, 32> = (x1 < v32) | (x1 == vq) | (x1 == vb)
+            let h2: simd<bool, 32> = (x2 < v32) | (x2 == vq) | (x2 == vb)
+            let h3: simd<bool, 32> = (x3 < v32) | (x3 == vq) | (x3 == vb)
+            // The 32-byte loop below places the hit: merging four lane masks here costs far more.
+            if ((h0 | h1) | (h2 | h3)).bitmask() != 0u32 { break }
+            at += 128
+        }
+    }
+    let lim32: u64 = n - 32
+    while at <= lim32 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+        let pm: u32 = ((x < v32) | (x == vq) | (x == vb)).bitmask()
+        if pm != 0u32 { return at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    if at < n {
+        let x: simd<u8, 32> = std.simd.u8x32.load(bytes, lim32)
+        let pm: u32 = ((x < v32) | (x == vq) | (x == vb)).bitmask()
+        if pm != 0u32 { return lim32 + pm.to_u64().trailing_zeros() }
+    }
+    n
+}
+
+/// First offset in `bytes[from..bytes.len]` that requires RFC 8259 JSON string escaping
+/// (`0x00..0x1f`, `"`, or `\`), or `bytes.len` when none does. Leaves `0x7f` (DEL) and UTF-8
+/// bytes `>= 0x80` unescaped. Handles `<= 16` B slices inline via overlapping SWAR and delegates
+/// longer runs to `u8x16` / 128-byte `u8x32` SIMD scanning.
+@inline @overflow(wrap)
+pub fn std.json.find_escape(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    if from >= n { return n }
+    let rem: u64 = n - from
+    if rem <= 16 {
+        if rem >= 8 {
+            let h0: u64 = swar_esc(std.bytes.load_u64_le(bytes, from))
+            if h0 != 0 { return from + (h0.trailing_zeros() >> 3) }
+            let h1: u64 = swar_esc(std.bytes.load_u64_le(bytes, n - 8))
+            if h1 != 0 { return (n - 8) + (h1.trailing_zeros() >> 3) }
+            return n
+        }
+        if rem >= 4 {
+            let h0: u32 = swar_esc32(std.bytes.load_u32_le(bytes, from))
+            if h0 != 0u32 { return from + (h0.trailing_zeros() >> 3).to_u64() }
+            let h1: u32 = swar_esc32(std.bytes.load_u32_le(bytes, n - 4))
+            if h1 != 0u32 { return (n - 4) + (h1.trailing_zeros() >> 3).to_u64() }
+            return n
+        }
+        if needs_json_escape(bytes[from]) { return from }
+        if rem >= 2 && needs_json_escape(bytes[from + 1]) { return from + 1 }
+        if rem == 3 && needs_json_escape(bytes[from + 2]) { return from + 2 }
+        return n
+    }
+    find_escape_wide(bytes, from)
+}
+
+/// Saturating cursor advance (`at` never wraps past `std.u64.MAX`).
+@inline @overflow(wrap)
+priv fn sat_add_at(mut at: u64, add: u64) {
+    at = if add <= std.u64.MAX - at { at + add } else { std.u64.MAX }
+}
+
+@inline @overflow(wrap)
+priv fn json_put_byte(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len { out[at] = b; at += 1 }
+    else if at < std.u64.MAX { at += 1 }
+}
+
+/// Copies `count < 8` bytes from `src[from..]` into `dst[at..]` and returns `at + count`.
+@inline(always) @overflow(wrap)
+priv fn copy_tiny_bytes(mut dst: [u8], at: u64, src: [u8], from: u64, count: u64) -> u64 {
+    if count >= 4 {
+        store_u32_le(mut dst, at, std.bytes.load_u32_le(src, from))
+        store_u32_le(mut dst, at + count - 4, std.bytes.load_u32_le(src, from + count - 4))
+    } else if count == 2 {
+        dst[at] = src[from]; dst[at + 1] = src[from + 1]
+    } else if count == 1 {
+        dst[at] = src[from]
+    } else if count == 3 {
+        dst[at] = src[from]; dst[at + 1] = src[from + 1]; dst[at + 2] = src[from + 2]
+    }
+    at + count
+}
+
+/// Writes `src[from..to]` at `at` and advances `at` past all of it (saturating past `out.len`).
+@inline @overflow(wrap)
+priv fn put_range(mut out: [u8], mut at: u64, src: [u8], from: u64, to: u64) {
+    let n: u64 = to - from
+    if at >= out.len { sat_add_at(mut at, n); return }
+    let room: u64 = out.len - at
+    copy_bytes_range(mut out, at, src, from, if n < room { n } else { room })
+    at += n
+}
+
+/// Writes the bytes of `s` as they are.
+@inline @overflow(wrap)
+pub fn std.json.put(mut out: [u8], mut at: u64, s: str) {
+    put_range(mut out, mut at, s, 0, s.len)
+}
+
+/// Writes `s` as one complete JSON value, unquoted: what `@std.Json(raw: true)` writes and
+/// [[std.json.raw_value_at]] reads back. Refuses `std.json.Bad` unless `s` is exactly one
+/// well-formed JSON value in UTF-8 with nothing but whitespace after it, so a raw field can
+/// never splice broken text — or a second value that injects a member — into a document.
+/// Nothing is written on refusal, so `at` does not move.
+pub fn std.json.put_raw(mut out: [u8], mut at: u64, s: str) fails { std.json.Bad } {
+    let end: u64 = 0
+    std.json.skip_value(s, mut end)?
+    if std.json.skip_ws(s, end) < s.len || !std.bytes.is_valid_utf8(s) {
+        fail std.json.Bad { at: end, field: .None, expected: "one complete JSON value in UTF-8, with only whitespace after it", found: std.json.Token.Str }
+    }
+    std.json.put(mut out, mut at, s)
+}
+
+/// The writer `@derive(std.Json)` emits for a `raw` field: [[std.json.put_raw]]'s validated
+/// write, or the JSON literal `null` when the text is not one complete JSON value. `to_json`
+/// cannot fail, so a value the field cannot spell is refused as `null` rather than passed
+/// through as broken or injected JSON.
+@inline @overflow(wrap)
+pub fn std.json.put_raw_or_null(mut out: [u8], mut at: u64, s: str) {
+    let _ = try { std.json.put_raw(mut out, mut at, s)? } catch { std.json.Bad { .. } => { std.json.put(mut out, mut at, "null") } }
+}
+
+/// Writes the `len <= 8` bytes of a literal packed little-endian in `w` where they do not all
+/// fit, counting the rest. A packed word, not a `str`, so the callers' fast paths drop nothing.
+@cold
+priv fn put_literal_slow(mut out: [u8], pos: u64, w: u64, len: u64) -> u64 {
+    let at: u64 = pos
+    put_packed_slow(mut out, mut at, w, 0, 0, len)
+    at
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_null_at(mut out: [u8], pos: u64) -> u64 {
+    if pos <= out.len && out.len - pos >= 4 { store_u32_le(mut out, pos, 0x6c6c_756eu32); pos + 4 }
+    else { put_literal_slow(mut out, pos, 0x6c6c_756e, 4) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_bool_at(value: bool, mut out: [u8], pos: u64) -> u64 {
+    if value {
+        if pos <= out.len && out.len - pos >= 4 { store_u32_le(mut out, pos, 0x6575_7274u32); pos + 4 }
+        else { put_literal_slow(mut out, pos, 0x6575_7274, 4) }
+    } else if pos <= out.len && out.len - pos >= 5 {
+        store_u32_le(mut out, pos, 0x736c_6166u32); out[pos + 4] = 'e'; pos + 5
+    } else {
+        put_literal_slow(mut out, pos, 0x65_736c_6166, 5)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_null(mut out: [u8], mut at: u64) {
+    at = put_null_at(mut out, at)
+}
+
+@inline(always) @overflow(wrap)
+priv fn put_bool(value: bool, mut out: [u8], mut at: u64) {
+    at = put_bool_at(value, mut out, at)
+}
+
+@cold @overflow(wrap)
+priv fn put_packed_slow(mut out: [u8], mut at: u64, w0: u64, w1: u64, w2: u64, len: u64) {
+    let tmp: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut tmp, 0, w0)
+    std.bytes.store_u64_le_slice(mut tmp, 8, w1)
+    std.bytes.store_u64_le_slice(mut tmp, 16, w2)
+    put_range(mut out, mut at, tmp, 0, len)
+}
+
+/// Writes the `len <= 24` text bytes packed little-endian in `(w0, w1, w2)` at `at` exactly
+/// (overlapping word stores, nothing past `at + len`), counting what does not fit.
+@inline @overflow(wrap)
+priv fn put_packed(mut out: [u8], mut at: u64, w0: u64, w1: u64, w2: u64, len: u64) {
+    if at >= out.len { sat_add_at(mut at, len); return }
+    if out.len - at < len {
+        put_packed_slow(mut out, mut at, w0, w1, w2, len)
+        return
+    }
+    let end: u64 = at + len
+    if len > 16 {
+        let sh: u64 = (len - 16) << 3
+        store_u64_le(mut out, at, w0)
+        store_u64_le(mut out, at + 8, w1)
+        store_u64_le(mut out, end - 8, if sh == 64 { w2 } else { (w1 >> (sh & 63)) | (w2 << ((64 - sh) & 63)) })
+    } else if len > 8 {
+        let sh: u64 = (len - 8) << 3
+        store_u64_le(mut out, at, w0)
+        store_u64_le(mut out, end - 8, if sh == 64 { w1 } else { (w0 >> (sh & 63)) | (w1 << ((64 - sh) & 63)) })
+    } else if len >= 4 {
+        store_u32_le(mut out, at, w0.to_u32())
+        store_u32_le(mut out, end - 4, (w0 >> (((len - 4) << 3) & 63)).to_u32())
+    } else {
+        for i in 0..len { out[at + i] = (w0 >> ((i << 3) & 63)).to_u8() }
+    }
+    at = end
+}
+
+/// Writes `x` as serde_json writes an `f64` (the `zmij` crate's `format_finite`): the shortest
+/// decimal that reads back as `x`, the nearest of those, plain from `0.00001` up to 16 integer
+/// digits (`100.0`, `0.00012`), else `1.5e-7` / `1e+16`; NaN and the infinities write `null`.
+@overflow(wrap)
+pub fn std.json.put_f64(mut out: [u8], mut at: u64, x: f64) {
+    let bits: u64 = x.to_bits()
+    let neg: bool = (bits >> 63) != 0
+    let ieee_exp: u64 = (bits >> 52) & 0x7ff
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffff
+    if ieee_exp == 0x7ff { put_null(mut out, mut at); return }
+    if ieee_exp == 0 && ieee_mant == 0 {
+        let (z0, _, _, zlen): (u64, u64, u64, u64) = dbx_sign(neg, 0x30_2e30, 0, 0, 3)
+        put_packed(mut out, mut at, z0, 0, 0, zlen)
+        return
+    }
+    let iv: u64 = dbx_exact_int(ieee_exp, ieee_mant)
+    let (mant, e10): (u64, i64) = if iv != 0 { (iv, 0i64) } else { zmij64_decimal(ieee_exp, ieee_mant) }
+    let (d0, d1, d2, klen): (u64, u64, u64, u64) = dbx_digits(mant)
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = dbx_layout(d0, d1, d2, klen, e10 + klen.to_i64(), 16i64, 4i64, true)
+    let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign(neg, p0, p1, p2, len)
+    put_packed(mut out, mut at, w0, w1, w2, total)
+}
+
+/// Writes `x` as serde_json writes an `f32` (the `zmij` crate's `format_finite`): the shortest
+/// decimal that reads back as `x` as an `f32`, the nearest of those, plain from `0.000001` up to
+/// 13 integer digits (`-65.61361`), else `1.5e-7` / `1e+13`; NaN and the infinities write `null`.
+@inline @overflow(wrap)
+pub fn std.json.put_f32(mut out: [u8], mut at: u64, x: f32) {
+    let bits: u64 = x.to_bits().to_u64()
+    let neg: bool = (bits >> 31) != 0
+    let ieee_exp: u64 = (bits >> 23) & 0xff
+    let ieee_mant: u64 = bits & 0x7f_ffff
+    if ieee_exp == 0xff { put_null(mut out, mut at); return }
+    if ieee_exp == 0 && ieee_mant == 0 {
+        let (z0, _, _, zlen): (u64, u64, u64, u64) = dbx_sign(neg, 0x30_2e30, 0, 0, 3)
+        put_packed(mut out, mut at, z0, 0, 0, zlen)
+        return
+    }
+    let (d0, d1, klen, e): (u64, u64, u64, i64) = zmij32_digits(ieee_exp, ieee_mant)
+    let point: i64 = e + klen.to_i64()
+    if point > 0i64 && klen <= 8u64 && point < klen.to_i64() {
+        let dot: u64 = point.to_u64()
+        let sh: u64 = (dot << 3u64) & 63u64
+        let mask: u64 = (1u64 << sh) - 1u64
+        let p0: u64 = (d0 & mask) | (46u64 << sh) | ((d0 & ~mask) << 8u64)
+        let p1: u64 = (d0 >> 56u64) | (d1 << 8u64)
+        let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign(neg, p0, p1, 0u64, klen + 1u64)
+        put_packed(mut out, mut at, w0, w1, w2, total)
+        return
+    }
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = dbx_layout(d0, d1, 0, klen, point, 13i64, 5i64, true)
+    let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign(neg, p0, p1, p2, len)
+    put_packed(mut out, mut at, w0, w1, w2, total)
+}
+
+@inline @overflow(wrap)
+priv fn put_u64(mut out: [u8], mut at: u64, x: u64) {
+    if at >= out.len { sat_add_at(mut at, std.text.decimal_len(x)) }
+    else { at = std.text.write_decimal(mut out, at, x) }
+}
+
+@inline @overflow(wrap)
+priv fn put_i64(mut out: [u8], mut at: u64, x: i64) {
+    if at >= out.len { sat_add_at(mut at, std.text.i64_len(x)) }
+    else { at = std.text.write_i64(mut out, at, x) }
+}
+
+/// Short-escape second byte for ASCII control bytes `0x00..0x1f` (`\b`, `\t`, `\n`, `\f`, `\r`),
+/// or `0` when `\u00XX` is required.
+priv const ESC_SHORT: [u8; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    'b', 't', 'n', 0, 'f', 'r', 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+@inline
+priv fn escaped_byte_len(c: u8) -> u64 {
+    if c >= ' ' || ESC_SHORT[c.to_u64()] != 0 { 2 } else { 6 }
+}
+
+/// Out-of-line fused 32-byte SIMD scan-and-copy for runs `>= 32` bytes when `out` fits `src[from..]`.
+@overflow(wrap)
+priv fn copy_plain_run_wide(mut out: [u8], mut at: u64, src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    if n - from >= 256 {
+        let esc: u64 = std.json.find_escape(src, from)
+        let run: u64 = esc - from
+        if run > 0 { copy_bytes_range(mut out, at, src, from, run); at += run }
+        return esc
+    }
+    let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+    let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+    let i: u64 = from
+    let dst: u64 = at
+    let lim: u64 = n - 32
+    while i <= lim {
+        let x: simd<u8, 32> = std.simd.u8x32.load(src, i)
+        let pm: u32 = ((x < v32) | (x == vq) | (x == vb)).bitmask()
+        if pm != 0u32 {
+            let k: u64 = pm.to_u64().trailing_zeros()
+            if k > 0 { copy_bytes_range(mut out, dst, src, i, k) }
+            at = dst + k
+            return i + k
+        }
+        std.simd.u8x32.store(x, mut out, dst)
+        i += 32
+        dst += 32
+    }
+    if i < n {
+        let back: u64 = i - lim
+        let x: simd<u8, 32> = std.simd.u8x32.load(src, lim)
+        let pm: u32 = ((x < v32) | (x == vq) | (x == vb)).bitmask()
+        if pm != 0u32 {
+            let k: u64 = pm.to_u64().trailing_zeros() - back
+            copy_bytes_range(mut out, dst, src, i, k)
+            at = dst + k
+            return i + k
+        }
+        std.simd.u8x32.store(x, mut out, dst - back)
+        dst += n - i
+    }
+    at = dst
+    n
+}
+
+/// Copies the plain (escape-free) prefix of `src[from..]` into `out[at..]` while
+/// `out.len - at >= src.len - from`. Runs `>= 32` bytes delegate to `copy_plain_run_wide` so
+/// shorter strings stay inline in a single fused SWAR scan-and-copy pass.
+@inline @overflow(wrap)
+priv fn copy_plain_run(mut out: [u8], mut at: u64, src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let out_n: u64 = out.len
+    if from < n && n - from >= 32 && at <= out_n && out_n - at >= n - from {
+        return copy_plain_run_wide(mut out, mut at, src, from)
+    }
+    let i: u64 = from
+    let dst: u64 = at
+    while n >= 8 && i <= n - 8 && out_n >= 8 && dst <= out_n - 8 {
+        let w: u64 = std.bytes.load_u64_le(src, i)
+        let hits: u64 = swar_esc(w)
+        if hits != 0 {
+            let k: u64 = hits.trailing_zeros() >> 3
+            at = copy_tiny_bytes(mut out, dst, src, i, k)
+            return i + k
+        }
+        store_u64_le(mut out, dst, w)
+        i += 8
+        dst += 8
+    }
+    if n >= 4 && i <= n - 4 && out_n >= 4 && dst <= out_n - 4 {
+        let w4: u32 = std.bytes.load_u32_le(src, i)
+        let hits4: u32 = swar_esc32(w4)
+        if hits4 != 0 {
+            let k: u64 = (hits4.trailing_zeros() >> 3).to_u64()
+            at = copy_tiny_bytes(mut out, dst, src, i, k)
+            return i + k
+        }
+        store_u32_le(mut out, dst, w4)
+        i += 4
+        dst += 4
+    }
+    while i < n && dst < out_n {
+        let c: u8 = src[i]
+        if needs_json_escape(c) { at = dst; return i }
+        out[dst] = c
+        i += 1
+        dst += 1
+    }
+    at = dst
+    n
+}
+
+/// Encoded byte length of `src[from..]` (excluding surrounding quotes).
+@overflow(wrap)
+priv fn str_encoded_tail_len(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let pos: u64 = from
+    let total: u64 = 0
+    while pos < n {
+        while pos < n && needs_json_escape(src[pos]) {
+            total += escaped_byte_len(src[pos])
+            pos += 1
+        }
+        if pos >= n { break }
+        let esc: u64 = std.json.find_escape(src, pos)
+        total += esc - pos
+        pos = esc
+    }
+    total
+}
+
+/// Finishes an escaped string after the opening `"` and plain prefix `src[0..esc0]` are written.
+@overflow(wrap)
+priv fn put_str_escaped(mut out: [u8], mut at: u64, src: [u8], esc0: u64) {
+    let n: u64 = src.len
+    let out_n: u64 = out.len
+    let pos: u64 = esc0
+    let dst: u64 = at
+    loop {
+        while pos < n && needs_json_escape(src[pos]) {
+            let c: u8 = src[pos]
+            let short: u8 = if c < ' ' { ESC_SHORT[c.to_u64()] } else { c }
+            if short != 0 {
+                if dst < out_n && out_n - dst >= 2 {
+                    out[dst] = '\\'; out[dst + 1] = short; dst += 2
+                } else {
+                    at = dst
+                    json_put_byte(mut out, mut at, '\\')
+                    json_put_byte(mut out, mut at, short)
+                    dst = at
+                }
+            } else if dst < out_n && out_n - dst >= 6 {
+                store_u32_le(mut out, dst, 0x3030_755cu32)
+                out[dst + 4] = '0' | (c >> 4)
+                out[dst + 5] = std.enc.hex_digit_lower(c.to_u64())
+                dst += 6
+            } else {
+                at = dst
+                let seq: [u8; 6] = ['\\', 'u', '0', '0', '0' | (c >> 4), std.enc.hex_digit_lower(c.to_u64())]
+                put_range(mut out, mut at, seq, 0, 6)
+                dst = at
+            }
+            pos += 1
+        }
+        if pos >= n { break }
+        if dst >= out_n { at = dst; sat_add_at(mut at, str_encoded_tail_len(src, pos)); dst = at; break }
+        if out_n - dst >= n - pos {
+            at = dst
+            pos = copy_plain_run(mut out, mut at, src, pos)
+            dst = at
+        } else {
+            at = dst
+            let esc: u64 = std.json.find_escape(src, pos)
+            put_range(mut out, mut at, src, pos, esc)
+            dst = at
+            pos = esc
+        }
+        if pos >= n { break }
+    }
+    at = dst
+    json_put_byte(mut out, mut at, '"')
+}
+
+/// Out-of-line slow path for [[put_str_bytes_at]]: handles `bytes.len > 32`, escapes, and truncation.
+@overflow(wrap)
+priv fn put_str_bytes_slow(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+    let at: u64 = pos
+    if at >= out.len { sat_add_at(mut at, std.json.bytes_encoded_len(bytes)); return at }
+    let n: u64 = bytes.len
+    let room: u64 = out.len - at
+    if room >= 2 && room - 2 >= n {
+        out[at] = '"'
+        at += 1
+        let esc: u64 = if n >= 32 {
+            copy_plain_run_wide(mut out, mut at, bytes, 0)
+        } else {
+            copy_plain_run(mut out, mut at, bytes, 0)
+        }
+        if esc == n { out[at] = '"'; at + 1 }
+        else { put_str_escaped(mut out, mut at, bytes, esc); at }
+    } else {
+        json_put_byte(mut out, mut at, '"')
+        put_str_escaped(mut out, mut at, bytes, 0)
+        at
+    }
+}
+
+/// Writes valid UTF-8 `bytes` as a quoted RFC 8259 JSON string at `pos`, returning the new offset.
+/// Handles plain `<= 32` B strings inline with a single fused overlapping SWAR/SIMD scan-and-copy.
+@inline(always) @overflow(wrap)
+priv fn put_str_bytes_at(mut out: [u8], pos: u64, bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len
+    let out_n: u64 = out.len
+    if n <= 32 && pos < out_n && out_n - pos >= n + 2 {
+        if n > 16 {
+            let x0: simd<u8, 16> = std.simd.u8x16.load(bytes, 0)
+            let x1: simd<u8, 16> = std.simd.u8x16.load(bytes, n - 16)
+            if (esc_lanes16(x0) | esc_lanes16(x1)).bitmask() == 0u32 {
+                out[pos] = '"'
+                std.simd.u8x16.store(x0, mut out, pos + 1)
+                std.simd.u8x16.store(x1, mut out, pos + n - 15)
+                out[pos + n + 1] = '"'
+                return pos + n + 2
+            }
+        } else if n >= 8 {
+            let w0: u64 = std.bytes.load_u64_le(bytes, 0)
+            let w1: u64 = std.bytes.load_u64_le(bytes, n - 8)
+            if (swar_esc(w0) | swar_esc(w1)) == 0 {
+                out[pos] = '"'
+                store_u64_le(mut out, pos + 1, w0)
+                store_u64_le(mut out, pos + n - 7, w1)
+                out[pos + n + 1] = '"'
+                return pos + n + 2
+            }
+        } else if n >= 4 {
+            let w0: u32 = std.bytes.load_u32_le(bytes, 0)
+            let w1: u32 = std.bytes.load_u32_le(bytes, n - 4)
+            if (swar_esc32(w0) | swar_esc32(w1)) == 0u32 {
+                out[pos] = '"'
+                store_u32_le(mut out, pos + 1, w0)
+                store_u32_le(mut out, pos + n - 3, w1)
+                out[pos + n + 1] = '"'
+                return pos + n + 2
+            }
+        } else if n == 0 {
+            out[pos] = '"'
+            out[pos + 1] = '"'
+            return pos + 2
+        } else {
+            let mid: u64 = n >> 1
+            let last: u64 = n - 1
+            let b0: u8 = bytes[0]
+            let b1: u8 = bytes[mid]
+            let b2: u8 = bytes[last]
+            if !needs_json_escape(b0) && !needs_json_escape(b1) && !needs_json_escape(b2) {
+                out[pos] = '"'
+                out[pos + 1] = b0
+                out[pos + 1 + mid] = b1
+                out[pos + 1 + last] = b2
+                out[pos + n + 1] = '"'
+                return pos + n + 2
+            }
+        }
+    }
+    put_str_bytes_slow(mut out, pos, bytes)
+}
+
+/// Writes valid UTF-8 `bytes` as a quoted RFC 8259 JSON string into `out` at `at`, escaping
+/// `0x00..0x1f`, `"`, and `\` (leaving `0x7f` and valid UTF-8 bytes unescaped). Runs `>= 32`
+/// bytes scan via 128-byte SIMD; shorter strings complete in a single fused SWAR/SIMD scan-and-copy.
+@inline @overflow(wrap)
+pub fn std.json.put_str_bytes(mut out: [u8], mut at: u64, bytes: [u8]) {
+    at = put_str_bytes_at(mut out, at, bytes)
+}
+
+/// Writes `s` as a quoted RFC 8259 JSON string into `out` at `at`.
+@inline @overflow(wrap)
+pub fn std.json.put_str(mut out: [u8], mut at: u64, s: str) {
+    std.json.put_str_bytes(mut out, mut at, s)
+}
+
+/// [[std.json.bytes_encoded_len]] for what its inline case leaves: more than 32 B, or an escape.
+@overflow(wrap)
+priv fn bytes_encoded_len_slow(bytes: [u8]) -> u64 {
+    let esc0: u64 = std.json.find_escape(bytes, 0)
+    if esc0 == bytes.len { bytes.len + 2 } else { 2 + esc0 + str_encoded_tail_len(bytes, esc0) }
+}
+
+/// How many bytes valid UTF-8 `bytes` takes as a JSON string (`put_str_bytes`), without writing.
+@inline(always) @overflow(wrap)
+pub fn std.json.bytes_encoded_len(bytes: [u8]) -> u64 {
+    if bytes.len <= 32 && std.json.is_plain_json_short(bytes, bytes.len) { bytes.len + 2 } else { bytes_encoded_len_slow(bytes) }
+}
+
+/// How many bytes `s` takes as a JSON string (`put_str`), without writing one.
+@inline @overflow(wrap)
+pub fn std.json.str_encoded_len(s: str) -> u64 {
+    std.json.bytes_encoded_len(s)
+}
+
+/// Appends the RFC 8259 JSON escape sequence for `c` (`0x00..0x1f`, `"`, or `\`) into `out`.
+/// Any other byte (including `0x7f` DEL) is written verbatim.
+@inline @overflow(wrap)
+pub fn std.json.push_escape_byte(mut out: std.bytes.Bytes, c: u8) {
+    let short: u8 = if c < ' ' { ESC_SHORT[c.to_u64()] } else if c == '"' || c == '\\' { c } else { 0u8 }
+    if short != 0 {
+        out.push_u16_le(92u16 | (short.to_u16() << 8u16))
+    } else if c < ' ' {
+        let hi: u16 = ('0' | (c >> 4)).to_u16()
+        let lo: u16 = std.enc.hex_digit_lower(c.to_u64()).to_u16()
+        out.push_u32_le(0x3030_755cu32)
+        out.push_u16_le(hi | (lo << 8u16))
+    } else {
+        out.push_byte(c)
+    }
+}
+
+/// Options controlling optional JSON string escapes beyond RFC 8259's mandatory set
+/// (`0x00..=0x1f`, `"`, and `\`).
+@derive(std.Eq, std.Show, Copy)
+pub struct std.json.PutStrOptions {
+    /// Escape ASCII DEL (`0x7f`) as `\u007f` (matches `jq`).
+    pub escape_del: bool = false
+    /// Escape non-ASCII Unicode scalars (`>= U+0080`) as lowercase `\uXXXX` or UTF-16 surrogate pairs.
+    pub escape_non_ascii: bool = false
+}
+
+/// Appends the JSON escape sequence for `c` (`0x00..=0x1f`, `"`, `\`, and `0x7f` DEL as `\u007f`
+/// when `escape_del` is true), writing every other byte (including UTF-8 bytes `>= 0x80`) verbatim.
+/// Escaping non-ASCII Unicode scalars requires UTF-8 decoding; use [[std.json.push_str_bytes_with]]
+/// with `PutStrOptions.escape_non_ascii` instead.
+@inline
+pub fn std.json.push_escape_byte_with(mut out: std.bytes.Bytes, c: u8, escape_del: bool) {
+    if c == 127u8 && escape_del {
+        out.push_str("\\u007f")
+    } else {
+        std.json.push_escape_byte(mut out, c)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn push_escape_unit(mut out: std.bytes.Bytes, unit: u32) {
+    let u: u64 = unit.to_u64()
+    let d0: u32 = std.enc.hex_digit_lower(u >> 12).to_u32()
+    let d1: u32 = std.enc.hex_digit_lower(u >> 8).to_u32()
+    let d2: u32 = std.enc.hex_digit_lower(u >> 4).to_u32()
+    let d3: u32 = std.enc.hex_digit_lower(u).to_u32()
+    out.push_u16_le(0x755cu16)
+    out.push_u32_le(d0 | (d1 << 8u32) | (d2 << 16u32) | (d3 << 24u32))
+}
+
+@inline @overflow(wrap)
+priv fn swar_esc_del(w: u64, non_ascii: bool) -> u64 {
+    if non_ascii {
+        swar_stop(w) | ((w + 0x0101_0101_0101_0101) & 0x8080_8080_8080_8080)
+    } else {
+        swar_esc(w) | ((((w ^ 0x7f7f_7f7f_7f7f_7f7f) - 0x0101_0101_0101_0101) & ~w) & 0x8080_8080_8080_8080)
+    }
+}
+
+@overflow(wrap)
+priv fn find_escape_del(bytes: [u8], from: u64, non_ascii: bool) -> u64 {
+    let n: u64 = bytes.len
+    let at: u64 = from
+    if n >= 32 && at <= n - 32 {
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(92u8)
+        let v127: simd<u8, 32> = std.simd.u8x32.splat(127u8)
+        while n - at >= 32 {
+            let x: simd<u8, 32> = std.simd.u8x32.load(bytes, at)
+            let hi: simd<bool, 32> = if non_ascii { x >= v127 } else { x == v127 }
+            let pm: u32 = ((x < v32) | (x == vq) | (x == vb) | hi).bitmask()
+            if pm != 0u32 { return at + pm.to_u64().trailing_zeros() }
+            at += 32
+        }
+    }
+    while at <= n && n - at >= 8 {
+        let hits: u64 = swar_esc_del(std.bytes.load_u64_le(bytes, at), non_ascii)
+        if hits != 0 { return at + (hits.trailing_zeros() >> 3) }
+        at += 8
+    }
+    while at < n {
+        let c: u8 = bytes[at]
+        if needs_json_escape(c) || c == 127u8 || (non_ascii && c >= 128u8) { return at }
+        at += 1
+    }
+    n
+}
+
+@inline @overflow(wrap)
+priv fn find_escape_with(bytes: [u8], from: u64, options: std.json.PutStrOptions) -> u64 {
+    if options.escape_del { find_escape_del(bytes, from, options.escape_non_ascii) }
+    else { std.json.stop_at(bytes, from) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn spare_push_escape_byte(mut w: std.bytes.SpareWriter, c: u8) {
+    let short: u8 = if c < ' ' { ESC_SHORT[c.to_u64()] } else { c }
+    if short != 0 {
+        w.push('\\')
+        w.push(short)
+    } else {
+        w.push('\\')
+        w.push('u')
+        w.push('0')
+        w.push('0')
+        w.push('0' | (c >> 4))
+        w.push(std.enc.hex_digit_lower(c.to_u64()))
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn spare_push_escape_unit(mut w: std.bytes.SpareWriter, unit: u32) {
+    let u: u64 = unit.to_u64()
+    w.push('\\')
+    w.push('u')
+    w.push(std.enc.hex_digit_lower(u >> 12))
+    w.push(std.enc.hex_digit_lower(u >> 8))
+    w.push(std.enc.hex_digit_lower(u >> 4))
+    w.push(std.enc.hex_digit_lower(u))
+}
+
+@overflow(wrap)
+priv fn spare_write_str_bytes_escaped(mut w: std.bytes.SpareWriter, bytes: [u8], esc0: u64) {
+    let n: u64 = bytes.len
+    w.push('"')
+    if esc0 > 0 { w.push_bytes(bytes[0..esc0]) }
+    spare_push_escape_byte(mut w, bytes[esc0])
+    let i: u64 = esc0 + 1
+    while i < n {
+        while i < n && needs_json_escape(bytes[i]) {
+            spare_push_escape_byte(mut w, bytes[i])
+            i += 1
+        }
+        if i >= n { break }
+        let esc: u64 = std.json.find_escape(bytes, i)
+        w.push_bytes(bytes[i..esc])
+        if esc >= n { break }
+        spare_push_escape_byte(mut w, bytes[esc])
+        i = esc + 1
+    }
+    w.push('"')
+}
+
+priv fn push_str_bytes_escaped(mut out: std.bytes.Bytes, bytes: [u8], esc0: u64) {
+    let need: u64 = 2 + esc0 + str_encoded_tail_len(bytes, esc0)
+    let _ = out.write_spare(need, { mut w =>
+        spare_write_str_bytes_escaped(mut w, bytes, esc0)
+    })
+}
+
+/// Appends valid UTF-8 `bytes` as a quoted RFC 8259 JSON string (`"..."`) into `w` when its full
+/// encoded length fits in `w.remaining()`, escaping `0x00..0x1f`, `"`, and `\` (leaving `0x7f` and
+/// UTF-8 bytes `>= 0x80` unescaped). Returns `false` without advancing `w` when `w` is too short.
+@overflow(wrap)
+pub fn std.json.try_push_str_bytes_spare(mut w: std.bytes.SpareWriter, bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    let rem: u64 = w.remaining()
+    if rem < 2 || rem - 2 < n { return false }
+    let esc0: u64 = std.json.find_escape(bytes, 0)
+    if esc0 == n {
+        w.push('"')
+        if n > 0 { w.push_bytes(bytes) }
+        w.push('"')
+        return true
+    }
+    if rem - 2 == n { return false }
+    let need: u64 = 2 + esc0 + str_encoded_tail_len(bytes, esc0)
+    if rem < need { return false }
+    spare_write_str_bytes_escaped(mut w, bytes, esc0)
+    true
+}
+
+/// Whether `bytes[0..n]` (`n <= 32`) contains no byte requiring mandatory JSON escaping.
+@inline(always) @overflow(wrap)
+priv fn std.json.is_plain_json_short(bytes: [u8], n: u64) -> bool {
+    if n > 16 {
+        (esc_lanes16(std.simd.u8x16.load(bytes, 0)) | esc_lanes16(std.simd.u8x16.load(bytes, n - 16))).bitmask() == 0u32
+    } else if n >= 8 {
+        (swar_esc(std.bytes.load_u64_le(bytes, 0)) | swar_esc(std.bytes.load_u64_le(bytes, n - 8))) == 0
+    } else if n >= 4 {
+        (swar_esc32(std.bytes.load_u32_le(bytes, 0)) | swar_esc32(std.bytes.load_u32_le(bytes, n - 4))) == 0u32
+    } else if n == 0 {
+        true
+    } else {
+        !needs_json_escape(bytes[0]) && !needs_json_escape(bytes[n >> 1]) && !needs_json_escape(bytes[n - 1])
+    }
+}
+
+/// Appends valid UTF-8 `bytes` as a quoted RFC 8259 JSON string (`"..."`) into `out`, using
+/// inline short-string scanning, 128-byte SIMD `find_escape`, and [[std.bytes.SpareWriter]] writes
+/// with zero pre-zeroing.
+@inline
+pub fn std.json.push_str_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let n: u64 = bytes.len
+    if n <= 16 && std.json.is_plain_json_short(bytes, n) {
+        if n == 2 {
+            let w: u32 = 0x2200_0022u32 | (bytes[0].to_u32() << 8u32) | (bytes[1].to_u32() << 16u32)
+            out.push_u32_le(w)
+            return
+        }
+        if n == 0 {
+            out.push_u16_le(0x2222u16)
+            return
+        }
+        let _ = out.write_spare(n + 2, { mut w =>
+            w.push('"')
+            w.push_bytes(bytes)
+            w.push('"')
+        })
+        return
+    }
+    let esc0: u64 = std.json.find_escape(bytes, 0)
+    if esc0 == n {
+        let _ = out.write_spare(n + 2, { mut w =>
+            w.push('"')
+            if n > 0 { w.push_bytes(bytes) }
+            w.push('"')
+        })
+        return
+    }
+    push_str_bytes_escaped(mut out, bytes, esc0)
+}
+
+/// Appends `s` as a quoted RFC 8259 JSON string (`"..."`) into `out`.
+@inline
+pub fn std.json.push_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_bytes(mut out, s)
+}
+
+/// Appends valid UTF-8 `bytes` as a quoted JSON string (`"..."`) into `out` honoring `options`.
+@overflow(wrap)
+pub fn std.json.push_str_bytes_with(mut out: std.bytes.Bytes, bytes: [u8], options: std.json.PutStrOptions) {
+    if !options.escape_del && !options.escape_non_ascii {
+        std.json.push_str_bytes(mut out, bytes)
+        return
+    }
+    let n: u64 = bytes.len
+    let esc0: u64 = find_escape_with(bytes, 0, options)
+    if esc0 == n {
+        out.reserve(n + 2)
+        out.push_byte('"')
+        if n > 0 { out.push_bytes(bytes) }
+        out.push_byte('"')
+        return
+    }
+    out.reserve(n + 7)
+    out.push_byte('"')
+    let i: u64 = 0
+    let esc: u64 = esc0
+    loop {
+        if esc > i { out.push_bytes(bytes[i..esc]) }
+        if esc >= n { break }
+        let c: u8 = bytes[esc]
+        if options.escape_non_ascii && c >= 128u8 {
+            let dec: std.text.Decoded = std.bytes.decode_utf8_at(bytes, esc)
+                ?? std.text.Decoded { c: std.text.Char(0xfffdu32), len: 1u64 }
+            let cp: u32 = dec.c
+            if cp < 0x10000u32 {
+                push_escape_unit(mut out, cp)
+            } else {
+                let pair: u32 = cp - 0x10000u32
+                push_escape_unit(mut out, 0xd800u32 | (pair >> 10u32))
+                push_escape_unit(mut out, 0xdc00u32 | (pair & 0x3ffu32))
+            }
+            i = esc + dec.len
+        } else {
+            std.json.push_escape_byte_with(mut out, c, options.escape_del)
+            i = esc + 1
+        }
+        esc = find_escape_with(bytes, i, options)
+    }
+    out.push_byte('"')
+}
+
+/// Appends `s` as a quoted JSON string (`"..."`) into `out` honoring `options`.
+@inline
+pub fn std.json.push_str_with(mut out: std.bytes.Bytes, s: str, options: std.json.PutStrOptions) {
+    std.json.push_str_bytes_with(mut out, s, options)
+}
+
+/// Largest per-level indentation width `std.json.PrettyOptions.indent` honors before clamping,
+/// preventing an untrusted or huge indent value from causing unbounded output allocation or CPU work.
+pub const std.json.MAX_PRETTY_INDENT: u64 = 256
+
+/// Hard ceiling (64 MiB) on the default output budget used when `PrettyOptions.max_output == 0`,
+/// preventing hostile depth × indent amplification from exhausting memory.
+pub const std.json.DEFAULT_MAX_PRETTY_OUTPUT: u64 = 67_108_864
+
+/// Options for pretty-printing JSON (`std.json.encode_pretty_with`, `std.json.format_pretty_with`).
+@derive(Copy)
+pub struct std.json.PrettyOptions {
+    /// Spaces per nesting level (default 2, clamped to `std.json.MAX_PRETTY_INDENT`).
+    /// `0` still breaks lines without leading spaces.
+    pub indent: u64 = 2
+    /// Maximum formatted bytes to emit; `0` applies a safe input-scaled default capped at
+    /// `std.json.DEFAULT_MAX_PRETTY_OUTPUT` (`min(64 MiB, raw.len * 32 + 65_536)`).
+    pub max_output: u64 = 0
+    /// Escape non-ASCII Unicode scalars (`>= U+0080`) in object keys and string values as lowercase
+    /// `\uXXXX` or UTF-16 surrogate pairs (matching `PutStrOptions.escape_non_ascii`; ASCII bytes,
+    /// including DEL `0x7f` and existing escape sequences, stay unchanged).
+    pub escape_non_ascii: bool = false
+}
+
+/// The three states of the single-pass formatter: a value, an object key, and what follows one.
+@derive(Copy)
+priv enum PrettyExpect { Val, Key, AfterVal }
+
+/// Appends `count` spaces into `w` via [[std.bytes.SpareWriter.fill]].
+/// Callers clamp `depth <= std.json.MAX_DEPTH` (128) and `indent <= std.json.MAX_PRETTY_INDENT`
+/// (256), so `depth * indent <= 32768`.
+@inline(always) @overflow(wrap)
+priv fn spare_pretty_indent(mut w: std.bytes.SpareWriter, count: u64) {
+    if count > 0u64 { w.fill(32u8, count) }
+}
+
+/// Whether `i` sits where a scalar may end: the end of the document at `depth == 0`
+/// ([[json_at_top_end]]), a container delimiter inside one ([[json_at_value_end]]).
+@inline(always)
+priv fn pretty_at_end(bytes: [u8], i: u64, depth: u64) -> bool {
+    if depth == 0 { json_at_top_end(bytes, i) } else { json_at_value_end(bytes, i) }
+}
+
+/// Resolves the output byte budget for `raw_len`: explicit `max_output` when non-zero, else an
+/// input-scaled default capped at [[std.json.DEFAULT_MAX_PRETTY_OUTPUT]].
+priv fn pretty_output_budget(raw_len: u64, max_output: u64) -> u64 {
+    if max_output > 0u64 { return max_output }
+    let limit: u64 = (std.json.DEFAULT_MAX_PRETTY_OUTPUT - 65_536u64) / 32u64
+    if raw_len > limit { std.json.DEFAULT_MAX_PRETTY_OUTPUT } else { raw_len * 32u64 + 65_536u64 }
+}
+
+@derive(Copy)
+@repr(u8)
+priv enum PrettyErrKind {
+    None,
+    Value,
+    Key,
+    Colon,
+    DepthObj,
+    DepthList,
+    DelimObj,
+    DelimList,
+    Trailing,
+    Budget,
+}
+
+@cold
+priv fn pretty_fail_err(bytes: [u8], pos: u64, kind: PrettyErrKind) -> std.json.Bad {
+    let p: u64 = pos
+    match kind {
+        .Value | .None => json_bad_at(bytes, mut p, pos, "a JSON value"),
+        .Key => if pos < bytes.len() && bytes[pos] == '"' {
+            json_bad_str_at(bytes, pos, "str", .Replace)
+        } else { json_bad_punct_at(bytes, mut p, pos, "str") },
+        .Colon => json_bad_punct_at(bytes, mut p, pos, "`:`"),
+        .DepthObj => json_bad_depth(pos, true),
+        .DepthList => json_bad_depth(pos, false),
+        .DelimObj => json_bad_punct_at(bytes, mut p, pos, "`,` or `}`"),
+        .DelimList => json_bad_punct_at(bytes, mut p, pos, "`,` or `]`"),
+        .Trailing => std.json.Bad { at: pos, field: .None, expected: "the end of the input", found: std.json.lex(bytes, mut p) },
+        .Budget => std.json.Bad { at: pos, field: .None, expected: "formatted output within max_output bytes", found: std.json.Token.Other },
+    }
+}
+
+/// Extra bytes added when escaping every non-ASCII scalar in `bytes[hi0..end]` (`+4` per 2-byte
+/// BMP scalar, `+3` per 3-byte BMP scalar, `+8` per 4-byte supplementary scalar, `+5` per invalid
+/// UTF-8 byte decoded as U+FFFD).
+@cold @overflow(wrap)
+priv fn pretty_str_ascii_extra(bytes: [u8], hi0: u64, end: u64) -> u64
+    requires hi0 < end && end <= bytes.len {
+    let bounded: [u8] = bytes[0u64..end]
+    let extra: u64 = 0u64
+    let i: u64 = hi0
+    while i < end {
+        if bytes[i] < 128u8 {
+            i = std.bytes.find_non_ascii(bytes, i + 1u64, end)
+        } else {
+            let dec: std.text.Decoded = std.bytes.decode_utf8_at(bounded, i)
+                ?? std.text.Decoded { c: std.text.Char(0xfffdu32), len: 1u64 }
+            let out_len: u64 = if dec.c < 0x10000u32 { 6u64 } else { 12u64 }
+            extra += out_len - dec.len
+            i += dec.len
+        }
+    }
+    extra
+}
+
+/// Writes `bytes[at..end]` (first byte `>= 0x80` at `hi0`) into `w`, escaping every non-ASCII
+/// UTF-8 scalar as lowercase `\uXXXX` or a UTF-16 surrogate pair while keeping ASCII bytes
+/// (including existing escapes and DEL `0x7f`) verbatim; invalid UTF-8 bytes become U+FFFD.
+@cold @overflow(wrap)
+priv fn spare_push_str_ascii(mut w: std.bytes.SpareWriter, bytes: [u8], at: u64, hi0: u64, end: u64)
+    requires at <= hi0 && hi0 < end && end <= bytes.len {
+    let bounded: [u8] = bytes[0u64..end]
+    w.push_bytes(bytes[at..hi0])
+    let i: u64 = hi0
+    while i < end {
+        if bytes[i] < 128u8 {
+            let next: u64 = std.bytes.find_non_ascii(bytes, i + 1u64, end)
+            w.push_bytes(bytes[i..next])
+            i = next
+        } else {
+            let dec: std.text.Decoded = std.bytes.decode_utf8_at(bounded, i)
+                ?? std.text.Decoded { c: std.text.Char(0xfffdu32), len: 1u64 }
+            let cp: u32 = dec.c
+            if cp < 0x10000u32 {
+                spare_push_escape_unit(mut w, cp)
+            } else {
+                let pair: u32 = cp - 0x10000u32
+                spare_push_escape_unit(mut w, 0xd800u32 | (pair >> 10u32))
+                spare_push_escape_unit(mut w, 0xdc00u32 | (pair & 0x3ffu32))
+            }
+            i += dec.len
+        }
+    }
+}
+
+/// Formats the one RFC 8259 JSON document `bytes` holds into `out` in a single iterative pass,
+/// copying every string (escaping raw non-ASCII UTF-8 scalars when `options.escape_non_ascii` is
+/// set), number, and literal through chunked [[std.bytes.SpareWriter]] windows with zero per-token
+/// `Result` drop traffic.
+priv fn format_pretty_core(bytes: [u8], options: std.json.PrettyOptions, base: u64, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let indent: u64 = if options.indent > std.json.MAX_PRETTY_INDENT { std.json.MAX_PRETTY_INDENT } else { options.indent }
+    let escape_non_ascii: bool = options.escape_non_ascii
+    let budget: u64 = pretty_output_budget(bytes.len, options.max_output)
+    let n: u64 = bytes.len
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let depth: u64 = 0
+    let at: u64 = 0
+    let mode: PrettyExpect = .Val
+    let done: bool = false
+    let err_kind: PrettyErrKind = .None
+    let err_pos: u64 = 0
+    let need_hint: u64 = 0
+    while !done && err_kind is .None {
+        let used0: u64 = out.len() - base
+        if used0 > budget { err_kind = .Budget; err_pos = at; break }
+        let avail_budget: u64 = budget - used0
+        let est_rem: u64 = (n - at) + ((n - at) >> 1) + 256u64
+        let want: u64 = if need_hint > est_rem { need_hint } else { est_rem }
+        let win: u64 = if want < avail_budget { want } else { avail_budget }
+        let cap_rem: u64 = avail_budget
+        need_hint = 0
+        let _ = out.write_spare(win, { mut w =>
+            loop {
+                match mode {
+                    .Val => {
+                        at = std.json.skip_ws(bytes, at)
+                        if at >= n { err_kind = .Value; err_pos = at; break }
+                        let c: u8 = bytes[at]
+                        if c == '"' {
+                            let end: u64 = lex_str_end(bytes, at)
+                            if end == at { err_kind = .Value; err_pos = at; break }
+                            let body_end: u64 = end - 1u64
+                            let hi0: u64 = if escape_non_ascii { std.bytes.find_non_ascii(bytes, at + 1u64, body_end) } else { body_end }
+                            let add: u64 = (end - at) + (if hi0 < body_end { pretty_str_ascii_extra(bytes, hi0, body_end) } else { 0u64 })
+                            if add > w.remaining() {
+                                if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = add + 4096u64 }
+                                break
+                            }
+                            if hi0 < body_end { spare_push_str_ascii(mut w, bytes, at, hi0, end) }
+                            else { w.push_bytes(bytes[at..end]) }
+                            at = end
+                            mode = .AfterVal
+                        } else if c == '-' || is_ascii_digit_fast(c) {
+                            let end: u64 = scan_number_end(bytes, at)
+                            if end == 0 || !pretty_at_end(bytes, end, depth) {
+                                err_kind = .Value; err_pos = at; break
+                            }
+                            let add: u64 = end - at
+                            if add > w.remaining() {
+                                if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = add + 4096u64 }
+                                break
+                            }
+                            w.push_bytes(bytes[at..end])
+                            at = end
+                            mode = .AfterVal
+                        } else if c == '{' || c == '[' {
+                            let is_obj: bool = c == '{'
+                            if depth >= std.json.MAX_DEPTH {
+                                err_kind = if is_obj { .DepthObj } else { .DepthList }
+                                err_pos = at; break
+                            }
+                            let close_b: u8 = if is_obj { '}' } else { ']' }
+                            let next: u64 = std.json.skip_ws(bytes, at + 1)
+                            if next < n && bytes[next] == close_b {
+                                if 2u64 > w.remaining() {
+                                    if 2u64 > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                    else { need_hint = 4096u64 }
+                                    break
+                                }
+                                w.push(c)
+                                w.push(close_b)
+                                at = next + 1
+                                mode = .AfterVal
+                            } else {
+                                let ind: u64 = (depth + 1) * indent
+                                let add: u64 = 2u64 + ind
+                                if add > w.remaining() {
+                                    if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                    else { need_hint = add + 4096u64 }
+                                    break
+                                }
+                                skip_stack_set(mut lo, mut hi, depth, is_obj)
+                                depth += 1
+                                w.push(c)
+                                w.push('\n')
+                                spare_pretty_indent(mut w, ind)
+                                at = next
+                                mode = if is_obj { .Key } else { .Val }
+                            }
+                        } else if c == 't' && match_true_raw(bytes, at) && pretty_at_end(bytes, at + 4, depth) {
+                            if 4u64 > w.remaining() {
+                                if 4u64 > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = 4096u64 }
+                                break
+                            }
+                            w.push_bytes(bytes[at..at + 4])
+                            at += 4
+                            mode = .AfterVal
+                        } else if c == 'f' && match_false_raw(bytes, at) && pretty_at_end(bytes, at + 5, depth) {
+                            if 5u64 > w.remaining() {
+                                if 5u64 > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = 4096u64 }
+                                break
+                            }
+                            w.push_bytes(bytes[at..at + 5])
+                            at += 5
+                            mode = .AfterVal
+                        } else if c == 'n' && match_null_raw(bytes, at) && pretty_at_end(bytes, at + 4, depth) {
+                            if 4u64 > w.remaining() {
+                                if 4u64 > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = 4096u64 }
+                                break
+                            }
+                            w.push_bytes(bytes[at..at + 4])
+                            at += 4
+                            mode = .AfterVal
+                        } else {
+                            err_kind = .Value; err_pos = at; break
+                        }
+                    }
+                    .Key => {
+                        at = std.json.skip_ws(bytes, at)
+                        if at >= n || bytes[at] != '"' { err_kind = .Key; err_pos = at; break }
+                        let end: u64 = lex_str_end(bytes, at)
+                        if end == at { err_kind = .Key; err_pos = at; break }
+                        let col: u64 = std.json.skip_ws(bytes, end)
+                        if col >= n || bytes[col] != ':' { err_kind = .Colon; err_pos = col; break }
+                        let body_end: u64 = end - 1u64
+                        let hi0: u64 = if escape_non_ascii { std.bytes.find_non_ascii(bytes, at + 1u64, body_end) } else { body_end }
+                        let add: u64 = (end - at) + 2u64 + (if hi0 < body_end { pretty_str_ascii_extra(bytes, hi0, body_end) } else { 0u64 })
+                        if add > w.remaining() {
+                            if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                            else { need_hint = add + 4096u64 }
+                            break
+                        }
+                        if hi0 < body_end { spare_push_str_ascii(mut w, bytes, at, hi0, end) }
+                        else { w.push_bytes(bytes[at..end]) }
+                        w.push(':')
+                        w.push(' ')
+                        at = col + 1
+                        mode = .Val
+                    }
+                    .AfterVal => {
+                        if depth == 0 {
+                            let tail: u64 = std.json.skip_ws(bytes, at)
+                            if tail < n { err_kind = .Trailing; err_pos = tail }
+                            else { done = true }
+                            break
+                        }
+                        at = std.json.skip_ws(bytes, at)
+                        let is_obj: bool = skip_stack_is_obj(lo, hi, depth - 1)
+                        let close_b: u8 = if is_obj { '}' } else { ']' }
+                        if at < n && bytes[at] == ',' {
+                            let ind: u64 = depth * indent
+                            let add: u64 = 2u64 + ind
+                            if add > w.remaining() {
+                                if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = add + 4096u64 }
+                                break
+                            }
+                            w.push(',')
+                            w.push('\n')
+                            spare_pretty_indent(mut w, ind)
+                            at += 1
+                            mode = if is_obj { .Key } else { .Val }
+                        } else if at < n && bytes[at] == close_b {
+                            let ind: u64 = (depth - 1) * indent
+                            let add: u64 = 2u64 + ind
+                            if add > w.remaining() {
+                                if add > cap_rem - w.written_len() { err_kind = .Budget; err_pos = at }
+                                else { need_hint = add + 4096u64 }
+                                break
+                            }
+                            depth -= 1
+                            w.push('\n')
+                            spare_pretty_indent(mut w, ind)
+                            w.push(close_b)
+                            at += 1
+                            mode = .AfterVal
+                        } else {
+                            err_kind = if is_obj { .DelimObj } else { .DelimList }
+                            err_pos = at; break
+                        }
+                    }
+                }
+            }
+        })
+    }
+    if !(err_kind is .None) {
+        fail pretty_fail_err(bytes, err_pos, err_kind)
+    }
+}
+
+/// Formats `raw` as indented JSON and appends it to `out`, leaving `out` untouched when `raw`
+/// isn't exactly one valid JSON document with nothing but whitespace after it or exceeds
+/// `options.max_output`.
+pub fn std.json.format_pretty_into(raw: [u8], options: std.json.PrettyOptions, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let base: u64 = out.len()
+    let budget: u64 = pretty_output_budget(raw.len, options.max_output)
+    out.reserve(if raw.len < budget { raw.len } else { budget })
+    try { format_pretty_core(raw, options, base, mut out)? }
+    catch { e => { out.truncate(base); fail e } }
+}
+
+/// `raw` as indented JSON, two spaces a level by default, keeping existing string escapes and
+/// number spellings verbatim (and escaping raw non-ASCII UTF-8 scalars as lowercase `\uXXXX` or
+/// UTF-16 surrogate pairs when `options.escape_non_ascii` is `true`).
+pub fn std.json.format_pretty_with(raw: str, options: std.json.PrettyOptions) -> str fails { std.json.Bad } {
+    let budget: u64 = pretty_output_budget(raw.len, options.max_output)
+    let hint: u64 = raw.len + (raw.len >> 1) + 64u64
+    let cap: u64 = if hint < budget { hint } else { budget }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    format_pretty_core(raw, options, 0u64, mut out)?
+    let len: u64 = out.len()
+    if len == 0 { "" } else { json_into_str(out.into_buf(), len) }
+}
+
+/// `raw` as indented JSON, two spaces a level: the object `{"a":1}` becomes three lines,
+/// with `"a": 1` indented two spaces between the braces.
+pub fn std.json.format_pretty(raw: str) -> str fails { std.json.Bad } {
+    std.json.format_pretty_with(raw, std.json.PrettyOptions {})?
+}
+
+/// Appends `bytes` (whose first byte `>= 0x80` is at `hi0`) to `out` in one depth-independent
+/// pass, reusing [[pretty_str_ascii_extra]] and [[spare_push_str_ascii]] so the compact fallback
+/// of [[std.json.encode_pretty_into]] and [[std.json.encode_pretty_with]] stays pure ASCII when
+/// `options.escape_non_ascii` is `true`.
+@cold
+priv fn push_compact_ascii(bytes: [u8], hi0: u64, mut out: std.bytes.Bytes)
+    requires hi0 < bytes.len {
+    let n: u64 = bytes.len
+    let extra: u64 = pretty_str_ascii_extra(bytes, hi0, n)
+    let _ = out.write_spare(n + extra, { mut w =>
+        spare_push_str_ascii(mut w, bytes, 0u64, hi0, n)
+    })
+}
+
+/// Encodes `x` and appends it to `out` as indented JSON, falling back to the compact text if
+/// `x` nests past `std.json.MAX_DEPTH` (128 levels), exceeds `options.max_output`, or a custom
+/// `std.Json` impl emits invalid JSON. When `options.escape_non_ascii` is `true`, the compact
+/// fallback still escapes every raw non-ASCII scalar as lowercase `\uXXXX` or a UTF-16 surrogate
+/// pair (matching [[std.json.PutStrOptions.escape_non_ascii]]) regardless of nesting depth or
+/// `options.max_output`, and escapes any non-ASCII bytes emitted outside strings or in an
+/// unterminated string by a custom `std.Json` impl, so the output remains ASCII (the infallible
+/// fallback may exceed `options.max_output`).
+pub fn std.json.encode_pretty_into<T: std.Json>(x: T, options: std.json.PrettyOptions, mut out: std.bytes.Bytes) {
+    let compact: str = std.json.encode<T>(x)
+    try {
+        std.json.format_pretty_into(compact, options, mut out)?
+    } catch {
+        std.json.Bad { .. } => {
+            if options.escape_non_ascii {
+                let bytes: [u8] = compact
+                let hi0: u64 = std.bytes.find_non_ascii(bytes, 0u64, bytes.len)
+                if hi0 < bytes.len {
+                    push_compact_ascii(bytes, hi0, mut out)
+                    return
+                };
+            };
+            out.push_str(compact)
+        },
+    }
+}
+
+/// `x` as indented JSON (`std.json.encode_pretty_with(p, std.json.PrettyOptions { indent: 4 })`),
+/// falling back to the compact text if `x` nests past `std.json.MAX_DEPTH`, exceeds
+/// `options.max_output`, or a custom `std.Json` impl emits invalid JSON. When
+/// `options.escape_non_ascii` is `true`, the compact fallback still escapes every raw non-ASCII
+/// scalar as lowercase `\uXXXX` or a UTF-16 surrogate pair (matching
+/// [[std.json.PutStrOptions.escape_non_ascii]]) regardless of nesting depth or
+/// `options.max_output`, and escapes any non-ASCII bytes emitted outside strings or in an
+/// unterminated string by a custom `std.Json` impl, so the output remains ASCII (the infallible
+/// fallback may exceed `options.max_output`).
+pub fn std.json.encode_pretty_with<T: std.Json>(x: T, options: std.json.PrettyOptions) -> str {
+    let compact: str = std.json.encode<T>(x)
+    try {
+        std.json.format_pretty_with(compact, options)?
+    } catch {
+        std.json.Bad { .. } => {
+            if options.escape_non_ascii {
+                let bytes: [u8] = compact
+                let hi0: u64 = std.bytes.find_non_ascii(bytes, 0u64, bytes.len)
+                if hi0 < bytes.len {
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    push_compact_ascii(bytes, hi0, mut out)
+                    let len: u64 = out.len()
+                    return json_into_str(out.into_buf(), len)
+                };
+            };
+            compact
+        }
+    }
+}
+
+/// `x` as indented JSON with two spaces a level: `std.json.encode_pretty(p)`.
+pub fn std.json.encode_pretty<T: std.Json>(x: T) -> str {
+    std.json.encode_pretty_with<T>(x, std.json.PrettyOptions {})
+}

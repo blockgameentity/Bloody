@@ -1,0 +1,350 @@
+/// Deadline cleanup after queued DATA and sibling cancellation before explicit release.
+namespace grpc;
+
+fn dg_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+        .with_default_timeout_ms(5_000)
+    Channel.open(move cfg)?
+}
+
+struct DgWireScan {
+    stream1_data: u64,
+    stream1_reset_cancel: u64,
+    stream1_reset_other: u64,
+    stream3_data: u64,
+    stream3_reset_cancel: u64,
+    stream3_reset_other: u64,
+    stream5_data: u64,
+    stream5_reset_any: u64,
+    secret_hits: u64,
+}
+
+fn dg_scan_wire(raw: std.bytes.Bytes) -> DgWireScan {
+    let out = DgWireScan {
+        stream1_data: 0, stream1_reset_cancel: 0, stream1_reset_other: 0,
+        stream3_data: 0, stream3_reset_cancel: 0, stream3_reset_other: 0,
+        stream5_data: 0, stream5_reset_any: 0, secret_hits: 0,
+    }
+    let at: u64 = if raw.len() >= 24 && std.bytes.eq(raw.view_range(0, 24), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") { 24u64 } else { 0u64 }
+    let total: u64 = raw.len()
+    while at + 9 <= total {
+        let len: u64 = (raw.byte(at).to_u64() << 16) | (raw.byte(at + 1).to_u64() << 8) | raw.byte(at + 2).to_u64()
+        let end: u64 = at + 9 + len
+        if end > total { break }
+        let kind: u8 = raw.byte(at + 3)
+        let sid: u32 = ((raw.byte(at + 5).to_u32() << 24) | (raw.byte(at + 6).to_u32() << 16)
+            | (raw.byte(at + 7).to_u32() << 8) | raw.byte(at + 8).to_u32()) & 0x7fff_ffff
+        if kind == 0u8 {
+            if sid == 1u32 { out.stream1_data += len }
+            if sid == 3u32 { out.stream3_data += len }
+            if sid == 5u32 { out.stream5_data += len }
+        }
+        if kind == 3u8 && len == 4u64 {
+            let code: u32 = (raw.byte(at + 9).to_u32() << 24) | (raw.byte(at + 10).to_u32() << 16)
+                | (raw.byte(at + 11).to_u32() << 8) | raw.byte(at + 12).to_u32()
+            if sid == 1u32 {
+                if code == 8u32 { out.stream1_reset_cancel += 1 } else { out.stream1_reset_other += 1 }
+            }
+            if sid == 3u32 {
+                if code == 8u32 { out.stream3_reset_cancel += 1 } else { out.stream3_reset_other += 1 }
+            }
+            if sid == 5u32 { out.stream5_reset_any += 1 }
+        }
+        at = end
+    }
+    let i: u64 = 0
+    while i + 6 <= total {
+        if raw.byte(i) == 's' && raw.byte(i + 1) == 'e' && raw.byte(i + 2) == 'c'
+            && raw.byte(i + 3) == 'r' && raw.byte(i + 4) == 'e' && raw.byte(i + 5) == 't' {
+            out.secret_hits += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn dg_peer_fd(fd: std.os.Fd, expected5: u64) -> bool needs { std.sys.Net } {
+    let ok: bool = try {
+        let out = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let raw = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let responded: bool = false
+        let done: bool = false
+        while !done {
+            while at < input.len() && !done {
+                let ev = conn.receive_stream(input.view_of(), mut at, mut out)?
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+                match ev {
+                    .None => (),
+                    .Some(event) => match event {
+                        http.H2StreamEvent.Headers { .. } => (),
+                        http.H2StreamEvent.Data { stream, end_stream, .. } => {
+                            if stream == 5u32 && end_stream && !responded {
+                                let fields: Vec<http.H2Field> = [
+                                    http.H2Field.new(":status", "200"),
+                                    http.H2Field.new("content-type", "application/grpc+proto"),
+                                ]
+                                conn.send_headers(stream, move fields, false, mut out)?
+                                let limits = EnvelopeLimits.default()
+                                let msg = frame_message(b"reuse", .Identity, limits)?
+                                conn.send_data(stream, msg.view_of(), false, mut out)?
+                                let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+                                conn.send_trailers(stream, move trailers, mut out)?
+                                std.sys.Net.send(fd, out.view_of())?
+                                out.clear()
+                                responded = true
+                            }
+                        },
+                        http.H2StreamEvent.Trailers { .. } => (),
+                        http.H2StreamEvent.Reset { .. } => (),
+                        http.H2StreamEvent.Informational { .. } => (),
+                        http.H2StreamEvent.GoAway { .. } => (),
+                    },
+                }
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+            }
+            if done { break }
+            if at == input.len() {
+                input.clear()
+                at = 0
+            }
+            let chunk = std.bytes.Bytes.new()
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut chunk, 65536)? } catch { _ => 0u64 }
+            if n == 0 {
+                done = true
+            } else {
+                input.push_bytes(chunk.view_of())
+                raw.push_bytes(chunk.view_of())
+            }
+        }
+        let scan = dg_scan_wire(raw)
+        responded
+            && scan.stream1_data == 0
+            && scan.stream1_reset_cancel == 1 && scan.stream1_reset_other == 0
+            && scan.stream3_data == 0
+            && scan.stream3_reset_cancel == 1 && scan.stream3_reset_other == 0
+            && scan.stream5_data == expected5
+            && scan.stream5_reset_any == 0
+            && scan.secret_hits == 0
+    } catch { _ => false }
+    ok
+}
+
+fn dg_peer_serve(listener: std.os.Fd, expected5: u64) -> bool needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .None => false,
+        .Some { value: fd } => {
+            let ok = dg_peer_fd(fd, expected5)
+            std.sys.Net.close(move fd) ?? ()
+            ok
+        },
+    }
+}
+
+fn dg_expire_body(mut ch: Channel, large: bool) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { Status } {
+    let a_pair = Channel.bidi_stream(mut ch, "/dg/expire", CallOptions.default().with_timeout_ns(100))?
+    let a_tx: CallSender = a_pair.0
+    let a_rx: CallReceiver = a_pair.1
+    let b_pair = Channel.bidi_stream(mut ch, "/dg/cancel", CallOptions.default().with_timeout_ns(5_000_000))?
+    let b_rx: CallReceiver = b_pair.1
+    let _ = b_pair.0
+    std.sys.Clock.Test.advance(std.time.nanos(95))
+    std.sys.Clock.Test.set_step(std.time.nanos(10))
+    let payload: Vec<u8> = if large {
+        std.bytes.of_str(std.text.repeat("A", 60_000))
+    } else {
+        std.bytes.of_str("secret")
+    }
+    let err: Option<Status> = try {
+        Channel.send_last(mut ch, a_tx, payload.view_of())?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(st) = err else { fail Status.internal("expired send_last unexpectedly succeeded") }
+    if !(st.code is .DeadlineExceeded) { fail Status.internal("expired send_last must fail DeadlineExceeded") }
+    let a_sid: u32 = a_rx.stream_id()
+    if ch.socket.queued_out(a_sid) != 0 || ch.socket.has_stream(a_sid) {
+        fail Status.internal("expired request stayed queued or live after send_last")
+    }
+    if Channel.failure(ch) is .Some(_) { fail Status.internal("expired request poisoned channel") }
+    // Cancel the sibling before explicitly releasing the expired call.
+    Channel.cancel(mut ch, b_rx)
+    let b_sid: u32 = b_rx.stream_id()
+    if ch.socket.queued_out(b_sid) != 0 || ch.socket.has_stream(b_sid) {
+        fail Status.internal("cancelled sibling stayed queued or live")
+    }
+    Channel.release(mut ch, a_rx)
+    Channel.release(mut ch, b_rx)
+    if Channel.failure(ch) is .Some(_) { fail Status.internal("cleanup poisoned channel") }
+
+    std.sys.Clock.Test.set_step(std.time.nanos(0))
+    let c_pair = Channel.bidi_stream(mut ch, "/dg/reuse", CallOptions.default().with_timeout_ns(5_000_000_000))?
+    let c_tx: CallSender = c_pair.0
+    let c_rx: CallReceiver = c_pair.1
+    let c_sid: u32 = c_rx.stream_id()
+    let c_payload: Vec<u8> = if large {
+        std.bytes.of_str(std.text.repeat("C", 60_000))
+    } else {
+        std.bytes.of_str("after")
+    }
+    Channel.send(mut ch, c_tx, c_payload.view_of())?
+    let frame_len: u64 = 5u64 + c_payload.len()
+    if ch.socket.queued_out(c_sid) != 0 {
+        fail Status.internal("sibling request queued instead of using restored flow credit")
+    }
+    if ch.socket.send_credit(c_sid) != 65_535i64 - frame_len.to_i64() {
+        fail Status.internal("sibling flow credit did not include the dropped expired bytes")
+    }
+    Channel.half_close(mut ch, c_tx)?
+    let reply: Option<Vec<u8>> = Channel.recv(mut ch, c_rx)?
+    let .Some(msg) = reply else { fail Status.internal("reused peer returned no reply") }
+    if !std.bytes.eq(msg.view_of(), b"reuse") { fail Status.internal("reused peer reply changed") }
+    if Channel.recv(mut ch, c_rx)? is .Some(_) { fail Status.internal("reused peer returned an extra reply") }
+    Channel.release(mut ch, c_rx)
+}
+
+fn dg_expire_client(port: u16, large: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Clock.TestControl } {
+    let ch_opt: Option<Channel> = try { .Some(dg_channel(port)?) } catch { _ => .None }
+    let .Some(ch) = ch_opt else { return false }
+    let ok: bool = try {
+        dg_expire_body(mut ch, large)?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "deadline guard drops queued DATA on elapsed flush and sibling cancel reuses peer" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: (bool, bool) = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                dg_expire_client(port, false)
+            }
+            let server_ok: bool = dg_peer_serve(listener, 10u64)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            (server_ok, client_ok)
+        }
+        assert both.0
+        assert both.1
+    }
+}
+
+test "deadline guard restores flow credit for expired queued DATA and reuses peer" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Clock.Test.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: (bool, bool) = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                dg_expire_client(port, true)
+            }
+            let server_ok: bool = dg_peer_serve(listener, 60_005u64)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            (server_ok, client_ok)
+        }
+        assert both.0
+        assert both.1
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DgSlotHandler {}
+
+impl FastUnaryHandler for DgSlotHandler {
+    fn handle_unary_into(mut _h: Self, _path: str, _payload: [u8], mut _out: std.bytes.Bytes) -> Option<Status> {
+        Option.None
+    }
+}
+
+priv fn dg_slot_put(mut s: UnarySlot<DgSlotHandler>, stream: u32, deadline: Option<u64>) {
+    let req = UnaryReq {
+        stream,
+        encoding: Compression.Identity,
+        deframer: Deframer.new(Compression.Identity, EnvelopeLimits.default()),
+        deadline,
+        request_open: false,
+        payload: [],
+        messages: 0,
+    }
+    match req.deadline {
+        .Some(d) => {
+            s.active_deadlines += 1
+            if d < s.min_added_deadline { s.min_added_deadline = d }
+        },
+        .None => (),
+    }
+    if req.path_cached { s.last_path_refs += 1 }
+    s.calls.push(move req)
+}
+
+test "deadline guard unary expire_due drops interleaved due calls with swap_remove" {
+    let slot = unary_slot_new<DgSlotHandler>(1u64, -1, DgSlotHandler {})
+    dg_slot_put(mut slot, 1u32, .Some(100u64))
+    dg_slot_put(mut slot, 3u32, .Some(500u64))
+    dg_slot_put(mut slot, 5u32, .None)
+    dg_slot_put(mut slot, 7u32, .Some(120u64))
+    dg_slot_put(mut slot, 9u32, .Some(90u64))
+    dg_slot_put(mut slot, 11u32, .Some(400u64))
+    assert slot.calls.len() == 6u64 && slot.active_deadlines == 5u64
+    unary_slot_expire<DgSlotHandler>(mut slot, 200u64)
+    assert slot.calls.len() == 3u64 && slot.active_deadlines == 2u64
+    let saw3: bool = false
+    let saw5: bool = false
+    let saw11: bool = false
+    for j in 0..slot.calls.len() {
+        let sid: u32 = slot.calls[j].stream
+        if sid == 3u32 { saw3 = true }
+        if sid == 5u32 { saw5 = true }
+        if sid == 11u32 { saw11 = true }
+    }
+    assert saw3 && saw5 && saw11
+    unary_slot_expire<DgSlotHandler>(mut slot, 600u64)
+    assert slot.calls.len() == 1u64 && slot.calls[0].stream == 5u32 && slot.active_deadlines == 0u64
+
+    let ends = unary_slot_new<DgSlotHandler>(2u64, -1, DgSlotHandler {})
+    dg_slot_put(mut ends, 1u32, .Some(50u64))
+    dg_slot_put(mut ends, 3u32, .None)
+    dg_slot_put(mut ends, 5u32, .None)
+    dg_slot_put(mut ends, 7u32, .Some(60u64))
+    unary_slot_expire<DgSlotHandler>(mut ends, 100u64)
+    assert ends.calls.len() == 2u64 && ends.active_deadlines == 0u64
+    let saw_end3: bool = false
+    let saw_end5: bool = false
+    for j in 0..ends.calls.len() {
+        let sid: u32 = ends.calls[j].stream
+        if sid == 3u32 { saw_end3 = true }
+        if sid == 5u32 { saw_end5 = true }
+    }
+    assert saw_end3 && saw_end5
+
+    let idle = unary_slot_new<DgSlotHandler>(3u64, -1, DgSlotHandler {})
+    dg_slot_put(mut idle, 1u32, .None)
+    dg_slot_put(mut idle, 3u32, .None)
+    unary_slot_expire<DgSlotHandler>(mut idle, 100u64)
+    assert idle.calls.len() == 2u64 && idle.calls[0].stream == 1u32 && idle.calls[1].stream == 3u32
+    assert idle.active_deadlines == 0u64
+}

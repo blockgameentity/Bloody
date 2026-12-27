@@ -1,0 +1,269 @@
+/// Windows IOCP `ReadPipeChild` (`win_spawn_stdout_raw`) and `win_run_raw_inherit` helpers.
+namespace std;
+
+// ---------------------------------------------------------------------------
+// `ReadPipeChild` (`spawn_stdout_raw`) & `run_raw_inherit` over IOCP
+// ---------------------------------------------------------------------------
+
+priv fn win_stdin_mode_of(mode: std.sys.StdinMode, program: str) -> WinStdinMode fails { std.sys.IoError } {
+    match mode {
+        std.sys.StdinMode.Inherit => WinStdinMode.Inherit,
+        std.sys.StdinMode.Null => WinStdinMode.Null,
+        std.sys.StdinMode.Pipe => fail std.sys.io(std.sys.IoKind.Invalid, program),
+    }
+}
+
+priv fn winp_append_pinned_bytes(mut into: std.bytes.Bytes, src_addr: u64, n: u64) {
+    if n == 0u64 { return () }
+    provide { Arena } {
+        let tmp: [u8] = std.slice.new<u8>(n, 0u8)
+        winp_rt_memcpy(winp_slice_u8_ptr(tmp), 0u64, src_addr, 0u64, n)
+        into.push_bytes(tmp)
+    }
+}
+
+priv fn win_spawn_stdout_raw(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> WinReadPipeChild fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    }
+    let stdin_mode: WinStdinMode = win_stdin_mode_of(opts.stdin, cmd.program)?
+    let iocp: u64 = winp_create_iocp(WINP_INVALID_HANDLE, 0u64, 0u64)
+    if iocp == 0u64 {
+        fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program)
+    }
+    let entries_ptr: u64 = try { winp_alloc_zeroed(WINP_IOCP_BATCH.to_u64() * WINP_OV_BYTES)? } catch {
+        e => {
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    let group: WinGroupMode = if opts.own_group { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
+    let console: WinConsoleMode = win_console_for(stdin_mode is WinStdinMode.Inherit, cmd.stdout, cmd.stderr)
+    let child: WinChild = try {
+        winp_spawn_child(cmd, iocp, 0u64, 1u64, 2u64, stdin_mode, group, console)?
+    } catch {
+        e => {
+            std.rt.cell_free(entries_ptr)
+            winp_close_handle(iocp)
+            fail e
+        },
+    }
+    WinReadPipeChild { iocp, entries_ptr, child, active: true, pending_err: 0u32 }
+}
+
+priv fn win_read_pipe_read_some(mut wp: WinReadPipeChild, program: str, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    win_read_pipe_until(mut wp, program, mut into, .None)?
+}
+
+priv fn win_read_pipe_until(mut wp: WinReadPipeChild, program: str, mut into: std.bytes.Bytes, deadline: Option<u64>) -> u64 fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if !wp.active {
+        return 0u64
+    }
+    if wp.pending_err != 0u32 {
+        let err: u32 = wp.pending_err
+        wp.pending_err = 0u32
+        fail std.sys.win_error_to_io(err, program)
+    }
+    if wp.child.out_pipe.closed_eof {
+        return 0u64
+    }
+    if !wp.child.out_pipe.in_flight {
+        winp_arm_read(mut wp.child.out_pipe, program)?
+    }
+    if wp.child.out_pipe.closed_eof || !wp.child.out_pipe.in_flight {
+        return 0u64
+    }
+    loop {
+        let removed: u32 = 0u32
+        let full_ms = match deadline {
+            .None => WINP_INFINITE
+            .Some(end) => std.os.remaining_ms(end, std.rt.monotonic_ns()).to_u32()
+        }
+        // Cut to a bounded slice while the pool has no confirmed-running rescue thread
+        // ([[std.rt.pool_host_wait_slice_ns]], re-read every step); an empty slice re-runs the
+        // scheduler handoff before waiting again.
+        let slice_ns: u64 = if full_ms > 0 { std.rt.pool_host_wait_slice_ns() } else { 0 }
+        let slice_ms: u32 = if slice_ns == 0 { 0 } else { std.num.max<u64>(1, slice_ns / 1_000_000).to_u32() }
+        let sliced: bool = slice_ms != 0 && (full_ms == WINP_INFINITE || full_ms > slice_ms)
+        let wait_ms: u32 = if sliced { slice_ms } else { full_ms }
+        // `GetLastError` is captured inside the blocking bracket, before [[std.rt.exit_blocking]]
+        // runs scheduler code that may overwrite it. An empty slice's handoff runs inside it too:
+        // after [[std.rt.exit_blocking]] it would hand off the token just taken back.
+        let (got, err) = {
+            let tok = if wait_ms > 0 { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
+            defer std.rt.exit_blocking(tok)
+            // A finite wait is re-measured after the handoff, so a slow one never stretches it past
+            // `deadline`: an expired one checks once without waiting.
+            let step_ms: u32 = match deadline {
+                .None => wait_ms
+                .Some(end) => if wait_ms > 0 {
+                    let left: u32 = std.os.remaining_ms(end, std.rt.monotonic_ns()).to_u32()
+                    if left < wait_ms { left } else { wait_ms }
+                } else { 0 }
+            }
+            let n = winp_get_completions(wp.iocp, wp.entries_ptr, WINP_IOCP_BATCH, mut removed, step_ms)
+            let e: u32 = if n == 0 { winp_get_last_error() } else { 0 }
+            if sliced && n == 0 && e == WINP_WAIT_TIMEOUT { std.rt.pool_block_hint() }
+            (n, e)
+        }
+        if got == 0 {
+            // Leave the pinned read in flight. A subsequent read consumes its completion.
+            if err == WINP_WAIT_TIMEOUT {
+                if deadline is .Some(end) {
+                    if std.rt.monotonic_ns() < end { continue }
+                    fail std.sys.io(.TimedOut, program)
+                }
+                if sliced { continue }
+            }
+            winp_drain_cancelled_single(wp.iocp, wp.entries_ptr, mut wp.child)
+            fail std.sys.win_error_to_io(err, program)
+        }
+        for i: u64 in 0u64..removed.to_u64() {
+            let key: u64 = winp_rt_load_u64(wp.entries_ptr, i * WINP_OV_BYTES)
+            if key == 0u64 {
+                wp.child.out_pipe.in_flight = false
+                let transferred: u32 = 0u32
+                let ok: i32 = winp_get_overlapped_result(wp.child.out_pipe.handle, wp.child.out_pipe.block, mut transferred)
+                if ok != 0 {
+                    if transferred == 0u32 {
+                        wp.child.out_pipe.closed_eof = true
+                        winp_release_idle_read_pipe(mut wp.child.out_pipe)
+                        return 0u64
+                    }
+                    winp_append_pinned_bytes(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, transferred.to_u64())
+                    return transferred.to_u64()
+                } else {
+                    let err: u32 = winp_get_last_error()
+                    let got: u64 = transferred.to_u64()
+                    if got > 0u64 {
+                        winp_append_pinned_bytes(mut into, wp.child.out_pipe.block + WINP_OV_BYTES, got)
+                    }
+                    wp.child.out_pipe.closed_eof = true
+                    winp_release_idle_read_pipe(mut wp.child.out_pipe)
+                    if got > 0u64 {
+                        if !winp_is_pipe_eof_err(err) {
+                            wp.pending_err = err
+                        }
+                        return got
+                    }
+                    if !winp_is_pipe_eof_err(err) {
+                        fail std.sys.win_error_to_io(err, program)
+                    }
+                    return 0u64
+                }
+            }
+        }
+        // Job notifications share this port. A busy job must not extend the stdout deadline.
+        if deadline is .Some(end) {
+            if std.rt.monotonic_ns() >= end { fail std.sys.io(.TimedOut, program) }
+        }
+    }
+}
+
+priv fn win_read_pipe_close(mut wp: WinReadPipeChild, program: str) -> std.sys.Exit fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, program)
+    }
+    if !wp.active {
+        return std.sys.Exit.Unknown
+    }
+    if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        winp_drain_cancelled_single(wp.iocp, wp.entries_ptr, mut wp.child)
+    } else {
+        winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+    }
+    let close_err: std.Option<std.sys.IoError> = std.Option.None
+    let status: std.sys.Exit = std.sys.Exit.Unknown
+    if winp_child_in_flight(wp.child) {
+        // Cancellation failed to confirm completion (handle is closed, block stays leaked);
+        // terminate and wait bounded so close can never hang forever on a stuck pipe.
+        winp_kill_child_tree(mut wp.child)
+        let reaped: std.Option<std.sys.Exit> = winp_reap_child_handles_bounded(mut wp.child, WINP_STUCK_REAP_MS)
+        close_err = std.Option.Some {
+            value: if reaped is .None {
+                std.sys.io(std.sys.IoKind.TimedOut, program)
+            } else {
+                std.sys.win_error_to_io(WINP_ERROR_IO_INCOMPLETE, program)
+            },
+        }
+    } else {
+        if wp.child.budget.limit_ns > 0u64 && wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+            let empty_out: std.Vec<u8> = std.Vec.new()
+            let empty_err: std.Vec<u8> = std.Vec.new()
+            close_err = try {
+                winp_drain_single_child(wp.iocp, wp.entries_ptr, mut wp.child, program, mut empty_out, mut empty_err)?
+                std.Option.None
+            } catch {
+                e => std.Option.Some { value: e },
+            }
+            if close_err is .Some(_) {
+                winp_kill_child_tree(mut wp.child)
+                winp_drain_cancelled_single(wp.iocp, wp.entries_ptr, mut wp.child)
+            }
+        }
+        status = winp_reap_child_handles(mut wp.child)
+        if close_err is .None && wp.child.spent {
+            close_err = std.Option.Some { value: std.sys.io(std.sys.IoKind.TimedOut, program) }
+        }
+    }
+    if wp.entries_ptr != 0u64 {
+        std.rt.cell_free(wp.entries_ptr)
+        wp.entries_ptr = 0u64
+    }
+    if wp.iocp != 0u64 {
+        winp_close_handle(wp.iocp)
+        wp.iocp = 0u64
+    }
+    wp.active = false
+    wp.pending_err = 0u32
+    if close_err is .Some(value) {
+        fail value
+    }
+    status
+}
+
+priv fn win_read_pipe_abort(mut wp: WinReadPipeChild) {
+    if !(std.os.target() is .Windows) {
+        return ()
+    }
+    if !wp.active {
+        return ()
+    }
+    winp_kill_child_tree(mut wp.child)
+    if wp.iocp != 0u64 && wp.entries_ptr != 0u64 {
+        winp_drain_cancelled_single(wp.iocp, wp.entries_ptr, mut wp.child)
+    } else {
+        winp_finalize_cancelled_read_pipe(mut wp.child.out_pipe)
+        winp_finalize_cancelled_read_pipe(mut wp.child.err_pipe)
+    }
+    if winp_child_in_flight(wp.child) {
+        let _ = winp_reap_child_handles_bounded(mut wp.child, WINP_STUCK_REAP_MS)
+    } else {
+        let _ = winp_reap_child_handles(mut wp.child)
+    }
+    if wp.entries_ptr != 0u64 {
+        std.rt.cell_free(wp.entries_ptr)
+        wp.entries_ptr = 0u64
+    }
+    if wp.iocp != 0u64 {
+        winp_close_handle(wp.iocp)
+        wp.iocp = 0u64
+    }
+    wp.active = false
+    wp.pending_err = 0u32
+}
+
+priv fn win_run_raw_inherit(cmd: std.sys.Command, opts: std.sys.SpawnOptions) -> std.sys.Exit fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, cmd.program)
+    }
+    let stdin_mode: WinStdinMode = win_stdin_mode_of(opts.stdin, cmd.program)?
+    let group: WinGroupMode = if opts.own_group { WinGroupMode.KillTree } else { WinGroupMode.Ungrouped }
+    let console: WinConsoleMode = win_console_for(stdin_mode is WinStdinMode.Inherit, cmd.stdout, cmd.stderr)
+    let child: WinChild = winp_spawn_child(cmd, 0u64, 0u64, 1u64, 2u64, stdin_mode, group, console)?
+    winp_reap_child_handles(mut child)
+}

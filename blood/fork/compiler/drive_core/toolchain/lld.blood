@@ -1,0 +1,1188 @@
+/// Non-Android ELF `ld.lld` resolution paired with a selected Clang toolchain.
+/// Android targets stay isolated in `link_elf_lld_for_android_checked` (`link_toolchain.blood`).
+namespace blood.drive_core
+
+priv const ELF_MAX_SYMLINK_HOPS: u64 = 40
+
+/// Target identity for a resolved executable: `std.sys.FileId` when both sides have one, or
+/// lowercased-on-Windows canonical path when neither does (preserving transitivity).
+priv struct ElfFileKey { priv fid: Option<std.sys.FileId>, priv canon: str }
+
+impl std.Eq for ElfFileKey {
+    fn eq(a: ElfFileKey, b: ElfFileKey) -> bool {
+        if a.fid is .Some(fa) && b.fid is .Some(fb) { return fa == fb }
+        a.fid is .None && b.fid is .None && a.canon == b.canon
+    }
+}
+
+priv struct ElfPathHit { priv name: str, priv dir_idx: Option<u64> }
+
+priv enum ElfSiblingState { Missing, Stale { key: ElfFileKey }, Usable }
+@derive(Copy)
+priv enum ElfCandOrigin { Sibling, Fallback }
+@derive(Copy)
+priv enum ElfPinMode { AllowPin, UnpinSibling, UnpinAll }
+priv enum ElfPrefixLookup { Hit { path: str }, Miss, Opaque }
+priv enum ElfFuseOverride { None, Direct { lld: LinkLld }, Indirect }
+
+/// Request for [[link_elf_lld]]; `raw_cc` defaults to `cc_path` when omitted.
+pub struct ElfLldRequest {
+    pub target: Target
+    pub cc_path: str
+    pub raw_cc: Option<str> = .None
+    pub ld_flags: Vec<str> = []
+    pub search_dirs: Vec<str> = []
+    /// Exact driver triple for `<triple>-ld.lld*` prefix lookup; defaults to `target.triple()`.
+    pub target_triple: Option<str> = .None
+}
+
+/// Resolved ELF `ld.lld` choice paired with the concrete program path [[resolve_elf_lld]]
+/// proved ([[link_elf_lld]] answers the choice alone).
+///
+/// `program` is the exact executable path this resolver proves for `lld`:
+/// - `.At(path)`: pinned `path` (emits `--ld-path=$path`, which follows and overrides prepended
+///   default `*.cfg` linker flags; zero spawn, so it does not probe for active `*.cfg` files or
+///   any post-CLI config options; `COMPILER_PATH` opacity, `.EmptyPrefix`, and Windows style do
+///   not block it).
+/// - `.Lld` / `.Versioned(ver)`: POSIX only; checks the first plain-name `PrefixDirs` hit
+///   (rejecting slashless hits and opaque entries, such as a dangling leaf symlink or a `stat`
+///   error before a hit, without falling through or spawning). Hermetic `.WithProgram`
+///   returns that hit without spawning (else `.None`). Live `.WithHostProbe` requires empty
+///   `search_dirs` (no `-B` / `--prefix` or `req.search_dirs`), runs one [[link_print_prog_name]]
+///   probe with `.RejectActive` (rejecting active Clang default `Configuration file:` lines so
+///   real driver links keep honoring distro `*.cfg` files), requires exact `found == p` agreement
+///   when `COMPILER_PATH` matched `p` (so a wrapper injecting `-B` or altering program search
+///   fails closed), and returns `.None` if a still-valid cached recipe in
+///   [[elf_lld_cached_available_program]] has a different exact spelling
+///   ([[elf_same_program_spelling]]).
+/// - `.Absent`: POSIX only; hermetic `.WithProgram` returns `.None` (depends on
+///   `CLANG_DEFAULT_LINKER`). Live `.WithHostProbe` applies the same unpinned gates as `.Lld` /
+///   `.Versioned` (requiring empty `search_dirs`), runs one bounded, scrubbed
+///   `clang -### -v [--target=<triple>] -o /dev/null /dev/null` dry run via
+///   [[probe_default_elf_linker]] (rejecting active `Configuration file:` lines on stdout or
+///   stderr and split or duplicate quoted job lines), requires exact agreement with any
+///   `COMPILER_PATH` hit for the recovered plain lookup name (`ld` or `ld.*`, excluding
+///   `ld.ld`), and checks [[host_tool_candidate_executable]].
+///
+/// Android: uses [[link_elf_lld_for_android_checked]]; `.At(path)` reports `path` only when both
+/// driver spelling and canonical executable are Clang (and `cc_path` is Clang) and flags are not
+/// `.Unmodeled`.
+///
+/// Shared fail-closed gates: non-Clang driver (spelling or canonical), `.Unmodeled` flags from
+/// [[ld_flags_scan]] / [[LinkProofFlags]] (plus `.EmptyPrefix`, opaque `COMPILER_PATH` from
+/// [[parse_compiler_path]], and any POSIX `PrefixDirs` entry before a hit that is a dangling leaf
+/// symlink or fails `stat` in [[posix_compiler_prefix_kind]], for unpinned choices; a usable
+/// sibling still pins `.At(sibling)` when `allow_sibling_fallback` applies), and any set
+/// `LINK_TARGET_OVERRIDE_ENV` on
+/// live calls ([[link_env_has_target_override]]). `-B` / `--prefix` is modeled for `lld` choice
+/// selection and hermetic `.WithProgram` `PrefixDirs` hits; live `.WithHostProbe` refuses
+/// unpinned `program` proofs when `search_dirs` is non-empty, and `compiler/emit/link_proof/`
+/// preflight still refuses option-position `-B` / `--prefix` before calling `resolve_elf_lld`.
+@derive(Eq)
+pub struct ElfLldResolution {
+    pub lld: LinkLld
+    pub program: Option<str>
+}
+
+/// Whether a parsed `COMPILER_PATH` list faithfully matches Clang's search path.
+@derive(Copy, Eq)
+pub enum CompilerPathState { Exact, Opaque }
+
+/// Classification of a POSIX compiler-driver search prefix (`-B`, `--prefix`,
+/// `COMPILER_PATH`, or `GCC_EXEC_PREFIX`) after stripping trailing `/` bytes
+/// (preserving `"/"`) so a dangling trailing-slash symlink is not collapsed into `ENOENT`.
+@derive(Copy, Eq)
+pub enum CompilerPrefixKind {
+    /// Existing directory, or a symlink resolving to a directory.
+    Dir,
+    /// Genuinely absent (`ENOENT`/`ENOTDIR`, including `""`) or an existing non-directory.
+    FilePrefix,
+    /// Existing leaf symlink whose target is missing (`ENOENT`/`ENOTDIR`).
+    DanglingSymlink,
+}
+@derive(Copy, Eq)
+priv enum ElfProgramMode { ChoiceOnly, WithProgram, WithHostProbe }
+@derive(Copy, Eq)
+priv enum ElfStdFallback { Skip, Include }
+
+/// Host search defaults for [[resolve_elf_lld_with]] and [[link_elf_lld_with]]; every field
+/// defaults empty so hermetic tests passing `.Some(ElfLldEnv { path_env })` never read host
+/// `PATH`, `COMPILER_PATH`, `/usr/bin`, `/bin`, or LLVM/Windows keg directories.
+priv struct ElfLldEnv {
+    priv path_env: str = ""
+    priv pathext_env: str = ""
+    priv compiler_path: Option<Vec<str>> = .None
+    priv compiler_path_state: CompilerPathState = .Exact
+    priv extra_win_dirs: Vec<str> = []
+    priv std_dirs: Vec<str> = []
+    priv keg23_dirs: Vec<str> = []
+    priv keg_dirs: Vec<str> = []
+    priv style: PathStyle = .Posix
+}
+
+priv struct ElfLldQuery {
+    priv cc_path: str = ""
+    priv ld_flags: Vec<str> = []
+    priv search_dirs: Vec<str> = []
+    priv path_env: str = ""
+    priv pathext_env: str = ""
+    priv compiler_path: Option<Vec<str>> = .None
+    priv compiler_path_state: CompilerPathState = .Exact
+    priv extra_win_dirs: Vec<str> = []
+    priv std_dirs: Vec<str> = []
+    priv keg23_dirs: Vec<str> = []
+    priv keg_dirs: Vec<str> = []
+    priv target_triple: str = ""
+    priv style: PathStyle = .Posix
+}
+
+priv struct ElfLldResolver {
+    priv cc_dir: str
+    priv rejected: Vec<ElfFileKey>
+    priv min_major: Option<u64>
+    priv pin_mode: ElfPinMode
+    priv search_dirs: Vec<str>
+    priv compiler_path_dirs: Vec<str>
+    priv path_dirs: Vec<str>
+    priv path_hits: Vec<ElfPathHit> = []
+    priv std_dirs: Vec<str>
+    priv pathext_env: str
+    priv target_triple: str
+    priv style: PathStyle
+}
+
+priv fn elf_flavor(style: PathStyle) -> std.path.PathFlavor { if style is .Windows { .Windows } else { .Posix } }
+priv fn elf_leaf(path: str, style: PathStyle) -> str { std.path.file_name_in(elf_flavor(style), path) ?? "" }
+priv fn elf_stem(name: str) -> str { ascii_lower(strip_exe_suffix(name)) }
+
+priv fn elf_path_dirs(path_env: str, style: PathStyle) -> Vec<str> {
+    let raw = if style is .Windows { host_tool_win_path_dirs(path_env) } else { split_path_list(path_env, style) }
+    path_unique_dirs(move raw)
+}
+
+priv fn elf_parse_major(s: str) -> Option<u64> {
+    if link_parse_dotted_major(s) is .Some(v) && v > 0 { .Some(v) } else { .None }
+}
+
+priv fn ElfFileKey.of(cand: str, style: PathStyle) -> Option<ElfFileKey> needs { std.os.Libc } {
+    let .Some(raw) = host_path_try_canonicalize(cand) else { return .None }
+    let canon = if style is .Windows { ascii_lower(raw) } else { raw }
+    .Some(ElfFileKey { fid: host_path_file_id_follow(cand), canon })
+}
+
+priv fn ElfFileKey.in_list(key: ElfFileKey, keys: Vec<ElfFileKey>) -> bool {
+    for bad in keys { if bad == key { return true } }
+    false
+}
+
+/// Trailing positive LLVM `(major, suffix)` from a tool leaf matching `a`, `b`, `*-a`, or `*-b`
+/// (optional `.exe`, e.g. `clang-21`, `x86_64-linux-gnu-ld.lld-18.1`), rejecting `clang-cl-*` and
+/// `lld-link-*`.
+priv fn elf_tool_leaf_version(name: str, a: str, b: str) -> Option<(u64, str)> {
+    let stem = elf_stem(name)
+    let bytes: [u8] = stem
+    let .Some(dash) = std.bytes.rfind_byte(bytes, '-') else { return .None }
+    let prefix = stem[0..dash]
+    if prefix != a && prefix != b && !prefix.ends_with("-$a") && !prefix.ends_with("-$b") {
+        return .None
+    }
+    let suffix = stem[dash + 1..stem.len()].clone()
+    let .Some(major) = elf_parse_major(suffix) else { return .None }
+    .Some((major, suffix))
+}
+
+priv fn clang_driver_version(name: str) -> Option<(u64, str)> {
+    elf_tool_leaf_version(name, "clang", "clang++")
+}
+
+priv fn elf_lld_leaf_version(leaf: str) -> Option<(u64, str)> {
+    elf_tool_leaf_version(leaf, "ld.lld", "lld")
+}
+
+priv fn elf_lld_leaf_major(leaf: str) -> Option<u64> {
+    if elf_lld_leaf_version(leaf) is .Some((major, _)) { .Some(major) } else { .None }
+}
+
+priv fn elf_prefixed_major(name: str, alt: str) -> Option<u64> {
+    let low = ascii_lower(name)
+    for prefix in ["llvm", alt.clone()] {
+        if !low.starts_with(prefix) || low.len() <= prefix.len() { continue }
+        let sep = low.byte(prefix.len())
+        let start = if sep == '-' || sep == '@' { prefix.len() + 1 } else { prefix.len() }
+        if elf_parse_major(low[start..low.len()]) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Positive LLVM major encoded in a toolchain `bin` directory (`llvm-21/bin`, `llvm@21/bin`,
+/// `llvm21/bin`, `<alt>-21/bin`, or `llvm/21/bin` / `llvm@21/21.1.0[_1]/bin` when versions agree,
+/// stripping an optional Homebrew Cellar `_<digits>` bottle revision).
+priv fn elf_bin_dir_major(dir: str, alt: str, style: PathStyle) -> Option<u64> {
+    let norm = trim_trailing_seps_for(dir, style)
+    if norm == "" || ascii_lower(elf_leaf(norm, style)) != "bin" { return .None }
+    let parent = host_path_parent_dir(norm, style)
+    if parent == "" || parent == norm { return .None }
+    let pname = elf_leaf(parent, style)
+    if elf_prefixed_major(pname, alt) is .Some(v) { return .Some(v) }
+    let ver_name = match (try std.text.split_once(pname, "_")).ok() {
+        .Some(pair) if is_ascii_digits(pair.after) => pair.before,
+        _ => pname,
+    }
+    let .Some(ver) = elf_parse_major(ver_name) else { return .None }
+    let grand = host_path_parent_dir(parent, style)
+    if grand == "" || grand == parent { return .None }
+    let gname = elf_leaf(grand, style)
+    let glow = ascii_lower(gname)
+    if glow == "llvm" || glow == alt { return .Some(ver) }
+    if elf_prefixed_major(gname, alt) is .Some(gv) && gv == ver { .Some(ver) } else { .None }
+}
+
+priv fn elf_lld_path_major(cand: str, cc_dir: str, style: PathStyle) -> Option<u64> {
+    if elf_lld_leaf_major(elf_leaf(cand, style)) is .Some(v) { return .Some(v) }
+    let cand_dir = trim_trailing_seps_for(host_path_parent_dir(cand, style), style)
+    let norm_cc = trim_trailing_seps_for(cc_dir, style)
+    let same = if style is .Windows { ascii_eq_ignore_case(cand_dir, norm_cc) } else { cand_dir == norm_cc }
+    if cand_dir == "" || same { return .None }
+    elf_bin_dir_major(cand_dir, "lld", style)
+}
+
+/// Walk `cand` and up to [[ELF_MAX_SYMLINK_HOPS]] symlink hops when `canon` is unversioned,
+/// canonicalizing each hop's parent while keeping its leaf spelling (catching `..`/`.` segments and
+/// symlinked parent directories).
+priv fn elf_lld_chain_major(cand: str, cc_dir: str, style: PathStyle) -> Option<u64> needs { std.os.Libc } {
+    let flavor = elf_flavor(style)
+    let cur = cand.clone()
+    let got: Option<u64> = .None
+    for _ in 0..ELF_MAX_SYMLINK_HOPS {
+        let parent = host_path_parent_dir(cur, style)
+        let leaf = elf_leaf(cur, style)
+        let cparent = if parent != "" { host_path_try_canonicalize(parent) ?? parent.clone() } else { "" }
+        let check = if cparent != "" && leaf != "" { host_path_join(cparent, leaf, style) } else { cur.clone() }
+        if elf_lld_path_major(check, cc_dir, style) is .Some(v) { got = .Some(v) }
+        let .Some(target) = provide { std.sys.SystemFs } { (try std.sys.Fs.read_link(cur)).ok() } else { break }
+        if target == "" { break }
+        cur = if parent != "" { std.path.join_in(flavor, cparent, target) } else { target.clone() }
+    }
+    got
+}
+
+priv fn elf_lld_resolved_major(
+    cand: str, canon: str, cc_dir: str, style: PathStyle,
+) -> Option<u64> needs { std.os.Libc } {
+    match elf_lld_path_major(canon, cc_dir, style) {
+        .Some(v) => .Some(v)
+        .None => elf_lld_chain_major(cand, cc_dir, style)
+    }
+}
+
+priv fn elf_lld_sibling_check(
+    cand: str, cc_dir: str, cc_major: Option<u64>, style: PathStyle,
+) -> ElfSiblingState needs { std.os.Libc } {
+    if !host_tool_candidate_executable(cand, style) { return .Missing }
+    let .Some(key) = ElfFileKey.of(cand, style) else { return .Missing }
+    let eff: Option<u64> = match cc_major {
+        .Some(m) => .Some(m)
+        .None => elf_bin_dir_major(cc_dir, "clang", style)
+    }
+    let .Some(want) = eff else { return .Usable }
+    if elf_lld_resolved_major(cand, key.canon, cc_dir, style) is .Some(g) && g < want {
+        .Stale { key }
+    } else {
+        .Usable
+    }
+}
+
+priv fn elf_dir_in_shared_dirs(dir: str, shared: Vec<str>, style: PathStyle) -> bool needs { std.os.Libc } {
+    let dir_key = ElfFileKey.of(dir, style)
+    let norm = trim_trailing_seps_for(dir, style)
+    for raw in shared {
+        if raw == "" { continue }
+        let rnorm = trim_trailing_seps_for(raw, style)
+        let same_raw = if style is .Windows { ascii_eq_ignore_case(rnorm, norm) } else { rnorm == norm }
+        if same_raw { return true }
+        if dir_key is .Some(dk) && ElfFileKey.of(raw, style) is .Some(rk) && dk == rk { return true }
+    }
+    false
+}
+
+priv fn elf_probe_candidate(
+    cand: str, pathext: str, style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    if style is .Windows {
+        host_tool_win_probe_base(cand, pathext)
+    } else if host_tool_candidate_executable(cand, style) {
+        .Some(cand.clone())
+    } else {
+        .None
+    }
+}
+
+/// Directory-only executable probe. Differs from `link_first_in_dirs_style` / `host_exec_in_dir`:
+/// preserves trailing POSIX slashes and literal POSIX backslashes via `std.path.join`, honors
+/// Windows `PATHEXT` (including `.com`) via `host_tool_win_probe_base`, and skips a 1-element
+/// `Vec`.
+priv fn elf_exec_in_dir(
+    dir: str, name: str, pathext: str, style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    if dir == "" { return .None }
+    let cand = if style is .Windows { path_join_sep(dir, name) } else { std.path.join(dir, name) }
+    elf_probe_candidate(cand, pathext, style)
+}
+
+priv fn elf_first_exec_in_dirs(
+    dirs: Vec<str>, name: str, pathext: str, style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    for dir in dirs {
+        if elf_exec_in_dir(dir, name, pathext, style) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Search `PrefixDirs` entries for `name` using directory-or-file-prefix rules. On POSIX, passes
+/// the untrimmed `dir` to `std.path.join` so trailing slashes near `PATH_MAX` stay preserved, and
+/// returns `.Opaque` when an entry before a hit is a dangling leaf symlink or fails `stat`.
+priv fn elf_first_prefix_exec(
+    dirs: Vec<str>, name: str, pathext: str, style: PathStyle,
+) -> ElfPrefixLookup needs { std.os.Libc } {
+    for dir in dirs {
+        if dir == "" { continue }
+        let cand = if style is .Windows {
+            if host_path_is_dir(dir) { path_join_sep(dir, name) } else { "$dir$name" }
+        } else {
+            match (try posix_compiler_prefix_kind(dir)) {
+                .Ok(.Dir) => std.path.join(dir, name),
+                .Ok(.FilePrefix) => "$dir$name",
+                .Ok(.DanglingSymlink) | .Err(_) => return .Opaque,
+            }
+        }
+        if elf_probe_candidate(cand, pathext, style) is .Some(path) { return .Hit { path } }
+    }
+    .Miss
+}
+
+priv fn elf_unpinned_name(lld: LinkLld, min_major: Option<u64>) -> Option<str> {
+    match lld {
+        .Lld => .Some("ld.lld")
+        .Versioned { ver } => if min_major is .Some(m) && ver < m { .None } else { .Some("ld.lld-$ver") }
+        .Absent | .At { .. } => .None
+    }
+}
+
+priv fn ElfLldResolver.hit_usable(r: ElfLldResolver, hit: str) -> bool needs { std.os.Libc } {
+    if r.rejected.len() == 0 && r.min_major is .None { return true }
+    let .Some(key) = ElfFileKey.of(hit, r.style) else { return false }
+    if key.in_list(r.rejected) { return false }
+    let .Some(min) = r.min_major else { return true }
+    !(elf_lld_resolved_major(hit, key.canon, r.cc_dir, r.style) is .Some(g) && g < min)
+}
+
+/// Plain-`name` lookup across Clang's `PrefixDirs` (`-B` / `--prefix`, then `COMPILER_PATH`).
+/// Returns `.Opaque` if a POSIX entry before a hit is a dangling leaf symlink or fails `stat`.
+priv fn ElfLldResolver.first_override_hit(
+    r: ElfLldResolver, name: str,
+) -> ElfPrefixLookup needs { std.os.Libc } {
+    match elf_first_prefix_exec(r.search_dirs, name, r.pathext_env, r.style) {
+        .Hit { path } => .Hit { path }
+        .Opaque => .Opaque
+        .Miss => elf_first_prefix_exec(r.compiler_path_dirs, name, r.pathext_env, r.style)
+    }
+}
+
+priv fn elf_dir_probe_mask(
+    dir: str, names: [str], pathext: str, style: PathStyle,
+) -> u64 needs { std.os.Libc } {
+    let mask = 0u64
+    for j in 0..names.len() {
+        if elf_exec_in_dir(dir, names[j], pathext, style) is .Some(_) {
+            mask = mask | (1u64 << j)
+        }
+    }
+    mask
+}
+
+priv fn elf_scan_path_masks(
+    dirs: [str], names: [str], pathext: str, style: PathStyle,
+) -> Vec<u64> needs { std.os.Libc } {
+    path_map_dirs(dirs, { d => elf_dir_probe_mask(d, names, pathext, style) })
+}
+
+priv fn ElfLldResolver.path_hit_pos(r: ElfLldResolver, name: str) -> Option<u64> {
+    for i in 0..r.path_hits.len() {
+        if r.path_hits[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ElfLldResolver.cached_path_hit(r: ElfLldResolver, pos: u64) -> Option<str> needs { std.os.Libc } {
+    let .Some(idx) = r.path_hits[pos].dir_idx else { return .None }
+    if r.style is .Windows {
+        elf_exec_in_dir(r.path_dirs[idx], r.path_hits[pos].name, r.pathext_env, r.style)
+    } else {
+        .Some(host_path_join(r.path_dirs[idx], r.path_hits[pos].name, r.style))
+    }
+}
+
+priv fn ElfLldResolver.push_path_base(r: ElfLldResolver, base: str, mut out: Vec<str>) {
+    if r.target_triple != "" {
+        let pref = "${r.target_triple}-$base"
+        if r.path_hit_pos(pref) is .None && !out.contains(pref) { out.push(pref) }
+    }
+    if r.path_hit_pos(base) is .None && !out.contains(base) { out.push(base.clone()) }
+}
+
+/// Probe `names` (at most 20 entries: `23..16`, `ld.lld`, plus one unpinned base, times optional
+/// `<triple>-`) across `r.path_dirs` in one parallel [[path_map_dirs]] pass (no `list_dir`),
+/// recording each name's first executable directory index for precedence and stale-hit vetoes.
+priv fn elf_prime_path(mut r: ElfLldResolver, names: Vec<str>) needs { std.os.Libc } {
+    let n = names.len()
+    if n == 0 { return }
+    let masks = elf_scan_path_masks(r.path_dirs.view_of(), names.view_of(), r.pathext_env, r.style)
+    for j in 0..n {
+        let bit = 1u64 << j
+        let dir_idx: Option<u64> = .None
+        for i in 0..masks.len() {
+            if (masks[i] & bit) != 0 {
+                dir_idx = .Some(i)
+                break
+            }
+        }
+        r.path_hits.push(ElfPathHit { name: names[j].clone(), dir_idx })
+    }
+}
+
+/// First executable `name` in `r.path_dirs`. Below [[PATH_PAR_MIN_DIRS]], scans serially with early
+/// exit; at or above it, lazily primes the standard `PATH` batch once via [[elf_prime_path]] and
+/// primes an extra `base` (plus `<triple>-<base>`) if unpinning requests a version outside `16..23`.
+priv fn elf_first_path_hit(mut r: ElfLldResolver, name: str, base: str) -> Option<str> needs { std.os.Libc } {
+    if r.path_dirs.len() < PATH_PAR_MIN_DIRS {
+        return elf_first_exec_in_dirs(r.path_dirs, name, r.pathext_env, r.style)
+    }
+    if r.path_hit_pos(name) is .Some(pos) { return r.cached_path_hit(pos) }
+    let batch: Vec<str> = []
+    if r.path_hits.len() == 0 {
+        let floor = r.min_major ?? 0
+        if 23 >= floor { r.push_path_base("ld.lld-23", mut batch) }
+        for ver in LLD_FALLBACK_VERSIONS {
+            if ver >= floor { r.push_path_base("ld.lld-$ver", mut batch) }
+        }
+        r.push_path_base("ld.lld", mut batch)
+    }
+    r.push_path_base(base, mut batch)
+    elf_prime_path(mut r, batch)
+    if r.path_hit_pos(name) is .Some(pos) { r.cached_path_hit(pos) } else { .None }
+}
+
+/// Matches LLVM `Driver::GetProgramPath` and `generatePrefixedToolNames` (21-23/main) for the
+/// modeled directories: `PrefixDirs` for plain `name` only, then for `<triple>-<name>` and plain
+/// `name` in order search `cc_dir` then `PATH` for each name. With `.Include`, also falls back to
+/// `std_dirs` for plain `name` (a Blood choice-discovery fallback, not part of Clang's search).
+/// Does not model extra `ToolChain::getProgramPaths()` entries such as a detected GCC
+/// installation's triple-specific `bin` directory or an uncanonicalized driver directory. Returns
+/// `.None` when a POSIX `PrefixDirs` entry before a hit is a dangling leaf symlink or fails
+/// `stat`, so later `cc_dir` or `PATH` hits cannot mask an unclassifiable prefix.
+priv fn elf_first_hit_in(
+    mut r: ElfLldResolver, name: str, std_fallback: ElfStdFallback,
+) -> Option<str> needs { std.os.Libc } {
+    match r.first_override_hit(name) {
+        .Hit { path } => return .Some(path)
+        .Opaque => return .None
+        .Miss => ()
+    }
+    let names: Vec<str> = if r.target_triple != "" {
+        ["${r.target_triple}-$name", name.clone()]
+    } else {
+        [name.clone()]
+    }
+    for cand in names {
+        if elf_exec_in_dir(r.cc_dir, cand, r.pathext_env, r.style) is .Some(p) { return .Some(p) }
+        if elf_first_path_hit(mut r, cand, name) is .Some(p) { return .Some(p) }
+    }
+    if std_fallback is .Include {
+        elf_first_exec_in_dirs(r.std_dirs, name, r.pathext_env, r.style)
+    } else {
+        .None
+    }
+}
+
+priv fn elf_accept_unpinned(mut r: ElfLldResolver, lld: LinkLld) -> Option<LinkLld> needs { std.os.Libc } {
+    let .Some(name) = elf_unpinned_name(lld, r.min_major) else { return .None }
+    let .Some(hit) = elf_first_hit_in(mut r, name, .Include) else { return .None }
+    if r.hit_usable(hit) { .Some(lld.clone()) } else { .None }
+}
+
+priv fn ElfLldResolver.search_override(r: ElfLldResolver, lld: LinkLld) -> Option<LinkLld> needs { std.os.Libc } {
+    let .Some(name) = elf_unpinned_name(lld, r.min_major) else { return .None }
+    let .Hit { path: hit } = r.first_override_hit(name) else { return .None }
+    if r.hit_usable(hit) { .Some(lld.clone()) } else { .None }
+}
+
+priv fn elf_unpin_sibling(path: str, style: PathStyle) -> LinkLld needs { std.os.Libc } {
+    let .Some((ver, suffix)) = elf_lld_leaf_version(elf_leaf(path, style)) else { return .Lld }
+    if suffix == "$ver" { return .Versioned { ver } }
+    let dir = host_path_parent_dir(path, style)
+    if dir != "" {
+        let cand = host_tool_sibling_path(dir, "ld.lld-$ver", style)
+        if elf_lld_sibling_check(cand, dir, .Some(ver), style) is .Usable { return .Versioned { ver } }
+    }
+    .Lld
+}
+
+priv fn elf_accept(
+    mut r: ElfLldResolver, path: str, origin: ElfCandOrigin,
+) -> Option<LinkLld> needs { std.os.Libc } {
+    if !r.hit_usable(path) { return .None }
+    match r.pin_mode {
+        .AllowPin => .Some(.At { path: path.clone() })
+        .UnpinSibling => match origin {
+            .Sibling => elf_accept_unpinned(mut r, elf_unpin_sibling(path, r.style))
+            .Fallback => .Some(.At { path: path.clone() })
+        }
+        .UnpinAll => {
+            if elf_accept_unpinned(mut r, .Lld) is .Some(ok) { return .Some(ok) }
+            if origin is .Sibling {
+                elf_accept_unpinned(mut r, elf_unpin_sibling(path, r.style))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn elf_search_keg(
+    mut r: ElfLldResolver, dirs: Vec<str>, name: str,
+) -> Option<LinkLld> needs { std.os.Libc } {
+    for dir in dirs {
+        if elf_exec_in_dir(dir, name, r.pathext_env, r.style) is .Some(p) {
+            if elf_accept(mut r, p, .Fallback) is .Some(ok) { return .Some(ok) }
+        }
+    }
+    .None
+}
+
+priv fn elf_search(mut r: ElfLldResolver, keg23: Vec<str>, keg: Vec<str>) -> LinkLld needs { std.os.Libc } {
+    if r.search_dirs.len() > 0 || r.compiler_path_dirs.len() > 0 {
+        if r.search_override(.Versioned { ver: 23 }) is .Some(v) { return v }
+        for ver in LLD_FALLBACK_VERSIONS {
+            if r.search_override(.Versioned { ver }) is .Some(v) { return v }
+        }
+        if r.search_override(.Lld) is .Some(v) { return v }
+    }
+    if elf_accept_unpinned(mut r, .Versioned { ver: 23 }) is .Some(v) { return v }
+    if elf_search_keg(mut r, keg23, "ld.lld-23") is .Some(v) { return v }
+    if elf_search_keg(mut r, keg23, "ld.lld") is .Some(v) { return v }
+    for ver in LLD_FALLBACK_VERSIONS {
+        if elf_accept_unpinned(mut r, .Versioned { ver }) is .Some(v) { return v }
+    }
+    if elf_accept_unpinned(mut r, .Lld) is .Some(v) { return v }
+    if elf_search_keg(mut r, keg, "ld.lld") is .Some(v) { return v }
+    .Absent
+}
+
+/// Parse a raw `COMPILER_PATH` value into unique search directories plus whether the parsed
+/// list faithfully describes Clang's search path. Empty bytes match Clang and are ignored
+/// `(.None, .Exact)`; non-UTF-8 bytes stay `.Some([])` so pinned siblings still unpin but are
+/// marked `.Opaque`. On POSIX, a bare `:`, a leading `:`, or any `::` (including a trailing `::`)
+/// produces an empty cwd segment that [[elf_path_dirs]] skips, so it is `.Opaque`; a single
+/// trailing `:` is ignored by Clang's `while (!CompilerPath.empty())` split loop and stays
+/// `.Exact`. On Windows any non-empty value is `.Opaque` because [[host_tool_win_path_dirs]] drops
+/// empty and non-fully-qualified entries and Windows extension/executability probing differs from
+/// LLVM's `can_execute`.
+pub fn parse_compiler_path(raw: [u8], style: PathStyle) -> (Option<Vec<str>>, CompilerPathState) {
+    if raw.len() == 0 { return (.None, .Exact) }
+    let .Ok(text) = (try std.bytes.to_str(raw)) else { return (.Some([]), .Opaque) }
+    let dirs = elf_path_dirs(text, style)
+    if style is .Windows { return (.Some(dirs), .Opaque) }
+    let has_empty = text.starts_with(":") || text.contains("::")
+    let state: CompilerPathState = if has_empty || dirs.len() == 0 { .Opaque } else { .Exact }
+    (.Some(dirs), state)
+}
+
+/// Classify a POSIX compiler-driver search prefix via [[std.path.trim_dir_in]] and
+/// [[std.os.lstat_bytes]], calling [[std.os.stat_bytes]] only when the leaf is a symlink.
+/// Returns `.FilePrefix` for `""`, genuine absence (`ENOENT`/`ENOTDIR`), and non-directory
+/// targets; returns `.DanglingSymlink` when a leaf symlink's target fails with `ENOENT` or
+/// `ENOTDIR`; propagates all other `stat` errors (`EACCES`, `ELOOP`, `ENAMETOOLONG`, and
+/// embedded NUL `EINVAL`). Treats `\` as a literal POSIX byte.
+pub fn posix_compiler_prefix_kind(
+    prefix: str,
+) -> CompilerPrefixKind needs { std.os.Libc } fails { std.os.Errno } {
+    if prefix == "" { return .FilePrefix }
+    let trimmed = std.path.trim_dir_in(.Posix, prefix)
+    let raw: [u8] = trimmed
+    let lst = try {
+        std.os.lstat_bytes(raw)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { return .FilePrefix }
+            fail std.os.Errno { code }
+        }
+    }
+    match std.sys.stat_meta(lst).kind {
+        .Dir => .Dir
+        .Symlink => {
+            let st = try {
+                std.os.stat_bytes(raw)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                        return .DanglingSymlink
+                    }
+                    fail std.os.Errno { code }
+                }
+            }
+            if std.sys.stat_meta(st).kind is .Dir { .Dir } else { .FilePrefix }
+        }
+        .File | .Other => .FilePrefix
+    }
+}
+
+/// Read `COMPILER_PATH` without cloning the full environment; absent or empty is `(.None, .Exact)`
+/// (matching Clang), while non-UTF-8 values, empty POSIX segments (`:`, leading `:`, `::`), and any
+/// non-empty Windows value are `.Opaque`. A single trailing POSIX `:` stays `.Exact`.
+priv fn elf_compiler_path_dirs(
+    style: PathStyle,
+) -> (Option<Vec<str>>, CompilerPathState) needs { std.os.Libc } {
+    let .Some(raw) = env_bytes("COMPILER_PATH") else {
+        return (.None, .Exact)
+    }
+    parse_compiler_path(raw.view_of(), style)
+}
+
+@derive(Copy, Eq)
+priv enum ElfPrefixPolicy { AllowEmpty, NonEmptyOnly }
+
+/// Whether `cc_path` and `scan` block statically proving a linker program: a non-Clang driver
+/// name or a [[LinkProofFlags]] classification refused under `prefix`.
+priv fn elf_program_flags_blocked(cc_path: str, scan: LinkFlagsScan, prefix: ElfPrefixPolicy) -> bool {
+    if !link_cc_is_clang(cc_path) { return true }
+    match scan.proof_flags {
+        .Modeled => false
+        .EmptyPrefix => prefix is .NonEmptyOnly
+        .Unmodeled => true
+    }
+}
+
+/// Whether `live` and `cached` name the exact same absolute linker program spelling. A cached
+/// relative path is cwd-dependent and never matches (even when equal), and parent-directory
+/// symlink aliases (such as `/a/ld.lld` vs `/b/ld.lld` when `/a -> /b`) do not match because a
+/// wrapper can branch on `argv[0]` while `link_proof` records the live spelling.
+priv fn elf_same_program_spelling(live: str, cached: str, style: PathStyle) -> bool {
+    link_path_is_abs_for(cached, style) && live == cached
+}
+
+/// Whether `live` and `cached` name the same linker program entry. Used only for the `cc_dir` /
+/// `PATH` arm of [[elf_cached_direct_lld_valid]], where `cc_dir` is canonicalized while a cached
+/// recipe may carry the invoked root spelling (such as symlinked system roots on macOS or
+/// merged-usr `/bin` vs `/usr/bin` on Linux). A cached relative path is cwd-dependent and never
+/// matches (even when the strings are equal). Identical paths match directly; otherwise both
+/// non-empty leaves must be equal (preserving symlink `argv[0]` identity, so `A/ld.lld ->
+/// B/ld.lld` differs from `B/ld.lld`) and both parent directories must canonicalize (using `.`
+/// for an empty parent) to the same directory. `.At`, `COMPILER_PATH`, and [[resolve_elf_lld]]
+/// proof agreement require exact spelling via [[elf_same_program_spelling]].
+priv fn elf_same_program_entry(live: str, cached: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    if !link_path_is_abs_for(cached, style) { return false }
+    if live == cached { return true }
+    let la = elf_leaf(live, style)
+    let lb = elf_leaf(cached, style)
+    if la == "" || la != lb { return false }
+    let pa = host_path_parent_dir(live, style)
+    let pb = host_path_parent_dir(cached, style)
+    let da = if pa == "" { "." } else { pa }
+    let db = if pb == "" { "." } else { pb }
+    let .Some(ca) = host_path_try_canonicalize(da) else { return false }
+    let .Some(cb) = host_path_try_canonicalize(db) else { return false }
+    ca == cb
+}
+
+/// No-spawn check used by `direct_ld.blood` before reusing a cached `ElfLldToolchain` and by
+/// [[elf_lld_cached_available_program]]. Covers `COMPILER_PATH`, `cc_dir`, and `PATH` (no
+/// `std_dirs`): `cached_lld` must be executable, `.At` and `COMPILER_PATH` hits must match
+/// `cached_lld`'s exact absolute spelling ([[elf_same_program_spelling]]), `cc_dir` / `PATH` hits
+/// use [[elf_same_program_entry]], `.Absent` never matches, and `.Lld` / `.Versioned` fail
+/// closed on Windows, non-Clang drivers, opaque `COMPILER_PATH` (unset or empty is ignored),
+/// POSIX `COMPILER_PATH` entries before a hit that are dangling leaf symlinks or fail `stat`, and
+/// slashless POSIX `PrefixDirs` hits. It does not validate every directory
+/// `ToolChain::getProgramPaths()` may search, so a newly added unmodeled entry (such as a GCC
+/// installation's triple-specific `bin` linker) can leave a shadowed recipe accepted by this
+/// no-spawn validator alone; [[resolve_elf_lld]] still fails closed via
+/// [[elf_lld_cached_available_program]] when the live `-print-prog-name=` probe disagrees with
+/// `cached_lld`.
+priv fn elf_cached_direct_lld_valid(
+    cc_prog: str, target: Target, lld: LinkLld, cached_lld: str, path_env: str, style: PathStyle,
+) -> bool needs { std.os.Libc } {
+    if !host_tool_candidate_executable(cached_lld, style) { return false }
+    match lld {
+        .Absent => false
+        .At(path) => elf_same_program_spelling(path, cached_lld, style)
+        .Lld | .Versioned => {
+            if style is .Windows || !link_cc_is_clang(cc_prog) { return false }
+            let .Some(name) = elf_unpinned_name(lld, .None) else { return false }
+            let (cp_opt, cp_state) = elf_compiler_path_dirs(style)
+            if cp_state is .Opaque { return false }
+            let resolved = host_tool_resolve_pair_in_path_with(cc_prog, path_env, "", [], style)
+            let .Some((_, canon)) = resolved else { return false }
+            if !link_cc_is_clang(canon) { return false }
+            let cp_dirs: Vec<str> = cp_opt ?? []
+            match elf_first_prefix_exec(cp_dirs, name, "", style) {
+                .Hit { path } => return elf_same_program_spelling(path, cached_lld, style)
+                .Opaque => return false
+                .Miss => ()
+            }
+            let cc_dir = host_path_parent_dir(canon, style)
+            if cc_dir == "" { return false }
+            let r = ElfLldResolver {
+                cc_dir, rejected: [], min_major: .None, pin_mode: .UnpinSibling, search_dirs: [],
+                compiler_path_dirs: [], path_dirs: elf_path_dirs(path_env, style), std_dirs: [],
+                pathext_env: "", target_triple: target.triple(), style,
+            }
+            let .Some(hit) = elf_first_hit_in(mut r, name, .Skip) else { return false }
+            elf_same_program_entry(hit, cached_lld, style)
+        }
+    }
+}
+
+/// Parse the linker program out of one `clang -###` linker job line for
+/// [[probe_default_elf_linker]]. Unlike [[parse_clang_link_dry_run]], which must bucket every
+/// token for direct-linker replay without dropping flags, this caller needs only `tokens[0]`, so
+/// wrapper-injected linker flags between `-o <out>` and `probe_input` such as NixOS
+/// `-dynamic-linker=...`, `-rpath`, or `-z` are accepted. Returns `.None` for unclosed quotes
+/// or partially quoted tokens,
+/// fewer than five tokens, `-cc1` / `-cc1as` jobs, `--` before `-o`, a missing `-o`, an `-o` at
+/// index 1 or whose value is not `probe_input`, a missing positional `probe_input` (including
+/// when it appears only as the operand of `-rpath` or `-dynamic-linker`), and a dangling value
+/// flag.
+priv fn parse_default_elf_linker_line(line: str, probe_input: str) -> Option<str> {
+    let .Some(tokens) = tokenize_clang_dry_run_line(line) else { return .None }
+    let n = tokens.len()
+    if n < 5u64 { return .None }
+    if tokens[1] == "-cc1" || tokens[1] == "-cc1as" { return .None }
+    let i: u64 = 1u64
+    let found_out = false
+    while i < n {
+        let tok = tokens[i]
+        if tok == "--" { return .None }
+        if tok == "-o" {
+            if i < 2u64 || i + 1u64 >= n || tokens[i + 1u64] != probe_input { return .None }
+            found_out = true
+            i += 2u64
+            break
+        } else if elf_ld_flag_takes_value(tok) {
+            if i + 1u64 >= n { return .None }
+            i += 2u64
+            continue
+        } else {
+            i += 1u64
+        }
+    }
+    if !found_out { return .None }
+    let seen_input = false
+    let after_dd = false
+    while i < n {
+        let tok = tokens[i]
+        if !after_dd && tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd && elf_ld_flag_takes_value(tok) {
+            if i + 1u64 >= n { return .None }
+            i += 2u64
+            continue
+        }
+        if tok == probe_input { seen_input = true }
+        i += 1u64
+    }
+    if !seen_input { return .None }
+    .Some(tokens[0].clone())
+}
+
+/// Query `cc_prog -### -v [target_flag] -o /dev/null /dev/null` via
+/// [[run_clang_linker_dry_run]] (`.RejectActive`) and [[single_clang_dry_run_job_line]] to
+/// discover the concrete default ELF linker Clang invokes (honoring `CLANG_DEFAULT_LINKER` and
+/// `COMPILER_PATH`). Rejects truncation, non-zero exit, invalid UTF-8, active
+/// `Configuration file:` lines, outputs without one ` "`-prefixed job line, unclosed or partially
+/// quoted tokens, embedded CR/LF/NUL, and paths without a directory separator for `style`.
+priv fn probe_default_elf_linker(
+    cc_prog: str, target_flag: str, style: PathStyle,
+) -> Option<str> needs { std.os.Libc } {
+    let .Ok { output } = run_clang_linker_dry_run(
+        cc_prog, target_flag, [], DIRECT_LD_PROBE_INPUT, .RejectActive,
+    ) else { return .None }
+    let .Some(line) = single_clang_dry_run_job_line(output) else { return .None }
+    let .Some(found) = parse_default_elf_linker_line(line, DIRECT_LD_PROBE_INPUT) else {
+        return .None
+    }
+    if found.contains("\n") || found.contains("\r") || host_tool_has_nul(found) { return .None }
+    if !link_path_has_sep_for(found, style) { return .None }
+    .Some(found)
+}
+
+priv fn is_plain_elf_ld_name(name: str, style: PathStyle) -> bool {
+    if name == "ld" { return true }
+    name.starts_with("ld.") && name.len() > 3 && name != "ld.ld" && !link_path_has_sep_for(name, style)
+}
+
+/// Recover the plain tool name Clang passed to `GetProgramPath` for a proved default linker
+/// `found` when `COMPILER_PATH` is non-empty, so file-prefix entries (such as `./cross-`) are
+/// not double-prefixed and wrappers injecting `-B` prefixes or falling back to `<triple>-ld`
+/// cannot bypass [[ElfLldResolver.first_override_hit]]. Returns `.None` for unrecognized names or
+/// when a matching POSIX entry is a dangling leaf symlink or fails `stat`.
+priv fn default_elf_linker_lookup_name(
+    r: ElfLldResolver, found: str, leaf: str,
+) -> Option<str> needs { std.os.Libc } {
+    for entry in r.compiler_path_dirs {
+        if entry == "" || entry.ends_with("/") || !found.starts_with(entry) { continue }
+        match (try posix_compiler_prefix_kind(entry)) {
+            .Ok(.FilePrefix) => ()
+            .Ok(.Dir) => continue
+            .Ok(.DanglingSymlink) | .Err(_) => return .None
+        }
+        let rest = found[entry.len()..found.len()].clone()
+        if is_plain_elf_ld_name(rest, r.style) { return .Some(rest) }
+    }
+    let name = if r.target_triple != "" && leaf.starts_with("${r.target_triple}-") {
+        let pfx_len = r.target_triple.len() + 1
+        leaf[pfx_len..leaf.len()].clone()
+    } else {
+        leaf.clone()
+    }
+    if is_plain_elf_ld_name(name, r.style) { .Some(name) } else { .None }
+}
+
+/// Prove the concrete linker program for a resolved `lld` choice; see [[ElfLldResolution]] for
+/// the proof contract. `.ChoiceOnly` returns `.None` without spawning.
+priv fn elf_proved_program(
+    q: ElfLldQuery, scan: LinkFlagsScan, r: ElfLldResolver, lld: LinkLld, mode: ElfProgramMode,
+) -> Option<str> needs { std.os.Libc } {
+    if mode is .ChoiceOnly || r.cc_dir == "" { return .None }
+    match lld {
+        .At(path) => {
+            if elf_program_flags_blocked(q.cc_path, scan, .AllowEmpty) {
+                .None
+            } else {
+                .Some(path.clone())
+            }
+        }
+        .Absent | .Lld | .Versioned => {
+            if r.style is .Windows { return .None }
+            if elf_program_flags_blocked(q.cc_path, scan, .NonEmptyOnly) { return .None }
+            let cp_opaque = q.compiler_path_state is .Opaque || (q.compiler_path is .Some(ds) && ds.len() == 0)
+            let search_opaque = r.search_dirs.contains("")
+            if cp_opaque || search_opaque { return .None }
+            let target_flag = if r.target_triple != "" { "--target=${r.target_triple}" } else { "" }
+            if lld is .Absent {
+                if !(mode is .WithHostProbe) || r.search_dirs.len() > 0 { return .None }
+                let .Some(found) = probe_default_elf_linker(q.cc_path, target_flag, r.style) else {
+                    return .None
+                }
+                let leaf = elf_leaf(found, r.style)
+                if leaf == "" { return .None }
+                if r.compiler_path_dirs.len() > 0 {
+                    let .Some(name) = default_elf_linker_lookup_name(r, found, leaf) else {
+                        return .None
+                    }
+                    match r.first_override_hit(name) {
+                        .Hit { path } => if found != path { return .None }
+                        .Opaque => return .None
+                        .Miss => ()
+                    }
+                }
+                return if host_tool_candidate_executable(found, r.style) { .Some(found) } else { .None }
+            }
+            let .Some(name) = elf_unpinned_name(lld, .None) else { return .None }
+            // Slashless POSIX file-prefix hits like `COMPILER_PATH=cross-` matching `cross-ld.lld`
+            // would resolve against cwd in `Fs.resolve` but search `PATH` in `posix_spawnp`; fail closed.
+            let override_hit: Option<str> = match r.first_override_hit(name) {
+                .Hit { path } => {
+                    if !link_path_has_sep_for(path, r.style) { return .None }
+                    if !(mode is .WithHostProbe) { return .Some(path) }
+                    .Some(path)
+                }
+                .Opaque => return .None
+                .Miss => .None
+            }
+            if !(mode is .WithHostProbe) || r.search_dirs.len() > 0 {
+                return .None
+            }
+            let .Some(found) = link_print_prog_name(
+                q.cc_path, target_flag, name, r.style, .RejectActive,
+            ) else {
+                return .None
+            }
+            // Require exact agreement with a live `COMPILER_PATH` hit (including relative paths
+            // in the same cwd, such as `./cross-ld.lld`) so a wrapper injecting `-B` fails closed.
+            if override_hit is .Some(p) && found != p { return .None }
+            if host_tool_candidate_executable(found, r.style) { .Some(found) } else { .None }
+        }
+    }
+}
+
+priv fn elf_fuse_override(scan: LinkFlagsScan) -> ElfFuseOverride {
+    match scan.opt_override {
+        .Some(.FuseLd { value }) => {
+            if !link_linker_name_is_lld(value) { return .None }
+            if scan.has_indirect { return .Indirect }
+            if host_tool_major(elf_stem(value), "lld") is .Some(ver) && ver > 0 {
+                .Direct { lld: .Versioned { ver } }
+            } else {
+                .Direct { lld: .Lld }
+            }
+        }
+        .Some(.LdPath { .. }) | .None => .None
+    }
+}
+
+priv fn elf_probe_sibling(
+    dir: str, name: str, want: Option<u64>, style: PathStyle, mut rejected: Vec<ElfFileKey>,
+) -> Option<str> needs { std.os.Libc } {
+    let cand = host_tool_sibling_path(dir, name, style)
+    match elf_lld_sibling_check(cand, dir, want, style) {
+        .Usable => .Some(cand)
+        .Stale { key } => {
+            if !key.in_list(rejected) { rejected.push(key) }
+            .None
+        }
+        .Missing => .None
+    }
+}
+
+priv fn elf_clang_sibling_probe(
+    q: ElfLldQuery,
+) -> (Option<str>, str, Option<u64>, Vec<ElfFileKey>) needs { std.os.Libc } {
+    if !link_cc_is_clang(q.cc_path) { return (.None, "", .None, []) }
+    let .Some((found, canon)) = host_tool_resolve_pair_in_path_with(
+        q.cc_path, q.path_env, q.pathext_env, q.extra_win_dirs, q.style,
+    ) else { return (.None, "", .None, []) }
+    if !link_cc_is_clang(canon) { return (.None, "", .None, []) }
+    let dir = host_path_parent_dir(canon, q.style)
+    if dir == "" { return (.None, "", .None, []) }
+    let ver_info: Option<(u64, str)> = match clang_driver_version(elf_leaf(canon, q.style)) {
+        .Some(v) => .Some(v)
+        .None => clang_driver_version(elf_leaf(found, q.style))
+    }
+    let want: Option<u64> = match ver_info {
+        .Some((m, _)) => .Some(m)
+        .None => elf_bin_dir_major(dir, "clang", q.style)
+    }
+    let picked: Option<str> = .None
+    let rejected: Vec<ElfFileKey> = []
+    if ver_info is .Some((ver, suffix)) && suffix != "$ver" {
+        picked = elf_probe_sibling(dir, "ld.lld-$suffix", want, q.style, mut rejected)
+    }
+    if want is .Some(ver) {
+        let h = elf_probe_sibling(dir, "ld.lld-$ver", want, q.style, mut rejected)
+        if picked is .None { picked = h }
+    }
+    if !elf_dir_in_shared_dirs(dir, q.std_dirs, q.style) {
+        let h = elf_probe_sibling(dir, "ld.lld", want, q.style, mut rejected)
+        if picked is .None { picked = h }
+        if want is .Some(wm) {
+            if 23 < wm { let _ = elf_probe_sibling(dir, "ld.lld-23", want, q.style, mut rejected) }
+            for ver in LLD_FALLBACK_VERSIONS {
+                if ver < wm { let _ = elf_probe_sibling(dir, "ld.lld-$ver", want, q.style, mut rejected) }
+            }
+        }
+    }
+    (picked, dir, want, rejected)
+}
+
+/// Resolve a non-Android ELF `ld.lld` for `q` via [[ElfLldResolver]] without reading `@file` /
+/// `--config` and without spawning tools in `.ChoiceOnly` / `.WithProgram` (see `.WithHostProbe`
+/// below). `pkg_link_ok` rejects both in `package.blood` manifests; handling stays for
+/// programmatic `LinkInputs.ld_flags` passed to `link_objects_with`, `link_package`, or
+/// [[link_elf_lld]] directly. Explicit non-`lld` selections return `.Absent`; direct
+/// option-position `-fuse-ld=lld*` returns immediately without probing. Whenever the Clang major
+/// `want` is known, `min_major` is set to `want` unconditionally so known-older `ld.lld-N` (and
+/// older versioned kegs/symlinks) are skipped even when no usable sibling exists, letting an
+/// unversioned `ld.lld` or `.Absent` win instead of triggering ThinLTO bitcode mismatches. Bare
+/// `@file`/`--config` unpins a sibling when present and keeps keg `.At` (or falls back to a usable
+/// sibling `.At` when unpinning is impossible and no explicit `-fuse-ld=` is present; a later
+/// `--ld-path=` in `ld_flags` still overrides Blood's earlier `--ld-path=`) so compile-side
+/// ThinLTO bitcode stays paired with link. `PATH` is deduplicated via [[path_unique_dirs]] and
+/// lazily primed via [[path_map_dirs]] (no `list_dir`) once it reaches [[PATH_PAR_MIN_DIRS]].
+///
+/// The `program` proof follows [[ElfLldResolution]]: `.WithProgram` resolves the concrete path
+/// via [[elf_proved_program]] after selecting `lld`, `.ChoiceOnly` returns `program: .None`, and
+/// `.WithHostProbe` allows the `-print-prog-name=` / `-###` driver query; hermetic callers use
+/// `.WithProgram` (or let [[resolve_elf_lld_with]] downgrade an injected [[ElfLldEnv]]).
+///
+/// Limitations: unread `@file`/`--config` files can still hide a `-fuse-ld=` overridden by a keg or
+/// dotted-only sibling `--ld-path=` (a later `--ld-path=` in `@file` still wins in place) or leave
+/// `lld`-only flags for a hidden non-`lld` linker; declare linker overrides directly in `ld_flags`.
+/// Search approximation also ignores unsupported `InstalledDir` overrides (`-ccc-install-dir <dir>`,
+/// whose separate operand is still skipped, and `-no-canonical-prefixes`): `elf_first_hit_in`
+/// always checks canonical `cc_dir`, so unpinned presence and veto checks can still reflect
+/// canonical `cc_dir` when Clang's actual `InstalledDir` lacks a linker or holds a different one.
+/// Choice acceptance also falls back to `std_dirs` (`/usr/bin`, `/bin`) after `PATH` (a Blood
+/// fallback, not part of Clang's search). `COMPILER_PATH` parsing details live in
+/// [[parse_compiler_path]] and [[ElfLldResolution]]. `link_elf_lld` uses `LINUX_X64` in
+/// `x64_lld_choice_with` even though `x64_resolve_driver_tool` omits `--target=` (distro triple).
+priv fn resolve_elf_lld_query(q: ElfLldQuery, mode: ElfProgramMode) -> ElfLldResolution needs { std.os.Libc } {
+    let scan = ld_flags_scan(q.ld_flags)
+    if ld_flags_selection_non_lld(scan.selection) is .Some(true) {
+        return ElfLldResolution { lld: .Absent, program: .None }
+    }
+    let indirect_fuse = match elf_fuse_override(scan) {
+        .Direct(lld) => return ElfLldResolution { lld, program: .None }
+        .Indirect => true
+        .None => false
+    }
+    let has_search = scan.search_dirs is .Some || q.search_dirs.len() > 0 || q.compiler_path is .Some
+    let (sibling, cc_dir, want, rejected) = elf_clang_sibling_probe(q)
+    let search_dirs: Vec<str> = [d.clone() for d in q.search_dirs]
+    if scan.search_dirs is .Some(ds) {
+        for d in ds { search_dirs.push(d.clone()) }
+    }
+    let cp_dirs: Vec<str> = match q.compiler_path { .Some(ds) => ds.clone(), .None => [] }
+    let pin_mode: ElfPinMode = if indirect_fuse {
+        .UnpinAll
+    } else if has_search || scan.has_indirect {
+        .UnpinSibling
+    } else {
+        .AllowPin
+    }
+    let r = ElfLldResolver {
+        cc_dir, rejected, min_major: want, pin_mode, search_dirs, compiler_path_dirs: cp_dirs,
+        path_dirs: elf_path_dirs(q.path_env, q.style), std_dirs: q.std_dirs.clone(),
+        pathext_env: q.pathext_env.clone(), target_triple: q.target_triple.clone(), style: q.style,
+    }
+    let usable_sibling: Option<str> = if sibling is .Some(p) && r.hit_usable(p) {
+        .Some(p.clone())
+    } else {
+        .None
+    }
+    let lld: LinkLld = .Absent
+    if !has_search {
+        if usable_sibling is .Some(p) {
+            if elf_accept(mut r, p, .Sibling) is .Some(ok) { lld = ok }
+        }
+        if lld is .Absent {
+            lld = elf_search(mut r, q.keg23_dirs, q.keg_dirs)
+        }
+    } else {
+        lld = elf_search(mut r, q.keg23_dirs, q.keg_dirs)
+        if lld is .Absent && usable_sibling is .Some(p) {
+            if elf_accept(mut r, p, .Sibling) is .Some(ok) { lld = ok }
+        }
+    }
+    let allow_sibling_fallback = match scan.opt_override {
+        .None | .Some(.LdPath) => true,
+        .Some(.FuseLd) => false,
+    }
+    if lld is .Absent && allow_sibling_fallback {
+        if usable_sibling is .Some(p) { lld = .At(p.clone()) }
+    }
+    let program = elf_proved_program(q, scan, r, lld, mode)
+    ElfLldResolution { lld, program }
+}
+
+/// [[resolve_elf_lld]] with optional injected [[ElfLldEnv]] search defaults (`.None` reads the
+/// host environment, `/usr/bin`, `/bin`, and LLVM/Windows kegs). Shares Android routing and
+/// [[ElfLldRequest]] normalization so hermetic callers run the exact same path as production. An
+/// injected `lld_env` never spawns against the host environment: `.WithHostProbe` is downgraded to
+/// `.WithProgram`. On a live `.WithHostProbe` resolution for `.Lld` / `.Versioned`, the driver
+/// probe result is checked against any still-valid cached direct-link recipe
+/// ([[elf_lld_cached_available_program]]), failing closed to `program: .None` when they disagree.
+/// Live calls return `program: .None` when [[link_env_has_target_override]] is true (see
+/// [[ElfLldResolution]]).
+priv fn resolve_elf_lld_with(
+    req: ElfLldRequest, lld_env: Option<ElfLldEnv>, mode: ElfProgramMode,
+) -> ElfLldResolution needs { std.os.Libc } {
+    let raw = match req.raw_cc { .Some(r) => r.clone(), .None => req.cc_path.clone() }
+    let live_host = lld_env is .None
+    let env_blocked = live_host && !(mode is .ChoiceOnly) && link_env_has_target_override()
+    if req.target.is_android() {
+        let choice = link_elf_lld_for_android_checked(raw, req.cc_path)
+        let program: Option<str> = if mode is .ChoiceOnly || env_blocked || !choice.driver_is_clang {
+            .None
+        } else {
+            let scan = ld_flags_scan(req.ld_flags)
+            if elf_program_flags_blocked(req.cc_path, scan, .AllowEmpty) {
+                .None
+            } else {
+                match choice.lld {
+                    .At(path) => .Some(path.clone())
+                    .Absent | .Lld | .Versioned => .None
+                }
+            }
+        }
+        return ElfLldResolution { lld: choice.lld, program }
+    }
+    let query_mode: ElfProgramMode = if env_blocked {
+        .ChoiceOnly
+    } else if mode is .WithHostProbe && !live_host {
+        .WithProgram
+    } else {
+        mode
+    }
+    let chosen = match lld_env {
+        .Some(given) => given.clone()
+        .None => {
+            let style = host_path_style()
+            let (compiler_path, compiler_path_state) = elf_compiler_path_dirs(style)
+            ElfLldEnv {
+                path_env: env_text("PATH"),
+                pathext_env: if style is .Windows { env_text("PATHEXT") } else { "" },
+                compiler_path, compiler_path_state,
+                extra_win_dirs: if style is .Windows { windows_llvm_dirs() } else { [] },
+                std_dirs: ["/usr/bin", "/bin"], keg23_dirs: lld_posix_keg23_dirs(),
+                keg_dirs: lld_posix_keg_dirs(), style,
+            }
+        }
+    }
+    let ElfLldEnv {
+        path_env, pathext_env, compiler_path, compiler_path_state, extra_win_dirs,
+        std_dirs, keg23_dirs, keg_dirs, style,
+    } = chosen
+    let query = ElfLldQuery {
+        cc_path: req.cc_path.clone(), ld_flags: req.ld_flags.clone(),
+        search_dirs: req.search_dirs.clone(), path_env, pathext_env, compiler_path,
+        compiler_path_state, extra_win_dirs, std_dirs, keg23_dirs, keg_dirs,
+        target_triple: match req.target_triple {
+            .Some(t) => if t != "" { t.clone() } else { req.target.triple() }
+            .None => req.target.triple()
+        },
+        style,
+    }
+    let res = resolve_elf_lld_query(query, query_mode)
+    if query_mode is .WithHostProbe && !(res.lld is .At) && res.program is .Some(lp)
+        && direct_ld_enabled() && link_can_use_direct_ld(req.target, req.cc_path, res.lld) {
+        if elf_lld_cached_available_program(
+            toolchain_cache_dir(), req.cc_path, req.target, res.lld, query.path_env, style,
+        ) is .Some(cached) && !elf_same_program_spelling(lp, cached, style) {
+            return ElfLldResolution { lld: res.lld.clone(), program: .None }
+        }
+    }
+    res
+}
+
+/// [[link_elf_lld]] with optional injected [[ElfLldEnv]] search defaults (choice only).
+priv fn link_elf_lld_with(
+    req: ElfLldRequest, lld_env: Option<ElfLldEnv>,
+) -> LinkLld needs { std.os.Libc } {
+    resolve_elf_lld_with(req, lld_env, .ChoiceOnly).lld
+}
+
+/// Resolve the ELF `ld.lld` choice and concrete program for `req` as [[ElfLldResolution]]
+/// (see there for the proof contract). Android targets stay isolated to the resolved NDK
+/// clang's sibling `ld.lld`; all other ELF targets delegate to [[resolve_elf_lld_query]] in
+/// `.WithHostProbe` mode, preferring a compatible sibling `ld.lld` and unpinning when `-B` /
+/// `--prefix` / `COMPILER_PATH` or `@file` / `--config` is set.
+pub fn resolve_elf_lld(req: ElfLldRequest) -> ElfLldResolution needs { std.os.Libc } {
+    resolve_elf_lld_with(req, .None, .WithHostProbe)
+}
+
+/// Resolve the ELF `ld.lld` choice alone for `req` (see [[resolve_elf_lld]] for the paired
+/// concrete program path): Android targets stay isolated to the resolved NDK clang's sibling
+/// `ld.lld` (checking `raw_cc` for the bare-default guard, returning `.Absent` when no NDK
+/// exists). All other ELF targets delegate to [[resolve_elf_lld_query]] in `.ChoiceOnly` mode,
+/// preferring a compatible sibling `ld.lld` and unpinning when `-B` / `--prefix` / `COMPILER_PATH`
+/// or `@file` / `--config` is set.
+pub fn link_elf_lld(req: ElfLldRequest) -> LinkLld needs { std.os.Libc } {
+    link_elf_lld_with(req, .None)
+}
+
+/// Shorthand for [[link_elf_lld]] when `raw_cc` equals `cc_path` and no link flags are supplied.
+pub fn link_elf_lld_for(target: Target, cc_path: str) -> LinkLld needs { std.os.Libc } {
+    link_elf_lld(ElfLldRequest { target, cc_path: cc_path.clone() })
+}

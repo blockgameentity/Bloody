@@ -1,0 +1,144 @@
+/// K2's last function-shard plan per object directory, scope and program: each `FnShard`'s bucket,
+/// spec digest and the digest of its member names. A build compares its own plan against it to
+/// say why each function shard missed (`--self-profile`'s `emit fn misses` line), so a planner
+/// regression that renames untouched shards shows up as `moved` or `new` misses on the first run
+/// instead of as an unexplained compile bill. The history is diagnostics only: it never decides a
+/// hit, never feeds a key, and a missing, corrupt or foreign file just answers `unknown`.
+namespace blood.emit;
+
+priv const SHARD_HISTORY_DOMAIN: str = "k2.emit.shard-history.v2"
+priv const SHARD_HISTORY_MAX_BYTES: u64 = 16777216u64
+
+/// One function shard as the last plan cut it.
+@derive(bind.Pack, Copy)
+pub struct ShardHistoryRow { bucket: ShardBucket, spec: blood.Hash, names: blood.Hash }
+
+@derive(bind.Pack)
+priv struct ShardHistory { priv rows: Vec<ShardHistoryRow> }
+
+/// Why one function shard missed, against the last plan of the same program and scope.
+@derive(Eq, Copy)
+pub enum ShardMissCause { Edited, Moved, New, Evicted, Unknown }
+
+/// The history file for `roots` under `scope`: one per program, so two programs sharing one object
+/// directory never read each other's plans as their own.
+pub fn shard_history_path(objs_dir: str, scope: blood.Hash, roots: blood.query.RootSpec) -> str {
+    let packed = blood.codec.pack(roots)
+    let program = blood.digest(SHARD_HISTORY_DOMAIN, packed.view_of())
+    "$objs_dir/shard-history-${compiler.hash_hex(blood.Hash.def(scope), 16)}-${compiler.hash_hex(blood.Hash.def(program), 16)}.v2"
+}
+
+/// The digest of one function shard's member names, in name order: stable across body edits, so
+/// a shard whose members only changed bodies keeps it while one that gained or lost a member does
+/// not. Names that compare equal are byte-equal, so sorting in place packs the same bytes a stable
+/// sort would.
+pub fn shard_history_names(spec: ShardSpec, fn_units: Map<blood.query.CloseNode, DirectFnUnit>) -> blood.Hash {
+    let idxs: Vec<u64> = Vec.with_capacity(spec.members.len())
+    let all = fn_units.values_view()
+    let est: u64 = 0u64
+    for m in spec.members {
+        let at = try { fn_units.index_of(m)? } catch { NotFound { .. } => continue }
+        est = est + all[at].fname.len + 4u64
+        idxs.push(at)
+    }
+    idxs.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { all[a].fname.cmp(all[b].fname) })
+    let buf: Vec<u8> = Vec.with_capacity(est)
+    for at in idxs { bind.Pack.pack(all[at].fname, mut buf.items) }
+    blood.digest("k2.emit.shard-history.names.v1", buf.view_of())
+}
+
+/// Every function shard of `specs` as a history row, in `specs` order. Each row reads only its own
+/// shard, so member-weighted spans run across `PoolTasks` from two specs and two `workers`.
+pub fn shard_history_rows(specs: Vec<ShardSpec>, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, workers: u64) -> Vec<ShardHistoryRow> {
+    let n = specs.len()
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    if n <= 1u64 || w_n <= 1u64 {
+        return shard_history_rows_range(specs, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, fn_units)
+    }
+    let weights: Vec<u64> = [sp.members.len() + 1u64 for sp in specs]
+    let spans = balance_spans(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<ShardHistoryRow> {
+            shard_history_rows_range(specs, span, fn_units)
+        })
+    }
+    let out: Vec<ShardHistoryRow> = Vec.with_capacity(n)
+    for part in move parts {
+        for row in part { out.push(row) }
+    }
+    out
+}
+
+priv fn shard_history_rows_range(specs: Vec<ShardSpec>, span: ChunkSpan, fn_units: Map<blood.query.CloseNode, DirectFnUnit>) -> Vec<ShardHistoryRow> {
+    let out: Vec<ShardHistoryRow> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
+    for k in span.start.to_u64()..span.end.to_u64() {
+        if specs[k].kind is ShardKind.FnShard { bucket } {
+            out.push(ShardHistoryRow { bucket, spec: specs[k].spec_digest, names: shard_history_names(specs[k], fn_units) })
+        }
+    }
+    out
+}
+
+/// The last plan's rows, or `None` when there is no readable history for this program.
+pub fn shard_history_load(path: str) -> Option<Vec<ShardHistoryRow>> needs { std.os.Libc } {
+    let raw = obj_receipt_read_bounded(path, SHARD_HISTORY_MAX_BYTES) ?? return .None
+    let framed = try { blood.codec.unpack_bytes<(blood.Hash, Vec<u8>)>(raw.view_of())? } catch {
+        std.Malformed { .. } => return .None
+    }
+    let (digest, body) = move framed
+    if !blood.digest(SHARD_HISTORY_DOMAIN, body.view_of()).eq(digest) { return .None }
+    let h = try { blood.codec.unpack_bytes<ShardHistory>(body.view_of())? } catch {
+        std.Malformed { .. } => return .None
+    }
+    Option.Some(h.rows)
+}
+
+/// Replace this program's history with `rows` in one atomic rename; a snapshot exceeding
+/// `SHARD_HISTORY_MAX_BYTES` or a failed write returns `false` and keeps the old one.
+pub fn shard_history_save(path: str, move rows: Vec<ShardHistoryRow>) -> bool needs { std.os.Libc } {
+    let body = blood.codec.pack(ShardHistory { rows })
+    if body.len() > SHARD_HISTORY_MAX_BYTES { return false }
+    let digest = blood.digest(SHARD_HISTORY_DOMAIN, body.view_of())
+    let frame = blood.codec.pack((digest, body))
+    if frame.len() > SHARD_HISTORY_MAX_BYTES { return false }
+    try {
+        std.os.replace_file(path, frame.view_of(), std.os.Durability.RenameOnly)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+/// Whether two history snapshots hold the exact same buckets, specs and member-name digests in order.
+priv fn shard_history_rows_eq(a: Vec<ShardHistoryRow>, b: Vec<ShardHistoryRow>) -> bool {
+    if a.len() != b.len() { return false }
+    for i: u64 in 0..a.len() {
+        if a[i].bucket != b[i].bucket || !a[i].spec.eq(b[i].spec) || !a[i].names.eq(b[i].names) { return false }
+    }
+    true
+}
+
+/// Why `now` missed, given the last plan: the same spec is an evicted receipt or object, the same
+/// bucket with the same member names is an edit inside the shard, a bucket whose names changed
+/// moved members, and a bucket the last plan lacked is new.
+pub fn shard_miss_cause(last: Option<Vec<ShardHistoryRow>>, now: ShardHistoryRow) -> ShardMissCause {
+    let .Some(rows) = last else { return ShardMissCause.Unknown }
+    for r in rows {
+        if r.bucket != now.bucket { continue }
+        if r.spec.eq(now.spec) { return ShardMissCause.Evicted }
+        if r.names.eq(now.names) { return ShardMissCause.Edited }
+        return ShardMissCause.Moved
+    }
+    ShardMissCause.New
+}
+
+/// Charge `cause` to `e`'s miss counts.
+pub fn shard_miss_charge(mut e: blood.drive_core.EmitProfile, cause: ShardMissCause) {
+    match cause {
+        ShardMissCause.Edited => e.miss_edited += 1
+        ShardMissCause.Moved => e.miss_moved += 1
+        ShardMissCause.New => e.miss_new += 1
+        ShardMissCause.Evicted => e.miss_evicted += 1
+        ShardMissCause.Unknown => e.miss_unknown += 1
+    }
+}

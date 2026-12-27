@@ -1,0 +1,784 @@
+/// Zero-copy, read-only sorted binary key-value table over an owned linear file mapping
+/// (`std.ReadMap` / `std.rt.ReadMap`) or byte slice (`[u8]`).
+///
+/// Format v1 (all integers little-endian):
+///   [0..32)           Header: magic "BMTB" (4B), version 1 (u32), count (u64),
+///                             values_len (u64), reserved 0 (u64)
+///   [32..1056)        Fanout: 256 x u32 cumulative counts by key[0] (Git .idx style)
+///   [keys_off..)      Sorted keys: count x 32-byte keys in strictly ascending lex order
+///   [offsets_off..)   Offsets: (count + 1) x u64 byte offsets into the values section
+///   [values_off..)    Values: values_len packed value bytes in sorted key order
+///   [footer_off..)    Footer: 32-byte BLAKE3 checksum of bytes[0..footer_off]
+///
+/// Opening validates header + structural bounds in O(1) with zero heap decoding.
+/// Lookup narrows to 1/256th via the fanout table then binary-searches in O(log(N/256))
+/// with zero heap allocations and zero copies.
+namespace std;
+
+@overflow(trap)
+priv fn mmtbl_pub_slice(map: std.ReadMap, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+@inline
+priv fn read_map_from_raw(addr: u64, bytes: u64) -> std.ReadMap {
+    std.ReadMap { is_mapped: true, addr, bytes, mem: std.bytes.Bytes.new() }
+}
+
+/// Linear read-only file mapping returned by `std.os.mmap_ro`, `std.os.mmap_ro_prefix`,
+/// `std.os.mmap_ro_fd`, and `std.sys.Fs.mmap_ro_os`: uniquely owns its VMA (or in-memory
+/// `Bytes` buffer on virtual `Fs` layers) until `close(move m)` so `view_of()` never dangles.
+pub linear struct std.ReadMap {
+    priv is_mapped: bool,
+    priv addr: u64,
+    priv bytes: u64,
+    priv mem: std.bytes.Bytes,
+}
+
+@inline
+pub fn std.ReadMap.empty() -> std.ReadMap {
+    std.ReadMap { is_mapped: false, addr: 0u64, bytes: 0u64, mem: std.bytes.Bytes.new() }
+}
+
+/// Wraps an owned `Bytes` buffer as an in-memory `ReadMap` (used by virtual `std.sys.Fs` layers).
+@inline
+pub fn std.ReadMap.from_bytes(move mem: std.bytes.Bytes) -> std.ReadMap {
+    let n: u64 = mem.len()
+    std.ReadMap { is_mapped: false, addr: 0u64, bytes: n, mem }
+}
+
+/// Copies `bytes` into an owned in-memory `ReadMap` (used by virtual `std.sys.Fs` layers).
+pub fn std.ReadMap.from_vec(bytes: Vec<u8>) -> std.ReadMap {
+    let mem: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    mem.push_bytes(bytes.view_of())
+    std.ReadMap.from_bytes(move mem)
+}
+
+@inline
+pub fn std.ReadMap.len(m: std.ReadMap) -> u64 {
+    if m.is_mapped { m.bytes } else { m.mem.len() }
+}
+
+@inline(always)
+@overflow(trap)
+pub fn std.ReadMap.view_of(m: std.ReadMap) -> [u8] {
+    if m.is_mapped { mmtbl_pub_slice(m, m.addr, m.bytes) } else { m.mem.view_of() }
+}
+
+@inline
+@overflow(trap)
+pub fn std.ReadMap.byte(m: std.ReadMap, at: u64) -> Option<u8> {
+    if m.is_mapped {
+        std.rt.read_map_byte_raw(m.addr, m.bytes, at)
+    } else if at < m.mem.len() {
+        Option<u8>.Some(m.mem.byte(at))
+    } else {
+        Option<u8>.None
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn std.ReadMap.read_slice(m: std.ReadMap, off: u64, len: u64, mut buf: [u8]) -> u64 {
+    if m.is_mapped {
+        std.rt.read_map_slice_raw(m.addr, m.bytes, off, len, mut buf)
+    } else {
+        let s: [u8] = m.mem.view_of()
+        if len > buf.len || off > s.len || len > s.len - off || len == 0u64 {
+            0u64
+        } else {
+            let _ = std.slice.copy_bytes(mut buf[0u64..len], s[off..off + len])
+            len
+        }
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn std.ReadMap.read_into(m: std.ReadMap, off: u64, mut buf: [u8]) -> bool {
+    if m.is_mapped {
+        std.rt.read_map_into_raw(m.addr, m.bytes, off, mut buf)
+    } else {
+        let s: [u8] = m.mem.view_of()
+        if off > s.len || buf.len > s.len - off {
+            false
+        } else {
+            let _ = std.slice.copy_bytes(mut buf, s[off..off + buf.len])
+            true
+        }
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn std.ReadMap.read_le(m: std.ReadMap, off: u64, width: u64) -> u64 {
+    if m.is_mapped {
+        std.rt.read_map_le_raw(m.addr, m.bytes, off, width)
+    } else {
+        let s: [u8] = m.mem.view_of()
+        if width == 0u64 || width > 8u64 || off > s.len || width > s.len - off {
+            0u64
+        } else {
+            mmtbl_slice_le(s, off, width)
+        }
+    }
+}
+
+/// Access-pattern hint for [[std.ReadMap.advise]] (`madvise(2)` on Linux and macOS;
+/// no-op on Windows, WASM, empty mappings, and in-memory `ReadMap` values).
+@derive(std.Eq, std.Show, Copy)
+pub enum std.MmapAdvice {
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+    DontNeed,
+}
+
+/// POSIX `MADV_*` value for `advice` (identical on Linux `asm-generic` and Darwin: `0..=4`).
+priv fn mmap_advice_code(advice: std.MmapAdvice) -> i32 {
+    match advice {
+        std.MmapAdvice.Normal => 0i32,
+        std.MmapAdvice.Random => 1i32,
+        std.MmapAdvice.Sequential => 2i32,
+        std.MmapAdvice.WillNeed => 3i32,
+        std.MmapAdvice.DontNeed => 4i32,
+    }
+}
+
+/// Advises the kernel how `m`'s mapped pages will be accessed (`madvise(2)` on Linux and macOS).
+/// No-op on empty mappings, in-memory `ReadMap` values (`from_bytes` / `from_vec`), Windows,
+/// and WASM.
+@inline
+pub fn std.ReadMap.advise(m: std.ReadMap, advice: std.MmapAdvice) fails { std.os.Errno } {
+    if m.is_mapped && m.bytes > 0u64 {
+        std.rt.read_map_advise_raw(m.addr, m.bytes, mmap_advice_code(advice))?
+    }
+}
+
+@inline
+@overflow(trap)
+pub fn std.ReadMap.close(move m: std.ReadMap) fails { std.os.Errno } {
+    match m {
+        std.ReadMap { is_mapped, addr, bytes, mem: _ } => if is_mapped {
+            std.rt.read_map_close_raw(addr, bytes)?
+        },
+    }
+}
+
+priv const MMAP_MAGIC_0: u8 = 66;
+priv const MMAP_MAGIC_1: u8 = 77;
+priv const MMAP_MAGIC_2: u8 = 84;
+priv const MMAP_MAGIC_3: u8 = 66;
+priv const MMAP_FORMAT_VERSION: u32 = 1;
+priv const MMAP_FANOUT_COUNT: u64 = 256;
+priv const MMAP_FANOUT_OFF: u64 = 32;
+priv const MMAP_KEYS_OFF: u64 = 1056;
+priv const MMAP_KEY_BYTES: u64 = 32;
+priv const MMAP_KEY_WORDS: u64 = MMAP_KEY_BYTES / 8;
+priv const MMAP_OFFSET_BYTES: u64 = 8;
+priv const MMAP_FOOTER_BYTES: u64 = 32;
+priv const MMAP_MIN_BYTES: u64 = 1096;
+priv const MMAP_MAX_ENTRIES: u64 = 4294967295;
+
+/// Why building, opening, or verifying an `MmapTable` failed.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.MmapTableError {
+    Truncated { have: u64, need: u64 },
+    BadMagic,
+    UnsupportedVersion { version: u32 },
+    BadReserved { value: u64 },
+    TooManyEntries { count: u64 },
+    SizeMismatch { have: u64, expected: u64 },
+    BadFanout { bucket: u64 },
+    BadOffsets,
+    ChecksumMismatch,
+    DuplicateKey { index: u64 },
+}
+
+/// Validated section layout of an `MmapTable` image (O(1) to construct, zero heap memory).
+@derive(std.Eq, std.Show, Copy)
+pub struct std.MmapTableHeader {
+    pub count: u64,
+    pub keys_off: u64,
+    pub offsets_off: u64,
+    pub values_off: u64,
+    pub values_len: u64,
+    pub total_len: u64,
+}
+
+/// Byte location of a matched entry's value inside the table image.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.MmapTableValue {
+    pub index: u64,
+    pub off: u64,
+    pub len: u64,
+}
+
+/// Non-linear value-read backing (`read_le` / `read_into`): OS `ReadView` or in-memory `Bytes`.
+pub enum std.MmapTableBacking {
+    Mapped { rv: std.rt.ReadView },
+    Mem { bytes: std.bytes.Bytes },
+}
+
+@inline
+priv fn read_map_into_parts(move m: std.ReadMap) -> (bool, u64, u64, std.bytes.Bytes) {
+    match m {
+        std.ReadMap { is_mapped, addr, bytes, mem } => (is_mapped, addr, bytes, mem),
+    }
+}
+
+/// Transfers ownership of a linear `std.ReadMap` into a non-linear `std.MmapTableBacking`.
+@inline
+pub fn std.MmapTableBacking.from_map(move m: std.ReadMap) -> std.MmapTableBacking {
+    let (is_mapped, addr, bytes, mem): (bool, u64, u64, std.bytes.Bytes) = read_map_into_parts(move m)
+    if is_mapped {
+        std.MmapTableBacking.Mapped { rv: std.rt.read_map_into_view_raw(addr, bytes) }
+    } else {
+        std.MmapTableBacking.Mem { bytes: mem }
+    }
+}
+
+/// Linear zero-copy reader over an immutable sorted binary table.
+/// Uniquely owns its `std.ReadMap` (or `Bytes`) until `close(move v)` so zero-copy slice borrows
+/// never outlive `munmap`; flat fields borrow in place without consuming `v`.
+pub linear struct std.MmapTable {
+    priv is_mapped: bool,
+    priv map: std.ReadMap,
+    priv mem: std.bytes.Bytes,
+    header: std.MmapTableHeader,
+}
+
+/// Builder that sorts 32-byte keys and encodes a canonical immutable `MmapTable` image.
+pub struct std.MmapTableBuilder {
+    pub keys: Vec<[u8; 32]>,
+    pub val_offs: Vec<u64>,
+    pub val_lens: Vec<u64>,
+    pub val_data: std.bytes.Bytes,
+}
+
+/// Reads a little-endian integer of `width` bytes (`1..=8`) from `bytes` at `off`.
+@inline
+priv fn mmtbl_slice_le(bytes: [u8], off: u64, width: u64) -> u64 {
+    if width == 8 { return std.bytes.load_u64_le(bytes, off) }
+    if width == 4 { return std.bytes.load_u32_le(bytes, off).to_u64() }
+    let out: u64 = 0
+    for i in 0..width {
+        out = out | (bytes[off + i].to_u64() << (i * 8))
+    }
+    out
+}
+
+/// Copies 32 bytes at `bytes[off..off+32]` into a fixed `[u8; 32]`.
+@inline
+priv fn mmtbl_read_32(bytes: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, std.bytes.load_u64_le(bytes, off))
+    std.bytes.store_u64_le_slice(mut out, 8, std.bytes.load_u64_le(bytes, off + 8))
+    std.bytes.store_u64_le_slice(mut out, 16, std.bytes.load_u64_le(bytes, off + 16))
+    std.bytes.store_u64_le_slice(mut out, 24, std.bytes.load_u64_le(bytes, off + 24))
+    out
+}
+
+/// Writes `width` little-endian bytes (`1..=8`) of `val` into `out`.
+priv fn mmtbl_push_le(mut out: std.bytes.Bytes, val: u64, width: u64) {
+    if width == 8u64 {
+        out.push_u64_le(val)
+        return
+    }
+    if width == 4u64 {
+        out.push_u32_le(val.to_u32())
+        return
+    }
+    out.reserve(width)
+    for i in 0..width {
+        out.push_byte(((val >> (i * 8)) & 255).to_u8())
+    }
+}
+
+/// Appends a 32-byte fixed array into `out`.
+priv fn mmtbl_push_key(mut out: std.bytes.Bytes, key: [u8; 32]) {
+    out.push_bytes(key)
+}
+
+/// Compares two 32-byte keys lexicographically, eight bytes at a time.
+priv fn mmtbl_cmp_keys(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    for w in 0..MMAP_KEY_WORDS {
+        let wa: u64 = mmtbl_key_word(a, w)
+        let wb: u64 = mmtbl_key_word(b, w)
+        if wa < wb { return Ordering.Less }
+        if wa > wb { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+/// `key`'s `w`th eight-byte word, high byte first: a big-endian word sorts exactly as the eight
+/// bytes it holds, so one word compare answers what eight byte compares would.
+@inline
+priv fn mmtbl_key_word(key: [u8; 32], w: u64) -> u64 {
+    std.bytes.load_u64_le(key, w * 8).swap_bytes()
+}
+
+/// Compares the 32-byte key at `bytes[off..off+32]` against `key`, eight bytes at a time.
+@inline
+priv fn mmtbl_cmp_slice_key(bytes: [u8], off: u64, key: [u8; 32]) -> Ordering {
+    loop (w: u64 = 0) {
+        if w == MMAP_KEY_WORDS { break Ordering.Equal }
+        let got: u64 = std.bytes.load_u64_le(bytes, off + w * 8).swap_bytes()
+        let want: u64 = mmtbl_key_word(key, w)
+        if got < want { break Ordering.Less }
+        if got > want { break Ordering.Greater }
+        continue(w + 1)
+    }
+}
+
+/// Validates parsed header fields and computes checked section offsets.
+priv fn mmtbl_build_header(
+    total_len: u64,
+    version: u32,
+    count: u64,
+    values_len: u64,
+    reserved: u64,
+) -> std.MmapTableHeader fails { std.MmapTableError } {
+    if version != MMAP_FORMAT_VERSION { fail std.MmapTableError.UnsupportedVersion { version } }
+    if reserved != 0 { fail std.MmapTableError.BadReserved { value: reserved } }
+    if count > MMAP_MAX_ENTRIES { fail std.MmapTableError.TooManyEntries { count } }
+    let keys_bytes: u64 = count * MMAP_KEY_BYTES
+    let offsets_off: u64 = MMAP_KEYS_OFF + keys_bytes
+    let offsets_bytes: u64 = (count + 1) * MMAP_OFFSET_BYTES
+    let values_off: u64 = offsets_off + offsets_bytes
+    let overhead: u64 = values_off + MMAP_FOOTER_BYTES
+    if values_len > total_len || overhead > total_len - values_len {
+        let expected: u64 = if values_len <= std.u64.MAX - overhead { overhead + values_len } else { std.u64.MAX }
+        fail std.MmapTableError.SizeMismatch { have: total_len, expected }
+    }
+    let expected: u64 = overhead + values_len
+    if total_len != expected {
+        fail std.MmapTableError.SizeMismatch { have: total_len, expected }
+    }
+    std.MmapTableHeader { count, keys_off: MMAP_KEYS_OFF, offsets_off, values_off, values_len, total_len }
+}
+
+/// Whether `hdr` describes a structurally valid layout matching `total_len`.
+priv fn mmtbl_header_fits(total_len: u64, hdr: std.MmapTableHeader) -> bool {
+    if total_len < MMAP_MIN_BYTES || total_len != hdr.total_len || hdr.count > MMAP_MAX_ENTRIES {
+        return false
+    }
+    if hdr.keys_off != MMAP_KEYS_OFF { return false }
+    let offsets_off: u64 = MMAP_KEYS_OFF + hdr.count * MMAP_KEY_BYTES
+    let values_off: u64 = offsets_off + (hdr.count + 1) * MMAP_OFFSET_BYTES
+    if hdr.offsets_off != offsets_off || hdr.values_off != values_off { return false }
+    let overhead: u64 = values_off + MMAP_FOOTER_BYTES
+    hdr.values_len <= total_len && overhead <= total_len - hdr.values_len && overhead + hdr.values_len == total_len
+}
+
+/// Whether `val` lies inside `hdr`'s validated values section without overflow.
+priv fn mmtbl_val_fits(total_len: u64, hdr: std.MmapTableHeader, val: std.MmapTableValue) -> bool {
+    if !mmtbl_header_fits(total_len, hdr) || val.off < hdr.values_off { return false }
+    let rel: u64 = val.off - hdr.values_off
+    rel <= hdr.values_len && val.len <= hdr.values_len - rel
+}
+
+/// Validates a byte slice's header, fanout tail, and offset sentinels in O(1).
+pub fn std.mmap_table.open_slice(bytes: [u8]) -> std.MmapTableHeader fails { std.MmapTableError } {
+    if bytes.len < MMAP_MIN_BYTES {
+        fail std.MmapTableError.Truncated { have: bytes.len, need: MMAP_MIN_BYTES }
+    }
+    if bytes[0] != MMAP_MAGIC_0 || bytes[1] != MMAP_MAGIC_1 || bytes[2] != MMAP_MAGIC_2 || bytes[3] != MMAP_MAGIC_3 {
+        fail std.MmapTableError.BadMagic
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 4)
+    let count: u64 = std.bytes.load_u64_le(bytes, 8)
+    let values_len: u64 = std.bytes.load_u64_le(bytes, 16)
+    let reserved: u64 = std.bytes.load_u64_le(bytes, 24)
+    let hdr: std.MmapTableHeader = mmtbl_build_header(bytes.len, version, count, values_len, reserved)?
+    let prev_fan: u64 = 0
+    for b in 0..MMAP_FANOUT_COUNT {
+        let cur: u64 = std.bytes.load_u32_le(bytes, MMAP_FANOUT_OFF + b * 4).to_u64()
+        if cur < prev_fan || cur > count { fail std.MmapTableError.BadFanout { bucket: b } }
+        prev_fan = cur
+    }
+    if prev_fan != count { fail std.MmapTableError.BadFanout { bucket: 255 } }
+    let first_off: u64 = std.bytes.load_u64_le(bytes, hdr.offsets_off)
+    let end_off: u64 = std.bytes.load_u64_le(bytes, hdr.offsets_off + count * MMAP_OFFSET_BYTES)
+    if first_off != 0 || end_off != values_len { fail std.MmapTableError.BadOffsets }
+    hdr
+}
+
+/// Verifies the 32-byte BLAKE3 footer checksum over `bytes[0..footer_off]`.
+pub fn std.mmap_table.verify_slice(bytes: [u8], hdr: std.MmapTableHeader) fails { std.MmapTableError } {
+    if bytes.len != hdr.total_len || hdr.total_len < MMAP_MIN_BYTES {
+        fail std.MmapTableError.SizeMismatch { have: bytes.len, expected: hdr.total_len }
+    }
+    let footer_off: u64 = hdr.total_len - MMAP_FOOTER_BYTES
+    let digest: [u8; 32] = std.hash.blake3(bytes[0..footer_off])
+    for i in 0..MMAP_FOOTER_BYTES {
+        if bytes[footer_off + i] != digest[i] {
+            fail std.MmapTableError.ChecksumMismatch
+        }
+    }
+}
+
+/// Zero-copy, zero-heap-allocation `O(log(N/256))` lookup directly over `bytes`.
+pub fn std.mmap_table.lookup_slice(
+    bytes: [u8],
+    hdr: std.MmapTableHeader,
+    key: [u8; 32],
+) -> Option<std.MmapTableValue> {
+    if hdr.count == 0 || !mmtbl_header_fits(bytes.len, hdr) { return Option<std.MmapTableValue>.None }
+    let b: u64 = key[0].to_u64()
+    let lo: u64 = if b == 0 { 0 } else { std.bytes.load_u32_le(bytes, MMAP_FANOUT_OFF + (b - 1) * 4).to_u64() }
+    let hi: u64 = std.bytes.load_u32_le(bytes, MMAP_FANOUT_OFF + b * 4).to_u64()
+    if lo >= hi || hi > hdr.count { return Option<std.MmapTableValue>.None }
+    loop (left: u64 = lo, right: u64 = hi) {
+        if left >= right { break Option<std.MmapTableValue>.None }
+        let mid: u64 = left + (right - left) / 2
+        match mmtbl_cmp_slice_key(bytes, hdr.keys_off + mid * MMAP_KEY_BYTES, key) {
+            Ordering.Less => continue(mid + 1, right),
+            Ordering.Greater => continue(left, mid),
+            Ordering.Equal => {
+                let s: u64 = std.bytes.load_u64_le(bytes, hdr.offsets_off + mid * MMAP_OFFSET_BYTES)
+                let e: u64 = std.bytes.load_u64_le(bytes, hdr.offsets_off + (mid + 1) * MMAP_OFFSET_BYTES)
+                if s > e || e > hdr.values_len {
+                    break Option<std.MmapTableValue>.None
+                }
+                break Option<std.MmapTableValue>.Some {
+                    value: std.MmapTableValue { index: mid, off: hdr.values_off + s, len: e - s }
+                }
+            },
+        }
+    }
+}
+
+@inline
+priv fn mmtbl_view_bytes(v: std.MmapTable) -> [u8] {
+    if v.is_mapped { v.map.view_of() } else { v.mem.view_of() }
+}
+
+/// Opens an `MmapTable` over an in-memory `Bytes` buffer in O(1), taking ownership of it.
+pub fn std.MmapTable.open_bytes(move bytes: std.bytes.Bytes) -> std.MmapTable fails { std.MmapTableError } {
+    let header: std.MmapTableHeader = std.mmap_table.open_slice(bytes.view_of())?
+    std.MmapTable { is_mapped: false, map: std.ReadMap.empty(), mem: bytes, header }
+}
+
+/// The mapped file's byte length when this table owns an OS mapping, else `None`.
+pub fn std.MmapTable.mapped_len(v: std.MmapTable) -> Option<u64> {
+    if v.is_mapped && v.map.is_mapped {
+        Option<u64>.Some(v.map.len())
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Takes ownership of a linear `std.ReadMap`, validates its header in O(1), and unmaps it on error.
+pub fn std.MmapTable.open_map(move map: std.ReadMap) -> std.MmapTable fails { std.MmapTableError } {
+    let parsed: Result<std.MmapTableHeader, std.MmapTableError> = try {
+        Result<std.MmapTableHeader, std.MmapTableError>.Ok {
+            value: std.mmap_table.open_slice(map.view_of())?
+        }
+    } catch {
+        err => Result<std.MmapTableHeader, std.MmapTableError>.Err(err),
+    }
+    match parsed {
+        .Ok(header) => std.MmapTable { is_mapped: true, map, mem: std.bytes.Bytes.new(), header },
+        .Err(error) => {
+            let _ = try std.ReadMap.close(move map)
+            fail error
+        },
+    }
+}
+
+/// Maps `path` read-only via `std.os.mmap_ro` and validates its header in O(1).
+pub fn std.MmapTable.open_file(path: str) -> std.MmapTable
+    needs { std.os.Libc }
+    fails { std.os.Errno, std.MmapTableError } {
+    let map: std.ReadMap = std.os.mmap_ro(path)?
+    std.MmapTable.open_map(move map)?
+}
+
+/// Consumes `v` and unmaps its underlying `ReadMap` VMA; no-op for in-memory tables.
+pub fn std.MmapTable.close(move v: std.MmapTable) fails { std.os.Errno } {
+    match v {
+        std.MmapTable { map, .. } => std.ReadMap.close(move map)?,
+    }
+}
+
+@inline
+pub fn std.MmapTable.len(v: std.MmapTable) -> u64 {
+    v.header.count
+}
+
+@inline
+pub fn std.MmapTable.header(v: std.MmapTable) -> std.MmapTableHeader {
+    v.header
+}
+
+/// Verifies the table's full-body 32-byte BLAKE3 footer checksum.
+pub fn std.MmapTable.verify_checksum(v: std.MmapTable) fails { std.MmapTableError } {
+    std.mmap_table.verify_slice(mmtbl_view_bytes(v), v.header)?
+}
+
+/// Looks up `key` in `O(log(N/256))` with zero heap allocations and zero copies.
+@inline
+pub fn std.MmapTable.lookup(v: std.MmapTable, key: [u8; 32]) -> Option<std.MmapTableValue> {
+    std.mmap_table.lookup_slice(mmtbl_view_bytes(v), v.header, key)
+}
+
+/// Whether `key` is present in `v`.
+@inline
+pub fn std.MmapTable.contains(v: std.MmapTable, key: [u8; 32]) -> bool {
+    v.lookup(key).is_some()
+}
+
+/// Reads `width` little-endian bytes (`1..=8`) at relative offset `rel` inside `val`.
+pub fn std.MmapTable.read_le(
+    v: std.MmapTable,
+    val: std.MmapTableValue,
+    rel: u64,
+    width: u64,
+) -> Option<u64> {
+    let s: [u8] = mmtbl_view_bytes(v)
+    if width == 0 || width > 8 || !mmtbl_val_fits(s.len, v.header, val) || rel > val.len || width > val.len - rel {
+        return Option<u64>.None
+    }
+    Option<u64>.Some(mmtbl_slice_le(s, val.off + rel, width))
+}
+
+/// Reads a little-endian `u32` at relative offset `rel` inside `val` with zero allocation.
+@inline
+pub fn std.MmapTable.read_u32_le(v: std.MmapTable, val: std.MmapTableValue, rel: u64) -> Option<u32> {
+    let .Some(value) = v.read_le(val, rel, 4) else { return Option<u32>.None }
+    Option<u32>.Some(value.to_u32())
+}
+
+/// Reads a little-endian `u64` at relative offset `rel` inside `val` with zero allocation.
+@inline
+pub fn std.MmapTable.read_u64_le(v: std.MmapTable, val: std.MmapTableValue, rel: u64) -> Option<u64> {
+    v.read_le(val, rel, 8)
+}
+
+/// Copies `val`'s bytes into `dst` (must have `dst.len == val.len`); zero heap allocation.
+pub fn std.MmapTable.read_into(v: std.MmapTable, val: std.MmapTableValue, mut dst: [u8]) -> bool {
+    let s: [u8] = mmtbl_view_bytes(v)
+    if dst.len != val.len || !mmtbl_val_fits(s.len, v.header, val) { return false }
+    if val.len > 0 { let _ = std.slice.copy_bytes(mut dst, s[val.off..val.off + val.len]) }
+    true
+}
+
+/// Copies `val`'s bytes into a freshly sized `Vec<u8>`.
+pub fn std.MmapTable.read_bytes(v: std.MmapTable, val: std.MmapTableValue) -> Vec<u8> {
+    let s: [u8] = mmtbl_view_bytes(v)
+    if val.len == 0 || !mmtbl_val_fits(s.len, v.header, val) { return Vec.new<u8>() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(val.len)
+    out.push_bytes(s[val.off..val.off + val.len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Zero-allocation shortcut for looking up an 8-byte little-endian `u64` value.
+@inline
+pub fn std.MmapTable.lookup_u64(v: std.MmapTable, key: [u8; 32]) -> Option<u64> {
+    let .Some(value) = v.lookup(key) else { return Option<u64>.None }
+    if value.len == 8 { v.read_u64_le(value, 0) } else { Option<u64>.None }
+}
+
+/// Zero-allocation shortcut for looking up a 32-byte hash value.
+pub fn std.MmapTable.lookup_hash(v: std.MmapTable, key: [u8; 32]) -> Option<[u8; 32]> {
+    let s: [u8] = mmtbl_view_bytes(v)
+    let .Some(value) = std.mmap_table.lookup_slice(s, v.header, key) else {
+        return Option<[u8; 32]>.None
+    }
+    if value.len != MMAP_KEY_BYTES { return Option<[u8; 32]>.None }
+    Option<[u8; 32]>.Some(mmtbl_read_32(s, value.off))
+}
+
+/// Returns the sorted key at `index`, or `None` if out of bounds.
+pub fn std.MmapTable.key_at(v: std.MmapTable, index: u64) -> Option<[u8; 32]> {
+    let s: [u8] = mmtbl_view_bytes(v)
+    if index >= v.header.count || !mmtbl_header_fits(s.len, v.header) {
+        return Option<[u8; 32]>.None
+    }
+    Option<[u8; 32]>.Some(mmtbl_read_32(s, v.header.keys_off + index * MMAP_KEY_BYTES))
+}
+
+/// Returns the value descriptor at sorted position `index`, or `None` if out of bounds.
+pub fn std.MmapTable.value_at(v: std.MmapTable, index: u64) -> Option<std.MmapTableValue> {
+    let s: [u8] = mmtbl_view_bytes(v)
+    if index >= v.header.count || !mmtbl_header_fits(s.len, v.header) {
+        return Option<std.MmapTableValue>.None
+    }
+    let off_pos: u64 = v.header.offsets_off + index * MMAP_OFFSET_BYTES
+    let start: u64 = std.bytes.load_u64_le(s, off_pos)
+    let end: u64 = std.bytes.load_u64_le(s, off_pos + 8)
+    if start > end || end > v.header.values_len { return Option<std.MmapTableValue>.None }
+    Option<std.MmapTableValue>.Some {
+        value: std.MmapTableValue { index, off: v.header.values_off + start, len: end - start }
+    }
+}
+
+pub fn std.MmapTableBuilder.new() -> std.MmapTableBuilder {
+    std.MmapTableBuilder {
+        keys: Vec.new<[u8; 32]>(),
+        val_offs: Vec.new<u64>(),
+        val_lens: Vec.new<u64>(),
+        val_data: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn std.MmapTableBuilder.len(b: std.MmapTableBuilder) -> u64 {
+    b.keys.len()
+}
+
+/// Adds a 32-byte key and arbitrary value bytes (in any insertion order).
+pub fn std.MmapTableBuilder.add(mut b: std.MmapTableBuilder, key: [u8; 32], value: [u8]) {
+    let off: u64 = b.val_data.len()
+    b.val_data.push_bytes(value)
+    b.keys.push(key)
+    b.val_offs.push(off)
+    b.val_lens.push(value.len)
+}
+
+/// Adds a 32-byte key mapped to an 8-byte little-endian `u64`.
+pub fn std.MmapTableBuilder.add_u64(mut b: std.MmapTableBuilder, key: [u8; 32], value: u64) {
+    let off: u64 = b.val_data.len()
+    mmtbl_push_le(mut b.val_data, value, 8)
+    b.keys.push(key)
+    b.val_offs.push(off)
+    b.val_lens.push(8)
+}
+
+/// Adds a 32-byte key mapped to a 32-byte hash value.
+pub fn std.MmapTableBuilder.add_hash(mut b: std.MmapTableBuilder, key: [u8; 32], value: [u8; 32]) {
+    let off: u64 = b.val_data.len()
+    mmtbl_push_key(mut b.val_data, value)
+    b.keys.push(key)
+    b.val_offs.push(off)
+    b.val_lens.push(MMAP_KEY_BYTES)
+}
+
+/// Buckets indices `0..n` by `key[0]`, fills `fanout`, and sorts each bucket in place.
+priv fn mmtbl_build_sorted_order(
+    keys: [[u8; 32]],
+    mut fanout: [u32; 256],
+) -> buf<u64> fails { std.MmapTableError } {
+    let n: u64 = keys.len
+    let counts: [u64; 256] = [0; 256]
+    for i in 0..n {
+        let b: u64 = keys[i][0].to_u64()
+        counts[b] = counts[b] + 1
+    }
+    let starts: [u64; 256] = [0; 256]
+    let cursors: [u64; 256] = [0; 256]
+    let acc: u64 = 0
+    for b in 0..MMAP_FANOUT_COUNT {
+        starts[b] = acc
+        cursors[b] = acc
+        acc = acc + counts[b]
+        fanout[b] = acc.to_u32()
+    }
+    let order: buf<u64> = std.buf.filled<u64>(n, 0)
+    for i in 0..n {
+        let b: u64 = keys[i][0].to_u64()
+        let at: u64 = cursors[b]
+        order.set(at, i)
+        cursors[b] = at + 1
+    }
+    for b in 0..MMAP_FANOUT_COUNT {
+        let lo: u64 = starts[b]
+        let hi: u64 = fanout[b].to_u64()
+        if hi > lo + 1 {
+            let bucket: [u64] = std.buf.slice_mut<u64>(mut order, lo, hi)
+            bucket.sort_unstable_by(|x: u64, y: u64| -> Ordering {
+                mmtbl_cmp_keys(keys[x], keys[y]).then(x.cmp(y))
+            })
+        }
+    }
+    for i in 1..n {
+        if mmtbl_cmp_keys(keys[order.get(i - 1)], keys[order.get(i)]) is Ordering.Equal {
+            fail std.MmapTableError.DuplicateKey { index: i }
+        }
+    }
+    order
+}
+
+/// Writes the 32-byte header and 256-entry fanout table into `out`.
+priv fn mmtbl_write_header(
+    mut out: std.bytes.Bytes,
+    count: u64,
+    values_len: u64,
+    fanout: [u32; 256],
+) {
+    out.push_byte(MMAP_MAGIC_0)
+    out.push_byte(MMAP_MAGIC_1)
+    out.push_byte(MMAP_MAGIC_2)
+    out.push_byte(MMAP_MAGIC_3)
+    mmtbl_push_le(mut out, MMAP_FORMAT_VERSION.to_u64(), 4)
+    mmtbl_push_le(mut out, count, 8)
+    mmtbl_push_le(mut out, values_len, 8)
+    mmtbl_push_le(mut out, 0, 8)
+    for b in 0..MMAP_FANOUT_COUNT {
+        mmtbl_push_le(mut out, fanout[b].to_u64(), 4)
+    }
+}
+
+/// Emits the canonical immutable `MmapTable` bytes (header + fanout + sorted keys + offsets +
+/// values + 32-byte BLAKE3 footer). Fails `DuplicateKey` if two entries share a key.
+pub fn std.MmapTableBuilder.finish(b: std.MmapTableBuilder) -> std.bytes.Bytes fails { std.MmapTableError } {
+    let n: u64 = b.keys.len()
+    if n > MMAP_MAX_ENTRIES { fail std.MmapTableError.TooManyEntries { count: n } }
+    if b.val_offs.len() != n || b.val_lens.len() != n { fail std.MmapTableError.BadOffsets }
+    let values_len: u64 = b.val_data.len()
+    let val_sum: u64 = 0
+    for i in 0..n {
+        let off: u64 = b.val_offs[i]
+        let len: u64 = b.val_lens[i]
+        if off > values_len || len > values_len - off || len > values_len - val_sum {
+            fail std.MmapTableError.BadOffsets
+        }
+        val_sum = val_sum + len
+    }
+    if val_sum != values_len { fail std.MmapTableError.BadOffsets }
+    let fanout: [u32; 256] = [0; 256]
+    let order: buf<u64> = mmtbl_build_sorted_order(b.keys.view_of(), mut fanout)?
+    let fixed_len: u64 = MMAP_KEYS_OFF + n * MMAP_KEY_BYTES + (n + 1) * MMAP_OFFSET_BYTES + MMAP_FOOTER_BYTES
+    if values_len > std.u64.MAX - fixed_len {
+        fail std.MmapTableError.SizeMismatch { have: values_len, expected: std.u64.MAX }
+    }
+    let total_len: u64 = fixed_len + values_len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    mmtbl_write_header(mut out, n, values_len, fanout)
+    for i in 0..n {
+        mmtbl_push_key(mut out, b.keys[order.get(i)])
+    }
+    let val_cursor: u64 = 0
+    for i in 0..n {
+        mmtbl_push_le(mut out, val_cursor, MMAP_OFFSET_BYTES)
+        val_cursor = val_cursor + b.val_lens[order.get(i)]
+    }
+    mmtbl_push_le(mut out, val_cursor, MMAP_OFFSET_BYTES)
+    let raw: [u8] = b.val_data.view_of()
+    for i in 0..n {
+        let idx: u64 = order.get(i)
+        let s: u64 = b.val_offs[idx]
+        let l: u64 = b.val_lens[idx]
+        if l > 0 { out.push_bytes(raw[s..s + l]); }
+    }
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    mmtbl_push_key(mut out, digest)
+    out
+}
+
+namespace std.rt;
+
+/// Internal bridge (`std.rt.*`, excluded from public `std.sig`) converting an OS-mapped linear
+/// `std.ReadMap` into a generation-checked `std.rt.ReadView` for `compiler/store` and
+/// `compiler/ingest`. Traps with `requires_violation` on an in-memory `ReadMap` (use
+/// [[std.MmapTableBacking.from_map]] to keep `.Mem` bytes, or [[std.rt.ReadView.empty]] for an
+/// empty view).
+@inline
+pub fn std.rt.read_map_into_view(move m: std.ReadMap) -> std.rt.ReadView {
+    match std.MmapTableBacking.from_map(move m) {
+        std.MmapTableBacking.Mapped { rv } => rv,
+        std.MmapTableBacking.Mem { .. } => {
+            rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+            std.rt.ReadView.empty()
+        },
+    }
+}

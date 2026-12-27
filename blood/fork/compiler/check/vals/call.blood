@@ -1,0 +1,731 @@
+namespace blood.check;
+
+/// A site word is an address, not an integer a caller can supply. Check at the common call
+/// emitter as well as when minting so adapters, static defaults and generated calls cannot
+/// bypass the rule. `expect`'s own fallback uses literal zero to mean no source location.
+priv fn v_diagnostic_call(env: Env, s: State, callee: blood.Callee, args: Vec<CArg>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let row: Option<u64> = match callee {
+        .Slot { slot } => {
+            // Dot-candidate slots may be in the signature table's tail, beyond env.d.slots.
+            if slot.to_u64() >= env.sigs.slot.len() { fail missing(at, .UnsignedDep) }
+            .Some(env.sigs.slot[slot.to_u64()].to_u64())
+        }
+        .Member { index } => {
+            let slot = try { sig_type_slot_ref(env.d, env.sigs, .Member { index })? } catch {
+                blood.Unsupported { feature, rule, .. } => fail blood.Unsupported { feature, site: at, rule }
+            }
+            match slot {
+                .Some(i) => .Some(env.sigs.slot[i.to_u64()].to_u64())
+                .None => .None
+            }
+        }
+        .SelfRef => .None
+        .Op { .. } | .Local { .. } => return
+    }
+    let name: view str = match row {
+        .None => env.home
+        .Some(r) => {
+            if r >= env.sigs.names.len() || env.sigs.names[r] == "" {
+                // K2 ties the name to the same lineage as the called body. Only standalone
+                // checker fixtures may omit names; a production call cannot skip this check.
+                if env.subject is .Some(_) && env_own_pkg_id(env) is .Some(_) { fail missing(at, .UnsignedDep) }
+                return
+            }
+            env.sigs.names[r]
+        }
+    }
+    let helper = diagnostic_site_helper(name)
+    if helper is .Other | .RuntimeSink(_) { return }
+    // A known user definition outside the std package cannot name the raw runtime. A missing
+    // package vouch also reads as User; never let it exempt the real std package's helpers.
+    match row {
+        .Some(r) if r < env.row_pkgs.len() && r < env.row_trusts.len() && env.row_trusts[r] is .User && env.row_pkgs[r] != blood.PackageId.of_root("std") => return
+        .None if provide_env_trust(env) is .Some(.User) && env_own_pkg_id(env) is .Some(id) && id != blood.PackageId.of_root("std") => return
+        _ => ()
+    }
+    let .Sink(i) = helper else {
+        fail reject(at, .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+    }
+    if i < args.len() && args[i].value.to_u64() < s.vals.len() {
+        let value = args[i].value.to_u64()
+        if s.vals[value].info is .DiagnosticSite { return }
+        if i == 2 && env.home == "std.test.expect" && provide_row_trusted(env, blood.SlotPath { slots: [] }, true) && s.vals[value].info is .Lit { bits: 0, .. } { return }
+    }
+    fail reject(at, .UnsupportedType, [.Word { text: "a diagnostic site must come directly from `std.dbg_site()`; use `dbg(value)` or `std.test.expect(got, content)`" }])
+}
+
+/// A call: its operands formed, then the op; a call that can fail ends its block in Fallible, and
+/// one that never returns ends it Unreachable. A view of a small value is passed by value.
+pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, errors: Vec<blood.SlotPath>, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    v_diagnostic_call(env, s, callee, args, site(origin))?
+    let first = v_first(s, args)
+    let passed: Vec<CArg> = [CArg { access: if a.access is blood.Binder.View && v_small(s, a.value) { blood.Binder.Move } else { a.access }, ..a } for a in args]
+    let Option.Some(pending) = v_operands(env, mut s, passed, VForming.Read, first)? else { return v_dead(mut s, ty, origin) }
+    let operands = v_pass(mut s, pending)
+    let conventions = [a.access for a in args]
+    v_at(mut s, origin.id.to_u32())
+    let dst = s.b.call(ty, callee, operands, conventions, type_args.clone(), evidence.clone())?
+    let op: blood.cfg.OpId = blood.Ordinal.of(s.b.g.ops.rows.len() - 1)
+    if errors.len() != 0 {
+        let types: Vec<blood.TyId> = Vec.with_capacity(errors.len())
+        for e in errors { types.push(v_error_ty(env, mut s, e, ty, origin)?) }
+        if s.cb_fail_slots.len() != 0 && blood.SlotPath.is_forward_marker(errors[errors.len() - 1]) {
+            let (all_slots, has_opaque) = callback_collect_call_slots(env, s, args, site(origin))?
+            if all_slots.len() != 0 {
+                let (fwd_bb, fwd_temp, ok_bb) = s.b.fallible_forwarding(env.sigs, errors, types)?
+                callback_emit_recovery(env, mut s, fwd_bb, fwd_temp, all_slots, has_opaque, errors[errors.len() - 1], origin)?
+                s.b.enter(ok_bb)?
+                let logical = callback_merge_logical_errors(env, errors, all_slots, has_opaque, site(origin))?
+                let shape = if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; VShape.Dead } else { VShape.Temp { temp: dst } }
+                return v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: logical, op })
+            }
+        }
+        let share = if s.b.defers.len() != 0 { sync_unwind_share(env, mut s, callee, op) } else { RouteShare.Inline }
+        emit_fallible(mut s.b, env.sigs, errors, types, share)?
+    }
+    let shape = if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; VShape.Dead } else { VShape.Temp { temp: dst } }
+    v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: errors.clone(), op })
+}
+
+/// The type of error `error`'s definition, interned here when the body has not named it yet: a
+/// `catch` names it only after the call, and the landing local it fills must already hold it.
+/// A forwarded marker carries an opaque caller-supplied error (placeholder `Unit`, never the
+/// call's own return type `fallback`, which may be `?Discard` linear or a borrowed view); an
+/// unresolved slot falls back to `fallback`.
+pub fn v_error_ty(env: Env, mut s: State, error: blood.SlotPath, fallback: blood.TyId, origin: std.meta.Expr) -> blood.TyId fails { blood.Unsupported } {
+    if blood.SlotPath.is_forward_marker(error) { return ty(mut s, blood.TyNode.Unit, site(origin))? }
+    let Option.Some(want) = blood.def_at(env.sigs, error) else { return fallback }
+    match sig_type_find_named0(env.sigs, s.b.g.types, mut s.ty_index, want) {
+        Option.Some(value) => value
+        Option.None => ty(mut s, blood.TyNode.Named { slot: error.clone(), args: [] }, site(origin))?
+    }
+}
+
+/// Mutable slots hold their place even when coercion produced a fresh slice descriptor.
+/// `writes_elements` describes effects, not the binder: `slice_swap` reads the descriptor.
+pub fn v_held_by(row: blood.intrinsics.IntrinsicId, i: u64) -> blood.Binder {
+    if i == 0 && v_reads_place(row) { return blood.Binder.View }
+    let slots = blood.intrinsics.row_at(row).args
+    if i >= slots.len() { return blood.Binder.Move }
+    let slot = slots[i]
+    if blood.intrinsics.slot_binder(slot) is blood.Binder.Mut { return blood.Binder.Mut }
+    if slot is blood.intrinsics.Slot.BufRead | blood.intrinsics.Slot.SliceRead { return blood.Binder.View }
+    blood.Binder.Move
+}
+
+pub fn v_reads_place(row: blood.intrinsics.IntrinsicId) -> bool {
+    row is blood.intrinsics.IntrinsicId.BufGet || row is blood.intrinsics.IntrinsicId.BufLen || row is blood.intrinsics.IntrinsicId.SliceLen
+        || row is blood.intrinsics.IntrinsicId.BufSlice || row is blood.intrinsics.IntrinsicId.BufStrView || row is blood.intrinsics.IntrinsicId.RtSliceFromParts || row is blood.intrinsics.IntrinsicId.RtBindBorrow
+}
+
+/// How an intrinsic takes operand value `k` in slot binder `by`.
+pub fn v_intrinsic_access(env: Env, s: State, k: u32, by: blood.Binder, read_place: bool) -> blood.Binder {
+    match s.vals[k.to_u64()].shape {
+        VShape.Use { access, copy } => if copy { blood.Binder.Move } else if access is blood.Binder.View { by } else { access }
+        VShape.Place => by
+        VShape.Project => if v_is_lend(env, s, k) { blood.Binder.Move } else { by }
+        VShape.Get => if read_place && by is blood.Binder.View { by } else { blood.Binder.Move }
+        _ => blood.Binder.Move
+    }
+}
+
+priv fn v_is_borrow_ty(mut s: State, t: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(elab_head(mut s, t))
+    i < s.b.g.types.nodes.len() && s.b.g.types.nodes[i] is blood.TyNode.View | blood.TyNode.Mut
+}
+
+priv fn v_reject_atomic_addr(at: blood.Site, is_borrow: bool) -> blood.Rejected {
+    let text = if is_borrow {
+        "`atomic_addr` takes a value place directly, not a `view` or `mut` borrow: pass the underlying place, or re-borrow through a helper taking the base type"
+    } else {
+        "`atomic_addr` requires an addressable place (a local, parameter, field, or slice element), not a temporary value"
+    }
+    reject(at, blood.Code.InvalidPlace, [blood.DiagArg.Word { text }])
+}
+
+/// `atomic_addr` lowers straight to `BirOp.AtomicAddr` without dereferencing a `view` or spilling a
+/// temporary. Checking under `Rel.Read` peels `view T` to `T`, and a `mut self` dot call flattens
+/// a projected field or element of a `view` into a `Step.Deref` chain, so reject borrow types, any
+/// `Step.Deref` along the place's full chain from `root`, and non-local/temp operands.
+priv fn v_check_atomic_addr(mut s: State, k: u32, arg: VArg) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(v_origin(s, k))
+    let kty = node_ty(mut s, k)?
+    if v_is_borrow_ty(mut s, kty) { fail v_reject_atomic_addr(at, true) }
+    let place: blood.cfg.PlaceId = match arg {
+        VArg.Place { place, .. } => place
+        VArg.Acquired { site: use_id } => s.b.uses[blood.Ordinal.index(use_id)].place
+        VArg.Temp { .. } => fail v_reject_atomic_addr(at, false)
+    }
+    let pl = s.b.g.place_view(place)
+    let place_ty = pl.ty
+    let is_local = pl.root is blood.cfg.Root.Local
+    let has_deref = pl.steps.any(|st| st is blood.cfg.Step.Deref)
+    if v_is_borrow_ty(mut s, place_ty) || has_deref {
+        fail v_reject_atomic_addr(at, true)
+    }
+    if !is_local { fail v_reject_atomic_addr(at, false) }
+}
+
+priv fn v_intrinsic_offset_of(env: Env, mut s: State, args: Vec<CArg>, type_args: Vec<blood.TyId>, out_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    if args.len() != 1 { fail missing(at, .Malformed) }
+    if type_args.len() != 1 {
+        fail reject(at, .TypeArgument, [.Num { n: 1 }, .Num { n: type_args.len() }])
+    }
+    let av = args[0].value.to_u64()
+    if av >= s.vals.len() { fail missing(at, .Malformed) }
+    let field_site = site(v_origin(s, args[0].value))
+    let field_path: str = match s.vals[av].info {
+        .Text { value } if s.vals[av].shape is .Text => value.clone()
+        _ => fail reject(field_site, .InvalidConstExpression, [.Word { text: "`std.mem.offset_of` field name must be a plain string literal (e.g. `\"field\"` or `\"a.b\"`)" }])
+    }
+    call_close_empty_gaps(mut s, args)?
+    let segs = std.text.split(field_path, ".")
+    let empty_seg = segs.len() == 0 || for seg in segs { if seg.len() == 0 { break true } } else { false }
+    if empty_seg {
+        fail reject(field_site, .InvalidConstExpression, [.Word { text: "`std.mem.offset_of` field path `$field_path` must be a non-empty field name or dot-separated path (e.g. `\"field\"` or `\"a.b\"`)" }])
+    }
+    let cur_ty = type_args[0]
+    let steps: Vec<(blood.TyId, u64)> = Vec.with_capacity(segs.len())
+    for si in 0..segs.len() {
+        let seg = segs[si]
+        cur_ty = elab_try_zonk(mut s, cur_ty)? ?? cur_ty
+        let ci = blood.Ordinal.index(cur_ty)
+        if ci >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+        let why = if si == 0 {
+            "`std.mem.offset_of` requires a concrete `struct` type"
+        } else {
+            let prev = segs[si - 1]
+            "`std.mem.offset_of` field `$prev` is not a concrete `struct` type"
+        }
+        let err_site = if si == 0 { at } else { field_site }
+        let slot: blood.SlotPath = match s.b.g.types.nodes[ci] {
+            .Named { slot, .. } => slot.clone()
+            .Infer => fail reject(err_site, .TypeArgument, [.Word { text: why }])
+            _ => fail reject(err_site, .TypeArgument, [scalar_arg(s.b.g.types, cur_ty), .Word { text: why }])
+        }
+        let sig = nominal_sig_view(env, slot, err_site)?
+        let .Struct { fields, .. } = sig.node else {
+            fail reject(err_site, .TypeArgument, [scalar_arg(s.b.g.types, cur_ty), .Word { text: why }])
+        }
+        let fi = agg_read_member(env, fields, slot, seg, field_site)?
+        steps.push((cur_ty, fi))
+        if si + 1 < segs.len() {
+            let field_ty = fields[fi].ty
+            let sub = nominal_subst(env, s, cur_ty, err_site)?
+            cur_ty = import_inst(env, mut s, sig.types, slot, field_ty, sub, err_site)?
+        }
+    }
+    if s.b.is_dead() { return v_dead(mut s, out_ty, origin) }
+    let acc: u32 = 0
+    for k in 0..steps.len() {
+        let (sty, fi) = steps[k]
+        let idx_v = v_lit(mut s, fi, out_ty, origin)?
+        let step_v = v_intrinsic_args(env, mut s, .OffsetOf, [v_carg(s, idx_v, .View)], [sty], out_ty, origin)?
+        acc = if k == 0 {
+            step_v
+        } else {
+            v_intrinsic_args(env, mut s, .WrappingAdd, [v_carg(s, acc, .View), v_carg(s, step_v, .View)], [], out_ty, origin)?
+        }
+    }
+    acc
+}
+
+/// An intrinsic over checked arguments, `op` by name. A `buf_get` stays lazy (Get), so a projection
+/// can read the element where it is; `layer_lend`/`layer_unlend` are unit.
+pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if op == "layer_lend" || op == "layer_unlend" { return v_unit(mut s, ty, origin)? }
+    let row: blood.intrinsics.IntrinsicId = blood.intrinsics.id_of(op) ?? fail missing(site(origin), blood.Construct.IntrinsicBody)
+    if row is .SiteHere {
+        fail reject(site(origin), .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+    }
+    if row is .OffsetOf {
+        return v_intrinsic_offset_of(env, mut s, args, type_args, ty, origin)?
+    }
+    if row is blood.intrinsics.IntrinsicId.BufGet && args.len() == 2 {
+        // Closing the gaps empty: the get forms its buffer where it is consumed.
+        for a in args {
+            let Option.Some((entry, cont)) = a.gap else { continue }
+            let saved = s.b.at
+            s.b.at = Option.Some(entry)
+            s.b.end(blood.cfg.Term.Goto { to: cont })?
+            s.b.at = saved
+        }
+        let at_v = if args[1].access is .View
+            && v_closed_view_ty(mut s, args[1].value)? is .Some(got)
+            && v_intrinsic_view_plan(env, mut s, row, .Index, got, site(v_origin(s, args[1].value)), ty)? is .Peel { depth, dst }
+        {
+            peel_index_view_layers(env, mut s, args[1].value, depth, dst, v_origin(s, args[1].value))?
+        } else { args[1].value }
+        return v_new(mut s, VShape.Get { buffer: args[0].value, at: at_v }, ty, origin)
+    }
+    if row is blood.intrinsics.IntrinsicId.AtomicAddr {
+        let Option.Some(pending) = v_intrinsic_operands(env, mut s, row, args)? else { return v_dead(mut s, ty, origin) }
+        if args.len() == 1 && pending.len() == 1 { v_check_atomic_addr(mut s, args[0].value, pending[0])? }
+        return v_intrinsic_emit(mut s, row, pending, type_args, ty, origin)?
+    }
+    v_check_intrinsic_view(env, mut s, row, args, ty)?
+    v_intrinsic_args(env, mut s, row, args, type_args, ty, origin)?
+}
+
+/// Atomic operations need the indexed cell's address. Only lend a buffer rooted
+/// in a local (never an unresolved or non-local alias), and reject `view`
+/// dereferences on writing ops so lowering stays within `atom_target_holds`.
+priv fn v_indexed_cell(env: Env, s: State, row: blood.intrinsics.IntrinsicId, k: u32) -> bool {
+    let types = blood.intrinsics.row_at(row).types
+    if types.len() == 0 || !(types[0] is .Cell) { return false }
+    let .Some(get) = v_lent_get(s, k) else { return false }
+    let .Some(base) = s.vals.get_view(get.place.to_u64()) else { return false }
+    let .Place { local, path } = base.shape else { return false }
+    let origin = v_origin(s, k)
+    if origin.id >= env.d.exprs.len() || !(env.d.exprs[origin.id] is .Index) { return false }
+    let (root, alias_viewed) = match v_resolve_alias(s, local) {
+        .Direct => (local, false)
+        .Local { root } => (root, false)
+        .ThroughView { root } => (root, true)
+        .Unresolved => return false
+    }
+    let li = local.to_u64()
+    let ri = root.to_u64()
+    if li >= s.b.g.locals.rows.len() || ri >= s.b.g.locals.rows.len() { return false }
+    if row is .AtomicLoad { return true }
+    if alias_viewed { return false }
+    if v_view_elem(s, s.b.g.locals.rows[li].ty) is .Some { return false }
+    if v_view_elem(s, s.b.g.locals.rows[ri].ty) is .Some { return false }
+    for st in path {
+        let st_ty = match st {
+            .Field { ty, .. } | .VariantField { ty, .. }
+            | .Index { ty, .. } | .UnionField { ty, .. } => ty
+        }
+        if v_view_elem(s, st_ty) is .Some { return false }
+    }
+    true
+}
+
+priv fn v_intrinsic_operands(env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>) -> Option<Vec<VArg>> fails { blood.Unsupported } {
+    let first = v_first(s, args)
+    let read_place = v_reads_place(row)
+        || (args.len() > 0 && v_indexed_cell(env, s, row, args[0].value))
+    let passed: Vec<CArg> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let a = args[i]
+        let by = if row is blood.intrinsics.IntrinsicId.AtomicAddr && a.access is blood.Binder.Mut { blood.Binder.Mut } else { v_held_by(row, i) }
+        a.access = v_intrinsic_access(env, s, a.value, by, read_place)
+        passed.push(a)
+    }
+    let forming = if read_place { VForming.Read } else { VForming.Hold }
+    v_operands(env, mut s, passed, forming, first)?
+}
+
+priv fn v_intrinsic_emit(mut s: State, row: blood.intrinsics.IntrinsicId, pending: Vec<VArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let operands = v_pass(mut s, pending)
+    v_at(mut s, origin.id.to_u32())
+    let dst = s.b.intrinsic(ty, row, operands, type_args.clone())?
+    if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; return v_dead(mut s, ty, origin) }
+    v_temp(mut s, dst, ty, origin)
+}
+
+/// The only way to mint a diagnostic record address: a checked sink argument or `@caller`.
+priv fn v_site_here(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let n = v_intrinsic_emit(mut s, .SiteHere, [], [], ty, origin)?
+    s.vals[n.to_u64()].info = .DiagnosticSite
+    n
+}
+
+@derive(Copy)
+priv enum IntrinsicView {
+    Keep
+    Peel { depth: u64, dst: blood.TyId }
+    Reject { want: blood.TyId, got: blood.TyId }
+}
+
+/// Closed `view` type of live operand `k`, or `.None` when `k` is dead, open, or not a `view`.
+priv fn v_closed_view_ty(mut s: State, k: u32) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if k.to_u64() >= s.vals.len() || v_is_dead(s, k) { return .None }
+    let got = node_ty(mut s, k)?
+    if ty_open(mut s, got) { return .None }
+    let gi = blood.Ordinal.index(got)
+    if gi >= s.b.g.types.nodes.len() || !(s.b.g.types.nodes[gi] is .View) { return .None }
+    .Some(got)
+}
+
+/// Action for a closed `view` operand `got` in a `Binder.View` intrinsic slot.
+/// Peels plain values, slice descriptors (not `view str`), and `SimdSplat`/`RegionSliceNew`
+/// elements whenever `view_unview_allowed` holds (which includes `str` and `[T]`). Rejects
+/// `RtStrParts` on `view str` (never copies into a temp), `Want.Cell` atomic receivers on any
+/// `view`, and `RegionSliceNew` on elements that cannot be unviewed; leaves other text, buffer,
+/// borrow, and `Lend` slots untouched.
+priv fn v_intrinsic_view_plan(
+    env: Env,
+    mut s: State,
+    row: blood.intrinsics.IntrinsicId,
+    want: blood.intrinsics.Want,
+    got: blood.TyId,
+    at: blood.Site,
+    ret_ty: blood.TyId,
+) -> IntrinsicView fails { blood.Unsupported } {
+    let target: Option<(u64, blood.TyId)> = match want {
+        .Unit | .Bool | .Index | .Word | .IWord | .Float | .Num | .Int | .Uint
+        | .Lanes | .Scalar | .Sized | .Array | .Simd | .SimdMask | .SimdAny | .MaskBits
+        | .Parts | .Atom | .AtomFlag | .Order | .TargetOsEnum | .Nanos => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            if depth == 0 { .None } else { .Some((depth, inner)) }
+        }
+        .ByteText | .ByteSlice | .SliceText | .Slice | .PlainSlice | .PlacedSlice => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            let ii = blood.Ordinal.index(inner)
+            if depth != 0 && ii < s.b.g.types.nodes.len() && s.b.g.types.nodes[ii] is .Slice {
+                .Some((depth, inner))
+            } else { .None }
+        }
+        .Text => {
+            if !(row is .RtStrParts) { return .Keep }
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            let ii = blood.Ordinal.index(inner)
+            if depth != 0 && ii < s.b.g.types.nodes.len() && s.b.g.types.nodes[ii] is .Str {
+                return .Reject { want: inner, got }
+            }
+            return .Keep
+        }
+        .Elem => {
+            let out = if ty_open(mut s, ret_ty) { elab_try_zonk(mut s, ret_ty)? ?? return .Keep } else { ret_ty }
+            let oi = blood.Ordinal.index(out)
+            if oi >= s.b.g.types.nodes.len() { return .Keep }
+            let elem: blood.TyId = match (row, s.b.g.types.nodes[oi]) {
+                (.SimdSplat, .Simd { lane, .. }) => lane
+                (.RegionSliceNew, .Slice { elem }) => elem
+                _ => return .Keep
+            }
+            match emit_peel_views_to(s.b.g.types, env.sigs, got, elem) {
+                .Some(depth) => .Some((depth, elem))
+                .None => .None
+            }
+        }
+        .Cell => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            if depth != 0 { return .Reject { want: inner, got } }
+            return .Keep
+        }
+        .Bytes | .ByteBuf | .Buf | .SlicePair | .Lent
+        | .Wrapper | .WrapperOrText | .Inner | .Placed | .CellValue
+        | .Coordinator | .ResultUnitT => .None
+    }
+    let .Some((depth, dst)) = target else { return .Keep }
+    if !view_unview_allowed(env, mut s, dst, at)? {
+        return if row is .RegionSliceNew && want is .Elem { .Reject { want: dst, got } } else { .Keep }
+    }
+    .Peel { depth, dst }
+}
+
+/// Rejects `view` operands that `RegionSliceNew`, `RtStrParts`, or `Want.Cell` atomic intrinsics
+/// cannot peel or lower directly.
+priv fn v_check_intrinsic_view(
+    env: Env,
+    mut s: State,
+    row: blood.intrinsics.IntrinsicId,
+    args: Vec<CArg>,
+    ret_ty: blood.TyId,
+) fails { blood.Rejected, blood.Unsupported } {
+    let idx: u64 = if row is .RegionSliceNew { 1 } else { 0 }
+    if idx >= args.len() { return }
+    for j in 0..idx {
+        if args[j].value.to_u64() < s.vals.len() && v_is_dead(s, args[j].value) { return }
+    }
+    let a = args[idx]
+    if !(a.access is .View) { return }
+    let .Some(got) = v_closed_view_ty(mut s, a.value)? else { return }
+    let (want, msg): (blood.intrinsics.Want, str) = match row {
+        .RegionSliceNew => (.Elem, "slice initializer takes the base type, not a `view` of a non-`Copy` type; pass `.to_owned()` or make the element type a `view`")
+        .RtStrParts => (.Text, "`rt_str_parts` requires an owned `str`, not a `view str`")
+        _ => {
+            // Read `row_at` only once `args[0]` is a closed `view` so non-view calls skip it while
+            // `Want.Cell` stays owned by `blood.intrinsics`.
+            let types = blood.intrinsics.row_at(row).types
+            if types.len() == 0 || !(types[0] is .Cell) { return }
+            (.Cell, "atomic cell operations take the cell place directly, not a `view`: pass the underlying place, or re-borrow through a helper taking the base type")
+        }
+    }
+    let at = site(v_origin(s, a.value))
+    if v_intrinsic_view_plan(env, mut s, row, want, got, at, ret_ty)? is .Reject { want: expected, got: found } {
+        fail reject(at, .TypeMismatch, [
+            .Word { text: msg },
+            .Ty { ty: blood.detach_ty(s.b.g.types, expected) },
+            .Ty { ty: blood.detach_ty(s.b.g.types, found) },
+        ])
+    }
+}
+
+priv fn v_intrinsic_args(env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let info: Option<blood.intrinsics.Row> = .None
+    let n = args.len()
+    let peeled_args: Vec<CArg> = []
+    let post: Vec<(u64, u64, blood.TyId, u32)> = []
+    for i in 0..n {
+        let a = args[i]
+        if a.value.to_u64() < s.vals.len() && v_is_dead(s, a.value) { break }
+        if !(a.access is .View) { continue }
+        let .Some(got) = v_closed_view_ty(mut s, a.value)? else { continue }
+        if !(v_held_by(row, i) is .Move) { continue }
+        if info is .None { info = .Some(blood.intrinsics.row_at(row)) }
+        let want: blood.intrinsics.Want = match info {
+            .Some(meta) => {
+                let si = blood.intrinsics.operand_at(meta, n, i)
+                if si >= meta.types.len() || si >= meta.args.len() { continue }
+                if !(blood.intrinsics.slot_binder(meta.args[si]) is .View) { continue }
+                meta.types[si]
+            }
+            .None => continue
+        }
+        let arg_origin = v_origin(s, a.value)
+        let .Peel { depth, dst } = v_intrinsic_view_plan(env, mut s, row, want, got, site(arg_origin), ty)? else { continue }
+        match a.gap {
+            .Some((entry, cont)) => {
+                // Materialize and deref inside the operand's own gap so later operands cannot
+                // overwrite or observe the view before it is read, and so zero-path retags keep
+                // every `Step.Deref`.
+                let saved = s.b.at
+                let span = s.b.span
+                s.b.at = .Some(entry)
+                let next_v = peel_index_view_layers(env, mut s, a.value, depth, dst, arg_origin)?
+                let next_gap: Option<(blood.cfg.BlockId, blood.cfg.BlockId)> = match s.b.at {
+                    .Some(cur) => .Some((cur, cont))
+                    .None => .None
+                }
+                s.b.at = saved
+                s.b.span = span
+                if peeled_args.is_empty() { peeled_args = args.clone() }
+                peeled_args[i] = CArg { value: next_v, gap: next_gap, ..a }
+                if v_is_dead(s, next_v) { break }
+            }
+            .None => {
+                elab_settle_place_ty(mut s, a.value)?
+                post.push((i, depth, dst, arg_origin.id.to_u32()))
+            }
+        }
+    }
+    let Option.Some(pending) = (if peeled_args.is_empty() {
+        v_intrinsic_operands(env, mut s, row, args)?
+    } else {
+        v_intrinsic_operands(env, mut s, row, peeled_args)?
+    }) else { return v_dead(mut s, ty, origin) }
+    if !post.is_empty() && !s.b.is_dead() {
+        let span = s.b.span
+        for (i, depth, dst, oid) in post {
+            if pending[i] is VArg.Temp { temp } {
+                v_at(mut s, oid)
+                let cur = emit_peel_view_temp(mut s.b, temp, depth, dst)?
+                pending[i] = VArg.Temp { temp: cur }
+            }
+        }
+        s.b.span = span
+    }
+    v_intrinsic_emit(mut s, row, pending, type_args, ty, origin)?
+}
+
+/// An intrinsic the checker writes itself over values with no code between them and here.
+pub fn v_intrinsic_now(env: Env, mut s: State, n: u32, row: blood.intrinsics.IntrinsicId, args: Vec<u32>, type_args: Vec<blood.TyId>) -> Option<blood.cfg.TempId> fails { blood.Unsupported } {
+    let cargs = [v_carg(s, a, blood.Binder.View) for a in args]
+    let out = v_intrinsic_args(env, mut s, row, cargs, type_args, v_ty(s, n), v_origin(s, n))?
+    match s.vals[out.to_u64()].shape { VShape.Temp { temp } => Option.Some(temp), _ => Option.None }
+}
+
+/// An intrinsic by name over values the checker made with no code between them and here.
+pub fn v_intrinsic_vals(env: Env, mut s: State, op: str, args: Vec<u32>, type_args: Vec<blood.TyId>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let cargs = [v_carg(s, a, blood.Binder.View) for a in args]
+    v_intrinsic(env, mut s, op, cargs, type_args, ty, origin)?
+}
+
+// ---------- locals and binds ----------
+
+/// Local `local` starts as value `n` (a let, a loop state, a recur): its temp, coerced to the
+/// local's type, filled in. False when the value never arrives.
+pub fn v_bind(env: Env, mut s: State, local: u32, n: u32) -> bool fails { blood.Unsupported } {
+    // A local that names a place (`for x in mut xs` binds `xs[i]`) has nothing to fill: its uses
+    // are the element's own, so binding it copies nothing.
+    if s.b.names_place(blood.Ordinal.of(local.to_u64())) { return true }
+    let want = s.b.g.locals.rows[local.to_u64()].ty
+    let role = s.b.g.locals.rows[local.to_u64()].role
+    let source = if role is .PatternRoot { exit: .Whole } {
+        pat_root_source(env, mut s, n)
+    } else { n }
+    let .Some(temp) = v_value_as(env, mut s, source, want)? else { return false }
+    let dst = v_local_place(mut s, local)?
+    v_at_val(mut s, n)
+    let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: temp })?
+    true
+}
+
+/// Bind `local` to a borrowed in-place read (`Use.View`) of `n` without taking ownership.
+pub fn v_bind_view(env: Env, mut s: State, local: u32, n: u32) -> bool fails { blood.Unsupported } {
+    if n.to_u64() >= s.vals.len() { fail v_bad(s, n) }
+    if s.b.names_place(blood.Ordinal.of(local.to_u64())) { return true }
+    let want = s.b.g.locals.rows[local.to_u64()].ty
+    let raw: Option<blood.cfg.TempId> = match v_shape_tag(s, n) {
+        VShapeTag.Place => v_read(env, mut s, n, n, blood.cfg.Use.View)?
+        VShapeTag.Project => if v_is_lend(env, s, n) { v_value(env, mut s, n)? } else { v_read(env, mut s, n, n, blood.cfg.Use.View)? }
+        VShapeTag.Use { place, access: blood.Binder.View, copy: false } => v_read(env, mut s, n, place, blood.cfg.Use.View)?
+        _ => v_value(env, mut s, n)?
+    }
+    if raw is Option.Some(t0) { s.vals[n.to_u64()].shape = VShape.Temp { temp: t0 } } else { s.vals[n.to_u64()].shape = VShape.Dead }
+    let Option.Some(t0) = raw else { return false }
+    v_at_val(mut s, n)
+    let temp = v_coerce_temp(env, mut s, t0, want)?
+    let dst = v_local_place(mut s, local)?
+    v_at_val(mut s, n)
+    let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: temp })?
+    true
+}
+
+/// A read of local `local` along `path` as a value of type `ty` (Core's Place + Use(View)).
+pub fn v_local_use(mut s: State, local: u32, move path: Vec<VStep>, ty: blood.TyId, origin: std.meta.Expr) -> u32 {
+    let p = v_new(mut s, VShape.Place { local, path }, ty, origin)
+    v_new(mut s, VShape.Use { place: p, access: blood.Binder.View, copy: false }, ty, origin)
+}
+// ---------- bodies (closures, block literals, concurrent arms) ----------
+
+/// Closes operand gaps in order. Form buffer element lends and reads a later operand may
+/// invalidate in their own gaps. Other places stay lazy until they are consumed.
+pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsupported } {
+    v_settle_args_skip(env, mut s, args, [])?
+}
+
+/// Like `v_settle_args`, excluding contiguous out-of-order deferred-field fill spans (sorted by
+/// ascending `pos`) with `sp.pos <= i` when settling operand `i`.
+priv fn v_settle_args_skip(env: Env, mut s: State, args: Vec<CArg>, skips: [CMarkSpan]) fails { blood.Unsupported } {
+    let si = 0u64
+    for i in 0..args.len() {
+        while si < skips.len() && skips[si].pos <= i { si += 1 }
+        let Option.Some((entry, cont)) = args[i].gap else { continue }
+        // A gap already closed (an earlier settle of the same operands) stays as it is.
+        if !(s.b.blocks[blood.Ordinal.index(entry)].term is blood.cfg.Term.Open) { continue }
+        let saved = s.b.at
+        let span = s.b.span
+        s.b.at = Option.Some(entry)
+        let since = if i + 1 < args.len() { CMark { block: args[i + 1].block, op: args[i + 1].mark } } else { v_mark(s) }
+        // A buffer element lend can trap on bounds even if the next operand writes nothing.
+        // Form it here so a later call or early exit cannot run ahead of that check.
+        let value = args[i].value
+        let indexed_lend = i + 1 < args.len() && v_is_lend(env, s, value) && !v_local_root(s, value)
+        let hit = if indexed_lend {
+            true
+        } else if si == 0 {
+            v_lazy_hit(s, value, since)
+        } else {
+            let skip_from = skips[0].from
+            let skip_to = skips[si - 1].to
+            for root in v_lazy_roots(s, value) {
+                if v_code_mutates_skip(s, since, skip_from, skip_to, root) { break true }
+            } else { false }
+        }
+        if hit { let _ = v_value(env, mut s, value)? }
+        if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
+        s.b.at = saved
+        s.b.span = span
+    }
+}
+
+/// Operand `n`, checked from mark `m`, with a gap after it when it is a place a later operand's
+/// code may write (v_settle_args closes it).
+pub fn v_operand(mut s: State, m: CMark, n: u32) -> CArg fails { blood.Unsupported } {
+    let a = v_carg_at(m, n, blood.Binder.View)
+    v_arg_gap(mut s, mut a, false)?
+    a
+}
+
+/// A read of local `id` along `path` (Place, then a view Use of it), typed `t`, closed or open.
+pub fn v_local_read(mut s: State, id: u32, path: Vec<VStep>, t: blood.TyId, e: std.meta.Expr) -> u32 {
+    let p = v_new(mut s, VShape.Place { local: id, path: path.clone() }, t, e)
+    let p = v_typed(mut s, p, t)
+    let u = v_new(mut s, VShape.Use { place: p, access: blood.Binder.View, copy: false }, t, e)
+    v_typed(mut s, u, t)
+}
+
+/// A gap whose value has closed type `ty` (a comparison deferred on its operands' type).
+pub fn v_gap_known(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> (u32, PendingGap) fails { blood.Unsupported } {
+    v_at(mut s, origin.id.to_u32())
+    let gap = s.b.pending_gap(ty)?
+    (v_temp(mut s, gap.dst_temp, ty, origin), gap)
+}
+
+/// An `if` being written: its value's join and the block its else side starts in.
+@derive(Copy)
+pub struct VIf { join: JoinId, no: blood.cfg.BlockId, ty: blood.TyId }
+
+/// Branches on value `cond` into a join of type `ty`; the then side is current. None when the
+/// condition never arrives (the code after is dead).
+pub fn v_if_start(env: Env, mut s: State, cond: u32, ty: blood.TyId, origin: std.meta.Expr) -> Option<VIf> fails { blood.Unsupported } {
+    let Option.Some(c) = v_value(env, mut s, cond)? else { return Option.None }
+    let yes = s.b.new_block()
+    let no = s.b.new_block()
+    v_at(mut s, origin.id.to_u32())
+    s.b.end(blood.cfg.Term.Branch { cond: c, yes, no })?
+    s.b.enter(yes)?
+    Option.Some(VIf { join: s.b.new_join(ty), no, ty })
+}
+
+/// Value `n` leaves a branch into `join`, coerced to its type; the builder is then dead.
+pub fn v_feed(env: Env, mut s: State, join: JoinId, n: u32, ty: blood.TyId) fails { blood.Unsupported } {
+    v_feed_scoped(env, mut s, join, n, ty, [])?
+}
+
+/// Pattern bindings die after the last read of the arm's value, before the join edge.
+pub fn v_feed_scoped(env: Env, mut s: State, join: JoinId, n: u32, ty: blood.TyId, locals: Vec<blood.LocalId>) fails { blood.Unsupported } {
+    if s.b.is_dead() { return }
+    let Option.Some(temp) = v_value_as(env, mut s, n, ty)? else { return }
+    if locals.len() != 0 { s.b.scope_end(locals.clone())? }
+    s.b.feed_join(env.sigs, join, ExprVal.Temp { temp })?
+}
+
+/// The then side ends with value `n`; the else side is current.
+pub fn v_if_else(env: Env, mut s: State, f: VIf, n: u32) fails { blood.Unsupported } {
+    v_feed(env, mut s, f.join, n, f.ty)?
+    s.b.at = Option.None
+    s.b.enter(f.no)?
+}
+
+/// The else side ends with value `n`: the `if`'s value, Dead when neither side arrives.
+pub fn v_if_end(env: Env, mut s: State, f: VIf, n: u32, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_feed(env, mut s, f.join, n, f.ty)?
+    s.b.at = Option.None
+    v_join_val(mut s, f.join, f.ty, origin)?
+}
+
+/// A sealed join's value, the builder at its block.
+pub fn v_join_val(mut s: State, join: JoinId, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    match s.b.seal_join(join)? {
+        ExprVal.Temp { temp } => v_temp(mut s, temp, ty, origin)
+        _ => v_dead(mut s, ty, origin)
+    }
+}
+
+/// A literal `bits` fed into `join` from the current branch.
+pub fn v_feed_lit(env: Env, mut s: State, join: JoinId, bits: u64, ty: blood.TyId, origin: std.meta.Expr) fails { blood.Unsupported } {
+    if s.b.is_dead() { return }
+    let n = v_lit(mut s, bits, ty, origin)?
+    v_feed(env, mut s, join, n, ty)?
+}
+/// A constructor over operands checked in order (each opened by v_operand): their gaps settled,
+/// then each read as a field takes it, in written order, the parts passed in layout order.
+pub fn v_make_args(env: Env, mut s: State, shape: blood.cfg.Shape, args: Vec<CArg>, order: Vec<u32>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_settle_args(env, mut s, args)?
+    v_make_vals(env, mut s, shape, [a.value for a in args], order, ty, origin)?
+}
+
+/// A constructor over values no later code can change (defaults, constants): each read in order.
+pub fn v_make_vals(env: Env, mut s: State, shape: blood.cfg.Shape, vals: Vec<u32>, order: Vec<u32>, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    if s.b.is_dead() { return v_dead(mut s, ty, origin) }
+    let temps: Vec<blood.cfg.TempId> = Vec.with_capacity(vals.len())
+    for k in vals {
+        let Option.Some(value) = v_field_value(env, mut s, k)? else { s.b.at = Option.None; return v_dead(mut s, ty, origin) }
+        temps.push(value)
+    }
+    v_make(mut s, shape, temps, order, ty, origin)?
+}
+
+/// A value of shape `shape` typed as `from` is, closed or open.
+pub fn v_like(mut s: State, shape: VShape, from: u32, origin: std.meta.Expr) -> u32 {
+    let ty = s.vals[from.to_u64()].ty
+    let n = v_new(mut s, shape.clone(), ty, origin)
+    v_typed(mut s, n, ty)
+}
+

@@ -1,0 +1,386 @@
+/// Offline zero-allocation quantum bounce + ITU-R BS.1770-4 `-16.5 LUFS` true-peak mastering:
+/// - `Score.bounce_raw`: raw un-faded, un-mastered Studio render (with pre-master `room_air` if enabled)
+/// - `Score.bounce_stems`: separated labeled stereo `StemBuffer`s summing to `bounce_raw` within `<= -120 dB` RMS
+/// - `Score.bounce`: one-shot bounce with pre-master `room_air`, de-click start/end fades, and `master_buffer_lufs`
+/// - `LoopSpec`, `Score.bounce_loop`, `Buffer.seam_delta`: seamless cyclic
+///   loop bounce rendering `preroll + loop + tail`, folding the tail additively onto the loop head with
+///   zero destructive edge fades, and mastering cyclically via `master_loop`.
+namespace audio
+
+/// Largest per-channel amplitude jump across the cyclic loop wrap (`last frame -> frame 0`).
+pub fn Buffer.seam_delta(buf: Buffer) -> f32 {
+    let n = buf.frames()
+    if n < 2 { return 0.0 }
+    let last = (n - 1) * 2
+    let dl = (buf.samples[0] - buf.samples[last]).abs()
+    let dr = (buf.samples[1] - buf.samples[last + 1]).abs()
+    if dl != dl || dl > dr { dl } else { dr }
+}
+
+/// Seamless cyclic loop bounce specification for `Score.bounce_loop`.
+@derive(Eq, Show, Copy)
+pub struct LoopSpec {
+    /// Omit to use the full score; an explicit zero duration renders an empty loop.
+    loop_ns: Option<u64> = .None
+    /// Extra ring-out tail duration rendered past the loop end and wrapped additively onto the head.
+    tail_ns: u64 = 0
+    /// Optional lead-in rendered before the loop body (`[0 .. preroll_ns)` discarded after warming `Studio`;
+    /// pair a silent automation lead-in with `tail_ns > 0`, or a full cyclic warm-up pass with `tail_ns = 0`).
+    preroll_ns: u64 = 0
+    /// Smooth C1 fade over the very end of the rendered tail so cutting a long cavern never steps.
+    tail_fade_ns: u64 = 200_000_000
+    /// Cyclic wrap context (`ms`) fed on each side into `master_loop` so limiter lookahead/release are warm.
+    preroll_ms: f32 = 500.0
+}
+
+/// Builds a bar-aligned `LoopSpec` for `loop_bars` of cyclic groove plus `tail_bars` of folded ring-out.
+pub fn LoopSpec.bars(grid: BeatGrid, loop_bars: u32, tail_bars: u32) -> LoopSpec {
+    LoopSpec {
+        loop_ns: .Some(grid.bars_ns(loop_bars))
+        tail_ns: grid.bars_ns(tail_bars)
+    }
+}
+
+priv fn normalize_mono_hz(hz: f32) -> f32 {
+    clamp_f32(hz, 40.0, 250.0)
+}
+
+/// Compiles `sc` into a pre-allocated, event-sorted `Studio` ready for zero-allocation `render_block` calls.
+pub fn Score.compile_studio(sc: Score) -> Studio {
+    let st = Studio.new(sc.pump_db, sc.groove.grid.bpm)
+    if sc.space is .Some(space) {
+        st.set_space(space[0], space[1], space[2], space[3])
+    }
+    if sc.grit is .Some(grit) {
+        st.set_grit(grit.bits, grit.downsample, grit.drive, grit.chorus_mix)
+        st.grit_fx.set_chorus(grit.chorus_rate_hz, grit.chorus_depth_ms, grit.chorus_mix)
+    }
+    st.set_mono_below(normalize_mono_hz(sc.mono_hz))
+    let evs = sc.events.clone()
+    st.set_events(move evs)
+    st
+}
+
+priv fn apply_edge_guard_fade(mut samples: Vec<f32>, fade_in_frames: u64, fade_out_frames: u64) {
+    let frames = samples.len() / 2
+    if frames == 0 { return }
+    let fi_n = if fade_in_frames < frames { fade_in_frames } else { frames }
+    for i in 0..fi_n {
+        let u = i.to_f32() / fi_n.to_f32()
+        let g = u * u * (3.0 - 2.0 * u)
+        samples[i * 2] = samples[i * 2] * g
+        samples[i * 2 + 1] = samples[i * 2 + 1] * g
+    }
+    let fo_n = if fade_out_frames < frames { fade_out_frames } else { frames }
+    for i in 0..fo_n {
+        let idx = frames - 1 - i
+        let u = i.to_f32() / fo_n.to_f32()
+        let g = u * u * (3.0 - 2.0 * u)
+        samples[idx * 2] = samples[idx * 2] * g
+        samples[idx * 2 + 1] = samples[idx * 2 + 1] * g
+    }
+}
+
+/// Breath-out fade from `start_frame` to the end: `(1 - smoothstep(u))^1.5`, so the cavern exhales
+/// slowly at first and lands in true digital silence on the final frame.
+priv fn apply_tail_breath(mut samples: Vec<f32>, start_frame: u64) {
+    let frames = samples.len() / 2
+    if start_frame >= frames { return }
+    let n = frames - start_frame
+    for i in 0..n {
+        let u = (i + 1).to_f32() / n.to_f32()
+        let s = 1.0 - u * u * (3.0 - 2.0 * u)
+        let g = s * std.f32.sqrt(s)
+        let idx = (start_frame + i) * 2
+        samples[idx] = samples[idx] * g
+        samples[idx + 1] = samples[idx + 1] * g
+    }
+}
+
+/// Renders `total_frames` from `sc` in fixed `1024`-frame (`16 x Q=64`) zero-allocation blocks with no edge fades.
+priv fn render_studio_frames(sc: Score, kit: KitBank, total_frames: u64) -> Buffer {
+    if total_frames == 0 {
+        return Buffer.silent(SR, 0)
+    }
+    let st = sc.compile_studio()
+    let raw = Buffer.silent(SR, total_frames)
+    let chunk_buf: [f32; 2048] = [0.0; 2048]
+    let clips_v = kit.clips.view_of()
+    let onsets_v = kit.onsets.view_of()
+
+    let pos: u64 = 0
+    while pos < total_frames {
+        let rem = total_frames - pos
+        let take = if rem > 1024 { 1024 } else { rem }
+        st.render_block(clips_v, onsets_v, pos, take, mut chunk_buf)
+        for i in 0..(take * 2) {
+            raw.samples[pos * 2 + i] = chunk_buf[i]
+        }
+        pos += take
+    }
+    raw
+}
+
+/// Mixes optional studio `room_air` bed PRE-master so the true-peak brickwall limiter strictly bounds the sum.
+/// When `cyclic` is true, crossfades the wrap of `air` over the head so arbitrary-length room beds loop click-free.
+priv fn mix_room_air_pre_master(sc: Score, kit: KitBank, mut samples: Vec<f32>, cyclic: bool) {
+    let .Some(bed) = sc.room_air_bed else { return }
+    let (slot, gain_db) = bed
+    if slot >= kit.clips.len() || !(gain_db > -90.0) { return }
+    let air = kit.clips[slot].samples.view_of()
+    let air_frames = air.len / 2
+    let total_frames = samples.len() / 2
+    if air_frames == 0 || total_frames == 0 { return }
+    let air_g = db_to_lin(gain_db)
+    if !std.f32.is_finite(air_g) { return }
+
+    if cyclic {
+        let xf = if total_frames > 4800 { 2400 } else { total_frames / 4 }
+        for fi in 0..total_frames {
+            let al: f32 = 0.0
+            let ar: f32 = 0.0
+            if xf > 0 && fi < xf {
+                let u = fi.to_f32() / xf.to_f32()
+                let g = u * u * (3.0 - 2.0 * u)
+                let cont = ((total_frames + fi) % air_frames) * 2
+                let head = (fi % air_frames) * 2
+                al = air[cont] * (1.0 - g) + air[head] * g
+                ar = air[cont + 1] * (1.0 - g) + air[head + 1] * g
+            } else {
+                let ai = (fi % air_frames) * 2
+                al = air[ai]
+                ar = air[ai + 1]
+            }
+            samples[fi * 2] = samples[fi * 2] + al * air_g
+            samples[fi * 2 + 1] = samples[fi * 2 + 1] + ar * air_g
+        }
+    } else {
+        for fi in 0..total_frames {
+            let ai = (fi % air_frames) * 2
+            let fade_in = if fi < 480 { fi.to_f32() * (1.0 / 480.0) } else { 1.0 }
+            let fade_out = if total_frames - fi < 4560 { (total_frames - fi).to_f32() * (1.0 / 4560.0) } else { 1.0 }
+            let edge = if fade_in < fade_out { fade_in } else { fade_out }
+            samples[fi * 2] = samples[fi * 2] + air[ai] * air_g * edge
+            samples[fi * 2 + 1] = samples[fi * 2 + 1] + air[ai + 1] * air_g * edge
+        }
+    }
+}
+
+/// Bounces `sc` raw (no edge fades, no mastering) in `1024`-frame chunks, mixing any `room_air` seamlessly.
+pub fn Score.bounce_raw(sc: Score, kit: KitBank) -> Buffer {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    if total_frames == 0 {
+        return Buffer.silent(SR, 0)
+    }
+    let raw = render_studio_frames(sc, kit, total_frames)
+    mix_room_air_pre_master(sc, kit, mut raw.samples, true)
+    raw
+}
+
+/// Bounces `sc` offline as a non-looping one-shot cue: mixes `room_air` pre-master, applies smooth start/end
+/// edge-guard fades (`144` / `4560` frames) plus optional `tail_fade_ns`, and masters to `target_lufs` / `ceiling_dbtp`.
+pub fn Score.bounce(sc: Score, kit: KitBank) -> Buffer {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    if total_frames == 0 {
+        return Buffer.silent(SR, 0)
+    }
+    let raw = render_studio_frames(sc, kit, total_frames)
+    mix_room_air_pre_master(sc, kit, mut raw.samples, false)
+
+    // De-click start (3 ms = 144 frames) and musical end tail guard (95 ms = 4560 frames) on one-shots only.
+    let end_fade = if total_frames > 12000 { 4560 } else { 240 }
+    apply_edge_guard_fade(mut raw.samples, 144, end_fade)
+    if sc.tail_fade_ns is .Some(start_ns) {
+        apply_tail_breath(mut raw.samples, ns_to_frame(start_ns, SR))
+    }
+
+    master_buffer_lufs(raw, sc.target_lufs, sc.ceiling_dbtp)
+}
+
+/// Bounces `sc` as a seamless cyclic loop: renders `preroll_ns + loop_ns + tail_ns` with zero edge-fade
+/// destruction, wraps the ring-out tail additively onto the loop head, mixes any `room_air` pre-master,
+/// and masters cyclically via `master_loop` across `[tail_preroll | loop | head_postroll]`.
+/// Only the folded ring-out gets a fade. Applying the one-shot Score.tail_fade here
+/// would drop the body to silence just before it wraps to the head.
+pub fn Score.bounce_loop(sc: Score, kit: KitBank, spec: LoopSpec) -> Buffer {
+    let loop_ns = spec.loop_ns ?? sc.dur_ns
+    let loop_frames = ns_to_frame(loop_ns, SR)
+    if loop_frames == 0 {
+        return Buffer.silent(SR, 0)
+    }
+    let pre_frames = ns_to_frame(spec.preroll_ns, SR)
+    let tail_frames = ns_to_frame(spec.tail_ns, SR)
+    let total_frames = pre_frames + loop_frames + tail_frames
+
+    let raw = render_studio_frames(sc, kit, total_frames)
+    let folded = Buffer.silent(SR, loop_frames)
+
+    for i in 0..loop_frames {
+        let src = (pre_frames + i) * 2
+        folded.samples[i * 2] = raw.samples[src]
+        folded.samples[i * 2 + 1] = raw.samples[src + 1]
+    }
+
+    let req_fade = ns_to_frame(spec.tail_fade_ns, SR)
+    let fade_frames = if req_fade < tail_frames { req_fade } else { tail_frames }
+    for ti in 0..tail_frames {
+        let left = tail_frames - ti
+        let g: f32 = if fade_frames > 0 && left <= fade_frames {
+            let u = (left - 1).to_f32() / fade_frames.to_f32()
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            1.0
+        }
+        let src = (pre_frames + loop_frames + ti) * 2
+        let dst = (ti % loop_frames) * 2
+        folded.samples[dst] = folded.samples[dst] + raw.samples[src] * g
+        folded.samples[dst + 1] = folded.samples[dst + 1] + raw.samples[src + 1] * g
+    }
+
+    mix_room_air_pre_master(sc, kit, mut folded.samples, true)
+    master_loop(folded, sc.target_lufs, sc.ceiling_dbtp, spec.preroll_ms)
+}
+
+/// One labeled stereo stem returned by [[Score.bounce_stems]].
+pub struct StemBuffer {
+    /// Bus or voice-group label (e.g. `"drums"`, `"sub"`, `"reese"`, `"fm"`, `"vocal"`,
+    /// `"pluck"`, `"chip"`, `"braam"`, `"swells"`, `"riser"`, `"delay"`, `"reverb"`,
+    /// `"bus_grit"`, or `"room_air"`).
+    name: str
+    /// Unmastered stereo PCM matching the score's sample rate and duration.
+    audio: Buffer
+}
+
+/// Bounces `sc` into separated labeled stereo stems in a single studio pass, passing each active
+/// stem through the score's shared mono-bass crossover and bus glue compressor gain curve so the
+/// sample-wise sum of all returned stems matches [[Score.bounce_raw]] within `<= -120 dB` RMS
+/// (including nonlinear `grit_fx` via the `"bus_grit"` stem and optional `"room_air"`). Silent
+/// stems are omitted.
+pub fn Score.bounce_stems(sc: Score, kit: KitBank) -> Vec<StemBuffer> {
+    let total_frames = ns_to_frame(sc.dur_ns, SR)
+    let result: Vec<StemBuffer> = []
+    if total_frames == 0 { return result }
+
+    let st = sc.compile_studio()
+    let mono_fc = normalize_mono_hz(sc.mono_hz)
+    let mid_lrs: Vec<Lr8Split> = Vec.with_capacity(STUDIO_STEM_COUNT)
+    let side_lrs: Vec<Lr8Split> = Vec.with_capacity(STUDIO_STEM_COUNT)
+    let bufs: Vec<Vec<f32>> = Vec.with_capacity(STUDIO_STEM_COUNT)
+    let active: [bool; 14] = [false; 14]
+    for _ in 0..STUDIO_STEM_COUNT {
+        mid_lrs.push(Lr8Split.new(mono_fc))
+        side_lrs.push(Lr8Split.new(mono_fc))
+        bufs.push([])
+    }
+
+    let blk: u64 = 256
+    let mix_chunk: Vec<f32> = Vec.filled(blk * 2, 0.0)
+    let stem_chunk: Vec<f32> = Vec.filled(blk * STUDIO_STEM_COUNT * 2, 0.0)
+    let gain_chunk: Vec<f32> = Vec.filled(blk * 4, 0.0)
+    let clips_v = kit.clips.view_of()
+    let onsets_v = kit.onsets.view_of()
+
+    let pos: u64 = 0
+    while pos < total_frames {
+        let rem = total_frames - pos
+        let take = if rem > blk { blk } else { rem }
+        st.render_block_stems(
+            clips_v, onsets_v, pos, take,
+            mut mix_chunk, mut stem_chunk, mut gain_chunk,
+        )
+        for si in 0..STUDIO_STEM_COUNT {
+            if !active[si] {
+                let any = false
+                for k in 0..take {
+                    let o = (k * STUDIO_STEM_COUNT + si) * 2
+                    if stem_chunk[o] != 0.0 || stem_chunk[o + 1] != 0.0 {
+                        any = true
+                        break
+                    }
+                }
+                if !any { continue }
+                active[si] = true
+                bufs[si] = Vec.filled(total_frames * 2, 0.0)
+            }
+            for k in 0..take {
+                let gf = pos + k
+                if (gf & 63) == 0 {
+                    mid_lrs[si].flush_denorm()
+                    side_lrs[si].flush_denorm()
+                }
+                let o = (k * STUDIO_STEM_COUNT + si) * 2
+                let sl = stem_chunk[o]
+                let sr_v = stem_chunk[o + 1]
+                let (m_lo, m_hi) = mid_lrs[si].step(0.5 * (sl + sr_v))
+                let (_, s_hi) = side_lrs[si].step(0.5 * (sl - sr_v))
+                let gb = k * 4
+                let boost = gain_chunk[gb]
+                let dry = gain_chunk[gb + 1]
+                let gr = gain_chunk[gb + 2]
+                let mix = gain_chunk[gb + 3]
+                let m = m_lo * boost + m_hi
+                let xl = m + s_hi
+                let xr = m - s_hi
+                let dst = gf * 2
+                bufs[si][dst] = xl * dry + (xl * gr) * mix
+                bufs[si][dst + 1] = xr * dry + (xr * gr) * mix
+            }
+        }
+        // Reconcile sub-1e-4 f32 rounding accumulated across the 7 cascaded SVFs in per-stem
+        // `Lr8Split` filters (~-116 dB at 120 Hz) into the loudest active stem at each sample so
+        // silent stems remain strictly zero and the stem sum matches `bounce_raw` to ~1 ULP.
+        for k in 0..take {
+            let gf = pos + k
+            let dst = gf * 2
+            let sum_l: f64 = 0.0
+            let sum_r: f64 = 0.0
+            let max_l: f32 = 0.0
+            let max_r: f32 = 0.0
+            let best_l: u64 = 0
+            let best_r: u64 = 0
+            for si in 0..STUDIO_STEM_COUNT {
+                if active[si] {
+                    let vl = bufs[si][dst]
+                    let vr = bufs[si][dst + 1]
+                    sum_l += vl.to_f64()
+                    sum_r += vr.to_f64()
+                    if vl.abs() > max_l { max_l = vl.abs(); best_l = si }
+                    if vr.abs() > max_r { max_r = vr.abs(); best_r = si }
+                }
+            }
+            let err_l = mix_chunk[k * 2].to_f64() - sum_l
+            let err_r = mix_chunk[k * 2 + 1].to_f64() - sum_r
+            if max_l > 0.0 && err_l.abs() < 1.0e-4 {
+                bufs[best_l][dst] = (bufs[best_l][dst].to_f64() + err_l).to_f32()
+            }
+            if max_r > 0.0 && err_r.abs() < 1.0e-4 {
+                bufs[best_r][dst + 1] = (bufs[best_r][dst + 1].to_f64() + err_r).to_f32()
+            }
+        }
+        pos += take
+    }
+
+    for si in 0..STUDIO_STEM_COUNT {
+        if active[si] {
+            let empty: Vec<f32> = []
+            let samples = std.mem.replace(mut bufs[si], move empty)
+            result.push(StemBuffer {
+                name: studio_stem_name(si)
+                audio: Buffer { sample_rate: SR, samples }
+            })
+        }
+    }
+
+    if sc.room_air_bed is .Some(_) {
+        let air = Buffer.silent(SR, total_frames)
+        mix_room_air_pre_master(sc, kit, mut air.samples, true)
+        let any_air = false
+        for i in 0..air.samples.len() {
+            if air.samples[i] != 0.0 { any_air = true; break }
+        }
+        if any_air {
+            result.push(StemBuffer { name: "room_air", audio: air })
+        }
+    }
+    result
+}

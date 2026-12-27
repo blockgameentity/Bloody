@@ -1,0 +1,369 @@
+/// Slot storage, plain-scalar, escape, and ownership-op predicates for loop-idiom detection.
+/// Classifies scalar-copy/read destination and source slots and checks copy disjointness.
+namespace compiler;
+
+priv fn idiom_slot_has_ptr(frame: ValueFrame, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= frame.slots.len() { return false }
+    match frame.slots[su] {
+        SlotStorage.Ptr { name } => name.len() > 0u64
+        _ => false
+    }
+}
+
+priv fn idiom_slot_has_slice_storage(frame: ValueFrame, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= frame.slots.len() { return false }
+    match frame.slots[su] {
+        SlotStorage.SsaSlice { .. } => true
+        SlotStorage.Ptr { name } => name.len() > 0u64
+        _ => false
+    }
+}
+
+priv fn idiom_mem_root(access: BirMem) -> u32 {
+    match access { BirMem.Root { at } | BirMem.Through { at, .. } => at.root }
+}
+
+priv fn idiom_clear_slot(mut kinds: buf<u8>, slot: u32) {
+    let su = slot.to_u64()
+    if su < kinds.len() { kinds.set(su, 0u8) }
+}
+
+/// Classifies each `bool`/`BirScalar` slot as `0` (not plain), `1` (plain `Local`/`Temp`), or `2`
+/// (plain `ParamValue`/`ParamSink` or `ExclusiveMut` `ParamInout`), requiring `SlotHome.Own`,
+/// non-empty `Ptr` storage, no guard flag, and only whole-place `LoadPlace`/`StorePlace` uses.
+priv fn idiom_plain_scalar_kinds(f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u64>, frame: ValueFrame, slot_homes: Vec<SlotHome>, abi: FnAbi, param_of: buf<u64>) -> buf<u8> {
+    let ns = f.slots.len()
+    let kinds = std.buf.filled<u8>(ns, 0u8)
+    for i: u64 in 0u64..ns {
+        let s = f.slots[i]
+        if s.guarded || !(s.ownership is BirSlotOwn.Ordinary) || !(slot_homes[i] is SlotHome.Own) { continue }
+        if !idiom_slot_has_ptr(frame, s.id) || idiom_copy_elem_layout(m, s.ty) is .None { continue }
+        if s.kind is BirSlotKind.Local | BirSlotKind.Temp {
+            kinds.set(i, 1u8)
+        } else if s.kind is BirSlotKind.ParamValue | BirSlotKind.ParamSink {
+            kinds.set(i, 2u8)
+        } else if s.kind is BirSlotKind.ParamInout {
+            let pi = param_of.get(i)
+            if pi < abi.params.len() && abi.params[pi] is ParamAbi.RefPtr { access: RefAccess.ExclusiveMut, .. } {
+                kinds.set(i, 2u8)
+            }
+        }
+    }
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    for b: u64 in 0u64..f.blocks.len() {
+        let base = start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            let op = ops[base + j]
+            let is_whole = match op {
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => place.projections.len() == 0u64
+                _ => false
+            }
+            if !is_whole {
+                sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+                home_push_operands(op, mut sc_defs, mut sc_reads, mut sc_slots)
+                for s in sc_slots { idiom_clear_slot(mut kinds, s) }
+            }
+            if f.blocks[b].insts[j].ownership is Option.Some(own) {
+                sc_slots.clear()
+                push_non_plain_ownership_slots(own, mut sc_slots)
+                for s in sc_slots { idiom_clear_slot(mut kinds, s) }
+            }
+        }
+    }
+    kinds
+}
+
+priv fn idiom_slot_param_index(f: BirFunction) -> buf<u64> {
+    let map = std.buf.filled<u64>(f.slots.len(), IDIOM_NO_PARAM)
+    for p: u64 in 0u64..f.params.len() {
+        let su = f.params[p].slot.to_u64()
+        if su < f.slots.len() { map.set(su, p) }
+    }
+    map
+}
+
+priv fn idiom_slot_never_written_whole(ops: Vec<BirOp>, slot: u32) -> bool {
+    let writes: Vec<u32> = Vec.new()
+    for op in ops {
+        writes.truncate(0u64)
+        op_push_writes(op, mut writes)
+        if writes.contains(slot) { return false }
+    }
+    true
+}
+
+priv fn idiom_slot_never_escapes(f: BirFunction, ops: Vec<BirOp>, slot: u32) -> bool {
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    for op in ops {
+        let safe_op = match op {
+            BirOp.LoadPlace { .. } | BirOp.StorePlace { .. } | BirOp.BufSet { .. } | BirOp.BufGet { .. }
+            | BirOp.BufLen { .. } | BirOp.BufNew { .. } | BirOp.BufFilled { .. } | BirOp.CheckBounds { .. }
+            | BirOp.SliceLen { .. } | BirOp.DropSlot { .. } => true
+            _ => false
+        }
+        if !safe_op {
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            home_push_operands(op, mut sc_defs, mut sc_reads, mut sc_slots)
+            if sc_slots.contains(slot) { return false }
+        }
+    }
+    for b: u64 in 0u64..f.blocks.len() {
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[j].ownership is Option.Some(own) {
+                let bad = match own {
+                    OwnershipOp.Lend { access, .. } | OwnershipOp.BeginEdit { access, .. }
+                    | OwnershipOp.CommitEdit { access, .. } => idiom_mem_root(access) == slot
+                    _ => false
+                }
+                if bad { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn idiom_places_same(a: BirPlace, b: BirPlace) -> bool {
+    if a.root != b.root || a.projections.len() != b.projections.len() { return false }
+    for i: u64 in 0u64..a.projections.len() {
+        let ok = match (a.projections[i], b.projections[i]) {
+            (BirProj.Index { index: ia, elem_ty: ta, .. }, BirProj.Index { index: ib, elem_ty: tb, .. }) => ia == ib && ta == tb
+            (BirProj.Deref { elem_ty: ta, mutable: ma }, BirProj.Deref { elem_ty: tb, mutable: mb }) => ta == tb && ma == mb
+            (.Field { field_idx: fa, field_ty: ta }, .Field { field_idx: fb, field_ty: tb }) => fa == fb && ta == tb
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn idiom_load_own_ok(inst: BirInst, dst: u32, place: BirPlace) -> bool {
+    match inst.ownership {
+        Option.None => true
+        Option.Some(OwnershipOp.Copy { dst: od, access }) | Option.Some(OwnershipOp.Read { dst: od, access, .. }) =>
+            od == dst && (match access { BirMem.Root { at } => idiom_places_same(at, place), _ => false })
+        _ => false
+    }
+}
+
+priv fn idiom_store_own_ok(inst: BirInst, place: BirPlace, src: u32) -> bool {
+    match inst.ownership {
+        Option.None => true
+        Option.Some(OwnershipOp.Fill { access, src: os }) | Option.Some(OwnershipOp.Replace { access, src: os }) =>
+            operand_reg(os) == src && (match access { BirMem.Root { at } => idiom_places_same(at, place), _ => false })
+        _ => false
+    }
+}
+
+priv fn idiom_copy_own_ok(inst: BirInst, dst: u32, src: u32) -> bool {
+    match inst.ownership {
+        Option.None => true
+        Option.Some(OwnershipOp.CopyReg { dst: od, src: os }) => od == dst && operand_reg(os) == src
+        _ => false
+    }
+}
+
+/// Element type of a `view [T]` (for `.Read`) or `mut [T]` (for `.Read` or `.Write`) root type
+/// dereferenced through `proj`.
+priv fn idiom_deref_slice_elem(m: BirModule, rty: u64, proj: BirProj, access: IdiomAccess) -> Option<u32> {
+    let .Deref { elem_ty: mid, mutable } = proj else { return .None }
+    if rty >= m.types.len() || mid.to_u64() >= m.types.len() { return .None }
+    let matches_ref = match m.types[rty] {
+        .Mut(elem) => elem == mid && (access is .Read || mutable)
+        .View(elem) => elem == mid && access is .Read
+        _ => false
+    }
+    if !matches_ref { return .None }
+    let .Slice(inner) = m.types[mid.to_u64()] else { return .None }
+    .Some(inner)
+}
+
+/// Whether `slot` has direct owned/sret storage when it is a `Local`/`Temp` handle slot.
+priv fn idiom_local_handle_ok(f: BirFunction, slot_homes: Vec<SlotHome>, slot: u32) -> bool {
+    let su = slot.to_u64()
+    !(f.slots[su].kind is .Local | .Temp) || slot_homes[su] is .Own | .SretOut
+}
+
+/// Classify a side-effect-free `SliceLen` or `BufLen` op into a loop-invariant `IdiomScalar`.
+priv fn idiom_classify_len(m: BirModule, f: BirFunction, env: IdiomSlotEnv, inst: BirInst, op: BirOp) -> Option<IdiomScalar> {
+    if !(inst.ownership is .None) { return .None }
+    match op {
+        .SliceLen { place, .. } => {
+            let ru = place.root.to_u64()
+            if ru >= f.slots.len() || f.slots[ru].guarded || !idiom_local_handle_ok(f, env.slot_homes, place.root) { return .None }
+            let rty = f.slots[ru].ty.to_u64()
+            if rty >= m.types.len() || !idiom_slot_has_slice_storage(env.frame, place.root) { return .None }
+            let np = place.projections.len()
+            let ok = if np == 0 {
+                m.types[rty] is .Slice
+            } else if np == 1 {
+                idiom_deref_slice_elem(m, rty, place.projections[0], .Read) is .Some
+            } else { false }
+            if ok { .Some(.SliceLen(place.root)) } else { .None }
+        }
+        .BufLen { source: .Place(place), .. } => {
+            let ru = place.root.to_u64()
+            if ru >= f.slots.len() || f.slots[ru].guarded || !idiom_local_handle_ok(f, env.slot_homes, place.root) { return .None }
+            if !idiom_slot_has_ptr(env.frame, place.root) { return .None }
+            if idiom_unwrap_buf_elem(m, f, place, place.projections.len()) is .Some { .Some(.BufLen(place.root)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn idiom_classify_dst(m: BirModule, c: FnCtx, env: IdiomSlotEnv, inst: BirInst, op: BirOp) -> Option<IdiomWrite> {
+    let f = c.f
+    let parsed: Option<IdiomWrite> = match op {
+        .StorePlace { place, src } => {
+            let np = place.projections.len()
+            if np == 0 || !idiom_store_own_ok(inst, place, src) { return .None }
+            let .Index { index, elem_ty, .. } = place.projections[np - 1] else { return .None }
+            let .Some(el) = idiom_copy_elem_layout(m, elem_ty) else { return .None }
+            let ru = place.root.to_u64()
+            if ru >= f.slots.len() { return .None }
+            let rty = f.slots[ru].ty.to_u64()
+            if rty >= m.types.len() { return .None }
+            let kind_opt: Option<IdiomBufKind> = if np == 1 {
+                match m.types[rty] {
+                    .Array { elem, len } if same_bir_ty(m, elem, elem_ty) => .Some(.Array(len))
+                    .Slice(elem) if same_bir_ty(m, elem, elem_ty) => .Some(.Slice)
+                    .Buf(elem) if same_bir_ty(m, elem, elem_ty) && buf_never_static_at(c, place, 0) => .Some(.Buf)
+                    _ => .None
+                }
+            } else if np == 2 && place.projections[0] is .Deref {
+                match idiom_deref_slice_elem(m, rty, place.projections[0], .Write) {
+                    .Some(inner) if same_bir_ty(m, inner, elem_ty) => .Some(.Slice)
+                    _ => .None
+                }
+            } else if idiom_unwrap_buf_elem(m, f, place, np - 1) is .Some(elem)
+                && same_bir_ty(m, elem, elem_ty)
+                && buf_never_static_at(c, place, np - 1)
+            {
+                .Some(.Buf)
+            } else { .None }
+            match kind_opt {
+                .Some(kind) => .Some(IdiomWrite { slot: place.root, kind, idx_reg: index, val_reg: src, elem_ty, elem: el })
+                .None => .None
+            }
+        }
+        .BufSet { place, index, elem: val_reg, .. } => {
+            if !(inst.ownership is .None) { return .None }
+            let .Some(be) = idiom_unwrap_buf_elem(m, f, place, place.projections.len()) else { return .None }
+            let .Some(el) = idiom_copy_elem_layout(m, be) else { return .None }
+            if !buf_never_static(c, place) { return .None }
+            .Some(IdiomWrite { slot: place.root, kind: .Buf, idx_reg: index, val_reg, elem_ty: be, elem: el })
+        }
+        _ => .None
+    }
+    let .Some(w) = parsed else { return .None }
+    let ru = w.slot.to_u64()
+    let s = f.slots[ru]
+    let has_storage = if w.kind is .Slice { idiom_slot_has_slice_storage(env.frame, w.slot) } else { idiom_slot_has_ptr(env.frame, w.slot) }
+    if s.guarded || !(s.ownership is .Ordinary) || !has_storage { return .None }
+    let root_ok = match s.kind {
+        .Local | .Temp => idiom_local_handle_ok(f, env.slot_homes, w.slot)
+        .ParamInout => {
+            let pi = env.param_of.get(ru)
+            pi < c.abi.params.len() && c.abi.params[pi] is .RefPtr { access: .ExclusiveMut, .. }
+        }
+        .ParamValue | .ParamSink => w.kind is .Slice && (env.slot_homes[ru] is .Own || env.frame.slots[ru] is .SsaSlice)
+        .ParamBorrow => false
+    }
+    if root_ok { .Some(w) } else { .None }
+}
+
+priv fn idiom_classify_read(m: BirModule, c: FnCtx, env: IdiomSlotEnv, inst: BirInst, dst: u32, place: BirPlace) -> Option<IdiomRead> {
+    let np = place.projections.len()
+    if np == 0 || !idiom_load_own_ok(inst, dst, place) { return .None }
+    let f = c.f
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() || f.slots[ru].guarded { return .None }
+    let rty = f.slots[ru].ty.to_u64()
+    if rty >= m.types.len() { return .None }
+    let .Index { index, elem_ty, .. } = place.projections[np - 1] else { return .None }
+    let .Some(el) = idiom_copy_elem_layout(m, elem_ty) else { return .None }
+    if dst.to_u64() >= f.reg_types.len() || !same_bir_ty(m, f.reg_types[dst.to_u64()], elem_ty) { return .None }
+    let kind_opt: Option<IdiomBufKind> = if np == 1 {
+        match m.types[rty] {
+            .Array { elem, len } if same_bir_ty(m, elem, elem_ty)
+                && (idiom_slot_has_ptr(env.frame, place.root) || staged_def(c, place.root) is .Some) => .Some(.Array(len))
+            .Slice(elem) if same_bir_ty(m, elem, elem_ty) && idiom_slot_has_slice_storage(env.frame, place.root) => .Some(.Slice)
+            .Buf(elem) if same_bir_ty(m, elem, elem_ty)
+                && idiom_slot_has_ptr(env.frame, place.root)
+                && idiom_local_handle_ok(f, env.slot_homes, place.root) => .Some(.Buf)
+            _ => .None
+        }
+    } else if np == 2 && place.projections[0] is .Deref {
+        match idiom_deref_slice_elem(m, rty, place.projections[0], .Read) {
+            .Some(inner) if same_bir_ty(m, inner, elem_ty) && idiom_slot_has_slice_storage(env.frame, place.root) => .Some(.Slice)
+            _ => .None
+        }
+    } else if idiom_unwrap_buf_elem(m, f, place, np - 1) is .Some(elem)
+        && same_bir_ty(m, elem, elem_ty)
+        && idiom_slot_has_ptr(env.frame, place.root)
+        && idiom_local_handle_ok(f, env.slot_homes, place.root)
+    {
+        .Some(.Buf)
+    } else { .None }
+    match kind_opt {
+        .Some(kind) => .Some(IdiomRead { slot: place.root, kind, idx_reg: index, elem_ty, elem: el })
+        .None => .None
+    }
+}
+
+/// Classify a non-taking `BufGet` from a whole or single-field-wrapped `buf<T>` slot.
+priv fn idiom_classify_buf_read(m: BirModule, c: FnCtx, env: IdiomSlotEnv, inst: BirInst, dst: u32, source: BirBufRead, index: u32) -> Option<IdiomRead> {
+    if !(inst.ownership is .None) { return .None }
+    let .Place(place) = source else { return .None }
+    let f = c.f
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() || f.slots[ru].guarded { return .None }
+    if !idiom_slot_has_ptr(env.frame, place.root) || !idiom_local_handle_ok(f, env.slot_homes, place.root) { return .None }
+    let .Some(elem_ty) = idiom_unwrap_buf_elem(m, f, place, place.projections.len()) else { return .None }
+    let .Some(el) = idiom_copy_elem_layout(m, elem_ty) else { return .None }
+    if dst.to_u64() >= f.reg_types.len() || !same_bir_ty(m, f.reg_types[dst.to_u64()], elem_ty) { return .None }
+    .Some(IdiomRead { slot: place.root, kind: .Buf, idx_reg: index, elem_ty, elem: el })
+}
+
+/// Classify disjointness of `dw` and `sr` for a guarded `memcpy`. Same-root copies stay scalar
+/// (`.None`); pairs not proved disjoint statically require a runtime range check (`.CheckRuntime`).
+priv fn idiom_copy_alias(c: FnCtx, ops: Vec<BirOp>, env: IdiomSlotEnv, dw: IdiomWrite, sr: IdiomRead) -> Option<ByteCopyIdiom.Alias> {
+    if dw.slot == sr.slot { return .None }
+    let ds = c.f.slots[dw.slot.to_u64()]
+    let su = sr.slot.to_u64()
+    let ss = c.f.slots[su]
+    if ss.kind is .Local | .Temp && !(env.slot_homes[su] is .Own | .Staged) { return .None }
+    let sp = env.param_of.get(su)
+    let has_sp = sp < c.abi.params.len()
+    let src_unpacked_ro = ss.kind is .ParamBorrow && has_sp && c.abi.params[sp] is .UnpackedSlice { access: .Read, .. }
+    // `UnpackedSlice { access: Read }` carries `noalias readonly` directly on the element buffer.
+    if sr.kind is .Slice && src_unpacked_ro { return .Some(.Disjoint) }
+    let src_array_ro = ss.kind is .ParamBorrow && has_sp && c.abi.params[sp] is .RefPtr { access: .Read, .. } | .Scalar | .Coerced
+    let src_array_param_disjoint = src_array_ro
+        || (ss.kind is .ParamValue | .ParamSink && has_sp && c.abi.params[sp] is .AggregateByMovePtr { alias: .NoAlias, .. } | .Scalar | .Coerced)
+        || (ss.kind is .ParamInout && has_sp && c.abi.params[sp] is .RefPtr { access: .ExclusiveMut, .. })
+    let dst_local = ds.kind is .Local | .Temp
+    let src_local = ss.kind is .Local | .Temp
+    // A local `buf<T>` keeps only its header on the stack (its heap buffer may be moved in via
+    // `StorePlace`), so only `Array` destinations get the local-storage escape proof; `Buf`
+    // destinations still get `.Disjoint` above for `UnpackedSlice { access: Read }` sources.
+    let disjoint = match (dw.kind, sr.kind) {
+        (.Array, .Array) => dst_local || src_local || src_array_param_disjoint
+        (.Buf, .Array) => src_local || src_array_param_disjoint
+        (.Array, .Slice) => dst_local && (
+            (ss.kind is .ParamValue | .ParamSink && idiom_slot_never_written_whole(ops, sr.slot))
+            || idiom_slot_never_escapes(c.f, ops, dw.slot)
+        )
+        (.Array, .Buf) => dst_local && idiom_slot_never_escapes(c.f, ops, dw.slot)
+        (.Slice, .Array) => src_array_ro
+            || (src_local && (env.slot_homes[su] is .Staged || idiom_slot_never_escapes(c.f, ops, sr.slot)))
+            || (src_array_param_disjoint && idiom_slot_never_escapes(c.f, ops, sr.slot))
+        (.Buf, .Buf) | (.Buf, .Slice) | (.Slice, .Slice) | (.Slice, .Buf) => false
+    }
+    if disjoint { .Some(.Disjoint) } else { .Some(.CheckRuntime) }
+}

@@ -1,0 +1,369 @@
+/// Scalar, definition, latch-step, DAG-order, and predecessor-CSR helpers for bounded loop counters.
+/// Includes the packed nowrap-add bitmap accessors and internal `CounterDef`/`CounterSite`/`CounterWrite` records.
+namespace compiler;
+
+/// The unsigned integer scalar of `ty` in `m`, when `ty` names one (`u8`/`u16`/`u32`/`u64`).
+priv fn unsigned_scalar_of(m: BirModule, ty: u32) -> Option<BirScalar> {
+    if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar } && unroll_unsigned_scalar(scalar) {
+        .Some(scalar)
+    } else { .None }
+}
+
+/// Whether bit `idx` is set in packed `u64` bitmap `bits`.
+@inline
+priv fn bitset_get(bits: buf<u64>, idx: u64) -> bool {
+    let word = idx >> 6u64
+    word < bits.len() && ((bits.get(word) >> (idx & 63u64)) & 1u64) != 0u64
+}
+
+/// Sets bit `idx` in packed `u64` bitmap `bits` (sized for `n` bits), allocating lazily on first set.
+priv fn bitset_set(mut bits: buf<u64>, n: u64, idx: u64) {
+    if idx >= n { return }
+    if bits.len() == 0u64 { bits = std.buf.filled<u64>(((n - 1u64) >> 6u64) + 1u64, 0u64) }
+    let word = idx >> 6u64
+    if word < bits.len() { bits.set(word, bits.get(word) | (1u64 << (idx & 63u64))) }
+}
+
+/// Whether register `reg` is set in the packed register-indexed bitmap returned by
+/// [[compiler.bounded_loop_counters_full]].
+@inline
+pub fn is_nowrap_add(bits: buf<u64>, reg: u32) -> bool {
+    bitset_get(bits, reg.to_u64())
+}
+
+priv fn set_nowrap_add(mut bits: buf<u64>, nr: u64, reg: u32) {
+    bitset_set(mut bits, nr, reg.to_u64())
+}
+
+/// Appends every slot root that `own` disqualifies from plain whole-place scalar access: projected
+/// or indirect `Read`/`Copy`/`Fill`/`Replace`, any `Take`/`Lend`/`Drop`/`BeginEdit`/`CommitEdit`,
+/// and every slot listed in `ScopeEnd`. Shared with [[idiom_plain_scalar_kinds]].
+priv fn push_non_plain_ownership_slots(own: OwnershipOp, mut out: Vec<u32>) {
+    match own {
+        OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. }
+        | OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. } => match access {
+            BirMem.Root { at } => if at.projections.len() != 0u64 { out.push(at.root) }
+            BirMem.Through { at, .. } => out.push(at.root)
+        }
+        OwnershipOp.Take { access, .. } | OwnershipOp.Lend { access, .. }
+        | OwnershipOp.Drop { access, .. } | OwnershipOp.BeginEdit { access, .. }
+        | OwnershipOp.CommitEdit { access, .. } => match access {
+            BirMem.Root { at } | BirMem.Through { at, .. } => out.push(at.root)
+        }
+        OwnershipOp.ScopeEnd { slots } => for s in slots { out.push(s) }
+        OwnershipOp.CopyReg { .. } | OwnershipOp.DropValue { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. } => ()
+    }
+}
+
+/// Which slot kinds [[plain_scalar_slots]] admits: ordinary locals/temps, or unaliased
+/// `ParamValue`/`ParamSink` parameters.
+@derive(Copy)
+priv enum SlotKindScope { LocalOrTemp, Param }
+
+/// Shared implementation of `plain_scalar_slots`; when `budgeted`, charges 1 per slot in the
+/// initial scan, 1 per op plus its scanned operand counts, 1 per block, and 1 per inst plus
+/// ownership-row slot counts against `st.nofull_rem`, returning `None` if the budget runs out.
+priv fn plain_scalar_slots_step(
+    f: BirFunction, ops: Vec<BirOp>, scope: SlotKindScope, budgeted: bool, mut st: CounterScanState,
+) -> Option<buf<bool>> {
+    let ns = f.slots.len()
+    let plain = std.buf.filled(ns, false)
+    for i: u64 in 0..ns {
+        if budgeted && !nofull_charge(mut st, 1u64) { return Option.None }
+        let s = f.slots[i]
+        if !s.guarded {
+            let kind_ok = match scope {
+                SlotKindScope.LocalOrTemp => s.kind is BirSlotKind.Local | BirSlotKind.Temp,
+                SlotKindScope.Param => s.kind is BirSlotKind.ParamValue | BirSlotKind.ParamSink,
+            }
+            if kind_ok {
+                if s.ownership is BirSlotOwn.Ordinary { plain.set(i, true) }
+            }
+        }
+    }
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    for op in ops {
+        if budgeted && !nofull_charge(mut st, 1u64) { return Option.None }
+        match op {
+            BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } if place.projections.len() == 0 => continue
+            _ => ()
+        }
+        sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+        home_push_operands(op, mut sc_defs, mut sc_reads, mut sc_slots)
+        if budgeted && !nofull_charge(mut st, sc_defs.len() + sc_reads.len() + sc_slots.len()) {
+            return Option.None
+        }
+        for s in sc_slots {
+            let su = s.to_u64()
+            if su < ns { plain.set(su, false) }
+        }
+    }
+    for b in f.blocks {
+        if budgeted && !nofull_charge(mut st, 1u64) { return Option.None }
+        for inst in b.insts {
+            if budgeted && !nofull_charge(mut st, 1u64) { return Option.None }
+            if inst.ownership is Option.Some(own) {
+                sc_slots.clear()
+                push_non_plain_ownership_slots(own, mut sc_slots)
+                if budgeted && !nofull_charge(mut st, 1u64 + sc_slots.len()) { return Option.None }
+                for s in sc_slots {
+                    let su = s.to_u64()
+                    if su < ns { plain.set(su, false) }
+                }
+            }
+        }
+    }
+    Option.Some(plain)
+}
+
+/// Whether `slot` is an unguarded, ordinary slot of `scope` kind referenced in `ops` only by
+/// whole-place `LoadPlace` or `StorePlace` and disqualified by no `inst.ownership` row (never lent,
+/// swapped, projected, taken, dropped, edited, or passed by place/capture).
+/// `SlotHome.Own` is not passed here because `bounded_loop_counters_full`, `loop_divisions`, and
+/// `unroll_*` take no `slot_homes` (the latter two run before `home_function`), and `home_function`
+/// assigns non-`Own` homes (`Staged`, `BorrowPtr`, `SretOut`, `Join`) only to indexed arrays,
+/// `LendingTemp` slots, or `uses_reg_cell` types — never to plain scalar slots.
+priv fn plain_scalar_slots(f: BirFunction, ops: Vec<BirOp>, scope: SlotKindScope = SlotKindScope.LocalOrTemp) -> buf<bool> {
+    let st = new_counter_scan_state()
+    match plain_scalar_slots_step(f, ops, scope, false, mut st) {
+        Option.Some(plain) => plain
+        Option.None => std.buf.filled(f.slots.len(), false)
+    }
+}
+
+@derive(Copy)
+priv struct CounterDef { priv block: u64, priv flat: u64 }
+
+@derive(Copy)
+priv struct CounterSite { priv cand: u64, priv block: u64, priv dst: u32, priv load_flat: u64 }
+
+@derive(Copy)
+priv struct CounterWrite { priv cand: u64, priv block: u64, priv flat: u64 }
+
+priv fn record_counter_def(mut defs: Vec<Option<CounterDef>>, mut seen: buf<u8>, reg: u32, d: CounterDef) {
+    let ru = reg.to_u64()
+    if ru >= defs.len() { return }
+    let st = seen.get(ru)
+    if st == 0u8 {
+        seen.set(ru, 1u8)
+        defs[ru] = .Some(d)
+    } else if st == 1u8 {
+        seen.set(ru, 2u8)
+        defs[ru] = .None
+    }
+}
+
+/// Unique definition `(block, flat)` of each register (registers defined more than once yield
+/// `None` even on unverified BIR) plus flat-index-to-block mapping.
+priv fn all_reg_defs(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>) -> (Vec<Option<CounterDef>>, buf<u64>) {
+    let nr = f.reg_types.len()
+    let defs = Vec.filled(nr, Option<CounterDef>.None)
+    let seen = std.buf.filled<u8>(nr, 0u8)
+    let block_of = std.buf.filled<u64>(ops.len(), 0u64)
+    for b: u64 in 0..f.blocks.len() {
+        let base = start.get(b)
+        for j: u64 in 0..f.blocks[b].insts.len() {
+            let flat = base + j
+            block_of.set(flat, b)
+            let (first, second) = op_defs(ops[flat])
+            let d = CounterDef { block: b, flat }
+            if first is .Some(r) { record_counter_def(mut defs, mut seen, r, d) }
+            if second is .Some(r) { record_counter_def(mut defs, mut seen, r, d) }
+        }
+    }
+    (defs, block_of)
+}
+
+priv fn reg_uconst_bw(ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, reg: u32, bw: u64) -> Option<u64> {
+    if reg.to_u64() >= defs.len() { return .None }
+    match defs[reg.to_u64()] {
+        .Some(d) => match ops[d.flat] {
+            BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } if unroll_unsigned_scalar(scalar) && bit_width(scalar) == bw => .Some(bits)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+/// If `lhs + rhs` at `add_flat` in `in_block_id` adds constant `1` (of width `bw`) to an earlier
+/// whole-place load of some slot in `in_block_id`, answers `(slot, load_flat)`.
+priv fn add_one_of_slot(ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, in_block_id: u64, add_flat: u64, bw: u64, lhs: u32, rhs: u32) -> Option<(u32, u64)> {
+    let base: u32 = if reg_uconst_bw(ops, defs, rhs, bw) is .Some(1) {
+        lhs
+    } else if reg_uconst_bw(ops, defs, lhs, bw) is .Some(1) {
+        rhs
+    } else { return .None }
+    if base.to_u64() >= defs.len() { return .None }
+    let .Some(bd) = defs[base.to_u64()] else { return .None }
+    if bd.block != in_block_id || bd.flat >= add_flat { return .None }
+    match ops[bd.flat] {
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => .Some((place.root, bd.flat))
+        _ => .None
+    }
+}
+
+/// Borrowed function-wide def/block tables and per-loop body-stamp and single-write summary passed
+/// to [[latch_steps_unit]].
+priv struct LatchLoopState {
+    priv block_of: view buf<u64>
+    priv defs: view Vec<Option<CounterDef>>
+    priv plain: view buf<bool>
+    priv body_mark: view StampBuf
+    priv body_gen: u32
+    priv sw_mark: view StampBuf
+    priv sw_gen: u32
+    priv sw_count: view buf<u64>
+    priv sw_flat: view buf<u64>
+}
+
+/// Whether a latch `via` slot written at `(vw_block, vw_flat)` lies in `then_bb` and precedes
+/// any latch load at `(load_block, load_flat)` within `then_bb`.
+@inline
+priv fn latch_via_order_ok(then_bb: u64, vw_block: u64, vw_flat: u64, load_block: u64, load_flat: u64) -> bool {
+    vw_block == then_bb && !(load_block == then_bb && load_flat <= vw_flat)
+}
+
+/// Whether `src` stored at `(wb, write_flat)` is `load(hdr.i_slot) + 1`, either directly in
+/// `body \ {hdr.header}` or through a single-write `via` slot written in `hdr.then_bb` (the shape
+/// `for` loops lower to). Uses the precomputed per-loop `plain` slot-write summary in `state` so
+/// each latch check is O(1).
+priv fn latch_steps_unit(
+    ops: Vec<BirOp>, f: BirFunction, m: BirModule,
+    state: LatchLoopState, hdr: CounterHeader, wb: u64, write_flat: u64, src: u32,
+) -> bool {
+    if src.to_u64() >= state.defs.len() { return false }
+    let .Some(sd) = state.defs[src.to_u64()] else { return false }
+    if sd.block == hdr.header || sd.block >= f.blocks.len() || state.body_mark.get(sd.block) != state.body_gen { return false }
+    if sd.block == wb && sd.flat >= write_flat { return false }
+    match ops[sd.flat] {
+        BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } if (bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && (match unsigned_scalar_of(m, operand_ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) => {
+            match add_one_of_slot(ops, state.defs, sd.block, sd.flat, hdr.bw_i, lhs, rhs) {
+                .Some(p) => p.0 == hdr.i_slot
+                .None => false
+            }
+        }
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => {
+            let via = place.root
+            let vu = via.to_u64()
+            if via == hdr.i_slot || vu >= state.plain.len() || !state.plain.get(vu) { return false }
+            if !(match unsigned_scalar_of(m, f.slots[vu].ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) { return false }
+            if state.sw_mark.get(vu) != state.sw_gen || state.sw_count.get(vu) != 1u64 { return false }
+            let vw_flat = state.sw_flat.get(vu)
+            if !latch_via_order_ok(hdr.then_bb, state.block_of.get(vw_flat), vw_flat, sd.block, sd.flat) { return false }
+            if ops[vw_flat] is BirOp.StorePlace { place: vp, src: inner } && vp.projections.len() == 0 {
+                if inner.to_u64() >= state.defs.len() { return false }
+                if state.defs[inner.to_u64()] is .Some(id) && id.block == hdr.then_bb && id.flat < vw_flat && ops[id.flat] is BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } && (bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && (match unsigned_scalar_of(m, operand_ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) {
+                    match add_one_of_slot(ops, state.defs, hdr.then_bb, id.flat, hdr.bw_i, lhs, rhs) {
+                        .Some(p) => p.0 == hdr.i_slot
+                        .None => false
+                    }
+                } else { false }
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+@inline
+priv fn take_scan_unit(mut rem: u64) -> bool { if rem == 0u64 { return false }; rem -= 1u64; true }
+
+/// Topological order of `body` with edges into `header` and exits outside `body` omitted, starting
+/// from `then_bb`. Returns `None` if `body` contains any inner cycle reachable from `then_bb` or if
+/// `rem` is exhausted (leaving `rem == 0`). Charges each block and edge visit before reading it.
+priv fn body_dag_order(blocks: Vec<DebugBlock>, body_mark: StampBuf, body_gen: u32, mut reach_mark: StampBuf, mut indeg: buf<u64>, mut rem: u64, header: u64, then_bb: u64) -> Option<Vec<u64>> {
+    let nb = blocks.len()
+    let reach_gen = reach_mark.alloc(nb, 1u64, nb)
+    let work: Vec<u64> = [then_bb]
+    reach_mark.set(then_bb, reach_gen)
+    indeg.set(then_bb, 0u64)
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        if !take_scan_unit(mut rem) { return .None }
+        let u = work[wi]
+        wi += 1u64
+        for ei: u64 in 0u64..blocks[u].edges.len() {
+            if !take_scan_unit(mut rem) { return .None }
+            let v = blocks[u].edges[ei].to_u64()
+            if v < nb && v != header && body_mark.get(v) == body_gen && reach_mark.get(v) != reach_gen {
+                reach_mark.set(v, reach_gen)
+                indeg.set(v, 0u64)
+                work.push(v)
+            }
+        }
+    }
+    for ui: u64 in 0u64..work.len() {
+        if !take_scan_unit(mut rem) { return .None }
+        let u = work[ui]
+        for ei: u64 in 0u64..blocks[u].edges.len() {
+            if !take_scan_unit(mut rem) { return .None }
+            let v = blocks[u].edges[ei].to_u64()
+            if v < nb && v != header && reach_mark.get(v) == reach_gen { indeg.set(v, indeg.get(v) + 1u64) }
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(work.len())
+    let qi: u64 = 0u64
+    for ui: u64 in 0u64..work.len() {
+        if !take_scan_unit(mut rem) { return .None }
+        let u = work[ui]
+        if indeg.get(u) == 0u64 { order.push(u) }
+    }
+    while qi < order.len() {
+        if !take_scan_unit(mut rem) { return .None }
+        let u = order[qi]
+        qi += 1u64
+        for ei: u64 in 0u64..blocks[u].edges.len() {
+            if !take_scan_unit(mut rem) { return .None }
+            let v = blocks[u].edges[ei].to_u64()
+            if v < nb && v != header && reach_mark.get(v) == reach_gen {
+                let d = indeg.get(v) - 1u64
+                indeg.set(v, d)
+                if d == 0u64 { order.push(v) }
+            }
+        }
+    }
+    if order.len() == work.len() { .Some(order) } else { .None }
+}
+
+/// Deducts the instruction count of `ids` from the function-wide `rem` body-scan budget; zeroes
+/// `rem` and returns `false` when the scan would exceed it.
+priv fn take_body_scan(mut rem: u64, blocks: Vec<BirBlock>, ids: Vec<u64>) -> bool {
+    let need: u64 = 0u64
+    for b in ids {
+        let n = blocks[b].insts.len()
+        if n > rem || need > rem - n { rem = 0u64; return false }
+        need += n
+    }
+    rem -= need
+    true
+}
+
+/// Builds a reverse-edge CSR `(pred_off, pred_from)` once per function over in-bounds
+/// `blocks[b].edges` (skipping any edge target `>= blocks.len()`).
+priv fn build_pred_csr(blocks: Vec<DebugBlock>) -> (buf<u64>, buf<u32>) {
+    let nb = blocks.len()
+    let pred_off = std.buf.filled<u64>(nb + 1u64, 0u64)
+    for b: u64 in 0u64..nb {
+        for sv in blocks[b].edges {
+            let v = sv.to_u64()
+            if v < nb { pred_off.set(v + 1u64, pred_off.get(v + 1u64) + 1u64) }
+        }
+    }
+    for v: u64 in 1u64..nb + 1u64 { pred_off.set(v, pred_off.get(v) + pred_off.get(v - 1u64)) }
+    let cur = std.buf.filled<u64>(nb, 0u64)
+    for v: u64 in 0u64..nb { cur.set(v, pred_off.get(v)) }
+    let pred_from = std.buf.filled<u32>(pred_off.get(nb), 0u32)
+    for b: u64 in 0u64..nb {
+        let bu = b.to_u32()
+        for sv in blocks[b].edges {
+            let v = sv.to_u64()
+            if v < nb {
+                let at = cur.get(v)
+                pred_from.set(at, bu)
+                cur.set(v, at + 1u64)
+            }
+        }
+    }
+    (pred_off, pred_from)
+}

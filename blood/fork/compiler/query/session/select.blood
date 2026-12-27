@@ -1,0 +1,506 @@
+namespace blood.query;
+
+/// Minimum packed wire bytes per entry across `LinkInputs`'s nine `Vec` fields:
+/// `DevRow` (UnitId 5 + DevKey 3 + DefName 3 + owner 1 + 3*Hash 12 + 3*bool 3 = 27),
+/// `ClosedNodeEntry` (CloseNode.Member 3 + UnitSummary 16 = 19),
+/// `TestConeSpec` (Lineage 2 + purity 1 + Hash 4 + tier 1 + 2*Hash 8 = 16),
+/// `TestCasePlanRow` (Lineage 2 + TestCasePlan.Single 4 = 6),
+/// `RuntimeRoot` (str 1 + DefId 2 = 3) for `prop_runtime`, and `UnitId` (5) for
+/// `runtime`, `native_roots`, `native_units`, and `prop_runtime_units`.
+priv const LINK_INPUTS_UNIT_MIN_WIRE_BYTES: u64 = 27u64
+priv const LINK_INPUTS_GRAPH_MIN_WIRE_BYTES: u64 = 19u64
+priv const LINK_INPUTS_CONE_MIN_WIRE_BYTES: u64 = 16u64
+priv const LINK_INPUTS_CASE_MIN_WIRE_BYTES: u64 = 6u64
+priv const LINK_INPUTS_RUNTIME_MIN_WIRE_BYTES: u64 = 5u64
+priv const LINK_INPUTS_PROP_RT_MIN_WIRE_BYTES: u64 = 3
+/// Initial entry reservation ceiling per decoded `Vec` in `LinkInputs`: fits large builds in one
+/// allocation while bounding pre-validation memory on a malformed blob (larger valid lists grow
+/// normally). Matches `SITES_SOURCE_RESERVE_MAX` and `BUF_FACTS_RESERVE_MAX`.
+priv const LINK_INPUTS_RESERVE_MAX: u64 = 262_144u64
+/// `@derive(bind.Pack)` recursive inline record cost for `LinkInputs`:
+/// `RootSpec = max(1 + 3, 1 + 5) = 6`; `Option<DefId> = 1 + 3 = 4`;
+/// `LinkRequest = 1 + 6 + str (4) + Vec (5) + 4 = 20`;
+/// `LinkInputs = 1 + 20 + 9 * Vec (5) = 66`.
+priv const LINK_INPUTS_RECORD_COST: u64 = 66
+
+priv fn unpack_link_inputs_vec<T: bind.Pack>(
+    bytes: [u8],
+    mut r: bind.Reader,
+    min_wire: u64,
+) -> Vec<T> fails { std.Malformed } {
+    blood.codec.unpack_vec_presized(bytes, mut r, min_wire, LINK_INPUTS_RESERVE_MAX, .None)?
+}
+
+/// Unpack a `LinkInputs` record while pre-sizing all nine `Vec` fields past `bind`'s initial
+/// `reserve_hint` cap, preserving exact derived record cost, depth, word-scaled budget, and
+/// `charge_empty_item` (matching `bind.Pack.unpack<LinkInputs>`; caller calls `bind.finished`).
+priv fn unpack_link_inputs_with(bytes: [u8], mut r: bind.Reader) -> LinkInputs fails { std.Malformed } {
+    bind.enter_record(mut r, LINK_INPUTS_RECORD_COST)?
+    defer bind.leave(mut r)
+    let request: LinkRequest = bind.Pack.unpack(bytes, mut r)?
+    let units = unpack_link_inputs_vec<DevRow>(bytes, mut r, LINK_INPUTS_UNIT_MIN_WIRE_BYTES)?
+    let graph = unpack_link_inputs_vec<ClosedNodeEntry>(bytes, mut r, LINK_INPUTS_GRAPH_MIN_WIRE_BYTES)?
+    let cones = unpack_link_inputs_vec<TestConeSpec>(bytes, mut r, LINK_INPUTS_CONE_MIN_WIRE_BYTES)?
+    let cases = unpack_link_inputs_vec<TestCasePlanRow>(bytes, mut r, LINK_INPUTS_CASE_MIN_WIRE_BYTES)?
+    let runtime = unpack_link_inputs_vec<blood.link.UnitId>(bytes, mut r, LINK_INPUTS_RUNTIME_MIN_WIRE_BYTES)?
+    let native_roots = unpack_link_inputs_vec<blood.link.UnitId>(bytes, mut r, LINK_INPUTS_RUNTIME_MIN_WIRE_BYTES)?
+    let native_units = unpack_link_inputs_vec<blood.link.UnitId>(bytes, mut r, LINK_INPUTS_RUNTIME_MIN_WIRE_BYTES)?
+    let prop_runtime = unpack_link_inputs_vec<RuntimeRoot>(bytes, mut r, LINK_INPUTS_PROP_RT_MIN_WIRE_BYTES)?
+    let prop_runtime_units = unpack_link_inputs_vec<blood.link.UnitId>(bytes, mut r, LINK_INPUTS_RUNTIME_MIN_WIRE_BYTES)?
+    LinkInputs { request, units, graph, cones, cases, runtime, native_roots, native_units, prop_runtime, prop_runtime_units }
+}
+
+priv fn unpack_link_inputs_within(bytes: [u8], limit: u64) -> LinkInputs fails { QueryFault } {
+    try {
+        let r = query_reader_within(bytes, limit)?
+        let value = unpack_link_inputs_with(bytes, mut r)?
+        bind.finished(bytes, r)?
+        value
+    } catch {
+        std.Malformed { at } => fail QueryFault.LinkFrame { size: bytes.len(), at }
+    }
+}
+
+/// Record already-decoded `units` in `members`, pre-reserving overflow-safely once when `product`
+/// is not yet indexed (skipping redundant over-reservation on repeated `selected_link` decodes).
+priv fn insert_link_members(
+    mut members: Map<(blood_core.Product, blood_core.Product), (blood.link.UnitId, blood.Hash)>,
+    product: blood_core.Product,
+    units: [DevRow],
+) {
+    if units.len == 0u64 { return }
+    let first_proj = units[0].key.projection(units[0].counted)
+    if !members.contains((product, first_proj)) && units.len <= std.u64.MAX - members.len() {
+        members.reserve(units.len)
+    }
+    for item in units { members.insert((product, item.key.projection(item.counted)), (item.id, item.stamp)) }
+}
+
+/// Decode `product`'s `.LinkInputs` facet without touching `r.members` or `r.links`, for a reader
+/// that only walks the rows (replay evidence). A reused link need not have run any producer in
+/// this wave.
+priv fn read_dev_link(mut r: PinnedQuery, product: blood_core.Product) -> LinkInputs needs { std.sys.Fs } fails { QueryFault } {
+    if !r.wave.computed.contains(product) {
+        if !replay_task(mut r.cache, mut r.wave, product)? { fail QueryFault.MissingMemo }
+    }
+    open_facet(mut r.cache, mut r.wave, output_key(product, .LinkInputs))?
+    let .Some(rows) = r.wave.computed.get_view(product) else { fail QueryFault.MissingMemo }
+    for row in rows.view_of() {
+        if row.facet is .LinkInputs && row.answer is .Ready(bytes) {
+            return unpack_link_inputs_within(bytes.view_of(), QUERY_UNPACK_LIMIT)?
+        }
+    }
+    fail QueryFault.MissingFacet
+}
+
+/// Decode `product`'s `.LinkInputs` facet and populate `r.members` without inserting into `r.links`.
+priv fn decode_dev_link(mut r: PinnedQuery, product: blood_core.Product) -> LinkInputs needs { std.sys.Fs } fails { QueryFault } {
+    let ready = read_dev_link(mut r, product)?
+    insert_link_members(mut r.members, product, ready.units.view_of())
+    move ready
+}
+
+/// Populate `r.links` and `r.members` for `product` without cloning the cached `LinkInputs`.
+priv fn ensure_dev_link(mut r: PinnedQuery, product: blood_core.Product) needs { std.sys.Fs } fails { QueryFault } {
+    if r.links.contains(product) { return }
+    let ready = decode_dev_link(mut r, product)?
+    r.links.insert(product, move ready)
+}
+
+/// Return `true` when `members` records `(row.id, row.stamp)` for `row`'s projection under `link`.
+priv fn link_member_matches(
+    members: Map<(blood_core.Product, blood_core.Product), (blood.link.UnitId, blood.Hash)>,
+    link: blood_core.Product,
+    row: DevRow,
+) -> bool {
+    members.get_cloned((link, row.key.projection(row.counted))) == .Some((row.id, row.stamp))
+}
+
+/// Return `true` when `rows` is non-empty and every entry already matches `r.members` (populated
+/// atomically by `decode_dev_link` and cleared atomically with `r.links`), skipping a redundant
+/// `.LinkInputs` decode and `r.links` pin after `selected_link`. On empty `rows` or any miss,
+/// delegates to `ensure_dev_link` and returns `false` so callers keep exact fault ordering.
+priv fn ensure_dev_link_rows(mut r: PinnedQuery, link: blood_core.Product, rows: [DevRow]) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if rows.len != 0u64 {
+        let all_match = for row in rows {
+            if !link_member_matches(r.members, link, row) { break false }
+        } else { true }
+        if all_match { return true }
+    }
+    ensure_dev_link(mut r, link)?
+    false
+}
+
+priv fn read_selected_inputs(mut r: PinnedQuery, link: blood_core.Product, rows: [DevRow]) -> Vec<compiler.UnitInput> needs { std.sys.Fs } fails { QueryFault } {
+    let verified = ensure_dev_link_rows(mut r, link, rows)?
+    let inputs: Vec<compiler.UnitInput> = Vec.with_capacity(rows.len)
+    for row in rows {
+        if !verified && !link_member_matches(r.members, link, row) {
+            fail QueryFault.Invalid
+        }
+        inputs.push(dev_input(mut r, row)?)
+    }
+    inputs
+}
+
+/// Return an owned `LinkInputs` for `product` without cloning: moves it out of `r.links` when
+/// cached, otherwise decodes it directly from the `.LinkInputs` facet while populating `r.members`.
+/// Later readers in the same session still see the resident facet in `r.wave.computed` and
+/// repopulate `r.links` on demand with no extra blob reads.
+priv fn dev_link(mut r: PinnedQuery, product: blood_core.Product) -> LinkInputs needs { std.sys.Fs } fails { QueryFault } {
+    if r.links.remove(product) is .Some(ready) { return move ready }
+    decode_dev_link(mut r, product)?
+}
+
+/// Read from this evaluation first: a clean publish may have failed to
+/// install the disposable shadow. Untouched bodies keep their old address.
+priv fn dev_input(mut r: PinnedQuery, item: DevRow) -> compiler.UnitInput needs { std.sys.Fs } fails { QueryFault } {
+    let product = item.key.projection(item.counted)
+    let key = output_key(product, .DevInput)
+    if r.wave.computed.get_view(product) is .Some(rows) {
+        for out in rows.view_of() {
+            if out.facet is .DevInput && out.answer is .Ready(bytes) {
+                return decode_answer<compiler.UnitInput>(bytes.view_of()) ?? fail QueryFault.Invalid
+            }
+        }
+    }
+    let saved = cached_facet(mut r.cache, r.wave.domains, key)?
+    let .Ready(bytes) = saved.answer else { fail QueryFault.Invalid }
+    if blood.digest(DEV_UNIT_DOMAIN, bytes.view_of()) != item.stamp { fail QueryFault.Invalid }
+    decode_answer<compiler.UnitInput>(bytes.view_of()) ?? fail QueryFault.Invalid
+}
+
+/// Verify that the unit input a link row names is decodable under `dev_input`'s contract (size
+/// limit, valid `bind.Pack` framing, canonical repack) and matches the stamp the link row carries,
+/// without requiring callers to clone the full `LinkInputs`. Rejects an explicitly non-`Ready`
+/// resident facet instead of falling back to an older cache entry.
+priv fn verify_dev_input_bytes(bytes: [u8], stamp: blood.Hash) fails { QueryFault } {
+    let input = decode_answer<compiler.UnitInput>(bytes) ?? fail QueryFault.Invalid
+    if blood.digest(DEV_UNIT_DOMAIN, blood_core.packed(input)) != stamp { fail QueryFault.Invalid }
+}
+
+/// Whether this pin's `CloseTarget` lowers direct unit inputs. A Release unit answers an empty
+/// `DevInput` (`unit_project`), so only a `dev_image` pin has one to verify. A pin without a
+/// readable target answers true and keeps verifying.
+priv fn pinned_dev_image(r: PinnedQuery) -> bool {
+    let .Some(raw) = r.wave.parameters.get_view(close_target_key()) else { return true }
+    let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return true
+    target.dev_image
+}
+
+priv fn verify_dev_input_stamp(mut r: PinnedQuery, key: DevKey, counted: bool, stamp: blood.Hash) needs { std.sys.Fs } fails { QueryFault } {
+    let product = key.projection(counted)
+    if r.wave.computed.get_view(product) is .Some(rows) {
+        for out in rows.view_of() {
+            if out.facet is .DevInput {
+                let .Ready(bytes) = out.answer else { fail QueryFault.Invalid }
+                verify_dev_input_bytes(bytes.view_of(), stamp)?
+                return
+            }
+        }
+    }
+    let saved = try { cached_facet(mut r.cache, r.wave.domains, output_key(product, .DevInput))? } catch {
+        QueryFault.Cache(.Missing) => fail QueryFault.Invalid
+        QueryFault.MissingFacet => fail QueryFault.Invalid
+        fault => fail fault
+    }
+    let .Ready(bytes) = saved.answer else { fail QueryFault.Invalid }
+    if blood.digest(DEV_UNIT_DOMAIN, bytes.view_of()) != stamp { fail QueryFault.Invalid }
+    verify_dev_input_bytes(bytes.view_of(), stamp)?
+}
+
+priv fn selected_root(cs: QuerySession, root: blood_core.Product) -> blood_core.Product needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    live_fence(cs)?
+    if !(root.phase is .Link | .Test) || !cs.selected.contains(root) { fail QueryFault.Invalid }
+    blood_core.Product { phase: .Link, ..root }
+}
+
+/// Each selection is checked against the live owner on both sides of I/O.
+pub fn QuerySession.selected_link(mut cs: QuerySession, root: blood_core.Product) -> LinkInputs needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    if !(cs.reader.scope is .Roots) { fail QueryFault.Invalid }
+    let link_res = try dev_link(mut cs.reader, link)
+    let ready = unwrap_session_read(mut cs, move link_res)?
+    if root.phase is .Test {
+        let deps_res = try cs.accepted_dependencies(root)
+        if unwrap_session_read(mut cs, move deps_res)? is .Some(verdict) {
+            let expected = blood_core.Output {
+                facet: .Verdict, answer: .Ready(blood_core.packed(ready.cones)),
+            }
+            if verdict.entry.outputs != [blood_core.projection(expected)] {
+                cs.reader.links.insert(link, move ready)
+                fail QueryFault.MissingSeal
+            }
+        }
+    }
+    live_fence(cs)?
+    move ready
+}
+
+pub fn QuerySession.selected_inputs(mut cs: QuerySession, root: blood_core.Product, rows: Vec<DevRow>) -> Vec<compiler.UnitInput> needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    if !(cs.reader.scope is .Roots) { fail QueryFault.Invalid }
+    let got = try read_selected_inputs(mut cs.reader, link, rows.view_of())
+    let inputs = unwrap_session_read(mut cs, move got)?
+    live_fence(cs)?
+    inputs
+}
+
+/// A canonical, verified slice of one cohort `Group(d).Link` product from one clean pinned
+/// `QuerySession`. `products` are deduplicated and sorted by `lineage_before` (matching
+/// `link.request.roots`). Every unit row is authorized by `source`'s validated `LinkInputs`.
+pub struct SelectedTestBatch {
+    source: blood_core.Product
+    products: Vec<blood_core.Product>
+    link: LinkInputs
+}
+
+/// Decode the eager `.TestManifest` facet from one cohort product's settled output rows.
+priv fn decode_test_manifest(rows: [blood_core.Output]) -> TestManifest fails { QueryFault } {
+    for row in rows {
+        if row.facet is .TestManifest && row.answer is .Ready(bytes) {
+            return unpack_link_frame_within<TestManifest>(bytes.view_of(), QUERY_UNPACK_LIMIT)?
+        }
+    }
+    fail QueryFault.MissingFacet
+}
+
+/// Decode the `.TestManifest` facet already present in `wave.computed` for `product`.
+priv fn computed_test_manifest(wave: Wave, product: blood_core.Product) -> TestManifest fails { QueryFault } {
+    let .Some(rows) = wave.computed.get_view(product) else { fail QueryFault.MissingMemo }
+    decode_test_manifest(rows.view_of())?
+}
+
+/// Read the lightweight eager `.TestManifest` facet of a selected cohort `Group(d).Link`
+/// product without opening its lazy `.LinkInputs` blob.
+pub fn QuerySession.test_manifest(mut cs: QuerySession, root: blood_core.Product) -> TestManifest needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    if !(cs.reader.scope is .Roots) || !(link.subject is .Group(_)) { fail QueryFault.Invalid }
+    if !cs.reader.wave.computed.contains(link) {
+        let replayed = try replay_task(mut cs.reader.cache, mut cs.reader.wave, link)
+        if !unwrap_session_read(mut cs, move replayed)? { fail QueryFault.MissingMemo }
+    }
+    let manifest = computed_test_manifest(cs.reader.wave, link)?
+    live_fence(cs)?
+    manifest
+}
+
+/// Replayed `.TestManifest` rows and the cache check count for one exact sealed cohort.
+pub struct CachedTestManifests {
+    checks: u64
+    manifests: Vec<TestManifest>
+}
+
+/// Replay `.TestManifest` rows for an exact, clean `.BranchGreen` non-empty `.Roots` cohort seal
+/// at the live accepted head without ever invoking producers, retrying cold, or writing to disk.
+/// Returns `.None` on any missing/stale/unverified/mismatched/damaged seal or concurrent move.
+pub fn cached_test_manifests(owner: blood.store_v2.Session, request: QueryRequest) -> Option<CachedTestManifests> needs { std.sys.Fs } {
+    if !query_request_reads_cache(request) || request.cache_dir == "" || !(request.index is .BranchGreen) || request.collect_dependencies {
+        return .None
+    }
+    let scope = request.scope.clone()
+    let .Roots(products) = scope else { return .None }
+    if products.len() == 0 {
+        return .None
+    }
+    let before = owner.owner()
+    if owner.current().id() != before.head { return .None }
+    let pin = CacheStamp.of(owner)
+    if pin.fence != before || pin.snapshot.id() != pin.fence.head { return .None }
+    let .Some(seal) = (try read_index(request.cache_dir, .BranchGreen)).ok() else { return .None }
+    if seal.bad != 0u64 || seal.pending != 0u64 || seal.unverified_roots || seal.pin != pin { return .None }
+    let seal_head = seal.pin.fence.head
+    let envelope: Option<(QueryIndex, Option<blood_core.ContentDigest>)> = .Some((move seal, .None))
+    let req = QueryRequest { borrow_dir: .None, copy_answers: false, ..request.clone() }
+    let .Some(cache) = (try engine_attach(pin, req, envelope)).ok() else { return .None }
+    defer cache.close()
+    if cache.options_changed || cache.instance_changed { return .None }
+    cache.read_only = true
+    let local = owner.clone()
+    let .Some(view) = (try pin_delta(mut local, .Some(seal_head))).ok() else { return .None }
+    if view.fence != pin.fence { return .None }
+    let .Changes { base, touched, events, .. } = view.delta else { return .None }
+    if base != pin.fence.head || touched.len() != 0u64 || events.len() != 0u64 { return .None }
+    let .Some(params) = (try copy_parameters(req)).ok() else { return .None }
+    let wave = Wave {
+        selection: false, domains: req.domains, parameters: params, publication: .ReadOnly,
+        admitted_fence: .Some(pin.fence), facets_only: true, copy_answers: false
+    }
+    populate_exact_roots(cache, req, true, products.view_of(), mut wave)
+    if wave.exact_roots.is_empty() { return .None }
+    let manifests: Vec<TestManifest> = Vec.with_capacity(products.len())
+    for pi in 0u64..products.len() {
+        let prod = products[pi]
+        if !(prod.subject is .Group(_)) || !(prod.phase is .Link) || !wave.exact_roots.contains(prod) { return .None }
+        if !wave.computed.contains(prod) {
+            let .Some(replayed) = (try replay_task(mut cache, mut wave, prod)).ok() else { return .None }
+            if !replayed { return .None }
+        }
+        let .Some(manifest) = (try computed_test_manifest(wave, prod)).ok() else { return .None }
+        manifests.push(move manifest)
+        let _ = wave.computed.remove(prod)
+    }
+    if cache.stats.producers != 0u64 { return .None }
+    if pin != CacheStamp.of(owner) || owner.owner() != before || !(owner.current_on_disk() ?? false) { return .None }
+    let checks = cache.stats.checks
+    .Some(CachedTestManifests { checks, manifests })
+}
+
+/// Release decoded cohort link tables and the packed cohort link entry for `root` once its picks
+/// have finished executing and flushed, so multi-cohort runs do not retain every cohort in memory.
+pub fn QuerySession.release_cohort(mut cs: QuerySession, root: blood_core.Product) {
+    if cs.released is .Some(_) { return }
+    let link = blood_core.Product { phase: .Link, ..root }
+    let _ = cs.reader.links.remove(link)
+    let _ = cs.cohort_index.remove(link)
+    let drop_keys: Vec<(blood_core.Product, blood_core.Product)> = []
+    for k in cs.reader.members.keys_view() {
+        if k.0 == link { drop_keys.push(k) }
+    }
+    for k in drop_keys { let _ = cs.reader.members.remove(k) }
+    let _ = cs.reader.wave.computed.remove(link)
+    cs.reader.wave.cut = .None
+    // Matching `cache.objects` entries stay until LRU eviction (`cache_evict`); follow up after #1654.
+}
+
+priv fn build_cohort_link_index(ready: view LinkInputs) -> CohortLinkIndex fails { QueryFault } {
+    for row in ready.units.view_of() {
+        if row.counted { fail QueryFault.Invalid }
+    }
+    let .Tests { tests } = ready.request.roots else { fail QueryFault.Invalid }
+    if ready.request.exports.len() != 0 || ready.request.state is .Some(_) ||
+        ready.cones.len() != tests.len() || ready.cases.len() != tests.len() {
+        fail QueryFault.Invalid
+    }
+    let idx_by_lin = Map.with_capacity<blood.ingest.Lineage, u64>(tests.len())
+    for i in 0..tests.len() {
+        if i > 0 && !lineage_before(tests[i - 1], tests[i]) { fail QueryFault.Invalid }
+        if ready.cones[i].test_def != tests[i] || ready.cases[i].test_def != tests[i] { fail QueryFault.Invalid }
+        idx_by_lin.insert(tests[i], i)
+    }
+    let gn = ready.graph.len()
+    let by_node = Map.with_capacity<CloseNode, u64>(gn)
+    for i in 0..gn { by_node.insert(ready.graph[i].node, i) }
+    CohortLinkIndex { idx_by_lin, by_node }
+}
+
+priv fn ensure_cohort_index(mut cs: QuerySession, product: blood_core.Product) fails { QueryFault } {
+    if cs.cohort_index.contains(product) { return }
+    let .Some(ready) = cs.reader.links.get_view(product) else { fail QueryFault.MissingFacet }
+    let idx = build_cohort_link_index(ready)?
+    cs.cohort_index.insert(product, move idx)
+}
+
+/// Project a canonical, validated cohort `LinkInputs` onto a strictly lineage-sorted subset `lins`,
+/// preserving `close_node_pack_cmp` graph order and `hash_before(memo)` unit order without
+/// running a second `stage_link` or cloning the cached cohort `LinkInputs`.
+priv fn slice_cohort_link(ready: view LinkInputs, index: view CohortLinkIndex, lins: Vec<blood.ingest.Lineage>) -> LinkInputs fails { QueryFault } {
+    let .Tests { tests } = ready.request.roots else { fail QueryFault.Invalid }
+    if lins.len() == 0 { fail QueryFault.Invalid }
+    for i in 1..lins.len() {
+        if !lineage_before(lins[i - 1], lins[i]) { fail QueryFault.Invalid }
+    }
+    let is_full = if lins.len() != tests.len() {
+        false
+    } else {
+        for i in 0..lins.len() {
+            if lins[i] != tests[i] { break false }
+        } else { true }
+    }
+    if is_full { return ready.to_owned() }
+    let cones: Vec<TestConeSpec> = Vec.with_capacity(lins.len())
+    let cases: Vec<TestCasePlanRow> = Vec.with_capacity(lins.len())
+    for lin in lins {
+        let i = index.idx_by_lin.get_cloned(lin) ?? fail QueryFault.Invalid
+        cones.push(ready.cones[i])
+        cases.push(ready.cases[i].clone())
+    }
+    let gn = ready.graph.len()
+    let keep = Vec.filled<bool>(gn, false)
+    let work: Vec<u64> = []
+    for lin in lins {
+        let i = index.by_node.get_cloned(.Member { def: lin }) ?? fail QueryFault.Invalid
+        if !keep[i] { keep[i] = true; work.push(i) }
+    }
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        for e in ready.graph[cur].summary.callees.view_of() {
+            let tn: Option<CloseNode> = match e {
+                .Concrete { def } => .Some(.Member { def })
+                .Inst { req } => .Some(.Inst { memo: req.memo })
+                .Runtime { .. } => .None
+            }
+            if tn is .Some(node) {
+                if index.by_node.get_cloned(node) is .Some(j) && !keep[j] { keep[j] = true; work.push(j) }
+            }
+        }
+        for c in ready.graph[cur].summary.consts.view_of() {
+            if index.by_node.get_cloned(.Member { def: c }) is .Some(j) && !keep[j] { keep[j] = true; work.push(j) }
+        }
+    }
+    let graph: Vec<ClosedNodeEntry> = []
+    let has_tape = for c in cases { if c.plan.has_tape { break true } } else { false }
+    let keep_ids = Set.new<blood.link.UnitId>()
+    for i in 0..gn {
+        if keep[i] {
+            let _ = keep_ids.insert(ready.graph[i].summary.id)
+            graph.push(ready.graph[i].clone())
+        }
+    }
+    for uid in ready.runtime.view_of() { let _ = keep_ids.insert(uid) }
+    for uid in ready.native_units.view_of() { let _ = keep_ids.insert(uid) }
+    if has_tape {
+        for uid in ready.prop_runtime_units.view_of() { let _ = keep_ids.insert(uid) }
+    }
+    let units: Vec<DevRow> = []
+    for row in ready.units.view_of() {
+        if keep_ids.contains(row.id) { units.push(row.clone()) }
+    }
+    let request = LinkRequest { roots: .Tests { tests: lins.clone() }, target: ready.request.target.clone() }
+    LinkInputs {
+        request, units, graph, cones, cases,
+        runtime: ready.runtime.clone(),
+        native_roots: ready.native_roots.clone(),
+        native_units: ready.native_units.clone(),
+        prop_runtime: if has_tape { ready.prop_runtime.clone() } else { [] },
+        prop_runtime_units: if has_tape { ready.prop_runtime_units.clone() } else { [] },
+    }
+}
+
+priv fn slice_cached_cohort_link(links: Map<blood_core.Product, LinkInputs>, indexes: Map<blood_core.Product, CohortLinkIndex>, product: blood_core.Product, lins: Vec<blood.ingest.Lineage>) -> LinkInputs fails { QueryFault } {
+    let .Some(ready) = links.get_view(product) else { fail QueryFault.MissingFacet }
+    let .Some(index) = indexes.get_view(product) else { fail QueryFault.MissingFacet }
+    slice_cohort_link(ready, index, lins)?
+}
+
+/// Build a canonical, verified `SelectedTestBatch` for `ids` directly from a selected cohort
+/// `Group(d).Link` product on this clean pinned session (opening `.LinkInputs` lazily once).
+pub fn QuerySession.selected_test_batch(mut cs: QuerySession, source: blood_core.Product, ids: Vec<blood_core.DefId>) -> SelectedTestBatch needs { std.sys.Fs } fails { QueryFault } {
+    live_fence(cs)?
+    if !(cs.reader.scope is .Roots) || ids.len() == 0 { fail QueryFault.Invalid }
+    let link_prod = selected_root(cs, source)?
+    if !(link_prod.subject is .Group(_)) { fail QueryFault.Invalid }
+    let lins = close_sort_lineages([as_lineage(id) for id in ids])
+    if lins.len() != ids.len() { fail QueryFault.Invalid }
+    let linked = try ensure_dev_link(mut cs.reader, link_prod)
+    unwrap_session_read(mut cs, move linked)?
+    ensure_cohort_index(mut cs, link_prod)?
+    let link = slice_cached_cohort_link(cs.reader.links, cs.cohort_index, link_prod, lins)?
+    let products: Vec<blood_core.Product> = [member_product(as_id(lin), .Test) for lin in lins]
+    live_fence(cs)?
+    SelectedTestBatch { source: link_prod, products, link }
+}
+
+/// Fetch settled `UnitInput` rows for a `SelectedTestBatch`, checking each row against the
+/// cohort `source` `Group(d).Link` that authorized `(row.id, row.stamp)`.
+pub fn QuerySession.selected_batch_inputs(mut cs: QuerySession, batch: SelectedTestBatch, rows: Vec<DevRow>) -> Vec<compiler.UnitInput> needs { std.sys.Fs } fails { QueryFault } {
+    live_fence(cs)?
+    if !(cs.reader.scope is .Roots) || batch.products.len() == 0 { fail QueryFault.Invalid }
+    let link = selected_root(cs, batch.source)?
+    if !(link.subject is .Group(_)) { fail QueryFault.Invalid }
+    let got = try read_selected_inputs(mut cs.reader, link, rows.view_of())
+    let inputs = unwrap_session_read(mut cs, move got)?
+    live_fence(cs)?
+    inputs
+}

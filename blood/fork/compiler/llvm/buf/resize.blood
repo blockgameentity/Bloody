@@ -1,0 +1,744 @@
+/// Buffer fill helpers and `push_buf_resize` IR emission for headerless 24-byte `buf<T>`.
+/// Covers `BufPop`, `BufTruncate`, `BufDropFrom`, `BufGrowU8`, `BufCopyBytes`, `BufStrView`, and `BufFilled`.
+namespace compiler;
+
+/// [[FillZero]] for element type `elem_ty` whose value is the SSA operand `elem`: integer and
+/// bool literals are decided from their immediate spelling, constant floats are decided from `lit`
+/// when supplied (via `reg_const`), and dynamic `%` registers are decided at run time.
+pub fn fill_zero(m: BirModule, elem_ty: u32, elem: str, lit: Option<BirLiteral> = .None) -> FillZero {
+    let reg = elem.starts_with("%")
+    match m.types[elem_ty.to_u64()] {
+        BirTypeNode.Scalar { scalar } => if is_float(scalar) {
+            if lit is .Some(BirLiteral.Scalar { scalar: ls, bits }) && ls == scalar {
+                return match scalar {
+                    BirScalar.F16 | BirScalar.F32 | BirScalar.F64 => if mask_scalar(bits, scalar) == 0u64 { FillZero.Literal } else { FillZero.Loop }
+                    _ => FillZero.Loop
+                }
+            } else if !reg { FillZero.Loop } else {
+                let int_ty: str = match scalar {
+                    BirScalar.F16 => "i16",
+                    BirScalar.F32 => "i32",
+                    BirScalar.F64 => "i64",
+                    _ => "",
+                }
+                if int_ty.len() > 0u64 { FillZero.RuntimeFloat { float_ty: llvm_scalar(scalar), int_ty } } else { FillZero.Loop }
+            }
+        } else if elem == "0" { FillZero.Literal } else if reg { FillZero.Runtime { ty: llvm_scalar(scalar), zero: "0" } } else { FillZero.Loop }
+        BirTypeNode.Bool => if elem == "false" { FillZero.Literal } else if reg { FillZero.Runtime { ty: "i1", zero: "false" } } else { FillZero.Loop }
+        _ => FillZero.Loop
+    }
+}
+
+/// Whether `elem_ty` is a single-byte fill element (`u8`, `i8` or `bool`): a buffer of `count`
+/// such items is `count` contiguous bytes, so non-zero fills lower to one `llvm.memset` while
+/// literal and runtime-zero fills keep [[std.rt.buf_alloc_zeroed_buf]]'s lazy OS pages.
+pub fn byte_fill_elem(m: BirModule, elem_ty: u32, abi_size: u64) -> bool {
+    if abi_size != 1u64 { return false }
+    match m.types[elem_ty.to_u64()] {
+        BirTypeNode.Bool => true,
+        BirTypeNode.Scalar { scalar } => llvm_scalar(scalar) == "i8",
+        _ => false
+    }
+}
+
+/// One `buf_filled` allocation of `count` items of `size` bytes into `h` (a `ptr`).
+priv struct BufFilledAllocSpec { priv h: view str, priv sym: view str, priv wide: view str, priv count: view str, priv size: view str, priv site: view str }
+
+priv fn buf_filled_alloc(mut out: str, fe: FnEmitter, spec: BufFilledAllocSpec) {
+    out.push("  ")
+    out.push(spec.h)
+    out.push("_i = call fastcc i64 ")
+    out.push(spec.sym)
+    out.push("(i64 ")
+    out.push(spec.count)
+    out.push(", i64 ")
+    out.push(spec.size)
+    out.push(", ")
+    out.push(spec.wide)
+    out.push("i64 ")
+    out.push(spec.site)
+    out.push(")")
+    push_inst_end(mut out, fe)
+    inst_ir1(mut out, fe, "  ~0 = inttoptr i64 ~0_i to ptr", spec.h)
+}
+
+/// Bulk one-byte `buf_filled` store of `count` items into `h` via `llvm.memset`, branching to
+/// `bfstore_<n>`.
+priv fn buf_filled_memset(mut out: str, fe: FnEmitter, m: BirModule, n: u64, h: str, elem_ty: u32, elem_ssa: str, count: str) {
+    if m.types[elem_ty.to_u64()] is BirTypeNode.Bool {
+        let bfb = ir_id("%bfb_", n)
+        inst_ir2(mut out, fe, "  ~0 = zext i1 ~1 to i8", bfb, elem_ssa)
+        inst_ir3(mut out, fe, "  call void @llvm.memset.p0.i64(ptr nonnull align 1 ~0, i8 ~1, i64 ~2, i1 false)", h, bfb, count)
+    } else {
+        inst_ir3(mut out, fe, "  call void @llvm.memset.p0.i64(ptr nonnull align 1 ~0, i8 ~1, i64 ~2, i1 false)", h, elem_ssa, count)
+    }
+    push_ir_br(mut out, fe, ir_id("bfstore_", n))
+}
+
+/// Loop id, entry block, target pointer, element, and count inputs for [[buf_filled_loop]].
+@derive(Copy)
+priv struct BufFilledLoopSpec { priv n: u64, priv entry: view str, priv h: view str, priv elem_ty: u32, priv elem: u32, priv count: view str }
+
+/// The per-item init loop over `spec.h`, entered from block `spec.entry`, leaving through
+/// `bflatch_<n>` to `bfstore_<n>`.
+priv fn buf_filled_loop(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, spec: BufFilledLoopSpec) fails { BodyGap } {
+    let BufFilledLoopSpec { n, entry, h, elem_ty, elem, count } = spec
+    let ty = mem_ty(m, mut memo, elem_ty)
+    fe.looped = true
+    let nid = ir_id("", n)
+    let bfloop = ir_id("bfloop_", n)
+    let bflatch = ir_id("bflatch_", n)
+    push_ir_br(mut out, fe, bfloop)
+    push_ir_label(mut out, bfloop)
+    inst_ir3(mut out, fe, "  %bfi_~0 = phi i64 [0, %~1], [%bfnext_~0, %~2]", nid, entry, bflatch)
+    emit_unsigned_gep(mut out, fe, ir_id("%bfp_", n), ir_id("%bfpi_", n), ty, h, ir_id("%bfi_", n))
+    init_value(mut out, mut fe, c, m, mut memo, elem, ir_id("%bfp_", n), CopyMode.Deep)?
+    push_ir_br(mut out, fe, bflatch)
+    push_ir_label(mut out, bflatch)
+    inst_ir1(mut out, fe, "  %bfnext_~0 = add nuw i64 %bfi_~0, 1", nid)
+    let bfend = ir_id("%bfend_", n)
+    inst_ir3(mut out, fe, "  ~0 = icmp eq i64 %bfnext_~1, ~2", bfend, nid, count)
+    push_ir_cond_br(mut out, fe, bfend, ir_id("bfstore_", n), bfloop)
+}
+
+/// Extracts the element type id from a `BirTypeNode.Buf` type id, failing with `reason` otherwise.
+priv fn buf_resize_elem(m: BirModule, ty: u32, reason: view str) -> u32 fails { BodyGap } {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Buf { elem } => elem
+        _ => fail BodyGap { reason: "${reason}" }
+    }
+}
+
+/// Fail-closed validation of a buffer element in these `BodyGap`-returning resize emitters:
+/// validates type IDs, layout, and buffer ownership via the shared glue helpers, so a missing
+/// nominal or type row (`ValueReach.Unknown`) fails instead of reading as non-owning.
+priv fn resize_elem_owns(m: BirModule, elem: u32, mut abi: AbiMemo) -> bool fails { BodyGap } {
+    check_type_ids_in_bounds(m, mut abi, elem, "buf element")?
+    let _ = layout_or_gap(m, mut abi, elem, "buf element")?
+    require_owns_buf(m, elem, mut abi, "buf element")?
+}
+
+priv fn push_buf_pop(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, place: BirPlace, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let elem = body_reg_ty(c, dst)
+    // Fail closed before reading the element layout.
+    let elem_owns = resize_elem_owns(m, elem, mut memo.abi)?
+    let elem_lty = mem_ty(m, mut memo, elem)
+    // Pop never writes into the backing buffer: when `elem` owns nothing (`!elem_owns`),
+    // reading `ptr[len - 1]` and decrementing the handle's inline `len` leaves a static
+    // `.rodata` block (`cap == 0`) intact. `drop` and `retain` stay no-ops on `cap == 0`,
+    // and any later write, push or grow still detaches (even when popped to `len == 0`).
+    let in_place = buf_never_static(c, place) || !elem_owns
+    let (cow_sym, cow_site): (str, str) = if in_place { ("", "") } else { buf_cow_at(mut fe, c, m, mut memo, ty)? }
+    let n = fresh_tmp(mut fe)
+    let (ph, pl, pc): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bop", n), p)
+    if !(bounds is Bounds.Proved) {
+        emit_ir1(mut out, fe, "  %bopz_~n = icmp eq i64 ~0, 0\n  br i1 %bopz_~n, label %bo_trap_~n, label %bo_ok_~n~T\nbo_trap_~:", n, pl)
+        rt_bounds_trap_idx(mut out, mut fe, "0", pl)
+        emit_ir0(mut out, fe, "bo_ok_~:", n)
+    }
+    emit_ir1(mut out, fe, "  %bonl_~n = sub nuw i64 ~0, 1\n", n, pl)
+    if !in_place { emit_ir1(mut out, fe, "  %bosh_~n = icmp eq i64 ~0, 0\n", n, pc) }
+    let last_ptr = ir_id("%bolast_", n)
+    emit_unsigned_gep(mut out, fe, last_ptr, ir_id("%bonli_", n), elem_lty, ph, ir_id("%bonl_", n))
+    push_load(mut out, fe, c, m, mut memo, dst, last_ptr)?
+    if in_place {
+        emit_ir1(mut out, fe, "  br label %bo_uniq_~n\nbo_uniq_~:  %bonl_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 %bonl_~n, ptr %bonl_~n_lp, align 8\n  br label %bo_done_~n\nbo_done_~:", n, p)
+    } else {
+        emit_ir1(mut out, fe, "  br i1 %bosh_~n, label %bo_cow_~n, label %bo_uniq_~n~T\nbo_uniq_~:  %bonl_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 %bonl_~n, ptr %bonl_~n_lp, align 8\n  br label %bo_done_~n\nbo_cow_~:", n, p)
+        let bt: str = ir_id("boc_", n)
+        let bl: str = ir_id("%bonl_", n)
+        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: ph, len: bl, cap: pc, sym: cow_sym, site: cow_site })
+        glue_retain(mut out, mut fe, c, m, mut memo, elem, ir_id("%areg_", dst.to_u64()))?
+        emit_ir0(mut out, fe, "  br label %bo_done_~n\nbo_done_~:", n)
+    }
+}
+
+priv fn push_buf_truncate(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, len: u32) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let elem = buf_resize_elem(m, ty, "truncate expects buffer")?
+    let elem_owns = resize_elem_owns(m, elem, mut memo.abi)?
+    let elem_lty = mem_ty(m, mut memo, elem)
+    // Truncate never writes into the backing buffer when `elem` owns nothing (`!elem_owns`):
+    // storing the smaller `want` into the handle's inline `len` leaves a static `.rodata`
+    // block (`cap == 0`) intact with no elements to drop. `drop` and `retain` stay no-ops
+    // on `cap == 0`, and any later write, push or grow still detaches (even at `len == 0`).
+    let in_place = buf_never_static(c, place) || !elem_owns
+    let (cow_sym, cow_site): (str, str) = if in_place { ("", "") } else { buf_cow_at(mut fe, c, m, mut memo, ty)? }
+    let want = reg_ssa(fe, len)
+    let n = fresh_tmp(mut fe)
+    let (uh, old_len, cap): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bt", n), p)
+    // Every live `buf<T>` satisfies `len == 0 || ptr != null` (see `compiler/llvm/buf.blood`),
+    // so `want uge old_len` already skips empty `{ null, 0, 0 }` handles and guarantees `uh` is
+    // non-null in `bt_cut_`.
+    emit_ir2(mut out, fe, "  %btge_~n = icmp uge i64 ~0, ~1\n  br i1 %btge_~n, label %bt_done_~n, label %bt_cut_~n\nbt_cut_~:", n, want, old_len)
+    if in_place {
+        emit_ir0(mut out, fe, "  br label %bt_uniq_~n\nbt_uniq_~:", n)
+    } else {
+        emit_ir1(mut out, fe, "  %btsh_~n = icmp eq i64 ~0, 0\n  br i1 %btsh_~n, label %bt_cow_~n, label %bt_uniq_~n\nbt_cow_~:", n, cap)
+        // Clearing a static (`cap == 0`) buffer of owning elements drops nothing (the block is
+        // immutable `.rodata`, never freed) and writes the canonical empty handle `{ null, 0, 0 }`
+        // without allocating (matches `asm/native/seq.blood` and `eval/value.blood`).
+        emit_ir1(mut out, fe, "  %btz_~n = icmp eq i64 ~0, 0\n  br i1 %btz_~n, label %bt_zero_~n, label %bt_copy_~n\nbt_zero_~:", n, want)
+        buf_handle_store(mut out, fe, BufHandleSpec { tag: ir_id("%btzs_", n), p, ptr: "null", len: "0", cap: "0" })
+        emit_ir0(mut out, fe, "  br label %bt_done_~n\nbt_copy_~:", n)
+        let bt: str = ir_id("btc_", n)
+        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: uh, len: want, cap, sym: cow_sym, site: cow_site })
+        emit_ir0(mut out, fe, "  br label %bt_done_~n\nbt_uniq_~:", n)
+    }
+    if elem_owns {
+        fe.looped = true
+        emit_ir4(mut out, fe, "  br label %bt_loop_~n\nbt_loop_~:%btk_~n = phi i64 [ ~0, %bt_uniq_~n ], [ %btk1_~n, %bt_latch_~n ]~r%btc_~n = icmp ult i64 %btk_~n, ~1~rbr i1 %btc_~n, label %bt_body_~n, label %bt_set_~n~rbt_body_~:", n, want, old_len, elem_lty, uh)
+        emit_unsigned_gep(mut out, fe, ir_id("%btep_", n), ir_id("%btepi_", n), elem_lty, uh, ir_id("%btk_", n))
+        glue_drop(mut out, mut fe, c, m, mut memo, elem, ir_id("%btep_", n))?
+        emit_ir0(mut out, fe, "  br label %bt_latch_~n\nbt_latch_~:%btk1_~n = add nuw i64 %btk_~n, 1\nbr label %bt_loop_~n~rbt_set_~:", n)
+    }
+    emit_ir2(mut out, fe, "  %btl_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 ~1, ptr %btl_~n_lp, align 8\n  br label %bt_done_~n\nbt_done_~:", n, p, want)
+}
+
+priv fn push_buf_drop_from(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, start: u32) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    // The items below `start` were moved out one at a time (`BufGet { take }`), so they are
+    // not this block's to release: the rest are, and the block then holds none. A static
+    // block gave every take a copy and keeps its items; an empty handle has none. The
+    // drop that follows frees the block itself.
+    let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let elem = buf_resize_elem(m, ty, "buf_drop_from expects buffer")?
+    let elem_owns = resize_elem_owns(m, elem, mut memo.abi)?
+    let elem_lty = mem_ty(m, mut memo, elem)
+    // With recoverable handles a take copies too, so the block still owns every item.
+    let from: str = if c.recoverable_handles { "0" } else { reg_ssa(fe, start) }
+    let n = fresh_tmp(mut fe)
+    let nid = ir_id("", n)
+    let bdf_done = ir_id("bdf_done_", n)
+    let bdf_own = ir_id("bdf_own_", n)
+    let (uh, old_len, cap): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bdf", n), p)
+    let bdfnul = ir_id("%bdfnul_", n)
+    push_ir_icmp(mut out, fe, bdfnul, IcmpPred.Eq, "ptr", uh, "null")
+    let bdfst = ir_id("%bdfst_", n)
+    push_ir_icmp(mut out, fe, bdfst, IcmpPred.Eq, "i64", cap, "0")
+    let bdfskip = ir_id("%bdfskip_", n)
+    inst_ir3(mut out, fe, "  ~0 = or i1 ~1, ~2", bdfskip, bdfnul, bdfst)
+    push_ir_cond_br(mut out, fe, bdfskip, bdf_done, bdf_own)
+    push_ir_label(mut out, bdf_own)
+    if elem_owns {
+        fe.looped = true
+        let bdf_loop = ir_id("bdf_loop_", n)
+        let bdf_latch = ir_id("bdf_latch_", n)
+        push_ir_br(mut out, fe, bdf_loop)
+        push_ir_label(mut out, bdf_loop)
+        inst_ir4(mut out, fe, "  %bdfk_~0 = phi i64 [ ~1, %~2 ], [ %bdfk1_~0, %~3 ]", nid, from, bdf_own, bdf_latch)
+        let bdfk = ir_id("%bdfk_", n)
+        let bdfc = ir_id("%bdfc_", n)
+        push_ir_icmp(mut out, fe, bdfc, IcmpPred.Ult, "i64", bdfk, old_len)
+        let bdf_body = ir_id("bdf_body_", n)
+        let bdf_set = ir_id("bdf_set_", n)
+        push_ir_cond_br(mut out, fe, bdfc, bdf_body, bdf_set)
+        push_ir_label(mut out, bdf_body)
+        let bdfep = ir_id("%bdfep_", n)
+        let bdfepi = ir_id("%bdfepi_", n)
+        emit_unsigned_gep(mut out, fe, bdfep, bdfepi, elem_lty, uh, bdfk)
+        glue_drop(mut out, mut fe, c, m, mut memo, elem, bdfep)?
+        push_ir_br(mut out, fe, bdf_latch)
+        push_ir_label(mut out, bdf_latch)
+        inst_ir1(mut out, fe, "  %bdfk1_~0 = add nuw i64 %bdfk_~0, 1", nid)
+        push_ir_br(mut out, fe, bdf_loop)
+        push_ir_label(mut out, bdf_set)
+    }
+    inst_ir3(mut out, fe, "  %bdfl_~0_lp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", nid, handle_ty(), p)
+    inst_ir1(mut out, fe, "  store i64 0, ptr %bdfl_~0_lp, align 8", nid)
+    push_ir_br(mut out, fe, bdf_done)
+    push_ir_label(mut out, bdf_done)
+}
+
+priv fn push_buf_grow_u8(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, used: u32, new_cap: u32, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let used_ssa = reg_ssa(fe, used)
+    let cap_ssa = reg_ssa(fe, new_cap)
+    let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let stack_handle = buf_stack_handle(c, fe, m, place, ty, BufHandleAccess.Write)
+    let elem = buf_resize_elem(m, ty, "grow expects buffer")?
+    let bytes = type_size_align(m, mut memo.abi, elem).size
+    let byte_buffer = m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
+    let n = fresh_tmp(mut fe)
+    let (uh, len, cap): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bgw", n), p)
+    if !(bounds is Bounds.Proved) {
+        emit_ir2(mut out, fe, "  %bgwoob_~n = icmp ugt i64 ~0, ~1\n  br i1 %bgwoob_~n, label %bgw_trap_~n, label %bgw_ok_~n~T\nbgw_trap_~:", n, used_ssa, len)
+        rt_bounds_trap(mut out, mut fe)
+        emit_ir0(mut out, fe, "bgw_ok_~:", n)
+    }
+    emit_ir3(mut out, fe, "  %bgwgt_~n = icmp ugt i64 ~0, ~1\n  %bgwtgt_~n = select i1 %bgwgt_~n, i64 ~0, i64 ~1\n  %bgwz_~n = icmp eq i64 %bgwtgt_~n, 0\n  br i1 %bgwz_~n, label %bgw_done_~n, label %bgw_nz_~n\nbgw_nz_~:  %bgwfull_~n = icmp ugt i64 %bgwtgt_~n, ~2\n  br i1 %bgwfull_~n, label %bgw_alloc_~n, label %bgw_inpl_~n~T\nbgw_inpl_~:", n, cap_ssa, len, cap)
+    if stack_handle { assume_buf_separate_storage(mut out, fe, uh, p) }
+    if byte_buffer {
+        emit_ir1(mut out, fe, "  %bgwtgt_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 %bgwtgt_~n, ptr %bgwtgt_~n_lp, align 8\n", n, p)
+    }
+    emit_ir1(mut out, fe, "  br label %bgw_done_~n\nbgw_alloc_~:  %bgwdc_~n = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 ~0, i64 2)\n  %bgwgcov_~n = extractvalue { i64, i1 } %bgwdc_~n, 1\n  %bgwdcv_~n = extractvalue { i64, i1 } %bgwdc_~n, 0\n  %bgwsafe_~n = select i1 %bgwgcov_~n, i64 %bgwtgt_~n, i64 %bgwdcv_~n\n  %bgwgtc_~n = icmp ugt i64 %bgwtgt_~n, %bgwsafe_~n\n  %bgwbig_~n = select i1 %bgwgtc_~n, i64 %bgwtgt_~n, i64 %bgwsafe_~n\n  %bgwzcap_~n = icmp eq i64 ~0, 0\n  %bgwgc_~n = select i1 %bgwzcap_~n, i64 %bgwtgt_~n, i64 %bgwbig_~n\n", n, cap)
+    let site = rt_site(mut out, mut fe)
+    let (sym, wide) = buf_rt_symbol(m, memo, "std.rt.buf_regrow_u8_val", type_size_align(m, mut memo.abi, elem).size, type_size_align(m, mut memo.abi, elem).align)?
+    let data = rt_address(mut out, mut fe, uh)
+    let used_or_elem: str = if byte_buffer { used_ssa } else { ir_id("", bytes) }
+    emit_ir4(mut out, fe, "  %bgwv_~n = call fastcc { i64, i64, i64 } ~0(i64 ~1, i64 ~2, i64 ~3, i64 ", n, sym, data, len, cap)
+    // Keep `noinline` without `cold`: `~T` above weights the branch cold when dynamic, while
+    // call-site `cold` makes LLVM mark callers `cold minsize` when a grow is proved taken.
+    if byte_buffer {
+        emit_ir3(mut out, fe, "~0, i64 %bgwgc_~n, i1 true, ~2i64 ~1) noinline\n  %bgwd_~n = extractvalue { i64, i64, i64 } %bgwv_~n, 0\n  %bgwl_~n = extractvalue { i64, i64, i64 } %bgwv_~n, 1\n  %bgwq_~n = extractvalue { i64, i64, i64 } %bgwv_~n, 2\n  %bgwn_~n = inttoptr i64 %bgwd_~n to ptr\n  %bgw_ok_cap_~n = icmp uge i64 %bgwq_~n, %bgwgc_~n\n  call void @llvm.assume(i1 %bgw_ok_cap_~n)\n  %bgw_ok_len_~n = icmp uge i64 %bgwl_~n, %bgwtgt_~n\n  call void @llvm.assume(i1 %bgw_ok_len_~n)\n  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %bgwn_~n) ]\n", n, used_or_elem, site, wide)
+    } else {
+        emit_ir3(mut out, fe, "~0, i64 %bgwgc_~n, i1 false, ~2i64 ~1) noinline\n  %bgwd_~n = extractvalue { i64, i64, i64 } %bgwv_~n, 0\n  %bgwq_~n = extractvalue { i64, i64, i64 } %bgwv_~n, 2\n  %bgwn_~n = inttoptr i64 %bgwd_~n to ptr\n  %bgw_ok_cap_~n = icmp uge i64 %bgwq_~n, %bgwgc_~n\n  call void @llvm.assume(i1 %bgw_ok_cap_~n)\n  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %bgwn_~n) ]\n", n, used_or_elem, site, wide)
+    }
+    let new_len: str = if byte_buffer { ir_id("%bgwl_", n) } else { len.clone() }
+    let bgws = ir_id("%bgws_", n)
+    let bgwn = ir_id("%bgwn_", n)
+    let bgwq = ir_id("%bgwq_", n)
+    if stack_handle { assume_buf_separate_storage(mut out, fe, bgwn, p) }
+    buf_handle_store(mut out, fe, BufHandleSpec { tag: bgws, p, ptr: bgwn, len: new_len, cap: bgwq })
+    emit_ir0(mut out, fe, "  br label %bgw_done_~n\nbgw_done_~:", n)
+}
+
+/// Destination place, item offsets, optional source, count, and bounds for [[push_buf_copy_bytes]].
+@derive(Copy)
+priv struct BufCopyBytesSpec { priv place: view BirPlace, priv to_reg: u32, priv from_reg: u32, priv source: Option<u32>, priv size_reg: u32, priv bounds: Bounds }
+
+priv fn push_buf_copy_bytes(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, spec: BufCopyBytesSpec) fails { BodyGap } {
+    let BufCopyBytesSpec { place, to_reg, from_reg, source, size_reg, bounds } = spec
+    invalidate_union_caps(mut out, fe, place)
+    let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
+    let elem = buf_resize_elem(m, ty, "copy expects a buffer")?
+    if resize_elem_owns(m, elem, mut memo.abi)? { fail BodyGap { reason: "buf_copy_bytes over an element that owns memory (str, buf, Vec): the move would duplicate the owner, so the element-wise path must run" } }
+    let stride = type_size_align(m, mut memo.abi, elem).size
+    let at = reg_ssa(fe, to_reg)
+    let from = reg_ssa(fe, from_reg)
+    let count = reg_ssa(fe, size_reg)
+    let n = fresh_tmp(mut fe)
+    let (hdr, blen, bcap): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bc", n), p)
+    let src: str = ""; let len = blen.clone()
+    match source {
+        Option.Some(r) => if m.types[body_reg_ty(c, r).to_u64()] is BirTypeNode.Str {
+            if stride != 1 { fail BodyGap { reason: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
+            let s = rt_str_parts(mut out, mut fe, r); src = s.ptr; len = s.len
+        } else {
+            let v = reg_ssa(fe, r)
+            emit_ir1(mut out, fe, "  %bc_src_~n = extractvalue {ptr, i64} ~0, 0\n  %bc_size_~n = extractvalue {ptr, i64} ~0, 1\n", n, v)
+            src = ir_id("%bc_src_", n); len = ir_id("%bc_size_", n)
+        }
+        Option.None => ()
+    }
+    let stride_s = ir_id("", stride)
+    emit_ir4(mut out, fe, "  %bc_ato_~n = mul i64 ~0, ~3\n  %bc_fromo_~n = mul i64 ~1, ~3\n  %bc_cnt_~n = mul i64 ~2, ~3\n", n, at, from, count, stride_s)
+    // An item offset times the stride is the byte offset every GEP below takes. On a
+    // `stride > 1` element that product can pass `i64::MAX`, which makes the `inbounds`
+    // GEP `poison` even when the item bounds check passes: gate each factor against
+    // `i64::MAX / stride` first (LLVM folds the compare away when it can prove it, and a
+    // byte buffer's stride of one has no such gate at all). `PtrWidth.B32` additionally
+    // requires each byte offset and each offset + count inside Wasm's 4 GiB linear memory,
+    // which is what makes the `i32` truncation in [[emit_unsigned_gep]] exact.
+    let ovf: str = ""
+    if stride > 1u64 {
+        emit_ir4(mut out, fe, "  %bc_oa_~n = icmp ugt i64 ~0, ~3\n  %bc_ob_~n = icmp ugt i64 ~1, ~3\n  %bc_oc_~n = icmp ugt i64 ~2, ~3\n  %bc_oa1_~n = or i1 %bc_oa_~n, %bc_ob_~n\n  %bc_oab_~n = or i1 %bc_oa1_~n, %bc_oc_~n\n", n, at, from, count, ir_id("", 9223372036854775807u64 / stride))
+        ovf = ir_id("%bc_oab_", n)
+    }
+    if fe.ptr_width is PtrWidth.B32 {
+        if stride > 0u64 {
+            emit_ir3(mut out, fe, "  %bc_b1_~n = icmp ugt i64 ~0, 4294967295\n  %bc_b2_~n = icmp ugt i64 ~1, 4294967295\n  %bc_b3_~n = icmp ugt i64 ~2, 4294967295\n", n, ir_id("%bc_ato_", n), ir_id("%bc_fromo_", n), ir_id("%bc_cnt_", n))
+            emit_ir3(mut out, fe, "  %bc_b4_~n = add i64 ~0, ~1\n  %bc_b5_~n = add i64 ~2, ~1\n", n, ir_id("%bc_ato_", n), ir_id("%bc_cnt_", n), ir_id("%bc_fromo_", n))
+            emit_ir0(mut out, fe, "  %bc_b6_~n = icmp ugt i64 %bc_b4_~n, 4294967295\n  %bc_b7_~n = icmp ugt i64 %bc_b5_~n, 4294967295\n", n)
+            let prev: str = if ovf.len() > 0 { ovf.clone() } else { "false" }
+            emit_ir1(mut out, fe, "  %bc_b8_~n = or i1 %bc_b1_~n, %bc_b2_~n\n  %bc_b9_~n = or i1 %bc_b3_~n, %bc_b6_~n\n  %bc_ba_~n = or i1 %bc_b9_~n, %bc_b7_~n\n  %bc_bb_~n = or i1 %bc_b8_~n, %bc_ba_~n\n  %bc_bc_~n = or i1 ~0, %bc_bb_~n\n", n, prev)
+            ovf = ir_id("%bc_bc_", n)
+        }
+    }
+    emit_ir2(mut out, fe, "  %bc_st_~n = icmp eq i64 ~1, 0\n  %bc_ext_~n = select i1 %bc_st_~n, i64 ~0, i64 ~1\n", n, blen, bcap)
+    if !(bounds is Bounds.Proved) {
+        emit_ir2(mut out, fe, "  %bc_short_dst~n = icmp ult i64 %bc_ext_~n, ~0\n  %bc_max_dst~n = sub i64 %bc_ext_~n, ~0\n  %bc_far_dst~n = icmp ugt i64 ~1, %bc_max_dst~n\n  %bc_bad_dst~n = or i1 %bc_short_dst~n, %bc_far_dst~n\n", n, count, at)
+        emit_ir3(mut out, fe, "  %bc_short_src~n = icmp ult i64 ~0, ~1\n  %bc_max_src~n = sub i64 ~0, ~1\n  %bc_far_src~n = icmp ugt i64 ~2, %bc_max_src~n\n  %bc_bad_src~n = or i1 %bc_short_src~n, %bc_far_src~n\n", n, len, count, from)
+        emit_ir2(mut out, fe, "  %bc_hole_~n = icmp ugt i64 ~0, ~1\n  %bc_bad_~n = or i1 %bc_bad_dst~n, %bc_bad_src~n\n  %bc_stop0_~n = or i1 %bc_bad_~n, %bc_hole_~n\n", n, at, blen)
+        if ovf.len() > 0 {
+            emit_ir1(mut out, fe, "  %bc_stop_~n = or i1 %bc_stop0_~n, ~0\n  br i1 %bc_stop_~n, label %bc_trap_~n, label %bc_ok_~n~T\nbc_trap_~:", n, ovf)
+        } else {
+            emit_ir0(mut out, fe, "  br i1 %bc_stop0_~n, label %bc_trap_~n, label %bc_ok_~n~T\nbc_trap_~:", n)
+        }
+        rt_bounds_trap(mut out, mut fe)
+        emit_ir0(mut out, fe, "bc_ok_~:", n)
+    } else if ovf.len() > 0 {
+        emit_ir1(mut out, fe, "  br i1 ~0, label %bc_trap_~n, label %bc_ok_~n~T\nbc_trap_~:", n, ovf)
+        rt_bounds_trap(mut out, mut fe)
+        emit_ir0(mut out, fe, "bc_ok_~:", n)
+    }
+    emit_ir1(mut out, fe, "  %bc_zero_~n = icmp eq i64 ~0, 0\n  br i1 %bc_zero_~n, label %bc_done_~n, label %bc_body_~n\nbc_body_~:", n, count)
+    let h = if buf_never_static(c, place) { hdr } else {
+        let (cow, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
+        buf_static_guard(mut out, mut fe, "bc", n, p, hdr, blen, bcap, cow, site, ir_id("bc_body_", n), ir_id("bc_mv_", n), false)
+    }
+    if buf_stack_handle(c, fe, m, place, ty, BufHandleAccess.Write) { assume_buf_separate_storage(mut out, fe, h, p) }
+    if src.len() == 0 { src = h.clone() }
+    emit_unsigned_gep(mut out, fe, ir_id("%bc_to_p_", n), ir_id("%bc_to_pi_", n), "i8", h, ir_id("%bc_ato_", n))
+    emit_unsigned_gep(mut out, fe, ir_id("%bc_from_p_", n), ir_id("%bc_from_pi_", n), "i8", src, ir_id("%bc_fromo_", n))
+    emit_ir0(mut out, fe, "  call void @llvm.memmove.p0.p0.i64(ptr align 1 %bc_to_p_~n, ptr align 1 %bc_from_p_~n, i64 %bc_cnt_~n, i1 false)\n", n)
+    emit_ir4(mut out, fe, "  %bc_nl_~n = add i64 ~0, ~1\n  %bc_gr_~n = icmp ugt i64 %bc_nl_~n, ~2\n  br i1 %bc_gr_~n, label %bc_len_~n, label %bc_done_~n\nbc_len_~:  %bc_nl_~n_lp = getelementptr inbounds ~h, ptr ~3, i64 0, i32 1\n  store i64 %bc_nl_~n, ptr %bc_nl_~n_lp, align 8\n  br label %bc_done_~n\nbc_done_~:", n, at, count, blen, p)
+}
+
+priv fn push_buf_str_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, place: BirPlace, from: u32, to: u32, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
+    let dst_ty = body_reg_ty(c, dst)
+    let dst_view = m.types[dst_ty.to_u64()] is BirTypeNode.View
+    let from_ssa = reg_ssa(fe, from)
+    let to_ssa = reg_ssa(fe, to)
+    let (raw_p, raw_ty): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+    let (p, _): (str, u32) = deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty)
+    let n = fresh_tmp(mut fe)
+    let (uh, len, _): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bv", n), p)
+    emit_ir1(mut out, fe, "  %bvnul_~n = icmp eq ptr ~0, null\n  br i1 %bvnul_~n, label %bv_empty_~n, label %bv_hdr_~n\nbv_empty_~:", n, uh)
+    if !(bounds is Bounds.Proved) {
+        emit_ir2(mut out, fe, "  %bvef_~n = icmp eq i64 ~0, 0\n  %bvet_~n = icmp eq i64 ~1, 0\n  %bveok_~n = and i1 %bvef_~n, %bvet_~n\n  br i1 %bveok_~n, label %bv_nil_~n, label %bv_etrap_~n~E\nbv_etrap_~:", n, from_ssa, to_ssa)
+        rt_bounds_trap(mut out, mut fe)
+    } else {
+        emit_ir0(mut out, fe, "  br label %bv_nil_~n\n", n)
+    }
+    emit_ir0(mut out, fe, "bv_hdr_~:", n)
+    if !(bounds is Bounds.Proved) {
+        emit_ir3(mut out, fe, "  %bva_~n = icmp ugt i64 ~0, ~1\n  %bvb_~n = icmp ugt i64 ~1, ~2\n  %bvoob_~n = or i1 %bva_~n, %bvb_~n\n  br i1 %bvoob_~n, label %bv_trap_~n, label %bv_ok_~n~T\nbv_trap_~:", n, from_ssa, to_ssa, len)
+        rt_bounds_trap(mut out, mut fe)
+        emit_ir0(mut out, fe, "bv_ok_~:", n)
+    }
+    emit_ir3(mut out, fe, "  %bvnl_~n = sub i64 ~1, ~0\n  %bvz_~n = icmp eq i64 %bvnl_~n, 0\n  br i1 %bvz_~n, label %bv_nil_~n, label %bv_view_~n\nbv_nil_~:  br label %bv_done_~n\nbv_view_~:", n, from_ssa, to_ssa, uh)
+    emit_unsigned_gep(mut out, fe, ir_id("%bvptr_", n), ir_id("%bvptri_", n), "i8", uh, from_ssa)
+    let addr = rt_address(mut out, mut fe, ir_id("%bvptr_", n))
+    let vid = fresh_tmp(mut fe)
+    let sym = rt_symbol_in(m, memo, "std.rt.str_utf8_valid")?
+    let valid = ir_id("%valid_", vid)
+    emit_ir3(mut out, fe, "  ~0 = call fastcc i1 ~1(i64 ~2, i64 %bvnl_~n)\n  br i1 ~0, label %bv_utf8_~n, label %bv_bad_~n~E\nbv_bad_~:", n, valid, sym, addr)
+    push_body_trap(mut out, mut fe, pos_origin(fe), BirTrapKind.Utf8Boundary)
+    emit_ir0(mut out, fe, "bv_utf8_~:  br label %bv_done_~n\nbv_done_~:  %bvsp_~n = phi ptr [ @.str_nl, %bv_nil_~n ], [ %bvptr_~n, %bv_utf8_~n ]\n  %bvsl_~n = phi i64 [ 0, %bv_nil_~n ], [ %bvnl_~n, %bv_utf8_~n ]\n", n)
+    if dst_view {
+        let w = fresh_tmp(mut fe)
+        emit_ir2(mut out, fe, "  %stsv0_~0 = insertvalue { ptr, i64 } poison, ptr %bvsp_~n, 0\n  ~1 = insertvalue { ptr, i64 } %stsv0_~0, i64 %bvsl_~n, 1\n", n, ir_id("", w), reg_ssa(fe, dst))
+    } else if !c.ownership.regs[dst.to_u64()].borrowed {
+        let caddr = rt_address(mut out, mut fe, ir_id("%bvsp_", n))
+        let csite = rt_site(mut out, mut fe)
+        rt_str_copy_result(mut out, mut fe, m, memo, dst, caddr, ir_id("%bvsl_", n), csite)?
+    } else {
+        let w = fresh_tmp(mut fe)
+        if fe.ptr_width is PtrWidth.B32 {
+            emit_ir3(mut out, fe, "  %stsv0_~0 = insertvalue ~s poison, ptr %bvsp_~n, 0\n  %stsv0b_~0 = insertvalue ~s %stsv0_~0, i32 0, 1\n  %stsv1_~0 = insertvalue ~s %stsv0b_~0, i64 %bvsl_~n, 2\n  %stsv2_~0 = insertvalue ~s %stsv1_~0, i64 ~2, 3\n  store ~s %stsv2_~0, ptr %areg_~1, align 8\n", n, ir_id("", w), ir_id("", dst.to_u64()), str_cap_borrowed_word())
+        } else {
+            emit_ir3(mut out, fe, "  %stsv0_~0 = insertvalue ~s poison, ptr %bvsp_~n, 0\n  %stsv1_~0 = insertvalue ~s %stsv0_~0, i64 %bvsl_~n, 1\n  %stsv2_~0 = insertvalue ~s %stsv1_~0, i64 ~2, 2\n  store ~s %stsv2_~0, ptr %areg_~1, align 8\n", n, ir_id("", w), ir_id("", dst.to_u64()), str_cap_borrowed_word())
+        }
+    }
+}
+
+/// Limits for the aggregate `Vec.filled` runtime zero check: an element whose layout is at most
+/// 128 bytes with at most 16 scalar leaves at nesting depth 8 and at most 128 visited type nodes
+/// branches between the zeroing allocator and the plain allocator plus the per-item init loop.
+priv const ZERO_AGG_MAX_BYTES: u64 = 128u64
+priv const ZERO_AGG_MAX_LEAVES: u64 = 16u64
+priv const ZERO_AGG_MAX_DEPTH: u64 = 8u64
+priv const ZERO_AGG_MAX_VISITS: u64 = 128u64
+
+/// Byte width of one loaded leaf in the aggregate zero check. Floats and booleans are loaded as
+/// raw unsigned integers of their memory width so `+0.0`/`false` (all zero bits) match zero while
+/// `-0.0`, NaN payloads, signaling NaNs and any non-zero byte take the plain fill loop without
+/// float canonicalization or `i1` poison.
+@derive(Copy)
+priv enum ZeroLeafKind { Int8, Int16, Int32, Int64 }
+
+/// Byte size of one [[ZeroLeafKind]].
+priv fn zero_leaf_bytes(kind: ZeroLeafKind) -> u64 {
+    match kind {
+        ZeroLeafKind.Int8 => 1u64,
+        ZeroLeafKind.Int16 => 2u64,
+        ZeroLeafKind.Int32 => 4u64,
+        ZeroLeafKind.Int64 => 8u64,
+    }
+}
+
+/// One scalar value leaf inside an aggregate at byte offset `off` from the aggregate start.
+@derive(Copy)
+priv struct ZeroLeaf { priv off: u64, priv align: u64, priv kind: ZeroLeafKind }
+
+/// The alignment a load of `leaf_align` at byte `off` from a value of ABI alignment `base_align`
+/// may carry: both alignments are powers of two, so it is their minimum reduced by halves until it
+/// divides `off` (`1` when either input is zero or not a power of two).
+priv fn agg_zero_leaf_align(base_align: u64, off: u64, leaf_align: u64) -> u64 {
+    if base_align == 0u64 || leaf_align == 0u64 { return 1u64 }
+    if (base_align & (base_align - 1u64)) != 0u64 || (leaf_align & (leaf_align - 1u64)) != 0u64 { return 1u64 }
+    let al = if base_align < leaf_align { base_align } else { leaf_align }
+    while al > 1u64 && (off & (al - 1u64)) != 0u64 { al = al / 2u64 }
+    al
+}
+
+/// Raw integer load width covering every bit of `scalar` in memory.
+priv fn scalar_zero_leaf(scalar: BirScalar) -> ZeroLeafKind {
+    match scalar {
+        BirScalar.U8 | BirScalar.I8 => ZeroLeafKind.Int8,
+        BirScalar.U16 | BirScalar.I16 | BirScalar.F16 => ZeroLeafKind.Int16,
+        BirScalar.U32 | BirScalar.I32 | BirScalar.F32 => ZeroLeafKind.Int32,
+        BirScalar.U64 | BirScalar.I64 | BirScalar.F64 => ZeroLeafKind.Int64,
+    }
+}
+
+/// Collects the scalar value leaves of `ty` into `out` at `base_off` bytes from its start,
+/// refusing with `false` any layout that is not a plain non-union, non-linear aggregate of scalars,
+/// bools, fieldless enums, tuples, arrays and structs within the size, leaf, depth and visit
+/// limits (`visits` caps traversal across shared zero-sized type DAGs). Padding bytes are never
+/// leaves; a missing definition row or a layout that fails to plan is refused rather than treated
+/// as zero-sized.
+priv fn collect_agg_zero_leaves(m: BirModule, mut abi: AbiMemo, ty: u32, base_off: u64, depth: u64, mut visits: u64, mut out: Vec<ZeroLeaf>) -> bool {
+    if visits >= ZERO_AGG_MAX_VISITS || depth > ZERO_AGG_MAX_DEPTH || ty.to_u64() >= m.types.len() || base_off > ZERO_AGG_MAX_BYTES { return false }
+    visits = visits + 1u64
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => true
+        BirTypeNode.Bool => {
+            if base_off >= ZERO_AGG_MAX_BYTES || out.len() >= ZERO_AGG_MAX_LEAVES { return false }
+            out.push(ZeroLeaf { off: base_off, align: 1u64, kind: ZeroLeafKind.Int8 })
+            true
+        }
+        BirTypeNode.Scalar { scalar } => {
+            let kind = scalar_zero_leaf(scalar)
+            let sa = type_size_align(m, mut abi, ty)
+            if sa.size != zero_leaf_bytes(kind) || sa.size > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - sa.size { return false }
+            if out.len() >= ZERO_AGG_MAX_LEAVES { return false }
+            out.push(ZeroLeaf { off: base_off, align: sa.align, kind })
+            true
+        }
+        BirTypeNode.Struct { def } => {
+            let .Some(row) = memo_struct_row(abi, def) else { return false }
+            let s = m.structs[row.to_u64()]
+            if s.repr is BirRepr.Union || s.linear { return false }
+            let .Some(sp) = struct_plan(m, mut abi, def) else { return false }
+            let n = s.fields.len()
+            if sp.offsets.len() != n { return false }
+            for i in 0..n {
+                // The scalar walk assumes ordinary Blood widths and array strides.
+                if compact_c_words(m, abi, s.repr, s.fields[i].ty) is .Some { return false }
+                let off = sp.offsets[i]
+                if off > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - off { return false }
+                if !collect_agg_zero_leaves(m, mut abi, s.fields[i].ty, base_off + off, depth + 1u64, mut visits, mut out) { return false }
+            }
+            true
+        }
+        BirTypeNode.Tuple { items } => {
+            let .Some(tp) = tuple_plan(m, mut abi, ty) else { return false }
+            let n = items.len()
+            if tp.offsets.len() != n { return false }
+            for i in 0..n {
+                let off = tp.offsets[i]
+                if off > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - off { return false }
+                if !collect_agg_zero_leaves(m, mut abi, items[i], base_off + off, depth + 1u64, mut visits, mut out) { return false }
+            }
+            true
+        }
+        BirTypeNode.Array { elem, len } => {
+            // Zero-length arrays hold zero instances; `resize_elem_owns` and `interior_mut` already check `elem`.
+            if len == 0u32 { return true }
+            let .Some(elem_tl) = type_layout(m, mut abi, elem) else { return false }
+            if elem_tl.size == 0u64 { return collect_agg_zero_leaves(m, mut abi, elem, base_off, depth + 1u64, mut visits, mut out) }
+            if len.to_u64() > ZERO_AGG_MAX_LEAVES || elem_tl.size > ZERO_AGG_MAX_BYTES { return false }
+            for i in 0..len.to_u64() {
+                let step = i * elem_tl.size
+                if step > ZERO_AGG_MAX_BYTES || base_off > ZERO_AGG_MAX_BYTES - step { return false }
+                if !collect_agg_zero_leaves(m, mut abi, elem, base_off + step, depth + 1u64, mut visits, mut out) { return false }
+            }
+            true
+        }
+        BirTypeNode.Enum { def } => {
+            let .Some(row) = memo_enum_row(abi, def) else { return false }
+            if m.enums[row.to_u64()].linear { return false }
+            let .Some(layout) = enum_layout(m, mut abi, def) else { return false }
+            if !(layout.encoding is EnumEncoding.Fieldless) { return false }
+            let tl = scalar_layout(layout.tag)
+            let kind = scalar_zero_leaf(layout.tag)
+            if layout.total.size == 0u64 || layout.total.size > ZERO_AGG_MAX_BYTES || layout.tag_size != tl.size || tl.size != zero_leaf_bytes(kind) || tl.size > layout.total.size || base_off > ZERO_AGG_MAX_BYTES - layout.total.size { return false }
+            if out.len() >= ZERO_AGG_MAX_LEAVES { return false }
+            let tag_align = if tl.align < layout.total.align { tl.align } else { layout.total.align }
+            out.push(ZeroLeaf { off: base_off, align: tag_align, kind })
+            true
+        }
+        _ => false
+    }
+}
+
+/// The scalar leaves whose runtime zero check decides whether an aggregate `Vec.filled` element
+/// may take the zeroing allocator: empty unless `elem_ty` is a sized, non-owning, non-interior-mut
+/// register-cell aggregate whose reachable type ids and layouts are all known.
+priv fn agg_zero_leaves(m: BirModule, mut abi: AbiMemo, elem_ty: u32, esa: TypeLayout) -> Vec<ZeroLeaf> {
+    if esa.size == 0u64 || esa.size > ZERO_AGG_MAX_BYTES || elem_ty.to_u64() >= m.types.len() { return [] }
+    if !uses_reg_cell(m, mut abi, elem_ty) { return [] }
+    if interior_mut(m, mut abi, elem_ty) { return [] }
+    let owns: bool = try { resize_elem_owns(m, elem_ty, mut abi)? } catch { BodyGap { .. } => true }
+    if owns { return [] }
+    let out: Vec<ZeroLeaf> = []
+    let visits: u64 = 0u64
+    if !collect_agg_zero_leaves(m, mut abi, elem_ty, 0u64, 0u64, mut visits, mut out) { return [] }
+    out
+}
+
+/// Emits the aggregate runtime zero check at `%areg_<elem>`: one raw integer load per scalar leaf
+/// at its exact byte offset and safe alignment, each zero-extended to `i64` and ORed into one value
+/// compared equal to zero by `%bfzt_<n>`. Padding bytes are never read. Requires non-empty `leaves`
+/// (falls back to `false` if empty).
+priv fn emit_agg_zero_cmp(mut out: str, fe: FnEmitter, n: u64, elem: u32, base_align: u64, leaves: Vec<ZeroLeaf>, bfzt: view str) {
+    if leaves.len() == 0u64 {
+        push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, "i64", "1", "0")
+        return
+    }
+    let base = ir_id("%areg_", elem.to_u64())
+    // `body/places.blood`'s `ptr_idx_ty` is `priv`; match its width spelling here.
+    let idx_ty: str = if fe.ptr_width is PtrWidth.B32 { "i32" } else { "i64" }
+    let acc: str = ""
+    for li in 0..leaves.len() {
+        let leaf = leaves[li]
+        let al = agg_zero_leaf_align(base_align, leaf.off, leaf.align)
+        let lp: str = if leaf.off == 0u64 {
+            base
+        } else {
+            let gep = ir_id2("%bfap_", n, li)
+            out.push("  ")
+            out.push(gep)
+            out.push(" = getelementptr inbounds i8, ptr ")
+            out.push(base)
+            out.push(", ")
+            out.push(idx_ty)
+            out.push(" ")
+            out.push_u64(leaf.off)
+            push_inst_end(mut out, fe)
+            gep
+        }
+        let w = ir_id2("%bfaw_", n, li)
+        match leaf.kind {
+            ZeroLeafKind.Int8 => {
+                let raw = ir_id2("%bfar_", n, li)
+                push_ir_load(mut out, fe, raw, "i8", lp, al)
+                inst_ir2(mut out, fe, "  ~0 = zext i8 ~1 to i64", w, raw)
+            }
+            ZeroLeafKind.Int16 => {
+                let raw = ir_id2("%bfar_", n, li)
+                push_ir_load(mut out, fe, raw, "i16", lp, al)
+                inst_ir2(mut out, fe, "  ~0 = zext i16 ~1 to i64", w, raw)
+            }
+            ZeroLeafKind.Int32 => {
+                let raw = ir_id2("%bfar_", n, li)
+                push_ir_load(mut out, fe, raw, "i32", lp, al)
+                inst_ir2(mut out, fe, "  ~0 = zext i32 ~1 to i64", w, raw)
+            }
+            ZeroLeafKind.Int64 => push_ir_load(mut out, fe, w, "i64", lp, al),
+        }
+        if li == 0u64 {
+            acc = w
+        } else {
+            let orv = ir_id2("%bfao_", n, li)
+            inst_ir3(mut out, fe, "  ~0 = or i64 ~1, ~2", orv, acc, w)
+            acc = orv
+        }
+    }
+    push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, "i64", acc, "0")
+}
+
+priv fn push_buf_filled(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, elem_ty: u32, elem: u32, r: u32) fails { BodyGap } {
+    let esa = type_size_align(m, mut memo.abi, elem_ty)
+    let elem_ssa = reg_ssa(fe, elem)
+    let fill = fill_zero(m, elem_ty, elem_ssa, reg_const(fe, elem))
+    let site = rt_site(mut out, mut fe)
+    let n = fresh_tmp(mut fe)
+    let count = reg_ssa(fe, r)
+    if fe.ptr_width is PtrWidth.B32 {
+        emit_ir2(mut out, fe, "  %bfz_~n = icmp eq i64 ~0, 0\n  br i1 %bfz_~n, label %bfempty_~n, label %bfalloc_~n\nbfempty_~:  store i64 0, ptr %areg_~1, align 8\n  store ~h zeroinitializer, ptr %areg_~1, align 8\n  br label %bfdone_~n\nbfalloc_~:", n, count, ir_id("", dst.to_u64()))
+    } else {
+        emit_ir2(mut out, fe, "  %bfz_~n = icmp eq i64 ~0, 0\n  br i1 %bfz_~n, label %bfempty_~n, label %bfalloc_~n\nbfempty_~:  store ~h zeroinitializer, ptr %areg_~1, align 8\n  br label %bfdone_~n\nbfalloc_~:", n, count, ir_id("", dst.to_u64()))
+    }
+    let size = ir_id("", esa.size)
+    let hdr = ir_id("%b1h_", n)
+    let byte_fill: bool = byte_fill_elem(m, elem_ty, esa.size)
+    let agg_leaves: Vec<ZeroLeaf> = if fill is FillZero.Loop && esa.size > 0u64 && !byte_fill && elem.to_u64() < c.f.reg_types.len() && body_reg_ty(c, elem) == elem_ty {
+        agg_zero_leaves(m, mut memo.abi, elem_ty, esa)
+    } else {
+        []
+    }
+    let runtime = fill is FillZero.Runtime || fill is FillZero.RuntimeFloat || agg_leaves.len() > 0u64
+    let bfstore = ir_id("bfstore_", n)
+    if fill is FillZero.Literal {
+        let (zsym, wide) = buf_rt_symbol(m, memo, "std.rt.buf_alloc_zeroed_buf", esa.size, esa.align)?
+        buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: hdr, sym: zsym, wide, count, size, site })
+        push_ir_br(mut out, fe, bfstore)
+    } else if runtime {
+        // Runtime scalar, float and aggregate zero checks share the empty-count branch above,
+        // the site and the item size; the zero arm takes the zeroing allocator and the two meet
+        // in a phi over the block pointer.
+        let (zsym, zwide) = buf_rt_symbol(m, memo, "std.rt.buf_alloc_zeroed_buf", esa.size, esa.align)?
+        let (psym, pwide) = buf_rt_symbol(m, memo, "std.rt.buf_alloc_exact_buf", esa.size, esa.align)?
+        let bfzt = ir_id("%bfzt_", n)
+        match fill {
+            FillZero.RuntimeFloat { float_ty, int_ty } => {
+                let bfb = ir_id("%bfb_", n)
+                inst_ir4(mut out, fe, "  ~0 = bitcast ~1 ~2 to ~3", bfb, float_ty, elem_ssa, int_ty)
+                push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, int_ty, bfb, "0")
+            }
+            FillZero.Runtime { ty, zero } => push_ir_icmp(mut out, fe, bfzt, IcmpPred.Eq, ty, elem_ssa, zero),
+            _ => emit_agg_zero_cmp(mut out, fe, n, elem, esa.align, agg_leaves, bfzt)
+        }
+        let bfzal = ir_id("bfzal_", n)
+        let bfpal = ir_id("bfpal_", n)
+        push_ir_cond_br(mut out, fe, bfzt, bfzal, bfpal)
+        push_ir_label(mut out, bfzal)
+        let zhdr = ir_id("%b1hz_", n)
+        buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: zhdr, sym: zsym, wide: zwide, count, size, site })
+        push_ir_br(mut out, fe, bfstore)
+        push_ir_label(mut out, bfpal)
+        let phdr = ir_id("%b1hp_", n)
+        buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: phdr, sym: psym, wide: pwide, count, size, site })
+        if byte_fill {
+            buf_filled_memset(mut out, fe, m, n, phdr, elem_ty, elem_ssa, count)
+        } else {
+            let entry = bfpal
+            buf_filled_loop(mut out, mut fe, c, m, mut memo, BufFilledLoopSpec { n, entry, h: phdr, elem_ty, elem, count })?
+        }
+    } else {
+        let (psym, wide) = buf_rt_symbol(m, memo, "std.rt.buf_alloc_exact_buf", esa.size, esa.align)?
+        buf_filled_alloc(mut out, fe, BufFilledAllocSpec { h: hdr, sym: psym, wide, count, size, site })
+        if esa.size == 0 {
+            push_ir_br(mut out, fe, bfstore)
+        } else if byte_fill {
+            buf_filled_memset(mut out, fe, m, n, hdr, elem_ty, elem_ssa, count)
+        } else {
+            let entry = "bfalloc_$n"
+            buf_filled_loop(mut out, mut fe, c, m, mut memo, BufFilledLoopSpec { n, entry, h: hdr, elem_ty, elem, count })?
+        }
+    }
+    push_ir_label(mut out, bfstore)
+    if runtime {
+        let ppred = if byte_fill { "bfpal_$n" } else { "bflatch_$n" }
+        inst_ir3(mut out, fe, "  ~0 = phi ptr [ %b1hz_~1, %bfzal_~1 ], [ %b1hp_~1, %~2 ]", hdr, ir_id("", n), ppred)
+    }
+    let areg = ir_id("%areg_", dst.to_u64())
+    buf_handle_store(mut out, fe, BufHandleSpec { tag: hdr, p: areg, ptr: hdr, len: count, cap: count })
+    emit_ir0(mut out, fe, "  br label %bfdone_~n\nbfdone_~:", n)
+}
+
+/// Resize ops on headerless 24-byte `{ ptr, len, cap }` buffers. A `BufGrowU8` states the
+/// regrow helper's postconditions (the block is live, holds at least the capacity asked for, a
+/// byte grow returns `len == target` and hence `>= %bgwtgt`, and a non-byte grow keeps `len`) so
+/// LLVM keeps `len < cap` across a reserve and folds trailing truncates. Those are
+/// `std.rt.buf_regrow_u8_val`'s own `ensures` clause, checked inside the runtime at every return,
+/// so a regression there traps instead of deleting the bounds traps this assume guards.
+///
+/// `BufCopyBytes` counts items of the buffer's element and multiplies them by its stride, so one
+/// `memmove` appends or shifts any bitwise item (`Vec<u64>`, `Vec<bool>`, a plain struct): the
+/// bounds are items too, against capacity when the write runs past `len`, and the write then
+/// stores the new length (a bulk append into capacity the caller reserved). A byte buffer's stride
+/// is one, so LLVM folds the multiplication into the byte offsets its moves always had. The move is
+/// an inline `llvm.memmove` (overlap-safe, so `copy_within` shifts either way), reached only past
+/// the `count == 0` branch, so it never sees a null or dangling empty slice. An element
+/// that owns memory (`str`, `buf`, `Vec`) has no bulk move — it would duplicate the owner — so the
+/// emitter refuses it and the element-wise path runs.
+pub fn push_buf_resize(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
+    match op {
+        BirOp.BufPop { dst, place, bounds } => push_buf_pop(mut out, mut fe, c, m, mut memo, dst, place, bounds)?
+        BirOp.BufTruncate { place, len } => push_buf_truncate(mut out, mut fe, c, m, mut memo, place, len)?
+        BirOp.BufDropFrom { place, start } => push_buf_drop_from(mut out, mut fe, c, m, mut memo, place, start)?
+        BirOp.BufGrowU8 { place, used, new_cap, bounds } => push_buf_grow_u8(mut out, mut fe, c, m, mut memo, place, used, new_cap, bounds)?
+        BirOp.BufCopyBytes { place, at, from, src, count, bounds } => push_buf_copy_bytes(mut out, mut fe, c, m, mut memo, BufCopyBytesSpec { place, to_reg: at, from_reg: from, source: src, size_reg: count, bounds })?
+        BirOp.BufStrView { dst, place, from, to, bounds } => push_buf_str_view(mut out, mut fe, c, m, mut memo, dst, place, from, to, bounds)?
+        BirOp.BufFilled { dst, elem_ty, elem, count } => push_buf_filled(mut out, mut fe, c, m, mut memo, dst, elem_ty, elem, count)?
+        _ => fail BodyGap { reason: "buffer resize emitter received a foreign op" }
+    }
+}

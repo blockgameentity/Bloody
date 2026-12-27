@@ -1,0 +1,1038 @@
+namespace bsed
+
+/// Host-level operations missing from `std.sys.Stdio` and `std.sys.Fs` today:
+/// byte-exact writes to standard error (`w /dev/stderr`, preserving non-UTF-8 bytes, `-z` NUL
+/// records, and chomped final lines without `Stdio.eprintln`'s trailing newline) and applying
+/// POSIX permission bits to an open `-i` temporary descriptor across `umask`.
+pub service SedHost {
+    fn write_err(bytes: [u8]) fails { std.sys.IoError };
+    fn chmod_temp(fd: std.os.Fd, mode: u32);
+}
+
+/// Pure no-op [[SedHost]] for in-memory slice runners that never touch host descriptors.
+pub layer NullSedHost: SedHost {
+    fn write_err(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
+}
+
+// ---------------------------------------------------------------------------
+// `std.sys.Fs` / `std.sys.Stdio` helpers
+// ---------------------------------------------------------------------------
+
+/// Closes every descriptor in `fds`, ignoring secondary close errors on cleanup paths.
+priv fn close_fd_vec_quiet(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for fd in move fds {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Closes every descriptor in `fds`, returning the first close error (`code: 4`) while still
+/// closing any remaining descriptors.
+priv fn close_fd_vec_checked(move fds: Vec<std.os.Fd>) -> Option<SedError> needs { std.sys.Fs } {
+    let err: Option<SedError> = .None
+    for fd in move fds {
+        let ok: bool = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok && (err is .None) {
+            err = .Some(make_error_code("close error", 4u8))
+        }
+    }
+    err
+}
+
+/// Opens `path` read-only through `std.sys.Fs` and refuses directories up front so both the fast
+/// plans and the VM report `Is a directory` consistently at open time.
+priv fn io_open_read_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e.with_path(path)
+        },
+    }
+    if st.kind is .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(.IsDir, path)
+    }
+    fd
+}
+
+/// Opens (creating and truncating) `path` for writing with POSIX mode `0666` before the umask,
+/// as GNU sed opens every `w` target at startup.
+priv fn io_open_write_fd(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails {
+    SedError,
+} {
+    try {
+        std.sys.Fs.open_mode_os(path, .Truncate, 438)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let shown = path.display_safe()
+            fail make_error_code("couldn't open file $shown: ${kind.message()}", 4)
+        },
+    }
+}
+
+/// Writes all of `data` to `fd`, failing `SedError` (`code: 4`) on any error.
+priv fn io_write_fd_or_fail(fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { SedError } {
+    if data.len == 0u64 { return }
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("write error", 4u8),
+    }
+}
+
+/// Writes all of `data` to standard output, answering `.BrokenPipe` if the reader closed it and
+/// failing `SedError` (`code: 4`) on any other write error.
+priv fn io_write_stdout_status(data: [u8]) -> WriteStatus needs { std.sys.Stdio } fails { SedError } {
+    if data.len == 0u64 { return .Ok }
+    try {
+        std.sys.Stdio.write_out(data)?
+        WriteStatus.Ok
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe {
+            WriteStatus.BrokenPipe
+        } else {
+            fail make_error_code("write error", 4u8)
+        },
+    }
+}
+
+/// Writes all of `data` byte-for-byte to standard error via [[SedHost]], failing `SedError`
+/// (`code: 4`) on any write error.
+priv fn io_write_stderr_or_fail(data: [u8]) needs { SedHost } fails { SedError } {
+    if data.len == 0u64 { return }
+    try {
+        SedHost.write_err(data)?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("write error", 4u8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OutWriter
+// ---------------------------------------------------------------------------
+
+/// The sink every print path writes into: standard output (`fd_slot` empty, routed through
+/// `std.sys.Stdio.write_out`) or an `-i` temporary file (`fd_slot` holding its owned `std.os.Fd`,
+/// routed through `std.sys.Fs.write_all`). Writes gather in an `IO_BUF_CAP` buffer; a transfer of
+/// `IO_BUF_CAP / 4` bytes or more goes straight to the sink, so a large block is never copied twice.
+///
+/// Every write either lands or fails `SedError`, for the fast plans and the VM alike. The one
+/// quiet stop is stdout's reader going away: that latches `broken_pipe` and every later write
+/// answers `.BrokenPipe` without another syscall. An `-i` temporary has no reader to lose, so any
+/// write failure there aborts the edit before `commit`.
+@derive(Eq, Copy)
+priv enum OutSink {
+    Stdout,
+    File,
+    SyncedFile,
+    Buffer,
+}
+
+pub struct OutWriter {
+    sink: OutSink,
+    fd_slot: Vec<std.os.Fd>,
+    buf: std.bytes.Bytes,
+    unbuffered: bool,
+    broken_pipe: bool,
+}
+
+/// A buffered writer on standard output.
+pub fn OutWriter.stdout(buffering: Buffering) -> OutWriter {
+    OutWriter {
+        sink: .Stdout,
+        fd_slot: Vec.new_linear<std.os.Fd>(),
+        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+        unbuffered: buffering is .Unbuffered,
+        broken_pipe: false,
+    }
+}
+
+/// A buffered writer taking ownership of an open file descriptor (flushed, not synced, on `close`).
+pub fn OutWriter.for_fd(move fd: std.os.Fd, buffering: Buffering) -> OutWriter {
+    let slot: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    slot.push_linear(move fd)
+    OutWriter {
+        sink: .File,
+        fd_slot: move slot,
+        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+        unbuffered: buffering is .Unbuffered,
+        broken_pipe: false,
+    }
+}
+
+/// A buffered writer taking ownership of an `-i` temporary descriptor, synced with
+/// `SyncMode.Stable` before `close` returns.
+priv fn OutWriter.for_synced_fd(move fd: std.os.Fd, buffering: Buffering) -> OutWriter {
+    let w = OutWriter.for_fd(move fd, buffering)
+    w.sink = .SyncedFile
+    w
+}
+
+/// An in-memory writer that retains every written byte in `buf` without touching `Stdio` or `Fs` (for tests).
+priv fn out_writer_buffer() -> OutWriter {
+    OutWriter {
+        sink: .Buffer,
+        fd_slot: Vec.new_linear<std.os.Fd>(),
+        buf: std.bytes.Bytes.new(),
+        unbuffered: false,
+        broken_pipe: false,
+    }
+}
+
+/// Appends any bytes accumulated in `w.buf` to `dst` and clears `w.buf`.
+priv fn out_writer_drain_into(mut w: OutWriter, mut dst: std.bytes.Bytes) {
+    if w.buf.len() > 0u64 {
+        dst.push_bytes(w.buf.view_of())
+        w.buf.clear()
+    }
+}
+
+/// Whether this writer targets standard output rather than an owned `-i` file descriptor.
+pub fn OutWriter.is_stdout(w: OutWriter) -> bool {
+    w.sink is .Stdout
+}
+
+/// Writes `data` straight to the underlying sink and latches a broken pipe on stdout.
+priv fn OutWriter.raw_write(mut w: OutWriter, data: [u8]) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if w.fd_slot.is_empty_linear() {
+        let st: WriteStatus = try {
+            std.sys.Stdio.write_out(data)?
+            WriteStatus.Ok
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe {
+                WriteStatus.BrokenPipe
+            } else {
+                fail make_error_code("write error", 4u8)
+            },
+        }
+        if st is .BrokenPipe { w.broken_pipe = true }
+        return st
+    }
+    let fds: [std.os.Fd] = w.fd_slot.view_linear()
+    io_write_fd_or_fail(fds[0], data)?
+    .Ok
+}
+
+/// Hands `data` to the sink: buffered below `IO_BUF_CAP / 4`, direct at or above it.
+pub fn OutWriter.write_bytes(mut w: OutWriter, data: [u8]) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if w.broken_pipe { return .BrokenPipe }
+    if data.len == 0u64 { return .Ok }
+    if w.sink is .Buffer {
+        w.buf.push_bytes(data)
+        return .Ok
+    }
+    if w.unbuffered || data.len >= IO_BUF_CAP / 4u64 {
+        let pending: WriteStatus = w.flush()?
+        if pending is .BrokenPipe { return .BrokenPipe }
+        return w.raw_write(data)?
+    }
+    if w.buf.len() + data.len > IO_BUF_CAP {
+        let pending: WriteStatus = w.flush()?
+        if pending is .BrokenPipe { return .BrokenPipe }
+    }
+    w.buf.push_bytes(data)
+    .Ok
+}
+
+/// Empties the buffer into the sink. The buffer is cleared either way; a pipe that closed on
+/// stdout latches `broken_pipe` so the next write answers without touching the kernel.
+pub fn OutWriter.flush(mut w: OutWriter) -> WriteStatus needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    if w.sink is .Buffer { return .Ok }
+    if w.broken_pipe { return .BrokenPipe }
+    if w.buf.len() == 0u64 { return .Ok }
+    let st: WriteStatus = if w.fd_slot.is_empty_linear() {
+        try {
+            std.sys.Stdio.write_out(w.buf.view_of())?
+            WriteStatus.Ok
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe {
+                WriteStatus.BrokenPipe
+            } else {
+                w.buf.clear()
+                fail make_error_code("write error", 4u8)
+            },
+        }
+    } else {
+        let fds: [std.os.Fd] = w.fd_slot.view_linear()
+        try {
+            std.sys.Fs.write_all(fds[0], w.buf.view_of())?
+            WriteStatus.Ok
+        } catch {
+            std.sys.IoError { .. } => {
+                w.buf.clear()
+                fail make_error_code("write error", 4u8)
+            },
+        }
+    }
+    w.buf.clear()
+    if st is .BrokenPipe { w.broken_pipe = true }
+    st
+}
+
+/// Flushes any buffered bytes, syncs the owned descriptor to stable storage when created by
+/// `InPlaceTarget.begin`, and closes it. Still closes the descriptor if flushing or syncing fails,
+/// reporting the earliest `SedError` (`code: 4`) without masking it behind a secondary close error.
+pub fn OutWriter.close(move w: OutWriter) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let first_err: Option<SedError> = try {
+        let _ = w.flush()?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let sync: Option<std.os.SyncMode> = match w.sink {
+        .SyncedFile => .Some(.Stable),
+        .Stdout | .File | .Buffer => .None,
+    }
+    if first_err is .None {
+        if sync is .Some(mode) && !w.fd_slot.is_empty() {
+            let fds: [std.os.Fd] = w.fd_slot.view_of()
+            first_err = try {
+                std.sys.Fs.sync(fds[0], mode)?
+                .None
+            } catch {
+                std.sys.IoError { .. } => .Some(make_error_code("sync error", 4)),
+            }
+        }
+    }
+    let OutWriter { fd_slot, .. } = move w
+    if first_err is .Some(e) {
+        close_fd_vec_quiet(move fd_slot)
+        fail e
+    }
+    if close_fd_vec_checked(move fd_slot) is .Some(e) { fail e }
+}
+
+/// Closes the writer's owned descriptor (if any), ignoring close errors on abort paths.
+pub fn OutWriter.close_quiet(move w: OutWriter) needs { std.sys.Fs } {
+    let OutWriter { fd_slot, .. } = move w
+    close_fd_vec_quiet(move fd_slot)
+}
+
+// ---------------------------------------------------------------------------
+// WriteFileTable (`w`, `W`, `s///w`)
+// ---------------------------------------------------------------------------
+
+/// Where a `w`/`W`/`s///w` target routes its bytes: standard output, standard error, or an owned
+/// file descriptor in `WriteFileTable.fds`. Neither standard stream opens or closes a descriptor.
+@derive(Eq, Copy)
+priv enum WriteSink {
+    Stdout,
+    Stderr,
+    File { fd_idx: u64 },
+}
+
+/// Every `w` target of the program, opened and truncated once at startup so a later failing
+/// script never leaves a half-created file, each with its own `IO_BUF_CAP` staging buffer.
+pub struct WriteFileTable {
+    sinks: Vec<WriteSink>,
+    fds: Vec<std.os.Fd>,
+    bufs: Vec<std.bytes.Bytes>,
+    stdout_broken_pipe: bool,
+    unbuffered: bool,
+}
+
+/// Whether target `idx` routes to `/dev/stdout`.
+pub fn WriteFileTable.is_stdout(t: WriteFileTable, idx: WriteFileId) -> bool {
+    let i: u64 = idx.raw.to_u64()
+    i < t.sinks.len() && (t.sinks[i] is .Stdout)
+}
+
+/// Opens every `path` (truncating it, as GNU sed does even for a write never executed) and
+/// maps `/dev/stdout` and `/dev/stderr` to standard-stream sinks so standard streams are never closed.
+pub fn WriteFileTable.open_all(
+    paths: [std.path.OsPath],
+    buffering: Buffering,
+) -> WriteFileTable needs { std.sys.Fs } fails { SedError } {
+    let sinks: Vec<WriteSink> = Vec.with_capacity(paths.len())
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let raw = paths[i].view_of()
+        if std.bytes.eq(raw, b"/dev/stdout") {
+            sinks.push(.Stdout)
+        } else if std.bytes.eq(raw, b"/dev/stderr") {
+            sinks.push(.Stderr)
+        } else {
+            let opened: Result<std.os.Fd, SedError> = try {
+                .Ok(io_open_write_fd(paths[i])?)
+            } catch {
+                e => .Err(e),
+            }
+            match opened {
+                .Ok(fd) => {
+                    let fd_idx: u64 = fds.len_linear()
+                    fds.push_linear(move fd)
+                    sinks.push(.File { fd_idx })
+                },
+                .Err(err) => {
+                    close_fd_vec_quiet(move fds)
+                    fail err
+                },
+            }
+        }
+        bufs.push(std.bytes.Bytes.with_capacity(IO_BUF_CAP))
+    }
+    WriteFileTable { sinks, fds, bufs, stdout_broken_pipe: false, unbuffered: buffering is .Unbuffered }
+}
+
+/// Empties slot `i`'s buffer into its sink, then clears it.
+priv fn io_flush_write_slot(mut t: WriteFileTable, i: u64) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    if t.bufs[i].len() == 0u64 { return }
+    match t.sinks[i] {
+        .Stdout => {
+            if t.stdout_broken_pipe {
+                t.bufs[i].clear()
+                return
+            }
+            let res: Result<WriteStatus, SedError> = try {
+                .Ok(io_write_stdout_status(t.bufs[i].view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            t.bufs[i].clear()
+            match res {
+                .Ok(st) => if st is .BrokenPipe { t.stdout_broken_pipe = true },
+                .Err(err) => fail err,
+            }
+        },
+        .Stderr => {
+            let res: Option<SedError> = try {
+                io_write_stderr_or_fail(t.bufs[i].view_of())?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            t.bufs[i].clear()
+            if res is .Some(err) { fail err }
+        },
+        .File { fd_idx } => {
+            let fds: [std.os.Fd] = t.fds.view_linear()
+            let res: Option<SedError> = try {
+                io_write_fd_or_fail(fds[fd_idx], t.bufs[i].view_of())?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            t.bufs[i].clear()
+            if res is .Some(err) { fail err }
+        },
+    }
+}
+
+/// Appends one output line to target `idx`: `data`, then `sep` when `Some`.
+pub fn WriteFileTable.write_line(mut t: WriteFileTable, idx: WriteFileId, data: [u8], sep: Option<u8>) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let i: u64 = idx.raw.to_u64()
+    if i >= t.sinks.len() { fail make_error("write file index out of range") }
+    match t.sinks[i] {
+        .Stdout => {
+            if t.stdout_broken_pipe { return }
+            match sep {
+                .Some(b) => {
+                    t.bufs[i].clear()
+                    t.bufs[i].push_bytes(data)
+                    t.bufs[i].push_byte(b)
+                    io_flush_write_slot(mut t, i)?
+                },
+                .None => {
+                    let st: WriteStatus = io_write_stdout_status(data)?
+                    if st is .BrokenPipe { t.stdout_broken_pipe = true }
+                },
+            }
+        },
+        .Stderr => {
+            match sep {
+                .Some(b) => {
+                    t.bufs[i].clear()
+                    t.bufs[i].push_bytes(data)
+                    t.bufs[i].push_byte(b)
+                    io_flush_write_slot(mut t, i)?
+                },
+                .None => io_write_stderr_or_fail(data)?,
+            }
+        },
+        .File { fd_idx } => {
+            if data.len + 1u64 >= IO_BUF_CAP {
+                io_flush_write_slot(mut t, i)?
+                let fds: [std.os.Fd] = t.fds.view_linear()
+                io_write_fd_or_fail(fds[fd_idx], data)?
+                if sep is .Some(b) {
+                    let one: [u8; 1] = [b]
+                    io_write_fd_or_fail(fds[fd_idx], one)?
+                }
+                return
+            }
+            if t.bufs[i].len() + data.len + 1u64 > IO_BUF_CAP {
+                io_flush_write_slot(mut t, i)?
+            }
+            t.bufs[i].push_bytes(data)
+            if sep is .Some(b) { t.bufs[i].push_byte(b) }
+            if t.unbuffered {
+                io_flush_write_slot(mut t, i)?
+            }
+        },
+    }
+}
+
+priv fn io_flush_all_write_slots(mut t: WriteFileTable) -> Option<SedError> needs { std.sys.Fs, std.sys.Stdio, SedHost } {
+    let first_err: Option<SedError> = .None
+    for i in 0..t.sinks.len() {
+        let step: Option<SedError> = try {
+            io_flush_write_slot(mut t, i)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if (first_err is .None) && (step is .Some(_)) {
+            first_err = step
+        }
+    }
+    first_err
+}
+
+/// Empties every buffered `w` slot into its sink while keeping descriptors open and leaving
+/// caller-tracked pending separators intact. Returns the first write error, if any.
+pub fn WriteFileTable.flush_all(mut t: WriteFileTable) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    if io_flush_all_write_slots(mut t) is .Some(e) { fail e }
+}
+
+/// Empties every buffer and closes every descriptor this table opened.
+pub fn WriteFileTable.flush_and_close(move t: WriteFileTable) needs { std.sys.Fs, std.sys.Stdio, SedHost } fails { SedError } {
+    let flush_err: Option<SedError> = io_flush_all_write_slots(mut t)
+    let WriteFileTable { fds, .. } = move t
+    let close_err: Option<SedError> = close_fd_vec_checked(move fds)
+    if flush_err is .Some(e) { fail e }
+    if close_err is .Some(e) { fail e }
+}
+
+/// Closes every descriptor this table opened without flushing (error-abort cleanup).
+pub fn WriteFileTable.close_quiet(move t: WriteFileTable) needs { std.sys.Fs } {
+    let WriteFileTable { fds, .. } = move t
+    close_fd_vec_quiet(move fds)
+}
+
+// ---------------------------------------------------------------------------
+// ChunkSource
+// ---------------------------------------------------------------------------
+
+/// Where a whole-buffer scan gets its bytes: standard input (`fd_slot` empty) or an opened file
+/// (`fd_slot` holding its `std.os.Fd`), streamed through one `IO_BUF_CAP` buffer so peak RSS stays
+/// at a couple of buffers regardless of input size.
+pub struct ChunkSource {
+    fd_slot: Vec<std.os.Fd>,
+    buf: std.bytes.Bytes,
+}
+
+/// Standard input as a streaming source.
+pub fn ChunkSource.open_stdin() -> ChunkSource {
+    ChunkSource {
+        fd_slot: Vec.new_linear<std.os.Fd>(),
+        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+    }
+}
+
+/// Opens `path` for whole-buffer scanning: `-` is standard input and every other path opens
+/// through `std.sys.Fs`.
+pub fn ChunkSource.open_file(path: str) -> ChunkSource needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "-" { return ChunkSource.open_stdin() }
+    let fd: std.os.Fd = io_open_read_fd(path)?
+    let slot: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    slot.push_linear(move fd)
+    ChunkSource {
+        fd_slot: move slot,
+        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+    }
+}
+
+/// Appends one chunk read onto `s.buf` through `std.sys.Stdio` or `std.sys.Fs`; `0` is EOF.
+pub fn ChunkSource.read_more(mut s: ChunkSource) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    s.buf.reserve(IO_BUF_CAP)
+    try {
+        if s.fd_slot.is_empty_linear() {
+            std.sys.Stdio.read_in(mut s.buf)?
+        } else {
+            let fds: [std.os.Fd] = s.fd_slot.view_linear()
+            std.sys.Fs.read_some(fds[0], mut s.buf)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail make_error_code("read error: ${kind.message()}", 4u8),
+    }
+}
+
+/// Releases any descriptor this source owns, ignoring cleanup errors.
+pub fn ChunkSource.close_quiet(move s: ChunkSource) needs { std.sys.Fs } {
+    let ChunkSource { fd_slot, .. } = move s
+    close_fd_vec_quiet(move fd_slot)
+}
+
+// ---------------------------------------------------------------------------
+// LineReader
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+priv enum ReaderSource {
+    Closed,
+    Stdin,
+    File,
+    Memory,
+}
+
+/// What `LineReader.next_line` handed back: whether there was a line, whether it lacked its
+/// trailing separator, and the index of the input file it came from (so the caller can detect file
+/// boundaries, reset per-file state, and print `F`).
+@derive(Copy)
+pub struct LineReadResult {
+    has_line: bool = false,
+    chomped: bool = false,
+    file_idx: u64 = 0u64,
+}
+
+/// The multi-file line cursor behind `vm.blood`: combined (one stream over every file) or
+/// separate (`-s`) semantics. Records are read straight from the 256 KiB buffer without eager
+/// lookahead; end-of-stream and per-file EOF are probed lazily via `line_reader_at_end`.
+pub struct LineReader {
+    files: Vec<str>,
+    cur_file: u64,
+    source: ReaderSource,
+    fd_slot: Vec<std.os.Fd>,
+    buf: std.bytes.Bytes,
+    pos: u64,
+    fd_eof: bool,
+    sep: u8,
+    mode: RunMode,
+    had_error: bool,
+}
+
+/// A reader over `files` (an empty list means standard input). Files are opened on demand as
+/// records are read or when `line_reader_at_end` probes past the current file in combined mode.
+pub fn LineReader.new(files: [str], sep: LineSep, mode: RunMode) -> LineReader {
+    let own: Vec<str> = if files.len == 0u64 {
+        ["-"]
+    } else {
+        [f.clone() for f in files]
+    }
+    LineReader {
+        files: move own,
+        cur_file: 0u64,
+        source: .Closed,
+        fd_slot: Vec.new_linear<std.os.Fd>(),
+        buf: std.bytes.Bytes.with_capacity(IO_BUF_CAP),
+        pos: 0u64,
+        fd_eof: false,
+        sep: sep_byte(sep),
+        mode,
+        had_error: false,
+    }
+}
+
+/// A reader over an in-memory block (unit tests): no descriptor, every record already loaded.
+priv fn line_reader_from_bytes(input: [u8], sep: LineSep) -> LineReader {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len + 1u64)
+    buf.push_bytes(input)
+    LineReader {
+        files: [],
+        cur_file: 0u64,
+        source: .Memory,
+        fd_slot: Vec.new_linear<std.os.Fd>(),
+        buf,
+        pos: 0u64,
+        fd_eof: true,
+        sep: sep_byte(sep),
+        mode: .Combined,
+        had_error: false,
+    }
+}
+
+/// Closes the file currently being read, if any.
+priv fn LineReader.close_current(mut r: LineReader) needs { std.sys.Fs } {
+    while !r.fd_slot.is_empty_linear() {
+        match (try r.fd_slot.pop_linear()) {
+            .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+            .Err(NotFound {}) => break,
+        }
+    }
+    r.source = .Closed
+}
+
+/// Opens `files[cur_file]`, skipping a file that cannot be opened the way an empty one is
+/// skipped. Answers `false` when no file is left.
+priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    while r.cur_file < r.files.len() {
+        let path: str = r.files[r.cur_file]
+        if path == "-" {
+            r.source = .Stdin
+            r.pos = 0u64
+            r.fd_eof = false
+            r.buf.clear()
+            return true
+        }
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(io_open_read_fd(path)?)
+        } catch {
+            e => .Err(e),
+        }
+        match opened {
+            .Ok(fd) => {
+                r.fd_slot.push_linear(move fd)
+                r.source = .File
+                r.pos = 0u64
+                r.fd_eof = false
+                r.buf.clear()
+                return true
+            },
+            .Err(err) => {
+                r.had_error = true
+                std.sys.Stdio.eprintln("bsed: can't read $path: ${err.kind.message()}")
+                r.cur_file += 1u64
+            },
+        }
+    }
+    false
+}
+
+/// Shifts any unread suffix to byte 0 and appends one read from the active stream, latching
+/// `fd_eof` when the stream returns 0 bytes.
+priv fn LineReader.refill(mut r: LineReader) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    let skip: u64 = r.pos
+    if skip > 0 {
+        r.buf.consume(skip)
+        r.pos = 0
+    }
+    r.buf.reserve(IO_BUF_CAP)
+    let got_res: Result<u64, std.sys.IoError> = try {
+        let got: u64 = match r.source {
+            .Stdin => std.sys.Stdio.read_in(mut r.buf)?,
+            .File => {
+                let fds: [std.os.Fd] = r.fd_slot.view_linear()
+                std.sys.Fs.read_some(fds[0], mut r.buf)?
+            },
+            .Closed | .Memory => 0,
+        }
+        .Ok(got)
+    } catch {
+        e => .Err(e),
+    }
+    match got_res {
+        .Ok(got) => {
+            if got == 0 { r.fd_eof = true }
+        },
+        .Err(err) => {
+            let cur_name: str = if r.cur_file < r.files.len() { r.files[r.cur_file] } else { "<stdin>" }
+            fail make_error_code("read error on $cur_name: ${err.kind.message()}", 4)
+        },
+    }
+}
+
+/// Reports whether no further record follows the most recently read one when that is already decided
+/// without I/O: `.Some(false)` when at least one unread byte is buffered, `.Some(true)` when the
+/// stream (or current file under `-s`) is known exhausted, and `.None` when a read or file open is
+/// required.
+priv fn line_reader_known_end(r: LineReader) -> Option<bool> {
+    if r.pos < r.buf.len() { return .Some(false) }
+    match r.source {
+        .Memory => .Some(true),
+        .Closed => if (r.mode is .Separate) || r.cur_file >= r.files.len() { .Some(true) } else { .None },
+        .Stdin | .File => if r.fd_eof && ((r.mode is .Separate) || r.cur_file + 1 >= r.files.len()) {
+            .Some(true)
+        } else {
+            .None
+        },
+    }
+}
+
+/// Reports whether no further record follows the most recently read one, reading only until one
+/// unread byte is buffered or end of input is reached. In separate (`-s`) mode, stops at the
+/// current file's EOF without opening the next file.
+priv fn line_reader_at_end(mut r: LineReader) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    loop {
+        if line_reader_known_end(r) is .Some(at_end) { return at_end }
+        if r.source is .Closed {
+            if !r.open_current() { return true }
+            continue
+        }
+        if r.fd_eof {
+            r.close_current()
+            r.cur_file += 1
+            continue
+        }
+        r.refill()?
+    }
+}
+
+/// Reads the next record into `out`, advancing past empty and unreadable files without issuing
+/// another read past the returned record or opening a later file for lookahead.
+pub fn LineReader.next_line(
+    mut r: LineReader, mut out: std.bytes.Bytes,
+) -> LineReadResult needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
+    out.clear()
+    // The buffer is append-only until the next refill, so a line longer than one read is only
+    // scanned once per refill: `searched` marks the first byte no find_byte pass has covered.
+    let searched: u64 = r.pos
+    loop {
+        if r.source is .Closed {
+            if !r.open_current() { return LineReadResult { has_line: false } }
+            searched = r.pos
+        }
+        let end: u64 = r.buf.len()
+        let hit: u64 = std.bytes.find_byte(r.buf.view_of(), searched, end, r.sep)
+        if hit < end {
+            out.push_bytes(r.buf.view_range(r.pos, hit))
+            r.pos = hit + 1
+            return LineReadResult { has_line: true, chomped: false, file_idx: r.cur_file }
+        }
+        if r.fd_eof {
+            if end > r.pos {
+                out.push_bytes(r.buf.view_range(r.pos, end))
+                r.pos = end
+                return LineReadResult { has_line: true, chomped: true, file_idx: r.cur_file }
+            }
+            if r.source is .Memory {
+                return LineReadResult { has_line: false }
+            }
+            r.close_current()
+            r.cur_file += 1
+            continue
+        }
+        let kept: u64 = end - r.pos
+        r.refill()?
+        searched = kept
+    }
+}
+
+/// Closes any open input descriptor and consumes the reader.
+pub fn LineReader.close(move r: LineReader) needs { std.sys.Fs } {
+    let LineReader { fd_slot, .. } = move r
+    close_fd_vec_quiet(move fd_slot)
+}
+
+// ---------------------------------------------------------------------------
+// InPlaceTarget (`-i[SUFFIX]`)
+// ---------------------------------------------------------------------------
+
+/// One `-i` edit's publication paths: a sibling temporary file (whose descriptor is handed to an
+/// `OutWriter`) and the backup suffix. `commit` renames the flushed, synced, and closed temporary
+/// over the original (moving the original aside first when a suffix asks for a backup) and syncs
+/// the parent directory; `abort` removes the temporary.
+pub struct InPlaceTarget {
+    orig_path: str,
+    tmp_path: str,
+    suffix: str,
+}
+
+/// An opened in-place edit session: the rename/unlink target paired with the `OutWriter` owning
+/// the sibling temporary descriptor.
+pub struct InPlaceOpen {
+    target: InPlaceTarget,
+    out: OutWriter,
+}
+
+/// The backup path a suffix asks for: every `*` in the suffix stands for the original path,
+/// otherwise the suffix is appended whole.
+priv fn io_backup_path(orig: str, suffix: str) -> str {
+    let out: str = std.text.with_capacity(orig.len + suffix.len)
+    if suffix.contains("*") {
+        let start: u64 = 0u64
+        let at: u64 = 0u64
+        while at < suffix.len {
+            if suffix.byte(at) == '*' {
+                out.push(suffix[start..at])
+                out.push(orig)
+                start = at + 1u64
+            }
+            at += 1u64
+        }
+        out.push(suffix[start..suffix.len])
+    } else {
+        out.push(orig)
+        out.push(suffix)
+    }
+    out
+}
+
+/// Parent directory of `path` under the host path flavor. Returns `""` for bare relative names
+/// such as `"rel.txt"` (meaning the working directory in `Fs.sync_dir_os` and `std.os.temp_name`),
+/// falling back to `"."` only when `std.path.parent_in` fails `NotFound` (empty or root paths).
+priv fn parent_dir(path: str) -> str {
+    try {
+        std.path.parent_in(std.path.host_flavor(), path)?
+    } catch {
+        NotFound {} => ".",
+    }
+}
+
+/// Flushes directory metadata at `dir`, failing `SedError` (`code: 4`) on I/O error.
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { SedError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("cannot sync directory", 4),
+    }
+}
+
+/// Flushes directory metadata at `dir`, ignoring errors on rollback paths.
+priv fn sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+    sync_dir(dir) ?? ()
+}
+
+/// Renames `from` to `to` through `std.sys.Fs`, unlinking `tmp` and failing `SedError` on error.
+priv fn io_rename_or_abort(from: str, to: str, tmp: str) needs { std.sys.Fs } fails { SedError } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _removed: bool = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail make_error_code("cannot rename file", 4u8)
+        },
+    }
+}
+
+/// Creates the sibling temporary file (`.NAME.blood-tmp-PID-N` in the original's directory)
+/// exclusively with mode `0600` through `std.sys.Fs`, applies the original's permission bits via
+/// [[SedHost]], and returns both the publication target and the `OutWriter` owning its `Fd`
+/// (which syncs the descriptor with `SyncMode.Stable` on `close`).
+pub fn InPlaceTarget.begin(path: str, suffix: str, buffering: Buffering) -> InPlaceOpen needs { std.sys.Fs, SedHost } fails { SedError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if path.len == 0u64 || std.path.is_sep_in(flavor, path.byte(path.len - 1u64)) {
+        fail make_error_code("cannot edit a directory", 4u8)
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("cannot stat input file", 2u8),
+    }
+    if st.kind is .Dir {
+        fail make_error_code("cannot edit a directory", 4u8)
+    }
+    if !(st.kind is .File) {
+        fail make_error_code("not a regular file", 4u8)
+    }
+    let leaf: str = try {
+        std.path.file_name_in(flavor, path)?
+    } catch {
+        NotFound {} => fail make_error_code("cannot edit a directory", 4u8),
+    }
+    let dir = parent_dir(path)
+    let probe_fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => fail make_error_code("cannot open input file", 2u8),
+    }
+    std.sys.Fs.close_quiet(move probe_fd)
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let attempt: u64 = 0u64
+    loop {
+        let tmp: str = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?)
+        } catch {
+            e => .Err(e),
+        }
+        match opened {
+            .Ok(fd) => {
+                if st.mode != 0u16 {
+                    let orig_mode: u32 = (st.mode & 511u16).to_u32()
+                    SedHost.chmod_temp(fd, orig_mode)
+                }
+                let target: InPlaceTarget = InPlaceTarget {
+                    orig_path: path.clone(),
+                    tmp_path: tmp,
+                    suffix: suffix.clone(),
+                }
+                return InPlaceOpen {
+                    target,
+                    out: OutWriter.for_synced_fd(move fd, buffering),
+                }
+            },
+            .Err(err) => {
+                if !(err.kind is .Exists) || attempt >= 999u64 {
+                    fail make_error_code("cannot create temporary file", 4u8)
+                }
+                attempt += 1u64
+            },
+        }
+    }
+}
+
+/// Publishes the already-flushed, synced, and closed temporary over the original. When a suffix
+/// asks for a backup, moves the original aside first, syncs a distinct backup directory before
+/// replacing the original, and tries to restore the original on failure before replacement (with a
+/// best-effort directory sync); if restoring the backup also fails, the original can remain under
+/// its backup path, which is reported in the error. Syncs the original's parent directory after
+/// rename; a failed directory sync after replacement leaves the published file in place.
+pub fn InPlaceTarget.commit(t: InPlaceTarget) needs { std.sys.Fs } fails { SedError } {
+    let orig_dir = parent_dir(t.orig_path)
+    if t.suffix.len > 0u64 {
+        let backup: str = io_backup_path(t.orig_path, t.suffix)
+        let backup_dir = parent_dir(backup)
+        io_rename_or_abort(t.orig_path, backup, t.tmp_path)?
+        let step_err: Option<SedError> = try {
+            if backup_dir != orig_dir {
+                sync_dir(backup_dir)?
+            }
+            try {
+                std.sys.Fs.rename(t.tmp_path, t.orig_path)?
+            } catch {
+                std.sys.IoError { .. } => fail make_error_code("cannot rename file", 4),
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if step_err is .Some(err) {
+            let restored = try {
+                std.sys.Fs.rename(backup, t.orig_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            t.abort()
+            if restored {
+                sync_dir_quiet(orig_dir)
+                if backup_dir != orig_dir {
+                    sync_dir_quiet(backup_dir)
+                }
+                fail err
+            }
+            sync_dir_quiet(backup_dir)
+            fail make_error_code("${err.msg} (failed to restore backup ${backup})", 4)
+        }
+    } else {
+        io_rename_or_abort(t.tmp_path, t.orig_path, t.tmp_path)?
+    }
+    sync_dir(orig_dir)?
+}
+
+/// Removes the temporary file, leaving the original untouched.
+pub fn InPlaceTarget.abort(t: InPlaceTarget) needs { std.sys.Fs } {
+    let _removed: bool = try { std.sys.Fs.remove(t.tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// `r file` / `R file`
+// ---------------------------------------------------------------------------
+
+/// Reads all of `path` into `out` through `std.sys.Fs.read_into_os` (replacing what `out` held),
+/// answering `false` (and leaving `out` alone) when the file cannot be read, matching GNU sed
+/// silently ignoring a missing `r`/`R` file.
+pub fn read_file_bytes(path: std.path.OsPath, mut out: std.bytes.Bytes) -> bool needs {
+    std.sys.Fs,
+} {
+    let fresh = std.bytes.Bytes.new()
+    let ok = try {
+        std.sys.Fs.read_into_os(path, mut fresh)?
+        true
+    } catch {
+        std.sys.IoError => false,
+    }
+    if ok {
+        out = move fresh
+    }
+    ok
+}

@@ -1,0 +1,1161 @@
+namespace bcsv
+
+/// The tool's release identity, stated once: `--version` and the usage text both read these two
+/// constants instead of repeating the name or number.
+pub const TOOL: str = "bcsv"
+pub const VERSION_TRIPLE: str = "0.1.3"
+priv const ABOUT: str = "${TOOL} ${VERSION_TRIPLE} - RFC 4180 CSV/TSV count, select, filter and rewrite"
+priv const AFTER_HELP: str = """
+Read stdin with - or omit FILE. Use -- before a literal --value or FILE.
+COL is a 1-based index or one decoded header name; quote select items containing , " or newline.
+CSV output keeps the input dialect. to-tsv uses tab and double quote.
+exit: 0 ok or closed pipe, 2 usage, parse or I/O error
+"""
+
+/// `bcsv`: CLI parsing, high-water-mark buffered stdout encoding, 64 KiB streaming chunk I/O over
+/// `pkg/csv`'s `StreamReader`, dispatch, and actionable 1-line error reporting. CSV/TSV sinks and
+/// transforms live in `ops.blood`; all parsing rules live in `pkg/csv`.
+pub enum Fault {
+    Usage { msg: str }
+}
+
+@derive(Copy)
+pub enum BadUtf8 {
+    Invalid { line: u64, at: u64 }
+}
+
+priv const IN_CHUNK: u64 = 65536u64
+priv const MAX_JOBS: u64 = 32
+priv const OUT_FLUSH: u64 = 65536u64
+priv const OUT_CAP: u64 = 73728u64
+priv const SWAR_LO: u64 = 0x0101_0101_0101_0101u64
+priv const SWAR_HI: u64 = 0x8080_8080_8080_8080u64
+
+/// A `bcsv` verb, parsed from argv once. Arity, the input-file slot, the sink layout and dispatch
+/// all read this instead of re-comparing the command word.
+@derive(Copy, std.Eq)
+pub enum Cmd {
+    Count,
+    Index,
+    Stats,
+    Headers,
+    Select,
+    Filter,
+    Slice,
+    ToTsv,
+    ToJson,
+    Dump,
+}
+
+priv const ALL_CMDS: [Cmd; 10] = [
+    .Count, .Index, .Stats, .Headers, .Select, .Filter, .Slice, .ToTsv, .ToJson, .Dump,
+]
+
+/// Compare the first operand in byte space, before we know which later operands
+/// are paths. A malformed verb still gets the ordinary argv-number diagnostic.
+pub fn parse_cmd(s: [u8]) -> Option<Cmd> {
+    for cmd in ALL_CMDS {
+        if s.eq(cmd.name()) { return .Some(cmd) }
+    }
+    .None
+}
+
+/// The command word the user typed for `c`.
+pub fn Cmd.name(c: Cmd) -> str {
+    match c {
+        .Count => "count",
+        .Index => "index",
+        .Stats => "stats",
+        .Headers => "headers",
+        .Select => "select",
+        .Filter => "filter",
+        .Slice => "slice",
+        .ToTsv => "to-tsv",
+        .ToJson => "to-json",
+        .Dump => "dump",
+    }
+}
+
+/// How many operands follow the verb word: `select` and `stats` take COL, `filter` COL OP VAL.
+pub fn Cmd.arity(c: Cmd) -> u64 {
+    match c {
+        .Select | .Stats => 1u64,
+        .Filter => 3u64,
+        _ => 0u64,
+    }
+}
+
+/// Zero-based positional index of FILE, including the verb at index zero.
+pub fn Cmd.file_slot(c: Cmd) -> u64 { 1 + c.arity() }
+
+priv fn Cmd.synopsis(c: Cmd) -> str {
+    match c {
+        .Index => "${c.name()} [-o PATH] [--stride N] FILE",
+        .Stats => "${c.name()} COL",
+        .Select => "${c.name()} COLS",
+        .Filter => "${c.name()} COL OP VAL",
+        .Slice => "${c.name()} [--start N] [--len M]",
+        .Count | .Headers | .ToTsv | .ToJson | .Dump => c.name(),
+    }
+}
+
+priv fn Cmd.summary(c: Cmd) -> str {
+    match c {
+        .Count => "data rows and first-row columns, separated by a tab",
+        .Index => "build a row-offset sidecar index (default FILE.idx)",
+        .Stats => "count, sum, min, max, mean and population stddev of finite numbers",
+        .Headers => "numbered decoded header names (\\t, \\n, \\r and \\\\ escaped)",
+        .Select => "1-based indices or names (1,3 or a,\"b,c\"; double \" inside quotes)",
+        .Filter => "OP is ==, !=, contains, >, <, >=, or <=",
+        .Slice => "zero-based data window; keeps the header",
+        .ToTsv => "rewrite as tab-separated",
+        .ToJson => "one JSON object a row, keyed by the header",
+        .Dump => "canonical JSON arrays, for checking a parser",
+    }
+}
+
+/// What a parsed command line asks `bcsv` to do: run a verb, print help, or print the version.
+@derive(Copy, std.Eq)
+pub enum Action {
+    Run { cmd: Cmd },
+    Help,
+    Version,
+}
+
+/// Where tabular input comes from: omitted (refused on a TTY), explicit `-` (allowed on a TTY),
+/// or a file path preserved as raw OS bytes.
+pub enum Input {
+    ImplicitStdin,
+    ExplicitStdin,
+    File { path: std.path.OsPath },
+}
+
+pub fn Input.is_stdin(i: Input) -> bool {
+    !(i is .File { .. })
+}
+
+pub struct Opts {
+    action: Action
+    args: std.Vec<str>
+    filter_op: Option<FilterOp> = .None
+    input: Input
+    delim: u8
+    quote: u8
+    comment: Option<u8>
+    max_field_bytes: u64
+    jobs: u64 = 1
+    headers: bool
+    strict: bool
+    bom: bool
+    start: Option<u64> = .None
+    len: Option<u64> = .None
+    index_out: Option<std.path.OsPath> = .None
+    index_stride: Option<u64> = .None
+}
+
+priv fn opts_for(action: Action) -> Opts {
+    Opts {
+        action, args: [], input: .ImplicitStdin,
+        delim: ',', quote: '"', comment: .None,
+        max_field_bytes: csv.Options.rfc4180().max_field_bytes,
+        headers: true, strict: false, bom: true,
+    }
+}
+
+pub fn usage() -> str {
+    cli.help(help_spec(), cli.ROOT_CMD, .Long)
+}
+
+priv fn dialect_byte(s: str, name: str) -> u8 fails { Fault } {
+    if s == "\\t" || s == "tab" { return '\t' }
+    if s.len != 1 || s.byte(0) == '\n' || s.byte(0) == '\r' {
+        fail Fault.Usage { msg: "$name must be one byte other than CR or LF (or \\t / tab), got '$s'" }
+    }
+    s.byte(0)
+}
+
+/// The option grammar, shared by parsing, pre-scan arity lookup, and `--help`. Operands live in
+/// `PreparedRaw.pos_ops`, decoded from argv once by `prepare_raw`, so the parser never re-reads a
+/// positional and no placeholder is needed.
+@derive(cli.Command, std.Default)
+priv struct Cli {
+    @cli.Command(short: "d", value_name: "CHAR", help: "field delimiter (default ,)") delimiter: Option<str>
+    @cli.Command(help: "tab delimiter") tsv: bool
+    @cli.Command(short: "q", value_name: "CHAR", help: "quote byte (default \"); double it to escape") quote: Option<str>
+    @cli.Command(value_name: "CHAR", help: "skip lines beginning with CHAR between records") comment: Option<str>
+    @cli.Command(value_name: "N", help: "raw field size limit (default 16777216)") max_field_bytes: Option<u64>
+    @cli.Command(value_name: "N", help: "parallel count, stats or index on a file (1..32, default 1)") jobs: Option<u64>
+    @cli.Command(value_name: "N", help: "first zero-based data row for 'slice'") start: Option<u64>
+    @cli.Command(value_name: "M", help: "maximum data rows for 'slice'") len: Option<u64>
+    /// An `OsPath` keeps `-o` / `--output=` bytes lossless on POSIX and fails closed on Windows.
+    @cli.Command(short: "o", value_name: "PATH", help: "index output path for 'index' (default FILE.idx)") output: Option<std.path.OsPath>
+    @cli.Command(value_name: "N", help: "rows per checkpoint for 'index' (default 256)") stride: Option<u64>
+    @cli.Command(help: "the first row is data, not names") no_headers: bool
+    @cli.Command(help: "refuse unescaped quotes and text after a closing quote") strict: bool
+    @cli.Command(help: "strip a leading UTF-8 BOM (default)") bom: bool
+    @cli.Command(help: "preserve a leading UTF-8 BOM") keep_bom: bool
+    @cli.Command(short: "V", help: "the version") version: bool
+}
+
+priv fn parse_spec() -> cli.Spec {
+    cli.describe<Cli>(TOOL)
+}
+
+priv fn help_spec() -> cli.Spec {
+    let spec: cli.Spec = cli.root(TOOL.clone(), ABOUT.clone())
+    cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+    for cmd in ALL_CMDS {
+        let _ = cli.sub(mut spec, cli.ROOT_CMD, cmd.synopsis(), cmd.summary())
+    }
+    cli.with_wrap(
+        cli.with_after_help(
+            cli.with_usage_lines(move spec, ["${TOOL} [OPTIONS] COMMAND [ARGS] [FILE]"]),
+            AFTER_HELP,
+        ),
+        0,
+    )
+}
+
+@derive(Copy)
+priv enum PendingVal {
+    Text,
+    Path,
+    NonNegStart,
+    NonNegLen,
+    NonNegStride,
+}
+
+priv fn check_nonneg(flag: str, w: str) fails { Fault } {
+    if w.starts_with("-") {
+        fail Fault.Usage { msg: "invalid value '$w' for '$flag': must be a non-negative integer" }
+    }
+}
+
+priv fn pending_kind(spec: cli.Spec, w: str) -> PendingVal {
+    let opt: Option<cli.ArgId> = if w.starts_with("--") {
+        spec.find_option(cli.ROOT_CMD, w)
+    } else {
+        // `cli.next_value_words_bytes` returned > 0, so the final short unit consumes the value.
+        let last_start: u64 = 1
+        let j: u64 = 1
+        while j < w.len {
+            last_start = j
+            j += std.text.decode_char(w, j).len
+        }
+        let spelling: str = "-${w[last_start..w.len]}"
+        spec.find_option(cli.ROOT_CMD, spelling)
+    }
+    let .Some(a) = opt else { return .Text }
+    let field = spec.field(a)
+    if field == "output" { .Path }
+    else if field == "start" { .NonNegStart }
+    else if field == "len" { .NonNegLen }
+    else if field == "stride" { .NonNegStride }
+    else { .Text }
+}
+
+priv fn check_inline_nonneg(spec: cli.Spec, w: str) fails { Fault } {
+    if !w.starts_with("--") { return }
+    let eq: u64 = std.text.find(w, "=") ?? return
+    let name: str = w[2..eq]
+    let .Some(a) = spec.find_option(cli.ROOT_CMD, w[0..eq]) else { return }
+    let field = spec.field(a)
+    if field == "start" || field == "len" || field == "stride" {
+        check_nonneg("--$name", w[eq + 1..w.len])?
+    }
+}
+
+/// Whether `rb` carries a standalone inline `output` `OsPath` value (`--output=<raw>` or
+/// `-o<raw>`, excluding bundled clusters like `-ho<raw>` or `-Vo<raw>`), queried from `spec`
+/// so raw OS bytes stay unvalidated on POSIX.
+priv fn is_raw_inline_output(spec: cli.Spec, rb: [u8]) -> bool {
+    if rb.len >= 3 && rb[0] == '-' && rb[1] == '-' {
+        let eq = std.bytes.find_byte(rb, 2, rb.len, '=')
+        if eq >= rb.len { return false }
+        let spelling = std.bytes.to_str(rb[0..eq]) ?? return false
+        return spec.find_option(cli.ROOT_CMD, spelling) is .Some(a) && spec.field(a) == "output"
+    }
+    if rb.len <= 2 || rb[0] != '-' { return false }
+    let unit = std.bytes.to_str(rb[1..2]) ?? return false
+    let spelling: str = "-${unit}"
+    spec.find_option(cli.ROOT_CMD, spelling) is .Some(a) && spec.field(a) == "output"
+}
+
+/// What one byte-space pass over argv yields: the option words `cli.matches_bytes` reads, every
+/// operand with its raw OS bytes and argv number, and whether `-h` was written.
+priv struct PreparedRaw {
+    /// Option words and their values only. Operands are this scan's alone, so the option parser
+    /// never re-tokenizes a command word, a predicate or a path.
+    opt_words: std.Vec<std.bytes.Bytes>
+    cmd: Option<Cmd>
+    pos_ops: std.Vec<cli.RawOperand>
+    pos_arg_nos: std.Vec<u64>
+    help: bool
+}
+
+/// Strict UTF-8 on every operand except the input file, whose raw OS bytes stay lossless on POSIX
+/// (Windows paths must be UTF-8). Runs before the option parser, so an ill-formed operand reports
+/// its own argv number instead of a placeholder token's.
+priv fn bcsv_validate_pos_utf8(cmd: Option<Cmd>, pos: [cli.RawOperand], pos_arg_nos: [u64]) fails { Fault } {
+    if pos.len == 0u64 { return }
+    let cmd_no: u64 = if pos_arg_nos.len > 0u64 { pos_arg_nos[0] } else { 1u64 }
+    if cmd is .None { bcsv_check_utf8(cmd_no, pos[0].path.view_of())? }
+    let file_slot: u64 = match cmd {
+        .Some(c) => c.file_slot(),
+        .None => 0,
+    }
+    let keeps_raw: bool = !(std.os.target() is std.os.Os.Windows)
+    for k in 1u64..pos.len {
+        let is_raw_file: bool = keeps_raw && k == file_slot
+        if !is_raw_file {
+            let ano: u64 = if k < pos_arg_nos.len { pos_arg_nos[k] } else { k + 1u64 }
+            bcsv_check_utf8(ano, pos[k].path.view_of())?
+        }
+    }
+}
+
+priv fn bcsv_utf8_fault(arg_no: u64, slice: [u8], at: u64) -> Fault {
+    let bad: u8 = if at < slice.len { slice[at] } else { 0u8 }
+    let err: cli.Utf8Error = cli.Utf8Error { index: arg_no, at, byte: bad }
+    Fault.Usage { msg: err.message() }
+}
+
+priv fn bcsv_check_utf8(arg_no: u64, slice: [u8]) fails { Fault } {
+    try { std.bytes.validate_utf8(slice)? } catch {
+        std.Malformed { at } => fail bcsv_utf8_fault(arg_no, slice, at),
+    }
+}
+
+priv fn bcsv_require_utf8(arg_no: u64, slice: [u8]) -> str fails { Fault } {
+    try { std.bytes.to_str(slice)? } catch {
+        std.Malformed { at } => fail bcsv_utf8_fault(arg_no, slice, at),
+    }
+}
+
+priv fn bcsv_raw_of_words(words: [str]) -> std.Vec<std.bytes.Bytes> {
+    let out: std.Vec<std.bytes.Bytes> = std.Vec.with_capacity(words.len)
+    for w in words { let tmp = std.bytes.of_str(w); out.push(std.bytes.Bytes.from_vec(move tmp)) }
+    out
+}
+
+/// Preserve negative numbers and the historical -h/-d literals in the value slot.
+/// Other flag-like values require -- so a misspelled option cannot become a predicate.
+priv fn is_filter_literal(w: str) -> bool {
+    if w == "-h" || w == "-d" { return true }
+    if w.len < 2 || w.byte(0) != '-' { return false }
+    let b = w.byte(1)
+    (b >= '0' && b <= '9') || b == '.'
+}
+
+/// Pre-scans `raw` once in byte space, querying `cli.next_value_words_bytes` for option arity:
+/// validates non-negative `--start`/`--len`/`--stride` values and strict UTF-8 on every option
+/// word/value, while keeping every operand here with its raw OS bytes. `--output` values stay
+/// unvalidated because the option parser reads them as `OsPath`.
+priv fn prepare_raw(spec: cli.Spec, raw: [std.bytes.Bytes]) -> PreparedRaw fails { Fault } {
+    let opt_words: std.Vec<std.bytes.Bytes> = std.Vec.with_capacity<std.bytes.Bytes>(raw.len)
+    let pos_ops: std.Vec<cli.RawOperand> = []
+    let pos_arg_nos: std.Vec<u64> = []
+    let pending_left: u64 = 0
+    let pending: PendingVal = .Text
+    let literal: bool = false
+    let cmd: Option<Cmd> = .None
+    let help = false
+    for idx in 0..raw.len {
+        let arg_no: u64 = idx + 1
+        let rb: [u8] = raw[idx].view_of()
+        if std.os.target() is std.os.Os.Windows {
+            bcsv_check_utf8(arg_no, rb)?
+        }
+        if pending_left > 0 {
+            if !(pending is .Path) {
+                let w: str = bcsv_require_utf8(arg_no, rb)?
+                match pending {
+                    .NonNegStart => check_nonneg("--start", w)?,
+                    .NonNegLen => check_nonneg("--len", w)?,
+                    .NonNegStride => check_nonneg("--stride", w)?,
+                    .Text | .Path => (),
+                }
+            }
+            opt_words.push(raw[idx].clone())
+            pending_left -= 1
+        } else if literal || rb.len <= 1 || rb[0] != '-' {
+            if pos_ops.len() == 0 { cmd = parse_cmd(rb) }
+            pos_ops.push(cli.RawOperand { path: std.path.OsPath.from_bytes(rb), after_double_dash: literal })
+            pos_arg_nos.push(arg_no)
+        } else if std.bytes.eq(rb, b"--") {
+            literal = true
+        } else if is_raw_inline_output(spec, rb) {
+            // A path isn't text: forward inline `OsPath` bytes untouched; empty is refused on decode.
+            opt_words.push(raw[idx].clone())
+        } else {
+            let w: str = bcsv_require_utf8(arg_no, rb)?
+            if cmd is .Some(.Filter) && pos_ops.len() == 3 && is_filter_literal(w) {
+                // A predicate is data, not a flag: `filter col '<' -7`, or the -h/-d literals.
+                pos_ops.push(cli.RawOperand { path: std.path.OsPath.from_str(w), after_double_dash: false })
+                pos_arg_nos.push(arg_no)
+            } else if w == "--help" || w == "--help-all" || w == "-h" {
+                help = true
+            } else {
+                let need = cli.next_value_words_bytes(spec, rb)
+                if need > 0 {
+                    pending_left = need
+                    pending = pending_kind(spec, w)
+                } else {
+                    check_inline_nonneg(spec, w)?
+                }
+                opt_words.push(raw[idx].clone())
+            }
+        }
+    }
+    PreparedRaw { cmd, opt_words: move opt_words, pos_ops: move pos_ops, pos_arg_nos: move pos_arg_nos, help }
+}
+
+priv fn has_flag_arg(raw: [std.bytes.Bytes]) -> bool {
+    for i in 0..raw.len {
+        let rb = raw[i].view_of()
+        if rb.len > 1 && rb[0] == '-' { return true }
+    }
+    false
+}
+
+priv fn prepare_raw_plain(raw: [std.bytes.Bytes]) -> PreparedRaw fails { Fault } {
+    let pos_ops: std.Vec<cli.RawOperand> = std.Vec.with_capacity<cli.RawOperand>(raw.len)
+    let pos_arg_nos: std.Vec<u64> = std.Vec.with_capacity<u64>(raw.len)
+    let cmd: Option<Cmd> = .None
+    let is_win = std.os.target() is std.os.Os.Windows
+    for idx in 0..raw.len {
+        let arg_no: u64 = idx + 1
+        let rb: [u8] = raw[idx].view_of()
+        if is_win { bcsv_check_utf8(arg_no, rb)? }
+        if idx == 0 { cmd = parse_cmd(rb) }
+        pos_ops.push(cli.RawOperand { path: std.path.OsPath.from_bytes(rb), after_double_dash: false })
+        pos_arg_nos.push(arg_no)
+    }
+    PreparedRaw { cmd, opt_words: [], pos_ops: move pos_ops, pos_arg_nos: move pos_arg_nos, help: false }
+}
+
+pub fn parse_raw(raw: [std.bytes.Bytes]) -> Opts fails { Fault } {
+    if raw.len == 1 && (std.bytes.eq(raw[0].view_of(), b"--version") || std.bytes.eq(raw[0].view_of(), b"-V")) {
+        return opts_for(.Version)
+    }
+    let prep: PreparedRaw = if !has_flag_arg(raw) {
+        prepare_raw_plain(raw)?
+    } else {
+        let spec: cli.Spec = parse_spec()
+        prepare_raw(spec, raw)?
+    }
+    // Operands are validated before the option parser reads a word, so an ill-formed operand
+    // keeps its own argv number on every path, including `--help`.
+    bcsv_validate_pos_utf8(prep.cmd, prep.pos_ops.view_of(), prep.pos_arg_nos.view_of())?
+    let c: Cli = if prep.opt_words.len() == 0 {
+        std.Default.default()
+    } else {
+        let m: cli.Matches = try { cli.matches_bytes(parse_spec(), prep.opt_words.view_of())? } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0 { return opts_for(.Help) }
+                fail Fault.Usage { msg: message }
+            },
+        }
+        try { cli.Command.decode<Cli>(m, cli.ROOT_CMD)? } catch {
+            cli.Usage { message, .. } => fail Fault.Usage { msg: message },
+        }
+    }
+    let o = opts_for(.Help)
+    if c.quote is .Some(q) { o.quote = dialect_byte(q, "quote")? }
+    if c.tsv && c.delimiter is .Some(_) {
+        fail Fault.Usage { msg: "choose either --delimiter or --tsv" }
+    }
+    if c.tsv { o.delim = '\t' }
+    if c.delimiter is .Some(d) { o.delim = dialect_byte(d, "delimiter")? }
+    if o.delim == o.quote { fail Fault.Usage { msg: "delimiter and quote must differ" } }
+    if c.comment is .Some(text) {
+        let marker = dialect_byte(text, "comment")?
+        if marker == o.quote || marker == o.delim {
+            fail Fault.Usage { msg: "comment must differ from quote and delimiter" }
+        }
+        o.comment = .Some(marker)
+    }
+    if c.jobs is .Some(n) {
+        if n == 0 || n > MAX_JOBS { fail Fault.Usage { msg: "--jobs must be in 1..$MAX_JOBS" } }
+        o.jobs = n
+    }
+    if c.max_field_bytes is .Some(n) { o.max_field_bytes = n }
+    o.headers = !c.no_headers
+    o.strict = c.strict
+    if c.bom && c.keep_bom { fail Fault.Usage { msg: "choose either --bom or --keep-bom" } }
+    o.bom = !c.keep_bom
+    o.start = c.start
+    o.len = c.len
+    if c.stride is .Some(n) {
+        if n == 0 || n > INDEX_MAX_STRIDE {
+            fail Fault.Usage { msg: "--stride must be in 1..$INDEX_MAX_STRIDE" }
+        }
+        o.index_stride = .Some(n)
+    }
+    let want_version = c.version
+    // Last, because binding the decoded path leaves the rest of `c` unread.
+    if c.output is .Some(out_path) {
+        let op: std.path.OsPath = out_path.clone()
+        if op.len() == 0 { fail Fault.Usage { msg: "invalid empty --output path" } }
+        o.index_out = .Some(op)
+    }
+    if prep.help { return opts_for(.Help) }
+    if want_version {
+        if raw.len != 1 { fail Fault.Usage { msg: "use --version on its own" } }
+        return opts_for(.Version)
+    }
+    if prep.pos_ops.len() == 0 { fail Fault.Usage { msg: "missing command (try 'bcsv --help')" } }
+    let .Some(cmd) = prep.cmd else {
+        let word = bcsv_require_utf8(prep.pos_arg_nos[0], prep.pos_ops[0].path.view_of())?
+        fail Fault.Usage { msg: "unknown command '$word' (try 'bcsv --help')" }
+    }
+    o.action = .Run { cmd }
+    if cmd is .Headers && !o.headers {
+        fail Fault.Usage { msg: "'headers' cannot be used with --no-headers" }
+    }
+    let arity: u64 = cmd.arity()
+    let min_pos = cmd.file_slot()
+    if prep.pos_ops.len() < min_pos {
+        let need: str = if cmd is .Stats { "'stats' requires COL (e.g. bcsv stats amount [FILE])" }
+            else if cmd is .Select { "'select' requires a column list (e.g. bcsv select 1,3 [FILE])" }
+            else { "'filter' requires COL OP VAL (e.g. bcsv filter col '==' val [FILE])" }
+        fail Fault.Usage { msg: need }
+    }
+    if prep.pos_ops.len() > min_pos + 1 {
+        let extra_no: u64 = if min_pos + 1 < prep.pos_arg_nos.len() { prep.pos_arg_nos[min_pos + 1] } else { min_pos + 2 }
+        let extra: str = bcsv_require_utf8(extra_no, prep.pos_ops[min_pos + 1].path.view_of())?
+        fail Fault.Usage { msg: "unexpected argument '$extra' for '${cmd.name()}'" }
+    }
+    if (o.start.is_some() || o.len.is_some()) && !(cmd is .Slice) {
+        fail Fault.Usage { msg: "'--start' and '--len' only apply to 'slice'" }
+    }
+    if (o.index_out.is_some() || o.index_stride.is_some()) && !(cmd is .Index) {
+        fail Fault.Usage { msg: "'--output' and '--stride' only apply to 'index'" }
+    }
+    let cmd_args: std.Vec<str> = std.Vec.with_capacity(arity)
+    for k in 1u64..min_pos {
+        let ano: u64 = if k < prep.pos_arg_nos.len() { prep.pos_arg_nos[k] } else { k + 1 }
+        cmd_args.push(bcsv_require_utf8(ano, prep.pos_ops[k].path.view_of())?)
+    }
+    if cmd is .Filter { o.filter_op = .Some(parse_filter_op(cmd_args[1])?) }
+    o.args = move cmd_args
+    o.input = if prep.pos_ops.len() == min_pos {
+        .ImplicitStdin
+    } else {
+        let file_op: cli.RawOperand = prep.pos_ops[min_pos].clone()
+        if file_op.is_stdin() { .ExplicitStdin } else { .File { path: move file_op.path } }
+    }
+    if cmd is .Index && o.input.is_stdin() {
+        fail Fault.Usage { msg: "'index' requires a regular input file (cannot index stdin)" }
+    }
+    let splittable: bool = cmd is .Count || cmd is .Stats || cmd is .Index
+    if o.jobs > 1 && (o.input.is_stdin() || !splittable || o.comment is .Some(_)) {
+        fail Fault.Usage { msg: "parallel jobs require count, stats or index on a file without --comment" }
+    }
+    o
+}
+
+priv fn parse_words(words: std.Vec<str>) -> Opts fails { Fault } {
+    let raw: std.Vec<std.bytes.Bytes> = bcsv_raw_of_words(words.view_of())
+    parse_raw(raw.view_of())?
+}
+
+pub fn opts_of(o: Opts) -> csv.Options {
+    csv.Options { delimiter: o.delim, quote: o.quote, strict_quotes: o.strict, max_field_bytes: o.max_field_bytes }
+}
+
+pub fn bom_start(o: Opts, data: [u8]) -> u64 {
+    if o.bom { csv.bom_len(data) } else { 0u64 }
+}
+
+/// High-water-mark output buffer flushed past 64 KiB. `b` stays initialized at its peak length
+/// across flushes so steady-state writes overwrite in place with zero per-chunk `memset` zero-fills.
+pub struct Out {
+    b: std.bytes.Bytes
+    len: u64
+    comment: Option<u8> = .None
+}
+
+pub fn Out.empty() -> Out {
+    Out { b: std.bytes.Bytes.new(), len: 0u64 }
+}
+
+pub fn Out.new() -> Out {
+    Out { b: std.bytes.Bytes.new(), len: 0u64 }
+}
+
+pub fn record_out(comment: Option<u8>) -> Out {
+    let out = Out.new()
+    out.comment = comment
+    out
+}
+
+@inline
+pub fn Out.view(o: Out) -> [u8] {
+    o.b.view_range(0u64, o.len)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.ensure(mut o: Out, extra: u64) {
+    let cap: u64 = o.b.len()
+    if extra > cap || o.len > cap - extra {
+        o.grow(o.len, extra)
+    }
+}
+
+@cold
+priv fn Out.grow(mut o: Out, cur: u64, extra: u64) {
+    let need: u64 = cur + extra
+    let dbl: u64 = o.b.len() * 2u64
+    let cap: u64 = if dbl > need { dbl } else { need + 512u64 }
+    if cap < 512u64 { cap = 512u64 }
+    o.b.resize(cap, 0u8)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.push_byte(mut o: Out, x: u8) {
+    let d: u64 = o.len
+    o.ensure(1u64)
+    let dst: [u8] = o.b.slice_mut(d, d + 1u64)
+    dst[0u64] = x
+    o.len = d + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.push_u16_le(mut o: Out, x: u16) {
+    let d: u64 = o.len
+    o.ensure(2u64)
+    let dst: [u8] = o.b.slice_mut(d, d + 2u64)
+    std.bytes.store_u16_le_slice(mut dst, 0u64, x)
+    o.len = d + 2u64
+}
+
+pub fn Out.push_u64(mut o: Out, x: u64) {
+    o.ensure(20u64)
+    let n: u64 = {
+        let dst: [u8] = o.b.slice_mut(o.len, o.len + 20u64)
+        std.text.write_decimal(mut dst, 0u64, x)
+    }
+    o.len += n
+}
+
+/// Copy `1 <= n <= 32` bytes from `src[from..from + n]` into `dst[at..at + n]` via overlapping
+/// unaligned loads/stores on plain slices (no `buf<u8>` copy-on-write check).
+@inline(always)
+@overflow(wrap)
+priv fn copy_short_at(mut dst: [u8], at: u64, src: [u8], from: u64, n: u64) {
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let a = std.bytes.load_u64_le(src, from)
+            let b = std.bytes.load_u64_le(src, from + n - 8u64)
+            std.bytes.store_u64_le_slice(mut dst, at, a)
+            std.bytes.store_u64_le_slice(mut dst, at + n - 8u64, b)
+        } else {
+            let a = std.simd.u8x16.load(src, from)
+            let b = std.simd.u8x16.load(src, from + n - 16u64)
+            std.simd.u8x16.store(a, mut dst, at)
+            std.simd.u8x16.store(b, mut dst, at + n - 16u64)
+        }
+    } else if n >= 4u64 {
+        let a = std.bytes.load_u32_le(src, from)
+        let b = std.bytes.load_u32_le(src, from + n - 4u64)
+        std.bytes.store_u32_le_slice(mut dst, at, a)
+        std.bytes.store_u32_le_slice(mut dst, at + n - 4u64, b)
+    } else {
+        let mid = n >> 1u64
+        let last = n - 1u64
+        let b0 = src[from]
+        let b1 = src[from + mid]
+        let b2 = src[from + last]
+        dst[at] = b0
+        dst[at + mid] = b1
+        dst[at + last] = b2
+    }
+}
+
+/// Out-of-line bulk copy into a non-overlapping mutable slice (used for `len > 32`; traps if
+/// `len > 0` and either range overflows or falls outside its slice).
+@cold
+@overflow(trap)
+priv fn copy_into_slow(mut dst: [u8], at: u64, src: [u8], from: u64, len: u64) -> u64 {
+    if len > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[at..at + len], src[from..from + len])
+    }
+    at + len
+}
+
+/// Copy `src[from..from + len]` into `dst[at..at + len]` (caller verified bounds).
+@inline(always)
+@overflow(wrap)
+priv fn copy_into(mut dst: [u8], at: u64, src: [u8], from: u64, len: u64) -> u64 {
+    if len == 0u64 { return at }
+    if len <= 32u64 {
+        copy_short_at(mut dst, at, src, from, len)
+        at + len
+    } else {
+        copy_into_slow(mut dst, at, src, from, len)
+    }
+}
+
+@overflow(wrap)
+priv fn out_append_slow(mut o: Out, src: [u8], from: u64, len: u64) {
+    let d: u64 = o.len
+    o.ensure(len)
+    o.b.copy_from_slice(d, src, from, len)
+    o.len = d + len
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.append(mut o: Out, src: [u8], from: u64, len: u64) {
+    if len == 0u64 { return }
+    if len <= 32u64 {
+        let d: u64 = o.len
+        o.ensure(len)
+        let dst: [u8] = o.b.slice_mut(d, d + len)
+        copy_short_at(mut dst, 0u64, src, from, len)
+        o.len = d + len
+    } else {
+        out_append_slow(mut o, src, from, len)
+    }
+}
+
+@inline
+pub fn Out.push_str(mut o: Out, s: str) {
+    o.append(s, 0u64, s.len)
+}
+
+pub fn Out.flush(mut o: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.len > 0u64 {
+        std.sys.Stdio.write_out(o.b.view_range(0u64, o.len))?
+        o.len = 0u64
+    }
+}
+
+@inline
+pub fn Out.check(mut o: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if o.len >= OUT_FLUSH {
+        o.flush()?
+    }
+}
+
+/// Encode pre-validated UTF-8 `slice` as an RFC 8259 JSON string into high-water-mark `out`.
+@inline
+priv fn out_push_json_valid(mut out: Out, slice: [u8]) {
+    out.ensure(slice.len + 2u64)
+    let save: u64 = out.len
+    let at: u64 = save;
+    {
+        let dst: [u8] = out.b.slice_mut(0u64, out.b.len())
+        std.json.put_str_bytes(mut dst, mut at, slice)
+    }
+    if at <= out.b.len() {
+        out.len = at
+        return
+    }
+    out.ensure(at - save)
+    let at2: u64 = save;
+    {
+        let dst: [u8] = out.b.slice_mut(0u64, out.b.len())
+        std.json.put_str_bytes(mut dst, mut at2, slice)
+    }
+    out.len = at2
+}
+
+/// Encode `bytes[start..end)` as an RFC 8259 JSON string into high-water-mark `out` via
+/// `std.bytes.validate_utf8` and `std.json.put_str_bytes`, leaving `out` untouched on `Malformed`.
+pub fn out_push_json_range(mut out: Out, bytes: [u8], start: u64, end: u64) fails { std.Malformed }
+    requires start <= end && end <= bytes.len
+{
+    let slice: [u8] = bytes[start..end]
+    std.bytes.validate_utf8(slice)?
+    out_push_json_valid(mut out, slice)
+}
+
+/// Count record line breaks (`\r\n`, bare `\r`, `\n`) in `bytes[start..stop)` to turn a record's
+/// 1-based starting line into the exact 1-based line number of an invalid UTF-8 byte.
+priv fn count_line_breaks(bytes: [u8], start: u64, stop: u64) -> u64
+    requires start <= stop && stop <= bytes.len
+{
+    let lines: u64 = 0u64
+    let i: u64 = start
+    while i < stop {
+        let b: u8 = bytes[i]
+        if b == 10u8 {
+            lines += 1u64
+            i += 1u64
+        } else if b == 13u8 {
+            lines += 1u64
+            i += if i + 1u64 < stop && bytes[i + 1u64] == 10u8 { 2u64 } else { 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    lines
+}
+
+/// Repeat a needle for an unused lane. Inlining folds the duplicate masks and
+/// comparisons away for the one- and two-byte cases, including the scalar tail.
+@inline
+@overflow(wrap)
+pub fn has_any(data: [u8], a: u8, b: u8, c: u8) -> bool {
+    if data.len >= 32 {
+        if a == b && b == c { return data.find_byte(0, data.len, a) < data.len }
+        return std.bytes.find_byte3(data, 0, data.len, a, b, c) < data.len
+    }
+    let pa = a.to_u64() * SWAR_LO
+    let pb = b.to_u64() * SWAR_LO
+    let pc = c.to_u64() * SWAR_LO
+    let i: u64 = 0
+    while data.len - i >= 8 {
+        let word = std.bytes.load_u64_le(data, i)
+        let hits = zero_lanes(word ^ pa) | zero_lanes(word ^ pb) | zero_lanes(word ^ pc)
+        if (hits & SWAR_HI) != 0 { return true }
+        i += 8
+    }
+    while i < data.len {
+        let x = data[i]
+        if x == a || x == b || x == c { return true }
+        i += 1
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn zero_lanes(x: u64) -> u64 {
+    (x - SWAR_LO) & (~x)
+}
+
+@cold
+@overflow(wrap)
+priv fn wrap_quoted_raw_slow(mut out: Out, data: [u8], start: u64, n: u64, qch: u8) {
+    let base: u64 = out.len
+    out.ensure(n + 2u64)
+    let dst: [u8] = out.b.slice_mut(base, base + n + 2u64)
+    dst[0u64] = qch
+    let _ = copy_into_slow(mut dst, 1u64, data, start, n)
+    dst[n + 1u64] = qch
+    out.len = base + n + 2u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_quoted_raw(mut out: Out, data: [u8], start: u64, end: u64, qch: u8) {
+    let n: u64 = end - start
+    if n <= 32u64 {
+        let base: u64 = out.len
+        out.ensure(n + 2u64)
+        let dst: [u8] = out.b.slice_mut(base, base + n + 2u64)
+        dst[0u64] = qch
+        if n > 0u64 { copy_short_at(mut dst, 1u64, data, start, n) }
+        dst[n + 1u64] = qch
+        out.len = base + n + 2u64
+    } else {
+        wrap_quoted_raw_slow(mut out, data, start, n, qch)
+    }
+}
+
+/// Whether `data` in output column `col` would start a comment line unless quoted.
+@inline
+priv fn needs_comment_guard(comment: Option<u8>, col: u64, data: [u8]) -> bool {
+    col == 0 && comment is .Some(marker) && data.len > 0 && data[0] == marker
+}
+
+/// Whether an unquoted `.Plain` field needs quoting under `out_opts` (requires `in_opts.quote == out_opts.quote`).
+@inline
+priv fn plain_needs_quotes(data: [u8], in_opts: csv.Options, out_opts: csv.Options) -> bool {
+    let d = out_opts.delimiter
+    let q = out_opts.quote
+    if d == in_opts.delimiter {
+        !in_opts.strict_quotes && has_any(data, q, q, q)
+    } else if in_opts.strict_quotes {
+        has_any(data, d, d, d)
+    } else {
+        has_any(data, d, q, q)
+    }
+}
+
+/// Emit `data[start..end]` whose inner quotes are already doubled (or absent), wrapping it in `q`
+/// when `quoted` is set or when column 0 begins with `out.comment`.
+@inline
+priv fn write_verbatim_field(mut out: Out, col: u64, data: [u8], start: u64, end: u64, quoted: bool, q: u8)
+    requires start <= end && end <= data.len
+{
+    if quoted || needs_comment_guard(out.comment, col, data[start..end]) {
+        wrap_quoted_raw(mut out, data, start, end, q)
+    } else {
+        out.append(data, start, end - start)
+    }
+}
+
+/// Wrap `data` in `q`, doubling every embedded `q`.
+priv fn write_quoted(mut out: Out, data: [u8], q: u8) {
+    out.ensure(data.len + 2u64)
+    out.push_byte(q)
+    let at: u64 = 0u64
+    while at < data.len {
+        let stop = std.bytes.find_byte(data, at, data.len, q)
+        out.append(data, at, stop - at)
+        if stop == data.len { break }
+        out.push_byte(q)
+        out.push_byte(q)
+        at = stop + 1u64
+    }
+    out.push_byte(q)
+}
+
+/// Only the first output field can turn a record into a comment. Its source
+/// column and the current buffer length say nothing about its output position.
+priv fn write_field_for(mut out: Out, col: u64, data: [u8], quoting: csv.Quoting, in_opts: csv.Options, out_opts: csv.Options) {
+    let q = out_opts.quote
+    let d = out_opts.delimiter
+    let protect = needs_comment_guard(out.comment, col, data)
+    // TsvSink requests decoded bytes when the input quote differs.
+    if in_opts.quote != q {
+        if protect || csv.needs_quotes(data, out_opts) { write_quoted(mut out, data, q) }
+        else { out.append(data, 0, data.len) }
+        return
+    }
+    match quoting {
+        .Escaped => wrap_quoted_raw(mut out, data, 0, data.len, q),
+        .Quoted => write_verbatim_field(mut out, col, data, 0, data.len, has_any(data, d, '\n', '\r'), q),
+        .Plain => {
+            if protect || plain_needs_quotes(data, in_opts, out_opts) {
+                write_quoted(mut out, data, q)
+            } else {
+                out.append(data, 0, data.len)
+            }
+        },
+    }
+}
+
+/// Append a parsed `FieldSpan` knowing its input options.
+@inline
+priv fn write_span_for(mut out: Out, col: u64, data: [u8], sp: csv.FieldSpan, in_opts: csv.Options, out_opts: csv.Options)
+    requires sp.start <= sp.end && sp.end <= data.len
+{
+    write_field_for(mut out, col, data[sp.start..sp.end], sp.quoting, in_opts, out_opts)
+}
+
+/// Append every field of `spans` and `\n`. A single empty field emits `""` distinct from blank.
+priv fn write_row_for(mut out: Out, data: [u8], spans: std.Vec<csv.FieldSpan>, in_opts: csv.Options, out_opts: csv.Options) {
+    let n: u64 = spans.len()
+    if n == 0u64 {
+        out.push_byte(10u8)
+        return
+    }
+    if n == 1u64 && spans[0].start == spans[0].end {
+        emit_empty_quoted_row(mut out, out_opts.quote)
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(out_opts.delimiter)
+        }
+        write_span_for(mut out, i, data, spans[i], in_opts, out_opts)
+        i += 1u64
+    }
+    out.push_byte(10u8)
+}
+
+priv fn write_selected(mut out: Out, data: [u8], spans: std.Vec<csv.FieldSpan>, cols: std.Vec<u64>, opts: csv.Options) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = cols.len()
+    let sn: u64 = spans.len()
+    if n == 1u64 {
+        let c: u64 = cols[0]
+        if c >= sn || spans[c].start == spans[c].end {
+            emit_empty_quoted_row(mut out, opts.quote)
+            out.check()?
+            return
+        }
+    }
+    let est: u64 = n * 3u64 + 2u64
+    for j: u64 in 0..n {
+        let c: u64 = cols[j]
+        if c < sn { est += spans[c].end - spans[c].start }
+    }
+    out.ensure(est)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(opts.delimiter)
+        }
+        let c: u64 = cols[i]
+        if c < sn {
+            write_span_for(mut out, i, data, spans[c], opts, opts)
+        }
+        i += 1u64
+    }
+    out.push_byte(10u8)
+    out.check()?
+}
+
+priv fn is_stdout_epipe(kind: std.sys.IoKind, path: str) -> bool {
+    (path.len == 0u64 || path == "<stdout>") && kind is std.sys.IoKind.BrokenPipe
+}
+
+/// Read into the carry buffer, cutting at a likely record boundary so the
+/// reader stays empty across chunks; only files attempt positional reads.
+@inline
+priv fn run_stream(move o: Opts, path: str,
+    read: |mut std.bytes.Bytes| -> Result<u64, std.sys.IoError> from {},
+    reduce: |mut StreamState| -> bool from {})
+    -> u8 needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed }
+{
+    let st = stream_new(move o)?
+    let early = st.sink is .AwaitHeader(.Headers)
+    let may_split = st.o.jobs > 1
+    let chunk = std.bytes.Bytes.with_capacity(IN_CHUNK)
+    let hit_eof = false
+    loop {
+        while chunk.len() < IN_CHUNK {
+            let n = match read(mut chunk) {
+                .Ok(count) => count,
+                .Err(e) => fail e.with_path(path),
+            }
+            if n == 0 {
+                hit_eof = true
+                break
+            }
+            if early { break }
+        }
+        if chunk.len() > 0 {
+            let end = if hit_eof || early { chunk.len() } else { csv.chunk_cut(chunk.view_of()) }
+            if stream_feed(mut st, chunk.view_range(0, end))? { break }
+            if may_split && !hit_eof && !(st.sink is .AwaitHeader(_)) {
+                if reduce(mut st) { break }
+                may_split = false
+            }
+            chunk.consume(end)
+        }
+        if hit_eof {
+            stream_eof(mut st)?
+            break
+        }
+    }
+    stream_finish(mut st)?
+    0
+}
+
+pub fn run_stdin(move o: Opts) -> u8 needs { std.sys.Stdio } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    if o.input is .ImplicitStdin && std.sys.Stdio.is_tty(0) {
+        fail Fault.Usage { msg: "no input file (pass FILE, pipe stdin, or pass '-' to read from a terminal)" }
+    }
+    run_stream(move o, "<stdin>",
+        |mut chunk: std.bytes.Bytes| { try std.sys.Stdio.read_in(mut chunk) },
+        |mut _st: StreamState| { false })?
+}
+
+priv fn run_file(move o: Opts, input_os: std.path.OsPath) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    let input_path: str = input_os.display_safe()
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_os(input_os, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail e.with_path(input_path),
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if o.action is .Run(.Count) && try_indexed_count(fd, o)? {
+        return 0u8
+    }
+    if o.action is .Run(.Slice) && try_indexed_slice(fd, o)? {
+        return 0u8
+    }
+    run_stream(move o, input_path,
+        |mut chunk: std.bytes.Bytes| { try std.sys.Fs.read_some(fd, mut chunk) },
+        |mut st: StreamState| { FileJobs.reduce(fd, mut st) })?
+}
+
+priv fn run_opts(move o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    match o.action {
+        .Help => {
+            std.sys.Stdio.write_out(usage())?
+            0u8
+        },
+        .Version => {
+            std.sys.Stdio.write_out("${TOOL} ${VERSION_TRIPLE}\n")?
+            0u8
+        },
+        .Run(.Index) => match o.input {
+            .File { path } => {
+                let input_os = path.clone()
+                run_index_file(move o, input_os)?
+            },
+            .ImplicitStdin | .ExplicitStdin => fail Fault.Usage { msg: "'index' requires a regular input file (cannot index stdin)" },
+        },
+        .Run(_) => match o.input {
+            .File { path } => {
+                let input_os = path.clone()
+                run_file(move o, input_os)?
+            },
+            .ImplicitStdin | .ExplicitStdin => run_stdin(move o)?,
+        },
+    }
+}
+
+pub fn run_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    let o = parse_raw(raw)?
+    run_opts(move o)?
+}
+
+pub fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } {
+    try {
+        run_raw(raw)?
+    } catch {
+        Fault.Usage { msg } => {
+            std.sys.Stdio.eprintln("bcsv: $msg")
+            2u8
+        },
+        BadUtf8.Invalid { line, at } => {
+            std.sys.Stdio.eprintln("bcsv: field is not valid UTF-8 at line $line, field byte ${at + 1}")
+            2u8
+        },
+        std.sys.IoError { kind, path } => {
+            if is_stdout_epipe(kind, path) { return 0u8 }
+            let tagged: std.sys.IoError = std.sys.IoError { kind, path }.with_path("<stdout>")
+            std.sys.Stdio.eprintln("bcsv: ${tagged.path}: ${tagged.kind}")
+            2u8
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("bcsv: field is not valid UTF-8 (byte $at)")
+            2u8
+        },
+        csv.Error.UnclosedQuote { line, offset } => {
+            std.sys.Stdio.eprintln("bcsv: unclosed quote at line $line, byte $offset")
+            2u8
+        },
+        csv.Error.BareQuote { line, offset } => {
+            std.sys.Stdio.eprintln("bcsv: quote inside an unquoted field at line $line, byte $offset")
+            2u8
+        },
+        csv.Error.TrailingAfterQuote { line, offset } => {
+            std.sys.Stdio.eprintln("bcsv: text after a closing quote at line $line, byte $offset")
+            2u8
+        },
+        csv.Error.FieldTooLarge { line, offset } => {
+            std.sys.Stdio.eprintln("bcsv: field over its cap at line $line, byte $offset")
+            2u8
+        },
+        csv.Error.TooManyFields { line, offset } => {
+            std.sys.Stdio.eprintln("bcsv: too many fields in a row at line $line, byte $offset")
+            2u8
+        },
+    }
+}
+
+priv fn exec_words(words: std.Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, FileJobs } {
+    let raw: std.Vec<std.bytes.Bytes> = bcsv_raw_of_words(words.view_of())
+    exec_raw(raw.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, SystemJobs } {
+        std.sys.Process.ignore_sigpipe()
+        let raw: std.Vec<std.bytes.Bytes> = std.os.args_bytes()
+        exec_raw(raw.view_of())
+    }
+}

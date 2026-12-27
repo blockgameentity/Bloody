@@ -1,0 +1,981 @@
+/// Failure-type admission (`mode_admit_fails`), mode-join and viewed-temp helpers,
+/// `build_mode_with`, and diagnostic site/lending helpers for `mode.blood`.
+namespace blood.own;
+
+/// Returns the slot path of a named type node, if present.
+priv fn mode_ty_slot(types: blood.Types, id: blood.TyId) -> Option<blood.SlotPath> {
+    let k = blood.Ordinal.index(id)
+    if k < types.nodes.len() && types.nodes[k] is blood.TyNode.Named { slot, .. } { Option.Some(slot.clone()) } else { Option.None }
+}
+priv fn mode_fail_slot(g: blood.cfg.Cfg, i: u64) -> Option<blood.SlotPath> {
+    if i < g.header.fails.len() { Option.Some(g.header.fails[i].clone()) } else { Option<blood.SlotPath>.None }
+}
+/// Refuses an error type the body may raise at block `at`'s exit, or at its first failure exit
+/// when the row is only declared. Callers invoke this only when `own` is refused (`kind_refused`
+/// is `Some`, `has_closure`, `linear`, or `holds_ref`), so the site is found only on a refusal.
+/// What a failure may carry: an unclassified type (`kind_refused`) fails `blood.Unsupported`
+/// first, before reading fail-closed `linear`/`holds_ref` flags. A reference never rides on one
+/// (`Feature.Region`, the gap a view prints as). A linear value cannot either: a failure unwinds
+/// through frames that drop it, so `fails { E }` needs `E: std.Discard`. That is a rule, not a
+/// gap: the site joins `linear`.
+priv fn mode_admit_type(g: blood.cfg.Cfg, own: TypeOwn, move slot: Option<blood.SlotPath>, at: Option<blood.cfg.BlockId>, mut linear: Vec<LinearError>) fails { blood.Unsupported } {
+    let site = match at { Option.Some(value) => own_point_site(g, blood.cfg.Point.BeforeTerm { block: value }), Option.None => mode_fails_site(g) }
+    if own.kind_refused is Option.Some(feature) { fail blood.Unsupported { site, feature } }
+    if own.has_closure { fail blood.Unsupported { site, feature: blood.Feature.Closure } }
+    if own.linear { linear.push(LinearError { site, slot }); return }
+    fail blood.Unsupported { site, feature: blood.Feature.Region }
+}
+priv fn mode_admit_temp(g: blood.cfg.Cfg, domains: BodyDomains, temp: blood.cfg.TempId, at: Option<blood.cfg.BlockId>, mut linear: Vec<LinearError>) fails { blood.Unsupported } {
+    let tid = g.temp_ty(temp)
+    let own = domains.type_own[blood.Ordinal.index(tid)]
+    if own.kind_refused is Option.Some || own.has_closure || own.linear || own.holds_ref {
+        let slot = if own.kind_refused is Option.None && !own.has_closure && own.linear { mode_ty_slot(g.types, tid) } else { Option<blood.SlotPath>.None }
+        mode_admit_type(g, own, move slot, at, mut linear)?
+    }
+}
+/// The body's first failure exit (a `raise` or a fallible call), where a refused error row shows.
+priv fn mode_fails_site(g: blood.cfg.Cfg) -> blood.Site {
+    for b in 0..g.blocks.rows.len() {
+        let term = g.blocks.rows[b].term
+        if term is blood.cfg.Term.Raise || term is blood.cfg.Term.Fallible { return own_point_site(g, blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(b) }) }
+    }
+    own_point_site(g, blood.cfg.Point.BlockEntry { block: g.entry })
+}
+priv fn mode_admit_fails(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains) -> Vec<LinearError> fails { blood.Unsupported } {
+    let linear: Vec<LinearError> = []
+    if g.header.fails.len() > 0 {
+    let types = g.types.clone()
+    for row in g.header.fails { types.nodes.push(blood.TyNode.Named { slot: row.clone(), args: [] }) }
+    let grants = type_grants(g.header.hash, types, env, g.evidence, g.header.linear_params)
+    // Only the appended rows: the body's own types are `domains.type_own` already.
+    let memo = type_memo_new()
+    let owns = type_own_tail(grants, types, env, mut memo, g.types.nodes.len())
+    for i in 0..owns.len() {
+        let own = owns[i]
+        if own.kind_refused is Option.Some || own.has_closure || own.linear || own.holds_ref {
+            let slot = if own.kind_refused is Option.None && !own.has_closure && own.linear { mode_fail_slot(g, i) } else { Option<blood.SlotPath>.None }
+            mode_admit_type(g, own, move slot, Option<blood.cfg.BlockId>.None, mut linear)?
+        }
+    }
+    }
+    for b in 0..g.blocks.rows.len() {
+        let at: Option<blood.cfg.BlockId> = Option.Some(blood.Ordinal.of(b))
+        let term = g.blocks.rows[b].term
+        if term is blood.cfg.Term.Raise { row, value } {
+            let ri = blood.Ordinal.index(row)
+            let forwarded = ri == 0 || ri > g.header.fails.len() || g.header.fails[ri - 1].forwarded
+            if !forwarded { mode_admit_temp(g, domains, value, at, mut linear)? }
+        }
+        if term is blood.cfg.Term.Fallible { failures } {
+            for edge in failures {
+                if !edge.def.forwarded { mode_admit_temp(g, domains, edge.error, at, mut linear)? }
+            }
+        }
+    }
+    linear
+}
+
+priv fn mode_join(a: ValMode, b: ValMode) -> ValMode {
+    if a == b || b is ValMode.Static { a } else if a is ValMode.Static { b } else { ValMode.Conflict }
+}
+/// A bind out of a computed temp the frame owns moves the payload into the local: the plan
+/// gives the local an owned register and the bind takes it. Only a bind of a lent temp or of a
+/// place borrows.
+@inline
+priv fn mode_bind_moves(g: blood.cfg.Cfg, temp_mode: Vec<ValMode>, site: blood.cfg.UseId) -> bool {
+    let pid = g.use_site(site).place
+    g.place_view(pid).root is blood.cfg.Root.Temp { temp } && temp_mode[blood.Ordinal.index(temp)] != ValMode.Lent
+}
+
+/// Phase of `mode_solve_fixpoint`: `.Propagate` keeps `ValMode.Static` as lattice bottom for
+/// owned-result `Op.Bind`s and `.Own` empty-literal joins while propagating `.Lent` results
+/// immediately; `.Settle` promotes values that remain genuinely `.Static` once propagation
+/// converges, without introducing any new `.Lent`.
+@derive(Eq, Copy)
+priv enum ModePhase { Propagate, Settle }
+
+/// Joins `next` into `modes[i]` and returns whether the entry moved up the `ValMode` lattice.
+@inline
+priv fn mode_raise(mut modes: Vec<ValMode>, i: u64, next: ValMode) -> bool {
+    let joined = mode_join(modes[i], next)
+    if joined != modes[i] {
+        modes[i] = joined
+        true
+    } else {
+        false
+    }
+}
+
+/// Mode produced by `Op.Bind` from `site` during `mode_solve_fixpoint`.
+/// Keeps `ValMode.Static` as lattice bottom during `.Propagate` unless `mode_owned_result` is
+/// already `.Lent` (emitting `.Lent` immediately stays monotone and prevents `.Settle` from
+/// introducing a new `.Lent` that races with downstream `.Static -> .Own` promotions), and maps
+/// `ValMode.Conflict` to `.Conflict`; `.Settle` promotes remaining `.Static` temp roots.
+@inline
+priv fn mode_bind_mode(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    temp_mode: Vec<ValMode>,
+    site: blood.cfg.UseId,
+    phase: ModePhase,
+) -> ValMode {
+    let pi = blood.Ordinal.index(g.use_site(site).place)
+    let ty = g.places.rows[pi].ty
+    match g.places.rows[pi].root {
+        .Temp { temp } => match temp_mode[blood.Ordinal.index(temp)] {
+            .Static => {
+                let owned = mode_owned_result(domains.type_own[blood.Ordinal.index(ty)])
+                if phase is .Settle || owned is .Lent { owned } else { .Static }
+            }
+            .Lent => .Lent
+            .Own => mode_owned_result(domains.type_own[blood.Ordinal.index(ty)])
+            .Conflict => .Conflict
+        }
+        .Local | .Arena => .Lent
+    }
+}
+
+@inline
+priv fn mode_place_mode(g: blood.cfg.Cfg, p: blood.cfg.PlaceId, locals: Vec<ValMode>, temps: Vec<ValMode>) -> ValMode {
+    match g.place_view(p).root {
+        blood.cfg.Root.Local { local } => locals[blood.Ordinal.index(local)]
+        blood.cfg.Root.Temp { temp } => temps[blood.Ordinal.index(temp)]
+        blood.cfg.Root.Arena => ValMode.Lent
+    }
+}
+
+@derive(Copy)
+priv enum TempUseKind { Unused, Viewed, Owned }
+
+@inline
+priv fn mode_mark_temp(mut uses: Vec<TempUseKind>, temp: blood.cfg.TempId, kind: TempUseKind, mut saw_oob: bool) {
+    let i = blood.Ordinal.index(temp)
+    if i >= uses.len() { saw_oob = true; return }
+    if kind is .Owned { uses[i] = .Owned } else if uses[i] is .Unused { uses[i] = .Viewed }
+}
+
+/// Temps whose every consumer only views them: a `view` or `mut` operand, an operand an
+/// intrinsic does not move, bits work, an assert or a branch condition. Owning such a value buys
+/// nothing, so a last use that feeds one reads the place instead of taking it: the place keeps
+/// its value (and its drop), and every view of it stays a borrow of the place. Fails closed to
+/// all-`false` when any `TempId` is out of range so callers invoked before `Cfg.validate()?` do
+/// not trap.
+priv fn mode_viewed_temps(g: blood.cfg.Cfg) -> Vec<bool> {
+    let nt = g.temps.rows.len()
+    let uses = Vec.filled(nt, TempUseKind.Unused)
+    let saw_oob = false
+    for op in g.ops.rows {
+        match op {
+            blood.cfg.Op.Call { args, conventions } => {
+                for ai in 0..args.len() {
+                    if args[ai] is blood.cfg.Arg.Temp { temp } {
+                        if ai < conventions.len() && conventions[ai] != blood.Binder.Move {
+                            mode_mark_temp(mut uses, temp, TempUseKind.Viewed, mut saw_oob)
+                        } else {
+                            mode_mark_temp(mut uses, temp, TempUseKind.Owned, mut saw_oob)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, args } => {
+                for ai in 0..args.len() {
+                    if args[ai] is blood.cfg.Arg.Temp { temp } {
+                        if blood.intrinsics.binder_at(row, args.len(), ai) == blood.Binder.Move {
+                            mode_mark_temp(mut uses, temp, TempUseKind.Owned, mut saw_oob)
+                        } else {
+                            mode_mark_temp(mut uses, temp, TempUseKind.Viewed, mut saw_oob)
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Pure { args } => { for a in args { if a is blood.cfg.Arg.Temp { temp } { mode_mark_temp(mut uses, temp, TempUseKind.Viewed, mut saw_oob) } } }
+            blood.cfg.Op.Assert { cond } => mode_mark_temp(mut uses, cond, TempUseKind.Viewed, mut saw_oob)
+            blood.cfg.Op.Fill { src } => mode_mark_temp(mut uses, src, TempUseKind.Owned, mut saw_oob)
+            blood.cfg.Op.Make { parts } => { for p in parts { mode_mark_temp(mut uses, p, TempUseKind.Owned, mut saw_oob) } }
+            _ => ()
+        }
+    }
+    for block in g.blocks.rows {
+        match block.term {
+            blood.cfg.Term.Branch { cond } => mode_mark_temp(mut uses, cond, TempUseKind.Viewed, mut saw_oob)
+            blood.cfg.Term.Switch { on } => mode_mark_temp(mut uses, on, TempUseKind.Owned, mut saw_oob)
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => mode_mark_temp(mut uses, value, TempUseKind.Owned, mut saw_oob)
+            _ => ()
+        }
+        for e in block.edge_args { for a in e.args { mode_mark_temp(mut uses, a, TempUseKind.Owned, mut saw_oob) } }
+    }
+    if saw_oob { return Vec.filled(nt, false) }
+    [uses[i] is TempUseKind.Viewed for i in 0..nt]
+}
+
+/// Owned-result mode shared by non-lending calls, intrinsics, aggregates, and moving binds.
+@inline
+priv fn mode_owned_result(own: TypeOwn) -> ValMode {
+    let lent_ok = own_kind_bits(own) || own_closure_lent(own)
+    if own.holds_ref && lent_ok { ValMode.Lent } else if !lent_ok { ValMode.Own } else { ValMode.Static }
+}
+
+priv struct ModeDemandScan {
+    priv temp_val_id: Vec<ValId>
+    priv local_val_id: Vec<Option<ValId>>
+    priv unstable: Vec<bool>
+    priv writes: Vec<u32>
+    priv want_own: Vec<bool>
+    priv const_temps: Vec<bool>
+    priv empty_lit: Vec<bool>
+    priv bind_cell_own: Vec<bool> = []
+}
+
+priv struct ModeIndex {
+    priv tf_dst: Vec<u32>
+    priv tf_src: Vec<u32>
+    priv read_val_temp: Vec<bool>
+    priv has_arena: bool
+    priv has_edge_args: bool
+    priv use_read_dst: Vec<u32>
+    priv use_can_take_dead: Vec<bool>
+    priv use_const_elem: Vec<bool>
+    priv use_cell_copy: Vec<bool>
+    priv use_is_impl_copy: Vec<bool>
+}
+
+priv struct ModeFixState {
+    priv local_mode: Vec<ValMode>
+    priv temp_mode: Vec<ValMode>
+    priv releases: Vec<blood.Release>
+    priv retained: Vec<bool>
+    priv next_local: Vec<ValMode>
+    priv joined_temps: Vec<ValMode>
+    priv joined_lent: Vec<ValMode>
+    priv temp_filled: Vec<bool>
+    priv has_own: Vec<bool>
+    priv has_lent: Vec<bool>
+    priv phase: ModePhase = .Propagate
+}
+
+priv struct ModeFixResult {
+    priv local_mode: Vec<ValMode>
+    priv temp_mode: Vec<ValMode>
+    priv releases: Vec<blood.Release>
+    priv resets: u64
+}
+
+priv struct ModeArenaStacks {
+    priv op: Vec<Vec<blood.cfg.BlockId>>
+    priv term: Vec<Vec<blood.cfg.BlockId>>
+}
+
+/// Scans uses and ops once to collect ownership demands, value-identity tables, const temps,
+/// and empty-array literals before iterating modes.
+priv fn mode_scan_demands(g: blood.cfg.Cfg, domains: BodyDomains, rpo: RpoCfg, cyclic: Vec<bool>) -> ModeDemandScan {
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    let temp_val_id: Vec<ValId> = [blood.Ordinal.of(nl + i) for i in 0..nt]
+    let local_val_id: Vec<Option<ValId>> = [Option<ValId>.Some(blood.Ordinal.of(i)) for i in 0..nl]
+    let unstable = Vec.filled(nl, false)
+    let local_needs_own = Vec.filled(nl, false)
+    for ui in 0..g.uses.rows.len() {
+        let how = g.uses.rows[ui].how
+        if how == blood.cfg.Use.Mut || how == blood.cfg.Use.Move {
+            if g.place_view(g.uses.rows[ui].place).root is blood.cfg.Root.Local { local } {
+                let li = blood.Ordinal.index(local)
+                local_needs_own[li] = true
+                if how == blood.cfg.Use.Mut { unstable[li] = true }
+            }
+        }
+    }
+    let constants: Map<LiteralValue, ValId> = Map.new()
+    let writes: Vec<u32> = [if i < g.header.param_count.to_u64() { 1u32 } else { 0u32 } for i in 0..nl]
+    let want_own = Vec.filled(nt, false)
+    let bind_cell_own: Vec<bool> = []
+    let const_temps = Vec.filled(nt, false)
+    // An empty array literal is a zero handle (`BufNew` stores `zeroinitializer`): it owns nothing.
+    let empty_lit = Vec.filled(nt, false)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Pure { dst, scalar, .. } => match scalar {
+                blood.cfg.Scalar.Lit { bits } => {
+                    let ti = blood.Ordinal.index(dst)
+                    let key = LiteralValue { ty: blood.Ordinal.index(g.temps.rows[ti]), bits }
+                    if constants.get_cloned(key) is Option.Some(value) { temp_val_id[ti] = value }
+                    else { constants.insert(key, temp_val_id[ti]) }
+                }
+                blood.cfg.Scalar.Const | blood.cfg.Scalar.Text => { const_temps[blood.Ordinal.index(dst)] = true }
+                _ => ()
+            }
+            blood.cfg.Op.Bind { local, site, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li >= nl { continue }
+                unstable[li] = true
+                // Record whole-temp `Op.Bind` ownership demand solely for `use_cell_copy` so
+                // cell-crossing catch-alls (including monomorphized generic outer enums) still
+                // copy without promoting unrelated reads to `take_dst` or `use_const_elem`.
+                if local_needs_own[li] {
+                    let ui = blood.Ordinal.index(site)
+                    if ui < g.uses.rows.len() {
+                        let pid = g.uses.rows[ui].place
+                        if mode_whole_temp(g, pid) is .Some(temp) {
+                            let ti = blood.Ordinal.index(temp)
+                            let pty = blood.Ordinal.index(
+                                g.places.rows[blood.Ordinal.index(pid)].ty,
+                            )
+                            if ti < nt && pty < domains.type_own.len()
+                                && needs_owned_move(domains.type_own[pty])
+                            {
+                                if bind_cell_own.len() == 0 {
+                                    bind_cell_own = Vec.filled(nt, false)
+                                }
+                                bind_cell_own[ti] = true
+                            }
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Make { dst, shape, parts, .. } => {
+                if shape is blood.cfg.Shape.Array && parts.len() == 0 { empty_lit[blood.Ordinal.index(dst)] = true }
+                for pi in 0..parts.len() {
+                    let pti = blood.Ordinal.index(parts[pi])
+                    if needs_owned_move(domains.type_own[blood.Ordinal.index(g.temps.rows[pti])]) { want_own[pti] = true }
+                }
+            }
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                for ai in 0..args.len() {
+                    if ai < conventions.len() && conventions[ai] == blood.Binder.Move && args[ai] is blood.cfg.Arg.Temp { temp } {
+                        want_own[blood.Ordinal.index(temp)] = true
+                    }
+                }
+            }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                let alen = args.len()
+                for ai in 0..alen {
+                    if blood.intrinsics.binder_at(row, alen, ai) == blood.Binder.Move && args[ai] is blood.cfg.Arg.Temp { temp } {
+                        let pti = blood.Ordinal.index(temp)
+                        let own = domains.type_own[blood.Ordinal.index(g.temps.rows[pti])]
+                        if needs_owned_move(own) || !own.copyable { want_own[pti] = true }
+                    }
+                }
+            }
+            blood.cfg.Op.Fill { dst, src, .. } => {
+                let dpi = blood.Ordinal.index(dst)
+                let root = g.places.rows[dpi].root
+                if cyclic[blood.Ordinal.index(rpo.op_block[oi])] && root is blood.cfg.Root.Local { local } { unstable[blood.Ordinal.index(local)] = true }
+                let own = domains.type_own[blood.Ordinal.index(g.places.rows[dpi].ty)]
+                if g.places.rows[dpi].steps.len() > 0 {
+                    if needs_owned_move(own) { want_own[blood.Ordinal.index(src)] = true }
+                } else if root is blood.cfg.Root.Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    writes[li] = writes[li] + 1
+                    if local_needs_own[li] && needs_owned_move(own) { want_own[blood.Ordinal.index(src)] = true }
+                }
+            }
+            _ => ()
+        }
+    }
+    // A holder window's set takes the holder back whole into the hole its get left.
+    for w in domains.buf_holders {
+        if g.op_view(w.set) is blood.cfg.Op.Intrinsic { args, .. } && args.len() == 3 && args[2] is blood.cfg.Arg.Temp { temp } { want_own[blood.Ordinal.index(temp)] = true }
+    }
+    mode_propagate_want_own(g, rpo, mut want_own)
+    for i in 0..nl { if writes[i] > 1 || unstable[i] { local_val_id[i] = Option<ValId>.None } }
+    ModeDemandScan {
+        temp_val_id,
+        local_val_id,
+        unstable,
+        writes,
+        want_own,
+        const_temps,
+        empty_lit,
+        bind_cell_own,
+    }
+}
+
+@inline
+priv fn mode_push_want_own_edge(
+    mut edges: Vec<(u32, u32)>,
+    dst: blood.cfg.TempId,
+    src: blood.cfg.TempId,
+    nt: u64,
+) {
+    let di = blood.Ordinal.index(dst)
+    let si = blood.Ordinal.index(src)
+    if di < nt && si < nt && di != si {
+        edges.push((di.to_u32(), si.to_u32()))
+    }
+}
+
+@inline
+priv fn mode_whole_temp(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> Option<blood.cfg.TempId> {
+    let pi = blood.Ordinal.index(place)
+    if pi < g.places.rows.len()
+        && g.places.rows[pi].steps.len() == 0
+        && g.places.rows[pi].root is .Temp { temp }
+    {
+        .Some(temp)
+    } else {
+        .None
+    }
+}
+
+/// Propagates `want_own` backward through whole-temp `Op.Fill`, whole-temp
+/// `Use.Move`/`Use.Value` `Op.Read`, and CFG `edge_args` -> `block.params` edges.
+/// Uses an `O(nt + E)` CSR reverse-adjacency worklist reusing `want_own` as the
+/// visited set, so it terminates in linear time across deep chains and loop cycles.
+priv fn mode_propagate_want_own(g: blood.cfg.Cfg, rpo: RpoCfg, mut want_own: Vec<bool>) {
+    let nt = want_own.len()
+    if !want_own.any({ w => w }) { return }
+    let edges: Vec<(u32, u32)> = []
+    for op in g.ops.rows {
+        match op {
+            .Fill { dst, src } => {
+                if mode_whole_temp(g, dst) is .Some(temp) {
+                    mode_push_want_own_edge(mut edges, temp, src, nt)
+                }
+            }
+            .Read { dst, site } => {
+                let ui = blood.Ordinal.index(site)
+                if ui >= g.uses.rows.len() { continue }
+                let u = g.uses.rows[ui]
+                if u.how is .Move | .Value && mode_whole_temp(g, u.place) is .Some(temp) {
+                    mode_push_want_own_edge(mut edges, dst, temp, nt)
+                }
+            }
+            _ => ()
+        }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        if bi >= rpo.succs.len() || g.blocks.rows[bi].edge_args.len() == 0 { continue }
+        let targets = rpo.succs[bi]
+        for edge in g.blocks.rows[bi].edge_args {
+            let ei = edge.edge.to_u64()
+            if ei >= targets.len() { continue }
+            let tb = blood.Ordinal.index(targets[ei])
+            if tb >= g.blocks.rows.len() { continue }
+            let params = g.blocks.rows[tb].params
+            for i in 0..edge.args.len() {
+                if i < params.len() {
+                    mode_push_want_own_edge(mut edges, params[i].temp, edge.args[i], nt)
+                }
+            }
+        }
+    }
+    if edges.len() == 0 { return }
+    let counts: Vec<u32> = Vec.filled(nt, 0)
+    for e in edges { counts[e.0.to_u64()] += 1 }
+    let (offsets, adj) = live_shell_pack_csr(nt, mut counts, edges)
+    let stack: Vec<u32> = []
+    for ti in 0..nt {
+        if want_own[ti] { stack.push(ti.to_u32()) }
+    }
+    loop {
+        let di = (stack.pop() ?? break).to_u64()
+        for p in offsets[di].to_u64()..offsets[di + 1].to_u64() {
+            let si = adj[p]
+            let su = si.to_u64()
+            if !want_own[su] {
+                want_own[su] = true
+                stack.push(si)
+            }
+        }
+    }
+}
+
+/// Computes each local's mode at function entry from its parameter binder and type ownership.
+priv fn mode_entry_local_modes(g: blood.cfg.Cfg, domains: BodyDomains) -> Vec<ValMode> {
+    let entry_modes = Vec.filled(g.locals.rows.len(), ValMode.Static)
+    for i in 0..g.header.param_count.to_u64() {
+        let own = domains.type_own[blood.Ordinal.index(g.locals.rows[i].ty)]
+        let binder = g.locals.rows[i].binder
+        let lent_ok = own_kind_bits(own) || own_closure_lent(own)
+        // A moved-in value that must move whole (a linear value, an owner beside a view) is this
+        // frame's to move, borrows inside it or not: lent, a second read of it would alias.
+        let lent = if binder == blood.Binder.Move && needs_owned_move(own) { false } else { own.holds_ref || (!lent_ok && binder == blood.Binder.View) }
+        entry_modes[i] = if lent { ValMode.Lent } else if !lent_ok { ValMode.Own } else { ValMode.Static }
+    }
+    entry_modes
+}
+
+/// Pre-indexes whole-temp fills, value-read temps, per-use read destinations, and static flags once.
+priv fn mode_index_ops_and_uses(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    live_val: LiveValSlabs,
+    want_own: Vec<bool>,
+    bind_cell_own: Vec<bool>,
+    const_temps: Vec<bool>,
+) -> ModeIndex {
+    let nt = g.temps.rows.len()
+    let nu = g.uses.rows.len()
+    let viewed = mode_viewed_temps(g)
+    let tf_dst: Vec<u32> = []
+    let tf_src: Vec<u32> = []
+    let read_val_temp: Vec<bool> = Vec.filled(nt, false)
+    let has_arena = false
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, src } => {
+                if mode_whole_temp(g, dst) is .Some(temp) {
+                    tf_dst.push(blood.Ordinal.index(temp).to_u32())
+                    tf_src.push(blood.Ordinal.index(src).to_u32())
+                }
+            }
+            blood.cfg.Op.Read { dst, site } => {
+                if g.use_site(site).how == blood.cfg.Use.Value {
+                    read_val_temp[blood.Ordinal.index(dst)] = true
+                }
+            }
+            blood.cfg.Op.Enter | blood.cfg.Op.Leave => has_arena = true
+            _ => ()
+        }
+    }
+    let use_read_dst: Vec<u32> = Vec.with_capacity(nu)
+    let use_can_take_dead: Vec<bool> = Vec.with_capacity(nu)
+    let use_const_elem: Vec<bool> = Vec.with_capacity(nu)
+    let use_cell_copy: Vec<bool> = Vec.with_capacity(nu)
+    let use_is_impl_copy: Vec<bool> = Vec.with_capacity(nu)
+    for ui in 0..nu {
+        let u = g.uses.rows[ui]
+        let rd: u32 = match g.op_view(u.op) {
+            blood.cfg.Op.Read { dst, .. } => blood.Ordinal.index(dst).to_u32()
+            _ => std.u32.MAX
+        }
+        use_read_dst.push(rd)
+        let pid = u.place
+        let pi = blood.Ordinal.index(pid)
+        let own = domains.type_own[blood.Ordinal.index(g.places.rows[pi].ty)]
+        let ic = own.implicit_copy
+        use_is_impl_copy.push(ic)
+        let ce = u.how == blood.cfg.Use.Value && rd != std.u32.MAX && want_own[rd.to_u64()] && mode_const_element(g, const_temps, pid)
+        use_const_elem.push(ce)
+        let crosses_cell = pi < domains.place_crosses_cell.len() && domains.place_crosses_cell[pi]
+        let rdu = rd.to_u64()
+        let wants_cell = rd != std.u32.MAX
+            && (want_own[rdu] || (rdu < bind_cell_own.len() && bind_cell_own[rdu]))
+        let cc = u.how == .Value && wants_cell && crosses_cell && own_can_retain_copy(own)
+        use_cell_copy.push(cc)
+        let cap = match g.places.rows[pi].root { blood.cfg.Root.Local { local } => domains.local_root_cap[blood.Ordinal.index(local)], _ => RootCap.Owned }
+        let only_v = rd != std.u32.MAX && viewed[rd.to_u64()]
+        use_can_take_dead.push(cap == RootCap.Owned && !own_place_indexes(g, pid) && !own_place_derefs(g, pid) && !domains.place_crosses_linear[pi] && !crosses_cell && live_val.after_op_dead_use[ui] && !only_v)
+    }
+    let has_edge_args = false
+    for bi in 0..g.blocks.rows.len() { if g.blocks.rows[bi].edge_args.len() > 0 { has_edge_args = true; break } }
+    ModeIndex { tf_dst, tf_src, read_val_temp, has_arena, has_edge_args, use_read_dst, use_can_take_dead, use_const_elem, use_cell_copy, use_is_impl_copy }
+}
+
+/// Promotes copyable lent value-reads feeding a mixed owned/lent join temp to retained copies.
+priv fn mode_retain_join_fills(g: blood.cfg.Cfg, domains: BodyDomains, ix: ModeIndex, mut state: ModeFixState) -> bool {
+    let changed = false
+    for k in 0..ix.tf_dst.len() {
+        let d_idx = ix.tf_dst[k].to_u64()
+        state.has_own[d_idx] = false; state.has_lent[d_idx] = false
+    }
+    for k in 0..ix.tf_dst.len() {
+        let m = state.temp_mode[ix.tf_src[k].to_u64()]
+        let d_idx = ix.tf_dst[k].to_u64()
+        if m is .Own | .Conflict { state.has_own[d_idx] = true }
+        if m is ValMode.Lent { state.has_lent[d_idx] = true }
+    }
+    for k in 0..ix.tf_dst.len() {
+        let ji = ix.tf_dst[k].to_u64()
+        let si = ix.tf_src[k].to_u64()
+        if !state.has_own[ji] || !state.has_lent[ji] || state.retained[si] || !(state.temp_mode[si] is ValMode.Lent) || !ix.read_val_temp[si] { continue }
+        let own = domains.type_own[blood.Ordinal.index(g.temps.rows[si])]
+        if !own_can_retain_copy(own) { continue }
+        state.retained[si] = true
+        changed = true
+    }
+    changed
+}
+
+/// Classifies each use site as `Take`, `Copy`, or `Read` under the current mode assignment.
+priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bool>, mut state: ModeFixState) {
+    for ui in 0..g.uses.rows.len() {
+        let u = g.uses.rows[ui]
+        state.releases[ui] = match u.how {
+            blood.cfg.Use.Move => blood.Release.Take
+            blood.cfg.Use.Copy => blood.Release.Copy
+            blood.cfg.Use.View | blood.cfg.Use.Mut => blood.Release.Read
+            blood.cfg.Use.Value => {
+                if ix.use_is_impl_copy[ui] { blood.Release.Copy }
+                else {
+                    let rd = ix.use_read_dst[ui]
+                    let retain = rd != std.u32.MAX && state.retained[rd.to_u64()]
+                    if retain { blood.Release.Copy }
+                    else if ix.use_const_elem[ui] || ix.use_cell_copy[ui] { blood.Release.Copy }
+                    else {
+                        let take_dst = rd != std.u32.MAX && want_own[rd.to_u64()]
+                        if take_dst || (ix.use_can_take_dead[ui] && mode_place_mode(g, u.place, state.local_mode, state.temp_mode) != ValMode.Lent) { blood.Release.Take }
+                        else { blood.Release.Read }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs one forward op-transfer sweep and commits joined local and whole-temp fill modes.
+priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: CalleeOracle, use_cell_copy: Vec<bool>, entry_modes: Vec<ValMode>, mut scan: ModeDemandScan, mut state: ModeFixState) -> bool {
+    let changed = false
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    for i in 0..nl { state.next_local[i] = entry_modes[i] }
+    for i in 0..nt { state.joined_temps[i] = ValMode.Static; state.joined_lent[i] = ValMode.Static; state.temp_filled[i] = false }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Read { dst, site, .. } => {
+                let ui = blood.Ordinal.index(site)
+                let u = g.uses.rows[ui]
+                let pid = u.place
+                let pi = blood.Ordinal.index(pid)
+                let ti = blood.Ordinal.index(dst)
+                let rel = state.releases[ui]
+                let value: ValMode = if rel == blood.Release.Read { .Lent }
+                    else if rel == blood.Release.Copy && (u.how == blood.cfg.Use.Copy || (g.places.rows[pi].steps.len() > 0 && mode_const_element(g, scan.const_temps, pid)) || use_cell_copy[ui] || state.retained[ti]) { ValMode.Own }
+                    else {
+                        let own = domains.type_own[blood.Ordinal.index(g.places.rows[pi].ty)]
+                        let pm = mode_place_mode(g, pid, state.local_mode, state.temp_mode)
+                        if (own_is_bits(own) && !own.linear) && !own.holds_ref {
+                            if rel == blood.Release.Take && u.how is .Value && pm is .Conflict {
+                                .Conflict
+                            } else {
+                                .Static
+                            }
+                        } else {
+                            pm
+                        }
+                    }
+                if mode_raise(mut state.temp_mode, ti, value) { changed = true }
+                if g.places.rows[pi].steps.len() == 0 && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                    if scan.local_val_id[blood.Ordinal.index(local)] is Option.Some(id) { scan.temp_val_id[ti] = id }
+                }
+            }
+            // `ValMode.Static` is lattice bottom; `temp_mode` starts and resets to `.Static`.
+            blood.cfg.Op.Pure => ()
+            blood.cfg.Op.Call { dst, .. } => {
+                let ti = blood.Ordinal.index(dst)
+                let own = domains.type_own[blood.Ordinal.index(g.temps.rows[ti])]
+                // A by-value linear call result is always owned by the caller even when a
+                // `Storage` root origin tracks a borrow inside it (`view T`, `mut T`, and `[T]`
+                // are not `linear`); `mode_owned_result` returns `Own` for every `linear` type,
+                // while borrowing intrinsics such as `BufGet` stay on the `Op.Intrinsic` arm.
+                let value = if !own.linear && mode_call_lends(g, domains, oracle, blood.Ordinal.of(oi)) {
+                    mode_lent_result(domains, g.temps.rows[ti])
+                } else { mode_owned_result(own) }
+                if mode_raise(mut state.temp_mode, ti, value) { changed = true }
+            }
+            blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
+                let ti = blood.Ordinal.index(dst)
+                let value = if flow_borrowing_intrinsic(row) || row is blood.intrinsics.IntrinsicId.SliceSplitAtMut || (row is blood.intrinsics.IntrinsicId.BufGet && domains_buf_holder(domains, blood.Ordinal.of(oi)) is Option.None) {
+                    mode_lent_result(domains, g.temps.rows[ti])
+                } else { mode_owned_result(domains.type_own[blood.Ordinal.index(g.temps.rows[ti])]) }
+                if row is blood.intrinsics.IntrinsicId.Cast && args.len() == 1 {
+                    if args[0] is blood.cfg.Arg.Temp { temp } {
+                        let si = blood.Ordinal.index(temp)
+                        if si < g.temps.rows.len() && blood.lossless_int_cast_tys(g.types, g.temps.rows[si], g.temps.rows[ti]) {
+                            scan.temp_val_id[ti] = scan.temp_val_id[si]
+                        }
+                    }
+                }
+                if mode_raise(mut state.temp_mode, ti, value) { changed = true }
+            }
+            blood.cfg.Op.Make { dst, .. } => {
+                let ti = blood.Ordinal.index(dst)
+                let value = mode_owned_result(domains.type_own[blood.Ordinal.index(g.temps.rows[ti])])
+                if mode_raise(mut state.temp_mode, ti, value) { changed = true }
+            }
+            blood.cfg.Op.Closure { dst, .. } => {
+                let ti = blood.Ordinal.index(dst)
+                let value = mode_owned_result(domains.type_own[blood.Ordinal.index(g.temps.rows[ti])])
+                if mode_raise(mut state.temp_mode, ti, value) { changed = true }
+            }
+            blood.cfg.Op.Fill { dst, src, .. } => {
+                let pi = blood.Ordinal.index(dst)
+                if g.places.rows[pi].steps.len() == 0 {
+                    let si = blood.Ordinal.index(src)
+                    match g.places.rows[pi].root {
+                        blood.cfg.Root.Local { local } => {
+                            let li = blood.Ordinal.index(local)
+                            state.next_local[li] = mode_join(state.next_local[li], state.temp_mode[si])
+                            if scan.writes[li] == 1 && !scan.unstable[li] { scan.local_val_id[li] = Option<ValId>.Some(scan.temp_val_id[si]) }
+                        }
+                        blood.cfg.Root.Temp { temp } => {
+                            let ti = blood.Ordinal.index(temp)
+                            let sm = state.temp_mode[si]
+                            state.joined_temps[ti] = mode_join(state.joined_temps[ti], sm)
+                            state.joined_lent[ti] = mode_join(
+                                state.joined_lent[ti],
+                                if scan.empty_lit[si] && sm is .Own { .Static } else { sm },
+                            )
+                            state.temp_filled[ti] = true
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            blood.cfg.Op.Bind { local, site, .. } => {
+                // Joined like a Fill: one local bound at several decision leaves (an or-pattern,
+                // or an arm reached through two switches) takes one mode or conflicts.
+                let li = blood.Ordinal.index(local)
+                let bound = mode_bind_mode(g, domains, state.temp_mode, site, state.phase)
+                state.next_local[li] = mode_join(state.next_local[li], bound)
+            }
+            _ => ()
+        }
+    }
+    for i in 0..nl {
+        if mode_raise(mut state.local_mode, i, state.next_local[i]) { changed = true }
+    }
+    // A join of a view and an empty literal (`if i < n { rows[i] } else { [] }`) is the view:
+    // the literal's zero handle needs no drop where the join slot lends. Defer promoting an
+    // all-empty-literal join to `.Settle` so `Static -> Lent` on a sibling branch stays monotone.
+    for i in 0..nt {
+        if !state.temp_filled[i] { continue }
+        let joined: ValMode = match state.phase {
+            .Propagate => state.joined_lent[i]
+            .Settle => if state.joined_temps[i] is .Conflict && state.joined_lent[i] is .Lent {
+                .Lent
+            } else {
+                state.joined_temps[i]
+            }
+        }
+        if mode_raise(mut state.temp_mode, i, joined) { changed = true }
+    }
+    changed
+}
+
+/// Joins outgoing block-edge arguments into each target block parameter's temp mode.
+priv fn mode_propagate_edge_args(g: blood.cfg.Cfg, rpo: RpoCfg, mut temp_mode: Vec<ValMode>) -> bool {
+    let changed = false
+    for bi in 0..g.blocks.rows.len() {
+        if g.blocks.rows[bi].edge_args.len() == 0 { continue }
+        let targets = rpo.succs[bi]
+        for edge in g.blocks.rows[bi].edge_args {
+            if edge.edge.to_u64() >= targets.len() { continue }
+            let tb = blood.Ordinal.index(targets[edge.edge.to_u64()])
+            let plen = g.blocks.rows[tb].params.len()
+            for i in 0..edge.args.len() {
+                if i >= plen { continue }
+                let ti = blood.Ordinal.index(g.blocks.rows[tb].params[i].temp)
+                let src = temp_mode[blood.Ordinal.index(edge.args[i])]
+                if mode_raise(mut temp_mode, ti, src) { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+/// Iterates join retention, release classification, op transfer, and edge-arg joins to fixpoint.
+priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: CalleeOracle, rpo: RpoCfg, ix: ModeIndex, entry_modes: Vec<ValMode>, mut scan: ModeDemandScan) -> ModeFixResult {
+    let nl = g.locals.rows.len()
+    let nt = g.temps.rows.len()
+    let state = ModeFixState {
+        local_mode: entry_modes.clone(),
+        temp_mode: Vec.filled(nt, ValMode.Static),
+        releases: Vec.filled(g.uses.rows.len(), blood.Release.Read),
+        retained: Vec.filled(nt, false),
+        next_local: Vec.filled(nl, ValMode.Static),
+        joined_temps: Vec.filled(nt, ValMode.Static),
+        joined_lent: Vec.filled(nt, ValMode.Static),
+        temp_filled: Vec.filled(nt, false),
+        has_own: if ix.tf_dst.len() > 0 { Vec.filled(nt, false) } else { [] },
+        has_lent: if ix.tf_dst.len() > 0 { Vec.filled(nt, false) } else { [] },
+    }
+    // Termination: `retained` only flips `false -> true` (at most `nt` resets, batched once
+    // `.Settle` converges); between resets, `phase` steps once from `.Propagate` to `.Settle`,
+    // and every mode update raises in the height-2 `ValMode` lattice via `mode_raise`.
+    let resets: u64 = 0
+    loop {
+        let changed = false
+        mode_classify_releases(g, ix, scan.want_own, mut state)
+        if mode_propagate_ops(
+            g, domains, oracle, ix.use_cell_copy, entry_modes, mut scan, mut state,
+        ) {
+            changed = true
+        }
+        if ix.has_edge_args && mode_propagate_edge_args(g, rpo, mut state.temp_mode) {
+            changed = true
+        }
+        if !changed {
+            if state.phase is .Propagate {
+                state.phase = .Settle
+            } else if ix.tf_dst.len() > 0 && mode_retain_join_fills(g, domains, ix, mut state) {
+                for i in 0..nl { state.local_mode[i] = entry_modes[i] }
+                for i in 0..nt { state.temp_mode[i] = .Static }
+                state.phase = .Propagate
+                resets += 1
+            } else {
+                break
+            }
+        }
+    }
+    ModeFixResult {
+        local_mode: state.local_mode,
+        temp_mode: state.temp_mode,
+        releases: state.releases,
+        resets,
+    }
+}
+
+/// Verifies balanced `Enter`/`Leave` arena nesting across reachable blocks and records stacks.
+priv fn mode_arena_stacks(g: blood.cfg.Cfg, rpo: RpoCfg) -> ModeArenaStacks fails { blood.Unsupported } {
+    let op_arena_stack: Vec<Vec<blood.cfg.BlockId>> = Vec.filled(g.ops.rows.len(), Vec.new<blood.cfg.BlockId>())
+    let term_arena_stack: Vec<Vec<blood.cfg.BlockId>> = Vec.filled(g.blocks.rows.len(), Vec.new<blood.cfg.BlockId>())
+    let nb = g.blocks.rows.len()
+    let incoming: Vec<Vec<blood.cfg.BlockId>> = Vec.filled(nb, Vec.new<blood.cfg.BlockId>())
+    let work = std.Worklist.with_capacity(nb)
+    let _ = work.push(blood.Ordinal.index(g.entry))
+    while work.pop() is Option.Some(b) {
+        let stack = incoming[b].clone()
+        for id in g.blocks.rows[b].ops {
+            if stack.len() > 0 { op_arena_stack[blood.Ordinal.index(id)] = stack.clone() }
+            match g.op_view(id) {
+                blood.cfg.Op.Enter { arena } => stack.push(arena)
+                blood.cfg.Op.Leave { arena } => {
+                    if stack.len() == 0 || stack[stack.len() - 1] != arena { fail mode_bad(own_point_site(g, blood.cfg.Point.BeforeOp { op: id })) }
+                    let _ = stack.pop() ?? fail mode_bad(own_point_site(g, blood.cfg.Point.BeforeOp { op: id }))
+                }
+                _ => ()
+            }
+        }
+        if stack.len() > 0 { term_arena_stack[b] = stack.clone() }
+        for s in rpo.succs[b] {
+            let si = blood.Ordinal.index(s)
+            if work.push(si) {
+                incoming[si] = stack.clone()
+            } else if incoming[si] != stack {
+                fail mode_bad(own_point_site(g, blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(b) }))
+            }
+        }
+    }
+    ModeArenaStacks { op: op_arena_stack, term: term_arena_stack }
+}
+
+/// Rejects conflicting temp or local modes and maps settled local modes to storage classes.
+priv fn mode_finish_storage(g: blood.cfg.Cfg, temp_mode: Vec<ValMode>, local_mode: Vec<ValMode>) -> Vec<StorageMode> fails { blood.Unsupported } {
+    // A join of lent and owned has no one owner state: the body is refused where the value forms.
+    for ti in 0..temp_mode.len() {
+        if temp_mode[ti] == ValMode.Conflict {
+            fail blood.Unsupported { site: mode_temp_site(g, blood.Ordinal.of(ti)), feature: blood.Feature.Ownership, rule: MODE_CONFLICT_RULE }
+        }
+    }
+    let pc = g.header.param_count.to_u64()
+    let in_place = mode_written_in_place(g)
+    let local_storage: Vec<StorageMode> = []
+    for i in 0..local_mode.len() {
+        local_storage.push(match local_mode[i] {
+            ValMode.Static => StorageMode.Static
+            ValMode.Own => StorageMode.Owned
+            ValMode.Lent => if i >= pc && in_place[i] { StorageMode.OwnedLending } else { StorageMode.Borrowed }
+            ValMode.Conflict => fail blood.Unsupported { site: mode_local_site(g, blood.Ordinal.of(i)), feature: blood.Feature.Ownership, rule: MODE_CONFLICT_RULE }
+        })
+    }
+    local_storage
+}
+
+/// `g` is valid: a whole body is validated once by its caller, closure bodies with it
+/// (`Cfg.validate` checks a nested closure's `Op.Closure` against the whole body's table, which a
+/// closure body cut out by `check_closure_input` does not carry).
+priv fn build_mode_with(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, oracle: CalleeOracle) -> ModeResult fails { blood.Unsupported } {
+    let linear_errors = mode_admit_fails(g, env, domains)?
+    let rpo = mode_graph(g)
+    let live_val = mode_live(g, domains, rpo)
+    mode_path_dead(g, domains, rpo, mut live_val.after_op_dead_use)
+    let cyclic = mode_cyclic(rpo)
+    let scan = mode_scan_demands(g, domains, rpo, cyclic)
+    let entry_modes = mode_entry_local_modes(g, domains)
+    let ix = mode_index_ops_and_uses(
+        g,
+        domains,
+        live_val,
+        scan.want_own,
+        scan.bind_cell_own,
+        scan.const_temps,
+    )
+    let solved = mode_solve_fixpoint(g, domains, oracle, rpo, ix, entry_modes, mut scan)
+    let arenas = if ix.has_arena {
+        mode_arena_stacks(g, rpo)?
+    } else {
+        // Readers treat an empty stack as no enclosing arena.
+        ModeArenaStacks { op: [], term: [] }
+    }
+    let local_storage = mode_finish_storage(g, solved.temp_mode, solved.local_mode)?
+    ModeResult {
+        rpo,
+        cyclic,
+        live_val,
+        temp_val_id: scan.temp_val_id,
+        local_val_id: scan.local_val_id,
+        temp_mode: solved.temp_mode,
+        local_storage,
+        releases: solved.releases,
+        op_arena_stack: arenas.op,
+        term_arena_stack: arenas.term,
+        const_temps: scan.const_temps,
+        linear_errors,
+    }
+}
+
+/// Where temp `t` forms: the op defining it, a fill of it as a join slot, or the block it is a
+/// parameter of.
+priv fn mode_temp_site(g: blood.cfg.Cfg, t: blood.cfg.TempId) -> blood.Site {
+    let first = Option<blood.cfg.OpId>.None
+    for i in 0..g.ops.rows.len() {
+        let op = g.ops.rows[i]; let id: blood.cfg.OpId = blood.Ordinal.of(i)
+        if op.defined_temp() != (Option.Some(t)) && !(op is blood.cfg.Op.Fill { dst } && g.place_view(dst).root == (blood.cfg.Root.Temp { temp: t })) { continue }
+        if g.op_span(id) is Option.Some(value) { return blood.Site.Expr { id: value } }
+        if first is Option.None { first = Option.Some { value: id } }
+    }
+    if first is Option.Some(value) { return own_point_site(g, blood.cfg.Point.BeforeOp { op: value }) }
+    for b in 0..g.blocks.rows.len() { if g.blocks.rows[b].params.any(|p| p.temp == t) { return own_point_site(g, blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(b) }) } }
+    own_point_site(g, blood.cfg.Point.BlockEntry { block: g.entry })
+}
+/// Where local `l` is first written: its `let` (a bind or a fill of it).
+priv fn mode_local_site(g: blood.cfg.Cfg, l: blood.LocalId) -> blood.Site {
+    let first = Option<blood.cfg.OpId>.None
+    for i in 0..g.ops.rows.len() {
+        let writes = match g.ops.rows[i] { blood.cfg.Op.Bind { local } => local == l, blood.cfg.Op.Fill { dst } => g.place_view(dst).root == (blood.cfg.Root.Local { local: l }), _ => false }
+        if !writes { continue }
+        let id: blood.cfg.OpId = blood.Ordinal.of(i)
+        if g.op_span(id) is Option.Some(value) { return blood.Site.Expr { id: value } }
+        if first is Option.None { first = Option.Some { value: id } }
+    }
+    own_point_site(g, match first { Option.Some(value) => blood.cfg.Point.BeforeOp { op: value }, Option.None => blood.cfg.Point.BlockEntry { block: g.entry } })
+}
+
+/// Whether `place` is an element of a const table, not plain bits.
+priv fn mode_const_element(g: blood.cfg.Cfg, const_temps: Vec<bool>, place: blood.cfg.PlaceId) -> bool {
+    let p = g.place_view(place)
+    p.indexes() && p.root is blood.cfg.Root.Temp { temp } && const_temps[blood.Ordinal.index(temp)]
+}
+
+/// A borrowed result is lent unless it is plain bits holding no reference.
+priv fn mode_lent_result(domains: BodyDomains, ty: blood.TyId) -> ValMode {
+    let own = domains.type_own[blood.Ordinal.index(ty)]
+    if !(own_is_bits(own) && !own.linear) || own.holds_ref { ValMode.Lent } else { ValMode.Static }
+}
+
+priv fn mode_call_lends(g: blood.cfg.Cfg, domains: BodyDomains, oracle: CalleeOracle, id: blood.cfg.OpId) -> bool {
+    let oi = blood.Ordinal.index(id)
+    let si = oracle_sig_idx(oracle, oi)
+    if si != std.u32.MAX && oracle.summaries[si.to_u64()].result_origins.len() > 0 {
+        let sig = oracle.summaries[si.to_u64()]
+        let n_args = oracle_op_args(g, oracle, oi).len()
+        for row in sig.result_origins[0] {
+            if row.out_steps.len() != 0 { continue }
+            for source in row.sources {
+                // A moved input transfers its value and any views inside it, not a borrow
+                // of its storage. Only a non-consuming input can lend the result's storage.
+                if source.input() is Option.Some(input) && check_arg_binder(g, oracle, id, input.to_u64(), n_args) == blood.Binder.Move { continue }
+                // A `Held` input hands the result only what it held (a clone of a `T`,
+                // `own_entry_held`), never its storage: `let r = m.get(k)?` owns `r`.
+                // A copied read-only bound restricts element access, not result storage.
+                // `Storage` beside either source still lends.
+                if source is blood.OriginSource.Held { .. } | blood.OriginSource.CopiedReadOnly { continue }
+                return true
+            }
+        }
+    }
+    false
+}
+
+@derive(Eq, std.Hash, Copy)
+priv struct LiteralValue { priv ty: u64, priv bits: u64 }

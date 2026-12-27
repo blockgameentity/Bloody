@@ -1,0 +1,721 @@
+/// Shared quick-opt constants, slot-state/trap-filler/empty-ownership helpers (also reused by
+/// `inline_opt`), candidate-scan helpers, and SROA shape/ownership/slot-state propagation
+/// helpers for `quick_opt.blood`.
+namespace blood.emit;
+
+priv const QO_MAX_FIELDS: u64 = 8u64
+priv const QO_MAX_ALIGN: u32 = 16u32
+priv const QO_ST_UNINIT: u8 = 0u8
+priv const QO_ST_INIT: u8 = 1u8
+priv const QO_ST_MAYBE: u8 = 2u8
+priv const QO_JTM_MAX_CHAIN: u64 = 8u64
+priv const QO_JTM_MAX_BINDS: u64 = 8u64
+
+priv fn qo_no_change() -> QuickOptResult {
+    QuickOptResult { changed: false, witnesses: [] }
+}
+
+priv fn qo_empty_io() -> compiler.InstOwnership {
+    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+}
+
+priv fn qo_state_from_u8(v: u8) -> compiler.SlotState {
+    if v == QO_ST_INIT { .Init } else if v == QO_ST_MAYBE { .Maybe } else { .Uninit }
+}
+
+priv fn qo_state_to_u8(st: compiler.SlotState) -> u8 {
+    match st {
+        .Init => QO_ST_INIT
+        .Maybe => QO_ST_MAYBE
+        .Uninit => QO_ST_UNINIT
+    }
+}
+
+priv fn qo_scalar_ok(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    if ti >= types.len() { return false }
+    match types[ti] {
+        .Bool => true
+        .Scalar { scalar } => !(scalar is .F16) && compiler.bit_width(scalar) <= 64u64
+        _ => false
+    }
+}
+
+priv fn qo_struct_hdr_ok(
+    repr: compiler.BirRepr,
+    align: u32,
+    linear: bool,
+    interior_mut: bool,
+    fields: Vec<compiler.BirField>,
+    types: Vec<compiler.BirTypeNode>,
+) -> bool {
+    if linear || interior_mut || align > QO_MAX_ALIGN { return false }
+    match repr {
+        .Default | .Transparent => ()
+        .C { nopad } => if nopad { return false }
+        .Union | .Tag | .TargetInt => return false
+    }
+    let nf = fields.len()
+    if nf == 0u64 || nf > QO_MAX_FIELDS { return false }
+    for f in fields {
+        if f.align > QO_MAX_ALIGN || !qo_scalar_ok(types, f.ty) { break false }
+    } else { true }
+}
+
+/// Resolve a scalar-only struct or tuple SROA shape against `m` using `vm`'s struct-row index
+/// (`vm` must be bound to `m`). Every accepted field is `.Bool` or a `<= 64`-bit non-`f16` scalar
+/// ([[qo_scalar_ok]]), so no accepted shape can own a buffer.
+priv fn qo_shape_for(
+    m: compiler.BirModule, vm: blood.prove.VerifiedModule, ty: u32,
+) -> Option<CbrAggShape> {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        .Struct { def } => {
+            let si = vm.struct_row(def)?
+            if si.to_u64() >= m.structs.len() { return .None }
+            let st = m.structs[si.to_u64()]
+            if !qo_struct_hdr_ok(st.repr, st.align, st.linear, st.interior_mut, st.fields, m.types) {
+                return .None
+            }
+            let field_tys: Vec<u32> = Vec.with_capacity(st.fields.len())
+            for f in st.fields { field_tys.push(f.ty) }
+            .Some(CbrAggShape { agg_ty: ty, is_struct: true, struct_def: def, field_tys })
+        }
+        .Tuple { items } => {
+            let nf = items.len()
+            if nf == 0u64 || nf > QO_MAX_FIELDS { return .None }
+            for ft in items {
+                if !qo_scalar_ok(m.types, ft) { return .None }
+            }
+            .Some(CbrAggShape {
+                agg_ty: ty, is_struct: false, struct_def: 0u32, field_tys: items.clone(),
+            })
+        }
+        _ => .None
+    }
+}
+
+priv fn qo_unit_has_candidate(uin: compiler.UnitInput) -> bool {
+    let f = uin.function
+    let .Some(own) = f.counted else { return false }
+    let ns = f.slots.len()
+    let nb = f.blocks.len()
+    if nb == 0u64 || own.slots.len() != ns || own.blocks.len() != nb {
+        return false
+    }
+    let nt = uin.types.len()
+    let struct_idx_built = false
+    let struct_idx = Map.new<u32, u64>()
+    let struct_cache = Map.new<u32, bool>()
+    for s in 0..ns {
+        let slot = f.slots[s]
+        if slot.id.to_u64() != s
+            || !(slot.kind is .Local | .Temp)
+            || slot.guarded
+            || !(slot.ownership is .Ordinary)
+            || own.slots[s].borrowed
+            || own.slots[s].needs_zero
+        {
+            continue
+        }
+        let ti = slot.ty.to_u64()
+        if ti >= nt { continue }
+        match uin.types[ti] {
+            .Tuple { items } => {
+                let nf = items.len()
+                if nf > 0u64 && nf <= QO_MAX_FIELDS {
+                    let all_ok = for ft in items {
+                        if !qo_scalar_ok(uin.types, ft) { break false }
+                    } else { true }
+                    if all_ok { return true }
+                }
+            }
+            .Struct { def } => {
+                if struct_cache.lookup(def) is .Some(cached) {
+                    if cached { return true }
+                    continue
+                }
+                if !struct_idx_built {
+                    for i in 0..uin.structs.len() {
+                        let sd = uin.structs[i].def
+                        if !struct_idx.contains(sd) { struct_idx.insert(sd, i) }
+                    }
+                    struct_idx_built = true
+                }
+                let ok = if struct_idx.lookup(def) is .Some(i) {
+                    let st = uin.structs[i]
+                    qo_struct_hdr_ok(st.repr, st.align, st.linear, st.interior_mut, st.fields, uin.types)
+                } else { false }
+                struct_cache.insert(def, ok)
+                if ok { return true }
+            }
+            _ => ()
+        }
+    }
+    qo_has_jtm_candidate(f) || qo_has_byte_load_candidate(f, uin.types)
+}
+
+priv fn qo_has_jtm_candidate(f: compiler.BirFunction) -> bool {
+    if f.blocks.len() < 3u64 { return false }
+    let has_jump_make = false
+    let has_tag_disp = false
+    for blk in f.blocks {
+        if !has_jump_make && blk.term is .Jump {
+            for inst in blk.insts {
+                if inst.op is .MakeEnum { has_jump_make = true; break }
+            }
+        } else if !has_tag_disp && (blk.term is .Switch || blk.term is .Branch) {
+            for inst in blk.insts {
+                if inst.op is .ExtractEnumTag { has_tag_disp = true; break }
+            }
+        }
+        if has_jump_make && has_tag_disp { return true }
+    }
+    false
+}
+
+priv fn qo_ban_slots(xs: Vec<u32>, mut eligible: Vec<bool>) {
+    let ns = eligible.len()
+    for s in xs {
+        let su = s.to_u64()
+        if su < ns { eligible[su] = false }
+    }
+}
+
+priv fn qo_changes_only_slot(changes: Vec<compiler.SlotChange>, slot: u32) -> bool {
+    for ch in changes {
+        if ch.slot != slot { break false }
+    } else { true }
+}
+
+priv fn qo_is_trap_filler(blk: compiler.BirBlock, entry: Vec<compiler.SlotState>) -> bool {
+    if blk.insts.len() != 0u64 || !(blk.term is .Trap) { return false }
+    for st in entry {
+        if !(st is .Maybe) { break false }
+    } else { true }
+}
+
+priv fn qo_load_own_ok(
+    own: Option<compiler.OwnershipOp>,
+    dst: u32,
+    root: u32,
+    field_idx: u64,
+    field_ty: u32,
+) -> bool {
+    match own {
+        .None => true
+        .Some(.Copy { dst: cdst, access: .Root { at } }) =>
+            cdst == dst
+            && at.root == root
+            && at.projections.len() == 1u64
+            && match at.projections[0] {
+                .Field { field_idx: cfi, field_ty: cft } => cfi == field_idx && cft == field_ty
+                _ => false
+            }
+        _ => false
+    }
+}
+
+priv fn qo_make_fields(op: compiler.BirOp, dst_want: u32, shape: CbrAggShape) -> Option<Vec<u32>> {
+    match op {
+        .MakeStruct { dst, struct_hash, fields } if shape.is_struct && dst == dst_want && struct_hash == shape.struct_def && fields.len() == shape.field_tys.len() => .Some(fields.clone())
+        .MakeTuple { dst, ty, elems } if !shape.is_struct && dst == dst_want && ty == shape.agg_ty && elems.len() == shape.field_tys.len() => .Some(elems.clone())
+        _ => .None
+    }
+}
+
+priv fn qo_fill_new_slot_states(
+    f: compiler.BirFunction,
+    before_entry_trap: Vec<bool>,
+    old_ns: u64,
+    new_count: u64,
+    old_to_w: Vec<u32>,
+    mut own: compiler.FnOwnership,
+) {
+    let nb = f.blocks.len()
+    let reached: Vec<bool> = Vec.filled(nb, false)
+    let dirty: Vec<bool> = Vec.filled(nb, false)
+    let entry_st: Vec<u8> = Vec.filled(nb * new_count, QO_ST_UNINIT)
+    if nb > 0u64 {
+        reached[0] = true
+        dirty[0] = true
+    }
+    let cur: Vec<u8> = Vec.filled(new_count, QO_ST_UNINIT)
+    let succs: Vec<u32> = []
+    loop {
+        let any_changed = false
+        for bi in 0..nb {
+            if !dirty[bi] { continue }
+            dirty[bi] = false
+            let base = bi * new_count
+            for k in 0..new_count { cur[k] = entry_st[base + k] }
+            for inst in f.blocks[bi].insts {
+                if inst.op is .StorePlace { place, .. } && place.projections.len() == 0u64 {
+                    let su = place.root.to_u64()
+                    if su >= old_ns { cur[su - old_ns] = QO_ST_INIT }
+                }
+            }
+            succs.clear()
+            compiler.term_push_succs(f.blocks[bi].term, mut succs)
+            for s32 in succs {
+                let ti = s32.to_u64()
+                if ti >= nb { continue }
+                let tbase = ti * new_count
+                if !reached[ti] {
+                    reached[ti] = true
+                    dirty[ti] = true
+                    any_changed = true
+                    for k in 0..new_count { entry_st[tbase + k] = cur[k] }
+                } else {
+                    for k in 0..new_count {
+                        let prev = entry_st[tbase + k]
+                        if prev != QO_ST_MAYBE && prev != cur[k] {
+                            entry_st[tbase + k] = QO_ST_MAYBE
+                            dirty[ti] = true
+                            any_changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !any_changed { break }
+    }
+
+    for bi in 0..nb {
+        if before_entry_trap[bi] {
+            own.blocks[bi].entry.reserve(new_count)
+            for _ in 0..new_count { own.blocks[bi].entry.push(.Maybe) }
+            continue
+        }
+        for s in 0..old_ns {
+            if old_to_w[s] != std.u32.MAX { own.blocks[bi].entry[s] = .Uninit }
+        }
+        let base = bi * new_count
+        own.blocks[bi].entry.reserve(new_count)
+        for k in 0..new_count {
+            let v = if reached[bi] { entry_st[base + k] } else { QO_ST_UNINIT }
+            own.blocks[bi].entry.push(qo_state_from_u8(v))
+            cur[k] = v
+        }
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            if insts[ii].op is .StorePlace { place, .. } && place.projections.len() == 0u64 {
+                let su = place.root.to_u64()
+                if su >= old_ns {
+                    let k = su - old_ns
+                    if cur[k] != QO_ST_INIT {
+                        cur[k] = QO_ST_INIT
+                        own.blocks[bi].insts[ii].changes = [compiler.SlotChange { slot: place.root, state: .Init }]
+                    } else {
+                        own.blocks[bi].insts[ii].changes = []
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct QoSroaCandidates {
+    priv eligible: Vec<bool>
+    priv shapes: Vec<Option<CbrAggShape>>
+}
+
+priv struct QoSroaScan {
+    priv field_accesses: Vec<u32>
+    priv make_for_store: Vec<Vec<u32>>
+}
+
+priv struct QoSroaPromoted {
+    priv slots: Vec<u32>
+    priv total_new: u64
+}
+
+priv struct QoSroaLayout {
+    priv old_to_w: Vec<u32>
+    priv witnesses: Vec<RewriteWitness>
+    priv flat_fields: Vec<Vec<u32>>
+}
+
+priv fn qo_sroa_seed_candidates(
+    m: compiler.BirModule, vm: blood.prove.VerifiedModule, f: compiler.BirFunction, own: compiler.FnOwnership,
+) -> Option<QoSroaCandidates> {
+    let ns = f.slots.len()
+    let eligible: Vec<bool> = Vec.filled(ns, false)
+    let shapes: Vec<Option<CbrAggShape>> = Vec.with_capacity(ns)
+    let any_seed = false
+    for s in 0..ns {
+        let slot = f.slots[s]
+        let ok_hdr = slot.id.to_u64() == s
+            && (slot.kind is .Local | .Temp)
+            && !slot.guarded
+            && (slot.ownership is .Ordinary)
+            && !own.slots[s].borrowed
+            && !own.slots[s].needs_zero
+        if ok_hdr {
+            let sh = qo_shape_for(m, vm, slot.ty)
+            if sh is .Some { eligible[s] = true; any_seed = true }
+            shapes.push(sh)
+        } else {
+            shapes.push(.None)
+        }
+    }
+    if !any_seed { return .None }
+    for p in f.params {
+        let su = p.slot.to_u64()
+        if su < ns { eligible[su] = false }
+    }
+    for entry in f.wired {
+        for lvl in entry.wired.levels {
+            for (a, b) in lvl.slots {
+                if a.to_u64() < ns { eligible[a.to_u64()] = false }
+                if b.to_u64() < ns { eligible[b.to_u64()] = false }
+            }
+            for st in lvl.states {
+                if st.state.place.root.to_u64() < ns { eligible[st.state.place.root.to_u64()] = false }
+            }
+        }
+    }
+    .Some(QoSroaCandidates { eligible, shapes })
+}
+
+priv fn qo_sroa_check_load(
+    f: compiler.BirFunction, shapes: Vec<Option<CbrAggShape>>,
+    inst_own: Option<compiler.OwnershipOp>,
+    io: compiler.InstOwnership, dst: u32, place: compiler.BirPlace, su: u64,
+    mut eligible: Vec<bool>, mut field_accesses: Vec<u32>,
+) {
+    let .Some(shape) = shapes[su] else { eligible[su] = false; return }
+    let ok = io.changes.len() == 0u64
+        && place.projections.len() == 1u64
+        && dst.to_u64() < f.reg_types.len()
+        && match place.projections[0] {
+            .Field { field_idx, field_ty } =>
+                field_idx < shape.field_tys.len()
+                && field_ty == shape.field_tys[field_idx]
+                && f.reg_types[dst.to_u64()] == shape.field_tys[field_idx]
+                && qo_load_own_ok(inst_own, dst, place.root, field_idx, field_ty)
+            _ => false
+        }
+    if ok { field_accesses[su] = std.u32.saturating_add(field_accesses[su], 1u32) }
+    else { eligible[su] = false }
+}
+
+priv fn qo_sroa_whole_store_make(
+    f: compiler.BirFunction, own: compiler.FnOwnership, stats: CbrRegStats, shape: CbrAggShape,
+    bi: u64, ii: u64, io: compiler.InstOwnership, root: u32, src: u32,
+) -> Option<u32> {
+    let nr = f.reg_types.len()
+    let sru = src.to_u64()
+    let store_io_ok = io.dead_uses.len() == 0u64
+        && io.single_use_dead.len() == 0u64
+        && io.unused_def is .None
+        && qo_changes_only_slot(io.changes, root)
+    let ok = store_io_ok
+        && sru < nr
+        && f.reg_types[sru] == shape.agg_ty
+        && stats.def_count[sru] == 1u32
+        && stats.use_count[sru] == 1u32
+        && stats.def_block[sru] == bi.to_u32()
+        && stats.def_inst[sru].to_u64() < ii
+        && !stats.own_reg_used[sru]
+        && !own.regs[sru].borrowed
+        && !own.regs[sru].needs_zero
+    if !ok { return .None }
+    let mi = stats.def_inst[sru].to_u64()
+    let minst = f.blocks[bi].insts[mi]
+    let ob = own.blocks[bi]
+    let mio = ob.insts[mi]
+    let mio_ok = minst.ownership is .None
+        && mio.dead_uses.len() == 0u64
+        && mio.single_use_dead.len() == 0u64
+        && mio.unused_def is .None
+        && mio.changes.len() == 0u64
+    if !mio_ok { return .None }
+    let .Some(fields) = qo_make_fields(minst.op, src, shape) else { return .None }
+    for fi in 0..fields.len() {
+        let fru = fields[fi].to_u64()
+        if fru >= nr || f.reg_types[fru] != shape.field_tys[fi] || stats.def_count[fru] != 1u32 { return .None }
+    }
+    for mid in (mi + 1u64)..ii {
+        let mio_mid = ob.insts[mid]
+        if mio_mid.dead_uses.len() == 0u64 && mio_mid.single_use_dead.len() == 0u64 { continue }
+        for fr in fields {
+            if cbr_u32_vec_contains(mio_mid.dead_uses, fr) || cbr_u32_vec_contains(mio_mid.single_use_dead, fr) { return .None }
+        }
+    }
+    .Some(mi.to_u32())
+}
+
+/// Read-only block context shared by SROA store scanning.
+@derive(Copy)
+priv struct QoSroaScanCtx {
+    priv f: view compiler.BirFunction
+    priv own: view compiler.FnOwnership
+    priv stats: view CbrRegStats
+    priv shapes: view Vec<Option<CbrAggShape>>
+    priv bi: u64
+}
+
+/// Borrowed instruction and ownership row at index `ii`.
+@derive(Copy)
+priv struct QoSroaInst {
+    priv ii: u64
+    priv inst: view compiler.BirInst
+    priv io: view compiler.InstOwnership
+}
+
+/// Read-only block context shared by SROA store rewriting.
+@derive(Copy)
+priv struct QoSroaRewriteCtx {
+    priv shapes: view Vec<Option<CbrAggShape>>
+    priv flat_fields: view Vec<Vec<u32>>
+    priv old_insts: view Vec<compiler.BirInst>
+    priv smap: view Vec<u32>
+}
+
+priv fn qo_sroa_check_store(
+    ctx: QoSroaScanCtx, at: QoSroaInst, place: compiler.BirPlace, src: u32,
+    mut eligible: Vec<bool>, mut field_accesses: Vec<u32>, mut smap: Vec<u32>,
+) {
+    let su = place.root.to_u64()
+    let .Some(shape) = ctx.shapes[su] else { eligible[su] = false; return }
+    if !(at.inst.ownership is .None) { eligible[su] = false; return }
+    if place.projections.len() == 1u64 {
+        let ok = src.to_u64() < ctx.f.reg_types.len()
+            && qo_changes_only_slot(at.io.changes, place.root)
+            && match place.projections[0] {
+                .Field { field_idx, field_ty } =>
+                    field_idx < shape.field_tys.len()
+                    && field_ty == shape.field_tys[field_idx]
+                    && ctx.f.reg_types[src.to_u64()] == shape.field_tys[field_idx]
+                _ => false
+            }
+        if ok { field_accesses[su] = std.u32.saturating_add(field_accesses[su], 1u32) }
+        else { eligible[su] = false }
+    } else if place.projections.len() == 0u64 {
+        if qo_sroa_whole_store_make(ctx.f, ctx.own, ctx.stats, shape, ctx.bi, at.ii, at.io, place.root, src) is .Some(mi) {
+            smap[at.ii] = mi
+        } else { eligible[su] = false }
+    } else { eligible[su] = false }
+}
+
+priv fn qo_sroa_scan_uses(
+    f: compiler.BirFunction, own: compiler.FnOwnership, stats: CbrRegStats,
+    shapes: Vec<Option<CbrAggShape>>,
+    mut loc: compiler.LocalOperands, mut eligible: Vec<bool>,
+) -> QoSroaScan {
+    let ns = f.slots.len()
+    let nb = f.blocks.len()
+    let field_accesses: Vec<u32> = Vec.filled(ns, 0u32)
+    let make_for_store: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let ctx = QoSroaScanCtx { f, own, stats, shapes, bi }
+        let blk = f.blocks[bi]
+        let ni = blk.insts.len()
+        let smap: Vec<u32> = Vec.filled(ni, std.u32.MAX)
+        let ob = own.blocks[bi]
+        for ii in 0..ni {
+            let inst = blk.insts[ii]
+            let io = ob.insts[ii]
+            let checked = false
+            if inst.op is .LoadPlace { dst, place } {
+                let su = place.root.to_u64()
+                if su < ns && eligible[su] {
+                    checked = true
+                    qo_sroa_check_load(f, shapes, inst.ownership, io, dst, place, su, mut eligible, mut field_accesses)
+                }
+            } else if inst.op is .StorePlace { place, src } {
+                let su = place.root.to_u64()
+                if su < ns && eligible[su] {
+                    checked = true
+                    qo_sroa_check_store(ctx, QoSroaInst { ii, inst, io }, place, src, mut eligible, mut field_accesses, mut smap)
+                }
+            }
+            if !checked {
+                cbr_clear_locals(mut loc)
+                compiler.BirIds.push_locals(inst.op, mut loc)
+                if inst.ownership is .Some(own_op) { compiler.BirIds.push_locals(own_op, mut loc) }
+                qo_ban_slots(loc.slots, mut eligible)
+                qo_ban_slots(loc.writes, mut eligible)
+                for ch in io.changes {
+                    let su = ch.slot.to_u64()
+                    if su < ns { eligible[su] = false }
+                }
+            }
+        }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        qo_ban_slots(loc.slots, mut eligible)
+        qo_ban_slots(loc.writes, mut eligible)
+        make_for_store.push(smap)
+    }
+    QoSroaScan { field_accesses, make_for_store }
+}
+
+priv fn qo_sroa_select_promoted(
+    eligible: Vec<bool>, field_accesses: Vec<u32>, shapes: Vec<Option<CbrAggShape>>,
+) -> Option<QoSroaPromoted> {
+    let ns = eligible.len()
+    let slots: Vec<u32> = []
+    let total_new: u64 = 0u64
+    for s in 0..ns {
+        if eligible[s] && field_accesses[s] > 0u32 {
+            if shapes[s] is .Some(sh) {
+                slots.push(s.to_u32())
+                total_new += sh.field_tys.len()
+            }
+        }
+    }
+    if slots.len() == 0u64 || ns + total_new >= std.u32.MAX.to_u64() { return .None }
+    .Some(QoSroaPromoted { slots, total_new })
+}
+
+priv fn qo_sroa_alloc_field_slots(
+    ns: u64, promoted: Vec<u32>, total_new: u64, shapes: Vec<Option<CbrAggShape>>,
+    mut f: compiler.BirFunction, mut new_own: compiler.FnOwnership,
+) -> QoSroaLayout {
+    let old_to_w: Vec<u32> = Vec.filled(ns, std.u32.MAX)
+    let witnesses: Vec<RewriteWitness> = Vec.with_capacity(promoted.len())
+    let flat_fields: Vec<Vec<u32>> = Vec.with_capacity(promoted.len())
+    f.slots.reserve(total_new)
+    new_own.slots.reserve(total_new)
+    for wi in 0..promoted.len() {
+        let os32 = promoted[wi]
+        let os = os32.to_u64()
+        let old_name = f.slots[os].name.clone()
+        let .Some(sh) = shapes[os] else { continue }
+        let nf = sh.field_tys.len()
+        let fslots: Vec<u32> = Vec.with_capacity(nf)
+        for fi in 0..nf {
+            let new_id = f.slots.len().to_u32()
+            f.slots.push(compiler.BirSlot {
+                id: new_id,
+                name: "${old_name}.${fi}",
+                ty: sh.field_tys[fi],
+                kind: .Local,
+                ownership: .Ordinary,
+                guarded: false,
+            })
+            new_own.slots.push(compiler.RcFlags { borrowed: false, needs_zero: false })
+            fslots.push(new_id)
+        }
+        old_to_w[os] = wi.to_u32()
+        flat_fields.push(fslots.clone())
+        witnesses.push(.Sroa(SroaWitness { old_slot: os32, field_slots: fslots }))
+    }
+    QoSroaLayout { old_to_w, witnesses, flat_fields }
+}
+
+priv fn qo_sroa_rewrite_load(
+    flat_fields: Vec<Vec<u32>>, wi: u64, inst: compiler.BirInst, io: compiler.InstOwnership,
+    dst: u32, place: compiler.BirPlace,
+    mut out_insts: Vec<compiler.BirInst>, mut out_ios: Vec<compiler.InstOwnership>,
+) -> bool {
+    let .Field { field_idx, .. } = place.projections[0] else { return false }
+    let fs = flat_fields[wi][field_idx]
+    let new_place = compiler.BirPlace { root: fs, projections: [] }
+    let new_own_op: Option<compiler.OwnershipOp> = if inst.ownership is .Some {
+        .Some(.Copy { dst, access: .Root { at: new_place.clone() } })
+    } else { .None }
+    out_insts.push(compiler.BirInst {
+        ownership: new_own_op,
+        origin: inst.origin,
+        op: .LoadPlace { dst, place: new_place },
+        body_start: inst.body_start,
+        body_len: inst.body_len,
+    })
+    out_ios.push(io.clone())
+    true
+}
+
+priv fn qo_sroa_rewrite_store(
+    ctx: QoSroaRewriteCtx, wi: u64, at: QoSroaInst, place: compiler.BirPlace, src: u32,
+    mut out_insts: Vec<compiler.BirInst>, mut out_ios: Vec<compiler.InstOwnership>,
+) -> bool {
+    if place.projections.len() == 1u64 {
+        let .Field { field_idx, .. } = place.projections[0] else { return false }
+        let fs = ctx.flat_fields[wi][field_idx]
+        out_insts.push(compiler.BirInst {
+            ownership: .None,
+            origin: at.inst.origin,
+            op: .StorePlace { place: compiler.BirPlace { root: fs, projections: [] }, src },
+            body_start: at.inst.body_start,
+            body_len: at.inst.body_len,
+        })
+        out_ios.push(compiler.InstOwnership {
+            dead_uses: at.io.dead_uses.clone(),
+            single_use_dead: at.io.single_use_dead.clone(),
+            unused_def: at.io.unused_def,
+            changes: [],
+        })
+    } else {
+        let mi = ctx.smap[at.ii]
+        let .Some(sh) = ctx.shapes[place.root.to_u64()] else { return false }
+        let .Some(fields) = qo_make_fields(ctx.old_insts[mi.to_u64()].op, src, sh) else { return false }
+        let nf = fields.len()
+        for fi in 0..nf {
+            let fs = ctx.flat_fields[wi][fi]
+            out_insts.push(compiler.BirInst {
+                ownership: .None,
+                origin: at.inst.origin,
+                op: .StorePlace { place: compiler.BirPlace { root: fs, projections: [] }, src: fields[fi] },
+                body_start: at.inst.body_start,
+                body_len: at.inst.body_len,
+            })
+            out_ios.push(qo_empty_io())
+        }
+    }
+    true
+}
+
+priv fn qo_sroa_rewrite_block(
+    bi: u64, ns: u64, shapes: Vec<Option<CbrAggShape>>, old_to_w: Vec<u32>,
+    flat_fields: Vec<Vec<u32>>, smap: Vec<u32>,
+    mut f: compiler.BirFunction, mut new_own: compiler.FnOwnership,
+) -> bool {
+    let old_insts = std.mem.replace<Vec<compiler.BirInst>>(mut f.blocks[bi].insts, [])
+    let old_ios = std.mem.replace<Vec<compiler.InstOwnership>>(mut new_own.blocks[bi].insts, [])
+    let ni = old_insts.len()
+    let drop_make: Vec<bool> = Vec.filled(ni, false)
+    for ii in 0..ni {
+        let mi = smap[ii]
+        if mi != std.u32.MAX {
+            if old_insts[ii].op is .StorePlace { place, .. } {
+                let su = place.root.to_u64()
+                if su < ns && old_to_w[su] != std.u32.MAX { drop_make[mi.to_u64()] = true }
+            }
+        }
+    }
+    let rctx = QoSroaRewriteCtx { shapes, flat_fields, old_insts, smap }
+    let out_insts: Vec<compiler.BirInst> = Vec.with_capacity(ni)
+    let out_ios: Vec<compiler.InstOwnership> = Vec.with_capacity(ni)
+    for ii in 0..ni {
+        if drop_make[ii] { continue }
+        let inst = old_insts[ii]
+        let io = old_ios[ii]
+        let rewritten = false
+        if inst.op is .LoadPlace { dst, place } {
+            let su = place.root.to_u64()
+            if su < ns && old_to_w[su] != std.u32.MAX {
+                let wi = old_to_w[su].to_u64()
+                if !qo_sroa_rewrite_load(flat_fields, wi, inst, io, dst, place, mut out_insts, mut out_ios) { return false }
+                rewritten = true
+            }
+        } else if inst.op is .StorePlace { place, src } {
+            let su = place.root.to_u64()
+            if su < ns && old_to_w[su] != std.u32.MAX {
+                let wi = old_to_w[su].to_u64()
+                if !qo_sroa_rewrite_store(rctx, wi, QoSroaInst { ii, inst, io }, place, src, mut out_insts, mut out_ios) { return false }
+                rewritten = true
+            }
+        }
+        if !rewritten {
+            out_insts.push(inst.clone())
+            out_ios.push(io.clone())
+        }
+    }
+    f.blocks[bi].insts = out_insts
+    new_own.blocks[bi].insts = out_ios
+    true
+}

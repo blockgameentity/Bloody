@@ -1,0 +1,689 @@
+/// Musl sysroot discovery for C source compilation (`-nostdlibinc -isystem ...`), static linking,
+/// and external package confinement.
+namespace blood.drive_core
+
+/// Whether `MuslSysrootQuery.sysroot` trims surrounding ASCII whitespace (`Trim`, for env config)
+/// or preserves whitespace verbatim (`Exact`, for compiler `--sysroot` operands).
+@derive(Copy, Eq)
+priv enum MuslRootTrim {
+    Trim,
+    Exact,
+}
+
+/// Inputs to musl sysroot discovery: `sysroot` is `BLOOD_MUSL_SYSROOT` (empty when unset), and
+/// `host_root` overrides the filesystem root `/` for hermetic tests when `sysroot` is empty.
+priv struct MuslSysrootQuery {
+    priv sysroot: str = ""
+    priv host_root: str = ""
+    priv root_trim: MuslRootTrim = .Trim
+}
+
+/// Correlated musl sysroot layout resolved and validated for one target.
+///
+/// Fields are private so only validated layouts produced by `musl_resolve_layout_with` exist;
+/// optional paths use `Option<str>` rather than empty-string sentinels, and `uapi_include_dir`
+/// stays distinct from `libc_include_dir` so competing sibling subtrees under an explicit
+/// `$root/usr/include` are never exempted.
+pub struct MuslLayout {
+    priv sysroot: Option<str> = .None
+    priv libc_include_dir: Option<str> = .None
+    priv uapi_include_dir: Option<str> = .None
+    priv lib_dir: Option<str> = .None
+}
+
+/// Canonical explicit `BLOOD_MUSL_SYSROOT` root when resolved from an explicit sysroot, or `None`
+/// for live-host discovery.
+pub fn MuslLayout.sysroot(layout: MuslLayout) -> Option<str> {
+    layout.sysroot.clone()
+}
+
+/// Exact validated musl C header directory (never an auxiliary UAPI directory).
+pub fn MuslLayout.libc_include_dir(layout: MuslLayout) -> Option<str> {
+    layout.libc_include_dir.clone()
+}
+
+/// Optional UAPI-only `$root/usr/include` directory paired with an explicit multiarch layout.
+pub fn MuslLayout.uapi_include_dir(layout: MuslLayout) -> Option<str> {
+    layout.uapi_include_dir.clone()
+}
+
+/// Ordered include directories passed as `-isystem` to Clang (`libc_include_dir`, then optional
+/// `uapi_include_dir`).
+pub fn MuslLayout.include_dirs(layout: MuslLayout) -> Vec<str> {
+    let out: Vec<str> = []
+    if layout.libc_include_dir is .Some(d) { out.push(d.clone()) }
+    if layout.uapi_include_dir is .Some(d) { out.push(d.clone()) }
+    out
+}
+
+/// Whether canonical `child` sits strictly beneath canonical `parent` on a path-segment boundary
+/// under `style` (rejecting `child == parent`, symlinks escaping `parent`, and prefix lookalikes).
+priv fn musl_path_strictly_within(parent: str, child: str, style: PathStyle) -> bool {
+    if parent == "" || child == "" || child.len() <= parent.len() { return false }
+    let (p_cmp, c_cmp) = if style is .Windows {
+        (ascii_lower(path_to_slashes(parent)), ascii_lower(path_to_slashes(child)))
+    } else {
+        (parent.clone(), child.clone())
+    }
+    if !c_cmp.starts_with(p_cmp) { return false }
+    p_cmp.ends_with("/") || c_cmp.byte(p_cmp.len()) == '/'
+}
+
+/// Canonical Linux architecture name for a target-triple arch token, or `None` when `tok` is not
+/// a recognized architecture token (e.g. a vendor token like `unknown`/`alpine` or a store hash).
+/// Kept separate from Blood's 3-arch `TargetArch` because foreign multiarch symlinks can target
+/// any Linux architecture outside Blood's supported targets.
+priv fn musl_normalize_arch_token(tok: str) -> Option<str> {
+    if tok == "x86_64" || tok == "amd64" { return .Some("x86_64") }
+    if tok == "aarch64" || tok == "arm64" { return .Some("aarch64") }
+    if tok == "i386" || tok == "i486" || tok == "i586" || tok == "i686"
+        || tok == "arm" || tok == "armel" || tok == "armhf" || tok == "armv7" || tok == "armv7l"
+        || tok == "riscv64" || tok == "riscv32"
+        || tok == "powerpc64" || tok == "powerpc64le" || tok == "powerpc"
+        || tok == "s390x" || tok == "mips" || tok == "mipsel" || tok == "mips64" || tok == "mips64el"
+        || tok == "loongarch64" {
+        return .Some(tok.clone())
+    }
+    .None
+}
+
+/// Whether a single directory segment names a conflicting target/libc identity for musl `arch`:
+/// rejects `*-linux-gnu*`, `*-linux-android*`, ABI-incompatible `-linux-musl*` suffixes (such as
+/// `x86_64-linux-muslx32`, `*-linux-musleabi*`, or `*-linux-muslsf`), and any `-linux-musl`
+/// segment whose architecture token does not match `arch` (while accepting same-arch forms such as
+/// `x86_64-linux-musl`, `x86_64-unknown-linux-musl`, `x86_64-alpine-linux-musl`,
+/// `x86_64-linux-musl-cross`, and Nix store `<hash>-musl-x86_64-unknown-linux-musl-1.2.5`).
+priv fn musl_seg_conflicts_target(seg: str, arch: str) -> bool {
+    if seg == "" { return false }
+    if seg.contains("-linux-gnu") || seg.contains("-linux-android") {
+        return true
+    }
+    if (try seg.find("-linux-musl")).ok() is .Some(pos) {
+        let after = pos + "-linux-musl".len()
+        if after < seg.len() && seg.byte(after) != '-' {
+            return true
+        }
+        let before = seg[0..pos].clone()
+        let parts: Vec<str> = []
+        for p in before.split("-") {
+            if p != "" { parts.push(p.clone()) }
+        }
+        let i = parts.len()
+        while i > 0 {
+            i -= 1
+            if musl_normalize_arch_token(parts[i]) is .Some(found_arch) {
+                return found_arch != arch
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Whether a canonical directory path `canon` carries a conflicting multiarch/libc identity
+/// (e.g. symlinked `x86_64-linux-musl -> aarch64-linux-musl`,
+/// `-> .../aarch64-linux-musl-cross/sysroot/usr/include`, or `-> x86_64-linux-gnu`). Inspects
+/// every segment beneath `base` when `canon` stays inside `base`; when `canon` escapes `base` (or
+/// `base == "/"`), peels standard trailing sysroot suffixes (`include`/`lib`, optional `usr`,
+/// optional `sysroot`/`sys-root`) before checking the target-bearing segment, while leaving
+/// unrelated outer workspace ancestors (e.g. `/build/x86_64-linux-gnu/musl-out/headers`) alone.
+priv fn musl_canon_path_conflicts_target(
+    canon: str,
+    base: str,
+    arch: str,
+    style: PathStyle,
+) -> bool {
+    let norm_canon = if style is .Windows { ascii_lower(path_to_slashes(canon)) } else { canon.clone() }
+    if base != "" && base != "/" && musl_path_strictly_within(base, canon, style) {
+        let norm_base = if style is .Windows { ascii_lower(path_to_slashes(base)) } else { base.clone() }
+        let start = if norm_base.ends_with("/") { norm_base.len() } else { norm_base.len() + 1 }
+        let tail = norm_canon[start..norm_canon.len()].clone()
+        for seg in tail.split("/") {
+            if musl_seg_conflicts_target(seg, arch) { return true }
+        }
+        return false
+    }
+    let segs: Vec<str> = []
+    for seg in norm_canon.split("/") {
+        if seg != "" { segs.push(seg.clone()) }
+    }
+    let n = segs.len()
+    if n == 0 { return false }
+    if musl_seg_conflicts_target(segs[n - 1], arch) { return true }
+    let end = n
+    if segs[end - 1] == "include" || segs[end - 1] == "lib" {
+        end -= 1
+        if end > 0 && segs[end - 1] == "usr" { end -= 1 }
+        if end > 0 && (segs[end - 1] == "sysroot" || segs[end - 1] == "sys-root") { end -= 1 }
+        return end > 0 && musl_seg_conflicts_target(segs[end - 1], arch)
+    }
+    n >= 2 && musl_seg_conflicts_target(segs[n - 2], arch)
+}
+
+/// Directories trusted for external `allow_ffi` package header confinement: canonical
+/// `libc_include_dir` plus only canonical kernel UAPI subtrees (`linux`, `asm`, `asm-generic`)
+/// that stay strictly beneath `uapi_include_dir` and contain no competing libc headers (blocking
+/// `linux -> .` or escaping symlinks).
+pub fn MuslLayout.trusted_confinement_dirs(layout: MuslLayout) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if layout.libc_include_dir is .Some(d) {
+        if musl_resolve_dir(d) is .Some(canon_libc) { out.push(canon_libc) }
+    }
+    if layout.uapi_include_dir is .Some(uapi) {
+        let style = host_path_style()
+        if musl_resolve_dir(uapi) is .Some(canon_uapi) {
+            for sub in ["linux", "asm", "asm-generic"] {
+                let raw_sub = join_root_rel_for(canon_uapi, sub, style)
+                if musl_resolve_dir(raw_sub) is .Some(canon_sub) {
+                    if musl_path_strictly_within(canon_uapi, canon_sub, style)
+                        && !musl_is_competing_libc_dir(canon_sub) {
+                        out.push(canon_sub)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum MuslElfKind {
+    Rel,
+    Dyn,
+}
+
+@derive(Copy)
+priv enum MuslArCheck {
+    RequireElf,
+    AllowEmpty,
+}
+
+@derive(Copy)
+priv enum MuslMultiarchKind {
+    Usr,
+    Prefix,
+}
+
+@derive(Copy)
+priv enum MuslSysrootScope {
+    Host,
+    Explicit,
+}
+
+/// Single-pass inspection result for a candidate musl library directory.
+/// `has_loader` records whether `ld-musl-<arch>.so.1` was validated in that directory during the
+/// single inspection pass so callers never re-open the loader.
+@derive(Copy)
+priv enum MuslDirEvidence {
+    /// Directory is missing or holds no musl CRT/archive/loader artifacts.
+    Absent,
+    /// Directory holds a wrong-architecture, malformed, or competing-libc (e.g. glibc script) artifact.
+    Conflict,
+    /// Directory holds valid target-arch ELF/loader evidence without the full static link set.
+    Partial { has_loader: bool },
+    /// Directory holds the complete target-arch static link set (`crt1.o`, `crti.o`, `crtn.o`, `libc.a`, `libm.a`) with no conflicting artifacts.
+    Complete { has_loader: bool },
+}
+
+priv fn musl_ev_has_loader(ev: MuslDirEvidence) -> bool {
+    match ev {
+        .Partial { has_loader } | .Complete { has_loader } => has_loader
+        .Absent | .Conflict => false
+    }
+}
+
+/// Trim ASCII whitespace and redundant trailing separators from raw user/env input for `style`,
+/// preserving root markers (`/` on POSIX; drive, UNC, and verbatim roots on Windows) and POSIX
+/// literal backslashes. Called once on raw config input before resolving.
+priv fn musl_trim_sysroot_for(raw: str, style: PathStyle) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "" { return "" }
+    trim_trailing_seps_for(trimmed, style)
+}
+
+/// Append one directory separator to `dir` for `-B<dir>/` under `style`: uses `\` for strict
+/// Windows verbatim (`\\?\`) paths where Win32 disables slash rewriting, and `/` elsewhere.
+priv fn musl_dir_with_trailing_sep(dir: str, style: PathStyle) -> str {
+    if dir == "" { return "" }
+    let last = dir.byte(dir.len() - 1)
+    if style is .Windows && std.path.win_kind_seps_literal(std.path.parse_win_prefix(dir).kind) {
+        return if last == '\\' { dir.clone() } else { "$dir\\" }
+    }
+    if last == '/' || (style is .Windows && last == '\\') { dir.clone() } else { "$dir/" }
+}
+
+/// Canonicalize an already-trimmed directory path `clean` via `Fs.resolve`, returning `None` when
+/// empty, missing, non-directory, or resolution fails (never falling back to an unresolved path).
+/// Never re-trims whitespace so real directory names with trailing spaces (e.g. `sdk `) stay intact.
+priv fn musl_resolve_dir(clean: str) -> Option<str> needs { std.os.Libc } {
+    if clean == "" { return .None }
+    let .Some(resolved) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.resolve(clean)).ok()
+    } else { return .None }
+    if resolved == "" || !host_path_is_dir(resolved) { return .None }
+    .Some(trim_trailing_seps_for(resolved, host_path_style()))
+}
+
+/// Expected little-endian ELF64 `e_machine` for an ELF target, or `None` otherwise.
+priv fn target_elf_machine(t: Target) -> Option<u16> {
+    if !t.is_elf() { return .None }
+    match t.arch() {
+        .X86_64 => .Some(binfmt.EM_X86_64)
+        .Aarch64 => .Some(binfmt.EM_AARCH64)
+        .Wasm32 => .None
+    }
+}
+
+priv fn musl_target_elf_machine(t: Target) -> Option<u16> {
+    if !t.is_musl() { return .None }
+    target_elf_machine(t)
+}
+
+priv fn musl_other_arch_name(arch: str) -> str {
+    if arch == "x86_64" { "aarch64" } else { "x86_64" }
+}
+
+/// Whether `hv` (already verified with [[has_elf_magic]]) starts with an ELF64 little-endian
+/// header whose `e_machine` equals `want_machine`.
+priv fn elf64_le_machine_matches(hv: [u8], want_machine: u16) -> bool {
+    hv.len() >= 64
+        && hv[4] == binfmt.ELF_CLASS64
+        && hv[5] == binfmt.ELF_DATA_2LSB
+        && hv[6] == binfmt.ELF_VERSION_CURRENT
+        && std.bytes.load_u16_le(hv, 18) == want_machine
+}
+
+priv fn musl_elf_ehdr_matches(hv: [u8], want_machine: u16, kind: MuslElfKind) -> bool {
+    if !has_elf_magic(hv) || !elf64_le_machine_matches(hv, want_machine) { return false }
+    let e_type = std.bytes.load_u16_le(hv, 16)
+    match kind {
+        .Rel => e_type == binfmt.ET_REL
+        .Dyn => e_type == binfmt.ET_DYN
+    }
+}
+
+/// Whether `path` resolves (following symlinks) to a regular ELF64 little-endian file matching
+/// `want_machine` and `kind`.
+priv fn musl_elf_file_matches(path: str, want_machine: u16, kind: MuslElfKind) -> bool needs { std.os.Libc } {
+    if !host_path_is_file(path) { return false }
+    provide { std.sys.SystemFs } {
+        let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return false }
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let .Some(meta) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
+        if !(meta.kind is .File) || meta.len < 64 { return false }
+        let buf = std.bytes.Bytes.with_capacity(64)
+        if !elf_deplibs_read_exact(fd, 0, 64, mut buf) { return false }
+        musl_elf_ehdr_matches(buf.view_of(), want_machine, kind)
+    }
+}
+
+/// Whether `path` resolves (following symlinks) to a regular `ar` archive whose every non-table
+/// member (including zero-size members) is a valid ELF64 `ET_REL` object matching `want_machine`.
+/// Reuses `ar_collect_members_fd`; `AllowEmpty` permits genuinely empty 8-byte `libm.a` archives.
+priv fn musl_ar_matches(path: str, want_machine: u16, mode: MuslArCheck) -> bool needs { std.os.Libc } {
+    if !host_path_is_file(path) { return false }
+    provide { std.sys.SystemFs } {
+        let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else { return false }
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let .Some(meta) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
+        if !(meta.kind is .File) || meta.len < 8 { return false }
+        let scratch = std.bytes.Bytes.with_capacity(64)
+        if !elf_deplibs_read_exact(fd, 0, 8, mut scratch) { return false }
+        if !has_ar_magic(scratch.view_of()) { return false }
+        if meta.len == 8 { return mode is .AllowEmpty }
+        let members: Vec<(u64, u64)> = []
+        if !(ar_collect_members_fd(fd, meta.len, mut scratch, mut members) is .Ok) {
+            return false
+        }
+        if members.len() == 0 { return mode is .AllowEmpty }
+        for (data_off, data_size) in members {
+            if data_size < 64 { return false }
+            if !elf_deplibs_read_exact(fd, data_off, 64, mut scratch) { return false }
+            if !musl_elf_ehdr_matches(scratch.view_of(), want_machine, .Rel) { return false }
+        }
+        true
+    }
+}
+
+/// Whether `dir` carries glibc-specific header markers (`gnu-versions.h` at top level on
+/// Debian/Ubuntu multiarch, or `gnu/stubs.h`, `bits/libc-header-start.h`, `bits/types.h`),
+/// none of which exist in a clean musl header tree.
+priv fn musl_has_glibc_markers(dir: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    host_path_is_file(join_root_rel_for(dir, "gnu-versions.h", style))
+        || host_path_is_file(join_root_rel_for(dir, "gnu/stubs.h", style))
+        || host_path_is_file(join_root_rel_for(dir, "bits/libc-header-start.h", style))
+        || host_path_is_file(join_root_rel_for(dir, "bits/types.h", style))
+}
+
+/// Whether `dir` is a clean musl C header directory for `arch` beneath `base`: a real directory
+/// (following symlinks) containing both `stdlib.h` and `bits/alltypes.h` as regular files, free of
+/// glibc overlay markers, and whose canonical destination carries no conflicting multiarch identity
+/// (rejecting e.g. `x86_64-linux-musl -> aarch64-linux-musl` or `-> x86_64-linux-gnu`).
+priv fn musl_is_header_dir_for(dir: str, base: str, arch: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    let .Some(canon) = musl_resolve_dir(dir) else { return false }
+    if musl_canon_path_conflicts_target(canon, base, arch, style) { return false }
+    host_path_is_file(join_root_rel_for(canon, "stdlib.h", style))
+        && host_path_is_file(join_root_rel_for(canon, "bits/alltypes.h", style))
+        && !musl_has_glibc_markers(canon, style)
+}
+
+/// Whether `dir` carries positive libc-implementation markers (`bits/alltypes.h` for musl or
+/// glibc markers) that never appear in a single-file package-local wrapper such as `compat/stdlib.h`.
+pub fn musl_is_positive_libc_dir(dir: str) -> bool needs { std.os.Libc } {
+    if !host_path_is_dir(dir) { return false }
+    let style = host_path_style()
+    host_path_is_file(join_root_rel_for(dir, "bits/alltypes.h", style))
+        || musl_has_glibc_markers(dir, style)
+}
+
+/// Whether `dir` contains competing libc headers (another `stdlib.h` header tree or positive libc
+/// markers). Used to reject competing `-I` roots that would outrank musl `-isystem` directories.
+pub fn musl_is_competing_libc_dir(dir: str) -> bool needs { std.os.Libc } {
+    if !host_path_is_dir(dir) { return false }
+    let style = host_path_style()
+    host_path_is_file(join_root_rel_for(dir, "stdlib.h", style))
+        || musl_is_positive_libc_dir(dir)
+}
+
+priv fn musl_is_uapi_only_dir(dir: str, style: PathStyle) -> bool needs { std.os.Libc } {
+    host_path_is_dir(join_root_rel_for(dir, "linux", style))
+        && !host_path_is_file(join_root_rel_for(dir, "features.h", style))
+        && !host_path_is_file(join_root_rel_for(dir, "stdlib.h", style))
+        && !musl_has_glibc_markers(dir, style)
+}
+
+/// Single-pass inspection of an already-canonical candidate musl library directory `canon`:
+/// checks canonical multiarch identity, `ld-musl-<arch>.so.1`, opposing-arch
+/// `ld-musl-<other>.so.1`, `crt1.o`/`crti.o`/`crtn.o`, `libc.so` (rejecting glibc ASCII linker
+/// scripts and wrong-arch DSOs), `libc.a`, and `libm.a`.
+priv fn musl_inspect_canon_lib_dir(
+    canon: str,
+    base: str,
+    style: PathStyle,
+    arch: str,
+    want_machine: u16,
+) -> MuslDirEvidence needs { std.os.Libc } {
+    if musl_canon_path_conflicts_target(canon, base, arch, style) { return .Conflict }
+    let other_arch = musl_other_arch_name(arch)
+    if host_path_is_file(join_root_rel_for(canon, "ld-musl-$other_arch.so.1", style)) {
+        return .Conflict
+    }
+    let has_any = false
+    let has_loader = false
+    let loader = join_root_rel_for(canon, "ld-musl-$arch.so.1", style)
+    if host_path_is_file(loader) {
+        if !musl_elf_file_matches(loader, want_machine, .Dyn) { return .Conflict }
+        has_any = true
+        has_loader = true
+    }
+    let libc_so = join_root_rel_for(canon, "libc.so", style)
+    if host_path_is_file(libc_so) {
+        if !musl_elf_file_matches(libc_so, want_machine, .Dyn) { return .Conflict }
+        has_any = true
+    }
+    let crts_ok: u64 = 0
+    for crt in ["crt1.o", "crti.o", "crtn.o"] {
+        let p = join_root_rel_for(canon, crt, style)
+        if host_path_is_file(p) {
+            if !musl_elf_file_matches(p, want_machine, .Rel) { return .Conflict }
+            crts_ok += 1
+            has_any = true
+        }
+    }
+    let libc_a = join_root_rel_for(canon, "libc.a", style)
+    let libc_a_ok = false
+    if host_path_is_file(libc_a) {
+        if !musl_ar_matches(libc_a, want_machine, .RequireElf) { return .Conflict }
+        libc_a_ok = true
+        has_any = true
+    }
+    let libm_a = join_root_rel_for(canon, "libm.a", style)
+    let libm_a_ok = false
+    if host_path_is_file(libm_a) {
+        if !musl_ar_matches(libm_a, want_machine, .AllowEmpty) { return .Conflict }
+        libm_a_ok = true
+    }
+    if crts_ok == 3 && libc_a_ok && libm_a_ok {
+        return .Complete { has_loader }
+    }
+    if has_any { .Partial { has_loader } } else { .Absent }
+}
+
+priv fn musl_inspect_lib_dir(
+    dir: str,
+    base: str,
+    style: PathStyle,
+    arch: str,
+    want_machine: u16,
+) -> MuslDirEvidence needs { std.os.Libc } {
+    let .Some(canon) = musl_resolve_dir(dir) else { return .Absent }
+    musl_inspect_canon_lib_dir(canon, base, style, arch, want_machine)
+}
+
+priv fn musl_layout_complete(layout: MuslLayout) -> bool {
+    layout.libc_include_dir is .Some(_) && layout.lib_dir is .Some(_)
+}
+
+priv fn musl_multiarch_layout(
+    base: str,
+    sysroot_opt: Option<str>,
+    arch: str,
+    want_machine: u16,
+    kind: MuslMultiarchKind,
+    scope: MuslSysrootScope,
+    style: PathStyle,
+) -> Option<MuslLayout> needs { std.os.Libc } {
+    let (inc_rel, lib_rel) = match kind {
+        .Usr => ("usr/include/$arch-linux-musl", "usr/lib/$arch-linux-musl")
+        .Prefix => ("include/$arch-linux-musl", "lib/$arch-linux-musl")
+    }
+    let inc_dir = join_root_rel_for(base, inc_rel, style)
+    let lib_dir = join_root_rel_for(base, lib_rel, style)
+    let has_inc = musl_is_header_dir_for(inc_dir, base, arch, style)
+    let lib_ev = musl_inspect_lib_dir(lib_dir, base, style, arch, want_machine)
+    if lib_ev is .Conflict { return .None }
+    let has_lib = lib_ev is .Complete { .. }
+    if !has_inc && !has_lib { return .None }
+    let uapi_opt: Option<str> = if has_inc && scope is .Explicit {
+        let extra = join_root_rel_for(base, "usr/include", style)
+        if musl_is_uapi_only_dir(extra, style) { .Some(extra) } else { .None }
+    } else {
+        .None
+    }
+    .Some(MuslLayout {
+        sysroot: sysroot_opt.clone(),
+        libc_include_dir: if has_inc { .Some(inc_dir) } else { .None },
+        uapi_include_dir: uapi_opt,
+        lib_dir: if has_lib { .Some(lib_dir) } else { .None },
+    })
+}
+
+/// Resolve one correlated musl sysroot layout for `t` under `q`, failing closed when paths cannot
+/// be resolved, canonical destinations conflict with `t.arch()`, headers/libs belong to a competing
+/// libc, or a flat sysroot lacks consistent target-architecture evidence.
+priv fn musl_resolve_layout_with(
+    t: Target,
+    q: MuslSysrootQuery,
+) -> Option<MuslLayout> needs { std.os.Libc } {
+    let .Some(want_machine) = musl_target_elf_machine(t) else { return .None }
+    let arch = t.arch().llvm_name()
+    let style = host_path_style()
+    let raw_sr = match q.root_trim {
+        .Trim => musl_trim_sysroot_for(q.sysroot, style)
+        .Exact => if q.sysroot == "" { "" } else { trim_trailing_seps_for(q.sysroot, style) }
+    }
+    let scope: MuslSysrootScope = .Host
+    let base = ""
+    let sysroot_opt: Option<str> = .None
+    if raw_sr == "" {
+        let raw_host = musl_trim_sysroot_for(q.host_root, style)
+        if raw_host == "" {
+            if !(style is .Posix) { return .None }
+            base = "/"
+        } else {
+            let .Some(resolved_host) = musl_resolve_dir(raw_host) else { return .None }
+            base = resolved_host
+        }
+    } else {
+        let .Some(resolved_sr) = musl_resolve_dir(raw_sr) else { return .None }
+        if style is .Posix && resolved_sr == "/" {
+            base = "/"
+        } else {
+            scope = .Explicit
+            base = resolved_sr.clone()
+            sysroot_opt = .Some(resolved_sr)
+        }
+    }
+
+    // Prefer the first complete layout (both validated headers and libs); keep the first partial
+    // layout as fallback so a stray headers-only multiarch directory never masks a complete flat
+    // native `/usr` layout.
+    let fallback: Option<MuslLayout> = .None
+
+    // 1. Debian/Ubuntu multiarch `/usr` layout (`usr/include/<arch>-linux-musl` + `usr/lib/<arch>-linux-musl`).
+    if musl_multiarch_layout(base, sysroot_opt, arch, want_machine, .Usr, scope, style) is .Some(layout) {
+        if musl_layout_complete(layout) { return .Some(layout) }
+        fallback = .Some(layout)
+    }
+
+    // 2. Prefix multiarch layout (`include/<arch>-linux-musl` + `lib/<arch>-linux-musl`, explicit sysroot only).
+    if scope is .Explicit {
+        if musl_multiarch_layout(base, sysroot_opt, arch, want_machine, .Prefix, scope, style) is .Some(layout) {
+            if musl_layout_complete(layout) { return .Some(layout) }
+            if fallback is .None { fallback = .Some(layout) }
+        }
+    }
+
+    // 3. Flat `/usr` chroot / native musl host layout (Alpine, Void-musl).
+    //    Deduplicate canonical `usr/lib` vs `lib` (e.g. `usr -> .` or usrmerged `lib -> usr/lib`)
+    //    so archive inspection stays single-pass; any `.Conflict` rejects flat `/usr` outright.
+    let usr_inc = join_root_rel_for(base, "usr/include", style)
+    let usr_lib = join_root_rel_for(base, "usr/lib", style)
+    let root_lib = join_root_rel_for(base, "lib", style)
+    let has_usr_inc = musl_is_header_dir_for(usr_inc, base, arch, style)
+    let canon_usr_lib = musl_resolve_dir(usr_lib)
+    let canon_root_lib = musl_resolve_dir(root_lib)
+    let usr_ev: MuslDirEvidence = match canon_usr_lib {
+        .Some(cu) => musl_inspect_canon_lib_dir(cu, base, style, arch, want_machine)
+        .None => .Absent
+    }
+    let root_ev: MuslDirEvidence = match canon_root_lib {
+        .Some(cr) => match canon_usr_lib {
+            .Some(cu) if cu == cr => usr_ev
+            .Some(_) | .None => musl_inspect_canon_lib_dir(cr, base, style, arch, want_machine)
+        }
+        .None => .Absent
+    }
+    if !(usr_ev is .Conflict) && !(root_ev is .Conflict) {
+        let has_loader = musl_ev_has_loader(root_ev) || musl_ev_has_loader(usr_ev)
+        let usr_found_lib: Option<str> = if usr_ev is .Complete { .. } {
+            .Some(usr_lib)
+        } else if root_ev is .Complete { .. } {
+            .Some(root_lib.clone())
+        } else {
+            .None
+        }
+        if has_usr_inc {
+            let has_arch = has_loader
+                || (scope is .Explicit && (!(usr_ev is .Absent) || !(root_ev is .Absent)))
+            if has_arch {
+                let cand = MuslLayout {
+                    sysroot: sysroot_opt.clone(),
+                    libc_include_dir: .Some(usr_inc),
+                    uapi_include_dir: .None,
+                    lib_dir: usr_found_lib,
+                }
+                if musl_layout_complete(cand) { return .Some(cand) }
+                if fallback is .None { fallback = .Some(cand) }
+            }
+        } else if has_loader && usr_found_lib is .Some(_) {
+            // Headers-free native/chroot musl rootfs (pure-Blood links without `c_sources`): reject
+            // whenever `usr/include` holds competing libc headers (e.g. glibc host with `musl` runtime)
+            // or `$root/include` holds prefix musl headers (so an incomplete prefix never falls through
+            // to unrelated `$root/usr/lib`).
+            let usr_has_other_libc = musl_is_competing_libc_dir(usr_inc)
+                || host_path_is_file(join_root_rel_for(usr_inc, "features.h", style))
+            let has_prefix_inc = scope is .Explicit && musl_is_header_dir_for(join_root_rel_for(base, "include", style), base, arch, style)
+            if !usr_has_other_libc && !has_prefix_inc && fallback is .None {
+                fallback = .Some(MuslLayout {
+                    sysroot: sysroot_opt.clone(),
+                    libc_include_dir: .None,
+                    uapi_include_dir: .None,
+                    lib_dir: usr_found_lib,
+                })
+            }
+        }
+    }
+
+    // 4. Flat prefix layout (`$root/include` + `$root/lib` only, e.g. Arch `/usr/lib/musl` or
+    //    `musl.cc`), requiring consistent target-architecture evidence strictly inside `$root/lib`.
+    if scope is .Explicit {
+        let pfx_inc = join_root_rel_for(base, "include", style)
+        if musl_is_header_dir_for(pfx_inc, base, arch, style) && (root_ev is .Complete { .. } | .Partial { .. }) {
+            let cand = MuslLayout {
+                sysroot: sysroot_opt,
+                libc_include_dir: .Some(pfx_inc),
+                uapi_include_dir: .None,
+                lib_dir: if root_ev is .Complete { .. } { .Some(root_lib) } else { .None },
+            }
+            if musl_layout_complete(cand) { return .Some(cand) }
+            if fallback is .None { fallback = .Some(cand) }
+        }
+    }
+
+    fallback
+}
+
+/// Resolve the musl sysroot layout for `t` from `BLOOD_MUSL_SYSROOT` (or the live host when unset).
+pub fn musl_resolve_layout(t: Target) -> Option<MuslLayout> needs { std.os.Libc } {
+    musl_resolve_layout_with(t, MuslSysrootQuery { sysroot: env_text("BLOOD_MUSL_SYSROOT") })
+}
+
+/// Validate an exact compiler `--sysroot=<raw_sysroot>` operand for a musl target `t` without
+/// trimming whitespace (matching the exact operand Clang receives, so `sdk ` cannot validate
+/// sibling `sdk`). Rejects `--sysroot=/` on non-native-musl hosts (where `/usr/include` is not a
+/// clean musl tree), missing/unresolvable paths, glibc sysroots, and wrong-arch sysroots. Callers
+/// pin the returned layout's validated headers with `-nostdlibinc -isystem` rather than relying on
+/// Clang's implicit `--sysroot` search order (which searches `<sr>/usr/include/<arch>-linux-gnu`).
+pub fn musl_validate_sysroot_override(
+    t: Target,
+    raw_sysroot: str,
+) -> Option<MuslLayout> needs { std.os.Libc } {
+    let style = host_path_style()
+    if raw_sysroot == "" || trim_trailing_seps_for(raw_sysroot, style) == "" { return .None }
+    let .Some(layout) = musl_resolve_layout_with(t, MuslSysrootQuery {
+        sysroot: raw_sysroot.clone(),
+        root_trim: .Exact,
+    }) else {
+        return .None
+    }
+    let .Some(inc_dir) = layout.libc_include_dir.clone() else { return .None }
+    // On a glibc host (even with Debian `musl-dev` installed), `--sysroot=/` resolves to host
+    // scope (`layout.sysroot is .None`): accept `/` only when `/usr/include` itself is musl.
+    if style is .Posix && layout.sysroot is .None && inc_dir != "/usr/include" {
+        return .None
+    }
+    .Some(layout)
+}
+
+/// Clang C compile flags isolating package `c_sources` to `layout`'s musl headers while retaining
+/// Clang's builtin resource headers (`<stddef.h>`, `<stdarg.h>`, `<stdbool.h>`, `<stdatomic.h>`):
+/// `["-nostdlibinc", "-isystem", <dir>, ...]`.
+pub fn musl_c_compile_flags_for_layout(layout: MuslLayout) -> Option<Vec<str>> {
+    let dirs = layout.include_dirs()
+    if dirs.len() == 0 { return .None }
+    let flags: Vec<str> = Vec.with_capacity(1 + dirs.len() * 2)
+    flags.push("-nostdlibinc")
+    for d in move dirs {
+        flags.push("-isystem")
+        flags.push(move d)
+    }
+    .Some(flags)
+}
+
+/// Refusal diagnostic when compiling `c_sources` for a musl target without musl C headers.
+pub fn musl_missing_headers_message(t: Target) -> str {
+    let triple = t.triple()
+    let arch = t.arch().llvm_name()
+    "missing musl C headers for $triple: install musl-dev (Debian/Ubuntu) or set BLOOD_MUSL_SYSROOT to a musl sysroot containing usr/include/$arch-linux-musl/{stdlib.h,bits/alltypes.h} (or an arch-verified flat musl sysroot with stdlib.h and bits/alltypes.h)"
+}

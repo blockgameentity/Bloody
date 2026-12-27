@@ -1,0 +1,389 @@
+namespace blood.query
+
+/// Record the first batchable miss (`Need`, or a non-blocked `Unavailable` for a missing input)
+/// for frontier batching. Propagate `Inconsistent` and blocked-row `Unavailable` immediately so
+/// an earlier miss never masks corruption or keeps probing past a blocked settled row.
+priv fn record_need<R: FrontReads>(mut ctx: R, mut waiting: Option<blood_core.ReadFault>, fault: blood_core.ReadFault) fails { blood_core.ReadFault } {
+    match fault {
+        .Need(_) => if waiting is .None { waiting = .Some(fault) }
+        .Unavailable => if FrontReads.blocked(mut ctx) { fail fault } else if waiting is .None { waiting = .Some(fault) }
+        .Inconsistent => fail fault
+    }
+}
+
+/// A local row space, scoped to one recorded stage evaluation. Load only the slots and
+/// nominal hops that its active definitions ask for; dense indices never escape the wave.
+pub struct SigsView {
+    /// Layout is the default. Only a value-only check/ownership proof can
+    /// consume a structural summary, and each row still has to qualify.
+    applications: Map<blood_core.DefId, blood.ShellValue> = Map.new()
+    // Dispatch needs authenticated std.Tape names. The checker binds all
+    // rows itself; ownership needs names only for called functions.
+    dispatch_names: bool = true
+    env: blood.Sigs = blood.Sigs.empty()
+    at: Map<blood_core.DefId, u32> = Map.new()
+    edges: Vec<Vec<Option<blood.ingest.Lineage>>> = []
+    /// Count of leading rows whose `env.edges` were materialized by a successful `complete`.
+    materialized: u64 = 0
+    /// Whether `"std"` is root-vouched, once read in this evaluation: every std row asks.
+    std_trusted: Option<bool> = .None
+    /// Loaded rows whose `Contract.Signature` came from a derive-generated companion stub.
+    derived_companions: Set<blood_core.DefId> = Set.new()
+    derived_primaries: Map<blood_core.DefId, blood_core.DefId> = Map.new()
+    /// Loaded rows whose `Contract.Signature` reported `is_private`.
+    priv private_rows: Set<blood_core.DefId> = Set.new()
+}
+
+/// A tagged variant, reference path, rigid bound, negative field witness or
+/// foreign representation needs the real walk. Empty fields are never evidence.
+priv fn shell_value(sig: blood.Sig, facts: blood.NominalShellFacts) -> Option<blood.ShellValue> {
+    let f = blood.ShellValue { flags: facts.flags, packet: facts.packet }
+    if f.has(blood.SHELL_NEEDS_FIELDS | blood.SHELL_HOLDS_REF | blood.SHELL_HAS_REGION_SLICE |
+        blood.SHELL_IS_TASK | blood.SHELL_IS_SPECIAL_ORIGIN | blood.SHELL_HAS_C_REPR | blood.SHELL_LINEAR) { return .None }
+    if f.has(blood.SHELL_NOT_IMPLICIT) && (sig.node is .Struct { ownership: .Copy, .. } || sig.node is .Enum { ownership: .Copy, .. }) { return .None }
+    if facts.param_roles.len() != 0 { return .None }
+    .Some(f)
+}
+
+/// One certificate per row is enough only when *every* use of that row
+/// has the same closed answers. Interpret the complete postorder table of
+/// a forwarding signature (or its checked CFG), in its own slot space.
+/// A bound, open argument, hidden second instantiation or disagreement
+/// means that we keep the ordinary field walk. In particular no concrete
+/// answer can stand in for a rigid parameter's crossing obligations.
+priv fn value_applications<R: FrontReads>(mut ctx: R, types: blood.Types, slots: Vec<Option<blood.ingest.Lineage>>) -> Map<blood_core.DefId, blood.ShellValue> fails { blood_core.ReadFault } {
+    if slots.len() == 0 { return Map.new() }
+    let seen = Set.new<blood_core.DefId>()
+    let values = Map.new<blood_core.DefId, blood.ShellValue>()
+    let prior = Vec.with_capacity<blood.NominalShellFacts>(types.nodes.len())
+    let waiting: Option<blood_core.ReadFault> = .None
+    for node in types.nodes {
+        // Once a miss occurs, keep probing remaining distinct named rows so one retry admits
+        // every missing signature (and special-origin fields) without using an incomplete `prior`.
+        if waiting is .Some(_) {
+            if node is .Named { slot, .. } && !slot.forwarded && slot.slots.len() == 1 {
+                let k = slot.slots[0].to_u64()
+                if k < slots.len() && slots[k] is .Some(lin) {
+                    let id = as_id(lin)
+                    if seen.insert(id) {
+                        let maybe_shell: Option<SigShellRow> = try { FrontReads.signature(mut ctx, id)? } catch {
+                            fault => { record_need(mut ctx, mut waiting, fault)?; .None }
+                        }
+                        if maybe_shell is .Some(shell) && shell.facts is .Some(base) &&
+                            (base.flags & blood.SHELL_IS_SPECIAL_ORIGIN) != 0 {
+                            try { let _ = SigsView.require_fields(mut ctx, id, shell.row)? } catch {
+                                fault => record_need(mut ctx, mut waiting, fault)?
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if node is .Named { slot, args } {
+            if slot.forwarded || slot.slots.len() != 1 { return Map.new() }
+            let k = slot.slots[0].to_u64()
+            if k >= slots.len() { return Map.new() }
+            let .Some(lin) = slots[k] else { return Map.new() }
+            let id = as_id(lin)
+            let maybe_shell: Option<SigShellRow> = try { FrontReads.signature(mut ctx, id)? } catch {
+                fault => { record_need(mut ctx, mut waiting, fault)?; .None }
+            }
+            if waiting is .Some(_) {
+                let _ = seen.insert(id)
+                continue
+            }
+            let .Some(shell) = move maybe_shell else { return Map.new() }
+            let .Some(base) = shell.facts else { return Map.new() }
+            if shell.row.edges.len() != 0 { return Map.new() }
+            let actual = blood.own.shell_apply(base, args, prior, 0)
+            if shell_value(shell.row.sig, actual) is .Some(value) {
+                if values.get_cloned(id) is .Some(was) && was != value { return Map.new() }
+                values.insert(id, value)
+            } else {
+                // A standard handle such as Vec<T> keeps its real layout.
+                // It may be an argument, but it cannot bring another use
+                // of a specialized row into this environment.
+                if (base.flags & blood.SHELL_IS_SPECIAL_ORIGIN) == 0 { return Map.new() }
+                let loaded: Option<FrontSigRow> = try { .Some(SigsView.require_fields(mut ctx, id, shell.row)?) } catch {
+                    fault => { record_need(mut ctx, mut waiting, fault)?; .None }
+                }
+                let .Some(full) = move loaded else {
+                    let _ = seen.insert(id)
+                    continue
+                }
+                if full.edges.len() != 0 { return Map.new() }
+                for t in full.sig.types.nodes { if t is .Named | .Variant { return Map.new() } }
+            }
+            let _ = seen.insert(id)
+            prior.push(move actual)
+        } else { prior.push(blood.own.shell_node(node, prior, 0)) }
+        if (prior[prior.len() - 1].flags & (blood.SHELL_HOLDS_REF | blood.SHELL_LINEAR | blood.SHELL_NEEDS_FIELDS)) != 0 { return Map.new() }
+    }
+    if waiting is .Some(fault) { fail fault }
+    for s in slots { if s is .Some(lin) && !seen.contains(as_id(lin)) { return Map.new() } }
+    values
+}
+
+/// Upgrade *before* installing the row. Both the nominal sweep and the linker
+/// must see its full edge table, including defaults, on their first visit.
+@derive(Copy)
+pub struct LayoutHeader { priv def_hash: blood.Hash, priv params: u64, priv is_struct: bool }
+
+pub fn LayoutHeader.of(shell: FrontSigRow) -> LayoutHeader {
+    LayoutHeader { def_hash: shell.def_hash, params: shell.sig.generics.len(), is_struct: shell.sig.node is .Struct }
+}
+
+pub fn LayoutHeader.matches(h: LayoutHeader, row: FrontSigRow) -> bool {
+    row.def_hash == h.def_hash && row.sig.generics.len() == h.params && (row.sig.node is .Struct) == h.is_struct
+}
+
+pub fn LayoutHeader.load<R: FrontReads>(
+    h: LayoutHeader, mut ctx: R, id: blood_core.DefId,
+) -> FrontSigRow fails { blood_core.ReadFault } {
+    let row = FrontReads.fields(mut ctx, id)?
+    if !h.matches(row) {
+        FrontReads.poison(mut ctx)
+        fail blood_core.ReadFault.Inconsistent
+    }
+    row
+}
+
+pub fn SigsView.require_fields<R: FrontReads>(
+    mut ctx: R, id: blood_core.DefId, shell: FrontSigRow,
+) -> FrontSigRow fails { blood_core.ReadFault } {
+    LayoutHeader.of(shell).load(mut ctx, id)?
+}
+
+/// Whether the `"std"` package is root-vouched (`PackageTrust.Std`). Manifest discovery downgrades
+/// an unvouched `Package { name: "std" }` to `PackageTrust.User` in `pkg_meta_key("std")`.
+priv fn std_pkg_trusted<R: blood_core.Reads>(mut ctx: R) -> bool fails { blood_core.ReadFault } {
+    qt_pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std
+}
+
+/// `std_pkg_trusted`, read once per view. A demand leaves it unread, so the retry asks again.
+pub fn SigsView.is_std_trusted<R: blood_core.Reads>(
+    mut v: SigsView, mut ctx: R,
+) -> bool fails { blood_core.ReadFault } {
+    if v.std_trusted is .Some(ok) { return ok }
+    let ok = std_pkg_trusted(mut ctx)?
+    v.std_trusted = .Some(ok)
+    ok
+}
+
+/// Load and install a row known to be absent from `v.at`. Kept out of line so hot hits in
+/// `try_row` and `complete` do not inline recorder lookups and name checks. A row the round's
+/// shared front pools is installed by reference (`Sigs.push_shared_row`), its `Sig` never copied.
+@cold
+priv fn sigs_view_try_load_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId) -> Option<u32> fails { blood_core.ReadFault } {
+    let value = v.applications.get_cloned(id)
+    let want: SharedRowUse = if value is .Some(_) { .Signature } else { .Layout }
+    let shared = FrontReads.shared_row(mut ctx, id, want)?
+    if shared is .Some(_) {
+        let .Some(hit) = move shared else { fail blood_core.ReadFault.Inconsistent }
+        if as_id(hit.lin) != id { fail blood_core.ReadFault.Inconsistent }
+        sigs_view_name_row(mut v, mut ctx, id, hit.is_struct)?
+        if hit.derived_companion { let _ = v.derived_companions.insert(id) }
+        if hit.is_private { let _ = v.private_rows.insert(id) }
+        if hit.derived_primary is .Some(prim) { v.derived_primaries.insert(id, prim) }
+        v.env.attach_backing(hit.pool)
+        let i = v.env.push_shared_row(hit.def_hash, blood.DefSubject.Definition { hi: id.hi, lo: id.lo }, hit.pool_idx, [])
+        return .Some(sigs_view_place_row(mut v, id, i, value, move hit.edges))
+    }
+    let row = if value is .Some(_) {
+        let .Some(shell) = FrontReads.signature(mut ctx, id)? else { fail blood_core.ReadFault.Inconsistent }
+        if shell.derived_companion { let _ = v.derived_companions.insert(id) }
+        if shell.is_private { let _ = v.private_rows.insert(id) }
+        if shell.derived_primary is .Some(prim) { v.derived_primaries.insert(id, prim) }
+        move shell.row
+    } else {
+        let .Some(shell) = FrontReads.layout_shell(mut ctx, id)? else { return .None }
+        if shell.derived_companion { let _ = v.derived_companions.insert(id) }
+        if shell.is_private { let _ = v.private_rows.insert(id) }
+        if shell.derived_primary is .Some(prim) { v.derived_primaries.insert(id, prim) }
+        move shell.row
+    }
+    if as_id(row.lin) != id { fail blood_core.ReadFault.Inconsistent }
+    sigs_view_name_row(mut v, mut ctx, id, row.sig.node is .Struct)?
+    let i = v.env.push_owned_row(row.def_hash, blood.DefSubject.Definition { hi: id.hi, lo: id.lo }, move row.sig, [])
+    .Some(sigs_view_place_row(mut v, id, i, value, move row.edges))
+}
+
+/// Push the display name of the row about to be installed for `id`. Dispatch authenticates
+/// std.Tape by its PackageTrust.Std package, canonical name and shape; every other row is unnamed.
+priv fn sigs_view_name_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId, is_struct: bool) fails { blood_core.ReadFault } {
+    let name = if v.dispatch_names && is_struct && qt_read_name(mut ctx, id)? is .Some(binding) &&
+        binding.pkg == "std" && v.is_std_trusted(mut ctx)? {
+        display_name(binding)
+    } else { "" }
+    v.env.names.push(name)
+}
+
+/// Record installed row `i` for `id`: its shell value, if any, and its unresolved lineage edges.
+priv fn sigs_view_place_row(mut v: SigsView, id: blood_core.DefId, i: u32, value: Option<blood.ShellValue>, move edges: Vec<Option<blood.ingest.Lineage>>) -> u32 {
+    if value is .Some(_) {
+        compiler.grow_to(mut v.env.shells, i.to_u64(), Option<blood.ShellValue>.None)
+        v.env.shells.push(value)
+    }
+    v.edges.push(move edges)
+    v.at.insert(id, i)
+    i
+}
+
+/// Whether an already-loaded `id` came from a derive-generated companion stub.
+pub fn SigsView.is_derived_companion(v: SigsView, id: blood_core.DefId) -> bool {
+    v.derived_companions.len() != 0 && v.derived_companions.contains(id)
+}
+
+/// Owning primary derive stub of an already-loaded derived companion or primary derive impl.
+pub fn SigsView.derived_primary_of(v: SigsView, id: blood_core.DefId) -> Option<blood_core.DefId> {
+    if v.derived_primaries.len() == 0 { return .None }
+    v.derived_primaries.get_cloned(id)
+}
+
+/// The row for id, or None where the store settles no Contract signature for it. A row for
+/// another definition or an unreadable payload is a fault, never absence.
+pub fn SigsView.try_row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId) -> Option<u32> from {} fails { blood_core.ReadFault } {
+    if v.at.get_cloned(id) is .Some(i) { return .Some(i) }
+    sigs_view_try_load_row(mut v, mut ctx, id)?
+}
+
+/// The row for id where a row is required: a settled absence is a fault here.
+pub fn SigsView.row<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId) -> u32 from {} fails { blood_core.ReadFault } {
+    let .Some(i) = SigsView.try_row(mut v, mut ctx, id)? else { fail blood_core.ReadFault.Inconsistent }
+    i
+}
+
+/// Keep the original slot numbers, including repetitions and unrequested body-only slots. A miss is
+/// already recorded as a demand by the recorder, so the whole list is asked before the first miss is
+/// reported and one retry admits a whole row set instead of one row.
+pub fn SigsView.slots<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, slots: [Option<blood_core.DefId>]) from {} fails { blood_core.ReadFault } {
+    v.env.slot.clear()
+    let waiting: Option<blood_core.ReadFault> = .None
+    for target in slots {
+        let i = match target {
+            .Some(id) => try { SigsView.row(mut v, mut ctx, id)? } catch {
+                fault => {
+                    record_need(mut ctx, mut waiting, fault)?
+                    std.u32.MAX
+                }
+            }
+            .None => std.u32.MAX
+        }
+        v.env.slot.push(i)
+    }
+    if waiting is .Some(fault) { fail fault }
+}
+
+pub fn SigsView.finish(move v: SigsView) -> blood.Sigs {
+    if v.materialized >= v.edges.len() { return move v.env }
+    for i in v.materialized..v.edges.len() {
+        for target in v.edges[i] {
+            let hop: Option<u32> = match target {
+                .Some(lin) => v.at.get_cloned(as_id(lin))
+                .None => .None
+            }
+            v.env.edges[i].push(hop)
+        }
+    }
+    move v.env
+}
+
+/// Resolve a missing required edge target, propagating fatal faults and batching recoverable ones.
+@cold
+priv fn sigs_view_resolve_miss<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, id: blood_core.DefId, mut waiting: Option<blood_core.ReadFault>) -> Option<u32> fails { blood_core.ReadFault } {
+    try {
+        let .Some(i) = sigs_view_try_load_row(mut v, mut ctx, id)? else { fail blood_core.ReadFault.Inconsistent }
+        .Some(i)
+    } catch {
+        fault => {
+            record_need(mut ctx, mut waiting, fault)?
+            .None
+        }
+    }
+}
+
+/// Walk edges from `(start_i, start_j)` through dynamic queue growth, recording demands without
+/// allocating materialized edge vectors.
+priv fn sigs_view_discover_from<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, start_i: u64, start_j: u64, mut waiting: Option<blood_core.ReadFault>) fails { blood_core.ReadFault } {
+    let i = start_i
+    let j = start_j
+    while i < v.edges.len() {
+        let n = v.edges[i].len()
+        while j < n {
+            if v.edges[i][j] is .Some(lin) {
+                let id = as_id(lin)
+                if !v.at.contains(id) {
+                    let _ = sigs_view_resolve_miss(mut v, mut ctx, id, mut waiting)?
+                }
+            }
+            j += 1
+        }
+        i += 1
+        j = 0
+    }
+}
+
+/// Finish demand batching after a recoverable miss in `complete`, then fail without publishing.
+@cold
+priv fn sigs_view_drain_demands<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, start_i: u64, start_j: u64, first: Option<blood_core.ReadFault>) -> u32 fails { blood_core.ReadFault } {
+    let waiting = first
+    sigs_view_discover_from(mut v, mut ctx, start_i, start_j, mut waiting)?
+    if waiting is .Some(fault) { fail fault }
+    fail blood_core.ReadFault.Inconsistent
+}
+
+/// Include the signature-only hops of the selected rows without materializing resolved edge
+/// vectors. Callers that only inspect `v.at` and never call `finish` avoid allocating edge rows.
+priv fn sigs_view_discover<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R) fails { blood_core.ReadFault } {
+    let waiting: Option<blood_core.ReadFault> = .None
+    sigs_view_discover_from(mut v, mut ctx, v.materialized, 0, mut waiting)?
+    if waiting is .Some(fault) { fail fault }
+}
+
+/// Include the signature-only hops of the selected rows, once each, and materialize resolved row
+/// indices once the full closure succeeds. A cycle cannot grow the table past its distinct
+/// definition ids. Every row the pass misses has already recorded its own demand, so a whole
+/// frontier level costs one retry instead of one per row.
+pub fn SigsView.complete<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R,
+) fails { blood_core.ReadFault } {
+    let start = v.materialized
+    if start >= v.edges.len() { return }
+    let i = start
+    let resolved: Vec<Vec<Option<u32>>> = Vec.with_capacity(v.edges.len() - start)
+    while i < v.edges.len() {
+        let n = v.edges[i].len()
+        let row_edges: Vec<Option<u32>> = Vec.with_capacity(n)
+        for j in 0..n {
+            if v.edges[i][j] is .Some(lin) {
+                let id = as_id(lin)
+                let row = match v.at.get_cloned(id) {
+                    .Some(hit) => hit
+                    .None => {
+                        let waiting: Option<blood_core.ReadFault> = .None
+                        match sigs_view_resolve_miss(mut v, mut ctx, id, mut waiting)? {
+                            .Some(hit) => hit
+                            .None => sigs_view_drain_demands(mut v, mut ctx, i, j + 1, waiting)?
+                        }
+                    }
+                }
+                row_edges.push(.Some(row))
+            } else {
+                row_edges.push(.None)
+            }
+        }
+        resolved.push(move row_edges)
+        i += 1
+    }
+    if start == 0 {
+        v.env.edges = move resolved
+    } else {
+        let k = resolved.len()
+        while k > 0 {
+            k -= 1
+            v.env.edges[start + k] = resolved.pop() ?? []
+        }
+    }
+    v.materialized = v.edges.len()
+}

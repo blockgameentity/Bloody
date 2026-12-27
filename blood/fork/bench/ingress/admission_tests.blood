@@ -1,0 +1,275 @@
+namespace ingress
+
+fn offered(g: Ingress, key: u64) -> bool needs { std.sys.Clock } {
+    try { g.try_submit(key)?; true } catch { Overloaded {} => false }
+}
+
+@derive(Copy)
+struct HandlerFailed {}
+
+test "the oldest stalled request sheds before any worker starts and a failed handler frees the gate" {
+    provide { std.sys.Clock.Test } {
+        let g = Ingress.new(3, 1, 100)
+        assert offered(g, 10)
+        std.sys.Clock.Test.advance(std.time.nanos(75))
+        assert offered(g, 11)
+        std.sys.Clock.Test.advance(std.time.nanos(25))
+        assert !offered(g, 12)
+        assert g.snapshot().oldest_ns == 100
+        assert g.snapshot().aged == 1
+        assert g.snapshot().completed == 0
+        let seen: u64 = 0
+        let failed = try {
+            g.run_one(|key: u64| { seen = key; fail HandlerFailed {} })
+            false
+        } catch { HandlerFailed {} => true }
+        assert failed
+        assert seen == 10
+        assert g.snapshot().running == 0
+        assert g.snapshot().queued == 1
+        assert g.snapshot().completed == 1
+        assert g.snapshot().max_wait_ns == 100
+        assert g.snapshot().oldest_ns == 25
+        assert offered(g, 12)
+        assert offered(g, 13)
+        assert !offered(g, 14)
+        assert g.snapshot().full == 1
+        for i in 11..14 {
+            assert g.run_one(|key: u64| { seen = key })
+            assert seen == i
+        }
+        assert g.snapshot().completed == 4
+        assert g.snapshot().oldest_ns == 0
+        g.close()
+    }
+}
+
+fn ingress_wait_for_cancel(g: Ingress, entered: std.sync.WaitFlag, tok: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    provide { std.tasks.SimClock } {
+        try {
+            let _ = g.run_one(|key: u64| {
+                if key == 1 { entered.notify_all() }
+                let _ = tok.wait_timeout(10_000_000_000)
+                if tok.is_cancelled() { fail std.tasks.Cancelled {} }
+            })
+            false
+        } catch { std.tasks.Cancelled {} => true }
+    }
+}
+
+test "a live handler holds both capacity and its runner until scope cancellation unwinds it" {
+    provide { std.tasks.PoolTasks, std.tasks.SimClock } {
+        let g = Ingress.new(2, 1, std.u64.MAX)
+        let entered = std.sync.WaitFlag.new()
+        assert offered(g, 1)
+        assert offered(g, 2)
+        scope {
+            let tok = std.tasks.scope_token()
+            let worker = fork { ingress_wait_for_cancel(g, entered, tok) }
+            assert entered.wait_timeout(5_000_000_000)
+            assert !offered(g, 3)
+            assert !g.run_one(|_key: u64| { () })
+            assert g.snapshot().running == 1
+            assert g.snapshot().queued == 1
+            tok.cancel()
+            assert worker.join_ok()
+        }
+        entered.close()
+        assert g.snapshot().running == 0
+        assert g.snapshot().completed == 1
+        assert offered(g, 3)
+        assert !offered(g, 4)
+        for want in 2..4 {
+            let seen: u64 = 0
+            assert g.run_one(|key: u64| { seen = key })
+            assert seen == want
+        }
+        assert g.snapshot().completed == 3
+        g.close()
+    }
+}
+
+fn ingress_joined(key: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let child = fork { key + 1 }
+        child.join_ok()
+    }
+}
+
+fn ingress_nested(g: Ingress) -> u64 {
+    provide { std.tasks.SimClock } {
+        let got: u64 = 0
+        let _ = g.run_one(|key: u64| {
+            provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+                if !offered(g, 99) { got = ingress_joined(key) }
+            }
+        })
+        got
+    }
+}
+
+test "overload refuses a new root while the accepted worker joins its child" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = Ingress.new(1, 1, 20)
+        assert offered(g, 41)
+        let got = scope {
+            let t = fork { ingress_nested(g) }
+            t.join_ok()
+        }
+        assert got == 42
+        assert g.snapshot().full == 1
+        assert g.snapshot().completed == 1
+        assert offered(g, 0)
+        assert g.run_one(|_key: u64| { () })
+        g.close()
+    }
+}
+
+/// Returns the first unprocessed index so that another slice can resume without losing work.
+fn StopSlot.run_range(s: StopSlot, gen: SliceGeneration, start: u64, end: u64, chunk: u64,
+    body: |u64, u64| -> ()) -> u64 requires chunk > 0 && start <= end {
+    let at = start
+    while at < end && !s.stopped(gen) {
+        let next = at + std.num.min(chunk, end - at)
+        body(at, next)
+        at = next
+    }
+    at
+}
+
+fn run_sum(slot: StopSlot, gen: SliceGeneration, start: u64, sum: std.sync.Atomic<u64>) -> u64 {
+    slot.run_range(gen, start, 32, 4, |a: u64, b: u64| {
+        for i in a..b { let _ = sum.fetch_add(i, .AcqRel) }
+    })
+}
+
+/// Seed before entering the scope (fiber_seed resets virtual now_ns to 0, and fiber_spawn
+/// recycles the lowest free slot), then park worker and owner on the same wake instant
+/// while the reaper joins the worker so only the stopper (fiber 0) and worker contend.
+fn stop_round(seed: u64) -> (u64, u64) {
+    let slot = StopSlot.new()
+    let old = slot.begin()
+    let current = slot.begin()
+    let sum = std.sync.Atomic.new<u64>(0)
+    std.tasks.fiber_seed(seed)
+    let (next, accepted) = provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let worker = fork {
+                std.tasks.fiber_sleep(1)
+                run_sum(slot, current, 0, sum)
+            }
+            std.tasks.fiber_sleep(1)
+            for _ in 0..(1 + seed % 4) { std.tasks.fiber_yield() }
+            let stopped = !slot.request(old) && slot.request(current)
+            (worker.join_ok(), stopped)
+        }
+    }
+    let resume = slot.begin()
+    let stale = slot.request(current)
+    let end = run_sum(slot, resume, next, sum)
+    slot.close()
+    let total = std.sync.Atomic.into_inner(move sum)
+    (next, if accepted && !stale && end == 32 { total } else { 0 })
+}
+
+test "a late stop cannot interrupt the next slice" {
+    let slot = StopSlot.new()
+    let a = slot.begin()
+    assert slot.request(a)
+    assert slot.stopped(a)
+    let b = slot.begin()
+    assert !slot.request(a)
+    assert !slot.stopped(b)
+    assert slot.stopped(a)
+    let cut = slot.run_range(b, 2, 20, 3, |lo: u64, _hi: u64| {
+        if lo == 5 { let _ = slot.request(b) }
+    })
+    assert cut == 8
+    slot.close()
+}
+
+test "a seeded racing stop resumes each item exactly once" (seed: u64) {
+    let (cut, total) = stop_round(seed)
+    assert cut <= 32 && cut % 4 == 0
+    assert total == 496
+}
+
+test "the same seed replays a competing worker and stopper at the same chunk boundary" (seed: u64) {
+    let (cut, total) = stop_round(seed)
+    let (again, replayed) = stop_round(seed)
+    assert cut == again
+    assert total == 496 && replayed == total
+}
+
+test "the VM schedules a stop between completed chunks during the seed sweep" {
+    let interrupted = false
+    for seed in 0..16 {
+        let (cut, total) = stop_round(seed)
+        assert total == 496
+        if cut > 0 && cut < 32 { interrupted = true }
+    }
+    assert interrupted
+}
+
+test "a worker still blocked behind its budget ages before the first completion" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let g = Ingress.new(3, 1, 10)
+        assert offered(g, 1)
+        assert offered(g, 2)
+        let delay = 10 + seed % 100
+        let blocked = false
+        assert g.run_one(|_first: u64| {
+            std.tasks.fiber_sleep(delay)
+            blocked = !offered(g, 3)
+        })
+        assert blocked
+        assert g.snapshot().oldest_ns == delay
+        assert g.run_one(|_second: u64| { () })
+        assert g.snapshot().max_wait_ns == delay
+        assert g.snapshot().aged == 1
+        g.close()
+    }
+}
+
+/// Suspend the producer between its time sample and publication. Contenders must either see
+/// backpressure or sample their own clock after that transaction releases the inbox.
+layer DelayedIngressClock: std.sys.Clock {
+    fn now() -> u64 {
+        let at = std.tasks.fiber_now()
+        std.tasks.fiber_sleep(100)
+        at
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { std.tasks.fiber_sleep(d.ns.to_u64()) } }
+}
+
+fn delayed_offer(g: Ingress) -> bool {
+    provide { DelayedIngressClock } { offered(g, 1) }
+}
+
+test "a delayed producer serializes clock reads with enqueue, snapshot and dequeue" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let g = Ingress.new(3, 1, 50)
+        let delay = 1 + seed % 48
+        for pass in 0..2 {
+            scope {
+                let first = fork { delayed_offer(g) }
+                std.tasks.fiber_sleep(delay)
+                assert !offered(g, 2)
+                if pass == 0 { assert g.snapshot().oldest_ns == 100 }
+                let key: u64 = 0
+                assert g.run_one(|id: u64| { key = id })
+                assert key == 1
+                assert first.join_ok()
+            }
+            assert g.snapshot().max_wait_ns == 100
+            assert g.snapshot().completed == 1
+            g.reset_stats()
+        }
+        g.close()
+    }
+}

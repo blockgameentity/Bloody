@@ -1,0 +1,1412 @@
+/// Filesystem scanning, exclusion, parallel worker, progress, and Darwin bulk tests for `bdu`.
+namespace bdu
+
+test "real fs scan counts nested tree, separates files vs symlinks, non-repeating header, deduplicates hardlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("real")?
+        let ext: str = fresh_dir("external")?
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove_tree(ext) }
+
+        std.sys.Fs.make_dir_all("$root/sub1")?
+        std.sys.Fs.make_dir_all("$root/sub2")?
+        std.sys.Fs.make_dir_all("$root/ignored")?
+        write_n("$root/sub1/big.bin", 5000u64)?
+        write_n("$root/sub1/note.txt", 100u64)?
+        write_n("$root/ignored/skip.bin", 9000u64)?
+        write_n("$ext/huge.bin", 50000u64)?
+        run_ln(["-s", ext.clone(), "$root/sym_ext"])?
+        run_ln(["-s", "/tmp/does-not-exist-bdu-999", "$root/dangling"])?
+        make_hardlink("$root/sub1/big.bin", "$root/sub2/big_hardlink.bin")?
+
+        let opts: ScanOpts = ScanOpts.default()
+        opts.excludes.push(walk.Glob.parse("ignored"))
+        let (tree, sc) = scan_at(root, opts.clone_opts())
+        sc.scan_all(mut tree)
+
+        assert tree.excluded_count == 1u64
+        assert tree.file_count == 3u64 && tree.symlink_count == 2u64
+        assert tree.nodes[0].asize < 25000u64
+
+        // one header line, files=3 symlinks=2, JSON symlink_count exact
+        let ro: ReportOpts = ReportOpts.default()
+        ro.top = .Some(5u64); ro.by_ext = true; ro.apparent = true; ro.scan_ms = 0u64
+        let jbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_json(tree, ro, mut jbuf)
+        let jtxt: str = bytes_str(jbuf)?
+        let pos: u64 = 0u64
+        std.json.skip_value(jbuf.view_of(), mut pos)?
+        assert jtxt.contains("\"total_bytes\":${tree.nodes[0].asize}")
+        assert jtxt.contains("\"file_count\":3,\"symlink_count\":2")
+        assert jtxt.contains("\"by_ext\":[") && jtxt.contains("\".bin\"")
+
+        let h_app: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human(tree, ro, mut h_app)
+        let h_app_txt: str = bytes_str(h_app)?
+        assert h_app_txt.contains("(apparent; disk=") && !h_app_txt.contains("(apparent ")
+        assert h_app_txt.contains("files=3 symlinks=2 dirs=")
+
+        let ro_disk: ReportOpts = ro
+        ro_disk.apparent = false
+        let h_disk: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human(tree, ro_disk, mut h_disk)
+        let h_disk_txt: str = bytes_str(h_disk)?
+        assert h_disk_txt.contains("(disk; apparent=")
+
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, move opts, ro))
+        rep.scan_ms = 0u64
+        let h_sum: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_human_summary(rep, ro, mut h_sum)
+        assert bytes_str(h_sum)? == h_app_txt
+
+        ro.min_bytes = 5000u64; ro.nul_delim = true
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_paths(tree, ro, mut pbuf)
+        assert pbuf.len() > 0u64 && pbuf.byte(pbuf.len() - 1u64) == 0u8
+
+        let nbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        export_ncdu_mem(tree, 1700000000i64, mut nbuf)
+        let imp: Tree = import_ncdu(nbuf.view_of())?
+        assert imp.root_path == tree.root_path
+        assert imp.nodes[0].asize == tree.nodes[0].asize && imp.nodes[0].dsize == tree.nodes[0].dsize
+        assert imp.file_count == tree.file_count && imp.symlink_count == tree.symlink_count && imp.dir_count == tree.dir_count
+    }
+}
+
+test "deterministic SlowProgress stderr emission with no sleep and O(top_limit) file_names compaction" {
+    let prog = SlowProgress.new(2u64, 1_000_000_000u64, 2_000_000_000u64, true)
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    path_b.push_str("/Users/demo/Library/Messages")
+    let path_newer: std.bytes.Bytes = std.bytes.Bytes.new()
+    path_newer.push_str("/Users/demo/fast")
+    {
+        SlowProgress.set_active(prog, 0u64, path_b.view_of(), 1_050_000_000u64)
+        SlowProgress.set_active(prog, 1u64, path_newer.view_of(), 2_900_000_000u64)
+    }
+    SlowProgress.add_dir(prog, 4210u64, 0u64)
+
+    let log0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let took0: bool = SlowProgress.maybe_take_line(prog, 2_999_999_999u64, mut log0)
+    let log1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let took1: bool = SlowProgress.maybe_take_line(prog, 3_100_000_000u64, mut log1)
+    let log2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let took_early: bool = SlowProgress.maybe_take_line(prog, 4_500_000_000u64, mut log2)
+    let took2: bool = SlowProgress.maybe_take_line(prog, 5_200_000_000u64, mut log2)
+    SlowProgress.close(move prog)
+
+    assert !took0 && log0.len() == 0u64
+    assert took1 && bytes_str(log1)? == "bdu: still scanning /Users/demo/Library/Messages (2s, 4210 files)...\n"
+    assert !took_early && took2 && bytes_str(log2)?.contains("(4s, 4210 files)...")
+
+    // 400 increasing-size evictions into top_limit=4 keeps file_names slab compacted <= 1024 B!
+    let top: Vec<SumTopFile> = []
+    let slab: NameSlab = NameSlab.new()
+    let rels: TopRelPaths = TopRelPaths.new()
+    for i in 1..401u64 {
+        let nm: std.bytes.Bytes = std.bytes.Bytes.new()
+        nm.push_str("very_long_evicted_filename_padding_segment_number_$i.bin")
+        consider_worker_top_file(mut top, mut slab, mut rels, 4u64, true, 0u32, i.to_u32(), 1u32, EntryKind.File, i * 100u64, i * 100u64, b"", nm.view_of())
+    }
+    assert top.len() == 4u64 && rels.spans.len() == 4u64
+    assert slab.bytes.len() <= 1024u64
+    assert top[0].asize == 40000u64
+    assert slab.get(top[0].name_off, top[0].name_len).contains("_400.bin")
+}
+
+test "audit: --exclude-caches leaves the cache directory and its tag out of totals and listing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("multichunk-cache")?
+        defer { let _ = try std.os.remove_all(root) }
+        let cache: str = "$root/cache_dir"
+        std.sys.Fs.make_dir_all(cache)?
+        for i in 0..900u64 {
+            write_n("$cache/cache_entry_with_long_filename_to_exceed_32k_chunk_$i.dat", 100u64)?
+        }
+        let tag_txt: str = "$CACHEDIR_SIG\n"
+        let tag_bytes: Vec<u8> = []
+        for i in 0..tag_txt.len { tag_bytes.push(tag_txt.byte(i)) }
+        std.sys.Fs.write("$cache/CACHEDIR.TAG", tag_bytes)?
+        write_n("$root/kept.bin", 77u64)?
+
+        let o1: ScanOpts = ScanOpts.default(); o1.exclude_caches = true
+        let (t, sc) = scan_at(root, o1.clone_opts())
+        sc.scan_all(mut t)
+        // The directory carrying the tag is one excluded row; nothing inside it — the tag
+        // included — is ever counted or listed, while its sibling still is.
+        assert t.excluded_count == 1u64 && t.file_count == 1u64 && t.dir_count == 1u64
+        assert t.nodes[0].asize == 77u64
+        let (t2, sc2) = scan_at(root, ScanOpts.default())
+        sc2.scan_all(mut t2)
+        assert t2.excluded_count == 0u64 && t2.file_count == 902u64 && t2.nodes[0].asize == 90121u64
+
+        let cache_tag: Vec<u8> = []
+        for i in 0..CACHEDIR_SIG.len { cache_tag.push(CACHEDIR_SIG.byte(i)) }
+        let ro: ReportOpts = ReportOpts.default(); ro.apparent = true
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, move o1, ro))
+        assert rep.excluded_count == 1u64 && rep.file_count == 1u64 && rep.root_asize == 77u64
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pro: ReportOpts = ReportOpts.default(); pro.paths_only = true; pro.top = Option.Some(100u64)
+        render_paths_summary(rep, pro, mut pbuf)
+        let paths: str = bytes_str(pbuf)?
+        assert !paths.contains("cache_dir") && !paths.contains("CACHEDIR.TAG") && paths.contains("kept.bin")
+    }
+}
+
+test "empty directory and deep iterative directory (depth 80) scan cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let empty: str = fresh_dir("empty")?
+        let deep: str = fresh_dir("deep")?
+        defer { let _ = try std.sys.Fs.remove_tree(empty); let _ = try std.sys.Fs.remove_tree(deep) }
+
+        let (et, esc) = scan_at(empty, ScanOpts.default())
+        esc.scan_all(mut et)
+        assert et.file_count == 0u64 && et.dir_count == 1u64 && et.error_count == 0u64
+
+        let cur: str = deep.clone()
+        for _i in 0..80u64 { cur = "$cur/d" }
+        std.sys.Fs.make_dir_all(cur)?
+        write_n("$cur/leaf.dat", 123u64)?
+        let (dt, dsc) = scan_at(deep, ScanOpts.default())
+        dsc.scan_all(mut dt)
+        assert dt.file_count == 1u64 && dt.dir_count == 81u64 && dt.error_count == 0u64
+    }
+}
+
+test "one-file-system (-x) excludes entries with st_dev != root_dev and maps Darwin flags" {
+    assert !is_other_fs(false, 2u64, 1u64) && !is_other_fs(true, 1u64, 1u64) && is_other_fs(true, 2u64, 1u64)
+    assert darwin_stat_extra_flags(0u32) == 0u16
+    assert darwin_stat_extra_flags(DARWIN_SF_DATALESS) == FLAG_DATALESS
+    assert darwin_stat_extra_flags(DARWIN_UF_COMPRESSED) == FLAG_COMPRESSED
+    assert darwin_stat_extra_flags(DARWIN_SF_DATALESS | DARWIN_UF_COMPRESSED) == (FLAG_DATALESS | FLAG_COMPRESSED)
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("onefs")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/sub")?
+        write_n("$root/a.bin", 1024u64)?
+        write_n("$root/sub/b.bin", 2048u64)?
+
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let real_dev: u64 = std.sys.stat_dev(dir.fstatat(".", STAT_FLAGS)?)
+        let other_root: u64 = real_dev ^ 1u64
+        let opts: ScanOpts = ScanOpts.default(); opts.one_file_system = true
+        let ws: WorkerScratch = WorkerScratch.new()
+        let sink: TreeSink = TreeSink.new(opts.clone_opts())
+        let rjob: walk.DirJob = walk.DirJob.root(root, other_root, 0u64, false)
+        let _ = walk_dir_into<TreeSink>(opts, dir, mut rjob, other_root, zero_own(other_root), mut ws, mut sink)
+        sink.end_dir(rjob, 0u32, 0u32)
+        assert sink.entries.len() == 2u64
+        for i in 0..sink.entries.len() {
+            let u: RawEntry = unpack_entry(sink.entries[i], sink.extras.view_of())
+            assert u.exclude is ExcludeKind.OtherFs
+            assert u.dsize == 0u64 && u.asize == 0u64
+        }
+
+        let (ft, fsc) = scan_at("$root/a.bin", ScanOpts.default())
+        fsc.scan_all(mut ft)
+        assert ft.file_count == 1u64 && ft.symlink_count == 0u64 && ft.dir_count == 0u64 && ft.nodes[0].asize == 1024u64
+        run_ln(["-s", "$root/sub", "$root/root_sym"])?
+        let (st_tree, ssc) = scan_at("$root/root_sym", ScanOpts.default())
+        ssc.scan_all(mut st_tree)
+        assert (st_tree.kind_of(ROOT_ID) is EntryKind.Symlink) && st_tree.file_count == 0u64 && st_tree.symlink_count == 1u64 && st_tree.dir_count == 0u64
+    }
+}
+
+test "CLI -j / --threads and parallel multi-worker DirFd scan parity (hardlinks, CACHEDIR.TAG, permission-denied subdir)" {
+    assert parse_args(["-j", "4", "sub"])?.scan.threads == 4u64
+    assert parse_args(["--threads", "1"])?.scan.threads == 1u64
+    assert parse_args(["-j", "0"])?.scan.threads == 0u64
+    provide { std.os.Libc } {
+        assert walk.compute_fd_plan(1u64).workers == 1u64
+        assert walk.compute_fd_plan(64u64).workers <= walk.MAX_WORKERS
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("par-parity")?
+        let denied: str = "$root/denied"
+        defer {
+            let _ = try run_cmd_ok("chmod", ["755", denied.clone()])
+            let _ = try std.os.remove_all(root)
+        }
+        std.sys.Fs.make_dir_all("$root/a/deep")?; std.sys.Fs.make_dir_all("$root/b")?
+        std.sys.Fs.make_dir_all("$root/cached")?; std.sys.Fs.make_dir_all(denied)?
+
+        write_n("$root/a/deep/data.bin", 6000u64)?; write_n("$root/b/small.txt", 250u64)?
+        make_hardlink("$root/a/deep/data.bin", "$root/b/data_hl.bin")?
+        run_ln(["-s", "/nonexistent-par-sym-target", "$root/b/dangling"])?
+
+        let tag_txt: str = "$CACHEDIR_SIG\n"
+        let tag_bytes: Vec<u8> = []
+        for i in 0..tag_txt.len { tag_bytes.push(tag_txt.byte(i)) }
+        std.sys.Fs.write("$root/cached/CACHEDIR.TAG", tag_bytes)?
+        write_n("$root/cached/ignored_blob.bin", 16384u64)?
+
+        write_n("$denied/secret.bin", 4096u64)?
+        run_cmd_ok("chmod", ["000", denied.clone()])?
+
+        let o1: ScanOpts = ScanOpts { one_file_system: false, exclude_caches: true, exclude_kernfs: false, threads: 1u64, excludes: [] }
+        let (t1, sc1) = scan_at(root, move o1); sc1.scan_all(mut t1)
+
+        let o8: ScanOpts = ScanOpts { one_file_system: false, exclude_caches: true, exclude_kernfs: false, threads: 8u64, excludes: [] }
+        let (t8, sc8) = scan_at(root, move o8); sc8.scan_all(mut t8)
+
+        assert t1.nodes[0].dsize == t8.nodes[0].dsize && t1.nodes[0].asize == t8.nodes[0].asize
+        // The cache directory is the one excluded row, and its tag is never seen at all.
+        assert t1.file_count == 3u64 && t1.symlink_count == 1u64 && t1.dir_count == 5u64
+        assert t1.file_count == t8.file_count && t1.symlink_count == t8.symlink_count && t1.dir_count == t8.dir_count
+        assert t1.error_count == 1u64 && t8.error_count == 1u64
+        assert t1.excluded_count == 1u64 && t8.excluded_count == 1u64
+        assert t8.nodes[0].asize == 6277u64
+    }
+}
+
+test "non-UTF-8 filenames and directories scan, report, and delete_node_safe cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("non-utf8")?
+        defer { let _ = try std.os.remove_all(root) }
+        {
+            let rdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move rdir)
+            let bad_dir: std.bytes.Bytes = std.bytes.Bytes.new()
+            bad_dir.push_str("dir_"); bad_dir.push_byte(0xFFu8); bad_dir.push_byte(0x80u8)
+            let mk_ok: bool = try { rdir.mkdir_at_bytes(bad_dir.view_of(), 493u32)?; true }
+                catch { std.os.Errno { code } => if (std.os.target_os() == 1u8 && code == 92) || (std.os.target_os() == 2u8 && code == std.os.EINVAL) { false } else { fail std.os.Errno { code } } }
+            if !mk_ok { return }
+            let sdir: std.os.DirFd = rdir.open_dir_at_nofollow_bytes(bad_dir.view_of())?
+            defer std.os.DirFd.close_quiet(move sdir)
+
+            let bad_file: std.bytes.Bytes = std.bytes.Bytes.new()
+            bad_file.push_str("file_"); bad_file.push_byte(0xFEu8); bad_file.push_str(".bin")
+            let ffd: std.os.Fd = sdir.open_at_bytes(bad_file.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)?
+            defer std.os.close_quiet(move ffd)
+            let payload: Vec<u8> = Vec.filled<u8>(3333u64, 90u8)
+            std.os.write_all(ffd, payload.view_of())?
+        }
+
+        let (t, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut t)
+        assert t.error_count == 0u64 && t.file_count == 1u64 && t.dir_count == 2u64 && t.nodes[0].asize == 3333u64
+
+        let ro: ReportOpts = ReportOpts.default(); ro.apparent = true; ro.by_ext = true
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ro))
+        assert rep.error_count == 0u64 && rep.file_count == 1u64 && rep.dir_count == 2u64
+        assert rep.root_asize == 3333u64 && rep.root_dsize == t.nodes[0].dsize
+
+        let j_tree: std.bytes.Bytes = std.bytes.Bytes.new()
+        let j_sum: std.bytes.Bytes = std.bytes.Bytes.new()
+        render_json(t, ro, mut j_tree); render_json_summary(rep, ro, mut j_sum)
+        assert bytes_str(j_tree)? == bytes_str(j_sum)?
+
+        assert delete_ok(t, t.children[0])
+        let (t2, sc2) = scan_at(root, ScanOpts.default()); sc2.scan_all(mut t2)
+        assert t2.file_count == 0u64 && t2.dir_count == 1u64
+    }
+}
+
+test "250-deep > PATH_MAX (5500+ byte path) scans and deletes cleanly via descriptor-relative DirFd" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("pathmax-250")?
+        defer { let _ = try std.os.remove_all(root) }
+        let seg: str = "segment_twenty_two_chr"
+        let seg_b: std.bytes.Bytes = std.bytes.Bytes.new(); seg_b.push_str(seg)
+        {
+            let rdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+            let leaf_dir: std.os.DirFd = loop (cur: std.os.DirFd = move rdir, depth: u64 = 0u64) {
+                if depth == 250u64 { break cur }
+                let next: std.os.DirFd = try {
+                    { cur.mkdir_at_bytes(seg_b.view_of(), 493u32)?; cur.open_dir_at_nofollow_bytes(seg_b.view_of())? }
+                } catch { std.os.Errno { code } => { std.os.DirFd.close_quiet(move cur); fail std.os.Errno { code } } }
+                std.os.DirFd.close_quiet(move cur)
+                continue(move next, depth + 1u64)
+            }
+            defer std.os.DirFd.close_quiet(move leaf_dir)
+            let lf_name: std.bytes.Bytes = std.bytes.Bytes.new(); lf_name.push_str("deep_leaf.bin")
+            let ffd: std.os.Fd = leaf_dir.open_at_bytes(lf_name.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420u32)?
+            defer std.os.close_quiet(move ffd)
+            let data: Vec<u8> = Vec.filled<u8>(7777u64, 66u8)
+            std.os.write_all(ffd, data.view_of())?
+        }
+
+        let full_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+        full_raw.push_str(root)
+        for _d in 0..250u64 { full_raw.push_byte('/'); full_raw.push_str(seg) }
+        assert full_raw.len() > 5500u64
+        let chk_fd: std.os.DirFd = std.os.DirFd.open_path_bytes(full_raw.view_of(), false)?
+        std.os.DirFd.close_quiet(move chk_fd)
+
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ReportOpts.default()))
+        assert rep.error_count == 0u64 && rep.file_count == 1u64 && rep.dir_count == 251u64 && rep.root_asize == 7777u64
+
+        let (t, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut t)
+        assert t.error_count == 0u64 && t.file_count == 1u64 && t.dir_count == 251u64 && t.nodes[0].asize == 7777u64
+
+        assert delete_ok(t, t.children[0])
+    }
+}
+
+test "trailing-slash root symlink traverses target while non-slash root stats symlink itself" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let target: str = fresh_dir("sym-target")?
+        let link_holder: str = fresh_dir("sym-holder")?
+        defer { let _ = try std.os.remove_all(target); let _ = try std.os.remove_all(link_holder) }
+
+        std.sys.Fs.make_dir_all("$target/inner")?
+        write_n("$target/inner/payload.bin", 6144u64)?
+        let sym_path: str = "$link_holder/sym_dir"
+        run_ln(["-s", target.clone(), sym_path.clone()])?
+
+        // Without trailing slash: stats symlink itself (0 dirs, 0 regular files, 1 symlink).
+        let (t_no, sc_no) = scan_at(sym_path, ScanOpts.default())
+        sc_no.scan_all(mut t_no)
+        assert (t_no.kind_of(ROOT_ID) is EntryKind.Symlink) && t_no.dir_count == 0u64 && t_no.file_count == 0u64 && t_no.symlink_count == 1u64
+        let rep_no: SummaryReport = unwrap_sum(scan_summary_str(sym_path, ScanOpts.default(), ReportOpts.default()))
+        assert rep_no.dir_count == 0u64 && rep_no.file_count == 0u64 && rep_no.symlink_count == 1u64
+
+        // With trailing slash (`sym_dir/`): traverses target directory matching POSIX `du sym_dir/`.
+        let (t_sl, sc_sl) = scan_at("$sym_path/", ScanOpts.default())
+        sc_sl.scan_all(mut t_sl)
+        assert (t_sl.kind_of(ROOT_ID) is EntryKind.Dir) && t_sl.dir_count == 2u64 && t_sl.file_count == 1u64 && t_sl.symlink_count == 0u64
+        assert t_sl.nodes[0].asize == 6144u64
+
+        let rep_sl: SummaryReport = unwrap_sum(scan_summary_str("$sym_path/", ScanOpts.default(), ReportOpts.default()))
+        assert rep_sl.dir_count == 2u64 && rep_sl.file_count == 1u64 && rep_sl.symlink_count == 0u64 && rep_sl.root_asize == 6144u64
+    }
+}
+
+test "DT_UNKNOWN (dtype == 0) evaluates -E exclusion globs after statx/fstatat in both Tree and Summary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("dt-unknown")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/skip_dir")?; std.sys.Fs.make_dir_all("$root/keep_dir")?
+        write_n("$root/skip_dir/huge.bin", 20000u64)?
+        write_n("$root/keep_dir/drop.skip", 10000u64)?
+        write_n("$root/keep_dir/keep.dat", 1234u64)?
+
+        let opts1: ScanOpts = ScanOpts.default()
+        opts1.force_dt_unknown = true
+        opts1.excludes.push(walk.Glob.parse("skip_dir/")); opts1.excludes.push(walk.Glob.parse("*.skip"))
+
+        let (t, sc) = scan_at(root, opts1.clone_opts()); sc.scan_all(mut t)
+        assert t.excluded_count == 2u64 && t.file_count == 1u64 && t.dir_count == 2u64 && t.nodes[0].asize == 1234u64
+
+        let rep: SummaryReport = unwrap_sum(scan_summary_str(root, move opts1, ReportOpts.default()))
+        assert rep.excluded_count == 2u64 && rep.file_count == 1u64 && rep.dir_count == 2u64 && rep.root_asize == 1234u64
+    }
+}
+
+test "EACCES subdirectory records stderr diagnostic and returns exit code 1; kernfs magic matches" {
+    assert std.os.is_linux_kernfs_magic(0x9fa0u64) && std.os.is_linux_kernfs_magic(0x62656572u64)
+    assert !std.os.is_linux_kernfs_magic(0xef53u64) && !std.os.is_linux_kernfs_magic(0x01021994u64)
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.SystemProcess,
+        std.sys.Clock.Live, terminal.HostSys, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.os.ExitCleanup,
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+    } {
+        let root: str = fresh_dir("eacces-exit1")?
+        let locked: str = "$root/locked"
+        defer {
+            let _ = try run_cmd_ok("chmod", ["755", locked.clone()])
+            let _ = try std.os.remove_all(root)
+        }
+        std.sys.Fs.make_dir_all(locked)?
+        write_n("$root/ok.txt", 500u64)?; write_n("$locked/hidden.txt", 4000u64)?
+        run_cmd_ok("chmod", ["000", locked.clone()])?
+
+        let code_stream: u8 = run_words(["--json", root.clone()])?
+        let code_tree: u8 = run_words(["--tree", root.clone()])?
+        let is_root_uid: bool = (try std.os.exists("$locked/hidden.txt")) is Result.Ok { value: true }
+        if !is_root_uid {
+            assert code_stream == 1u8 && code_tree == 1u8
+            let rep_e: SummaryReport = unwrap_sum(scan_summary_str(root, ScanOpts.default(), ReportOpts.default()))
+            assert rep_e.error_count == 1u64 && rep_e.diag_errors.len() == 1u64
+            assert rep_e.diag_errors[0].code == std.os.EACCES && rep_e.diag_errors[0].path == locked
+        }
+    }
+}
+
+/// Starts a scan of a UTF-8 path (the CLI and TUI start from raw argv bytes).
+priv fn scan_at(root_path: str, move opts: ScanOpts) -> (Tree, Scanner) needs { std.os.Libc, walk.DarwinBulkSys } {
+    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root_path.len); rb.push_str(root_path)
+    Scanner.start_bytes(rb.view_of(), move opts)
+}
+
+/// Removes `base/leaf` by its raw bytes, for a leaf a `str` path cannot name.
+priv fn remove_raw_leaf(base: str, leaf: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let bd: std.os.DirFd = std.os.DirFd.open_dir_nofollow(base)?
+    defer std.os.DirFd.close_quiet(move bd)
+    bd.remove_tree_at_bytes(leaf)?
+}
+
+test "P1-3: --exclude-kernfs skips /dev on Linux and macOS without skipping user dirs named dev" {
+    {
+        assert is_exact_dev_bytes("/dev") && is_exact_dev_bytes("/dev/") && is_exact_dev_bytes("///dev//")
+        assert !is_exact_dev_bytes("/dev/null") && !is_exact_dev_bytes("/tmp/dev") && !is_exact_dev_bytes("dev") && !is_exact_dev_bytes("/")
+    }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let kopts: ScanOpts = ScanOpts.default(); kopts.exclude_kernfs = true
+        if std.os.target_os() < 2u8 {
+            let krep: SummaryReport = unwrap_sum(scan_summary_str("/dev", kopts.clone_opts(), ReportOpts.default()))
+            assert krep.excluded_count == 1u64 && krep.file_count == 0u64 && krep.error_count == 0u64 && krep.root_dsize == 0u64 && krep.root_asize == 0u64
+            let (kt, ksc) = scan_at("/dev", kopts.clone_opts()); ksc.scan_all(mut kt)
+            assert kt.excluded_count == 1u64 && kt.file_count == 0u64 && kt.error_count == 0u64 && kt.nodes[0].dsize == 0u64
+        }
+
+        let root: str = fresh_dir("user-dev-dir")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/dev")?
+        write_n("$root/dev/keep.bin", 1234u64)?
+        let urep: SummaryReport = unwrap_sum(scan_summary_str(root, move kopts, ReportOpts.default()))
+        assert urep.excluded_count == 0u64 && urep.file_count == 1u64 && urep.root_asize == 1234u64
+    }
+}
+
+priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if hay.len < needle.len { return false }
+    let limit: u64 = hay.len - needle.len + 1u64
+    for i in 0..limit {
+        let ok: bool = true
+        for k in 0..needle.len {
+            if hay[i + k] != needle.byte(k) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv struct DepthStallHook {
+    priv needle: str,
+    priv stall_ns: u64,
+    priv max_stalls: u64,
+    priv entered: std.sync.Atomic<u64>,
+    priv release: std.sync.WaitFlag,
+}
+
+impl OpenHook for DepthStallHook {
+    fn before_open(h: Self, path: [u8]) {
+        if bytes_contains_str(path, h.needle) {
+            let prev: u64 = h.entered.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            if h.max_stalls == 0u64 || prev < h.max_stalls {
+                let _ = h.release.wait_timeout(h.stall_ns)
+            }
+        }
+    }
+}
+
+priv struct SiblingReleaseHook {
+    priv stuck_name: str,
+    priv healthy_name: str,
+    priv stuck_entered: std.sync.WaitFlag,
+    priv healthy_opened: std.sync.WaitFlag,
+    priv unblocked: std.sync.Atomic<u32>,
+}
+
+impl OpenHook for SiblingReleaseHook {
+    fn before_open(h: Self, path: [u8]) {
+        if bytes_contains_str(path, h.stuck_name) {
+            h.stuck_entered.notify_all()
+            if h.healthy_opened.wait_timeout(4_000_000_000u64) {
+                let _ = h.unblocked.fetch_add(1u32, std.sync.Ordering.AcqRel)
+            }
+        } else if bytes_contains_str(path, h.healthy_name) {
+            h.healthy_opened.notify_all()
+        }
+    }
+}
+
+priv struct CaptureProgressSink {
+    priv t0: u64,
+    priv lines: Vec<str>,
+    priv deltas: Vec<u64>,
+}
+
+impl ProgressSink for CaptureProgressSink {
+    fn emit_line(mut s: Self, msg: [u8], fired_ns: u64) {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len)
+        b.push_bytes(msg)
+        s.lines.push(bytes_to_str_lossy(b, 0u64, b.len()))
+        s.deltas.push(if fired_ns > s.t0 { fired_ns - s.t0 } else { 0u64 })
+    }
+}
+
+priv fn capture_progress(t0: u64) -> ProgressOut<CaptureProgressSink> {
+    ProgressOut<CaptureProgressSink>.Sink { sink: CaptureProgressSink { t0, lines: [], deltas: [] } }
+}
+
+priv fn unwrap_progress(move out: ProgressOut<CaptureProgressSink>) -> CaptureProgressSink {
+    match move out {
+        ProgressOut.Sink { sink } => sink,
+        ProgressOut.Stderr => CaptureProgressSink { t0: 0u64, lines: [], deltas: [] },
+    }
+}
+
+test "Phase 1: compute_fd_plan_reserved enforces CLI (reserve=4) and TUI (reserve=7) nofile=17 caps" {
+    let cli: walk.FdPlan = walk.compute_fd_plan_for_reserved(0u64, 16u64, 17u64, CLI_FD_RESERVE)
+    assert cli.workers == 6u64 && cli.pin_budget == 0u32 && (3u64 + cli.workers * 2u64) <= 17u64
+    let tui: walk.FdPlan = walk.compute_fd_plan_for_reserved(0u64, 16u64, 17u64, TUI_FD_RESERVE)
+    assert tui.workers == 5u64 && tui.pin_budget == 0u32 && (6u64 + tui.workers * 2u64) <= 17u64
+}
+
+test "Phase 1: cachedir_tag_stat_ok rejects Darwin SF_DATALESS and verify_cachedir_tag rejects symlink" {
+    let reg_mode: u16 = 0x81A4u16
+    assert cachedir_tag_stat_ok(reg_mode, 0u32, 0u8)
+    assert cachedir_tag_stat_ok(reg_mode, 0u32, 1u8)
+    assert cachedir_tag_stat_ok(reg_mode, 0u32, 2u8)
+    assert cachedir_tag_stat_ok(reg_mode, DARWIN_SF_DATALESS, 0u8)
+    assert !cachedir_tag_stat_ok(reg_mode, DARWIN_SF_DATALESS, 1u8)
+    assert cachedir_tag_stat_ok(reg_mode, DARWIN_SF_DATALESS, 2u8)
+    assert !cachedir_tag_stat_ok(0xA1FFu16, 0u32, 1u8)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc } {
+        let root: str = fresh_dir("cachedir-sym")?
+        defer { let _ = try std.os.remove_all(root) }
+        if std.os.target_os() < 2u8 {
+            std.sys.Fs.make_dir_all("$root/target_dir")?
+            std.sys.Fs.write("$root/real.tag", std.bytes.of_str("$CACHEDIR_SIG\n# comment\n"))?
+            run_ln(["-s", "$root/real.tag", "$root/target_dir/CACHEDIR.TAG"])?
+            let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("$root/target_dir")?
+            defer std.os.DirFd.close_quiet(move dir)
+            assert !verify_cachedir_tag(dir)
+        }
+        std.sys.Fs.make_dir_all("$root/real_cache")?
+        std.sys.Fs.write("$root/real_cache/CACHEDIR.TAG", std.bytes.of_str("$CACHEDIR_SIG\n"))?
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow("$root/real_cache")?
+        defer std.os.DirFd.close_quiet(move rdir)
+        assert verify_cachedir_tag(rdir)
+    }
+}
+
+test "Phase 1: sibling-first dispatch_children never strands healthy sibling when worker stalls in openat" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("sibling-strand")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/sub/stuck_child")?
+        std.sys.Fs.make_dir_all("$root/sub/healthy_child")?
+        write_n("$root/sub/stuck_child/a.bin", 1024u64)?
+        write_n("$root/sub/healthy_child/b.bin", 2048u64)?
+        let hook = SiblingReleaseHook {
+            stuck_name: "stuck_child",
+            healthy_name: "healthy_child",
+            stuck_entered: std.sync.WaitFlag.new(),
+            healthy_opened: std.sync.WaitFlag.new(),
+            unblocked: std.sync.Atomic.new<u32>(0u32),
+        }
+        let opts: ScanOpts = ScanOpts.default()
+        opts.threads = 2u64
+        opts.show_progress = true
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new(); rb.push_str(root)
+        let t0: u64 = std.perf.now_ns()
+        let ps = capture_progress(t0)
+        let raw_rep: Result<SummaryReport, i32> = scan_summary_with_hooks<SiblingReleaseHook, CaptureProgressSink>(rb.view_of(), move opts, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, hook, mut ps)
+        let rep: SummaryReport = unwrap_sum(move raw_rep)
+        let elapsed_ns: u64 = std.perf.now_ns() - t0
+        let SiblingReleaseHook { stuck_entered, healthy_opened, unblocked, .. } = move hook
+        std.sync.WaitFlag.close(move stuck_entered)
+        std.sync.WaitFlag.close(move healthy_opened)
+        let ok: u32 = std.sync.Atomic.into_inner<u32>(move unblocked)
+        assert ok == 1u32 && rep.file_count == 2u64 && elapsed_ns < 2_000_000_000u64
+    }
+}
+
+test "Phase 1: all 14 workers stalled at depth >= 6 emit exact deep-path 2s heartbeat on schedule" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("stall-14w")?
+        defer { let _ = try std.os.remove_all(root) }
+        for i in 0..14u64 {
+            std.sys.Fs.make_dir_all("$root/w$i/l2/l3/l4/l5/deep_stall_$i")?
+            write_n("$root/w$i/l2/l3/l4/l5/deep_stall_$i/f.bin", 64u64)?
+        }
+        let hook = DepthStallHook {
+            needle: "deep_stall_",
+            stall_ns: 2_300_000_000u64,
+            max_stalls: 0u64,
+            entered: std.sync.Atomic.new<u64>(0u64),
+            release: std.sync.WaitFlag.new(),
+        }
+        let opts: ScanOpts = ScanOpts.default()
+        opts.threads = 14u64
+        opts.show_progress = true
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new(); rb.push_str(root)
+        let t0: u64 = std.perf.now_ns()
+        let ps_out = capture_progress(t0)
+        let raw_rep: Result<SummaryReport, i32> = scan_summary_with_hooks<DepthStallHook, CaptureProgressSink>(rb.view_of(), move opts, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, hook, mut ps_out)
+        let ps = unwrap_progress(move ps_out)
+        let rep: SummaryReport = unwrap_sum(move raw_rep)
+        let DepthStallHook { entered, release, .. } = move hook
+        let got_entered: u64 = std.sync.Atomic.into_inner<u64>(move entered)
+        std.sync.WaitFlag.close(move release)
+        assert rep.file_count == 14u64 && got_entered == 14u64
+        assert ps.lines.len() >= 1u64
+        assert ps.lines[0].contains("bdu: still scanning ")
+        assert ps.lines[0].contains("/l2/l3/l4/l5/deep_stall_")
+        assert ps.lines[0].contains("(2s, ")
+        assert ps.deltas[0] >= 2_000_000_000u64 && ps.deltas[0] <= 2_250_000_000u64
+    }
+}
+
+test "Phase 1: -j 1 single-worker stall at depth >= 6 emits exact deep-path 2s heartbeat (works on 1-core)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("stall-1w")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/d1/d2/d3/d4/d5/deep_tcc_target")?
+        write_n("$root/d1/d2/d3/d4/d5/deep_tcc_target/x.bin", 128u64)?
+        let hook = DepthStallHook {
+            needle: "deep_tcc_target",
+            stall_ns: 2_300_000_000u64,
+            max_stalls: 0u64,
+            entered: std.sync.Atomic.new<u64>(0u64),
+            release: std.sync.WaitFlag.new(),
+        }
+        let opts: ScanOpts = ScanOpts.default()
+        opts.threads = 1u64
+        opts.show_progress = true
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new(); rb.push_str(root)
+        let t0: u64 = std.perf.now_ns()
+        let ps_out = capture_progress(t0)
+        let raw_rep: Result<SummaryReport, i32> = scan_summary_with_hooks<DepthStallHook, CaptureProgressSink>(rb.view_of(), move opts, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, hook, mut ps_out)
+        let ps = unwrap_progress(move ps_out)
+        let rep: SummaryReport = unwrap_sum(move raw_rep)
+        let DepthStallHook { entered, release, .. } = move hook
+        let got_entered: u64 = std.sync.Atomic.into_inner<u64>(move entered)
+        std.sync.WaitFlag.close(move release)
+        assert rep.file_count == 1u64 && got_entered == 1u64
+        assert ps.lines.len() >= 1u64
+        assert ps.lines[0].contains("bdu: still scanning $root/d1/d2/d3/d4/d5/deep_tcc_target (2s, ")
+        assert ps.deltas[0] >= 2_000_000_000u64 && ps.deltas[0] <= 2_250_000_000u64
+    }
+}
+
+test "Phase 1: probe_root_bytes stall emits root-path heartbeat in both streaming summary and tree modes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("stall-root-probe")?
+        defer { let _ = try std.os.remove_all(root) }
+        write_n("$root/one.bin", 32u64)?
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new(); rb.push_str(root)
+        let hook1 = DepthStallHook {
+            needle: "stall-root-probe",
+            stall_ns: 2_300_000_000u64,
+            max_stalls: 1u64,
+            entered: std.sync.Atomic.new<u64>(0u64),
+            release: std.sync.WaitFlag.new(),
+        }
+        let o1: ScanOpts = ScanOpts.default(); o1.threads = 1u64; o1.show_progress = true
+        let t0: u64 = std.perf.now_ns()
+        let ps1_out = capture_progress(t0)
+        let raw_rep: Result<SummaryReport, i32> = scan_summary_with_hooks<DepthStallHook, CaptureProgressSink>(rb.view_of(), move o1, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, hook1, mut ps1_out)
+        let ps1 = unwrap_progress(move ps1_out)
+        let rep: SummaryReport = unwrap_sum(move raw_rep)
+        let DepthStallHook { entered: e1, release: r1, .. } = move hook1
+        let _ = std.sync.Atomic.into_inner<u64>(move e1); std.sync.WaitFlag.close(move r1)
+        assert rep.file_count == 1u64 && ps1.lines.len() >= 1u64
+        assert ps1.lines[0].contains("bdu: still scanning $root (2s, 0 files)...")
+        assert ps1.deltas[0] >= 2_000_000_000u64 && ps1.deltas[0] <= 2_250_000_000u64
+
+        // Full-tree path (e.g. --tree / -o out.json) with 120 ms interval covers root probe too.
+        let hook2 = DepthStallHook {
+            needle: "stall-root-probe",
+            stall_ns: 220_000_000u64,
+            max_stalls: 1u64,
+            entered: std.sync.Atomic.new<u64>(0u64),
+            release: std.sync.WaitFlag.new(),
+        }
+        let o2: ScanOpts = ScanOpts.default(); o2.threads = 1u64; o2.show_progress = true
+        let ps2_out = capture_progress(std.perf.now_ns())
+        let (tr, _sc) = scan_tree_bytes_with_hooks<DepthStallHook, CaptureProgressSink>(rb.view_of(), move o2, 120_000_000u64, hook2, mut ps2_out)
+        let ps2 = unwrap_progress(move ps2_out)
+        let DepthStallHook { entered: e2, release: r2, .. } = move hook2
+        let _ = std.sync.Atomic.into_inner<u64>(move e2); std.sync.WaitFlag.close(move r2)
+        assert tr.file_count == 1u64 && ps2.lines.len() >= 1u64
+        assert ps2.lines[0].contains("bdu: still scanning $root (")
+    }
+}
+
+test "Phase 1: fast TTY scan wakes in < 2 ms with 0 progress lines (no 20 ms pause_us tail)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("fast-tty-wake")?
+        defer { let _ = try std.os.remove_all(root) }
+        for i in 0..8u64 {
+            std.sys.Fs.make_dir_all("$root/d$i")?
+            write_n("$root/d$i/f.bin", 64u64)?
+        }
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new(); rb.push_str(root)
+        let ow: ScanOpts = ScanOpts.default(); ow.show_progress = true; ow.threads = 4u64
+        let psw = capture_progress(std.perf.now_ns())
+        let warm_raw: Result<SummaryReport, i32> = scan_summary_with_hooks<NoOpenHook, CaptureProgressSink>(rb.view_of(), move ow, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, NoOpenHook {}, mut psw)
+        let _ = unwrap_sum(move warm_raw)
+        let emitted: u64 = 0u64
+        let min_ns: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for _ in 0..5u64 {
+            let o: ScanOpts = ScanOpts.default(); o.show_progress = true; o.threads = 4u64
+            let t0: u64 = std.perf.now_ns()
+            let ps_out = capture_progress(t0)
+            let raw_r: Result<SummaryReport, i32> = scan_summary_with_hooks<NoOpenHook, CaptureProgressSink>(rb.view_of(), move o, ReportOpts.default(), SLOW_SCAN_INTERVAL_NS, NoOpenHook {}, mut ps_out)
+            let ps = unwrap_progress(move ps_out)
+            let dt: u64 = std.perf.now_ns() - t0
+            let rep: SummaryReport = unwrap_sum(move raw_r)
+            assert rep.file_count == 8u64
+            emitted += ps.lines.len()
+            if dt < min_ns { min_ns = dt }
+        }
+        assert emitted == 0u64 && min_ns < 2_000_000u64
+    }
+}
+
+test "Phase 1: std.tasks.run_workers runs worker 0 on caller thread and forks 1..n concurrently under PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let caller_tid: u64 = std.perf.thread_id()
+        let entered = std.sync.Atomic.new<u64>(0u64)
+        let go = std.sync.WaitFlag.new()
+        let outs: Vec<(u64, bool, u64)> = std.tasks.run_workers<(u64, bool, u64)>(4u64, |wi: u64| -> (u64, bool, u64) {
+            let n: u64 = entered.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            if n == 4u64 { go.notify_all() }
+            let woke: bool = go.wait_timeout(2_000_000_000u64)
+            (wi * 10u64 + 1u64, woke, std.perf.thread_id())
+        })
+        let got: u64 = std.sync.Atomic.into_inner<u64>(move entered)
+        std.sync.WaitFlag.close(move go)
+        assert got == 4u64 && outs.len() == 4u64
+        assert outs[0].0 == 1u64 && outs[1].0 == 11u64 && outs[2].0 == 21u64 && outs[3].0 == 31u64
+        assert outs[0].1 && outs[1].1 && outs[2].1 && outs[3].1
+        assert outs[0].2 == caller_tid
+    }
+}
+
+test "32-worker SlowProgress slots and 18-thread bulk vs cursor differential parity (peeled chains, hardlinks, caches, excludes)" {
+    let prog = SlowProgress.new(32u64, 1_000_000_000u64, 2_000_000_000u64, true)
+    SlowProgress.set_active(prog, 17u64, "/cellar/llvm", 1_500_000_000u64)
+    SlowProgress.set_active(prog, 31u64, "/cellar/oldest_slot31", 1_100_000_000u64)
+    let chosen: std.bytes.Bytes = std.bytes.Bytes.new()
+    let best: Option<u64> = SlowProgress.oldest_active(prog, mut chosen)
+    SlowProgress.close(move prog)
+    assert best == .Some(1_100_000_000u64) && bytes_to_str_lossy(chosen, 0u64, chosen.len()) == "/cellar/oldest_slot31"
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("bulk-cursor-parity")?
+        defer { let _ = try std.os.remove_all(root) }
+        // Flat leaf-only root exercises 0-fork root-peel completion.
+        let flat: str = "$root/flat_only"
+        std.sys.Fs.make_dir_all(flat)?
+        write_n("$flat/x.bin", 4096u64)?; write_n("$flat/y.txt", 777u64)?
+        let flat_o18: ScanOpts = ScanOpts.default(); flat_o18.threads = 18u64
+        let flat_rep: SummaryReport = unwrap_sum(scan_summary_str(flat, move flat_o18, ReportOpts.default()))
+        assert flat_rep.file_count == 2u64 && flat_rep.dir_count == 1u64 && flat_rep.root_asize == 4873u64
+
+        // Single-child wrapper chain a -> b -> fanout exercises multi-hop peel_root_chain_into + 18-worker fanout.
+        let chain: str = "$root/wrap_a/wrap_b"
+        for i in 0..12u64 {
+            std.sys.Fs.make_dir_all("$chain/pkg_$i/sub")?
+            write_n("$chain/pkg_$i/lib.a", 2048u64 + i * 137u64)?
+            write_n("$chain/pkg_$i/sub/drop.skip", 8192u64)?
+        }
+        make_hardlink("$chain/pkg_0/lib.a", "$chain/pkg_1/lib_hl.a")?
+        run_ln(["-s", "lib.a", "$chain/pkg_2/sym.a"])?
+        std.sys.Fs.make_dir_all("$chain/cached_dir")?
+        std.sys.Fs.write("$chain/cached_dir/CACHEDIR.TAG", std.bytes.of_str("$CACHEDIR_SIG\n"))?
+        write_n("$chain/cached_dir/ignored_blob.bin", 65536u64)?
+
+        let wrap_root: str = "$root/wrap_a"
+        let o_bulk: ScanOpts = ScanOpts { one_file_system: true, exclude_caches: true, exclude_kernfs: false, threads: 18u64, excludes: [walk.Glob.parse("*.skip")] }
+        let o_curs: ScanOpts = o_bulk.clone_opts(); o_curs.force_dt_unknown = true; o_curs.threads = 1u64
+
+        let ro: ReportOpts = ReportOpts.default(); ro.by_ext = true
+        let sum_bulk: SummaryReport = unwrap_sum(scan_summary_str(wrap_root, o_bulk.clone_opts(), ro))
+        let sum_curs: SummaryReport = unwrap_sum(scan_summary_str(wrap_root, o_curs.clone_opts(), ro))
+        assert sum_bulk.root_dsize == sum_curs.root_dsize && sum_bulk.root_asize == sum_curs.root_asize
+        assert sum_bulk.file_count == sum_curs.file_count && sum_bulk.dir_count == sum_curs.dir_count
+        assert sum_bulk.symlink_count == sum_curs.symlink_count && sum_bulk.excluded_count == sum_curs.excluded_count
+        assert sum_bulk.exts.len() == sum_curs.exts.len()
+
+        let (tb, scb) = scan_at(wrap_root, move o_bulk); scb.scan_all(mut tb)
+        let (tc, scc) = scan_at(wrap_root, move o_curs); scc.scan_all(mut tc)
+        assert tb.nodes[0].dsize == tc.nodes[0].dsize && tb.nodes[0].asize == tc.nodes[0].asize
+        assert tb.file_count == tc.file_count && tb.dir_count == tc.dir_count && tb.symlink_count == tc.symlink_count && tb.excluded_count == tc.excluded_count
+        // The tree prints mtimes, so every kept entry must carry the kernel's own: a bulk
+        // request that omitted ATTR_CMN_MODTIME would leave all of them at epoch zero here.
+        for i in 0..tb.nodes.len() {
+            let n: Node = tb.nodes[i]
+            if (n.flags.exclude() is ExcludeKind.None) && !n.flags.has(FLAG_READ_ERR) && !n.flags.has(FLAG_HARDLINK) {
+                if n.flags.kind() is EntryKind.Dir {
+                    assert tb.dirs[n.aux.to_u64()].mtime != 0i64
+                } else {
+                    assert n.aux != 0u32
+                }
+            }
+        }
+    }
+}
+
+test "lock-free walk.StealWorker retains open parent_dir for self_job and donates shallow half to idle sibling" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc } {
+        let root: str = fresh_dir("steal-lockfree")?
+        defer { let _ = try std.os.remove_all(root) }
+        for k in 0..4u64 {
+            std.sys.Fs.make_dir_all("$root/s$k")?
+        }
+        let rdir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        let rjob: walk.DirJob = walk.DirJob.root(root, 1u64, 0u64, false)
+        let seeds: Vec<walk.DirJob> = [walk.DirJob.root(root, 1u64, 0u64, false)]
+        let sh = walk.StealShared.new(mut seeds, 1u32, 4u64, 0u64)
+        let w: walk.StealWorker = walk.StealWorker.new(0u32)
+        let first_opt: Option<walk.ActiveDirJob> = w.next_job(sh, .None, || -> () { () })
+        let had_first: bool = match move first_opt {
+            .Some(a0) => {
+                let walk.ActiveDirJob { job: _j0, parent_dir: pd0 } = move a0
+                if move pd0 is .Some(d0) { std.os.DirFd.close_quiet(move d0) }
+                true
+            },
+            .None => false,
+        }
+        assert had_first
+        let kids: Vec<walk.DirJob> = []
+        for k in 0..4u64 {
+            kids.push(walk.DirJob.child(rjob, (k + 1u64).to_u32(), k.to_u32(), "s$k", 1u64, 0u64, true))
+        }
+        let (stop0, next0) = w.dispatch_children(sh, 2u32, move rdir, mut kids)
+        assert !stop0
+        match move next0 {
+            .Some(act) => {
+                assert act.parent_dir is .Some(_)
+                let _ = sh.2.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                let kept_act: Option<walk.ActiveDirJob> = w.next_job(sh, .Some(act), || -> () { () })
+                let _ = sh.2.fetch_sub(1u32, std.sync.Ordering.AcqRel)
+                let rem_left: Vec<walk.DirJob> = w.close(move kept_act)
+                let (ftk, chan_donated) = walk.StealShared.finish(move sh)
+                assert ftk == 1u32 && rem_left.len() == 2u64 && chan_donated.len() == 2u64
+            },
+            .None => {
+                let _ = w.close(.None)
+                let _ = walk.StealShared.finish(move sh)
+                assert false
+            },
+        }
+    }
+}
+
+priv fn push_mock_darwin_rec(
+    mut buf: std.bytes.Bytes,
+    name: str,
+    ret_cmn: u32,
+    ret_file: u32,
+    objtype: u32,
+    mode: u32,
+    mtime_sec: u64,
+    ino: u64,
+    nlink: u32,
+    alloc_sz: u64,
+    data_sz: u64,
+) {
+    let start: u64 = buf.len()
+    // Reserve 24-byte returned_attrs header (length + 5 x u32 bitmaps).
+    for _i in 0..6u64 { buf.push_u32_le(0u32) }
+    let name_ref_at: u64 = buf.len()
+    // Reserve 8-byte attrreference_t (int32 offset from name_ref_at, uint32 length incl NUL).
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(0u32)
+    if (ret_cmn & walk.DARWIN_ATTR_CMN_OBJTYPE) != 0u32 { buf.push_u32_le(objtype) }
+    if (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) != 0u32 {
+        buf.push_u64_le(mtime_sec)
+        buf.push_u64_le(0u64)
+    }
+    if (ret_cmn & walk.DARWIN_ATTR_CMN_ACCESSMASK) != 0u32 { buf.push_u32_le(mode) }
+    if (ret_cmn & walk.DARWIN_ATTR_CMN_FILEID) != 0u32 { buf.push_u64_le(ino) }
+    if (ret_file & walk.DARWIN_ATTR_FILE_LINKCOUNT) != 0u32 { buf.push_u32_le(nlink) }
+    if (ret_file & walk.DARWIN_ATTR_FILE_ALLOCSIZE) != 0u32 { buf.push_u64_le(alloc_sz) }
+    if (ret_file & walk.DARWIN_ATTR_FILE_DATALENGTH) != 0u32 { buf.push_u64_le(data_sz) }
+    let name_at: u64 = buf.len()
+    buf.push_str(name)
+    buf.push_byte(0u8)
+    while (buf.len() & 3u64) != 0u64 { buf.push_byte(0u8) }
+    let rec_len: u32 = (buf.len() - start).to_u32()
+    let name_off_rel: u32 = (name_at - name_ref_at).to_u32()
+    let name_len_nul: u32 = (name.len + 1u64).to_u32()
+    buf.put_u32_le(start, rec_len)
+    buf.put_u32_le(start + 4u64, ret_cmn)
+    buf.put_u32_le(start + 16u64, ret_file)
+    buf.put_u32_le(name_ref_at, name_off_rel)
+    buf.put_u32_le(name_ref_at + 4u64, name_len_nul)
+}
+
+test "unreadable subdir under -x is counted once in TreeSink and matches SummarySink" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("locked-no-double")?
+        let locked: str = "$root/locked"
+        let sib: str = "$root/sib"
+        let wrap: str = fresh_dir("locked-single-peel")?
+        let wrap_locked: str = "$wrap/only_locked"
+        defer {
+            let _ = try run_cmd_ok("chmod", ["755", locked.clone()])
+            let _ = try run_cmd_ok("chmod", ["755", wrap_locked.clone()])
+            let _ = try std.os.remove_all(root)
+            let _ = try std.os.remove_all(wrap)
+        }
+        std.sys.Fs.make_dir_all(locked.clone())?
+        std.sys.Fs.make_dir_all(sib.clone())?
+        std.sys.Fs.make_dir_all(wrap_locked.clone())?
+        write_n("$root/ok.bin", 4096u64)?
+        write_n("$sib/s.bin", 4096u64)?
+        write_n("$locked/secret.bin", 16384u64)?
+        write_n("$wrap_locked/secret2.bin", 16384u64)?
+        run_cmd_ok("chmod", ["000", locked.clone()])?
+        run_cmd_ok("chmod", ["000", wrap_locked.clone()])?
+
+        let is_root_uid: bool = (try std.os.exists("$locked/secret.bin")) is Result.Ok { value: true }
+        if !is_root_uid {
+            // `-x` (`one_file_system: true`) forces parent pre-stat (`need_own_stat == false`, `pre_own_dsize > 0`).
+            let o_sum: ScanOpts = ScanOpts { one_file_system: true, exclude_caches: false, exclude_kernfs: false, threads: 4u64, excludes: [] }
+            let sum: SummaryReport = unwrap_sum(scan_summary_str(root, o_sum.clone_opts(), ReportOpts.default()))
+            let (tree, sc) = scan_at(root, move o_sum); sc.scan_all(mut tree)
+            assert tree.nodes[0].dsize == sum.root_dsize && tree.nodes[0].asize == sum.root_asize
+            assert tree.error_count == 1u64 && sum.error_count == 1u64
+
+            // Also cover single-child `peel_root_chain_into` (`parent_dir: .Some(dir)` path in `open_active_job`).
+            let ow: ScanOpts = ScanOpts { one_file_system: true, exclude_caches: false, exclude_kernfs: false, threads: 1u64, excludes: [] }
+            let sum_w: SummaryReport = unwrap_sum(scan_summary_str(wrap, ow.clone_opts(), ReportOpts.default()))
+            let (tree_w, sc_w) = scan_at(wrap, move ow); sc_w.scan_all(mut tree_w)
+            assert tree_w.nodes[0].dsize == sum_w.root_dsize && tree_w.error_count == 1u64
+        }
+    }
+}
+
+test "process_darwin_bulk_chunk falls back to stat_dirent_raw on missing attrs and skips single malformed records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc } {
+        let root: str = fresh_dir("darwin-bulk-fallback")?
+        defer { let _ = try std.os.remove_all(root) }
+        write_n("$root/a.bin", 4096u64)?
+        write_n("$root/b.bin", 2048u64)?
+        write_n("$root/c.bin", 512u64)?
+
+        let dir: std.os.DirFd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let stx: std.os.StatxBuf = std.os.zero_statx()
+        let own_meta: RawDirMeta = stat_open_dir(dir, mut stx, true)?
+        let job: walk.DirJob = walk.DirJob.root(root, own_meta.dev, own_meta.own_dsize, false)
+
+        let ws: WorkerScratch = WorkerScratch.new()
+        ws.dent_buf.clear()
+        // Record 0: regular file `a.bin` where volume returns OBJTYPE + FILEID but omits FILE_ALLOCSIZE/DATALENGTH/LINKCOUNT.
+        push_mock_darwin_rec(
+            mut ws.dent_buf, "a.bin",
+            walk.DARWIN_ATTR_CMN_NAME | walk.DARWIN_ATTR_CMN_OBJTYPE | walk.DARWIN_ATTR_CMN_FILEID,
+            0u32, 1u32, 0u32, 0u64, 999u64, 1u32, 0u64, 0u64,
+        )
+        // Record 1: malformed 28-byte record in the middle of the chunk (missing ATTR_CMN_NAME).
+        ws.dent_buf.push_u32_le(28u32)
+        for _i in 0..6u64 { ws.dent_buf.push_u32_le(0u32) }
+        // Record 2: regular file `b.bin` where volume returns OBJTYPE + file sizes but omits ATTR_CMN_FILEID.
+        push_mock_darwin_rec(
+            mut ws.dent_buf, "b.bin",
+            walk.DARWIN_ATTR_CMN_NAME | walk.DARWIN_ATTR_CMN_OBJTYPE,
+            walk.DARWIN_ATTR_FILE_LINKCOUNT | walk.DARWIN_ATTR_FILE_ALLOCSIZE | walk.DARWIN_ATTR_FILE_DATALENGTH,
+            1u32, 0u32, 0u64, 0u64, 1u32, 4096u64, 2048u64,
+        )
+        // Record 3: every attribute present except ATTR_CMN_MODTIME, which a TreeSink prints:
+        // the bulk fast path must not hand out an epoch-zero mtime for it.
+        push_mock_darwin_rec(
+            mut ws.dent_buf, "c.bin",
+            walk.DARWIN_ATTR_CMN_NAME | walk.DARWIN_ATTR_CMN_OBJTYPE | walk.DARWIN_ATTR_CMN_ACCESSMASK
+                | walk.DARWIN_ATTR_CMN_FILEID,
+            walk.DARWIN_ATTR_FILE_LINKCOUNT | walk.DARWIN_ATTR_FILE_ALLOCSIZE | walk.DARWIN_ATTR_FILE_DATALENGTH,
+            1u32, 0x0000_81A4u32, 0u64, 4242u64, 1u32, 8192u64, 512u64,
+        )
+
+        let sopts: ScanOpts = ScanOpts.default(); sopts.track_inodes = true
+        let sink: TreeSink = TreeSink.new(sopts.clone_opts())
+        sink.begin_dir(job, own_meta)
+        let ord: u32 = 0u32
+        let reg_files: u64 = 0u64
+        let dir_bytes: u64 = 0u64
+        process_darwin_bulk_chunk<TreeSink>(
+            ScanOpts.default(), dir, job, own_meta.dev, own_meta.dev,
+            true, ChunkSlot.Primary, 4,
+            mut ord, mut reg_files, mut dir_bytes, mut ws, mut sink,
+        )?
+        sink.end_dir(job, 0u32, 0u32)
+
+        // Malformed middle record was recorded as a dirent error without aborting `b.bin`,
+        // and `a.bin`, `b.bin` and `c.bin` all fell back to `stat_dirent_raw` instead of
+        // silently reporting 0 B or an epoch-zero mtime!
+        assert sink.cur_own.read_err && sink.cur_own.errno_code == std.os.EINVAL
+        assert reg_files == 3u64 && sink.entries.len() == 3u64
+        let e0: RawEntry = unpack_entry(sink.entries[0], sink.extras.view_of())
+        let e1: RawEntry = unpack_entry(sink.entries[1], sink.extras.view_of())
+        let e2: RawEntry = unpack_entry(sink.entries[2], sink.extras.view_of())
+        assert e0.asize == 4096u64 && e0.dsize >= 4096u64 && e0.ino != 0u64
+        assert e1.asize == 2048u64 && e1.dsize >= 2048u64 && e1.ino != 0u64
+        assert e2.asize == 512u64 && e2.mtime != 0i64 && e2.ino != 0u64
+    }
+}
+
+test "symlink roots use a symlink section; -L resolves file and directory targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("symlink-root")?
+        defer { let _ = try std.os.remove_all(root) }
+        std.sys.Fs.make_dir_all("$root/target")?
+        write_n("$root/target/f", 4000u64)?
+        let link: str = join_host_path(root, "link")
+        run_ln(["-s", join_host_path(root, "target"), link.clone()])?
+
+        let (lt, lsc) = scan_at(link.clone(), ScanOpts.default()); lsc.scan_all(mut lt)
+        let ro: ReportOpts = ReportOpts.default(); ro.scan_ms = 0u64
+        let h: std.bytes.Bytes = std.bytes.Bytes.new(); render_human(lt, ro, mut h)
+        let htxt: str = bytes_str(h)?
+        assert htxt.contains("Largest symlinks:") && !htxt.contains("Largest files:")
+
+        let so: ScanOpts = ScanOpts.default(); so.deref = true
+        let (dt, dsc) = scan_at(link.clone(), so); dsc.scan_all(mut dt)
+        assert dt.is_dir(ROOT_ID) && dt.file_count == 1u64
+        assert dt.du_bytes(false) >= 4096u64
+    }
+}
+
+test "issue #245: a stolen DirJob carries the root-to-parent (dev, ino) chain" {
+    // Root (dev 1, ino 10) with six sibling branches: the shape a wide tree publishes to the
+    // work-stealing channel. Each branch is created by the worker that walked the root and then
+    // runs on a worker that never saw it, so the ancestor chain has to ride in the job itself.
+    let root: walk.DirJob = walk.DirJob.root("/scan", 1u64, 0u64, false)
+    assert root.ancestors.len() == 0u64 && !root.ancestor_has(1u64, 10u64)
+    let branches: Vec<walk.DirJob> = []
+    for k in 0..6u64 {
+        let bj: walk.DirJob = walk.DirJob.child(root, (k + 1u64).to_u32(), k.to_u32(), "branch", 1u64, 0u64, true)
+        walk.DirJob.push_ancestor(mut bj, 1u64, 10u64)
+        branches.push(move bj)
+    }
+    assert branches.len() == 6u64
+    // A fresh worker owns ONE branch (no WorkerScratch, no ticket table) after a steal.
+    let mine: view walk.DirJob = branches[4u64]
+    assert mine.depth == 1u32 && mine.ancestor_has(1u64, 10u64)
+    assert !mine.ancestor_has(1u64, 11u64) && !mine.ancestor_has(2u64, 10u64)
+    // Its own child is published again: the chain now names the root and branch 4, so the worker
+    // that steals the child rejects a bind mount of EITHER, although it walked neither.
+    let gc: walk.DirJob = walk.DirJob.child(mine, 42u32, 0u32, "loop", 1u64, 0u64, true)
+    walk.DirJob.push_ancestor(mut gc, 1u64, 11u64)
+    assert gc.depth == 2u32
+    assert gc.ancestor_has(1u64, 10u64) && gc.ancestor_has(1u64, 11u64)
+    // The same pair at another dev, and a sibling's identity, are not ancestors: no false cycle.
+    assert !gc.ancestor_has(2u64, 10u64) && !gc.ancestor_has(1u64, 12u64)
+
+    // A wide, deep tree still scans cleanly with four workers: the richer chain must never excuse
+    // an entry that merely shares a sibling's identity.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root_dir: str = fresh_dir("ancestor-multiworker")?
+        defer { let _ = try std.os.remove_all(root_dir) }
+        for b in 0..6u64 {
+            std.sys.Fs.make_dir_all("$root_dir/b$b/x/y")?
+            write_n("$root_dir/b$b/x/y/f.bin", 512u64 + b)?
+        }
+        let opts: ScanOpts = ScanOpts.default(); opts.threads = 4u64
+        let (t, sc) = scan_at(root_dir, move opts)
+        sc.scan_all(mut t)
+        assert t.error_count == 0u64 && t.excluded_count == 0u64
+        assert t.file_count == 6u64 && t.dir_count == 19u64
+    }
+}
+
+test "#247: take_seed_batch keeps the pending stack's exact LIFO order" {
+    // 130 pending dirs, one step's worth plus two: the batch must be the newest 128 in their own
+    // stack order, so `StealShared.new`'s pop yields 129, 128, ... — the order one worker would
+    // take them. Popping straight into a batch instead yields 2, 3, ... and reorders nested
+    // tickets, which is the bug this pins.
+    let pending: Vec<walk.DirJob> = []
+    for k in 0..130u64 {
+        let j: walk.DirJob = walk.DirJob.root("d", 1u64, 0u64, false)
+        j.ticket = k.to_u32()
+        pending.push(move j)
+    }
+    let batch: Vec<walk.DirJob> = take_seed_batch(mut pending)
+    assert batch.len() == SCAN_STEP_SEEDS && pending.len() == 2u64
+    for i in 0..batch.len() { assert batch[i].ticket == (i + 2u64).to_u32() }
+    assert pending[0].ticket == 0u32 && pending[1].ticket == 1u32
+    let order: Vec<u32> = []
+    while batch.len() > 0u64 {
+        let j: walk.DirJob = try { batch.pop()? } catch { NotFound {} => break }
+        order.push(j.ticket)
+    }
+    assert order.len() == SCAN_STEP_SEEDS
+    for i in 0..order.len() { assert order[i] == (129u64 - i).to_u32() }
+}
+
+priv fn mk_sum_dir_node(parent_ticket: u32, entry_ord: u32, depth: u32, mut names: NameSlab, label: str) -> SumDir {
+    let (off, len) = if label.len() > 0u64 { names.push_str(label) } else { (NameOff { raw: 0u32 }, 0u16) }
+    SumDir {
+        parent_ticket, entry_ord, depth, hl_stamp: 0u32, only_child_ticket: 0u32,
+        dsize: 0u64, asize: 0u64, items: 0u64, name_off: off, name_len: len, present: true,
+    }
+}
+
+priv fn merged_top_rel_paths(
+    limit: u64, apparent: bool,
+    dir_labels: Vec<str>, tickets: Vec<u32>,
+    feed_order: Vec<u64>,
+) -> Vec<str> {
+    let dir_names: NameSlab = NameSlab.new()
+    let max_tk: u64 = 0u64
+    for i in 0..tickets.len() {
+        let t: u64 = tickets[i].to_u64()
+        if t > max_tk { max_tk = t }
+    }
+    let dirs: Vec<SumDir> = Vec.filled<SumDir>(
+        max_tk + 1u64,
+        SumDir {
+            parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32, hl_stamp: 0u32, only_child_ticket: 0u32,
+            dsize: 0u64, asize: 0u64, items: 0u64, name_off: NameOff { raw: 0u32 }, name_len: 0u16, present: false,
+        },
+    )
+    dirs[0] = mk_sum_dir_node(0u32, 0u32, 0u32, mut dir_names, "")
+    let root_job: walk.DirJob = walk.DirJob.root("/scan", 1u64, 0u64, false)
+    let ro: ReportOpts = ReportOpts.default()
+    ro.apparent = apparent
+    ro.top = .Some(limit)
+    let sink: SummarySink = mk_test_summary_sink(ro)
+    let own: RawDirMeta = RawDirMeta { own_dsize: 0u64, own_asize: 0u64, mtime: 0i64, dev: 1u64, ino: 0u64, read_err: false, errno_code: 0 }
+    let entry: RawEntry = RawEntry {
+        name_off: 0u32, name_len: 0u16, kind: EntryKind.File, exclude: ExcludeKind.None,
+        dsize: 4096u64, asize: 4096u64, dev: 1u64, ino: 10u64, nlink: 1u32,
+        mtime: 0i64, read_err: false, flags_extra: 0u16,
+    }
+    for i in 0..dir_labels.len() {
+        let tk: u32 = tickets[i]
+        dirs[tk.to_u64()] = mk_sum_dir_node(0u32, i.to_u32(), 1u32, mut dir_names, dir_labels[i].clone())
+    }
+    for fi in 0..feed_order.len() {
+        let idx: u64 = feed_order[fi]
+        let lbl: str = dir_labels[idx].clone()
+        let job: walk.DirJob = walk.DirJob.child(root_job, tickets[idx], 0u32, lbl, 1u64, 0u64, false)
+        sink.begin_dir(job, own)
+        let _ = sink.on_entry(job, 0u32, b"same.bin", true, entry)
+        sink.end_dir(job, 0u32, 0u32)
+    }
+    let merged: Vec<SumTopFile> = []
+    let mslab: NameSlab = NameSlab.new()
+    for i in 0..sink.top_files.len() {
+        let wf: SumTopFile = sink.top_files[i]
+        let fo: u64 = wf.name_off.raw.to_u64()
+        let leaf: [u8] = sink.file_names.bytes.view_range(fo, fo + wf.name_len.to_u64())
+        consider_merged_top_file(dirs, dir_names, mut merged, mut mslab, limit, apparent, wf.parent_ticket, wf.entry_ord, wf.depth, wf.kind, wf.dsize, wf.asize, leaf)
+    }
+    let out: Vec<str> = []
+    for i in 0..merged.len() {
+        let f: SumTopFile = merged[i]
+        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_sum_rel_path(dirs, dir_names, f.parent_ticket, mut pb)
+        pb.push_byte('/')
+        mslab.push_into(f.name_off, f.name_len, mut pb)
+        out.push(bytes_to_str_lossy(pb, 0u64, pb.len()))
+    }
+    out
+}
+
+test "worker top-K breaks equal (size, leaf) ties by relative path regardless of parent_ticket" {
+    let labels: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    let asc_tk: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let rev_tk: Vec<u32> = [5u32, 4u32, 3u32, 2u32, 1u32]
+    let mix_tk: Vec<u32> = [99u32, 42u32, 1u32, 17u32, 3u32]
+    let asc_ord: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64]
+    let rev_ord: Vec<u64> = [4u64, 3u64, 2u64, 1u64, 0u64]
+    let mix_ord: Vec<u64> = [2u64, 4u64, 3u64, 1u64, 0u64]
+
+    for apparent in [true, false] {
+        let r1: Vec<str> = merged_top_rel_paths(2u64, apparent, labels, asc_tk, asc_ord)
+        let r2: Vec<str> = merged_top_rel_paths(2u64, apparent, labels, rev_tk, rev_ord)
+        let r3: Vec<str> = merged_top_rel_paths(2u64, apparent, labels, mix_tk, mix_ord)
+        assert r1 == ["alpha/same.bin", "beta/same.bin"]
+        assert r2 == r1
+        assert r3 == r1
+
+        let one: Vec<str> = merged_top_rel_paths(1u64, apparent, labels, rev_tk, rev_ord)
+        assert one == ["alpha/same.bin"]
+
+        let zero: Vec<str> = merged_top_rel_paths(0u64, apparent, labels, rev_tk, rev_ord)
+        assert zero.len() == 0u64
+    }
+
+    // Direct limit=0 safety on both helpers.
+    let z_dirs: Vec<SumDir> = []
+    let z_top: Vec<SumTopFile> = []
+    let z_slab: NameSlab = NameSlab.new()
+    let z_rels: TopRelPaths = TopRelPaths.new()
+    consider_worker_top_file(mut z_top, mut z_slab, mut z_rels, 0u64, true, 1u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"a", b"x.bin")
+    consider_merged_top_file(z_dirs, NameSlab.new(), mut z_top, mut z_slab, 0u64, true, 1u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"x.bin")
+    assert z_top.len() == 0u64 && z_slab.bytes.len() == 0u64 && z_rels.spans.len() == 0u64
+
+    // Nested and root-vs-subdir ties match push_sum_rel_path when nested winner has a higher ticket.
+    let top: Vec<SumTopFile> = []
+    let slab: NameSlab = NameSlab.new()
+    let rels: TopRelPaths = TopRelPaths.new()
+    consider_worker_top_file(mut top, mut slab, mut rels, 2u64, true, 1u32, 0u32, 2u32, EntryKind.File, 512u64, 512u64, b"b/x", b"dup.dat")
+    consider_worker_top_file(mut top, mut slab, mut rels, 2u64, true, 2u32, 0u32, 2u32, EntryKind.File, 512u64, 512u64, b"a/z", b"dup.dat")
+    consider_worker_top_file(mut top, mut slab, mut rels, 2u64, true, 3u32, 0u32, 2u32, EntryKind.File, 512u64, 512u64, b"a/y", b"dup.dat")
+    consider_worker_top_file(mut top, mut slab, mut rels, 2u64, true, 4u32, 0u32, 1u32, EntryKind.File, 512u64, 512u64, b"", b"dup.dat")
+    assert top.len() == 2u64 && top[0].parent_ticket == 4u32 && top[1].parent_ticket == 3u32
+
+    // Large equal (size, leaf) tie stays strictly bounded and picks the smallest relative paths
+    // even when they carry the highest tickets and arrive last.
+    let big_top: Vec<SumTopFile> = []
+    let big_slab: NameSlab = NameSlab.new()
+    let big_rels: TopRelPaths = TopRelPaths.new()
+    for step in 0..500u64 {
+        let rank: u64 = 499u64 - step
+        let tk: u32 = (step + 1u64).to_u32()
+        let p: std.bytes.Bytes = std.bytes.Bytes.new()
+        p.push_str("d/")
+        p.push_byte((48u64 + (rank / 100u64)).to_u8())
+        p.push_byte((48u64 + ((rank / 10u64) % 10u64)).to_u8())
+        p.push_byte((48u64 + (rank % 10u64)).to_u8())
+        p.push_str("_pad_segment_for_compaction_check")
+        consider_worker_top_file(mut big_top, mut big_slab, mut big_rels, 4u64, true, tk, 0u32, 2u32, EntryKind.File, 4096u64, 4096u64, p.view_of(), b"tie.bin")
+    }
+    assert big_top.len() == 4u64 && big_rels.spans.len() == 4u64
+    assert big_slab.bytes.len() <= 1024u64 && big_rels.bytes.len() <= 1024u64
+    assert big_top[0].parent_ticket == 500u32 && big_top[1].parent_ticket == 499u32
+    assert big_top[2].parent_ticket == 498u32 && big_top[3].parent_ticket == 497u32
+
+    // Long relative paths exceeding limit * 256 trigger compaction and stay bounded.
+    let long_top: Vec<SumTopFile> = []
+    let long_slab: NameSlab = NameSlab.new()
+    let long_rels: TopRelPaths = TopRelPaths.new()
+    for step in 0..80u64 {
+        let rank: u64 = 79u64 - step
+        let lp: std.bytes.Bytes = std.bytes.Bytes.new()
+        lp.push_byte((48u64 + (rank / 10u64)).to_u8())
+        lp.push_byte((48u64 + (rank % 10u64)).to_u8())
+        for _ in 0..60u64 { lp.push_str("/segment12") }
+        consider_worker_top_file(mut long_top, mut long_slab, mut long_rels, 2u64, true, (step + 1u64).to_u32(), 0u32, 61u32, EntryKind.File, 64u64, 64u64, lp.view_of(), b"t.bin")
+    }
+    assert long_top.len() == 2u64 && long_top[0].parent_ticket == 80u32 && long_top[1].parent_ticket == 79u32
+    assert long_rels.bytes.len() <= 2u64 * (2u64 * 602u64) + 602u64
+
+    // Two workers with a shared top-2 cutoff tie and inverted parent_ticket assignment still
+    // merge to the lexicographically smallest relative paths alongside a strictly larger file.
+    let w0_top: Vec<SumTopFile> = []
+    let w0_slab: NameSlab = NameSlab.new()
+    let w0_rels: TopRelPaths = TopRelPaths.new()
+    consider_worker_top_file(mut w0_top, mut w0_slab, mut w0_rels, 2u64, true, 1u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"z", b"same.bin")
+    consider_worker_top_file(mut w0_top, mut w0_slab, mut w0_rels, 2u64, true, 2u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"m", b"same.bin")
+    consider_worker_top_file(mut w0_top, mut w0_slab, mut w0_rels, 2u64, true, 5u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"a", b"same.bin")
+
+    let w1_top: Vec<SumTopFile> = []
+    let w1_slab: NameSlab = NameSlab.new()
+    let w1_rels: TopRelPaths = TopRelPaths.new()
+    consider_worker_top_file(mut w1_top, mut w1_slab, mut w1_rels, 2u64, true, 3u32, 0u32, 1u32, EntryKind.File, 999u64, 999u64, b"top", b"huge.bin")
+    consider_worker_top_file(mut w1_top, mut w1_slab, mut w1_rels, 2u64, true, 4u32, 0u32, 1u32, EntryKind.File, 100u64, 100u64, b"b", b"same.bin")
+
+    let dnames: NameSlab = NameSlab.new()
+    let ddirs: Vec<SumDir> = [
+        mk_sum_dir_node(0u32, 0u32, 0u32, mut dnames, ""),
+        mk_sum_dir_node(0u32, 0u32, 1u32, mut dnames, "z"),
+        mk_sum_dir_node(0u32, 1u32, 1u32, mut dnames, "m"),
+        mk_sum_dir_node(0u32, 2u32, 1u32, mut dnames, "top"),
+        mk_sum_dir_node(0u32, 3u32, 1u32, mut dnames, "b"),
+        mk_sum_dir_node(0u32, 4u32, 1u32, mut dnames, "a"),
+    ]
+    let mtop: Vec<SumTopFile> = []
+    let mslab: NameSlab = NameSlab.new()
+    for i in 0..w0_top.len() {
+        let f: SumTopFile = w0_top[i]
+        let fo: u64 = f.name_off.raw.to_u64()
+        consider_merged_top_file(ddirs, dnames, mut mtop, mut mslab, 2u64, true, f.parent_ticket, f.entry_ord, f.depth, f.kind, f.dsize, f.asize, w0_slab.bytes.view_range(fo, fo + f.name_len.to_u64()))
+    }
+    for i in 0..w1_top.len() {
+        let f: SumTopFile = w1_top[i]
+        let fo: u64 = f.name_off.raw.to_u64()
+        consider_merged_top_file(ddirs, dnames, mut mtop, mut mslab, 2u64, true, f.parent_ticket, f.entry_ord, f.depth, f.kind, f.dsize, f.asize, w1_slab.bytes.view_range(fo, fo + f.name_len.to_u64()))
+    }
+    assert mtop.len() == 2u64 && mtop[0].parent_ticket == 3u32 && mtop[1].parent_ticket == 5u32
+}
+
+priv fn run_farm_pipe_once(root: str, farm: u64) -> (u64, u64, u64, std.bytes.Bytes) needs { std.tasks.Tasks, std.os.Libc } fails { std.os.Errno } {
+    let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let rdev: u64 = std.sys.stat_dev(dir.fstatat(".", STAT_FLAGS)?)
+    let opts: ScanOpts = ScanOpts.default()
+    opts.stat_workers = farm
+    let ws: WorkerScratch = WorkerScratch.new()
+    let sink: TreeSink = TreeSink.new(opts.clone_opts())
+    let rjob: walk.DirJob = walk.DirJob.root(root, rdev, 0u64, false)
+    sink.begin_dir(rjob, zero_own(rdev))
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let bounds: Vec<u64> = []
+    let entry_ord: u32 = 0u32
+    let dir_files: u64 = 0u64
+    let dir_bytes: u64 = 0u64
+    if cur.read_chunk(dir, mut ws.dent_buf, FARM_BYTES)? {
+        if !farm_slices(ws.dent_buf, cur.chunk_bytes(), farm, mut bounds) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        farm_pipe_dir<TreeSink>(opts, false, dir, rjob, rdev, rdev, false, farm, mut cur, mut bounds, mut entry_ord, mut dir_files, mut dir_bytes, mut ws, mut sink)?
+    }
+    sink.end_dir(rjob, 0u32, 0u32)
+    let nent: u64 = sink.entries.len()
+    for i in 0..nent {
+        let u: RawEntry = unpack_entry(sink.entries[i], sink.extras.view_of())
+        if u.asize != 2u64 { fail std.os.Errno { code: std.os.EIO } }
+    }
+    (dir_files, dir_bytes, nent, sink.names)
+}
+
+test "farm_pipe_dir handles inline forks without deadlock and bounds outstanding window" {
+    if !std.os.linux() { return }
+    let root: str = provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } { fresh_dir("farm-pipe-inline")? }
+    defer { provide { std.sys.SystemFs, std.os.Libc } { let _ = try std.os.remove_all(root) } }
+    let pad: str = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+    let nfiles: u64 = 1600u64
+    provide { std.sys.SystemFs } {
+        for i in 0..nfiles {
+            std.sys.write_text("$root/f_${i}_${pad}", "xy")?
+        }
+    }
+    let (f_ref, b_ref, n_ref, names_ref) = provide { std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        run_farm_pipe_once(root, 4u64)?
+    }
+    assert f_ref == nfiles && n_ref == nfiles
+
+    let (f_blk, b_blk, n_blk, names_blk) = provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t: std.tasks.Task<Result<(u64, u64, u64, std.bytes.Bytes), i32>, std.tasks.NoError> = fork {
+                let res: Result<(u64, u64, u64, std.bytes.Bytes), i32> = try { Result.Ok(run_farm_pipe_once(root, 8u64)?) } catch { std.os.Errno { code } => Result.Err(code) }
+                res
+            }
+            match std.tasks.Task.join<Result<(u64, u64, u64, std.bytes.Bytes), i32>, std.tasks.NoError>(move t) {
+                .Ok(inner) => match move inner {
+                    .Ok(v) => v,
+                    .Err(_) => { assert false; (0u64, 0u64, 0u64, std.bytes.Bytes.new()) },
+                },
+                .Err(_) => { assert false; (0u64, 0u64, 0u64, std.bytes.Bytes.new()) },
+            }
+        }
+    }
+    assert f_blk == f_ref && b_blk == b_ref && n_blk == n_ref && std.bytes.eq(names_blk.view_of(), names_ref.view_of())
+
+    let (f_pool, b_pool, n_pool, names_pool) = provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_farm_pipe_once(root, 4u64)?
+    }
+    assert f_pool == f_ref && b_pool == b_ref && n_pool == n_ref && std.bytes.eq(names_pool.view_of(), names_ref.view_of())
+
+    // Permit window invariant: holding seq 0 (stalled worker) prevents issuing past max_flight = 4.
+    provide { std.os.Libc } {
+        let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let cur: std.os.DirCursor = std.os.DirCursor.new()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert cur.read_chunk(dir, mut buf, FARM_BYTES)?
+        let bounds: Vec<u64> = []
+        assert farm_slices(buf, cur.chunk_bytes(), 8u64, mut bounds) && bounds.len() > 5u64
+        let state: std.sync.Mutex<FarmPullState> = std.sync.Mutex.new(FarmPullState {
+            cur, rbuf: move buf, bounds: move bounds, bidx: 0u64, issue_seq: 0u64,
+            want: 8u64, req_cap: FARM_BYTES, done: false, err_code: 0,
+        })
+        let max_flight: u64 = 4u64
+        let permits: std.sync.Channel<u8> = std.sync.Channel.new<u8>(max_flight)
+        for _k in 0..max_flight { let _ = permits.send(0u8) }
+        assert permits.try_recv() is .Ok(_)
+        assert farm_pull_next(state, dir) is .Some(_)
+        let pulled: u64 = 1u64
+        while permits.try_recv() is .Ok(_) {
+            if farm_pull_next(state, dir) is .Some(_) { pulled += 1u64 } else { break }
+        }
+        let (issued_stall, done_stall): (u64, bool) = state.with(|mut st: FarmPullState| -> (u64, bool) { (st.issue_seq, st.done) })
+        assert pulled == max_flight && issued_stall == max_flight && !done_stall
+        let _ = permits.try_send(0u8)
+        assert permits.try_recv() is .Ok(_) && (farm_pull_next(state, dir) is .Some(_))
+        let _ = std.sync.Channel.into_vec<u8>(move permits)
+        let _ = std.sync.Mutex.into_inner<FarmPullState>(move state)
+    }
+}

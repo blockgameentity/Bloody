@@ -1,0 +1,862 @@
+/// Direct dynamic Linux x86-64 PIE (`ET_DYN`) publisher against a verified Layer 1
+/// runtime shared library (`libblood_rt_dev-<digest>.so`). Emits the executable
+/// directly in memory using `pkg/binfmt` and the already-lowered `DevUnit`s and
+/// `StandaloneConst` blobs, without spawning Clang, LLVM, an external linker, or
+/// the resident worker.
+namespace blood.dev_x64;
+
+const DYN_PAGE_SIZE: u64 = STANDALONE_PAGE_SIZE
+const DYN_PHDR_COUNT: u64 = 8u64
+const DYN_SHDR_COUNT: u64 = 12u64
+const DYN_DYN_BYTES: u64 = 16u64
+const DYN_START_BYTES: u64 = 32u64
+const DYN_STUB_BYTES: u64 = 6u64
+const DYN_MIN_RO_ALIGN: u64 = 16u64
+const DYN_MIN_RELRO_ALIGN: u64 = 8u64
+
+const PT_PHDR: u32 = 6u32
+const PT_GNU_RELRO: u32 = 0x6474_e552u32
+
+const SHT_HASH: u32 = 5u32
+const SHT_DYNAMIC: u32 = 6u32
+
+const SHF_WRITE: u64 = 1u64
+
+const DT_NULL: i64 = 0i64
+const DT_HASH: i64 = 4i64
+const DT_SYMTAB: i64 = 6i64
+const DT_RELA: i64 = 7i64
+const DT_RELASZ: i64 = 8i64
+const DT_RELAENT: i64 = 9i64
+const DT_SYMENT: i64 = 11i64
+const DT_RUNPATH: i64 = 29i64
+const DT_FLAGS: i64 = 30i64
+const DT_RELACOUNT: i64 = 0x6fff_fff9i64
+const DT_FLAGS_1: i64 = 0x6fff_fffbi64
+
+const DF_BIND_NOW: u64 = 0x8u64
+const DF_1_NOW: u64 = 0x1u64
+const DF_1_PIE: u64 = 0x0800_0000u64
+
+const R_X86_64_GLOB_DAT: u64 = 6u64
+const R_X86_64_RELATIVE: u64 = 8u64
+
+const START_MAIN_SYMBOL: str = "blood_dev_start_main"
+const DYNAMIC_PROVIDER_DOMAIN: str = "blood.x64.dynamic.v1"
+const DYN_RUNPATH_ORIGIN: str = "$$ORIGIN"
+
+/// Typed `DT_RUNPATH` entry for [[dynamic_elf]]. Only `Origin` emits the literal
+/// `"$ORIGIN"` token; `Dir` rejects `$` alongside `:`, `,`, relative paths, NULs,
+/// and newlines so dynamic string tokens (`$LIB`, `$PLATFORM`, etc.) cannot be
+/// smuggled in from a path string.
+@derive(Eq)
+pub enum DynRunpath {
+    Origin
+    Dir(str)
+}
+
+/// Target metadata and verified Layer 1 export table for [[dynamic_elf]].
+pub struct DynamicElfSpec {
+    /// Single-leaf `DT_NEEDED` filename (e.g. `libblood_rt_dev-<digest>.so`).
+    needed: str
+    /// Typed `DT_RUNPATH` entry (`Origin` emits `"$ORIGIN"`; `Dir` emits a validated absolute dir).
+    rpath: DynRunpath
+    /// Absolute `PT_INTERP` dynamic linker path (e.g. `/lib64/ld-linux-x86-64.so.2`).
+    interp: str
+    /// Entry function slot index in `units`.
+    entry_slot: u32
+    /// Whether `units[entry_slot]` returns `u8` (passed as `ret_u8` to `blood_dev_start_main`).
+    ret_u8: bool
+    /// Map from unprefixed runtime `raw_sym` to exported DSO `dyn_sym`.
+    exports: Map<str, str>
+}
+
+@derive(Copy, Eq)
+priv enum DynGotTarget {
+    Function(u64)
+    Const(u64)
+    DynSym(u64) // 1-based index into `.dynsym`
+}
+
+/// Deterministic provider identity for a direct dynamic PIE bound to a verified
+/// Layer 1 `(lib_digest, exports_digest)` pair (distinct from `standalone_provider()`
+/// and any `FILE_DOMAIN` shim `.so` hash).
+pub fn dynamic_provider(lib_digest: blood.Hash, exports_digest: blood.Hash) -> blood.Hash {
+    let raw = blood.dev.encode((lib_digest, exports_digest))
+    blood.digest(DYNAMIC_PROVIDER_DOMAIN, raw.view_of())
+}
+
+/// Canonical `PT_INTERP` path for a supported Linux x86-64 target triple.
+fn default_dynamic_interp(target: str) -> Option<str> {
+    if !layer1_target_ok(target) { return .None }
+    if target.ends_with("-gnu") { return .Some("/lib64/ld-linux-x86-64.so.2") }
+    if target.ends_with("-musl") { return .Some("/lib/ld-musl-x86_64.so.1") }
+    .None
+}
+
+/// Return the canonical `PT_INTERP` path for `target` when it exists on this host.
+pub fn host_dynamic_interp(target: str) -> Option<str> needs { std.os.Libc } {
+    if !std.os.linux() { return .None }
+    let interp = default_dynamic_interp(target)?
+    let exists = provide { std.sys.SystemFs } { std.sys.Fs.exists(interp) ?? false }
+    if exists { .Some(interp) } else { .None }
+}
+
+priv struct DynSpecInfo { priv runpath_str: str, priv start_main_sym: str }
+
+priv fn dyn_validate_spec(units: Vec<blood.dev.DevUnit>, spec: DynamicElfSpec) -> DynSpecInfo fails { blood.dev.Fallback } {
+    if !dyn_cstr_ok(spec.needed) || spec.needed.contains("/") || spec.needed == "." || spec.needed == ".." {
+        fail decline("dynamic x64: invalid DT_NEEDED library name")
+    }
+    let runpath_str = match spec.rpath {
+        .Origin => DYN_RUNPATH_ORIGIN.clone()
+        .Dir(raw_dir) => {
+            let clean_rpath = blood.dev.strip_trailing_slashes(raw_dir)
+            if !layer1_dir_linkable(clean_rpath) {
+                fail decline("dynamic x64: invalid DT_RUNPATH directory")
+            }
+            clean_rpath
+        }
+    }
+    if !dyn_cstr_ok(spec.interp) || !spec.interp.starts_with("/") {
+        fail decline("dynamic x64: invalid PT_INTERP path")
+    }
+    let start_main_sym = spec.exports.get_cloned(START_MAIN_SYMBOL) ?? fail decline("dynamic x64: missing $START_MAIN_SYMBOL export")
+    if !dyn_cstr_ok(start_main_sym) {
+        fail decline("dynamic x64: invalid $START_MAIN_SYMBOL export")
+    }
+    let n = units.len()
+    if n == 0u64 || spec.entry_slot.to_u64() >= n {
+        fail decline("dynamic x64: invalid entry slot")
+    }
+    DynSpecInfo { runpath_str: runpath_str, start_main_sym: start_main_sym }
+}
+
+priv struct DynConstPlan {
+    priv ordered: Vec<u64>, priv const_index: Map<str, u64>, priv const_lens: Vec<u64>
+    priv const_is_relro: Vec<bool>, priv max_ro_align: u64, priv max_relro_align: u64, priv const_relro_rela_count: u64
+}
+
+priv fn dyn_plan_consts(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, spec: DynamicElfSpec) -> DynConstPlan fails { blood.dev.Fallback } {
+    // Pass 1a: index constants in deterministic sorted name order.
+    let (ordered, const_index) = index_sorted_consts(
+        consts,
+        "dynamic x64",
+        "runtime export",
+        { nm => spec.exports.contains(nm) },
+    )?
+
+    // Pass 1b: validate constants, alignments, sizes, and split `.rodata` vs `.data.rel.ro`.
+    let const_lens: Vec<u64> = Vec.with_capacity(ordered.len())
+    let const_is_relro: Vec<bool> = Vec.with_capacity(ordered.len())
+    let max_ro_align: u64 = DYN_MIN_RO_ALIGN
+    let max_relro_align: u64 = DYN_MIN_RELRO_ALIGN
+    for ci in 0u64..ordered.len() {
+        let c = consts[ordered[ci]]
+        let clen = validate_const(c, units, const_index, "dynamic x64")?
+        let has_rel = c.relocs.len() != 0u64
+        if has_rel {
+            if c.align > max_relro_align { max_relro_align = c.align }
+        } else if c.align > max_ro_align {
+            max_ro_align = c.align
+        }
+        const_lens.push(clen)
+        const_is_relro.push(has_rel)
+    }
+    let const_relro_rela_count: u64 = 0u64
+    for ci in 0u64..ordered.len() {
+        const_relro_rela_count = dyn_add(const_relro_rela_count, consts[ordered[ci]].relocs.len(), ".rela.dyn")?
+    }
+    DynConstPlan {
+        ordered: ordered, const_index: const_index, const_lens: const_lens, const_is_relro: const_is_relro,
+        max_ro_align: max_ro_align, max_relro_align: max_relro_align, const_relro_rela_count: const_relro_rela_count,
+    }
+}
+
+priv struct DynUnitPlan {
+    priv unit_ro_is_relro: Vec<bool>, priv got_fns: Set<u64>, priv got_consts: Set<u64>
+    priv dyn_sym_set: Set<str>, priv stub_sym_set: Set<str>
+    priv unit_relro_rela_count: u64, priv max_relro_align: u64
+}
+
+priv fn dyn_plan_units(units: Vec<blood.dev.DevUnit>, spec: DynamicElfSpec, info: DynSpecInfo, cplan: DynConstPlan) -> DynUnitPlan fails { blood.dev.Fallback } {
+    let n = units.len()
+    let max_relro_align: u64 = cplan.max_relro_align
+    // Pass 1c: validate units and collect referenced functions, consts, dynamic symbols, and stubs.
+    let unit_ro_is_relro: Vec<bool> = Vec.filled(n, false)
+    let got_fns = Set.new<u64>()
+    let got_consts = Set.new<u64>()
+    let dyn_sym_set = Set.new<str>()
+    let stub_sym_set = Set.new<str>()
+    let _ = dyn_sym_set.insert(info.start_main_sym.clone())
+    let export_vals = spec.exports.values_view()
+    let unit_relro_rela_count: u64 = 0u64
+
+    for i in 0u64..n {
+        let u = units[i]
+        if u.entry.slot.to_u64() != i || u.code.len() == 0u64 {
+            fail decline("dynamic x64: misplaced or empty unit $i")
+        }
+        if u.data.len() != 0u64 {
+            fail decline("dynamic x64: writable data segment unsupported")
+        }
+        for r in u.relocs {
+            if r.segment is .Data { fail decline("dynamic x64: data relocation unsupported") }
+            let width: u64 = if r.kind is .Abs64 { 8u64 } else { 4u64 }
+            let limit = unit_seg_len(u, r.segment)
+            if r.at > limit || width > limit - r.at { fail decline("dynamic x64: relocation outside segment") }
+            if r.kind is .Slot32 && (r.addend != -4i64 || r.target is .Local) {
+                fail decline("dynamic x64: invalid Slot32 relocation")
+            }
+            if r.kind is .Call32 && r.addend != -4i64 {
+                fail decline("dynamic x64: invalid Call32 addend")
+            }
+            if r.kind is .Abs64 {
+                if r.segment is .Code {
+                    fail decline("dynamic x64: Abs64 relocation in .text requires TEXTREL")
+                }
+                unit_ro_is_relro[i] = true
+                if 16u64 > max_relro_align { max_relro_align = 16u64 }
+                unit_relro_rela_count = dyn_add(unit_relro_rela_count, 1u64, ".rela.dyn")?
+            }
+            match r.target {
+                .Local { segment, offset } => {
+                    if segment is .Data || offset > unit_seg_len(u, segment) {
+                        fail decline("dynamic x64: local relocation out of range")
+                    }
+                }
+                .Function(entry) => {
+                    let ti = entry.slot.to_u64()
+                    if ti >= n || units[ti].entry != entry {
+                        fail decline("dynamic x64: unknown callee slot or ABI mismatch")
+                    }
+                    if r.kind is .Slot32 { let _ = got_fns.insert(ti) }
+                }
+                .Import { provider, name } => {
+                    if provider is .Runtime && cplan.const_index.lookup(name) is .Some(cid) {
+                        if r.kind is .Call32 {
+                            fail decline("dynamic x64: invalid Call32 targeting const $name")
+                        }
+                        if r.kind is .Slot32 { let _ = got_consts.insert(cid) }
+                    } else {
+                        let dsym: view str = match dyn_resolve_ext(provider, name, spec.exports)? {
+                            .Some(ei) => export_vals[ei]
+                            .None => name
+                        }
+                        match r.kind {
+                            .Slot32 => { let _ = dyn_sym_set.insert_str_view(dsym) }
+                            .Call32 => {
+                                let _ = dyn_sym_set.insert_str_view(dsym)
+                                let _ = stub_sym_set.insert_str_view(dsym)
+                            }
+                            .Rel32 => fail decline("dynamic x64: unsupported Rel32 external import $name")
+                            .Abs64 => fail decline("dynamic x64: unsupported Abs64 external import $name")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DynUnitPlan {
+        unit_ro_is_relro: unit_ro_is_relro, got_fns: got_fns, got_consts: got_consts, dyn_sym_set: dyn_sym_set,
+        stub_sym_set: stub_sym_set, unit_relro_rela_count: unit_relro_rela_count, max_relro_align: max_relro_align,
+    }
+}
+
+priv struct DynPlan { priv const_plan: DynConstPlan, priv unit_plan: DynUnitPlan }
+
+priv struct DynTables {
+    priv sorted_stubs: Vec<str>, priv dyn_sym_index: Map<str, u64>, priv stub_index: Map<str, u64>, priv got_targets: Vec<DynGotTarget>
+    priv got_fn_slot: Map<u64, u64>, priv got_const_slot: Map<u64, u64>, priv got_sym_slot: Map<u64, u64>, priv start_main_got_idx: u64
+    priv relative_count: u64, priv glob_dat_count: u64, priv interp_bytes: Vec<u8>, priv interp_len: u64
+    priv needed_str_off: u64, priv rpath_str_off: u64, priv dynstr: binfmt.ByteSink, priv dynstr_size: u64
+    priv hash_size: u64, priv hash_buf: binfmt.ByteSink, priv dynsym_size: u64, priv dynsym_buf: binfmt.ByteSink, priv rela_size: u64
+}
+
+priv fn dyn_build_tables(spec: DynamicElfSpec, info: DynSpecInfo, plan: DynPlan) -> DynTables fails { blood.dev.Fallback } {
+    // Build deterministic `.dynsym`, `.dynstr`, `.hash`, `.got`, and call stub tables.
+    let sorted_dyn_syms = compiler.sorted_text(plan.unit_plan.dyn_sym_set.items_view())
+    let dyn_sym_index = Map.with_capacity<str, u64>(sorted_dyn_syms.len())
+    for si in 0u64..sorted_dyn_syms.len() {
+        dyn_sym_index.insert(sorted_dyn_syms[si].clone(), si + 1u64) // 0 is STN_UNDEF
+    }
+    let sorted_stubs = compiler.sorted_text(plan.unit_plan.stub_sym_set.items_view())
+    let stub_index = Map.with_capacity<str, u64>(sorted_stubs.len())
+    for ki in 0u64..sorted_stubs.len() {
+        stub_index.insert(sorted_stubs[ki].clone(), ki)
+    }
+
+    // Deterministic `.got` ordering: all RELATIVE slots (Functions, then Consts) first,
+    // then all GLOB_DAT slots (in sorted `.dynsym` order, so `blood_dev_start_main` is included).
+    let sorted_got_fns: Vec<u64> = Vec.with_capacity(plan.unit_plan.got_fns.len())
+    for ti in plan.unit_plan.got_fns.items_view() { sorted_got_fns.push(ti) }
+    sorted_got_fns.sort()
+    let sorted_got_consts: Vec<u64> = Vec.with_capacity(plan.unit_plan.got_consts.len())
+    for cid in plan.unit_plan.got_consts.items_view() { sorted_got_consts.push(cid) }
+    sorted_got_consts.sort()
+
+    let got_targets: Vec<DynGotTarget> = Vec.with_capacity(sorted_got_fns.len() + sorted_got_consts.len() + sorted_dyn_syms.len())
+    let got_fn_slot = Map.with_capacity<u64, u64>(sorted_got_fns.len())
+    for ti in sorted_got_fns {
+        got_fn_slot.insert(ti, got_targets.len())
+        got_targets.push(.Function(ti))
+    }
+    let got_const_slot = Map.with_capacity<u64, u64>(sorted_got_consts.len())
+    for cid in sorted_got_consts {
+        got_const_slot.insert(cid, got_targets.len())
+        got_targets.push(.Const(cid))
+    }
+    let got_sym_slot = Map.with_capacity<u64, u64>(sorted_dyn_syms.len())
+    for si in 0u64..sorted_dyn_syms.len() {
+        let sym_idx = si + 1u64
+        got_sym_slot.insert(sym_idx, got_targets.len())
+        got_targets.push(.DynSym(sym_idx))
+    }
+    let start_main_sym_idx = dyn_sym_index.lookup(info.start_main_sym) ?? fail decline("dynamic x64: missing $START_MAIN_SYMBOL index")
+    let start_main_got_idx = got_sym_slot.lookup(start_main_sym_idx) ?? fail decline("dynamic x64: missing $START_MAIN_SYMBOL GOT slot")
+
+    let got_rel_count = dyn_add(sorted_got_fns.len(), sorted_got_consts.len(), ".got")?
+    let relative_count = dyn_add(dyn_add(got_rel_count, plan.unit_plan.unit_relro_rela_count, ".rela.dyn")?, plan.const_plan.const_relro_rela_count, ".rela.dyn")?
+    let glob_dat_count = sorted_dyn_syms.len()
+    let total_rela_count = dyn_add(relative_count, glob_dat_count, ".rela.dyn")?
+
+    // Encode `.interp` (NUL-terminated).
+    let interp_bytes = std.bytes.of_str(spec.interp)
+    interp_bytes.push(0u8)
+    let interp_len = interp_bytes.len()
+
+    // Encode `.dynstr`.
+    let dynstr = binfmt.ByteSink.new()
+    dynstr.push_u8(0u8)
+    let needed_str_off = dynstr.len()
+    dynstr.push_bytes(std.bytes.of_str(spec.needed).view_of())
+    dynstr.push_u8(0u8)
+    let rpath_str_off = dynstr.len()
+    dynstr.push_bytes(std.bytes.of_str(info.runpath_str).view_of())
+    dynstr.push_u8(0u8)
+    let dyn_sym_name_offs: Vec<u32> = Vec.with_capacity(sorted_dyn_syms.len())
+    for nm in sorted_dyn_syms {
+        if dynstr.len() > STANDALONE_MAX_BYTES { fail decline("dynamic x64: .dynstr too large") }
+        dyn_sym_name_offs.push(dynstr.len().to_u32())
+        dynstr.push_bytes(std.bytes.of_str(nm).view_of())
+        dynstr.push_u8(0u8)
+    }
+    if dynstr.len() > STANDALONE_MAX_BYTES { fail decline("dynamic x64: .dynstr too large") }
+    let dynstr_size = dynstr.len()
+
+    // Encode `.hash` (SysV ELF hash table; `nbucket`, `nchain`, `buckets`, `chains`).
+    let nsym = 1u64 + sorted_dyn_syms.len()
+    let nbucket = if sorted_dyn_syms.len() == 0u64 { 1u64 } else { sorted_dyn_syms.len() }
+    let buckets: Vec<u32> = Vec.filled(nbucket, 0u32)
+    let chains: Vec<u32> = Vec.filled(nsym, 0u32)
+    for si in 0u64..sorted_dyn_syms.len() {
+        let sym_idx = si + 1u64
+        let h = elf_sysv_hash(std.bytes.of_str(sorted_dyn_syms[si]).view_of()).to_u64() % nbucket
+        chains[sym_idx] = buckets[h]
+        buckets[h] = sym_idx.to_u32()
+    }
+    let hash_words = dyn_add(dyn_add(2u64, nbucket, ".hash")?, nsym, ".hash")?
+    if hash_words > STANDALONE_MAX_BYTES / 4u64 { fail decline("dynamic x64: .hash too large") }
+    let hash_size = hash_words * 4u64
+    let hash_buf = binfmt.ByteSink.with_capacity(hash_size)
+    hash_buf.push_u32_le(nbucket.to_u32())
+    hash_buf.push_u32_le(nsym.to_u32())
+    for b in buckets { hash_buf.push_u32_le(b) }
+    for c in chains { hash_buf.push_u32_le(c) }
+
+    // Encode `.dynsym`.
+    if nsym > STANDALONE_MAX_BYTES / compiler.ELF_SYM_BYTES {
+        fail decline("dynamic x64: .dynsym too large")
+    }
+    let dynsym_size = nsym * compiler.ELF_SYM_BYTES
+    let dynsym_buf = binfmt.ByteSink.with_capacity(dynsym_size)
+    dynsym_buf.zeros(compiler.ELF_SYM_BYTES) // STN_UNDEF
+    let undef_info: u8 = (compiler.STB_GLOBAL << 4u8) | compiler.STT_NOTYPE
+    for name_off in dyn_sym_name_offs {
+        dyn_push_sym(mut dynsym_buf, name_off, undef_info)
+    }
+
+    if total_rela_count > STANDALONE_MAX_BYTES / compiler.ELF_RELA_BYTES {
+        fail decline("dynamic x64: .rela.dyn too large")
+    }
+    let rela_size = total_rela_count * compiler.ELF_RELA_BYTES
+    DynTables {
+        sorted_stubs: sorted_stubs, dyn_sym_index: dyn_sym_index, stub_index: stub_index, got_targets: got_targets,
+        got_fn_slot: got_fn_slot, got_const_slot: got_const_slot, got_sym_slot: got_sym_slot, start_main_got_idx: start_main_got_idx,
+        relative_count: relative_count, glob_dat_count: glob_dat_count, interp_bytes: interp_bytes, interp_len: interp_len,
+        needed_str_off: needed_str_off, rpath_str_off: rpath_str_off, dynstr: dynstr, dynstr_size: dynstr_size,
+        hash_size: hash_size, hash_buf: hash_buf, dynsym_size: dynsym_size, dynsym_buf: dynsym_buf, rela_size: rela_size,
+    }
+}
+
+priv struct DynLayout {
+    priv interp_off: u64, priv hash_off: u64, priv dynsym_off: u64, priv dynstr_off: u64, priv rela_off: u64, priv ro_off: u64
+    priv unit_ro_offs: Vec<u64>, priv unit_ro_vaddrs: Vec<u64>, priv const_offs: Vec<u64>, priv const_vaddrs: Vec<u64>
+    priv ro_size: u64, priv ro_seg_size: u64, priv text_off: u64
+    priv code_offs: Vec<u64>, priv code_vaddrs: Vec<u64>, priv stub_offs: Vec<u64>, priv stub_vaddrs: Vec<u64>, priv text_seg_size: u64
+    priv rw_off: u64, priv dyn_size: u64, priv dyn_off: u64, priv got_off: u64, priv got_size: u64, priv relro_off: u64, priv relro_size: u64
+    priv rw_end: u64, priv rw_seg_size: u64, priv max_ro_align: u64, priv max_relro_align: u64
+}
+
+priv fn dyn_layout(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, plan: DynPlan, tables: DynTables) -> DynLayout fails { blood.dev.Fallback } {
+    let n = units.len()
+    let max_ro_align = plan.const_plan.max_ro_align
+    let max_relro_align = plan.unit_plan.max_relro_align
+    // Pass 2: compute exact vaddrs and file offsets (base vaddr = 0, p_vaddr == p_offset).
+    // Segment 1 (PF_R): Ehdr, Phdr[8], .interp, .hash, .dynsym, .dynstr, .rela.dyn, .rodata.
+    let cur = binfmt.ELF64_EHDR_LEN + DYN_PHDR_COUNT * ELF64_PHDR_BYTES
+    let interp_off = cur
+    cur = dyn_add(cur, tables.interp_len, ".interp")?
+    let hash_off = dyn_align_up(cur, 8u64, ".hash")?
+    cur = dyn_add(hash_off, tables.hash_size, ".hash")?
+    let dynsym_off = dyn_align_up(cur, 8u64, ".dynsym")?
+    cur = dyn_add(dynsym_off, tables.dynsym_size, ".dynsym")?
+    let dynstr_off = cur
+    cur = dyn_add(dynstr_off, tables.dynstr_size, ".dynstr")?
+    let rela_off = dyn_align_up(cur, 8u64, ".rela.dyn")?
+    cur = dyn_add(rela_off, tables.rela_size, ".rela.dyn")?
+    let ro_off = dyn_align_up(cur, max_ro_align, ".rodata")?
+
+    let ro_cursor: u64 = 0u64
+    let unit_ro_offs: Vec<u64> = Vec.filled(n, 0u64)
+    let unit_ro_vaddrs: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0u64..n {
+        if plan.unit_plan.unit_ro_is_relro[i] { continue }
+        let ulen = units[i].rodata.len()
+        if ulen != 0u64 { ro_cursor = dyn_align_up(ro_cursor, 16u64, ".rodata")? }
+        let next = dyn_add(ro_cursor, ulen, ".rodata")?
+        unit_ro_offs[i] = ro_cursor
+        unit_ro_vaddrs[i] = dyn_add(ro_off, ro_cursor, ".rodata")?
+        ro_cursor = next
+    }
+    let const_offs: Vec<u64> = Vec.filled(plan.const_plan.ordered.len(), 0u64)
+    let const_vaddrs: Vec<u64> = Vec.filled(plan.const_plan.ordered.len(), 0u64)
+    for ci in 0u64..plan.const_plan.ordered.len() {
+        if plan.const_plan.const_is_relro[ci] { continue }
+        let c = consts[plan.const_plan.ordered[ci]]
+        let clen = plan.const_plan.const_lens[ci]
+        ro_cursor = dyn_align_up(ro_cursor, c.align, ".rodata")?
+        let next = dyn_add(ro_cursor, clen, ".rodata")?
+        const_offs[ci] = ro_cursor
+        const_vaddrs[ci] = dyn_add(ro_off, ro_cursor, ".rodata")?
+        ro_cursor = next
+    }
+    let ro_size = ro_cursor
+    let ro_seg_size = dyn_add(ro_off, ro_size, "RO segment")?
+
+    // Segment 2 (PF_R | PF_X): .text (_start, user units, optional 6-byte Call32 stubs).
+    let text_off = dyn_align_up(ro_seg_size, DYN_PAGE_SIZE, ".text")?
+    let text_cursor: u64 = DYN_START_BYTES
+    let code_offs: Vec<u64> = Vec.with_capacity(n)
+    let code_vaddrs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let ulen = units[i].code.len()
+        text_cursor = dyn_align_up(text_cursor, 16u64, ".text")?
+        let next = dyn_add(text_cursor, ulen, ".text")?
+        code_offs.push(text_cursor)
+        code_vaddrs.push(dyn_add(text_off, text_cursor, ".text")?)
+        text_cursor = next
+    }
+    let stub_offs: Vec<u64> = Vec.with_capacity(tables.sorted_stubs.len())
+    let stub_vaddrs: Vec<u64> = Vec.with_capacity(tables.sorted_stubs.len())
+    for _ in 0u64..tables.sorted_stubs.len() {
+        text_cursor = dyn_align_up(text_cursor, 16u64, ".text")?
+        let next = dyn_add(text_cursor, DYN_STUB_BYTES, ".text")?
+        stub_offs.push(text_cursor)
+        stub_vaddrs.push(dyn_add(text_off, text_cursor, ".text")?)
+        text_cursor = next
+    }
+    let text_seg_size = text_cursor
+
+    // Segment 3 (PF_R | PF_W, fully covered by PT_GNU_RELRO): .dynamic, .got, .data.rel.ro.
+    // Pad the segment end to a 4 KiB page boundary so glibc/musl `mprotect(PROT_READ)`
+    // locks every single byte of `.dynamic`, `.got`, and `.data.rel.ro` read-only.
+    let rw_off = dyn_align_up(dyn_add(text_off, text_seg_size, ".text")?, DYN_PAGE_SIZE, "RW segment")?
+    let dyn_entries: u64 = 14u64
+    let dyn_size = dyn_entries * DYN_DYN_BYTES
+    let dyn_off = rw_off
+    let got_off = dyn_align_up(dyn_add(dyn_off, dyn_size, ".dynamic")?, 8u64, ".got")?
+    if tables.got_targets.len() > STANDALONE_MAX_BYTES / 8u64 {
+        fail decline("dynamic x64: .got too large")
+    }
+    let got_size = tables.got_targets.len() * 8u64
+    let relro_off = dyn_align_up(dyn_add(got_off, got_size, ".got")?, max_relro_align, ".data.rel.ro")?
+
+    let relro_cursor: u64 = 0u64
+    for i in 0u64..n {
+        if !plan.unit_plan.unit_ro_is_relro[i] { continue }
+        let ulen = units[i].rodata.len()
+        if ulen != 0u64 { relro_cursor = dyn_align_up(relro_cursor, 16u64, ".data.rel.ro")? }
+        let next = dyn_add(relro_cursor, ulen, ".data.rel.ro")?
+        unit_ro_offs[i] = relro_cursor
+        unit_ro_vaddrs[i] = dyn_add(relro_off, relro_cursor, ".data.rel.ro")?
+        relro_cursor = next
+    }
+    for ci in 0u64..plan.const_plan.ordered.len() {
+        if !plan.const_plan.const_is_relro[ci] { continue }
+        let c = consts[plan.const_plan.ordered[ci]]
+        let clen = plan.const_plan.const_lens[ci]
+        relro_cursor = dyn_align_up(relro_cursor, c.align, ".data.rel.ro")?
+        let next = dyn_add(relro_cursor, clen, ".data.rel.ro")?
+        const_offs[ci] = relro_cursor
+        const_vaddrs[ci] = dyn_add(relro_off, relro_cursor, ".data.rel.ro")?
+        relro_cursor = next
+    }
+    let relro_size = relro_cursor
+    let rw_content_end = dyn_add(relro_off, relro_size, "RW segment")?
+    let rw_end = dyn_align_up(rw_content_end, DYN_PAGE_SIZE, "RW segment")?
+    let rw_seg_size = rw_end - rw_off
+    DynLayout {
+        interp_off: interp_off, hash_off: hash_off, dynsym_off: dynsym_off, dynstr_off: dynstr_off, rela_off: rela_off, ro_off: ro_off,
+        unit_ro_offs: unit_ro_offs, unit_ro_vaddrs: unit_ro_vaddrs, const_offs: const_offs, const_vaddrs: const_vaddrs,
+        ro_size: ro_size, ro_seg_size: ro_seg_size, text_off: text_off,
+        code_offs: code_offs, code_vaddrs: code_vaddrs, stub_offs: stub_offs, stub_vaddrs: stub_vaddrs, text_seg_size: text_seg_size,
+        rw_off: rw_off, dyn_size: dyn_size, dyn_off: dyn_off, got_off: got_off, got_size: got_size, relro_off: relro_off, relro_size: relro_size,
+        rw_end: rw_end, rw_seg_size: rw_seg_size, max_ro_align: max_ro_align, max_relro_align: max_relro_align,
+    }
+}
+
+priv fn dyn_populate_sections(units: Vec<blood.dev.DevUnit>, consts: Vec<StandaloneConst>, spec: DynamicElfSpec, plan: DynPlan, tables: DynTables, layout: DynLayout) -> (std.bytes.Bytes, std.bytes.Bytes, std.bytes.Bytes) fails { blood.dev.Fallback } {
+    let n = units.len()
+    // Pass 3: populate `.rodata`, `.data.rel.ro`, `.text`, and collect `.rela.dyn` entries.
+    let ro_buf = std.bytes.Bytes.with_capacity(layout.ro_size)
+    let relro_buf = std.bytes.Bytes.with_capacity(layout.relro_size)
+    for i in 0u64..n {
+        if units[i].rodata.len() == 0u64 { continue }
+        if plan.unit_plan.unit_ro_is_relro[i] {
+            pad_bytes(mut relro_buf, layout.unit_ro_offs[i] - relro_buf.len(), 0u8)
+            relro_buf.push_bytes(units[i].rodata.view_of())
+        } else {
+            pad_bytes(mut ro_buf, layout.unit_ro_offs[i] - ro_buf.len(), 0u8)
+            ro_buf.push_bytes(units[i].rodata.view_of())
+        }
+    }
+    for ci in 0u64..plan.const_plan.ordered.len() {
+        let c = consts[plan.const_plan.ordered[ci]]
+        let clen = plan.const_plan.const_lens[ci]
+        if plan.const_plan.const_is_relro[ci] {
+            pad_bytes(mut relro_buf, layout.const_offs[ci] - relro_buf.len(), 0u8)
+            if clen != 0u64 { relro_buf.push_bytes(c.bytes.view_of()) }
+        } else {
+            pad_bytes(mut ro_buf, layout.const_offs[ci] - ro_buf.len(), 0u8)
+            if c.zeroed {
+                pad_bytes(mut ro_buf, clen, 0u8)
+            } else if clen != 0u64 {
+                ro_buf.push_bytes(c.bytes.view_of())
+            }
+        }
+    }
+
+    let text_buf = std.bytes.Bytes.with_capacity(layout.text_seg_size)
+    let start_main_got_vaddr = layout.got_off + tables.start_main_got_idx * 8u64
+    dyn_push_start_stub(mut text_buf, layout.text_off, layout.code_vaddrs[spec.entry_slot.to_u64()], start_main_got_vaddr, spec.ret_u8)?
+    for i in 0u64..n {
+        pad_bytes(mut text_buf, layout.code_offs[i] - text_buf.len(), 0xccu8)
+        text_buf.push_bytes(units[i].code.view_of())
+    }
+    for ki in 0u64..tables.sorted_stubs.len() {
+        pad_bytes(mut text_buf, layout.stub_offs[ki] - text_buf.len(), 0xccu8)
+        let sym_idx = tables.dyn_sym_index.lookup(tables.sorted_stubs[ki]) ?? fail decline("dynamic x64: missing stub symbol")
+        let gidx = tables.got_sym_slot.lookup(sym_idx) ?? fail decline("dynamic x64: missing stub GOT slot")
+        dyn_push_call_stub(mut text_buf, layout.stub_vaddrs[ki], layout.got_off + gidx * 8u64)?
+    }
+    (ro_buf, relro_buf, text_buf)
+}
+
+priv fn dyn_got_relas(tables: DynTables, layout: DynLayout) -> (Vec<DynRela>, Vec<DynRela>) fails { blood.dev.Fallback } {
+    let rel_relas: Vec<DynRela> = Vec.with_capacity(tables.relative_count)
+    let glob_relas: Vec<DynRela> = Vec.with_capacity(tables.glob_dat_count)
+    for g in 0u64..tables.got_targets.len() {
+        let slot_vaddr = layout.got_off + g * 8u64
+        match tables.got_targets[g] {
+            .Function(ti) => {
+                rel_relas.push(DynRela {
+                    offset: slot_vaddr,
+                    sym: 0u64,
+                    kind: R_X86_64_RELATIVE,
+                    addend: dyn_addend_i64(layout.code_vaddrs[ti], "GOT function")?,
+                })
+            }
+            .Const(cid) => {
+                rel_relas.push(DynRela {
+                    offset: slot_vaddr,
+                    sym: 0u64,
+                    kind: R_X86_64_RELATIVE,
+                    addend: dyn_addend_i64(layout.const_vaddrs[cid], "GOT const")?,
+                })
+            }
+            .DynSym(sym_idx) => {
+                glob_relas.push(DynRela {
+                    offset: slot_vaddr,
+                    sym: sym_idx,
+                    kind: R_X86_64_GLOB_DAT,
+                    addend: 0i64,
+                })
+            }
+        }
+    }
+    (rel_relas, glob_relas)
+}
+
+priv fn dyn_apply_unit_relocations(
+    units: Vec<blood.dev.DevUnit>,
+    spec: DynamicElfSpec,
+    plan: DynPlan,
+    tables: DynTables,
+    layout: DynLayout,
+    mut ro_buf: std.bytes.Bytes,
+    mut relro_buf: std.bytes.Bytes,
+    mut text_buf: std.bytes.Bytes,
+    mut rel_relas: Vec<DynRela>,
+) fails { blood.dev.Fallback } {
+    let n = units.len()
+    let export_vals = spec.exports.values_view()
+    let occupied = Set.new<u64>()
+    for i in 0u64..n {
+        let u = units[i]
+        let ro_relro = plan.unit_plan.unit_ro_is_relro[i]
+        for r in u.relocs {
+            let width: u64 = if r.kind is .Abs64 { 8u64 } else { 4u64 }
+            let is_code = r.segment is .Code
+            let seg_vaddr = if is_code { layout.code_vaddrs[i] } else { layout.unit_ro_vaddrs[i] }
+            let seg_off = if is_code { layout.code_offs[i] } else { layout.unit_ro_offs[i] }
+            let patch_vaddr = seg_vaddr + r.at
+            for j in 0u64..width {
+                if !occupied.insert(patch_vaddr + j) {
+                    fail decline("dynamic x64: overlapping relocations")
+                }
+            }
+            let target_vaddr: u64 = match r.target {
+                .Local { segment, offset } => (if segment is .Code { layout.code_vaddrs[i] } else { layout.unit_ro_vaddrs[i] }) + offset
+                .Function(entry) => {
+                    let ti = entry.slot.to_u64()
+                    if r.kind is .Slot32 {
+                        let gidx = tables.got_fn_slot.lookup(ti) ?? fail decline("dynamic x64: missing function GOT slot")
+                        layout.got_off + gidx * 8u64
+                    } else {
+                        layout.code_vaddrs[ti]
+                    }
+                }
+                .Import { provider, name } => {
+                    if provider is .Runtime && plan.const_plan.const_index.lookup(name) is .Some(cid) {
+                        if r.kind is .Slot32 {
+                            let gidx = tables.got_const_slot.lookup(cid) ?? fail decline("dynamic x64: missing const GOT slot")
+                            layout.got_off + gidx * 8u64
+                        } else {
+                            layout.const_vaddrs[cid]
+                        }
+                    } else {
+                        let dsym: view str = match dyn_resolve_ext(provider, name, spec.exports)? {
+                            .Some(ei) => export_vals[ei]
+                            .None => name
+                        }
+                        if r.kind is .Slot32 {
+                            let sym_idx = tables.dyn_sym_index.lookup(dsym) ?? fail decline("dynamic x64: missing symbol index")
+                            let gidx = tables.got_sym_slot.lookup(sym_idx) ?? fail decline("dynamic x64: missing symbol GOT slot")
+                            layout.got_off + gidx * 8u64
+                        } else {
+                            let ki = tables.stub_index.lookup(dsym) ?? fail decline("dynamic x64: missing call stub")
+                            layout.stub_vaddrs[ki]
+                        }
+                    }
+                }
+            }
+            let value = adjusted(target_vaddr, r.addend)?
+            let buf_at = seg_off + r.at
+            if r.kind is .Abs64 {
+                relro_buf.put_u64_le(buf_at, 0u64)
+                rel_relas.push(DynRela {
+                    offset: patch_vaddr,
+                    sym: 0u64,
+                    kind: R_X86_64_RELATIVE,
+                    addend: dyn_addend_i64(value, "unit rodata")?,
+                })
+            } else {
+                let disp = rel32(value, patch_vaddr)?
+                if is_code {
+                    text_buf.put_u32_le(buf_at, disp)
+                } else if ro_relro {
+                    relro_buf.put_u32_le(buf_at, disp)
+                } else {
+                    ro_buf.put_u32_le(buf_at, disp)
+                }
+            }
+        }
+    }
+}
+
+priv fn dyn_apply_const_relocations(consts: Vec<StandaloneConst>, plan: DynPlan, layout: DynLayout, mut relro_buf: std.bytes.Bytes, mut rel_relas: Vec<DynRela>) fails { blood.dev.Fallback } {
+    for ci in 0u64..plan.const_plan.ordered.len() {
+        let c = consts[plan.const_plan.ordered[ci]]
+        let seg_off = layout.const_offs[ci]
+        let seg_vaddr = layout.const_vaddrs[ci]
+        for r in c.relocs {
+            let target_vaddr: u64 = match r.target {
+                .Const(target_name) => {
+                    let tid = plan.const_plan.const_index.lookup(target_name) ?? fail decline("dynamic x64: missing const $target_name")
+                    layout.const_vaddrs[tid]
+                }
+                .Function(entry) => layout.code_vaddrs[entry.slot.to_u64()]
+                .Local(offset) => seg_vaddr + offset
+            }
+            let value = adjusted(target_vaddr, r.addend)?
+            relro_buf.put_u64_le(seg_off + r.at, 0u64)
+            rel_relas.push(DynRela {
+                offset: seg_vaddr + r.at,
+                sym: 0u64,
+                kind: R_X86_64_RELATIVE,
+                addend: dyn_addend_i64(value, "const")?,
+            })
+        }
+    }
+}
+
+priv fn dyn_apply_relocations(
+    units: Vec<blood.dev.DevUnit>,
+    consts: Vec<StandaloneConst>,
+    spec: DynamicElfSpec,
+    plan: DynPlan,
+    tables: DynTables,
+    layout: DynLayout,
+    mut ro_buf: std.bytes.Bytes,
+    mut relro_buf: std.bytes.Bytes,
+    mut text_buf: std.bytes.Bytes,
+) -> binfmt.ByteSink fails { blood.dev.Fallback } {
+    let (rel_relas, glob_relas) = dyn_got_relas(tables, layout)?
+    dyn_apply_unit_relocations(units, spec, plan, tables, layout, mut ro_buf, mut relro_buf, mut text_buf, mut rel_relas)?
+    dyn_apply_const_relocations(consts, plan, layout, mut relro_buf, mut rel_relas)?
+    rel_relas.sort_by(|a: DynRela, b: DynRela| -> Ordering { a.offset.cmp(b.offset) })
+    glob_relas.sort_by(|a: DynRela, b: DynRela| -> Ordering { a.offset.cmp(b.offset) })
+
+    let rela_buf = binfmt.ByteSink.with_capacity(tables.rela_size)
+    for r in rel_relas { dyn_push_rela(mut rela_buf, r) }
+    for r in glob_relas { dyn_push_rela(mut rela_buf, r) }
+    rela_buf
+}
+
+priv fn dyn_encode_image(tables: DynTables, layout: DynLayout, ro_buf: std.bytes.Bytes, relro_buf: std.bytes.Bytes, text_buf: std.bytes.Bytes, rela_buf: binfmt.ByteSink) -> Vec<u8> fails { blood.dev.Fallback } {
+    // Encode `.dynamic`.
+    let dyn_buf = binfmt.ByteSink.with_capacity(layout.dyn_size)
+    dyn_push_dyn(mut dyn_buf, binfmt.DT_NEEDED, tables.needed_str_off)
+    dyn_push_dyn(mut dyn_buf, DT_RUNPATH, tables.rpath_str_off)
+    dyn_push_dyn(mut dyn_buf, DT_FLAGS, DF_BIND_NOW)
+    dyn_push_dyn(mut dyn_buf, DT_FLAGS_1, DF_1_NOW | DF_1_PIE)
+    dyn_push_dyn(mut dyn_buf, DT_HASH, layout.hash_off)
+    dyn_push_dyn(mut dyn_buf, DT_SYMTAB, layout.dynsym_off)
+    dyn_push_dyn(mut dyn_buf, DT_SYMENT, compiler.ELF_SYM_BYTES)
+    dyn_push_dyn(mut dyn_buf, binfmt.DT_STRTAB, layout.dynstr_off)
+    dyn_push_dyn(mut dyn_buf, binfmt.DT_STRSZ, tables.dynstr_size)
+    dyn_push_dyn(mut dyn_buf, DT_RELA, layout.rela_off)
+    dyn_push_dyn(mut dyn_buf, DT_RELASZ, tables.rela_size)
+    dyn_push_dyn(mut dyn_buf, DT_RELAENT, compiler.ELF_RELA_BYTES)
+    dyn_push_dyn(mut dyn_buf, DT_RELACOUNT, tables.relative_count)
+    dyn_push_dyn(mut dyn_buf, DT_NULL, 0u64)
+
+    // Pass 4: encode `.shstrtab` and assemble the full ELF64 image.
+    let shstr = binfmt.ByteSink.new()
+    shstr.push_u8(0u8)
+    let n_interp = shstr.len().to_u32(); shstr.push_bytes(b".interp"); shstr.push_u8(0u8)
+    let n_hash = shstr.len().to_u32(); shstr.push_bytes(b".hash"); shstr.push_u8(0u8)
+    let n_dynsym = shstr.len().to_u32(); shstr.push_bytes(b".dynsym"); shstr.push_u8(0u8)
+    let n_dynstr = shstr.len().to_u32(); shstr.push_bytes(b".dynstr"); shstr.push_u8(0u8)
+    let n_rela = shstr.len().to_u32(); shstr.push_bytes(b".rela.dyn"); shstr.push_u8(0u8)
+    let n_ro = shstr.len().to_u32(); shstr.push_bytes(b".rodata"); shstr.push_u8(0u8)
+    let n_text = shstr.len().to_u32(); shstr.push_bytes(b".text"); shstr.push_u8(0u8)
+    let n_dyn = shstr.len().to_u32(); shstr.push_bytes(b".dynamic"); shstr.push_u8(0u8)
+    let n_got = shstr.len().to_u32(); shstr.push_bytes(b".got"); shstr.push_u8(0u8)
+    let n_relro = shstr.len().to_u32(); shstr.push_bytes(b".data.rel.ro"); shstr.push_u8(0u8)
+    let n_shstr = shstr.len().to_u32(); shstr.push_bytes(b".shstrtab"); shstr.push_u8(0u8)
+
+    let shstr_off = layout.rw_end
+    let shoff = dyn_align_up(dyn_add(shstr_off, shstr.len(), ".shstrtab")?, 8u64, "section headers")?
+    let total = dyn_add(shoff, DYN_SHDR_COUNT * compiler.ELF_SHDR_BYTES, "ELF image")?
+    let out = elf_push_ehdr(
+        total, binfmt.ET_DYN, layout.text_off, shoff,
+        ELF64_PHDR_BYTES, DYN_PHDR_COUNT, DYN_SHDR_COUNT, 11u16,
+    )
+
+    // Program headers (8).
+    let phdr_bytes = DYN_PHDR_COUNT * ELF64_PHDR_BYTES
+    dyn_push_phdr(
+        mut out, PT_PHDR, PF_R, binfmt.ELF64_EHDR_LEN, binfmt.ELF64_EHDR_LEN,
+        phdr_bytes, phdr_bytes, 8u64,
+    )
+    dyn_push_phdr(mut out, binfmt.PT_INTERP, PF_R, layout.interp_off, layout.interp_off, tables.interp_len, tables.interp_len, 1u64)
+    dyn_push_phdr(mut out, binfmt.PT_LOAD, PF_R, 0u64, 0u64, layout.ro_seg_size, layout.ro_seg_size, DYN_PAGE_SIZE)
+    dyn_push_phdr(
+        mut out, binfmt.PT_LOAD, PF_R | binfmt.PF_X, layout.text_off, layout.text_off,
+        layout.text_seg_size, layout.text_seg_size, DYN_PAGE_SIZE,
+    )
+    dyn_push_phdr(mut out, binfmt.PT_LOAD, PF_R | PF_W, layout.rw_off, layout.rw_off, layout.rw_seg_size, layout.rw_seg_size, DYN_PAGE_SIZE)
+    dyn_push_phdr(mut out, binfmt.PT_DYNAMIC, PF_R | PF_W, layout.dyn_off, layout.dyn_off, layout.dyn_size, layout.dyn_size, 8u64)
+    dyn_push_phdr(mut out, PT_GNU_STACK, PF_R | PF_W, 0u64, 0u64, 0u64, 0u64, 16u64)
+    dyn_push_phdr(mut out, PT_GNU_RELRO, PF_R, layout.rw_off, layout.rw_off, layout.rw_seg_size, layout.rw_seg_size, 1u64)
+
+    // Segment payloads.
+    out.zeros(layout.interp_off - out.len())
+    out.push_bytes(tables.interp_bytes.view_of())
+    out.zeros(layout.hash_off - out.len())
+    out.push_bytes(tables.hash_buf.view())
+    out.zeros(layout.dynsym_off - out.len())
+    out.push_bytes(tables.dynsym_buf.view())
+    out.zeros(layout.dynstr_off - out.len())
+    out.push_bytes(tables.dynstr.view())
+    out.zeros(layout.rela_off - out.len())
+    out.push_bytes(rela_buf.view())
+    out.zeros(layout.ro_off - out.len())
+    out.push_bytes(ro_buf.view_of())
+
+    out.zeros(layout.text_off - out.len())
+    out.push_bytes(text_buf.view_of())
+
+    out.zeros(layout.dyn_off - out.len())
+    out.push_bytes(dyn_buf.view())
+    out.zeros(layout.got_off - out.len())
+    out.zeros(layout.got_size)
+    out.zeros(layout.relro_off - out.len())
+    out.push_bytes(relro_buf.view_of())
+    out.zeros(layout.rw_end - out.len())
+
+    out.push_bytes(shstr.view())
+    out.zeros(shoff - out.len())
+
+    // Section headers (12).
+    let rw_flags = compiler.SHF_ALLOC | SHF_WRITE
+    dyn_push_shdr(mut out, DynShdrSpec { name: 0u32, sh_type: 0u32, flags: 0u64, addr: 0u64, offset: 0u64, size: 0u64, link: 0u32, info: 0u32, addralign: 0u64, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_interp, sh_type: compiler.SHT_PROGBITS, flags: compiler.SHF_ALLOC, addr: layout.interp_off, offset: layout.interp_off, size: tables.interp_len, link: 0u32, info: 0u32, addralign: 1u64, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_hash, sh_type: SHT_HASH, flags: compiler.SHF_ALLOC, addr: layout.hash_off, offset: layout.hash_off, size: tables.hash_size, link: 3u32, info: 0u32, addralign: 8u64, entsize: 4u64 })
+    dyn_push_shdr(mut out, DynShdrSpec {
+        name: n_dynsym, sh_type: binfmt.SHT_DYNSYM, flags: compiler.SHF_ALLOC,
+        addr: layout.dynsym_off, offset: layout.dynsym_off, size: tables.dynsym_size,
+        link: 4u32, info: 1u32, addralign: 8u64, entsize: compiler.ELF_SYM_BYTES,
+    })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_dynstr, sh_type: compiler.SHT_STRTAB, flags: compiler.SHF_ALLOC, addr: layout.dynstr_off, offset: layout.dynstr_off, size: tables.dynstr_size, link: 0u32, info: 0u32, addralign: 1u64, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_rela, sh_type: compiler.SHT_RELA, flags: compiler.SHF_ALLOC, addr: layout.rela_off, offset: layout.rela_off, size: tables.rela_size, link: 3u32, info: 0u32, addralign: 8u64, entsize: compiler.ELF_RELA_BYTES })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_ro, sh_type: compiler.SHT_PROGBITS, flags: compiler.SHF_ALLOC, addr: layout.ro_off, offset: layout.ro_off, size: layout.ro_size, link: 0u32, info: 0u32, addralign: layout.max_ro_align, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_text, sh_type: compiler.SHT_PROGBITS, flags: compiler.SHF_ALLOC | compiler.SHF_EXECINSTR, addr: layout.text_off, offset: layout.text_off, size: layout.text_seg_size, link: 0u32, info: 0u32, addralign: 16u64, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_dyn, sh_type: SHT_DYNAMIC, flags: rw_flags, addr: layout.dyn_off, offset: layout.dyn_off, size: layout.dyn_size, link: 4u32, info: 0u32, addralign: 8u64, entsize: DYN_DYN_BYTES })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_got, sh_type: compiler.SHT_PROGBITS, flags: rw_flags, addr: layout.got_off, offset: layout.got_off, size: layout.got_size, link: 0u32, info: 0u32, addralign: 8u64, entsize: 8u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_relro, sh_type: compiler.SHT_PROGBITS, flags: rw_flags, addr: layout.relro_off, offset: layout.relro_off, size: layout.relro_size, link: 0u32, info: 0u32, addralign: layout.max_relro_align, entsize: 0u64 })
+    dyn_push_shdr(mut out, DynShdrSpec { name: n_shstr, sh_type: compiler.SHT_STRTAB, flags: 0u64, addr: 0u64, offset: shstr_off, size: shstr.len(), link: 0u32, info: 0u32, addralign: 1u64, entsize: 0u64 })
+
+    out.into_vec()
+}
+
+/// Encode `units` and `consts` as a deterministic, W^X, Full-RELRO, zero-`TEXTREL`
+/// Linux x86-64 PIE (`ET_DYN`) executable entering `units[spec.entry_slot]` via
+/// `blood_dev_start_main` in `spec.needed`.
+pub fn dynamic_elf(
+    units: Vec<blood.dev.DevUnit>,
+    consts: Vec<StandaloneConst>,
+    spec: DynamicElfSpec,
+) -> Vec<u8> fails { blood.dev.Fallback } {
+    let info = dyn_validate_spec(units, spec)?
+    let cplan = dyn_plan_consts(units, consts, spec)?
+    let uplan = dyn_plan_units(units, spec, info, cplan)?
+    let plan = DynPlan { const_plan: cplan, unit_plan: uplan }
+    let tables = dyn_build_tables(spec, info, plan)?
+    let layout = dyn_layout(units, consts, plan, tables)?
+    let (ro_buf, relro_buf, text_buf) = dyn_populate_sections(units, consts, spec, plan, tables, layout)?
+    let rela_buf = dyn_apply_relocations(units, consts, spec, plan, tables, layout, mut ro_buf, mut relro_buf, mut text_buf)?
+    dyn_encode_image(tables, layout, ro_buf, relro_buf, text_buf, rela_buf)?
+}

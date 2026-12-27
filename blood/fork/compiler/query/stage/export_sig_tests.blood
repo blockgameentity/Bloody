@@ -1,0 +1,903 @@
+namespace blood.query;
+
+/// Minimal `std.ffi` surface for K2 `@export` / `extern service` transitive-dependency tests.
+priv const EXPORT_STD_FFI: str = """
+namespace std.ffi;
+
+@derive(Copy)
+@repr(transparent)
+pub struct CSize { priv bits: i64 }
+
+@derive(Copy)
+@repr(transparent)
+pub struct CSsize { priv bits: i64 }
+
+@derive(Copy)
+@repr(transparent)
+pub struct Ptr<T> { priv addr: u64 }
+
+@derive(Copy)
+@repr(transparent)
+pub struct CFn<F> { priv addr: u64 }
+"""
+
+/// Check `app_src` against the minimal vouched `std.ffi` fixture in `/store` using `request`.
+priv fn export_check_with_ffi(app_src: str, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault } {
+    let owner = blood.store_v2.recover_tip("/store")?
+    let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: true }
+    let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: true }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    names.insert(app_pkg.id, "app")
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg.clone(), app_pkg.clone()]
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/ffi.blood", batch: "std", text: EXPORT_STD_FFI } }
+            .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app_src.clone() } }
+        ]
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let req = request.clone()
+    req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+    req.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
+    QuerySession.check(move owner, req)?
+}
+
+/// Assert `session` failed with an `ExternSignature` diagnostic on `item_suffix`.
+priv fn assert_export_rejected(session: QuerySession, item_suffix: str, message: str = "") fails { blood_core.ReadFault } {
+    assert !session.is_clean() && session.result.issues.len() != 0
+    let matched = for issue in session.result.issues {
+        let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+        if fault.item.ends_with(item_suffix) && fault.why is .Rejected { diags } &&
+            diags.len() != 0 && diags[0].code is .ExternSignature &&
+            (message == "" || (diags[0].site is .Decl { part: .Op { index: 0 } } &&
+                diags[0].args[0] is .Word { text } && text.contains("@c_symbol(") && text.contains(message))) {
+            break true
+        }
+    } else { false }
+    assert matched
+}
+
+test "check rejects a fixed array C out-parameter in direct and layer calls" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let body = "{ let values: [f64; 3] = [0.0; 3]; let _ = Sys.load(mut values, 3); values[0] }"
+            let callers = """
+                fn direct() -> f64 needs { Sys } $body
+                service Gauge { fn load() -> f64 }
+                layer Mac: Gauge needs { Sys } { fn load() -> f64 $body }
+                """
+            let service = "namespace app\nextern service Sys { fn load(mut out: [f64; 3], n: i32) -> i32 = \"getloadavg\" }"
+            let session = export_check_with_ffi("$service\n$callers", req)?
+            assert session.result.issues.len() == 2
+            let rejected = Set.new<str>()
+            for issue in session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                assert fault.stage is .Check && fault.why is .Rejected { diags } && diags.len() != 0
+                    && diags[0].code is .ExternSignature && diags[0].site is .Expr
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert msg.contains("Sys.load parameter 1 (mut)") && msg.contains("fixed-size arrays")
+                assert msg.contains("@ptr mut out: [T]") && msg.contains("size_t")
+                let _ = rejected.insert(fault.item)
+            }
+            assert rejected.contains("app.direct") && rejected.contains("app.Mac")
+            let fixed = "namespace app\nextern service Sys { fn load(@ptr mut out: [f64], n: i32) -> i32 = \"getloadavg\" }"
+            assert export_check_with_ffi("$fixed\n$callers", req)?.is_clean()
+        }
+    }
+}
+
+test "c_symbol: a typed CFn must agree with the Blood definition of its C name" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let service = """
+                namespace app
+                extern service C {
+                    @c_symbol("on_value") fn address() -> std.ffi.CFn<fn(u32) -> u32>
+                }
+
+                """
+            // Keep the service unchanged across edits, including an initially external symbol.
+            assert export_check_with_ffi(service, req)?.is_clean()
+            let callback = "@c_fn(\"on_value\") priv fn implementation"
+            let good = "${callback}(x: u32) -> u32 { x }"
+            assert export_check_with_ffi("$service$good", req)?.is_clean()
+            let cases: Vec<(str, str)> = [
+                ("${callback}(x: f32) -> u32 { 0 }", "parameter 1 is u32 in the CFn and f32"),
+                ("${callback}() -> u32 { 0 }", "definition takes 0"),
+                ("${callback}(x: u32, y: u32) -> u32 { x }", "definition takes 2"),
+                ("${callback}(mut x: u32) -> u32 { x }", "passing convention"),
+                ("@export(\"on_value\") fn implementation(x: u32) -> i32 { 0 }", "return type"),
+            ]
+            for (definition, message) in cases {
+                assert_export_rejected(export_check_with_ffi("$service$definition", req)?, "app.C", message)?
+            }
+            let duplicate = "@c_fn(\"on_value\") fn second(x: i32) -> u32 { 0 }"
+            assert_export_rejected(export_check_with_ffi("$service$good\n$duplicate", req)?, "app.C", "parameter 1")?
+            assert export_check_with_ffi(service, req)?.is_clean()
+            // A mask-only edit brings the mismatched prototype into scope on wasm.
+            req.parameters.insert(close_target_key(), blood_core.packed(CloseTarget { triple: "wasm32-unknown-unknown" }))
+            assert export_check_with_ffi("$service@target(os: \"linux\") $duplicate", req)?.is_clean()
+            assert_export_rejected(export_check_with_ffi("$service@target(os: \"wasm\") $duplicate", req)?, "app.C", "parameter 1")?
+        }
+    }
+}
+
+test "a target-restricted C definition satisfies extern calls only on its OS" {
+    for triple in ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let pkgs: Vec<(str, blood.PkgMeta)> = [("app", csym_pkg("pkg/app", true))]
+                let src = """
+                    namespace app
+                    extern service Host { fn answer() -> u32 = "host_answer"; }
+                    @c_fn("host_answer") @target(os: "linux") priv fn answer() -> u32 { 41 }
+                    @export("run") pub fn run() -> u32 { provide { Host } { Host.answer() + 1 } }
+                    """
+                let (owner, ids) = csym_import(pkgs, [("pkg/app/src/main.blood", "app", src)])?
+                let run = ids.get_cloned("app:app.run") ?? fail NotFound {}
+                let answer = ids.get_cloned("app:app.answer") ?? fail NotFound {}
+                let prod = member_product(run, .Link)
+                let target = CloseTarget { triple: triple.clone(), exports: [run], ffi_packages: ["app"] }
+                let req = csym_req([prod], pkgs, target, "/cache", 1)
+                let cs = QuerySession.check(move owner, req)?
+                assert cs.is_clean()
+                assert csym_has_unit(cs.selected_link(prod)?, answer) == (triple == "x86_64-unknown-linux-gnu")
+            }
+        }
+    }
+}
+
+test "c_symbol: compare nominal identities and nested arguments across signature tables" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let service = """
+                namespace app
+                @derive(Copy) @repr(C) struct A { n: u32 }
+                @derive(Copy) @repr(C) struct B { n: u32 }
+                extern service C {
+                    @c_symbol("on_record") fn address() -> std.ffi.CFn<fn(std.ffi.Ptr<A>)>
+                }
+                @export("on_record")
+
+                """
+            assert export_check_with_ffi("${service}fn callback(x: std.ffi.Ptr<A>) {}", req)?.is_clean()
+            assert_export_rejected(export_check_with_ffi("${service}fn callback(x: std.ffi.Ptr<B>) {}", req)?, "app.C")?
+        }
+    }
+}
+
+test "c_symbol: a local callback overrides a dependency and a root can supply its dependency's callback" {
+    for (local, granted) in [(true, true), (false, true), (false, false)] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let dep = csym_pkg("pkg/dep", false)
+                let app = csym_pkg("pkg/app", true)
+                if granted { app.allow_ffi_deps.push(dep.id) }
+                let pkgs: Vec<(str, blood.PkgMeta)> = [("app", app), ("dep", dep), ("other", csym_pkg("pkg/other", true))]
+                let service = "pub extern service C { @c_symbol(\"on_value\") fn address() -> std.ffi.CFn<fn(u32) -> u32> }"
+                let good = "@c_fn(\"on_value\") fn good(x: u32) -> u32 { x }"
+                let bad = "@c_fn(\"on_value\") fn bad(x: f32) -> u32 { 0 }"
+                let app_src = if local { "namespace app\n$service\n$good" } else { "namespace app\n$bad" }
+                let dep_src = if local { "namespace dep\n$bad" } else { "namespace dep\n$service" }
+                let (owner, ids) = csym_import(pkgs, [
+                    ("pkg/dep/src/dep.blood", "dep", dep_src),
+                    ("pkg/app/src/app.blood", "app", app_src),
+                    ("pkg/other/src/other.blood", "other", "namespace other\n$bad"),
+                ])?
+                let id = ids.get_cloned(if local { "app:C" } else { "dep:C" }) ?? fail NotFound {}
+                let req = csym_req([member_product(id, .Check)], pkgs, CloseTarget { triple: "aarch64-apple-darwin" }, "/cache", 1)
+                let session = QuerySession.check(move owner, req)?
+                if local || !granted { assert session.is_clean() } else { assert_export_rejected(session, "dep.C", "parameter 1")? }
+            }
+        }
+    }
+}
+
+test "export contract closes transitive field types: CSize, nested records, 3-level nesting, and extern service" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+
+            // 1. Direct CSize field without naming std.ffi.CSize in bridge's signature.
+            let csize_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct Inner { len: std.ffi.CSize, salt: u64 }
+                @export("bridge")
+                fn bridge(move x: Inner) -> Inner { x }
+                """
+            assert export_check_with_ffi(csize_src, req)?.is_clean()
+
+            // 2. Nested @repr(C) struct without naming Inner in bridge's signature.
+            let nested_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct Inner { a: u64, b: u64 }
+                @derive(Copy)
+                @repr(C)
+                struct Outer { inner: Inner, tag: u32 }
+                @export("bridge")
+                fn bridge(move x: Outer) -> Outer { x }
+                """
+            assert export_check_with_ffi(nested_src, req)?.is_clean()
+
+            // 3. Three-level nesting ending in std.ffi.CSsize.
+            let deep_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct C { len: std.ffi.CSsize }
+                @derive(Copy)
+                @repr(C)
+                struct B { c: C, pad: u32 }
+                @derive(Copy)
+                @repr(C)
+                struct A { b: B, tag: u64 }
+                @export("deep")
+                fn deep(move x: A) -> A { x }
+                """
+            assert export_check_with_ffi(deep_src, req)?.is_clean()
+
+            // 4. `extern service` using nested Outer / Inner { len: CSize }, both declared and called.
+            let extern_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct Inner { len: std.ffi.CSize, salt: u64 }
+                @derive(Copy)
+                @repr(C)
+                struct Outer { inner: Inner, tag: u32 }
+                extern service S {
+                    fn f(move x: Outer) -> Outer = "c_f";
+                    fn g(x: Inner) -> Inner = "c_g";
+                }
+                fn call_s(move x: Outer) -> Outer needs { S } { S.f(x) }
+                """
+            assert export_check_with_ffi(extern_src, req)?.is_clean()
+        }
+    }
+}
+
+test "export contract K2 invalidation: editing only Inner rejects bridge identically on warm and cold DBs" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+
+            let tail = """
+                @derive(Copy)
+                @repr(C)
+                struct Outer { inner: Inner, tag: u32 }
+                @export("bridge")
+                fn bridge(move x: Outer) -> Outer { x }
+                fn carry(x: Outer) -> Outer { x }
+                """
+            let good_inner = "@derive(Copy)\n@repr(C)\nstruct Inner { a: u64, b: u64 }\n"
+            let no_repr_inner = "@derive(Copy)\nstruct Inner { a: u64, b: u64 }\n"
+            let str_inner = "@repr(C)\nstruct Inner { a: u64, s: str }\n"
+
+            let green = real_check("${good_inner}${tail}", req)?
+            assert green.is_clean()
+            let ids = shell_ids(mut green)
+            let inner_id = ids.get_cloned("Inner") ?? fail NotFound {}
+            let outer_id = ids.get_cloned("Outer") ?? fail NotFound {}
+            let bridge_id = ids.get_cloned("bridge") ?? fail NotFound {}
+            let carry_id = ids.get_cloned("carry") ?? fail NotFound {}
+
+            // `@export` bridge records `.Fields` reads on both Outer and transitive Inner;
+            // ordinary `carry` still reads only Outer's shell (nominal-shell cutoff intact).
+            let (b_outer_sig, b_outer_fields) = shell_reads(mut green, req, bridge_id, .Contract, outer_id)?
+            let (b_inner_sig, b_inner_fields) = shell_reads(mut green, req, bridge_id, .Contract, inner_id)?
+            assert b_outer_sig && b_outer_fields && b_inner_sig && b_inner_fields
+            let (c_outer_sig, c_outer_fields) = shell_reads(mut green, req, carry_id, .Contract, outer_id)?
+            assert c_outer_sig && !c_outer_fields
+
+            // Warm edit 1: drop `@repr(C)` on Inner only -> bridge must be rejected.
+            let warm_no_repr = real_check("${no_repr_inner}${tail}", req)?
+            assert_export_rejected(warm_no_repr, "bridge")?
+            let cold_req = QueryRequest { mode: .Cold, ..req.clone() }
+            let cold_no_repr = real_check("${no_repr_inner}${tail}", cold_req)?
+            assert_export_rejected(cold_no_repr, "bridge")?
+
+            // Restore good Inner -> warm check passes again.
+            assert real_check("${good_inner}${tail}", req)?.is_clean()
+
+            // Warm edit 2: start from affine (non-Copy) `@repr(C)` structs so adding `s: str`
+            // touches ONLY `Inner` (leaving `Outer` and `bridge` byte-for-byte unchanged).
+            let affine_tail = """
+                @repr(C)
+                struct Outer { inner: Inner, tag: u32 }
+                @export("bridge")
+                fn bridge(move x: Outer) -> Outer { x }
+                """
+            let affine_good = "@repr(C)\nstruct Inner { a: u64, b: u64 }\n"
+            assert real_check("${affine_good}${affine_tail}", req)?.is_clean()
+            let warm_str = real_check("${str_inner}${affine_tail}", req)?
+            assert_export_rejected(warm_str, "bridge")?
+            let cold_str = real_check("${str_inner}${affine_tail}", cold_req)?
+            assert_export_rejected(cold_str, "bridge")?
+        }
+    }
+}
+
+test "export contract cycle safety and typed pointer transitive pointee checks" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+
+            // Self-recursive and mutually recursive pointer-mediated `@repr(C)` structs terminate cleanly.
+            let cyclic_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct Node { next: std.ffi.Ptr<Node>, val: u64 }
+                @export("walk")
+                fn walk(x: Node) -> u64 { x.val }
+
+                @derive(Copy)
+                @repr(C)
+                struct CycleA { b: std.ffi.Ptr<CycleB>, n: u64 }
+                @derive(Copy)
+                @repr(C)
+                struct CycleB { a: std.ffi.Ptr<CycleA>, m: u64 }
+                @export("cycle")
+                fn cycle(x: CycleA) -> u64 { x.n }
+                """
+            assert export_check_with_ffi(cyclic_src, req)?.is_clean()
+
+            // `Ptr<OuterPlain>` passes when nested `InnerPlain` is plain scalars;
+            // `Ptr<OuterTi>` is still refused when nested `InnerTi` holds `CSize` (erased in BIR).
+            let ptr_ok_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct InnerPlain { a: u64, b: u64 }
+                @derive(Copy)
+                @repr(C)
+                struct OuterPlain { inner: InnerPlain, tag: u32 }
+                @export("take_ptr")
+                fn take_ptr(p: std.ffi.Ptr<OuterPlain>) -> std.ffi.Ptr<OuterPlain> { p }
+                """
+            assert export_check_with_ffi(ptr_ok_src, req)?.is_clean()
+
+            let ptr_ti_src = """
+                namespace app;
+                @derive(Copy)
+                @repr(C)
+                struct InnerTi { len: std.ffi.CSize, salt: u64 }
+                @derive(Copy)
+                @repr(C)
+                struct OuterTi { inner: InnerTi, tag: u32 }
+                @export("bad_ptr")
+                fn bad_ptr(p: std.ffi.Ptr<OuterTi>) -> std.ffi.Ptr<OuterTi> { p }
+                """
+            let bad_ptr = export_check_with_ffi(ptr_ti_src, req)?
+            assert_export_rejected(bad_ptr, "bad_ptr")?
+        }
+    }
+}
+
+test "impl contract rejection names missing and unknown trait methods and the trait" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 8, "app", mut cuts)?
+            let req = cutoff_request()
+
+            let src = """
+                namespace app;
+                struct Foo { x: i64 }
+                trait Ord {
+                    fn cmp(a: Self, b: Self) -> i64;
+                    fn unordered(v: Self) -> bool;
+                }
+                impl Ord for Foo {
+                    fn cmp(a: Foo, b: Foo) -> i64 { a.x - b.x }
+                }
+                struct Bar { x: i64 }
+                impl Ord for Bar {
+                    fn cmp(a: Bar, b: Bar) -> i64 { a.x - b.x }
+                    fn unordered(_v: Bar) -> bool { false }
+                    fn extra(_v: Bar) -> i64 { 0 }
+                }
+                """
+            let session = export_check_with_ffi(src, req)?
+            assert !session.is_clean()
+            let saw_missing = false
+            let saw_extra = false
+            for issue in session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let msg = blood.diag.render_fault(fault, .Compact)
+                if fault.item.ends_with("Ord_for_Foo") {
+                    assert fault.stage is .Contract
+                        && msg.contains("impl is missing required method `unordered` of trait `app.Ord`")
+                        && !msg.contains("impl_ops")
+                    saw_missing = true
+                }
+                if fault.item.ends_with("Ord_for_Bar") {
+                    assert fault.stage is .Contract
+                        && msg.contains("impl method `extra` is not declared by trait `app.Ord`")
+                        && !msg.contains("impl_ops")
+                    saw_extra = true
+                }
+            }
+            assert saw_missing && saw_extra
+        }
+    }
+}
+
+test "a type that has the name of a std trait is named where it's derived or implemented" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 8, "app", mut cuts)?
+
+            let src = """
+                namespace app;
+                struct Show { n: i64 }
+                @derive(Show)
+                struct Foo { x: i64 }
+                struct Bar { x: i64 }
+                impl Show for Bar {
+                    fn show(x: view Bar) -> i64 { 0 }
+                }
+                """
+            let session = export_check_with_ffi(src, cutoff_request())?
+            assert !session.is_clean()
+            let found = "takes a trait, such as `std.Show`, and `app.Show` is a struct"
+            let saw_derived = false
+            let saw_written = false
+            for issue in session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert fault.stage is .Contract && !msg.contains("malformed")
+                if fault.item.ends_with("Show_for_Foo") {
+                    assert msg.contains("rejected type_mismatch: `@derive` $found")
+                    saw_derived = true
+                }
+                if fault.item.ends_with("Show_for_Bar") {
+                    assert msg.contains("rejected type_mismatch: `impl` $found")
+                    saw_written = true
+                }
+            }
+            assert saw_derived && saw_written
+        }
+    }
+}
+
+test "deriving or implementing a non-nominal item reports its kind at Contract" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 8, "app", mut cuts)?
+
+            let src = """
+                namespace app
+                pub service Log { fn put(x: u32) }
+                pub layer Live: Log { fn put(x: u32) {} }
+                pub bundle Env = { Log }
+                pub fn show() -> i64 { 1 }
+                pub const LIMIT: i64 = 1
+                @derive(Log) pub struct DLog { pub x: i64 }
+                @derive(Live) pub struct DLive { pub x: i64 }
+                @derive(Env) pub struct DEnv { pub x: i64 }
+                @derive(show) pub struct DFn { pub x: i64 }
+                @derive(LIMIT) pub struct DConst { pub x: i64 }
+                pub struct W { pub x: i64 }
+                priv struct Priv { priv x: i64 }
+                impl Log for W {}
+                impl Live for W {}
+                impl Env for W {}
+                impl show for W {}
+                impl LIMIT for W {}
+                impl Log for Priv {}
+                """
+            let session = export_check_with_ffi(src, cutoff_request())?
+            assert !session.is_clean()
+            let want: [(str, str, str)] = [
+                ("Log_for_DLog", "@derive", "`app.Log` is a service"),
+                ("Live_for_DLive", "@derive", "`app.Live` is a layer"),
+                ("Env_for_DEnv", "@derive", "`app.Env` is a bundle"),
+                ("show_for_DFn", "@derive", "`app.show` is a function"),
+                ("LIMIT_for_DConst", "@derive", "`app.LIMIT` is a constant"),
+                ("Log_for_W", "impl", "`app.Log` is a service"),
+                ("Live_for_W", "impl", "`app.Live` is a layer"),
+                ("Env_for_W", "impl", "`app.Env` is a bundle"),
+                ("show_for_W", "impl", "`app.show` is a function"),
+                ("LIMIT_for_W", "impl", "`app.LIMIT` is a constant"),
+                ("Log_for_Priv", "impl", "`app.Log` is a service"),
+            ]
+            assert session.result.issues.len() == want.len()
+            let seen = Vec.filled(want.len(), false)
+            for issue in session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert fault.stage is .Contract && !msg.contains("malformed")
+                for i in 0..want.len() {
+                    let (suffix, taker, found) = want[i]
+                    if !fault.item.ends_with(suffix) { continue }
+                    let expected = "rejected type_mismatch: `$taker` takes a trait, such as `std.Show`, and $found"
+                    assert msg.contains(expected)
+                    seen[i] = true
+                }
+            }
+            for ok in seen { assert ok }
+        }
+    }
+}
+
+test "check rejects @ptr on a @repr(C) struct extern service parameter at declaration and call site (#1801)" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+
+            let info_hdr = """
+                namespace app
+
+                @repr(C)
+                @derive(Copy)
+                pub struct Info {
+                    pub w: u32,
+                }
+                """
+
+            // Exact #1801 repro: declaration alone is refused at Check with ExternSignature on op 0.
+            let bad_decl = """
+                $info_hdr
+                priv shareable extern service C {
+                    fn copy(to: u64, @ptr from: Info, count: u64) -> u64 = "memcpy";
+                }
+                """
+            let decl_session = export_check_with_ffi(bad_decl, req)?
+            assert !decl_session.is_clean() && decl_session.result.issues.len() == 1
+            let decl_fault = decode_answer<blood.drive_core.Fault>(decl_session.result.issues[0].fault)?
+            assert decl_fault.stage is .Check && decl_fault.why is .Rejected { diags } && diags.len() == 1
+                && diags[0].code is .ExternSignature && diags[0].site is .Decl { part: .Op { index: 0 } }
+            let decl_msg = blood.diag.render_fault(decl_fault, .Compact)
+            assert decl_msg.contains("C.copy parameter 2") && decl_msg.contains("@repr(C)") && decl_msg.contains("Option<[T]>")
+            assert !decl_msg.contains("unsupported effects")
+
+            // Exact #1801 repro with caller: both C and put fail at Check with ExternSignature, never [lower] unsupported effects.
+            let bad_with_call = """
+                $bad_decl
+                fn put(to: u64) needs { C } {
+                    let given = Info { w: 1 }
+                    let _ = C.copy(to, given, 4)
+                }
+                """
+            let call_session = export_check_with_ffi(bad_with_call, req)?
+            assert !call_session.is_clean() && call_session.result.issues.len() == 2
+            let saw_decl = false
+            let saw_call = false
+            for issue in call_session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let .Rejected { diags } = fault.why else { assert false; continue }
+                assert fault.stage is .Check && diags.len() != 0 && diags[0].code is .ExternSignature
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert msg.contains("C.copy parameter 2") && msg.contains("@repr(C)") && !msg.contains("unsupported effects")
+                if fault.item.ends_with(".C") {
+                    assert diags[0].site is .Decl { part: .Op { index: 0 } }
+                    saw_decl = true
+                }
+                if fault.item.ends_with(".put") {
+                    assert diags[0].site is .Expr { .. }
+                    saw_call = true
+                }
+            }
+            assert saw_decl && saw_call
+
+            // Sibling invalid @ptr declarations: mut struct, move struct, scalar, slice of slices.
+            for bad_sig in [
+                "fn copy(to: u64, @ptr mut from: Info, count: u64) -> u64 = \"memcpy\";",
+                "fn copy(to: u64, @ptr move from: Info, count: u64) -> u64 = \"memcpy\";",
+                "fn copy(to: u64, @ptr from: u64, count: u64) -> u64 = \"memcpy\";",
+                "fn copy(to: u64, @ptr from: [[u8]], count: u64) -> u64 = \"memcpy\";",
+            ] {
+                let s = export_check_with_ffi("$info_hdr\npriv shareable extern service C {\n    $bad_sig\n}", req)?
+                assert !s.is_clean() && s.result.issues.len() == 1
+                let f = decode_answer<blood.drive_core.Fault>(s.result.issues[0].fault)?
+                assert f.stage is .Check && f.why is .Rejected { diags } && diags.len() == 1
+                    && diags[0].code is .ExternSignature && diags[0].site is .Decl { part: .Op { index: 0 } }
+                let msg = blood.diag.render_fault(f, .Compact)
+                assert msg.contains("C.copy parameter 2") && msg.contains("borrowed or `mut` flat `@repr(C)`")
+                    && msg.contains("Option<[T]>") && !msg.contains("unsupported effects")
+            }
+            // Moved slice is already rejected at Contract by sn_extern_binders.
+            let moved_slice = export_check_with_ffi("$info_hdr\npriv shareable extern service C {\n    fn copy(to: u64, @ptr move from: [Info], count: u64) -> u64 = \"memcpy\";\n}", req)?
+            assert !moved_slice.is_clean() && moved_slice.result.issues.len() == 1
+            let ms_fault = decode_answer<blood.drive_core.Fault>(moved_slice.result.issues[0].fault)?
+            assert ms_fault.stage is .Contract && ms_fault.why is .Rejected { diags } && diags.len() == 1 && diags[0].code is .ExternSignature
+
+            // Valid siblings: remove @ptr for single @repr(C) struct (view/mut/move), or use @ptr on [Info] / mut [Info].
+            let good_src = """
+                $info_hdr
+                priv shareable extern service C {
+                    fn copy_view(to: u64, from: Info, count: u64) -> u64 = "memcpy";
+                    fn copy_mut(mut to: Info, from: Info, count: u64) -> u64 = "memcpy";
+                    fn copy_val(to: u64, move from: Info, count: u64) -> u64 = "take_info";
+                    fn copy_slice(@ptr mut to: [Info], @ptr from: [Info], count: u64) -> u64 = "memcpy";
+                }
+                fn put(to: u64, mut dst: Info, mut dsts: [Info], srcs: [Info]) needs { C } {
+                    let given = Info { w: 1 }
+                    let _ = C.copy_view(to, given, 4)
+                    let _ = C.copy_mut(mut dst, given, 4)
+                    let _ = C.copy_val(to, move given, 4)
+                    let _ = C.copy_slice(mut dsts, srcs, 4)
+                }
+                """
+            assert export_check_with_ffi(good_src, req)?.is_clean()
+
+            // Negative control: a non-@repr(C) struct is refused at Check both directly and as @ptr [Plain].
+            for plain_src in [
+                "namespace app\n@derive(Copy) pub struct Plain { pub w: u32 }\nextern service C { fn copy(to: u64, from: Plain, count: u64) -> u64 = \"memcpy\"; }\nfn put(to: u64) needs { C } { let p = Plain { w: 1 }; let _ = C.copy(to, p, 4) }",
+                "namespace app\n@derive(Copy) pub struct Plain { pub w: u32 }\nextern service C { fn copy(to: u64, @ptr from: [Plain], count: u64) -> u64 = \"memcpy\"; }\nfn put(to: u64, xs: [Plain]) needs { C } { let _ = C.copy(to, xs, 4) }",
+            ] {
+                let ps = export_check_with_ffi(plain_src, req)?
+                assert !ps.is_clean()
+                let pf = decode_answer<blood.drive_core.Fault>(ps.result.issues[0].fault)?
+                assert pf.stage is .Check && pf.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .ExternSignature
+            }
+        }
+    }
+}
+
+priv fn assert_non_trait_bound_issues(src: str, want: [(str, str)]) fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, blood_core.ReadFault } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 8, "app", mut cuts)?
+            let session = export_check_with_ffi(src, cutoff_request())?
+            if want.len() == 0 {
+                assert session.is_clean()
+                return
+            }
+            assert !session.is_clean()
+            assert session.result.issues.len() == want.len()
+            let bound_prefix = "rejected type_mismatch: a type bound takes a trait, such as `std.Show`, and "
+            let seen = Vec.filled(want.len(), false)
+            for issue in session.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert fault.stage is .Check && !msg.contains("malformed")
+                assert fault.why is .Rejected(diags) && diags.len() == 1
+                    && diags[0].code is .TypeMismatch && diags[0].site is .Decl(.Header)
+                let matched = false
+                for i in 0..want.len() {
+                    let (suffix, found) = want[i]
+                    if fault.item.ends_with(suffix) {
+                        assert !seen[i]
+                        assert msg.contains("$bound_prefix$found")
+                        seen[i] = true
+                        matched = true
+                        break
+                    }
+                }
+                if !matched {
+                    assert "unexpected:${fault.item}" == ""
+                }
+            }
+            for i in 0..seen.len() {
+                assert seen[i]
+            }
+        }
+    }
+}
+
+test "a non-trait type bound is refused at the declaration header and recursive rings converge" {
+    let decls = """
+        namespace app
+        pub struct Show { pub n: i64 }
+        pub enum Mode { On }
+        pub fn helper() -> i64 { 1 }
+        test "Sample" {}
+        pub trait Render {}
+        pub struct Box<T> { pub v: T }
+        pub fn text<T: Show>(x: T) -> i64 { 1 }
+        pub fn pick<T: Mode>(x: T) -> i64 { 1 }
+        pub fn call<T: helper>(x: T) -> i64 { 1 }
+        pub fn from_test<T: Sample>(x: T) -> i64 { 1 }
+        pub struct Wrap<T: Show> { pub v: T }
+        pub enum Choice<T: Mode> { One(T) }
+        pub trait Use<T: Show> {}
+        impl<T: Show> Render for Box<T> {}
+        pub fn ok<T: Render>(x: T) -> i64 { 1 }
+        """
+    let want_decls: Vec<(str, str)> = [
+        ("app.text", "`app.Show` is a struct"),
+        ("app.pick", "`app.Mode` is an enum"),
+        ("app.call", "`app.helper` is a function"),
+        ("app.from_test", "`app.Sample` is a test"),
+        ("app.Wrap", "this is a struct"),
+        ("app.Choice", "this is an enum"),
+        ("app.Use", "this is a struct"),
+        ("Render_for_Box", "`app.Show` is a struct"),
+    ]
+    assert_non_trait_bound_issues(decls, want_decls.view_of())?
+
+    // Valid mutually recursive trait bounds and a trait/struct ring still settle cleanly.
+    let mut_traits = """
+        namespace app
+        pub trait A<T: B<u32>> {}
+        pub trait B<T: A<u32>> {}
+        """
+    let none: Vec<(str, str)> = []
+    assert_non_trait_bound_issues(mut_traits, none.view_of())?
+
+    let trait_struct = """
+        namespace app
+        pub struct Leaf {}
+        pub trait A { fn m(x: Self, s: S<Leaf>) -> u32 }
+        pub struct S<T: A> { pub x: T }
+        impl A for Leaf { fn m(x: Leaf, s: S<Leaf>) -> u32 { 1 } }
+        """
+    assert_non_trait_bound_issues(trait_struct, none.view_of())?
+
+    // Invalid mixed and odd-length function rings converge to `type_mismatch`.
+    let mixed_ring = """
+        namespace app
+        pub trait A<T: B<u32>> {}
+        pub struct B<T: A<u32>> { pub x: T }
+        """
+    let want_mixed: Vec<(str, str)> = [("app.A", "this is a struct")]
+    assert_non_trait_bound_issues(mixed_ring, want_mixed.view_of())?
+
+    let fn_cycle = """
+        namespace app
+        pub fn f<T: g>(x: T) -> i64 { 1 }
+        pub fn g<T: h>(x: T) -> i64 { 1 }
+        pub fn h<T: f>(x: T) -> i64 { 1 }
+        """
+    let want_fns: Vec<(str, str)> = [
+        ("app.f", "`app.g` is a function"),
+        ("app.g", "`app.h` is a function"),
+        ("app.h", "`app.f` is a function"),
+    ]
+    assert_non_trait_bound_issues(fn_cycle, want_fns.view_of())?
+}
+
+/// Stage `std_src` and `app_src` into `store_dir` without pre-publishing, then run a workspace
+/// check (which publishes only when clean).
+priv fn check_derive_fixture(
+    store_dir: str,
+    cache_dir: str,
+    std_src: str,
+    app_src: str,
+) -> (QuerySession, Map<str, blood_core.DefId>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
+    let (owner, ids, runtime) = stage_derive_fixture(store_dir, std_src, app_src)?
+    let target = CloseTarget { triple: "x86_64-unknown-linux-gnu", runtime }
+    let req = cutoff_request()
+    req.cache_dir = cache_dir.clone()
+    req.parameters.insert(close_target_key(), blood_core.packed(target))
+    let session = QuerySession.check(move owner, req)?
+    (session, ids)
+}
+
+priv fn rendered_issues(session: QuerySession) -> Vec<str> fails { blood_core.ReadFault } {
+    let out: Vec<str> = []
+    for issue in session.result.issues {
+        let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+        out.push(blood.diag.render_fault(fault, .Compact))
+    }
+    out.sort_unstable()
+    out
+}
+
+test "warm check after shadowing a derived trait reports only the contract error like cold check" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let show_hdr = "@deriver(d.count_fields) pub trait Show { fn count(x: Self) -> u64 }"
+            let show_trait = "namespace std\n${show_hdr}\n"
+            let std_src = "${LIVE_DERIVER_STD_SRC}\n${LIVE_DERIVER_SRC}\n${show_trait}"
+            let clean_src = """
+                namespace app
+                @derive(Show)
+                pub struct Foo { pub x: u64 }
+                """
+            let shadowed_src = """
+                namespace app
+                pub struct Show { pub n: u64 }
+                @derive(Show)
+                pub struct Foo { pub x: u64 }
+                """
+
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 9, "app", mut cuts)?
+            let (clean, ids) = check_derive_fixture("/store", "/cache", std_src, clean_src)?
+            assert clean.is_clean()
+            let stub_id = ids.get_cloned("Show_for_Foo") ?? fail NotFound {}
+            assert clean.reader.wave.produced.contains(member_product(stub_id, .Expand))
+
+            let (warm1, _) = check_derive_fixture("/store", "/cache", std_src, shadowed_src)?
+            assert !warm1.is_clean()
+            assert warm1.reader.cache.parent is .Some
+            let warm1_msgs = rendered_issues(warm1)?
+            assert warm1_msgs.len() == 1
+            let fault1 = decode_answer<blood.drive_core.Fault>(warm1.result.issues[0].fault)?
+            assert fault1.stage is .Contract
+            let found = "takes a trait, such as `std.Show`, and `app.Show` is a struct"
+            let want = "rejected type_mismatch: `@derive` $found"
+            assert warm1_msgs[0].contains(want)
+
+            let (warm2, _) = check_derive_fixture("/store", "/cache", std_src, shadowed_src)?
+            assert !warm2.is_clean()
+            assert rendered_issues(warm2)? == warm1_msgs
+
+            std.sys.Fs.make_dir_all("/cache-cold")?
+            let cold_cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-cold", 9, "app", mut cold_cuts)?
+            let (cold, _) = check_derive_fixture(
+                "/store-cold", "/cache-cold", std_src, shadowed_src,
+            )?
+            assert !cold.is_clean()
+            assert rendered_issues(cold)? == warm1_msgs
+
+            let (recovered, _) = check_derive_fixture(
+                "/store", "/cache", std_src, clean_src,
+            )?
+            assert recovered.is_clean()
+
+            // `Contract(stub)` reads `Expand(stub)` for function and service targets, so a
+            // non-trait derive there must still refuse in `Expand` without introducing a
+            // `Contract <-> Expand` cycle.
+            std.sys.Fs.make_dir_all("/cache-fn")?
+            let fn_cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-fn", 9, "app", mut fn_cuts)?
+            let fn_src = """
+                namespace app
+                pub struct Show { pub n: u64 }
+                @derive(Show)
+                pub fn run() {}
+                @derive(Show)
+                pub service Svc { fn ping() }
+                """
+            let (fn_res, _) = check_derive_fixture(
+                "/store-fn", "/cache-fn", std_src, fn_src,
+            )?
+            assert !fn_res.is_clean()
+            assert fn_res.result.issues.len() == 2
+            for issue in fn_res.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                assert fault.stage is .Expand
+                let msg = blood.diag.render_fault(fault, .Compact)
+                assert msg.contains("the derive claim does not name a trait")
+            }
+        }
+    }
+}

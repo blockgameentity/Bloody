@@ -1,0 +1,693 @@
+/// Refined-type unwrapping, path projection, `OriginMemo` scope-origin walks, and
+/// path/type handle, scope-frame, task, and closure queries for `types.blood`.
+namespace blood.own;
+
+@derive(Eq, Copy)
+priv struct KeyNodeInfo { priv heap: bool, priv handle: HandleKind, priv is_nominal: bool }
+
+@inline(always)
+priv fn tm_key_node_info_in(nodes: Vec<blood.TyNode>, i: u64) -> KeyNodeInfo {
+    if i >= nodes.len() { return KeyNodeInfo { heap: false, handle: HandleKind.Storage, is_nominal: false } }
+    match nodes[i] {
+        blood.TyNode.Str | blood.TyNode.Buf => KeyNodeInfo { heap: true, handle: HandleKind.Storage, is_nominal: false }
+        blood.TyNode.View => KeyNodeInfo { heap: false, handle: HandleKind.View, is_nominal: false }
+        blood.TyNode.Mut => KeyNodeInfo { heap: false, handle: HandleKind.Mut, is_nominal: false }
+        blood.TyNode.Slice => KeyNodeInfo { heap: false, handle: HandleKind.Slice, is_nominal: false }
+        blood.TyNode.Closure | blood.TyNode.Fn => KeyNodeInfo { heap: false, handle: HandleKind.Callable, is_nominal: false }
+        blood.TyNode.Named | blood.TyNode.Variant => KeyNodeInfo { heap: false, handle: HandleKind.Storage, is_nominal: true }
+        _ => KeyNodeInfo { heap: false, handle: HandleKind.Storage, is_nominal: false }
+    }
+}
+
+/// Read the heap, handle, and nominal flags for `key` in place without cloning `TyNode`.
+@inline(always)
+priv fn own_key_node_info(types: blood.Types, env: blood.Sigs, memo: TypeMemo, key: Option<ArgKey>) -> KeyNodeInfo {
+    let Option.Some(value) = key else { return KeyNodeInfo { heap: false, handle: HandleKind.Storage, is_nominal: false } }
+    let i = blood.Ordinal.index(value.ty)
+    match memo.keys[value.home.to_u64()].table {
+        TypeTable.Body => tm_key_node_info_in(types.nodes, i)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_key_node_info_in(sig.types.nodes, i) }
+    }
+}
+
+@derive(Copy)
+priv enum UnwrapStep { Missing, Done { key: ArgKey }, Refined { key: ArgKey, base: blood.TyId } }
+
+@cold
+priv fn own_unwrap_row_multi(env: blood.Sigs, start_row: u32, slot: blood.SlotPath) -> Option<u32> {
+    blood.row_from(env, start_row, slot)
+}
+
+@inline
+priv fn own_unwrap_named_refined(env: blood.Sigs, start_row: u32, slot: blood.SlotPath) -> Option<blood.TyId> {
+    if slot.forwarded { return Option.None }
+    let r: u64 = if slot.slots.len() == 1u64 {
+        let s0 = slot.slots[0].to_u64()
+        if start_row == std.u32.MAX {
+            if s0 >= env.slot.len() { return Option.None }
+            env.slot[s0].to_u64()
+        } else {
+            let sr = start_row.to_u64()
+            if sr >= env.sig_count() { return Option.None }
+            if env.edge_lens.len() == env.edges.len() && sr < env.edge_lens.len() && s0 >= env.edge_lens[sr].to_u64() {
+                return Option.None
+            }
+            if sr >= env.edges.len() || s0 >= env.edges[sr].len() { return Option.None }
+            let Option.Some(v) = env.edges[sr][s0] else { return Option.None }
+            v.to_u64()
+        }
+    } else {
+        let Option.Some(v) = own_unwrap_row_multi(env, start_row, slot) else { return Option.None }
+        v.to_u64()
+    }
+    if r >= env.sig_count() { return Option.None }
+    let sig = env.sig_view(r)
+    if sig.node is blood.SigNode.Refined { base } { Option.Some(base) } else { Option.None }
+}
+
+/// Resolve at most one `TyNode.Param` substitution and check whether the resulting `TyNode` is a
+/// `SigNode.Refined`, reading node tables in place without cloning `TyNode` or building discarded
+/// `blood.Unsupported` payloads.
+@inline
+priv fn own_unwrap_step(types: blood.Types, env: blood.Sigs, memo: TypeMemo, start: ArgKey) -> UnwrapStep {
+    let a = start
+    let can_subst = true
+    for _: u32 in 0u32..2u32 {
+        let k = a.home.to_u64()
+        let i = blood.Ordinal.index(a.ty)
+        let base: Option<blood.TyId> = match memo.keys[k].table {
+            TypeTable.Body => {
+                if i >= types.nodes.len() { return UnwrapStep.Missing }
+                match types.nodes[i] {
+                    blood.TyNode.Named { slot, .. } => own_unwrap_named_refined(env, std.u32.MAX, slot)
+                    blood.TyNode.Param { index } if can_subst => {
+                        if index.to_u64() >= memo.keys[k].args.len() { return UnwrapStep.Done { key: a } }
+                        a = memo.keys[k].args[index.to_u64()]
+                        can_subst = false
+                        continue
+                    }
+                    _ => return UnwrapStep.Done { key: a }
+                }
+            }
+            TypeTable.Sig { row } => {
+                let sr = row.to_u64()
+                let sig = env.sig_view(sr)
+                if i >= sig.types.nodes.len() { return UnwrapStep.Missing }
+                match sig.types.nodes[i] {
+                    blood.TyNode.Named { slot, .. } => own_unwrap_named_refined(env, row, slot)
+                    blood.TyNode.Param { index } if can_subst => {
+                        if index.to_u64() >= memo.keys[k].args.len() { return UnwrapStep.Missing }
+                        a = memo.keys[k].args[index.to_u64()]
+                        can_subst = false
+                        continue
+                    }
+                    _ => return UnwrapStep.Done { key: a }
+                }
+            }
+        }
+        return match base {
+            Option.Some(b) => UnwrapStep.Refined { key: a, base: b }
+            Option.None => UnwrapStep.Done { key: a }
+        }
+    }
+    UnwrapStep.Done { key: a }
+}
+
+@cold
+priv fn own_unwrap_refined_open_loop(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, first: ArgKey, first_base: blood.TyId) -> Option<ArgKey> {
+    let home = try { tm_open(dh, types, env, 0, mut memo, first)? } catch { blood.Unsupported { .. } => return Option.None }
+    let a = ArgKey { home, ty: first_base }
+    for _: u32 in 1u32..MAX_TYPE_DEPTH {
+        match own_unwrap_step(types, env, memo, a) {
+            UnwrapStep.Missing => return Option.None
+            UnwrapStep.Done { key } => return Option.Some(key)
+            UnwrapStep.Refined { key, base } => {
+                let next_home = try { tm_open(dh, types, env, 0, mut memo, key)? } catch { blood.Unsupported { .. } => return Option.None }
+                a = ArgKey { home: next_home, ty: base }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Out-of-line slow path for `own_unwrap_refined` (`Named` or `Param` nodes). Tails into `@cold`
+/// `own_unwrap_refined_open_loop` only when a `SigNode.Refined` wrapper is actually present.
+priv fn own_unwrap_refined_slow(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey) -> Option<ArgKey> {
+    match own_unwrap_step(types, env, memo, start) {
+        UnwrapStep.Missing => Option.None
+        UnwrapStep.Done { key } => Option.Some(key)
+        UnwrapStep.Refined { key, base } => own_unwrap_refined_open_loop(dh, types, env, mut memo, key, base)
+    }
+}
+
+/// Peel leading `SigNode.Refined` wrappers (with one `TyNode.Param` substitution per hop) up to
+/// `MAX_TYPE_DEPTH`. Non-`Named`, non-`Param` nodes return inline without touching `tm_arg` or
+/// cloning `TyNode`.
+@inline(always)
+priv fn own_unwrap_refined(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey) -> Option<ArgKey> {
+    let i = blood.Ordinal.index(start.ty)
+    match memo.keys[start.home.to_u64()].table {
+        TypeTable.Body => {
+            if i >= types.nodes.len() { return Option.None }
+            if !(types.nodes[i] is blood.TyNode.Named | blood.TyNode.Param) { return Option.Some(start) }
+        }
+        TypeTable.Sig { row } => {
+            let sr = row.to_u64()
+            let sig = env.sig_view(sr)
+            if i >= sig.types.nodes.len() { return Option.None }
+            if !(sig.types.nodes[i] is blood.TyNode.Named | blood.TyNode.Param) { return Option.Some(start) }
+        }
+    }
+    own_unwrap_refined_slow(dh, types, env, mut memo, start)
+}
+
+priv fn own_project_key(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>) -> Option<ArgKey> {
+    let a = ArgKey { home: 0, ty }
+    for step in steps { a = own_project_step(dh, types, env, mut memo, a, step) ?? return Option.None }
+    try { Option.Some(tm_arg(dh, types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => Option.None }
+}
+@derive(Copy)
+priv enum DirectStep { Missing, Hit { ty: blood.TyId }, Open }
+
+@inline(always)
+priv fn tm_project_direct(nodes: Vec<blood.TyNode>, i: u64, step: blood.PathStep) -> DirectStep {
+    if i >= nodes.len() { return DirectStep.Missing }
+    match nodes[i] {
+        blood.TyNode.Tuple { items } =>
+            if step is blood.PathStep.Field { index } && index.to_u64() < items.len() { DirectStep.Hit { ty: items[index.to_u64()] } } else { DirectStep.Missing }
+        blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } =>
+            if step is blood.PathStep.Element { DirectStep.Hit { ty: elem } } else { DirectStep.Missing }
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } =>
+            if step is blood.PathStep.Deref { DirectStep.Hit { ty: elem } } else { DirectStep.Missing }
+        blood.TyNode.Named | blood.TyNode.Variant => DirectStep.Open
+        _ => DirectStep.Missing
+    }
+}
+
+/// The type one `step` past `start` names, a refined base passed through and a nominal opened
+/// with its arguments: the projection `own_project_key` takes once per step.
+priv fn own_project_step(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, step: blood.PathStep) -> Option<ArgKey> {
+    let a = own_unwrap_refined(dh, types, env, mut memo, start) ?? return Option.None
+    let i = blood.Ordinal.index(a.ty)
+    let direct = match memo.keys[a.home.to_u64()].table {
+        TypeTable.Body => tm_project_direct(types.nodes, i, step)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_project_direct(sig.types.nodes, i, step) }
+    }
+    match direct {
+        DirectStep.Hit { ty } => return Option.Some(ArgKey { home: a.home, ty })
+        DirectStep.Missing => return Option.None
+        DirectStep.Open => ()
+    }
+    let home = try { tm_open(dh, types, env, 0, mut memo, a)? } catch { blood.Unsupported { .. } => return Option.None }
+    let TypeTable.Sig { row } = memo.keys[home.to_u64()].table else { return Option.None }
+    let sig = env.sig_view(row.to_u64())
+    match (sig.node, step) {
+        (blood.SigNode.Struct { fields, repr }, blood.PathStep.Field { index }) if !(repr is blood.StructRepr.Union) =>
+            if index.to_u64() < fields.len() { Option.Some(ArgKey { home, ty: fields[index.to_u64()].ty }) } else { Option.None }
+        (blood.SigNode.Struct { fields, repr }, blood.PathStep.UnionField { index }) if repr is blood.StructRepr.Union =>
+            if index.to_u64() < fields.len() { Option.Some(ArgKey { home, ty: fields[index.to_u64()].ty }) } else { Option.None }
+        (blood.SigNode.Enum { variants }, blood.PathStep.VariantField { variant, index }) =>
+            if variant.to_u64() < variants.len() && index.to_u64() < variants[variant.to_u64()].fields.len() { Option.Some(ArgKey { home, ty: variants[variant.to_u64()].fields[index.to_u64()].ty }) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+@inline(always)
+priv fn tm_is_scope_frame_in(dh: blood.Hash, env: blood.Sigs, home: TypeTable, nodes: Vec<blood.TyNode>, i: u64) -> bool {
+    if i >= nodes.len() { return false }
+    match nodes[i] {
+        blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } => {
+            let row = try { tm_row(dh, env, 0, home, slot)? } catch { blood.Unsupported { .. } => return false }
+            let r = row.to_u64()
+            r < env.sig_count() && sig_origin(env.sig_view(r)) == Option.Some(blood.STD_TASKS_SCOPE_FRAME_ORIGIN)
+        }
+        _ => false
+    }
+}
+
+priv fn is_scope_frame_key(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, key: Option<ArgKey>, is_nominal: bool) -> bool {
+    let Option.Some(raw) = key else { return false }
+    if !is_nominal { return false }
+    let Option.Some(a) = own_unwrap_refined(dh, types, env, mut memo, raw) else { return false }
+    let home = memo.keys[a.home.to_u64()].table
+    let i = blood.Ordinal.index(a.ty)
+    match home {
+        TypeTable.Body => tm_is_scope_frame_in(dh, env, home, types.nodes, i)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_is_scope_frame_in(dh, env, home, sig.types.nodes, i) }
+    }
+}
+
+priv fn is_scope_frame_opt(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, key: Option<ArgKey>, node: Option<blood.TyNode>) -> bool {
+    is_scope_frame_key(dh, types, env, mut memo, key, node is Option.Some(blood.TyNode.Named | blood.TyNode.Variant))
+}
+
+@derive(Copy)
+priv enum ClosureStep { Stop, Found, Deref { elem: blood.TyId } }
+
+@inline(always)
+priv fn tm_closure_step(nodes: Vec<blood.TyNode>, i: u64) -> ClosureStep {
+    if i >= nodes.len() { return ClosureStep.Stop }
+    match nodes[i] {
+        blood.TyNode.Closure => ClosureStep.Found
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => ClosureStep.Deref { elem }
+        _ => ClosureStep.Stop
+    }
+}
+
+priv fn is_closure_opt(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, key: Option<ArgKey>) -> bool {
+    let Option.Some(start) = key else { return false }
+    let a = start
+    for _: u32 in 0..MAX_TYPE_DEPTH {
+        a = own_unwrap_refined(dh, types, env, mut memo, a) ?? return false
+        let i = blood.Ordinal.index(a.ty)
+        let step = match memo.keys[a.home.to_u64()].table {
+            TypeTable.Body => tm_closure_step(types.nodes, i)
+            TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_closure_step(sig.types.nodes, i) }
+        }
+        match step {
+            ClosureStep.Found => return true
+            ClosureStep.Deref { elem } => { a = ArgKey { home: a.home, ty: elem } }
+            ClosureStep.Stop => return false
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum ScopeOriginKind { ScopeFrame, Task, Closure }
+
+priv fn matches_scope_origin(origin: blood.NominalOrigin, want: ScopeOriginKind) -> bool {
+    match want {
+        ScopeOriginKind.ScopeFrame => origin == blood.STD_TASKS_SCOPE_FRAME_ORIGIN
+        ScopeOriginKind.Task => origin == blood.STD_TASKS_TASK_ORIGIN
+        ScopeOriginKind.Closure => false
+    }
+}
+
+/// Per-query visit cap for `key_has_origin_walk` (bounds polymorphic recursion under `MAX_TYPE_DEPTH`).
+priv const ORIGIN_VISIT_LIMIT: u64 = 4096u64
+
+@inline
+priv fn scope_origin_slot(want: ScopeOriginKind) -> u64 {
+    match want { ScopeOriginKind.ScopeFrame => 0u64, ScopeOriginKind.Task => 1u64, ScopeOriginKind.Closure => 2u64 }
+}
+
+@derive(Eq, std.Hash, Copy)
+priv struct OriginNodeKey { priv a: ArgKey, priv want: u8 }
+
+@derive(Copy)
+priv enum OriginRes { Miss, Found, Cut }
+
+/// Per-body closed-component reachability memo for `key_has_origin` (`O(V + E)`).
+/// Each `(frame, want)` or compound `(ArgKey, want)` slot holds a `ClosedState`:
+/// `Unknown`, permanently `Found`, permanently `Absent` — part of a closed `want`-free
+/// subgraph at every depth — or `Visiting` in the active query, committed to `Absent` on
+/// `Miss` or rolled back to `Unknown` on `Found`/`Cut` so truncated walks and non-witness
+/// siblings are never poisoned.
+priv struct OriginMemo {
+    priv frames: Vec<ClosedState>
+    priv nodes: Map<OriginNodeKey, ClosedState>
+    priv local_frames: Vec<u64>
+    priv local_nodes: Vec<OriginNodeKey>
+}
+
+priv fn origin_memo_new() -> OriginMemo {
+    OriginMemo { frames: [], nodes: Map.new(), local_frames: [], local_nodes: [] }
+}
+
+@inline
+priv fn origin_visit_full(cache: OriginMemo) -> bool {
+    cache.local_frames.len() + cache.local_nodes.len() >= ORIGIN_VISIT_LIMIT
+}
+
+@inline
+priv fn origin_enter_node(mut cache: OriginMemo, key: OriginNodeKey) -> Option<OriginRes> {
+    let st = closed_memo_get_node(cache.nodes, key)
+    if st == ClosedState.Found { return Option<OriginRes>.Some(OriginRes.Found) }
+    if st != ClosedState.Unknown { return Option<OriginRes>.Some(OriginRes.Miss) }
+    if origin_visit_full(cache) { return Option<OriginRes>.Some(OriginRes.Cut) }
+    cache.nodes.insert(key, ClosedState.Visiting)
+    cache.local_nodes.push(key)
+    Option<OriginRes>.None
+}
+
+priv fn key_has_origin_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, start: ArgKey, want: ScopeOriginKind, depth: u32) -> OriginRes {
+    if depth >= MAX_TYPE_DEPTH { return OriginRes.Cut }
+    let a = try { tm_arg(dh, types, env, 0, memo, start.home, start.ty)? } catch { blood.Unsupported { .. } => return OriginRes.Cut }
+    let table = memo.keys[a.home.to_u64()].table
+    let ai = blood.Ordinal.index(a.ty)
+    let sn = tm_shape_at(types, env, table, ai)
+    if sn is ShapeNode.Missing { return OriginRes.Cut }
+    let wi = scope_origin_slot(want)
+    match sn {
+        ShapeNode.Closure => if want is ScopeOriginKind.Closure { OriginRes.Found } else { OriginRes.Miss }
+        ShapeNode.Elem { elem } => {
+            let nkey = OriginNodeKey { a, want: wi.to_u8() }
+            if origin_enter_node(mut cache, nkey) is Option.Some(value) { return value }
+            let res = key_has_origin_walk(dh, types, env, mut memo, mut cache, ArgKey { home: a.home, ty: elem }, want, depth + 1u32)
+            if res is OriginRes.Found { cache.nodes.insert(nkey, ClosedState.Found) }
+            res
+        }
+        ShapeNode.Tuple { len } => {
+            let nkey = OriginNodeKey { a, want: wi.to_u8() }
+            if origin_enter_node(mut cache, nkey) is Option.Some(value) { return value }
+            let res = for idx in 0..len {
+                let Option.Some(item) = tm_tuple_item(types, env, table, ai, idx) else { break OriginRes.Cut }
+                let r = key_has_origin_walk(dh, types, env, mut memo, mut cache, ArgKey { home: a.home, ty: item }, want, depth + 1u32)
+                if !(r is OriginRes.Miss) { break r }
+            } else { OriginRes.Miss }
+            if res is OriginRes.Found { cache.nodes.insert(nkey, ClosedState.Found) }
+            res
+        }
+        ShapeNode.Nominal => {
+            let id = try { tm_open(dh, types, env, 0, mut memo, a)? } catch { blood.Unsupported { .. } => return OriginRes.Cut }
+            let fk = id.to_u64() * 3u64 + wi
+            let st = if fk < cache.frames.len() { cache.frames[fk] } else { ClosedState.Unknown }
+            if st == ClosedState.Found { return OriginRes.Found }
+            if st != ClosedState.Unknown { return OriginRes.Miss }
+            if origin_visit_full(cache) { return OriginRes.Cut }
+            let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return OriginRes.Cut }
+            let r = row.to_u64()
+            if r >= env.sig_count() { return OriginRes.Cut }
+            let sig = env.sig_view(r)
+            if memo.keys[id.to_u64()].args.len() != sig.generics.len() { return OriginRes.Cut }
+            closed_memo_write_frame(mut cache.frames, fk, ClosedState.Visiting)
+            cache.local_frames.push(fk)
+            if sig_origin(sig) is Option.Some(origin) && is_scope_ref_origin(origin) {
+                if matches_scope_origin(origin, want) {
+                    cache.frames[fk] = ClosedState.Found
+                    return OriginRes.Found
+                }
+                return OriginRes.Miss
+            }
+            let scope = memo.keys[id.to_u64()].scope
+            let res = match sig.node {
+                blood.SigNode.Struct { fields, .. } => for f in fields {
+                    let r = key_has_origin_walk(dh, types, env, mut memo, mut cache, ArgKey { home: id, ty: f.ty }, want, depth + 1u32)
+                    if !(r is OriginRes.Miss) { break r }
+                } else { OriginRes.Miss }
+                blood.SigNode.Enum { variants, .. } => if scope is VariantScope.One { index: v } && v >= variants.len() {
+                    OriginRes.Cut
+                } else {
+                    let stop = Option<OriginRes>.None
+                    for vi in 0..variants.len() {
+                        if scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi) {
+                            for f in variants[vi].fields {
+                                let r = key_has_origin_walk(dh, types, env, mut memo, mut cache, ArgKey { home: id, ty: f.ty }, want, depth + 1u32)
+                                if !(r is OriginRes.Miss) { stop = Option<OriginRes>.Some(r); break }
+                            }
+                        }
+                        if stop is Option.Some { break }
+                    }
+                    stop ?? OriginRes.Miss
+                }
+                blood.SigNode.Refined { base } => key_has_origin_walk(dh, types, env, mut memo, mut cache, ArgKey { home: id, ty: base }, want, depth + 1u32)
+                _ => OriginRes.Miss
+            }
+            if res is OriginRes.Found { cache.frames[fk] = ClosedState.Found }
+            res
+        }
+        _ => OriginRes.Miss
+    }
+}
+
+priv fn key_has_origin(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut cache: OriginMemo, start: ArgKey, want: ScopeOriginKind, depth: u32) -> bool {
+    let closed = key_has_origin_walk(dh, types, env, mut memo, mut cache, start, want, depth) is OriginRes.Miss
+    closed_memo_finish_frames(mut cache.frames, mut cache.local_frames, closed)
+    closed_memo_finish_nodes(mut cache.nodes, mut cache.local_nodes, closed)
+    !closed
+}
+
+@inline
+priv fn path_handle(d: BodyDomains, path: OwnPathId) -> HandleKind {
+    let i = blood.Ordinal.index(path)
+    if i < d.path_handle.len() { d.path_handle[i] } else { HandleKind.Storage }
+}
+
+/// Whether `path` is a slice of plain bits: writing through it frees nothing and stores no handle.
+@inline
+priv fn path_plain_slice(d: BodyDomains, path: OwnPathId) -> bool {
+    let i = blood.Ordinal.index(path)
+    i < d.path_plain_slice.len() && d.path_plain_slice[i]
+}
+
+/// Whether the elements of the slice `key` names are plain bits: no open type parameter, no
+/// reference (checking `== 0` because `TypeQ.Reference` stops at `2`), no inline interior-mutable
+/// cell, and `TypeQ.Kind == 0`. `TypeQ.HasParam` runs first so empty `copy_params` never answer
+/// for an open type. Fails closed when any query refuses.
+priv fn own_slice_of_bits(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, key: ArgKey,
+) -> bool {
+    let elem = own_project_step(dh, types, env, mut memo, key, .Element) ?? return false
+    let grants = TypeGrants { def_hash: dh, copy_params: [], clone_params: [], linear_params: [] }
+    let root: Vec<StackFrame> = [StackFrame { id: 0, q: .Portable, guards: 0 }]
+    for q in [TypeQ.HasParam, TypeQ.Reference, TypeQ.InlineCell, TypeQ.Kind] {
+        if !tm_is_or(grants, types, env, mut memo, q, mut root, elem.home, elem.ty, 0, false) {
+            return false
+        }
+    }
+    true
+}
+
+/// Peels up to `limit` `Array`/`Buf`/`Slice` (`Element`) layers from `start` using `memo`,
+/// returning the inner key and peel count, or `.None` when another `Element` layer remains.
+priv fn own_peel_elements(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo,
+    start: ArgKey, limit: u64,
+) -> Option<(ArgKey, u64)> {
+    let cur = start
+    let count: u64 = 0
+    while count < limit {
+        let .Some(elem) = own_project_step(dh, types, env, mut memo, cur, .Element) else {
+            return .Some((cur, count))
+        }
+        cur = elem
+        count += 1
+    }
+    if own_project_step(dh, types, env, mut memo, cur, .Element) is .Some { .None }
+    else { .Some((cur, count)) }
+}
+
+/// Whether a collapsed view path (`collect_view_paths_walk` keeps only the first `Element` step)
+/// names a slice of plain bits. Peels omitted `Array`/`Buf`/`Slice` layers only before a
+/// non-`Element` step after the first `Element`, never at the leaf, so `[[u64]]` stays non-plain.
+/// Uses `MAX_TYPE_DEPTH` to match `collect_view_paths_walk`.
+priv fn own_collapsed_plain_slice(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo,
+    ty: blood.TyId, steps: Vec<blood.PathStep>,
+) -> bool {
+    let a = ArgKey { home: 0, ty }
+    let seen_elem = false
+    let budget: u64 = MAX_TYPE_DEPTH.to_u64()
+    for step in steps {
+        if seen_elem && !(step is .Element) {
+            let (next, used) = own_peel_elements(dh, types, env, mut memo, a, budget)
+                ?? return false
+            a = next
+            budget -= used
+        }
+        a = own_project_step(dh, types, env, mut memo, a, step) ?? return false
+        if step is .Element { seen_elem = true }
+    }
+    let resolved = try { tm_arg(dh, types, env, 0, memo, a.home, a.ty)? }
+        catch { blood.Unsupported => return false }
+    let .Some(u) = own_unwrap_refined(dh, types, env, mut memo, resolved) else { return false }
+    own_key_node_info(types, env, memo, .Some(u)).handle == .Slice
+        && own_slice_of_bits(dh, types, env, mut memo, u)
+}
+
+/// Resolves `pf.plain_slice`, falling back to `own_collapsed_plain_slice` when `key` failed to
+/// project on a collapsed multi-`Element` view path.
+priv fn own_path_plain_slice(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo,
+    root_ty: Option<blood.TyId>, path: OwnPath, key: Option<ArgKey>, pf: PathOriginFlags,
+) -> bool {
+    pf.plain_slice || (key is .None && path.has_element && root_ty is .Some(ty)
+        && own_collapsed_plain_slice(dh, types, env, mut memo, ty, path.steps))
+}
+
+@inline
+priv fn path_is_scope_frame(d: BodyDomains, path: OwnPathId) -> bool {
+    let i = blood.Ordinal.index(path)
+    i < d.path_scope_frame.len() && d.path_scope_frame[i]
+}
+
+@inline
+priv fn path_has_scope_frame(d: BodyDomains, path: OwnPathId) -> bool {
+    let pi = blood.Ordinal.index(path)
+    if pi < d.path_contains_scope_frame.len() { return d.path_contains_scope_frame[pi] }
+    path_is_scope_frame(d, path)
+}
+
+@inline
+priv fn type_has_scope_frame(d: BodyDomains, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti < d.type_scope_frame.len() { return d.type_scope_frame[ti] }
+    ti < d.type_own.len() && d.type_own[ti].is_scope_frame
+}
+
+@inline
+priv fn type_has_task(d: BodyDomains, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti < d.type_task.len() { return d.type_task[ti] }
+    ti < d.type_own.len() && d.type_own[ti].is_task
+}
+
+/// Whether `place`'s type holds a reference, returning `on_oob` when `place` or its type is out
+/// of bounds. Callers choose `on_oob` to fail closed for their own guard.
+@inline
+priv fn own_place_holds_ref(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    place: blood.cfg.PlaceId,
+    on_oob: bool,
+) -> bool {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() { return on_oob }
+    let ti = blood.Ordinal.index(g.places.rows[pi].ty)
+    if ti < d.type_own.len() { d.type_own[ti].holds_ref } else { on_oob }
+}
+
+priv fn check_body_wrapped_closure_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, mut om: OriginMemo, start: ArgKey, depth: u32, mut seen_frames: Vec<bool>, mut seen_nodes: Map<u64, bool>) -> bool {
+    if depth >= MAX_TYPE_DEPTH { return true }
+    let sk: u64 = (start.home.to_u64() << 32) | blood.Ordinal.index(start.ty)
+    if seen_nodes.get_cloned(sk) is Option.Some { return false }
+    seen_nodes.insert(sk, true)
+    let a = try { tm_arg(dh, types, env, 0, m, start.home, start.ty)? } catch { blood.Unsupported { .. } => return true }
+    let ak: u64 = (a.home.to_u64() << 32) | blood.Ordinal.index(a.ty)
+    if ak != sk && seen_nodes.get_cloned(ak) is Option.Some { return false }
+    seen_nodes.insert(ak, true)
+    let table = m.keys[a.home.to_u64()].table
+    let ai = blood.Ordinal.index(a.ty)
+    match tm_shape_at(types, env, table, ai) {
+        ShapeNode.Missing => true
+        ShapeNode.Elem { elem } =>
+            key_has_origin(dh, types, env, mut m, mut om, ArgKey { home: a.home, ty: elem }, ScopeOriginKind.Closure, 0u32)
+        ShapeNode.Tuple { len } => {
+            for idx in 0..len {
+                let Option.Some(it) = tm_tuple_item(types, env, table, ai, idx) else { return true }
+                if check_body_wrapped_closure_walk(dh, types, env, mut m, mut om, ArgKey { home: a.home, ty: it }, depth + 1u32, mut seen_frames, mut seen_nodes) { return true }
+            }
+            false
+        }
+        ShapeNode.Nominal => {
+            let id = try { tm_open(dh, types, env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return true }
+            let iu = id.to_u64()
+            compiler.grow_to(mut seen_frames, iu + 1u64, false)
+            if seen_frames[iu] { return false }
+            seen_frames[iu] = true
+            let TypeTable.Sig { row } = m.keys[iu].table else { return false }
+            let r = row.to_u64()
+            if r >= env.sig_count() { return true }
+            let sig = env.sig_view(r)
+            match sig.node {
+                blood.SigNode.Struct { fields, .. } => {
+                    for f in fields {
+                        if check_body_wrapped_closure_walk(dh, types, env, mut m, mut om, ArgKey { home: id, ty: f.ty }, depth + 1u32, mut seen_frames, mut seen_nodes) { return true }
+                    }
+                    false
+                }
+                blood.SigNode.Enum { variants, .. } => {
+                    let scope = m.keys[iu].scope
+                    if scope is VariantScope.One { index: v } && v >= variants.len() { return true }
+                    for vi in 0..variants.len() {
+                        if !(scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi)) { continue }
+                        for f in variants[vi].fields {
+                            if check_body_wrapped_closure_walk(dh, types, env, mut m, mut om, ArgKey { home: id, ty: f.ty }, depth + 1u32, mut seen_frames, mut seen_nodes) { return true }
+                        }
+                    }
+                    false
+                }
+                blood.SigNode.Refined { base } =>
+                    check_body_wrapped_closure_walk(dh, types, env, mut m, mut om, ArgKey { home: id, ty: base }, depth + 1u32, mut seen_frames, mut seen_nodes)
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// True when any instantiated type in `g.types` places a `TyNode.Closure` inside `view`, `mut`,
+/// slice, array, or `buf` (including through generic data instantiations and recursive nominals).
+priv fn check_body_has_wrapped_closure(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains) -> bool {
+    if !body_has_closure(d) { return false }
+    let m = type_memo_new()
+    let om = origin_memo_new()
+    let seen_frames: Vec<bool> = []
+    let seen_nodes: Map<u64, bool> = Map.new()
+    let n = g.types.nodes.len()
+    for ti in 0..n {
+        if ti < d.type_closure.len() && d.type_closure[ti] {
+            if check_body_wrapped_closure_walk(g.header.hash, g.types, env, mut m, mut om, ArgKey { home: 0, ty: blood.Ordinal.of(ti) }, 0u32, mut seen_frames, mut seen_nodes) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline
+priv fn body_has_closure(d: BodyDomains) -> bool { d.type_closure.len() != 0 }
+
+@inline
+priv fn type_has_closure(d: BodyDomains, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    ti < d.type_closure.len() && d.type_closure[ti]
+}
+
+@inline
+priv fn type_is_closure(d: BodyDomains, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    ti < d.type_is_closure.len() && d.type_is_closure[ti]
+}
+
+@inline
+priv fn path_is_closure(d: BodyDomains, path: OwnPathId) -> bool {
+    let pi = blood.Ordinal.index(path)
+    pi < d.path_closure.len() && d.path_closure[pi]
+}
+
+@inline
+priv fn path_has_closure(d: BodyDomains, path: OwnPathId) -> bool {
+    let pi = blood.Ordinal.index(path)
+    if pi < d.path_contains_closure.len() { return d.path_contains_closure[pi] }
+    path_is_closure(d, path)
+}
+
+@inline
+priv fn param_has_scope_frame(g: blood.cfg.Cfg, d: BodyDomains, param: u64) -> bool {
+    if param < d.param_scope_frame.len() { return d.param_scope_frame[param] }
+    if param >= g.header.param_count.to_u64() || param >= g.locals.rows.len() { return false }
+    type_has_scope_frame(d, g.locals.rows[param].ty)
+}
+
+/// Whether `root` in a signature's own type table names any `TyNode.Param` or a trait's
+/// `Self` (empty-slot `TyNode.Named`), visiting each row once.
+priv fn sg_ty_has_param(types: blood.Types, root: blood.TyId, is_trait: bool) -> bool {
+    let seen: Vec<bool> = Vec.filled(types.nodes.len(), false)
+    let work: Vec<blood.TyId> = [root]
+    loop (i: u64 = 0) {
+        if i >= work.len() { break false }
+        let k = blood.Ordinal.index(work[i])
+        if k < seen.len() && !seen[k] {
+            seen[k] = true
+            match types.nodes[k] {
+                blood.TyNode.Param { .. } => break true
+                blood.TyNode.Slice { elem } | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem }
+                | blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => work.push(elem)
+                blood.TyNode.Simd { lane, .. } => work.push(lane)
+                blood.TyNode.Named { slot, args } => {
+                    if is_trait && slot.slots.len() == 0 { break true }
+                    for a in args { work.push(a) }
+                }
+                blood.TyNode.Tuple { items } => for it in items { work.push(it) }
+                blood.TyNode.Fn { params, ret } | blood.TyNode.Closure { params, ret, .. } => {
+                    for fp in params { work.push(fp.ty) }
+                    work.push(ret)
+                }
+                _ => ()
+            }
+        }
+        continue(i + 1)
+    }
+}

@@ -1,0 +1,874 @@
+/// Embedded forward-only schema migrations tracked by SHA-256 checksum in `schema_migrations`.
+namespace sql;
+
+/// One forward-only embedded schema migration.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub name: str,
+    pub up: str,
+}
+
+/// Compute the lowercase 64-character SHA-256 hex checksum of a migration script.
+@inline
+pub fn Migration.checksum(up: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(up))
+}
+
+/// Reject bare `\r` (not immediately followed by `\n`) inside a `--` line comment spanning
+/// `src[start..end]`, because PostgreSQL terminates `--` at `\r` while SQLite only stops at `\n`.
+priv fn reject_bare_cr_in_comment(src: str, start: u64, end: u64) fails { Error } {
+    if has_bare_cr(src, start + 2, end) { fail Error.Usage }
+}
+
+priv fn is_ascii_blank(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ascii_ws(std.text.byte(s, i)) {
+            i += 1u64
+        } else if is_utf8_bom_at(s, i) {
+            i += 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_ws_range(s: str, start: u64, end: u64) -> str {
+    let bs: [u8] = s
+    let lo: u64 = start
+    while lo < end && is_ascii_ws(bs[lo]) { lo += 1u64 }
+    let hi: u64 = end
+    while hi > lo && is_ascii_ws(bs[hi - 1u64]) { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn migrate_span_syntax(dialect: Dialect) -> SpanSyntax {
+    let syn: SpanSyntax = span_syntax_for(dialect)
+    syn.stop_on_cr = false
+    syn
+}
+
+priv fn reject_txn_control(stmt: str, syn: SpanSyntax) fails { Error } {
+    let n: u64 = stmt.len()
+    let i: u64 = 0u64
+    let after_prepare: bool = false
+    while i < n {
+        match scan_sql_span_with(stmt, i, syn)? {
+            SqlSpan.LineComment { end } => {
+                reject_bare_cr_in_comment(stmt, i, end)?
+                i = end
+            },
+            SqlSpan.BlockComment { end } => { i = end },
+            SqlSpan.Quote { .. } => { return },
+            SqlSpan.Plain => {
+                let b: u8 = std.text.byte(stmt, i)
+                if is_ascii_ws(b) {
+                    i += 1u64
+                } else if is_utf8_bom_at(stmt, i) {
+                    i += 3u64
+                } else if is_sql_ident_start(b) {
+                    let start: u64 = i
+                    i += 1u64
+                    while i < n && is_sql_ident_continue(std.text.byte(stmt, i)) {
+                        i += 1u64
+                    }
+                    let kw = stmt[start..i]
+                    if after_prepare {
+                        if std.text.eq_ignore_ascii_case(kw, "TRANSACTION") {
+                            fail Error.Usage
+                        }
+                        return
+                    }
+                    if std.text.eq_ignore_ascii_case(kw, "COMMIT")
+                        || std.text.eq_ignore_ascii_case(kw, "END")
+                        || std.text.eq_ignore_ascii_case(kw, "ROLLBACK")
+                        || std.text.eq_ignore_ascii_case(kw, "ABORT")
+                        || std.text.eq_ignore_ascii_case(kw, "BEGIN")
+                        || std.text.eq_ignore_ascii_case(kw, "START")
+                        || std.text.eq_ignore_ascii_case(kw, "SAVEPOINT")
+                        || std.text.eq_ignore_ascii_case(kw, "RELEASE")
+                    {
+                        fail Error.Usage
+                    }
+                    if std.text.eq_ignore_ascii_case(kw, "PREPARE") {
+                        after_prepare = true
+                        continue
+                    }
+                    return
+                } else {
+                    return
+                }
+            },
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PgHeader {
+    Params,
+    Options,
+    AfterBegin,
+}
+
+@derive(Copy)
+priv enum SplitMode {
+    Normal,
+    StmtStart,
+    AfterCreate,
+    AfterCreateTemp,
+    AfterCreateOr,
+    AfterCreateOrReplace,
+    TriggerHeader {
+        saw_on: bool,
+        saw_on_target: bool,
+        paren: u64,
+        case_depth: u64,
+        after_dot: bool,
+    },
+    // Shared with PostgreSQL BEGIN ATOMIC ... END routine bodies (END closes at a boundary).
+    TriggerBody {
+        stmt_boundary: bool,
+    },
+    PgRoutineHeader {
+        paren: u64,
+        at: PgHeader,
+        after_dot: bool,
+    },
+    RuleHeader {
+        paren: u64,
+        after_dot: bool,
+    },
+    RuleAfterDo,
+    RuleAfterDoQual,
+    RuleBody {
+        depth: u64,
+    },
+}
+
+priv fn initial_split_mode(dialect: Dialect) -> SplitMode {
+    match dialect {
+        .Sqlite | .Postgres => .StmtStart,
+        .Mysql | .Duckdb => .Normal,
+    }
+}
+
+priv fn step_paren(paren: u64, b: u8) -> u64 {
+    if b == '(' {
+        paren + 1
+    } else if b == ')' && paren > 0 {
+        paren - 1
+    } else {
+        paren
+    }
+}
+
+priv fn pg_create_target(word: view str) -> SplitMode {
+    if std.text.eq_ignore_ascii_case(word, "RULE") {
+        .RuleHeader { paren: 0, after_dot: false }
+    } else if std.text.eq_ignore_ascii_case(word, "FUNCTION")
+        || std.text.eq_ignore_ascii_case(word, "PROCEDURE")
+    {
+        .PgRoutineHeader { paren: 0, at: .Params, after_dot: false }
+    } else {
+        .Normal
+    }
+}
+
+priv fn trigger_header_start() -> SplitMode {
+    .TriggerHeader {
+        saw_on: false,
+        saw_on_target: false,
+        paren: 0u64,
+        case_depth: 0u64,
+        after_dot: false,
+    }
+}
+
+priv fn skip_sqlite_ident_tail(script: str, bs: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    while i < n
+        && (is_sql_ident_continue(bs[i]) || bs[i] == 36u8)
+        && !(bs[i] == 239u8 && is_utf8_bom_at(script, i))
+    {
+        i += 1u64
+    }
+    i
+}
+
+/// Advance past a SQLite numeric literal starting at `start` (hex `0x...` or decimal/float,
+/// including underscores, trailing `.`, leading `.digits`, and optional scientific exponent).
+priv fn skip_sqlite_number(bs: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    if bs[i] == 48u8 && i + 1u64 < n && (bs[i + 1u64] == 120u8 || bs[i + 1u64] == 88u8) {
+        i += 2u64
+        while i < n && (std.text.is_ascii_hexdigit(bs[i]) || bs[i] == 95u8) {
+            i += 1u64
+        }
+        return i
+    }
+    while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+        i += 1u64
+    }
+    if i < n && bs[i] == 46u8 {
+        i += 1u64
+        while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+            i += 1u64
+        }
+    }
+    if i < n && (bs[i] == 101u8 || bs[i] == 69u8) {
+        let exp: u64 = i + 1u64
+        if exp < n && (bs[exp] == 43u8 || bs[exp] == 45u8) {
+            exp += 1u64
+        }
+        if exp < n && std.text.is_ascii_digit(bs[exp]) {
+            i = exp + 1u64
+            while i < n && (std.text.is_ascii_digit(bs[i]) || bs[i] == 95u8) {
+                i += 1u64
+            }
+        }
+    }
+    i
+}
+
+priv fn advance_split_word(mode: SplitMode, word: view str, dialect: Dialect) -> SplitMode {
+    match mode {
+        .Normal => .Normal,
+        .StmtStart => if std.text.eq_ignore_ascii_case(word, "CREATE") {
+            .AfterCreate
+        } else {
+            .Normal
+        },
+        .AfterCreate => match dialect {
+            .Sqlite => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+                trigger_header_start()
+            } else if std.text.eq_ignore_ascii_case(word, "TEMP")
+                || std.text.eq_ignore_ascii_case(word, "TEMPORARY")
+            {
+                .AfterCreateTemp
+            } else {
+                .Normal
+            },
+            .Postgres => if std.text.eq_ignore_ascii_case(word, "OR") {
+                .AfterCreateOr
+            } else {
+                pg_create_target(word)
+            },
+            .Mysql | .Duckdb => .Normal,
+        },
+        .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+            trigger_header_start()
+        } else {
+            .Normal
+        },
+        .AfterCreateOr => if std.text.eq_ignore_ascii_case(word, "REPLACE") {
+            .AfterCreateOrReplace
+        } else {
+            .Normal
+        },
+        .AfterCreateOrReplace => pg_create_target(word),
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot } => {
+            if after_dot {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            } else if !saw_on {
+                let is_on: bool = paren == 0u64 && std.text.eq_ignore_ascii_case(word, "ON")
+                .TriggerHeader { saw_on: is_on, saw_on_target: false, paren, case_depth, after_dot: false }
+            } else if !saw_on_target {
+                .TriggerHeader { saw_on: true, saw_on_target: true, paren, case_depth, after_dot: false }
+            } else if std.text.eq_ignore_ascii_case(word, "CASE") {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth + 1u64, after_dot: false }
+            } else if std.text.eq_ignore_ascii_case(word, "END") && case_depth > 0u64 {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth - 1u64, after_dot: false }
+            } else if paren == 0u64 && case_depth == 0u64 && std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                .TriggerBody { stmt_boundary: true }
+            } else {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            }
+        },
+        .TriggerBody { stmt_boundary } => {
+            if stmt_boundary && std.text.eq_ignore_ascii_case(word, "END") {
+                .Normal
+            } else {
+                .TriggerBody { stmt_boundary: false }
+            }
+        },
+        .PgRoutineHeader { paren, at, after_dot } => match at {
+            .Params => .PgRoutineHeader { paren, at: .Params, after_dot: false },
+            .Options => .PgRoutineHeader {
+                paren,
+                at: if !after_dot && paren == 0 && std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                    .AfterBegin
+                } else {
+                    .Options
+                },
+                after_dot: false,
+            },
+            .AfterBegin => if std.text.eq_ignore_ascii_case(word, "ATOMIC") {
+                .TriggerBody { stmt_boundary: true }
+            } else if std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                .PgRoutineHeader { paren, at: .AfterBegin, after_dot: false }
+            } else {
+                .PgRoutineHeader { paren, at: .Options, after_dot: false }
+            },
+        },
+        .RuleHeader { paren, after_dot } => {
+            if !after_dot && paren == 0 && std.text.eq_ignore_ascii_case(word, "DO") {
+                .RuleAfterDo
+            } else {
+                .RuleHeader { paren, after_dot: false }
+            }
+        },
+        .RuleAfterDo => if std.text.eq_ignore_ascii_case(word, "ALSO")
+            || std.text.eq_ignore_ascii_case(word, "INSTEAD")
+        {
+            .RuleAfterDoQual
+        } else {
+            .Normal
+        },
+        .RuleAfterDoQual => .Normal,
+        .RuleBody { depth } => .RuleBody { depth },
+    }
+}
+
+priv fn advance_split_quote(mode: SplitMode) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            .TriggerHeader {
+                saw_on,
+                saw_on_target: saw_on_target || saw_on,
+                paren,
+                case_depth,
+                after_dot: false,
+            }
+        },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, at, .. } => .PgRoutineHeader {
+            paren,
+            at: if at is .Params { .Params } else { .Options },
+            after_dot: false,
+        },
+        .RuleHeader { paren, .. } => .RuleHeader { paren, after_dot: false },
+        .RuleBody { depth } => .RuleBody { depth },
+        .Normal | .StmtStart | .AfterCreate | .AfterCreateTemp | .AfterCreateOr
+            | .AfterCreateOrReplace | .RuleAfterDo | .RuleAfterDoQual => .Normal,
+    }
+}
+
+priv fn advance_split_punct(mode: SplitMode, b: u8) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            .TriggerHeader {
+                saw_on,
+                saw_on_target,
+                paren: step_paren(paren, b),
+                case_depth,
+                after_dot: b == '.',
+            }
+        },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, at, .. } => .PgRoutineHeader {
+            paren: step_paren(paren, b),
+            at: if at is .Params && !(b == ')' && paren == 1) { .Params } else { .Options },
+            after_dot: b == '.',
+        },
+        .RuleHeader { paren, .. } => {
+            .RuleHeader { paren: step_paren(paren, b), after_dot: b == '.' }
+        },
+        .RuleAfterDo | .RuleAfterDoQual => if b == '(' {
+            .RuleBody { depth: 1 }
+        } else {
+            .Normal
+        },
+        .RuleBody { depth } => {
+            let next = step_paren(depth, b)
+            if next == 0 { .Normal } else { .RuleBody { depth: next } }
+        },
+        .Normal | .StmtStart | .AfterCreate | .AfterCreateTemp | .AfterCreateOr
+            | .AfterCreateOrReplace => .Normal,
+    }
+}
+
+/// Split `script` on top-level `;` outside dialect-specific lexical spans: `'...'` (including
+/// PostgreSQL/DuckDB `E'...'` backslash escapes and newline-separated continuations),
+/// `"..."`, `--` line comments, and `/* ... */`
+/// block comments; PostgreSQL/DuckDB add nested block comments and `$tag$...$tag$` dollar-quoted
+/// literals. PostgreSQL keeps `CREATE [OR REPLACE] RULE ... DO [ALSO|INSTEAD] ( ... )` and
+/// `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END` bodies intact (`END` closes a
+/// routine body only at a statement boundary after `BEGIN ATOMIC` or `;`), while SQLite adds
+/// backticks, `[...]` identifiers, and compound
+/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks (tracking `CASE ... END` in
+/// `WHEN` clauses and closing the trigger body on a statement-boundary `END` after `BEGIN` or
+/// `;`). Assumes default server string modes (PostgreSQL/DuckDB
+/// `standard_conforming_strings = on`, matching `lex.blood`). Leading UTF-8 BOMs are stripped;
+/// unquoted mid-statement BOMs and bare `\r` (not `\r\n`) inside `--` line comments fail with
+/// `Error.Usage`. Whitespace-only, UTF-8-BOM-only, and comment-only segments are omitted.
+priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> Vec<str> fails { Error } {
+    let bs: [u8] = script
+    let n: u64 = bs.len()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let has_code: bool = false
+    let mode: SplitMode = initial_split_mode(dialect)
+    while i < n {
+        if mode is .Normal {
+            // Also stop on ';' (59) and UTF-8 BOM lead byte (239).
+            let next: u64 = find_sql_special_extra(bs, i, n, 59u8, 239u8)
+            if !has_code && next > i && has_non_ascii_ws(bs, i, next) { has_code = true }
+            i = next
+            if i >= n { break }
+        }
+        let b: u8 = bs[i]
+        if !(mode is .Normal) && is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == 59u8 {
+            if mode is .TriggerBody {
+                mode = .TriggerBody { stmt_boundary: true }
+                i += 1u64
+                continue
+            }
+            if mode is .RuleBody {
+                i += 1
+                continue
+            }
+            if has_code {
+                out.push(trim_ascii_ws_range(script, seg_start, i))
+            }
+            seg_start = i + 1u64
+            has_code = false
+            mode = initial_split_mode(dialect)
+            i += 1u64
+            continue
+        }
+        if b == 239u8 && is_utf8_bom_at(script, i) {
+            if !has_code {
+                seg_start = i + 3u64
+                i += 3u64
+                continue
+            }
+            fail Error.Usage
+        }
+        if mode is .Normal || is_sql_special_byte(b) {
+            match scan_sql_span_with(script, i, syn)? {
+                .Quote { end } => {
+                    has_code = true
+                    mode = advance_split_quote(mode)
+                    i = end
+                    continue
+                },
+                .LineComment { end } => {
+                    reject_bare_cr_in_comment(script, i, end)?
+                    i = end
+                    continue
+                },
+                .BlockComment { end } => {
+                    i = end
+                    continue
+                },
+                .Plain => {
+                    if mode is .Normal {
+                        has_code = true
+                        i += 1u64
+                        continue
+                    }
+                },
+            }
+        }
+        has_code = true
+        if dialect is .Sqlite
+            && (b == 58u8 || b == 64u8 || b == 36u8)
+            && i + 1u64 < n
+            && is_sql_ident_continue(bs[i + 1u64])
+            && !(bs[i + 1u64] == 239u8 && is_utf8_bom_at(script, i + 1u64))
+        {
+            i = skip_sqlite_ident_tail(script, bs, i + 2u64, n)
+            mode = advance_split_punct(mode, 0u8)
+        } else if is_sql_ident_start(b) {
+            let start: u64 = i
+            i = skip_sqlite_ident_tail(script, bs, i + 1u64, n)
+            mode = advance_split_word(mode, script[start..i], dialect)
+        } else if std.text.is_ascii_digit(b) || (b == 46u8 && i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64])) {
+            i = skip_sqlite_number(bs, i, n)
+            mode = advance_split_punct(mode, 0u8)
+        } else {
+            mode = advance_split_punct(mode, b)
+            i += 1u64
+        }
+    }
+    if has_code {
+        out.push(trim_ascii_ws_range(script, seg_start, n))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ForeignKeyCheck {
+    Skip,
+    Verify,
+}
+
+/// Compare `w` against a quote-free ASCII `target`, matching plain or closed quoted words.
+priv fn pragma_word_eq(bs: [u8], w: SpWord, target: str) -> bool {
+    match w {
+        .Plain => sp_word_is_kw(bs, w, target),
+        .Quoted { lo, hi } => match quoted_word_bounds(bs, lo, hi) {
+            .Some((inner_lo, inner_hi)) => std.bytes.eq_ignore_ascii_case(bs, inner_lo, inner_hi, target),
+            .None => false,
+        },
+        .Empty | .UIdent => false,
+    }
+}
+
+priv fn is_single_quoted_word(bs: [u8], w: SpWord) -> bool {
+    w is .Quoted { lo, .. } && lo < bs.len() && bs[lo] == '\''
+}
+
+/// True when `stmt` contains a vertical tab (0x0B) outside quotes and comments.
+/// `is_ascii_ws` skips 0x0B, whereas `bsqlite` rejects every unquoted 0x0B and C SQLite rejects it
+/// at token start while accepting it after another whitespace byte.
+priv fn has_plain_vtab(stmt: str, bs: [u8], syn: SpanSyntax) -> bool fails { Error } {
+    let n = bs.len()
+    if std.bytes.find_byte(bs, 0, n, 11) >= n { return false }
+    let i: u64 = 0
+    while i < n {
+        match scan_sql_span_with(stmt, i, syn)? {
+            .Quote { end } | .LineComment { end } | .BlockComment { end } => i = end,
+            .Plain => {
+                if bs[i] == 11 { return true }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_foreign_keys_value(bs: [u8], w: SpWord) -> ForeignKeysMode fails { Error } {
+    if pragma_word_eq(bs, w, "off")
+        || pragma_word_eq(bs, w, "false")
+        || pragma_word_eq(bs, w, "no")
+        || pragma_word_eq(bs, w, "0")
+    {
+        return .Off
+    }
+    if pragma_word_eq(bs, w, "on")
+        || pragma_word_eq(bs, w, "true")
+        || pragma_word_eq(bs, w, "yes")
+        || pragma_word_eq(bs, w, "1")
+    {
+        return .On
+    }
+    fail .Usage
+}
+
+/// Recognize a SQLite `PRAGMA [schema.]foreign_keys = <val>` or `(<val>)` setter statement.
+/// Returns `.None` for all other statements (including a NUL-free `PRAGMA foreign_keys` getter).
+/// Fails closed with `Error.Usage` on any `PRAGMA [schema.]foreign_keys` statement containing an
+/// embedded NUL byte (checked before `=`/`(` so `PRAGMA foreign_keys\0 = OFF` cannot slip through,
+/// since `bsqlite` rejects NUL and C SQLite truncates at NUL), and on setters with interior
+/// unquoted vertical tabs (`split_sql_statements` already trims leading and trailing ASCII
+/// whitespace), non-`main` schemas, single-quoted schema or pragma names, trailing tokens, or
+/// values outside SQLite's canonical boolean spellings (`off`/`false`/`no`/`0` and
+/// `on`/`true`/`yes`/`1`, optionally quoted), so an unrecognized or backend-divergent setter is
+/// neither silently accepted nor left inside the migration transaction.
+priv fn parse_sqlite_foreign_keys_pragma(stmt: str, syn: SpanSyntax) -> Option<ForeignKeysMode> fails { Error } {
+    let bs: [u8] = stmt
+    let n = bs.len()
+    let kw = sp_read_word(stmt, bs, 0, syn)
+    if !sp_word_is_kw(bs, kw, "pragma") { return .None }
+    let name = sp_read_word(stmt, bs, sp_word_end(kw), syn)
+    let pos = sp_skip_ws_comments(stmt, bs, sp_word_end(name), syn)
+    let schema: Option<SpWord> = .None
+    if pos < n && bs[pos] == '.' {
+        schema = .Some(name)
+        name = sp_read_word(stmt, bs, pos + 1, syn)
+        pos = sp_skip_ws_comments(stmt, bs, sp_word_end(name), syn)
+    }
+    if !pragma_word_eq(bs, name, "foreign_keys") { return .None }
+    if std.bytes.find_byte(bs, 0, n, 0) < n { fail .Usage }
+    if pos >= n || (bs[pos] != '=' && bs[pos] != '(') { return .None }
+    if has_plain_vtab(stmt, bs, syn)? { fail .Usage }
+    if is_single_quoted_word(bs, name) { fail .Usage }
+    if schema is .Some(s) {
+        if is_single_quoted_word(bs, s) || !pragma_word_eq(bs, s, "main") { fail .Usage }
+    }
+    let paren = bs[pos] == '('
+    let val = sp_read_word(stmt, bs, pos + 1, syn)
+    let mode = parse_foreign_keys_value(bs, val)?
+    let after = sp_skip_ws_comments(stmt, bs, sp_word_end(val), syn)
+    if paren {
+        if after >= n || bs[after] != ')' { fail .Usage }
+        after = sp_skip_ws_comments(stmt, bs, after + 1, syn)
+    }
+    if after != n { fail .Usage }
+    .Some(mode)
+}
+
+/// Strip a leading SQLite `PRAGMA [main.]foreign_keys` setter (and an optional paired trailing
+/// `ON` setter after a leading `OFF`) from a non-empty statement list, returning its mode. Rejects
+/// pragma-only migrations, mid-migration toggles, duplicate leading/trailing setters, and unpaired
+/// trailing setters with `Error.Usage` because SQLite cannot change `foreign_keys` mid-transaction.
+priv fn extract_sqlite_foreign_keys(
+    mut stmts: Vec<str>,
+    syn: SpanSyntax,
+) -> Option<ForeignKeysMode> fails { Error } {
+    let mode = parse_sqlite_foreign_keys_pragma(stmts[0], syn)?
+    let start: u64 = if mode is .Some { 1 } else { 0 }
+    let end = stmts.len()
+    if mode is .Some(.Off) && end > start {
+        if parse_sqlite_foreign_keys_pragma(stmts[end - 1], syn)? is .Some(.On) {
+            end -= 1
+        }
+    }
+    if start >= end { fail .Usage }
+    // `stmts[0]` was already inspected above, so check only `1..end`.
+    for j in 1..end {
+        if parse_sqlite_foreign_keys_pragma(stmts[j], syn)? is .Some {
+            fail .Usage
+        }
+    }
+    stmts.truncate(end)
+    if start == 1 {
+        let _ = stmts.remove(0) ?? ""
+    }
+    mode
+}
+
+priv struct PreparedMigration {
+    priv checksum: str,
+    priv stmts: Vec<str>,
+    priv foreign_keys: Option<ForeignKeysMode>,
+}
+
+priv fn validate_migration_meta(migrations: [Migration]) fails { Error } {
+    let prev_version: i64 = 0i64
+    for i in 0u64..migrations.len() {
+        let v: i64 = migrations[i].version
+        if v <= 0i64 { fail Error.Usage }
+        if i > 0u64 && v <= prev_version { fail Error.Usage }
+        prev_version = v
+        if is_ascii_blank(migrations[i].name) { fail Error.Usage }
+        if migrations[i].up.len() == 0u64 { fail Error.Usage }
+    }
+}
+
+priv fn prepare_migrations(migrations: [Migration], dialect: Dialect) -> Vec<PreparedMigration> fails { Error } {
+    let syn: SpanSyntax = migrate_span_syntax(dialect)
+    let n: u64 = migrations.len()
+    let out: Vec<PreparedMigration> = Vec.with_capacity<PreparedMigration>(n)
+    for i in 0u64..n {
+        let stmts: Vec<str> = split_sql_statements(migrations[i].up, syn, dialect)?
+        if stmts.len() == 0u64 { fail Error.Usage }
+        for j in 0u64..stmts.len() {
+            reject_txn_control(stmts[j], syn)?
+        }
+        out.push(PreparedMigration { checksum: Migration.checksum(migrations[i].up), stmts, foreign_keys: .None })
+    }
+    out
+}
+
+priv fn create_migrations_table(dialect: Dialect) needs { Db } fails { Error } {
+    let ddl: str = match dialect {
+        Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+        Dialect.Postgres | Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+        Dialect.Mysql => fail Error.Usage,
+    }
+    let _ = db_run_exec(TxScope.Auto, ddl, [], 0u64)?
+}
+
+priv struct AppliedState {
+    priv checksums: Map<i64, str>,
+    priv has_any: bool,
+    priv max_version: i64,
+}
+
+priv fn load_applied_migrations() -> AppliedState needs { Db } fails { Error } {
+    let rows: Rows = db_run_rows(
+        TxScope.Auto,
+        BatchKind.Query,
+        "SELECT version, checksum FROM schema_migrations ORDER BY version ASC",
+        [],
+        0u64,
+    )?
+    let checksums: Map<i64, str> = Map.new<i64, str>()
+    let has_any: bool = false
+    let max_version: i64 = 0i64
+    let n: u64 = rows.items.len()
+    if n == 0u64 {
+        return AppliedState { checksums, has_any, max_version }
+    }
+    let map: Vec<u32> = resolve_columns(["version", "checksum"], rows.columns.view_of())?
+    let map_view: [u32] = map.view_of()
+    for i: u64 in 0u64..n {
+        let ver: i64 = sql.internal.decode_at<i64>(rows.items[i], map_view, 0u64)?
+        if ver <= 0i64 { fail Error.Decode }
+        if checksums.contains(ver) { fail Error.Decode }
+        let sum: str = sql.internal.decode_at<str>(rows.items[i], map_view, 1u64)?
+        checksums.insert(ver, move sum)
+        if !has_any || ver > max_version {
+            has_any = true
+            max_version = ver
+        }
+    }
+    AppliedState { checksums, has_any, max_version }
+}
+
+priv fn run_migration_tx(
+    tx_id: u64,
+    stmts: [str],
+    ins_sql: str,
+    ins_params: [Val],
+    fk_check: ForeignKeyCheck,
+) needs { Db } fails { Error } {
+    for i in 0..stmts.len() {
+        let _ = db_run_exec(.In(tx_id), stmts[i], [], 0)?
+    }
+    let _ = db_run_exec(.In(tx_id), ins_sql, ins_params, 0)?
+    // Validate last so triggers fired by the `schema_migrations` insert cannot leave orphans.
+    if fk_check is .Verify {
+        let violations = db_run_rows(.In(tx_id), .Query, "PRAGMA foreign_key_check", [], 0)?
+        if violations.items.len() > 0 {
+            fail .ForeignKeyViolation
+        }
+    }
+}
+
+priv fn apply_one_migration(
+    dialect: Dialect,
+    version: i64,
+    name: str,
+    checksum: str,
+    stmts: [str],
+    foreign_keys: Option<ForeignKeysMode>,
+) needs { Db } fails { Error } {
+    let q: QueryBuf = qb_with_sql(
+        dialect,
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (",
+    )
+    qb_push_val(mut q, Val.Int(version))?
+    qb_push_sql(mut q, ", ")
+    qb_push_val(mut q, Val.Text(name.clone()))?
+    qb_push_sql(mut q, ", ")
+    qb_push_val(mut q, Val.Text(checksum.clone()))?
+    qb_push_sql(mut q, ")")
+    let (ins_sql, ins_params) = qb_finish(move q)
+    let .Some(target) = foreign_keys else {
+        tx_write({ mut t =>
+            run_migration_tx(t.id(), stmts, ins_sql, ins_params.view_of(), .Skip)?
+        })?
+        return
+    }
+    let (tx_id, prior) = Db.begin_with_foreign_keys(target)?
+    let handle = Tx { id: tx_id, committed: false }
+    defer {
+        let Tx { id, committed } = move handle
+        if !committed { let _ = (try Db.rollback(id)).ok() }
+    }
+    let fk_check: ForeignKeyCheck = if prior is .On && target is .Off { .Verify } else { .Skip }
+    run_migration_tx(handle.id, stmts, ins_sql, ins_params.view_of(), fk_check)?
+    Db.commit(handle.id)?
+    handle.committed = true
+}
+
+/// Apply all pending forward-only migrations in strictly ascending `version` order and return the
+/// number newly applied.
+///
+/// Preflight validates metadata across the entire input slice in memory before touching `Db`
+/// (positive strictly ascending versions, non-blank ASCII-whitespace/UTF-8-BOM `name`, non-empty
+/// `up`). It then queries `Db.dialect()` and rejects `Dialect.Mysql` with `Error.Usage` before
+/// running any dialect-specific lexical preflight or touching schema state. That preflight splits
+/// statements and checks non-empty statements, terminated lexical spans rather than full backend
+/// SQL grammar, dialect-specific comments/quotes/identifiers (assuming default server string modes:
+/// PostgreSQL/DuckDB `standard_conforming_strings = on`, matching `lex.blood`), no bare `\r` (not
+/// `\r\n`) inside `--` line comments on every supported dialect, and, skipping leading UTF-8
+/// BOMs, whitespace,
+/// and comments, rejects top-level transaction-control statements `COMMIT`, `END`, `ROLLBACK`,
+/// `ABORT`, `BEGIN`, `START`, `SAVEPOINT`, `RELEASE`, and two-keyword `PREPARE TRANSACTION`
+/// with `Error.Usage`. All of this runs before creating `schema_migrations` or running any DDL,
+/// query, or transaction.
+/// Creates `schema_migrations` if absent (no `std.sys.Clock` required), verifies SHA-256 checksums
+/// of all supplied already-applied versions (failing `Error.MigrationMismatch { version }` before
+/// applying any migration), and rejects pending migrations older than the highest already-applied
+/// version with `Error.Usage`. Already-applied versions omitted from `migrations` (such as an
+/// older binary during a rolling deploy) are ignored. Assumes a single concurrent migrator
+/// (`schema_migrations` creation and reading applied rows run outside `tx_write`). Each pending
+/// migration executes its statements and records its row inside one `TxMode.Immediate` transaction
+/// (`tx_write`, or [[Db.begin_with_foreign_keys]] for SQLite migrations with a leading
+/// `PRAGMA foreign_keys` setter) so failures roll back atomically.
+///
+/// On `Dialect.Sqlite`, because SQLite ignores `PRAGMA foreign_keys` inside a transaction, a
+/// pending migration may start with a single `PRAGMA [main.]foreign_keys = <bool>` or `(<bool>)`
+/// setter (`off`/`false`/`no`/`0` or `on`/`true`/`yes`/`1`, optionally quoted), plus an optional
+/// paired trailing `ON` setter after a leading `OFF` (for table rebuilds). After loading
+/// `schema_migrations` and verifying checksums, all pending migrations are checked before any
+/// pending migration runs (already-applied migrations are skipped so historical scripts keep
+/// passing checksum checks). Any `PRAGMA [schema.]foreign_keys` statement with an embedded NUL
+/// byte, or any other `PRAGMA [schema.]foreign_keys` setter (pragma-only, mid-migration,
+/// duplicate, unpaired trailing, interior unquoted vertical tab, non-`main` schema, single-quoted
+/// schema/pragma name, trailing tokens, or non-canonical value), fails with `Error.Usage`; a
+/// NUL-free read-only `PRAGMA foreign_keys` getter is untouched. Leading and paired trailing
+/// setters are stripped from the body, and the migration runs inside
+/// [[Db.begin_with_foreign_keys]] (which holds one writer lease across probe, toggle, `BEGIN`, and
+/// restoration of the prior setting, so an originally `OFF` writer stays `OFF` even with a paired
+/// trailing `ON`). When turning `ON` to `OFF`, `migrate` runs `PRAGMA foreign_key_check` as the
+/// final statement before commit (after inserting the `schema_migrations` row, covering the whole
+/// `main` database), failing `Error.ForeignKeyViolation` and rolling back on any returned row.
+/// Checksums always cover the unmodified `up` text.
+///
+/// Rejects `Dialect.Mysql` with `Error.Usage` right after `Db.dialect()` and before lexical
+/// preflight, creating `schema_migrations`, or running any DDL, query, or transaction (when
+/// `migrations` is non-empty), because MySQL DDL causes an implicit commit and cannot guarantee
+/// atomic rollback with the `schema_migrations` record.
+pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
+    if migrations.len() == 0u64 { return 0u64 }
+    validate_migration_meta(migrations)?
+    let dialect: Dialect = Db.dialect()
+    // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
+    // schema changes applied without a schema_migrations row.
+    if dialect is Dialect.Mysql { fail Error.Usage }
+    let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, dialect)?
+    create_migrations_table(dialect)?
+    let applied: AppliedState = load_applied_migrations()?
+    let pending: Vec<u64> = Vec.with_capacity<u64>(migrations.len())
+    for i: u64 in 0u64..migrations.len() {
+        let ver: i64 = migrations[i].version
+        if applied.checksums.get_view(ver) is Option.Some { value: stored } {
+            if stored != prepared[i].checksum {
+                fail Error.MigrationMismatch { version: ver }
+            }
+        }
+    }
+    for i: u64 in 0u64..migrations.len() {
+        let ver: i64 = migrations[i].version
+        if !applied.checksums.contains(ver) {
+            if applied.has_any && ver < applied.max_version {
+                fail Error.Usage
+            }
+            pending.push(i)
+        }
+    }
+    if dialect is .Sqlite {
+        let syn = migrate_span_syntax(dialect)
+        for i in 0..pending.len() {
+            let idx = pending[i]
+            prepared[idx].foreign_keys = extract_sqlite_foreign_keys(mut prepared[idx].stmts, syn)?
+        }
+    }
+    let count: u64 = 0u64
+    for i: u64 in 0u64..pending.len() {
+        let idx: u64 = pending[i]
+        apply_one_migration(
+            dialect,
+            migrations[idx].version,
+            migrations[idx].name,
+            prepared[idx].checksum,
+            prepared[idx].stmts.view_of(),
+            prepared[idx].foreign_keys,
+        )?
+        count += 1u64
+    }
+    count
+}

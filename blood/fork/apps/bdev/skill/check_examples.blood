@@ -1,0 +1,344 @@
+/// `blood-dev check-examples [--idioms] [--blood BIN]`: proves what the Blood skill teaches.
+/// Copies `std`, `pkg/abi` and the skill's examples into a fresh
+/// temporary snapshot with a fresh `--db` store, then checks and tests every example with the
+/// ordinary unfrozen verbs of `$BLOOD` (default `blood` on `PATH`; `--blood` overrides), run
+/// directly with no shell. `--idioms` checks `examples/idioms.blood` alone. The snapshot is removed
+/// on every exit. A refusal or missing piece is exit 1; a bad argument is exit 2.
+namespace bdev;
+
+/// Where the skill lives, relative to the repository root.
+priv const EXAMPLES_PREFIX: str = "skills/blood"
+
+/// The sixteen examples that must check and pass their tests.
+pub const EXAMPLES_EXPECTED: [str; 16] = [
+    "hello.blood", "ints.blood", "idioms.blood", "top3.blood", "io.blood", "cli/main.blood",
+    "byte_keys.blood", "par_bytes_tests.blood", "tour.blood", "bytes.blood", "filter.blood",
+    "smoke.blood", "kqueue_server.blood", "defer.blood", "concurrency.blood", "memfs.blood",
+]
+
+priv const EXAMPLES_USAGE: str = "usage: check-examples [--idioms] [--blood BIN]"
+
+priv const EXAMPLES_WORKSPACE: str = "Workspace { members: [\"std\", \"pkg/abi\", \"examples\"] }\n"
+
+priv const EXAMPLES_PACKAGE: str = "Package { name: \"skill_examples\", deps: [Dep { name: \"abi\" }], ffi: Ffi {} }\n"
+
+/// The `passed=N failed=M` counts in a test run's output, as the digits it printed.
+pub struct ExamplesCount {
+    passed: str,
+    failed: str,
+}
+
+priv fn ex_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+
+priv fn ex_digits(s: str, at: u64) -> u64 {
+    let j: u64 = at
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+    j
+}
+
+/// The leftmost `passed=([0-9]+)[[:space:]]+failed=([0-9]+)` in `out`.
+pub fn examples_count(out: str) -> Option<ExamplesCount> {
+    let from: u64 = 0
+    loop {
+        let at: u64 = std.text.find_from(out, "passed=", from) catch { NotFound => return .None }
+        let p0: u64 = at + 7
+        let p1: u64 = ex_digits(out, p0)
+        let s: u64 = p1
+        while s < out.len() && ex_space(out.byte(s)) { s += 1 }
+        if p1 > p0 && s > p1 && out.matches_at(s, "failed=") {
+            let f0: u64 = s + 7
+            let f1: u64 = ex_digits(out, f0)
+            if f1 > f0 {
+                return .Some(ExamplesCount { passed: out[p0..p1].clone(), failed: out[f0..f1].clone() })
+            }
+        }
+        from = at + 1
+    }
+}
+
+/// `digits` as a number, or `None` when it overflows `u64`.
+pub fn examples_number(digits: str) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..digits.len() {
+        let d: u64 = (digits.byte(i) - '0').to_u64()
+        if v > (18_446_744_073_709_551_615u64 - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// `s` without trailing newlines, as `$(...)` captures it.
+pub fn examples_chomp(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0 && s.byte(n - 1) == '\n' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Whether `path` is a directory, following symlinks; only `NotFound` reads as absent.
+priv fn ex_is_dir(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.Dir) } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { .Ok(false) } else { .Err("$path: $kind") },
+    }
+}
+
+priv fn ex_is_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.File) } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { .Ok(false) } else { .Err("$path: $kind") },
+    }
+}
+
+/// How deep `bdev_copy_tree_rec` descends before it refuses the tree.
+priv const EX_COPY_DEPTH: u64 = 64
+
+/// Copies the tree at `from` into the existing directory `to` (`cp -R from/. to/`), preserving
+/// nested symbolic links (including dangling and cyclic links) without following or recursing into
+/// them. A directory matching an active ancestor's `std.sys.FileId` (when available), or a tree
+/// deeper than `EX_COPY_DEPTH`, fails `Invalid` rather than recurse forever.
+pub fn examples_copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))?
+    let active: Vec<std.sys.FileId> = []
+    if std.sys.Stat.file_id(top) is .Some(id) { active.push(id) }
+    bdev_copy_tree_rec(from, to, std.path.host_flavor(), [], 0u64, mut active)?
+}
+
+/// Shared `FileId`-cycle-guarded recursive copier for `bdev`: preserves symlinks without
+/// following them and skips any entry whose leaf name appears in `skip_names`.
+priv fn bdev_copy_tree_rec(
+    from: str,
+    to: str,
+    flavor: std.path.PathFlavor,
+    skip_names: [str],
+    depth: u64,
+    mut active: Vec<std.sys.FileId>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth >= EX_COPY_DEPTH { fail std.sys.io(std.sys.IoKind.Invalid, from) }
+    for e in std.sys.Fs.list(from)? {
+        let skipped: bool = for s in skip_names { if s == e.name { break true } } else { false }
+        if skipped { continue }
+        let src: str = std.path.join_in(flavor, from, e.name)
+        let dst: str = std.path.join_in(flavor, to, e.name)
+        let st: std.sys.Stat = std.sys.Fs.lstat(src)?
+        match st.kind {
+            std.sys.FileKind.Symlink => {
+                let target: str = std.sys.Fs.read_link(src)?
+                std.sys.Fs.symlink(target, dst)?
+            },
+            std.sys.FileKind.Dir => {
+                let fid: Option<std.sys.FileId> = std.sys.Stat.file_id(st)
+                if fid is .Some(id) {
+                    if active.contains(id) {
+                        fail std.sys.io(std.sys.IoKind.Invalid, src)
+                    }
+                    active.push(id)
+                }
+                std.sys.Fs.make_dir_all(dst)?
+                bdev_copy_tree_rec(src, dst, flavor, skip_names, depth + 1u64, mut active)?
+                if fid is .Some(_) && active.len() > 0u64 { active.truncate(active.len() - 1u64) }
+            },
+            std.sys.FileKind.File => {
+                let _ = std.sys.Fs.copy_file(src, dst)?
+            },
+            _ => fail std.sys.io(std.sys.IoKind.Invalid, src),
+        }
+    }
+}
+
+/// Every regular `.blood` file under `dir`, relative to it, sorted bytewise.
+pub fn examples_list(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    ex_list_rec(dir, "", mut out)?
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    out
+}
+
+priv fn ex_list_rec(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let r: str = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        match e.kind {
+            std.sys.FileKind.Dir => ex_list_rec("$dir/${e.name}", r, mut out)?,
+            std.sys.FileKind.File => if e.name.ends_with(".blood") { out.push(r) },
+            _ => (),
+        }
+    }
+}
+
+/// A fresh `blood-check-examples.XXXXXX` directory under `base`, created mode 0700.
+priv fn ex_make_scratch(base: str) -> Result<str, str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("blood-check-examples")
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for attempt in 0..64u64 {
+        let v: u64 = nonce ^ (pid.to_u64() << 20) ^ attempt.wrapping_mul(0x9E3779B97F4A7C15u64)
+        let path: str = "$base/blood-check-examples."
+        for _ in 0..6u64 {
+            path.push(alphabet[(v % 36)..(v % 36) + 1])
+            v = v / 36
+        }
+        let made: Result<bool, str> = try {
+            std.sys.Fs.create_dir_mode(path, 448u32)?
+            .Ok(true)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists { .Ok(false) } else { .Err("$kind") },
+        }
+        match made {
+            .Ok(true) => return .Ok(path),
+            .Ok(false) => (),
+            .Err(_) => return .Err("could not create scratch directory under $base"),
+        }
+    }
+    .Err("could not create scratch directory under $base")
+}
+
+/// Runs one `blood --db DB VERB TARGET` in `cwd`; answers (ok, combined output without trailing
+/// newlines), or the spawn failure as the output.
+priv fn ex_run(blood: str, db: str, verb: str, target: str, cwd: str, env: [str]) -> (bool, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(blood)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, verb)
+    std.sys.arg(mut cmd, target)
+    std.sys.in_dir(mut cmd, cwd)
+    let owned: Vec<str> = []
+    for e in env { owned.push(e.clone()) }
+    cmd.env = .Some(owned)
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let text: str = out.stdout.clone()
+        text.push(out.stderr)
+        (out.status is std.sys.Exit.Code { code: 0u8 }, examples_chomp(text))
+    } catch {
+        std.sys.IoError { kind, .. } => (false, "check-examples: cannot run $blood: $kind"),
+    }
+}
+
+/// The sweep inside an existing scratch directory: prints each verdict, answers the first failure.
+priv fn ex_sweep(
+    root: str, scratch: str, blood: str, idioms: bool, env: [str],
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let db: str = "$scratch/db"
+    let snap: str = "$scratch/snapshot"
+    let made: Result<(), str> = try {
+        std.sys.Fs.make_dir_all("$snap/std")?
+        std.sys.Fs.make_dir_all("$snap/pkg/abi")?
+        std.sys.Fs.make_dir_all("$snap/examples/src")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("could not create scratch snapshot $path: $kind"),
+    }
+    made?
+    let copies: [str; 3] = ["std", "pkg/abi", "examples"]
+    for what in copies {
+        let from: str = if what == "examples" { "$root/$EXAMPLES_PREFIX/examples" } else { "$root/$what" }
+        let to: str = if what == "examples" { "$snap/examples/src" } else { "$snap/$what" }
+        let label: str = if what == "examples" { "examples" } else { what.clone() }
+        let ok: bool = try { examples_copy_tree(from, to)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return .Err("could not copy $label into scratch snapshot") }
+    }
+    let wrote: bool = try {
+        std.sys.Fs.write_atomic("$snap/workspace.blood", EXAMPLES_WORKSPACE)?
+        std.sys.Fs.write_atomic("$snap/examples/package.blood", EXAMPLES_PACKAGE)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return .Err("could not write the scratch snapshot manifests") }
+    for rel in EXAMPLES_EXPECTED {
+        if idioms && rel != "idioms.blood" { continue }
+        if !ex_is_file("$snap/examples/src/$rel")? {
+            return .Err("missing example: $EXAMPLES_PREFIX/examples/$rel")
+        }
+    }
+    let examples: Vec<str> = if idioms {
+        ["idioms.blood"]
+    } else {
+        try { examples_list("$snap/examples/src")? } catch {
+            std.sys.IoError { kind, path } => return .Err("$path: $kind"),
+        }
+    }
+    if examples.len() == 0 { return .Err("no example files found under $root/$EXAMPLES_PREFIX/examples") }
+    let total: u64 = 0
+    for rel in examples {
+        let target: str = "examples/src/$rel"
+        let (ok, out) = ex_run(blood, db, "check", target, snap, env)
+        if !ok { return .Err("examples/$rel failed its check:\n$out") }
+        let (tok, tout) = ex_run(blood, db, "test", target, snap, env)
+        if !tok { return .Err("examples/$rel failed its tests:\n$tout") }
+        let count: ExamplesCount = examples_count(tout) ?? return .Err("examples/$rel produced no test count:\n$tout")
+        let passed: u64 = examples_number(count.passed) ?? return .Err("examples/$rel produced no test count:\n$tout")
+        if passed == 0 { return .Err("examples/$rel executed no tests:\n$tout") }
+        if count.failed != "0" { return .Err("examples/$rel failed ${count.failed} tests:\n$tout") }
+        total = total.checked_add(passed) ?? return .Err("examples/$rel: the test total overflows u64")
+        let line: str = "check-examples: ok: examples/$rel checks and passes (passed=${count.passed} failed=${count.failed})"
+        if sig_write_out("$line\n") is .Some(_) { return .Err("could not write stdout") }
+    }
+    let done: str = "check-examples: sweep done: ${examples.len()} examples pass, $total tests passed (scratch store)"
+    if sig_write_out("$done\n") is .Some(_) { return .Err("could not write stdout") }
+    .Ok(())
+}
+
+/// Runs `bdev check-examples [--idioms] [--blood BIN] [--root DIR]`; answers the exit code.
+/// Resolves the `blood` binary path, matching `${BLOOD:-blood}`: empty `--blood` or `BLOOD` falls
+/// through to the next source and finally `"blood"`.
+pub fn ex_resolve_blood(blood_opt: Option<str>) -> str needs { std.sys.Env } {
+    if blood_opt is .Some(b) && b != "" { return b.clone() }
+    let env_b: str = std.sys.Env.var("BLOOD") ?? ""
+    if env_b != "" { env_b } else { "blood" }
+}
+
+pub fn run_check_examples(
+    root_opt: Option<str>, blood_opt: Option<str>, idioms: bool, extra: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    if extra.len() > 0 {
+        std.sys.Stdio.eprintln(EXAMPLES_USAGE)
+        return 2
+    }
+    let root: str = try { std.sys.Fs.resolve(root_opt ?? ".")? } catch {
+        std.sys.IoError { kind, .. } => return ex_die("cannot resolve the repository root: $kind"),
+    }
+    let blood: str = ex_resolve_blood(blood_opt)
+    if blood.contains("/") && !blood.starts_with("/") {
+        let cut: u64 = std.text.rfind(blood, "/") ?? 0
+        let dir: str = if cut == 0 { "/" } else { blood[0..cut].clone() }
+        let leaf: str = blood[cut + 1..blood.len()].clone()
+        let d: str = try { std.sys.Fs.resolve(dir)? } catch {
+            std.sys.IoError { .. } => return ex_die("cannot resolve BLOOD path: $blood"),
+        }
+        blood = "$d/$leaf"
+    }
+    for need in ["std", "pkg/abi", "$EXAMPLES_PREFIX/examples"] {
+        let what: str = if need == "std" { "std tree" } else if need == "pkg/abi" { "abi package" } else { "examples" }
+        match ex_is_dir("$root/$need") {
+            .Ok(true) => (),
+            .Ok(false) => return ex_die("missing $what: $root/$need"),
+            .Err(msg) => return ex_die(msg),
+        }
+    }
+    let raw_base: str = std.sys.Env.var("TMPDIR") ?? ""
+    let base: str = if raw_base == "" { "/tmp" } else { raw_base }
+    if !base.starts_with("/") {
+        let cwd: str = try { std.sys.Fs.resolve(".")? } catch {
+            std.sys.IoError { kind, .. } => return ex_die("cannot resolve the working directory: $kind"),
+        }
+        base = "$cwd/$base"
+    }
+    let made: str = match ex_make_scratch(base) {
+        .Ok(p) => p,
+        .Err(msg) => return ex_die(msg),
+    }
+    defer {
+        let removed: bool = try { std.sys.Fs.remove_tree(made)?; true } catch { std.sys.IoError { .. } => false }
+        if !removed { std.sys.Stdio.eprintln("check-examples: could not remove $made") }
+    }
+    let scratch: str = try { std.sys.Fs.resolve(made)? } catch {
+        std.sys.IoError { .. } => return ex_die("could not resolve scratch directory"),
+    }
+    let env: Vec<str> = env_with_overrides([], ["BLOOD_CALLS", "TMPDIR"], ["off", base])
+    match ex_sweep(root, scratch, blood, idioms, env.view_of()) {
+        .Ok(_) => 0,
+        .Err(msg) => ex_die(msg),
+    }
+}
+
+priv fn ex_die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FAIL: $msg")
+    1
+}

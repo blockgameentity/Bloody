@@ -1,0 +1,952 @@
+/// Positional-ABI reflection between host `std.meta` values and VM heap values.
+namespace blood.eval
+
+/// A function derive reads the root layout; Reflect calls build the fields recursively.
+@derive(Reflect)
+priv fn rf_schema(s: std.meta.Schema, mut heap: Heap) -> Val fails { Gap } { fail Gap { what: "call the derived schema converter" } }
+
+/// A function derive selects its native target from the result, not from a dummy value.
+@derive(Reflect)
+priv fn rf_plan(v: Val, heap: Heap) -> std.meta.DerivePlan fails { Gap } { fail Gap { what: "call the derived plan converter" } }
+
+/// Convert a deriver's sealed schema to the positional ABI without consulting a BIR module.
+pub fn schema_val(s: std.meta.Schema, mut heap: Heap) -> Val fails { Gap } {
+    Reflect_for_rf_schema(s, mut heap)?
+}
+
+@derive(Copy)
+priv struct PlanCost { priv height: u64, priv expanded: u64, priv str_bytes: u64 }
+
+@derive(Copy)
+priv enum DirectStr { Count, CoveredByChain }
+
+@derive(Copy)
+priv enum DiffRootMode { BufferOnly, AllowView }
+
+@derive(Copy)
+priv enum WalkCharge { PlanValue, Adapt }
+
+@derive(Copy)
+priv struct DiffChain {
+    priv root: CellId,
+    priv depth: u64,
+    priv root_len: u64,
+    priv is_bytes: bool,
+    priv diff_str_bytes: u64,
+    priv root_view_hops: u64,
+}
+
+priv struct PlanValueWalk {
+    priv memo: Map<u64, PlanCost>,
+    priv work: u64,
+    priv diff_chains: Map<u64, DiffChain>,
+    priv root_str_bytes: Map<u64, u64>,
+}
+
+priv fn plan_value_walk_new() -> PlanValueWalk {
+    PlanValueWalk { memo: Map.new(), work: 0, diff_chains: Map.new(), root_str_bytes: Map.new() }
+}
+
+priv fn plan_walk_charge(mut work: u64, n: u64, kind: WalkCharge) fails { Gap } {
+    if n > MA_MAX_WORK - work {
+        match kind {
+            .PlanValue => fail Gap { what: "reflection: value walk exceeded ${MA_MAX_WORK} steps" },
+            .Adapt => fail Gap { what: "reflection: adaptation exceeded ${MA_MAX_WORK} steps" },
+        }
+    }
+    work += n
+}
+
+priv fn plan_value_charge(mut w: PlanValueWalk, n: u64) fails { Gap } {
+    plan_walk_charge(mut w.work, n, .PlanValue)?
+}
+
+priv fn plan_cost_fold(mut acc: PlanCost, child: PlanCost) fails { Gap } {
+    if child.height > acc.height { acc.height = child.height }
+    acc.expanded = ma_add_exp(acc.expanded, child.expanded)?
+    acc.str_bytes = ma_add_str_bytes(acc.str_bytes, child.str_bytes)?
+}
+
+priv fn plan_cost_lift(c: PlanCost) -> PlanCost {
+    PlanCost { height: 1 + c.height, expanded: c.expanded, str_bytes: c.str_bytes }
+}
+
+priv fn plan_cost_wrap(c: PlanCost) -> PlanCost fails { Gap } {
+    PlanCost { height: 1 + c.height, expanded: ma_add_exp(1, c.expanded)?, str_bytes: c.str_bytes }
+}
+
+/// Charges the `len * (hops - 1)` extra work of inspecting a `View` over a multi-hop `Diff`
+/// chain and returns that weight for expanded node accounting.
+priv fn plan_charge_view_extra(mut work: u64, len: u64, hops: u64, kind: WalkCharge) -> u64 fails { Gap } {
+    if len == 0 || hops <= 1 { return 0 }
+    if hops - 1 > MA_MAX_WORK / len {
+        match kind {
+            .PlanValue => fail Gap { what: "reflection: expanded value exceeds ${MA_MAX_WORK} nodes" },
+            .Adapt => fail Gap { what: "reflection: adaptation exceeded ${MA_MAX_WORK} steps" },
+        }
+    }
+    let extra = len * (hops - 1)
+    plan_walk_charge(mut work, extra, kind)?
+    extra
+}
+
+/// Host bytes cloned for one direct field value, without cloning the field itself.
+priv fn plan_field_str_bytes(cells: [HeapEntry], cell_id: CellId, k: u64) -> u64 {
+    match cells[cell_id.raw.to_u64()] {
+        .Plain(cell) => match cell {
+            .Record(fields) => if k < fields.len() { val_mat_str_bytes(fields[k]) } else { 0 },
+            .Enum { fields, .. } => if k < fields.len() { val_mat_str_bytes(fields[k]) } else { 0 },
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+priv fn plan_holder_str_bytes(
+    cells: [HeapEntry], banks: [Vec<Val>], holder: CellId, k: u64,
+) -> u64 {
+    match cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => val_mat_str_bytes(old),
+        .Prefix { bank, .. } => {
+            let bk = bank.raw.to_u64()
+            if bk < banks.len() && k < banks[bk].len() {
+                val_mat_str_bytes(banks[bk][k])
+            } else {
+                0
+            }
+        }
+        .Plain(cell) => match cell {
+            .Buf(items) => if k < items.len() { val_mat_str_bytes(items[k]) } else { 0 },
+            .Record(fields) => if k < fields.len() { val_mat_str_bytes(fields[k]) } else { 0 },
+            _ => 0,
+        },
+        .Bytes | .View => 0,
+    }
+}
+
+/// Host string bytes of direct item `i` in a validated `HeapBufView`, without materializing it.
+priv fn plan_buf_view_str_bytes(h: Heap, view: HeapBufView, i: u64) -> u64 {
+    match view {
+        .Bytes | .Scalars => 0,
+        .Plain { cell, start } => plan_holder_str_bytes(h.cells, h.banks, cell, start + i),
+        .Prefix { bank, start } => {
+            let bk = bank.raw.to_u64()
+            if bk < h.banks.len() && start + i < h.banks[bk].len() { val_mat_str_bytes(h.banks[bk][start + i]) } else { 0 }
+        }
+        .Held { holders, start } => if i < holders.len() {
+            plan_holder_str_bytes(h.cells, h.banks, holders[i], start + i)
+        } else {
+            0
+        },
+        .Ids => 0,
+    }
+}
+
+/// Host string bytes cloned by `heap_get_older` from a root buffer's `0..root_len` range.
+/// The caller has already validated `root` and charged `root_len` against the walk budget.
+priv fn plan_value_root_str_bytes(
+    h: Heap,
+    mut cache: Map<u64, u64>,
+    root: CellId,
+    root_len: u64,
+) -> u64 fails { Gap } {
+    if root_len == 0 { return 0 }
+    let raw = root.raw.to_u64()
+    if cache.get_cloned(raw) is .Some(cached) { return cached }
+    let acc: u64 = match h.cells[raw] {
+        .Prefix { bank, .. } => {
+            let bk = bank.raw.to_u64()
+            if bk >= h.banks.len() || root_len > h.banks[bk].len() {
+                fail Gap { what: "reflection: buffer view outside its bank" }
+            }
+            let sum: u64 = 0
+            for i in 0..root_len { sum = ma_add_str_bytes(sum, val_mat_str_bytes(h.banks[bk][i]))? }
+            sum
+        }
+        .Plain(.Buf(items)) => {
+            if root_len > items.len() { fail Gap { what: "reflection: buffer view outside its bank" } }
+            let sum: u64 = 0
+            for i in 0..root_len { sum = ma_add_str_bytes(sum, val_mat_str_bytes(items[i]))? }
+            sum
+        }
+        .View { base, start, len } => {
+            if root_len != len { fail Gap { what: "reflection: buffer view outside its bank" } }
+            let bview = heap_buf_inspect_view(h, base, start, len, len)?
+            ma_buf_view_str_bytes(h, bview, len)?
+        }
+        _ => 0,
+    }
+    cache.insert(raw, acc)
+    acc
+}
+
+/// Logical length of a `Prefix` buffer after checking its bank index and backing length.
+priv fn rf_prefix_len(h: Heap, bank: BufBank, kind: BankKind) -> u64 fails { Gap } {
+    let bk = bank.raw.to_u64()
+    if bk >= h.banks.len() { fail Gap { what: "reflection: missing buffer bank ${bank.raw}" } }
+    let n = bank_view_len(h, bank, kind)
+    if n > h.banks[bk].len() { fail Gap { what: "reflection: buffer view outside its bank" } }
+    n
+}
+
+/// Live length of an indirect byte buffer after checking its bank index and backing length.
+priv fn rf_bytes_len(bytes: [Vec<u8>], bank: u32, len: u64) -> u64 fails { Gap } {
+    let bk = bank.to_u64()
+    if bk >= bytes.len() { fail Gap { what: "reflection: missing byte bank ${bank}" } }
+    if len > bytes[bk].len() { fail Gap { what: "reflection: buffer view outside its bank" } }
+    len
+}
+
+/// Unifies non-Diff buffer root validation. Checks indirect bank indices before reading them,
+/// rejects cyclic `Diff` roots, and validates `View` roots only under `DiffRootMode.AllowView`.
+priv fn plan_value_root_info(
+    h: Heap,
+    mut work: u64,
+    mut diff_chains: Map<u64, DiffChain>,
+    root: CellId,
+    mode: DiffRootMode,
+    kind: WalkCharge,
+) -> (u64, bool, u64) fails { Gap } {
+    let cid = heap_check_id(h, root)?
+    match h.cells[cid.raw.to_u64()] {
+        .Bytes { bank, len } => (rf_bytes_len(h.bytes, bank, len)?, true, 0)
+        .Prefix { bank, kind: bank_kind } => (rf_prefix_len(h, bank, bank_kind)?, false, 0)
+        .Plain(cell) => match cell {
+            .Record(fields) => (fields.len(), false, 0),
+            .Buf(items) => (items.len(), false, 0),
+            .Bytes(bytes) => (bytes.len(), true, 0),
+            _ => fail Gap { what: "buffer view over a non-buffer cell" },
+        },
+        .View { base, start, len } => {
+            if mode is .BufferOnly { fail Gap { what: "buffer view over a non-buffer cell" } }
+            let (_, hops) = plan_check_view(h, mut work, mut diff_chains, base, start, len, kind)?
+            // HeapEntry.View materializes as Cell.Buf in heap_get_newest, so a Diff above it is not byte-only.
+            (len, false, hops)
+        }
+        .Diff => fail Gap { what: "reflection: cyclic buffer diff chain" },
+    }
+}
+
+/// Validates a View target's base chain and indirect banks without checking the requested span.
+/// Returns `(avail, is_bytes, base_hops)`. A View base is never another View.
+priv fn plan_check_view_base(
+    h: Heap,
+    mut work: u64,
+    mut diff_chains: Map<u64, DiffChain>,
+    target: CellId,
+    start: u64,
+    len: u64,
+    kind: WalkCharge,
+) -> (u64, bool, u64) fails { Gap } {
+    if len > std.u64.MAX - start { fail Gap { what: "buffer view outside its bank" } }
+    let bc = heap_check_id(h, target)?
+    match h.cells[bc.raw.to_u64()] {
+        .Diff { len: dlen, .. } => {
+            let chain = plan_check_chain(h, mut work, mut diff_chains, bc, .BufferOnly, kind)?
+            (dlen, chain.is_bytes, chain.depth)
+        }
+        .Prefix | .Bytes | .Plain(.Record) => {
+            plan_value_root_info(h, mut work, mut diff_chains, bc, .BufferOnly, kind)?
+        }
+        _ => fail Gap { what: "buffer view over a non-buffer cell" },
+    }
+}
+
+/// Rejects a view span that overflows `u64` or extends past `avail`.
+priv fn rf_check_view_span(start: u64, len: u64, avail: u64) fails { Gap } {
+    if start > avail || len > avail - start {
+        fail Gap { what: "buffer view outside its bank" }
+    }
+}
+
+/// Validates a View target even when len is zero: the base chain, bank bounds, and start/len
+/// span must all fit. Returns whether the resolved target is byte-backed and the base Diff hop
+/// depth (0 for a non-Diff base).
+priv fn plan_check_view(
+    h: Heap,
+    mut work: u64,
+    mut diff_chains: Map<u64, DiffChain>,
+    target: CellId,
+    start: u64,
+    len: u64,
+    kind: WalkCharge,
+) -> (bool, u64) fails { Gap } {
+    let (avail, is_bytes, hops) = plan_check_view_base(h, mut work, mut diff_chains, target, start, len, kind)?
+    rf_check_view_span(start, len, avail)?
+    (is_bytes, hops)
+}
+
+/// Validates a Diff chain's root: rejects `Plain.Record` and other non-buffer roots, allows a
+/// `View` root only under `DiffRootMode.AllowView`, and validates it through `plan_check_view`.
+priv fn plan_check_root(
+    h: Heap,
+    mut work: u64,
+    mut diff_chains: Map<u64, DiffChain>,
+    root: CellId,
+    mode: DiffRootMode,
+    kind: WalkCharge,
+) -> (u64, bool, u64) fails { Gap } {
+    let cid = heap_check_id(h, root)?
+    match h.cells[cid.raw.to_u64()] {
+        .Plain(.Record) => fail Gap { what: "buffer view over a non-buffer cell" },
+        _ => plan_value_root_info(h, mut work, mut diff_chains, cid, mode, kind)?,
+    }
+}
+
+/// Follows a `HeapEntry.Diff` chain once, validating cycle freedom, restoration index bounds,
+/// every hop's declared length, root bank bounds, and byte old values. Caches each visited Diff
+/// cell's root, hop depth, root length, byte backing, overwritten string bytes, and root View
+/// hop count so shared chains stay linear and each uncached hop charges call-wide `work`.
+priv fn plan_check_chain(
+    h: Heap,
+    mut work: u64,
+    mut diff_chains: Map<u64, DiffChain>,
+    start: CellId,
+    mode: DiffRootMode,
+    kind: WalkCharge,
+) -> DiffChain fails { Gap } {
+    let seen: Vec<u64> = []
+    let local: Set<u64> = []
+    let (root, tail_depth, root_len, is_bytes, tail_diff_str, root_view_hops): (CellId, u64, u64, bool, u64, u64) = loop (at: CellId = start) {
+        let raw = at.raw.to_u64()
+        if diff_chains.get_view(raw) is .Some(found) {
+            if mode is .BufferOnly && h.cells[found.root.raw.to_u64()] is .View {
+                fail Gap { what: "buffer view over a non-buffer cell" }
+            }
+            break (found.root, found.depth, found.root_len, found.is_bytes, found.diff_str_bytes, found.root_view_hops)
+        }
+        match h.cells[raw] {
+            .Diff { next, index, len, .. } => {
+                if !local.insert(raw) { fail Gap { what: "reflection: cyclic buffer diff chain" } }
+                seen.push(raw)
+                plan_walk_charge(mut work, 1, kind)?
+                let ncid = heap_check_id(h, next)?
+                let nraw = ncid.raw.to_u64()
+                let (next_len, final_root): (u64, Option<(u64, bool, u64)>) = match h.cells[nraw] {
+                    .Diff { len: nlen, .. } => {
+                        if local.contains(nraw) { fail Gap { what: "reflection: cyclic buffer diff chain" } }
+                        (nlen, .None)
+                    }
+                    _ => {
+                        let (rlen, rbytes, rvh) = plan_check_root(h, mut work, mut diff_chains, ncid, mode, kind)?
+                        (rlen, .Some((rlen, rbytes, rvh)))
+                    }
+                }
+                if index == std.u64.MAX {
+                    if len > next_len { fail Gap { what: "reflection: buffer diff length outside its version" } }
+                } else if index > next_len {
+                    fail Gap { what: "reflection: buffer diff index outside its version" }
+                } else if index == next_len {
+                    if len != next_len + 1 { fail Gap { what: "reflection: buffer diff length outside its version" } }
+                } else if len != next_len {
+                    fail Gap { what: "reflection: buffer diff length outside its version" }
+                }
+                if final_root is .Some(info) {
+                    let (rlen, rbytes, rvh) = info
+                    break (ncid, 0, rlen, rbytes, 0, rvh)
+                }
+                continue(ncid)
+            }
+            _ => {
+                let (rlen, rbytes, rvh) = plan_check_root(h, mut work, mut diff_chains, at, mode, kind)?
+                break (at, 0, rlen, rbytes, 0, rvh)
+            }
+        }
+    }
+    let k = seen.len()
+    let full_depth = tail_depth + k
+    if is_bytes {
+        for i in 0..k {
+            match h.cells[seen[i]] {
+                .Diff { index, old, .. } => {
+                    if index != std.u64.MAX { let _ = seq_byte(old)? }
+                },
+                _ => (),
+            }
+        }
+        for i in 0..k {
+            diff_chains.insert(seen[i], DiffChain { root, depth: tail_depth + (k - i), root_len, is_bytes: true, diff_str_bytes: 0, root_view_hops })
+        }
+        return DiffChain { root, depth: full_depth, root_len, is_bytes: true, diff_str_bytes: 0, root_view_hops }
+    }
+    let acc = tail_diff_str
+    for r in 0..k {
+        let idx = k - 1 - r
+        match h.cells[seen[idx]] {
+            .Diff { index, old, .. } => {
+                if index != std.u64.MAX { acc = seq_cap_add(acc, val_mat_str_bytes(old)) }
+            },
+            _ => (),
+        }
+        diff_chains.insert(seen[idx], DiffChain { root: root, depth: tail_depth + (k - idx), root_len: root_len, is_bytes: false, diff_str_bytes: acc, root_view_hops: root_view_hops })
+    }
+    DiffChain { root: root, depth: full_depth, root_len: root_len, is_bytes: is_bytes, diff_str_bytes: acc, root_view_hops: root_view_hops }
+}
+
+@derive(Copy)
+priv enum PlanValsKind {
+    Record,
+    Enum,
+    Closure,
+}
+
+@derive(Copy)
+priv struct PlanValsState {
+    priv cid: CellId,
+    priv kind: PlanValsKind,
+    priv depth: u64,
+    priv next_idx: u64,
+    priv len: u64,
+    priv cost: PlanCost,
+}
+
+@derive(Copy)
+priv struct PlanBufState {
+    priv depth: u64,
+    priv next_idx: u64,
+    priv n_len: u64,
+    priv cost: PlanCost,
+    priv direct: DirectStr,
+}
+
+@derive(Copy)
+priv enum PlanValueFrame {
+    CellEnd { key: u64, depth: u64 },
+    Vals { state: PlanValsState },
+    Buf { state: PlanBufState },
+    ViewBuf { extra: u64 },
+    DiffBuf { root: CellId, root_len: u64, diff_str_bytes: u64, hops: u64, tail: u64 },
+}
+
+@derive(Copy)
+priv enum PlanValueRun {
+    Cell { id: CellId, depth: u64 },
+    Vals { state: PlanValsState },
+    Buf { state: PlanBufState },
+    Done { cost: PlanCost },
+}
+
+priv fn plan_value_leaf(v: Val) -> PlanCost fails { Gap } {
+    PlanCost { height: 0, expanded: 1, str_bytes: ma_add_str_bytes(0, val_mat_str_bytes(v))? }
+}
+
+priv fn plan_value_check(h: Heap, v: Val) fails { Gap } {
+    match heap_val_cell_id(v) {
+        .Some(id) => {
+            let w = plan_value_walk_new()
+            let _ = plan_value_cell(h, mut w, id, 0)?
+        }
+        .None => { let _ = plan_value_leaf(v)? }
+    }
+}
+
+priv fn plan_value_cell(h: Heap, mut w: PlanValueWalk, id: CellId, depth: u64) -> PlanCost fails { Gap } {
+    plan_value_run(h, mut w, .Cell { id, depth })?
+}
+
+priv fn plan_value_cell_finish(key: u64, depth: u64, cost: PlanCost, mut w: PlanValueWalk, mut active: Set<u64>) -> PlanValueRun fails { Gap } {
+    ma_check_height(depth, cost.height)?
+    w.memo.insert(key, cost)
+    let _ = active.remove(key)
+    .Done(cost)
+}
+
+priv fn plan_value_finish_flat(key: u64, depth: u64, n_len: u64, mut w: PlanValueWalk, mut active: Set<u64>) -> PlanValueRun fails { Gap } {
+    let expanded = ma_add_exp(1, n_len)?
+    if n_len > 0 { plan_value_charge(mut w, n_len)? }
+    plan_value_cell_finish(key, depth, PlanCost { height: 1, expanded: expanded, str_bytes: 0 }, mut w, mut active)?
+}
+
+priv fn plan_value_start_vals(
+    cid: CellId,
+    kind: PlanValsKind,
+    len: u64,
+    depth: u64,
+    key: u64,
+    mut frames: Vec<PlanValueFrame>,
+    mut w: PlanValueWalk,
+) -> PlanValueRun fails { Gap } {
+    let _ = ma_add_exp(1, len)?
+    plan_value_charge(mut w, len)?
+    frames.push(.CellEnd { key, depth })
+    .Vals(PlanValsState { cid, kind, depth, next_idx: 0, len, cost: PlanCost { height: 0, expanded: 1, str_bytes: 0 } })
+}
+
+priv fn plan_value_begin_buf(
+    h: Heap,
+    cid: CellId,
+    n_len: u64,
+    depth: u64,
+    direct: DirectStr,
+    mut views: Vec<HeapBufView>,
+    mut w: PlanValueWalk,
+) -> PlanValueRun fails { Gap } {
+    if n_len == 0 { return .Done(PlanCost { height: 1, expanded: 1, str_bytes: 0 }) }
+    let flat_exp = ma_add_exp(1, n_len)?
+    plan_value_charge(mut w, n_len)?
+    let bview = heap_buf_inspect(h, cid, n_len)?
+    if bview is .Bytes | .Scalars {
+        return .Done(PlanCost { height: 1, expanded: flat_exp, str_bytes: 0 })
+    }
+    views.push(move bview)
+    .Buf(PlanBufState { depth, next_idx: 0, n_len, cost: PlanCost { height: 0, expanded: 1, str_bytes: 0 }, direct })
+}
+
+priv fn plan_value_cell_start(
+    h: Heap,
+    id: CellId,
+    depth: u64,
+    mut frames: Vec<PlanValueFrame>,
+    mut views: Vec<HeapBufView>,
+    mut w: PlanValueWalk,
+    mut active: Set<u64>,
+) -> PlanValueRun fails { Gap } {
+    if depth > MA_MAX_DEPTH { fail Gap { what: "reflection: value nesting exceeds ${MA_MAX_DEPTH}" } }
+    let cid = heap_check_id(h, id)?
+    let key = cid.raw.to_u64()
+    if w.memo.get_cloned(key) is .Some(cached) {
+        ma_check_height(depth, cached.height)?
+        return .Done(cached)
+    }
+    if !active.insert(key) { fail Gap { what: "reflection: cyclic value" } }
+    plan_value_charge(mut w, 1)?
+    let run: PlanValueRun = match h.cells[cid.raw.to_u64()] {
+        .Plain(cell) => match cell {
+            .Record(fields) => plan_value_start_vals(cid, .Record, fields.len(), depth, key, mut frames, mut w)?,
+            .Enum { fields, .. } => plan_value_start_vals(cid, .Enum, fields.len(), depth, key, mut frames, mut w)?,
+            .Buf(items) => {
+                frames.push(.CellEnd { key, depth })
+                plan_value_begin_buf(h, cid, items.len(), depth, .Count, mut views, mut w)?
+            },
+            .Bytes(bytes) => plan_value_finish_flat(key, depth, bytes.len(), mut w, mut active)?,
+            .Closure { captures, .. } => plan_value_start_vals(cid, .Closure, captures.len(), depth, key, mut frames, mut w)?,
+            .StackClosure { captures, .. } => plan_value_finish_flat(key, depth, captures.len(), mut w, mut active)?,
+        },
+        .Bytes => {
+            let (n_len, _, _) = plan_value_root_info(h, mut w.work, mut w.diff_chains, cid, .BufferOnly, .PlanValue)?
+            plan_value_finish_flat(key, depth, n_len, mut w, mut active)?
+        },
+        .Prefix => {
+            let (n, _, _) = plan_value_root_info(h, mut w.work, mut w.diff_chains, cid, .BufferOnly, .PlanValue)?
+            frames.push(.CellEnd { key, depth })
+            plan_value_begin_buf(h, cid, n, depth, .Count, mut views, mut w)?
+        },
+        .View { base, start, len } => {
+            let (is_bytes, hops) = plan_check_view(h, mut w.work, mut w.diff_chains, base, start, len, .PlanValue)?
+            let extra = plan_charge_view_extra(mut w.work, len, hops, .PlanValue)?
+            if is_bytes {
+                let expanded = ma_add_exp(ma_add_exp(1, len)?, extra)?
+                if len > 0 { plan_value_charge(mut w, len)? }
+                plan_value_cell_finish(key, depth, PlanCost { height: 1, expanded: expanded, str_bytes: 0 }, mut w, mut active)?
+            } else {
+                frames.push(.CellEnd { key, depth })
+                frames.push(.ViewBuf(extra))
+                plan_value_begin_buf(h, cid, len, depth, .Count, mut views, mut w)?
+            }
+        },
+        .Diff { len, .. } => {
+            let chain = plan_check_chain(h, mut w.work, mut w.diff_chains, cid, .BufferOnly, .PlanValue)?
+            let hops = chain.depth
+            let tail = if chain.root_len > len { chain.root_len - len } else { 0 }
+            plan_value_charge(mut w, hops)?
+            plan_value_charge(mut w, tail)?
+            if len == 0 {
+                let base_exp = ma_add_exp(ma_add_exp(1, hops)?, tail)?
+                if chain.is_bytes {
+                    plan_value_cell_finish(key, depth, PlanCost { height: 1, expanded: base_exp, str_bytes: 0 }, mut w, mut active)?
+                } else {
+                    let rstr = plan_value_root_str_bytes(h, mut w.root_str_bytes, chain.root, chain.root_len)?
+                    plan_value_cell_finish(key, depth, PlanCost { height: 1, expanded: base_exp, str_bytes: ma_add_str_bytes(rstr, chain.diff_str_bytes)? }, mut w, mut active)?
+                }
+            } else if chain.is_bytes {
+                plan_value_charge(mut w, len)?
+                let exp = ma_add_exp(ma_add_exp(ma_add_exp(1, hops)?, tail)?, len)?
+                plan_value_cell_finish(key, depth, PlanCost { height: 1, expanded: exp, str_bytes: 0 }, mut w, mut active)?
+            } else {
+                frames.push(.CellEnd { key, depth })
+                frames.push(.DiffBuf { root: chain.root, root_len: chain.root_len, diff_str_bytes: chain.diff_str_bytes, hops, tail })
+                plan_value_begin_buf(h, cid, len, depth, .CoveredByChain, mut views, mut w)?
+            }
+        },
+    }
+    run
+}
+
+@derive(Copy)
+priv enum PlanValSlot {
+    Cell { id: CellId },
+    Direct { str_bytes: u64 },
+}
+
+@inline
+priv fn plan_val_slot(v: Val) -> PlanValSlot {
+    if heap_val_cell_id(v) is .Some(id) {
+        .Cell(id)
+    } else {
+        .Direct(val_mat_str_bytes(v))
+    }
+}
+
+priv fn plan_value_vals_slot(
+    cells: [HeapEntry], cid: CellId, kind: PlanValsKind, idx: u64,
+) -> PlanValSlot {
+    match kind {
+        .Record => match cells[cid.raw.to_u64()] {
+            .Plain(.Record(fields)) => plan_val_slot(fields[idx]),
+            _ => .Direct(0),
+        },
+        .Enum => match cells[cid.raw.to_u64()] {
+            .Plain(.Enum { fields, .. }) => plan_val_slot(fields[idx]),
+            _ => .Direct(0),
+        },
+        .Closure => match cells[cid.raw.to_u64()] {
+            .Plain(.Closure { captures, .. }) => plan_val_slot(captures[idx]),
+            _ => .Direct(0),
+        },
+    }
+}
+
+priv fn plan_value_vals_step(
+    cells: [HeapEntry],
+    state: PlanValsState,
+    mut frames: Vec<PlanValueFrame>,
+) -> PlanValueRun fails { Gap } {
+    let st = state
+    while st.next_idx < st.len {
+        let idx = st.next_idx
+        st.next_idx = idx + 1
+        let child_depth = st.depth + 1
+        if child_depth > MA_MAX_DEPTH { fail Gap { what: "reflection: value nesting exceeds ${MA_MAX_DEPTH}" } }
+        match plan_value_vals_slot(cells, st.cid, st.kind, idx) {
+            .Cell(child) => {
+                frames.push(.Vals(st))
+                return .Cell { id: child, depth: child_depth }
+            },
+            .Direct(direct_str) => {
+                let leaf_str = ma_add_str_bytes(0, direct_str)?
+                st.cost.expanded = ma_add_exp(st.cost.expanded, 1)?
+                st.cost.str_bytes = ma_add_str_bytes(st.cost.str_bytes, leaf_str)?
+            },
+        }
+    }
+    .Done(plan_cost_lift(st.cost))
+}
+
+priv fn plan_value_buf_step(
+    h: Heap,
+    state: PlanBufState,
+    mut frames: Vec<PlanValueFrame>,
+    mut views: Vec<HeapBufView>,
+) -> PlanValueRun fails { Gap } {
+    let st = state
+    while st.next_idx < st.n_len {
+        let idx = st.next_idx
+        st.next_idx = idx + 1
+        let child_opt = heap_buf_view_cell_id(h, views[views.len() - 1], idx)
+        if child_opt is .Some(child) {
+            frames.push(.Buf(st))
+            return .Cell { id: child, depth: st.depth + 1 }
+        }
+        st.cost.expanded = ma_add_exp(st.cost.expanded, 1)?
+        if st.direct is .Count {
+            let direct_str = plan_buf_view_str_bytes(h, views[views.len() - 1], idx)
+            st.cost.str_bytes = ma_add_str_bytes(st.cost.str_bytes, direct_str)?
+        }
+    }
+    let _ = views.try_pop()
+    .Done(plan_cost_lift(st.cost))
+}
+
+priv fn plan_value_resume(h: Heap, frame: PlanValueFrame, ccost: PlanCost, mut w: PlanValueWalk, mut active: Set<u64>) -> PlanValueRun fails { Gap } {
+    match frame {
+        .CellEnd { key, depth } => plan_value_cell_finish(key, depth, ccost, mut w, mut active)?,
+        .ViewBuf(extra) => {
+            let cost = PlanCost { height: ccost.height, expanded: ma_add_exp(ccost.expanded, extra)?, str_bytes: ccost.str_bytes }
+            .Done(cost)
+        },
+        .DiffBuf { root, root_len, diff_str_bytes, hops, tail } => {
+            let rstr = plan_value_root_str_bytes(h, mut w.root_str_bytes, root, root_len)?
+            let own_str = ma_add_str_bytes(rstr, diff_str_bytes)?
+            let expanded = ma_add_exp(ma_add_exp(ccost.expanded, hops)?, tail)?
+            let str_bytes = ma_add_str_bytes(ccost.str_bytes, own_str)?
+            .Done(PlanCost { height: ccost.height, expanded, str_bytes })
+        },
+        .Vals(state) => {
+            let st = state
+            plan_cost_fold(mut st.cost, ccost)?
+            .Vals(st)
+        },
+        .Buf(state) => {
+            let st = state
+            plan_cost_fold(mut st.cost, ccost)?
+            .Buf(st)
+        },
+    }
+}
+
+priv fn plan_value_run(h: Heap, mut w: PlanValueWalk, start: PlanValueRun) -> PlanCost fails { Gap } {
+    let active: Set<u64> = Set.new()
+    let frames: Vec<PlanValueFrame> = []
+    let views: Vec<HeapBufView> = []
+    let cur: PlanValueRun = start
+    loop {
+        match cur {
+            .Cell { id, depth } => {
+                cur = plan_value_cell_start(h, id, depth, mut frames, mut views, mut w, mut active)?
+            },
+            .Vals(state) => {
+                cur = plan_value_vals_step(h.cells, state, mut frames)?
+            },
+            .Buf(state) => {
+                cur = plan_value_buf_step(h, state, mut frames, mut views)?
+            },
+            .Done(cost) => {
+                let .Some(frame) = frames.try_pop() else { return cost }
+                cur = plan_value_resume(h, frame, cost, mut w, mut active)?
+            },
+        }
+    }
+}
+
+/// Read a plan from the interpreter. Unknown tags and malformed cell
+/// kinds, field counts, handles, and integer widths fail closed with Gap. Before lowering, a
+/// bounded walk rejects cycles, nesting deeper than `MA_MAX_DEPTH`, expanded node counts
+/// above `MA_MAX_WORK` even across shared DAGs, and expanded host string bytes above
+/// `VM_MAX_BYTES`.
+pub fn plan_of(v: Val, heap: Heap) -> std.meta.DerivePlan fails { Gap } {
+    Reflect_for_rf_plan(v, heap)?
+}
+
+pub struct RfFields { items: Vec<Val> }
+
+/// Materializes a checked live cell, rejecting closures without cloning their captures.
+priv fn rf_data_cell(heap: Heap, cid: CellId, on_closure: str) -> Cell fails { Gap } {
+    match heap.cells[cid.raw.to_u64()] {
+        .Plain(.Closure) | .Plain(.StackClosure) =>
+            fail Gap { what: on_closure.clone() },
+        _ => heap_get(heap, cid)?,
+    }
+}
+
+priv fn rf_cell(v: Val, heap: Heap) -> Cell fails { Gap } {
+    match v {
+        .Cell(id) => rf_data_cell(heap, heap_check_id(heap, id)?, "reflection: wrong aggregate kind")?,
+        _ => fail Gap { what: "reflection: expected a live cell" },
+    }
+}
+
+pub fn rf_tag(v: Val, heap: Heap) -> u64 fails { Gap } { heap_enum_tag(heap, v)?.to_u64() }
+
+pub fn rf_check(v: Val, heap: Heap) fails { Gap } { plan_value_check(heap, v)? }
+
+pub fn rf_fields(v: Val, heap: Heap, count: u64, tagged: bool) -> RfFields fails { Gap } {
+    let items = match rf_cell(v, heap)? {
+        .Enum { fields, .. } if tagged => fields
+        .Record(fields) if !tagged => fields
+        _ => fail Gap { what: "reflection: wrong aggregate kind" }
+    }
+    if items.len() != count { fail Gap { what: "reflection: expected $count fields, got ${items.len()}" } }
+    RfFields { items }
+}
+
+priv fn rf_bits(v: Val, max: u64) -> u64 fails { Gap } {
+    match v { .Bits(bits) if bits <= max => bits, _ => fail Gap { what: "reflection: wrong scalar kind or width" } }
+}
+
+/// Decodes `bytes` into `Vec<T>` through `T.from_byte`. Empty byte buffers return `[]` without
+/// allocating (preserving positional stub derivers that pass an empty `buf<u8>` for empty
+/// `Vec<T>` fields); non-empty buffers reject non-byte element types before allocating `out`.
+priv fn rf_materialize_bytes<T: Reflect>(bytes: [u8]) -> Vec<T> fails { Gap } {
+    let n = bytes.len()
+    if n == 0 { return [] }
+    let first = Reflect.from_byte<T>(bytes[0]) ?? fail Gap { what: "reflection: expected Vec buffer" }
+    let out: Vec<T> = Vec.with_capacity(n)
+    out.push(move first)
+    for i in 1..n { out.push(Reflect.from_byte<T>(bytes[i]) ?? fail Gap { what: "reflection: expected Vec buffer" }) }
+    out
+}
+
+impl Reflect for u64 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u64.MAX)? }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for u32 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u32.MAX.to_u64())?.to_u32() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for u16 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u16.MAX.to_u64())?.to_u16() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for u8 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u8.MAX.to_u64())?.to_u8() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(b: u8) -> Option<Self> { .Some(b) }
+}
+impl Reflect for i64 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u64.MAX)?.to_i64() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for i32 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u32().to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u32.MAX.to_u64())?.to_i32() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for i16 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u16().to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u16.MAX.to_u64())?.to_i16() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for i8 {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bits(x.to_u8().to_u64()) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } { rf_bits(v, std.u8.MAX.to_u64())?.to_i8() }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for bool {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } { .Bool(x) }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } {
+        match v { .Bool(b) => b, _ => fail Gap { what: "reflection: expected bool" } }
+    }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } { Reflect.materialize(v, heap)? }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+impl Reflect for str {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } {
+        if x.len() > compiler.SSO_MAX_LEN && !heap_byte_tables_aligned(heap) {
+            fail Gap { what: "missing byte bank" }
+        }
+        heap_put_str(mut heap, x)
+    }
+    fn materialize(v: Val, heap: Heap) -> Self fails { Gap } {
+        rf_check(v, heap)?
+        Reflect.materialize_inner(v, heap)?
+    }
+    fn materialize_inner(v: Val, heap: Heap) -> Self fails { Gap } {
+        match v {
+            .Str { s, .. } => s.clone(),
+            .StrRef { id, start, len, .. } => heap_str_ref_to_owned(heap, id, start, len)?,
+            _ => fail Gap { what: "reflection: expected str" },
+        }
+    }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+
+priv fn rf_materialize_cell<T: Reflect>(heap: Heap, id: CellId) -> Vec<T> fails { Gap } {
+    match rf_data_cell(heap, id, "reflection: expected Vec buffer")? {
+        .Buf(items) => [Reflect.materialize_inner(item, heap)? for item in items],
+        // A `Vec<u8>` lives as compact bytes (`Cell.Bytes`).
+        .Bytes(bytes) => rf_materialize_bytes(bytes.view_of())?,
+        _ => fail Gap { what: "reflection: expected Vec buffer" },
+    }
+}
+
+/// `Vec<T>` materialization validates the wrapper and buffer through `plan_value_check`. Empty
+/// compact byte buffers and empty byte-backed `View`s return `[]` without allocating the output
+/// `Vec`; for non-empty direct compact or `View`-backed byte buffers, `materialize_inner` rejects
+/// a non-`u8` element type with zero heap allocations. Public `materialize` allocates
+/// `PlanValueWalk` state, and direct (non-`View`) `Diff`-backed byte buffers as well as non-byte
+/// `Diff` buffers still replay through `rf_data_cell` first. A `Prefix` buffer materializes in
+/// O(length); a `View` over a K-deep `Diff` chain costs O(length * K), bounded overall by
+/// `plan_value_check`'s `MA_MAX_WORK`, and nested collections multiply that per-element cost.
+impl<T: Reflect> Reflect for Vec<T> {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } {
+        let items: Vec<Val> = Vec.with_capacity(x.len())
+        for item in x { items.push(Reflect.reify(item, mut heap)?) }
+        let buf = heap_put_move(mut heap, .Buf(move items))
+        rf_pack_record([buf], mut heap)
+    }
+    fn materialize(v: Val, heap: Heap) -> Vec<T> fails { Gap } {
+        rf_check(v, heap)?
+        Reflect.materialize_inner(v, heap)?
+    }
+    fn materialize_inner(v: Val, heap: Heap) -> Vec<T> fails { Gap } {
+        let bv = heap_field(heap, v, 1, 0)?
+        let id = match bv { .Cell(id) => heap_check_id(heap, id)?, _ => fail Gap { what: "reflection: expected a live cell" } }
+        match heap.cells[id.raw.to_u64()] {
+            .Prefix { bank, kind } => {
+                let len = rf_prefix_len(heap, bank, kind)?
+                let out: Vec<T> = Vec.with_capacity(len)
+                for i in 0..len { out.push(Reflect.materialize_inner(heap.banks[bank.raw.to_u64()][i], heap)?) }
+                out
+            },
+            .Plain(.Bytes(bytes)) => rf_materialize_bytes(bytes.view_of())?,
+            .Bytes { bank, len } => {
+                let n = rf_bytes_len(heap.bytes, bank, len)?
+                rf_materialize_bytes(heap.bytes[bank.to_u64()][0..n])?
+            },
+            .View { base, start, len } => {
+                let bc = heap_check_id(heap, base)?
+                match heap.cells[bc.raw.to_u64()] {
+                    .Bytes { bank, len: blen } => {
+                        let n = rf_bytes_len(heap.bytes, bank, blen)?
+                        rf_check_view_span(start, len, n)?
+                        rf_materialize_bytes(heap.bytes[bank.to_u64()][start..(start + len)])?
+                    },
+                    .Diff { len: dlen, .. } => {
+                        rf_check_view_span(start, len, dlen)?
+                        if len == 0 { return [] }
+                        let (tip, _) = heap_newest_checked(heap, bc)?
+                        if heap.cells[tip.raw.to_u64()] is .Bytes { bank, len: blen } {
+                            let _ = rf_bytes_len(heap.bytes, bank, blen)?
+                        }
+                        if heap_is_bytes_checked(heap, tip)? {
+                            if Reflect.from_byte<T>(0) is .None { fail Gap { what: "reflection: expected Vec buffer" } }
+                            let out: Vec<T> = Vec.with_capacity(len)
+                            for i in 0..len {
+                                let byte = seq_byte(heap_base_at(heap, bc, start + i)?)?
+                                out.push(Reflect.from_byte<T>(byte) ?? fail Gap { what: "reflection: expected Vec buffer" })
+                            }
+                            out
+                        } else {
+                            rf_materialize_cell(heap, id)?
+                        }
+                    },
+                    _ => rf_materialize_cell(heap, id)?,
+                }
+            },
+            _ => rf_materialize_cell(heap, id)?,
+        }
+    }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}
+
+impl<T: Reflect> Reflect for Option<T> {
+    fn reify(x: Self, mut heap: Heap) -> Val fails { Gap } {
+        match x {
+            .None => rf_pack_enum(META_OPTION_NONE.to_u64(), [], mut heap)
+            .Some(value) => {
+                let item = Reflect.reify(value, mut heap)?
+                rf_pack_enum(META_OPTION_SOME.to_u64(), [item], mut heap)
+            }
+        }
+    }
+    fn materialize(v: Val, heap: Heap) -> Option<T> fails { Gap } {
+        rf_check(v, heap)?
+        Reflect.materialize_inner(v, heap)?
+    }
+    fn materialize_inner(v: Val, heap: Heap) -> Option<T> fails { Gap } {
+        let tag = rf_tag(v, heap)?
+        if tag == META_OPTION_NONE.to_u64() {
+            let _ = rf_fields(v, heap, 0, true)?
+            .None
+        } else if tag == META_OPTION_SOME.to_u64() {
+            let row = rf_fields(v, heap, 1, true)?
+            .Some(Reflect.materialize_inner(row.items[0], heap)?)
+        } else {
+            fail Gap { what: "reflection: unknown Option variant" }
+        }
+    }
+    fn from_byte(_b: u8) -> Option<Self> { .None }
+}

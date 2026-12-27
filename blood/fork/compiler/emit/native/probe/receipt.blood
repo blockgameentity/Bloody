@@ -1,0 +1,830 @@
+/// Symlink-following file reads, per-plan `NativeProbeMemo` caching, header digests,
+/// strict depfile parsing, authoritative Clang `-header-include-file` classification, and
+/// `#b2-hdr5:` receipt persistence for `native/probe.blood`.
+namespace blood.emit;
+
+/// `path`'s metadata through links, or `None` when it cannot be statted.
+priv fn np_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    (try { provide { std.sys.SystemFs } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } }).ok()
+}
+
+priv fn np_regular_file_follow_present(path: str, non_empty: bool) -> bool needs { std.os.Libc } {
+    np_stat_follow(path) is .Some(st) && st.kind is std.sys.FileKind.File && (!non_empty || st.len > 0u64)
+}
+
+priv fn np_file_id_follow(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    match np_stat_follow(path) {
+        .Some(st) => st.file_id()
+        .None => .None
+    }
+}
+
+priv fn np_timestamp_floor_sec(ts: std.time.Timestamp) -> i64 {
+    std.i64.div_floor(ts.ns, 1_000_000_000)
+}
+
+/// `path`'s whole-second mtime and `FileId` from one symlink-following `stat`.
+priv fn np_stat_mtime_and_id_follow(path: str) -> Option<(i64, Option<std.sys.FileId>)> needs { std.os.Libc } {
+    match np_stat_follow(path) {
+        .Some(st) => .Some((np_timestamp_floor_sec(st.modified), st.file_id()))
+        .None => .None
+    }
+}
+
+/// Read at most `max_bytes` from a native source, header, depfile, object, or library input
+/// without blocking on a writerless FIFO or device node: on `System` disks, opens `path` with
+/// `OpenHow.ReadNonBlock` and enforces `FileKind.File` and `max_bytes` before allocating via
+/// `std.sys.Fs.read_regular_bounded`; on `Mem`/`Sim` disks, reads via `disk_read` and rejects
+/// files larger than `max_bytes` with `IoKind.Invalid`.
+priv fn np_disk_read_regular_bounded(mut disk: blood.drive_core.Disk, path: str, max_bytes: u64) -> Vec<u8> fails { NotFound, blood.drive_core.IoFailed } {
+    if !disk.is_system() {
+        let raw = blood.drive_core.disk_read(mut disk, path)?
+        if raw.len() > max_bytes {
+            fail blood.drive_core.fs_io(path, .Invalid)
+        }
+        return raw
+    }
+    let bytes = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded(path, max_bytes)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail NotFound {}
+            }
+            fail blood.drive_core.fs_io(path, kind)
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn np_disk_read_regular(mut disk: blood.drive_core.Disk, path: str) -> Vec<u8> fails { NotFound, blood.drive_core.IoFailed } {
+    np_disk_read_regular_bounded(mut disk, path, std.sys.MAX_FILE_LEN)?
+}
+
+priv fn np_memo_rescan_dt(tg: [u8], mut mutes_dt: bool, mut sys_hdr: bool, mut has_dt_macro: bool) {
+    if !mutes_dt { mutes_dt = np_mutes_date_time_scan(tg) }
+    if !sys_hdr { sys_hdr = np_has_system_header_pragma_scan(tg) }
+    if !has_dt_macro { has_dt_macro = np_has_date_time_macro_scan(tg) }
+}
+
+/// Scan unspliced `scan` for memoized probe flags while digesting `raw_bytes`. Keeps `scan`
+/// unexpanded for `np_literal_operands_scan` and `np_dotdot_includes_scan` (which handle `??/`
+/// dialect divergence directly). When any of `mutes_dt`, `sys_hdr`, or `has_dt_macro` is still
+/// false and `raw_bytes` contains `??/`, expands `??/` on `raw_bytes` (C phase 1) before
+/// unsplicing (phase 2) so a `\<nl>` splice cannot synthesize `??/`, and rescans the result
+/// even when no line splice occurs (catching non-splicing `??/` escapes inside literals).
+/// `ponce` delegates to `emit_ir_scan_identity_sensitive`, matching `??` directly alongside
+/// `__pragma`, `##`, and `%:%:`.
+priv fn np_memo_scan(raw_bytes: [u8], scan: [u8], marks: [u64]) -> NativeMemoFile {
+    let has_scan = np_literal_operands_scan(scan, marks)
+    let dd = np_dotdot_includes_scan(raw_bytes, scan)
+    let ponce = emit_ir_scan_identity_sensitive(scan)
+    let mutes_dt = np_mutes_date_time_scan(scan)
+    let sys_hdr = np_has_system_header_pragma_scan(scan)
+    let has_dt_macro = np_has_date_time_macro_scan(scan)
+    if (!mutes_dt || !sys_hdr || !has_dt_macro) && np_has_slice(raw_bytes, b"??/") {
+        let expanded = np_expand_trigraphs(raw_bytes, .BackslashOnly)
+        match np_unsplice_bytes(expanded.view_of()) {
+            .Some((tg_clean, _)) => np_memo_rescan_dt(tg_clean.view_of(), mut mutes_dt, mut sys_hdr, mut has_dt_macro)
+            .None => np_memo_rescan_dt(expanded.view_of(), mut mutes_dt, mut sys_hdr, mut has_dt_macro)
+        }
+    }
+    let posix_bs: NpPosixBs = if dd.has_bs_embed || dd.has_direct_nonlit_embed {
+        .RefuseExt
+    } else if dd.has_nonlit_embed || has_scan.has_comp_embed || has_scan.has_bs_has_op {
+        .Force
+    } else {
+        .Ok
+    }
+    NativeMemoFile {
+        digest: blood.digest("b2.native.file.v1", raw_bytes),
+        ponce,
+        mutes_dt,
+        sys_hdr,
+        has_dt_macro,
+        computed_op: has_scan.computed_op,
+        scan_overflow: has_scan.scan_overflow,
+        has_nonlit_inc: dd.has_nonlit_inc,
+        has_nonlit_embed: dd.has_nonlit_embed,
+        has_quoted_embed: dd.has_quoted_embed || has_scan.has_quoted_embed,
+        has_any_embed: dd.has_any_embed || has_scan.has_quoted_embed,
+        has_dd_embed: dd.has_dd_embed,
+        posix_bs,
+        has_bs_include: dd.has_bs_include,
+        operands: has_scan.operands,
+        dd_includes: dd.dd_includes,
+        dd_embeds: dd.dd_embeds,
+    }
+}
+
+priv fn np_memo_build(bytes: [u8]) -> NativeMemoFile {
+    match np_unsplice_bytes(bytes) {
+        .Some((clean, marks)) => np_memo_scan(bytes, clean.view_of(), marks.view_of())
+        .None => {
+            let empty: Vec<u64> = []
+            np_memo_scan(bytes, bytes, empty.view_of())
+        }
+    }
+}
+
+priv fn np_memo_build_vec(bytes: Vec<u8>) -> NativeMemoFile {
+    np_memo_build(bytes.view_of())
+}
+
+/// `memo`'s entry for `bytes`, read from `path`.
+priv fn np_memo_put(mut memo: NativeProbeMemo, path: str, bytes: [u8]) -> NativeMemoFile {
+    let entry = np_memo_build(bytes)
+    memo.files.insert(path.clone(), entry.clone())
+    entry
+}
+
+priv const NP_PREFETCH_CHUNK: u64 = 32u64
+priv const NP_PREFETCH_PAR_MIN: u64 = 4u64
+
+priv fn np_memo_flush(mut memo: NativeProbeMemo, mut todo_paths: Vec<str>, mut todo_raws: Vec<Vec<u8>>) {
+    let count = todo_raws.len()
+    if count == 0u64 { return }
+    let entries: Vec<NativeMemoFile> = if count >= NP_PREFETCH_PAR_MIN {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(todo_raws.view_of(), np_memo_build_vec) }
+    } else {
+        let out: Vec<NativeMemoFile> = Vec.with_capacity(count)
+        for i in 0..count { out.push(np_memo_build(todo_raws[i].view_of())) }
+        out
+    }
+    todo_raws = []
+    let i: u64 = 0u64
+    for entry in move entries {
+        if i >= count { break }
+        memo.files.insert(todo_paths[i].clone(), entry)
+        i += 1u64
+    }
+    todo_paths = []
+}
+
+/// Read, hash, and scan every unique path in `paths` absent from `memo` once, preserving
+/// first-error order on the calling thread and fanning out pure hashing/scanning across
+/// `PoolTasks` in bounded chunks when a batch has at least `NP_PREFETCH_PAR_MIN` files.
+priv fn np_memo_prefetch(mut disk: blood.drive_core.Disk, mut memo: NativeProbeMemo, paths: [str]) fails { NotFound, blood.drive_core.IoFailed } {
+    let todo_paths: Vec<str> = []
+    let todo_raws: Vec<Vec<u8>> = []
+    let pending = Set.new<str>()
+    for p in paths {
+        if memo.files.get_view(p) is .Some(_) || !pending.insert(p.clone()) { continue }
+        let bytes = np_disk_read_regular(mut disk, p)?
+        todo_paths.push(p.clone())
+        todo_raws.push(bytes)
+        if todo_raws.len() >= NP_PREFETCH_CHUNK {
+            np_memo_flush(mut memo, mut todo_paths, mut todo_raws)
+        }
+    }
+    np_memo_flush(mut memo, mut todo_paths, mut todo_raws)
+}
+
+/// `path`'s mtime in whole seconds and its `FileId`, statted once per memo.
+priv fn np_memo_stat(mut memo: NativeProbeMemo, path: str) -> (i64, std.sys.FileId) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let slot = memo.files.index_of_str_opt(path)
+    match slot {
+        .Some(idx) => {
+            let vals = memo.files.values_view()
+            match (vals[idx].mtime_sec, vals[idx].file_id) {
+                (.Some(sec), .Some(fid)) => return (sec, fid)
+                _ => ()
+            }
+        }
+        .None => ()
+    }
+    let .Some(st) = np_stat_follow(path) else { fail blood.drive_core.IoFailed { path: path.clone(), code: std.os.EIO } }
+    let .Some(fid) = st.file_id() else { fail blood.drive_core.IoFailed { path: path.clone(), code: std.os.EIO } }
+    let sec = np_timestamp_floor_sec(st.modified)
+    if slot is .Some(idx) {
+        memo.files.with_value_mut<str, NativeMemoFile>(idx, |mut f: NativeMemoFile| -> () {
+            f.mtime_sec = .Some(sec)
+            f.file_id = .Some(fid)
+        })
+    }
+    (sec, fid)
+}
+
+priv fn np_hash_field(mut h: std.hash.Blake3, text: str) {
+    let tb: [u8] = text
+    np_hash_field_bytes(mut h, tb)
+}
+
+priv fn np_hash_field_bytes(mut h: std.hash.Blake3, bytes: [u8]) {
+    let hdr: [u8; 21] = [0u8; 21]
+    let end = std.text.write_decimal(mut hdr, 0u64, bytes.len())
+    hdr[end] = '\n'
+    h.update(hdr[0u64..(end + 1u64)])
+    h.update(bytes)
+}
+
+/// Unescape one textual line written by Clang's `-header-include-file` (`\\` -> `\`,
+/// `\"` -> `"`). Returns `None` on any embedded NUL byte, unexpected escape, or trailing
+/// backslash (fail-closed, without trimming whitespace).
+priv fn np_unescape_header_include_line(line: str) -> Option<str> {
+    let n = line.len()
+    let has_bs = false
+    for i in 0..n {
+        let b = line.byte(i)
+        if b == 0 { return .None }
+        if b == '\\' { has_bs = true }
+    }
+    if !has_bs { return .Some(line.clone()) }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' {
+            if i + 1 >= n { return .None }
+            let nxt = line.byte(i + 1)
+            if nxt == '\\' || nxt == '"' {
+                out.push_byte(nxt)
+                i += 2
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (try std.text.from_utf8(std.bytes.Bytes.into_vec(move out))).ok()
+}
+
+priv fn np_file_id_key(fid: std.sys.FileId) -> str {
+    "${fid.dev}:${fid.high}:${fid.low}"
+}
+
+/// Maximum byte length accepted for a `-Xclang -header-include-file` log (16 MiB): a full
+/// AppKit+Metal TU is ~200 KiB, while a pathological repeated-include loop fails closed cleanly
+/// to `pure_embeds = .None` instead of allocating unbounded memory.
+priv const NP_HEADER_INCLUDE_MAX_BYTES: u64 = 16 * 1024 * 1024
+
+/// Outcome of reading `-Xclang -header-include-file` via `np_non_included_deps`:
+/// - `Absent`: `inc_path` does not exist (e.g. a compiler wrapper stripped `-Xclang`).
+/// - `Failed`: `inc_path` is invalid, oversized (`> max_bytes`), non-regular, unterminated,
+///   or malformed: callers must fail closed rather than falling back to cached pure embeds.
+/// - `Pure(Set<str>, Vec<(str, str)>)`: authoritative set of depfile entries Clang did not
+///   preprocess, plus `(raw_unesc, resolved)` pairs for any unescaped POSIX `-header-include-file`
+///   path containing `\` that was mangled out of `deps.paths` or traversed `..`.
+priv enum NpNonIncResult {
+    Absent
+    Failed
+    Pure(Set<str>, Vec<(str, str)>)
+}
+
+/// Depfile entries in `deps.paths` that Clang did NOT enter as preprocessed C/ObjC source,
+/// authoritatively determined from the `-Xclang -header-include-file` log at `inc_path` (read
+/// with a strict `max_bytes` cap). Matches by both lexical path key AND followed `FileId` (so
+/// symlink/hardlink aliasing where Clang logs an earlier embedded alias spelling still marks the
+/// included target preprocessed). Distinguishes `.Absent` (`NotFound`) from `.Failed` (oversized,
+/// unreadable, unterminated, or malformed) so `-c` verification falls back only on `.Absent`.
+priv fn np_non_included_deps(
+    mut disk: blood.drive_core.Disk,
+    deps: NativeDeps,
+    src_path: str,
+    inc_path: str,
+    max_bytes: u64,
+    mut memo: NativeProbeMemo,
+) -> NpNonIncResult needs { std.os.Libc } {
+    if src_path == "" || inc_path == "" { return .Failed }
+    for p in deps.paths { if np_path_has_newline(p) { return .Failed } }
+    for r in deps.raw { if np_path_has_newline(r) { return .Failed } }
+    let inc_text = try {
+        std.text.from_utf8(np_disk_read_regular_bounded(mut disk, inc_path, max_bytes)?)?
+    } catch {
+        NotFound { .. } => return .Absent
+        blood.drive_core.IoFailed { .. } => return .Failed
+        std.Malformed { .. } => return .Failed
+    }
+    if inc_text.len() > 0 && !inc_text.ends_with("\n") { return .Failed }
+    let dep_keys = Set.with_capacity<str>(deps.paths.len())
+    for dp in deps.paths { let _ = dep_keys.insert(np_lexical_abs_cmp_key(dp)) }
+    let bs_inc_paths: Vec<(str, str)> = []
+    let bs_seen = Set.new<str>()
+    let included_keys = Set.new<str>()
+    let included_paths: Vec<str> = [src_path.clone()]
+    let _ = included_keys.insert(np_lexical_abs_cmp_key(src_path))
+    if inc_text.len() > 0 {
+        // Trim the single final `\n` terminator; any empty record (such as `"\n"`, `"\n\n"`,
+        // `"\r\n"`, or a blank line) is malformed and fails closed rather than being skipped.
+        let body = inc_text[0..(inc_text.len() - 1)].clone()
+        for raw_line in body.split("\n") {
+            let line = if raw_line.ends_with("\r") { raw_line[0..(raw_line.len() - 1)].clone() } else { raw_line }
+            if line == "" { return .Failed }
+            let .Some(unesc) = np_unescape_header_include_line(line) else { return .Failed }
+            if np_path_has_newline(unesc) { return .Failed }
+            let raw_has_bs = unesc.contains("\\")
+            let has_dd = np_path_has_dotdot_seg(unesc)
+            let resolved = if has_dd {
+                let .Some(real) = np_resolve_dep_dotdot_path(unesc) else { return .Failed }
+                real
+            } else {
+                unesc.clone()
+            }
+            let key = np_lexical_abs_cmp_key(resolved)
+            if !std.os.windows() && (raw_has_bs || resolved.contains("\\")) && (!dep_keys.contains(key) || has_dd) {
+                if bs_seen.insert("$unesc\0$resolved") {
+                    bs_inc_paths.push((unesc.clone(), resolved.clone()))
+                }
+            }
+            if included_keys.insert(key) {
+                included_paths.push(move resolved)
+            }
+        }
+    }
+    if deps.paths.len() <= 1 { return .Pure(Set.new(), bs_inc_paths) }
+    let candidates: Vec<str> = []
+    for p in deps.paths {
+        if !included_keys.contains(np_lexical_abs_cmp_key(p)) {
+            candidates.push(p.clone())
+        }
+    }
+    if candidates.len() == 0 { return .Pure(Set.new(), bs_inc_paths) }
+    // Establish followed `FileId` for every logged header and `src_path` so symlink/hardlink
+    // aliases (e.g. embed-before-include reusing the alias spelling) are never misclassified pure.
+    let cand_fids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+    let statted: Vec<(str, std.sys.FileId)> = Vec.with_capacity(candidates.len())
+    for p in move candidates {
+        let .Some((_, fid)) = (try np_memo_stat(mut memo, p)).ok() else { continue }
+        let _ = cand_fids.insert(fid)
+        statted.push((move p, fid))
+    }
+    for ip in included_paths {
+        let .Some((_, fid)) = (try np_memo_stat(mut memo, ip)).ok() else { return .Failed }
+        if cand_fids.contains(fid) { let _ = cand_fids.remove(fid) }
+    }
+    let pure = Set.new<str>()
+    for (p, fid) in move statted {
+        if !cand_fids.contains(fid) { continue }
+        // Confirm canonical path also resolves cleanly (fail-closed on dangling links).
+        if np_canon_path(mut memo, p) is .None { continue }
+        let _ = pure.insert(move p)
+    }
+    .Pure(pure, bs_inc_paths)
+}
+
+/// Escape `path` for Makefile depfile syntax so `native_parse_depfile` recovers it verbatim.
+priv fn np_escape_depfile_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path).view_of() {
+        if b == '\\' || b == ' ' || b == '\t' || b == '#' || b == ':' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '$' {
+            out.push_byte('$')
+            out.push_byte('$')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try std.bytes.to_str(out.view_of())).ok() ?? path
+}
+
+/// Shared resolution of `-Xclang -header-include-file` across probes, post-compile verification,
+/// and external depfile checks:
+/// - `Pure`: trustworthy log with `pure_embeds` and any mangled POSIX backslash header paths.
+/// - `Modules`: log parsed, but modules/PCH flags can omit included headers, so callers treat
+///   `pure_embeds` as absent and `inc_log` as `.Unavailable` while retaining `bs_inc_paths`.
+/// - `Absent`: no inclusion log written (e.g. asymmetric wrapper); carries `mods_enabled`.
+/// - `Failed`: inclusion log present but unreadable, oversized, or malformed.
+priv enum NpIncLogResolved {
+    Pure { pure_embeds: Set<str>, bs_inc_paths: Vec<(str, str)> }
+    Modules { bs_inc_paths: Vec<(str, str)> }
+    Absent { mods_enabled: bool }
+    Failed { mods_enabled: bool }
+}
+
+priv fn np_resolve_inc_log(
+    mut disk: blood.drive_core.Disk,
+    deps: NativeDeps,
+    src_path: str,
+    inc_path: str,
+    flags: Vec<str>,
+    mut memo: NativeProbeMemo,
+) -> NpIncLogResolved needs { std.os.Libc } {
+    let mods_enabled = np_flags_enable_modules(flags)
+    match np_non_included_deps(mut disk, deps, src_path, inc_path, NP_HEADER_INCLUDE_MAX_BYTES, mut memo) {
+        .Pure(pe, bsp) => {
+            if mods_enabled {
+                .Modules { bs_inc_paths: bsp }
+            } else {
+                .Pure { pure_embeds: pe, bs_inc_paths: bsp }
+            }
+        }
+        .Absent => .Absent { mods_enabled }
+        .Failed => .Failed { mods_enabled }
+    }
+}
+
+/// Clone an optional `pure_embeds` set into a concrete `Set<str>` (empty when `.None`).
+priv fn np_pure_embeds_set(pure_opt: view Option<Set<str>>) -> Set<str> {
+    match pure_opt {
+        .Some(pe) => pe.clone()
+        .None => Set.new()
+    }
+}
+
+/// Append newly merged raw depfile entries (`added`, from `NativeDeps.merge_bs_inc`) onto
+/// `dep_text`, returning whether `dep_text` was modified (so callers can keep the zero-copy
+/// `rename` fast path when nothing changed).
+priv fn np_append_depfile_entries(mut dep_text: str, added: Vec<str>) -> bool {
+    if added.len() == 0 { return false }
+    let trim_end = dep_text.len()
+    while trim_end > 0 && (dep_text.byte(trim_end - 1) == '\n' || dep_text.byte(trim_end - 1) == '\r') {
+        trim_end -= 1
+    }
+    let trail_bs: u64 = 0
+    while trail_bs < trim_end && dep_text.byte(trim_end - 1 - trail_bs) == '\\' {
+        trail_bs += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(dep_text[0..trim_end])
+    let first_odd_bs = (trail_bs % 2) == 1
+    for bp in added {
+        if first_odd_bs {
+            out.push_str("\n  ")
+            first_odd_bs = false
+        } else {
+            out.push_str(" \\\n  ")
+        }
+        out.push_str(np_escape_depfile_path(bp))
+    }
+    out.push_byte('\n')
+    if (try std.bytes.to_str(out.view_of())).ok() is .Some(merged) {
+        dep_text = merged
+        return true
+    }
+    false
+}
+
+/// Core digest calculation over `paths` already prefetched into `memo` (`"b2.native.headers.v3"`):
+/// every path, its bytes' digest, and its preprocessing role (`pure_embeds` vs included); when any
+/// preprocessed file contains any `#embed` or quoted/abs `__has_embed`, or any pure-embedded file exists,
+/// the canonical path of each embedder plus the `FileId` of every input in `paths` (recorded in
+/// `memo.embed_id_paths` for `ProofSnapshot`, so retargeting a symlinked embedding directory or
+/// creating/breaking any embed-vs-include hardlink invalidates both receipts and cached proofs);
+/// sorted raw-to-resolved `dotdots` mappings; with `date_time` or a preprocessed input that silences
+/// `-Wdate-time`, raw `TZ` and every input's mtime; when any preprocessed input triggers `ponce`,
+/// every input's `FileId` (so breaking a `#pragma once` hardlink invalidates even when Clang skipped
+/// the second path). `native_preprocessor_digest` then adds raw `SOURCE_DATE_EPOCH`.
+priv fn np_headers_digest_memo(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    paths: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    date_time: bool,
+    pure_embeds: Set<str>,
+) -> (blood.Hash, bool) needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let h = std.hash.Blake3.derive_key("b2.native.headers.v3")
+    let ponce = false
+    let dt = date_time
+    let embed_canon_check: Vec<str> = []
+    let has_embed = false
+    for p in paths {
+        let .Some(f) = memo.files.get_view(p) else { fail NotFound {} }
+        let is_pure = pure_embeds.contains(p)
+        np_hash_field(mut h, p)
+        np_hash_field(mut h, f.digest.hex())
+        h.update(if is_pure { [1] } else { [0] })
+        if !is_pure {
+            if f.ponce { ponce = true }
+            if f.mutes_dt { dt = true }
+            if f.has_quoted_embed { embed_canon_check.push(p.clone()) }
+            if f.has_any_embed { has_embed = true }
+        } else {
+            has_embed = true
+        }
+    }
+    if disk.is_system() && has_embed {
+        h.update([5])
+        if embed_canon_check.len() > 0 {
+            // Bind exact CWD identity when any file uses quoted `#embed` / `__has_embed`, so
+            // switching between two CWDs that are both already declared `-I` roots invalidates.
+            let cwd_abs = np_lexical_abs_preserve_case(".")
+            if !np_is_abs_sys_path_in(std.path.host_flavor(), cwd_abs) { fail NotFound {} }
+            let .Some(canon_cwd) = np_canon_path(mut memo, cwd_abs) else { fail NotFound {} }
+            np_hash_field(mut h, "cwd")
+            np_hash_field(mut h, cwd_abs)
+            np_hash_field(mut h, canon_cwd)
+        }
+        for p in embed_canon_check {
+            np_hash_field(mut h, p)
+            let .Some(canon) = np_canon_path(mut memo, p) else { fail NotFound {} }
+            np_hash_field(mut h, canon)
+        }
+        // Pin FileId of every input in `paths` whenever the TU has any `#embed` (angled or
+        // quoted), quoted/abs `__has_embed`, or pure embed so both creating and breaking
+        // embed-vs-include hardlink aliases (including initially-shared `__FILE__` headers)
+        // invalidate receipts and cached proofs.
+        for p in paths {
+            np_hash_field(mut h, p)
+            let (_, fid) = np_memo_stat(mut memo, p)?
+            let _ = memo.embed_id_paths.insert_str_view(p)
+            np_hash_field(mut h, np_file_id_key(fid))
+        }
+    }
+    if dotdots.len() > 0 {
+        h.update([4])
+        let dd_pairs: Vec<str> = ["${raw_dd}\0${real_dd}" for (raw_dd, real_dd) in dotdots]
+        dd_pairs.sort()
+        dd_pairs.dedup()
+        for pair in dd_pairs {
+            np_hash_field(mut h, pair)
+        }
+    }
+    if disk.is_system() && dt {
+        h.update([2u8])
+        match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("TZ") } {
+            .Some(tz) => {
+                h.update([1u8])
+                np_hash_field_bytes(mut h, tz.view_of())
+            }
+            .None => h.update([0u8])
+        }
+        for p in paths {
+            let (sec, _) = np_memo_stat(mut memo, p)?
+            np_hash_field(mut h, "$sec")
+        }
+    }
+    if disk.is_system() && ponce {
+        h.update([3u8])
+        for p in paths {
+            let (_, fid) = np_memo_stat(mut memo, p)?
+            np_hash_field(mut h, np_file_id_key(fid))
+        }
+    }
+    let raw = blood.hash_from_bytes(h.finish())
+    (native_preprocessor_digest(raw, provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") }), ponce)
+}
+
+/// Prefetch `paths` once into `memo` and compute `np_headers_digest_memo`.
+priv fn np_headers_digest(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    paths: Vec<str>,
+    dotdots: Vec<(str, str)>,
+    date_time: bool,
+    pure_embeds: Set<str>,
+) -> (blood.Hash, bool) needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    np_memo_prefetch(mut disk, mut memo, paths.view_of())?
+    np_headers_digest_memo(mut disk, mut memo, paths, dotdots, date_time, pure_embeds)?
+}
+
+/// A depfile Clang wrote for `src`, strictly read: `paths` (sorted, unique, each `..` entry
+/// resolved through the kernel to the file Clang opened), `raw` (Clang's own spellings), and the
+/// `(raw, resolved)` pair of every `..` entry.
+priv struct NativeDeps {
+    priv paths: Vec<str>
+    priv raw: Vec<str>
+    priv dotdots: Vec<(str, str)>
+}
+
+/// Merge unescaped POSIX `-header-include-file` `(raw, resolved)` pairs into `d` in place,
+/// returning the newly added raw depfile entries (skipping clones when already present).
+pub fn NativeDeps.merge_bs_inc(mut d: NativeDeps, bs_inc_paths: Vec<(str, str)>) -> Vec<str> {
+    if bs_inc_paths.len() == 0 { return [] }
+    let existing = Set.with_capacity<str>(d.paths.len())
+    for p in d.paths { let _ = existing.insert_str_view(p) }
+    let existing_raw = Set.with_capacity<str>(d.raw.len())
+    for r in d.raw { let _ = existing_raw.insert_str_view(r) }
+    let paths_added = false
+    let added: Vec<str> = []
+    for (raw_p, res_p) in bs_inc_paths {
+        if existing.insert_str_view(res_p) {
+            d.paths.push(res_p.clone())
+            paths_added = true
+        }
+        let has_dd = np_path_has_dotdot_seg(raw_p)
+        let inserted = if has_dd {
+            existing_raw.insert_str_view(raw_p)
+        } else {
+            existing_raw.insert_str_view(res_p)
+        }
+        if inserted {
+            let dep_entry = if has_dd {
+                d.dotdots.push((raw_p.clone(), res_p.clone()))
+                raw_p.clone()
+            } else {
+                res_p.clone()
+            }
+            d.raw.push(dep_entry.clone())
+            added.push(dep_entry)
+        }
+    }
+    if paths_added { d.paths.sort() }
+    if added.len() > 0 { d.raw.sort() }
+    added
+}
+
+/// `text` as the depfile of `src_path`: a rule target, the source itself among the
+/// prerequisites (never a same-named file elsewhere, never through a `..` source path), and every
+/// `..` prerequisite resolvable. `None` refuses it.
+priv fn np_parse_depfile_strict_deps(text: str, src_path: str) -> Option<NativeDeps> needs { std.os.Libc } {
+    if std.text.trim_view(text) == "" { return .None }
+    let n = text.len()
+    let i: u64 = 0
+    let colon_at: Option<u64> = .None
+    while i < n {
+        if text.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+        if text.byte(i) == ':' && !dep_is_drive_colon(text, i) {
+            colon_at = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(cat) = colon_at else { return .None }
+    if std.text.trim_view(text[0..cat]) == "" { return .None }
+    let raw = native_parse_depfile(text)
+    if raw.len() == 0 { return .None }
+    let check_src = src_path != ""
+    if check_src && np_path_has_dotdot_seg(src_path) { return .None }
+    let want = if check_src { np_lexical_abs_cmp_key(src_path) } else { "" }
+    let saw_src = !check_src
+    let posix = std.path.host_flavor() is .Posix
+    let has_dd = for p in raw {
+        if np_path_has_dotdot_seg(p) { break true }
+    } else { false }
+    if !has_dd {
+        if !saw_src {
+            for p in raw {
+                let matched = if p == src_path {
+                    true
+                } else if posix && std.path.is_abs(p) && std.path.is_normalized(p) {
+                    p == want
+                } else {
+                    np_lexical_abs_cmp_key(p) == want
+                }
+                if matched { saw_src = true; break }
+            }
+            if !saw_src { return .None }
+        }
+        let paths = raw.clone()
+        return .Some(NativeDeps { paths, raw, dotdots: [] })
+    }
+    let paths: Vec<str> = Vec.with_capacity(raw.len())
+    let dotdots: Vec<(str, str)> = []
+    for p in raw {
+        if np_path_has_dotdot_seg(p) {
+            let .Some(real) = np_resolve_dep_dotdot_path(p) else { return .None }
+            dotdots.push((p.clone(), real.clone()))
+            paths.push(real)
+        } else {
+            if !saw_src && (p == src_path || np_lexical_abs_cmp_key(p) == want) { saw_src = true }
+            paths.push(p.clone())
+        }
+    }
+    if !saw_src { return .None }
+    paths.sort()
+    paths.dedup()
+    .Some(NativeDeps { paths, raw, dotdots })
+}
+
+/// Write `dep_cache`'s `#b2-hdr5:` receipt: the header digest, watched-directory guard,
+/// date-time bit, either `-` (when `pure_list` is `.None`) or the count of sorted unpreprocessed
+/// (`#embed`/`__has_*`) depfile paths followed by those paths one per line, and the depfile they
+/// were taken from. Answers whether it landed.
+priv fn np_save_receipt(
+    dep_cache: str,
+    hdr: blood.Hash,
+    guard: blood.Hash,
+    date_time: bool,
+    pure_list: Option<Vec<str>>,
+    dep_text: str,
+) -> bool needs { std.os.Libc } {
+    let pid: i32 = std.os.current_pid().to_i32()
+    let tmp = "${dep_cache}.tmp.${pid.to_i64()}.${std.rt.temp_nonce(pid, "ndep")}"
+    let bit = if date_time { "1" } else { "0" }
+    let pure_tok = match pure_list {
+        .Some(list) => "${list.len()}"
+        .None => "-"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${NATIVE_DEP_CACHE_MAGIC}${hdr.hex()}:${guard.hex()}:$bit:$pure_tok\n")
+    if pure_list is .Some(list) {
+        for p in list {
+            out.push_str("$p\n")
+        }
+    }
+    out.push_str(dep_text)
+    try {
+        std.os.replace_file(tmp, out.view_of(), .RenameOnly)?
+        let _ = std.os.rename(tmp, dep_cache)?
+        true
+    } catch {
+        std.os.Errno { .. } => {
+            std.os.unlink_quiet(tmp)
+            false
+        }
+    }
+}
+
+/// The settled `NativeProbed` (`hdr`, `date_time`, `ponce`, `pure_embeds`)
+/// `dep_cache`'s receipt still proves for `src_path`, or `None` on a miss: no receipt, a changed,
+/// missing or unreadable file (a FIFO swapped in reads as one, and the re-probe is bounded by
+/// `probe_timeout_ns`), or a changed listing.
+priv fn np_try_receipt(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    plan: NativePlan,
+    src: NativeSource,
+    dep_cache: str,
+    src_path: str,
+    roots: Vec<str>,
+    flags: Vec<str>,
+) -> Option<NativeProbed> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let text = try {
+        std.text.from_utf8(np_disk_read_regular(mut disk, dep_cache)?)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if !text.starts_with(NATIVE_DEP_CACHE_MAGIC) { return .None }
+    let .Some(nl) = (try text.find("\n")).ok() else { return .None }
+    let head = text[NATIVE_DEP_CACHE_MAGIC.len()..nl].clone().split(":")
+    if head.len() != 4 || (head[2] != "0" && head[2] != "1") { return .None }
+    let date_time = head[2] == "1"
+    let pure_count: Option<u64> = if head[3] == "-" {
+        .None
+    } else {
+        let .Some(np) = (try std.num.parse_u64(head[3])).ok() else { return .None }
+        .Some(np)
+    }
+    let n_pure = pure_count ?? 0
+    if n_pure > text.len() { return .None }
+    if pure_count is .Some(_) && np_flags_enable_modules(flags) { return .None }
+    if np_flags_have_uncacheable_embed_dir(flags) { return .None }
+    if !date_time {
+        let (eff_flags, _) = np_probe_flags(flags)
+        if local_flags_match(eff_flags, .DateTimeMute) { return .None }
+    }
+    let pos = nl + 1
+    let pure_embeds = Set.new<str>()
+    let prev_pure = ""
+    for pi in 0..n_pure {
+        if pos >= text.len() { return .None }
+        let .Some(rel_nl) = (try text[pos..text.len()].find("\n")).ok() else { return .None }
+        let p = text[pos..(pos + rel_nl)].clone()
+        if p == "" || (pi > 0 && p <= prev_pure) { return .None }
+        prev_pure = p.clone()
+        let _ = pure_embeds.insert(move p)
+        pos += rel_nl + 1
+    }
+    let .Some(deps) = np_parse_depfile_strict_deps(text[pos..text.len()], src_path) else { return .None }
+    if n_pure > 0 {
+        // Both deps.paths (np_parse_depfile_strict_deps) and pure_embeds are deduplicated.
+        let seen_pure: u64 = 0
+        for p in deps.paths {
+            if pure_embeds.contains_str(p) { seen_pure += 1 }
+        }
+        if seen_pure != n_pure { return .None }
+        let .Some((_, src_fid)) = (try np_memo_stat(mut memo, src_path)).ok() else { return .None }
+        let src_key = np_lexical_abs_cmp_key(src_path)
+        let pure_fids: std.BTreeSet<std.sys.FileId> = std.BTreeSet.new()
+        for p in pure_embeds.items_view() {
+            if np_lexical_abs_cmp_key(p) == src_key { return .None }
+            let .Some((_, pfid)) = (try np_memo_stat(mut memo, p)).ok() else { return .None }
+            if pfid == src_fid { return .None }
+            let _ = pure_fids.insert(pfid)
+        }
+        for p in deps.paths {
+            if pure_embeds.contains_str(p) { continue }
+            let .Some((_, fid)) = (try np_memo_stat(mut memo, p)).ok() else { return .None }
+            if pure_fids.contains(fid) { return .None }
+        }
+    }
+    if src.external {
+        let checked = Set.new<str>()
+        for p in deps.paths {
+            if checked.insert(p.clone()) && np_stat_follow(p) is .None { return .None }
+        }
+        for r in deps.raw {
+            if checked.insert(r.clone()) && np_stat_follow(r) is .None { return .None }
+        }
+        if np_check_external_deps(plan, src.pkg, src.confine_root, src_path, deps, mut memo) is .Some(msg) {
+            fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+        }
+    }
+    let (now, ponce) = try {
+        np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, date_time, pure_embeds)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    if now.hex() != head[0] { return .None }
+    if !date_time && np_any_local_sys_mute(plan, roots, flags, deps.paths, deps.dotdots, pure_embeds, mut memo) {
+        return .None
+    }
+    let .Some((dirs, probe_dd)) = np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_embeds, mut memo) else { return .None }
+    let .Some(guard) = np_dirs_guard(dirs, mut memo) else { return .None }
+    if guard.hex() != head[1] { return .None }
+    for (raw_dd, res_dd) in move deps.dotdots { memo.dotdot_deps.insert(move raw_dd, move res_dd) }
+    for (raw_dd, res_dd) in move probe_dd { memo.dotdot_deps.insert(move raw_dd, move res_dd) }
+    let saved_pure: Option<Vec<str>> = if pure_count is .Some(_) {
+        .Some(compiler.sorted_text(pure_embeds.items_view()))
+    } else {
+        .None
+    }
+    .Some(NativeProbed { hdr: now, date_time, ponce, pure_embeds: saved_pure })
+}

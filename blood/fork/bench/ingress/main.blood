@@ -1,0 +1,408 @@
+/// A fixed-rate client, TCP server and completion queue on one Poll loop. One-byte frames:
+/// low six bits are the request id; the high two bits are the response disposition.
+namespace ingress
+
+const N: u64 = 64
+const MAX_AGE_NS: u64 = 1_000_000
+const CAPACITY: u64 = 32
+const AGE_PROBE: u64 = 12
+const DEADLINE_NS: u64 = 5_000_000_000
+const LOOPBACK: u32 = 0x7f00_0001
+const SHED: u8 = 64
+const CANCEL: u8 = 128
+
+@derive(Copy)
+enum Phase { Steady, Overload, Storm, Recovery }
+
+fn Phase.name(p: Phase) -> str {
+    match p { .Steady => "steady", .Overload => "overload", .Storm => "storm", .Recovery => "recovery" }
+}
+
+fn Phase.interval(p: Phase) -> u64 {
+    match p { .Steady | .Recovery => 1_000_000, .Overload | .Storm => 100_000 }
+}
+
+fn Phase.service_ns(p: Phase) -> u64 {
+    match p { .Steady | .Recovery => 150_000, .Overload => 4_000_000, .Storm => DEADLINE_NS }
+}
+
+@derive(Copy, Eq)
+enum Request { Pending, Admitted { expected: u8 }, Sent { expected: u8 }, Replied }
+
+/// All storm service waits must still be outstanding at cancellation. A timeout before
+/// the halfway point invalidates that round rather than weakening the response check.
+fn Phase.expected(p: Phase, id: u8) -> u8 {
+    if p is .Storm { id | CANCEL } else { id }
+}
+
+fn Request.reply(state: Request, id: u8) -> Option<u8> {
+    match state {
+        .Pending => .Some(id | SHED)
+        .Admitted(expected) => .Some(expected)
+        .Sent { .. } | .Replied => .None
+    }
+}
+
+@derive(Copy)
+struct Reply { wire: u8, thread: u64 }
+
+struct Load { tiles: std.sync.Atomic<u64>, lanes: std.sync.Atomic<u64> }
+
+struct Samples {
+    sent: u64 = 0, received: u64 = 0, handlers: Set<u64>,
+    tiles: u64 = 0, lanes: u64 = 0,
+    start_ns: u64, elapsed_ns: u64 = 0, peak_queued: u64 = 0, peak_oldest_ns: u64 = 0,
+    cancel_ns: Option<u64> = .None, cancel_drain_ns: u64 = 0, first_ok_ns: Option<u64> = .None,
+    probe_ns: Option<u64> = .None,
+    expected: Vec<Request>, latency: Vec<u64>, good: Vec<u64>,
+    shed: Vec<u64>, cancelled: Vec<u64>,
+}
+
+fn Samples.new() -> Samples needs { std.sys.Clock } {
+    Samples { expected: Vec.filled(N, Request.Pending),
+        latency: Vec.with_capacity(N), good: Vec.with_capacity(N), handlers: Set.new(),
+        shed: Vec.with_capacity(N), cancelled: Vec.with_capacity(N), start_ns: std.sys.Clock.now() }
+}
+
+/// Every response must match one and only one previously submitted id and disposition.
+fn Samples.complete(mut s: Samples, wire: u8, interval: u64, now: u64) {
+    let id = (wire & 63).to_u64()
+    assert s.expected[id] == .Sent(wire)
+    s.expected[id] = .Replied
+    let dt = now - (s.start_ns + id * interval)
+    s.latency.push(dt)
+    if wire < SHED {
+        s.good.push(dt)
+        if s.first_ok_ns is .None { s.first_ok_ns = .Some(now - s.start_ns) }
+    } else if wire < CANCEL { s.shed.push(dt) }
+    else {
+        s.cancelled.push(dt)
+        let .Some(at) = s.cancel_ns else { assert false; return }
+        if id < N / 2 { s.cancel_drain_ns = now - at }
+    }
+    s.elapsed_ns = now - s.start_ns
+}
+
+fn answer(server: std.os.Fd, wire: u8, mut s: Samples) needs { std.sys.Net } fails { std.sys.IoError } {
+    let id = (wire & 63).to_u64()
+    assert id < s.received
+    let expected = s.expected[id].reply(id.to_u8())
+    assert expected == .Some(wire)
+    if expected is .Some(value) { s.expected[id] = .Sent(value) }
+    std.sys.Net.send(server, [wire])?
+}
+
+/// Hold the consumers through a real aged offer. If the driver was descheduled, the
+/// first TCP read can contain the entire burst; its scheduled age is not queue age.
+fn offer(p: Phase, id: u64, gate: Ingress, ready: std.sync.WaitFlag, mut s: Samples)
+    -> bool needs { std.sys.Clock } {
+    let probe = p is .Overload && id == AGE_PROBE
+    if probe {
+        let .Some(at) = s.probe_ns else { assert false; return false }
+        loop {
+            let remaining = at.saturating_sub(std.sys.Clock.now())
+            if remaining == 0 { break }
+            let _ = ready.wait_timeout(remaining)
+        }
+    }
+    let aged = if probe { gate.snapshot().aged } else { 0 }
+    let admitted = try { gate.try_submit(id)?; true } catch { Overloaded {} => false }
+    if p is .Overload && id == 0 {
+        assert admitted
+        s.probe_ns = .Some(std.sys.Clock.now() + MAX_AGE_NS)
+    }
+    // Sample the queue before waking the consumers: they may take its aged head immediately.
+    let stats = gate.snapshot()
+    assert stats.queued + stats.running <= CAPACITY
+    s.peak_queued = std.num.max(s.peak_queued, stats.queued)
+    s.peak_oldest_ns = std.num.max(s.peak_oldest_ns, stats.oldest_ns)
+    if probe {
+        assert !admitted
+        assert stats.aged == aged + 1
+        ready.notify_all()
+    }
+    admitted
+}
+
+fn receive(p: Phase, server: std.os.Fd, gate: Ingress, tok: std.tasks.CancelToken, ready: std.sync.WaitFlag,
+    mut rx: std.bytes.Bytes, mut s: Samples) needs { std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    rx.clear()
+    let n = std.sys.Net.recv_upto(server, mut rx, N)?
+    assert n > 0
+    for wire in rx.view_of() {
+        let id = wire.to_u64()
+        assert id == s.received && id < s.sent
+        s.received += 1
+        let accepted = offer(p, id, gate, ready, mut s)
+        if accepted { s.expected[id] = .Admitted(p.expected(wire)) } else { answer(server, wire | SHED, mut s)? }
+        if p is .Storm && s.received == N / 2 {
+            s.cancel_ns = .Some(std.sys.Clock.now())
+            tok.cancel()
+        }
+    }
+}
+
+fn drive(p: Phase, client: std.os.Fd, server: std.os.Fd, mut poll: std.sys.Poller,
+    gate: Ingress, replies: std.sync.Channel<Reply>, tok: std.tasks.CancelToken,
+    ready: std.sync.WaitFlag, mut s: Samples)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let rx = std.bytes.Bytes.with_capacity(N)
+    let interval = p.interval()
+    while s.latency.len() < N {
+        let now = std.sys.Clock.now()
+        assert now - s.start_ns < DEADLINE_NS
+        while s.sent < N && s.start_ns + s.sent * interval <= now {
+            std.sys.Net.send(client, [s.sent.to_u8()])?
+            s.sent += 1
+        }
+        while replies.try_recv() is .Ok(reply) {
+            let _ = s.handlers.insert(reply.thread)
+            answer(server, reply.wire, mut s)?
+        }
+        let wait = if s.sent < N { (s.start_ns + s.sent * interval).saturating_sub(std.sys.Clock.now()) }
+            else { 10_000_000u64 }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        for event in events {
+            assert !event.error && !event.hangup
+            if event.token.raw == 1 {
+                receive(p, server, gate, tok, ready, mut rx, mut s)?
+            } else if event.token.raw == 2 {
+                rx.clear()
+                let n = std.sys.Net.recv_upto(client, mut rx, N)?
+                assert n > 0
+                let at = std.sys.Clock.now()
+                for wire in rx.view_of() { s.complete(wire, interval, at) }
+            } else { assert event.token == std.sys.WAKE_TOKEN }
+        }
+    }
+}
+
+fn serve(gate: Ingress, replies: std.sync.Channel<Reply>, wake: std.sys.Waker,
+    ready: std.sync.WaitFlag, done: std.sync.WaitFlag, tok: std.tasks.CancelToken, service_ns: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    let thread = std.perf.thread_id()
+    while !ready.is_set() { let _ = ready.wait_timeout(DEADLINE_NS) }
+    loop {
+        let ran = gate.run_one(|id: u64| {
+            let cancelled = tok.wait_timeout(service_ns)
+            let wire = id.to_u8() | (if cancelled { CANCEL } else { 0u8 })
+            assert replies.try_send(Reply { wire, thread }) is .Ok
+            wake.wake()
+        })
+        if !ran {
+            if done.is_set() && gate.snapshot().queued == 0 { break }
+            let _ = done.wait_timeout(40_000)
+        }
+    }
+}
+
+fn exchange(p: Phase, gate: Ingress, client: std.os.Fd, server: std.os.Fd,
+    mut poll: std.sys.Poller, wake: std.sys.Waker, load: Load) -> Samples
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let done = std.sync.WaitFlag.new()
+    let ready = std.sync.WaitFlag.new()
+    if !(p is .Overload) { ready.notify_all() }
+    let replies = std.sync.Channel.new<Reply>(N)
+    let s = Samples.new()
+    load.lanes.store(0, .Release)
+    let before = load.tiles.load(.Acquire)
+    let service_ns = p.service_ns()
+    let result = scope {
+        let tok = std.tasks.scope_token()
+        let a = fork { serve(gate, replies, wake, ready, done, tok, service_ns) }
+        let b = fork { serve(gate, replies, wake, ready, done, tok, service_ns) }
+        let r = try drive(p, client, server, mut poll, gate, replies, tok, ready, mut s)
+        s.tiles = load.tiles.load(.Acquire) - before
+        s.lanes = load.lanes.load(.Acquire).popcount()
+        if r is .Err(_) { tok.cancel(); ready.notify_all() }
+        done.notify_all()
+        let _ = std.tasks.Task.join(move a)
+        let _ = std.tasks.Task.join(move b)
+        r
+    }
+    done.close()
+    ready.close()
+    let leftover = std.sync.Channel.into_vec(move replies)
+    if result is .Err(err) { fail err }
+    assert leftover.len() == 0
+    s
+}
+
+fn percentile(sorted: Vec<u64>, pct: u64) -> str {
+    if sorted.len() == 0 { return "-" }
+    let rank = (sorted.len() * pct + 99) / 100
+    "${sorted[rank - 1]}"
+}
+
+fn quantiles(mut times: Vec<u64>) -> str {
+    times.sort()
+    "${percentile(times, 50)}/${percentile(times, 95)}/${percentile(times, 99)}"
+}
+
+fn report(round: u64, phase: Phase, stats: IngressStats, move s: Samples)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = s.good.len()
+    let shed = s.shed.len()
+    let cancelled = s.cancelled.len()
+    assert s.sent == N && s.received == N && s.latency.len() == N
+    for state in s.expected { assert state is .Replied }
+    assert ok + shed + cancelled == N
+    assert stats.running == 0 && stats.queued == 0 && stats.completed == ok + cancelled
+    assert stats.full + stats.aged <= shed
+    assert s.handlers.len() > 0 && s.handlers.len() <= 2
+    assert s.tiles > 0 && s.lanes > 0
+    match phase {
+        .Overload => {
+            assert stats.aged > 0 && ok > 0 && cancelled == 0
+            assert s.peak_queued > 0 && s.peak_oldest_ns >= MAX_AGE_NS
+        }
+        .Storm => { assert ok == 0 && cancelled > 0 && s.cancel_drain_ns > 0 }
+        .Steady | .Recovery => { assert ok >= N / 2 && cancelled == 0 }
+    }
+    let all = quantiles(mut s.latency)
+    let good = quantiles(mut s.good)
+    let rejected = quantiles(mut s.shed)
+    let stopped = quantiles(mut s.cancelled)
+    let busy = shed - stats.full - stats.aged
+    let cancel_at = if s.cancel_ns is .Some(at) { "${at - s.start_ns}" } else { "-" }
+    let cancel_drain = s.cancel_drain_ns
+    let first_ok = if s.first_ok_ns is .Some(t) { "$t" } else { "-" }
+    let line = "round=$round phase=${phase.name()} interval_ns=${phase.interval()} service_ns=${phase.service_ns()}"
+    line.push(" offered=$N admitted=${stats.completed} ok=$ok cancelled=$cancelled shed=$shed")
+    line.push(" age_shed=${stats.aged} full=${stats.full} busy=$busy elapsed_ns=${s.elapsed_ns}")
+    line.push(" replies_per_s=${N * 1_000_000_000 / s.elapsed_ns} ok_per_s=${ok * 1_000_000_000 / s.elapsed_ns}")
+    line.push(" shed_per_s=${shed * 1_000_000_000 / s.elapsed_ns} cancelled_per_s=${cancelled * 1_000_000_000 / s.elapsed_ns}")
+    line.push(" all_ns=$all ok_ns=$good shed_ns=$rejected cancelled_ns=$stopped")
+    line.push(" peak_queued=${s.peak_queued} peak_oldest_ns=${s.peak_oldest_ns} max_wait_ns=${stats.max_wait_ns}")
+    line.push(" cancel_at_ns=$cancel_at cancel_drain_ns=$cancel_drain first_ok_ns=$first_ok cpu_tiles=${s.tiles} active_lanes=${s.lanes} handlers_used=${s.handlers.len()}\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+@overflow(wrap)
+fn burn(lane: u64, stop: StopSlot, gen: SliceGeneration, load: Load, pause: std.sync.WaitFlag, pause_ns: u64) {
+    let x = lane + 1
+    while !stop.stopped(gen) {
+        for _ in 0..16_384 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+        }
+        let _ = x.black_box()
+        let _ = load.lanes.fetch_or(1u64 << lane, .Relaxed)
+        let _ = load.tiles.fetch_add(1, .Relaxed)
+        // When burn lanes saturate every runnable pool token (`target >= slots`), briefly hand off
+        // `P` between tiles via `WaitFlag.wait_timeout` so the ingress handlers can run (woken
+        // immediately on shutdown via `pause.notify_all()`).
+        if pause_ns != 0u64 && pause.wait_timeout(pause_ns) { break }
+    }
+}
+
+fn compute(b: PoolBudget, stop: StopSlot, gen: SliceGeneration, load: Load, pause: std.sync.WaitFlag) needs { std.tasks.Tasks } {
+    let pause_ns: u64 = if b.target >= b.slots { 50_000u64 } else { 0u64 }
+    b.run_workers(|lane: u64| { burn(lane, stop, gen, load, pause, pause_ns) })
+}
+
+fn rounds(count: u64, budget: PoolBudget, gate: Ingress, load: Load)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, server.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, client.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let wake = poll.waker(std.sys.WAKE_TOKEN)?
+    defer wake.release()
+    std.sys.Stdio.write_out("tcp=127.0.0.1 connections=1 rounds=$count requests_per_phase=$N pool_slots=${budget.slots} cpu_lanes=${budget.target} blocking_handlers=2 capacity=$CAPACITY max_age_ns=$MAX_AGE_NS latency=p50/p95/p99(scheduled_to_client_receive)\n")?
+    for i in 0..count {
+        for p in [Phase.Steady, .Overload, .Storm, .Recovery] {
+            gate.reset_stats()
+            let s = exchange(p, gate, client, server, mut poll, wake, load)?
+            report(i + 1, p, gate.snapshot(), move s)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let args = std.os.args()
+        let count = if args.len() == 0 { 3u64 } else { args[0].parse_u64() ?? 0 }
+        if count == 0 { return 2 }
+        let budget = provide { std.tasks.PoolTasks } { PoolBudget.sample() }
+        budget.target = std.num.min(4, budget.target)
+        let stop = StopSlot.new()
+        let gen = stop.begin()
+        let load = Load { tiles: std.sync.Atomic.new<u64>(0), lanes: std.sync.Atomic.new<u64>(0) }
+        let gate = Ingress.new(CAPACITY, 2, MAX_AGE_NS)
+        let pause = std.sync.WaitFlag.new()
+        let result = provide { std.tasks.PoolTasks } {
+            scope {
+                let background = fork { provide { std.tasks.PoolTasks } { compute(budget, stop, gen, load, pause) } }
+                let r = try rounds(count, budget, gate, load)
+                let _ = stop.request(gen)
+                pause.notify_all()
+                let _ = std.tasks.Task.join(move background)
+                r
+            }
+        }
+        pause.close()
+        gate.close()
+        stop.close()
+        let Load { tiles, lanes } = move load
+        let _ = std.sync.Atomic.into_inner(move tiles)
+        let _ = std.sync.Atomic.into_inner(move lanes)
+        match result {
+            .Ok(_) => 0
+            .Err(err) => { std.sys.Stdio.eprintln("mixed benchmark failed: ${err.path}"); 1 }
+        }
+    }
+}
+
+test "an overdue TCP burst triggers age shedding before the queue fills" {
+    provide { std.sys.Clock.Test } {
+        let gate = Ingress.new(CAPACITY, 2, MAX_AGE_NS)
+        let ready = std.sync.WaitFlag.new()
+        let s = Samples.new()
+        // All requests are due before the first enqueue; they still have no queue age.
+        std.sys.Clock.Test.advance(std.time.nanos(N * Phase.Overload.interval()))
+        for id in 0..AGE_PROBE { assert offer(.Overload, id, gate, ready, mut s) }
+        assert !ready.is_set()
+        std.sys.Clock.Test.advance(std.time.nanos(MAX_AGE_NS))
+        assert !offer(.Overload, AGE_PROBE, gate, ready, mut s)
+        assert ready.is_set()
+        assert gate.snapshot().aged == 1
+        assert gate.snapshot().full == 0
+        assert s.peak_queued == AGE_PROBE
+        assert s.peak_oldest_ns == MAX_AGE_NS
+        for id in 0..AGE_PROBE { assert gate.run_one(|key: u64| { assert key == id }) }
+        gate.close()
+        ready.close()
+    }
+}
+
+test "the protocol rejects wrong statuses, reserved bits and duplicate replies" {
+    for id in 0..N {
+        let key = id.to_u8()
+        let pending = Request.Pending.reply(key)
+        assert pending == .Some(key | SHED)
+        for p in [Phase.Steady, .Overload, .Storm, .Recovery] {
+            let expected = Request.Admitted(p.expected(key)).reply(key)
+            assert expected != .Some(key | SHED | CANCEL)
+            assert expected != pending
+            if p is .Storm {
+                assert expected == .Some(key | CANCEL)
+                assert expected != .Some(key)
+            } else {
+                assert expected == .Some(key)
+                assert expected != .Some(key | CANCEL)
+            }
+        }
+        assert Request.Sent(key).reply(key) is .None
+        assert Request.Replied.reply(key) is .None
+    }
+}

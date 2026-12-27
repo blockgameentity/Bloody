@@ -1,0 +1,168 @@
+/// `unchecked_hash_mul`: a trapping 32- or 64-bit integer multiplication by a large odd mixing
+/// constant inside a body with default overflow mode (`OverflowMode.Default`) that also performs
+/// bit-mixing (`^` or `>>`). Blood checks `+`, `-`, and `*` even in release builds, so textbook
+/// hashes (xxHash, Murmur3, PCG, SplitMix64, FNV-1a) pass type-checking and lint cleanly and then
+/// trap with `integer_overflow` on typical inputs.
+///
+/// Reads the checked CFG (`Op.Pure { traps: true }` and peeled `TyNode.Int`), so `@overflow(wrap)`,
+/// `.wrapping_mul(...)`, explicit `@overflow(trap)`, widened 32-bit constants in `u64`, even scale
+/// factors (powers of two and ten), constant-by-constant products, non-bit-mixing arithmetic,
+/// quote-synthesized expressions and `test` items are never reported.
+namespace blood.lint;
+
+priv const HM_MIN_32: u64 = 0x0100_0000u64
+priv const HM_MIN_64: u64 = 0x0000_0100_0000_0000u64
+priv const HM_MIN_ONES: u64 = 6u64
+
+priv fn hm_mixing_const(raw: u64, signed: bool, bits: u8) -> Option<u64> {
+    if bits == 32u8 {
+        if signed && (raw & 0x8000_0000u64) != 0u64 { return Option<u64>.None }
+        let m = raw & 0xffff_ffffu64
+        if m < HM_MIN_32 || (m & 1u64) == 0u64 || std.u64.popcount(m) < HM_MIN_ONES {
+            return Option<u64>.None
+        }
+        return Option<u64>.Some(m)
+    }
+    if bits == 64u8 {
+        if signed && (raw & 0x8000_0000_0000_0000u64) != 0u64 { return Option<u64>.None }
+        if raw < HM_MIN_64 || (raw & 1u64) == 0u64 || std.u64.popcount(raw) < HM_MIN_ONES {
+            return Option<u64>.None
+        }
+        return Option<u64>.Some(raw)
+    }
+    Option<u64>.None
+}
+
+/// Read a folded integer `const`'s raw bits from `env` via `sig_view` when `target` is a slot.
+priv fn hm_const_bits(env: blood.Sigs, target: blood.Callee) -> Option<u64> {
+    let blood.Callee.Slot { slot } = target else { return Option<u64>.None }
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return Option<u64>.None }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() { return Option<u64>.None }
+    let sig = env.sig_view(ru)
+    let blood.SigNode.Const { ty, value: blood.SigConstValue.Bits { bits }, .. } = sig.node else { return Option<u64>.None }
+    let .Some(tidx) = peel_sig_ty_idx(sig.types, ty) else { return Option<u64>.None }
+    if sig.types.nodes[tidx] is blood.TyNode.Int { Option<u64>.Some(bits) } else { Option<u64>.None }
+}
+
+priv fn hm_arg_lit(arg: blood.cfg.Arg, lit_ok: Vec<bool>, lit_val: Vec<u64>) -> Option<u64> {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => {
+            let i = blood.Ordinal.index(temp)
+            if i < lit_ok.len() && lit_ok[i] {
+                Option<u64>.Some(lit_val[i])
+            } else { Option<u64>.None }
+        }
+        _ => Option<u64>.None,
+    }
+}
+
+priv fn hm_scan_cfg(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    fuel: u64,
+    mut seen: Set<u32>,
+    mut out: LintReport,
+) {
+    let op_len = g.ops.rows.len()
+    let has_mix = false
+    let has_mul = false
+    for oi in 0..op_len {
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Pure { scalar, traps, .. } => match scalar {
+                blood.cfg.Scalar.Binary { op } => {
+                    if op is std.meta.BinOp.BitXor || op is std.meta.BinOp.Shr { has_mix = true }
+                    if traps && (op is std.meta.BinOp.Mul) { has_mul = true }
+                }
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    if has_mix && has_mul {
+        let tn = g.temps.rows.len()
+        let lit_ok = Vec.filled<bool>(tn, false)
+        let lit_val = Vec.filled<u64>(tn, 0u64)
+        for oi in 0..op_len {
+            match g.ops.rows[oi] {
+                blood.cfg.Op.Pure { dst, scalar, .. } => match scalar {
+                    blood.cfg.Scalar.Lit { bits } => {
+                        let ti = blood.Ordinal.index(dst)
+                        if ti < tn { lit_ok[ti] = true; lit_val[ti] = bits }
+                    }
+                    blood.cfg.Scalar.Const { target } => {
+                        if hm_const_bits(subject.env, target) is Option.Some(bits) {
+                            let ti = blood.Ordinal.index(dst)
+                            if ti < tn { lit_ok[ti] = true; lit_val[ti] = bits }
+                        }
+                    }
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+        for oi in 0..op_len {
+            let blood.cfg.Op.Pure { dst, scalar, args, traps } = g.ops.rows[oi] else { continue }
+            if !traps || args.len() != 2 { continue }
+            if !(scalar is blood.cfg.Scalar.Binary { op: std.meta.BinOp.Mul }) { continue }
+            let di = blood.Ordinal.index(dst)
+            if di >= tn { continue }
+            let .Some(tidx) = peel_sig_ty_idx(g.types, g.temps.rows[di]) else { continue }
+            let blood.TyNode.Int { signed, bits } = g.types.nodes[tidx] else { continue }
+            if bits != 32u8 && bits != 64u8 { continue }
+            let raw_opt = match (hm_arg_lit(args[0], lit_ok, lit_val), hm_arg_lit(args[1], lit_ok, lit_val)) {
+                (Option.Some(v), Option.None) | (Option.None, Option.Some(v)) =>
+                    Option<u64>.Some(v),
+                _ => Option<u64>.None,
+            }
+            let .Some(raw) = raw_opt else { continue }
+            let .Some(m) = hm_mixing_const(raw, signed, bits) else { continue }
+            if oi >= g.spans.rows.len() { continue }
+            let .Some(sp) = g.spans.rows[oi] else { continue }
+            if has_synthetic && synthetic.contains(sp) { continue }
+            if !seen.insert(sp) { continue }
+            let ty_name = if signed { "i$bits" } else { "u$bits" }
+            flag_finding(mut out, RuleId.UncheckedHashMul, subject.def_name, blood.Site.Expr { id: sp },
+                "checked `$ty_name` multiplication by mixing constant `$m` in bit-mixing code traps with `integer_overflow` on overflow",
+                "annotate the function with `@overflow(wrap)` or use `.wrapping_mul(...)` (or `@overflow(trap)` if trapping is intentional)")
+        }
+    }
+    if fuel == 0u64 { return }
+    for ci in 0..g.closures.rows.len() {
+        hm_scan_cfg(subject, g.closures.rows[ci].body, has_synthetic, synthetic, fuel - 1u64, mut seen, mut out)
+    }
+}
+
+priv fn check_unchecked_hash_mul(
+    subject: LintSubject,
+    checked: blood.Checked,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    mut out: LintReport,
+) {
+    let seen: Set<u32> = Set.new<u32>()
+    match subject.def.kind {
+        blood.DefKind.Fn { func } => {
+            if func.overflow is std.meta.OverflowMode.Default && checked.cfg.blocks.rows.len() != 0 {
+                hm_scan_cfg(subject, checked.cfg, has_synthetic, synthetic, MAX_LINT_DEPTH, mut seen, mut out)
+            }
+        }
+        blood.DefKind.Impl { .. }
+        | blood.DefKind.Layer { .. }
+        | blood.DefKind.Service { defaults: .Some(_), .. }
+        | blood.DefKind.Trait { defaults: .Some(_), .. } => {
+            // `state_finish_steps` clears `step_cfg.blocks`, so scan layer steps without gating on `blocks`.
+            if subject.def.kind is blood.DefKind.Layer && checked.step_cfg is Option.Some(sc) && sc.header.overflow is std.meta.OverflowMode.Default {
+                hm_scan_cfg(subject, sc, has_synthetic, synthetic, MAX_LINT_DEPTH, mut seen, mut out)
+            }
+            for op in checked.ops {
+                if op.header.overflow is std.meta.OverflowMode.Default && op.blocks.rows.len() != 0 {
+                    hm_scan_cfg(subject, op, has_synthetic, synthetic, MAX_LINT_DEPTH, mut seen, mut out)
+                }
+            }
+        }
+        _ => (),
+    }
+}

@@ -1,0 +1,766 @@
+/// Pure-Blood executable discovery and static binary metadata inspection (ELF64, Mach-O 64,
+/// PE32+, and `#!` scripts): computes total bytes, stripped-equivalent bytes, `.text` code bytes,
+/// strip state, target architecture, linkage class (`static`, `static-pie`, `dynamic`, `script`),
+/// and shared library dependencies (`DT_NEEDED` / `LC_LOAD_DYLIB` / PE import table) on top of
+/// `pkg/binfmt` without external tools.
+namespace bbench
+
+priv const MAX_BIN_INSPECT_BYTES: u64 = 268_435_456
+
+// Container constants specific to `bbench`'s size/linkage summary (not exported by `pkg/binfmt`).
+priv const ELF_SHT_PROGBITS: u32 = 1u32
+priv const ELF_SHT_DYNAMIC: u32 = 6u32
+priv const ELF_SHT_NOBITS: u32 = 8u32
+priv const ELF_SHF_ALLOC: u64 = 2u64
+priv const ELF_SHF_ALLOC_EXEC: u64 = 6u64
+priv const MACHO_LC_LOAD_DYLINKER: u32 = 0x0eu32
+priv const PE_SCN_CNT_CODE: u32 = 0x0000_0020u32
+priv const PE_SCN_CNT_UNINIT: u32 = 0x0000_0080u32
+priv const PE_DIR_DELAY_IMPORT: u64 = 13u64
+priv const PE_MAX_IMPORT_DESCS: u64 = 4096u64
+priv const PE_MAX_DLL_NAME: u64 = 260u64
+
+priv fn bin_cstr_in(b: [u8], base: u64, len: u64, delta: u64) -> str {
+    if delta >= len { return "" }
+    match binfmt.checked_add(base, delta) {
+        .Some(at) => binfmt.cstr(b, at, len - delta) ?? "",
+        .None => "",
+    }
+}
+
+priv fn header_meta(path: str, format: str, arch: str, file_bytes: u64, linkage: str) -> BinaryMeta {
+    BinaryMeta {
+        path: path.clone(),
+        format: format.clone(),
+        arch: arch.clone(),
+        file_bytes,
+        stripped_bytes: file_bytes,
+        text_bytes: 0u64,
+        is_stripped: true,
+        linkage: linkage.clone(),
+        needed_libs: [],
+    }
+}
+
+priv fn stripped_size(file_bytes: u64, strip_drop: u64) -> u64 {
+    if file_bytes > strip_drop { file_bytes - strip_drop } else { file_bytes }
+}
+
+priv fn add_capped(total: u64, add: u64, cap: u64) -> u64 {
+    if total >= cap { return cap }
+    let rem: u64 = cap - total
+    total + if add <= rem { add } else { rem }
+}
+
+priv fn elf_arch(machine: u16) -> str {
+    if machine == binfmt.EM_X86_64 {
+        "x86_64"
+    } else if machine == binfmt.EM_AARCH64 {
+        "aarch64"
+    } else if machine == 243u16 {
+        "riscv64"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn macho_arch(cputype: u32) -> str {
+    if cputype == binfmt.CPU_TYPE_ARM64 {
+        "aarch64"
+    } else if cputype == binfmt.CPU_TYPE_X86_64 {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn pe_arch(machine: u16) -> str {
+    if machine == binfmt.PE_MACHINE_AMD64 {
+        "x86_64"
+    } else if machine == binfmt.PE_MACHINE_ARM64 {
+        "aarch64"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Whether `p` is an absolute path on `target_os`. On Unix (`!= 2u8`), only leading `/` is
+/// absolute; on Windows (`2u8`), leading `/`, `\`, or a rooted drive `C:/` / `C:\` is absolute
+/// (excluding drive-relative `C:foo`).
+priv fn is_abs_path_for(p: str, target_os: u8) -> bool {
+    if target_os != 2u8 {
+        return p.starts_with("/")
+    }
+    if p.starts_with("/") || p.starts_with("\\") {
+        return true
+    }
+    p.len >= 3 && is_ascii_alpha_byte(p.byte(0)) && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\')
+}
+
+priv fn basename_of_for(p: str, target_os: u8) -> str {
+    let end: u64 = p.len
+    while end > 0u64 && (p.byte(end - 1u64) == '/' || (target_os == 2u8 && p.byte(end - 1u64) == '\\')) {
+        end -= 1u64
+    }
+    if end == 0u64 { return p.clone() }
+    let last_slash: Option<u64> = .None
+    for i in 0..end {
+        let ch: u8 = p.byte(i)
+        if ch == '/' || (target_os == 2u8 && ch == '\\') {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => p[(idx + 1)..end].clone(),
+        .None => p[0..end].clone(),
+    }
+}
+
+priv fn basename_of(p: str) -> str {
+    basename_of_for(p, std.os.target_os())
+}
+
+priv fn has_exe_suffix(path: str) -> bool {
+    path.len >= 4
+        && path.is_char_boundary(path.len - 4)
+        && std.text.eq_ignore_ascii_case(path[(path.len - 4)..path.len], ".exe")
+}
+
+/// Whether `path` names a Windows batch script (`.bat` or `.cmd`), including trailing-dot/space
+/// bypass spellings (CVE-2024-24576 / BatBadBut).
+priv fn is_win_batch_ext(path: str) -> bool {
+    let end: u64 = path.len
+    while end > 0 && (path.byte(end - 1) == '.' || path.byte(end - 1) == ' ') {
+        end -= 1
+    }
+    if end < 4 || !path.is_char_boundary(end - 4) { return false }
+    let tail: str = path[(end - 4)..end]
+    std.text.eq_ignore_ascii_case(tail, ".bat") || std.text.eq_ignore_ascii_case(tail, ".cmd")
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, item: str) {
+    if item.len == 0 { return }
+    for x in xs {
+        if x == item { return }
+    }
+    xs.push(item.clone())
+}
+
+priv fn elf64_meta(path: str, b: [u8], file: binfmt.Elf64File) -> BinaryMeta {
+    let has_interp: bool = binfmt.find_phdr(file, binfmt.PT_INTERP) is .Some(_)
+    let has_dynamic: bool = binfmt.find_phdr(file, binfmt.PT_DYNAMIC) is .Some(_)
+    let text_bytes: u64 = 0u64
+    let debug_bytes: u64 = 0
+    let strip_drop: u64 = 0u64
+    let has_sym_or_dbg: bool = false
+    let needed: Vec<str> = []
+
+    for i in 0..file.shdrs.len() {
+        let sh: binfmt.Shdr = file.shdrs[i]
+        let ty: u32 = sh.sh_type
+        let sz: u64 = sh.sh_size
+        let nm: str = binfmt.section_name(b, file, i) ?? ""
+        if ty == ELF_SHT_PROGBITS && (sh.sh_flags & ELF_SHF_ALLOC_EXEC) == ELF_SHF_ALLOC_EXEC && sz <= b.len {
+            text_bytes += sz
+        } else if ty != ELF_SHT_NOBITS && (sh.sh_flags & ELF_SHF_ALLOC) == 0u64 && sz <= b.len {
+            let is_sym: bool = ty == binfmt.SHT_SYMTAB || nm == ".symtab"
+            let is_dbg: bool = !is_sym && ty != binfmt.SHT_DYNSYM && (nm.starts_with(".debug_") || nm.starts_with(".zdebug_"))
+            let is_sym_or_dbg: bool = is_sym || is_dbg
+            if is_sym_or_dbg || nm == ".strtab" || nm == ".comment" {
+                strip_drop += sz
+                if is_sym_or_dbg { has_sym_or_dbg = true }
+                if is_dbg { debug_bytes = add_capped(debug_bytes, sz, b.len()) }
+            }
+        }
+        // `binfmt.dynamic_info` walks `PT_DYNAMIC` + `PT_LOAD`, whereas `bbench` reads
+        // `SHT_DYNAMIC` via `sh_link` (covering fixtures with header-only `PT_DYNAMIC`).
+        let link: u64 = sh.sh_link.to_u64()
+        if ty == ELF_SHT_DYNAMIC && link < file.shdrs.len() {
+            if binfmt.section_bytes(b, file, i) is .Some(table) {
+                has_dynamic = true
+                let dynstr: binfmt.Shdr = file.shdrs[link]
+                let cur: u64 = 0u64
+                while table.len - cur >= 16u64 {
+                    let d_tag: i64 = (binfmt.u64_le(table, cur) ?? 0u64).to_i64()
+                    let d_val: u64 = binfmt.u64_le(table, cur + 8u64) ?? 0u64
+                    if d_tag == 0i64 { break }
+                    if d_tag == binfmt.DT_NEEDED {
+                        push_unique_str(mut needed, bin_cstr_in(b, dynstr.sh_offset, dynstr.sh_size, d_val))
+                    }
+                    cur += 16u64
+                }
+            }
+        }
+    }
+
+    let linkage: str = if has_interp || needed.len() > 0u64 {
+        "dynamic"
+    } else if file.ehdr.e_type == binfmt.ET_DYN && has_dynamic {
+        "static-pie"
+    } else {
+        "static"
+    }
+    BinaryMeta {
+        path: path.clone(),
+        format: "ELF64",
+        arch: elf_arch(file.ehdr.e_machine),
+        file_bytes: b.len,
+        stripped_bytes: stripped_size(b.len, strip_drop),
+        text_bytes,
+        debug_bytes,
+        is_stripped: !has_sym_or_dbg,
+        linkage,
+        needed_libs: needed,
+    }
+}
+
+priv fn inspect_elf64(path: str, b: [u8]) -> BinaryMeta {
+    if binfmt.parse_elf64(b) is .Some(file) {
+        return elf64_meta(path, b, file)
+    }
+    // Malformed or truncated ELF64: keep format/arch from the header, report `"unknown"` linkage
+    // rather than misclassifying a truncated dynamic binary as `"static"`.
+    header_meta(path, "ELF64", elf_arch(binfmt.u16_le(b, 18u64) ?? 0u16), b.len, "unknown")
+}
+
+priv fn macho64_meta(path: str, cmd_bytes: [u8], file: binfmt.Mach64File, file_bytes: u64) -> BinaryMeta {
+    let text_bytes: u64 = 0u64
+    let debug_bytes: u64 = 0
+    let strip_drop: u64 = 0u64
+    let has_sym_or_dbg: bool = false
+    for i in 0..file.segments.len() {
+        let seg: binfmt.Segment64 = file.segments[i]
+        if seg.name() == "__DWARF" {
+            has_sym_or_dbg = true
+            if seg.filesize <= file_bytes {
+                strip_drop = add_capped(strip_drop, seg.filesize, file_bytes)
+                debug_bytes = add_capped(debug_bytes, seg.filesize, file_bytes)
+            }
+        }
+    }
+    let needed: Vec<str> = []
+
+    for i in 0..file.sections.len() {
+        let sec: binfmt.Section64 = file.sections[i]
+        if sec.name() == "__text" && sec.segment_name() == "__TEXT" && sec.size <= file_bytes {
+            text_bytes += sec.size
+        }
+    }
+    if file.symtab is .Some(sym) {
+        let nsyms: u64 = sym.nsyms.to_u64()
+        let strsize: u64 = sym.strsize.to_u64()
+        if nsyms > 0u64 { has_sym_or_dbg = true }
+        if strsize <= file_bytes && nsyms <= (file_bytes - strsize) / 16u64 {
+            let total_sym: u64 = nsyms * 16u64 + strsize
+            strip_drop = add_capped(strip_drop, total_sym, file_bytes)
+        }
+    }
+    for i in 0..file.dylibs.len() {
+        let d: binfmt.Dylib = file.dylibs[i]
+        if d.cmd == binfmt.LC_LOAD_DYLIB || d.cmd == binfmt.LC_LOAD_WEAK_DYLIB || d.cmd == binfmt.LC_REEXPORT_DYLIB {
+            push_unique_str(mut needed, basename_of(binfmt.dylib_name(file, d)))
+        }
+    }
+
+    let has_dylinker: bool = false
+    if needed.len() == 0u64 {
+        if binfmt.load_commands(file) is .Some(bounds) {
+            let cursor: binfmt.LoadCommandCursor = bounds.cursor()
+            while !cursor.done() {
+                let .Some(lc) = cursor.next(cmd_bytes) else { break }
+                if lc.cmd == MACHO_LC_LOAD_DYLINKER {
+                    has_dylinker = true
+                    break
+                }
+            }
+        }
+    }
+
+    let linkage: str = if has_dylinker || needed.len() > 0u64 { "dynamic" } else { "static" }
+    BinaryMeta {
+        path: path.clone(),
+        format: "Mach-O 64",
+        arch: macho_arch(file.header.cputype),
+        file_bytes,
+        stripped_bytes: stripped_size(file_bytes, strip_drop),
+        text_bytes,
+        debug_bytes,
+        is_stripped: !has_sym_or_dbg,
+        linkage,
+        needed_libs: needed,
+    }
+}
+
+priv fn inspect_macho64(path: str, b: [u8]) -> BinaryMeta {
+    // Use `parse_macho64_at` (not `parse_macho64`) so universal `FAT_MAGIC` archives stay `"other"`.
+    if binfmt.parse_macho64_at(b, 0u64, b.len) is .Some(file) {
+        return macho64_meta(path, b, file, b.len)
+    }
+    // Malformed or truncated thin Mach-O 64: report `"unknown"` linkage instead of `"static"`.
+    header_meta(path, "Mach-O 64", macho_arch(binfmt.u32_le(b, 4u64) ?? 0u32), b.len, "unknown")
+}
+
+priv fn pe_section_name(b: [u8], sec: binfmt.PeSection, strtab_off: u64, strtab_len: u64) -> str {
+    let raw: str = sec.name()
+    if raw.len > 1u64 && raw.byte(0) == '/' && strtab_len > 0u64 {
+        if binfmt.parse_decimal_view(raw, 1u64, raw.len) is .Some(delta) {
+            let resolved: str = bin_cstr_in(b, strtab_off, strtab_len, delta)
+            if resolved.len > 0u64 { return resolved }
+        }
+    }
+    raw
+}
+
+priv fn pe_collect_dlls(b: [u8], file: binfmt.PeFile, rva: u32, dir_sz: u32, stride: u64, name_field: u64, check_thunks: bool, mut needed: Vec<str>) {
+    if rva == 0u32 { return }
+    let .Some(base) = binfmt.rva_to_offset(file, rva) else { return }
+    let sz: u64 = dir_sz.to_u64()
+    if sz < stride { return }
+    let limit: u64 = if sz < b.len - base { base + sz } else { b.len }
+    let cur: u64 = base
+    let count: u64 = 0u64
+    while count < PE_MAX_IMPORT_DESCS && limit - cur >= stride {
+        let name_rva: u32 = binfmt.u32_le(b, cur + name_field) ?? 0u32
+        if check_thunks {
+            let orig_first: u32 = binfmt.u32_le(b, cur) ?? 0u32
+            let first_thunk: u32 = binfmt.u32_le(b, cur + 16u64) ?? 0u32
+            if orig_first == 0u32 && name_rva == 0u32 && first_thunk == 0u32 { break }
+        } else if name_rva == 0u32 {
+            break
+        }
+        if name_rva > 0u32 {
+            if binfmt.rva_to_offset(file, name_rva) is .Some(name_off) {
+                push_unique_str(mut needed, binfmt.cstr(b, name_off, PE_MAX_DLL_NAME) ?? "")
+            }
+        }
+        cur += stride
+        count += 1u64
+    }
+}
+
+priv fn inspect_pe64(path: str, b: [u8], file: binfmt.PeFile) -> BinaryMeta {
+    let hdr: binfmt.PeHeader = file.header
+    let text_bytes: u64 = 0u64
+    let debug_bytes: u64 = 0
+    let strip_drop: u64 = 0u64
+    let has_sym_or_dbg: bool = false
+    let strtab_off: u64 = 0u64
+    let strtab_len: u64 = 0u64
+
+    let sym_ptr: u64 = hdr.pointer_to_symbol_table.to_u64()
+    let nsyms: u64 = hdr.number_of_symbols.to_u64()
+    if sym_ptr > 0u64 && nsyms > 0u64 && nsyms <= b.len / 18u64 {
+        let sym_bytes: u64 = nsyms * 18u64
+        if binfmt.span(b, sym_ptr, sym_bytes) is .Some(_) {
+            has_sym_or_dbg = true
+            let str_base: u64 = sym_ptr + sym_bytes
+            let str_sz: u64 = (binfmt.u32_le(b, str_base) ?? 0u32).to_u64()
+            if str_sz >= 4u64 && (binfmt.span(b, str_base, str_sz) is .Some(_)) {
+                strtab_off = str_base
+                strtab_len = str_sz
+                strip_drop += sym_bytes + str_sz
+            } else {
+                strip_drop += sym_bytes
+            }
+        }
+    }
+
+    let idata_rva: u32 = 0u32
+    let idata_sz: u32 = 0u32
+    for i in 0..file.sections.len() {
+        let sec: binfmt.PeSection = file.sections[i]
+        let nm: str = pe_section_name(b, sec, strtab_off, strtab_len)
+        let vsize: u64 = sec.virtual_size.to_u64()
+        let raw_sz: u64 = sec.size_of_raw_data.to_u64()
+        let is_uninit: bool = (sec.characteristics & PE_SCN_CNT_UNINIT) != 0u32
+        let is_code: bool = sec.executable() && (sec.characteristics & PE_SCN_CNT_CODE) != 0u32
+        if !is_uninit && raw_sz > 0u64 && (is_code || nm == ".text") {
+            let s_sz: u64 = if vsize > 0u64 && vsize <= raw_sz { vsize } else { raw_sz }
+            if s_sz <= b.len { text_bytes += s_sz }
+        } else if nm.starts_with(".debug") || nm.starts_with(".zdebug") || nm == ".pdb" {
+            has_sym_or_dbg = true
+            if raw_sz <= b.len {
+                strip_drop += raw_sz
+                debug_bytes = add_capped(debug_bytes, raw_sz, b.len())
+            }
+        }
+        if nm == ".idata" && idata_rva == 0u32 {
+            idata_rva = sec.virtual_address
+            idata_sz = if sec.virtual_size > 0u32 { sec.virtual_size } else { sec.size_of_raw_data }
+        }
+    }
+    if text_bytes == 0u64 {
+        // For PE32+, `dirs_offset` is `opt + 112`; `SizeOfCode` sits at `opt + 4`.
+        let size_of_code: u64 = (binfmt.u32_le(b, hdr.dirs_offset - 108u64) ?? 0u32).to_u64()
+        if size_of_code <= b.len { text_bytes = size_of_code }
+    }
+
+    let import_rva: u32 = file.import_rva
+    let import_sz: u32 = file.import_size
+    if import_rva == 0u32 && idata_rva > 0u32 {
+        import_rva = idata_rva
+        import_sz = idata_sz
+    }
+
+    let needed: Vec<str> = []
+    pe_collect_dlls(b, file, import_rva, import_sz, 20u64, 12u64, true, mut needed)
+    if hdr.number_of_rva_and_sizes.to_u64() > PE_DIR_DELAY_IMPORT {
+        let dd: u64 = hdr.dirs_offset + PE_DIR_DELAY_IMPORT * 8u64
+        let delay_rva: u32 = binfmt.u32_le(b, dd) ?? 0u32
+        let delay_sz: u32 = binfmt.u32_le(b, dd + 4u64) ?? 0u32
+        pe_collect_dlls(b, file, delay_rva, delay_sz, 32u64, 4u64, false, mut needed)
+    }
+
+    let linkage: str = if needed.len() > 0u64 || import_rva != 0u32 { "dynamic" } else { "static" }
+    BinaryMeta {
+        path: path.clone(),
+        format: "PE32+",
+        arch: pe_arch(hdr.machine),
+        file_bytes: b.len,
+        stripped_bytes: stripped_size(b.len, strip_drop),
+        text_bytes,
+        debug_bytes,
+        is_stripped: !has_sym_or_dbg,
+        linkage,
+        needed_libs: needed,
+    }
+}
+
+priv fn is_pe64_header(b: [u8]) -> Option<u64> {
+    if b.len < 64u64 { return .None }
+    let pe: u64 = binfmt.pe_offset(b)?
+    if binfmt.u32_le(b, pe) != .Some(binfmt.PE_SIGNATURE) { return .None }
+    let opt_sz: u64 = binfmt.u16_le(b, pe + 20u64)?.to_u64()
+    let opt: u64 = binfmt.checked_add(pe, 24u64)?
+    if opt_sz < 2u64 || (binfmt.span(b, opt, opt_sz) is .None) { return .None }
+    if binfmt.u16_le(b, opt) == .Some(binfmt.PE32_PLUS_MAGIC) { .Some(pe) } else { .None }
+}
+
+priv fn inspect_shebang(path: str, b: [u8]) -> BinaryMeta {
+    let line_end: u64 = std.bytes.find_byte2(b, 2, b.len, '\n', '\r')
+    let interp_raw: str = std.text.from_utf8_lossy(b[2..line_end]).trim()
+    let libs: Vec<str> = []
+    if interp_raw.len > 0 {
+        libs.push(interp_raw)
+    }
+    BinaryMeta {
+        path: path.clone(),
+        format: "script",
+        arch: "noarch",
+        file_bytes: b.len,
+        stripped_bytes: b.len,
+        text_bytes: b.len,
+        is_stripped: true,
+        linkage: "script",
+        needed_libs: libs,
+    }
+}
+
+/// Pure parser inspecting raw binary bytes into `BinaryMeta`.
+priv fn inspect_binary_bytes(path: str, b: [u8]) -> BinaryMeta {
+    if b.len >= 64u64
+        && binfmt.u32_le(b, 0u64) == .Some(binfmt.ELF_MAGIC)
+        && b[4] == binfmt.ELF_CLASS64
+        && b[5] == binfmt.ELF_DATA_2LSB
+    {
+        inspect_elf64(path, b)
+    } else if b.len >= binfmt.MACH_HEADER_LEN && binfmt.u32_le(b, 0u64) == .Some(binfmt.MH_MAGIC_64) {
+        inspect_macho64(path, b)
+    } else if binfmt.parse_pe(b) is .Some(file) {
+        if file.header.pe32_plus {
+            inspect_pe64(path, b, file)
+        } else {
+            header_meta(path, "other", "unknown", b.len, "unknown")
+        }
+    } else if is_pe64_header(b) is .Some(pe) {
+        header_meta(path, "PE32+", pe_arch(binfmt.u16_le(b, pe + 4u64) ?? 0u16), b.len, "unknown")
+    } else if b.len >= 2u64 && b[0] == '#' && b[1] == '!' {
+        inspect_shebang(path, b)
+    } else {
+        header_meta(path, "other", "unknown", b.len, "unknown")
+    }
+}
+
+priv fn join_cwd_for(cwd: Option<str>, p: str, target_os: u8) -> str {
+    if is_abs_path_for(p, target_os) {
+        return p.clone()
+    }
+    match cwd {
+        .Some(d) => if d.ends_with("/") || (target_os == 2u8 && d.ends_with("\\")) { "$d$p" } else { "$d/$p" },
+        .None => p.clone(),
+    }
+}
+
+/// Whether executable path resolution falls back to the lexical path or rejects unresolvable paths.
+@derive(Copy, std.Eq)
+priv enum CanonPolicy {
+    Fallback,
+    Required,
+}
+
+/// Canonicalizes `path` via `std.sys.Fs.resolve`, returning `None` on failure (e.g. non-UTF-8 symlink).
+priv fn try_canonicalize_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Canonicalizes `path` via `std.sys.Fs.resolve` when resolvable, preserving `path` otherwise.
+priv fn canonicalize_existing_path(path: str) -> str needs { std.sys.Fs } {
+    try_canonicalize_path(path) ?? path.clone()
+}
+
+priv fn apply_canon_policy(path: str, policy: CanonPolicy) -> Option<str> needs { std.sys.Fs } {
+    match policy {
+        .Fallback => .Some(canonicalize_existing_path(path)),
+        .Required => try_canonicalize_path(path),
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn probe_regular_binary_for(path: str, target_os: u8) -> Option<str> needs { std.sys.Fs } {
+    if is_regular_file(path) {
+        return .Some(path.clone())
+    }
+    if target_os == 2u8 && !has_exe_suffix(path) {
+        let with_exe: str = "$path.exe"
+        if is_regular_file(with_exe) {
+            return .Some(with_exe)
+        }
+    }
+    .None
+}
+
+/// Canonicalized path and stat identity captured during bounded binary inspection so disassembly
+/// targets the exact same resolved file without re-running `Fs.resolve` or masking replacement.
+priv struct BinaryTarget {
+    priv scan_path: str,
+    priv file_id: Option<std.sys.FileId>,
+    priv file_len: u64,
+    priv modified_ns: i64,
+    priv changed_ns: i64,
+}
+
+/// Paired metadata and target identity returned by `inspect_command_binary`.
+priv struct InspectedBinary {
+    priv meta: BinaryMeta,
+    priv target: BinaryTarget,
+}
+
+priv fn binary_target_from_stat(scan_path: str, st: std.sys.Stat) -> BinaryTarget {
+    BinaryTarget {
+        scan_path: scan_path.clone(),
+        file_id: st.file_id(),
+        file_len: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    }
+}
+
+/// Matches two optional file IDs; per `std.sys.Stat.file_id`, two absent identities never prove
+/// aliasing and therefore return `false`.
+priv fn file_ids_match(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    match a {
+        .Some(id_a) => match b {
+            .Some(id_b) => id_a == id_b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Pure identity equality against a captured [[BinaryTarget]] (regular file, equal byte length,
+/// non-absent matching `file_id`, `mtime`, and `ctime`). Size eligibility for bounded inspection
+/// and disassembly is checked separately at open time and in `verify_scan_target`, so an unchanged
+/// `> 256 MiB` file matches while a verified `<= 256 MiB` file that grows past the limit fails
+/// `st.len == tgt.file_len`.
+priv fn stat_matches_binary_target(st: std.sys.Stat, tgt: BinaryTarget) -> bool {
+    (st.kind is std.sys.FileKind.File)
+        && st.len == tgt.file_len
+        && file_ids_match(st.file_id(), tgt.file_id)
+        && st.modified.ns == tgt.modified_ns
+        && st.changed.ns == tgt.changed_ns
+}
+
+priv fn binary_targets_equal(a: BinaryTarget, b: BinaryTarget) -> bool {
+    a.scan_path == b.scan_path
+        && file_ids_match(a.file_id, b.file_id)
+        && a.file_len == b.file_len
+        && a.modified_ns == b.modified_ns
+        && a.changed_ns == b.changed_ns
+}
+
+/// Resolves executable `prog` against `cwd` (when `prog` carries a path separator / drive) or
+/// `path_env` (for bare names), without falling back to the parent directory when `cwd` is set.
+/// On Windows (`2u8`), bare names NEVER search CWD or relative `PATH` entries, blocking CWD
+/// hijacking so execution and binary inspection target the exact same file.
+priv fn resolve_program_path_with(prog: str, cwd: Option<str>, path_env: str, target_os: u8, canon: CanonPolicy) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if prog.len() == 0u64 { return .None }
+    let has_drive: bool = target_os == 2u8 && prog.len() >= 2u64 && is_ascii_alpha_byte(prog.byte(0)) && prog.byte(1) == ':'
+    let has_sep: bool = prog.contains("/") || (target_os == 2u8 && prog.contains("\\")) || has_drive
+    if has_sep {
+        let candidate: str = join_cwd_for(cwd, prog, target_os)
+        if target_os == 2u8 {
+            if probe_regular_binary_for(candidate, 2u8) is .Some(found) {
+                return apply_canon_policy(found, canon)
+            }
+        } else if is_executable_file(candidate) {
+            return apply_canon_policy(candidate, canon)
+        }
+        return .None
+    }
+    let empty_seg: EmptyPathSegment = if target_os == 2u8 { EmptyPathSegment.Skip } else { EmptyPathSegment.CurrentDir }
+    resolve_executable_on_path_with(prog, path_env, cwd, target_os, empty_seg, canon)
+}
+
+priv fn resolve_program_path_for(prog: str, cwd: Option<str>, path_env: str, target_os: u8) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    resolve_program_path_with(prog, cwd, path_env, target_os, CanonPolicy.Fallback)
+}
+
+priv fn resolve_command_binary(
+    spec: CommandSpec,
+    resolved_exec: Option<str>,
+    cwd: Option<str>,
+    path_env: str,
+) -> Result<Option<(str, str)>, str> needs { std.sys.Fs, std.os.Libc } {
+    let os_tag: u8 = std.os.target_os()
+    if spec.bin_override is .Some(explicit) {
+        if is_regular_file(explicit) {
+            return .Ok(.Some((explicit.clone(), canonicalize_existing_path(explicit))))
+        }
+        let via_cwd: str = join_cwd_for(cwd, explicit, os_tag)
+        if is_regular_file(via_cwd) {
+            return .Ok(.Some((via_cwd.clone(), canonicalize_existing_path(via_cwd))))
+        }
+        return .Err("--bin '$explicit': file not found or is a directory")
+    }
+    // In POSIX direct mode, reuse the exact path resolved for execution instead of walking PATH a
+    // second time; an unresolved bare name has no '/' and stays unresolved here. Relative paths
+    // are probed strictly inside `cwd` when `cwd` is set (never falling back to the parent dir).
+    if resolved_exec is .Some(exec_path) {
+        if !exec_path.contains("/") {
+            return .Ok(.None)
+        }
+        let candidate: str = join_cwd_for(cwd, exec_path, os_tag)
+        if is_executable_file(candidate) {
+            return .Ok(.Some((candidate.clone(), canonicalize_existing_path(candidate))))
+        }
+        return .Ok(.None)
+    }
+    let is_shell_cmd: bool = is_shell_invoked_spec(spec)
+    let .Some(prog) = candidate_program_token(spec) else { return .Ok(.None) }
+    let canon: CanonPolicy = if is_shell_cmd { CanonPolicy.Required } else { CanonPolicy.Fallback }
+    match resolve_program_path_with(prog, cwd, path_env, os_tag, canon) {
+        .Some(resolved) => {
+            if is_shell_cmd && is_disallowed_shell_target(resolved) {
+                return .Ok(.None)
+            }
+            .Ok(.Some((resolved.clone(), resolved)))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn inspect_command_binary(
+    spec: CommandSpec,
+    resolved_exec: Option<str>,
+    cwd: Option<str>,
+    path_env: str,
+) -> Result<Option<InspectedBinary>, str> needs { std.sys.Fs, std.os.Libc } {
+    let path_opt: Option<(str, str)> = match resolve_command_binary(spec, resolved_exec, cwd, path_env) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some((path, target_path)) = path_opt else { return .Ok(.None) }
+    // Open with ReadNonBlock and stat the descriptor (not lstat) so symlinks, FIFOs/devices, and
+    // files exceeding MAX_BIN_INSPECT_BYTES are rejected on the opened fd. Keep anchor_fd open
+    // while calling std.sys.Fs.read_regular_bounded to block inode reuse (ABA), then confirm
+    // stat_follow_os still matches so the bytes and BinaryTarget refer to the exact same file.
+    let anchor_fd: std.os.Fd = try {
+        std.sys.Fs.open(target_path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return if spec.bin_override.is_some() { .Err("--bin '$path': unable to open binary") } else { .Ok(.None) },
+    }
+    defer std.sys.Fs.close_quiet(move anchor_fd)
+    let st0: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(anchor_fd)?
+    } catch {
+        std.sys.IoError { .. } => return if spec.bin_override.is_some() { .Err("--bin '$path': unable to stat") } else { .Ok(.None) },
+    }
+    if !(st0.kind is std.sys.FileKind.File) {
+        return if spec.bin_override.is_some() {
+            .Err("--bin '$path': not a regular file")
+        } else {
+            .Ok(.None)
+        }
+    }
+    if st0.len > MAX_BIN_INSPECT_BYTES {
+        let tgt: BinaryTarget = binary_target_from_stat(target_path, st0)
+        return .Ok(.Some(InspectedBinary {
+            meta: header_meta(path, "large-file", "unknown", st0.len, "unknown"),
+            target: tgt,
+        }))
+    }
+    let tgt: BinaryTarget = binary_target_from_stat(target_path, st0)
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(target_path, MAX_BIN_INSPECT_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.Invalid {
+                let cur_len: Option<u64> = try {
+                    let st_now: std.sys.Stat = std.sys.Fs.stat_fd(anchor_fd)?
+                    if st_now.len > MAX_BIN_INSPECT_BYTES { .Some(st_now.len) } else { .None }
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if cur_len is .Some(sz) {
+                    return .Ok(.Some(InspectedBinary {
+                        meta: header_meta(path, "large-file", "unknown", sz, "unknown"),
+                        target: BinaryTarget { scan_path: tgt.scan_path.clone(), ..tgt },
+                    }))
+                }
+                let replaced: bool = try {
+                    let st_path: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target_path))?
+                    !stat_matches_binary_target(st_path, tgt)
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                if replaced {
+                    return .Err("'$path': binary changed during inspection")
+                }
+                return if spec.bin_override.is_some() {
+                    .Err("--bin '$path': unable to read regular binary within 256 MiB limit")
+                } else {
+                    .Ok(.None)
+                }
+            }
+            return if spec.bin_override.is_some() {
+                .Err("--bin '$path': unable to read binary")
+            } else {
+                .Ok(.None)
+            }
+        },
+    }
+    let st1: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(tgt.scan_path))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("'$path': binary changed or vanished during inspection"),
+    }
+    if raw.len() != st0.len || !stat_matches_binary_target(st1, tgt) {
+        return .Err("'$path': binary changed during inspection")
+    }
+    .Ok(.Some(InspectedBinary {
+        meta: inspect_binary_bytes(path, raw.view_of()),
+        target: tgt,
+    }))
+}

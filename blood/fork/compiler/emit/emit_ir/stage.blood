@@ -1,0 +1,441 @@
+/// Staged-origin ownership and collision/shadow reservation, restaged-cycle detection,
+/// staging work queue, local include-root discovery, and `-I` / `c_flags` rewriting.
+namespace blood.emit;
+
+priv struct StagedFile {
+    priv rel: str
+    priv bytes: Vec<u8>
+}
+
+priv struct StageWork {
+    priv disk_root: str
+    priv disk_rel: str
+    priv stage_root: str
+    priv stage_rel: str
+    priv origin: str
+    priv parent: u64
+    priv depth: u64
+    priv guarded: bool
+    /// Whether the incoming include edge resolved via the `..` fallback (which can shift
+    /// `stage_rel` away from `disk_rel` across iterations).
+    priv via_fallback: bool
+}
+
+priv struct StagedClaim {
+    priv staged: str
+    priv disk_path: str
+    priv item: str
+    priv inc: str
+}
+
+priv enum StagedOrigin {
+    File { key: str }
+    Absent { by: str }
+}
+
+/// Canonical logical-parent origin key for collision detection across staged entries.
+/// Resolves directory components (without following the leaf symlink) on `system_disk()` so
+/// symlinked ancestor prefixes like `/var` vs `/private/var` match while distinct logical
+/// directories targeting the same staged path fail closed.
+priv fn emit_ir_origin_key(
+    mut cache: Map<str, str>,
+    is_system_disk: bool,
+    disk_path: str,
+    item: str,
+) -> str needs { std.os.Libc } fails { EmitFault } {
+    if cache.lookup(disk_path) is .Some(hit) { return "$hit" }
+    let key = if !is_system_disk {
+        if np_path_has_dotdot_seg(disk_path) { disk_path.clone() } else { emit_ir_clean_path(disk_path, true) }
+    } else {
+        let parent = emit_ir_parent(disk_path)
+        let leaf = emit_ir_basename(disk_path)
+        let probe_parent = if parent != "" { parent } else if emit_ir_is_abs(disk_path) { "/" } else { "." }
+        match emit_ir_resolve_phys(probe_parent) {
+            PhysResolve.Ok { path: pp } => emit_ir_clean_path(emit_ir_join(pp, leaf), true)
+            PhysResolve.NotFound => if np_path_has_dotdot_seg(disk_path) { disk_path.clone() } else { emit_ir_clean_path(disk_path, true) }
+            PhysResolve.Err { reason } => fail EmitFault.BodyGap { item: item.clone(), reason: "native path \"$disk_path\" cannot be resolved: $reason" }
+        }
+    }
+    cache.insert(disk_path.clone(), key.clone())
+    key
+}
+
+priv fn emit_ir_claim_staged(
+    mut origins: Map<str, StagedOrigin>,
+    mut origin_counts: Map<str, u64>,
+    mut cache: Map<str, str>,
+    is_system_disk: bool,
+    claim: StagedClaim,
+) -> str needs { std.os.Libc } fails { EmitFault } {
+    let key = emit_ir_origin_key(mut cache, is_system_disk, claim.disk_path, claim.item)?
+    match origins.lookup(claim.staged) {
+        .Some(StagedOrigin.File { key: prev }) => {
+            if prev != key {
+                fail EmitFault.BodyGap { item: claim.item.clone(), reason: "native include \"${claim.inc}\" collides with another staged header at \"${claim.staged}\"" }
+            }
+        }
+        .Some(StagedOrigin.Absent { by }) => {
+            fail EmitFault.BodyGap { item: claim.item.clone(), reason: "native include \"${claim.inc}\" staged at \"${claim.staged}\" would shadow absent sibling probed by $by" }
+        }
+        .None => {
+            let prev_count = match origin_counts.lookup(key) {
+                .Some(c) => c
+                .None => 0u64
+            }
+            if prev_count >= 16u64 {
+                fail EmitFault.BodyGap { item: claim.item.clone(), reason: "native header \"$key\" would be staged at too many distinct paths" }
+            }
+            origin_counts.insert(key.clone(), prev_count + 1u64)
+            origins.insert(claim.staged.clone(), StagedOrigin.File { key: key.clone() })
+        }
+    }
+    key
+}
+
+priv fn emit_ir_reserve_absent(mut origins: Map<str, StagedOrigin>, staged: str, item: str, inc: str) fails { EmitFault } {
+    match origins.lookup(staged) {
+        .Some(StagedOrigin.File { .. }) => {
+            fail EmitFault.BodyGap { item: item.clone(), reason: "native include \"$inc\" misses beside \"$item\" on disk, but staged file at \"$staged\" would shadow it" }
+        }
+        .Some(StagedOrigin.Absent { .. }) => ()
+        .None => {
+            origins.insert(staged.clone(), StagedOrigin.Absent { by: "\"$item\" (`$inc`)" })
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RestagedCycle {
+    None
+    Fallback
+    IdentitySensitive
+    Allowed
+}
+
+/// Conservative file-identity sensitivity check mirroring `np_memo_scan`
+/// (`compiler/emit/native_probe/receipt.blood`), covering `#pragma once`, `_Pragma`, MSVC
+/// `__pragma`, `import`, token pasting (`##`, `%:%:`), and trigraphs (`??`) that could synthesize
+/// or splice a pragma operator.
+/// Only invoked when a non-fallback restaged cycle is actually encountered; fails closed if
+/// `staged` is absent.
+priv fn emit_ir_staged_sensitive(
+    files: Vec<StagedFile>,
+    staged_idx: Map<str, u64>,
+    staged: str,
+    allow_raw: bool,
+) -> bool {
+    let .Some(fidx) = staged_idx.lookup(staged) else { return true }
+    emit_ir_is_identity_sensitive(files[fidx].bytes.view_of(), allow_raw)
+}
+
+/// Classify re-staging an ancestor origin at a different staged path. Reject when any edge
+/// strictly inside the cycle (from `node` to `next_staged`) used the `..` fallback, or when the
+/// restaged ancestor itself is identity-sensitive (`#pragma once` / `_Pragma` / `import` / `??/`)
+/// because separate staged roots have distinct inodes until cross-root identity is preserved (b886).
+/// Plain macro-guarded cross-root recurrences (e.g. `p0000` -> `inc-0000`) stay finite and
+/// terminate via `visited`.
+priv fn emit_ir_classify_restaged_cycle(
+    work: Vec<StageWork>,
+    files: Vec<StagedFile>,
+    staged_idx: Map<str, u64>,
+    allow_raw: bool,
+    start_idx: u64,
+    next_origin: str,
+    next_staged: str,
+    via_fallback: bool,
+) -> RestagedCycle {
+    let idx = start_idx
+    let saw_fallback = via_fallback
+    let kind = RestagedCycle.None
+    while idx < work.len() {
+        let node = work[idx]
+        if node.origin == next_origin {
+            let node_staged = emit_ir_join(node.stage_root, node.stage_rel)
+            if node_staged != next_staged {
+                if saw_fallback { return RestagedCycle.Fallback }
+                if !(kind is .IdentitySensitive) {
+                    if emit_ir_staged_sensitive(files, staged_idx, node_staged, allow_raw) {
+                        kind = RestagedCycle.IdentitySensitive
+                    } else if kind is .None {
+                        kind = RestagedCycle.Allowed
+                    }
+                }
+            }
+        }
+        saw_fallback = saw_fallback || node.via_fallback
+        idx = node.parent
+    }
+    kind
+}
+
+priv fn emit_ir_enqueue_work(
+    mut ctx: SourceWorkCtx,
+    files: Vec<StagedFile>,
+    staged_idx: Map<str, u64>,
+    cur_idx: u64,
+    item: str,
+    move node: StageWork,
+) fails { EmitFault } {
+    let next_staged = emit_ir_join(node.stage_root, node.stage_rel)
+    match emit_ir_classify_restaged_cycle(ctx.work, files, staged_idx, ctx.allow_raw, cur_idx, node.origin, next_staged, node.via_fallback) {
+        .Fallback => fail EmitFault.BodyGap { item: item.clone(), reason: "native include cycle re-stages \"${node.origin}\" at \"$next_staged\"" }
+        .IdentitySensitive => fail EmitFault.BodyGap { item: item.clone(), reason: "native include cycle re-stages \"${node.origin}\" at \"$next_staged\" (identity-sensitive header)" }
+        .Allowed => {
+            if ctx.allowed_restaged is .None {
+                ctx.allowed_restaged = .Some((item.clone(), node.origin.clone(), next_staged.clone()))
+            }
+        }
+        .None => ()
+    }
+    if ctx.visited.lookup(next_staged) is .Some(was_u) && (was_u || node.guarded) { return () }
+    if ctx.enqueued.lookup(next_staged) is .Some(was_u) && (was_u || node.guarded) { return () }
+    if node.depth > 200u64 || ctx.work.len() >= 16384u64 {
+        fail EmitFault.BodyGap { item: item.clone(), reason: "native include expansion exceeded limit while staging \"$next_staged\"" }
+    }
+    ctx.enqueued.insert(move next_staged, !node.guarded)
+    ctx.work.push(move node)
+}
+
+priv fn emit_ir_cwd_or_fail(flag_dir: str) -> str needs { std.os.Libc } fails { EmitFault } {
+    try { provide { std.sys.FsSys } { std.sys.cwd()? } } catch {
+        std.sys.IoError { kind, .. } => fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$flag_dir`: cannot determine working directory: ${kind.message()}" }
+    }
+}
+
+@derive(Copy)
+priv enum PhysRootKind { Package, Working }
+
+priv fn emit_ir_require_phys_under(dir: str, pd: str, kind: PhysRootKind, root: str) needs { std.os.Libc } fails { EmitFault } {
+    let label = match kind {
+        PhysRootKind.Package => "package root"
+        PhysRootKind.Working => "working root"
+    }
+    match emit_ir_resolve_phys(root) {
+        PhysResolve.Err { reason } => {
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: cannot resolve $label `$root`: $reason" }
+        }
+        PhysResolve.Ok { path: pr } => {
+            if !emit_ir_is_under_root(pd, pr) {
+                fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: resolves outside $label `$root`" }
+            }
+        }
+        PhysResolve.NotFound => {
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: resolves outside $label `$root`" }
+        }
+    }
+}
+
+priv fn emit_ir_check_rel_inc_phys(dir: str, local_roots: Vec<str>) needs { std.os.Libc } fails { EmitFault } {
+    let cwd = emit_ir_cwd_or_fail(dir)?
+    let lex_dir = emit_ir_join(cwd, dir)
+    match emit_ir_resolve_phys(dir) {
+        PhysResolve.Err { reason } => {
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: cannot resolve path: $reason" }
+        }
+        PhysResolve.NotFound => {
+            if emit_ir_is_under_root(lex_dir, cwd) { return () }
+            for r in local_roots {
+                let lex_r = if blood.drive_core.path_is_abs(r) { r.clone() } else { emit_ir_join(cwd, r) }
+                if emit_ir_is_under_root(lex_dir, lex_r) { return () }
+            }
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: resolves outside working root `$cwd`" }
+        }
+        PhysResolve.Ok { path: pd } => {
+            let has_best = false
+            let best_len: u64 = 0u64
+            let best_r = ""
+            for r in local_roots {
+                let lex_r = if blood.drive_core.path_is_abs(r) { r.clone() } else { emit_ir_join(cwd, r) }
+                if !emit_ir_is_under_root(lex_dir, lex_r) { continue }
+                let nr_len = emit_ir_clean_path(lex_r, true).len
+                if !has_best || nr_len > best_len {
+                    has_best = true
+                    best_len = nr_len
+                    best_r = "$r"
+                }
+            }
+            if has_best {
+                emit_ir_require_phys_under(dir, pd, PhysRootKind.Package, best_r)?
+            } else {
+                emit_ir_require_phys_under(dir, pd, PhysRootKind.Working, cwd)?
+            }
+        }
+    }
+}
+
+priv fn emit_ir_is_local_inc(dir: str, local_roots: Vec<str>, include_dirs: Vec<str>, is_system_disk: bool) -> bool needs { std.os.Libc } fails { EmitFault } {
+    if !emit_ir_is_abs(dir) {
+        if is_system_disk { emit_ir_check_rel_inc_phys(dir, local_roots)? }
+        return true
+    }
+    if !blood.drive_core.path_is_abs(dir) { return false }
+    let escaped_root = ""
+    let phys_checked = false
+    let phys_dir = PhysResolve.NotFound
+    for r in local_roots {
+        if !emit_ir_is_under_root(dir, r) { continue }
+        if !is_system_disk { return true }
+        if !phys_checked {
+            phys_dir = emit_ir_resolve_phys(dir)
+            phys_checked = true
+        }
+        match phys_dir {
+            PhysResolve.Err { reason } => {
+                fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: cannot resolve path: $reason" }
+            }
+            PhysResolve.NotFound => return true
+            PhysResolve.Ok { path: pd } => {
+                match emit_ir_resolve_phys(r) {
+                    PhysResolve.Err { reason } => {
+                        fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: cannot resolve package root `$r`: $reason" }
+                    }
+                    PhysResolve.Ok { path: pr } => {
+                        if emit_ir_is_under_root(pd, pr) { return true }
+                        if escaped_root == "" { escaped_root = "$r" }
+                    }
+                    PhysResolve.NotFound => {
+                        if escaped_root == "" { escaped_root = "$r" }
+                    }
+                }
+            }
+        }
+    }
+    if escaped_root != "" {
+        fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `-I$dir`: resolves outside package root `$escaped_root`" }
+    }
+    let nd = emit_ir_clean_path(dir, true)
+    if emit_ir_is_fs_root(nd) { return false }
+    let dir_dd = np_path_has_dotdot_seg(dir)
+    for d in include_dirs {
+        if d != "" && blood.drive_core.path_is_abs(d) {
+            if dir_dd || np_path_has_dotdot_seg(d) {
+                if d == dir { return true }
+            } else if emit_ir_clean_path(d, true) == nd {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_ir_needs_local_roots(raw: Vec<str>, is_sys: bool) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let f = raw[i]
+        if np_flag_takes_next_arg(f) {
+            i = i + 2u64
+            continue
+        }
+        if f.starts_with("-I") && f.len > 2u64 {
+            let dir = f[2u64..f.len]
+            if blood.drive_core.path_is_abs(dir) || (is_sys && !emit_ir_is_abs(dir)) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn emit_ir_intern_root(dir: str, mut inc_roots: Vec<str>, mut by_path: Map<str, u64>) -> u64 {
+    // Preserve un-folded `..` segments for disk lookup and interning so `link/../inc` follows a
+    // symlink `link` the way Clang and `native.blood` do instead of collapsing to `inc`.
+    if np_path_has_dotdot_seg(dir) {
+        let key = "raw:$dir"
+        if by_path.lookup(key) is .Some(id) { return id }
+        let id = inc_roots.len()
+        inc_roots.push(dir.clone())
+        by_path.insert(move key, id)
+        return id
+    }
+    let key = "clean:${emit_ir_clean_path(dir, true)}"
+    if by_path.lookup(key) is .Some(id) { return id }
+    let id = inc_roots.len()
+    let disk_dir = if blood.drive_core.path_is_unc(dir) || std.path.win_is_verbatim_path(dir) {
+        emit_ir_trim_trailing_seps(dir)
+    } else {
+        emit_ir_clean_path(dir, false)
+    }
+    inc_roots.push(disk_dir)
+    by_path.insert(move key, id)
+    id
+}
+
+/// Refuse `@file` response flags, dangling trailing two-argument Clang flags, empty flags, and
+/// whitespace or control characters before they can swallow appended flags or split/inject lines
+/// in `MANIFEST.txt`, `bootstrap.sh`, or `bootstrap.ps1`.
+priv fn emit_ir_check_native_cflags(flags: Vec<str>) fails { EmitFault } {
+    if native_flags_hazard(flags) is .Some(bad) {
+        fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `$bad`" }
+    }
+    for f in flags {
+        if emit_ir_has_ws_or_ctrl(f) {
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `$f`: empty or contains whitespace/control character" }
+        }
+    }
+}
+
+/// Rewrite inline relative and package-local absolute `-I<dir>` flags into staged
+/// `-Inative/inc-NNNN` placeholders while preserving flag order, skipping operands of
+/// two-argument flags, deduplicating include roots in insertion order, and validating that every
+/// remaining flag is free of hazards, empty entries, whitespace, and control bytes before
+/// joining into `MANIFEST.txt`.
+priv fn emit_ir_rewrite_flags(raw: Vec<str>, include_dirs: Vec<str>, local_roots: Vec<str>, is_system_disk: bool, mut inc_roots: Vec<str>, mut by_path: Map<str, u64>) -> (Vec<str>, Vec<u64>) needs { std.os.Libc } fails { EmitFault } {
+    if native_flags_hazard(raw) is .Some(bad) {
+        fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `$bad`" }
+    }
+    let flags: Vec<str> = []
+    let rids: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let f = raw[i]
+        if emit_ir_has_ctrl(f) {
+            fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `$f`: empty or contains whitespace/control character" }
+        }
+        if np_flag_takes_next_arg(f) {
+            let next = raw[i + 1u64]
+            if emit_ir_has_ctrl(next) {
+                fail EmitFault.BodyGap { item: "c_flags", reason: "refused native c_flags entry `$next`: empty or contains whitespace/control character" }
+            }
+            flags.push(f.clone())
+            flags.push(next.clone())
+            i = i + 2u64
+            continue
+        }
+        if f.starts_with("-I") && f.len > 2u64 && emit_ir_is_local_inc(f[2u64..f.len], local_roots, include_dirs, is_system_disk)? {
+            let id = emit_ir_intern_root(f[2u64..f.len].clone(), mut inc_roots, mut by_path)
+            flags.push("-Inative/inc-${emit_ir_pad4(id)}")
+            if !rids.contains(id) { rids.push(id) }
+        } else {
+            flags.push(f.clone())
+        }
+        i = i + 1u64
+    }
+    emit_ir_check_native_cflags(flags)?
+    for d in include_dirs {
+        if d == "" { continue }
+        let id = emit_ir_intern_root(d, mut inc_roots, mut by_path)
+        if !rids.contains(id) { rids.push(id) }
+    }
+    (flags, rids)
+}
+
+priv fn emit_ir_local_roots_for(mut disk: blood.drive_core.Disk, root: str, sources: Vec<str>, c_flags: Vec<str>) -> Vec<str> fails { EmitFault } {
+    let out: Vec<str> = []
+    if blood.drive_core.path_is_abs(root) {
+        out.push(root.clone())
+        return out
+    }
+    let is_sys = disk.is_system()
+    if is_sys && root != "" {
+        out.push(root.clone())
+    }
+    if !emit_ir_needs_local_roots(c_flags, is_sys) { return out }
+    for s in sources {
+        let (pkg_root, _) = emit_ir_pkg_root_and_rel(mut disk, s)?
+        if pkg_root != "" && (blood.drive_core.path_is_abs(pkg_root) || is_sys) && !out.contains(pkg_root) {
+            out.push(pkg_root)
+        }
+    }
+    out
+}

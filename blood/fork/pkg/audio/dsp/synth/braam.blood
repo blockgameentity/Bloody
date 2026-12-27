@@ -1,0 +1,325 @@
+/// Dark Cinema Brass / `BRAAAM` Sub-Horn Engine (`BraamHorn`):
+/// Hans Zimmer / Inception low-brass choir + contrabass sub-horn.
+/// - Phase-locked mono sub-octave foundation (`46..55 Hz`, e.g. `G1 = 49.0 Hz`).
+/// - Multi-voice detuned PolyBLEP dark brass stack across two `simd<f32, 4>` registers:
+///   Bank A: 4 contrabass horn voices detuned `[-16, -7, +7, +16]` cents with dynamic brass-lip
+///   wave-steepening asymmetry as air pressure swells.
+///   Bank B: 2 octave French-horn/trombone voices (`2.0x`, `±9` cents) + 2 optional sinister
+///   dissonant tension voices (`dissonant_st`, e.g. `+1` minor-2nd `Ab` rub or `+6` tritone).
+/// - M/S low-end cleanup (Mid HP 86 Hz, Side HP 175 Hz, 24 dB/oct) so the sub never cancels,
+///   driving a stereo 4-pole nonlinear ZDF Ladder filter blooming exponentially from `140 Hz` to
+///   `1400..2400 Hz` snarl + 2x oversampled tube/tape grit + zero-click gate release + cavern send.
+namespace audio
+
+pub const BRAAM_MIN_FRAMES: u64 = 128
+
+@derive(Copy)
+pub struct BraamHorn {
+    active: bool = false
+    gate: bool = false
+    cur_oct: f32 = 5.6147
+    target_oct: f32 = 5.6147
+    glide_c: f32 = 0.004
+
+    sub_phase: f32 = 0.0
+    ph_a: simd<f32, 4> = std.simd.f32x4.from_array([0.0, 0.27, 0.53, 0.79])
+    ph_b: simd<f32, 4> = std.simd.f32x4.from_array([0.13, 0.64, 0.38, 0.91])
+    ratios_a: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    ratios_b: simd<f32, 4> = std.simd.f32x4.splat(2.0)
+    tension_mix: f32 = 0.0
+
+    rem_frames: u64 = 0
+    swell_pos: u64 = 0
+    swell_frames: u64 = 24000
+    swell_env: f32 = 0.0
+    lip_env: f32 = 0.0
+    lip_decay: f32 = 0.9988
+    amp_env: f32 = 0.0
+    att_c: f32 = 0.004
+    rel_c: f32 = 0.00095
+    breath_lfo: f32 = 0.0
+
+    vel: f32 = 0.9
+    grit: f32 = 0.55
+    room_send: f32 = 0.45
+    /// Filter cutoff key-tracking anchored at G1 (`49 Hz`, `[0.0, 1.0]`).
+    key_track: f32 = 0.35
+    /// Velocity- and swell-coupled brass bell-flare high-shelf boost (`[0.0, 1.5]`).
+    bell_flare: f32 = 0.22
+    /// Shaped breath / lip-buzz onset transient depth (`[0.0, 1.0]`).
+    breath_amt: f32 = 0.10
+    rng: u64 = 0xB4AA_0001u64
+    breath_hp: CytomicSvf = CytomicSvf {}
+    breath_lp: CytomicSvf = CytomicSvf {}
+    flare_lp_l: f32 = 0.0
+    flare_lp_r: f32 = 0.0
+
+    steep_dn_l: HalfbandPoly = HalfbandPoly {}
+    steep_dn_r: HalfbandPoly = HalfbandPoly {}
+    ms_cut: MidSideLowCut = MidSideLowCut {}
+    lad_l: LadderFilter = LadderFilter {}
+    lad_r: LadderFilter = LadderFilter {}
+    sat: TapeSaturator = TapeSaturator {}
+    /// Strips sub-145 Hz difference tones a dissonant minor-2nd saturation creates in Side.
+    post_side: Hp4 = Hp4 {}
+    rev_lp_l: f32 = 0.0
+    rev_lp_r: f32 = 0.0
+}
+
+pub fn BraamHorn.new() -> BraamHorn {
+    BraamHorn {
+        breath_hp: CytomicSvf.new(420.0, 0.707)
+        breath_lp: CytomicSvf.new(2600.0, 0.90)
+        ms_cut: MidSideLowCut.new(86.0, 175.0)
+        lad_l: LadderFilter.new(140.0, 0.28, 1.45)
+        lad_r: LadderFilter.new(144.0, 0.28, 1.45)
+        sat: TapeSaturator.new()
+        post_side: Hp4.new(145.0)
+    }
+}
+
+/// Configures pitch `key_track` (`[0.0, 1.0]`, anchored at `49 Hz`), dynamic `bell_flare`
+/// high-shelf brightness (`[0.0, 1.5]`), and onset `breath` / lip-buzz depth (`[0.0, 1.0]`).
+/// Settings persist across subsequent `trigger` calls until `reset`.
+pub fn BraamHorn.set_character(mut br: BraamHorn, key_track: f32, bell_flare: f32, breath: f32) {
+    br.key_track = finite_clamp_f32(key_track, 0.0, 1.0, 0.35)
+    br.bell_flare = finite_clamp_f32(bell_flare, 0.0, 1.5, 0.22)
+    br.breath_amt = finite_clamp_f32(breath, 0.0, 1.0, 0.10)
+}
+
+/// Steps one 4-voice SIMD PolyBLEP saw bank and applies quadratic brass-bore wave-steepening
+/// `s + k * (s^2 - 1/3)` at the normalized phase increment `dts`.
+@inline
+priv fn braam_steepen_bank(mut ph: simd<f32, 4>, dts: simd<f32, 4>, steep_k: f32) -> [f32; 4] {
+    let p = ph
+    ph = wrap01_x4(p + dts)
+    let two = std.simd.f32x4.splat(2.0)
+    let neg1 = std.simd.f32x4.splat(-1.0)
+    let saw = std.simd.f32x4.fma(p, two, neg1) - poly_blep_x4(p, dts)
+    let steep = std.simd.f32x4.splat(steep_k)
+    let third = std.simd.f32x4.splat(-0.3333333)
+    std.simd.f32x4.to_array(std.simd.f32x4.fma(steep, std.simd.f32x4.fma(saw, saw, third), saw))
+}
+
+@inline
+priv fn braam_seat_stereo(a: [f32; 4], b: [f32; 4], tm: f32) -> (f32, f32) {
+    let horn_l = 0.44 * a[0] + 0.34 * a[1] + 0.20 * a[2] + 0.10 * a[3]
+        + 0.36 * b[0] + 0.14 * b[1] + tm * (0.68 * b[2] + 0.32 * b[3])
+    let horn_r = 0.10 * a[0] + 0.20 * a[1] + 0.34 * a[2] + 0.44 * a[3]
+        + 0.14 * b[0] + 0.36 * b[1] + tm * (0.32 * b[2] + 0.68 * b[3])
+    (horn_l, horn_r)
+}
+
+pub fn BraamHorn.reset(mut br: BraamHorn) {
+    br = BraamHorn.new()
+}
+
+/// Triggers a dark `BRAAAM` low-brass swell at `freq_hz` held `dur_frames`, blooming across `swell_ms`
+/// with optional `dissonant_st` tension partial (`0.0` = pure octave low brass; `1.0` = minor-2nd `Ab` rub).
+pub fn BraamHorn.trigger(
+    mut br: BraamHorn,
+    freq_hz: f32,
+    vel: f32,
+    dur_frames: u64,
+    swell_ms: f32,
+    grit: f32,
+    dissonant_st: f32,
+    room: f32,
+) {
+    if dur_frames == 0 { return }
+    let hz = clamp_f32(freq_hz, 24.0, 880.0)
+    let oct = std.f32.log2(hz)
+    let quiet = !br.gate && br.amp_env < 0.008
+    if quiet {
+        br.cur_oct = oct
+        br.sub_phase = 0.0
+    }
+    br.target_oct = oct
+    // 14 ms smooth pitch transition on legato brass moves (e.g. F1 -> G1 answer).
+    br.glide_c = 1.0 - fast_exp(-1.0 / (0.014 * SR_F32))
+
+    // Bank A: 4 contrabass brass voices at [-16, -7, +7, +16] cents.
+    br.ratios_a = std.simd.f32x4.from_array([
+        fast_exp2(-16.0 / 1200.0),
+        fast_exp2(-7.0 / 1200.0),
+        fast_exp2(7.0 / 1200.0),
+        fast_exp2(16.0 / 1200.0),
+    ])
+
+    // Bank B: Lanes 0..1 = octave French horns (2.0x, ±9 cents);
+    //         Lanes 2..3 = sinister tension partial (voiced across 1x & 2x horn registers when <= 7.5 st).
+    let dis = clamp_f32(dissonant_st, -24.0, 24.0)
+    let has_dis = dis.abs() > 0.05
+    let r_dis = if has_dis { fast_exp2(dis * (1.0 / 12.0)) } else { 2.0 }
+    let r_dis_hi = if has_dis && dis.abs() <= 7.5 { r_dis * 2.0 } else { r_dis }
+    br.ratios_b = std.simd.f32x4.from_array([
+        2.0 * fast_exp2(-9.0 / 1200.0),
+        2.0 * fast_exp2(9.0 / 1200.0),
+        r_dis * fast_exp2(-11.0 / 1200.0),
+        r_dis_hi * fast_exp2(11.0 / 1200.0),
+    ])
+    br.tension_mix = if has_dis { 0.34 } else { 0.0 }
+
+    let sw_f = (clamp_f32(swell_ms, 25.0, 4000.0) * 0.001 * SR_F32).to_u64()
+    br.swell_frames = if sw_f < 64 { 64 } else { sw_f }
+    if quiet {
+        br.swell_pos = 0
+        br.swell_env = 0.0
+    } else {
+        // Legato re-trigger: resume the new swell curve from the level it is at now. Snapping
+        // `swell_env` to 0 dropped the horn 6.4 dB in one sample (and slammed the Ladder shut).
+        br.swell_pos = braam_swell_pos(br.swell_env, br.swell_frames)
+    }
+    br.lip_env = if quiet { 1.0 } else { 0.35 }
+    br.lip_decay = fast_exp(-1.0 / (0.020 * SR_F32))
+
+    // Smooth 7 ms brass-lip attack; 16 ms zero-click damped gate release so cuts on beats stay razor-clean.
+    br.att_c = 1.0 - fast_exp(-1.0 / (0.007 * SR_F32))
+    br.rel_c = 1.0 - fast_exp(-1.0 / (0.016 * SR_F32))
+
+    br.vel = clamp_f32(vel, 0.02, 1.30)
+    br.grit = clamp_f32(grit, 0.0, 1.0)
+    br.room_send = clamp_f32(room, 0.0, 1.0)
+    br.rem_frames = if dur_frames < BRAAM_MIN_FRAMES { BRAAM_MIN_FRAMES } else { dur_frames }
+    br.gate = true
+    br.active = true
+}
+
+/// Swell S-curve `e(u) = 0.35 u (2 - u) + 0.65 u^2 = 0.7 u + 0.3 u^2` and its inverse position.
+priv fn braam_swell_curve(u: f32) -> f32 {
+    u * (2.0 - u) * 0.35 + u * u * 0.65
+}
+
+priv fn braam_swell_pos(env: f32, frames: u64) -> u64 {
+    let e = clamp_f32(env, 0.0, 1.0)
+    let u = clamp_f32((std.f32.sqrt(0.49 + 1.2 * e) - 0.7) * (1.0 / 0.6), 0.0, 1.0)
+    (u * frames.to_f32()).to_u64()
+}
+
+/// Control-rate (`Q = 64`) update: sweeps the 4-pole nonlinear ZDF Ladder from `140 Hz` dark groan
+/// to `1400..2400 Hz` snarling orchestral brass with zipper-free per-sample `g` ramps.
+pub fn BraamHorn.update_quantum(mut br: BraamHorn) {
+    if !br.active { return }
+    let gr = br.grit
+    let fc_lo: f32 = 140.0
+    let fc_hi = 1450.0 + 1050.0 * gr
+    let bloom = clamp_f32(br.swell_env * clamp_f32(br.amp_env * 1.15, 0.0, 1.0), 0.0, 1.0)
+    let oct_span = std.f32.log2(fc_hi / fc_lo)
+    let kt_oct = (br.cur_oct - std.f32.log2(49.0)) * br.key_track
+    let fc = clamp_f32(fc_lo * fast_exp2(oct_span * bloom + kt_oct), 90.0, 12000.0)
+    let res = 0.20 + (0.16 * gr + 0.10) * bloom
+    let drive = 1.12 + (0.35 + 1.55 * gr) * bloom
+    br.lad_l.set_params_smooth(fc, res, drive, 64u32)
+    br.lad_r.set_params_smooth(fc * 1.028, res, drive, 64u32)
+    br.lad_l.flush_denorm()
+    br.lad_r.flush_denorm()
+    br.ms_cut.flush_denorm()
+    br.post_side.flush_denorm()
+    br.breath_hp.flush_denorm()
+    br.breath_lp.flush_denorm()
+}
+
+/// Steps 1 stereo sample of `BraamHorn`, returning `(dry_l, dry_r, rev_send_l, rev_send_r)`.
+pub fn BraamHorn.step(mut br: BraamHorn) -> (f32, f32, f32, f32) {
+    if !br.active {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    if br.rem_frames > 0 {
+        br.rem_frames -= 1
+        if br.rem_frames == 0 {
+            br.gate = false
+        }
+    }
+    if br.gate {
+        br.amp_env = br.amp_env + br.att_c * (1.0 - br.amp_env)
+        if br.swell_pos < br.swell_frames {
+            br.swell_pos += 1
+        }
+        let u = clamp_f32(br.swell_pos.to_f32() / br.swell_frames.to_f32(), 0.0, 1.0)
+        // Smooth S-crescendo: audible dark brass bed immediately, accelerating into a towering crest.
+        br.swell_env = braam_swell_curve(u)
+    } else {
+        br.amp_env = denorm_guard(br.amp_env * (1.0 - br.rel_c))
+        if br.amp_env < 1.0e-5 {
+            br.amp_env = 0.0
+            br.active = false
+            return (0.0, 0.0, 0.0, 0.0)
+        }
+    }
+
+    br.cur_oct = br.cur_oct + br.glide_c * (br.target_oct - br.cur_oct)
+    br.lip_env = denorm_guard(br.lip_env * br.lip_decay)
+    // Slow 0.42 Hz players' breath drift (±2.2 cents) + 10 cent initial lip-pressure scoop.
+    br.breath_lfo = wrap01(br.breath_lfo + 0.42 / SR_F32)
+    let drift_oct = (fast_sin01(br.breath_lfo) * 2.2 - br.lip_env * 8.5) * (1.0 / 1200.0)
+    let hz = fast_exp2(br.cur_oct + drift_oct)
+    let dt = clamp_f32(hz / SR_F32, 0.0002, 0.18)
+
+    // 1. Rock-solid mono phase-locked sub-octave foundation (46..55 Hz) + warm 2nd harmonic.
+    let t_sub = br.sub_phase
+    br.sub_phase = wrap01(t_sub + dt)
+    let sub = fast_sin01(t_sub) * 0.86 + fast_sin01(wrap01(t_sub * 2.0 + 0.25)) * 0.15
+
+    // 2. Two 4-wide SIMD PolyBLEP brass banks stepped and wave-steepened at 2x rate, then decimated
+    // through the shared 8th-order HIIR HalfbandPoly filters so quadratic bore asymmetry (`s^2`)
+    // never folds upper harmonics back down as metallic aliasing.
+    let dt2 = dt * 0.5
+    let dts_a = std.simd.f32x4.min(std.simd.f32x4.splat(dt2) * br.ratios_a, std.simd.f32x4.splat(0.45))
+    let dts_b = std.simd.f32x4.min(std.simd.f32x4.splat(dt2) * br.ratios_b, std.simd.f32x4.splat(0.45))
+    let steep_k = 0.24 * br.swell_env + 0.10 * br.grit
+    let tm = br.tension_mix
+    let a0 = braam_steepen_bank(mut br.ph_a, dts_a, steep_k)
+    let b0 = braam_steepen_bank(mut br.ph_b, dts_b, steep_k)
+    let (h0_l, h0_r) = braam_seat_stereo(a0, b0, tm)
+    let a1 = braam_steepen_bank(mut br.ph_a, dts_a, steep_k)
+    let b1 = braam_steepen_bank(mut br.ph_b, dts_b, steep_k)
+    let (h1_l, h1_r) = braam_seat_stereo(a1, b1, tm)
+    let horn_l = br.steep_dn_l.downsample(h0_l, h1_l)
+    let horn_r = br.steep_dn_r.downsample(h0_r, h1_r)
+
+    // Subtle shaped breath / lip-buzz onset transient gated by `lip_env`.
+    if br.breath_amt > 1.0e-4 && br.lip_env > 1.0e-4 {
+        let nr = br.rng
+        let n0 = rng_bipolar(mut nr)
+        br.rng = nr
+        let buzz = br.breath_lp.step(SvfMode.LowPass, br.breath_hp.step(SvfMode.HighPass, n0))
+        let b_sig = buzz * br.lip_env * br.breath_amt * 0.42
+        horn_l = horn_l + b_sig
+        horn_r = horn_r + b_sig * 0.94
+    }
+
+    // 3. M/S cleanup: Mid HP 86 Hz, Side HP 175 Hz (24 dB/oct) keeps sub 100% un-cancelled!
+    let (mid, side) = br.ms_cut.step(horn_l, horn_r)
+
+    // 4. Stereo 4-pole nonlinear ZDF Ladder + swell-coupled 2x oversampled tube/tape grit
+    // (stays dark at 140 Hz swell entry and snarls fiercely as the horn choir crests!).
+    let fl = br.lad_l.step(mid + side)
+    let fr = br.lad_r.step(mid - side)
+    let sw_grit = (0.04 + 0.78 * br.grit) * (0.08 + 0.92 * br.swell_env)
+    let sw_warm = (0.18 + 0.62 * br.swell_env) * (0.60 + 0.40 * br.grit)
+    let (gl_s, gr_s0) = br.sat.step(fl, fr, sw_grit, sw_warm)
+    // Dynamic brass bell-flare high-shelf (~1.9 kHz 1-pole split) scaling with velocity and swell.
+    let flare_c: f32 = 0.220
+    br.flare_lp_l = denorm_guard(br.flare_lp_l + flare_c * (gl_s - br.flare_lp_l))
+    br.flare_lp_r = denorm_guard(br.flare_lp_r + flare_c * (gr_s0 - br.flare_lp_r))
+    let flare_g = br.bell_flare * clamp_f32(br.vel, 0.0, 1.3) * br.swell_env
+    let gl0 = gl_s + (gl_s - br.flare_lp_l) * flare_g
+    let gr0 = gr_s0 + (gr_s0 - br.flare_lp_r) * flare_g
+    // Strip any sub-145 Hz difference-tone intermodulation created in Side by dissonant minor-2nd saturation!
+    let pm = 0.5 * (gl0 + gr0)
+    let ps = br.post_side.step(0.5 * (gl0 - gr0))
+    let gl = pm + ps
+    let gr_s = pm - ps
+
+    // Dynamic swell rides both sub weight and snarling horn choir.
+    let dyn_g = br.amp_env * br.vel * (0.48 + 0.52 * br.swell_env)
+    let sub_out = sub * br.amp_env * br.vel * (0.58 + 0.28 * br.swell_env)
+    let out_l = gl * dyn_g * 0.72 + sub_out
+    let out_r = gr_s * dyn_g * 0.72 + sub_out
+
+    // 5. Lush dark FDN cavern send (2.4 kHz 1-pole pre-damping so brass tail hangs like a dark cathedral).
+    let rev_amt = clamp_f32(br.room_send * 0.78, 0.0, 0.85)
+    br.rev_lp_l = denorm_guard(br.rev_lp_l + 0.27 * (gl * dyn_g - br.rev_lp_l))
+    br.rev_lp_r = denorm_guard(br.rev_lp_r + 0.27 * (gr_s * dyn_g - br.rev_lp_r))
+    (out_l, out_r, br.rev_lp_l * rev_amt, br.rev_lp_r * rev_amt)
+}

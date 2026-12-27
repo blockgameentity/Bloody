@@ -1,0 +1,1076 @@
+/// Unit tests for `log.Ring`, `log.Filter`, `log.Filter.By`, `log.With`, `log.Stderr`, and chaining.
+namespace log;
+
+test "Ring captures all levels, field value kinds, and Clock.Test timestamps" {
+    let buf = Ring.Buffer.new(16)
+    defer buf.close()
+    provide { std.sys.Clock.Test, std.Log.Null, Ring(buf) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        std.Log.trace("t")
+        std.sys.Clock.Test.advance(std.time.nanos(5_000u64))
+        std.Log.debug("d", [.Int("i", -42)])
+        std.Log.info("i", [
+            .Str("s", "hello"),
+            .Uint("u", 99),
+            .Float("f", 2.5),
+            .Bool("b", true),
+        ])
+        std.Log.warn("w", [])
+        std.Log.error("e", [])
+    }
+    assert buf.len() == 5 && buf.cap() == 16 && buf.dropped() == 0
+    let snap = buf.snapshot()
+    assert snap.len() == 5 && buf.len() == 5
+    assert snap[0].level is .Trace && snap[0].ts_ns == 1_700_000_000_000_000_000
+    assert snap[1].level is .Debug && snap[1].ts_ns == 1_700_000_000_000_005_000
+    assert snap[2].level is .Info && snap[2].msg == "i" && snap[2].fields.len() == 4
+    assert snap[2].fields[0].key == "s" && snap[2].fields[0].value is .Str
+    assert snap[2].fields[1].value is .Uint && snap[2].fields[2].value is .Float && snap[2].fields[3].value is .Bool
+    assert snap[3].level is .Warn && snap[4].level is .Error
+}
+
+test "Ring evicts oldest entries on wraparound and tracks dropped count" {
+    let buf = Ring.Buffer.new(3)
+    defer buf.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
+        std.Log.info("m0", [])
+        std.Log.info("m1", [])
+        std.Log.info("m2", [])
+        std.Log.info("m3", [])
+        std.Log.info("m4", [])
+    }
+    assert buf.len() == 3 && buf.dropped() == 2
+    let drained = buf.drain()
+    assert drained.len() == 3 && buf.len() == 0 && buf.dropped() == 2
+    assert drained[0].msg == "m2" && drained[1].msg == "m3" && drained[2].msg == "m4"
+
+    let zero = Ring.Buffer.new(0)
+    defer zero.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(zero) } {
+        std.Log.info("a", [])
+        std.Log.info("b", [])
+    }
+    assert zero.len() == 0 && zero.dropped() == 2
+    zero.clear()
+    assert zero.dropped() == 2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_emit_no_alloc(buf: Ring.Buffer, target: str, msg: str, fields: [std.log.Field]) {
+    let _ = ring_emit(buf, 1i64, .Info, target, .None, msg, fields)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ring_end_no_alloc(
+    buf: Ring.Buffer,
+    meta: SpanTracker.Meta,
+    fields: [std.log.Field],
+) -> bool {
+    ring_end(buf, 2i64, 2u64, meta, .Ok, fields)
+}
+
+priv fn ring_begin_allocs(
+    buf: Ring.Buffer,
+    target: str,
+    msg: str,
+    fields: [std.log.Field],
+) -> (Option<SpanTracker.Meta>, u64) {
+    let before = std.perf.heap_allocs()
+    let meta = ring_begin(buf, 1i64, 1u64, .Info, target, .None, .None, msg, fields)
+    let after = std.perf.heap_allocs()
+    (meta, after - before)
+}
+
+test "Ring zero-capacity drops events and spans without building owned records" {
+    let zero = Ring.Buffer.new(0)
+    defer zero.close()
+    let target = "pkg.log.zero_capacity_target_exceeding_sso"
+    let msg = "zero-capacity event message exceeding inline storage"
+    let fields: [std.log.Field] = [.Str("key_exceeding_inline_storage", msg), .Uint("n", 7)]
+    ring_emit_no_alloc(zero, target, msg, fields)
+    assert zero.len() == 0 && zero.dropped() == 1
+
+    let empty_fields: [std.log.Field] = []
+    let zero_empty = Ring.Buffer.new(0)
+    defer zero_empty.close()
+    let (empty_meta, base_allocs) = ring_begin_allocs(zero_empty, target, msg, empty_fields)
+    assert empty_meta is .Some
+
+    let (meta_opt, zero_allocs) = ring_begin_allocs(zero, target, msg, fields)
+    let .Some(meta) = meta_opt else {
+        std.test.fail_msg("expected span meta from zero-capacity ring_begin")
+        return
+    }
+    assert zero_allocs == base_allocs
+    assert zero.len() == 0 && zero.dropped() == 2
+    assert !ring_end_no_alloc(zero, meta, fields)
+    assert zero.len() == 0 && zero.dropped() == 3
+
+    // Positive control: a non-zero ring allocates for `fields` inside `span_begin_record`.
+    let one_empty = Ring.Buffer.new(1)
+    defer one_empty.close()
+    let one_full = Ring.Buffer.new(1)
+    defer one_full.close()
+    let (one_empty_meta, one_empty_allocs) = ring_begin_allocs(one_empty, target, msg, empty_fields)
+    let (one_full_meta, one_full_allocs) = ring_begin_allocs(one_full, target, msg, fields)
+    assert one_empty_meta is .Some
+    assert one_full_meta is .Some
+    assert one_full_allocs > one_empty_allocs
+}
+
+priv fn failing_child() needs { std.Log } fails { NotFound } {
+    let child = std.Log.span("child", [.Uint("n", 1)])
+    defer child.end()
+    errdefer child.mark_error()
+    std.Log.info("inside", [])
+    fail NotFound {}
+}
+
+test "Ring tracks nested spans, monotonic IDs, duration, errdefer status, and out-of-order end" {
+    let buf = Ring.Buffer.new(32)
+    defer buf.close()
+    provide { std.sys.Clock.Test, std.Log.Null, Ring(buf) } {
+        let outer = std.Log.span("outer", [])
+        std.sys.Clock.Test.advance(std.time.nanos(100u64))
+        let failed: bool = try { failing_child()?; false } catch { NotFound { .. } => true }
+        assert failed
+        std.sys.Clock.Test.advance(std.time.nanos(250u64))
+        outer.end_with(.Ok, [.Bool("done", true)])
+
+        let s1 = std.Log.span("first", [])
+        let s2 = std.Log.span("second", [])
+        s1.end()
+        s2.end()
+    }
+    let recs = buf.drain()
+    assert recs.len() == 9
+    assert recs[0].kind is .SpanBegin && recs[0].msg == "outer" && recs[0].parent_id is .None
+    assert recs[1].kind is .SpanBegin && recs[1].msg == "child"
+    assert recs[2].kind is .Event && recs[2].msg == "inside"
+    assert recs[3].kind is .SpanEnd && recs[3].msg == "child" && recs[3].status is .Error
+    assert recs[4].kind is .SpanEnd && recs[4].msg == "outer" && recs[4].status is .Ok
+    assert recs[4].duration_ns == 350 && recs[4].fields.len() == 1
+    let .Some(octx) = recs[0].ctx else { assert false; return }
+    let .Some(cctx) = recs[1].ctx else { assert false; return }
+    let .Some(ectx) = recs[2].ctx else { assert false; return }
+    assert cctx.trace_id == octx.trace_id
+    assert recs[1].parent_id == .Some(octx.span_id)
+    assert ectx == cctx
+    assert recs[7].kind is .SpanEnd && recs[7].msg == "first"
+    assert recs[8].kind is .SpanEnd && recs[8].msg == "second"
+}
+
+test "Filter enforces min level and AND-gates enabled against downstream" {
+    provide { std.Log.Null, Filter(.Trace) } {
+        assert !std.Log.enabled(.Error, "")
+    }
+    let buf = Ring.Buffer.new(16)
+    defer buf.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), Filter(.Warn) } {
+        assert !std.Log.enabled(.Trace, "")
+        assert !std.Log.enabled(.Debug, "")
+        assert !std.Log.enabled(.Info, "")
+        assert std.Log.enabled(.Warn, "")
+        assert std.Log.enabled(.Error, "")
+        std.Log.debug("no", [])
+        std.Log.info("no", [])
+        let skipped = std.Log.span("skip", [])
+        assert !skipped.is_active()
+        skipped.end()
+        std.Log.warn("yes-w", [])
+        std.Log.error("yes-e", [])
+    }
+    let recs = buf.drain()
+    assert recs.len() == 2 && recs[0].msg == "yes-w" && recs[1].msg == "yes-e"
+}
+
+test "Filter.Spec parses directives with longest-prefix and separator-boundary matching" {
+    let spec = Filter.Spec.parse("info, http = warn , http.client=DEBUG, db.sql=error, bogus")
+    assert spec.matches(.Info, "app") && !spec.matches(.Debug, "app")
+    assert !spec.matches(.Info, "http") && spec.matches(.Warn, "http")
+    assert !spec.matches(.Info, "http.server") && spec.matches(.Warn, "http.server")
+    assert spec.matches(.Debug, "http.client") && spec.matches(.Debug, "http.client.pool")
+    assert !spec.matches(.Trace, "http.client")
+    assert spec.matches(.Info, "https")
+    assert !spec.matches(.Warn, "db.sql") && spec.matches(.Error, "db.sql")
+
+    let buf = Ring.Buffer.new(16)
+    defer buf.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), Filter.By(move spec) } {
+        std.Log.log(.Info, "http", "drop", [])
+        std.Log.log(.Debug, "http.client", "keep", [])
+        std.Log.log(.Info, "https", "keep-boundary", [])
+    }
+    let recs = buf.drain()
+    assert recs.len() == 2 && recs[0].msg == "keep" && recs[1].msg == "keep-boundary"
+}
+
+test "With prepends static fields and composes when nested" {
+    let buf = Ring.Buffer.new(16)
+    defer buf.close()
+    let outer_fields: Vec<OwnedField> = [OwnedField.str("svc", "api")]
+    let inner_fields: Vec<OwnedField> = [OwnedField.uint("req", 7)]
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), With(move outer_fields) } {
+        provide { With(move inner_fields) } {
+            std.Log.info("handled", [.Int("status", 200)])
+            let s = std.Log.span("work", [.Bool("hit", true)])
+            s.end()
+        }
+        let empty: Vec<OwnedField> = []
+        provide { With(move empty) } {
+            std.Log.info("plain", [.Str("k", "v")])
+        }
+    }
+    let recs = buf.drain()
+    assert recs.len() == 4
+    assert recs[0].fields.len() == 3
+    assert recs[0].fields[0].key == "svc" && recs[0].fields[1].key == "req" && recs[0].fields[2].key == "status"
+    assert recs[1].kind is .SpanBegin && recs[1].fields.len() == 3
+    assert recs[1].fields[0].key == "svc" && recs[1].fields[1].key == "req" && recs[1].fields[2].key == "hit"
+    assert recs[3].fields.len() == 2 && recs[3].fields[0].key == "svc" && recs[3].fields[1].key == "k"
+}
+
+test "chained sinks OR-gate enabled and share one minted span identity" {
+    let low = Ring.Buffer.with_min_level(16, .Warn)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(16, .Info)
+    defer high.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        assert !std.Log.enabled(.Debug, "")
+        assert std.Log.enabled(.Info, "")
+        assert std.Log.enabled(.Warn, "")
+        let s = std.Log.span_at(.Warn, "net", .None, "dial", [])
+        std.Log.info("only-high", [])
+        std.Log.warn("both", [])
+        s.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert lrecs.len() == 3 && hrecs.len() == 4
+    assert lrecs[0].ctx == hrecs[0].ctx && lrecs[0].ctx is .Some
+}
+
+test "Stderr renders Text, Pretty, Auto, Json and sanitizes control characters" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { std.Log.Null, Stderr(Stderr.Config { format: .Text, min_level: .Info }) } {
+            std.Log.log(.Info, "http", "started", [
+                .Str("host", "localhost"),
+                .Str("note", "two words"),
+                .Int("port", 8080),
+            ])
+            std.Log.warn("bad\nline\u{7f}", [])
+            let s = std.Log.span("req", [])
+            std.sys.Clock.Test.advance(std.time.nanos(42u64))
+            s.end_with(.Error, [])
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("1970-01-01T00:00:00Z INFO  http: started host=localhost note=\"two words\" port=8080\n")
+        assert text.contains("\\n") && text.contains("\\u007f")
+        assert text.contains("span.begin req")
+        assert text.contains("span.end req duration_ns=42 status=error")
+        let lines = std.text.lines(text)
+        assert lines.len() == 4
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { std.Log.Null, Stderr(Stderr.Config { format: .Auto, min_level: .Info }) } {
+            std.Log.error("colored", [])
+        }
+        let tty_out = std.sys.Stdio.Capture.stderr_text()?
+        assert tty_out.contains("\u{1b}[31m") && tty_out.contains("colored")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { std.Log.Null, Stderr(Stderr.Config { format: .Json, min_level: .Info }) } {
+            std.Log.info("js", [.Bool("ok", true)])
+        }
+        let jbytes = std.sys.Stdio.Capture.stderr_bytes()
+        let parsed = std.json.decode_value_bytes(jbytes, 16)?
+        assert parsed.get("msg")? is .Str
+    }
+}
+
+test "chained Warn-low Info-high keeps distinct span IDs and does not close outer Warn on inner Info end" {
+    let low = Ring.Buffer.with_min_level(32, .Warn)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(32, .Info)
+    defer high.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let w = std.Log.span_at(.Warn, "net", .None, "warn-outer", [])
+        let i = std.Log.span_at(.Info, "net", .None, "info-inner", [])
+        let .Some(wctx) = w.context() else { assert false; i.end(); w.end(); return }
+        let .Some(ictx) = i.context() else { assert false; i.end(); w.end(); return }
+        assert wctx.span_id != ictx.span_id
+        assert wctx.trace_id == ictx.trace_id
+        i.end()
+        // `w` must still be active in `low` after `i` ends.
+        std.Log.warn("still-in-warn", [])
+        w.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert lrecs.len() == 3
+    assert lrecs[0].kind is .SpanBegin && lrecs[0].msg == "warn-outer"
+    assert lrecs[1].kind is .Event && lrecs[1].msg == "still-in-warn" && lrecs[1].ctx == lrecs[0].ctx
+    assert lrecs[2].kind is .SpanEnd && lrecs[2].msg == "warn-outer" && lrecs[2].ctx == lrecs[0].ctx
+
+    assert hrecs.len() == 5
+    assert hrecs[0].kind is .SpanBegin && hrecs[0].msg == "warn-outer"
+    assert hrecs[1].kind is .SpanBegin && hrecs[1].msg == "info-inner"
+    let .Some(wctx2) = hrecs[0].ctx else { assert false; return }
+    assert hrecs[1].parent_id == .Some(wctx2.span_id)
+    assert hrecs[1].ctx != hrecs[0].ctx
+    assert hrecs[2].kind is .SpanEnd && hrecs[2].msg == "info-inner"
+    assert hrecs[3].kind is .Event && hrecs[3].msg == "still-in-warn" && hrecs[3].ctx == hrecs[0].ctx
+    assert hrecs[4].kind is .SpanEnd && hrecs[4].msg == "warn-outer"
+}
+
+test "chained Warn-low Info-high propagates implicit Info parent into Warn and keeps explicit parent disjoint" {
+    let low = Ring.Buffer.with_min_level(32, .Warn)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(32, .Info)
+    defer high.close()
+    let ext = std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(9, 99).get()?,
+        span_id: std.log.SpanId.from_u64(777).get()?,
+        flags: 1,
+    }
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let i = std.Log.span_at(.Info, "app", .None, "info-parent", [])
+        let w = std.Log.span_at(.Warn, "app", .None, "warn-child", [])
+        w.end()
+        let w_ext = std.Log.span_at(.Warn, "app", .Some(ext), "warn-ext", [])
+        i.end()
+        w_ext.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert lrecs.len() == 4
+    assert hrecs.len() == 6
+    let .Some(ictx) = hrecs[0].ctx else { assert false; return }
+    let .Some(wctx) = hrecs[1].ctx else { assert false; return }
+    let .Some(wectx) = hrecs[3].ctx else { assert false; return }
+    assert ictx.trace_id == wctx.trace_id
+    assert ictx.span_id != wctx.span_id
+    assert hrecs[1].parent_id == .Some(ictx.span_id)
+    assert lrecs[0].ctx == .Some(wctx) && lrecs[0].parent_id == .Some(ictx.span_id)
+    assert lrecs[1].kind is .SpanEnd && lrecs[1].msg == "warn-child"
+    assert wectx.span_id != ictx.span_id && wectx.span_id != wctx.span_id
+    assert hrecs[3].parent_id == .Some(ext.span_id)
+    assert lrecs[2].kind is .SpanBegin && lrecs[2].msg == "warn-ext"
+    assert lrecs[3].kind is .SpanEnd && lrecs[3].msg == "warn-ext"
+    assert hrecs[4].kind is .SpanEnd && hrecs[4].msg == "info-parent"
+    assert hrecs[5].kind is .SpanEnd && hrecs[5].msg == "warn-ext"
+}
+
+test "chained Info-low Warn-high forwards untracked Info end and distinct separate-sink roots" {
+    let low = Ring.Buffer.with_min_level(32, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(32, .Warn)
+    defer high.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let i = std.Log.span_at(.Info, "app", .None, "info-only-low", [])
+        let w = std.Log.span_at(.Warn, "app", .None, "warn-both", [])
+        // End `i` while `high` does not track it; `high` must still forward `end_span` to `low`.
+        i.end()
+        w.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert hrecs.len() == 2
+    assert hrecs[0].kind is .SpanBegin && hrecs[0].msg == "warn-both"
+    assert hrecs[1].kind is .SpanEnd && hrecs[1].msg == "warn-both"
+    assert lrecs.len() == 4
+    let .Some(ictx) = lrecs[0].ctx else { assert false; return }
+    let .Some(wctx) = lrecs[1].ctx else { assert false; return }
+    assert ictx.trace_id == wctx.trace_id && ictx.span_id != wctx.span_id
+    assert lrecs[1].parent_id == .Some(ictx.span_id)
+    assert lrecs[2].kind is .SpanEnd && lrecs[2].msg == "info-only-low"
+    assert lrecs[3].kind is .SpanEnd && lrecs[3].msg == "warn-both"
+
+    // Cross-provider `Span.end` must not close an unrelated active span in another `Ring`.
+    let a = Ring.Buffer.new(8)
+    defer a.close()
+    let b = Ring.Buffer.new(8)
+    defer b.close()
+    provide { std.sys.Clock.Fixed } {
+        provide { std.Log.Null, Ring(a) } {
+            let sa = std.Log.span("in-a", [])
+            provide { std.Log.Null, Ring(b) } {
+                let sb = std.Log.span("in-b", [])
+                sa.end()
+                assert b.len() == 1
+                sb.end()
+            }
+        }
+    }
+    let brecs = b.drain()
+    assert brecs.len() == 2 && brecs[0].kind is .SpanBegin && brecs[1].kind is .SpanEnd
+}
+
+priv fn close_all_spans(move spans: Vec<std.log.Span>) needs { std.Log } {
+    loop {
+        match Vec.into_empty<std.log.Span>(move spans) {
+            .Ok { .. } => return,
+            .Err(rem) => {
+                let next = move rem
+                match (try { Option<std.log.Span>.Some(next.pop()?) } catch { NotFound { .. } => .None }) {
+                    .Some(s) => s.end(),
+                    .None => {},
+                }
+                spans = move next
+            },
+        }
+    }
+}
+
+test "active span tracker enforces 1024 cap without unmatched SpanBegin and recovers on end" {
+    let low = Ring.Buffer.with_min_level(64, .Warn)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(4096, .Info)
+    defer high.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let spans: Vec<std.log.Span> = Vec.with_capacity(1024)
+        for _i in 0u64..1024u64 {
+            let s = std.Log.span("slot", [])
+            assert s.is_active()
+            spans.push(move s)
+        }
+        assert high.len() == 1024 && low.len() == 0
+        // 1,025th span returns inactive and does not emit an unmatched SpanBegin in either sink.
+        let overflow = std.Log.span_at(.Warn, "app", .None, "overflow", [])
+        assert !overflow.is_active() && overflow.context() is .None
+        overflow.end()
+        assert high.len() == 1024 && low.len() == 0
+
+        match (try { Option<std.log.Span>.Some(spans.pop()?) } catch { NotFound { .. } => .None }) {
+            .Some(freed) => freed.end(),
+            .None => { assert false },
+        }
+        let next = std.Log.span("recovered", [])
+        assert next.is_active()
+        next.end()
+
+        close_all_spans(move spans)
+    }
+    let recs = high.drain()
+    let begins: u64 = 0
+    let ends: u64 = 0
+    for i in 0..recs.len() {
+        if recs[i].kind is .SpanBegin { begins += 1 }
+        if recs[i].kind is .SpanEnd { ends += 1 }
+    }
+    assert begins == 1025 && ends == 1025
+    assert low.len() == 0
+}
+
+test "Warn-Info-Warn chain preserves explicit external traceparent across filtered Info span" {
+    let low = Ring.Buffer.with_min_level(32, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(32, .Warn)
+    defer high.close()
+    let ext = std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(0xaaaa, 0xbbbb).get()?,
+        span_id: std.log.SpanId.from_u64(0xcccc).get()?,
+        flags: 1u8,
+    }
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let a = std.Log.span_at(.Warn, "app", .None, "A", [])
+        let b = std.Log.span_at(.Info, "app", .Some(ext), "B", [])
+        std.Log.warn("inside-b", [])
+        let c = std.Log.span_at(.Warn, "app", .None, "C", [])
+        c.end()
+        b.end()
+        let d = std.Log.span_at(.Warn, "app", .None, "D", [])
+        d.end()
+        a.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert lrecs.len() == 9 && hrecs.len() == 7
+    let .Some(actx) = lrecs[0].ctx else { assert false; return }
+    let .Some(bctx) = lrecs[1].ctx else { assert false; return }
+    let .Some(cctx) = lrecs[3].ctx else { assert false; return }
+    let .Some(dctx) = lrecs[6].ctx else { assert false; return }
+    assert bctx.trace_id == ext.trace_id && lrecs[1].parent_id == .Some(ext.span_id)
+    assert cctx.trace_id == ext.trace_id && lrecs[3].parent_id == .Some(bctx.span_id)
+    assert dctx.trace_id == actx.trace_id && lrecs[6].parent_id == .Some(actx.span_id)
+    assert lrecs[2].kind is .Event && lrecs[2].ctx == .Some(bctx)
+
+    // `high` emits no Begin/End for `B`, tags `inside-b` and `C` under `B`, and `D` under `A`.
+    for i in 0..hrecs.len() { assert hrecs[i].msg != "B" }
+    assert hrecs[0].kind is .SpanBegin && hrecs[0].msg == "A" && hrecs[0].ctx == .Some(actx)
+    assert hrecs[1].kind is .Event && hrecs[1].msg == "inside-b" && hrecs[1].ctx == .Some(bctx)
+    assert hrecs[2].kind is .SpanBegin && hrecs[2].msg == "C" && hrecs[2].ctx == .Some(cctx)
+    assert hrecs[2].parent_id == .Some(bctx.span_id)
+    assert hrecs[3].kind is .SpanEnd && hrecs[3].msg == "C"
+    assert hrecs[4].kind is .SpanBegin && hrecs[4].msg == "D" && hrecs[4].ctx == .Some(dctx)
+    assert hrecs[4].parent_id == .Some(actx.span_id)
+    assert hrecs[5].kind is .SpanEnd && hrecs[5].msg == "D"
+    assert hrecs[6].kind is .SpanEnd && hrecs[6].msg == "A"
+}
+
+test "Warn-Info-Warn chain keeps implicit Info span as parent of nested implicit Warn span" {
+    let low = Ring.Buffer.with_min_level(32, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(32, .Warn)
+    defer high.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(low), Ring(high) } {
+        let a = std.Log.span_at(.Warn, "app", .None, "A", [])
+        let b = std.Log.span_at(.Info, "app", .None, "B", [])
+        let c = std.Log.span_at(.Warn, "app", .None, "C", [])
+        c.end()
+        b.end()
+        a.end()
+    }
+    let lrecs = low.drain()
+    let hrecs = high.drain()
+    assert lrecs.len() == 6 && hrecs.len() == 4
+    let .Some(actx) = lrecs[0].ctx else { assert false; return }
+    let .Some(bctx) = lrecs[1].ctx else { assert false; return }
+    let .Some(cctx) = lrecs[2].ctx else { assert false; return }
+    assert lrecs[1].parent_id == .Some(actx.span_id)
+    assert lrecs[2].parent_id == .Some(bctx.span_id)
+    assert hrecs[1].kind is .SpanBegin && hrecs[1].msg == "C" && hrecs[1].ctx == .Some(cctx)
+    assert hrecs[1].parent_id == .Some(bctx.span_id)
+    assert hrecs[1].parent_id != .Some(actx.span_id)
+}
+
+test "Info-outer Warn-inner stack forwards resolved Info span context to inner Warn events" {
+    let high = Ring.Buffer.with_min_level(32, .Warn)
+    defer high.close()
+    let low = Ring.Buffer.with_min_level(32, .Info)
+    defer low.close()
+    let ext = std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(0x1234, 0x5678).get()?,
+        span_id: std.log.SpanId.from_u64(0x9abc).get()?,
+        flags: 1u8,
+    }
+
+    // Case 1: Warn A -> Info B (explicit external parent) -> warn("inside-b").
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(high), Ring(low) } {
+        let a = std.Log.span_at(.Warn, "app", .None, "A", [])
+        let b = std.Log.span_at(.Info, "app", .Some(ext), "B", [])
+        std.Log.warn("inside-b", [])
+        b.end()
+        a.end()
+    }
+    let l1 = low.drain()
+    let h1 = high.drain()
+    assert l1.len() == 5 && h1.len() == 3
+    let .Some(actx) = l1[0].ctx else { assert false; return }
+    let .Some(bctx) = l1[1].ctx else { assert false; return }
+    assert bctx.trace_id == ext.trace_id && l1[1].parent_id == .Some(ext.span_id)
+    assert l1[2].kind is .Event && l1[2].msg == "inside-b" && l1[2].ctx == .Some(bctx)
+    assert h1[0].kind is .SpanBegin && h1[0].msg == "A" && h1[0].ctx == .Some(actx)
+    assert h1[1].kind is .Event && h1[1].msg == "inside-b" && h1[1].ctx == .Some(bctx)
+    assert h1[1].ctx != .Some(actx)
+    assert h1[2].kind is .SpanEnd && h1[2].msg == "A" && h1[2].ctx == .Some(actx)
+
+    // Case 2: No A -> Info B -> warn("inside-b").
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(high), Ring(low) } {
+        let b = std.Log.span_at(.Info, "app", .None, "B", [])
+        std.Log.warn("inside-b", [])
+        b.end()
+    }
+    let l2 = low.drain()
+    let h2 = high.drain()
+    assert l2.len() == 3 && h2.len() == 1
+    let .Some(b2ctx) = l2[0].ctx else { assert false; return }
+    assert l2[1].kind is .Event && l2[1].msg == "inside-b" && l2[1].ctx == .Some(b2ctx)
+    assert h2[0].kind is .Event && h2[0].msg == "inside-b" && h2[0].ctx == .Some(b2ctx)
+}
+
+test "locally disabled outer sink still forwards active span context downstream" {
+    let inner = Ring.Buffer.with_min_level(16, .Info)
+    defer inner.close()
+    let outer = Ring.Buffer.with_min_level(16, .Warn)
+    defer outer.close()
+    let spec = Filter.Spec.parse("info,span=error")
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(inner), Filter.By(move spec), Ring(outer) } {
+        let a = std.Log.span_at(.Warn, "span", .None, "A", [])
+        std.Log.log(.Info, "app", "below-outer", [])
+        a.end()
+    }
+    let orecs = outer.drain()
+    let irecs = inner.drain()
+    assert orecs.len() == 2 && irecs.len() == 1
+    let .Some(actx) = orecs[0].ctx else { assert false; return }
+    assert irecs[0].kind is .Event && irecs[0].msg == "below-outer" && irecs[0].ctx == .Some(actx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_level_zero_alloc(raw: str) -> Option<std.log.Level> { parse_level(raw) }
+
+test "parse_level zero-alloc length-dispatched matching and single-bitmask format scans" {
+    assert parse_level("trace") == .Some(.Trace)
+    assert parse_level("TRACE") == .Some(.Trace)
+    assert parse_level("DeBuG") == .Some(.Debug)
+    assert parse_level("info") == .Some(.Info)
+    assert parse_level_zero_alloc("INFO") == .Some(.Info)
+    assert parse_level("warn") == .Some(.Warn)
+    assert parse_level_zero_alloc("WaRnInG") == .Some(.Warn)
+    assert parse_level_zero_alloc("ERROR") == .Some(.Error)
+    for bad in ["", "inf", "infos", "warnin", "warnings", "fatal", "infé", "in[o"] {
+        assert parse_level(bad) is .None
+    }
+    // 32-byte SIMD scan classes for skip_json_plain and needs_quoting_bytes.
+    let s_clean: str = "01234567890123456789012345678901234"
+    let sb_c: [u8] = s_clean
+    assert skip_json_plain(sb_c, 0u64, sb_c.len) == sb_c.len
+    assert !needs_quoting_bytes(sb_c)
+    let sb_sp_pos: [u8] = "0123456789012345678901234567890 "
+    assert needs_quoting_bytes(sb_sp_pos)
+    let sb_eq: [u8] = "0123456789012345678901234567890="
+    assert needs_quoting_bytes(sb_eq)
+    let sb_qt: [u8] = "0123456789012345678901234567890\""
+    assert needs_quoting_bytes(sb_qt)
+    let sb_bs: [u8] = "0123456789012345678901234567890\\"
+    assert needs_quoting_bytes(sb_bs)
+    let sb_del: [u8] = "0123456789012345678901234567890\x7f"
+    assert needs_quoting_bytes(sb_del)
+    let sb_q: [u8] = "0123456789012345678901234567890\"x"
+    assert skip_json_plain(sb_q, 0u64, sb_q.len) == 31u64
+    let sb_d: [u8] = "0123456789012345678901234567890\x7fx"
+    assert skip_json_plain(sb_d, 0u64, sb_d.len) == 31u64
+    let sb_sp: [u8] = "0123456789012345678901234567890 x"
+    assert skip_json_plain(sb_sp, 0u64, sb_sp.len) == sb_sp.len
+    let so: std.bytes.Bytes = std.bytes.Bytes.new(); push_safe_text(mut so, "0123456789012345678901234567890\x7f"); let so_s: str = so.to_str() ?? ""; assert !so_s.contains("\x7f") && so_s.starts_with("\"0123456789012345678901234567890") && so_s.ends_with("\"")
+    let sb_tail_eq: [u8] = "012345678901234567890123456789012x="
+    assert needs_quoting_bytes(sb_tail_eq)
+}
+
+test "Ring.Buffer clamps unbounded capacity without eager allocation" {
+    let huge = Ring.Buffer.new(std.u64.MAX)
+    defer huge.close()
+    assert huge.cap() == MAX_RING_CAPACITY && huge.len() == 0
+
+    let over = Ring.Buffer.with_min_level(MAX_RING_CAPACITY + 1u64, .Warn)
+    defer over.close()
+    assert over.cap() == MAX_RING_CAPACITY && over.len() == 0
+
+    let small = Ring.Buffer.new(100u64)
+    defer small.close()
+    assert small.cap() == 100u64
+
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(huge) } {
+        std.Log.info("one", [])
+        std.Log.info("two", [])
+    }
+    assert huge.len() == 2u64 && huge.dropped() == 0u64
+}
+
+test "SpanTracker.IdGen.resolve keeps existing parent and inherits only matching-trace parent" {
+    let same_trace = std.log.TraceId.from_u64s(0, 5).get()?
+    let other_trace = std.log.TraceId.from_u64s(0, 9).get()?
+    let existing = std.log.SpanId.from_u64(4).get()?
+    let inner_ctx = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: std.log.SpanId.from_u64(6).get()?,
+        flags: 1,
+    }
+    let eff_same = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: std.log.SpanId.from_u64(2).get()?,
+        flags: 1,
+    }
+    let eff_other = std.log.SpanContext {
+        trace_id: other_trace,
+        span_id: std.log.SpanId.from_u64(8).get()?,
+        flags: 1,
+    }
+    let kept_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(existing), start_ns: 2 }
+    let (kept, kept_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(kept_in), 2)
+    assert kept_ds
+    assert kept.parent_id == .Some(existing)
+
+    let bare_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .None, start_ns: 2 }
+    let (same, same_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_same), .Some(bare_in), 2)
+    assert same_ds
+    assert same.parent_id == .Some(eff_same.span_id)
+
+    let (diff, diff_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_other), .Some(bare_in), 2)
+    assert diff_ds
+    assert diff.parent_id is .None
+    assert !diff.parent_is_remote
+
+    let eff_remote = std.log.SpanContext {
+        trace_id: same_trace,
+        span_id: eff_same.span_id,
+        flags: 1,
+        is_remote: true,
+    }
+    let (minted_r, minted_ds) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .None, 3)
+    assert !minted_ds && minted_r.parent_is_remote && !minted_r.ctx.is_remote
+    let matched_in = SpanTracker.Meta { ctx: inner_ctx, parent_id: .Some(eff_remote.span_id), start_ns: 3 }
+    let (matched_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(matched_in), 3)
+    assert matched_r.parent_is_remote
+    let (inherited_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(bare_in), 3)
+    assert inherited_r.parent_is_remote
+    let (overridden_r, _) = SpanTracker.IdGen.resolve(SpanTracker.IdGen.monotonic(), .Some(eff_remote), .Some(kept_in), 3)
+    assert !overridden_r.parent_is_remote
+    assert std.mem.size_of<SpanTracker.Meta>() <= 64u64
+}
+
+priv struct AppState {
+    priv logs: Ring.Buffer,
+}
+
+test "Ring.Buffer embeds in non-linear app struct with cap, len, dropped, clear, and close" {
+    let app = AppState { logs: Ring.Buffer.new(2u64) }
+    assert app.logs.cap() == 2u64
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(app.logs) } {
+        std.Log.info("one", [])
+        std.Log.info("two", [])
+        std.Log.info("three", [])
+    }
+    assert app.logs.len() == 2u64 && app.logs.dropped() == 1u64
+    app.logs.clear()
+    assert app.logs.len() == 0u64 && app.logs.dropped() == 1u64
+    let AppState { logs } = move app
+    logs.close()
+}
+
+test "forked spans isolate per thread in Ring" {
+    let buf = Ring.Buffer.new(64u64)
+    defer buf.close()
+    let width: u64 = 0u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
+        width = std.tasks.Tasks.width()
+        if width >= 2u64 {
+            let bar1 = std.sync.Barrier.new(2u64)
+            let bar2 = std.sync.Barrier.new(2u64)
+            scope {
+                let t_a = fork {
+                    let outer = std.Log.span("A", [])
+                    let _ = bar1.wait()
+                    std.Log.info("a-ev", [])
+                    let child = std.Log.span("a-child", [])
+                    child.end()
+                    let _ = bar2.wait()
+                    outer.end()
+                };
+                let t_b = fork {
+                    let outer = std.Log.span("B", [])
+                    let _ = bar1.wait()
+                    std.Log.info("b-ev", [])
+                    let child = std.Log.span("b-child", [])
+                    child.end()
+                    let _ = bar2.wait()
+                    outer.end()
+                };
+                let _ = std.tasks.Task.join(move t_a)
+                let _ = std.tasks.Task.join(move t_b)
+            }
+        }
+    }
+    if width < 2u64 {
+        assert width == 1u64
+        return
+    }
+    let recs = buf.drain()
+    let a_ctx: Option<std.log.SpanContext> = .None
+    let b_ctx: Option<std.log.SpanContext> = .None
+    let a_ev: Option<std.log.SpanContext> = .None
+    let b_ev: Option<std.log.SpanContext> = .None
+    let a_child_parent: Option<std.log.SpanId> = .None
+    let b_child_parent: Option<std.log.SpanId> = .None
+    for i in 0..recs.len() {
+        if recs[i].kind is .SpanBegin && recs[i].msg == "A" { a_ctx = recs[i].ctx }
+        else if recs[i].kind is .SpanBegin && recs[i].msg == "B" { b_ctx = recs[i].ctx }
+        else if recs[i].kind is .Event && recs[i].msg == "a-ev" { a_ev = recs[i].ctx }
+        else if recs[i].kind is .Event && recs[i].msg == "b-ev" { b_ev = recs[i].ctx }
+        else if recs[i].kind is .SpanBegin && recs[i].msg == "a-child" { a_child_parent = recs[i].parent_id }
+        else if recs[i].kind is .SpanBegin && recs[i].msg == "b-child" { b_child_parent = recs[i].parent_id }
+    }
+    let .Some(actx) = a_ctx else { assert false; return }
+    let .Some(bctx) = b_ctx else { assert false; return }
+    assert a_ev == .Some(actx)
+    assert b_ev == .Some(bctx)
+    assert a_child_parent == .Some(actx.span_id)
+    assert b_child_parent == .Some(bctx.span_id)
+    assert actx.trace_id != bctx.trace_id
+}
+
+test "Filter.Spec.from_env reads directives and with_rule builds fluently" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("BLOOD_LOG")
+        let unset = Filter.Spec.from_env()
+        assert unset.matches(.Info, "app") && !unset.matches(.Debug, "app")
+        std.sys.Env.Test.set("BLOOD_LOG", "warn,http=debug")
+        let set = Filter.Spec.from_env()
+        assert set.matches(.Warn, "app") && !set.matches(.Info, "app")
+        assert set.matches(.Debug, "http") && !set.matches(.Trace, "http")
+        std.sys.Env.Test.set("BLOOD_LOG", "")
+        let empty = Filter.Spec.from_env()
+        assert empty.matches(.Info, "app") && !empty.matches(.Debug, "app")
+        std.sys.Env.Test.set("CUSTOM_LOG", "error")
+        let custom = Filter.Spec.from_env("CUSTOM_LOG")
+        assert custom.matches(.Error, "app") && !custom.matches(.Warn, "app")
+        std.sys.Env.Test.unset("CUSTOM_LOG")
+        std.sys.Env.Test.unset("BLOOD_LOG")
+    }
+    let fluent = Filter.Spec.level(.Info).with_rule("http", .Warn).with_rule("http.client", .Debug)
+    assert !fluent.matches(.Info, "http")
+    assert fluent.matches(.Warn, "http.server")
+    assert fluent.matches(.Debug, "http.client")
+    assert fluent.matches(.Info, "http.client") && !fluent.matches(.Trace, "http.client")
+    assert fluent.matches(.Info, "app")
+}
+
+priv shareable service CountingStdioCtrl {
+    fn writes() -> u64;
+}
+
+priv layer CountingStdio: std.sys.Stdio, CountingStdioCtrl needs { std.sys.Stdio } {
+    let write_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = write_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) {
+        std.sys.Stdio.eprintln(s)
+    }
+    fn is_tty(fd: i32) -> bool {
+        std.sys.Stdio.is_tty(fd)
+    }
+    fn writes() -> u64 { write_calls.load(std.sync.Ordering.Relaxed) }
+}
+
+priv layer FailingErrStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPIPE, "<stderr>") }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "Stderr routes 100% through Stdio and counts dropped failed writes" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        provide { CountingStdio } {
+            provide { std.Log.Null, Stderr(Stderr.Config { format: .Text, min_level: .Info }) } {
+                std.Log.info("one", [])
+                std.Log.warn("two", [])
+                let s = std.Log.span("sp", [])
+                s.end()
+                assert Stderr.dropped() == 0u64
+            }
+            assert CountingStdioCtrl.writes() == 4u64
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
+        }
+        let lines = std.text.lines(std.sys.Stdio.Capture.stderr_text()?)
+        assert lines.len() == 4u64
+    }
+    provide { std.sys.Clock.Fixed, FailingErrStdio } {
+        provide { std.Log.Null, Stderr(Stderr.Config { format: .Text, min_level: .Info }) } {
+            assert Stderr.dropped() == 0u64
+            std.Log.info("d1", [])
+            std.Log.warn("d2", [])
+            let s = std.Log.span("dsp", [])
+            s.end()
+            assert Stderr.dropped() == 4u64
+        }
+    }
+}
+
+priv shareable service BrokenStderrPipeCtrl {
+    fn no_sigpipe_writes() -> u64;
+    fn unprotected_writes() -> u64;
+}
+
+/// Models `SystemStdio` on a stderr pipe whose reader closes after `close_after` writes while
+/// `SIGPIPE` remains at Blood's startup default (`SIG_DFL`): unprotected `write_err_bytes` would
+/// terminate the process with `SIGPIPE` (recorded in `unprotected_writes`), whereas
+/// `write_err_bytes_no_sigpipe` suppresses `SIGPIPE` and fails with `BrokenPipe` (`EPIPE`).
+priv layer BrokenStderrPipeStdio(close_after: u64): std.sys.Stdio, BrokenStderrPipeCtrl needs { std.sys.Stdio } {
+    let protected_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let raw_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        let _ = raw_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        fail std.sys.io_of(std.os.EPIPE, "<stderr>")
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        let idx: u64 = protected_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx < close_after {
+            std.sys.Stdio.write_err_bytes(bytes)?
+        } else {
+            fail std.sys.io_of(std.os.EPIPE, "<stderr>")
+        }
+    }
+    fn eprintln(s: str) {
+        std.sys.Stdio.eprintln(s)
+    }
+    fn is_tty(fd: i32) -> bool {
+        std.sys.Stdio.is_tty(fd)
+    }
+    fn no_sigpipe_writes() -> u64 { protected_calls.load(std.sync.Ordering.Relaxed) }
+    fn unprotected_writes() -> u64 { raw_calls.load(std.sync.Ordering.Relaxed) }
+}
+
+test "Stderr writes via write_err_bytes_no_sigpipe and survives broken stderr pipes" {
+    // 1. Reader already closed before the first log write across all formats and record kinds.
+    let formats: [Stderr.Format; 4] = [.Text, .Pretty, .Json, .Auto]
+    for fi in 0u64..4u64 {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+            provide { BrokenStderrPipeStdio(0u64) } {
+                provide { std.Log.Null, Stderr(Stderr.Config { format: formats[fi], min_level: .Info }) } {
+                    assert Stderr.dropped() == 0u64
+                    std.Log.info("boot", [.Uint("step", 1u64)])
+                    let sp = std.Log.span("work", [])
+                    std.Log.warn("inside", [])
+                    sp.end()
+                    assert Stderr.dropped() == 4u64
+                }
+                assert BrokenStderrPipeCtrl.unprotected_writes() == 0u64
+                assert BrokenStderrPipeCtrl.no_sigpipe_writes() == 4u64
+            }
+            assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+        }
+    }
+
+    // 2. Reader closes mid-stream after 2 lines while an inner sink (`Ring`) stays chained beneath `Stderr`.
+    let ring_buf = Ring.Buffer.new(16u64)
+    defer ring_buf.close()
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        provide { BrokenStderrPipeStdio(2u64) } {
+            provide { std.Log.Null, Ring(ring_buf), Stderr(Stderr.Config { format: .Text, min_level: .Info }) } {
+                std.Log.info("before-close", [])
+                let sp = std.Log.span("req", [])
+                // Pipe breaks here: subsequent event and span.end fail with EPIPE and are counted as dropped.
+                std.Log.warn("after-close-1", [])
+                sp.end_with(.Error, [])
+                std.Log.error("after-close-2", [])
+                assert Stderr.dropped() == 3u64
+            }
+            assert BrokenStderrPipeCtrl.unprotected_writes() == 0u64
+            assert BrokenStderrPipeCtrl.no_sigpipe_writes() == 5u64
+        }
+        let delivered = std.text.lines(std.sys.Stdio.Capture.stderr_text()?)
+        assert delivered.len() == 2u64
+        assert delivered[0].contains("before-close")
+        assert delivered[1].contains("span.begin req")
+    }
+    let recs = ring_buf.drain()
+    assert recs.len() == 5u64
+    assert recs[0].kind is .Event && recs[0].msg == "before-close"
+    assert recs[1].kind is .SpanBegin && recs[1].msg == "req"
+    let .Some(rctx) = recs[1].ctx else { assert false; return }
+    assert recs[2].kind is .Event && recs[2].msg == "after-close-1" && recs[2].ctx == .Some(rctx)
+    assert recs[3].kind is .SpanEnd && recs[3].msg == "req" && recs[3].ctx == .Some(rctx)
+    assert recs[4].kind is .Event && recs[4].msg == "after-close-2" && recs[4].ctx is .None
+}
+
+@timeout(ms: 2000)
+test "log span does not bleed into a sibling task helped inline on PoolTasks" {
+    let buf = Ring.Buffer.new(256u64)
+    defer buf.close()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        for _ in 0u64..32u64 {
+            // Idle carriers park first, so the join below reaches the queued sibling before they do.
+            let _ = try std.tasks.sleep(std.time.millis(1))
+            scope {
+                // Forked before "outer" opens, so "outer" is never its parent.
+                let sibling = fork {
+                    let s = std.Log.span("sibling", [])
+                    s.end()
+                };
+                let outer = std.Log.span("outer", [])
+                let _ = std.tasks.Task.join(move sibling)
+                outer.end()
+            }
+        }
+    }
+    let recs = buf.drain()
+    let siblings: u64 = 0u64
+    let bled: u64 = 0u64
+    for i in 0..recs.len() {
+        if recs[i].kind is .SpanBegin && recs[i].msg == "sibling" {
+            siblings += 1
+            if recs[i].parent_id is .Some(_) { bled += 1 }
+        }
+    }
+    assert siblings == 32u64 && bled == 0u64
+}
+
+@timeout(ms: 2000)
+test "span opened in a deterministic inline fork is a root while same-job spans still nest" {
+    let buf = Ring.Buffer.new(16u64)
+    defer buf.close()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
+        let outer = std.Log.span("outer", [])
+        scope {
+            let t = fork {
+                let s = std.Log.span("child", [])
+                s.end()
+            };
+            let _ = std.tasks.Task.join(move t)
+        }
+        let inner = std.Log.span("inner", [])
+        inner.end()
+        outer.end()
+    }
+    let recs = buf.drain()
+    assert recs.len() == 6
+    assert recs[0].kind is .SpanBegin && recs[0].msg == "outer" && recs[0].parent_id is .None
+    assert recs[1].kind is .SpanBegin && recs[1].msg == "child" && recs[1].parent_id is .None
+    assert recs[2].kind is .SpanEnd && recs[2].msg == "child"
+    let .Some(octx) = recs[0].ctx else { assert false; return }
+    assert recs[3].kind is .SpanBegin && recs[3].msg == "inner" && recs[3].parent_id == .Some(octx.span_id)
+    assert recs[5].kind is .SpanEnd && recs[5].msg == "outer"
+}
+
+/// Forks a job that opens and ends span "c2", and joins it. A helper, since the ownership checker
+/// refuses a `fork` written directly inside another `fork` body.
+priv fn fork_and_join_c2_span() needs { std.tasks.Tasks, std.Log } {
+    scope {
+        let t = fork {
+            let c2 = std.Log.span("c2", [])
+            c2.end()
+        };
+        let _ = std.tasks.Task.join(move t)
+    }
+}
+
+@timeout(ms: 2000)
+test "nested deterministic forks each restore the forking job's active span" {
+    let buf = Ring.Buffer.new(16u64)
+    defer buf.close()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.Log.Null, Ring(buf) } {
+        let outer = std.Log.span("outer", [])
+        scope {
+            let t = fork {
+                let c1 = std.Log.span("c1", [])
+                fork_and_join_c2_span()
+                let c1_after = std.Log.span("c1_after", [])
+                c1_after.end()
+                c1.end()
+            };
+            let _ = std.tasks.Task.join(move t)
+        }
+        let outer_after = std.Log.span("outer_after", [])
+        outer_after.end()
+        outer.end()
+    }
+    let recs = buf.drain()
+    assert recs.len() == 10
+    assert recs[0].kind is .SpanBegin && recs[0].msg == "outer" && recs[0].parent_id is .None
+    assert recs[1].kind is .SpanBegin && recs[1].msg == "c1" && recs[1].parent_id is .None
+    assert recs[2].kind is .SpanBegin && recs[2].msg == "c2" && recs[2].parent_id is .None
+    let .Some(octx) = recs[0].ctx else { assert false; return }
+    let .Some(c1ctx) = recs[1].ctx else { assert false; return }
+    assert recs[4].kind is .SpanBegin && recs[4].msg == "c1_after" && recs[4].parent_id == .Some(c1ctx.span_id)
+    assert recs[7].kind is .SpanBegin && recs[7].msg == "outer_after" && recs[7].parent_id == .Some(octx.span_id)
+}

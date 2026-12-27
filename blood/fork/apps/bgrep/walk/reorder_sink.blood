@@ -1,0 +1,841 @@
+/// Bounded DFS-ordered reorder buffer, admission control, and progressive stdout flusher for
+/// `--sort=path` parallel walks (formally proved deadlock-free & live in
+/// `apps/bgrep/parallel_tests.blood`).
+namespace bgrep
+
+/// Configurable reorder-buffer watermarks (`192 KiB` soft, `384 KiB` hard, `32 KiB` stdout writes).
+@derive(Copy)
+pub struct ReorderCaps { pub soft_cap: u64, pub hard_cap: u64, pub flush_bytes: u64 }
+
+pub fn default_reorder_caps() -> ReorderCaps {
+    ReorderCaps { soft_cap: REORDER_SOFT_CAP, hard_cap: REORDER_HARD_CAP, flush_bytes: FLUSH_COALESCE_BYTES }
+}
+
+pub fn sanitize_caps(caps: ReorderCaps) -> ReorderCaps {
+    let eff_flush: u64 = if caps.flush_bytes == 0 { 4096 } else { caps.flush_bytes }
+    let eff_soft: u64 = if caps.soft_cap == 0 { eff_flush } else { caps.soft_cap }
+    let eff_hard: u64 = if caps.hard_cap < eff_soft { eff_soft } else { caps.hard_cap }
+    ReorderCaps { soft_cap: eff_soft, hard_cap: eff_hard, flush_bytes: eff_flush }
+}
+
+/// Summary returned by `par_search_dir_with_caps` (including `peak_buffered_bytes` for cap proofs).
+@derive(Copy)
+pub struct ParDirOutcome { pub matched: bool, pub had_error: bool, pub peak_buffered_bytes: u64 }
+
+@derive(std.Eq, Copy)
+pub enum PlanStep { Files { batch_idx: u32 }, SubDir { child_dir_id: u32 } }
+
+pub struct BatchResult {
+    pub out: std.bytes.Bytes,
+    pub errs: Vec<str>,
+    pub totals: Totals,
+    pub matched: bool,
+    pub had_error: bool,
+    pub starts_with_sep: bool,
+    pub set_printed_any: bool,
+}
+
+pub const ROOT_DFS_HI: u64 = 4_611_686_018_427_387_904
+
+pub struct DirSlot {
+    pub dir_rel: std.bytes.Bytes,
+    pub dir_cstr: std.bytes.Bytes,
+    pub rel_off: u32,
+    pub parent_dir_id: u32,
+    pub parent_step_idx: u32,
+    pub dfs_lo: u64,
+    pub dfs_hi: u64,
+    pub listed: bool,
+    pub errors_emitted: bool,
+    pub walk_errors: Vec<str>,
+    pub plan: Vec<PlanStep>,
+    pub batches: Vec<Option<BatchResult>>,
+    pub batch_done: Vec<bool>,
+}
+
+pub struct DirTask {
+    pub dir_id: u32,
+    pub dfs_key: u64,
+    pub depth: u32 = 0,
+    pub rel: std.bytes.Bytes,
+    pub path_cstr: std.bytes.Bytes,
+    pub rel_off: u32,
+    /// Refcounted ignore snapshot (`dig_bank`, `0` = no inherited rules).
+    pub dig_id: u64,
+    pub ancestors: Vec<DevIno> = [],
+    pub inline_ok: bool,
+}
+
+pub struct FileBatch {
+    pub names: std.bytes.Bytes,
+    pub spans: Vec<walk.RawDirItem>,
+    pub order_pos: u32,
+}
+
+pub struct FileTask {
+    pub dir_id: u32,
+    pub dfs_key: u64,
+    pub step_idx: u32,
+    pub batch_idx: u32,
+    pub at: u32,
+    pub names: std.bytes.Bytes,
+    pub spans: Vec<walk.RawDirItem>,
+    pub reserved: u64,
+    pub deferred_huge: bool,
+}
+
+pub enum WorkItem { Dir(DirTask), Files(FileTask) }
+
+@derive(std.Eq, Copy)
+pub struct FrontierFrame { pub dir_id: u32, pub step_idx: u32 }
+
+pub struct PendingChildDir { pub rel: std.bytes.Bytes, pub path_cstr: std.bytes.Bytes, pub rel_off: u32, pub order_pos: u32 }
+
+pub struct WalkState {
+    pub dirs: Vec<DirSlot>,
+    pub dig_bank: walk.DigBank,
+    pub work_heap: Vec<WorkItem>,
+    pub frontier: Vec<FrontierFrame>,
+    pub coalesce_out: std.bytes.Bytes,
+    pub spare_out: std.bytes.Bytes,
+    pub free_bufs: Vec<std.bytes.Bytes>,
+    pub coalesce_err: Vec<str>,
+    pub buffered_bytes: u64 = 0,
+    pub in_flight_reserved: u64 = 0,
+    pub active_flush_bytes: u64 = 0,
+    pub peak_buffered_bytes: u64 = 0,
+    pub pending_units: u64 = 0,
+    pub parked_waiters: u64 = 0,
+    pub flushing: bool = false,
+    pub printed_any: bool = false,
+    pub totals: Totals = Totals {},
+    pub matched: bool = false,
+    pub had_error: bool = false,
+    pub epipe: bool = false,
+    pub write_errno: i32 = 0,
+    pub flushes_done: u64 = 0,
+    priv heap_scan_queue: Vec<u64> = [],
+}
+
+@derive(Copy)
+pub struct PopCfg { pub cancelled: bool, pub quiet: bool }
+pub enum PopOutcome { Work { item: WorkItem, out_buf: std.bytes.Bytes, dir_rel: std.bytes.Bytes, dir_cstr: std.bytes.Bytes, rel_off: u32 }, Wait, Done }
+
+@derive(Copy)
+pub struct WalkRunCfg {
+    pub color: bool,
+    pub sink_mode: SinkMode,
+    pub caps: ReorderCaps,
+    pub sub_batch_cap: u64,
+    pub unit_reserve: u64,
+    pub max_free_bufs: u64,
+}
+
+pub struct FlushLease {
+    pub took: bool,
+    pub out_chunk: std.bytes.Bytes,
+    pub err_chunk: Vec<str>,
+    pub wake_n: u64,
+    pub close_wake: bool,
+}
+
+pub fn new_dir_slot(parent_dir_id: u32, parent_step_idx: u32, dfs_lo: u64, dfs_hi: u64) -> DirSlot {
+    DirSlot {
+        dir_rel: std.bytes.Bytes.new(), dir_cstr: std.bytes.Bytes.new(), rel_off: 0, parent_dir_id, parent_step_idx, dfs_lo, dfs_hi,
+        listed: false, errors_emitted: false, walk_errors: [], plan: [], batches: [], batch_done: [],
+    }
+}
+
+@inline
+pub fn live_reorder_bytes(st: WalkState) -> u64 {
+    st.buffered_bytes + st.coalesce_out.len() + st.active_flush_bytes
+}
+
+pub fn is_exact_frontier_step(st: WalkState, dir_id: u32, step_idx: u32) -> bool {
+    if st.frontier.len() == 0 { return false }
+    let f: FrontierFrame = st.frontier[st.frontier.len() - 1]
+    let fd: u64 = f.dir_id.to_u64()
+    fd < st.dirs.len() && st.dirs[fd].listed && f.dir_id == dir_id && f.step_idx == step_idx
+}
+
+priv fn is_exact_frontier_item(st: WalkState, item: WorkItem) -> bool {
+    if st.frontier.len() == 0 { return false }
+    let f: FrontierFrame = st.frontier[st.frontier.len() - 1]
+    let fd: u64 = f.dir_id.to_u64()
+    if fd >= st.dirs.len() { return false }
+    match item {
+        .Dir(dt) => if !st.dirs[fd].listed {
+            dt.dir_id == f.dir_id
+        } else {
+            let step: u64 = f.step_idx.to_u64()
+            step < st.dirs[fd].plan.len()
+                && (st.dirs[fd].plan[step] is .SubDir { child_dir_id } && child_dir_id == dt.dir_id)
+        },
+        .Files(ft) => st.dirs[fd].listed && ft.dir_id == f.dir_id && ft.step_idx == f.step_idx,
+    }
+}
+
+/// Precomputed DFS-key pruning bounds for the active frontier frame.
+/// Relies on `publish_dir_plan` keeping each child `DirSlot` nested in its parent's `[dfs_lo, dfs_hi]`
+/// (half-open `[dfs_lo, dfs_hi)` for `WorkItem.dfs_key` when `dfs_hi > dfs_lo`, else `dfs_lo`),
+/// and `work_heap` remaining a binary min-heap ordered by `work_item_key`.
+@derive(Copy)
+priv struct FrontierBounds {
+    priv dir_id: u32,
+    priv step_idx: u32,
+    priv has_slot: bool,
+    priv f_step_lo: u64,
+    priv f_hi: u64,
+    priv f_hi_key: u64,
+    priv has_exact: bool,
+    priv exact_hi: u64,
+}
+
+priv fn frontier_bounds(st: WalkState) -> FrontierBounds {
+    let f: FrontierFrame = st.frontier[st.frontier.len() - 1]
+    let fd: u64 = f.dir_id.to_u64()
+    if fd >= st.dirs.len() {
+        return FrontierBounds {
+            dir_id: f.dir_id, step_idx: f.step_idx, has_slot: false,
+            f_step_lo: 0, f_hi: std.u64.MAX, f_hi_key: std.u64.MAX,
+            has_exact: false, exact_hi: 0,
+        }
+    }
+    let f_lo: u64 = st.dirs[fd].dfs_lo
+    let f_hi: u64 = st.dirs[fd].dfs_hi
+    let f_hi_key: u64 = if f_hi > f_lo { f_hi - 1 } else { f_hi }
+    if !st.dirs[fd].listed {
+        return FrontierBounds {
+            dir_id: f.dir_id, step_idx: f.step_idx, has_slot: true,
+            f_step_lo: f_lo, f_hi, f_hi_key, has_exact: true, exact_hi: f_lo,
+        }
+    }
+    let n_steps: u64 = st.dirs[fd].plan.len()
+    let step: u64 = f.step_idx.to_u64()
+    let span: u64 = if f_hi > f_lo { f_hi - f_lo } else { 0 }
+    let stride: u64 = if n_steps > 0 && n_steps < std.u64.MAX && span >= n_steps + 1 { span / (n_steps + 1) } else { 0 }
+    let f_step_lo: u64 = if stride > 0 {
+        if step <= n_steps { f_lo + stride * step } else { f_hi }
+    } else { f_lo }
+    let has_exact: bool = true
+    let exact_hi: u64 = if step < n_steps {
+        match st.dirs[fd].plan[step] {
+            .SubDir { child_dir_id } => {
+                let cid: u64 = child_dir_id.to_u64()
+                if cid < st.dirs.len() { st.dirs[cid].dfs_lo } else { f_hi_key }
+            },
+            .Files { .. } => f_step_lo,
+        }
+    } else {
+        // Keep exact-match search conservative when `step_idx >= plan.len()` so parity with
+        // `is_exact_frontier_item` (which does not check `plan.len()` for `.Files`) holds even
+        // on synthetic out-of-plan heaps.
+        f_hi_key
+    }
+    FrontierBounds {
+        dir_id: f.dir_id, step_idx: f.step_idx, has_slot: true,
+        f_step_lo, f_hi, f_hi_key, has_exact, exact_hi,
+    }
+}
+
+priv fn is_under_frontier(st: WalkState, item: WorkItem, fb: FrontierBounds) -> bool {
+    let cur: u32 = match item { .Dir(dt) => dt.dir_id, .Files(ft) => ft.dir_id }
+    if cur == fb.dir_id {
+        return match item { .Dir(_) => true, .Files(ft) => ft.step_idx >= fb.step_idx }
+    }
+    if cur == 0 { return false }
+    let cur_idx: u64 = cur.to_u64()
+    if cur_idx >= st.dirs.len() { return false }
+    if fb.has_slot && (st.dirs[cur_idx].dfs_lo < fb.f_step_lo || st.dirs[cur_idx].dfs_hi > fb.f_hi) {
+        return false
+    }
+    let guard: u64 = st.dirs.len() + 1
+    while cur != 0 && guard > 0 {
+        guard -= 1
+        let idx: u64 = cur.to_u64()
+        if idx >= st.dirs.len() { return false }
+        let p: u32 = st.dirs[idx].parent_dir_id
+        if p == fb.dir_id { return st.dirs[idx].parent_step_idx >= fb.step_idx }
+        cur = p
+    }
+    false
+}
+
+@inline
+priv fn work_item_key(w: WorkItem) -> u64 {
+    match w { .Dir(d) => d.dfs_key, .Files(f) => f.dfs_key }
+}
+
+priv fn heap_sift_up(mut heap: Vec<WorkItem>, start: u64) {
+    let i: u64 = start
+    while i > 0 {
+        let p: u64 = (i - 1) / 2
+        if work_item_key(heap[i]) >= work_item_key(heap[p]) { break }
+        heap.swap(i, p)
+        i = p
+    }
+}
+
+pub fn work_heap_push(mut heap: Vec<WorkItem>, move item: WorkItem) {
+    let i: u64 = heap.len()
+    heap.push(move item)
+    heap_sift_up(mut heap, i)
+}
+
+priv fn work_heap_remove_at(mut heap: Vec<WorkItem>, idx: u64) -> Option<WorkItem> {
+    let n: u64 = heap.len()
+    if idx >= n { return .None }
+    let last: u64 = n - 1
+    if idx != last { heap.swap(idx, last) }
+    let out: WorkItem = try { heap.pop()? } catch { NotFound {} => return .None }
+    let m: u64 = heap.len()
+    if idx < m {
+        if idx > 0 && work_item_key(heap[idx]) < work_item_key(heap[(idx - 1) / 2]) {
+            heap_sift_up(mut heap, idx)
+        } else {
+            let i: u64 = idx
+            loop {
+                let l: u64 = i * 2 + 1
+                if l >= m { break }
+                let r: u64 = l + 1
+                let s: u64 = if r < m && work_item_key(heap[r]) < work_item_key(heap[l]) { r } else { l }
+                if work_item_key(heap[i]) <= work_item_key(heap[s]) { break }
+                heap.swap(i, s)
+                i = s
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_deferred_blocked(st: WalkState, item: WorkItem, live: u64, soft_cap: u64) -> bool {
+    match item {
+        .Files(ft) => ft.deferred_huge && live >= soft_cap && !is_exact_frontier_step(st, ft.dir_id, ft.step_idx),
+        .Dir(_) => false,
+    }
+}
+
+@inline
+priv fn heap_key_admissible_branch(k: u64, fb: FrontierBounds, allow_under: bool, has_under: bool, best_key: u64) -> bool {
+    (fb.has_exact && k <= fb.exact_hi) || (allow_under && k <= fb.f_hi_key && (!has_under || k < best_key))
+}
+
+priv fn find_admissible_index(mut st: WalkState, cfg: WalkRunCfg, stop_on_first: bool) -> Option<(u64, bool)> {
+    let len: u64 = st.work_heap.len()
+    if len == 0 { return .None }
+    let live: u64 = live_reorder_bytes(st)
+    if live + st.in_flight_reserved < cfg.caps.soft_cap {
+        return .Some((0, is_exact_frontier_item(st, st.work_heap[0])))
+    }
+    if st.flushing && live >= cfg.caps.hard_cap { return .None }
+    if is_exact_frontier_item(st, st.work_heap[0]) { return .Some((0, true)) }
+    if st.frontier.len() == 0 { return .None }
+    let allow_under: bool = live + st.in_flight_reserved < cfg.caps.hard_cap
+    let fb: FrontierBounds = frontier_bounds(st)
+    let under_idx: Option<u64> = .None
+    let best_key: u64 = std.u64.MAX
+    let k0: u64 = work_item_key(st.work_heap[0])
+    let can_exact0: bool = fb.has_exact && k0 <= fb.exact_hi
+    let can_under0: bool = allow_under && k0 <= fb.f_hi_key
+    if !can_exact0 && !can_under0 { return .None }
+    if can_under0 && !is_deferred_blocked(st, st.work_heap[0], live, cfg.caps.soft_cap) && is_under_frontier(st, st.work_heap[0], fb) {
+        if stop_on_first { return .Some((0, false)) }
+        under_idx = .Some(0)
+        best_key = k0
+    }
+    let has_under: bool = under_idx is .Some(_)
+    if len == 1 || (!can_exact0 && has_under) {
+        return match under_idx { .Some(j) => .Some((j, false)), .None => .None }
+    }
+    let push1: bool = heap_key_admissible_branch(work_item_key(st.work_heap[1]), fb, allow_under, has_under, best_key)
+    let push2: bool = len > 2 && heap_key_admissible_branch(work_item_key(st.work_heap[2]), fb, allow_under, has_under, best_key)
+    if !push1 && !push2 {
+        return match under_idx { .Some(j) => .Some((j, false)), .None => .None }
+    }
+    // BFS over the binary min-heap visits surviving nodes in strictly ascending array-index order,
+    // so the first exact hit and earliest minimum-key under-frontier hit match a `0..len` scan.
+    st.heap_scan_queue.clear()
+    if push1 { st.heap_scan_queue.push(1) }
+    if push2 { st.heap_scan_queue.push(2) }
+    let head: u64 = 0
+    while head < st.heap_scan_queue.len() {
+        let i: u64 = st.heap_scan_queue[head]
+        head += 1
+        let k: u64 = work_item_key(st.work_heap[i])
+        let can_exact: bool = fb.has_exact && k <= fb.exact_hi
+        let can_under: bool = allow_under && k <= fb.f_hi_key && (!has_under || k < best_key)
+        if !can_exact && !can_under { continue }
+        if can_exact && is_exact_frontier_item(st, st.work_heap[i]) {
+            return .Some((i, true))
+        }
+        if can_under && !is_deferred_blocked(st, st.work_heap[i], live, cfg.caps.soft_cap) && is_under_frontier(st, st.work_heap[i], fb) {
+            if stop_on_first { return .Some((i, false)) }
+            under_idx = .Some(i)
+            best_key = k
+            has_under = true
+            if !can_exact { continue }
+        }
+        let l: u64 = i * 2 + 1
+        if l < len {
+            if heap_key_admissible_branch(work_item_key(st.work_heap[l]), fb, allow_under, has_under, best_key) {
+                st.heap_scan_queue.push(l)
+            }
+            let r: u64 = l + 1
+            if r < len && heap_key_admissible_branch(work_item_key(st.work_heap[r]), fb, allow_under, has_under, best_key) {
+                st.heap_scan_queue.push(r)
+            }
+        }
+    }
+    match under_idx { .Some(j) => .Some((j, false)), .None => .None }
+}
+
+priv fn wake_budget_for(qlen: u64, parked: u64, room: u64, unit_res: u64) -> u64 {
+    let by_mem: u64 = if unit_res > 0 { (room / unit_res) + 1 } else { qlen }
+    let cap: u64 = if qlen < by_mem { qlen } else { by_mem }
+    if parked < cap { cap = parked }
+    if cap == 0 { 1 } else { cap }
+}
+
+priv fn admissible_wake_budget(mut st: WalkState, cfg: WalkRunCfg) -> u64 {
+    let qlen: u64 = st.work_heap.len()
+    if qlen == 0 || st.parked_waiters == 0 { return 0 }
+    if find_admissible_index(mut st, cfg, true) is .None { return 0 }
+    let used: u64 = live_reorder_bytes(st) + st.in_flight_reserved
+    if used >= cfg.caps.hard_cap { return 1 }
+    let ceiling: u64 = if used >= cfg.caps.soft_cap { cfg.caps.hard_cap } else { cfg.caps.soft_cap }
+    wake_budget_for(qlen, st.parked_waiters, ceiling - used, cfg.unit_reserve)
+}
+
+pub fn pop_work_item(mut st: WalkState, cfg: WalkRunCfg, pcfg: PopCfg) -> PopOutcome {
+    if pcfg.cancelled || st.epipe || st.write_errno != 0 {
+        let dropped: u64 = st.work_heap.len()
+        release_heap_digs(mut st)
+        st.work_heap.clear()
+        st.pending_units = if st.pending_units >= dropped { st.pending_units - dropped } else { 0 }
+        return .Done
+    }
+    if st.pending_units == 0 { return .Done }
+    if find_admissible_index(mut st, cfg, false) is .Some((idx, is_exact)) {
+        if work_heap_remove_at(mut st.work_heap, idx) is .Some(item) {
+            return match move item {
+                .Dir(dt) => {
+                    let inl: bool = cfg.caps.soft_cap >= 131_072 && live_reorder_bytes(st) + st.in_flight_reserved < cfg.caps.soft_cap
+                    let dob: std.bytes.Bytes = if inl && !pcfg.quiet {
+                        try { st.free_bufs.pop()? } catch { NotFound {} => std.bytes.Bytes.new() }
+                    } else { std.bytes.Bytes.new() }
+                    PopOutcome.Work { item: .Dir(DirTask { inline_ok: inl, ..dt }), out_buf: move dob, dir_rel: std.bytes.Bytes.new(), dir_cstr: std.bytes.Bytes.new(), rel_off: 0 }
+                },
+                .Files(ft) => {
+                    let resv: u64 = if is_exact { 0 } else { cfg.unit_reserve }
+                    st.in_flight_reserved += resv
+                    let ob: std.bytes.Bytes = if pcfg.quiet {
+                        std.bytes.Bytes.new()
+                    } else {
+                        try { st.free_bufs.pop()? } catch { NotFound {} => std.bytes.Bytes.new() }
+                    }
+                    let ds_i: u64 = ft.dir_id.to_u64()
+                    PopOutcome.Work { item: .Files(FileTask { reserved: resv, ..ft }), out_buf: move ob, dir_rel: st.dirs[ds_i].dir_rel.clone(), dir_cstr: st.dirs[ds_i].dir_cstr.clone(), rel_off: st.dirs[ds_i].rel_off }
+                },
+            }
+        }
+    }
+    st.parked_waiters += 1
+    .Wait
+}
+
+priv fn push_group_sep_if_needed(mut dst: std.bytes.Bytes, opts: Options) -> u64 {
+    // An inter-file gap is a printed record, so `--null-data` ends it with NUL, never a stray `\n`.
+    if use_heading(opts) { dst.push_byte(record_term(opts)); 1 }
+    else if (file_shape(opts) is .Context) && !opts.json {
+        match opts.context_separator {
+            Option.Some(sep) => {
+                dst.push_str(sep)
+                if opts.crlf { dst.push_str("\r\n") } else { dst.push_byte(record_term(opts)) }
+                sep.len + (if opts.crlf { 2 } else { 1 })
+            },
+            Option.None => 0,
+        }
+    } else { 0 }
+}
+
+priv fn recycle_buf(mut st: WalkState, move buf: std.bytes.Bytes, max_free: u64) {
+    if buf.cap() > 0 && buf.cap() <= SUB_BATCH_MAX && st.free_bufs.len() < max_free {
+        let b: std.bytes.Bytes = move buf
+        b.clear()
+        st.free_bufs.push(move b)
+    }
+}
+
+priv fn take_batch_slot(mut slots: Vec<Option<BatchResult>>, idx: u64) -> Option<BatchResult> {
+    let tail: u64 = slots.len()
+    slots.push(.None)
+    slots.swap(idx, tail)
+    try { slots.pop()? } catch { NotFound {} => .None }
+}
+
+priv fn append_batch_to_coalesce(mut st: WalkState, mut batch: BatchResult, opts: Options, max_free: u64) {
+    st.totals.add(batch.totals)
+    if batch.matched { st.matched = true }
+    if batch.had_error { st.had_error = true }
+    st.coalesce_err.append_move(std.mem.take(mut batch.errs))
+    if !opts.quiet && batch.out.len() > 0 {
+        let sep: bool = st.printed_any && batch.starts_with_sep && (use_heading(opts) || ((file_shape(opts) is .Context) && !opts.json))
+        if st.coalesce_out.len() == 0 && !sep {
+            let old: std.bytes.Bytes = move st.coalesce_out
+            st.coalesce_out = move batch.out
+            batch.out = move old
+        } else {
+            if sep { let _ = push_group_sep_if_needed(mut st.coalesce_out, opts) }
+            st.coalesce_out.push_bytes(batch.out.view_of())
+        }
+    }
+    if batch.set_printed_any { st.printed_any = true }
+    let swapped: std.bytes.Bytes = move batch.out
+    batch.out = std.bytes.Bytes.new()
+    recycle_buf(mut st, move swapped, max_free)
+}
+
+priv fn store_or_merge_dir_batch(mut st: WalkState, d_idx: u64, b_idx: u64, move incoming: BatchResult, is_done: bool, opts: Options, max_free: u64) {
+    if d_idx >= st.dirs.len() || b_idx >= st.dirs[d_idx].batches.len() { return }
+    let batch: BatchResult = move incoming
+    if opts.stop_on_match() && batch.matched {
+        st.matched = true
+        release_heap_digs(mut st)
+        st.work_heap.clear()
+        st.pending_units = 0
+    }
+    st.buffered_bytes += batch.out.len()
+    let merged: BatchResult = match take_batch_slot(mut st.dirs[d_idx].batches, b_idx) {
+        .None => batch,
+        .Some(prev_in) => {
+            let prev: BatchResult = move prev_in
+            prev.totals.add(batch.totals)
+            if batch.matched { prev.matched = true }
+            if batch.had_error { prev.had_error = true }
+            prev.errs.append_move(std.mem.take(mut batch.errs))
+            if !opts.quiet && batch.out.len() > 0 {
+                if prev.set_printed_any && batch.starts_with_sep {
+                    st.buffered_bytes += push_group_sep_if_needed(mut prev.out, opts)
+                }
+                prev.out.push_bytes(batch.out.view_of())
+            }
+            if !prev.set_printed_any { prev.starts_with_sep = batch.starts_with_sep }
+            if batch.set_printed_any { prev.set_printed_any = true }
+            recycle_buf(mut st, move batch.out, max_free)
+            prev
+        },
+    }
+    st.dirs[d_idx].batches[b_idx] = .Some(move merged)
+    if is_done { st.dirs[d_idx].batch_done[b_idx] = true }
+    let peak: u64 = live_reorder_bytes(st)
+    if peak > st.peak_buffered_bytes { st.peak_buffered_bytes = peak }
+}
+
+pub fn drain_frontier_into_coalesce(mut st: WalkState, opts: Options, max_coalesce: u64, max_free: u64) {
+    while st.frontier.len() > 0 {
+        let top: u64 = st.frontier.len() - 1
+        let dir_id: u64 = st.frontier[top].dir_id.to_u64()
+        let step: u64 = st.frontier[top].step_idx.to_u64()
+        if dir_id >= st.dirs.len() || !st.dirs[dir_id].listed { break }
+        if !st.dirs[dir_id].errors_emitted {
+            st.dirs[dir_id].errors_emitted = true
+            if st.dirs[dir_id].walk_errors.len() > 0 {
+                st.had_error = true
+                if !opts.no_messages {
+                    for bad in st.dirs[dir_id].walk_errors { st.coalesce_err.push(fmt_walk_err(bad)) }
+                }
+                st.dirs[dir_id].walk_errors.clear()
+            }
+        }
+        if step >= st.dirs[dir_id].plan.len() {
+            // Drop, don't `clear()`: a finished directory's plan, batch slots and path buffers are
+            // dead, and `clear()` kept their capacity for the whole run (a kernel tree retains
+            // every listed directory's batch slots that way).
+            st.dirs[dir_id].plan = []
+            st.dirs[dir_id].batches = []
+            st.dirs[dir_id].batch_done = []
+            st.dirs[dir_id].dir_rel = std.bytes.Bytes.new()
+            st.dirs[dir_id].dir_cstr = std.bytes.Bytes.new()
+            st.frontier.truncate(top)
+            continue
+        }
+        match st.dirs[dir_id].plan[step] {
+            .SubDir { child_dir_id } => {
+                st.frontier[top].step_idx = (step + 1).to_u32()
+                st.frontier.push(FrontierFrame { dir_id: child_dir_id, step_idx: 0 })
+            },
+            .Files { batch_idx } => {
+                let b_idx: u64 = batch_idx.to_u64()
+                let has_chunk: bool = st.dirs[dir_id].batches[b_idx] is .Some(_)
+                let is_done: bool = st.dirs[dir_id].batch_done[b_idx]
+                if (!has_chunk && !is_done) || (has_chunk && st.coalesce_out.len() >= max_coalesce) { break }
+                if has_chunk {
+                    if take_batch_slot(mut st.dirs[dir_id].batches, b_idx) is .Some(res) {
+                        let bres: BatchResult = move res
+                        let ol: u64 = bres.out.len()
+                        st.buffered_bytes = if st.buffered_bytes >= ol { st.buffered_bytes - ol } else { 0 }
+                        append_batch_to_coalesce(mut st, mut bres, opts, max_free)
+                    }
+                }
+                if is_done { st.frontier[top].step_idx = (step + 1).to_u32() } else { break }
+            },
+        }
+    }
+}
+
+/// Progressive live flush threshold (`1K -> 1K -> 8K -> 64K -> cap`) so `head -n 5` hits `EPIPE`
+/// immediately while full-tree runs coalesce into `cap` steady-state writes.
+@inline
+pub fn progressive_flush_threshold(flushes_done: u64, cap: u64, sink_mode: SinkMode) -> u64 {
+    if sink_mode is .Buffer { return cap }
+    let step: u64 = if flushes_done < 2 { 1024 } else if flushes_done == 2 { 8192 } else if flushes_done == 3 { 65536 } else { cap }
+    if step < cap { step } else { cap }
+}
+
+priv fn should_take_flush(st: WalkState, cfg: WalkRunCfg) -> bool {
+    if st.flushing || st.epipe || st.write_errno != 0 { return false }
+    if st.coalesce_err.len() > 0 { return true }
+    let out_len: u64 = st.coalesce_out.len()
+    out_len > 0 && (
+        st.pending_units == 0
+        || (cfg.sink_mode is .LineFlush)
+        || out_len >= progressive_flush_threshold(st.flushes_done, cfg.caps.flush_bytes, cfg.sink_mode)
+        || live_reorder_bytes(st) >= cfg.caps.soft_cap
+    )
+}
+
+pub fn claim_flush_and_wakes(mut st: WalkState, opts: Options, cfg: WalkRunCfg) -> FlushLease {
+    if st.epipe || st.write_errno != 0 {
+        release_heap_digs(mut st)
+        st.work_heap.clear(); st.pending_units = 0
+        return FlushLease { took: false, out_chunk: std.bytes.Bytes.new(), err_chunk: [], wake_n: 0, close_wake: true }
+    }
+    drain_frontier_into_coalesce(mut st, opts, cfg.caps.flush_bytes * 2, cfg.max_free_bufs)
+    let took: bool = false
+    let out_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_chunk: Vec<str> = []
+    if should_take_flush(st, cfg) {
+        st.flushing = true; st.flushes_done += 1; took = true
+        st.active_flush_bytes = st.coalesce_out.len()
+        let next_coal: std.bytes.Bytes = if st.spare_out.cap() > 0 {
+            let sp: std.bytes.Bytes = move st.spare_out
+            st.spare_out = std.bytes.Bytes.new()
+            sp.clear()
+            sp
+        } else {
+            std.bytes.Bytes.with_capacity(cfg.caps.flush_bytes)
+        }
+        out_chunk = move st.coalesce_out
+        st.coalesce_out = move next_coal
+        err_chunk = move st.coalesce_err
+        st.coalesce_err = []
+    }
+    let close_wake: bool = st.pending_units == 0 || st.epipe || st.write_errno != 0
+    let wake_n: u64 = 0
+    if !close_wake && st.parked_waiters > 0 {
+        let budget: u64 = admissible_wake_budget(mut st, cfg)
+        if budget > 0 { wake_n = budget; st.parked_waiters -= budget }
+    }
+    FlushLease { took, out_chunk, err_chunk, wake_n, close_wake }
+}
+
+pub fn run_flush_lease(
+    move initial: FlushLease, walk_mutex: std.sync.Mutex<WalkState>, wake_ch: std.sync.Channel<()>,
+    captured_out: std.sync.Mutex<std.bytes.Bytes>, tok: std.tasks.CancelToken, opts: Options, cfg: WalkRunCfg,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    if initial.close_wake { wake_ch.close() }
+    else if initial.wake_n > 0 { for _i in 0..initial.wake_n { let _ = wake_ch.try_send(()) } }
+    if !initial.took { return }
+    let cur_out: std.bytes.Bytes = move initial.out_chunk
+    let cur_err: Vec<str> = move initial.err_chunk
+    loop {
+        for msg in cur_err { std.sys.Stdio.eprintln(msg) }
+        cur_err.clear()
+        if cur_out.len() > 0 {
+            if cfg.sink_mode is .Buffer {
+                let sl: [u8] = cur_out.view_of()
+                captured_out.with(|mut dst: std.bytes.Bytes| { dst.push_bytes(sl) })
+            } else {
+                let werr: i32 = try { std.os.write_raw_all(1, cur_out.view_of())?; 0 } catch { std.os.Errno { code } => code }
+                if werr != 0 {
+                    walk_mutex.with(|mut st: WalkState| {
+                        if werr == std.os.EPIPE { st.epipe = true } else { st.write_errno = werr }
+                        st.flushing = false; st.active_flush_bytes = 0
+                        release_heap_digs(mut st)
+                        st.work_heap.clear(); st.pending_units = 0
+                    })
+                    tok.cancel(); wake_ch.close()
+                    return
+                }
+            }
+        }
+        cur_out.clear()
+        let ret_hold: Vec<std.bytes.Bytes> = [move cur_out]
+        let next: FlushLease = walk_mutex.with(|mut st: WalkState| -> FlushLease {
+            let rb: std.bytes.Bytes = try { ret_hold.pop()? } catch { NotFound {} => std.bytes.Bytes.new() }
+            finish_flush_step_state(mut st, opts, cfg, move rb)
+        })
+        if next.close_wake { wake_ch.close() }
+        else if next.wake_n > 0 { for _i in 0..next.wake_n { let _ = wake_ch.try_send(()) } }
+        if !next.took { return }
+        cur_out = move next.out_chunk
+        cur_err = move next.err_chunk
+    }
+}
+
+pub fn publish_dir_plan(
+    mut st: WalkState, dir_id: u32, dir_depth: u32, move dir_rel: std.bytes.Bytes, move dir_cstr: std.bytes.Bytes, rel_off: u32, move ig: walk.DirIgnore, move dir_ancestors: Vec<DevIno>, move walk_errors: Vec<str>,
+    move subdirs: Vec<PendingChildDir>, move batches: Vec<FileBatch>, total_steps: u32,
+    move inline_b0: Option<BatchResult>, consume_self: bool, opts: Options, max_free: u64,
+) {
+    if st.epipe || st.write_errno != 0 {
+        let _ = move dir_rel; let _ = move dir_cstr; let _ = move ig; let _ = move dir_ancestors; let _ = move walk_errors; let _ = move subdirs; let _ = move batches; let _ = move inline_b0
+        release_heap_digs(mut st)
+        st.work_heap.clear(); st.pending_units = 0
+        return
+    }
+    let d_idx: u64 = dir_id.to_u64()
+    let n_steps: u64 = total_steps.to_u64()
+    let s_vec: Vec<PendingChildDir> = move subdirs
+    let b_vec: Vec<FileBatch> = move batches
+    let has_inline_b0: bool = inline_b0 is .Some(_)
+    // One snapshot for every child directory instead of one accumulated clone per queued child.
+    let dig_id: u64 = if s_vec.len() > 0 {
+        bank_publish(mut st.dig_bank, move ig, s_vec.len())
+    } else {
+        let _ = move ig
+        0u64
+    }
+
+    let plan: Vec<PlanStep> = Vec.filled<PlanStep>(n_steps, PlanStep.Files { batch_idx: 0 })
+    let batch_slots: Vec<Option<BatchResult>> = Vec.with_capacity(b_vec.len())
+    let batch_done: Vec<bool> = Vec.with_capacity(b_vec.len())
+    for _bi in 0..b_vec.len() { batch_slots.push(.None); batch_done.push(false) }
+
+    let p_lo: u64 = st.dirs[d_idx].dfs_lo
+    let p_hi: u64 = st.dirs[d_idx].dfs_hi
+    let p_span: u64 = if p_hi > p_lo { p_hi - p_lo } else { 0 }
+    let stride: u64 = if n_steps > 0 && p_span >= n_steps + 1 { p_span / (n_steps + 1) } else { 0 }
+    let child_ids: Vec<u32> = Vec.with_capacity(s_vec.len())
+    for si in 0..s_vec.len() {
+        let cid: u32 = st.dirs.len().to_u32()
+        let sp: u32 = s_vec[si].order_pos
+        let c_lo: u64 = if stride > 0 { p_lo + stride * sp.to_u64() } else { p_lo }
+        let c_hi: u64 = if stride > 0 { c_lo + stride } else { p_hi }
+        st.dirs.push(new_dir_slot(dir_id, sp, c_lo, c_hi))
+        plan[sp.to_u64()] = PlanStep.SubDir { child_dir_id: cid }
+        child_ids.push(cid)
+    }
+    for bi in 0..b_vec.len() { plan[b_vec[bi].order_pos.to_u64()] = PlanStep.Files { batch_idx: bi.to_u32() } }
+    st.dirs[d_idx].dir_rel = move dir_rel
+    st.dirs[d_idx].dir_cstr = move dir_cstr
+    st.dirs[d_idx].rel_off = rel_off
+    st.dirs[d_idx].walk_errors = move walk_errors
+    st.dirs[d_idx].plan = move plan
+    st.dirs[d_idx].batches = move batch_slots
+    st.dirs[d_idx].batch_done = move batch_done
+    st.dirs[d_idx].listed = true
+
+    if inline_b0 is .Some(ib) {
+        store_or_merge_dir_batch(mut st, d_idx, 0, move ib, true, opts, max_free)
+    }
+
+    let queued_batches: u64 = if has_inline_b0 && b_vec.len() > 0 { b_vec.len() - 1 } else { b_vec.len() }
+    st.pending_units += s_vec.len() + queued_batches
+    if consume_self && st.pending_units > 0 { st.pending_units -= 1 }
+
+    let pos: u32 = total_steps
+    while pos > 0 {
+        pos -= 1
+        let sr: u64 = s_vec.len()
+        let br: u64 = b_vec.len()
+        let key: u64 = if stride > 0 { p_lo + stride * pos.to_u64() } else { p_lo }
+        if sr > 0 && s_vec[sr - 1].order_pos == pos {
+            let cid: u32 = child_ids[sr - 1]
+            if (try s_vec.pop()) is .Ok(sd) {
+                work_heap_push(mut st.work_heap, .Dir(DirTask {
+                    dir_id: cid, dfs_key: key, depth: dir_depth + 1, rel: sd.rel, path_cstr: sd.path_cstr, rel_off: sd.rel_off, inline_ok: false,
+                    dig_id, ancestors: clone_dev_inos(dir_ancestors.view_of()),
+                }))
+            }
+        } else if br > 0 && b_vec[br - 1].order_pos == pos {
+            let b_idx: u32 = (br - 1).to_u32()
+            if (try b_vec.pop()) is .Ok(pb) {
+                if !(has_inline_b0 && b_idx == 0) {
+                    work_heap_push(mut st.work_heap, .Files(FileTask {
+                        dir_id, dfs_key: key, step_idx: pos, batch_idx: b_idx, at: 0,
+                        names: pb.names, spans: pb.spans,
+                        reserved: 0, deferred_huge: false,
+                    }))
+                }
+            }
+        }
+    }
+}
+
+pub fn take_worker_out_buf(walk_mutex: std.sync.Mutex<WalkState>, quiet: bool) -> std.bytes.Bytes {
+    if quiet { return std.bytes.Bytes.new() }
+    walk_mutex.with(|mut st: WalkState| -> std.bytes.Bytes {
+        try { st.free_bufs.pop()? } catch { NotFound {} => std.bytes.Bytes.new() }
+    })
+}
+
+/// Pure state transition completing one stdout flush step and claiming any chained flush or wakes.
+pub fn finish_flush_step_state(
+    mut st: WalkState, opts: Options, cfg: WalkRunCfg, move recycled_out: std.bytes.Bytes,
+) -> FlushLease {
+    st.flushing = false
+    st.active_flush_bytes = 0
+    if st.spare_out.cap() == 0 && recycled_out.cap() <= cfg.caps.flush_bytes * 4 {
+        st.spare_out = move recycled_out
+    }
+    claim_flush_and_wakes(mut st, opts, cfg)
+}
+
+/// Pure state transition posting a completed (or partial) `BatchResult` into `st` and claiming
+/// any resulting flush lease and worker wake budget.
+pub fn finish_batch_chunk_state(
+    mut st: WalkState, opts: Options, cfg: WalkRunCfg, dir_id: u32, batch_idx: u32,
+    move batch: BatchResult, is_done: bool, release_resv: u64, move continuation: Option<FileTask>,
+) -> FlushLease {
+    if release_resv > 0 {
+        st.in_flight_reserved = if st.in_flight_reserved >= release_resv { st.in_flight_reserved - release_resv } else { 0 }
+    }
+    if st.epipe || st.write_errno != 0 {
+        let _ = move batch
+        let _ = move continuation
+        release_heap_digs(mut st)
+        st.work_heap.clear()
+        st.pending_units = 0
+        return FlushLease { took: false, out_chunk: std.bytes.Bytes.new(), err_chunk: [], wake_n: 0, close_wake: true }
+    }
+    if is_done {
+        if st.pending_units > 0 { st.pending_units -= 1 }
+        let _ = move continuation
+    } else if continuation is .Some(next_ft) {
+        work_heap_push(mut st.work_heap, .Files(move next_ft))
+    }
+    if is_done || batch.out.len() > 0 || batch.errs.len() > 0 || batch.totals.searches > 0 || batch.matched || batch.had_error {
+        store_or_merge_dir_batch(mut st, dir_id.to_u64(), batch_idx.to_u64(), move batch, is_done, opts, cfg.max_free_bufs)
+    }
+    claim_flush_and_wakes(mut st, opts, cfg)
+}
+
+pub fn post_batch_chunk(
+    walk_mutex: std.sync.Mutex<WalkState>, wake_ch: std.sync.Channel<()>,
+    captured_out: std.sync.Mutex<std.bytes.Bytes>, tok: std.tasks.CancelToken,
+    opts: Options, cfg: WalkRunCfg, dir_id: u32, batch_idx: u32,
+    move batch: BatchResult, is_done: bool, release_resv: u64, move continuation: Option<FileTask>,
+) needs { std.os.Libc, std.sys.Stdio, std.tasks.Tasks } {
+    let b_hold: Vec<BatchResult> = [move batch]
+    let c_hold: Vec<FileTask> = []
+    if continuation is .Some(cont) { c_hold.push(move cont) }
+    let lease: FlushLease = walk_mutex.with(|mut st: WalkState| -> FlushLease {
+        let cont_opt: Option<FileTask> = try { .Some(c_hold.pop()?) } catch { NotFound {} => .None }
+        let Some(bres) = (try b_hold.pop()).ok() else {
+            return claim_flush_and_wakes(mut st, opts, cfg)
+        }
+        finish_batch_chunk_state(mut st, opts, cfg, dir_id, batch_idx, move bres, is_done, release_resv, move cont_opt)
+    })
+    run_flush_lease(move lease, walk_mutex, wake_ch, captured_out, tok, opts, cfg)
+}

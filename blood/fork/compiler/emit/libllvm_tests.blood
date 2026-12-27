@@ -1,0 +1,2174 @@
+/// Tests for `libllvm.blood`: libLLVM 18+ loads dynamically (`dlopen` on POSIX, `LoadLibraryExW`
+/// on Windows), selects `LLVMParseIRInContext2` vs `LLVMParseIRInContext` with safe buffer
+/// ownership, compiles modules to in-memory bytes,
+/// keeps Windows COFF free of ELF `.init_array` rewrites, brings back LLVM's faults, never fuses
+/// an FMA at `-O3`, and writes a constructor the linked program runs.
+namespace blood.emit;
+
+/// A function, an `alwaysinline` helper, a constant holding addresses, a constant, a private string
+/// (merged, as clang merges `unnamed_addr` ones), a `local_unnamed_addr` constant (not merged, as -O3
+/// leaves them), a private global (`.L`), a constructor (`.init_array`, never `.ctors`), a thread local and
+/// a mutable global: each section `elf_sections` and `structors` pick.
+priv fn libllvm_sample_ir(o: ObjOptions) -> str {
+    let ir = "source_filename = \"blood\"\ntarget triple = \"${o.triple}\"\n@tbl = internal constant [2 x ptr] [ptr @blood_add, ptr @blood_add]\n"
+    ir.push("@msg = internal constant [3 x i8] c\"hi\\00\"\n@str = private unnamed_addr constant [3 x i8] c\"yo\\00\"\n@loc = local_unnamed_addr constant i64 5\n@hid = private global i64 3\n@counter = internal thread_local global i64 0\n@seen = global i64 7\n")
+    ir.push("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init, ptr null }]\n")
+    ir.push("define internal void @init() {\n  store i64 1, ptr @hid\n  ret void\n}\n")
+    ir.push("define internal i64 @inl(i64 %a) alwaysinline {\n  ret i64 %a\n}\n")
+    ir.push("define i64 @blood_add(i64 %a, i64 %b) {\n  %c = add i64 %a, %b\n  %d = call i64 @inl(i64 %c)\n  %s = load i8, ptr @str\n  ret i64 %d\n}\n")
+    ir
+}
+
+priv fn libllvm_host() -> ObjOptions {
+    if std.os.target_os() == 2u8 {
+        ObjOptions { triple: "x86_64-pc-windows-msvc", cpu: "x86-64", elf: false }
+    } else if std.os.linux() {
+        ObjOptions { triple: "x86_64-unknown-linux-gnu", cpu: "x86-64", elf: true }
+    } else {
+        ObjOptions { triple: "arm64-apple-macosx15.0", cpu: "apple-m1", elf: false }
+    }
+}
+
+/// libLLVM >= 18, or `None` where it is missing (a Mac without Homebrew LLVM; never Linux).
+priv fn libllvm_loaded() -> Option<Llvm> {
+    provide { std.os.Libc } { try { Option.Some(libllvm_load()?) } catch { LlvmFault { .. } => Option.None } }
+}
+
+/// Compiles one IR module in memory through `libllvm_compile_units_to_bytes` (module name `<stem>.ll`).
+priv fn libllvm_compile_one(l: Llvm, ir: str, stem: str, o: ObjOptions) -> Vec<u8> fails { LlvmFault } {
+    let units: Vec<EmittedUnit> = [EmittedUnit {
+        name: stem.clone(), ir: ir.clone(), key: compiler.DefHash { a: 0, b: 0, c: 0, d: 0 }, bytes_hex: stem.clone(), shared: [],
+    }]
+    let res = libllvm_compile_units_to_bytes(l, units.view_of(), [0u64], o)?
+    let first = res.pop() ?? LlvmEmitResult.Err { msg: "libLLVM returned no result" }
+    match first {
+        LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+        LlvmEmitResult.Err { msg } => fail LlvmFault { msg }
+    }
+}
+
+/// Whether `loaded` and `requested` currently resolve to the same existing regular file.
+priv fn libllvm_same_file(loaded: str, requested: str) -> bool needs { std.os.Libc } {
+    let .Some(loaded_key) = libllvm_capture_file_key(loaded) else { return false }
+    let .Some(requested_key) = libllvm_capture_file_key(requested) else { return false }
+    libllvm_file_key_matches(loaded_key, requested_key)
+}
+
+priv fn libllvm_has(hay: Vec<u8>, needle: str) -> bool {
+    if needle.len > hay.len() { return false }
+    for i in 0..hay.len() + 1 - needle.len {
+        if for j in 0..needle.len { if hay[i + j] != needle.byte(j) { break false } } else { true } { return true }
+    }
+    false
+}
+
+/// `LLVMParseIRInContext2` (LLVM 22+) does not consume `MemBuf` (`ParseApi.CallerFrees`);
+/// `LLVMParseIRInContext` (LLVM 18–21) consumes it unconditionally on success and error
+/// (`ParseApi.Consumes`). The ownership rule always travels with the exact symbol chosen.
+test "ParseApi selection prefers CallerFrees ParseIRInContext2 and falls back to Consumes ParseIRInContext" {
+    assert libllvm_select_parse_sym(0x1000u64, 0x2000u64)? is ParseApi.CallerFrees { sym } && sym == 0x1000u64
+    assert libllvm_select_parse_sym(0x3000u64, 0u64)? is ParseApi.CallerFrees { sym } && sym == 0x3000u64
+    assert libllvm_select_parse_sym(0u64, 0x4000u64)? is ParseApi.Consumes { sym } && sym == 0x4000u64
+    let missing_err: str = try {
+        let _ = libllvm_select_parse_sym(0u64, 0u64)?
+        ""
+    } catch { LlvmFault { msg } => msg }
+    assert missing_err.contains("LLVMParseIRInContext2") && missing_err.contains("LLVMParseIRInContext")
+}
+
+/// Version floor accepts LLVM 18+ (`LLVMCreateTargetMachineOptions` era) and rejects LLVM < 18.
+test "libLLVM version floor accepts major >= 18 and rejects < 18" {
+    assert MIN_LLVM_MAJOR == 18u32
+    assert !libllvm_version_ok(0u32) && !libllvm_version_ok(15u32) && !libllvm_version_ok(16u32) && !libllvm_version_ok(17u32)
+    assert libllvm_version_ok(18u32) && libllvm_version_ok(19u32) && libllvm_version_ok(21u32)
+    assert libllvm_version_ok(22u32) && libllvm_version_ok(23u32) && libllvm_version_ok(24u32)
+}
+
+/// `libllvm_copy_raw_bytes` returns empty bytes for `len == 0` and rejects `len > 0 && src == 0`,
+/// while `libllvm_make_win_wide_path` encodes UTF-16 NUL-terminated paths into the fixed buffer.
+test "raw buffer copy null guard and WinWidePath UTF-16 packing" {
+    let empty = libllvm_copy_raw_bytes(0u64, 0u64)?
+    assert empty.len() == 0u64
+    let null_err: str = try {
+        let _ = libllvm_copy_raw_bytes(0u64, 16u64)?
+        ""
+    } catch { LlvmFault { msg } => msg }
+    assert null_err.contains("null")
+    let Option.Some(wp) = libllvm_make_win_wide_path("C:/Program Files/LLVM/bin/LLVM-C.dll") else { assert false; return }
+    assert wp.units[0] == 67u16 && wp.units[1] == 58u16 && wp.units[2] == 92u16
+    assert wp.units[36] == 0u16
+}
+
+/// A triple names its own target table (a cross build's, or an arm64 host's); an empty triple falls
+/// back to `PROCESSOR_ARCHITECTURE` on Windows and `host_cpu` on POSIX.
+test "target arch: triple wins, and empty triple checks PROCESSOR_ARCHITECTURE on Windows and host_cpu on POSIX" {
+    assert libllvm_arch_name(libllvm_arch("aarch64-unknown-linux-gnu")) == "AArch64" && libllvm_arch_name(libllvm_arch("arm64-apple-macosx15.0")) == "AArch64"
+    assert libllvm_arch_name(libllvm_arch("x86_64-unknown-linux-gnu")) == "X86" && libllvm_arch_name(libllvm_arch("x86_64-apple-darwin27.0.0")) == "X86"
+    assert libllvm_arch_name(libllvm_arch("i686-pc-linux-gnu")) == "X86"
+    assert libllvm_arch_name(libllvm_arch("wasm32-unknown-unknown")) == "WebAssembly" && libllvm_arch_name(libllvm_arch("wasm32-wasip1")) == "WebAssembly"
+    // Windows host arch detection (target_os = std.os.Os.Windows): ARM64 -> AArch64, AMD64/empty -> X86.
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "ARM64", std.os.CpuArch.X86_64)) == "AArch64"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "arm64", std.os.CpuArch.X86_64)) == "AArch64"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "AMD64", std.os.CpuArch.Aarch64)) == "X86"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "", std.os.CpuArch.Aarch64)) == "X86"
+    // Explicit Windows triple overrides host PROCESSOR_ARCHITECTURE.
+    assert libllvm_arch_name(libllvm_arch_for("x86_64-pc-windows-msvc", std.os.Os.Windows, "ARM64", std.os.CpuArch.Aarch64)) == "X86"
+    assert libllvm_arch_name(libllvm_arch_for("aarch64-pc-windows-msvc", std.os.Os.Windows, "AMD64", std.os.CpuArch.X86_64)) == "AArch64"
+    // Linux and macOS host fallbacks follow host_cpu (ignoring win_proc_arch).
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Linux, "", std.os.CpuArch.X86_64)) == "X86"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Linux, "", std.os.CpuArch.Aarch64)) == "AArch64"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.MacOs, "", std.os.CpuArch.Aarch64)) == "AArch64"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.MacOs, "", std.os.CpuArch.X86_64)) == "X86"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Linux, "ARM64", std.os.CpuArch.X86_64)) == "X86"
+    assert libllvm_arch_name(libllvm_arch_for("x86_64-unknown-linux-gnu", std.os.Os.Linux, "", std.os.CpuArch.Aarch64)) == "X86"
+    // Windows COFF, Mach-O, and WASM triples never run ELF section/structor rewrites.
+    assert libllvm_is_non_elf_triple("x86_64-pc-windows-msvc") && libllvm_is_non_elf_triple("aarch64-pc-windows-msvc")
+    assert libllvm_is_non_elf_triple("arm64-apple-macosx15.0") && libllvm_is_non_elf_triple("wasm32-unknown-unknown")
+    assert !libllvm_is_non_elf_triple("x86_64-unknown-linux-gnu") && !libllvm_is_non_elf_triple("aarch64-unknown-linux-gnu")
+    // A distribution vendor is the same ELF target; an unsupported triple fails closed as non-ELF.
+    assert !libllvm_is_non_elf_triple("x86_64-redhat-linux-gnu") && !libllvm_is_non_elf_triple("aarch64-alpine-linux-musl")
+    assert libllvm_is_non_elf_triple("riscv64-unknown-linux-gnu")
+}
+
+/// Windows `PATH` splitting, absolute-path detection, and the toolchain cache dir.
+test "Windows PATH splitting, absolute paths, and LOCALAPPDATA/USERPROFILE cache dir resolution" {
+    let path_dirs = libllvm_win_path_dirs(" \"C:\\Program Files\\LLVM\\bin\\\"; ;C:\\tools\\llvm\\bin ; ")
+    assert path_dirs.len() == 2u64
+    assert path_dirs[0] == "C:\\Program Files\\LLVM\\bin" && path_dirs[1] == "C:\\tools\\llvm\\bin"
+    assert libllvm_win_is_abs("C:\\Program Files\\LLVM\\bin\\LLVM-C.dll") && libllvm_win_is_abs("\\\\server\\share\\LLVM-C.dll")
+    assert !libllvm_win_is_abs("LLVM-C.dll") && !libllvm_win_is_abs("bin\\LLVM-C.dll")
+    // Each host arch probes its own VS LLVM `bin`, never the other's, through the one search.
+    let arm_dirs = blood.drive_core.windows_llvm_dll_dirs_for("ARM64")
+    assert arm_dirs[1] == "C:\\Program Files\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\ARM64\\bin"
+    assert arm_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\Llvm\\ARM64\\bin")
+    assert arm_dirs.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\ARM64\\bin")
+    assert arm_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\2026\\Community\\VC\\Tools\\Llvm\\ARM64\\bin")
+    assert arm_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\Llvm\\ARM64\\bin")
+    assert !arm_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+    assert !arm_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+    let x64_dirs = blood.drive_core.windows_llvm_dll_dirs_for("AMD64")
+    assert x64_dirs[0] == "C:\\Program Files\\LLVM\\bin"
+    assert x64_dirs[1] == "C:\\Program Files\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin"
+    assert x64_dirs.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+    assert x64_dirs.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\2026\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+    assert !x64_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\Llvm\\ARM64\\bin")
+    assert !x64_dirs.contains("C:\\Program Files\\Microsoft Visual Studio\\2026\\Community\\VC\\Tools\\Llvm\\ARM64\\bin")
+    provide { std.os.Libc } {
+        let probed: Option<Vec<str>> = Option.Some([])
+        let _ = libllvm_win_search_in("", "", "", "", "", "", arm_dirs, LIBLLVM_PE_MACHINE_ARM64, mut probed)
+        let Option.Some(arm_probed) = probed else { assert false; return }
+        assert arm_probed.contains("C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Tools\\Llvm\\ARM64\\bin\\LLVM-C.dll")
+        assert arm_probed.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\ARM64\\bin\\LLVM-C.dll")
+        assert arm_probed.contains("C:\\Program Files\\Microsoft Visual Studio\\2026\\Community\\VC\\Tools\\Llvm\\ARM64\\bin\\LLVM-C.dll")
+        assert !arm_probed.contains("C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\LLVM-C.dll")
+    }
+    // Toolchain cache dir: Windows prefers LOCALAPPDATA -> USERPROFILE -> HOME with native `\`.
+    assert (blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\Users\\Alice\\AppData\\Local\\", user_profile: "C:\\Users\\Alice", home: "/home/alice" }).subdir("toolchain") is .Some("C:\\Users\\Alice\\AppData\\Local\\blood\\cache\\toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows, user_profile: "C:\\Users\\Alice\\", home: "/home/alice" }).subdir("toolchain") is .Some("C:\\Users\\Alice\\.cache\\blood\\toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows, home: "C:\\Users\\Alice" }).subdir("toolchain") is .Some("C:\\Users\\Alice\\.cache\\blood\\toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows }).subdir("toolchain") is .None
+    assert (blood.host.CacheEnv { flavor: .Posix, local_app_data: "C:\\ignored", user_profile: "C:\\ignored2", home: "/home/alice/" }).subdir("toolchain") is .Some("/home/alice/.cache/blood/toolchain")
+}
+
+/// Quoted Windows `PATH` entries keep embedded `;` intact, while bare or incomplete UNC and device
+/// prefixes are rejected by `libllvm_win_is_abs`, `libllvm_win_path_dirs`, and `libllvm_win_load_flags`.
+test "Windows PATH preserves quoted semicolons and rejects incomplete UNC and device prefixes" {
+    let quoted = libllvm_win_path_dirs(" \"C:\\Program Files;v2\\bin\\\" ; C:\\tools\\llvm\\bin ")
+    assert quoted.len() == 2u64
+    assert quoted[0u64] == "C:\\Program Files;v2\\bin" && quoted[1u64] == "C:\\tools\\llvm\\bin"
+    let single_quoted = libllvm_win_path_dirs("\"C:\\Program Files;v2\\bin\"")
+    assert single_quoted.len() == 1u64 && single_quoted[0u64] == "C:\\Program Files;v2\\bin"
+    assert !libllvm_win_is_abs("\\\\") && !libllvm_win_is_abs("//")
+    assert !libllvm_win_is_abs("\\\\srv") && !libllvm_win_is_abs("\\\\srv\\")
+    assert !libllvm_win_is_abs("\\\\?\\") && !libllvm_win_is_abs("\\\\.\\")
+    assert !libllvm_win_is_abs("\\\\?\\C:") && !libllvm_win_is_abs("\\\\?\\UNC\\srv")
+    assert libllvm_win_is_abs("C:\\") && libllvm_win_is_abs("\\\\?\\C:\\LLVM\\bin") && libllvm_win_is_abs("\\\\?\\UNC\\srv\\share")
+    assert libllvm_win_load_flags("\\\\") == 0x1000u32 && libllvm_win_load_flags("//") == 0x1000u32
+    assert libllvm_win_load_flags("\\\\srv") == 0x1000u32 && libllvm_win_load_flags("\\\\?\\") == 0x1000u32
+    let kept = libllvm_win_path_dirs("\\\\;//;\\\\srv;\\\\srv\\;\\\\?\\;\\\\.\\;\\\\?\\C:;\\\\?\\UNC\\srv;\"C:\\LLVM\\bin\";\\\\srv\\share\\llvm\\;C:\\")
+    assert kept.len() == 3u64
+    assert kept[0u64] == "C:\\LLVM\\bin" && kept[1u64] == "\\\\srv\\share\\llvm" && kept[2u64] == "C:\\"
+}
+
+/// Verbatim drive (`\\?\C:\`), verbatim UNC (`\\?\UNC\srv\share\`), and UNC share
+/// (`\\server\share\`) roots keep their trailing `\` when trimmed, while subdirectory entries trim
+/// trailing `\` and drive/POSIX roots stay intact across PATH splitting, joining, parent lookup,
+/// equality, and `libllvm_win_search_in`.
+test "Windows trimming preserves verbatim drive and UNC share roots" {
+    assert libllvm_win_is_abs("\\\\?\\C:\\") && libllvm_win_is_abs("\\\\server\\share\\")
+    assert libllvm_win_is_abs("\\\\?\\UNC\\srv\\share\\")
+    let roots = libllvm_win_path_dirs("\\\\?\\C:\\;\\\\?\\C:\\\\;\\\\?\\C:\\LLVM\\bin\\;\\\\server\\share\\;\\\\server\\share\\\\;\\\\?\\UNC\\srv\\share\\;\\\\?\\C:;\\\\srv\\;C:\\LLVM\\bin\\;C:\\")
+    assert roots.len() == 8u64
+    assert roots[0u64] == "\\\\?\\C:\\" && roots[1u64] == "\\\\?\\C:\\"
+    assert roots[2u64] == "\\\\?\\C:\\LLVM\\bin"
+    assert roots[3u64] == "\\\\server\\share\\" && roots[4u64] == "\\\\server\\share\\"
+    assert roots[5u64] == "\\\\?\\UNC\\srv\\share\\"
+    assert roots[6u64] == "C:\\LLVM\\bin" && roots[7u64] == "C:\\"
+    assert libllvm_win_join("\\\\?\\C:\\", "LLVM-C.dll") == "\\\\?\\C:\\LLVM-C.dll"
+    assert libllvm_win_join("\\\\?\\C:\\LLVM\\bin\\", "LLVM-C.dll") == "\\\\?\\C:\\LLVM\\bin\\LLVM-C.dll"
+    assert libllvm_win_join("\\\\server\\share\\", "LLVM-C.dll") == "\\\\server\\share\\LLVM-C.dll"
+    assert libllvm_parent_dir("\\\\?\\C:\\clang.exe") == Option.Some("\\\\?\\C:\\")
+    assert libllvm_parent_dir("\\\\?\\C:\\LLVM\\bin\\clang.exe") == Option.Some("\\\\?\\C:\\LLVM\\bin")
+    assert libllvm_parent_dir("\\\\server\\share\\clang.exe") == Option.Some("\\\\server\\share\\")
+    assert libllvm_parent_dir("\\\\?\\UNC\\srv\\share\\clang.exe") == Option.Some("\\\\?\\UNC\\srv\\share\\")
+    assert libllvm_parent_dir("C:\\clang.exe") == Option.Some("C:\\")
+    assert libllvm_parent_dir("/usr/lib/libLLVM.so") == Option.Some("/usr/lib")
+    assert libllvm_parent_dir("/") == Option.Some("/")
+    assert libllvm_win_paths_equal("\\\\?\\C:\\", "C:\\")
+    assert libllvm_win_paths_equal("\\\\server\\share\\", "\\\\SERVER\\share\\\\")
+    assert libllvm_win_paths_equal("\\\\?\\UNC\\srv\\share\\", "\\\\srv\\share\\")
+    // Avoid live UNC/SMB lookups or probing `C:\` on Windows; the pure helpers above run everywhere.
+    if std.os.target_os() != 2u8 {
+        provide { std.os.Libc } {
+            let probed: Option<Vec<str>> = Option.Some([])
+            let _ = libllvm_win_search_in(
+                "",
+                "",
+                "",
+                "",
+                "",
+                "\\\\?\\C:\\",
+                ["\\\\?\\C:\\", "\\\\?\\C:\\LLVM\\bin\\", "\\\\server\\share\\", "\\\\?\\C:"],
+                0u16,
+                mut probed,
+            )
+            let Option.Some(paths) = probed else { assert false; return }
+            assert paths.len() == 4u64
+            assert paths.contains("\\\\?\\C:\\scoop\\apps\\llvm\\current\\bin\\LLVM-C.dll")
+            assert paths.contains("\\\\?\\C:\\LLVM-C.dll")
+            assert paths.contains("\\\\?\\C:\\LLVM\\bin\\LLVM-C.dll")
+            assert paths.contains("\\\\server\\share\\LLVM-C.dll")
+            let unc_probed: Option<Vec<str>> = Option.Some([])
+            let _ = libllvm_win_search_in("", "", "", "", "", "\\\\server\\share\\", [], 0u16, mut unc_probed)
+            let Option.Some(unc_paths) = unc_probed else { assert false; return }
+            assert unc_paths.len() == 1u64
+            assert unc_paths[0u64] == "\\\\server\\share\\scoop\\apps\\llvm\\current\\bin\\LLVM-C.dll"
+        }
+    }
+}
+
+/// A wasm32 module goes through the WebAssembly target table in this process too (static
+/// relocations, no ELF sections), and the object it writes is a WebAssembly object.
+test "libLLVM compiles a wasm32 module to a WebAssembly object" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let ir = "target triple = \"wasm32-unknown-unknown\"\ndefine i32 @b2_add(i32 %a, i32 %b) {\n  %c = add i32 %a, %b\n  ret i32 %c\n}\n"
+        let o = ObjOptions { triple: "wasm32-unknown-unknown", cpu: "generic", elf: false, level: 0 }
+        let obj = libllvm_compile_one(l, ir, "w", o)?
+        assert obj.len() > 8 && obj[0] == 0x00u8 && obj[1] == 0x61u8 && obj[2] == 0x73u8 && obj[3] == 0x6du8
+        // `-msimd128` (`+simd128`) reaches the WebAssembly target machine: the 128-bit add is a
+        // vector instruction with it and a scalarized sequence without, so the two objects differ.
+        let simd_ir = "target triple = \"wasm32-unknown-unknown\"\ndefine <4 x i32> @b2_vadd(<4 x i32> %a, <4 x i32> %b) {\n  %c = add <4 x i32> %a, %b\n  ret <4 x i32> %c\n}\n"
+        let simd = ObjOptions { triple: "wasm32-unknown-unknown", cpu: "generic", features: "+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", elf: false, level: 0 }
+        let vs = libllvm_compile_one(l, simd_ir, "v", simd)?
+        assert vs.len() > 8 && vs[0] == 0x00u8 && vs[1] == 0x61u8
+        assert vs != libllvm_compile_one(l, simd_ir, "v", o)?
+    }
+}
+
+test "libLLVM loads dynamically and compiles one module to the same bytes twice, a section per definition" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        assert l.major >= MIN_LLVM_MAJOR
+        assert (l.parse is .Consumes) == (l.major < 22)
+        let a = libllvm_compile_one(l, libllvm_sample_ir(libllvm_host()), "a", libllvm_host())?
+        let b = libllvm_compile_one(l, libllvm_sample_ir(libllvm_host()), "a", libllvm_host())?
+        assert a.len() > 64 && a == b && libllvm_has(a, "blood_add") && !libllvm_has(a, "inl")
+        if std.os.linux() { for s in [".text.blood_add", ".data.rel.ro.tbl", ".rodata.msg", ".rodata.loc", ".data..Lhid", ".init_array", ".tbss.counter", ".data.seen", ".rodata.str1.1"] { assert libllvm_has(a, s) }; assert !libllvm_has(a, ".ctors") }
+    }
+}
+
+/// `libllvm_compile_units_to_bytes` compiles deterministically, surfaces parse faults cleanly,
+/// supports Windows COFF without ELF `.init_array` rewrites, and keeps one LLVM context per worker.
+test "libllvm_compile_units_to_bytes compiles cleanly, keeps COFF clean, and compiles units in parallel in index order" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = libllvm_host()
+        let ir = libllvm_sample_ir(host)
+        let from_mem = libllvm_compile_one(l, ir, "a", host)?
+        assert from_mem.len() > 64u64 && from_mem == libllvm_compile_one(l, ir, "a", host)?
+        // Fault path in `libllvm_compile_units_to_bytes` surfaces LLVM's message cleanly (no leak or double-free).
+        let bad_msg: str = try { let _ = libllvm_compile_one(l, "define i64 @broken( {", "bad", host)?; "" } catch { LlvmFault { msg } => msg }
+        assert bad_msg.contains("bad.ll")
+        // Windows COFF object emitted in memory: valid AMD64 COFF magic (0x8664 LE), never `.init_array`
+        // even when `elf: true` is erroneously set on ObjOptions.
+        let win_opts = ObjOptions { triple: "x86_64-pc-windows-msvc", cpu: "x86-64", elf: true, level: 0 }
+        let win_ir = libllvm_sample_ir(win_opts)
+        let coff_vec = libllvm_compile_one(l, win_ir, "win", win_opts)?
+        assert coff_vec.len() > 64u64 && coff_vec[0] == 0x64u8 && coff_vec[1] == 0x86u8
+        assert !libllvm_has(coff_vec, ".init_array") && !libllvm_has(coff_vec, ".ctors")
+        // `libllvm_compile_units_to_bytes` across `PoolTasks`: every worker owns its `LLVMContextRef` and
+        // `LLVMTargetMachineRef`, and the results follow `unit_indices` (here out of order), never
+        // completion order, byte for byte what one serial compile of each unit writes.
+        let units: Vec<EmittedUnit> = []
+        for idx in 0u64..6u64 {
+            let mod_ir = "target triple = \"${host.triple}\"\ndefine i64 @par_fn_$idx(i64 %x) {\n  %r = add i64 %x, $idx\n  ret i64 %r\n}\n"
+            units.push(EmittedUnit { name: "par_$idx", ir: mod_ir, key: compiler.DefHash { a: idx, b: 0, c: 0, d: 0 }, bytes_hex: "par_$idx", shared: [] })
+        }
+        let order: Vec<u64> = [5u64, 2u64, 0u64, 4u64, 1u64, 3u64]
+        let par_bytes = libllvm_compile_units_to_bytes(l, units.view_of(), order.view_of(), host)?
+        assert par_bytes.len() == 6u64
+        for k in 0u64..6u64 {
+            let idx = order[k]
+            let serial_vec = libllvm_compile_one(l, units[idx].ir, "par_$idx", host)?
+            let mem_vec: Vec<u8> = match par_bytes[k] {
+                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Err { .. } => []
+            }
+            assert mem_vec.len() > 32u64 && mem_vec == serial_vec && libllvm_has(mem_vec, "par_fn_$idx")
+        }
+    }
+}
+
+/// The process holds one handle reference: libLLVM joins the global scope on POSIX (`RTLD_DEFAULT`)
+/// and stays loaded on Windows (`GetModuleHandleA`), so a second `libllvm_load()` reuses it.
+test "a second libLLVM load reuses the process's one handle" {
+    provide { std.os.Libc } {
+        let Option.Some(first) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let Option.Some(second) = libllvm_loaded() else { assert !std.os.linux(); return }
+        assert first.major >= MIN_LLVM_MAJOR && second.major == first.major && second.minor == first.minor && second.patch == first.patch
+        let at: u64 = if std.os.target_os() == 2u8 {
+            provide { WinLibllvmOs } {
+                let hm = libllvm_opt_ptr_raw(WinLibllvmOs.get_module_handle("LLVM-C.dll"))
+                if hm != 0u64 { libllvm_opt_ptr_raw(WinLibllvmOs.get_proc_address(hm, "LLVMGetVersion")) } else { 0u64 }
+            }
+        } else {
+            let anywhere: u64 = if std.os.linux() { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFEu64 }
+            provide { LibllvmOs } { LibllvmOs.dlsym(anywhere, "LLVMGetVersion") }
+        }
+        assert at != 0u64
+    }
+}
+
+/// LLVM's message for `ir`, or `""` when it compiled cleanly to non-empty object bytes.
+priv fn libllvm_fault(l: Llvm, ir: str, stem: str) -> str {
+    try {
+        let obj = libllvm_compile_one(l, ir, stem, libllvm_host())?
+        if obj.len() == 0u64 { "libLLVM returned empty bytes" } else { "" }
+    } catch { LlvmFault { msg } => msg }
+}
+
+test "compile brings back LLVM's parse and verify faults and emits no bytes for them" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        assert libllvm_fault(l, "define i64 @f( {", "j1").contains("j1.ll")
+        let bad = "define i32 @f() {\nentry:\n  br label %b\nb:\n  ret i32 %x\nc:\n  %x = add i32 1, 2\n  br label %b\n}\n"
+        assert libllvm_fault(l, bad, "j3").contains("dominate")
+        assert libllvm_fault(l, libllvm_sample_ir(libllvm_host()), "j0") == ""
+    }
+}
+
+test "a constructor lands in .init_array on ELF and __mod_init_func on Mach-O, and the linked program runs it" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        if std.os.target_os() == 2u8 { return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_ctor")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ir = "target triple = \"${libllvm_host().triple}\"\n@flag = internal global i32 0\n"
+        ir.push("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init, ptr null }]\n")
+        ir.push("define internal void @init() {\n  store i32 42, ptr @flag\n  ret void\n}\n")
+        ir.push("define i32 @main() {\n  %v = load i32, ptr @flag\n  ret i32 %v\n}\n")
+        let obj = libllvm_compile_one(l, ir, "ctor", libllvm_host())?
+        std.os.replace_file("$dir/ctor.o", obj.view_of(), std.os.Durability.RenameOnly)?
+        if std.os.linux() { assert libllvm_has(obj, ".init_array") && !libllvm_has(obj, ".ctors") } else { assert libllvm_has(obj, "__mod_init_func") }
+        let out: std.sys.Output = provide { std.sys.SystemProcess } {
+            let link = std.sys.command("cc")
+            for a in ["$dir/ctor.o", "-o", "$dir/ctor"] { std.sys.arg(mut link, a) }
+            assert std.sys.Process.run_status(link)?.status.eq(std.sys.Exit.Code { code: 0 })
+            std.sys.Process.run_status(std.sys.command("$dir/ctor"))?
+        }
+        assert out.status.eq(std.sys.Exit.Code { code: 42 })
+    }
+}
+
+/// `a * b + c` in doubles: plain, as Blood emits it, or with `flag` (`contract` is what would fuse).
+priv fn libllvm_mad_ir(o: ObjOptions, flag: str) -> str {
+    "target triple = \"${o.triple}\"\ndefine double @mad(double %a, double %b, double %c) {\n  %m = fmul $flag double %a, %b\n  %s = fadd $flag double %m, %c\n  ret double %s\n}\n"
+}
+
+test "a Release compile (-O3, an FMA-capable CPU) keeps a * b + c unfused, as -ffp-contract=off, and its bytes the same twice" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let o = ObjOptions { level: 3, cpu: if std.os.linux() || std.os.target_os() == 2u8 { "x86-64-v3" } else { "apple-m1" }, ..libllvm_host() }
+        let s = ObjOptions { asm: true, ..o.clone() }
+        let plain = libllvm_compile_one(l, libllvm_mad_ir(s, ""), "plain", s)?
+        let fused = libllvm_compile_one(l, libllvm_mad_ir(s, "contract"), "fused", s)?
+        assert !libllvm_has(plain, "fmadd") && libllvm_has(plain, "mul") && libllvm_has(fused, "fmadd")
+        let a = libllvm_compile_one(l, libllvm_sample_ir(o), "a", o)?
+        let b = libllvm_compile_one(l, libllvm_sample_ir(o), "a", o)?
+        assert a.len() > 64 && a == b && libllvm_has(a, "blood_add") && !libllvm_has(a, "inl")
+    }
+}
+
+test "ELF constructors sort by numeric priority in five digits, and a folded null ctor is skipped" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        if !std.os.linux() { return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_prio")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ir = "target triple = \"${libllvm_host().triple}\"\n@trace = internal global [2 x i32] zeroinitializer\n@n = internal global i32 0\n"
+        ir.push("@llvm.global_ctors = appending global [3 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 101, ptr @late, ptr null }, { i32, ptr, ptr } { i32 99, ptr @early, ptr null }, { i32, ptr, ptr } { i32 100, ptr null, ptr null }]\n")
+        ir.push("define internal void @early() {\n  %i = load i32, ptr @n\n  %p = getelementptr inbounds [2 x i32], ptr @trace, i64 0, i32 %i\n  store i32 1, ptr %p\n  %j = add i32 %i, 1\n  store i32 %j, ptr @n\n  ret void\n}\n")
+        ir.push("define internal void @late() {\n  %i = load i32, ptr @n\n  %p = getelementptr inbounds [2 x i32], ptr @trace, i64 0, i32 %i\n  store i32 2, ptr %p\n  %j = add i32 %i, 1\n  store i32 %j, ptr @n\n  ret void\n}\n")
+        ir.push("define i32 @main() {\n  %a = load i32, ptr @trace\n  %bp = getelementptr inbounds [2 x i32], ptr @trace, i64 0, i32 1\n  %b = load i32, ptr %bp\n  %r = mul i32 %a, 10\n  %s = add i32 %r, %b\n  ret i32 %s\n}\n")
+        let obj = libllvm_compile_one(l, ir, "prio", libllvm_host())?
+        std.os.replace_file("$dir/prio.o", obj.view_of(), std.os.Durability.RenameOnly)?
+        assert libllvm_has(obj, ".init_array.00099") && libllvm_has(obj, ".init_array.00101")
+        assert !libllvm_has(obj, ".init_array.00100") && !libllvm_has(obj, ".init_array.99")
+        let out: std.sys.Output = provide { std.sys.SystemProcess } {
+            let link = std.sys.command("cc")
+            for a in ["$dir/prio.o", "-o", "$dir/prio"] { std.sys.arg(mut link, a) }
+            assert std.sys.Process.run_status(link)?.status.eq(std.sys.Exit.Code { code: 0 })
+            std.sys.Process.run_status(std.sys.command("$dir/prio"))?
+        }
+        assert out.status.eq(std.sys.Exit.Code { code: 12 })
+    }
+}
+
+test "ELF structors skips zeroinitializer, poison priority, and poison fn entries without crashing" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        if !std.os.linux() { return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_zctor")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ir = "target triple = \"${libllvm_host().triple}\"\n@flag = internal global i32 0\n"
+        ir.push("@llvm.global_ctors = appending global [4 x { i32, ptr, ptr }] [{ i32, ptr, ptr } zeroinitializer, { i32, ptr, ptr } { i32 poison, ptr @bad, ptr null }, { i32, ptr, ptr } { i32 100, ptr poison, ptr null }, { i32, ptr, ptr } { i32 65535, ptr @good, ptr null }]\n")
+        ir.push("define internal void @bad() {\n  store i32 99, ptr @flag\n  ret void\n}\n")
+        ir.push("define internal void @good() {\n  store i32 7, ptr @flag\n  ret void\n}\n")
+        ir.push("define i32 @main() {\n  %v = load i32, ptr @flag\n  ret i32 %v\n}\n")
+        let obj = libllvm_compile_one(l, ir, "zctor", libllvm_host())?
+        std.os.replace_file("$dir/zctor.o", obj.view_of(), std.os.Durability.RenameOnly)?
+        let out: std.sys.Output = provide { std.sys.SystemProcess } {
+            let link = std.sys.command("cc")
+            for a in ["$dir/zctor.o", "-o", "$dir/zctor"] { std.sys.arg(mut link, a) }
+            assert std.sys.Process.run_status(link)?.status.eq(std.sys.Exit.Code { code: 0 })
+            std.sys.Process.run_status(std.sys.command("$dir/zctor"))?
+        }
+        assert out.status.eq(std.sys.Exit.Code { code: 7 })
+    }
+}
+
+test "compile skips per-symbol section for non-UTF-8 ELF names and rejects out-of-range opt levels" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let ir_non_utf8 = "target triple = \"${libllvm_host().triple}\"\n@\"bad\\FFname\" = global i64 1\ndefine i64 @ok_fn() {\n  ret i64 1\n}\n"
+        assert libllvm_compile_one(l, ir_non_utf8, "non_utf8", libllvm_host())?.len() > 0u64
+        // `LIBLLVM_LEVEL_OZ` (6) is the last valid level, so 7 is the first out of range.
+        for bad_lvl in [-1i32, LIBLLVM_LEVEL_OZ + 1i32, 99i32] {
+            let opts = ObjOptions { level: bad_lvl, ..libllvm_host() }
+            let msg: str = try { let _ = libllvm_compile_one(l, ir_non_utf8, "lvl", opts)?; "" } catch { LlvmFault { msg } => msg }
+            assert msg.contains("invalid LLVM optimization level")
+        }
+    }
+}
+
+/// `libllvm_ensure_target` publishes each initialized backend's bit in `RtRoot[ROOT_LIBLLVM_TARGETS]`
+/// after all five `LLVMInitialize<Arch>*` calls succeed, with `LIBLLVM_ARCH_LOCK` cleared.
+test "libllvm_ensure_target tracks initialized arch bitmask in RtRoot and stays idempotent" {
+    let bx = libllvm_arch_bit(LlvmArch.X86)
+    let ba = libllvm_arch_bit(LlvmArch.AArch64)
+    let bw = libllvm_arch_bit(LlvmArch.WebAssembly)
+    assert bx != 0u32 && ba != 0u32 && bw != 0u32
+    assert (bx & ba) == 0u32 && (bx & bw) == 0u32 && (ba & bw) == 0u32
+    assert ((bx | ba | bw) & LIBLLVM_ARCH_LOCK) == 0u32
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        let host_bit = libllvm_arch_bit(libllvm_arch(""))
+        let m1 = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        assert (m1 & host_bit) != 0u32 && (m1 & LIBLLVM_ARCH_LOCK) == 0u32
+        libllvm_ensure_target(l, "wasm32-unknown-unknown")?
+        let m2 = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        assert (m2 & host_bit) != 0u32 && (m2 & bw) != 0u32 && (m2 & LIBLLVM_ARCH_LOCK) == 0u32
+        libllvm_ensure_target(l, "wasm32-unknown-unknown")?
+        assert std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) == m2
+    }
+}
+
+test "Windows LoadLibraryExW uses safe 0x1100/0x1000 flags and BLOOD_LIBLLVM short-circuits PATH scan" {
+    assert libllvm_win_load_flags("C:\\Program Files\\LLVM\\bin\\LLVM-C.dll") == 0x1100u32
+    assert libllvm_win_load_flags("\\\\server\\share\\LLVM-C.dll") == 0x1100u32
+    assert libllvm_win_load_flags("LLVM-C.dll") == 0x1000u32
+    assert libllvm_win_load_flags("bin\\LLVM-C.dll") == 0x1000u32
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_override")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let override_dll = "$dir/LLVM-C.dll"
+        let payload: [u8; 8] = [0x4du8, 0x5au8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+        std.os.replace_file(override_dll, payload, std.os.Durability.RenameOnly)?
+        let none: Option<Vec<str>> = Option.None
+        let found = libllvm_win_search_in(
+            override_dll,
+            "",
+            "",
+            "/nonexistent/path/one;/nonexistent/path/two",
+            "",
+            "",
+            blood.drive_core.windows_llvm_dll_dirs_for("AMD64"),
+            0u16,
+            mut none,
+        )
+        let Option.Some(loc) = found else { assert false; return }
+        assert loc.path == override_dll && loc.size == 8u64
+        let found2 = libllvm_win_search_in("", override_dll, "", "/nonexistent/path/one", "", "", [], 0u16, mut none)
+        let Option.Some(loc2) = found2 else { assert false; return }
+        assert loc2.path == override_dll && loc2.size == 8u64
+        // Relative override that cannot be resolved to an existing absolute file is rejected cleanly.
+        assert libllvm_resolve_override("definitely-missing-relative-LLVM-C.dll") == ""
+        assert libllvm_win_search_in("definitely-missing-relative-LLVM-C.dll", "", "", "", "", "", [], 0u16, mut none) is Option.None
+    }
+}
+
+test "Windows 32-bit WOW64 arch detection and PE COFF Machine validation skip wrong-arch LLVM-C.dll" {
+    // 32-bit WOW64 shells: PROCESSOR_ARCHITEW6432=ARM64 identifies an ARM64 Windows host.
+    assert libllvm_effective_win_arch("ARM64", "") == "ARM64"
+    assert libllvm_effective_win_arch("AMD64", "ARM64") == "ARM64"
+    assert libllvm_effective_win_arch("x86", "arm64") == "arm64"
+    assert libllvm_effective_win_arch("AMD64", "") == "AMD64"
+    assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, libllvm_effective_win_arch("AMD64", "ARM64"), std.os.CpuArch.X86_64)) == "AArch64"
+
+    // Minimal valid PE header with e_lfanew = 0x80 and COFF Machine = 0x8664 or 0xAA64.
+    let pe_x64: Vec<u8> = Vec.filled<u8>(0x90u64, 0u8)
+    pe_x64[0u64] = 0x4Du8; pe_x64[1u64] = 0x5Au8
+    pe_x64[0x3Cu64] = 0x80u8
+    pe_x64[0x80u64] = 0x50u8; pe_x64[0x81u64] = 0x45u8
+    pe_x64[0x84u64] = 0x64u8; pe_x64[0x85u64] = 0x86u8
+    assert libllvm_pe_machine_from_bytes(pe_x64.view_of()) == Option.Some(0x8664u16)
+
+    let pe_arm: Vec<u8> = pe_x64.clone()
+    pe_arm[0x84u64] = 0x64u8; pe_arm[0x85u64] = 0xAAu8
+    assert libllvm_pe_machine_from_bytes(pe_arm.view_of()) == Option.Some(0xAA64u16)
+
+    // Truncated / non-MZ / non-PE inputs return None safely.
+    assert libllvm_pe_machine_from_bytes([0x4Du8, 0x5Au8]) is Option.None
+    let bad_sig: Vec<u8> = pe_x64.clone()
+    bad_sig[0x80u64] = 0x00u8
+    assert libllvm_pe_machine_from_bytes(bad_sig.view_of()) is Option.None
+
+    // Process self-image Machine wins over PROCESSOR_ARCHITECTURE (critical under Prism x64 emulation).
+    assert libllvm_win_expected_machine_from(Option.Some(0x8664u16), "ARM64") == 0x8664u16
+    assert libllvm_win_expected_machine_from(Option.Some(0xAA64u16), "AMD64") == 0xAA64u16
+    assert libllvm_win_expected_machine_from(Option.None, "ARM64") == 0xAA64u16
+    assert libllvm_win_expected_machine_from(Option.None, "AMD64") == 0x8664u16
+
+    // Candidate matching skips wrong-arch and invalid DLLs.
+    assert libllvm_win_dll_machine_matches(Option.Some(0xAA64u16), 0xAA64u16)
+    assert !libllvm_win_dll_machine_matches(Option.Some(0x8664u16), 0xAA64u16)
+    assert !libllvm_win_dll_machine_matches(Option.None, 0xAA64u16)
+
+    // On-disk libllvm_probe_win_dll skips wrong-arch DLL and accepts matching-arch DLL.
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_pe_mach")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let x64_path = "$dir/x64_LLVM-C.dll"
+        let arm_path = "$dir/arm_LLVM-C.dll"
+        std.os.replace_file(x64_path, pe_x64.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(arm_path, pe_arm.view_of(), std.os.Durability.RenameOnly)?
+        assert libllvm_probe_win_dll(x64_path.clone(), 0xAA64u16) is Option.None
+        assert libllvm_probe_win_dll(arm_path.clone(), 0x8664u16) is Option.None
+        assert libllvm_probe_win_dll(arm_path, 0xAA64u16) is Option.Some
+        assert libllvm_probe_win_dll(x64_path, 0x8664u16) is Option.Some
+    }
+}
+
+test "A22-P1-2: Windows PATH skips relative entries, USERPROFILE requires qualification, and .. overrides resolve" {
+    // Relative PATH entries ('.', '.\llvm\bin', '..\llvm\bin', drive-relative, rooted-no-drive) are skipped.
+    let filtered = libllvm_win_path_dirs(".;.\\llvm\\bin;..\\llvm\\bin;llvm\\bin;C:rel;\\rooted;\"C:\\LLVM\\bin\\\"")
+    assert filtered.len() == 1u64 && filtered[0u64] == "C:\\LLVM\\bin"
+
+    // Dot-segment detection and safe LoadLibraryExW flag gating.
+    assert libllvm_has_dot_segment("C:\\llvm\\..\\llvm\\LLVM-C.dll")
+    assert libllvm_has_dot_segment("C:\\llvm\\.\\LLVM-C.dll")
+    assert libllvm_has_dot_segment("/tmp/sub/../LLVM-C.dll")
+    assert !libllvm_has_dot_segment("C:\\Program Files\\LLVM\\bin\\LLVM-C.dll")
+    assert !libllvm_has_dot_segment("/tmp/blood_libllvm_override/LLVM-C.dll")
+    assert libllvm_win_load_flags("C:\\llvm\\..\\llvm\\LLVM-C.dll") == 0x1000u32
+
+    // Bare BLOOD_CC has no parent dir so it never resolves against CWD; a relative USERPROFILE is
+    // never probed, and one with `..` segments never as written.
+    assert libllvm_parent_dir("clang.exe") is Option.None
+    provide { std.os.Libc } {
+        let rel: Option<Vec<str>> = Option.Some([])
+        let _ = libllvm_win_search_in("", "", "clang.exe", "", "", "relative\\user", [], 0u16, mut rel)
+        assert rel is Option.Some(paths) && paths.len() == 0u64
+        let dot: Option<Vec<str>> = Option.Some([])
+        let _ = libllvm_win_search_in("", "", "", "", "", "C:\\Users\\..\\Alice", [], 0u16, mut dot)
+        assert dot is Option.Some(paths) && !paths.contains("C:\\Users\\..\\Alice\\scoop\\apps\\llvm\\current\\bin\\LLVM-C.dll")
+    }
+
+    // An absolute override containing `..` segments resolves cleanly to a dot-free absolute path,
+    // while a clean absolute path without `.`/`..` is preserved verbatim.
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_dotdot")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let sub = "$dir/sub"
+        std.os.mkdir_all(sub)?
+        let dll = "$dir/LLVM-C.dll"
+        let payload: [u8; 8] = [0x4du8, 0x5au8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+        std.os.replace_file(dll, payload, std.os.Durability.RenameOnly)?
+
+        assert libllvm_resolve_override(dll) == dll
+        let dotdot = "$sub/../LLVM-C.dll"
+        let resolved = libllvm_resolve_override(dotdot)
+        assert resolved != "" && !libllvm_has_dot_segment(resolved) && resolved.ends_with("LLVM-C.dll")
+
+        let none: Option<Vec<str>> = Option.None
+        let located = libllvm_win_search_in(dotdot, "", "", ".;.\\llvm\\bin", "", ".", [], 0u16, mut none)
+        let Option.Some(loc) = located else { assert false; return }
+        assert loc.path == resolved && loc.size == 8u64
+
+        // Bare BLOOD_CC=clang.exe + relative PATH entries never resolve against CWD.
+        assert libllvm_win_search_in("", "", "clang.exe", ".;.\\llvm\\bin", "", ".", [], 0u16, mut none) is Option.None
+    }
+}
+
+test "libllvm_win_search_in unifies Windows discovery, diagnostics probed list, and cross-OS /tmp fixtures" {
+    // Unified search collects exact probed paths in priority order on miss and formats LlvmFault.msg.
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_ssot")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let miss_dir = "$dir/miss_llvm"
+        std.os.mkdir_all(miss_dir)?
+        let probed: Option<Vec<str>> = Option.Some([])
+        let res = libllvm_win_search_in(
+            "",
+            "",
+            "$dir/cc_bin/clang.exe",
+            "",
+            "$dir/self_bin/blood.exe",
+            "$dir/fake_up",
+            [miss_dir.clone()],
+            0u16,
+            mut probed,
+        )
+        assert res is Option.None
+        let Option.Some(paths) = probed else { assert false; return }
+        assert paths.len() == 4u64
+        assert paths[0].ends_with("LLVM-C.dll") && paths[0].contains("cc_bin")
+        assert paths[1].ends_with("LLVM-C.dll") && paths[1].contains("self_bin")
+        assert paths[2].ends_with("LLVM-C.dll") && paths[2].contains("scoop")
+        assert paths[3].ends_with("LLVM-C.dll") && paths[3].contains("miss_llvm")
+        let msg = libllvm_win_not_found_msg(paths)
+        assert msg.contains("probed:") && msg.contains("miss_llvm")
+        assert libllvm_win_not_found_msg([]).contains("usual paths")
+
+        // Cross-OS `/tmp/...` fixture in `llvm_dirs` resolves cleanly on Linux/macOS and native Windows.
+        let hit_dir = "$dir/hit_llvm"
+        std.os.mkdir_all(hit_dir)?
+        let hit_dll = "$hit_dir/LLVM-C.dll"
+        let payload: [u8; 8] = [0x4du8, 0x5au8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+        std.os.replace_file(hit_dll, payload, std.os.Durability.RenameOnly)?
+        let none_opt: Option<Vec<str>> = Option.None
+        let hit = libllvm_win_search_in("", "", "", "", "", "", [hit_dir], 0u16, mut none_opt)
+        assert hit is Option.Some(loc) && loc.size == 8u64 && loc.path.ends_with("LLVM-C.dll")
+    }
+}
+
+/// Whether the machine-reusing batch wrote exactly the bytes a fresh machine writes for `u` at
+/// `level`.
+priv fn libllvm_tier_matches(l: Llvm, u: EmittedUnit, level: i32, base: ObjOptions, reused: Vec<u8>) -> bool fails { LlvmFault } {
+    let at_level = ObjOptions {
+        triple: base.triple.clone(), cpu: base.cpu.clone(), features: base.features.clone(),
+        elf: base.elf, level, verify: base.verify, asm: base.asm,
+    }
+    let fresh = libllvm_compile_one(l, u.ir, u.bytes_hex, at_level)?
+    reused.len() > 32u64 && reused == fresh
+}
+
+/// A batch's tiles are stolen heaviest IR first, every position exactly once: pure arithmetic over
+/// the measured sizes, so every host orders the same batch the same way and no worker can be left
+/// with the small tier-shaped tail.
+test "libllvm_lpt_order sorts a batch heaviest first, covers every position once, and is pure" {
+    let sizes: Vec<u64> = [900u64, 100u64, 100u64, 400u64, 50u64, 10u64]
+    let order = libllvm_lpt_order(sizes.view_of())
+    assert order.len() == sizes.len()
+    // Heaviest first, ties by the lower position.
+    let expected: Vec<u64> = [0u64, 3u64, 1u64, 2u64, 4u64, 5u64]
+    for i in 0..expected.len() { assert order[i] == expected[i] }
+    let seen = Set.new<u64>()
+    for pos in order { assert seen.insert(pos) }
+    // Pure inputs, pure answer.
+    let again = libllvm_lpt_order(sizes.view_of())
+    for i in 0..order.len() { assert again[i] == order[i] }
+    // A single-module batch and an empty one never invent an order.
+    assert libllvm_lpt_order([7u64]).len() == 1u64
+    let empty: Vec<u64> = []
+    assert libllvm_lpt_order(empty.view_of()).len() == 0u64
+    // Above the 256-item stack sort tier: heavy ties and u64 extremes still sort deterministically.
+    let big_n: u64 = 300u64
+    let big: Vec<u64> = Vec.with_capacity(big_n)
+    for k in 0u64..big_n {
+        if k == 17u64 || k == 299u64 { big.push(std.u64.MAX) }
+        else if k == 0u64 || k == 200u64 { big.push(0u64) }
+        else { big.push((k * 37u64) % 17u64 + 1u64) }
+    }
+    let big_order = libllvm_lpt_order(big.view_of())
+    assert big_order.len() == big_n
+    let big_seen = Set.new<u64>()
+    for i in 0u64..big_n {
+        let cur = big_order[i]
+        assert cur < big_n && big_seen.insert(cur)
+        if i > 0u64 {
+            let prev = big_order[i - 1u64]
+            assert big[prev] > big[cur] || (big[prev] == big[cur] && prev < cur)
+        }
+    }
+}
+
+/// A tile's schedule weight scales its IR bytes by its level's pipeline cost and saturates, so a
+/// `-O0` `ConstShard` sorts behind an equal-sized `-O1` `glue_shard_*` tile (2×), both sort behind
+/// a heavier `-O3` module (4×), and the cold tier never weighs like `-O3` though its level number
+/// sits past it.
+test "libllvm_tile_weight scales IR bytes by level and orders -O3 tiles first" {
+    assert libllvm_tile_weight(3i32, 100u64) == 400u64
+    assert libllvm_tile_weight(2i32, 100u64) == 300u64
+    assert libllvm_tile_weight(1i32, 100u64) == 200u64
+    assert libllvm_tile_weight(0i32, 100u64) == 100u64
+    assert libllvm_tile_weight(LIBLLVM_LEVEL_COLD, 100u64) == 100u64
+    assert libllvm_tile_weight(3i32, 0u64) == 0u64
+    assert libllvm_tile_weight(3i32, std.u64.MAX) == std.u64.MAX
+    assert libllvm_tile_weight(2i32, std.u64.MAX / 2u64) == std.u64.MAX
+    assert libllvm_tile_weight(1i32, std.u64.MAX) == std.u64.MAX
+    // `-O3` (100*4=400) > `-O1` glue (175*2=350) > `-O0` data (300*1=300) > `-O3` (50*4=200).
+    let levels: Vec<i32> = [0i32, 1i32, 3i32, 3i32]
+    let bytes: Vec<u64> = [300u64, 175u64, 100u64, 50u64]
+    let weights: Vec<u64> = [libllvm_tile_weight(levels[k], bytes[k]) for k in 0..levels.len()]
+    let order = libllvm_lpt_order(weights.view_of())
+    let expected: Vec<u64> = [2u64, 1u64, 0u64, 3u64]
+    for i in 0..expected.len() { assert order[i] == expected[i] }
+}
+
+/// `-O3` keeps its `default<O3>` IR pipeline (SLP/loop vectorization, loop interleaving, and
+/// automatic loop unrolling on) but codegens at `CodeGenLevelDefault` (2), never
+/// `CodeGenLevelAggressive`; every lower level maps one to one, and the cold tier takes
+/// `CodeGenLevelNone` (0).
+test "libllvm_codegen_level maps -O3 to CodeGenLevelDefault and keeps lower levels" {
+    assert libllvm_codegen_level(0i32) == 0i32
+    assert libllvm_codegen_level(1i32) == 1i32
+    assert libllvm_codegen_level(2i32) == 2i32
+    assert libllvm_codegen_level(3i32) == 2i32
+    assert libllvm_codegen_level(LIBLLVM_LEVEL_COLD) == 0i32
+}
+
+/// `-O0`..`-O3` run LLVM's `default<O<level>>` alias, and the cold tier runs only `always-inline`
+/// and a minimal per-function cleanup, never an alias whose level LLVM would reject.
+test "libllvm_pass_pipeline names default<O<level>> and the cold tier's minimal pipeline" {
+    assert libllvm_pass_pipeline(0i32) == "default<O0>"
+    assert libllvm_pass_pipeline(1i32) == "default<O1>"
+    assert libllvm_pass_pipeline(3i32) == "default<O3>"
+    assert libllvm_pass_pipeline(LIBLLVM_LEVEL_COLD) == "always-inline,function(sroa,early-cse,simplifycfg,dce)"
+    assert libllvm_level_label(LIBLLVM_LEVEL_COLD) == "-Ocold" && libllvm_level_label(1i32) == "-O1"
+    assert libllvm_level_slot(LIBLLVM_LEVEL_COLD) == 4u64 && libllvm_level_slot(LIBLLVM_LEVEL_COLD) < LIBLLVM_LEVEL_SLOTS
+    assert libllvm_loop_unroll_flag(0i32) == 0i32 && libllvm_loop_unroll_flag(1i32) == 0i32
+    assert libllvm_loop_unroll_flag(2i32) == 0i32 && libllvm_loop_unroll_flag(3i32) == 1i32
+    assert libllvm_loop_unroll_flag(LIBLLVM_LEVEL_COLD) == 0i32
+    assert LIBLLVM_RECIPE == "25"
+}
+
+/// The `BLOOD_LIBLLVM_TRACE=1` summary totals every tile's phases and level, then names at most
+/// `LIBLLVM_TRACE_TOP` tiles, slowest first, ties by batch position, by their unit names.
+test "libllvm_trace_summary totals phases and lists the slowest tiles first" {
+    let ms: u64 = 1000000u64
+    let units: Vec<EmittedUnit> = []
+    let rows: Vec<LibllvmTileTrace> = []
+    for idx in 0u64..20u64 {
+        let level: i32 = if idx % 2u64 == 0u64 { 3i32 } else if idx % 4u64 == 1u64 { 1i32 } else { LIBLLVM_LEVEL_COLD }
+        units.push(libllvm_tier_unit("trace_${idx}", idx, level))
+        let ns = LibllvmPhaseNs { parse: ms, passes: idx * ms, codegen: (idx % 5u64) * ms }
+        rows.push(LibllvmTileTrace { pos: idx, level, ir_bytes: 100u64 + idx, ns })
+    }
+    let order: Vec<u64> = [k for k in 0u64..20u64]
+    let text = libllvm_trace_summary(units.view_of(), order.view_of(), move rows, 2000u64 * ms)
+    assert text.starts_with("libllvm trace: 20 tiles, 2000 ms wall; summed parse 20 ms, passes 190 ms, codegen 40 ms; -O0 0, -O1 5, -O2 0, -O3 10, -Ocold 5\n")
+    // Tile 19: 1 + 19 + 4 = 24 ms, the slowest; tile 18: 1 + 18 + 3 = 22 ms next.
+    assert text.contains("\n  1. trace_19 -Ocold 119 B: 24 ms (parse 1, passes 19, codegen 4)")
+    assert text.contains("\n  2. trace_18 -O3 118 B: 22 ms (parse 1, passes 18, codegen 3)")
+    assert text.contains("\n  15. ")
+    assert !text.contains("\n  16. ")
+    // A tile whose position names no unit still prints, by position.
+    let stray: Vec<LibllvmTileTrace> = [LibllvmTileTrace { pos: 7u64, level: 0i32, ir_bytes: 1u64, ns: LibllvmPhaseNs {} }]
+    let none: Vec<u64> = []
+    let short = libllvm_trace_summary(units.view_of(), none.view_of(), move stray, 0u64)
+    assert short.contains("\n  1. unit 7 -O0 1 B: 0 ms")
+}
+
+/// Every optimized (`-O1`..`-O3`) `shard_*` line of a trace names the first body that kept it out
+/// of the cold tier, cut to `LIBLLVM_TRACE_SYM_MAX` bytes, or `<none>` when the shard owns no hot
+/// body; a cold-tier shard and a non-shard unit print no suffix.
+test "libllvm_trace_summary names the first hot body of every optimized shard line" {
+    let ms: u64 = 1000000u64
+    let cold = "define internal fastcc i64 @blood$$blood.print.buf$$0f0f(i64 %x) {\n  ret i64 %x\n}\n"
+    let hot = "define internal fastcc i64 @blood$$std.Vec.push$$0f0f(i64 %x) {\n  ret i64 %x\n}\n"
+    let glue = "define weak_odr hidden void @__blood_drop_0f(ptr %p) {\n  ret void\n}\n"
+    let long_ir = "define internal fastcc i64 @blood$$std.collections.very_long_module_name.with_a_very_long_item_name$$0123456789abcdef(i64 %x) {\n  ret i64 %x\n}\n"
+    let units: Vec<EmittedUnit> = [
+        libllvm_trace_unit("shard_0", "${cold}${hot}", 0u64),
+        libllvm_trace_unit("shard_1", glue, 1u64),
+        libllvm_trace_unit("shard_2", long_ir, 2u64),
+        libllvm_trace_unit("shard_3", hot, 3u64),
+        libllvm_trace_unit("entry", hot, 4u64),
+    ]
+    let levels: Vec<i32> = [1i32, 3i32, 1i32, LIBLLVM_LEVEL_COLD, 1i32]
+    let rows: Vec<LibllvmTileTrace> = []
+    for k in 0u64..5u64 {
+        rows.push(LibllvmTileTrace { pos: k, level: levels[k], ir_bytes: 1u64, ns: LibllvmPhaseNs { parse: ms, passes: (10u64 - k) * ms } })
+    }
+    let order: Vec<u64> = [k for k in 0u64..5u64]
+    let text = libllvm_trace_summary(units.view_of(), order.view_of(), move rows, 0u64)
+    assert text.contains("\n  1. shard_0 -O1 1 B: 11 ms (parse 1, passes 10, codegen 0) (first: @blood$$std.Vec.push$$0f0f)\n")
+    assert text.contains("\n  2. shard_1 -O3 1 B: 10 ms (parse 1, passes 9, codegen 0) (first: <none>)\n")
+    assert text.contains("\n  3. shard_2 -O1 1 B: 9 ms (parse 1, passes 8, codegen 0) (first: @blood$$std.collections.very_long_module_name.with_a_very_long_item_name$$)\n")
+    assert text.contains("\n  4. shard_3 -Ocold 1 B: 8 ms (parse 1, passes 7, codegen 0)\n")
+    assert text.ends_with("\n  5. entry -O1 1 B: 7 ms (parse 1, passes 6, codegen 0)")
+}
+
+/// `libllvm_trace_first_hot` cuts symbols longer than `LIBLLVM_TRACE_SYM_MAX` bytes at the
+/// preceding UTF-8 scalar boundary instead of slicing inside a multi-byte character.
+test "libllvm_trace_first_hot cuts long UTF-8 symbols on a char boundary" {
+    let pad67: str = std.text.repeat("a", 67u64)
+    let pad68: str = std.text.repeat("a", 68u64)
+    let pad69: str = std.text.repeat("a", 69u64)
+    // 3-byte `€` spans bytes 71..74 (byte 72 is its 2nd byte) -> floor to 71.
+    assert libllvm_trace_first_hot("define void @\"${pad69}€z\"() {\n  ret void\n}\n") == " (first: @\"${pad69})"
+    // 3-byte `€` spans bytes 70..73 (byte 72 is its 3rd byte) -> floor to 70.
+    assert libllvm_trace_first_hot("define void @\"${pad68}€z\"() {\n  ret void\n}\n") == " (first: @\"${pad68})"
+    // 3-byte `€` spans bytes 69..72 (byte 72 is `z`, a scalar boundary) -> keep `€`.
+    assert libllvm_trace_first_hot("define void @\"${pad67}€z\"() {\n  ret void\n}\n") == " (first: @\"${pad67}€)"
+}
+
+/// A traced unit named `name` whose IR is `ir`.
+priv fn libllvm_trace_unit(name: str, ir: str, idx: u64) -> EmittedUnit {
+    EmittedUnit {
+        name: name.clone(), ir: ir.clone(), bytes_hex: name.clone(),
+        key: blood.Hash.def(blood.Hash { a: idx, b: 2u64, c: 0u64, d: 0u64 }), shared: [],
+    }
+}
+
+/// Every unit of a batch wider than one worker is compiled exactly once — one result per position,
+/// no drop and no duplicate — with mixed `-O3`/`-O1`/`-O0`/cold tiles stolen from one counter, and
+/// each result is bit-for-bit what a fresh machine writes at that tile's level.
+test "a mixed-level batch steals every unit once across workers and matches fresh machines" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = libllvm_host()
+        let units: Vec<EmittedUnit> = []
+        let levels: Vec<i32> = []
+        for idx in 0u64..40u64 {
+            let level: i32 = if idx % 4u64 == 0u64 { 3i32 } else if idx % 4u64 == 1u64 { 1i32 } else if idx % 4u64 == 2u64 { 0i32 } else { LIBLLVM_LEVEL_COLD }
+            levels.push(level)
+            units.push(libllvm_tier_unit("steal_${idx}", idx, level))
+        }
+        let order: Vec<u64> = [k for k in 0u64..units.len()]
+        let batch = libllvm_compile_units_tiered(l, units.view_of(), order.view_of(), levels.view_of(), host)?
+        assert batch.len() == units.len()
+        for k in 0u64..batch.len() {
+            let reused: Vec<u8> = match batch[k] {
+                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Err { .. } => []
+            }
+            assert libllvm_tier_matches(l, units[k], levels[k], host, reused)?
+        }
+    }
+}
+
+/// One mixed-level module per tier: a function at `-O3`/`-O1`/cold and a constant table at `-O0`.
+priv fn libllvm_tier_unit(name: str, idx: u64, level: i32) -> EmittedUnit {
+    let ir = if level == 0 {
+        "@tier_data_${idx} = internal constant i64 ${idx}"
+    } else {
+        "define i64 @tier_fn_${idx}(i64 %x) {\n  %r = add i64 %x, ${idx}\n  %s = mul i64 %r, 3\n  ret i64 %s\n}"
+    }
+    EmittedUnit {
+        name: name.clone(), ir, bytes_hex: name.clone(),
+        key: blood.Hash.def(blood.Hash { a: idx, b: 1u64, c: 0u64, d: 0u64 }), shared: [],
+    }
+}
+
+/// A batch handed an out-of-order `unit_indices` still answers strictly in that order, one machine
+/// per worker per level replaces one per module, and each module compiles bit-for-bit what a fresh
+/// machine writes at its own level: a reused machine carries no state into the next module, and a
+/// `-O0`, `-O1` or cold tile never borrows the `-O3` machine.
+test "a tiered libLLVM batch answers out-of-order units in order and matches fresh machines byte for byte" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = libllvm_host()
+        let units: Vec<EmittedUnit> = []
+        let levels: Vec<i32> = [3i32, 1i32, 0i32, LIBLLVM_LEVEL_COLD, 1i32, 3i32, 0i32]
+        for idx in 0u64..levels.len() {
+            let level = levels[idx]
+            let ir = if level == 0 {
+                "target triple = \"${host.triple}\"\n@tier_data_${idx} = internal constant i64 ${idx}\n"
+            } else {
+                "target triple = \"${host.triple}\"\ndefine i64 @tier_fn_${idx}(i64 %x) {\n  %r = add i64 %x, ${idx}\n  %s = mul i64 %r, 3\n  ret i64 %s\n}\n"
+            }
+            units.push(EmittedUnit {
+                name: "tier_${idx}", ir: ir.clone(), bytes_hex: "tier_${idx}",
+                key: blood.Hash.def(blood.Hash { a: idx, b: 1u64, c: 0u64, d: 0u64 }), shared: [],
+            })
+        }
+        let order: Vec<u64> = [6u64, 3u64, 0u64, 5u64, 1u64, 4u64, 2u64]
+        // `levels` follows the batch order, so the tier travels with the module it names.
+        let batch_levels: Vec<i32> = [levels[order[k]] for k in 0..order.len()]
+        let batch = libllvm_compile_units_tiered(l, units.view_of(), order.view_of(), batch_levels.view_of(), host)?
+        assert batch.len() == order.len()
+        for k in 0u64..order.len() {
+            let idx = order[k]
+            let reused: Vec<u8> = match batch[k] {
+                LlvmEmitResult.Ok { bytes } => std.slice.to_vec(bytes.view_of())
+                LlvmEmitResult.Err { .. } => []
+            }
+            assert libllvm_tier_matches(l, units[idx], levels[idx], host, reused)?
+        }
+    }
+}
+/// `Llvm.place` must keep explicit `section "..."` attributes on ELF functions and globals (including
+/// mutable, TLS, and non-`unnamed_addr` constants) while still splitting definitions without one.
+test "ELF section splitting preserves explicit sections on functions and globals" {
+    provide { std.os.Libc } {
+        if !std.os.linux() { return }
+        let Option.Some(l) = libllvm_loaded() else { assert false; return }
+        let host = libllvm_host()
+        let ir = "source_filename = \"blood\"\ntarget triple = \"${host.triple}\"\n"
+        ir.push("@pinned_mut = global i64 7, section \".custom_data\"\n")
+        ir.push("@pinned_ro = constant [4 x i8] c\"abc\\00\", section \".custom_ro\"\n")
+        ir.push("@pinned_tls = thread_local global i64 1, section \".custom_tls\"\n")
+        ir.push("@plain_mut = global i64 2\n")
+        ir.push("define i64 @pinned_fn() section \".custom_text\" {\n  ret i64 9\n}\n")
+        ir.push("define i64 @plain_fn() {\n  ret i64 1\n}\n")
+        let obj = libllvm_compile_one(l, ir, "explicit_sec", host)?
+        assert libllvm_has(obj, ".custom_data") && !libllvm_has(obj, ".data.pinned_mut")
+        assert libllvm_has(obj, ".custom_ro") && !libllvm_has(obj, ".rodata.pinned_ro")
+        assert libllvm_has(obj, ".custom_tls") && !libllvm_has(obj, ".tdata.pinned_tls")
+        assert libllvm_has(obj, ".custom_text") && !libllvm_has(obj, ".text.pinned_fn")
+        assert libllvm_has(obj, ".data.plain_mut") && libllvm_has(obj, ".text.plain_fn")
+    }
+}
+
+priv fn libllvm_restore_env(name: str, prev: Option<str>) needs { std.os.Libc } {
+    match prev {
+        Option.Some(v) => blood.drive_core.host_setenv(name, v)
+        Option.None => native_test_unsetenv(name)
+    }
+}
+
+/// Once a libLLVM image is loaded in-process, `libllvm_load` must reuse it only when the requested
+/// path resolves to the same file (such as a symlink alias) and fail closed on a distinct file
+/// instead of silently binding the pre-loaded image under the new path's identity.
+test "libllvm_load refuses a different library path once loaded and reuses same-file alias" {
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
+        let first = libllvm_load()?
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_ident")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let other = "$dir/other-libLLVM.so"
+        std.os.replace_file(other, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8], std.os.Durability.RenameOnly)?
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", other)
+        let err_msg: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert err_msg.contains("already loaded") && err_msg.contains(other)
+        // A symlink pointing at the already-loaded library refers to the same file and is reused.
+        if std.os.target_os() != 2u8 {
+            let alias = "$dir/alias-libLLVM.so"
+            let dfd = std.os.DirFd.open_dir(dir)?
+            defer { std.os.DirFd.close_quiet(move dfd) }
+            std.os.symlinkat(loc.path, dfd, "alias-libLLVM.so")?
+            blood.drive_core.host_setenv("BLOOD_LIBLLVM", alias)
+            let reused = libllvm_load()?
+            assert reused.lib == first.lib && reused.major == first.major && reused.minor == first.minor && reused.patch == first.patch
+        }
+        // A second distinct system libLLVM (when installed) is rejected cleanly without double-loading.
+        let alt = "/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1"
+        if std.os.linux() && libllvm_exists(alt) && !libllvm_same_file(loc.path, alt) {
+            blood.drive_core.host_setenv("BLOOD_LIBLLVM", alt)
+            let alt_err: str = try {
+                let _ = libllvm_load()?
+                ""
+            } catch {
+                LlvmFault { msg } => msg
+            }
+            assert alt_err.contains("already loaded") && alt_err.contains(alt)
+        }
+    }
+}
+
+/// Loaded-library identity checks cover Windows verbatim/case/separator folding, same-file vs
+/// distinct/missing/directory paths, unknown loaded paths, and dotless relative Windows `PATH`.
+test "libllvm identity matching and dotless relative Windows PATH guard" {
+    assert !libllvm_win_paths_equal("\\\\?\\Volume{abc}\\LLVM-C.dll", "Volume{abc}\\LLVM-C.dll")
+    assert !libllvm_win_paths_equal("\\\\?\\UNC\\srv", "\\\\srv")
+    assert !libllvm_win_paths_equal("\\\\?\\C:\\LLVM/bin\\LLVM-C.dll", "C:\\LLVM\\bin\\LLVM-C.dll")
+    assert !libllvm_win_paths_equal("\\\\?\\", "")
+    assert !libllvm_win_paths_equal("\\\\?\\UNC\\", "\\\\")
+    assert libllvm_win_paths_equal("C:\\LLVM\\bin\\LLVM-C.dll", "c:/llvm/bin/llvm-c.dll")
+    assert libllvm_win_paths_equal("\\\\?\\C:\\LLVM\\bin\\LLVM-C.dll", "C:\\LLVM\\bin\\LLVM-C.dll")
+    assert libllvm_win_paths_equal("\\\\?\\UNC\\srv\\share\\LLVM-C.dll", "\\\\SRV\\share\\LLVM-C.dll")
+    assert !libllvm_win_paths_equal("C:\\A\\LLVM-C.dll", "C:\\B\\LLVM-C.dll")
+    assert !libllvm_win_paths_equal("", "")
+
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_same")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let a = "$dir/a.so"
+        let b = "$dir/b.so"
+        let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        std.os.replace_file(a, payload, std.os.Durability.RenameOnly)?
+        std.os.replace_file(b, payload, std.os.Durability.RenameOnly)?
+        assert libllvm_same_file(a, a)
+        assert !libllvm_same_file(a, b)
+        assert !libllvm_same_file(dir, dir)
+        assert !libllvm_same_file("", a)
+        assert !libllvm_same_file("$dir/missing_a", "$dir/missing_a")
+        // Captured file-key matching compares FileId when present (catching replaced files at the
+        // same path), falls back to canonical path when both lack FileId, and rejects mixed keys.
+        let id1 = Option.Some(std.sys.FileId { dev: 1u64, low: 10u64, high: 0u64 })
+        let id2 = Option.Some(std.sys.FileId { dev: 1u64, low: 20u64, high: 0u64 })
+        let no_id: Option<std.sys.FileId> = Option.None
+        assert libllvm_file_key_matches_for(LibllvmFileKey { id: id1, canonical: "/a.so" }, LibllvmFileKey { id: id1, canonical: "/b.so" }, std.os.Os.Linux)
+        assert !libllvm_file_key_matches_for(LibllvmFileKey { id: id1, canonical: "/a.so" }, LibllvmFileKey { id: id2, canonical: "/a.so" }, std.os.Os.Linux)
+        assert !libllvm_file_key_matches_for(LibllvmFileKey { id: id1, canonical: "/a.so" }, LibllvmFileKey { id: no_id, canonical: "/a.so" }, std.os.Os.Linux)
+        assert libllvm_file_key_matches_for(LibllvmFileKey { id: no_id, canonical: "/a.so" }, LibllvmFileKey { id: no_id, canonical: "/a.so" }, std.os.Os.Linux)
+        assert !libllvm_file_key_matches_for(LibllvmFileKey { id: no_id, canonical: "/a.so" }, LibllvmFileKey { id: no_id, canonical: "/b.so" }, std.os.Os.Linux)
+        assert libllvm_file_key_matches_for(LibllvmFileKey { id: no_id, canonical: "\\\\?\\C:\\LLVM\\bin\\my-llvm.dll" }, LibllvmFileKey { id: no_id, canonical: "c:/llvm/bin/my-llvm.dll" }, std.os.Os.Windows)
+        assert !libllvm_file_key_matches_for(LibllvmFileKey { id: no_id, canonical: "C:\\LLVM\\bin\\my-llvm.dll" }, LibllvmFileKey { id: no_id, canonical: "C:\\LLVM\\bin\\LLVM-C.dll" }, std.os.Os.Windows)
+        assert !libllvm_file_key_matches_for(LibllvmFileKey { id: no_id, canonical: "" }, LibllvmFileKey { id: no_id, canonical: "" }, std.os.Os.Linux)
+        assert libllvm_posix_symbol_info(0u64) is Option.None
+        assert libllvm_linux_handle_base(0u64) is Option.None
+        assert LIBLLVM_RTLD_DI_LINKMAP == 2i32
+        assert libllvm_win_module_path(0u64) is Option.None
+        assert std.rt.ROOT_LIBLLVM_STATE_LO == 236u64 && std.rt.ROOT_LIBLLVM_STATE_HI == 428u64
+        assert LIBLLVM_LOAD_POISONED == (1u32 << 28u32)
+        assert (LIBLLVM_LOAD_POISONED & LIBLLVM_LOAD_LOCK) == 0u32 && (LIBLLVM_LOAD_POISONED & LIBLLVM_LOAD_READY) == 0u32 && (LIBLLVM_LOAD_POISONED & LIBLLVM_ARCH_LOCK) == 0u32
+        assert (LIBLLVM_LOAD_LOCK & LIBLLVM_LOAD_READY) == 0u32 && (LIBLLVM_LOAD_LOCK & LIBLLVM_ARCH_LOCK) == 0u32 && (LIBLLVM_LOAD_READY & LIBLLVM_ARCH_LOCK) == 0u32
+        assert (LIBLLVM_LOAD_UNLOCK_MASK & LIBLLVM_LOAD_POISONED) == LIBLLVM_LOAD_POISONED && (LIBLLVM_ARCH_UNLOCK_MASK & LIBLLVM_LOAD_POISONED) == LIBLLVM_LOAD_POISONED
+        assert ((LIBLLVM_LOAD_POISONED | LIBLLVM_LOAD_LOCK | LIBLLVM_LOAD_READY | LIBLLVM_ARCH_LOCK) & (libllvm_arch_bit(LlvmArch.X86) | libllvm_arch_bit(LlvmArch.AArch64) | libllvm_arch_bit(LlvmArch.WebAssembly))) == 0u32
+
+        // `libllvm_win_path_dirs` drops dotless relative entries upstream before the search loop runs.
+        assert libllvm_win_path_dirs("bin;llvm\\bin;\"bin\"").len() == 0u64
+        let probed: Option<Vec<str>> = Option.Some([])
+        assert libllvm_win_search_in("", "", "", "bin;llvm\\bin;\"bin\"", "", "", [], 0u16, mut probed) is Option.None
+        assert probed is Option.Some(paths) && paths.len() == 0u64
+    }
+}
+
+/// Retargeting a symlink (or replacing the file behind the path passed to the first `libllvm_load`)
+/// must fail closed on the second load rather than re-statting `dladdr`'s filename and matching
+/// the replacement against itself.
+test "libllvm_load rejects a symlink retargeted after initial load" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_retarget")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let alias = "$dir/alias-libLLVM.so"
+        let other = "$dir/other-libLLVM.so"
+        std.os.replace_file(other, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8], std.os.Durability.RenameOnly)?
+        let dfd = std.os.DirFd.open_dir(dir)?
+        defer { std.os.DirFd.close_quiet(move dfd) }
+        std.os.symlinkat(loc.path, dfd, "alias-libLLVM.so")?
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", alias)
+        let _ = libllvm_load()?
+        // Retarget the exact same symlink path to a distinct file and verify reload fails closed.
+        std.os.unlink(alias)?
+        std.os.symlinkat(other, dfd, "alias-libLLVM.so")?
+        let err_msg: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert err_msg.contains("already loaded") && err_msg.contains(alias)
+    }
+}
+
+/// A repeated `libllvm_load` on POSIX must bind symbols through the recorded module-specific handle
+/// rather than the process-global `RTLD_DEFAULT` pseudo-handle (`0` on Linux, `-2` on macOS).
+test "libllvm_load reuses a module-specific handle instead of RTLD_DEFAULT" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let Option.Some(first) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let second = libllvm_load()?
+        let anywhere: u64 = if std.os.linux() { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFEu64 }
+        assert first.lib != 0u64 && first.lib != anywhere
+        assert second.lib != 0u64 && second.lib != anywhere && second.lib == first.lib
+    }
+}
+
+/// On Linux, glibc can match a cached `/proc/self/fd/N` pathname in a loaded `link_map` before
+/// checking the inode. Pre-loading libLLVM through `/proc/self/fd/N`, closing `N`, and pointing
+/// `BLOOD_LIBLLVM` at a distinct file that reuses descriptor `N` must still fail closed.
+test "libllvm_load ignores stale glibc proc-fd link_map cache on external preload" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert false; return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_fdcache")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let fake = "$dir/fake-libLLVM.so"
+        std.os.replace_file(fake, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8], std.os.Durability.RenameOnly)?
+        let lf = std.os.open(loc.path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        let raw = lf.borrow().raw_fd()
+        let cached = provide { LibllvmOs } { LibllvmOs.dlopen("/proc/self/fd/$raw", 1i32 | 256i32) }
+        std.os.close_quiet(move lf)
+        assert cached != 0u64
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", fake)
+        let err_msg: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert err_msg.contains("already loaded")
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        assert (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & LIBLLVM_LOAD_POISONED) == 0u32
+        // Matching external preload through the clean /proc/self/fd slot still succeeds and reuses `cached`.
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", loc.path)
+        let matched = libllvm_load()?
+        assert matched.lib == cached
+    }
+}
+
+/// If `libllvm_load` fails before opening any new module (such as an invalid ELF rejected by
+/// `dlopen`), it must not poison process state: a subsequent load of the real libLLVM succeeds.
+test "libllvm_load retries cleanly after a pre-open load refusal" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_retry")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let bad = "$dir/not-an-elf.so"
+        std.os.replace_file(bad, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8], std.os.Durability.RenameOnly)?
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        assert libllvm_posix_open_first("$dir/does-not-exist.so") is LibllvmOpenAttempt.FailedClean { .. }
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", bad)
+        assert (try libllvm_load()) is .Err
+        assert (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & LIBLLVM_LOAD_POISONED) == 0u32
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", loc.path)
+        let loaded = libllvm_load()?
+        assert loaded.major >= MIN_LLVM_MAJOR
+    }
+}
+
+/// Once a new `dlopen` succeeds and symbol binding fails (e.g. a real shared library that does not
+/// export `LLVMGetVersion`), `libllvm_load` must poison the process load latch so subsequent calls
+/// fail closed instead of leaving an unrecorded loaded module behind.
+test "libllvm_load poisons process state after opening a non-LLVM shared library" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert false; return }
+        let non_llvm = ""
+        for cand in [
+            "/lib/x86_64-linux-gnu/libm.so.6",
+            "/usr/lib/x86_64-linux-gnu/libm.so.6",
+            "/lib/aarch64-linux-gnu/libm.so.6",
+            "/usr/lib/aarch64-linux-gnu/libm.so.6",
+            "/lib64/libm.so.6",
+            "/usr/lib/x86_64-linux-gnu/libz.so.1",
+        ] {
+            if libllvm_exists(cand) { non_llvm = cand; break }
+        }
+        if non_llvm == "" { return }
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", non_llvm)
+        let first_err: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert first_err.contains("LLVMGetVersion")
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        let bits = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        assert (bits & LIBLLVM_LOAD_POISONED) != 0u32 && (bits & LIBLLVM_LOAD_READY) == 0u32
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", loc.path)
+        let second_err: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert second_err.contains("prior libLLVM load failed")
+    }
+}
+
+/// On Linux, `dlsym(h, "LLVMGetVersion")` searches transitive `DT_NEEDED` dependencies. An
+/// externally loaded wrapper `.so` that depends on `libLLVM` without defining `LLVMGetVersion`
+/// itself must be rejected rather than accepted and recorded under the wrapper's file identity.
+test "libllvm_load rejects an externally loaded wrapper whose libLLVM is transitive" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let Option.Some(loc) = libllvm_locate() else { assert false; return }
+        let cc = ""
+        for cand in ["clang", "cc"] {
+            let ok = match (try std.sys.run_argvs([[cand.clone(), "--version"]], 1u64)).ok() {
+                .Some(outs) => outs.len() == 1u64 && outs[0].status is std.sys.Exit.Code { code: 0 }
+                .None => false
+            }
+            if ok { cc = cand.clone(); break }
+        }
+        if cc == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_wrap")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let wrap_c = "$dir/wrap.c"
+        let wrap_so = "$dir/libwrap.so"
+        std.os.replace_file(wrap_c, [0x0au8], std.os.Durability.RenameOnly)?
+        let argv: Vec<str> = [cc, "-shared", "-fPIC", wrap_c, "-Wl,--no-as-needed", loc.path.clone(), "-o", wrap_so.clone()]
+        if libllvm_parent_dir(loc.path) is Option.Some(parent) {
+            argv.push("-Wl,-rpath,$parent")
+        }
+        let built = match (try std.sys.run_argvs([argv], 1u64)).ok() {
+            .Some(outs) => outs.len() == 1u64 && outs[0].status is std.sys.Exit.Code { code: 0 }
+            .None => false
+        }
+        assert built
+        let h_llvm = provide { LibllvmOs } { LibllvmOs.dlopen(loc.path, 1i32 | 256i32) }
+        assert h_llvm != 0u64
+        let h_wrap = provide { LibllvmOs } { LibllvmOs.dlopen(wrap_so, 1i32) }
+        assert h_wrap != 0u64
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", wrap_so)
+        let err_msg: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert err_msg.contains("already loaded")
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        assert (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & LIBLLVM_LOAD_POISONED) == 0u32
+        // Loading the defining libLLVM image directly still succeeds and reuses `h_llvm`.
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", loc.path)
+        let matched = libllvm_load()?
+        assert matched.lib == h_llvm
+    }
+}
+
+/// `libllvm_bind_handle` must not publish host target-init bits into `ROOT_LIBLLVM_TARGETS` before
+/// `libllvm_load` allocates the process-global state record; otherwise an allocation failure on an
+/// external preload would leave stale target-init bits behind after releasing the module handle.
+test "libllvm_bind_handle leaves host target-init bit clear until libllvm_load publishes state" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
+        let flags: i32 = if std.os.linux() { 1i32 | 256i32 } else { 1i32 | 8i32 }
+        let h = provide { LibllvmOs } { LibllvmOs.dlopen(loc.path, flags) }
+        assert h != 0u64
+        let _ = provide { LlvmC } { libllvm_bind_handle(h, loc.path)? }
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        let host_bit = libllvm_arch_bit(libllvm_arch(""))
+        assert (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & host_bit) == 0u32
+        let loaded = libllvm_load()?
+        assert loaded.major >= MIN_LLVM_MAJOR
+        assert (std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire) & host_bit) != 0u32
+    }
+}
+
+/// Seeds glibc's `link_map` with a cached `/proc/self/fd/$slot0` entry on the exact first candidate
+/// slot that `libllvm_linux_dlopen_fd` will reserve, closes `slot0`, confirms glibc still resolves
+/// the closed path to `cached`, and verifies `libllvm_linux_dlopen_fd` skips `slot0` cleanly for both
+/// an unrelated file and the loaded library without leaking `slot0`.
+test "libllvm_linux_dlopen_fd skips a cached link_map entry on the exact first candidate slot" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let Option.Some(loc) = libllvm_locate() else { assert false; return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_slot0")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let fake = "$dir/fake-libLLVM.so"
+        std.os.replace_file(fake, [0x7fu8, 0x45u8, 0x4cu8, 0x46u8], std.os.Durability.RenameOnly)?
+        let ff = std.os.open(fake, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer { std.os.close_quiet(move ff) }
+        let f_raw = ff.borrow().raw_fd()
+        // Mirror `libllvm_linux_dlopen_fd`'s directory open + `F_DUPFD_CLOEXEC(3)` to find `slot0`.
+        let slot0: i32 = {
+            let probe_dir = std.os.DirFd.open_dir(dir)?
+            defer { std.os.DirFd.close_quiet(move probe_dir) }
+            let s = std.os.Libc.fcntl(probe_dir.raw_fd(), LIBLLVM_F_DUPFD_CLOEXEC, 3i32)?
+            std.sys.close_raw(s)
+            s
+        }
+        let slot0_path = "/proc/self/fd/$slot0"
+        // Seed glibc's `link_map` at `/proc/self/fd/$slot0` with `loc.path`, then close `slot0`.
+        let cached: u64 = {
+            let lf = std.os.open(loc.path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+            defer { std.os.close_quiet(move lf) }
+            let lf_raw = lf.borrow().raw_fd()
+            let duped_slot0 = lf_raw != slot0
+            if duped_slot0 {
+                let _ = provide { LibllvmLinuxOs } { LibllvmLinuxOs.dup3(lf_raw, slot0, std.os.O_CLOEXEC)? }
+            }
+            defer { if duped_slot0 { std.sys.close_raw(slot0) } }
+            provide { LibllvmOs } { LibllvmOs.dlopen(slot0_path, 2i32 | 256i32) }
+        }
+        assert cached != 0u64
+        // Confirm `slot0` is closed (`F_GETFD == 1` returns `EBADF`) yet cached in glibc's `link_map`.
+        assert (try std.os.Libc.fcntl(slot0, 1i32, 0i32)) is .Err
+        let hit = provide { LibllvmOs } { LibllvmOs.dlopen(slot0_path, 2i32 | 4i32) }
+        assert hit == cached
+        let _ = provide { LibllvmOs } { LibllvmOs.dlclose(hit) }
+        // Now `libllvm_linux_dlopen_fd` reserves `slot0`, sees the cached hit, skips it, and misses on `fake`.
+        assert libllvm_linux_dlopen_fd(fake, f_raw, 2i32 | 4i32) == Option.Some(0u64)
+        assert (try std.os.Libc.fcntl(slot0, 1i32, 0i32)) is .Err
+        // And for the actual loaded `loc.path`, it returns `Some(cached)` with no leaked `slot0`.
+        let lf2 = std.os.open(loc.path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer { std.os.close_quiet(move lf2) }
+        let found = libllvm_linux_dlopen_fd(loc.path, lf2.borrow().raw_fd(), 2i32 | 4i32)
+        assert found == Option.Some(cached)
+        let _ = provide { LibllvmOs } { LibllvmOs.dlclose(cached) }
+        assert (try std.os.Libc.fcntl(slot0, 1i32, 0i32)) is .Err
+    }
+}
+
+priv fn libllvm_test_find_cc() -> str needs { std.sys.Process } {
+    for cand in ["clang", "cc"] {
+        let ok = match (try std.sys.run_argvs([[cand.clone(), "--version"]], 1u64)).ok() {
+            .Some(outs) => outs.len() == 1u64 && outs[0].status is std.sys.Exit.Code { code: 0 }
+            .None => false
+        }
+        if ok { return cand.clone() }
+    }
+    ""
+}
+
+priv fn libllvm_test_run_cc(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    match (try std.sys.run_argvs([argv.clone()], 1u64)).ok() {
+        .Some(outs) => outs.len() == 1u64 && outs[0].status is std.sys.Exit.Code { code: 0 }
+        .None => false
+    }
+}
+
+/// On Linux, a fresh `libllvm_load` must `dlopen` the canonical path rather than `/proc/self/fd/N`
+/// so glibc expands `DT_RUNPATH` `$ORIGIN/../lib` to the bundled dependency directory instead of
+/// `/proc/self/fd/../lib` (beating a competing system `libzstd.so.1` when not already loaded).
+/// The post-open `RTLD_NOW | RTLD_NOLOAD` fd-verification probe must also release its extra ref.
+test "libllvm_load fresh Linux load resolves DT_RUNPATH ORIGIN deps via canonical path and drops probe ref" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let cc = libllvm_test_find_cc()
+        if cc == "" { return }
+        let raw_dir = std.os.temp_dir("/tmp", "blood_libllvm_origin")?
+        defer { let _ = (try std.os.remove_all(raw_dir)).ok() }
+        let dir = provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw_dir) ?? raw_dir.clone() }
+        let bin_dir = "$dir/bin"
+        let lib_dir = "$dir/lib"
+        std.os.mkdir_all(bin_dir)?
+        std.os.mkdir_all(lib_dir)?
+        let noload = LIBLLVM_RTLD_NOW | libllvm_rtld_noload()
+        let pre_zstd = provide { LibllvmOs } { LibllvmOs.dlopen("libzstd.so.1", noload) }
+        let dep_soname: str = if pre_zstd != 0u64 {
+            libllvm_release_module_handle(pre_zstd)
+            "libblood_b839_dep.so"
+        } else {
+            "libzstd.so.1"
+        }
+        let dep_c = "$dir/dep.c"
+        let dep_so = "$lib_dir/$dep_soname"
+        let dep_src = std.bytes.of_str("unsigned ZSTD_versionNumber(void) { return 7u; }\n")
+        std.os.replace_file(dep_c, dep_src.view_of(), std.os.Durability.RenameOnly)?
+        assert libllvm_test_run_cc([cc.clone(), "-shared", "-fPIC", "-Wl,-soname,$dep_soname", dep_c, "-o", dep_so.clone()])
+        let main_c = "$dir/main.c"
+        let main_so = "$bin_dir/libmain.so"
+        let main_src = std.bytes.of_str("extern unsigned ZSTD_versionNumber(void);\nvoid LLVMGetVersion(unsigned *a, unsigned *b, unsigned *c) { *a = ZSTD_versionNumber(); *b = 0u; *c = 0u; }\n")
+        std.os.replace_file(main_c, main_src.view_of(), std.os.Durability.RenameOnly)?
+        assert libllvm_test_run_cc([cc, "-shared", "-fPIC", main_c, "-Wl,--no-as-needed", dep_so.clone(), "-Wl,--enable-new-dtags,-rpath,$$ORIGIN/../lib", "-o", main_so.clone()])
+        // Load through a symlink outside `bin/` to confirm canonical path expansion (`dir/bin/../lib`).
+        let alias = "$dir/alias-main.so"
+        let dfd = std.os.DirFd.open_dir(dir)?
+        defer { std.os.DirFd.close_quiet(move dfd) }
+        std.os.symlinkat(main_so, dfd, "alias-main.so")?
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", alias)
+        let err_msg: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert err_msg.contains("LLVM 7.0.0")
+        // Resolve via `h_main` rather than `RTLD_DEFAULT`: glibc pins a DSO resolved through
+        // `dlsym(RTLD_DEFAULT, ...)` as `NODELETE`, which would mask a leaked probe ref below.
+        let h_main = provide { LibllvmOs } { LibllvmOs.dlopen(main_so, noload) }
+        assert h_main != 0u64
+        let sym = provide { LibllvmOs } { LibllvmOs.dlsym(h_main, "LLVMGetVersion") }
+        let Option.Some((main_fname, _)) = libllvm_posix_symbol_info(sym) else { assert false; return }
+        assert !main_fname.starts_with("/proc/self/fd/") && libllvm_same_file(main_fname, main_so)
+        let zsym = provide { LibllvmOs } { LibllvmOs.dlsym(h_main, "ZSTD_versionNumber") }
+        let Option.Some((dep_fname, _)) = libllvm_posix_symbol_info(zsym) else { assert false; return }
+        assert libllvm_same_file(dep_fname, dep_so)
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        let bits = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        assert (bits & LIBLLVM_LOAD_POISONED) != 0u32 && (bits & LIBLLVM_LOAD_READY) == 0u32
+        // Only the fresh `dlopen` reference remains (not a leaked `RTLD_NOLOAD` verification ref).
+        libllvm_release_module_handle(h_main)
+        libllvm_release_module_handle(h_main)
+        assert provide { LibllvmOs } { LibllvmOs.dlopen(main_so, noload) } == 0u64
+    }
+}
+
+/// On Linux, a fresh load of a wrapper `.so` that links `libLLVM` transitively without defining
+/// `LLVMGetVersion` itself must fail the defining-image check and latch `LIBLLVM_LOAD_POISONED`
+/// instead of binding or recording the wrapper's file identity.
+test "libllvm_load rejects and poisons a fresh Linux wrapper whose libLLVM is transitive" {
+    if !std.os.linux() { return }
+    assert !libllvm_linux_owns_fbase(0u64, 0u64) && !libllvm_linux_owns_fbase(0u64, 0x1000u64)
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let Option.Some(loc) = libllvm_locate() else { assert false; return }
+        let cc = libllvm_test_find_cc()
+        if cc == "" { return }
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_fresh_wrap")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let wrap_c = "$dir/wrap.c"
+        let wrap_so = "$dir/libwrap.so"
+        std.os.replace_file(wrap_c, [0x0au8], std.os.Durability.RenameOnly)?
+        let argv: Vec<str> = [cc, "-shared", "-fPIC", wrap_c, "-Wl,--no-as-needed", loc.path.clone(), "-o", wrap_so.clone()]
+        if libllvm_parent_dir(loc.path) is Option.Some(parent) {
+            argv.push("-Wl,-rpath,$parent")
+        }
+        assert libllvm_test_run_cc(argv)
+        let old_blood = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LIBLLVM") }
+        let old_dll = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_LLVM_DLL") }
+        defer {
+            libllvm_restore_env("BLOOD_LIBLLVM", old_blood)
+            libllvm_restore_env("BLOOD_LLVM_DLL", old_dll)
+        }
+        native_test_unsetenv("BLOOD_LLVM_DLL")
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", wrap_so)
+        let first_err: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert first_err.contains("does not define LLVMGetVersion")
+        let slot = std.rt.root_at(std.rt.ROOT_LIBLLVM_TARGETS)
+        let bits = std.rt.atomic_load_at<u32>(slot, std.sync.Ordering.Acquire)
+        assert (bits & LIBLLVM_LOAD_POISONED) != 0u32 && (bits & LIBLLVM_LOAD_READY) == 0u32
+        blood.drive_core.host_setenv("BLOOD_LIBLLVM", loc.path)
+        let second_err: str = try {
+            let _ = libllvm_load()?
+            ""
+        } catch {
+            LlvmFault { msg } => msg
+        }
+        assert second_err.contains("prior libLLVM load failed")
+    }
+}
+
+/// When a canonical-path `dlopen` on Linux returns a handle whose inode differs from the pinned
+/// descriptor (for example, glibc matching a stale `RTLD_LOCAL` `link_map` pathname after the file
+/// was replaced on disk), `libllvm_posix_open_first` must return `FailedPoisoned`, leave the opened
+/// handle unclosed, and release any extra `RTLD_NOLOAD` reference returned for the pinned fd.
+test "libllvm_posix_open_first poisons on Linux fd mismatch and releases probe ref" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let cc = libllvm_test_find_cc()
+        if cc == "" { return }
+        let raw_dir = std.os.temp_dir("/tmp", "blood_libllvm_fd_mismatch")?
+        defer { let _ = (try std.os.remove_all(raw_dir)).ok() }
+        let dir = provide { std.sys.SystemFs } { std.sys.Fs.resolve(raw_dir) ?? raw_dir.clone() }
+        let target_so = "$dir/target.so"
+        let b_so = "$dir/b.so"
+        let c_so = "$dir/c.so"
+        for (name, body, out) in [
+            ("a.c", "int tag(void) { return 1; }\n", target_so.clone()),
+            ("b.c", "int tag(void) { return 2; }\n", b_so.clone()),
+            ("c.c", "int tag(void) { return 3; }\n", c_so.clone()),
+        ] {
+            let src_path = "$dir/$name"
+            let bytes = std.bytes.of_str(body)
+            std.os.replace_file(src_path, bytes.view_of(), std.os.Durability.RenameOnly)?
+            assert libllvm_test_run_cc([cc.clone(), "-shared", "-fPIC", src_path, "-o", out.clone()])
+        }
+        let noload = LIBLLVM_RTLD_NOW | libllvm_rtld_noload()
+        // Case 1: pinned fd matches a distinct already-loaded `RTLD_LOCAL` handle `hb`.
+        let ha = provide { LibllvmOs } { LibllvmOs.dlopen(target_so, LIBLLVM_RTLD_NOW) }
+        let hb = provide { LibllvmOs } { LibllvmOs.dlopen(b_so, LIBLLVM_RTLD_NOW) }
+        assert ha != 0u64 && hb != 0u64 && ha != hb
+        std.os.rename(b_so, target_so)?
+        let res1 = libllvm_posix_open_first(target_so)
+        assert res1 is LibllvmOpenAttempt.FailedPoisoned { err } && err.msg.contains("changed while loading")
+        // Extra `RTLD_NOLOAD` ref on `hb` was released: our single `dlclose` unloads inode B.
+        libllvm_release_module_handle(hb)
+        {
+            let fb = std.os.open(target_so, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+            defer { std.os.close_quiet(move fb) }
+            assert libllvm_linux_dlopen_fd(target_so, fb.borrow().raw_fd(), noload) == Option.Some(0u64)
+        }
+        // `ha` was NOT closed on `FailedPoisoned` (still pinned after dropping our initial ref).
+        libllvm_release_module_handle(ha)
+        let probe_a = provide { LibllvmOs } { LibllvmOs.dlopen(target_so, noload) }
+        assert probe_a == ha
+        libllvm_release_module_handle(probe_a)
+        libllvm_release_module_handle(ha)
+        assert provide { LibllvmOs } { LibllvmOs.dlopen(target_so, noload) } == 0u64
+        // Case 2: pinned fd is not loaded at all (`RTLD_NOLOAD` returns 0).
+        let ha2 = provide { LibllvmOs } { LibllvmOs.dlopen(target_so, LIBLLVM_RTLD_NOW) }
+        assert ha2 != 0u64
+        std.os.rename(c_so, target_so)?
+        let res2 = libllvm_posix_open_first(target_so)
+        assert res2 is LibllvmOpenAttempt.FailedPoisoned { err } && err.msg.contains("changed while loading")
+        libllvm_release_module_handle(ha2)
+        let probe_a2 = provide { LibllvmOs } { LibllvmOs.dlopen(target_so, noload) }
+        assert probe_a2 == ha2
+        libllvm_release_module_handle(probe_a2)
+        libllvm_release_module_handle(ha2)
+        assert provide { LibllvmOs } { LibllvmOs.dlopen(target_so, noload) } == 0u64
+    }
+}
+
+/// `-Os` (`LIBLLVM_LEVEL_OS`, 5) and `-Oz` (`LIBLLVM_LEVEL_OZ`, 6) join `LIBLLVM_TIERS` at
+/// `CodeGenLevelDefault` (2) with SLP and loop unrolling off, and verify/compile real IR carrying
+/// both a plain `#0` body and a `cold noinline minsize #0` body.
+test "libllvm size tiers -Os and -Oz metadata, trace counts, and verified compilation" {
+    assert LIBLLVM_LEVEL_OS == 5i32 && LIBLLVM_LEVEL_OZ == 6i32 && LIBLLVM_LEVEL_SLOTS == 7u64
+    for lv in [-1i32, 0i32, 1i32, 2i32, 3i32, LIBLLVM_LEVEL_COLD, 7i32] {
+        assert !libllvm_level_is_size(lv)
+    }
+    assert libllvm_level_is_size(LIBLLVM_LEVEL_OS) && libllvm_level_is_size(LIBLLVM_LEVEL_OZ)
+    assert libllvm_in_tier_range(LIBLLVM_LEVEL_OS) && libllvm_in_tier_range(LIBLLVM_LEVEL_OZ)
+    assert !libllvm_in_tier_range(LIBLLVM_LEVEL_OZ + 1i32)
+    assert libllvm_level_label(LIBLLVM_LEVEL_OS) == "-Os" && libllvm_level_label(LIBLLVM_LEVEL_OZ) == "-Oz"
+    assert libllvm_level_slot(LIBLLVM_LEVEL_OS) == 5u64 && libllvm_level_slot(LIBLLVM_LEVEL_OZ) == 6u64
+    assert libllvm_codegen_level(LIBLLVM_LEVEL_OS) == 2i32 && libllvm_codegen_level(LIBLLVM_LEVEL_OZ) == 2i32
+    assert libllvm_pass_pipeline(LIBLLVM_LEVEL_OS) == "default<Os>" && libllvm_pass_pipeline(LIBLLVM_LEVEL_OZ) == "default<Oz>"
+    assert libllvm_pass_pipeline_for(LIBLLVM_LEVEL_OS, 18u32) == "default<Os>" && libllvm_pass_pipeline_for(LIBLLVM_LEVEL_OZ, 22u32) == "default<Oz>"
+    assert libllvm_pass_pipeline_for(LIBLLVM_LEVEL_OS, 23u32) == "default<O2>" && libllvm_pass_pipeline_for(LIBLLVM_LEVEL_OZ, 23u32) == "default<O2>"
+    assert libllvm_pass_pipeline_for(3i32, 23u32) == "default<O3>" && libllvm_pass_pipeline_for(LIBLLVM_LEVEL_COLD, 23u32) == "always-inline,function(sroa,early-cse,simplifycfg,dce)"
+    assert libllvm_loop_unroll_flag(LIBLLVM_LEVEL_OS) == 0i32 && libllvm_loop_unroll_flag(LIBLLVM_LEVEL_OZ) == 0i32
+    assert LIBLLVM_TIERS[5].slp == 0i32 && LIBLLVM_TIERS[6].slp == 0i32
+    assert libllvm_tile_weight(LIBLLVM_LEVEL_OS, 100u64) == 200u64 && libllvm_tile_weight(LIBLLVM_LEVEL_OZ, 100u64) == 200u64
+
+    let ms: u64 = 1000000u64
+    let trace_units: Vec<EmittedUnit> = [
+        libllvm_trace_unit("shard_s", "define void @a() #0 {\n  ret void\n}\n", 1u64),
+        libllvm_trace_unit("shard_z", "define void @b() #0 {\n  ret void\n}\n", 2u64),
+    ]
+    let trace_rows: Vec<LibllvmTileTrace> = [
+        LibllvmTileTrace { pos: 0u64, level: LIBLLVM_LEVEL_OS, ir_bytes: 32u64, ns: LibllvmPhaseNs { parse: ms, passes: ms, codegen: ms } },
+        LibllvmTileTrace { pos: 1u64, level: LIBLLVM_LEVEL_OZ, ir_bytes: 32u64, ns: LibllvmPhaseNs { parse: ms, passes: ms, codegen: ms } },
+    ]
+    let trace_order: Vec<u64> = [0u64, 1u64]
+    let summary = libllvm_trace_summary(trace_units.view_of(), trace_order.view_of(), move trace_rows, 5u64 * ms)
+    assert summary.contains("-Ocold 0, -Os 1, -Oz 1\n")
+    assert summary.contains("shard_s -Os 32 B:") && summary.contains("shard_z -Oz 32 B:")
+
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = libllvm_host()
+        let ir = "source_filename = \"size_tier\"\ntarget triple = \"${host.triple}\"\n"
+        ir.push("define i64 @normal_fn(i64 %a, i64 %b) #0 {\n  %c = add i64 %a, %b\n  ret i64 %c\n}\n")
+        ir.push("define fastcc void @cold_fn() cold noinline minsize #0 {\n  ret void\n}\n")
+        ir.push("attributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n")
+        let os_obj = libllvm_compile_one(l, ir, "size_os", ObjOptions { level: LIBLLVM_LEVEL_OS, verify: true, ..host.clone() })?
+        let oz_obj = libllvm_compile_one(l, ir, "size_oz", ObjOptions { level: LIBLLVM_LEVEL_OZ, verify: true, ..host.clone() })?
+        assert os_obj.len() > 0u64 && oz_obj.len() > 0u64
+        // Already-tagged `optsize` on `#0` stays valid under both `-Os` and `-Oz`.
+        let ir_tagged = "source_filename = \"size_tagged\"\ntarget triple = \"${host.triple}\"\ndefine i64 @tagged_fn(i64 %x) #0 {\n  ret i64 %x\n}\nattributes #0 = { nounwind optsize }\n"
+        assert libllvm_compile_one(l, ir_tagged, "size_os_tag", ObjOptions { level: LIBLLVM_LEVEL_OS, verify: true, ..host.clone() })?.len() > 0u64
+        assert libllvm_compile_one(l, ir_tagged, "size_oz_tag", ObjOptions { level: LIBLLVM_LEVEL_OZ, verify: true, ..host })?.len() > 0u64
+    }
+}
+
+/// `LLVMContextSetDiscardValueNames(ctx, 1)` applies only on unverified object compiles
+/// (`!o.verify && !o.asm`), toggles the context flag cleanly without affecting `GlobalValue`
+/// names or `elf_sections`, and yields byte-identical `-O3` objects for named locals, blocks,
+/// inlined helpers, and `ptrtoint` global initializers.
+test "libllvm discard_value_names policy and byte-identical -O3 object output" {
+    let base = libllvm_host()
+    assert !libllvm_should_discard_value_names(base)
+    assert libllvm_should_discard_value_names(ObjOptions { verify: false, ..base.clone() })
+    assert !libllvm_should_discard_value_names(ObjOptions { verify: false, asm: true, ..base.clone() })
+    assert !libllvm_should_discard_value_names(ObjOptions { verify: true, asm: true, ..base.clone() })
+    assert libllvm_should_discard_value_names(ObjOptions { level: 3, verify: false, ..base })
+
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let should_discard = libllvm_sym(l.lib, "ContextShouldDiscardValueNames")?
+        provide { LlvmC } {
+            let ctx = LlvmC.h0(l.ctx_new)
+            defer { LlvmC.v1(l.ctx_free, ctx) }
+            assert LlvmC.i1(should_discard, ctx) == 0i32
+            LlvmC.vi(l.ctx_discard_names, ctx, 1i32)
+            assert LlvmC.i1(should_discard, ctx) != 0i32
+            LlvmC.vi(l.ctx_discard_names, ctx, 0i32)
+            assert LlvmC.i1(should_discard, ctx) == 0i32
+        }
+        let host = libllvm_host()
+        let ir = "source_filename = \"dvn\"\ntarget triple = \"${host.triple}\"\n"
+        ir.push("@dvn_tbl = constant [2 x i64] [i64 ptrtoint (ptr @dvn_entry to i64), i64 ptrtoint (ptr @dvn_ro to i64)]\n")
+        ir.push("@dvn_ro = constant [4 x i8] c\"ok!\\00\"\n")
+        ir.push("@dvn_mut = global i64 11\n")
+        ir.push("@dvn_tls = thread_local global i64 17\n")
+        ir.push("define internal i64 @dvn_helper(i64 %left_arg, i64 %right_arg) alwaysinline {\n")
+        ir.push("entry_blk:\n  %raw_sum = add i64 %left_arg, %right_arg\n  %is_pos = icmp sgt i64 %raw_sum, 0\n  br i1 %is_pos, label %pos_blk, label %neg_blk\n")
+        ir.push("pos_blk:\n  %pos_val = xor i64 %raw_sum, 3\n  br label %done_blk\n")
+        ir.push("neg_blk:\n  %neg_val = sub i64 0, %raw_sum\n  br label %done_blk\n")
+        ir.push("done_blk:\n  %picked = phi i64 [ %pos_val, %pos_blk ], [ %neg_val, %neg_blk ]\n  ret i64 %picked\n}\n")
+        ir.push("define i64 @dvn_entry(i64 %a, i64 %b) {\nstart_blk:\n")
+        ir.push("  %inlined = call i64 @dvn_helper(i64 %a, i64 %b)\n")
+        ir.push("  %mut_val = load i64, ptr @dvn_mut\n")
+        ir.push("  %addr_bits = ptrtoint ptr @dvn_tbl to i64\n")
+        ir.push("  %mixed = add i64 %inlined, %mut_val\n")
+        ir.push("  %out_val = xor i64 %mixed, %addr_bits\n  ret i64 %out_val\n}\n")
+        let o_off = ObjOptions { level: 3, verify: true, ..host.clone() }
+        let o_on = ObjOptions { level: 3, verify: false, ..host }
+        let bytes_off = libllvm_compile_one(l, ir, "dvn", o_off)?
+        let bytes_on = libllvm_compile_one(l, ir, "dvn", o_on)?
+        assert bytes_on.len() > 64u64 && bytes_on == bytes_off
+        assert libllvm_has(bytes_on, "dvn_entry") && !libllvm_has(bytes_on, "dvn_helper")
+        assert libllvm_has(bytes_on, "dvn_tbl") && libllvm_has(bytes_on, "dvn_ro")
+        if std.os.linux() {
+            for sec in [".text.dvn_entry", ".data.rel.ro.dvn_tbl", ".rodata.dvn_ro", ".data.dvn_mut", ".tdata.dvn_tls"] {
+                assert libllvm_has(bytes_on, sec)
+            }
+        }
+    }
+}
+
+/// `libllvm_stat_file` stats symlinks with a metadata-only call (never opening the file), and
+/// `libllvm_probe_file` accepts only nonempty regular files: regular files, symlinks, dangling
+/// symlinks, empty files, directories, missing paths, empty strings, and embedded NUL bytes.
+test "libllvm_stat_file and libllvm_probe_file probe metadata without opening paths" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood_libllvm_stat")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let real = "$dir/real.bin"
+        let payload: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+        std.os.replace_file(real, payload, std.os.Durability.RenameOnly)?
+        let link = "$dir/link.bin"
+        std.os.symlink(real, link)?
+        let dangling = "$dir/dangling.bin"
+        std.os.symlink("$dir/missing_target.bin", dangling)?
+        let empty = "$dir/empty.bin"
+        let no_bytes: [u8; 0] = []
+        std.os.replace_file(empty, no_bytes, std.os.Durability.RenameOnly)?
+        let sub = "$dir/subdir"
+        std.os.mkdir_all(sub)?
+
+        let Option.Some(meta) = libllvm_stat_file(real) else { assert false; return }
+        assert meta.kind is std.sys.FileKind.File && meta.len == 7u64
+        let Option.Some(loc) = libllvm_probe_file(real) else { assert false; return }
+        assert loc.path == real && loc.size == 7u64
+
+        let Option.Some(link_meta) = libllvm_stat_file(link) else { assert false; return }
+        assert link_meta.kind is std.sys.FileKind.File && link_meta.len == 7u64
+        let Option.Some(link_loc) = libllvm_probe_file(link) else { assert false; return }
+        assert link_loc.size == 7u64
+
+        assert libllvm_stat_file(dangling) is Option.None
+        assert libllvm_probe_file(dangling) is Option.None
+
+        let Option.Some(empty_meta) = libllvm_stat_file(empty) else { assert false; return }
+        assert empty_meta.kind is std.sys.FileKind.File && empty_meta.len == 0u64
+        assert libllvm_probe_file(empty) is Option.None
+
+        let Option.Some(dir_meta) = libllvm_stat_file(sub) else { assert false; return }
+        assert dir_meta.kind is std.sys.FileKind.Dir
+        assert libllvm_probe_file(sub) is Option.None
+
+        let missing = "$dir/missing.bin"
+        assert libllvm_stat_file(missing) is Option.None
+        assert libllvm_stat_file("") is Option.None
+        let nul_path = "${real}\0trailing"
+        assert libllvm_stat_file(nul_path) is Option.None
+        assert libllvm_probe_file(nul_path) is Option.None
+    }
+}
+
+test "libllvm_wanted_workers and libllvm_dispatch_workers honor BLOOD_JOBS, cpus, BLOOD_THREADS, carriers and jobserver bounds" {
+    assert EMIT_CC_MAX_WIDTH <= std.rt.POOL_SLOTS
+    assert libllvm_wanted_workers(0u64, 8u64, 8u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(1u64, 8u64, 8u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 0u64, 8u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 1u64, 8u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 0u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 1u64, Option.None, 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 8u64, Option.None, 0u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 8u64, Option.None, 1u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 16u64, Option.Some(0u64), 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 16u64, Option.Some(1u64), 254u64) == 1u64
+    assert libllvm_wanted_workers(16u64, 8u64, 16u64, Option.Some(3u64), 254u64) == 3u64
+    assert libllvm_wanted_workers(16u64, 2u64, 16u64, Option.Some(6u64), 254u64) == 2u64
+    // BLOOD_JOBS > cpus stays capped at cpus even when carrier_limit is the large OS-thread slot ceiling (254).
+    assert libllvm_wanted_workers(16u64, 16u64, 8u64, Option.None, 254u64) == 8u64
+    assert libllvm_wanted_workers(3u64, 8u64, 8u64, Option.None, 254u64) == 3u64
+    assert libllvm_wanted_workers(16u64, 5u64, 8u64, Option.None, 254u64) == 5u64
+    assert libllvm_wanted_workers(16u64, 8u64, 16u64, Option.None, 4u64) == 4u64
+    assert libllvm_wanted_workers(1000u64, 999999u64, 128u64, Option.None, 254u64) == EMIT_CC_MAX_WIDTH
+    assert libllvm_dispatch_workers(1u64, true, 8u64) == 1u64
+    assert libllvm_dispatch_workers(8u64, true, 8u64) == 8u64
+    assert libllvm_dispatch_workers(8u64, true, 0u64) == 1u64
+    assert libllvm_dispatch_workers(8u64, true, 1u64) == 1u64
+    assert libllvm_dispatch_workers(8u64, true, 2u64) == 2u64
+    assert libllvm_dispatch_workers(4u64, true, 8u64) == 4u64
+    assert libllvm_dispatch_workers(8u64, false, 1u64) == 8u64
+}
+
+test "libllvm_wait_for_slot donates first slot to worker 0 and wakes on drain alone" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return }
+    provide { std.os.Libc } {
+        let inactive = blood.drive_core.JobPool { dir_fd: -1i32, cap: 0u64, active: false }
+        let next0 = std.sync.Atomic.new(0u64)
+        let drained0 = std.sync.WaitFlag.new()
+        let slot0 = std.sync.Atomic.new(LIBLLVM_SLOT_CLOSED)
+        assert libllvm_wait_for_slot(inactive, next0, 2u64, drained0, slot0, 1u64, .Immediate) is .Unbounded
+        assert libllvm_wait_for_slot(inactive, next0, 0u64, drained0, slot0, 1u64, .Immediate) is .Done
+        drained0.notify_all()
+        assert libllvm_wait_for_slot(inactive, next0, 2u64, drained0, slot0, 1u64, .Backoff) is .Done
+        let _ = std.sync.Atomic.into_inner(move slot0)
+        std.sync.WaitFlag.close(move drained0)
+        let _ = std.sync.Atomic.into_inner(move next0)
+
+        let base = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood_libllvm_js")?
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let pool = blood.drive_core.jobserver_open_in("${base}${sep}slots", 2u64)
+        defer blood.drive_core.jobserver_close(pool)
+        assert pool.active
+
+        // Closed self_slot: helper keeps the acquired fd instead of donating it.
+        let nc = std.sync.Atomic.new(0u64)
+        let dc = std.sync.WaitFlag.new()
+        let sc = std.sync.Atomic.new(LIBLLVM_SLOT_CLOSED)
+        let .Acquired { fd: cfd } = libllvm_wait_for_slot(pool, nc, 2u64, dc, sc, 1u64, .Immediate) else { return assert false }
+        assert cfd >= 0i32 && std.sync.Atomic.load(sc, .Acquire) == LIBLLVM_SLOT_CLOSED
+        blood.drive_core.jobserver_release_fd(cfd)
+        let _ = std.sync.Atomic.into_inner(move sc)
+        std.sync.WaitFlag.close(move dc)
+        let _ = std.sync.Atomic.into_inner(move nc)
+
+        // Needed self_slot with 2 free slots: deterministic single-threaded donation of the first
+        // acquired fd into self_slot, returning the second distinct fd to the caller.
+        let nd = std.sync.Atomic.new(0u64)
+        let dd = std.sync.WaitFlag.new()
+        let sd = std.sync.Atomic.new(LIBLLVM_SLOT_NEEDED)
+        let .Acquired { fd: dfd } = libllvm_wait_for_slot(pool, nd, 2u64, dd, sd, 1u64, .Immediate) else { return assert false }
+        let donated_fd = std.sync.Atomic.load(sd, .Acquire)
+        assert donated_fd >= 0i32 && dfd >= 0i32 && donated_fd != dfd
+        blood.drive_core.jobserver_release_fd(donated_fd)
+        blood.drive_core.jobserver_release_fd(dfd)
+        let _ = std.sync.Atomic.into_inner(move sd)
+        std.sync.WaitFlag.close(move dd)
+        let _ = std.sync.Atomic.into_inner(move nd)
+
+        let carriers = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.carrier_limit() }
+        if carriers < 2u64 { return }
+        let owner_tid = std.perf.thread_id()
+        let dir_fd = pool.dir_fd
+        let cap = pool.cap
+
+        // Full 2-slot pool with self_slot == NEEDED: first freed slot backs worker 0 while waiter
+        // stays parked; second freed slot is returned to the waiter. Releaser runs on k == 1 (forked
+        // first) and releases immediately on inline fallback so k == 0 can never deadlock.
+        let held = blood.drive_core.jobserver_acquire(pool, 2u64)
+        assert held.fds.len() == 2u64
+        let fd0 = blood.drive_core.jobserver_take_fd(mut held, 0u64)
+        let fd1 = blood.drive_core.jobserver_take_fd(mut held, 1u64)
+        blood.drive_core.jobserver_release(mut held)
+        let next1 = std.sync.Atomic.new(0u64)
+        let drained1 = std.sync.WaitFlag.new()
+        let started1 = std.sync.WaitFlag.new()
+        let done1 = std.sync.WaitFlag.new()
+        let self1 = std.sync.Atomic.new(LIBLLVM_SLOT_NEEDED)
+        let got1 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.run_workers(2u64, |k: u64| -> bool {
+                if k == 1u64 {
+                    if std.perf.thread_id() == owner_tid {
+                        provide { std.os.Libc } {
+                            blood.drive_core.jobserver_release_fd(fd0)
+                            blood.drive_core.jobserver_release_fd(fd1)
+                        }
+                        return true
+                    }
+                    let _ = started1.wait_timeout(2_000_000_000u64)
+                    let pause = std.sync.WaitFlag.new()
+                    let _ = pause.wait_timeout(15_000_000u64)
+                    provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(fd0) }
+                    let donated = false
+                    for _step in 0u64..400u64 {
+                        if std.sync.Atomic.load(self1, .Acquire) >= 0i32 { donated = true; break }
+                        let _ = pause.wait_timeout(5_000_000u64)
+                    }
+                    std.sync.WaitFlag.close(move pause)
+                    let stayed_waiting = donated && !done1.is_set()
+                    provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(fd1) }
+                    stayed_waiting
+                } else {
+                    started1.notify_all()
+                    let p = blood.drive_core.JobPool { dir_fd, cap, active: true }
+                    let res = libllvm_wait_for_slot(p, next1, 4u64, drained1, self1, 1u64, .Backoff)
+                    done1.notify_all()
+                    match res {
+                        .Acquired { fd } => {
+                            let ok = fd >= 0i32 && fd != std.sync.Atomic.load(self1, .Acquire)
+                            provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(fd) }
+                            ok
+                        }
+                        .Unbounded | .Done => false
+                    }
+                }
+            })
+        }
+        let donated_fd = std.sync.Atomic.swap(self1, LIBLLVM_SLOT_CLOSED, .AcqRel)
+        if donated_fd >= 0i32 { blood.drive_core.jobserver_release_fd(donated_fd) }
+        let _ = std.sync.Atomic.into_inner(move self1)
+        std.sync.WaitFlag.close(move done1)
+        std.sync.WaitFlag.close(move started1)
+        std.sync.WaitFlag.close(move drained1)
+        let _ = std.sync.Atomic.into_inner(move next1)
+        assert donated_fd >= 0i32 && got1.len() == 2u64 && got1[0] && got1[1]
+
+        // Full pool: notifying `drained` alone (with `next2` left at 0 < 4) wakes waiter with .Done.
+        let held2 = blood.drive_core.jobserver_acquire(pool, 2u64)
+        defer blood.drive_core.jobserver_release(mut held2)
+        assert held2.fds.len() == 2u64
+        let next2 = std.sync.Atomic.new(0u64)
+        let drained2 = std.sync.WaitFlag.new()
+        let started2 = std.sync.WaitFlag.new()
+        let self2 = std.sync.Atomic.new(LIBLLVM_SLOT_CLOSED)
+        let got2 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.run_workers(2u64, |k: u64| -> bool {
+                if k == 1u64 {
+                    if std.perf.thread_id() != owner_tid {
+                        let _ = started2.wait_timeout(2_000_000_000u64)
+                        let pause = std.sync.WaitFlag.new()
+                        let _ = pause.wait_timeout(15_000_000u64)
+                        std.sync.WaitFlag.close(move pause)
+                    }
+                    drained2.notify_all()
+                    true
+                } else {
+                    started2.notify_all()
+                    let p = blood.drive_core.JobPool { dir_fd, cap, active: true }
+                    libllvm_wait_for_slot(p, next2, 4u64, drained2, self2, 1u64, .Immediate) is .Done
+                }
+            })
+        }
+        let _ = std.sync.Atomic.into_inner(move self2)
+        std.sync.WaitFlag.close(move started2)
+        std.sync.WaitFlag.close(move drained2)
+        let _ = std.sync.Atomic.into_inner(move next2)
+        assert got2.len() == 2u64 && got2[0] && got2[1]
+    }
+}
+
+/// Builds a 100-arm `switch` LLVM IR module matching issue #1308 with call-site `alwaysinline` on
+/// eligible small helpers (`read_small`, `read_hint` with `inlinehint`), plus `noinline` and
+/// `cold noinline` negative controls, and Blood's `attributes #0 = { nounwind }`.
+priv fn libllvm_issue_1308_ir(triple: str) -> str {
+    let ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\n"
+    ir.push("define internal fastcc i64 @issue1308_read_small(ptr noalias readonly nocapture %p, i64 %key) #0 {\n")
+    ir.push("entry:\n  %rem = urem i64 %key, 682\n  %i0 = mul nuw i64 %rem, 6\n")
+    ir.push("  %p0 = getelementptr inbounds i64, ptr %p, i64 %i0\n  %v0 = load i64, ptr %p0, align 8\n  %c0 = icmp eq i64 %v0, %key\n  br i1 %c0, label %r0, label %s1\n")
+    ir.push("r0:\n  ret i64 %i0\ns1:\n  %i1 = add nuw i64 %i0, 1\n  %p1 = getelementptr inbounds i64, ptr %p, i64 %i1\n  %v1 = load i64, ptr %p1, align 8\n  %c1 = icmp eq i64 %v1, %key\n  br i1 %c1, label %r1, label %s2\n")
+    ir.push("r1:\n  ret i64 %i1\ns2:\n  %i2 = add nuw i64 %i0, 2\n  %p2 = getelementptr inbounds i64, ptr %p, i64 %i2\n  %v2 = load i64, ptr %p2, align 8\n  %c2 = icmp eq i64 %v2, %key\n  br i1 %c2, label %r2, label %s3\n")
+    ir.push("r2:\n  ret i64 %i2\ns3:\n  %i3 = add nuw i64 %i0, 3\n  %p3 = getelementptr inbounds i64, ptr %p, i64 %i3\n  %v3 = load i64, ptr %p3, align 8\n  %c3 = icmp eq i64 %v3, %key\n  br i1 %c3, label %r3, label %s4\n")
+    ir.push("r3:\n  ret i64 %i3\ns4:\n  %i4 = add nuw i64 %i0, 4\n  %p4 = getelementptr inbounds i64, ptr %p, i64 %i4\n  %v4 = load i64, ptr %p4, align 8\n  %c4 = icmp eq i64 %v4, %key\n  br i1 %c4, label %r4, label %s5\n")
+    ir.push("r4:\n  ret i64 %i4\ns5:\n  %i5 = add nuw i64 %i0, 5\n  %p5 = getelementptr inbounds i64, ptr %p, i64 %i5\n  %v5 = load i64, ptr %p5, align 8\n  %c5 = icmp eq i64 %v5, %key\n  br i1 %c5, label %r5, label %miss\n")
+    ir.push("r5:\n  ret i64 %i5\nmiss:\n  ret i64 %key\n}\n")
+    ir.push("define internal fastcc i64 @issue1308_read_hint(ptr noalias readonly nocapture %p, i64 %key) inlinehint #0 {\n")
+    ir.push("entry:\n  %rem = urem i64 %key, 682\n  %i0 = mul nuw i64 %rem, 6\n")
+    ir.push("  %p0 = getelementptr inbounds i64, ptr %p, i64 %i0\n  %v0 = load i64, ptr %p0, align 8\n  %c0 = icmp eq i64 %v0, %key\n  br i1 %c0, label %r0, label %s1\n")
+    ir.push("r0:\n  ret i64 %i0\ns1:\n  %i1 = add nuw i64 %i0, 1\n  %p1 = getelementptr inbounds i64, ptr %p, i64 %i1\n  %v1 = load i64, ptr %p1, align 8\n  %c1 = icmp eq i64 %v1, %key\n  br i1 %c1, label %r1, label %s2\n")
+    ir.push("r1:\n  ret i64 %i1\ns2:\n  %i2 = add nuw i64 %i0, 2\n  %p2 = getelementptr inbounds i64, ptr %p, i64 %i2\n  %v2 = load i64, ptr %p2, align 8\n  %c2 = icmp eq i64 %v2, %key\n  br i1 %c2, label %r2, label %s3\n")
+    ir.push("r2:\n  ret i64 %i2\ns3:\n  %i3 = add nuw i64 %i0, 3\n  %p3 = getelementptr inbounds i64, ptr %p, i64 %i3\n  %v3 = load i64, ptr %p3, align 8\n  %c3 = icmp eq i64 %v3, %key\n  br i1 %c3, label %r3, label %s4\n")
+    ir.push("r3:\n  ret i64 %i3\ns4:\n  %i4 = add nuw i64 %i0, 4\n  %p4 = getelementptr inbounds i64, ptr %p, i64 %i4\n  %v4 = load i64, ptr %p4, align 8\n  %c4 = icmp eq i64 %v4, %key\n  br i1 %c4, label %r4, label %s5\n")
+    ir.push("r4:\n  ret i64 %i4\ns5:\n  %i5 = add nuw i64 %i0, 5\n  %p5 = getelementptr inbounds i64, ptr %p, i64 %i5\n  %v5 = load i64, ptr %p5, align 8\n  %c5 = icmp eq i64 %v5, %key\n  br i1 %c5, label %r5, label %miss\n")
+    ir.push("r5:\n  ret i64 %i5\nmiss:\n  ret i64 %key\n}\n")
+    ir.push("define internal fastcc i64 @issue1308_never_fn(i64 %x) noinline #0 {\n  %y = add i64 %x, 17\n  ret i64 %y\n}\n")
+    ir.push("define internal fastcc i64 @issue1308_cold_fn(i64 %x) cold noinline #0 {\n  %y = xor i64 %x, 91\n  ret i64 %y\n}\n")
+    ir.push("define i64 @issue1308_run(i8 %op, ptr noalias readonly nocapture %p, i64 %x, i64 %y) noinline #0 {\nentry:\n  switch i8 %op, label %def [\n")
+    for k in 0u64..100u64 {
+        ir.push("    i8 $k, label %arm_$k\n")
+    }
+    ir.push("  ]\n")
+    for k in 0u64..100u64 {
+        ir.push("arm_$k:\n  %xk_$k = add i64 %x, $k\n  %a_$k = call fastcc i64 @issue1308_read_small(ptr %p, i64 %xk_$k) alwaysinline\n  %yk_$k = add i64 %y, $k\n  %b_$k = call fastcc i64 @issue1308_read_hint(ptr %p, i64 %yk_$k) alwaysinline\n  %s_$k = add i64 %a_$k, %b_$k\n")
+        if k == 0u64 {
+            ir.push("  %n0 = call fastcc i64 @issue1308_never_fn(i64 %s_0)\n  ret i64 %n0\n")
+        } else if k == 1u64 {
+            ir.push("  %c1 = call fastcc i64 @issue1308_cold_fn(i64 %s_1)\n  ret i64 %c1\n")
+        } else {
+            ir.push("  ret i64 %s_$k\n")
+        }
+    }
+    ir.push("def:\n  ret i64 0\n}\n")
+    ir.push("attributes #0 = { nounwind }\n")
+    ir
+}
+
+priv fn libllvm_asm_defines_sym(asm: str, sym: str) -> bool {
+    let plain = "$sym:"
+    let under = "_$sym:"
+    for line in asm.split("\n") {
+        let t = line.trim()
+        if t.starts_with(plain) || t.starts_with(under) { return true }
+    }
+    false
+}
+
+/// Issue #1308 end-to-end in-process `libLLVM` regression: call-site `alwaysinline` inlines small
+/// helpers across 100-arm switches at `-O3`, while `-Os` and `-Oz` strip call-site `alwaysinline`
+/// in `emit_ir_with_size_attr` so both plain and `inlinehint` helpers stay out of line even in the
+/// same process immediately after `-O3` (zero process-global `libLLVM` CLI mutation).
+test "issue 1308: libLLVM inlines switch-arm calls at -O3 and keeps plain and inlinehint helpers out of line at -Os/-Oz" {
+    let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+    let base = libllvm_host()
+    let ir = libllvm_issue_1308_ir(base.triple)
+
+    let o3 = ObjOptions { level: 3i32, asm: true, verify: true, ..base.clone() }
+    let asm_o3 = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_o3", o3)?.view_of())?
+    assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_small")
+    assert !libllvm_asm_defines_sym(asm_o3, "issue1308_read_hint")
+    assert libllvm_asm_defines_sym(asm_o3, "issue1308_never_fn")
+    assert libllvm_asm_defines_sym(asm_o3, "issue1308_cold_fn")
+
+    // Immediately after -O3 in the same process: -Os and -Oz keep both read_small and inlinehint
+    // read_hint out of line across LLVM 18–23 with zero global state mutation.
+    let os = ObjOptions { level: LIBLLVM_LEVEL_OS, asm: true, verify: true, ..base.clone() }
+    let asm_os = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_os", os)?.view_of())?
+    assert libllvm_asm_defines_sym(asm_os, "issue1308_read_small")
+    assert libllvm_asm_defines_sym(asm_os, "issue1308_read_hint")
+    assert libllvm_asm_defines_sym(asm_os, "issue1308_never_fn")
+
+    let oz = ObjOptions { level: LIBLLVM_LEVEL_OZ, asm: true, verify: true, ..base }
+    let asm_oz = std.bytes.to_str(libllvm_compile_one(l, ir, "issue1308_oz", oz)?.view_of())?
+    assert libllvm_asm_defines_sym(asm_oz, "issue1308_read_small")
+    assert libllvm_asm_defines_sym(asm_oz, "issue1308_read_hint")
+}
+
+test "libllvm_push_elf_sym_str and libllvm_push_addrsig_sym prefix private globals and reject quotes, backslashes, and control bytes" {
+    let out: str = ""
+    let sym: str = ""
+    assert libllvm_push_elf_sym_str(mut sym, "blood$$std.Map.new", 0) is .Ok && libllvm_push_addrsig_sym(mut out, sym)
+    std.text.clear(mut sym)
+    assert libllvm_push_elf_sym_str(mut sym, ".str.0", 9) is .Ok && libllvm_push_addrsig_sym(mut out, sym)
+    std.text.clear(mut sym)
+    assert libllvm_push_elf_sym_str(mut sym, "\x01raw_name", 9) is .Ok && libllvm_push_addrsig_sym(mut out, sym)
+    std.text.clear(mut sym)
+    assert libllvm_push_elf_sym_str(mut sym, "llvm.used", 7) is .Llvm
+    assert libllvm_push_elf_sym_str(mut sym, "\x01", 0) is .Invalid
+    assert libllvm_push_elf_sym_str(mut sym, "", 0) is .Invalid
+    assert out == ".addrsig_sym \"blood$$std.Map.new\"\n.addrsig_sym \".L.str.0\"\n.addrsig_sym \"raw_name\"\n"
+    let bad: str = ""
+    for raw in ["", "a\"b", "a\\b", "bad\nline", "bad\0nul", "\x7F"] {
+        assert !libllvm_push_addrsig_sym(mut bad, raw)
+    }
+    assert bad == ""
+}
+
+test "libLLVM emits .llvm_addrsig on ELF objects (keeping empty asm barriers, skipping asm/COFF/wasm and non-empty inline asm) and enables lld --icf=safe" {
+    provide { std.os.Libc } {
+        let .Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = if std.os.linux() {
+            let t = blood.drive_core.physical_host_target().triple()
+            ObjOptions { triple: t.clone(), cpu: if t.starts_with("x86_64-") { "x86-64" } else { "generic" }, elf: true }
+        } else { libllvm_host() }
+        let ir = "target triple = \"${host.triple}\"\n"
+        ir.push("@g_sink = global i64 0\n")
+        ir.push("@keep_ptrs = global [2 x ptr] [ptr @addr_a, ptr @addr_b]\n")
+        ir.push("define i64 @fold_a(i64 %x) noinline { store volatile i64 %x, ptr @g_sink\n  ret i64 %x }\n")
+        ir.push("define i64 @fold_b(i64 %x) noinline { store volatile i64 %x, ptr @g_sink\n  ret i64 %x }\n")
+        ir.push("define i64 @addr_a(i64 %x) noinline { %v = add i64 %x, 9\n  store volatile i64 %v, ptr @g_sink\n  ret i64 %v }\n")
+        ir.push("define i64 @addr_b(i64 %x) noinline { %v = add i64 %x, 9\n  store volatile i64 %v, ptr @g_sink\n  ret i64 %v }\n")
+        // Empty inline-asm barrier (as emitted by `black_box`) emits no asm text and must keep `.llvm_addrsig`.
+        ir.push("define i64 @barrier(i64 %x) { %r = call i64 asm sideeffect \"\", \"=r,0,~{memory}\"(i64 %x)\n  ret i64 %r }\n")
+        ir.push("define i32 @main(i32 %argc) {\n")
+        ir.push("  %x = sext i32 %argc to i64\n  %r1 = call i64 @fold_a(i64 %x)\n  %r2 = call i64 @fold_b(i64 %r1)\n")
+        ir.push("  %p1 = load volatile ptr, ptr @keep_ptrs\n")
+        ir.push("  %p2 = load volatile ptr, ptr getelementptr inbounds (ptr, ptr @keep_ptrs, i64 1)\n")
+        ir.push("  %neq = icmp ne ptr %p1, %p2\n  %rv = zext i1 %neq to i32\n  ret i32 %rv\n}\n")
+        let o2 = ObjOptions { level: 2, verify: true, ..host.clone() }
+        let obj = libllvm_compile_one(l, ir, "addrsig_elf", o2)?
+        let asm_bytes = libllvm_compile_one(l, ir, "addrsig_asm", ObjOptions { asm: true, ..o2.clone() })?
+        assert !libllvm_has(asm_bytes, ".addrsig")
+        // Non-ELF outputs never emit `.llvm_addrsig`.
+        let win_o = ObjOptions { triple: "x86_64-pc-windows-msvc", cpu: "x86-64", elf: true, level: 2 }
+        assert !libllvm_has(libllvm_compile_one(l, ir, "addrsig_win", win_o)?, "llvm_addrsig")
+        let wasm_o = ObjOptions { triple: "wasm32-unknown-unknown", cpu: "generic", elf: false, level: 2 }
+        let wasm_ir = "target triple = \"wasm32-unknown-unknown\"\ndefine i32 @f(i32 %x) { ret i32 %x }\n"
+        assert !libllvm_has(libllvm_compile_one(l, wasm_ir, "addrsig_wasm", wasm_o)?, "llvm_addrsig")
+        if !std.os.linux() {
+            assert !libllvm_has(obj, "llvm_addrsig")
+            return
+        }
+        assert libllvm_has(obj, ".llvm_addrsig")
+        // Pre-existing module inline asm and non-empty function-level inline asm (which can take a
+        // symbol address without an IR use) both fail closed (no `.llvm_addrsig`).
+        let ma_ir = "target triple = \"${host.triple}\"\nmodule asm \".text\"\ndefine i64 @f(i64 %x) { ret i64 %x }\n"
+        assert !libllvm_has(libllvm_compile_one(l, ma_ir, "addrsig_ma", o2)?, ".llvm_addrsig")
+        let asm_inst = if host.triple.starts_with("x86_64-") { r"leaq f(%rip), $0" } else { r"adrp $0, f" }
+        let fa_ir = "target triple = \"${host.triple}\"\ndefine i64 @f(i64 %x) noinline { ret i64 %x }\ndefine ptr @g() { %p = call ptr asm \"${asm_inst}\", \"=r\"()\n  ret ptr %p }\n"
+        assert !libllvm_has(libllvm_compile_one(l, fa_ir, "addrsig_fa", o2)?, ".llvm_addrsig")
+        // Address-significant symbols containing `\\` or `"` cannot be encoded faithfully through
+        // LLVM MC's `parseIdentifier`, so `.llvm_addrsig` is omitted for the whole ELF object.
+        let bs_ir = "target triple = \"${host.triple}\"\n@g = global ptr @\"a\\5Cb\"\ndefine i64 @\"a\\5Cb\"(i64 %x) noinline { ret i64 %x }\n"
+        assert !libllvm_has(libllvm_compile_one(l, bs_ir, "addrsig_bs", o2)?, ".llvm_addrsig")
+        let qt_ir = "target triple = \"${host.triple}\"\n@g = global ptr @\"a\\22b\"\ndefine i64 @\"a\\22b\"(i64 %x) noinline { ret i64 %x }\n"
+        assert !libllvm_has(libllvm_compile_one(l, qt_ir, "addrsig_qt", o2)?, ".llvm_addrsig")
+        // Verify with real `clang` + `ld.lld --icf=safe` when `lld` is installed on a native Linux host.
+        let native_ok = host.triple.starts_with("x86_64-") || host.triple.starts_with("aarch64-")
+        provide { std.sys.SystemProcess } {
+            let cc_path = libllvm_test_find_cc()
+            if native_ok && cc_path != "" && (libllvm_test_run_cc(["ld.lld", "--version"]) || libllvm_test_run_cc([cc_path.clone(), "-fuse-ld=lld", "-Wl,--version"])) {
+                let dir = std.os.temp_dir("/tmp", "blood_libllvm_icf")?
+                defer { let _ = (try std.os.remove_all(dir)).ok() }
+                let obj_path = "$dir/addrsig.o"
+                let bin_path = "$dir/addrsig.bin"
+                std.os.replace_file(obj_path, obj.view_of(), .RenameOnly)?
+                let cmd = std.sys.command(cc_path)
+                for a in ["-fuse-ld=lld", "-Wl,--gc-sections", "-Wl,--icf=safe", "-Wl,--print-icf-sections", obj_path, "-o", bin_path.clone()] { std.sys.arg(mut cmd, a) }
+                let link_out = std.sys.Process.run(cmd)?
+                assert link_out.status is .Code { code: 0 }
+                let report = "${link_out.stdout}${link_out.stderr}"
+                assert report.contains("fold_a") && report.contains("fold_b")
+                assert !report.contains("addr_a") && !report.contains("addr_b")
+                let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+                assert run_out.status is .Code { code: 1 }
+            }
+        }
+    }
+}
+
+test "libllvm rejects stack frame size overflow diagnostics via diagnostic handler" {
+    let .Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+    let triple = libllvm_host().triple
+    let ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\ndefine i64 @big_frame() #0 {\n  %buf = alloca [64 x i64], align 8\n  store volatile i64 1, ptr %buf, align 8\n  %v = load volatile i64, ptr %buf, align 8\n  ret i64 %v\n}\nattributes #0 = { \"warn-stack-size\"=\"16\" }\n"
+    assert libllvm_fault(l, ir, "big_frame").contains("stack frame size exceeds limit")
+
+    let bad_utf8_ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\ndefine i64 @\"big_frame\\FF\"() #0 {\n  %buf = alloca [64 x i64], align 8\n  store volatile i64 1, ptr %buf, align 8\n  %v = load volatile i64, ptr %buf, align 8\n  ret i64 %v\n}\nattributes #0 = { \"warn-stack-size\"=\"16\" }\n"
+    let bad_utf8_fault = libllvm_fault(l, bad_utf8_ir, "big_frame_non_utf8")
+    assert bad_utf8_fault.contains("stack frame size exceeds limit")
+    assert bad_utf8_fault.contains("big_frame")
+
+    let err_ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\ndefine void @bad_asm() {\n  call void asm sideeffect \".error \\22diag_boom\\22\", \"\"()\n  ret void\n}\n"
+    assert libllvm_fault(l, err_ir, "bad_asm").contains("LLVM error:")
+}
+
+test "libllvm places DSO-local offset-only ELF constants in .rodata and keeps .data.rel.ro writable" {
+    if !std.os.linux() { return }
+    let shf_write: u64 = 1
+    provide { std.os.Libc } {
+        let .Some(llvm) = libllvm_loaded() else { assert false; return }
+        let triple = blood.drive_core.physical_host_target().triple()
+        let cpu = if triple.starts_with("x86_64-") { "x86-64" } else { "generic" }
+        let base = ObjOptions { triple: triple.clone(), cpu, elf: true, verify: true }
+        let ir = "source_filename = \"blood\"\ntarget triple = \"$triple\"\n"
+        ir.push("@priv_s = private constant [8 x i8] c\"abcdefg\\00\", align 1\n")
+        ir.push("@int_s = internal constant [4 x i8] c\"def\\00\", align 1\n")
+        ir.push("@loc_s = private unnamed_addr constant [6 x i8] c\"a.b:1\\00\", align 1\n")
+        ir.push("@hid_ext = external hidden constant i8\n")
+        ir.push("@prot_ext = external protected constant i8\n")
+        ir.push("@hid_weak = extern_weak hidden constant i8\n")
+        ir.push("@def_ext = external constant i8\n")
+        ir.push("define internal void @fn_int() { ret void }\n")
+        ir.push("@s_priv = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @priv_s to i64), i64 ptrtoint (ptr @s_priv to i64)) to i32), i32 1 }, align 4\n")
+        ir.push("@s_int = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @int_s to i64), i64 ptrtoint (ptr @s_int to i64)) to i32), i32 2 }, align 4\n")
+        ir.push("@.lsite_a = linkonce hidden constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @hid_ext to i64), i64 ptrtoint (ptr @.lsite_a to i64)) to i32), i32 -2, i32 trunc (i64 sub (i64 ptrtoint (ptr @loc_s to i64), i64 ptrtoint (ptr @.lsite_a to i64)) to i32) }, align 4\n")
+        ir.push("@s_prot = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @prot_ext to i64), i64 ptrtoint (ptr @s_prot to i64)) to i32), i32 3 }, align 4\n")
+        ir.push("@s_fn = private constant { i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @fn_int to i64), i64 ptrtoint (ptr @s_fn to i64)) to i32) }, align 4\n")
+        ir.push("@.rt_site = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @loc_s to i64), i64 ptrtoint (ptr @.rt_site to i64)) to i32), i32 0 }, align 4\n")
+        ir.push("@s_hweak = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @hid_weak to i64), i64 ptrtoint (ptr @s_hweak to i64)) to i32), i32 4 }, align 4\n")
+        ir.push("@s_def = private constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @def_ext to i64), i64 ptrtoint (ptr @s_def to i64)) to i32), i32 5 }, align 4\n")
+        ir.push("@s_gep = private constant { i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr getelementptr (i8, ptr @priv_s, i64 2) to i64), i64 ptrtoint (ptr @s_gep to i64)) to i32) }, align 4\n")
+        ir.push("@s_mixed = private constant { i32, ptr } { i32 trunc (i64 sub (i64 ptrtoint (ptr @priv_s to i64), i64 ptrtoint (ptr @s_mixed to i64)) to i32), ptr @def_ext }, align 8\n")
+        ir.push("@tbl = constant ptr @def_ext, align 8\n")
+        ir.push("@keep = global [11 x ptr] [ptr @s_priv, ptr @s_int, ptr @.lsite_a, ptr @s_prot, ptr @s_fn, ptr @.rt_site, ptr @s_hweak, ptr @s_def, ptr @s_gep, ptr @s_mixed, ptr @tbl]\n")
+        for level in [0i32, 3] {
+            let object = libllvm_compile_one(llvm, ir, "rodata_offsets_$level", ObjOptions { level, ..base.clone() })?
+            let raw = object.view_of()
+            let .Some(elf) = binfmt.parse_elf64(raw) else { assert false; return }
+            for expected in [".rodata..Ls_priv", ".rodata..Ls_int", ".rodata..lsite_a", ".rodata..Ls_prot", ".rodata..Ls_fn", ".rodata"] {
+                assert binfmt.find_section(raw, elf, expected) is .Some
+            }
+            assert binfmt.find_section(raw, elf, ".data.rel.ro..L.rt_site") is .None
+            for expected in [".data.rel.ro..Ls_hweak", ".data.rel.ro..Ls_def", ".data.rel.ro..Ls_gep", ".data.rel.ro..Ls_mixed", ".data.rel.ro.tbl"] {
+                assert binfmt.find_section(raw, elf, expected) is .Some
+            }
+            for index in 0..elf.shdrs.len() {
+                let .Some(name) = binfmt.section_name(raw, elf, index) else { continue }
+                let writable = (elf.shdrs[index].sh_flags & shf_write) != 0
+                if name.starts_with(".data.rel.ro") { assert writable }
+                if name.starts_with(".rodata") { assert !writable }
+            }
+        }
+        // Link a trap-site object ahead of a pointer-table object with mold when installed; mold 2.30
+        // keeps the first input's `.data.rel.ro` flags and crashes before `main` if it is read-only.
+        provide { std.sys.SystemProcess } {
+            let cc_path = libllvm_test_find_cc()
+            if cc_path != "" && libllvm_test_run_cc([cc_path.clone(), "-fuse-ld=mold", "-Wl,--version"]) {
+                let site_ir = "target triple = \"$triple\"\n@blame_a = hidden constant [3 x i8] c\"fn\\00\", align 1\n@.lsite_a = linkonce hidden constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @blame_a to i64), i64 ptrtoint (ptr @.lsite_a to i64)) to i32), i32 7 }, align 4\n@.rt_site = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @blame_a to i64), i64 ptrtoint (ptr @.rt_site to i64)) to i32), i32 0 }, align 4\ndefine ptr @get_site() { ret ptr @.lsite_a }\ndefine ptr @get_rt_site() { ret ptr @.rt_site }\n"
+                let main_ir = "target triple = \"$triple\"\n@word = private unnamed_addr constant [6 x i8] c\"north\\00\", align 1\n@tbl = constant [1 x ptr] [ptr @word], align 8\ndeclare ptr @get_site()\ndeclare ptr @get_rt_site()\ndefine i32 @main() {\n  %s = call ptr @get_site()\n  %r = call ptr @get_rt_site()\n  %off = load volatile i32, ptr %s, align 4\n  %roff = load volatile i32, ptr %r, align 4\n  %p = load volatile ptr, ptr @tbl, align 8\n  %c = load volatile i8, ptr %p, align 1\n  %ok1 = icmp eq i8 %c, 110\n  %ok2 = icmp ne i32 %off, 0\n  %ok3 = icmp ne i32 %roff, 0\n  %ok12 = and i1 %ok1, %ok2\n  %ok = and i1 %ok12, %ok3\n  %rc = select i1 %ok, i32 0, i32 2\n  ret i32 %rc\n}\n"
+                let site_obj = libllvm_compile_one(llvm, site_ir, "mold_site", base)?
+                let main_obj = libllvm_compile_one(llvm, main_ir, "mold_main", base)?
+                let dir = std.os.temp_dir("/tmp", "blood_libllvm_mold")?
+                defer { let _ = try std.os.remove_all(dir) }
+                let site_path = "$dir/site.o"
+                let main_path = "$dir/main.o"
+                let bin_path = "$dir/out.bin"
+                std.os.replace_file(site_path, site_obj.view_of(), .RenameOnly)?
+                std.os.replace_file(main_path, main_obj.view_of(), .RenameOnly)?
+                let cmd = std.sys.command(cc_path)
+                for arg in ["-fuse-ld=mold", "-Wl,--threads=1", "-pie", site_path, main_path, "-o", bin_path.clone()] { std.sys.arg(mut cmd, arg) }
+                let link_out = std.sys.Process.run(cmd)?
+                assert link_out.status is .Code(0)
+                let bin_bytes = std.bytes.Bytes.new()
+                std.os.read_file(bin_path, mut bin_bytes)?
+                let bin_raw = bin_bytes.view_of()
+                let .Some(bin_elf) = binfmt.parse_elf64(bin_raw) else { assert false; return }
+                let .Some(relro_index) = binfmt.find_section(bin_raw, bin_elf, ".data.rel.ro") else { assert false; return }
+                assert (bin_elf.shdrs[relro_index].sh_flags & shf_write) != 0
+                let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+                assert run_out.status is .Code(0)
+            }
+        }
+    }
+}

@@ -1,0 +1,1398 @@
+/// Intervening-op safety, consumer resolution, and copy borrow/clobber checks for the copy lint.
+namespace blood.lint;
+
+@derive(Copy)
+priv enum CopyInterveningMode { Strict, AllowCopyReads, MutatesAfter }
+
+@derive(Copy)
+priv enum CopyConsumerPolicy { DirectBorrow, ClobberCheck }
+
+priv const COPY_PATH_BLOCK_CAP: u32 = 256
+priv const COPY_BORROW_CHAIN_CAP: u32 = 8
+
+@derive(Copy)
+priv enum CopyChainPath { Direct, Lend, Proj, ProjLend }
+
+@inline
+priv fn CopyChainPath.via_lend(p: CopyChainPath) -> bool { p is .Lend | .ProjLend }
+
+@inline
+priv fn CopyChainPath.via_proj(p: CopyChainPath) -> bool { p is .Proj | .ProjLend }
+
+@inline
+priv fn CopyChainPath.with_lend(p: CopyChainPath) -> CopyChainPath {
+    match p {
+        .Direct | .Lend => .Lend
+        .Proj | .ProjLend => .ProjLend
+    }
+}
+
+@derive(Copy)
+priv enum CopyBorrowEscape { Contained, Escapes }
+
+@derive(Copy)
+priv enum CopyCallableCheck { Skip, Check }
+
+@derive(Copy)
+priv enum CopyErrorCheck { Skip, CheckFallible }
+
+@derive(Copy)
+priv struct CopyConsumer {
+    priv call_oi: u64
+    priv arg: blood.cfg.Arg
+    priv path: CopyChainPath
+    priv escape: CopyBorrowEscape
+    priv spill_fill_oi: Option<u64>
+    priv proj_read_oi: Option<u64>
+}
+
+@derive(Copy)
+priv struct CopyProjRead {
+    priv op_oi: u64
+    priv dst: blood.cfg.TempId
+    priv borrows: bool
+}
+
+@derive(Copy)
+priv enum CopyConsumerOutcome {
+    None,
+    Unknown,
+    ProjRead { read: CopyProjRead },
+    Consumer { consumer: CopyConsumer },
+}
+
+@inline
+priv fn copy_ty_is_v_small(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    ti < g.types.nodes.len() && blood.check.v_node_small(g.types.nodes[ti])
+}
+
+@inline
+priv fn copy_arg_is_v_small(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    match g.arg_ty(arg) {
+        .Some(ty) => copy_ty_is_v_small(g, ty)
+        .None => false
+    }
+}
+
+priv fn copy_ty_is_implicit_copy(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    ty: blood.TyId,
+) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return false }
+    if fast_copy_brief(g.types, ti) is .Some(brief) { return brief.implicit_copy }
+    if copy_ty_open(g, mut w, ty) { return false }
+    if tc_grants is .None {
+        tc_grants = .Some(blood.own.type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params))
+    }
+    match tc_grants {
+        .Some(grants) => match query_copy_brief_lazy(grants, g.types, env, mut memo, mut root, ty) {
+            .Some(brief) => brief.implicit_copy
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Whether `ty` may move on a `Use.Value` read: `.Strict` matches `blood.check.v_value_may_move`
+/// (only bare scalars are guaranteed to copy), while `.AllowCopyReads` / `.MutatesAfter` also
+/// treat any `implicit_copy` type as a copy.
+priv fn copy_ty_may_move(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    ty: blood.TyId,
+    mode: CopyInterveningMode,
+) -> bool {
+    match mode {
+        .Strict => {
+            let ti = blood.Ordinal.index(ty)
+            ti >= g.types.nodes.len()
+                || !(blood.check.v_node_small(g.types.nodes[ti]) || g.types.nodes[ti] is .Never)
+        }
+        .AllowCopyReads | .MutatesAfter => {
+            !copy_ty_is_implicit_copy(g, env, mut w, mut tc_grants, mut memo, mut root, ty)
+        }
+    }
+}
+
+priv fn copy_use_may_move(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    us: blood.cfg.UseSite,
+    mode: CopyInterveningMode,
+) -> bool {
+    if us.how is .Mut | .Move { return true }
+    if !(us.how is .Value) { return false }
+    let pi = blood.Ordinal.index(us.place)
+    pi >= g.places.rows.len()
+        || copy_ty_may_move(g, env, mut w, mut tc_grants, mut memo, mut root, g.places.rows[pi].ty, mode)
+}
+
+priv fn copy_site_may_move(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    arg: blood.cfg.Arg,
+    mode: CopyInterveningMode,
+) -> bool {
+    if arg is .Site { site } {
+        let ui = blood.Ordinal.index(site)
+        return ui >= g.uses.rows.len()
+            || copy_use_may_move(g, env, mut w, mut tc_grants, mut memo, mut root, g.uses.rows[ui], mode)
+    }
+    false
+}
+
+priv fn copy_move_arg_may_move(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    arg: blood.cfg.Arg,
+    policy: CopyConsumerPolicy,
+) -> bool {
+    match policy {
+        .DirectBorrow => true
+        .ClobberCheck => match arg {
+            .Site { .. } => true
+            .Temp { temp } => {
+                let ti = blood.Ordinal.index(temp)
+                ti >= g.temps.rows.len()
+                    || !copy_ty_is_implicit_copy(g, env, mut w, mut tc_grants, mut memo, mut root, g.temps.rows[ti])
+            }
+        }
+    }
+}
+
+priv fn copy_ensure_borrow_walk(g: blood.cfg.Cfg, scope: CopyBodyScope, mut bw: BorrowWalk) {
+    if !bw.ready && scope.is_closure {
+        bw.scope = CopyBodyScope {
+            is_closure: true,
+            params: scope.params.clone(),
+            captures: scope.captures.clone(),
+        }
+    }
+    ensure_borrow_walk(g, mut bw)
+}
+
+priv fn copy_arg_is_callable(g: blood.cfg.Cfg, arg: blood.cfg.Arg) -> bool {
+    match g.arg_ty(arg) {
+        .Some(aty) => {
+            let ati = blood.Ordinal.index(aty)
+            ati >= g.types.nodes.len() || g.types.nodes[ati] is .Closure { .. } | .Fn { .. }
+        }
+        .None => true
+    }
+}
+
+priv fn copy_callable_arg_aliases(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    arg: blood.cfg.Arg,
+    target: CopyOrigins,
+) -> bool {
+    if arg is .Temp { temp } {
+        let ti = blood.Ordinal.index(temp)
+        if ti < w.def_op.len() {
+            let oi = w.def_op[ti]
+            if oi != std.u32.MAX && oi.to_u64() < g.ops.rows.len() {
+                if g.ops.rows[oi.to_u64()] is .Closure { captures, .. } {
+                    let un = g.uses.rows.len()
+                    for cs in captures {
+                        let ui = blood.Ordinal.index(cs)
+                        if ui >= un
+                            || copy_place_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, g.uses.rows[ui].place, target)
+                        {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+    }
+    copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, arg, target)
+}
+
+/// Whether one intervening op `moi` cannot mutate, move, overwrite, end the scope of, or capture
+/// any root of `target` (or invoke an indirect call).
+priv fn copy_op_intervening_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    moi: u64,
+    target: CopyOrigins,
+    mode: CopyInterveningMode,
+) -> bool {
+    if moi >= g.ops.rows.len() { return false }
+    let un = g.uses.rows.len()
+    match g.ops.rows[moi] {
+        .Fill { dst, .. } => {
+            !copy_place_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, dst, target)
+        }
+        .Read { site, .. } | .Bind { site, .. } => {
+            if g.ops.rows[moi] is .Bind { local, .. }
+                && (target.unknown || copy_origins_has(target.locals, blood.Ordinal.index(local).to_u32()))
+            {
+                return false
+            }
+            let ui = blood.Ordinal.index(site)
+            if ui >= un { return false }
+            let us = g.uses.rows[ui]
+            !(copy_use_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, us, mode)
+                && copy_place_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, us.place, target))
+        }
+        .Call { callee, args, conventions, .. } => {
+            if callee is .Local { .. } | .Member { .. } || args.len() != conventions.len() { return false }
+            for j in 0..args.len() {
+                if conventions[j] is .Mut | .Move
+                    || copy_site_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, args[j], mode)
+                {
+                    if copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, args[j], target) {
+                        return false
+                    }
+                } else if copy_arg_is_callable(g, args[j]) {
+                    if copy_callable_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, args[j], target) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        .Intrinsic { row, args, .. } => {
+            let n = args.len()
+            if !blood.intrinsics.accepts_id(row, n) { return false }
+            let info = blood.intrinsics.row_at(row)
+            if info.caps != 0 { return false }
+            for j in 0..n {
+                let op_slot = blood.intrinsics.operand_at(info, n, j)
+                if blood.intrinsics.binder_at(row, n, j) is .Mut | .Move
+                    || blood.intrinsics.writes_elements_at(info, op_slot)
+                    || copy_site_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, args[j], mode)
+                {
+                    if copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, args[j], target) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        .Pure { args, .. } => {
+            for a in args {
+                if copy_site_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, a, mode)
+                    && copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, a, target)
+                {
+                    return false
+                }
+            }
+            true
+        }
+        .Closure { captures, .. } => {
+            for cs in captures {
+                let ui = blood.Ordinal.index(cs)
+                if ui >= un
+                    || copy_place_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, g.uses.rows[ui].place, target)
+                {
+                    return false
+                }
+            }
+            true
+        }
+        .ScopeEnd { locals } => {
+            // Spill locals are frame-scoped via `add_local`, not block-scoped in `ScopeEnd`;
+            // skipping `ScopeEnd` here matches the existing `RedundantSelfCopy` behavior.
+            if mode is .MutatesAfter { return true }
+            for sl in locals {
+                if target.unknown || copy_origins_has(target.locals, blood.Ordinal.index(sl).to_u32()) {
+                    return false
+                }
+            }
+            true
+        }
+        .SpliceMut { site } => {
+            let ui = blood.Ordinal.index(site)
+            !(ui >= un || copy_place_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, g.uses.rows[ui].place, target))
+        }
+        .Make { parts, .. } => {
+            for pt in parts {
+                let pti = blood.Ordinal.index(pt)
+                if pti >= g.temps.rows.len()
+                    || (copy_ty_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, g.temps.rows[pti], mode)
+                        && copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, .Temp { temp: pt }, target))
+                {
+                    return false
+                }
+            }
+            true
+        }
+        .Assert { .. } | .Enter { .. } | .Leave { .. } => true
+    }
+}
+
+priv fn copy_check_block_range(
+    ops: Vec<blood.cfg.OpId>,
+    lo: u64,
+    hi: u64,
+    skip_oi: Option<u64>,
+    check_op: u64 -> bool,
+) -> bool {
+    for pos in lo..hi {
+        let moi = blood.Ordinal.index(ops[pos])
+        if skip_oi is .Some(sk) && moi == sk { continue }
+        if !check_op(moi) { return false }
+    }
+    true
+}
+
+priv fn copy_push_term_succs(
+    term: blood.cfg.Term,
+    bn: u64,
+    mut visited: Vec<bool>,
+    mut work: Vec<u32>,
+) -> bool {
+    for to in blood.cfg.term_targets(term) {
+        let si = blood.Ordinal.index(to)
+        if si >= bn { return false }
+        if !visited[si] {
+            visited[si] = true
+            work.push(si.to_u32())
+        }
+    }
+    true
+}
+
+priv fn copy_op_loc(g: blood.cfg.Cfg, bw: BorrowWalk, oi: u64) -> Option<(u32, u64)> {
+    if oi >= bw.op_block.len() { return .None }
+    let bi = bw.op_block[oi]
+    if bi == std.u32.MAX || bi.to_u64() >= g.blocks.rows.len() { return .None }
+    let pos = bw.op_pos[oi].to_u64()
+    if pos >= g.blocks.rows[bi.to_u64()].ops.len() { return .None }
+    .Some((bi, pos))
+}
+
+/// Walk ops reachable along CFG control flow strictly after `start_oi`, stopping at `stop_oi`
+/// when given (or at `start_oi` on a loop back-edge when absent). Returns `true` iff `g` is
+/// well-formed within `COPY_PATH_BLOCK_CAP` and `check_op` holds for every visited op.
+/// Callers precompute `start_loc`/`stop_loc` via `copy_op_loc` so `check_op` can capture `mut bw`.
+priv fn copy_walk_reachable_ops(
+    g: blood.cfg.Cfg,
+    _start_oi: u64,
+    stop_oi: Option<u64>,
+    start_loc: Option<(u32, u64)>,
+    stop_loc: Option<(u32, u64)>,
+    skip_oi: Option<u64>,
+    check_op: u64 -> bool,
+) -> bool {
+    let bn = g.blocks.rows.len()
+    if bn == 0 { return false }
+    let .Some((b0, p0)) = start_loc else { return false }
+    let ops0 = g.blocks.rows[b0.to_u64()].ops
+    let stop_resolved: Option<(u32, u64)> = match stop_oi {
+        .Some(_) => match stop_loc {
+            .Some(loc) => .Some(loc)
+            .None => return false
+        }
+        .None => .None
+    }
+    if stop_resolved is .Some((b1, p1)) && b0 == b1 {
+        if p0 >= p1 { return false }
+        return copy_check_block_range(ops0, p0 + 1, p1, skip_oi, check_op)
+    }
+    let (b1, p1) = match stop_resolved {
+        .Some(loc) => loc
+        .None => (b0, p0)
+    }
+    if !copy_check_block_range(ops0, p0 + 1, ops0.len(), skip_oi, check_op) { return false }
+    let visited: Vec<bool> = Vec.filled(bn, false)
+    let work: Vec<u32> = []
+    if !copy_push_term_succs(g.blocks.rows[b0.to_u64()].term, bn, mut visited, mut work) { return false }
+    loop (steps: u32 = 0) {
+        let bi = work.pop() ?? break true
+        if steps >= COPY_PATH_BLOCK_CAP { break false }
+        let b_ops = g.blocks.rows[bi.to_u64()].ops
+        let at_stop = bi == b1
+        let lim = if at_stop { p1 } else { b_ops.len() }
+        if !copy_check_block_range(b_ops, 0, lim, skip_oi, check_op) { break false }
+        if !at_stop && !copy_push_term_succs(g.blocks.rows[bi.to_u64()].term, bn, mut visited, mut work) {
+            break false
+        }
+        continue(steps + 1)
+    }
+}
+
+/// Reject any intervening op between `read_oi` and `call_oi` in the same block that could mutate,
+/// move, overwrite, end the scope of, or capture any root of `target` (or invoke an indirect call).
+priv fn copy_intervening_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    read_oi: u64,
+    call_oi: u64,
+    target: CopyOrigins,
+) -> bool {
+    let .Some((bi, p0)) = copy_op_loc(g, bw, read_oi) else { return false }
+    let .Some((bj, p1)) = copy_op_loc(g, bw, call_oi) else { return false }
+    if bi != bj || p0 >= p1 { return false }
+    let ops = g.blocks.rows[bi.to_u64()].ops
+    copy_check_block_range(ops, p0 + 1, p1, .None, { moi =>
+        copy_op_intervening_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, moi, target, .Strict,
+        )
+    })
+}
+
+/// Check that no op reachable along control flow from right after `read_oi` until `call_oi`
+/// can mutate, move, overwrite, capture, or end any root of `target`.
+priv fn copy_paths_between_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    read_oi: u64,
+    call_oi: u64,
+    skip_oi: Option<u64>,
+    target: CopyOrigins,
+) -> bool {
+    let start_loc = copy_op_loc(g, bw, read_oi)
+    let stop_loc = copy_op_loc(g, bw, call_oi)
+    copy_walk_reachable_ops(g, read_oi, .Some(call_oi), start_loc, stop_loc, skip_oi, { moi =>
+        copy_op_intervening_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, moi, target, .AllowCopyReads,
+        )
+    })
+}
+
+/// Whether any op reachable after `from_oi` could mutate, move, overwrite, or capture any root of
+/// `target`. Uses `copy_roots_any_mutated` and `copy_origins_any_value_use` (for implicit
+/// non-`Copy` owner moves that lower to `Use.Value`) as a fast path to skip CFG traversal.
+priv fn copy_roots_mutated_after(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    from_oi: u64,
+    target: CopyOrigins,
+) -> bool {
+    if !copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, target)
+        && !copy_origins_any_value_use(bw, target)
+    {
+        return false
+    }
+    if target.unknown { return true }
+    let start_loc = copy_op_loc(g, bw, from_oi)
+    !copy_walk_reachable_ops(g, from_oi, .None, start_loc, .None, .None, { moi =>
+        copy_op_intervening_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, moi, target, .MutatesAfter,
+        )
+    })
+}
+
+@inline
+priv fn copy_op_partial_writes_local(g: blood.cfg.Cfg, moi: u64, local_idx: u64) -> bool {
+    if moi >= g.ops.rows.len() { return true }
+    let .Fill { dst, .. } = g.ops.rows[moi] else { return false }
+    let dpi = blood.Ordinal.index(dst)
+    if dpi >= g.places.rows.len() { return true }
+    let place = g.places.rows[dpi]
+    place.steps.len() != 0
+        && place.root is .Local { local }
+        && blood.Ordinal.index(local) == local_idx
+}
+
+/// Whether any field/element `Op.Fill` to `local_idx` is reachable along control flow after `op`.
+/// Fails closed (`true`) on blockless/malformed CFGs or block-cap overflow.
+priv fn copy_has_later_partial_write(
+    g: blood.cfg.Cfg,
+    w: CopyWalk,
+    mut bw: BorrowWalk,
+    op: blood.cfg.OpId,
+    local_idx: u64,
+) -> bool {
+    let read_oi = blood.Ordinal.index(op)
+    if read_oi >= g.ops.rows.len() { return true }
+    copy_ensure_borrow_walk(g, w.scope, mut bw)
+    let start_loc = copy_op_loc(g, bw, read_oi)
+    !copy_walk_reachable_ops(g, read_oi, .None, start_loc, .None, .None, { moi =>
+        !copy_op_partial_writes_local(g, moi, local_idx)
+    })
+}
+
+priv fn copy_fallible_errors_safe(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    call_oi: u64,
+) -> bool {
+    let .Some((bi, _)) = copy_op_loc(g, bw, call_oi) else { return false }
+    let blk = g.blocks.rows[bi.to_u64()]
+    if blk.ops.len() == 0 || blood.Ordinal.index(blk.ops[blk.ops.len() - 1]) != call_oi { return true }
+    let .Fallible { failures, .. } = blk.term else { return true }
+    for c in failures {
+        let ei = blood.Ordinal.index(c.error)
+        if ei >= g.temps.rows.len()
+            || copy_ty_may_borrow(g, env, mut w, mut bw, mut tc_grants, mut memo, mut root, g.temps.rows[ei])
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// The receiver of a builtin `.clone()` / `.copy()` call at `e`, paired with whether its
+/// `DefRef.Open` marker still requires checking against `subject.open`.
+priv fn copy_builtin_receiver_head(subject: LintSubject, e: u32) -> Option<(std.meta.Expr, bool)> {
+    if e == std.u32.MAX || e.to_u64() >= subject.def.exprs.len() { return .None }
+    let .Call { callee, type_args, has_member, member, args } = subject.def.exprs[e.to_u64()] else { return .None }
+    if args.len() != 1 || type_args.len() != 0 || callee.id >= subject.def.refs.len() { return .None }
+    if !(args[0].convention is .Read) || args[0].value.id >= subject.def.exprs.len() { return .None }
+    if has_member {
+        if blood.builtin_copy_member(member) && subject.def.refs[callee.id] is .SelfRef {
+            .Some((args[0].value, false))
+        } else { .None }
+    } else if subject.def.refs[callee.id] is .Open {
+        .Some((args[0].value, true))
+    } else { .None }
+}
+
+/// The receiver of a builtin `.clone()` / `.copy()` dot-call at `e`, in either sealed or open
+/// draft form (`blood.builtin_copy_member`). Excludes `.to_owned()` and ordinary calls.
+priv fn copy_builtin_receiver(subject: LintSubject, e: u32) -> Option<std.meta.Expr> {
+    let .Some((recv, is_open)) = copy_builtin_receiver_head(subject, e) else { return .None }
+    if !is_open || copy_open_builtin_member(subject, e) { .Some(recv) } else { .None }
+}
+
+/// Cached `copy_builtin_receiver` reusing `dot_idx`'s lazy open-copy/clone index for `DefRef.Open`.
+priv fn copy_builtin_receiver_cached(subject: LintSubject, mut dot_idx: CopyDotIndex, e: u32) -> Option<std.meta.Expr> {
+    let .Some((recv, is_open)) = copy_builtin_receiver_head(subject, e) else { return .None }
+    if !is_open || copy_open_builtin_cached(subject, mut dot_idx, e) { .Some(recv) } else { .None }
+}
+
+/// Whether `start` is a direct local, parameter, or chain of field/tuple projections over one.
+priv fn copy_recv_is_direct_place(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> bool {
+    let cur = start
+    let n = exprs.len()
+    for _ in 0..32 {
+        if cur.id >= n { return false }
+        match exprs[cur.id] {
+            .Local { .. } | .Param { .. } => return true
+            .Field { base, .. } => { cur = base }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn copy_place_is_direct(g: blood.cfg.Cfg, place: blood.cfg.Place) -> Option<u32> {
+    let .Local { local } = place.root else { return .None }
+    let li = blood.Ordinal.index(local)
+    if li >= g.locals.rows.len() || !(g.locals.rows[li].role is .User) { return .None }
+    for st in place.steps {
+        match st {
+            .Field { .. } | .VariantField { .. } => ()
+            .Element { .. } | .Deref | .UnionField { .. } => return .None
+        }
+    }
+    .Some(li.to_u32())
+}
+
+priv fn copy_call_arg_is_read_ast(subject: LintSubject, g: blood.cfg.Cfg, call_op: blood.cfg.OpId, clone_span: u32) -> bool {
+    let .Some(cs) = g.op_span(call_op) else { return false }
+    if cs.to_u64() >= subject.def.exprs.len() { return false }
+    let .Call { args, .. } = subject.def.exprs[cs.to_u64()] else { return false }
+    let want = clone_span.to_u64()
+    for a in args {
+        if a.value.id == want { return a.convention is .Read }
+    }
+    false
+}
+
+/// Whether `row` forwards a read-only borrow of operand 0 (`Row.views_first` and non-`mut` slot 0)
+/// and `want_arg` is that operand.
+@inline
+priv fn copy_is_borrow_forwarding_intrinsic(
+    row: blood.intrinsics.IntrinsicId,
+    args: Vec<blood.cfg.Arg>,
+    want_arg: blood.cfg.Arg,
+) -> bool {
+    if !blood.intrinsics.accepts_id(row, args.len()) { return false }
+    let info = blood.intrinsics.row_at(row)
+    info.views_first
+        && args.len() != 0
+        && args[0].eq(want_arg)
+        && !(blood.intrinsics.binder_at(row, args.len(), 0) is .Mut)
+}
+
+/// Resolve a read-only `UseSite` (`ui`) to `(user_op_idx, arg)`: either `us.op` itself, a
+/// single-use `Op.Read`'s consumer op, or (under `.ClobberCheck`) a 0-use `VArg.Acquired`
+/// `Op.Read`'s `Arg.Site` consumer indexed in `bw.site_arg_op`.
+priv fn copy_use_sole_op(
+    g: blood.cfg.Cfg,
+    bw: BorrowWalk,
+    ui: u64,
+    policy: CopyConsumerPolicy,
+) -> Option<(u64, blood.cfg.Arg)> {
+    if ui >= g.uses.rows.len() { return .None }
+    let us = g.uses.rows[ui]
+    let upi = blood.Ordinal.index(us.place)
+    if !(us.how is .View | .Value) || upi >= g.places.rows.len() || g.places.rows[upi].steps.len() != 0 {
+        return .None
+    }
+    let uoi = blood.Ordinal.index(us.op)
+    if uoi >= g.ops.rows.len() { return .None }
+    let site_arg: blood.cfg.Arg = .Site { site: blood.Ordinal.of(ui) }
+    match g.ops.rows[uoi] {
+        .Read { dst, site } if blood.Ordinal.index(site) == ui => {
+            let ti = blood.Ordinal.index(dst)
+            if ti >= bw.temp_uses.len() { return .None }
+            if bw.temp_uses[ti] == 1 && bw.temp_user_op[ti] != std.u32.MAX {
+                return .Some((bw.temp_user_op[ti].to_u64(), .Temp { temp: dst }))
+            }
+            if policy is .ClobberCheck && bw.temp_uses[ti] == 0
+                && ui < bw.site_arg_op.len() && bw.site_arg_op[ui] < BW_SITE_ARG_MULTI
+            {
+                return .Some((bw.site_arg_op[ui].to_u64(), site_arg))
+            }
+            .None
+        }
+        _ => .Some((uoi, site_arg))
+    }
+}
+
+priv fn copy_spill_view_dst(
+    g: blood.cfg.Cfg,
+    bw: BorrowWalk,
+    li: u64,
+    fill_oi: u64,
+    clone_span: u32,
+    policy: CopyConsumerPolicy,
+) -> Option<(u64, blood.cfg.Arg, blood.cfg.TempId)> {
+    let nuse = bw.local_uses[li]
+    if nuse == 1 {
+        let ui = bw.local_only_use[li].to_u64()
+        let .Some((loi, want_arg)) = copy_use_sole_op(g, bw, ui, policy) else { return .None }
+        if loi >= g.ops.rows.len() || fill_oi == loi { return .None }
+        match policy {
+            .DirectBorrow => {
+                if bw.op_block[fill_oi] == std.u32.MAX
+                    || bw.op_block[fill_oi] != bw.op_block[loi]
+                    || bw.op_pos[fill_oi] >= bw.op_pos[loi]
+                {
+                    return .None
+                }
+                let .Intrinsic { dst, row, args, .. } = g.ops.rows[loi] else { return .None }
+                if !(row is .Lend) || args.len() != 1 || !args[0].eq(want_arg) { return .None }
+                return .Some((loi, want_arg, dst))
+            }
+            .ClobberCheck => {
+                if g.blocks.rows.len() == 0 { return .None }
+                let fb = bw.op_block[fill_oi]
+                let lb = bw.op_block[loi]
+                if fb == std.u32.MAX || lb == std.u32.MAX || (fb == lb && bw.op_pos[fill_oi] >= bw.op_pos[loi]) {
+                    return .None
+                }
+                let .Intrinsic { dst, row, args, .. } = g.ops.rows[loi] else { return .None }
+                if !copy_is_borrow_forwarding_intrinsic(row, args, want_arg) { return .None }
+                return .Some((loi, want_arg, dst))
+            }
+        }
+    }
+    if !(policy is .DirectBorrow) || nuse != 2 { return .None }
+    // `str -> view str` spill coercion: `str_len(tmp)` + `str_slice(tmp, 0, len)` at `clone_span`.
+    let len_dst: Option<blood.cfg.TempId> = .None
+    let slice_oi: Option<u64> = .None
+    let slice_arg0: Option<blood.cfg.Arg> = .None
+    for ui in [bw.local_only_use[li].to_u64(), bw.local_second_use[li].to_u64()] {
+        if ui >= g.uses.rows.len() { return .None }
+        let .Some((ioi, want_arg)) = copy_use_sole_op(g, bw, ui, policy) else { return .None }
+        if ioi >= g.ops.rows.len()
+            || bw.op_block[fill_oi] == std.u32.MAX
+            || bw.op_block[fill_oi] != bw.op_block[ioi]
+            || bw.op_pos[fill_oi] >= bw.op_pos[ioi]
+        {
+            return .None
+        }
+        if !(g.op_span(blood.Ordinal.of(ioi)) is .Some(sp) && sp == clone_span) { return .None }
+        match g.ops.rows[ioi] {
+            .Intrinsic { dst, row: .StrLen, args, .. } if args.len() == 1 && args[0].eq(want_arg) => {
+                len_dst = .Some(dst)
+            }
+            .Intrinsic { row: .StrSlice, args, .. } if args.len() == 3 && args[0].eq(want_arg) => {
+                slice_oi = .Some(ioi)
+                slice_arg0 = .Some(want_arg)
+            }
+            _ => return .None
+        }
+    }
+    let .Some(ld) = len_dst else { return .None }
+    let .Some(soi) = slice_oi else { return .None }
+    let .Some(sarg) = slice_arg0 else { return .None }
+    let ldi = blood.Ordinal.index(ld)
+    if ldi >= bw.temp_uses.len() || bw.temp_uses[ldi] != 1 || bw.temp_user_op[ldi].to_u64() != soi {
+        return .None
+    }
+    let .Intrinsic { dst: sdst, args, .. } = g.ops.rows[soi] else { return .None }
+    if args[2] is .Temp { temp } && temp == ld { .Some((soi, sarg, sdst)) } else { .None }
+}
+
+@inline
+priv fn copy_contained_consumer(
+    call_oi: u64,
+    arg: blood.cfg.Arg,
+    path: CopyChainPath,
+    spill_fill_oi: Option<u64>,
+    proj_read_oi: Option<u64>,
+) -> CopyConsumer {
+    CopyConsumer { call_oi, arg, path, escape: .Contained, spill_fill_oi, proj_read_oi }
+}
+
+@inline
+priv fn copy_resolve_fail(policy: CopyConsumerPolicy) -> CopyConsumerOutcome {
+    if policy is .ClobberCheck { .Unknown } else { .None }
+}
+
+@inline
+priv fn copy_proj_read_or_none(proj_read: Option<CopyProjRead>) -> CopyConsumerOutcome {
+    match proj_read {
+        .Some(read) => .ProjRead { read }
+        .None => .None
+    }
+}
+
+priv fn copy_follow_borrow_chain(
+    g: blood.cfg.Cfg,
+    bw: BorrowWalk,
+    start_oi: u64,
+    start_arg: blood.cfg.Arg,
+    start_dst: blood.cfg.TempId,
+    path: CopyChainPath,
+    spill_fill_oi: Option<u64>,
+    proj_read_oi: Option<u64>,
+) -> CopyConsumer {
+    let cur_oi = start_oi
+    let cur_arg = start_arg
+    let cur_dst = start_dst
+    let cur_path = path
+    for _ in 0..COPY_BORROW_CHAIN_CAP {
+        let ti = blood.Ordinal.index(cur_dst)
+        if ti >= bw.temp_uses.len() || bw.temp_uses[ti] != 1 || bw.temp_user_op[ti] == std.u32.MAX {
+            break
+        }
+        let next_oi = bw.temp_user_op[ti].to_u64()
+        if next_oi >= g.ops.rows.len() { break }
+        let next_arg: blood.cfg.Arg = .Temp { temp: cur_dst }
+        let lent_path = cur_path.with_lend()
+        match g.ops.rows[next_oi] {
+            .Call { .. } => {
+                return copy_contained_consumer(next_oi, next_arg, lent_path, spill_fill_oi, proj_read_oi)
+            }
+            .Intrinsic { dst: next_dst, row, args, .. } => {
+                if !copy_is_borrow_forwarding_intrinsic(row, args, next_arg) {
+                    return copy_contained_consumer(next_oi, next_arg, lent_path, spill_fill_oi, proj_read_oi)
+                }
+                cur_oi = next_oi
+                cur_arg = next_arg
+                cur_dst = next_dst
+                cur_path = lent_path
+            }
+            _ => break
+        }
+    }
+    CopyConsumer {
+        call_oi: cur_oi,
+        arg: cur_arg,
+        path: cur_path,
+        escape: .Escapes,
+        spill_fill_oi,
+        proj_read_oi,
+    }
+}
+
+priv fn copy_consumer_from_op(
+    g: blood.cfg.Cfg,
+    bw: BorrowWalk,
+    op_oi: u64,
+    arg: blood.cfg.Arg,
+    path: CopyChainPath,
+    proj_read_oi: Option<u64>,
+    policy: CopyConsumerPolicy,
+) -> Option<CopyConsumer> {
+    match g.ops.rows[op_oi] {
+        .Call { .. } => .Some(copy_contained_consumer(op_oi, arg, path, .None, proj_read_oi))
+        .Intrinsic { dst, row, args, .. } => {
+            if policy is .ClobberCheck && copy_is_borrow_forwarding_intrinsic(row, args, arg) {
+                .Some(copy_follow_borrow_chain(g, bw, op_oi, arg, dst, path, .None, proj_read_oi))
+            } else {
+                .Some(copy_contained_consumer(op_oi, arg, path, .None, proj_read_oi))
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Follow `start_temp` to its consuming call/intrinsic, stepping through synthetic spill-and-lend
+/// coercions and (under `.ClobberCheck`) borrow-forwarding chains and `Root.Temp` projections
+/// (`h.clone().c`, `tup.clone().0`, `xs.clone()[0]`).
+priv fn copy_resolve_consumer(
+    g: blood.cfg.Cfg,
+    bw: BorrowWalk,
+    start_temp: blood.cfg.TempId,
+    clone_span: u32,
+    policy: CopyConsumerPolicy,
+) -> CopyConsumerOutcome {
+    let fail_out = copy_resolve_fail(policy)
+    if bw.any_unknown_spliced_place { return fail_out }
+    let cur_temp = start_temp
+    let path: CopyChainPath = .Direct
+    let proj_read: Option<CopyProjRead> = .None
+    for _ in 0..COPY_BORROW_CHAIN_CAP {
+        let ti = blood.Ordinal.index(cur_temp)
+        if ti >= bw.temp_uses.len() { return fail_out }
+        let proj_read_oi: Option<u64> = match proj_read { .Some(pr) => .Some(pr.op_oi), .None => .None }
+        if bw.temp_uses[ti] == 1 && bw.temp_user_op[ti] != std.u32.MAX {
+            let uoi = bw.temp_user_op[ti].to_u64()
+            if uoi >= g.ops.rows.len() { return fail_out }
+            let temp_arg: blood.cfg.Arg = .Temp { temp: cur_temp }
+            if copy_consumer_from_op(g, bw, uoi, temp_arg, path, proj_read_oi, policy) is .Some(consumer) {
+                return .Consumer { consumer }
+            }
+            let .Fill { dst, src } = g.ops.rows[uoi] else { return copy_proj_read_or_none(proj_read) }
+            if src != cur_temp { return copy_proj_read_or_none(proj_read) }
+            let pi = blood.Ordinal.index(dst)
+            if pi >= g.places.rows.len() { return fail_out }
+            let p = g.places.rows[pi]
+            let .Local { local } = p.root else { return copy_proj_read_or_none(proj_read) }
+            let li = blood.Ordinal.index(local)
+            if li >= g.locals.rows.len()
+                || li >= bw.mutated.len()
+                || li >= bw.local_uses.len()
+                || li + 1 >= bw.write_off.len()
+            {
+                return fail_out
+            }
+            match g.locals.rows[li].role {
+                .User => ()
+                .LoopSource | .PatternRoot => return fail_out
+            }
+            let is_synth_local = p.steps.len() == 0
+                && !copy_scope_is_param(g, bw.scope, li)
+                && !copy_scope_is_capture(bw.scope, li)
+                && g.locals.rows[li].pres_local is .None
+            if !is_synth_local { return copy_proj_read_or_none(proj_read) }
+            if bw.mutated[li] { return fail_out }
+            if bw.local_uses[li] == 0 { return copy_proj_read_or_none(proj_read) }
+            if bw.write_off[li + 1] - bw.write_off[li] != 1 { return fail_out }
+            let .Some((lend_oi, lend_arg, lend_dst)) = copy_spill_view_dst(g, bw, li, uoi, clone_span, policy) else {
+                return fail_out
+            }
+            let lent_path = path.with_lend()
+            match policy {
+                .DirectBorrow => {
+                    let lti = blood.Ordinal.index(lend_dst)
+                    if lti >= bw.temp_uses.len() || bw.temp_uses[lti] != 1 || bw.temp_user_op[lti] == std.u32.MAX {
+                        return .None
+                    }
+                    let coi = bw.temp_user_op[lti].to_u64()
+                    if coi >= g.ops.rows.len() || !(g.ops.rows[coi] is .Call { .. } | .Intrinsic { .. }) {
+                        return .None
+                    }
+                    return .Consumer {
+                        consumer: copy_contained_consumer(
+                            coi, .Temp { temp: lend_dst }, lent_path, .Some(uoi), proj_read_oi,
+                        ),
+                    }
+                }
+                .ClobberCheck => {
+                    return .Consumer {
+                        consumer: copy_follow_borrow_chain(
+                            g, bw, lend_oi, lend_arg, lend_dst, lent_path, .Some(uoi), proj_read_oi,
+                        ),
+                    }
+                }
+            }
+        }
+        if policy is .DirectBorrow { return .None }
+        if ti >= bw.temp_place_uses.len() { return .Unknown }
+        if bw.temp_place_uses[ti] != 0 {
+            if bw.temp_uses[ti] != 1 || bw.temp_place_uses[ti] != 1 || bw.temp_only_place_use[ti] == std.u32.MAX {
+                return .Unknown
+            }
+            let ui = bw.temp_only_place_use[ti].to_u64()
+            if ui >= g.uses.rows.len() { return .Unknown }
+            let us = g.uses.rows[ui]
+            let uoi = blood.Ordinal.index(us.op)
+            if uoi >= g.ops.rows.len() { return .Unknown }
+            let hop_borrows = path.via_lend() || us.how is .View | .Mut
+            let hop_path: CopyChainPath = if hop_borrows { CopyChainPath.Proj.with_lend() } else { .Proj }
+            let site_arg: blood.cfg.Arg = .Site { site: blood.Ordinal.of(ui) }
+            if copy_consumer_from_op(g, bw, uoi, site_arg, hop_path, .None, .ClobberCheck) is .Some(consumer) {
+                return .Consumer { consumer }
+            }
+            let .Read { dst: rd_dst, site } = g.ops.rows[uoi] else { return .Unknown }
+            if blood.Ordinal.index(site) != ui { return .Unknown }
+            if ui >= bw.site_arg_op.len() { return .Unknown }
+            let site_op = bw.site_arg_op[ui]
+            if site_op == BW_SITE_ARG_MULTI { return .Unknown }
+            let rti = blood.Ordinal.index(rd_dst)
+            if rti >= bw.temp_uses.len() { return .Unknown }
+            if site_op != std.u32.MAX {
+                if bw.temp_uses[rti] != 0 { return .Unknown }
+                let aoi = site_op.to_u64()
+                if aoi >= g.ops.rows.len() { return .Unknown }
+                return match copy_consumer_from_op(g, bw, aoi, site_arg, hop_path, .Some(uoi), .ClobberCheck) {
+                    .Some(consumer) => .Consumer { consumer }
+                    .None => .Unknown
+                }
+            }
+            cur_temp = rd_dst
+            path = hop_path
+            proj_read = .Some(CopyProjRead {
+                op_oi: uoi,
+                dst: rd_dst,
+                borrows: hop_borrows,
+            })
+            continue
+        }
+        if bw.temp_uses[ti] > 1 || ti >= bw.temp_spliced.len() || bw.temp_spliced[ti] {
+            return .Unknown
+        }
+        return copy_proj_read_or_none(proj_read)
+    }
+    .Unknown
+}
+
+priv fn copy_find_arg(args: Vec<blood.cfg.Arg>, target: blood.cfg.Arg) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..args.len() {
+        if args[i].eq(target) {
+            if found is .Some(_) { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn copy_sibling_arg_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    call_oi: u64,
+    arg: blood.cfg.Arg,
+    binder: blood.Binder,
+    callables: CopyCallableCheck,
+    copy_roots: CopyOrigins,
+    policy: CopyConsumerPolicy,
+) -> bool {
+    if binder is .Mut {
+        let mut_borrows = match g.arg_ty(arg) {
+            .Some(mty) => copy_ty_may_borrow(
+                g, subject.env, mut w, mut bw, mut tc_grants, mut memo, mut root, mty,
+            )
+            .None => true
+        }
+        if mut_borrows {
+            match policy {
+                .DirectBorrow => return false
+                .ClobberCheck => if copy_roots_mutated_after(
+                    subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, call_oi, copy_roots,
+                ) {
+                    return false
+                }
+            }
+        }
+    }
+    let mode: CopyInterveningMode = match policy {
+        .DirectBorrow => .Strict
+        .ClobberCheck => .AllowCopyReads
+    }
+    if binder is .Mut | .Move
+        || copy_site_may_move(g, subject.env, mut w, mut tc_grants, mut memo, mut root, arg, mode)
+    {
+        if copy_arg_aliases(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, arg, copy_roots) {
+            return false
+        }
+    } else if callables is .Check && copy_arg_is_callable(g, arg) {
+        let aliased = match policy {
+            .DirectBorrow => copy_arg_aliases(
+                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, arg, copy_roots,
+            )
+            .ClobberCheck => copy_callable_arg_aliases(
+                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, arg, copy_roots,
+            )
+        }
+        if aliased { return false }
+    }
+    true
+}
+
+/// Whether `callee` is a foreign service op or declares any `@ptr` parameter (or is a malformed
+/// `.Op` row). Generic trait ops return `false` because trait rows never carry `foreign`/`@ptr`.
+priv fn copy_callee_is_foreign_or_ptr(subject: LintSubject, callee: blood.Callee) -> bool {
+    let .Op { slot, op } = callee else { return false }
+    let .Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else { return true }
+    let ru = row.to_u64()
+    if ru >= subject.env.sig_count() { return true }
+    let oi = op.to_u64()
+    match subject.env.sig_view(ru).node {
+        .Service { ops, foreign, .. } => oi >= ops.len() || foreign || ops[oi].ptr_params != 0
+        .Trait { ops, .. } => oi >= ops.len()
+        _ => true
+    }
+}
+
+priv fn copy_consumer_post_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    read_oi: u64,
+    consumer: CopyConsumer,
+    dst: blood.cfg.TempId,
+    errors: CopyErrorCheck,
+    copy_roots: CopyOrigins,
+    policy: CopyConsumerPolicy,
+) -> bool {
+    let path_ok = match policy {
+        .DirectBorrow => copy_intervening_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+            read_oi, consumer.call_oi, copy_roots,
+        )
+        .ClobberCheck => copy_paths_between_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+            read_oi, consumer.call_oi, consumer.spill_fill_oi, copy_roots,
+        )
+    }
+    if !path_ok { return false }
+    let di = blood.Ordinal.index(dst)
+    let result_borrows = consumer.escape is .Escapes
+        || di >= g.temps.rows.len()
+        || copy_ty_may_borrow(
+            g, subject.env, mut w, mut bw, mut tc_grants, mut memo, mut root, g.temps.rows[di],
+        )
+        || (errors is .CheckFallible
+            && !copy_fallible_errors_safe(
+                g, subject.env, mut w, mut bw, mut tc_grants, mut memo, mut root, consumer.call_oi,
+            ))
+    if !result_borrows { return true }
+    match policy {
+        .DirectBorrow => false
+        .ClobberCheck => !copy_roots_mutated_after(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+            consumer.call_oi, copy_roots,
+        )
+    }
+}
+
+/// Shared consumer safety check for both `DirectBorrow` (`NeedlessBorrow`) and `ClobberCheck`
+/// (`RedundantSelfCopy`). Returns `true` when removing `.clone()` is safe at `consumer`.
+priv fn copy_consumer_safe(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    read_oi: u64,
+    consumer: CopyConsumer,
+    copy_roots: CopyOrigins,
+    policy: CopyConsumerPolicy,
+) -> bool {
+    if consumer.call_oi >= g.ops.rows.len() { return false }
+    match g.ops.rows[consumer.call_oi] {
+        .Call { dst, callee, args, type_args, evidence, conventions, .. } => {
+            let .Some(k) = copy_find_arg(args, consumer.arg) else { return false }
+            match policy {
+                .DirectBorrow => {
+                    if args.len() != conventions.len() || type_args.len() != 0 || !(conventions[k] is .View) {
+                        return false
+                    }
+                    let .Some(cinfo) = copy_resolve_callee(subject, g, callee, evidence) else { return false }
+                    match copy_check_callee_param(subject, cinfo, k) {
+                        .Reject => return false
+                        .NeedsUnmutated => {
+                            if copy_roots_any_mutated(
+                                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots,
+                            ) {
+                                return false
+                            }
+                        }
+                        .Direct => ()
+                    }
+                }
+                .ClobberCheck => {
+                    if k >= conventions.len() || conventions[k] is .Mut { return false }
+                    if !consumer.path.via_lend()
+                        && (conventions[k] is .Move || (conventions[k] is .View && copy_arg_is_v_small(g, consumer.arg)))
+                    {
+                        if !consumer.path.via_proj() { return true }
+                        if consumer.proj_read_oi is .Some(proi) {
+                            return copy_paths_between_safe(
+                                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                                read_oi, proi, .None, copy_roots,
+                            )
+                        }
+                    }
+                    // Indirect callees can close over mutated roots; foreign and `@ptr` callees
+                    // can alias or retain raw pointers outside Blood's borrow rules (matching
+                    // `info.foreign || info.ptr_params != 0` in `copy_check_param_in_sig`).
+                    if (callee is .Local { .. } | .Member { .. }
+                        || copy_callee_is_foreign_or_ptr(subject, callee))
+                        && (copy_roots.unknown
+                            || copy_roots_any_mutated(
+                                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots,
+                            ))
+                    {
+                        return false
+                    }
+                }
+            }
+            if !copy_consumer_post_safe(
+                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                read_oi, consumer, dst, .CheckFallible, copy_roots, policy,
+            ) {
+                return false
+            }
+            for j in 0..args.len() {
+                if j == k { continue }
+                let binder: blood.Binder = if j >= conventions.len() || conventions[j] is .Mut {
+                    .Mut
+                } else if conventions[j] is .Move
+                    && copy_move_arg_may_move(
+                        g, subject.env, mut w, mut tc_grants, mut memo, mut root, args[j], policy,
+                    )
+                {
+                    .Move
+                } else {
+                    .View
+                }
+                if !copy_sibling_arg_safe(
+                    subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                    consumer.call_oi, args[j], binder, .Check, copy_roots, policy,
+                ) {
+                    return false
+                }
+            }
+            true
+        }
+        .Intrinsic { dst, row, args, .. } => {
+            let n = args.len()
+            if !blood.intrinsics.accepts_id(row, n) { return false }
+            let info = blood.intrinsics.row_at(row)
+            let .Some(k) = copy_find_arg(args, consumer.arg) else { return false }
+            let kb = blood.intrinsics.binder_at(row, n, k)
+            let k_writes = blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, k))
+            match policy {
+                .DirectBorrow => {
+                    if !info.transient || info.views_first || info.caps != 0 || !info.deterministic || info.args.len() != n {
+                        return false
+                    }
+                    if !(kb is .View) || k_writes { return false }
+                }
+                .ClobberCheck => {
+                    if kb is .Mut || k_writes { return false }
+                    let is_borrowed = consumer.path.via_lend()
+                        || !(kb is .Move)
+                        || (k == 0 && blood.check.v_reads_place(row))
+                    if !is_borrowed {
+                        if !consumer.path.via_proj() { return true }
+                        if consumer.proj_read_oi is .Some(proi) {
+                            return copy_paths_between_safe(
+                                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                                read_oi, proi, .None, copy_roots,
+                            )
+                        }
+                    }
+                    if info.caps != 0
+                        && (copy_roots.unknown
+                            || copy_roots_any_mutated(
+                                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots,
+                            ))
+                    {
+                        return false
+                    }
+                }
+            }
+            if !copy_consumer_post_safe(
+                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                read_oi, consumer, dst, .Skip, copy_roots, policy,
+            ) {
+                return false
+            }
+            for j in 0..n {
+                if j == k { continue }
+                let jb = blood.intrinsics.binder_at(row, n, j)
+                let j_writes = blood.intrinsics.writes_elements_at(info, blood.intrinsics.operand_at(info, n, j))
+                let binder: blood.Binder = if jb is .Mut || j_writes {
+                    .Mut
+                } else if jb is .Move
+                    && copy_move_arg_may_move(
+                        g, subject.env, mut w, mut tc_grants, mut memo, mut root, args[j], policy,
+                    )
+                {
+                    .Move
+                } else {
+                    .View
+                }
+                if !copy_sibling_arg_safe(
+                    subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                    consumer.call_oi, args[j], binder, .Skip, copy_roots, policy,
+                ) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether the explicit `.clone()`/`.copy()` at `op` (`span`) feeds directly into a read-borrow
+/// parameter of a resolved call or transient intrinsic whose other arguments neither mutably
+/// borrow nor move any overlapping root, and whose return value, errors, and `mut` arguments
+/// cannot capture a borrow of it.
+priv fn copy_is_read_borrow_arg(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut dot_idx: CopyDotIndex,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    site: CopySite,
+    op: blood.cfg.OpId,
+    span: u32,
+) -> bool {
+    let .Some(recv) = copy_builtin_receiver_cached(subject, mut dot_idx, span) else { return false }
+    if !copy_recv_is_direct_place(subject.def.exprs, recv) { return false }
+    let pi = blood.Ordinal.index(site.place)
+    if pi >= g.places.rows.len() { return false }
+    if copy_place_is_direct(g, g.places.rows[pi]) is .None { return false }
+    let read_oi = blood.Ordinal.index(op)
+    if read_oi >= g.ops.rows.len() { return false }
+    let .Read { dst: copy_temp, .. } = g.ops.rows[read_oi] else { return false }
+
+    ensure_def_op(g, mut w)
+    copy_ensure_borrow_walk(g, w.scope, mut bw)
+    let .Consumer { consumer } = copy_resolve_consumer(g, bw, copy_temp, span, .DirectBorrow) else { return false }
+    let call_id: blood.cfg.OpId = blood.Ordinal.of(consumer.call_oi)
+    if !copy_call_arg_is_read_ast(subject, g, call_id, span) { return false }
+
+    let copy_roots = copy_collect_origins(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, .Some(site.place), .None)
+    if copy_roots.unknown { return false }
+    if consumer.path.via_lend()
+        && copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots)
+    {
+        return false
+    }
+    copy_consumer_safe(
+        subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+        read_oi, consumer, copy_roots, .DirectBorrow,
+    )
+}
+
+/// Whether removing a `Copy` `.clone()` at `op` (`span`) would turn a snapshot-on-the-spot into
+/// a borrowed call/intrinsic operand (or deferred projection read) whose underlying storage is
+/// mutated, moved, overwritten, or aliased along control flow to the consumer, by a sibling
+/// argument, or while a derived borrow remains live.
+priv fn copy_call_borrow_clobbered(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut w: CopyWalk,
+    mut bw: BorrowWalk,
+    mut tc_grants: Option<blood.own.TypeGrants>,
+    mut memo: Option<blood.own.TypeMemo>,
+    mut root: Vec<blood.own.StackFrame>,
+    site: CopySite,
+    op: blood.cfg.OpId,
+    span: u32,
+) -> bool {
+    let read_oi = blood.Ordinal.index(op)
+    if read_oi >= g.ops.rows.len() { return true }
+    let .Read { dst: copy_temp, .. } = g.ops.rows[read_oi] else { return true }
+    ensure_def_op(g, mut w)
+    copy_ensure_borrow_walk(g, w.scope, mut bw)
+    let copy_roots = copy_collect_origins(
+        subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, .Some(site.place), .None,
+    )
+    if !copy_roots_any_mutated(subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, copy_roots)
+        && !copy_origins_any_value_use(bw, copy_roots)
+    {
+        return false
+    }
+    match copy_resolve_consumer(g, bw, copy_temp, span, .ClobberCheck) {
+        .None => false
+        .Unknown => true
+        .ProjRead { read } => {
+            if !copy_paths_between_safe(
+                subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+                read_oi, read.op_oi, .None, copy_roots,
+            ) {
+                return true
+            }
+            let di = blood.Ordinal.index(read.dst)
+            let borrows = read.borrows
+                || di >= g.temps.rows.len()
+                || copy_ty_may_borrow(
+                    g, subject.env, mut w, mut bw, mut tc_grants, mut memo, mut root, g.temps.rows[di],
+                )
+            borrows
+                && copy_roots_mutated_after(
+                    subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root, read.op_oi, copy_roots,
+                )
+        }
+        .Consumer { consumer } => !copy_consumer_safe(
+            subject, g, mut w, mut bw, mut tc_grants, mut memo, mut root,
+            read_oi, consumer, copy_roots, .ClobberCheck,
+        )
+    }
+}

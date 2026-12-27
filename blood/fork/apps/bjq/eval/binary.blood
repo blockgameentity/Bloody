@@ -1,0 +1,531 @@
+/// Binary operator chains, short-circuit ops, and same-read identity checks for `eval.blood`.
+namespace bjq;
+
+@derive(Copy)
+priv struct BinStep { node: NodeId, op: BinOp, right: NodeId }
+
+@inline
+priv fn is_short_circuit_op(op: BinOp) -> bool {
+    (op is BinOp.Alt) || (op is BinOp.And) || (op is BinOp.Or)
+}
+
+@inline
+priv fn lhs_atom_frame_pure(ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Literal { .. } | Node.Var { .. } | Node.EnvVar { .. } | Node.Identity | Node.Field { .. } => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn lhs_frame_pure(ast: Ast, id: NodeId) -> bool {
+    if lhs_atom_frame_pure(ast, id) { return true }
+    if ast.nodes[id.raw] is Node.Binary { op: BinOp.Alt, left, right } {
+        return ast.nodes[left.raw] is Node.Field && lhs_atom_frame_pure(ast, right)
+    }
+    false
+}
+
+/// Resolves a [[lhs_atom_frame_pure]] node (`.`, literal, `$var`, or `.field`) to a borrowed
+/// `Value` without cloning and passes it to `f`. Returns `.None` when an optional `.field?`
+/// misses on a non-object. Kept non-`@inline` because `f` is invoked in multiple arms (and
+/// `try_apply_simple_lhs_one` keeps its direct match to avoid closure dispatch on hot binary ops).
+priv fn with_borrowed_atom(
+    ast: Ast,
+    id: NodeId,
+    input: Value,
+    f: Value -> Option<Value> fails E,
+) -> Option<Value> fails { Fault, E } {
+    match ast.nodes[id.raw] {
+        .Literal { value } => f(value)?,
+        .Var { index } => f(ast.vars[index].value)?,
+        .EnvVar { levels, slot } => {
+            let fr = frame_at(ast, levels)
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            f(ast.frames[fr].vars[slot])?
+        },
+        .Identity => f(input)?,
+        .Field { name, optional } => match input {
+            .Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(i) => f(obj.values.get(i))?,
+                .None => f(.Null)?,
+            },
+            .Null => f(.Null)?,
+            _ => {
+                if !optional { fail_field(input, name)? }
+                .None
+            },
+        },
+        _ => fail runtime("internal: non-atom in with_borrowed_atom"),
+    }
+}
+
+priv enum SimpleLhs { Done(Option<Value>), Rem(NodeId) }
+
+priv fn try_apply_simple_lhs_one(
+    ast: Ast, op: BinOp, left: NodeId, rhs: Value, input: Value,
+) -> SimpleLhs fails { Fault } {
+    let cur = left
+    loop {
+        match ast.nodes[cur.raw] {
+            .Literal { value } => return .Done(.Some(binary(op, value, rhs)?)),
+            .Var { index } => return .Done(.Some(binary(op, ast.vars[index].value, rhs)?)),
+            .EnvVar { levels, slot } => {
+                let fr = frame_at(ast, levels)
+                if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+                return .Done(.Some(binary(op, ast.frames[fr].vars[slot], rhs)?))
+            },
+            .Identity => return .Done(.Some(binary(op, input, rhs)?)),
+            .Field { name, optional } => return .Done(match input {
+                .Object(obj) => match json_obj_find_idx(obj, name) {
+                    .Some(i) => .Some(binary(op, obj.values.get(i), rhs)?),
+                    .None => .Some(binary(op, .Null, rhs)?),
+                },
+                .Null => .Some(binary(op, .Null, rhs)?),
+                _ => {
+                    if !optional { fail_field(input, name)? }
+                    .None
+                },
+            }),
+            .Binary { op: .Alt, left: alt_l, right: alt_r } => {
+                if ast.nodes[alt_l.raw] is .Field { name, optional } {
+                    match input {
+                        .Object(obj) => match json_obj_find_idx(obj, name) {
+                            .Some(i) => {
+                                let fv = obj.values.get(i)
+                                if truthy(fv) { return .Done(.Some(binary(op, fv, rhs)?)) }
+                                cur = alt_r
+                            },
+                            .None => cur = alt_r,
+                        },
+                        .Null => cur = alt_r,
+                        _ => if optional { cur = alt_r } else { fail_field(input, name)?; return .Done(.None) },
+                    }
+                } else {
+                    return .Rem(cur)
+                }
+            },
+            _ => return .Rem(cur),
+        }
+    }
+}
+
+@inline
+priv fn apply_pure_lhs_one(ast: Ast, op: BinOp, left: NodeId, rhs: Value, input: Value) -> Option<Value> fails { Fault } {
+    match try_apply_simple_lhs_one(ast, op, left, rhs, input)? {
+        .Done(v) => move v,
+        .Rem => fail runtime("internal: non-pure lhs in apply_pure_lhs_one"),
+    }
+}
+
+/// Evaluates a `Flow.Single` `left op rhs` for a single borrowed `rhs` without cloning operands
+/// when `left` is a simple reference (`.field`, `.`, literal, `$var`, or `.field // ...`).
+priv fn apply_single_lhs_one(
+    mut ast: Ast, op: BinOp, left: NodeId, rhs: Value, input: Value,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    match try_apply_simple_lhs_one(ast, op, left, rhs, input)? {
+        .Done(v) => move v,
+        .Rem(rem) => {
+            let .Some(lv) = eval_one(mut ast, rem, input)? else { return .None }
+            defer { drop_value_iter(move lv) }
+            .Some(binary(op, lv, rhs)?)
+        },
+    }
+}
+
+/// jq tests container identity before comparing children. Two reads of
+/// one location share an array or object, even if it contains a NaN.
+/// Prove that here, before evaluating a pipe can clone the selected value.
+/// Constructors, generators and computed subscripts aren't stable reads.
+/// Match only the accessed location, ignoring `optional`: a `Field` or
+/// `Index` yields the same value whenever it succeeds, while `optional`
+/// only controls whether a wrong-type input yields empty or faults when
+/// evaluated.
+priv fn same_read_step(left: Node, right: Node) -> bool {
+    match left {
+        .Identity => right is .Identity,
+        .Var { index } => right is .Var { index: i } && i == index,
+        .EnvVar { levels, slot } => right is .EnvVar { levels: n, slot: s } && n == levels && s == slot,
+        .Field { name, .. } => right is .Field { name: key, .. } && key == name,
+        .Index { index, .. } => right is .Index { index: i, .. } && i == index,
+        _ => false,
+    }
+}
+
+/// Unwraps `try`/`?` forms that never substitute another value: any `try`
+/// around an infallible direct read, or a handlerless `try`/`?` that either
+/// forwards the read unchanged or yields empty.
+priv fn read_target(ast: Ast, id: NodeId) -> NodeId {
+    let node = infallible_read(ast, id)
+    while ast.nodes[node.raw] is .Try { body, handler: .None } {
+        node = infallible_read(ast, body)
+    }
+    node
+}
+
+priv fn canonical_read_steps(ast: Ast, id: NodeId) -> Option<Vec<NodeId>> {
+    let work: Vec<NodeId> = []
+    work.push(id)
+    let out: Vec<NodeId> = []
+    while work.len() > 0 {
+        let step = read_target(ast, work.items.pop())
+        if ast.nodes[step.raw] is .Pipe { left, right } {
+            work.push(right)
+            work.push(left)
+            continue
+        }
+        if ast.nodes[step.raw] is .Identity { continue }
+        if ast.nodes[step.raw] is .EnvVar {
+            match read_origin(ast, step) {
+                .Input => continue,
+                .Selector(sel) if out.len() == 0 => {
+                    let prefix = flatten_forward(ast, sel)
+                    for p in prefix { out.push(p) }
+                    continue
+                },
+                _ => (),
+            }
+        }
+        if out.len() == 0 {
+            if !(ast.nodes[step.raw] is .Var | .EnvVar | .Field | .Index) { return .None }
+        } else if !(ast.nodes[step.raw] is .Field | .Index) {
+            return .None
+        }
+        out.push(step)
+    }
+    .Some(out)
+}
+
+priv fn compares_same_read(ast: Ast, op: BinOp, left_node: NodeId, right_node: NodeId) -> bool {
+    if !(op is .Eq | .Ne) { return false }
+    let .Some(a) = canonical_read_steps(ast, left_node) else { return false }
+    let .Some(b) = canonical_read_steps(ast, right_node) else { return false }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_read_step(ast.nodes[a[i].raw], ast.nodes[b[i].raw]) { return false }
+    }
+    true
+}
+
+priv fn compare_self(op: BinOp, v: Value) -> Value {
+    let equal = v is .List | .Object || value_eq(v, v);
+    .Bool { value: if op is .Eq { equal } else { !equal } }
+}
+
+/// Evaluates a `Flow.Single`, non-deeply-left-nested binary node without temporary buffers:
+/// `//`, `and`, `or` short-circuit left-to-right; strict operators evaluate RHS before LHS
+/// (so `(1/0) + empty` yields nothing).
+priv fn eval_binary_node_one(
+    mut ast: Ast, id: NodeId, op: BinOp, left: NodeId, right: NodeId, input: Value,
+) -> Option<Value> needs { QueryHost } fails { Fault } {
+    if id.raw < ast.same_read_eq.len() && ast.same_read_eq[id.raw] {
+        // Evaluate `right` once in jq's RHS-outer order so optionality keeps its exact
+        // fault/empty outcome even when `left` and `right` differ in `?`.
+        if lhs_atom_frame_pure(ast, right) {
+            return with_borrowed_atom(ast, right, input) { rv => .Some(compare_self(op, rv)) }?
+        }
+        let .Some(rv) = eval_one(mut ast, right, input)? else { return .None }
+        let res = compare_self(op, rv)
+        drop_value_iter(move rv)
+        return .Some(res)
+    }
+    if op is .Alt && ast.nodes[left.raw] is .Field { name, optional } {
+        return match input {
+            .Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(i) => {
+                    let fv = obj.values.get(i)
+                    if truthy(fv) { .Some(clone_value(fv)) } else { eval_one(mut ast, right, input)? }
+                },
+                .None => eval_one(mut ast, right, input)?,
+            },
+            .Null => eval_one(mut ast, right, input)?,
+            _ => if optional { eval_one(mut ast, right, input)? } else { fail_field(input, name)?; .None },
+        }
+    }
+    if is_short_circuit_op(op) {
+        let .Some(lv) = eval_one(mut ast, left, input)? else {
+            return if op is .Alt { eval_one(mut ast, right, input)? } else { .None }
+        }
+        let lt = truthy(lv)
+        if op is .Alt {
+            if lt { return .Some(move lv) }
+            drop_value_iter(move lv)
+            return eval_one(mut ast, right, input)?
+        }
+        drop_value_iter(move lv)
+        if op is .And && !lt { return .Some(.Bool { value: false }) }
+        if op is .Or && lt { return .Some(.Bool { value: true }) }
+        let .Some(rv) = eval_one(mut ast, right, input)? else { return .None }
+        let rt = truthy(rv)
+        drop_value_iter(move rv)
+        return .Some(.Bool { value: rt })
+    }
+    if op is .Add
+        && ast.nodes[left.raw] is .Literal { value: .Str { value: prefix_s } }
+        && ast.nodes[right.raw] is .Pipe { left: inner_l, right: inner_r }
+        && ast.nodes[inner_r.raw] is .Call { op: .Tostring, arg: .None }
+    {
+        if resolve_env_var_ref(ast, inner_l) is .Some(loc) {
+            let (fr, slot) = loc
+            return .Some(.Str { value: format_prefixed_value_str(prefix_s, ast.frames[fr].vars[slot]) })
+        }
+    }
+    match ast.nodes[right.raw] {
+        .Literal { value } => return apply_single_lhs_one(mut ast, op, left, value, input)?,
+        .Var { index } => return apply_single_lhs_one(mut ast, op, left, ast.vars[index].value, input)?,
+        .EnvVar { levels, slot } if lhs_frame_pure(ast, left) => {
+            let fr = frame_at(ast, levels)
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            return apply_pure_lhs_one(ast, op, left, ast.frames[fr].vars[slot], input)?
+        },
+        .Identity => return apply_single_lhs_one(mut ast, op, left, input, input)?,
+        .Field { name, optional } => return match input {
+            .Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(i) => apply_single_lhs_one(mut ast, op, left, obj.values.get(i), input)?,
+                .None => apply_single_lhs_one(mut ast, op, left, .Null, input)?,
+            },
+            .Null => apply_single_lhs_one(mut ast, op, left, .Null, input)?,
+            _ => {
+                if !optional { fail_field(input, name)? }
+                .None
+            },
+        },
+        _ => (),
+    }
+    // Includes `.EnvVar` when `left` is not frame-pure: `eval_one` clones it before `left` can
+    // push onto `ast.frames`.
+    let .Some(rv) = eval_one(mut ast, right, input)? else { return .None }
+    defer { drop_value_iter(move rv) }
+    apply_single_lhs_one(mut ast, op, left, rv, input)?
+}
+
+/// Evaluates a `Flow.Generator` `//` node (the only multi-output binary operator that `plan_flow`
+/// does not mark `Flow.Product`).
+priv fn eval_alt_gen_into(
+    mut ast: Ast, left: NodeId, right: NodeId, input: Value, mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if ast.nodes[left.raw] is .Field { name, optional } {
+        match input {
+            .Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(i) => {
+                    let fv = obj.values.get(i)
+                    if truthy(fv) { out.push(clone_value(fv)) } else { eval_into(mut ast, right, input, mut out)? }
+                },
+                .None => eval_into(mut ast, right, input, mut out)?,
+            },
+            .Null => eval_into(mut ast, right, input, mut out)?,
+            _ => if optional { eval_into(mut ast, right, input, mut out)? } else { fail_field(input, name)? },
+        }
+        return
+    }
+    let lefts = std.buf.new<Value>()
+    defer { drain_buf_iter(mut lefts) }
+    let held = eval_held(mut ast, left, input, mut lefts)
+    defer { drop_held_fault(mut held) }
+    apply_short_circuit_into(mut ast, .Alt, lefts, right, input, mut held, mut out)?
+    raise_held(mut ast, mut held)?
+}
+
+/// Evaluates a contiguous non-short-circuit slice `steps[lo..hi]` (`steps[hi-1]` applied first,
+/// `steps[lo]` applied last) against `base_left` in exact jq 1.7 RHS-outer, LHS-inner order,
+/// using one flat buffer for all RHS values so 50,000-term chains stay O(1) stack.
+priv fn eval_strict_chain_into(
+    mut ast: Ast,
+    steps: [BinStep],
+    lo: u64,
+    hi: u64,
+    base_node: Option<NodeId>,
+    move seed: buf<Value>,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let count: u64 = hi - lo
+    let r_pool: buf<Value> = std.buf.new<Value>()
+    let r_spans: Vec<Span> = Vec.with_capacity(count)
+    for k in 0..count {
+        let s: u64 = r_pool.len()
+        eval_into(mut ast, steps[lo + k].right, input, mut r_pool)?
+        let e: u64 = r_pool.len()
+        if e == s { return }
+        r_spans.push(Span { start: s, end: e })
+    }
+    let lefts: buf<Value> = seed
+    let k: u64 = count
+    if base_node is .Some(bn) {
+        if k > 0 && steps[hi - 1].node.raw < ast.same_read_eq.len() && ast.same_read_eq[steps[hi - 1].node.raw] {
+            k -= 1
+            lefts.push(compare_self(steps[hi - 1].op, r_pool.get(r_spans[k].start)))
+        } else {
+            eval_into(mut ast, bn, input, mut lefts)?
+        }
+    }
+    while k > 0 {
+        k -= 1
+        if lefts.len() == 0 { return }
+        let sp: Span = r_spans[k]
+        let op: BinOp = steps[lo + k].op
+        if k == 0 {
+            for r in sp.start..sp.end {
+                let rv: Value = r_pool.get(r)
+                for l in 0..lefts.len() {
+                    out.push(binary(op, lefts.get(l), rv)?)
+                }
+            }
+            return
+        }
+        let next: buf<Value> = std.buf.new<Value>()
+        for r in sp.start..sp.end {
+            let rv: Value = r_pool.get(r)
+            for l in 0..lefts.len() {
+                next.push(binary(op, lefts.get(l), rv)?)
+            }
+        }
+        lefts = next
+    }
+    move_buf_into(move lefts, mut out)
+}
+
+/// Combines `lefts` with `r_pool[sp]` under strict `op` in jq's RHS-outer, LHS-inner order.
+priv fn apply_strict_span_into(
+    op: BinOp,
+    lefts: buf<Value>,
+    r_pool: buf<Value>,
+    sp: Span,
+    mut out: buf<Value>,
+) fails { Fault } {
+    for r in sp.start..sp.end {
+        let rv: Value = r_pool.get(r)
+        for l in 0..lefts.len() {
+            out.push(binary(op, lefts.get(l), rv)?)
+        }
+    }
+}
+
+/// Evaluates a left-nested binary operator chain iteratively in O(1) call stack, honoring
+/// left-to-right short-circuiting for `//`/`and`/`or` and jq 1.7's RHS-outer order for strict ops.
+/// The chain ends at an operand product, which streams so a fault keeps the pairs before it.
+priv fn eval_binary_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let steps: Vec<BinStep> = Vec.new()
+    let cur: NodeId = start
+    let has_sc: bool = false
+    loop {
+        match ast.nodes[cur.raw] {
+            .Binary { op, left, right } if !(ast.flow[cur.raw] is .Product) => {
+                if is_short_circuit_op(op) { has_sc = true }
+                steps.push(BinStep { node: cur, op, right })
+                cur = left
+            },
+            _ => break,
+        }
+    }
+    if !has_sc {
+        eval_strict_chain_into(mut ast, steps.view_of(), 0, steps.len(), .Some(cur), std.buf.new<Value>(), input, mut out)?
+        return
+    }
+    // Evaluate enclosing strict RHS operands outer-to-inner before descending into inner
+    // short-circuit left segments; an empty strict RHS clears the entire sub-chain at `hi`.
+    let n: u64 = steps.len()
+    let r_pool: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut r_pool) }
+    let r_spans: Vec<Span> = Vec.new()
+    let hi: u64 = 0
+    while hi < n {
+        if !is_short_circuit_op(steps[hi].op) {
+            let s: u64 = r_pool.len()
+            eval_into(mut ast, steps[hi].right, input, mut r_pool)?
+            let e: u64 = r_pool.len()
+            if e == s { break }
+            r_spans.push(Span { start: s, end: e })
+        }
+        hi += 1
+    }
+    if hi == 0 { return }
+    let lefts: buf<Value> = std.buf.new<Value>()
+    defer { drain_buf_iter(mut lefts) }
+    let held: Option<HeldFault> = .None
+    defer { drop_held_fault(mut held) }
+    let r_idx: u64 = r_spans.len()
+    if hi == n {
+        if !is_short_circuit_op(steps[n - 1].op) && steps[n - 1].node.raw < ast.same_read_eq.len() && ast.same_read_eq[steps[n - 1].node.raw] {
+            r_idx -= 1
+            hi -= 1
+            lefts.push(compare_self(steps[n - 1].op, r_pool.get(r_spans[r_idx].start)))
+        } else {
+            held = eval_held(mut ast, cur, input, mut lefts)
+        }
+    }
+    while hi > 0 {
+        hi -= 1
+        let step: BinStep = steps[hi]
+        if is_short_circuit_op(step.op) {
+            if hi == 0 {
+                apply_short_circuit_into(mut ast, step.op, lefts, step.right, input, mut held, mut out)?
+                raise_held(mut ast, mut held)?
+                return
+            }
+            let next: buf<Value> = std.buf.new<Value>()
+            try { apply_short_circuit_into(mut ast, step.op, lefts, step.right, input, mut held, mut next)? } catch {
+                err => { drain_buf_iter(mut next); fail err },
+            }
+            drain_buf_iter(mut lefts)
+            lefts = next
+        } else {
+            r_idx -= 1
+            if lefts.len() == 0 { continue }
+            let sp: Span = r_spans[r_idx]
+            if hi == 0 {
+                apply_strict_span_into(step.op, lefts, r_pool, sp, mut out)?
+                raise_held(mut ast, mut held)?
+                return
+            }
+            let next: buf<Value> = std.buf.new<Value>()
+            try { apply_strict_span_into(step.op, lefts, r_pool, sp, mut next)? } catch {
+                err => { drain_buf_iter(mut next); fail err },
+            }
+            drain_buf_iter(mut lefts)
+            lefts = next
+        }
+    }
+    reverse_buf(mut lefts)
+    while lefts.len() > 0 { out.push(lefts.pop()) }
+    raise_held(mut ast, mut held)?
+}
+
+/// Short-circuiting `//`, `and`, and `or` matching jq 1.7: `false and (1/0)` -> `false`,
+/// `true or (1/0)` -> `true`, `false and empty` -> `false`, `true or empty` -> `true`.
+/// `held` is the fault that ended `lefts`: `//` then never tries its right side.
+priv fn apply_short_circuit_into(
+    mut ast: Ast,
+    op: BinOp,
+    lefts: buf<Value>,
+    right: NodeId,
+    input: Value,
+    mut held: Option<HeldFault>,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    if op is BinOp.Alt {
+        let any: bool = false
+        for i in 0..lefts.len() {
+            let v: Value = lefts.get(i)
+            if truthy(v) {
+                any = true
+                out.push(clone_value(v))
+            }
+        }
+        if !any && held is .None { held = eval_held(mut ast, right, input, mut out) }
+        return
+    }
+    let is_and: bool = op is BinOp.And
+    for i in 0..lefts.len() {
+        let lt: bool = truthy(lefts.get(i))
+        if (is_and && !lt) || (!is_and && lt) {
+            out.push(Value.Bool { value: !is_and })
+        } else {
+            let rights: buf<Value> = std.buf.new<Value>()
+            eval_into(mut ast, right, input, mut rights)?
+            for k in 0..rights.len() {
+                out.push(Value.Bool { value: truthy(rights.get(k)) })
+            }
+        }
+    }
+}

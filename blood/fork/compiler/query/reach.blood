@@ -1,0 +1,375 @@
+/// Read-only test selection from a sealed workspace. Every proof is local to the
+/// accepted pin; a missing observation sends the caller back to the full graph.
+namespace blood.query;
+
+/// Internal proof failures all have one meaning at the planner boundary.
+@derive(Copy)
+enum ReachMiss { Miss }
+
+/// Eager evidence in increasing order of strength.
+@derive(Copy, Eq, Ord)
+pub enum CachedReachKind { Transitive, Contract, Derive }
+
+/// One directed dependency edge `caller -> dependency` recovered from a sealed workspace cache.
+@derive(Eq, Copy)
+pub struct CachedReachEdge {
+    caller: blood_core.DefId
+    dependency: blood_core.DefId
+    kind: CachedReachKind
+}
+
+/// Reverse-reachable dependency edges recovered read-only from an accepted workspace `k2-cache`
+/// seal at the exact pinned `CacheStamp`, plus the count of uncached durable `.Check` roots
+/// verified clean under a `.Default` seal (always `0` when none were skipped or a certified
+/// `StdPrefix` covers every durable member).
+pub struct CachedReachResult {
+    edges: Vec<CachedReachEdge> = []
+    checked: u64 = 0
+}
+
+/// One non-`StdPrefix` product's reachability evidence recovered from a sealed workspace cache
+/// or a `.ReadOnly` incremental selection wave.
+pub struct CachedProductEvidence {
+    product: blood_core.Product
+    evidence: Vec<(blood_core.DefId, CachedReachKind)> = []
+    providers: Vec<(blood_core.DefId, CachedReachKind)> = []
+    candidates: Vec<(blood_core.InputKey, bool)> = []
+}
+
+/// Paired non-`StdPrefix` reachability evidence for an accepted `base` pin and a dirty `owner`
+/// staged above it, evaluated read-only against `rq.cache_dir`'s sealed `.BranchGreen` cache
+/// when a certified `StdPrefix` covers every durable member and the dirty delta does not touch
+/// the library or any of its `.Guard` candidate buckets.
+pub struct CachedReachDelta {
+    before: Vec<CachedProductEvidence> = []
+    now: Vec<CachedProductEvidence> = []
+    issues: Vec<QueryIssue> = []
+    checks: u64 = 0
+}
+
+/// Directed edge flavor recovered from a dirty workspace-cache reverse reachability walk.
+@derive(Copy)
+pub enum CachedDirtyKind { Evidence(CachedReachKind), Impl, Absence, RawAbsence }
+
+/// One directed dependency edge `caller -> dependency` recovered by `cached_reach_dirty_from_workspace`.
+@derive(Copy)
+pub struct CachedDirtyEdge {
+    caller: blood_core.DefId
+    dependency: blood_core.DefId
+    kind: CachedDirtyKind
+}
+
+/// Cached syntactic slot targets for one member at the accepted base pin.
+@derive(bind.Pack)
+pub struct CachedBaseSlot {
+    id: blood_core.DefId
+    content: blood_core.ContentHash
+    slots: Vec<blood_core.DefId> = []
+}
+
+/// Verified certificate that all uncached `durable` (`.Default`) `.Check` roots at a clean accepted
+/// pin passed with zero issues/gaps, emitted zero reachability edges to non-durable members, and
+/// depended only on durable members, replayed cache memos (with recorded output digests), the
+/// recorded `.Candidates` buckets, the recorded non-durable `.Form`/`.Binding` input digests, and
+/// the `.Environment` rows the request pinned (`env_inputs`). A cert from another pinned
+/// environment is discarded.
+@derive(bind.Pack)
+pub struct CachedDurableCert {
+    pin: Option<CacheStamp> = .None
+    seal_digest: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    is_lifted: bool = false
+    missing: Vec<blood_core.DefId> = []
+    candidates: Vec<(blood_core.InputKey, Option<blood_core.ContentDigest>)> = []
+    extra_inputs: Vec<(blood_core.InputKey, Option<blood_core.ContentDigest>)> = []
+    replayed: Vec<(blood_core.Product, blood_core.ContentDigest)> = []
+    env_inputs: Vec<(blood_core.InputKey, Option<blood_core.ContentDigest>)> = []
+}
+
+/// Optional pre-loaded workspace base evidence passed into `cached_reach_dirty_from_workspace`.
+pub struct CachedWsBaseInput {
+    slots: Option<Vec<CachedBaseSlot>> = .None
+    durable: Option<CachedDurableCert> = .None
+    want_save: bool = false
+}
+
+/// Result of `cached_reach_dirty_from_workspace`.
+pub struct CachedDirtyReachResult {
+    before_edges: Vec<CachedDirtyEdge> = []
+    after_edges: Vec<CachedDirtyEdge> = []
+    issues: Vec<QueryIssue> = []
+    checked: u64 = 0
+    saved_slots: Option<Vec<CachedBaseSlot>> = .None
+    saved_durable: Option<CachedDurableCert> = .None
+}
+
+priv fn reach_form(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, id: blood_core.DefId
+) -> blood_core.DefContent needs { std.sys.Fs } fails { ReachMiss } {
+    let cell = owner.fetch_input(fence, blood.store_v2.member(id, .Form)) ?? fail .Miss
+    let bytes = cell.bytes ?? fail .Miss
+    blood_core.unpacked<blood_core.DefContent>(bytes) ?? fail .Miss
+}
+
+priv fn unpack_slot_vec(bytes: [u8], mut r: bind.Reader, mut out: Vec<blood_core.DefId>) fails { std.Malformed } {
+    bind.enter(mut r)?
+    defer bind.leave(mut r)
+    let count: u64 = bind.Pack.unpack(bytes, mut r)?
+    bind.charge(mut r, if count == 0u64 { 1u64 } else { count })?
+    if r.at > bytes.len || count > bytes.len - r.at { fail std.Malformed { at: bytes.len } }
+    for _ in 0..count { out.push(bind.Pack.unpack(bytes, mut r)?) }
+}
+
+/// Decode only `DefContent.slots` into `out` without copying `form` bytes or reallocating `out`.
+pub fn unpack_def_slots_into(bytes: [u8], mut out: Vec<blood_core.DefId>) -> bool {
+    out.clear()
+    let r = (try bind.reader(bytes)).ok() ?? return false
+    (try {
+        bind.enter_record(mut r, 2u64)?
+        defer bind.leave(mut r)
+        let _ = read_def_content_form_span(bytes, mut r)?
+        unpack_slot_vec(bytes, mut r, mut out)?
+        bind.finished(bytes, r)?
+    }).is_ok()
+}
+
+/// Read `DefContent.slots` into `out` directly from the resident snapshot view when present,
+/// falling back to `Session.fetch_input` only to admit an uncached entry.
+pub fn fetch_def_slots_into(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence,
+    id: blood_core.DefId, mut out: Vec<blood_core.DefId>
+) -> bool needs { std.sys.Fs } {
+    let key = blood.store_v2.member(id, .Form)
+    let status: u8 = try {
+        let input = blood_core.SnapshotSource.fetch(owner.view(), fence.head, key)?
+        match input.bytes {
+            .Some(bytes) => if unpack_def_slots_into(bytes, mut out) { 1u8 } else { 2u8 }
+            .None => 2u8
+        }
+    } catch {
+        blood_core.SourceFault.Unavailable => 0u8
+        blood_core.SourceFault.Superseded | blood_core.SourceFault.Corrupt | blood_core.SourceFault.Conflict | blood_core.SourceFault.Exhausted => return false
+    }
+    if status != 0u8 { return status == 1u8 }
+    let cell = owner.fetch_input(fence, key) ?? return false
+    let bytes = cell.bytes ?? return false
+    unpack_def_slots_into(bytes, mut out)
+}
+
+priv fn reach_tagged_member(
+    name: blood_core.DefName, body: blood_core.DefContent
+) -> (MemberInput, blood.codec.DefTag) fails { ReachMiss } {
+    let m = decode_form(name.clone(), body) ?? fail .Miss
+    let first = m.form.canon.get(0) ?? fail .Miss
+    let tag = blood.codec.def_tag_of(first) ?? fail .Miss
+    (move m, tag)
+}
+
+priv fn reach_local_nominal(
+    mut owner: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers, id: blood_core.DefId
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let at = members.local_row(seal, id)?
+    let body = reach_form(mut owner, seal.pin.fence, id)?
+    let (_, tag) = reach_tagged_member(members.rows[at].name, body)?
+    if !(tag is .Struct | .Enum) { fail .Miss }
+}
+
+priv fn reach_companion_owner_bytes(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, pkg: str, ns: str
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    loop (cur: blood_core.DefName = companion_owner(pkg, ns)) {
+        let cell = owner.fetch_input(fence, blood.store_v2.candidate(cur)) ?? return .None
+        if cell.bytes is .Some(raw) { break .Some(raw) }
+        let .Some(next) = companion_owner_fold(cur) else { break .None }
+        continue(next)
+    }
+}
+
+priv fn reach_local_method(
+    mut owner: blood.store_v2.Session, seal: ReachSeal, members: ReachMembers, name: blood_core.DefName
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let .Some((ns, _)) = split_member(display_name(name)) else { return }
+    match blood.resolve.dot_owner_class(ns) {
+        .Excluded => ()
+        .Builtin { .. } => fail .Miss
+        .NominalCandidate => {
+            let raw = reach_companion_owner_bytes(mut owner, seal.pin.fence, name.pkg, ns) ?? fail .Miss
+            let id = decode_answer<blood_core.DefId>(raw) ?? fail .Miss
+            reach_local_nominal(mut owner, seal, members, id)?
+        }
+    }
+}
+
+priv fn reach_check_guard(mut cache: Cache, key: blood_core.InputKey) needs { std.sys.Fs } fails { ReachMiss } {
+    let ord = cache.ordinals.find(.Guard(key)) ?? fail .Miss
+    if ord != 0 { fail .Miss }
+}
+
+priv fn reach_const_is_exported(m: MemberInput) -> bool fails { ReachMiss } {
+    let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? fail .Miss
+    let .Const { export_name, .. } = d.kind else { fail .Miss }
+    export_name is .Some
+}
+
+/// An uncached durable definition can select a public method or impl
+/// without a syntactic edge. Its receiver must be local unless the
+/// entire tier is already certified. Exports always require a full graph
+/// (including `@export` consts, which emit no dispatch bucket; they may still carry `PubMember`/`PrivMember`).
+priv fn reach_check_candidate(
+    mut cache: Cache, mut owner: blood.store_v2.Session, seal: ReachSeal,
+    members: ReachMembers, entry: blood_core.DefEntry, certified: bool
+) needs { std.sys.Fs } fails { ReachMiss } {
+    reach_check_guard(mut cache, blood.store_v2.candidate(entry.name))?
+    let body = reach_form(mut owner, seal.pin.fence, entry.id)?
+    let (_, buckets) = blood.store_v2.form_buckets(body.form.view_of()) ?? fail .Miss
+    for b in buckets { reach_check_guard(mut cache, blood.store_v2.bucket_key(b))? }
+    let (m, tag) = reach_tagged_member(entry.name, body)?
+    let has_dispatch = has_dispatch_bucket(entry.name, m.visibility, buckets.view_of())
+    match tag {
+        .Const => {
+            if has_dispatch || reach_const_is_exported(m)? { fail .Miss }
+        }
+        .Fn => {
+            let export_name = fn_export_name(m.form, m.targets) ?? fail .Miss
+            if export_name is .Some { fail .Miss }
+            if !has_dispatch { return }
+            if !certified && !(m.visibility is .Private) { reach_local_method(mut owner, seal, members, entry.name)? }
+        }
+        .Impl => {
+            if !has_dispatch || certified { return }
+            let d = blood.ingest.hydrate_slot_def(m.form, m.targets) ?? fail .Miss
+            let .Impl { self_type, .. } = d.kind else { fail .Miss }
+            if self_type.id >= d.types.len() { fail .Miss }
+            let .Named { def, .. } = d.types[self_type.id] else { fail .Miss }
+            let lin = method_ref(d, def) ?? fail .Miss
+            reach_local_nominal(mut owner, seal, members, as_id(lin))?
+        }
+        .Trait => if has_dispatch && !certified { fail .Miss }
+        _ => if has_dispatch { fail .Miss }
+    }
+}
+
+/// Whether a definition can be selected implicitly (outside syntactic `body.slots`) on one pin.
+@derive(Eq, Copy)
+pub enum ReachExposure {
+    Closed
+    Owner { id: blood_core.DefId }
+    Open
+}
+
+priv fn reach_is_implicit_std(name: blood_core.DefName) -> bool {
+    if name.pkg != "std" { return false }
+    if name.ns == "std" {
+        return name.label == "Eq" || name.label == "Ord" || name.label == "Iter" || name.label == "Option"
+    }
+    if name.ns == "std.test" { return name.label == "RecordAsserts" || name.label == "Asserts" }
+    name.ns == "std.sys"
+}
+
+/// Classify whether `(name, body)` can receive an implicit edge from outside a single-pin
+/// reverse-slot cone. Fail-closed: uncertified traits (including 0-op/deriver traits), services,
+/// layers, bundles, ambient `std` hooks, exported or intrinsic fns, exported consts, builtin
+/// companions, and blanket/non-nominal impls are always `.Open`. Nominal companions and impls are
+/// `.Owner { id }` so the caller verifies the owner itself is in the cone and is a
+/// `.Struct | .Enum | .Refined` (never a `.Trait`, `.Fn`, or `.Service`). Returns
+/// `(exposure, tag, is_derive, trust)`: `is_derive` is true for an `.Impl` with an attached
+/// target, and `tag` and `trust` are `.Some` once form decode and tag lookup succeed (`.None`
+/// otherwise).
+pub fn reach_member_exposure(
+    mut owner: blood.store_v2.Session,
+    fence: blood_core.PublishFence,
+    name: blood_core.DefName,
+    body: blood_core.DefContent,
+) -> (ReachExposure, Option<blood.codec.DefTag>, bool, Option<blood.PackageTrust>)
+needs { std.sys.Fs } {
+    let (m, buckets) = (try decode_form_with_buckets(name.clone(), body)).ok()
+        ?? return (.Open, .None, false, .None)
+    let first = m.form.canon.get(0) ?? return (.Open, .None, false, .None)
+    let tag = blood.codec.def_tag_of(first) ?? return (.Open, .None, false, .None)
+    let trust: Option<blood.PackageTrust> = .Some(m.trust)
+    let is_derive = tag is .Impl && attached_target(m) is .Some
+    let exp: ReachExposure = if reach_is_implicit_std(name) {
+        .Open
+    } else {
+        let has_dispatch = has_dispatch_bucket(name, m.visibility, buckets.view_of())
+        match tag {
+            .Trait | .Service | .Layer | .Bundle => .Open
+            .Struct | .Enum | .Refined | .Test => if !has_dispatch { .Closed } else { .Open }
+            .Const => {
+                if has_dispatch {
+                    .Open
+                } else if (try reach_const_is_exported(m)).ok() ?? true {
+                    .Open
+                } else {
+                    .Closed
+                }
+            }
+            .Fn => {
+                let is_open_fn = (try fn_export_or_intrinsic(m.form, m.targets)).ok()
+                    ?? return (.Open, .Some(tag), false, trust)
+                if is_open_fn {
+                    .Open
+                } else if !has_dispatch {
+                    .Closed
+                } else if m.visibility is .Private {
+                    .Open
+                } else {
+                    let .Some((ns, _)) = split_member(display_name(name)) else {
+                        return (.Open, .Some(tag), false, trust)
+                    }
+                    if !(blood.resolve.dot_owner_class(ns) is .NominalCandidate) {
+                        return (.Open, .Some(tag), false, trust)
+                    }
+                    let raw = reach_companion_owner_bytes(mut owner, fence, name.pkg, ns)
+                        ?? return (.Open, .Some(tag), false, trust)
+                    let id = (try decode_answer<blood_core.DefId>(raw)).ok()
+                        ?? return (.Open, .Some(tag), false, trust)
+                    .Owner { id }
+                }
+            }
+            .Impl => {
+                if !has_dispatch { return (.Open, .Some(tag), is_derive, trust) }
+                let d = blood.ingest.hydrate_slot_def(m.form, m.targets)
+                    ?? return (.Open, .Some(tag), is_derive, trust)
+                let .Impl { self_type, .. } = d.kind else {
+                    return (.Open, .Some(tag), is_derive, trust)
+                }
+                if self_type.id >= d.types.len() { return (.Open, .Some(tag), is_derive, trust) }
+                let .Named { def, .. } = d.types[self_type.id] else {
+                    return (.Open, .Some(tag), is_derive, trust)
+                }
+                let lin = method_ref(d, def) ?? return (.Open, .Some(tag), is_derive, trust)
+                .Owner { id: as_id(lin) }
+            }
+        }
+    }
+    (exp, .Some(tag), is_derive, trust)
+}
+
+/// An accepted workspace can answer just the reverse cone of the seeds.
+pub fn cached_reach_from_workspace(
+    mut owner: blood.store_v2.Session, rq: QueryRequest, entries: Vec<blood_core.DefEntry>,
+    seeds: Set<blood_core.DefId>, runtime_ids: Set<blood_core.DefId>
+) -> Option<CachedReachResult> needs { std.sys.Fs } {
+    if seeds.len() == 0 { return .Some(CachedReachResult {}) }
+    try { reach_clean(mut owner, rq, entries, seeds, runtime_ids)? }
+}
+
+/// Reuse the complete non-library graph only if both catalogs fit the same
+/// certified prefix and no library input or guard changed.
+pub fn cached_reach_project_delta(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session, rq: QueryRequest,
+    base_entries: Vec<blood_core.DefEntry>, now_entries: Vec<blood_core.DefEntry>,
+    seeds: Set<blood_core.DefId>, runtime_ids: Set<blood_core.DefId>
+) -> Option<CachedReachDelta> needs { std.sys.Fs } {
+    try { reach_project_delta(mut base, mut owner, rq, base_entries, now_entries, seeds, runtime_ids)? }
+}
+
+/// Recover the independent closures of the accepted and candidate pins
+/// without publishing a cache update. Any incomplete proof is a miss.
+pub fn cached_reach_dirty_from_workspace(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session, rq: QueryRequest,
+    base_entries: Vec<blood_core.DefEntry>, now_entries: Vec<blood_core.DefEntry>,
+    seeds: Set<blood_core.DefId>, runtime_ids: Set<blood_core.DefId>, move input: CachedWsBaseInput
+) -> Option<CachedDirtyReachResult> needs { std.sys.Fs } {
+    try { reach_dirty(mut base, mut owner, rq, base_entries, now_entries, seeds, runtime_ids, move input)? }
+}

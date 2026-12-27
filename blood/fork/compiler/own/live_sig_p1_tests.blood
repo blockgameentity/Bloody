@@ -1,0 +1,139 @@
+/// Regression tests for two ownership soundness bugs:
+/// 1. `solve_live` clearing `dropped[li]` on `Op.Bind` inside loops.
+/// 2. `intrinsic_summary` guarding `RegionSliceNew` with `sg_may_borrow` (not `sg_holds_ref`).
+namespace blood.own;
+
+priv fn lsp1_has_held(srcs: Vec<blood.OriginSource>, input: u32) -> bool {
+    for s in srcs {
+        if s is blood.OriginSource.Held { input: at, .. } && at == input { return true }
+    }
+    false
+}
+
+priv fn lsp1_has_elem_step(steps: Vec<blood.PathStep>) -> bool {
+    steps.len() == 1 && steps[0] is blood.PathStep.Element
+}
+
+priv fn lsp1_verdict(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${src}", want)?.verdict
+}
+
+test "solve_live: Op.Bind in a loop clears dropped so unconsumed linear sibling is rejected" {
+    let pre = "${STRICT_LIN}fn mk_pair(i: u64) -> Option<(Fd, Fd)> { if i == 0u64 { Option<(Fd, Fd)>.None } else { Option<(Fd, Fd)>.Some { value: (open(), open()) } } }\n"
+    let bad = "${pre}fn bad(n: u64) { for i: u64 in 0u64..n { match mk_pair(i) { Option.Some { value: (a, b) } => { let _ = close(move a) }, Option.None => () } } }"
+    assert lsp1_verdict(bad, ".bad")? == "linear_not_consumed"
+
+    let ok = "${pre}fn ok(n: u64) -> i32 { let acc: i32 = 0i32; for i: u64 in 0u64..n { match mk_pair(i) { Option.Some { value: (a, b) } => { acc = acc + close(move a) + close(move b) }, Option.None => () } }; acc }"
+    assert lsp1_verdict(ok, ".ok")? == "accepted"
+}
+
+test "solve_live: Op.Bind in a loop emits owner_drops for an unused owning sibling" {
+    let pre = "fn mk_str_pair(i: u64) -> Option<(str, str)> { if i == 0u64 { Option<(str, str)>.None } else { Option<(str, str)>.Some { value: (std.text.concat(\"a\", \"b\"), std.text.concat(\"c\", \"d\")) } } }\nfn sink(move s: str) -> u64 { s.len }\n"
+    // Single-direct-field payload binding stays on `PatCase` (`Op.Bind`); `solve_live` must
+    // clear `dropped` across the loop back-edge and emit an `AfterOp(Op.Bind)` drop for `pair.1`.
+    let bind_src = "${pre}fn loop_drop_bind(n: u64) -> u64 { let acc: u64 = 0u64; for i: u64 in 0u64..n { match mk_str_pair(i) { Option.Some { value: pair } => { acc = acc + sink(move pair.0) }, Option.None => () } }; acc }"
+    let p = compile_probe_closed("${STRICT_STD}${bind_src}", ".loop_drop_bind")?
+    assert p.verdict == "accepted"
+    let checked = check_body_full(p.cfg.clone(), p.env, p.callees, Option<u32>.None)?
+    let bind_drops: u64 = 0u64
+    for drop in checked.live.owner_drops {
+        if drop.1 is blood.cfg.Point.AfterOp { op } && checked.cfg.ops.rows[blood.Ordinal.index(op)] is blood.cfg.Op.Bind {
+            bind_drops += 1u64
+        }
+    }
+    assert bind_drops >= 1u64
+
+    // Nested tuple destructuring lowers via staged-slot `Op.Read` (`Take`) + `Op.Fill`:
+    // unused `b` is a loop-local `ReplaceOldMaybe` fill, so `solve_live` drops it immediately at
+    // `AfterOp(Op.Fill)` inside the arm rather than keeping it live across the back-edge (#1160).
+    let slot_src = "${pre}fn loop_drop(n: u64) -> u64 { let acc: u64 = 0u64; for i: u64 in 0u64..n { match mk_str_pair(i) { Option.Some { value: (a, b) } => { acc = acc + sink(move a) }, Option.None => () } }; acc }"
+    let ps = compile_probe_closed("${STRICT_STD}${slot_src}", ".loop_drop")?
+    assert ps.verdict == "accepted"
+    let cs = check_body_full(ps.cfg.clone(), ps.env, ps.callees, Option<u32>.None)?
+    assert !cs.cfg.ops.rows.any(|op| op is blood.cfg.Op.Bind)
+    let replace_fills: Vec<(u64, u64)> = []
+    for oi in 0..cs.cfg.ops.rows.len() {
+        let oid: blood.cfg.OpId = blood.Ordinal.of(oi)
+        if cs.cfg.ops.rows[oi] is blood.cfg.Op.Fill { dst, .. } {
+            let pl = cs.cfg.places.rows[blood.Ordinal.index(dst)]
+            if pl.steps.len() == 0 && pl.root is .Local { local } && cs.flow.maybe_stores.contains(oid) {
+                replace_fills.push((blood.Ordinal.index(local), oi))
+            }
+        }
+    }
+    assert replace_fills.len() >= 1
+    let fill_drops: u64 = 0
+    for drop in cs.live.owner_drops {
+        let leaf = cs.domains.leaves[blood.Ordinal.index(drop.0)]
+        if leaf.root_local is .Some(rl) && drop.1 is .AfterOp { op }
+            && replace_fills.contains((rl.to_u64(), blood.Ordinal.index(op))) {
+            fill_drops += 1
+        }
+    }
+    assert fill_drops >= 1
+}
+
+test "intrinsic_summary: RegionSliceNew preserves Held origin for generic param and ref, stays transient for bits" {
+    // Generic element T (`TyNode.Param`): may hold a borrow, so Held origin is preserved.
+    let gen_types: Vec<blood.TyNode> = [
+        blood.TyNode.Int { signed: false, bits: 64 },
+        blood.TyNode.Param { index: 0 },
+        blood.TyNode.Slice { elem: sct_ty(1) },
+    ]
+    let gen_op = blood.cfg.Op.Intrinsic { dst: blood.Ordinal.of(2), row: blood.intrinsics.IntrinsicId.RegionSliceNew, args: [sct_temp(0), sct_temp(1)] }
+    let gen_g = sct_cfg(gen_types, [0, 1, 2], [gen_op], 2)
+    let gen_d = build_body_domains(gen_g, blood.Sigs.empty())?
+    let gen_s = intrinsic_summary(gen_g, gen_d, blood.Ordinal.of(0), blood.intrinsics.IntrinsicId.RegionSliceNew, [sct_temp(0), sct_temp(1)])?
+    assert gen_s.result_origins[0].len() == 1
+    assert lsp1_has_elem_step(gen_s.result_origins[0][0].out_steps)
+    assert lsp1_has_held(gen_s.result_origins[0][0].sources, 1u32)
+    assert !gen_s.transient.contains(1u32)
+
+    // Concrete borrowing element (`view str`): Held origin is preserved.
+    let ref_types: Vec<blood.TyNode> = [
+        blood.TyNode.Int { signed: false, bits: 64 },
+        blood.TyNode.Str,
+        blood.TyNode.View { elem: sct_ty(1) },
+        blood.TyNode.Slice { elem: sct_ty(2) },
+    ]
+    let ref_op = blood.cfg.Op.Intrinsic { dst: blood.Ordinal.of(2), row: blood.intrinsics.IntrinsicId.RegionSliceNew, args: [sct_temp(0), sct_temp(1)] }
+    let ref_g = sct_cfg(ref_types, [0, 2, 3], [ref_op], 2)
+    let ref_d = build_body_domains(ref_g, blood.Sigs.empty())?
+    let ref_s = intrinsic_summary(ref_g, ref_d, blood.Ordinal.of(0), blood.intrinsics.IntrinsicId.RegionSliceNew, [sct_temp(0), sct_temp(1)])?
+    assert ref_s.result_origins[0].len() == 1
+    assert lsp1_has_held(ref_s.result_origins[0][0].sources, 1u32)
+    assert !ref_s.transient.contains(1u32)
+
+    // Concrete reference-free element (`u64`): no Held origin, stays transient.
+    let bits_types: Vec<blood.TyNode> = [
+        blood.TyNode.Int { signed: false, bits: 64 },
+        blood.TyNode.Slice { elem: sct_ty(0) },
+    ]
+    let bits_op = blood.cfg.Op.Intrinsic { dst: blood.Ordinal.of(2), row: blood.intrinsics.IntrinsicId.RegionSliceNew, args: [sct_temp(0), sct_temp(1)] }
+    let bits_g = sct_cfg(bits_types, [0, 0, 1], [bits_op], 2)
+    let bits_d = build_body_domains(bits_g, blood.Sigs.empty())?
+    let bits_s = intrinsic_summary(bits_g, bits_d, blood.Ordinal.of(0), blood.intrinsics.IntrinsicId.RegionSliceNew, [sct_temp(0), sct_temp(1)])?
+    assert bits_s.result_origins[0].len() == 0
+    assert bits_s.transient.contains(1u32)
+}
+
+test "RegionSliceNew: generic wrapper std.slice.new<T> keeps element origin and rejects escaping view" {
+    let pre = "fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic(\"region_slice_new\")\nfn fill<T>(n: u64, x: T) -> [T] needs { std.mem.Arena } { std.slice.new<T>(n, x) }\n"
+    let bad = "${pre}fn bad() -> [view str] needs { std.mem.Arena } { let s = std.text.concat(\"hello\", \"world\"); let v: view str = s; fill<view str>(1u64, v) }"
+    assert lsp1_verdict(bad, ".bad")? == "view_escapes"
+
+    let bad_vu64 = "${pre}fn bad_vu64() -> [view u64] needs { std.mem.Arena } { let x: u64 = 7u64; let v: view u64 = x; fill<view u64>(1u64, v) }"
+    assert lsp1_verdict(bad_vu64, ".bad_vu64")? == "view_escapes"
+
+    let ok_param = "${pre}fn ok_param(s: str) -> [view str] from { s } needs { std.mem.Arena } { let v: view str = s; fill<view str>(1u64, v) }"
+    assert lsp1_verdict(ok_param, ".ok_param")? == "accepted"
+
+    let ok_vp = "${pre}fn ok_vp(v: view str) -> [view str] from { v } needs { std.mem.Arena } { fill<view str>(1u64, v) }"
+    assert lsp1_verdict(ok_vp, ".ok_vp")? == "accepted"
+
+    let ok_loc = "${pre}fn ok_loc() -> u64 { provide { std.mem.Arena } { let s = std.text.concat(\"a\", \"b\"); let v: view str = s; let xs = fill<view str>(1u64, v); xs.len } }"
+    assert lsp1_verdict(ok_loc, ".ok_loc")? == "accepted"
+
+    let ok_direct_u64 = "fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic(\"region_slice_new\")\nfn ok_du() -> [u64] needs { std.mem.Arena } { let x: u64 = 7u64; std.slice.new<u64>(1u64, x) }"
+    assert lsp1_verdict(ok_direct_u64, ".ok_du")? == "accepted"
+}

@@ -1,0 +1,113 @@
+namespace bsqlite
+
+// Rowids 1..16384, each with a 10-byte name: about 70 table pages.
+priv fn cache_rows() needs { std.sys.Fs } fails { Error } {
+    let script = "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT, name TEXT); INSERT INTO t VALUES(1, 0, 'name000001');"
+    for i in 0..14 { script = "$script INSERT INTO t(v, name) SELECT v, name FROM t;" }
+    let _ = write_test_script(script)?
+}
+
+// The prepared PRAGMA read a C caller makes: one typed row, then DONE.
+priv fn cache_setting(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let read = try {
+        if st.step(mut db)? != .Row { fail Error.Corrupt }
+        let n = test_integer(st, 0)?
+        if st.step(mut db)? != .Done { fail Error.Corrupt }
+        n
+    }
+    checked_finish(move st, mut db)?
+    match read { .Ok(n) => n, .Err(e) => fail e }
+}
+
+test "cache_size answers the default budget, takes pages or KiB and shrinks a warm reader at once" {
+    provide { std.sys.MemFs } {
+        cache_rows()?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        assert cache_setting(mut db, "PRAGMA cache_size")? == -8192
+        for k in 1..61i64 {
+            assert connection_int(mut db, "SELECT length(name) FROM t WHERE k=${k * 263}")? == 10
+        }
+        assert db.session.pager.pool.frames.len() > 16
+        let _ = db.exec("PRAGMA cache_size = -40")?
+        assert db.session.pager.pool.ceiling == 10 && db.session.pager.pool.frames.len() == 10
+        assert cache_setting(mut db, "PRAGMA main.cache_size")? == -40
+        for k in 1..61i64 {
+            assert connection_int(mut db, "SELECT k FROM t WHERE k=${k * 263}")? == k * 263
+            assert db.session.pager.pool.frames.len() <= 10
+        }
+        let _ = db.exec("PRAGMA cache_size = 64")?
+        assert db.session.pager.pool.ceiling == 64 && cache_setting(mut db, "PRAGMA cache_size")? == 64
+        let _ = db.exec("PRAGMA cache_size(0)")?
+        assert db.session.pager.pool.ceiling == 10 && cache_setting(mut db, "PRAGMA cache_size")? == 0
+        let _ = db.exec("PRAGMA cache_size = 99999999")?
+        assert db.session.pager.pool.ceiling == 32768 && cache_setting(mut db, "PRAGMA cache_size")? == 99999999
+        assert (try db.exec("PRAGMA cache_size = big")) is .Err(.Sql { .. })
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 16384
+    }
+}
+
+test "cache_size shrinking inside a write transaction spills private pages and commits them intact" {
+    provide { std.sys.MemFs } {
+        cache_rows()?
+        // The writer closes before a reader opens the published file.
+        {
+            let db = Database.open_writer("/db", "")?
+            defer Database.close(move db)
+            assert cache_setting(mut db, "PRAGMA cache_size")? == -16384
+            let _ = db.exec("BEGIN; UPDATE t SET v = k")?
+            let _ = db.exec("PRAGMA cache_size = 10")?
+            assert db.session.pager.pool.ceiling == 10 && db.session.pager.pool.frames.len() <= 10
+            let _ = db.exec("UPDATE t SET v = v + 1 WHERE k % 7 = 0; COMMIT")?
+            assert connection_int(mut db, "SELECT sum(v) FROM t")? == 134_228_260
+            assert cache_setting(mut db, "PRAGMA cache_size")? == 10
+        }
+        let reader = Database.open("/db")?
+        defer Database.close(move reader)
+        assert connection_int(mut reader, "SELECT sum(v) FROM t")? == 134_228_260
+        assert connection_int(mut reader, "SELECT v FROM t WHERE k=14")? == 15
+    }
+}
+
+test "PRAGMA page_size recomputes negative KiB cache_size budgets and overflow literals yield zero" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/new_page_size", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA cache_size = -1024")?
+        assert db.session.pager.pool.ceiling == 256
+        let _ = db.exec("PRAGMA page_size = 65536")?
+        assert db.session.pager.pool.ceiling == 16
+        assert cache_setting(mut db, "PRAGMA cache_size")? == -1024
+        let _ = db.exec("PRAGMA page_size = 512")?
+        assert db.session.pager.pool.ceiling == 2048
+        assert cache_setting(mut db, "PRAGMA cache_size")? == -1024
+        let _ = db.exec("PRAGMA cache_size = 99999999999999999999999")?
+        assert db.session.pager.pool.ceiling == 10 && cache_setting(mut db, "PRAGMA cache_size")? == 0
+        let _ = db.exec("PRAGMA cache_size = -99999999999999999999999")?
+        assert db.session.pager.pool.ceiling == 10 && cache_setting(mut db, "PRAGMA cache_size")? == 0
+        let _ = db.exec("PRAGMA cache_size = 0x10000000000000000")?
+        assert db.session.pager.pool.ceiling == 10 && cache_setting(mut db, "PRAGMA cache_size")? == 0
+    }
+}
+
+test "seek_layout fails Corrupt instead of trapping on a Ticket past a shrunken pool" {
+    provide { std.sys.MemFs } {
+        cache_rows()?
+        let db = Database.open("/db")?
+        defer Database.close(move db)
+        let stale: Option<Ticket> = .None
+        for p in 2..64u64 {
+            let pid = page_id(db.session.pager.pool.geometry, p, 100)?
+            let t = fetch(mut db.session.pager, pid, .Current, .Seek)?
+            if t.slot.raw.to_u64() >= 10 {
+                stale = .Some(t)
+                break
+            }
+        }
+        let .Some(t) = stale else { assert false; return }
+        let _ = db.exec("PRAGMA cache_size = 10")?
+        assert db.session.pager.pool.frames.len() == 10
+        assert (try seek_layout(mut db.session.pager.pool, t)) is .Err(.Corrupt)
+    }
+}

@@ -1,0 +1,1302 @@
+/// Direct `entry.ll` LLVM IR emission from `EntryIrSpec` without a `BirModule` shim.
+/// A test batch's result typedefs arrive rendered (`entry_test_abis`); nothing here reads a type.
+namespace compiler;
+
+/// Environment variable carrying the per-invocation absolute path of an exclusive sentinel file
+/// inside the runner's private scratch directory. `TestBatch` `main` copies the path before
+/// running any test body (and records `getpid()` on POSIX), clears the variable from the
+/// environment immediately, and creates the sentinel exclusively (writing [[TEST_DONE_MAGIC]])
+/// only when the original process is about to return `0` from `main`.
+pub const TEST_DONE_ENV: str = "BLOOD_TEST_DONE"
+/// Fixed 16-byte payload written into the exclusive completion sentinel file on clean return `0`.
+pub const TEST_DONE_MAGIC: str = "BLOOD_TEST_DONE1"
+/// Fixed 16-byte magic prefix written into the exclusive sentinel file when `std.test.skip` runs.
+/// Shares [[TEST_DONE_ENV]]'s trust boundary: it keeps skips out of band from stdout/stderr,
+/// assertion text, caller-supplied sites, `getenv`, and forked children, and is not a security
+/// sandbox against hostile native code that can locate the sentinel path (for example via
+/// `/proc/self/environ` on Linux) or touch process memory.
+pub const TEST_SKIP_MAGIC: str = "BLOOD_TEST_SKIP1"
+/// Byte size of a `BLOOD_TEST_SKIP1` header: 16-byte magic, `case_index: u64` LE, `raw_len: u64` LE.
+pub const TEST_SKIP_HEADER_BYTES: u64 = 32
+/// Maximum raw reason bytes written after [[TEST_SKIP_HEADER_BYTES]]. Matches
+/// `blood.FAIL_MSG_MAX_OUT_BYTES` (defined here because batch `llvm` loads before batch `ir` in
+/// `compiler/package.blood`; pinned equal in `compiler/runner/skip_tests.blood`).
+pub const TEST_SKIP_MAX_REASON_BYTES: u64 = 16_384
+/// Internal child-process exit code used after `@.test_done_write_skip` writes and cleanly closes a
+/// [[TEST_SKIP_MAGIC]] record (not `blood test`'s own CLI exit code, which remains `0`). The runner
+/// accepts a skip only when this exit code is paired with a valid [[TEST_SKIP_MAGIC]] sentinel, so
+/// a failed `close`, a racing assertion exiting `1`, or a bare `_exit(77)` all fail closed.
+pub const TEST_SKIP_EXIT_CODE: u8 = 77
+
+@derive(Copy, Eq)
+priv enum EntryTestDone { Off, Emit }
+
+// Target-side POSIX `open(2)` flags matching `std/sys/fs/os.blood` (kept explicit here because
+// `std.os.O_CREAT`/`O_EXCL`/`O_CLOEXEC` reflect the compiler host rather than `target`).
+priv const DARWIN_O_CREAT: i32 = 512
+priv const DARWIN_O_EXCL: i32 = 2048
+priv const DARWIN_O_CLOEXEC: i32 = 16777216
+priv const LINUX_O_CREAT: i32 = 64
+priv const LINUX_O_EXCL: i32 = 128
+priv const LINUX_O_CLOEXEC: i32 = 524288
+
+/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` for POSIX targets, or `.None` for
+/// non-POSIX targets (Windows uses `CreateFileW`; Wasm omits the sentinel).
+priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
+    match target {
+        .Aarch64MacOs
+        | .Aarch64Ios | .Aarch64IosSimulator | .Aarch64MacCatalyst
+        | .Aarch64Tvos | .Aarch64TvosSimulator
+        | .Aarch64Xros | .Aarch64XrosSimulator
+        | .Aarch64Watchos | .Aarch64WatchosSimulator =>
+            .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .Aarch64))
+        .X86_64MacOs =>
+            .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .X86_64))
+        .X86_64Linux =>
+            .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
+        .Aarch64Linux | .Aarch64Android =>
+            .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .Aarch64))
+        .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .None
+    }
+}
+
+priv fn entry_test_done_globals(target: LlvmTarget) -> str {
+    let key_len = TEST_DONE_ENV.len()
+    let pal = ptr_bytes(target_ptr_width(target))
+    let out = "@.test_done_key = private unnamed_addr constant [${key_len + 1} x i8] c\"${llvm_bytes(TEST_DONE_ENV)}\\00\", align 1\n"
+    out.push("@.test_done_magic = private unnamed_addr constant [${TEST_DONE_MAGIC.len()} x i8] c\"${llvm_bytes(TEST_DONE_MAGIC)}\", align 1\n")
+    out.push("@.test_skip_magic = private unnamed_addr constant [${TEST_SKIP_MAGIC.len()} x i8] c\"${llvm_bytes(TEST_SKIP_MAGIC)}\", align 1\n")
+    out.push("@.test_done_path = private global ptr null, align $pal\n")
+    out.push("@.test_done_case_idx = private global i64 0, align 8\n")
+    if target_is_windows(target) {
+        let witems: Vec<str> = Vec.with_capacity(key_len + 1)
+        for i in 0..key_len { witems.push("i16 ${TEST_DONE_ENV.byte(i)}") }
+        witems.push("i16 0")
+        out.push("@.test_done_wkey = private unnamed_addr constant [${key_len + 1} x i16] [${c_join(witems)}], align 2\n")
+        out.push("@.test_done_empty = private unnamed_addr constant [1 x i8] zeroinitializer, align 1\n")
+    } else {
+        out.push("@.test_done_pid = private global i32 0, align 4\n")
+    }
+    out
+}
+
+/// Sanity guard against a stray relative/unqualified `BLOOD_TEST_DONE` surviving `chdir` on
+/// Windows: the runner already validates and normalizes the path into a `\\?\` verbatim path
+/// (including `\\?\UNC\` of any ASCII case), so only require `%td_wgot > 4` and a leading `\\?\`.
+priv fn push_entry_test_done_win_verbatim_check(mut out: str) {
+    out.push("td_wa_chk:\n  %td_wa_len = icmp ugt i32 %td_wgot, 4\n  br i1 %td_wa_len, label %td_wa_pfx, label %td_w_drop\ntd_wa_pfx:\n  %td_w0 = load i16, ptr %td_wbuf, align 2\n  %td_w1p = getelementptr inbounds i16, ptr %td_wbuf, i64 1\n  %td_w1 = load i16, ptr %td_w1p, align 2\n  %td_w2p = getelementptr inbounds i16, ptr %td_wbuf, i64 2\n  %td_w2 = load i16, ptr %td_w2p, align 2\n  %td_w3p = getelementptr inbounds i16, ptr %td_wbuf, i64 3\n  %td_w3 = load i16, ptr %td_w3p, align 2\n  %td_w0_ok = icmp eq i16 %td_w0, 92\n  %td_w1_ok = icmp eq i16 %td_w1, 92\n  %td_w2_ok = icmp eq i16 %td_w2, 63\n  %td_w3_ok = icmp eq i16 %td_w3, 92\n  %td_wp_01 = and i1 %td_w0_ok, %td_w1_ok\n  %td_wp_23 = and i1 %td_w2_ok, %td_w3_ok\n  %td_wp_ok = and i1 %td_wp_01, %td_wp_23\n  br i1 %td_wp_ok, label %td_w_save, label %td_w_drop\n")
+}
+
+priv fn push_entry_test_done_capture(mut out: str, pal: u64, target: LlvmTarget) {
+    if target_is_windows(target) {
+        // Read lossless UTF-16 directly from the Win32 PEB (so non-ASCII TEMP paths survive when
+        // CP_ACP is not UTF-8), require the runner's `\\?\` verbatim prefix before saving, and
+        // clear both UCRT `_environ` and the PEB before any test runs.
+        out.push("  %td_wn = call i32 @GetEnvironmentVariableW(ptr nonnull @.test_done_wkey, ptr null, i32 0)\n  %td_wn_pos = icmp ugt i32 %td_wn, 0\n  br i1 %td_wn_pos, label %td_w_chk, label %td_env_done\ntd_w_chk:\n  %td_wn_ok = icmp ule i32 %td_wn, 65536\n  br i1 %td_wn_ok, label %td_w_alloc, label %td_env_clear\ntd_w_alloc:\n  %td_wn64 = zext i32 %td_wn to i64\n  %td_wbytes = shl nuw i64 %td_wn64, 1\n  %td_wbuf = call ptr @malloc(i64 %td_wbytes)\n  %td_wb_ok = icmp ne ptr %td_wbuf, null\n  br i1 %td_wb_ok, label %td_w_get, label %td_env_clear\ntd_w_get:\n  %td_wgot = call i32 @GetEnvironmentVariableW(ptr nonnull @.test_done_wkey, ptr nonnull %td_wbuf, i32 %td_wn)\n  %td_wg_pos = icmp ugt i32 %td_wgot, 0\n  %td_wg_fit = icmp ult i32 %td_wgot, %td_wn\n  %td_wg_ok = and i1 %td_wg_pos, %td_wg_fit\n  br i1 %td_wg_ok, label %td_wa_chk, label %td_w_drop\n")
+        push_entry_test_done_win_verbatim_check(mut out)
+        out.push("td_w_save:\n  store atomic ptr %td_wbuf, ptr @.test_done_path release, align $pal\n  store atomic ptr @.test_done_write_skip, ptr $TEST_SKIP_HOOK_SYM release, align $pal\n  br label %td_env_clear\ntd_w_drop:\n  call void @free(ptr nonnull %td_wbuf)\n  br label %td_env_clear\ntd_env_clear:\n  %td_clr_crt = call i32 @_putenv_s(ptr nonnull @.test_done_key, ptr nonnull @.test_done_empty)\n  %td_clr_peb = call i32 @SetEnvironmentVariableW(ptr nonnull @.test_done_wkey, ptr null)\n  br label %td_env_done\ntd_env_done:\n")
+        return
+    }
+    // Copy the `getenv` result before `unsetenv`, which may modify or invalidate `environ` (note
+    // `unsetenv` clears libc's live `environ`, not Linux's initial `/proc/self/environ`; see
+    // [[TEST_SKIP_MAGIC]] for the trust boundary). Publish `pid` and `path` before installing the
+    // skip hook so any reader observing the hook sees both globals initialized.
+    out.push("  %td_val = call ptr @getenv(ptr nonnull @.test_done_key)\n  %td_has_val = icmp ne ptr %td_val, null\n  br i1 %td_has_val, label %td_val_chk, label %td_env_done\ntd_val_chk:\n  %td_v0 = load i8, ptr %td_val, align 1\n  %td_is_abs = icmp eq i8 %td_v0, 47\n  br i1 %td_is_abs, label %td_copy, label %td_env_clear\ntd_copy:\n  %td_len = call i64 @strlen(ptr nonnull %td_val)\n  %td_nbytes = add i64 %td_len, 1\n  %td_buf = call ptr @malloc(i64 %td_nbytes)\n  %td_buf_ok = icmp ne ptr %td_buf, null\n  br i1 %td_buf_ok, label %td_save, label %td_env_clear\ntd_save:\n  call void @llvm.memcpy.p0.p0.i64(ptr nonnull %td_buf, ptr nonnull %td_val, i64 %td_nbytes, i1 false)\n  %td_pid0 = call i32 @getpid()\n  store atomic i32 %td_pid0, ptr @.test_done_pid release, align 4\n  store atomic ptr %td_buf, ptr @.test_done_path release, align $pal\n  store atomic ptr @.test_done_write_skip, ptr $TEST_SKIP_HOOK_SYM release, align $pal\n  br label %td_env_clear\ntd_env_clear:\n  %td_clr_rc = call i32 @unsetenv(ptr nonnull @.test_done_key)\n  br label %td_env_done\ntd_env_done:\n")
+}
+
+/// Shared exclusive sentinel writer (`@.test_done_write`) and `std.test.skip` hook
+/// (`@.test_done_write_skip`). Both return `i32` (`1` on full write + clean close, `0` otherwise)
+/// so indirect callers avoid `i1` `zeroext` ABI differences; all `alloca`s stay in `entry:`.
+priv fn push_entry_test_done_helpers(mut out: str, target: LlvmTarget) {
+    let pal = ptr_bytes(target_ptr_width(target))
+    out.push("define private i32 @.test_done_write(ptr %hdr, i64 %hlen, ptr %body, i64 %blen) #0 {\nentry:\n")
+    if target_is_windows(target) {
+        out.push("  %td_nw = alloca i32, align 4\n")
+    }
+    out.push("  %td_p = load atomic ptr, ptr @.test_done_path acquire, align $pal\n  %td_has = icmp ne ptr %td_p, null\n  br i1 %td_has, label %td_chk, label %td_fail\n")
+    if target_is_windows(target) {
+        out.push("td_chk:\n  %td_h = call i64 @CreateFileW(ptr nonnull %td_p, i32 1073741824, i32 0, ptr null, i32 1, i32 2097280, i64 0)\n  %td_hok = icmp ne i64 %td_h, -1\n  br i1 %td_hok, label %td_w_open, label %td_fail\ntd_w_open:\n  %td_hp = inttoptr i64 %td_h to ptr\n  br label %td_w_hdr\ntd_w_hdr:\n  %td_phase = phi i1 [ false, %td_w_open ], [ %td_phase, %td_w_adv ], [ true, %td_w_next ]\n  %td_wo = phi i64 [ 0, %td_w_open ], [ %td_wo_next, %td_w_adv ], [ 0, %td_w_next ]\n  %td_base = select i1 %td_phase, ptr %body, ptr %hdr\n  %td_len = select i1 %td_phase, i64 %blen, i64 %hlen\n  %td_wmore = icmp ult i64 %td_wo, %td_len\n  br i1 %td_wmore, label %td_w_step, label %td_w_part_done\ntd_w_part_done:\n  br i1 %td_phase, label %td_w_close_ok, label %td_w_next\ntd_w_next:\n  br label %td_w_hdr\ntd_w_step:\n  %td_wrem64 = sub i64 %td_len, %td_wo\n  %td_wrem = trunc i64 %td_wrem64 to i32\n  %td_wsrc = getelementptr inbounds i8, ptr %td_base, i64 %td_wo\n  store i32 0, ptr %td_nw, align 4\n  %td_wok = call i32 @WriteFile(ptr %td_hp, ptr nonnull %td_wsrc, i32 %td_wrem, ptr nonnull %td_nw, ptr null)\n  %td_wnw = load i32, ptr %td_nw, align 4\n  %td_w_ok1 = icmp ne i32 %td_wok, 0\n  %td_w_ok2 = icmp ugt i32 %td_wnw, 0\n  %td_w_ok = and i1 %td_w_ok1, %td_w_ok2\n  br i1 %td_w_ok, label %td_w_adv, label %td_w_close_err\ntd_w_adv:\n  %td_wnw64 = zext i32 %td_wnw to i64\n  %td_wo_next = add i64 %td_wo, %td_wnw64\n  br label %td_w_hdr\ntd_w_close_ok:\n  %td_wc_ok = call i32 @CloseHandle(i64 %td_h)\n  %td_c_ok = icmp ne i32 %td_wc_ok, 0\n  %td_res = zext i1 %td_c_ok to i32\n  ret i32 %td_res\ntd_w_close_err:\n  %td_wc_err = call i32 @CloseHandle(i64 %td_h)\n  br label %td_fail\n")
+    } else if entry_test_done_open_flags(target) is .Some(oflags) {
+        let errno_fn = target_errno_fn(target)
+        out.push("td_chk:\n  %td_orig = load atomic i32, ptr @.test_done_pid acquire, align 4\n  %td_cur = call i32 @getpid()\n  %td_same = icmp eq i32 %td_cur, %td_orig\n  br i1 %td_same, label %td_open_hdr, label %td_fail\ntd_open_hdr:\n  %td_fd = call i32 (ptr, i32, ...) @open(ptr nonnull %td_p, i32 $oflags, i32 384)\n  %td_fd_ok = icmp sge i32 %td_fd, 0\n  br i1 %td_fd_ok, label %td_w_hdr, label %td_open_err\ntd_open_err:\n  %td_oep = call ptr @${errno_fn}()\n  %td_oe = load i32, ptr %td_oep, align 4\n  %td_oeintr = icmp eq i32 %td_oe, 4\n  br i1 %td_oeintr, label %td_open_hdr, label %td_fail\ntd_w_hdr:\n  %td_phase = phi i1 [ false, %td_open_hdr ], [ %td_phase, %td_w_adv ], [ %td_phase, %td_w_err ], [ true, %td_w_next ]\n  %td_wo = phi i64 [ 0, %td_open_hdr ], [ %td_wo_next, %td_w_adv ], [ %td_wo, %td_w_err ], [ 0, %td_w_next ]\n  %td_base = select i1 %td_phase, ptr %body, ptr %hdr\n  %td_len = select i1 %td_phase, i64 %blen, i64 %hlen\n  %td_wmore = icmp ult i64 %td_wo, %td_len\n  br i1 %td_wmore, label %td_w_step, label %td_w_part_done\ntd_w_part_done:\n  br i1 %td_phase, label %td_close_ok, label %td_w_next\ntd_w_next:\n  br label %td_w_hdr\ntd_w_step:\n  %td_wrem = sub i64 %td_len, %td_wo\n  %td_wsrc = getelementptr inbounds i8, ptr %td_base, i64 %td_wo\n  %td_wr = call i64 @write(i32 %td_fd, ptr nonnull %td_wsrc, i64 %td_wrem)\n  %td_wpos = icmp sgt i64 %td_wr, 0\n  br i1 %td_wpos, label %td_w_adv, label %td_w_nonpos\ntd_w_adv:\n  %td_wo_next = add i64 %td_wo, %td_wr\n  br label %td_w_hdr\ntd_w_nonpos:\n  %td_wneg = icmp slt i64 %td_wr, 0\n  br i1 %td_wneg, label %td_w_err, label %td_close_err\ntd_w_err:\n  %td_wep = call ptr @${errno_fn}()\n  %td_we = load i32, ptr %td_wep, align 4\n  %td_weintr = icmp eq i32 %td_we, 4\n  br i1 %td_weintr, label %td_w_hdr, label %td_close_err\ntd_close_ok:\n  %td_cr_ok = call i32 @close(i32 %td_fd)\n  %td_c_ok = icmp eq i32 %td_cr_ok, 0\n  %td_res = zext i1 %td_c_ok to i32\n  ret i32 %td_res\ntd_close_err:\n  %td_cr_err = call i32 @close(i32 %td_fd)\n  br label %td_fail\n")
+    } else {
+        out.push("td_chk:\n  br label %td_fail\n")
+    }
+    out.push("td_fail:\n  ret i32 0\n}\n")
+    let mlen = TEST_SKIP_MAGIC.len()
+    let hlen = TEST_SKIP_HEADER_BYTES
+    let cap = TEST_SKIP_MAX_REASON_BYTES
+    out.push("define private i32 @.test_done_write_skip(ptr %reason, i64 %raw_len) #0 {\nentry:\n  %hdr = alloca [$hlen x i8], align 8\n  %has_ptr = icmp ne ptr %reason, null\n  %has_len = icmp ne i64 %raw_len, 0\n  %ok = and i1 %has_ptr, %has_len\n  br i1 %ok, label %build, label %nope\nbuild:\n  call void @llvm.memcpy.p0.p0.i64(ptr nonnull %hdr, ptr nonnull @.test_skip_magic, i64 $mlen, i1 false)\n  %cidx = load atomic i64, ptr @.test_done_case_idx acquire, align 8\n  %cidx_p = getelementptr inbounds i8, ptr %hdr, i64 16\n  store i64 %cidx, ptr %cidx_p, align 8\n  %rlen_p = getelementptr inbounds i8, ptr %hdr, i64 24\n  store i64 %raw_len, ptr %rlen_p, align 8\n  %over = icmp ugt i64 %raw_len, $cap\n  %blen = select i1 %over, i64 $cap, i64 %raw_len\n  %rc = call i32 @.test_done_write(ptr nonnull %hdr, i64 $hlen, ptr nonnull %reason, i64 %blen)\n  ret i32 %rc\nnope:\n  ret i32 0\n}\n")
+}
+
+/// Libraries define diagnostic strings but neither a process entry nor runtime storage.
+/// A `--dylib` that binds Objective-C (`shared_objc`) has no runtime unit of its own, so this unit
+/// carries its `hidden` `blood_objc_try` guards and image info ([[push_objc_try_thunk]]).
+pub fn unit_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>, shared_objc: bool) -> str {
+    let out = unit_library_metadata_linkage(target, llvm_target, blames, "hidden")
+    if shared_objc && target_is_darwin(llvm_target) {
+        push_objc_try_thunk(mut out, llvm_target, true, RtMode.Shared)
+        out.push(unit_attrs_for(UnitUnwind.Foreign, llvm_target, TargetCpuAttrs {}))
+    }
+    out
+}
+
+/// Like [[unit_library_metadata]] for a Windows `--dylib` (`RtMode.Shared`, which links no
+/// `RtShard`), appending the COMDAT IEEE-754 binary16 conversion libcalls so half-float casts
+/// link without requiring the host to re-export compiler-rt builtins.
+pub fn unit_shared_windows_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>) -> str {
+    let out = unit_library_metadata_linkage(target, llvm_target, blames, "hidden")
+    push_windows_f16_libcalls(mut out)
+    out.push("\n${unit_attrs_for(UnitUnwind.Tables, llvm_target, TargetCpuAttrs {})}")
+    out
+}
+
+priv struct DispatchState {
+    out: str
+    slot_allocas: str
+    reg_allocas: str
+    arg_allocas: str = ""
+    traps: TrapSiteTable
+    blame: str
+    target: LlvmTarget
+    next_reg: u32
+    next_slot: u32
+    next_tmp: u64
+    frame_bytes: u64 = 0u64
+    frame_align: u64 = 16u64
+}
+
+priv fn push_entry_blames(mut out: str, blames: Vec<EntryBlame>, target: LlvmTarget) {
+    push_entry_blames_linkage(mut out, blames, target, "hidden")
+}
+
+/// The strings one batch's fail lines print, each defined once however many cases spell it. The
+/// family keeps a test's name and an error's name apart when they share a spelling.
+pub struct EntryStrPool { by_text: Map<str, str>, globals: str }
+
+priv fn entry_pool_sym(mut pool: EntryStrPool, family: str, text: str) -> str {
+    let shown: str = if text.len == 0 { "unknown" } else { text.clone() }
+    let key: str = "${family}${shown}"
+    match pool.by_text.lookup(key) {
+        Option.Some(value) => value.clone()
+        Option.None => {
+            let sym: str = "@.${family}_${pool.by_text.len()}"
+            pool.by_text.insert(key, sym.clone())
+            pool.globals.push("${sym} = hidden unnamed_addr constant [${shown.len + 1} x i8] c\"${llvm_bytes(shown)}\\00\", align 1\n")
+            sym
+        }
+    }
+}
+
+priv fn entry_test_arg_words(args: Vec<EntryTestArg>) -> u64 fails { BodyGap } {
+    let max_words: u64 = MAX_STACK_FRAME_BYTES / 8u64
+    let n: u64 = 0u64
+    for i in 0..args.len() {
+        let w: u64 = match args[i] {
+            EntryTestArg.Bytes { len } => (len.to_u64() + 7u64) / 8u64
+            EntryTestArg.Word { .. } | EntryTestArg.Flag => 1u64
+            EntryTestArg.Tape { .. } => 0u64
+        }
+        n = checked_add(n, w) ?? fail BodyGap { reason: "test batch dispatcher: argument word count overflow" }
+        if n >= max_words {
+            fail BodyGap { reason: "test batch dispatcher: argument slots exceed stack frame limit ($MAX_STACK_FRAME_BYTES bytes)" }
+        }
+    }
+    n
+}
+
+priv fn entry_case_has_tape(tc: EntryTestCase) -> bool {
+    let found: bool = for i in 0..tc.args.len() {
+        if tc.args[i] is EntryTestArg.Tape { .. } { break true }
+    } else { false }
+    found
+}
+
+priv fn entry_prop_rt_syms(prt: EntryPropRt) -> Vec<str> {
+    [
+        prt.tape_open.raw.clone(),
+        prt.tape_close.raw.clone(),
+        prt.slot_open.raw.clone(),
+        prt.slot_write.raw.clone(),
+        prt.slot_close.raw.clone(),
+    ]
+}
+
+/// Checks the `EntryPropRt` contract before emission: only a `TestBatch` with a `Tape`
+/// parameter may carry helpers, taped tests start with a `u64` seed and end with the tape, and
+/// every helper symbol is a valid, non-empty, non-reserved LLVM symbol distinct from the dispatch
+/// symbol and each other. Returns whether the batch has a tape parameter.
+priv fn validate_entry_prop_rt(spec: EntryIrSpec) -> bool fails { BodyGap } {
+    match spec.kind {
+        EntryIrKind.Program { .. } => {
+            if spec.prop_rt is Option.Some { fail BodyGap { reason: "EntryPropRt is only valid for TestBatch entries" } }
+            false
+        }
+        EntryIrKind.TestBatch { dispatch_sym, tests, .. } => {
+            let has_tape: bool = false
+            for i in 0..tests.len() {
+                let nargs = tests[i].args.len()
+                let tapes: u64 = 0
+                for j in 0..nargs {
+                    if tests[i].args[j] is EntryTestArg.Tape { .. } { tapes = tapes + 1 }
+                }
+                if tapes > 1u64 {
+                    fail BodyGap { reason: "a test takes at most one tape parameter" }
+                }
+                if tapes == 1u64 {
+                    let last = nargs - 1u64
+                    let trailing = tests[i].args[last] is EntryTestArg.Tape { .. }
+                    let leading_seed = tests[i].args[0] is EntryTestArg.Word { scalar: BirScalar.U64 }
+                    if !(nargs >= 2u64 && trailing && leading_seed) {
+                        fail BodyGap { reason: "a taped test must start with u64 seed and end with std.Tape" }
+                    }
+                    has_tape = true
+                }
+            }
+            if has_tape && spec.prop_rt is Option.None {
+                fail BodyGap { reason: "test batch with tape parameter requires EntryPropRt helpers" }
+            }
+            if !has_tape && spec.prop_rt is Option.Some {
+                fail BodyGap { reason: "EntryPropRt supplied for test batch with no tape parameter" }
+            }
+            if spec.prop_rt is Option.Some(prt) {
+                let syms: Vec<str> = entry_prop_rt_syms(prt)
+                let seen: Set<str> = Set.new()
+                for i in 0..syms.len() {
+                    let s = syms[i]
+                    if s.len == 0u64 {
+                        fail BodyGap { reason: "prop runtime helper symbol is empty" }
+                    }
+                    if !unit_sym_ok(s) {
+                        fail BodyGap { reason: "invalid prop runtime helper symbol: $s" }
+                    }
+                    if s == "@main" || s == "@_start" || s == "@__main_argc_argv" {
+                        fail BodyGap { reason: "prop runtime helper collides with reserved symbol: $s" }
+                    }
+                    if s == dispatch_sym.raw {
+                        fail BodyGap { reason: "prop runtime helper collides with dispatch_sym: $s" }
+                    }
+                    if seen.contains(s) {
+                        fail BodyGap { reason: "prop runtime helper symbols collide: $s" }
+                    }
+                    let _ = seen.insert(s.clone())
+                }
+            }
+            has_tape
+        }
+    }
+}
+
+priv fn entry_batch_words(tests: Vec<EntryTestCase>) -> u64 fails { BodyGap } {
+    let n: u64 = 0u64
+    for i in 0..tests.len() {
+        let w = entry_test_arg_words(tests[i].args)?
+        if w > n { n = w }
+    }
+    n
+}
+
+/// How an `entry.ll` declaration of `sym` ends: `cold #0` for a `@cold` callee (`EntryIrSpec.cold_syms`),
+/// so its declaration here agrees with every other unit's, else `#0`.
+priv fn entry_decl_attrs(sym: str, cold: Vec<str>, cold_set: Set<str>) -> str {
+    let is_cold = if cold_set.is_empty() { cold.contains(sym) } else { cold_set.contains(sym) }
+    if is_cold { "cold #0" } else { "#0" }
+}
+
+priv fn entry_result_ret_ty(result: EntryTestResult, mut args: Vec<str>) -> str {
+    match result {
+        EntryTestResult.Unit => "i8"
+        EntryTestResult.FallibleScalar { tag } => llvm_scalar(tag)
+        EntryTestResult.FallibleCoerced { .. } => WORD_PAIR_TY.clone()
+        EntryTestResult.FallibleSret { tag: _, enum_ty, align, .. } => {
+            args.push(render_sret_arg(enum_ty, align, SretAccess.Blood, ""))
+            "void"
+        }
+        EntryTestResult.FallibleNiche { tag: _, words } => words.clone()
+    }
+}
+
+priv fn entry_test_decl_lines(tc: EntryTestCase, cold: Vec<str>, cold_set: Set<str>) -> str fails { BodyGap } {
+    let args: Vec<str> = Vec.new()
+    let ret: str = entry_result_ret_ty(tc.result, mut args)
+    for i in 0..tc.args.len() {
+        match tc.args[i] {
+            EntryTestArg.Word { scalar } => {
+                if is_float(scalar) { fail BodyGap { reason: "float test argument not supported in direct entry" } }
+                args.push(llvm_scalar(scalar))
+            }
+            EntryTestArg.Flag => args.push("i1")
+            EntryTestArg.Bytes { len: _ } => args.push("ptr noalias nonnull readonly align 1")
+            EntryTestArg.Tape { mutable } => args.push(if mutable { "ptr noalias nonnull" } else { "ptr noalias nonnull readonly" })
+        }
+    }
+    if tc.caller_site is EntryCallerSite.On {
+        args.push("ptr nonnull")
+        args.push("i32")
+    }
+    let joined: str = ""
+    push_join(mut joined, args)
+    "declare hidden fastcc $ret ${tc.sym.raw}($joined) ${entry_decl_attrs(tc.sym.raw, cold, cold_set)}\n"
+}
+
+priv fn push_entry_callees(mut out: str, kind: EntryIrKind, buf_flush: Option<UnitSym>, arena: Option<UnitSym>, prop_rt: Option<EntryPropRt>, cold: Vec<str>) fails { BodyGap } {
+    let seen: Set<str> = Set.new()
+    let cold_set: Set<str> = Set.new()
+    if cold.len() > DEDUP_SET_THRESHOLD {
+        cold_set.reserve(cold.len())
+        for i in 0..cold.len() {
+            let c = cold[i]
+            if !cold_set.contains(c) { let _ = cold_set.insert(c.clone()) }
+        }
+    }
+    match kind {
+        EntryIrKind.Program { entry_sym, entry_blame: _, ret, caller_site } => {
+            let args: Vec<str> = Vec.new()
+            let ret_ty: str = match ret {
+                EntryProgramRet.Unit | EntryProgramRet.ExitCode => "i8"
+                EntryProgramRet.Fallible { support } => entry_result_ret_ty(support.result, mut args)
+            }
+            if caller_site is EntryCallerSite.On {
+                args.push("ptr nonnull")
+                args.push("i32")
+            }
+            let joined: str = ""
+            push_join(mut joined, args)
+            out.push("declare hidden fastcc $ret_ty ${entry_sym.raw}($joined) ${entry_decl_attrs(entry_sym.raw, cold, cold_set)}\n")
+            let _ = seen.insert(entry_sym.raw.clone())
+            if ret is EntryProgramRet.Fallible { support } {
+                out.push(support.rt_callees)
+            }
+        }
+        EntryIrKind.TestBatch { dispatch_sym, dispatch_blame: _, tests, typedefs: _ } => {
+            if tests.len() > 0u64 { seen.reserve(tests.len()) }
+            for i in 0..tests.len() {
+                let sym = tests[i].sym.raw
+                if sym == dispatch_sym.raw {
+                    fail BodyGap { reason: "test sym collides with dispatch_sym: $sym" }
+                }
+                if !seen.contains(sym) {
+                    let _ = seen.insert(sym.clone())
+                    out.push(entry_test_decl_lines(tests[i], cold, cold_set)?)
+                }
+            }
+        }
+    }
+    if buf_flush is Option.Some(bf) {
+        if !seen.contains(bf.raw) {
+            let _ = seen.insert(bf.raw.clone())
+            out.push("declare hidden fastcc i8 ${bf.raw}() ${entry_decl_attrs(bf.raw, cold, cold_set)}\n")
+        }
+    }
+    if arena is Option.Some(a) {
+        if !seen.contains(a.raw) { out.push("declare hidden fastcc i8 ${a.raw}() ${entry_decl_attrs(a.raw, cold, cold_set)}\n") }
+        let _ = seen.insert(a.raw.clone())
+    }
+    if prop_rt is Option.Some(prt) {
+        let syms: Vec<str> = entry_prop_rt_syms(prt)
+        for i in 0..syms.len() {
+            let s = syms[i]
+            if seen.contains(s) {
+                fail BodyGap { reason: "prop runtime helper collides with existing callee: $s" }
+            }
+            let _ = seen.insert(s.clone())
+        }
+        out.push("declare hidden fastcc i64 ${prt.tape_open.raw}(i64, i8, i64) ${entry_decl_attrs(prt.tape_open.raw, cold, cold_set)}\n")
+        out.push("declare hidden fastcc i8 ${prt.tape_close.raw}(i64) ${entry_decl_attrs(prt.tape_close.raw, cold, cold_set)}\n")
+        out.push("declare hidden fastcc i64 ${prt.slot_open.raw}(i64) ${entry_decl_attrs(prt.slot_open.raw, cold, cold_set)}\n")
+        out.push("declare hidden fastcc i8 ${prt.slot_write.raw}(i64, i8, i8, i64, i64, i64, i64, i64) ${entry_decl_attrs(prt.slot_write.raw, cold, cold_set)}\n")
+        out.push("declare hidden fastcc i8 ${prt.slot_close.raw}(i64) ${entry_decl_attrs(prt.slot_close.raw, cold, cold_set)}\n")
+    }
+}
+
+priv fn entry_next_reg(mut st: DispatchState) -> u32 {
+    let r = st.next_reg
+    st.next_reg = r + 1
+    r
+}
+
+priv fn entry_next_tmp(mut st: DispatchState) -> u64 {
+    let n = st.next_tmp
+    st.next_tmp = n + 1
+    n
+}
+
+priv fn entry_emit_bytes_extract(mut st: DispatchState, len: u32, w: u32) -> Vec<u32> {
+    let count = (len + 7) / 8
+    let fe = plain_frame()
+    let word_regs: Vec<u32> = Vec.new()
+    for k: u32 in 0..count {
+        let r = entry_next_reg(mut st)
+        emit_ir2(mut st.out, fe, "  ~0 = load i64, ptr ~1, align 8\n", 0, ir_id("%r_", r.to_u64()), ir_id("%slot_", (1 + w + k).to_u64()))
+        word_regs.push(r)
+    }
+    let _ = entry_next_reg(mut st)
+    let _ = entry_next_reg(mut st)
+    let byte_regs: Vec<u32> = Vec.new()
+    for j: u32 in 0..len {
+        let src = word_regs[(j / 8).to_u64()]
+        let shift = (j % 8) * 8
+        let v: u32 = if shift == 0 { src } else {
+            // `shift = (j % 8) * 8` is strictly in `8..=56` (`< 64`), so no shift-bounds trap is needed.
+            let t = entry_next_reg(mut st)
+            emit_ir3(mut st.out, fe, "  ~0 = lshr i64 ~1, ~2\n", 0, ir_id("%r_", t.to_u64()), ir_id("%r_", src.to_u64()), ir_id("", shift.to_u64()))
+            t
+        }
+        let m = entry_next_reg(mut st)
+        emit_ir2(mut st.out, fe, "  ~0 = and i64 ~1, 255\n", 0, ir_id("%r_", m.to_u64()), ir_id("%r_", v.to_u64()))
+        let b = entry_next_reg(mut st)
+        emit_ir2(mut st.out, fe, "  ~0 = trunc i64 ~1 to i8\n", 0, ir_id("%r_", b.to_u64()), ir_id("%r_", m.to_u64()))
+        byte_regs.push(b)
+    }
+    byte_regs
+}
+
+priv fn entry_emit_bytes_arg(mut st: DispatchState, len: u32, w: u32) -> str fails { BodyGap } {
+    fn_frame_charge(mut st.frame_bytes, mut st.frame_align, len.to_u64(), 1u64, "test batch dispatcher")?
+    let byte_regs = entry_emit_bytes_extract(mut st, len, w)
+    let fe = plain_frame()
+    let aty: str = "["
+    aty.push_u64(len.to_u64())
+    aty.push(" x i8]")
+    let s = st.next_slot
+    st.next_slot = s + 1
+    let slot_at = ir_id("%slot_", s.to_u64())
+    emit_ir2(mut st.arg_allocas, fe, "  ~0 = alloca ~1, align 1\n", 0, slot_at, aty)
+    for j: u32 in 0..len {
+        let _ = entry_next_reg(mut st)
+        let n = entry_next_tmp(mut st)
+        emit_ir4(mut st.out, fe, "  %gep_a_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i64 ~2\n  store i8 ~3, ptr %gep_a_~n, align 1\n", n, aty, slot_at, ir_id("", j.to_u64()), ir_id("%r_", byte_regs[j.to_u64()].to_u64()))
+    }
+    render_operand("ptr noalias nonnull readonly align 1", slot_at)
+}
+
+priv fn entry_emit_word_arg(mut st: DispatchState, scalar: BirScalar, w: u32) -> str fails { BodyGap } {
+    if is_float(scalar) { fail BodyGap { reason: "float test argument not supported in direct entry" } }
+    let r = entry_next_reg(mut st)
+    let fe = plain_frame()
+    emit_ir2(mut st.out, fe, "  ~0 = load i64, ptr ~1, align 8\n", 0, ir_id("%r_", r.to_u64()), ir_id("%slot_", (1 + w).to_u64()))
+    if scalar is BirScalar.U64 {
+        render_operand("i64", ir_id("%r_", r.to_u64()))
+    } else if scalar is BirScalar.I64 {
+        let t = entry_next_reg(mut st)
+        emit_ir2(mut st.out, fe, "  ~0 = select i1 true, i64 ~1, i64 ~1\n", 0, ir_id("%r_", t.to_u64()), ir_id("%r_", r.to_u64()))
+        render_operand("i64", ir_id("%r_", t.to_u64()))
+    } else {
+        let lty = llvm_scalar(scalar)
+        let t = entry_next_reg(mut st)
+        emit_ir3(mut st.out, fe, "  ~0 = trunc i64 ~1 to ~2\n", 0, ir_id("%r_", t.to_u64()), ir_id("%r_", r.to_u64()), lty)
+        render_operand(lty, ir_id("%r_", t.to_u64()))
+    }
+}
+
+priv fn entry_emit_test_args(mut st: DispatchState, args: Vec<EntryTestArg>, trap_bb: u64, dst: u64) -> Vec<str> fails { BodyGap } {
+    let parts: Vec<str> = Vec.new()
+    let w: u32 = 0
+    for i in 0..args.len() {
+        match args[i] {
+            EntryTestArg.Word { scalar } => {
+                parts.push(entry_emit_word_arg(mut st, scalar, w)?)
+                w = w + 1
+            }
+            EntryTestArg.Flag => {
+                let r = entry_next_reg(mut st)
+                let fe = plain_frame()
+                emit_ir2(mut st.out, fe, "  ~0 = load i64, ptr ~1, align 8\n", 0, ir_id("%r_", r.to_u64()), ir_id("%slot_", (1 + w).to_u64()))
+                let _ = entry_next_reg(mut st)
+                let b = entry_next_reg(mut st)
+                emit_ir2(mut st.out, fe, "  ~0 = icmp ne i64 ~1, 0\n", 0, ir_id("%r_", b.to_u64()), ir_id("%r_", r.to_u64()))
+                parts.push(render_operand("i1", ir_id("%r_", b.to_u64())))
+                w = w + 1
+            }
+            EntryTestArg.Bytes { len } => {
+                parts.push(entry_emit_bytes_arg(mut st, len, w)?)
+                w = w + (len + 7) / 8
+            }
+            EntryTestArg.Tape { mutable } => {
+                // The tape pointer travels in `%arg_tape`, not the CLI case words. Load it,
+                // branch to the dispatcher trap block when null, and pass a non-null pointer.
+                let raw_r = entry_next_reg(mut st)
+                let ptr_r = entry_next_reg(mut st)
+                let nz_r = entry_next_reg(mut st)
+                let fe = plain_frame()
+                emit_ir1(mut st.out, fe, "  ~0 = load i64, ptr %slot_tape, align 8\n", 0, ir_id("%r_", raw_r.to_u64()))
+                // Convert before the null check so a 32-bit target cannot truncate a non-zero high half to null.
+                emit_ir2(mut st.out, fe, "  ~0 = inttoptr i64 ~1 to ptr\n", 0, ir_id("%r_", ptr_r.to_u64()), ir_id("%r_", raw_r.to_u64()))
+                emit_ir2(mut st.out, fe, "  ~0 = icmp ne ptr ~1, null\n", 0, ir_id("%r_", nz_r.to_u64()), ir_id("%r_", ptr_r.to_u64()))
+                emit_ir3(mut st.out, fe, "  br i1 ~0, label %bb_tape_ok_~1, label %bb_~2\n", 0, ir_id("%r_", nz_r.to_u64()), ir_id("", dst), ir_id("", trap_bb))
+                emit_ir0(mut st.out, fe, "bb_tape_ok_~:", dst)
+                parts.push(render_operand(if mutable { "ptr nonnull" } else { "ptr nonnull readonly" }, ir_id("%r_", ptr_r.to_u64())))
+            }
+        }
+    }
+    parts
+}
+
+/// A fallible case's own exit block: the tag selects the error name its result enum lays out at
+/// that tag, and the line names the test, the error and the tag. A tag past the named errors
+/// reads "unknown" rather than a stale name.
+priv fn entry_emit_case_fail(mut st: DispatchState, tc: EntryTestCase, dst: u64, tag_ty: str, tag_reg: u32, mut pool: EntryStrPool, windows: bool, is_taped: bool) {
+    let fe = plain_frame()
+    emit_ir0(mut st.out, fe, "bb_fail_~:", dst)
+    let t64: u32 = if tag_ty == "i64" { tag_reg } else {
+        let r = entry_next_reg(mut st)
+        emit_ir3(mut st.out, fe, "  ~0 = zext ~1 ~2 to i64\n", 0, ir_id("%r_", r.to_u64()), tag_ty, ir_id("%r_", tag_reg.to_u64()))
+        r
+    }
+    let test_sym = entry_pool_sym(mut pool, "testname", tc.name)
+    let name: str = entry_pool_sym(mut pool, "errname", "")
+    for i in 0..tc.error_names.len() {
+        let at = tc.error_names.len() - 1 - i
+        let sym = entry_pool_sym(mut pool, "errname", tc.error_names[at])
+        let c = entry_next_reg(mut st)
+        emit_ir3(mut st.out, fe, "  ~0 = icmp eq i64 ~1, ~2\n", 0, ir_id("%r_", c.to_u64()), ir_id("%r_", t64.to_u64()), ir_id("", at + 1))
+        let s = entry_next_reg(mut st)
+        emit_ir4(mut st.out, fe, "  ~0 = select i1 ~1, ptr ~2, ptr ~3\n", 0, ir_id("%r_", s.to_u64()), ir_id("%r_", c.to_u64()), sym, name)
+        name = ir_id("%r_", s.to_u64())
+    }
+    // A taped failure returns i8 1 so the -p loop still closes the tape/slot and exits 1; an untaped failure exits here.
+    if windows {
+        emit_ir3(mut st.out, fe, "  %cfl_~n = call i32 @fflush(ptr null)\n  %cfp_~n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr nonnull %ebuf, i64 512, ptr nonnull @.chk_prop_err_fmt, ptr nonnull ~0, ptr ~1, i64 ~2)\n  %cfbig_~n = icmp sgt i32 %cfp_~n, 511\n  %cfcl_~n = select i1 %cfbig_~n, i32 511, i32 %cfp_~n\n  %cf64_~n = sext i32 %cfcl_~n to i64\n  call void @__blood_rt_write_err(ptr nonnull %ebuf, i64 %cf64_~n)\n", dst, test_sym, name, ir_id("%r_", t64.to_u64()))
+    } else {
+        emit_ir3(mut st.out, fe, "  %cfl_~n = call i32 @fflush(ptr null)\n  %cfp_~n = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.chk_prop_err_fmt, ptr nonnull ~0, ptr ~1, i64 ~2)\n", dst, test_sym, name, ir_id("%r_", t64.to_u64()))
+    }
+    if is_taped {
+        emit_ir0(mut st.out, fe, "  ret i8 1\n", dst)
+    } else {
+        emit_ir0(mut st.out, fe, "  call void @_exit(i32 1)\n  unreachable\n", dst)
+    }
+}
+
+priv fn entry_emit_test_call_block(mut st: DispatchState, idx: u64, tc: EntryTestCase, done: u64, trap_bb: u64, mut pool: EntryStrPool, windows: bool) fails { BodyGap } {
+    let dst = idx + 1
+    let is_taped = entry_case_has_tape(tc)
+    let fe = plain_frame()
+    emit_ir0(mut st.out, fe, "bb_~:", dst)
+    let at_dst = ir_id("%areg_", dst)
+    let parts: Vec<str> = Vec.new()
+    if tc.result is EntryTestResult.FallibleSret { enum_ty, align, .. } {
+        parts.push(render_sret_arg(enum_ty, align, SretAccess.Blood, at_dst))
+    }
+    let arg_parts = entry_emit_test_args(mut st, tc.args, trap_bb, dst)?
+    for i in 0..arg_parts.len() { parts.push(arg_parts[i].clone()) }
+    if tc.caller_site is EntryCallerSite.On {
+        let blame_sym = if st.traps.strip_blame { intern_anon_fn(mut st.traps, st.target) } else { st.blame.clone() }
+        parts.push(render_operand("ptr nonnull", blame_sym))
+        parts.push("i32 -1")
+    }
+    let list: str = ""
+    push_join(mut list, parts)
+    match tc.result {
+        EntryTestResult.Unit => {
+            emit_ir4(mut st.out, fe, "  ~0 = call fastcc i8 ~1(~2)\n  br label %bb_~3\n", 0, ir_id("%r_", dst), tc.sym.raw, list, ir_id("", done))
+        }
+        EntryTestResult.FallibleScalar { tag } => {
+            let lty = llvm_scalar(tag)
+            emit_ir4(mut st.out, fe, "  ~0 = call fastcc ~1 ~2(~3)\n", 0, ir_id("%r_", dst), lty, tc.sym.raw, list)
+            let treg = entry_next_reg(mut st)
+            let r_dst = ir_id("%r_", dst)
+            emit_ir3(mut st.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, ir_id("%r_", treg.to_u64()), lty, r_dst)
+            emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+        }
+        EntryTestResult.FallibleCoerced { tag, enum_ty, .. } => {
+            let n1 = entry_next_tmp(mut st)
+            emit_ir4(mut st.out, fe, "  %callw_~n = call fastcc ~0 ~1(~2)\n  store ~0 %callw_~n, ptr ~3, align 8\n", n1, WORD_PAIR_TY, tc.sym.raw, list, at_dst)
+            let treg = entry_next_reg(mut st)
+            let n2 = entry_next_tmp(mut st)
+            let lty = llvm_scalar(tag)
+            emit_ir2(mut st.out, fe, "  %eet_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n", n2, enum_ty, at_dst)
+            emit_ir4(mut st.out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, ir_id("%r_", treg.to_u64()), lty, ir_id("%eet_", n2), ir_id("", scalar_layout(tag).size))
+            emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+        }
+        EntryTestResult.FallibleSret { tag, enum_ty, .. } => {
+            emit_ir2(mut st.out, fe, "  call fastcc void ~0(~1)\n", 0, tc.sym.raw, list)
+            let treg = entry_next_reg(mut st)
+            let n = entry_next_tmp(mut st)
+            let lty = llvm_scalar(tag)
+            emit_ir2(mut st.out, fe, "  %eet_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 0\n", n, enum_ty, at_dst)
+            emit_ir4(mut st.out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, ir_id("%r_", treg.to_u64()), lty, ir_id("%eet_", n), ir_id("", scalar_layout(tag).size))
+            emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+        }
+        EntryTestResult.FallibleNiche { tag, words } => {
+            let n1 = entry_next_tmp(mut st)
+            emit_ir4(mut st.out, fe, "  %callw_~n = call fastcc ~0 ~1(~2)\n  store ~0 %callw_~n, ptr ~3, align 8\n", n1, words, tc.sym.raw, list, at_dst)
+            let treg = entry_next_reg(mut st)
+            let n2 = entry_next_tmp(mut st)
+            let lty = llvm_scalar(tag.logical)
+            push_niche_tag_text(mut st.out, tag, at_dst, ir_id("ntg_", n2), ir_id("%r_", treg.to_u64()))
+            emit_ir4(mut st.out, fe, "  switch ~0 ~1, label %bb_fail_~2 [\n    ~0 0, label %bb_~3\n  ]\n", 0, lty, ir_id("%r_", treg.to_u64()), ir_id("", dst), ir_id("", done))
+            entry_emit_case_fail(mut st, tc, dst, lty, treg, mut pool, windows, is_taped)
+        }
+    }
+}
+
+priv fn entry_arg_op_count(args: Vec<EntryTestArg>) -> u64 {
+    let ops: u64 = 0
+    for i in 0..args.len() {
+        ops = ops + match args[i] {
+            EntryTestArg.Word { scalar } => if scalar is BirScalar.U64 { 1u64 } else { 2u64 }
+            EntryTestArg.Flag => 3u64
+            EntryTestArg.Tape { .. } => 4u64
+            EntryTestArg.Bytes { len } => {
+                let l = len.to_u64()
+                let shifts: u64 = l - (l + 7) / 8
+                (l + 7) / 8 + 2 + shifts * 2 + l * 2 + 2 + l * 2
+            }
+        }
+    }
+    ops
+}
+
+priv fn entry_dispatch_inline_hint(tests: Vec<EntryTestCase>) -> str {
+    let blocks: u64 = tests.len() + 4
+    let ops: u64 = 4
+    for i in 0..tests.len() {
+        ops = ops + entry_arg_op_count(tests[i].args) + 1
+        if !(tests[i].result is EntryTestResult.Unit) { ops = ops + 4 + 2 * tests[i].error_names.len() }
+    }
+    if ops + blocks <= INLINE_LINE { "inlinehint " } else { "" }
+}
+
+/// The dispatch body and the globals its fail lines print: the case index selects a test, the
+/// test's result tag selects its own fail block, and that block names the test and the error the
+/// tag carries. Nothing here reads a type.
+priv fn entry_emit_dispatch_body(dispatch_sym: UnitSym, blame: UnitSym, tests: Vec<EntryTestCase>, target: LlvmTarget, has_tape: bool, mut traps: TrapSiteTable) -> (str, str) fails { BodyGap } {
+    let n = tests.len()
+    let words = entry_batch_words(tests)?
+    let windows = target_is_windows(target)
+    let has_fallible: bool = for t in tests { if !(t.result is EntryTestResult.Unit) { break true } } else { false }
+    let fail_line: str = if has_fallible {
+        "@.chk_prop_err_fmt = hidden unnamed_addr constant [${CHK_PROP_ERR_FMT.len + 1} x i8] c\"${llvm_bytes(CHK_PROP_ERR_FMT)}\\00\", align 1\n"
+    } else { "" }
+    let pool = EntryStrPool { by_text: Map.new<str, str>(), globals: fail_line }
+    let st = DispatchState {
+        out: "", slot_allocas: "", reg_allocas: "", traps: traps.clone(),
+        blame: blame.raw.clone(), target, next_reg: (n + 2).to_u32(), next_slot: (1u64 + words).to_u32(), next_tmp: 0,
+    }
+    let fe = plain_frame()
+    if windows && has_fallible {
+        fn_frame_charge(mut st.frame_bytes, mut st.frame_align, 512u64, 16u64, "test batch dispatcher")?
+    }
+    for i in 0..(1 + words) {
+        fn_frame_charge(mut st.frame_bytes, mut st.frame_align, 8u64, 8u64, "test batch dispatcher")?
+        emit_ir1(mut st.slot_allocas, fe, "  ~0 = alloca i64, align 8\n", 0, ir_id("%slot_", i))
+    }
+    if has_tape {
+        fn_frame_charge(mut st.frame_bytes, mut st.frame_align, 8u64, 8u64, "test batch dispatcher")?
+        st.slot_allocas.push("  %slot_tape = alloca i64, align 8\n")
+    }
+    for i in 0..n {
+        let dst = i + 1
+        match tests[i].result {
+            EntryTestResult.FallibleCoerced { .. } => {
+                fn_frame_charge(mut st.frame_bytes, mut st.frame_align, 16u64, 8u64, "test batch dispatcher")?
+                emit_ir2(mut st.reg_allocas, fe, "  ~0 = alloca ~1, align 8\n", 0, ir_id("%areg_", dst), WORD_PAIR_TY)
+            }
+            EntryTestResult.FallibleSret { tag: _, enum_ty, size, align, .. } => {
+                fn_frame_charge(mut st.frame_bytes, mut st.frame_align, size, align, "test batch dispatcher")?
+                emit_ir3(mut st.reg_allocas, fe, "  ~0 = alloca ~1, align ~2\n", 0, ir_id("%areg_", dst), enum_ty, ir_id("", align))
+            }
+            EntryTestResult.FallibleNiche { tag: _, words } => {
+                fn_frame_charge(mut st.frame_bytes, mut st.frame_align, REG_AGGREGATE_BYTES, 8u64, "test batch dispatcher")?
+                emit_ir2(mut st.reg_allocas, fe, "  ~0 = alloca ~1, align 8\n", 0, ir_id("%areg_", dst), words)
+            }
+            EntryTestResult.Unit | EntryTestResult.FallibleScalar { .. } => ()
+        }
+    }
+    let done = n + 1
+    let trap_bb = n + 2
+    st.out.push("bb_0:\n")
+    emit_ir1(mut st.out, fe, "  %r_0 = load i64, ptr %slot_0, align 8~r  switch i64 %r_0, label %bb_~0 [~r", 0, ir_id("", trap_bb))
+    for i in 0..n { emit_ir2(mut st.out, fe, "    i64 ~0, label %bb_~1\n", 0, ir_id("", i), ir_id("", i + 1)) }
+    emit_ir0(mut st.out, fe, "  ]\n", 0)
+    for i in 0..n { entry_emit_test_call_block(mut st, i, tests[i], done, trap_bb, mut pool, windows)? }
+    let trap_site = intern_site(mut st.traps, st.blame, Option<u32>.None, st.target)
+    emit_ir3(mut st.out, fe, "bb_~0:~r  ret i8 0~rbb_~1:~r  call void @__blood_trap_bounds_check(ptr ~2) #1~r  unreachable~r", 0, ir_id("", done), ir_id("", trap_bb), trap_site)
+    let p_args: Vec<str> = Vec.new()
+    for i in 0..(1 + words) { p_args.push(render_operand("i64", ir_id("%arg_", i))) }
+    if has_tape { p_args.push(render_operand("i64", "%arg_tape")) }
+    let p_list: str = ""
+    push_join(mut p_list, p_args)
+    let inline_attr: str = if st.frame_bytes > 4096u64 || st.frame_align > 4096u64 { "noinline " } else { entry_dispatch_inline_hint(tests) }
+    let hdr: str = "define hidden fastcc i8 ${dispatch_sym.raw}($p_list) ${inline_attr}#0 {\nentry_alloca:\n"
+    if windows && has_fallible { hdr.push("  %ebuf = alloca [512 x i8], align 16\n") }
+    hdr.push(st.slot_allocas)
+    hdr.push(st.reg_allocas)
+    hdr.push(st.arg_allocas)
+    for i in 0..(1 + words) { emit_ir2(mut hdr, fe, "  store i64 ~0, ptr ~1, align 8\n", 0, ir_id("%arg_", i), ir_id("%slot_", i)) }
+    if has_tape { hdr.push("  store i64 %arg_tape, ptr %slot_tape, align 8\n") }
+    hdr.push("  br label %bb_0\n")
+    hdr.push(st.out)
+    hdr.push("}\n\n")
+    traps = st.traps
+    (pool.globals, hdr)
+}
+
+priv struct EntryU64ParseSpec { tag: view str, argv_idx_ir: view str, dst_slot: view str, next_lbl: view str }
+
+/// Parse a strict ASCII base-10 `u64` (`[0-9]+`, no whitespace/sign/overflow) from
+/// `argv[argv_idx_ir]` (constant literal or `i64` SSA register) into `dst_slot`, branching to
+/// `arg_parse_err` on failure and `next_lbl` on success.
+priv fn push_entry_u64_parse_at(mut out: str, spec: EntryU64ParseSpec, pal: u64) {
+    let tag: str = spec.tag.to_owned()
+    let argv_idx_ir: str = spec.argv_idx_ir.to_owned()
+    let dst_slot: str = spec.dst_slot.to_owned()
+    let next_lbl: str = spec.next_lbl.to_owned()
+    out.push("  %arg_p_${tag} = getelementptr inbounds ptr, ptr %argv, i64 ${argv_idx_ir}\n  %arg_s_${tag} = load ptr, ptr %arg_p_${tag}, align ${pal}\n")
+    out.push("  %ch0_${tag} = load i8, ptr %arg_s_${tag}, align 1\n  %d0_${tag} = sub i8 %ch0_${tag}, 48\n  %is_d0_${tag} = icmp ule i8 %d0_${tag}, 9\n")
+    out.push("  br i1 %is_d0_${tag}, label %pinit_${tag}, label %arg_parse_err\npinit_${tag}:\n  br label %ploop_${tag}\n")
+    out.push("ploop_${tag}:\n  %pi_${tag} = phi i64 [ 0, %pinit_${tag} ], [ %pi_n_${tag}, %pstep_${tag} ]\n  %pv_${tag} = phi i64 [ 0, %pinit_${tag} ], [ %next_${tag}, %pstep_${tag} ]\n")
+    out.push("  %cp_${tag} = getelementptr inbounds i8, ptr %arg_s_${tag}, i64 %pi_${tag}\n  %cb_${tag} = load i8, ptr %cp_${tag}, align 1\n  %pdone_${tag} = icmp eq i8 %cb_${tag}, 0\n")
+    out.push("  br i1 %pdone_${tag}, label %pok_${tag}, label %pchk_${tag}\npchk_${tag}:\n  %dig_${tag} = sub i8 %cb_${tag}, 48\n  %is_dig_${tag} = icmp ule i8 %dig_${tag}, 9\n")
+    out.push("  br i1 %is_dig_${tag}, label %pmul_${tag}, label %arg_parse_err\npmul_${tag}:\n  %mul_ok_${tag} = icmp ule i64 %pv_${tag}, 1844674407370955161\n")
+    out.push("  br i1 %mul_ok_${tag}, label %padd_${tag}, label %arg_parse_err\npadd_${tag}:\n  %mul_${tag} = mul i64 %pv_${tag}, 10\n  %dig64_${tag} = zext i8 %dig_${tag} to i64\n")
+    out.push("  %next_${tag} = add i64 %mul_${tag}, %dig64_${tag}\n  %add_ok_${tag} = icmp uge i64 %next_${tag}, %mul_${tag}\n  br i1 %add_ok_${tag}, label %pstep_${tag}, label %arg_parse_err\n")
+    out.push("pstep_${tag}:\n  %pi_n_${tag} = add i64 %pi_${tag}, 1\n  br label %ploop_${tag}\n")
+    out.push("pok_${tag}:\n  store i64 %pv_${tag}, ptr ${dst_slot}, align 8\n  br label %${next_lbl}\n")
+}
+
+priv fn push_entry_u64_parse_body(mut out: str, tag: str, argv_idx: u64, dst_slot: str, next_lbl: str, pal: u64) {
+    let argv_idx_ir: str = "${argv_idx}"
+    push_entry_u64_parse_at(mut out, EntryU64ParseSpec { tag, argv_idx_ir, dst_slot, next_lbl }, pal)
+}
+
+priv struct EntryArenaResetSpec { pfx: view str, wm_reg: view str, latch_lbl: view str }
+
+/// Restore the thread-local arena watermark to `wm_reg` and trim/reset via `arena_sym` between
+/// consecutive `-r` seed-range, `-b` multi-dispatch or `-p` property iterations, then jump to
+/// `latch_lbl`.
+priv fn push_entry_arena_reset(mut out: str, spec: EntryArenaResetSpec, arena: EntryArena, arena_sym: Option<UnitSym>, pal: u64) {
+    let pfx: str = spec.pfx.to_owned()
+    let wm_reg: str = spec.wm_reg.to_owned()
+    let latch_lbl: str = spec.latch_lbl.to_owned()
+    if arena is EntryArena.Used {
+        out.push("  %${pfx}a_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %${pfx}a = load ptr, ptr %${pfx}a_p, align $pal\n  %${pfx}a_ok = icmp ne ptr %${pfx}a, null\n  br i1 %${pfx}a_ok, label %${pfx}_arena_reset, label %${latch_lbl}\n${pfx}_arena_reset:\n  call void @__blood_arena_restore(i64 ${wm_reg})\n")
+        if arena_sym is Option.Some(a) {
+            out.push("  call fastcc i8 ${a.raw}()\n")
+        }
+    }
+    out.push("  br label %${latch_lbl}\n")
+}
+
+/// One case word: argv[idx + 1] when the run supplied it, zero otherwise, so an index alone
+/// runs a test whose case it does not fill. The report ABI pads omitted words with zero.
+priv fn push_entry_u64_parse(mut out: str, idx: u64, pal: u64) {
+    let next_lbl: str = ir_id("args_parse_", idx + 1)
+    let tag: str = ir_id("", idx)
+    out.push("args_parse_${tag}:\n  %have_${tag} = icmp sgt i32 %argc, ${idx + 1}\n  br i1 %have_${tag}, label %arg_given_${tag}, label %arg_missing_${tag}\narg_missing_${tag}:\n  store i64 0, ptr %cli_slot_${tag}, align 8\n  br label %${next_lbl}\narg_given_${tag}:\n")
+    push_entry_u64_parse_body(mut out, tag, idx + 1, "%cli_slot_${tag}", next_lbl, pal)
+}
+
+/// Expects the caller's `entry:` block to hold `%ab_slot = alloca ptr, align $pal` on targets that
+/// allocate via `posix_memalign` (neither Windows nor Linux/Android) so `TestBatch` `args_parse_*`
+/// blocks never emit a non-entry `alloca`.
+priv fn push_entry_arena_setup(mut out: str, mut traps: TrapSiteTable, oom_blame: str, target: LlvmTarget) {
+    let site = intern_site(mut traps, oom_blame, Option.Some(0), target)
+    if target_is_windows(target) {
+        out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %cap_v = load i64, ptr @__blood_arena_cap, align 8\n  %has_cap = icmp uge i64 %cap_v, ${std.rt.ARENA_TAIL_BYTES}\n  br i1 %has_cap, label %arena_alloc, label %arena_done\narena_alloc:\n  %ab_new = call ptr @_aligned_malloc(i64 %cap_v, i64 64)\n  %ma_ok = icmp ne ptr %ab_new, null\n  br i1 %ma_ok, label %arena_ok, label %arena_fail\narena_fail:\n  call void @__blood_trap_arena_out_of_memory(ptr $site) #1\n  unreachable\narena_ok:\n  %ab_t16 = sub i64 %cap_v, 16\n  %ab_tail = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t16\n  store i64 0, ptr %ab_tail, align 8\n  %ab_t8 = sub i64 %cap_v, 8\n  %ab_tail8 = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t8\n  store i64 0, ptr %ab_tail8, align 8\n  store ptr %ab_new, ptr %ab_base_p, align 8\n  store i64 0, ptr %ab_wm_p, align 8\n  br label %arena_done\narena_done:\n")
+    } else if target_uses_mmap_arena(target) {
+        let max_cap: u64 = std.u64.MAX - ARENA_MMAP_HDR_BYTES
+        // Anonymous `mmap` pages arrive zero-filled, so skip touching the trailing chain tail.
+        out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %cap_v = load i64, ptr @__blood_arena_cap, align 8\n  %has_cap = icmp uge i64 %cap_v, ${std.rt.ARENA_TAIL_BYTES}\n  br i1 %has_cap, label %arena_alloc, label %arena_done\narena_alloc:\n  %ab_ovf = icmp ugt i64 %cap_v, ${max_cap}\n  br i1 %ab_ovf, label %arena_fail, label %arena_map\narena_map:\n  %ab_tot = add nuw i64 %cap_v, ${ARENA_MMAP_HDR_BYTES}\n  %ab_raw_i = call i64 @mmap(i64 0, i64 %ab_tot, i32 ${ARENA_MMAP_PROT_RW}, i32 ${ARENA_MMAP_FLAGS_LINUX}, i32 -1, i64 0)\n  %ma_bad_hi = icmp eq i64 %ab_raw_i, -1\n  %ma_bad_lo = icmp eq i64 %ab_raw_i, 0\n  %ma_bad = or i1 %ma_bad_hi, %ma_bad_lo\n  br i1 %ma_bad, label %arena_fail, label %arena_ok\narena_fail:\n  call void @__blood_trap_arena_out_of_memory(ptr $site) #1\n  unreachable\narena_ok:\n  %ab_raw = inttoptr i64 %ab_raw_i to ptr\n  store i64 %ab_tot, ptr %ab_raw, align 8\n  %ab_new = getelementptr inbounds i8, ptr %ab_raw, i64 ${ARENA_MMAP_HDR_BYTES}\n  store ptr %ab_new, ptr %ab_base_p, align 8\n  store i64 0, ptr %ab_wm_p, align 8\n  br label %arena_done\narena_done:\n")
+    } else {
+        let pal = ptr_bytes(target_ptr_width(target))
+        let pm_call: str = if pal == 4 {
+            "  %cap_hi = icmp ugt i64 %cap_v, 2147483647\n  br i1 %cap_hi, label %arena_fail, label %arena_pm\narena_pm:\n  %cap_sz = trunc i64 %cap_v to i32\n  %ma_rc = call i32 @posix_memalign(ptr nonnull %ab_slot, i32 64, i32 %cap_sz)\n"
+        } else {
+            "  %ma_rc = call i32 @posix_memalign(ptr nonnull %ab_slot, i64 64, i64 %cap_v)\n"
+        }
+        out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %cap_v = load i64, ptr @__blood_arena_cap, align 8\n  %has_cap = icmp uge i64 %cap_v, ${std.rt.ARENA_TAIL_BYTES}\n  br i1 %has_cap, label %arena_alloc, label %arena_done\narena_alloc:\n${pm_call}  %ma_ok = icmp eq i32 %ma_rc, 0\n  br i1 %ma_ok, label %arena_ok, label %arena_fail\narena_fail:\n  call void @__blood_trap_arena_out_of_memory(ptr $site) #1\n  unreachable\narena_ok:\n  %ab_new = load ptr, ptr %ab_slot, align $pal\n  %ab_t16 = sub i64 %cap_v, 16\n  %ab_tail = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t16\n  store i64 0, ptr %ab_tail, align 8\n  %ab_t8 = sub i64 %cap_v, 8\n  %ab_tail8 = getelementptr inbounds i8, ptr %ab_new, i64 %ab_t8\n  store i64 0, ptr %ab_tail8, align 8\n  store ptr %ab_new, ptr %ab_base_p, align $pal\n  store i64 0, ptr %ab_wm_p, align 8\n  br label %arena_done\narena_done:\n")
+    }
+}
+
+/// An unadopted arena starts at the empty sentinel: a null base and zero watermark.
+/// The existing `base == 0` slow path adopts on first use without adding a fast-path branch.
+priv fn push_entry_arena_lazy(mut out: str, pal: u64) {
+    out.push("  %ab_base_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_wm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store ptr null, ptr %ab_base_p, align $pal\n  store i64 0, ptr %ab_wm_p, align 8\n")
+}
+
+priv fn push_entry_main_tail(mut out: str, ec: str, arena: EntryArena, arena_sym: Option<UnitSym>, buf_flush: Option<UnitSym>, test_done: EntryTestDone, target: LlvmTarget) {
+    out.push("  %fl = call i32 @fflush(ptr null)\n")
+    if arena is EntryArena.Used {
+        let pal = ptr_bytes(target_ptr_width(target))
+        let free_ir: str = arena_block_free_ir("%ab_exit", target)
+        out.push("  %ab_exit_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %ab_exit = load ptr, ptr %ab_exit_p, align $pal\n  %ab_owned = icmp ne ptr %ab_exit, null\n  br i1 %ab_owned, label %arena_owned, label %arena_exit_done\narena_owned:\n")
+        out.push("  call void @__blood_arena_restore(i64 0)\n")
+        if arena_sym is Option.Some(a) { out.push("  call fastcc i8 ${a.raw}()\n") }
+        out.push("  store ptr null, ptr %ab_exit_p, align $pal\n${free_ir}  br label %arena_exit_done\narena_exit_done:\n")
+    }
+    if buf_flush is Option.Some(bf) {
+        out.push("  call fastcc i8 ${bf.raw}()\n")
+    }
+    if test_done is .Emit {
+        let pal = ptr_bytes(target_ptr_width(target))
+        let mlen = TEST_DONE_MAGIC.len()
+        // Keep `@.test_done_path` stored and unfreed for the process lifetime (main is about to
+        // return): clearing the hook cannot revoke a pointer an already-running thread loaded, so
+        // freeing it here could race `open`/`CreateFileW`, while keeping it in the static global
+        // also keeps it reachable for leak sanitizers.
+        out.push("  store atomic ptr null, ptr $TEST_SKIP_HOOK_SYM release, align $pal\n  %td_p = load atomic ptr, ptr @.test_done_path acquire, align $pal\n  %td_has = icmp ne ptr %td_p, null\n  br i1 %td_has, label %td_chk, label %td_ret\ntd_chk:\n  %td_rc0 = icmp eq i32 $ec, 0\n  br i1 %td_rc0, label %td_emit, label %td_ret\ntd_emit:\n  %td_wrc = call i32 @.test_done_write(ptr nonnull @.test_done_magic, i64 $mlen, ptr null, i64 0)\n  br label %td_ret\ntd_ret:\n")
+    }
+    out.push("  ret i32 $ec\n}\n")
+}
+
+priv fn entry_emit_program_call(mut out: str, entry_sym: UnitSym, ret: EntryProgramRet, caller_site: EntryCallerSite, res: str) -> str fails { BodyGap } {
+    let call_parts: Vec<str> = Vec.new()
+    if ret is EntryProgramRet.Fallible { support } && support.result is EntryTestResult.FallibleSret { enum_ty, align, .. } {
+        call_parts.push(render_sret_arg(enum_ty, align, SretAccess.Blood, res))
+    }
+    if caller_site is EntryCallerSite.On {
+        call_parts.push("ptr nonnull @.blame_host")
+        call_parts.push("i32 -1")
+    }
+    let args = c_join(call_parts)
+    match ret {
+        EntryProgramRet.Unit => {
+            out.push("  %main_ret = call fastcc i8 ${entry_sym.raw}($args)\n  store i8 %main_ret, ptr $res, align 1\n")
+            "0"
+        }
+        EntryProgramRet.ExitCode => {
+            out.push("  %main_ret = call fastcc i8 ${entry_sym.raw}($args)\n  store i8 %main_ret, ptr $res, align 1\n")
+            out.push("  %prog_u8 = load i8, ptr $res, align 1\n  %prog_ec = zext i8 %prog_u8 to i32\n")
+            "%prog_ec"
+        }
+        EntryProgramRet.Fallible { support } => {
+            let has_pay: bool = match support.result {
+                EntryTestResult.Unit => {
+                    out.push("  %main_ret = call fastcc i8 ${entry_sym.raw}($args)\n  store i8 %main_ret, ptr $res, align 1\n")
+                    false
+                }
+                EntryTestResult.FallibleScalar { tag } => {
+                    let lty = llvm_scalar(tag)
+                    let al = scalar_layout(tag).align
+                    out.push("  %main_ret = call fastcc $lty ${entry_sym.raw}($args)\n  store $lty %main_ret, ptr $res, align $al\n")
+                    out.push("  %fs_tag = load $lty, ptr $res, align $al\n  %fs_ok = icmp eq $lty %fs_tag, 0\n  br i1 %fs_ok, label %fs_success, label %fs_failed\nfs_failed:\n  call void ${support.fail_exit_sym.raw}(ptr $res) #1\n  unreachable\nfs_success:\n")
+                    false
+                }
+                EntryTestResult.FallibleCoerced { tag, enum_ty, ok_offset } => {
+                    let lty = llvm_scalar(tag)
+                    let al = scalar_layout(tag).align
+                    out.push("  %main_ret = call fastcc ${WORD_PAIR_TY} ${entry_sym.raw}($args)\n  store ${WORD_PAIR_TY} %main_ret, ptr $res, align 8\n")
+                    out.push("  %fs_tagp = getelementptr inbounds $enum_ty, ptr $res, i64 0, i32 0\n  %fs_tag = load $lty, ptr %fs_tagp, align $al\n  %fs_pay = getelementptr inbounds i8, ptr $res, i64 $ok_offset\n  %fs_ok = icmp eq $lty %fs_tag, 0\n  br i1 %fs_ok, label %fs_success, label %fs_failed\nfs_failed:\n  call void ${support.fail_exit_sym.raw}(ptr $res) #1\n  unreachable\nfs_success:\n")
+                    true
+                }
+                EntryTestResult.FallibleSret { tag, enum_ty, size: _, align: _, ok_offset } => {
+                    let lty = llvm_scalar(tag)
+                    let al = scalar_layout(tag).align
+                    out.push("  call fastcc void ${entry_sym.raw}($args)\n")
+                    out.push("  %fs_tagp = getelementptr inbounds $enum_ty, ptr $res, i64 0, i32 0\n  %fs_tag = load $lty, ptr %fs_tagp, align $al\n  %fs_pay = getelementptr inbounds i8, ptr $res, i64 $ok_offset\n  %fs_ok = icmp eq $lty %fs_tag, 0\n  br i1 %fs_ok, label %fs_success, label %fs_failed\nfs_failed:\n  call void ${support.fail_exit_sym.raw}(ptr $res) #1\n  unreachable\nfs_success:\n")
+                    true
+                }
+                EntryTestResult.FallibleNiche { tag, words } => {
+                    out.push("  %main_ret = call fastcc $words ${entry_sym.raw}($args)\n  store $words %main_ret, ptr $res, align 8\n")
+                    push_niche_tag_text(mut out, tag, res, "fs", "%fs_tag")
+                    out.push("  %fs_ok = icmp eq ${llvm_scalar(tag.logical)} %fs_tag, 0\n  br i1 %fs_ok, label %fs_success, label %fs_failed\nfs_failed:\n  call void ${support.fail_exit_sym.raw}(ptr $res) #1\n  unreachable\nfs_success:\n")
+                    true
+                }
+            }
+            match support.ok_return {
+                EntryReturn.Unit => "0"
+                EntryReturn.ExitCode => {
+                    if support.result is EntryTestResult.FallibleNiche {
+                        out.push("  %prog_u8 = load i8, ptr $res, align 1\n  %prog_ec = zext i8 %prog_u8 to i32\n")
+                        return "%prog_ec"
+                    }
+                    if !has_pay { fail BodyGap { reason: "fallible ExitCode entry missing payload" } }
+                    let vty = support.ok_field_ty.clone() ?? fail BodyGap { reason: "fallible ExitCode entry missing Ok variant type" }
+                    out.push("  %fs_f0 = getelementptr inbounds $vty, ptr %fs_pay, i64 0, i32 0\n  %prog_u8 = load i8, ptr %fs_f0, align 1\n  %prog_ec = zext i8 %prog_u8 to i32\n")
+                    "%prog_ec"
+                }
+            }
+        }
+    }
+}
+
+/// `-p <dispatch> <seed> <target_accepted> <max_attempts> <mode> <zero_probe> <nonce> <slot_path>`
+/// and the replay form `-p ... <slot_path> <token>` (mode 3, argc 11): parse, validate the
+/// argument contract, and jump to `args_parse_nparams`.
+priv fn push_entry_prop_parse(mut out: str, nparams: u64, pal: u64) {
+    out.push("  %is_prop_argc = icmp eq i32 %argc, 10\n  %is_prop_argc11 = icmp eq i32 %argc, 11\n  %is_prop_argcok = or i1 %is_prop_argc, %is_prop_argc11\n  br i1 %is_prop_argcok, label %prop_chk_flag, label %prop_not\nprop_chk_flag:\n  %pflag_p = getelementptr inbounds ptr, ptr %argv, i64 1\n  %pflag = load ptr, ptr %pflag_p, align $pal\n  %pf0 = load i8, ptr %pflag, align 1\n  %pf0_ok = icmp eq i8 %pf0, 45\n  br i1 %pf0_ok, label %prop_chk1, label %prop_not\nprop_chk1:\n  %pf1_p = getelementptr inbounds i8, ptr %pflag, i64 1\n  %pf1 = load i8, ptr %pf1_p, align 1\n  %pf1_ok = icmp eq i8 %pf1, 112\n  br i1 %pf1_ok, label %prop_chk2, label %prop_not\nprop_chk2:\n  %pf2_p = getelementptr inbounds i8, ptr %pflag, i64 2\n  %pf2 = load i8, ptr %pf2_p, align 1\n  %pf2_ok = icmp eq i8 %pf2, 0\n  br i1 %pf2_ok, label %prop_parse_d, label %prop_not\nprop_parse_d:\n")
+    push_entry_u64_parse_body(mut out, "pd", 2, "%cli_slot_0", "prop_parse_s", pal)
+    out.push("prop_parse_s:\n")
+    push_entry_u64_parse_body(mut out, "ps", 3, "%p_seed", "prop_parse_t", pal)
+    out.push("prop_parse_t:\n")
+    push_entry_u64_parse_body(mut out, "pt", 4, "%p_target", "prop_parse_mx", pal)
+    out.push("prop_parse_mx:\n")
+    push_entry_u64_parse_body(mut out, "pmx", 5, "%p_max", "prop_parse_md", pal)
+    out.push("prop_parse_md:\n")
+    push_entry_u64_parse_body(mut out, "pmd", 6, "%p_mode", "prop_parse_zp", pal)
+    out.push("prop_parse_zp:\n")
+    push_entry_u64_parse_body(mut out, "pzp", 7, "%p_zp", "prop_parse_nc", pal)
+    out.push("prop_parse_nc:\n")
+    push_entry_u64_parse_body(mut out, "pnc", 8, "%p_nonce", "prop_chk", pal)
+    out.push("prop_chk:\n  %pmode_v = load i64, ptr %p_mode, align 8\n  %pmode_ok = icmp ule i64 %pmode_v, ${std.rt.PROP_TAPE_MODE_REPLAY}\n  br i1 %pmode_ok, label %prop_mode_ok, label %arg_parse_err\nprop_mode_ok:\n  %pmode_is3 = icmp eq i64 %pmode_v, ${std.rt.PROP_TAPE_MODE_REPLAY}\n  br i1 %pmode_is3, label %prop_replay_chk, label %prop_live_chk\nprop_replay_chk:\n  %pzp_r = load i64, ptr %p_zp, align 8\n  %pr_zp0 = icmp eq i64 %pzp_r, 0\n  %pr_argc11 = icmp eq i32 %argc, 11\n  %pr_ok = and i1 %pr_zp0, %pr_argc11\n  br i1 %pr_ok, label %prop_set, label %arg_parse_err\nprop_live_chk:\n  %pzp_l = load i64, ptr %p_zp, align 8\n  %pl_zpok = icmp ule i64 %pzp_l, 1\n  %pl_argc10 = icmp eq i32 %argc, 10\n  %pl_ok = and i1 %pl_zpok, %pl_argc10\n  br i1 %pl_ok, label %prop_set, label %arg_parse_err\nprop_set:\n")
+    for i in 1..nparams { out.push("  store i64 0, ptr %cli_slot_$i, align 8\n") }
+    out.push("  store i1 true, ptr %is_prop, align 1\n  br label %args_parse_$nparams\n")
+}
+
+/// The property-test loop blocks emitted after the `-b` loop: open the progress slot, run up to
+/// `max_attempts` trials (stopping at `target_accepted`), write `Done`, and close the slot. A dispatch
+/// call passes `nparams` case words (`1 + entry_batch_words(tests)`): `%pd`, `%p_cseed`, zero-padded
+/// extra word slots (`i64 0`, empty when the batch has no extra word widths, i.e. `entry_batch_words(tests) == 1` (`nparams == 2`)),
+/// then the tape pointer, matching `-r` for mixed batches.
+priv fn push_entry_prop_loop(mut out: str, dispatch_sym: UnitSym, prt: EntryPropRt, res: str, arena: EntryArena, arena_sym: Option<UnitSym>, nparams: u64, pal: u64) {
+    out.push("prop_init:\n  store i8 0, ptr $res, align 1\n  %pslot_p = getelementptr inbounds ptr, ptr %argv, i64 9\n  %pslot_s = load ptr, ptr %pslot_p, align $pal\n  %pslot_u = ptrtoint ptr %pslot_s to i64\n  %pslot_h = call fastcc i64 ${prt.slot_open.raw}(i64 %pslot_u)\n  %pslot_ok = icmp ne i64 %pslot_h, 0\n  br i1 %pslot_ok, label %prop_mode_load, label %prop_io_err\nprop_mode_load:\n  %pmode = load i64, ptr %p_mode, align 8\n  %pmode_replay = icmp eq i64 %pmode, ${std.rt.PROP_TAPE_MODE_REPLAY}\n  br i1 %pmode_replay, label %prop_tok_load, label %prop_tok_done\nprop_tok_load:\n  %ptok_p = getelementptr inbounds ptr, ptr %argv, i64 10\n  %ptok_s = load ptr, ptr %ptok_p, align $pal\n  %ptok_t = ptrtoint ptr %ptok_s to i64\n  br label %prop_tok_done\nprop_tok_done:\n  %ptok_u = phi i64 [ %ptok_t, %prop_tok_load ], [ 0, %prop_mode_load ]\n  %pd = load i64, ptr %cli_slot_0, align 8\n  %pseed = load i64, ptr %p_seed, align 8\n  %ptgt = load i64, ptr %p_target, align 8\n  %pmax = load i64, ptr %p_max, align 8\n  %pzp = load i64, ptr %p_zp, align 8\n  %pnonce = load i64, ptr %p_nonce, align 8\n")
+    if arena is EntryArena.Used {
+        out.push("  %pwm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %p_wm0 = load i64, ptr %pwm_p, align 8\n")
+    }
+    out.push("  br label %prop_hdr\nprop_hdr:\n  %pi = phi i64 [ 0, %prop_tok_done ], [ %pi_next, %prop_latch ]\n  %pacc = phi i64 [ 0, %prop_tok_done ], [ %pacc_next, %prop_latch ]\n  %prej = phi i64 [ 0, %prop_tok_done ], [ %prej_next, %prop_latch ]\n  %p_iok = icmp ult i64 %pi, %pmax\n  %p_aok = icmp ult i64 %pacc, %ptgt\n  %p_cont = and i1 %p_iok, %p_aok\n  br i1 %p_cont, label %prop_body, label %prop_finish\nprop_body:\n  %p_zp_on = icmp ne i64 %pzp, 0\n  %p_i0 = icmp eq i64 %pi, 0\n  %p_is_zp = and i1 %p_zp_on, %p_i0\n  %p_im1 = sub i64 %pi, 1\n  %p_off = select i1 %p_zp_on, i64 %p_im1, i64 %pi\n  %p_sadd = add i64 %pseed, %p_off\n  %p_cseed = select i1 %p_is_zp, i64 0, i64 %p_sadd\n  %p_m8 = trunc i64 %pmode to i8\n  %p_cmode = select i1 %p_is_zp, i8 ${std.rt.PROP_TAPE_MODE_ZEROS}, i8 %p_m8\n  %p_cflags = select i1 %p_is_zp, i8 ${std.rt.PROP_SLOT_FLAG_ZERO_PROBE}, i8 0\n  %ptape = call fastcc i64 ${prt.tape_open.raw}(i64 %p_cseed, i8 %p_cmode, i64 %ptok_u)\n  %ptape_ok = icmp ne i64 %ptape, 0\n  br i1 %ptape_ok, label %prop_mark, label %prop_close_err\nprop_mark:\n  %pw1 = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.rt.PROP_SLOT_KIND_ACTIVE}, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pw1_ok = icmp eq i8 %pw1, 0\n  br i1 %pw1_ok, label %prop_call, label %prop_free_err\nprop_free_err:\n  %pf_ign = call fastcc i8 ${prt.tape_close.raw}(i64 %ptape)\n  br label %prop_close_err\nprop_call:\n")
+    let dparts: Vec<str> = ["i64 %pd", "i64 %p_cseed"]
+    for _i in 2..nparams { dparts.push("i64 0") }
+    dparts.push("i64 %ptape")
+    out.push("  %pret = call fastcc i8 ${dispatch_sym.raw}(${c_join(dparts)})\n  %ptflags = call fastcc i8 ${prt.tape_close.raw}(i64 %ptape)\n  %pdrift_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_DRIFTED}\n  %pdrift_live = icmp ne i8 %pdrift_b, 0\n  %pexact_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_EXACT}\n  %pnot_exact = icmp eq i8 %pexact_b, 0\n  %pdrift_nz = select i1 %pmode_replay, i1 %pnot_exact, i1 %pdrift_live\n  br i1 %pdrift_nz, label %prop_drift, label %prop_chk_ret\nprop_chk_ret:\n  %pret_nz = icmp ne i8 %pret, 0\n  br i1 %pret_nz, label %prop_test_fail, label %prop_post\nprop_post:\n  %prej_b = and i8 %ptflags, ${std.rt.PROP_TAPE_CLOSE_REJECTED}\n  %prej_b_nz = icmp ne i8 %prej_b, 0\n  %pacc_inc = add i64 %pacc, 1\n  %prej_inc = add i64 %prej, 1\n  %pacc_next = select i1 %prej_b_nz, i64 %pacc, i64 %pacc_inc\n  %prej_next = select i1 %prej_b_nz, i64 %prej_inc, i64 %prej\n")
+    push_entry_arena_reset(mut out, EntryArenaResetSpec { pfx: "pr", wm_reg: "%p_wm0", latch_lbl: "prop_latch" }, arena, arena_sym, pal)
+    out.push("prop_latch:\n  %pi_next = add i64 %pi, 1\n  br label %prop_hdr\nprop_finish:\n  %pw2 = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.rt.PROP_SLOT_KIND_DONE}, i8 0, i64 %pnonce, i64 %pi, i64 %pseed, i64 %pacc, i64 %prej)\n  %pw2_ok = icmp eq i8 %pw2, 0\n  br i1 %pw2_ok, label %prop_ok, label %prop_finish_err\nprop_ok:\n  store i8 0, ptr $res, align 1\n  br label %prop_close_done\nprop_finish_err:\n  %pw3 = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.rt.PROP_SLOT_KIND_ERROR}, i8 0, i64 %pnonce, i64 %pi, i64 %pseed, i64 %pacc, i64 %prej)\n  %pw3_ok = icmp eq i8 %pw3, 0\n  %pw3_rc = select i1 %pw3_ok, i8 2, i8 ${std.rt.PROP_SLOT_ERROR_EXIT}\n  store i8 %pw3_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_test_fail:\n  store i8 %pret, ptr $res, align 1\n  br label %prop_close_done\nprop_drift:\n  %pdw = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.rt.PROP_SLOT_KIND_DRIFT}, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pdw_ok = icmp eq i8 %pdw, 0\n  %pdw_rc = select i1 %pdw_ok, i8 2, i8 ${std.rt.PROP_SLOT_ERROR_EXIT}\n  store i8 %pdw_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_close_err:\n  %pcew = call fastcc i8 ${prt.slot_write.raw}(i64 %pslot_h, i8 ${std.rt.PROP_SLOT_KIND_ERROR}, i8 %p_cflags, i64 %pnonce, i64 %pi, i64 %p_cseed, i64 %pacc, i64 %prej)\n  %pcew_ok = icmp eq i8 %pcew, 0\n  %pcew_rc = select i1 %pcew_ok, i8 2, i8 ${std.rt.PROP_SLOT_ERROR_EXIT}\n  store i8 %pcew_rc, ptr $res, align 1\n  br label %prop_close_done\nprop_close_done:\n  %pc_r = call fastcc i8 ${prt.slot_close.raw}(i64 %pslot_h)\n  br label %tb_done\nprop_io_err:\n  store i8 2, ptr $res, align 1\n  br label %tb_done\n")
+}
+
+/// The program or test-batch `main`. MSVC's startup hands `main` the environment block and
+/// there is no `environ` symbol to inherit, so on Windows the entry stores `%envp` in
+/// `@__blood_environ` itself: that store is the only thing `std.rt.env_at` reads.
+priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option<UnitSym>, mut traps: TrapSiteTable) -> str fails { BodyGap } {
+    let win = target_is_windows(target)
+    let out: str = "define i32 @main(i32 %argc, ptr %argv, ptr %envp) #0 {\nentry:\n"
+    let frame_bytes: u64 = 0u64
+    let frame_align: u64 = 16u64
+    if win {
+        fn_frame_charge(mut frame_bytes, mut frame_align, 4u64, 4u64, "program entry")?
+        out.push("  %win_sg = alloca i32, align 4\n")
+        if spec.kind is EntryIrKind.TestBatch { .. } {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 512u64, 16u64, "program entry")?
+            out.push("  %ebuf = alloca [512 x i8], align 16\n")
+        }
+        out.push("  %win_em = call i32 @SetErrorMode(i32 3)\n  store i32 32768, ptr %win_sg, align 4\n  %win_sgr = call i32 @SetThreadStackGuarantee(ptr nonnull %win_sg)\n  %win_m0 = call i32 @_setmode(i32 0, i32 32768)\n  %win_m1 = call i32 @_setmode(i32 1, i32 32768)\n  %win_m2 = call i32 @_setmode(i32 2, i32 32768)\n")
+    }
+    let pal = ptr_bytes(target_ptr_width(target))
+    if !win && !target_uses_mmap_arena(target) && spec.arena is EntryArena.Used && spec.arena_pre_adopt {
+        fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "program entry")?
+        out.push("  %ab_slot = alloca ptr, align $pal\n")
+    }
+    if spec.process is EntryProcess.Used {
+        out.push("  store i32 %argc, ptr @__blood_argc, align 4\n  store ptr %argv, ptr @__blood_argv, align $pal\n")
+        if win { out.push("  store ptr %envp, ptr @__blood_environ, align $pal\n") }
+    }
+    let nparams: u64 = match spec.kind {
+        EntryIrKind.Program { .. } => 0
+        EntryIrKind.TestBatch { tests, .. } => 1u64 + entry_batch_words(tests)?
+    }
+    let has_range = spec.kind is EntryIrKind.TestBatch { .. } && nparams >= 2
+    let has_batch = spec.kind is EntryIrKind.TestBatch { .. }
+    let test_done: EntryTestDone = if has_batch && !target_is_wasm(target) { .Emit } else { .Off }
+    let has_prop: bool = spec.prop_rt is Option.Some
+    if has_batch {
+        fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "program entry")?
+        out.push("  %is_batch = alloca i1, align 1\n  store i1 false, ptr %is_batch, align 1\n")
+        if has_range {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "program entry")?
+            fn_frame_charge(mut frame_bytes, mut frame_align, 8u64, 8u64, "program entry")?
+            fn_frame_charge(mut frame_bytes, mut frame_align, 8u64, 8u64, "program entry")?
+            out.push("  %is_range = alloca i1, align 1\n  %rng_start = alloca i64, align 8\n  %rng_count = alloca i64, align 8\n  store i1 false, ptr %is_range, align 1\n")
+        }
+        for i in 0..nparams {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 8u64, 8u64, "program entry")?
+            out.push("  %cli_slot_$i = alloca i64, align 8\n")
+        }
+    }
+    if has_prop {
+        fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "program entry")?
+        out.push("  %is_prop = alloca i1, align 1\n  store i1 false, ptr %is_prop, align 1\n")
+        for _i in 0..6 {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 8u64, 8u64, "program entry")?
+        }
+        out.push("  %p_seed = alloca i64, align 8\n  %p_target = alloca i64, align 8\n  %p_max = alloca i64, align 8\n  %p_mode = alloca i64, align 8\n  %p_zp = alloca i64, align 8\n  %p_nonce = alloca i64, align 8\n")
+    }
+    let res: str = match spec.kind {
+        EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => match support.result {
+            EntryTestResult.FallibleScalar { tag } => {
+                let sl = scalar_layout(tag)
+                fn_frame_charge(mut frame_bytes, mut frame_align, sl.size, sl.align, "program entry")?
+                out.push("  %main_res_slot = alloca ${llvm_scalar(tag)}, align ${sl.align}\n")
+                "%main_res_slot"
+            }
+            EntryTestResult.FallibleCoerced { .. } => {
+                fn_frame_charge(mut frame_bytes, mut frame_align, 16u64, 8u64, "program entry")?
+                out.push("  %main_res_slot = alloca ${WORD_PAIR_TY}, align 8\n")
+                "%main_res_slot"
+            }
+            EntryTestResult.FallibleSret { tag: _, enum_ty, size, align, .. } => {
+                fn_frame_charge(mut frame_bytes, mut frame_align, size, align, "program entry")?
+                out.push("  %main_sret = alloca $enum_ty, align $align\n")
+                "%main_sret"
+            }
+            EntryTestResult.FallibleNiche { tag: _, words } => {
+                fn_frame_charge(mut frame_bytes, mut frame_align, REG_AGGREGATE_BYTES, 8u64, "program entry")?
+                out.push("  %main_res_slot = alloca $words, align 8\n")
+                "%main_res_slot"
+            }
+            EntryTestResult.Unit => {
+                fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "program entry")?
+                out.push("  %main_res_slot = alloca i8, align 1\n")
+                "%main_res_slot"
+            }
+        }
+        _ => {
+            fn_frame_charge(mut frame_bytes, mut frame_align, 1u64, 1u64, "program entry")?
+            out.push("  %main_res_slot = alloca i8, align 1\n")
+            "%main_res_slot"
+        }
+    }
+    if spec.kind is EntryIrKind.TestBatch { .. } {
+        if has_prop {
+            push_entry_prop_parse(mut out, nparams, pal)
+            out.push("prop_not:\n")
+        }
+        if has_range {
+            // `-r <dispatch> <start> <count>` runs consecutive seeds `[start, start + count)`
+            // in one process (zero-padded extra words) so large sweeps avoid per-seed spawns.
+            out.push("  %is_argc5 = icmp eq i32 %argc, 5\n  br i1 %is_argc5, label %rng_chk0, label %batch_chk\nrng_chk0:\n  %rflag_p = getelementptr inbounds ptr, ptr %argv, i64 1\n  %rflag = load ptr, ptr %rflag_p, align $pal\n  %rf0 = load i8, ptr %rflag, align 1\n  %rf0_ok = icmp eq i8 %rf0, 45\n  br i1 %rf0_ok, label %rng_chk1, label %batch_chk\nrng_chk1:\n  %rf1_p = getelementptr inbounds i8, ptr %rflag, i64 1\n  %rf1 = load i8, ptr %rf1_p, align 1\n  %rf1_ok = icmp eq i8 %rf1, 114\n  br i1 %rf1_ok, label %rng_chk2, label %batch_chk\nrng_chk2:\n  %rf2_p = getelementptr inbounds i8, ptr %rflag, i64 2\n  %rf2 = load i8, ptr %rf2_p, align 1\n  %rf2_ok = icmp eq i8 %rf2, 0\n  br i1 %rf2_ok, label %rng_parse_d, label %batch_chk\nrng_parse_d:\n")
+            push_entry_u64_parse_body(mut out, "rd", 2, "%cli_slot_0", "rng_parse_s", pal)
+            out.push("rng_parse_s:\n")
+            push_entry_u64_parse_body(mut out, "rs", 3, "%rng_start", "rng_parse_c", pal)
+            out.push("rng_parse_c:\n")
+            push_entry_u64_parse_body(mut out, "rc", 4, "%rng_count", "rng_parse_ok", pal)
+            out.push("rng_parse_ok:\n  %rps = load i64, ptr %rng_start, align 8\n  %rpc = load i64, ptr %rng_count, align 8\n  %rpc_nz = icmp ne i64 %rpc, 0\n  br i1 %rpc_nz, label %rng_ovf_chk, label %rng_parse_done\nrng_ovf_chk:\n  %rpc_m1 = sub i64 %rpc, 1\n  %rp_rem = sub i64 -1, %rps\n  %rp_ok = icmp ule i64 %rpc_m1, %rp_rem\n  br i1 %rp_ok, label %rng_parse_done, label %arg_parse_err\nrng_parse_done:\n")
+            for i in 1..nparams { out.push("  store i64 0, ptr %cli_slot_$i, align 8\n") }
+            out.push("  store i1 true, ptr %is_range, align 1\n  br label %args_parse_$nparams\n")
+        } else {
+            out.push("  br label %batch_chk\n")
+        }
+        // `-b <d0> [<d1> ...]` executes multiple zero-padded dispatch indices sequentially in one
+        // process (with arena reset between cases) and stops on the first non-zero exit code.
+        // Pre-validate every argument before executing so malformed argv exits 2 with zero runs.
+        out.push("batch_chk:\n  %is_argc_b = icmp sge i32 %argc, 3\n  br i1 %is_argc_b, label %bchk0, label %argc_single_chk\nbchk0:\n  %bflag_p = getelementptr inbounds ptr, ptr %argv, i64 1\n  %bflag = load ptr, ptr %bflag_p, align $pal\n  %bf0 = load i8, ptr %bflag, align 1\n  %bf0_ok = icmp eq i8 %bf0, 45\n  br i1 %bf0_ok, label %bchk1, label %argc_single_chk\nbchk1:\n  %bf1_p = getelementptr inbounds i8, ptr %bflag, i64 1\n  %bf1 = load i8, ptr %bf1_p, align 1\n  %bf1_ok = icmp eq i8 %bf1, 98\n  br i1 %bf1_ok, label %bchk2, label %argc_single_chk\nbchk2:\n  %bf2_p = getelementptr inbounds i8, ptr %bflag, i64 2\n  %bf2 = load i8, ptr %bf2_p, align 1\n  %bf2_ok = icmp eq i8 %bf2, 0\n  br i1 %bf2_ok, label %bval_init, label %argc_single_chk\nbval_init:\n  %b_argc64 = sext i32 %argc to i64\n  br label %bval_hdr\nbval_hdr:\n  %bvi = phi i64 [ 2, %bval_init ], [ %bvi_next, %bval_next ]\n  %bvi_more = icmp ult i64 %bvi, %b_argc64\n  br i1 %bvi_more, label %bval_body, label %bval_done\nbval_body:\n")
+        push_entry_u64_parse_at(mut out, EntryU64ParseSpec { tag: "bv", argv_idx_ir: "%bvi", dst_slot: "%cli_slot_0", next_lbl: "bval_next" }, pal)
+        out.push("bval_next:\n  %bvi_next = add i64 %bvi, 1\n  br label %bval_hdr\nbval_done:\n")
+        for i in 0..nparams { out.push("  store i64 0, ptr %cli_slot_$i, align 8\n") }
+        out.push("  store i1 true, ptr %is_batch, align 1\n  br label %args_parse_$nparams\nargc_single_chk:\n")
+        out.push("  %argc_atleast = icmp sge i32 %argc, 2\n  %argc_atmost = icmp sle i32 %argc, ${nparams + 1}\n  %argc_ok = and i1 %argc_atleast, %argc_atmost\n  br i1 %argc_ok, label %args_parse_0, label %arg_cnt_err\narg_cnt_err:\n")
+        if win { push_win_err_fmt_ir(mut out, "ac", "ptr nonnull @.arg_err_fmt, ptr nonnull @.arg_cnt_msg") }
+        else { out.push("  %ce = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.arg_err_fmt, ptr nonnull @.arg_cnt_msg)\n") }
+        out.push("  call void @_exit(i32 2)\n  unreachable\narg_parse_err:\n")
+        if win { push_win_err_fmt_ir(mut out, "ap", "ptr nonnull @.arg_err_fmt, ptr nonnull @.arg_parse_msg") }
+        else { out.push("  %pe = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.arg_err_fmt, ptr nonnull @.arg_parse_msg)\n") }
+        out.push("  call void @_exit(i32 2)\n  unreachable\n")
+        for i in 0..nparams { push_entry_u64_parse(mut out, i, pal) }
+        out.push("args_parse_$nparams:\n")
+        if test_done is .Emit {
+            push_entry_test_done_capture(mut out, pal, target)
+        }
+    }
+    let oom_blame: str = match spec.kind {
+        EntryIrKind.Program { entry_blame, .. } => entry_blame.raw.clone()
+        EntryIrKind.TestBatch { dispatch_blame, .. } => dispatch_blame.raw.clone()
+    }
+    if spec.arena is EntryArena.Used {
+        if spec.arena_pre_adopt { push_entry_arena_setup(mut out, mut traps, oom_blame, target) } else { push_entry_arena_lazy(mut out, pal) }
+    }
+    if spec.const_trap is Option.Some(ct) {
+        let kind = trap_name(ct.kind)
+        let site = intern_site(mut traps, CONST_TRAP_FN, if ct.expr < 0 { Option<u32>.None } else { Option<u32>.Some(ct.expr.to_u32()) }, target)
+        out.push("  call void @__blood_trap_$kind(ptr $site) #1\n  unreachable\nconsts_ok:\n")
+    }
+    let ec: str = match spec.kind {
+        EntryIrKind.Program { entry_sym, entry_blame: _, ret, caller_site } => {
+            entry_emit_program_call(mut out, entry_sym, ret, caller_site, res)?
+        }
+        EntryIrKind.TestBatch { dispatch_sym, .. } => {
+            if has_prop {
+                out.push("  %do_prop = load i1, ptr %is_prop, align 1\n  br i1 %do_prop, label %prop_init, label %prop_skip_mode\nprop_skip_mode:\n")
+            }
+            if has_range {
+                out.push("  %do_rng = load i1, ptr %is_range, align 1\n  br i1 %do_rng, label %rng_init, label %batch_mode_chk\nbatch_mode_chk:\n")
+            }
+            out.push("  %do_batch = load i1, ptr %is_batch, align 1\n  br i1 %do_batch, label %b_init, label %single_call\nsingle_call:\n")
+            let call_parts: Vec<str> = Vec.new()
+            for i in 0..nparams {
+                out.push("  %call_v_$i = load i64, ptr %cli_slot_$i, align 8\n")
+                call_parts.push("i64 %call_v_$i")
+            }
+            if has_prop { call_parts.push("i64 0") }
+            out.push("  %main_ret = call fastcc i8 ${dispatch_sym.raw}(${c_join(call_parts)})\n  store i8 %main_ret, ptr $res, align 1\n  br label %tb_done\n")
+            if has_range {
+                out.push("rng_init:\n  store i8 0, ptr $res, align 1\n  %rd = load i64, ptr %cli_slot_0, align 8\n  %rs = load i64, ptr %rng_start, align 8\n  %rc = load i64, ptr %rng_count, align 8\n")
+                if spec.arena is EntryArena.Used { out.push("  %rwm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %r_wm0 = load i64, ptr %rwm_p, align 8\n") }
+                out.push("  br label %rng_hdr\nrng_hdr:\n  %ri = phi i64 [ 0, %rng_init ], [ %ri_next, %rng_latch ]\n  %r_more = icmp ult i64 %ri, %rc\n  br i1 %r_more, label %rng_body, label %tb_done\nrng_body:\n  %r_seed = add i64 %rs, %ri\n")
+                if test_done is .Emit { out.push("  store atomic i64 %ri, ptr @.test_done_case_idx release, align 8\n") }
+                let rng_parts: Vec<str> = ["i64 %rd", "i64 %r_seed"]
+                for _i in 2..nparams { rng_parts.push("i64 0") }
+                if has_prop { rng_parts.push("i64 0") }
+                out.push("  %r_ret = call fastcc i8 ${dispatch_sym.raw}(${c_join(rng_parts)})\n  store i8 %r_ret, ptr $res, align 1\n  %r_nz = icmp ne i8 %r_ret, 0\n  br i1 %r_nz, label %tb_done, label %rng_post\nrng_post:\n")
+                push_entry_arena_reset(mut out, EntryArenaResetSpec { pfx: "r", wm_reg: "%r_wm0", latch_lbl: "rng_latch" }, spec.arena, spec.arena_sym, pal)
+                out.push("rng_latch:\n  %ri_next = add i64 %ri, 1\n  br label %rng_hdr\n")
+            }
+            out.push("b_init:\n  store i8 0, ptr $res, align 1\n  %b_argc64_r = sext i32 %argc to i64\n")
+            if spec.arena is EntryArena.Used { out.push("  %bwm_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %b_wm0 = load i64, ptr %bwm_p, align 8\n") }
+            out.push("  br label %b_hdr\nb_hdr:\n  %bi = phi i64 [ 2, %b_init ], [ %bi_next, %b_latch ]\n  %b_more = icmp ult i64 %bi, %b_argc64_r\n  br i1 %b_more, label %b_parse, label %tb_done\nb_parse:\n")
+            push_entry_u64_parse_at(mut out, EntryU64ParseSpec { tag: "bd", argv_idx_ir: "%bi", dst_slot: "%cli_slot_0", next_lbl: "b_body" }, pal)
+            out.push("b_body:\n  %bd = load i64, ptr %cli_slot_0, align 8\n")
+            if test_done is .Emit { out.push("  %b_ord = sub i64 %bi, 2\n  store atomic i64 %b_ord, ptr @.test_done_case_idx release, align 8\n") }
+            let batch_parts: Vec<str> = ["i64 %bd"]
+            for _i in 1..nparams { batch_parts.push("i64 0") }
+            if has_prop { batch_parts.push("i64 0") }
+            out.push("  %b_ret = call fastcc i8 ${dispatch_sym.raw}(${c_join(batch_parts)})\n  store i8 %b_ret, ptr $res, align 1\n  %b_nz = icmp ne i8 %b_ret, 0\n  br i1 %b_nz, label %tb_done, label %b_post\nb_post:\n")
+            push_entry_arena_reset(mut out, EntryArenaResetSpec { pfx: "b", wm_reg: "%b_wm0", latch_lbl: "b_latch" }, spec.arena, spec.arena_sym, pal)
+            out.push("b_latch:\n  %bi_next = add i64 %bi, 1\n  br label %b_hdr\n")
+            if spec.prop_rt is Option.Some(prt) {
+                push_entry_prop_loop(mut out, dispatch_sym, prt, res, spec.arena, spec.arena_sym, nparams, pal)
+            }
+            out.push("tb_done:\n  %tb_r = load i8, ptr $res, align 1\n")
+            out.push("  %tb_rc = zext i8 %tb_r to i32\n")
+            "%tb_rc"
+        }
+    }
+    push_entry_main_tail(mut out, ec, spec.arena, spec.arena_sym, buf_flush, test_done, target)
+    if target is LlvmTarget.Wasm32Wasi {
+        out.push("define i32 @__main_argc_argv(i32 %argc, ptr %argv) #0 {\nentry:\n  %r = call i32 @main(i32 %argc, ptr %argv, ptr null)\n  ret i32 %r\n}\n")
+        out.push("define weak void @_start() #0 {\nentry:\n  %ec = call i32 @__main_argc_argv(i32 0, ptr null)\n  %nz = icmp ne i32 %ec, 0\n  br i1 %nz, label %exit, label %ok\nexit:\n  call void @__wasi_proc_exit(i32 %ec)\n  unreachable\nok:\n  ret void\n}\n")
+    }
+    if test_done is .Emit { push_entry_test_done_helpers(mut out, target) }
+    out
+}
+
+priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap } {
+    let has_tape = validate_entry_prop_rt(spec)?
+    if spec.prop_rt is Option.Some(prt) {
+        let syms: Vec<str> = entry_prop_rt_syms(prt)
+        for i in 0..syms.len() {
+            let s = syms[i]
+            for j in 0..spec.rt_decls.len() {
+                if spec.rt_decls[j].sym == s {
+                    fail BodyGap { reason: "prop runtime helper collides with runtime declaration: $s" }
+                }
+            }
+        }
+    }
+    let target: LlvmTarget = match target_from_triple(spec.target) {
+        Option.None => fail BodyGap { reason: "target" }
+        Option.Some(value) => value
+    }
+    let traps = trap_table()
+    traps.strip_blame = spec.strip_blame
+    let names: str = ""
+    let body: str = match spec.kind {
+        EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => "${support.printers}${support.fail_exit}${support.glue}"
+        EntryIrKind.Program { .. } => ""
+        EntryIrKind.TestBatch { dispatch_sym, dispatch_blame, tests, typedefs: _ } => {
+            let (globals, text) = entry_emit_dispatch_body(dispatch_sym, dispatch_blame, tests, target, has_tape, mut traps)?
+            names = globals
+            text
+        }
+    }
+    let buf_flush = if target_is_wasm(target) { Option<UnitSym>.None } else { spec.buf_flush_sym }
+    let main_ir = entry_emit_main(spec, target, buf_flush, mut traps)?
+    let meta = match spec.kind {
+        EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => support.meta.clone()
+        _ => emit_meta()
+    }
+    if spec.arena is EntryArena.Used {
+        add_rt_syms(mut meta.tls, ["@__blood_arena_base", "@__blood_arena_wm"])
+    }
+    let out: str = "source_filename = \"blood\"\ntarget datalayout = \"${shard_layout(target)}\"\ntarget triple = \"${spec.target}\"\n"
+    push_tracked_rt_decls(mut out, spec.rt_decls, meta, target_ptr_width(target))?
+    if spec.kind is .TestBatch && !target_is_wasm(target) {
+        if missing_test_skip_hook_decl(spec.rt_decls, spec.rt_mode, target) is .Some(line) {
+            out.push("${line}\n")
+        }
+    }
+    match spec.kind {
+        EntryIrKind.Program { ret: EntryProgramRet.Fallible { support }, .. } => out.push(support.typedefs)
+        EntryIrKind.TestBatch { typedefs, .. } => out.push(typedefs)
+        _ => ()
+    }
+    let decls: Vec<EmitRow> = base_unit_c_decls_for(target)
+    if target_is_windows(target) {
+        push_c_decls(mut decls, [
+            "_aligned_malloc", "_aligned_free", "_dup2", "_setmode",
+            "GetStdHandle", "SetStdHandle", "SetErrorMode", "SetThreadStackGuarantee", "snprintf",
+        ], target)
+    }
+    if target_uses_mmap_arena(target) && spec.arena is EntryArena.Used {
+        let arena_syms: Vec<str> = if spec.arena_pre_adopt { ["mmap", "munmap"] } else { ["munmap"] }
+        push_c_decls(mut decls, arena_syms, target)
+    }
+    let has_test_done = spec.kind is .TestBatch && !target_is_wasm(target)
+    if has_test_done {
+        if target_is_windows(target) {
+            push_c_decls(mut decls, [
+                "CloseHandle", "CreateFileW", "GetEnvironmentVariableW",
+                "SetEnvironmentVariableW", "WriteFile", "_putenv_s",
+            ], target)
+        } else {
+            push_c_decls(mut decls, [
+                "close", "getenv", "getpid", "open", "strlen", "unsetenv", "write",
+                target_errno_fn(target),
+            ], target)
+        }
+    }
+    if target is LlvmTarget.Wasm32Wasi {
+        decls.push(c_decl("__wasi_proc_exit", "declare void @__wasi_proc_exit(i32) noreturn nounwind \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"proc_exit\""))
+    }
+    sort_and_dedup(mut decls)?
+    if spec.prop_rt is Option.Some(prt) {
+        let syms: Vec<str> = entry_prop_rt_syms(prt)
+        for i in 0..syms.len() {
+            let s = syms[i]
+            for j in 0..decls.len() {
+                if decls[j].key == s {
+                    fail BodyGap { reason: "prop runtime helper collides with C declaration: $s" }
+                }
+            }
+        }
+    }
+    push_rows_text(mut out, decls)
+    let arena_sym = if spec.arena is EntryArena.Used { spec.arena_sym } else { Option<UnitSym>.None }
+    push_entry_callees(mut out, spec.kind, buf_flush, arena_sym, spec.prop_rt, spec.cold_syms)?
+    if !spec.strip_blame {
+        if spec.const_trap is Option.Some(ct) { push_const_trap_cstr_hidden(mut out, ct) }
+    }
+    if has_test_done { out.push(entry_test_done_globals(target)) }
+    out.push(names)
+    out.push("\n")
+    if !spec.strip_blame { push_entry_blames(mut out, spec.blames, target) }
+    out.push("\n")
+    push_sorted_defs(mut out, traps.sites)
+    push_sorted_defs(mut out, traps.allocs)
+    out.push("\n")
+    out.push(body)
+    out.push(main_ir)
+    out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
+    UnitEmission { ir: out, meta }
+}
+
+priv fn push_entry_blames_linkage(mut out: str, blames: Vec<EntryBlame>, target: LlvmTarget, linkage: str) {
+    let by_sym: Map<str, str> = Map.new()
+    for i in 0..blames.len() {
+        let sym = blames[i].sym.raw
+        if !(by_sym.lookup(sym) is Option.Some) {
+            by_sym.insert(sym.clone(), blames[i].text.clone())
+        }
+    }
+    for sym in sorted_text(by_sym.keys_view()) {
+        if by_sym.lookup(sym) is Option.Some(text) {
+            if linkage == "hidden" {
+                push_blame_cstr_hidden(mut out, sym, text, target)
+            } else {
+                push_blame_cstr_linkage(mut out, sym, text, target, linkage)
+            }
+        }
+    }
+}
+
+priv fn unit_library_metadata_linkage(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>, linkage: str) -> str {
+    let out = "target triple = \"$target\"\n"
+    push_entry_blames_linkage(mut out, blames, llvm_target, linkage)
+    out
+}
+
+/// Like [[unit_library_metadata]], emitting blame strings with `weak_odr hidden` linkage so strong
+/// `hidden` blame entries in a linking program's `entry_unit` override an archived `std` copy.
+pub fn unit_library_metadata_weak(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>) -> str {
+    unit_library_metadata_linkage(target, llvm_target, blames, "weak_odr hidden")
+}

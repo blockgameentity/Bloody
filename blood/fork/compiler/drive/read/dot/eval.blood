@@ -1,0 +1,829 @@
+/// Expression and pattern value evaluation helpers for K2 dot-site resolution.
+namespace blood.drive;
+
+fn k2_dot_site_index(fctx: K2DefDotCtx, expr: u64) -> Option<u64> {
+    if expr >= fctx.dot_site_of_expr.len() { return .None }
+    fctx.dot_site_of_expr[expr]
+}
+
+fn k2_seq_elem_val(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, caller_fi: u64, seq_val: K2Val) -> K2Val {
+    match seq_val {
+        .SliceOf { elem_ref, subst } => return .Written { ref: elem_ref, subst }
+        .SliceNominal { id, args_subst } => return .Nominal { id, args_subst }
+        .SliceBuiltin { head } => return .Builtin { head }
+        .Written { ref, subst } => {
+            // Extract written slice/array/buf element types before falling back to `.Bytes -> u8`,
+            // so refined byte slices like `[Digit]` preserve `Digit` on `tail[0]` and `first(tail)`.
+            if k2_peel_written_ty(defs, ref, subst) is .Some((pref, psub)) {
+                match defs[pref.row].def.types[pref.ty] {
+                    .Slice { elem } | .Array { elem, .. } | .Buf { elem } => {
+                        return .Written { ref: K2TyRef { row: pref.row, ty: elem.id }, subst: psub }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    match k2_val_to_head(defs, by_id, caller_fi, seq_val) {
+        .Nominal { id, args_subst } => {
+            if by_id.get_cloned(id) is .Some(vrow) && defs[vrow].display == "std.Vec" {
+                return k2_subst_arg(defs, args_subst, 0u32)
+            }
+            .Unresolved
+        }
+        .Builtin { head: .Bytes } => .Builtin { head: .Scalar { kind: .U8 } }
+        .Builtin { head: .Slice | .Array | .Buf } | .TypeParam { .. } | .Builtin { .. } | .Structural | .Unresolved => .Unresolved
+    }
+}
+
+fn k2_peel_value_expr(d: blood.Def, fctx: K2DefDotCtx, start: u64) -> u64 {
+    let cur = start
+    for _ in 0..16 {
+        if cur >= d.exprs.len() { return cur }
+        match d.exprs[cur] {
+            .Move { value: next } | .Region { body: next } | .Scope { body: next, .. }
+            | .Provide { body: next, .. } | .ProvideItems { body: next, .. }
+            | .Defer { body: next, .. } | .Errdefer { body: next, .. }
+            | .Let { body: next, .. } | .Destructure { body: next, .. } => cur = next.id
+            .Block { has_tail: true, tail, .. } => cur = tail.id
+            .Local { .. } => {
+                if cur < fctx.local_binds.len() && fctx.local_binds[cur] is .Let { expr: let_at }
+                    && k2_has_open_flag(fctx.open_flags, let_at, K2_OPEN_LET)
+                    && let_at < d.exprs.len() && d.exprs[let_at] is .Let { value, .. }
+                {
+                    cur = value.id
+                } else {
+                    return cur
+                }
+            }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+fn k2_decl_field_index(fields: Vec<blood.DefField>, name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    if name == "0" && fields.len() == 1 { .Some(0) } else { .None }
+}
+
+fn k2_init_field_expr(fields: Vec<std.meta.FieldInit>, name: str, single_decl: bool) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(fields[i].value.id) }
+    }
+    if single_decl && fields.len() == 1 && (name == "0" || fields[0].name == "0") {
+        .Some(fields[0].value.id)
+    } else {
+        .None
+    }
+}
+
+fn k2_lookup_struct_init_field(d: blood.Def, fctx: K2DefDotCtx, start_expr: u64, name: str, single_decl: bool) -> Option<u64> {
+    let cur = start_expr
+    for _ in 0..8 {
+        let pe = k2_peel_value_expr(d, fctx, cur)
+        if pe >= d.exprs.len() { return .None }
+        match d.exprs[pe] {
+            .StructInit { fields, .. } => return k2_init_field_expr(fields, name, single_decl)
+            .StructUpdate { fields, base, .. } => {
+                if k2_init_field_expr(fields, name, single_decl) is .Some(fid) {
+                    return .Some(fid)
+                }
+                cur = base.id
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+fn k2_slot_store_expr(mut fctx: K2DefDotCtx, at: u64, val: K2Val) {
+    if at >= fctx.expr_slot.len() { return }
+    if val is .Unresolved {
+        fctx.expr_slot[at] = .Empty
+        return
+    }
+    let idx = fctx.expr_vals.len()
+    fctx.expr_vals.push(val)
+    fctx.expr_slot[at] = .Ready { index: idx }
+}
+
+fn k2_slot_store_pat(mut fctx: K2DefDotCtx, pat_id: u64, val: K2Val) {
+    if pat_id >= fctx.pat_slot.len() { return }
+    if val is .Unresolved {
+        fctx.pat_slot[pat_id] = .Empty
+        return
+    }
+    let idx = fctx.pat_vals.len()
+    fctx.pat_vals.push(val)
+    fctx.pat_slot[pat_id] = .Ready { index: idx }
+}
+
+fn k2_slot_read_pat(fctx: K2DefDotCtx, pat_id: u64) -> Option<K2Val> {
+    if pat_id >= fctx.pat_slot.len() { return .Some(.Unresolved) }
+    match fctx.pat_slot[pat_id] {
+        .Unset => .None
+        .InProgress | .Empty => .Some(.Unresolved)
+        .Ready { index } => .Some(fctx.pat_vals[index])
+    }
+}
+
+fn k2_force_pat_val(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, cur_val: Option<K2Val>, cur_expr: Option<u64>, depth: u32) -> K2Val {
+    if cur_val is .Some(v) && !(v is .Unresolved) && !(k2_val_to_head(defs, by_id, fctx.fi, v) is .Unresolved) {
+        return v
+    }
+    if cur_expr is .Some(eid) { return k2_expr_val(defs, by_id, mut ix, mut fctx, eid, depth + 1) }
+    if cur_val is .Some(v) { return v }
+    .Unresolved
+}
+
+fn k2_slice_rest_val(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, caller_fi: u64, sv: K2Val, ev: K2Val) -> K2Val {
+    let ehead = k2_val_to_head(defs, by_id, caller_fi, ev)
+    // Keep `.TypeParam` wrapped in the slice value so `tail[0]` retains generic bounds (`T: Step`),
+    // while `k2_slice_elem_head_to_recv` still maps the slice head itself to `.Unresolved`.
+    if ehead is .Unresolved { return .Unresolved }
+    match sv {
+        .SliceOf { .. } | .SliceNominal { .. } | .SliceBuiltin { .. } => return sv
+        .Written { ref, subst } => {
+            if k2_peel_written_ty(defs, ref, subst) is .Some((pref, psub)) && defs[pref.row].def.types[pref.ty] is .Slice { .. } {
+                return .Written { ref: pref, subst: psub }
+            }
+        }
+        _ => ()
+    }
+    match ev {
+        .Written { ref: eref, subst: esub } => .SliceOf { elem_ref: eref, subst: esub }
+        .Nominal { id, args_subst } => .SliceNominal { id, args_subst }
+        .Builtin { head } => .SliceBuiltin { head }
+        _ => .Builtin { head: .Slice }
+    }
+}
+
+/// Memoizes every local binder under `cur_pat` in one top-down pass so a pattern with `K` binders
+/// walks its nodes once rather than re-descending from the root per bound local.
+fn k2_bind_pat_all(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, cur_pat: std.meta.Pat, cur_val: Option<K2Val>, cur_expr: Option<u64>, depth: u32) {
+    let fi = fctx.fi
+    let d = defs[fi].def
+    if depth > 64 || cur_pat.id >= d.pats.len() || cur_pat.id >= fctx.pat_slot.len() { return }
+    if !(fctx.pat_slot[cur_pat.id] is .Unset) { return }
+    fctx.pat_slot[cur_pat.id] = .InProgress
+    match d.pats[cur_pat.id] {
+        .Bind { .. } => {
+            let bval = k2_force_pat_val(defs, by_id, mut ix, mut fctx, cur_val, cur_expr, depth)
+            k2_slot_store_pat(mut fctx, cur_pat.id, bval)
+        }
+        .Tuple { items } => {
+            let tuple_expr: Option<u64> = if cur_expr is .Some(eid) {
+                let pe = k2_peel_value_expr(d, fctx, eid)
+                if pe < d.exprs.len() && d.exprs[pe] is .Tuple { .. } { .Some(pe) } else { .None }
+            } else {
+                .None
+            }
+            let forced_tuple: Option<(K2TyRef, K2Subst)> = if tuple_expr is .Some(_) && cur_val is .None {
+                .None
+            } else {
+                let v = k2_force_pat_val(defs, by_id, mut ix, mut fctx, cur_val, cur_expr, depth)
+                if v is .Written { ref, subst } { k2_peel_written_ty(defs, ref, subst) } else { .None }
+            }
+            for idx in 0..items.len() {
+                let child_expr: Option<u64> = if tuple_expr is .Some(pe) && d.exprs[pe] is .Tuple { items: eitems } && idx < eitems.len() {
+                    .Some(eitems[idx].id)
+                } else {
+                    .None
+                }
+                let child_val: Option<K2Val> = if forced_tuple is .Some((pref, psub)) && defs[pref.row].def.types[pref.ty] is .Tuple { items: titems } && idx < titems.len() {
+                    .Some(.Written { ref: K2TyRef { row: pref.row, ty: titems[idx].id }, subst: psub })
+                } else {
+                    .None
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, items[idx], child_val, child_expr, depth + 1)
+            }
+        }
+        .Struct { ty: pat_ty, fields: pfields } => {
+            let v = k2_force_pat_val(defs, by_id, mut ix, mut fctx, cur_val, cur_expr, depth)
+            let (sid_opt, asub): (Option<blood_core.DefId>, K2Subst) = match k2_val_to_head(defs, by_id, fi, v) {
+                .Nominal { id, args_subst } => (.Some(id), args_subst)
+                _ => (k2_slot_id(defs[fi], pat_ty), k2_subst_none())
+            }
+            let srow_opt: Option<u64> = if sid_opt is .Some(sid) { by_id.get_cloned(sid) } else { .None }
+            let single_decl: bool = if srow_opt is .Some(srow) && defs[srow].def.kind is .Struct { fields: sfields, .. } {
+                sfields.len() == 1
+            } else {
+                false
+            }
+            let generic_uninst: bool = if srow_opt is .Some(srow) && defs[srow].def.kind is .Struct { type_params, .. } {
+                type_params.len() > 0 && !k2_subst_has_concrete(asub)
+            } else {
+                false
+            }
+            for idx in 0..pfields.len() {
+                let fname = pfields[idx].name.clone()
+                let child_expr: Option<u64> = if cur_expr is .Some(eid) {
+                    k2_lookup_struct_init_field(d, fctx, eid, fname, single_decl)
+                } else {
+                    .None
+                }
+                let child_val: Option<K2Val> = if child_expr is .Some(_) && generic_uninst {
+                    .None
+                } else if srow_opt is .Some(srow) && defs[srow].def.kind is .Struct { fields: sfields, .. } {
+                    if k2_decl_field_index(sfields, fname) is .Some(fidx) {
+                        .Some(.Written { ref: K2TyRef { row: srow, ty: sfields[fidx].ty.id }, subst: asub })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, pfields[idx].pat, child_val, child_expr, depth + 1)
+            }
+        }
+        .Variant { ty: pat_ty, variant, fields: pfields } => {
+            let v = k2_force_pat_val(defs, by_id, mut ix, mut fctx, cur_val, cur_expr, depth)
+            let (eid_opt, asub): (Option<blood_core.DefId>, K2Subst) = match k2_val_to_head(defs, by_id, fi, v) {
+                .Nominal { id, args_subst } => (.Some(id), args_subst)
+                _ => (k2_slot_id(defs[fi], pat_ty), k2_subst_none())
+            }
+            let erow_opt: Option<u64> = if eid_opt is .Some(enum_id) { by_id.get_cloned(enum_id) } else { .None }
+            let vidx_opt: Option<u64> = if erow_opt is .Some(erow) && defs[erow].def.kind is .Enum { variants, .. } {
+                let found_vi: Option<u64> = .None
+                for vi in 0..variants.len() {
+                    if variants[vi].name == variant {
+                        found_vi = .Some(vi)
+                        break
+                    }
+                }
+                found_vi
+            } else {
+                .None
+            }
+            let single_decl: bool = if erow_opt is .Some(erow) && vidx_opt is .Some(vi) && defs[erow].def.kind is .Enum { variants, .. } {
+                variants[vi].fields.len() == 1
+            } else {
+                false
+            }
+            let generic_uninst: bool = if erow_opt is .Some(erow) && defs[erow].def.kind is .Enum { type_params, .. } {
+                type_params.len() > 0 && !k2_subst_has_concrete(asub)
+            } else {
+                false
+            }
+            let enum_init_pe: Option<u64> = if cur_expr is .Some(eid) {
+                let pe = k2_peel_value_expr(d, fctx, eid)
+                if pe < d.exprs.len() {
+                    match d.exprs[pe] {
+                        .EnumInit { variant: ev, .. } if ev == variant => .Some(pe)
+                        .Call { has_member: true, member: ev, .. } if ev == variant => .Some(pe)
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            for idx in 0..pfields.len() {
+                let fname = pfields[idx].name.clone()
+                let decl_fidx: Option<u64> = if erow_opt is .Some(erow) && vidx_opt is .Some(vi) && defs[erow].def.kind is .Enum { variants, .. } {
+                    k2_decl_field_index(variants[vi].fields, fname)
+                } else {
+                    k2_parse_tuple_index(fname)
+                }
+                let child_expr: Option<u64> = if enum_init_pe is .Some(pe) {
+                    match d.exprs[pe] {
+                        .EnumInit { fields: efields, .. } => k2_init_field_expr(efields, fname, single_decl)
+                        .Call { has_member: true, args: eargs, .. } => {
+                            if decl_fidx is .Some(ai) && ai < eargs.len() {
+                                .Some(eargs[ai].value.id)
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+                let child_val: Option<K2Val> = if child_expr is .Some(_) && generic_uninst {
+                    .None
+                } else if erow_opt is .Some(erow) && vidx_opt is .Some(vi) && decl_fidx is .Some(fidx) && defs[erow].def.kind is .Enum { variants, .. } {
+                    .Some(.Written { ref: K2TyRef { row: erow, ty: variants[vi].fields[fidx].ty.id }, subst: asub })
+                } else {
+                    .None
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, pfields[idx].pat, child_val, child_expr, depth + 1)
+            }
+        }
+        .Or { alts } => {
+            if alts.len() > 0 {
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, alts[0], cur_val, cur_expr, depth + 1)
+            }
+        }
+        .Slice { prefix, rest, suffix } => {
+            let sv = k2_force_pat_val(defs, by_id, mut ix, mut fctx, cur_val, cur_expr, depth)
+            let list_pe: Option<u64> = if cur_expr is .Some(eid) {
+                let pe = k2_peel_value_expr(d, fctx, eid)
+                if pe < d.exprs.len() && d.exprs[pe] is .List { clause: .None, .. } { .Some(pe) } else { .None }
+            } else {
+                .None
+            }
+            let elem_val0 = k2_seq_elem_val(defs, by_id, fi, sv)
+            let elem_val: K2Val = if !(elem_val0 is .Unresolved) {
+                elem_val0
+            } else if list_pe is .Some(le) && d.exprs[le] is .List { items, .. } && items.len() > 0 && items[0] is .Value { expr: ve } {
+                k2_expr_val(defs, by_id, mut ix, mut fctx, ve.id, depth + 1)
+            } else {
+                .Unresolved
+            }
+            if rest is .Some(.Bind { .. }) {
+                let rval = k2_slice_rest_val(defs, by_id, fi, sv, elem_val)
+                k2_slot_store_pat(mut fctx, cur_pat.id, rval)
+            }
+            let exact_list: Option<u64> = if rest is .None && list_pe is .Some(le) && d.exprs[le] is .List { items, .. } && items.len() == prefix.len() + suffix.len() {
+                .Some(le)
+            } else {
+                .None
+            }
+            for i in 0..prefix.len() {
+                let cexpr: Option<u64> = if exact_list is .Some(le) && d.exprs[le] is .List { items, .. } && items[i] is .Value { expr: ve } {
+                    .Some(ve.id)
+                } else {
+                    .None
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, prefix[i], .Some(elem_val), cexpr, depth + 1)
+            }
+            for j in 0..suffix.len() {
+                let k = prefix.len() + j
+                let cexpr: Option<u64> = if exact_list is .Some(le) && d.exprs[le] is .List { items, .. } && items[k] is .Value { expr: ve } {
+                    .Some(ve.id)
+                } else {
+                    .None
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, suffix[j], .Some(elem_val), cexpr, depth + 1)
+            }
+        }
+        .Wildcard | .Lit { .. } | .Bool { .. } | .U64 { .. }
+        | .I64 { .. } | .Str { .. } | .Bare { .. } | .Const { .. } | .Range { .. } => ()
+    }
+    if fctx.pat_slot[cur_pat.id] is .InProgress {
+        fctx.pat_slot[cur_pat.id] = .Empty
+    }
+}
+
+fn k2_resolve_pat_bind(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, source: K2PatSource, bind_pat: u64, depth: u32) -> K2Val {
+    let fi = fctx.fi
+    let d = defs[fi].def
+    if k2_slot_read_pat(fctx, bind_pat) is .Some(v) { return v }
+    match source {
+        .Destructure { expr } => {
+            let ex = expr.to_u64()
+            if ex < d.exprs.len() && d.exprs[ex] is .Destructure { ty, value, pattern, .. } {
+                let root_val: Option<K2Val> = if k2_has_open_flag(fctx.open_flags, ex, K2_OPEN_LET) {
+                    .None
+                } else {
+                    .Some(.Written { ref: K2TyRef { row: fi, ty: ty.id }, subst: k2_subst_none() })
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, pattern, root_val, .Some(value.id), depth + 1)
+            }
+        }
+        .MatchArm { expr, arm } => {
+            let ex = expr.to_u64()
+            let ai = arm.to_u64()
+            if ex < d.exprs.len() && d.exprs[ex] is .Match { scrutinee, arms } && ai < arms.len() {
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, arms[ai].pat, .None, .Some(scrutinee.id), depth + 1)
+            }
+        }
+        .IsExpr { expr } => {
+            let ex = expr.to_u64()
+            if ex < d.exprs.len() && d.exprs[ex] is .Is { base, pattern } {
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, pattern, .None, .Some(base.id), depth + 1)
+            }
+        }
+        .ForBinder { expr } => {
+            let ex = expr.to_u64()
+            if ex < d.exprs.len() && d.exprs[ex] is .For { each } {
+                let elem_val: K2Val = if !k2_has_open_flag(fctx.open_flags, ex, K2_OPEN_FOR) {
+                    .Written { ref: K2TyRef { row: fi, ty: each.ty.id }, subst: k2_subst_none() }
+                } else {
+                    match each.source {
+                        std.meta.ForSource.Range { .. } => .Builtin { head: .Scalar { kind: .U64 } }
+                        std.meta.ForSource.Seq { seq, .. } => {
+                            let sv = k2_expr_val(defs, by_id, mut ix, mut fctx, seq.id, depth + 1)
+                            k2_seq_elem_val(defs, by_id, fi, sv)
+                        }
+                    }
+                }
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, each.binder, .Some(elem_val), .None, depth + 1)
+            }
+        }
+        .CatchArm { expr, arm } => {
+            let ex = expr.to_u64()
+            let ai = arm.to_u64()
+            if ex < d.exprs.len() && d.exprs[ex] is .Try { arms, .. } && ai < arms.len() {
+                k2_bind_pat_all(defs, by_id, mut ix, mut fctx, arms[ai].pat, .Some(.Unresolved), .None, depth + 1)
+            }
+        }
+    }
+    k2_slot_read_pat(fctx, bind_pat) ?? .Unresolved
+}
+
+fn k2_expr_val(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, at: u64, depth: u32) -> K2Val {
+    let fi = fctx.fi
+    if depth > 512 || at >= defs[fi].def.exprs.len() { return .Unresolved }
+    if at < fctx.expr_slot.len() {
+        match fctx.expr_slot[at] {
+            .InProgress | .Empty => return .Unresolved
+            .Ready { index } => return fctx.expr_vals[index]
+            .Unset => fctx.expr_slot[at] = .InProgress
+        }
+    }
+    let computed = k2_expr_val_uncached(defs, by_id, mut ix, mut fctx, at, depth)
+    k2_slot_store_expr(mut fctx, at, computed)
+    computed
+}
+
+/// Unwraps an `Option`-shaped enum (two variants: one 0-field and one 1-field), or when
+/// `allow_result` is true a `Result`-shaped enum (two 1-field variants, variant 0 holding the
+/// value), matching `blood.check.option_shaped` and `blood.check.result_shaped`. Returns
+/// `.Unresolved` whenever `val_expr` cannot be structurally unwrapped.
+fn k2_unwrap_opt_or_result(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, val_expr: u64, allow_result: bool, depth: u32) -> K2Val {
+    let fi = fctx.fi
+    let vval = k2_expr_val(defs, by_id, mut ix, mut fctx, val_expr, depth)
+    let .Nominal { id, args_subst } = k2_val_to_head(defs, by_id, fi, vval) else { return .Unresolved }
+    let .Some(nrow) = by_id.get_cloned(id) else { return .Unresolved }
+    let .Enum { type_params, variants, .. } = defs[nrow].def.kind else { return .Unresolved }
+    if variants.len() != 2 { return .Unresolved }
+    let full_idx: u64 = if variants[0].fields.len() == 0 && variants[1].fields.len() == 1 {
+        1u64
+    } else if variants[0].fields.len() == 1 && variants[1].fields.len() == 0 {
+        0u64
+    } else if allow_result && variants[0].fields.len() == 1 && variants[1].fields.len() == 1 {
+        0u64
+    } else {
+        return .Unresolved
+    }
+    let full_v = variants[full_idx]
+    let fty = full_v.fields[0].ty.id
+    let inner: K2Val = if type_params.len() == 0 {
+        .Written { ref: K2TyRef { row: nrow, ty: fty }, subst: k2_subst_none() }
+    } else if fty < defs[nrow].def.types.len() && defs[nrow].def.types[fty] is .Param { index } {
+        k2_subst_arg(defs, args_subst, index)
+    } else {
+        .Written { ref: K2TyRef { row: nrow, ty: fty }, subst: args_subst }
+    }
+    if !(inner is .Unresolved) && !(k2_val_to_head(defs, by_id, fi, inner) is .Unresolved) {
+        return inner
+    }
+    let pe = k2_peel_value_expr(defs[fi].def, fctx, val_expr)
+    if pe < defs[fi].def.exprs.len() {
+        let lit_field_expr: Option<u64> = match defs[fi].def.exprs[pe] {
+            .EnumInit { variant, fields, .. } if fields.len() == 1 && variant == full_v.name => .Some(fields[0].value.id)
+            .Call { has_member: true, member: variant, args, .. } if args.len() == 1 && variant == full_v.name => .Some(args[0].value.id)
+            _ => .None
+        }
+        if lit_field_expr is .Some(fe) {
+            let fval = k2_expr_val(defs, by_id, mut ix, mut fctx, fe, depth + 1)
+            if k2_count_view_mut(defs[nrow].def.types, fty) is .Some((pty, f_views)) && defs[nrow].def.types[pty] is .Param { index } {
+                let t_val = k2_peel_n_views(defs, fval, f_views)
+                return k2_wrap_ty_param(defs, by_id, fi, nrow, fty, f_views, .Param { index }, t_val)
+            }
+            return fval
+        }
+    }
+    .Unresolved
+}
+
+fn k2_row_call_may_fail(d: blood.Def, has_member: bool, member: str) -> bool {
+    match d.kind {
+        .Fn { func } => func.errors.len() > 0
+        .Trait { ops, .. } | .Service { ops, .. } => {
+            for op in ops { if (!has_member || op.name == member) && op.errors.len() > 0 { return true } }
+            false
+        }
+        .Impl { ops, .. } | .Layer { ops, .. } => {
+            for op in ops { if op.name == member && op.func.errors.len() > 0 { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+fn k2_direct_call_may_fail(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, expr_at: u64, depth: u32) -> bool {
+    let fi = fctx.fi
+    if expr_at >= defs[fi].def.exprs.len() { return false }
+    let .Call { callee, has_member, member, .. } = defs[fi].def.exprs[expr_at] else { return false }
+    if callee.id < defs[fi].def.refs.len() && defs[fi].def.refs[callee.id] is .Open {
+        let .Some(sidx) = k2_dot_site_index(fctx, expr_at) else { return false }
+        k2_resolve_dot_site(defs, by_id, mut ix, mut fctx, sidx, depth)
+        let .Some(mrow) = fctx.site_target[sidx] else { return false }
+        let is_mem = defs[mrow].tag == "trait" || defs[mrow].tag == "service" || defs[mrow].tag == "impl"
+        return k2_row_call_may_fail(defs[mrow].def, is_mem, fctx.dot_exprs[sidx].1)
+    }
+    let .Some(cid) = k2_slot_id(defs[fi], callee) else { return false }
+    let .Some(crow) = by_id.get_cloned(cid) else { return false }
+    k2_row_call_may_fail(defs[crow].def, has_member, member)
+}
+
+fn k2_expr_val_uncached(defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, mut ix: K2DotIndex, mut fctx: K2DefDotCtx, at: u64, depth: u32) -> K2Val {
+    let fi = fctx.fi
+    match defs[fi].def.exprs[at] {
+        .Param { index } => k2_param_val(defs, fctx, at, index)
+        .Local { .. } => {
+            let bind: K2LocalBind = if at < fctx.local_binds.len() { fctx.local_binds[at] } else { .Unbound }
+            match bind {
+                .Let { expr: let_at } => {
+                    let .Let { ty, value, .. } = defs[fi].def.exprs[let_at] else { return .Unresolved }
+                    if k2_has_open_flag(fctx.open_flags, let_at, K2_OPEN_LET) {
+                        k2_expr_val(defs, by_id, mut ix, mut fctx, value.id, depth + 1)
+                    } else {
+                        .Written { ref: K2TyRef { row: fi, ty: ty.id }, subst: k2_subst_none() }
+                    }
+                }
+                .Typed { ty } => .Written { ref: K2TyRef { row: fi, ty }, subst: k2_subst_none() }
+                .Loop { ty, value } => {
+                    if ty < defs[fi].def.types.len() && !(defs[fi].def.types[ty] is .Unit) {
+                        .Written { ref: K2TyRef { row: fi, ty }, subst: k2_subst_none() }
+                    } else {
+                        k2_expr_val(defs, by_id, mut ix, mut fctx, value, depth + 1)
+                    }
+                }
+                .RangeU64 => .Builtin { head: .Scalar { kind: .U64 } }
+                .ForSeqElem { seq_expr } => {
+                    let sv = k2_expr_val(defs, by_id, mut ix, mut fctx, seq_expr.to_u64(), depth + 1)
+                    k2_seq_elem_val(defs, by_id, fi, sv)
+                }
+                .Pat { source, bind_pat } => k2_resolve_pat_bind(defs, by_id, mut ix, mut fctx, source, bind_pat.to_u64(), depth + 1)
+                .Unbound | .Opaque => .Unresolved
+            }
+        }
+        .StructInit { ty, type_args, .. } | .EnumInit { ty, type_args, .. } => {
+            match k2_slot_id(defs[fi], ty) {
+                .Some(id) => {
+                    let asub = if type_args.len() > 0 {
+                        k2_subst_one(.CallTypeArgs { row: fi, call_expr: at })
+                    } else if by_id.get_cloned(id) is .Some(trow) && k2_def_has_type_params(defs[trow].def) {
+                        k2_subst_uninstantiated()
+                    } else {
+                        k2_subst_none()
+                    }
+                    .Nominal { id, args_subst: asub }
+                }
+                .None => .Unresolved
+            }
+        }
+        .StructUpdate { ty, type_args, base, .. } => {
+            match k2_slot_id(defs[fi], ty) {
+                .Some(id) => {
+                    let asub = if type_args.len() > 0 {
+                        k2_subst_one(.CallTypeArgs { row: fi, call_expr: at })
+                    } else if by_id.get_cloned(id) is .Some(trow) && k2_def_has_type_params(defs[trow].def) {
+                        let bval = k2_expr_val(defs, by_id, mut ix, mut fctx, base.id, depth + 1)
+                        match k2_val_to_head(defs, by_id, fi, bval) {
+                            .Nominal { id: bid, args_subst } if bid == id && k2_subst_has_concrete(args_subst) => args_subst
+                            _ => k2_subst_uninstantiated()
+                        }
+                    } else {
+                        k2_subst_none()
+                    }
+                    .Nominal { id, args_subst: asub }
+                }
+                .None => .Unresolved
+            }
+        }
+        .Def { target, .. } => {
+            let .Some(id) = k2_slot_id(defs[fi], target) else { return .Unresolved }
+            let .Some(trow) = by_id.get_cloned(id) else { return .Unresolved }
+            if defs[trow].def.kind is .Const { ty, .. } {
+                .Written { ref: K2TyRef { row: trow, ty: ty.id }, subst: k2_subst_none() }
+            } else if defs[trow].tag == "struct" || defs[trow].tag == "enum" || defs[trow].tag == "refined" || defs[trow].tag == "trait" {
+                .Nominal { id, args_subst: k2_subst_none() }
+            } else {
+                .Unresolved
+            }
+        }
+        .Field { field, base } => {
+            let bval = k2_expr_val(defs, by_id, mut ix, mut fctx, base.id, depth + 1)
+            let bhead = k2_val_to_head(defs, by_id, fi, bval)
+            match bhead {
+                .Nominal { id, args_subst } => {
+                    let .Some(srow) = by_id.get_cloned(id) else { return .Unresolved }
+                    if defs[srow].def.kind is .Struct { fields, .. } {
+                        for f in fields {
+                            if f.name == field {
+                                return .Written { ref: K2TyRef { row: srow, ty: f.ty.id }, subst: args_subst }
+                            }
+                        }
+                    }
+                    .Unresolved
+                }
+                .Builtin { head } => {
+                    if field == "len" && (head is .Text | .Slice | .Bytes | .Array) {
+                        .Builtin { head: .Scalar { kind: .U64 } }
+                    } else {
+                        .Unresolved
+                    }
+                }
+                .Structural => {
+                    if k2_parse_tuple_index(field) is .Some(tidx) {
+                        let pe = k2_peel_value_expr(defs[fi].def, fctx, base.id)
+                        if pe < defs[fi].def.exprs.len() && defs[fi].def.exprs[pe] is .Tuple { items: eitems } && tidx < eitems.len() {
+                            return k2_expr_val(defs, by_id, mut ix, mut fctx, eitems[tidx].id, depth + 1)
+                        }
+                        if bval is .Written { ref, subst } && k2_peel_written_ty(defs, ref, subst) is .Some((pref, psub)) {
+                            if defs[pref.row].def.types[pref.ty] is .Tuple { items } && tidx < items.len() {
+                                return .Written { ref: K2TyRef { row: pref.row, ty: items[tidx].id }, subst: psub }
+                            }
+                        }
+                    }
+                    .Unresolved
+                }
+                .TypeParam { .. } | .Unresolved => .Unresolved
+            }
+        }
+        .Index { base, .. } => {
+            let bval = k2_expr_val(defs, by_id, mut ix, mut fctx, base.id, depth + 1)
+            k2_seq_elem_val(defs, by_id, fi, bval)
+        }
+        .Call { callee, type_args, has_member, member, args } => {
+            if callee.id < defs[fi].def.refs.len() && defs[fi].def.refs[callee.id] is .Open {
+                if !has_member && args.len() > 0 && k2_has_open_flag(fctx.open_flags, at, K2_OPEN_COPY) {
+                    return k2_expr_val(defs, by_id, mut ix, mut fctx, args[0].value.id, depth + 1)
+                }
+                let .Some(sidx) = k2_dot_site_index(fctx, at) else { return .Unresolved }
+                k2_resolve_dot_site(defs, by_id, mut ix, mut fctx, sidx, depth + 1)
+                let site_member = fctx.dot_exprs[sidx].1.clone()
+                if fctx.site_intercepted[sidx] && args.len() == 1 {
+                    let rval = k2_expr_val(defs, by_id, mut ix, mut fctx, args[0].value.id, depth + 1)
+                    if k2_peel_one_view_non_slice(defs, fi, rval) is .Some(owned_val) {
+                        return owned_val
+                    }
+                }
+                let .Some(mrow) = fctx.site_target[sidx] else { return .Unresolved }
+                let passed_args: Vec<std.meta.CallArg> = if !has_member && k2_static_owner_row(defs, by_id, fi, args) is .Some(_) {
+                    [args[k] for k in 1..args.len()]
+                } else {
+                    args
+                }
+                match defs[mrow].def.kind {
+                    .Trait { .. } => return k2_trait_op_return_val(defs, by_id, mut ix, mut fctx, mrow, site_member, type_args, passed_args, depth + 1)
+                    .Service { .. } | .Impl { .. } | .Layer { .. } => return k2_op_return_val(defs[mrow].def, mrow, site_member)
+                    _ => return k2_fn_return_val(defs, by_id, mut ix, mut fctx, mrow, at, type_args, passed_args, depth + 1)
+                }
+            }
+            if has_member && blood.builtin_self_member(member) && callee.id < defs[fi].def.refs.len() && defs[fi].def.refs[callee.id] is .SelfRef && args.len() == 1 {
+                let rval = k2_expr_val(defs, by_id, mut ix, mut fctx, args[0].value.id, depth + 1)
+                if member == "to_owned" {
+                    return k2_peel_one_view_non_slice(defs, fi, rval) ?? rval
+                }
+                return rval
+            }
+            let .Some(cid) = k2_slot_id(defs[fi], callee) else { return .Unresolved }
+            let .Some(crow) = by_id.get_cloned(cid) else { return .Unresolved }
+            if !has_member {
+                return k2_fn_return_val(defs, by_id, mut ix, mut fctx, crow, at, type_args, args, depth + 1)
+            }
+            match defs[crow].def.kind {
+                .Trait { .. } => k2_trait_op_return_val(defs, by_id, mut ix, mut fctx, crow, member, type_args, args, depth + 1)
+                .Service { .. } | .Impl { .. } | .Layer { .. } => k2_op_return_val(defs[crow].def, crow, member)
+                .Enum { type_params, variants, .. } => {
+                    let param0_variant = false
+                    let param0_views: u32 = 0u32
+                    if type_params.len() == 1 && args.len() == 1 {
+                        for vd in variants {
+                            if vd.name == member && vd.fields.len() == 1 {
+                                if k2_count_view_mut(defs[crow].def.types, vd.fields[0].ty.id) is .Some((pty, f_views)) && defs[crow].def.types[pty] is .Param { index: 0u32 } {
+                                    param0_variant = true
+                                    param0_views = f_views
+                                }
+                                break
+                            }
+                        }
+                    }
+                    let asub = if type_args.len() > 0 {
+                        k2_subst_one(.CallTypeArgs { row: fi, call_expr: at })
+                    } else if param0_variant {
+                        let aval = k2_peel_n_views(defs, k2_expr_val(defs, by_id, mut ix, mut fctx, args[0].value.id, depth + 1), param0_views)
+                        k2_single_val_subst(defs, by_id, fi, aval)
+                    } else if type_params.len() > 0 {
+                        k2_subst_uninstantiated()
+                    } else {
+                        k2_subst_none()
+                    }
+                    .Nominal { id: cid, args_subst: asub }
+                }
+                _ => .Unresolved
+            }
+        }
+        .Propagate { value } => {
+            if k2_direct_call_may_fail(defs, by_id, mut ix, mut fctx, value.id, depth + 1) {
+                k2_expr_val(defs, by_id, mut ix, mut fctx, value.id, depth + 1)
+            } else {
+                k2_unwrap_opt_or_result(defs, by_id, mut ix, mut fctx, value.id, true, depth + 1)
+            }
+        }
+        .FailValue { value, on_fail } => match on_fail {
+            .Result { result } => {
+                if result.id < defs[fi].def.types.len() {
+                    if defs[fi].def.types[result.id] is .Unit {
+                        return .Unresolved
+                    }
+                    if defs[fi].def.types[result.id] is .Named { def, args } && args.len() == 0 {
+                        if k2_slot_id(defs[fi], def) is .Some(res_id) {
+                            let oval = k2_expr_val(defs, by_id, mut ix, mut fctx, value.id, depth + 1)
+                            return .Nominal { id: res_id, args_subst: k2_single_val_subst(defs, by_id, fi, oval) }
+                        }
+                        return .Unresolved
+                    }
+                    return .Written { ref: K2TyRef { row: fi, ty: result.id }, subst: k2_subst_none() }
+                }
+                .Unresolved
+            }
+            .Default { fallback } => {
+                if k2_direct_call_may_fail(defs, by_id, mut ix, mut fctx, value.id, depth + 1) {
+                    let vval = k2_expr_val(defs, by_id, mut ix, mut fctx, value.id, depth + 1)
+                    if !(vval is .Unresolved) { return vval }
+                    return k2_expr_val(defs, by_id, mut ix, mut fctx, fallback.id, depth + 1)
+                }
+                let unwrapped = k2_unwrap_opt_or_result(defs, by_id, mut ix, mut fctx, value.id, false, depth + 1)
+                if !(unwrapped is .Unresolved) && !(k2_val_to_head(defs, by_id, fi, unwrapped) is .Unresolved) {
+                    return unwrapped
+                }
+                let fb = k2_expr_val(defs, by_id, mut ix, mut fctx, fallback.id, depth + 1)
+                if !(fb is .Unresolved) { fb } else { .Unresolved }
+            }
+        }
+        .Lit { lit } => match lit {
+            .Str { .. } => .Builtin { head: .Text }
+            .Bool { .. } => .Builtin { head: .Bool }
+            .Unit => .Structural
+            .Int { .. } | .Float { .. } => .Unresolved
+            _ => match blood.check.lit_scalar(lit) {
+                .Some((kind, _)) => .Builtin { head: .Scalar { kind } }
+                .None => .Unresolved
+            }
+        }
+        .Str { .. } => .Builtin { head: .Text }
+        .Bool { .. } | .Is { .. } => .Builtin { head: .Bool }
+        .Unit | .Tuple { .. } | .Closure { .. } | .Assign { .. } | .Assert { .. } => .Structural
+        .LitU64 { .. } => .Builtin { head: .Scalar { kind: .U64 } }
+        .LitI64 { .. } => .Builtin { head: .Scalar { kind: .I64 } }
+        .ArrayRepeat { .. } => .Builtin { head: .Array }
+        .Buffer { op, .. } => match op {
+            .New => .Builtin { head: .Buf }
+            .Len => .Builtin { head: .Scalar { kind: .U64 } }
+            .Push | .Pop | .Get => .Unresolved
+        }
+        .ByteSlice { base, .. } => {
+            let bval = k2_expr_val(defs, by_id, mut ix, mut fctx, base.id, depth + 1)
+            match k2_val_to_head(defs, by_id, fi, bval) {
+                .Builtin { head: .Text } => .Builtin { head: .Text }
+                .Builtin { head: .Bytes } => .Builtin { head: .Bytes }
+                .Builtin { head: .Slice } => .Builtin { head: .Slice }
+                .Builtin { head: .Array } => {
+                    if bval is .Written { ref, .. } && k2_peel_view_mut(defs[ref.row].def.types, ref.ty) is .Some(inner) {
+                        if defs[ref.row].def.types[inner] is .Array { elem, .. } && k2_is_u8_ty(defs, by_id, ref.row, elem.id, 0) {
+                            return .Builtin { head: .Bytes }
+                        }
+                    } else if base.id < defs[fi].def.exprs.len() && defs[fi].def.exprs[base.id] is .ArrayRepeat { value, .. } {
+                        let ev = k2_expr_val(defs, by_id, mut ix, mut fctx, value.id, depth + 1)
+                        if k2_val_to_head(defs, by_id, fi, ev) is .Builtin { head: .Scalar { kind: .U8 } } {
+                            return .Builtin { head: .Bytes }
+                        }
+                    }
+                    .Builtin { head: .Slice }
+                }
+                _ => .Unresolved
+            }
+        }
+        .Unary { op, operand } => match op {
+            .Not => .Builtin { head: .Bool }
+            .Neg | .BitNot => k2_expr_val(defs, by_id, mut ix, mut fctx, operand.id, depth + 1)
+        }
+        .Binary { op, lhs, rhs } => match blood.check.scalar_family(op) {
+            .Equality | .Order | .Logical => .Builtin { head: .Bool }
+            .Numeric | .Integer => {
+                let lv = k2_expr_val(defs, by_id, mut ix, mut fctx, lhs.id, depth + 1)
+                if !(lv is .Unresolved) { lv } else { k2_expr_val(defs, by_id, mut ix, mut fctx, rhs.id, depth + 1) }
+            }
+        }
+        .Block { stmts, has_tail, tail } => {
+            if has_tail {
+                k2_expr_val(defs, by_id, mut ix, mut fctx, tail.id, depth + 1)
+            } else if stmts.len() > 0 && stmts[stmts.len() - 1].id < defs[fi].def.exprs.len() && defs[fi].def.exprs[stmts[stmts.len() - 1].id] is (.Return { .. } | .Break { .. } | .Fail { .. } | .Recur { .. }) {
+                .Unresolved
+            } else {
+                .Structural
+            }
+        }
+        .Let { body: tail, .. } | .Destructure { body: tail, .. } | .Defer { body: tail, .. }
+        | .Errdefer { body: tail, .. } | .Region { body: tail } | .Scope { body: tail, .. }
+        | .Provide { body: tail, .. } | .ProvideItems { body: tail, .. } | .Move { value: tail }
+        | .Quoted { expr: tail, .. } => k2_expr_val(defs, by_id, mut ix, mut fctx, tail.id, depth + 1)
+        .If { then_branch, else_branch, .. } => {
+            let tv = k2_expr_val(defs, by_id, mut ix, mut fctx, then_branch.id, depth + 1)
+            if !(tv is .Unresolved) { tv } else { k2_expr_val(defs, by_id, mut ix, mut fctx, else_branch.id, depth + 1) }
+        }
+        _ => .Unresolved
+    }
+}

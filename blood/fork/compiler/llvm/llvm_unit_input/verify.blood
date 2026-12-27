@@ -1,0 +1,446 @@
+/// Symbol-claim, index, and nominal/const/op/leaf checks supporting `llvm_unit_input.blood`.
+namespace compiler;
+
+priv fn sym_has_derived_prefix(raw: str) -> bool {
+    raw.len() > 12u64 && raw.byte(1) == '_' && raw.byte(2) == '_' && (
+        raw.starts_with("@__blood_cb_")
+        || raw.starts_with("@__blood_cbctx_")
+    )
+}
+
+priv fn check_sym_usable(raw: str, kind: str) fails { BodyGap } {
+    if !unit_sym_ok(raw) { fail BodyGap { reason: "invalid $kind symbol: $raw" } }
+    if raw.len() > 14u64 && raw.byte(1) == '_' && raw.byte(2) == '_' && is_reserved_glue_sym(raw) {
+        fail BodyGap { reason: "$kind symbol collides with reserved glue namespace: $raw" }
+    }
+    if is_reserved_global_sym(raw) && !(kind == "export" && blood.is_internal_export_hook(raw[1..raw.len()])) {
+        fail BodyGap { reason: "$kind symbol collides with a global the unit route's own writers own: $raw" }
+    }
+}
+
+priv fn claim_raw_sym_set(mut seen: Set<str>, mut has_derived: bool, raw: str, kind: str) fails { BodyGap } {
+    check_sym_usable(raw, kind)?
+    if !has_derived && sym_has_derived_prefix(raw) { has_derived = true }
+    if !seen.insert(raw.clone()) { fail BodyGap { reason: "symbol collision on $kind: $raw" } }
+}
+
+priv fn claim_unique_sym_set(mut seen: Set<str>, mut has_derived: bool, sym: UnitSym, kind: str) fails { BodyGap } {
+    claim_raw_sym_set(mut seen, mut has_derived, sym.raw, kind)?
+}
+
+priv fn layout_prefix128(h: LayoutHash) -> LayoutHash { LayoutHash { a: h.a, b: h.b, c: 0u64, d: 0u64 } }
+
+priv fn def_id_set_new(max_def: u64) -> std.IdSet {
+    std.IdSet.with_dense_cap(if max_def <= std.IdSet.DEFAULT_CAP.to_u64() { max_def.to_u32() } else { 0u32 })
+}
+
+priv fn claim_derived_sym(mut seen: Set<str>, raw: str, kind: str) fails { BodyGap } {
+    if !seen.insert(raw.clone()) { fail BodyGap { reason: "symbol collision on $kind: $raw" } }
+}
+
+priv fn claim_fn_derived_syms(mut seen: Set<str>, fn_raw: str) fails { BodyGap } {
+    let id = sym_ident(fn_raw)
+    claim_derived_sym(mut seen, "@__blood_cb_$id", "callback")?
+    claim_derived_sym(mut seen, "@__blood_cbctx_$id", "callback_ctx")?
+}
+
+/// Blame symbols may be shared across functions (such as specializations of one generic
+/// definition) while staying disjoint from every non-blame symbol claimed in `seen_syms`.
+priv fn claim_blame_sym_set(
+    mut seen_syms: Set<str>,
+    mut seen_blame: Set<str>,
+    mut has_derived: bool,
+    sym: UnitSym,
+) fails { BodyGap } {
+    if seen_blame.contains_str(sym.raw) { return }
+    claim_unique_sym_set(mut seen_syms, mut has_derived, sym, "blame")?
+    let _ = seen_blame.insert(sym.raw.clone())
+}
+
+priv fn claim_fn_syms_set(
+    mut seen_syms: Set<str>,
+    mut seen_blame: Set<str>,
+    mut seen_names: Set<str>,
+    mut has_derived: bool,
+    fs: UnitFnSyms,
+) fails { BodyGap } {
+    if !unit_name_ok(fs.unit_name) { fail BodyGap { reason: "invalid unit_name: ${fs.unit_name}" } }
+    if fs.unit_name == "rt" || fs.unit_name == "consts" || fs.unit_name == "entry" { fail BodyGap { reason: "reserved unit_name: ${fs.unit_name}" } }
+    if !seen_names.insert(fs.unit_name.clone()) { fail BodyGap { reason: "unit_name collision: ${fs.unit_name}" } }
+    claim_unique_sym_set(mut seen_syms, mut has_derived, fs.fn_sym, "fn")?
+    claim_unique_sym_set(mut seen_syms, mut has_derived, fs.closure_thunk_sym, "closure_thunk")?
+    claim_unique_sym_set(mut seen_syms, mut has_derived, fs.closure_dispose_sym, "closure_dispose")?
+    claim_unique_sym_set(mut seen_syms, mut has_derived, fs.cbenc_sym, "cbenc")?
+    claim_blame_sym_set(mut seen_syms, mut seen_blame, mut has_derived, fs.blame_sym)?
+}
+
+priv fn claim_fail_exit_sym_set(mut seen_syms: Set<str>, mut fail_by_def: Map<u32, str>, mut fail_by_sym: Map<str, u32>, mut has_derived: bool, fen_def: u32, fe: UnitSym) fails { BodyGap } {
+    check_sym_usable(fe.raw, "fail_exit")?
+    if !has_derived && sym_has_derived_prefix(fe.raw) { has_derived = true }
+    match fail_by_def.index_of_opt(fen_def) {
+        Option.Some(fi) => if fail_by_def.values_view()[fi] != fe.raw { fail BodyGap { reason: "inconsistent fail_exit symbol for result enum" } }
+        Option.None => {
+            if fail_by_sym.contains_str(fe.raw) { fail BodyGap { reason: "fail_exit symbol collision across distinct result enums: ${fe.raw}" } }
+            if !seen_syms.insert(fe.raw.clone()) { fail BodyGap { reason: "fail_exit symbol collides with another symbol: ${fe.raw}" } }
+            fail_by_def.insert(fen_def, fe.raw.clone()); fail_by_sym.insert(fe.raw.clone(), fen_def)
+        }
+    }
+}
+
+priv const CONST_BUF_SET_THRESHOLD: u64 = 8u64
+
+priv struct ConstBufIndex { priv rows: Map<u32, u64>, priv sets: Map<u32, Set<Vec<u64>>> }
+
+priv fn build_const_buf_index(cs: Vec<UnitConstRef>) -> ConstBufIndex {
+    let rows: Map<u32, u64> = Map.new()
+    let sets: Map<u32, Set<Vec<u64>>> = Map.new()
+    for i in 0..cs.len() {
+        let nb = cs[i].baked_bufs.len()
+        if nb == 0 { continue }
+        if nb <= CONST_BUF_SET_THRESHOLD {
+            rows.insert(cs[i].def, i)
+        } else {
+            let s: Set<Vec<u64>> = Set.with_capacity(nb)
+            for j in 0..nb { let _ = s.insert(cs[i].baked_bufs[j].fields.clone()) }
+            sets.insert(cs[i].def, move s)
+        }
+    }
+    ConstBufIndex { rows, sets }
+}
+
+priv fn has_const_buf(cs: Vec<UnitConstRef>, idx: ConstBufIndex, def: u32, fields: Vec<u64>) -> bool {
+    if idx.rows.lookup(def) is Option.Some(i) {
+        let bbs = cs[i].baked_bufs
+        for j in 0..bbs.len() {
+            if bbs[j].fields == fields { return true }
+        }
+        return false
+    }
+    if idx.sets.index_of_opt(def) is Option.Some(si) {
+        return idx.sets.values_view()[si].contains(fields)
+    }
+    false
+}
+
+priv fn check_result_enum(es: Vec<UnitEnumDef>, mut rows: Map<u32, u64>, fen: BirEnumDef) fails { BodyGap } {
+    if rows.len() == 0 && es.len() > 0 {
+        rows.reserve(es.len())
+        // Iterate in reverse so the first matching row wins if called before check_unit_nominals.
+        let i: u64 = es.len()
+        while i > 0 {
+            i -= 1
+            rows.insert(es[i].def, i)
+        }
+    }
+    let at = rows.lookup(fen.def) ?? fail BodyGap { reason: "missing result enum definition in UnitInput" }
+    if es[at].hash is Option.Some { fail BodyGap { reason: "result enum must not carry a layout hash in UnitInput" } }
+    check_result_group(es[at].group, fen.group)?
+}
+
+priv fn check_result_group(have: Vec<u32>, want: Vec<u32>) fails { BodyGap } {
+    if have.len() != want.len() { fail BodyGap { reason: "mismatched result enum group in UnitInput" } }
+    for i in 0..want.len() { if have[i] != want[i] { fail BodyGap { reason: "mismatched result enum group member in UnitInput" } } }
+}
+
+@inline
+priv fn check_ty_idx(ty: u32, n_tys: u64, what: str) fails { BodyGap } {
+    if ty.to_u64() >= n_tys { fail BodyGap { reason: "type index out of bounds in $what" } }
+}
+
+priv fn check_variant_tys(vs: Vec<BirVariantDef>, n_tys: u64, what: str) fails { BodyGap } {
+    for vi in 0..vs.len() {
+        for fi in 0..vs[vi].fields.len() { check_ty_idx(vs[vi].fields[fi].ty, n_tys, what)? }
+    }
+}
+
+/// Verify every `OpOperand.Type` index referenced by `op` (including nested `BirPlace`
+/// projections) is `< n_tys`, reusing caller `scratch` via derived `bir_op_operands`.
+@inline
+priv fn check_op_tys(op: BirOp, n_tys: u64, mut scratch: Vec<OpOperand>) fails { BodyGap } {
+    bir_op_operands(op, mut scratch)
+    for item in scratch {
+        if item is OpOperand.Type { id } { check_ty_idx(id, n_tys, "op.ty")? }
+    }
+}
+
+/// Inserts every runtime decl's logical `sym` and any distinct emitted key into `seen_syms`.
+priv fn insert_rt_decl_syms_into(rt_decls: Vec<UnitRtDecl>, move alt_emit: Vec<str>, mut seen_syms: Set<str>) {
+    for d in rt_decls { let _ = seen_syms.insert(d.sym.clone()) }
+    for emit in move alt_emit { let _ = seen_syms.insert(move emit) }
+}
+
+/// Validates `input.rt_decls` for collisions and missing requirements, returning any alternate
+/// emitted key from `rt_decl_alt_emit_key` (such as Darwin shared TLS accessors) so callers
+/// check shared batch tables and derived symbols against emitted keys without recomputing them.
+priv fn check_unit_rt_decls_set(input: UnitInput, seen_syms: Set<str>, mut has_derived: bool) -> Vec<str> fails { BodyGap } {
+    let nr = input.rt_decls.len()
+    let have_rt: Set<str> = Set.with_capacity(nr)
+    let alt_emit: Vec<str> = []
+    for i in 0..nr {
+        let sym = input.rt_decls[i].sym
+        if !has_derived && sym_has_derived_prefix(sym) { has_derived = true }
+        if seen_syms.contains(sym) {
+            fail BodyGap { reason: "unit symbol collides with runtime decl: $sym" }
+        }
+        if !have_rt.insert(sym.clone()) { fail BodyGap { reason: "duplicate runtime decl in UnitInput: $sym" } }
+        if rt_decl_alt_emit_key(input.rt_decls[i]) is .Some(emit) {
+            if !has_derived && sym_has_derived_prefix(emit) { has_derived = true }
+            if seen_syms.contains(emit) {
+                fail BodyGap { reason: "unit symbol collides with runtime decl: $emit" }
+            }
+            if alt_emit.contains(emit) {
+                fail BodyGap { reason: "duplicate runtime decl in UnitInput: $emit" }
+            }
+            alt_emit.push(move emit)
+        }
+    }
+    for emit in alt_emit {
+        if have_rt.contains(emit) {
+            fail BodyGap { reason: "duplicate runtime decl in UnitInput: $emit" }
+        }
+    }
+    let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
+    if check_unit_rt_missing(input.function, eff_steps, input.unchecked_bounds, input.types, input.enums, have_rt) is Option.Some(miss) {
+        fail BodyGap { reason: "missing required runtime decl in UnitInput: $miss" }
+    }
+    for li in 0..input.leaves.len() {
+        if check_unit_rt_missing(input.leaves[li].function, StepCount.Off, input.unchecked_bounds, input.types, input.enums, have_rt) is Option.Some(miss) {
+            fail BodyGap { reason: "missing required runtime decl for leaf ${input.leaves[li].sym}: $miss" }
+        }
+    }
+    for i in 0..nr {
+        for dep in input.rt_decls[i].type_deps {
+            if !dep.starts_with("%") || !have_rt.contains(dep) {
+                fail BodyGap { reason: "missing runtime typedef referenced by rt_decls: $dep" }
+            }
+        }
+    }
+    alt_emit
+}
+
+priv fn check_fn_tys(f: BirFunction, n_tys: u64) fails { BodyGap } {
+    check_ty_idx(f.return_type, n_tys, "function.return_type")?
+    for i in 0..f.params.len() { check_ty_idx(f.params[i].ty, n_tys, "function.param")? }
+    for i in 0..f.slots.len() { check_ty_idx(f.slots[i].ty, n_tys, "function.slot")? }
+    for i in 0..f.reg_types.len() { check_ty_idx(f.reg_types[i], n_tys, "function.reg_type")? }
+}
+
+/// Unit-level body invariants for `verify_unit_input`: function type
+/// indices, `@inline`/`@cold` conflicts, step-uncounted `@cold` runtime boundaries,
+/// `never_static_params`, and `internal_call_sites` on `@export`.
+priv fn check_unit_body_invariants(input: UnitInput, n_tys: u64) fails { BodyGap } {
+    let f = input.function
+    check_fn_tys(f, n_tys)?
+    if f.always_inline && f.inline_hint { fail BodyGap { reason: "a function is both @inline and @inline(always)" } }
+    if (f.always_inline || f.inline_hint) && f.cold { fail BodyGap { reason: "a function is both @inline and @cold" } }
+    if f.inline_never && (f.always_inline || f.inline_hint || f.cold) { fail BodyGap { reason: "a function combines @inline(never) with @inline or @cold" } }
+    if (f.target_features & TARGET_FEATURE_ALL_MASK) != f.target_features { fail BodyGap { reason: "a function carries unknown @target_feature bits" } }
+    if f.target_features != 0u16 && (f.always_inline || f.inline_hint) { fail BodyGap { reason: "a function is both @target_feature and @inline" } }
+    if f.target_features != 0u16 && f.export_name is Option.Some { fail BodyGap { reason: "a function is both @target_feature and @export" } }
+    if !f.cold && unit_name_is_step_uncounted(input.self_sym.unit_name) { fail BodyGap { reason: "a step-uncounted runtime boundary must be @cold: ${input.self_sym.fn_sym.raw}" } }
+    if !f.cold && unit_name_is_test_skip(input.self_sym.unit_name) { fail BodyGap { reason: "std.rt.test_skip must be @cold: ${input.self_sym.fn_sym.raw}" } }
+    check_never_static_params(input)?
+    if input.internal_call_sites > 0u64 {
+        if f.export_name is Option.Some { fail BodyGap { reason: "internal_call_sites on an @export function" } }
+    }
+}
+
+priv fn check_unit_ops(input: UnitInput, f: BirFunction, self_def: u32, n_tys: u64, seen_c: std.IdSet, seen_k: std.IdSet, seen_q: std.IdSet, const_bufs: ConstBufIndex) fails { BodyGap } {
+    let op_scratch: Vec<OpOperand> = []
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            check_op_tys(f.blocks[bi].insts[ii].op, n_tys, mut op_scratch)?
+            match f.blocks[bi].insts[ii].op {
+                BirOp.Call { callee, .. } => if callee != self_def && !seen_c.contains(callee) { fail BodyGap { reason: "missing Call callee record in UnitInput" } }
+                BirOp.MakeFn { code, .. } | BirOp.MakeStackFn { code, .. } => if code != self_def && !seen_c.contains(code) { fail BodyGap { reason: "missing MakeFn callee record in UnitInput" } }
+                BirOp.CCall { sig, .. } => for ci in 0..sig.callbacks.len() {
+                    if sig.callbacks[ci].target is Option.Some(t) && t != self_def && !seen_c.contains(t) { fail BodyGap { reason: "missing CCall callback target in UnitInput" } }
+                }
+                BirOp.LoadConstDef { def_hash, .. } => if !seen_k.contains(def_hash) { fail BodyGap { reason: "missing LoadConstDef record in UnitInput" } }
+                BirOp.QuoteDef { ref_id, .. } => if !seen_q.contains(ref_id) { fail BodyGap { reason: "missing QuoteDef record in UnitInput" } }
+                BirOp.BufLen { source: BirBufRead.Const { def: cd, fields }, .. } => if !has_const_buf(input.consts, const_bufs, cd, fields) { fail BodyGap { reason: "missing BufLen baked buffer in UnitInput" } }
+                BirOp.BufGet { source: BirBufRead.Const { def: cd, fields }, .. } => if !has_const_buf(input.consts, const_bufs, cd, fields) { fail BodyGap { reason: "missing BufGet baked buffer in UnitInput" } }
+                _ => ()
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum EnumNameCheck { Check, Skip }
+
+/// The struct, enum and type rows: unique defs, no 128-bit type name collision (an enum's only
+/// when `enum_names is EnumNameCheck.Check`), every type index in range, and every nominal a type or an enum group names present.
+priv fn check_unit_nominals(input: UnitInput, n_tys: u64, enum_names: EnumNameCheck) fails { BodyGap } {
+    let max_s: u64 = 0u64
+    for i in 0..input.structs.len() { bump_max_def(mut max_s, input.structs[i].def) }
+    let seen_sdefs = def_id_set_new(max_s)
+    let seen_snames: Map<LayoutHash, LayoutHash> = Map.with_capacity(input.structs.len())
+    for i in 0..input.structs.len() {
+        let sdef = input.structs[i].def
+        let sh = input.structs[i].hash
+        if !seen_sdefs.insert(sdef) { fail BodyGap { reason: "duplicate struct def in UnitInput" } }
+        let pfx = layout_prefix128(sh)
+        if seen_snames.lookup(pfx) is Option.Some(prev) {
+            if prev != sh { fail BodyGap { reason: "struct type name collision: ${struct_type_name(sh)}" } }
+        } else {
+            seen_snames.insert(pfx, sh)
+        }
+        for fi in 0..input.structs[i].fields.len() { check_ty_idx(input.structs[i].fields[fi].ty, n_tys, "struct.field")? }
+    }
+    let max_e: u64 = 0u64
+    for i in 0..input.enums.len() { bump_max_def(mut max_e, input.enums[i].def) }
+    let seen_edefs = def_id_set_new(max_e)
+    let seen_enames: Map<LayoutHash, LayoutHash> = Map.with_capacity(input.enums.len())
+    for i in 0..input.enums.len() {
+        let edef = input.enums[i].def
+        if !seen_edefs.insert(edef) { fail BodyGap { reason: "duplicate enum def in UnitInput" } }
+        if enum_names is EnumNameCheck.Check && input.enums[i].hash is Option.Some(eh) {
+            let pfx = layout_prefix128(eh)
+            if seen_enames.lookup(pfx) is Option.Some(prev) {
+                if prev != eh { fail BodyGap { reason: "enum type name collision: %E_${layout_hex(eh, INTERNAL_HEX_DIGITS)}" } }
+            } else {
+                seen_enames.insert(pfx, eh)
+            }
+        }
+        check_variant_tys(input.enums[i].variants, n_tys, "enum.variant")?
+    }
+    for i in 0..n_tys {
+        match input.types[i] {
+            BirTypeNode.Struct { def } => if !seen_sdefs.contains(def) { fail BodyGap { reason: "missing struct row for BirTypeNode.Struct" } }
+            BirTypeNode.Enum { def } => if !seen_edefs.contains(def) { fail BodyGap { reason: "missing enum row for BirTypeNode.Enum" } }
+            BirTypeNode.Buf { elem } | BirTypeNode.Slice { elem } | BirTypeNode.View { elem }
+            | BirTypeNode.Mut { elem } | BirTypeNode.Array { elem, .. } | BirTypeNode.RuntimeCell { elem, .. } => check_ty_idx(elem, n_tys, "type.elem")?
+            BirTypeNode.Tuple { items } => for it in 0..items.len() { check_ty_idx(items[it], n_tys, "tuple.item")? }
+            BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => { for pi in 0..params.len() { check_ty_idx(params[pi].ty, n_tys, "fn.param")? }; check_ty_idx(ret, n_tys, "fn.ret")? }
+            _ => ()
+        }
+    }
+    for i in 0..input.enums.len() {
+        for gi in 0..input.enums[i].group.len() {
+            let gd = input.enums[i].group[gi]
+            if !seen_sdefs.contains(gd) && !seen_edefs.contains(gd) { fail BodyGap { reason: "missing enum group member in UnitInput" } }
+        }
+    }
+}
+
+/// Each const record's def, type and symbol, claimed into `seen_syms`: the defs a body's
+/// `LoadConstDef` may name.
+priv fn check_unit_consts(input: UnitInput, n_tys: u64, fail_by_sym: Map<str, u32>, mut seen_syms: Set<str>, mut has_derived: bool) -> std.IdSet fails { BodyGap } {
+    let n_consts = input.consts.len()
+    let max_k: u64 = 0u64
+    for i in 0..n_consts { bump_max_def(mut max_k, input.consts[i].def) }
+    let seen_k = def_id_set_new(max_k)
+    for i in 0..n_consts {
+        let kdef = input.consts[i].def
+        if !seen_k.insert(kdef) { fail BodyGap { reason: "duplicate const record in UnitInput" } }
+        check_ty_idx(input.consts[i].ty, n_tys, "const.ty")?
+        match input.consts[i].backing {
+            ConstBacking.BakedArray { len } => {
+                let BirTypeNode.Array { len: declared } = input.types[input.consts[i].ty.to_u64()] else { fail BodyGap { reason: "baked array requires a fixed array type" } }
+                if declared != len { fail BodyGap { reason: "baked array length differs from its unit type" } }
+            }
+            ConstBacking.BakedStruct => {
+                if !unit_struct_stageable(input.structs, input.types, input.consts[i].ty) {
+                    fail BodyGap { reason: "baked struct requires a non-union, non-interior-mutable struct type" }
+                }
+            }
+            ConstBacking.Unknown | ConstBacking.ZeroedTrap => ()
+        }
+        if fail_by_sym.contains_str(input.consts[i].const_sym.raw) { fail BodyGap { reason: "const symbol collides with fail_exit symbol: ${input.consts[i].const_sym.raw}" } }
+        claim_unique_sym_set(mut seen_syms, mut has_derived, input.consts[i].const_sym, "const")?
+        if input.consts[i].static_text is Option.Some && !(input.types[input.consts[i].ty.to_u64()] is BirTypeNode.Str) {
+            fail BodyGap { reason: "const record ${kdef.to_u64()} carries static_text for a non-str type" }
+        }
+        if input.consts[i].static_scalar is Option.Some(bits) && static_scalar_literal(bits, input.types[input.consts[i].ty.to_u64()]) is Option.None {
+            fail BodyGap { reason: "const record ${kdef.to_u64()} carries a scalar literal its type cannot spell" }
+        }
+    }
+    seen_k
+}
+
+priv fn check_unit_quotes(input: UnitInput, self_def: Option<u32>, callee_count: u64, seen_c: std.IdSet, seen_k: std.IdSet) -> std.IdSet fails { BodyGap } {
+    let n_q = input.quotes.len()
+    if n_q == 0u64 { return def_id_set_new(0u64) }
+    let def_cap: u64 = 1u64 + input.structs.len() + input.enums.len() + callee_count + input.consts.len() + input.services.len() * 2u64 + n_q + 4096u64
+    let max_q: u64 = 0u64
+    for i in 0..n_q { if input.quotes[i].def.to_u64() >= def_cap { fail BodyGap { reason: "quote def ${input.quotes[i].def.to_u64()} exceeds dense table bound in UnitInput" } }; bump_max_def(mut max_q, input.quotes[i].def) }
+    let seen_q = def_id_set_new(max_q)
+    for i in 0..n_q {
+        let qdef = input.quotes[i].def
+        if !seen_q.insert(qdef) { fail BodyGap { reason: "duplicate quote record in UnitInput" } }
+        if self_def is Option.Some(sd) && qdef == sd { fail BodyGap { reason: "quote record collides with self def in UnitInput" } }
+        if seen_c.contains(qdef) { fail BodyGap { reason: "quote record collides with callee def in UnitInput" } }
+        if seen_k.contains(qdef) { fail BodyGap { reason: "quote record collides with const def in UnitInput" } }
+    }
+    for i in 0..input.structs.len() {
+        if seen_q.contains(input.structs[i].def) { fail BodyGap { reason: "quote record collides with struct def in UnitInput" } }
+    }
+    for i in 0..input.enums.len() {
+        if seen_q.contains(input.enums[i].def) { fail BodyGap { reason: "quote record collides with enum def in UnitInput" } }
+    }
+    for i in 0..input.services.len() {
+        if seen_q.contains(input.services[i].slot) || seen_q.contains(input.services[i].target) {
+            fail BodyGap { reason: "quote record collides with service def in UnitInput" }
+        }
+    }
+    seen_q
+}
+
+/// `never_static_params` names only `ParamInout` parameters, and none of an `@export`, whose C
+/// callers pass any block.
+priv fn check_never_static_params(input: UnitInput) fails { BodyGap } {
+    let bits = input.never_static_params
+    if bits == 0 { return }
+    let inout = buf_inout_params(input.function)
+    if (bits | inout) != inout { fail BodyGap { reason: "never_static_params names a parameter that is not ParamInout" } }
+    if input.function.export_name is Option.Some { fail BodyGap { reason: "never_static_params on an @export function" } }
+}
+
+priv fn check_unit_leaves(input: UnitInput, self_def: u32, n_tys: u64, seen_c: std.IdSet, seen_k: std.IdSet, seen_q: std.IdSet, mut enum_rows: Map<u32, u64>, const_bufs: ConstBufIndex) fails { BodyGap } {
+    let nl = input.leaves.len()
+    if nl == 0 { return }
+    let nc = input.callees.len()
+    let callee_rows: Map<str, u64> = if nl > 1 {
+        let rows: Map<str, u64> = Map.with_capacity(nc)
+        for xi in 0..nc { rows.insert_str_view(input.callees[xi].syms.fn_sym.raw, xi) }
+        rows
+    } else { Map.new() }
+    let seen_leaves: Set<str> = Set.with_capacity(nl)
+    for li in 0..nl {
+        let lsym = input.leaves[li].sym
+        if lsym == input.self_sym.fn_sym.raw { fail BodyGap { reason: "leaf cannot be self_sym: $lsym" } }
+        if !seen_leaves.insert_str_view(lsym) { fail BodyGap { reason: "duplicate leaf in UnitInput: $lsym" } }
+        let ci: u64 = if nl > 1 {
+            callee_rows.lookup_str(lsym) ?? fail BodyGap { reason: "leaf sym not found in UnitInput.callees: $lsym" }
+        } else {
+            let found = for xi in 0..nc { if input.callees[xi].syms.fn_sym.raw == lsym { break xi } } else { nc }
+            if found == nc { fail BodyGap { reason: "leaf sym not found in UnitInput.callees: $lsym" } }
+            found
+        }
+        let lf = input.leaves[li].function
+        let callee = input.callees[ci]
+        match callee.signature_mismatch(lf) {
+            .None => ()
+            .Some(.Def | .ReturnType | .ParamCount) =>
+                fail BodyGap { reason: "leaf signature mismatches callee record: $lsym" }
+            .Some(.ParamType(index) | .ParamConvention(index)) =>
+                fail BodyGap { reason: "leaf parameter $index mismatches callee record: $lsym" }
+            .Some(.FailsDef) => fail BodyGap { reason: "leaf fails enum differs from its callee record: $lsym" }
+            .Some(.BodyFailsOnly) => fail BodyGap { reason: "leaf fails without a callee fails record: $lsym" }
+            .Some(.CalleeFailsOnly) => fail BodyGap { reason: "leaf callee record fails without a leaf fails type: $lsym" }
+        }
+        if !leaf_body_eligible(lf) { fail BodyGap { reason: "leaf body is not eligible for available_externally emission: $lsym" } }
+        if callee.cold { fail BodyGap { reason: "a @cold callee is never mirrored as a leaf: $lsym" } }
+        if unit_name_is_step_uncounted(callee.syms.unit_name) { fail BodyGap { reason: "a step-uncounted runtime boundary is never mirrored as a leaf: $lsym" } }
+        if unit_name_is_test_skip(callee.syms.unit_name) { fail BodyGap { reason: "std.rt.test_skip is never mirrored as a leaf: $lsym" } }
+        if lf.fails is .Some(lfen) {
+            check_result_enum(input.enums, mut enum_rows, lfen)?
+            check_variant_tys(lfen.variants, n_tys, "leaf.fails")?
+        }
+        if checks_requires(lf) != callee.caller_site { fail BodyGap { reason: "leaf caller_site mismatches callee record: $lsym" } }
+        check_fn_tys(lf, n_tys)?
+        check_unit_ops(input, lf, self_def, n_tys, seen_c, seen_k, seen_q, const_bufs)?
+    }
+}

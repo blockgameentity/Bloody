@@ -1,0 +1,634 @@
+namespace diff
+
+/// What one edit does: keep both sides, drop a run of A's lines, or add a run of B's.
+@derive(std.Eq, Copy)
+pub enum EditOp {
+    Equal
+    Delete
+    Insert
+}
+
+/// One maximal run of the same edit. `a_len` lines of A at 0-based line `a_start` are kept or
+/// dropped, and `b_len` lines of B at `b_start` are kept or added: a `Delete` has `b_len == 0`
+/// and an `Insert` has `a_len == 0`, so `a_len` and `b_len` sum to each side's line count.
+@derive(std.Eq, Copy)
+pub struct Edit {
+    pub op: EditOp
+    pub a_start: u64
+    pub a_len: u64
+    pub b_start: u64
+    pub b_len: u64
+}
+
+/// A unified hunk: one change group with its context, and the 1-based starts the `@@` header
+/// prints. A side with no lines in the hunk starts at the line before it, as `diff -u` writes it.
+pub struct Hunk {
+    pub a_start: u64
+    pub a_count: u64
+    pub b_start: u64
+    pub b_count: u64
+    pub edits: Vec<Edit>
+}
+
+/// How many lines each side gained, lost and kept.
+@derive(Copy)
+pub struct Stats {
+    pub added: u64
+    pub deleted: u64
+    pub equal: u64
+}
+
+/// The work one diff may still spend: decremented by every frontier step and every anchor pass,
+/// so a pair of files sharing nothing runs out of budget instead of quadratic time.
+@derive(Copy)
+priv struct Work {
+    priv steps: u64
+}
+
+@derive(Copy)
+priv struct Anchor {
+    priv ai: u64
+    priv bi: u64
+}
+
+/// Outcome of the patience anchor probe over `[a0, a1)` vs `[b0, b1)`.
+priv enum AnchorResult {
+    /// Non-empty strictly increasing anchor chain (both `ai` and `bi` increase).
+    Found { anchors: Vec<Anchor> }
+    /// Zero line hashes overlapped between the two ranges, so no lines can match.
+    NoneShared
+    /// Range skipped (small/budget/size) or hashes overlapped without any unique pair.
+    NoUnique
+}
+
+/// Maximum depth of the patience fallback on a small or retried range.
+priv const MAX_D: u64 = 3000
+
+/// Frontier steps one diff may spend before every remaining range is replaced whole.
+priv const WORK_BUDGET: u64 = 8000000
+
+/// Global work ceiling for standard reports, independent of patience anchoring.
+priv const REPORT_BUDGET: u64 = 1_500_000_000
+
+/// Max steps one heuristic-miss exact probe may spend (~d = 1000), and the budget floor kept in
+/// reserve so hopeless duplicate-heavy ranges can never starve later ranges in the same diff.
+priv const RETRY_PROBE_MAX: u64 = 2000000
+priv const RETRY_RESERVE: u64 = WORK_BUDGET / 2
+
+/// How deep ranges may split before the remainder is replaced whole.
+priv const MAX_DEPTH: u64 = 24
+
+/// The smallest range worth anchoring. Below it Myers alone decides, and its answer is the one
+/// `diff -u` prints; above it the ranges are big enough that patience anchors both keep the
+/// search linear and read better on duplicate-heavy files, where GNU's own heuristics also
+/// diverge from a plain Myers script.
+priv const ANCHOR_MIN: u64 = 2000
+
+priv const NONE: u64 = std.u64.MAX
+
+/// Minimum trimmed prefix + suffix bytes before skipping `split_lines` on untouched edges.
+priv const TRIM_MIN_BYTES: u64 = 4096
+
+/// 4-byte open-addressed anchor slot flags (`0` = empty; bits 0..29 = 1-based index).
+priv const SLOT_DUP: u32 = 0x8000_0000u32
+priv const SLOT_MATCH: u32 = 0x4000_0000u32
+priv const SLOT_VAL_MASK: u32 = 0x3fff_ffffu32
+priv const SLOT_LIMIT: u64 = 0x3fff_ffffu64
+
+/// Steele & Vigna (2021) spectral-optimal 64-bit multiplier for high-bit Fibonacci indexing.
+priv const HASH_MIX: u64 = 0xd134_2543_de82_ef95u64
+
+@inline
+priv fn emit(mut out: Vec<Edit>, op: EditOp, a_start: u64, a_len: u64, b_start: u64, b_len: u64) {
+    out.push(Edit { op: op, a_start: a_start, a_len: a_len, b_start: b_start, b_len: b_len })
+}
+
+
+/// The line edits between two byte strings, in order, each run maximal. Prefix and suffix lines
+/// that agree are compared as raw bytes and skipped first, so the usual one-edit-in-a-big-file
+/// case never hashes the unchanged edges or reaches the search.
+pub fn diff_lines(a: [u8], b: [u8]) -> Vec<Edit> {
+    if a.len < TRIM_MIN_BYTES || b.len < TRIM_MIN_BYTES {
+        if a.len == b.len && std.bytes.eq(a, b) {
+            let n = line_count(a)
+            let out: Vec<Edit> = []
+            if n > 0 { emit(mut out, EditOp.Equal, 0, n, 0, n) }
+            return out
+        }
+        return editor_script(a, b)
+    }
+    // Count newlines in the same SIMD pass as prefix/suffix matching so identical and
+    // lightly-edited files touch their untouched edges only once.
+    let (raw_pref, pref_lines) = common_prefix_with_lines(a, b)
+    if raw_pref == a.len && raw_pref == b.len {
+        let n = if a[a.len - 1] == '\n' { pref_lines } else { pref_lines + 1 }
+        let out: Vec<Edit> = []
+        if n > 0 { emit(mut out, EditOp.Equal, 0, n, 0, n) }
+        return out
+    }
+    let pref = snap_prefix_line(a, raw_pref)
+    let (suf, suf_nl) = common_suffix_lines_counted(a, b, pref)
+    if pref + suf >= TRIM_MIN_BYTES {
+        let a_end = a.len - suf
+        let b_end = b.len - suf
+        let suf_lines = if suf == 0 { 0 } else if a[a.len - 1] == '\n' { suf_nl } else { suf_nl + 1 }
+        let ma = a[pref..a_end]
+        let mb = b[pref..b_end]
+        let mid = editor_script(ma, mb)
+        let out: Vec<Edit> = Vec.with_capacity<Edit>(mid.len() + 2)
+        if pref_lines > 0 {
+            emit(mut out, EditOp.Equal, 0, pref_lines, 0, pref_lines)
+        }
+        for k in 0..mid.len() {
+            let e = mid[k]
+            if e.op == EditOp.Equal && out.len() > 0 && out[out.len() - 1].op == EditOp.Equal {
+                let last = out.len() - 1
+                out[last].a_len += e.a_len
+                out[last].b_len += e.b_len
+            } else {
+                emit(mut out, e.op, e.a_start + pref_lines, e.a_len, e.b_start + pref_lines, e.b_len)
+            }
+        }
+        if suf_lines > 0 {
+            if out.len() > 0 && out[out.len() - 1].op == EditOp.Equal {
+                let last = out.len() - 1
+                out[last].a_len += suf_lines
+                out[last].b_len += suf_lines
+            } else {
+                let last = mid[mid.len() - 1]
+                emit(mut out, EditOp.Equal, pref_lines + last.a_start + last.a_len, suf_lines,
+                     pref_lines + last.b_start + last.b_len, suf_lines)
+            }
+        }
+        return out
+    }
+    editor_script(a, b)
+}
+
+/// Recursive patience keeps one chain per active level. A child may reuse
+/// the table and LIS piles immediately; return its chain only after walking it.
+priv struct AnchorPool {
+    priv table: Vec<u32> = []
+    priv chains: Vec<Vec<Anchor>> = []
+    priv piles: Piles = Piles {}
+}
+
+priv struct RangeScratch {
+    priv anchors: AnchorPool = AnchorPool {}
+    priv dict: Dictionary = Dictionary { slots: [], items: [] }
+    priv classes: ClassScratch = ClassScratch {}
+}
+
+/// `diff_lines` over files that are already split, for a caller that needs the lines too.
+priv fn diff_prepared(a: [u8], la: Lines, b: [u8], lb: Lines) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let work = Work { steps: WORK_BUDGET }
+    let vf: Vec<i32> = []
+    let vb: Vec<i32> = []
+    let scratch = RangeScratch {}
+    diff_range(a, la, b, lb, 0, la.len(), 0, lb.len(), mut out, mut work, MAX_DEPTH, mut vf, mut vb, mut scratch)
+    merge_edits(move out)
+}
+
+/// Diffs `[a0, a1)` of `la` against `[b0, b1)` of `lb`, appending to `out`. Strips the agreeing
+/// prefix and suffix, then anchors the middle on lines that are unique to both files and recurses
+/// between them; a large middle with zero unique anchors compacts unmatched lines into exact
+/// `u32` equivalence classes and runs Myers with a bounded diagonal peel so pathological
+/// duplicate-heavy inputs stay fast and accurate.
+priv fn diff_range(a: [u8], la: Lines, b: [u8], lb: Lines, a0: u64, a1: u64, b0: u64, b1: u64,
+                   mut out: Vec<Edit>, mut work: Work, depth: u64, mut vf: Vec<i32>, mut vb: Vec<i32>, mut scratch: RangeScratch) {
+    let sa = a0
+    let sb = b0
+    while sa < a1 && sb < b1 && la.same(a, sa, lb, b, sb) {
+        sa += 1
+        sb += 1
+    }
+    let ea = a1
+    let eb = b1
+    while ea > sa && eb > sb && la.same(a, ea - 1, lb, b, eb - 1) {
+        ea -= 1
+        eb -= 1
+    }
+    if sa > a0 { emit(mut out, EditOp.Equal, a0, sa - a0, b0, sb - b0) }
+    if sa == ea {
+        if eb > sb { emit(mut out, EditOp.Insert, sa, 0, sb, eb - sb) }
+    } else if sb == eb {
+        emit(mut out, EditOp.Delete, sa, ea - sa, sb, 0)
+    } else if depth == 0 || work.steps == 0 {
+        emit(mut out, EditOp.Delete, sa, ea - sa, sb, 0)
+        emit(mut out, EditOp.Insert, ea, 0, sb, eb - sb)
+    } else {
+        match find_anchors(a, la, b, lb, sa, ea, sb, eb, mut work, mut scratch.anchors) {
+            AnchorResult.Found { anchors } => {
+                let pa = sa
+                let pb = sb
+                let run_a = sa
+                let run_b = sb
+                let run_len: u64 = 0
+                for k in 0..anchors.len() {
+                    let an = anchors[k]
+                    while pa < an.ai && pb < an.bi && la.same(a, pa, lb, b, pb) {
+                        if run_len == 0 {
+                            run_a = pa
+                            run_b = pb
+                        }
+                        run_len += 1
+                        pa += 1
+                        pb += 1
+                    }
+                    if an.ai == pa && an.bi == pb {
+                        if run_len == 0 {
+                            run_a = an.ai
+                            run_b = an.bi
+                        }
+                        run_len += 1
+                    } else {
+                        if run_len > 0 {
+                            emit(mut out, EditOp.Equal, run_a, run_len, run_b, run_len)
+                            run_len = 0
+                        }
+                        diff_range(a, la, b, lb, pa, an.ai, pb, an.bi, mut out, mut work, depth - 1, mut vf, mut vb, mut scratch)
+                        run_a = an.ai
+                        run_b = an.bi
+                        run_len = 1
+                    }
+                    pa = an.ai + 1
+                    pb = an.bi + 1
+                }
+                if run_len > 0 {
+                    emit(mut out, EditOp.Equal, run_a, run_len, run_b, run_len)
+                }
+                if pa < ea || pb < eb {
+                    diff_range(a, la, b, lb, pa, ea, pb, eb, mut out, mut work, depth - 1, mut vf, mut vb, mut scratch)
+                }
+                scratch.anchors.chains.push(move anchors)
+            },
+            AnchorResult.NoneShared => {
+                emit(mut out, EditOp.Delete, sa, ea - sa, sb, 0)
+                emit(mut out, EditOp.Insert, ea, 0, sb, eb - sb)
+            },
+            AnchorResult.NoUnique => {
+                let gn = ea - sa
+                let gm = eb - sb
+                let disjoint = (gn == 1 && gm <= 2) || (gn <= 2 && gm == 1)
+                if !disjoint && gn <= 64 && gm <= 64 && gn * gm <= 64 {
+                    disjoint = true
+                    let ah = la.hashes.view_of()
+                    let bh = lb.hashes.view_of()
+                    let ai = sa
+                    while ai < ea && disjoint {
+                        let h = ah[ai]
+                        let bi = sb
+                        while bi < eb {
+                            if bh[bi] == h { disjoint = false; break }
+                            bi += 1
+                        }
+                        ai += 1
+                    }
+                }
+                if disjoint {
+                    emit(mut out, EditOp.Delete, sa, gn, sb, 0)
+                    emit(mut out, EditOp.Insert, ea, 0, sb, gm)
+                } else {
+                    class_range_into(a, la.starts.view_of()[sa..ea + 1], b, lb.starts.view_of()[sb..eb + 1],
+                                sa, sb, .Bounded, mut out, mut work, mut vf, mut vb, mut scratch.dict, mut scratch.classes)
+                }
+            },
+        }
+    }
+    if eb < b1 { emit(mut out, EditOp.Equal, ea, a1 - ea, eb, b1 - eb) }
+}
+
+/// Lines that appear exactly once in each side, paired in a compact 4-byte open-addressed hash
+/// table (zero sorting) and thinned to the longest run that keeps both files' order. Every hash
+/// pair is confirmed against the bytes. Also detects zero hash overlap so disjoint ranges skip
+/// Myers immediately.
+@overflow(wrap)
+priv fn find_anchors(a: [u8], la: Lines, b: [u8], lb: Lines, a0: u64, a1: u64, b0: u64, b1: u64, mut work: Work, mut pool: AnchorPool) -> AnchorResult {
+    let n = a1 - a0
+    let m = b1 - b0
+    if n + m < ANCHOR_MIN || work.steps < n + m || n >= SLOT_LIMIT || m >= SLOT_LIMIT {
+        return AnchorResult.NoUnique
+    }
+    work.steps -= n + m
+    // Power-of-two capacity with load <= 50% (`cap >= 2 * n`), at least 16 slots.
+    let need = n << 1
+    let cap: u64 = 16
+    let bits: u64 = 4
+    while cap < need {
+        cap <<= 1
+        bits += 1
+    }
+    let mask = cap - 1
+    let shift = 64 - bits
+    if pool.table.len() < cap { pool.table = Vec.filled(cap, 0u32) }
+    else {
+        let clr = pool.table.slice_mut(0, cap)
+        for item in mut clr { item = 0u32 }
+    }
+    let ah = la.hashes.view_of()[a0..a1]
+    let bh = lb.hashes.view_of()[b0..b1]
+    let tbl = pool.table.slice_mut(0, cap)
+    // Pass 1: index every line hash in A (`0` = empty, low 30 bits = 1-based offset in `[a0, a1)`).
+    if tbl.len == cap && (cap & mask) == 0 {
+        for off in 0..ah.len {
+            let h = ah[off]
+            let s = (h.wrapping_mul(HASH_MIX) >> shift) & mask
+            loop {
+                let raw = tbl[s]
+                if raw == 0u32 {
+                    tbl[s] = (off + 1).to_u32()
+                    break
+                }
+                let prev_off = ((raw & SLOT_VAL_MASK) - 1u32).to_u64()
+                if ah[prev_off] == h {
+                    if (raw & SLOT_DUP) == 0u32 { tbl[s] = raw | SLOT_DUP }
+                    break
+                }
+                s = (s + 1) & mask
+            }
+        }
+    }
+    // Pass 2: probe B in ascending order, emitting unique matches already sorted by `bi`.
+    let max_cand = if n < m { n } else { m }
+    let shared_hash = false
+    let cand: Vec<Anchor> = pool.chains.pop() ?? []
+    cand.clear()
+    if tbl.len == cap && (cap & mask) == 0 {
+        for off in 0..bh.len {
+            let h = bh[off]
+            let s = (h.wrapping_mul(HASH_MIX) >> shift) & mask
+            loop {
+                let raw = tbl[s]
+                if raw == 0u32 { break }
+                if (raw & SLOT_MATCH) == 0u32 {
+                    let a_off = ((raw & SLOT_VAL_MASK) - 1u32).to_u64()
+                    if ah[a_off] == h {
+                        shared_hash = true
+                        if raw < SLOT_DUP {
+                            let pos = cand.len()
+                            if pos == 0 { cand.reserve(max_cand) }
+                            cand.push(Anchor { ai: a0 + a_off, bi: b0 + off })
+                            tbl[s] = (pos + 1).to_u32() | SLOT_MATCH
+                        }
+                        break
+                    }
+                } else {
+                    let pos = ((raw & SLOT_VAL_MASK) - 1u32).to_u64()
+                    let a_off = cand[pos].ai - a0
+                    if ah[a_off] == h {
+                        shared_hash = true
+                        cand[pos].bi = NONE
+                        tbl[s] = (a_off + 1).to_u32() | SLOT_DUP
+                        break
+                    }
+                }
+                s = (s + 1) & mask
+            }
+        }
+    }
+    if cand.len() == 0 {
+        pool.chains.push(move cand)
+        return if shared_hash { AnchorResult.NoUnique } else { AnchorResult.NoneShared }
+    }
+    // Pass 3: drop B-duplicates and hash collisions, confirm contiguous anchor runs with a single
+    // bulk `std.bytes.eq` (falling back per-line only on a hash collision), and skip LIS when
+    // `ai` is already strictly increasing (the common case when no blocks moved).
+    let write: u64 = 0
+    let monotonic = true
+    let last_ai: u64 = 0
+    let cn = cand.len()
+    let k: u64 = 0
+    while k < cn {
+        let first = cand[k]
+        if first.bi == NONE {
+            k += 1
+            continue
+        }
+        let r = k + 1
+        while r < cn && cand[r].ai == first.ai + (r - k) && cand[r].bi == first.bi + (r - k) {
+            r += 1
+        }
+        let rlen = r - k
+        let sa = la.starts[first.ai]
+        let ea = la.starts[first.ai + rlen]
+        let sb = lb.starts[first.bi]
+        let eb = lb.starts[first.bi + rlen]
+        if ea - sa == eb - sb && bytes_eq_inline(a[sa..ea], b[sb..eb]) {
+            if write > 0 && first.ai <= last_ai { monotonic = false }
+            last_ai = first.ai + rlen - 1
+            if write != k {
+                for t in k..r {
+                    cand[write] = cand[t]
+                    write += 1
+                }
+            } else {
+                write = r
+            }
+        } else {
+            for t in k..r {
+                let an = cand[t]
+                if !same_bytes(la, a, an.ai, lb, b, an.bi) { continue }
+                if write > 0 && an.ai <= last_ai { monotonic = false }
+                last_ai = an.ai
+                if write != t { cand[write] = an }
+                write += 1
+            }
+        }
+        k = r
+    }
+    if write == 0 {
+        pool.chains.push(move cand)
+        return AnchorResult.NoUnique
+    }
+    cand.truncate(write)
+    if monotonic { return AnchorResult.Found { anchors: cand } }
+    longest_increasing_ai(mut cand, mut pool.piles)
+    AnchorResult.Found { anchors: cand }
+}
+
+priv struct Piles {
+    priv tails: Vec<u64> = []
+    priv values: Vec<u64> = []
+    priv prev: Vec<u64> = []
+}
+
+/// The longest subsequence of `items` (ordered by `bi`) whose `ai` strictly increases, by
+/// patience piles: every file line at most once, in one pass. Uses a dense `tail_vals` row to
+/// avoid indirect indexing during binary search and an O(1) tail fast path for in-order runs.
+@overflow(wrap)
+priv fn longest_increasing_ai(mut items: Vec<Anchor>, mut piles: Piles) {
+    let n = items.len()
+    if n == 0 { return }
+    if piles.tails.len() < n {
+        piles.tails = Vec.filled(n, 0u64)
+        piles.values = Vec.filled(n, 0u64)
+        piles.prev = Vec.filled(n, NONE)
+    }
+    let tails = piles.tails.slice_mut(0, n)
+    let values = piles.values.slice_mut(0, n)
+    let prev = piles.prev.slice_mut(0, n)
+    let it = items.slice_mut(0, n)
+    let tlen: u64 = 0
+    if tails.len == n && values.len == n && prev.len == n && it.len == n {
+        for i in 0..n {
+            let ai = it[i].ai
+            if tlen == 0 || values[tlen - 1] < ai {
+                prev[i] = if tlen > 0 { tails[tlen - 1] } else { NONE }
+                tails[tlen] = i
+                values[tlen] = ai
+                tlen += 1
+            } else {
+                let lo: u64 = 0
+                let hi: u64 = tlen
+                while lo < hi {
+                    let mid = lo + ((hi - lo) >> 1)
+                    if values[mid] < ai { lo = mid + 1 } else { hi = mid }
+                }
+                prev[i] = if lo > 0 { tails[lo - 1] } else { NONE }
+                tails[lo] = i
+                values[lo] = ai
+            }
+        }
+        let k = tails[tlen - 1]
+        let at = tlen
+        while k != NONE {
+            at -= 1
+            tails[at] = k
+            k = prev[k]
+        }
+        for i in 0..tlen { it[i] = it[tails[i]] }
+    }
+    items.truncate(tlen)
+}
+
+/// Joins the edits between two equal runs into one delete and one insert, deletions first, and
+/// joins equal runs that touch. That is the shape `diff -u` prints, and it keeps the script the
+/// search found: a change block still drops exactly the lines it dropped and adds what it added.
+priv fn is_merged(edits: Vec<Edit>) -> bool {
+    let n = edits.len()
+    for i in 0..n {
+        let e = edits[i]
+        if e.op == EditOp.Equal {
+            if e.a_len == 0 || (i + 1 < n && edits[i + 1].op == EditOp.Equal) { return false }
+        } else if e.op == EditOp.Delete {
+            if e.a_len == 0 || (i + 1 < n && edits[i + 1].op == EditOp.Delete) { return false }
+        } else if e.b_len == 0 || (i + 1 < n && edits[i + 1].op != EditOp.Equal) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn merge_edits(move edits: Vec<Edit>) -> Vec<Edit> {
+    if is_merged(edits) { return edits }
+    let out: Vec<Edit> = []
+    merge_into(edits, mut out)
+    out
+}
+
+priv fn merge_into(edits: Vec<Edit>, mut out: Vec<Edit>) {
+    out.clear()
+    out.reserve(edits.len())
+    let k: u64 = 0
+    while k < edits.len() {
+        let e = edits[k]
+        if e.op == EditOp.Equal {
+            if e.a_len > 0 {
+                if out.len() > 0 && out[out.len() - 1].op == EditOp.Equal {
+                    let last = out.len() - 1
+                    out[last].a_len += e.a_len
+                    out[last].b_len += e.b_len
+                } else {
+                    out.push(e)
+                }
+            }
+            k += 1
+        } else {
+            let a_start = e.a_start
+            let b_start = e.b_start
+            let a_len: u64 = 0
+            let b_len: u64 = 0
+            while k < edits.len() && (edits[k].op != EditOp.Equal || edits[k].a_len == 0) {
+                a_len += edits[k].a_len
+                b_len += edits[k].b_len
+                k += 1
+            }
+            if a_len > 0 { emit(mut out, EditOp.Delete, a_start, a_len, b_start, 0) }
+            if b_len > 0 { emit(mut out, EditOp.Insert, a_start + a_len, 0, b_start, b_len) }
+        }
+    }
+}
+
+/// Lines added, removed and kept.
+pub fn stats(edits: [Edit]) -> Stats {
+    let s = Stats { added: 0, deleted: 0, equal: 0 }
+    for i in 0..edits.len {
+        match edits[i].op {
+            EditOp.Equal => s.equal += edits[i].a_len,
+            EditOp.Delete => s.deleted += edits[i].a_len,
+            EditOp.Insert => s.added += edits[i].b_len,
+        }
+    }
+    s
+}
+
+/// Exclusive end index of the change group starting at `from` (`edits[from].op != EditOp.Equal`),
+/// absorbing subsequent changes separated by at most `gap` unchanged lines.
+priv fn next_hunk_end(edits: [Edit], from: u64, gap: u64) -> u64 {
+    let last = from
+    let j = from + 1
+    while j < edits.len {
+        if edits[j].op != EditOp.Equal {
+            last = j
+            j += 1
+        } else if edits[j].a_len > gap {
+            break
+        } else {
+            j += 1
+        }
+    }
+    last + 1
+}
+
+@inline(always)
+pub fn context_gap(context: u64) -> u64 {
+    if context > std.u64.MAX / 2 { std.u64.MAX } else { context * 2 }
+}
+
+/// Groups `edits` into unified hunks: each change group with up to `context` unchanged lines
+/// around it, and change groups no more than `2 * context` unchanged lines apart joined into one
+/// hunk, which is where `diff -u` draws its `@@` lines.
+pub fn group_hunks(edits: [Edit], context: u64) -> Vec<Hunk> {
+    let hunks: Vec<Hunk> = []
+    // `-U` reaches here from the command line: two of any context that fits a u64 saturates
+    // instead of trapping.
+    let gap = context_gap(context)
+    let i: u64 = 0
+    while i < edits.len {
+        if edits[i].op == EditOp.Equal {
+            i += 1
+        } else {
+            let to = next_hunk_end(edits, i, gap)
+            hunks.push(make_hunk(edits, i, to, context))
+            i = to
+        }
+    }
+    hunks
+}
+
+priv fn make_hunk(edits: [Edit], from: u64, to: u64, context: u64) -> Hunk {
+    let h = section(edits, from, to, context)
+    let parts = Vec.with_capacity<Edit>(h.parts())
+    for k in 0..h.parts() {
+        let e = h.part(edits, k)
+        if e.a_len + e.b_len > 0 { parts.push(e) }
+    }
+    Hunk {
+        a_start: if h.a0 == h.a1 { h.a0 } else { h.a0 + 1 },
+        a_count: h.a1 - h.a0,
+        b_start: if h.b0 == h.b1 { h.b0 } else { h.b0 + 1 },
+        b_count: h.b1 - h.b0,
+        edits: parts,
+    }
+}

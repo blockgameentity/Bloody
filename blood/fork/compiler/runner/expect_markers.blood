@@ -1,0 +1,275 @@
+/// Shared test-output marker detection, `std.test.expect_at` payload decoding and comparison
+/// framing, and single-pass stripping for `std.test.expect_at`, `std.test.fail_tagged`, and framed
+/// `std.test.fail_msg` / `assert_msg` records.
+namespace blood.runner
+
+/// Line-terminating ASCII RS sentinel written immediately before each expect mismatch record so
+/// an unterminated prior stderr fragment cannot fuse onto the record's `<file>:<line>` prefix.
+pub const EXPECT_LEAD: str = "\x1eBLOOD_EXPECT_BEGIN\x1e"
+
+/// Unambiguous ASCII RS/US marker prefix emitted by `std.test.expect_at`.
+pub const EXPECT_MARKER: str = "\x1eBLOOD_EXPECT_V2\x1f"
+
+/// Combined `got + want` byte ceiling for framing and rendering multiline `std.test.expect` diffs.
+pub const EXPECT_DIFF_MAX_INPUT_BYTES: u64 = 262_144
+
+/// Upper bound on `<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e` for inputs within
+/// [[EXPECT_DIFF_MAX_INPUT_BYTES]] (2x hex plus two decimal `u64` lengths and four delimiters).
+priv const EXPECT_DIFF_MAX_PAYLOAD_BYTES: u64 = EXPECT_DIFF_MAX_INPUT_BYTES * 2 + 64
+
+priv const EXPECT_ASSERT_FAIL_IN: str = "blood failure: assert failed in "
+priv const EXPECT_CMP_LABEL: str = "expect: "
+priv const EXPECT_CMP_MID: str = "\" != \""
+
+/// Error returned when a `BLOOD_EXPECT_V2` payload is truncated, malformed, or invalid UTF-8.
+@derive(Eq)
+pub struct ExpectPayloadError {
+    pub message: str
+}
+
+impl std.Show for ExpectPayloadError {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// Return true when `text` carries an expect record marker, its begin sentinel, an inline
+/// `std.test.fail_tagged` prefix (raw, native `\x1e`/`\x1f`, or JSON `\u001e`/`\u001f`), or a
+/// `std.test.fail_msg` / `assert_msg` prefix via [[has_fail_msg_marker]] (raw or native
+/// `\x1e`/`\x1f`-escaped hex only, not JSON `\u001e`).
+pub fn has_expect_marker(text: str) -> bool {
+    text.contains(EXPECT_MARKER) || text.contains(EXPECT_LEAD) || has_fail_tag_marker(text) || has_fail_msg_marker(text)
+}
+
+priv fn decode_expect_hex_utf8(hex: str) -> str fails { ExpectPayloadError } {
+    if (hex.len() & 1) != 0 { fail ExpectPayloadError { message: "odd-length hex payload" } }
+    if !std.enc.is_lower_hex(hex) { fail ExpectPayloadError { message: "invalid lowercase hex digit" } }
+    let raw = try { std.enc.hex_decode_vec(hex)? } catch {
+        std.Malformed { .. } => fail ExpectPayloadError { message: "malformed hex payload" }
+    }
+    try { std.bytes.to_str(raw.view_of())? } catch {
+        std.Malformed { .. } => fail ExpectPayloadError { message: "invalid UTF-8 in expect payload" }
+    }
+}
+
+priv fn decode_expect_len_hex(len_str: str, hex: str, label: str) -> str fails { ExpectPayloadError } {
+    if len_str.len() == 0 {
+        fail ExpectPayloadError { message: "empty ${label} byte length in expect payload" }
+    }
+    let byte_len: u64 = try { std.num.parse_u64(len_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail ExpectPayloadError { message: "malformed ${label} byte length `${len_str}`" }
+        }
+    }
+    let hex_len = hex.len()
+    if (hex_len & 1) != 0 || byte_len != hex_len / 2 {
+        fail ExpectPayloadError { message: "expect ${label} payload length mismatch (declared ${byte_len} bytes, got ${hex_len} hex digits)" }
+    }
+    decode_expect_hex_utf8(hex)?
+}
+
+/// Decode `<got-len>\x1f<got-hex>\x1f<want-len>\x1f<want-hex>\x1e` into `(got, want)`, rejecting
+/// missing/extra delimiters, mismatched lengths, non-lowercase hex, and ill-formed UTF-8.
+pub fn parse_expect_payload(payload: str) -> (str, str) fails { ExpectPayloadError } {
+    if payload.len() == 0 || payload.byte(payload.len() - 1) != 0x1eu8 {
+        fail ExpectPayloadError { message: "missing closing record delimiter (truncated or trailing output)" }
+    }
+    let inner = payload[0..(payload.len() - 1)]
+    let n = inner.len()
+    let us1 = inner.find_byte_in(0, n, 0x1fu8)
+    if us1 >= n { fail ExpectPayloadError { message: "missing byte-length delimiter in expect payload" } }
+    let us2 = if us1 + 1 < n { inner.find_byte_in(us1 + 1, n, 0x1fu8) } else { n }
+    if us2 >= n { fail ExpectPayloadError { message: "missing expected-value delimiter in expect payload" } }
+    let us3 = if us2 + 1 < n { inner.find_byte_in(us2 + 1, n, 0x1fu8) } else { n }
+    if us3 >= n { fail ExpectPayloadError { message: "missing expected-value byte-length delimiter in expect payload" } }
+    if us3 + 1 < n && inner.find_byte_in(us3 + 1, n, 0x1fu8) < n {
+        fail ExpectPayloadError { message: "unexpected extra delimiter in expect payload" }
+    }
+    let got = decode_expect_len_hex(inner[0..us1], inner[(us1 + 1)..us2], "actual")?
+    let want = decode_expect_len_hex(inner[(us2 + 1)..us3], inner[(us3 + 1)..n], "expected")?
+    (got, want)
+}
+
+priv fn expect_line_start(bytes: [u8], to: u64) -> u64 {
+    match std.bytes.rfind_byte(bytes[0..to], '\n') { .Some(i) => i + 1, .None => 0 }
+}
+
+priv fn expect_trim_cr(bytes: [u8], from: u64, to: u64) -> u64 {
+    if to > from && bytes[to - 1] == '\r' { to - 1 } else { to }
+}
+
+/// Locate the last raw [[EXPECT_MARKER]] line immediately preceded by [[EXPECT_LEAD]] and followed
+/// by a `blood failure: assert failed in ...assert_eq_str...` header, returning
+/// `(marker_from, mk_at, marker_to, body_from)`. Anchors on the last raw marker because
+/// `@__blood_rt_write_err_escaped` keeps raw `\n` in operands while escaping `0x1e`. Rejects
+/// payloads above `EXPECT_DIFF_MAX_PAYLOAD_BYTES` before any caller allocates or decodes hex.
+priv fn locate_last_expect_header(bytes: [u8]) -> Option<(u64, u64, u64, u64)> {
+    let n = bytes.len
+    let mk_at = std.bytes.rfind(bytes, EXPECT_MARKER) ?? return .None
+    let marker_from = expect_line_start(bytes, mk_at)
+    if marker_from == 0 { return .None }
+    let marker_end = std.bytes.find_byte(bytes, mk_at, n, '\n')
+    if marker_end >= n { return .None }
+    let lead_end = marker_from - 1
+    let lead_from = expect_line_start(bytes, lead_end)
+    let lead_to = expect_trim_cr(bytes, lead_from, lead_end)
+    if !std.bytes.ends_with(bytes[lead_from..lead_to], EXPECT_LEAD) { return .None }
+    let marker_to = expect_trim_cr(bytes, marker_from, marker_end)
+    let payload_from = mk_at + EXPECT_MARKER.len()
+    if marker_to < payload_from || marker_to - payload_from > EXPECT_DIFF_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let fail_at = marker_end + 1
+    if !std.bytes.starts_with(bytes[fail_at..n], EXPECT_ASSERT_FAIL_IN) { return .None }
+    let sym_from = fail_at + EXPECT_ASSERT_FAIL_IN.len()
+    let hdr_nl = std.bytes.find_byte(bytes, sym_from, n, '\n')
+    if hdr_nl >= n || std.bytes.find(bytes, sym_from, hdr_nl, "assert_eq_str") >= hdr_nl {
+        return .None
+    }
+    .Some((marker_from, mk_at, marker_to, hdr_nl + 1))
+}
+
+/// Match `plain` encoded by `@__blood_rt_write_err_escaped` starting at `bytes[start]` using
+/// [[next_native_escaped_unit]], returning the wire byte offset immediately after the match.
+priv fn match_native_escaped_str(bytes: [u8], start: u64, plain: str) -> Option<u64> {
+    if start > bytes.len { return .None }
+    let p = start
+    let i: u64 = 0
+    let n = plain.len()
+    while i < n {
+        let (unit, len, next_p) = next_native_escaped_unit(bytes, p, bytes.len) ?? return .None
+        if len > n - i { return .None }
+        for k: u64 in 0..len {
+            if unit[k] != plain.byte(i + k) { return .None }
+        }
+        p = next_p
+        i += len
+    }
+    .Some(p)
+}
+
+priv fn bound_expect_tail(tail: [u8]) -> str {
+    if tail.len == 0 { return "" }
+    let eol = if std.bytes.starts_with(tail, "\r\n") { "\r\n" } else { "\n" }
+    let rest = tail[eol.len()..tail.len]
+    if rest.len == 0 { return eol }
+    let has_nl = rest[rest.len - 1] == '\n'
+    let body_len = if has_nl { rest.len - 1 } else { rest.len }
+    let sample = native_output_text(rest[0..std.num.min<u64>(body_len, NATIVE_MSG_MAX_BYTES)])
+    let bounded = if body_len <= NATIVE_MSG_MAX_BYTES && sample.len() <= NATIVE_MSG_MAX_BYTES {
+        sample
+    } else {
+        truncate_native_utf8(sample, body_len)
+    }
+    if has_nl { "${eol}${bounded}\n" } else { "${eol}${bounded}" }
+}
+
+/// Identify a multiline native `std.test.expect` comparison in raw `bytes` before
+/// `bound_native_assert_message` formats or truncates it, verifying the exact
+/// `@__blood_rt_write_err_escaped` operands against the decoded `BLOOD_EXPECT_V2` record. Returns
+/// the decoded UTF-8 message (with the bounded fallback comparison and any preceding or trailing
+/// output preserved) plus its typed [[blood.drive_core.ExpectFrame]] offsets in that message.
+priv fn frame_native_expect_message(bytes: [u8]) -> Option<(str, blood.drive_core.ExpectFrame)> {
+    let (raw_mk_from, mk_at, raw_mk_to, cmp_from) = locate_last_expect_header(bytes) ?? return .None
+    let payload = std.bytes.to_str(bytes[(mk_at + EXPECT_MARKER.len())..raw_mk_to]) ?? return .None
+    let (got, want) = parse_expect_payload(payload) ?? return .None
+    if got == want || (!got.contains("\n") && !want.contains("\n")) { return .None }
+    if want.len() > EXPECT_DIFF_MAX_INPUT_BYTES || got.len() > EXPECT_DIFF_MAX_INPUT_BYTES - want.len() {
+        return .None
+    }
+    let n = bytes.len
+    if cmp_from >= n || bytes[cmp_from] != '"' { return .None }
+    let lhs_from = cmp_from + 1
+    if !std.bytes.starts_with(bytes[lhs_from..n], EXPECT_CMP_LABEL) { return .None }
+    let got_to = match_native_escaped_str(bytes, lhs_from + EXPECT_CMP_LABEL.len(), got) ?? return .None
+    if !std.bytes.starts_with(bytes[got_to..n], EXPECT_CMP_MID) { return .None }
+    let rhs_from = got_to + EXPECT_CMP_MID.len()
+    if !std.bytes.starts_with(bytes[rhs_from..n], EXPECT_CMP_LABEL) { return .None }
+    let want_to = match_native_escaped_str(bytes, rhs_from + EXPECT_CMP_LABEL.len(), want) ?? return .None
+    if want_to >= n || bytes[want_to] != '"' { return .None }
+    let cmp_to = want_to + 1
+    if cmp_to < n && bytes[cmp_to] != '\n' && !std.bytes.starts_with(bytes[cmp_to..n], "\r\n") {
+        return .None
+    }
+    let fallback = if got_to - lhs_from > blood.ASSERT_MAX_STR_BYTES || want_to - rhs_from > blood.ASSERT_MAX_STR_BYTES {
+        blood.format_assert_str_cmp("expect: ${got}", "expect: ${want}", "!=")
+    } else {
+        native_output_text(bytes[cmp_from..cmp_to])
+    }
+    // Split on the ASCII CR/LF boundaries from locate_last_expect_header so invalid UTF-8 bytes
+    // escaped by native_output_text cannot shift ExpectFrame offsets in the returned message.
+    let prefix = native_output_text(bytes[0..raw_mk_from])
+    let marker = native_output_text(bytes[raw_mk_from..raw_mk_to])
+    let mid = native_output_text(bytes[raw_mk_to..cmp_from])
+    let tail = bound_expect_tail(bytes[cmp_to..n])
+    let marker_from = prefix.len()
+    let marker_to = marker_from + marker.len()
+    let body_from = marker_to + mid.len()
+    let body_to = body_from + fallback.len()
+    let frame = blood.drive_core.ExpectFrame { marker_from, marker_to, body_from, body_to }
+    .Some(("${prefix}${marker}${mid}${fallback}${tail}", frame))
+}
+
+priv fn strip_expect_lead(src: str) -> str {
+    if !src.contains(EXPECT_LEAD) { return src.clone() }
+    src.replace("${EXPECT_LEAD}\r\n", "").replace("${EXPECT_LEAD}\n", "").replace(EXPECT_LEAD, "")
+}
+
+priv fn strip_fail_tags(src: str) -> str {
+    if !has_fail_tag_marker(src) { return src.clone() }
+    let bs: [u8] = src
+    let n = src.len()
+    let out = std.text.with_capacity(n)
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if fail_tag_match_at(bs, i) is .Some((_, e)) {
+            if run_start < i { out.push(src[run_start..i]) }
+            i = e
+            run_start = e
+        } else {
+            i += 1
+        }
+    }
+    if run_start < n { out.push(src[run_start..n]) }
+    out
+}
+
+priv fn strip_expect_marker_lines(text: str) -> str {
+    let n = text.len()
+    let out = std.text.with_capacity(n)
+    let i: u64 = 0
+    let removed_trailing_no_nl = false
+    while i < n {
+        let start = i
+        let nl = text.find_byte_in(start, n, '\n')
+        let has_nl = nl < n
+        let line_end = if has_nl { nl + 1 } else { n }
+        let slice = text[start..line_end]
+        if slice.contains(EXPECT_MARKER) {
+            if !has_nl { removed_trailing_no_nl = true }
+        } else {
+            out.push(slice)
+        }
+        i = line_end
+    }
+    if removed_trailing_no_nl && out.len() > 0 && out.byte(out.len() - 1) == '\n' {
+        out[0..(out.len() - 1)].clone()
+    } else {
+        out
+    }
+}
+
+/// Remove any line containing [[EXPECT_MARKER]] (and any [[EXPECT_LEAD]] sentinel), strip every
+/// inline `std.test.fail_tagged` prefix (raw, native `\x1e`/`\x1f`, or JSON `\u001e`/`\u001f`),
+/// and unwrap framed native `std.test.fail_msg` / `assert_msg` comparison payloads
+/// (`"\x1eBLOOD_FAIL_MSG_V1\x1f...\x1e" != ""`) via [[strip_fail_msg_markers]] from rendered
+/// `stderr` or `detail` text while preserving all other text, lines, and line breaks.
+/// Runs a single intentionally non-idempotent pass (removing [[EXPECT_MARKER]] lines, then fail
+/// tags, then [[EXPECT_LEAD]] sentinels, then unwrapping `fail_msg` frames last), so nested or
+/// split markers are not stripped recursively; callers must sanitize each field only once.
+pub fn strip_expect_markers(text: str) -> str {
+    if !has_expect_marker(text) { return text.clone() }
+    let base = if text.contains(EXPECT_MARKER) { strip_expect_marker_lines(text) } else { text.clone() }
+    let after_tags = if has_fail_tag_marker(base) { strip_fail_tags(base) } else { base }
+    let after_lead = if after_tags.contains(EXPECT_LEAD) { strip_expect_lead(after_tags) } else { after_tags }
+    if has_fail_msg_marker(after_lead) { strip_fail_msg_markers(after_lead) } else { after_lead }
+}

@@ -1,0 +1,594 @@
+namespace blood.query
+
+/// Only these members need decoding for the candidate-side slot index and
+/// the symmetric difference of the candidate buckets.
+priv struct ReachChanges {
+    priv removed: Set<blood_core.DefId> = Set.new()
+    priv added: Set<blood_core.DefId> = Set.new()
+    priv modified: Set<blood_core.DefId> = Set.new()
+    priv renamed: Set<blood_core.DefId> = Set.new()
+}
+
+priv fn reach_changes(
+    seal: ReachSeal, base: ReachMembers, now: ReachMembers, delta: blood_core.Delta
+) -> (ReachChanges, Set<blood_core.InputKey>) fails { ReachMiss } {
+    let .Changes { touched: inputs, events, .. } = delta else { fail .Miss }
+    let changes = ReachChanges {}
+    let touched = Set.with_capacity<blood_core.InputKey>(inputs.len())
+    for key in inputs { let _ = touched.insert(key) }
+    for event in events {
+        if event is .Delete(id) { let _ = changes.removed.insert(id) }
+    }
+    for old in base.rows {
+        let row = now.find(old.id) ?? { let _ = changes.removed.insert(old.id); continue }
+        let renamed = old.name != now.rows[row].name
+        if !renamed && old.content == now.rows[row].content { continue }
+        let _ = changes.modified.insert(old.id)
+        if renamed { let _ = changes.renamed.insert(old.id) }
+    }
+    for e in now.rows {
+        if !base.by_id.contains(e.id) { let _ = changes.added.insert(e.id) }
+    }
+    base.check_local(seal, changes.removed)?
+    now.check_local(seal, changes.added)?
+    base.check_local(seal, changes.modified)?
+    now.check_local(seal, changes.modified)?
+    (move changes, move touched)
+}
+
+priv fn reach_slots_match(slots: [CachedBaseSlot], entries: [blood_core.DefEntry]) -> bool {
+    if slots.len() != entries.len() { return false }
+    for i in 0..entries.len() {
+        if slots[i].id != entries[i].id || slots[i].content != entries[i].content { return false }
+    }
+    true
+}
+
+/// Accept cached slots as a unit. A stale row forces a fresh base index.
+priv fn reach_base_slots(
+    mut base: blood.store_v2.Session, members: ReachMembers, input: CachedWsBaseInput
+) -> (ReachSlots, Option<Vec<CachedBaseSlot>>) needs { std.sys.Fs } fails { ReachMiss } {
+    let slots = ReachSlots {}
+    if input.slots is .Some(saved) && reach_slots_match(saved, members.rows) {
+        for row in saved { slots.add(row.id, row.slots) }
+        return (move slots, .None)
+    }
+    let keys: Vec<blood_core.InputKey> = Vec.with_capacity(members.rows.len())
+    for e in members.rows { keys.push(blood.store_v2.member(e.id, .Form)) }
+    reach_admit_form_keys(mut base, members.pin.fence, move keys)?
+    let save: Vec<CachedBaseSlot> = []
+    if input.want_save { save.reserve(members.rows.len()) }
+    let slot_buf: Vec<blood_core.DefId> = []
+    for e in members.rows {
+        if !fetch_def_slots_into(mut base, members.pin.fence, e.id, mut slot_buf) { fail .Miss }
+        slots.add(e.id, slot_buf.view_of())
+        if input.want_save {
+            save.push(CachedBaseSlot { id: e.id, content: e.content, slots: move slot_buf })
+            slot_buf = []
+        }
+    }
+    (move slots, if input.want_save { .Some(move save) } else { .None })
+}
+
+/// Admit `keys` in one scoped `objects` open after verifying `fence`, then drop
+/// `keys` and refresh routing before callers read slots from the resident view.
+priv fn reach_admit_form_keys(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence,
+    move keys: Vec<blood_core.InputKey>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if keys.len() == 0u64 { return }
+    if owner.view().fence() != fence { fail .Miss }
+    let admitted: Option<()> = try owner.admit_inputs(keys.view_of())
+    if admitted is .None { fail .Miss }
+    owner.prepare_routing()
+}
+
+@derive(Copy)
+priv enum ReachMemberKind { Other, Impl, Derive }
+
+priv struct ReachOffers {
+    kinds: Map<blood_core.DefId, ReachMemberKind> = Map.new()
+    only: Map<blood_core.InputKey, Vec<blood_core.DefId>> = Map.new()
+}
+
+priv struct ReachMember {
+    kind: ReachMemberKind
+    slots: Vec<blood_core.DefId>
+    keys: Set<blood_core.InputKey> = Set.new()
+}
+
+priv struct ReachSlotPair { priv before: Vec<blood_core.DefId>, priv after: Vec<blood_core.DefId> }
+
+priv struct ReachEdits {
+    priv withdrawn: ReachOffers = ReachOffers {}
+    priv introduced: ReachOffers = ReachOffers {}
+    priv changed_slots: Map<blood_core.DefId, ReachSlotPair> = Map.new()
+    priv extra: ReachSlots = ReachSlots {}
+}
+
+priv fn reach_offer_keys(name: blood_core.DefName, body: blood_core.DefContent) -> Vec<blood_core.InputKey> fails { ReachMiss } {
+    let (_, buckets) = blood.store_v2.form_buckets(body.form.view_of()) ?? fail .Miss
+    let keys: Vec<blood_core.InputKey> = Vec.with_capacity(buckets.len() + 1)
+    keys.push(blood.store_v2.candidate(name))
+    for b in buckets { keys.push(blood.store_v2.bucket_key(b)) }
+    keys
+}
+
+priv fn reach_decode_member(
+    mut owner: blood.store_v2.Session, members: ReachMembers, id: blood_core.DefId
+) -> ReachMember needs { std.sys.Fs } fails { ReachMiss } {
+    let row = members.find(id)?
+    let body = reach_form(mut owner, members.pin.fence, id)?
+    let (m, tag) = reach_tagged_member(members.rows[row].name, body)?
+    let keys = reach_offer_keys(m.name, body)?
+    let kind: ReachMemberKind = if !(tag is .Impl) { .Other }
+        else if attached_target(m) is .Some { .Derive } else { .Impl }
+    let member = ReachMember { kind, slots: move body.slots }
+    for k in keys { let _ = member.keys.insert(k) }
+    member
+}
+
+/// Every changed offer must have been visible to reader invalidation.
+priv fn ReachOffers.record(
+    mut offers: ReachOffers, id: blood_core.DefId, member: ReachMember,
+    other: Set<blood_core.InputKey>, touched: Set<blood_core.InputKey>
+) fails { ReachMiss } {
+    offers.kinds.insert(id, member.kind)
+    for k in member.keys.items_view() {
+        if other.contains(k) { continue }
+        if !touched.contains(k) { fail .Miss }
+        offers.only.push_entry<blood_core.InputKey, blood_core.DefId>(k, id)
+    }
+}
+
+priv fn reach_edits(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session,
+    before: ReachMembers, now: ReachMembers, changes: ReachChanges, touched: Set<blood_core.InputKey>
+) -> ReachEdits needs { std.sys.Fs } fails { ReachMiss } {
+    let edits = ReachEdits {}
+    let empty = Set.new<blood_core.InputKey>()
+    for id in changes.removed.items_view() {
+        if !before.by_id.contains(id) { continue }
+        let old = reach_decode_member(mut base, before, id)?
+        edits.withdrawn.record(id, old, empty, touched)?
+    }
+    for id in changes.added.items_view() {
+        let fresh = reach_decode_member(mut owner, now, id)?
+        edits.introduced.record(id, fresh, empty, touched)?
+        edits.extra.add(id, fresh.slots)
+    }
+    for id in changes.modified.items_view() {
+        let old = reach_decode_member(mut base, before, id)?
+        let fresh = reach_decode_member(mut owner, now, id)?
+        edits.withdrawn.record(id, old, fresh.keys, touched)?
+        edits.introduced.record(id, fresh, old.keys, touched)?
+        edits.extra.add(id, fresh.slots)
+        edits.changed_slots.insert(id, ReachSlotPair { before: move old.slots, after: move fresh.slots })
+    }
+    edits
+}
+
+/// Close the edited inputs under reverse reads, including all specializations
+/// of a removed or changed member and validated peer rings.
+priv fn reach_dirty_roots(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, now: ReachMembers,
+    changes: ReachChanges, touched: Set<blood_core.InputKey>
+) -> Vec<blood_core.Product> needs { std.sys.Fs } fails { ReachMiss } {
+    let roots = Set.new<blood_core.DefId>()
+    for id in changes.added.items_view() { let _ = roots.insert(id) }
+    for id in changes.modified.items_view() { let _ = roots.insert(id) }
+    let todo = Set.new<u64>()
+    let seen_rings = Set.new<u64>()
+    let next: Vec<u64> = []
+    for k in touched.items_view() {
+        reach_readers(mut cache, .Input(k), mut next)?
+        reach_drain_tasks(mut next, mut todo)
+    }
+    for id in changes.removed.items_view() {
+        reach_member_readers(mut cache, seal, id, mut seen_rings, mut next)?
+        reach_drain_tasks(mut next, mut todo)
+    }
+    for id in changes.modified.items_view() {
+        reach_member_readers(mut cache, seal, id, mut seen_rings, mut next)?
+        reach_drain_tasks(mut next, mut todo)
+    }
+    // Seeded ring entry tasks are omitted on their own `reach_collect_ring` call
+    // and would otherwise be skipped once peers see the ring in `seen_rings`.
+    for t in seen_rings.items_view() { let _ = todo.insert(t) }
+    let at: u64 = 0
+    while at < todo.len() {
+        let task = todo.items_view()[at]
+        at += 1
+        let p = task_product(mut cache, task) ?? fail .Miss
+        if reach_phase(p.phase) is .Ignored { continue }
+        if p.subject is .Member(id) {
+            let row = base.find(id)?
+            if seal.excludes_durable() && seal.durable.contains(base.rows[row].name.pkg) { fail .Miss }
+            if now.by_id.contains(id) { let _ = roots.insert(id) }
+        }
+        reach_collect_task_readers(mut cache, task, seal, mut seen_rings, mut next)?
+        reach_drain_tasks(mut next, mut todo)
+    }
+    [member_product(id, .Check) for id in roots.items_view()]
+}
+
+/// Only the portions of the candidate wave needed after tracing survive
+/// into the two reverse walks. A served product can be verified without
+/// ever being materialized in computed.
+pub struct ReachWave {
+    priv produced: Set<blood_core.Product> = Set.new()
+    priv computed: Set<blood_core.Product> = Set.new()
+    priv verified: Set<blood_core.Product> = Set.new()
+    priv affected: Set<blood_core.Product> = Set.new()
+    priv edges: Map<blood_core.DefId, Vec<CachedReachEdge>> = Map.new()
+    priv candidates: Map<blood_core.InputKey, Vec<(blood_core.DefId, bool)>> = Map.new()
+    priv coverage: ReachCoverage = .Complete
+}
+
+pub fn ReachWave.unverified(w: ReachWave, p: blood_core.Product) -> bool {
+    w.affected.contains(p) && !w.computed.contains(p) && !w.verified.contains(p)
+}
+
+priv fn ReachWave.edge(mut w: ReachWave, caller: blood_core.DefId, dep: blood_core.DefId, kind: CachedReachKind) {
+    if dep != caller {
+        w.edges.push_entry<blood_core.DefId, CachedReachEdge>(dep, CachedReachEdge { caller, dependency: dep, kind })
+    }
+}
+
+priv fn ReachWave.provider(mut w: ReachWave, caller: blood_core.DefId, phase: blood_core.Phase, key: blood_core.OutputKey) {
+    if reach_provider_kind(phase, key) is .Some((dep, kind)) { w.edge(caller, dep, kind) }
+}
+
+priv fn reach_produced(
+    wave: Wave, seal: ReachSeal, now: ReachMembers, trace: Option<PlannerTrace>,
+    withdrawn: ReachOffers, mut out: ReachWave
+) fails { ReachMiss } {
+    for p in wave.produced.items_view() {
+        if reach_phase(p.phase) is .Ignored { continue }
+        let .Member(caller) = p.subject else { continue }
+        if seal.excludes_durable() && now.by_id.get_cloned(caller) is .Some(at) &&
+            seal.durable.contains(now.rows[at].name.pkg) { fail .Miss }
+        let rows = wave.computed.get_view(p) ?? fail .Miss
+        let evidence = reach_output_evidence(rows.view_of())?
+        for (target, kind) in evidence { out.edge(caller, target, kind) }
+        let .Some(complete) = trace else { continue }
+        let entry = complete.dependencies(now.pin, seal.probe(p)) ?? fail .Miss
+        for peer in entry.peers { out.provider(caller, p.phase, peer) }
+        for r in entry.key.reads {
+            if r.selector is .Output(k) { out.provider(caller, p.phase, k); continue }
+            if r.selector is .Input(k) && k.kind is .Candidates && withdrawn.only.contains(k) {
+                out.candidates.push_entry<blood_core.InputKey, (blood_core.DefId, bool)>(k, (caller, r.seen is .Absent))
+            }
+        }
+    }
+}
+
+priv fn reach_dirty_wave(
+    mut cache: Cache, mut owner: blood.store_v2.Session, seal: ReachSeal, now: ReachMembers,
+    rq: QueryRequest, withdrawn: ReachOffers, move roots: Vec<blood_core.Product>, move snap: blood_core.SnapshotView
+) -> (ReachWave, Vec<QueryIssue>, u64) needs { std.sys.Fs } fails { ReachMiss } {
+    if roots.len() == 0 { return (ReachWave {}, [], 0) }
+    cache.pin = now.pin
+    let start = cache.stats.checks
+    let wave = reach_wave(mut cache, mut owner, rq, .Selection, move roots, move snap)?
+    if CacheStamp.of(owner) != now.pin { fail .Miss }
+    let checked = reach_checks(cache, start, 0)
+    let out = ReachWave {}
+    if reported_issues(wave.issues.view_of()).len() != 0 { out.coverage = .Gaps }
+    else if wave.gap is .Some { fail .Miss }
+    for p in wave.computed.keys_view() { let _ = out.computed.insert(p) }
+    let trace = reach_trace(mut wave, mut owner, out.computed.items_view(), out.coverage)?
+    reach_produced(wave, seal, now, trace, withdrawn, mut out)?
+    out.produced = move wave.produced
+    out.verified = move wave.verified_clean
+    out.affected = move wave.affected
+    (move out, move wave.issues, checked)
+}
+
+/// A lifted reader can hide liveness. Only a closed cone of plain durable
+/// members with no peers, specializations, parameters or candidates can
+/// safely cross that boundary.
+priv fn reach_deferred_durable_pure(
+    mut cache: Cache, seal: ReachSeal, members: ReachMembers, start: blood_core.Product
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if !seal.lifted || cache.library == 0 { fail .Miss }
+    let queue = Set.new<blood_core.Product>()
+    let _ = queue.insert(start)
+    let at: u64 = 0
+    while at < queue.len() {
+        let p = queue.items_view()[at]
+        at += 1
+        if p.specialization is .Some || p.phase is .Instance { fail .Miss }
+        let .Member(id) = p.subject else { fail .Miss }
+        if !members.durable(seal, id)? || !(is_library(mut cache, id) ?? false) { fail .Miss }
+        let (_, row, i) = reach_replayed_slot(mut cache, seal, p)?
+        let memo = cache.rows[row].memos[i].clone()
+        if memo.peers.len() != 0 { fail .Miss }
+        reach_pure_reads(mut cache, seal, members, memo.reads, mut queue)?
+    }
+}
+
+priv fn reach_pure_reads(
+    mut cache: Cache, seal: ReachSeal, members: ReachMembers, reads: [u32], mut queue: Set<blood_core.Product>
+) needs { std.sys.Fs } fails { ReachMiss } {
+    for word in reads {
+        if word == cache.library { continue }
+        let obs = cache.ordinals.observation(word) ?? fail .Miss
+        match obs {
+            .Input(k) => match k.kind {
+                .Environment => ()
+                .Form | .Binding => reach_require_durable(seal, members, k.subject)?
+                _ => fail .Miss
+            }
+            .Output { task, .. } => {
+                if reach_enqueue_output(mut cache, task, mut queue)? &&
+                    queue.len() > REACH_QUEUE_LIMIT { fail .Miss }
+            }
+            .Library(_) => fail .Miss
+        }
+    }
+}
+
+/// Replay can revive a deferred task even without materializing its rows.
+/// With gaps, Generated can carry QuoteDef slots absent from the trace;
+/// consult the memo itself so a lazy facet cannot disappear.
+priv fn reach_check_replays(
+    mut cache: Cache, seal: ReachSeal, base: ReachMembers, wave: ReachWave, mut dead: Set<u64>
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let replayed = Set.new<blood_core.Product>()
+    for p in wave.computed.items_view() { if !wave.produced.contains(p) { let _ = replayed.insert(p) } }
+    for p in wave.verified.items_view() { if !wave.produced.contains(p) { let _ = replayed.insert(p) } }
+    for p in replayed.items_view() {
+        if wave.coverage is .Gaps && p.phase is .Expand {
+            let _ = reach_ordinal(mut cache, p, seal.ceiling)?
+            let (at, i) = reach_slot(mut cache, seal.probe(p))?
+            if !(memo_presence(cache.rows[at].memos[i], .Generated) is .Absent) { fail .Miss }
+            continue
+        }
+        let phase = reach_phase(p.phase)
+        if phase is .Ignored | .Eager { continue }
+        if !(phase is .Deferred) { fail .Miss }
+        let ord = reach_ordinal(mut cache, p, seal.ceiling)?
+        let task = reach_task(ord, p.phase)
+        match (try reach_task_live_from_check(mut cache, seal, base, task, mut dead)) {
+            .Ok(true) => ()
+            .Ok(false) => fail .Miss
+            .Err(_) => reach_deferred_durable_pure(mut cache, seal, base, p)?
+        }
+    }
+}
+
+priv struct ReachChangeEdges {
+    priv by_dep: Map<blood_core.DefId, Vec<CachedDirtyEdge>> = Map.new()
+}
+
+priv fn ReachChangeEdges.add(
+    mut edges: ReachChangeEdges, caller: blood_core.DefId, dep: blood_core.DefId, kind: CachedDirtyKind
+) {
+    edges.by_dep.push_entry<blood_core.DefId, CachedDirtyEdge>(dep, CachedDirtyEdge { caller, dependency: dep, kind })
+}
+
+priv fn ReachChangeEdges.lookup(
+    mut edges: ReachChangeEdges, caller: blood_core.DefId, absent: bool, ids: [blood_core.DefId], other: ReachOffers
+) {
+    for id in ids {
+        if caller == id { continue }
+        let kind: CachedDirtyKind = if absent { .Absence } else {
+            match other.kinds.get_cloned(id) ?? .Other {
+                .Other => .Evidence(.Transitive)
+                .Impl => .Impl
+                .Derive => .Evidence(.Derive)
+            }
+        }
+        edges.add(caller, id, kind)
+    }
+}
+
+priv fn reach_withdrawn_edges(wave: ReachWave, offers: ReachOffers) -> ReachChangeEdges {
+    let edges = ReachChangeEdges {}
+    if wave.coverage is .Gaps { return edges }
+    for k in offers.only.keys_view() {
+        let .Some(readers) = wave.candidates.get_view(k) else { continue }
+        let .Some(ids) = offers.only.get_view(k) else { continue }
+        for (caller, absent) in readers.view_of() { edges.lookup(caller, absent, ids.view_of(), offers) }
+    }
+    edges
+}
+
+priv fn reach_introduced_edges(
+    mut cache: Cache, mut base: blood.store_v2.Session, seal: ReachSeal,
+    members: ReachMembers, offers: ReachOffers, mut dead: Set<u64>
+) -> ReachChangeEdges needs { std.sys.Fs } fails { ReachMiss } {
+    let edges = ReachChangeEdges {}
+    for key in offers.only.keys_view() {
+        let .Some(ids) = offers.only.get_view(key) else { continue }
+        let cell = base.fetch_input(seal.pin.fence, key) ?? fail .Miss
+        let tasks = readers(mut cache, .Input(key)) ?? fail .Miss
+        for task in tasks {
+            let p = task_product(mut cache, task) ?? fail .Miss
+            let phase = reach_phase(p.phase)
+            if phase is .Ignored { continue }
+            let .Member(caller) = p.subject else { continue }
+            let row = members.find(caller)?
+            if seal.excludes_durable() && seal.durable.contains(members.rows[row].name.pkg) { fail .Miss }
+            if phase is .Deferred {
+                if reach_task_live_from_check(mut cache, seal, members, task, mut dead)? { fail .Miss }
+                continue
+            }
+            if !(phase is .Eager) { fail .Miss }
+            edges.lookup(caller, cell.bytes is .None, ids.view_of(), offers)
+        }
+    }
+    edges
+}
+
+priv fn reach_prelude_shadows(
+    caller: blood_core.DefId, slots: [blood_core.DefId], other_slots: [blood_core.DefId],
+    here: ReachMembers, other: ReachMembers, mut other_owner: blood.store_v2.Session,
+    prelude: Map<str, str>, mut edges: ReachChangeEdges
+) needs { std.sys.Fs } fails { ReachMiss } {
+    for id in slots {
+        let row = here.find(id) ?? continue
+        let .Some(full) = prelude.get_view(here.rows[row].name.label) else { continue }
+        let key = blood.store_v2.candidate(here.rows[row].name)
+        let cell = other_owner.fetch_input(other.pin.fence, key) ?? fail .Miss
+        if cell.bytes is .Some { continue }
+        for prior in other_slots {
+            let at = other.find(prior) ?? continue
+            let name = other.rows[at].name
+            if name.pkg == "std" && blood.declared_join(name.ns, name.label) == full {
+                edges.add(caller, id, .RawAbsence)
+            }
+        }
+    }
+}
+
+/// Callers of a renamed member can acquire a prelude shadow even when
+/// their own content did not change.
+priv fn reach_shadow_edges(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session, before: ReachMembers,
+    now: ReachMembers, slots: ReachSlots, changes: ReachChanges,
+    move changed_slots: Map<blood_core.DefId, ReachSlotPair>,
+    mut old_edges: ReachChangeEdges, mut new_edges: ReachChangeEdges
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let callers = changes.modified.clone()
+    for id in changes.renamed.items_view() {
+        let prior = slots.callers.get_view(id) ?? continue
+        for caller in prior.view_of() {
+            if before.by_id.contains(caller) && now.by_id.contains(caller) { let _ = callers.insert(caller) }
+        }
+    }
+    let prelude = blood.resolve.std_prelude()
+    for caller in callers.items_view() {
+        let pair = changed_slots.remove(caller) ?? {
+            let b = reach_form(mut base, before.pin.fence, caller)?
+            let n = reach_form(mut owner, now.pin.fence, caller)?
+            ReachSlotPair { before: move b.slots, after: move n.slots }
+        }
+        reach_prelude_shadows(caller, pair.after, pair.before, now, before, mut base, prelude, mut new_edges)?
+        reach_prelude_shadows(caller, pair.before, pair.after, before, now, mut owner, prelude, mut old_edges)?
+    }
+}
+
+priv struct ReachBase {
+    priv seal: ReachSeal
+    priv members: ReachMembers
+    priv slots: ReachSlots
+}
+
+priv struct ReachOverlay {
+    priv changes: ReachChanges
+    priv wave: ReachWave
+    priv extra: ReachSlots
+    priv visited_before: Set<blood_core.DefId>
+}
+
+priv fn reach_check_offers(
+    mut cache: Cache, mut owner: blood.store_v2.Session, seal: ReachSeal, here: ReachMembers,
+    entry: blood_core.DefEntry, pass: ReachPass
+) needs { std.sys.Fs } fails { ReachMiss } {
+    if !seal.excludes_durable() { return }
+    if seal.durable.contains(entry.name.pkg) { fail .Miss }
+    if !seal.lifted { return }
+    let id = entry.id
+    if pass is .After(now) && now.visited_before.contains(id) &&
+        !now.changes.modified.contains(id) && !now.changes.added.contains(id) { return }
+    let body = reach_form(mut owner, here.pin.fence, id)?
+    let keys = reach_offer_keys(entry.name, body)?
+    for key in keys { reach_check_guard(mut cache, key)? }
+}
+
+/// Follow fresh outputs and membership changes even when the dependency
+/// exists only at the other pin. A membership change never establishes
+/// eager coverage for a deferred reader.
+priv fn reach_follow_changes(
+    pass: ReachPass, changes: ReachChangeEdges, dep: blood_core.DefId, mut walk: ReachWalk<CachedDirtyEdge>
+) {
+    if pass is .After(now) && now.wave.edges.get_view(dep) is .Some(fresh) {
+        for e in fresh.view_of() { walk.follow(e.caller, dep, e.kind) }
+    }
+    if changes.by_dep.get_view(dep) is .Some(edges) {
+        for edge in edges.view_of() {
+            walk.edges.push(edge)
+            let _ = walk.visited.insert(edge.caller)
+        }
+    }
+}
+
+/// Each pin starts with its own seeds and FIFO. Only memo decoding and
+/// proofs of dead tasks are shared. Never splice a path across the pins.
+priv fn reach_bfs_walk(
+    mut cache: Cache, mut owner: blood.store_v2.Session, graph: ReachBase, here: ReachMembers,
+    pass: ReachPass, changes: ReachChangeEdges, seeds: Set<blood_core.DefId>,
+    runtime: Set<blood_core.DefId>, mut tasks: ReachTasks
+) -> ReachWalk<CachedDirtyEdge> needs { std.sys.Fs } fails { ReachMiss } {
+    let walk = ReachWalk<CachedDirtyEdge> { visited: seeds.clone() }
+    let at: u64 = 0
+    while at < walk.visited.len() {
+        let dep = walk.visited.items_view()[at]
+        at += 1
+        if runtime.contains(dep) { fail .Miss }
+        walk.strongest.clear()
+        reach_follow_changes(pass, changes, dep, mut walk)
+        let row = here.find(dep) ?? continue
+        reach_check_offers(mut cache, mut owner, graph.seal, here, here.rows[row], pass)?
+        reach_follow_slots(pass, graph.slots, dep, mut walk)
+        if pass is .After && !graph.members.by_id.contains(dep) { continue }
+        reach_follow_readers(mut cache, graph.seal, graph.members, mut tasks, dep, pass, mut walk)?
+    }
+    walk
+}
+
+priv fn reach_dirty(
+    mut base: blood.store_v2.Session, mut owner: blood.store_v2.Session, rq: QueryRequest,
+    base_entries: [blood_core.DefEntry], now_entries: [blood_core.DefEntry],
+    seeds: Set<blood_core.DefId>, runtime: Set<blood_core.DefId>, move input: CachedWsBaseInput
+) -> CachedDirtyReachResult needs { std.sys.Fs } fails { ReachMiss } {
+    if seeds.len() == 0 { fail .Miss }
+    reach_check_seeds(seeds, runtime)?
+    let accepted = reach_accepted_pin(base)?
+    let pin = CacheStamp.of(owner)
+    if owner.owner() != accepted.fence || pin.fence == accepted.fence { fail .Miss }
+    let (cache, scope) = reach_open_workspace_cache(accepted, rq)?
+    defer cache.close()
+    let digest = reach_seal_digest(cache)?
+    let seal = reach_seal(cache, scope, rq)?
+    let members = ReachMembers.index(accepted, base_entries)
+    let now = ReachMembers.index(pin, now_entries)
+    members.check_local(seal, seeds)?
+    now.check_local(seal, seeds)?
+    let snap = reach_snapshot(mut owner, seal, pin)?
+    if seal.lifted && (library_changed(mut cache, mut owner, rq, snap) ?? true) { fail .Miss }
+
+    let (changes, touched) = reach_changes(seal, members, now, snap.delta)?
+    let (slots, saved_slots) = reach_base_slots(mut base, members, input)?
+    let edits = reach_edits(mut base, mut owner, members, now, changes, touched)?
+    let roots = reach_dirty_roots(mut cache, seal, members, now, changes, touched)?
+    let (wave, issues, dirty_checks) = reach_dirty_wave(
+        mut cache, mut owner, seal, now, rq, edits.withdrawn, move roots, move snap
+    )?
+    let tasks = ReachTasks {}
+    reach_check_replays(mut cache, seal, members, wave, mut tasks.dead)?
+
+    let new_edges = reach_withdrawn_edges(wave, edits.withdrawn)
+    let old_edges = reach_introduced_edges(mut cache, mut base, seal, members, edits.introduced, mut tasks.dead)?
+    reach_shadow_edges(
+        mut base, mut owner, members, now, slots, changes, move edits.changed_slots, mut old_edges, mut new_edges
+    )?
+    let graph = ReachBase { seal, members, slots }
+    let before = reach_bfs_walk(mut cache, mut base, graph, graph.members, .Before, old_edges, seeds, runtime, mut tasks)?
+    let pass = ReachPass.After(ReachOverlay {
+        changes, wave, extra: move edits.extra, visited_before: move before.visited,
+    })
+    let after = reach_bfs_walk(mut cache, mut owner, graph, now, pass, new_edges, seeds, runtime, mut tasks)?
+
+    let (checks, saved_durable) = reach_durable_cert(
+        mut base, graph.seal, graph.members, digest, rq, touched, move input.durable, input.want_save
+    )?
+    reach_check_pin(base, accepted)?
+    reach_check_pin(owner, pin)?
+    CachedDirtyReachResult {
+        before_edges: move before.edges, after_edges: move after.edges, issues,
+        checked: dirty_checks + checks, saved_slots, saved_durable,
+    }
+}

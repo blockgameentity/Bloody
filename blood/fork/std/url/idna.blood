@@ -1,0 +1,859 @@
+/// RFC 3492 Punycode and IDNA label conversion (`UrlBuf`, `domain_to_*`).
+namespace std;
+
+// -----------------------------------------------------------------------------
+// RFC 3492 Punycode and IDNA (RFC 5890/5891 / UTS #46 label rules)
+// -----------------------------------------------------------------------------
+
+priv const PUNYCODE_BASE: u64 = 36u64
+priv const PUNYCODE_TMIN: u64 = 1u64
+priv const PUNYCODE_TMAX: u64 = 26u64
+priv const PUNYCODE_INITIAL_BIAS: u64 = 72u64
+priv const PUNYCODE_INITIAL_N: u64 = 128u64
+priv const PUNYCODE_MAX_INT: u64 = 0xFFFF_FFFFu64
+priv const PUNYCODE_MAX_SCALARS: u64 = 65536u64
+
+priv const IDNA_MAX_LABEL_LEN: u64 = 63u64
+priv const IDNA_MAX_PAYLOAD_LEN: u64 = 59u64
+priv const IDNA_MAX_DOMAIN_LEN: u64 = 253u64
+
+/// Options controlling [[std.url.domain_to_ascii_with]] and [[std.url.domain_to_unicode_with]].
+///
+/// The defaults match strict DNS label length and hyphen checks with WHATWG non-STD3 ASCII
+/// filtering (`verify_dns_length: true`, `use_std3_ascii_rules: false`, `check_hyphens: true`).
+@derive(std.Copy, std.Eq, std.Show)
+pub struct std.url.IdnaOptions {
+    /// Enforce RFC 1034 / UTS #46 `VerifyDnsLength`: each label is `1..=63` ASCII bytes (in its
+    /// A-label form) and the total ASCII domain excluding a single trailing `.` is `1..=253`
+    /// bytes (at most `254` bytes with one trailing `.`). Rejects empty labels and `""` / `"."`.
+    verify_dns_length: bool = true,
+    /// Enforce UTS #46 `UseSTD3ASCIIRules`: restrict ASCII bytes inside labels to ASCII letters,
+    /// digits, and `-` (LDH). When `false`, ASCII controls (`0x00..=0x1F`, `0x7F`), space
+    /// (`0x20`), and WHATWG forbidden domain characters (`# % / : < > ? @ [ \ ] ^ |`) are still
+    /// rejected; C1 controls (`U+0080..=U+009F`) and `U+FFFD` are rejected in both modes.
+    use_std3_ascii_rules: bool = false,
+    /// Enforce UTS #46 `CheckHyphens`: reject labels starting or ending with `-`, and labels
+    /// (other than valid `xn--` A-labels, whose decoded U-label is still checked) containing `--`
+    /// at scalar indices 2 and 3.
+    check_hyphens: bool = true,
+}
+
+/// Returns the default [[std.url.IdnaOptions]] (`verify_dns_length: true`,
+/// `use_std3_ascii_rules: false`, `check_hyphens: true`).
+pub fn std.url.IdnaOptions.default() -> std.url.IdnaOptions {
+    std.url.IdnaOptions {
+        verify_dns_length: true,
+        use_std3_ascii_rules: false,
+        check_hyphens: true,
+    }
+}
+
+@derive(std.Copy)
+priv struct IdnaLabelInfo {
+    has_non_ascii: bool,
+    has_ascii_upper: bool,
+    starts_hyphen: bool,
+    ends_hyphen: bool,
+    hyphens_2_3: bool,
+    starts_xn: bool,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn punycode_threshold(k: u64, bias: u64) -> u64 {
+    if k <= bias { PUNYCODE_TMIN } else if k >= bias + PUNYCODE_TMAX { PUNYCODE_TMAX } else { k - bias }
+}
+
+priv fn build_puny_dec() -> [u8; 256] {
+    let t: [u8; 256] = [36u8; 256]
+    for i in 0..26 { t[97 + i] = i.to_u8(); t[65 + i] = i.to_u8() }
+    for i in 0..10 { t[48 + i] = (26 + i).to_u8() }
+    t
+}
+priv const PUNY_DEC: [u8; 256] = build_puny_dec()
+priv const PUNY_ENC: [u8; 36] = [
+    'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o','p','q','r',
+    's','t','u','v','w','x','y','z','0','1','2','3','4','5','6','7','8','9',
+]
+
+@inline
+@overflow(wrap)
+priv fn punycode_adapt(delta0: u64, num_points: u64, first_time: bool) -> u64 {
+    let d32: u32 = if first_time { delta0.to_u32() / 700u32 } else { (delta0 >> 1u64).to_u32() }
+    d32 += d32 / num_points.to_u32()
+    let k: u32 = 0u32
+    while d32 > 455u32 { d32 /= 35u32; k += 36u32 }
+    (k + ((36u32 * d32) / (d32 + 38u32))).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn url_utf8_at(bs: [u8], pos: u64, end: u64) -> (u32, u64) {
+    let b0: u8 = bs[pos]
+    let rem: u64 = end - pos
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && rem >= 2u64 {
+        let b1: u8 = bs[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 { return (((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32(), 2u64) }
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && rem >= 3u64 {
+        let b1: u8 = bs[pos + 1u64]; let b2: u8 = bs[pos + 2u64]
+        let lo: u8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+        let hi: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+        if b1 >= lo && b1 <= hi && (b2 & 0xC0u8) == 0x80u8 {
+            return (((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32(), 3u64)
+        }
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && rem >= 4u64 {
+        let b1: u8 = bs[pos + 1u64]; let b2: u8 = bs[pos + 2u64]; let b3: u8 = bs[pos + 3u64]
+        let lo: u8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+        let hi: u8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+        if b1 >= lo && b1 <= hi && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            return (((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32(), 4u64)
+        }
+    }
+    (0u32, 0u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn url_encode_utf8_scalars(sc: [u32], slen: u64, mut dst: [u8], w0: u64) -> u64 {
+    let w: u64 = w0
+    for idx in 0u64..slen {
+        let cp: u32 = sc[idx]
+        if cp < 0x80u32 {
+            dst[w] = cp.to_u8(); w += 1u64
+        } else if cp < 0x800u32 {
+            dst[w] = (0xC0u32 | (cp >> 6u32)).to_u8()
+            dst[w + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8(); w += 2u64
+        } else if cp < 0x10000u32 {
+            dst[w] = (0xE0u32 | (cp >> 12u32)).to_u8()
+            dst[w + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            dst[w + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8(); w += 3u64
+        } else {
+            dst[w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+            dst[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+            dst[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+            dst[w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8(); w += 4u64
+        }
+    }
+    w
+}
+
+/// Encodes `scalars[0..total]` (whose `basic_count` ASCII scalars are already copied to `dst[0..basic_count]`)
+/// into `dst`, returning `Some(len)` or `None` if `dst.len < max_out` was exhausted.
+@overflow(wrap)
+priv fn punycode_encode_core(
+    scalars: [u32],
+    total: u64,
+    basic_count: u64,
+    byte_len: u64,
+    max_out: u64,
+    mut dst: [u8],
+) -> Option<u64> fails { std.Malformed } {
+    let olen: u64 = basic_count
+    let cap: u64 = dst.len
+    if basic_count > 0u64 {
+        if olen >= max_out { fail std.Malformed { at: byte_len } }
+        if olen >= cap { return .None }
+        dst[olen] = '-'; olen += 1u64
+    }
+    let handled: u64 = basic_count
+    let n: u64 = PUNYCODE_INITIAL_N
+    let delta: u64 = 0u64
+    let bias: u64 = PUNYCODE_INITIAL_BIAS
+    let min_cp: u64 = PUNYCODE_MAX_INT
+    if handled < total {
+        for idx in 0u64..total { let c: u64 = scalars[idx].to_u64(); if c >= n && c < min_cp { min_cp = c } }
+    }
+    while handled < total {
+        let step_delta: u64 = (min_cp - n) * (handled + 1u64)
+        if step_delta > PUNYCODE_MAX_INT - delta { fail std.Malformed { at: 0u64 } }
+        delta += step_delta; n = min_cp
+        let next_min: u64 = PUNYCODE_MAX_INT
+        for idx in 0u64..total {
+            let c: u64 = scalars[idx].to_u64()
+            if c < n {
+                if delta == PUNYCODE_MAX_INT { fail std.Malformed { at: 0u64 } }
+                delta += 1u64
+            } else if c == n {
+                let q: u32 = delta.to_u32(); let k: u64 = PUNYCODE_BASE
+                loop {
+                    let t: u32 = punycode_threshold(k, bias).to_u32()
+                    if q < t { break }
+                    let bmt: u32 = 36u32 - t; let qmt: u32 = q - t
+                    if olen >= max_out { fail std.Malformed { at: byte_len } }
+                    if olen >= cap { return .None }
+                    dst[olen] = PUNY_ENC[(t + (qmt % bmt)).to_u64()]; olen += 1u64
+                    q = qmt / bmt; k += PUNYCODE_BASE
+                }
+                if olen >= max_out { fail std.Malformed { at: byte_len } }
+                if olen >= cap { return .None }
+                dst[olen] = PUNY_ENC[q.to_u64()]; olen += 1u64
+                bias = punycode_adapt(delta, handled + 1u64, handled == basic_count)
+                delta = 0u64; handled += 1u64
+            } else if c < next_min { next_min = c }
+        }
+        if handled < total {
+            if delta == PUNYCODE_MAX_INT || n == PUNYCODE_MAX_INT { fail std.Malformed { at: 0u64 } }
+            delta += 1u64; n += 1u64; min_cp = next_min
+        }
+    }
+    .Some(olen)
+}
+
+@inline
+@overflow(wrap)
+priv fn punycode_collect_small(bs: [u8], max_out: u64, mut sc: [u32], mut ob: [u8]) -> (u64, u64) fails { std.Malformed } {
+    let n: u64 = bs.len
+    let total: u64 = 0u64; let bc: u64 = 0u64; let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = bs[pos]
+        if total >= max_out { fail std.Malformed { at: pos } }
+        if b < 128u8 {
+            sc[total] = b.to_u32(); ob[bc] = b
+            total += 1u64; bc += 1u64; pos += 1u64
+        } else {
+            let (dc, dl) = url_utf8_at(bs, pos, n)
+            if dl == 0u64 { fail std.Malformed { at: pos } }
+            sc[total] = dc; total += 1u64; pos += dl
+        }
+    }
+    (total, bc)
+}
+
+@cold
+@overflow(wrap)
+priv fn punycode_encode_heap(bs: [u8], max_out: u64) -> str fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    let sc_vec: Vec<u32> = Vec.with_capacity<u32>(if byte_len < 64u64 { byte_len } else { 64u64 })
+    let basic_count: u64 = 0u64; let pos: u64 = 0u64
+    while pos < byte_len {
+        let b: u8 = bs[pos]
+        if sc_vec.len() >= PUNYCODE_MAX_SCALARS || sc_vec.len() >= max_out { fail std.Malformed { at: pos } }
+        if b < 128u8 {
+            sc_vec.push(b.to_u32()); basic_count += 1u64; pos += 1u64
+        } else {
+            let (dc, dl) = url_utf8_at(bs, pos, byte_len)
+            if dl == 0u64 { fail std.Malformed { at: pos } }
+            sc_vec.push(dc); pos += dl
+        }
+    }
+    let total: u64 = sc_vec.len()
+    if total == 0u64 { return "" }
+    let sc_all: [u32] = sc_vec.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(byte_len * 2u64 + 64u64)
+    let bit: Vec<u32> = Vec.filled<u32>(total + 1u64, 0u32)
+    let non_basic: Vec<u64> = Vec.with_capacity<u64>(total - basic_count)
+    for idx in 0u64..total {
+        let c: u32 = sc_all[idx]
+        if c < 128u32 {
+            out.push_byte(c.to_u8())
+            bit[idx + 1u64] = 1u32
+        } else {
+            non_basic.push((c.to_u64() << 32u64) | idx)
+        }
+    }
+    if basic_count > 0u64 {
+        if out.len() >= max_out { fail std.Malformed { at: byte_len } }
+        out.push_byte('-')
+    }
+    if non_basic.len() == 0u64 {
+        let olen: u64 = out.len()
+        return text_into_str(out.into_buf(), olen)
+    }
+    for k in 1u64..=total {
+        let p: u64 = k + (k & (0u64 - k))
+        if p <= total { bit[p] += bit[k] }
+    }
+    non_basic.sort_unstable()
+    let handled: u64 = basic_count
+    let n: u64 = PUNYCODE_INITIAL_N
+    let delta: u64 = 0u64
+    let bias: u64 = PUNYCODE_INITIAL_BIAS
+    let nb_len: u64 = non_basic.len()
+    let g_start: u64 = 0u64
+    while g_start < nb_len {
+        let min_cp: u64 = non_basic[g_start] >> 32u64
+        let g_end: u64 = g_start + 1u64
+        while g_end < nb_len && (non_basic[g_end] >> 32u64) == min_cp { g_end += 1u64 }
+        let step_count: u64 = handled + 1u64
+        if min_cp - n > (PUNYCODE_MAX_INT - delta) / step_count { fail std.Malformed { at: 0u64 } }
+        delta += (min_cp - n) * step_count
+        n = min_cp
+        let prev_handled: u64 = handled
+        let prev_rank: u64 = 0u64
+        for gi in g_start..g_end {
+            let idx: u64 = non_basic[gi] & 0xFFFF_FFFFu64
+            let rank: u64 = puny_bit_sum(bit, idx)
+            let add: u64 = rank - prev_rank
+            if add > PUNYCODE_MAX_INT - delta { fail std.Malformed { at: 0u64 } }
+            delta += add
+            prev_rank = rank
+            let q: u64 = delta; let k: u64 = PUNYCODE_BASE
+            loop {
+                let t: u64 = punycode_threshold(k, bias)
+                if q < t { break }
+                let bmt: u64 = PUNYCODE_BASE - t
+                let qmt: u64 = q - t
+                if out.len() >= max_out { fail std.Malformed { at: byte_len } }
+                out.push_byte(PUNY_ENC[t + (qmt % bmt)])
+                q = qmt / bmt; k += PUNYCODE_BASE
+            }
+            if out.len() >= max_out { fail std.Malformed { at: byte_len } }
+            out.push_byte(PUNY_ENC[q])
+            bias = punycode_adapt(delta, handled + 1u64, handled == basic_count)
+            delta = 0u64; handled += 1u64
+        }
+        let tail: u64 = prev_handled - prev_rank
+        if tail > PUNYCODE_MAX_INT - delta { fail std.Malformed { at: 0u64 } }
+        delta += tail
+        if handled < total {
+            if delta == PUNYCODE_MAX_INT || n == PUNYCODE_MAX_INT { fail std.Malformed { at: 0u64 } }
+            delta += 1u64; n += 1u64
+        }
+        for gi in g_start..g_end {
+            let idx: u64 = non_basic[gi] & 0xFFFF_FFFFu64
+            puny_bit_add(mut bit, idx + 1u64, total, 1u32)
+        }
+        g_start = g_end
+    }
+    let olen: u64 = out.len()
+    text_into_str(out.into_buf(), olen)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn puny_bit_sum(bit: Vec<u32>, end: u64) -> u64 {
+    let s: u64 = 0u64
+    let u: u64 = end
+    while u > 0u64 { s += bit[u].to_u64(); u -= u & (0u64 - u) }
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn puny_bit_add(mut bit: Vec<u32>, idx1: u64, total: u64, delta: u32) {
+    let u: u64 = idx1
+    while u <= total { bit[u] += delta; u += u & (0u64 - u) }
+}
+
+@overflow(wrap)
+priv fn punycode_encode_bytes(bs: [u8], max_out: u64) -> str fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    if byte_len == 0u64 { return "" }
+    if byte_len <= 64u64 {
+        let sc: [u32; 64] = [0u32; 64]
+        let ob: [u8; 256] = [0u8; 256]
+        let (total, bc) = punycode_collect_small(bs, max_out, mut sc, mut ob)?
+        if bc == total {
+            if byte_len >= max_out { fail std.Malformed { at: max_out } }
+            ob[byte_len] = '-'
+            return raw_str_view(ob[0u64..byte_len + 1u64])
+        }
+        if punycode_encode_core(sc, total, bc, byte_len, max_out, mut ob)? is .Some(end_len) {
+            return raw_str_view(ob[0u64..end_len])
+        }
+    }
+    punycode_encode_heap(bs, max_out)?
+}
+
+@overflow(wrap)
+priv fn punycode_scan_prefix(bs: [u8], max_out: u64) -> (u64, u64) fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    let has_dash: bool = false; let last_dash: u64 = 0u64
+    for idx in 0u64..byte_len {
+        let b: u8 = bs[idx]
+        if b >= 128u8 { fail std.Malformed { at: idx } }
+        if b == '-' { has_dash = true; last_dash = idx }
+    }
+    let basic_end: u64 = if has_dash { last_dash } else { 0u64 }
+    if basic_end > max_out { fail std.Malformed { at: max_out } }
+    (basic_end, if has_dash { last_dash + 1u64 } else { 0u64 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn punycode_decode_vli(bs: [u8], pos0: u64, i0: u64, bias: u64) -> (u64, u64) fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    let pos: u64 = pos0; let i: u64 = i0; let w: u64 = 1u64; let k: u64 = PUNYCODE_BASE
+    loop {
+        if pos >= byte_len { fail std.Malformed { at: byte_len } }
+        let digit: u64 = PUNY_DEC[bs[pos].to_u64()].to_u64()
+        if digit >= PUNYCODE_BASE { fail std.Malformed { at: pos } }
+        let dw: u64 = digit * w
+        if dw > PUNYCODE_MAX_INT - i { fail std.Malformed { at: pos } }
+        i += dw
+        let t: u64 = punycode_threshold(k, bias)
+        pos += 1u64
+        if digit < t { break }
+        let nw: u64 = w * (PUNYCODE_BASE - t)
+        if nw > PUNYCODE_MAX_INT { fail std.Malformed { at: pos - 1u64 } }
+        w = nw; k += PUNYCODE_BASE
+    }
+    (i, pos)
+}
+@overflow(wrap)
+priv fn punycode_decode_core(bs: [u8], basic_end: u64, pos0: u64, max_out: u64, mut sc: [u32]) -> u64 fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    for idx in 0u64..basic_end { sc[idx] = bs[idx].to_u32() }
+    let slen: u64 = basic_end; let pos: u64 = pos0
+    let n: u64 = PUNYCODE_INITIAL_N; let i: u64 = 0u64; let bias: u64 = PUNYCODE_INITIAL_BIAS
+    while pos < byte_len {
+        let old_i: u64 = i
+        let (ni, npos) = punycode_decode_vli(bs, pos, i, bias)?
+        i = ni; pos = npos
+        let err_at: u64 = pos - 1u64; let next_len: u64 = slen + 1u64
+        if next_len > max_out || next_len > PUNYCODE_MAX_INT { fail std.Malformed { at: err_at } }
+        bias = punycode_adapt(i - old_i, next_len, old_i == 0u64)
+        let i32v: u32 = i.to_u32(); let nl32: u32 = next_len.to_u32()
+        let n_inc: u64 = (i32v / nl32).to_u64()
+        if n_inc > 0x10FFFFu64 - n { fail std.Malformed { at: err_at } }
+        n += n_inc
+        if n >= 0xD800u64 && n <= 0xDFFFu64 { fail std.Malformed { at: err_at } }
+        i = (i32v % nl32).to_u64()
+        let sh: u64 = slen
+        while sh > i { sc[sh] = sc[sh - 1u64]; sh -= 1u64 }
+        sc[i] = n.to_u32(); slen = next_len; i += 1u64
+    }
+    slen
+}
+
+@overflow(wrap)
+priv fn punycode_decode_bytes(bs: [u8], max_out: u64) -> str fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    if byte_len == 0u64 { return "" }
+    let (basic_end, pos) = punycode_scan_prefix(bs, max_out)?
+    if pos == byte_len { return url_part(bs, 0u64, basic_end) }
+    if byte_len <= 64u64 {
+        let sc: [u32; 64] = [0u32; 64]
+        let slen: u64 = punycode_decode_core(bs, basic_end, pos, max_out, mut sc)?
+        let ub: [u8; 256] = [0u8; 256]
+        return raw_str_view(ub[0u64..url_encode_utf8_scalars(sc, slen, mut ub, 0u64)])
+    }
+    punycode_decode_heap(bs, basic_end, pos, max_out)?
+}
+
+@cold
+@overflow(wrap)
+priv fn punycode_decode_heap(bs: [u8], basic_end: u64, pos0: u64, max_out: u64) -> str fails { std.Malformed } {
+    let byte_len: u64 = bs.len
+    let slen: u64 = basic_end
+    let pos: u64 = pos0
+    let n: u64 = PUNYCODE_INITIAL_N
+    let i: u64 = 0u64
+    let bias: u64 = PUNYCODE_INITIAL_BIAS
+    let ins: Vec<u64> = []
+    while pos < byte_len {
+        let old_i: u64 = i
+        let (ni, npos) = punycode_decode_vli(bs, pos, i, bias)?
+        i = ni; pos = npos
+        let err_at: u64 = pos - 1u64; let next_len: u64 = slen + 1u64
+        if next_len > max_out || next_len > PUNYCODE_MAX_INT { fail std.Malformed { at: err_at } }
+        bias = punycode_adapt(i - old_i, next_len, old_i == 0u64)
+        let i32v: u32 = i.to_u32(); let nl32: u32 = next_len.to_u32()
+        let n_inc: u64 = (i32v / nl32).to_u64()
+        if n_inc > 0x10FFFFu64 - n { fail std.Malformed { at: err_at } }
+        n += n_inc
+        if n >= 0xD800u64 && n <= 0xDFFFu64 { fail std.Malformed { at: err_at } }
+        i = (i32v % nl32).to_u64()
+        ins.push((i << 32u64) | n)
+        slen = next_len; i += 1u64
+    }
+    let sc: Vec<u32> = Vec.filled<u32>(slen, 0xFFFF_FFFFu32)
+    let bit: Vec<u32> = Vec.filled<u32>(slen + 1u64, 0u32)
+    for k in 1u64..=slen { bit[k] = (k & (0u64 - k)).to_u32() }
+    let top_bit: u64 = 1u64
+    while (top_bit << 1u64) <= slen { top_bit <<= 1u64 }
+    let ti: u64 = ins.len()
+    while ti > 0u64 {
+        ti -= 1u64
+        let entry: u64 = ins[ti]
+        let rem: u64 = (entry >> 32u64) + 1u64
+        let idx: u64 = 0u64
+        let step: u64 = top_bit
+        while step > 0u64 {
+            let nxt: u64 = idx + step
+            if nxt <= slen {
+                let v: u64 = bit[nxt].to_u64()
+                if v < rem { rem -= v; idx = nxt }
+            }
+            step >>= 1u64
+        }
+        sc[idx] = (entry & 0xFFFF_FFFFu64).to_u32()
+        puny_bit_add(mut bit, idx + 1u64, slen, 0xFFFF_FFFFu32)
+    }
+    let bi: u64 = 0u64
+    for slot in 0u64..slen {
+        if sc[slot] == 0xFFFF_FFFFu32 {
+            sc[slot] = bs[bi].to_u32()
+            bi += 1u64
+        }
+    }
+    let ulen: u64 = 0u64
+    for idx in 0u64..slen {
+        let cp: u32 = sc[idx]
+        ulen += if cp < 0x80u32 { 1u64 } else if cp < 0x800u32 { 2u64 } else if cp < 0x10000u32 { 3u64 } else { 4u64 }
+    }
+    let out: buf<u8> = url_buf_alloc(ulen)
+    { let dst: [u8] = out.slice_u8_mut(0u64, ulen); let _ = url_encode_utf8_scalars(sc.view_of(), slen, mut dst, 0u64) }
+    text_into_str(move out, ulen)
+}
+
+/// Encodes `input` as an RFC 3492 Punycode ASCII string (without any `xn--` prefix).
+///
+/// Preserves the exact case of basic ASCII (`0x00..=0x7F`) bytes and emits lowercase delta digits
+/// (`a`–`z`, `0`–`9`). Per RFC 3492 §6.3, a trailing `-` delimiter is emitted whenever `input`
+/// contains at least one basic ASCII byte (so `""` encodes to `""` and `"abc"` encodes to
+/// `"abc-"`). Fails `std.Malformed` if the RFC 3492 32-bit unsigned state would overflow or if a
+/// input exceeds 65,536 Unicode scalars.
+pub fn std.url.punycode_encode(input: str) -> str fails { std.Malformed } {
+    punycode_encode_bytes(input, std.u64.MAX)?
+}
+
+/// Decodes an RFC 3492 Punycode ASCII string (without any `xn--` prefix) into UTF-8 `str`.
+///
+/// Digit decoding is ASCII case-insensitive (`a`–`z`/`A`–`Z` and `0`–`9`), while the basic ASCII
+/// prefix before the last `-` delimiter keeps its original case. Fails `std.Malformed { at }` on
+/// non-ASCII bytes, invalid digits, truncated variable-length integers, RFC 3492 32-bit arithmetic
+/// overflow, decoded surrogates (`U+D800..=U+DFFF`) or values above `U+10FFFF`, or outputs larger
+/// than 65,536 Unicode scalars.
+pub fn std.url.punycode_decode(input: str) -> str fails { std.Malformed } {
+    punycode_decode_bytes(input, PUNYCODE_MAX_SCALARS)?
+}
+
+@inline
+@overflow(wrap)
+priv fn idna_sep_len(bs: [u8], at: u64) -> u64 {
+    let b0: u8 = bs[at]
+    if b0 == '.' { return 1u64 }
+    if b0 < 0xE3u8 || bs.len - at < 3u64 { return 0u64 }
+    let b1: u8 = bs[at + 1u64]; let b2: u8 = bs[at + 2u64]
+    if (b0 == 0xE3u8 && b1 == 0x80u8 && b2 == 0x82u8)
+        || (b0 == 0xEFu8 && ((b1 == 0xBCu8 && b2 == 0x8Eu8) || (b1 == 0xBDu8 && b2 == 0xA1u8))) { 3u64 } else { 0u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idna_ascii_ok(b: u8, std3: bool) -> bool {
+    if std3 {
+        (b - 'a') < 26u8 || (b - 'A') < 26u8 || (b - '0') < 10u8 || b == '-'
+    } else {
+        b != '.' && b != '%' && (URL_LUT[b.to_u64()] & URL_LUT_FORBID_HOST) == 0u8
+    }
+}
+
+@overflow(wrap)
+priv fn idna_scan_label(bs: [u8], start: u64, end: u64, base_at: u64, options: std.url.IdnaOptions) -> IdnaLabelInfo fails { std.Malformed } {
+    let has_non_ascii: bool = false; let has_ascii_upper: bool = false
+    let starts_hyphen: bool = false; let ends_hyphen: bool = false
+    let hyphen_2: bool = false; let hyphen_3: bool = false
+    let pos: u64 = start; let scalar_idx: u64 = 0u64
+    while pos < end {
+        let b: u8 = bs[pos]
+        if b < 128u8 {
+            if (b - 'A') < 26u8 { has_ascii_upper = true }
+            if !idna_ascii_ok(b, options.use_std3_ascii_rules) { fail std.Malformed { at: base_at + (pos - start) } }
+            let is_dash: bool = b == '-'
+            if scalar_idx == 0u64 { starts_hyphen = is_dash }
+            ends_hyphen = is_dash
+            if is_dash {
+                if scalar_idx == 2u64 { hyphen_2 = true } else if scalar_idx == 3u64 { hyphen_3 = true }
+            }
+            pos += 1u64
+        } else {
+            has_non_ascii = true
+            let (cp, dl) = url_utf8_at(bs, pos, end)
+            if dl == 0u64 || (cp >= 0x80u32 && cp <= 0x9Fu32) || cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 || cp == 0xFFFDu32 {
+                fail std.Malformed { at: base_at + (pos - start) }
+            }
+            ends_hyphen = false; pos += dl
+        }
+        scalar_idx += 1u64
+    }
+    let len: u64 = end - start
+    let starts_xn: bool = len >= 4u64 && (bs[start] | 32u8) == 'x' && (bs[start + 1u64] | 32u8) == 'n'
+        && bs[start + 2u64] == '-' && bs[start + 3u64] == '-'
+    IdnaLabelInfo { has_non_ascii, has_ascii_upper, starts_hyphen, ends_hyphen, hyphens_2_3: hyphen_2 && hyphen_3, starts_xn }
+}
+
+@overflow(wrap)
+priv fn idna_emit_a_label(
+    pbs: [u8],
+    start: u64,
+    to_ascii: bool,
+    options: std.url.IdnaOptions,
+    mut out: UrlBuf,
+) -> u64 fails { std.Malformed } {
+    let plen: u64 = pbs.len
+    let max_dec: u64 = if options.verify_dns_length { IDNA_MAX_PAYLOAD_LEN } else { PUNYCODE_MAX_SCALARS }
+    let decoded: str = punycode_decode_bytes(pbs, max_dec) catch {
+        std.Malformed { at } => fail std.Malformed { at: start + 4u64 + at },
+    }
+    let dbs: [u8] = decoded
+    let dec_info: IdnaLabelInfo = idna_scan_label(dbs, 0u64, dbs.len, start, options) catch {
+        std.Malformed { .. } => fail std.Malformed { at: start },
+    }
+    if !dec_info.has_non_ascii || dec_info.starts_xn { fail std.Malformed { at: start } }
+    if options.check_hyphens && (dec_info.starts_hyphen || dec_info.ends_hyphen || dec_info.hyphens_2_3) { fail std.Malformed { at: start } }
+    // An A-label must already represent a mapped NFC U-label. Remapping
+    // and accepting a different spelling here would silently change its name.
+    let canonical = idna_map_label(dbs, start, options.verify_dns_length) catch {
+        std.Malformed { .. } => fail std.Malformed { at: start },
+    }
+    if canonical != decoded { fail std.Malformed { at: start } }
+    let reencoded: str = punycode_encode_bytes(dbs, plen) catch {
+        std.Malformed { .. } => fail std.Malformed { at: start },
+    }
+    if !std.bytes.eq(reencoded, pbs) { fail std.Malformed { at: start } }
+    if to_ascii { ub_push(mut out, b"xn--"); ub_push(mut out, pbs) } else { ub_push(mut out, dbs) }
+    4u64 + plen
+}
+
+@overflow(wrap)
+priv fn idna_process_label(bs: [u8], start: u64, end: u64, to_ascii: bool, options: std.url.IdnaOptions, mut out: UrlBuf) -> u64 fails { std.Malformed } {
+    let len: u64 = end - start
+    if len == 0u64 {
+        if options.verify_dns_length { fail std.Malformed { at: start } }
+        return 0u64
+    }
+    let info: IdnaLabelInfo = idna_scan_label(bs, start, end, start, options)?
+    if !info.has_non_ascii {
+        if options.verify_dns_length && len > IDNA_MAX_LABEL_LEN { fail std.Malformed { at: start + IDNA_MAX_LABEL_LEN } }
+        if !info.starts_xn {
+            if options.check_hyphens && (info.starts_hyphen || info.ends_hyphen || info.hyphens_2_3) { fail std.Malformed { at: start } }
+            if !info.has_ascii_upper { ub_push(mut out, bs[start..end]) }
+            else { for idx in start..end { let c: u8 = bs[idx]; ub_push_b(mut out, if (c - 'A') < 26u8 { c | 32u8 } else { c }) } }
+            return len
+        }
+        if options.check_hyphens && info.ends_hyphen { fail std.Malformed { at: end - 1u64 } }
+        let plen: u64 = len - 4u64
+        if plen == 0u64 {
+            fail std.Malformed { at: start + 4u64 }
+        }
+        if !info.has_ascii_upper {
+            return idna_emit_a_label(bs[start + 4u64..end], start, to_ascii, options, mut out)?
+        }
+        let lowered: str = url_ascii_lower(bs, start + 4u64, end)
+        return idna_emit_a_label(lowered, start, to_ascii, options, mut out)?
+    }
+    if info.starts_xn || (options.check_hyphens && (info.starts_hyphen || info.ends_hyphen || info.hyphens_2_3)) {
+        fail std.Malformed { at: start }
+    }
+    let max_payload: u64 = if options.verify_dns_length { IDNA_MAX_PAYLOAD_LEN } else { std.u64.MAX }
+    let lbs: [u8] = bs[start..end]
+    let encoded = punycode_encode_bytes(lbs, max_payload) catch {
+        std.Malformed { .. } => fail std.Malformed { at: start },
+    }
+    if to_ascii {
+        ub_push(mut out, b"xn--")
+        ub_push(mut out, encoded)
+    } else {
+        ub_push(mut out, lbs)
+    }
+    4u64 + encoded.len()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn idna_check_masks(i: u64, w: u64, dm: u32, hm: u32, lstart: u64, prev_dot: bool, prev_dash: bool) -> (bool, u64, bool, bool) {
+    let pd: u32 = if prev_dot { 1u32 } else { 0u32 }
+    let ph: u32 = if prev_dash { 1u32 } else { 0u32 }
+    let bad_dash: u32 = if hm == 0u32 { ph & dm } else { (hm & ((hm << 1u32) | ph | (dm << 1u32) | pd | (dm >> 1u32))) | (ph & dm) }
+    if ((dm & ((dm << 1u32) | pd)) | bad_dash) != 0u32 { return (false, lstart, false, false) }
+    let nls: u64 = lstart
+    if dm == 0u32 {
+        if i + w - lstart > IDNA_MAX_LABEL_LEN { return (false, lstart, false, false) }
+    } else {
+        if i + dm.trailing_zeros().to_u64() - lstart > IDNA_MAX_LABEL_LEN { return (false, lstart, false, false) }
+        nls = i + 32u64 - dm.leading_zeros().to_u64()
+    }
+    let sh: u32 = (w - 1u64).to_u32()
+    (true, nls, (dm >> sh) != 0u32, (hm >> sh) != 0u32)
+}
+
+@overflow(wrap)
+priv fn idna_convert(domain: str, to_ascii: bool, options: std.url.IdnaOptions) -> str fails { std.Malformed } {
+    let bs: [u8] = domain
+    let n: u64 = bs.len
+    if n == 0u64 { if options.verify_dns_length { fail std.Malformed { at: 0u64 } }; return "" }
+    if n >= 16u64 && (n <= IDNA_MAX_DOMAIN_LEN || (n == IDNA_MAX_DOMAIN_LEN + 1u64 && bs[IDNA_MAX_DOMAIN_LEN] == '.')) {
+        let i: u64 = 0u64; let lstart: u64 = 0u64; let prev_dot: bool = true; let prev_dash: bool = false
+        let up_acc: u32 = 0u32; let ok_all: bool = true
+        if n >= 32u64 {
+            while i < n && ok_all {
+                let rem: u64 = n - i
+                let (j, w, sh) = if rem >= 32u64 { (i, 32u64, 0u32) } else { (n - 32u64, rem, (32u64 - rem).to_u32()) }
+                let v: simd<u8, 32> = std.simd.u8x32.load(bs, j)
+                let id: simd<bool, 32> = v == '.'; let ih: simd<bool, 32> = v == '-'
+                let bad: u32 = (!((((v | 32u8) - 'a') < 26u8) | ((v - '0') < 10u8) | id | ih)).bitmask() >> sh
+                if bad != 0u32 { ok_all = false; break }
+                up_acc |= ((v - 'A') < 26u8).bitmask() >> sh
+                let (mok, nls, npd, nph) = idna_check_masks(i, w, id.bitmask() >> sh, ih.bitmask() >> sh, lstart, prev_dot, prev_dash)
+                ok_all = mok; lstart = nls; prev_dot = npd; prev_dash = nph; i += w
+            }
+        } else {
+            while i < n && ok_all {
+                let rem: u64 = n - i
+                let (j, w, sh) = if rem >= 16u64 { (i, 16u64, 0u32) } else { (n - 16u64, rem, (16u64 - rem).to_u32()) }
+                let v: simd<u8, 16> = std.simd.u8x16.load(bs, j)
+                let id: simd<bool, 16> = v == '.'; let ih: simd<bool, 16> = v == '-'
+                let bad: u32 = (!((((v | 32u8) - 'a') < 26u8) | ((v - '0') < 10u8) | id | ih)).bitmask() >> sh
+                if bad != 0u32 { ok_all = false; break }
+                up_acc |= ((v - 'A') < 26u8).bitmask() >> sh
+                let (mok, nls, npd, nph) = idna_check_masks(i, w, id.bitmask() >> sh, ih.bitmask() >> sh, lstart, prev_dot, prev_dash)
+                ok_all = mok; lstart = nls; prev_dot = npd; prev_dash = nph; i += w
+            }
+        }
+        if ok_all && !(options.check_hyphens && prev_dash) {
+            return if up_acc == 0u32 { domain.clone() } else { url_ascii_lower(bs, 0u64, n) }
+        }
+    }
+    // Single-pass fast path for pure-ASCII non-`xn--` domains (`< 16` B, `n >= 255`, `n == 254` without trailing `.`, or SIMD fallthrough).
+    let has_upper: bool = false; let lstart: u64 = 0u64
+    let prev_dash: bool = false; let dash2: bool = false
+    let trailing_dot: bool = false; let fast_ok: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if (b - 'a') < 26u8 || (b - '0') < 10u8 {
+            prev_dash = false
+        } else if b == '.' {
+            let llen: u64 = i - lstart
+            if (options.verify_dns_length && (llen == 0u64 || llen > IDNA_MAX_LABEL_LEN || i > IDNA_MAX_DOMAIN_LEN))
+                || (options.check_hyphens && prev_dash) { fast_ok = false; break }
+            if i + 1u64 == n { trailing_dot = true }
+            lstart = i + 1u64; prev_dash = false; dash2 = false
+        } else if (b - 'A') < 26u8 {
+            has_upper = true; prev_dash = false
+        } else if b == '-' {
+            let li: u64 = i - lstart
+            if (li == 0u64 && options.check_hyphens) || (li == 3u64 && dash2
+                && (options.check_hyphens || ((bs[lstart] | 32u8) == 'x' && (bs[lstart + 1u64] | 32u8) == 'n'))) {
+                fast_ok = false; break
+            }
+            if li == 2u64 { dash2 = true }
+            prev_dash = true
+        } else if b < 128u8 && !options.use_std3_ascii_rules && (URL_LUT[b.to_u64()] & URL_LUT_FORBID_HOST) == 0u8 && b != '%' {
+            prev_dash = false
+        } else {
+            fast_ok = false; break
+        }
+        i += 1u64
+    }
+    if fast_ok {
+        if !trailing_dot {
+            let llen: u64 = n - lstart
+            if (options.verify_dns_length && (llen > IDNA_MAX_LABEL_LEN || n > IDNA_MAX_DOMAIN_LEN))
+                || (options.check_hyphens && prev_dash) { fast_ok = false }
+        }
+        if fast_ok { return if !has_upper { domain.clone() } else { url_ascii_lower(bs, 0u64, n) } }
+    }
+    idna_convert_slow(bs, n, to_ascii, options)?
+}
+
+/// WHATWG URL Standard §3.3 domain-to-ASCII with `beStrict = false`.
+///
+/// All-ASCII domains return immediately (ASCII-lowercased when needed); the caller performs the
+/// empty-domain and forbidden domain code point checks. Domains containing any non-ASCII byte run
+/// non-strict UTS #46 conversion, which still rejects bare `xn--` labels.
+priv fn idna_to_ascii_whatwg(domain: str) -> str fails { std.Malformed } {
+    let bs: [u8] = domain
+    let has_upper: bool = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b >= 128u8 {
+            let opts: std.url.IdnaOptions = std.url.IdnaOptions {
+                verify_dns_length: false,
+                use_std3_ascii_rules: false,
+                check_hyphens: false,
+            }
+            return idna_convert_slow(bs, bs.len, true, opts)?
+        }
+        if b >= 'A' && b <= 'Z' { has_upper = true }
+        i += 1u64
+    }
+    if has_upper { return url_ascii_lower(bs, 0u64, bs.len) }
+    domain.clone()
+}
+
+@cold
+@overflow(wrap)
+priv fn idna_convert_slow(bs: [u8], n: u64, to_ascii: bool, options: std.url.IdnaOptions) -> str fails { std.Malformed } {
+    let out: UrlBuf = ub_new()
+    let ascii_total: u64 = 0u64; let label_count: u64 = 0u64
+    let has_trailing_dot: bool = false; let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos; let sep_len: u64 = 0u64
+        let non_ascii = false
+        while pos < n {
+            sep_len = idna_sep_len(bs, pos)
+            if sep_len > 0u64 { break }
+            if bs[pos] >= 128 { non_ascii = true }
+            pos += 1u64
+        }
+        let end: u64 = pos
+        if sep_len > 0u64 { pos += sep_len }
+        let is_final_sep: bool = sep_len > 0u64 && pos == n
+        if label_count > 0u64 { ub_push_b(mut out, '.'); ascii_total += 1u64 }
+        if non_ascii {
+            let mapped = idna_map_label(bs[start..end], start, options.verify_dns_length)?
+            // Ignored characters after the last dot leave a DNS root label.
+            if mapped.is_empty() && start > 0 && end == n { break }
+            ascii_total += idna_process_label(mapped, 0, mapped.len(), to_ascii, options, mut out) catch {
+                // Preserve exact offsets in unchanged labels. After a rewrite,
+                // a mapped offset may point outside the original label.
+                std.Malformed { at } => {
+                    if std.bytes.eq(mapped, bs[start..end]) { fail std.Malformed { at: start + at } }
+                    fail std.Malformed { at: start }
+                },
+            }
+        } else {
+            ascii_total += idna_process_label(bs, start, end, to_ascii, options, mut out)?
+        }
+        if options.verify_dns_length && ascii_total > IDNA_MAX_DOMAIN_LEN { fail std.Malformed { at: start } }
+        label_count += 1u64
+        if is_final_sep { has_trailing_dot = true }
+    }
+    if has_trailing_dot { ub_push_b(mut out, '.') }
+    ub_finish(move out)
+}
+
+/// Converts a domain name into its ASCII (Punycode A-label) representation with strict default
+/// [[std.url.IdnaOptions]] (`verify_dns_length: true`, `use_std3_ascii_rules: false`,
+/// `check_hyphens: true`).
+///
+/// Splits labels on `.` as well as UTS #46 label separators `U+3002` (`。`), `U+FF0E` (`．`), and
+/// `U+FF61` (`｡`), applies Unicode 18.0 nontransitional UTS #46 mapping and NFC, and encodes non-ASCII
+/// labels as `xn--` plus RFC 3492 Punycode. Existing `xn--` A-labels must round-trip through
+/// decoding and re-encoding, contain a non-ASCII scalar, have no `xn--` prefix or embedded
+/// separator after decoding, and pass the same character and hyphen checks.
+///
+/// Rejects disallowed scalars, labels starting with a combining mark, and A-labels
+/// whose decoded form would change under mapping or NFC. Bidi and ContextJ/O
+/// checks remain outside the scope of this conversion.
+pub fn std.url.domain_to_ascii(domain: str) -> str fails { std.Malformed } {
+    idna_convert(domain, true, std.url.IdnaOptions.default())?
+}
+
+/// Converts a domain name into its ASCII (Punycode A-label) representation using `options`.
+/// See [[std.url.domain_to_ascii]] for label-validation rules and Unicode-mapping scope.
+pub fn std.url.domain_to_ascii_with(domain: str, options: std.url.IdnaOptions) -> str fails { std.Malformed } {
+    idna_convert(domain, true, options)?
+}
+
+/// Converts a domain name into its Unicode (U-label) representation with strict default
+/// [[std.url.IdnaOptions]] (`verify_dns_length: true`, `use_std3_ascii_rules: false`,
+/// `check_hyphens: true`).
+///
+/// Applies the same label splitting (emitting `.`), mapping and NFC, `xn--` A-label round-trip
+/// validation, hyphen rules, and A-label DNS length limits (measured in ASCII wire octets, not
+/// UTF-8 bytes) as [[std.url.domain_to_ascii]], with the same limitations.
+pub fn std.url.domain_to_unicode(domain: str) -> str fails { std.Malformed } {
+    idna_convert(domain, false, std.url.IdnaOptions.default())?
+}
+
+/// Converts a domain name into its Unicode (U-label) representation using `options`.
+/// See [[std.url.domain_to_unicode]] for label-validation rules and Unicode-mapping scope.
+pub fn std.url.domain_to_unicode_with(domain: str, options: std.url.IdnaOptions) -> str fails { std.Malformed } {
+    idna_convert(domain, false, options)?
+}

@@ -1,0 +1,770 @@
+namespace blood.eval;
+
+priv struct PlanEffects { services: Set<blood.Hash>, errors: Set<blood.Hash> }
+priv struct PlanMask { services: Set<blood.Hash>, errors: Set<blood.Hash>, all_errors: bool = false, call_only: bool = false, masks_arena: bool = false, wired_services: Set<blood.Hash> = Set.new<blood.Hash>(), base_services: Set<blood.Hash> = Set.new<blood.Hash>(), wired_errors: Set<blood.Hash> = Set.new<blood.Hash>() }
+priv struct PlanWiredLayer { targets: Set<blood.Hash>, base_targets: Set<blood.Hash>, all_bound: bool = false }
+priv fn plan_empty_mask() -> PlanMask { PlanMask { services: Set.new(), errors: Set.new() } }
+
+/// Resolves a definition-relative handle and refuses a zero target hash before it can enter a
+/// mask or effect set.
+priv fn plan_nonzero_ref(src: blood.Def, owner: blood.Hash, r: std.meta.Def) -> blood.Hash fails { Gap } {
+    let h = world_ref(src, owner, r)?
+    if h == blood.zero_hash() { fail Gap { what: "plan Def handle ${r.id} hash is zero" } }
+    h
+}
+
+priv fn plan_charge_visits(mut visits: u64, add: u64) fails { Gap } {
+    if visits > EVAL_PLAN_VISIT_LIMIT || add > EVAL_PLAN_VISIT_LIMIT - visits {
+        fail Gap { what: "plan wired visit limit" }
+    }
+    visits = visits + add
+}
+
+@derive(Copy)
+priv struct PlanWireFrame { owner_def_idx: Option<u64>, owner: blood.Hash, idx: u64 }
+
+@derive(Copy)
+priv struct PlanNeedFrame { priv owner: blood.Hash, priv def_idx: u64, priv idx: u64, priv next_role: PlanEffectRole }
+
+/// Whether the resolved hash names a zero-op marker service (including `Arena`). The checker
+/// resolves such a layer need through `provider_free_needs` against the enclosing request before
+/// installing siblings, so a sibling provider at the same level never satisfies it.
+priv fn plan_service_is_marker(w: World, h: blood.Hash) -> bool {
+    let Option.Some { value: di } = w.defs.index_of_opt(h) else { return false }
+    match w.defs.values[di].kind {
+        blood.DefKind.Service { ops, .. } => ops.len() == 0,
+        _ => false
+    }
+}
+
+/// Whether the resolved service's 16-byte origin is `std.mem.Arena`, whose need a `region` block
+/// supplies for its body.
+priv fn plan_service_is_arena(w: World, h: blood.Hash) -> bool {
+    let .Some(di) = w.defs.index_of_opt(h) else { return false }
+    match w.defs.values[di].kind {
+        .Service { origin, .. } => blood.NominalOrigin.from_bytes(origin) == blood.own.STD_MEM_ARENA_ORIGIN
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv enum PlanProvideTarget {
+    Def(std.meta.Def)
+    Call(std.meta.Def)
+}
+
+/// Resolves a provide-item expression to its bare `Def` or non-member `Call` target.
+priv fn plan_provide_target(d: blood.Def, e: std.meta.Expr) -> Option<PlanProvideTarget> fails { Gap } {
+    if e.id >= d.exprs.len() { fail Gap { what: "provide item outside plan" } }
+    match d.exprs[e.id] {
+        .Def { target, .. } => .Some(.Def(target))
+        .Call { callee, has_member: false, .. } => .Some(.Call(callee))
+        _ => .None
+    }
+}
+
+/// Resolves one bundle member reference to its raw target `Def`: a bare `Def` names a service,
+/// layer, or nested bundle, and a non-member `Call` names a parameterized layer constructor.
+priv fn plan_need_item_ref(bd: blood.Def, item: std.meta.ProvideItem) -> Option<std.meta.Def> fails { Gap } {
+    match item {
+        .Wiring { item: arg } => match plan_provide_target(bd, arg.value)? {
+            .Some(.Def(target)) => .Some(target)
+            .Some(.Call(callee)) => .Some(callee)
+            .None => .None
+        }
+        .Service { service, .. } => .Some(service)
+    }
+}
+
+/// Context in which effect inference inspects a reflected `blood.Def` in `w.defs`. Matches
+/// `plan_wired_into`, `plan_layer_needs`, `plan_effect_call`,
+/// `plan_service_is_arena`, and `plan_service_is_marker` so query-side quote prefetching loads
+/// only the transitive edges effect inference may read from `w.defs`.
+@derive(Copy, std.Eq, std.Hash)
+pub enum PlanEffectRole {
+    /// Direct quote row: may be called as a `Fn`, wired unpinned in `provide`, or read as a leaf.
+    Root
+    /// Unpinned `provide` def target (`plan_wired_expr` with `only` `.None`).
+    Wired
+    /// Pinned `provide` layer or `provide` `Call` target: expands `Layer` only, never `Bundle`.
+    LayerOnly
+    /// Top-level `Fn.func.services` or `Layer.services` need (`plan_collect_need`, outside bundle).
+    TopNeed
+    /// Member inside a bundle-valued need: expands nested `Bundle`s and `Layer.targets` only,
+    /// never `Layer.services`.
+    BundleNeed
+    /// Leaf inspected only by `plan_service_is_arena` or `plan_service_is_marker`.
+    Leaf
+}
+
+@derive(Copy)
+priv enum PlanBundleDescent {
+    Wire
+    Need(PlanEffectRole)
+    Stop
+}
+
+@derive(Copy)
+priv enum PlanLayerDescent {
+    Services(PlanEffectRole)
+    Targets(PlanEffectRole)
+    Stop
+}
+
+priv fn plan_bundle_descent(role: PlanEffectRole) -> PlanBundleDescent {
+    match role {
+        .Root | .Wired => .Wire
+        .TopNeed | .BundleNeed => .Need(.BundleNeed)
+        .LayerOnly | .Leaf => .Stop
+    }
+}
+
+priv fn plan_layer_descent(role: PlanEffectRole) -> PlanLayerDescent {
+    match role {
+        .Root | .Wired | .LayerOnly => .Services(.TopNeed)
+        .BundleNeed => .Targets(.Leaf)
+        .TopNeed | .Leaf => .Stop
+    }
+}
+
+priv const PLAN_FN_NEEDS_ROLE: PlanEffectRole = .TopNeed
+
+priv fn plan_wired_item_parts(item: std.meta.ProvideItem) -> (Option<std.meta.Def>, std.meta.Expr, PlanEffectRole) {
+    match item {
+        .Wiring { item: arg } => (.None, arg.value, .Wired)
+        .Service { service, layer } => (.Some(service), layer, .LayerOnly)
+    }
+}
+
+priv fn plan_provide_role(target: PlanProvideTarget, def_role: PlanEffectRole) -> (std.meta.Def, PlanEffectRole) {
+    match target {
+        .Def(r) => (r, def_role)
+        .Call(r) => (r, .LayerOnly)
+    }
+}
+
+/// Visits `(ref, next_role)` edges that effect inference may look up in `w.defs` when `d` is
+/// entered in `role`, stopping early and returning `true` on the first `visit` call that returns
+/// `true` (return `false` to enumerate every edge; returns `false` if none match). Wired
+/// `Layer.targets` and `ProvideItem.Service.service` stay hash-only in `PlanMask` and are skipped,
+/// whereas bundle-need `Layer.targets` enter `found.services` / `wired_services` (checked by
+/// `plan_service_is_arena` / `plan_service_is_marker`) and bundle-need
+/// `ProvideItem.Service.service` is looked up in `w.defs` by `plan_collect_need` (failing closed
+/// via `world_def_idx` if absent). Out-of-bounds expressions are skipped here; the planner reports
+/// `Gap` when it validates them.
+pub fn plan_any_effect_edge(d: blood.Def, role: PlanEffectRole, visit: (std.meta.Def, PlanEffectRole) -> bool) -> bool {
+    match d.kind {
+        .Bundle { items } => match plan_bundle_descent(role) {
+            .Wire => {
+                for item in items {
+                    let (_, expr, def_role) = plan_wired_item_parts(item)
+                    let .Ok(.Some(target)) = (try plan_provide_target(d, expr)) else { continue }
+                    let (edge, next_role) = plan_provide_role(target, def_role)
+                    if visit(edge, next_role) { return true }
+                }
+                false
+            }
+            .Need(next_role) => {
+                for item in items {
+                    let .Ok(.Some(r)) = (try plan_need_item_ref(d, item)) else { continue }
+                    if visit(r, next_role) { return true }
+                }
+                false
+            }
+            .Stop => false
+        }
+        .Layer { targets, services, .. } => match plan_layer_descent(role) {
+            .Services(next_role) => {
+                for s in services { if visit(s, next_role) { return true } }
+                false
+            }
+            .Targets(next_role) => {
+                for t in targets { if visit(t, next_role) { return true } }
+                false
+            }
+            .Stop => false
+        }
+        .Fn { func } => match role {
+            .Root => {
+                for s in func.services { if visit(s, PLAN_FN_NEEDS_ROLE) { return true } }
+                false
+            }
+            .Wired | .LayerOnly | .TopNeed | .BundleNeed | .Leaf => false
+        }
+        _ => false
+    }
+}
+
+/// Resolves one bundle member reference to its nonzero target hash, returning `.None` for wirings
+/// other than a bare `Def` or non-member `Call`.
+priv fn plan_need_item_hash(bd: blood.Def, owner: blood.Hash, item: std.meta.ProvideItem) -> Option<blood.Hash> fails { Gap } {
+    let .Some(r) = plan_need_item_ref(bd, item)? else { return .None }
+    .Some(plan_nonzero_ref(bd, owner, r)?)
+}
+
+/// Inserts the leaf service hashes of one resolved need into `out`. Services are leaves; a
+/// bundle pushes one `PlanNeedFrame` cursor instead of recursing, deduplicating bundle hashes in
+/// `visited` and bounding nesting by `EVAL_TREE_STACK_LIMIT`; a layer inside a bundle expands to
+/// its target services as the checker's `sn_expand_need` does.
+priv fn plan_collect_need(w: World, h: blood.Hash, role: PlanEffectRole, mut out: Set<blood.Hash>, mut visited: Set<blood.Hash>, mut visits: u64, mut stack: Vec<PlanNeedFrame>) fails { Gap } {
+    let .Some(di) = w.defs.index_of_opt(h) else {
+        if role is .BundleNeed { let _ = world_def_idx(w, h)?; return }
+        let _ = out.insert(h); return
+    }
+    let d = w.defs.values[di]
+    match d.kind {
+        .Bundle { .. } => match plan_bundle_descent(role) {
+            .Need(next_role) => {
+                if !visited.insert(h) { return }
+                if stack.len() >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan need bundle nesting depth" } }
+                stack.push(PlanNeedFrame { owner: h, def_idx: di, idx: 0, next_role })
+            }
+            .Wire | .Stop => { let _ = out.insert(h) }
+        }
+        .Layer { targets, .. } => match plan_layer_descent(role) {
+            .Targets(_) => {
+                plan_charge_visits(mut visits, targets.len())?
+                for tr in targets {
+                    let th = plan_nonzero_ref(d, h, tr)?
+                    let _ = out.insert(th)
+                }
+            }
+            .Services(_) | .Stop => { let _ = out.insert(h) }
+        }
+        _ => { let _ = out.insert(h) }
+    }
+}
+
+/// Expands a layer's `needs` refs iteratively into leaf service hashes, charging each nested
+/// bundle item and each member layer's targets against the shared `visits` budget. Top-level
+/// entries are already charged by the caller. Bundle-valued needs expand `DefKind.Bundle`
+/// definitions populated in `w.defs`; absent top-level entries are kept verbatim as in the
+/// checker's `sn_expand_need`, while absent members inside a bundle fail closed via
+/// `world_def_idx`.
+priv fn plan_layer_needs(w: World, provider: blood.Def, owner: blood.Hash, top_role: PlanEffectRole, needs: Vec<std.meta.Def>, mut out: Set<blood.Hash>, mut visits: u64) fails { Gap } {
+    let visited: Set<blood.Hash> = Set.new()
+    let stack: Vec<PlanNeedFrame> = []
+    let top_idx: u64 = 0
+    loop {
+        if stack.len() == 0 {
+            if top_idx >= needs.len() { break }
+            let r = needs[top_idx]
+            top_idx = top_idx + 1
+            let h = plan_nonzero_ref(provider, owner, r)?
+            plan_collect_need(w, h, top_role, mut out, mut visited, mut visits, mut stack)?
+            continue
+        }
+        let top = stack.len() - 1
+        let fr = stack[top]
+        let bd = w.defs.values[fr.def_idx]
+        match bd.kind {
+            .Bundle { items: bitems } => {
+                if fr.idx >= bitems.len() { let _ = stack.pop() ?? continue; continue }
+                stack[top].idx = fr.idx + 1
+                plan_charge_visits(mut visits, 1)?
+                if plan_need_item_hash(bd, fr.owner, bitems[fr.idx])? is .Some(mh) {
+                    plan_collect_need(w, mh, fr.next_role, mut out, mut visited, mut visits, mut stack)?
+                }
+            }
+            _ => { let _ = stack.pop() ?? continue }
+        }
+    }
+}
+
+/// Records the services wired by `provide` items into `mask`, and each wired layer's own
+/// needs and failures into `wired_services` / `wired_errors`. Bare `Def` items may name a
+/// service, layer or bundle; non-member `Call` items name parameterized layer constructors whose
+/// arguments stay outside the body mask in `plan_effect_range_with`. A `ProvideItem.Service` pin
+/// narrows layer targets to the named service and skips pinned bundles, while each layer's
+/// needs and failures expand once per layer hash in a provide scope. Bundle-valued needs expand
+/// to leaf service hashes before self-wrapping and sibling coverage are tested. A `Bundle` pushes
+/// a cursor frame instead of recursing. It starts with fresh bundle-visited and layer-cache state,
+/// deduplicating bundle hashes and charging one visit per item inspected plus each layer's target,
+/// need, nested need-item and failure counts into the caller's `visits` budget.
+priv fn plan_wired_into(w: World, d: blood.Def, items: Vec<std.meta.ProvideItem>, mut mask: PlanMask, mut visits: u64) fails { Gap } {
+    let visited_bundles: Set<blood.Hash> = Set.new()
+    let layers: Map<blood.Hash, PlanWiredLayer> = Map.new()
+    let stack: Vec<PlanWireFrame> = [PlanWireFrame { owner_def_idx: Option.None, owner: d.stem, idx: 0 }]
+    loop {
+        if stack.len() == 0 { break }
+        let top = stack.len() - 1
+        let fr = stack[top]
+        let has_item = match fr.owner_def_idx {
+            Option.None => fr.idx < items.len(),
+            Option.Some { value: di } => match w.defs.values[di].kind { blood.DefKind.Bundle { items: bitems } => fr.idx < bitems.len(), _ => false }
+        }
+        if !has_item {
+            let _ = stack.pop() ?? continue
+            continue
+        }
+        stack[top].idx = fr.idx + 1
+        plan_charge_visits(mut visits, 1)?
+        match fr.owner_def_idx {
+            Option.None => plan_wired_item(w, d, fr.owner, items[fr.idx], mut mask, mut visited_bundles, mut layers, mut visits, mut stack)?,
+            Option.Some { value: di } => {
+                let bd = w.defs.values[di]
+                match bd.kind {
+                    blood.DefKind.Bundle { items: bitems } => plan_wired_item(w, bd, fr.owner, bitems[fr.idx], mut mask, mut visited_bundles, mut layers, mut visits, mut stack)?,
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn plan_wired_expr(w: World, cur_def: blood.Def, owner: blood.Hash, e: std.meta.Expr, def_role: PlanEffectRole, only: Option<blood.Hash>, mut mask: PlanMask, mut visited_bundles: Set<blood.Hash>, mut layers: Map<blood.Hash, PlanWiredLayer>, mut visits: u64, mut stack: Vec<PlanWireFrame>) fails { Gap } {
+    let .Some(target) = plan_provide_target(cur_def, e)? else { return }
+    let (r, role) = plan_provide_role(target, def_role)
+    let h = plan_nonzero_ref(cur_def, owner, r)?
+    let di = world_def_idx(w, h)?
+    let provider = w.defs.values[di]
+    match provider.kind {
+        .Service { .. } if target is .Def(_) => {
+            let matched = match only {
+                .None => true
+                .Some(svc) => svc == h
+            }
+            if matched { let _ = mask.services.insert(h); let _ = mask.base_services.insert(h) }
+        }
+        .Layer { targets, services, fails, .. } =>
+            plan_wired_layer(w, provider, h, role, targets, services, fails, only, mut mask, mut layers, mut visits)?
+        .Bundle { .. } => match plan_bundle_descent(role) {
+            .Wire => {
+                if !visited_bundles.insert(h) { return }
+                if stack.len() >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan bundle nesting depth" } }
+                stack.push(PlanWireFrame { owner_def_idx: .Some(di), owner: h, idx: 0 })
+            }
+            .Need(_) | .Stop => ()
+        }
+        _ => ()
+    }
+}
+
+priv fn plan_wired_item(w: World, cur_def: blood.Def, owner: blood.Hash, item: std.meta.ProvideItem, mut mask: PlanMask, mut visited_bundles: Set<blood.Hash>, mut layers: Map<blood.Hash, PlanWiredLayer>, mut visits: u64, mut stack: Vec<PlanWireFrame>) fails { Gap } {
+    let (pin, expr, def_role) = plan_wired_item_parts(item)
+    let only: Option<blood.Hash> = match pin {
+        .Some(service) => {
+            let svc = plan_nonzero_ref(cur_def, owner, service)?
+            let _ = mask.services.insert(svc)
+            .Some(svc)
+        }
+        .None => .None
+    }
+    plan_wired_expr(w, cur_def, owner, expr, def_role, only, mut mask, mut visited_bundles, mut layers, mut visits, mut stack)?
+}
+
+priv fn plan_wired_layer(w: World, provider: blood.Def, owner: blood.Hash, role: PlanEffectRole, targets: Vec<std.meta.Def>, needs: Vec<std.meta.Def>, fails: Vec<std.meta.Def>, only: Option<blood.Hash>, mut mask: PlanMask, mut layers: Map<blood.Hash, PlanWiredLayer>, mut visits: u64) fails { Gap } {
+    let layer_idx = if layers.index_of_opt(owner) is Option.Some { value: idx } {
+        idx
+    } else {
+        plan_charge_visits(mut visits, targets.len())?
+        plan_charge_visits(mut visits, needs.len())?
+        plan_charge_visits(mut visits, fails.len())?
+        let layer_needs: Set<blood.Hash> = Set.new()
+        match plan_layer_descent(role) {
+            .Services(need_role) => plan_layer_needs(w, provider, owner, need_role, needs, mut layer_needs, mut visits)?
+            .Targets(_) | .Stop => ()
+        }
+        let target_set: Set<blood.Hash> = Set.new()
+        let base_targets: Set<blood.Hash> = Set.new()
+        for r in targets {
+            let h = plan_nonzero_ref(provider, owner, r)?
+            let _ = target_set.insert(h)
+            if !layer_needs.contains(h) { let _ = base_targets.insert(h) }
+        }
+        for h in layer_needs.items_view() { let _ = mask.wired_services.insert(h) }
+        plan_effect_refs(provider, owner, fails, mut mask.wired_errors)?
+        layers.put(owner, PlanWiredLayer { targets: target_set, base_targets })
+    }
+    match only {
+        Option.Some { value: svc } => {
+            if layers.values[layer_idx].targets.contains(svc) { let _ = mask.services.insert(svc) }
+            if layers.values[layer_idx].base_targets.contains(svc) { let _ = mask.base_services.insert(svc) }
+        }
+        Option.None => {
+            if !layers.values[layer_idx].all_bound {
+                layers.with_value_mut(layer_idx, |mut layer: PlanWiredLayer| { layer.all_bound = true })
+                for h in layers.values[layer_idx].targets.items_view() { let _ = mask.services.insert(h) }
+                for h in layers.values[layer_idx].base_targets.items_view() { let _ = mask.base_services.insert(h) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PlanPatCursor { pat_id: u64, idx: u64 }
+
+priv fn plan_pat_child(d: blood.Def, pat_id: u64, idx: u64) -> Option<u64> {
+    match d.pats[pat_id] {
+        std.meta.PatNode.Tuple { items } => if idx < items.len() { Option.Some(items[idx].id) } else { Option.None }
+        std.meta.PatNode.Struct { fields, .. } => if idx < fields.len() { Option.Some(fields[idx].pat.id) } else { Option.None }
+        std.meta.PatNode.Or { alts } => if idx < alts.len() { Option.Some(alts[idx].id) } else { Option.None }
+        _ => Option.None
+    }
+}
+
+/// Advances the cursor stack to the next pending sibling, always re-pushing each open ancestor
+/// cursor past its last child too, so `stack.len()` equals exact ancestor depth on cycles and
+/// right-leaning chains.
+priv fn plan_pat_next(d: blood.Def, mut stack: Vec<PlanPatCursor>) -> Option<u64> {
+    loop {
+        let top = stack.pop() ?? return Option.None
+        if plan_pat_child(d, top.pat_id, top.idx) is Option.Some { value: nid } {
+            stack.push(PlanPatCursor { pat_id: top.pat_id, idx: top.idx + 1 })
+            return Option.Some(nid)
+        }
+    }
+}
+
+/// Whether `root` matches every value of its type: a bounded, cursor-indexed walk over the
+/// pattern arena, so a wide or cyclic `Tuple`/`Struct` costs at most `EVAL_TREE_STACK_LIMIT`
+/// cursors instead of unbounded recursion or eager child pushes, and at most
+/// `EVAL_PLAN_VISIT_LIMIT` visits across the enclosing `Try`.
+priv fn plan_pat_irrefutable(d: blood.Def, root: std.meta.Pat, mut visits: u64) -> bool fails { Gap } {
+    let stack: Vec<PlanPatCursor> = []
+    let pending: u64 = root.id
+    let entering: bool = true
+    loop {
+        if entering {
+            let pid = pending
+            if pid >= d.pats.len() { fail Gap { what: "catch pattern outside plan" } }
+            if visits >= EVAL_PLAN_VISIT_LIMIT { return false }
+            visits = visits + 1
+            entering = false
+            match d.pats[pid] {
+                std.meta.PatNode.Wildcard | std.meta.PatNode.Bind { .. } => ()
+                std.meta.PatNode.Tuple { items } => {
+                    if items.len() > 0 {
+                        if stack.len() >= EVAL_TREE_STACK_LIMIT { return false }
+                        stack.push(PlanPatCursor { pat_id: pid, idx: 1 })
+                        pending = items[0].id
+                        entering = true
+                    }
+                }
+                std.meta.PatNode.Struct { fields, .. } => {
+                    if fields.len() > 0 {
+                        if stack.len() >= EVAL_TREE_STACK_LIMIT { return false }
+                        stack.push(PlanPatCursor { pat_id: pid, idx: 1 })
+                        pending = fields[0].pat.id
+                        entering = true
+                    }
+                }
+                std.meta.PatNode.Slice { prefix, rest, suffix } => {
+                    if !(prefix.len() == 0 && suffix.len() == 0 && rest is Option.Some { .. }) { return false }
+                }
+                std.meta.PatNode.Variant { .. } | std.meta.PatNode.Lit { .. } | std.meta.PatNode.Bool { .. } | std.meta.PatNode.U64 { .. } | std.meta.PatNode.I64 { .. } | std.meta.PatNode.Str { .. } | std.meta.PatNode.Bare { .. } | std.meta.PatNode.Const { .. } | std.meta.PatNode.Range { .. } | std.meta.PatNode.Or { .. } => { return false }
+            }
+        } else {
+            match plan_pat_next(d, mut stack) {
+                Option.Some { value: nid } => { pending = nid; entering = true }
+                Option.None => return true
+            }
+        }
+    }
+}
+
+/// Whether every payload field pattern of a variant arm is irrefutable. A refutable field returns
+/// early, so a later field can never turn a partial arm into full enum coverage.
+priv fn plan_variant_fields_irrefutable(d: blood.Def, pat_id: u64, mut visits: u64) -> bool fails { Gap } {
+    if pat_id >= d.pats.len() { fail Gap { what: "catch pattern outside plan" } }
+    match d.pats[pat_id] {
+        std.meta.PatNode.Variant { fields, .. } => {
+            let n: u64 = fields.len()
+            for k: u64 in 0..n {
+                if !plan_pat_irrefutable(d, fields[k].pat, mut visits)? { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Records the struct error types and enum variants caught by one unguarded catch arm, expanding
+/// worklist alternatives through the same cursor stack, bounded by `EVAL_TREE_STACK_LIMIT`.
+priv fn plan_record_catch_pat(w: World, d: blood.Def, root: std.meta.Pat, mut errors: Set<blood.Hash>, mut covered: Map<blood.Hash, Set<str>>, mut visits: u64) fails { Gap } {
+    let stack: Vec<PlanPatCursor> = []
+    let pending: u64 = root.id
+    let entering: bool = true
+    loop {
+        if entering {
+            let pid = pending
+            if pid >= d.pats.len() { fail Gap { what: "catch pattern outside plan" } }
+            if visits >= EVAL_PLAN_VISIT_LIMIT { return }
+            visits = visits + 1
+            entering = false
+            match d.pats[pid] {
+                std.meta.PatNode.Struct { ty, .. } => {
+                    let h = plan_nonzero_ref(d, d.stem, ty)?
+                    if plan_pat_irrefutable(d, std.meta.Pat { id: pid }, mut visits)? { let _ = errors.insert(h) }
+                }
+                std.meta.PatNode.Variant { ty, variant, .. } => {
+                    let h = plan_nonzero_ref(d, d.stem, ty)?
+                    if plan_variant_fields_irrefutable(d, pid, mut visits)? {
+                        let found = covered.index_of_opt(h)
+                        if found is Option.Some { value: ci } {
+                            let buckets = covered.values_view_mut()
+                            let _ = buckets[ci].insert_str_view(variant)
+                        } else {
+                            let seen: Set<str> = Set.new()
+                            let _ = seen.insert_str_view(variant)
+                            covered.insert(h, seen)
+                        }
+                    }
+                }
+                std.meta.PatNode.Const { ty, .. } => {
+                    let h = plan_nonzero_ref(d, d.stem, ty)?
+                    if w.defs.index_of_opt(h) is Option.Some { value: di } {
+                        if w.defs.values[di].kind is blood.DefKind.Struct { fields, .. } {
+                            if fields.len() == 0 { let _ = errors.insert(h) }
+                        }
+                    }
+                }
+                std.meta.PatNode.Or { alts } => {
+                    if alts.len() > 0 {
+                        if stack.len() >= EVAL_TREE_STACK_LIMIT { return }
+                        stack.push(PlanPatCursor { pat_id: pid, idx: 1 })
+                        pending = alts[0].id
+                        entering = true
+                    }
+                }
+                _ => ()
+            }
+        } else {
+            match plan_pat_next(d, mut stack) {
+                Option.Some { value: nid } => { pending = nid; entering = true }
+                Option.None => return
+            }
+        }
+    }
+}
+
+/// Whether `seen` covers every variant of the enum definition `h` in `w.defs`. An absent or
+/// empty enum definition stays conservatively unmasked.
+priv fn plan_enum_covered(w: World, h: blood.Hash, seen: Set<str>) -> bool {
+    let Option.Some { value: di } = w.defs.index_of_opt(h) else { return false }
+    match w.defs.values[di].kind {
+        blood.DefKind.Enum { variants, .. } => {
+            if variants.len() == 0 { return false }
+            for v in variants { if !seen.contains_str(v.name) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// One mask per protected subtree. A pass-on catch arm masks an error type only when its pattern
+/// is provably irrefutable for that type: a struct arm needs irrefutable field sub-patterns, and
+/// an enum arm needs unguarded irrefutable coverage of every variant of the enum's definition in
+/// `w.defs`; an absent or empty enum definition stays conservatively unmasked. Guarded arms
+/// (`arm.has_guard`) are skipped because the guard may evaluate to false and re-raise the error;
+/// their pattern bounds are still checked before being skipped. Every `pass_on` arm is charged
+/// one visit up front.
+priv fn plan_masks_budgeted(w: World, d: blood.Def, mut visits: u64) -> Map<u64, PlanMask> fails { Gap } {
+    plan_charge_visits(mut visits, d.exprs.len())?
+    let masks: Map<u64, PlanMask> = Map.new()
+    for n in d.exprs { match n {
+        std.meta.ExprNode.ProvideItems { items, body } => {
+            let m = plan_empty_mask()
+            plan_wired_into(w, d, items, mut m, mut visits)?
+            masks.insert(body.id, m)
+        }
+        std.meta.ExprNode.Try { body, arms, pass_on } => {
+            let m = PlanMask { services: Set.new(), errors: Set.new(), all_errors: !pass_on }
+            if pass_on {
+                plan_charge_visits(mut visits, arms.len())?
+                let covered: Map<blood.Hash, Set<str>> = Map.new()
+                for arm in arms {
+                    if arm.pat.id >= d.pats.len() { fail Gap { what: "catch pattern outside plan" } }
+                    if arm.has_guard { continue }
+                    plan_record_catch_pat(w, d, arm.pat, mut m.errors, mut covered, mut visits)?
+                }
+                let keys = covered.keys_view()
+                let values = covered.values_view()
+                for k: u64 in 0..keys.len() {
+                    if plan_enum_covered(w, keys[k], values[k]) { let _ = m.errors.insert(keys[k]) }
+                }
+            }
+            masks.insert(body.id, m)
+        }
+        std.meta.ExprNode.FailValue { value, on_fail } => {
+            if value.id >= d.exprs.len() { fail Gap { what: "fail value outside plan" } }
+            match d.exprs[value.id] {
+                .Call => masks.insert(value.id, PlanMask { services: Set.new(), errors: Set.new(), all_errors: true, call_only: true })
+                .Block | .Let | .Destructure | .Defer | .Errdefer if on_fail is .Result =>
+                    masks.insert(value.id, PlanMask { services: Set.new(), errors: Set.new(), all_errors: true })
+                _ => ()
+            }
+        }
+        std.meta.ExprNode.Region { body } => masks.insert(body.id, PlanMask { services: Set.new(), errors: Set.new(), masks_arena: true })
+        _ => ()
+    } }
+    masks
+}
+
+priv fn plan_effect_refs(src: blood.Def, owner: blood.Hash, rs: Vec<std.meta.Def>, mut set: Set<blood.Hash>) fails { Gap } { for r in rs { let _ = set.insert(plan_nonzero_ref(src, owner, r)?) } }
+
+priv fn plan_effect_call(w: World, h: blood.Hash, has_member: bool, member: str, mut visits: u64, mut found: PlanEffects) fails { Gap } {
+    let d = w.defs.values[world_def_idx(w, h)?]
+    match d.kind {
+        blood.DefKind.Fn { func } if !has_member => {
+            plan_charge_visits(mut visits, func.services.len())?
+            plan_layer_needs(w, d, h, PLAN_FN_NEEDS_ROLE, func.services, mut found.services, mut visits)?
+            plan_charge_visits(mut visits, func.errors.len())?
+            plan_effect_refs(d, h, func.errors, mut found.errors)?
+        }
+        blood.DefKind.Service { ops, .. } if has_member => {
+            let _ = found.services.insert(h)
+            for op in ops {
+                plan_charge_visits(mut visits, 1)?
+                if op.name == member {
+                    plan_charge_visits(mut visits, op.errors.len())?
+                    plan_effect_refs(d, h, op.errors, mut found.errors)?
+                    break
+                }
+            }
+        }
+        blood.DefKind.Trait { ops, .. } if has_member => {
+            for op in ops {
+                plan_charge_visits(mut visits, 1)?
+                if op.name == member {
+                    plan_charge_visits(mut visits, op.errors.len())?
+                    plan_effect_refs(d, h, op.errors, mut found.errors)?
+                    break
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn plan_raised(w: World, d: blood.Def, params: Vec<blood.Param>, value: std.meta.Expr, mut found: PlanEffects) fails { Gap } {
+    if value.id >= d.exprs.len() { fail Gap { what: "raised value out of bounds" } }
+    match d.exprs[value.id] {
+        std.meta.ExprNode.StructInit { ty, .. } | std.meta.ExprNode.EnumInit { ty, .. } | std.meta.ExprNode.StructUpdate { ty, .. } => {
+            let _ = found.errors.insert(plan_nonzero_ref(d, d.stem, ty)?)
+        }
+        std.meta.ExprNode.Param { index } => {
+            let i = index.to_u64()
+            if i >= params.len() { fail Gap { what: "raised param out of bounds" } }
+            let tid = plan_binder_ty(params[i].binder).id
+            if tid >= d.types.len() { fail Gap { what: "raised param type out of bounds" } }
+            if d.types[tid] is std.meta.TyNode.Named { def, .. } {
+                let _ = found.errors.insert(plan_nonzero_ref(d, d.stem, def)?)
+            }
+        }
+        std.meta.ExprNode.Call { callee, has_member: false, .. } => {
+            let h = plan_nonzero_ref(d, d.stem, callee)?
+            let src = w.defs.values[world_def_idx(w, h)?]
+            if src.kind is blood.DefKind.Fn { func } {
+                if func.ret.id >= src.types.len() { fail Gap { what: "raising callee return type" } }
+                if src.types[func.ret.id] is std.meta.TyNode.Named { def, .. } { let _ = found.errors.insert(plan_nonzero_ref(src, h, def)?) }
+            }
+        }
+        // `plan_effects_budgeted` is a syntactic collector over direct raises; full `fails` soundness is enforced by `compiler/check`.
+        _ => ()
+    }
+}
+
+priv struct EffectRangeFrame { start: u64, i: u64, end: u64, found: PlanEffects, seen_calls: Set<blood.Hash> = Set.new<blood.Hash>(), seen_members: Map<blood.Hash, Set<str>> = Map.new<blood.Hash, Set<str>>() }
+
+priv fn plan_effect_range_with(w: World, d: blood.Def, params: Vec<blood.Param>, masks: Map<u64, PlanMask>, ends: Vec<u64>, start: u64, end: u64, mut visits: u64, mut found: PlanEffects) fails { Gap } {
+    if start > end || end > d.exprs.len() { fail Gap { what: "plan effect range bounds" } }
+    let stack: Vec<EffectRangeFrame> = [EffectRangeFrame { start, i: start, end, found: PlanEffects { services: Set.new(), errors: Set.new() } }]
+    loop {
+        if stack.len() == 0 { break }
+        let top = stack.len() - 1
+        let fi = stack[top].i
+        let fend = stack[top].end
+        let fstart = stack[top].start
+        if fi == fend {
+            let done = stack.pop() ?? fail Gap { what: "plan effect frame stack" }
+            if stack.len() == 0 {
+                for h in done.found.services.items_view() {
+                    plan_charge_visits(mut visits, 1)?
+                    let _ = found.services.insert(h)
+                }
+                for h in done.found.errors.items_view() {
+                    plan_charge_visits(mut visits, 1)?
+                    let _ = found.errors.insert(h)
+                }
+                break
+            }
+            let parent = stack.len() - 1
+            let m = masks.get_view(done.start) ?? fail Gap { what: "plan effect subtree mask" }
+            for h in done.found.services.items_view() {
+                plan_charge_visits(mut visits, 1)?
+                if !m.services.contains(h) && !(m.masks_arena && plan_service_is_arena(w, h)) {
+                    let _ = stack[parent].found.services.insert(h)
+                }
+            }
+            for h in m.wired_services.items_view() {
+                plan_charge_visits(mut visits, 1)?
+                if plan_service_is_marker(w, h) || !m.base_services.contains(h) { let _ = stack[parent].found.services.insert(h) }
+            }
+            if !m.all_errors {
+                for h in done.found.errors.items_view() {
+                    plan_charge_visits(mut visits, 1)?
+                    if !m.errors.contains(h) { let _ = stack[parent].found.errors.insert(h) }
+                }
+                for h in m.wired_errors.items_view() {
+                    plan_charge_visits(mut visits, 1)?
+                    if !m.errors.contains(h) { let _ = stack[parent].found.errors.insert(h) }
+                }
+            }
+            continue
+        }
+        if fi > fstart && masks.get_view(fi) is .Some(m) {
+            let limit = ends.get(fi) ?? fail Gap { what: "plan effect subtree index" }
+            if limit <= fi || limit > fend { fail Gap { what: "plan effect subtree bounds" } }
+            if stack.len() >= EVAL_TREE_STACK_LIMIT { fail Gap { what: "plan effect nesting depth" } }
+            let sub_end = if m.call_only { fi + 1 } else { limit }
+            stack[top].i = sub_end
+            stack.push(EffectRangeFrame { start: fi, i: fi, end: sub_end, found: PlanEffects { services: Set.new(), errors: Set.new() } })
+            continue
+        }
+        plan_charge_visits(mut visits, 1)?
+        match d.exprs[fi] {
+            std.meta.ExprNode.Call { callee, has_member, member, .. } if !(has_member && blood.builtin_self_member(member) && callee.id < d.refs.len() && d.refs[callee.id] is blood.DefRef.SelfRef) => {
+                let h = plan_nonzero_ref(d, d.stem, callee)?
+                if has_member {
+                    let cached = match stack[top].seen_members.index_of_opt(h) {
+                        Option.Some { value: si } => {
+                            let values = stack[top].seen_members.values_view()
+                            values[si].contains_str(member)
+                        }
+                        Option.None => false
+                    }
+                    if !cached {
+                        plan_effect_call(w, h, has_member, member, mut visits, mut stack[top].found)?
+                        let member_slot = stack[top].seen_members.index_of_opt(h)
+                        if member_slot is Option.Some { value: si } {
+                            let buckets = stack[top].seen_members.values_view_mut()
+                            let _ = buckets[si].insert_str_view(member)
+                        } else {
+                            let seen: Set<str> = Set.new()
+                            let _ = seen.insert_str_view(member)
+                            stack[top].seen_members.insert(h, seen)
+                        }
+                    }
+                } else if !stack[top].seen_calls.contains(h) {
+                    plan_effect_call(w, h, has_member, member, mut visits, mut stack[top].found)?
+                    let _ = stack[top].seen_calls.insert(h)
+                }
+            }
+            std.meta.ExprNode.Fail { value } => plan_raised(w, d, params, value, mut stack[top].found)?
+            _ => ()
+        }
+        stack[top].i = fi + 1
+    }
+}
+
+priv fn plan_effects_budgeted(w: World, ends: Vec<u64>, mut d: blood.Def, mut f: blood.DefFn, mut visits: u64) fails { Gap } {
+    let found = PlanEffects { errors: Set.new(), services: Set.new() }
+    let end = ends.get(f.body.id) ?? fail Gap { what: "plan effect body index" }
+    if end > d.exprs.len() || end <= f.body.id { fail Gap { what: "plan effect body bounds" } }
+    let masks = plan_masks_budgeted(w, d, mut visits)?
+    plan_effect_range_with(w, d, f.params, masks, ends, f.body.id, end, mut visits, mut found)?
+    f.errors = plan_order_effects(found.errors, mut d)?; f.services = plan_order_effects(found.services, mut d)?
+}
+
+priv fn plan_order_effects(xs: Set<blood.Hash>, mut d: blood.Def) -> Vec<std.meta.Def> fails { Gap } { [plan_ref(mut d, h)? for h in sort_hashes_canon(xs.items_view())] }

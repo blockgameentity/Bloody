@@ -1,0 +1,995 @@
+/// Unit tests for `compiler/runner/bench.blood`: config mapping, convention discovery,
+/// signature verification, driver source generation, JSON report parsing, and table/JSON rendering.
+namespace blood.runner;
+
+priv fn bt_sample_report(
+    name: str,
+    med: f64,
+    p95: f64,
+    mb: Option<f64>,
+    rss: Option<u64>,
+    peak: Option<u64>,
+    hw: Option<std.perf.BenchHwStats>,
+) -> std.perf.BenchReport {
+    std.perf.BenchReport {
+        name: name.clone(),
+        stats: std.perf.BenchStats {
+            samples: 10u64,
+            iters_per_sample: 1000u64,
+            total_iters: 10000u64,
+            total_ns: 120000u64,
+            min_ns_per_iter: med,
+            median_ns_per_iter: med,
+            mean_ns_per_iter: med,
+            p95_ns_per_iter: p95,
+            max_ns_per_iter: p95,
+            allocs_per_iter: 0.0,
+        },
+        bytes_per_iter: if mb is Option.Some { Option.Some { value: 64u64 } } else { Option.None },
+        mb_per_sec: mb,
+        hw,
+        rss_bytes: rss,
+        peak_rss_bytes: peak,
+    }
+}
+
+priv fn bt_stage_single_def(source: str, def_name: str) -> (blood.Def, Vec<blood.ingest.Target>, blood.ingest.Lineage, blood.Hash) fails { blood.drive_core.Corrupt, blood.Unsupported, std.NotFound } {
+    let stub = "namespace std.perf;\nstruct Bencher { rem: u64 }\n"
+    let u_stub = blood.ingest.SourceUnit { path: "std_stub.blood", batch: "stub", text: stub }
+    let u_user = blood.ingest.SourceUnit { path: "user.blood", batch: "user", text: source.clone() }
+    let cand = blood.ingest.stage_projected(
+        blood.ingest.IngestDelta { ops: [blood.ingest.DeltaOp.Upsert { unit: u_stub }, blood.ingest.DeltaOp.Upsert { unit: u_user }] },
+        blood.ingest.CommitRule.WhenClean,
+        1u64,
+    )?
+    let recs = Map.new<blood.Hash, Vec<u8>>()
+    for r: blood.ingest.Record in cand.records { recs.insert(r.key, r.payload.clone()) }
+    let b_lin = blood.ingest.zero_lineage()
+    let b_def = blood.zero_hash()
+    let found_b = false
+    let target_binding: Option<blood.ingest.Binding> = Option.None
+    for m: blood.ingest.Move in cand.moves {
+        if m is blood.ingest.Move.Set { binding } {
+            if binding.name == "std.perf.Bencher" {
+                b_lin = binding.lineage
+                b_def = binding.def
+                found_b = true
+            }
+            if binding.name == def_name { target_binding = Option.Some { value: binding.clone() } }
+        }
+    }
+    if !found_b { fail std.NotFound {} }
+    let Option.Some { value: tb } = target_binding else { fail std.NotFound {} }
+    let payload = recs.lookup(tb.form) ?? fail std.NotFound {}
+    let sf = blood.ingest.slot_form_decode(payload)?
+    let def = blood.ingest.hydrate_slot_def(sf, tb.targets.clone())?
+    (def, tb.targets, b_lin, b_def)
+}
+
+test "bench_config_from_opts maps defaults, min-ms ceiling division, warmup-ms zero and scaling" {
+    let def_cfg = bench_config_from_opts(BenchOptions {})
+    assert def_cfg.samples == 15u64
+    assert def_cfg.target_batch_ns == 5_000_000u64
+    assert def_cfg.warmup_batches == 3u64
+    assert def_cfg.fixed_batch_iters is Option.None
+
+    let fast = bench_config_from_opts(BenchOptions {
+        samples: 5u64,
+        warmup_ms: Option.Some { value: 0u64 },
+        min_ms: Option.Some { value: 10u64 },
+        hw: false,
+    })
+    assert fast.samples == 5u64
+    assert fast.target_batch_ns == 2_000_000u64
+    assert fast.warmup_batches == 0u64
+
+    // Non-divisible min-ms rounds up: ceil(10_000_000 / 3) = 3_333_334 ns.
+    // Warmup 7 ms -> ceil(7_000_000 / 3_333_334) = 3 batches.
+    let ceil_cfg = bench_config_from_opts(BenchOptions {
+        samples: 3u64,
+        warmup_ms: Option.Some { value: 7u64 },
+        min_ms: Option.Some { value: 10u64 },
+        hw: true,
+    })
+    assert ceil_cfg.target_batch_ns == 3_333_334u64
+    assert ceil_cfg.warmup_batches == 3u64
+
+    // Zero samples clamps safely to 1 without dividing by zero.
+    let clamped = bench_config_from_opts(BenchOptions { samples: 0u64 })
+    assert clamped.samples == 1u64
+}
+
+test "bench_tail_name and bench_is_convention_name match bench_* leaf names" {
+    assert bench_tail_name("bench_sum") == "bench_sum"
+    assert bench_tail_name("app.math.bench_sum") == "bench_sum"
+    assert bench_is_convention_name("bench_sum")
+    assert bench_is_convention_name("app.math.bench_vec_push")
+    assert !bench_is_convention_name("app.bench.helper")
+    assert !bench_is_convention_name("benchmark_sum")
+    assert !bench_is_convention_name("sum")
+}
+
+test "bench_check_fn_sig accepts exact fn(mut std.perf.Bencher) -> u64 and rejects mismatches" {
+    let (ok_def, ok_t, b_lin, b_def) = bt_stage_single_def(
+        "namespace app;\nfn bench_ok(mut b: std.perf.Bencher) -> u64 { 0u64 }\n",
+        "app.bench_ok",
+    )?
+    assert bench_check_fn_sig(ok_def, ok_t.view_of(), b_lin, b_def) is BenchSigCheck.Ok
+
+    let (view_def, view_t, vl, vd) = bt_stage_single_def(
+        "namespace app;\nfn bench_view(b: std.perf.Bencher) -> u64 { 0u64 }\n",
+        "app.bench_view",
+    )?
+    assert bench_check_fn_sig(view_def, view_t.view_of(), vl, vd) is BenchSigCheck.WrongSig { .. }
+
+    let (ret_def, ret_t, rl, rd) = bt_stage_single_def(
+        "namespace app;\nfn bench_ret(mut b: std.perf.Bencher) -> i64 { 0i64 }\n",
+        "app.bench_ret",
+    )?
+    assert bench_check_fn_sig(ret_def, ret_t.view_of(), rl, rd) is BenchSigCheck.WrongSig { .. }
+
+    let (arity_def, arity_t, al, ad) = bt_stage_single_def(
+        "namespace app;\nfn bench_zero() -> u64 { 0u64 }\n",
+        "app.bench_zero",
+    )?
+    assert bench_check_fn_sig(arity_def, arity_t.view_of(), al, ad) is BenchSigCheck.WrongSig { .. }
+
+    let (ty_def, ty_t, tl, td) = bt_stage_single_def(
+        "namespace app;\nfn bench_u64(mut b: u64) -> u64 { b }\n",
+        "app.bench_u64",
+    )?
+    assert bench_check_fn_sig(ty_def, ty_t.view_of(), tl, td) is BenchSigCheck.WrongSig { .. }
+
+    let (gen_def, gen_t, gl, gd) = bt_stage_single_def(
+        "namespace app;\nfn bench_gen<T>(mut b: std.perf.Bencher) -> u64 { 0u64 }\n",
+        "app.bench_gen",
+    )?
+    assert bench_check_fn_sig(gen_def, gen_t.view_of(), gl, gd) is BenchSigCheck.WrongSig { .. }
+
+    let (st_def, st_t, sl, sd) = bt_stage_single_def(
+        "namespace app;\nstruct bench_struct { x: u64 }\n",
+        "app.bench_struct",
+    )?
+    assert bench_check_fn_sig(st_def, st_t.view_of(), sl, sd) is BenchSigCheck.NotFn
+}
+
+test "bench_driver_source generates clean HwCounters lifecycle for hw off and hw on" {
+    let cfg = bench_config_from_opts(BenchOptions { samples: 7u64, warmup_ms: Option.Some { value: 0u64 }, min_ms: Option.Some { value: 14u64 }, hw: false })
+    let std.Result.Ok { value: plain } = bench_driver_source(["app.bench_a", "bench_b"], cfg, false) else { assert false; return }
+    assert plain.contains("std.perf.HwCounters.none()")
+    assert !plain.contains("std.perf.HwCounters.open()")
+    assert plain.contains("std.perf.HwCounters.close(move __bb_hw)")
+    assert plain.contains("app.bench_a(mut __bb_b).black_box()")
+    assert plain.contains("bench_b(mut __bb_b).black_box()")
+    assert plain.contains("samples: 7u64")
+    assert plain.contains("target_batch_ns: 2000000u64")
+    assert plain.contains("warmup_batches: 0u64")
+    assert !plain.contains("let mut ")
+
+    let std.Result.Ok { value: with_hw } = bench_driver_source(["app.bench_a"], cfg, true) else { assert false; return }
+    assert with_hw.contains("std.perf.HwCounters.open()")
+    assert with_hw.contains("__bb_hw.available()")
+    assert with_hw.contains("__bb_r.stats.iters_per_sample <= std.u64.MAX / 2u64")
+    assert with_hw.contains("__bb_hw.span()")
+    assert with_hw.contains("std.perf.Span.end_with(move __bb_s1, __bb_hw)")
+    assert with_hw.contains("std.perf.HwSample.diff(__bb_d3.hw, __bb_d1.hw)")
+    assert with_hw.contains("std.perf.HwCounters.close(move __bb_hw)")
+    assert !with_hw.contains("let mut ")
+}
+
+test "bench_driver_source rejects invalid identifiers and guards huge max_batch_iters" {
+    let cfg = bench_config_from_opts(BenchOptions {})
+    let bad_names: Vec<str> = [
+        "",
+        ".leading",
+        "trailing.",
+        "empty..segment",
+        "1digit_start",
+        "app.1digit",
+        "app.bench_a(); evil",
+        "app.bench_a\"quote",
+        "app.bench_a{brace}",
+        "app.bench_a\nnewline",
+        "app.bench_$$interp",
+    ]
+    for bad: str in bad_names {
+        assert !bench_is_valid_ident(bad)
+        assert bench_driver_source([bad.clone()], cfg, false) is std.Result.Err { .. }
+    }
+    assert bench_is_valid_ident("_a.B_2.c9")
+    assert bench_str_literal("a$$b\"c") == "\"a$$$$b\\\"c\""
+
+    let huge = std.perf.BenchConfig {
+        target_batch_ns: 1_000_000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        max_batch_iters: std.u64.MAX,
+    }
+    let std.Result.Ok { value: src } = bench_driver_source(["app.bench_huge"], huge, true) else { assert false; return }
+    assert src.contains("max_batch_iters: 18446744073709551615u64")
+    assert src.contains("__bb_r.stats.iters_per_sample <= std.u64.MAX / 2u64")
+}
+
+test "bench_driver_source escapes keyword path segments at call sites only" {
+    let cfg = bench_config_from_opts(BenchOptions {})
+    let cases: Vec<(str, str)> = [
+        ("test.bench_a", "r#test.bench_a"), ("match.bench_b", "r#match.bench_b"),
+        ("app.mut.bench_c", "app.r#mut.bench_c"), ("app.move.bench_d", "app.r#move.bench_d"),
+        ("app.type.bench_e", "app.type.bench_e"), ("app.fn", "app.fn"),
+        ("Self.bench_f", "r#Self.bench_f"), ("app.bench_ok", "app.bench_ok"),
+    ]
+    let names: Vec<str> = [c.0.clone() for c in cases]
+    let .Ok(plain) = bench_driver_source(names, cfg, false) else { assert false; return }
+    let .Ok(with_hw) = bench_driver_source(names, cfg, true) else { assert false; return }
+    assert blood.parse(plain)?.items.len() == 3u64
+    assert blood.parse(with_hw)?.items.len() == 3u64
+    for (raw, callee) in cases {
+        assert plain.contains("with_config(\"$raw\", __bb_cfg)")
+        assert plain.contains("= $callee(mut __bb_b).black_box()")
+        assert with_hw.contains("with_config(\"$raw\", __bb_c1)")
+        assert with_hw.contains("with_config(\"$raw\", __bb_c3)")
+        assert with_hw.contains("= $callee(mut __bb_b).black_box()")
+        assert with_hw.contains("= $callee(mut __bb_b1).black_box()")
+        assert with_hw.contains("= $callee(mut __bb_b3).black_box()")
+    }
+}
+
+priv fn bt_assert_driver_bindings_prefixed(src: str, pfx: str) needs { std.test.Asserts } fails { blood.Rejected } {
+    let surface = blood.parse(src)?
+    let seen_params = 0u64
+    let seen_lets = 0u64
+    let seen_pats = 0u64
+    for item in surface.items {
+        if item.kind is blood.SurfaceItemKind.Fn { params, .. } {
+            if item.name != BENCH_DRIVER_ENTRY { assert item.name.starts_with(pfx) }
+            for p in params {
+                assert p.name.starts_with(pfx)
+                seen_params += 1u64
+            }
+        }
+    }
+    for expr in surface.exprs {
+        match expr.kind {
+            blood.SurfaceExprKind.Let { name, .. } => {
+                assert name.starts_with(pfx)
+                seen_lets += 1u64
+            }
+            blood.SurfaceExprKind.Closure { params, .. } => {
+                for p in params {
+                    assert p.name.starts_with(pfx)
+                    seen_params += 1u64
+                }
+            }
+            blood.SurfaceExprKind.TailLoop { init, .. } => {
+                for b in init {
+                    assert b.name.starts_with(pfx)
+                    seen_lets += 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+    for pat in surface.pats {
+        if pat.kind is blood.SurfacePatKind.Name { path } && !path.contains(".") {
+            assert path.starts_with(pfx)
+            seen_pats += 1u64
+        }
+    }
+    assert seen_params > 0u64 && seen_lets > 0u64 && seen_pats > 0u64
+}
+
+test "bench_driver_source prefixes all bindings so user namespaces are not shadowed" {
+    let cfg = bench_config_from_opts(BenchOptions {})
+    let roots: Vec<str> = [
+        "cfg", "hw", "idx", "b", "ck", "r", "ips", "c1", "c3", "hws",
+        "_hw_i", "b1", "s1", "_ck1", "d1", "b3", "s3", "_ck3", "d3",
+        "line", "raw", "code", "raw_idx", "parsed", "i",
+    ]
+    let names = ["$ns.bench_work" for ns in roots]
+    let .Ok(plain) = bench_driver_source(names, cfg, false) else { assert false; return }
+    let .Ok(with_hw) = bench_driver_source(names, cfg, true) else { assert false; return }
+    bt_assert_driver_bindings_prefixed(plain, "__bb_")?
+    bt_assert_driver_bindings_prefixed(with_hw, "__bb_")?
+    for ns in roots {
+        assert plain.contains("= $ns.bench_work(mut __bb_b).black_box()")
+        assert with_hw.contains("= $ns.bench_work(mut __bb_b).black_box()")
+        assert with_hw.contains("= $ns.bench_work(mut __bb_b1).black_box()")
+        assert with_hw.contains("= $ns.bench_work(mut __bb_b3).black_box()")
+    }
+}
+
+test "bench_driver_source picks collision-free prefix for __bb_ targets" {
+    let cfg = bench_config_from_opts(BenchOptions {})
+    let no_base: Vec<str> = ["__bb0_only.bench_work", "__bb99999999999999999999999999_x.bench_work"]
+    let .Ok(base_src) = bench_driver_source(no_base, cfg, false) else { assert false; return }
+    bt_assert_driver_bindings_prefixed(base_src, "__bb_")?
+
+    let one_hit: Vec<str> = ["__bb_emit"]
+    let .Ok(zero_src) = bench_driver_source(one_hit, cfg, false) else { assert false; return }
+    bt_assert_driver_bindings_prefixed(zero_src, "__bb0_")?
+
+    let names: Vec<str> = [
+        "__bb_b.bench_work",
+        "__bb0_b.bench_work",
+        "__bb01_b.bench_work",
+        "__bb99999999999999999999999999_x.bench_work",
+        "__bb_emit",
+        "__bb_run_case",
+    ]
+    let .Ok(plain) = bench_driver_source(names, cfg, false) else { assert false; return }
+    let .Ok(with_hw) = bench_driver_source(names, cfg, true) else { assert false; return }
+    bt_assert_driver_bindings_prefixed(plain, "__bb1_")?
+    bt_assert_driver_bindings_prefixed(with_hw, "__bb1_")?
+    assert plain.contains("priv fn __bb1_emit(") && plain.contains("priv fn __bb1_run_case(")
+    assert plain.contains("__bb1_emit(__bb1_r)") && plain.contains("!__bb1_run_case(")
+    assert with_hw.contains("priv fn __bb1_emit(") && with_hw.contains("priv fn __bb1_run_case(")
+    assert with_hw.contains("__bb1_emit(__bb1_r)") && with_hw.contains("!__bb1_run_case(")
+    for nm in names {
+        assert plain.contains("= $nm(mut __bb1_b).black_box()")
+        assert with_hw.contains("= $nm(mut __bb1_b).black_box()")
+        assert with_hw.contains("= $nm(mut __bb1_b1).black_box()")
+        assert with_hw.contains("= $nm(mut __bb1_b3).black_box()")
+    }
+    names.push("__bb1_b.bench_work")
+    for hw in [false, true] {
+        let .Ok(src) = bench_driver_source(names, cfg, hw) else { assert false; return }
+        bt_assert_driver_bindings_prefixed(src, "__bb2_")?
+        assert src.contains("= __bb1_b.bench_work(mut __bb2_b).black_box()")
+    }
+    assert bench_prefix_index("__bb0_", 0u64) == .Some(0u64) && bench_prefix_index("__bb1_", 1u64) == .Some(1u64)
+    assert bench_prefix_index("__bb10_", 10u64) == .Some(10u64) && bench_prefix_index("__bb10_", 9u64) is .None
+    assert bench_prefix_index("__bb18446744073709551615_", std.u64.MAX) == .Some(std.u64.MAX)
+    for bad in ["__bb18446744073709551616_", "__bb100000000000000000000_", "__bb1a_", "__bb1", "__bb12", "__bb00_", "__bb+1_"] {
+        assert bench_prefix_index(bad, std.u64.MAX) is .None
+    }
+}
+
+test "bench_parse_stdout round-trips real BenchReport.to_json and ignores user output" {
+    let r1 = bt_sample_report("app.bench_plain", 12.5, 14.25, Option.None, Option.Some { value: 4_194_304u64 }, Option.Some { value: 8_388_608u64 }, Option.None)
+    let hw = std.perf.BenchHwStats {
+        instr_per_iter: Option.Some { value: 42.5 },
+        cycles_per_iter: Option.None,
+        branch_misses_per_iter: Option.None,
+        cache_misses_per_iter: Option.None,
+    }
+    let r2 = bt_sample_report("app.bench_bw", 125.0, 140.0, Option.Some { value: 512.0 }, Option.Some { value: 2_097_152u64 }, Option.Some { value: 6_291_456u64 }, Option.Some { value: hw })
+    let j1 = r1.to_json()
+    let j2 = r2.to_json()
+    let stdout = "user debug line\n${BENCH_JSON_PREFIX}$j1\nnoise\n${BENCH_JSON_PREFIX}$j2\n"
+    let rows = bench_parse_stdout(stdout)
+    assert rows.len() == 2u64
+    assert rows[0].name == "app.bench_plain"
+    assert rows[0].samples == 10u64
+    assert rows[0].iters_per_sample == 1000u64
+    assert rows[0].median_ns_per_iter == 12.5
+    assert rows[0].p95_ns_per_iter == 14.25
+    assert rows[0].mb_per_sec is Option.None
+    assert rows[0].peak_rss_bytes is Option.Some { value: 8_388_608u64 }
+    assert rows[0].instr_per_iter is Option.None
+    assert rows[0].raw_json == j1
+
+    assert rows[1].name == "app.bench_bw"
+    assert rows[1].mb_per_sec is Option.Some { value: mb } && mb == 512.0
+    assert rows[1].instr_per_iter is Option.Some { value: ins } && ins == 42.5
+    assert rows[1].cycles_per_iter is Option.None
+    assert rows[1].raw_json == j2
+
+    let envelope = bench_render_json(rows)
+    let parsed = std.json.decode<std.json.Value>(envelope)?
+    assert std.json.Value.get(parsed.clone(), "ok")? is std.json.Value.Bool { value: true }
+    let list = std.json.Value.get(parsed, "benchmarks")?
+    match list { std.json.Value.List { items } => assert items.len() == 2u64, _ => assert false }
+}
+
+test "bench_render_table hides absent optional columns and displays MB/s and PMU when present" {
+    let r_plain = bt_sample_report("app.bench_sum", 3.5, 4.0, Option.None, Option.None, Option.Some { value: 4_194_304u64 }, Option.None)
+    let row_plain = bench_parse_report_line("${BENCH_JSON_PREFIX}${r_plain.to_json()}") ?? fail std.NotFound {}
+    let t1 = bench_render_table([row_plain.clone()])
+    assert t1.contains("name")
+    assert t1.contains("median ns/iter")
+    assert t1.contains("p95 ns/iter")
+    assert t1.contains("peak RSS")
+    assert t1.contains("4.0 MiB")
+    assert t1.contains("bench: 1 benchmark (-O3)")
+    assert !t1.contains("MB/s")
+    assert !t1.contains("instr/iter")
+    assert !t1.contains("cyc/iter")
+
+    let hw = std.perf.BenchHwStats {
+        instr_per_iter: Option.Some { value: 18.25 },
+        cycles_per_iter: Option.Some { value: 9.5 },
+        branch_misses_per_iter: Option.None,
+        cache_misses_per_iter: Option.None,
+    }
+    let r_full = bt_sample_report("app.bench_copy", 8.0, 9.25, Option.Some { value: 8000.0 }, Option.None, Option.Some { value: 524_288u64 }, Option.Some { value: hw })
+    let row_full = bench_parse_report_line("${BENCH_JSON_PREFIX}${r_full.to_json()}") ?? fail std.NotFound {}
+    let t2 = bench_render_table([row_plain, row_full])
+    assert t2.contains("MB/s")
+    assert t2.contains("8000.0")
+    assert t2.contains("instr/iter")
+    assert t2.contains("18.25")
+    assert t2.contains("cyc/iter")
+    assert t2.contains("9.50")
+    assert t2.contains("512.0 KiB")
+    assert t2.contains("bench: 2 benchmarks (-O3)")
+}
+priv fn bt_parse_str_lit(lit: str) -> str needs { std.test.Asserts } fails { blood.Rejected } {
+    let surface = blood.parse("const S: str = $lit")?
+    assert surface.items.len() == 1u64
+    let blood.SurfaceItemKind.Const { value, .. } = surface.items[0u64].kind else {
+        assert false
+        return ""
+    }
+    let blood.SurfaceExprKind.Lit { spelling } = surface.exprs[value.index()].kind else {
+        assert false
+        return ""
+    }
+    let frame = blood.string_frame(spelling, 0u64)?
+    assert frame.end == spelling.len
+    let .Some(out) = blood.string_frame_text(spelling, frame) else {
+        assert false
+        return ""
+    }
+    out
+}
+
+test "bench_str_literal round-trips through blood.parse for interpolation controls and UTF-8" {
+    let cases: Vec<str> = [
+        "",
+        "plain_name",
+        "$$name",
+        "$${expr}",
+        "$$$$",
+        "$$",
+        "a$$b\"c\\d",
+        "line\nbreak\r\ttab",
+        "\0",
+        "\x08",
+        "\x0c",
+        "\x01\x07\x1b\x1f\x7f",
+        "caf\u{e9}",
+        "\u{2713}\u{1f600}",
+    ]
+    for s: str in cases {
+        let lit = bench_str_literal(s)
+        assert bt_parse_str_lit(lit)? == s
+    }
+
+    // Real blood.parse accepts generated drivers for hw off, hw on, and empty configs.
+    let cfg = bench_config_from_opts(BenchOptions { samples: 3u64, warmup_ms: Option.Some { value: 0u64 }, min_ms: Option.Some { value: 10u64 }, hw: false })
+    let std.Result.Ok { value: plain } = bench_driver_source(["app.bench_a", "bench_b"], cfg, false) else { assert false; return }
+    assert blood.parse(plain)?.items.len() == 3u64
+    let std.Result.Ok { value: with_hw } = bench_driver_source(["app.bench_a"], cfg, true) else { assert false; return }
+    assert blood.parse(with_hw)?.items.len() == 3u64
+    let std.Result.Ok { value: empty_drv } = bench_driver_source([], cfg, false) else { assert false; return }
+    assert blood.parse(empty_drv)?.items.len() == 3u64
+}
+
+
+test "bench_check_fn_sig rejects move, fails, needs, requires and validates Target.Pinned" {
+    let (mv_def, mv_t, mvl, mvd) = bt_stage_single_def(
+        "namespace app;\nfn bench_move(move b: std.perf.Bencher) -> u64 { 0u64 }\n",
+        "app.bench_move",
+    )?
+    let BenchSigCheck.WrongSig { why: mv_why } = bench_check_fn_sig(mv_def, mv_t.view_of(), mvl, mvd) else { assert false; return }
+    assert mv_why.contains("not move")
+
+    let (fl_def, fl_t, fll, fld) = bt_stage_single_def(
+        "namespace app;\nstruct BtErr {}\nfn bench_fails(mut b: std.perf.Bencher) -> u64 fails { BtErr } { 0u64 }\n",
+        "app.bench_fails",
+    )?
+    let BenchSigCheck.WrongSig { why: fl_why } = bench_check_fn_sig(fl_def, fl_t.view_of(), fll, fld) else { assert false; return }
+    assert fl_why.contains("fails")
+
+    let (nd_def, nd_t, ndl, ndd) = bt_stage_single_def(
+        "namespace app;\nservice BtSvc { fn tick() }\nfn bench_needs(mut b: std.perf.Bencher) -> u64 needs { BtSvc } { 0u64 }\n",
+        "app.bench_needs",
+    )?
+    assert bench_check_fn_sig(nd_def, nd_t.view_of(), ndl, ndd) is .NeedsServices
+
+    let (rq_def, rq_t, rql, rqd) = bt_stage_single_def(
+        "namespace app;\nfn bench_req(mut b: std.perf.Bencher) -> u64 requires b.rem == 0u64 { 0u64 }\n",
+        "app.bench_req",
+    )?
+    let BenchSigCheck.WrongSig { why: rq_why } = bench_check_fn_sig(rq_def, rq_t.view_of(), rql, rqd) else { assert false; return }
+    assert rq_why.contains("requires")
+
+    // `NeedsServices` is reserved for functions that satisfy every other requirement.
+    let (nf_def, nf_t, nfl, nfd) = bt_stage_single_def(
+        "namespace app;\npub struct BtErr {}\npub service BtSvc { fn tick() }\npub fn bench_nf(mut b: std.perf.Bencher) -> u64 needs { BtSvc } fails { BtErr } { 0u64 }\n",
+        "app.bench_nf",
+    )?
+    let .WrongSig { why: nf_why } = bench_check_fn_sig(nf_def, nf_t.view_of(), nfl, nfd) else { assert false; return }
+    assert nf_why.contains("fails")
+
+    let (nr_def, nr_t, nrl, nrd) = bt_stage_single_def(
+        "namespace app;\npub service BtSvc { fn tick() }\npub fn bench_nr(mut b: std.perf.Bencher) -> u64 needs { BtSvc } requires b.rem == 0u64 { 0u64 }\n",
+        "app.bench_nr",
+    )?
+    let .WrongSig { why: nr_why } = bench_check_fn_sig(nr_def, nr_t.view_of(), nrl, nrd) else { assert false; return }
+    assert nr_why.contains("requires")
+
+    let (nv_def, nv_t, nvl, nvd) = bt_stage_single_def(
+        "namespace app;\npub service BtSvc { fn tick() }\npub fn bench_nv(b: std.perf.Bencher) -> u64 needs { BtSvc } { 0u64 }\n",
+        "app.bench_nv",
+    )?
+    let .WrongSig { why: nv_why } = bench_check_fn_sig(nv_def, nv_t.view_of(), nvl, nvd) else { assert false; return }
+    assert nv_why.contains("not view")
+
+    // Target.Pinned matches by exact def hash and rejects any mismatched hash.
+    let (ok_def, ok_t, b_lin, b_def) = bt_stage_single_def(
+        "namespace app;\nfn bench_pin(mut b: std.perf.Bencher) -> u64 { 0u64 }\n",
+        "app.bench_pin",
+    )?
+    let pinned_ok: Vec<blood.ingest.Target> = []
+    let pinned_bad: Vec<blood.ingest.Target> = []
+    let wrong_hash = blood.Hash { a: b_def.a ^ 1u64, b: b_def.b, c: b_def.c, d: b_def.d }
+    let swapped = false
+    for t: blood.ingest.Target in ok_t {
+        if t is blood.ingest.Target.Follow { lineage } && lineage == b_lin {
+            pinned_ok.push(blood.ingest.Target.Pinned { def: b_def })
+            pinned_bad.push(blood.ingest.Target.Pinned { def: wrong_hash })
+            swapped = true
+        } else {
+            pinned_ok.push(t)
+            pinned_bad.push(t)
+        }
+    }
+    assert swapped
+    assert bench_check_fn_sig(ok_def.clone(), pinned_ok.view_of(), blood.ingest.zero_lineage(), b_def) is BenchSigCheck.Ok
+    let BenchSigCheck.WrongSig { why: pin_why } = bench_check_fn_sig(ok_def, pinned_bad.view_of(), b_lin, b_def) else { assert false; return }
+    assert pin_why.contains("std.perf.Bencher")
+}
+
+test "bench_config_from_opts saturates u64.MAX inputs and clamps zero min-ms without trapping" {
+    let max_one = bench_config_from_opts(BenchOptions {
+        samples: 1u64,
+        warmup_ms: Option.Some { value: std.u64.MAX },
+        min_ms: Option.Some { value: std.u64.MAX },
+        hw: false,
+    })
+    assert max_one.samples == 1u64
+    assert max_one.target_batch_ns == std.u64.MAX
+    assert max_one.warmup_batches == 1u64
+
+    let max_all = bench_config_from_opts(BenchOptions {
+        samples: std.u64.MAX,
+        warmup_ms: Option.Some { value: std.u64.MAX },
+        min_ms: Option.Some { value: std.u64.MAX },
+        hw: true,
+    })
+    assert max_all.samples == std.u64.MAX
+    assert max_all.target_batch_ns == 1u64
+    assert max_all.warmup_batches == std.u64.MAX
+
+    let tiny = bench_config_from_opts(BenchOptions {
+        samples: std.u64.MAX,
+        warmup_ms: Option.Some { value: 1u64 },
+        min_ms: Option.Some { value: 0u64 },
+        hw: false,
+    })
+    assert tiny.target_batch_ns == 1u64
+    assert tiny.warmup_batches == 1_000_000u64
+}
+
+test "bench_driver_source hw mode takes median across BENCH_HW_RUNS paired diffs and drops outliers" {
+    let cfg = bench_config_from_opts(BenchOptions { samples: 3u64, warmup_ms: Option.Some { value: 0u64 }, min_ms: Option.Some { value: 6u64 }, hw: true })
+    let std.Result.Ok { value: src } = bench_driver_source(["app.bench_a"], cfg, true) else { assert false; return }
+    assert !src.contains("with_capacity<std.perf.HwSample>(1u64)")
+    assert src.contains("with_capacity<std.perf.HwSample>(${BENCH_HW_RUNS}u64)")
+    assert src.contains("for __bb_hw_i: u64 in 0..${BENCH_HW_RUNS}u64")
+    assert src.contains("std.perf.BenchHwStats.from_samples(__bb_hws.view_of(), __bb_ips * 2u64)")
+    assert blood.parse(src)?.items.len() == 3u64
+
+    // Simulate 5 paired (1-sample, 3-sample) hardware counter readings with constant setup overhead
+    // (1000 instr, 500 cyc), ips = 100 (diff = 2 * ips = 200 iters), plus 1 outlier spike and 1
+    // regressed cycle reading (d3 < d1 -> None, excluded from cycles median).
+    let ips: u64 = 100u64
+    let pairs: Vec<(std.perf.HwSample, std.perf.HwSample)> = [
+        (
+            std.perf.HwSample { instructions: Option.Some { value: 1200u64 }, cycles: Option.Some { value: 600u64 }, branch_misses: Option.None, cache_misses: Option.None },
+            std.perf.HwSample { instructions: Option.Some { value: 1600u64 }, cycles: Option.Some { value: 800u64 }, branch_misses: Option.None, cache_misses: Option.None },
+        ),
+        (
+            std.perf.HwSample { instructions: Option.Some { value: 1200u64 }, cycles: Option.Some { value: 600u64 }, branch_misses: Option.None, cache_misses: Option.None },
+            std.perf.HwSample { instructions: Option.Some { value: 99999u64 }, cycles: Option.Some { value: 50000u64 }, branch_misses: Option.None, cache_misses: Option.None },
+        ),
+        (
+            std.perf.HwSample { instructions: Option.Some { value: 1200u64 }, cycles: Option.Some { value: 700u64 }, branch_misses: Option.None, cache_misses: Option.None },
+            std.perf.HwSample { instructions: Option.Some { value: 1800u64 }, cycles: Option.Some { value: 650u64 }, branch_misses: Option.None, cache_misses: Option.None },
+        ),
+        (
+            std.perf.HwSample { instructions: Option.Some { value: 1200u64 }, cycles: Option.Some { value: 600u64 }, branch_misses: Option.None, cache_misses: Option.None },
+            std.perf.HwSample { instructions: Option.Some { value: 1600u64 }, cycles: Option.Some { value: 1000u64 }, branch_misses: Option.None, cache_misses: Option.None },
+        ),
+        (
+            std.perf.HwSample { instructions: Option.Some { value: 1200u64 }, cycles: Option.Some { value: 600u64 }, branch_misses: Option.None, cache_misses: Option.None },
+            std.perf.HwSample { instructions: Option.Some { value: 2000u64 }, cycles: Option.Some { value: 800u64 }, branch_misses: Option.None, cache_misses: Option.None },
+        ),
+    ]
+    let hws: Vec<std.perf.HwSample> = Vec.with_capacity(BENCH_HW_RUNS)
+    for (d1, d3): (std.perf.HwSample, std.perf.HwSample) in pairs {
+        hws.push(std.perf.HwSample.diff(d3, d1))
+    }
+    let Option.Some { value: stats } = std.perf.BenchHwStats.from_samples(hws.view_of(), ips * 2u64) else { assert false; return }
+    // Sorted instruction diffs: [400, 400, 600, 800, 98799] -> median 600 / 200 = 3.0 instr/iter.
+    assert stats.instr_per_iter is Option.Some { value: ins } && ins == 3.0
+    // Sorted valid cycle diffs: [200, 200, 400, 49400] (regressed 650-700 dropped) -> median 300 / 200 = 1.5 cyc/iter.
+    assert stats.cycles_per_iter is Option.Some { value: cyc } && cyc == 1.5
+    assert stats.branch_misses_per_iter is Option.None
+    assert stats.cache_misses_per_iter is Option.None
+
+    // Typed decode trims trailing CR and rejects malformed/partial lines.
+    let rep = bt_sample_report("app.bench_cr", 5.0, 6.0, Option.None, Option.None, Option.None, Option.Some { value: stats })
+    let Option.Some { value: row } = bench_parse_report_line("${BENCH_JSON_PREFIX}${rep.to_json()}\r") else { assert false; return }
+    assert row.name == "app.bench_cr"
+    assert row.instr_per_iter is Option.Some { value: ri } && ri == 3.0
+    assert bench_parse_report_line("${BENCH_JSON_PREFIX}{\"name\":\"partial\"}") is Option.None
+    assert bench_parse_report_line("${BENCH_JSON_PREFIX}not json") is Option.None
+}
+
+priv fn bt_row(
+    name: str,
+    ck: u64,
+    ips: u64,
+    batch_ns: Vec<u64>,
+    med_ns: f64,
+    insts: Option<f64>,
+    heap_b: f64,
+    copies: f64,
+    rss: Option<u64>,
+) -> BenchRow {
+    BenchRow {
+        name: name.clone(),
+        samples: batch_ns.len(),
+        iters_per_sample: ips,
+        median_ns_per_iter: med_ns,
+        p95_ns_per_iter: med_ns,
+        peak_rss_bytes: rss,
+        instr_per_iter: insts,
+        checksum: ck,
+        batch_ns: batch_ns.clone(),
+        heap_bytes_per_iter: heap_b,
+        buffer_copies_per_iter: copies,
+        raw_json: "{}",
+    }
+}
+
+priv fn bt_base_row(
+    name: str,
+    ck: u64,
+    ips: u64,
+    batch_ns: Vec<u64>,
+    med_ns: f64,
+    insts: Option<f64>,
+    heap_b: f64,
+    copies: f64,
+    rss: Option<u64>,
+    twin_ratio: Option<f64>,
+) -> BenchBaselineRow {
+    BenchBaselineRow {
+        name: name.clone(),
+        ck,
+        ips,
+        batch_ns: batch_ns.clone(),
+        median_ns: med_ns,
+        p95_ns: med_ns,
+        insts,
+        cycles: Option<f64>.None,
+        allocs: 0.0,
+        heap_bytes: heap_b,
+        buffer_copies: copies,
+        peak_rss_bytes: rss,
+        twin_ratio,
+    }
+}
+
+priv fn bt_prev_one(row: BenchBaselineRow) -> Option<BenchBaseline> {
+    Option<BenchBaseline>.Some { value: BenchBaseline { head: "abc", target: "x86_64-linux", geomean_vs_twin: Option<f64>.None, rows: [row.clone()] } }
+}
+
+test "bench_judge: path resolution, sums lookup, twin parsing, and JSONL last-line wins" {
+    assert bench_resolve_baseline_path("main") == ".blood/bench/main.jsonl"
+    assert bench_resolve_baseline_path("prev.jsonl") == "prev.jsonl"
+    assert bench_resolve_baseline_path("dir/base") == "dir/base"
+    assert bench_resolve_baseline_path("/tmp/x.json") == "/tmp/x.json"
+
+    let sums = bench_parse_sums("# comment\n\nvec_sum_i64\t4345562413545316847\napp.bench_exact 99\n")?
+    assert bench_lookup_key<u64>(sums.clone(), "app.bench_exact") is Option.Some { value: 99u64 }
+    assert bench_lookup_key<u64>(sums.clone(), "bench.bvr.suite.bench_vec_sum_i64") is Option.Some { value: 4345562413545316847u64 }
+    assert bench_lookup_key<u64>(sums.clone(), "vec_sum_i64") is Option.Some { value: 4345562413545316847u64 }
+    assert bench_lookup_key<u64>(sums, "missing") is Option.None
+    assert try { let _ = bench_parse_sums("broken_only_one_col\n")?; false } catch { std.Malformed { .. } => true }
+
+    // Twin parses legacy 5-token ROW, 8-token ROW with memory telemetry, decimal ms, and driver JSON.
+    let rep = bt_sample_report("app.bench_json", 42.5, 50.0, Option.None, Option.None, Option.None, Option.None)
+    rep.checksum = 777u64
+    let twin_text = "noise\nROW vec_sum 42 12345 98765\nROW alloc_churn 99 54321 111222 8388608 17 67108864\nROW ms_row 7 1.5\n${BENCH_JSON_PREFIX}${rep.to_json()}\n"
+    let tm = bench_parse_twin_stdout(twin_text)?
+    let ts1 = tm.lookup("vec_sum") ?? fail std.NotFound {}
+    assert ts1.ck == 42u64 && ts1.ns_per_iter == 12345.0
+    let ts2 = tm.lookup("alloc_churn") ?? fail std.NotFound {}
+    assert ts2.ck == 99u64 && ts2.ns_per_iter == 54321.0
+    let ts3 = tm.lookup("ms_row") ?? fail std.NotFound {}
+    assert ts3.ck == 7u64 && ts3.ns_per_iter == 1_500_000.0
+    let ts4 = tm.lookup("app.bench_json") ?? fail std.NotFound {}
+    assert ts4.ck == 777u64 && ts4.ns_per_iter == 42.5
+
+    // Derived JSONL baseline round-trip: last non-empty line wins.
+    let b1 = BenchBaseline { head: "old", target: "x86_64-linux", geomean_vs_twin: Option<f64>.None, rows: [bt_base_row("a", 1u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 100.0 }, 0.0, 0.0, Option.None, Option.None)] }
+    let b2 = BenchBaseline { head: "new", target: "x86_64-linux", geomean_vs_twin: Option.Some { value: 0.85 }, rows: [bt_base_row("a", 2u64, 10u64, [1_000_000u64, 1_100_000u64], 105_000.0, Option.Some { value: 95.0 }, 128.0, 1.0, Option.Some { value: 4096u64 }, Option.Some { value: 0.85 })] }
+    let jsonl = "${bench_encode_baseline_line(b1)}${bench_encode_baseline_line(b2)}\n   \n"
+    let std.Result.Ok { value: decoded } = bench_decode_baseline(jsonl) else { assert false; return }
+    assert decoded == b2
+}
+
+test "bench_save_baseline_jsonl creates nested dirs, appends lines, and round-trips" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2-bench-save")?
+        defer bench_cleanup_dir(dir)
+        let b1 = BenchBaseline { head: "old", target: "x86_64-linux", geomean_vs_twin: Option<f64>.None, rows: [bt_base_row("a", 1u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 100.0 }, 0.0, 0.0, Option.None, Option.None)] }
+        let b2 = BenchBaseline { head: "new", target: "x86_64-linux", geomean_vs_twin: Option.Some { value: 0.85 }, rows: [bt_base_row("a", 2u64, 10u64, [1_000_000u64, 1_100_000u64], 105_000.0, Option.Some { value: 95.0 }, 128.0, 1.0, Option.Some { value: 4096u64 }, Option.Some { value: 0.85 })] }
+
+        // First save creates the missing nested parent dir; second appends a second newline-terminated line.
+        let nested = "$dir/nested"
+        let save_file = "$nested/base.jsonl"
+        assert !std.os.exists(nested)?
+        bench_save_baseline_jsonl(save_file, b1)?
+        assert std.sys.stat_meta(std.os.lstat(nested)?).kind is std.sys.FileKind.Dir
+        bench_save_baseline_jsonl(save_file, b2)?
+
+        let saved = std.sys.Fs.read_text(save_file) ?? ""
+        assert saved.ends_with("\n")
+        let parts = std.text.split(saved, "\n")
+        assert parts.len() == 3u64 && parts[0] != "" && parts[1] != "" && parts[2] == ""
+        let std.Result.Ok { value: first } = bench_decode_baseline(parts[0]) else { assert false; return }
+        let std.Result.Ok { value: second } = bench_decode_baseline(parts[1]) else { assert false; return }
+        let std.Result.Ok { value: latest } = bench_decode_baseline(saved) else { assert false; return }
+        assert first == b1 && second == b2 && latest == b2
+
+        // Appending to a pre-existing file lacking a trailing newline inserts the separator newline.
+        let no_nl = "$dir/no-newline.jsonl"
+        let seed = std.json.encode<BenchBaseline>(b1)
+        assert !seed.ends_with("\n")
+        let seed_bytes = std.bytes.of_str(seed)
+        std.fs_ops.write_atomic(no_nl, seed_bytes.view_of())?
+        bench_save_baseline_jsonl(no_nl, b2)?
+
+        let joined = std.sys.Fs.read_text(no_nl) ?? ""
+        assert joined.ends_with("\n")
+        let jparts = std.text.split(joined, "\n")
+        assert jparts.len() == 3u64 && jparts[0] != "" && jparts[1] != "" && jparts[2] == ""
+        let std.Result.Ok { value: jfirst } = bench_decode_baseline(jparts[0]) else { assert false; return }
+        let std.Result.Ok { value: jsecond } = bench_decode_baseline(jparts[1]) else { assert false; return }
+        let std.Result.Ok { value: jlatest } = bench_decode_baseline(joined) else { assert false; return }
+        assert jfirst == b1 && jsecond == b2 && jlatest == b2
+    }
+}
+
+test "bench_judge: instruction coverage, deterministic 1-pass convictions, and watch threshold" {
+    // 27/29 rule (migrated from judge_tests.blood).
+    assert !bench_insts_reported(29u64, 26u64)
+    assert bench_insts_reported(29u64, 27u64)
+    assert bench_insts_reported(29u64, 29u64)
+    assert !bench_insts_reported(41u64, 38u64)
+    assert bench_insts_reported(41u64, 39u64)
+    assert bench_insts_reported(41u64, 41u64)
+
+    let prev = bt_prev_one(bt_base_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None, Option.None))
+    let cfg = BenchJudgeConfig { prev: prev.clone(), check_hw_coverage: true, hw_available: true }
+
+    // Insts > +3.0% convicts on pass 1 even if clock sped up.
+    let v_inst = bench_judge_pass([bt_row("a", 7u64, 1u64, [900_000u64], 900_000.0, Option.Some { value: 1_040_000.0 }, 0.0, 0.0, Option.None)], Option.None, cfg.clone())
+    assert v_inst.code == 2u8 && v_inst.notes.len() == 1u64 && v_inst.notes[0].contains("insts")
+
+    // Insts +2.5% logs inst_watch with exit 0.
+    let v_watch = bench_judge_pass([bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_025_000.0 }, 0.0, 0.0, Option.None)], Option.None, cfg.clone())
+    assert v_watch.code == 0u8 && v_watch.notes.len() == 1u64 && v_watch.notes[0].starts_with("inst_watch")
+
+    // Clean row stays exit 0 with no notes.
+    let v_clean = bench_judge_pass([bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_001_000.0 }, 0.0, 0.0, Option.None)], Option.None, cfg.clone())
+    assert v_clean.code == 0u8 && v_clean.notes.len() == 0u64 && v_clean.suspects.len() == 0u64
+
+    // buffer_copies & heap_bytes deterministic 1-pass convictions.
+    let v_cp0 = bench_judge_pass([bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 1.0, Option.None)], Option.None, cfg.clone())
+    assert v_cp0.code == 2u8 && v_cp0.notes[0].contains("buffer_copies")
+    assert !bench_copies_regressed(100.4, 100.0)
+    assert !bench_copies_regressed(100.8, 100.0)
+    assert bench_copies_regressed(101.0, 100.0)
+
+    let v_hp0 = bench_judge_pass([bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 8.0, 0.0, Option.None)], Option.None, cfg)
+    assert v_hp0.code == 2u8 && v_hp0.notes[0].contains("heap_bytes")
+    assert !bench_heap_regressed(1032.0, 1000.0)
+    assert !bench_heap_regressed(10080.0, 10000.0)
+    assert bench_heap_regressed(10200.0, 10000.0)
+
+    // Missing PMU instructions fail closed when hw_available, pass when !hw_available.
+    let no_inst: Vec<BenchRow> = []
+    for i: u64 in 0..29u64 {
+        no_inst.push(bt_row("r$i", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option<f64>.None, 0.0, 0.0, Option.None))
+    }
+    assert bench_judge_pass(no_inst.clone(), Option.None, BenchJudgeConfig { check_hw_coverage: true, hw_available: true }).code == 1u8
+    assert bench_judge_pass(no_inst, Option.None, BenchJudgeConfig { check_hw_coverage: true, hw_available: false }).code == 0u8
+}
+
+test "bench_judge: checksum gate with and without --sums, plus --twin geomean" {
+    let prev = bt_prev_one(bt_base_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None, Option.None))
+    // Without --sums, changed checksum vs prev exits 1 (CHECKSUM_MISMATCH).
+    let no_sums = bench_judge_pass([bt_row("a", 8u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_040_000.0 }, 0.0, 0.0, Option.None)], Option.None, BenchJudgeConfig { prev: prev.clone() })
+    assert no_sums.code == 1u8 && no_sums.notes[0].contains("CHECKSUM_MISMATCH")
+
+    // With --sums matching the new checksum 8, skips diffing against prev ck=7 (exit 0).
+    let sums8 = bench_parse_sums("a\t8\n")?
+    let with_sums = bench_judge_pass([bt_row("a", 8u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_040_000.0 }, 0.0, 0.0, Option.None)], Option.None, BenchJudgeConfig { sums: Option.Some { value: sums8.clone() }, prev })
+    assert with_sums.code == 0u8
+
+    // Mismatch against --sums fails closed (exit 1).
+    let bad_sums = bench_judge_pass([bt_row("a", 9u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None)], Option.None, BenchJudgeConfig { sums: Option.Some { value: sums8.clone() } })
+    assert bad_sums.code == 1u8 && bad_sums.notes[0].contains("CHECKSUM_MISMATCH")
+
+    // Twin matching computes geomean; twin checksum mismatch fails closed.
+    let twin_ok = bench_parse_twin_stdout("ROW a 8 1000000 500000\n")?
+    let vt = bench_judge_pass([bt_row("a", 8u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None)], Option.Some { value: twin_ok }, BenchJudgeConfig { sums: Option.Some { value: sums8.clone() } })
+    assert vt.code == 0u8
+    assert vt.baseline.geomean_vs_twin is Option.Some { value: gm } && gm > 1.99 && gm < 2.01
+
+    let twin_bad = bench_parse_twin_stdout("ROW a 999 1000000 500000\n")?
+    let vtb = bench_judge_pass([bt_row("a", 8u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None)], Option.Some { value: twin_bad }, BenchJudgeConfig { sums: Option.Some { value: sums8 } })
+    assert vtb.code == 1u8
+}
+
+test "bench_judge: Hodges-Lehmann 95% ratio CI, 1ms floor, flat work, 3-pass confirmation, and RSS" {
+    // Different iters_per_sample normalize cleanly: 1000ns/10 vs 2000ns/20 => ratio 1.0.
+    let b_cur: Vec<u64> = [1_000u64, 1_010u64, 990u64, 1_005u64, 995u64]
+    let b_prev: Vec<u64> = [2_000u64, 2_020u64, 1_980u64, 2_010u64, 1_990u64]
+    let ci_same = std.perf.ratio_ci_95(b_cur.view_of(), 10u64, b_prev.view_of(), 20u64, 1.0) ?? fail std.NotFound {}
+    assert ci_same.ci_lo <= 1.0 && ci_same.ci_hi >= 1.0 && ci_same.median > 0.99 && ci_same.median < 1.01
+
+    // Clear +20% shift across 15 batches clears ci_lo > 1.12.
+    let prev15: Vec<u64> = []
+    let cur15: Vec<u64> = []
+    for i: u64 in 0..15u64 {
+        prev15.push(2_000_000u64 + i * 1_000u64)
+        cur15.push(2_400_000u64 + i * 1_000u64)
+    }
+    let ci_shift = std.perf.ratio_ci_95(cur15.view_of(), 1u64, prev15.view_of(), 1u64, 1.0) ?? fail std.NotFound {}
+    assert ci_shift.ci_lo > 1.18 && ci_shift.ci_hi < 1.22
+
+    // Pass 1 wall suspect accuses (exit 0), never convicts alone.
+    let prev = bt_prev_one(bt_base_row("a", 7u64, 1u64, prev15.clone(), 2_007_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.Some { value: 16_777_216u64 }, Option.None))
+    let cfg = BenchJudgeConfig { prev }
+    let p_slow = bench_judge_pass([bt_row("a", 7u64, 1u64, cur15.clone(), 2_407_000.0, Option.Some { value: 1_002_000.0 }, 0.0, 0.0, Option.Some { value: 16_777_216u64 })], Option.None, cfg.clone())
+    assert p_slow.code == 0u8 && p_slow.suspects.len() == 1u64
+    assert p_slow.baseline.rows[0].ci_lo is Option.Some { value: slo } && slo > 1.18
+    assert p_slow.baseline.rows[0].ci_hi is Option.Some { value: shi } && shi < 1.22
+
+    // Under 1 ms batch time is jitter, not a wall suspect.
+    let p_fast_base = bt_prev_one(bt_base_row("a", 7u64, 1u64, [158_000u64], 158_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.None, Option.None))
+    let p_sub_ms = bench_judge_pass([bt_row("a", 7u64, 1u64, [380_000u64], 380_000.0, Option.Some { value: 1_002_000.0 }, 0.0, 0.0, Option.None)], Option.None, BenchJudgeConfig { prev: p_fast_base })
+    assert p_sub_ms.code == 0u8 && p_sub_ms.suspects.len() == 0u64
+
+    // Wall swing when insts moved > 1% is NOT a wall suspect.
+    let p_moved = bench_judge_pass([bt_row("a", 7u64, 1u64, cur15.clone(), 2_407_000.0, Option.Some { value: 970_000.0 }, 0.0, 0.0, Option.None)], Option.None, cfg.clone())
+    assert p_moved.code == 0u8 && p_moved.suspects.len() == 0u64
+
+    // 1/3 suspect cleared; 3/3 ci_lo > 1.12 convicted; 3/3 ci_lo == 1.11 still cleared.
+    let p_ok = bench_judge_pass([bt_row("a", 7u64, 1u64, prev15, 2_007_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.Some { value: 16_777_216u64 })], Option.None, cfg.clone())
+    assert bench_finalize_three_passes(p_slow.clone(), p_ok.clone(), p_ok).code == 0u8
+    assert bench_finalize_three_passes(p_slow.clone(), p_slow.clone(), p_slow).code == 2u8
+
+    let s11: Vec<BenchSuspect> = [BenchSuspect { name: "alloc", wall_ci_lo: Option.Some { value: 1.11 }, rss_regressed: false }]
+    assert bench_agreed_suspects(s11.view_of(), s11.view_of(), s11.view_of()).len() == 0u64
+
+    // RSS threshold: +20% but only +1 MiB stays clean; +50% and +8 MiB requires 3/3 passes.
+    assert !bench_rss_regressed(Option.Some { value: 6_291_456u64 }, Option.Some { value: 5_242_880u64 })
+    let p_rss = bench_judge_pass([bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, Option.Some { value: 1_000_000.0 }, 0.0, 0.0, Option.Some { value: 25_165_824u64 })], Option.None, cfg)
+    assert p_rss.code == 0u8 && p_rss.suspects.len() == 1u64 && p_rss.suspects[0].rss_regressed
+    assert bench_finalize_three_passes(p_rss.clone(), p_rss.clone(), p_rss).code == 2u8
+
+    // Baseline merge takes median positive clock (avoiding min-of-3 downward ratcheting) + median twin_ratio.
+    let r1 = bt_base_row("r", 1u64, 1u64, [3_000u64], 3_000.0, Option.Some { value: 30.0 }, 0.0, 0.0, Option.None, Option.Some { value: 0.9 })
+    let r2 = bt_base_row("r", 1u64, 1u64, [2_000u64], 2_000.0, Option.Some { value: 20.0 }, 0.0, 0.0, Option.None, Option.Some { value: 1.0 })
+    let r3 = bt_base_row("r", 1u64, 1u64, [4_000u64], 4_000.0, Option.Some { value: 40.0 }, 0.0, 0.0, Option.None, Option.Some { value: 1.1 })
+    let m_a = bench_merge_three_rows([r1.clone()], [r2.clone()], [r3.clone()])
+    assert m_a.len() == 1u64 && m_a[0].median_ns == 3_000.0 && m_a[0].batch_ns == [3_000u64]
+    assert m_a[0].insts is Option.Some { value: mi } && mi == 30.0
+    assert m_a[0].twin_ratio is Option.Some { value: mr } && mr == 1.0
+    let m_b = bench_merge_three_rows([r2.clone()], [r1.clone()], [r3.clone()])
+    assert m_b[0].median_ns == 3_000.0 && m_b[0].insts is Option.Some { value: mbi } && mbi == 30.0
+    let m_c = bench_merge_three_rows([r2.clone()], [r3.clone()], [r1.clone()])
+    assert m_c[0].median_ns == 3_000.0 && m_c[0].insts is Option.Some { value: mci } && mci == 30.0
+    // Ties and non-positive / missing passes stay coherent without downward ratcheting.
+    let rz = bt_base_row("r", 1u64, 1u64, [0u64], 0.0, Option.Some { value: 0.0 }, 0.0, 0.0, Option.None, Option.None)
+    assert bench_merge_three_rows([r2.clone()], [r2.clone()], [r3.clone()])[0].median_ns == 2_000.0
+    assert bench_merge_three_rows([r2.clone()], [r3.clone()], [r3.clone()])[0].median_ns == 4_000.0
+    assert bench_merge_three_rows([rz.clone()], [r2.clone()], [r3.clone()])[0].median_ns == 4_000.0
+    assert bench_merge_three_rows([rz.clone()], [r2.clone()], [rz.clone()])[0].median_ns == 2_000.0
+    assert bench_merge_three_rows([rz.clone()], [rz.clone()], [rz])[0].median_ns == 0.0
+    assert bench_merge_three_rows([r1], [r2], [])[0].median_ns == 3_000.0
+}
+
+test "bench_median_batch_ns and bench_ms_to_ns avoid u64 overflow" {
+    let r = bt_base_row("big", 1u64, 1u64, [std.u64.MAX - 2u64, std.u64.MAX], 1.0, Option.None, 0.0, 0.0, Option.None, Option.None)
+    assert bench_median_batch_ns(r) == std.u64.MAX - 1u64
+    assert bench_ms_to_ns(std.u64.MAX) == std.u64.MAX
+}
+
+test "bench_save_baseline_jsonl preserves history on read/UTF-8 error and locks sibling file" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "b2-bench-err")?
+        defer bench_cleanup_dir(dir)
+        let b = BenchBaseline { head: "abc", target: "t", geomean_vs_twin: Option.None, rows: [] }
+
+        // Malformed UTF-8 must fail EINVAL without overwriting prior bytes.
+        let bad = "$dir/bad.jsonl"
+        let orig: [u8; 5] = [123u8, 125u8, 10u8, 255u8, 10u8]
+        std.fs_ops.write_atomic(bad, orig[0u64..5u64])?
+        let got_err = try { bench_save_baseline_jsonl(bad, b.clone())?; 0i32 } catch { std.os.Errno { code } => code }
+        assert got_err == std.os.EINVAL
+        let after = std.bytes.Bytes.new()
+        std.os.read_file(bad, mut after)?
+        assert after.len == 5u64 && after.view_of()[3u64] == 255u8
+
+        // Non-ENOENT read error (directory at path) must fail without replacing.
+        let is_dir = "$dir/sub"
+        std.os.mkdir_all(is_dir)?
+        let dir_err = try { bench_save_baseline_jsonl(is_dir, b.clone())?; 0i32 } catch { std.os.Errno { code } => code }
+        assert dir_err != 0i32
+
+        // Holding bench_lock_baseline excludes non-blocking std.os.lock_file on the same lock path.
+        let lp = "$dir/base.jsonl.lock"
+        let held = bench_lock_baseline(lp)?
+        let contended = try {
+            let other = std.os.lock_file(lp)?
+            std.os.close_quiet(move other)
+            false
+        } catch {
+            std.os.Errno { .. } => true
+        }
+        std.os.close_quiet(move held)
+        assert contended
+        bench_save_baseline_jsonl("$dir/base.jsonl", b)?
+    }
+}
+
+test "bench_finalize_three_passes propagates deterministic retry regressions" {
+    let base = BenchBaseline { head: "h", target: "t", geomean_vs_twin: Option.None, rows: [] }
+    let p1 = BenchVerdict { code: 0u8, baseline: base.clone(), suspects: [BenchSuspect { name: "a", wall_ci_lo: Option.Some(1.2), rss_regressed: false }], notes: ["p1"] }
+    let p_ok = BenchVerdict { code: 0u8, baseline: base.clone(), suspects: [], notes: ["ok"] }
+    let p_reg = BenchVerdict { code: BENCH_EXIT_REGRESSION, baseline: base.clone(), suspects: [], notes: ["ALERT: inst regression"] }
+    let p_err = BenchVerdict { code: 1u8, baseline: base, suspects: [], notes: ["integrity"] }
+
+    let v_both = bench_finalize_three_passes(p1.clone(), p_reg.clone(), p_reg.clone())
+    assert v_both.code == BENCH_EXIT_REGRESSION && v_both.notes.len() == 3u64
+    let v_one = bench_finalize_three_passes(p1.clone(), p_ok, p_reg.clone())
+    assert v_one.code == BENCH_EXIT_REGRESSION && v_one.notes.contains("ALERT: inst regression")
+    let v_err = bench_finalize_three_passes(p1, p_err, p_reg)
+    assert v_err.code == 1u8
+}
+
+test "bench_judge_pass fails closed when a baseline matches zero benchmarks" {
+    let row_a = bt_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, .None, 0.0, 0.0, .None)
+    let row_b = bt_row("b", 9u64, 1u64, [2_000_000u64], 2_000_000.0, .None, 0.0, 0.0, .None)
+    let base_other = bt_base_row("other", 7u64, 1u64, [2_000_000u64], 2_000_000.0, .None, 0.0, 0.0,
+        .None, .None)
+    let base_a = bt_base_row("a", 7u64, 1u64, [2_000_000u64], 2_000_000.0, .None, 0.0, 0.0, .None,
+        .None)
+
+    let disjoint = bench_judge_pass([row_a.clone()], .None,
+        BenchJudgeConfig { prev: bt_prev_one(base_other) })
+    assert disjoint.code == 1u8
+    assert disjoint.notes.len() == 1u64 && disjoint.notes[0].contains("no matching benchmarks")
+    assert bench_render_verdict_json(disjoint, .None).contains("\"ok\":false")
+
+    let empty_bl = BenchBaseline { head: "h", target: "t", geomean_vs_twin: .None, rows: [] }
+    let empty = bench_judge_pass([row_a.clone()], .None, BenchJudgeConfig { prev: .Some(empty_bl) })
+    assert empty.code == 1u8
+    assert empty.notes.len() == 1u64 && empty.notes[0].contains("no matching benchmarks")
+
+    let partial = bench_judge_pass([row_a.clone(), row_b], .None,
+        BenchJudgeConfig { prev: bt_prev_one(base_a) })
+    assert partial.code == 0u8
+
+    let first_run = bench_judge_pass([row_a], .None, BenchJudgeConfig { prev: .None })
+    assert first_run.code == 0u8
+}

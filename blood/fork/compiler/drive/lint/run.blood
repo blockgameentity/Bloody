@@ -1,0 +1,878 @@
+/// File commit, rollback, report rendering, and entry point for `blood lint`.
+namespace blood.drive;
+
+priv fn lint_render_error(prefix: str, kind: str, message: str, fmt: blood.diag.RenderFormat, code: u8) -> blood.diag.Rendered {
+    match fmt {
+        .Tty | .Compact => blood.diag.Rendered {
+            text: "$prefix: ${k2_sanitize_terminal_text(message.clone(), false)}\n",
+            code,
+        }
+        .Json => blood.diag.Rendered.json(
+            blood.diag.ErrorJson { ok: false, error: kind.clone(), message: message.clone() },
+            code,
+        )
+    }
+}
+
+priv fn lint_k2_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    lint_render_error("lint", kind, message, fmt, 2)
+}
+
+priv fn lint_fix_error(kind: str, message: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    lint_render_error("lint --fix", kind, message, fmt, 1)
+}
+
+/// Format a `CommitAbort` and any files left unrestored after best-effort rollback.
+priv fn lint_fix_render_abort(
+    abort: CommitAbort,
+    unrestored: Vec<str>,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
+        stale_cause: "changed under the fix",
+        stale_hint: "run `blood lint` again",
+        result_adj: "fixed",
+    })
+    lint_fix_error(kind, msg, fmt)
+}
+
+priv fn lint_fix_render_denied(
+    denied: [LintPathDenied],
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    if denied.len() == 1 {
+        let d = denied[0]
+        let abort: CommitAbort = .PathDenied { path: d.path.clone(), reason: d.reason.clone() }
+        return lint_fix_render_abort(abort, [], fmt)
+    }
+    let items = ["${d.path} (${edit_path_error_text(d.reason)})" for d in denied]
+    let joined = std.text.join(items, ", ")
+    lint_fix_error("path_denied", "cannot edit $joined; nothing was changed", fmt)
+}
+
+@derive(Copy)
+priv enum LintWholeBranchCount { Include, Skip }
+
+/// Clone `cfg` with every whole-branch rule suppressed for in-memory per-file `lint --fix` relint
+/// passes (whole-branch warnings are retained once from the initial pass via `base_left`).
+priv fn lint_fix_relint_config(cfg: blood.lint.LintConfig) -> blood.lint.LintConfig {
+    let relint_cfg = cfg.clone()
+    for r in blood.lint.RuleId.wire_values() {
+        if r.is_whole_branch() { let _ = relint_cfg.allowed.insert(r) }
+    }
+    relint_cfg
+}
+
+priv fn lint_expr_key(rule: blood.lint.RuleId, expr: u32) -> u64 {
+    (blood.lint.RuleId.ordinal(rule).to_u64() << 32u64) | expr.to_u64()
+}
+
+priv fn lint_k2_fix_left_with(
+    report: blood.lint.LintReport,
+    edits: [LintFixEdit],
+    skip_paths: Option<Set<str>>,
+    finding_paths: Map<str, str>,
+    whole_branch: LintWholeBranchCount,
+) -> Vec<blood.lint.LintFinding> {
+    let landed_exprs = Map.new<str, Set<u64>>()
+    for e in edits {
+        match (e.rule, e.expr) {
+            (Option.Some(r), Option.Some(eid)) => {
+                let k = lint_expr_key(r, eid)
+                match landed_exprs.get_cloned(e.symbol) {
+                    Option.Some(set) => {
+                        let _ = set.insert(k)
+                        landed_exprs.insert(e.symbol.clone(), set)
+                    }
+                    Option.None => {
+                        let set = Set.new<u64>()
+                        let _ = set.insert(k)
+                        landed_exprs.insert(e.symbol.clone(), set)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let left: Vec<blood.lint.LintFinding> = []
+    for f in report.findings {
+        if !(f.severity is blood.lint.Severity.Warning) { continue }
+        let is_whole_branch = f.rule.is_whole_branch()
+        if is_whole_branch && whole_branch is .Skip { continue }
+        if !is_whole_branch && skip_paths is Option.Some(sp) {
+            if finding_paths.get_view(f.def_name) is Option.Some(fp) && sp.contains(fp) { continue }
+        }
+        if f.site is blood.Site.Expr { id } {
+            let k = lint_expr_key(f.rule, id)
+            if landed_exprs.get_view(f.def_name) is Option.Some(set) && set.contains(k) { continue }
+        }
+        left.push(f.clone())
+    }
+    left
+}
+
+priv fn lint_fix_state_digest(overrides: Map<str, str>, paths: [str]) -> blood.Hash {
+    let sorted: Vec<str> = [p.clone() for p in paths]
+    sorted.sort()
+    let buf = ""
+    for p in sorted {
+        if overrides.get_view(p) is Option.Some(txt) {
+            let h = blood.ingest.source_digest(txt)
+            buf.push("${p.len()}:$p=${blood.Hash.hex(h)}\n")
+        }
+    }
+    blood.ingest.source_digest(buf)
+}
+
+priv fn lint_fix_build_plan(
+    move edits: Vec<LintFixEdit>,
+    cur_overrides: Map<str, str>,
+    base_map: Map<str, FileSnapshot>,
+    base_order: Vec<str>,
+) -> LintFixPlan {
+    let changes: Vec<FileEditPlan> = []
+    for p in base_order {
+        if base_map.get_cloned(p) is .Some(snap) {
+            if cur_overrides.get_cloned(p) is .Some(next) {
+                changes.push(FileEditPlan {
+                    path: p.clone(),
+                    base: snap.text,
+                    next,
+                    identity: snap.identity,
+                })
+            }
+        }
+    }
+    LintFixPlan { edits, changes }
+}
+
+priv struct LintFixOutcome {
+    priv plan: LintFixPlan
+    priv remaining: u64
+    priv unported: Vec<str>
+    priv base_left: Vec<blood.lint.LintFinding> = []
+    priv relint_remaining: Vec<str> = []
+    priv entries: Vec<blood.diag.LintFixEntry> = []
+}
+
+priv fn lint_unapplied_labels(move items: Vec<LintUnapplied>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in move items { out.push(item.label) }
+    out
+}
+
+priv fn lint_fix_run_passes(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+    mut disk: blood.drive_core.Disk,
+    mut read: Qv2Read,
+    report: blood.lint.LintReport,
+    expr_fixes: Vec<LintExprFix>,
+    finding_paths: Map<str, str>,
+    entry_at: Map<blood_core.DefId, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    target_paths: Option<Set<str>>,
+    sel_names: Option<Set<str>>,
+    cfg: blood.lint.LintConfig,
+    fmt: blood.diag.RenderFormat,
+) -> Result<LintFixOutcome, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let all_edits: Vec<LintFixEdit> = []
+    let base_map = Map.new<str, FileSnapshot>()
+    let base_order: Vec<str> = []
+    let cur_overrides = Map.new<str, str>()
+    let pass0 = try {
+        lint_fix_plan_pass(mut disk, mut read, root, expr_fixes, entry_at, mut names, cur_overrides, mut base_map, mut base_order)?
+    } catch {
+        fault => return Result.Err(qv2_b2b_qfault(fault, fmt))
+    }
+    // Release any shared `proof.lock` lease before `qv2_b2b_prepare` can enter
+    // `QueryStd.proofs_at`; `read` is unused after pass 0 and `close()` is idempotent.
+    read.cs.close()
+    if pass0.denied.len() != 0 {
+        return .Err(lint_fix_render_denied(pass0.denied.view_of(), fmt))
+    }
+    if pass0.unreadable.len() != 0 {
+        let joined = std.text.join(pass0.unreadable, ", ")
+        return .Err(lint_fix_error("unreadable", "cannot read $joined; nothing was changed", fmt))
+    }
+    if pass0.stale.len() != 0 {
+        return Result.Err(lint_fix_error("stale", "${std.text.join(pass0.stale, ", ")} changed since it was checked; run `blood lint` again", fmt))
+    }
+    let LintFixPass { edits: p0_edits, overrides: p0_overrides, unapplied: p0_unapplied, had_deferred: p0_deferred, .. } = move pass0
+    if p0_edits.len() == 0 {
+        let empty_plan = LintFixPlan { edits: [] }
+        let base_left = lint_k2_fix_left_with(report, [], .None, Map.new(), .Include)
+        let remaining = base_left.len()
+        return .Ok(LintFixOutcome { plan: empty_plan, remaining, unported: lint_unapplied_labels(move p0_unapplied), base_left })
+    }
+    let all_entries: Vec<blood.diag.LintFixEntry> = []
+    if !(fmt is .Json) {
+        capture_lint_fix_entries(mut all_entries, p0_edits.view_of(), cur_overrides, base_map)
+    }
+    let pass0_edits = p0_edits.clone()
+    for ed in move p0_edits { all_edits.push(ed) }
+    for ov in move p0_overrides { let Qv2Override { path: op, text: ot } = move ov; cur_overrides.insert(move op, move ot) }
+    let seen_states = Set.new<blood.Hash>()
+    let _ = seen_states.insert(lint_fix_state_digest(cur_overrides, base_order.view_of()))
+    // Validate the edited bytes in a private evaluation, against the same library the findings
+    // came from, before a single workspace byte changes.
+    let vcmd: Command = if lib.paths.len() != 0 { Command.Check { names: [] } } else { inv.cmd.clone() }
+    let init_ov: Vec<Qv2Override> = [Qv2Override { path: p.clone(), text: cur_overrides.get_cloned(p) ?? "" } for p in base_order]
+    let v = match qv2_b2b_prepare(inv, root, mut lib, identity, vcmd, [], Option<Qv2Injection>.None, init_ov, mut prof)? {
+        Result.Err(error) => return Result.Err(error)
+        Result.Ok(value) => value
+    }
+    if !v.cs.is_clean() {
+        let verdict = qv2_b2b_verdict(mut v, fmt, "lint --fix")
+        v.cs.close()
+        return Result.Err(verdict)
+    }
+    if !p0_deferred {
+        v.cs.close()
+        let plan = lint_fix_build_plan(move all_edits, cur_overrides, base_map, base_order)
+        let base_left = lint_k2_fix_left_with(report, plan.edits.view_of(), .None, Map.new(), .Include)
+        let remaining = base_left.len()
+        return .Ok(LintFixOutcome { plan, remaining, unported: lint_unapplied_labels(move p0_unapplied), base_left, entries: all_entries })
+    }
+    // Nested or overlapping expression rewrites were deferred: converge in memory using the
+    // already-validated overlay, bounded by `MAX_FIX_PASSES` and a state-digest cycle guard.
+    let edited_set = Set.new<str>()
+    for p in base_order { let _ = edited_set.insert(p.clone()) }
+    let base_left = lint_k2_fix_left_with(report, pass0_edits.view_of(), .Some(edited_set.clone()), finding_paths, .Include)
+    let relint_cfg = lint_fix_relint_config(cfg)
+    let empty_wiring = Map.new<blood_core.DefId, blood.lint.Wiring>()
+    let relint_set = match target_paths {
+        Option.Some(tp) => {
+            let inter = Set.new<str>()
+            for p in base_order { if tp.contains(p) { let _ = inter.insert(p.clone()) } }
+            inter
+        }
+        Option.None => edited_set
+    }
+    let relint_paths = Option.Some(relint_set.clone())
+    let outside_unapplied: Vec<str> = []
+    let last_unapplied: Vec<str> = []
+    for u in move p0_unapplied {
+        if relint_set.contains(u.path) { last_unapplied.push(u.label) }
+        else { outside_unapplied.push(u.label) }
+    }
+    let relint_left: Vec<blood.lint.LintFinding> = []
+    let relint_contexts = Map.new<str, blood.diag.DiagSpanContext>()
+    let pass = 1u64
+    while pass <= MAX_FIX_PASSES {
+        let v_entry_at = Map.with_capacity<blood_core.DefId, u64>(v.entries.len())
+        for i in 0..v.entries.len() { v_entry_at.insert(v.entries[i].id, i) }
+        let v_decl_at = Map.new<blood_core.DefName, u64>()
+        for i in 0..v.decls.len() { v_decl_at.insert(v.decls[i].name.clone(), i) }
+        let v_names = Map.new<blood_core.DefId, str>()
+        let streamed = try {
+            lint_k2_stream_report(
+                mut v.cs, v.sites, v.entries.view_of(), v.decls.view_of(), v.mounted_std,
+                relint_paths, sel_names, empty_wiring, relint_cfg, v_entry_at, v_decl_at, mut v_names,
+            )?
+        } catch {
+            fault => {
+                v.cs.close()
+                return Result.Err(qv2_b2b_qfault(fault, fmt))
+            }
+        }
+        let (v_report, v_exprs, v_contexts, _) = streamed
+        if v_exprs.len() == 0 {
+            relint_left = lint_k2_fix_left_with(v_report, [], .None, Map.new(), .Skip)
+            relint_contexts = v_contexts
+            last_unapplied = []
+            break
+        }
+        if pass == MAX_FIX_PASSES {
+            let left_labels: Vec<str> = [fx.label.clone() for fx in v_exprs]
+            relint_left = lint_k2_fix_left_with(v_report, [], .None, Map.new(), .Skip)
+            relint_contexts = v_contexts
+            last_unapplied = left_labels
+            break
+        }
+        let next = try {
+            lint_fix_plan_pass(mut disk, mut v, root, v_exprs, v_entry_at, mut v_names, cur_overrides, mut base_map, mut base_order)?
+        } catch {
+            fault => {
+                v.cs.close()
+                return Result.Err(qv2_b2b_qfault(fault, fmt))
+            }
+        }
+        if next.denied.len() != 0 {
+            v.cs.close()
+            return .Err(lint_fix_render_denied(next.denied.view_of(), fmt))
+        }
+        let LintFixPass { edits: n_edits, overrides: n_overrides, unapplied: n_unapplied, had_deferred: n_deferred, .. } = move next
+        if n_edits.len() == 0 {
+            relint_left = lint_k2_fix_left_with(v_report, [], .None, Map.new(), .Skip)
+            relint_contexts = v_contexts
+            last_unapplied = lint_unapplied_labels(move n_unapplied)
+            break
+        }
+        let cand_overrides = cur_overrides.clone()
+        for ov in move n_overrides { let Qv2Override { path: op, text: ot } = move ov; cand_overrides.insert(move op, move ot) }
+        let digest = lint_fix_state_digest(cand_overrides, base_order.view_of())
+        if seen_states.contains(digest) {
+            relint_left = lint_k2_fix_left_with(v_report, [], .None, Map.new(), .Skip)
+            relint_contexts = v_contexts
+            last_unapplied = [fx.label.clone() for fx in v_exprs]
+            break
+        }
+        let next_ov: Vec<Qv2Override> = [Qv2Override { path: p.clone(), text: cand_overrides.get_cloned(p) ?? "" } for p in base_order]
+        v.cs.close()
+        let next_v = match qv2_b2b_prepare(inv, root, mut lib, identity, vcmd, [], Option<Qv2Injection>.None, next_ov, mut prof)? {
+            Result.Err(error) => return Result.Err(error)
+            Result.Ok(value) => value
+        }
+        v = next_v
+        if !v.cs.is_clean() {
+            let verdict = qv2_b2b_verdict(mut v, fmt, "lint --fix")
+            v.cs.close()
+            return Result.Err(verdict)
+        }
+        let _ = seen_states.insert(digest)
+        if !(fmt is .Json) {
+            capture_lint_fix_entries(mut all_entries, n_edits.view_of(), cur_overrides, base_map)
+        }
+        cur_overrides = cand_overrides
+        let next_edits = n_edits.clone()
+        for ed in move n_edits { all_edits.push(ed) }
+        last_unapplied = lint_unapplied_labels(move n_unapplied)
+        relint_left = lint_k2_fix_left_with(v_report, next_edits.view_of(), .None, Map.new(), .Skip)
+        relint_contexts = v_contexts
+        if !n_deferred { break }
+        pass += 1u64
+    }
+    v.cs.close()
+    let plan = lint_fix_build_plan(move all_edits, cur_overrides, base_map, base_order)
+    let unported = outside_unapplied
+    for lbl in move last_unapplied { unported.push(lbl) }
+    let remaining = base_left.len() + relint_left.len()
+    let relint_remaining = if fmt is .Json { [] } else { format_lint_fix_remaining(relint_left, relint_contexts) }
+    .Ok(LintFixOutcome { plan, remaining, unported, base_left, relint_remaining, entries: all_entries })
+}
+
+/// Append `suffix` to `text` and, when present, to `compact_text` so `.Tty` answers keep a
+/// compact fallback matching `.Compact` for redirected stderr and agent streams.
+priv fn lint_append_rendered_suffix(
+    move text: str,
+    move compact_text: Option<str>,
+    suffix: str,
+) -> (str, Option<str>) {
+    text.push(suffix)
+    let compact: Option<str> = match move compact_text {
+        .Some(ct) => { ct.push(suffix); .Some(ct) }
+        .None => .None
+    }
+    (text, compact)
+}
+
+/// A fix's answer. `unported` lists expression rewrites that could not be applied (or remained
+/// after fixpoint convergence); only warning-level findings count toward `remaining`.
+priv fn lint_render_fix(report: blood.lint.LintReport, contexts: Map<str, blood.diag.DiagSpanContext>, outcome: LintFixOutcome, committed: Option<Vec<str>>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let plan = outcome.plan
+    let remaining = outcome.remaining
+    let unported = outcome.unported
+    let code: u8 = if remaining > 0u64 { 1u8 } else { 0u8 }
+    if fmt is blood.diag.RenderFormat.Json {
+        let lint = blood.diag.render_lint_with_contexts(report, contexts, fmt).text
+        let ok_s = if code == 0 { "true" } else { "false" }
+        let written_s = if committed is .Some(files) && files.len() != 0 { "true" } else { "false" }
+        let lint_s = std.text.trim(lint)
+        let text = "{\"ok\": $ok_s, \"lint\": $lint_s, \"sites\": ${plan.edits.len()}, "
+        text.push("\"written\": $written_s, \"remaining\": $remaining, ")
+        text.push("\"unported\": ${unported.len()}}\n")
+        return blood.diag.Rendered { text, code }
+    }
+    let base = blood.diag.render_lint_with_contexts(report, contexts, fmt)
+    let suffix = "lint --fix: ${plan.edits.len()} sites\n"
+    for e in plan.edits {
+        suffix.push("  ${e.label}  ${e.path}\n    - ${e.before}\n    + ${e.edit.after}\n")
+    }
+    match committed {
+        .Some(files) => if files.len() == 0 {
+            suffix.push("no files changed\n")
+        } else {
+            suffix.push("committed: wrote ${std.text.join(files, ", ")}\n")
+        }
+        .None => {
+            let msg = if plan.edits.len() == 0 {
+                "nothing to change\n"
+            } else {
+                "dry run: nothing written\n"
+            }
+            suffix.push(msg)
+        }
+    }
+    if unported.len() != 0 {
+        let n = unported.len()
+        let joined = std.text.join(unported, ", ")
+        suffix.push("lint --fix: $n expression rewrites are not applied yet ($joined)\n")
+    }
+    if remaining > 0u64 { suffix.push("lint --fix: $remaining warnings left unfixed\n") }
+    let (text, compact_text) = lint_append_rendered_suffix(
+        move base.text, move base.compact_text, suffix,
+    )
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 {
+        .Some(build_lint_fix_doc(contexts, outcome, committed))
+    } else { .None }
+    blood.diag.Rendered { text, code, doc, compact_text }
+}
+
+fn lint_dead_report(move graph: LintGraph) -> DeadReport {
+    let dead_lines = 0u64
+    for d in graph.dead { dead_lines += d.lines }
+    let tonly_lines = 0u64
+    for d in graph.test_only { tonly_lines += d.lines }
+    DeadReport {
+        paths: graph.paths,
+        dead: graph.dead, dead_lines, test_only: graph.test_only, test_only_lines: tonly_lines,
+        excluded: graph.excluded
+    }
+}
+
+pub fn dispatch_lint_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_lint_v2(inv, root, mut lib, identity, mut prof)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+        blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
+    }
+}
+
+/// Load `blood-lint.json` from the manifest root above `targets` under `root`.
+/// A broken config is a stated refusal, one JSON document under `--json`. On a `System` disk the
+/// non-`.blood` directory-separator check uses `std.path.host_flavor()`, so POSIX literal `\`
+/// operands stay literal; a `Mem` disk keeps `PathFlavor.Windows` (backslash folding).
+/// `lint_config` still delegates manifest walking to `cli_find_manifest_root`, and `.blood` or
+/// `/`-containing targets still flow through `qv2_target`. `lint_load_config_in`'s `flavor`
+/// controls only that separator check; `lint_config` derives its own walk flavor from
+/// `disk.is_system()`.
+priv fn lint_load_config(mut disk: blood.drive_core.Disk, root: str, targets: Vec<str>, fmt: blood.diag.RenderFormat) -> Result<blood.lint.LintConfig, blood.diag.Rendered> needs { std.os.Libc } {
+    let flavor = if disk.is_system() { std.path.host_flavor() } else { std.path.PathFlavor.Windows }
+    lint_load_config_in(mut disk, flavor, root, targets, fmt)
+}
+
+priv fn lint_load_config_in(mut disk: blood.drive_core.Disk, flavor: std.path.PathFlavor, root: str, targets: Vec<str>, fmt: blood.diag.RenderFormat) -> Result<blood.lint.LintConfig, blood.diag.Rendered> needs { std.os.Libc } {
+    let allow_backslash = flavor is std.path.PathFlavor.Windows
+    let cfg_paths: Vec<str> = []
+    for t in targets {
+        if blood.host.has_blood_source_ext(t) {
+            let rel = qv2_target(root, t)
+            if !blood.drive_core.pkg_external_dir(rel) { cfg_paths.push(cli_disk_for_rel(root, rel)) }
+        } else if t.contains("/") || (allow_backslash && t.contains("\\")) {
+            let rel = qv2_target(root, t)
+            if !blood.drive_core.pkg_external_dir(rel) { cfg_paths.push("${cli_disk_for_rel(root, rel)}/_.blood") }
+        }
+    }
+    cfg_paths.push("$root/_.blood")
+    try { Result<blood.lint.LintConfig, blood.diag.Rendered>.Ok(lint_config(mut disk, cfg_paths)?) } catch {
+        blood.drive_core.Corrupt { what, .. } => Result<blood.lint.LintConfig, blood.diag.Rendered>.Err(lint_k2_error("invalid_config", what, fmt))
+    }
+}
+
+/// Package-private seam invoked before a fallback retry and replay after scoped prep (targeted
+/// fallback or refused admission) so tests can deterministically interleave checkout edits
+/// without threads or polling.
+service LintExecHook {
+    fn before_fallback_retry();
+    fn before_fallback_replay();
+}
+
+layer NoLintExecHook: LintExecHook {
+    fn before_fallback_retry() {}
+    fn before_fallback_replay() {}
+}
+
+/// Pure shape pre-filter for bare read-only lint: `seal` must have no unverified roots, carry a
+/// checkout and cached catalog, match an incremental `BranchGreen` request on stage domains, and
+/// permit its ban/check space. This proves neither the live pin nor checkout freshness;
+/// `lint_can_bare_seal` only gates whether `exec_lint_v2_hooked` attempts scoped prep, where
+/// `lint_open_owner` opens the store and `qv2_b2b_prepare_lint_scoped_cfg` admits and verifies
+/// the live pin and checkout (falling back to `qv2_run`, then `lint_open_owner`,
+/// `qv2_b2b_prepare_lint`, and `qv2_b2b_prepare`).
+priv fn lint_bare_seal_candidate(seal: blood.query.QueryIndex, request: blood.query.QueryRequest) -> bool {
+    !seal.unverified_roots &&
+        seal.checkout is Option.Some &&
+        seal.catalog is Option.Some &&
+        request.mode is .Incremental &&
+        request.index is .BranchGreen &&
+        seal.domains == request.domains &&
+        seal.opened.permits(request.ban, request.domains.check.space)
+}
+
+/// Whether bare read-only `blood lint` may enter scoped preparation: reads the cached
+/// `BranchGreen` seal, rejects cold or verify runs, and applies `lint_bare_seal_candidate` to a
+/// bare check request. This is only a shape/domain pre-filter; it proves neither the live pin nor
+/// checkout freshness. On `true`, `exec_lint_v2_hooked` still relies on `lint_open_owner` and
+/// `qv2_b2b_prepare_lint_scoped_cfg` for checkout admission and live-pin verification (and
+/// otherwise falls back to `qv2_run`, `lint_open_owner`, `qv2_b2b_prepare_lint`, and
+/// `qv2_b2b_prepare`). Domain-mismatched, missing-catalog, ban-failing, or unverified seals skip
+/// scoped prep here, whereas a stale-pin or drifted checkout passes the shape filter and is
+/// turned into `Qv2LintPrep.Fallback` inside `qv2_b2b_prepare_lint_scoped_cfg` before
+/// `blood-lint.json` is read, and a `HostRefusal` during admission becomes `Qv2LintPrep.Refused`.
+priv fn lint_can_bare_seal(inv: CliInvocation, identity: blood.emit.BinaryIdentity) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if inv.db == "" { return false }
+    if blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") { return false }
+    if blood.drive_core.VerifyMode.from_env() is .Verify { return false }
+    let seal = match (try blood.query.read_seal(k2_cache_dir(inv.db))).ok() {
+        Option.Some(value) => value,
+        Option.None => return false,
+    }
+    let request = qv2_request(inv.db, Command.Check { names: [] }, identity)
+    lint_bare_seal_candidate(seal, request)
+}
+
+priv fn exec_lint_v2(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt
+} {
+    provide { NoLintExecHook, NoFileReplaceHook } {
+        exec_lint_v2_hooked(inv, root, mut lib, identity, mut prof)?
+    }
+}
+
+priv fn exec_lint_v2_hooked(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs {
+    std.os.Libc, std.sys.Fs, std.sys.Process, LintExecHook, FileReplaceHook
+} fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt
+} {
+    let fmt = inv.format
+    let .Lint { targets, fix, dead, entries } = inv.cmd.clone() else {
+        return blood.diag.Rendered { text: "error: not a lint request\n", code: 2u8 }
+    }
+    // `--frozen` answers from the accepted K2 head alone: a store that was never checked has no
+    // head to answer from, and refusing must leave no database, head or cache behind.
+    if inv.read_only_store {
+        let store_dir = k2_store_dir(inv.db)
+        match move admit_has_head(store_dir) {
+            .Ok(true) => ()
+            .Ok(false) => return qv2_b2b_open_err(.MissingHead, fmt)
+            .Err(err) => return qv2_b2b_open_err(err, fmt)
+        }
+    }
+    let disk = blood.drive_core.system_disk()
+    // A read-only lint (`blood lint [pkg/kv/]`) without `--dead`, `--entry`, or `--fix` avoids
+    // checking, replaying, and decoding unrelated packages: it admits the checkout once (reusing
+    // any `BranchGreen` seal, including `.Default(["std"])` from `blood load .`) and inspects only
+    // the targeted files' `.Check` and `.Access` products when `unwired_export` cannot fire on them.
+    // Bare lint (`targets` empty) joins this path only when a live `BranchGreen` seal is readable,
+    // and its preparation still falls back unless admission verifies that seal with a reusable
+    // workspace scope.
+    let is_targeted = targets.len() != 0
+    let plain_ro = !dead && entries.len() == 0 && fix is Option.None
+    let can_bare_seal = !is_targeted && plain_ro && lint_can_bare_seal(inv, identity)
+    let can_scope = plain_ro && (is_targeted || can_bare_seal)
+    let scoped_refused = false
+    let cached_cfg: Option<blood.lint.LintConfig> = Option.None
+    let scoped_ready: Option<(Qv2Read, Option<Set<str>>, blood.lint.LintConfig, Option<LintCacheKey>, bool)> = if can_scope {
+        // Targeted lint keeps its config-before-admission (config-before-check) refusal order by
+        // loading `blood-lint.json` before admission; bare lint defers it until admission proves an
+        // exact verified seal.
+        let scfg_opt: Option<blood.lint.LintConfig> = if is_targeted {
+            let loaded = match lint_load_config(mut disk, root, targets, fmt) {
+                Result.Ok(value) => value
+                Result.Err(error) => return error
+            }
+            cached_cfg = Option.Some(loaded.clone())
+            Option.Some(loaded)
+        } else { Option.None }
+        let s_stale = admit_stale_policy(
+            mut disk, inv.db, inv.branch, root, query_std_upstream(lib),
+        )
+        let sowner = match lint_open_owner(inv, query_std_backing(lib), s_stale) {
+            Result.Ok(value) => value
+            Result.Err(error) => return qv2_host_refused(HostRefusal { text: "the store cannot be opened: $error" }, fmt, 2u8)
+        }
+        let slib = lib.clone()
+        match qv2_b2b_prepare_lint_scoped_cfg(inv, root, mut slib, identity, move sowner, targets, scfg_opt, mut prof)? {
+            Result.Err(error) => return error
+            Result.Ok(pair) => {
+                let (prep, pcfg) = pair
+                match prep {
+                    Qv2LintPrep.Done(answer) => { lib = move slib; return answer.clone() }
+                    Qv2LintPrep.Ready { read, paths, cache_key, exact_seal } => {
+                        lib = move slib
+                        let ready_cfg = match pcfg {
+                            Option.Some(value) => value,
+                            Option.None => {
+                                read.cs.close()
+                                return lint_k2_error("invalid_config", "lint config was not loaded", fmt)
+                            }
+                        }
+                        Option.Some((read, paths, ready_cfg, cache_key, exact_seal))
+                    }
+                    Qv2LintPrep.Fallback => {
+                        if pcfg is Option.Some(c) { cached_cfg = Option.Some(c) }
+                        Option.None
+                    }
+                    Qv2LintPrep.Refused => {
+                        if pcfg is Option.Some(c) { cached_cfg = Option.Some(c) }
+                        scoped_refused = true
+                        Option.None
+                    }
+                }
+            }
+        }
+    } else { Option.None }
+    let (read, scope_paths, cfg, cache_key, from_seal) = match move scoped_ready {
+        Option.Some((sread, spaths, scfg, skey, sexact)) => (sread, spaths, scfg, skey, sexact)
+        Option.None => {
+            // `bypass_cache` is true when plain targeted lint fell back from scoped prep
+            // (`can_scope && is_targeted`) or when single-admit prep hit `HostRefusal`
+            // (`scoped_refused`, including warm bare lint). Because the two-admit retry and replay
+            // below admit the checkout twice without pinning a single `matched_seal`, they cannot
+            // serve or store a verdict under a mismatched key and `LintExecHook` is invoked so a
+            // zero-edit change between them is deterministic. Targeted `--dead` / `--entry`
+            // (`!can_scope`, `fix is Option.None`) and bare drift/unsealed fallbacks
+            // (`!is_targeted && !scoped_refused`, `fix is Option.None`) retain `k2-lint-cache`
+            // and do not invoke `LintExecHook`.
+            let bypass_cache = (can_scope && is_targeted) || scoped_refused
+            let allow_cache = !bypass_cache && fix is Option.None
+            if bypass_cache { LintExecHook.before_fallback_retry() }
+            // Lint is a check verdict first: a bare check when std is mounted from a pack (an accepted
+            // head replays in milliseconds; an edit re-checks only what it reaches), or a workspace-scoped
+            // check when `std/` is local to this checkout so uncalled `std/` definitions are proven before
+            // sealing. A refused check is the lint verdict, rendered as lint's own evaluation renders it.
+            let ccmd: Command = if lib.paths.len() != 0 { Command.Check { names: [] } } else { inv.cmd.clone() }
+            let checked = qv2_run(CliInvocation { cmd: ccmd, ..inv.clone() }, root, mut lib, identity, mut prof)?
+            if checked.code != 0u8 { return checked }
+            let fcfg = match cached_cfg {
+                Option.Some(value) => value,
+                Option.None => match lint_load_config(mut disk, root, targets, fmt) {
+                    Result.Ok(value) => value
+                    Result.Err(error) => return error
+                }
+            }
+            let probe = blood.drive_core.start_span(mut prof, .ReceiptRead)
+            let f_stale = admit_stale_policy(
+                mut disk, inv.db, inv.branch, root, query_std_upstream(lib),
+            )
+            let opened = lint_open_owner(inv, query_std_backing(lib), f_stale)
+            let owner = match opened {
+                Result.Ok(value) => value
+                Result.Err(error) => { let _ = blood.drive_core.finish_span(mut prof, probe); return qv2_host_refused(HostRefusal { text: "the store cannot be opened: $error" }, fmt, 2u8) }
+            }
+            // The verdict of an unchanged question is a file read: keyed on the checkout the seal holds,
+            // the call's own words and directory, the lint config, the compiler and the library.
+            let fkey: Option<LintCacheKey> = if allow_cache { lint_cache_key(disk, inv, root, lib, identity, fcfg, owner) } else { Option<LintCacheKey>.None }
+            let hit: Option<blood.diag.Rendered> = match fkey { Option.Some(k) => lint_cache_read(inv.db, k), Option.None => Option<blood.diag.Rendered>.None }
+            let _ = blood.drive_core.finish_span(mut prof, probe)
+            if hit is Option.Some(answer) {
+                blood.drive_core.RunProfile.add_receipt_stats(mut prof, 1, 0, 0)
+                return answer
+            }
+            // Return freed pre-check heap pages before opening the replay session on a cache miss.
+            if blood.query.release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+            if bypass_cache { LintExecHook.before_fallback_replay() }
+            // The read replays the seal the check just left when it names this checkout. With none (a
+            // cold request, a `--frozen` store whose cache is gone or read-only, or a check that sealed
+            // nothing) lint evaluates the checkout privately, writing nothing, as it did before the replay.
+            let cold = blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD")
+            let sealed = !cold && k2_sealed_checkout_digests(inv.db, owner.owner()) is Option.Some
+            let replayed: Option<Qv2Read> = if sealed {
+                match qv2_b2b_prepare_lint(inv, root, mut lib, identity, move owner, mut prof)? {
+                    Result.Ok(value) => value
+                    Result.Err(error) => return error
+                }
+            } else { Option<Qv2Read>.None }
+            let was_sealed = allow_cache && replayed is Option.Some
+            let fread = match replayed {
+                Option.Some(value) => value
+                Option.None => {
+                    let pcmd: Command = if lib.paths.len() != 0 { Command.Check { names: [] } } else { inv.cmd.clone() }
+                    match qv2_b2b_prepare(inv, root, mut lib, identity, pcmd, [], Option<Qv2Injection>.None, [], mut prof)? {
+                        Result.Ok(value) => value
+                        Result.Err(error) => return error
+                    }
+                }
+            }
+            (fread, Option<Set<str>>.None, fcfg, fkey, was_sealed)
+        }
+    }
+    defer read.cs.close()
+    if !read.cs.is_clean() { return qv2_b2b_verdict(mut read, fmt, "lint") }
+    let pick = blood.drive_core.start_span(mut prof, .Select)
+    let precomputed_wiring = std.mem.replace<Option<Map<blood_core.DefId, blood.lint.Wiring>>>(mut read.wiring, Option.None)
+    let want_wiring = precomputed_wiring is Option.None && scope_paths is Option.None && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
+    let need_graph = scope_paths is Option.None && (dead || want_wiring || entries.len() != 0)
+    let extra_nested: Vec<str> = []
+    if scope_paths is .None && targets.len() != 0 {
+        lint_k2_collect_unlisted_ws_manifests(mut disk, root, targets.view_of(), read.program.nested_manifests, mut extra_nested)
+    }
+    let prog_override: Option<blood.drive_core.PkgProgram> = if extra_nested.len() == 0 {
+        .None
+    } else {
+        let p = read.program.clone()
+        p.nested_manifests.append_move(move extra_nested)
+        .Some(p)
+    }
+    let resolved_targets: Option<LintTargetPaths> = match move scope_paths {
+        .Some(wanted) => .Some(LintTargetPaths { paths: wanted, wire_paths: [] })
+        .None => if targets.len() == 0 {
+            lint_k2_bare_local_targets(read.program, read.observed)
+        } else {
+            let target_res = match prog_override {
+                .Some(p) => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), p, fmt)
+                .None => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), read.program, fmt)
+            }
+            match target_res {
+                LintTargets.Paths(v) => Option.Some(v)
+                LintTargets.Full => Option<LintTargetPaths>.None
+                LintTargets.Missing(err) => return err
+            }
+        }
+    }
+    if resolved_targets is .Some(tp) && tp.paths.len() == 0 {
+        want_wiring = false
+        if !dead && entries.len() == 0 { need_graph = false }
+    }
+    let has_symbol_target = targets.len() != 0 && resolved_targets is Option.None
+    let entry_at = Map.with_capacity<blood_core.DefId, u64>(read.entries.len())
+    for i in 0..read.entries.len() { entry_at.insert(read.entries[i].id, i) }
+    let decl_at = Map.new<blood_core.DefName, u64>()
+    for i in 0..read.decls.len() {
+        if !need_graph && !has_symbol_target && resolved_targets is Option.Some(tp) && !tp.paths.contains(read.decls[i].path) { continue }
+        decl_at.insert(read.decls[i].name.clone(), i)
+    }
+    let (graph, wiring, target_paths, sel_names) = if !need_graph && !has_symbol_target {
+        let tp = match resolved_targets {
+            Option.Some(v) => Option.Some(v.paths)
+            Option.None => Option<Set<str>>.None
+        }
+        let w = match move precomputed_wiring {
+            Option.Some(pw) => pw
+            Option.None => Map.new<blood_core.DefId, blood.lint.Wiring>()
+        }
+        (lint_empty_graph(), w, tp, Option<Set<str>>.None)
+    } else {
+        let nmode = if has_symbol_target { LintNodeMode.WithDerived } else { LintNodeMode.ReachOnly }
+        let nodes = try { lint_k2_nodes(mut read.cs, read.sites, read.entries.view_of(), read.decls.view_of(), decl_at, read.mounted_std, nmode)? } catch {
+            fault => return qv2_b2b_qfault(fault, fmt)
+        }
+        let (wire_paths, any_symbol, tp, sn) = match resolved_targets {
+            Option.Some(v) => (v.wire_paths, false, Option.Some(v.paths), Option<Set<str>>.None)
+            Option.None => if targets.len() == 0 {
+                (Vec.new<str>(), false, Option<Set<str>>.None, Option<Set<str>>.None)
+            } else {
+                let stubs = lint_k2_select_stubs(nodes.view_of(), read.entries.view_of())
+                let sel_res = match prog_override {
+                    .Some(p) => lint_k2_select(stubs.view_of(), targets, root, read.observed, p, fmt)
+                    .None => lint_k2_select(stubs.view_of(), targets, root, read.observed, read.program, fmt)
+                }
+                let sel = match sel_res {
+                    Result.Ok(value) => value
+                    Result.Err(error) => return error
+                }
+                (sel.wire_paths, sel.any_symbol, Option<Set<str>>.None, Option.Some(sel.names))
+            }
+        }
+        if !need_graph {
+            (lint_empty_graph(), Map.new<blood_core.DefId, blood.lint.Wiring>(), tp, sn)
+        } else {
+            let rmode = if dead { LintReachMode.Dead } else { LintReachMode.Wiring }
+            let scope_filter = if any_symbol { [] } else { wire_paths.clone() }
+            let gw = try {
+                lint_k2_graph_and_wiring(mut read.cs, read.sites, read.entries.view_of(), mut nodes, read.program, entries, wire_paths, scope_filter, sn, tp, want_wiring, rmode, .None, read.mounted_std, read.request.durable.view_of())?
+            } catch {
+                fault => return qv2_b2b_qfault(fault, fmt)
+            }
+            match gw {
+                LintWiringResult.Done(g, w) => (g, w, tp, sn)
+                LintWiringResult.MissingEntry(error) => return blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: error }, fmt)
+                LintWiringResult.Widen => return blood.diag.render_store_error(blood.diag.StoreError.NotFound { what: "unexpected widen in full wiring" }, fmt)
+            }
+        }
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut pick, .Other)
+    let names = Map.new<blood_core.DefId, str>()
+    let (report, expr_fixes, contexts, finding_paths) = try {
+        lint_k2_stream_report(mut read.cs, read.sites, read.entries.view_of(), read.decls.view_of(), read.mounted_std, target_paths, sel_names, wiring, cfg, entry_at, decl_at, mut names)?
+    } catch {
+        fault => return qv2_b2b_qfault(fault, fmt)
+    }
+    let _ = blood.drive_core.finish_span(mut prof, pick)
+    match fix {
+        Option.Some(apply) => {
+            // Nothing machine-applicable: the report alone, exactly as V1 answers.
+            if expr_fixes.len() == 0 { return blood.diag.render_lint_with_contexts(report, contexts, fmt) }
+            let outcome = match lint_fix_run_passes(
+                inv, root, mut lib, identity, mut prof, mut disk, mut read,
+                report, expr_fixes, finding_paths, entry_at, mut names,
+                target_paths, sel_names, cfg, fmt,
+            )? {
+                Result.Err(error) => return error
+                Result.Ok(value) => value
+            }
+            if outcome.plan.edits.len() == 0 { return lint_render_fix(report, contexts, outcome, .None, fmt) }
+            // `--frozen` answers the snapshot: a fix it would apply is planned, never written.
+            let eff: Apply = if inv.frozen { Apply.DryRun } else { apply }
+            if eff is Apply.DryRun { return lint_render_fix(report, contexts, outcome, .None, fmt) }
+            match commit_file_edits_hooked(mut disk, root, outcome.plan.changes.view_of(), ".blood-lint") {
+                .Applied { committed } => lint_render_fix(report, contexts, outcome, .Some(committed), fmt)
+                .Aborted { abort, unrestored } => lint_fix_render_abort(abort, unrestored, fmt)
+            }
+        }
+        Option.None => {
+            let answer = lint_render_report(report, contexts, graph, dead, fmt)
+            // Only a verdict over exactly the sealed checkout is kept: an admit that imported
+            // anything read bytes the key does not name.
+            if !inv.read_only_store && from_seal && read.records == 0 && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
+            answer
+        }
+    }
+}
+
+/// The report, with `--dead`'s unreached definitions beside it when asked.
+priv fn lint_render_report(report: blood.lint.LintReport, contexts: Map<str, blood.diag.DiagSpanContext>, move graph: LintGraph, dead: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let out = blood.diag.render_lint_with_contexts(report, contexts, fmt)
+    if !dead { return out }
+    let count = graph.dead.len()
+    let dead_rep = lint_dead_report(move graph)
+    let drep = render_dead(dead_rep, fmt)
+    let code: u8 = if count > 0 { 1 } else { out.code }
+    let out_doc = move out.doc
+    let out_compact = move out.compact_text
+    let out_text = move out.text
+    if fmt is blood.diag.RenderFormat.Json {
+        // One JSON answer, never two objects side by side: the dead report rides under `dead`.
+        let lint_v = std.json.decode<std.json.Value>(out_text.trim()) ?? .Null
+        let dead_v = std.json.decode<std.json.Value>(drep.text.trim()) ?? .Null
+        if lint_v is std.json.Value.Object { keys, values } {
+            let obj = std.json.ObjectBuilder { keys, values }
+            obj.push("dead", dead_v)
+            out_text = "${std.json.encode(obj.finish())}\n"
+        }
+        return blood.diag.Rendered { text: out_text, code }
+    }
+    let suffix = move drep.text
+    if count > 0 { suffix.push("dead: $count definitions with no live caller\n") }
+    let (text, compact_text) = lint_append_rendered_suffix(move out_text, move out_compact, suffix)
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 {
+        let base_doc = match move out_doc {
+            .Some(d) => d
+            .None => blood.diag.build_lint_doc(report, contexts)
+        }
+        .Some(build_lint_dead_doc(base_doc, dead_rep))
+    } else { .None }
+    blood.diag.Rendered { text, code, doc, compact_text }
+}

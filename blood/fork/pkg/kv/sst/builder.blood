@@ -1,0 +1,605 @@
+/// `B2SST01` immutable sorted table writer.
+/// Layout: `[Data Blocks][64B pad][Split-Block Bloom][256-fanout + 24B Index + Fences][104B Footer]`.
+namespace kv;
+
+/// Bytes a streaming builder keeps in `out` before handing them to its file: peak output memory is
+/// this plus at most one data block, however large the table grows.
+priv const SST_STREAM_BOUND: u64 = 4_194_304u64
+
+/// Where a finished table lives: built in memory, or already sealed in a `.tmp` file.
+priv enum SstOutput {
+    Bytes { bytes: Vec<u8> }
+    File { file: SstWrittenFile }
+}
+
+/// A sealed, fsynced, closed `<path>.tmp` table that [[persist_built_sst]] installs by rename.
+priv struct SstWrittenFile {
+    priv tmp_path: str,
+    priv target_path: str,
+    priv meta_bytes: std.bytes.Bytes,
+}
+
+pub struct BuiltSst {
+    priv output: SstOutput,
+    pub meta: TableMeta,
+    pub entries: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
+    pub seal: [u8; 32],
+}
+
+/// The table's bytes when it was built in memory; a streamed table's bytes are already on disk,
+/// so this answers `.None` and leaves its already-written `.tmp` file untouched.
+pub fn BuiltSst.into_memory_bytes(move b: BuiltSst) -> Option<Vec<u8>> {
+    let BuiltSst { output, .. } = b
+    match output {
+        SstOutput.Bytes { bytes } => Option.Some { value: bytes }
+        SstOutput.File { .. } => Option.None
+    }
+}
+
+/// One open `<path>.tmp` table: the owned descriptor, its final paths, and the incremental seal
+/// over every byte written, so the seal equals
+/// `blake3_domain_seal(SST_SEAL_DOMAIN, whole_file_before_seal)`.
+priv struct SstFile {
+    priv tmp_path: str,
+    priv target_path: str,
+    priv fd: Option<std.os.Fd>,
+    priv hasher: std.hash.Blake3,
+}
+
+priv fn SstFile.open(dir: str, id: u32) -> SstFile needs { std.sys.Fs } fails { Error } {
+    let target: str = sst_file_path(dir, id)
+    let tmp: str = "${target}.tmp"
+    fs_refuse_symlink(target)?
+    let fd: std.os.Fd = fs_create_tmp(tmp)?
+    SstFile {
+        tmp_path: tmp,
+        target_path: target,
+        fd: Option.Some(fd),
+        hasher: std.hash.Blake3.derive_key(SST_SEAL_DOMAIN),
+    }
+}
+
+priv fn sst_file_write(f: SstFile, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    if data.len == 0u64 { return }
+    let wrote: Result<(), std.sys.IoError> = match f.fd {
+        Option.Some(fd) => try {
+            std.sys.Fs.write_all(fd, data)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        Option.None => fail Error.Io
+    }
+    if wrote is .Err(_) { fail Error.Io }
+}
+
+/// Writes `data` after the bytes already streamed and feeds it to the whole-file seal.
+priv fn SstFile.append(mut f: SstFile, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    sst_file_write(f, data)?
+    f.hasher.update(data)
+}
+
+/// The seal over every byte written so far, i.e. the file before its seal.
+priv fn SstFile.seal(mut f: SstFile) -> [u8; 32] { f.hasher.finish() }
+
+/// Writes bytes the seal does not cover (the seal itself) without touching the hasher.
+priv fn SstFile.append_unsealed(f: SstFile, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    sst_file_write(f, data)?
+}
+
+/// Fsyncs the streamed bytes (`SyncMode.Stable`).
+priv fn SstFile.sync(f: SstFile) needs { std.sys.Fs } fails { Error } {
+    match f.fd {
+        Option.Some(fd) => try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? } catch { _ => fail Error.Io }
+        Option.None => fail Error.Io
+    }
+}
+
+/// The paths and retained metadata tail this `.tmp` will be installed from once closed.
+priv fn SstFile.written_file(f: SstFile, move meta_bytes: std.bytes.Bytes) -> SstWrittenFile {
+    SstWrittenFile { tmp_path: f.tmp_path.clone(), target_path: f.target_path.clone(), meta_bytes }
+}
+
+/// Copies `[meta.filter_off .. footer_off)` from a streamed builder tail ending in the unsealed
+/// `SST_FOOTER_SEAL_AT`-byte footer prefix when non-empty and within `SST_STREAM_BOUND`.
+priv fn copy_meta_tail(src: [u8], meta: TableMeta) -> std.bytes.Bytes {
+    if meta.block_count == 0 || meta.file_len < SST_FOOTER_LEN { return std.bytes.Bytes.new() }
+    let footer_off: u64 = footer_off_of(meta.file_len)
+    if meta.filter_off > footer_off { return std.bytes.Bytes.new() }
+    let meta_len: u64 = footer_off - meta.filter_off
+    if meta_len == 0 || meta_len > SST_STREAM_BOUND { return std.bytes.Bytes.new() }
+    if SST_FOOTER_SEAL_AT > src.len() || meta_len > src.len() - SST_FOOTER_SEAL_AT { return std.bytes.Bytes.new() }
+    let end: u64 = src.len() - SST_FOOTER_SEAL_AT
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(meta_len)
+    out.push_bytes(src[end - meta_len..end])
+    out
+}
+
+/// Spends the descriptor and removes the unfinished `.tmp` (error paths).
+priv fn SstFile.abort(move f: SstFile) needs { std.sys.Fs } {
+    match f {
+        SstFile { fd, tmp_path, .. } => {
+            kv_fd_close_quiet(move fd)
+            fs_remove_quiet(tmp_path)
+        }
+    }
+}
+
+pub struct SstBuilder {
+    priv opts: SstOptions,
+    priv out: std.bytes.Bytes,
+    priv block: BlockBuilder,
+    priv bloom: BloomBuilder,
+    priv rows: Vec<BlockIndexRow>,
+    priv fences: std.bytes.Bytes,
+    priv fanout: [u32; 256],
+    priv block_first_key: std.bytes.Bytes,
+    priv first_key: std.bytes.Bytes,
+    priv prev_key: std.bytes.Bytes,
+    priv prev_trailer: u64,
+    priv entries: u64,
+    priv min_seq: u64,
+    priv max_seq: u64,
+    priv has_split_key: bool,
+    priv has_dup: bool,
+    /// Absolute file offset of `out[0]`: bytes already handed to a file sink (zero in memory).
+    priv written: u64,
+    /// Streaming bound; zero means every byte stays in `out` until [[SstBuilder.finish_built]].
+    priv bound: u64,
+}
+
+pub fn SstBuilder.with_capacity(options: SstOptions, est_bytes: u64, est_keys: u64) -> SstBuilder fails { Error } {
+    builder_new(options, est_bytes, est_keys, 0u64)?
+}
+
+pub fn SstBuilder.new(options: SstOptions) -> SstBuilder fails { Error } {
+    builder_new(options, 0u64, 0u64, 0u64)?
+}
+
+/// A builder whose `out` is drained through [[SstStream]] once it passes `bound`.
+priv fn sst_builder_streaming(opts: SstOptions, est_bytes: u64, est_keys: u64, bound: u64) -> SstBuilder fails { Error } {
+    if bound == 0u64 { fail Error.InvalidOption }
+    builder_new(opts, est_bytes, est_keys, bound)?
+}
+
+priv fn builder_new(opts: SstOptions, est_bytes: u64, est_keys: u64, bound: u64) -> SstBuilder fails { Error } {
+    if opts.block_size < 128u64 || opts.block_size > MAX_DECOMPRESS_BYTES
+        || opts.bits_per_key > MAX_BITS_PER_KEY {
+        fail Error.InvalidOption
+    }
+    // One data block can be up to `block_size * 4` (a split-key run) plus framing; never reserve
+    // the whole table.
+    let block_slack: u64 = opts.block_size * 4u64 + 512u64
+    let out_cap: u64 = if bound > 0u64 {
+        bound + block_slack
+    } else if est_bytes > block_slack {
+        est_bytes
+    } else {
+        block_slack
+    }
+    let est_blocks: u64 = est_bytes / opts.block_size + 16u64
+    let row_cap: u64 = if est_blocks > 64u64 { est_blocks } else { 64u64 }
+    let bloom_cap: u64 = if est_keys > 1_048_576u64 { 1_048_576u64 } else { est_keys }
+    SstBuilder {
+        opts,
+        out: std.bytes.Bytes.with_capacity(out_cap),
+        block: block_builder_new(opts.block_size),
+        bloom: bloom_builder_with_capacity(opts.bits_per_key, bloom_cap),
+        rows: Vec.with_capacity<BlockIndexRow>(row_cap),
+        fences: std.bytes.Bytes.with_capacity(row_cap * 20u64),
+        fanout: [0u32; 256],
+        block_first_key: std.bytes.Bytes.with_capacity(64u64),
+        first_key: std.bytes.Bytes.with_capacity(64u64),
+        prev_key: std.bytes.Bytes.with_capacity(64u64),
+        prev_trailer: 0u64,
+        entries: 0u64,
+        min_seq: 0u64,
+        max_seq: 0u64,
+        has_split_key: false,
+        has_dup: false,
+        written: 0u64,
+        bound,
+    }
+}
+
+priv fn builder_flush_block(mut b: SstBuilder) {
+    if block_builder_is_empty(b.block) { return }
+    let block_off: u64 = b.written + b.out.len()
+    let fin: BlockFinish = block_builder_finish_into(mut b.block, b.opts.compression, b.opts.checksum, mut b.out)
+    let fence_off: u32 = b.fences.len().to_u32()
+    let (prefix_be, bucket) = {
+        let fk: [u8] = b.block_first_key.view_of()
+        b.fences.push_u32_le(fk.len.to_u32())
+        b.fences.push_bytes(fk)
+        (key_prefix_be(fk), first_byte(fk))
+    }
+    b.rows.push(BlockIndexRow { first_prefix_be: prefix_be, block_off, block_len: fin.frame_len, fence_off })
+    b.fanout[bucket] = b.fanout[bucket] + 1u32
+}
+
+/// Appends one sorted internal entry `(user_key, seq, kind, val)`.
+/// Requires `user_key` non-decreasing and strictly decreasing `seq` for equal `user_key`s.
+/// Every `u32` the table records (a block frame's length, a fence offset, the block count) is
+/// checked here, before the entry goes in: a table that cannot hold it fails `Exhausted` instead
+/// of sealing a wrapped length under a valid seal.
+pub fn SstBuilder.add(mut b: SstBuilder, user_key: [u8], seq: u64, kind: ValueKind, val: [u8]) fails { Error } {
+    if user_key.len > MAX_KEY_LEN { fail Error.KeyTooLarge }
+    if val.len > MAX_VAL_LEN { fail Error.InvalidOption }
+    if seq > MAX_SEQ { fail Error.InvalidOption }
+    if kind is ValueKind.BlobRef && val.len != BLOB_PTR_LEN { fail Error.InvalidOption }
+    let trailer: u64 = pack_trailer(seq, kind)
+    let same_user_key: bool = false
+    let shared: u64 = 0u64
+    if b.entries == 0u64 {
+        assign_bytes(mut b.first_key, user_key)
+    } else {
+        let (common, ord) = {
+            let pk: [u8] = b.prev_key.view_of()
+            let c: u64 = std.bytes.common_prefix_len(pk, user_key)
+            let o: std.Ordering = if c == pk.len && c == user_key.len { std.Ordering.Equal }
+                else if c == pk.len { std.Ordering.Less }
+                else if c == user_key.len { std.Ordering.Greater }
+                else if pk[c] < user_key[c] { std.Ordering.Less }
+                else { std.Ordering.Greater }
+            (c, o)
+        }
+        shared = common
+        match ord {
+            std.Ordering.Greater => fail Error.KeyOutOfOrder
+            std.Ordering.Equal => {
+                if (trailer >> 8u64) <= (b.prev_trailer >> 8u64) { fail Error.KeyOutOfOrder }
+                same_user_key = true
+            }
+            std.Ordering.Less => ()
+        }
+    }
+    if !block_builder_is_empty(b.block) {
+        let est: u64 = block_builder_estimated_size(b.block)
+        let split_limit: u64 = b.opts.block_size * 4u64
+        if (!same_user_key && est >= b.opts.block_size) || (same_user_key && est >= split_limit) {
+            if same_user_key { b.has_split_key = true }
+            builder_flush_block(mut b)
+        }
+    }
+    let cost: u64 = block_builder_entry_cost(user_key.len, val.len)
+    if !block_builder_is_empty(b.block) && !block_builder_fits_frame(b.block, cost) {
+        if same_user_key { b.has_split_key = true }
+        builder_flush_block(mut b)
+    }
+    if !block_builder_fits_frame(b.block, cost) { fail Error.Exhausted }
+    // A new block's fence offset is the fence bytes so far, and it adds one index row.
+    if block_builder_is_empty(b.block) && (b.fences.len() > 0xffff_ffffu64 || b.rows.len() >= 0xffff_ffffu64) { fail Error.Exhausted }
+    if block_builder_is_empty(b.block) { assign_bytes(mut b.block_first_key, user_key) }
+    if !same_user_key { bloom_builder_add(mut b.bloom, user_key) }
+    block_builder_add_lcp(mut b.block, user_key, shared, trailer, val)?
+    if same_user_key { b.has_dup = true }
+    assign_bytes(mut b.prev_key, user_key)
+    b.prev_trailer = trailer
+    if b.entries == 0u64 || seq < b.min_seq { b.min_seq = seq }
+    if b.entries == 0u64 || seq > b.max_seq { b.max_seq = seq }
+    b.entries = b.entries + 1u64
+}
+
+pub fn SstBuilder.entries(b: SstBuilder) -> u64 { b.entries }
+
+pub fn SstBuilder.has_duplicates(b: SstBuilder) -> bool { b.has_dup }
+
+/// Absolute bytes the table will occupy when finished, including what already left memory.
+pub fn SstBuilder.estimated_file_bytes(b: SstBuilder) -> u64 {
+    b.written + b.out.len() + block_builder_estimated_size(b.block) + b.rows.len() * BLOCK_INDEX_ROW_LEN + b.fences.len() + FANOUT_BYTES + SST_FOOTER_LEN
+}
+
+/// Whether streaming mode should hand `out` to its file now.
+@inline
+pub fn SstBuilder.ready(b: SstBuilder) -> bool { b.bound > 0u64 && b.out.len() >= b.bound }
+
+/// Bytes already handed to a file sink (zero in memory mode).
+@inline
+pub fn SstBuilder.flushed_bytes(b: SstBuilder) -> u64 { b.written }
+
+@inline
+pub fn SstBuilder.out_view(b: SstBuilder) -> [u8] { b.out.view_of() }
+
+/// Drops the `n` bytes just written to the sink and advances the absolute file offset.
+priv fn sst_builder_note_written(mut b: SstBuilder, n: u64) {
+    b.written = b.written + n
+    if n == b.out.len() { b.out.clear() } else { b.out.consume(n) }
+}
+
+/// A finished table's unsealed tail plus everything its `TableMeta` needs.
+priv struct SstTableInfo {
+    priv tail: std.bytes.Bytes,
+    priv meta: TableMeta,
+    priv entries: u64,
+    priv min_seq: u64,
+    priv max_seq: u64,
+    priv min_key: Vec<u8>,
+    priv max_key: Vec<u8>,
+}
+
+/// Pads `out` so the absolute file offset is 64-byte aligned (the filter must start aligned).
+priv fn builder_pad_to_64(mut b: SstBuilder) {
+    let target: u64 = align64(b.written + b.out.len()) - b.written
+    while b.out.len() < target { b.out.push_byte(0u8) }
+}
+
+/// Appends the pad, filter, index, fences and footer to `out` and answers the table's unsealed
+/// description; the 32-byte seal is the only byte a caller adds after this.
+priv fn builder_build_tail(move b: SstBuilder) -> SstTableInfo {
+    builder_flush_block(mut b)
+    builder_pad_to_64(mut b)
+    let tail_at: u64 = b.out.len()
+    let filter_off: u64 = b.written + tail_at
+    let filter_blocks: u32 = bloom_builder_finish_into(b.bloom, mut b.out)
+    let index_off: u64 = b.written + b.out.len()
+    let block_count: u32 = b.rows.len().to_u32()
+    let tail_need: u64 = if block_count > 0u32 {
+        FANOUT_BYTES + b.rows.len() * BLOCK_INDEX_ROW_LEN + b.fences.len() + SST_FOOTER_LEN
+    } else {
+        SST_FOOTER_LEN
+    }
+    ensure_cap(mut b.out, b.out.len() + tail_need)
+    if block_count > 0u32 {
+        let running: u32 = 0u32
+        for i in 0u64..FANOUT_LEN {
+            running = running + b.fanout[i]
+            b.out.push_u32_le(running)
+        }
+        for i in 0u64..b.rows.len() {
+            let row: BlockIndexRow = b.rows[i]
+            b.out.push_u64_le(row.first_prefix_be)
+            b.out.push_u64_le(row.block_off)
+            b.out.push_u32_le(row.block_len)
+            b.out.push_u32_le(row.fence_off)
+        }
+        if b.fences.len() > 0u64 {
+            b.out.push_bytes(b.fences.view_of())
+        }
+    }
+    let flags: u32 = 0u32
+    if b.opts.checksum is ChecksumKind.Blake3 { flags = flags | FLAG_CHECKSUM_BLAKE3 }
+    if b.opts.compression is CompressionKind.Zstd { flags = flags | FLAG_COMP_ZSTD }
+    if b.has_split_key { flags = flags | FLAG_SPLIT_KEY }
+    let f_start: u64 = b.out.len()
+    let meta_crc: u64 = xxh64(b.out.view_range(tail_at, f_start))
+    let footer: SstFooter = SstFooter {
+        magic: SST_MAGIC, version: SST_VERSION, flags, filter_off,
+        entries: b.entries, min_seq: b.min_seq, max_seq: b.max_seq,
+        filter_blocks, block_count, meta_crc,
+    }
+    sst_footer_encode_body_into(footer, mut b.out)
+    let f_crc: u64 = xxh64(b.out.view_range(f_start, b.out.len()))
+    b.out.push_u64_le(f_crc)
+    let file_len: u64 = b.written + b.out.len()
+    let meta: TableMeta = TableMeta {
+        entries: b.entries, min_seq: b.min_seq, max_seq: b.max_seq,
+        block_count, filter_blocks, filter_off, index_off, file_len,
+        checksum: b.opts.checksum, compression: b.opts.compression,
+        has_split_key: b.has_split_key, meta_crc, seal: [0u8; 32],
+    }
+    let min_key: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move b.first_key) }
+    let max_key: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move b.prev_key) }
+    SstTableInfo {
+        tail: move b.out, meta, entries: b.entries,
+        min_seq: b.min_seq, max_seq: b.max_seq, min_key, max_key,
+    }
+}
+
+/// Appends the table's seal to its unsealed tail.
+priv fn SstTableInfo.append_seal(mut t: SstTableInfo) {
+    t.tail.push_bytes(t.meta.seal)
+}
+
+/// Consumes a finished table whose tail is the whole file, answering its in-memory form.
+priv fn SstTableInfo.into_built_memory(move t: SstTableInfo) -> BuiltSst {
+    let seal: [u8; 32] = t.meta.seal
+    let meta: TableMeta = t.meta
+    let entries: u64 = t.entries
+    let min_seq: u64 = t.min_seq
+    let max_seq: u64 = t.max_seq
+    let min_key: Vec<u8> = t.min_key
+    let max_key: Vec<u8> = t.max_key
+    let bytes: Vec<u8> = Vec<u8> { items: std.bytes.Bytes.into_buf(move t.tail) }
+    BuiltSst { output: SstOutput.Bytes { bytes }, meta, entries, min_seq, max_seq, min_key, max_key, seal }
+}
+
+/// Records the seal and the final file length (the seal is the table's last 32 bytes).
+priv fn sst_info_seal(mut t: SstTableInfo, seal: [u8; 32]) {
+    t.meta.seal = seal
+    t.meta.file_len = t.meta.file_len + SST_SEAL_LEN
+}
+
+priv fn built_from_parts(move t: SstTableInfo, move output: SstOutput) -> BuiltSst {
+    let seal: [u8; 32] = t.meta.seal
+    BuiltSst {
+        output, meta: t.meta, entries: t.entries,
+        min_seq: t.min_seq, max_seq: t.max_seq,
+        min_key: t.min_key, max_key: t.max_key, seal,
+    }
+}
+
+/// Seals an all-in-memory builder's tail and answers its finished table info.
+priv fn builder_finish_info(move b: SstBuilder) -> SstTableInfo {
+    assert b.written == 0u64
+    let t: SstTableInfo = builder_build_tail(move b)
+    let seal: [u8; 32] = blake3_seal_slice(t.tail.view_of())
+    sst_info_seal(mut t, seal)
+    SstTableInfo.append_seal(mut t)
+    t
+}
+
+/// Finalizes the `B2SST01` table with its key bounds, `TableMeta`, and 32-byte domain `BLAKE3` seal.
+pub fn SstBuilder.finish_built(move b: SstBuilder) -> BuiltSst {
+    SstTableInfo.into_built_memory(builder_finish_info(move b))
+}
+
+/// Finalizes the `B2SST01` table into an owned `Vec<u8>` sealed with a 32-byte domain `BLAKE3` seal.
+pub fn SstBuilder.finish_vec(move b: SstBuilder) -> Vec<u8> {
+    let t: SstTableInfo = builder_finish_info(move b)
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move t.tail) }
+}
+
+/// A bounded `B2SST01` writer: [[SstStream.add]] hands `out` to the open `.tmp` once it passes the
+/// bound, so a table of any size costs the bound plus one data block instead of all its bytes.
+priv struct SstStream {
+    priv b: SstBuilder,
+    priv file: SstFile,
+}
+
+priv fn SstStream.open(
+    dir: str, id: u32, opts: SstOptions, est_bytes: u64, est_keys: u64, bound: u64,
+) -> SstStream needs { std.sys.Fs } fails { Error } {
+    let b: SstBuilder = sst_builder_streaming(opts, est_bytes, est_keys, bound)?
+    let file: SstFile = SstFile.open(dir, id)?
+    SstStream { b, file }
+}
+
+/// Appends one sorted internal entry, streaming the ready bytes once they pass the bound.
+priv fn SstStream.add(
+    mut s: SstStream, user_key: [u8], seq: u64, kind: ValueKind, val: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    s.b.add(user_key, seq, kind, val)?
+    if s.b.ready() {
+        let bytes: [u8] = s.b.out_view()
+        s.file.append(bytes)?
+        sst_builder_note_written(mut s.b, bytes.len)
+    }
+}
+
+@inline
+priv fn SstStream.entries(s: SstStream) -> u64 { s.b.entries() }
+
+@inline
+priv fn SstStream.has_duplicates(s: SstStream) -> bool { s.b.has_duplicates() }
+
+@inline
+priv fn SstStream.flushed_bytes(s: SstStream) -> u64 { s.b.flushed_bytes() }
+
+@inline
+priv fn SstStream.estimated_file_bytes(s: SstStream) -> u64 { s.b.estimated_file_bytes() }
+
+/// Seals, fsyncs and closes the streamed table, answering where `persist_built_sst` installs it.
+/// Any failure removes the `.tmp` and spends the descriptor.
+priv fn SstStream.finish(move s: SstStream) -> BuiltSst needs { std.sys.Fs } fails { Error } {
+    let SstStream { b, file } = s
+    let t: SstTableInfo = builder_build_tail(move b)
+    let sealed: Result<BuiltSst, Error> = try {
+        Result.Ok { value: SstFile.seal_tail(mut file, move t)? }
+    } catch { e => Result.Err { error: e } }
+    let closed: Result<(), Error> = kv_fd_close(move file.fd)
+    match sealed {
+        Result.Ok { value: built } => match closed {
+            Result.Ok { .. } => built
+            Result.Err { error } => { fs_remove_quiet(file.tmp_path); fail error }
+        }
+        Result.Err { error } => { fs_remove_quiet(file.tmp_path); fail error }
+    }
+}
+
+/// Spends the open stream without installing it (error paths and empty outputs).
+priv fn SstStream.abort(move s: SstStream) needs { std.sys.Fs } {
+    let SstStream { b, file } = s
+    let _ = b
+    SstFile.abort(move file)
+}
+
+/// Writes the unsealed tail, seals and fsyncs `f`, leaving the descriptor open for its owner to
+/// spend once the seal is durable.
+priv fn SstFile.seal_tail(mut f: SstFile, move t: SstTableInfo) -> BuiltSst needs { std.sys.Fs } fails { Error } {
+    f.append(t.tail.view_of())?
+    let seal: [u8; 32] = f.seal()
+    sst_info_seal(mut t, seal)
+    f.append_unsealed(seal)?
+    f.sync()?
+    let meta_bytes: std.bytes.Bytes = copy_meta_tail(t.tail.view_of(), t.meta)
+    built_from_parts(move t, .File { file: SstFile.written_file(f, move meta_bytes) })
+}
+
+/// The one SST file a flush, compaction or blob GC streams into: `slot` holds zero or one open
+/// [[SstStream]], and its `mut` methods reach the stream through an index, so a rollover or a
+/// failure closes the descriptor without ever laundering it.
+pub struct SstSink {
+    priv slot: Vec<SstStream>,
+}
+
+pub fn SstSink.new() -> SstSink {
+    SstSink { slot: Vec.new_linear<SstStream>() }
+}
+
+/// Opens `dir/id`'s `.tmp` and starts a bounded stream into it.
+pub fn SstSink.open(
+    mut s: SstSink, dir: str, id: u32, options: SstOptions, est_bytes: u64, est_keys: u64, bound: u64,
+) needs { std.sys.Fs } fails { Error } {
+    if s.slot.len_linear() != 0u64 { fail Error.InvalidOption }
+    s.slot.push_linear(SstStream.open(dir, id, options, est_bytes, est_keys, bound)?)
+}
+
+/// Streams one sorted internal entry into the open table.
+pub fn SstSink.add(
+    mut s: SstSink, user_key: [u8], seq: u64, kind: ValueKind, val: [u8],
+) needs { std.sys.Fs } fails { Error } {
+    if s.slot.len_linear() != 1u64 { fail Error.InvalidOption }
+    s.slot[0u64].add(user_key, seq, kind, val)?
+}
+
+pub fn SstSink.flushed_bytes(s: SstSink) -> u64 {
+    if s.slot.len_linear() == 0u64 { return 0u64 }
+    s.slot[0u64].flushed_bytes()
+}
+
+pub fn SstSink.entries(s: SstSink) -> u64 {
+    if s.slot.len_linear() == 0u64 { return 0u64 }
+    s.slot[0u64].entries()
+}
+
+pub fn SstSink.has_duplicates(s: SstSink) -> bool {
+    if s.slot.len_linear() == 0u64 { return false }
+    s.slot[0u64].has_duplicates()
+}
+
+pub fn SstSink.estimated_file_bytes(s: SstSink) -> u64 {
+    if s.slot.len_linear() == 0u64 { return 0u64 }
+    s.slot[0u64].estimated_file_bytes()
+}
+
+priv fn sst_sink_take(mut s: SstSink) -> SstStream fails { Error } {
+    let taken: Result<SstStream, NotFound> = try s.slot.pop_linear<SstStream>()
+    match taken {
+        Result.Ok { value: st } => st
+        Result.Err { .. } => fail Error.Io
+    }
+}
+
+/// Seals the open stream and returns the resulting file-backed [[BuiltSst]] without installing it.
+priv fn sst_sink_finish_built(mut s: SstSink) -> BuiltSst needs { std.sys.Fs } fails { Error } {
+    let st: SstStream = sst_sink_take(mut s)?
+    SstStream.finish(move st)?
+}
+
+/// Seals the open stream and installs it as `dir/id` at `level`.
+pub fn SstSink.install(mut s: SstSink, dir: str, id: u32, level: u8) -> (SstFileMeta, OpenTable) needs { std.sys.Fs } fails { Error } {
+    let built: BuiltSst = sst_sink_finish_built(mut s)?
+    persist_built_sst(dir, id, level, move built)?
+}
+
+/// Seals and installs the open stream only when it kept an entry; an output that filtered every
+/// key away is dropped and answers `None`.
+pub fn SstSink.install_if_entries(
+    mut s: SstSink, dir: str, id: u32, level: u8,
+) -> Option<(SstFileMeta, OpenTable)> needs { std.sys.Fs } fails { Error } {
+    let st: SstStream = sst_sink_take(mut s)?
+    if st.entries() == 0u64 {
+        st.abort()
+        return Option.None
+    }
+    let built: BuiltSst = SstStream.finish(move st)?
+    Option.Some { value: persist_built_sst(dir, id, level, move built)? }
+}
+
+/// Spends the sink, aborting a stream that is still open (an error path or an unfinished run).
+pub fn SstSink.close(move s: SstSink) needs { std.sys.Fs } {
+    let SstSink { slot } = s
+    for st in move slot { st.abort() }
+}

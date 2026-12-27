@@ -1,0 +1,984 @@
+/// High-performance uncompressed word-packed dense bitmap (`Dense`) backed by canonical
+/// little-endian `u64` words with zero trailing zero words.
+namespace bitmap
+
+/// Maximum number of `u64` words a `Dense` bitmap may hold (`16_777_216` words = `128 MiB`).
+pub const Dense.MAX_WORDS: u64 = 16_777_216u64
+
+/// Exclusive upper bound on valid bit indices (`1_073_741_824` bits, `0..Dense.MAX_BITS`).
+pub const Dense.MAX_BITS: u64 = 1_073_741_824u64
+
+/// Static zero chunk for fast bulk zero-extension of dense word buffers.
+priv const DENSE_ZERO64: [u64; 64] = [0u64; 64]
+
+/// Dynamically growing dense bitmap of `u64` indices packed 64 bits per `u64` word.
+///
+/// Canonical invariant: `words` never retains trailing zero words (`words.len() == 0` or
+/// `words[words.len() - 1] != 0`).
+pub struct Dense {
+    priv words: Vec<u64>,
+}
+
+/// Pull iterator over the set bit indices of a `Dense` bitmap in ascending order.
+pub struct Dense.Iter {
+    priv words: Vec<u64>,
+    priv wi: u64,
+    priv cur_word: u64,
+}
+
+@inline
+priv fn dense_words_for(bits: u64) -> u64 {
+    if bits == 0u64 || bits > Dense.MAX_BITS {
+        0u64
+    } else {
+        ((bits - 1u64) >> 6u64) + 1u64
+    }
+}
+
+@inline
+priv fn dense_trim(mut words: Vec<u64>) {
+    let n: u64 = words.len()
+    while n > 0u64 && words[n - 1u64] == 0u64 {
+        n -= 1u64
+    }
+    if n < words.len() {
+        words.truncate(n)
+    }
+}
+
+@inline
+priv fn dense_grow_to_words(mut words: Vec<u64>, target_len: u64) {
+    let len: u64 = words.len()
+    if target_len <= len {
+        return
+    }
+    let gap: u64 = target_len - len
+    words.reserve(gap)
+    let pos: u64 = len
+    while target_len - pos >= 64u64 {
+        words.items.copy_from_slice(pos, DENSE_ZERO64, 0u64, 64u64)
+        pos += 64u64
+    }
+    if pos < target_len {
+        words.items.copy_from_slice(pos, DENSE_ZERO64, 0u64, target_len - pos)
+    }
+}
+
+/// Popcounts a slice of `u64` words cleanly so LLVM auto-vectorizes without strided shuffles.
+@overflow(wrap)
+priv fn words_popcount(v: [u64], n: u64) -> u64 {
+    assert v.len >= n
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        total += v[i].popcount()
+    }
+    total
+}
+
+/// Finds the 0-based bit position of the `k`-th set bit inside a single `u64` word
+/// (requires `k < word.popcount()`).
+@inline
+@overflow(wrap)
+priv fn select_in_word(word: u64, k: u64) -> u64 {
+    let w: u64 = word
+    let rem: u64 = k
+    while rem > 0u64 {
+        w = w.clear_lowest()
+        rem -= 1u64
+    }
+    w.trailing_zeros()
+}
+
+/// Creates an empty dense bitmap without allocating.
+@inline
+pub fn Dense.new() -> Dense {
+    Dense { words: Vec.new<u64>() }
+}
+
+/// Creates an empty dense bitmap with capacity pre-reserved for `bits` bits.
+@inline
+pub fn Dense.with_capacity(bits: u64) -> Dense {
+    let n: u64 = dense_words_for(bits)
+    if n == 0u64 {
+        Dense.new()
+    } else {
+        Dense { words: Vec.with_capacity<u64>(n) }
+    }
+}
+
+/// Creates a dense bitmap from raw little-endian `u64` words (trailing zero words are trimmed).
+pub fn Dense.from_words(src: [u64]) -> Dense fails { Error } {
+    let n: u64 = src.len
+    while n > 0u64 && src[n - 1u64] == 0u64 {
+        n -= 1u64
+    }
+    if n > Dense.MAX_WORDS {
+        fail Error.TooManyContainers { count: n }
+    }
+    if n == 0u64 {
+        return Dense.new()
+    }
+    Dense { words: src[0..n].to_vec() }
+}
+
+/// Creates a dense bitmap with every bit in half-open `[start, end)` set.
+pub fn Dense.from_range(start: u64, end: u64) -> Dense fails { Error } {
+    if start > end || end > Dense.MAX_BITS {
+        fail Error.InvalidRange { start, end }
+    }
+    let d: Dense = Dense.new()
+    d.insert_range(start, end)
+    d
+}
+
+/// Creates a dense bitmap containing all indices in `bits` (ignoring indices `>= Dense.MAX_BITS`).
+pub fn Dense.from_slice(bits: [u64]) -> Dense {
+    let max_bit: u64 = 0u64
+    let any: bool = false
+    for i in 0u64..bits.len {
+        let b: u64 = bits[i]
+        if b < Dense.MAX_BITS {
+            if !any || b > max_bit {
+                max_bit = b
+                any = true
+            }
+        }
+    }
+    if !any {
+        return Dense.new()
+    }
+    let d: Dense = Dense.with_capacity(max_bit + 1u64)
+    for i in 0u64..bits.len {
+        let _ = d.insert(bits[i])
+    }
+    d
+}
+
+/// Borrows the canonical trimmed backing `u64` words of `d`.
+@inline
+pub fn Dense.words(d: Dense) -> [u64] {
+    d.words.view_of()
+}
+
+/// Number of active `u64` backing words in `d`.
+@inline
+pub fn Dense.word_len(d: Dense) -> u64 {
+    d.words.len()
+}
+
+/// Whether `d` contains zero set bits (`O(1)`).
+@inline
+pub fn Dense.is_empty(d: Dense) -> bool {
+    d.words.len() == 0u64
+}
+
+/// Total number of set bits in `d`.
+@inline
+pub fn Dense.len(d: Dense) -> u64 {
+    let v: [u64] = d.words.view_of()
+    words_popcount(v, v.len)
+}
+
+/// Whether bit `bit` is set in `d`.
+@inline
+pub fn Dense.contains(d: Dense, bit: u64) -> bool {
+    let wi: u64 = bit >> 6u64
+    if wi >= d.words.len() {
+        return false
+    }
+    ((d.words[wi] >> (bit & 63u64)) & 1u64) != 0u64
+}
+
+/// Sets `bit` in `d`, returning `true` iff `bit` was newly inserted (`false` if already set or
+/// `bit >= Dense.MAX_BITS`).
+@inline
+pub fn Dense.insert(mut d: Dense, bit: u64) -> bool {
+    if bit >= Dense.MAX_BITS {
+        return false
+    }
+    let wi: u64 = bit >> 6u64
+    let mask: u64 = 1u64 << (bit & 63u64)
+    if wi >= d.words.len() {
+        dense_grow_to_words(mut d.words, wi)
+        d.words.push(mask)
+        return true
+    }
+    let old: u64 = d.words[wi]
+    if (old & mask) != 0u64 {
+        return false
+    }
+    d.words[wi] = old | mask
+    true
+}
+
+/// Clears `bit` in `d`, returning `true` iff `bit` was previously set.
+@inline
+pub fn Dense.remove(mut d: Dense, bit: u64) -> bool {
+    let wi: u64 = bit >> 6u64
+    let len: u64 = d.words.len()
+    if wi >= len {
+        return false
+    }
+    let mask: u64 = 1u64 << (bit & 63u64)
+    let old: u64 = d.words[wi]
+    if (old & mask) == 0u64 {
+        return false
+    }
+    let next: u64 = old & ~mask
+    d.words[wi] = next
+    if next == 0u64 && wi + 1u64 == len {
+        dense_trim(mut d.words)
+    }
+    true
+}
+
+/// Flips `bit` in `d`, returning its new state (`true` if now set, `false` if now clear or out of bounds).
+@inline
+pub fn Dense.toggle(mut d: Dense, bit: u64) -> bool {
+    if bit >= Dense.MAX_BITS {
+        return false
+    }
+    let wi: u64 = bit >> 6u64
+    let mask: u64 = 1u64 << (bit & 63u64)
+    let len: u64 = d.words.len()
+    if wi >= len {
+        dense_grow_to_words(mut d.words, wi)
+        d.words.push(mask)
+        return true
+    }
+    let next: u64 = d.words[wi] ^ mask
+    d.words[wi] = next
+    if next == 0u64 && wi + 1u64 == len {
+        dense_trim(mut d.words)
+    }
+    (next & mask) != 0u64
+}
+
+/// Sets every bit in half-open `[start, end)` (clamped to `Dense.MAX_BITS`; no-op when `start >= end`).
+@overflow(wrap)
+pub fn Dense.insert_range(mut d: Dense, start: u64, end: u64) {
+    let hi_end: u64 = if end > Dense.MAX_BITS { Dense.MAX_BITS } else { end }
+    if start >= hi_end {
+        return
+    }
+    let last: u64 = hi_end - 1u64
+    let w_start: u64 = start >> 6u64
+    let w_end: u64 = last >> 6u64
+    if w_end + 1u64 > d.words.len() {
+        dense_grow_to_words(mut d.words, w_end + 1u64)
+    }
+    let lo_mask: u64 = 0xffff_ffff_ffff_ffffu64 << (start & 63u64)
+    let hi_mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (last & 63u64))
+    let sv = d.words.view_of_mut()
+    if w_start == w_end {
+        sv[w_start] = sv[w_start] | (lo_mask & hi_mask)
+        return
+    }
+    sv[w_start] = sv[w_start] | lo_mask
+    let w: u64 = w_start + 1u64
+    while w < w_end {
+        sv[w] = 0xffff_ffff_ffff_ffffu64
+        w += 1u64
+    }
+    sv[w_end] = sv[w_end] | hi_mask
+}
+
+/// Clears every bit in half-open `[start, end)`.
+@overflow(wrap)
+pub fn Dense.remove_range(mut d: Dense, start: u64, end: u64) {
+    let len: u64 = d.words.len()
+    if len == 0u64 || start >= end {
+        return
+    }
+    let max_bits: u64 = len << 6u64
+    if start >= max_bits {
+        return
+    }
+    let hi_end: u64 = if end > max_bits { max_bits } else { end }
+    let last: u64 = hi_end - 1u64
+    let w_start: u64 = start >> 6u64
+    let w_end: u64 = last >> 6u64
+    let lo_mask: u64 = 0xffff_ffff_ffff_ffffu64 << (start & 63u64)
+    let hi_mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (last & 63u64))
+    {
+        let sv = d.words.slice_mut(0, len)
+        if w_start == w_end {
+            sv[w_start] = sv[w_start] & ~(lo_mask & hi_mask)
+        } else {
+            sv[w_start] = sv[w_start] & ~lo_mask
+            let w: u64 = w_start + 1u64
+            while w < w_end {
+                sv[w] = 0u64
+                w += 1u64
+            }
+            sv[w_end] = sv[w_end] & ~hi_mask
+        }
+    }
+    dense_trim(mut d.words)
+}
+
+/// Flips every bit in half-open `[start, end)` (clamped to `Dense.MAX_BITS`).
+@overflow(wrap)
+pub fn Dense.flip_range(mut d: Dense, start: u64, end: u64) {
+    let hi_end: u64 = if end > Dense.MAX_BITS { Dense.MAX_BITS } else { end }
+    if start >= hi_end {
+        return
+    }
+    let last: u64 = hi_end - 1u64
+    let w_start: u64 = start >> 6u64
+    let w_end: u64 = last >> 6u64
+    if w_end + 1u64 > d.words.len() {
+        dense_grow_to_words(mut d.words, w_end + 1u64)
+    }
+    let lo_mask: u64 = 0xffff_ffff_ffff_ffffu64 << (start & 63u64)
+    let hi_mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (last & 63u64))
+    {
+        let sv = d.words.view_of_mut()
+        if w_start == w_end {
+            sv[w_start] = sv[w_start] ^ (lo_mask & hi_mask)
+        } else {
+            sv[w_start] = sv[w_start] ^ lo_mask
+            let w: u64 = w_start + 1u64
+            while w < w_end {
+                sv[w] = ~sv[w]
+                w += 1u64
+            }
+            sv[w_end] = sv[w_end] ^ hi_mask
+        }
+    }
+    dense_trim(mut d.words)
+}
+
+/// Removes all bits while preserving allocated backing capacity.
+@inline
+pub fn Dense.clear(mut d: Dense) {
+    d.words.clear()
+}
+
+/// Shrinks the backing word buffer to its active word length.
+pub fn Dense.shrink_to_fit(mut d: Dense) {
+    let n: u64 = d.words.len()
+    if n == 0u64 {
+        d.words = Vec.new<u64>()
+        return
+    }
+    d.words = d.words.view_of().to_vec()
+}
+
+/// Smallest set bit index in `d`, or `None` when empty.
+@inline
+pub fn Dense.min(d: Dense) -> Option<u64> {
+    let v: [u64] = d.words.view_of()
+    for i in 0u64..v.len {
+        let w: u64 = v[i]
+        if w != 0u64 {
+            return .Some((i << 6u64) | w.trailing_zeros())
+        }
+    }
+    .None
+}
+
+/// Largest set bit index in `d`, or `None` when empty.
+@inline
+pub fn Dense.max(d: Dense) -> Option<u64> {
+    let n: u64 = d.words.len()
+    if n == 0u64 {
+        return .None
+    }
+    let wi: u64 = n - 1u64
+    .Some((wi << 6u64) | (63u64 - d.words[wi].leading_zeros()))
+}
+
+/// Smallest set bit index `>= from`, or `None` if none exists.
+@inline
+pub fn Dense.next_set(d: Dense, from: u64) -> Option<u64> {
+    let v: [u64] = d.words.view_of()
+    let wi: u64 = from >> 6u64
+    if wi >= v.len {
+        return .None
+    }
+    let bi: u64 = from & 63u64
+    let first: u64 = v[wi] & (0xffff_ffff_ffff_ffffu64 << bi)
+    if first != 0u64 {
+        return .Some((wi << 6u64) | first.trailing_zeros())
+    }
+    let i: u64 = wi + 1u64
+    while i < v.len {
+        let w: u64 = v[i]
+        if w != 0u64 {
+            return .Some((i << 6u64) | w.trailing_zeros())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Number of set bits `<= x` in `d`.
+@overflow(wrap)
+pub fn Dense.rank(d: Dense, x: u64) -> u64 {
+    let v: [u64] = d.words.view_of()
+    let n: u64 = v.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let wi: u64 = x >> 6u64
+    if wi >= n {
+        return words_popcount(v, n)
+    }
+    let prefix: u64 = words_popcount(v, wi)
+    let mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (x & 63u64))
+    prefix + (v[wi] & mask).popcount()
+}
+
+/// 0-based `k`-th smallest set bit in `d`, or `None` when `k >= d.len()`.
+@overflow(wrap)
+pub fn Dense.select(d: Dense, k: u64) -> Option<u64> {
+    let v: [u64] = d.words.view_of()
+    let rem: u64 = k
+    for wi in 0u64..v.len {
+        let w: u64 = v[wi]
+        let c: u64 = w.popcount()
+        if rem < c {
+            return .Some((wi << 6u64) | select_in_word(w, rem))
+        }
+        rem -= c
+    }
+    .None
+}
+
+/// Number of set bits in half-open `[start, end)`.
+@overflow(wrap)
+pub fn Dense.range_cardinality(d: Dense, start: u64, end: u64) -> u64 {
+    let v: [u64] = d.words.view_of()
+    let n: u64 = v.len
+    if n == 0u64 || start >= end {
+        return 0u64
+    }
+    let max_bits: u64 = n << 6u64
+    if start >= max_bits {
+        return 0u64
+    }
+    let hi_end: u64 = if end > max_bits { max_bits } else { end }
+    let last: u64 = hi_end - 1u64
+    let w_start: u64 = start >> 6u64
+    let w_end: u64 = last >> 6u64
+    let lo_mask: u64 = 0xffff_ffff_ffff_ffffu64 << (start & 63u64)
+    let hi_mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (last & 63u64))
+    if w_start == w_end {
+        return (v[w_start] & lo_mask & hi_mask).popcount()
+    }
+    let total: u64 = (v[w_start] & lo_mask).popcount()
+    let w: u64 = w_start + 1u64
+    while w < w_end {
+        total += v[w].popcount()
+        w += 1u64
+    }
+    total + (v[w_end] & hi_mask).popcount()
+}
+
+/// Whether every bit in half-open `[start, end)` is set in `d`.
+@overflow(wrap)
+pub fn Dense.contains_range(d: Dense, start: u64, end: u64) -> bool {
+    if start >= end {
+        return true
+    }
+    let v: [u64] = d.words.view_of()
+    let n: u64 = v.len
+    let last: u64 = end - 1u64
+    let w_start: u64 = start >> 6u64
+    let w_end: u64 = last >> 6u64
+    if w_end >= n {
+        return false
+    }
+    let lo_mask: u64 = 0xffff_ffff_ffff_ffffu64 << (start & 63u64)
+    let hi_mask: u64 = 0xffff_ffff_ffff_ffffu64 >> (63u64 - (last & 63u64))
+    if w_start == w_end {
+        let m: u64 = lo_mask & hi_mask
+        return (v[w_start] & m) == m
+    }
+    if (v[w_start] & lo_mask) != lo_mask {
+        return false
+    }
+    let w: u64 = w_start + 1u64
+    while w < w_end {
+        if v[w] != 0xffff_ffff_ffff_ffffu64 {
+            return false
+        }
+        w += 1u64
+    }
+    (v[w_end] & hi_mask) == hi_mask
+}
+
+/// Calls `f` on every set bit index in ascending order.
+@inline
+pub fn Dense.for_each(d: Dense, f: |u64| -> () fails E) fails E {
+    let v: [u64] = d.words.view_of()
+    for wi in 0u64..v.len {
+        let w: u64 = v[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            f(base | w.trailing_zeros())?
+            w = w.clear_lowest()
+        }
+    }
+}
+
+/// Collects all set bit indices in ascending order into a `Vec<u64>`.
+pub fn Dense.to_vec(d: Dense) -> Vec<u64> {
+    let cnt: u64 = d.len()
+    if cnt == 0u64 {
+        return Vec.new<u64>()
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(cnt)
+    let v: [u64] = d.words.view_of()
+    for wi in 0u64..v.len {
+        let w: u64 = v[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            out.push(base | w.trailing_zeros())
+            w = w.clear_lowest()
+        }
+    }
+    out
+}
+
+/// Returns a pull iterator over the set bits of `d` in ascending order.
+pub fn Dense.iter(d: Dense) -> Dense.Iter {
+    let copy: Vec<u64> = d.words.clone()
+    let cur: u64 = if copy.len() > 0u64 { copy[0u64] } else { 0u64 }
+    Dense.Iter { words: copy, wi: 0u64, cur_word: cur }
+}
+
+/// Yields the next set bit index from `it`, or `None` when exhausted.
+@inline
+pub fn Dense.Iter.next(mut it: Dense.Iter) -> Option<u64> {
+    let v: [u64] = it.words.view_of()
+    let n: u64 = v.len
+    let w: u64 = it.cur_word
+    let wi: u64 = it.wi
+    while w == 0u64 {
+        wi += 1u64
+        if wi >= n {
+            it.wi = n
+            it.cur_word = 0u64
+            return .None
+        }
+        w = v[wi]
+    }
+    let bit: u64 = (wi << 6u64) | w.trailing_zeros()
+    it.wi = wi
+    it.cur_word = w.clear_lowest()
+    .Some(bit)
+}
+
+/// Replaces `a` with `a ∪ b` in place.
+@overflow(wrap)
+pub fn Dense.union_with(mut a: Dense, b: Dense) {
+    let bn: u64 = b.words.len()
+    if bn == 0u64 {
+        return
+    }
+    let an: u64 = a.words.len()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    if common > 0u64 {
+        let av = a.words.slice_mut(0, common)
+        for i in 0u64..common {
+            av[i] = av[i] | bv[i]
+        }
+    }
+    if bn > an {
+        let add: u64 = bn - an
+        a.words.reserve(add)
+        a.words.items.copy_from_slice(an, bv, an, add)
+    }
+}
+
+/// Returns `a ∪ b` as a new `Dense` bitmap.
+@overflow(wrap)
+pub fn Dense.union(a: Dense, b: Dense) -> Dense {
+    let an: u64 = a.words.len()
+    let bn: u64 = b.words.len()
+    if an == 0u64 {
+        return b.clone()
+    }
+    if bn == 0u64 {
+        return a.clone()
+    }
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    let out_n: u64 = if an > bn { an } else { bn }
+    let out: Vec<u64> = Vec.filled<u64>(out_n, 0u64)
+    {
+        let ov = out.slice_mut(0, common)
+        for i in 0u64..common {
+            ov[i] = av[i] | bv[i]
+        }
+    }
+    if an > common {
+        out.items.copy_from_slice(common, av, common, an - common)
+    } else if bn > common {
+        out.items.copy_from_slice(common, bv, common, bn - common)
+    }
+    Dense { words: out }
+}
+
+/// Replaces `a` with `a ∩ b` in place.
+@overflow(wrap)
+pub fn Dense.intersection_with(mut a: Dense, b: Dense) {
+    let an: u64 = a.words.len()
+    let bn: u64 = b.words.len()
+    let common: u64 = if an < bn { an } else { bn }
+    if common == 0u64 {
+        a.words.clear()
+        return
+    }
+    let bv: [u64] = b.words.view_of()
+    {
+        let av = a.words.slice_mut(0, common)
+        for i in 0u64..common {
+            av[i] = av[i] & bv[i]
+        }
+    }
+    if common < an {
+        a.words.truncate(common)
+    }
+    dense_trim(mut a.words)
+}
+
+/// Returns `a ∩ b` as a new `Dense` bitmap.
+@overflow(wrap)
+pub fn Dense.intersection(a: Dense, b: Dense) -> Dense {
+    let an: u64 = a.words.len()
+    let bn: u64 = b.words.len()
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    while common > 0u64 && (av[common - 1u64] & bv[common - 1u64]) == 0u64 {
+        common -= 1u64
+    }
+    if common == 0u64 {
+        return Dense.new()
+    }
+    let out: Vec<u64> = Vec.filled<u64>(common, 0u64)
+    {
+        let ov = out.slice_mut(0, common)
+        for i in 0u64..common {
+            ov[i] = av[i] & bv[i]
+        }
+    }
+    Dense { words: out }
+}
+
+/// Replaces `a` with `a \ b` in place.
+@overflow(wrap)
+pub fn Dense.difference_with(mut a: Dense, b: Dense) {
+    let an: u64 = a.words.len()
+    let bn: u64 = b.words.len()
+    if an == 0u64 || bn == 0u64 {
+        return
+    }
+    let common: u64 = if an < bn { an } else { bn }
+    let bv: [u64] = b.words.view_of()
+    {
+        let av = a.words.slice_mut(0, common)
+        for i in 0u64..common {
+            av[i] = av[i] & ~bv[i]
+        }
+    }
+    if common == an {
+        dense_trim(mut a.words)
+    }
+}
+
+/// Returns `a \ b` as a new `Dense` bitmap.
+@overflow(wrap)
+pub fn Dense.difference(a: Dense, b: Dense) -> Dense {
+    let an: u64 = a.words.len()
+    if an == 0u64 {
+        return Dense.new()
+    }
+    let bn: u64 = b.words.len()
+    if bn == 0u64 {
+        return a.clone()
+    }
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    let out: Vec<u64> = Vec.filled<u64>(an, 0u64)
+    {
+        let ov = out.slice_mut(0, common)
+        for i in 0u64..common {
+            ov[i] = av[i] & ~bv[i]
+        }
+    }
+    if an > common {
+        out.items.copy_from_slice(common, av, common, an - common)
+    } else {
+        dense_trim(mut out)
+    }
+    Dense { words: out }
+}
+
+/// Replaces `a` with `a △ b` in place.
+@overflow(wrap)
+pub fn Dense.symmetric_difference_with(mut a: Dense, b: Dense) {
+    let bn: u64 = b.words.len()
+    if bn == 0u64 {
+        return
+    }
+    let an: u64 = a.words.len()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    if common > 0u64 {
+        let av = a.words.slice_mut(0, common)
+        for i in 0u64..common {
+            av[i] = av[i] ^ bv[i]
+        }
+    }
+    if bn > an {
+        let add: u64 = bn - an
+        a.words.reserve(add)
+        a.words.items.copy_from_slice(an, bv, an, add)
+    } else if an == bn {
+        dense_trim(mut a.words)
+    }
+}
+
+/// Returns `a △ b` as a new `Dense` bitmap.
+@overflow(wrap)
+pub fn Dense.symmetric_difference(a: Dense, b: Dense) -> Dense {
+    let an: u64 = a.words.len()
+    let bn: u64 = b.words.len()
+    if an == 0u64 {
+        return b.clone()
+    }
+    if bn == 0u64 {
+        return a.clone()
+    }
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if an < bn { an } else { bn }
+    let out_n: u64 = if an > bn { an } else { bn }
+    let out: Vec<u64> = Vec.filled<u64>(out_n, 0u64)
+    {
+        let ov = out.slice_mut(0, common)
+        for i in 0u64..common {
+            ov[i] = av[i] ^ bv[i]
+        }
+    }
+    if an > common {
+        out.items.copy_from_slice(common, av, common, an - common)
+    } else if bn > common {
+        out.items.copy_from_slice(common, bv, common, bn - common)
+    } else {
+        dense_trim(mut out)
+    }
+    Dense { words: out }
+}
+
+/// Cardinality of `a ∩ b` without allocating.
+@overflow(wrap)
+pub fn Dense.intersection_count(a: Dense, b: Dense) -> u64 {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    let total: u64 = 0u64
+    for i in 0u64..common {
+        total += (av[i] & bv[i]).popcount()
+    }
+    total
+}
+
+/// Cardinality of `a ∪ b` without allocating.
+@overflow(wrap)
+pub fn Dense.union_count(a: Dense, b: Dense) -> u64 {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    let total: u64 = 0u64
+    for i in 0u64..common {
+        total += (av[i] | bv[i]).popcount()
+    }
+    if av.len > common {
+        for i in common..av.len { total += av[i].popcount() }
+    } else if bv.len > common {
+        for i in common..bv.len { total += bv[i].popcount() }
+    }
+    total
+}
+
+/// Cardinality of `a \ b` without allocating.
+@overflow(wrap)
+pub fn Dense.difference_count(a: Dense, b: Dense) -> u64 {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    let total: u64 = 0u64
+    for i in 0u64..common {
+        total += (av[i] & ~bv[i]).popcount()
+    }
+    if av.len > common {
+        for i in common..av.len { total += av[i].popcount() }
+    }
+    total
+}
+
+/// Cardinality of `a △ b` without allocating.
+@overflow(wrap)
+pub fn Dense.symmetric_difference_count(a: Dense, b: Dense) -> u64 {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    let total: u64 = 0u64
+    for i in 0u64..common {
+        total += (av[i] ^ bv[i]).popcount()
+    }
+    if av.len > common {
+        for i in common..av.len { total += av[i].popcount() }
+    } else if bv.len > common {
+        for i in common..bv.len { total += bv[i].popcount() }
+    }
+    total
+}
+
+/// Whether `a ∩ b` is empty without allocating.
+pub fn Dense.is_disjoint(a: Dense, b: Dense) -> bool {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+    for i in 0u64..common {
+        if (av[i] & bv[i]) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether every bit in `a` is also set in `b`.
+pub fn Dense.is_subset(a: Dense, b: Dense) -> bool {
+    let av: [u64] = a.words.view_of()
+    let bv: [u64] = b.words.view_of()
+    if av.len > bv.len {
+        return false
+    }
+    for i in 0u64..av.len {
+        if (av[i] & ~bv[i]) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether every bit in `b` is also set in `a`.
+@inline
+pub fn Dense.is_superset(a: Dense, b: Dense) -> bool {
+    b.is_subset(a)
+}
+
+/// Encoded byte length of `d` in the portable little-endian `Dense` wire format.
+@inline
+pub fn Dense.encoded_size(d: Dense) -> u64 {
+    16u64 + (d.words.len() << 3u64)
+}
+
+/// Encodes `d` into portable little-endian bytes (`magic: u32, version: u32, word_len: u64, words: [u64 LE]`).
+pub fn Dense.encode_into(d: Dense, mut out: Vec<u8>) {
+    let n: u64 = d.words.len()
+    let total: u64 = 16u64 + (n << 3u64)
+    let base: u64 = out.len()
+    out.reserve(total)
+    let _ = out.write_zeroed_u8(total, |mut dst| {
+        std.bytes.store_u32_le_slice(mut dst, 0u64, DENSE_MAGIC)
+        std.bytes.store_u32_le_slice(mut dst, 4u64, DENSE_VERSION)
+        std.bytes.store_u64_le_slice(mut dst, 8u64, n)
+        let v: [u64] = d.words.view_of()
+        for i in 0u64..n {
+            std.bytes.store_u64_le_slice(mut dst, 16u64 + (i << 3u64), v[i])
+        }
+        total
+    })
+    let _ = base
+}
+
+/// Encodes `d` into a newly allocated portable little-endian byte vector.
+pub fn Dense.encode(d: Dense) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.encoded_size())
+    d.encode_into(mut out)
+    out
+}
+
+/// Decodes a `Dense` bitmap from the start of `bytes`, returning `(bitmap, bytes_consumed)`.
+pub fn Dense.decode_prefix(bytes: [u8]) -> (Dense, u64) fails { Error } {
+    if bytes.len < 16u64 {
+        fail Error.UnexpectedEof { at: bytes.len }
+    }
+    let magic: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != DENSE_MAGIC {
+        fail Error.InvalidCookie { cookie: magic }
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    if version != DENSE_VERSION {
+        fail Error.UnsupportedVersion { version }
+    }
+    let n: u64 = std.bytes.load_u64_le(bytes, 8u64)
+    if n > Dense.MAX_WORDS {
+        fail Error.TooManyContainers { count: n }
+    }
+    let total: u64 = 16u64 + (n << 3u64)
+    if bytes.len < total {
+        fail Error.UnexpectedEof { at: bytes.len }
+    }
+    let words: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        words.push(std.bytes.load_u64_le(bytes, 16u64 + (i << 3u64)))
+    }
+    dense_trim(mut words)
+    (Dense { words }, total)
+}
+
+/// Decodes a `Dense` bitmap from an exact byte slice, rejecting trailing bytes.
+pub fn Dense.decode(bytes: [u8]) -> Dense fails { Error } {
+    let (d, consumed): (Dense, u64) = Dense.decode_prefix(bytes)?
+    if consumed != bytes.len {
+        fail Error.TrailingBytes { consumed, total: bytes.len }
+    }
+    d
+}
+
+impl std.Eq for Dense {
+    fn eq(a: Dense, b: Dense) -> bool {
+        let av: [u64] = a.words.view_of()
+        let bv: [u64] = b.words.view_of()
+        if av.len != bv.len {
+            return false
+        }
+        for i in 0u64..av.len {
+            if av[i] != bv[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Hash for Dense {
+    fn hash(d: Self) -> u64 {
+        std.slice.hash(d.words.view_of())
+    }
+}
+
+impl std.Default for Dense {
+    fn default() -> Self { Dense.new() }
+}
+
+impl std.Show for Dense {
+    fn show(d: Self, mut s: str) {
+        s.push("Dense(len=")
+        s.push_u64(d.len())
+        s.push(", words=")
+        s.push_u64(d.words.len())
+        s.push(")")
+    }
+}

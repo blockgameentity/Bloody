@@ -1,0 +1,785 @@
+/// Staging, verifying, and sealing a K2 stdlib sysroot bundle (`build_query_std`).
+namespace blood.drive;
+
+/// Turn one staged capture into the exact per-file rows a K2 sysroot ships. Only
+/// shipped std files and std-realm bindings are admissible; no path or trust is guessed
+/// from the caller's package table.
+pub fn build_query_std(mut disk: blood.drive_core.Disk, dir: str, env: CliEnv) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.Unsupported, std.sys.IoError, std.os.Errno } {
+    build_query_std_in(mut disk, ".", dir, env)?
+}
+
+fn k2_std_files(mut cand: blood.ingest.Candidate, shipped: Set<str>) -> Option<Vec<StdFile>> {
+    if cand.faults.len() != 0 { return Option<Vec<StdFile>>.None }
+    let key_by_lineage: Map<blood.ingest.Lineage, blood.ingest.BindKey> = Map.with_capacity(cand.index.entries.keys.len())
+    for i in 0..cand.index.entries.keys.len() {
+        let entry = cand.index.entries.values.get(i)
+        key_by_lineage.insert(entry.lineage, cand.index.entries.keys.get(i).clone())
+    }
+    let record_at: Map<blood.Hash, u32> = Map.with_capacity(cand.records.len())
+    for i in 0..cand.records.len() {
+        let key = cand.records[i].key
+        if record_at.get_cloned(key) is Option.None { record_at.insert(key, i.to_u32()) }
+    }
+    let rows_by_path: Map<str, Vec<StdRow>> = Map.new()
+    for op in cand.moves {
+        let .Set { binding: b } = op else { continue }
+        if !(b.realm is blood.PackageTrust.Std) || !shipped.contains(b.path) { return Option<Vec<StdFile>>.None }
+        let key = key_by_lineage.get_cloned(b.lineage) ?? return Option<Vec<StdFile>>.None
+        let projection = cand.projections.remove(b.name.clone()) ?? return Option<Vec<StdFile>>.None
+        let at = record_at.get_cloned(b.form) ?? return Option<Vec<StdFile>>.None
+        if !(cand.records[at.to_u64()].kind is blood.ingest.Kind.SlotForm) { return Option<Vec<StdFile>>.None }
+        let form = cand.records[at.to_u64()].payload.clone()
+        let snippet: Vec<u8> = []
+        let source_map: Option<blood.ingest.SourceMap> = Option<blood.ingest.SourceMap>.None
+        if b.text is .Some(text_key) {
+            let t = record_at.get_cloned(text_key) ?? return Option<Vec<StdFile>>.None
+            if !(cand.records[t.to_u64()].kind is blood.ingest.Kind.Text) { return Option<Vec<StdFile>>.None }
+            snippet = cand.records[t.to_u64()].payload.clone()
+            if record_at.get_cloned(blood.ingest.sourcemap_key(text_key)) is Option.Some(m) {
+                let sm = blood.codec.unpack_bytes<blood.ingest.SourceMap>(
+                    cand.records[m.to_u64()].payload.view_of()
+                ) ?? return Option<Vec<StdFile>>.None
+                source_map = .Some(sm)
+            }
+        }
+        let slot = rows_by_path.ensure_str<Vec<StdRow>>(b.path, Vec.new<StdRow>())
+        let trait_outputs = cand.index.trait_outputs.get_cloned(b.lineage)
+        let service_ops = cand.index.service_ops.get_cloned(b.lineage)
+        let reserved_members = cand.index.reserved_members.get_cloned(b.lineage)
+        let row: StdRow = StdRow { binding: b.clone(), key, projection, form, snippet, source_map, trait_outputs, service_ops, reserved_members }
+        rows_by_path.push_at<str, StdRow>(slot, row)
+    }
+    let paths = blood.sorted<str>(rows_by_path.keys_view())
+    if paths.len() == 0 { return Option<Vec<StdFile>>.None }
+    let checkouts = Map.new<str, blood.ingest.CheckoutFile>()
+    for file in cand.checkout_files { checkouts.insert(file.path.clone(), file.clone()) }
+    let files: Vec<StdFile> = []
+    for path in move paths {
+        let rows = rows_by_path.remove(path) ?? return Option<Vec<StdFile>>.None
+        rows.sort_by(|a: StdRow, b: StdRow| -> Ordering { a.binding.name.cmp(b.binding.name) })
+        let checkout = checkouts.remove(path)
+        files.push(StdFile { path: move path, rows, checkout })
+    }
+    Option<Vec<StdFile>>.Some(files)
+}
+
+@derive(Copy, Eq)
+priv enum StdRowKind { NonTest, Test, Invalid }
+
+/// Classify one shipped `Kind.SlotForm` record payload through the canonical ingest
+/// decoder and `form_template_tag`. Returns `.Invalid` on any header, framing, or tag
+/// failure so sealing fails closed instead of treating an unreadable row as non-test.
+priv fn std_row_kind(payload: [u8]) -> StdRowKind {
+    let sf = (try blood.ingest.slot_form_decode_view(payload)).ok() ?? return StdRowKind.Invalid
+    match blood.ingest.form_template_tag(sf.canon) {
+        Option.Some(blood.codec.DefTag.Test) => StdRowKind.Test
+        Option.Some(_) => StdRowKind.NonTest
+        Option.None => StdRowKind.Invalid
+    }
+}
+
+/// Refuse to seal shipped std rows carrying an inline `test` declaration. A shipped
+/// file is mounted by every consumer; its tests belong in a `*_tests.blood` companion
+/// that `std_store_ships` keeps out of the sysroot.
+priv fn std_inline_test_refusal(dir: str, files: view Vec<StdFile>) -> Option<str> {
+    let count = 0u64
+    let first_label = ""
+    let first_path = ""
+    for i in 0..files.len() {
+        for row in files[i].rows {
+            let kind = std_row_kind(row.form.view_of())
+            if kind is .Invalid {
+                return Option<str>.Some("blood build --std-store: refusing to seal '${dir}': unreadable form tag for '${row.binding.label()}' in '${files[i].path}'\n")
+            }
+            if kind is .Test {
+                count += 1u64
+                if count == 1u64 {
+                    first_label = row.binding.label()
+                    first_path = files[i].path.clone()
+                }
+            }
+        }
+    }
+    if count == 0u64 { return Option<str>.None }
+    Option<str>.Some("blood build --std-store: refusing to seal '${dir}': ${count} inline test(s) in shipped std/ (first: '${first_label}' in '${first_path}'); move them to *_tests.blood\n")
+}
+
+@derive(Copy, Eq)
+priv enum K2StdFinish { Commit, Rollback }
+
+@derive(Copy, Eq)
+priv enum K2StdExisted { Existing, Created }
+
+@derive(Copy, Eq)
+priv enum K2StdPublishStage { None, StoreOnly, StoreAndManifest }
+
+@derive(Copy, Eq)
+priv enum K2StdDirState { Empty, NotEmpty, Unreadable }
+
+priv struct K2StdDestFault {
+    why: str,
+}
+
+priv struct K2StdPublishResult {
+    stage: K2StdPublishStage,
+    err: Option<str>,
+}
+
+/// Flush the pinned destination directory descriptor so a rename survives a crash. A failure is
+/// a publish failure, never a silent best effort: the caller unwinds the sysroot.
+priv fn k2_std_sync_fd(dest_fd: std.os.DirFd, label: str) -> Option<str> needs { std.os.Libc } {
+    try { std.os.DirFd.sync(dest_fd)? } catch {
+        std.os.Errno { code } => {
+            let kind = std.sys.io_of(code, label).kind
+            return Option<str>.Some("blood build --std-store: fsync $label: ${kind.message()}\n")
+        }
+    }
+    Option<str>.None
+}
+
+priv fn k2_std_is_single_leaf(leaf: str) -> bool {
+    let bytes = std.bytes.of_str(leaf)
+    (try std.os.validate_single_leaf_bytes_in(std.os.windows(), bytes.view_of())).is_ok()
+}
+
+priv fn k2_std_fd_id(dir: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    match (try dir.borrow().fstat()).ok() {
+        .Some(st) => std.sys.stat_meta(st).file_id()
+        .None => Option<std.sys.FileId>.None
+    }
+}
+
+priv fn k2_std_same_dir(clean_dir: str, orig_id: Option<std.sys.FileId>) -> bool {
+    let .Some(want) = orig_id else { return false }
+    let probed = provide { std.sys.SystemFs } { (try std.sys.Fs.lstat(clean_dir)).ok() }
+    match probed {
+        .Some(st) => (st.kind is std.sys.FileKind.Dir) && st.file_id() == .Some(want)
+        .None => false
+    }
+}
+
+priv fn k2_std_dir_state(dir: std.os.DirFd) -> K2StdDirState needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm {
+        let buf = std.bytes.Bytes.zeroed(4096u64)
+        let cur = std.os.DirCursor.new()
+        return match (try cur.next(dir, mut buf, 4096u64)) {
+            Result.Ok(.None) => .Empty
+            Result.Ok(.Some(_)) => .NotEmpty
+            Result.Err(_) => .Unreadable
+        }
+    }
+    // Re-open `.` through `dir` so scanning gets a fresh cursor without moving `dir`'s.
+    let scan = try { dir.open_dir_at_nofollow(".")? } catch { std.os.Errno { .. } => return .Unreadable }
+    defer std.os.DirFd.close_quiet(move scan)
+    let buf = std.bytes.Bytes.zeroed(4096u64)
+    let cur = std.os.DirCursor.new()
+    match (try cur.next(scan, mut buf, 4096u64)) {
+        Result.Ok(.None) => .Empty
+        Result.Ok(.Some(_)) => .NotEmpty
+        Result.Err(_) => .Unreadable
+    }
+}
+
+/// Create (if absent) and open `clean_dir` (trailing separators already trimmed) via
+/// `O_DIRECTORY | O_NOFOLLOW`, verifying it is empty before returning. Sets `existed` to
+/// `.Created` only when this call's own `mkdir` created the directory.
+priv fn k2_std_open_empty_dest(clean_dir: str, mut existed: K2StdExisted) -> std.os.DirFd needs { std.os.Libc } fails { K2StdDestFault } {
+    if clean_dir == "" { fail K2StdDestFault { why: "empty destination path" } }
+    if std_store_check_leaf(clean_dir) is Result.Err(why) {
+        fail K2StdDestFault { why: why.clone() }
+    }
+    let flavor = std.path.host_flavor()
+    let raw_parent = (try std.path.parent_in(flavor, clean_dir)).ok() ?? ""
+    if raw_parent != "" && raw_parent != "." && !std.path.is_root_in(flavor, raw_parent) {
+        try { provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(raw_parent)? } } catch {
+            std.sys.IoError { kind, .. } => fail K2StdDestFault { why: kind.message() }
+        }
+    }
+    let created_state: K2StdExisted = try {
+        std.os.mkdir(clean_dir, 511u32)?
+        K2StdExisted.Created
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST {
+                K2StdExisted.Existing
+            } else {
+                fail K2StdDestFault { why: std.sys.io_of(code, clean_dir).kind.message() }
+            }
+        }
+    }
+    let fd = try { std.os.DirFd.open_dir_nofollow(clean_dir)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP {
+                fail K2StdDestFault { why: "is a symbolic link" }
+            }
+            fail K2StdDestFault { why: "destination changed or is a symbolic link" }
+        }
+    }
+    let state = k2_std_dir_state(fd)
+    if !(state is .Empty) {
+        std.os.DirFd.close_quiet(move fd)
+        let why = if state is .NotEmpty { "directory is not empty" } else { "not a listable directory" }
+        fail K2StdDestFault { why }
+    }
+    existed = created_state
+    fd
+}
+
+/// Create a fresh `0700` staging subdirectory directly inside `dest_fd` via `mkdirat`.
+priv fn k2_std_make_staging_leaf(dest_fd: std.os.DirFd) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, "k2-sysroot")
+    for attempt in 0u64..64u64 {
+        let n = std.u64.wrapping_add(seed, attempt)
+        let leaf = ".k2-sysroot.blood-tmp-${pid.to_i64()}-$n"
+        let bytes = std.bytes.of_str(leaf)
+        let created: bool = try {
+            std.os.DirFd.mkdir_at_bytes(dest_fd, bytes.view_of(), 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+        }
+        if created { break leaf }
+    } else {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+}
+
+/// Write and sync a brand-new `0600` file `leaf` directly inside `dir` via
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`, closing it and unlinking strictly after close if writing,
+/// syncing, or closing fails.
+priv fn k2_std_write_new_at(dir: std.os.DirFd, leaf: str, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let name_bytes = std.bytes.of_str(leaf)
+    std.os.validate_single_leaf_bytes_in(std.os.windows(), name_bytes.view_of())?
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(name_bytes.view_of(), flags, 384u32)?
+    let werr: Option<std.os.Errno> = try { std.os.write_all(fd, data)?; std.os.sync(fd)?; Option<std.os.Errno>.None } catch {
+        e => Option<std.os.Errno>.Some(e)
+    }
+    let cerr: Option<std.os.Errno> = try { std.os.close(move fd)?; Option<std.os.Errno>.None } catch {
+        e => Option<std.os.Errno>.Some(e)
+    }
+    if werr is Option.Some(e) {
+        let _ = try dir.unlink_at(leaf, 0)
+        fail e
+    }
+    if cerr is Option.Some(e) {
+        let _ = try dir.unlink_at(leaf, 0)
+        fail e
+    }
+}
+
+/// Create `k2-std/<key_hex>` (`0700`) strictly inside `dest_fd/staging_leaf` via
+/// `open_dir_at_nofollow` and `mkdir_at_bytes`, returning a pinned descriptor for `<key_hex>`.
+priv fn k2_std_create_bundle_dir(
+    dest_fd: std.os.DirFd,
+    staging_leaf: str,
+    key_hex: str,
+) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if !k2_std_is_single_leaf(staging_leaf) || !k2_std_is_single_leaf(key_hex) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let staging_fd = dest_fd.open_dir_at_nofollow(staging_leaf)?
+    defer std.os.DirFd.close_quiet(move staging_fd)
+    let k2_bytes = std.bytes.of_str("k2-std")
+    std.os.DirFd.mkdir_at_bytes(staging_fd, k2_bytes.view_of(), 448u32)?
+    let store_fd = staging_fd.open_dir_at_nofollow("k2-std")?
+    defer std.os.DirFd.close_quiet(move store_fd)
+    let key_bytes = std.bytes.of_str(key_hex)
+    std.os.DirFd.mkdir_at_bytes(store_fd, key_bytes.view_of(), 448u32)?
+    std.os.DirFd.sync(store_fd)?
+    store_fd.open_dir_at_nofollow(key_hex)?
+}
+
+priv fn k2_std_usable_distinct_base(candidate: str, want: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let fd = try { std.os.DirFd.open_dir(candidate)? } catch {
+        std.os.Errno { .. } => return false
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    match k2_std_fd_id(fd) {
+        .Some(got) => got != want
+        .None => false
+    }
+}
+
+priv fn k2_std_pick_work_base(candidates: [str], orig_id: Option<std.sys.FileId>) -> Option<str> needs { std.os.Libc } {
+    let .Some(want) = orig_id else { return .None }
+    for raw in candidates {
+        let clean = std_store_trim_slashes(raw)
+        if clean == "" { continue }
+        if k2_std_usable_distinct_base(clean, want) {
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+/// Select an existing temporary scratch base distinct from `orig_id` (following symlinks via
+/// `open_dir` and comparing `FileId`, skipping missing, non-directory, or unreadable candidates).
+/// On Windows, inspect `TEMP` and `TMP` explicitly and pass `"/tmp"` only when both are unset so
+/// `std.os.temp_dir`'s `"/tmp"` sentinel cannot remap back to a rejected `TEMP`.
+priv fn k2_std_work_base_for(orig_id: Option<std.sys.FileId>) -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        let (win_temp, win_tmp) = provide { std.sys.SystemEnv } {
+            (std.sys.Env.var("TEMP") ?? "", std.sys.Env.var("TMP") ?? "")
+        }
+        if win_temp != "" || win_tmp != "" {
+            let alt: str = if win_temp != "" && std_store_trim_slashes(win_tmp) == "/tmp" { "" } else { win_tmp }
+            return k2_std_pick_work_base([win_temp, alt], orig_id)
+        }
+        return k2_std_pick_work_base(["/tmp"], orig_id)
+    }
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    if tmp != "" {
+        k2_std_pick_work_base([tmp, "/tmp"], orig_id)
+    } else {
+        k2_std_pick_work_base(["/tmp"], orig_id)
+    }
+}
+
+/// Copy and sync a file: `.None` creates `0o600` (no `fchmod`); `.Some(m)` creates `m` and runs
+/// `fchmod` before `sync`. Unlinks `dst_name` on read/write/chmod/sync/close error (earlier wins).
+priv fn copy_fd_synced(
+    src_dir: std.os.DirFd,
+    src_name: [u8],
+    dst_dir: std.os.DirFd,
+    dst_name: [u8],
+    mode: Option<u32>,
+    mut buf: std.bytes.Bytes,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if buf.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let is_win = std.os.windows()
+    std.os.validate_single_leaf_bytes_in(is_win, src_name)?
+    std.os.validate_single_leaf_bytes_in(is_win, dst_name)?
+    let rflags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let src_fd = src_dir.open_at_bytes(src_name, rflags, 0u32)?
+    defer std.os.close_quiet(move src_fd)
+    let st = std.sys.stat_meta(src_fd.borrow().fstat()?)
+    if !(st.kind is std.sys.FileKind.File) { fail std.os.Errno { code: std.os.EINVAL } }
+    let wflags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let dst_fd = dst_dir.open_at_bytes(dst_name, wflags, mode ?? 384u32)?
+    errdefer { let _ = try dst_dir.unlink_at_bytes(dst_name, 0) }
+    let cap = buf.len()
+    let werr: Option<std.os.Errno> = try {
+        loop {
+            let n: u64 = {
+                let slice: [u8] = buf.slice_mut(0u64, cap)
+                std.os.read(src_fd, mut slice)?
+            }
+            if n == 0u64 { break }
+            std.os.write_all(dst_fd, buf.view_range(0u64, n))?
+        }
+        if mode is .Some(m) { std.os.fchmod(dst_fd.borrow().raw_fd(), m)? }
+        std.os.sync(dst_fd)?
+        Option<std.os.Errno>.None
+    } catch {
+        e => Option<std.os.Errno>.Some(e)
+    }
+    let cerr: Option<std.os.Errno> = try { std.os.close(move dst_fd)?; Option<std.os.Errno>.None } catch {
+        e => Option<std.os.Errno>.Some(e)
+    }
+    if werr is .Some(e) { fail e }
+    if cerr is .Some(e) { fail e }
+}
+
+priv fn k2_std_copy_dir_files_scan(scan: std.os.DirFd, dst_dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let dent_buf = std.bytes.Bytes.zeroed(4096u64)
+    let copy_buf = std.bytes.Bytes.zeroed(65536u64)
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let next_opt = cursor.next(scan, mut dent_buf, 4096u64)?
+        let .Some(d) = next_opt else { break }
+        let is_file: bool = if d.dtype == 8u8 {
+            true
+        } else if d.dtype == 0u8 {
+            let cst = std.sys.zero_stat()
+            scan.fstatat_in(dent_buf, d.name_off, d.name_len, mut cst, std.os.AT_SYMLINK_NOFOLLOW)?
+            std.sys.stat_meta(cst).kind is std.sys.FileKind.File
+        } else {
+            false
+        }
+        if !is_file { fail std.os.Errno { code: std.os.EINVAL } }
+        let name = dent_buf.view_range(d.name_off, d.name_off + d.name_len)
+        copy_fd_synced(scan, name, dst_dir, name, .None, mut copy_buf)?
+    }
+    std.os.DirFd.sync(dst_dir)?
+}
+
+/// Copy every regular file from `src_dir` into `dst_dir` through `O_NOFOLLOW` descriptors,
+/// syncing each destination file and `dst_dir`, and refusing any symlink, subdirectory, or
+/// special file.
+priv fn k2_std_copy_dir_files_at(src_dir: std.os.DirFd, dst_dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm {
+        k2_std_copy_dir_files_scan(src_dir, dst_dir)?
+    } else {
+        let scan = src_dir.open_dir_at_nofollow(".")?
+        defer std.os.DirFd.close_quiet(move scan)
+        k2_std_copy_dir_files_scan(scan, dst_dir)?
+    }
+}
+
+/// Build and verify the K2 genesis artifacts strictly into pinned `bundle_fd` using a disposable
+/// scratch store under `work_root` (outside the destination path), returning the decoded `StdNames`
+/// along with the verified `std.names` and `std.sources` bytes.
+priv fn k2_std_build_genesis_at_fd(
+    lib: QueryStd,
+    bundle_fd: std.os.DirFd,
+    work_root: str,
+) -> Option<(StdNames, Vec<u8>, Vec<u8>)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if lib.files is .None { return .None }
+    let work = std.os.temp_dir(work_root, "genesis") ?? return .None
+    defer { let _ = try std.os.remove_all(work) }
+    let (names_raw, sources_raw, backing_raw, meta_env): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = {
+        let .Ok(owner) = qv2_open_writer("$work/k2", blood.query.K2_WRITER, "library") else { return .None }
+        let delta = blood.ingest.IngestDelta { pkgs: lib.packages.clone() }
+        let pkgs = Map.new<blood.PackageId, str>()
+        let owned_pkgs = lib.packages.clone()
+        for pkg in move owned_pkgs { pkgs.insert(pkg.id, move pkg.root) }
+        let index = blood.query.MethodIndex {}
+        let sites = ImportSites {}
+        let decls: Vec<V2Decl> = []
+        let edits = import_query_batch(mut owner, lib, delta, .WhenClean, [], ingest_workers(), pkgs, mut decls, mut sites, mut index, .None) ?? return .None
+        let _ = blood.query.ingest_k2(mut owner, move edits) ?? return .None
+        let (n_raw, s_raw) = std_names_bytes(mut owner, decls, index, sites) ?? return .None
+        if n_raw.len() > STD_PACK_LIMIT { return .None }
+        let (b_raw, m_env) = owner.genesis_bytes(lib.key, blood.query.LIBRARY_WRITER, blood_core.digest(STD_NAMES_DOMAIN, n_raw)) ?? return .None
+        (move n_raw, move s_raw, move b_raw, move m_env)
+    }
+    k2_std_write_new_at(bundle_fd, "std.sources", sources_raw.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "std.names", names_raw.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "backing.pack", backing_raw.view_of()) ?? return .None
+    k2_std_write_new_at(bundle_fd, "genesis.k2", meta_env.view_of()) ?? return .None
+    std.os.DirFd.sync(bundle_fd) ?? return .None
+    let g = blood.store_v2.StdGenesis.open_at(bundle_fd, lib.key, blood.query.LIBRARY_WRITER) ?? return .None
+    let (_, names) = blood.store_v2.read_bounded_at(bundle_fd, "std.names", STD_PACK_LIMIT) ?? return .None
+    let (_, sources) = blood.store_v2.read_bounded_at(bundle_fd, "std.sources", STD_PACK_LIMIT) ?? return .None
+    if blood_core.digest(STD_NAMES_DOMAIN, names.view_of()) != g.catalog() { return .None }
+    let table = blood_core.unpacked_within<StdNames>(names, STD_PACK_LIMIT) ?? return .None
+    if blood_core.digest(STD_SOURCES_DOMAIN, sources.view_of()) != table.summary.sources { return .None }
+    .Some((move table, move names, move sources))
+}
+
+/// Certify K2 query proofs against the pinned genesis in `bundle_fd` inside a disposable scratch
+/// directory under `work_root`, verify the certified proof tree, and copy every resulting regular
+/// file strictly into `bundle_fd/proofs/<proof_id>` via pinned `O_NOFOLLOW` descriptors.
+priv fn k2_std_proofs_at_fd(
+    lib: QueryStd,
+    bundle_fd: std.os.DirFd,
+    work_root: str,
+    work_fd: std.os.DirFd,
+    request: blood.query.QueryRequest,
+) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let temp_source = blood.query.StdSource.for_request(request, work_root) ?? return .None
+    let proof_id = (try std.path.file_name_in(std.path.host_flavor(), temp_source.dir)).ok() ?? return .None
+    if !k2_std_is_single_leaf(proof_id) { return .None }
+    std.sys.Fs.make_dir_all(temp_source.dir) ?? return .None
+    let work_cert = std.os.temp_dir(work_root, "certify") ?? return .None
+    defer { let _ = try std.os.remove_all(work_cert) }
+    let .Ok(owner) = qv2_open_writer("$work_cert/k2", blood.query.K2_WRITER, "library") else { return .None }
+    let g = blood.store_v2.StdGenesis.open_at(bundle_fd, lib.key, blood.query.LIBRARY_WRITER) ?? return .None
+    let _ = blood.query.ingest_mounted(mut owner, [], .Some(move g)) ?? return .None
+    if (try temp_source.certify(move owner, request, work_cert, ingest_workers())) is .Err(_) { return .None }
+    if !temp_source.ready() { return .None }
+    let work_proofs_fd = work_fd.open_dir_at_nofollow("proofs") ?? return .None
+    defer std.os.DirFd.close_quiet(move work_proofs_fd)
+    let work_proof_fd = work_proofs_fd.open_dir_at_nofollow(proof_id) ?? return .None
+    defer std.os.DirFd.close_quiet(move work_proof_fd)
+    let proofs_bytes = std.bytes.of_str("proofs")
+    std.os.DirFd.mkdir_at_bytes(bundle_fd, proofs_bytes.view_of(), 448u32) ?? return .None
+    let proofs_fd = bundle_fd.open_dir_at_nofollow("proofs") ?? return .None
+    defer std.os.DirFd.close_quiet(move proofs_fd)
+    let id_bytes = std.bytes.of_str(proof_id)
+    std.os.DirFd.mkdir_at_bytes(proofs_fd, id_bytes.view_of(), 448u32) ?? return .None
+    let proof_fd = proofs_fd.open_dir_at_nofollow(proof_id) ?? return .None
+    defer std.os.DirFd.close_quiet(move proof_fd)
+    k2_std_copy_dir_files_at(work_proof_fd, proof_fd) ?? return .None
+    std.os.DirFd.sync(proofs_fd) ?? return .None
+    std.os.DirFd.sync(bundle_fd) ?? return .None
+    .Some(proof_id)
+}
+
+/// Promote `k2-std` and `sysroot.k2` from `dest_fd/staging_leaf` into `dest_fd`, returning the
+/// exact publish stage reached so rollback removes only entries this invocation actually renamed.
+priv fn k2_std_publish_fd(
+    dest_fd: std.os.DirFd,
+    clean_dir: str,
+    orig_id: Option<std.sys.FileId>,
+    staging_leaf: str,
+) -> K2StdPublishResult needs { std.os.Libc, std.sys.Fs } {
+    if !k2_std_is_single_leaf(staging_leaf) {
+        return K2StdPublishResult { stage: .None, err: Option<str>.Some("blood build --std-store: invalid staging directory name\n") }
+    }
+    if std.os.target() is .Windows | .Wasm {
+        if !k2_std_same_dir(clean_dir, orig_id) {
+            return K2StdPublishResult { stage: .None, err: Option<str>.Some("blood build --std-store: refusing to publish '$clean_dir' (destination changed during publication)\n") }
+        }
+        let staging = std.path.join_in(std.path.host_flavor(), clean_dir, staging_leaf)
+        let err1 = try { std.sys.Fs.rename("${staging}/k2-std", "$clean_dir/k2-std")?; Option<str>.None } catch {
+            std.sys.IoError { kind, .. } => Option<str>.Some("blood build --std-store: publish '$clean_dir': ${kind.message()}\n")
+        }
+        if err1 is Option.Some(why) { return K2StdPublishResult { stage: .None, err: Option<str>.Some(why) } }
+        if k2_std_sync_fd(dest_fd, clean_dir) is Option.Some(why) {
+            return K2StdPublishResult { stage: .StoreOnly, err: Option<str>.Some(why) }
+        }
+        let err2 = try { std.sys.Fs.rename("${staging}/$K2_MANIFEST_NAME", "$clean_dir/$K2_MANIFEST_NAME")?; Option<str>.None } catch {
+            std.sys.IoError { kind, .. } => Option<str>.Some("blood build --std-store: publish '$clean_dir': ${kind.message()}\n")
+        }
+        if err2 is Option.Some(why) { return K2StdPublishResult { stage: .StoreOnly, err: Option<str>.Some(why) } }
+        return K2StdPublishResult { stage: .StoreAndManifest, err: k2_std_sync_fd(dest_fd, clean_dir) }
+    }
+    let staging_fd = try { dest_fd.open_dir_at_nofollow(staging_leaf)? } catch {
+        std.os.Errno { .. } => return K2StdPublishResult { stage: .None, err: Option<str>.Some("blood build --std-store: staging directory changed or vanished\n") }
+    }
+    defer std.os.DirFd.close_quiet(move staging_fd)
+    if std_store_chmod_fd(staging_fd, .GroupOtherReadable) is Option.Some(why) {
+        return K2StdPublishResult { stage: .None, err: Option<str>.Some(why) }
+    }
+    let k2_bytes = std.bytes.of_str("k2-std")
+    let err1 = try { std.os.DirFd.rename_at_bytes(staging_fd, k2_bytes.view_of(), dest_fd, k2_bytes.view_of())?; Option<str>.None } catch {
+        std.os.Errno { code } => Option<str>.Some("blood build --std-store: publish '$clean_dir': ${std.sys.io_of(code, clean_dir).kind.message()}\n")
+    }
+    if err1 is Option.Some(why) { return K2StdPublishResult { stage: .None, err: Option<str>.Some(why) } }
+    if k2_std_sync_fd(dest_fd, clean_dir) is Option.Some(why) {
+        return K2StdPublishResult { stage: .StoreOnly, err: Option<str>.Some(why) }
+    }
+    // The manifest is the commit point, not merely the last write.
+    let man_bytes = std.bytes.of_str(K2_MANIFEST_NAME)
+    let err2 = try { std.os.DirFd.rename_at_bytes(staging_fd, man_bytes.view_of(), dest_fd, man_bytes.view_of())?; Option<str>.None } catch {
+        std.os.Errno { code } => Option<str>.Some("blood build --std-store: publish '$clean_dir': ${std.sys.io_of(code, clean_dir).kind.message()}\n")
+    }
+    if err2 is Option.Some(why) { return K2StdPublishResult { stage: .StoreOnly, err: Option<str>.Some(why) } }
+    K2StdPublishResult { stage: .StoreAndManifest, err: k2_std_sync_fd(dest_fd, clean_dir) }
+}
+
+priv fn k2_std_rmdir_if_same(clean_dir: str, orig_id: Option<std.sys.FileId>) needs { std.os.Libc } {
+    let .Some(want) = orig_id else { return }
+    let flavor = std.path.host_flavor()
+    let leaf = (try std.path.file_name_in(flavor, clean_dir)).ok() ?? return
+    let raw_parent = (try std.path.parent_in(flavor, clean_dir)).ok() ?? ""
+    let parent = if raw_parent == "" { "." } else { raw_parent }
+    let pfd = try { std.os.DirFd.open_dir(parent)? } catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move pfd)
+    let st = try { pfd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => return }
+    let meta = std.sys.stat_meta(st)
+    if (meta.kind is std.sys.FileKind.Dir) && meta.file_id() == .Some(want) {
+        let _ = try pfd.unlink_at(leaf, std.os.AT_REMOVEDIR)
+    }
+}
+
+/// Close the pinned `std-store` destination descriptor, cleaning only entries this invocation
+/// staged or published strictly through `dest_fd` on rollback so neither a symlink/directory swap
+/// at `clean_dir` nor a concurrent winning writer can be disturbed.
+priv fn k2_std_finish_dest(
+    move dest_fd: std.os.DirFd,
+    outcome: K2StdFinish,
+    clean_dir: str,
+    staging_leaf: str,
+    existed: K2StdExisted,
+    published: K2StdPublishStage,
+    orig_id: Option<std.sys.FileId>,
+) needs { std.os.Libc } {
+    if outcome is .Commit {
+        std.os.DirFd.close_quiet(move dest_fd)
+        return
+    }
+    let has_staging = staging_leaf != "" && k2_std_is_single_leaf(staging_leaf)
+    let touched_dest = (existed is .Created) || has_staging || !(published is .None)
+    if touched_dest && !(std.os.target() is .Windows | .Wasm) {
+        if (try dest_fd.borrow().fstat()).ok() is .Some(st) {
+            let mode = std.sys.stat_mode(st).to_u32() & 4095u32
+            if (mode & 448u32) != 448u32 {
+                let _ = try std.os.fchmod(dest_fd.raw_fd(), mode | 448u32)
+            }
+        }
+    }
+    if has_staging {
+        let _ = hc_make_dir_writable_at(dest_fd, staging_leaf)
+        let sbytes = std.bytes.of_str(staging_leaf)
+        let _ = try std.os.DirFd.remove_tree_at_bytes(dest_fd, sbytes.view_of())
+    }
+    // Unlink the manifest commit point before removing `k2-std` so readers never observe a
+    // dangling manifest and a concurrent writer cannot reuse `k2-std` before our unlink runs.
+    let remove_store: bool = match published {
+        .None => false
+        .StoreOnly => true
+        .StoreAndManifest => {
+            try { dest_fd.unlink_at(K2_MANIFEST_NAME, 0)?; true } catch {
+                std.os.Errno { code } => code == std.os.ENOENT
+            }
+        }
+    }
+    if remove_store {
+        let _ = hc_make_dir_writable_at(dest_fd, "k2-std")
+        let kbytes = std.bytes.of_str("k2-std")
+        let _ = try std.os.DirFd.remove_tree_at_bytes(dest_fd, kbytes.view_of())
+    }
+    if existed is .Created {
+        if std.os.target() is .Windows {
+            std.os.DirFd.close_quiet(move dest_fd)
+            k2_std_rmdir_if_same(clean_dir, orig_id)
+            return
+        }
+        // Keep `dest_fd` open across the identity check and `AT_REMOVEDIR` so `(dev, ino)`
+        // cannot be recycled before removal. `AT_REMOVEDIR` also refuses if non-empty.
+        k2_std_rmdir_if_same(clean_dir, orig_id)
+    }
+    std.os.DirFd.close_quiet(move dest_fd)
+}
+
+/// Build the shipped K2 library and seal it as a distribution. This path never opens a
+/// V1 store, creates a warm branch or seals a V1 segment: it stages the public std sources,
+/// hashes the exact row payloads, writes bounded frames and a genesis, and publishes the
+/// manifest last. Any refusal leaves the destination missing or empty as it was.
+fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: CliEnv) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.Unsupported, std.sys.IoError, std.os.Errno } {
+    if std_store_dest_refusal(mut disk, dir) is Option.Some(why) {
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' ($why); DIR is the output store (`blood build --std-store <OUT-DIR>`, not `blood build --std-store <SRC-DIR>` with `--db <OUT-DIR>` — reads std/ from '.'). Pass a missing or empty directory\n", code: 2u8 }
+    }
+    let discovered_opt: Option<blood.drive_core.PkgProgram> = try blood.drive_core.pkg_discover_for(mut disk, src, blood.drive_core.LoadPurpose.Ordinary)
+    let Option.Some(discovered) = discovered_opt else {
+        return blood.diag.Rendered { text: "blood build --std-store: run from the standard-library source checkout\n", code: 2u8 }
+    }
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: blood.PackageId.of_root("std"), trust: blood.PackageTrust.Std, allow_ffi: false, root: "std", entry: "", name: "std" },
+        blood.PkgMeta { id: blood.PackageId.of_root(""), trust: blood.PackageTrust.User, allow_ffi: false, root: "", entry: "" }
+    ]
+    let std_pkgs: Vec<blood.PkgMeta> = [blood.PkgMeta { id: blood.PackageId.of_root("std"), trust: blood.PackageTrust.Std, allow_ffi: false, root: "std", entry: "", name: "std" }]
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    let shipped = Set.new<str>()
+    for f in discovered.files {
+        if !std_store_ships(f.path) { continue }
+        let raw = match ing_read_checkout(mut disk, src, f.path, "${src}/${f.path}", Option<u64>.Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES))? {
+            CheckoutRead.Bytes { bytes } => bytes
+            CheckoutRead.Missing => fail NotFound {}
+            CheckoutRead.Refused { why } => fail blood.drive_core.IoFailed { path: "${f.path}: $why", code: std.os.EINVAL }
+        }
+        let text: str = match ing_utf8_at(raw) {
+            Result.Ok(value) => value,
+            Result.Err(at) => return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': ${ing_utf8_why(f.path, at)}\n", code: 1u8 },
+        }
+        let _ = shipped.insert_str_view(f.path)
+        ops.push(blood.ingest.DeltaOp.Upsert { unit: blood.ingest.SourceUnit { path: f.path.clone(), batch: f.batch.clone(), text } })
+    }
+    if ops.len() == 0 { return blood.diag.Rendered { text: "blood build --std-store: no standard-library sources\n", code: 2u8 } }
+    let cand = blood.ingest.stage_projected(blood.ingest.IngestDelta { pkgs: move pkgs, ops }, blood.ingest.CommitRule.WhenClean, ingest_workers())?
+    if cand.faults.len() != 0 {
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': ${cand.faults.len()} rejection(s) in std/ (first: ${cand.faults[0].path}); run `blood check std/`\n", code: 1u8 }
+    }
+    let files = k2_std_files(mut cand, shipped) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': the standard library rows are not a complete trusted capture\n", code: 1u8 }
+    if std_inline_test_refusal(dir, files) is Option.Some(why) {
+        return blood.diag.Rendered { text: why, code: 1u8 }
+    }
+    let paths: Vec<str> = []
+    for i in 0..files.len() { paths.push(files[i].path.clone()) }
+    let rows = query_std_rows(files)
+    let rows_digest = query_std_rows_digest(files)
+    let key = k2_row_key(env.identity.image, std_pkgs, paths, paths.len(), rows, rows_digest)
+    let bytes = query_std_cache_bytes(key, files) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': the row pack exceeds its bounds\n", code: 1u8 }
+    let clean_dir = std_store_trim_slashes(dir)
+    let existed = K2StdExisted.Existing
+    let dest_fd = try { k2_std_open_empty_dest(clean_dir, mut existed)? } catch {
+        K2StdDestFault { why } => return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' ($why)\n", code: 1u8 }
+    }
+    let orig_id = k2_std_fd_id(dest_fd)
+    let staging_leaf = ""
+    let published = K2StdPublishStage.None
+    let outcome = K2StdFinish.Rollback
+    defer { k2_std_finish_dest(move dest_fd, outcome, clean_dir, staging_leaf, existed, published, orig_id) }
+    if !k2_std_same_dir(clean_dir, orig_id) {
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' (destination changed during setup)\n", code: 1u8 }
+    }
+    staging_leaf = k2_std_make_staging_leaf(dest_fd)?
+    let key_hex = std.text.to_hex(blood_core.packed(key))
+    let staging = std.path.join_in(std.path.host_flavor(), clean_dir, staging_leaf)
+    let bundle = "${staging}/k2-std/$key_hex"
+    let path_raw = blood.store_v2.envelope(PATH_DOMAIN, blood_core.packed((key, paths.clone())))
+    let pack_digest = blood_core.digest(K2_PACK_DOMAIN, bytes.view_of())
+    let lib = QueryStd { dir: "", packages: std_pkgs.clone(), image: env.identity.image, key, paths: paths.clone(), files: Option<Vec<StdFile>>.Some(files), k2: true, rows, rows_digest, pack_digest, catalog: blood_core.ContentDigest.zero(), sources: blood_core.ContentDigest.zero() }
+    let path_count = paths.len()
+    let manifest = {
+        let work_base = k2_std_work_base_for(orig_id) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' (temporary scratch directory unavailable or matches std-store destination)\n", code: 1u8 }
+        let work_root = std.os.temp_dir(work_base, "k2-std-work")?
+        defer { let _ = try std.os.remove_all(work_root) }
+        let work_fd = std.os.DirFd.open_dir_nofollow(work_root)?
+        defer std.os.DirFd.close_quiet(move work_fd)
+        let bundle_fd = k2_std_create_bundle_dir(dest_fd, staging_leaf, key_hex)?
+        defer std.os.DirFd.close_quiet(move bundle_fd)
+        k2_std_write_new_at(bundle_fd, "std.pack", bytes.view_of())?
+        k2_std_write_new_at(bundle_fd, "std.paths", path_raw.view_of())?
+        if k2_std_sync_fd(bundle_fd, bundle) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+        let (table, names, sources) = k2_std_build_genesis_at_fd(lib, bundle_fd, work_root) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': the K2 genesis did not verify\n", code: 1u8 }
+        let catalog = blood_core.digest(STD_NAMES_DOMAIN, names.view_of())
+        let sources_digest = blood_core.digest(STD_SOURCES_DOMAIN, sources.view_of())
+        lib.catalog = catalog
+        lib.sources = sources_digest
+        let seal = k2_std_key(env.identity.image, std_pkgs, paths, paths.len(), rows, rows_digest, pack_digest, catalog, sources_digest, key)
+        // Certify the exact genesis through the same clean library question every project
+        // asks, inside a disposable scratch directory outside `clean_dir`, then copy the
+        // verified proof files strictly into pinned `bundle_fd`.
+        let q = qv2_request("", .Check { names: [] }, env.identity)
+        q.copy_answers = false
+        q.upstream = Option<blood_core.ContentDigest>.Some(key)
+        let names_map = Map.new<blood.PackageId, str>()
+        for i in 0..std_pkgs.len() { names_map.insert(std_pkgs[i].id, std_pkgs[i].root.clone()) }
+        qv2_pkg_parameters(names_map, std_pkgs, std_pkgs, mut q)
+        q.scope = .Default(q.durable.clone())
+        let target = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple(), runtime: table.summary.runtime.clone() }
+        q.parameters.insert(blood.query.close_target_key(), blood_core.packed(target))
+        if k2_std_proofs_at_fd(lib, bundle_fd, work_root, work_fd, q) is .None {
+            return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': the K2 library did not certify clean\n", code: 1u8 }
+        }
+        let closed_std = match k2_std_archive_at_fd(lib, bundle_fd, work_root, q, table.summary.runtime, env.identity.emitter, move sources) {
+            .Ok(reused) => reused
+            .Err(why) => return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': std archive: $why\n", code: 1u8 }
+        }
+        let dev_runtime = match k2_std_dev_runtime_at_fd(lib, bundle_fd, bundle, work_root, q, table.summary.runtime, env.identity.emitter, move closed_std) {
+            .Ok(opt) => opt
+            .Err(why) => return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': dev runtime: $why\n", code: 1u8 }
+        }
+        K2StdManifest {
+            key: seal, row_key: key, image: env.identity.image, packages: move std_pkgs, paths: move paths, files: path_count, rows, rows_digest,
+            pack_digest, catalog, sources: sources_digest,
+            form_version: blood.query.FORM_VERSION, wal_format: blood.store_v2.WAL_FORMAT,
+            dev_runtime,
+        }
+    }
+    {
+        let staging_fd = dest_fd.open_dir_at_nofollow(staging_leaf)?
+        defer std.os.DirFd.close_quiet(move staging_fd)
+        {
+            let store_fd = staging_fd.open_dir_at_nofollow("k2-std")?
+            defer std.os.DirFd.close_quiet(move store_fd)
+            let bundle_fd = store_fd.open_dir_at_nofollow(key_hex)?
+            defer std.os.DirFd.close_quiet(move bundle_fd)
+            if k2_std_sync_fd(bundle_fd, bundle) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+            if k2_std_sync_fd(store_fd, "${staging}/k2-std") is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+        }
+        let manifest_raw = k2_manifest_bytes(manifest)
+        k2_std_write_new_at(staging_fd, K2_MANIFEST_NAME, manifest_raw.view_of())?
+        if k2_std_sync_fd(staging_fd, staging) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    }
+    // Readers may race the publication: every payload is group- and world-readable and
+    // every directory traversable before the manifest names it, so a concurrent non-owner
+    // reader never meets a `0600` file. Write bits stay until after the rename because
+    // APFS refuses to rename a directory that is no longer writable.
+    if !k2_std_same_dir(clean_dir, orig_id) {
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to publish '$dir' (destination changed during staging)\n", code: 1u8 }
+    }
+    let pub_res = k2_std_publish_fd(dest_fd, clean_dir, orig_id, staging_leaf)
+    published = pub_res.stage
+    if pub_res.err is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    if staging_leaf != "" && k2_std_is_single_leaf(staging_leaf) {
+        let sbytes = std.bytes.of_str(staging_leaf)
+        let removed = try { std.os.DirFd.remove_tree_at_bytes(dest_fd, sbytes.view_of())?; true } catch { std.os.Errno { .. } => false }
+        if removed { staging_leaf = "" }
+    }
+    // Seal strictly through `dest_fd` once both renames landed, then verify `clean_dir` still
+    // names the bound directory before reporting success.
+    if seal_published_std_store_fd(dest_fd, "k2-std", K2_MANIFEST_NAME) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    if k2_std_sync_fd(dest_fd, clean_dir) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    if !k2_std_same_dir(clean_dir, orig_id) {
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to commit '$dir' (destination changed during publication)\n", code: 1u8 }
+    }
+    outcome = K2StdFinish.Commit
+    let doc: Option<blood.diag.HumanDoc> = if env.fmt is .Tty { .Some(.Clean { verb: "sealed", subject: "std-store", extra: "${view_count_word(path_count, "source file", "source files")} · $dir" }) } else { .None }
+    blood.diag.Rendered { text: "std-store: $path_count source files sealed in a K2 sysroot at $dir\n", code: 0, doc }
+}

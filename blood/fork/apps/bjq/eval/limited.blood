@@ -1,0 +1,928 @@
+/// Sinks, continuations, quantifiers, and the limited pipeline walker for `eval.blood`.
+namespace bjq;
+
+// ---------------------------------------------------------------- the limited evaluator
+
+/// One slot of the limited walker's continuation: the node that runs next, the lexical frame it
+/// was written in, and — for an `as` binding — the arena slot holding the input its body sees.
+/// All three are plain data, so a streamed `as` can splice a prefix in front of the tail without
+/// cloning a pattern or a value.
+@derive(Copy)
+priv struct Cont {
+    priv id: NodeId,
+    priv env: u64,
+    priv kind: ContKind,
+}
+
+/// No-op `Stdio` layer for buffer-only `EvalSink` runs (`limit`/`first`/`nth`/`isempty` called
+/// from `eval_into`), which never touch stdout and keep `eval_into` free of `Stdio`.
+priv layer DiscardStdio: std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { let _ = into.len(); 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes.len }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes.len }
+    fn eprintln(s: str) { let _ = s.len }
+    fn is_tty(fd: i32) -> bool { let _ = fd; false }
+}
+
+/// The continuation decides when to stop. The sink decides what to keep:
+/// whole values, just a count, or a bounded buffer of output bytes.
+@derive(Copy)
+priv enum SinkMode { Collect, Last, Count, Truthy, Add, Stdout }
+
+priv struct EvalSink {
+    priv mode: SinkMode,
+    priv items: buf<Value>,
+    priv fmt: Format,
+    priv style: EmitStyle,
+    priv unbuffered: bool,
+    priv produced: bool,
+    priv last_truthy: bool,
+    priv count: u64,
+    priv track_count_depth: bool = false,
+    priv max_count_depth: u64 = 0,
+    priv add_folds: Vec<AddFold> = [],
+    priv out: std.bytes.Bytes,
+}
+
+@inline
+priv fn sink_buf(move items: buf<Value>) -> EvalSink {
+    EvalSink {
+        mode: .Collect,
+        items,
+        fmt: Format { compact: true, sorted: false, zero: false },
+        style: EmitStyle.Json,
+        unbuffered: false,
+        produced: false,
+        last_truthy: false,
+        count: 0u64,
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+@inline
+priv fn sink_len(s: EvalSink) -> u64 {
+    if s.mode is .Collect { s.items.len() } else { s.count }
+}
+
+@inline
+priv fn limit_reached(count: u64, stop: Option<u64>) -> bool {
+    stop is .Some(limit) && count >= limit
+}
+
+@inline
+priv fn sink_reached(s: EvalSink, stop: Option<u64>) -> bool {
+    stop is .Some(limit) && sink_len(s) >= limit
+}
+
+@inline
+priv fn checked_count_add(a: u64, b: u64) -> u64 fails { Fault } {
+    try { std.u64.checked_add(a, b)? } catch { _ => fail runtime("array length overflow") }
+}
+
+/// Adds `n` to a `.Count` sink, saturating `s.count` at `std.u64.MAX` before failing so an
+/// enclosing `try ... catch empty` keeps the pre-overflow prefix count.
+@inline
+priv fn sink_add_count(mut s: EvalSink, n: u64) fails { Fault } {
+    if n > std.u64.MAX - s.count {
+        s.count = std.u64.MAX
+        fail runtime("array length overflow")
+    }
+    s.count += n
+}
+
+priv fn record_count_depth_owned(mut s: EvalSink, move v: Value) fails { Fault } {
+    let (cv, d) = check_owned_depth_measured(move v, MAX_TREE_DEPTH)?
+    if d > s.max_count_depth { s.max_count_depth = d }
+    drop_value_iter(move cv)
+}
+
+@inline
+priv fn record_count_depth_shallow(mut s: EvalSink) {
+    if s.track_count_depth && FAST_WALK_DEPTH - 1 > s.max_count_depth {
+        s.max_count_depth = FAST_WALK_DEPTH - 1
+    }
+}
+
+/// Records one borrowed value in a `.Count` sink without cloning shallow values.
+@inline
+priv fn sink_count_borrowed(mut s: EvalSink, v: Value) fails { Fault } {
+    if s.track_count_depth && (v is .List | .Object) && has_depth_at_least(v, FAST_WALK_DEPTH) {
+        record_count_depth_owned(mut s, clone_value(v))?
+    } else {
+        record_count_depth_shallow(mut s)
+    }
+    s.count = checked_count_add(s.count, 1)?
+}
+
+@inline
+priv fn has_take_cont(conts: Vec<Cont>, at: u64) -> bool {
+    for i in at..conts.len() {
+        if conts[i].kind is .Take { return true }
+    }
+    false
+}
+
+/// Monotonic progress across `sink` and only the enclosing `.Take` / finite `.Skip` continuations
+/// in `conts[at..]`, so an inner `limit`/`skip` inside a generator body (such as
+/// `limit(1; repeat(limit(1; 1) | empty))`) cannot reset the outer runaway-loop guard.
+@inline
+priv fn outer_bound_progress(ast: Ast, conts: Vec<Cont>, at: u64, sink: EvalSink) -> u64 {
+    let p = sink_len(sink)
+    for i in at..conts.len() {
+        match conts[i].kind {
+            .Take { slot } => p = p.wrapping_sub(ast.counters[slot]),
+            .Skip { slot, want: .Some(w) } => {
+                let seen = ast.counters[slot]
+                p = p.wrapping_add(if seen < w { seen } else { w })
+            },
+            _ => (),
+        }
+    }
+    p
+}
+
+priv fn sink_push(mut s: EvalSink, move v: Value) needs { std.sys.Stdio } fails { Fault } {
+    match s.mode {
+        .Collect => { s.items.push(move v); return },
+        .Last => {
+            if s.items.len() != 0 { drop_value_iter(s.items.pop()) }
+            s.items.push(move v)
+            s.count = std.u64.saturating_add(s.count, 1)
+            return
+        },
+        .Count => {
+            if s.track_count_depth && (v is .List | .Object) && has_depth_at_least(v, FAST_WALK_DEPTH) {
+                record_count_depth_owned(mut s, move v)?
+            } else {
+                record_count_depth_shallow(mut s)
+                drop_value_iter(move v)
+            }
+            s.count = checked_count_add(s.count, 1)?
+            return
+        },
+        .Truthy => {
+            let ok = truthy(v)
+            drop_value_iter(move v)
+            if ok { s.count += 1 }
+            return
+        },
+        .Add => {
+            add_fold_push(mut s.add_folds[0], move v)?
+            s.count = std.u64.saturating_add(s.count, 1)
+            return
+        },
+        .Stdout => (),
+    }
+    let is_true = write_result_owned(mut s.out, move v, s.fmt, s.style)?
+    s.produced = true
+    s.last_truthy = is_true
+    s.count = s.count + 1u64
+    if s.out.len() >= std.io.STDOUT_BUFFER_BYTES || s.unbuffered {
+        if s.out.len() > 0u64 {
+            write_stdout(s.out.view_of())?
+            s.out.clear()
+        }
+    }
+}
+
+/// Runs `eval_limited` into a plain `buf<Value>` without requiring `Stdio` at callers.
+priv fn eval_limited_buf(
+    mut ast: Ast,
+    id: NodeId,
+    v: Value,
+    stop: Option<u64>,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let taken: buf<Value> = move out
+    out = std.buf.new<Value>()
+    let sink: EvalSink = sink_buf(move taken)
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            eval_limited(mut ast, id, v, stop, mut sink)?
+            Option.None
+        } catch {
+            Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg, path } },
+        }
+    }
+    out = move sink.items
+    if failed is Option.Some(err) { fail err }
+}
+
+/// Runs a streamed quantifier: every value `gen` makes (`.[]` of the input when absent)
+/// runs through `cond`, and the walk stops at the first output `mode` keeps. The one-slot sink
+/// is the stopping rule: a kept value fills it, so `any(repeat(true); .)` and
+/// `any(recurse(.+1); . > 3)` answer at once instead of running the generator out.
+priv fn quantifier_limited(
+    mut ast: Ast,
+    gen: Option<NodeId>,
+    cond: Option<NodeId>,
+    mode: ProbeMode,
+    slot: u64,
+    v: Value,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let conts: Vec<Cont> = Vec.with_capacity(2u64)
+    if cond is .Some(c) { conts.push(Cont { id: c, env: ast.cur, kind: ContKind.Step }) }
+    conts.push(Cont { id: NodeId { raw: 0u64 }, env: ast.cur, kind: ContKind.Probe { mode, slot } })
+    match gen {
+        Option.Some(g) => eval_stage_limited(mut ast, g, conts, 0u64, v, .Some(1u64), mut sink)?,
+        Option.None => iterate_limited(mut ast, v, false, conts, 0u64, 0u64, .Some(1u64), mut sink)?,
+    }
+}
+
+/// The quantifier's answer where the caller has no `Stdio` of its own (`eval_into`'s builtin
+/// dispatch): a buffer sink under the same `DiscardStdio` layer `eval_limited_buf` uses.
+priv fn quantifier_answer(
+    mut ast: Ast,
+    gen: Option<NodeId>,
+    cond: Option<NodeId>,
+    mode: ProbeMode,
+    slot: u64,
+    v: Value,
+) -> bool needs { QueryHost } fails { Fault } {
+    let prev: u64 = ast.cur
+    let sink: EvalSink = sink_buf(std.buf.new<Value>())
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            quantifier_limited(mut ast, gen, cond, mode, slot, v, mut sink)?
+            Option.None
+        } catch {
+            Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg, path } },
+        }
+    }
+    ast.cur = prev
+    let found: bool = sink_len(sink) > 0u64
+    if failed is Option.Some(err) { fail err }
+    found
+}
+
+/// `IN(s)`: one value of `s` equal to the input, stopping at the first match.
+priv fn in_one_answer(mut ast: Ast, s: NodeId, v: Value) -> bool needs { QueryHost } fails { Fault } {
+    let slot: u64 = ast.binds.len()
+    ast.binds.push(clone_value(v))
+    defer { truncate_vec_values_iter(mut ast.binds, slot) }
+    quantifier_answer(mut ast, .Some(s), .None, ProbeMode.Equals, slot, v)?
+}
+
+/// `IN(src; s)`: jq's `any(src == s; .)`, which asks the second filter first and the source
+/// again for each of its values, stopping at the first equal pair. That order is why
+/// `IN(1/0; empty)` is `false` rather than a division error.
+priv fn in_two_answer(mut ast: Ast, src: NodeId, s: NodeId, v: Value) -> bool needs { QueryHost } fails { Fault } {
+    let prev: u64 = ast.cur
+    let slot: u64 = ast.binds.len()
+    ast.binds.push(clone_value(v))
+    let conts: Vec<Cont> = Vec.with_capacity(1u64)
+    conts.push(Cont { id: src, env: ast.cur, kind: ContKind.ProbeAgainst { slot } })
+    let sink: EvalSink = sink_buf(std.buf.new<Value>())
+    let failed: Option<Fault> = provide { DiscardStdio } {
+        try {
+            eval_stage_limited(mut ast, s, conts, 0u64, v, .Some(1u64), mut sink)?
+            Option.None
+        } catch {
+            Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg, path } },
+        }
+    }
+    ast.cur = prev
+    truncate_vec_values_iter(mut ast.binds, slot)
+    let found: bool = sink_len(sink) > 0u64
+    if failed is Option.Some(err) { fail err }
+    found
+}
+
+/// What a streamed quantifier keeps: the first truthy condition output (`any`), the first
+/// falsey one (`all`), or the first output equal to `ast.binds[slot]` (`IN`).
+@derive(Copy)
+priv enum ProbeMode {
+    Truthy,
+    Falsey,
+    Equals,
+}
+
+/// What a continuation slot does with a value that reaches it.
+@derive(Copy)
+priv enum ContKind {
+    Step,
+    Bind { bind_input: u64 },
+    /// One initial value of a streamed `foreach`; the original input lives in `ast.binds[slot]`.
+    ForeachInit { slot: u64 },
+    /// One item of a streamed `foreach`: the carried state lives in `ast.folds[fold]`.
+    Foreach { fold: u64 },
+    /// One update value of a streamed `foreach`: stores the new state and runs `extract`.
+    ForeachExtract { fold: u64, extract: Option<NodeId> },
+    /// One initial value of a streamed `reduce`; the original input lives in `ast.binds[slot]`.
+    ReduceInit { slot: u64 },
+    Reduce { fold: u64 },
+    Add { fold: u64 },
+    Event { slot: u64 },
+    Parameter { slot: u64, func: u64, frame: u64, next: u64 },
+    Argument { slot: u64 },
+    Second { slot: u64, first: u64 },
+    Third { first: u64, second: u64 },
+    Combine { slot: u64, rhs: u64 },
+    RecordKey { slot: u64, entry: u64 },
+    RecordValue { slot: u64, entry: u64, key: u64 },
+    Truth,
+    Debug,
+    Assign { path: NodeId, op: AssignOp, slot: u64 },
+    /// Marks exit from a `try`/`?` body so errors from downstream pipe stages escape `try`.
+    TryExit { token: u64 },
+    /// Filters truthy values from the left side of streamed `a // b`, latching `ast.alt_seen[flag]`.
+    Alt { flag: u64 },
+    /// Keeps a value that decides a streamed `any`/`all`/`IN` (see `quantifier_limited`); the
+    /// first kept value fills the one-slot sink and stops the generator.
+    Probe { mode: ProbeMode, slot: u64 },
+    /// Tests the values `id` makes from `ast.binds[slot]` (the original input) against the
+    /// value that reaches this slot: `IN/2` asks `s` first and re-evaluates `src` for each of
+    /// its values, exactly jq's `any(src == s; .)`.
+    ProbeAgainst { slot: u64 },
+    /// Forward the captured path for each truthy output of the path predicate.
+    KeepBound { slot: u64 },
+    /// Drops the first `want` values of a streamed `skip(n; f)`, counting in `ast.counters[slot]`.
+    Skip { slot: u64, want: Option<u64> },
+    Take { slot: u64 },
+    /// One row of a streamed `JOIN`: pairs it with `ast.binds[slot]` (the index object) and runs
+    /// `join_expr` (or emits the pair) into the rest of the pipe.
+    JoinRow { slot: u64, idx_expr: NodeId, join_expr: Option<NodeId> },
+    /// Resumes a suspended path generator sub-operand for one yielded value.
+    PathOperand { slot: u64 },
+    /// One yielded key of a streamed computed object pattern key in `ast.pat_keys[slot]`.
+    PatternKey { slot: u64 },
+}
+
+/// Every step of a pipe chain paired with the lexical frame it is written in.
+priv fn conts_of(ast: Ast, ids: Vec<NodeId>) -> Vec<Cont> {
+    let out: Vec<Cont> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        out.push(Cont { id: ids[i], env: ast.cur, kind: ContKind.Step })
+    }
+    out
+}
+
+/// `pre` spliced in front of `tail[at..]`: the continuation a streamed `as` expression hands
+/// each of its values to.
+priv fn conts_prefix(pre: Cont, tail: Vec<Cont>, at: u64) -> Vec<Cont> {
+    let out: Vec<Cont> = Vec.with_capacity(1u64 + tail.len() - at)
+    out.push(pre)
+    for i in at..tail.len() { out.push(tail[i]) }
+    out
+}
+
+/// The empty continuation: a stage whose values go straight onto its own output buffer.
+priv fn no_conts() -> Vec<Cont> { Vec.new() }
+
+/// The one stopping rule behind `limit`/`first`/`nth`/`isempty`: evaluate `id` against `v` and
+/// stop once `sink_len` reaches `stop` (`None` leaves the sink unbounded). `stop` is a target count
+/// in the sink itself, and
+/// only the pipe stages of this one evaluation ever see `out`, so a `[...]`, `{...}`, `reduce` or
+/// a call's arguments — buffers of their own, always filled by the plain [[eval_into]] — can
+/// never be cut short, and a fault caught by `try` can never be mistaken for a full sink.
+priv fn eval_limited(
+    mut ast: Ast,
+    id: NodeId,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    observe_value_depth(mut ast, v)
+    let empty: Vec<Cont> = no_conts()
+    eval_stage_limited(mut ast, id, empty, 0u64, v, stop, mut sink)?
+}
+
+/// Runs `conts[at]`, `conts[at + 1]`, ... against one value, restoring each slot's lexical frame
+/// before it runs. A step that makes exactly one value stays in this loop, so a 50,000-term
+/// `.a.b.c...` chain never grows the call stack.
+/// Owned .field step: extracts or nulls without a temporary output buffer.
+priv fn field_pure_owned(move input: Value, name: str, optional: bool) -> Option<Value> fails { Fault } {
+    match move input {
+        .Object(obj) => {
+            let ks = move obj.keys
+            let vs = move obj.values
+            let idx = move obj.index
+            match obj_parts_find_idx(ks, idx, name) {
+                Option.Some(i) => {
+                    let got: Value = take_slot(mut vs, i)
+                    drop_value_iter(list_of(move vs))
+                    Option.Some(move got)
+                },
+                Option.None => {
+                    drop_value_iter(list_of(move vs))
+                    Option.Some(Value.Null)
+                },
+            }
+        },
+        .Null => Option.Some(Value.Null),
+        .List { items } => {
+            drop_value_iter(list_of(move items))
+            if !optional { fail_field_type("array", name)? }
+            Option.None
+        },
+        .Bool { .. } => {
+            if !optional { fail_field_type("boolean", name)? }
+            Option.None
+        },
+        .Number { .. } => {
+            if !optional { fail_field_type("number", name)? }
+            Option.None
+        },
+        .Str { .. } => {
+            if !optional { fail_field_type("string", name)? }
+            Option.None
+        },
+    }
+}
+
+/// Owned .[i] step: extracts or nulls without a temporary output buffer.
+priv fn index_pure_owned(move input: Value, index: i64, optional: bool) -> Option<Value> fails { Fault } {
+    match move input {
+        .List { items } => {
+            let b = move items
+            match resolve_index(b.len(), index) {
+                Option.Some(at) => {
+                    let got: Value = take_slot(mut b, at)
+                    drop_value_iter(list_of(move b))
+                    Option.Some(move got)
+                },
+                Option.None => {
+                    drop_value_iter(list_of(move b))
+                    Option.Some(Value.Null)
+                },
+            }
+        },
+        .Null => Option.Some(Value.Null),
+        .Object(obj) => {
+            let ks = move obj.keys
+            let vs = move obj.values
+            drop_object_buffers(move ks, move vs)
+            if !optional { fail_index_i64_type("object", index)? }
+            Option.None
+        },
+        .Bool { .. } => {
+            if !optional { fail_index_i64_type("boolean", index)? }
+            Option.None
+        },
+        .Number { .. } => {
+            if !optional { fail_index_i64_type("number", index)? }
+            Option.None
+        },
+        .Str { .. } => {
+            if !optional { fail_index_i64_type("string", index)? }
+            Option.None
+        },
+    }
+}
+
+/// Evaluates one pure pipe step on an owned value with no output buffer allocation.
+priv fn pure_step_owned(mut ast: Ast, id: NodeId, move cur: Value) -> Option<Value> fails { Fault } {
+    match ast.nodes[id.raw] {
+        Node.Identity => Option.Some(move cur),
+        Node.Literal { value } => {
+            drop_value_iter(move cur)
+            Option.Some(clone_value(value))
+        },
+        Node.Var { index } => {
+            drop_value_iter(move cur)
+            Option.Some(clone_value(ast.vars[index].value))
+        },
+        Node.EnvVar { levels, slot } => {
+            drop_value_iter(move cur)
+            let fr = frame_at(ast, levels)
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            Option.Some(clone_value(ast.frames[fr].vars[slot]))
+        },
+        Node.Field { name, optional } => field_pure_owned(move cur, name, optional)?,
+        Node.Index { index, optional } => index_pure_owned(move cur, index, optional)?,
+        Node.Slice { from, to, optional } => {
+            let res: Result<Option<Value>, Fault> = try {
+                .Ok(slice_one_raw(cur, from, to, .None, optional)?)
+            } catch { err => .Err(err) }
+            drop_value_iter(move cur)
+            match move res { .Ok(v) => move v, .Err(err) => fail err }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn eval_pipe_owned_limited(
+    mut ast: Ast,
+    conts: Vec<Cont>,
+    at: u64,
+    move init: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let cur_at: u64 = at
+    if cur_at < conts.len() && conts[cur_at].kind is .Step {
+        if ast.nodes[conts[cur_at].id.raw] is .Call { op, arg: .None } && type_pick_of_builtin(op) is .Some(which) {
+            if !type_pick_holds(which, init) { return }
+            cur_at += 1
+        }
+    }
+    let cur: Value = move init
+    loop {
+        if sink_reached(sink, stop) { return }
+        if cur_at >= conts.len() { sink_push(mut sink, move cur)?; return }
+        let cont: Cont = conts[cur_at]
+        let prev: u64 = ast.cur
+        ast.cur = cont.env
+        match cont.kind {
+            ContKind.Bind { bind_input } => {
+                let failed: Option<Fault> = try {
+                    run_bind_limited(mut ast, cont, bind_input, conts, cur_at + 1u64, cur, stop, mut sink)?
+                    Option.None
+                } catch {
+                    Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+                }
+                ast.cur = prev
+                if failed is Option.Some(err) { fail err }
+                return
+            },
+            ContKind.Assign { path, op, slot } => {
+                defer { ast.cur = prev }
+                let original = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let res: Result<Value, Fault> = try {
+                    .Ok(assign_value(mut ast, path, op, original, cur)?)
+                } catch { err => .Err(err) }
+                ast.binds[slot] = move original
+                match move res {
+                    .Ok(next_v) => cur = move next_v,
+                    .Err(err) => fail err,
+                }
+                observe_value_depth(mut ast, cur)
+                cur_at += 1
+            },
+            ContKind.Parameter { slot, func, frame, next } => {
+                let saved = ast.frames[frame].vars.len()
+                ast.frames[frame].vars.push(move cur)
+                defer { ast.cur = prev; truncate_vec_values_iter(mut ast.frames[frame].vars, saved) }
+                let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let failed: Option<Fault> = try {
+                    call_arguments(mut ast, func, frame, next, input, conts, cur_at + 1, stop, mut sink)?
+                    .None
+                } catch { err => .Some(err) }
+                ast.binds[slot] = move input
+                if failed is .Some(err) { fail err }
+                return
+            },
+            ContKind.Argument { slot } => {
+                defer { ast.cur = prev }
+                apply_argument(mut ast, cont.id, slot, move cur, conts, cur_at + 1, stop, mut sink)?
+                return
+            },
+            ContKind.Second { slot, first } => {
+                defer { ast.cur = prev }
+                second_argument(mut ast, cont.id, slot, first, move cur, conts, cur_at + 1, stop, mut sink)?
+                return
+            },
+            ContKind.Third { first, second } => {
+                if ast.nodes[cont.id.raw] is .Call3 { op: .Range, .. } {
+                    defer { ast.cur = prev }
+                    let low = clone_value(ast.binds[first])
+                    let high = clone_value(ast.binds[second])
+                    emit_range(mut ast, low, high, cur, conts, cur_at + 1, stop, mut sink)?
+                    return
+                }
+                ast.cur = prev
+                cur = fma_value(cur, ast.binds[second], ast.binds[first])?
+                cur_at += 1
+            },
+            ContKind.Combine { slot, rhs } => {
+                ast.cur = prev
+                cur = combine_value(mut ast, cont.id, slot, cur, rhs)?
+                cur_at += 1
+            },
+            ContKind.RecordKey { slot, entry } => {
+                defer { ast.cur = prev }
+                record_key(mut ast, cont.id, slot, entry, move cur, conts, cur_at + 1, stop, mut sink)?
+                return
+            },
+            ContKind.RecordValue { slot, entry, key } => {
+                defer { ast.cur = prev }
+                let row = ObjAccum.from_value(ast.binds[slot + 1])
+                insert_field(mut row, ast.binds[key], move cur)?
+                let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let failed: Option<Fault> = try {
+                    record_stage(mut ast, cont.id, entry + 1, move row, input, conts, cur_at + 1, stop, mut sink)?
+                    .None
+                } catch { err => .Some(err) }
+                ast.binds[slot] = move input
+                if failed is .Some(err) { fail err }
+                return
+            },
+            ContKind.Truth => {
+                ast.cur = prev
+                cur = .Bool(truthy(cur))
+                cur_at += 1
+            },
+            ContKind.Debug => {
+                ast.cur = prev
+                debug_line(mut ast, cur)
+                return
+            },
+            ContKind.Event { slot } => {
+                ast.cur = prev
+                let .Some(value) = event_step(mut ast.events[slot], cur)? else { return }
+                observe_value_depth(mut ast, value)
+                cur = move value
+                cur_at += 1
+            },
+            .ReduceInit { slot } => {
+                defer { ast.cur = prev }
+                run_reduce_init_limited(mut ast, cont, slot, conts, cur_at + 1, move cur, stop, mut sink)?
+                return
+            },
+            ContKind.Reduce { fold } => {
+                defer { ast.cur = prev }
+                reduce_row(mut ast, cont.id, fold, move cur)?
+                return
+            },
+            ContKind.Add { fold } => {
+                ast.cur = prev
+                let acc = Fold.take_value(mut ast.folds[fold])
+                let next = try { value_add_owned(move acc, move cur)? } catch {
+                    err => {
+                        Fold.put_value(mut ast.folds[fold], .Null)
+                        fail err
+                    },
+                }
+                if ast.max_depth_ub > ast.folds[fold].acc_ub {
+                    ast.folds[fold].acc_ub = ast.max_depth_ub
+                }
+                Fold.put_value(mut ast.folds[fold], move next)
+                return
+            },
+            .ForeachInit { slot } => {
+                defer { ast.cur = prev }
+                run_foreach_init_limited(mut ast, cont, slot, conts, cur_at + 1, move cur, stop, mut sink)?
+                return
+            },
+            ContKind.Foreach { fold } => {
+                let failed: Option<Fault> = try {
+                    run_foreach_limited(mut ast, cont, fold, conts, cur_at + 1u64, move cur, stop, mut sink)?
+                    Option.None
+                } catch {
+                    Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+                }
+                ast.cur = prev
+                if failed is Option.Some(err) { fail err }
+                return
+            },
+            .ForeachExtract { fold, extract } => {
+                defer { ast.cur = prev }
+                run_foreach_extract(mut ast, fold, extract, conts, cur_at + 1, move cur, stop, mut sink)?
+                return
+            },
+            ContKind.TryExit { token } => {
+                let step_in = move cur
+                cur = .Null
+                let failed: Option<Fault> = try {
+                    eval_pipe_owned_limited(mut ast, conts, cur_at + 1u64, move step_in, stop, mut sink)?
+                    Option.None
+                } catch {
+                    Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+                }
+                ast.cur = prev
+                if failed is Option.Some(err) {
+                    if err.kind is FaultKind.Runtime {
+                        match ast.try_escape {
+                            Option.Some(e) => if token < e { ast.try_escape = Option.Some(token) },
+                            Option.None => ast.try_escape = Option.Some(token),
+                        }
+                    }
+                    fail err
+                }
+                return
+            },
+            ContKind.Alt { flag } => {
+                ast.cur = prev
+                if truthy(cur) {
+                    ast.alt_seen[flag] = true
+                    cur_at = cur_at + 1u64
+                } else {
+                    return
+                }
+            },
+            ContKind.Probe { mode, slot } => {
+                ast.cur = prev
+                let keep: bool = match mode {
+                    ProbeMode.Truthy => truthy(cur),
+                    ProbeMode.Falsey => !truthy(cur),
+                    ProbeMode.Equals => value_eq(cur, ast.binds[slot]),
+                }
+                if !keep { return }
+                cur_at = cur_at + 1u64
+            },
+            ContKind.ProbeAgainst { slot } => {
+                // IN(src; s) is any(src == s; .). Both s and src can be infinite.
+                let input = std.mem.replace(mut ast.binds[slot], Value.Null)
+                let probe = ast.binds.len()
+                ast.binds.push(clone_value(cur))
+                let res: Result<bool, Fault> = try {
+                    .Ok(quantifier_answer(mut ast, .Some(cont.id), .None, ProbeMode.Equals, probe, input)?)
+                } catch { err => .Err(err) }
+                truncate_vec_values_iter(mut ast.binds, probe)
+                ast.binds[slot] = move input
+                ast.cur = prev
+                match move res {
+                    .Ok(matched) => if !matched { return },
+                    .Err(err) => fail err,
+                }
+                cur_at += 1
+            },
+            ContKind.KeepBound { slot } => {
+                ast.cur = prev
+                if !truthy(cur) { return }
+                cur = clone_value(ast.binds[slot])
+                cur_at += 1
+            },
+            .Take { slot } => {
+                ast.cur = prev
+                ast.counters[slot] -= 1
+                if ast.counters[slot] == 0 {
+                    let step_in = move cur
+                    cur = .Null
+                    try {
+                        eval_pipe_owned_limited(mut ast, conts, cur_at + 1, move step_in, stop, mut sink)?
+                    } catch {
+                        err => {
+                            if !(err.kind is .Cut) { ast.counters[slot] = 1 }
+                            fail err
+                        },
+                    }
+                    fail cut(slot)
+                }
+                cur_at += 1
+            },
+            ContKind.Skip { slot, want } => {
+                ast.cur = prev
+                let seen: u64 = ast.counters[slot]
+                ast.counters[slot] = seen + 1u64
+                if !limit_reached(seen, want) { return }
+                cur_at = cur_at + 1u64
+            },
+            ContKind.JoinRow { slot, idx_expr, join_expr } => {
+                let failed: Option<Fault> = try {
+                    run_join_row(mut ast, slot, idx_expr, join_expr, conts, cur_at + 1u64, move cur, stop, mut sink)?
+                    Option.None
+                } catch {
+                    Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+                }
+                ast.cur = prev
+                if failed is Option.Some(err) { fail err }
+                return
+            },
+            ContKind.PathOperand { slot } => {
+                defer { ast.cur = prev }
+                run_path_operand(mut ast, slot, move cur)?
+                if path_operand_done(ast, slot) {
+                    sink_push(mut sink, .Null)?
+                }
+                return
+            },
+            ContKind.PatternKey { slot } => {
+                defer { ast.cur = prev }
+                run_pat_key_limited(mut ast, slot, move cur, conts, cur_at + 1, stop, mut sink)?
+                return
+            },
+            ContKind.Step => {
+                if !is_pure_step(ast, cont.id) {
+                    if !ast.effects && cur_at + 1 < conts.len() && conts[cur_at + 1].kind is .Step
+                        && is_fused_array_add(ast, cont.id, conts[cur_at + 1].id)
+                    {
+                        let body = array_body_of(ast, cont.id)
+                        let summed = try { eval_array_add(mut ast, body, cur)? } catch {
+                            err => { ast.cur = prev; drop_value_iter(move cur); fail err },
+                        }
+                        ast.cur = prev
+                        drop_value_iter(move cur)
+                        cur = move summed
+                        cur_at += 2
+                        continue
+                    }
+                    if !ast.effects && cur_at + 1 >= conts.len() && sink.mode is .Add {
+                        let handled = try { try_eval_into_add_sink(mut ast, cont.id, cur, mut sink)? } catch {
+                            err => { ast.cur = prev; drop_value_iter(move cur); fail err },
+                        }
+                        if handled {
+                            ast.cur = prev
+                            drop_value_iter(move cur)
+                            return
+                        }
+                    }
+                    if !ast.effects && cur_at + 1u64 >= conts.len() && stop is .None && sink.mode is .Collect && ast.flow[cont.id.raw] is .Single {
+                        let step_in = move cur; cur = .Null
+                        if !can_eval_one_stage(ast, cont.id) {
+                            defer { drop_value_iter(move step_in) }
+                            run_cont_limited(mut ast, cont, prev, conts, cur_at + 1, step_in, stop, mut sink)?
+                            return
+                        }
+                        try { eval_owned_into(mut ast, cont.id, move step_in, mut sink.items)? } catch { err => { ast.cur = prev; fail err } }
+                        ast.cur = prev; return
+                    }
+                    if !ast.effects && ast.flow[cont.id.raw] is .Single && is_cheap_value(cur)
+                        && can_eval_one_stage(ast, cont.id)
+                        && !(cur_at + 1 < conts.len() && conts[cur_at + 1].kind is .Step && is_fused_count_step(ast, cont.id))
+                    {
+                        let got = try { eval_one(mut ast, cont.id, cur)? } catch {
+                            err => { ast.cur = prev; drop_value_iter(move cur); fail err },
+                        }
+                        ast.cur = prev
+                        drop_value_iter(move cur)
+                        let .Some(nv) = move got else { return }
+                        cur = move nv
+                        cur_at += 1
+                        continue
+                    }
+                    run_cont_limited(mut ast, cont, prev, conts, cur_at + 1u64, cur, stop, mut sink)?
+                    return
+                }
+                if cur_at + 1u64 < conts.len() && conts[cur_at + 1u64].kind is .Step
+                    && (ast.nodes[cont.id.raw] is Node.Var | Node.EnvVar)
+                {
+                    let step_in = move cur
+                    cur = .Null
+                    drop_value_iter(move step_in)
+                    let (next_at, got) = try {
+                        eval_var_conts(mut ast, cont.id, conts.view_of(), cur_at + 1, 0)?
+                    } catch {
+                        err => { ast.cur = prev; fail err },
+                    }
+                    ast.cur = prev
+                    let Option.Some(val) = move got else { return }
+                    cur = move val
+                    cur_at = next_at
+                    continue
+                }
+                let step_in = move cur
+                cur = .Null
+                let got: Option<Value> = try {
+                    pure_step_owned(mut ast, cont.id, move step_in)?
+                } catch {
+                    Fault { kind, msg, path } => {
+                        ast.cur = prev
+                        fail Fault { kind, msg: msg.clone(), path: path.clone() }
+                    },
+                }
+                ast.cur = prev
+                match move got {
+                    Option.Some(v) => {
+                        cur = move v
+                        cur_at = cur_at + 1u64
+                    },
+                    Option.None => return,
+                }
+            },
+        }
+    }
+}
+
+/// Borrowed-input entry point: clones once then runs the owned pipeline walker.
+priv fn eval_pipe_limited(
+    mut ast: Ast,
+    conts: Vec<Cont>,
+    at: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if at >= conts.len() && sink.mode is .Count {
+        if sink_reached(sink, stop) { return }
+        sink_count_borrowed(mut sink, v)?
+        return
+    }
+    if at >= conts.len() && sink.mode is .Add {
+        if sink_reached(sink, stop) { return }
+        add_fold_push_borrowed(mut sink.add_folds[0], v)?
+        sink.count = std.u64.saturating_add(sink.count, 1)
+        return
+    }
+    if at >= conts.len() && sink.mode is .Stdout {
+        if sink_reached(sink, stop) { return }
+        write_result(mut sink.out, v, sink.fmt, sink.style)?
+        sink.produced = true; sink.last_truthy = truthy(v); sink.count += 1u64
+        if (sink.out.len() >= std.io.STDOUT_BUFFER_BYTES || sink.unbuffered) && sink.out.len() > 0u64 { write_stdout(sink.out.view_of())?; sink.out.clear() }
+        return
+    }
+    let cur_at: u64 = at
+    if cur_at < conts.len() && conts[cur_at].kind is .Step {
+        if ast.nodes[conts[cur_at].id.raw] is .Call { op, arg: .None } && type_pick_of_builtin(op) is .Some(which) {
+            if !type_pick_holds(which, v) { return }
+        }
+    }
+    let owned: Value = clone_value(v)
+    eval_pipe_owned_limited(mut ast, conts, at, move owned, stop, mut sink)?
+}
+
+/// `true` for the steps that make exactly one value from one value (a `.`-style reference), the
+/// only ones [[eval_pipe_limited]] may fuse into its own loop.
+priv fn is_pure_step(ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        Node.Identity => true,
+        Node.Literal { .. } => true,
+        Node.Var { .. } => true,
+        Node.EnvVar { .. } => true,
+        Node.Field { .. } => true,
+        Node.Index { .. } => true,
+        Node.Slice { .. } => true,
+        _ => false,
+    }
+}

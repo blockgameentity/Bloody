@@ -1,0 +1,699 @@
+/// Call and dot-call resolution, including `dbg` desugaring and sole-bound type-param ops.
+/// Moved from `expr.blood` unchanged; the expression walk there calls in.
+namespace blood.resolve;
+
+/// Inline storage for up to 8 call arguments so hot-path calls release `c.s` without a Vec clone.
+enum CallArgs {
+    Small { len: u64, items: [blood.SurfaceArg; 8] }
+    Big { items: Vec<blood.SurfaceArg> }
+}
+
+fn CallArgs.from_vec(args: Vec<blood.SurfaceArg>) -> CallArgs {
+    let n = args.len()
+    if n <= 8 {
+        let items: [blood.SurfaceArg; 8] = [blood.SurfaceArg { binder: blood.Binder.View, value: blood.Ordinal.of(0) }; 8]
+        for i in 0..n { items[i] = args[i] }
+        CallArgs.Small { len: n, items }
+    } else {
+        CallArgs.Big { items: args.clone() }
+    }
+}
+
+priv fn call_args_len(a: CallArgs) -> u64 {
+    match a { CallArgs.Small { len, .. } => len, CallArgs.Big { items } => items.len() }
+}
+
+/// Whether an unwrapped call operand could resolve to a node that `cover_operand` passes `Cover`
+/// into, so an enclosing written `{ ... }` block must survive empty-block stripping.
+priv fn needs_operand_block(
+    mut c: Ctx,
+    scope: Scope,
+    e: blood.SurfaceExprId,
+) -> bool fails { blood.Unsupported } {
+    if e.index() >= c.s.exprs.len() { return false }
+    let let_parts: Option<(str, blood.SurfaceExprId, blood.SurfaceExprId)> =
+        match c.s.exprs[e.index()].kind {
+            .Call | .DotCall => return true
+            .Let { name, value, body, .. } => .Some((name.clone(), value, body))
+            _ => .None
+        }
+    let .Some((name, value, body)) = let_parts else { return false }
+    surface_immediate_field_call(mut c, scope, name, value, body)?
+}
+
+/// Keep a written `{ ... }` boundary around a call operand that would otherwise resolve to a bare
+/// call or immediate field-call `Let`, so enclosing `?` stops at the written braces. Unrelated
+/// blocks such as `{ let x = 1; x }` stay unwrapped to preserve their stored `Def` shapes.
+priv fn call_operand(
+    mut c: Ctx,
+    scope: Scope,
+    e: blood.SurfaceExprId,
+) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
+    if peel_empty_blocks(c.s, e) is .Some((_, cur)) && needs_operand_block(mut c, scope, cur)? {
+        let outer_span = c.s.exprs[e.index()].span
+        return resolve_kept_block(mut c, scope, outer_span, cur)?
+    }
+    expr(mut c, scope, e)?
+}
+
+priv fn push_call_args(mut c: Ctx, scope: Scope, args: CallArgs, mut out: Vec<std.meta.CallArg>) fails { blood.Rejected, blood.Unsupported } {
+    match args {
+        CallArgs.Small { len, items } => {
+            for i in 0..len {
+                let a = items[i]
+                let value = call_operand(mut c, scope, a.value)?
+                out.push(std.meta.CallArg { convention: control_access(a.binder), value })
+            }
+        }
+        CallArgs.Big { items } => {
+            for a in items {
+                let value = call_operand(mut c, scope, a.value)?
+                out.push(std.meta.CallArg { convention: control_access(a.binder), value })
+            }
+        }
+    }
+}
+
+priv fn call_arg_at(a: CallArgs, i: u64) -> blood.SurfaceArg {
+    match a { CallArgs.Small { items, .. } => items[i], CallArgs.Big { items } => items[i] }
+}
+
+/// Extract the fields of a bare inferred struct literal (`name: value` tail or `.{ ... }`)
+/// produced by `expr_args_labeled`, or `None` for any other expression.
+priv fn expect_labeled_fields(s: blood.Surface, arg: blood.SurfaceArg) -> Option<Vec<blood.SurfaceExprField>> {
+    if !(arg.binder is blood.Binder.View) || arg.value.index() >= s.exprs.len() { return Option.None }
+    let blood.SurfaceExprKind.Construct { head, fields, update: Option.None } = s.exprs[arg.value.index()].kind else { return Option.None }
+    if head.index() >= s.exprs.len() { return Option.None }
+    if s.exprs[head.index()].kind is blood.SurfaceExprKind.ImplicitVariant { name: "" } {
+        Option.Some(fields.clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Match `(got, content)` for a direct call to `std.test.expect`, accepting positional
+/// `(got, "...")`, trailing labeled `(got, content: "...")`, and fully labeled
+/// `(got: x, content: "...")` / `(content: "...", got: x)` forms.
+priv fn expect_match_args(s: blood.Surface, args: CallArgs) -> Option<(blood.SurfaceArg, blood.SurfaceArg)> {
+    let n = call_args_len(args)
+    if n == 2 {
+        let a0 = call_arg_at(args, 0)
+        let a1 = call_arg_at(args, 1)
+        if expect_labeled_fields(s, a1) is Option.Some(fields) {
+            if fields.len() == 1 && fields[0].name == "content" {
+                return Option.Some((a0, blood.SurfaceArg { binder: blood.Binder.View, value: fields[0].value }))
+            }
+            return Option.None
+        }
+        return Option.Some((a0, a1))
+    }
+    if n == 1 {
+        let a0 = call_arg_at(args, 0)
+        if expect_labeled_fields(s, a0) is Option.Some(fields) && fields.len() == 2 {
+            let f0 = fields[0]
+            let f1 = fields[1]
+            if f0.name == "got" && f1.name == "content" {
+                return Option.Some((
+                    blood.SurfaceArg { binder: blood.Binder.View, value: f0.value },
+                    blood.SurfaceArg { binder: blood.Binder.View, value: f1.value },
+                ))
+            }
+            if f0.name == "content" && f1.name == "got" {
+                return Option.Some((
+                    blood.SurfaceArg { binder: blood.Binder.View, value: f1.value },
+                    blood.SurfaceArg { binder: blood.Binder.View, value: f0.value },
+                ))
+            }
+        }
+    }
+    Option.None
+}
+
+/// Direct calls to `std.test.expect` desugar to `std.test.expect_at(got, content, std.dbg_site())`
+/// with the site call pinned to `span`, whenever `std.test.expect_at` and `std.dbg_site` are
+/// bound (leaving tiny synthetic `std` fixtures without them untouched).
+priv fn expect_call_node(mut c: Ctx, scope: Scope, span: blood.TextSpan, callee: std.meta.Def, args: CallArgs) -> Option<std.meta.ExprNode> fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some(expect_h) = std_binding(c, "test.expect") else { return Option.None }
+    let blood.DefRef.External { slot } = c.d.refs[callee.id] else { return Option.None }
+    if !hash_eq(c.d.slots[slot.to_u64()].target, expect_h) { return Option.None }
+    let Option.Some(expect_at_h) = std_binding(c, "test.expect_at") else { return Option.None }
+    let Option.Some(site_h) = std_binding(c, "dbg_site") else { return Option.None }
+    let Option.Some((got_arg, content_arg)) = expect_match_args(c.s, args) else { return Option.None }
+    let got_val = call_operand(mut c, scope, got_arg.value)?
+    let content_val = call_operand(mut c, scope, content_arg.value)?
+    let expect_at_def = def_ref(mut c, expect_at_h)
+    let site_def = def_ref(mut c, site_h)
+    let site_call = reserve_expr_at(mut c, span.lo, span.hi)
+    fill_expr(mut c, site_call, std.meta.ExprNode.Call { callee: site_def, type_args: [], has_member: false, member: "", args: [] })
+    Option.Some(std.meta.ExprNode.Call {
+        callee: expect_at_def,
+        type_args: [],
+        has_member: false,
+        member: "",
+        args: [
+            std.meta.CallArg { convention: control_access(got_arg.binder), value: got_val },
+            std.meta.CallArg { convention: control_access(content_arg.binder), value: content_val },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: site_call },
+        ],
+    })
+}
+
+priv fn expect_tail_span(fallback: blood.TextSpan, end_hi: u32, written_name: str) -> blood.TextSpan {
+    let n = written_name.len()
+    if end_hi == 0u32 || n == 0u64 { return fallback }
+    let width = n.to_u32()
+    let lo = if end_hi >= fallback.lo + width { end_hi - width } else { fallback.lo }
+    blood.TextSpan { lo, hi: if end_hi > lo { end_hi } else { fallback.hi } }
+}
+
+/// Direct calls to `std.test.fail_msg(label)` and `std.test.assert_msg(ok, label)` desugar to
+/// `assert std.test.fail_msg_tag(label) == ""` / `assert std.test.assert_msg_tag(ok, label) == ""`
+/// pinned to the call's own span, so failures blame the caller's line and function in both VM and
+/// native runners. Synthetic `std` fixtures without `*_tag` stay untouched.
+priv fn fail_msg_call_node(mut c: Ctx, scope: Scope, span: blood.TextSpan, callee: std.meta.Def, written_name: str, args: CallArgs) -> Option<std.meta.ExprNode> fails { blood.Rejected, blood.Unsupported } {
+    let is_fail = written_name == "fail_msg"
+    let is_assert = written_name == "assert_msg"
+    if !is_fail && !is_assert { return Option.None }
+    let orig_name = if is_fail { "test.fail_msg" } else { "test.assert_msg" }
+    let tag_name = if is_fail { "test.fail_msg_tag" } else { "test.assert_msg_tag" }
+    let Option.Some(orig_h) = std_binding(c, orig_name) else { return Option.None }
+    let blood.DefRef.External { slot } = c.d.refs[callee.id] else { return Option.None }
+    if !hash_eq(c.d.slots[slot.to_u64()].target, orig_h) { return Option.None }
+    let Option.Some(tag_h) = std_binding(c, tag_name) else { return Option.None }
+    let Option.Some(asserts_h) = std_binding(c, "test.Asserts") else { return Option.None }
+    // `Assert -> Binary -> Call` adds 2 wire levels beyond `expr`'s `enter_depth` step.
+    if c.depth + c.wire_extra + 2 >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(span) }
+    let tag_def = def_ref(mut c, tag_h)
+    let asserts_def = def_ref(mut c, asserts_h)
+    // Reserve parents before children so expression ids stay strictly preorder (parent < child).
+    let eq_expr = reserve_expr_at(mut c, span.lo, span.hi)
+    let tag_call = reserve_expr_at(mut c, span.lo, span.hi)
+    let prev_wire_extra = c.wire_extra
+    c.wire_extra = prev_wire_extra + 2
+    defer { c.wire_extra = prev_wire_extra }
+    let call_args = expr_args(mut c, scope, args)?
+    fill_expr(mut c, tag_call, std.meta.ExprNode.Call { callee: tag_def, type_args: [], has_member: false, member: "", args: call_args })
+    let empty_str = reserve_expr_at(mut c, span.lo, span.hi)
+    fill_expr(mut c, empty_str, std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "" } })
+    fill_expr(mut c, eq_expr, std.meta.ExprNode.Binary { op: std.meta.BinOp.Eq, lhs: tag_call, rhs: empty_str })
+    Option.Some(std.meta.ExprNode.Assert { service: asserts_def, cond: eq_expr })
+}
+
+priv fn finish_direct_call(mut c: Ctx, scope: Scope, id: std.meta.Expr, span: blood.TextSpan, callee: std.meta.Def, move member: str, written_name: str, tw: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if member == "" && tw.len() == 0 {
+        if written_name == "expect" {
+            if expect_call_node(mut c, scope, span, callee, args)? is Option.Some(node) {
+                return node
+            }
+        } else if written_name == "fail_msg" || written_name == "assert_msg" {
+            if fail_msg_call_node(mut c, scope, span, callee, written_name, args)? is Option.Some(node) {
+                return node
+            }
+        }
+    }
+    let type_args = expr_types(mut c, id, tw)?
+    std.meta.ExprNode.Call { callee, type_args, has_member: member != "", member, args: expr_args(mut c, scope, args)? }
+}
+
+/// Exact source span of the first `take_parts` segments of a dot-call head `recv.member`,
+/// excluding any trailing `(args)` or type arguments.
+priv fn dot_callee_span(c: Ctx, recv: blood.SurfaceExprId, member: str, member_hi: u32, call_span: blood.TextSpan, take_parts: u64, total_parts: u64) -> blood.TextSpan {
+    if recv.index() >= c.s.exprs.len() { return call_span }
+    let rspan = c.s.exprs[recv.index()].span
+    if take_parts >= total_parts {
+        let hi: u32 = if member_hi > rspan.lo && member_hi <= call_span.hi {
+            member_hi
+        } else {
+            let est = rspan.hi.to_u64() + 1u64 + member.len
+            if est <= call_span.hi.to_u64() { est.to_u32() } else { call_span.hi }
+        }
+        return blood.TextSpan { lo: rspan.lo, hi }
+    }
+    let steps_back = if total_parts > 1 && take_parts < total_parts { total_parts - 1 - take_parts } else { 0 }
+    let cur = recv.index()
+    let left = steps_back
+    let limit = c.s.exprs.len()
+    let guard: u64 = 0
+    while left > 0 && cur < limit && guard < limit {
+        guard += 1
+        match c.s.exprs[cur].kind {
+            blood.SurfaceExprKind.Applied { base, .. } => { cur = base.index() }
+            blood.SurfaceExprKind.Field { base, .. } => { cur = base.index(); left -= 1 }
+            _ => break
+        }
+    }
+    if cur < limit { c.s.exprs[cur].span } else { rspan }
+}
+
+priv fn resolve_dot_owner(mut c: Ctx, scope: Scope, id: std.meta.Expr, span: blood.TextSpan, recv: blood.SurfaceExprId, owner_name: str, move member: str, member_hi: u32, tw: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if tw.len() == 0 {
+        if owner_name == "Self" && c.trait_self is Option.Some(recv_def) {
+            let passed = expr_args(mut c, scope, args)?
+            return self_trait_op_node(mut c, recv_def, move member, move passed)
+        }
+        for k in 0..c.generics.len() {
+            if c.generics[k] == owner_name {
+                let passed = expr_args(mut c, scope, args)?
+                return param_op_node(mut c, k, member, move passed, span)?
+            }
+        }
+    }
+    match lookup_two_mut(mut c, owner_name, member, span, LookupHint.Quiet)? {
+        Option.Some(hit) => match hit {
+            TwoHit.Def { target } => {
+                let callee = def_ref(mut c, target)
+                if recording(c) && recv.index() < c.orig_exprs {
+                    let at = dot_callee_span(c, recv, member, member_hi, span, 2, 2)
+                    push_ref_site(mut c, .Some(target), false, at, 2u16, false, .Some(id.id.to_u32()))
+                }
+                finish_direct_call(mut c, scope, id, expect_tail_span(span, member_hi, member), callee, "", member, tw, args)?
+            }
+            TwoHit.SelfRef => {
+                let callee = self_ref(mut c)
+                if recording(c) && recv.index() < c.orig_exprs {
+                    let at = dot_callee_span(c, recv, member, member_hi, span, 2, 2)
+                    push_ref_site(mut c, .None, true, at, 2u16, false, .Some(id.id.to_u32()))
+                }
+                finish_direct_call(mut c, scope, id, expect_tail_span(span, member_hi, member), callee, "", member, tw, args)?
+            }
+            TwoHit.Member { owner, self_owner } if member.len > 0 && std.text.byte(member, 0) >= 65 && std.text.byte(member, 0) <= 90 => {
+                let callee = if self_owner { self_ref(mut c) } else { def_ref(mut c, owner) }
+                if recording(c) && recv.index() < c.orig_exprs {
+                    let at = dot_callee_span(c, recv, member, member_hi, span, 1, 2)
+                    push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, 1u16, true, .Some(id.id.to_u32()))
+                }
+                finish_direct_call(mut c, scope, id, span, callee, move member, "", tw, args)?
+            }
+            _ => open_dot_node(mut c, scope, id, move member, recv, tw, args, Option<u32>.None)?
+        }
+        Option.None => {
+            if level_of(c, scope, owner_name) is .None && (prelude_companion_ns(owner_name) is .Some || namespace_prefix_exists(c, owner_name)) {
+                let missed = "${owner_name}.${member}"
+                let at = dot_callee_span(c, recv, member, member_hi, span, 2, 2)
+                fail unbound_near(at, missed, near_bound_mut(mut c, missed))
+            }
+            open_dot_node(mut c, scope, id, move member, recv, tw, args, Option<u32>.None)?
+        }
+    }
+}
+
+priv fn expr_call_path(mut c: Ctx, scope: Scope, id: std.meta.Expr, span: blood.TextSpan, ref_at: blood.TextSpan, cname: str, tw: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if level_of(c, scope, cname) is Option.Some(k) {
+        if tw.len() != 0 { fail binder_type_args_reject(span, cname) }
+        return std.meta.ExprNode.CallClosure { closure: level_name(k), args: expr_args(mut c, scope, args)? }
+    }
+    // `dbg(x)` (pain #3): a binder named `dbg` is a closure call above, and a name the file binds
+    // to a definition of its own (`fn dbg`, an import) wins below; only the bare, unbound name
+    // desugars to `std.dbg(x, std.dbg_site())`, which shows and returns `x` without a clone.
+    if cname == "dbg" && tw.len() == 0 && call_args_len(args) == 1 && !dbg_shadowed(mut c, scope, span) {
+        return dbg_node(mut c, scope, ExprSite { id, at: span }, args)?
+    }
+    let m = lookup_one_mut(mut c, Scope {}, cname, span, LookupSite.Item, LookupHint.Suggest)?
+    let callee = meaning_ref_with(mut c, m, span, ref_at, 1u16, .Some(id.id.to_u32()))?
+    finish_direct_call(mut c, scope, id, span, callee, "", cname, tw, args)?
+}
+
+priv fn expr_args(mut c: Ctx, scope: Scope, args: CallArgs) -> Vec<std.meta.CallArg> fails { blood.Rejected, blood.Unsupported } {
+    let n = call_args_len(args)
+    if n == 0 { return [] }
+    let out: Vec<std.meta.CallArg> = Vec.with_capacity<std.meta.CallArg>(n)
+    push_call_args(mut c, scope, args, mut out)?
+    out
+}
+
+priv fn call_meaning(mut c: Ctx, scope: Scope, site: ExprSite, ref_at: blood.TextSpan, expect_span: blood.TextSpan, seg_count: u16, move r: Resolved, written_name: str, written: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if r.rest.len() != 0 { fail gap(site.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    match r.meaning {
+        Meaning.Param { index } => {
+            if written.len() != 0 { fail binder_type_args_reject(site.at, written_name) }
+            std.meta.ExprNode.CallClosure { closure: level_name(index), args: expr_args(mut c, scope, args)? }
+        }
+        Meaning.Local { level } => {
+            if written.len() != 0 { fail binder_type_args_reject(site.at, written_name) }
+            std.meta.ExprNode.CallClosure { closure: level_name(level), args: expr_args(mut c, scope, args)? }
+        }
+        _ => {
+            let callee = meaning_ref_with(mut c, r.meaning, site.at, ref_at, seg_count, .Some(site.id.id.to_u32()))?
+            let member = match r.meaning { Meaning.Member { name, .. } => name, _ => "" }
+            finish_direct_call(mut c, scope, site.id, expect_span, callee, move member, written_name, written, args)?
+        }
+    }
+}
+
+/// `dbg(x)` (pain #3): a desugar, not a keyword. It evaluates `x` once, passes it and a
+/// `site_here` call at this span to `std.dbg`, which shows it, writes `file:line: <x>` (a located
+/// site, so only in a `--dev` or `--symbols` build) to stderr, and returns `x` moved. A plain
+/// argument is passed moved, so an owned, linear or copy value passes through without a clone
+/// (and a copy value is unchanged); a `mut` argument keeps `Inout`, so `dbg(mut x)` is refused by
+/// `std.dbg`'s `move x` instead of silently dropping the `mut`.
+/// A name that binds `dbg` itself shadows the desugar: see [[dbg_shadowed]].
+priv fn dbg_node(mut c: Ctx, scope: Scope, site: ExprSite, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let passed = expr_args(mut c, scope, args)?
+    if passed.len() != 1 { fail gap(site.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    let dbg_h = std_binding(c, "dbg") ?? fail unbound(site.at, "std.dbg")
+    let dbg_def = def_ref(mut c, dbg_h)
+    let site_h = std_binding(c, "dbg_site") ?? fail unbound(site.at, "std.dbg_site")
+    let site_def = def_ref(mut c, site_h)
+    // The site call stands at the `dbg(..)` span, so the emitter bakes this line's `file:line`.
+    let site_call = reserve_expr_at(mut c, site.at.lo, site.at.hi)
+    fill_expr(mut c, site_call, std.meta.ExprNode.Call { callee: site_def, type_args: [], has_member: false, member: "", args: [] })
+    add_open(mut c, blood.Open.TypeArgs { expr: site.id.id.to_u32() })
+    let arg_convention: std.meta.Convention = match passed[0].convention {
+        std.meta.Convention.Inout => std.meta.Convention.Inout,
+        _ => std.meta.Convention.Move,
+    }
+    std.meta.ExprNode.Call { callee: dbg_def, type_args: [], has_member: false, member: "",
+        args: [std.meta.CallArg { convention: arg_convention, value: passed[0].value }, std.meta.CallArg { convention: std.meta.Convention.Read, value: site_call }] }
+}
+
+/// Whether a name binds `dbg` itself, so the `dbg(..)` desugar must not fire: a parameter or
+/// local of that name, or any definition the call would otherwise resolve to (a file's own
+/// `fn dbg`, an import, or a `std.rt.*` binding hidden from an untrusted file). The desugar is
+/// a fallback, never a hijack: whatever binds `dbg` wins, and a call to it resolves — or is
+/// refused — exactly as it would without the built-in.
+///
+/// Probes `lookup_one_mut` directly instead of `lookup_member` so a `std.rt` realm refusal
+/// (`UnboundName` naming `std.rt.dbg`, not `dbg`) counts as shadowed rather than absent;
+/// `Scope {}` skips the local lookup above, and `LookupHint.LiveOnly` skips fallback overlays and
+/// returns a single-word `UnboundName("dbg")` only when nothing live binds `dbg`.
+priv fn dbg_shadowed(mut c: Ctx, scope: Scope, at: blood.TextSpan) -> bool {
+    if level_of(c, scope, "dbg") is Option.Some { .. } { return true }
+    try {
+        let _ = lookup_one_mut(mut c, Scope {}, "dbg", at, LookupSite.Item, LookupHint.LiveOnly)?
+        true
+    } catch {
+        blood.Rejected { diags } => !(diags.len() == 1 && diags[0].code is blood.Code.UnboundName
+            && diags[0].args.len() == 1 && diags[0].args[0] is blood.DiagArg.Word { text } && text == "dbg")
+    }
+}
+
+/// Whether `callee` is a parsed field expression invoked as a value. Qualified names still need
+/// lookup, parser-synthesized `std.iter` range heads stay direct calls, and synthetic nodes
+/// appended at or past `c.orig_exprs` (such as `quote_lower` `std.meta.*` calls) stay excluded.
+priv fn field_callee(c: Ctx, scope: Scope, callee: blood.SurfaceExprId) -> bool {
+    let idx = callee.index()
+    if idx >= c.orig_exprs || idx >= c.s.exprs.len() { return false }
+    if blood.synthetic_range_callee(c.s, callee) { return false }
+    c.s.exprs[idx].kind is .Field { base, .. }
+        && !(classify_field_root(c, scope, base) is .NeedLookup)
+}
+
+/// `CallClosure` names a binder, so lower `(s.run)(x)` to `let __callN = s.run; __callN(x)`.
+/// Evaluate the field once before the arguments and push any enclosing failure operator onto the
+/// call itself so `?` covers failing arguments and `try` sees a call.
+priv fn field_call_node(
+    mut c: Ctx,
+    scope: Scope,
+    site: ExprSite,
+    callee: blood.SurfaceExprId,
+    args: CallArgs,
+    wrap: FailWrap,
+) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let prev = c.wire_extra
+    let extra: u64 = if wrap is .None { 0 } else { 1 }
+    if c.depth + prev + extra >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(site.at) }
+    let t = control_ty(mut c, .None, .LetType { expr: site.id.id.to_u32() })?
+    let value = expr(mut c, scope, callee)?
+    let (level, inner) = fresh_binder(mut c, scope, "__call", Set.new<str>())
+    let wrapper = reserve_fail_wrap(mut c, wrap)
+    let call = reserve_expr_at(mut c, site.at.lo, site.at.hi)
+    c.wire_extra = prev + 1 + extra
+    defer { c.wire_extra = prev }
+    let passed = expr_args(mut c, inner, args)?
+    fill_expr(mut c, call, .CallClosure { closure: level_name(level), args: passed })
+    c.wire_extra = prev + 1
+    let body = finish_fail_wrap(mut c, inner, wrap, wrapper, call)?
+    .Let { ty: t, value, name: level_name(level), body }
+}
+
+priv fn expr_call_node(mut c: Ctx, scope: Scope, site: ExprSite, callee: blood.SurfaceExprId, written: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if callee.index() >= c.s.exprs.len() { fail gap(site.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if written.len() == 0 && c.s.exprs[callee.index()].kind is blood.SurfaceExprKind.ImplicitVariant { name } {
+        let shown = name.clone()
+        let passed = expr_args(mut c, scope, args)?
+        return open_dot_hint_node(mut c, site.id, shown, move passed, site.at)?
+    }
+    if field_callee(c, scope, callee) {
+        if written.len() != 0 && c.s.exprs[callee.index()].kind is .Field { name, .. } {
+            fail binder_type_args_reject(site.at, name)
+        }
+        return field_call_node(mut c, scope, site, callee, args, .None)?
+    }
+    let h = require_expression_head(c.s, c.s.exprs[callee.index()], site.at)?
+    if written.len() != 0 && h.written.len() != 0 { fail gap(site.at, blood.Feature.Generics) }
+    if written.len() == 0 && h.written.len() == 0 && h.pin is Option.None && h.parts.len() == 1 && h.parts[0] == "dbg" && call_args_len(args) == 1
+        && !dbg_shadowed(mut c, scope, site.at) {
+        return dbg_node(mut c, scope, site, args)?
+    }
+    if h.parts.len() == 2 && h.written.len() == 0 && written.len() == 0 && h.pin is Option.None {
+        if h.parts[0] == "Self" && level_of(c, scope, "Self") is Option.None && c.trait_self is Option.Some(recv_def) {
+            let passed = expr_args(mut c, scope, args)?
+            return self_trait_op_node(mut c, recv_def, h.parts[1].clone(), move passed)
+        }
+        if type_param_head(c, scope, h.parts[0]) is Option.Some(k) {
+            let passed = expr_args(mut c, scope, args)?
+            return param_op_node(mut c, k, h.parts[1], move passed, site.at)?
+        }
+    }
+    let synthetic_range = callee.index() < c.orig_exprs
+        && blood.synthetic_range_callee(c.s, callee)
+    let lookup_scope = if synthetic_range { Scope {} } else { scope }
+    let r = lookup_head(mut c, lookup_scope, h, site.at, .Suggest)?
+    if !synthetic_range && r.rest.len() != 0 && h.pin is .None
+        && !(r.meaning is .Param | .Local) && c.fallback is .Some
+    {
+        if fallback_exact_segs(c, h.parts, site.at, .Item, .AnyExact)? is .Some(fb_m) {
+            r = Resolved { meaning: fb_m, rest: [] }
+        }
+    }
+    let is_mem = r.meaning is Meaning.Member
+    let sc: u16 = if recording(c) { parts_seg_count(h.parts.len(), r.rest.len(), is_mem) } else { 0u16 }
+    let ref_at = if is_mem { surface_member_ref_span(c, c.s.exprs[callee.index()], callee.index() < c.orig_exprs) } else { expr_ref_span(c, callee) }
+    let written_name = if h.parts.len() > 0 { h.parts[h.parts.len() - 1] } else { "" }
+    let callee_hi: u32 = if callee.index() < c.s.exprs.len() { c.s.exprs[callee.index()].span.hi } else { 0u32 }
+    let expect_span = expect_tail_span(site.at, callee_hi, written_name)
+    if written.len() == 0 { call_meaning(mut c, scope, site, ref_at, expect_span, sc, move r, written_name, h.written, args)? } else { call_meaning(mut c, scope, site, ref_at, expect_span, sc, move r, written_name, written, args)? }
+}
+
+/// The lookup head owns the extended member path; the receiver supplies type arguments only when it
+/// names the resolved owner itself.
+priv fn expr_dot_node(mut c: Ctx, scope: Scope, site: ExprSite, recv: blood.SurfaceExprId, move member: str, member_hi: u32, written: Vec<blood.SurfaceTyId>, args: CallArgs) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    if recv.index() >= c.s.exprs.len() { fail gap(site.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    if written.len() == 0 && c.s.exprs[recv.index()].kind is blood.SurfaceExprKind.Path { name } {
+        if name == "Self" && level_of(c, scope, "Self") is Option.None && c.trait_self is Option.Some(recv_def) {
+            let passed = expr_args(mut c, scope, args)?
+            return self_trait_op_node(mut c, recv_def, move member, move passed)
+        }
+        if type_param_head(c, scope, name) is Option.Some(k) {
+            let passed = expr_args(mut c, scope, args)?
+            return param_op_node(mut c, k, member, move passed, site.at)?
+        }
+    }
+    if expression_head(c.s, c.s.exprs[recv.index()]) is Option.Some(head) {
+        let ExpressionHead { parts, written: head_written, pin } = move head
+        parts.push(member.clone())
+        let lookup = ExpressionHead { parts, pin, written: [] }
+        let named = lookup_member(mut c, scope, lookup, site.at)?
+        // Forward receiver type args only when `recv` itself is the resolved owner (`Vec<T>.new`,
+        // `Trait<T>.op`, `IO<T>.default`); a longer tail like `Option<T>.None.map` leaves them on
+        // `recv` so `open_dot_node` resolves the variant expression with its own type arguments.
+        let recv_is_owner = match named {
+            .Some(r) => !(r.meaning is .Param | .Local) && r.rest.len() <= 1
+            .None => false
+        }
+        if recv_is_owner && head_written.len() != 0 && written.len() != 0 {
+            fail gap(site.at, blood.Feature.Generics)
+        }
+        let use_head = recv_is_owner && written.len() == 0
+        match named {
+            .Some(r) => if recv_is_owner && r.rest.len() == 0 && !open_member(r.meaning) {
+                let total = lookup.parts.len()
+                let take = if r.meaning is Meaning.Member && total > 0 { total - 1 } else { total }
+                let sc: u16 = if recording(c) { parts_seg_count(total, 0u64, r.meaning is Meaning.Member) } else { 0u16 }
+                let ref_at = if recording(c) && recv.index() < c.orig_exprs { dot_callee_span(c, recv, member, member_hi, site.at, take, total) } else { ZERO_SPAN }
+                let expect_span = expect_tail_span(site.at, member_hi, member)
+                if use_head { call_meaning(mut c, scope, site, ref_at, expect_span, sc, move r, member, head_written, args)? } else { call_meaning(mut c, scope, site, ref_at, expect_span, sc, move r, member, written, args)? }
+            } else if use_head { open_dot_node(mut c, scope, site.id, move member, recv, head_written, args, Option<u32>.None)? } else { open_dot_node(mut c, scope, site.id, move member, recv, written, args, Option<u32>.None)? }
+            Option.None => {
+                if lookup.pin is Option.None && lookup.parts.len() >= 2 && level_of(c, scope, lookup.parts[0]) is Option.None && type_param_head(c, scope, lookup.parts[0]) is Option.None {
+                    let k = longest_namespace_prefix(c, lookup.parts)
+                    if k >= 1 {
+                        let end = k
+                        while end + 1 < lookup.parts.len() && lookup.parts[end].len > 0 && std.text.byte(lookup.parts[end], 0) >= 97 && std.text.byte(lookup.parts[end], 0) <= 122 {
+                            end = end + 1
+                        }
+                        let take = end + 1
+                        let missed: str = ""; for i in 0..take { if i != 0 { missed.push(".") }; missed.push(lookup.parts[i]) }
+                        let at = dot_callee_span(
+                            c, recv, member, member_hi, site.at, take, lookup.parts.len(),
+                        )
+                        fail unbound_near(at, missed, near_bound_mut(mut c, missed))
+                    }
+                }
+                let node = open_dot_node(
+                    mut c, scope, site.id, move member, recv, written, args, .None,
+                )?
+                if head_written.len() == 0 { return node }
+                // A 2+ segment probe like `std.tag` skips relative `t.std`
+                // (`head_is_absolute_std`), yet `recv` alone can still resolve to a `Def` owner.
+                // Check after `expr(recv)` so `Missing<u64>.foo<bool>()` stays `UnboundName`.
+                match move node {
+                    .Call { callee, type_args, has_member, member: m, args: out } => {
+                        let targs = type_args
+                        if out.len() != 0
+                            && out[0].value.id < c.d.exprs.len()
+                            && c.d.exprs[out[0].value.id] is .Def { type_args: recv_args, .. }
+                            && recv_args.len() != 0 {
+                            if written.len() != 0 { fail gap(site.at, blood.Feature.Generics) }
+                            targs = recv_args.clone()
+                        }
+                        std.meta.ExprNode.Call {
+                            callee, type_args: targs, has_member, member: m, args: out,
+                        }
+                    }
+                    other => other
+                }
+            }
+        }
+    } else { open_dot_node(mut c, scope, site.id, move member, recv, written, args, Option<u32>.None)? }
+}
+
+/// `Owner.m` with a lowercase `m` may be a trait op, a service op, a refined `check`, or a
+/// method or field of a const's value (`Ku64.to_u32()`, `MyPt.x`): only check knows the owner's
+/// kind, so the call stays an open dot on the receiver `Owner` and the read a field of it. A
+/// capital `m` after a nominal owner is a variant.
+pub fn open_member(m: Meaning) -> bool {
+    m is Meaning.Member { name, .. } && !(name.len > 0 && std.text.byte(name, 0) >= 65 && std.text.byte(name, 0) <= 90)
+}
+
+/// The index of the type parameter `name` spells, when no binder in scope shadows it.
+pub fn type_param_head(c: Ctx, scope: Scope, name: str) -> Option<u64> {
+    if level_of(c, scope, name) is Option.Some { return Option.None }
+    for k in 0..c.generics.len() { if c.generics[k] == name { break Option.Some(k) } } else { Option.None }
+}
+
+/// `T.op(..)` for a type parameter `T`, its arguments `passed` already resolved: the op of `T`'s
+/// one bound with `T` as its `Self`, the call `Bound.op<T>(..)` writes, which check proves
+/// (b3432). With no bound or several, or a bound with arguments, resolve cannot pick the trait:
+/// write `Trait.op<T>(..)`. It takes resolved arguments so it stays outside expr's recursive
+/// group, which an edit cannot add a member to (b1361).
+priv fn self_trait_op_node(mut c: Ctx, callee: std.meta.Def, move member: str, move passed: Vec<std.meta.CallArg>) -> std.meta.ExprNode {
+    let def = self_ref(mut c)
+    let self_ty = push_ty(mut c, std.meta.TyNode.Named { def, args: [] })
+    std.meta.ExprNode.Call { callee, type_args: [self_ty], has_member: true, member, args: passed }
+}
+
+/// The trait name written at the head of a bound spelling: the trimmed text before `<`, or
+/// `Trait` when nothing is written.
+priv fn bound_head(spelling: str) -> str {
+    let s = std.text.trim(spelling)
+    let head: str = match (try std.text.find(s, "<")).ok() {
+        Option.Some { value: pos } => s[0..pos].clone()
+        Option.None => s.clone()
+    }
+    if head == "" { "Trait" } else { head }
+}
+
+pub fn param_op_node(mut c: Ctx, k: u64, member: str, move passed: Vec<std.meta.CallArg>, at: blood.TextSpan) -> std.meta.ExprNode fails { blood.Rejected } {
+    let t_name = if k < c.generics.len() { c.generics[k].clone() } else { "T" }
+    let parens = if passed.len() == 0 { "()" } else { "(...)" }
+    if k >= c.param_bounds.len() {
+        fail word_reject(blood.Code.TypeArgument, at, "type parameter `${t_name}` has no trait bounds, so `${t_name}.${member}${parens}` has no trait method to call: add a trait bound to `${t_name}`")
+    }
+    match c.param_bounds[k] {
+        ParamBound.One { target } => {
+            let self_ty = push_ty(mut c, std.meta.TyNode.Param { index: k.to_u32() })
+            std.meta.ExprNode.Call { callee: target, type_args: [self_ty], has_member: true, member: member.clone(), args: passed }
+        }
+        ParamBound.Many { spellings } => {
+            let quoted: Vec<str> = []
+            let example = "Trait"
+            let found = false
+            for s in spellings {
+                quoted.push("`${s}`")
+                if !found && s.len > 0 && !s.contains("<") {
+                    example = s.clone()
+                    found = true
+                }
+            }
+            if !found && spellings.len() > 0 { example = bound_head(spellings[0u64]) }
+            let listed = std.text.join(quoted, ", ")
+            fail word_reject(blood.Code.TypeArgument, at, "type parameter `${t_name}` has multiple bounds (${listed}), so `${t_name}.${member}${parens}` cannot pick a trait: qualify the call with the trait name (for example `${example}.${member}<${t_name}>${parens}`)")
+        }
+        ParamBound.Applied { spelling } => {
+            let head = bound_head(spelling)
+            fail word_reject(blood.Code.TypeArgument, at, "type parameter `${t_name}` has a parameterized bound `${spelling}`, so `${t_name}.${member}${parens}` cannot pick it: write `${head}.${member}<${t_name}>${parens}`")
+        }
+        ParamBound.None => {
+            fail word_reject(blood.Code.TypeArgument, at, "type parameter `${t_name}` has no trait bounds, so `${t_name}.${member}${parens}` has no trait method to call: add a trait bound to `${t_name}`")
+        }
+    }
+}
+
+/// Record an open dot call and resolve its explicit type arguments in wire preorder.
+priv fn open_dot_head(
+    mut c: Ctx,
+    e: std.meta.Expr,
+    move member: str,
+    written: Vec<blood.SurfaceTyId>,
+) -> (std.meta.Def, Vec<std.meta.Ty>) fails { blood.Rejected, blood.Unsupported } {
+    add_open(mut c, blood.Open.DotCall { expr: e.id.to_u32(), member })
+    let callee = open_ref(mut c)
+    let type_args = tys(mut c, written)?
+    (callee, type_args)
+}
+
+/// Resolve an open dot call's arguments after its receiver and build the `Call` node.
+priv fn open_dot_finish(
+    mut c: Ctx,
+    scope: Scope,
+    callee: std.meta.Def,
+    move type_args: Vec<std.meta.Ty>,
+    recv_e: std.meta.Expr,
+    args: CallArgs,
+) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let out: Vec<std.meta.CallArg> = Vec.with_capacity(1 + call_args_len(args))
+    out.push(std.meta.CallArg { convention: .Read, value: recv_e })
+    push_call_args(mut c, scope, args, mut out)?
+    .Call { callee, type_args, has_member: false, member: "", args: out }
+}
+
+/// The open-call record keeps the member name after this function returns.
+priv fn open_dot_node(
+    mut c: Ctx,
+    scope: Scope,
+    e: std.meta.Expr,
+    move member: str,
+    recv: blood.SurfaceExprId,
+    written: Vec<blood.SurfaceTyId>,
+    args: CallArgs,
+    local_recv: Option<u32>,
+) -> std.meta.ExprNode fails { blood.Rejected, blood.Unsupported } {
+    let (callee, type_args) = open_dot_head(mut c, e, move member, written)?
+    let recv_e: std.meta.Expr = match local_recv {
+        Option.Some(k) => {
+            let rspan = c.s.exprs[recv.index()].span
+            let re = reserve_expr_at(mut c, rspan.lo, rspan.hi)
+            let rn = if k < c.params { std.meta.ExprNode.Param { index: k } } else { std.meta.ExprNode.Local { name: level_name(k) } }
+            fill_expr(mut c, re, move rn)
+            re
+        }
+        .None => call_operand(mut c, scope, recv)?
+    }
+    open_dot_finish(mut c, scope, callee, move type_args, recv_e, args)?
+}
+
+/// The receiverless twin: `.of(i)` where the expected type names the owner. A leading-dot name
+/// in value position parses as an implicit variant, so a call tail on it arrives here with the
+/// member already stripped of its dot. The draft keeps that member only as the marker that
+/// routes check to the receiverless fill; the sealed form is the plain call the full spelling
+/// `Id.of(i)` writes, which lookup resolves as the fn's own name. It takes resolved arguments so
+/// it stays outside expr's recursive group, which an edit cannot add a member to (b1361), as
+/// param_op_node does.
+pub fn open_dot_hint_node(mut c: Ctx, e: std.meta.Expr, member: str, move passed: Vec<std.meta.CallArg>, at: blood.TextSpan) -> std.meta.ExprNode fails { blood.Unsupported } {
+    if member.len == 0 || member.contains(".") { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
+    add_open(mut c, blood.Open.DotCall { expr: e.id.to_u32(), member: member.clone() })
+    let callee = open_ref(mut c)
+    let type_args: Vec<std.meta.Ty> = []
+    std.meta.ExprNode.Call { callee, type_args, has_member: true, member: member.clone(), args: passed }
+}

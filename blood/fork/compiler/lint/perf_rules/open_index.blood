@@ -1,0 +1,145 @@
+/// Lazy per-definition open-marker and alias-binding lookup caches for `perf_rules.blood`,
+/// replacing repeated scans over `subject.open`, `PresLocalTable.expr_pres`, and `subject.def.exprs`.
+namespace blood.lint;
+
+priv struct GcAliasCache {
+    priv open_let_ready: bool = false
+    priv open_let: Set<u32> = Set.new<u32>()
+    priv open_dot_ready: bool = false
+    priv open_dot: Map<u32, str> = Map.new<u32, str>()
+    priv pres_ready: bool = false
+    priv pres_first: Map<u32, u64> = Map.new<u32, u64>()
+    priv pat_tail_ready: bool = false
+    // 1 = allowed (Match/Is or open Destructure), 2 = blocked (closed Destructure).
+    priv pat_tail: Map<u64, u8> = Map.new<u64, u8>()
+}
+
+priv fn perf_build_open_dot(open: [blood.Open]) -> Map<u32, str> {
+    let out = Map.new<u32, str>()
+    for o in open {
+        if o is blood.Open.DotCall { expr, member: word } && word.len != 0 && !out.contains(expr) {
+            out.insert(expr, word.clone())
+        }
+    }
+    out
+}
+
+priv fn perf_dot_member_map(open_dot: Map<u32, str>, expr_id: u32, has_member: bool, member: str) -> Option<str> {
+    if has_member && member.len != 0 { return Option<str>.Some(member.clone()) }
+    open_dot.get_cloned(expr_id)
+}
+
+priv fn gc_dot_member_cached(subject: LintSubject, mut cache: GcAliasCache, expr_id: u32, has_member: bool, member: str) -> Option<str> {
+    if has_member && member.len != 0 { return Option<str>.Some(member.clone()) }
+    if !cache.open_dot_ready {
+        cache.open_dot = perf_build_open_dot(subject.open)
+        cache.open_dot_ready = true
+    }
+    cache.open_dot.get_cloned(expr_id)
+}
+
+priv fn gc_open_let_cached(subject: LintSubject, mut cache: GcAliasCache, expr_id: u32) -> bool {
+    if !cache.open_let_ready {
+        let lets = Set.new<u32>()
+        for o in subject.open {
+            if o is blood.Open.LetType { expr } { let _ = lets.insert(expr) }
+        }
+        cache.open_let = lets
+        cache.open_let_ready = true
+    }
+    cache.open_let.contains(expr_id)
+}
+
+priv fn gc_mark_tail_chain(def: blood.Def, root: std.meta.Expr, mark: u8, mut pat_tail: Map<u64, u8>) {
+    let n = def.exprs.len()
+    let lim = if n < MAX_LINT_DEPTH { n } else { MAX_LINT_DEPTH }
+    loop (cur: std.meta.Expr = root, left: u64 = lim + 1u64) {
+        if left == 0u64 || cur.id >= n { break () }
+        let prev = pat_tail.get_cloned(cur.id) ?? 0u8
+        if mark > prev { pat_tail.insert(cur.id, mark) }
+        match def.exprs[cur.id] {
+            std.meta.ExprNode.Block { has_tail, tail, .. } => if has_tail { continue(tail, left - 1u64) } else { break () }
+            std.meta.ExprNode.Let { body, .. }
+            | std.meta.ExprNode.Destructure { body, .. }
+            | std.meta.ExprNode.Defer { body, .. }
+            | std.meta.ExprNode.Errdefer { body, .. }
+            | std.meta.ExprNode.Provide { body, .. }
+            | std.meta.ExprNode.ProvideItems { body, .. }
+            | std.meta.ExprNode.Region { body }
+            | std.meta.ExprNode.Scope { body, .. } => continue(body, left - 1u64)
+            _ => break (),
+        }
+    }
+}
+
+/// Whole-local alias bindings must stay unannotated (`Open.LetType`): rewriting `get_cloned` to
+/// `get_view` changes `Option<V>` to `Option<view V>`, which an explicit `let` annotation rejects.
+/// Fails closed when the binding AST node or span cannot be resolved (including sealed defs).
+priv fn gc_alias_binding_open(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    scope: CopyBodyScope,
+    li: u64,
+    fill_op: u64,
+    mut cache: GcAliasCache,
+) -> bool {
+    if li >= g.locals.rows.len() || copy_scope_is_param(g, scope, li) || copy_scope_is_capture(scope, li) { return false }
+    let loc = g.locals.rows[li]
+    let en = subject.def.exprs.len()
+    match loc.role {
+        blood.LocalRole.User => {
+            let Option.Some(slot) = loc.pres_local else { return false }
+            if !cache.pres_ready {
+                let tbl = blood.build_pres_locals(subject.def)
+                let first = Map.new<u32, u64>()
+                if tbl.expr_pres.len() == en {
+                    for eid in 0..en {
+                        if tbl.expr_pres[eid] is Option.Some(found) && !first.contains(found) {
+                            first.insert(found, eid)
+                        }
+                    }
+                }
+                cache.pres_first = first
+                cache.pres_ready = true
+            }
+            let Option.Some(eid) = cache.pres_first.get_cloned(slot) else { return false }
+            eid <= std.u32.MAX.to_u64()
+                && subject.def.exprs[eid] is std.meta.ExprNode.Let { .. }
+                && gc_open_let_cached(subject, mut cache, eid.to_u32())
+        }
+        blood.LocalRole.PatternRoot { .. } => {
+            let span_opt: Option<u32> = if fill_op < g.spans.rows.len() { g.spans.rows[fill_op] } else { Option<u32>.None }
+            let Option.Some(span) = span_opt else { return false }
+            let target = span.to_u64()
+            if target >= en { return false }
+            if !cache.pat_tail_ready {
+                let pat_tail = Map.new<u64, u8>()
+                for eid in 0..en {
+                    match subject.def.exprs[eid] {
+                        std.meta.ExprNode.Destructure { value, .. } => {
+                            let mark: u8 = if eid <= std.u32.MAX.to_u64() && gc_open_let_cached(subject, mut cache, eid.to_u32()) { 1u8 } else { 2u8 }
+                            gc_mark_tail_chain(subject.def, value, mark, mut pat_tail)
+                        }
+                        std.meta.ExprNode.Match { scrutinee, .. } => gc_mark_tail_chain(subject.def, scrutinee, 1u8, mut pat_tail)
+                        std.meta.ExprNode.Is { base, .. } => gc_mark_tail_chain(subject.def, base, 1u8, mut pat_tail)
+                        _ => ()
+                    }
+                }
+                cache.pat_tail = pat_tail
+                cache.pat_tail_ready = true
+            }
+            (cache.pat_tail.get_cloned(target) ?? 0u8) == 1u8
+        }
+        blood.LocalRole.LoopSource => false,
+    }
+}
+
+/// The draft's open dot call word at `expr_id`, never a sealed member word.
+priv fn perf_open_dot_member(subject: LintSubject, expr_id: u32) -> Option<str> {
+    for o in subject.open {
+        if o is blood.Open.DotCall { expr, member: word } && expr == expr_id && word.len != 0 {
+            return Option<str>.Some(word.clone())
+        }
+    }
+    Option<str>.None
+}

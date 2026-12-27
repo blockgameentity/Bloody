@@ -1,0 +1,1212 @@
+namespace blood.drive
+
+priv fn run_tool(argv: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.Process.run_status(std.sys.argv_command(argv))?
+    blood.drive_core.exit_code(out.status) == 0
+}
+
+/// Recursively snapshot every file under `dir` (relative path, `dev`/`ino`/`len`/`mtime`/`ctime`,
+/// and content digest) plus the count of `#b2-hdr5:` header-probe receipts. Propagates I/O errors
+/// so a missing or unreadable directory cannot silently look empty.
+priv fn snapshot_tree(dir: str) -> (Vec<str>, u64) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let out: Vec<str> = []
+    let hdr_receipts = snapshot_tree_into(dir, "", mut out)?
+    (blood.sorted<str>(out), hdr_receipts)
+}
+
+priv fn snapshot_tree_into(
+    base: str,
+    rel: str,
+    mut out: Vec<str>,
+) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let hdr_receipts: u64 = 0
+    let cur = if rel == "" { base.clone() } else { "$base/$rel" }
+    for e in std.sys.Fs.list(cur)? {
+        let child_rel = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+        let full = "$base/$child_rel"
+        if e.kind is .Dir {
+            out.push("d:$child_rel")
+            hdr_receipts += snapshot_tree_into(base, child_rel, mut out)?
+        } else {
+            let fd = std.os.open(full, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
+            defer { std.os.close_quiet(move fd) }
+            let gen = k2_cc_generation(fd.fstat()?)
+            let bytes = std.sys.Fs.read(full)?
+            if std.bytes.starts_with(bytes.view_of(), b"#b2-hdr5:") { hdr_receipts += 1 }
+            let dig = blood_core.input_digest(bytes.view_of())
+            out.push("f:$child_rel:${gen.dev}:${gen.ino}:${gen.len}:${gen.mtime_sec}:${gen.mtime_nsec}:${gen.ctime_sec}:${gen.ctime_nsec}:${dig.a}:${dig.b}:${dig.c}:${dig.d}")
+        }
+    }
+    hdr_receipts
+}
+
+priv fn receipt_mentions(rec: K2Receipt, needle: str) -> bool {
+    if rec.refusals.any({ n => n.why.contains(needle) || n.name.contains(needle) }) { return true }
+    for c in rec.choices {
+        if c.refusal is .Some(why) && why.contains(needle) { return true }
+        if c.observation is .Some(o) && (o.detail.contains(needle) || o.stderr.contains(needle)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_native_route() -> NativeCcRoute needs { std.os.Libc } {
+    match blood.emit.dev_test_auto_backend() {
+        .Direct(b) => native_route_for_backend(b)
+        .Llvm | .Invalid => .LlvmTest
+    }
+}
+
+test "native test verdict and run caches track depfile headers, LIBRARY_PATH, and reject init sections" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "native-verdict-proof")?
+        defer { std.os.remove_all(dir) ?? () }
+        let tc_cache = "$dir/tc-cache"
+        std.os.mkdir(tc_cache, 0o700)?
+        let saved_inc = isolate_incremental_env(tc_cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_extra = bp_save_env(["LIBRARY_PATH", "BLOOD_CC", "BLOOD_DIRECT_LD", "BLOOD_TEST_VM", "BLOOD_TEST_COHORT"])
+        defer { bp_restore_env(saved_extra) }
+        let orig_cc = std.sys.Env.var("BLOOD_CC")
+        bp_unsetenv("LIBRARY_PATH")
+        bp_unsetenv("BLOOD_DIRECT_LD")
+        bp_unsetenv("BLOOD_TEST_VM")
+
+        kf_seed_std(dir)?
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest {}
+        let cc = blood.drive_core.cc_program()
+        let .Some(real_cc) = k2_resolve_cc_path(cc) else { assert false; return }
+        let host = blood.drive_core.physical_host_target().triple()
+        let route = host_native_route()
+
+        // 1. Parent-directory and external `#include` headers outside `c_sources`'s parent dir
+        // invalidate both `k2-runs` and `k2-verdicts`, while unchanged runs stay cached.
+        let hdr_app = "$dir/hdr_app"
+        let ext_dir = "$dir/ext_hdr"
+        let hdr_db = "$dir/hdr_db"
+        std.os.mkdir_all("$hdr_app/csrc")?
+        std.os.mkdir_all("$hdr_app/other")?
+        std.os.mkdir_all(ext_dir)?
+        std.sys.Fs.write("$hdr_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"hdr_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_ok\"]\n    common: Link { c_sources: [\"csrc/a.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$hdr_app/other/h.h", std.bytes.of_str("#define HV 1\n"))?
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#define EV 2\n"))?
+        std.sys.Fs.write("$hdr_app/csrc/a.c", std.bytes.of_str("#include \"../other/h.h\"\n#include \"$ext_dir/ext.h\"\nint c_ok(void) { return HV + EV; }\n"))?
+        std.sys.Fs.write("$hdr_app/t_tests.blood", std.bytes.of_str("namespace hdr_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+
+        let h1 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h1.ok && !h1.replayed && h1.executed == 1 && h1.cached == 0
+        let h2 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h2.ok && h2.replayed && h2.executed == 0 && h2.cached == 1
+
+        // Without `k2-runs`, `k2-verdicts` alone hits when unchanged and misses after editing
+        // `../other/h.h`.
+        std.os.remove_all("$hdr_db/$K2_RUN_LEAF") ?? ()
+        let h2_verdict = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h2_verdict.ok && !h2_verdict.replayed && h2_verdict.executed == 0 && h2_verdict.cached == 1
+        std.os.remove_all("$hdr_db/$K2_RUN_LEAF") ?? ()
+        std.sys.Fs.write("$hdr_app/other/h.h", std.bytes.of_str("#define HV 9\n"))?
+        let h3 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h3.ok && !h3.replayed && h3.executed == 1 && h3.cached == 0
+        let h4 = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+        assert h4.ok && h4.replayed && h4.executed == 0 && h4.cached == 1
+
+        // Edit external header to `#error` with `k2-runs` intact: both caches must miss and report
+        // the broken header rather than replaying a stale pass or swallowing an unrelated error.
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#error BROKEN_EXT_HEADER\n"))?
+        let h5_ok: bool = try {
+            let rec = kv_remembered_db(mut disk, dir, hdr_db, hdr_app, req)?
+            !rec.ok && !rec.replayed && rec.cached == 0 && receipt_mentions(rec, "BROKEN_EXT_HEADER")
+        } catch {
+            HostRefusal { text } => text.contains("BROKEN_EXT_HEADER")
+            _ => ?
+        }
+        assert h5_ok
+
+        // `--frozen` with `c_sources` and a fresh valid header must execute cleanly without
+        // creating or rewriting any `#b2-hdr5:` receipt (same path, inode, mtime, and bytes).
+        std.sys.Fs.write("$ext_dir/ext.h", std.bytes.of_str("#define EV 3\n"))?
+        let (objs_before, hdr_rcpts) = snapshot_tree("$hdr_db/k2-objects")?
+        assert hdr_rcpts > 0
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(77), "")?
+        let lib_f = kf_open_std(mut disk, dir, id)?
+        let prof_f = blood.drive_core.RunProfile.off()
+        let inv_f = CliInvocation { db: hdr_db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: req.clone() } }
+        let frozen_rec = k2_test_remembered_with_fs(mut disk, inv_f, req, hdr_app, hdr_app, mut lib_f, id, mut prof_f, true)?
+        assert frozen_rec.ok && !frozen_rec.replayed && frozen_rec.cached == 0 && frozen_rec.executed == 1
+        let (objs_after, _) = snapshot_tree("$hdr_db/k2-objects")?
+        assert objs_after == objs_before
+
+        // 2. `LIBRARY_PATH` archive replacement and deletion invalidate both caches with the env
+        // var string unchanged; `.ReadOnly` on a `libs`-only row writes nothing to a cold
+        // toolchain cache.
+        let lp_dir = "$dir/lp"
+        let lp_app = "$dir/lp_app"
+        let lp_db = "$dir/lp_db"
+        std.os.mkdir_all(lp_dir)?
+        std.os.mkdir_all(lp_app)?
+        std.sys.Fs.write("$dir/d.c", std.bytes.of_str("int c_d(void) { return 1; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", "$dir/d.c", "-o", "$dir/d.o"])?
+        assert run_tool(["ar", "rcs", "$lp_dir/libmylib.a", "$dir/d.o"])?
+        std.sys.Fs.write("$lp_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"lp_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_d\"]\n    common: Link { libs: [\"mylib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$lp_app/t_tests.blood", std.bytes.of_str("namespace lp_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        blood.drive_core.host_setenv("LIBRARY_PATH", lp_dir)
+        let l1 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l1.ok && !l1.replayed && l1.executed == 1 && l1.cached == 0
+        let l2 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l2.ok && l2.replayed && l2.executed == 0 && l2.cached == 1
+
+        let libs_raw = K2NativeRow { libs: ["mylib"] }
+        let warm_memo = K2NativeMemo {}
+        let .Some(lp_tree) = k2_native_fingerprint_with(libs_raw, "", false, false, mut warm_memo) else {
+            assert false
+            return
+        }
+        let .Ok { digest: lp_dig } = native_proof_check(disk, lp_db, host, libs_raw, route, .Writable) else {
+            assert false
+            return
+        }
+        let libs_only = K2NativeRow { libs: ["mylib"], print: native_combined_print(route, lp_tree, lp_dig), cc_route: route }
+        let ro_rows: Vec<K2NativeRow> = [libs_only.clone()]
+        assert k2_native_rows_current(disk, lp_db, host, ro_rows.view_of(), mut warm_memo, .Writable)
+        let frozen_tc = "$dir/frozen-tc"
+        std.os.mkdir(frozen_tc, 0o700)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", frozen_tc)
+        assert native_proof_check(disk, lp_db, host, libs_only, route, .ReadOnly) is .Unprovable
+        let ro_memo = K2NativeMemo {}
+        assert !k2_native_rows_current(disk, lp_db, host, ro_rows.view_of(), mut ro_memo, .ReadOnly)
+        assert std.sys.Fs.list(frozen_tc)?.len() == 0
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", tc_cache)
+
+        std.sys.Fs.write("$dir/d.c", std.bytes.of_str("int c_d(void) { return 2; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", "$dir/d.c", "-o", "$dir/d.o"])?
+        std.sys.Fs.remove("$lp_dir/libmylib.a")?
+        assert run_tool(["ar", "rcs", "$lp_dir/libmylib.a", "$dir/d.o"])?
+        let l3 = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+        assert l3.ok && !l3.replayed && l3.executed == 1 && l3.cached == 0
+
+        std.sys.Fs.remove("$lp_dir/libmylib.a")?
+        let l4_ok: bool = try {
+            let rec = kv_remembered_db(mut disk, dir, lp_db, lp_app, req)?
+            !rec.ok && !rec.replayed && rec.cached == 0 && receipt_mentions(rec, "mylib")
+        } catch {
+            HostRefusal { text } => text.contains("mylib")
+            _ => ?
+        }
+        assert l4_ok
+
+        // 2b. Mixed `c_sources` + `LIBRARY_PATH` cold run: replacing `libmixlib.a` (A -> B) during
+        // the link step must not publish A's pass under B's digest; the next run against B executes
+        // and only the third (unchanged B) run replays.
+        let mix_lp = "$dir/mix_lp"
+        let mix_app = "$dir/mix_app"
+        let mix_db = "$dir/mix_db"
+        std.os.mkdir_all(mix_lp)?
+        std.os.mkdir_all(mix_app)?
+        std.sys.Fs.write("$dir/ma.c", std.bytes.of_str("int c_mix_lib(void) { return 1; }\n"))?
+        std.sys.Fs.write("$dir/mb.c", std.bytes.of_str("int c_mix_lib(void) { return 2; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", "$dir/ma.c", "-o", "$dir/ma.o"])?
+        assert run_tool([real_cc.clone(), "-c", "$dir/mb.c", "-o", "$dir/mb.o"])?
+        assert run_tool(["ar", "rcs", "$mix_lp/libmixlib.a", "$dir/ma.o"])?
+        let mix_b = "$dir/libmixlib-b.a"
+        assert run_tool(["ar", "rcs", mix_b.clone(), "$dir/mb.o"])?
+        std.sys.Fs.write("$mix_app/m.c", std.bytes.of_str("int c_mix(void) { return 3; }\n"))?
+        std.sys.Fs.write("$mix_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"mix_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_mix\", \"c_mix_lib\"]\n    common: Link { c_sources: [\"m.c\"], libs: [\"mixlib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$mix_app/t_tests.blood", std.bytes.of_str("namespace mix_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let mix_cc = "$dir/mix-clang"
+        let mix_swapped = "$dir/mix-swapped"
+        let mix_pre = "$dir/libmixlib-pre.a"
+        let mix_pre_swapped = "$dir/mix-pre-swapped"
+        let mix_del = "$dir/mix-del-arm"
+        let mix_deleted = "$dir/mix-deleted"
+        std.sys.Fs.write(mix_cc, std.bytes.of_str(
+            "#!/bin/sh\nis_link=1\nhas_out=0\nhas_mix=0\nfor a in \"$$@\"; do\n  case \"$$a\" in -c|-E|-M|-MM|-###|--version|-dumpmachine|-print-*) is_link=0 ;; -o) has_out=1 ;; -lmixlib) has_mix=1 ;; @*) grep -q -- -lmixlib \"$${a#@}\" 2>/dev/null && has_mix=1 ;; esac\ndone\nif [ \"$$is_link\" = 1 ] && [ \"$$has_out\" = 1 ] && [ \"$$has_mix\" = 1 ] && [ -f '$mix_del' ]; then\n  rm -f '$mix_del' '$mix_lp/libmixlib.a' && : > '$mix_deleted'\nfi\nif [ \"$$is_link\" = 1 ] && [ \"$$has_out\" = 1 ] && [ \"$$has_mix\" = 1 ] && [ -f '$mix_pre' ]; then\n  mv -f '$mix_pre' '$mix_lp/libmixlib.a' && : > '$mix_pre_swapped'\nfi\n'$real_cc' \"$$@\"\nrc=$$?\nif [ \"$$rc\" = 0 ] && [ \"$$is_link\" = 1 ] && [ \"$$has_out\" = 1 ] && [ \"$$has_mix\" = 1 ] && [ -f '$mix_b' ]; then\n  mv -f '$mix_b' '$mix_lp/libmixlib.a' && : > '$mix_swapped'\nfi\nexit \"$$rc\"\n",
+        ))?
+        assert run_tool(["chmod", "0700", mix_cc.clone()])?
+        // Pin LLVM so macOS arm64 exercises `link_and_prove_test_package` directly rather than
+        // triggering `dev_arm64`'s provider-pin fallback (which re-links B in LLVM on run 1).
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("LIBRARY_PATH", mix_lp)
+        blood.drive_core.host_setenv("BLOOD_CC", mix_cc)
+        blood.drive_core.host_setenv("BLOOD_DIRECT_LD", "0")
+        let m1 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m1.ok && !m1.replayed && m1.executed == 1 && m1.cached == 0
+        assert std.sys.Fs.exists(mix_swapped)?
+        let m2 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m2.ok && !m2.replayed && m2.executed == 1 && m2.cached == 0
+        let m3 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m3.ok && m3.replayed && m3.executed == 0 && m3.cached == 1
+
+        // 2c. Warm C object, cold verdict: edit the Blood test while `m.c`'s `.o` and `B` are warm,
+        // then swap `libmixlib.a` (B -> C) right before the linker runs (after `k2_verdict_probe`
+        // proved B). The pass from C must not be stored under B's print; restoring B must rerun.
+        let mix_b_bytes = std.sys.Fs.read("$mix_lp/libmixlib.a")?
+        std.sys.Fs.write("$dir/mc.c", std.bytes.of_str("int c_mix_lib(void) { return 3; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", "$dir/mc.c", "-o", "$dir/mc.o"])?
+        assert run_tool(["ar", "rcs", mix_pre.clone(), "$dir/mc.o"])?
+        std.sys.Fs.write("$mix_app/t_tests.blood", std.bytes.of_str("namespace mix_app\ntest \"p\" { assert 2u64 == 2u64 }\n"))?
+        let m4 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m4.ok && !m4.replayed && m4.executed == 1 && m4.cached == 0
+        assert std.sys.Fs.exists(mix_pre_swapped)?
+        std.sys.Fs.remove(mix_pre_swapped)?
+        std.sys.Fs.write("$mix_lp/libmixlib.a", mix_b_bytes)?
+        let m5 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m5.ok && !m5.replayed && m5.executed == 1 && m5.cached == 0
+        let m6 = kv_remembered_db(mut disk, dir, mix_db, mix_app, req)?
+        assert m6.ok && m6.replayed && m6.executed == 0 && m6.cached == 1
+
+        // 2d. `libs`-only (no `c_sources`) warm-proof/cold-verdict swap is likewise declined.
+        let lo_app = "$dir/lo_app"
+        let lo_db = "$dir/lo_db"
+        std.os.mkdir_all(lo_app)?
+        std.sys.Fs.write("$lo_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"lo_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_mix_lib\"]\n    common: Link { libs: [\"mixlib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$lo_app/t_tests.blood", std.bytes.of_str("namespace lo_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        assert run_tool(["ar", "rcs", mix_pre.clone(), "$dir/mc.o"])?
+        let lo1 = kv_remembered_db(mut disk, dir, lo_db, lo_app, req)?
+        assert lo1.ok && !lo1.replayed && lo1.executed == 1 && lo1.cached == 0
+        assert std.sys.Fs.exists(mix_pre_swapped)?
+        std.sys.Fs.write("$mix_lp/libmixlib.a", mix_b_bytes)?
+        let lo2 = kv_remembered_db(mut disk, dir, lo_db, lo_app, req)?
+        assert lo2.ok && !lo2.replayed && lo2.executed == 1 && lo2.cached == 0
+        let lo3 = kv_remembered_db(mut disk, dir, lo_db, lo_app, req)?
+        assert lo3.ok && lo3.replayed && lo3.executed == 0 && lo3.cached == 1
+
+        // 2e. Failed first singleton link (external archive deleted after probe, before link) drops
+        // the shared `native_routes` proof so the second singleton cannot replay its cached pass.
+        let fl_app = "$dir/fl_app"
+        let fl_db = "$dir/fl_db"
+        std.os.mkdir_all(fl_app)?
+        std.sys.Fs.write("$fl_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"fl_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_mix_lib\"]\n    common: Link { libs: [\"mixlib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$fl_app/t_tests.blood", std.bytes.of_str(
+            "namespace fl_app\ntest \"alpha\" { assert 1u64 == 1u64 }\ntest \"beta\" { assert 2u64 == 2u64 }\n",
+        ))?
+        blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
+        let fl1 = kv_remembered_db(mut disk, dir, fl_db, fl_app, req)?
+        assert fl1.ok && fl1.executed == 2 && fl1.cached == 0 && fl1.choices.len() == 2
+        let first_name = fl1.choices[0].name.clone()
+        let first_is_alpha = first_name.ends_with("alpha")
+        // Control: editing only the first singleton still hits the second singleton's cached pass.
+        let fl_src_b = if first_is_alpha {
+            "namespace fl_app\ntest \"alpha\" { assert 3u64 == 3u64 }\ntest \"beta\" { assert 2u64 == 2u64 }\n"
+        } else {
+            "namespace fl_app\ntest \"alpha\" { assert 1u64 == 1u64 }\ntest \"beta\" { assert 3u64 == 3u64 }\n"
+        }
+        std.sys.Fs.write("$fl_app/t_tests.blood", std.bytes.of_str(fl_src_b))?
+        std.os.remove_all("$fl_db/k2-runs") ?? ()
+        let fl1b = kv_remembered_db(mut disk, dir, fl_db, fl_app, req)?
+        assert fl1b.ok && !fl1b.replayed && fl1b.executed == 1 && fl1b.cached == 1
+        assert fl1b.choices[0].name == first_name && !fl1b.choices[0].cached && fl1b.choices[1].cached
+        // Delete `libmixlib.a` when the first singleton links; the second must miss and refuse.
+        let fl_src_c = if first_is_alpha {
+            "namespace fl_app\ntest \"alpha\" { assert 4u64 == 4u64 }\ntest \"beta\" { assert 2u64 == 2u64 }\n"
+        } else {
+            "namespace fl_app\ntest \"alpha\" { assert 1u64 == 1u64 }\ntest \"beta\" { assert 4u64 == 4u64 }\n"
+        }
+        std.sys.Fs.write("$fl_app/t_tests.blood", std.bytes.of_str(fl_src_c))?
+        std.os.remove_all("$fl_db/k2-runs") ?? ()
+        std.sys.Fs.write(mix_del, std.bytes.of_str("1"))?
+        let fl2 = kv_remembered_db(mut disk, dir, fl_db, fl_app, req)?
+        assert std.sys.Fs.exists(mix_deleted)?
+        assert !fl2.ok && !fl2.replayed && fl2.cached == 0 && fl2.refused == 2
+        assert fl2.choices[0].name == first_name && !fl2.choices[1].cached
+
+        // 2f. Successful uncaptured middle LLVM singleton (host-effectful, outside the verdict
+        // cone, so `capture == .Off`) drops the shared `native_routes` proof so a later pure
+        // singleton cannot replay a stale pass after `libmixlib.a` swaps B -> C at link time.
+        std.sys.Fs.write("$mix_lp/libmixlib.a", mix_b_bytes)?
+        std.sys.Fs.remove(mix_pre_swapped)?
+        let uc_app = "$dir/uc_app"
+        let uc_db = "$dir/uc_db"
+        std.os.mkdir_all(uc_app)?
+        std.sys.Fs.write("$uc_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"uc_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_mix_lib\"]\n    common: Link { libs: [\"mixlib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$uc_app/t_tests.blood", std.bytes.of_str(
+            "namespace uc_app\nshareable extern service CSys {\n    fn c_mix_lib() -> i32 = \"c_mix_lib\"\n}\ntest \"a_pure\" { assert 1u64 == 1u64 }\ntest \"m_host\" { provide { CSys } { assert CSys.c_mix_lib() > 0i32 } }\ntest \"z_pure\" { assert 2u64 == 2u64 }\n",
+        ))?
+        let uc1 = kv_remembered_db(mut disk, dir, uc_db, uc_app, req)?
+        assert uc1.ok && uc1.executed == 3 && uc1.cached == 0 && uc1.choices.len() == 3
+        assert uc1.choices[0].name.ends_with("a_pure") && uc1.choices[1].name.ends_with("m_host") && uc1.choices[2].name.ends_with("z_pure")
+        // Control: with `libmixlib.a` unchanged (B), `a_pure` hits, `m_host` runs uncaptured, and
+        // `z_pure` re-proves B and still hits its cached pass.
+        std.os.remove_all("$uc_db/k2-runs") ?? ()
+        let uc2 = kv_remembered_db(mut disk, dir, uc_db, uc_app, req)?
+        assert uc2.ok && !uc2.replayed && uc2.executed == 1 && uc2.cached == 2
+        assert uc2.choices[0].cached && !uc2.choices[1].cached && uc2.choices[2].cached
+        // Swap B -> C when `m_host` links (succeeding with `capture == .Off`); `a_pure` already hit
+        // B, `m_host` executes against C, and `z_pure` must miss B, re-prove C, and execute.
+        assert run_tool(["ar", "rcs", mix_pre.clone(), "$dir/mc.o"])?
+        std.os.remove_all("$uc_db/k2-runs") ?? ()
+        let uc3 = kv_remembered_db(mut disk, dir, uc_db, uc_app, req)?
+        assert std.sys.Fs.exists(mix_pre_swapped)?
+        assert uc3.ok && !uc3.replayed && uc3.executed == 2 && uc3.cached == 1
+        assert uc3.choices[0].cached && !uc3.choices[1].cached && !uc3.choices[2].cached
+        bp_unsetenv("BLOOD_TEST_COHORT")
+
+        bp_unsetenv("BLOOD_DEV_BACKEND")
+        bp_unsetenv("BLOOD_DIRECT_LD")
+        bp_unsetenv("LIBRARY_PATH")
+        if orig_cc is .Some(prev_cc) { blood.drive_core.host_setenv("BLOOD_CC", prev_cc) } else { bp_unsetenv("BLOOD_CC") }
+
+        // 3. Packages with C constructor or destructor sections are never cached in `k2-verdicts`
+        // or `k2-runs`, and specifically report `InitSections` (not merely `Unprovable`).
+        let ctor_app = "$dir/ctor_app"
+        let ctor_db = "$dir/ctor_db"
+        let flag = "$dir/fail_flag"
+        std.os.mkdir_all(ctor_app)?
+        std.sys.Fs.write("$ctor_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"ctor_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_ctor\"]\n    common: Link { c_sources: [\"ctor.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$ctor_app/ctor.c", std.bytes.of_str(
+            "#include <stdio.h>\n#include <stdlib.h>\n__attribute__((constructor)) static void init_fn(void) {\n  FILE *f = fopen(\"$flag\", \"r\");\n  if (f) { fclose(f); _Exit(81); }\n}\nint c_ctor(void) { return 0; }\n",
+        ))?
+        std.sys.Fs.write("$ctor_app/t_tests.blood", std.bytes.of_str("namespace ctor_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let c1 = kv_remembered_db(mut disk, dir, ctor_db, ctor_app, req)?
+        assert c1.ok && c1.executed == 1 && c1.cached == 0
+        let ctor_spec = k2_native_inputs(mut disk, ctor_app, host, "t_tests.blood", .None)?
+        assert native_proof_check(disk, ctor_db, host, k2_native_row(ctor_spec), route, .Writable) is .Skip { why: .InitSections }
+        std.sys.Fs.write(flag, std.bytes.of_str("1"))?
+        let c2 = kv_remembered_db(mut disk, dir, ctor_db, ctor_app, req)?
+        assert !c2.ok && !c2.replayed && c2.cached == 0 && c2.failed == 1
+
+        let dtor_app = "$dir/dtor_app"
+        let dtor_db = "$dir/dtor_db"
+        std.os.mkdir_all(dtor_app)?
+        std.sys.Fs.write("$dtor_app/dtor.c", std.bytes.of_str("__attribute__((destructor)) static void fini_fn(void) {}\nint c_dtor(void) { return 0; }\n"))?
+        std.sys.Fs.write("$dtor_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"dtor_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"c_dtor\"]\n    common: Link { c_sources: [\"dtor.c\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$dtor_app/t_tests.blood", std.bytes.of_str("namespace dtor_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let d1 = kv_remembered_db(mut disk, dir, dtor_db, dtor_app, req)?
+        assert d1.ok && d1.executed == 1 && d1.cached == 0
+        let dtor_spec = k2_native_inputs(mut disk, dtor_app, host, "t_tests.blood", .None)?
+        assert native_proof_check(disk, dtor_db, host, k2_native_row(dtor_spec), route, .Writable) is .Skip { why: .InitSections }
+        let d2 = kv_remembered_db(mut disk, dir, dtor_db, dtor_app, req)?
+        assert d2.ok && !d2.replayed && d2.executed == 1 && d2.cached == 0
+
+        let dtor_obj = "$dir/dtor.o"
+        assert run_tool([real_cc, "-c", "$dtor_app/dtor.c", "-o", dtor_obj.clone()])?
+        let dtor_row = K2NativeRow { native_objs: [dtor_obj] }
+        assert native_proof_check(disk, dtor_db, host, dtor_row, route, .Writable) is .Skip { why: .InitSections }
+        let clean_row = K2NativeRow { native_objs: ["$dir/d.o"] }
+        assert native_proof_check(disk, dtor_db, host, clean_row, route, .Writable) is .Ok
+    }
+}
+
+priv fn native_verdict_choice(id: blood_core.DefId, name: str, obs: Option<blood.runner.TestObservation>) -> K2Choice {
+    K2Choice {
+        name: name.clone(),
+        id: k2_def_id_text(id),
+        depth: 0,
+        reason: .Direct,
+        tier: .Some(.Pure),
+        engine: .Some(.Native),
+        cases: 1,
+        observation: obs.clone(),
+    }
+}
+
+priv fn queued_native_case(idx: u64, id: blood_core.DefId, t: blood.runner.SelectedTest, remembered: K2VerdictProbe) -> K2QueuedNative {
+    K2QueuedNative {
+        choice_idx: idx,
+        source: blood.query.member_product(id, .Test),
+        test_id: id,
+        path: "",
+        exec: .Binary("", blood.runner.ValidatedNativeCase.singleton(t)),
+        t: t.clone(),
+        remembered: remembered.clone(),
+    }
+}
+
+priv fn seed_native_pass(vdir: str, key: blood.Hash, name: str) -> str needs { std.sys.Fs } {
+    let (shard, path) = k2_verdict_path(vdir, key)
+    k2_verdict_write(shard, path, K2VerdictRow { key, name: name.clone(), engine: k2_engine_code(.Native), ran: 1 })
+    path
+}
+
+priv fn seed_raw_native_route(mut verdicts: K2Verdicts, move key: (str, NativeCcRoute), move entry: NativeRouteEntry) {
+    let prev = std.mem.replace<K2Verdicts>(mut verdicts, .Off)
+    match move prev {
+        .Off => ()
+        .On(store) => {
+            store.native_routes.insert(move key, move entry)
+            verdicts = .On(move store)
+        }
+    }
+}
+
+test "deferred native verdict probes preserve batch eviction, cold revocation, and per-test link proofs" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "native-verdict-settle")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_env = isolate_incremental_env("$dir/cache")
+        defer { bp_restore_env(saved_env) }
+
+        let disk = blood.drive_core.system_disk()
+        let host = blood.drive_core.host_target_triple()
+        let ctx = blood.digest("test", "nvt-ctx")
+        let vdir = "$dir/db/k2-verdicts"
+        let rdir = "$dir/db/k2-runs"
+        std.os.mkdir_all(rdir)?
+
+        let h = kp_host()?
+        h.db = "$dir/db"
+        h.target = host.clone()
+        h.frozen = false
+        h.system_fs = true
+        h.verdicts = k2_verdicts_open(vdir.clone(), rdir.clone(), .WriteOnly, ctx, blood.zero_hash())
+
+        let dummy_row = K2NativeRow { libs: ["nvt"] }
+        let dummy_pending = PendingNativePkg { row: dummy_row, target: host.clone(), pre_tree: blood.digest("test", "tree") }
+        let dig_a = blood.digest("test", "dig-a")
+        let dig_b = blood.digest("test", "dig-b")
+        let print = blood.digest("test", "print")
+        let print_b = blood.digest("test", "print-b")
+        let pass_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1 }
+        let fail_obs = blood.runner.TestObservation { engine: .Native, stop: .Failed }
+        assert k2_default_pass(native_verdict_choice(blood_core.DefId { hi: 1, lo: 0 }, "app.ok", .Some(pass_obs.clone())), pass_obs)
+
+        // 1. Proved native miss in WriteOnly: a pass is deferred (not written immediately), and a
+        //    superseded-bisection refusal carrying an initial failure evicts the stale pass and
+        //    advances run revocation even though the receipt leaves `observation = .None`.
+        let id_ev = blood_core.DefId { hi: 1, lo: 10 }
+        let t_ev = kv_selected(id_ev, "app.evict_me", host, .Pure, .Native)
+        let k_ev = k2_verdict_key_native(ctx, id_ev, t_ev, print)
+        let p_ev = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_ev, t_ev,
+        )
+        assert p_ev.settle_mode is .EvictKeyOnly
+        let (_, path_ev) = k2_verdict_path(vdir, k_ev)
+        let rev_init = k2_run_revocation_state(rdir)
+        k2_verdict_settle(mut h, p_ev, native_verdict_choice(id_ev, "app.evict_me", .Some(pass_obs.clone())))
+        assert !(std.sys.Fs.exists(path_ev) ?? true)
+        assert k2_run_revocation_state(rdir) == rev_init
+        let _ = seed_native_pass(vdir, k_ev, "app.evict_me")
+        assert std.sys.Fs.exists(path_ev)?
+        let rev0 = k2_run_revocation_state(rdir)
+        let r_ev = K2Receipt { choices: [native_verdict_choice(id_ev, "app.evict_me", .Some(fail_obs.clone()))] }
+        k2_record_refusal_and_evict(mut h, queued_native_case(0, id_ev, t_ev, p_ev), K2_SUPERSEDED_EXEC_MSG, fail_obs.clone(), mut r_ev)
+        assert r_ev.choices[0].observation is .None
+        assert !(std.sys.Fs.exists(path_ev) ?? true)
+        let rev1 = k2_run_revocation_state(rdir)
+        assert rev1 != rev0
+
+        // 2. Unsubmitted batch suffix (`settle = false`) marks `.Gap` without calling
+        //    `k2_verdict_settle`; deferred settlement must keep the stored verdict and revocation.
+        let id_gap = blood_core.DefId { hi: 1, lo: 11 }
+        let t_gap = kv_selected(id_gap, "app.unsubmitted", host, .Pure, .Native)
+        let k_gap = k2_verdict_key_native(ctx, id_gap, t_gap, print)
+        let path_gap = seed_native_pass(vdir, k_gap, "app.unsubmitted")
+        let p_gap = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_gap, t_gap,
+        )
+        let r_gap = K2Receipt { choices: [native_verdict_choice(id_gap, "app.unsubmitted", .None)] }
+        h.extra_revoke_choices.clear()
+        k2_mark_batch_gap(mut h, [queued_native_case(0, id_gap, t_gap, p_gap)], [0u64], 0u64, 1u64, "unsubmitted", false, mut r_gap)
+        assert h.extra_revoke_choices.len() == 0u64
+        k2_verdict_settle_pending_native(disk, mut h, mut r_gap)
+        assert std.sys.Fs.exists(path_gap)?
+        assert k2_run_revocation_state(rdir) == rev1
+
+        // 3. Cold and declined native misses have no lookup key: a pass is not written immediately,
+        //    and a submitted failure revokes matching stored verdicts by name (leaving unrelated
+        //    tests intact) and advances run revocation even when no verdict file exists.
+        let id_cold = blood_core.DefId { hi: 1, lo: 12 }
+        let t_cold = kv_selected(id_cold, "app.cold_fail", host, .Pure, .Native)
+        let k_cold_old = blood.digest("test", "cold-old-key")
+        let path_cold = seed_native_pass(vdir, k_cold_old, "app.cold_fail")
+        let k_keep = blood.digest("test", "keep-key")
+        let path_keep = seed_native_pass(vdir, k_keep, "app.keep")
+        let p_cold = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:cold", .LlvmTest,
+            .Cold { pending: dummy_pending.clone() }, id_cold, t_cold,
+        )
+        assert p_cold.settle_mode is .EvictByNameOnly && p_cold.key is .None
+        k2_verdict_settle(mut h, p_cold, native_verdict_choice(id_cold, "app.cold_fail", .Some(pass_obs.clone())))
+        assert std.sys.Fs.exists(path_cold)? && h.extra_revoke_choices.len() == 0u64
+        k2_verdict_settle(mut h, p_cold, native_verdict_choice(id_cold, "app.cold_fail", .Some(fail_obs.clone())))
+        // Buffered for the single end-of-run flush rather than scanning `k2-verdicts` per failure.
+        assert std.sys.Fs.exists(path_cold)? && h.extra_revoke_choices.len() == 1u64
+        k2_verdict_revoke_failed_choices(vdir, rdir, [], h.extra_revoke_choices, true)
+        h.extra_revoke_choices.clear()
+        assert !(std.sys.Fs.exists(path_cold) ?? true)
+        assert std.sys.Fs.exists(path_keep)?
+        let rev2 = k2_run_revocation_state(rdir)
+        assert rev2 != rev1
+        let p_dec = k2_verdict_probe_native_entry(mut h, .WriteOnly, .Allow, "pkg:dec", .LlvmTest, .Declined, id_cold, t_cold)
+        assert p_dec.settle_mode is .EvictByNameOnly
+        k2_verdict_settle(mut h, p_dec, native_verdict_choice(id_cold, "app.cold_fail", .Some(fail_obs)))
+        assert h.extra_revoke_choices.len() == 1u64
+        k2_verdict_revoke_failed_choices(vdir, rdir, [], h.extra_revoke_choices, true)
+        h.extra_revoke_choices.clear()
+        let rev3 = k2_run_revocation_state(rdir)
+        assert rev3 != rev2
+
+        // 3b. Proved-miss failure when the executed link proof matches (route, digest) removes only
+        //     the probed key; when the observed proof disagrees (input swap A -> B before linking,
+        //     or direct-to-LLVM route fallback), it also revokes the stored pass under B's key
+        //     while keeping unrelated tests intact.
+        let id_same = blood_core.DefId { hi: 1, lo: 13 }
+        let t_same = kv_selected(id_same, "app.same_fail", host, .Pure, .Native)
+        let k_same_a = k2_verdict_key_native(ctx, id_same, t_same, print)
+        let k_same_b = k2_verdict_key_native(ctx, id_same, t_same, print_b)
+        let path_same_a = seed_native_pass(vdir, k_same_a, "app.same_fail")
+        let path_same_b = seed_native_pass(vdir, k_same_b, "app.same_fail")
+        let p_same = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_same, t_same,
+        )
+        k2_verdicts_record_observed_native(mut h.verdicts, id_same, .Proved { route: .LlvmTest, digest: dig_a })
+        k2_verdict_settle(mut h, p_same, native_verdict_choice(id_same, "app.same_fail", .Some(blood.runner.TestObservation { engine: .Native, stop: .Failed })))
+        assert h.extra_revoke_choices.len() == 0u64
+        assert !(std.sys.Fs.exists(path_same_a) ?? true)
+        assert std.sys.Fs.exists(path_same_b)?
+        let rev4 = k2_run_revocation_state(rdir)
+        assert rev4 != rev3
+
+        let id_swap = blood_core.DefId { hi: 1, lo: 14 }
+        let t_swap = kv_selected(id_swap, "app.swap_fail", host, .Pure, .Native)
+        let k_swap_a = k2_verdict_key_native(ctx, id_swap, t_swap, print)
+        let k_swap_b = k2_verdict_key_native(ctx, id_swap, t_swap, print_b)
+        let path_swap_a = seed_native_pass(vdir, k_swap_a, "app.swap_fail")
+        let path_swap_b = seed_native_pass(vdir, k_swap_b, "app.swap_fail")
+        let p_swap = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_swap, t_swap,
+        )
+        k2_verdicts_record_observed_native(mut h.verdicts, id_swap, .Proved { route: .LlvmTest, digest: dig_b })
+        k2_verdict_settle(mut h, p_swap, native_verdict_choice(id_swap, "app.swap_fail", .Some(blood.runner.TestObservation { engine: .Native, stop: .Failed })))
+        assert !(std.sys.Fs.exists(path_swap_a) ?? true)
+        assert std.sys.Fs.exists(path_swap_b)? && h.extra_revoke_choices.len() == 1u64
+        assert k2_run_revocation_state(rdir) != rev4
+        k2_verdict_revoke_failed_choices(vdir, rdir, [], h.extra_revoke_choices, true)
+        h.extra_revoke_choices.clear()
+        assert !(std.sys.Fs.exists(path_swap_b) ?? true)
+        assert std.sys.Fs.exists(path_keep)?
+        let rev5 = k2_run_revocation_state(rdir)
+        assert rev5 != rev4
+
+        let id_fb = blood_core.DefId { hi: 1, lo: 15 }
+        let t_fb = kv_selected(id_fb, "app.route_fail", host, .Pure, .Native)
+        let k_fb_llvm = k2_verdict_key_native(ctx, id_fb, t_fb, print_b)
+        let path_fb_llvm = seed_native_pass(vdir, k_fb_llvm, "app.route_fail")
+        let p_fb = k2_verdict_probe_native_entry(
+            mut h, .WriteOnly, .Allow, "pkg:a", .DevProvider,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_fb, t_fb,
+        )
+        k2_verdicts_record_observed_native(mut h.verdicts, id_fb, .Proved { route: .LlvmTest, digest: dig_a })
+        k2_verdict_settle(mut h, p_fb, native_verdict_choice(id_fb, "app.route_fail", .Some(blood.runner.TestObservation { engine: .Native, stop: .Failed })))
+        assert std.sys.Fs.exists(path_fb_llvm)? && h.extra_revoke_choices.len() == 1u64
+        assert k2_run_revocation_state(rdir) != rev5
+        k2_verdict_revoke_failed_choices(vdir, rdir, [], h.extra_revoke_choices, true)
+        h.extra_revoke_choices.clear()
+        assert !(std.sys.Fs.exists(path_fb_llvm) ?? true)
+
+        // 3c. A later cohort sibling must not take a memoized A hit when a prepared cohort already
+        //     recorded a conflicting, skipped, or declined proof for its `DefId`; absent or
+        //     matching evidence still allows the hit.
+        let h_sib = kp_host()?
+        let vdir_sib = "$dir/db-sib/k2-verdicts"
+        let rdir_sib = "$dir/db-sib/k2-runs"
+        h_sib.db = "$dir/db-sib"
+        h_sib.target = host.clone()
+        h_sib.frozen = false
+        h_sib.system_fs = true
+        h_sib.verdicts = k2_verdicts_open(vdir_sib.clone(), rdir_sib, .ReadWrite, ctx, blood.zero_hash())
+        let dummy_spec = k2_native_spec(dummy_pending.row)
+        let id_s_none = blood_core.DefId { hi: 1, lo: 20 }
+        let id_s_ok = blood_core.DefId { hi: 1, lo: 21 }
+        let id_s_b = blood_core.DefId { hi: 1, lo: 22 }
+        let id_s_dec = blood_core.DefId { hi: 1, lo: 23 }
+        let id_s_skip = blood_core.DefId { hi: 1, lo: 24 }
+        for (sid, sname) in [
+            (id_s_none, "app.s_none"), (id_s_ok, "app.s_ok"), (id_s_b, "app.s_b"),
+            (id_s_dec, "app.s_dec"), (id_s_skip, "app.s_skip"),
+        ] {
+            let st = kv_selected(sid, sname, host, .Pure, .Native)
+            let _ = seed_native_pass(vdir_sib, k2_verdict_key_native(ctx, sid, st, print), sname)
+        }
+        k2_verdicts_record_observed_native_cohort(mut h_sib.verdicts, dummy_spec, [id_s_ok], .Proved { route: .LlvmTest, digest: dig_a })
+        k2_verdicts_record_observed_native_cohort(mut h_sib.verdicts, dummy_spec, [id_s_b], .Proved { route: .LlvmTest, digest: dig_b })
+        k2_verdicts_record_observed_native_cohort(mut h_sib.verdicts, dummy_spec, [id_s_dec], .Declined)
+        k2_verdicts_record_observed_native_cohort(mut h_sib.verdicts, dummy_spec, [id_s_skip], .Skipped { why: .InitSections { path: "x.o" } })
+        let hit_none = k2_verdict_probe_native_entry(
+            mut h_sib, .ReadWrite, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_s_none,
+            kv_selected(id_s_none, "app.s_none", host, .Pure, .Native),
+        )
+        assert hit_none.hit is .Some && hit_none.settle_mode is .Immediate
+        let hit_ok = k2_verdict_probe_native_entry(
+            mut h_sib, .ReadWrite, .Allow, "pkg:a", .LlvmTest,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, id_s_ok,
+            kv_selected(id_s_ok, "app.s_ok", host, .Pure, .Native),
+        )
+        assert hit_ok.hit is .Some && hit_ok.settle_mode is .Immediate
+        for (sid, sname) in [(id_s_b, "app.s_b"), (id_s_dec, "app.s_dec"), (id_s_skip, "app.s_skip")] {
+            let st = kv_selected(sid, sname, host, .Pure, .Native)
+            let miss = k2_verdict_probe_native_entry(
+                mut h_sib, .ReadWrite, .Allow, "pkg:a", .LlvmTest,
+                .Proved { print, digest: dig_a, pending: dummy_pending.clone() }, sid, st,
+            )
+            assert miss.hit is .None && miss.settle_mode is .EvictKeyOnly
+            assert k2_verdicts_proof_capture(disk, h_sib, dummy_spec, sid) is .Record
+        }
+
+        // 4. `native_proof_mode_for` treats `RevokeOnly` and `ReadOnly` as `.ReadOnly`.
+        assert native_proof_mode_for(.ReadOnly) is .ReadOnly
+        assert native_proof_mode_for(.RevokeOnly { no_cache: false }) is .ReadOnly
+        assert native_proof_mode_for(.WriteOnly) is .Writable
+        assert native_proof_mode_for(.ReadWrite) is .Writable
+        let h_mode = kp_host()?
+        h_mode.frozen = false
+        h_mode.verdicts = .Off
+        assert native_proof_mode_for_host(h_mode) is .ReadOnly
+        h_mode.verdicts = k2_verdicts_open(vdir.clone(), rdir.clone(), .ReadWrite, ctx, blood.zero_hash())
+        assert native_proof_mode_for_host(h_mode) is .Writable
+        h_mode.frozen = true
+        assert native_proof_mode_for_host(h_mode) is .ReadOnly
+
+        // 5. Singleton capture checks `pending_seen` per test; cohort capture checks `pending_seen`
+        //    before route-scoped `declined_cfgs`; and per-test observations never let an unproved
+        //    scratch build inherit a sibling's or earlier cohort's proof.
+        if std.os.target() is .Windows { return }
+        let real_cc = blood.drive_core.cc_program_for(blood.drive_core.host_target())
+        std.sys.Fs.write("$dir/u.c", std.bytes.of_str("int sample_u(void) { return 7; }\n"))?
+        let obj = "$dir/u.o"
+        assert run_tool([real_cc.clone(), "-c", "$dir/u.c", "-o", obj.clone()])?
+        let row = K2NativeRow { native_objs: [obj] }
+        let spec = k2_native_spec(row)
+        let cfg_key = k2_native_cfg_digest(spec)
+        let h2 = kp_host()?
+        let vdir2 = "$dir/db2/k2-verdicts"
+        let rdir2 = "$dir/db2/k2-runs"
+        h2.db = "$dir/db2"
+        h2.target = host.clone()
+        h2.frozen = false
+        h2.system_fs = true
+        h2.verdicts = k2_verdicts_open(vdir2.clone(), rdir2, .ReadWrite, ctx, blood.zero_hash())
+        let (tree_out, _) = k2_verdicts_fingerprint_native_detail(mut h2.verdicts, true, row.clone())
+        let .Ok { hash: pre_tree } = move tree_out else { assert false; return }
+        let .Ok { digest: proved_digest } = native_proof_check(disk, h2.db, host, row, .LlvmTest, .Writable) else {
+            assert false
+            return
+        }
+        let id1 = blood_core.DefId { hi: 2, lo: 1 }
+        let id2 = blood_core.DefId { hi: 2, lo: 2 }
+        let id3 = blood_core.DefId { hi: 2, lo: 3 }
+        let id4 = blood_core.DefId { hi: 2, lo: 4 }
+        let t1 = kv_selected(id1, "app.proved", host, .Pure, .Native)
+        let t2 = kv_selected(id2, "app.scratch", host, .Pure, .Native)
+        let t4 = kv_selected(id4, "app.fallback", host, .Pure, .Native)
+
+        // Declining `.DevProvider` must not suppress `.LlvmTest` cohort capture.
+        let picked = Set.new<blood_core.DefId>()
+        let _ = picked.insert(id1)
+        k2_verdicts_mark_declined_cfg(mut h2.verdicts, cfg_key, .DevProvider)
+        assert k2_verdicts_cohort_proof_capture(disk, h2, spec, .DevProvider, [id1], [t1.clone()], picked) is .Off
+        assert k2_verdicts_cohort_proof_capture(disk, h2, spec, .LlvmTest, [id1], [t1.clone()], picked) is .Record
+
+        let pend = PendingNativePkg { row, target: host.clone(), pre_tree }
+        k2_verdicts_defer_native_test(mut h2.verdicts, "pkg:u", .LlvmTest, pend.clone(), id1, t1)
+        k2_verdicts_defer_native_test(mut h2.verdicts, "pkg:u", .LlvmTest, pend.clone(), id2, t2)
+        k2_verdicts_defer_native_test(mut h2.verdicts, "pkg:u", .LlvmTest, pend, id4, t4)
+        // Pending member beats `declined_cfgs` on the same route; non-pending `id3` gets `.Off`.
+        k2_verdicts_mark_declined_cfg(mut h2.verdicts, cfg_key, .LlvmTest)
+        assert k2_verdicts_cohort_proof_capture(disk, h2, spec, .LlvmTest, [id1], [t1.clone()], picked) is .Record
+        assert k2_verdicts_proof_capture(disk, h2, spec, id1) is .Record
+        assert k2_verdicts_proof_capture(disk, h2, spec, id2) is .Record
+        assert k2_verdicts_proof_capture(disk, h2, spec, id3) is .Off
+
+        // `id1` proved; `id2` used scratch (`.Missing`); `id3` ignored; `id4` had a cohort proof
+        // and then fell back to a scratch singleton (`.Missing` -> `.Declined`).
+        k2_verdicts_record_observed_native(mut h2.verdicts, id1, .Proved { route: .LlvmTest, digest: proved_digest })
+        k2_verdicts_record_observed_native(mut h2.verdicts, id2, .Missing)
+        k2_verdicts_record_observed_native(mut h2.verdicts, id3, .Declined)
+        k2_verdicts_record_observed_native_cohort(mut h2.verdicts, spec, [id4], .Proved { route: .LlvmTest, digest: proved_digest })
+        k2_verdicts_record_observed_native(mut h2.verdicts, id4, .Missing)
+
+        let r2 = K2Receipt {
+            choices: [
+                native_verdict_choice(id1, "app.proved", .Some(pass_obs.clone())),
+                native_verdict_choice(id2, "app.scratch", .Some(pass_obs.clone())),
+                native_verdict_choice(id4, "app.fallback", .Some(pass_obs)),
+            ],
+        }
+        k2_verdict_settle_pending_native(disk, mut h2, mut r2)
+        let combined = native_combined_print(.LlvmTest, pre_tree, proved_digest)
+        let (_, path1) = k2_verdict_path(vdir2, k2_verdict_key_native(ctx, id1, t1, combined))
+        let (_, path2) = k2_verdict_path(vdir2, k2_verdict_key_native(ctx, id2, t2, combined))
+        let (_, path4) = k2_verdict_path(vdir2, k2_verdict_key_native(ctx, id4, t4, combined))
+        assert r2.choices[0].recallable && std.sys.Fs.exists(path1)?
+        assert !r2.choices[1].recallable && !(std.sys.Fs.exists(path2) ?? true)
+        assert !r2.choices[2].recallable && !(std.sys.Fs.exists(path4) ?? true)
+
+        // 6. A conflicting singleton or separate-cohort link proof invalidates the shared
+        //    `native_routes` `.Proved` entry so a later distinct singleton calling
+        //    `k2_verdict_probe` re-proves against disk instead of replaying a stale A pass.
+        let sg_lp = "$dir/sg_lp"
+        let sg_app = "$dir/sg_app"
+        let sg_db = "$dir/db3"
+        std.os.mkdir_all(sg_lp)?
+        std.os.mkdir_all(sg_app)?
+        std.sys.Fs.write("$dir/sg_a.c", std.bytes.of_str("int sample_sg(void) { return 1; }\n"))?
+        std.sys.Fs.write("$dir/sg_b.c", std.bytes.of_str("int sample_sg(void) { return 2; }\n"))?
+        std.sys.Fs.write("$dir/sg_c.c", std.bytes.of_str("int sample_sg(void) { return 3; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", "$dir/sg_a.c", "-o", "$dir/sg_a.o"])?
+        assert run_tool([real_cc.clone(), "-c", "$dir/sg_b.c", "-o", "$dir/sg_b.o"])?
+        assert run_tool([real_cc, "-c", "$dir/sg_c.c", "-o", "$dir/sg_c.o"])?
+        assert run_tool(["ar", "rcs", "$sg_lp/libsglib.a", "$dir/sg_a.o"])?
+        assert run_tool(["ar", "rcs", "$dir/libsg_b.a", "$dir/sg_b.o"])?
+        assert run_tool(["ar", "rcs", "$dir/libsg_c.a", "$dir/sg_c.o"])?
+        let sg_b_bytes = std.sys.Fs.read("$dir/libsg_b.a")?
+        let sg_c_bytes = std.sys.Fs.read("$dir/libsg_c.a")?
+        std.sys.Fs.write("$sg_app/package.blood", std.bytes.of_str(
+            "Package {\n  name: \"sg_app\"\n  version: \"0.1.0\"\n  ffi: .Some { value: Ffi {\n    symbols: [\"sample_sg\"]\n    common: Link { libs: [\"sglib\"] }\n  } }\n}\n",
+        ))?
+        std.sys.Fs.write("$sg_app/t_tests.blood", std.bytes.of_str("namespace sg_app\ntest \"p\" { assert 1u64 == 1u64 }\n"))?
+        let orig_lp = std.sys.Env.var("LIBRARY_PATH")
+        defer {
+            if orig_lp is .Some(prev_lp) { blood.drive_core.host_setenv("LIBRARY_PATH", prev_lp) } else { bp_unsetenv("LIBRARY_PATH") }
+        }
+        blood.drive_core.host_setenv("LIBRARY_PATH", sg_lp)
+
+        let h3 = kp_host()?
+        let vdir3 = "$sg_db/k2-verdicts"
+        let rdir3 = "$sg_db/k2-runs"
+        h3.root = sg_app.clone()
+        h3.db = sg_db.clone()
+        h3.target = host.clone()
+        h3.frozen = false
+        h3.system_fs = true
+        h3.verdicts = k2_verdicts_open(vdir3.clone(), rdir3, .ReadWrite, ctx, blood.zero_hash())
+        let sg_memo = Map.new<(str, str), blood.emit.NativeLinkSpec>()
+        let id_sg1 = blood_core.DefId { hi: 3, lo: 1 }
+        let id_sg2 = blood_core.DefId { hi: 3, lo: 2 }
+        let id_sg3 = blood_core.DefId { hi: 3, lo: 3 }
+        let id_sg4 = blood_core.DefId { hi: 3, lo: 4 }
+        let id_sg_unprobed = blood_core.DefId { hi: 3, lo: 5 }
+        let t_sg1 = kv_selected(id_sg1, "sg_app.one", host, .Pure, .Native)
+        let t_sg2 = kv_selected(id_sg2, "sg_app.two", host, .Pure, .Native)
+        let t_sg3 = kv_selected(id_sg3, "sg_app.three", host, .Pure, .Native)
+        let t_sg4 = kv_selected(id_sg4, "sg_app.four", host, .Pure, .Native)
+        let sg_route = k2_native_cc_route(disk, h3, t_sg1)
+        let other_route: NativeCcRoute = match sg_route {
+            .LlvmTest => .DevProvider
+            .DevProvider => .LlvmTest
+        }
+        let sg_spec = k2_native_inputs(mut disk, sg_app, host, "t_tests.blood", .None)?
+        let sg_row = k2_native_row(sg_spec)
+        let (sg_tree_out, _) = k2_verdicts_fingerprint_native_detail(mut h3.verdicts, true, sg_row.clone())
+        let .Ok { hash: sg_tree } = move sg_tree_out else { assert false; return }
+
+        // Probe singleton 1 under A (memoizes `.Proved(A)` in `native_routes`).
+        let p_sg1 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_sg1, t_sg1, "t_tests.blood")
+        assert p_sg1.hit is .None
+        let .EvictKeyOnly { digest: dig_sg_a, .. } = p_sg1.settle_mode else { assert false; return }
+        let sg_pkg = k2_native_pkg_key(mut disk, mut h3, "t_tests.blood") ?? "path:t_tests.blood"
+        let print_sg_a = native_combined_print(sg_route, sg_tree, dig_sg_a)
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_sg2, t_sg2, print_sg_a), "sg_app.two")
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_sg3, t_sg3, print_sg_a), "sg_app.three")
+        let sg_cfg = k2_native_cfg_digest(sg_spec)
+        let other_cfg = k2_native_cfg_digest(dummy_spec)
+        let other_key = ("pkg:other", sg_route)
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, other_key.clone(), other_cfg, .Writable,
+            .Proved { print, digest: dig_a, pending: dummy_pending.clone() },
+        )
+
+        // Positive control: matching proof and recorder-level `.Missing` (without a build-boundary
+        // invalidation call) keep the shared `.Proved(A)` entry.
+        k2_verdicts_record_observed_native(mut h3.verdicts, id_sg1, .Proved { route: sg_route, digest: dig_sg_a })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_record_observed_native_cohort(mut h3.verdicts, sg_spec, [id_sg_unprobed], .Missing)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        let p_sg3 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_sg3, t_sg3, "t_tests.blood")
+        assert p_sg3.hit is .Some && p_sg3.settle_mode is .Immediate
+
+        // Replace external archive A -> B and record singleton 1's B proof; singleton 2 must miss A
+        // and re-prove against B, while an unrelated package stays memoized.
+        std.sys.Fs.write("$sg_lp/libsglib.a", sg_b_bytes)?
+        let .Ok { digest: dig_sg_b } = native_proof_check(disk, sg_db, host, sg_row, sg_route, .Writable) else {
+            assert false
+            return
+        }
+        assert dig_sg_b != dig_sg_a
+        k2_verdicts_record_observed_native(mut h3.verdicts, id_sg1, .Proved { route: sg_route, digest: dig_sg_b })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert store.native_routes.contains(other_key)
+            }
+        }
+        let p_sg2 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_sg2, t_sg2, "t_tests.blood")
+        assert p_sg2.hit is .None
+        let .EvictKeyOnly { digest: dig_sg2, .. } = p_sg2.settle_mode else { assert false; return }
+        assert dig_sg2 == dig_sg_b
+
+        // Separate cohort with an unprobed member recording C invalidates both routes of `sg_pkg`
+        // (leaving `pkg:other` intact), so singleton 4 misses its cached B pass and re-proves C.
+        let print_sg_b = native_combined_print(sg_route, sg_tree, dig_sg_b)
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_sg4, t_sg4, print_sg_b), "sg_app.four")
+        let sg_pending = PendingNativePkg { row: sg_row.clone(), target: host.clone(), pre_tree: sg_tree }
+        seed_raw_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), other_route),
+            .Proved { print: print_sg_b, digest: dig_sg_b, pending: sg_pending.clone() },
+        )
+        std.sys.Fs.write("$sg_lp/libsglib.a", sg_c_bytes)?
+        let .Ok { digest: dig_sg_c } = native_proof_check(disk, sg_db, host, sg_row, sg_route, .Writable) else {
+            assert false
+            return
+        }
+        assert dig_sg_c != dig_sg_b
+        k2_verdicts_record_observed_native_cohort(mut h3.verdicts, sg_spec, [id_sg_unprobed], .Proved { route: sg_route, digest: dig_sg_c })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert !store.native_routes.contains((sg_pkg.clone(), other_route))
+                assert store.native_routes.contains(other_key)
+            }
+        }
+        let p_sg4 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_sg4, t_sg4, "t_tests.blood")
+        assert p_sg4.hit is .None
+        let .EvictKeyOnly { digest: dig_sg4, .. } = p_sg4.settle_mode else { assert false; return }
+        assert dig_sg4 == dig_sg_c
+
+        // `.Skipped` and `.Declined` observations also drop the shared `.Proved` entry.
+        k2_verdicts_record_observed_native(mut h3.verdicts, id_sg4, .Skipped { why: .InitSections { path: "x.o" } })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        k2_verdicts_record_observed_native(mut h3.verdicts, id_sg4, .Declined)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert store.native_routes.contains(other_key)
+            }
+        }
+
+        // Build-failure invalidation drops shared `.Proved` entries across routes without writing
+        // `observed_native`, so a later successful fallback executable can still record its proof.
+        let id_sg5 = blood_core.DefId { hi: 3, lo: 6 }
+        let t_sg5 = kv_selected(id_sg5, "sg_app.five", host, .Pure, .Native)
+        k2_verdicts_defer_native_test(mut h3.verdicts, sg_pkg, sg_route, sg_pending.clone(), id_sg5, t_sg5)
+        seed_raw_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route),
+            .Proved { print: print_sg_b, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        seed_raw_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), other_route),
+            .Proved { print: print_sg_b, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        k2_verdicts_invalidate_native_routes(mut h3.verdicts, sg_spec, .Missing)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_invalidate_native_routes(mut h3.verdicts, sg_spec, .Declined)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert !store.native_routes.contains((sg_pkg.clone(), other_route))
+                assert store.native_routes.contains(other_key)
+                assert !store.observed_native.contains(id_sg5)
+            }
+        }
+        k2_verdicts_record_observed_native(mut h3.verdicts, id_sg5, .Proved { route: sg_route, digest: dig_sg_c })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.observed_native.get_cloned(id_sg5) == .Some(.Proved { route: sg_route, digest: dig_sg_c })
+        }
+
+        // 7. Direct-backend no-image / uncaptured attempts: `.X64` skips `dev_package` so
+        //    `.Missing` keeps the shared `.Proved` entry; `.Arm64` ran `dev_package` so `.Missing`
+        //    and mismatched `.Proved` drop it without touching `observed_native`, while a
+        //    confirming `.Proved` (discarded built cohort) keeps it.
+        let id_sg6 = blood_core.DefId { hi: 3, lo: 7 }
+        let t_sg6 = kv_selected(id_sg6, "sg_app.six", host, .Pure, .Native)
+        k2_verdicts_defer_native_test(mut h3.verdicts, sg_pkg, sg_route, sg_pending.clone(), id_sg6, t_sg6)
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        k2_verdicts_invalidate_direct_native(mut h3.verdicts, .X64, sg_spec, .Missing)
+        k2_verdicts_invalidate_direct_native(mut h3.verdicts, .Arm64, sg_spec, .Proved { route: sg_route, digest: dig_sg_c })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_invalidate_direct_native(mut h3.verdicts, .Arm64, sg_spec, .Missing)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert store.native_routes.contains(other_key)
+                assert !store.observed_native.contains(id_sg6)
+            }
+        }
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        k2_verdicts_invalidate_direct_native(mut h3.verdicts, .Arm64, sg_spec, .Proved { route: sg_route, digest: dig_sg_b })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+
+        // 8. Mixed-route fresh lookup reconciliation (all-hit sequence, no builder runs):
+        //    (a) `t_m1` hits C on `sg_route`; replace C -> B; a fresh writable `other_route`
+        //        lookup hits `t_m2` on B and drops `(sg_pkg, sg_route)`; `t_m4` re-proves B on
+        //        `sg_route` via `k2_verdict_probe`, hits, and drops `(sg_pkg, other_route)`;
+        //        `t_m3` (seeded only under C) then misses against the memoized B entry.
+        let print_sg_c = native_combined_print(sg_route, sg_tree, dig_sg_c)
+        let id_m1 = blood_core.DefId { hi: 3, lo: 10 }
+        let id_m2 = blood_core.DefId { hi: 3, lo: 11 }
+        let id_m3 = blood_core.DefId { hi: 3, lo: 12 }
+        let id_m4 = blood_core.DefId { hi: 3, lo: 13 }
+        let t_m1 = kv_selected(id_m1, "sg_app.m1", host, .Pure, .Native)
+        let t_m2 = kv_selected(id_m2, "sg_app.m2", host, .Pure, .Native)
+        let t_m3 = kv_selected(id_m3, "sg_app.m3", host, .Pure, .Native)
+        let t_m4 = kv_selected(id_m4, "sg_app.m4", host, .Pure, .Native)
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_m1, t_m1, print_sg_c), "sg_app.m1")
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_m3, t_m3, print_sg_c), "sg_app.m3")
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_m4, t_m4, print_sg_b), "sg_app.m4")
+        let p_m1 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_m1, t_m1, "t_tests.blood")
+        assert p_m1.hit is .Some && p_m1.settle_mode is .Immediate
+
+        // `.ReadOnly` lookup ran no disk proof, so it must not evict the sibling `.Proved` entry.
+        k2_verdicts_record_native_route(mut h3.verdicts, (sg_pkg.clone(), other_route), sg_cfg, .ReadOnly, .Declined)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+
+        // Replace C -> B and commit a fresh writable `other_route` proof hitting `t_m2`.
+        std.sys.Fs.write("$sg_lp/libsglib.a", sg_b_bytes)?
+        let .Ok { digest: dig_other_b } = native_proof_check(disk, sg_db, host, sg_row, other_route, .Writable) else {
+            assert false
+            return
+        }
+        let print_other_b = native_combined_print(other_route, sg_tree, dig_other_b)
+        let _ = seed_native_pass(vdir3, k2_verdict_key_native(ctx, id_m2, t_m2, print_other_b), "sg_app.m2")
+        let other_entry = NativeRouteEntry.Proved { print: print_other_b, digest: dig_other_b, pending: sg_pending.clone() }
+        k2_verdicts_record_native_route(mut h3.verdicts, (sg_pkg.clone(), other_route), sg_cfg, .Writable, other_entry.clone())
+        let p_m2 = k2_verdict_probe_native_entry(mut h3, .ReadWrite, .Allow, sg_pkg, other_route, move other_entry, id_m2, t_m2)
+        assert p_m2.hit is .Some && p_m2.settle_mode is .Immediate
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert store.native_routes.contains((sg_pkg.clone(), other_route))
+                assert store.native_routes.contains(other_key)
+            }
+        }
+        // `t_m4` hits B on `sg_route` through `k2_verdict_probe` and drops `(sg_pkg, other_route)`.
+        let p_m4 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_m4, t_m4, "t_tests.blood")
+        assert p_m4.hit is .Some && p_m4.settle_mode is .Immediate
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+                assert !store.native_routes.contains((sg_pkg.clone(), other_route))
+            }
+        }
+        // `t_m3` (seeded only under C) misses C and sees B's digest.
+        let p_m3 = k2_verdict_probe(mut disk, mut h3, mut sg_memo, id_m3, t_m3, "t_tests.blood")
+        assert p_m3.hit is .None
+        let .EvictKeyOnly { digest: dig_m3, .. } = p_m3.settle_mode else { assert false; return }
+        assert dig_m3 == dig_sg_b
+
+        // (b) Same-config sibling package keeps matching same-route digest and drops mismatched;
+        //     writable `.Cold` and `.Declined` also drop sibling-route `.Proved` entries.
+        let alias_key = ("pkg:alias", sg_route)
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, alias_key.clone(), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_b, pending: sg_pending.clone() },
+        )
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, alias_key, sg_cfg, .Writable,
+            .Proved { print: print_sg_c, digest: dig_sg_c, pending: sg_pending.clone() },
+        )
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_b, pending: sg_pending.clone() },
+        )
+        k2_verdicts_record_native_route(mut h3.verdicts, (sg_pkg.clone(), other_route), sg_cfg, .Writable, .Cold { pending: sg_pending.clone() })
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => assert !store.native_routes.contains((sg_pkg.clone(), sg_route))
+        }
+        k2_verdicts_record_native_route(
+            mut h3.verdicts, (sg_pkg.clone(), sg_route), sg_cfg, .Writable,
+            .Proved { print: print_sg_b, digest: dig_sg_b, pending: sg_pending },
+        )
+        k2_verdicts_record_native_route(mut h3.verdicts, (sg_pkg.clone(), other_route), sg_cfg, .Writable, .Declined)
+        match h3.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert !store.native_routes.contains((sg_pkg, sg_route))
+                assert store.native_routes.contains(other_key)
+            }
+        }
+    }
+}
+
+test "deferred native verdict settlement caches pure VM passes and skips unreachable fallback files" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "native-verdict-vm-fb")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved_env = isolate_incremental_env("$dir/cache")
+        defer { bp_restore_env(saved_env) }
+
+        let disk = blood.drive_core.system_disk()
+        let host = blood.drive_core.host_target_triple()
+        let ctx = blood.digest("test", "nvt-vm-fb-ctx")
+        let real_cc = blood.drive_core.cc_program_for(blood.drive_core.host_target())
+        let c_src = "$dir/v.c"
+        let obj = "$dir/v.o"
+        let fb_src = "$dir/fb.c"
+        let fb_obj = "$dir/fb.o"
+        std.sys.Fs.write(c_src, std.bytes.of_str("int sample_v(void) { return 3; }\n"))?
+        std.sys.Fs.write(fb_src, std.bytes.of_str("int sample_fb(void) { return 7; }\n"))?
+        assert run_tool([real_cc.clone(), "-c", c_src.clone(), "-o", obj.clone()])?
+        assert run_tool([real_cc, "-c", fb_src, "-o", fb_obj.clone()])?
+
+        let vdir = "$dir/db/k2-verdicts"
+        let rdir = "$dir/db/k2-runs"
+        std.os.mkdir_all(rdir)?
+        let h = kp_host()?
+        h.db = "$dir/db"
+        h.target = host.clone()
+        h.frozen = false
+        h.system_fs = true
+        h.verdicts = k2_verdicts_open(vdir.clone(), rdir, .ReadWrite, ctx, blood.zero_hash())
+
+        let row = K2NativeRow { native_objs: [obj] }
+        let (tree_out, _) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, true, row.clone())
+        let .Ok { hash: pre_tree } = move tree_out else { assert false; return }
+        let .Ok { digest: proved_digest } = native_proof_check(disk, h.db, host, row, .LlvmTest, .Writable) else {
+            assert false
+            return
+        }
+        let pend = PendingNativePkg { row, target: host.clone(), pre_tree }
+
+        // Distinct object for the fallback test so `pkg:v` cannot satisfy its `k2-runs` row.
+        let fb_row = K2NativeRow { native_objs: [fb_obj] }
+        let (fb_tree_out, _) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, true, fb_row.clone())
+        let .Ok { hash: fb_tree } = move fb_tree_out else { assert false; return }
+        let .Ok { digest: fb_digest } = native_proof_check(disk, h.db, host, fb_row, .LlvmTest, .Writable) else {
+            assert false
+            return
+        }
+        let fb_pend = PendingNativePkg { row: fb_row, target: host.clone(), pre_tree: fb_tree }
+
+        // Cold `c_sources` row with no compiled object in `$db/k2-objects`.
+        let cold_row = K2NativeRow { c_sources: [c_src] }
+        let (cold_out, _) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, true, cold_row.clone())
+        let .Ok { hash: cold_tree } = move cold_out else { assert false; return }
+        let cold_pend = PendingNativePkg { row: cold_row, target: host.clone(), pre_tree: cold_tree }
+
+        let id_vm = blood_core.DefId { hi: 3, lo: 1 }
+        let id_cut_miss = blood_core.DefId { hi: 3, lo: 2 }
+        let id_cut_ok = blood_core.DefId { hi: 3, lo: 3 }
+        let id_fb = blood_core.DefId { hi: 3, lo: 4 }
+        let id_vm_cold = blood_core.DefId { hi: 3, lo: 5 }
+        let t_vm = kv_selected(id_vm, "app.vm_ok", host, .Pure, .Vm)
+        let t_cut_miss = kv_selected(id_cut_miss, "app.cut_miss", host, .Pure, .Vm)
+        let t_cut_ok = kv_selected(id_cut_ok, "app.cut_ok", host, .Pure, .Vm)
+        let t_fb = kv_selected(id_fb, "app.dev_fb", host, .Pure, .Native)
+        let t_vm_cold = kv_selected(id_vm_cold, "app.vm_cold", host, .Pure, .Vm)
+
+        k2_verdicts_defer_native_test(mut h.verdicts, "pkg:v", .LlvmTest, pend.clone(), id_vm, t_vm)
+        k2_verdicts_defer_native_test(mut h.verdicts, "pkg:v", .LlvmTest, pend.clone(), id_cut_miss, t_cut_miss)
+        k2_verdicts_defer_native_test(mut h.verdicts, "pkg:v", .LlvmTest, pend.clone(), id_cut_ok, t_cut_ok)
+        k2_verdicts_defer_native_test(mut h.verdicts, "pkg:fb", .DevProvider, fb_pend, id_fb, t_fb)
+        k2_verdicts_defer_native_test(mut h.verdicts, "pkg:cold", .LlvmTest, cold_pend, id_vm_cold, t_vm_cold)
+
+        // Only `id_cut_ok` and `id_fb` (direct-to-LLVM fallback) record a link proof.
+        k2_verdicts_record_observed_native(mut h.verdicts, id_cut_ok, .Proved { route: .LlvmTest, digest: proved_digest })
+        k2_verdicts_record_observed_native(mut h.verdicts, id_fb, .Proved { route: .LlvmTest, digest: fb_digest })
+
+        let vm_obs = blood.runner.TestObservation { engine: .Vm, stop: .Complete, ran: 1 }
+        let cut_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1, cutover: .Some("VM gap") }
+        let nat_obs = blood.runner.TestObservation { engine: .Native, stop: .Complete, ran: 1 }
+        let c_vm = K2Choice { engine: .Some(.Vm), ..native_verdict_choice(id_vm, "app.vm_ok", .Some(vm_obs.clone())) }
+        let c_cut_miss = K2Choice { engine: .Some(.Vm), ..native_verdict_choice(id_cut_miss, "app.cut_miss", .Some(cut_obs.clone())) }
+        let c_cut_ok = K2Choice { engine: .Some(.Vm), ..native_verdict_choice(id_cut_ok, "app.cut_ok", .Some(cut_obs)) }
+        let c_fb = native_verdict_choice(id_fb, "app.dev_fb", .Some(nat_obs))
+        let c_vm_cold = K2Choice { engine: .Some(.Vm), ..native_verdict_choice(id_vm_cold, "app.vm_cold", .Some(vm_obs)) }
+        let r = K2Receipt { choices: [c_vm, c_cut_miss, c_cut_ok, c_fb, c_vm_cold] }
+
+        k2_verdict_settle_pending_native(disk, mut h, mut r)
+        let llvm_print = native_combined_print(.LlvmTest, pre_tree, proved_digest)
+        let fb_llvm_print = native_combined_print(.LlvmTest, fb_tree, fb_digest)
+        let fb_dev_print = native_combined_print(.DevProvider, fb_tree, fb_digest)
+        let (_, p_vm) = k2_verdict_path(vdir, k2_verdict_key_native(ctx, id_vm, t_vm, llvm_print))
+        let (_, p_cut_miss) = k2_verdict_path(vdir, k2_verdict_key_native(ctx, id_cut_miss, t_cut_miss, llvm_print))
+        let (_, p_cut_ok) = k2_verdict_path(vdir, k2_verdict_key_native(ctx, id_cut_ok, t_cut_ok, llvm_print))
+        let (_, p_fb_llvm) = k2_verdict_path(vdir, k2_verdict_key_native(ctx, id_fb, t_fb, fb_llvm_print))
+        let (_, p_fb_dev) = k2_verdict_path(vdir, k2_verdict_key_native(ctx, id_fb, t_fb, fb_dev_print))
+
+        // Pure VM pass settles and replays on `.LlvmTest`; unproved cutover stays fail-closed.
+        assert r.choices[0].recallable && std.sys.Fs.exists(p_vm)?
+        let replay_vm = k2_verdict_probe_native_entry(
+            mut h, .ReadWrite, .Allow, "pkg:v", .LlvmTest,
+            .Proved { print: llvm_print, digest: proved_digest, pending: pend.clone() }, id_vm, t_vm,
+        )
+        assert replay_vm.hit is .Some
+        assert !r.choices[1].recallable && !(std.sys.Fs.exists(p_cut_miss) ?? true)
+        assert r.choices[2].recallable && std.sys.Fs.exists(p_cut_ok)?
+        // Fallback keeps `recallable = true` for `k2-runs` without writing an unreachable file.
+        assert r.choices[3].recallable
+        assert !(std.sys.Fs.exists(p_fb_llvm) ?? true)
+        assert !(std.sys.Fs.exists(p_fb_dev) ?? true)
+        // Cold `c_sources` without compiled objects stays uncached.
+        assert !r.choices[4].recallable
+        match h.verdicts {
+            .Off => assert false
+            .On(store) => {
+                assert store.rows.any({ rw => rw.cc_route is .LlvmTest && rw.print == llvm_print })
+                assert store.rows.any({ rw => rw.cc_route is .LlvmTest && rw.print == fb_llvm_print })
+            }
+        }
+    }
+}

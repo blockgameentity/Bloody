@@ -1,0 +1,749 @@
+/// Checker v2 inference foundation: transactional union-find InferTable over typed UVarId with
+/// iterative path compression, occurs check, directional Rel, and lazy ExpectOrigin provenance.
+namespace blood.check;
+
+/// O(1) rollback checkpoint into `InferTable`'s undo trail.
+@derive(Eq, Ord, std.Hash, Show, Copy)
+pub struct InferMark { trail: u64 }
+
+@derive(Copy)
+pub struct InferUndo { index: u64, slot: InferState, rank: u8 }
+
+/// Directional type relation replacing `distinct: bool` and `ViewRule` confusion.
+/// `Read`: peel views from the actual value or add one borrow to meet the expected type; `Never` joins.
+/// `Write`: mutation/move/binding target — preserves viewness; a diverging value (`Never`)
+/// fits, but a live value never writes into a `Never` place.
+/// `Exact`: invariant inside `Fn`/`Closure`, `Mut<T>`, and a container's element or type
+/// argument, so a view is never read as the owned element of `Slice`, `Buf`, `Array` or `Tuple`.
+@derive(Eq, Copy)
+pub enum Rel { Read, Write, Exact }
+
+pub fn Rel.view_rule(r: Rel) -> blood.ViewRule {
+    match r {
+        Rel.Read => blood.ViewRule.Collapse
+        Rel.Write => blood.ViewRule.Distinct
+        Rel.Exact => blood.ViewRule.Exact
+    }
+}
+
+pub fn Rel.from_binder(b: blood.Binder) -> Rel {
+    match b {
+        blood.Binder.View => Rel.Read
+        blood.Binder.Mut | blood.Binder.Move => Rel.Write
+    }
+}
+
+/// Lazy provenance for an expected type or unification variable. Carries only tags and sites
+/// on the hot path; diagnostic wording is formatted only when a mismatch actually fires.
+@derive(Copy)
+pub enum ExpectOrigin {
+    Return { site: blood.Site }
+    Binding { site: blood.Site }
+    Place { site: blood.Site }
+    Slot { site: blood.Site }
+    UpdateBase { site: blood.Site }
+    Field { site: blood.Site }
+    Param { site: blood.Site, index: u32 }
+    CallbackParam { site: blood.Site, index: u32 }
+    CallbackResult { site: blood.Site }
+    Branch { site: blood.Site }
+    LoopBreak { site: blood.Site }
+    DeclaredImpl { site: blood.Site }
+    Index { site: blood.Site }
+    InferVar { var: blood.UVarId, site: blood.Site }
+}
+
+pub fn ExpectOrigin.site(o: ExpectOrigin) -> blood.Site {
+    match o {
+        ExpectOrigin.Return { site } => site, ExpectOrigin.Binding { site } => site, ExpectOrigin.Place { site } => site
+        ExpectOrigin.Slot { site } => site, ExpectOrigin.Field { site } => site, ExpectOrigin.Param { site, .. } => site
+        .UpdateBase { site } => site
+        ExpectOrigin.CallbackParam { site, .. } => site, ExpectOrigin.CallbackResult { site } => site
+        ExpectOrigin.Branch { site } => site, ExpectOrigin.LoopBreak { site } => site
+        ExpectOrigin.DeclaredImpl { site } => site, ExpectOrigin.Index { site } => site, ExpectOrigin.InferVar { site, .. } => site
+    }
+}
+
+/// Map lazy provenance to the viewness advice destination only when a write refusal fires.
+pub fn ExpectOrigin.to_distinct_fix(o: ExpectOrigin) -> DistinctFix {
+    match o {
+        ExpectOrigin.DeclaredImpl { .. } => DistinctFix.Declared
+        ExpectOrigin.Place { .. } => DistinctFix.Place { noun: "place" }
+        ExpectOrigin.Binding { .. } => DistinctFix.Place { noun: "binding" }
+        .Slot | .UpdateBase => DistinctFix.Place { noun: "slot" }
+        ExpectOrigin.Field { .. } => DistinctFix.Place { noun: "field" }
+        ExpectOrigin.Param { .. } => DistinctFix.Place { noun: "parameter" }
+        ExpectOrigin.CallbackParam { .. } => DistinctFix.Place { noun: "callback parameter" }
+        ExpectOrigin.CallbackResult { .. } => DistinctFix.Place { noun: "callback result" }
+        ExpectOrigin.Return { .. } => DistinctFix.Place { noun: "return value" }
+        ExpectOrigin.Branch { .. } | ExpectOrigin.LoopBreak { .. } | ExpectOrigin.Index { .. } | ExpectOrigin.InferVar { .. } => DistinctFix.None
+    }
+}
+
+/// Human-readable description of an expectation origin, called lazily on diagnostic paths only.
+pub fn ExpectOrigin.describe(o: ExpectOrigin) -> str {
+    match o {
+        ExpectOrigin.Return { .. } => "function return type"
+        ExpectOrigin.Binding { .. } => "binding annotation"
+        ExpectOrigin.Place { .. } => "assignment place"
+        ExpectOrigin.Slot { .. } => "slot type"
+        .UpdateBase => "struct update base"
+        ExpectOrigin.Field { .. } => "field type"
+        ExpectOrigin.Param { index, .. } => "parameter ${index}"
+        ExpectOrigin.CallbackParam { index, .. } => "callback parameter ${index}"
+        ExpectOrigin.CallbackResult { .. } => "callback result type"
+        ExpectOrigin.Branch { .. } => "branch join"
+        ExpectOrigin.LoopBreak { .. } => "loop break type"
+        ExpectOrigin.DeclaredImpl { .. } => "impl declaration"
+        ExpectOrigin.Index { .. } => "index expression"
+        ExpectOrigin.InferVar { var, .. } => "type variable ?${blood.Ordinal.index(var)}"
+    }
+}
+
+/// Constraint kind carried by an unbound inference variable.
+@derive(Eq, Copy)
+pub enum InferKind {
+    General
+    IntLit { high: i64, low: u64 }
+    FloatLit { bits: u64 }
+}
+
+/// Pending empty-collection (`[]`) constraint carried on an unbound equivalence class.
+/// `Closed` (`!is_open_args`) is stricter than `OpenArgs`, which is stricter than `Free`.
+@derive(Eq, Copy)
+priv enum InferEmpty {
+    Free
+    OpenArgs
+    Closed
+}
+
+/// Meet two empty-collection constraints, keeping the stricter requirement for a merged class.
+priv fn InferEmpty.meet(a: InferEmpty, b: InferEmpty) -> InferEmpty {
+    match (a, b) {
+        (.Closed, _) | (_, .Closed) => .Closed
+        (.OpenArgs, _) | (_, .OpenArgs) => .OpenArgs
+        (.Free, .Free) => .Free
+    }
+}
+
+/// Union-find slot state for one `UVarId`.
+@derive(Copy)
+pub enum InferState {
+    Unbound { site: blood.Site, origin: ExpectOrigin, kind: InferKind, empty: InferEmpty }
+    Link { parent: blood.UVarId }
+    Bound { ty: blood.TyId }
+}
+
+/// Structured unification failure (never preformatted prose).
+@derive(Eq, Copy)
+pub enum UnifyErr {
+    Mismatch { left: blood.TyId, right: blood.TyId }
+    ViewMismatch { left: blood.TyId, right: blood.TyId }
+    Cycle { var: blood.UVarId, ty: blood.TyId }
+}
+
+/// Why a type cannot close yet: a variable no constraint bound (with where it came from).
+@derive(Copy)
+pub enum ZonkErr {
+    Unresolved { var: blood.UVarId, origin: ExpectOrigin }
+    Malformed
+}
+
+/// Arena-backed union-find table for local type inference variables. `tys[v]` is the id of
+/// `TyNode.Infer { var: v }` in the body's table, interned once when `v` is minted.
+pub struct InferTable {
+    slots: Vec<InferState> = []
+    ranks: Vec<u8> = []
+    origins: Vec<ExpectOrigin> = []
+    tys: Vec<blood.TyId> = []
+    undo: Vec<InferUndo> = []
+    marks: Vec<u64> = []
+    /// `occurs` visited stamps, one per table row; a row is seen when it equals `seen_gen`.
+    seen: Vec<u32> = []
+    seen_gen: u32 = 0u32
+    /// Reusable `occurs` BFS queue, cleared before each walk.
+    occurs_work: Vec<blood.TyId> = []
+    /// `zonk` visited stamps and cached results, reused across calls; a row is live when it equals `zonk_gen`.
+    zonk_seen: Vec<u32> = []
+    zonk_vals: Vec<ZonkSlot> = []
+    zonk_gen: u32 = 0u32
+    /// Monotonic counter bumped on slot writes and rollbacks for snapshot invalidation.
+    priv epoch: u64 = 0
+}
+
+pub fn InferTable.new() -> InferTable { InferTable {} }
+
+/// Open a rollback point, remembering its trail so a read can tell a rollback is possible.
+pub fn InferTable.mark(mut inf: InferTable) -> InferMark {
+    inf.marks.push(inf.undo.len())
+    InferMark { trail: inf.undo.len() }
+}
+
+/// A write records an undo entry only while a mark is open: no rollback can reach a slot written
+/// before the oldest open mark, so a bind outside a probe costs no trailing.
+priv fn infer_set_slot(mut inf: InferTable, index: u64, next: InferState) {
+    if inf.marks.len() != 0 { inf.undo.push(InferUndo { index, slot: inf.slots[index], rank: inf.ranks[index] }) }
+    inf.slots[index] = next
+    inf.epoch += 1
+}
+
+/// Close the innermost open mark: one opened with no write in between shares its parent's `trail`, so
+/// the trail cannot say which marks to end. The outermost close drops it, so `find` compresses again.
+priv fn infer_close_mark(mut inf: InferTable) {
+    if inf.marks.len() != 0 { inf.marks.truncate(inf.marks.len() - 1) }
+    if inf.marks.len() == 0 { inf.undo.truncate(0) }
+}
+
+/// Restore every slot and rank written since `mark`, and close it.
+pub fn InferTable.rollback(mut inf: InferTable, mark: InferMark) {
+    if inf.undo.len() > mark.trail { inf.epoch += 1 }
+    while inf.undo.len() > mark.trail {
+        let last = inf.undo.len() - 1
+        let e = inf.undo[last]
+        inf.undo.truncate(last)
+        inf.slots[e.index] = e.slot
+        inf.ranks[e.index] = e.rank
+    }
+    infer_close_mark(mut inf)
+}
+
+/// Mint a fresh unbound variable, its `TyNode.Infer` node interned into `types`.
+pub fn InferTable.fresh(mut inf: InferTable, mut types: blood.Types, mut ix: TypeInterner, origin: ExpectOrigin, kind: InferKind) -> (blood.UVarId, blood.TyId) fails { blood.Unsupported } {
+    let var: blood.UVarId = blood.Ordinal.of(inf.slots.len())
+    let at = ExpectOrigin.site(origin)
+    let ty = sig_type_intern_with(mut types, mut ix, blood.TyNode.Infer { var })?
+    inf.origins.push(origin)
+    inf.slots.push(InferState.Unbound { site: at, origin, kind, empty: .Free })
+    inf.ranks.push(0u8)
+    inf.tys.push(ty)
+    (var, ty)
+}
+
+/// Attach a pending empty-collection constraint to `var`'s current unbound root, recording an
+/// undo entry when a rollback mark is open.
+priv fn infer_mark_empty(mut inf: InferTable, var: blood.UVarId, empty: InferEmpty) {
+    let root = InferTable.find(mut inf, var)
+    let ri = blood.Ordinal.index(root)
+    if ri >= inf.slots.len() || ri >= inf.ranks.len() { return }
+    let .Unbound { site, origin, kind, empty: cur } = inf.slots[ri] else { return }
+    let next = InferEmpty.meet(cur, empty)
+    if next != cur {
+        infer_set_slot(mut inf, ri, .Unbound { site, origin, kind, empty: next })
+    }
+}
+
+/// Classify `var`'s canonical unbound root in amortized `O(1)`: returns `.Some(empty)` when the
+/// root carries a numeric-literal or pending empty-collection (`[]`) constraint (so it cannot
+/// settle to `view`, `()`, or `!`), and `.None` when unconstrained, linked, or already bound.
+priv fn infer_unbound_value_empty(mut inf: InferTable, var: blood.UVarId) -> Option<InferEmpty> {
+    let root = InferTable.find(mut inf, var)
+    let ri = blood.Ordinal.index(root)
+    if ri >= inf.slots.len() { return .None }
+    match inf.slots[ri] {
+        .Unbound { kind: .IntLit | .FloatLit, empty, .. } => .Some(empty)
+        .Unbound { kind: .General, empty, .. } if !(empty is .Free) => .Some(empty)
+        .Unbound { kind: .General, .. } | .Link | .Bound => .None
+    }
+}
+
+/// Pending empty-collection (`[]`) constraint on `t`'s resolved unbound root in amortized `O(1)`,
+/// or `.Free` when `t` is concrete, bound, or unconstrained.
+priv fn infer_ty_empty(mut inf: InferTable, types: blood.Types, t: blood.TyId) -> InferEmpty {
+    let head = InferTable.resolve(mut inf, types, t)
+    let hi = blood.Ordinal.index(head)
+    if hi >= types.nodes.len() { return .Free }
+    let .Infer { var } = types.nodes[hi] else { return .Free }
+    infer_unbound_value_empty(mut inf, var) ?? .Free
+}
+
+/// The `TyNode.Infer` id of `var`, interned when it was minted.
+pub fn InferTable.ty_of(inf: InferTable, var: blood.UVarId) -> blood.TyId { inf.tys[blood.Ordinal.index(var)] }
+
+/// Union-find root lookup with iterative two-pass path compression. Under an open mark the walk is
+/// read-only (a probe that rolls back would throw the compressed parents away); with no mark open
+/// it shortens the chain in place and records no undo entry, which no rollback can reach. A
+/// well-formed forest visits each slot once, so one hop per row bounds both passes: a `Link` cycle
+/// or a parent outside the table stops on the last index it reached rather than spinning or trapping.
+pub fn InferTable.find(mut inf: InferTable, var: blood.UVarId) -> blood.UVarId {
+    let rows = inf.slots.len()
+    let hops = rows
+    let cur = var
+    let root = loop {
+        let i = blood.Ordinal.index(cur)
+        if i >= rows || hops == 0u64 { break cur }
+        hops = hops - 1u64
+        match inf.slots[i] {
+            InferState.Link { parent } => { cur = parent; continue }
+            InferState.Unbound { .. } | InferState.Bound { .. } => break cur
+        }
+    }
+    if inf.marks.len() != 0 { return root }
+    let left = rows
+    let walk = var
+    loop {
+        let w = blood.Ordinal.index(walk)
+        if walk == root || w >= rows || left == 0u64 { break }
+        left = left - 1u64
+        match inf.slots[w] {
+            InferState.Link { parent } => {
+                if parent != root { inf.slots[w] = InferState.Link { parent: root } }
+                walk = parent
+                continue
+            }
+            InferState.Unbound { .. } | InferState.Bound { .. } => break
+        }
+    }
+    root
+}
+
+/// Original expectation provenance recorded when `var` was minted (survives link/bind).
+pub fn InferTable.origin_of(inf: InferTable, var: blood.UVarId) -> ExpectOrigin {
+    inf.origins[blood.Ordinal.index(var)]
+}
+
+/// Follow `Link` and `Bound` chains to the canonical unbound `Infer` handle or concrete head: a
+/// union-find chain visits each variable's root once and a bound type walks down the arena, so one
+/// hop per row bounds the walk. A malformed or cyclic table stops on the last row it reached
+/// instead of trapping out of bounds or spinning.
+pub fn InferTable.resolve(mut inf: InferTable, types: blood.Types, id: blood.TyId) -> blood.TyId {
+    let rows = types.nodes.len()
+    let hops = rows + inf.slots.len()
+    let cur = id
+    loop {
+        let i = blood.Ordinal.index(cur)
+        if i >= rows || hops == 0u64 { break cur }
+        hops = hops - 1u64
+        match types.nodes[i] {
+            blood.TyNode.Infer { var } => {
+                let root = InferTable.find(mut inf, var)
+                let r = blood.Ordinal.index(root)
+                // `find` bounds its answer by the slot table; a variable with no interned `Infer` row
+                // (`tys` shorter than the slots) has no canonical id to answer, so the id stands.
+                if r >= inf.slots.len() || r >= inf.tys.len() { break cur }
+                match inf.slots[r] {
+                    InferState.Bound { ty } => { cur = ty; continue }
+                    InferState.Unbound { .. } | InferState.Link { .. } => break inf.tys[r]
+                }
+            }
+            _ => break cur
+        }
+    }
+}
+
+/// Occurs check: whether `var`'s equivalence class appears anywhere inside `ty`. Each resolved
+/// node is visited once (`seen` holds a row per table node), so a shared type DAG costs O(V+E)
+/// instead of one walk per tree path it unfolds into.
+pub fn InferTable.occurs(mut inf: InferTable, types: blood.Types, var: blood.UVarId, ty: blood.TyId) -> bool {
+    let closed: Set<u64> = Set.new()
+    infer_occurs_in(mut inf, types, var, ty, mut closed, .Off)
+}
+
+@derive(Copy)
+priv enum OccursCache { Off, Record }
+
+/// Shared `occurs` walk. Under `OccursCache.Record`, when a walk over more than
+/// `TY_SAME_INLINE_STEPS` queued entries sees no unresolved `Infer` node, every visited non-leaf
+/// resolved row is added to `closed` so later binds in the same transaction skip it in O(1).
+priv fn infer_occurs_in(mut inf: InferTable, types: blood.Types, var: blood.UVarId, ty: blood.TyId, mut closed: Set<u64>, cache: OccursCache) -> bool {
+    let needle = InferTable.find(mut inf, var)
+    // Fast path, no allocation: a variable, childless node, or known-closed row needs no walk.
+    let first = InferTable.resolve(mut inf, types, ty)
+    let fk = blood.Ordinal.index(first)
+    if fk >= types.nodes.len() { return false }
+    if types.nodes[fk] is blood.TyNode.Infer { var: fv } { return InferTable.find(mut inf, fv) == needle }
+    if blood.ty_child_at(types.nodes[fk], 0) is .None { return false }
+    if !closed.is_empty() && closed.contains(fk) { return false }
+    let n = types.nodes.len()
+    compiler.grow_to(mut inf.seen, n, 0u32)
+    let gen = inf.seen_gen.wrapping_add(1u32)
+    if gen == 0u32 {
+        for item in mut inf.seen { item = 0u32 }
+        gen = 1u32
+    }
+    inf.seen_gen = gen
+    inf.occurs_work.truncate(0)
+    inf.occurs_work.push(first)
+    let saw_open = false
+    let found = loop (i: u64 = 0) {
+        if i == inf.occurs_work.len() { break false }
+        let cur = InferTable.resolve(mut inf, types, inf.occurs_work[i])
+        inf.occurs_work[i] = cur
+        let k = blood.Ordinal.index(cur)
+        if k < n && inf.seen[k] != gen {
+            inf.seen[k] = gen
+            if !closed.is_empty() && closed.contains(k) {
+                ()
+            } else if types.nodes[k] is blood.TyNode.Infer { var: v } {
+                saw_open = true
+                if InferTable.find(mut inf, v) == needle { break true }
+            } else {
+                let ci: u64 = 0
+                while blood.ty_child_at(types.nodes[k], ci) is .Some(child) {
+                    inf.occurs_work.push(child)
+                    ci += 1
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    if !found && !saw_open && cache is .Record && inf.occurs_work.len() > TY_SAME_INLINE_STEPS {
+        for wi in 0..inf.occurs_work.len() {
+            let rk = blood.Ordinal.index(inf.occurs_work[wi])
+            if rk < n && blood.ty_child_at(types.nodes[rk], 0) is .Some { let _ = closed.insert(rk) }
+        }
+    }
+    found
+}
+
+/// Combine the literal-constraint kinds of two unbound roots, preserving the more specific
+/// kind regardless of union direction. Two variables in the same literal family stay compatible
+/// (keeping the surviving parent's representative value; each deferred literal is still fitted
+/// individually at finalization), while `IntLit` and `FloatLit` share no type and return `None`.
+priv fn infer_join_kind(parent: InferKind, child: InferKind) -> Option<InferKind> {
+    match (parent, child) {
+        (InferKind.General, k) => .Some(k)
+        (k, InferKind.General) => .Some(k)
+        (InferKind.IntLit { high, low }, InferKind.IntLit { .. }) => .Some(InferKind.IntLit { high, low })
+        (InferKind.FloatLit { bits }, InferKind.FloatLit { .. }) => .Some(InferKind.FloatLit { bits })
+        (InferKind.IntLit { .. }, InferKind.FloatLit { .. }) | (InferKind.FloatLit { .. }, InferKind.IntLit { .. }) => .None
+    }
+}
+
+/// Union two unbound variable equivalence classes by rank, keeping the joined `InferKind` on
+/// the surviving root. Fails `UnifyErr.Mismatch` without mutating either root or linking the
+/// classes when unifying `IntLit` with `FloatLit`.
+pub fn InferTable.union_vars(mut inf: InferTable, a: blood.UVarId, b: blood.UVarId) fails { UnifyErr } {
+    let ra = InferTable.find(mut inf, a)
+    let rb = InferTable.find(mut inf, b)
+    if ra == rb { return }
+    let ia = blood.Ordinal.index(ra)
+    let ib = blood.Ordinal.index(rb)
+    if ia >= inf.slots.len() || ib >= inf.slots.len() || ia >= inf.ranks.len() || ib >= inf.ranks.len() { return }
+    let a_loses = inf.ranks[ia] < inf.ranks[ib]
+    let parent_id = if a_loses { rb } else { ra }
+    let parent_i = if a_loses { ib } else { ia }
+    let child_i = if a_loses { ia } else { ib }
+    let bump_rank = inf.ranks[ia] == inf.ranks[ib]
+    let next_parent: Option<InferState> = match inf.slots[parent_i] {
+        InferState.Unbound { site, origin, kind: pk, empty: pe } => match inf.slots[child_i] {
+            InferState.Unbound { kind: ck, empty: ce, .. } => {
+                let .Some(joined) = infer_join_kind(pk, ck) else {
+                    let left: blood.TyId = if ia < inf.tys.len() { inf.tys[ia] } else { blood.Ordinal.of(0) }
+                    let right: blood.TyId = if ib < inf.tys.len() { inf.tys[ib] } else { blood.Ordinal.of(0) }
+                    fail UnifyErr.Mismatch { left, right }
+                }
+                let joined_empty = InferEmpty.meet(pe, ce)
+                if joined == pk && joined_empty == pe {
+                    .None
+                } else {
+                    .Some(.Unbound { site, origin, kind: joined, empty: joined_empty })
+                }
+            }
+            InferState.Link { .. } | InferState.Bound { .. } => .None
+        }
+        InferState.Link { .. } | InferState.Bound { .. } => .None
+    }
+    if next_parent is .Some(_) || bump_rank {
+        if inf.marks.len() != 0 { inf.undo.push(InferUndo { index: parent_i, slot: inf.slots[parent_i], rank: inf.ranks[parent_i] }) }
+        if next_parent is .Some(slot) { inf.slots[parent_i] = slot }
+        if bump_rank { inf.ranks[parent_i] += 1 }
+    }
+    infer_set_slot(mut inf, child_i, InferState.Link { parent: parent_id })
+}
+
+/// Bind `var` to `ty` after occurs-check validation; fails `UnifyErr.Cycle` on infinite types.
+pub fn InferTable.bind_var(mut inf: InferTable, types: blood.Types, var: blood.UVarId, ty: blood.TyId) fails { UnifyErr } {
+    let closed: Set<u64> = Set.new()
+    infer_bind_var_in(mut inf, types, var, ty, mut closed, .Off)?
+}
+
+priv fn infer_bind_var_in(mut inf: InferTable, types: blood.Types, var: blood.UVarId, ty: blood.TyId, mut closed: Set<u64>, cache: OccursCache) fails { UnifyErr } {
+    let root = InferTable.find(mut inf, var)
+    let target = InferTable.resolve(mut inf, types, ty)
+    let ri = blood.Ordinal.index(root)
+    let ti = blood.Ordinal.index(target)
+    if ti >= types.nodes.len() {
+        let left: blood.TyId = if ri < inf.tys.len() { inf.tys[ri] } else { blood.Ordinal.of(0) }
+        fail UnifyErr.Mismatch { left, right: target }
+    }
+    if types.nodes[ti] is blood.TyNode.Infer { var: other } {
+        InferTable.union_vars(mut inf, root, other)?
+        return
+    }
+    if infer_occurs_in(mut inf, types, root, target, mut closed, cache) {
+        fail UnifyErr.Cycle { var: root, ty: target }
+    }
+    if ri >= inf.slots.len() || ri >= inf.ranks.len() { return }
+    infer_set_slot(mut inf, ri, InferState.Bound { ty: target })
+}
+
+/// `id` through every outer `view` under `Rel.Read`, delegating to `blood.ty_strip_view` so
+/// malformed or cyclic tables stop instead of trapping or spinning.
+priv fn infer_strip_view(types: blood.Types, id: blood.TyId, rel: Rel) -> blood.TyId {
+    if rel is Rel.Read { blood.ty_strip_view(types, id) } else { id }
+}
+
+/// Whether two nominal paths of the body's table name one definition: equal slot vectors with
+/// matching `forwarded` flags, or two non-empty direct paths reaching one `blood.row_at` row.
+priv fn infer_same_nominal(sigs: blood.Sigs, p: blood.SlotPath, q: blood.SlotPath) -> bool {
+    if p.slots.eq(q.slots) { return p.forwarded == q.forwarded }
+    if p.slots.len() == 0 || q.slots.len() == 0 { return false }
+    match (blood.row_at(sigs, p), blood.row_at(sigs, q)) {
+        (Option.Some(a), Option.Some(b)) => a == b
+        _ => false
+    }
+}
+
+/// The empty set owns no buckets. Spend a small, walk-wide budget before the
+/// first lookup or insertion, so neither shallow trees nor short sibling lists
+/// pay for a table. A shared DAG can repeat only this fixed amount of work.
+priv struct InferPairs {
+    remaining: u64 = 16
+    depth: u64 = 0
+    probe: bool = false
+    solved: Set<TyPair> = Set.new()
+    closed: Set<u64> = Set.new()
+}
+
+@inline
+priv fn infer_memoize_pair(mut seen: InferPairs) -> bool {
+    if seen.remaining == 0 { return true }
+    seen.remaining -= 1
+    false
+}
+
+/// Whether `a` and `b` unify under `Rel.Read` without keeping speculative binds, matching
+/// `unify_rel`'s `same_rel(..., Rel.Read)` check for the viewness hint.
+priv fn infer_same_read(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, a: blood.TyId, b: blood.TyId, depth: u64) -> bool {
+    let seen = InferPairs { depth, probe: true }
+    let mark = InferTable.mark(mut inf)
+    defer InferTable.rollback(mut inf, mark)
+    (try infer_unify_go(mut inf, types, sigs, mut seen, a, b, Rel.Read)).ok() is .Some
+}
+
+priv fn infer_unify_concrete(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, mut seen: InferPairs, ra: blood.TyId, rb: blood.TyId) fails { UnifyErr } {
+    let bad = UnifyErr.Mismatch { left: ra, right: rb }
+    let count = match blood.ty_step(types, ra, types, rb, .Exact) {
+        .Same => return
+        .Differ => fail bad
+        .Kid { left, right, .. } => {
+            infer_unify_go(mut inf, types, sigs, mut seen, left, right, Rel.Exact)?
+            return
+        }
+        .Kids { count } => count
+        .Nominal { count } => {
+            if !(ty_same_nominal(sigs, types, ra, rb, false) is TySameRes.Same) { fail bad }
+            count
+        }
+    }
+    for i in 0..count {
+        infer_unify_go(mut inf, types, sigs, mut seen, blood.ty_kid(types, ra, i), blood.ty_kid(types, rb, i), Rel.Exact)?
+    }
+}
+
+priv fn infer_unify_go(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, mut seen: InferPairs, left: blood.TyId, right: blood.TyId, rel: Rel) fails { UnifyErr } {
+    let n = types.nodes.len()
+    // Peel leading Read views iteratively so deep or cyclic view chains stay O(1) in stack.
+    let (ra, rb, cur_rel) = loop (cl = left, cr = right, r = rel, hops: u64 = 0) {
+        let a = InferTable.resolve(mut inf, types, cl)
+        let b = InferTable.resolve(mut inf, types, cr)
+        if a == b || !(r is Rel.Read) { break (a, b, r) }
+        let (ia, ib) = (blood.Ordinal.index(a), blood.Ordinal.index(b))
+        if ia >= n || ib >= n || hops >= n { fail UnifyErr.Mismatch { left: a, right: b } }
+        if types.nodes[ia] is blood.TyNode.View { elem } {
+            // Once we borrow, the element must match exactly. This also binds an unknown
+            // actual to the element, preserving any inner views.
+            if types.nodes[ib] is blood.TyNode.View { elem: inner } { continue(elem, inner, r, hops + 1) }
+            continue(elem, b, Rel.Exact, hops + 1)
+        }
+        if !(types.nodes[ia] is blood.TyNode.Infer) && types.nodes[ib] is blood.TyNode.View { elem } {
+            continue(a, elem, r, hops + 1)
+        }
+        break (a, b, r)
+    }
+    if ra == rb { () } else {
+        let ia = blood.Ordinal.index(ra)
+        let ib = blood.Ordinal.index(rb)
+        // Every descent steps into a strict child along one side, so acyclic depth stays < n.
+        if ia >= n || ib >= n || seen.depth >= n { fail UnifyErr.Mismatch { left: ra, right: rb } }
+        let na: blood.TyNode = types.nodes[ia]
+        let nb: blood.TyNode = types.nodes[ib]
+        if na is blood.TyNode.Infer { var: va } {
+            if nb is blood.TyNode.Infer { var: vb } { InferTable.union_vars(mut inf, va, vb)? }
+            else { infer_bind_var_in(mut inf, types, va, infer_strip_view(types, rb, cur_rel), mut seen.closed, if seen.depth > 0 { .Record } else { .Off })? }
+        } else if nb is blood.TyNode.Infer { var: vb } {
+            if na is blood.TyNode.Never { fail UnifyErr.Mismatch { left: ra, right: rb } }
+            infer_bind_var_in(mut inf, types, vb, ra, mut seen.closed, if seen.depth > 0 { .Record } else { .Off })?
+        } else if !(cur_rel is Rel.Read) && ((na is blood.TyNode.View) != (nb is blood.TyNode.View)) {
+            if !seen.probe && infer_same_read(mut inf, types, sigs, ra, rb, seen.depth) { fail UnifyErr.ViewMismatch { left: ra, right: rb } }
+            fail UnifyErr.Mismatch { left: ra, right: rb }
+        } else {
+            // Only Exact branches into siblings. Within this transaction a solved
+            // equality stays solved as variables bind. Never reuse it for Read/Write,
+            // across rollback, or for another partner of the same shared node.
+            let pair = TyPair { left: ra, right: rb }
+            let memoize = cur_rel is Rel.Exact && infer_memoize_pair(mut seen)
+            if memoize && seen.solved.contains(pair) { return }
+            seen.depth += 1
+            defer { seen.depth -= 1 }
+            infer_unify_concrete(mut inf, types, sigs, mut seen, ra, rb)?
+            if memoize { let _ = seen.solved.insert(pair) }
+        }
+    }
+}
+
+/// Unify `left` and `right` transactionally under `rel`; rolls back partial binds on failure.
+pub fn InferTable.unify(mut inf: InferTable, types: blood.Types, sigs: blood.Sigs, left: blood.TyId, right: blood.TyId, rel: Rel) fails { UnifyErr } {
+    if left == right { return }
+    let ra = InferTable.resolve(mut inf, types, left)
+    let rb = InferTable.resolve(mut inf, types, right)
+    if ra == rb { return }
+    let ia = blood.Ordinal.index(ra)
+    let ib = blood.Ordinal.index(rb)
+    if ia >= types.nodes.len() || ib >= types.nodes.len() { fail UnifyErr.Mismatch { left: ra, right: rb } }
+    // Match `unify_rel`: `Never` joins as bottom only at the top level, never under `view`.
+    if !(rel is Rel.Exact) && types.nodes[ib] is blood.TyNode.Never { return }
+    if rel is Rel.Read && types.nodes[ia] is blood.TyNode.Never { return }
+    let seen = InferPairs {}
+    let mark = InferTable.mark(mut inf)
+    errdefer InferTable.rollback(mut inf, mark)
+    infer_unify_go(mut inf, types, sigs, mut seen, ra, rb, rel)?
+    infer_close_mark(mut inf)
+}
+
+@derive(Copy)
+priv enum ZonkSlot { Fresh, Active, Done { ty: blood.TyId }, Unresolved { var: blood.UVarId }, Malformed }
+
+/// Keep the dense memo small: provenance already lives in the inference table.
+priv fn infer_unresolved(inf: InferTable, var: blood.UVarId) -> ZonkErr {
+    let i = blood.Ordinal.index(var)
+    if i >= inf.slots.len() || i >= inf.origins.len() { return ZonkErr.Malformed }
+    ZonkErr.Unresolved { var, origin: InferTable.origin_of(inf, var) }
+}
+
+/// Finalization observes one fixed set of bindings. Share answers, including the
+/// first unresolved descendant, across every open root of this body.
+priv fn InferTable.begin_zonk(mut inf: InferTable, n: u64) -> u32 {
+    let gen = inf.zonk_gen.wrapping_add(1u32)
+    if gen == 0u32 {
+        for item in mut inf.zonk_seen { item = 0u32 }
+        gen = 1u32
+    }
+    inf.zonk_gen = gen
+    if inf.zonk_seen.len() < n {
+        let grow = n - inf.zonk_seen.len()
+        inf.zonk_seen.reserve(grow)
+        inf.zonk_vals.reserve(grow)
+        while inf.zonk_seen.len() < n { inf.zonk_seen.push(0u32); inf.zonk_vals.push(ZonkSlot.Fresh) }
+    }
+    gen
+}
+
+pub fn InferTable.zonk_all(mut inf: InferTable, mut types: blood.Types, mut ix: TypeInterner, open: Vec<bool>) -> Vec<Option<blood.TyId>> fails { blood.Unsupported } {
+    let answer: Vec<Option<blood.TyId>> = Vec.with_capacity(open.len())
+    let gen = InferTable.begin_zonk(mut inf, types.nodes.len())
+    for i in 0..open.len() {
+        if !open[i] { answer.push(.None); continue }
+        let closed: Option<blood.TyId> = try {
+            .Some(infer_zonk_memo(mut inf, mut types, mut ix, blood.Ordinal.of(i), gen)?)
+        } catch {
+            ZonkErr.Unresolved { .. } => .None
+            ZonkErr.Malformed => .None
+            _ => ?
+        }
+        answer.push(closed)
+    }
+    answer
+}
+
+/// `id` with every bound variable replaced by its binding, interned into the same `types`: an id
+/// with no variable left is itself, so a closed type never moves. Fails `Unresolved` at the first
+/// variable still unbound.
+pub fn InferTable.zonk(mut inf: InferTable, mut types: blood.Types, mut ix: TypeInterner, id: blood.TyId) -> blood.TyId fails { ZonkErr, blood.Unsupported } {
+    // Fast path, no memo allocation: a variable or a childless node needs no walk.
+    let r = InferTable.resolve(mut inf, types, id)
+    let ri = blood.Ordinal.index(r)
+    if ri >= types.nodes.len() { fail ZonkErr.Malformed }
+    if types.nodes[ri] is blood.TyNode.Infer { var } {
+        if blood.Ordinal.index(var) >= inf.slots.len() { fail ZonkErr.Malformed }
+        let root = InferTable.find(mut inf, var)
+        fail infer_unresolved(inf, root)
+    }
+    if blood.ty_child_at(types.nodes[ri], 0) is .None { return r }
+    let gen = InferTable.begin_zonk(mut inf, types.nodes.len())
+    infer_zonk_memo(mut inf, mut types, mut ix, r, gen)?
+}
+
+/// Zonk one resolved node, remembering its closed id in `inf.zonk_vals` (stamped with `gen`, grown
+/// to cover the rows interning adds) so a node shared by many tree paths closes once: O(V+E), not
+/// one walk per tree shape. `Active` guards against cyclic malformed tables, and an unchanged node
+/// keeps its own id rather than being re-interned.
+priv fn infer_zonk_memo(mut inf: InferTable, mut types: blood.Types, mut ix: TypeInterner, id: blood.TyId, gen: u32) -> blood.TyId fails { ZonkErr, blood.Unsupported } {
+    let r: blood.TyId = InferTable.resolve(mut inf, types, id)
+    let ri = blood.Ordinal.index(r)
+    if ri >= types.nodes.len() { fail ZonkErr.Malformed }
+    if inf.zonk_seen.len() <= ri {
+        compiler.grow_to(mut inf.zonk_seen, ri + 1u64, 0u32)
+        compiler.grow_to(mut inf.zonk_vals, ri + 1u64, ZonkSlot.Fresh)
+    } else if inf.zonk_seen[ri] == gen {
+        match inf.zonk_vals[ri] {
+            ZonkSlot.Done { ty } => return ty
+            ZonkSlot.Active | ZonkSlot.Malformed => fail ZonkErr.Malformed
+            ZonkSlot.Unresolved { var } => fail infer_unresolved(inf, var)
+            ZonkSlot.Fresh => ()
+        }
+    }
+    if types.nodes[ri] is blood.TyNode.Infer { var } {
+        let err = if blood.Ordinal.index(var) >= inf.slots.len() {
+            ZonkErr.Malformed
+        } else {
+            let root = InferTable.find(mut inf, var)
+            infer_unresolved(inf, root)
+        }
+        inf.zonk_seen[ri] = gen
+        inf.zonk_vals[ri] = match err {
+            ZonkErr.Unresolved { var: u, .. } => ZonkSlot.Unresolved { var: u }
+            ZonkErr.Malformed => ZonkSlot.Malformed
+        }
+        fail err
+    }
+    if blood.ty_child_at(types.nodes[ri], 0) is .None {
+        inf.zonk_seen[ri] = gen
+        inf.zonk_vals[ri] = ZonkSlot.Done { ty: r }
+        return r
+    }
+    // `types.nodes` is append-only during interning, so re-index `ri` per child instead of
+    // cloning the node or allocating `ty_children` when no child changes.
+    inf.zonk_seen[ri] = gen
+    inf.zonk_vals[ri] = ZonkSlot.Active
+    let out: Vec<blood.TyId> = []
+    let changed = false
+    loop (ci: u64 = 0) {
+        let .Some(k) = blood.ty_child_at(types.nodes[ri], ci) else { break () }
+        let z = try { infer_zonk_memo(mut inf, mut types, mut ix, k, gen)? } catch {
+            ZonkErr.Unresolved { var, origin } => {
+                inf.zonk_vals[ri] = ZonkSlot.Unresolved { var }
+                fail ZonkErr.Unresolved { var, origin }
+            }
+            ZonkErr.Malformed => {
+                inf.zonk_vals[ri] = ZonkSlot.Malformed
+                fail ZonkErr.Malformed
+            }
+            _ => ?
+        }
+        if !changed && z != k {
+            changed = true
+            for j in 0..ci {
+                if blood.ty_child_at(types.nodes[ri], j) is .Some(prev) { out.push(prev) }
+            }
+        }
+        if changed { out.push(z) }
+        continue(ci + 1)
+    }
+    let closed = if changed {
+        let rebuilt = blood.ty_with_children(types.nodes[ri], out)
+        sig_type_intern_with(mut types, mut ix, rebuilt)?
+    } else { r }
+    inf.zonk_vals[ri] = ZonkSlot.Done { ty: closed }
+    closed
+}

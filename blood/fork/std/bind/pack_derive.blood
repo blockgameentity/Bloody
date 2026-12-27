@@ -1,0 +1,736 @@
+namespace bind.derive
+
+
+@inline
+pub fn vec_from_buf<T>(move b: buf<T>) -> Vec<T> { Vec { items: b } }
+
+/// Shapes whose wire encoding/decoding unpacks the base and checks a refined predicate instead
+/// of delegating to `T: bind.Pack` (a refined type itself does not implement `bind.Pack`).
+priv enum RefinedWire {
+    Leaf { def: std.meta.Def, refined: std.meta.Refined },
+    Opt { ty: std.meta.Ty, opt_def: std.meta.Def, inner: RefinedWire },
+    List { elem_ty: std.meta.Ty, inner: RefinedWire },
+}
+
+priv fn refined_info_of(s: std.meta.Schema, def: std.meta.Def) -> Option<std.meta.Refined> {
+    let info = std.meta.def_info(s, def)
+    if info.has_origin && info.type_args.len() == 0 && info.generic_path == "" {
+        if info.shape is std.meta.DefShape.Refined { refined } { return .Some(refined) }
+    }
+    .None
+}
+
+priv fn container_elem(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, want_path: str) -> Option<(std.meta.Def, std.meta.Ty)> {
+    if ty.id >= b.types.len() { return .None }
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let path = if info.generic_path != "" { info.generic_path } else { info.path }
+            if path != want_path { Option.None }
+            else if args.len() == 1 { Option.Some { value: (def, args[0]) } }
+            else if args.len() == 0 && info.type_args.len() == 1 { Option.Some { value: (def, info.type_args[0]) } }
+            else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn refined_wire_of(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, field: str) -> Option<RefinedWire> fails { std.meta.Refused } {
+    let active: Set<u64> = Set.new()
+    refined_wire_of_in(b, s, ty, field, mut active)?
+}
+
+priv fn refined_wire_of_in(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, field: str, mut active: Set<u64>) -> Option<RefinedWire> fails { std.meta.Refused } {
+    if ty.id >= b.types.len() { return .None }
+    if active.contains(ty.id) { fail std.meta.Refused { field: field.clone(), reason: "Pack type contains a structural cycle" } }
+    if container_elem(b, s, ty, "std.Option") is .Some((opt_def, elem_ty)) {
+        let _ = active.insert(ty.id)
+        if refined_wire_of_in(b, s, elem_ty, field, mut active)? is .Some(inner) {
+            return Option.Some { value: RefinedWire.Opt { ty, opt_def, inner } }
+        }
+        return .None
+    }
+    if container_elem(b, s, ty, "std.Vec") is .Some((_, elem_ty)) {
+        let _ = active.insert(ty.id)
+        if refined_wire_of_in(b, s, elem_ty, field, mut active)? is .Some(inner) {
+            return Option.Some { value: RefinedWire.List { elem_ty, inner } }
+        }
+        return .None
+    }
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() == 0 && refined_info_of(s, def) is .Some(refined) {
+                .Some(RefinedWire.Leaf { def, refined })
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// `codec.pack(value, mut out)`, through the base's impl with `Self` stated for a refined field.
+/// An owning refined value packs a copy of itself because the field is read out of a borrow;
+/// a scalar or bool refined value is already `Copy` and passes directly without a redundant copy.
+priv fn write(mut b: std.meta.Builder, codec: std.meta.Def, self_ty: Option<std.meta.Ty>, value: std.meta.Expr, out: std.meta.Expr) -> std.meta.Expr {
+    match self_ty {
+        .Some(t) => {
+            let arg = if t.id < b.types.len() && b.types[t.id] is (std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. }) {
+                value
+            } else {
+                quote { $value.clone() }
+            }
+            quote { $codec.pack::<$(t)>($arg, mut $out) }
+        },
+        .None => quote { $codec.pack($value, mut $out) },
+    }
+}
+
+/// `codec.unpack(bytes, mut r)?`.
+priv fn read_value(mut b: std.meta.Builder, codec: std.meta.Def, r: std.meta.Expr) -> std.meta.Expr {
+    let bytes = std.meta.param(mut b, 0)
+    quote { $codec.unpack($bytes, mut $r)? }
+}
+
+priv fn rw_slot(tag: str, field_idx: u64, depth: u64) -> str {
+    "rw_${tag}_${field_idx}_${depth}"
+}
+
+priv fn write_refined_wire(mut b: std.meta.Builder, s: std.meta.Schema, rw: RefinedWire, val: std.meta.Expr, out: std.meta.Expr, field_idx: u64, depth: u64) -> std.meta.Expr {
+    match rw {
+        RefinedWire.Leaf { refined, .. } => write(mut b, s.trait_def, .Some(refined.base), val, out),
+        RefinedWire.Opt { opt_def, inner, .. } => {
+            let vname = rw_slot("ov", field_idx, depth)
+            let bind_v = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: vname.clone() })
+            let v_local = std.meta.local(mut b, vname)
+            let pack_inner = write_refined_wire(mut b, s, inner, v_local, out, field_idx, depth + 1)
+            quote {
+                match $val {
+                    $opt_def.None => std.buf.push(mut $out, 0u8),
+                    $opt_def.Some { value: $bind_v } => { std.buf.push(mut $out, 1u8); $pack_inner },
+                }
+            }
+        },
+        RefinedWire.List { elem_ty, inner } => {
+            let sname = rw_slot("vs", field_idx, depth)
+            let nname = rw_slot("vn", field_idx, depth)
+            let iname = rw_slot("vi", field_idx, depth)
+            let slice_ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: elem_ty })
+            let u64_t = std.meta.u64_ty(mut b)
+            let s_local = std.meta.local(mut b, sname)
+            let n_local = std.meta.local(mut b, nname)
+            let i_local = std.meta.local(mut b, iname)
+            let elem_expr = quote { $s_local[$i_local] }
+            let loop_body = write_refined_wire(mut b, s, inner, elem_expr, out, field_idx, depth + 1)
+            let idx_pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: iname })
+            let pack_len = write(mut b, s.trait_def, .None, n_local, out)
+            let after_n = quote {
+                $pack_len;
+                for $idx_pat: u64 in 0u64..$n_local { $loop_body }
+            }
+            let sl_len = quote { std.slice.len($s_local) }
+            let bind_n = std.meta.let_expr(mut b, nname, u64_t, sl_len, after_n)
+            let view_e = quote { std.Vec.view_of($val) }
+            std.meta.let_expr(mut b, sname, slice_ty, view_e, bind_n)
+        },
+    }
+}
+
+priv fn read_refined_wire(mut b: std.meta.Builder, s: std.meta.Schema, err: std.meta.Def, rw: RefinedWire, r: std.meta.Expr, field_idx: u64, depth: u64) -> std.meta.Expr {
+    match rw {
+        RefinedWire.Leaf { def, refined } => {
+            let at_name = rw_slot("at", field_idx, depth)
+            let raw_name = rw_slot("raw", field_idx, depth)
+            let u64_t = std.meta.u64_ty(mut b)
+            let at_read = std.meta.local(mut b, at_name)
+            let read_base = read_value(mut b, s.trait_def, r)
+            let fail_e = quote { fail $err { at: $at_read } }
+            let check_body = std.meta.refine_guard(mut b, raw_name, def, refined, read_base, fail_e)
+            let r_at = quote { $r.at }
+            std.meta.let_expr(mut b, at_name, u64_t, r_at, check_body)
+        },
+        RefinedWire.Opt { ty, opt_def, inner } => {
+            let bytes = std.meta.param(mut b, 0)
+            let inner_read = read_refined_wire(mut b, s, err, inner, r, field_idx, depth + 1)
+            quote {
+                let tag: u8 = bind.open_tagged($bytes, mut $r)?;
+                defer bind.leave(mut $r);
+                let result: $(ty) = if tag == 0u8 { $opt_def.None {} } else { $opt_def.Some { value: $inner_read } };
+                result
+            }
+        },
+        RefinedWire.List { elem_ty, inner } => {
+            let bytes = std.meta.param(mut b, 0)
+            let inner_read = read_refined_wire(mut b, s, err, inner, r, field_idx, depth + 1)
+            quote {
+                let count: u64 = 0;
+                let items: buf<$(elem_ty)> = bind.open_vec_buf($bytes, mut $r, mut count)?;
+                defer bind.leave(mut $r);
+                for _: u64 in 0u64..count {
+                    let start: u64 = $r.at;
+                    let budget: u64 = bind.remaining_budget($r);
+                    let item: $(elem_ty) = $inner_read;
+                    bind.charge_empty_item(mut $r, start, budget)?;
+                    std.buf.push(mut items, item)
+                }
+                bind.derive.vec_from_buf(move items)
+            }
+        },
+    }
+}
+
+priv fn fast_u8_helper(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, pack: bool) -> Option<std.meta.Def> {
+    if ty.id >= b.types.len() { return .None }
+    let (item, name) = match b.types[ty.id] {
+        std.meta.TyNode.Buf { elem } => (elem, if pack { "bind.pack_u8_buf" } else { "bind.unpack_u8_buf" }),
+        std.meta.TyNode.Named { .. } => {
+            let .Some((_, elem)) = container_elem(b, s, ty, "std.Vec") else { return .None }
+            (elem, if pack { "bind.pack_u8_vec" } else { "bind.unpack_u8_vec" })
+        },
+        _ => return .None,
+    }
+    if item.id >= b.types.len() { return .None }
+    if !(b.types[item.id] is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 }) { return .None }
+    try { .Some(std.meta.declared_use(s, name)?) } catch { std.meta.Refused { .. } => .None }
+}
+
+/// The `pack` body for one struct (`tag` is `None`) or variant: tag first when present, then
+/// each operand in order. A refined field packs through its base's impl with `Self` stated.
+priv fn write_fields(mut b: std.meta.Builder, s: std.meta.Schema, ops: Vec<std.meta.Operand>, fields: Vec<std.meta.Field>, tag: Option<u64>) -> std.meta.Expr {
+    let stmts: Vec<std.meta.Expr> = Vec.new()
+    let out = std.meta.param(mut b, 1)
+    if tag is .Some(value) {
+        let lit = quote { $value }
+        stmts.push(write(mut b, s.trait_def, .None, lit, out))
+    }
+    for i: u64 in 0..ops.len() {
+        let v = std.meta.read_op(mut b, ops[i]); let fself = std.meta.field_self(fields[i])
+        let rw_opt: Option<RefinedWire> = if fself is .None {
+            try { refined_wire_of(b, s, fields[i].ty, fields[i].name)? } catch { std.meta.Refused { .. } => Option.None }
+        } else {
+            Option.None
+        }
+        let stmt = if rw_opt is .Some(rw) {
+            write_refined_wire(mut b, s, rw, v, out, i, 0)
+        } else if fself is .None && fast_u8_helper(b, s, fields[i].ty, true) is .Some(h) {
+            quote { $(h)($v, mut $out) }
+        } else {
+            write(mut b, s.trait_def, fself, v, out)
+        }
+        stmts.push(stmt)
+    }
+    quote { ..$stmts; }
+}
+
+/// The `unpack` body for one struct or variant: read each field in order (checking any refined
+/// rule at the field's bytes via `std.meta.refine_guard` or validated container elements), then
+/// build `target`. The enclosing unpack owns the record frame.
+priv fn read_fields(mut b: std.meta.Builder, s: std.meta.Schema, err: std.meta.Def, fields: Vec<std.meta.Field>, variant: Option<str>) -> std.meta.Expr fails { std.meta.Refused } {
+    let positional = std.meta.is_positional(fields.view_of())
+    let steps: Vec<std.meta.Step> = Vec.new()
+    let inits: Vec<std.meta.FieldInit> = Vec.new()
+    let u64_ty = std.meta.u64_ty(mut b)
+    for idx: u64 in 0..fields.len() {
+        let name = std.meta.numbered("value_", idx)
+        let r = std.meta.param(mut b, 1)
+        let f_ty = fields[idx].ty
+        let field_name = fields[idx].name.clone()
+        let value = match fields[idx].refined {
+            .Some(rf) => {
+                let at_name = std.meta.numbered("at_", idx)
+                let raw_name = std.meta.numbered("raw_", idx)
+                let refined_def = if std.meta.ty_node(s, f_ty) is std.meta.TyNode.Named { def, .. } {
+                    def
+                } else {
+                    fail std.meta.Refused { field: field_name, reason: "a refined field's type must be a named type" }
+                }
+                let at_read = std.meta.local(mut b, at_name)
+                steps.push(std.meta.Step.Let { name: at_name, ty: u64_ty, value: quote { $r.at } })
+                let read = read_value(mut b, s.trait_def, r)
+                let fail_e = quote { fail $err { at: $at_read } }
+                std.meta.refine_guard(mut b, raw_name, refined_def, rf, read, fail_e)
+            },
+            .None => if refined_wire_of(b, s, f_ty, field_name)? is .Some(rw) {
+                read_refined_wire(mut b, s, err, rw, r, idx, 0)
+            } else if fast_u8_helper(b, s, f_ty, false) is .Some(h) {
+                let bytes = std.meta.param(mut b, 0); quote { $(h)($bytes, mut $r)? }
+            } else {
+                read_value(mut b, s.trait_def, r)
+            },
+        }
+        let init_val = std.meta.local(mut b, name)
+        steps.push(std.meta.Step.Let { name, ty: f_ty, value })
+        inits.push(std.meta.FieldInit { name: field_name, value: init_val })
+    }
+    let target = s.target
+    let built = match variant {
+        .None => quote { $target { ..$inits } },
+        .Some(value) => if positional {
+            std.meta.positional_variant(mut b, target, value, inits)
+        } else {
+            quote { $target.$value { ..$inits } }
+        },
+    }
+    std.meta.seq(mut b, steps, built)
+}
+
+/// Bound inline storage, not encoded bytes: even a unit variant occupies space for its largest
+/// sibling. `Buf` stops the walk (the list pays again for its contents); a recursive inline edge
+/// is boxed by the compiler. Unpackable fields are refused here before any code is emitted.
+/// The cycle seeds a caller hands as def ids, as the path keys the cost walk compares.
+priv const PACK_IMPL_MASK_CAP: u64 = 4096
+
+/// Per-walk memo for `record_cost_in` / `ty_cost_in`: caches dense `Schema.implemented` lookups
+/// (capped at `PACK_IMPL_MASK_CAP`) and cycle-free successful inline costs so wide DAG schemas
+/// (e.g. `BirWireEnvelope`, `UnitInput`) stay linear instead of re-walking shared types.
+/// `cycle_depth` records the shallowest `seen` index hit by a cycle in the current subtree
+/// (`std.u64.MAX` if none), restored via `min` in `defer` so `?` unwinding past a cycle into a
+/// caught `known_impl` fallback still propagates it; an entry is memoized only when
+/// `cycle_depth > seen_mark`.
+/// `ty_active` tracks active `ty.id`s from `ty_active_base` onward within the current
+/// `record_cost_in` frame so structural type-arena cycles (e.g. `Buf` -> `Buf`) are refused
+/// without rejecting valid recursive records sharing an interned `Ty` id across a `Def` edge.
+priv struct CostCx {
+    priv impl_mask: buf<u8>,
+    priv ty_memo: Map<u64, u64>,
+    priv def_memo: Map<u64, u64>,
+    priv ty_frame: Map<u64, u64>,
+    priv frame_id: u64,
+    priv next_frame: u64,
+    /// Shallowest `seen` index hit by a cycle in the current subtree (`std.u64.MAX` if none).
+    /// Entries are memoized only when `cycle_depth > seen_mark`, so self-contained cycles do not
+    /// disable memoization for strictly enclosing ancestors while multi-node SCCs stay exact.
+    priv cycle_depth: u64,
+}
+
+priv fn cost_cx_new(s: std.meta.Schema) -> CostCx {
+    let n: u64 = s.types.len()
+    let n_imp: u64 = s.implemented.items.len()
+    let mask: buf<u8> = if n > 0 && n <= PACK_IMPL_MASK_CAP && n_imp > 0 {
+        let m: buf<u8> = std.buf.filled<u8>(n, 0u8)
+        for i in 0..n_imp {
+            let id: u64 = s.implemented.items.get(i).id
+            if id < n { m.set(id, 1u8) }
+        }
+        m
+    } else {
+        std.buf.new<u8>()
+    }
+    CostCx { impl_mask: mask, ty_memo: Map.new(), def_memo: Map.new(), ty_frame: Map.new(), frame_id: 1u64, next_frame: 1u64, cycle_depth: std.u64.MAX }
+}
+
+priv fn cost_has_impl(s: std.meta.Schema, cx: CostCx, ty: std.meta.Ty) -> bool {
+    if ty.id < cx.impl_mask.len() { cx.impl_mask.get(ty.id) != 0u8 } else { std.meta.has_impl(s, ty) }
+}
+
+priv fn cost_path(path: Vec<u64>) -> Vec<CostKey> {
+    [CostKey { def: def_id, args: Vec.new<std.meta.Ty>() } for def_id: u64 in path]
+}
+
+pub fn field_cost(s: std.meta.Schema, fields: Vec<std.meta.Field>, spell: str, path: Vec<u64>) -> u64 fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let cx = cost_cx_new(s)
+    let seen = cost_path(path)
+    field_cost_in(mut b, s, fields, spell, mut seen, true, mut cx)?
+}
+
+priv fn field_cost_in(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, spell: str, mut seen: Vec<CostKey>, allow_refined_wire: bool, mut cx: CostCx) -> u64 fails { std.meta.Refused } {
+    let cost: u64 = 1
+    for i in 0..fields.len() {
+        let (ty, allow_rw): (std.meta.Ty, bool) = match fields[i].refined {
+            .Some(rf) => (rf.base, false),
+            .None => (fields[i].ty, allow_refined_wire),
+        }
+        let n = if spell != "" { ty_cost_in(mut b, s, ty, spell, mut seen, allow_rw, mut cx)? } else { ty_cost_in(mut b, s, ty, fields[i].name, mut seen, allow_rw, mut cx)? }
+        cost = if spell != "" { add_cost(cost, n, spell)? } else { add_cost(cost, n, fields[i].name)? }
+    }
+    cost
+}
+
+priv fn add_cost(a: u64, b: u64, field: str) -> u64 fails { std.meta.Refused } {
+    if b > std.u64.MAX - a { fail std.meta.Refused { field: field.clone(), reason: "a Pack record nests too deep: its inline cost does not fit a `u64`" } }
+    a + b
+}
+
+priv fn ty_cost_in(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, field: str, mut seen: Vec<CostKey>, allow_refined_wire: bool, mut cx: CostCx) -> u64 fails { std.meta.Refused } {
+    if ty.id >= b.types.len() { fail std.meta.Refused { field: field.clone(), reason: "Pack type is missing from the builder" } }
+    if !allow_refined_wire {
+        if cx.ty_memo.get_cloned(ty.id) is .Some(cached) { return cached }
+    }
+    let prev_frame = cx.ty_frame.get_cloned(ty.id)
+    if prev_frame is .Some(fid) && fid == cx.frame_id { fail std.meta.Refused { field: field.clone(), reason: "Pack type contains a structural cycle" } }
+    cx.ty_frame.insert(ty.id, cx.frame_id)
+    defer {
+        if prev_frame is .Some(pv) { cx.ty_frame.insert(ty.id, pv) } else { let _ = cx.ty_frame.remove(ty.id) }
+    }
+    let seen_mark: u64 = seen.len()
+    let prev_cycle: u64 = cx.cycle_depth
+    cx.cycle_depth = std.u64.MAX
+    defer {
+        if prev_cycle < cx.cycle_depth { cx.cycle_depth = prev_cycle }
+    }
+    let res: u64 = match b.types[ty.id].clone() {
+        std.meta.TyNode.Bool => 1,
+        std.meta.TyNode.Scalar { kind: std.meta.Scalar.F16 } => fail std.meta.Refused { field: field.clone(), reason: "`f16` has no `Pack` impl; store `f32` or `u16` bits" },
+        std.meta.TyNode.Scalar { .. } => 1,
+        std.meta.TyNode.Str => 4,
+        std.meta.TyNode.Param { .. } => 1,
+        std.meta.TyNode.Buf { elem } => { ty_cost_in(mut b, s, elem, field, mut seen, false, mut cx)?; 4 },
+        std.meta.TyNode.Named { def, args } => named_cost_in(mut b, s, ty, def, args, field, mut seen, allow_refined_wire, mut cx)?,
+        std.meta.TyNode.Tuple { items } => {
+            if items.len() < 2 || items.len() > 3 { fail std.meta.Refused { field: field.clone(), reason: "`Pack` packs a tuple of two or three items; nest pairs for more" } }
+            let sum: u64 = 0
+            for i in 0..items.len() { sum = add_cost(sum, ty_cost_in(mut b, s, items[i], field, mut seen, false, mut cx)?, field)? }
+            sum
+        },
+        std.meta.TyNode.Unit => fail std.meta.Refused { field: field.clone(), reason: "Pack has no `()` impl; use an empty struct" },
+        _ => fail std.meta.Refused { field: field.clone(), reason: "`Pack` has no impl for this type; a field or an export parameter is a scalar, `str`, `Vec`, `Option`, `Result`, `Map`, `Set`, a tuple of two or three of these, or a record that derives `bind.Pack`" },
+    }
+    if cx.cycle_depth > seen_mark && !allow_refined_wire { cx.ty_memo.insert(ty.id, res) }
+    res
+}
+
+/// A record on the current cost path, with the arguments it was walked with: a nested
+/// `Box<Box<i64>>` is two records, while a `Option<Self>` already on the path is a cycle.
+priv struct CostKey { priv def: u64, priv args: Vec<std.meta.Ty> }
+
+@derive(Copy, Eq, Hash)
+priv struct TyPair {
+    priv lo: u64,
+    priv hi: u64,
+}
+
+priv fn escaping_eq(a: std.meta.Escaping, c: std.meta.Escaping) -> bool {
+    match a {
+        std.meta.Escaping.Result => c is std.meta.Escaping.Result,
+        std.meta.Escaping.Param { index: i1 } => match c { std.meta.Escaping.Param { index: i2 } => i1 == i2, _ => false },
+    }
+}
+
+priv fn selection_eq(a: std.meta.Selection, c: std.meta.Selection) -> bool {
+    match a {
+        std.meta.Selection.Value => c is std.meta.Selection.Value,
+        std.meta.Selection.Place => c is std.meta.Selection.Place,
+        std.meta.Selection.Slots => c is std.meta.Selection.Slots,
+    }
+}
+
+priv fn from_steps_eq(left: Vec<std.meta.FromStep>, right: Vec<std.meta.FromStep>) -> bool {
+    if left.len() != right.len() { return false }
+    for i: u64 in 0..left.len() {
+        let ok: bool = match left[i] {
+            std.meta.FromStep.Field { name: n1 } => match right[i] { std.meta.FromStep.Field { name: n2 } => n1 == n2, _ => false },
+            std.meta.FromStep.Position { index: p1 } => match right[i] { std.meta.FromStep.Position { index: p2 } => p1 == p2, _ => false },
+            std.meta.FromStep.Element => right[i] is std.meta.FromStep.Element,
+            std.meta.FromStep.Rest => right[i] is std.meta.FromStep.Rest,
+            std.meta.FromStep.Repeat { steps: s1 } => match right[i] { std.meta.FromStep.Repeat { steps: s2 } => from_steps_eq(s1, s2), _ => false },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn source_eq(a: std.meta.Source, c: std.meta.Source) -> bool {
+    selection_eq(a.selection, c.selection) && a.param == c.param && from_steps_eq(a.steps, c.steps)
+}
+
+priv fn from_row_eq(a: std.meta.FromRow, c: std.meta.FromRow) -> bool {
+    if !escaping_eq(a.root, c.root) || a.origins.len() != c.origins.len() { return false }
+    for i: u64 in 0..a.origins.len() {
+        if !source_eq(a.origins[i], c.origins[i]) { return false }
+    }
+    true
+}
+
+priv fn from_clause_eq(a: std.meta.FromClause, c: std.meta.FromClause) -> bool {
+    if a.rows.len() != c.rows.len() { return false }
+    for i: u64 in 0..a.rows.len() {
+        if !from_row_eq(a.rows[i], c.rows[i]) { return false }
+    }
+    true
+}
+
+priv fn binders_eq(b: std.meta.Builder, left: Vec<std.meta.Binder>, right: Vec<std.meta.Binder>, mut seen: Set<TyPair>) -> bool {
+    if left.len() != right.len() { return false }
+    for i: u64 in 0..left.len() {
+        let ok: bool = match left[i] {
+            std.meta.Binder.View { ty: t1 } => match right[i] { std.meta.Binder.View { ty: t2 } => ty_eq_in(b, t1, t2, mut seen), _ => false },
+            std.meta.Binder.Mut { ty: t1 } => match right[i] { std.meta.Binder.Mut { ty: t2 } => ty_eq_in(b, t1, t2, mut seen), _ => false },
+            std.meta.Binder.Move { ty: t1 } => match right[i] { std.meta.Binder.Move { ty: t2 } => ty_eq_in(b, t1, t2, mut seen), _ => false },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn closure_ty_eq(b: std.meta.Builder, a: std.meta.ClosureType, c: std.meta.ClosureType, mut seen: Set<TyPair>) -> bool {
+    a.forwards_fails == c.forwards_fails && binders_eq(b, a.params, c.params, mut seen) && ty_eq_in(b, a.ret, c.ret, mut seen)
+}
+
+priv fn tys_eq(b: std.meta.Builder, left: Vec<std.meta.Ty>, right: Vec<std.meta.Ty>, mut seen: Set<TyPair>) -> bool {
+    if left.len() != right.len() { return false }
+    for i: u64 in 0..left.len() {
+        if !ty_eq_in(b, left[i], right[i], mut seen) { return false }
+    }
+    true
+}
+
+priv fn ty_eq_in(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty, mut seen: Set<TyPair>) -> bool {
+    if a.id == c.id { return true }
+    if a.id >= b.types.len() || c.id >= b.types.len() { return false }
+    let lo: u64 = if a.id < c.id { a.id } else { c.id }
+    let hi: u64 = if a.id < c.id { c.id } else { a.id }
+    if !seen.insert(TyPair { lo, hi }) { return true }
+    match b.types[a.id] {
+        std.meta.TyNode.Unit => b.types[c.id] is std.meta.TyNode.Unit,
+        std.meta.TyNode.Bool => b.types[c.id] is std.meta.TyNode.Bool,
+        std.meta.TyNode.Scalar { kind: k1 } => match b.types[c.id] { std.meta.TyNode.Scalar { kind: k2 } => k1 == k2, _ => false },
+        std.meta.TyNode.Str => b.types[c.id] is std.meta.TyNode.Str,
+        std.meta.TyNode.Named { def: d1, args: a1 } => match b.types[c.id] { std.meta.TyNode.Named { def: d2, args: a2 } => d1.id == d2.id && tys_eq(b, a1, a2, mut seen), _ => false },
+        std.meta.TyNode.Slice { elem: e1 } => match b.types[c.id] { std.meta.TyNode.Slice { elem: e2 } => ty_eq_in(b, e1, e2, mut seen), _ => false },
+        std.meta.TyNode.Array { len: n1, elem: e1 } => match b.types[c.id] { std.meta.TyNode.Array { len: n2, elem: e2 } => n1 == n2 && ty_eq_in(b, e1, e2, mut seen), _ => false },
+        std.meta.TyNode.Tuple { items: i1 } => match b.types[c.id] { std.meta.TyNode.Tuple { items: i2 } => tys_eq(b, i1, i2, mut seen), _ => false },
+        std.meta.TyNode.Variant { target: t1, variant: v1 } => match b.types[c.id] { std.meta.TyNode.Variant { target: t2, variant: v2 } => t1.id == t2.id && v1 == v2, _ => false },
+        std.meta.TyNode.Closure { ty: t1 } => match b.types[c.id] { std.meta.TyNode.Closure { ty: t2 } => closure_ty_eq(b, t1, t2, mut seen), _ => false },
+        std.meta.TyNode.Param { index: i1 } => match b.types[c.id] { std.meta.TyNode.Param { index: i2 } => i1 == i2, _ => false },
+        std.meta.TyNode.Buf { elem: e1 } => match b.types[c.id] { std.meta.TyNode.Buf { elem: e2 } => ty_eq_in(b, e1, e2, mut seen), _ => false },
+        std.meta.TyNode.Any { target: t1 } => match b.types[c.id] { std.meta.TyNode.Any { target: t2 } => t1.id == t2.id, _ => false },
+        std.meta.TyNode.Fn { ty: t1 } => match b.types[c.id] { std.meta.TyNode.Fn { ty: t2 } => from_clause_eq(t1.from, t2.from) && binders_eq(b, t1.params, t2.params, mut seen) && ty_eq_in(b, t1.ret, t2.ret, mut seen), _ => false },
+        std.meta.TyNode.Simd { lane: l1, width: w1 } => match b.types[c.id] { std.meta.TyNode.Simd { lane: l2, width: w2 } => l1 == l2 && w1 == w2, _ => false },
+        std.meta.TyNode.View { elem: e1 } => match b.types[c.id] { std.meta.TyNode.View { elem: e2 } => ty_eq_in(b, e1, e2, mut seen), _ => false },
+        std.meta.TyNode.Mut { elem: e1 } => match b.types[c.id] { std.meta.TyNode.Mut { elem: e2 } => ty_eq_in(b, e1, e2, mut seen), _ => false },
+        std.meta.TyNode.Text { form: f1 } => match b.types[c.id] {
+            std.meta.TyNode.Text { form: f2 } => (f1 is std.meta.TextForm.String && f2 is std.meta.TextForm.String) || (f1 is std.meta.TextForm.Substring && f2 is std.meta.TextForm.Substring),
+            _ => false,
+        },
+        std.meta.TyNode.SelfType => b.types[c.id] is std.meta.TyNode.SelfType,
+        std.meta.TyNode.Other => false,
+        std.meta.TyNode.Emitted { item: i1 } => match b.types[c.id] { std.meta.TyNode.Emitted { item: i2 } => i1 == i2, _ => false },
+        std.meta.TyNode.ClosureFrom { ty: t1, from: f1 } => match b.types[c.id] { std.meta.TyNode.ClosureFrom { ty: t2, from: f2 } => closure_ty_eq(b, t1, t2, mut seen) && from_clause_eq(f1, f2), _ => false },
+    }
+}
+
+priv fn ty_eq(b: std.meta.Builder, a: std.meta.Ty, c: std.meta.Ty) -> bool {
+    if a.id == c.id { return true }
+    let seen: Set<TyPair> = Set.new()
+    ty_eq_in(b, a, c, mut seen)
+}
+
+/// Whether `d` with `args` is already being costed on this path. Arguments are compared
+/// structurally (with visited-pair tracking for cyclic arenas) rather than by `Ty.id` alone,
+/// because `std.meta.instantiated_shape` allocates fresh ids for composite arguments on every
+/// descent. A cycle through a record can only be a boxed edge (the compiler sizes every by-value
+/// cycle as infinite), so it costs one word and the walk must not descend into it again.
+priv fn cost_on_path(b: std.meta.Builder, seen: Vec<CostKey>, d: std.meta.Def, args: Vec<std.meta.Ty>) -> Option<u64> {
+    for idx: u64 in 0..seen.len() {
+        let k: CostKey = seen[idx]
+        if k.def == d.id && k.args.len() == args.len() {
+            let same: bool = for i: u64 in 0..args.len() { if !ty_eq(b, k.args[i], args[i]) { break false } } else { true }
+            if same { return .Some(idx) }
+        }
+    }
+    .None
+}
+
+priv fn refined_wire_cost(mut b: std.meta.Builder, s: std.meta.Schema, rw: RefinedWire, field: str, mut seen: Vec<CostKey>, mut cx: CostCx) -> u64 fails { std.meta.Refused } {
+    match rw {
+        RefinedWire.Leaf { refined, .. } => ty_cost_in(mut b, s, refined.base, field, mut seen, false, mut cx)?,
+        RefinedWire.Opt { inner, .. } => add_cost(1, refined_wire_cost(mut b, s, inner, field, mut seen, mut cx)?, field)?,
+        RefinedWire.List { inner, .. } => { refined_wire_cost(mut b, s, inner, field, mut seen, mut cx)?; 5 },
+    }
+}
+
+priv fn named_cost_in(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, d: std.meta.Def, args: Vec<std.meta.Ty>, field: str, mut seen: Vec<CostKey>, allow_refined_wire: bool, mut cx: CostCx) -> u64 fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, d)
+    let eff_args = if args.len() != 0 { args.clone() } else { info.type_args.clone() }
+    let inst_path = if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    if allow_refined_wire && (inst_path == "std.Option" || inst_path == "std.Vec") && eff_args.len() == 1 {
+        if refined_wire_of(b, s, ty, field)? is .Some(rw) {
+            return refined_wire_cost(mut b, s, rw, field, mut seen, mut cx)?
+        }
+    }
+    let checked_ty = s.implemented.len() > 0 && ty.id < s.types.len()
+    let known_impl = checked_ty && (cost_has_impl(s, cx, ty) || std.meta.is_target_ty(s, ty))
+    if inst_path == "std.Map" && eff_args.len() == 2 {
+        for j in 0..eff_args.len() { held_refined(b, s, eff_args[j], inst_path, field)? }
+        ty_cost_in(mut b, s, eff_args[0], field, mut seen, false, mut cx)?
+        ty_cost_in(mut b, s, eff_args[1], field, mut seen, false, mut cx)?
+        if checked_ty && !known_impl {
+            fail std.meta.Refused { field: field.clone(), reason: "its `Map` key type must implement `Eq`, `Hash`, `Ord` and `bind.Pack`, and its value type `bind.Pack`" }
+        }
+        return 7
+    }
+    if inst_path == "std.Set" && eff_args.len() == 1 {
+        held_refined(b, s, eff_args[0], inst_path, field)?
+        ty_cost_in(mut b, s, eff_args[0], field, mut seen, false, mut cx)?
+        if checked_ty && !known_impl {
+            fail std.meta.Refused { field: field.clone(), reason: "its `Set` item type must implement `Eq`, `Hash`, `Ord` and `bind.Pack`" }
+        }
+        return 7
+    }
+    let cost: u64 = try {
+        record_cost_in(mut b, s, d, args, field, mut seen, mut cx)?
+    } catch {
+        err => {
+            for j: u64 in 0..eff_args.len() { held_refined(b, s, eff_args[j], inst_path, field)? }
+            if known_impl { 1 } else { fail err }
+        }
+    }
+    if checked_ty && !known_impl {
+        let why = if eff_args.len() == 0 && info.name.len > 0 {
+            "`${info.name}` has no `Pack` impl; derive `bind.Pack` or write one"
+        } else {
+            "its type has no `Pack` impl"
+        }
+        fail std.meta.Refused { field: field.clone(), reason: why }
+    }
+    cost
+}
+
+priv fn record_cost_in(mut b: std.meta.Builder, s: std.meta.Schema, d: std.meta.Def, args: Vec<std.meta.Ty>, field: str, mut seen: Vec<CostKey>, mut cx: CostCx) -> u64 fails { std.meta.Refused } {
+    if cost_on_path(b, seen, d, args) is .Some(depth) {
+        if depth < cx.cycle_depth { cx.cycle_depth = depth }
+        return 1
+    }
+    if args.len() == 0 {
+        if cx.def_memo.get_cloned(d.id) is .Some(cached) { return cached }
+    }
+    let prev_cycle: u64 = cx.cycle_depth
+    cx.cycle_depth = std.u64.MAX
+    defer {
+        if prev_cycle < cx.cycle_depth { cx.cycle_depth = prev_cycle }
+    }
+    let prev_frame: u64 = cx.frame_id
+    cx.next_frame += 1u64
+    cx.frame_id = cx.next_frame
+    defer { cx.frame_id = prev_frame }
+    let seen_mark: u64 = seen.len()
+    seen.push(CostKey { def: d.id, args: args.clone() })
+    defer seen.truncate(seen_mark)
+    let info = std.meta.def_info(s, d)
+    let eff_args = if args.len() != 0 { args.clone() } else { info.type_args.clone() }
+    let is_inst = args.len() != 0 || info.generic_path != ""
+    let inst_path = if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
+    let spell = if is_inst { field.clone() } else { "" }
+    let res: u64 = match std.meta.instantiated_shape(mut b, s, d, args) {
+        std.meta.DefShape.Struct { fields, .. } => {
+            if is_inst {
+                let h_seen: Vec<CostKey> = []
+                let h_tys: Set<u64> = Set.new()
+                unguarded_refined(b, s, inst_path, fields, eff_args, field, mut h_seen, mut h_tys)?
+            }
+            field_cost_in(mut b, s, fields, spell, mut seen, !is_inst, mut cx)?
+        },
+        std.meta.DefShape.Enum { variants, .. } => {
+            if is_inst {
+                let h_seen: Vec<CostKey> = []
+                let h_tys: Set<u64> = Set.new()
+                for j in 0..variants.len() { unguarded_refined(b, s, inst_path, variants[j].fields, eff_args, field, mut h_seen, mut h_tys)? }
+            }
+            let largest: u64 = 1
+            for j in 0..variants.len() {
+                let cost = field_cost_in(mut b, s, variants[j].fields, spell, mut seen, !is_inst, mut cx)?
+                if cost > largest { largest = cost }
+            }
+            largest
+        },
+        _ => fail std.meta.Refused { field: field.clone(), reason: "Pack requires a concrete record layout" },
+    }
+    if cx.cycle_depth > seen_mark && args.len() == 0 { cx.def_memo.insert(d.id, res) }
+    res
+}
+
+priv fn unguarded_refined(b: std.meta.Builder, s: std.meta.Schema, path: str, fields: Vec<std.meta.Field>, args: Vec<std.meta.Ty>, field: str, mut seen: Vec<CostKey>, mut seen_tys: Set<u64>) -> () fails { std.meta.Refused } {
+    for i: u64 in 0..fields.len() {
+        if fields[i].refined is .Some(rf) {
+            fail std.meta.Refused { field: field.clone(), reason: "`${path}` is a materialized instance, so its `${rf.name}` field is never checked against its rule; store the base, or hold it in a record that derives `bind.Pack`" }
+        }
+        held_refined_in(b, s, fields[i].ty, path, field, mut seen, mut seen_tys)?
+    }
+    for i: u64 in 0..args.len() { held_refined_in(b, s, args[i], path, field, mut seen, mut seen_tys)? }
+}
+
+priv fn held_refined(b: std.meta.Builder, s: std.meta.Schema, t: std.meta.Ty, path: str, field: str) -> () fails { std.meta.Refused } {
+    let seen: Vec<CostKey> = []
+    let seen_tys: Set<u64> = Set.new()
+    held_refined_in(b, s, t, path, field, mut seen, mut seen_tys)?
+}
+
+priv fn held_refined_in(b: std.meta.Builder, s: std.meta.Schema, t: std.meta.Ty, path: str, field: str, mut seen: Vec<CostKey>, mut seen_tys: Set<u64>) -> () fails { std.meta.Refused } {
+    if t.id >= b.types.len() { fail std.meta.Refused { field: field.clone(), reason: "Pack type is missing from the builder" } }
+    if !seen_tys.insert(t.id) { return () }
+    match b.types[t.id] {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let eff_args = if args.len() != 0 { args.clone() } else { info.type_args.clone() }
+            if cost_on_path(b, seen, def, eff_args) is .Some(_) { return () }
+            seen.push(CostKey { def: def.id, args: eff_args.clone() })
+            if eff_args.len() == 0 && info.shape is std.meta.DefShape.Refined {
+                fail std.meta.Refused { field: field.clone(), reason: "`${path}` is a materialized instance, so the `${info.name}` it holds is never checked against its rule; store the base, or hold it in a record that derives `bind.Pack`" }
+            }
+            for i: u64 in 0..eff_args.len() { held_refined_in(b, s, eff_args[i], path, field, mut seen, mut seen_tys)? }
+        },
+        std.meta.TyNode.Buf { elem } | std.meta.TyNode.Slice { elem } | std.meta.TyNode.Array { elem, .. } => held_refined_in(b, s, elem, path, field, mut seen, mut seen_tys)?,
+        std.meta.TyNode.Tuple { items } => for i: u64 in 0..items.len() { held_refined_in(b, s, items[i], path, field, mut seen, mut seen_tys)? },
+        _ => (),
+    }
+}
+
+/// `pack` and `unpack` for the target struct or enum, after costing it (`record_cost_in`), so a
+/// field no impl can encode is refused before any code is written.
+priv fn pack_impl(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let enter_record = std.meta.declared_use(s, "bind.enter_record")?
+    let leave = std.meta.declared_use(s, "bind.leave")?
+    let malformed = std.meta.declared_use(s, "std.Malformed")?
+    std.meta.check_target_non_linear(s)?
+    let b = std.meta.builder(s)
+    let cx = cost_cx_new(s)
+    let seen_root: Vec<CostKey> = []
+    let cost = record_cost_in(mut b, s, s.target, [], "", mut seen_root, mut cx)?
+    let r = std.meta.param(mut b, 1)
+    let steps: Vec<std.meta.Step> = []
+    let (enc, dec) = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => (
+            write_fields(mut b, s, std.meta.struct_ops(0, fields), fields, .None),
+            read_fields(mut b, s, malformed, fields, Option.None)?,
+        ),
+        std.meta.DefShape.Enum { variants, .. } => {
+            let u = std.meta.u64_ty(mut b)
+            steps.push(std.meta.Step.Let { name: "start", ty: u, value: quote { $r.at } })
+            steps.push(std.meta.Step.Let { name: "tag", ty: u, value: read_value(mut b, s.trait_def, r) })
+            let arms: Vec<std.meta.MatchArm> = Vec.new()
+            let start = std.meta.local(mut b, "start")
+            let dec = quote { fail $malformed { at: $start } }
+            for j: u64 in 0..variants.len() {
+                let i = variants.len() - 1 - j
+                let v = variants[i]
+                let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "f_", v.fields)
+                let body = write_fields(mut b, s, std.meta.local_ops("f_", v.fields), v.fields, .Some(i))
+                arms.push(std.meta.arm(mut b, pat, body))
+                let tag = std.meta.local(mut b, "tag")
+                let record = read_fields(mut b, s, malformed, v.fields, Option.Some { value: v.name.clone() })?
+                dec = quote { if $tag == $i { $record } else { $dec } }
+            }
+            let x = std.meta.param(mut b, 0)
+            (quote { match $x { ..$arms } }, dec)
+        },
+        _ => fail std.meta.Refused { field: "", reason: "Pack expects a struct or enum" },
+    }
+    let decode = std.meta.seq(mut b, steps, dec)
+    let unpack = quote {
+        $(enter_record)(mut $r, $cost)?;
+        defer $(leave)(mut $r);
+        $decode
+    }
+    let mode = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "pack", overflow: mode, body: enc },
+        std.meta.ImplFn { name: "unpack", overflow: mode, body: unpack },
+    ])
+}
+
+/// The `bind.Pack` deriver: the impl, or the refusal naming the field it stopped at.
+@budget(max_steps: 2000000)
+pub fn bind.derive_pack(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { pack_impl(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}

@@ -1,0 +1,1140 @@
+/// Single-precision (`f32`) column-major 3x3 and 4x4 matrices.
+///
+/// Matrices store column vectors (`x_axis`, `y_axis`, `z_axis`, `w_axis`) and act on
+/// column vectors on the right (`a.mul(b)` applies `b` first). Coordinates are
+/// right-handed (`+X` right, `+Y` up, `-Z` forward) and all angles are radians.
+namespace math
+
+priv const EXP_ZERO_F32: i32 = -10000
+priv const MIN_NORMAL_F32: f32 = std.f32.from_bits(0x0080_0000)
+priv const M_UNIT_LO: u32 = 0x3e80_0000u32
+priv const M_UNIT_HI: u32 = 0x4100_0000u32
+/// Forward rounding-error factor (`16 * f32.EPSILON = 2^-19`) for the equilibrated `f32`
+/// 3x3 determinant (`gamma_5` is `~2.5 * eps`, with slack for `scale` rounding and FMA).
+priv const DET3_ERR_F32: f32 = std.f32.from_bits(0x3600_0000)
+/// Floor (`2^-110`) routing subnormal equilibration rounding (`< 2^-138`) to the exact fallback.
+priv const DET3_MIN_NORMAL_F32: f32 = std.f32.from_bits(0x0880_0000)
+
+@inline(always) priv fn m_mag(x: f32) -> u32 { x.to_bits() & F32_ABS_MASK }
+@inline(always) priv fn m_umin(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+@inline(always) @overflow(wrap) priv fn m_is_sub(mag: u32) -> u32 { if mag - 1u32 < 0x007f_ffffu32 { 1u32 } else { 0u32 } }
+@inline(always) @overflow(wrap) priv fn m_is_small(mag: u32, floor: u32) -> bool { mag - 1u32 < floor - 1u32 }
+@inline(always) priv fn m_v4_mags(v: Vec4) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), v.w.to_bits()]) & std.simd.u32x4.splat(F32_ABS_MASK)
+}
+
+/// Unbiased binary exponent for normal or zero `|v|` bits (call `fix_sub_exps` when any subnormal exists).
+@inline(always) priv fn val_exp_norm(mag: u32) -> i32 {
+    if mag == 0u32 { EXP_ZERO_F32 } else { (mag >> 23).to_i32() - 127 }
+}
+
+@cold priv fn fix_sub_exps(mags: [u32], mut exps: [i32]) {
+    let i: u64 = 0
+    while i < mags.len {
+        let mg = mags[i]
+        if mg != 0u32 && mg < 0x0080_0000u32 {
+            let norm = std.f32.from_bits(mg) * std.f32.from_bits(0x4b80_0000)
+            exps[i] = ((norm.to_bits() >> 23) & 0xff).to_i32() - 151
+        }
+        i += 1
+    }
+}
+
+@inline(always) priv fn has_small_scaled(e: i32, delta: i32, floor: i32) -> bool {
+    e > EXP_ZERO_F32 && e + delta < floor
+}
+
+@inline(always) priv fn add_exp_i32(e: i32, delta: i32) -> i32 {
+    if e <= EXP_ZERO_F32 { EXP_ZERO_F32 } else { e + delta }
+}
+
+/// Leaves already-unit-order exponents (`[-2, 2]`, magnitudes in `[0.25, 8.0)`) unscaled.
+@inline(always) priv fn equil_exp_i32(max_e: i32) -> i32 {
+    if max_e >= -2 && max_e <= 2 { 0 } else { -max_e }
+}
+
+@cold
+priv fn scale_pow2_f32_slow(x: f32, k: i32) -> f32 {
+    if x == 0.0 { return x }
+    let v = x
+    let rem = k
+    while rem > 127 {
+        v *= std.f32.from_bits(0x5f80_0000)
+        rem -= 64
+    }
+    while rem < -126 {
+        v *= std.f32.from_bits(0x1f80_0000)
+        rem += 64
+    }
+    if rem != 0 {
+        v *= std.f32.from_bits((rem + 127).to_u32() << 23)
+    }
+    v
+}
+
+/// Exact multiplication by `2^k` via normal power-of-2 steps so extreme exponents never
+/// prematurely overflow, underflow, double-round, or turn `±0.0` into `NaN`.
+@inline(always)
+priv fn scale_pow2_f32(x: f32, k: i32) -> f32 {
+    if k >= -126 && k <= 127 { return x * std.f32.from_bits((k + 127).to_u32() << 23) }
+    scale_pow2_f32_slow(x, k)
+}
+
+@inline(always)
+priv fn scale_vec3_fast(v: Vec3, ex: i32, ey: i32, ez: i32) -> Vec3 {
+    let f = std.simd.f32x4.from_array([
+        std.f32.from_bits((ex + 127).to_u32() << 23),
+        std.f32.from_bits((ey + 127).to_u32() << 23),
+        std.f32.from_bits((ez + 127).to_u32() << 23),
+        1.0,
+    ])
+    let r = std.simd.f32x4.to_array(std.simd.f32x4.from_array([v.x, v.y, v.z, 0.0]) * f)
+    Vec3.new(r[0], r[1], r[2])
+}
+
+@inline(always)
+priv fn scale_vec4_fast(v: Vec4, ex: i32, ey: i32, ez: i32, ew: i32) -> Vec4 {
+    let f = std.simd.f32x4.from_array([
+        std.f32.from_bits((ex + 127).to_u32() << 23),
+        std.f32.from_bits((ey + 127).to_u32() << 23),
+        std.f32.from_bits((ez + 127).to_u32() << 23),
+        std.f32.from_bits((ew + 127).to_u32() << 23),
+    ])
+    let r = std.simd.f32x4.to_array(std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) * f)
+    Vec4.new(r[0], r[1], r[2], r[3])
+}
+
+@cold
+priv fn scale_vec3_exps(v: Vec3, ex: i32, ey: i32, ez: i32) -> Vec3 {
+    Vec3.new(scale_pow2_f32(v.x, ex), scale_pow2_f32(v.y, ey), scale_pow2_f32(v.z, ez))
+}
+
+@cold
+priv fn scale_vec4_exps(v: Vec4, ex: i32, ey: i32, ez: i32, ew: i32) -> Vec4 {
+    Vec4.new(
+        scale_pow2_f32(v.x, ex),
+        scale_pow2_f32(v.y, ey),
+        scale_pow2_f32(v.z, ez),
+        scale_pow2_f32(v.w, ew),
+    )
+}
+
+@inline
+priv fn focal_f32(fov_y_rad: f32) -> Option<f32> {
+    if !std.f32.is_finite(fov_y_rad) || !(fov_y_rad > 0.0) || !(fov_y_rad < std.f32.PI) { return .None }
+    let (s, c) = std.f32.sin_cos(fov_y_rad * 0.5)
+    if !(s > 0.0) { return .None }
+    let f = c / s
+    if !std.f32.is_finite(f) { return .None }
+    .Some(f)
+}
+
+/// A 32-bit column-major 3x3 matrix (36 bytes, `@repr(C)`). Defaults to identity.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Mat3 {
+    pub x_axis: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub y_axis: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub z_axis: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+pub const Mat3.ZERO: Mat3 = Mat3 {
+    x_axis: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    y_axis: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    z_axis: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub const Mat3.IDENTITY: Mat3 = Mat3 {
+    x_axis: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    y_axis: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    z_axis: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+@inline
+pub fn Mat3.from_cols(x_axis: Vec3, y_axis: Vec3, z_axis: Vec3) -> Mat3 {
+    Mat3 { x_axis, y_axis, z_axis }
+}
+
+@inline
+pub fn Mat3.from_diagonal(diag: Vec3) -> Mat3 {
+    Mat3 {
+        x_axis: Vec3.new(diag.x, 0.0, 0.0)
+        y_axis: Vec3.new(0.0, diag.y, 0.0)
+        z_axis: Vec3.new(0.0, 0.0, diag.z)
+    }
+}
+
+@inline
+pub fn Mat3.from_mat4(m: Mat4) -> Mat3 {
+    Mat3 { x_axis: m.x_axis.truncate(), y_axis: m.y_axis.truncate(), z_axis: m.z_axis.truncate() }
+}
+
+@inline
+pub fn Mat3.from_quat(rotation: Quat) -> Mat3 { rotation.to_mat3() }
+
+/// Right-handed rotation of `angle` radians about `axis`. Zero/non-finite axis or
+/// non-finite angle gives `Mat3.IDENTITY`.
+@inline
+pub fn Mat3.from_axis_angle(axis: Vec3, angle: f32) -> Mat3 {
+    Quat.from_axis_angle(axis, angle).to_mat3()
+}
+
+/// Rotation around the X axis by `angle` radians. Returns `Mat3.IDENTITY` if `angle` is non-finite.
+@inline
+pub fn Mat3.from_rotation_x(angle: f32) -> Mat3 {
+    if !std.f32.is_finite(angle) { return Mat3.IDENTITY }
+    let (s, c) = std.f32.sin_cos(angle)
+    Mat3.from_cols(Vec3.X, Vec3.new(0.0, c, s), Vec3.new(0.0, -s, c))
+}
+
+/// Rotation around the Y axis by `angle` radians. Returns `Mat3.IDENTITY` if `angle` is non-finite.
+@inline
+pub fn Mat3.from_rotation_y(angle: f32) -> Mat3 {
+    if !std.f32.is_finite(angle) { return Mat3.IDENTITY }
+    let (s, c) = std.f32.sin_cos(angle)
+    Mat3.from_cols(Vec3.new(c, 0.0, -s), Vec3.Y, Vec3.new(s, 0.0, c))
+}
+
+/// Rotation around the Z axis by `angle` radians. Returns `Mat3.IDENTITY` if `angle` is non-finite.
+@inline
+pub fn Mat3.from_rotation_z(angle: f32) -> Mat3 {
+    if !std.f32.is_finite(angle) { return Mat3.IDENTITY }
+    let (s, c) = std.f32.sin_cos(angle)
+    Mat3.from_cols(Vec3.new(c, s, 0.0), Vec3.new(-s, c, 0.0), Vec3.Z)
+}
+
+@inline
+pub fn Mat3.is_finite(m: Mat3) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite()
+}
+
+@inline
+pub fn Mat3.mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    m.x_axis.scale(v.x).add(m.y_axis.scale(v.y)).add(m.z_axis.scale(v.z))
+}
+
+/// Matrix product `a * b` (applies `b` first, then `a`).
+@inline
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3.from_cols(a.mul_vec3(b.x_axis), a.mul_vec3(b.y_axis), a.mul_vec3(b.z_axis))
+}
+
+@inline
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3.from_cols(
+        Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x),
+        Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y),
+        Vec3.new(m.x_axis.z, m.y_axis.z, m.z_axis.z),
+    )
+}
+
+/// Determinant computed in `f64` so intermediate products of finite `f32` entries do not overflow
+/// (turning `inf - inf` into `NaN`) or underflow before rounding back to `f32`.
+@inline
+pub fn Mat3.determinant(m: Mat3) -> f32 {
+    let xx = m.x_axis.x.to_f64()
+    let xy = m.x_axis.y.to_f64()
+    let xz = m.x_axis.z.to_f64()
+    let yx = m.y_axis.x.to_f64()
+    let yy = m.y_axis.y.to_f64()
+    let yz = m.y_axis.z.to_f64()
+    let zx = m.z_axis.x.to_f64()
+    let zy = m.z_axis.y.to_f64()
+    let zz = m.z_axis.z.to_f64()
+    let cx = xy * yz - xz * yy
+    let cy = xz * yx - xx * yz
+    let cz = xx * yy - xy * yx
+    (zx * cx + zy * cy + zz * cz).to_f32()
+}
+
+/// Exact multiplication by `2^k` in `f64` for `Mat3` equilibration exponents (`k` in `[-127, 425]`).
+@inline
+priv fn scale_pow2_f64(x: f64, k: i32) -> f64 {
+    if k == 0 || x == 0.0 { return x }
+    x * std.f64.from_bits((k + 1023).to_u64() << 52)
+}
+
+/// Adds `b` into the non-overlapping ascending expansion `e[0..elen]` (Shewchuk `Grow-Expansion`).
+priv fn grow_exp_f64(mut e: [f64], elen: u64, b: f64) -> u64 {
+    if b == 0.0 { return elen }
+    let q: f64 = b
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < elen {
+        let ei = e[i]
+        let s = q + ei
+        let v = s - q
+        let h = (q - (s - v)) + (ei - v)
+        q = s
+        if h != 0.0 {
+            e[out] = h
+            out += 1
+        }
+        i += 1
+    }
+    if q != 0.0 {
+        e[out] = q
+        out += 1
+    }
+    out
+}
+
+/// Accumulates exact `a * b * c` into `e[0..elen]` for equilibrated `f32`-precision `f64` inputs.
+/// `ab` fits in `48 <= 53` bits with no rounding, splitting `ab` at bit 27 yields exact 50- and
+/// 51-bit products against the 24-bit `c`, and every nonzero term stays normal (`>= 2^-828`).
+priv fn add_triple_prod_f64(mut e: [f64; 12], elen: u64, a: f64, b: f64, c: f64) -> u64 {
+    let ab = a * b
+    let p = ab * c
+    if p == 0.0 { return elen }
+    let ah = std.f64.from_bits(ab.to_bits() & 0xffff_ffff_f800_0000)
+    let al = ab - ah
+    let err = (ah * c - p) + al * c
+    let n = grow_exp_f64(mut e, elen, err)
+    grow_exp_f64(mut e, n, p)
+}
+
+/// Exact-sign, ~1-ulp `f64` determinant for an equilibrated 3x3 matrix of `f32`-precision entries.
+/// Returns `0.0` if and only if the matrix is mathematically singular.
+@cold
+priv fn det3_exact_f64(
+    xx: f64, xy: f64, xz: f64,
+    yx: f64, yy: f64, yz: f64,
+    zx: f64, zy: f64, zz: f64,
+) -> f64 {
+    let e: [f64; 12] = [0.0; 12]
+    let n: u64 = 0
+    n = add_triple_prod_f64(mut e, n, xx, yy, zz)
+    n = add_triple_prod_f64(mut e, n, -xx, yz, zy)
+    n = add_triple_prod_f64(mut e, n, xy, yz, zx)
+    n = add_triple_prod_f64(mut e, n, -xy, yx, zz)
+    n = add_triple_prod_f64(mut e, n, xz, yx, zy)
+    n = add_triple_prod_f64(mut e, n, -xz, yy, zx)
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum += e[i]
+        i += 1
+    }
+    sum
+}
+
+/// Higher-precision `Mat3.try_inverse` fallback invoked only when the `f32` determinant lies
+/// within its rounding-error bound. Scales the original `f32` entries in `f64` so extreme
+/// spreads retain all 24 significand bits before exact determinant evaluation.
+@cold
+priv fn mat3_try_inverse_f64(
+    m: Mat3,
+    er0: i32, er1: i32, er2: i32,
+    ec0: i32, ec1: i32, ec2: i32,
+) -> Option<Mat3> {
+    let dxx = scale_pow2_f64(m.x_axis.x.to_f64(), er0 + ec0)
+    let dxy = scale_pow2_f64(m.x_axis.y.to_f64(), er1 + ec0)
+    let dxz = scale_pow2_f64(m.x_axis.z.to_f64(), er2 + ec0)
+    let dyx = scale_pow2_f64(m.y_axis.x.to_f64(), er0 + ec1)
+    let dyy = scale_pow2_f64(m.y_axis.y.to_f64(), er1 + ec1)
+    let dyz = scale_pow2_f64(m.y_axis.z.to_f64(), er2 + ec1)
+    let dzx = scale_pow2_f64(m.z_axis.x.to_f64(), er0 + ec2)
+    let dzy = scale_pow2_f64(m.z_axis.y.to_f64(), er1 + ec2)
+    let dzz = scale_pow2_f64(m.z_axis.z.to_f64(), er2 + ec2)
+
+    let det = det3_exact_f64(dxx, dxy, dxz, dyx, dyy, dyz, dzx, dzy, dzz)
+    if !(det.abs() > 0.0) || !std.f64.is_finite(det) { return .None }
+
+    let c0x = dyy * dzz - dyz * dzy
+    let c0y = dyz * dzx - dyx * dzz
+    let c0z = dyx * dzy - dyy * dzx
+    let c1x = dzy * dxz - dzz * dxy
+    let c1y = dzz * dxx - dzx * dxz
+    let c1z = dzx * dxy - dzy * dxx
+    let c2x = dxy * dyz - dxz * dyy
+    let c2y = dxz * dyx - dxx * dyz
+    let c2z = dxx * dyy - dxy * dyx
+
+    let out = Mat3.from_cols(
+        Vec3.new(
+            scale_pow2_f64(c0x / det, ec0 + er0).to_f32(),
+            scale_pow2_f64(c1x / det, ec1 + er0).to_f32(),
+            scale_pow2_f64(c2x / det, ec2 + er0).to_f32(),
+        ),
+        Vec3.new(
+            scale_pow2_f64(c0y / det, ec0 + er1).to_f32(),
+            scale_pow2_f64(c1y / det, ec1 + er1).to_f32(),
+            scale_pow2_f64(c2y / det, ec2 + er1).to_f32(),
+        ),
+        Vec3.new(
+            scale_pow2_f64(c0z / det, ec0 + er2).to_f32(),
+            scale_pow2_f64(c1z / det, ec1 + er2).to_f32(),
+            scale_pow2_f64(c2z / det, ec2 + er2).to_f32(),
+        ),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+@inline(always)
+priv fn mat3_inv_solve(sx: Vec3, sy: Vec3, sz: Vec3) -> Option<Mat3> {
+    let p0 = sy.y * sz.z
+    let p1 = sy.z * sz.y
+    let p2 = sy.z * sz.x
+    let p3 = sy.x * sz.z
+    let p4 = sy.x * sz.y
+    let p5 = sy.y * sz.x
+    let c0 = Vec3.new(p0 - p1, p2 - p3, p4 - p5)
+    let det = sx.dot(c0)
+    let scale = sx.x.abs() * (p0.abs() + p1.abs()) +
+        sx.y.abs() * (p2.abs() + p3.abs()) +
+        sx.z.abs() * (p4.abs() + p5.abs())
+    let det_abs = det.abs()
+    if !std.f32.is_finite(det) || !(det_abs > scale * DET3_ERR_F32 && det_abs > DET3_MIN_NORMAL_F32) {
+        return .None
+    }
+    let c1 = sz.cross(sx)
+    let c2 = sx.cross(sy)
+    let inv = 1.0 / det
+    .Some(Mat3.from_cols(
+        Vec3.new(c0.x * inv, c1.x * inv, c2.x * inv),
+        Vec3.new(c0.y * inv, c1.y * inv, c2.y * inv),
+        Vec3.new(c0.z * inv, c1.z * inv, c2.z * inv),
+    ))
+}
+
+@cold
+priv fn mat3_try_inverse_slow(m: Mat3, er0: i32, er1: i32, er2: i32, ec0: i32, ec1: i32, ec2: i32) -> Option<Mat3> {
+    let sx = scale_vec3_exps(m.x_axis, er0 + ec0, er1 + ec0, er2 + ec0)
+    let sy = scale_vec3_exps(m.y_axis, er0 + ec1, er1 + ec1, er2 + ec1)
+    let sz = scale_vec3_exps(m.z_axis, er0 + ec2, er1 + ec2, er2 + ec2)
+    let raw = match mat3_inv_solve(sx, sy, sz) {
+        .Some(r) => r
+        .None => return mat3_try_inverse_f64(m, er0, er1, er2, ec0, ec1, ec2)
+    }
+    let out = Mat3.from_cols(
+        scale_vec3_exps(raw.x_axis, ec0 + er0, ec1 + er0, ec2 + er0),
+        scale_vec3_exps(raw.y_axis, ec0 + er1, ec1 + er1, ec2 + er1),
+        scale_vec3_exps(raw.z_axis, ec0 + er2, ec1 + er2, ec2 + er2),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+priv fn mat3_try_inverse_scaled(m: Mat3) -> Option<Mat3> {
+    let m00 = m_mag(m.x_axis.x); let m10 = m_mag(m.x_axis.y); let m20 = m_mag(m.x_axis.z)
+    let m01 = m_mag(m.y_axis.x); let m11 = m_mag(m.y_axis.y); let m21 = m_mag(m.y_axis.z)
+    let m02 = m_mag(m.z_axis.x); let m12 = m_mag(m.z_axis.y); let m22 = m_mag(m.z_axis.z)
+    let e: [i32; 9] = [
+        val_exp_norm(m00), val_exp_norm(m10), val_exp_norm(m20),
+        val_exp_norm(m01), val_exp_norm(m11), val_exp_norm(m21),
+        val_exp_norm(m02), val_exp_norm(m12), val_exp_norm(m22),
+    ]
+    let sub = m_is_sub(m00) | m_is_sub(m10) | m_is_sub(m20) | m_is_sub(m01) | m_is_sub(m11) |
+        m_is_sub(m21) | m_is_sub(m02) | m_is_sub(m12) | m_is_sub(m22)
+    if sub != 0u32 {
+        let mg: [u32; 9] = [m00, m10, m20, m01, m11, m21, m02, m12, m22]
+        fix_sub_exps(mg, mut e)
+    }
+    let e00 = e[0]; let e10 = e[1]; let e20 = e[2]
+    let e01 = e[3]; let e11 = e[4]; let e21 = e[5]
+    let e02 = e[6]; let e12 = e[7]; let e22 = e[8]
+    let cm0 = std.num.max(std.num.max(e00, e10), e20)
+    let cm1 = std.num.max(std.num.max(e01, e11), e21)
+    let cm2 = std.num.max(std.num.max(e02, e12), e22)
+    let rm0 = std.num.max(std.num.max(e00, e01), e02)
+    let rm1 = std.num.max(std.num.max(e10, e11), e12)
+    let rm2 = std.num.max(std.num.max(e20, e21), e22)
+    let col_spread = std.num.max(std.num.max(cm0, cm1), cm2) - std.num.min(std.num.min(cm0, cm1), cm2)
+    let row_spread = std.num.max(std.num.max(rm0, rm1), rm2) - std.num.min(std.num.min(rm0, rm1), rm2)
+    let ec0 = 0; let ec1 = 0; let ec2 = 0
+    let er0 = 0; let er1 = 0; let er2 = 0
+    if col_spread >= row_spread {
+        ec0 = equil_exp_i32(cm0); ec1 = equil_exp_i32(cm1); ec2 = equil_exp_i32(cm2)
+        er0 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e00, ec0), add_exp_i32(e01, ec1)), add_exp_i32(e02, ec2)))
+        er1 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e10, ec0), add_exp_i32(e11, ec1)), add_exp_i32(e12, ec2)))
+        er2 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e20, ec0), add_exp_i32(e21, ec1)), add_exp_i32(e22, ec2)))
+    } else {
+        er0 = equil_exp_i32(rm0); er1 = equil_exp_i32(rm1); er2 = equil_exp_i32(rm2)
+        ec0 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e00, er0), add_exp_i32(e10, er1)), add_exp_i32(e20, er2)))
+        ec1 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e01, er0), add_exp_i32(e11, er1)), add_exp_i32(e21, er2)))
+        ec2 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e02, er0), add_exp_i32(e12, er1)), add_exp_i32(e22, er2)))
+    }
+    if has_small_scaled(e00, er0 + ec0, -56) || has_small_scaled(e10, er1 + ec0, -56) || has_small_scaled(e20, er2 + ec0, -56)
+        || has_small_scaled(e01, er0 + ec1, -56) || has_small_scaled(e11, er1 + ec1, -56) || has_small_scaled(e21, er2 + ec1, -56)
+        || has_small_scaled(e02, er0 + ec2, -56) || has_small_scaled(e12, er1 + ec2, -56) || has_small_scaled(e22, er2 + ec2, -56) {
+        return mat3_try_inverse_f64(m, er0, er1, er2, ec0, ec1, ec2)
+    }
+    let min_e = std.num.min(std.num.min(er0, er1), er2) + std.num.min(std.num.min(ec0, ec1), ec2)
+    let max_e = std.num.max(std.num.max(er0, er1), er2) + std.num.max(std.num.max(ec0, ec1), ec2)
+    if min_e < -126 || max_e > 127 { return mat3_try_inverse_slow(m, er0, er1, er2, ec0, ec1, ec2) }
+    let sx = scale_vec3_fast(m.x_axis, er0 + ec0, er1 + ec0, er2 + ec0)
+    let sy = scale_vec3_fast(m.y_axis, er0 + ec1, er1 + ec1, er2 + ec1)
+    let sz = scale_vec3_fast(m.z_axis, er0 + ec2, er1 + ec2, er2 + ec2)
+    let raw = match mat3_inv_solve(sx, sy, sz) {
+        .Some(r) => r
+        .None => return mat3_try_inverse_f64(m, er0, er1, er2, ec0, ec1, ec2)
+    }
+    let out = Mat3.from_cols(
+        scale_vec3_fast(raw.x_axis, ec0 + er0, ec1 + er0, ec2 + er0),
+        scale_vec3_fast(raw.y_axis, ec0 + er1, ec1 + er1, ec2 + er1),
+        scale_vec3_fast(raw.z_axis, ec0 + er2, ec1 + er2, ec2 + er2),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+/// Returns the inverse of `m`, or `.None` if `m` is singular, non-finite, or its inverse overflows.
+pub fn Mat3.try_inverse(m: Mat3) -> Option<Mat3> {
+    let m00 = m_mag(m.x_axis.x); let m10 = m_mag(m.x_axis.y); let m20 = m_mag(m.x_axis.z)
+    let m01 = m_mag(m.y_axis.x); let m11 = m_mag(m.y_axis.y); let m21 = m_mag(m.y_axis.z)
+    let m02 = m_mag(m.z_axis.x); let m12 = m_mag(m.z_axis.y); let m22 = m_mag(m.z_axis.z)
+    let cu0 = u32_max(u32_max(m00, m10), m20); let cu1 = u32_max(u32_max(m01, m11), m21); let cu2 = u32_max(u32_max(m02, m12), m22)
+    let ru0 = u32_max(u32_max(m00, m01), m02); let ru1 = u32_max(u32_max(m10, m11), m12); let ru2 = u32_max(u32_max(m20, m21), m22)
+    let hi = u32_max(u32_max(cu0, cu1), cu2)
+    let lo = m_umin(m_umin(m_umin(cu0, cu1), cu2), m_umin(m_umin(ru0, ru1), ru2))
+    if lo >= M_UNIT_LO && hi < M_UNIT_HI {
+        let floor3 = 0x2380_0000u32
+        if m_is_small(m00, floor3) || m_is_small(m10, floor3) || m_is_small(m20, floor3)
+            || m_is_small(m01, floor3) || m_is_small(m11, floor3) || m_is_small(m21, floor3)
+            || m_is_small(m02, floor3) || m_is_small(m12, floor3) || m_is_small(m22, floor3) {
+            return mat3_try_inverse_f64(m, 0, 0, 0, 0, 0, 0)
+        }
+        let out = match mat3_inv_solve(m.x_axis, m.y_axis, m.z_axis) {
+            .Some(r) => r
+            .None => return mat3_try_inverse_f64(m, 0, 0, 0, 0, 0, 0)
+        }
+        if !out.is_finite() { return .None }
+        return .Some(out)
+    }
+    if hi >= F32_EXP_MASK || lo == 0u32 { return .None }
+    mat3_try_inverse_scaled(m)
+}
+
+/// A 32-bit column-major 4x4 matrix (64 bytes, `@repr(C)`). Defaults to identity.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Mat4 {
+    pub x_axis: Vec4 = Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    pub y_axis: Vec4 = Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    pub z_axis: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+    pub w_axis: Vec4 = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub const Mat4.ZERO: Mat4 = Mat4 {
+    x_axis: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    y_axis: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    z_axis: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    w_axis: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+}
+
+pub const Mat4.IDENTITY: Mat4 = Mat4 {
+    x_axis: Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    y_axis: Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    z_axis: Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+    w_axis: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+@inline
+pub fn Mat4.from_cols(x_axis: Vec4, y_axis: Vec4, z_axis: Vec4, w_axis: Vec4) -> Mat4 {
+    Mat4 { x_axis, y_axis, z_axis, w_axis }
+}
+
+@inline
+pub fn Mat4.from_mat3(m: Mat3) -> Mat4 {
+    Mat4 {
+        x_axis: m.x_axis.extend(0.0)
+        y_axis: m.y_axis.extend(0.0)
+        z_axis: m.z_axis.extend(0.0)
+        w_axis: Vec4.W
+    }
+}
+
+@inline
+pub fn Mat4.from_mat3_translation(m: Mat3, translation: Vec3) -> Mat4 {
+    Mat4 {
+        x_axis: m.x_axis.extend(0.0)
+        y_axis: m.y_axis.extend(0.0)
+        z_axis: m.z_axis.extend(0.0)
+        w_axis: translation.extend(1.0)
+    }
+}
+
+@inline
+pub fn Mat4.from_translation(translation: Vec3) -> Mat4 {
+    Mat4 {
+        x_axis: Vec4.X
+        y_axis: Vec4.Y
+        z_axis: Vec4.Z
+        w_axis: translation.extend(1.0)
+    }
+}
+
+@inline
+pub fn Mat4.from_scale(scale: Vec3) -> Mat4 {
+    Mat4 {
+        x_axis: Vec4.new(scale.x, 0.0, 0.0, 0.0)
+        y_axis: Vec4.new(0.0, scale.y, 0.0, 0.0)
+        z_axis: Vec4.new(0.0, 0.0, scale.z, 0.0)
+        w_axis: Vec4.W
+    }
+}
+
+@inline
+pub fn Mat4.from_quat(rotation: Quat) -> Mat4 { Mat4.from_mat3(rotation.to_mat3()) }
+
+@inline
+pub fn Mat4.from_axis_angle(axis: Vec3, angle: f32) -> Mat4 {
+    Mat4.from_mat3(Mat3.from_axis_angle(axis, angle))
+}
+
+@inline
+pub fn Mat4.from_rotation_x(angle: f32) -> Mat4 { Mat4.from_mat3(Mat3.from_rotation_x(angle)) }
+
+@inline
+pub fn Mat4.from_rotation_y(angle: f32) -> Mat4 { Mat4.from_mat3(Mat3.from_rotation_y(angle)) }
+
+@inline
+pub fn Mat4.from_rotation_z(angle: f32) -> Mat4 { Mat4.from_mat3(Mat3.from_rotation_z(angle)) }
+
+@inline
+pub fn Mat4.from_rotation_translation(rotation: Quat, translation: Vec3) -> Mat4 {
+    Mat4.from_mat3_translation(rotation.to_mat3(), translation)
+}
+
+/// Builds an affine TRS matrix applying `scale` first, then `rotation`, then `translation`.
+@inline
+pub fn Mat4.from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3) -> Mat4 {
+    let r = rotation.to_mat3()
+    Mat4 {
+        x_axis: r.x_axis.scale(scale.x).extend(0.0)
+        y_axis: r.y_axis.scale(scale.y).extend(0.0)
+        z_axis: r.z_axis.scale(scale.z).extend(0.0)
+        w_axis: translation.extend(1.0)
+    }
+}
+
+@inline
+pub fn Mat4.is_finite(m: Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+@inline
+pub fn Mat4.mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    m.x_axis.scale(v.x)
+        .add(m.y_axis.scale(v.y))
+        .add(m.z_axis.scale(v.z))
+        .add(m.w_axis.scale(v.w))
+}
+
+/// Transforms a 3D point assuming an affine matrix (no perspective divide; use `mul_vec4` for projective matrices).
+@inline
+pub fn Mat4.transform_point3(m: Mat4, p: Vec3) -> Vec3 {
+    Vec3.new(
+        m.x_axis.x * p.x + m.y_axis.x * p.y + m.z_axis.x * p.z + m.w_axis.x,
+        m.x_axis.y * p.x + m.y_axis.y * p.y + m.z_axis.y * p.z + m.w_axis.y,
+        m.x_axis.z * p.x + m.y_axis.z * p.y + m.z_axis.z * p.z + m.w_axis.z,
+    )
+}
+
+/// Transforms a 3D direction vector using the upper-left 3x3 linear part (ignores translation).
+@inline
+pub fn Mat4.transform_vector3(m: Mat4, v: Vec3) -> Vec3 {
+    Vec3.new(
+        m.x_axis.x * v.x + m.y_axis.x * v.y + m.z_axis.x * v.z,
+        m.x_axis.y * v.x + m.y_axis.y * v.y + m.z_axis.y * v.z,
+        m.x_axis.z * v.x + m.y_axis.z * v.y + m.z_axis.z * v.z,
+    )
+}
+
+/// Matrix product `a * b` (applies `b` first, then `a`).
+@inline
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4.from_cols(
+        a.mul_vec4(b.x_axis),
+        a.mul_vec4(b.y_axis),
+        a.mul_vec4(b.z_axis),
+        a.mul_vec4(b.w_axis),
+    )
+}
+
+@inline
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4.from_cols(
+        Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x),
+        Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y),
+        Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z),
+        Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w),
+    )
+}
+
+/// Determinant computed in `f64` so intermediate products of finite `f32` entries do not overflow
+/// (turning `inf - inf` into `NaN`) or underflow before rounding back to `f32`.
+@inline
+pub fn Mat4.determinant(m: Mat4) -> f32 {
+    let ax = m.x_axis.x.to_f64()
+    let ay = m.x_axis.y.to_f64()
+    let az = m.x_axis.z.to_f64()
+    let aw = m.x_axis.w.to_f64()
+    let bx = m.y_axis.x.to_f64()
+    let by = m.y_axis.y.to_f64()
+    let bz = m.y_axis.z.to_f64()
+    let bw = m.y_axis.w.to_f64()
+    let cx = m.z_axis.x.to_f64()
+    let cy = m.z_axis.y.to_f64()
+    let cz = m.z_axis.z.to_f64()
+    let cw = m.z_axis.w.to_f64()
+    let dx = m.w_axis.x.to_f64()
+    let dy = m.w_axis.y.to_f64()
+    let dz = m.w_axis.z.to_f64()
+    let dw = m.w_axis.w.to_f64()
+    let sx = ay * bz - az * by
+    let sy = az * bx - ax * bz
+    let sz = ax * by - ay * bx
+    let tx = cy * dz - cz * dy
+    let ty = cz * dx - cx * dz
+    let tz = cx * dy - cy * dx
+    let ux = ax * bw - bx * aw
+    let uy = ay * bw - by * aw
+    let uz = az * bw - bz * aw
+    let vx = cx * dw - dx * cw
+    let vy = cy * dw - dy * cw
+    let vz = cz * dw - dz * cw
+    ((sx * vx + sy * vy + sz * vz) + (tx * ux + ty * uy + tz * uz)).to_f32()
+}
+
+/// Forward rounding-error factor (`~2^-13.3`) for the equilibrated `f32` 4x4 determinant.
+priv const DET4_ERR_F32: f32 = 1.0e-4
+/// Floor routing subnormal equilibration rounding to the exact `f64` fallback.
+priv const DET4_MIN_NORMAL_F32: f32 = 1.0e-30
+/// Upward exponent shift applied inside `mat4_try_inverse_f64` so every nonzero equilibrated
+/// `f32` entry lies in `[2^-148, 2^131)`: 4-way products stay in `[2^-592, 2^524)` and Dekker's
+/// `TwoProduct` error stays normal (`>= 2^-645`) with zero overflow during Veltkamp splitting.
+priv const DET4_SHIFT: i32 = 128
+
+/// Accumulates exact `a * b * c * d` into Shewchuk expansion `e[0..elen]` for shifted equilibrated
+/// `f32`-precision `f64` inputs (each in `[2^-148, 2^131)`). Both `ab` and `cd` are exact 48-bit
+/// `f64` products, and Veltkamp/Dekker `TwoProduct` splits `ab * cd` into exact `p + err`.
+priv fn add_quad_prod_f64(mut e: [f64], elen: u64, a: f64, b: f64, c: f64, d: f64) -> u64 {
+    let ab = a * b
+    let cd = c * d
+    let p = ab * cd
+    if p == 0.0 { return elen }
+    let ca = 134217729.0 * ab
+    let ah = ca - (ca - ab)
+    let al = ab - ah
+    let cb = 134217729.0 * cd
+    let bh = cb - (cb - cd)
+    let bl = cd - bh
+    let err = al * bl - (((p - ah * bh) - al * bh) - ah * bl)
+    let n = grow_exp_f64(mut e, elen, err)
+    grow_exp_f64(mut e, n, p)
+}
+
+/// Accumulates exact `(a0 * b0 - a1 * b1) * (c0 * d0 - c1 * d1)` into `e[0..elen]`.
+priv fn add_det2_prod_f64(
+    mut e: [f64], elen: u64,
+    a0: f64, b0: f64, a1: f64, b1: f64,
+    c0: f64, d0: f64, c1: f64, d1: f64,
+) -> u64 {
+    let n = add_quad_prod_f64(mut e, elen, a0, b0, c0, d0)
+    n = add_quad_prod_f64(mut e, n, -a0, b0, c1, d1)
+    n = add_quad_prod_f64(mut e, n, -a1, b1, c0, d0)
+    add_quad_prod_f64(mut e, n, a1, b1, c1, d1)
+}
+
+/// Exact-sign, ~1-ulp `f64` determinant for a `DET4_SHIFT`-scaled equilibrated 4x4 matrix of
+/// `f32`-precision entries (column-major). Returns `0.0` if and only if mathematically singular.
+@cold
+priv fn det4_exact_f64(
+    ax: f64, ay: f64, az: f64, x: f64,
+    bx: f64, by: f64, bz: f64, y: f64,
+    cx: f64, cy: f64, cz: f64, z: f64,
+    dx: f64, dy: f64, dz: f64, w: f64,
+) -> f64 {
+    let e: [f64; 48] = [0.0; 48]
+    let n: u64 = 0
+    n = add_det2_prod_f64(mut e, n, ay, bz, az, by, cx, w, dx, z)
+    n = add_det2_prod_f64(mut e, n, az, bx, ax, bz, cy, w, dy, z)
+    n = add_det2_prod_f64(mut e, n, ax, by, ay, bx, cz, w, dz, z)
+    n = add_det2_prod_f64(mut e, n, cy, dz, cz, dy, ax, y, bx, x)
+    n = add_det2_prod_f64(mut e, n, cz, dx, cx, dz, ay, y, by, x)
+    n = add_det2_prod_f64(mut e, n, cx, dy, cy, dx, az, y, bz, x)
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum += e[i]
+        i += 1
+    }
+    sum
+}
+
+/// Exact-determinant `Mat4.try_inverse` fallback invoked only when the `f32` determinant lies
+/// within its rounding-error bound. Mirrors `mat3_try_inverse_f64`, rejecting only `det == 0.0`
+/// (mathematically singular) or non-finite/overflowing `f32` results.
+@cold
+priv fn mat4_try_inverse_f64(
+    m: Mat4,
+    er0: i32, er1: i32, er2: i32, er3: i32,
+    ec0: i32, ec1: i32, ec2: i32, ec3: i32,
+) -> Option<Mat4> {
+    let ax = scale_pow2_f64(m.x_axis.x.to_f64(), er0 + ec0 + DET4_SHIFT)
+    let ay = scale_pow2_f64(m.x_axis.y.to_f64(), er1 + ec0 + DET4_SHIFT)
+    let az = scale_pow2_f64(m.x_axis.z.to_f64(), er2 + ec0 + DET4_SHIFT)
+    let x = scale_pow2_f64(m.x_axis.w.to_f64(), er3 + ec0 + DET4_SHIFT)
+    let bx = scale_pow2_f64(m.y_axis.x.to_f64(), er0 + ec1 + DET4_SHIFT)
+    let by = scale_pow2_f64(m.y_axis.y.to_f64(), er1 + ec1 + DET4_SHIFT)
+    let bz = scale_pow2_f64(m.y_axis.z.to_f64(), er2 + ec1 + DET4_SHIFT)
+    let y = scale_pow2_f64(m.y_axis.w.to_f64(), er3 + ec1 + DET4_SHIFT)
+    let cx = scale_pow2_f64(m.z_axis.x.to_f64(), er0 + ec2 + DET4_SHIFT)
+    let cy = scale_pow2_f64(m.z_axis.y.to_f64(), er1 + ec2 + DET4_SHIFT)
+    let cz = scale_pow2_f64(m.z_axis.z.to_f64(), er2 + ec2 + DET4_SHIFT)
+    let z = scale_pow2_f64(m.z_axis.w.to_f64(), er3 + ec2 + DET4_SHIFT)
+    let dx = scale_pow2_f64(m.w_axis.x.to_f64(), er0 + ec3 + DET4_SHIFT)
+    let dy = scale_pow2_f64(m.w_axis.y.to_f64(), er1 + ec3 + DET4_SHIFT)
+    let dz = scale_pow2_f64(m.w_axis.z.to_f64(), er2 + ec3 + DET4_SHIFT)
+    let w = scale_pow2_f64(m.w_axis.w.to_f64(), er3 + ec3 + DET4_SHIFT)
+
+    let det = det4_exact_f64(ax, ay, az, x, bx, by, bz, y, cx, cy, cz, z, dx, dy, dz, w)
+    if !(det.abs() > 0.0) || !std.f64.is_finite(det) { return .None }
+
+    // Cofactors are scaled by 2^(3 * DET4_SHIFT) and `det` by 2^(4 * DET4_SHIFT), so each
+    // quotient carries a factor of 2^(-DET4_SHIFT) that we undo with `+ DET4_SHIFT` below.
+    let r0x = det3_exact_f64(by, bz, y, cy, cz, z, dy, dz, w) / det
+    let r0y = -det3_exact_f64(bx, bz, y, cx, cz, z, dx, dz, w) / det
+    let r0z = det3_exact_f64(bx, by, y, cx, cy, z, dx, dy, w) / det
+    let r0w = -det3_exact_f64(bx, by, bz, cx, cy, cz, dx, dy, dz) / det
+    let r1x = -det3_exact_f64(ay, az, x, cy, cz, z, dy, dz, w) / det
+    let r1y = det3_exact_f64(ax, az, x, cx, cz, z, dx, dz, w) / det
+    let r1z = -det3_exact_f64(ax, ay, x, cx, cy, z, dx, dy, w) / det
+    let r1w = det3_exact_f64(ax, ay, az, cx, cy, cz, dx, dy, dz) / det
+    let r2x = det3_exact_f64(ay, az, x, by, bz, y, dy, dz, w) / det
+    let r2y = -det3_exact_f64(ax, az, x, bx, bz, y, dx, dz, w) / det
+    let r2z = det3_exact_f64(ax, ay, x, bx, by, y, dx, dy, w) / det
+    let r2w = -det3_exact_f64(ax, ay, az, bx, by, bz, dx, dy, dz) / det
+    let r3x = -det3_exact_f64(ay, az, x, by, bz, y, cy, cz, z) / det
+    let r3y = det3_exact_f64(ax, az, x, bx, bz, y, cx, cz, z) / det
+    let r3z = -det3_exact_f64(ax, ay, x, bx, by, y, cx, cy, z) / det
+    let r3w = det3_exact_f64(ax, ay, az, bx, by, bz, cx, cy, cz) / det
+
+    let out = Mat4.from_cols(
+        Vec4.new(
+            scale_pow2_f64(r0x, ec0 + er0 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r1x, ec1 + er0 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r2x, ec2 + er0 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r3x, ec3 + er0 + DET4_SHIFT).to_f32(),
+        ),
+        Vec4.new(
+            scale_pow2_f64(r0y, ec0 + er1 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r1y, ec1 + er1 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r2y, ec2 + er1 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r3y, ec3 + er1 + DET4_SHIFT).to_f32(),
+        ),
+        Vec4.new(
+            scale_pow2_f64(r0z, ec0 + er2 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r1z, ec1 + er2 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r2z, ec2 + er2 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r3z, ec3 + er2 + DET4_SHIFT).to_f32(),
+        ),
+        Vec4.new(
+            scale_pow2_f64(r0w, ec0 + er3 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r1w, ec1 + er3 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r2w, ec2 + er3 + DET4_SHIFT).to_f32(),
+            scale_pow2_f64(r3w, ec3 + er3 + DET4_SHIFT).to_f32(),
+        ),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+@inline(always)
+priv fn mat4_inv_solve(sx: Vec4, sy: Vec4, sz: Vec4, sw: Vec4) -> Option<Mat4> {
+    let a = sx.truncate(); let b = sy.truncate(); let c = sz.truncate(); let d = sw.truncate()
+    let x = sx.w; let y = sy.w; let z = sz.w; let w = sw.w
+    let s0 = a.y * b.z; let s1 = a.z * b.y; let s2 = a.z * b.x; let s3 = a.x * b.z; let s4 = a.x * b.y; let s5 = a.y * b.x
+    let t0 = c.y * d.z; let t1 = c.z * d.y; let t2 = c.z * d.x; let t3 = c.x * d.z; let t4 = c.x * d.y; let t5 = c.y * d.x
+    let u0 = a.x * y; let u1 = b.x * x; let u2 = a.y * y; let u3 = b.y * x; let u4 = a.z * y; let u5 = b.z * x
+    let v0 = c.x * w; let v1 = d.x * z; let v2 = c.y * w; let v3 = d.y * z; let v4 = c.z * w; let v5 = d.z * z
+    let s = Vec3.new(s0 - s1, s2 - s3, s4 - s5)
+    let t = Vec3.new(t0 - t1, t2 - t3, t4 - t5)
+    let u = Vec3.new(u0 - u1, u2 - u3, u4 - u5)
+    let v = Vec3.new(v0 - v1, v2 - v3, v4 - v5)
+    let det = s.dot(v) + t.dot(u)
+    let as_v = Vec3.new(s0.abs() + s1.abs(), s2.abs() + s3.abs(), s4.abs() + s5.abs())
+    let at_v = Vec3.new(t0.abs() + t1.abs(), t2.abs() + t3.abs(), t4.abs() + t5.abs())
+    let au_v = Vec3.new(u0.abs() + u1.abs(), u2.abs() + u3.abs(), u4.abs() + u5.abs())
+    let av_v = Vec3.new(v0.abs() + v1.abs(), v2.abs() + v3.abs(), v4.abs() + v5.abs())
+    let scale = as_v.dot(av_v) + at_v.dot(au_v)
+    let det_abs = det.abs()
+    if !std.f32.is_finite(det) || !(det_abs > scale * DET4_ERR_F32 && det_abs > DET4_MIN_NORMAL_F32) {
+        return .None
+    }
+    let inv = 1.0 / det
+    let r0 = b.cross(v).add(t.scale(y)).scale(inv)
+    let r1 = v.cross(a).sub(t.scale(x)).scale(inv)
+    let r2 = d.cross(u).add(s.scale(w)).scale(inv)
+    let r3 = u.cross(c).sub(s.scale(z)).scale(inv)
+    .Some(Mat4.from_cols(
+        Vec4.new(r0.x, r1.x, r2.x, r3.x),
+        Vec4.new(r0.y, r1.y, r2.y, r3.y),
+        Vec4.new(r0.z, r1.z, r2.z, r3.z),
+        Vec4.new(0.0 - b.dot(t) * inv, a.dot(t) * inv, 0.0 - d.dot(s) * inv, c.dot(s) * inv),
+    ))
+}
+
+@cold
+priv fn mat4_try_inverse_slow(m: Mat4, er0: i32, er1: i32, er2: i32, er3: i32, ec0: i32, ec1: i32, ec2: i32, ec3: i32) -> Option<Mat4> {
+    let sx = scale_vec4_exps(m.x_axis, er0 + ec0, er1 + ec0, er2 + ec0, er3 + ec0)
+    let sy = scale_vec4_exps(m.y_axis, er0 + ec1, er1 + ec1, er2 + ec1, er3 + ec1)
+    let sz = scale_vec4_exps(m.z_axis, er0 + ec2, er1 + ec2, er2 + ec2, er3 + ec2)
+    let sw = scale_vec4_exps(m.w_axis, er0 + ec3, er1 + ec3, er2 + ec3, er3 + ec3)
+    let raw = match mat4_inv_solve(sx, sy, sz, sw) {
+        .Some(r) => r
+        .None => return mat4_try_inverse_f64(m, er0, er1, er2, er3, ec0, ec1, ec2, ec3)
+    }
+    let out = Mat4.from_cols(
+        scale_vec4_exps(raw.x_axis, ec0 + er0, ec1 + er0, ec2 + er0, ec3 + er0),
+        scale_vec4_exps(raw.y_axis, ec0 + er1, ec1 + er1, ec2 + er1, ec3 + er1),
+        scale_vec4_exps(raw.z_axis, ec0 + er2, ec1 + er2, ec2 + er2, ec3 + er2),
+        scale_vec4_exps(raw.w_axis, ec0 + er3, ec1 + er3, ec2 + er3, ec3 + er3),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+priv fn mat4_try_inverse_scaled(m: Mat4) -> Option<Mat4> {
+    let m00 = m_mag(m.x_axis.x); let m10 = m_mag(m.x_axis.y); let m20 = m_mag(m.x_axis.z); let m30 = m_mag(m.x_axis.w)
+    let m01 = m_mag(m.y_axis.x); let m11 = m_mag(m.y_axis.y); let m21 = m_mag(m.y_axis.z); let m31 = m_mag(m.y_axis.w)
+    let m02 = m_mag(m.z_axis.x); let m12 = m_mag(m.z_axis.y); let m22 = m_mag(m.z_axis.z); let m32 = m_mag(m.z_axis.w)
+    let m03 = m_mag(m.w_axis.x); let m13 = m_mag(m.w_axis.y); let m23 = m_mag(m.w_axis.z); let m33 = m_mag(m.w_axis.w)
+    let e: [i32; 16] = [
+        val_exp_norm(m00), val_exp_norm(m10), val_exp_norm(m20), val_exp_norm(m30),
+        val_exp_norm(m01), val_exp_norm(m11), val_exp_norm(m21), val_exp_norm(m31),
+        val_exp_norm(m02), val_exp_norm(m12), val_exp_norm(m22), val_exp_norm(m32),
+        val_exp_norm(m03), val_exp_norm(m13), val_exp_norm(m23), val_exp_norm(m33),
+    ]
+    let sub = m_is_sub(m00) | m_is_sub(m10) | m_is_sub(m20) | m_is_sub(m30) |
+        m_is_sub(m01) | m_is_sub(m11) | m_is_sub(m21) | m_is_sub(m31) |
+        m_is_sub(m02) | m_is_sub(m12) | m_is_sub(m22) | m_is_sub(m32) |
+        m_is_sub(m03) | m_is_sub(m13) | m_is_sub(m23) | m_is_sub(m33)
+    if sub != 0u32 {
+        let mg: [u32; 16] = [m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, m03, m13, m23, m33]
+        fix_sub_exps(mg, mut e)
+    }
+    let e00 = e[0]; let e10 = e[1]; let e20 = e[2]; let e30 = e[3]
+    let e01 = e[4]; let e11 = e[5]; let e21 = e[6]; let e31 = e[7]
+    let e02 = e[8]; let e12 = e[9]; let e22 = e[10]; let e32 = e[11]
+    let e03 = e[12]; let e13 = e[13]; let e23 = e[14]; let e33 = e[15]
+    let cm0 = std.num.max(std.num.max(e00, e10), std.num.max(e20, e30))
+    let cm1 = std.num.max(std.num.max(e01, e11), std.num.max(e21, e31))
+    let cm2 = std.num.max(std.num.max(e02, e12), std.num.max(e22, e32))
+    let cm3 = std.num.max(std.num.max(e03, e13), std.num.max(e23, e33))
+    let rm0 = std.num.max(std.num.max(e00, e01), std.num.max(e02, e03))
+    let rm1 = std.num.max(std.num.max(e10, e11), std.num.max(e12, e13))
+    let rm2 = std.num.max(std.num.max(e20, e21), std.num.max(e22, e23))
+    let rm3 = std.num.max(std.num.max(e30, e31), std.num.max(e32, e33))
+    let col_spread = std.num.max(std.num.max(cm0, cm1), std.num.max(cm2, cm3)) - std.num.min(std.num.min(cm0, cm1), std.num.min(cm2, cm3))
+    let row_spread = std.num.max(std.num.max(rm0, rm1), std.num.max(rm2, rm3)) - std.num.min(std.num.min(rm0, rm1), std.num.min(rm2, rm3))
+    let ec0 = 0; let ec1 = 0; let ec2 = 0; let ec3 = 0
+    let er0 = 0; let er1 = 0; let er2 = 0; let er3 = 0
+    if col_spread >= row_spread {
+        ec0 = equil_exp_i32(cm0); ec1 = equil_exp_i32(cm1); ec2 = equil_exp_i32(cm2); ec3 = equil_exp_i32(cm3)
+        er0 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e00, ec0), add_exp_i32(e01, ec1)), std.num.max(add_exp_i32(e02, ec2), add_exp_i32(e03, ec3))))
+        er1 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e10, ec0), add_exp_i32(e11, ec1)), std.num.max(add_exp_i32(e12, ec2), add_exp_i32(e13, ec3))))
+        er2 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e20, ec0), add_exp_i32(e21, ec1)), std.num.max(add_exp_i32(e22, ec2), add_exp_i32(e23, ec3))))
+        er3 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e30, ec0), add_exp_i32(e31, ec1)), std.num.max(add_exp_i32(e32, ec2), add_exp_i32(e33, ec3))))
+    } else {
+        er0 = equil_exp_i32(rm0); er1 = equil_exp_i32(rm1); er2 = equil_exp_i32(rm2); er3 = equil_exp_i32(rm3)
+        ec0 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e00, er0), add_exp_i32(e10, er1)), std.num.max(add_exp_i32(e20, er2), add_exp_i32(e30, er3))))
+        ec1 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e01, er0), add_exp_i32(e11, er1)), std.num.max(add_exp_i32(e21, er2), add_exp_i32(e31, er3))))
+        ec2 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e02, er0), add_exp_i32(e12, er1)), std.num.max(add_exp_i32(e22, er2), add_exp_i32(e32, er3))))
+        ec3 = equil_exp_i32(std.num.max(std.num.max(add_exp_i32(e03, er0), add_exp_i32(e13, er1)), std.num.max(add_exp_i32(e23, er2), add_exp_i32(e33, er3))))
+    }
+    if has_small_scaled(e00, er0 + ec0, -36) || has_small_scaled(e10, er1 + ec0, -36) || has_small_scaled(e20, er2 + ec0, -36) || has_small_scaled(e30, er3 + ec0, -36)
+        || has_small_scaled(e01, er0 + ec1, -36) || has_small_scaled(e11, er1 + ec1, -36) || has_small_scaled(e21, er2 + ec1, -36) || has_small_scaled(e31, er3 + ec1, -36)
+        || has_small_scaled(e02, er0 + ec2, -36) || has_small_scaled(e12, er1 + ec2, -36) || has_small_scaled(e22, er2 + ec2, -36) || has_small_scaled(e32, er3 + ec2, -36)
+        || has_small_scaled(e03, er0 + ec3, -36) || has_small_scaled(e13, er1 + ec3, -36) || has_small_scaled(e23, er2 + ec3, -36) || has_small_scaled(e33, er3 + ec3, -36) {
+        return mat4_try_inverse_f64(m, er0, er1, er2, er3, ec0, ec1, ec2, ec3)
+    }
+    let min_e = std.num.min(std.num.min(er0, er1), std.num.min(er2, er3)) + std.num.min(std.num.min(ec0, ec1), std.num.min(ec2, ec3))
+    let max_e = std.num.max(std.num.max(er0, er1), std.num.max(er2, er3)) + std.num.max(std.num.max(ec0, ec1), std.num.max(ec2, ec3))
+    if min_e < -126 || max_e > 127 { return mat4_try_inverse_slow(m, er0, er1, er2, er3, ec0, ec1, ec2, ec3) }
+    let sx = scale_vec4_fast(m.x_axis, er0 + ec0, er1 + ec0, er2 + ec0, er3 + ec0)
+    let sy = scale_vec4_fast(m.y_axis, er0 + ec1, er1 + ec1, er2 + ec1, er3 + ec1)
+    let sz = scale_vec4_fast(m.z_axis, er0 + ec2, er1 + ec2, er2 + ec2, er3 + ec2)
+    let sw = scale_vec4_fast(m.w_axis, er0 + ec3, er1 + ec3, er2 + ec3, er3 + ec3)
+    let raw = match mat4_inv_solve(sx, sy, sz, sw) {
+        .Some(r) => r
+        .None => return mat4_try_inverse_f64(m, er0, er1, er2, er3, ec0, ec1, ec2, ec3)
+    }
+    let out = Mat4.from_cols(
+        scale_vec4_fast(raw.x_axis, ec0 + er0, ec1 + er0, ec2 + er0, ec3 + er0),
+        scale_vec4_fast(raw.y_axis, ec0 + er1, ec1 + er1, ec2 + er1, ec3 + er1),
+        scale_vec4_fast(raw.z_axis, ec0 + er2, ec1 + er2, ec2 + er2, ec3 + er2),
+        scale_vec4_fast(raw.w_axis, ec0 + er3, ec1 + er3, ec2 + er3, ec3 + er3),
+    )
+    if !out.is_finite() { return .None }
+    .Some(out)
+}
+
+/// Returns the inverse of `m`, or `.None` if `m` is singular, non-finite, or its inverse overflows.
+pub fn Mat4.try_inverse(m: Mat4) -> Option<Mat4> {
+    let c0 = m_v4_mags(m.x_axis); let c1 = m_v4_mags(m.y_axis)
+    let c2 = m_v4_mags(m.z_axis); let c3 = m_v4_mags(m.w_axis)
+    let rm = std.simd.u32x4.max(std.simd.u32x4.max(c0, c1), std.simd.u32x4.max(c2, c3))
+    let hi = std.simd.u32x4.reduce_max(rm)
+    let cm_min = m_umin(
+        m_umin(std.simd.u32x4.reduce_max(c0), std.simd.u32x4.reduce_max(c1)),
+        m_umin(std.simd.u32x4.reduce_max(c2), std.simd.u32x4.reduce_max(c3)),
+    )
+    let lo = m_umin(std.simd.u32x4.reduce_min(rm), cm_min)
+    if lo >= M_UNIT_LO && hi < M_UNIT_HI {
+        let z4 = std.simd.u32x4.splat(0u32)
+        let f4 = std.simd.u32x4.splat(0x2d80_0000u32)
+        let n0 = std.simd.u32x4.select(c0 == z4, f4, c0)
+        let n1 = std.simd.u32x4.select(c1 == z4, f4, c1)
+        let n2 = std.simd.u32x4.select(c2 == z4, f4, c2)
+        let n3 = std.simd.u32x4.select(c3 == z4, f4, c3)
+        let mn = std.simd.u32x4.min(std.simd.u32x4.min(n0, n1), std.simd.u32x4.min(n2, n3))
+        if std.simd.u32x4.reduce_min(mn) < 0x2d80_0000u32 {
+            return mat4_try_inverse_f64(m, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        let out = match mat4_inv_solve(m.x_axis, m.y_axis, m.z_axis, m.w_axis) {
+            .Some(r) => r
+            .None => return mat4_try_inverse_f64(m, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        if !out.is_finite() { return .None }
+        return .Some(out)
+    }
+    if hi >= F32_EXP_MASK || lo == 0u32 { return .None }
+    mat4_try_inverse_scaled(m)
+}
+
+/// Right-handed view matrix looking from `eye` along `dir` (`dir` maps to `-Z`).
+/// Degenerate, non-finite, or overflowing inputs return `Mat4.IDENTITY`; `up` zero or
+/// parallel to `dir` falls back to an orthonormal right-handed basis without roll blow-up.
+pub fn Mat4.look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+    if !eye.is_finite() || !up.is_finite() { return Mat4.IDENTITY }
+    let f = match dir.try_normalize() {
+        .Some(v) => v
+        .None => return Mat4.IDENTITY
+    }
+    let raw_s = f.cross(up.normalize_or_zero())
+    let cand_s = if raw_s.length_sq() < 1.0e-12 {
+        let ref_axis = if f.x.abs() < 0.9 { Vec3.X } else { Vec3.Z }
+        ref_axis.sub(f.scale(ref_axis.dot(f)))
+    } else {
+        raw_s
+    }
+    let s = match cand_s.try_normalize() {
+        .Some(v) => v
+        .None => return Mat4.IDENTITY
+    }
+    let u = s.cross(f)
+    let tr = Vec3.new(-s.dot(eye), -u.dot(eye), f.dot(eye))
+    if !tr.is_finite() { return Mat4.IDENTITY }
+    Mat4.from_cols(
+        Vec4.new(s.x, u.x, -f.x, 0.0),
+        Vec4.new(s.y, u.y, -f.y, 0.0),
+        Vec4.new(s.z, u.z, -f.z, 0.0),
+        tr.extend(1.0),
+    )
+}
+
+/// Right-handed view matrix looking from `eye` toward `center`.
+@inline
+pub fn Mat4.look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    Mat4.look_to_rh(eye, center.sub(eye), up)
+}
+
+@inline
+priv fn perspective_mat(f: f32, aspect: f32, zz: f32, wz: f32) -> Mat4 {
+    let out = Mat4.from_cols(
+        Vec4.new(f / aspect, 0.0, 0.0, 0.0),
+        Vec4.new(0.0, f, 0.0, 0.0),
+        Vec4.new(0.0, 0.0, zz, -1.0),
+        Vec4.new(0.0, 0.0, wz, 0.0),
+    )
+    if out.is_finite() { out } else { Mat4.IDENTITY }
+}
+
+/// Right-handed perspective projection mapping depth `[-z_near, -z_far]` to `[0, 1]`
+/// (Metal, Vulkan, WebGPU, DX12). Swap `z_near` and `z_far` for finite reverse-Z.
+/// Returns `Mat4.IDENTITY` for degenerate or non-finite parameters, or when any entry overflows
+/// `f32` (e.g. `cot(fov_y_rad / 2) / aspect`). A negative `aspect` otherwise mirrors the X axis.
+pub fn Mat4.perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let f = focal_f32(fov_y_rad) ?? return Mat4.IDENTITY
+    let span = z_near - z_far
+    if !std.f32.is_finite(aspect) || !(aspect.abs() > 0.0) || !(z_near > 0.0) || !(z_far > 0.0) || !(span.abs() > 0.0) {
+        return Mat4.IDENTITY
+    }
+    let r = z_far / span
+    // Keep `r * z_near` for normal ratios so close reverse-Z planes preserve cancellation at `-z_near`;
+    // divide `z_near` first only when `r` underflows to zero or a subnormal.
+    let wz = if z_near > z_far && r < MIN_NORMAL_F32 { (z_near / span) * z_far } else { r * z_near }
+    perspective_mat(f, aspect, r, wz)
+}
+
+/// Right-handed perspective projection mapping depth `[-z_near, -z_far]` to `[-1, 1]` (OpenGL).
+/// Returns `Mat4.IDENTITY` for degenerate or non-finite parameters, or when any entry overflows
+/// `f32` (e.g. `cot(fov_y_rad / 2) / aspect`). A negative `aspect` otherwise mirrors the X axis.
+pub fn Mat4.perspective_rh_no(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let f = focal_f32(fov_y_rad) ?? return Mat4.IDENTITY
+    let span = z_near - z_far
+    if !std.f32.is_finite(aspect) || !(aspect.abs() > 0.0) || !(z_near > 0.0) || !(z_far > 0.0) || !(span.abs() > 0.0) {
+        return Mat4.IDENTITY
+    }
+    let r = z_far / span
+    let rn = z_near / span
+    let two_near = 2.0 * z_near
+    // Keep `two_near * r` when `r` is normal and doubling `z_near` stays finite so close reverse-Z
+    // planes preserve cancellation; fall back to `(2.0 * z_far) * rn` on underflow or overflow.
+    let wz = if z_near > z_far && (r < MIN_NORMAL_F32 || !std.f32.is_finite(two_near)) {
+        (2.0 * z_far) * rn
+    } else {
+        two_near * r
+    }
+    perspective_mat(f, aspect, r + rn, wz)
+}
+
+/// Right-handed infinite reverse-Z perspective projection mapping `-z_near` to `1` and `-inf` to `0`.
+/// Returns `Mat4.IDENTITY` for degenerate or non-finite parameters, or when any entry overflows
+/// `f32` (e.g. `cot(fov_y_rad / 2) / aspect`). A negative `aspect` otherwise mirrors the X axis.
+pub fn Mat4.perspective_infinite_reverse_rh(fov_y_rad: f32, aspect: f32, z_near: f32) -> Mat4 {
+    let f = focal_f32(fov_y_rad) ?? return Mat4.IDENTITY
+    if !std.f32.is_finite(aspect) || !(aspect.abs() > 0.0) || !(z_near > 0.0) || !std.f32.is_finite(z_near) {
+        return Mat4.IDENTITY
+    }
+    perspective_mat(f, aspect, 0.0, z_near)
+}
+
+priv fn orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32, neg_one: bool) -> Mat4 {
+    if !(std.f32.is_finite(left) && std.f32.is_finite(right) && std.f32.is_finite(bottom) && std.f32.is_finite(top) && std.f32.is_finite(z_near) && std.f32.is_finite(z_far)) {
+        return Mat4.IDENTITY
+    }
+    let lf = left.to_f64(); let rf = right.to_f64()
+    let bf = bottom.to_f64(); let tf = top.to_f64()
+    let nf = z_near.to_f64(); let ff = z_far.to_f64()
+    let w = rf - lf; let h = tf - bf; let d = nf - ff
+    if !(w.abs() > 0.0) || !(h.abs() > 0.0) || !(d.abs() > 0.0)
+        || !std.f32.is_finite(w.to_f32()) || !std.f32.is_finite(h.to_f32()) || !std.f32.is_finite(d.to_f32()) {
+        return Mat4.IDENTITY
+    }
+    let sz: f64 = if neg_one { 2.0 / d } else { 1.0 / d }
+    let tz: f64 = if neg_one { (nf + ff) / d } else { nf / d }
+    let out = Mat4.from_cols(
+        Vec4.new((2.0 / w).to_f32(), 0.0, 0.0, 0.0),
+        Vec4.new(0.0, (2.0 / h).to_f32(), 0.0, 0.0),
+        Vec4.new(0.0, 0.0, sz.to_f32(), 0.0),
+        Vec4.new((-(rf + lf) / w).to_f32(), (-(tf + bf) / h).to_f32(), tz.to_f32(), 1.0),
+    )
+    if !out.is_finite() { return Mat4.IDENTITY }
+    out
+}
+
+/// Right-handed orthographic projection mapping depth `[-z_near, -z_far]` to `[0, 1]`.
+/// Returns `Mat4.IDENTITY` for degenerate or non-finite bounds.
+pub fn Mat4.orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> Mat4 {
+    orthographic_rh(left, right, bottom, top, z_near, z_far, false)
+}
+
+/// Right-handed orthographic projection mapping depth `[-z_near, -z_far]` to `[-1, 1]`.
+/// Returns `Mat4.IDENTITY` for degenerate or non-finite bounds.
+pub fn Mat4.orthographic_rh_no(left: f32, right: f32, bottom: f32, top: f32, z_near: f32, z_far: f32) -> Mat4 {
+    orthographic_rh(left, right, bottom, top, z_near, z_far, true)
+}

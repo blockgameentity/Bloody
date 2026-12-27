@@ -1,0 +1,1663 @@
+namespace tree_sitter
+
+pub const NODE_NONE: u32 = 4294967295
+/// Sentinel stored in `Node.child_count` when a node has >= 65,535 children;
+/// the exact `u32` count is stored at `tree.children[node.children_start]`,
+/// followed immediately by the child node ids.
+pub const CHILD_COUNT_WIDE: u16 = 65535
+
+pub const FLAG_VISIBLE: u16 = 1
+pub const FLAG_NAMED: u16 = 2
+pub const FLAG_EXTRA: u16 = 4
+pub const FLAG_HAS_CHANGES: u16 = 8
+pub const FLAG_IS_ERROR: u16 = 16
+pub const FLAG_IS_MISSING: u16 = 32
+pub const FLAG_FRAGILE_LEFT: u16 = 64
+pub const FLAG_HAS_ERROR: u16 = 128
+pub const FLAG_IS_KEYWORD: u16 = 256
+pub const FLAG_HAS_EXT_TOKEN: u16 = 512
+pub const FLAG_IS_EXT_LEAF: u16 = 1024
+pub const FLAG_DEPENDS_ON_COL: u16 = 2048
+/// When set, a 4-`u32` `PointExtent` (pad_row, pad_col, size_row, size_col) is stored in
+/// `tree.children` (at `children_start` for leaves, or immediately after child ids for
+/// internal nodes). Nodes without this flag have single-line extents `(0, pad_bytes)` and
+/// `(0, size_bytes)` with zero extra storage.
+pub const FLAG_HAS_NEWLINE: u16 = 4096
+pub const FLAG_EXT_STATE_CHANGED: u16 = 8192
+pub const FLAG_FRAGILE_RIGHT: u16 = 16384
+/// When set on a hidden internal node, one extra `u32` holding its cached visible
+/// child count is stored in `tree.children` right after its children (and after any
+/// 4-word `PointExtent` suffix when `FLAG_HAS_NEWLINE` is also set).
+pub const FLAG_HAS_VIS_COUNT: u16 = 32768
+pub const FLAG_FRAGILE: u16 = FLAG_FRAGILE_LEFT | FLAG_FRAGILE_RIGHT
+
+priv const FLAG_PRESERVE_MASK: u16 =
+    FLAG_VISIBLE | FLAG_NAMED | FLAG_EXTRA | FLAG_IS_ERROR | FLAG_IS_MISSING
+
+/// Strictly 32-byte CST node (2 nodes per 64-byte cache line).
+/// For leaves without `FLAG_HAS_NEWLINE`, `children_start` stores the auxiliary word
+/// (`ext_span_idx` when `FLAG_IS_EXT_LEAF`, `lookahead_char` when `FLAG_IS_ERROR`, else `NODE_NONE`).
+/// For leaves with `FLAG_HAS_NEWLINE`, `tree.children[children_start..+4]` holds `PointExtent`,
+/// followed by the optional 5th auxiliary word when `FLAG_IS_EXT_LEAF` or `FLAG_IS_ERROR` is set.
+@derive(Copy)
+pub struct Node {
+    priv symbol: u16,
+    priv parse_state: u16,
+    priv first_leaf_sym: u16,
+    priv first_leaf_state: u16,
+    priv production_id: u16,
+    priv child_count: u16,
+    priv flags: u16,
+    priv repeat_depth: u16,
+    priv pad_bytes: u32,
+    priv size_bytes: u32,
+    priv lookahead_bytes: u32,
+    priv children_start: u32,
+}
+
+@derive(Copy)
+pub struct Point {
+    pub row: u32,
+    pub col: u32,
+}
+
+@derive(Copy)
+pub struct PointExtent {
+    pub pad_row: u32,
+    pub pad_col: u32,
+    pub size_row: u32,
+    pub size_col: u32,
+}
+
+@derive(Copy)
+pub struct InputEdit {
+    pub start_byte: u32,
+    pub old_end_byte: u32,
+    pub new_end_byte: u32,
+    pub start_point: Point,
+    pub old_end_point: Point,
+    pub new_end_point: Point,
+}
+
+@derive(Copy)
+pub struct ExtSpan {
+    pub off: u32,
+    pub len: u16,
+}
+
+pub struct Tree {
+    priv nodes: Vec<Node>,
+    priv children: Vec<u32>,
+    /// Parallel to `nodes` only when `has_dyn_prec` is true (empty otherwise).
+    priv dyn_prec: Vec<i32>,
+    /// Serialized external scanner state spans (only populated when scanner writes > 0 bytes).
+    priv ext_spans: Vec<ExtSpan>,
+    priv ext_blob: Vec<u8>,
+    priv has_dyn_prec: bool,
+    /// Frozen prefix watermark; nodes `< base_nodes` and children `< base_children` are
+    /// immutable and untouched by `tree_compact_suffix`.
+    priv base_nodes: u64,
+    priv base_children: u64,
+    priv base_ext_spans: u64,
+    priv root: u32,
+}
+
+pub struct CompactScratch {
+    pub remap: Vec<u32>,
+    pub work: Vec<u32>,
+    pub nodes: Vec<Node>,
+    pub children: Vec<u32>,
+    pub dp: Vec<i32>,
+}
+
+pub fn compact_scratch_new() -> CompactScratch {
+    CompactScratch {
+        remap: Vec.new<u32>(),
+        work: Vec.new<u32>(),
+        nodes: Vec.new<Node>(),
+        children: Vec.new<u32>(),
+        dp: Vec.new<i32>(),
+    }
+}
+
+@derive(Copy)
+pub struct CowEditEntry {
+    pub parent_child_slot: u64,
+    pub node_id: u32,
+    pub start_byte: u32,
+    pub old_end_byte: u32,
+    pub new_end_byte: u32,
+    pub start_pt: Point,
+    pub old_end_pt: Point,
+    pub new_end_pt: Point,
+}
+
+priv const SLOT_ROOT: u64 = 18446744073709551615
+
+pub fn tree_new(node_cap: u64, child_cap: u64, has_dyn_prec: bool) -> Tree {
+    let dp = if has_dyn_prec { Vec.with_capacity<i32>(node_cap) } else { Vec.new<i32>() }
+    Tree {
+        nodes: Vec.with_capacity<Node>(node_cap),
+        children: Vec.with_capacity<u32>(child_cap),
+        dyn_prec: move dp,
+        ext_spans: Vec.new<ExtSpan>(),
+        ext_blob: Vec.new<u8>(),
+        has_dyn_prec: has_dyn_prec,
+        base_nodes: 0,
+        base_children: 0,
+        base_ext_spans: 0,
+        root: NODE_NONE,
+    }
+}
+
+pub fn tree_freeze_base(mut tree: Tree) {
+    tree.base_nodes = tree.nodes.len()
+    tree.base_children = tree.children.len()
+    tree.base_ext_spans = tree.ext_spans.len()
+}
+
+pub fn tree_clear(mut tree: Tree) {
+    tree.nodes.clear()
+    tree.children.clear()
+    tree.dyn_prec.clear()
+    tree.ext_spans.clear()
+    tree.ext_blob.clear()
+    tree.base_nodes = 0
+    tree.base_children = 0
+    tree.base_ext_spans = 0
+    tree.root = NODE_NONE
+}
+
+@inline(always)
+pub fn point_zero() -> Point {
+    Point { row: 0, col: 0 }
+}
+
+@inline(always)
+pub fn point_add(a: Point, b: Point) -> Point {
+    if b.row > 0 {
+        Point { row: a.row + b.row, col: b.col }
+    } else {
+        Point { row: a.row, col: a.col + b.col }
+    }
+}
+
+@inline(always)
+pub fn point_sub(a: Point, b: Point) -> Point {
+    if a.row > b.row {
+        Point { row: a.row - b.row, col: a.col }
+    } else {
+        Point { row: 0, col: if a.col >= b.col { a.col - b.col } else { 0 } }
+    }
+}
+
+@inline(always)
+pub fn point_sat_sub(a_bytes: u32, a_pt: Point, b_bytes: u32, b_pt: Point) -> Point {
+    if a_bytes > b_bytes {
+        point_sub(a_pt, b_pt)
+    } else {
+        point_zero()
+    }
+}
+
+@inline(always)
+pub fn node_is_visible(n: Node) -> bool {
+    (n.flags & FLAG_VISIBLE) != 0
+}
+
+@inline(always)
+pub fn node_is_named(n: Node) -> bool {
+    (n.flags & FLAG_NAMED) != 0
+}
+
+@inline(always)
+pub fn node_is_extra(n: Node) -> bool {
+    (n.flags & FLAG_EXTRA) != 0
+}
+
+@inline(always)
+pub fn node_has_changes(n: Node) -> bool {
+    (n.flags & FLAG_HAS_CHANGES) != 0
+}
+
+@inline(always)
+pub fn node_is_error(n: Node) -> bool {
+    (n.flags & FLAG_IS_ERROR) != 0
+}
+
+@inline(always)
+pub fn node_is_missing(n: Node) -> bool {
+    (n.flags & FLAG_IS_MISSING) != 0
+}
+
+@inline(always)
+pub fn node_is_fragile(n: Node) -> bool {
+    (n.flags & FLAG_FRAGILE) != 0
+}
+
+@inline(always)
+pub fn node_has_error(n: Node) -> bool {
+    (n.flags & FLAG_HAS_ERROR) != 0
+}
+
+@inline(always)
+pub fn node_is_keyword(n: Node) -> bool {
+    (n.flags & FLAG_IS_KEYWORD) != 0
+}
+
+@inline(always)
+pub fn node_has_ext_token(n: Node) -> bool {
+    (n.flags & FLAG_HAS_EXT_TOKEN) != 0
+}
+
+@inline(always)
+pub fn node_is_ext_leaf(n: Node) -> bool {
+    (n.flags & FLAG_IS_EXT_LEAF) != 0
+}
+
+@inline(always)
+pub fn node_depends_on_col(n: Node) -> bool {
+    (n.flags & FLAG_DEPENDS_ON_COL) != 0
+}
+
+@inline(always)
+pub fn node_is_repetition(n: Node) -> bool {
+    n.child_count > 0 && (n.flags & (FLAG_VISIBLE | FLAG_NAMED)) == 0
+}
+
+@inline(always)
+pub fn node_total_bytes(n: Node) -> u32 {
+    n.pad_bytes + n.size_bytes
+}
+
+@inline(always)
+pub fn node_child_count(tree: Tree, n: Node) -> u32 {
+    if n.child_count < CHILD_COUNT_WIDE {
+        n.child_count.to_u32()
+    } else {
+        tree.children[n.children_start.to_u64()]
+    }
+}
+
+@inline(always)
+pub fn node_children_start(n: Node) -> u64 {
+    n.children_start.to_u64() + if n.child_count == CHILD_COUNT_WIDE { 1 } else { 0 }
+}
+
+@inline(always)
+priv fn leaf_has_aux(flags: u16) -> bool {
+    (flags & (FLAG_IS_EXT_LEAF | FLAG_IS_ERROR)) != 0
+}
+
+@inline(always)
+pub fn leaf_aux(tree: Tree, n: Node) -> u32 {
+    if (n.flags & FLAG_HAS_NEWLINE) == 0 {
+        n.children_start
+    } else if leaf_has_aux(n.flags) {
+        tree.children[n.children_start.to_u64() + 4]
+    } else {
+        NODE_NONE
+    }
+}
+
+@inline(always)
+priv fn read_pts_at(children: Vec<u32>, base: u64) -> PointExtent {
+    let sc = children[base + 3]
+    PointExtent {
+        pad_row: children[base],
+        pad_col: children[base + 1],
+        size_row: children[base + 2],
+        size_col: sc,
+    }
+}
+
+/// Emits a leaf's optional point-extent words and trailing aux word into `children`,
+/// returning the `children_start` slot (or `aux` directly for single-line leaves).
+@inline(always)
+priv fn emit_leaf_payload(mut children: Vec<u32>, has_pts: bool, pr: u32, pc: u32, sr: u32, sc: u32, aux: u32, has_aux: bool) -> u32 {
+    if !has_pts { return aux }
+    let cs = children.len().to_u32()
+    push_pts(mut children, pr, pc, sr, sc)
+    if has_aux { children.push(aux) }
+    cs
+}
+
+@inline(always)
+priv fn push_pts(mut children: Vec<u32>, pr: u32, pc: u32, sr: u32, sc: u32) {
+    children.push(pr)
+    children.push(pc)
+    children.push(sr)
+    children.push(sc)
+}
+
+@inline(always)
+pub fn hidden_vis_child_count(tree: Tree, n: Node) -> u32 {
+    let base = node_children_start(n) + node_child_count(tree, n).to_u64()
+        + if (n.flags & FLAG_HAS_NEWLINE) != 0 { 4 } else { 0 }
+    tree.children[base]
+}
+
+@inline(always)
+pub fn node_point_extent(tree: Tree, n: Node) -> PointExtent {
+    if (n.flags & FLAG_HAS_NEWLINE) == 0 {
+        PointExtent { pad_row: 0, pad_col: n.pad_bytes, size_row: 0, size_col: n.size_bytes }
+    } else if n.child_count == 0 {
+        read_pts_at(tree.children, n.children_start.to_u64())
+    } else {
+        let base = node_children_start(n) + node_child_count(tree, n).to_u64()
+        read_pts_at(tree.children, base)
+    }
+}
+
+@inline(always)
+pub fn node_dyn_prec(tree: Tree, id: u32) -> i32 {
+    if tree.has_dyn_prec {
+        tree.dyn_prec[id.to_u64()]
+    } else {
+        0
+    }
+}
+
+/// Appends non-empty serialized external-scanner state to `tree.ext_blob` and returns its
+/// `tree.ext_spans` index, or `NODE_NONE` when `bytes` is empty. Guards against `ExtSpan.len`
+/// (`u16`) truncation, `ExtSpan.off` (`u32`) overflow, and `NODE_NONE` span-index aliasing.
+pub fn tree_store_ext_state(mut tree: Tree, bytes: [u8]) -> u32
+    requires bytes.len() <= std.u16.MAX.to_u64()
+        && (bytes.len() == 0u64
+            || (tree.ext_blob.len() <= std.u32.MAX_U64 - bytes.len()
+                && tree.ext_spans.len() < NODE_NONE.to_u64()))
+{
+    if bytes.len() == 0 {
+        return NODE_NONE
+    }
+    let off = tree.ext_blob.len().to_u32()
+    let n = bytes.len()
+    tree.ext_blob.push_bytes(bytes)
+    let idx = tree.ext_spans.len().to_u32()
+    tree.ext_spans.push(ExtSpan { off: off, len: n.to_u16() })
+    idx
+}
+
+pub fn tree_ext_span_of(tree: Tree, ext_leaf_id: u32) -> u32 {
+    if ext_leaf_id == NODE_NONE {
+        return NODE_NONE
+    }
+    let n = tree.nodes[ext_leaf_id.to_u64()]
+    if !node_is_ext_leaf(n) {
+        NODE_NONE
+    } else {
+        leaf_aux(tree, n)
+    }
+}
+
+@inline
+pub fn tree_ext_state_eq_bytes(tree: Tree, ext_leaf_id: u32, bytes: [u8]) -> bool {
+    let span_id = tree_ext_span_of(tree, ext_leaf_id)
+    if span_id == NODE_NONE {
+        return bytes.len() == 0
+    }
+    let sp = tree.ext_spans[span_id.to_u64()]
+    let len = sp.len.to_u64()
+    if len != bytes.len() {
+        return false
+    }
+    let off = sp.off.to_u64()
+    std.bytes.eq(tree.ext_blob.view_of()[off..off + len], bytes)
+}
+
+@inline
+pub fn tree_ext_state_eq(tree: Tree, a_id: u32, b_id: u32) -> bool {
+    if a_id == b_id {
+        return true
+    }
+    let a_span = tree_ext_span_of(tree, a_id)
+    let b_span = tree_ext_span_of(tree, b_id)
+    if a_span == b_span {
+        return true
+    }
+    if a_span == NODE_NONE || b_span == NODE_NONE {
+        return false
+    }
+    let sa = tree.ext_spans[a_span.to_u64()]
+    let sb = tree.ext_spans[b_span.to_u64()]
+    if sa.len != sb.len {
+        return false
+    }
+    let len = sa.len.to_u64()
+    let oa = sa.off.to_u64()
+    let ob = sb.off.to_u64()
+    let bv = tree.ext_blob.view_of()
+    std.bytes.eq(bv[oa..oa + len], bv[ob..ob + len])
+}
+
+pub fn tree_last_external_token(tree: Tree, node_id: u32) -> u32 {
+    if node_id == NODE_NONE {
+        return NODE_NONE
+    }
+    let cur = node_id
+    let n = tree.nodes[cur.to_u64()]
+    if !node_has_ext_token(n) {
+        return NODE_NONE
+    }
+    while n.child_count > 0 {
+        let cc = node_child_count(tree, n).to_u64()
+        let cs = node_children_start(n)
+        let i = cc
+        let found = false
+        while i > 0 {
+            i -= 1
+            let cid = tree.children[cs + i]
+            let ch = tree.nodes[cid.to_u64()]
+            if node_has_ext_token(ch) {
+                cur = cid
+                n = ch
+                found = true
+                break
+            }
+        }
+        if !found {
+            return NODE_NONE
+        }
+    }
+    if node_is_ext_leaf(n) { cur } else { NODE_NONE }
+}
+
+@inline(always)
+priv fn symbol_meta_of(lang: Language, symbol: u16) -> u8 {
+    let idx = symbol.to_u64()
+    if idx < lang.symbol_count.to_u64() + lang.alias_count.to_u64() && idx < lang.symbol_meta.len() {
+        lang.symbol_meta[idx]
+    } else {
+        0
+    }
+}
+
+@inline
+pub fn tree_new_leaf(
+    mut tree: Tree,
+    lang: Language,
+    symbol: u16,
+    parse_state: u16,
+    pad_bytes: u32,
+    size_bytes: u32,
+    lookahead_bytes: u32,
+    pe: PointExtent,
+    extra_flags: u16,
+    ext_span_idx: u32,
+) -> u32 {
+    let flags: u16 = extra_flags | (symbol_meta_of(lang, symbol) & (META_VISIBLE | META_NAMED)).to_u16()
+    let has_nl = pe.pad_row > 0 || pe.size_row > 0
+    if has_nl { flags = flags | FLAG_HAS_NEWLINE }
+    let cs = emit_leaf_payload(mut tree.children, has_nl, pe.pad_row, pe.pad_col, pe.size_row, pe.size_col, ext_span_idx, leaf_has_aux(flags))
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(Node {
+        symbol: symbol,
+        parse_state: parse_state,
+        first_leaf_sym: symbol,
+        first_leaf_state: parse_state,
+        production_id: 0,
+        child_count: 0,
+        flags: flags,
+        repeat_depth: 0,
+        pad_bytes: pad_bytes,
+        size_bytes: size_bytes,
+        lookahead_bytes: lookahead_bytes,
+        children_start: cs,
+    })
+    if tree.has_dyn_prec {
+        tree.dyn_prec.push(0)
+    }
+    id
+}
+
+pub fn tree_new_error_leaf(
+    mut tree: Tree,
+    parse_state: u16,
+    pad_bytes: u32,
+    size_bytes: u32,
+    lookahead_bytes: u32,
+    lookahead_char: u32,
+    pe: PointExtent,
+) -> u32 {
+    let flags: u16 = FLAG_VISIBLE | FLAG_NAMED | FLAG_IS_ERROR | FLAG_HAS_ERROR | FLAG_FRAGILE | FLAG_EXTRA
+    let has_nl = pe.pad_row > 0 || pe.size_row > 0
+    if has_nl { flags = flags | FLAG_HAS_NEWLINE }
+    let cs = emit_leaf_payload(mut tree.children, has_nl, pe.pad_row, pe.pad_col, pe.size_row, pe.size_col, lookahead_char, true)
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(Node {
+        symbol: SYM_ERROR,
+        parse_state: parse_state,
+        first_leaf_sym: SYM_ERROR,
+        first_leaf_state: parse_state,
+        production_id: 0,
+        child_count: 0,
+        flags: flags,
+        repeat_depth: 0,
+        pad_bytes: pad_bytes,
+        size_bytes: size_bytes,
+        lookahead_bytes: lookahead_bytes,
+        children_start: cs,
+    })
+    if tree.has_dyn_prec {
+        tree.dyn_prec.push(0)
+    }
+    id
+}
+
+pub fn tree_clone_leaf_extra(mut tree: Tree, leaf_id: u32, extra: bool) -> u32 {
+    let n = tree.nodes[leaf_id.to_u64()]
+    if extra {
+        n.flags = n.flags | FLAG_EXTRA
+    } else {
+        n.flags = n.flags & (65535 ^ FLAG_EXTRA)
+    }
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(n)
+    if tree.has_dyn_prec {
+        tree.dyn_prec.push(tree.dyn_prec[leaf_id.to_u64()])
+    }
+    id
+}
+
+pub fn tree_clone_leaf_symbol(mut tree: Tree, lang: Language, leaf_id: u32, new_sym: u16) -> u32 {
+    let lidx = leaf_id.to_u64()
+    if leaf_id == NODE_NONE || lidx >= tree.nodes.len() {
+        return NODE_NONE
+    }
+    if tree.has_dyn_prec && tree.dyn_prec.len() != tree.nodes.len() {
+        return NODE_NONE
+    }
+    let n = tree.nodes[lidx]
+    let flags = (n.flags & (65535 ^ (FLAG_VISIBLE | FLAG_NAMED))) | (symbol_meta_of(lang, new_sym) & (META_VISIBLE | META_NAMED)).to_u16()
+    n.symbol = new_sym
+    n.first_leaf_sym = new_sym
+    n.flags = flags
+    let id = tree.nodes.len().to_u32()
+    tree.nodes.push(n)
+    if tree.has_dyn_prec {
+        tree.dyn_prec.push(tree.dyn_prec[lidx])
+    }
+    id
+}
+
+@inline(always)
+priv fn child_is_aliased(lang: Language, alias_base: u64, max_alias: u32, structural: u32, sym: u16) -> bool {
+    sym != 0 && structural < max_alias && lang.alias_sequences[alias_base + structural.to_u64()] != 0
+}
+
+@inline(always)
+priv fn prod_aliased(lang: Language, prod_id: u16) -> bool {
+    if lang.max_alias_seq_len == 0u32 { return false }
+    let pid = prod_id.to_u64()
+    pid < lang.production_id_count.to_u64() && (pid >= lang.prod_has_alias.len() || lang.prod_has_alias[pid] != 0u8)
+}
+
+@cold
+priv fn relocate_node_children(
+    mut children: Vec<u32>,
+    cstart: u64,
+    ccount: u64,
+    is_wide: bool,
+    want_pts: bool,
+    pad_r: u32,
+    pad_c: u32,
+    size_r: u32,
+    size_c: u32,
+    want_vis: bool,
+    vis_cc: u32,
+) -> u32 {
+    let new_raw = children.len().to_u32()
+    if is_wide { children.push(ccount.to_u32()) }
+    let k: u64 = 0
+    while k < ccount { children.push(children[cstart + k]); k += 1 }
+    if want_pts { push_pts(mut children, pad_r, pad_c, size_r, size_c) }
+    if want_vis { children.push(vis_cc) }
+    new_raw
+}
+
+@inline(always)
+priv fn node_suffix_base(children: [u32], n: Node) -> u64 {
+    let raw = n.children_start.to_u64()
+    if n.child_count < CHILD_COUNT_WIDE {
+        raw + n.child_count.to_u64()
+    } else {
+        raw + 1u64 + children[raw].to_u64()
+    }
+}
+
+@inline(always)
+priv fn read_pts_slice(children: [u32], base: u64) -> PointExtent {
+    let sc = children[base + 3u64]
+    PointExtent {
+        pad_row: children[base],
+        pad_col: children[base + 1u64],
+        size_row: children[base + 2u64],
+        size_col: sc,
+    }
+}
+
+@inline(always)
+priv fn plain_vis_nonl(ch_v: [u32], ch: Node, cf: u16) -> u32 {
+    if (cf & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0u16 {
+        1u32
+    } else if ch.child_count > 0u16 && (cf & FLAG_HAS_VIS_COUNT) != 0u16 {
+        ch_v[node_suffix_base(ch_v, ch)]
+    } else {
+        0u32
+    }
+}
+
+@inline(always)
+priv fn plain_vis_nl(ch_v: [u32], ch: Node, cf: u16, base: u64) -> u32 {
+    if (cf & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0u16 {
+        1u32
+    } else if ch.child_count > 0u16 && (cf & FLAG_HAS_VIS_COUNT) != 0u16 {
+        ch_v[base + 4u64]
+    } else {
+        0u32
+    }
+}
+
+priv fn write_suffix_inplace(mut children: Vec<u32>, slot_base: u64, want_pts: bool, pr: u32, pc: u32, sr: u32, sc: u32, need_vis: bool, vis_cc: u32) {
+    if want_pts {
+        if need_vis { children[slot_base + 4u64] = vis_cc }
+        children[slot_base + 3u64] = sc
+        children[slot_base] = pr
+        children[slot_base + 1u64] = pc
+        children[slot_base + 2u64] = sr
+    } else {
+        children[slot_base] = vis_cc
+    }
+}
+
+@cold
+priv fn count_hidden_vis_aliased(tree: Tree, lang: Language, cstart: u64, ccount: u64, prod_id: u16) -> u32 {
+    let vis_cc: u32 = 0
+    let max_alias = lang.max_alias_seq_len
+    let alias_base = prod_id.to_u64() * max_alias.to_u64()
+    let structural: u32 = 0
+    for i in 0u64..ccount {
+        let ch = tree.nodes[tree.children[cstart + i].to_u64()]
+        let aliased = false
+        if !node_is_extra(ch) {
+            aliased = child_is_aliased(lang, alias_base, max_alias, structural, ch.symbol)
+            structural += 1u32
+        }
+        if aliased || (ch.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0u16 {
+            vis_cc += 1u32
+        } else if ch.child_count > 0u16 && (ch.flags & FLAG_HAS_VIS_COUNT) != 0u16 {
+            vis_cc += hidden_vis_child_count(tree, ch)
+        }
+    }
+    vis_cc
+}
+
+@cold
+priv fn write_node_suffix(
+    mut children: Vec<u32>, cur_raw: u32, cstart: u64, ccount: u64, is_wide: bool,
+    old_extra: u64, want_pts: bool, pe: PointExtent, need_vis: bool, vis_cc: u32,
+) -> u32 {
+    let slot_base = cstart + ccount
+    let new_extra: u64 = (if want_pts { 4u64 } else { 0u64 }) + (if need_vis { 1u64 } else { 0u64 })
+    if new_extra <= old_extra || slot_base + old_extra == children.len() {
+        if new_extra > old_extra {
+            for _ in 0u64..(new_extra - old_extra) { children.push(0u32) }
+        }
+        if want_pts {
+            children[slot_base] = pe.pad_row
+            children[slot_base + 1u64] = pe.pad_col
+            children[slot_base + 2u64] = pe.size_row
+            children[slot_base + 3u64] = pe.size_col
+        }
+        if need_vis { children[slot_base + if want_pts { 4u64 } else { 0u64 }] = vis_cc }
+        cur_raw
+    } else {
+        relocate_node_children(mut children, cstart, ccount, is_wide, want_pts, pe.pad_row, pe.pad_col, pe.size_row, pe.size_col, need_vis, vis_cc)
+    }
+}
+
+priv fn summarize_into(mut tree: Tree, lang: Language, mut n: Node, cstart: u64, ccount: u64, is_wide: bool, had_pts: bool, had_vis: bool) -> i32 {
+    let need_vis = (n.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) == 0u16
+    let has_alias = need_vis && prod_aliased(lang, n.production_id)
+    let count_plain_vis = need_vis && !has_alias
+    let track_dp = tree.has_dyn_prec
+    let nodes = tree.nodes.view_of()
+    let ch_v = tree.children.view_of()
+    let c0 = ch_v[cstart].to_u64()
+    let fc = nodes[c0]
+    let pad = fc.pad_bytes
+    let size = fc.size_bytes
+    let size_la = size + fc.lookahead_bytes
+    let or_flags = fc.flags
+    let last_flags = fc.flags
+    let last_rd = fc.repeat_depth
+    let dp_sum: i32 = if track_dp { tree.dyn_prec[c0] } else { 0i32 }
+    let vis_cc: u32 = 0u32
+    let seen_nl_flag = (fc.flags & FLAG_HAS_NEWLINE) != 0u16
+    let has_nl = false
+    let pr: u32 = 0u32
+    let pc: u32 = pad
+    let sr: u32 = 0u32
+    let sc: u32 = size
+    let dep_col = (fc.flags & FLAG_DEPENDS_ON_COL) != 0u16
+    if !seen_nl_flag {
+        if count_plain_vis { vis_cc = plain_vis_nonl(ch_v, fc, fc.flags) }
+    } else {
+        let base = node_suffix_base(ch_v, fc)
+        if count_plain_vis { vis_cc = plain_vis_nl(ch_v, fc, fc.flags, base) }
+        let p0 = read_pts_slice(ch_v, base)
+        pr = p0.pad_row; pc = p0.pad_col; sr = p0.size_row; sc = p0.size_col
+        has_nl = pr > 0u32 || sr > 0u32
+    }
+    let i: u64 = 1u64
+    if !seen_nl_flag {
+        while i < ccount {
+            let cid = ch_v[cstart + i].to_u64()
+            let ch = nodes[cid]
+            let cf = ch.flags
+            if (cf & FLAG_HAS_NEWLINE) != 0u16 {
+                seen_nl_flag = true
+                sc = size
+                dep_col = (or_flags & FLAG_DEPENDS_ON_COL) != 0u16
+                break
+            }
+            last_flags = cf
+            last_rd = ch.repeat_depth
+            size += ch.pad_bytes + ch.size_bytes
+            let cand = size + ch.lookahead_bytes
+            if cand > size_la { size_la = cand }
+            if count_plain_vis { vis_cc += plain_vis_nonl(ch_v, ch, cf) }
+            or_flags = or_flags | cf
+            if track_dp { dp_sum = sat_add_i32(dp_sum, tree.dyn_prec[cid]) }
+            i += 1u64
+        }
+    }
+    if seen_nl_flag {
+        while i < ccount {
+            let cid = ch_v[cstart + i].to_u64()
+            let ch = nodes[cid]
+            let cf = ch.flags
+            last_flags = cf
+            last_rd = ch.repeat_depth
+            let ch_total = ch.pad_bytes + ch.size_bytes
+            size += ch_total
+            let cand = size + ch.lookahead_bytes
+            if cand > size_la { size_la = cand }
+            if sr == 0u32 && (cf & FLAG_DEPENDS_ON_COL) != 0u16 { dep_col = true }
+            if (cf & FLAG_HAS_NEWLINE) == 0u16 {
+                sc += ch_total
+                if count_plain_vis { vis_cc += plain_vis_nonl(ch_v, ch, cf) }
+            } else {
+                let base = node_suffix_base(ch_v, ch)
+                if count_plain_vis { vis_cc += plain_vis_nl(ch_v, ch, cf, base) }
+                let cp = read_pts_slice(ch_v, base)
+                if cp.pad_row > 0u32 { sr += cp.pad_row; sc = cp.pad_col; has_nl = true } else { sc += cp.pad_col }
+                if cp.size_row > 0u32 { sr += cp.size_row; sc = cp.size_col; has_nl = true } else { sc += cp.size_col }
+            }
+            or_flags = or_flags | cf
+            if track_dp { dp_sum = sat_add_i32(dp_sum, tree.dyn_prec[cid]) }
+            i += 1u64
+        }
+    }
+    if seen_nl_flag {
+        or_flags = (or_flags & (65535u16 ^ FLAG_DEPENDS_ON_COL)) | if dep_col { FLAG_DEPENDS_ON_COL } else { 0u16 }
+    } else {
+        sc = size
+    }
+    let rep_depth: u16 = 0u16
+    if ccount >= 2u64 && (n.flags & (FLAG_VISIBLE | FLAG_NAMED)) == 0u16 && fc.symbol == n.symbol {
+        let max_d = if fc.repeat_depth > last_rd { fc.repeat_depth } else { last_rd }
+        rep_depth = if max_d < 65535u16 { max_d + 1u16 } else { 65535u16 }
+    }
+    let new_flags = (n.flags & (FLAG_PRESERVE_MASK | FLAG_FRAGILE))
+        | (or_flags & (FLAG_HAS_ERROR | FLAG_HAS_EXT_TOKEN | FLAG_EXT_STATE_CHANGED | FLAG_DEPENDS_ON_COL))
+        | (fc.flags & FLAG_FRAGILE_LEFT)
+        | (last_flags & FLAG_FRAGILE_RIGHT)
+    if (n.flags & (FLAG_IS_ERROR | FLAG_IS_MISSING)) != 0u16 { new_flags = new_flags | FLAG_HAS_ERROR }
+    if (or_flags & FLAG_IS_ERROR) != 0u16 { new_flags = new_flags | FLAG_FRAGILE; n.parse_state = STATE_NONE }
+    let want_pts = had_pts || has_nl
+    if want_pts || need_vis {
+        if has_alias { vis_cc = count_hidden_vis_aliased(tree, lang, cstart, ccount, n.production_id) }
+        let old_extra: u64 = (if had_pts { 4u64 } else { 0u64 }) + (if had_vis { 1u64 } else { 0u64 })
+        let new_extra: u64 = (if want_pts { 4u64 } else { 0u64 }) + (if need_vis { 1u64 } else { 0u64 })
+        let slot_base = cstart + ccount
+        if old_extra == 0u64 && slot_base == tree.children.len() {
+            if want_pts { push_pts(mut tree.children, pr, pc, sr, sc) }
+            if need_vis { tree.children.push(vis_cc) }
+        } else if new_extra == old_extra {
+            write_suffix_inplace(mut tree.children, slot_base, want_pts, pr, pc, sr, sc, need_vis, vis_cc)
+        } else {
+            let pe = PointExtent { pad_row: pr, pad_col: pc, size_row: sr, size_col: sc }
+            n.children_start = write_node_suffix(mut tree.children, n.children_start, cstart, ccount, is_wide, old_extra, want_pts, pe, need_vis, vis_cc)
+        }
+        if want_pts { new_flags = new_flags | FLAG_HAS_NEWLINE }
+        if need_vis { new_flags = new_flags | FLAG_HAS_VIS_COUNT }
+    }
+    n.first_leaf_sym = fc.first_leaf_sym
+    n.first_leaf_state = fc.first_leaf_state
+    n.flags = new_flags
+    n.repeat_depth = rep_depth
+    n.pad_bytes = pad
+    n.size_bytes = size
+    n.lookahead_bytes = size_la - size
+    dp_sum
+}
+
+pub fn tree_summarize_node(mut tree: Tree, lang: Language, node_id: u32) {
+    let n = tree.nodes[node_id.to_u64()]
+    if n.child_count == 0u16 { return }
+    let is_wide = n.child_count == CHILD_COUNT_WIDE
+    let raw_cs = n.children_start.to_u64()
+    let ccount = if !is_wide { n.child_count.to_u64() } else { tree.children[raw_cs].to_u64() }
+    let cstart = if !is_wide { raw_cs } else { raw_cs + 1u64 }
+    let dp_sum = summarize_into(mut tree, lang, mut n, cstart, ccount, is_wide, (n.flags & FLAG_HAS_NEWLINE) != 0u16, (n.flags & FLAG_HAS_VIS_COUNT) != 0u16)
+    tree.nodes[node_id.to_u64()] = n
+    if tree.has_dyn_prec { tree.dyn_prec[node_id.to_u64()] = dp_sum }
+}
+
+@cold
+priv fn prepend_wide_count(mut children: Vec<u32>, children_start: u32, child_count: u32) {
+    let cs = children_start.to_u64()
+    let k = child_count.to_u64()
+    children.push(0)
+    while k > 0 {
+        children[cs + k] = children[cs + k - 1]
+        k -= 1
+    }
+    children[cs] = child_count
+}
+
+@inline
+pub fn tree_new_node(
+    mut tree: Tree,
+    lang: Language,
+    symbol: u16,
+    production_id: u16,
+    parse_state: u16,
+    children_start: u32,
+    child_count: u32,
+    extra_flags: u16,
+    dyn_prec_delta: i32,
+) -> u32 {
+    let flags: u16 = extra_flags & (FLAG_FRAGILE | FLAG_EXTRA)
+    if symbol >= SYM_ERROR_REPEAT {
+        flags = flags | FLAG_VISIBLE | FLAG_NAMED | FLAG_IS_ERROR | FLAG_HAS_ERROR | FLAG_FRAGILE
+    } else {
+        flags = flags | (symbol_meta_of(lang, symbol) & (META_VISIBLE | META_NAMED)).to_u16()
+    }
+    let id = tree.nodes.len().to_u32()
+    if child_count == 1u32 && (flags & FLAG_VISIBLE) != 0u16 && symbol < SYM_ERROR_REPEAT {
+        let c0 = tree.children[children_start.to_u64()].to_u64()
+        let ch = tree.nodes[c0]
+        if (ch.flags & (FLAG_HAS_NEWLINE | FLAG_IS_ERROR)) == 0u16 {
+            let nf = flags | (ch.flags & (FLAG_HAS_ERROR | FLAG_HAS_EXT_TOKEN | FLAG_EXT_STATE_CHANGED | FLAG_DEPENDS_ON_COL | FLAG_FRAGILE))
+            tree.nodes.push(Node {
+                symbol: symbol, parse_state: parse_state, first_leaf_sym: ch.first_leaf_sym, first_leaf_state: ch.first_leaf_state,
+                production_id: production_id, child_count: 1u16, flags: nf, repeat_depth: 0u16,
+                pad_bytes: ch.pad_bytes, size_bytes: ch.size_bytes, lookahead_bytes: ch.lookahead_bytes, children_start: children_start,
+            })
+            if tree.has_dyn_prec { tree.dyn_prec.push(sat_add_i32(tree.dyn_prec[c0], dyn_prec_delta)) }
+            return id
+        }
+    }
+    let is_wide = child_count >= CHILD_COUNT_WIDE.to_u32()
+    let stored_cc: u16 = if !is_wide {
+        child_count.to_u16()
+    } else {
+        prepend_wide_count(mut tree.children, children_start, child_count)
+        CHILD_COUNT_WIDE
+    }
+    let node = Node {
+        symbol: symbol, parse_state: parse_state, first_leaf_sym: symbol, first_leaf_state: parse_state,
+        production_id: production_id, child_count: stored_cc, flags: flags, repeat_depth: 0u16,
+        pad_bytes: 0u32, size_bytes: 0u32, lookahead_bytes: 0u32, children_start: children_start,
+    }
+    let dp = dyn_prec_delta
+    if child_count > 0u32 {
+        let cstart = children_start.to_u64() + if is_wide { 1u64 } else { 0u64 }
+        dp = sat_add_i32(dp, summarize_into(mut tree, lang, mut node, cstart, child_count.to_u64(), is_wide, false, false))
+    }
+    tree.nodes.push(node)
+    if tree.has_dyn_prec { tree.dyn_prec.push(dp) }
+    id
+}
+
+@inline(always)
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+@inline(always)
+priv fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if s < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { s.to_i32() }
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0 }
+}
+
+@inline(always)
+priv fn edit_apply_span(
+    e_start: u32,
+    e_old_end: u32,
+    e_new_end: u32,
+    e_old_end_pt: Point,
+    e_new_end_pt: Point,
+    is_pure_ins: bool,
+    mut pad: u32,
+    mut size: u32,
+    total: u32,
+    mut pad_pt: Point,
+    mut size_pt: Point,
+) {
+    if e_old_end <= pad {
+        pad_pt = point_add(e_new_end_pt, point_sub(pad_pt, e_old_end_pt))
+        pad = e_new_end + (pad - e_old_end)
+    } else if e_start < pad {
+        let sub_b = e_old_end - pad
+        let sub_pt = point_sub(e_old_end_pt, pad_pt)
+        size_pt = point_sat_sub(size, size_pt, sub_b, sub_pt)
+        size = sat_sub_u32(size, sub_b)
+        pad = e_new_end
+        pad_pt = e_new_end_pt
+    } else if e_start < total || (e_start == total && is_pure_ins) {
+        let total_pt = point_add(pad_pt, size_pt)
+        let left_pt = point_sub(e_new_end_pt, pad_pt)
+        let right_pt = point_sat_sub(total, total_pt, e_old_end, e_old_end_pt)
+        size_pt = point_add(left_pt, right_pt)
+        size = (e_new_end - pad) + sat_sub_u32(total, e_old_end)
+    }
+}
+
+@cold
+priv fn edit_clone_leaf(
+    mut tree: Tree,
+    orig: Node,
+    cur_id: u32,
+    parent_slot: u64,
+    e_start: u32,
+    e_old_end: u32,
+    e_new_end: u32,
+    e_old_end_pt: Point,
+    e_new_end_pt: Point,
+    is_pure_ins: bool,
+    pad: u32,
+    size: u32,
+    total: u32,
+    mut new_root: u32,
+) {
+    let pe = if (orig.flags & FLAG_HAS_NEWLINE) == 0u16 {
+        PointExtent { pad_row: 0u32, pad_col: pad, size_row: 0u32, size_col: size }
+    } else {
+        read_pts_at(tree.children, orig.children_start.to_u64())
+    }
+    let npad = pad
+    let nsize = size
+    let pad_pt = Point { row: pe.pad_row, col: pe.pad_col }
+    let size_pt = Point { row: pe.size_row, col: pe.size_col }
+    edit_apply_span(e_start, e_old_end, e_new_end, e_old_end_pt, e_new_end_pt, is_pure_ins, mut npad, mut nsize, total, mut pad_pt, mut size_pt)
+    let need_pts = pad_pt.row > 0u32 || size_pt.row > 0u32
+    let has_aux = leaf_has_aux(orig.flags)
+    let aux = if has_aux { leaf_aux(tree, orig) } else { NODE_NONE }
+    let cloned = orig
+    cloned.pad_bytes = npad
+    cloned.size_bytes = nsize
+    cloned.flags = (cloned.flags & (65535u16 ^ FLAG_HAS_NEWLINE)) | FLAG_HAS_CHANGES | if need_pts { FLAG_HAS_NEWLINE } else { 0u16 }
+    cloned.children_start = emit_leaf_payload(mut tree.children, need_pts, pad_pt.row, pad_pt.col, size_pt.row, size_pt.col, aux, has_aux)
+    let new_id = tree.nodes.len().to_u32()
+    tree.nodes.push(cloned)
+    if tree.has_dyn_prec { tree.dyn_prec.push(tree.dyn_prec[cur_id.to_u64()]) }
+    if parent_slot == SLOT_ROOT { new_root = new_id } else { tree.children[parent_slot] = new_id }
+}
+
+@cold
+priv fn edit_push_stack(
+    mut stack: Vec<CowEditEntry>,
+    slot: u64,
+    id: u32,
+    s: u32,
+    oe: u32,
+    ne: u32,
+    sp: Point,
+    oep: Point,
+    nep: Point,
+) {
+    stack.push(CowEditEntry {
+        parent_child_slot: slot,
+        node_id: id,
+        start_byte: s,
+        old_end_byte: oe,
+        new_end_byte: ne,
+        start_pt: sp,
+        old_end_pt: oep,
+        new_end_pt: nep,
+    })
+}
+
+/// Persistent copy-on-write edit of `old_root`, matching `ts_tree_copy` + `ts_subtree_edit`
+/// (including `TSPoint` extents and column-dependent invalidation).
+/// All nodes reachable from `old_root` remain completely immutable; returns the new root id.
+pub fn tree_edit_cow_with(
+    mut tree: Tree,
+    mut stack: Vec<CowEditEntry>,
+    old_root: u32,
+    edit: InputEdit,
+) -> u32 {
+    if old_root == NODE_NONE {
+        return NODE_NONE
+    }
+    let new_root = old_root
+    stack.clear()
+    let parent_slot = SLOT_ROOT
+    let cur_id = old_root
+    let e_start = edit.start_byte
+    let e_old_end = edit.old_end_byte
+    let e_new_end = edit.new_end_byte
+    let e_start_pt = edit.start_point
+    let e_old_end_pt = edit.old_end_point
+    let e_new_end_pt = edit.new_end_point
+    let track_dp = tree.has_dyn_prec
+
+    loop {
+        let is_pure_ins = e_old_end == e_start
+        let is_noop = is_pure_ins && e_new_end == e_start
+        let orig = tree.nodes[cur_id.to_u64()]
+        let pad = orig.pad_bytes
+        let size = orig.size_bytes
+        let total = pad + size
+        let end_byte = total + orig.lookahead_bytes
+        let have_next = false
+
+        if !(e_start > end_byte || (is_noop && e_start == end_byte)) {
+            let raw_cc = orig.child_count
+            if raw_cc == 0u16 {
+                edit_clone_leaf(mut tree, orig, cur_id, parent_slot, e_start, e_old_end, e_new_end, e_old_end_pt, e_new_end_pt, is_pure_ins, pad, size, total, mut new_root)
+            } else {
+                let is_wide = raw_cc == CHILD_COUNT_WIDE
+                let raw_cs = orig.children_start.to_u64()
+                let cc = if !is_wide { raw_cc.to_u64() } else { tree.children[raw_cs].to_u64() }
+                let old_cs = if !is_wide { raw_cs } else { raw_cs + 1u64 }
+                let had_nl = (orig.flags & FLAG_HAS_NEWLINE) != 0u16
+                let has_vis = (orig.flags & FLAG_HAS_VIS_COUNT) != 0u16
+                let suf_base = old_cs + cc
+                let vis_cc: u32 = if has_vis { tree.children[suf_base + if had_nl { 4u64 } else { 0u64 }] } else { 0u32 }
+                let pad_row: u32 = 0u32
+                let pad_col: u32 = pad
+                let size_row: u32 = 0u32
+                let size_col: u32 = size
+                if had_nl {
+                    let sc0 = tree.children[suf_base + 3u64]
+                    pad_row = tree.children[suf_base]
+                    pad_col = tree.children[suf_base + 1u64]
+                    size_row = tree.children[suf_base + 2u64]
+                    size_col = sc0
+                }
+                let orig_pad_row = pad_row
+                let parent_dep_col = (orig.flags & FLAG_DEPENDS_ON_COL) != 0u16
+                let col_shifted = e_new_end_pt.col != e_old_end_pt.col
+                let pad_pt = Point { row: pad_row, col: pad_col }
+                let size_pt = Point { row: size_row, col: size_col }
+                let npad = pad
+                let nsize = size
+                edit_apply_span(e_start, e_old_end, e_new_end, e_old_end_pt, e_new_end_pt, is_pure_ins, mut npad, mut nsize, total, mut pad_pt, mut size_pt)
+                let need_pts = pad_pt.row > 0u32 || size_pt.row > 0u32
+                let cloned = orig
+                cloned.pad_bytes = npad
+                cloned.size_bytes = nsize
+                cloned.flags = (cloned.flags & (65535u16 ^ FLAG_HAS_NEWLINE)) | FLAG_HAS_CHANGES | if need_pts { FLAG_HAS_NEWLINE } else { 0u16 }
+                cloned.children_start = tree.children.len().to_u32()
+                if is_wide { tree.children.push(cc.to_u32()) }
+                let new_cstart = tree.children.len()
+                if cc == 2u64 {
+                    let c1 = tree.children[old_cs + 1u64]
+                    let c0 = tree.children[old_cs]
+                    tree.children.push(c0)
+                    tree.children.push(c1)
+                } else {
+                    for k in 0u64..cc { tree.children.push(tree.children[old_cs + k]) }
+                }
+                if need_pts { push_pts(mut tree.children, pad_pt.row, pad_pt.col, size_pt.row, size_pt.col) }
+                if has_vis { tree.children.push(vis_cc) }
+
+                let new_id = tree.nodes.len().to_u32()
+                tree.nodes.push(cloned)
+                if track_dp { tree.dyn_prec.push(tree.dyn_prec[cur_id.to_u64()]) }
+                if parent_slot == SLOT_ROOT { new_root = new_id } else { tree.children[parent_slot] = new_id }
+
+                let nodes = tree.nodes.view_of()
+                let ch_v = tree.children.view_of()
+                let child_right: u32 = 0u32
+                let child_right_pt = point_zero()
+                let cur_e_new_end = e_new_end
+                let cur_e_new_end_pt = e_new_end_pt
+                let next_slot: u64 = 0u64
+                let next_id: u32 = 0u32
+                let next_s: u32 = 0u32
+                let next_oe: u32 = 0u32
+                let next_ne: u32 = 0u32
+                let next_sp = point_zero()
+                let next_oep = point_zero()
+                let next_nep = point_zero()
+                for i in 0u64..cc {
+                    let cid = ch_v[old_cs + i]
+                    let ch = nodes[cid.to_u64()]
+                    let ch_total = ch.pad_bytes + ch.size_bytes
+                    let child_left = child_right
+                    let child_left_pt = child_right_pt
+                    child_right = child_left + ch_total
+                    if (ch.flags & FLAG_HAS_NEWLINE) == 0u16 {
+                        child_right_pt = Point { row: child_left_pt.row, col: child_left_pt.col + ch_total }
+                    } else {
+                        let ch_pe = read_pts_slice(ch_v, node_suffix_base(ch_v, ch))
+                        let after_pad = point_add(child_left_pt, Point { row: ch_pe.pad_row, col: ch_pe.pad_col })
+                        child_right_pt = point_add(after_pad, Point { row: ch_pe.size_row, col: ch_pe.size_col })
+                    }
+
+                    if child_right + ch.lookahead_bytes < e_start {
+                        continue
+                    }
+
+                    let past_edit = (child_left > e_old_end) || (child_left == e_old_end && ch_total > 0u32 && i > 0u64)
+                    if past_edit
+                        && (!parent_dep_col || child_left_pt.row > orig_pad_row)
+                        && (!col_shifted || child_left_pt.row > e_old_end_pt.row)
+                    {
+                        break
+                    }
+                    if past_edit && (!parent_dep_col || child_left_pt.row > orig_pad_row) && (ch.flags & FLAG_DEPENDS_ON_COL) == 0u16 {
+                        continue
+                    }
+
+                    let cs = sat_sub_u32(e_start, child_left)
+                    let coe = sat_sub_u32(e_old_end, child_left)
+                    let cne = sat_sub_u32(cur_e_new_end, child_left)
+                    let cs_pt = point_sat_sub(e_start, e_start_pt, child_left, child_left_pt)
+                    let coe_pt = point_sat_sub(e_old_end, e_old_end_pt, child_left, child_left_pt)
+                    let cne_pt = point_sat_sub(cur_e_new_end, cur_e_new_end_pt, child_left, child_left_pt)
+
+                    if child_right > e_start || (child_right == e_start && is_pure_ins) {
+                        cur_e_new_end = e_start
+                        cur_e_new_end_pt = e_start_pt
+                    } else {
+                        coe = cs
+                        cne = cs
+                        coe_pt = cs_pt
+                        cne_pt = cs_pt
+                    }
+
+                    if have_next {
+                        edit_push_stack(mut stack, next_slot, next_id, next_s, next_oe, next_ne, next_sp, next_oep, next_nep)
+                    }
+                    have_next = true
+                    next_slot = new_cstart + i
+                    next_id = cid
+                    next_s = cs
+                    next_oe = coe
+                    next_ne = cne
+                    next_sp = cs_pt
+                    next_oep = coe_pt
+                    next_nep = cne_pt
+                }
+                if have_next {
+                    parent_slot = next_slot
+                    cur_id = next_id
+                    e_start = next_s
+                    e_old_end = next_oe
+                    e_new_end = next_ne
+                    e_start_pt = next_sp
+                    e_old_end_pt = next_oep
+                    e_new_end_pt = next_nep
+                    continue
+                }
+            }
+        }
+        let slen = stack.len()
+        if slen == 0u64 {
+            break
+        }
+        let top = slen - 1u64
+        let entry = stack[top]
+        stack.truncate(top)
+        parent_slot = entry.parent_child_slot
+        cur_id = entry.node_id
+        e_start = entry.start_byte
+        e_old_end = entry.old_end_byte
+        e_new_end = entry.new_end_byte
+        e_start_pt = entry.start_pt
+        e_old_end_pt = entry.old_end_pt
+        e_new_end_pt = entry.new_end_pt
+    }
+    new_root
+}
+
+priv fn append_repetition_items(tree: Tree, root_id: u32, mut items: Vec<u32>, mut work: Vec<u32>) {
+    let sym = tree.nodes[root_id.to_u64()].symbol
+    work.clear()
+    work.push(root_id)
+    while work.len() > 0 {
+        let cur = work.pop() catch { NotFound => break }
+        let n = tree.nodes[cur.to_u64()]
+        if n.symbol == sym && node_is_repetition(n) {
+            let cc = node_child_count(tree, n).to_u64()
+            let cs = node_children_start(n)
+            let i = cc
+            while i > 0 {
+                i -= 1
+                work.push(tree.children[cs + i])
+            }
+        } else {
+            items.push(cur)
+        }
+    }
+}
+
+/// Lexicographic structural comparison matching `ts_subtree_compare` (including repetition flattening).
+/// Returns -1 if `left` wins (earlier), 1 if `right` wins, 0 if identical.
+pub fn tree_compare(
+    tree: Tree,
+    left_root: u32,
+    right_root: u32,
+    mut pair_stack: Vec<u32>,
+    mut left_items: Vec<u32>,
+    mut right_items: Vec<u32>,
+    mut rep_work: Vec<u32>,
+) -> i32 {
+    pair_stack.clear()
+    pair_stack.push(left_root)
+    pair_stack.push(right_root)
+    let result: i32 = 0
+    while result == 0 && pair_stack.len() >= 2 {
+        let right = pair_stack.pop() catch { NotFound => break }
+        let left = pair_stack.pop() catch { NotFound => break }
+        if left == right {
+            continue
+        }
+        let ln = tree.nodes[left.to_u64()]
+        let rn = tree.nodes[right.to_u64()]
+        if ln.symbol < rn.symbol {
+            result = -1
+        } else if rn.symbol < ln.symbol {
+            result = 1
+        } else if node_is_repetition(ln) && node_is_repetition(rn) {
+            let l0 = tree.children[node_children_start(ln)]
+            let r0 = tree.children[node_children_start(rn)]
+            if l0 == right {
+                result = 1
+            } else if r0 == left {
+                result = -1
+            } else {
+                left_items.clear()
+                right_items.clear()
+                append_repetition_items(tree, left, mut left_items, mut rep_work)
+                append_repetition_items(tree, right, mut right_items, mut rep_work)
+                if left_items.len() < right_items.len() {
+                    result = -1
+                } else if right_items.len() < left_items.len() {
+                    result = 1
+                } else {
+                    let i = left_items.len()
+                    while i > 0 {
+                        i -= 1
+                        pair_stack.push(left_items[i])
+                        pair_stack.push(right_items[i])
+                    }
+                }
+            }
+        } else {
+            let lcc = node_child_count(tree, ln)
+            let rcc = node_child_count(tree, rn)
+            if lcc < rcc {
+                result = -1
+            } else if rcc < lcc {
+                result = 1
+            } else {
+                let lcs = node_children_start(ln)
+                let rcs = node_children_start(rn)
+                let i = lcc.to_u64()
+                while i > 0 {
+                    i -= 1
+                    pair_stack.push(tree.children[lcs + i])
+                    pair_stack.push(tree.children[rcs + i])
+                }
+            }
+        }
+    }
+    pair_stack.clear()
+    result
+}
+
+/// Count direct visible children of `node_id` (descending through hidden nodes, matching `ts_node_child_count`).
+pub fn tree_visible_child_count_with(tree: Tree, lang: Language, node_id: u32, mut work: Vec<u32>) -> u32 {
+    if node_id == NODE_NONE {
+        return 0
+    }
+    work.clear()
+    work.push(node_id)
+    let count: u32 = 0
+    let max_alias = lang.max_alias_seq_len
+    while work.len() > 0 {
+        let cur = work.pop() catch { NotFound => break }
+        let n = tree.nodes[cur.to_u64()]
+        let cc = node_child_count(tree, n).to_u64()
+        let cs = node_children_start(n)
+        let has_alias = prod_aliased(lang, n.production_id)
+        let alias_base = n.production_id.to_u64() * max_alias.to_u64()
+        let structural: u32 = 0
+        let i: u64 = 0
+        while i < cc {
+            let cid = tree.children[cs + i]
+            let ch = tree.nodes[cid.to_u64()]
+            let ch_extra = node_is_extra(ch)
+            let aliased = false
+            if !ch_extra && ch.symbol != 0 && has_alias && structural < max_alias {
+                if lang.alias_sequences[alias_base + structural.to_u64()] != 0 {
+                    aliased = true
+                }
+            }
+            if aliased || node_is_visible(ch) || node_is_missing(ch) {
+                count += 1
+            } else if ch.child_count > 0 {
+                if (ch.flags & FLAG_HAS_VIS_COUNT) != 0 {
+                    count += hidden_vis_child_count(tree, ch)
+                } else {
+                    work.push(cid)
+                }
+            }
+            if !ch_extra {
+                structural += 1
+            }
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn copy_ext_span(
+    tree: Tree,
+    span_id: u32,
+    mut new_spans: Vec<ExtSpan>,
+    mut new_blob: Vec<u8>,
+) -> u32 {
+    if span_id == NODE_NONE {
+        return NODE_NONE
+    }
+    let sp = tree.ext_spans[span_id.to_u64()]
+    let new_off = new_blob.len().to_u32()
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if len > 0 { new_blob.push_bytes(tree.ext_blob.view_of()[off..off + len]) }
+    let idx = new_spans.len().to_u32()
+    new_spans.push(ExtSpan { off: new_off, len: sp.len })
+    idx
+}
+
+@cold
+priv fn copy_leaf_payload(
+    tree: Tree, n: Node, bc: u64, copy_ext: bool,
+    mut dst_children: Vec<u32>, mut new_spans: Vec<ExtSpan>, mut new_blob: Vec<u8>,
+) -> Node {
+    if n.child_count != 0 { return n }
+    let out = n
+    if (n.flags & FLAG_HAS_NEWLINE) == 0 {
+        if copy_ext && node_is_ext_leaf(n) {
+            out.children_start = copy_ext_span(tree, n.children_start, mut new_spans, mut new_blob)
+        }
+        return out
+    }
+    let old_p = n.children_start.to_u64()
+    if !copy_ext && old_p < bc { return out }
+    out.children_start = (bc + dst_children.len()).to_u32()
+    dst_children.push(tree.children[old_p])
+    dst_children.push(tree.children[old_p + 1])
+    dst_children.push(tree.children[old_p + 2])
+    dst_children.push(tree.children[old_p + 3])
+    if leaf_has_aux(n.flags) {
+        let aux = tree.children[old_p + 4]
+        if copy_ext && node_is_ext_leaf(n) {
+            aux = copy_ext_span(tree, aux, mut new_spans, mut new_blob)
+        }
+        dst_children.push(aux)
+    }
+    out
+}
+
+@inline(always)
+priv fn tree_compact_bfs(
+    tree: Tree, bn: u64, bc: u64, copy_ext: bool,
+    mut remap: Vec<u32>, mut work: Vec<u32>, mut dst_nodes: Vec<Node>,
+    mut dst_dp: Vec<i32>, mut dst_children: Vec<u32>,
+    mut new_spans: Vec<ExtSpan>, mut new_blob: Vec<u8>,
+) {
+    let track_dp = tree.has_dyn_prec
+    let r_old = tree.root
+    let r_node = tree.nodes[r_old.to_u64()]
+    remap[r_old.to_u64() - bn] = bn.to_u32()
+    if r_node.child_count == 0 {
+        dst_nodes.push(copy_leaf_payload(tree, r_node, bc, copy_ext, mut dst_children, mut new_spans, mut new_blob))
+        if track_dp { dst_dp.push(tree.dyn_prec[r_old.to_u64()]) }
+        return
+    }
+    dst_nodes.push(r_node)
+    if track_dp { dst_dp.push(tree.dyn_prec[r_old.to_u64()]) }
+    work.push(r_old)
+    work.push(0u32)
+
+    let wi: u64 = 0
+    while wi < work.len() {
+        let old_id = work[wi].to_u64()
+        let local_new = work[wi + 1u64].to_u64()
+        wi += 2u64
+        let n = tree.nodes[old_id]
+        let is_wide = n.child_count == CHILD_COUNT_WIDE
+        let raw_cs = n.children_start.to_u64()
+        let cc = if !is_wide { n.child_count.to_u64() } else { tree.children[raw_cs].to_u64() }
+        let old_cs = if !is_wide { raw_cs } else { raw_cs + 1u64 }
+        // First copy newly discovered child leaves so payloads do not interleave
+        // inside `local_new`'s contiguous child slice.
+        for k0 in 0u64..cc {
+            let oc = tree.children[old_cs + k0]
+            let ocu = oc.to_u64()
+            if ocu >= bn && remap[ocu - bn] == NODE_NONE {
+                let loc = dst_nodes.len()
+                remap[ocu - bn] = (bn + loc).to_u32()
+                let cn = tree.nodes[ocu]
+                if cn.child_count == 0u16 {
+                    if !copy_ext && (cn.flags & FLAG_HAS_NEWLINE) == 0u16 {
+                        dst_nodes.push(cn)
+                    } else {
+                        dst_nodes.push(copy_leaf_payload(tree, cn, bc, copy_ext, mut dst_children, mut new_spans, mut new_blob))
+                    }
+                } else {
+                    dst_nodes.push(cn)
+                    work.push(oc)
+                    work.push(loc.to_u32())
+                }
+                if track_dp { dst_dp.push(tree.dyn_prec[ocu]) }
+            }
+        }
+        let new_cs = (bc + dst_children.len()).to_u32()
+        if n.child_count == CHILD_COUNT_WIDE { dst_children.push(cc.to_u32()) }
+        let k: u64 = 0
+        while k < cc {
+            let oc = tree.children[old_cs + k]
+            dst_children.push(if oc.to_u64() < bn { oc } else { remap[oc.to_u64() - bn] })
+            k += 1
+        }
+        let has_nl = (n.flags & FLAG_HAS_NEWLINE) != 0
+        if has_nl {
+            let pb = old_cs + cc
+            dst_children.push(tree.children[pb])
+            dst_children.push(tree.children[pb + 1])
+            dst_children.push(tree.children[pb + 2])
+            dst_children.push(tree.children[pb + 3])
+        }
+        if (n.flags & FLAG_HAS_VIS_COUNT) != 0 {
+            dst_children.push(tree.children[old_cs + cc + if has_nl { 4 } else { 0 }])
+        }
+        dst_nodes[local_new].children_start = new_cs
+    }
+}
+
+/// Compact reachable nodes from `tree.root` into fresh arena buffers so long sequences
+/// of incremental edits keep memory strictly O(live nodes).
+pub fn tree_compact(mut tree: Tree, live_hint: u64) {
+    if tree.root == NODE_NONE {
+        tree_clear(mut tree)
+        return
+    }
+    let old_n = tree.nodes.len()
+    let remap = Vec.filled<u32>(old_n, NODE_NONE)
+    let cap_n = live_hint * 2 + 131_072
+    if cap_n < old_n / 2 + 16 { cap_n = old_n / 2 + 16 }
+    let new_nodes = Vec.with_capacity<Node>(cap_n)
+    let new_dp = if tree.has_dyn_prec { Vec.with_capacity<i32>(cap_n) } else { Vec.new<i32>() }
+    let new_children = Vec.with_capacity<u32>(tree.children.len() / 2 + 262_144)
+    let new_spans = Vec.new<ExtSpan>()
+    let new_blob = Vec.new<u8>()
+    let work = Vec.with_capacity<u32>(live_hint + 128)
+    tree_compact_bfs(tree, 0, 0, tree.ext_spans.len() > 0, mut remap, mut work, mut new_nodes, mut new_dp, mut new_children, mut new_spans, mut new_blob)
+    tree.nodes = move new_nodes
+    tree.dyn_prec = move new_dp
+    tree.children = move new_children
+    tree.ext_spans = move new_spans
+    tree.ext_blob = move new_blob
+    tree.root = 0
+    tree_freeze_base(mut tree)
+}
+
+/// Generational L1/L2-hot suffix compaction: compacts only nodes `>= base_nodes` and
+/// children `>= base_children`, reusing `sc` with zero heap allocations once warmed.
+/// Caller must ensure no snapshot root older than `tree.root` is retained and
+/// `tree.ext_spans.len() == tree.base_ext_spans`.
+pub fn tree_compact_suffix(mut tree: Tree, mut sc: CompactScratch) {
+    let bn = tree.base_nodes
+    let bc = tree.base_children
+    let track_dp = tree.has_dyn_prec
+    if tree.root == NODE_NONE || tree.root.to_u64() < bn {
+        tree.nodes.truncate(bn)
+        tree.children.truncate(bc)
+        if track_dp { tree.dyn_prec.truncate(bn) }
+        return
+    }
+    let suf_n = tree.nodes.len() - bn
+    sc.remap.clear()
+    sc.remap.reserve(suf_n)
+    for _ in 0..suf_n { sc.remap.push(NODE_NONE) }
+    sc.work.clear(); sc.nodes.clear(); sc.children.clear(); sc.dp.clear()
+    let no_spans = Vec.new<ExtSpan>()
+    let no_blob = Vec.new<u8>()
+    tree_compact_bfs(tree, bn, bc, false, mut sc.remap, mut sc.work, mut sc.nodes, mut sc.dp, mut sc.children, mut no_spans, mut no_blob)
+    tree.nodes.truncate(bn)
+    tree.children.truncate(bc)
+    if track_dp { tree.dyn_prec.truncate(bn) }
+    tree.nodes.append_copy(sc.nodes)
+    tree.children.append_copy(sc.children)
+    if track_dp { tree.dyn_prec.append_copy(sc.dp) }
+    tree.root = bn.to_u32()
+}
+
+@derive(Copy)
+pub struct TreeStats {
+    pub visible: u64,
+    pub named: u64,
+}
+
+/// Count visible and named CST nodes matching `ts_tree_cursor` traversal in C libtree-sitter.
+pub fn tree_stats(tree: Tree, lang: Language) -> TreeStats {
+    if tree.root == NODE_NONE {
+        return TreeStats { visible: 0, named: 0 }
+    }
+    let rn = tree.nodes[tree.root.to_u64()]
+    let vis: u64 = 1
+    let nam: u64 = if node_is_named(rn) { 1 } else { 0 }
+    if rn.child_count == 0 {
+        return TreeStats { visible: vis, named: nam }
+    }
+    let stack = Vec.with_capacity<u32>(64)
+    stack.push(tree.root)
+    let max_alias = lang.max_alias_seq_len
+
+    while stack.len() > 0 {
+        let top_idx = stack.len() - 1
+        let nid = stack[top_idx]
+        stack.truncate(top_idx)
+        let nu = nid.to_u64()
+        let n_cc = tree.nodes[nu].child_count
+        let n_cs = tree.nodes[nu].children_start.to_u64()
+        let cc = if n_cc < CHILD_COUNT_WIDE { n_cc.to_u64() } else { tree.children[n_cs].to_u64() }
+        let cs = n_cs + if n_cc == CHILD_COUNT_WIDE { 1u64 } else { 0u64 }
+        let n_pid = tree.nodes[nu].production_id
+        if prod_aliased(lang, n_pid) {
+            let alias_base = n_pid.to_u64() * max_alias.to_u64()
+            let structural: u32 = 0
+            for i in 0u64..cc {
+                let cid = tree.children[cs + i]
+                let ch = tree.nodes[cid.to_u64()]
+                let a_sym: u16 = 0
+                if !node_is_extra(ch) {
+                    if ch.symbol != 0 && structural < max_alias { a_sym = lang.alias_sequences[alias_base + structural.to_u64()] }
+                    structural += 1
+                }
+                if a_sym != 0 {
+                    vis += 1
+                    nam += ((lang.symbol_meta[a_sym.to_u64()] >> 1u8) & 1u8).to_u64()
+                } else {
+                    let is_v: u64 = if (ch.flags & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0u16 { 1u64 } else { 0u64 }
+                    vis += is_v
+                    nam += is_v & ((ch.flags >> 1u16) & 1u16).to_u64()
+                }
+                if ch.child_count > 0u16 { stack.push(cid) }
+            }
+        } else {
+            for i in 0u64..cc {
+                let cid = tree.children[cs + i]
+                let cu = cid.to_u64()
+                let fl = tree.nodes[cu].flags
+                let is_v: u64 = if (fl & (FLAG_VISIBLE | FLAG_IS_MISSING)) != 0u16 { 1u64 } else { 0u64 }
+                vis += is_v
+                nam += is_v & ((fl >> 1u16) & 1u16).to_u64()
+                if tree.nodes[cu].child_count > 0u16 { stack.push(cid) }
+            }
+        }
+    }
+    TreeStats { visible: vis, named: nam }
+}
+
+pub fn point_for_offset(src: [u8], offset: u32) -> Point {
+    let lim = offset.to_u64()
+    if lim > src.len() {
+        lim = src.len()
+    }
+    if lim >= 16u64 {
+        let sl: [u8] = src[0u64..lim]
+        let row: u64 = std.bytes.count_byte(sl, 10u8)
+        let col: u64 = if row == 0u64 {
+            lim
+        } else {
+            match std.bytes.rfind_byte(sl, 10u8) {
+                .Some(k) => lim - k - 1u64,
+                .None => lim,
+            }
+        }
+        return Point { row: row.to_u32(), col: col.to_u32() }
+    }
+    let row: u32 = 0
+    let col: u32 = 0
+    let i: u64 = 0
+    while i < lim {
+        if src[i] == 10 {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    Point { row: row, col: col }
+}

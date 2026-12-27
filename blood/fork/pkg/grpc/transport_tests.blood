@@ -1,0 +1,598 @@
+/// Transport-level integration tests: 4 MiB streaming envelopes, server response
+/// compression negotiation, and stream-scoped HTTP/2 errors leaving siblings alive.
+namespace grpc;
+
+test "transport server call preserves request encoding and negotiates response encoding separately" {
+    let limits = EnvelopeLimits.default()
+    let plain = ServerCall.new(1u32, "/test/echo", Metadata.new(), .Identity, .None, limits, .Open)
+    assert plain.encoding() is .Identity && plain.response_encoding() is .Identity
+    plain.negotiate_response_encoding(.IdentityOrGzip)
+    assert plain.encoding() is .Identity && plain.response_encoding() is .Gzip
+    let gz = ServerCall.new(3u32, "/test/echo", Metadata.new(), .Gzip, .None, limits, .Open)
+    gz.negotiate_response_encoding(.IdentityOnly)
+    assert gz.encoding() is .Gzip && gz.response_encoding() is .Identity
+}
+
+struct TtService {}
+
+impl ServerHandler for TtService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/echo" || p == "/test/big4" || p == "/test/over" { return }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/echo" {
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/big4" {
+            let big: Vec<u8> = std.bytes.of_str(std.text.repeat("B", 4_194_304))
+            call.send_message(move big)?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/over" {
+            let over: Vec<u8> = std.bytes.of_str(std.text.repeat("Q", 4_194_305))
+            call.send_message(move over)?
+            call.finish(Status.ok())
+            return
+        }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        ()
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        ()
+    }
+}
+
+fn tt_check(ok: bool) -> () fails { Status } {
+    if !ok { fail Status.internal("transport check failed") }
+}
+
+fn tt_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(2_000)
+        .with_default_timeout_ms(15_000)
+    Channel.open(move cfg)?
+}
+
+fn tt_serve_one(listener: std.os.Fd, cfg: http.H2Config, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .Some { value: peer } => {
+            let socket: http.H2Socket = try { http.H2Socket.accept(move peer, cfg)? } catch { _ => return false }
+            let conn = ServerConnection.new(move socket, TtService {})
+            let started: u64 = std.sys.Clock.now()
+            while !conn.is_closed() && std.sys.Clock.now() - started < timeout_ns {
+                let until: u64 = std.sys.Clock.now() + 2_000_000
+                conn.poll(until)
+            }
+            let clean: bool = conn.is_closed()
+            conn.close()
+            clean
+        },
+        .None => false,
+    }
+}
+
+fn tt_large_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { tt_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        let medium: str = std.text.repeat("m", 2_500_000)
+        let mreply = Channel.unary(mut ch, "/test/echo", medium, CallOptions.default())?
+        tt_check(mreply.payload.len() == 2_500_000)?
+        tt_check(mreply.payload[0] == 'm' && mreply.payload[2_499_999] == 'm')?
+        let exact: str = std.text.repeat("x", 4_194_304)
+        let ereply = Channel.unary(mut ch, "/test/echo", exact, CallOptions.default())?
+        tt_check(ereply.payload.len() == 4_194_304)?
+        tt_check(std.bytes.eq(ereply.payload.view_of(), exact))?
+        let over_reply_err: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/over", b"go", CallOptions.default())?
+            .None
+        } catch { err => .Some(err) }
+        let .Some(over_status) = over_reply_err else { fail Status.internal("expected oversized response failure") }
+        tt_check(over_status.code is .ResourceExhausted)?
+        let over_req: str = std.text.repeat("y", 4_194_305)
+        let request_err: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/echo", over_req, CallOptions.default())?
+            .None
+        } catch { err => .Some(err) }
+        let .Some(request_status) = request_err else { fail Status.internal("expected oversized request failure") }
+        tt_check(request_status.code is .ResourceExhausted)?
+        let follow = Channel.unary(mut ch, "/test/echo", b"after-large", CallOptions.default())?
+        tt_check(std.bytes.eq(follow.payload.view_of(), b"after-large"))?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "transport streaming supports 2.5 MiB and 4 MiB messages and refuses 4 MiB+1 in both directions" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                tt_large_client(port)
+            }
+            let server_ok: bool = tt_serve_one(listener, http.H2Config.streaming(), 20_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+struct TtH2Reply {
+    headers: Vec<http.H2Field>
+    raw_data: std.bytes.Bytes
+    trailers: Vec<http.H2Field>
+}
+
+fn tt_request_headers(port: u16, path: str, accept: Option<str>) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    match accept {
+        .Some(value) => fields.push(http.H2Field.new("grpc-accept-encoding", value)),
+        .None => (),
+    }
+    fields
+}
+
+fn tt_header_value(fields: Vec<http.H2Field>, name: str) -> Option<str> {
+    for f in fields {
+        if f.named(name) { return .Some(std.bytes.to_str(f.value.view_of()) ?? "") }
+    }
+    .None
+}
+
+fn tt_decode(encoding: Compression, raw: [u8]) -> Vec<u8> fails { Status } {
+    let limits = EnvelopeLimits.default()
+    let d = Deframer.new(encoding, limits)
+    let msgs: Vec<Vec<u8>> = []
+    d.feed(raw, mut msgs)?
+    d.finish()?
+    if msgs.len() != 1 { fail Status.internal("expected one decoded message") }
+    msgs[0].clone()
+}
+
+fn tt_roundtrip(mut sock: http.H2Socket, port: u16, accept: Option<str>, path: str,
+    payload: str, req_enc: Compression, deadline: u64) -> TtH2Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.FetchError, http.H2Error, Status } {
+    let headers = tt_request_headers(port, path, accept)
+    if req_enc is .Gzip { headers.push(http.H2Field.new("grpc-encoding", "gzip")) }
+    let id = sock.open_stream(move headers, false)?
+    let limits = EnvelopeLimits.default()
+    let framed: Vec<u8> = frame_message(payload, req_enc, limits)?
+    sock.send_data(id, framed.view_of(), true)?
+    let reply = TtH2Reply { headers: [], raw_data: std.bytes.Bytes.new(), trailers: [] }
+    let done: bool = false
+    for _turn in 0..128 {
+        if done { break }
+        match sock.next_stream(deadline)? {
+            .None => fail Status.internal("stream ended before trailers"),
+            .Some(ev) => match ev {
+                http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                    if stream != id || end_stream { fail Status.internal("unexpected response headers") }
+                    reply.headers = headers
+                },
+                http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                    if stream != id || end_stream { fail Status.internal("unexpected response data") }
+                    reply.raw_data.push_bytes(bytes.view_of())
+                    sock.release_stream_capacity(id, bytes.len())?
+                },
+                http.H2StreamEvent.Trailers { stream, trailers } => {
+                    if stream != id { fail Status.internal("unexpected trailers stream") }
+                    reply.trailers = trailers
+                    done = true
+                },
+                http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.Reset { .. } | http.H2StreamEvent.GoAway { .. } => {
+                    fail Status.internal("unexpected stream event")
+                },
+            },
+        }
+    }
+    if !done { fail Status.internal("missing response trailers") }
+    reply
+}
+
+fn tt_mixed_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/")? } catch { _ => return false }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 15_000)
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, http.H2Config.streaming(), deadline)? } catch { _ => return false }
+    let ok: bool = try {
+        let plain = "plain response body"
+        let a = tt_roundtrip(mut sock, port, .None, "/test/echo", plain, .Identity, deadline)?
+        tt_check(tt_header_value(a.headers, "grpc-encoding") is .None)?
+        tt_check(a.raw_data.len() > 0 && a.raw_data.byte(0) == 0u8)?
+        let a_payload = tt_decode(.Identity, a.raw_data.view_of())?
+        tt_check(std.bytes.eq(a_payload.view_of(), plain))?
+        tt_check((tt_header_value(a.trailers, "grpc-status") ?? "") == "0")?
+
+        let compressible = "compressible response body compressible response body compressible response body"
+        let b = tt_roundtrip(mut sock, port, .Some("identity,gzip"), "/test/echo", compressible, .Identity, deadline)?
+        tt_check((tt_header_value(b.headers, "grpc-encoding") ?? "") == "gzip")?
+        tt_check(b.raw_data.len() > 0 && b.raw_data.byte(0) == 1u8)?
+        let b_payload = tt_decode(.Gzip, b.raw_data.view_of())?
+        tt_check(std.bytes.eq(b_payload.view_of(), compressible))?
+        tt_check((tt_header_value(b.trailers, "grpc-status") ?? "") == "0")?
+
+        let mixed: str = std.text.repeat("mixed gzip request and gzip response payload ", 32)
+        let c = tt_roundtrip(mut sock, port, .Some("gzip"), "/test/echo", mixed, .Gzip, deadline)?
+        tt_check((tt_header_value(c.headers, "grpc-encoding") ?? "") == "gzip")?
+        tt_check(c.raw_data.len() > 0 && c.raw_data.byte(0) == 1u8)?
+        let c_payload = tt_decode(.Gzip, c.raw_data.view_of())?
+        tt_check(std.bytes.eq(c_payload.view_of(), mixed))?
+        tt_check((tt_header_value(c.trailers, "grpc-status") ?? "") == "0")?
+
+        let gz_req_plain_resp = "gzip request answered with identity response"
+        let d = tt_roundtrip(mut sock, port, .Some("identity"), "/test/echo", gz_req_plain_resp, .Gzip, deadline)?
+        tt_check(tt_header_value(d.headers, "grpc-encoding") is .None)?
+        tt_check(d.raw_data.len() > 0 && d.raw_data.byte(0) == 0u8)?
+        let d_payload = tt_decode(.Identity, d.raw_data.view_of())?
+        tt_check(std.bytes.eq(d_payload.view_of(), gz_req_plain_resp))?
+        tt_check((tt_header_value(d.trailers, "grpc-status") ?? "") == "0")?
+
+        let tiny = "a"
+        let e = tt_roundtrip(mut sock, port, .Some("identity,gzip"), "/test/echo", tiny, .Identity, deadline)?
+        tt_check((tt_header_value(e.headers, "grpc-encoding") ?? "") == "gzip")?
+        tt_check(e.raw_data.len() > 0 && e.raw_data.byte(0) == 0u8)?
+        let e_payload = tt_decode(.Gzip, e.raw_data.view_of())?
+        tt_check(std.bytes.eq(e_payload.view_of(), tiny))?
+        tt_check((tt_header_value(e.trailers, "grpc-status") ?? "") == "0")?
+        true
+    } catch { _ => false }
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "transport server negotiates response gzip only when allowed, preserves requests and falls back identity" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                tt_mixed_client(port)
+            }
+            let server_ok: bool = tt_serve_one(listener, http.H2Config.streaming(), 15_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn tt_big4_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let url: http.Url = try { http.parse_url("http://127.0.0.1:${port}/test/big4")? } catch { _ => return false }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let policy = http.H2Policy { allow_http: true, allow_private_ips: true }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 30_000)
+    let cfg = http.H2Config.streaming()
+    cfg.initial_stream_window = 16_384
+    let sock: http.H2Socket = try { http.H2Socket.connect(url, policy, roots, cfg, deadline)? } catch { _ => return false }
+    let ok: bool = try {
+        let headers = tt_request_headers(port, "/test/big4", .None)
+        let id = sock.open_stream(move headers, false)?
+        let limits = EnvelopeLimits.default()
+        let req = frame_message(b"go", .Identity, limits)?
+        sock.send_data(id, req.view_of(), true)?
+        let got_headers: bool = false
+        let got_trailers: bool = false
+        let total: u64 = 0
+        let header: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sample_first: u8 = 0
+        let sample_last: u8 = 0
+        let first_set: bool = false
+        for _turn in 0..8192 {
+            if got_trailers { break }
+            match sock.poll_stream(deadline)? {
+                .Event(ev) => match ev {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        tt_check(stream == id && !end_stream)?
+                        tt_check(tt_header_value(headers, ":status") == .Some("200"))?
+                        tt_check(tt_header_value(headers, "grpc-encoding") is .None)?
+                        got_headers = true
+                    },
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        tt_check(stream == id && !end_stream && bytes.len() > 0)?
+                        for i in 0..bytes.len() {
+                            let offset = total + i
+                            if offset < 5u64 {
+                                header.push_byte(bytes[i])
+                            } else if offset == 5u64 {
+                                sample_first = bytes[i]
+                                first_set = true
+                            }
+                        }
+                        total += bytes.len()
+                        sample_last = bytes[bytes.len() - 1]
+                        sock.release_stream_capacity(id, bytes.len())?
+                    },
+                    http.H2StreamEvent.Trailers { stream, trailers } => {
+                        tt_check(stream == id)?
+                        tt_check((tt_header_value(trailers, "grpc-status") ?? "") == "0")?
+                        got_trailers = true
+                    },
+                    http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.Reset { .. } | http.H2StreamEvent.GoAway { .. } => {
+                        fail Status.internal("unexpected big4 stream event")
+                    },
+                },
+                .Progress => (),
+                .Timeout => fail Status.internal("big4 timeout"),
+                .Eof => fail Status.internal("big4 eof"),
+            }
+        }
+        tt_check(got_headers && got_trailers && total == 4_194_309)?
+        tt_check(header.len() == 5 && header.byte(0) == 0u8 && header.byte(1) == 0u8 && header.byte(2) == 64u8 && header.byte(3) == 0u8 && header.byte(4) == 0u8)?
+        tt_check(first_set && sample_first == 'B' && sample_last == 'B')?
+        true
+    } catch { _ => false }
+    http.H2Socket.close(move sock)
+    ok
+}
+
+test "transport server sends 4 MiB identity response envelope under small client window" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                tt_big4_client(port)
+            }
+            let server_ok: bool = tt_serve_one(listener, http.H2Config.streaming(), 30_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn tt_server_stream_error_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { _ => return false }
+    let ok: bool = try {
+        let out = std.bytes.Bytes.new()
+        let peer = http.H2Conn.open(.Client, http.H2Config.streaming(), mut out)
+        let h1 = tt_request_headers(port, "/test/echo", .None)
+        let id1 = peer.open_stream(move h1, true, mut out)?
+        tt_check(id1 == 1)?
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+        // A zero-length DATA frame after HEADERS END_STREAM is stream-scoped STREAM_CLOSED.
+        let bad = std.bytes.Bytes.new()
+        for _i in 0..8 { bad.push_byte(0u8) }
+        bad.push_byte(1u8)
+        std.sys.Net.send(fd, bad.view_of())?
+        let h3 = tt_request_headers(port, "/test/echo", .None)
+        let id3 = peer.open_stream(move h3, false, mut out)?
+        tt_check(id3 == 3)?
+        let limits = EnvelopeLimits.default()
+        let framed = frame_message(b"survive", .Identity, limits)?
+        peer.send_data(id3, framed.view_of(), true, mut out)?
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let echo_data = std.bytes.Bytes.new()
+        let got_headers: bool = false
+        let got_trailers: bool = false
+        let saw_bad_reset: bool = false
+        for _turn in 0..128 {
+            if got_trailers { break }
+            if at == input.len() { input.clear(); at = 0 }
+            if at < input.len() {
+                let ev = peer.receive_stream(input.view_of(), mut at, mut out)?
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+                match ev {
+                    .None => (),
+                    .Some(event) => match event {
+                        http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                            if stream == id3 {
+                                tt_check(!end_stream)?
+                                tt_check((tt_header_value(headers, ":status") ?? "") == "200")?
+                                got_headers = true
+                            }
+                        },
+                        http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                            if stream == id3 {
+                                tt_check(!end_stream)?
+                                echo_data.push_bytes(bytes.view_of())
+                                peer.release_stream_capacity(id3, bytes.len(), mut out)?
+                                if out.len() > 0 {
+                                    std.sys.Net.send(fd, out.view_of())?
+                                    out.clear()
+                                }
+                            }
+                        },
+                        http.H2StreamEvent.Trailers { stream, trailers } => {
+                            if stream == id3 {
+                                tt_check((tt_header_value(trailers, "grpc-status") ?? "") == "0")?
+                                got_trailers = true
+                            }
+                        },
+                        http.H2StreamEvent.Reset { stream, .. } => {
+                            if stream == id1 { saw_bad_reset = true }
+                        },
+                        http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.GoAway { .. } => (),
+                    },
+                }
+            } else {
+                let n = std.sys.Net.recv_upto(fd, mut input, 65536)?
+                tt_check(n > 0)?
+            }
+        }
+        tt_check(got_headers && got_trailers && saw_bad_reset)?
+        let limits2 = EnvelopeLimits.default()
+        let d = Deframer.new(.Identity, limits2)
+        let msgs: Vec<Vec<u8>> = []
+        d.feed(echo_data.view_of(), mut msgs)?
+        d.finish()?
+        tt_check(msgs.len() == 1 && std.bytes.eq(msgs[0].view_of(), b"survive"))?
+        true
+    } catch { _ => false }
+    std.sys.Net.close(move fd) ?? ()
+    ok
+}
+
+test "transport server stream protocol error cancels only its call and keeps sibling alive" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                tt_server_stream_error_client(port)
+            }
+            let server_ok: bool = tt_serve_one(listener, http.H2Config.streaming(), 15_000_000_000)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn tt_client_stream_error_server(move fd: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ok: bool = try {
+        let out = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+        let input = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let sent_bad: bool = false
+        let sent_good: bool = false
+        let done: bool = false
+        while !done {
+            while at < input.len() {
+                let ev = conn.receive_stream(input.view_of(), mut at, mut out)?
+                if out.len() > 0 {
+                    std.sys.Net.send(fd, out.view_of())?
+                    out.clear()
+                }
+                match ev {
+                    .None => (),
+                    .Some(event) => match event {
+                        http.H2StreamEvent.Headers { stream, .. } => {
+                            if stream == 1 && !sent_bad {
+                                // DATA before response HEADERS on an open stream is a stream PROTOCOL_ERROR.
+                                for _i in 0..8 { out.push_byte(0u8) }
+                                out.push_byte(1u8)
+                                std.sys.Net.send(fd, out.view_of())?
+                                out.clear()
+                                sent_bad = true
+                            }
+                        },
+                        http.H2StreamEvent.Data { stream, end_stream, .. } => {
+                            if stream == 3 && end_stream && !sent_good {
+                                let good_headers: Vec<http.H2Field> = [
+                                    http.H2Field.new(":status", "200"),
+                                    http.H2Field.new("content-type", "application/grpc+proto"),
+                                ]
+                                conn.send_headers(3, move good_headers, false, mut out)?
+                                let limits = EnvelopeLimits.default()
+                                let body = frame_message(b"ok", .Identity, limits)?
+                                conn.send_data(3, body.view_of(), false, mut out)?
+                                let trailers: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "0")]
+                                conn.send_trailers(3, move trailers, mut out)?
+                                std.sys.Net.send(fd, out.view_of())?
+                                out.clear()
+                                sent_good = true
+                            }
+                        },
+                        http.H2StreamEvent.Trailers { .. } | http.H2StreamEvent.Informational { .. } | http.H2StreamEvent.Reset { .. } | http.H2StreamEvent.GoAway { .. } => (),
+                    },
+                }
+            }
+            if at == input.len() { input.clear(); at = 0 }
+            let n: u64 = try { std.sys.Net.recv_upto(fd, mut input, 65536)? } catch { _ => 0u64 }
+            if n == 0 { done = true }
+        }
+        sent_bad && sent_good
+    } catch { _ => false }
+    std.sys.Net.close(move fd) ?? ()
+    ok
+}
+
+fn tt_client_stream_error_client(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { tt_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        let (a_tx, a_rx) = Channel.open_call(mut ch, "/test/bad", CallOptions.default().with_timeout_ms(5_000), .Open)?
+        let (b_tx, b_rx) = Channel.open_call(mut ch, "/test/ok", CallOptions.default().with_timeout_ms(5_000), .Open)?
+        Channel.send_last(mut ch, a_tx, b"req")?
+        Channel.send_last(mut ch, b_tx, b"req")?
+        let a_err: Option<Status> = try {
+            let _ = Channel.recv(mut ch, a_rx)?
+            .None
+        } catch { err => .Some(err) }
+        let .Some(st) = a_err else { fail Status.internal("expected stream protocol failure") }
+        tt_check(st.code is .Internal)?
+        let b_msg: Option<Vec<u8>> = Channel.recv(mut ch, b_rx)?
+        let .Some(payload) = b_msg else { fail Status.internal("missing sibling reply") }
+        tt_check(std.bytes.eq(payload.view_of(), b"ok"))?
+        let b_end: Option<Vec<u8>> = Channel.recv(mut ch, b_rx)?
+        tt_check(b_end is .None)?
+        Channel.release(mut ch, a_rx)
+        Channel.release(mut ch, b_rx)
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "transport client channel stream protocol error fails only its call and keeps sibling alive" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                tt_client_stream_error_client(port)
+            }
+            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+            let server_ok: bool = match accepted {
+                .Some { value: peer } => tt_client_stream_error_server(move peer),
+                .None => false,
+            }
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}

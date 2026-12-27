@@ -1,0 +1,178 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// X25519 (RFC 7748) Diffie-Hellman key agreement over Curve25519.
+///
+/// Pure Blood, zero heap allocations. Shares the constant-time 4-limb radix-2^64 GF(2^255 - 19)
+/// arithmetic (`fe_*`) and precomputed fixed-base comb (`ed_scale_base_ct`) with `ed25519.blood`:
+/// [[x25519_public]] computes `[k]B` and maps `(Y, Z)` to `u = (Z + Y) / (Z - Y)`, while
+/// [[x25519]] runs a constant-time Montgomery ladder with branchless XOR-mask conditional swaps
+/// via [[ct_mask_u64]]. No branch, `cmov`, table index, or division depends on the scalar.
+/// The clamped scalar, decoded input coordinate, and all ladder/inversion field elements are wiped
+/// in place before return; clearing CPU registers, LLVM backend spill slots, and unoptimized
+/// (`--dev` / `-O0`) copy temporaries is best-effort.
+///
+/// Tests: `x25519_tests.blood` (RFC 7748 §5.2, §6.1; RFC 8448 §3; Wycheproof).
+namespace std.crypto;
+
+/// X25519 scalar, public key, and shared-secret length in bytes (RFC 7748 §5).
+pub const X25519_KEY_LEN: u64 = 32
+
+/// Failure returned by [[x25519_shared]] and [[x25519_shared_into]].
+@derive(std.Eq, std.Show, Copy)
+pub enum X25519Error {
+    /// The peer's u-coordinate is a low-order point yielding the all-zero shared secret
+    /// (RFC 7748 §6.1).
+    LowOrderPoint,
+}
+
+/// (A - 2) / 4 = 121665, the ladder's small constant.
+priv const X25519_A24: u64 = 121665u64
+
+/// Multiply a radix-2^64 field element by `(A - 2) / 4 = 121665` (4 wide products).
+@inline(always)
+@overflow(wrap)
+priv fn x25519_mul_a24(a: [u64; 4]) -> [u64; 4] {
+    let p0 = X25519_A24.mul_wide(a[0])
+    let p1 = X25519_A24.mul_wide(a[1])
+    let p2 = X25519_A24.mul_wide(a[2])
+    let p3 = X25519_A24.mul_wide(a[3])
+    let r0 = p0.lo
+    let (r1, c) = std.u64.add_carry(p1.lo, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(p2.lo, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(p3.lo, p2.hi, c)
+    let top = (((p3.hi + c) << 1) + (r3 >> 63)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, top, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+/// Unrolled constant-time swap of `(x2, x3)` and `(z2, z3)` when `bit` is 1, computing the
+/// `black_box`ed mask once per ladder step so LLVM cannot turn the masked XOR swap into a branch.
+@inline(always)
+priv fn x25519_cswap2(bit: u64, mut x2: [u64; 4], mut x3: [u64; 4], mut z2: [u64; 4], mut z3: [u64; 4]) {
+    let m = ct_mask_u64(bit)
+    let tx0 = m & (x2[0] ^ x3[0]); x2[0] = x2[0] ^ tx0; x3[0] = x3[0] ^ tx0
+    let tx1 = m & (x2[1] ^ x3[1]); x2[1] = x2[1] ^ tx1; x3[1] = x3[1] ^ tx1
+    let tx2 = m & (x2[2] ^ x3[2]); x2[2] = x2[2] ^ tx2; x3[2] = x3[2] ^ tx2
+    let tx3 = m & (x2[3] ^ x3[3]); x2[3] = x2[3] ^ tx3; x3[3] = x3[3] ^ tx3
+    let tz0 = m & (z2[0] ^ z3[0]); z2[0] = z2[0] ^ tz0; z3[0] = z3[0] ^ tz0
+    let tz1 = m & (z2[1] ^ z3[1]); z2[1] = z2[1] ^ tz1; z3[1] = z3[1] ^ tz1
+    let tz2 = m & (z2[2] ^ z3[2]); z2[2] = z2[2] ^ tz2; z3[2] = z3[2] ^ tz2
+    let tz3 = m & (z2[3] ^ z3[3]); z2[3] = z2[3] ^ tz3; z3[3] = z3[3] ^ tz3
+}
+
+/// X25519(k, u) (RFC 7748 §5): `k` is clamped (decodeScalar25519) and the top bit of `u` is
+/// ignored (decodeUCoordinate), as §5 says. The clamped scalar and the ladder's live points and
+/// scratch slots are wiped before the answer is returned.
+pub fn x25519(k: [u8; 32], u: [u8; 32]) -> [u8; 32] {
+    let kk: [u8; 32] = k
+    kk[0] = kk[0] & 248u8
+    kk[31] = (kk[31] & 127u8) | 64u8
+    let x1: [u64; 4] = [
+        std.bytes.load_u64_le(u, 0),
+        std.bytes.load_u64_le(u, 8),
+        std.bytes.load_u64_le(u, 16),
+        std.bytes.load_u64_le(u, 24) & 0x7fffffffffffffffu64,
+    ]
+    let x2: [u64; 4] = FE_ONE
+    let z2: [u64; 4] = FE_ZERO
+    let x3: [u64; 4] = x1
+    let z3: [u64; 4] = FE_ONE
+    let t0: [u64; 4] = FE_ZERO
+    let t1: [u64; 4] = FE_ZERO
+    let t2: [u64; 4] = FE_ZERO
+    let t3: [u64; 4] = FE_ZERO
+    let swap: u64 = 0u64
+    for step in 0..255 {
+        let idx: u64 = 254 - step
+        let bit: u64 = (kk[idx >> 3].to_u64() >> (idx & 7)) & 1u64
+        x25519_cswap2(swap ^ bit, mut x2, mut x3, mut z2, mut z3)
+        swap = bit
+        t0 = fe_add(x2, z2)
+        t1 = fe_sub(x2, z2)
+        t2 = fe_add(x3, z3)
+        t3 = fe_sub(x3, z3)
+        t3 = fe_mul_in(t3, t0)
+        t2 = fe_mul_in(t2, t1)
+        x3 = fe_sq_in(fe_add(t3, t2))
+        t2 = fe_sq_in(fe_sub(t3, t2))
+        z3 = fe_mul_in(t2, x1)
+        t0 = fe_sq_in(t0)
+        t1 = fe_sq_in(t1)
+        t2 = fe_sub(t0, t1)
+        x2 = fe_mul_in(t0, t1)
+        t0 = fe_add(x25519_mul_a24(t2), t0)
+        z2 = fe_mul_in(t2, t0)
+    }
+    x25519_cswap2(swap, mut x2, mut x3, mut z2, mut z3)
+    std.mem.volatile_zero_slice(mut t0)
+    std.mem.volatile_zero_slice(mut t1)
+    std.mem.volatile_zero_slice(mut t2)
+    std.mem.volatile_zero_slice(mut t3)
+    std.mem.volatile_zero_slice(mut x1)
+    std.mem.volatile_zero_slice(mut x3)
+    std.mem.volatile_zero_slice(mut z3)
+    let inverse = fe_invert(z2)
+    let affine = fe_mul(x2, inverse)
+    let out = ed_pack(affine)
+    std.mem.volatile_zero_slice(mut inverse)
+    std.mem.volatile_zero_slice(mut affine)
+    std.mem.volatile_zero(mut kk)
+    std.mem.volatile_zero_slice(mut x2)
+    std.mem.volatile_zero_slice(mut z2)
+    out
+}
+
+/// The public key X25519(k, 9) (§6.1), computed via the constant-time Ed25519 fixed-base comb
+/// (`[k]B`, valid since clamped `k < 2^255`) and the birational map `u = (Z + Y) / (Z - Y)`.
+pub fn x25519_public(k: [u8; 32]) -> [u8; 32] {
+    let kk: [u8; 32] = k
+    kk[0] = kk[0] & 248u8
+    kk[31] = (kk[31] & 127u8) | 64u8
+    let pt = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(kk, mut pt)
+    std.mem.volatile_zero(mut kk)
+    let num = fe_add(pt.z, pt.y)
+    let den = fe_sub(pt.z, pt.y)
+    ed_zero_p2(mut pt)
+    let inverse = fe_invert(den)
+    let affine = fe_mul(num, inverse)
+    let out = ed_pack(affine)
+    std.mem.volatile_zero_slice(mut num)
+    std.mem.volatile_zero_slice(mut den)
+    std.mem.volatile_zero_slice(mut inverse)
+    std.mem.volatile_zero_slice(mut affine)
+    out
+}
+
+/// Writes the X25519(k, peer) shared secret directly into `out`, failing
+/// [[X25519Error.LowOrderPoint]] when the output is all zero (RFC 7748 §6.1).
+///
+/// The all-zero check uses [[ct_is_zero_u64]] over the OR of the 32 output bytes. `out` is
+/// volatile-zeroed on every failure path, and the local staging buffer is volatile-zeroed before
+/// returning on both success and failure. Callers wanting to avoid returning secret bytes through
+/// `fails` (or copying into a linear [[Secret]]) should prefer this function over
+/// [[x25519_shared]].
+pub fn x25519_shared_into(k: [u8; 32], peer: [u8; 32], mut out: [u8])
+    fails { X25519Error }
+    requires out.len == X25519_KEY_LEN {
+    let raw: [u8; 32] = x25519(k, peer)
+    defer std.mem.volatile_zero(mut raw)
+    let acc: u8 = 0
+    for i in 0..32 { acc = acc | raw[i] }
+    if ct_is_zero_u64(acc.to_u64()) == 1 {
+        std.mem.volatile_zero(mut out)
+        fail X25519Error.LowOrderPoint
+    }
+    let _ = std.slice.copy_bytes(mut out, raw)
+}
+
+/// Computes the X25519(k, peer) shared secret, failing [[X25519Error.LowOrderPoint]] when the
+/// output is all zero (RFC 7748 §6.1).
+pub fn x25519_shared(k: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { X25519Error } {
+    let out: [u8; 32] = [0u8; 32]
+    x25519_shared_into(k, peer, mut out)?
+    out
+}

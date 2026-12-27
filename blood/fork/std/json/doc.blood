@@ -1,0 +1,704 @@
+/// Compact flat-arena RFC 8259 JSON DOM (`std.json.Doc`).
+///
+/// Stores every parsed node as a 16-byte `Copy` `TapeNode` (`tag_len: u64`, `payload: u64`) in
+/// one flat `buf<TapeNode>` (initially reserving `bytes.len / 6 + 16` slots for minified input or
+/// `bytes.len / 16 + 16` for pretty-printed input and growing automatically for denser inputs),
+/// with inline `u64`/`i64`/`f64` numbers, zero-copy `(start, len)` string spans into `src`, a lazy
+/// `unesc` slab that allocates zero bytes unless backslash escapes appear, and `O(1)` container
+/// subtree skipping via end-index payloads. Dropping a `Doc` releases its flat buffers in `O(1)`
+/// with no recursion.
+///
+/// String scanning validates UTF-8 inline during the scan (strict RFC 3629: rejects overlongs,
+/// surrogates, values past U+10FFFF, and truncated sequences) so valid non-ASCII strings stay
+/// zero-copy `STR_SPAN`s. [[Doc.parse]] trusts Blood's `str` UTF-8 invariant and skips per-string
+/// validation; [[Doc.parse_bytes]] on `[u8]` validates every string byte (matching
+/// [[std.json.Value.parse]] / [[std.json.Value.parse_bytes]] and [[std.json.decode]]).
+///
+/// [[std.json.skip_ws]] handles both compact and indented input. The first few bytes help
+/// estimate how much tape to reserve. Container parsing uses dedicated recursive
+/// loops up to [[MAX_INLINE_DEPTH]] (16) levels and spills deeper nesting to an explicit heap
+/// `DocFrame` stack, so up to `max_depth` (default [[std.json.MAX_DEPTH]] = 128) parses with
+/// zero stack overflow.
+///
+/// Homogeneous object arrays share a deduplicated shape table (`ShapedObj`): objects after the
+/// first match pre-packed `"key":` wire words (up to 32 wire bytes / 29-byte keys) and emit only
+/// their value nodes, omitting key nodes. Shape learning is skipped for objects with more than 64
+/// fields or a first key longer than 16 bytes; the compact `doc_parse_shaped_u64_run` fast path
+/// handles up to 16 fields whose wire fits one `u64`. Wire words and the spill frame stack are
+/// cleared after parsing and their capacity is retained on `Doc` so [[Doc.parse_into]] /
+/// [[Doc.parse_bytes_into]] reuse them without reallocating. Mismatches cleanly rewind to plain
+/// `Object` nodes under a global `O(N)` rewind budget so adversarial inputs stay linear.
+///
+/// When a large child object repeats at the same depth, the parser can copy its tape after
+/// matching every input byte. Samples live for one parse. The total length of full comparisons,
+/// including failed matches, is bounded by the input length.
+///
+/// Strictly validates RFC 8259 syntax and UTF-8 (no trailing/leading/double commas, no leading
+/// zeros, no raw control bytes `< 0x20` inside strings, valid escapes and hex digits, valid UTF-8,
+/// no trailing non-whitespace tokens, default nesting depth [[std.json.MAX_DEPTH]] = 128). Lone
+/// UTF-16 surrogate escapes default to `Surrogates.Replace` (U+FFFD), matching [[std.json.Value]]
+/// and [[std.json.Framer]]; pass `ParseOptions { surrogates: .Reject, .. }` to [[Doc.parse_with]] or
+/// [[Doc.parse_bytes_with]] to refuse them. Object lookups ([[DocNode.get]]) are last-key-wins,
+/// matching [[std.json.Value]]; [[DocFields]] yields all members in source order.
+namespace std.json;
+
+/// Converts already-validated UTF-8 bytes into an owned `str` (copies out of any arena/slice).
+/// Callers in this module only pass validated `STR_SPAN`/`shape_spans` slices, decoded `unesc`
+/// bytes (`Surrogates.Replace`/`Reject`), formatted `put_f64` digits, or validated `RAW_NUM`
+/// ASCII bytes.
+@inline
+priv fn doc_raw_str(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+
+// Low 4 bits of `TapeNode.tag_len`.
+priv const DOC_TAG_MASK: u64 = 0x0fu64;
+/// Literal `null` / `false` / `true`; `payload` holds the starting byte offset in `src`.
+priv const DOC_TAG_NULL: u64 = 0u64;
+priv const DOC_TAG_FALSE: u64 = 1u64;
+priv const DOC_TAG_TRUE: u64 = 2u64;
+/// Unsigned integer `0..=std.u64.MAX` in `payload`; `tag_len >> 8` holds the source byte offset.
+priv const DOC_TAG_UINT: u64 = 3u64;
+/// Signed integer `std.i64.MIN..=-1` as two's-complement `u64` (or `0` for `-0`) in `payload`.
+/// `tag_len >> 8` holds the starting `-` byte offset in `src`.
+priv const DOC_TAG_SINT: u64 = 4u64;
+/// Finite IEEE-754 `f64` as `f64.to_bits()` in `payload`; `tag_len >> 8` holds the source offset.
+priv const DOC_TAG_FLOAT: u64 = 5u64;
+/// Valid RFC 8259 number stored verbatim as `(payload, tag_len >> 8)` in `src`: non-finite `f64`
+/// overflow (e.g. `1e400`), integers outside `std.i64.MIN..=std.u64.MAX`, and non-zero numbers that
+/// underflow to `+-0.0` in `f64` (e.g. `1e-400`).
+priv const DOC_TAG_RAW_NUM: u64 = 6u64;
+/// Validated unescaped UTF-8 string; `(payload, tag_len >> 8)` in `src` (quotes excluded).
+priv const DOC_TAG_STR_SPAN: u64 = 7u64;
+/// Validated unescaped UTF-8 string; `(payload, tag_len >> 8)` in `unesc`, preceded by a
+/// [[DOC_UNESC_HDR_LEN]]-byte little-endian `(src_quote_off, src_raw_len)` header.
+priv const DOC_TAG_STR_UNESC: u64 = 8u64;
+/// Container tags are all `>= DOC_TAG_ARRAY` so subtree skip is one comparison; `payload` is end index.
+/// When `count == 0`, [[DOC_FLAG_EMPTY]] is set and `tag_len >> 8` holds the opening `[`/`{` offset.
+priv const DOC_TAG_ARRAY: u64 = 9u64;
+priv const DOC_TAG_OBJECT: u64 = 10u64;
+/// Shaped object: bit 4 = `all_scalars`, bits 8..16 = `field_count`, bits 16..56 = opening `{`
+/// byte offset in `src` (40 bits, up to 1 TiB), bits 56..64 = `shape_id`.
+priv const DOC_TAG_SHAPED_OBJ: u64 = 11u64;
+priv const DOC_FLAG_ALL_SCALARS: u64 = 0x10u64;
+/// Flag bit 4 on empty `DOC_TAG_ARRAY` / `DOC_TAG_OBJECT` nodes (never set on strings).
+priv const DOC_FLAG_EMPTY: u64 = 0x10u64;
+priv const DOC_SHAPED_POS_MASK: u64 = 0x00ff_ffff_ffffu64;
+priv const DOC_SHAPED_POS_LIMIT: u64 = 0x0100_0000_0000u64;
+priv const DOC_UNESC_HDR_LEN: u64 = 16u64;
+
+/// Maximum inline recursion depth for container parsing; deeper nesting spills to the heap stack.
+priv const MAX_INLINE_DEPTH: u64 = 16u64;
+priv const DOC_MAX_SHAPES: u64 = 64u64;
+priv const DOC_MAX_SHAPE_FIELDS: u64 = 64u64;
+priv const DOC_MAX_SHAPE_FIRST_KEY: u64 = 16u64;
+priv const DOC_MAX_SHAPE_KEY_LEN: u64 = 29u64;
+priv const DOC_SHAPE_INIT: u8 = 254u8;
+priv const DOC_SHAPE_DISABLED: u8 = 255u8;
+
+priv const DOC_FRAME_ARRAY: u8 = 0u8;
+priv const DOC_FRAME_OBJECT: u8 = 1u8;
+priv const DOC_FRAME_SHAPED: u8 = 2u8;
+
+priv const DOC_POW10_U64: [u64; 8] = [1u64, 10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64, 10000000u64];
+priv const DOC_POW10_F64: [f64; 8] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0];
+priv const DOC_NODE_ZERO: TapeNode = TapeNode { tag_len: 0u64, payload: 0u64 };
+priv const DOC_HIGH_BITS: u64 = 0x8080_8080_8080_8080u64;
+
+/// Whether raw string bytes are validated as UTF-8 (`Doc.parse_bytes` on `[u8]`) or trusted because
+/// they came from a `str` (`Doc.parse`).
+@derive(Copy, std.Eq)
+@repr(u8)
+priv enum Utf8Check {
+    Validate,
+    Trusted,
+}
+
+/// One 16-byte flat node in a [[Doc]] tape.
+@derive(Copy, std.Eq)
+@repr(C)
+priv struct TapeNode {
+    priv tag_len: u64,
+    priv payload: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DocKeySpan {
+    priv off: u64,
+    priv len: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DocShape {
+    priv keys_off: u32,
+    priv count: u8,
+    /// `0` = all `step <= 8`, `1` = all `step <= 16`, `2` = some `17..=32`.
+    priv max_tier: u8,
+    priv _pad: u16,
+}
+
+/// Parse-only pre-packed wire bytes (see [[doc_encode_wire]]: `"key":` or `"key": `; cleared after parsing, capacity retained on `Doc`).
+@derive(Copy)
+priv struct DocWire {
+    priv pat: [u8; 32],
+    priv step: u8,
+    priv _p0: u8,
+    priv _p1: u16,
+    /// When `step > 0`, 32-bit mismatch mask (`1` for lanes `0..step`); when `step == 0`, full wire length `klen + 3`.
+    priv _p2: u32,
+}
+
+@derive(Copy)
+priv struct DocFrame {
+    priv node_idx: u64,
+    priv count: u64,
+    priv saved_pos: u64,
+    priv saved_unesc: u64,
+    priv kind: u8,
+    priv shape_id: u8,
+    priv field_idx: u8,
+    priv all_scalars: bool,
+    priv saved_shapes: u8,
+    /// Root spill frame only: a shaped rewind here should disable the recursive parent array.
+    priv dis_parent: bool,
+    priv saved_skeys: u16,
+}
+
+/// The previous complete child for one shape slot in this parse. Zero length means empty.
+@derive(Copy)
+priv struct DocChildSample {
+    priv node: u64,
+    priv len: u64,
+    priv depth: u64,
+}
+
+priv const DOC_EMPTY_CHILDREN: [DocChildSample; 16] = [DocChildSample { node: 0, len: 0, depth: 0 }; 16];
+
+/// Parser state shared by the recursive and heap-spill container loops.
+priv struct DocParser {
+    priv nodes: buf<TapeNode>,
+    priv unesc: std.bytes.Bytes,
+    priv shapes: buf<DocShape>,
+    priv spans: buf<DocKeySpan>,
+    priv wires: buf<DocWire>,
+    priv deep: buf<DocFrame>,
+    priv max_depth: u64,
+    priv surrogates: std.json.Surrogates,
+    priv utf8: Utf8Check,
+    priv spec_rewound: u64,
+    priv active_shaped: u64,
+    priv last_obj_idx: u64,
+    priv last_obj_count: u64,
+    priv last_disable_parent: bool,
+    /// Indexed by child shape. Rewind clears samples but never refunds comparison work.
+    priv samples: [DocChildSample; 16],
+    priv compared_bytes: u64,
+    priv child_misses: u64,
+}
+
+/// Options for [[Doc.parse_with]] and [[Doc.parse_bytes_with]] (matching [[FramerOptions]] and
+/// [[PrettyOptions]]).
+@derive(Copy)
+pub struct ParseOptions {
+    /// Maximum nested container depth (`{` / `[`). Defaults to [[std.json.MAX_DEPTH]] (`128`).
+    pub max_depth: u64 = std.json.MAX_DEPTH,
+    /// Handling of lone UTF-16 surrogate escapes. Defaults to `Surrogates.Replace`.
+    pub surrogates: std.json.Surrogates = .Replace,
+}
+
+/// Borrowed, 16-byte `Copy` handle to one validated value inside a [[Doc]].
+///
+/// Sealed to valid indices produced by traversal from [[Doc.root]], so accessors such as
+/// [[DocNode.kind]] and [[DocNode.to_value]] are infallible and Blood's `from` checker keeps a
+/// `DocNode` from outliving its owning `Doc`.
+@derive(Copy)
+pub struct DocNode {
+    priv doc: view Doc,
+    priv idx: u64,
+}
+
+@derive(Copy)
+priv struct RawDocField {
+    priv key: [u8],
+    priv value: u64,
+}
+
+/// Zero-copy object member yielded by [[DocFields.next]]: decoded UTF-8 key bytes and a
+/// [[DocNode]] positioned at its value (mirrors [[std.json.Field]]).
+@derive(Copy)
+pub struct DocField {
+    priv key: [u8],
+    pub value: DocNode,
+}
+
+/// Cursor over an object's members (both plain and shape-compressed). Advance with
+/// [[DocFields.next]] passing the owning [[DocNode]].
+@derive(Copy)
+pub struct DocFields {
+    priv owner: u64,
+    priv cur: u64,
+    priv rem: u64,
+    priv keys_off: u64,
+    priv shaped: bool,
+}
+
+/// Cursor over an array's elements. Advance with [[DocElems.next]] passing the owning
+/// [[DocNode]].
+@derive(Copy)
+pub struct DocElems {
+    priv owner: u64,
+    priv cur: u64,
+    priv end: u64,
+}
+
+/// Flat-arena DOM for a single validated RFC 8259 JSON document. One-shot [[Doc.parse]] /
+/// [[Doc.parse_bytes]] borrow `src` zero-copy; [[Doc.parse_into]] / [[Doc.parse_bytes_into]] copy
+/// validated input into the retained `src_buf` so `Doc` can be reused across caller frame buffers.
+pub struct Doc {
+    priv src: [u8],
+    priv src_buf: std.bytes.Bytes,
+    priv nodes: buf<TapeNode>,
+    priv unesc: std.bytes.Bytes,
+    priv shapes: buf<DocShape>,
+    priv shape_spans: buf<DocKeySpan>,
+    priv wires: buf<DocWire>,
+    priv deep: buf<DocFrame>,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level whitespace, UTF-8 scanning & error helpers
+// ---------------------------------------------------------------------------
+
+@inline(always) priv fn doc_is_digit(c: u8) -> bool { c.wrapping_sub('0') <= 9u8 }
+@inline(always) priv fn doc_is_delim(d: u8, close: u8) -> bool { d == ',' || d == close || (d <= ' ' && std.json.is_ws(d)) }
+@cold priv fn doc_skip_ws_cold(bytes: [u8], at: u64) -> u64 { std.json.skip_ws(bytes, at) }
+
+/// Creates an empty [[Doc]] with no heap allocations, ready to be populated with
+/// [[Doc.parse_into]] or [[Doc.parse_bytes_into]].
+@inline
+pub fn Doc.new() -> Doc {
+    Doc {
+        src: doc_empty_src(),
+        src_buf: std.bytes.Bytes.new(),
+        nodes: std.buf.new<TapeNode>(),
+        unesc: std.bytes.Bytes.new(),
+        shapes: std.buf.new<DocShape>(),
+        shape_spans: std.buf.new<DocKeySpan>(),
+        wires: std.buf.new<DocWire>(),
+        deep: std.buf.new<DocFrame>(),
+    }
+}
+
+/// Clears all parsed nodes, unescaped strings, shapes, and scratch buffers in `doc` while
+/// retaining their allocated capacity, and drops the reference to its previous source slice.
+/// Subsequent [[Doc.parse_into]] / [[Doc.parse_bytes_into]] calls reuse the retained buffers.
+@inline
+pub fn Doc.reset(mut doc: Doc) {
+    doc.src = doc_empty_src()
+    doc.src_buf.clear()
+    doc.nodes.clear()
+    doc.unesc.clear()
+    doc.shapes.clear()
+    doc.shape_spans.clear()
+    doc.wires.clear()
+    doc.deep.clear()
+}
+
+/// Parses `bytes` into `doc`'s tape/unesc/shape buffers (retaining all buffer capacities and
+/// leaving `doc` empty on failure) without storing `bytes` into `doc.src`. Kept separate from
+/// `doc.src` assignment so [[doc_parse_into_with_replay]] copies into `doc.src_buf` without
+/// borrowing the caller's slice, while [[doc_parse_with_replay]] stays zero-copy.
+priv fn doc_parse_buffers(
+    mut doc: Doc, bytes: [u8], max_depth: u64, surrogates: std.json.Surrogates, utf8: Utf8Check,
+    mut out_rewound: u64,
+) fails { std.json.Bad } {
+    let n: u64 = bytes.len
+    let root: u64 = doc_skip_ws_cold(bytes, 0u64)
+    if root >= n {
+        doc.reset()
+        fail doc_bad_tok(root, "a JSON value", .End)
+    }
+    // Indentation affects the tape capacity estimate. All documents use the same whitespace scanner.
+    let pretty = n - root > 1u64 && bytes[root + 1u64] <= ' '
+        && (bytes[root] == '{' || bytes[root] == '[') && doc_detect_pretty(bytes, root + 1u64)
+    let nodes: buf<TapeNode> = std.mem.replace<buf<TapeNode>>(mut doc.nodes, std.buf.new<TapeNode>())
+    let unesc: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut doc.unesc, std.bytes.Bytes.new())
+    let shapes: buf<DocShape> = std.mem.replace<buf<DocShape>>(mut doc.shapes, std.buf.new<DocShape>())
+    let spans: buf<DocKeySpan> = std.mem.replace<buf<DocKeySpan>>(mut doc.shape_spans, std.buf.new<DocKeySpan>())
+    let wires: buf<DocWire> = std.mem.replace<buf<DocWire>>(mut doc.wires, std.buf.new<DocWire>())
+    let deep: buf<DocFrame> = std.mem.replace<buf<DocFrame>>(mut doc.deep, std.buf.new<DocFrame>())
+    doc.src = doc_empty_src()
+    doc.src_buf.clear()
+    nodes.clear()
+    unesc.clear()
+    shapes.clear()
+    spans.clear()
+    wires.clear()
+    deep.clear()
+    let reserve: u64 = if pretty { n / 16u64 + 16u64 } else { n / 6u64 + 16u64 }
+    nodes.reserve(reserve)
+    let parser: DocParser = DocParser {
+        nodes: move nodes, unesc: move unesc,
+        shapes: move shapes, spans: move spans, wires: move wires,
+        deep: move deep, max_depth: max_depth, surrogates: surrogates,
+        utf8: utf8, spec_rewound: 0u64, active_shaped: 0u64,
+        last_obj_idx: 0u64, last_obj_count: 0u64, last_disable_parent: false,
+        samples: DOC_EMPTY_CHILDREN, compared_bytes: 0, child_misses: 0,
+    }
+    let ok: bool = false
+    defer {
+        if !ok {
+            parser.nodes.clear()
+            parser.unesc.clear()
+            parser.shapes.clear()
+            parser.spans.clear()
+        }
+        parser.wires.clear()
+        parser.deep.clear()
+        doc.nodes = std.mem.replace<buf<TapeNode>>(mut parser.nodes, std.buf.new<TapeNode>())
+        doc.unesc = std.mem.replace<std.bytes.Bytes>(mut parser.unesc, std.bytes.Bytes.new())
+        doc.shapes = std.mem.replace<buf<DocShape>>(mut parser.shapes, std.buf.new<DocShape>())
+        doc.shape_spans = std.mem.replace<buf<DocKeySpan>>(mut parser.spans, std.buf.new<DocKeySpan>())
+        doc.wires = std.mem.replace<buf<DocWire>>(mut parser.wires, std.buf.new<DocWire>())
+        doc.deep = std.mem.replace<buf<DocFrame>>(mut parser.deep, std.buf.new<DocFrame>())
+    }
+    let pos: u64 = doc_parse_value(bytes, mut parser, root, 0u64, 0u8)?
+    let tail: u64 = std.json.skip_ws(bytes, pos)
+    if tail < n { fail doc_bad(bytes, tail, "the end of the input") }
+    out_rewound = parser.spec_rewound
+    ok = true
+}
+
+priv fn doc_parse_into_with_replay(
+    mut doc: Doc, bytes: [u8], max_depth: u64, surrogates: std.json.Surrogates, utf8: Utf8Check,
+    mut out_rewound: u64,
+) fails { std.json.Bad } {
+    doc_parse_buffers(mut doc, bytes, max_depth, surrogates, utf8, mut out_rewound)?
+    // Copy validated input into `doc.src_buf` so `doc` does not borrow `bytes` across caller
+    // frame reuse or scope exit (0 heap allocations once `src_buf` is warmed).
+    doc.src_buf.push_bytes(bytes)
+}
+
+priv fn doc_parse_with_replay(
+    bytes: [u8], max_depth: u64, surrogates: std.json.Surrogates, utf8: Utf8Check, mut out_rewound: u64,
+) -> Doc fails { std.json.Bad } {
+    let doc: Doc = Doc.new()
+    doc_parse_buffers(mut doc, bytes, max_depth, surrogates, utf8, mut out_rewound)?
+    doc.src = bytes
+    doc
+}
+
+/// Parses one complete RFC 8259 JSON document from a `str` with `options`. Blood's `str` invariant
+/// already guarantees well-formed UTF-8, so raw string bytes skip per-string UTF-8 validation;
+/// syntax, escapes, control bytes, and surrogates are checked identically to
+/// [[Doc.parse_bytes_with]]. Leading and trailing RFC 8259 whitespace are allowed.
+@inline
+pub fn Doc.parse_with(text: str, options: ParseOptions) -> Doc fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_with_replay(text, options.max_depth, options.surrogates, .Trusted, mut rewound)?
+}
+
+/// Parses one complete RFC 8259 JSON document from `bytes` with `options`, validating UTF-8 in
+/// every raw string. Leading and trailing RFC 8259 whitespace are allowed.
+@inline
+pub fn Doc.parse_bytes_with(bytes: [u8], options: ParseOptions) -> Doc fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_with_replay(bytes, options.max_depth, options.surrogates, .Validate, mut rewound)?
+}
+
+/// Parses one complete RFC 8259 JSON document from a `str` with default [[ParseOptions]]
+/// (`max_depth = std.json.MAX_DEPTH`, `surrogates = .Replace`, matching [[std.json.Value.parse]]).
+@inline
+pub fn Doc.parse(text: str) -> Doc fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_with_replay(text, std.json.MAX_DEPTH, .Replace, .Trusted, mut rewound)?
+}
+
+/// Parses one complete RFC 8259 JSON document from raw UTF-8 `bytes` with default [[ParseOptions]]
+/// (matching [[std.json.Value.parse_bytes]]).
+@inline
+pub fn Doc.parse_bytes(bytes: [u8]) -> Doc fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_with_replay(bytes, std.json.MAX_DEPTH, .Replace, .Validate, mut rewound)?
+}
+
+/// Clears `doc` and parses one complete RFC 8259 JSON document from `text` with `options`,
+/// copying `text` into `doc`'s retained source buffer and reusing its tape, unescape, shape, and
+/// spill buffers. Performs zero heap allocations once existing capacity covers the new document.
+/// Because `text` is copied into `doc`, `doc` does not borrow `text`, so callers can reuse or drop
+/// their input buffer across frames (unlike one-shot [[Doc.parse_with]], which borrows `text`
+/// zero-copy). On failure, `doc` is left empty ([[Doc.is_empty]] is `true`) with retained capacity
+/// preserved.
+@inline
+pub fn Doc.parse_into_with(mut doc: Doc, text: str, options: ParseOptions) fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_into_with_replay(mut doc, text, options.max_depth, options.surrogates, .Trusted, mut rewound)?
+}
+
+/// Clears `doc` and parses one complete RFC 8259 JSON document from `bytes` with `options`,
+/// validating UTF-8 in every raw string, copying `bytes` into `doc`'s retained source buffer, and
+/// reusing its tape, unescape, shape, and spill buffers. Does not borrow `bytes`, so callers may
+/// clear or drop the backing buffer immediately afterward (see [[Doc.parse_into_with]]). On
+/// failure, `doc` is left empty with retained capacity preserved.
+@inline
+pub fn Doc.parse_bytes_into_with(mut doc: Doc, bytes: [u8], options: ParseOptions) fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_into_with_replay(mut doc, bytes, options.max_depth, options.surrogates, .Validate, mut rewound)?
+}
+
+/// Clears `doc` and parses `text` with default [[ParseOptions]], reusing `doc`'s retained buffers.
+/// See [[Doc.parse_into_with]] for failure and lifetime semantics.
+@inline
+pub fn Doc.parse_into(mut doc: Doc, text: str) fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_into_with_replay(mut doc, text, std.json.MAX_DEPTH, .Replace, .Trusted, mut rewound)?
+}
+
+/// Clears `doc` and parses `bytes` with default [[ParseOptions]] (validating UTF-8 in every raw
+/// string), reusing `doc`'s retained buffers. See [[Doc.parse_bytes_into_with]] for failure and
+/// lifetime semantics.
+@inline
+pub fn Doc.parse_bytes_into(mut doc: Doc, bytes: [u8]) fails { std.json.Bad } {
+    let rewound: u64 = 0u64
+    doc_parse_into_with_replay(mut doc, bytes, std.json.MAX_DEPTH, .Replace, .Validate, mut rewound)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal indexed tape helpers (shared by `DocNode`, `encode.blood`, and white-box tests)
+// ---------------------------------------------------------------------------
+
+@inline(always) priv fn doc_node_new(doc: view Doc, idx: u64) -> DocNode from { doc } { DocNode { doc: doc, idx: idx } }
+@inline(always) priv fn doc_node_doc(n: DocNode) -> view Doc from { n } { n.doc }
+@inline(always) priv fn doc_node_idx(n: DocNode) -> u64 { n.idx }
+@inline priv fn doc_node_count(doc: Doc) -> u64 { doc.nodes.len() }
+@inline priv fn doc_tape_node(doc: Doc, idx: u64) -> Option<TapeNode> {
+    if idx < doc.nodes.len() { .Some(doc.nodes.get(idx)) } else { .None }
+}
+@inline priv fn doc_unesc_len(doc: Doc) -> u64 { doc.unesc.len() }
+@inline priv fn doc_shape_count(doc: Doc) -> u64 { doc.shapes.len() }
+
+/// `true` when `doc` holds no parsed value (freshly created with [[Doc.new]], cleared with
+/// [[Doc.reset]], or after a failed `parse_into*` call).
+@inline(always)
+pub fn Doc.is_empty(doc: Doc) -> bool {
+    doc.nodes.len() == 0u64
+}
+
+/// Handle to the root JSON value of `doc`. On an empty `doc` ([[Doc.is_empty]]), never traps:
+/// predicates return `false`, typed getters and lookups return `.None`, cursors are empty,
+/// [[DocNode.raw_bytes]] returns an empty slice, and [[DocNode.kind]] / [[DocNode.to_value]]
+/// yield `.Null`.
+@inline(always)
+pub fn Doc.root(doc: Doc) -> DocNode from { doc } {
+    doc_node_new(doc, 0u64)
+}
+
+/// Trimmed original validated RFC 8259 byte slice of `doc` (leading and trailing ASCII whitespace
+/// stripped, matching [[std.json.Cursor.raw]]). Zero heap allocations.
+@inline
+pub fn Doc.raw(doc: Doc) -> [u8] from { doc } {
+    let src: [u8] = doc_src(doc)
+    let start: u64 = std.json.skip_ws(src, 0u64)
+    let end: u64 = src.len
+    while end > start && std.json.is_ws(src[end - 1u64]) { end -= 1u64 }
+    src[start..end]
+}
+
+/// Re-parses `doc` directly from its source slice using `T`'s [[std.Json]] implementation
+/// without re-encoding (delegates to [[std.json.decode_bytes]], which applies default
+/// [[std.json.MAX_DEPTH]] and `Surrogates.Replace`; use [[Doc.to_value]] for documents parsed
+/// with a deeper `ParseOptions.max_depth`).
+@inline
+pub fn Doc.decode<T: std.Json>(doc: Doc) -> T fails { std.json.Bad } {
+    std.json.decode_bytes<T>(doc_src(doc))?
+}
+
+/// Converts `doc` into an owned [[std.json.Value]]. See [[DocNode.to_value]] for iterative depth
+/// and floating-point formatting semantics.
+@inline
+pub fn Doc.to_value(doc: Doc) -> std.json.Value {
+    doc_node_to_value(doc, 0u64)
+}
+
+/// The RFC 8259 value kind of `n` (matching [[std.json.Value.kind]] and [[std.json.Cursor.kind]]).
+@inline(always) pub fn DocNode.kind(n: DocNode) -> std.json.Kind { doc_kind(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_null(n: DocNode) -> bool { doc_is_null(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_bool(n: DocNode) -> bool { doc_is_bool(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_number(n: DocNode) -> bool { doc_is_number(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_str(n: DocNode) -> bool { doc_is_str(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_array(n: DocNode) -> bool { doc_is_array(n.doc, n.idx) }
+@inline(always) pub fn DocNode.is_object(n: DocNode) -> bool { doc_is_object(n.doc, n.idx) }
+
+/// Byte length for strings, element count for arrays, member count for objects, and `0` for
+/// `null`, booleans, and numbers (including oversized numbers stored verbatim).
+@inline(always) pub fn DocNode.len(n: DocNode) -> u64 { doc_len(n.doc, n.idx) }
+
+@inline(always) pub fn DocNode.as_bool(n: DocNode) -> Option<bool> { doc_as_bool(n.doc, n.idx) }
+/// Unsigned integer value when `n` is a non-negative integer fitting in `u64` (rejects `-0`).
+@inline(always) pub fn DocNode.as_u64(n: DocNode) -> Option<u64> { doc_as_u64(n.doc, n.idx) }
+/// Signed integer value when `n` is an exact integer fitting in `i64` (`-0` yields `0`).
+@inline(always) pub fn DocNode.as_i64(n: DocNode) -> Option<i64> { doc_as_i64(n.doc, n.idx) }
+/// Finite `f64` value for any integer or finite number (`-0` yields `-0.0`; overflow like `1e400`
+/// yields `.None`).
+@inline(always) pub fn DocNode.as_f64(n: DocNode) -> Option<f64> { doc_as_f64(n.doc, n.idx) }
+/// Decoded, unescaped string copied into an owned `str` (inline up to 23 bytes).
+@inline(always) pub fn DocNode.as_str(n: DocNode) -> Option<str> { doc_as_str(n.doc, n.idx) }
+/// Borrowed, decoded UTF-8 bytes of a string node without copying.
+@inline(always) pub fn DocNode.as_str_bytes(n: DocNode) -> Option<[u8]> from { n } { doc_as_str_bytes(n.doc, n.idx) }
+/// Borrowed, lossless RFC 8259 source bytes of `n` without leading or trailing whitespace and with
+/// zero heap allocations (matching [[Doc.raw]] at the root and [[std.json.Cursor.raw]]).
+///
+/// - `null`, `true`, `false`: exact literal slice (`"null"`, `"true"`, `"false"`).
+/// - Numbers: exact original source lexeme without `f64` rounding or reformatting (e.g. `"1.00"`,
+///   `"-0.0"`, `"1e-20"`, arbitrary-precision decimals, and `i64`/`u64` extremes).
+/// - Strings: exact quoted slice including surrounding `"` and original escape sequences.
+/// - Arrays and objects: exact slice from `[`/`{` through its matching `]`/`}`, preserving internal
+///   whitespace and formatting (works for both plain and shape-compressed objects at any depth).
+/// - Empty/reset `Doc`: empty slice (`len == 0`).
+@inline pub fn DocNode.raw_bytes(n: DocNode) -> [u8] from { n } { doc_raw_bytes(n.doc, n.idx) }
+
+/// Looks up `key` in an object node (last-key-wins, matching `Value.get_view`), or `.None` when
+/// `n` is not an object or `key` is absent.
+@inline
+pub fn DocNode.get(n: DocNode, key: str) -> Option<DocNode> from { n } {
+    if doc_get_bytes(n.doc, n.idx, key) is .Some(i) { .Some(doc_node_new(n.doc, i)) } else { .None }
+}
+
+/// Returns element `index` of an array node (matching `Value.at_view`), or `.None` when `n` is
+/// not an array or `index` is out of bounds.
+@inline
+pub fn DocNode.at(n: DocNode, index: u64) -> Option<DocNode> from { n } {
+    if doc_at(n.doc, n.idx, index) is .Some(i) { .Some(doc_node_new(n.doc, i)) } else { .None }
+}
+
+/// Cursor over an array node's elements (empty if `n` is not an array). Advance with
+/// `while it.next(n) is .Some(elem) { .. }`.
+@inline(always) @overflow(wrap) pub fn DocNode.elems(n: DocNode) -> DocElems {
+    // Kept at depth 1 for cross-shard inlining; n.idx < n.doc.nodes.len() prevents wraparound.
+    if n.idx >= n.doc.nodes.len() { return DocElems { owner: n.idx, cur: 0u64, end: 0u64 } }
+    let nd: TapeNode = n.doc.nodes.get(n.idx)
+    if (nd.tag_len & DOC_TAG_MASK) == DOC_TAG_ARRAY { DocElems { owner: n.idx, cur: n.idx + 1u64, end: nd.payload } }
+    else { DocElems { owner: n.idx, cur: 0u64, end: 0u64 } }
+}
+
+/// Cursor over an object node's members in source order (empty if `n` is not an object). Advance
+/// with `while it.next(n) is .Some(field) { .. }`.
+@inline(always) @overflow(wrap) pub fn DocNode.fields(n: DocNode) -> DocFields {
+    // Kept at depth 1 for cross-shard inlining; n.idx < n.doc.nodes.len() prevents wraparound.
+    if n.idx >= n.doc.nodes.len() { return DocFields { owner: n.idx, cur: 0u64, rem: 0u64, keys_off: 0u64, shaped: false } }
+    let tl: u64 = n.doc.nodes.get(n.idx).tag_len
+    let tag: u64 = tl & DOC_TAG_MASK
+    if tag == DOC_TAG_SHAPED_OBJ {
+        let sh: DocShape = n.doc.shapes.get(tl >> 56u64)
+        DocFields { owner: n.idx, cur: n.idx + 1u64, rem: (tl >> 8u64) & 0xffu64, keys_off: sh.keys_off.to_u64(), shaped: true }
+    } else if tag == DOC_TAG_OBJECT {
+        let rem: u64 = if (tl & DOC_FLAG_EMPTY) != 0u64 { 0u64 } else { tl >> 8u64 }
+        DocFields { owner: n.idx, cur: n.idx + 1u64, rem: rem, keys_off: 0u64, shaped: false }
+    } else { DocFields { owner: n.idx, cur: 0u64, rem: 0u64, keys_off: 0u64, shaped: false } }
+}
+
+/// Converts the subtree rooted at `n` into an owned [[std.json.Value]] iteratively (no recursion;
+/// note [[std.json.Value]]'s destructor and derived `Eq` remain recursive). Integers in
+/// `std.i64.MIN..=std.u64.MAX` (including `-0`) and out-of-range/underflowing numbers keep exact source
+/// text; other finite floats use [[std.json.put_f64]]'s shortest round-trip form (e.g. `1.50`
+/// becomes `1.5`, `1e2` becomes `100.0`, `1.00000000000000000001` becomes `1.0`). Decode with
+/// `std.json.decode_bytes<std.json.Value>` when exact original text of every float is needed.
+@inline
+pub fn DocNode.to_value(n: DocNode) -> std.json.Value {
+    doc_node_to_value(n.doc, n.idx)
+}
+
+/// Borrowed, already-decoded UTF-8 key bytes of `f` without copying.
+@inline(always)
+pub fn DocField.key(f: DocField) -> [u8] from { f } {
+    f.key
+}
+
+/// Zero-allocation equality check between `f`'s decoded UTF-8 key and `want`.
+@inline(always) @overflow(wrap)
+pub fn DocField.key_eq(f: DocField, want: str) -> bool {
+    // Inline <= 16-byte overlapping word compares at depth 1 so small caller shards do not leave
+    // depth-2 `std.bytes.eq` out of line; longer keys delegate to `std.bytes.eq`.
+    let a: [u8] = f.key
+    let b: [u8] = want
+    let n: u64 = a.len
+    if n != b.len { false }
+    else if n == 0u64 { true }
+    else if n < 4u64 { ((a[0] ^ b[0]) | (a[n >> 1u64] ^ b[n >> 1u64]) | (a[n - 1u64] ^ b[n - 1u64])) == 0u8 }
+    else if n < 8u64 { ((std.bytes.load_u32_le(a, 0u64) ^ std.bytes.load_u32_le(b, 0u64)) | (std.bytes.load_u32_le(a, n - 4u64) ^ std.bytes.load_u32_le(b, n - 4u64))) == 0u32 }
+    else if n <= 16u64 { ((std.bytes.load_u64_le(a, 0u64) ^ std.bytes.load_u64_le(b, 0u64)) | (std.bytes.load_u64_le(a, n - 8u64) ^ std.bytes.load_u64_le(b, n - 8u64))) == 0u64 }
+    else { std.bytes.eq(a, b) }
+}
+
+/// Copies `f`'s validated, decoded UTF-8 key into an owned `str`.
+@inline
+pub fn DocField.key_str(f: DocField) -> str {
+    doc_raw_str(f.key)
+}
+
+/// Advances `it` over the array `n` that created it, matching `std.bytes.Hits.next` so yielded
+/// handles borrow `n` rather than the local cursor. Returns `.None` and exhausts `it` once done,
+/// when `n` is a different node in the document, or if `it` does not fit within `n`'s document.
+@inline(always) @overflow(wrap)
+pub fn DocElems.next(mut it: DocElems, n: DocNode) -> Option<DocNode> from { n } {
+    // Kept at depth 1 for cross-shard inlining (mirrors `doc_elems_next_idx`); idx < nlen prevents wrap.
+    let nlen: u64 = n.doc.nodes.len()
+    if it.owner != n.idx || it.cur >= it.end || it.cur >= nlen {
+        it.cur = it.end
+        return .None
+    }
+    let idx: u64 = it.cur
+    let nd: TapeNode = n.doc.nodes.get(idx)
+    let next: u64 = if (nd.tag_len & DOC_TAG_MASK) >= DOC_TAG_ARRAY { nd.payload } else { idx + 1u64 }
+    it.cur = if next > idx { next } else { it.end }
+    .Some(DocNode { doc: n.doc, idx: idx })
+}
+
+/// Advances `it` over the object `n` that created it, matching `std.bytes.Hits.next` so yielded
+/// fields borrow `n` rather than the local cursor. Returns `.None` and exhausts `it` once done,
+/// when `n` is a different node in the document, or if `it` does not fit within `n`'s document.
+@inline(always) @overflow(wrap)
+pub fn DocFields.next(mut it: DocFields, n: DocNode) -> Option<DocField> from { n } {
+    // Kept at depth 1 with a single trailing Option.Some so the 40-byte sret return stays
+    // scalarizable across shards (mirrors `doc_fields_next_raw`, which internal `from { doc }`
+    // callers keep). Guarded against wraparound by it.rem > 0, ko < shape_spans.len(),
+    // v_idx < nlen (nlen - v_idx >= 2 on plain branch), and off/len <= buf_len - off.
+    if it.owner != n.idx || it.rem == 0u64 {
+        it.rem = 0u64
+        return .None
+    }
+    let src: [u8] = doc_src(n.doc)
+    let nlen: u64 = n.doc.nodes.len()
+    let slen: u64 = src.len
+    let v_idx: u64 = it.cur
+    let key: [u8] = if it.shaped {
+        let ko: u64 = it.keys_off
+        if ko >= n.doc.shape_spans.len() || v_idx >= nlen { it.rem = 0u64; return .None }
+        let sp: DocKeySpan = n.doc.shape_spans.get(ko)
+        if sp.off > slen || sp.len > slen - sp.off { it.rem = 0u64; return .None }
+        it.keys_off = ko + 1u64
+        src[sp.off..sp.off + sp.len]
+    } else {
+        if v_idx >= nlen || nlen - v_idx < 2u64 { it.rem = 0u64; return .None }
+        let kn: TapeNode = n.doc.nodes.get(v_idx)
+        let ktag: u64 = kn.tag_len & DOC_TAG_MASK
+        let klen: u64 = kn.tag_len >> 8u64
+        v_idx += 1u64
+        if ktag == DOC_TAG_STR_SPAN {
+            if kn.payload > slen || klen > slen - kn.payload { it.rem = 0u64; return .None }
+            src[kn.payload..kn.payload + klen]
+        } else if ktag == DOC_TAG_STR_UNESC {
+            let u: [u8] = n.doc.unesc.view_of()
+            if kn.payload > u.len || klen > u.len - kn.payload { it.rem = 0u64; return .None }
+            u[kn.payload..kn.payload + klen]
+        } else {
+            it.rem = 0u64
+            return .None
+        }
+    }
+    let vn: TapeNode = n.doc.nodes.get(v_idx)
+    let next: u64 = if (vn.tag_len & DOC_TAG_MASK) >= DOC_TAG_ARRAY { vn.payload } else { v_idx + 1u64 }
+    it.rem -= 1u64
+    it.cur = if next > v_idx { next } else { nlen }
+    .Some(DocField { key: key, value: DocNode { doc: n.doc, idx: v_idx } })
+}

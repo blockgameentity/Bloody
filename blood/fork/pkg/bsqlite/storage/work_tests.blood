@@ -1,0 +1,249 @@
+namespace bsqlite;
+
+priv fn pressure_limits() -> WorkLimits {
+    WorkLimits { flat_keys: 8, hot_versions: 8, claim_blocks: 4, meta_tiles: 4 }
+}
+
+test "workspace colliding flat keys, 64-bit values and the ninth-key migration have one ordered authority" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-flat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(tmp)))
+        defer close_workspace(move w)
+        w.limits = pressure_limits()
+        let d = empty_directory(.Heads)
+        for i in 0..8 {
+            let id = pg((1 + 16 * i).to_u32())
+            set_entry(mut w, mut d, id, .Some(.Head(VersionId { raw: 0x1_0000_0000 + i })))?
+        }
+        set_entry(mut w, mut d, pg(17), .None)?
+        assert flat_get(w.heads, pg(17)) is .None && flat_get(w.heads, pg(113)) == .Some(0x1_0000_0007)
+        set_entry(mut w, mut d, pg(17), .Some(.Head(VersionId { raw: 71 })))?
+        set_entry(mut w, mut d, pg(1), .Some(.Head(VersionId { raw: 91 })))?
+        assert d.mode is .Flat && d.count == 8 && w.meta_file is .None
+        set_entry(mut w, mut d, pg(0x8000_0001), .Some(.Head(VersionId { raw: 8 })))?
+        assert d.mode is .Tiled && d.count == 9 && w.heads.slots.len() == 0
+        let .Some(.Head(v)) = lookup_entry(mut w, d, pg(113))? else { fail Error.Corrupt }
+        assert v.raw == 0x1_0000_0007
+        order_dir(mut w, d)?
+        let it = scan_dir(d)
+        for id in [1u32, 17, 33, 49, 65, 81, 97, 113, 0x8000_0001] {
+            let .Some(e) = next_entry(mut w, d, mut it)? else { fail Error.Corrupt }
+            assert e.0 == pg(id) && e.1 is .Head
+        }
+        assert next_entry(mut w, d, mut it)? is .None
+        drop_dir(mut w, mut d)?
+        assert d.mode is .Flat && d.count == 0
+    }
+}
+
+test "workspace claims stay in place through group 512 then reject a duplicate after cold eviction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-claims")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(tmp)))
+        defer close_workspace(move w)
+        let c = Claims { count: 0 }
+        for i in 0..512 { claim(mut w, mut c, pg((1 + 32768 * i).to_u32()))? }
+        claim(mut w, mut c, pg(32768))?
+        assert c.count == 513 && w.bits.blocks.len() == 512 && w.meta.bytes.len() == 0
+        assert w.bits.blocks[0][0] == 1 && w.bits.blocks[0][511] == 0x8000_0000_0000_0000
+        assert try { claim(mut w, mut c, pg(1))?; false } catch { e => e is .Corrupt }
+        assert c.count == 513 && w.meta_file is .None
+        w.limits.meta_tiles = 4
+        for i in 512..519 { claim(mut w, mut c, pg((1 + 32768 * i).to_u32()))? }
+        assert w.bits.chunks[512] is .Cold && w.bits.blocks.len() == 512
+        assert w.meta_file is .Some && w.meta.bytes.len() <= 4
+        assert try { claim(mut w, mut c, pg(16777217))?; false } catch { e => e is .Corrupt }
+        assert c.count == 520
+        finish_claims(mut w, mut c)?
+        assert w.bits.blocks.len() == 0 && w.bits.chunks.len() == 0
+    }
+}
+
+test "workspace metadata survives replacement and a recycled block cannot resurrect an old word" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(tmp)))
+        defer close_workspace(move w)
+        w.limits = pressure_limits()
+        let first = alloc_block(mut w, .Bits)?
+        let k = load_block(mut w, first, .Bits)?
+        w.meta.bytes[k.raw].put_u32_le(4092, 0x10000007)
+        for i in 0..8 { let _ = alloc_block(mut w, .Radix)? }
+        let back = load_block(mut w, first, .Bits)?
+        assert le32(w.meta.bytes[back.raw].view_of(), 4092)? == 0x10000007
+        free_block(mut w, first)?
+        let fresh = alloc_block(mut w, .Versions)?
+        assert first == fresh
+        let clean = load_block(mut w, fresh, .Versions)?
+        assert le32(w.meta.bytes[clean.raw].view_of(), 4092)? == 0
+    }
+}
+
+test "workspace private bodies verify physical and page IDs, reuse the spare and reject changed bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-body")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(tmp)))
+        defer close_workspace(move w)
+        let b = std.bytes.Bytes.new()
+        let id = spill_body(mut w, .None, pg(7), FIXTURE_BASIC[0..512])?
+        assert id.raw == 1 && w.body_high == 1
+        let .Some(viewer) = w.bodies else { fail Error.Io }
+        let f = viewer
+        let r = fd_io(f.read, |fd: std.os.Fd| -> Result<(), Error> { try read_exact(fd, 0, 544, mut b) })
+        assert r is .Ok && le32(b.view_of(), 0)? == 6 && le32(b.view_of(), 4)? == 512
+        assert le32(b.view_of(), 8)? == 1 && le32(b.view_of(), 16)? == 7
+        assert b.view_range(32, 544).eq(FIXTURE_BASIC[0..512])
+        let sums = wal_cksum(b.view_range(0, 24), 0, 0, false)
+        let check = wal_cksum(b.view_range(32, 544), sums.0, sums.1, false)
+        assert le32(b.view_of(), 24)? == check.0 && le32(b.view_of(), 28)? == check.1
+        let same = spill_body(mut w, .Some(id), pg(9), FIXTURE_BASIC[512..1024])?
+        assert same == id && w.body_high == 1
+        assert try { read_body(mut w, id, pg(7), 512, mut b)?; false } catch { e => e is .Io }
+        read_body(mut w, id, pg(9), 512, mut b)?
+        assert b.view_of().eq(FIXTURE_BASIC[512..1024])
+        let put = fd_io(f.write, |fd: std.os.Fd| -> Result<(), Error> { try write_exact(fd, 32, b"\xff") })
+        assert put is .Ok
+        assert try { read_body(mut w, id, pg(9), 512, mut b)?; false } catch { e => e is .Io }
+    }
+}
+
+test "workspace spool is unlinked, independent and reused until teardown" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-spool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let w = workspace_new(.Directory(dir.clone()))
+        defer close_workspace(move w)
+        assert w.spool_file is .None && w.meta_file is .None && w.bodies is .None
+        ensure_private(mut w, .Spool)?
+        let .Some(first) = w.spool_file else { fail Error.Io }
+        let f = first
+        ensure_private(mut w, .Bodies)?
+        ensure_private(mut w, .Spool)?
+        let .Some(current) = w.spool_file else { fail Error.Io }
+        let .Some(body) = w.bodies else { fail Error.Io }
+        assert current.id == f.id && current.read == f.read && current.write == f.write
+        assert current.id != body.id && current.read >= 0 && current.write >= 0
+        assert std.sys.Fs.list(dir)?.len() == 0
+    }
+}
+
+test "workspace pressure charges distinct claim groups, not the largest page number" {
+    provide { std.sys.MemFs } {
+        let w = workspace_new(.Directory("/"))
+        defer close_workspace(move w)
+        w.limits = pressure_limits()
+        let c = Claims { count: 0 }
+        for n in [99u32, 80, 0, 4] { claim(mut w, mut c, pg(1 + n * 32768))? }
+        assert w.meta_file is .None && w.meta.tags.len() == 0 && w.bits.blocks.len() == 4
+        assert w.bits.chunks[99] is .Hot && w.bits.chunks[80] is .Hot
+        claim(mut w, mut c, pg(32769))?
+        assert c.count == 5 && w.bits.chunks[1] is .Cold
+        assert try { claim(mut w, mut c, pg(0xffff_ffff))?; false } catch { e => e is .Corrupt }
+        finish_claims(mut w, mut c)?
+        assert c.count == 0 && w.bits.chunks.len() == 0 && w.bits.blocks.len() == 0
+    }
+}
+
+test "workspace pressure tiled scans require no key mirror, recycle subtrees and preserve order after faults" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("w1-radix")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(dir)))
+        defer close_workspace(move w)
+        w.limits = pressure_limits()
+        let d = empty_directory(.Frames)
+        let keys: [u32] = [1, 15, 511, 512, 513, 262143, 262144, 263000, 134217728, 134217729, 0x8000_0000, 0xffff_fffe]
+        let high = 0u64
+        for round in 0..2 {
+            for j in 0..keys.len {
+                let k = keys[keys.len - j - 1]
+                set_entry(mut w, mut d, pg(k), .Some(.Frame(WalFrame { raw: k })))?
+            }
+            assert d.count == keys.len && d.mode is .Tiled && w.source.slots.len() == 0
+            if round == 0 { high = w.meta.high } else { assert w.meta.high == high }
+            order_dir(mut w, d)?
+            assert w.source.ordered.len() == 0
+            for _ in 0..2 {
+                let it = scan_dir(d)
+                for k in keys {
+                    let .Some((id, .Frame(frame))) = next_entry(mut w, d, mut it)? else { fail Error.Corrupt }
+                    assert id == pg(k) && frame.raw == k
+                }
+                assert next_entry(mut w, d, mut it)? is .None
+            }
+            for k in keys {
+                set_entry(mut w, mut d, pg(k), .None)?
+                assert lookup_entry(mut w, d, pg(k))? is .None
+            }
+            assert d.count == 0 && d.mode is .Flat
+        }
+    }
+}
+
+test "workspace pressure a read-only cap allows updates but refuses a new key without touching the source" {
+    provide { std.sys.MemFs } {
+        let w = workspace_new(.ReadOnly)
+        defer close_workspace(move w)
+        w.limits = pressure_limits()
+        let d = empty_directory(.Frames)
+        for j in 1..9 {
+            set_entry(mut w, mut d, pg(j.to_u32()), .Some(.Frame(WalFrame { raw: 1 })))?
+        }
+        set_entry(mut w, mut d, pg(1), .Some(.Frame(WalFrame { raw: 17 })))?
+        assert try { set_entry(mut w, mut d, pg(9), .Some(.Frame(WalFrame { raw: 18 })))?; false }
+            catch { e => e is .ResourceLimit }
+        assert flat_get(w.source, pg(1)) == .Some(17) && flat_get(w.source, pg(9)) is .None
+        assert d.count == 8 && d.mode is .Flat && w.meta_file is .None
+        assert try { set_entry(mut w, mut d, pg(1), .Some(.UndoOffset(23)))?; false } catch { e => e is .Corrupt }
+        assert try { set_entry(mut w, mut d, pg(0xffff_ffff), .None)?; false } catch { e => e is .Corrupt }
+    }
+}
+
+test "workspace pressure fresh tiles are dirty, verified reloads stay clean, and recycling twice fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("w1-tiles")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(dir)))
+        defer close_workspace(move w)
+        w.limits.meta_tiles = 2
+        let one = alloc_block(mut w, .Bits)?
+        let slot = load_block(mut w, one, .Bits)?
+        let .Some(fresh) = w.meta.tags[slot.raw] else { fail Error.Corrupt }
+        assert fresh.state is .Modified
+        w.meta.bytes[slot.raw].put_u64_le(0, 77)
+        let two = alloc_block(mut w, .Radix)?
+        let three = alloc_block(mut w, .Versions)?
+        let at = load_block(mut w, one, .Bits)?
+        let .Some(prior) = w.meta.tags[at.raw] else { fail Error.Corrupt }
+        assert prior.state is .Clean && std.bytes.load_u64_le(w.meta.bytes[at.raw].view_of(), 0) == 77
+        free_block(mut w, two)?
+        free_block(mut w, three)?
+        assert try { free_block(mut w, two)?; false } catch { e => e is .Corrupt }
+        assert alloc_block(mut w, .Bits)? == three
+        assert alloc_block(mut w, .Bits)? == two
+    }
+}
+
+test "workspace a damaged metadata victim fails closed without installing a tag" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("w1-verified")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = workspace_new(.Directory(std.r#test.TempDir.path(dir)))
+        defer close_workspace(move w)
+        w.limits.meta_tiles = 1
+        let id = alloc_block(mut w, .Bits)?
+        let other = alloc_block(mut w, .Radix)?
+        let .Some(f) = w.meta_file else { fail Error.Io }
+        let result = fd_io(f.write, |fd: std.os.Fd| -> Result<(), Error> { try write_exact(fd, 4097, b"\x7f") })
+        assert result is .Ok
+        assert try { let _ = load_block(mut w, id, .Bits)?; false } catch { e => e is .Io }
+        assert w.meta.tags[0] is .None
+        let again = load_block(mut w, other, .Radix)?
+        assert again.raw == 0 && w.meta.bytes[0].view_of()[0] == 0
+    }
+}

@@ -1,0 +1,833 @@
+/// A failed WAL roll must never lose an acknowledged write. `flush` writes and opens the new
+/// `WalWriter` before committing `CURRENT`, so pre-commit failures leave `old_wal_id` live while
+/// an ambiguous `CURRENT` directory-sync failure poisons the handle closed until reopen. This
+/// sweeps the I/O op each operation fails at and holds the handle to that promise.
+namespace kv;
+
+priv struct FpDiskState {
+    priv fs: std.sim.SimFs,
+    priv eio_fired: u64,
+}
+
+priv shareable service FpProbe {
+    fn ops() -> u64;
+    fn eio_fired() -> u64;
+}
+
+@derive(Copy)
+priv struct FpCutRes {
+    priv ok: bool,
+    priv start_ops: u64,
+    priv end_ops: u64,
+    priv fired: u64,
+    priv op_failed: bool,
+    priv post_ok: bool,
+    priv poisoned: bool,
+    priv matched: bool,
+}
+
+priv fn fp_fail_res() -> FpCutRes {
+    FpCutRes {
+        ok: false, start_ops: 0u64, end_ops: 0u64, fired: 0u64,
+        op_failed: false, post_ok: false, poisoned: false, matched: false,
+    }
+}
+
+priv fn fp_set_faults(mut m: std.sim.SimFs, f: std.sim.SimFsFaults) {
+    if f.eintr_mask != m.faults.eintr_mask { m.eintr_ops = 0u64 }
+    m.faults = f
+}
+
+priv fn fp_is_eio(r: std.Result<std.sim.SimOut, std.sys.IoError>) -> bool {
+    match r {
+        std.Result.Err { error } => match error.kind {
+            std.sys.IoKind.Other { code } => code == std.os.EIO
+            _ => false
+        }
+        std.Result.Ok { .. } => false
+    }
+}
+
+/// Counting `std.sim.Disk` wrapper backed by `std.sim.SimFs` so fault-injection sweeps observe
+/// exact baseline op bounds and assert that every injected `eio_at` fault actually fires.
+priv layer FpDisk(): std.sim.Disk, FpProbe {
+    let state: std.sync.Shared<std.sync.Mutex<FpDiskState>> = std.sync.Shared.new_mutex<FpDiskState>(FpDiskState {
+        fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+        eio_fired: 0u64,
+    })
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: std.Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            let armed: u64 = s.fs.faults.eio_at
+            let before: u64 = s.fs.ops
+            got = try {
+                .Ok(std.sim.sim_fs_run(mut s.fs, op)?)
+            } catch { e => .Err(e) }
+            if armed > 0u64 && before < armed && s.fs.ops == armed && fp_is_eio(got) {
+                s.eio_fired += 1u64
+            }
+        })
+        match move got {
+            .Ok(value) => value
+            .Err(error) => fail error
+        }
+    }
+
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            std.sim.sim_fs_crash(mut s.fs, seed)
+        })
+    }
+
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            std.sim.sim_fs_crash_from(mut s.fs, mut t)
+        })
+    }
+
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            fp_set_faults(mut s.fs, f)
+        })
+    }
+
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f: std.sim.SimFsFaults = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            fp_set_faults(mut s.fs, f)
+        })
+    }
+
+    fn ops() -> u64 {
+        let out: u64 = 0u64
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            out = s.fs.ops
+        })
+        out
+    }
+
+    fn eio_fired() -> u64 {
+        let out: u64 = 0u64
+        std.sync.Shared.with_mutex<FpDiskState, ()>(state, |mut s: FpDiskState| {
+            out = s.eio_fired
+        })
+        out
+    }
+}
+
+priv fn fp_open(dir: str, opts: Config) -> Result<KvDb, Error> needs { std.sys.Fs } {
+    try { Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
+    catch { e => Result<KvDb, Error>.Err { error: e } }
+}
+
+/// Runs one cut of the sweep: un-faulted `base` and a first flush, then a second flush whose
+/// `cut`-th disk op fails (`cut == 0` is the un-faulted baseline). Fails if setup fails or if the
+/// reopened database drops any acknowledged write or leaks an unacknowledged `post`.
+priv fn fp_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
+    let opts: Config = Config { verify_on_open: VerifyMode.Full, auto_compact: false }
+    let dir: str = "/fault"
+    let ran: bool = false
+    let rolled: bool = false
+    let accepted: bool = false
+    let poisoned: bool = false
+    let start_ops: u64 = 0u64
+    let end_ops: u64 = 0u64
+    let fired: u64 = 0u64
+    provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let setup: bool = try {
+                    db.put(b"base", b"one")?
+                    db.flush()?
+                    db.put(b"pre", b"two")?
+                    true
+                } catch { e => { let _: Error = e; false } }
+                ran = setup
+                if setup {
+                    start_ops = FpProbe.ops()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    rolled = try { db.flush()?; true } catch { e => { let _: Error = e; false } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    end_ops = FpProbe.ops()
+                    fired = FpProbe.eio_fired()
+                    poisoned = db.is_poisoned()
+                    // A roll that fails must make this fail too, or the write must survive the reopen.
+                    accepted = try { db.put(b"post", b"three")?; true } catch { e => { let _: Error = e; false } }
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ran { return fp_fail_res() }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    let kept: bool = provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => false
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ok: bool = try {
+                    db.fsck()?
+                    let post_right: bool = if accepted {
+                        fp_holds(mut db, b"post", b"three")?
+                    } else {
+                        db.get(b"post")? is Option.None
+                    }
+                    fp_holds(mut db, b"base", b"one")? && fp_holds(mut db, b"pre", b"two")? && post_right
+                } catch { e => { let _: Error = e; false } }
+                let _ = (try db.close()).ok()
+                ok
+            }
+        }
+    }
+    FpCutRes { ok: kept, start_ops, end_ops, fired, op_failed: !rolled, post_ok: accepted, poisoned, matched: false }
+}
+
+test "a failed WAL roll never acknowledges a write the reopen loses" {
+    let base: FpCutRes = provide { FpDisk } { fp_cut(0u64) }
+    assert base.ok && !base.op_failed && base.post_ok && !base.poisoned && base.fired == 0u64
+    assert base.end_ops > base.start_ops
+    let faults_fired: u64 = 0u64
+    let accepted: u64 = 0u64
+    let rejected: u64 = 0u64
+    for cut in (base.start_ops + 1u64)..(base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_cut(cut) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        faults_fired += r.fired
+        if r.post_ok {
+            assert !r.poisoned
+            accepted += 1u64
+        } else {
+            assert r.poisoned
+            rejected += 1u64
+        }
+    }
+    assert faults_fired == base.end_ops - base.start_ops
+    assert accepted > 0u64 && rejected > 0u64
+}
+
+priv fn fp_ran(r: Result<bool, Error>) -> bool {
+    match r {
+        Result.Ok { value } => value,
+        Result.Err { .. } => false,
+    }
+}
+
+priv fn fp_compact_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
+    let opts: Config = Config {
+        blob_threshold: 16u64, l0_trigger: 2u32, verify_on_open: VerifyMode.Full, auto_compact: false,
+    }
+    let dir: str = "/fault_cmp"
+    let ran: bool = false
+    let comp_ok: bool = false
+    let post_ok: bool = false
+    let poisoned: bool = false
+    let start_ops: u64 = 0u64
+    let end_ops: u64 = 0u64
+    let fired: u64 = 0u64
+    provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ran_r: Result<bool, Error> = try {
+                    db.put(b"k1", b"0123456789abcdef_v1")?
+                    db.put(b"k2", b"0123456789abcdef_k2")?
+                    db.flush()?
+                    db.put(b"k1", b"0123456789abcdef_v2")?
+                    db.flush()?
+                    Result.Ok { value: true }
+                } catch { e => Result.Err { error: e } }
+                ran = fp_ran(ran_r)
+                if ran {
+                    start_ops = FpProbe.ops()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    let comp_r: Result<bool, Error> = try { db.compact()?; Result.Ok { value: true } } catch { e => Result.Err { error: e } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    end_ops = FpProbe.ops()
+                    fired = FpProbe.eio_fired()
+                    comp_ok = fp_ran(comp_r)
+                    poisoned = db.is_poisoned()
+                    let post_r: Result<bool, Error> = try {
+                        db.put(b"post", b"0123456789abcdef_post")?
+                        db.flush()?
+                        Result.Ok { value: true }
+                    } catch { e => Result.Err { error: e } }
+                    post_ok = fp_ran(post_r)
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ran { return fp_fail_res() }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    let ok: bool = provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => false
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ok_r: Result<bool, Error> = try {
+                    db.fsck()?
+                    let has_k1: bool = fp_holds(mut db, b"k1", b"0123456789abcdef_v2")?
+                    let has_k2: bool = fp_holds(mut db, b"k2", b"0123456789abcdef_k2")?
+                    let post_right: bool = if post_ok {
+                        fp_holds(mut db, b"post", b"0123456789abcdef_post")?
+                    } else {
+                        db.get(b"post")? is Option.None
+                    }
+                    Result.Ok { value: has_k1 && has_k2 && post_right }
+                } catch { e => Result.Err { error: e } }
+                let chk: bool = fp_ran(ok_r)
+                let _ = (try db.close()).ok()
+                chk
+            }
+        }
+    }
+    FpCutRes { ok, start_ops, end_ops, fired, op_failed: !comp_ok, post_ok, poisoned, matched: false }
+}
+
+/// Runs one cut of a `blob_gc` sweep (`cut == 0` is the un-faulted baseline). Uses `compact_step`
+/// instead of `compact` because `compact` already invokes `blob_gc`, which would leave zero dead
+/// blob bytes and zero disk ops for the faulted `db.blob_gc(0)` call.
+priv fn fp_blob_gc_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
+    let opts: Config = Config {
+        blob_threshold: 8u64, l0_trigger: 2u32, verify_on_open: VerifyMode.Full, auto_compact: false,
+    }
+    let dir: str = "/fault_bgc"
+    let ran: bool = false
+    let gc_ok: bool = false
+    let reclaimed: u64 = 0u64
+    let post_ok: bool = false
+    let poisoned: bool = false
+    let start_ops: u64 = 0u64
+    let end_ops: u64 = 0u64
+    let fired: u64 = 0u64
+    provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ran_r: Result<bool, Error> = try {
+                    db.put(b"keep", b"0123456789abcdef_keep")?
+                    db.put(b"dead", b"0123456789abcdef_dead_0123456789abcdef")?
+                    db.flush()?
+                    db.delete(b"dead")?
+                    db.flush()?
+                    Result.Ok { value: db.compact_step()? }
+                } catch { e => Result.Err { error: e } }
+                ran = fp_ran(ran_r)
+                if ran {
+                    start_ops = FpProbe.ops()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    let gc_r: Result<u64, Error> = try { Result.Ok { value: db.blob_gc(0u64)? } } catch { e => Result.Err { error: e } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    end_ops = FpProbe.ops()
+                    fired = FpProbe.eio_fired()
+                    match gc_r {
+                        Result.Ok { value: n } => { gc_ok = true; reclaimed = n }
+                        Result.Err { .. } => ()
+                    }
+                    poisoned = db.is_poisoned()
+                    let post_r: Result<bool, Error> = try {
+                        db.put(b"post", b"0123456789abcdef_post")?
+                        db.flush()?
+                        Result.Ok { value: true }
+                    } catch { e => Result.Err { error: e } }
+                    post_ok = fp_ran(post_r)
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ran { return fp_fail_res() }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    let ok: bool = provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => false
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ok_r: Result<bool, Error> = try {
+                    db.fsck()?
+                    let has_keep: bool = fp_holds(mut db, b"keep", b"0123456789abcdef_keep")?
+                    let no_dead: bool = db.get(b"dead")? is Option.None
+                    let post_right: bool = if post_ok {
+                        fp_holds(mut db, b"post", b"0123456789abcdef_post")?
+                    } else {
+                        db.get(b"post")? is Option.None
+                    }
+                    Result.Ok { value: has_keep && no_dead && post_right }
+                } catch { e => Result.Err { error: e } }
+                let chk: bool = fp_ran(ok_r)
+                let _ = (try db.close()).ok()
+                chk
+            }
+        }
+    }
+    FpCutRes { ok, start_ops, end_ops, fired, op_failed: !gc_ok, post_ok, poisoned, matched: reclaimed > 0u64 }
+}
+
+test "a failed compact or blob_gc CURRENT swap fails the handle closed instead of reusing live file IDs" {
+    let cmp_base: FpCutRes = provide { FpDisk } { fp_compact_cut(0u64) }
+    assert cmp_base.ok && !cmp_base.op_failed && cmp_base.post_ok && !cmp_base.poisoned && cmp_base.fired == 0u64
+    assert cmp_base.end_ops > cmp_base.start_ops
+    let cmp_fired: u64 = 0u64
+    let cmp_rejected: u64 = 0u64
+    let cmp_accepted: u64 = 0u64
+    for cut in (cmp_base.start_ops + 1u64)..(cmp_base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_compact_cut(cut) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        cmp_fired += r.fired
+        if r.post_ok {
+            assert !r.poisoned
+            cmp_accepted += 1u64
+        } else {
+            assert r.poisoned
+            cmp_rejected += 1u64
+        }
+    }
+    assert cmp_fired == cmp_base.end_ops - cmp_base.start_ops
+    assert cmp_accepted > 0u64 && cmp_rejected > 0u64
+
+    let bgc_base: FpCutRes = provide { FpDisk } { fp_blob_gc_cut(0u64) }
+    assert bgc_base.ok && !bgc_base.op_failed && bgc_base.post_ok && !bgc_base.poisoned && bgc_base.fired == 0u64
+    assert bgc_base.matched && bgc_base.end_ops > bgc_base.start_ops
+    let bgc_fired: u64 = 0u64
+    let bgc_rejected: u64 = 0u64
+    let bgc_accepted: u64 = 0u64
+    for cut in (bgc_base.start_ops + 1u64)..(bgc_base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_blob_gc_cut(cut) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        bgc_fired += r.fired
+        if r.post_ok {
+            assert !r.poisoned
+            bgc_accepted += 1u64
+        } else {
+            assert r.poisoned
+            bgc_rejected += 1u64
+        }
+    }
+    assert bgc_fired == bgc_base.end_ops - bgc_base.start_ops
+    assert bgc_accepted > 0u64 && bgc_rejected > 0u64
+}
+
+/// The `.sst` and `.b2b` files in `dir` that `st` does not name, the engine temp files left there,
+/// and the highest id of any `.sst`, `.b2b` or `MANIFEST-<id>` on disk.
+priv fn fp_bgc_disk_files(dir: str, st: ManifestState) -> (u64, u64, u32) needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+    let unnamed: u64 = 0u64
+    let temps: u64 = 0u64
+    let max_id: u32 = 0u32
+    for i in 0u64..entries.len() {
+        if is_kv_temp_name(entries[i].name) { temps += 1u64 }
+        let (id, named) = match parse_artifact_name(entries[i].name) {
+            ArtifactName.Sst { id } => (id, st.has_sst(id)),
+            ArtifactName.Blob { id } => (id, st.has_blob(id)),
+            ArtifactName.Manifest { id } => (id, true),
+            ArtifactName.Wal { .. } | ArtifactName.Other => (0u32, true),
+        }
+        if !named { unnamed += 1u64 }
+        if id > max_id { max_id = id }
+    }
+    (unnamed, temps, max_id)
+}
+
+/// One cut of a blob GC rewrite sweep through `run_blob_gc_tracked` itself (`cut == 0` is the
+/// un-faulted baseline), so the check sees `current_dirty` and the disk before any reopen sweeps
+/// orphans. `compact_step` merges L0 into L1 without a blob GC, so the deleted value's bytes stay
+/// dead in the shared `.b2b` and the GC must rewrite it into a new `.b2b` and `.sst`. Fails if
+/// setup fails, a completed GC drops nothing, a clean failure leaves any uncommitted `.sst`,
+/// `.b2b` or engine temp, or a failure after the `CURRENT` rename drops those files, leaves
+/// `next_file_id` at or below an on-disk id, or fails to reopen with every value intact.
+priv fn fp_bgc_files_cut(cut: u64, want_dirty: bool) -> FpCutRes needs { std.sim.Disk, FpProbe } {
+    let opts: Config = Config {
+        blob_threshold: 8u64, l0_trigger: 2u32, verify_on_open: VerifyMode.Full, auto_compact: false,
+    }
+    let dir: str = "/fault_bgc_files"
+    let ran: bool = false
+    let ok: bool = true
+    let op_failed: bool = false
+    let matched: bool = false
+    let poisoned: bool = false
+    let reopen: bool = false
+    let start_ops: u64 = 0u64
+    let end_ops: u64 = 0u64
+    let fired: u64 = 0u64
+    provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let ran_r: Result<bool, Error> = try {
+                    db.put(b"keep", b"0123456789abcdef_keep")?
+                    db.put(b"dead", b"0123456789abcdef_dead_0123456789abcdef")?
+                    db.flush()?
+                    db.delete(b"dead")?
+                    db.flush()?
+                    Result.Ok { value: db.compact_step()? }
+                } catch { e => Result.Err { error: e } }
+                ran = fp_ran(ran_r)
+                if ran {
+                    let dirty: bool = false
+                    start_ops = FpProbe.ops()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    let gc_r: Result<u64, Error> = try {
+                        .Ok(run_blob_gc_tracked(db.dir, db.opts, mut db.manifest, mut db.tables, mut db.blobs, db.mem, 0, .Pread, mut dirty)?)
+                    } catch { e => Result.Err { error: e } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    end_ops = FpProbe.ops()
+                    fired = FpProbe.eio_fired()
+                    poisoned = dirty
+                    if dirty { WalWriter.mark_poisoned(mut db.wal) }
+                    match gc_r {
+                        Result.Ok { value: dropped } => {
+                            if dropped == 0u64 { ok = false }
+                        }
+                        Result.Err { .. } => {
+                            op_failed = true
+                            if dirty == want_dirty {
+                                let disk_ok: bool = try {
+                                    let (unnamed, temps, max_id) = fp_bgc_disk_files(dir, db.manifest)?
+                                    if want_dirty { unnamed > 0u64 && max_id < db.manifest.next_file_id } else { unnamed == 0u64 && temps == 0u64 }
+                                } catch { e => { let _: Error = e; false } }
+                                ok = disk_ok
+                                matched = disk_ok
+                                reopen = disk_ok && want_dirty
+                            }
+                        }
+                    }
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ran { return fp_fail_res() }
+    if reopen {
+        ok = provide { std.sys.SimFs } {
+            match fp_open(dir, opts) {
+                Result.Err { .. } => false
+                Result.Ok { value } => {
+                    let db: KvDb = value
+                    let ok_r: Result<bool, Error> = try {
+                        db.fsck()?
+                        let has_keep: bool = db.get(b"keep")? is Option.Some
+                        let no_dead: bool = db.get(b"dead")? is Option.None
+                        Result.Ok { value: has_keep && no_dead }
+                    } catch { e => Result.Err { error: e } }
+                    let chk: bool = fp_ran(ok_r)
+                    let _ = (try db.close()).ok()
+                    chk
+                }
+            }
+        }
+        if !ok { matched = false }
+    }
+    FpCutRes { ok, start_ops, end_ops, fired, op_failed, post_ok: false, poisoned, matched }
+}
+
+test "a blob_gc that fails before CURRENT is touched leaves no uncommitted .sst, .b2b or temp on disk" {
+    let base: FpCutRes = provide { FpDisk } { fp_bgc_files_cut(0u64, false) }
+    assert base.ok && !base.op_failed && !base.poisoned && base.fired == 0u64
+    assert base.end_ops > base.start_ops
+    let faults_fired: u64 = 0u64
+    let hits: u64 = 0u64
+    for cut in (base.start_ops + 1u64)..(base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_bgc_files_cut(cut, false) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        faults_fired += r.fired
+        if r.matched { hits += 1u64 }
+    }
+    assert faults_fired == base.end_ops - base.start_ops
+    assert hits > 0u64
+}
+
+test "a blob_gc that fails after the CURRENT rename keeps its new files and moves next_file_id past them" {
+    let base: FpCutRes = provide { FpDisk } { fp_bgc_files_cut(0u64, true) }
+    assert base.ok && !base.op_failed && !base.poisoned && base.fired == 0u64
+    assert base.end_ops > base.start_ops
+    let faults_fired: u64 = 0u64
+    let hits: u64 = 0u64
+    for cut in (base.start_ops + 1u64)..(base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_bgc_files_cut(cut, true) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        faults_fired += r.fired
+        if r.matched { hits += 1u64 }
+    }
+    assert faults_fired == base.end_ops - base.start_ops
+    assert hits > 0u64
+}
+priv fn fp_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    match db.get(key)? {
+        Option.Some { value } => std.bytes.eq(value.view_of(), want)
+        Option.None => false
+    }
+}
+
+/// One cut of a blob-separating flush sweep (`cut == 0` is the un-faulted baseline). Seeds one
+/// committed blob (`keep`), then flushes three blob values with a small `blob_file_max_bytes` so
+/// `BlobSink` seals multiple `.b2b` files before `SstSink.install`. Fails if setup fails, the
+/// baseline seals fewer than three blobs, or a pre-CURRENT flush failure leaks an uncommitted
+/// `.b2b`, `.sst` or temp file or fails to recover cleanly on retry.
+priv fn fp_flush_blob_cut(cut: u64) -> FpCutRes needs { std.sim.Disk, FpProbe } {
+    let opts: Config = Config {
+        blob_threshold: 8u64, blob_file_max_bytes: 96u64, verify_on_open: VerifyMode.Full, auto_compact: false,
+    }
+    let dir: str = "/fault_flush_blob"
+    let ran: bool = false
+    let ok: bool = true
+    let op_failed: bool = false
+    let poisoned: bool = false
+    let matched: bool = false
+    let start_ops: u64 = 0u64
+    let end_ops: u64 = 0u64
+    let fired: u64 = 0u64
+    provide { std.sys.SimFs } {
+        match fp_open(dir, opts) {
+            Result.Err { .. } => ()
+            Result.Ok { value } => {
+                let db: KvDb = value
+                let v_keep: [u8] = b"0123456789abcdef_keep_0123456789"
+                let v1: [u8] = b"0123456789abcdef_val1_0123456789"
+                let v2: [u8] = b"0123456789abcdef_val2_0123456789"
+                let v3: [u8] = b"0123456789abcdef_val3_0123456789"
+                let ran_r: Result<bool, Error> = try {
+                    db.put(b"keep", v_keep)?
+                    db.flush()?
+                    db.put(b"k1", v1)?
+                    db.put(b"k2", v2)?
+                    db.put(b"k3", v3)?
+                    Result.Ok { value: true }
+                } catch { e => Result.Err { error: e } }
+                ran = fp_ran(ran_r)
+                if ran {
+                    start_ops = FpProbe.ops()
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+                    let fl_ok: bool = try { db.flush()?; true } catch { e => { let _: Error = e; false } }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    end_ops = FpProbe.ops()
+                    fired = FpProbe.eio_fired()
+                    op_failed = !fl_ok
+                    poisoned = db.is_poisoned()
+                    if fl_ok {
+                        let st_ok: Stats = db.stats()
+                        if st_ok.blob_files < 3u32 { ok = false }
+                    } else if !poisoned {
+                        let ok_r: Result<bool, Error> = try {
+                            let (unnamed, temps, _max_id) = fp_bgc_disk_files(dir, db.manifest)?
+                            let clean: bool = unnamed == 0u64 && temps == 0u64
+                            db.flush()?
+                            db.fsck()?
+                            let intact: bool = fp_holds(mut db, b"keep", v_keep)?
+                                && fp_holds(mut db, b"k1", v1)?
+                                && fp_holds(mut db, b"k2", v2)?
+                                && fp_holds(mut db, b"k3", v3)?
+                            Result.Ok { value: clean && intact }
+                        } catch { e => Result.Err { error: e } }
+                        ok = fp_ran(ok_r)
+                        matched = ok
+                    }
+                }
+                let _ = (try db.close()).ok()
+            }
+        }
+    }
+    if !ran { return fp_fail_res() }
+    FpCutRes { ok, start_ops, end_ops, fired, op_failed, post_ok: false, poisoned, matched }
+}
+
+test "a flush that fails before CURRENT leaves no uncommitted .b2b, .sst or temp on disk" {
+    let base: FpCutRes = provide { FpDisk } { fp_flush_blob_cut(0u64) }
+    assert base.ok && !base.op_failed && !base.poisoned && base.fired == 0u64
+    assert base.end_ops > base.start_ops
+    let faults_fired: u64 = 0u64
+    let hits: u64 = 0u64
+    let poisoned_hits: u64 = 0u64
+    for cut in (base.start_ops + 1u64)..(base.end_ops + 1u64) {
+        let r: FpCutRes = provide { FpDisk } { fp_flush_blob_cut(cut) }
+        assert r.ok && r.fired == 1u64 && r.op_failed
+        faults_fired += r.fired
+        if r.matched { hits += 1u64 }
+        if r.poisoned { poisoned_hits += 1u64 }
+    }
+    assert faults_fired == base.end_ops - base.start_ops
+    assert hits + poisoned_hits == faults_fired
+    assert hits > 0u64 && poisoned_hits > 0u64
+}
+
+test "BlobSink validates key bounds without aborting the open blob and poisons on I/O failure" {
+    // 1. Rejected key (> MAX_KEY_LEN) neither seals nor aborts the open blob.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/bs_valid"
+        std.sys.Fs.make_dir_all(dir)?
+        let st: ManifestState = ManifestState.empty()
+        let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+        let sink: BlobSink = blob_sink_new()
+        let big_k: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN + 1u64, 0x41u8)
+        let err: Option<Error> = try {
+            let p1: BlobPtr = blob_sink_add(mut sink, dir, 4096u64, mut st, mut blobs, b"k1", 1u64, b"keep-one")?
+            let r_bad1: Result<BlobPtr, Error> = try { Result.Ok { value: blob_sink_add(mut sink, dir, 4096u64, mut st, mut blobs, big_k.view_of(), 2u64, b"bad")? } } catch { e => Result.Err { error: e } }
+            assert r_bad1 is .Err(Error.KeyTooLarge)
+            // Even when val + byte_len >= max_bytes, an oversized key must not trigger rollover.
+            let r_bad2: Result<BlobPtr, Error> = try { Result.Ok { value: blob_sink_add(mut sink, dir, 16u64, mut st, mut blobs, big_k.view_of(), 3u64, b"0123456789abcdef0123456789abcdef")? } } catch { e => Result.Err { error: e } }
+            assert r_bad2 is .Err(Error.KeyTooLarge)
+            assert blobs.len_linear() == 0u64 && st.blobs.len() == 0u64
+            let p2: BlobPtr = blob_sink_add(mut sink, dir, 4096u64, mut st, mut blobs, b"k2", 4u64, b"keep-two")?
+            assert p2.file_id == p1.file_id
+            blob_sink_seal_open(mut sink, mut st, mut blobs)?
+            assert blobs.len_linear() == 1u64 && st.blobs.len() == 1u64
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            resolve_blob_into(blobs.view_linear(), p1, mut scratch, mut out)?
+            assert std.bytes.eq(out.view_of(), b"keep-one")
+            resolve_blob_into(blobs.view_linear(), p2, mut scratch, mut out)?
+            assert std.bytes.eq(out.view_of(), b"keep-two")
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        blob_sink_close(move sink)
+        close_and_remove_blobs(dir, move blobs)
+        if err is .Some(e) { fail e }
+    }
+
+    // 2. A failed seal_open (direct) poisons the sink so later seal_open/add cannot succeed silently.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/bs_seal_io"
+        std.sys.Fs.make_dir_all(dir)?
+        let st: ManifestState = ManifestState.empty()
+        let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+        let sink: BlobSink = blob_sink_new()
+        let err: Option<Error> = try {
+            let _ = blob_sink_add(mut sink, dir, 4096u64, mut st, mut blobs, b"k1", 1u64, b"payload-1")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
+            let r_seal: Result<(), Error> = try { blob_sink_seal_open(mut sink, mut st, mut blobs)?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            assert r_seal is .Err(Error.Io)
+            assert (try { blob_sink_seal_open(mut sink, mut st, mut blobs)?; false } catch { e => e is Error.Poisoned })
+            assert (try { let _ = blob_sink_add(mut sink, dir, 4096u64, mut st, mut blobs, b"k2", 2u64, b"payload-2")?; false } catch { e => e is Error.Poisoned })
+            assert blobs.len_linear() == 0u64 && st.blobs.len() == 0u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        blob_sink_close(move sink)
+        close_and_remove_blobs(dir, move blobs)
+        if err is .Some(e) { fail e }
+    }
+
+    // 3. A failed rollover seal inside add poisons the sink, while an open failure on an empty sink does not.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/bs_roll_io"
+        std.sys.Fs.make_dir_all(dir)?
+        let st: ManifestState = ManifestState.empty()
+        let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+        let sink: BlobSink = blob_sink_new()
+        let err: Option<Error> = try {
+            let r_open: Result<BlobPtr, Error> = try { Result.Ok { value: blob_sink_add(mut sink, "/bs_missing_dir", 16u64, mut st, mut blobs, b"k0", 1u64, b"p0")? } } catch { e => Result.Err { error: e } }
+            assert r_open is .Err(Error.Io)
+            // Empty-sink open failure discarded no BlobPtr, so add still works once faults clear.
+            let _ = blob_sink_add(mut sink, dir, 16u64, mut st, mut blobs, b"k1", 2u64, b"payload-1")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
+            let r_roll: Result<BlobPtr, Error> = try { Result.Ok { value: blob_sink_add(mut sink, dir, 16u64, mut st, mut blobs, b"k2", 3u64, b"payload-2")? } } catch { e => Result.Err { error: e } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            assert r_roll is .Err(Error.Io)
+            assert (try { blob_sink_seal_open(mut sink, mut st, mut blobs)?; false } catch { e => e is Error.Poisoned })
+            assert (try { let _ = blob_sink_add(mut sink, dir, 16u64, mut st, mut blobs, b"k3", 4u64, b"payload-3")?; false } catch { e => e is Error.Poisoned })
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        blob_sink_close(move sink)
+        close_and_remove_blobs(dir, move blobs)
+        if err is .Some(e) { fail e }
+    }
+
+    // 4. An I/O failure inside BlobFileWriter.add (while flushing an open writer) aborts and poisons the sink.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/bs_add_io"
+        std.sys.Fs.make_dir_all(dir)?
+        let st: ManifestState = ManifestState.empty()
+        let blobs: Vec<OpenBlob> = Vec.new_linear<OpenBlob>()
+        let sink: BlobSink = blob_sink_new()
+        let big_v: Vec<u8> = Vec.filled<u8>(2_200_000u64, 0x55u8)
+        let err: Option<Error> = try {
+            let _ = blob_sink_add(mut sink, dir, 10_000_000u64, mut st, mut blobs, b"k1", 1u64, b"payload-1")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
+            let r_add: Result<BlobPtr, Error> = try { Result.Ok { value: blob_sink_add(mut sink, dir, 10_000_000u64, mut st, mut blobs, b"k2", 2u64, big_v.view_of())? } } catch { e => Result.Err { error: e } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            assert r_add is .Err(Error.Io)
+            assert (try { blob_sink_seal_open(mut sink, mut st, mut blobs)?; false } catch { e => e is Error.Poisoned })
+            assert (try { let _ = blob_sink_add(mut sink, dir, 10_000_000u64, mut st, mut blobs, b"k3", 3u64, b"payload-3")?; false } catch { e => e is Error.Poisoned })
+            assert blobs.len_linear() == 0u64 && st.blobs.len() == 0u64
+            Option<Error>.None
+        } catch { e => Option<Error>.Some { value: e } }
+        blob_sink_close(move sink)
+        close_and_remove_blobs(dir, move blobs)
+        if err is .Some(e) { fail e }
+    }
+}
+
+test "kv.blob_validate_lens rejects lengths above MAX_KEY_LEN and MAX_VAL_LEN" {
+    assert (try blob_validate_lens(0u64, 0u64)) is Result.Ok
+    assert (try blob_validate_lens(MAX_KEY_LEN, MAX_VAL_LEN)) is Result.Ok
+    assert (try blob_validate_lens(MAX_KEY_LEN + 1u64, 0u64)) is .Err(Error.KeyTooLarge)
+    assert (try blob_validate_lens(MAX_KEY_LEN + 1u64, MAX_VAL_LEN + 1u64)) is .Err(Error.KeyTooLarge)
+    assert (try blob_validate_lens(0u64, MAX_VAL_LEN + 1u64)) is .Err(Error.InvalidOption)
+    assert (try blob_validate_lens(MAX_KEY_LEN, std.u64.MAX)) is .Err(Error.InvalidOption)
+}
+
+test "BlobFileWriter poisons on write failure, keeps hasher untouched, and refuses later add/finish" {
+    // 1. Small/aligned flush failure (blob_writer_flush_aligned).
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir: str = "/bfw_aligned"
+        std.sys.Fs.make_dir_all(dir)?
+        let w: BlobFileWriter = BlobFileWriter.open(dir, 1u32)?
+        let chunk: Vec<u8> = Vec.filled<u8>(1_100_000u64, 0x31u8)
+        let r1: Result<BlobPtr, Error> = try { .Ok(w.add(b"k1", 1u64, chunk.view_of())?) } catch { err => .Err(err) }
+        assert r1 is .Ok
+        let pre_digest: [u8; 32] = w.hasher.finish()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
+        let r2: Result<BlobPtr, Error> = try { .Ok(w.add(b"k2", 2u64, chunk.view_of())?) } catch { err => .Err(err) }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        let post_digest: [u8; 32] = w.hasher.finish()
+        assert r2 is .Err(Error.Io) && w.poisoned && std.crypto.ct_eq(pre_digest, post_digest)
+        let r3: Result<BlobPtr, Error> = try { .Ok(w.add(b"k3", 3u64, b"ok")?) } catch { err => .Err(err) }
+        assert r3 is .Err(Error.Poisoned)
+        let rfin: Result<(BlobFileMeta, OpenBlob), Error> = try { .Ok(BlobFileWriter.finish(move w)?) } catch { err => .Err(err) }
+        match move rfin {
+            .Err(Error.Poisoned) => ()
+            .Err(err) => fail err
+            .Ok((_m, ob)) => { let OpenBlob { backing, .. } = move ob; let _ = (try backing_close(move backing)).ok(); assert false }
+        }
+        let target: str = blob_file_path(dir, 1u32)
+        assert !std.sys.Fs.exists(target)? && !std.sys.Fs.exists("${target}.tmp")?
+    }
+
+    // 2. Large-value flush failure (cut 1: flush_buf of header; cut 2: flush_buf of rec header; cut 3: direct write of val).
+    let big: Vec<u8> = Vec.filled<u8>(2_200_000u64, 0x42u8)
+    let hit_cuts: u64 = 0u64
+    for cut: u64 in 1u64..6u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let dir: str = "/bfw_large"
+            std.sys.Fs.make_dir_all(dir)?
+            let w: BlobFileWriter = BlobFileWriter.open(dir, 2u32)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
+            let r_add: Result<BlobPtr, Error> = try { .Ok(w.add(b"big", 1u64, big.view_of())?) } catch { err => .Err(err) }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            let target: str = blob_file_path(dir, 2u32)
+            if r_add is .Err(Error.Io) {
+                hit_cuts = hit_cuts + 1u64
+                assert w.poisoned
+                let r_again: Result<BlobPtr, Error> = try { .Ok(w.add(b"small", 2u64, b"x")?) } catch { err => .Err(err) }
+                assert r_again is .Err(Error.Poisoned)
+                let r_fin: Result<(BlobFileMeta, OpenBlob), Error> = try { .Ok(BlobFileWriter.finish(move w)?) } catch { err => .Err(err) }
+                match move r_fin {
+                    .Err(Error.Poisoned) => ()
+                    .Err(err) => fail err
+                    .Ok((_m, ob)) => { let OpenBlob { backing, .. } = move ob; let _ = (try backing_close(move backing)).ok(); assert false }
+                }
+                assert !std.sys.Fs.exists(target)? && !std.sys.Fs.exists("${target}.tmp")?
+            } else {
+                let (_m, ob) = BlobFileWriter.finish(move w)?
+                let OpenBlob { backing, .. } = move ob
+                let _ = (try backing_close(move backing)).ok()
+            }
+        }
+    }
+    assert hit_cuts == 3u64
+}

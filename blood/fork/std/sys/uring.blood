@@ -1,0 +1,1998 @@
+/// Linux `io_uring` submission/completion ring with a registered provided-buffer ring
+/// (`IORING_REGISTER_PBUF_RING`) for zero-syscall-per-socket multishot `recv`, batched `send`,
+/// and `accept`. Single-threaded by design (uses `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN`
+/// when supported, falling back to `COOP_TASKRUN` and plain `CQSIZE`).
+///
+/// On non-Linux hosts, under non-native [[std.sys.Net]] layers (virtual/simulated/mocked
+/// descriptors), or whenever `io_uring_setup` is blocked (e.g. default Docker seccomp `EPERM`,
+/// older kernels `ENOSYS`, or `PBUF_RING` unsupported), [[std.sys.Uring.open]] returns
+/// `Option.None` so callers fall back cleanly to [[std.sys.Poll]].
+///
+/// [[std.sys.Uring]] is linear: callers must consume it with [[std.sys.Uring.close]], which
+/// cancels and drains in-flight `SEND`, `RECV`, and `ACCEPT` operations (closing any unclaimed
+/// accepted socket descriptors) before closing the ring descriptor. On an unrecoverable drain
+/// error or exhausted retry/no-progress budget, any remaining in-flight `SEND` buffers are
+/// intentionally leaked and the provided-buffer pool/ring stay mapped while `RECV`s remain
+/// unconfirmed. Bits 61..63 of `user_data` are reserved internally.
+///
+/// Descriptor-lifetime contract (matching [[std.sys.Poll.register_fd]] and [[std.sys.NativeFileFd]]):
+/// `NativeSocketFd` witnesses that the active [[std.sys.Net]] layer is [[std.sys.Net.Live]]
+/// (callers must not mix raw descriptors across distinct `Net` layers). Callers must keep each
+/// queued descriptor open until its terminal completion CQE arrives (or [[std.sys.Uring.close]] returns).
+namespace std.sys;
+
+@target(os = "linux")
+priv shareable extern service UringSys {
+    fn setup(nr: i64, ...entries: u32, params_addr: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn enter(nr: i64, ...fd: u32, to_submit: u32, min_complete: u32, flags: u32, sig: u64, sigsz: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn reg(nr: i64, ...fd: u32, opcode: u32, arg_addr: u64, nr_args: u32) -> i64 fails { std.os.Errno } = "syscall";
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+}
+
+priv const URING_SYS_SETUP: i64 = 425i64;
+priv const URING_SYS_ENTER: i64 = 426i64;
+priv const URING_SYS_REGISTER: i64 = 427i64;
+
+priv const URING_SQ_ENTRIES: u32 = 512u32;
+priv const URING_CQ_ENTRIES: u32 = 2048u32;
+priv const URING_PBUF_COUNT: u32 = 128u32;
+priv const URING_PBUF_MASK: u32 = 127u32;
+priv const URING_PBUF_SIZE: u32 = 16_384u32;
+priv const URING_BGID: u16 = 0u16;
+priv const URING_PAGE_SIZE: u64 = 4096u64;
+priv const URING_TIMESPEC_BYTES: u64 = 16u64;
+
+priv const URING_SETUP_CQSIZE: u32 = 0x8u32;
+priv const URING_SETUP_SUBMIT_ALL: u32 = 0x80u32;
+priv const URING_SETUP_COOP_TASKRUN: u32 = 0x100u32;
+priv const URING_SETUP_TASKRUN_FLAG: u32 = 0x200u32;
+priv const URING_SETUP_SINGLE_ISSUER: u32 = 0x1000u32;
+priv const URING_SETUP_DEFER_TASKRUN: u32 = 0x2000u32;
+priv const URING_FEAT_SINGLE_MMAP: u32 = 0x1u32;
+priv const URING_FEAT_EXT_ARG: u32 = 0x100u32;
+priv const URING_FEAT_NO_IOWAIT: u32 = 0x2_0000
+priv const URING_SQ_CQ_OVERFLOW: u32 = 0x2u32;
+priv const URING_SQ_TASKRUN: u32 = 0x4u32;
+
+priv const URING_ENTER_GETEVENTS: u32 = 0x1u32;
+priv const URING_ENTER_EXT_ARG: u32 = 0x8u32;
+priv const URING_ENTER_NO_IOWAIT: u32 = 0x80
+priv const URING_GETEVENTS_ARG_BYTES: u64 = 24u64;
+priv const URING_SCRATCH_EXT_ARG_OFF: u64 = 512u64;
+priv const URING_SCRATCH_EXT_TS_OFF: u64 = 544u64;
+// Linux `ETIME` / `ECANCELED`, kept numeric so this file compiles on macOS and Windows.
+priv const URING_LINUX_ETIME: i32 = 62i32;
+priv const URING_LINUX_ECANCELED: i32 = 125i32;
+priv const URING_REG_PBUF_RING: u32 = 22u32;
+priv const URING_UNREG_PBUF_RING: u32 = 23u32;
+priv const URING_REG_SYNC_CANCEL: u32 = 24u32;
+
+priv const URING_OFF_SQ_RING: u64 = 0u64;
+priv const URING_OFF_CQ_RING: u64 = 0x800_0000u64;
+priv const URING_OFF_SQES: u64 = 0x1000_0000u64;
+
+priv const URING_OP_POLL_ADD: u8 = 6u8;
+priv const URING_POLL_ADD_MULTI: u32 = 0x1u32;
+priv const URING_POLL_IN_MASK: u32 = 0x2001u32;
+priv const URING_OP_TIMEOUT: u8 = 11u8;
+priv const URING_OP_ACCEPT: u8 = 13u8;
+priv const URING_OP_ASYNC_CANCEL: u8 = 14u8;
+priv const URING_ASYNC_CANCEL_ALL: u32 = 0x1u32;
+priv const URING_ASYNC_CANCEL_ANY: u32 = 0x4u32;
+priv const URING_SHUT_RD: i32 = 0i32;
+priv const URING_SHUT_RDWR: i32 = 2i32;
+priv const URING_OP_SEND: u8 = 26u8;
+priv const URING_OP_RECV: u8 = 27u8;
+
+priv const URING_IOSQE_BUFFER_SELECT: u8 = 0x20u8;
+priv const URING_RECV_MULTISHOT: u16 = 0x2u16;
+
+pub const std.sys.URING_CQE_F_BUFFER: u32 = 0x1u32;
+pub const std.sys.URING_CQE_F_MORE: u32 = 0x2u32;
+pub const std.sys.URING_PBUF_BYTES: u64 = 16_384u64;
+/// Maximum `user_data` value accepted by all `push_*` operations; bits 61..63 are reserved
+/// internally for ring-owned `SEND` buffers, `ACCEPT` tracking, `RECV` tracking, the internal
+/// cancellation wake poll, and close cancel.
+pub const std.sys.URING_USER_DATA_MAX: u64 = 0x1fff_ffff_ffff_ffffu64;
+priv const URING_SEND_UD_BIT: u64 = 0x8000_0000_0000_0000u64;
+priv const URING_ACCEPT_UD_BIT: u64 = 0x4000_0000_0000_0000u64;
+priv const URING_RECV_UD_BIT: u64 = 0x2000_0000_0000_0000u64;
+priv const URING_TAG_MASK: u64 = 0xe000_0000_0000_0000u64;
+priv const URING_INTERNAL_WAKE_TAG: u64 = 0xc000_0000_0000_0000u64;
+priv const URING_INTERNAL_CANCEL_UD: u64 = 0xe000_0000_0000_0000u64;
+priv const URING_MAX_SEND_SLOTS: u64 = 65_536u64;
+priv const URING_CLOSE_CANCEL_RETRIES: u32 = 16u32;
+priv const URING_CLOSE_NO_PROGRESS_MAX: u32 = 64u32;
+priv const URING_CLOSE_TOTAL_ITERS_MAX: u32 = 256u32;
+priv const URING_CLOSE_SYNC_CANCEL_RETRIES: u32 = 16u32;
+priv const URING_CLOSE_DRAIN_PASSES_MAX: u32 = 32u32;
+
+priv fn uring_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+priv fn uring_size_of<T: ?Discard>() -> u64 = @intrinsic("size_of");
+priv fn uring_align_of<T: ?Discard>() -> u64 = @intrinsic("align_of");
+
+/// Moves `val` into leaked aligned heap storage without running its destructor, used solely when
+/// an unrecoverable `io_uring_enter` drain error prevents proving an in-flight `SEND` completed.
+priv fn uring_leak_bytes(move val: std.bytes.Bytes) {
+    let sz: u64 = uring_size_of<std.bytes.Bytes>();
+    let al: u64 = uring_align_of<std.bytes.Bytes>();
+    let ptr: u64 = std.rt.cell_alloc_aligned(sz, al);
+    assert ptr != 0u64;
+    std.rt.cell_store_at<std.bytes.Bytes>(ptr, move val);
+}
+priv fn uring_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+priv fn uring_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
+priv fn uring_store_u8(base: u64, off: u64, v: u8) = @intrinsic("rt_store_u8");
+priv fn uring_store_u64(base: u64, off: u64, v: u64) = @intrinsic("rt_store_u64");
+@inline
+priv fn uring_load_u32(base: u64, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(base + off, std.sync.Ordering.Relaxed)
+}
+@inline
+priv fn uring_store_u32(base: u64, off: u64, v: u32) {
+    std.rt.atomic_store_at<u32>(base + off, v, std.sync.Ordering.Relaxed)
+}
+@inline
+priv fn uring_store_u16(base: u64, off: u64, v: u16) {
+    uring_store_u8(base, off, (v & 0xffu16).to_u8());
+    uring_store_u8(base, off + 1u64, (v >> 8u16).to_u8())
+}
+
+/// One completion-queue entry returned by [[std.sys.Uring.pop_cqe]]. A failed operation has a
+/// negative errno in `res`, so test `res < 0` before reading it as a length or as poll bits:
+/// `-ECANCELED` has the `POLLIN` bit set.
+/// When `has_send_buf` is true, call [[std.sys.Uring.take_send_buf]] before the next `pop_cqe`
+/// to reclaim the owned `Bytes` buffer moved into [[std.sys.Uring.push_send]] (otherwise the next
+/// `pop_cqe` or [[std.sys.Uring.close]] safely drops it).
+@derive(Copy)
+pub struct std.sys.UringCqe {
+    ok: bool = false,
+    user_data: u64 = 0,
+    res: i32 = 0,
+    flags: u32 = 0,
+    has_send_buf: bool = false,
+}
+
+/// Outcome of [[std.sys.Uring.push_send]]. On `Queued`, the ring owns the moved buffer and keeps
+/// its backing allocation alive and unmutated until the matching `SEND` CQE completes (or
+/// [[std.sys.Uring.close]] drains it). On `Empty` or `Full`, the caller immediately regains `buf`.
+pub enum std.sys.UringSendPush {
+    Queued,
+    Empty { buf: std.bytes.Bytes },
+    Full { buf: std.bytes.Bytes },
+}
+
+@inline
+priv fn uring_swap_bytes(mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) {
+    let tmp: std.bytes.Bytes = move a;
+    a = move b;
+    b = move tmp;
+}
+
+@inline
+priv fn uring_native_raw(fd: std.sys.NativeSocketFd) -> i32 {
+    fd.inner.raw_fd()
+}
+
+priv fn uring_check_native(fd: std.sys.NativeSocketFd) -> i32 needs { std.sys.Net } {
+    let raw: i32 = uring_native_raw(fd);
+    if raw < 0 { return -1 }
+    let f: std.os.Fd = std.os.from_raw(raw);
+    let ok: bool = std.sys.Net.native_fd(f) is std.Option.Some;
+    let _ = std.os.into_raw(move f);
+    if ok { raw } else { -1 }
+}
+
+/// Owned slot table pinning every in-flight `IORING_OP_SEND` buffer inside [[std.sys.Uring]]
+/// until its terminal CQE is reaped.
+priv struct UringSendTable {
+    bufs: std.Vec<std.bytes.Bytes> = std.Vec.new<std.bytes.Bytes>(),
+    uds: std.Vec<u64> = std.Vec.new<u64>(),
+    active: std.Vec<bool> = std.Vec.new<bool>(),
+    free: std.Vec<u32> = std.Vec.new<u32>(),
+    inflight: u32 = 0u32,
+    last_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    has_last: bool = false,
+}
+
+@inline
+priv fn UringSendTable.can_insert(t: UringSendTable) -> bool {
+    t.free.len() > 0u64 || t.bufs.len() < URING_MAX_SEND_SLOTS
+}
+
+@inline
+priv fn UringSendTable.insert(mut t: UringSendTable, move tx: std.bytes.Bytes, from: u64, user_data: u64) -> (u32, u64, u32) {
+    let slot_opt: std.Option<u32> = if t.free.len() > 0u64 {
+        try { std.Option.Some { value: t.free.swap_remove(t.free.len() - 1u64)? } } catch { std.NotFound { .. } => std.Option.None }
+    } else {
+        std.Option.None
+    };
+    let slot_u64: u64 = match slot_opt {
+        .Some { value: s } => {
+            let idx: u64 = s.to_u64();
+            let incoming: std.bytes.Bytes = move tx;
+            uring_swap_bytes(mut t.bufs[idx], mut incoming);
+            t.uds[idx] = user_data;
+            t.active[idx] = true;
+            idx
+        },
+        .None => {
+            let idx: u64 = t.bufs.len();
+            t.bufs.push(move tx);
+            t.uds.push(user_data);
+            t.active.push(true);
+            idx
+        },
+    };
+    t.inflight += 1u32;
+    let view: [u8] = t.bufs[slot_u64].view_of();
+    let ptr: u64 = uring_slice_ptr(view) + from;
+    let rem: u64 = view.len - from;
+    let n: u32 = if rem > 0x7fff_ffffu64 { 0x7fff_ffffu32 } else { rem.to_u32() };
+    (slot_u64.to_u32(), ptr, n)
+}
+
+@inline
+priv fn UringSendTable.clear_last(mut t: UringSendTable) {
+    if t.has_last {
+        t.last_buf = std.bytes.Bytes.new();
+        t.has_last = false;
+    }
+}
+
+@inline
+priv fn UringSendTable.complete(mut t: UringSendTable, slot: u64) -> std.Option<u64> {
+    if slot >= t.active.len() || !t.active[slot] { return std.Option.None }
+    t.last_buf = std.bytes.Bytes.new();
+    uring_swap_bytes(mut t.last_buf, mut t.bufs[slot]);
+    t.active[slot] = false;
+    t.free.push(slot.to_u32());
+    if t.inflight > 0u32 { t.inflight -= 1u32 }
+    t.has_last = true;
+    std.Option.Some { value: t.uds[slot] }
+}
+
+@inline
+priv fn UringSendTable.take_last(mut t: UringSendTable) -> std.bytes.Bytes {
+    if !t.has_last { return std.bytes.Bytes.new() }
+    t.has_last = false;
+    let out: std.bytes.Bytes = std.bytes.Bytes.new();
+    uring_swap_bytes(mut out, mut t.last_buf);
+    out
+}
+
+priv fn UringSendTable.find_by_ud(t: UringSendTable, target_ud: u64) -> std.Option<u32> {
+    if t.inflight == 0u32 { return std.Option.None }
+    for i in 0..t.active.len() {
+        if t.active[i] && t.uds[i] == target_ud {
+            return std.Option.Some { value: i.to_u32() }
+        }
+    }
+    std.Option.None
+}
+
+// Package-private helpers for sibling std tests (private inherent methods are file-scoped).
+priv fn uring_send_tbl_insert(mut t: UringSendTable, move tx: std.bytes.Bytes, from: u64, ud: u64) -> (u32, u64, u32) { t.insert(move tx, from, ud) }
+priv fn uring_send_tbl_find(t: UringSendTable, ud: u64) -> std.Option<u32> { t.find_by_ud(ud) }
+priv fn uring_send_tbl_complete(mut t: UringSendTable, slot: u64) -> std.Option<u64> { t.complete(slot) }
+priv fn uring_send_tbl_take(mut t: UringSendTable) -> std.bytes.Bytes { t.take_last() }
+/// Intentionally retains every still-active send buffer's heap allocation without freeing it
+/// when `Uring.close` encounters an unrecoverable drain failure before `inflight` reaches 0.
+priv fn UringSendTable.leak_active(mut t: UringSendTable) {
+    if t.inflight == 0u32 { return }
+    for i in 0..t.active.len() {
+        if t.active[i] {
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new();
+            uring_swap_bytes(mut t.bufs[i], mut empty);
+            uring_leak_bytes(move empty);
+            t.active[i] = false;
+        }
+    }
+    t.free.clear();
+    t.inflight = 0u32;
+}
+
+priv fn uring_send_tbl_clear(mut t: UringSendTable) { t.clear_last() }
+priv fn uring_send_tbl_leak(mut t: UringSendTable) { t.leak_active() }
+priv fn uring_ts_meta(u: std.sys.Uring) -> (u32, u64, u64, u64) {
+    (u.sq_entries, u.scratch_page, u.ts_scratch, u.ts_scratch_sz)
+}
+priv fn uring_sq_state(u: std.sys.Uring) -> (u32, u32, u32, u32) {
+    let shared_head: u32 = if u.sq_head_ptr != 0u64 {
+        std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire)
+    } else {
+        0u32
+    };
+    let shared_tail: u32 = if u.sq_tail_ptr != 0u64 {
+        std.rt.atomic_load_at<u32>(u.sq_tail_ptr, std.sync.Ordering.Acquire)
+    } else {
+        0u32
+    };
+    (shared_head, shared_tail, u.sq_tail_local, u.sq_head_cached)
+}
+priv fn uring_tracked_counts(u: std.sys.Uring) -> (u32, u32, u32) {
+    (u.sends.inflight, u.recvs_inflight, u.accept_uds.len().to_u32())
+}
+priv fn uring_sqe_timeout_at(u: std.sys.Uring, slot: u32) -> (u8, u64, u64, u64, u64) {
+    let sqe: u64 = u.sqes + (slot & u.sq_mask).to_u64() * 64u64;
+    let op: u8 = uring_load_u8(sqe, 0u64);
+    let addr: u64 = uring_load_u64(sqe, 16u64);
+    let ud: u64 = uring_load_u64(sqe, 32u64);
+    (op, addr, uring_load_u64(addr, 0u64), uring_load_u64(addr, 8u64), ud)
+}
+// Test harness helpers for unit-testing SQ helpers without syscalls; consume with uring_fake_drop.
+priv fn uring_fake_new(sqes: u64, sq_head_ptr: u64, sq_tail_ptr: u64, ts_scratch: u64, ts_scratch_sz: u64, sq_entries: u32, sq_mask: u32, tail: u32, head: u32) -> std.sys.Uring {
+    std.sys.Uring {
+        fd: 0,
+        sqes,
+        sq_head_ptr,
+        sq_tail_ptr,
+        sq_mask,
+        sq_entries,
+        sq_tail_local: tail,
+        sq_head_cached: head,
+        ts_scratch,
+        ts_scratch_sz,
+    }
+}
+priv fn uring_fake_cq_new(cqes: u64, cq_mask: u32, cq_head: u32, cq_tail: u32, pbuf_ring: u64, pbuf_pool: u64, pbuf_tail: u32) -> std.sys.Uring {
+    std.sys.Uring {
+        fd: 0,
+        cq_mask,
+        cqes,
+        cq_head_local: cq_head,
+        cq_tail_cached: cq_tail,
+        pbuf_ring,
+        pbuf_pool,
+        pbuf_tail_local: pbuf_tail,
+    }
+}
+priv fn uring_fake_cq_state(u: std.sys.Uring) -> (u32, u32, u16, bool) {
+    (u.cq_head_local, u.pbuf_tail_local, u.pbuf_bid0, u.pbuf_dirty)
+}
+priv fn uring_drain_leading_wake(mut u: std.sys.Uring) -> (bool, bool) { u.drain_leading_wake_cqes() }
+priv fn uring_scan_wake(mut u: std.sys.Uring) -> (u32, bool) { u.scan_wake_cqes() }
+priv fn uring_rewind_cancel_poll(mut u: std.sys.Uring) { u.rewind_unsubmitted_cancel_poll() }
+
+/// Package-private wrapper exposing `Uring.flush_cq_events` to sibling `std` tests.
+priv fn uring_flush_cq_events(mut u: std.sys.Uring) -> i32 { u.flush_cq_events() }
+
+/// Package-private wrapper exposing `Uring.enter_once` to sibling `std` tests.
+priv fn uring_enter_once(
+    mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64,
+) -> (i32, u32) {
+    u.enter_once(to_submit, min_complete, flags, slice_ns)
+}
+
+priv fn uring_fake_insert_send(mut u: std.sys.Uring, move tx: std.bytes.Bytes, user_data: u64) -> u32 {
+    let (slot, _, _): (u32, u64, u32) = u.sends.insert(move tx, 0u64, user_data);
+    slot
+}
+priv fn uring_fake_drop(move u: std.sys.Uring) {
+    let std.sys.Uring { sends, .. } = move u;
+    let _ = move sends;
+}
+
+/// Sealed cross-thread Linux `eventfd` wake handle for stopping a sibling `io_uring` worker
+/// blocked in [[std.sys.Uring.submit_and_wait]]. Structurally linear (`Portable + Shareable`) via
+/// its private `Atomic<i32>` field (matching [[std.sync.WaitFlag]] and [[std.sys.Waker]]): consume
+/// with [[std.sys.UringWake.close]] strictly after every thread polling it has exited.
+pub struct std.sys.UringWake {
+    priv fd: std.sync.Atomic<i32>,
+}
+
+/// Opens a non-blocking `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` wake handle on Linux for a
+/// verified host socket `listener` issued by [[std.sys.Net.native_fd]], or returns `Option.None`
+/// on non-Linux hosts, under non-native `Net` layers, or on creation failure.
+pub fn std.sys.UringWake.open(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.UringWake> needs { std.sys.Net } {
+    if !std.os.linux() { return std.Option.None }
+    if uring_check_native(listener) < 0 { return std.Option.None }
+    provide { std.os.EpollSys } {
+        let tries: u64 = 0u64;
+        while tries < 8u64 {
+            let res: std.Result<i32, std.os.Errno> = try {
+                std.Result.Ok { value: std.os.EpollSys.eventfd(0u32, std.os.EFD_NONBLOCK_CLOEXEC)? }
+            } catch {
+                err => std.Result.Err { error: err },
+            };
+            match res {
+                .Ok { value: efd } => return std.Option.Some { value: std.sys.UringWake { fd: std.sync.Atomic.new<i32>(efd) } },
+                .Err { error } => {
+                    if error.code != std.os.EINTR { return std.Option.None }
+                    tries += 1u64;
+                },
+            }
+        }
+    }
+    std.Option.None
+}
+
+/// Marks `w` readable (level-triggered; wakes every ring polling `w`). Thread-safe and idempotent.
+pub fn std.sys.UringWake.signal(w: std.sys.UringWake) {
+    let raw: i32 = w.fd.load(std.sync.Ordering.Acquire);
+    if !std.os.linux() || raw < 0 { return }
+    let one: std.os.EventFdBuf = std.os.EventFdBuf { value: 1u64 };
+    provide { std.os.EpollSys } {
+        loop {
+            let done: bool = try {
+                let _ = std.os.EpollSys.eventfd_write(raw, one, 8u64)?;
+                true
+            } catch {
+                std.os.Errno { code } => code != std.os.EINTR,
+            };
+            if done { break }
+        }
+    }
+}
+
+/// Clears any pending counter on `w` without blocking so a caller can re-arm
+/// [[std.sys.Uring.push_poll_wake]] without spinning on a stale level-triggered readiness event.
+///
+/// Because [[std.sys.UringWake.open]] opens a non-semaphore `EFD_NONBLOCK` `eventfd`, a single
+/// 8-byte `read(2)` atomically resets the entire counter to `0`; only `EINTR` is retried,
+/// avoiding both a redundant `EAGAIN` syscall and livelock under concurrent `signal()` calls.
+/// Drain *before* scanning the associated completion queue (and re-arm before blocking) so a
+/// wake signaled concurrently with the scan is never lost. No-op on non-Linux hosts.
+pub fn std.sys.UringWake.drain(w: std.sys.UringWake) {
+    let raw: i32 = w.fd.load(std.sync.Ordering.Acquire);
+    if !std.os.linux() || raw < 0 { return }
+    let buf: std.os.EventFdBuf = std.os.EventFdBuf { value: 0u64 };
+    provide { std.os.EpollSys } {
+        loop {
+            let done: bool = try {
+                let _ = std.os.EpollSys.eventfd_read(raw, mut buf, 8u64)?;
+                true
+            } catch {
+                std.os.Errno { code } => code != std.os.EINTR,
+            };
+            if done { break }
+        }
+    }
+}
+
+/// Closes the underlying `eventfd`. Call only after all rings polling `w` have been closed.
+pub fn std.sys.UringWake.close(move w: std.sys.UringWake) {
+    let std.sys.UringWake { fd } = move w;
+    let raw: i32 = std.sync.Atomic.into_inner<i32>(move fd);
+    if raw >= 0 { uring_close_raw_fd(raw) }
+}
+
+/// Policy for Linux `in_iowait` accounting on `io_uring_enter` `GETEVENTS` calls.
+@derive(Copy, Eq)
+priv enum UringIoWait {
+    /// Keep kernel default accounting when `IORING_FEAT_NO_IOWAIT` is not advertised.
+    Default,
+    /// Pass `IORING_ENTER_NO_IOWAIT` so waits do not inflate `iowait` or PSI I/O pressure.
+    Suppress,
+}
+
+/// Selects the `in_iowait` policy from `io_uring_params.features`.
+@inline
+priv fn uring_iowait_from_features(features: u32) -> UringIoWait {
+    if (features & URING_FEAT_NO_IOWAIT) != 0 { .Suppress } else { .Default }
+}
+
+/// Adds `IORING_ENTER_NO_IOWAIT` to `flags` when `GETEVENTS` is set and `iowait` is `Suppress`.
+/// Submit-only calls and kernels without `IORING_FEAT_NO_IOWAIT` keep `flags` unchanged.
+@inline
+priv fn uring_enter_flags(flags: u32, iowait: UringIoWait) -> u32 {
+    match iowait {
+        .Default => flags,
+        .Suppress => {
+            if (flags & URING_ENTER_GETEVENTS) != 0 {
+                flags | URING_ENTER_NO_IOWAIT
+            } else {
+                flags
+            }
+        },
+    }
+}
+
+/// Owned single-thread Linux `io_uring` instance with a registered provided-buffer ring.
+/// Linear: must be consumed with [[std.sys.Uring.close]].
+pub linear struct std.sys.Uring {
+    priv fd: i32 = -1,
+    priv single_mmap: bool = false,
+    priv sq_ring: u64 = 0,
+    priv sq_ring_sz: u64 = 0,
+    priv cq_ring: u64 = 0,
+    priv cq_ring_sz: u64 = 0,
+    priv sqes: u64 = 0,
+    priv sqes_sz: u64 = 0,
+    priv sq_head_ptr: u64 = 0,
+    priv sq_tail_ptr: u64 = 0,
+    priv sq_flags_ptr: u64 = 0,
+    priv sq_mask: u32 = 0,
+    priv sq_entries: u32 = 0,
+    priv sq_tail_local: u32 = 0,
+    priv sq_head_cached: u32 = 0,
+    priv sq_pending: u32 = 0,
+    priv cq_head_ptr: u64 = 0,
+    priv cq_tail_ptr: u64 = 0,
+    priv cq_mask: u32 = 0,
+    priv cqes: u64 = 0,
+    priv cq_head_local: u32 = 0,
+    priv cq_tail_cached: u32 = 0,
+    priv pbuf_ring: u64 = 0,
+    priv pbuf_ring_sz: u64 = 0,
+    priv pbuf_pool: u64 = 0,
+    priv pbuf_pool_sz: u64 = 0,
+    priv pbuf_tail_local: u32 = 0,
+    priv pbuf_bid0: u16 = 0u16,
+    priv pbuf_dirty: bool = false,
+    priv scratch_page: u64 = 0,
+    priv ts_scratch: u64 = 0,
+    priv ts_scratch_sz: u64 = 0,
+    priv pbuf_registered: bool = false,
+    priv pbuf_resv: u64 = 0u64,
+    priv defer_taskrun: bool = false,
+    priv iowait: UringIoWait = .Default,
+    priv has_submitted: bool = false,
+    priv accept_uds: std.Vec<u64> = std.Vec.new<u64>(),
+    priv recvs_inflight: u32 = 0u32,
+    priv sends: UringSendTable = UringSendTable {},
+    priv cancel_wake_cell: u64 = 0u64,
+    priv cancel_poll_gen: u64 = 0u64,
+    priv cancel_poll_armed: bool = false,
+}
+
+priv fn uring_zero_page(addr: u64, bytes: u64) {
+    let i: u64 = 0u64;
+    while i + 8u64 <= bytes {
+        uring_store_u64(addr, i, 0u64);
+        i += 8u64;
+    }
+}
+
+/// Returns the page-rounded byte size for one 16-byte `__kernel_timespec` slot per SQE entry
+/// (or `0` when `sq_entries == 0`).
+@inline
+priv fn uring_ts_scratch_bytes(sq_entries: u32) -> u64 {
+    if sq_entries == 0u32 { return 0u64 }
+    let raw: u64 = sq_entries.to_u64() * URING_TIMESPEC_BYTES;
+    ((raw + (URING_PAGE_SIZE - 1u64)) / URING_PAGE_SIZE) * URING_PAGE_SIZE
+}
+
+/// Returns the number of complete 16-byte `__kernel_timespec` slots backed by `base[0..bytes]`.
+@inline
+priv fn uring_ts_slot_cap(base: u64, bytes: u64) -> u64 {
+    if base == 0u64 || base == std.rt.MAP_FAILED { return 0u64 }
+    bytes / URING_TIMESPEC_BYTES
+}
+
+priv fn uring_try_setup(params_addr: u64, sq_entries: u32, flags: u32) -> i32 {
+    if !std.os.linux() { return -1 }
+    if !linux_syscall_allowed(.IoUring) { return -std.os.ENOSYS }
+    uring_zero_page(params_addr, 128u64);
+    uring_store_u32(params_addr, 4u64, URING_CQ_ENTRIES);
+    uring_store_u32(params_addr, 8u64, flags);
+    provide { UringSys } {
+        try {
+            UringSys.setup(URING_SYS_SETUP, sq_entries, params_addr)?.to_i32()
+        } catch {
+            std.os.Errno { code } => -code,
+        }
+    }
+}
+
+priv fn uring_unmap_if(addr: u64, sz: u64) {
+    if !std.os.linux() { return }
+    if addr != 0u64 && addr != std.rt.MAP_FAILED && sz > 0u64 {
+        provide { UringSys } { let _ = UringSys.munmap(addr, sz) }
+    }
+}
+
+/// Probes and opens a single-issuer Linux `io_uring` instance with a 128 × 16 KiB provided-buffer
+/// ring for a verified host socket `listener` issued by [[std.sys.Net.native_fd]]. Returns
+/// `Option.None` on non-Linux hosts, under non-native `Net` layers, or when blocked by
+/// seccomp/kernel version.
+pub fn std.sys.Uring.open(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    uring_open_with_entries(listener, URING_SQ_ENTRIES)
+}
+
+/// Writes the 40-byte `struct io_uring_buf_reg`: `ring_addr`, `ring_entries`, `bgid`, `flags` and
+/// 24 reserved bytes. Only the last reserved word is settable, as newer kernels use the first.
+priv fn uring_write_pbuf_reg(reg: u64, ring_addr: u64, entries: u32, resv: u64) {
+    uring_zero_page(reg, 64u64);
+    uring_store_u64(reg, 0u64, ring_addr);
+    uring_store_u32(reg, 8u64, entries);
+    uring_store_u16(reg, 12u64, URING_BGID);
+    uring_store_u64(reg, 32u64, resv);
+}
+
+/// Runs a buffer-ring `io_uring_register` opcode and returns its errno, or 0.
+priv fn uring_reg_pbuf(fd: i32, opcode: u32, reg: u64) -> i32 {
+    if !std.os.linux() { return std.os.EINVAL }
+    provide { UringSys } {
+        try {
+            let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), opcode, reg, 1u32)?;
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+}
+
+/// Registers `ring_addr` as buffer group 0 through `register`, which returns an errno or 0.
+/// Returns the reserved value the kernel accepted, which unregistering must repeat, or
+/// `Option.None` if it refused.
+///
+/// Ubuntu's 6.8 kernels from 6.8.0-135 invert the reserved-field check (Launchpad bug 2162843):
+/// they reject the valid all-zero form with `EINVAL`, accept a nonzero one, and otherwise ignore
+/// the value. Correct kernels take the first attempt, or refuse both.
+priv fn uring_register_pbuf(reg: u64, ring_addr: u64, register: u64 -> i32) -> std.Option<u64> {
+    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 0u64);
+    let err: i32 = register(reg);
+    if err == 0i32 { return std.Option.Some { value: 0u64 } }
+    if err != std.os.EINVAL { return std.Option.None }
+    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 1u64);
+    if register(reg) != 0i32 { return std.Option.None }
+    std.Option.Some { value: 1u64 }
+}
+
+priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: u32) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    if !std.os.linux() || requested_sq == 0u32 { return std.Option.None }
+    if !linux_syscall_allowed(.IoUring) { return .None }
+    if uring_check_native(listener) < 0 { return std.Option.None }
+    let scratch: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, URING_PAGE_SIZE, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    };
+    if scratch == 0u64 || scratch == std.rt.MAP_FAILED { return std.Option.None }
+
+    // SINGLE_ISSUER and IORING_RECV_MULTISHOT both landed in Linux 6.0; requiring SINGLE_ISSUER
+    // (plus PBUF_RING registration below) ensures older kernels (e.g. 5.19) fall back to epoll.
+    let base_flags: u32 = URING_SETUP_SINGLE_ISSUER | URING_SETUP_SUBMIT_ALL | URING_SETUP_CQSIZE;
+    let defer_taskrun: bool = true;
+    let fd: i32 = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_DEFER_TASKRUN);
+    if fd == -std.os.EINVAL {
+        defer_taskrun = false;
+        fd = uring_try_setup(scratch, requested_sq, base_flags | URING_SETUP_COOP_TASKRUN | URING_SETUP_TASKRUN_FLAG);
+    }
+    if fd < 0 {
+        uring_unmap_if(scratch, URING_PAGE_SIZE);
+        return std.Option.None
+    }
+
+    let sq_entries: u32 = uring_load_u32(scratch, 0u64);
+    if sq_entries == 0u32 || (sq_entries & (sq_entries - 1u32)) != 0u32 {
+        uring_close_raw_fd(fd);
+        uring_unmap_if(scratch, URING_PAGE_SIZE);
+        return std.Option.None
+    }
+    let cq_entries: u32 = uring_load_u32(scratch, 4u64);
+    let features: u32 = uring_load_u32(scratch, 20u64);
+    if (features & URING_FEAT_EXT_ARG) == 0u32 {
+        uring_close_raw_fd(fd);
+        uring_unmap_if(scratch, URING_PAGE_SIZE);
+        return std.Option.None
+    }
+    let sq_off_head: u64 = uring_load_u32(scratch, 40u64).to_u64();
+    let sq_off_tail: u64 = uring_load_u32(scratch, 44u64).to_u64();
+    let sq_off_mask: u64 = uring_load_u32(scratch, 48u64).to_u64();
+    let sq_off_flags: u64 = uring_load_u32(scratch, 56u64).to_u64();
+    let sq_off_array: u64 = uring_load_u32(scratch, 64u64).to_u64();
+    let cq_off_head: u64 = uring_load_u32(scratch, 80u64).to_u64();
+    let cq_off_tail: u64 = uring_load_u32(scratch, 84u64).to_u64();
+    let cq_off_mask: u64 = uring_load_u32(scratch, 88u64).to_u64();
+    let cq_off_cqes: u64 = uring_load_u32(scratch, 100u64).to_u64();
+
+    let single_mmap: bool = (features & URING_FEAT_SINGLE_MMAP) != 0u32;
+    let iowait = uring_iowait_from_features(features)
+    let sq_ring_sz: u64 = sq_off_array + sq_entries.to_u64() * 4u64;
+    let cq_ring_sz: u64 = cq_off_cqes + cq_entries.to_u64() * 16u64;
+    if single_mmap {
+        let big: u64 = if cq_ring_sz > sq_ring_sz { cq_ring_sz } else { sq_ring_sz };
+        sq_ring_sz = big;
+        cq_ring_sz = big;
+    }
+    let rw_shared: i32 = std.rt.MAP_SHARED;
+    let sq_ring: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, sq_ring_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, rw_shared, fd, URING_OFF_SQ_RING)
+    };
+    let cq_ring: u64 = if single_mmap {
+        sq_ring
+    } else {
+        provide { UringSys } {
+            UringSys.mmap(0u64, cq_ring_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, rw_shared, fd, URING_OFF_CQ_RING)
+        }
+    };
+    let sqes_sz: u64 = sq_entries.to_u64() * 64u64;
+    let sqes: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, sqes_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, rw_shared, fd, URING_OFF_SQES)
+    };
+    let pbuf_ring_sz: u64 = 4096u64;
+    let pbuf_pool_sz: u64 = URING_PBUF_COUNT.to_u64() * URING_PBUF_SIZE.to_u64();
+    let pbuf_ring: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, pbuf_ring_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    };
+    let pbuf_pool: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, pbuf_pool_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    };
+    let ts_scratch_sz: u64 = uring_ts_scratch_bytes(sq_entries);
+    let ts_scratch: u64 = provide { UringSys } {
+        UringSys.mmap(0u64, ts_scratch_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    };
+
+    if sq_ring == 0u64 || sq_ring == std.rt.MAP_FAILED
+        || cq_ring == 0u64 || cq_ring == std.rt.MAP_FAILED
+        || sqes == 0u64 || sqes == std.rt.MAP_FAILED
+        || pbuf_ring == 0u64 || pbuf_ring == std.rt.MAP_FAILED
+        || pbuf_pool == 0u64 || pbuf_pool == std.rt.MAP_FAILED
+        || ts_scratch == 0u64 || ts_scratch == std.rt.MAP_FAILED {
+        uring_close_raw_fd(fd);
+        uring_unmap_if(sqes, sqes_sz);
+        if !single_mmap { uring_unmap_if(cq_ring, cq_ring_sz) }
+        uring_unmap_if(sq_ring, sq_ring_sz);
+        uring_unmap_if(pbuf_ring, pbuf_ring_sz);
+        uring_unmap_if(pbuf_pool, pbuf_pool_sz);
+        uring_unmap_if(ts_scratch, ts_scratch_sz);
+        uring_unmap_if(scratch, URING_PAGE_SIZE);
+        return std.Option.None
+    }
+    let u = std.sys.Uring {
+        fd, single_mmap, sq_ring, sq_ring_sz, cq_ring, cq_ring_sz, sqes, sqes_sz,
+        sq_head_ptr: sq_ring + sq_off_head,
+        sq_tail_ptr: sq_ring + sq_off_tail,
+        sq_flags_ptr: sq_ring + sq_off_flags,
+        sq_entries,
+        cq_head_ptr: cq_ring + cq_off_head,
+        cq_tail_ptr: cq_ring + cq_off_tail,
+        cqes: cq_ring + cq_off_cqes,
+        pbuf_ring, pbuf_ring_sz, pbuf_pool, pbuf_pool_sz,
+        scratch_page: scratch,
+        ts_scratch, ts_scratch_sz,
+        defer_taskrun,
+        iowait,
+    };
+    u.sq_mask = uring_load_u32(sq_ring, sq_off_mask);
+    u.cq_mask = uring_load_u32(cq_ring, cq_off_mask);
+    if u.sq_mask != sq_entries - 1u32 {
+        u.sq_entries = 0u32;
+        std.sys.Uring.close(move u);
+        return std.Option.None
+    }
+
+    // Map sq_array 1:1 to sqes once (works on all Linux >= 5.1 kernels). `IORING_SETUP_NO_SQARRAY`
+    // drops the array: remove this loop and the array's share of `sq_ring_sz` in the same change,
+    // or these writes land on the ring header.
+    let arr: u64 = sq_ring + sq_off_array;
+    for i: u32 in 0u32..sq_entries {
+        uring_store_u32(arr, i.to_u64() * 4u64, i);
+    }
+
+    // Register provided buffer ring (bgid = 0, 128 x 16 KiB).
+    let reg: u64 = scratch + 256u64;
+    match uring_register_pbuf(reg, pbuf_ring, { r => uring_reg_pbuf(fd, URING_REG_PBUF_RING, r) }) {
+        .Some { value: resv } => { u.pbuf_resv = resv },
+        .None => {
+            std.sys.Uring.close(move u);
+            return std.Option.None
+        },
+    }
+    u.pbuf_registered = true;
+    for i: u32 in 0u32..URING_PBUF_COUNT {
+        let e: u64 = pbuf_ring + i.to_u64() * 16u64;
+        uring_store_u64(e, 0u64, pbuf_pool + i.to_u64() * URING_PBUF_SIZE.to_u64());
+        uring_store_u32(e, 8u64, URING_PBUF_SIZE);
+        uring_store_u16(e, 12u64, i.to_u16());
+        uring_store_u16(e, 14u64, 0u16);
+    }
+    u.pbuf_bid0 = 0u16;
+    u.pbuf_tail_local = URING_PBUF_COUNT;
+    u.pbuf_dirty = true;
+    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+    u.publish_pbuf();
+    std.Option.Some { value: move u }
+}
+
+/// Cancels all in-flight operations, drains every owned `SEND` buffer until completion, closes
+/// the `io_uring` descriptor, and releases all mmap'd rings and provided buffers.
+priv fn uring_close_raw_fd(raw: i32) {
+    if raw < 0 { return }
+    let f: std.os.Fd = std.os.from_raw(raw);
+    provide { std.os.Libc } { let _ = std.os.close(move f) ?? () }
+}
+
+priv fn std.sys.Uring.push_internal_cancel_any(mut u: std.sys.Uring) -> bool {
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_ASYNC_CANCEL);
+    uring_store_u32(sqe, 4u64, 0xffff_ffffu32);
+    uring_store_u32(sqe, 28u64, URING_ASYNC_CANCEL_ANY | URING_ASYNC_CANCEL_ALL);
+    uring_store_u64(sqe, 32u64, URING_INTERNAL_CANCEL_UD);
+    true
+}
+
+/// Reaps every currently visible CQE during close, closing any unclaimed `ACCEPT` descriptor,
+/// retiring completed `SEND` buffers, and clearing `cancel_inflight` when our internal cancel
+/// CQE arrives.
+@inline
+priv fn uring_has_tracked_inflight(u: std.sys.Uring) -> bool {
+    u.sends.inflight > 0u32 || u.accept_uds.len() > 0u64 || u.recvs_inflight > 0u32
+}
+
+@inline
+priv fn uring_tracked_count(u: std.sys.Uring) -> u32 {
+    u.sends.inflight + u.recvs_inflight + u.accept_uds.len().to_u32()
+}
+
+priv fn uring_remove_accept_ud(mut accept_uds: std.Vec<u64>, caller_ud: u64) {
+    let i: u64 = 0u64;
+    while i < accept_uds.len() {
+        if accept_uds[i] == caller_ud {
+            let _ = try { accept_uds.swap_remove(i)? } catch { std.NotFound { .. } => 0u64 };
+            return
+        }
+        i += 1u64;
+    }
+}
+
+/// Pure no-progress budget transition shared by close drain loops and unit tests.
+/// Returns `true` while the loop may continue; `false` once `limit` consecutive no-progress steps occur.
+@inline
+priv fn uring_drain_budget_ok(mut no_progress: u32, reaped: bool, submitted: bool, limit: u32) -> bool {
+    if reaped || submitted {
+        no_progress = 0u32;
+        return true
+    }
+    no_progress += 1u32;
+    no_progress < limit
+}
+
+@overflow(wrap)
+priv fn std.sys.Uring.drain_close_cqes(mut u: std.sys.Uring, mut cancel_inflight: bool) -> bool {
+    if u.cqes == 0u64 || u.cqes == std.rt.MAP_FAILED || u.cq_mask == 0u32 { return false }
+    let start_head: u32 = u.cq_head_local;
+    let seen: u32 = 0u32;
+    while u.cq_head_local != u.cq_tail_cached && seen <= u.cq_mask {
+        seen += 1u32;
+        let slot_idx: u64 = (u.cq_head_local & u.cq_mask).to_u64();
+        let cqe: u64 = u.cqes + slot_idx * 16u64;
+        let ud: u64 = uring_load_u64(cqe, 0u64);
+        let res: i32 = uring_load_u32(cqe, 8u64).to_i32();
+        let flags: u32 = uring_load_u32(cqe, 12u64);
+        u.cq_head_local += 1u32;
+        let terminal: bool = (flags & std.sys.URING_CQE_F_MORE) == 0u32;
+        let tag: u64 = ud & URING_TAG_MASK;
+        if ud == URING_INTERNAL_CANCEL_UD {
+            cancel_inflight = false;
+        } else if tag == URING_INTERNAL_WAKE_TAG {
+            let _ = u.on_internal_wake_cqe(ud, res, flags);
+        } else if tag == URING_SEND_UD_BIT && terminal {
+            let _ = u.sends.complete(ud & std.sys.URING_USER_DATA_MAX);
+            u.sends.clear_last();
+        } else if tag == URING_RECV_UD_BIT && terminal {
+            if u.recvs_inflight > 0u32 { u.recvs_inflight -= 1u32 }
+        } else if tag == URING_ACCEPT_UD_BIT {
+            if terminal {
+                uring_remove_accept_ud(mut u.accept_uds, ud & std.sys.URING_USER_DATA_MAX);
+            }
+            if res >= 0 { uring_close_raw_fd(res) }
+        }
+    }
+    let reaped: bool = u.cq_head_local != start_head;
+    if reaped { u.commit_cq() }
+    reaped
+}
+
+@overflow(wrap)
+priv fn std.sys.Uring.count_unsubmitted_tracked(u: std.sys.Uring) -> u32 {
+    if u.sqes == 0u64 || u.sqes == std.rt.MAP_FAILED || u.sq_head_ptr == 0u64 || u.sq_mask == 0u32 {
+        return 0u32
+    }
+    let head: u32 = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+    let n: u32 = 0u32;
+    let seen: u32 = 0u32;
+    while head != u.sq_tail_local && seen < u.sq_entries {
+        let sqe: u64 = u.sqes + (head & u.sq_mask).to_u64() * 64u64;
+        let ud: u64 = uring_load_u64(sqe, 32u64);
+        let tag: u64 = ud & URING_TAG_MASK;
+        if ud != URING_INTERNAL_CANCEL_UD
+            && (tag == URING_SEND_UD_BIT || tag == URING_RECV_UD_BIT || tag == URING_ACCEPT_UD_BIT) {
+            n += 1u32;
+        }
+        head += 1u32;
+        seen += 1u32;
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn std.sys.Uring.count_unsubmitted_ud(u: std.sys.Uring, wire_ud: u64) -> u32 {
+    if u.sqes == 0u64 || u.sqes == std.rt.MAP_FAILED || u.sq_head_ptr == 0u64 || u.sq_mask == 0u32 {
+        return 0u32
+    }
+    let head: u32 = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+    let n: u32 = 0u32;
+    let seen: u32 = 0u32;
+    while head != u.sq_tail_local && seen < u.sq_entries {
+        let sqe: u64 = u.sqes + (head & u.sq_mask).to_u64() * 64u64;
+        if uring_load_u64(sqe, 32u64) == wire_ud { n += 1u32 }
+        head += 1u32;
+        seen += 1u32;
+    }
+    n
+}
+
+priv fn uring_count_u64(xs: std.Vec<u64>, val: u64) -> u32 {
+    let n: u32 = 0u32;
+    for i in 0..xs.len() {
+        if xs[i] == val { n += 1u32 }
+    }
+    n
+}
+
+/// Picks the next currently-outstanding, actually-submitted `ACCEPT` or `SEND` wire `user_data`
+/// not already accounted for by unsubmitted SQEs or unretired entries in `tried`.
+priv fn std.sys.Uring.next_submitted_cancel_target(u: std.sys.Uring, tried: std.Vec<u64>) -> std.Option<u64> {
+    for i in 0..u.accept_uds.len() {
+        let caller_ud: u64 = u.accept_uds[i];
+        let wire_ud: u64 = URING_ACCEPT_UD_BIT | caller_ud;
+        let total: u32 = uring_count_u64(u.accept_uds, caller_ud);
+        let unsub: u32 = u.count_unsubmitted_ud(wire_ud);
+        let skipped: u32 = uring_count_u64(tried, wire_ud);
+        if total > unsub + skipped {
+            return std.Option.Some { value: wire_ud }
+        }
+    }
+    for i in 0..u.sends.active.len() {
+        if u.sends.active[i] {
+            let wire_ud: u64 = URING_SEND_UD_BIT | i;
+            if u.count_unsubmitted_ud(wire_ud) == 0u32 && uring_count_u64(tried, wire_ud) == 0u32 {
+                return std.Option.Some { value: wire_ud }
+            }
+        }
+    }
+    std.Option.None
+}
+
+/// Retires SQEs in `sq_head..sq_tail_local` that the kernel never consumed and rewinds both
+/// `sq_tail_local` and the shared SQ tail back to `sq_head` so they can never be submitted later
+/// (safe because `Uring` is single-issuer without `SQPOLL`, so the kernel only reads SQEs during
+/// `io_uring_enter`, and `sq_array` stays mapped 1:1).
+@overflow(wrap)
+priv fn uring_retire_unsubmitted_sqes(mut u: std.sys.Uring) {
+    if u.sqes == 0u64 || u.sqes == std.rt.MAP_FAILED || u.sq_head_ptr == 0u64 || u.sq_entries == 0u32 {
+        return
+    }
+    let start_head: u32 = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+    let head: u32 = start_head;
+    let seen: u32 = 0u32;
+    while head != u.sq_tail_local && seen < u.sq_entries {
+        let sqe: u64 = u.sqes + (head & u.sq_mask).to_u64() * 64u64;
+        let ud: u64 = uring_load_u64(sqe, 32u64);
+        let tag: u64 = ud & URING_TAG_MASK;
+        if ud != URING_INTERNAL_CANCEL_UD {
+            if tag == URING_INTERNAL_WAKE_TAG {
+                if (ud & std.sys.URING_USER_DATA_MAX) == u.cancel_poll_gen {
+                    u.cancel_poll_armed = false;
+                }
+            } else if tag == URING_SEND_UD_BIT {
+                let _ = u.sends.complete(ud & std.sys.URING_USER_DATA_MAX);
+                u.sends.clear_last();
+            } else if tag == URING_RECV_UD_BIT {
+                if u.recvs_inflight > 0u32 { u.recvs_inflight -= 1u32 }
+            } else if tag == URING_ACCEPT_UD_BIT {
+                uring_remove_accept_ud(mut u.accept_uds, ud & std.sys.URING_USER_DATA_MAX);
+            }
+        }
+        head += 1u32;
+        seen += 1u32;
+    }
+    if u.sq_tail_local != start_head || u.sq_pending != 0u32 {
+        u.sq_tail_local = start_head;
+        u.sq_pending = 0u32;
+        if u.sq_tail_ptr != 0u64 {
+            std.rt.atomic_store_at<u32>(u.sq_tail_ptr, start_head, std.sync.Ordering.Release);
+        }
+    }
+    u.sq_head_cached = start_head;
+}
+
+priv fn std.sys.Uring.sync_cancel_once(u: std.sys.Uring, addr: u64, flags: u32, timeout_ns: u64) -> i32 {
+    if !std.os.linux() || u.fd < 0 || u.scratch_page == 0u64 || u.scratch_page == std.rt.MAP_FAILED {
+        return -std.os.EINVAL
+    }
+    let sc: u64 = u.scratch_page + 256u64;
+    uring_zero_page(sc, 64u64);
+    uring_store_u64(sc, 0u64, addr);
+    uring_store_u32(sc, 8u64, 0xffff_ffffu32); // fd = -1
+    uring_store_u32(sc, 12u64, flags);
+    uring_store_u64(sc, 16u64, timeout_ns / 1_000_000_000u64);
+    uring_store_u64(sc, 24u64, timeout_ns % 1_000_000_000u64);
+    provide { UringSys } {
+        try {
+            UringSys.reg(URING_SYS_REGISTER, u.fd.to_u32(), URING_REG_SYNC_CANCEL, sc, 1u32)?.to_i32()
+        } catch {
+            std.os.Errno { code } => -code,
+        }
+    }
+}
+
+/// Invokes `io_uring_enter(fd, 0, 0, flags)` with `GETEVENTS` (plus `IORING_ENTER_NO_IOWAIT` when
+/// advertised) without submitting pending SQEs, flushing `DEFER_TASKRUN` work and kernel
+/// CQ-overflow backlog into the mapped CQ ring.
+priv fn std.sys.Uring.flush_cq_events(mut u: std.sys.Uring) -> i32 {
+    if !std.os.linux() || u.fd < 0 { return -std.os.EBADF }
+    if u.cq_head_ptr != 0u64 {
+        std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+    }
+    let enter_flags = uring_enter_flags(URING_ENTER_GETEVENTS, u.iowait)
+    let rc: i32 = loop {
+        let got: i32 = provide { UringSys } {
+            try {
+                UringSys.enter(
+                    URING_SYS_ENTER, u.fd.to_u32(), 0, 0, enter_flags, 0, 0,
+                )?.to_i32()
+            } catch {
+                std.os.Errno { code } => -code,
+            }
+        };
+        if got == -std.os.EINTR { continue }
+        break got
+    };
+    if u.cq_tail_ptr != 0u64 {
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+    }
+    rc
+}
+
+priv fn std.sys.Uring.refresh_and_drain_close(mut u: std.sys.Uring, mut cancel_inflight: bool) -> bool {
+    if u.cq_tail_ptr != 0u64 {
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+    }
+    u.drain_close_cqes(mut cancel_inflight)
+}
+
+/// Drains mapped CQEs and flushes kernel CQ overflow via 0-submission `GETEVENTS`, bounded by
+/// `URING_CLOSE_DRAIN_PASSES_MAX` and exiting immediately once no tracked `SEND`/`RECV`/`ACCEPT`
+/// ops remain (so continuing unrelated multishot `POLL` completions cannot prolong shutdown).
+priv fn std.sys.Uring.drain_cq_overflow(mut u: std.sys.Uring, mut cancel_inflight: bool) -> bool {
+    let any: bool = u.refresh_and_drain_close(mut cancel_inflight);
+    if !uring_has_tracked_inflight(u) { return any }
+    let passes: u32 = 0u32;
+    while passes < URING_CLOSE_DRAIN_PASSES_MAX {
+        let rc: i32 = u.flush_cq_events();
+        let got_flushed: bool = u.drain_close_cqes(mut cancel_inflight);
+        if got_flushed { any = true }
+        if !uring_has_tracked_inflight(u) || !got_flushed || rc < 0 { break }
+        passes += 1u32;
+    }
+    any
+}
+
+/// Discards queued-but-unsubmitted SQEs without submitting them, then runs bounded async
+/// cancellation + drain and (if any submitted op remains) Linux 6.0+
+/// `IORING_REGISTER_SYNC_CANCEL` (first `ANY|ALL` in bulk, then targeted `flags = 0` by wire
+/// `user_data` for each remaining `ACCEPT`/`SEND` so Linux enters its synchronous wait path).
+/// Returns `true` iff every submitted tracked `SEND`/`RECV`/`ACCEPT` is proven complete
+/// (never-submitted SQEs still sitting in `sq_head..sq_tail_local` are discarded, not submitted).
+priv fn uring_drain_for_close(mut ring: std.sys.Uring) -> bool {
+    if !std.os.linux() || ring.fd < 0 { return true }
+    let cancel_inflight: bool = false;
+    let cancel_retries: u32 = 0u32;
+    let no_progress: u32 = 0u32;
+    let total_iters: u32 = 0u32;
+    if ring.sqes != 0u64 && ring.sqes != std.rt.MAP_FAILED && ring.sq_entries > 0u32 {
+        // Retire and rewind queued-but-unsubmitted SQEs before any cancel or submit so close never
+        // transmits unsent data or arms new I/O, and so internal cancel SQEs can reuse the SQ.
+        uring_retire_unsubmitted_sqes(mut ring);
+        let _ = ring.refresh_and_drain_close(mut cancel_inflight);
+        if !uring_has_tracked_inflight(ring) {
+            if ring.has_submitted {
+                let _ = ring.push_internal_cancel_any();
+                let _ = ring.submit_and_wait(0u32);
+                let _ = ring.refresh_and_drain_close(mut cancel_inflight);
+                uring_retire_unsubmitted_sqes(mut ring);
+            }
+        } else {
+            while total_iters < URING_CLOSE_TOTAL_ITERS_MAX {
+                total_iters += 1u32;
+                let before_tracked: u32 = uring_tracked_count(ring);
+                let before_cancel: bool = cancel_inflight;
+                let _ = ring.drain_close_cqes(mut cancel_inflight);
+                let submitted: bool = false;
+                if !uring_has_tracked_inflight(ring) { break }
+                if !cancel_inflight {
+                    if cancel_retries >= URING_CLOSE_CANCEL_RETRIES { break }
+                    if ring.push_internal_cancel_any() {
+                        cancel_inflight = true;
+                        cancel_retries += 1u32;
+                    }
+                }
+                let sq_before_submit: u32 = ring.sq_pending;
+                let rc: i32 = ring.submit_and_wait(if cancel_inflight { 1u32 } else { 0u32 });
+                if rc > 0 || ring.sq_pending < sq_before_submit { submitted = true }
+                let _ = ring.drain_close_cqes(mut cancel_inflight);
+                if !uring_has_tracked_inflight(ring) { break }
+                if rc < 0 && rc != -std.os.EBUSY && rc != -std.os.EAGAIN && rc != -std.os.ENOMEM && rc != -std.os.EINTR {
+                    break
+                }
+                let progressed: bool = uring_tracked_count(ring) < before_tracked
+                    || (before_cancel && !cancel_inflight)
+                    || submitted;
+                if !uring_drain_budget_ok(mut no_progress, progressed, false, URING_CLOSE_NO_PROGRESS_MAX) {
+                    break
+                }
+            }
+            // Drop any unsubmitted internal cancel SQE left behind by a failed submit.
+            uring_retire_unsubmitted_sqes(mut ring);
+        }
+    }
+    if uring_tracked_count(ring) <= ring.count_unsubmitted_tracked() { return true }
+    // Kick bulk cancellation once (flushes RECV/POLL/TIMEOUT/SEND/ACCEPT together without needing SQ space).
+    let bulk_rc: i32 = ring.sync_cancel_once(0u64, URING_ASYNC_CANCEL_ANY | URING_ASYNC_CANCEL_ALL, 250_000_000u64);
+    let _ = ring.drain_cq_overflow(mut cancel_inflight);
+    if bulk_rc != -std.os.EINVAL && bulk_rc != -std.os.EBADF && bulk_rc != -std.os.EPERM {
+        // Targeted single-op `IORING_REGISTER_SYNC_CANCEL` (`flags = 0`, neither `ALL` nor `ANY`) so
+        // Linux enters its true synchronous wait path on `-EALREADY` (bounded 250ms/op, total 16 calls).
+        // Each step dynamically picks the next still-outstanding, actually-submitted target (skipping
+        // unsubmitted SQEs and already-retired ops) so budget is never spent on stale entries.
+        let budget: u32 = 0u32;
+        let tried: std.Vec<u64> = std.Vec.new<u64>();
+        let tried_at_cnt: std.Vec<u32> = std.Vec.new<u32>();
+        while budget < URING_CLOSE_SYNC_CANCEL_RETRIES {
+            if uring_tracked_count(ring) <= ring.count_unsubmitted_tracked() { return true }
+            // Prune any previously failed target whose outstanding multiplicity decreased
+            // (including retirements observed while cancelling a different target).
+            let ti: u64 = 0u64;
+            while ti < tried.len() {
+                let tu: u64 = tried[ti];
+                let cur_cnt: u32 = if (tu & URING_TAG_MASK) == URING_ACCEPT_UD_BIT {
+                    uring_count_u64(ring.accept_uds, tu & std.sys.URING_USER_DATA_MAX)
+                } else {
+                    let sidx: u64 = tu & std.sys.URING_USER_DATA_MAX;
+                    if sidx < ring.sends.active.len() && ring.sends.active[sidx] { 1u32 } else { 0u32 }
+                };
+                if cur_cnt < tried_at_cnt[ti] {
+                    let _ = try { tried.swap_remove(ti)? } catch { std.NotFound { .. } => 0u64 };
+                    let _ = try { tried_at_cnt.swap_remove(ti)? } catch { std.NotFound { .. } => 0u32 };
+                } else {
+                    ti += 1u64;
+                }
+            }
+            let wire_ud: u64 = match ring.next_submitted_cancel_target(tried) {
+                .Some { value: ud } => ud,
+                .None => break,
+            };
+            let before_cnt: u32 = if (wire_ud & URING_TAG_MASK) == URING_ACCEPT_UD_BIT {
+                uring_count_u64(ring.accept_uds, wire_ud & std.sys.URING_USER_DATA_MAX)
+            } else {
+                1u32
+            };
+            budget += 1u32;
+            let src: i32 = ring.sync_cancel_once(wire_ud, 0u32, 250_000_000u64);
+            let _ = ring.drain_cq_overflow(mut cancel_inflight);
+            let after_cnt: u32 = if (wire_ud & URING_TAG_MASK) == URING_ACCEPT_UD_BIT {
+                uring_count_u64(ring.accept_uds, wire_ud & std.sys.URING_USER_DATA_MAX)
+            } else {
+                let sidx: u64 = wire_ud & std.sys.URING_USER_DATA_MAX;
+                if sidx < ring.sends.active.len() && ring.sends.active[sidx] { 1u32 } else { 0u32 }
+            };
+            if after_cnt >= before_cnt {
+                tried.push(wire_ud);
+                tried_at_cnt.push(after_cnt);
+            }
+            if src == -std.os.EINVAL || src == -std.os.EBADF || src == -std.os.EPERM {
+                break
+            }
+        }
+    }
+    let _ = ring.drain_cq_overflow(mut cancel_inflight);
+    uring_tracked_count(ring) <= ring.count_unsubmitted_tracked()
+}
+
+priv fn std.sys.Uring.finish_destroy(move u: std.sys.Uring) {
+    let ring: std.sys.Uring = move u;
+    let pbuf_safe: bool = true;
+    let cancel_inflight: bool = false;
+    if std.os.linux() && ring.fd >= 0 {
+        let _ = ring.drain_cq_overflow(mut cancel_inflight);
+        if ring.pbuf_registered && ring.scratch_page != 0u64 && ring.scratch_page != std.rt.MAP_FAILED {
+            let reg: u64 = ring.scratch_page + 256u64;
+            uring_write_pbuf_reg(reg, 0u64, 0u32, ring.pbuf_resv);
+            let unreg_ok: bool = uring_reg_pbuf(ring.fd, URING_UNREG_PBUF_RING, reg) == 0i32;
+            if !unreg_ok { pbuf_safe = false }
+            ring.pbuf_registered = false;
+        }
+        let raw_ring: i32 = ring.fd;
+        ring.fd = -1;
+        uring_close_raw_fd(raw_ring);
+        // Retire any remaining unsubmitted SQEs once `ring.fd` is closed (idempotent if drained).
+        uring_retire_unsubmitted_sqes(mut ring);
+        // Final reap while `cq_ring` stays mapped to close any `ACCEPT` posted during close.
+        let _ = ring.refresh_and_drain_close(mut cancel_inflight);
+    } else {
+        uring_retire_unsubmitted_sqes(mut ring);
+    }
+    let cancel_cell: u64 = ring.cancel_wake_cell;
+    ring.cancel_wake_cell = 0u64;
+    ring.cancel_poll_armed = false;
+    wake_close_and_release(cancel_cell);
+    if ring.sends.inflight > 0u32 {
+        ring.sends.leak_active();
+        pbuf_safe = false;
+    }
+    if ring.recvs_inflight > 0u32 {
+        pbuf_safe = false;
+    }
+    let std.sys.Uring {
+        single_mmap, sq_ring, sq_ring_sz, cq_ring, cq_ring_sz, sqes, sqes_sz,
+        pbuf_ring, pbuf_ring_sz, pbuf_pool, pbuf_pool_sz, scratch_page, ts_scratch, ts_scratch_sz, sends, ..
+    } = move ring;
+    let _ = move sends;
+    uring_unmap_if(sqes, sqes_sz);
+    if !single_mmap { uring_unmap_if(cq_ring, cq_ring_sz) }
+    uring_unmap_if(sq_ring, sq_ring_sz);
+    if pbuf_safe {
+        uring_unmap_if(pbuf_ring, pbuf_ring_sz);
+        uring_unmap_if(pbuf_pool, pbuf_pool_sz);
+    }
+    uring_unmap_if(ts_scratch, ts_scratch_sz);
+    uring_unmap_if(scratch_page, URING_PAGE_SIZE);
+}
+
+/// Discards queued-but-unsubmitted SQEs without submitting them, then attempts bounded
+/// cancellation and drain of all submitted `SEND`, `RECV`, and `ACCEPT` ops (closing any
+/// unclaimed accepted descriptors). Returns `Ok(())` once every submitted tracked op is proven
+/// complete and the ring is destroyed, or `Err(u)` leaving the ring open and owned if quiescence
+/// could not be established within the bounded cancel/retry budget (so callers may retry or retain
+/// ownership).
+pub fn std.sys.Uring.try_close(move u: std.sys.Uring) -> std.Result<(), std.sys.Uring> {
+    let ring: std.sys.Uring = move u;
+    if std.os.linux() && ring.fd >= 0 {
+        if !uring_drain_for_close(mut ring) {
+            return std.Result.Err { error: move ring }
+        }
+    }
+    ring.finish_destroy();
+    std.Result.Ok { value: () }
+}
+
+/// Cancels and drains all in-flight operations, closes any unclaimed accepted descriptors, closes
+/// the `io_uring` descriptor, and releases mapped rings and provided buffers. If quiescence still
+/// cannot be proven within the bounded budget (call [[std.sys.Uring.try_close]] to retain ownership
+/// on that failure), closes `ring.fd`, retires never-submitted SQEs, reaps any final CQEs, leaks
+/// unconfirmed `SEND` buffers, and keeps the provided-buffer mappings while `RECV`s remain.
+/// Residual limitation: because `Uring` uses `IORING_SETUP_SINGLE_ISSUER` (cannot be reaped on
+/// another thread), if the kernel itself refuses `io_uring_enter`/`io_uring_register` or times out
+/// on a submitted `ACCEPT` without publishing its CQE before `finish_destroy`, that unpublished
+/// accepted descriptor cannot be closed without hanging indefinitely (use `try_close` to retain `u`).
+pub fn std.sys.Uring.close(move u: std.sys.Uring) {
+    match std.sys.Uring.try_close(move u) {
+        .Ok { .. } => (),
+        .Err { error: ring } => ring.finish_destroy(),
+    }
+}
+
+/// Calls `shutdown(fd, SHUT_RD)` on Linux to stop further reads while letting an in-flight `SEND` finish.
+pub fn std.sys.Uring.shutdown_rd(u: std.sys.Uring, fd: std.sys.NativeSocketFd) needs { std.sys.Net } {
+    if u.fd < 0 || !std.os.linux() { return }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return }
+    provide { UringSys } { let _ = UringSys.shutdown(raw, URING_SHUT_RD) }
+}
+
+/// Calls `shutdown(fd, SHUT_RDWR)` on Linux so a server-side close sends FIN and unblocks any
+/// armed multishot `RECV` holding a kernel file reference even before `close(fd)` completes.
+pub fn std.sys.Uring.shutdown_rdwr(u: std.sys.Uring, fd: std.sys.NativeSocketFd) needs { std.sys.Net } {
+    if u.fd < 0 || !std.os.linux() { return }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return }
+    provide { UringSys } { let _ = UringSys.shutdown(raw, URING_SHUT_RDWR) }
+}
+
+/// Applies `TCP_NODELAY` to an accepted TCP descriptor (leaving kernel buffer auto-tuning enabled).
+pub fn std.sys.Uring.tune_tcp(u: std.sys.Uring, fd: std.sys.NativeSocketFd) needs { std.sys.Net } {
+    if u.fd < 0 || !std.os.linux() { return }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return }
+    let f: std.os.Fd = std.os.from_raw(raw);
+    provide { std.os.Libc } {
+        let _ = std.os.set_option(f, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ();
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+@inline
+@overflow(wrap)
+priv fn std.sys.Uring.publish_pbuf(mut u: std.sys.Uring) {
+    if u.fd < 0 || !u.pbuf_dirty || u.pbuf_ring == 0u64 { return }
+    // `pbuf_ring + 12` holds `bufs[0].bid` (u16, low) and `tail` (u16, high); a single 32-bit
+    // Release store at 4-byte-aligned offset 12 publishes `tail` atomically on all architectures.
+    let packed: u32 = u.pbuf_bid0.to_u32() | ((u.pbuf_tail_local & 0xffffu32) << 16u32);
+    std.rt.atomic_store_at<u32>(u.pbuf_ring + 12u64, packed, std.sync.Ordering.Release);
+    u.pbuf_dirty = false;
+}
+
+@inline
+@overflow(wrap)
+priv fn std.sys.Uring.next_sqe_slot(mut u: std.sys.Uring) -> (u64, u32) {
+    if u.fd < 0 || u.sq_entries == 0u32 { return (0u64, 0u32) }
+    if u.sq_tail_local - u.sq_head_cached >= u.sq_entries {
+        u.sq_head_cached = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+        if u.sq_tail_local - u.sq_head_cached >= u.sq_entries {
+            return (0u64, 0u32)
+        }
+    }
+    let idx: u32 = u.sq_tail_local & u.sq_mask;
+    u.sq_tail_local += 1u32;
+    u.sq_pending += 1u32;
+    let sqe: u64 = u.sqes + idx.to_u64() * 64u64;
+    uring_store_u64(sqe, 0u64, 0u64);
+    uring_store_u64(sqe, 8u64, 0u64);
+    uring_store_u64(sqe, 16u64, 0u64);
+    uring_store_u64(sqe, 24u64, 0u64);
+    uring_store_u64(sqe, 32u64, 0u64);
+    uring_store_u64(sqe, 40u64, 0u64);
+    uring_store_u64(sqe, 48u64, 0u64);
+    uring_store_u64(sqe, 56u64, 0u64);
+    (sqe, idx)
+}
+
+@inline
+priv fn std.sys.Uring.next_sqe(mut u: std.sys.Uring) -> u64 {
+    let (sqe, _): (u64, u32) = u.next_sqe_slot();
+    sqe
+}
+
+/// Queues `IORING_OP_ACCEPT` (`SOCK_NONBLOCK | SOCK_CLOEXEC`). The caller must keep the
+/// underlying listener open until the matching completion CQE arrives (or [[std.sys.Uring.close]]).
+@inline
+pub fn std.sys.Uring.push_accept(mut u: std.sys.Uring, listen_fd: std.sys.NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net } {
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let raw: i32 = uring_check_native(listen_fd);
+    if raw < 0 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_ACCEPT);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u32(sqe, 28u64, (std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC).to_u32());
+    uring_store_u64(sqe, 32u64, URING_ACCEPT_UD_BIT | user_data);
+    u.accept_uds.push(user_data);
+    true
+}
+
+/// Queues multishot `IORING_OP_POLL_ADD` (`EPOLLIN | EPOLLRDHUP`). The caller must keep the
+/// underlying socket open until its terminal (`!MORE`) CQE arrives (or [[std.sys.Uring.close]]).
+@inline
+pub fn std.sys.Uring.push_poll_mshot(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net } {
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_POLL_ADD);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u32(sqe, 24u64, URING_POLL_ADD_MULTI);
+    uring_store_u32(sqe, 28u64, URING_POLL_IN_MASK);
+    uring_store_u64(sqe, 32u64, user_data);
+    true
+}
+
+/// Queues one-shot `IORING_OP_POLL_ADD` (`EPOLLIN`) on a sealed [[std.sys.UringWake]] handle.
+/// The caller must keep `w` open until this ring is closed.
+@inline
+pub fn std.sys.Uring.push_poll_wake(mut u: std.sys.Uring, w: std.sys.UringWake, user_data: u64) -> bool {
+    let raw: i32 = w.fd.load(std.sync.Ordering.Acquire);
+    if u.fd < 0 || raw < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_POLL_ADD);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u32(sqe, 24u64, 0u32);
+    uring_store_u32(sqe, 28u64, std.os.EPOLLIN);
+    uring_store_u64(sqe, 32u64, user_data);
+    true
+}
+
+/// Queues multishot `IORING_OP_RECV` with buffer selection. The caller must keep the underlying
+/// socket open until its terminal (`!MORE`) CQE arrives (or [[std.sys.Uring.close]]).
+@inline
+pub fn std.sys.Uring.push_recv_mshot(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net } {
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_RECV);
+    uring_store_u8(sqe, 1u64, URING_IOSQE_BUFFER_SELECT);
+    uring_store_u16(sqe, 2u64, URING_RECV_MULTISHOT);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 32u64, URING_RECV_UD_BIT | user_data);
+    uring_store_u16(sqe, 40u64, URING_BGID);
+    u.recvs_inflight += 1u32;
+    true
+}
+
+/// Moves `tx` into the ring and queues `IORING_OP_SEND` (`MSG_NOSIGNAL`) over `tx[from..]`.
+/// The ring retains ownership of `tx` (keeping its heap allocation alive and unmutated) until the
+/// matching completion CQE is reaped via [[std.sys.Uring.pop_cqe]] (reclaim with
+/// [[std.sys.Uring.take_send_buf]]) or drained by [[std.sys.Uring.close]]. The caller must keep the
+/// underlying socket open until that CQE arrives and use `user_data <= URING_USER_DATA_MAX`
+/// (distinct across concurrent sends if cancelling by `user_data`).
+@inline
+pub fn std.sys.Uring.push_send(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, move tx: std.bytes.Bytes, from: u64, user_data: u64) -> std.sys.UringSendPush needs { std.sys.Net } {
+    if from >= tx.len() { return std.sys.UringSendPush.Empty { buf: move tx } }
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 || !u.sends.can_insert() {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let (slot, ptr, n): (u32, u64, u32) = u.sends.insert(move tx, from, user_data);
+    uring_store_u8(sqe, 0u64, URING_OP_SEND);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 16u64, ptr);
+    uring_store_u32(sqe, 24u64, n);
+    uring_store_u32(sqe, 28u64, std.os.MSG_NOSIGNAL.to_u32());
+    uring_store_u64(sqe, 32u64, URING_SEND_UD_BIT | slot.to_u64());
+    std.sys.UringSendPush.Queued
+}
+
+@inline
+priv fn std.sys.Uring.push_cancel_wire(mut u: std.sys.Uring, wire_target: u64, user_data: u64) -> bool {
+    if (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_ASYNC_CANCEL);
+    uring_store_u32(sqe, 4u64, 0xffff_ffffu32);
+    uring_store_u64(sqe, 16u64, wire_target);
+    uring_store_u32(sqe, 28u64, URING_ASYNC_CANCEL_ALL);
+    uring_store_u64(sqe, 32u64, user_data);
+    true
+}
+
+/// Cancels armed untagged operations (`POLL`, `TIMEOUT`) matching `target_user_data` in O(1).
+@inline
+pub fn std.sys.Uring.push_cancel_raw(mut u: std.sys.Uring, target_user_data: u64, user_data: u64) -> bool {
+    if (target_user_data & URING_TAG_MASK) != 0u64 { return false }
+    u.push_cancel_wire(target_user_data, user_data)
+}
+
+/// Cancels armed `RECV` operations matching `target_user_data` in O(1).
+@inline
+pub fn std.sys.Uring.push_cancel_recv(mut u: std.sys.Uring, target_user_data: u64, user_data: u64) -> bool {
+    if (target_user_data & URING_TAG_MASK) != 0u64 { return false }
+    u.push_cancel_wire(URING_RECV_UD_BIT | target_user_data, user_data)
+}
+
+/// Cancels armed `ACCEPT` operations matching `target_user_data` in O(1).
+@inline
+pub fn std.sys.Uring.push_cancel_accept(mut u: std.sys.Uring, target_user_data: u64, user_data: u64) -> bool {
+    if (target_user_data & URING_TAG_MASK) != 0u64 { return false }
+    u.push_cancel_wire(URING_ACCEPT_UD_BIT | target_user_data, user_data)
+}
+
+/// Cancels an active ring-owned `SEND` operation with unique caller `target_user_data`.
+@inline
+pub fn std.sys.Uring.push_cancel_send(mut u: std.sys.Uring, target_user_data: u64, user_data: u64) -> bool {
+    if (target_user_data & URING_TAG_MASK) != 0u64 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    match u.sends.find_by_ud(target_user_data) {
+        .Some { value: slot } => u.push_cancel_wire(URING_SEND_UD_BIT | slot.to_u64(), user_data),
+        .None => false,
+    }
+}
+
+/// Cancels all in-flight operations on this ring (`IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL`).
+@inline
+pub fn std.sys.Uring.push_cancel_any(mut u: std.sys.Uring, user_data: u64) -> bool {
+    if (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_ASYNC_CANCEL);
+    uring_store_u32(sqe, 4u64, 0xffff_ffffu32);
+    uring_store_u32(sqe, 28u64, URING_ASYNC_CANCEL_ANY | URING_ASYNC_CANCEL_ALL);
+    uring_store_u64(sqe, 32u64, user_data);
+    true
+}
+
+/// Queues a relative `IORING_OP_TIMEOUT` completing after `delay_ns` or when 1 other completion
+/// arrives. Each queued SQE stores its `__kernel_timespec` in the ring's dedicated per-SQE
+/// timespec scratch region indexed by the SQE ring slot, so all `sq_entries` unsubmitted SQEs
+/// hold independent timespecs regardless of `user_data` (without `SQPOLL`, the kernel copies the
+/// timespec synchronously during `io_uring_enter` before advancing `sq_head`).
+@inline
+pub fn std.sys.Uring.push_timeout(mut u: std.sys.Uring, delay_ns: u64, user_data: u64) -> bool {
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
+    let ts_cap: u64 = uring_ts_slot_cap(u.ts_scratch, u.ts_scratch_sz);
+    if ts_cap == 0u64 || u.sq_mask.to_u64() >= ts_cap { return false }
+    let (sqe, idx): (u64, u32) = u.next_sqe_slot();
+    if sqe == 0u64 { return false }
+    let ts: u64 = u.ts_scratch + idx.to_u64() * URING_TIMESPEC_BYTES;
+    uring_store_u64(ts, 0u64, delay_ns / 1_000_000_000u64);
+    uring_store_u64(ts, 8u64, delay_ns % 1_000_000_000u64);
+    uring_store_u8(sqe, 0u64, URING_OP_TIMEOUT);
+    uring_store_u32(sqe, 4u64, 0xffff_ffffu32);
+    uring_store_u64(sqe, 8u64, 1u64);
+    uring_store_u64(sqe, 16u64, ts);
+    uring_store_u32(sqe, 24u64, 1u32);
+    uring_store_u64(sqe, 32u64, user_data);
+    true
+}
+
+@inline
+pub fn std.sys.Uring.sq_pending_count(u: std.sys.Uring) -> u32 { u.sq_pending }
+
+/// Number of ring-owned `SEND` buffers still awaiting their completion CQE.
+@inline
+pub fn std.sys.Uring.send_inflight(u: std.sys.Uring) -> u32 { u.sends.inflight }
+
+/// Reclaims the owned `Bytes` buffer from the most recently popped `SEND` CQE (`has_send_buf`).
+/// Returns an empty buffer if none is pending or it was already taken.
+@inline
+pub fn std.sys.Uring.take_send_buf(mut u: std.sys.Uring) -> std.bytes.Bytes {
+    u.sends.take_last()
+}
+
+/// True iff `submit_and_wait` must pass `IORING_ENTER_GETEVENTS` and enter the kernel
+/// (even when `to_submit == 0 && min_complete == 0`).
+@inline
+priv fn uring_submit_needs_getevents(min_complete: u32, defer_taskrun: bool, sq_flags: u32) -> bool {
+    min_complete > 0u32 || defer_taskrun
+        || (sq_flags & (URING_SQ_CQ_OVERFLOW | URING_SQ_TASKRUN)) != 0u32
+}
+
+/// Lazily opens the ring's internal-only cancellation wake cell (reusing [[std.rt.poll_cancel_wake]]'s
+/// 64-byte `eventfd` layout with a single ref held by `u`), or returns `0` on failure.
+priv fn std.sys.Uring.ensure_cancel_wake_cell(mut u: std.sys.Uring) -> u64 {
+    if u.cancel_wake_cell != 0u64 { return u.cancel_wake_cell }
+    let efd: i32 = linux_open_eventfd_raw();
+    if efd < 0 { return 0u64 }
+    let cell: u64 = wake_cell_new(WAKE_KIND_EVENTFD, efd, std.sys.WAKE_CHANNEL_TOKEN.raw);
+    wake_cell_make_internal(cell);
+    u.cancel_wake_cell = cell;
+    cell
+}
+
+/// Queues a one-shot `IORING_OP_POLL_ADD` (`EPOLLIN`) on `cell`'s `eventfd` under
+/// `URING_INTERNAL_WAKE_TAG | cancel_poll_gen` if one is not already armed. Returns `true` iff
+/// a cancel-wake poll is armed (either already in flight or freshly queued).
+priv fn std.sys.Uring.ensure_cancel_poll_queued(mut u: std.sys.Uring, cell: u64) -> bool {
+    if u.cancel_poll_armed { return true }
+    if cell == 0u64 || u.fd < 0 { return false }
+    let efd: i32 = wake_cell_fd(cell);
+    if efd < 0 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    u.cancel_poll_gen = (u.cancel_poll_gen + 1u64) & std.sys.URING_USER_DATA_MAX;
+    if u.cancel_poll_gen == 0u64 { u.cancel_poll_gen = 1u64 }
+    uring_store_u8(sqe, 0u64, URING_OP_POLL_ADD);
+    uring_store_u32(sqe, 4u64, efd.to_u32());
+    uring_store_u32(sqe, 24u64, 0u32);
+    uring_store_u32(sqe, 28u64, std.os.EPOLLIN);
+    uring_store_u64(sqe, 32u64, URING_INTERNAL_WAKE_TAG | u.cancel_poll_gen);
+    u.cancel_poll_armed = true;
+    true
+}
+
+/// Rewinds a trailing unsubmitted internal cancellation `POLL_ADD` SQE when exiting
+/// [[submit_and_wait_loop]] so an error, `EINTR`, or partial submit never leaves it queued in
+/// `sq_head..sq_tail_local` with `cancel_poll_armed` still set (safe because `Uring` is
+/// single-issuer without `SQPOLL` and `sq_array` is mapped 1:1).
+@overflow(wrap)
+priv fn std.sys.Uring.rewind_unsubmitted_cancel_poll(mut u: std.sys.Uring) {
+    if !u.cancel_poll_armed || u.sq_pending == 0u32 { return }
+    if u.sqes == 0u64 || u.sqes == std.rt.MAP_FAILED || u.sq_head_ptr == 0u64 || u.sq_entries == 0u32 {
+        return
+    }
+    let sq_head: u32 = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+    let unsubmitted: u32 = u.sq_tail_local - sq_head;
+    if unsubmitted == 0u32 || unsubmitted > u.sq_entries { return }
+    let last_slot: u32 = u.sq_tail_local - 1u32;
+    let sqe: u64 = u.sqes + (last_slot & u.sq_mask).to_u64() * 64u64;
+    if uring_load_u64(sqe, 32u64) == (URING_INTERNAL_WAKE_TAG | u.cancel_poll_gen) {
+        u.sq_tail_local = last_slot;
+        u.sq_pending = unsubmitted - 1u32;
+        if u.sq_tail_ptr != 0u64 {
+            std.rt.atomic_store_at<u32>(u.sq_tail_ptr, last_slot, std.sync.Ordering.Release);
+        }
+        u.sq_head_cached = sq_head;
+        u.cancel_poll_armed = false;
+    }
+}
+
+/// Retires a matching-generation internal wake CQE and returns `true` iff it failed with a
+/// non-cancel error (`res < 0 && res != -ECANCELED`), so the caller can fall back to timed slices
+/// instead of re-arming a failing `POLL_ADD` in a loop.
+priv fn std.sys.Uring.on_internal_wake_cqe(mut u: std.sys.Uring, ud: u64, res: i32, flags: u32) -> bool {
+    if (flags & std.sys.URING_CQE_F_MORE) == 0u32
+        && u.cancel_poll_armed
+        && (ud & std.sys.URING_USER_DATA_MAX) == u.cancel_poll_gen
+    {
+        u.cancel_poll_armed = false;
+        let _ = wake_cell_drain(u.cancel_wake_cell);
+        return res < 0i32 && res != -URING_LINUX_ECANCELED
+    }
+    false
+}
+
+/// Consumes any leading `URING_INTERNAL_WAKE_TAG` CQEs without advancing past caller CQEs or
+/// `URING_INTERNAL_CANCEL_UD` (which [[drain_close_cqes]] needs to clear `cancel_inflight`).
+/// Returns `(drained, poll_err)` where `poll_err` reports a matching-generation non-cancel failure.
+@overflow(wrap)
+priv fn std.sys.Uring.drain_leading_wake_cqes(mut u: std.sys.Uring) -> (bool, bool) {
+    if u.cqes == 0u64 || u.cqes == std.rt.MAP_FAILED || u.cq_mask == 0u32 { return (false, false) }
+    let start_head: u32 = u.cq_head_local;
+    let seen: u32 = 0u32;
+    let poll_err: bool = false;
+    while u.cq_head_local != u.cq_tail_cached && seen <= u.cq_mask {
+        let cqe: u64 = u.cqes + (u.cq_head_local & u.cq_mask).to_u64() * 16u64;
+        let ud: u64 = uring_load_u64(cqe, 0u64);
+        if (ud & URING_TAG_MASK) != URING_INTERNAL_WAKE_TAG { break }
+        let res: i32 = std.rt.atomic_load_at<u32>(cqe + 8u64, std.sync.Ordering.Relaxed).to_i32();
+        let flags: u32 = std.rt.atomic_load_at<u32>(cqe + 12u64, std.sync.Ordering.Relaxed);
+        u.cq_head_local += 1u32;
+        seen += 1u32;
+        if u.on_internal_wake_cqe(ud, res, flags) { poll_err = true }
+    }
+    let drained: bool = u.cq_head_local != start_head;
+    if drained { u.commit_cq() }
+    (drained, poll_err)
+}
+
+/// Counts unconsumed `URING_INTERNAL_WAKE_TAG` CQEs still sitting behind a caller CQE in
+/// `cq_head_local..cq_tail_cached`, retiring any matching generation idempotently. Returns
+/// `(wakes, poll_err)` where `poll_err` reports a matching-generation non-cancel failure.
+@overflow(wrap)
+priv fn std.sys.Uring.scan_wake_cqes(mut u: std.sys.Uring) -> (u32, bool) {
+    if u.cqes == 0u64 || u.cqes == std.rt.MAP_FAILED || u.cq_mask == 0u32 { return (0u32, false) }
+    let head: u32 = u.cq_head_local;
+    let seen: u32 = 0u32;
+    let wakes: u32 = 0u32;
+    let poll_err: bool = false;
+    while head != u.cq_tail_cached && seen <= u.cq_mask {
+        let cqe: u64 = u.cqes + (head & u.cq_mask).to_u64() * 16u64;
+        let ud: u64 = uring_load_u64(cqe, 0u64);
+        if (ud & URING_TAG_MASK) == URING_INTERNAL_WAKE_TAG {
+            let res: i32 = std.rt.atomic_load_at<u32>(cqe + 8u64, std.sync.Ordering.Relaxed).to_i32();
+            let flags: u32 = std.rt.atomic_load_at<u32>(cqe + 12u64, std.sync.Ordering.Relaxed);
+            if u.on_internal_wake_cqe(ud, res, flags) { poll_err = true }
+            wakes += 1u32;
+        }
+        head += 1u32;
+        seen += 1u32;
+    }
+    (wakes, poll_err)
+}
+
+/// Combines an optional pool rescue slice and an optional cancellation slice (`0` = unbounded).
+@inline
+priv fn uring_select_wait_slice_ns(pool_slice: u64, cancel_slice: u64) -> u64 {
+    if pool_slice == 0u64 {
+        cancel_slice
+    } else if cancel_slice == 0u64 {
+        pool_slice
+    } else {
+        std.num.min<u64>(pool_slice, cancel_slice)
+    }
+}
+
+@overflow(wrap)
+priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64) -> (i32, u32) {
+    if !std.os.linux() { return (-std.os.EBADF, 0u32) }
+    let use_ext: bool = slice_ns > 0u64 && u.scratch_page != 0u64 && u.scratch_page != std.rt.MAP_FAILED;
+    let base_flags = if use_ext { flags | URING_ENTER_EXT_ARG } else { flags }
+    let enter_flags = uring_enter_flags(base_flags, u.iowait)
+    let arg_addr: u64 = 0u64;
+    let arg_sz: u64 = 0u64;
+    if use_ext {
+        let arg: u64 = u.scratch_page + URING_SCRATCH_EXT_ARG_OFF;
+        let ts: u64 = u.scratch_page + URING_SCRATCH_EXT_TS_OFF;
+        uring_store_u64(ts, 0u64, slice_ns / 1_000_000_000u64);
+        uring_store_u64(ts, 8u64, slice_ns % 1_000_000_000u64);
+        uring_store_u64(arg, 0u64, 0u64);
+        uring_store_u64(arg, 8u64, 0u64);
+        uring_store_u64(arg, 16u64, ts);
+        arg_addr = arg;
+        arg_sz = URING_GETEVENTS_ARG_BYTES;
+    }
+    let got: i32 = provide { UringSys } {
+        try {
+            UringSys.enter(URING_SYS_ENTER, u.fd.to_u32(), to_submit, min_complete, enter_flags, arg_addr, arg_sz)?.to_i32()
+        } catch {
+            std.os.Errno { code } => -code,
+        }
+    };
+    let head: u32 = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+    let consumed: u32 = head - u.sq_head_cached;
+    if to_submit > 0u32 && (got > 0 || consumed > 0u32) {
+        u.has_submitted = true;
+    }
+    u.sq_head_cached = head;
+    u.sq_pending = u.sq_tail_local - head;
+    (got, consumed)
+}
+
+@overflow(wrap)
+priv fn std.sys.Uring.submit_and_wait_loop(
+    mut u: std.sys.Uring,
+    min_complete: u32,
+    caller_to_submit: u32,
+    flags: u32,
+    cancel_cell: u64,
+    init_wake_cqes: u32,
+) -> i32 {
+    let cq_cap: u32 = if u.cq_mask != 0u32 { u.cq_mask + 1u32 } else { 0u32 };
+    let eff_min: u32 = if cq_cap != 0u32 && min_complete > cq_cap { cq_cap } else { min_complete };
+    let rc: i32 = loop (
+        caller_rem: u32 = caller_to_submit,
+        caller_submitted: u32 = 0u32,
+        wake_cqes: u32 = init_wake_cqes,
+        entered: bool = false,
+        poll_broken: bool = false,
+    ) {
+        let cur_state: u8 = std.rt.cancel_scope_state();
+        let cancelled_once: bool = cur_state == std.rt.CANCEL_SCOPE_CANCELLED;
+        if cancelled_once && entered {
+            break -std.os.EINTR
+        }
+        let wait_min: u32 = if wake_cqes == 0u32 {
+            min_complete
+        } else {
+            let want: u64 = eff_min.to_u64() + wake_cqes.to_u64();
+            if cq_cap != 0u32 && want > cq_cap.to_u64() { cq_cap } else { want.to_u32() }
+        };
+        let cancel_slice: u64 = if cancelled_once {
+            CANCEL_POLL_SLICE_NS
+        } else if cur_state == std.rt.CANCEL_SCOPE_LIVE {
+            if !poll_broken && cancel_cell != 0u64 && u.ensure_cancel_poll_queued(cancel_cell) {
+                // Linux 6.5+ DEFER_TASKRUN sets IOU_F_TWQ_LAZY_WAKE when wait_min > 1, so a
+                // single POLL_ADD CQE cannot wake the wait alone; cap to CANCEL_POLL_SLICE_NS.
+                if wait_min > 1u32 { CANCEL_POLL_SLICE_NS } else { CANCEL_POLL_BACKSTOP_NS }
+            } else {
+                CANCEL_POLL_SLICE_NS
+            }
+        } else {
+            0u64
+        };
+        let pool_slice: u64 = std.rt.pool_host_wait_slice_ns();
+        let slice_ns: u64 = uring_select_wait_slice_ns(pool_slice, cancel_slice);
+        let to_submit: u32 = u.sq_pending;
+        if to_submit > 0u32 {
+            std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release);
+        }
+        let check_clock: bool = to_submit > 0u32 && slice_ns > 0u64;
+        let t0: u64 = if check_clock { std.rt.monotonic_ns() } else { 0u64 };
+        let (got, consumed): (i32, u32) = u.enter_once(to_submit, wait_min, flags, slice_ns);
+        let t1: u64 = if check_clock && got > 0 { std.rt.monotonic_ns() } else { 0u64 };
+        let take: u32 = std.num.min<u32>(consumed, caller_rem);
+        let next_submitted: u32 = caller_submitted + take;
+        let next_rem: u32 = caller_rem - take;
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+        let (drained_wake, drain_err): (bool, bool) = if u.cancel_wake_cell != 0u64 {
+            u.drain_leading_wake_cqes()
+        } else {
+            (false, false)
+        };
+        let (rem_wake, scan_err): (u32, bool) = if u.cancel_wake_cell != 0u64 {
+            u.scan_wake_cqes()
+        } else {
+            (0u32, false)
+        };
+        let next_poll_broken: bool = poll_broken || drain_err || scan_err;
+        if got == -std.os.EINTR {
+            break -std.os.EINTR
+        }
+        let timed_out: bool = slice_ns > 0u64 && got == -URING_LINUX_ETIME;
+        if got < 0 && !timed_out {
+            break got
+        }
+        let ready: u32 = u.cq_tail_cached - u.cq_head_local;
+        let non_wake_ready: u32 = if ready >= rem_wake { ready - rem_wake } else { 0u32 };
+        let cq_full: bool = cq_cap != 0u32 && ready >= cq_cap;
+        let saw_wake: bool = drained_wake || rem_wake > wake_cqes;
+        // On Linux, `io_uring_enter` returns `submitted ? submitted : ret`, so when `to_submit > 0`
+        // and the wait is sliced, distinguish a true `IORING_ENTER_EXT_ARG` slice expiration
+        // (elapsed >= slice_ns, or failed/backwards clock matching `sliced_spent`) from an earlier
+        // POSIX `EINTR` or a partial submit (`sq_pending > 0`).
+        let slice_elapsed: bool = t0 == 0u64 || t1 < t0 || (t1 - t0) >= slice_ns;
+        let slice_expired: bool = slice_ns > 0u64
+            && (timed_out
+                || (check_clock && got > 0 && !saw_wake && non_wake_ready < eff_min && u.sq_pending == 0u32 && slice_elapsed));
+        let now_cancelled: bool = cancelled_once || std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED;
+        if now_cancelled {
+            if non_wake_ready >= eff_min || cq_full {
+                break next_submitted.to_i32()
+            }
+            if slice_expired && pool_slice > 0u64 {
+                std.rt.pool_block_hint();
+            }
+            break -std.os.EINTR
+        }
+        if non_wake_ready >= eff_min || cq_full {
+            break next_submitted.to_i32()
+        }
+        if slice_expired {
+            if pool_slice > 0u64 {
+                std.rt.pool_block_hint();
+            }
+            continue(next_rem, next_submitted, rem_wake, true, next_poll_broken)
+        }
+        if saw_wake {
+            continue(next_rem, next_submitted, rem_wake, true, next_poll_broken)
+        }
+        if got > 0 && u.sq_pending == 0u32 {
+            break -std.os.EINTR
+        }
+        break next_submitted.to_i32()
+    };
+    u.rewind_unsubmitted_cancel_poll();
+    rc
+}
+
+priv fn std.sys.Uring.submit_and_wait_blocking(mut u: std.sys.Uring, min_complete: u32, caller_to_submit: u32, flags: u32, init_state: u8) -> i32 {
+    let init_wake_cqes: u32 = 0u32;
+    if u.cancel_wake_cell != 0u64 {
+        if u.cancel_poll_armed && wake_cell_has_cancel(u.cancel_wake_cell) {
+            // Flush any stale POLL_ADD CQE from DEFER_TASKRUN task_work before publishing new SQEs
+            // so a caller `IORING_OP_TIMEOUT` (`off = 1`) does not count it as a completion.
+            let _ = u.flush_cq_events();
+        } else {
+            u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+        }
+        let _ = u.drain_leading_wake_cqes();
+        let (wakes, _): (u32, bool) = u.scan_wake_cqes();
+        init_wake_cqes = wakes;
+        if !u.cancel_poll_armed && wake_cell_has_cancel(u.cancel_wake_cell) {
+            let _ = wake_cell_drain(u.cancel_wake_cell);
+        }
+    }
+    if init_state == std.rt.CANCEL_SCOPE_LIVE && std.rt.cancel_poll_trackable() {
+        let cell: u64 = u.ensure_cancel_wake_cell();
+        if cell != 0u64 {
+            let node = std.rt.cancel_poll_node(cell);
+            if !std.rt.cancel_poll_arm(node) {
+                return u.submit_and_wait_loop(min_complete, caller_to_submit, flags, 0u64, init_wake_cqes)
+            }
+            defer std.rt.cancel_wait_unregister(node);
+            return u.submit_and_wait_loop(min_complete, caller_to_submit, flags, cell, init_wake_cqes)
+        }
+    }
+    u.submit_and_wait_loop(min_complete, caller_to_submit, flags, 0u64, init_wake_cqes)
+}
+
+/// Publishes all recycled provided buffers and queued SQEs, calls `io_uring_enter` waiting for at
+/// least `min_complete` CQEs, and refreshes the cached CQ tail. Adds `IORING_ENTER_NO_IOWAIT` to
+/// `GETEVENTS` calls whenever the kernel advertises `IORING_FEAT_NO_IOWAIT` so idle reactor waits
+/// do not inflate `iowait` accounting or PSI I/O pressure.
+///
+/// When `min_complete == 0`, runs strictly non-blocking (retrying `EINTR` internally and skipping
+/// `enter_blocking` / cancellation registration). When `min_complete > 0`, matches
+/// [[std.sys.Poll.Live]]'s `wait` contract: wraps the blocking wait in
+/// `std.rt.enter_blocking(.Syscall)`, slices waits with `IORING_ENTER_EXT_ARG` under
+/// `std.rt.pool_host_wait_slice_ns()` (calling `std.rt.pool_block_hint()` after empty rescue
+/// slices), arms an internal `eventfd` `POLL_ADD` via `std.rt.cancel_poll_arm` inside a live
+/// trackable task scope (falling back to `CANCEL_POLL_SLICE_NS` slices otherwise, when
+/// `wait_min > 1`, or after a non-cancel wake-poll CQE error), and rewinds any unsubmitted
+/// trailing internal `POLL_ADD` before returning. When the scope is already cancelled, flushes any
+/// stale wake CQEs without arming a new `POLL_ADD` and runs a single
+/// `min(pool_host_wait_slice_ns(), CANCEL_POLL_SLICE_NS)`-capped wait, returning the
+/// caller-submitted count if `min_complete` caller CQEs are ready, any non-`ETIME`/non-`EINTR`
+/// error, or `-std.os.EINTR` otherwise (throttled, never spun); mid-wait `LIVE -> CANCELLED` wakes
+/// return immediately with the caller-submitted count if enough caller CQEs are ready or
+/// `-std.os.EINTR` otherwise. When `to_submit > 0` and a POSIX signal interrupts the wait after all
+/// SQEs are submitted (Linux returns the submitted count rather than `-EINTR`), returns
+/// `-std.os.EINTR` instead of swallowing it as a slice timeout or completion; a partial submit
+/// (`sq_pending > 0`) returns the caller-submitted count.
+@overflow(wrap)
+pub fn std.sys.Uring.submit_and_wait(mut u: std.sys.Uring, min_complete: u32) -> i32 {
+    if !std.os.linux() || u.fd < 0 { return -std.os.EBADF }
+    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+    u.publish_pbuf();
+    let to_submit: u32 = u.sq_pending;
+    // DEFER_TASKRUN requires GETEVENTS to run deferred task_work. On the Linux 6.0 COOP_TASKRUN
+    // fallback (configured with TASKRUN_FLAG), also enter with GETEVENTS whenever SQ flags report
+    // pending task_work or CQ overflow so min_complete == 0 passes cannot starve or spin on CQEs.
+    let sq_flags: u32 = if min_complete == 0u32 && !u.defer_taskrun && u.sq_flags_ptr != 0u64 {
+        std.rt.atomic_load_at<u32>(u.sq_flags_ptr, std.sync.Ordering.Acquire)
+    } else {
+        0u32
+    };
+    let need_getevents: bool = uring_submit_needs_getevents(min_complete, u.defer_taskrun, sq_flags);
+    let flags: u32 = if need_getevents { URING_ENTER_GETEVENTS } else { 0u32 };
+    if to_submit == 0u32 && !need_getevents {
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+        return 0
+    }
+    if min_complete == 0u32 {
+        if to_submit > 0u32 {
+            std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release);
+        }
+        let rc: i32 = loop (rem: u32 = to_submit) {
+            let (got, _): (i32, u32) = u.enter_once(rem, 0u32, flags, 0u64);
+            if got == -std.os.EINTR { continue(u.sq_pending) }
+            break got
+        };
+        u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+        return rc
+    }
+    let init_state: u8 = std.rt.cancel_scope_state();
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+    defer std.rt.exit_blocking(tok);
+    u.submit_and_wait_blocking(min_complete, to_submit, flags, init_state)
+}
+
+@inline
+@overflow(wrap)
+pub fn std.sys.Uring.pop_cqe(mut u: std.sys.Uring) -> std.sys.UringCqe {
+    u.sends.clear_last();
+    if u.fd < 0 { return std.sys.UringCqe {} }
+    while u.cq_head_local != u.cq_tail_cached {
+        let idx: u32 = u.cq_head_local & u.cq_mask;
+        let cqe: u64 = u.cqes + idx.to_u64() * 16u64;
+        let ud: u64 = uring_load_u64(cqe, 0u64);
+        let res: i32 = uring_load_u32(cqe, 8u64).to_i32();
+        let flags: u32 = uring_load_u32(cqe, 12u64);
+        u.cq_head_local += 1u32;
+        if ud == URING_INTERNAL_CANCEL_UD { continue }
+        let tag: u64 = ud & URING_TAG_MASK;
+        if tag == URING_INTERNAL_WAKE_TAG {
+            let _ = u.on_internal_wake_cqe(ud, res, flags);
+            continue
+        }
+        if tag == URING_SEND_UD_BIT {
+            if (flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+                let slot: u64 = ud & std.sys.URING_USER_DATA_MAX;
+                match u.sends.complete(slot) {
+                    .Some { value: caller_ud } => {
+                        return std.sys.UringCqe { ok: true, user_data: caller_ud, res, flags, has_send_buf: true }
+                    },
+                    .None => (),
+                }
+            }
+            continue
+        } else if tag == URING_RECV_UD_BIT {
+            if (flags & std.sys.URING_CQE_F_MORE) == 0u32 && u.recvs_inflight > 0u32 {
+                u.recvs_inflight -= 1u32;
+            }
+            return std.sys.UringCqe { ok: true, user_data: ud & std.sys.URING_USER_DATA_MAX, res, flags, has_send_buf: false }
+        } else if tag == URING_ACCEPT_UD_BIT {
+            let caller_ud: u64 = ud & std.sys.URING_USER_DATA_MAX;
+            if (flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+                uring_remove_accept_ud(mut u.accept_uds, caller_ud);
+            }
+            return std.sys.UringCqe { ok: true, user_data: caller_ud, res, flags, has_send_buf: false }
+        }
+        return std.sys.UringCqe { ok: true, user_data: ud, res, flags, has_send_buf: false }
+    }
+    std.sys.UringCqe {}
+}
+
+/// Publishes consumed CQEs back to the kernel after draining the current batch.
+@inline
+pub fn std.sys.Uring.commit_cq(u: std.sys.Uring) {
+    if u.fd < 0 || u.cq_head_ptr == 0u64 { return }
+    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+}
+
+namespace std;
+
+/// Appends `len` bytes from provided buffer `bid` onto `dst` (no-op when `bid >= 128`).
+@inline
+pub fn std.sys.Uring.copy_buf_into(u: std.sys.Uring, bid: u16, len: u32, mut dst: std.bytes.Bytes) {
+    if u.fd < 0 || u.pbuf_pool == 0u64 || len == 0u32 || bid.to_u32() >= std.sys.URING_PBUF_COUNT { return }
+    let n: u64 = if len > std.sys.URING_PBUF_SIZE { std.sys.URING_PBUF_SIZE.to_u64() } else { len.to_u64() };
+    let src_addr: u64 = u.pbuf_pool + bid.to_u64() * std.sys.URING_PBUF_SIZE.to_u64();
+    bytes_push_from_raw(mut dst, src_addr, n)
+}
+
+namespace std.sys;
+
+/// Returns provided buffer `bid` to the ring (no-op when `bid >= 128`; published on the next [[submit_and_wait]]).
+@inline
+@overflow(wrap)
+pub fn std.sys.Uring.recycle_buf(mut u: std.sys.Uring, bid: u16) {
+    if u.fd < 0 || u.pbuf_ring == 0u64 || bid.to_u32() >= URING_PBUF_COUNT { return }
+    let idx: u32 = u.pbuf_tail_local & URING_PBUF_MASK;
+    let e: u64 = u.pbuf_ring + idx.to_u64() * 16u64;
+    uring_store_u64(e, 0u64, u.pbuf_pool + bid.to_u64() * URING_PBUF_SIZE.to_u64());
+    uring_store_u32(e, 8u64, URING_PBUF_SIZE);
+    uring_store_u16(e, 12u64, bid);
+    if idx == 0u32 { u.pbuf_bid0 = bid }
+    u.pbuf_tail_local += 1u32;
+    u.pbuf_dirty = true;
+}

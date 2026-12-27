@@ -1,0 +1,757 @@
+/// Apple SDK selection, framework policy, raw ld and libtool file lists, static archives,
+/// and ad-hoc signing under the final image name.
+namespace blood.drive_core;
+
+/// The Darwin OS a `Target` names, or `None` for a non-Apple target. Every Apple slice check
+/// projects from this one answer, so the SDK, triple, static-archive and image-mode rules cannot
+/// disagree about a destination.
+pub fn link_apple_os(target: Target) -> Option<compiler.TargetOsKind> {
+    if target.obj_format() is compiler.ObjFormat.MachO {
+        Option.Some(target.os())
+    } else {
+        Option.None
+    }
+}
+
+/// Whether `target` is an Apple app destination: every Apple slice except macOS. Those build a
+/// static archive the host app links and signs, never an executable, dylib or hot-reload image.
+pub fn link_is_apple_app(target: Target) -> bool {
+    target.is_apple_app()
+}
+
+/// Whether `target` is one of the ten Apple arm64 slices the static-archive writer supports.
+/// Intel Apple targets and every foreign architecture are refused rather than archived untested.
+pub fn link_is_apple_arm64(target: Target) -> bool {
+    target.is_apple_arm64()
+}
+
+/// The SDK name xcrun needs for an Apple app target, or None for macOS (the selected host SDK)
+/// and every non-Apple target.
+pub fn apple_sdk_name(target: Target) -> Option<str> {
+    let Option.Some(os) = link_apple_os(target) else { return Option<str>.None }
+    if os is compiler.TargetOsKind.MacOs { return Option<str>.None }
+    match compiler.apple_sdk(os) {
+        Option.Some(sdk) => Option<str>.Some(sdk.name()),
+        Option.None => Option<str>.None,
+    }
+}
+
+/// The environment variable that overrides an Apple app target's SDK path.
+pub fn apple_sdk_env(target: Target) -> Option<str> {
+    let Option.Some(os) = link_apple_os(target) else { return Option<str>.None }
+    if os is compiler.TargetOsKind.MacOs { return Option<str>.None }
+    match compiler.apple_sdk(os) {
+        Option.Some(sdk) => Option<str>.Some(sdk.env_override()),
+        Option.None => Option<str>.None,
+    }
+}
+
+/// The SDK path for an Apple app target: the destination's override variable when set, else the
+/// selected Xcode's `xcrun --sdk <name> --show-sdk-path`. None for macOS and non-Apple targets;
+/// an app target with no installed SDK is refused before its static archive is published.
+pub fn apple_sdk_path(target: Target) -> Option<str> needs { std.os.Libc } {
+    let Option.Some(sdk) = apple_sdk_name(target) else { return Option<str>.None }
+    let Option.Some(var) = apple_sdk_env(target) else { return Option<str>.None }
+    let raw = env_text(var)
+    let ov = raw.trim()
+    if ov != "" {
+        let exists: bool = try { std.os.exists(ov)? } catch { std.os.Errno { .. } => false }
+        return if exists { Option<str>.Some(ov) } else { Option<str>.None }
+    }
+    apple_xcrun_sdk_path(.Some(sdk))
+}
+
+priv fn apple_xcrun_sdk_path(sdk: Option<str>) -> Option<str> needs { std.os.Libc } {
+    let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command("/usr/bin/xcrun")
+            if sdk is .Some(name) {
+                std.sys.arg(mut cmd, "--sdk")
+                std.sys.arg(mut cmd, name)
+            }
+            std.sys.arg(mut cmd, "--show-sdk-path")
+            Option<std.sys.Output>.Some(std.sys.Process.run_status(cmd)?)
+        } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    }
+    match out {
+        Option.Some(o) if exit_code(o.status) == 0 => {
+            let path = o.stdout.trim()
+            if path == "" { Option<str>.None } else { Option<str>.Some(path) }
+        }
+        _ => Option<str>.None,
+    }
+}
+
+/// Inputs shared by host SDK discovery, the Darwin linker probe, and provider cache pinning.
+pub struct MacOsSdkEnv {
+    pub sdkroot: str
+    pub dev_dir: str
+    pub select_link: str
+    pub default_roots: Vec<str>
+    pub xcrun_mode: XcrunProbe
+}
+
+/// Host SDK lookup inputs using the standard `xcode-select` link and default developer roots.
+pub fn MacOsSdkEnv.host(sdkroot: str, dev_dir: str, xcrun_mode: XcrunProbe) -> MacOsSdkEnv {
+    MacOsSdkEnv {
+        sdkroot: sdkroot.clone(),
+        dev_dir: dev_dir.clone(),
+        select_link: XCODE_SELECT_LINK.clone(),
+        default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
+        xcrun_mode: xcrun_mode.clone(),
+    }
+}
+
+priv fn macos_sdk_is_dir(path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let .Some(st) = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+    } else { return false }
+    st.kind is .Dir
+}
+
+priv fn macos_sdk_dir_candidates(root: str) -> Vec<str> {
+    let d = trim_trailing_seps(root)
+    if d == "" { return [] }
+    [
+        path_join_sep(d, "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+        path_join_sep(d, "Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+        path_join_sep(d, "SDKs/MacOSX.sdk"),
+        path_join_sep(d, "Contents/Developer/SDKs/MacOSX.sdk"),
+    ]
+}
+
+priv fn macos_sdk_first_in_root(root: str) -> Option<str> needs { std.os.Libc } {
+    for path in macos_sdk_dir_candidates(root) {
+        if macos_sdk_is_dir(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// An explicit developer directory or xcode-select choice rules out all other installations.
+priv fn macos_sdk_dir_in_env(dev_dir: str, select_link: str, default_roots: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    let dev = dev_dir.trim()
+    if dev != "" { return macos_sdk_first_in_root(dev) }
+    if darwin_resolve_existing_opt(select_link) is .Some(sel) { return macos_sdk_first_in_root(sel) }
+    if darwin_lstat_present(select_link) { return .None }
+    for root in default_roots {
+        if macos_sdk_first_in_root(root) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Follow SDK symlinks without spawning xcrun on a cache hit. With no explicit selection,
+/// either default installation can supply the active SDK or gain one after a failed probe.
+/// Returns None for bare SDKROOT names without '/' because resolving them requires xcrun.
+priv fn macos_sdk_cache_stamp(sdkroot: str, dev_dir: str, select_link: str, default_roots: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    let ov = sdkroot.trim()
+    if ov != "" {
+        if !ov.contains("/") { return .None }
+        return .Some(darwin_resolve_existing_opt(ov) ?? "")
+    }
+    if dev_dir.trim() != "" || darwin_lstat_present(select_link) {
+        let .Some(p) = macos_sdk_dir_in_env(dev_dir, select_link, []) else { return .Some("") }
+        return .Some(darwin_resolve_existing_opt(p) ?? p)
+    }
+    let paths: Vec<str> = []
+    for root in default_roots {
+        let path = match macos_sdk_first_in_root(root) {
+            .Some(p) => darwin_resolve_existing_opt(p) ?? p,
+            .None => "",
+        }
+        paths.push(path)
+    }
+    .Some(std.text.join(paths, "\n"))
+}
+
+priv fn macos_probe_xcrun_sdk(sdk: Option<str>, mode: XcrunProbe) -> Option<str> needs { std.os.Libc } {
+    let p = match mode {
+        XcrunProbe.Disabled => return .None,
+        XcrunProbe.Fixed { path } => path.trim(),
+        XcrunProbe.Live => {
+            if !(std.os.target() is .MacOs) { return .None }
+            apple_xcrun_sdk_path(sdk) ?? return .None
+        }
+    }
+    if macos_sdk_is_dir(p) { .Some(p) } else { .None }
+}
+
+/// Resolve the macOS SDK directory for `env` (`SDKROOT`, then `xcrun`, then developer roots);
+/// returns `None` for `SDKROOT=/`, invalid bare names, or when no SDK directory exists.
+pub fn macos_host_sdk_path_with(env: MacOsSdkEnv) -> Option<str> needs { std.os.Libc } {
+    let ov = env.sdkroot.trim()
+    if ov != "" {
+        if ov == "/" { return .None }
+        if ov.contains("/") { return if macos_sdk_is_dir(ov) { .Some(ov) } else { .None } }
+        if !host_tool_name_valid(ov) { return .None }
+        return macos_probe_xcrun_sdk(.Some(ov), env.xcrun_mode)
+    }
+    if macos_probe_xcrun_sdk(.None, env.xcrun_mode) is .Some(p) { return .Some(p) }
+    macos_sdk_dir_in_env(env.dev_dir, env.select_link, env.default_roots)
+}
+
+/// The macOS host SDK selected by SDKROOT, xcrun or the installed developer tools.
+priv fn macos_host_sdk_path() -> Option<str> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let env = MacOsSdkEnv.host(env_text("SDKROOT"), env_text("DEVELOPER_DIR"), .Live)
+    macos_host_sdk_path_with(env)
+}
+
+/// Apple's shim supplies its own SDK. Other Clang drivers need a command-line sysroot
+/// to override any stale SDK in the configuration for the deployment target.
+pub fn macos_link_sdk_for(cc_prog: str) -> Option<str> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) || !link_cc_is_clang(cc_prog) { return .None }
+    let .Some(resolved) = link_resolve_cc_path_in(cc_prog, env_text("PATH"), [], PathStyle.Posix) else { return .None }
+    let shim_fid = host_path_file_id_follow(DARWIN_CLANG_SHIM)
+    if darwin_is_shim_path(resolved, DARWIN_CLANG_SHIM, DARWIN_CC_SHIM, shim_fid) { return .None }
+    macos_host_sdk_path()
+}
+
+/// The refusal an Apple app target with no installed SDK gets, naming the SDK and the one
+/// environment variable that can point at it.
+pub fn apple_sdk_missing_message(target: Target) -> str {
+    match link_apple_os(target) {
+        Option.Some(os) => match compiler.apple_sdk(os) {
+            Option.Some(sdk) => "no ${sdk.name()} SDK found; install Xcode or set ${sdk.env_override()}",
+            Option.None => "no Apple SDK found; install Xcode",
+        },
+        Option.None => "no Apple SDK found; install Xcode",
+    }
+}
+
+/// The `-isysroot<path>` an Apple app target passes, so every header and libSystem comes from
+/// that SDK and never the macOS one. Mac Catalyst uses the selected macOS SDK (its iOSSupport
+/// frameworks belong to the app build); None for macOS and every non-Apple target.
+pub fn apple_sdk_flag(target: Target) -> Option<str> needs { std.os.Libc } {
+    match apple_sdk_path(target) {
+        Option.Some(path) => Option<str>.Some("-isysroot$path"),
+        Option.None => Option<str>.None,
+    }
+}
+
+/// Whether an unrecognized raw target spelling has Apple vendor (`<arch>-apple-...`) or an Apple
+/// OS short-name prefix (`ios-...`, `watchos-...`, ...), without matching lookalikes such as
+/// `pineapple-unknown-linux-gnu`.
+priv fn raw_is_apple_shape(parts: Vec<str>) -> bool {
+    if parts.len() < 2 { return false }
+    if parts[1] == "apple" { return true }
+    let p0 = parts[0]
+    p0 == "macos" || p0 == "ios" || p0 == "maccatalyst"
+        || p0 == "tvos" || p0 == "visionos" || p0 == "watchos"
+}
+
+/// Format a macOS below-floor refusal once from `target`'s profile metadata.
+priv fn macos_floor_refusal(raw: str, target: compiler.LlvmTarget, requirement: str) -> str {
+    let short = compiler.target_profile(target).spelling()
+    let msg = "macOS targets $requirement; '$raw' is below the floor and is refused, not raised "
+    msg.push("(set MACOSX_DEPLOYMENT_TARGET with '--target $short' ")
+    msg.push("to override the macOS deployment version, 14.4 or newer)")
+    msg
+}
+
+/// Why an Apple-shaped `target` is not one Blood builds, before any object is emitted. `None`
+/// for every supported target and every non-Apple spelling, which their own paths refuse.
+pub fn apple_target_refusal(target: str) -> Option<str> {
+    let t = target.trim()
+    if t == "" || (try Target.parse(t)).ok() is .Some(_) { return .None }
+    match compiler.apple_triple_rejection(t) {
+        .BelowFloor { target: lt, floor } => {
+            let os = compiler.target_profile(lt).os
+            // watchOS device slices keep the message below, which also states the simulator floor.
+            if !(os is .WatchOs) {
+                let link = compiler.apple_link_triple(lt)
+                if os is .MacOs {
+                    let req = "use the ${floor.major}.${floor.minor} floor ('$link')"
+                    return .Some(macos_floor_refusal(t, lt, req))
+                }
+                let msg = "Apple target '$t' is below the ${floor.major}.${floor.minor} floor "
+                msg.push("(use '$link' or omit the version)")
+                return .Some(msg)
+            }
+        }
+        .BelowDarwinFloor { target: lt, min_major } => {
+            let link = compiler.apple_link_triple(lt)
+            let req = "require Darwin $min_major+ ('$link')"
+            return .Some(macos_floor_refusal(t, lt, req))
+        }
+        .OutOfRangeVersion { target: lt } => {
+            let link = compiler.apple_link_triple(lt)
+            let label = if compiler.target_profile(lt).os is .MacOs { "macOS" } else { "Apple" }
+            let msg = "$label target '$t' has an out-of-range OS version "
+            msg.push("(use '$link' or omit the version)")
+            return .Some(msg)
+        }
+        .Unrecognized => ()
+    }
+    let parts = t.split("-")
+    if !raw_is_apple_shape(parts) { return .None }
+    let arch = parts[0]
+    let last = parts[parts.len() - 1]
+    if arch == "arm64_32" || last == "arm64_32" {
+        return .Some(
+            "arm64_32 (ILP32 watchOS) is not supported: Apple app slices are arm64 LP64 only"
+        )
+    }
+    if arch == "arm64e" || last == "arm64e" {
+        return .Some("arm64e is not a supported Apple ABI: Apple app slices are arm64 only")
+    }
+    if arch == "i386" || arch.starts_with("armv7")
+        || last == "i386" || last.starts_with("armv7")
+    {
+        return .Some("'$t' is a 32-bit Apple architecture; Blood builds arm64 Apple slices only")
+    }
+    if (t.starts_with("arm64-apple-watchos") || t.starts_with("aarch64-apple-watchos"))
+        && !t.contains("simulator") && !t.contains("macabi")
+    {
+        let msg = "watchOS arm64 device slices use the 26.0 floor ('arm64-apple-watchos26.0'); "
+        msg.push("'$t' names an unsupported version and is refused, not raised; ")
+        msg.push("the simulator keeps 'arm64-apple-watchos10.4-simulator'")
+        return .Some(msg)
+    }
+    let msg = "unsupported Apple target '$t': Blood builds macOS (arm64, x86_64) "
+    msg.push("and arm64 iOS, Mac Catalyst, tvOS, visionOS and watchOS destinations only")
+    .Some(msg)
+}
+
+/// Pinned macOS framework search dirs: signed SDK frameworks first, then machine-wide
+/// `/Library/Frameworks`, excluding ambient user directories such as `~/Library/Frameworks`.
+pub const DARWIN_FRAMEWORK_DIRS: [str; 2] = ["/System/Library/Frameworks", "/Library/Frameworks"]
+
+priv fn link_framework_dir_ok(dir: str) -> bool {
+    for allowed in DARWIN_FRAMEWORK_DIRS { if dir == allowed { return true } }
+    false
+}
+
+/// First unpinned `-F` or `-Wl,-F` framework search path in `ld_flags`, if any.
+pub fn link_first_bad_framework_flag(ld_flags: Vec<str>) -> Option<str> {
+    let k: u64 = 0
+    while k < ld_flags.len() {
+        let f = ld_flags[k]
+        if f == "-F" {
+            let d: str = if k + 1 < ld_flags.len() { ld_flags[k + 1].clone() } else { "" }
+            if !link_framework_dir_ok(d) { return Option.Some(if d == "" { "-F" } else { d }) }
+            k = k + 2
+            continue
+        }
+        if f.starts_with("-F") {
+            let d = f[2u64..f.len].clone()
+            if !link_framework_dir_ok(d) { return Option.Some(d) }
+        } else if f.starts_with("-Wl,") {
+            let rest = f[4u64..f.len].clone()
+            let parts = rest.split(",")
+            let j: u64 = 0
+            while j < parts.len() {
+                let p = parts[j]
+                if p == "-F" {
+                    let d: str = if j + 1 < parts.len() { parts[j + 1].clone() } else { "" }
+                    if !link_framework_dir_ok(d) { return Option.Some(if d == "" { "-Wl,-F" } else { d }) }
+                    j = j + 2
+                    continue
+                }
+                if p.starts_with("-F") {
+                    let d = p[2u64..p.len()].clone()
+                    if !link_framework_dir_ok(d) { return Option.Some(d) }
+                }
+                j = j + 1
+            }
+        }
+        k = k + 1
+    }
+    Option.None
+}
+
+/// Apple's `ld` and `libtool` read one raw path per line with no unescaping, unlike the GNU response
+/// file clang parses. Refuse a path a line cannot carry, so an object name with a newline (or a
+/// carriage return, which Apple's reader also splits on) falls back to the `clang` driver
+/// instead of splitting one argument into two. A static archive has no such fallback.
+pub fn write_darwin_filelist(path: str, plan: LinkPlan, inputs: LinkInputs) -> bool needs { std.os.Libc } {
+    let lines: str = ""
+    for o in link_dedup_objects(plan, inputs) {
+        if o.contains("\n") || o.contains("\r") || o.contains("\0") { return false }
+        lines.push(o)
+        lines.push("\n")
+    }
+    try { write_rsp_exclusive(path, lines)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Resolve Apple's libtool, which writes a real BSD ar archive with a 64-bit table of contents.
+/// xcrun finds the selected Xcode's copy; /usr/bin/libtool is the installed shim and works when
+/// xcrun is unavailable.
+priv fn apple_libtool_program() -> str needs { std.os.Libc } { apple_xcrun_find("libtool", "/usr/bin/libtool") }
+
+/// The selected Xcode's `tool` through `xcrun --find`, or `None` outside macOS or on miss.
+pub fn apple_xcrun_find_opt(tool: str) -> Option<str> needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) || !host_tool_name_valid(tool) { return Option<str>.None }
+    let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command("/usr/bin/xcrun")
+            std.sys.arg(mut cmd, "--find")
+            std.sys.arg(mut cmd, tool)
+            Option<std.sys.Output>.Some(std.sys.Process.run_status(cmd)?)
+        } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    }
+    match out {
+        Option.Some(o) if exit_code(o.status) == 0 => {
+            let found = o.stdout.trim()
+            if found == "" { Option<str>.None } else { Option<str>.Some(found) }
+        }
+        _ => Option<str>.None,
+    }
+}
+
+/// The selected Xcode's `tool` through `xcrun --find`, or the installed `fallback` shim.
+pub fn apple_xcrun_find(tool: str, fallback: str) -> str needs { std.os.Libc } {
+    apple_xcrun_find_opt(tool) ?? fallback
+}
+
+/// Why a static archive refused: only arm64 Apple Mach-O and Linux ELF targets are supported,
+/// and an archive cannot carry a package's link-only inputs (those belong to the linking binary).
+priv fn link_static_archive_unsupported(plan: view LinkPlan, inputs: LinkInputs) -> Option<str> needs { std.os.Libc } {
+    let target = plan.target
+    let is_apple = target.obj_format() is compiler.ObjFormat.MachO
+    let is_linux = link_is_linux_elf(target)
+    if !is_apple && !is_linux {
+        return Option<str>.Some("static archives are supported for arm64 Apple and Linux ELF targets only; target '${target.triple()}' has no static archive writer")
+    }
+    if is_apple && !link_is_apple_arm64(target) {
+        return Option<str>.Some("static archives support Blood's arm64 Apple slices only (macos-arm64, ios-arm64, ios-sim-arm64, maccatalyst-arm64, tvos-arm64, tvos-sim-arm64, visionos-arm64, visionos-sim-arm64, watchos-arm64, watchos-sim-arm64); target '${target.triple()}' is not one of them")
+    }
+    let link_only = inputs.libs.len() + inputs.lib_dirs.len() + inputs.frameworks.len() + inputs.ld_flags.len()
+    if link_only > 0 {
+        return Option<str>.Some("static archive cannot embed a package's -l/-L/-framework/ld flags; the app linking '${plan.out_path}' must link them")
+    }
+    if is_apple && link_is_apple_app(target) && apple_sdk_path(target) is Option.None {
+        return Option<str>.Some { value: apple_sdk_missing_message(target) }
+    }
+    Option<str>.None
+}
+
+/// The exported-symbols list of a `--rt-prefix` archive's single prelinked object: its `@export`
+/// roots, the prefixed host hooks and every Objective-C class a package's native code defines
+/// (an app instantiates those by name); every other symbol, the runtime's and the shards' hidden
+/// ones included, becomes local to the object.
+pub fn staticlib_prelink_export_list(exports: Vec<str>, pfx: str) -> str {
+    let out = cdylib_apple_export_list_for(exports, pfx)
+    out.push("_OBJC_CLASS_$$_*\n_OBJC_METACLASS_$$_*\n")
+    out
+}
+
+/// Apple `ld -r`'s arguments for a `--rt-prefix` archive: one relocatable object from every input
+/// in `filelist`, the host hooks aliased to their prefixed names, and only `exp` left global
+/// (`ld -r` turns the hidden rest into locals). Two such archives link into one app without a
+/// duplicate symbol, which a plain archive of hidden-but-global runtime objects cannot.
+pub struct StaticlibPrelinkSpec {
+    pfx: str,
+    filelist: str,
+    exp: str,
+    out: str,
+}
+
+pub fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec) -> Vec<str> {
+    let argv: Vec<str> = ["-r", "-arch", "arm64", "-exported_symbols_list", safe_arg_path(spec.exp)]
+    let renamed = cdylib_host_hooks_for(spec.pfx)
+    for i in 0..renamed.len() {
+        argv.push("-alias")
+        argv.push("_${CDYLIB_HOST_HOOKS[i]}")
+        argv.push("_${renamed[i]}")
+    }
+    argv.push("-filelist")
+    argv.push(safe_arg_path(spec.filelist))
+    argv.push("-o")
+    argv.push(safe_arg_path(spec.out))
+    argv
+}
+
+/// Build a static `.a` archive with a symbol table (no image, no signature): arm64 Apple targets
+/// use the selected Apple `libtool` (and `ld -r` via [[staticlib_prelink_argv]] for `--rt-prefix`,
+/// staged as a fixed `prelink.o` basename inside an exclusive directory so no pid or nonce leaks
+/// into the archive header), while Linux ELF targets delegate to [[link_elf_static_archive]]. The
+/// binary linking the archive supplies system libraries, the SDK, and any code signature.
+pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    if link_static_archive_unsupported(plan, inputs) is Option.Some(why) {
+        fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr: why }
+    }
+    if plan.target.is_elf() {
+        return link_elf_static_archive(plan, inputs, cc_path, scratch, started_ns)?
+    }
+    let filelist = "${scratch.rsp}.filelist"
+    let prelink_exp = "${scratch.rsp}.prelink.exp"
+    let stage_dir = "${scratch.rsp}.d"
+    let created_filelist = false
+    let created_prelink_exp = false
+    let created_stage_dir = false
+    defer {
+        if created_stage_dir { std.os.remove_all(stage_dir) ?? () }
+        if created_prelink_exp { std.os.unlink_quiet(prelink_exp) }
+        if created_filelist { std.os.unlink_quiet(filelist) }
+    }
+    if !write_darwin_filelist(filelist, plan, inputs) {
+        fail LinkFault.Cc { at: "archive ${plan.out_path}", exit: 1u32, stderr: "an object path cannot be written to a libtool file list" }
+    }
+    created_filelist = true
+    let pfx = rt_prefix_effective(plan.rt_prefix)
+    if pfx != "" {
+        let exports: Vec<str> = plan.export_symbols.clone() ?? []
+        write_rsp_exclusive(prelink_exp, staticlib_prelink_export_list(exports, pfx))?
+        created_prelink_exp = true
+        // Stage `prelink.o` inside an exclusive staging directory so no pid or nonce leaks into
+        // the archive member header (mirroring `link_elf_static_archive`), and a pre-existing
+        // entry at `stage_dir` fails `EEXIST` untouched instead of being overwritten or removed.
+        let prelink_obj = link_apple_stage_out(scratch.rsp, "prelink.o")?
+        created_stage_dir = true
+        let ld = std.sys.command(apple_xcrun_find("ld", "/usr/bin/ld"))
+        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone() }
+        for a in staticlib_prelink_argv(spec) { std.sys.arg(mut ld, a) }
+        link_run_tool(ld, "prelink ${plan.out_path}", Option<Target>.None)?
+        write_rsp(filelist, "${prelink_obj}\n")?
+    }
+    let cmd = std.sys.command(apple_libtool_program())
+    std.sys.arg(mut cmd, "-static")
+    std.sys.arg(mut cmd, "-D")
+    std.sys.arg(mut cmd, "-no_warning_for_no_symbols")
+    std.sys.arg(mut cmd, "-filelist")
+    std.sys.arg(mut cmd, safe_arg_path(filelist))
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, safe_arg_path(scratch.tmp))
+    link_run_tool(cmd, "archive ${plan.out_path}", Option<Target>.None)?
+    link_publish(plan, LinkScratch { rsp: scratch.rsp.clone(), tmp: scratch.tmp.clone(), state: scratch.state.clone(), ver: scratch.ver.clone(), pe_stage: Option<WindowsPeStage>.None })?
+    LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(), link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
+}
+
+/// The ad-hoc signature's identifier: the final binary's name, never the `.tmp` staging name
+/// `codesign` is handed. A signature embeds its identifier, and the staging name carries this
+/// run's pid and nonce, so letting it default would give two builds of one source different
+/// Mach-O bytes.
+pub fn link_codesign_ident(out_path: str) -> str {
+    let base = path_basename(out_path)
+    if base == "" { "blood-bin" } else { base }
+}
+
+/// The `-o` a macOS link hands `ld`: `<scratch>.d/<final basename>`. Apple's `ld` hashes the
+/// output's basename into `LC_UUID`, so the pid+nonce scratch name would give one source two
+/// builds with different UUIDs; the scratch name stays in the directory above, which `ld` never
+/// reads. Joins with `[[join_root_rel]]` (the running host's path style), so a literal `\` in a
+/// POSIX staging path stays inside `<scratch>.d`.
+pub fn link_apple_stage_out(scratch_tmp: str, out_path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let stage_dir = "${scratch_tmp}.d"
+    std.os.mkdir(stage_dir, 448u32)?
+    join_root_rel(stage_dir, link_codesign_ident(out_path))
+}
+
+priv fn link_dsym_remove_quiet(path: str) needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) == 0 {
+        std.os.remove_all(path) ?? ()
+    }
+}
+
+/// Run `tool` (`dsymutil`) against `bin` into `dsym_out`. Returns `None` on exit 0 and
+/// `Some(warning)` on spawn/IO error or nonzero exit, removing any partial `dsym_out`.
+priv fn link_run_dsymutil_with(tool: str, bin: str, dsym_out: str) -> Option<str> needs { std.os.Libc } {
+    let cmd = std.sys.command(tool)
+    std.sys.arg(mut cmd, safe_arg_path(bin))
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, safe_arg_path(dsym_out))
+    let ran: Result<std.sys.Output, std.sys.IoError> = provide { std.sys.SystemProcess } {
+        try std.sys.Process.run_status(cmd)
+    }
+    match ran {
+        .Ok(out) => {
+            let code = exit_code(out.status)
+            if code == 0u32 { return Option<str>.None }
+            link_dsym_remove_quiet(dsym_out)
+            let detail = std.text.trim(out.stderr)
+            if detail == "" {
+                Option<str>.Some("warning: dsymutil exited $code (macOS line info may be incomplete)")
+            } else {
+                Option<str>.Some("warning: dsymutil exited $code: $detail (macOS line info may be incomplete)")
+            }
+        }
+        .Err(err) => {
+            link_dsym_remove_quiet(dsym_out)
+            Option<str>.Some("warning: dsymutil failed to start ($err) (macOS line info may be incomplete)")
+        }
+    }
+}
+
+/// Stage a macOS `.dSYM` bundle at `${link_out}.dSYM` in the same staging directory as `link_out`
+/// (preserving the final basename inside `Contents/Resources/DWARF/` and keeping `rename` on one
+/// filesystem). Missing or failing `dsymutil` is non-fatal and returns `(None, Some(warning))`.
+pub fn link_stage_dsym_apple(link_out: str) -> (Option<str>, Option<str>) needs { std.os.Libc } {
+    let Option.Some(tool) = find_host_tool("dsymutil", ToolKind.Plain) else {
+        let hint = host_tool_install_hint_for(1u8, "dsymutil")
+        return (Option<str>.None, Option<str>.Some("warning: dsymutil not found: $hint (macOS line info may be incomplete)"))
+    }
+    let dsym_tmp = "${link_out}.dSYM"
+    if link_run_dsymutil_with(tool, link_out, dsym_tmp) is Option.Some(warn) {
+        return (Option<str>.None, Option<str>.Some(warn))
+    }
+    // `dsymutil` exits 0 without writing a bundle when an image carries no debug map.
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_code(dsym_tmp, mut st)
+    if code != 0 || !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) {
+        if code == 0 { std.os.remove_all(dsym_tmp) ?? () }
+        return (Option<str>.None, Option<str>.Some("warning: dsymutil produced no .dSYM bundle (macOS line info may be incomplete)"))
+    }
+    (Option<str>.Some(dsym_tmp), Option<str>.None)
+}
+
+/// `codesign`'s arguments for a linker-signed ad-hoc signature over `path` under `ident`:
+/// `-o linker-signed` matches the in-process signer and `ld64` so Apple `strip` re-signs the
+/// image, and every other field is fixed so the signature's only input is the binary itself.
+/// `--` ends flag parsing so a staging path starting with `-` is read as the file it is.
+pub fn link_codesign_argv(ident: str, path: str) -> Vec<str> {
+    let out: Vec<str> = ["-s", "-", "-f", "-o", "linker-signed", "-i"]
+    out.push(ident.clone())
+    out.push("--")
+    out.push(path.clone())
+    out
+}
+
+/// Chunk size for streaming page hashes during in-process ad-hoc signing (64 pages = 256 KiB).
+priv const APPLE_SIGN_CHUNK_BYTES: u64 = 64u64 * binfmt.CS_PAGE_BYTES
+
+/// Outcome of streaming in-process ad-hoc signing against a staged Mach-O image. `Fallback`
+/// guarantees the file was left untouched so `/usr/bin/codesign` can handle it; `Failed` reports an
+/// I/O error after writes began so a partially updated staging file is never passed to `codesign`.
+priv enum InprocSign {
+    Signed
+    Fallback
+    Failed { detail: str }
+}
+
+/// Ad-hoc sign the staged image under its final basename. The signature identifier is the
+/// binary's final name, never the `.tmp` staging name whose pid and nonce would make two builds of
+/// one source differ. In-process signing streams the image in fixed 4 KiB-aligned chunks through
+/// `binfmt`'s Mach-O and CodeDirectory helpers and updates only the header load commands,
+/// signature blob, and trailing file length in place via `pwrite`/`ftruncate`, spawning no
+/// `/usr/bin/codesign` and avoiding a full-image heap copy or temp-file rewrite. An image it
+/// cannot sign (a universal binary, or a link with no `LC_CODE_SIGNATURE` or malformed bounds) is
+/// left untouched and falls back to `/usr/bin/codesign`; an I/O error after writes begin fails
+/// loudly so the caller sweeps the staging file. `BLOOD_CODESIGN=system` forces the system path
+/// for ABBA measurement.
+pub fn link_sign_apple(plan: LinkPlan, path: str) needs { std.os.Libc } fails { LinkFault } {
+    let force_system = env_text("BLOOD_CODESIGN") == "system"
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        link_sign_apple_with(plan, path, force_system)?
+    }
+}
+
+/// Dispatch in-process ad-hoc signing against injected `std.sys.Fs` and fall back to
+/// `link_sign_apple_system` only on `Fallback` (or when `force_system` is set).
+priv fn link_sign_apple_with(plan: LinkPlan, path: str, force_system: bool) needs { std.sys.Fs, std.sys.Process } fails { LinkFault } {
+    if !force_system {
+        match link_sign_apple_inproc_fs(plan, path) {
+            InprocSign.Signed => return
+            InprocSign.Fallback => ()
+            InprocSign.Failed { detail } => fail LinkFault.Cc { at: "codesign $path", exit: 1u32, stderr: detail }
+        }
+    }
+    link_sign_apple_system(plan, path)?
+}
+
+priv fn link_sign_read_exact(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let got: u64 = 0u64
+    while got < len {
+        let want: u64 = len - got
+        let n: u64 = try { std.sys.Fs.read_at(fd, at + got, want, mut into)? } catch { std.sys.IoError { .. } => return false }
+        if n == 0u64 || n > want { return false }
+        got += n
+    }
+    true
+}
+
+priv fn link_sign_write_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0u64
+    while done < data.len() {
+        let want: u64 = data.len() - done
+        let n: u64 = std.sys.Fs.write_at(fd, at + done, data[done..data.len()])?
+        if n > want { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+        if n == 0u64 { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "") }
+        done += n
+    }
+}
+
+/// Validate the Mach-O header and compute the complete CodeDirectory before issuing any write,
+/// matching `binfmt.sign_adhoc` byte-for-byte without holding or rewriting the whole binary.
+priv fn link_sign_apple_fd(fd: std.os.Fd, identifier: str) -> InprocSign needs { std.sys.Fs } {
+    let meta: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return InprocSign.Fallback }
+    if !(meta.kind is std.sys.FileKind.File) { return InprocSign.Fallback }
+    let file_size: u64 = meta.len
+    if file_size < binfmt.MACH_HEADER_LEN { return InprocSign.Fallback }
+    let hdr_cap: u64 = if file_size < binfmt.CS_PAGE_BYTES { file_size } else { binfmt.CS_PAGE_BYTES }
+    let hdr = std.bytes.Bytes.with_capacity(hdr_cap)
+    if !link_sign_read_exact(fd, 0u64, binfmt.MACH_HEADER_LEN, mut hdr) { return InprocSign.Fallback }
+    if !(binfmt.mach_magic(hdr.view_of()) is .Thin64) { return InprocSign.Fallback }
+    let sizeofcmds: u64 = (binfmt.u32_le(hdr.view_of(), binfmt.MH_SIZEOFCMDS_OFF) ?? return InprocSign.Fallback).to_u64()
+    if sizeofcmds > file_size - binfmt.MACH_HEADER_LEN { return InprocSign.Fallback }
+    let header_end: u64 = binfmt.MACH_HEADER_LEN + sizeofcmds
+    if !link_sign_read_exact(fd, binfmt.MACH_HEADER_LEN, sizeofcmds, mut hdr) { return InprocSign.Fallback }
+    let plan = try { binfmt.plan_adhoc(hdr.view_of(), file_size, identifier)? } catch {
+        binfmt.CodeSignError.NotMachO
+        | binfmt.CodeSignError.FatUnsupported
+        | binfmt.CodeSignError.NoCodeSignature
+        | binfmt.CodeSignError.NoLinkedit
+        | binfmt.CodeSignError.BadSignature
+        | binfmt.CodeSignError.TooShort => return InprocSign.Fallback
+    }
+    // `binfmt.load_commands` yields `bounds.end == header_end` here, and `parse_macho64_at`
+    // rejects trailing `sizeofcmds` slack; `plan.sig_off < header_end` stays defensive for writeback.
+    if plan.sig_off < header_end { return InprocSign.Fallback }
+    let aligned_end: u64 = binfmt.align_up(header_end, binfmt.CS_PAGE_BYTES)
+    let head_end: u64 = if aligned_end < plan.sig_off { aligned_end } else { plan.sig_off }
+    if !link_sign_read_exact(fd, header_end, head_end - header_end, mut hdr) { return InprocSign.Fallback }
+    plan.patch_header(mut hdr)
+    let cd = plan.start_code_directory()
+    binfmt.push_page_hashes(mut cd, hdr.view_of())
+    if head_end < plan.sig_off {
+        let rem_total: u64 = plan.sig_off - head_end
+        let cap: u64 = if rem_total < APPLE_SIGN_CHUNK_BYTES { rem_total } else { APPLE_SIGN_CHUNK_BYTES }
+        let chunk = std.bytes.Bytes.with_capacity(cap)
+        let off: u64 = head_end
+        while off < plan.sig_off {
+            let rem: u64 = plan.sig_off - off
+            let want: u64 = if rem > APPLE_SIGN_CHUNK_BYTES { APPLE_SIGN_CHUNK_BYTES } else { rem }
+            chunk.clear()
+            if !link_sign_read_exact(fd, off, want, mut chunk) { return InprocSign.Fallback }
+            binfmt.push_page_hashes(mut cd, chunk.view_of())
+            off += want
+        }
+    }
+    if cd.len() != plan.cd_len { return InprocSign.Fallback }
+    let sb = binfmt.encode_superblob_header(plan.blob_len)
+    try {
+        link_sign_write_all(fd, plan.sig_off, sb.view())?
+        link_sign_write_all(fd, plan.sig_off + binfmt.CS_SUPERBLOB_HEADER_LEN, cd.view())?
+        link_sign_write_all(fd, 0u64, hdr.view_of()[0u64..header_end])?
+        if file_size > plan.final_size { std.sys.Fs.truncate(fd, plan.final_size)? }
+    } catch {
+        e => return InprocSign.Failed { detail: "in-process ad-hoc sign write failed: $e" }
+    }
+    InprocSign.Signed
+}
+
+/// Sign staged `path` in place through `std.sys.Fs` using `link_codesign_ident`.
+priv fn link_sign_apple_inproc_fs(plan: LinkPlan, path: str) -> InprocSign needs { std.sys.Fs } {
+    let ident = link_codesign_ident(plan.out_path)
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)? } catch { std.sys.IoError { .. } => return InprocSign.Fallback }
+    let outcome = link_sign_apple_fd(fd, ident)
+    if outcome is InprocSign.Signed {
+        try { std.sys.Fs.close(move fd)? } catch {
+            e => return InprocSign.Failed { detail: "in-process ad-hoc sign close failed: $e" }
+        }
+        InprocSign.Signed
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        outcome
+    }
+}
+
+/// The system `codesign` fallback: `-s -` (ad-hoc), `-f` (replace ld64's staging signature),
+/// `-o linker-signed` (so Apple `strip` re-signs it), and `-i <final basename>` so a source's
+/// two builds share one identifier.
+priv fn link_sign_apple_system(plan: LinkPlan, path: str) needs { std.sys.Process } fails { LinkFault } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    for a in link_codesign_argv(link_codesign_ident(plan.out_path), path) { std.sys.arg(mut cmd, a) }
+    let _ = link_run_process(cmd, "codesign $path")?
+}

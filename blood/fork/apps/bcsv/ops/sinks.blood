@@ -1,0 +1,832 @@
+/// Streaming `csv.FieldSink` implementations for the row-rewriting verbs (`to-tsv`, `slice`,
+/// `select`, `filter`) and their shared empty-record emitter.
+namespace bcsv
+
+@inline
+priv fn emit_empty_quoted_row(mut out: Out, qch: u8) {
+    out.ensure(3u64)
+    let d: u64 = out.len
+    out.b.set(d, qch)
+    out.b.set(d + 1u64, qch)
+    out.b.set(d + 2u64, 10u8)
+    out.len = d + 3u64
+}
+
+/// Streaming `FieldSink` for `to-tsv`: rewrites every field directly into `out` as tab-separated
+/// with LF record endings at `csv.StreamReader` SIMD speed.
+priv struct TsvSink {
+    out: Out
+    in_opts: csv.Options
+    out_opts: csv.Options
+    chunk_has_tab: bool = false
+    row_out_save: u64 = 0u64
+    col: u64
+    first_empty: bool
+}
+
+pub fn tsv_sink(in_opts: csv.Options, comment: Option<u8>) -> TsvSink {
+    TsvSink {
+        out: record_out(comment),
+        in_opts,
+        out_opts: csv.Options.tsv(),
+        col: 0u64,
+        first_empty: false,
+    }
+}
+
+/// Convert a quote-, CR-, and tab-free LF-terminated prefix `data[0..end]` directly into
+/// `out` via 64-byte `2x u8x32` `select(delim -> '\t')`, counting rows in the same pass.
+/// Returns `.None` without advancing `out.len` if any quote, CR, or tab is encountered.
+@overflow(wrap)
+priv fn emit_tsv_plain_lf(data: [u8], end: u64, delim: u8, quote: u8, mut out: Out) -> Option<u64> {
+    if end == 0u64 { return .Some(0u64) }
+    let base: u64 = out.len
+    out.ensure(end)
+    let dst: [u8] = out.b.slice_mut(base, base + end)
+    let at: u64 = 0u64
+    let rows: u64 = 0u64
+    let vd = std.simd.u8x32.splat(delim)
+    let vq = std.simd.u8x32.splat(quote)
+    let vcr = std.simd.u8x32.splat(13u8)
+    let vtab = std.simd.u8x32.splat(9u8)
+    let vnl = std.simd.u8x32.splat(10u8)
+    while end - at >= 64u64 {
+        let w = data[at..at + 64u64]
+        let v0 = std.simd.u8x32.load(w, 0u64)
+        let v1 = std.simd.u8x32.load(w, 32u64)
+        let bad0 = (v0 == vq) | (v0 == vcr) | (v0 == vtab)
+        let bad1 = (v1 == vq) | (v1 == vcr) | (v1 == vtab)
+        if (bad0 | bad1).bitmask() != 0u32 { return .None }
+        let nl = (v0 == vnl).bitmask().to_u64() | ((v1 == vnl).bitmask().to_u64() << 32u64)
+        rows += nl.popcount()
+        let o0 = std.simd.u8x32.select(v0 == vd, vtab, v0)
+        let o1 = std.simd.u8x32.select(v1 == vd, vtab, v1)
+        std.simd.u8x32.store(o0, mut dst, at)
+        std.simd.u8x32.store(o1, mut dst, at + 32u64)
+        at += 64u64
+    }
+    while at < end {
+        let b = data[at]
+        if b == quote || b == 13u8 || b == 9u8 { return .None }
+        if b == 10u8 { rows += 1u64 }
+        dst[at] = if b == delim { 9u8 } else { b }
+        at += 1u64
+    }
+    out.len = base + end
+    .Some(rows)
+}
+
+impl csv.PlainSink for TsvSink {
+    fn accepts(s: TsvSink) -> bool { s.in_opts.quote == s.out_opts.quote }
+    @inline
+    fn next_column(s: TsvSink) -> Option<u64> { .Some(s.col) }
+    @inline
+    fn on_plain_field(mut s: TsvSink, field: [u8]) {
+        if s.col == 0u64 {
+            if field.len == 0u64 {
+                s.first_empty = true
+                s.col = 1u64
+                return
+            }
+            let qn = (s.chunk_has_tab && has_any(field, 9u8, 9u8, 9u8)) || needs_comment_guard(s.out.comment, 0u64, field)
+            if qn { wrap_quoted_raw(mut s.out, field, 0u64, field.len, 34u8) }
+            else { s.out.append(field, 0u64, field.len) }
+            s.col = 1u64
+            return
+        }
+        if s.chunk_has_tab && has_any(field, 9u8, 9u8, 9u8) {
+            s.out.push_byte(9u8)
+            wrap_quoted_raw(mut s.out, field, 0u64, field.len, 34u8)
+        } else {
+            let flen = field.len
+            let base = s.out.len
+            s.out.ensure(flen + 1u64)
+            let dst: [u8] = s.out.b.slice_mut(base, base + flen + 1u64)
+            dst[0u64] = 9u8
+            if flen > 0u64 { let _ = copy_into(mut dst, 1u64, field, 0u64, flen) }
+            s.out.len = base + flen + 1u64
+        }
+        s.col += 1u64
+    }
+    @inline
+    fn on_plain_row(mut s: TsvSink, _raw: [u8], row: csv.Row) {
+        csv.FieldSink.on_row(mut s, row)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn tsv_quoted_field_slow(mut s: TsvSink, field: [u8], span: csv.FieldSpan, need_quotes: bool) {
+    let is_first = s.col == 0u64
+    let qn: bool = match span.quoting {
+        csv.Quoting.Escaped => true,
+        csv.Quoting.Plain => (s.chunk_has_tab && has_any(field, 9u8, 9u8, 9u8)) || needs_comment_guard(s.out.comment, s.col, field),
+        csv.Quoting.Quoted => (need_quotes && has_any(field, 10u8, 10u8, 10u8)) || (s.chunk_has_tab && has_any(field, 9u8, 9u8, 9u8)) || needs_comment_guard(s.out.comment, s.col, field),
+    }
+    let flen = field.len
+    let extra: u64 = flen + (if is_first { 0u64 } else { 1u64 }) + (if qn { 2u64 } else { 0u64 })
+    let base = s.out.len
+    s.out.ensure(extra)
+    let dst: [u8] = s.out.b.slice_mut(base, base + extra)
+    let wp: u64 = 0u64
+    if !is_first { dst[0u64] = 9u8; wp = 1u64 }
+    if qn { dst[wp] = 34u8; wp += 1u64 }
+    if flen > 0u64 { wp = copy_into(mut dst, wp, field, 0u64, flen) }
+    if qn { dst[wp] = 34u8; wp += 1u64 }; s.out.len = base + wp
+}
+
+impl csv.QuotedSink for TsvSink {
+    fn accepts_quoted(s: TsvSink) -> bool { s.in_opts.quote == s.out_opts.quote }
+    @inline(always)
+    fn next_quoted_col(s: TsvSink) -> Option<u64> { .Some(s.col) }
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_field(mut s: TsvSink, field: [u8], span: csv.FieldSpan, need_quotes: bool) {
+        let c = s.col
+        let flen = field.len
+        if c == 0u64 {
+            s.row_out_save = s.out.len
+            if flen == 0u64 {
+                s.first_empty = true
+                s.col = 1u64
+                return
+            }
+        }
+        let simple = !(span.quoting is csv.Quoting.Escaped) && !(need_quotes && span.quoting is csv.Quoting.Quoted && has_any(field, 10u8, 10u8, 10u8))
+            && !s.chunk_has_tab && !(c == 0u64 && s.out.comment is .Some(_))
+        if simple {
+            let base = s.out.len
+            if c > 0u64 {
+                s.out.ensure(flen + 1u64)
+                let dst: [u8] = s.out.b.slice_mut(base, base + flen + 1u64)
+                dst[0u64] = 9u8
+                if flen > 0u64 { let _ = copy_into(mut dst, 1u64, field, 0u64, flen) }
+                s.out.len = base + flen + 1u64
+            } else {
+                s.out.ensure(flen)
+                let dst: [u8] = s.out.b.slice_mut(base, base + flen)
+                let _ = copy_into(mut dst, 0u64, field, 0u64, flen)
+                s.out.len = base + flen
+            }
+        } else {
+            tsv_quoted_field_slow(mut s, field, span, need_quotes)
+        }
+        s.col = c + 1u64
+    }
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_row(mut s: TsvSink, _raw: [u8], _has_quote: bool, row: csv.Row) {
+        if !(row.fields == 1u64 && s.first_empty) {
+            s.out.push_byte(10u8)
+            s.col = 0u64
+            s.first_empty = false
+        } else {
+            csv.FieldSink.on_row(mut s, row)
+        }
+    }
+    fn rollback_row(mut s: TsvSink) {
+        if s.col > 0u64 { s.out.len = s.row_out_save }
+        s.col = 0u64
+        s.first_empty = false
+    }
+}
+
+impl csv.FieldSink for TsvSink {
+    @inline
+    fn unescape(s: TsvSink) -> bool { s.in_opts.quote != s.out_opts.quote }
+    fn on_field(mut s: TsvSink, field: [u8], _opts: csv.Options, span: csv.FieldSpan) {
+        if s.col == 0u64 {
+            if field.len == 0u64 {
+                s.first_empty = true
+                s.col = 1u64
+                return
+            }
+            write_field_for(mut s.out, s.col, field, span.quoting, s.in_opts, s.out_opts)
+            s.col = 1u64
+            return
+        }
+        if span.quoting is csv.Quoting.Plain && s.in_opts.delimiter != 9u8 && s.in_opts.quote == s.out_opts.quote {
+            if !plain_needs_quotes(field, s.in_opts, s.out_opts) {
+                s.out.push_byte(9u8)
+                s.out.append(field, 0u64, field.len)
+                s.col += 1u64
+                return
+            }
+        }
+        s.out.push_byte(9u8)
+        write_field_for(mut s.out, s.col, field, span.quoting, s.in_opts, s.out_opts)
+        s.col += 1u64
+    }
+    fn on_row(mut s: TsvSink, row: csv.Row) {
+        if row.fields == 1u64 && s.first_empty {
+            emit_empty_quoted_row(mut s.out, s.out_opts.quote)
+        } else {
+            s.out.push_byte(10u8)
+        }
+        s.col = 0u64
+        s.first_empty = false
+    }
+}
+
+/// Streaming `FieldSink` for `slice --start N --len M`: skips rows outside the window with a
+/// single branch while `StreamReader` validates full CSV syntax across the entire input.
+priv struct SliceSink {
+    out: Out
+    opts: csv.Options
+    rows: u64
+    start: u64
+    len: Option<u64>
+    in_win: bool
+    col: u64
+    first_empty: bool
+}
+
+pub fn slice_sink(opts: csv.Options, start: u64, len: Option<u64>, move out: Out) -> SliceSink {
+    SliceSink {
+        out: move out,
+        opts,
+        rows: 0u64,
+        start,
+        len,
+        in_win: in_window(0u64, start, len),
+        col: 0u64,
+        first_empty: false,
+    }
+}
+
+impl csv.FieldSink for SliceSink {
+    @inline
+    fn unescape(_s: SliceSink) -> bool { false }
+    fn on_field(mut s: SliceSink, field: [u8], _opts: csv.Options, span: csv.FieldSpan) {
+        if !s.in_win { return }
+        if s.col == 0u64 {
+            if field.len == 0u64 {
+                s.first_empty = true
+                s.col = 1u64
+                return
+            }
+        } else {
+            s.out.push_byte(s.opts.delimiter)
+        }
+        write_field_for(mut s.out, s.col, field, span.quoting, s.opts, s.opts)
+        s.col += 1u64
+    }
+    fn on_row(mut s: SliceSink, row: csv.Row) {
+        if s.in_win {
+            if row.fields == 1u64 && s.first_empty {
+                emit_empty_quoted_row(mut s.out, s.opts.quote)
+            } else {
+                s.out.push_byte(10u8)
+            }
+            s.col = 0u64
+            s.first_empty = false
+        }
+        s.rows += 1u64
+        s.in_win = in_window(s.rows, s.start, s.len)
+    }
+}
+
+impl csv.PlainSink for SliceSink {
+    fn accepts(_s: SliceSink) -> bool { true }
+    @inline(always) fn next_column(_s: SliceSink) -> Option<u64> { .None }
+    fn on_plain_field(mut _s: SliceSink, _field: [u8]) {}
+    @inline(always) fn on_plain_row(mut s: SliceSink, raw: [u8], _row: csv.Row) {
+        if s.in_win { s.out.append(raw, 0u64, raw.len) }
+        s.rows += 1u64; s.in_win = in_window(s.rows, s.start, s.len)
+    }
+}
+
+impl csv.QuotedSink for SliceSink {
+    fn accepts_quoted(_s: SliceSink) -> bool { true }
+    @inline(always) fn next_quoted_col(_s: SliceSink) -> Option<u64> { .None }
+    fn on_quoted_field(mut _s: SliceSink, _field: [u8], _span: csv.FieldSpan, _need_quotes: bool) {}
+    @inline(always) fn on_quoted_row(mut s: SliceSink, raw: [u8], has_quote: bool, _row: csv.Row) {
+        if s.in_win {
+            if !has_quote && !needs_comment_guard(s.out.comment, 0u64, raw) { s.out.append(raw, 0u64, raw.len) }
+            else { emit_normalized_lf_row(mut s.out, raw, s.opts) }
+        }
+        s.rows += 1u64; s.in_win = in_window(s.rows, s.start, s.len)
+    }
+    fn rollback_row(mut s: SliceSink) { s.col = 0u64; s.first_empty = false }
+}
+
+/// Streaming `FieldSink` for `select COLS`: emits strictly-increasing selections zero-copy directly
+/// into `out`. Reordered/repeated plans retain one span per unique column. Only
+/// the general parser (split rows, CR, comments) needs to own the selected bytes.
+priv struct SelectSink {
+    out: Out
+    opts: csv.Options
+    cols: std.Vec<u64>
+    uniq: std.Vec<u64>
+    remap: std.Vec<u64>
+    ordered_unique: bool
+    col: u64
+    emitted: u64
+    first_empty: bool
+    row_out_start: u64
+    next_ui: u64
+    row_buf: std.bytes.Bytes
+    slots: Vec<csv.FieldSpan>
+}
+
+pub fn select_sink(opts: csv.Options, comment: Option<u8>, move cols: Vec<u64>) -> SelectSink {
+    let s = SelectSink {
+        out: record_out(comment),
+        opts,
+        cols: std.Vec.new<u64>(),
+        uniq: std.Vec.new<u64>(),
+        remap: std.Vec.new<u64>(),
+        ordered_unique: true,
+        col: 0u64,
+        emitted: 0u64,
+        first_empty: false,
+        row_out_start: 0u64,
+        next_ui: 0u64,
+        row_buf: std.bytes.Bytes.new(),
+        slots: [],
+    }
+    let ordered = for i in 1..cols.len() {
+        if cols[i] <= cols[i - 1] { break false }
+    } else { true }
+    s.cols = cols
+    s.ordered_unique = ordered
+    if !ordered {
+        let (uniq, remap) = build_select_plan(s.cols)
+        s.uniq = move uniq
+        s.remap = move remap
+        let nuniq: u64 = s.uniq.len()
+        s.slots = Vec.with_capacity<csv.FieldSpan>(nuniq)
+        for _i in 0..nuniq {
+            s.slots.push(csv.FieldSpan { start: 0, end: 0, quoting: .Plain })
+        }
+    }
+    s
+}
+
+@derive(Copy)
+priv enum SelectionSource { Buffered, RawRow }
+
+/// Slots are filled in increasing input order, so a ragged record is missing
+/// exactly the slots after `captured`. Never consult those stale offsets.
+@inline
+priv fn emit_remapped(mut out: Out, data: [u8], opts: csv.Options, remap: Vec<u64>, slots: Vec<csv.FieldSpan>, captured: u64, source: SelectionSource) {
+    for i in 0..remap.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        let slot = remap[i]
+        if slot >= captured { continue }
+        let sp = slots[slot]
+        match source {
+            .Buffered => write_span_for(mut out, i, data, sp, opts, opts),
+            .RawRow => write_verbatim_field(mut out, i, data, sp.start, sp.end, !(sp.quoting is .Plain), opts.quote),
+        }
+    }
+    out.push_byte('\n')
+}
+
+impl csv.FieldSink for SelectSink {
+    @inline
+    fn unescape(_s: SelectSink) -> bool { false }
+    fn on_field(mut s: SelectSink, field: [u8], _opts: csv.Options, span: csv.FieldSpan) {
+        if s.ordered_unique {
+            let ncols: u64 = s.cols.len()
+            if s.emitted < ncols && s.col == s.cols[s.emitted] {
+                if ncols == 1u64 {
+                    if field.len == 0u64 {
+                        s.first_empty = true
+                    } else {
+                        write_field_for(mut s.out, s.emitted, field, span.quoting, s.opts, s.opts)
+                    }
+                    s.emitted = 1u64
+                } else {
+                    if s.emitted > 0u64 {
+                        s.out.push_byte(s.opts.delimiter)
+                    }
+                    write_field_for(mut s.out, s.emitted, field, span.quoting, s.opts, s.opts)
+                    s.emitted += 1u64
+                }
+            }
+        } else {
+            let nuniq: u64 = s.uniq.len()
+            if s.next_ui < nuniq && s.col == s.uniq[s.next_ui] {
+                let st_off: u64 = s.row_buf.len()
+                s.row_buf.push_bytes(field)
+                s.slots[s.next_ui] = csv.FieldSpan { start: st_off, end: s.row_buf.len(), quoting: span.quoting }
+                s.next_ui += 1u64
+            }
+        }
+        s.col += 1u64
+    }
+    fn on_row(mut s: SelectSink, _row: csv.Row) {
+        if s.ordered_unique {
+            let ncols: u64 = s.cols.len()
+            if ncols == 1u64 {
+                if s.emitted == 0u64 || s.first_empty {
+                    emit_empty_quoted_row(mut s.out, s.opts.quote)
+                } else {
+                    s.out.push_byte(10u8)
+                }
+            } else {
+                let e: u64 = if s.emitted == 0u64 { 1u64 } else { s.emitted }
+                while e < ncols {
+                    s.out.push_byte(s.opts.delimiter)
+                    e += 1u64
+                }
+                s.out.push_byte(10u8)
+            }
+            s.col = 0u64
+            s.emitted = 0u64
+            s.first_empty = false
+            return
+        }
+        emit_remapped(mut s.out, s.row_buf.view_of(), s.opts, s.remap, s.slots, s.next_ui, .Buffered)
+        s.row_buf.clear()
+        s.col = 0u64
+        s.next_ui = 0u64
+    }
+}
+
+/// Streaming `FieldSink` for `filter COL OP VAL`: buffers only prefix columns `0..flt_col`,
+/// evaluates the predicate immediately at `flt_col`, skips all trailing columns on mismatch, and
+/// emits directly to `out` on match.
+priv struct FilterSink {
+    out: Out
+    opts: csv.Options
+    flt_col: u64
+    flt_op: FilterOp
+    flt_val: str
+    flt_hint: QuoteHint
+    flt_num: Option<NumVal>
+    empty_matches: bool
+    scratch: std.bytes.Bytes
+    col: u64
+    decided: bool
+    matched: bool
+    first_empty: bool
+    row_buf: Out
+}
+
+pub fn filter_sink(opts: csv.Options, comment: Option<u8>, col: u64, op: FilterOp, val: str) -> FilterSink {
+    let hint = quote_hint_of(val, opts.quote)
+    let num = num_of_str(val)
+    let scratch = std.bytes.Bytes.new()
+    let empty_matches = field_matches_op("", 0, 0, false, opts, op, val, hint, num, mut scratch)
+    let row_buf = Out.empty()
+    row_buf.comment = comment
+    FilterSink {
+        out: record_out(comment),
+        opts,
+        flt_col: col,
+        flt_op: op,
+        flt_val: val.clone(),
+        flt_hint: hint,
+        flt_num: num,
+        empty_matches,
+        scratch: move scratch,
+        col: 0,
+        decided: false,
+        matched: false,
+        first_empty: false,
+        row_buf: move row_buf,
+    }
+}
+
+impl csv.FieldSink for FilterSink {
+    @inline
+    fn unescape(_s: FilterSink) -> bool { false }
+    fn on_field(mut s: FilterSink, field: [u8], _opts: csv.Options, span: csv.FieldSpan) {
+        if s.decided {
+            if !s.matched { return }
+            s.out.push_byte(s.opts.delimiter)
+            write_field_for(mut s.out, s.col, field, span.quoting, s.opts, s.opts)
+            s.col += 1u64
+            return
+        }
+        if s.col < s.flt_col {
+            if s.col == 0u64 {
+                if field.len == 0u64 {
+                    s.first_empty = true
+                } else {
+                    write_field_for(mut s.row_buf, s.col, field, span.quoting, s.opts, s.opts)
+                }
+            } else {
+                s.row_buf.push_byte(s.opts.delimiter)
+                write_field_for(mut s.row_buf, s.col, field, span.quoting, s.opts, s.opts)
+            }
+            s.col += 1u64
+            return
+        }
+        s.decided = true
+        s.matched = field_matches_op(
+            field,
+            0u64,
+            field.len,
+            span.quoting is csv.Quoting.Escaped,
+            s.opts,
+            s.flt_op,
+            s.flt_val,
+            s.flt_hint,
+            s.flt_num,
+            mut s.scratch,
+        )
+        if !s.matched {
+            s.row_buf.len = 0u64
+            s.col += 1u64
+            return
+        }
+        if s.col == 0u64 {
+            if field.len == 0u64 {
+                s.first_empty = true
+            } else {
+                write_field_for(mut s.out, s.col, field, span.quoting, s.opts, s.opts)
+            }
+        } else {
+            s.out.append(s.row_buf.view(), 0u64, s.row_buf.len)
+            s.row_buf.len = 0u64
+            s.out.push_byte(s.opts.delimiter)
+            write_field_for(mut s.out, s.col, field, span.quoting, s.opts, s.opts)
+        }
+        s.col += 1u64
+    }
+    fn on_row(mut s: FilterSink, row: csv.Row) {
+        if !s.decided {
+            if s.empty_matches {
+                if row.fields == 0u64 {
+                    s.out.push_byte(10u8)
+                } else if row.fields == 1u64 && s.first_empty {
+                    emit_empty_quoted_row(mut s.out, s.opts.quote)
+                } else {
+                    s.out.append(s.row_buf.view(), 0u64, s.row_buf.len)
+                    s.out.push_byte(10u8)
+                }
+            }
+        } else if s.matched {
+            if row.fields == 1u64 && s.first_empty {
+                emit_empty_quoted_row(mut s.out, s.opts.quote)
+            } else {
+                s.out.push_byte(10u8)
+            }
+        }
+        s.col = 0u64
+        s.decided = false
+        s.matched = false
+        s.first_empty = false
+        s.row_buf.len = 0u64
+    }
+}
+
+/// A complete ordered projection only needs its LF. Delegate ragged rows
+/// and the single empty cell to the same padding rules as the full parser.
+@inline
+priv fn finish_projection(mut s: SelectSink, row: csv.Row) {
+    if s.emitted == s.cols.len() && !s.first_empty {
+        s.out.push_byte('\n')
+        s.emitted = 0
+    } else {
+        csv.FieldSink.on_row(mut s, row)
+    }
+}
+
+impl csv.PlainSink for SelectSink {
+    fn accepts(s: SelectSink) -> bool { s.ordered_unique }
+
+    @inline
+    fn next_column(s: SelectSink) -> Option<u64> {
+        if s.emitted < s.cols.len() { .Some(s.cols[s.emitted]) } else { .None }
+    }
+
+    @inline
+    fn on_plain_field(mut s: SelectSink, field: [u8]) {
+        if s.emitted > 0 { s.out.push_byte(s.opts.delimiter) }
+        if s.cols.len() == 1 && field.len == 0 { s.first_empty = true }
+        s.out.append(field, 0, field.len)
+        s.emitted += 1
+    }
+
+    @inline
+    fn on_plain_row(mut s: SelectSink, _raw: [u8], row: csv.Row) {
+        finish_projection(mut s, row)
+    }
+}
+
+@overflow(wrap)
+priv fn filter_plain_other(op: FilterOp, field: [u8], val: str, want_num: Option<NumVal>, opts: csv.Options, hint: QuoteHint, mut scratch: std.bytes.Bytes) -> bool {
+    if op is FilterOp.Contains {
+        let m = val.len
+        if m == 0u64 { return true }
+        if field.len < m { return false }
+        let b0 = val.byte(0u64)
+        if m == 1u64 { return has_any(field, b0, b0, b0) }
+        if !has_any(field, b0, b0, b0) { return false }
+        return std.bytes.find(field, 0u64, field.len, val) < field.len
+    }
+    if want_num is .Some(want) {
+        let .Some(x) = parse_num_range(field, 0u64, field.len) else { return false }
+        let ord = cmp_num(x, want)
+        return match op {
+            .Gt => ord > 0i64,
+            .Ge => ord >= 0i64,
+            .Lt => ord < 0i64,
+            _ => ord <= 0i64,
+        }
+    }
+    field_matches_op(field, 0u64, field.len, false, opts, op, val, hint, want_num, mut scratch)
+}
+
+impl csv.PlainSink for FilterSink {
+    fn accepts(_s: FilterSink) -> bool { true }
+
+    @inline
+    fn next_column(s: FilterSink) -> Option<u64> { .Some(s.flt_col) }
+
+    @inline
+    fn on_plain_field(mut s: FilterSink, field: [u8]) {
+        s.matched = match s.flt_op {
+            .Eq => field.len == s.flt_val.len && std.bytes.eq(field, s.flt_val),
+            .Ne => field.len != s.flt_val.len || !std.bytes.eq(field, s.flt_val),
+            _ => filter_plain_other(s.flt_op, field, s.flt_val, s.flt_num, s.opts, s.flt_hint, mut s.scratch),
+        }
+    }
+    @inline
+    fn on_plain_row(mut s: FilterSink, raw: [u8], row: csv.Row) {
+        let keep = if row.fields > s.flt_col { s.matched } else { s.empty_matches }
+        if keep { s.out.append(raw, 0, raw.len) }
+    }
+}
+
+impl csv.QuotedSink for SelectSink {
+    // Comment-aware reads use the record parser: only the first occurrence
+    // of a repeated value can need protection against the comment marker.
+    fn accepts_quoted(s: SelectSink) -> bool { s.out.comment is .None }
+
+    @inline
+    fn next_quoted_col(s: SelectSink) -> Option<u64> {
+        if !s.ordered_unique {
+            return if s.next_ui < s.uniq.len() { .Some(s.uniq[s.next_ui]) } else { .None }
+        }
+        if s.emitted < s.cols.len() { .Some(s.cols[s.emitted]) } else { .None }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_field(mut s: SelectSink, field: [u8], span: csv.FieldSpan, need_quotes: bool) {
+        if !s.ordered_unique {
+            s.slots[s.next_ui] = if need_quotes { span } else {
+                csv.FieldSpan { start: span.start, end: span.end, quoting: .Plain }
+            }
+            s.next_ui += 1u64
+            return
+        }
+        let em = s.emitted
+        let flen = field.len
+        if em == 0u64 {
+            s.row_out_start = s.out.len
+            if flen == 0u64 && s.cols.len() == 1u64 {
+                s.first_empty = true
+                s.emitted = 1u64
+                return
+            }
+        }
+        let extra = flen + (if em > 0u64 { 1u64 } else { 0u64 }) + (if need_quotes { 2u64 } else { 0u64 })
+        let base = s.out.len
+        s.out.ensure(extra)
+        let dst: [u8] = s.out.b.slice_mut(base, base + extra)
+        let wp: u64 = 0u64
+        if em > 0u64 { dst[0u64] = s.opts.delimiter; wp = 1u64 }
+        if need_quotes { dst[wp] = s.opts.quote; wp += 1u64 }
+        if flen > 0u64 { wp = copy_into(mut dst, wp, field, 0u64, flen) }
+        if need_quotes { dst[wp] = s.opts.quote; wp += 1u64 }
+        s.out.len = base + wp
+        s.emitted = em + 1u64
+    }
+
+    @inline
+    fn on_quoted_row(mut s: SelectSink, raw: [u8], _has_quote: bool, row: csv.Row) {
+        if s.ordered_unique {
+            finish_projection(mut s, row)
+        } else {
+            emit_remapped(mut s.out, raw, s.opts, s.remap, s.slots, s.next_ui, .RawRow)
+            s.next_ui = 0
+        }
+    }
+
+    fn rollback_row(mut s: SelectSink) {
+        s.next_ui = 0
+        if s.emitted > 0 { s.out.len = s.row_out_start }
+        s.col = 0u64
+        s.emitted = 0u64
+        s.first_empty = false
+    }
+}
+
+/// Single-pass normalized emitter for a complete LF-terminated row already validated by
+/// `visit_quoted`, writing directly into a single `mut [u8]` slice without per-field `Out.ensure`
+/// or `buf<u8>` CoW checks: strips unnecessary outer quotes while preserving escaped/delim/newline/
+/// comment-protected/single-empty quotes.
+@overflow(wrap)
+priv fn emit_normalized_lf_row(mut out: Out, raw: [u8], opts: csv.Options) {
+    let n = raw.len
+    if n == 0u64 { return }
+    let d = opts.delimiter
+    let q = opts.quote
+    let base: u64 = out.len
+    out.ensure(n + 2u64)
+    let dst: [u8] = out.b.slice_mut(base, base + n + 2u64)
+    let wp: u64 = 0u64
+    let pos: u64 = 0u64
+    if out.comment is .Some(m) && raw[0u64] == m {
+        let stop = std.bytes.find_byte2(raw, 0u64, n, d, 10u8)
+        dst[0u64] = q
+        wp = copy_into(mut dst, 1u64, raw, 0u64, stop)
+        dst[wp] = q
+        wp += 1u64
+        pos = stop
+    }
+    while pos < n {
+        let qpos = std.bytes.find_byte(raw, pos, n, q)
+        let run = qpos - pos
+        if run > 0u64 { wp = copy_into(mut dst, wp, raw, pos, run) }
+        if qpos == n { break }
+        let inner_start = qpos + 1u64
+        let scan = inner_start
+        let has_esc = false
+        while scan < n {
+            let hit = std.bytes.find_byte(raw, scan, n, q)
+            if hit + 1u64 < n && raw[hit + 1u64] == q {
+                has_esc = true
+                scan = hit + 2u64
+            } else {
+                scan = hit
+                break
+            }
+        }
+        let inner_end = scan
+        let after = if scan < n { scan + 1u64 } else { n }
+        let flen = inner_end - inner_start
+        let keep_q = has_esc
+            || has_any(raw[inner_start..inner_end], d, 10u8, 10u8)
+            || (qpos == 0u64 && ((flen == 0u64 && after < n && raw[after] == 10u8)
+                || (out.comment is .Some(m) && flen > 0u64 && raw[inner_start] == m)))
+        if keep_q {
+            wp = copy_into(mut dst, wp, raw, qpos, after - qpos)
+        } else if flen > 0u64 {
+            wp = copy_into(mut dst, wp, raw, inner_start, flen)
+        }
+        pos = after
+    }
+    out.len = base + wp
+}
+
+impl csv.QuotedSink for FilterSink {
+    fn accepts_quoted(_s: FilterSink) -> bool { true }
+
+    @inline
+    fn next_quoted_col(s: FilterSink) -> Option<u64> {
+        if !s.decided { .Some(s.flt_col) } else { .None }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_field(mut s: FilterSink, field: [u8], span: csv.FieldSpan, _need_quotes: bool) {
+        s.decided = true
+        let escaped = span.quoting is csv.Quoting.Escaped
+        if !escaped {
+            s.matched = match s.flt_op {
+                .Eq => field.len == s.flt_val.len && std.bytes.eq(field, s.flt_val),
+                .Ne => field.len != s.flt_val.len || !std.bytes.eq(field, s.flt_val),
+                .Contains => s.flt_val.len == 0u64 || std.bytes.find(field, 0u64, field.len, s.flt_val) < field.len,
+                _ => field_matches_op(
+                    field, 0u64, field.len, false,
+                    s.opts, s.flt_op, s.flt_val, s.flt_hint, s.flt_num, mut s.scratch,
+                ),
+            }
+            return
+        }
+        s.matched = field_matches_op(
+            field, 0u64, field.len, true,
+            s.opts, s.flt_op, s.flt_val, s.flt_hint, s.flt_num, mut s.scratch,
+        )
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn on_quoted_row(mut s: FilterSink, raw: [u8], has_quote: bool, _row: csv.Row) {
+        let keep = if s.decided { s.matched } else { s.empty_matches }
+        s.decided = false
+        s.matched = false
+        if !keep { return }
+        let protect = needs_comment_guard(s.out.comment, 0, raw)
+        if !has_quote && !protect {
+            s.out.append(raw, 0u64, raw.len)
+            return
+        }
+        emit_normalized_lf_row(mut s.out, raw, s.opts)
+    }
+
+    fn rollback_row(mut s: FilterSink) {
+        s.col = 0u64
+        s.decided = false
+        s.matched = false
+        s.first_empty = false
+        s.row_buf.len = 0u64
+    }
+}

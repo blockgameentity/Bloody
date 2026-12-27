@@ -1,0 +1,208 @@
+/// Apache Arrow IPC Streaming Format writer (`StreamWriter`) and reader (`StreamReader`).
+///
+/// Format:
+///   Schema Message -> (DictionaryBatch | RecordBatch)* -> EOS (`0xFFFFFFFF 0x00000000`)
+namespace arrow
+
+/// Streaming Arrow IPC writer accumulating encoded bytes into an owned `std.bytes.Bytes`.
+pub struct StreamWriter {
+    priv schema: Schema
+    priv options: IpcWriteOptions
+    priv out: std.bytes.Bytes
+    priv scratch: IpcCompressScratch
+    priv emitted_dicts: Vec<EmittedDict>
+    priv finished: bool
+}
+
+/// Create a `StreamWriter` with default options (8-byte alignment, uncompressed) and emit the Schema header.
+pub fn StreamWriter.new(move schema: Schema) -> StreamWriter fails { Error } {
+    StreamWriter.with_options(move schema, IpcWriteOptions {})?
+}
+
+/// Create a `StreamWriter` with explicit `IpcWriteOptions` and emit the Schema header.
+pub fn StreamWriter.with_options(move schema: Schema, options: IpcWriteOptions) -> StreamWriter fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = write_schema_message(mut out, schema, options)?
+    StreamWriter {
+        schema: move schema,
+        options,
+        out: move out,
+        scratch: IpcCompressScratch.new(),
+        emitted_dicts: [],
+        finished: false,
+    }
+}
+
+/// Write a `RecordBatch` (and any unemitted `DictionaryBatch`es it depends on) to the stream.
+pub fn StreamWriter.write_batch(mut w: StreamWriter, batch: RecordBatch) fails { Error } {
+    if w.finished { fail Error.InvalidHeader }
+    if batch.schema() != w.schema { fail Error.TypeMismatch }
+    let dummy_blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_batch_dictionaries(mut w.out, batch, w.options, mut w.scratch, mut dummy_blocks, mut w.emitted_dicts)?
+    let _ = write_record_batch_message(mut w.out, batch, w.options, mut w.scratch)?
+}
+
+/// Emit the Arrow IPC EOS marker (`0xFFFFFFFF 0x00000000`) and return the encoded stream bytes.
+pub fn StreamWriter.finish(move w: StreamWriter) -> std.bytes.Bytes {
+    if !w.finished {
+        w.out.push_u32_le(IPC_CONTINUATION)
+        w.out.push_u32_le(0u32)
+    }
+    w.out
+}
+
+/// Encode a slice of `RecordBatch`es as an Arrow IPC stream with default options.
+pub fn write_stream(schema: Schema, batches: [RecordBatch]) -> std.bytes.Bytes fails { Error } {
+    write_stream_with(schema, batches, IpcWriteOptions {})?
+}
+
+/// Encode a slice of `RecordBatch`es as an Arrow IPC stream with explicit `IpcWriteOptions`.
+pub fn write_stream_with(schema: Schema, batches: [RecordBatch], options: IpcWriteOptions) -> std.bytes.Bytes fails { Error } {
+    let w: StreamWriter = StreamWriter.with_options(schema.clone(), options)?
+    for i in 0u64..batches.len() {
+        w.write_batch(batches[i])?
+    }
+    w.finish()
+}
+
+/// Streaming Arrow IPC reader operating over a caller-owned `[u8]` slice.
+///
+/// Supports both owned decoding (`next_batch`) and zero-copy layout indexing (`next_layout`).
+pub struct StreamReader {
+    priv schema: Schema
+    priv pos: u64
+    priv options: IpcReadOptions
+    priv scratch: IpcDecompressScratch
+    priv dicts: Vec<DictEntry>
+    priv dict_meta_bytes: u64
+    priv dict_data_bytes: u64
+    priv delta_work: u64
+    priv done: bool
+}
+
+/// Initialize a `StreamReader` by parsing the leading Arrow IPC `Schema` message from `src`.
+pub fn StreamReader.new(src: [u8]) -> StreamReader fails { Error } {
+    StreamReader.with_options(src, IpcReadOptions {})?
+}
+
+/// Initialize a `StreamReader` with explicit `IpcReadOptions`.
+pub fn StreamReader.with_options(src: [u8], options: IpcReadOptions) -> StreamReader fails { Error } {
+    let .Some(msg) = parse_encapsulated_message(src, 0u64, options)? else {
+        fail Error.UnexpectedEof
+    }
+    if msg.header_type != FB_MSG_SCHEMA {
+        fail Error.InvalidHeader
+    }
+    if msg.body_len != 0u64 {
+        fail Error.InvalidHeader
+    }
+    let root: FbTable = FbTable.root(src[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(st) = root.get_table(8u64)? else { fail Error.InvalidSchema }
+    let schema: Schema = decode_schema_fb_bounded(st, options.max_message_bytes, options.max_message_bytes)?
+    StreamReader {
+        schema: move schema,
+        pos: msg.next_pos,
+        options,
+        scratch: IpcDecompressScratch.new(),
+        dicts: [],
+        dict_meta_bytes: 0,
+        dict_data_bytes: 0,
+        delta_work: 0u64,
+        done: false,
+    }
+}
+
+@inline
+pub fn StreamReader.schema(r: StreamReader) -> view Schema from { r } { r.schema }
+
+priv fn StreamReader.next_batch_with_budget(
+    mut r: StreamReader,
+    src: [u8],
+    mut budget: RecordBudget
+) -> Option<RecordBatch> fails { Error } {
+    if r.done { return .None }
+    loop {
+        let .Some(msg) = parse_encapsulated_message(src, r.pos, r.options)? else {
+            r.done = true
+            return .None
+        }
+        r.pos = msg.next_pos
+        let root: FbTable = FbTable.root(src[msg.fb_start..msg.fb_start + msg.fb_len])?
+        let body: [u8] = src[msg.body_start..msg.body_start + msg.body_len]
+        if msg.header_type == FB_MSG_DICT_BATCH {
+            let .Some(db) = root.get_table(8u64)? else { fail .InvalidBatch }
+            let retained = apply_dictionary_batch_ipc_with(
+                r.schema,
+                db,
+                body,
+                r.options,
+                mut r.scratch,
+                mut r.dicts,
+                .AllowReplacement,
+                mut r.delta_work,
+                .Some(DictCacheBytes { metadata: r.dict_meta_bytes, data: r.dict_data_bytes }),
+            )?
+            r.dict_meta_bytes = retained.metadata
+            r.dict_data_bytes = retained.data
+            continue
+        }
+        if msg.header_type == FB_MSG_RECORD_BATCH {
+            let .Some(rb) = root.get_table(8u64)? else { fail .InvalidBatch }
+            let batch: RecordBatch = decode_record_batch_ipc_with_budget(
+                r.schema,
+                rb,
+                body,
+                mut r.scratch,
+                r.dicts.view_of(),
+                mut budget,
+                .AlreadyValidated,
+            )?
+            return .Some(move batch)
+        }
+        fail .InvalidHeader
+    }
+}
+
+/// Decode the next `RecordBatch` from `src` (applying any intervening `DictionaryBatch`es),
+/// enforcing per-batch data and metadata limits.
+/// Returns `.None` at EOS / EOF.
+pub fn StreamReader.next_batch(mut r: StreamReader, src: [u8]) -> Option<RecordBatch> fails { Error } {
+    let budget = record_budget(r.options)
+    r.next_batch_with_budget(src, mut budget)?
+}
+
+/// Zero-copy decode of the next uncompressed flat `RecordBatch` as a `BatchLayout`
+/// pointing directly into `src`.
+pub fn StreamReader.next_layout(mut r: StreamReader, src: [u8]) -> Option<BatchLayout> fails { Error } {
+    if r.done { return .None }
+    let .Some(msg) = parse_encapsulated_message(src, r.pos, r.options)? else {
+        r.done = true
+        return .None
+    }
+    r.pos = msg.next_pos
+    if msg.header_type != FB_MSG_RECORD_BATCH {
+        fail Error.InvalidHeader
+    }
+    let root: FbTable = FbTable.root(src[msg.fb_start..msg.fb_start + msg.fb_len])?
+    let .Some(rb) = root.get_table(8u64)? else { fail Error.InvalidBatch }
+    .Some(decode_batch_layout_ipc(r.schema, rb, src, msg.body_start, msg.body_len)?)
+}
+
+/// Convenience helper: decode an entire Arrow IPC stream into `(Schema, Vec<RecordBatch>)`.
+pub fn read_stream(src: [u8]) -> (Schema, Vec<RecordBatch>) fails { Error } {
+    read_stream_with(src, IpcReadOptions {})?
+}
+
+/// Convenience helper with explicit `IpcReadOptions`. The complete returned schema and
+/// batches share the logical metadata limit; all records share the materialized limit.
+/// Wire headers and dictionary operations retain their independent limits.
+pub fn read_stream_with(src: [u8], options: IpcReadOptions) -> (Schema, Vec<RecordBatch>) fails { Error } {
+    let reader: StreamReader = StreamReader.with_options(src, options)?
+    let budget = record_budget(options)
+    charge_collection_metadata(mut budget, reader.schema())?
+    let batches: Vec<RecordBatch> = []
+    while reader.next_batch_with_budget(src, mut budget)? is .Some(b) {
+        batches.push(move b)
+    }
+    (move reader.schema, move batches)
+}

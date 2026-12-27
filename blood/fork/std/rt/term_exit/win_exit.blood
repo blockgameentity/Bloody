@@ -1,0 +1,1153 @@
+/// std.rt: Windows abnormal-exit console and VT mode restoration (`pkg/terminal`).
+///
+/// Uses a double-buffered snapshot coordinated by a 4-state atomic lifecycle (`IDLE` / `ARMED` /
+/// `UPDATING` / `RESTORING`) over one lazily mapped, zero-initialized `VirtualAlloc` block stored
+/// at `RtRoot[ROOT_TERM_STATE]` (never freed; bypasses Blood's slab/guard/budget heap). When
+/// `ROOT_TERM_STATE == 0`, the `@c_fn(..., signal_safe: true)` trap and control handlers return
+/// immediately with zero allocation.
+///
+/// `blood_restore_abnormal_exit` and `blood_restore_abnormal_exit_async` are the sole process-wide
+/// `hidden ccc` abnormal-exit hooks: they dispatch Windows (`target_os() == 2`) to
+/// `twx_restore_once`, POSIX (`target_os() < 2`) to `te_restore_abnormal_exit{,_async}` in
+/// `std/rt/term_exit/`, and are no-ops on Wasm/other targets. On POSIX, the synchronous
+/// `blood_restore_abnormal_exit` calls `te_restore_abnormal_exit` (which uses a non-blocking
+/// trylock, `provide { TermExitAuxSys }`, and normal-path host `free()` when unlocked, matching
+/// the prior C hook). The strict async-signal-safe invariant (zero heap/arena allocations, zero
+/// locks, zero `provide` blocks, zero TLS, and zero implicit traps after optimization) applies to
+/// the three async callbacks (`blood_term_on_signal`, `blood_term_on_sigcont`,
+/// `blood_restore_abnormal_exit_async`) as well as `twx_restore_once` and `twx_ctrl_handler`.
+namespace std.rt;
+
+@overflow(wrap)
+priv fn twx_u8_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+priv const TWX_UNDO_CAP: u64 = 32768u64;
+priv const TWX_PREFIX_MAX: u64 = 7u64;
+priv const TWX_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+priv const TWX_IDLE: u32 = 0u32;
+priv const TWX_ARMED: u32 = 1u32;
+priv const TWX_UPDATING: u32 = 2u32;
+priv const TWX_RESTORING: u32 = 3u32;
+
+/// Zero-initialized snapshot selector (`0` = none, `1` = `snaps[0]`, `2` = `snaps[1]`).
+priv const TWX_SNAP_NONE: u32 = 0u32;
+priv const TWX_SNAP_0: u32 = 1u32;
+priv const TWX_SNAP_1: u32 = 2u32;
+
+/// Windows conhost requires both `ENABLE_PROCESSED_OUTPUT` (`0x0001`) and
+/// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`) to interpret VT escape sequences.
+priv const TWX_VT_FLAGS: u32 = 0x0005u32;
+priv const TWX_THREAD_TERMINATE: u32 = 0x0001u32;
+priv const TWX_DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002u32;
+priv const TWX_WAIT_OBJECT_0: u32 = 0u32;
+priv const TWX_WREQ_EXIT_SLOTS: u64 = 2u64;
+priv const TWX_WREQ_NORM_SLOTS: u64 = 4u64;
+priv const TWX_CANCEL_WAIT_MS: u64 = 50u64;
+priv const TWX_DRAIN_WAIT_MS: u64 = 200u64;
+priv const TWX_RESTORE_WAIT_MS: u64 = 450u64;
+priv const TWX_UPDATE_WAIT_MS: u64 = 350u64;
+priv const TWX_TOTAL_WAIT_MS: u64 = 800u64;
+priv const TWX_REPLAY_WAIT_MS: u32 = 250u32;
+priv const TWX_WRITE_CHUNK_MAX: u64 = 65536u64;
+
+/// Sole-owner write-slot lifecycle (no slot returns to `IDLE` until both worker and reaper finish,
+/// keeping `thread` alive across `DETACHED` so later calls can keep issuing `CancelSynchronousIo`
+/// without racing `CloseHandle(thread)`, and letting `arm` fail closed with `4` if any detached
+/// worker still holds the console so stale inverses cannot hit a newly opened `Host`):
+/// - `IDLE -> PENDING` (caller acquires slot, duplicates output handle, spawns `thread`)
+/// - `PENDING -> ACTIVE` (worker claims and runs `WriteFile` loop)
+/// - `PENDING|ACTIVE -> CANCELLED` (caller timed out and loops `CancelSynchronousIo`/wait)
+/// - `ACTIVE|CANCELLED -> DONE` (worker closed `dup_out` and wrote `ok`; caller closes `thread` -> `IDLE`)
+/// - `CANCELLED -> DETACHED` (caller hit cancel deadline; `thread` remains valid for reapers)
+/// - `DETACHED -> DETACHED_CANCEL` (reaper leases `thread` exclusively to call `CancelSynchronousIo`)
+/// - `DETACHED_CANCEL -> DETACHED` (reaper finished kick while worker is still running)
+/// - `DETACHED -> DETACHED_DONE` (worker finished while detached; reaper claims -> `REAPING` -> `IDLE`)
+/// - `DETACHED_CANCEL -> DETACHED_CANCEL_DONE` (worker finished during reaper kick; reaper -> `IDLE`)
+/// - `DETACHED_DONE -> REAPING` (reaper closes `thread` and clears slot -> `IDLE`)
+priv const TWX_WREQ_IDLE: u32 = 0u32;
+priv const TWX_WREQ_PENDING: u32 = 1u32;
+priv const TWX_WREQ_ACTIVE: u32 = 2u32;
+priv const TWX_WREQ_DONE: u32 = 3u32;
+priv const TWX_WREQ_CANCELLED: u32 = 4u32;
+priv const TWX_WREQ_DETACHED: u32 = 5u32;
+priv const TWX_WREQ_DETACHED_CANCEL: u32 = 6u32;
+priv const TWX_WREQ_DETACHED_DONE: u32 = 7u32;
+priv const TWX_WREQ_DETACHED_CANCEL_DONE: u32 = 8u32;
+priv const TWX_WREQ_REAPING: u32 = 9u32;
+
+/// Action returned by [[twx_reap_slot_begin]] for one write-request slot.
+priv const TWX_REAP_IDLE: u32 = 0u32;
+priv const TWX_REAP_RELEASE: u32 = 1u32;
+priv const TWX_REAP_KICK: u32 = 2u32;
+priv const TWX_REAP_BUSY: u32 = 3u32;
+
+/// Result code from [[twx_set_undo_publish]] when a concurrent restore preempted `UPDATING`.
+priv const TWX_UNDO_PREEMPTED: i32 = 4i32;
+/// Result code from [[twx_disarm_try]] when another thread is currently in `RESTORING`.
+priv const TWX_DISARM_RETRY: i32 = 2i32;
+
+/// Header layout of the zeroed `VirtualAlloc` block referenced by `RtRoot[ROOT_TERM_STATE]`.
+priv const TWX_OFF_STATE: u64 = 0u64;
+priv const TWX_OFF_SNAP_SLOT: u64 = 4u64;
+priv const TWX_OFF_RESTORE_TID: u64 = 8u64;
+priv const TWX_OFF_UPDATING_TID: u64 = 12u64;
+priv const TWX_OFF_HANDLER_SET: u64 = 16u64;
+priv const TWX_OFF_OWNER_THREAD: u64 = 24u64;
+priv const TWX_HEADER_BYTES: u64 = 64u64;
+
+/// Snapshot slot layout (32,808 bytes, 8-byte aligned).
+priv const TWX_SNAP_IN_HANDLE: u64 = 0u64;
+priv const TWX_SNAP_OUT_HANDLE: u64 = 8u64;
+priv const TWX_SNAP_IN_MODE: u64 = 16u64;
+priv const TWX_SNAP_OUT_MODE: u64 = 20u64;
+priv const TWX_SNAP_IN_CP: u64 = 24u64;
+priv const TWX_SNAP_OUT_CP: u64 = 28u64;
+priv const TWX_SNAP_UNDO_LEN: u64 = 32u64;
+priv const TWX_SNAP_UNDO: u64 = 40u64;
+priv const TWX_SNAP_STRIDE: u64 = 32808u64;
+
+/// Write-request slot layout (32,808 bytes, 8-byte aligned; 7-byte OSC 8 prefix + 32 KiB payload + 1 pad).
+priv const TWX_WREQ_STATE: u64 = 0u64;
+priv const TWX_WREQ_OK: u64 = 4u64;
+priv const TWX_WREQ_DUP_OUT: u64 = 8u64;
+priv const TWX_WREQ_THREAD: u64 = 16u64;
+priv const TWX_WREQ_LEN: u64 = 24u64;
+priv const TWX_WREQ_BUF: u64 = 32u64;
+priv const TWX_WREQ_STRIDE: u64 = 32808u64;
+
+/// Region offsets and total allocation size (262,528 bytes).
+priv const TWX_OFF_SNAPS: u64 = 64u64;
+priv const TWX_OFF_WREQ_EXIT: u64 = 65680u64;
+priv const TWX_OFF_WREQ_NORM: u64 = 131296u64;
+priv const TWX_STATE_BYTES: u64 = 262528u64;
+
+/// Link-time addresses of [[twx_ctrl_handler]] and [[twx_write_worker]] for Win32 registration.
+@target(os: "windows")
+priv shareable extern service WinTermSym {
+    @c_symbol("blood_term_win_ctrl_handler")
+    fn ctrl_handler() -> std.ffi.CFn<fn(u32) -> i32>;
+    @c_symbol("blood_term_win_write_worker")
+    fn write_worker() -> std.ffi.CFn<u64>;
+}
+
+/// Private nullable `WinPtr` wrapper so `signal_safe` callbacks share no `@budget` cone with `std.rt.win_opt_ptr`.
+@inline(always)
+@overflow(wrap)
+priv fn twx_opt_ptr(addr: u64) -> Option<WinPtr> {
+    if addr == 0u64 { Option.None } else { Option.Some(WinPtr { addr }) }
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_load(addr: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.SeqCst)
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_store(addr: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(addr, val, std.sync.Ordering.SeqCst)
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_xchg(addr: u64, val: u32) -> u32 {
+    std.rt.atomic_swap_at<u32>(addr, val, std.sync.Ordering.SeqCst)
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_cas(addr: u64, expected: u32, desired: u32) -> bool {
+    let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+        addr,
+        expected,
+        desired,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.SeqCst,
+    );
+    won
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_load_u32(base: u64, off: u64) -> u32 {
+    std.rt.atomic_load_at<u32>(base + off, std.sync.Ordering.Relaxed)
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_store_u32(base: u64, off: u64, val: u32) {
+    std.rt.atomic_store_at<u32>(base + off, val, std.sync.Ordering.Relaxed)
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_valid_handle(h: u64) -> bool {
+    h != 0u64 && h != TWX_INVALID_HANDLE
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_is_ctrl_event(ctrl_type: u32) -> bool {
+    ctrl_type == 0u32 || ctrl_type == 1u32 || ctrl_type == 2u32 || ctrl_type == 5u32 || ctrl_type == 6u32
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_snap_at(base: u64, idx: u64) -> u64 {
+    base + TWX_OFF_SNAPS + idx * TWX_SNAP_STRIDE
+}
+
+@inline
+@overflow(wrap)
+priv fn twx_wreq_at(pool: u64, idx: u64) -> u64 {
+    pool + idx * TWX_WREQ_STRIDE
+}
+
+@overflow(wrap)
+priv fn twx_copy_bytes(dst_base: u64, dst_off: u64, src_base: u64, src_off: u64, n: u64) {
+    loop (i: u64 = 0u64) {
+        if i >= n { break () }
+        rt_store_u8(dst_base, dst_off + i, rt_load_u8(src_base, src_off + i));
+        continue(i + 1u64)
+    }
+}
+
+/// Returns the published `TermWinState` base address without allocating (`0` if never mapped).
+/// Reads `rt_root_addr` directly (skipping shared `root_at`) so the `signal_safe` call cone stays
+/// independent of any `@budget(max_steps)` step-count sharing.
+@inline
+@overflow(wrap)
+priv fn twx_peek_state() -> u64 {
+    std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_TERM_STATE, std.sync.Ordering.SeqCst)
+}
+
+/// Lazily maps and publishes the zero-initialized `TermWinState` block via `VirtualAlloc` on the
+/// first `arm` or `write_bounded`. Returns `0` (preserving `GetLastError`) on allocation failure.
+@overflow(wrap)
+priv fn twx_ensure_state() -> u64 needs { std.rt.WinRtSys } {
+    if std.os.target_os() != 2u8 {
+        return 0u64
+    }
+    let slot: u64 = rt_root_addr<RtRoot>() + ROOT_TERM_STATE;
+    let cur: u64 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.SeqCst);
+    if cur != 0u64 {
+        return cur
+    }
+    let mem: u64 = win_opt_ptr_raw(std.rt.WinRtSys.virtual_alloc(
+        Option.None,
+        TWX_STATE_BYTES,
+        WIN_MEM_COMMIT | WIN_MEM_RESERVE,
+        WIN_PAGE_READWRITE,
+    ));
+    if mem == 0u64 {
+        return 0u64
+    }
+    let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        slot,
+        0u64,
+        mem,
+        std.sync.Ordering.SeqCst,
+        std.sync.Ordering.SeqCst,
+    );
+    if won {
+        mem
+    } else {
+        let _ = std.rt.WinRtSys.virtual_free(twx_opt_ptr(mem), 0u64, WIN_MEM_RELEASE);
+        prev
+    }
+}
+
+@overflow(wrap)
+priv fn twx_close_owner_thread(base: u64) needs { WinKernelSys } {
+    if std.os.target_os() != 2u8 { return }
+    let th: u64 = rt_load_u64(base, TWX_OFF_OWNER_THREAD);
+    rt_store_u64(base, TWX_OFF_OWNER_THREAD, 0u64);
+    if th != 0u64 {
+        let _ = WinKernelSys.close_handle(th);
+    }
+}
+
+/// Transitions a write worker's slot out of its running state once `dup_out` is closed and `ok` is stored.
+@overflow(wrap)
+priv fn twx_wreq_worker_finish(req: u64) {
+    let st_addr: u64 = req + TWX_WREQ_STATE;
+    loop {
+        let st: u32 = twx_load(st_addr);
+        if st == TWX_WREQ_ACTIVE || st == TWX_WREQ_CANCELLED {
+            if twx_cas(st_addr, st, TWX_WREQ_DONE) { break () }
+        } else if st == TWX_WREQ_DETACHED {
+            if twx_cas(st_addr, st, TWX_WREQ_DETACHED_DONE) { break () }
+        } else if st == TWX_WREQ_DETACHED_CANCEL {
+            if twx_cas(st_addr, st, TWX_WREQ_DETACHED_CANCEL_DONE) { break () }
+        } else {
+            break ()
+        }
+    }
+}
+
+priv fn twx_wreq_take_thread(req: u64) -> u64 {
+    let th: u64 = rt_load_u64(req, TWX_WREQ_THREAD);
+    rt_store_u64(req, TWX_WREQ_THREAD, 0u64);
+    th
+}
+
+@overflow(wrap)
+priv fn twx_wreq_release_idle(req: u64) needs { WinKernelSys } {
+    if std.os.target_os() != 2u8 { return }
+    let th: u64 = twx_wreq_take_thread(req);
+    if th != 0u64 {
+        let _ = WinKernelSys.close_handle(th);
+    }
+    twx_store(req + TWX_WREQ_STATE, TWX_WREQ_IDLE);
+}
+
+/// Claims one reaping step on `req`: `TWX_REAP_IDLE` (already idle), `TWX_REAP_RELEASE` (claimed
+/// `DETACHED_DONE -> REAPING`; caller closes `thread` and stores `IDLE`), `TWX_REAP_KICK` (claimed
+/// exclusive `DETACHED -> DETACHED_CANCEL` lease; caller issues `CancelSynchronousIo` and calls
+/// [[twx_reap_slot_finish_cancel]]), or `TWX_REAP_BUSY` (still active/reaping).
+@overflow(wrap)
+priv fn twx_reap_slot_begin(req: u64) -> u32 {
+    let st_addr: u64 = req + TWX_WREQ_STATE;
+    let st: u32 = twx_load(st_addr);
+    if st == TWX_WREQ_IDLE {
+        return TWX_REAP_IDLE
+    }
+    if st == TWX_WREQ_DETACHED_DONE && twx_cas(st_addr, TWX_WREQ_DETACHED_DONE, TWX_WREQ_REAPING) {
+        return TWX_REAP_RELEASE
+    }
+    if st == TWX_WREQ_DETACHED && twx_cas(st_addr, TWX_WREQ_DETACHED, TWX_WREQ_DETACHED_CANCEL) {
+        return TWX_REAP_KICK
+    }
+    if twx_load(st_addr) == TWX_WREQ_IDLE { TWX_REAP_IDLE } else { TWX_REAP_BUSY }
+}
+
+/// Releases the `DETACHED_CANCEL` lease on `req`. Returns `true` if the worker finished during the
+/// kick (`DETACHED_CANCEL_DONE`), meaning the caller must close `thread` and store `IDLE`.
+@overflow(wrap)
+priv fn twx_reap_slot_finish_cancel(req: u64) -> bool {
+    !twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_DETACHED_CANCEL, TWX_WREQ_DETACHED)
+}
+
+/// Scans `pool[0..count)` and claims the first `IDLE` slot as `PENDING`, returning its address or `0`.
+@overflow(wrap)
+priv fn twx_acquire_slot_scan(pool: u64, count: u64) -> u64 {
+    loop (i: u64 = 0u64) {
+        if i >= count { break 0u64 }
+        let req: u64 = twx_wreq_at(pool, i);
+        if twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_IDLE, TWX_WREQ_PENDING) {
+            break req
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Copies the optional 7-byte OSC 8 close sequence (`ESC ] 8 ; ; ESC \`) followed by `data_len`
+/// bytes from `data_ptr` into `req.buf`, returning the total byte length written.
+@overflow(wrap)
+priv fn twx_fill_wreq_buf(req: u64, with_osc8: bool, data_ptr: u64, data_len: u64) -> u64 {
+    let n: u64 = 0u64;
+    if with_osc8 {
+        rt_store_u8(req, TWX_WREQ_BUF + 0u64, 0x1bu8);
+        rt_store_u8(req, TWX_WREQ_BUF + 1u64, 0x5du8);
+        rt_store_u8(req, TWX_WREQ_BUF + 2u64, 0x38u8);
+        rt_store_u8(req, TWX_WREQ_BUF + 3u64, 0x3bu8);
+        rt_store_u8(req, TWX_WREQ_BUF + 4u64, 0x3bu8);
+        rt_store_u8(req, TWX_WREQ_BUF + 5u64, 0x1bu8);
+        rt_store_u8(req, TWX_WREQ_BUF + 6u64, 0x5cu8);
+        n = 7u64;
+    }
+    if data_ptr != 0u64 && data_len > 0u64 {
+        twx_copy_bytes(req, TWX_WREQ_BUF + n, data_ptr, 0u64, data_len);
+        n = n + data_len;
+    }
+    rt_store_u64(req, TWX_WREQ_LEN, n);
+    n
+}
+
+@overflow(wrap)
+priv fn twx_snap_write_initial(
+    base: u64,
+    in_handle: u64,
+    out_handle: u64,
+    in_mode: u32,
+    out_mode: u32,
+    in_cp: u32,
+    out_cp: u32,
+) {
+    let s: u64 = twx_snap_at(base, 0u64);
+    rt_store_u64(s, TWX_SNAP_IN_HANDLE, in_handle);
+    rt_store_u64(s, TWX_SNAP_OUT_HANDLE, out_handle);
+    twx_store_u32(s, TWX_SNAP_IN_MODE, in_mode);
+    twx_store_u32(s, TWX_SNAP_OUT_MODE, out_mode);
+    twx_store_u32(s, TWX_SNAP_IN_CP, in_cp);
+    twx_store_u32(s, TWX_SNAP_OUT_CP, out_cp);
+    rt_store_u64(s, TWX_SNAP_UNDO_LEN, 0u64);
+}
+
+@overflow(wrap)
+priv fn twx_begin_op_at(base: u64, tid: u32) -> i32 {
+    if !twx_cas(base + TWX_OFF_STATE, TWX_ARMED, TWX_UPDATING) {
+        return 3i32
+    }
+    twx_store(base + TWX_OFF_UPDATING_TID, tid);
+    0i32
+}
+
+@overflow(wrap)
+priv fn twx_end_op_try(base: u64) -> bool {
+    twx_store(base + TWX_OFF_UPDATING_TID, 0u32);
+    twx_cas(base + TWX_OFF_STATE, TWX_UPDATING, TWX_ARMED)
+}
+
+@overflow(wrap)
+priv fn twx_set_undo_publish(base: u64, tid: u32, src_ptr: u64, len: u64) -> i32 {
+    if !twx_cas(base + TWX_OFF_STATE, TWX_ARMED, TWX_UPDATING) {
+        return 3i32
+    }
+    twx_store(base + TWX_OFF_UPDATING_TID, tid);
+    let cur: u32 = twx_load(base + TWX_OFF_SNAP_SLOT);
+    if cur != TWX_SNAP_0 && cur != TWX_SNAP_1 {
+        twx_store(base + TWX_OFF_UPDATING_TID, 0u32);
+        let _ = twx_cas(base + TWX_OFF_STATE, TWX_UPDATING, TWX_IDLE);
+        return 3i32
+    }
+    let next: u32 = if cur == TWX_SNAP_0 { TWX_SNAP_1 } else { TWX_SNAP_0 };
+    let cur_s: u64 = twx_snap_at(base, (cur - 1u32).to_u64());
+    let next_s: u64 = twx_snap_at(base, (next - 1u32).to_u64());
+    rt_store_u64(next_s, TWX_SNAP_IN_HANDLE, rt_load_u64(cur_s, TWX_SNAP_IN_HANDLE));
+    rt_store_u64(next_s, TWX_SNAP_OUT_HANDLE, rt_load_u64(cur_s, TWX_SNAP_OUT_HANDLE));
+    twx_store_u32(next_s, TWX_SNAP_IN_MODE, twx_load_u32(cur_s, TWX_SNAP_IN_MODE));
+    twx_store_u32(next_s, TWX_SNAP_OUT_MODE, twx_load_u32(cur_s, TWX_SNAP_OUT_MODE));
+    twx_store_u32(next_s, TWX_SNAP_IN_CP, twx_load_u32(cur_s, TWX_SNAP_IN_CP));
+    twx_store_u32(next_s, TWX_SNAP_OUT_CP, twx_load_u32(cur_s, TWX_SNAP_OUT_CP));
+    if len > 0u64 {
+        twx_copy_bytes(next_s, TWX_SNAP_UNDO, src_ptr, 0u64, len);
+    }
+    rt_store_u64(next_s, TWX_SNAP_UNDO_LEN, len);
+    twx_store(base + TWX_OFF_SNAP_SLOT, next);
+    if twx_load(base + TWX_OFF_STATE) != TWX_UPDATING {
+        return TWX_UNDO_PREEMPTED
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn twx_disarm_try(base: u64, tid: u32) -> i32 {
+    let st: u32 = twx_load(base + TWX_OFF_STATE);
+    if st == TWX_ARMED || st == TWX_UPDATING {
+        if twx_cas(base + TWX_OFF_STATE, st, TWX_RESTORING) {
+            twx_store(base + TWX_OFF_RESTORE_TID, tid);
+            twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+            return 1i32
+        }
+        return TWX_DISARM_RETRY
+    }
+    if st == TWX_IDLE {
+        twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+        return 0i32
+    }
+    TWX_DISARM_RETRY
+}
+
+@overflow(wrap)
+priv fn twx_wait_not_restoring(base: u64) needs { std.rt.WinRtSys } {
+    if std.os.target_os() != 2u8 { return }
+    loop {
+        if twx_load(base + TWX_OFF_STATE) != TWX_RESTORING { break () }
+        let _ = std.rt.WinRtSys.switch_to_thread();
+    }
+}
+
+/// Worker thread entry (`LPTHREAD_START_ROUTINE`) for bounded cancellable console writes.
+@target(os: "windows")
+@c_fn("blood_term_win_write_worker", signal_safe: true)
+@overflow(wrap)
+priv fn twx_write_worker(param: u64) -> u32 needs { WinKernelSys } {
+    if std.os.target_os() != 2u8 || param == 0u64 {
+        return 0u32
+    }
+    let req: u64 = param;
+    let dup_out: u64 = rt_load_u64(req, TWX_WREQ_DUP_OUT);
+    // Claim PENDING -> ACTIVE so a timed-out caller that already transitioned PENDING -> CANCELLED
+    // prevents this worker from calling WriteFile if delayed by the loader lock or scheduler.
+    if !twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_PENDING, TWX_WREQ_ACTIVE) {
+        rt_store_u64(req, TWX_WREQ_DUP_OUT, 0u64);
+        if dup_out != 0u64 {
+            let _ = WinKernelSys.close_handle(dup_out);
+        }
+        twx_store(req + TWX_WREQ_OK, 0u32);
+        twx_wreq_worker_finish(req);
+        return 0u32
+    }
+    let len: u64 = rt_load_u64(req, TWX_WREQ_LEN);
+    let final_off: u64 = loop (off: u64 = 0u64) {
+        if off >= len { break off }
+        if twx_load(req + TWX_WREQ_STATE) != TWX_WREQ_ACTIVE { break off }
+        let rem: u64 = len - off;
+        let chunk: u32 = if rem > TWX_WRITE_CHUNK_MAX { TWX_WRITE_CHUNK_MAX.to_u32() } else { rem.to_u32() };
+        let p: u64 = req + TWX_WREQ_BUF + off;
+        let wrote_out: Option<WinU32Out> = Option.Some(WinU32Out { value: 0u32 });
+        let ok: i32 = WinKernelSys.write_file(
+            twx_opt_ptr(dup_out),
+            twx_opt_ptr(p),
+            chunk,
+            mut wrote_out,
+            Option.None,
+        );
+        let wrote: u32 = match wrote_out {
+            .Some(v) => v.value,
+            .None => 0u32,
+        };
+        if ok == 0i32 || wrote == 0u32 { break off }
+        continue(off + wrote.to_u64())
+    };
+    rt_store_u64(req, TWX_WREQ_DUP_OUT, 0u64);
+    if dup_out != 0u64 {
+        let _ = WinKernelSys.close_handle(dup_out);
+    }
+    let succeeded: u32 = if final_off == len && twx_load(req + TWX_WREQ_STATE) == TWX_WREQ_ACTIVE {
+        1u32
+    } else {
+        0u32
+    };
+    twx_store(req + TWX_WREQ_OK, succeeded);
+    twx_wreq_worker_finish(req);
+    0u32
+}
+
+/// Re-issues `CancelSynchronousIo` on detached workers (under the exclusive `DETACHED_CANCEL`
+/// lease) and reaps finished detached slots back to `IDLE`. Returns the count of non-`IDLE` slots.
+@overflow(wrap)
+priv fn twx_reap_pool(pool: u64, count: u64) -> u64 needs { WinKernelSys } {
+    if std.os.target_os() != 2u8 { return 0u64 }
+    loop (i: u64 = 0u64, busy: u64 = 0u64) {
+        if i >= count { break busy }
+        let req: u64 = twx_wreq_at(pool, i);
+        let act: u32 = twx_reap_slot_begin(req);
+        if act == TWX_REAP_IDLE {
+            continue(i + 1u64, busy)
+        } else if act == TWX_REAP_RELEASE {
+            twx_wreq_release_idle(req);
+            continue(i + 1u64, busy)
+        } else if act == TWX_REAP_KICK {
+            let th: u64 = rt_load_u64(req, TWX_WREQ_THREAD);
+            if th != 0u64 {
+                let _ = WinKernelSys.cancel_synchronous_io(th);
+                let _ = WinKernelSys.wait_for_single_object(th, 0u32);
+            }
+            if twx_reap_slot_finish_cancel(req) {
+                twx_wreq_release_idle(req);
+                continue(i + 1u64, busy)
+            }
+            let next_busy: u64 = if twx_load(req + TWX_WREQ_STATE) != TWX_WREQ_IDLE { busy + 1u64 } else { busy };
+            continue(i + 1u64, next_busy)
+        } else {
+            continue(i + 1u64, busy + 1u64)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn twx_reap_all(base: u64) -> u64 needs { WinKernelSys } {
+    twx_reap_pool(base + TWX_OFF_WREQ_EXIT, TWX_WREQ_EXIT_SLOTS)
+        + twx_reap_pool(base + TWX_OFF_WREQ_NORM, TWX_WREQ_NORM_SLOTS)
+}
+
+@overflow(wrap)
+priv fn twx_drain_detached(base: u64, budget_ms: u64) -> u64 needs { WinKernelSys, std.rt.WinRtSys } {
+    if std.os.target_os() != 2u8 { return 0u64 }
+    let busy0: u64 = twx_reap_all(base);
+    if busy0 == 0u64 || budget_ms == 0u64 {
+        return busy0
+    }
+    let start: u64 = WinKernelSys.get_tick_count64();
+    loop (spins: u32 = 0u32) {
+        if WinKernelSys.get_tick_count64() - start >= budget_ms {
+            break twx_reap_all(base)
+        }
+        let next_spins: u32 = if spins < 16u32 {
+            let _ = std.rt.WinRtSys.switch_to_thread();
+            spins + 1u32
+        } else {
+            WinKernelSys.sleep_ms(1u32);
+            spins
+        };
+        let busy: u64 = twx_reap_all(base);
+        if busy == 0u64 {
+            break 0u64
+        }
+        continue(next_spins)
+    }
+}
+
+priv fn twx_acquire_write_slot(pool: u64, count: u64) -> u64 needs { WinKernelSys } {
+    let _ = twx_reap_pool(pool, count);
+    twx_acquire_slot_scan(pool, count)
+}
+
+/// Executes a bounded write on a pooled static slot + worker thread owning a duplicated handle.
+/// Returns `0` iff all bytes completed, `2` on timeout, `1` otherwise.
+@overflow(wrap)
+priv fn twx_run_write_pool(
+    pool: u64,
+    pool_len: u64,
+    out_handle: u64,
+    with_osc8: bool,
+    data_ptr: u64,
+    data_len: u64,
+    budget_ms: u32,
+) -> i32 needs { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+    if std.os.target_os() != 2u8 { return 1i32 }
+    if data_len > TWX_UNDO_CAP {
+        return 1i32
+    }
+    let req: u64 = twx_acquire_write_slot(pool, pool_len);
+    if req == 0u64 {
+        return 1i32
+    }
+    let dup_out: u64 = 0u64;
+    let proc: Option<WinPtr> = WinKernelSys.get_current_process();
+    let dup_ok: i32 = WinKernelSys.duplicate_handle(
+        proc,
+        out_handle,
+        proc,
+        mut dup_out,
+        0u32,
+        0i32,
+        TWX_DUPLICATE_SAME_ACCESS,
+    );
+    if dup_ok == 0i32 || dup_out == 0u64 {
+        twx_store(req + TWX_WREQ_STATE, TWX_WREQ_IDLE);
+        return 1i32
+    }
+    twx_store(req + TWX_WREQ_OK, 0u32);
+    rt_store_u64(req, TWX_WREQ_DUP_OUT, dup_out);
+    rt_store_u64(req, TWX_WREQ_THREAD, 0u64);
+    let _ = twx_fill_wreq_buf(req, with_osc8, data_ptr, data_len);
+    let worker_fp: u64 = std.ffi.CFn.raw(WinTermSym.write_worker());
+    let th: u64 = std.rt.WinRtSys.create_thread(
+        Option.None,
+        0u64,
+        twx_opt_ptr(worker_fp),
+        twx_opt_ptr(req),
+        0u32,
+        Option.None,
+    );
+    if th == 0u64 {
+        rt_store_u64(req, TWX_WREQ_DUP_OUT, 0u64);
+        let _ = WinKernelSys.close_handle(dup_out);
+        twx_store(req + TWX_WREQ_STATE, TWX_WREQ_IDLE);
+        return 1i32
+    }
+    rt_store_u64(req, TWX_WREQ_THREAD, th);
+    if WinKernelSys.wait_for_single_object(th, budget_ms) == TWX_WAIT_OBJECT_0 {
+        let ok: u32 = twx_load(req + TWX_WREQ_OK);
+        twx_wreq_release_idle(req);
+        return if ok != 0u32 { 0i32 } else { 1i32 }
+    }
+    let was_pending: bool = twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_PENDING, TWX_WREQ_CANCELLED);
+    let cancelled: bool = was_pending || twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_ACTIVE, TWX_WREQ_CANCELLED);
+    if !cancelled {
+        // Worker already reached DONE, closed dup_out, and published ok before our CAS.
+        let _ = WinKernelSys.wait_for_single_object(th, TWX_CANCEL_WAIT_MS.to_u32());
+        let ok: u32 = twx_load(req + TWX_WREQ_OK);
+        twx_wreq_release_idle(req);
+        return if ok != 0u32 { 0i32 } else { 2i32 }
+    }
+    let cancel_start: u64 = WinKernelSys.get_tick_count64();
+    let reaped: bool = loop (spins: u32 = 0u32) {
+        if !was_pending {
+            let _ = WinKernelSys.cancel_synchronous_io(th);
+        }
+        if twx_load(req + TWX_WREQ_STATE) == TWX_WREQ_DONE {
+            twx_wreq_release_idle(req);
+            break true
+        }
+        if WinKernelSys.get_tick_count64() - cancel_start >= TWX_CANCEL_WAIT_MS {
+            break false
+        }
+        if spins < 16u32 {
+            let _ = std.rt.WinRtSys.switch_to_thread();
+            continue(spins + 1u32)
+        } else if WinKernelSys.wait_for_single_object(th, 1u32) == TWX_WAIT_OBJECT_0 {
+            twx_wreq_release_idle(req);
+            break true
+        } else {
+            continue(spins)
+        }
+    };
+    if reaped {
+        return 2i32
+    }
+    if !was_pending {
+        let _ = WinKernelSys.cancel_synchronous_io(th);
+    }
+    if twx_cas(req + TWX_WREQ_STATE, TWX_WREQ_CANCELLED, TWX_WREQ_DETACHED) {
+        // Keep `req.thread` open for `twx_reap_pool` / `term_win_exit_arm` and stop touching `req`.
+        return 2i32
+    }
+    // Worker transitioned CANCELLED -> DONE right before our detach CAS.
+    twx_wreq_release_idle(req);
+    2i32
+}
+
+/// Replays OSC 8 close plus `undo` under a strict 250 ms write ceiling (plus bounded cancel wait),
+/// temporarily enabling `ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING` on the
+/// caller thread so a detached worker can never mutate console mode later.
+@overflow(wrap)
+priv fn twx_replay_vt_bounded(
+    base: u64,
+    out_handle: u64,
+    orig_out_mode: u32,
+    undo_ptr: u64,
+    undo_len: u64,
+) needs { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+    if std.os.target_os() != 2u8 { return }
+    let ulen: u64 = if undo_ptr != 0u64 && undo_len <= TWX_UNDO_CAP { undo_len } else { 0u64 };
+    let need_vt: bool = (orig_out_mode & TWX_VT_FLAGS) != TWX_VT_FLAGS;
+    if need_vt {
+        let _ = WinKernelSys.set_console_mode(out_handle, orig_out_mode | TWX_VT_FLAGS);
+    }
+    let _ = twx_run_write_pool(
+        base + TWX_OFF_WREQ_EXIT,
+        TWX_WREQ_EXIT_SLOTS,
+        out_handle,
+        true,
+        if ulen > 0u64 { undo_ptr } else { 0u64 },
+        ulen,
+        TWX_REPLAY_WAIT_MS,
+    );
+    if need_vt {
+        let _ = WinKernelSys.set_console_mode(out_handle, orig_out_mode);
+    }
+}
+
+@overflow(wrap)
+priv fn twx_restore_once(can_wait: bool) needs { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+    if std.os.target_os() != 2u8 {
+        return
+    }
+    let base: u64 = twx_peek_state();
+    if base == 0u64 {
+        return
+    }
+    let me: u32 = WinKernelSys.get_current_thread_id();
+    let total_wait_start: u64 = 0u64;
+    let total_wait_started: bool = false;
+    let update_wait_start: u64 = 0u64;
+    let update_wait_started: bool = false;
+    let update_spins: u32 = 0u32;
+    let restore_wait_start: u64 = 0u64;
+    let restore_wait_started: bool = false;
+    let restore_spins: u32 = 0u32;
+    let (claimed, preempted, preempted_self): (bool, bool, bool) = loop {
+        let st: u32 = twx_load(base + TWX_OFF_STATE);
+        if st == TWX_IDLE {
+            break (false, false, false)
+        }
+        // Bounded monotonic wall-clock wait for another thread's restore; return immediately on
+        // same-thread reentry to avoid self-deadlock.
+        if st == TWX_RESTORING {
+            let owner: u32 = twx_load(base + TWX_OFF_RESTORE_TID);
+            if owner != 0u32 && owner == me {
+                break (false, false, false)
+            }
+            let now: u64 = WinKernelSys.get_tick_count64();
+            if !total_wait_started {
+                total_wait_start = now;
+                total_wait_started = true;
+            }
+            if !restore_wait_started {
+                restore_wait_start = now;
+                restore_wait_started = true;
+            }
+            if now - restore_wait_start >= TWX_RESTORE_WAIT_MS || now - total_wait_start >= TWX_TOTAL_WAIT_MS {
+                break (false, false, false)
+            }
+            if restore_spins < 64u32 {
+                let _ = std.rt.WinRtSys.switch_to_thread();
+                restore_spins = restore_spins + 1u32;
+            } else {
+                WinKernelSys.sleep_ms(1u32);
+            }
+            continue()
+        }
+        // Let an in-flight console mode or VT step finish before restoring when `can_wait` holds.
+        if st == TWX_UPDATING && can_wait && twx_load(base + TWX_OFF_UPDATING_TID) != me {
+            let now: u64 = WinKernelSys.get_tick_count64();
+            if !total_wait_started {
+                total_wait_start = now;
+                total_wait_started = true;
+            }
+            if !update_wait_started {
+                update_wait_start = now;
+                update_wait_started = true;
+            }
+            if now - update_wait_start < TWX_UPDATE_WAIT_MS && now - total_wait_start < TWX_TOTAL_WAIT_MS {
+                if update_spins < 64u32 {
+                    let _ = std.rt.WinRtSys.switch_to_thread();
+                    update_spins = update_spins + 1u32;
+                } else {
+                    WinKernelSys.sleep_ms(1u32);
+                }
+                continue()
+            }
+        }
+        if twx_cas(base + TWX_OFF_STATE, st, TWX_RESTORING) {
+            twx_store(base + TWX_OFF_RESTORE_TID, me);
+            let pre: bool = st == TWX_UPDATING;
+            let pre_self: bool = pre && twx_load(base + TWX_OFF_UPDATING_TID) == me;
+            break (true, pre, pre_self)
+        }
+    };
+    if !claimed {
+        return
+    }
+    let slot: u32 = twx_load(base + TWX_OFF_SNAP_SLOT);
+    if slot == TWX_SNAP_0 || slot == TWX_SNAP_1 {
+        let s: u64 = twx_snap_at(base, (slot - 1u32).to_u64());
+        let in_h: u64 = rt_load_u64(s, TWX_SNAP_IN_HANDLE);
+        let out_h: u64 = rt_load_u64(s, TWX_SNAP_OUT_HANDLE);
+        let in_mode: u32 = twx_load_u32(s, TWX_SNAP_IN_MODE);
+        let out_mode: u32 = twx_load_u32(s, TWX_SNAP_OUT_MODE);
+        let in_cp: u32 = twx_load_u32(s, TWX_SNAP_IN_CP);
+        let out_cp: u32 = twx_load_u32(s, TWX_SNAP_OUT_CP);
+        let undo_len: u64 = rt_load_u64(s, TWX_SNAP_UNDO_LEN);
+        if twx_valid_handle(in_h) {
+            let _ = WinKernelSys.flush_console_input_buffer(in_h);
+            let _ = WinKernelSys.set_console_mode(in_h, in_mode);
+        }
+        if twx_valid_handle(out_h) {
+            let _ = WinKernelSys.set_console_mode(out_h, out_mode);
+        }
+        let _ = WinKernelSys.set_console_cp(in_cp);
+        let _ = WinKernelSys.set_console_output_cp(out_cp);
+        // Async trap hooks (`can_wait == false`) stop after restoring modes and code pages:
+        // Windows has no non-blocking console `WriteFile` and cannot safely spawn threads under
+        // arbitrary SEH or loader-lock contexts.
+        if can_wait && twx_valid_handle(out_h) {
+            let owner_th: u64 = rt_load_u64(base, TWX_OFF_OWNER_THREAD);
+            if preempted && !preempted_self && owner_th != 0u64 {
+                let _ = WinKernelSys.cancel_synchronous_io(owner_th);
+            }
+            let _ = twx_reap_all(base);
+            twx_replay_vt_bounded(base, out_h, out_mode, s + TWX_SNAP_UNDO, undo_len);
+        }
+    }
+    twx_close_owner_thread(base);
+    twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+    twx_store(base + TWX_OFF_UPDATING_TID, 0u32);
+    twx_store(base + TWX_OFF_RESTORE_TID, 0u32);
+    twx_store(base + TWX_OFF_STATE, TWX_IDLE);
+}
+
+/// Console control callback (`PHANDLER_ROUTINE`) registered via `SetConsoleCtrlHandler`.
+@target(os: "windows")
+@c_fn("blood_term_win_ctrl_handler", signal_safe: true)
+@overflow(wrap)
+priv fn twx_ctrl_handler(ctrl_type: u32) -> i32 needs { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+    if std.os.target_os() != 2u8 {
+        return 0i32
+    }
+    if twx_is_ctrl_event(ctrl_type) {
+        twx_restore_once(true);
+    }
+    0i32
+}
+
+/// Synchronous abnormal-exit restore hook overriding the runtime weak / `/alternatename` stub.
+@c_fn("blood_restore_abnormal_exit", signal_safe: true)
+priv fn twx_restore_abnormal_exit() needs { WinKernelSys, std.rt.WinRtSys, WinTermSym, TermExitSigSys } {
+    if std.os.target_os() == 2u8 {
+        twx_restore_once(true);
+    } else if std.os.target_os() < 2u8 {
+        te_restore_abnormal_exit();
+    }
+}
+
+/// Async abnormal-exit restore hook (POSIX crash signal / Windows SEH) overriding the default stub.
+@c_fn("blood_restore_abnormal_exit_async", signal_safe: true)
+priv fn twx_restore_abnormal_exit_async() needs { WinKernelSys, std.rt.WinRtSys, WinTermSym, TermExitSigSys } {
+    if std.os.target_os() == 2u8 {
+        twx_restore_once(false);
+    } else if std.os.target_os() < 2u8 {
+        te_restore_abnormal_exit_async();
+    }
+}
+
+/// Bounded inverse-sequence write used by Windows normal close and rollback so a stalled console
+/// cannot hang before `SetConsoleMode` / `SetConsoleCP` restoration. Returns `0` iff all bytes
+/// wrote, `9` (`EBADF`) on invalid handle, `22` (`EINVAL`) on null non-empty slice, `138`
+/// (`ETIMEDOUT`) on timeout, or `5` (`EIO`) otherwise.
+@overflow(wrap)
+pub fn std.os.term_win_exit_write_bounded(out_handle: u64, buf: [u8], budget_ms: u32) -> i32 needs { std.os.Libc } {
+    let len: u64 = buf.len;
+    if len == 0u64 {
+        return 0i32
+    }
+    if std.os.target_os() != 2u8 {
+        return 5i32
+    }
+    if !twx_valid_handle(out_handle) {
+        return 9i32
+    }
+    let ptr: u64 = twx_u8_slice_ptr(buf);
+    if ptr == 0u64 {
+        return 22i32
+    }
+    let out_rc: i32 = provide { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+        if false {
+            let _ = twx_write_worker(0u64);
+        }
+        let base: u64 = twx_ensure_state();
+        if base == 0u64 {
+            return 5i32
+        }
+        let start_ms: u64 = WinKernelSys.get_tick_count64();
+        let budget: u64 = budget_ms.to_u64();
+        loop (off: u64 = 0u64) {
+            if off >= len { break 0i32 }
+            let elapsed: u64 = WinKernelSys.get_tick_count64() - start_ms;
+            if off > 0u64 && elapsed >= budget {
+                break 138i32
+            }
+            let rem_ms: u32 = if elapsed >= budget { 0u32 } else { (budget - elapsed).to_u32() };
+            let rem_len: u64 = len - off;
+            let chunk: u64 = if rem_len > TWX_UNDO_CAP { TWX_UNDO_CAP } else { rem_len };
+            let rc: i32 = twx_run_write_pool(
+                base + TWX_OFF_WREQ_NORM,
+                TWX_WREQ_NORM_SLOTS,
+                out_handle,
+                false,
+                ptr + off,
+                chunk,
+                rem_ms,
+            );
+            if rc != 0i32 {
+                break if rc == 2i32 { 138i32 } else { 5i32 }
+            }
+            continue(off + chunk)
+        }
+    };
+    let _ = buf.len.black_box();
+    out_rc
+}
+
+/// Arms the Windows abnormal-exit snapshot and installs `SetConsoleCtrlHandler`, leaving state in
+/// `UPDATING` until the caller finishes switching modes and invokes `term_win_exit_end_op` (or
+/// `term_win_exit_disarm` on failure). Returns `0` on success, `1` if allocation or
+/// `SetConsoleCtrlHandler` failed (preserving `GetLastError`), `2` if already armed/updating, `3`
+/// if a trap claimed teardown during entry, or `4` if a detached write worker remained active.
+pub fn std.os.term_win_exit_arm(
+    in_handle: u64,
+    out_handle: u64,
+    in_mode: u32,
+    out_mode: u32,
+    in_cp: u32,
+    out_cp: u32,
+) -> i32 needs { std.os.Libc } {
+    term_win_exit_arm(in_handle, out_handle, in_mode, out_mode, in_cp, out_cp)
+}
+
+@overflow(wrap)
+priv fn term_win_exit_arm(
+    in_handle: u64,
+    out_handle: u64,
+    in_mode: u32,
+    out_mode: u32,
+    in_cp: u32,
+    out_cp: u32,
+) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 2u8 {
+        return 1i32
+    }
+    provide { WinKernelSys, std.rt.WinRtSys, WinTermSym, TermExitSigSys } {
+        // Keep all four `@c_fn` callbacks rooted for `close.blood` (both `@c_symbol` address-of
+        // targets and the two `rt.ll`-called abnormal-exit hooks).
+        if false {
+            let _ = twx_ctrl_handler(0u32);
+            let _ = twx_write_worker(0u64);
+            twx_restore_abnormal_exit();
+            twx_restore_abnormal_exit_async();
+        }
+        let base: u64 = twx_ensure_state();
+        if base == 0u64 {
+            return 1i32
+        }
+        let claimed: bool = loop {
+            let st: u32 = twx_load(base + TWX_OFF_STATE);
+            if st == TWX_RESTORING {
+                let _ = std.rt.WinRtSys.switch_to_thread();
+                continue()
+            }
+            if st != TWX_IDLE {
+                break false
+            }
+            if twx_cas(base + TWX_OFF_STATE, TWX_IDLE, TWX_RESTORING) {
+                twx_store(base + TWX_OFF_RESTORE_TID, WinKernelSys.get_current_thread_id());
+                break true
+            }
+        };
+        if !claimed {
+            return 2i32
+        }
+        twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+        if twx_drain_detached(base, TWX_DRAIN_WAIT_MS) != 0u64 {
+            twx_store(base + TWX_OFF_RESTORE_TID, 0u32);
+            twx_store(base + TWX_OFF_STATE, TWX_IDLE);
+            return 4i32
+        }
+        twx_snap_write_initial(base, in_handle, out_handle, in_mode, out_mode, in_cp, out_cp);
+        twx_close_owner_thread(base);
+        let proc: Option<WinPtr> = WinKernelSys.get_current_process();
+        let owner_dup: u64 = 0u64;
+        if WinKernelSys.duplicate_handle(
+            proc,
+            WinKernelSys.get_current_thread(),
+            proc,
+            mut owner_dup,
+            TWX_THREAD_TERMINATE,
+            0i32,
+            0u32,
+        ) != 0i32 {
+            rt_store_u64(base, TWX_OFF_OWNER_THREAD, owner_dup);
+        }
+        twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_0);
+        twx_store(base + TWX_OFF_UPDATING_TID, WinKernelSys.get_current_thread_id());
+        twx_store(base + TWX_OFF_RESTORE_TID, 0u32);
+        twx_store(base + TWX_OFF_STATE, TWX_UPDATING);
+        if twx_xchg(base + TWX_OFF_HANDLER_SET, 1u32) == 0u32 {
+            if WinKernelSys.set_console_ctrl_handler(Option.Some(WinTermSym.ctrl_handler()), 1i32) == 0i32 {
+                twx_store(base + TWX_OFF_HANDLER_SET, 0u32);
+                twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+                if twx_cas(base + TWX_OFF_STATE, TWX_UPDATING, TWX_RESTORING) {
+                    twx_store(base + TWX_OFF_RESTORE_TID, WinKernelSys.get_current_thread_id());
+                    twx_close_owner_thread(base);
+                    twx_store(base + TWX_OFF_UPDATING_TID, 0u32);
+                    twx_store(base + TWX_OFF_RESTORE_TID, 0u32);
+                    twx_store(base + TWX_OFF_STATE, TWX_IDLE);
+                } else {
+                    twx_wait_not_restoring(base);
+                }
+                return 1i32
+            }
+        }
+        if twx_load(base + TWX_OFF_STATE) != TWX_UPDATING {
+            twx_wait_not_restoring(base);
+            if twx_xchg(base + TWX_OFF_HANDLER_SET, 0u32) != 0u32 {
+                let _ = WinKernelSys.set_console_ctrl_handler(Option.Some(WinTermSym.ctrl_handler()), 0i32);
+            }
+            return 3i32
+        }
+        0i32
+    }
+}
+
+/// Begins a forward-only Windows console write by transitioning `ARMED -> UPDATING`.
+/// Returns `0` on success, `3` if already disarmed, updating, or restoring.
+pub fn std.os.term_win_exit_begin_op() -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 2u8 {
+        return 3i32
+    }
+    let base: u64 = twx_peek_state();
+    if base == 0u64 {
+        return 3i32
+    }
+    provide { WinKernelSys } {
+        twx_begin_op_at(base, WinKernelSys.get_current_thread_id())
+    }
+}
+
+/// Ends an arm/undo/write critical section by transitioning `UPDATING -> ARMED`.
+/// Returns `0` on success, or `3` (after waiting for any in-flight restore) if preempted.
+pub fn std.os.term_win_exit_end_op() -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 2u8 {
+        return 3i32
+    }
+    let base: u64 = twx_peek_state();
+    if base == 0u64 {
+        return 3i32
+    }
+    if twx_end_op_try(base) {
+        return 0i32
+    }
+    provide { std.rt.WinRtSys } {
+        twx_wait_not_restoring(base);
+    }
+    3i32
+}
+
+/// Publishes a complete LIFO undo byte slice into the inactive snapshot slot and leaves state in
+/// `UPDATING` until `term_win_exit_end_op`. Returns `0` on success, `1` on null non-empty slice,
+/// `2` if `buf.len > 32768`, or `3` if already disarmed or restoring.
+pub fn std.os.term_win_exit_set_undo(buf: [u8]) -> i32 needs { std.os.Libc } {
+    term_win_exit_set_undo(buf)
+}
+
+priv fn term_win_exit_set_undo(buf: [u8]) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 2u8 {
+        return 3i32
+    }
+    let len: u64 = buf.len;
+    let ptr: u64 = twx_u8_slice_ptr(buf);
+    if len > 0u64 && ptr == 0u64 {
+        return 1i32
+    }
+    if len > TWX_UNDO_CAP {
+        return 2i32
+    }
+    let base: u64 = twx_peek_state();
+    if base == 0u64 {
+        return 3i32
+    }
+    let out_rc: i32 = provide { WinKernelSys, std.rt.WinRtSys } {
+        let rc: i32 = twx_set_undo_publish(base, WinKernelSys.get_current_thread_id(), ptr, len);
+        if rc == TWX_UNDO_PREEMPTED {
+            twx_wait_not_restoring(base);
+            if twx_load(base + TWX_OFF_STATE) == TWX_IDLE {
+                twx_store(base + TWX_OFF_SNAP_SLOT, TWX_SNAP_NONE);
+            }
+            3i32
+        } else {
+            rc
+        }
+    };
+    let _ = buf.len.black_box();
+    out_rc
+}
+
+/// Coordinates normal teardown with any concurrent Windows control handler or trap hook.
+/// Returns `1` iff the caller claimed teardown, or `0` if abnormal exit already completed it.
+pub fn std.os.term_win_exit_disarm() -> i32 needs { std.os.Libc } {
+    term_win_exit_disarm()
+}
+
+priv fn term_win_exit_disarm() -> i32 needs { std.os.Libc } {
+    if std.os.target_os() != 2u8 {
+        return 0i32
+    }
+    let base: u64 = twx_peek_state();
+    if base == 0u64 {
+        return 0i32
+    }
+    provide { WinKernelSys, std.rt.WinRtSys, WinTermSym } {
+        let tid: u32 = WinKernelSys.get_current_thread_id();
+        let claimed: i32 = loop {
+            let r: i32 = twx_disarm_try(base, tid);
+            if r != TWX_DISARM_RETRY { break r }
+            let _ = std.rt.WinRtSys.switch_to_thread();
+        };
+        if twx_xchg(base + TWX_OFF_HANDLER_SET, 0u32) != 0u32 {
+            let _ = WinKernelSys.set_console_ctrl_handler(Option.Some(WinTermSym.ctrl_handler()), 0i32);
+        }
+        if claimed != 0i32 {
+            twx_close_owner_thread(base);
+            twx_store(base + TWX_OFF_UPDATING_TID, 0u32);
+            twx_store(base + TWX_OFF_RESTORE_TID, 0u32);
+            twx_store(base + TWX_OFF_STATE, TWX_IDLE);
+        }
+        claimed
+    }
+}

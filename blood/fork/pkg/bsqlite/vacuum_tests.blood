@@ -1,0 +1,340 @@
+namespace bsqlite
+
+// Targeted acceptance tests for VACUUM fast table-leaf packing,
+// sequential read window, bulk preimage reads, and deferred shrink truncation.
+
+priv fn w8_finish(move st: Statement, mut db: Database) -> Result<(), Error> needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed => .Ok(()),
+        .Failed(e) => .Err(e),
+        .WrongOwner(still) => { release_statement(move still); .Err(.Usage) },
+    }
+}
+
+test "VACUUM fragmented multi-level table, tiny cells, empty table and overflow shrink cleanly in DELETE and WAL" {
+    for mode in ["DELETE", "WAL"] {
+        provide { std.sys.MemFs } {
+            let path = "/w8-frag-$mode"
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=$mode; CREATE TABLE empty_t(id INTEGER PRIMARY KEY, x INT); CREATE TABLE tiny(id INTEGER PRIMARY KEY); CREATE TABLE big(id INTEGER PRIMARY KEY, k INT, body TEXT); CREATE INDEX big_k ON big(k);")?
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..25 { let _ = db.exec("INSERT INTO tiny VALUES($i)")? }
+            for i in 1i64..601 {
+                if i == 17 || i == 251 || i == 599 {
+                    let _ = db.exec("INSERT INTO big VALUES($i, ${i % 19}, hex(zeroblob(600)))")?
+                } else {
+                    let _ = db.exec("INSERT INTO big VALUES($i, ${i % 19}, 'pad-$i-0123456789abcdef0123456789')")?
+                }
+            }
+            let _ = db.exec("COMMIT; DELETE FROM big WHERE id % 2 = 0;")?
+            let before_pages = wr_pragma(mut db, "PRAGMA page_count")?
+            let want_sum = rs_query_int(mut db, "SELECT sum(id) FROM big")?
+            let want_cnt = rs_query_int(mut db, "SELECT count(*) FROM big")?
+            let want_idx = rs_query_int(mut db, "SELECT count(*) FROM big INDEXED BY big_k WHERE k = 7")?
+            let _ = db.exec("VACUUM MAIN")?
+            assert db.session.pager.io.batch.cap() == 0
+            assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+            let after_pages = wr_pragma(mut db, "PRAGMA page_count")?
+            assert after_pages < before_pages
+            assert rs_query_int(mut db, "SELECT count(*) FROM empty_t")? == 0
+            assert rs_query_int(mut db, "SELECT count(*) FROM tiny")? == 24
+            assert rs_query_int(mut db, "SELECT count(*) FROM big")? == want_cnt
+            assert rs_query_int(mut db, "SELECT sum(id) FROM big")? == want_sum
+            assert rs_query_int(mut db, "SELECT count(*) FROM big INDEXED BY big_k WHERE k = 7")? == want_idx
+            assert rs_query_int(mut db, "SELECT length(body) FROM big WHERE id = 17")? == 1200
+            assert rs_query_int(mut db, "SELECT length(body) FROM big WHERE id = 251")? == 1200
+            assert rs_query_int(mut db, "SELECT length(body) FROM big WHERE id = 599")? == 1200
+            assert !lp_exists("$path-journal")?
+            if mode == "DELETE" {
+                let raw = lp_read(path)?
+                assert raw.len() == after_pages.to_u64() * 512
+            }
+        }
+    }
+}
+
+priv fn w8_tail_u64(line: str) -> u64 {
+    let sp = line.len
+    while sp > 0 && line.byte(sp - 1) != ' ' { sp -= 1 }
+    let v = 0u64
+    let i = sp
+    while i < line.len {
+        let c = line.byte(i)
+        if c < '0' || c > '9' { return 0 }
+        v = v * 10 + (c - 48u8).to_u64()
+        i += 1
+    }
+    v
+}
+
+test "VACUUM deferred shrink skips untouched tail in journal, keeps sync order, and recovers trailing bytes" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let old_pages = 0i64
+            let new_pages = 0i64
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA page_size=4096; PRAGMA synchronous=FULL; CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT);")?
+                let _ = db.exec("BEGIN")?
+                // Grow past several 64 KiB sectors (16 pages/sector) so shrinking leaves untouched tail sectors.
+                for i in 1i64..2001 {
+                    let _ = db.exec("INSERT INTO t VALUES($i, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")?
+                }
+                let _ = db.exec("COMMIT; DELETE FROM t WHERE id > 50;")?
+                old_pages = wr_pragma(mut db, "PRAGMA page_count")?
+                assert old_pages > 32
+                let start = trace_lines()?.len()
+                let _ = db.exec("VACUUM MAIN")?
+                let ev = lp_events(start, ["/db", "/db-journal", "/"])?
+                let syncs = 0u64
+                let j_bytes = 0u64
+                let rm_at = ev.len()
+                let tr_at = 0u64
+                for i in 0..ev.len() {
+                    let line = ev[i]
+                    if line.starts_with("sync ") { syncs += 1 }
+                    if line.starts_with("write /db-journal ") && line != "write /db-journal 0 1" {
+                        j_bytes += w8_tail_u64(line)
+                    }
+                    if line == "remove /db-journal" { rm_at = i }
+                    if line.starts_with("trunc /db ") { tr_at = i }
+                }
+                assert syncs == 5
+                assert rm_at < ev.len() && tr_at > rm_at
+                // Header (64 KiB) + one 64 KiB sector (16 * 4104 = 65664) << full old_pages * 4104.
+                assert j_bytes > 65_536 && j_bytes <= 65_536 + 16 * 4104
+                new_pages = wr_pragma(mut db, "PRAGMA page_count")?
+                assert new_pages < 16
+            }
+
+            // Simulate power loss between journal unlink and deferred shrink truncate:
+            // extend main back to old_pages * 4096 while header still names new_pages.
+            {
+                let fd = try { std.sys.Fs.open("/db", .ReadWrite)? } catch { _ => fail Error.Io }
+                defer std.sys.close_quiet(move fd)
+                try { std.sys.Fs.truncate(fd, old_pages.to_u64() * 4096)? } catch { _ => fail Error.Io }
+            }
+
+            let r = Database.open_writer("/db", "/")?
+            defer Database.close(move r)
+            assert wr_pragma(mut r, "PRAGMA page_count")? == new_pages
+            assert rs_query_int(mut r, "SELECT count(*) FROM t")? == 50
+            assert rs_query_int(mut r, "SELECT sum(id) FROM t")? == 1275
+            // Next commit cleanly reclaims the leftover trailing bytes.
+            let _ = r.exec("INSERT INTO t VALUES(51, 'tail-reclaim')")?
+            assert rs_query_int(mut r, "SELECT count(*) FROM t")? == 51
+            assert lp_read("/db")?.len() == wr_pragma(mut r, "PRAGMA page_count")?.to_u64() * 4096
+        }
+    }
+}
+
+test "VACUUM SimFs eio_at crash at every write/sync/unlink/truncate leaves old or new rows intact" {
+    if std.os.target_os() == 2 { return }
+    let seeded = provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT, pad TEXT); CREATE INDEX tv ON t(v);")?
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..401 {
+                if i == 120 {
+                    let _ = db.exec("INSERT INTO t(v, pad) VALUES($i, hex(zeroblob(400)))")?
+                } else {
+                    let _ = db.exec("INSERT INTO t(v, pad) VALUES(${i % 23}, 'row-$i-padding-0123456789')")?
+                }
+            }
+            let _ = db.exec("COMMIT; DELETE FROM t WHERE id > 80;")?
+        }
+        std.sys.Fs.read("/db")?
+    }
+    let finished = false
+    let failed = 0u64
+    for cut in 2..200u64 {
+        if finished { break }
+        provide { std.sim.SimDisk } {
+            let done = provide { std.sys.SimFs } {
+                lp_seed("/db", seeded.view_of())?
+                let db = Database.open_writer("/db", "/")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                let ran = try db.exec("VACUUM MAIN")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                Database.close(move db)
+                ran is .Ok
+            }
+            if !done { failed += 1 }
+            finished = done
+            std.sim.Disk.crash(cut)
+            provide { std.sys.SimFs } {
+                let q = Database.open_writer("/db", "/")?
+                defer Database.close(move q)
+                assert rs_query_int(mut q, "SELECT count(*) FROM t")? == 80
+                assert rs_query_int(mut q, "SELECT sum(id) FROM t")? == 3240
+                assert rs_query_int(mut q, "SELECT seq FROM sqlite_sequence WHERE name='t'")? == 400
+                let _ = q.exec("INSERT INTO t(v, pad) VALUES(1, 'ok')")?
+                assert rs_query_int(mut q, "SELECT count(*) FROM t")? == 81
+                assert rs_query_int(mut q, "SELECT max(id) FROM t")? == 401
+                assert !std.sys.Fs.exists("/db-journal")?
+            }
+        }
+    }
+    assert finished && failed > 5
+}
+
+test "VACUUM is blocked by an active reader and preserves sqlite_sequence, user_version, indexes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/w8-meta", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=1024; PRAGMA user_version=777; PRAGMA application_id=12345; CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, k INT, name TEXT); CREATE UNIQUE INDEX tk ON t(k);")?
+        let _ = db.exec("BEGIN")?
+        for i in 1i64..121 {
+            let _ = db.exec("INSERT INTO t(k, name) VALUES($i, 'item-$i-padding-0123456789')")?
+        }
+        let _ = db.exec("COMMIT; DELETE FROM t WHERE id > 40;")?
+        let before_pages = wr_pragma(mut db, "PRAGMA page_count")?
+
+        let sel = db.prepare("SELECT id FROM t ORDER BY id")?
+        let run: Result<(), Error> = try {
+            assert sel.step(mut db)? == .Row
+            assert (try db.exec("VACUUM MAIN")) is .Err(.Busy)
+            assert page_count(db.session.pager).to_i64() == before_pages
+            let seen = 1i64
+            while sel.step(mut db)? == .Row { seen += 1 }
+            assert seen == 40
+        }
+        let fin = w8_finish(move sel, mut db)
+        if run is .Err(e) { fail e }
+        if fin is .Err(e) { fail e }
+        assert wr_pragma(mut db, "PRAGMA page_count")? == before_pages
+
+        let _ = db.exec("VACUUM MAIN")?
+        assert wr_pragma(mut db, "PRAGMA page_count")? < before_pages
+        assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+        assert wr_pragma(mut db, "PRAGMA user_version")? == 777
+        assert wr_pragma(mut db, "PRAGMA application_id")? == 12345
+        assert rs_query_int(mut db, "SELECT seq FROM sqlite_sequence WHERE name='t'")? == 120
+        assert rs_query_int(mut db, "SELECT count(*) FROM t INDEXED BY tk WHERE k BETWEEN 10 AND 20")? == 11
+        let _ = db.exec("INSERT INTO t(k, name) VALUES(999, 'next')")?
+        assert rs_query_int(mut db, "SELECT max(id) FROM t")? == 121
+    }
+}
+
+test "in-memory commit, rollback and VACUUM cleanup" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, v INT, pad TEXT);")?
+        let _ = db.exec("BEGIN")?
+        for i in 1i64..501 {
+            let _ = db.exec("INSERT INTO w VALUES($i, ${i * 3}, 'mem-pad-$i-0123456789')")?
+        }
+        let _ = db.exec("COMMIT")?
+        assert rs_query_int(mut db, "SELECT count(*) FROM w")? == 500
+        assert rs_query_int(mut db, "SELECT sum(v) FROM w")? == 375750
+
+        let _ = db.exec("BEGIN; DELETE FROM w WHERE id <= 250; ROLLBACK;")?
+        assert rs_query_int(mut db, "SELECT count(*) FROM w")? == 500
+
+        let _ = db.exec("DELETE FROM w WHERE id % 2 = 0;")?
+        let _ = db.exec("VACUUM MAIN")?
+        assert rs_query_int(mut db, "SELECT count(*) FROM w")? == 250
+        assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+    }
+}
+
+test "uj_record_run bulk preimage read handles non-resident bands with partial pool" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/w8-small", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA cache_size=24; CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT);")?
+        let _ = db.exec("BEGIN")?
+        for i in 1i64..301 {
+            let _ = db.exec("INSERT INTO t VALUES($i, 'small-pool-$i-0123456789abcdef')")?
+        }
+        let _ = db.exec("COMMIT; DELETE FROM t WHERE id % 4 != 0;")?
+        let _ = db.exec("PRAGMA synchronous=EXTRA; VACUUM MAIN;")?
+        assert wr_pragma(mut db, "PRAGMA freelist_count")? == 0
+        assert rs_query_int(mut db, "SELECT count(*) FROM t")? == 75
+        assert rs_query_int(mut db, "SELECT sum(id) FROM t")? == 11400
+    }
+}
+
+test "VACUUM NORMAL shrink retains tail preimages when crash keeps journal entry and truncated main" {
+    provide { TraceDisk } {
+        provide { std.sys.SimFs } {
+            let old_pages = 0i64
+            let new_pages = 0i64
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA page_size=4096; PRAGMA synchronous=NORMAL; CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT);")?
+                let _ = db.exec("BEGIN")?
+                for i in 1i64..2001 {
+                    let _ = db.exec("INSERT INTO t VALUES($i, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")?
+                }
+                let _ = db.exec("COMMIT; DELETE FROM t WHERE id > 50;")?
+                old_pages = wr_pragma(mut db, "PRAGMA page_count")?
+                assert old_pages > 32
+                let start = trace_lines()?.len()
+                let _ = db.exec("VACUUM MAIN")?
+                let ev = lp_events(start, ["/db", "/db-journal", "/"])?
+                let syncs = 0u64
+                for line in ev {
+                    if line.starts_with("sync ") { syncs += 1 }
+                }
+                assert syncs == 3
+                new_pages = wr_pragma(mut db, "PRAGMA page_count")?
+                assert new_pages < 16
+            }
+
+            // Drop unlanded directory updates for both default roots (0, 0) so
+            // the unlinked journal entry survives, and persist the deferred
+            // truncate of main (1).
+            let tape = std.Tape.replaying_strict([0u64, 0, 1])
+            std.sim.Disk.crash_from(mut tape)
+            assert lp_exists("/db-journal")?
+            assert std.sys.Fs.stat("/db")?.len == new_pages.to_u64() * 4096
+
+            let r = Database.open_writer("/db", "/")?
+            defer Database.close(move r)
+            assert wr_pragma(mut r, "PRAGMA page_count")? == old_pages
+            assert rs_query_int(mut r, "SELECT count(*) FROM t")? == 50
+            assert rs_query_int(mut r, "SELECT sum(id) FROM t")? == 1275
+            assert wr_text(mut r, "PRAGMA integrity_check", "ok")?
+            let _ = r.exec("INSERT INTO t VALUES(51, 'after-crash')")?
+            assert rs_query_int(mut r, "SELECT count(*) FROM t")? == 51
+            assert !lp_exists("/db-journal")?
+        }
+    }
+}
+
+test "VACUUM bulk direct reads return ResourceLimit instead of overflowing bytes_read" {
+    provide { std.sys.MemFs } {
+        let image = lp_pages(4096, 4)?
+        lp_seed("/w8-ovf", image.view_of())?
+        let p = lp_open("/w8-ovf", "/", 32)?
+        defer Pager.close(move p)
+        let ceiling = std.u64.MAX - 4095
+        let buf = std.bytes.Bytes.new()
+
+        p.bytes_read = ceiling
+        assert (try bk_warm_main(mut p, 4, mut buf)) is .Err(.ResourceLimit)
+        assert p.bytes_read == ceiling
+
+        let win = bk_win_new(p, 4)
+        assert win.enabled
+        win.last_miss = 1
+        assert (try bk_win_fetch(mut p, PageId { raw: 2 }, mut win)) is .Err(.ResourceLimit)
+        assert p.bytes_read == ceiling && win.count == 0
+
+        p.bytes_read = 0
+        let touch: Vec<u32> = [2u32]
+        let batch = uj_seal_pages(mut p, touch.view_of())?
+        p.bytes_read = ceiling
+        let armed = try arm_undo(mut p, batch, .Full)
+        abort_sealed(mut p, move batch)
+        assert armed is .Err(.ResourceLimit)
+        assert p.bytes_read == ceiling
+    }
+}

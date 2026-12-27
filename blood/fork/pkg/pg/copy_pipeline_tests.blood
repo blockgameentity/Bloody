@@ -1,0 +1,1547 @@
+/// Scripted `SimNet` tests for `COPY OUT`, `COPY IN`, and extended `Pipeline`.
+namespace pg
+
+@derive(Copy, Eq, Show)
+priv enum CopyAppErr {
+    Boom(u32),
+}
+
+priv fn srv_copy_resp(tag: u8, format: u8, cols: [u16], mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_byte(format)
+    b.push_u16_be(cols.len().to_u16())
+    for i in 0u64..cols.len() {
+        b.push_u16_be(cols[i])
+    }
+    srv_msg(tag, b.view_of(), mut out)
+}
+
+priv fn srv_copy_data(data: [u8], mut out: Vec<u8>) {
+    srv_msg('d', data, mut out)
+}
+
+priv fn srv_copy_done(mut out: Vec<u8>) {
+    let empty: [u8; 0] = []
+    srv_msg('c', empty, mut out)
+}
+
+priv fn srv_notif(pid: u32, channel: str, payload: str, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u32_be(pid)
+    b.push_str(channel)
+    b.push_byte(0u8)
+    b.push_str(payload)
+    b.push_byte(0u8)
+    srv_msg('A', b.view_of(), mut out)
+}
+
+priv fn run_copy_out_failing(mut conn: Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error, CopyAppErr } {
+    conn.copy_out("COPY t TO STDOUT", |_chunk: [u8]| -> () {
+        fail CopyAppErr.Boom(7u32)
+    })?
+}
+
+priv fn run_copy_in_failing(mut conn: Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error, CopyAppErr } {
+    let step: u64 = 0u64
+    conn.copy_in("COPY t FROM STDIN", |mut buf: Vec<u8>| -> bool {
+        if step == 0u64 {
+            step = 1u64
+            buf.push_str("1\talice\n")
+            return true
+        }
+        fail CopyAppErr.Boom(9u32)
+    })?
+}
+
+test "copy_out streams chunks, handles callback and server errors, and refuses CopyBoth" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Streaming copy_out with interleaved notice.
+            let reply: Vec<u8> = []
+            srv_copy_resp('H', 0u8, [0u16, 0u16], mut reply)
+            srv_copy_data("1\ta\n", mut reply)
+            srv_err_or_notice('N', "01000", "heads up", mut reply)
+            srv_copy_data("2\tb\n", mut reply)
+            srv_copy_done(mut reply)
+            srv_cmd_complete("COPY 2", mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+
+            let collected: Vec<Vec<u8>> = []
+            let count: u64 = conn.copy_out("COPY t TO STDOUT", |chunk: [u8]| -> () {
+                collected.push(std.slice.to_vec(chunk))
+            })?
+            assert count == 2u64
+            assert collected.len() == 2u64
+            assert collected[0u64] == std.bytes.of_str("1\ta\n")
+            assert collected[1u64] == std.bytes.of_str("2\tb\n")
+            assert conn.drain_notices().len() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            // copy_out_chunks helper.
+            let r2: Vec<u8> = []
+            srv_copy_resp('H', 0u8, [0u16], mut r2)
+            srv_copy_data("row1\n", mut r2)
+            srv_copy_done(mut r2)
+            srv_cmd_complete("COPY 1", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+            let chunks: Vec<Vec<u8>> = conn.copy_out_chunks("COPY t TO STDOUT")?
+            assert chunks.len() == 1u64 && chunks[0u64] == std.bytes.of_str("row1\n")
+            let _ = srv_read_all(sfd)?
+
+            // Error before start keeps connection open and synchronized.
+            let r3: Vec<u8> = []
+            srv_err_or_notice('E', "42P01", "missing table", mut r3)
+            srv_ready('I', mut r3)
+            srv_send(sfd, r3.view_of())
+            let e3: Result<Vec<Vec<u8>>, Error> = try conn.copy_out_chunks("COPY nope TO STDOUT")
+            assert e3 is .Err(.Server(_)) && !conn.is_closed()
+            let _ = srv_read_all(sfd)?
+
+            // Callback failure drains remaining stream and preserves CopyAppErr.
+            let r4: Vec<u8> = []
+            srv_copy_resp('H', 0u8, [0u16], mut r4)
+            srv_copy_data("a\n", mut r4)
+            srv_copy_data("b\n", mut r4)
+            srv_copy_done(mut r4)
+            srv_cmd_complete("COPY 2", mut r4)
+            srv_ready('I', mut r4)
+            srv_send(sfd, r4.view_of())
+            let got_code: u32 = try {
+                let _ = run_copy_out_failing(mut conn)?
+                0u32
+            } catch {
+                CopyAppErr.Boom(code) => code,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert got_code == 7u32 && !conn.is_closed()
+            let _ = srv_read_all(sfd)?
+
+            // Follow-up query succeeds after drained callback error.
+            let r5: Vec<u8> = []
+            srv_cmd_complete("SELECT 1", mut r5)
+            srv_ready('I', mut r5)
+            srv_send(sfd, r5.view_of())
+            assert conn.simple_query("SELECT 1")?.len() == 1u64
+        }
+
+        // CopyBoth ('W') refused and closes connection.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let r: Vec<u8> = []
+            srv_copy_resp('W', 0u8, [], mut r)
+            srv_send(sfd, r.view_of())
+            let res: Result<Vec<Vec<u8>>, Error> = try conn.copy_out_chunks("COPY t TO STDOUT")
+            assert res is .Err(.Unsupported(_)) && conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "copy_in sends CopyData and CopyDone, CopyFail on abort, and refuses CopyBoth" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Successful copy_in.
+            let reply: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16, 0u16], mut reply)
+            srv_cmd_complete("COPY 2", mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+
+            let idx: u64 = 0u64
+            let rows: u64 = conn.copy_in("COPY t FROM STDIN", |mut buf: Vec<u8>| -> bool {
+                if idx == 0u64 { idx = 1u64; buf.push_str("1\talice\n"); return true }
+                if idx == 1u64 { idx = 2u64; return true }
+                if idx == 2u64 { idx = 3u64; buf.push_str("2\tbob\n"); return true }
+                false
+            })?
+            assert rows == 2u64
+            let frames: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            // Query + CopyData + CopyData + CopyDone (no stray Sync).
+            assert frames.len() == 4u64
+            assert frames[0u64].tag == 'Q'
+            assert frames[1u64].tag == 'd' && frames[1u64].body == std.bytes.of_str("1\talice\n")
+            assert frames[2u64].tag == 'd' && frames[2u64].body == std.bytes.of_str("2\tbob\n")
+            assert frames[3u64].tag == 'c' && frames[3u64].body.len() == 0u64
+
+            // Callback failure emits CopyFail ('f') and drains to ReadyForQuery, keeping conn open.
+            let r2: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r2)
+            srv_err_or_notice('E', "57014", "COPY from stdin failed", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+            let code: u32 = try {
+                let _ = run_copy_in_failing(mut conn)?
+                0u32
+            } catch {
+                CopyAppErr.Boom(c) => c,
+                Error.Closed => 99u32,
+                e => fail e,
+            }
+            assert code == 9u32 && !conn.is_closed()
+            let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f2.len() == 3u64
+            assert f2[0u64].tag == 'Q'
+            assert f2[1u64].tag == 'd'
+            assert f2[2u64].tag == 'f'
+
+            // copy_in_chunks works cleanly afterwards.
+            let r3: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r3)
+            srv_cmd_complete("COPY 1", mut r3)
+            srv_ready('I', mut r3)
+            srv_send(sfd, r3.view_of())
+            let n3: u64 = conn.copy_in_chunks("COPY t FROM STDIN", [std.bytes.of_str("x\n")])?
+            assert n3 == 1u64
+            let _ = srv_read_all(sfd)?
+
+            // Server error after CopyDone fails cleanly and keeps conn usable.
+            let r4: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r4)
+            srv_err_or_notice('E', "22P02", "invalid input syntax", mut r4)
+            srv_ready('I', mut r4)
+            srv_send(sfd, r4.view_of())
+            let e4: Result<u64, Error> = try conn.copy_in_chunks("COPY t FROM STDIN", [std.bytes.of_str("bad\n")])
+            assert e4 is .Err(.Server(_)) && !conn.is_closed()
+        }
+
+        // Linear CopyIn push handle (open/write/finish and open/write/abort).
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            let r: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r)
+            srv_cmd_complete("COPY 1", mut r)
+            srv_ready('I', mut r)
+            srv_send(sfd, r.view_of())
+            match CopyIn.open(move conn, "COPY t FROM STDIN") {
+                CopyInOpen.Opened { writer: w } => {
+                    let wr: Result<(), Error> = try { w.write("z\n")?; .Ok(()) } catch { e => .Err(e) }
+                    if wr is .Err(e) {
+                        w.abort("write err").close()
+                        fail e
+                    }
+                    let (c2, res): (Conn, Result<u64, Error>) = w.finish()
+                    assert res == .Ok(1u64)
+                    let d1: Result<Vec<u8>, std.sys.IoError> = try srv_read_all(sfd)
+                    assert d1 is .Ok(_)
+                    // Abort path via CopyIn.abort restores Conn and sends CopyFail.
+                    let ra: Vec<u8> = []
+                    srv_copy_resp('G', 0u8, [0u16], mut ra)
+                    srv_err_or_notice('E', "57014", "aborted", mut ra)
+                    srv_ready('I', mut ra)
+                    srv_send(sfd, ra.view_of())
+                    let abort_raw: Vec<u8> = []
+                    match CopyIn.open(move c2, "COPY t FROM STDIN") {
+                        CopyInOpen.Opened { writer: wa } => {
+                            let c3: Conn = wa.abort("stop")
+                            assert !c3.is_closed()
+                            if (try srv_read_all(sfd)) is .Ok(raw) { abort_raw = move raw }
+                            // Open failure returns conn open and synchronized.
+                            let rf: Vec<u8> = []
+                            srv_err_or_notice('E', "42P01", "no table", mut rf)
+                            srv_ready('I', mut rf)
+                            srv_send(sfd, rf.view_of())
+                            match CopyIn.open(move c3, "COPY missing FROM STDIN") {
+                                CopyInOpen.Opened { writer: wb } => { wb.abort("unexpected").close(); assert false }
+                                CopyInOpen.Failed { conn: c4, error } => {
+                                    assert error is .Server(_) && !c4.is_closed()
+                                    c4.close()
+                                }
+                            }
+                        }
+                        CopyInOpen.Failed { conn: c3, .. } => {
+                            c3.close()
+                            assert false
+                        }
+                    }
+                    let fa: Vec<ClientFrame> = parse_client_frames(abort_raw.view_of())?
+                    assert fa.len() == 2u64 && fa[1u64].tag == 'f'
+                }
+                .Failed { conn: c2, .. } => {
+                    c2.close()
+                    assert false
+                }
+            }
+        }
+
+        // CopyBoth ('W') refused on copy_in and marks conn closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let r: Vec<u8> = []
+            srv_copy_resp('W', 0u8, [], mut r)
+            srv_send(sfd, r.view_of())
+            let res: Result<u64, Error> = try conn.copy_in_chunks("COPY t FROM STDIN", [])
+            assert res is .Err(.Unsupported(_)) && conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline batches behind one Sync and handles mid-pipeline error recovery" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(8u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+
+        // Empty pipeline sends nothing; discard consumes cleanly.
+        let p_disc: Pipeline = Pipeline.new()
+        assert p_disc.is_empty()
+        p_disc.add_exec("SELECT 1", [])
+        assert p_disc.len() == 1u64
+        p_disc.discard()
+
+        let empty_res: Vec<PipelineResult> = conn.run_pipeline(move Pipeline.new())?
+        assert empty_res.len() == 0u64
+        assert srv_read_all(sfd)?.len() == 0u64
+
+        // Multi-op pipeline: exec + query + exec behind a single Sync.
+        let empty: [u8; 0] = []
+        let reply: Vec<u8> = []
+        // op 0: Parse + Bind + Execute
+        srv_msg('1', empty, mut reply)
+        srv_msg('2', empty, mut reply)
+        srv_cmd_complete("INSERT 0 1", mut reply)
+        // op 1: Parse + Bind + Describe + Execute + interleaved notification
+        srv_msg('1', empty, mut reply)
+        srv_msg('2', empty, mut reply)
+        srv_row_desc_one("v", INT4, mut reply)
+        srv_notif(42u32, "ev", "ping", mut reply)
+        srv_data_row_text(.Some("99"), mut reply)
+        srv_cmd_complete("SELECT 1", mut reply)
+        // op 2: Parse + Bind + Execute
+        srv_msg('1', empty, mut reply)
+        srv_msg('2', empty, mut reply)
+        srv_cmd_complete("UPDATE 3", mut reply)
+        srv_ready('I', mut reply)
+        srv_send(sfd, reply.view_of())
+
+        let p: Pipeline = Pipeline.new()
+        p.add_exec("INSERT INTO t VALUES ($1)", [Param.text("a")])
+        p.add_query("SELECT v FROM t", [])
+        p.add_exec("UPDATE t SET v = 2", [])
+        let res: Vec<PipelineResult> = conn.run_pipeline(move p)?
+        assert res.len() == 3u64
+        assert res[0u64] == .Exec { rows_affected: 1i64 }
+        match res[1u64] {
+            .Query(qr) => {
+                assert qr.rows_affected == 1i64 && qr.rows.len() == 1u64
+                assert qr.fields[0u64].name == "v"
+            }
+            _ => assert false,
+        }
+        assert res[2u64] == .Exec { rows_affected: 3i64 }
+        assert conn.drain_notifications().len() == 1u64
+
+        let frames: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+        let syncs: u64 = 0u64
+        for i in 0u64..frames.len() {
+            if frames[i].tag == 'S' { syncs += 1u64 }
+        }
+        assert syncs == 1u64 && frames[frames.len() - 1u64].tag == 'S'
+
+        // Mid-pipeline error: op 0 succeeds, op 1 fails with 23505, op 2 is Aborted.
+        let r2: Vec<u8> = []
+        srv_msg('1', empty, mut r2)
+        srv_msg('2', empty, mut r2)
+        srv_cmd_complete("INSERT 0 1", mut r2)
+        srv_err_or_notice('E', "23505", "dup key", mut r2)
+        srv_ready('I', mut r2)
+        srv_send(sfd, r2.view_of())
+
+        let p2: Pipeline = Pipeline.new()
+        p2.add_exec("INSERT INTO t VALUES (1)", [])
+        p2.add_exec_stmt("INSERT INTO t VALUES (1)", [], 77u64, .Auto)
+        p2.add_exec("INSERT INTO t VALUES (2)", [])
+        let res2: Vec<PipelineResult> = conn.run_pipeline(move p2)?
+        assert res2.len() == 3u64
+        assert res2[0u64] == .Exec { rows_affected: 1i64 }
+        match res2[1u64] {
+            .Error(srv) => assert srv.is_unique(),
+            _ => assert false,
+        }
+        assert res2[2u64] == .Aborted
+        // Failed Parse on op 1 must not be cached.
+        assert conn.cached_stmt_count() == 0u64
+        assert !conn.is_closed()
+        let _ = srv_read_all(sfd)?
+
+        // Encoding error (NUL byte) leaves connection open and sends nothing.
+        let p_bad: Pipeline = Pipeline.new()
+        p_bad.add_exec("SELECT \0", [])
+        assert (try conn.run_pipeline(move p_bad)) is .Err(.Protocol(_))
+        assert !conn.is_closed()
+        assert srv_read_all(sfd)?.len() == 0u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline statement cache reuse, collision, 26000 invalidation, and aborted eviction" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(2u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let empty: [u8; 0] = []
+
+            // Same stmt_id repeated twice in one pipeline parses only once; colliding stmt_id runs unnamed.
+            let r1: Vec<u8> = []
+            // op 0: Parse s1 + Bind + Execute
+            srv_msg('1', empty, mut r1)
+            srv_msg('2', empty, mut r1)
+            srv_cmd_complete("INSERT 0 1", mut r1)
+            // op 1: Bind s1 + Execute (reused from op 0, no Parse!)
+            srv_msg('2', empty, mut r1)
+            srv_cmd_complete("INSERT 0 1", mut r1)
+            // op 2: collision -> Parse "" + Bind + Execute
+            srv_msg('1', empty, mut r1)
+            srv_msg('2', empty, mut r1)
+            srv_cmd_complete("INSERT 0 1", mut r1)
+            srv_ready('I', mut r1)
+            srv_send(sfd, r1.view_of())
+
+            let p1: Pipeline = Pipeline.new()
+            p1.add_exec_stmt("INSERT INTO a VALUES ($1)", [Param.text("1")], 10u64, .Auto)
+            p1.add_exec_stmt("INSERT INTO a VALUES ($1)", [Param.text("2")], 10u64, .Auto)
+            p1.add_exec_stmt("INSERT INTO b VALUES ($1)", [Param.text("3")], 10u64, .Auto)
+            let out1: Vec<PipelineResult> = conn.run_pipeline(move p1)?
+            assert out1.len() == 3u64 && conn.cached_stmt_count() == 1u64
+            let f1: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_parse_stmt(f1[0u64], "s1")?
+            assert f1[1u64].tag == 'B' && f1[2u64].tag == 'E'
+            assert f1[3u64].tag == 'B' && f1[4u64].tag == 'E'
+            assert_parse_stmt(f1[5u64], "")?
+
+            // Fill slot 2 with stmt_id 20.
+            let r_fill: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "INSERT 0 1", mut r_fill)
+            srv_send(sfd, r_fill.view_of())
+            let _ = conn.exec("INSERT INTO c VALUES (1)", [], 20u64, .Auto)?
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_all(sfd)?
+
+            // op 0 fails before op 1's eviction of s1 runs -> s1 must remain cached.
+            let r2: Vec<u8> = []
+            srv_err_or_notice('E', "42601", "syntax error", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+            let p2: Pipeline = Pipeline.new()
+            p2.add_exec("BAD SQL", [])
+            p2.add_exec_stmt("INSERT INTO d VALUES (1)", [], 30u64, .Auto)
+            let out2: Vec<PipelineResult> = conn.run_pipeline(move p2)?
+            assert out2[0u64] is .Error(_) && out2[1u64] == .Aborted
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_all(sfd)?
+
+            // Cached hit on s1 fails with 26000 -> evicted and queued Close sent in next pipeline.
+            let r3: Vec<u8> = []
+            srv_err_or_notice('E', "26000", "invalid stmt", mut r3)
+            srv_ready('I', mut r3)
+            srv_send(sfd, r3.view_of())
+            let p3: Pipeline = Pipeline.new()
+            p3.add_exec_stmt("INSERT INTO a VALUES ($1)", [Param.text("9")], 10u64, .Auto)
+            let out3: Vec<PipelineResult> = conn.run_pipeline(move p3)?
+            assert out3[0u64] is .Error(_) && conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let r4: Vec<u8> = []
+            srv_msg('3', empty, mut r4)
+            srv_msg('1', empty, mut r4)
+            srv_msg('2', empty, mut r4)
+            srv_cmd_complete("SELECT 1", mut r4)
+            srv_ready('I', mut r4)
+            srv_send(sfd, r4.view_of())
+            let p4: Pipeline = Pipeline.new()
+            p4.add_exec("SELECT 1", [])
+            let out4: Vec<PipelineResult> = conn.run_pipeline(move p4)?
+            assert out4[0u64] == .Exec { rows_affected: 1i64 }
+            let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f4[0u64], "s1")?
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline preserves FATAL before EOF and handles deferred Sync ErrorResponse" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let empty: [u8; 0] = []
+        // FATAL + EOF on an op preserves Error.Server and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let r: Vec<u8> = []
+            srv_fatal("57P01", "admin shutdown", mut r)
+            srv_send(sfd, r.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT 1", [])
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P01",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // FATAL + EOF on pending Close preserves Error.Server and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let r_fill: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_fill)
+            srv_send(sfd, r_fill.view_of())
+            let _ = conn.exec("SELECT 1", [], 5u64, .Auto)?
+            conn.clear_stmt_cache()
+
+            let r: Vec<u8> = []
+            srv_fatal("57P02", "crash shutdown", mut r)
+            srv_send(sfd, r.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT 2", [])
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P02",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // Pending Close error in run_pipeline restores unacknowledged suffix (preserving FIFO).
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            for k in 0u64..3u64 {
+                let r_fill: Vec<u8> = []
+                srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_fill)
+                srv_send(sfd, r_fill.view_of())
+                let _ = conn.exec("SELECT 1", [], 200u64 + k, .Auto)?
+                let _ = srv_read_all(sfd)?
+            }
+            conn.clear_stmt_cache()
+
+            let r_err: Vec<u8> = []
+            let empty_p: [u8] = []
+            srv_msg('3', empty_p, mut r_err)
+            srv_err_or_notice('E', "25P02", "pipe close aborted", mut r_err)
+            srv_ready('E', mut r_err)
+            srv_send(sfd, r_err.view_of())
+            let p1: Pipeline = Pipeline.new()
+            p1.add_exec("SELECT 2", [])
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p1)
+            assert res is .Err(.Server(_)) && !conn.is_closed() && conn.tx_status() == .Failed
+            let f_sent: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_sent.len() >= 3u64 && f_sent[0u64].tag == 'C' && f_sent[1u64].tag == 'C' && f_sent[2u64].tag == 'C'
+            let want1: Vec<u8> = f_sent[1u64].body.clone()
+            let want2: Vec<u8> = f_sent[2u64].body.clone()
+
+            let r_rb: Vec<u8> = []
+            srv_msg('C', b"ROLLBACK\0", mut r_rb)
+            srv_ready('I', mut r_rb)
+            srv_send(sfd, r_rb.view_of())
+            let _ = conn.simple_query("ROLLBACK")?
+            let _ = srv_read_all(sfd)?
+
+            let r_ok: Vec<u8> = []
+            srv_ext_exec_ok(2u64, true, "SELECT 1", mut r_ok)
+            srv_send(sfd, r_ok.view_of())
+            let _ = conn.exec("SELECT 3", [], 0u64, .Auto)?
+            let f_retry: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert f_retry.len() >= 3u64 && f_retry[0u64].tag == 'C' && f_retry[1u64].tag == 'C' && f_retry[2u64].tag == 'P'
+            assert std.bytes.eq(f_retry[0u64].body.view_of(), want1.view_of())
+            assert std.bytes.eq(f_retry[1u64].body.view_of(), want2.view_of())
+        }
+        // Deferred constraint ErrorResponse at Sync drains to ReadyForQuery and keeps conn open.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let r: Vec<u8> = []
+            srv_msg('1', empty, mut r)
+            srv_msg('2', empty, mut r)
+            srv_cmd_complete("INSERT 0 1", mut r)
+            srv_err_or_notice('E', "23503", "deferred fk violation", mut r)
+            srv_ready('I', mut r)
+            srv_send(sfd, r.view_of())
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("INSERT INTO child VALUES (99)", [])
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            match res {
+                .Err(.Server(srv)) => assert srv.is_foreign_key(),
+                _ => assert false,
+            }
+            assert !conn.is_closed() && conn.tx_status() == .Idle
+        }
+
+        // FATAL + EOF at Sync preserves Error.Server and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let r: Vec<u8> = []
+            srv_msg('1', empty, mut r)
+            srv_msg('2', empty, mut r)
+            srv_cmd_complete("SELECT 1", mut r)
+            srv_fatal("57P03", "cannot connect now", mut r)
+            srv_send(sfd, r.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT 1", [])
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P03",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline cache coherence across DISCARD PLANS, DEALLOCATE ALL, and same-batch 26000" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let empty: [u8; 0] = []
+
+            // op 0: named DISCARD PLANS (s1) -> cleared & queued for Close; op 1: SELECT 2 (s2) -> cached (not leaked!).
+            let r1: Vec<u8> = []
+            srv_msg('1', empty, mut r1)
+            srv_msg('2', empty, mut r1)
+            srv_cmd_complete("DISCARD PLANS", mut r1)
+            srv_msg('1', empty, mut r1)
+            srv_msg('2', empty, mut r1)
+            srv_cmd_complete("SELECT 1", mut r1)
+            srv_ready('I', mut r1)
+            srv_send(sfd, r1.view_of())
+
+            let p1: Pipeline = Pipeline.new()
+            p1.add_exec_stmt("DISCARD PLANS", [], 10u64, .Auto)
+            p1.add_exec_stmt("SELECT 2", [], 20u64, .Auto)
+            let out1: Vec<PipelineResult> = conn.run_pipeline(move p1)?
+            assert out1.len() == 2u64
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            // Next pipeline flushes Close('S', "s1") AND hits cached s2 (no Parse for s2!).
+            let r2: Vec<u8> = []
+            srv_msg('3', empty, mut r2)
+            srv_msg('2', empty, mut r2)
+            srv_cmd_complete("SELECT 1", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+            let p2: Pipeline = Pipeline.new()
+            p2.add_exec_stmt("SELECT 2", [], 20u64, .Auto)
+            let _ = conn.run_pipeline(move p2)?
+            let f2: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f2[0u64], "s1")?
+            assert f2[1u64].tag == 'B'
+
+            // op 0: DEALLOCATE ALL clears cache & pending closes; op 1: planned hit on s2 fails 26000
+            // without queuing a duplicate Close on the next pipeline.
+            let r3: Vec<u8> = []
+            srv_msg('1', empty, mut r3)
+            srv_msg('2', empty, mut r3)
+            srv_cmd_complete("DEALLOCATE ALL", mut r3)
+            srv_err_or_notice('E', "26000", "prepared statement does not exist", mut r3)
+            srv_ready('I', mut r3)
+            srv_send(sfd, r3.view_of())
+            let p3: Pipeline = Pipeline.new()
+            p3.add_exec("DEALLOCATE ALL", [])
+            p3.add_exec_stmt("SELECT 2", [], 20u64, .Auto)
+            let out3: Vec<PipelineResult> = conn.run_pipeline(move p3)?
+            assert out3[0u64] is .Exec { .. } && out3[1u64] is .Error(_)
+            assert conn.cached_stmt_count() == 0u64
+            let _ = srv_read_all(sfd)?
+
+            // Same-batch hit failing with 0A000 invalidates the statement parsed in op 0 and queues Close.
+            let r4: Vec<u8> = []
+            srv_msg('1', empty, mut r4)
+            srv_msg('2', empty, mut r4)
+            srv_cmd_complete("SELECT 1", mut r4)
+            srv_err_or_notice('E', "0A000", "cached plan must not change result type", mut r4)
+            srv_ready('I', mut r4)
+            srv_send(sfd, r4.view_of())
+            let p4: Pipeline = Pipeline.new()
+            p4.add_exec_stmt("SELECT x FROM t", [], 30u64, .Auto)
+            p4.add_exec_stmt("SELECT x FROM t", [], 30u64, .Auto)
+            let out4: Vec<PipelineResult> = conn.run_pipeline(move p4)?
+            assert out4[0u64] is .Exec { .. } && out4[1u64] is .Error(_)
+            assert conn.cached_stmt_count() == 0u64
+            let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            // No stray Close before op 0 after DEALLOCATE ALL.
+            assert_parse_stmt(f4[0u64], "s3")?
+
+            let r5: Vec<u8> = []
+            srv_msg('3', empty, mut r5)
+            srv_msg('1', empty, mut r5)
+            srv_msg('2', empty, mut r5)
+            srv_cmd_complete("SELECT 1", mut r5)
+            srv_ready('I', mut r5)
+            srv_send(sfd, r5.view_of())
+            let p5: Pipeline = Pipeline.new()
+            p5.add_exec("SELECT 1", [])
+            let _ = conn.run_pipeline(move p5)?
+            let f5: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert_close_stmt(f5[0u64], "s3")?
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline interleaves reads and writes under short_io and eagain without deadlock" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(42u64)
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 256u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let empty: [u8; 0] = []
+
+            let big_pad: str = ""
+            for _i in 0u64..128u64 {
+                big_pad.push("abcdefgh")
+            }
+            let n_ops: u64 = 6u64
+            let rep: Vec<u8> = []
+            let p: Pipeline = Pipeline.new()
+            for i in 0u64..n_ops {
+                p.add_query("SELECT $1", [Param.text(big_pad)])
+                srv_msg('1', empty, mut rep)
+                srv_msg('2', empty, mut rep)
+                srv_row_desc_one("v", TEXT, mut rep)
+                srv_data_row_text(.Some("row_${i}_${big_pad}"), mut rep)
+                srv_cmd_complete("SELECT 1", mut rep)
+            }
+            srv_ready('I', mut rep)
+            srv_send(sfd, rep.view_of())
+
+            // Enable deterministic short writes and EAGAINs during the pipelined flush.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3u64 })
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let out: Vec<PipelineResult> = match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            assert out.len() == n_ops
+            for i in 0u64..n_ops {
+                match out[i] {
+                    .Query(qr) => assert qr.rows.len() == 1u64,
+                    _ => assert false,
+                }
+            }
+            let sent: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert sent.len() == n_ops * 4u64 + 1u64
+            assert sent[sent.len() - 1u64].tag == 'S'
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "tcp_recv_nb_exact reads directly into dst without exceeding max_bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move cfd)
+            defer std.sys.Net.close_quiet(move sfd)
+            let payload: Vec<u8> = []
+            for _i in 0u64..1024u64 { payload.push_byte('x') }
+            srv_send(sfd, payload.view_of())
+            std.sys.Net.set_nonblocking(cfd, true)?
+            // Even when dst already has large spare capacity, tcp_recv_nb_exact pulls <= max_bytes directly into dst.
+            let dst: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+            let got: TryRead = tcp_recv_nb_exact(cfd, mut dst, 128u64)?
+            assert got == .Bytes(128u64) && dst.len() == 128u64
+            let dummy: AsyncInbox = new_dummy_async_inbox()
+            drain_tcp_nb_bounded(cfd, mut dst, 200u64, false, mut dummy)?
+            assert dst.len() == 200u64
+            std.sys.Net.set_nonblocking(cfd, false)?
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "tcp_read_some_nb handles zero cap, 1-byte cap, non-empty append, READ_CHUNK cap, EOF, and deadline expiry" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            let t: TcpTransport = TcpTransport.new(move cfd)
+            defer t.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            std.sys.Net.set_nonblocking(t.fd, true)?
+            let poll: Option<TcpPoll> = .None
+            defer close_opt_tcp_poll(mut poll)
+            let dst: std.bytes.Bytes = std.bytes.Bytes.new()
+
+            // Expired deadline takes precedence even for max_bytes == 0.
+            let now: u64 = std.sys.Clock.now()
+            let exp_io: Result<u64, Error> = try {
+                .Ok(tcp_read_some_nb(t, mut dst, 0, mut poll, now, .Io, "io expired")?)
+            } catch { e => .Err(e) }
+            assert exp_io is .Err(.Io(_))
+            let exp_tls: Result<u64, Error> = try {
+                .Ok(tcp_read_some_nb(t, mut dst, 1, mut poll, now, .Tls, "tls expired")?)
+            } catch { e => .Err(e) }
+            assert exp_tls is .Err(.Tls(_))
+
+            // Zero cap before deadline returns 0 immediately without polling.
+            let future: u64 = compute_deadline_ns(500u64)
+            assert tcp_read_some_nb(t, mut dst, 0, mut poll, future, .Io, "unused")? == 0
+            assert dst.len() == 0u64
+
+            // Empty socket hits WouldBlock -> opt_poll_wait_deadline -> deadline error.
+            let blk_dl: u64 = compute_deadline_ns(10u64)
+            let blk_res: Result<u64, Error> = try {
+                .Ok(tcp_read_some_nb(t, mut dst, 1, mut poll, blk_dl, .Tls, "tls blocked")?)
+            } catch { e => .Err(e) }
+            assert blk_res is .Err(.Tls(_))
+            assert std.sys.Clock.now() >= blk_dl
+
+            // Exact 1-byte cap leaves trailing bytes unread; >READ_CHUNK caps at READ_CHUNK.
+            let tail: u64 = 128u64
+            let payload: Vec<u8> = Vec.filled<u8>(2u64 + READ_CHUNK + tail, 'a')
+            payload[0u64] = 'S'
+            payload[1u64] = 'T'
+            srv_send(sfd, payload.view_of())
+
+            let dl: u64 = compute_deadline_ns(500u64)
+            assert tcp_read_some_nb(t, mut dst, 1, mut poll, dl, .Io, "unused")? == 1
+            assert dst.len() == 1u64 && dst.view_of()[0u64] == 'S'
+
+            // Appending into a non-empty dst preserves existing prefix bytes.
+            dst.push_bytes(b"PF")
+            assert tcp_read_some_nb(t, mut dst, 1, mut poll, dl, .Io, "unused")? == 1
+            assert dst.len() == 4u64 && std.bytes.eq(dst.view_of(), b"SPFT")
+
+            dst.clear()
+            let cap_n = READ_CHUNK + tail
+            assert tcp_read_some_nb(t, mut dst, cap_n, mut poll, dl, .Io, "unused")? == READ_CHUNK
+            assert dst.len() == READ_CHUNK
+
+            dst.clear()
+            assert tcp_read_some_nb(t, mut dst, READ_CHUNK, mut poll, dl, .Io, "unused")? == tail
+            assert dst.len() == tail
+
+            // Clean peer shutdown surfaces EOF as 0 without modifying dst.
+            std.sys.Net.shutdown_write(sfd)?
+            assert tcp_read_some_nb(t, mut dst, 16, mut poll, dl, .Io, "unused")? == 0
+            assert dst.len() == tail
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "pipeline flush preserves buffered FATAL on EOF and full-buffer hangup terminates without spin" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(7u64)
+        // FATAL + shutdown_write arriving mid-flush of a multi-KB batch under short_io returns Server(FATAL).
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let r: Vec<u8> = []
+            srv_fatal("57P01", "terminating mid-flush", mut r)
+            srv_send(sfd, r.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+
+            let big: str = ""
+            for _i in 0u64..512u64 { big.push("abcdefgh") }
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT $1", [Param.text(big)])
+            p.add_exec("SELECT $1", [Param.text(big)])
+
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P01",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // plain_flush_interleaved at max_pipeline_rx_bytes when peer half-closes with EAGAIN +
+        // hangup-only Poll terminates in 1 poll call (no busy-spin) without dropping Readable.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let fatal: Vec<u8> = []
+            srv_fatal("53300", "too many connections", mut fatal)
+            rx.push_bytes(fatal.view_of())
+            let cap: u64 = rx.len() + 32u64
+            while rx.len() < cap { rx.push_byte(0u8) }
+
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let saw_w_only: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+            defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let hangup = ReadyFlags { readable: false, writable: false, hangup: true, error: false }
+            let flush_res: Result<(), Error> = provide {
+                HangupOnlyPoll(calls, saw_w_only, hangup)
+            } {
+                let plain = plain_new(TcpTransport.new(move cfd))
+                defer plain_close(move plain)
+                std.sys.Net.shutdown_write(sfd)?
+                let dummy = new_dummy_async_inbox()
+                try {
+                    plain_flush_interleaved(
+                        mut plain, b"payload", mut rx, cap, false, mut dummy,
+                    )?
+                    .Ok(())
+                } catch { e => .Err(e) }
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            assert flush_res is .Err(.Io(_))
+            assert rx.len() == cap
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+            let w_only: bool = false
+            std.sync.Shared.with_mutex<bool, ()>(saw_w_only, |mut b: bool| { w_only = b })
+            assert !w_only
+        }
+
+        // Full-buffer hangup during run_pipeline over SimNet + SimPoll marks conn closed and
+        // surfaces the buffered ErrorResponse.
+        {
+            let fatal: Vec<u8> = []
+            srv_fatal("57P02", "full buffer crash", mut fatal)
+            let cap: u64 = fatal.len() + 16u64
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = cap
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+
+            let wire: Vec<u8> = fatal.clone()
+            for _i in 0u64..32u64 { wire.push_byte('Z') }
+            srv_send(sfd, wire.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+            // Fill conn.rx strictly to max_pipeline_rx_bytes before enabling 100% EAGAIN on send.
+            transport_try_drain_once(mut conn.transport, mut conn.rx, cap)
+            assert conn.rx.len() == cap
+
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT 1", [])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let res: Result<Vec<PipelineResult>, Error> = try conn.run_pipeline(move p)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P02",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // Interleaved simple_query flush preserves buffered FATAL on peer-close write error.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            let r: Vec<u8> = []
+            srv_fatal("57P01", "closed with fatal", mut r)
+            srv_send(sfd, r.view_of())
+            std.sys.Net.close_quiet(move sfd)
+            let res: Result<Vec<QueryResult>, Error> = try conn.simple_query("SELECT 1")
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P01",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+
+        // scan_buffered_server_error ignores incomplete and invalid frames safely without OOB/underflow.
+        let empty: [u8; 0] = []
+        assert scan_buffered_server_error(empty, 0u64) == .None
+        assert scan_buffered_server_error(['E', 0u8, 0u8], 0u64) == .None
+        assert scan_buffered_server_error(['E', 0u8, 0u8, 0u8, 3u8], 0u64) == .None
+        assert scan_buffered_server_error(['E', 0xffu8, 0xffu8, 0xffu8, 0xffu8], 0u64) == .None
+        assert scan_buffered_server_error(['N', 0u8, 0u8, 0u8, 4u8], 10u64) == .None
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "COPY IN drains mid-copy NoticeResponse bursts without stalling and preserves FATAL on flush EOF" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(19u64)
+        // Server emits 40 notices (>> max_pipeline_rx_bytes = 128) mid-COPY under short_io.
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 128u64
+            cfg.max_queued_notices = 64u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let start: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut start)
+            for i in 0u64..40u64 {
+                srv_err_or_notice('N', "01000", "row trigger notice ${i}", mut start)
+            }
+            srv_cmd_complete("COPY 4", mut start)
+            srv_ready('I', mut start)
+            srv_send(sfd, start.view_of())
+
+            let big_row: Vec<u8> = []
+            for _i in 0u64..256u64 { big_row.push_str("alpha,beta\n") }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 4u64 })
+            let res: Result<u64, Error> = try conn.copy_in_chunks("COPY t FROM STDIN", [big_row.clone(), big_row.clone()])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let rows: u64 = match res {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+            assert rows == 4u64
+            assert !conn.is_closed()
+            assert conn.drain_notices().len() == 40u64
+            assert conn.dropped_notices() == 0u64
+            let frames: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
+            assert frames.len() >= 3u64 && frames[0u64].tag == 'Q' && frames[frames.len() - 1u64].tag == 'c'
+            let received: Vec<u8> = []
+            for i in 1u64..(frames.len() - 1u64) {
+                assert frames[i].tag == 'd'
+                for j in 0u64..frames[i].body.len() { received.push_byte(frames[i].body[j]) }
+            }
+            let expected: Vec<u8> = big_row.clone()
+            for j in 0u64..big_row.len() { expected.push_byte(big_row[j]) }
+            assert received == expected
+        }
+
+        // COPY IN with FATAL + shutdown_write during flush preserves Error.Server and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let start: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut start)
+            srv_fatal("57P01", "copy killed by admin", mut start)
+            srv_send(sfd, start.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+
+            let big_row: Vec<u8> = []
+            for _i in 0u64..512u64 { big_row.push_str("1,2,3,4\n") }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+            let res: Result<u64, Error> = try conn.copy_in_chunks("COPY t FROM STDIN", [big_row])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P01",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv layer InterestAwareReadablePoll(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    last_interest: std.sync.Shared<std.sync.Mutex<std.sys.Interest>>,
+    clear_faults: bool,
+): std.sys.Poll needs { std.sim.NetCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.open()? }
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let kept: std.sys.Interest = interest.intersection(std.sys.Interest.of(.Readable).with(.Writable))
+        std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_interest, |mut b: std.sys.Interest| { b = kept })
+        provide { std.sys.Poll.Test } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let kept: std.sys.Interest = interest.intersection(std.sys.Interest.of(.Readable).with(.Writable))
+        std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_interest, |mut b: std.sys.Interest| { b = kept })
+        provide { std.sys.Poll.Test } { std.sys.Poll.modify(mut p, fd, token, interest)? }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1u64 })
+        let kept: std.sys.Interest = std.sys.Interest.empty()
+        std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_interest, |mut b: std.sys.Interest| { kept = b })
+        if !kept.contains(.Readable) {
+            fail std.sys.io_of(std.os.EINVAL, "missing Readable interest during interleaved flush")
+        }
+        if clear_faults { std.sim.NetCtrl.set_faults(std.sim.NetFaults.none()) }
+        out.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: 1u64 },
+            readable: true,
+            writable: false,
+            hangup: false,
+            error: false,
+        })
+        1u64
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
+    }
+}
+
+test "full-buffer flush polls Readable+Writable and fails Protocol on live-peer stall" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let cap: u64 = 64u64
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = cap
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+
+            // Live peer (no shutdown_write): fill conn.rx strictly to cap with non-error bytes.
+            let fill: Vec<u8> = []
+            for _i in 0u64..128u64 { fill.push_byte('D') }
+            srv_send(sfd, fill.view_of())
+            transport_try_drain_once(mut conn.transport, mut conn.rx, cap)
+            assert conn.rx.len() == cap
+
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let last_mask: std.sync.Shared<std.sync.Mutex<std.sys.Interest>> = std.sync.Shared.new_mutex<std.sys.Interest>(std.sys.Interest.empty())
+            defer std.sync.Shared.release_mutex<std.sys.Interest>(move last_mask)
+
+            let p: Pipeline = Pipeline.new()
+            p.add_exec("SELECT 1", [])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let res: Result<Vec<PipelineResult>, Error> = provide { InterestAwareReadablePoll(calls, last_mask, false) } {
+                try conn.run_pipeline(move p)
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+
+            match res {
+                .Err(.Protocol(msg)) => assert std.text.contains(msg, "pipeline receive buffer limit exceeded"),
+                _ => assert false,
+            }
+            assert conn.is_closed()
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+            let mask: std.sys.Interest = std.sys.Interest.empty()
+            std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_mask, |mut b: std.sys.Interest| { mask = b })
+            assert mask == std.sys.Interest.of(.Readable).with(.Writable)
+        }
+
+        // Shared flush_wait_blocked helper (used by both TCP and TLS flushes) requests
+        // Interest.of(.Readable).with(.Writable) at cap and fails Protocol immediately on readable-only wakeup.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move cfd)
+            defer std.sys.Net.close_quiet(move sfd)
+
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let last_mask: std.sync.Shared<std.sync.Mutex<std.sys.Interest>> = std.sync.Shared.new_mutex<std.sys.Interest>(std.sys.Interest.empty())
+            defer std.sync.Shared.release_mutex<std.sys.Interest>(move last_mask)
+
+            let res: Result<bool, Error> = provide { InterestAwareReadablePoll(calls, last_mask, false) } {
+                try {
+                    let poll: std.sys.Poller = open_poller_for(cfd.borrow(), std.sys.Interest.of(.Writable))?
+                    defer close_poller_quiet(mut poll)
+                    let events: Vec<std.sys.PollEvent> = []
+                    .Ok(flush_wait_blocked(cfd.borrow(), mut poll, mut events, .Full)?)
+                } catch { e => .Err(e) }
+            }
+            match res {
+                .Err(.Protocol(msg)) => assert std.text.contains(msg, "pipeline receive buffer limit exceeded"),
+                _ => assert false,
+            }
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+            let mask: std.sys.Interest = std.sys.Interest.empty()
+            std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_mask, |mut b: std.sys.Interest| { mask = b })
+            assert mask == std.sys.Interest.of(.Readable).with(.Writable)
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "extended and pipeline cache parity on aborted eviction and eviction plus 26000" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let empty: [u8; 0] = []
+        {
+            let (ec, efd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move efd)
+            defer ec.close()
+            let (pc, pfd): (Conn, std.os.Fd) = open_ready_conn(1u64)?
+            defer std.sys.Net.close_quiet(move pfd)
+            defer pc.close()
+
+            // Prime stmt_id = 10 as s1 on both connections.
+            let r_prime: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "SELECT 1", mut r_prime)
+            srv_send(efd, r_prime.view_of())
+            srv_send(pfd, r_prime.view_of())
+            let _ = ec.exec("SELECT 1", [], 10u64, .Auto)?
+            let p_prime: Pipeline = Pipeline.new()
+            p_prime.add_exec_stmt("SELECT 1", [], 10u64, .Auto)
+            let _ = pc.run_pipeline(move p_prime)?
+            assert ec.cached_stmt_count() == 1u64 && pc.cached_stmt_count() == 1u64
+            let _ = srv_read_all(efd)?
+            let _ = srv_read_all(pfd)?
+
+            // Aborted eviction on stmt_id = 20 (ErrorResponse, no CloseComplete): both keep s1 cached.
+            let r_ab: Vec<u8> = []
+            srv_err_or_notice('E', "25P02", "current transaction is aborted", mut r_ab)
+            srv_ready('I', mut r_ab)
+            srv_send(efd, r_ab.view_of())
+            srv_send(pfd, r_ab.view_of())
+            let er: Result<i64, Error> = try { .Ok(ec.exec("SELECT 2", [], 20u64, .Auto)?) } catch { e => .Err(e) }
+            assert er is .Err(.Server(_))
+            let p_ab: Pipeline = Pipeline.new()
+            p_ab.add_exec_stmt("SELECT 2", [], 20u64, .Auto)
+            let pr: Vec<PipelineResult> = pc.run_pipeline(move p_ab)?
+            assert pr.len() == 1u64 && pr[0u64] is .Error(_)
+            assert ec.cached_stmt_count() == 1u64 && pc.cached_stmt_count() == 1u64
+            let fe_ab: Vec<ClientFrame> = parse_client_frames(srv_read_all(efd)?.view_of())?
+            let fp_ab: Vec<ClientFrame> = parse_client_frames(srv_read_all(pfd)?.view_of())?
+            assert_close_stmt(fe_ab[0u64], "s1")?
+            assert_parse_stmt(fe_ab[1u64], "s2")?
+            assert_close_stmt(fp_ab[0u64], "s1")?
+            assert_parse_stmt(fp_ab[1u64], "s2")?
+
+            // Both still hit s1 (Bind first, no Parse).
+            let r_hit: Vec<u8> = []
+            srv_ext_exec_ok(0u64, false, "SELECT 1", mut r_hit)
+            srv_send(efd, r_hit.view_of())
+            srv_send(pfd, r_hit.view_of())
+            let _ = ec.exec("SELECT 1", [], 10u64, .Auto)?
+            let p_hit: Pipeline = Pipeline.new()
+            p_hit.add_exec_stmt("SELECT 1", [], 10u64, .Auto)
+            let _ = pc.run_pipeline(move p_hit)?
+            let fe_hit: Vec<ClientFrame> = parse_client_frames(srv_read_all(efd)?.view_of())?
+            let fp_hit: Vec<ClientFrame> = parse_client_frames(srv_read_all(pfd)?.view_of())?
+            assert fe_hit[0u64].tag == 'B' && fp_hit[0u64].tag == 'B'
+
+            // Successful eviction (CloseComplete) + ParseComplete + 26000 on Bind: both remove s1,
+            // skip caching s3, and queue Close("s3") for the next batch.
+            let r_26: Vec<u8> = []
+            srv_msg('3', empty, mut r_26)
+            srv_msg('1', empty, mut r_26)
+            srv_err_or_notice('E', "26000", "prepared statement does not exist", mut r_26)
+            srv_ready('I', mut r_26)
+            srv_send(efd, r_26.view_of())
+            srv_send(pfd, r_26.view_of())
+            let er26: Result<i64, Error> = try { .Ok(ec.exec("SELECT 3", [], 30u64, .Auto)?) } catch { e => .Err(e) }
+            assert er26 is .Err(.Server(_))
+            let p_26: Pipeline = Pipeline.new()
+            p_26.add_exec_stmt("SELECT 3", [], 30u64, .Auto)
+            let pr26: Vec<PipelineResult> = pc.run_pipeline(move p_26)?
+            assert pr26.len() == 1u64 && pr26[0u64] is .Error(_)
+            assert ec.cached_stmt_count() == 0u64 && pc.cached_stmt_count() == 0u64
+            let _ = srv_read_all(efd)?
+            let _ = srv_read_all(pfd)?
+
+            // Next call on both flushes Close("s3") and parses s4.
+            let r_next: Vec<u8> = []
+            srv_ext_exec_ok(1u64, true, "SELECT 1", mut r_next)
+            srv_send(efd, r_next.view_of())
+            srv_send(pfd, r_next.view_of())
+            let _ = ec.exec("SELECT 4", [], 40u64, .Auto)?
+            let p_next: Pipeline = Pipeline.new()
+            p_next.add_exec_stmt("SELECT 4", [], 40u64, .Auto)
+            let _ = pc.run_pipeline(move p_next)?
+            assert ec.cached_stmt_count() == 1u64 && pc.cached_stmt_count() == 1u64
+            let fe_next: Vec<ClientFrame> = parse_client_frames(srv_read_all(efd)?.view_of())?
+            let fp_next: Vec<ClientFrame> = parse_client_frames(srv_read_all(pfd)?.view_of())?
+            assert_close_stmt(fe_next[0u64], "s3")?
+            assert_parse_stmt(fe_next[1u64], "s4")?
+            assert_close_stmt(fp_next[0u64], "s3")?
+            assert_parse_stmt(fp_next[1u64], "s4")?
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "extended and simple query flushes interleave async drain without stalling and preserve FATAL on EOF" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        std.sim.Env.seed(23u64)
+        // Extended exec flushes drain NoticeResponse and NotificationResponse bursts under injected EAGAIN (eagain_one_in = 1).
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 128u64
+            cfg.max_queued_notices = 32u64
+            cfg.max_queued_notifications = 32u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let reply: Vec<u8> = []
+            for i in 0u64..20u64 {
+                srv_err_or_notice('N', "01000", "n${i}", mut reply)
+                srv_notif(i.to_u32(), "ch", "p${i}", mut reply)
+            }
+            srv_ext_exec_ok(0u64, true, "INSERT 0 1", mut reply)
+            srv_send(sfd, reply.view_of())
+            transport_try_drain_once(mut conn.transport, mut conn.rx, 128u64)
+            assert conn.rx.len() == 128u64
+
+            let big: str = ""
+            for _i in 0u64..512u64 { big.push("abcdefgh") }
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let last_mask: std.sync.Shared<std.sync.Mutex<std.sys.Interest>> = std.sync.Shared.new_mutex<std.sys.Interest>(std.sys.Interest.empty())
+            defer std.sync.Shared.release_mutex<std.sys.Interest>(move last_mask)
+
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let res: Result<i64, Error> = provide { InterestAwareReadablePoll(calls, last_mask, true) } {
+                try { .Ok(conn.exec("INSERT INTO t VALUES ($1)", [Param.text(big)], 0u64, .None)?) } catch { e => .Err(e) }
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let rows: i64 = match res {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+            assert rows == 1i64
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+            let mask: std.sys.Interest = std.sys.Interest.empty()
+            std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_mask, |mut b: std.sys.Interest| { mask = b })
+            assert mask == std.sys.Interest.of(.Readable).with(.Writable)
+            assert !conn.is_closed()
+            assert conn.drain_notices().len() == 20u64
+            assert conn.dropped_notices() == 0u64
+            assert conn.drain_notifications().len() == 20u64
+            assert conn.dropped_notifications() == 0u64
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            assert sent.len() > 4096u64
+            let frames: Vec<ClientFrame> = parse_client_frames(sent.view_of())?
+            assert frames.len() == 4u64 && frames[0u64].tag == 'P' && frames[1u64].tag == 'B' && frames[2u64].tag == 'E' && frames[3u64].tag == 'S'
+        }
+
+        // simple_query flushes drain NoticeResponse bursts under injected EAGAIN (eagain_one_in = 1).
+        {
+            let cfg: Config = base_cfg(0u64)
+            cfg.max_pipeline_rx_bytes = 128u64
+            cfg.max_queued_notices = 64u64
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_cfg(cfg)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            let reply: Vec<u8> = []
+            for i in 0u64..40u64 {
+                srv_err_or_notice('N', "01000", "n${i}", mut reply)
+            }
+            srv_cmd_complete("SELECT 0", mut reply)
+            srv_ready('I', mut reply)
+            srv_send(sfd, reply.view_of())
+            transport_try_drain_once(mut conn.transport, mut conn.rx, 128u64)
+            assert conn.rx.len() == 128u64
+
+            let big_sql: str = ""
+            big_sql.push("SELECT '")
+            for _i in 0u64..512u64 { big_sql.push("aaaaaaaa") }
+            big_sql.push("'")
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let last_mask: std.sync.Shared<std.sync.Mutex<std.sys.Interest>> = std.sync.Shared.new_mutex<std.sys.Interest>(std.sys.Interest.empty())
+            defer std.sync.Shared.release_mutex<std.sys.Interest>(move last_mask)
+
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let res: Result<Vec<QueryResult>, Error> = provide { InterestAwareReadablePoll(calls, last_mask, true) } {
+                try { .Ok(conn.simple_query(big_sql)?) } catch { e => .Err(e) }
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let results: Vec<QueryResult> = match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            assert results.len() == 1u64
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+            let mask: std.sys.Interest = std.sys.Interest.empty()
+            std.sync.Shared.with_mutex<std.sys.Interest, ()>(last_mask, |mut b: std.sys.Interest| { mask = b })
+            assert mask == std.sys.Interest.of(.Readable).with(.Writable)
+            assert !conn.is_closed()
+            assert conn.drain_notices().len() == 40u64
+            assert conn.dropped_notices() == 0u64
+            let sent: Vec<u8> = srv_read_all(sfd)?
+            let frames: Vec<ClientFrame> = parse_client_frames(sent.view_of())?
+            assert frames.len() == 1u64 && frames[0u64].tag == 'Q' && frames[0u64].body.len() == big_sql.len() + 1u64
+        }
+
+        // Extended exec with FATAL + shutdown_write during flush preserves Error.Server and closes conn.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            defer std.sys.Net.close_quiet(move sfd)
+            let reply: Vec<u8> = []
+            srv_fatal("57P01", "exec killed by admin", mut reply)
+            srv_send(sfd, reply.view_of())
+            std.sys.Net.shutdown_write(sfd)?
+
+            let big: str = ""
+            for _i in 0u64..512u64 { big.push("abcdefgh") }
+            let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            let last_mask: std.sync.Shared<std.sync.Mutex<std.sys.Interest>> = std.sync.Shared.new_mutex<std.sys.Interest>(std.sys.Interest.empty())
+            defer std.sync.Shared.release_mutex<std.sys.Interest>(move last_mask)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 1u64 })
+            let res: Result<i64, Error> = provide { InterestAwareReadablePoll(calls, last_mask, true) } {
+                try { .Ok(conn.exec("INSERT INTO t VALUES ($1)", [Param.text(big)], 0u64, .None)?) } catch { e => .Err(e) }
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            match res {
+                .Err(.Server(srv)) => assert srv.code == "57P01",
+                _ => assert false,
+            }
+            assert conn.is_closed()
+            assert srv_read_all(sfd)?.len() == 0u64
+            let n_calls: u64 = 0u64
+            std.sync.Shared.with_mutex<u64, ()>(calls, |mut v: u64| { n_calls = v })
+            assert n_calls == 1u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "TLS and deadline-bounded writes fail on non-writable hangup or error without spinning" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let net_state = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+        defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+        // Include readable: true to match Windows WSAPoll's WSA_POLLHUP mapping on peer FIN.
+        let hup = ReadyFlags { readable: true, writable: false, hangup: true, error: false }
+        let err = ReadyFlags { readable: false, writable: false, hangup: false, error: true }
+        let whup = ReadyFlags { readable: false, writable: true, hangup: true, error: false }
+        let cases: [(ReadyFlags, i32); 2] = [(hup, std.os.EPIPE), (err, std.os.EIO)]
+        provide { TlsWriteFaultNetCtrl(net_state) } {
+            provide { std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+                std.sim.ClockCtrl.advance(1_000_000u64)
+                let dl = compute_deadline_ns(1_000u64)
+                // Bounded plain_write_all_deadline: non-writable hangup/error fails on first wakeup; writable+hangup retries send.
+                for i in 0..3u64 {
+                    let (flags, fail_sends, code) = if i < 2 { (cases[i].0, 10u64, cases[i].1) } else { (whup, 1u64, std.os.ECONNRESET) }
+                    let (cfd, sfd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let raw = cfd.borrow().raw_fd()
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                        st = TlsWriteFaultState { client_raw: raw, fail_sends }
+                    })
+                    if flags.writable { std.sim.NetCtrl.set_faults(std.sim.NetFaults { reset_one_in: 1 }) }
+                    let calls = std.sync.Shared.new_mutex<u64>(0)
+                    defer std.sync.Shared.release_mutex<u64>(move calls)
+                    let saw_w_only = std.sync.Shared.new_mutex<bool>(false)
+                    defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+                    let res: Result<(), Error> = provide { HangupOnlyPoll(calls, saw_w_only, flags) } {
+                        let plain = plain_new(TcpTransport.new(move cfd))
+                        defer plain_close(move plain)
+                        try plain_write_all_deadline(mut plain, b"ping", dl, "write timed out")
+                    }
+                    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                    let want_msg = std.text.show(std.sys.io_of(code, if flags.writable { "" } else { "poll" }))
+                    match res { .Err(.Io(msg)) => assert msg == want_msg, _ => assert false }
+                    assert std.sync.Shared.with_mutex<u64, u64>(calls, { mut n => n }) == 1
+                    assert std.sync.Shared.with_mutex<bool, bool>(saw_w_only, { mut b => b })
+                }
+                // Untimed tcp_ssl_request_deadline (std.u64.MAX) fails on first non-writable hangup wakeup.
+                {
+                    let (cfd, sfd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    let raw = cfd.borrow().raw_fd()
+                    std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                        st = TlsWriteFaultState { client_raw: raw, fail_sends: 10 }
+                    })
+                    let calls = std.sync.Shared.new_mutex<u64>(0)
+                    defer std.sync.Shared.release_mutex<u64>(move calls)
+                    let saw_w_only = std.sync.Shared.new_mutex<bool>(false)
+                    defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+                    let ssl_req: [u8; 8] = [0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f]
+                    let res: Result<u8, Error> = provide { HangupOnlyPoll(calls, saw_w_only, hup) } {
+                        let tcp = TcpTransport.new(move cfd)
+                        defer tcp.close()
+                        try tcp_ssl_request_deadline(tcp, ssl_req, std.u64.MAX)
+                    }
+                    let want_msg = std.text.show(std.sys.io_of(std.os.EPIPE, "poll"))
+                    match res { .Err(.Io(msg)) => assert msg == want_msg, _ => assert false }
+                    assert std.sync.Shared.with_mutex<u64, u64>(calls, { mut n => n }) == 1
+                    assert std.sync.Shared.with_mutex<bool, bool>(saw_w_only, { mut b => b })
+                }
+                // tls_write_all_deadline: unbounded (mode == 0) and bounded (mode == 1).
+                for mode in 0..2u64 {
+                    for i in 0..2u64 {
+                        let (flags, code) = cases[i]
+                        let calls = std.sync.Shared.new_mutex<u64>(0)
+                        defer std.sync.Shared.release_mutex<u64>(move calls)
+                        let saw_w_only = std.sync.Shared.new_mutex<bool>(false)
+                        defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+                        std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                            st = TlsWriteFaultState {}
+                        })
+                        let res: Result<(), Error> = provide { HangupOnlyPoll(calls, saw_w_only, flags) } {
+                            let (client, server) = tls_test_pair()?
+                            let raw = client.stream.borrow_fd().raw_fd()
+                            std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                                st = TlsWriteFaultState { client_raw: raw, fail_sends: 10 }
+                            })
+                            let write_dl = if mode == 0 { std.u64.MAX } else { dl }
+                            let r = try tls_write_all_deadline(mut client, b"ping-tls", write_dl, "tls write timed out")
+                            tls_close(move client, true)
+                            server.close()
+                            r
+                        }
+                        let want_msg = std.text.show(std.sys.io_of(code, "poll"))
+                        match res { .Err(.Io(msg)) => assert msg == want_msg, _ => assert false }
+                        assert std.sync.Shared.with_mutex<u64, u64>(calls, { mut n => n }) == 1
+                        assert std.sync.Shared.with_mutex<bool, bool>(saw_w_only, { mut b => b })
+                    }
+                }
+                // Read-interested deadline waits still return true on hangup-only (and readable+hangup)
+                // for both .Readable and .Readable|.Writable so recv can observe EOF.
+                let hup_only = ReadyFlags { readable: false, writable: false, hangup: true, error: false }
+                let read_wants: [std.sys.Interest; 2] = [
+                    std.sys.Interest.of(.Readable),
+                    std.sys.Interest.of(.Readable).with(.Writable),
+                ]
+                for flags in [hup_only, hup] {
+                    for want in read_wants {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move cfd)
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let calls = std.sync.Shared.new_mutex<u64>(0)
+                        defer std.sync.Shared.release_mutex<u64>(move calls)
+                        let saw_w_only = std.sync.Shared.new_mutex<bool>(false)
+                        defer std.sync.Shared.release_mutex<bool>(move saw_w_only)
+                        let ready = provide { HangupOnlyPoll(calls, saw_w_only, flags) } {
+                            let poll = open_poller_for(cfd.borrow(), want)?
+                            defer close_poller_quiet(mut poll)
+                            let events: Vec<std.sys.PollEvent> = []
+                            poll_wait_deadline(cfd.borrow(), mut poll, mut events, want, dl)?
+                        }
+                        assert ready
+                        assert std.sync.Shared.with_mutex<u64, u64>(calls, { mut n => n }) == 1
+                        assert !std.sync.Shared.with_mutex<bool, bool>(saw_w_only, { mut b => b })
+                    }
+                }
+                assert std.sim.NetCtrl.open_socket_count() == 0u64
+            }
+        }
+    }
+}

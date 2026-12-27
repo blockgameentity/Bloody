@@ -1,0 +1,892 @@
+/// The AST half of the lint: one walk over `subject.def.exprs` and `subject.def.pats` that marks
+/// every local and closure parameter read, reports the unused ones and the locals that shadow a
+/// parameter, and records the quote temporaries the copy rules skip. `rules.blood`'s `lint_core`
+/// drives it through `walk_fn_body` and `walk_expr`.
+namespace blood.lint;
+
+@inline
+priv fn is_ignored_name(name: str) -> bool {
+    name.len == 0 || name.byte(0) == '_'
+}
+
+@overflow(wrap)
+priv fn is_quote_temp_name(name: str) -> bool {
+    if name.len < 4u64 || name.byte(0) != '_' || name.byte(1) != '_' || name.byte(2) != 'q' { return false }
+    for i in 3u64..name.len {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_quote_chain(subject: LintSubject, start: std.meta.Expr) -> bool {
+    let cur = start
+    let n = subject.def.exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= n || cur.id >= n { break false }
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Quote { .. } => break true
+            std.meta.ExprNode.Let { body, .. } => { cur = body; continue(steps + 1) }
+            std.meta.ExprNode.Block { has_tail: true, tail, .. } => { cur = tail; continue(steps + 1) }
+            _ => break false
+        }
+    }
+}
+
+/// Compact `copy` parameter range into `subject.presentation.locals` (zero `Set<str>` allocation).
+@derive(Copy)
+pub struct BodyCtx {
+    pub allowed_mask: RuleMask
+    pub track_quote: bool
+    pub has_pres: bool
+    pub locals_len: u64
+    pub param_start: u64
+    pub param_end: u64
+}
+
+@inline
+priv fn param_has_name(subject: LintSubject, ctx: BodyCtx, name: str) -> bool {
+    if ctx.param_start >= ctx.param_end { return false }
+    let Option.Some(pres) = subject.presentation else { return false }
+    for i in ctx.param_start..ctx.param_end {
+        if pres.locals[i] == name { break true }
+    } else { false }
+}
+
+priv fn check_shadow_at(subject: LintSubject, ctx: BodyCtx, local_idx: u64, fallback: str, site_id: u32, mut out: LintReport) {
+    if ctx.param_start >= ctx.param_end || !rule_on(ctx.allowed_mask, RuleId.ShadowedParam) { return }
+    if local_idx < ctx.locals_len {
+        let Option.Some(pres) = subject.presentation else { return }
+        let written = pres.locals[local_idx]
+        if is_ignored_name(written) || !param_has_name(subject, ctx, written) { return }
+        flag_finding(mut out, RuleId.ShadowedParam, subject.def_name, blood.Site.Expr { id: site_id },
+            "local binding `$written` shadows parameter `$written` in `${subject.label()}`",
+            "rename the local binding so parameter `$written` remains unambiguous")
+    } else if !is_ignored_name(fallback) && param_has_name(subject, ctx, fallback) {
+        flag_finding(mut out, RuleId.ShadowedParam, subject.def_name, blood.Site.Expr { id: site_id },
+            "local binding `$fallback` shadows parameter `$fallback` in `${subject.label()}`",
+            "rename the local binding so parameter `$fallback` remains unambiguous")
+    }
+}
+
+priv fn shadow_reads(subject: LintSubject, ctx: BodyCtx, e: std.meta.Expr, written: str, node_name: str) -> bool {
+    if e.id >= subject.def.exprs.len() { return false }
+    if subject.def.exprs[e.id] is std.meta.ExprNode.Local { name: read } { return read == node_name }
+    if subject.def.exprs[e.id] is std.meta.ExprNode.Param { index } {
+        let idx = index.to_u64()
+        if ctx.param_end < ctx.param_start || idx >= ctx.param_end - ctx.param_start { return false }
+        let i = ctx.param_start + idx
+        let Option.Some(pres) = subject.presentation else { return false }
+        return i < pres.locals.len() && pres.locals[i] == written
+    }
+    false
+}
+
+priv fn check_shadow_let_at(subject: LintSubject, ctx: BodyCtx, local_idx: u64, node_name: str, value: std.meta.Expr, site_id: u32, mut out: LintReport) {
+    if ctx.param_start >= ctx.param_end || !rule_on(ctx.allowed_mask, RuleId.ShadowedParam) { return }
+    let written = if local_idx < ctx.locals_len {
+        let Option.Some(pres) = subject.presentation else { return }
+        pres.locals[local_idx]
+    } else { node_name }
+    if is_ignored_name(written) || !param_has_name(subject, ctx, written) { return }
+    let self_copy = match landmine_copy_receiver(subject, value) {
+        Option.Some(receiver) => shadow_reads(subject, ctx, receiver, written, node_name),
+        Option.None => false,
+    }
+    if self_copy {
+        flag_finding(mut out, RuleId.ShadowedParam, subject.def_name, blood.Site.Expr { id: site_id },
+            "avoid shadowing `$written` with a copy of it — take `move $written` on single-caller sinks or copy only at the exact keep site",
+            "keep the parameter and copy once where the value is kept, or `move $written` where this definition is its only consumer")
+    } else {
+        flag_finding(mut out, RuleId.ShadowedParam, subject.def_name, blood.Site.Expr { id: site_id },
+            "local binding `$written` shadows parameter `$written` in `${subject.label()}`",
+            "rename the local binding so parameter `$written` remains unambiguous")
+    }
+}
+
+priv fn written_is_quote_temp(subject: LintSubject, ctx: BodyCtx, local_idx: u64, fallback: str) -> bool {
+    if local_idx < ctx.locals_len {
+        let Option.Some(pres) = subject.presentation else { return is_quote_temp_name(fallback) }
+        is_quote_temp_name(pres.locals[local_idx])
+    } else {
+        is_quote_temp_name(fallback)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn name_head64(name: str) -> u64 {
+    let lim = if name.len < 8u64 { name.len } else { 8u64 }
+    let w: u64 = 0
+    for i in 0..lim {
+        w = w | (name.byte(i).to_u64() << (i << 3))
+    }
+    w
+}
+
+/// `Pat` and `List` are shadow-only: they stop `mark_read`, `mark_write`, and `is_open_quote_temp`
+/// from reaching an outer binding without emitting `UnusedLocal` itself (matching named fallback
+/// arms, `for in mut`, and list comprehension binders).
+@derive(Copy)
+pub enum FrameKind { Let, Loop, ClosureParam, MutClosureParam, Pat, List }
+
+@derive(Copy)
+pub struct Frame {
+    pub name_head: u64
+    pub name_len: u32
+    pub site: u32
+    pub sub: u32
+    pub local_idx: u32
+    pub kind: FrameKind
+    pub used: bool
+    pub quote_temp: bool
+}
+
+@inline
+priv fn make_frame(name: str, site: u32, sub: u32, local_idx: u64, kind: FrameKind, quote_temp: bool) -> Frame {
+    Frame {
+        name_head: name_head64(name),
+        name_len: name.len.to_u32(),
+        site,
+        sub,
+        local_idx: if local_idx < std.u32.MAX.to_u64() { local_idx.to_u32() } else { std.u32.MAX },
+        kind,
+        used: kind is FrameKind.Pat | FrameKind.List,
+        quote_temp,
+    }
+}
+
+priv fn frame_long_name_eq(subject: LintSubject, f: Frame, name: str) -> bool {
+    if f.kind is FrameKind.Pat {
+        let pi = f.sub.to_u64()
+        if pi >= subject.def.pats.len() { return false }
+        return match subject.def.pats[pi] {
+            std.meta.PatNode.Bind { name: n } => n == name
+            std.meta.PatNode.Slice { rest, .. } => rest is Option.Some(value) && value is std.meta.SliceRest.Bind { name: n } && n == name
+            _ => false
+        }
+    }
+    let ei = f.site.to_u64()
+    if ei >= subject.def.exprs.len() { return false }
+    let si = f.sub.to_u64()
+    match subject.def.exprs[ei] {
+        std.meta.ExprNode.Let { name: n, .. } => n == name
+        std.meta.ExprNode.TailLoop { inits, .. } => si < inits.len() && inits[si].name == name
+        std.meta.ExprNode.Closure { closure } => si < closure.params.len() && closure.params[si].name == name
+        std.meta.ExprNode.List { clause: Option.Some(cl), .. } => cl.binder == name
+        _ => false
+    }
+}
+
+priv fn frame_node_name(subject: LintSubject, f: Frame) -> str {
+    if f.kind is FrameKind.Pat {
+        let pi = f.sub.to_u64()
+        if pi >= subject.def.pats.len() { return "" }
+        return match subject.def.pats[pi] {
+            std.meta.PatNode.Bind { name: n } => n.clone()
+            std.meta.PatNode.Slice { rest, .. } => {
+                if rest is Option.Some(value) && value is std.meta.SliceRest.Bind { name: n } { n.clone() } else { "" }
+            }
+            _ => ""
+        }
+    }
+    let ei = f.site.to_u64()
+    if ei >= subject.def.exprs.len() { return "" }
+    let si = f.sub.to_u64()
+    match subject.def.exprs[ei] {
+        std.meta.ExprNode.Let { name: n, .. } => n.clone()
+        std.meta.ExprNode.TailLoop { inits, .. } => if si < inits.len() { inits[si].name.clone() } else { "" }
+        std.meta.ExprNode.Closure { closure } => if si < closure.params.len() { closure.params[si].name.clone() } else { "" }
+        std.meta.ExprNode.List { clause: Option.Some(cl), .. } => cl.binder.clone()
+        _ => ""
+    }
+}
+
+@inline
+priv fn frame_matches(subject: LintSubject, f: Frame, name: str, nlen: u32, nhead: u64) -> bool {
+    if f.name_len != nlen || f.name_head != nhead { return false }
+    nlen <= 8u32 || frame_long_name_eq(subject, f, name)
+}
+
+/// Mark every open frame bound to `name` as read (takes `subject` by view — zero 640-byte `Def` copy).
+@overflow(wrap)
+priv fn mark_read(subject: LintSubject, mut frames: Vec<Frame>, name: str) {
+    let at = frames.len()
+    if at == 0 { return }
+    let nlen = name.len.to_u32()
+    let nhead = name_head64(name)
+    loop {
+        if at == 0 { break () }
+        let i = at - 1
+        let f = frames[i]
+        if frame_matches(subject, f, name, nlen, nhead) {
+            frames[i].used = true
+            if f.kind is FrameKind.Let | FrameKind.Pat | FrameKind.List { break () }
+        }
+        at = i
+    }
+}
+
+priv fn cfg_ty_is_slice(types: blood.Types, id: blood.TyId) -> bool {
+    let Option.Some(idx) = peel_sig_ty_idx(types, id) else { return false }
+    types.nodes[idx] is blood.TyNode.Slice
+}
+
+priv fn place_indexes_slice(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> bool {
+    let n = g.places.rows.len()
+    let cur = place
+    loop (steps: u64 = 0) {
+        let pi = blood.Ordinal.index(cur)
+        if steps >= 32 || pi >= n { break false }
+        let Option.Some(parent) = g.places.rows[pi].up else { break false }
+        let sn = g.places.rows[pi].steps.len()
+        let parent_i = blood.Ordinal.index(parent)
+        if sn != 0 && g.places.rows[pi].steps[sn - 1] is blood.cfg.Step.Element && parent_i < n {
+            if cfg_ty_is_slice(g.types, g.places.rows[parent_i].ty) { break true }
+        }
+        cur = parent
+        continue(steps + 1)
+    }
+}
+
+/// Lazy per-`Def` index of closure parameters checked as `Binder.Mut` while the draft AST still
+/// stores `Binder.View` (including when the driver passes the unsealed draft as `checked.def`).
+priv struct MutClosureIndex {
+    priv ready: bool = false
+    priv has_pres: bool = false
+    priv pres: Set<u32> = Set.new<u32>()
+    priv unmapped: Set<u64> = Set.new<u64>()
+    priv pres_table: Option<blood.PresLocalTable> = Option.None
+}
+
+/// Records mapped closure parameter slots from `g.closures` so hardcoded outer or layer parameter
+/// `pres_local` entries cannot trip `idx.has_pres` when `build_pres_locals` is cut.
+priv fn collect_mut_pres_locals(g: blood.cfg.Cfg, mut idx: MutClosureIndex) {
+    let param_skip = g.header.param_count.to_u64()
+    let n_locals = g.locals.rows.len()
+    for ci in 0..g.closures.rows.len() {
+        let n_params = g.closures.rows[ci].params.len()
+        for pi in 0..n_params {
+            let lid = blood.Ordinal.index(g.closures.rows[ci].params[pi])
+            if lid < param_skip || lid >= n_locals { continue }
+            let loc = g.locals.rows[lid]
+            if loc.pres_local is Option.Some(ps) && ps != std.u32.MAX && loc.role is blood.LocalRole.User {
+                idx.has_pres = true
+                if loc.binder is blood.Binder.Mut {
+                    let _ = idx.pres.insert(ps)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_unmapped_closure_ops(
+    cur: blood.cfg.Cfg,
+    closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>,
+    mut idx: MutClosureIndex,
+) {
+    let n_ops = cur.ops.rows.len()
+    let n_spans = cur.spans.rows.len()
+    let lim = if n_ops < n_spans { n_ops } else { n_spans }
+    let n_closures = closures.rows.len()
+    let n_locals = locals.rows.len()
+    for oi in 0..lim {
+        let blood.cfg.Op.Closure { closure, .. } = cur.ops.rows[oi] else { continue }
+        let Option.Some(span) = cur.spans.rows[oi] else { continue }
+        let ci = blood.Ordinal.index(closure)
+        if ci >= n_closures { continue }
+        let n_params = closures.rows[ci].params.len()
+        for pi in 0..n_params {
+            if pi > std.u32.MAX.to_u64() { break }
+            let lid = blood.Ordinal.index(closures.rows[ci].params[pi])
+            if lid < n_locals && locals.rows[lid].binder is blood.Binder.Mut && locals.rows[lid].pres_local is Option.None {
+                let _ = idx.unmapped.insert((span.to_u64() << 32) | pi)
+            }
+        }
+    }
+}
+
+priv fn collect_unmapped_closures_in(g: blood.cfg.Cfg, mut idx: MutClosureIndex) {
+    let n_locals = g.locals.rows.len()
+    let has_mut = for ci in 0..g.closures.rows.len() {
+        let n_params = g.closures.rows[ci].params.len()
+        let hit = for pi in 0..n_params {
+            let lid = blood.Ordinal.index(g.closures.rows[ci].params[pi])
+            if lid < n_locals && g.locals.rows[lid].binder is blood.Binder.Mut && g.locals.rows[lid].pres_local is Option.None {
+                break true
+            }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if !has_mut { return }
+    collect_unmapped_closure_ops(g, g.closures, g.locals, mut idx)
+    for ci in 0..g.closures.rows.len() {
+        collect_unmapped_closure_ops(g.closures.rows[ci].body, g.closures, g.locals, mut idx)
+    }
+}
+
+/// Whether closure parameter `ci` of `ExprNode.Closure` at `expr_id` (with body `body_id`) was
+/// checked as `Binder.Mut` despite carrying `Binder.View` in the draft `Def`.
+priv fn checked_closure_param_is_mut(subject: LintSubject, expr_id: u32, body_id: u64, ci: u64, mut idx: MutClosureIndex) -> bool {
+    let Option.Some(checked) = subject.checked else { return false }
+    if expr_id.to_u64() < checked.def.exprs.len() {
+        if checked.def.exprs[expr_id.to_u64()] is std.meta.ExprNode.Closure { closure: cdef } && ci < cdef.params.len() {
+            if cdef.params[ci].binder is std.meta.Binder.Mut { return true }
+        }
+    }
+    if !idx.ready {
+        // `each_checked_cfg` covers `step_cfg` (`DefKind.Layer` `let`/cleanup steps); `Checked.provides` holds `ProvideCheck` metadata only.
+        each_checked_cfg(checked, { g => collect_mut_pres_locals(g, mut idx) })
+        if !idx.has_pres {
+            each_checked_cfg(checked, { g => collect_unmapped_closures_in(g, mut idx) })
+        }
+        idx.ready = true
+    }
+    if idx.has_pres {
+        if idx.pres.len() == 0 { return false }
+        if idx.pres_table is Option.None {
+            idx.pres_table = Option.Some(blood.build_pres_locals(subject.def))
+        }
+        let Option.Some(tbl) = idx.pres_table else { return false }
+        return tbl.binder_at(expr_id.to_u64(), ci) is Option.Some(slot) && idx.pres.contains(slot)
+    }
+    body_id <= std.u32.MAX.to_u64() && ci <= std.u32.MAX.to_u64() && idx.unmapped.contains((body_id << 32) | ci)
+}
+
+/// Lazy per-`Def` index of slice-targeting assignment spans, slice-typed presentation locals, and
+/// inferred-`mut` closure parameters. All fields are scoped to one `subject.def`; never share across `Def`s.
+priv struct SliceWriteIndex {
+    priv ready: bool = false
+    priv assigns: Set<u32> = Set.new<u32>()
+    priv locals: Set<u32> = Set.new<u32>()
+    priv mut_closures: MutClosureIndex = MutClosureIndex {}
+}
+
+priv fn collect_slice_writes_in(g: blood.cfg.Cfg, fuel: u32, mut assigns: Set<u32>, mut locals: Set<u32>) {
+    let n_ops = g.ops.rows.len()
+    let n_spans = g.spans.rows.len()
+    let lim = if n_ops < n_spans { n_ops } else { n_spans }
+    for oi in 0..lim {
+        let Option.Some(span) = g.spans.rows[oi] else { continue }
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, .. } => if place_indexes_slice(g, dst) { let _ = assigns.insert(span) }
+            blood.cfg.Op.Intrinsic { row, args, .. } => {
+                if row is blood.intrinsics.IntrinsicId.BufSet && args.len() != 0 && args[0] is blood.cfg.Arg.Site { site } {
+                    let ui = blood.Ordinal.index(site)
+                    if ui < g.uses.rows.len() && place_indexes_slice(g, g.uses.rows[ui].place) { let _ = assigns.insert(span) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for loc in g.locals.rows {
+        if loc.pres_local is Option.Some(value) && value != std.u32.MAX && cfg_ty_is_slice(g.types, loc.ty) {
+            let _ = locals.insert(value)
+        }
+    }
+    if fuel == 0u32 { return }
+    for ci in 0..g.closures.rows.len() {
+        collect_slice_writes_in(g.closures.rows[ci].body, fuel - 1u32, mut assigns, mut locals)
+    }
+}
+
+priv fn def_ty_is_slice(types: Vec<std.meta.TyNode>, id: std.meta.Ty) -> bool {
+    push_ty_peel(types, id) is .Some(idx) && types[idx] is std.meta.TyNode.Slice { .. }
+}
+
+priv fn slice_call_leaf(name: str) -> bool {
+    let start = leaf_start(name)
+    str_eq_at(name, start, "slice_mut")
+        || str_eq_at(name, start, "slice_u8_mut")
+        || str_eq_at(name, start, "rt_slice_mut_at")
+        || str_eq_at(name, start, "slice_sub")
+}
+
+priv fn def_call_is_slice(subject: LintSubject, call_id: u32, callee: std.meta.Def, has_member: bool, member: str) -> bool {
+    if has_member { return slice_call_leaf(member) }
+    for o in subject.open {
+        if o is blood.Open.DotCall { expr, member: open_member } && expr == call_id {
+            return slice_call_leaf(open_member)
+        }
+    }
+    let Option.Some(at) = slot_name_idx(subject, callee) else { return false }
+    let Option.Some(pres) = subject.presentation else { return false }
+    slice_call_leaf(pres.slots[at])
+}
+
+priv fn def_expr_is_slice(subject: LintSubject, start: std.meta.Expr, fuel: u64) -> bool {
+    let cur = start
+    let n = subject.def.exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= fuel || cur.id >= n { break false }
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.ByteSlice { .. } => break true
+            std.meta.ExprNode.Call { callee, has_member, member, .. } => {
+                break def_call_is_slice(subject, cur.id.to_u32(), callee, has_member, member)
+            }
+            std.meta.ExprNode.Block { has_tail: true, tail, .. } => { cur = tail; continue(steps + 1) }
+            std.meta.ExprNode.Let { body, .. } => { cur = body; continue(steps + 1) }
+            std.meta.ExprNode.If { then_branch, else_branch, .. } => {
+                let rem = fuel - steps - 1
+                break def_expr_is_slice(subject, then_branch, rem) || def_expr_is_slice(subject, else_branch, rem)
+            }
+            _ => break false
+        }
+    }
+}
+
+priv fn frame_def_is_slice(subject: LintSubject, f: Frame) -> bool {
+    if f.kind is FrameKind.Pat | FrameKind.List { return false }
+    let site = f.site.to_u64()
+    if site >= subject.def.exprs.len() { return false }
+    match subject.def.exprs[site] {
+        std.meta.ExprNode.Let { ty, value, .. } => {
+            def_ty_is_slice(subject.def.types, ty) || def_expr_is_slice(subject, value, 16u64)
+        }
+        std.meta.ExprNode.TailLoop { inits, .. } => {
+            let sub = f.sub.to_u64()
+            if sub >= inits.len() { return false }
+            let init = inits[sub]
+            def_ty_is_slice(subject.def.types, init.ty) || def_expr_is_slice(subject, init.value, 16u64)
+        }
+        std.meta.ExprNode.Closure { closure } => {
+            let sub = f.sub.to_u64()
+            if sub >= closure.params.len() { return false }
+            let bty = match closure.params[sub].binder {
+                std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty
+            }
+            def_ty_is_slice(subject.def.types, bty)
+        }
+        _ => false
+    }
+}
+
+/// Whether an indexed assignment `place = value` writes through a slice handle rather than a local
+/// owned array/buffer, so the binding counts as read. Uses the checked CFG when present and falls
+/// back to the local's written type / slice-producing initializer on unchecked subjects.
+priv fn index_write_targets_slice(subject: LintSubject, f: Frame, assign_id: u32, mut slices: SliceWriteIndex) -> bool {
+    match subject.checked {
+        Option.Some(checked) => {
+            if !slices.ready {
+                let assigns = Set.new<u32>()
+                let locals = Set.new<u32>()
+                each_checked_cfg(checked, { g => collect_slice_writes_in(g, 16u32, mut assigns, mut locals) })
+                slices.assigns = assigns
+                slices.locals = locals
+                slices.ready = true
+            }
+            slices.assigns.contains(assign_id) || (f.local_idx != std.u32.MAX && slices.locals.contains(f.local_idx))
+        }
+        Option.None => frame_def_is_slice(subject, f),
+    }
+}
+
+@overflow(wrap)
+priv fn mark_write(subject: LintSubject, mut frames: Vec<Frame>, name: str, assign_id: u32, through_index: bool, mut slices: SliceWriteIndex) {
+    let at = frames.len()
+    if at == 0 { return }
+    let nlen = name.len.to_u32()
+    let nhead = name_head64(name)
+    loop {
+        if at == 0 { break () }
+        let i = at - 1
+        let f = frames[i]
+        if frame_matches(subject, f, name, nlen, nhead) {
+            if !f.used {
+                if f.kind is FrameKind.MutClosureParam {
+                    frames[i].used = true
+                } else if through_index && index_write_targets_slice(subject, f, assign_id, mut slices) {
+                    frames[i].used = true
+                }
+            }
+            break ()
+        }
+        at = i
+    }
+}
+
+@overflow(wrap)
+priv fn is_open_quote_temp(subject: LintSubject, frames: Vec<Frame>, name: str) -> bool {
+    let at = frames.len()
+    if at == 0 { return false }
+    let nlen = name.len.to_u32()
+    let nhead = name_head64(name)
+    loop {
+        if at == 0 { break false }
+        let i = at - 1
+        let f = frames[i]
+        if frame_matches(subject, f, name, nlen, nhead) { break f.quote_temp }
+        at = i
+    }
+}
+
+priv fn report_frame(subject: LintSubject, ctx: BodyCtx, f: Frame, mut out: LintReport) {
+    if f.used || f.kind is FrameKind.Pat | FrameKind.List { return }
+    let is_closure = f.kind is FrameKind.ClosureParam | FrameKind.MutClosureParam
+    if is_closure {
+        if !rule_on(ctx.allowed_mask, RuleId.UnusedClosureParam) { return }
+    } else if !rule_on(ctx.allowed_mask, RuleId.UnusedLocal) { return }
+    let li = f.local_idx.to_u64()
+    let display = if li < ctx.locals_len {
+        let Option.Some(pres) = subject.presentation else { return }
+        let s = pres.locals[li]
+        if is_ignored_name(s) { return }
+        s.clone()
+    } else {
+        let s = frame_node_name(subject, f)
+        if is_ignored_name(s) { return }
+        s
+    }
+    if is_closure {
+        flag_finding(mut out, RuleId.UnusedClosureParam, subject.def_name, blood.Site.Expr { id: f.site },
+            "closure parameter `$display` is never read",
+            "remove the parameter, or write it `_` or `_$display` if intentionally discarded")
+    } else {
+        flag_finding(mut out, RuleId.UnusedLocal, subject.def_name, blood.Site.Expr { id: f.site },
+            "local binding `$display` is never read",
+            "remove the binding or prefix it with `_` (`_$display`) if intentionally discarded")
+    }
+}
+
+@inline @overflow(wrap)
+priv fn close_scope(subject: LintSubject, ctx: BodyCtx, mut frames: Vec<Frame>, depth: u64, mut out: LintReport) {
+    loop {
+        if frames.len() <= depth { break () }
+        let f = frames.pop() ?? break ()
+        if !f.used { report_frame(subject, ctx, f, mut out) }
+    }
+}
+
+priv fn walk_place(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, place: std.meta.Expr, assign_id: u32, through_index: bool, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    if fuel == 0 || budget == 0 || place.id >= subject.def.exprs.len() { return }
+    budget = budget - 1
+    match subject.def.exprs[place.id] {
+        std.meta.ExprNode.Local { name } => mark_write(subject, mut frames, name, assign_id, through_index, mut slices)
+        std.meta.ExprNode.Field { base, .. } => walk_place(subject, ctx, mut cursor, base, assign_id, through_index, fuel - 1, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        std.meta.ExprNode.Index { base, index } => {
+            walk_place(subject, ctx, mut cursor, base, assign_id, true, fuel - 1, mut budget, mut frames, mut synthetic, mut slices, mut out)
+            walk_expr_in(subject, ctx, mut cursor, index, fuel - 1, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        }
+        _ => walk_expr_in(subject, ctx, mut cursor, place, fuel - 1, mut budget, mut frames, mut synthetic, mut slices, mut out)
+    }
+}
+
+priv fn walk_pat(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, p: std.meta.Pat, site_id: u32, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut out: LintReport) {
+    if fuel == 0 || budget == 0 || p.id >= subject.def.pats.len() { return }
+    budget = budget - 1
+    let next = fuel - 1
+    let pat_id = p.id.to_u32()
+    match subject.def.pats[p.id] {
+        std.meta.PatNode.Bind { name } => {
+            let li = cursor
+            cursor = li + 1
+            check_shadow_at(subject, ctx, li, name, site_id, mut out)
+            frames.push(make_frame(name, site_id, pat_id, li, FrameKind.Pat, false))
+        }
+        std.meta.PatNode.Variant { fields, .. } | std.meta.PatNode.Struct { fields, .. } => {
+            for f in fields {
+                walk_pat(subject, ctx, mut cursor, f.pat, site_id, next, mut budget, mut frames, mut out)
+            }
+        }
+        std.meta.PatNode.Const { .. } | std.meta.PatNode.Range { .. } => ()
+        std.meta.PatNode.Tuple { items } => {
+            for it in items {
+                walk_pat(subject, ctx, mut cursor, it, site_id, next, mut budget, mut frames, mut out)
+            }
+        }
+        std.meta.PatNode.Or { alts } => {
+            if alts.len() > 0 {
+                walk_pat(subject, ctx, mut cursor, alts[0], site_id, next, mut budget, mut frames, mut out)
+            }
+        }
+        std.meta.PatNode.Slice { prefix, rest, suffix } => {
+            for it in prefix {
+                walk_pat(subject, ctx, mut cursor, it, site_id, next, mut budget, mut frames, mut out)
+            }
+            if rest is Option.Some(value) && value is std.meta.SliceRest.Bind { name } {
+                let li = cursor
+                cursor = li + 1
+                check_shadow_at(subject, ctx, li, name, site_id, mut out)
+                frames.push(make_frame(name, site_id, pat_id, li, FrameKind.Pat, false))
+            }
+            for it in suffix {
+                walk_pat(subject, ctx, mut cursor, it, site_id, next, mut budget, mut frames, mut out)
+            }
+        }
+        std.meta.PatNode.Wildcard
+        | std.meta.PatNode.Lit
+        | std.meta.PatNode.Bool
+        | std.meta.PatNode.U64
+        | std.meta.PatNode.I64
+        | std.meta.PatNode.Str
+        | std.meta.PatNode.Bare => ()
+    }
+}
+
+priv fn walk_cond_chain(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, is_or: bool, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    if fuel == 0 { return }
+    let en = subject.def.exprs.len()
+    let next = fuel - 1
+    loop (cur: std.meta.Expr = e) {
+        if budget == 0 || cur.id >= en { break () }
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Is { base, pattern } if !is_or => {
+                budget = budget - 1
+                walk_expr_in(subject, ctx, mut cursor, base, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                walk_pat(subject, ctx, mut cursor, pattern, cur.id.to_u32(), next, mut budget, mut frames, mut out)
+                break ()
+            }
+            std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand } if is_or && operand.id < en && subject.def.exprs[operand.id] is std.meta.ExprNode.Is => {
+                budget = budget - 1
+                walk_cond_chain(subject, ctx, mut cursor, operand, false, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                break ()
+            }
+            std.meta.ExprNode.Binary { op, lhs, rhs } if (if is_or { op is std.meta.BinOp.Or } else { op is std.meta.BinOp.And }) => {
+                budget = budget - 1
+                walk_cond_chain(subject, ctx, mut cursor, lhs, is_or, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                continue(rhs)
+            }
+            _ => {
+                walk_expr_in(subject, ctx, mut cursor, cur, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                break ()
+            }
+        }
+    }
+}
+
+/// Walk a condition keeping `is` bindings live across `&&` and into an enclosing `if`'s then-branch.
+@inline priv fn walk_cond_and(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    walk_cond_chain(subject, ctx, mut cursor, e, false, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}
+
+/// Walk the left side of `||`, keeping directly negated `!(e is P)` bindings live for the right side.
+@inline priv fn walk_cond_or(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    walk_cond_chain(subject, ctx, mut cursor, e, true, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}
+
+priv fn walk_for_source(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, src: std.meta.ForSource, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    match src {
+        std.meta.ForSource.Range { start, end } => {
+            walk_expr_in(subject, ctx, mut cursor, start, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+            walk_expr_in(subject, ctx, mut cursor, end, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        }
+        std.meta.ForSource.Seq { seq, .. } => walk_expr_in(subject, ctx, mut cursor, seq, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+    }
+}
+
+priv fn walk_list_item(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, item: std.meta.ListItem, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    match item {
+        std.meta.ListItem.Value { expr } => walk_expr_in(subject, ctx, mut cursor, expr, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        std.meta.ListItem.Keyed { key, value } => {
+            walk_expr_in(subject, ctx, mut cursor, key, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+            walk_expr_in(subject, ctx, mut cursor, value, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        }
+    }
+}
+
+priv fn walk_quote_tree(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, tree: std.meta.QuoteTree, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    if fuel == 0 || budget == 0 { return }
+    budget = budget - 1
+    let n = fuel - 1
+    match tree {
+        std.meta.QuoteTree.Splice { expr } | std.meta.QuoteTree.Block { stmts: expr } => walk_expr_in(subject, ctx, mut cursor, expr, n, mut budget, mut frames, mut synthetic, mut slices, mut out)
+        std.meta.QuoteTree.Binary { lhs, rhs, .. } => { walk_quote_tree(subject, ctx, mut cursor, lhs, n, mut budget, mut frames, mut synthetic, mut slices, mut out); walk_quote_tree(subject, ctx, mut cursor, rhs, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+        std.meta.QuoteTree.Field { base, field } => { walk_quote_tree(subject, ctx, mut cursor, base, n, mut budget, mut frames, mut synthetic, mut slices, mut out); if field is std.meta.QuoteName.Splice { expr } { walk_expr_in(subject, ctx, mut cursor, expr, n, mut budget, mut frames, mut synthetic, mut slices, mut out) } }
+        std.meta.QuoteTree.Method { base, member, args } => { walk_quote_tree(subject, ctx, mut cursor, base, n, mut budget, mut frames, mut synthetic, mut slices, mut out); if member is std.meta.QuoteName.Splice { expr } { walk_expr_in(subject, ctx, mut cursor, expr, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }; walk_expr_in(subject, ctx, mut cursor, args, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+        std.meta.QuoteTree.Call { callee: a, args: b } | std.meta.QuoteTree.Record { ty: a, fields: b } => { walk_expr_in(subject, ctx, mut cursor, a, n, mut budget, mut frames, mut synthetic, mut slices, mut out); walk_expr_in(subject, ctx, mut cursor, b, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+        std.meta.QuoteTree.Match { scrutinee, arms } => { walk_quote_tree(subject, ctx, mut cursor, scrutinee, n, mut budget, mut frames, mut synthetic, mut slices, mut out); walk_expr_in(subject, ctx, mut cursor, arms, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+        std.meta.QuoteTree.Let { ty, value, body, .. } => { walk_expr_in(subject, ctx, mut cursor, ty, n, mut budget, mut frames, mut synthetic, mut slices, mut out); walk_quote_tree(subject, ctx, mut cursor, value, n, mut budget, mut frames, mut synthetic, mut slices, mut out); walk_quote_tree(subject, ctx, mut cursor, body, n, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+        std.meta.QuoteTree.Lit | std.meta.QuoteTree.Local => ()
+    }
+}
+
+pub fn walk_expr(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut out: LintReport) {
+    let slices = SliceWriteIndex {}
+    walk_expr_in(subject, ctx, mut cursor, e, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}
+
+priv fn walk_expr_with(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    walk_expr_in(subject, ctx, mut cursor, e, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}
+
+priv fn walk_expr_in(subject: LintSubject, ctx: BodyCtx, mut cursor: u64, e: std.meta.Expr, fuel: u64, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    if fuel == 0 { return }
+    let saved_depth = frames.len()
+    let en = subject.def.exprs.len()
+    let next = fuel - 1
+    let kids: Vec<u32> = []
+    loop (cur: std.meta.Expr = e) {
+        if budget == 0 || cur.id >= en { break () }
+        budget = budget - 1
+        let expr_id = cur.id.to_u32()
+        match subject.def.exprs[cur.id] {
+            std.meta.ExprNode.Local { name } => { if frames.len() != 0 { mark_read(subject, mut frames, name) }; break () }
+            std.meta.ExprNode.Let { value, name, body, .. } => {
+                walk_expr_in(subject, ctx, mut cursor, value, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                let li = cursor
+                cursor = li + 1
+                check_shadow_let_at(subject, ctx, li, name, value, expr_id, mut out)
+                let quote_temp = ctx.track_quote && written_is_quote_temp(subject, ctx, li, name) && is_quote_chain(subject, body)
+                frames.push(make_frame(name, expr_id, 0u32, li, FrameKind.Let, quote_temp))
+                continue(body)
+            }
+            std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+                for s in stmts { walk_expr_in(subject, ctx, mut cursor, s, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                if has_tail { continue(tail) } else { break () }
+            }
+            std.meta.ExprNode.Call { args, .. } => {
+                if ctx.track_quote && args.len() == 1 && args[0].value.id < en {
+                    if subject.def.exprs[args[0].value.id] is std.meta.ExprNode.Local { name } && is_open_quote_temp(subject, frames, name) {
+                        let _ = synthetic.insert(expr_id)
+                    }
+                }
+                for a in args { walk_expr_in(subject, ctx, mut cursor, a.value, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                break ()
+            }
+            std.meta.ExprNode.CallClosure { closure, args } => {
+                if frames.len() != 0 { mark_read(subject, mut frames, closure) }
+                for a in args { walk_expr_in(subject, ctx, mut cursor, a.value, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                break ()
+            }
+            std.meta.ExprNode.Binary { op, lhs, rhs } => {
+                if op is std.meta.BinOp.And {
+                    walk_cond_and(subject, ctx, mut cursor, lhs, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                } else if op is std.meta.BinOp.Or {
+                    walk_cond_or(subject, ctx, mut cursor, lhs, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                } else {
+                    walk_expr_in(subject, ctx, mut cursor, lhs, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                }
+                continue(rhs)
+            }
+            std.meta.ExprNode.If { cond, then_branch, else_branch } => {
+                let depth = frames.len()
+                walk_cond_and(subject, ctx, mut cursor, cond, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                walk_expr_in(subject, ctx, mut cursor, then_branch, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                close_scope(subject, ctx, mut frames, depth, mut out)
+                continue(else_branch)
+            }
+            std.meta.ExprNode.Assign { place, value } => {
+                walk_place(subject, ctx, mut cursor, place, expr_id, false, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                continue(value)
+            }
+            std.meta.ExprNode.Try { body: scrutinee, arms, .. } | std.meta.ExprNode.Match { scrutinee, arms } => {
+                walk_expr_in(subject, ctx, mut cursor, scrutinee, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                for arm in arms {
+                    let arm_depth = frames.len()
+                    let arm_id = arm.body.id.to_u32()
+                    walk_pat(subject, ctx, mut cursor, arm.pat, arm_id, next, mut budget, mut frames, mut out)
+                    if arm.has_guard { walk_expr_in(subject, ctx, mut cursor, arm.guard, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                    walk_expr_in(subject, ctx, mut cursor, arm.body, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    close_scope(subject, ctx, mut frames, arm_depth, mut out)
+                }
+                break ()
+            }
+            std.meta.ExprNode.Is { base, pattern } => {
+                walk_expr_in(subject, ctx, mut cursor, base, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                walk_pat(subject, ctx, mut cursor, pattern, expr_id, next, mut budget, mut frames, mut out)
+                break ()
+            }
+            std.meta.ExprNode.TailLoop { inits, body } => {
+                let depth = frames.len()
+                for ii in 0..inits.len() {
+                    let init = inits[ii]
+                    walk_expr_in(subject, ctx, mut cursor, init.value, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    let li = cursor
+                    cursor = li + 1
+                    check_shadow_at(subject, ctx, li, init.name, expr_id, mut out)
+                    frames.push(make_frame(init.name, expr_id, ii.to_u32(), li, FrameKind.Loop, false))
+                }
+                walk_expr_in(subject, ctx, mut cursor, body, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                close_scope(subject, ctx, mut frames, depth, mut out)
+                break ()
+            }
+            std.meta.ExprNode.For { each } => {
+                walk_for_source(subject, ctx, mut cursor, each.source, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                if each.else_body is Option.Some(value) { walk_expr_in(subject, ctx, mut cursor, value, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                walk_pat(subject, ctx, mut cursor, each.binder, expr_id, next, mut budget, mut frames, mut out)
+                continue(each.body)
+            }
+            std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
+                walk_expr_in(subject, ctx, mut cursor, value, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                if else_body is Option.Some(eb) { walk_expr_in(subject, ctx, mut cursor, eb, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                walk_pat(subject, ctx, mut cursor, pattern, expr_id, next, mut budget, mut frames, mut out)
+                continue(body)
+            }
+            std.meta.ExprNode.Closure { closure } => {
+                let depth = frames.len()
+                for ci in 0..closure.params.len() {
+                    let cp = closure.params[ci]
+                    let li = cursor
+                    cursor = li + 1
+                    let is_mut = cp.binder is std.meta.Binder.Mut
+                        || (cp.binder is std.meta.Binder.View
+                            && rule_on(ctx.allowed_mask, RuleId.UnusedClosureParam)
+                            && checked_closure_param_is_mut(subject, expr_id, closure.body.id, ci, mut slices.mut_closures))
+                    let kind = if is_mut { FrameKind.MutClosureParam } else { FrameKind.ClosureParam }
+                    frames.push(make_frame(cp.name, expr_id, ci.to_u32(), li, kind, false))
+                }
+                walk_expr_in(subject, ctx, mut cursor, closure.body, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                close_scope(subject, ctx, mut frames, depth, mut out)
+                break ()
+            }
+            std.meta.ExprNode.List { items, clause } => {
+                for item in items { walk_list_item(subject, ctx, mut cursor, item, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                if clause is Option.Some(cl) {
+                    walk_for_source(subject, ctx, mut cursor, cl.source, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    let li = cursor
+                    cursor = li + 1
+                    check_shadow_at(subject, ctx, li, cl.binder, expr_id, mut out)
+                    let depth = frames.len()
+                    frames.push(make_frame(cl.binder, expr_id, 0u32, li, FrameKind.List, false))
+                    if cl.filter is Option.Some(f) { walk_expr_in(subject, ctx, mut cursor, f, next, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+                    walk_list_item(subject, ctx, mut cursor, cl.body, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                    frames.truncate(depth)
+                }
+                break ()
+            }
+            std.meta.ExprNode.Quote { quote } => {
+                if frames.len() != 0 { mark_read(subject, mut frames, quote.builder) }
+                walk_quote_tree(subject, ctx, mut cursor, quote.tree, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                break ()
+            }
+            node => {
+                kids.clear()
+                blood.push_expr_children(mut kids, node)
+                let kn = kids.len()
+                if kn == 0 { break () }
+                for i in 0..(kn - 1) {
+                    walk_expr_in(subject, ctx, mut cursor, std.meta.Expr { id: kids[i].to_u64() }, next, mut budget, mut frames, mut synthetic, mut slices, mut out)
+                }
+                continue(std.meta.Expr { id: kids[kn - 1].to_u64() })
+            }
+        }
+    }
+    close_scope(subject, ctx, mut frames, saved_depth, mut out)
+}
+
+/// Per-subject options shared across all function/op body walks.
+@derive(Copy)
+pub struct WalkBodyOpts { pub allowed_mask: RuleMask, pub track_quote: bool, pub has_pres: bool, pub locals_len: u64 }
+
+@inline
+pub fn body_ctx(opts: WalkBodyOpts, start: u64, count: u64) -> BodyCtx {
+    let raw_end = start + count
+    let end = if raw_end < opts.locals_len { raw_end } else { opts.locals_len }
+    BodyCtx { allowed_mask: opts.allowed_mask, track_quote: opts.track_quote, has_pres: opts.has_pres, locals_len: opts.locals_len, param_start: start, param_end: end }
+}
+
+pub fn walk_fn_body(subject: LintSubject, opts: WalkBodyOpts, mut cursor: u64, func: blood.DefFn, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut out: LintReport) {
+    let slices = SliceWriteIndex {}
+    walk_fn_body_with(subject, opts, mut cursor, func, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}
+
+priv fn walk_fn_body_with(subject: LintSubject, opts: WalkBodyOpts, mut cursor: u64, func: blood.DefFn, mut budget: u64, mut frames: Vec<Frame>, mut synthetic: Set<u32>, mut slices: SliceWriteIndex, mut out: LintReport) {
+    let raw_fuel = subject.def.exprs.len() + 64u64
+    let fuel = if raw_fuel < MAX_LINT_DEPTH { raw_fuel } else { MAX_LINT_DEPTH }
+    let ctx = body_ctx(opts, cursor, func.params.len())
+    cursor = cursor + func.params.len()
+    frames.clear()
+    for pre in func.pre { walk_expr_in(subject, ctx, mut cursor, pre, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+    for post in func.post { walk_expr_in(subject, ctx, mut cursor, post, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out) }
+    walk_expr_in(subject, ctx, mut cursor, func.body, fuel, mut budget, mut frames, mut synthetic, mut slices, mut out)
+}

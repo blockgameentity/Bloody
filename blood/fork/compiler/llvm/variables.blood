@@ -1,0 +1,324 @@
+/// DWARF for --symbols. A source binder number survives lowering and relocation;
+/// the spelling comes from the same source map as the instruction locations.
+namespace compiler;
+
+priv fn dwarf_scalar(mut md: ModuleMetadata, scalar: BirScalar) -> u64 {
+    let encoding = if is_float(scalar) { "float" } else if is_signed_int(scalar) { "signed" } else { "unsigned" }
+    shared_node(mut md, "!DIBasicType(name: \"${scalar_spelling(scalar)}\", size: ${bit_width(scalar)}, encoding: DW_ATE_$encoding)")
+}
+
+priv fn dwarf_member(mut md: ModuleMetadata, mut members: str, name: str, ty: u64, bits: u64, offset: u64) {
+    let id = shared_node(mut md, "!DIDerivedType(tag: DW_TAG_member, name: \"${llvm_bytes(name)}\", baseType: !$ty, size: $bits, offset: $offset)")
+    dwarf_push_ref(mut members, id)
+}
+
+priv fn dwarf_pointer_body(elem: u64, bits: u64) -> str {
+    "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !$elem, size: $bits)"
+}
+
+priv fn dwarf_pointer(mut md: ModuleMetadata, elem: u64, bits: u64) -> u64 {
+    shared_node(mut md, dwarf_pointer_body(elem, bits))
+}
+
+priv fn dwarf_unspecified(mut md: ModuleMetadata, name: str) -> u64 {
+    shared_node(mut md, "!DIBasicType(tag: DW_TAG_unspecified_type, name: \"$name\")")
+}
+
+priv fn dwarf_label(memo: EmitMemo, def: u32) -> str {
+    memo.syms.debug_labels.get_cloned(def) ?? memo.syms.nominal_def_labels.get_cloned(def) ?? ""
+}
+
+@derive(Copy)
+priv enum DwarfArrayKind { Plain, Vector }
+
+priv fn dwarf_array_body(mut md: ModuleMetadata, elem: u64, len: u32, bits: u64, kind: DwarfArrayKind) -> str {
+    let range = shared_node(mut md, "!DISubrange(count: $len, lowerBound: 0)")
+    let flags = if kind is .Vector { ", flags: DIFlagVector" } else { "" }
+    "!DICompositeType(tag: DW_TAG_array_type, baseType: !$elem, size: $bits$flags, elements: !{!$range})"
+}
+
+priv fn dwarf_push_ref(mut list: str, id: u64) {
+    if list.len() > 0 { list.push(", ") }
+    list.push("!$id")
+}
+
+priv fn dwarf_composite_body(tag: str, name: str, bits: u64, members: str) -> str {
+    "!DICompositeType(tag: DW_TAG_$tag, name: \"${llvm_bytes(name)}\", size: $bits, elements: !{$members})"
+}
+
+/// DWARF type for a 32-bit compacted transparent `u64` handle (or nested fixed array of them)
+/// inside a `@repr(C)` or `@repr(C, union)` record (`compact_c_words`). Kept in `compact`
+/// (keyed by handle `def`) rather than `dwarf_type`'s `types` cache so standalone 64-bit Blood
+/// values keep their 64-bit size while repeated compact handles and arrays still deduplicate.
+priv fn dwarf_compact_c_type(mut md: ModuleMetadata, m: BirModule, memo: EmitMemo, mut compact: Map<u32, u64>, ty: u32, depth: u64) -> (u64, Option<u64>) {
+    if depth >= 64 || ty.to_u64() >= m.types.len() {
+        return (dwarf_unspecified(mut md, "unknown"), .None)
+    }
+    match m.types[ty.to_u64()] {
+        .Array { elem, len } => {
+            let (child, elem_bits_opt) = dwarf_compact_c_type(mut md, m, memo, mut compact, elem, depth + 1)
+            let .Some(elem_bits) = elem_bits_opt else { return (child, .None) }
+            let .Some(bits) = checked_mul(elem_bits, len.to_u64()) else {
+                return (dwarf_unspecified(mut md, "oversized"), .None)
+            }
+            let body = dwarf_array_body(mut md, child, len, bits, .Plain)
+            (shared_node(mut md, body), .Some(bits))
+        }
+        .Struct { def } => {
+            let word_bits = bit_width(.U32)
+            if compact.get_cloned(def) is .Some(id) { return (id, .Some(word_bits)) }
+            let .Some(row) = memo_struct_row(memo.abi, def) else {
+                return (dwarf_unspecified(mut md, "unknown"), .None)
+            }
+            let s = m.structs[row.to_u64()]
+            if s.fields.len() == 0 { return (dwarf_unspecified(mut md, "unknown"), .None) }
+            let members = ""
+            let word = dwarf_scalar(mut md, .U32)
+            dwarf_member(mut md, mut members, s.fields[0].name, word, word_bits, 0)
+            let id = shared_node(mut md, dwarf_composite_body("structure_type", dwarf_label(memo, def), word_bits, members))
+            compact.insert(def, id)
+            (id, .Some(word_bits))
+        }
+        _ => (dwarf_unspecified(mut md, "unknown"), .None)
+    }
+}
+
+/// Emits non-distinct `!DICompositeType` metadata (via [[shared_node]]) for acyclic types so LLVM
+/// deduplicates identical composite graphs across per-unit compile units using `DW_FORM_ref_addr`
+/// instead of repeating every struct per function. `DW_TAG_member` omits `scope:` (DWARF nesting
+/// comes from `elements: !{...}`). Every active compound type (including `buf`/`slice`/array/view
+/// wrappers) is tracked in `visiting` and checked before `depth >= 64`; when a type is actually
+/// re-entered, it lazily reserves a node slot and fills it as `distinct` with the full definition
+/// so every recursive edge (including a wrapper entered near the depth limit) points at the exact
+/// definition while keeping all acyclic types structurally uniqued. Omitting ODR `identifier:`
+/// avoids merging distinct nominal types that share a structural `LayoutHash` under ThinLTO/FullLTO.
+/// Uses the ABI plan's source-indexed offsets even when memory order differs.
+/// Leaves representations without a field model (e.g. niche enums) opaque.
+priv fn dwarf_type(mut md: ModuleMetadata, m: BirModule, mut memo: EmitMemo, mut types: Map<u32, u64>, mut compact: Map<u32, u64>, mut visiting: Map<u32, Option<u64>>, ty: u32, depth: u64) -> u64 {
+    if types.get_cloned(ty) is .Some(id) { return id }
+    if ty.to_u64() >= m.types.len() { return dwarf_unspecified(mut md, "unknown") }
+    if visiting.get_cloned(ty) is .Some(existing) {
+        if existing is .Some(rid) { return rid }
+        let rid = next_node(md)
+        md.nodes.push("")
+        visiting.insert(ty, .Some(rid))
+        return rid
+    }
+    if depth >= 64 { return dwarf_unspecified(mut md, "unknown") }
+    let node = m.types[ty.to_u64()]
+    if node is .Scalar { scalar } { return dwarf_scalar(mut md, scalar) }
+    if node is .Bool { return shared_node(mut md, "!DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)") }
+    let layout = type_layout(m, mut memo.abi, ty) ?? return dwarf_unspecified(mut md, "unknown")
+    if layout.size > std.u64.MAX / 8 { return dwarf_unspecified(mut md, "oversized") }
+    let bits = layout.size * 8
+    let ptr_bits = ptr_bytes(memo.abi.ptr) * 8
+    let tag = "structure_type"
+    let name = ""
+    let members = ""
+    let custom_body: Option<str> = .None
+    visiting.insert(ty, .None)
+    match node {
+        .Struct { def } => {
+            name = dwarf_label(memo, def)
+            if memo_struct_row(memo.abi, def) is .Some(row) && struct_plan(m, mut memo.abi, def) is .Some(plan) {
+                let s = m.structs[row.to_u64()]
+                if s.repr is .Union { tag = "union_type" }
+                // Box has a tagged pointer representation, not its declared buf<T> field.
+                if !is_std_box_struct(s.fields, s.field_ranges, m.types) {
+                    for i in 0..s.fields.len() {
+                        let field = s.fields[i]
+                        if plan.offsets[i] > std.u64.MAX / 8 { continue }
+                        let offset_bits = plan.offsets[i] * 8
+                        if compact_c_words(m, memo.abi, s.repr, field.ty) is .Some(count) {
+                            let word_bits = bit_width(.U32)
+                            if count > std.u64.MAX / word_bits { continue }
+                            let (child, _) = dwarf_compact_c_type(mut md, m, memo, mut compact, field.ty, depth + 1)
+                            dwarf_member(mut md, mut members, field.name, child, count * word_bits, offset_bits)
+                        } else {
+                            let .Some(fl) = type_layout(m, mut memo.abi, field.ty) else { continue }
+                            if fl.size > std.u64.MAX / 8 { continue }
+                            let child = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, field.ty, depth + 1)
+                            dwarf_member(mut md, mut members, field.name, child, fl.size * 8, offset_bits)
+                        }
+                    }
+                }
+            }
+        }
+        .Buf { elem } | .Slice { elem } => {
+            let buffer = node is .Buf { .. }
+            name = if buffer { "buf" } else { "slice" }
+            let child = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, elem, depth + 1)
+            let data = dwarf_pointer(mut md, child, ptr_bits)
+            let word = dwarf_scalar(mut md, .U64)
+            dwarf_member(mut md, mut members, "ptr", data, ptr_bits, 0)
+            dwarf_member(mut md, mut members, "len", word, 64, 64)
+            if buffer { dwarf_member(mut md, mut members, "cap", word, 64, 128) }
+        }
+        .Array { elem, len } => {
+            let child = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, elem, depth + 1)
+            custom_body = .Some(dwarf_array_body(mut md, child, len, bits, .Plain))
+        }
+        .Simd { lane, width } => {
+            let child = dwarf_scalar(mut md, lane)
+            custom_body = .Some(dwarf_array_body(mut md, child, width, bits, .Vector))
+        }
+        .Tuple { items } => {
+            name = "tuple"
+            if tuple_plan(m, mut memo.abi, ty) is .Some(plan) {
+                for i in 0..items.len() {
+                    if plan.offsets[i] > std.u64.MAX / 8 { continue }
+                    let .Some(fl) = type_layout(m, mut memo.abi, items[i]) else { continue }
+                    if fl.size > std.u64.MAX / 8 { continue }
+                    let child = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, items[i], depth + 1)
+                    dwarf_member(mut md, mut members, "$i", child, fl.size * 8, plan.offsets[i] * 8)
+                }
+            }
+        }
+        .Fn { params, ret } | .Closure { params, ret, .. } => {
+            name = if node is .Fn { "fn" } else { "closure" }
+            let sig_types = if ret.to_u64() < m.types.len() && m.types[ret.to_u64()] is .Unit {
+                "null"
+            } else {
+                let rid = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, ret, depth + 1)
+                "!$rid"
+            }
+            for p in params {
+                let pid = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, p.ty, depth + 1)
+                dwarf_push_ref(mut sig_types, pid)
+            }
+            let sig = shared_node(mut md, "!DISubroutineType(types: !{$sig_types})")
+            let code = dwarf_pointer(mut md, sig, ptr_bits)
+            let env = dwarf_pointer(mut md, dwarf_scalar(mut md, .U8), ptr_bits)
+            dwarf_member(mut md, mut members, "code", code, ptr_bits, 0)
+            dwarf_member(mut md, mut members, "env", env, ptr_bits, ptr_bits)
+        }
+        .View { elem } | .Mut { elem } if !view_is_pair(m, elem) => {
+            let child = dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, elem, depth + 1)
+            custom_body = .Some(dwarf_pointer_body(child, bits))
+        }
+        .View { elem } | .Mut { elem } => {
+            name = if node is .View { .. } { "view" } else { "mut" }
+            let child = match m.types[elem.to_u64()] {
+                .Slice { elem: item } => dwarf_type(mut md, m, mut memo, mut types, mut compact, mut visiting, item, depth + 1)
+                _ => dwarf_scalar(mut md, .U8)
+            }
+            let data = dwarf_pointer(mut md, child, ptr_bits)
+            let word = dwarf_scalar(mut md, .U64)
+            dwarf_member(mut md, mut members, "ptr", data, ptr_bits, 0)
+            dwarf_member(mut md, mut members, "len", word, 64, 64)
+        }
+        .Str => name = "str"
+        .Enum { def } => {
+            name = dwarf_label(memo, def)
+            if memo_enum_row(memo.abi, def) is .Some(row) && enum_layout(m, mut memo.abi, def) is .Some(el)
+                && el.encoding is .Fieldless && el.tag_size == layout.size
+            {
+                let e = m.enums[row.to_u64()]
+                let base = dwarf_scalar(mut md, el.tag)
+                let unsigned = if is_signed_int(el.tag) { "" } else { ", isUnsigned: true" }
+                for i in 0..e.variants.len() {
+                    let eid = shared_node(mut md, "!DIEnumerator(name: \"${llvm_bytes(e.variants[i].name)}\", value: $i$unsigned)")
+                    dwarf_push_ref(mut members, eid)
+                }
+                custom_body = .Some("!DICompositeType(tag: DW_TAG_enumeration_type, name: \"${llvm_bytes(name)}\", baseType: !$base, size: $bits, elements: !{$members})")
+            }
+        }
+        _ => ()
+    }
+    let reserved = visiting.get_cloned(ty) ?? .None
+    let _ = visiting.remove(ty)
+    let body = custom_body ?? dwarf_composite_body(tag, name, bits, members)
+    let id = match reserved {
+        .Some(rid) => {
+            md.nodes[rid - md.base] = "distinct $body"
+            rid
+        }
+        .None => shared_node(mut md, body)
+    }
+    types.insert(ty, id)
+    id
+}
+
+priv fn dwarf_declare(mut e: Emit, storage: SlotStorage, name: str, ty: u64, file: u64, sp: u64, line: u32, number: u64) {
+    let arg = if number == 0 { "" } else { "arg: $number, " }
+    let var_id = next_node(e.md)
+    e.md.nodes.push("distinct !DILocalVariable(name: \"${llvm_bytes(name)}\", ${arg}scope: !$sp, file: !$file, line: $line, type: !$ty)")
+    let loc = debug_location(mut e.md, sp, line.to_u64())
+    match storage {
+        .Ptr { name: ptr } | .SsaView { cell: ptr, .. } =>
+            e.out.push("  call void @llvm.dbg.declare(metadata ptr $ptr, metadata !$var_id, metadata !DIExpression()), !dbg !$loc\n")
+        .IndirectPtr { cell } =>
+            e.out.push("  call void @llvm.dbg.declare(metadata ptr $cell, metadata !$var_id, metadata !DIExpression(DW_OP_deref)), !dbg !$loc\n")
+        .SsaSlice { ptr, len } => {
+            let bits = ptr_bytes(e.memo.abi.ptr) * 8
+            e.out.push("  call void @llvm.dbg.value(metadata ptr $ptr, metadata !$var_id, metadata !DIExpression(DW_OP_LLVM_fragment, 0, $bits)), !dbg !$loc\n")
+            e.out.push("  call void @llvm.dbg.value(metadata i64 $len, metadata !$var_id, metadata !DIExpression(DW_OP_LLVM_fragment, 64, 64)), !dbg !$loc\n")
+        }
+        .Dead => ()
+    }
+}
+
+/// Parameters use the final frame (including any tail-recursion indirection).
+/// Scope comes from source expressions: the ownership state of a plain scalar
+/// can remain initialized beyond the end of its lexical block. Omit shared
+/// storage homes where we cannot identify the current owner of the bytes.
+priv fn dwarf_variables(mut e: Emit, m: BirModule, c: FnCtx, slots: Vec<SlotStorage>, homes: Vec<SlotHome>, src: UnitSource, sp: u64) -> Vec<u64> {
+    if src.locals.is_empty() { return [] }
+    let f = c.f
+    let lines = Vec.filled(f.slots.len(), 0u32)
+    let args = Vec.filled(f.slots.len(), 0u64)
+    let shared = Vec.filled(f.slots.len(), false)
+    for i in 0..homes.len() {
+        if homes[i] is .Join { root } { shared[i] = true; shared[root.to_u64()] = true }
+    }
+    for i in 0..f.params.len() { args[f.params[i].slot.to_u64()] = i + 1 }
+    for b in 0..f.blocks.len() {
+        for j in 0..f.blocks[b].insts.len() {
+            let .Some(origin) = f.blocks[b].insts[j].origin else { continue }
+            if origin.to_u64() >= src.expr_locs.len() { continue }
+            let line = src.expr_locs[origin.to_u64()].line
+            for change in c.ownership.blocks[b].insts[j].changes {
+                let i = change.slot.to_u64()
+                if change.state is .Init && line != 0 && lines[i] == 0 { lines[i] = line }
+            }
+        }
+    }
+    let types = Map.new<u32, u64>()
+    let compact = Map.new<u32, u64>()
+    let visiting = Map.new<u32, Option<u64>>()
+    let file = shared_node(mut e.md, line_file_node(src.file, src.dir))
+    // Each lexical binder owns at most one block. A parent precedes its
+    // children in presentation order, even when the frame uses another order.
+    let by_pres = Vec.filled(src.locals.len(), std.u64.MAX)
+    for slot in f.slots {
+        if slot.pres_local is .Some(pres) && pres.to_u64() < by_pres.len() && !(slot.kind is .Temp) {
+            by_pres[pres.to_u64()] = slot.id.to_u64()
+        }
+    }
+    let scopes = Vec.filled(src.locals.len(), sp)
+    for p in 0..by_pres.len() {
+        let i = by_pres[p]
+        if p < src.scopes.parent.len() && src.scopes.parent[p].to_u64() < p {
+            scopes[p] = scopes[src.scopes.parent[p].to_u64()]
+        }
+        let name = src.locals[p]
+        if name == "" || name == "_" || i >= slots.len() || shared[i] { continue }
+        if slots[i] is .Dead || (slots[i] is .Ptr { name: ptr } && ptr == "") { continue }
+        let ty = dwarf_type(mut e.md, m, mut e.memo, mut types, mut compact, mut visiting, f.slots[i].ty, 0)
+        if args[i] != 0 {
+            let arg = if args[i] <= src.explicit_params.to_u64() { args[i] } else { 0u64 }
+            dwarf_declare(mut e, slots[i], name, ty, file, sp, src.line, arg)
+        } else if p < src.scopes.parent.len() {
+            let decl_line = if lines[i] != 0 { lines[i] } else { src.line }
+            let id = next_node(e.md)
+            e.md.nodes.push("distinct !DILexicalBlock(scope: !${scopes[p]}, file: !$file, line: $decl_line, column: 0)")
+            scopes[p] = id
+            dwarf_declare(mut e, slots[i], name, ty, file, id, decl_line, 0)
+        }
+    }
+    [if p.to_u64() < scopes.len() { scopes[p.to_u64()] } else { sp } for p in src.scopes.expr]
+}
+
+priv fn dwarf_origin_scope(flow: FnFlow, origin: Option<u32>) -> u64 {
+    if origin is .Some(id) && id.to_u64() < flow.scopes.len() { flow.scopes[id.to_u64()] } else { flow.sp }
+}

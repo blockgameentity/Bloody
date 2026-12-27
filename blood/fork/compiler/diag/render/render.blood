@@ -1,0 +1,211 @@
+/// The driver's rendering core: output formats, `Rendered`, compact one-line diagnostics, span
+/// contexts, site resolution and typed holes. Structured `Fault`, `Why`, `Diag` and command
+/// reports become clean human text or structured JSON for agents, with exit codes and zero
+/// error-string parsing. Each concern has its own sibling: `render/ty.blood` (slot names and
+/// causal spans), `render/hints.blood` (fix hints), `render/fault.blood` (one fault),
+/// `render/json.blood` (the fault JSON schema) and `render/commands.blood` (show, store errors,
+/// ambiguous private names and lint).
+namespace blood.diag;
+
+@derive(Copy)
+pub enum RenderFormat { Tty, Compact, Json }
+
+@derive(std.Eq, Copy)
+pub enum ErrorLimit { Default, All }
+
+/// Canonical CLI exit codes: `0` for success, `1` for command or check failure, and `2` for
+/// usage or invocation refusal. `Rendered.code` stays `u8` so raw subprocess exit bytes pass
+/// through unchanged alongside existing `u8` callers.
+@derive(std.Eq, Copy)
+pub enum ExitCode { Ok, Failed, Usage }
+
+pub fn ExitCode.code(c: ExitCode) -> u8 {
+    match c {
+        ExitCode.Ok => 0u8
+        ExitCode.Failed => 1u8
+        ExitCode.Usage => 2u8
+    }
+}
+
+pub struct Rendered { pub text: str, pub code: u8, pub doc: Option<HumanDoc> = Option<HumanDoc>.None, pub compact_text: Option<str> = Option<str>.None }
+
+/// One diagnostic as one line: `file:line:col: severity[code] (sym): message | fix: ...`.
+/// A span without a `line` prints its file path alone; a missing `col` omits `:col`.
+pub fn render_diag_compact(d: ws.Diagnostic) -> str {
+    let out = ""
+    if d.span is .Some(sp) && sp.file is .Some(file) && file != "" {
+        out.push(file)
+        if sp.line is .Some(line) && line > 0 {
+            out.push(":$line")
+            if sp.col is .Some(col) && col > 0 { out.push(":$col") }
+        }
+    } else {
+        match d.symbol { .Some(name) => out.push(name), .None => out.push("<unknown>") }
+    }
+    out.push(match d.severity { ws.Severity.Error => ": error ", ws.Severity.Warning => ": warning ", ws.Severity.Advice => ": advice " })
+    out.push(std.Name.name(d.stage))
+    if d.code != "" { out.push("[${d.code}]") }
+    if d.symbol is .Some(name) { out.push(" ($name)") }
+    out.push(": ")
+    out.push(d.message[0..line_break_from(d.message, 0)])
+    if d.fix is .Some(f) && f != "" {
+        out.push(" | fix: ")
+        out.push(f[0..line_break_from(f, 0)])
+    }
+    out
+}
+
+pub fn Rendered.with_code(move text: str, code: ExitCode) -> Rendered { Rendered { text, code: ExitCode.code(code) } }
+pub fn Rendered.json<T: std.Json>(x: T, code: u8) -> Rendered { Rendered { text: "${std.json.encode(x)}\n", code } }
+@derive(std.Json)
+pub struct ErrorJson { pub ok: bool, pub error: str, pub message: str }
+
+/// Store-backed or source context used to resolve a diagnostic site into `file:line:col` + `^^^` snippets.
+pub enum DiagSpanContext {
+    Store { ctx: StoreSpanContext, hint: str = "" }
+    Presented { path: str, source: str, presented: blood.resolve.Presented }
+    Text { path: str, source: str, hint: str = "", suggestions: Vec<str> = [], default_ns: str = "" }
+}
+
+/// Structured command-layer errors; rendered directly from variants without string matching.
+pub enum StoreError {
+    NotFound { what: str }
+    Io { path: str, code: i32 }
+    IoError { err: std.sys.IoError, fallback: str = "" }
+    Corrupt { store: str, what: str, at: u64 }
+    Unsupported { gap: blood.Unsupported }
+    StdStoreRefused { refused: blood.drive_core.BackingRefused }
+}
+
+pub fn render_site_at(r: ResolvedSpan, site: blood.Site) -> str {
+    let note = match site { blood.Site.Expr { id } => " (expr $id)", _ => "" }
+    " at ${format_resolved_location(r)}$note"
+}
+
+@inline
+pub fn sat_u32(n: u64) -> u32 {
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+@inline
+pub fn sat_add_u32(a: u32, b: u64) -> u32 {
+    std.u32.saturating_add(a, sat_u32(b))
+}
+
+/// Shift a resolved `[start, end)` byte range by `anchor.file_byte_lo` with saturating `u32` bounds.
+pub fn anchored_file_bytes(start: u64, end: u64, anchor: Option<blood.ingest.ItemAnchor>) -> (u32, u32) {
+    let base: u32 = match anchor { .Some(a) => a.file_byte_lo, .None => 0u32 }
+    let byte_lo = sat_add_u32(base, start)
+    let raw_byte_hi = sat_add_u32(base, end)
+    let byte_hi = if raw_byte_hi < byte_lo { byte_lo } else { raw_byte_hi }
+    (byte_lo, byte_hi)
+}
+
+/// Convert a resolved span into the shared `ws.FileSpan` (snippet capped at 160 bytes, zero ANSI).
+pub fn resolved_to_file_span(r: ResolvedSpan, anchor: Option<blood.ingest.ItemAnchor>) -> ws.FileSpan {
+    let (lo, raw_hi) = blood.drive_core.clamp_span(r.source, r.span.start, r.span.end)
+    let hi = if raw_hi - lo > 160 { std.text.floor_char_boundary(r.source, lo + 160) } else { raw_hi }
+    let snippet: Option<str> = if hi <= lo { .None } else { .Some(r.source[lo..hi].clone()) }
+    let (byte_lo, byte_hi) = anchored_file_bytes(r.span.start, r.span.end, anchor)
+    let file = blood.drive_core.opt_non_empty(r.span.path)
+    let line: Option<u32> = if r.loc.line > 0 { .Some(sat_u32(r.loc.line)) } else { .None }
+    let col: Option<u32> = if r.loc.col > 0 { .Some(sat_u32(r.loc.col)) } else { .None }
+    ws.FileSpan { file, byte_lo: .Some(byte_lo), byte_hi: .Some(byte_hi), line, col, snippet }
+}
+
+/// Full-file text needs the item name to locate a declaration among its siblings.
+pub fn resolve_site_ctx_item(ctx: DiagSpanContext, site: blood.Site, item_name: str) -> Option<ResolvedSpan> {
+    match ctx {
+        DiagSpanContext.Store { ctx: sctx } => resolve_store_site(sctx, site)
+        DiagSpanContext.Presented { path, source, presented } => resolve_site_in_presented(path, source, presented, site)
+        .Text { path, source, default_ns, .. } => match site {
+            .Decl(part) => resolve_decl_site_in_text(path, source, item_name, part, default_ns)
+            blood.Site.Text { lo, hi } => Option<ResolvedSpan>.Some(resolved_span_at(path, source, lo.to_u64(), hi.to_u64()))
+            blood.Site.Expr { .. } | blood.Site.Whole => Option<ResolvedSpan>.None
+        }
+    }
+}
+
+pub fn resolve_site_ctx(ctx: DiagSpanContext, site: blood.Site) -> Option<ResolvedSpan> {
+    resolve_site_ctx_item(ctx, site, "")
+}
+
+pub fn ctx_anchor(c: DiagSpanContext) -> Option<blood.ingest.ItemAnchor> {
+    match c {
+        DiagSpanContext.Store { ctx: sctx } => sctx.anchor
+        DiagSpanContext.Presented { .. } | DiagSpanContext.Text { .. } => Option<blood.ingest.ItemAnchor>.None
+    }
+}
+
+pub fn resolve_ctx_file_span(c: DiagSpanContext, site: blood.Site, item_name: str) -> Option<ws.FileSpan> {
+    let .Some(r) = resolve_site_ctx_item(c, site, item_name) else { return Option<ws.FileSpan>.None }
+    Option<ws.FileSpan>.Some(resolved_to_file_span(r, ctx_anchor(c)))
+}
+
+pub fn ctx_names(ctx: Option<DiagSpanContext>) -> blood.drive_core.SlotNames {
+    match ctx { .Some(c) => diag_span_names(c), .None => blood.drive_core.slot_names_of(Option<blood.Presentation>.None) }
+}
+pub fn opt_resolve_item(ctx: Option<DiagSpanContext>, site: blood.Site, item_name: str) -> Option<ResolvedSpan> {
+    match ctx { .Some(c) => resolve_site_ctx_item(c, site, item_name), .None => Option<ResolvedSpan>.None }
+}
+
+@derive(std.Json)
+pub struct HoleLocal { pub name: str, pub convention: str, pub ty: str }
+pub fn hole_arg_text(a: blood.DiagArg, names: blood.drive_core.SlotNames) -> str {
+    match a {
+        blood.DiagArg.Word { text } => text.clone()
+        blood.DiagArg.Ty { ty } => blood.drive_core.spell_ty(ty, names) ?? "?"
+        blood.DiagArg.Conv { b } => match b { blood.Binder.View => "borrow", blood.Binder.Mut => "mut", blood.Binder.Move => "move" }
+        _ => "?"
+    }
+}
+/// The locals a hole can reach. A `Num` names a `Presentation.locals` slot and a `Word` a local
+/// with no slot, spelled as it stands; a closure parameter written `_` has no name to reach it by.
+pub fn hole_locals(d: blood.Diag, names: blood.drive_core.SlotNames) -> Vec<HoleLocal> {
+    let out: Vec<HoleLocal> = []
+    let i: u64 = 2
+    while i + 2 < d.args.len() {
+        let name = match d.args[i] {
+            blood.DiagArg.Num { n } => if names.pres is .Some(p) && n < p.locals.len() { p.locals[n].clone() } else { "v$n" }
+            other => hole_arg_text(other, names)
+        }
+        if name.len() > 0 { out.push(HoleLocal { name, convention: hole_arg_text(d.args[i + 1], names), ty: hole_arg_text(d.args[i + 2], names) }) }
+        i += 3
+    }
+    out
+}
+pub fn is_typed_hole_why(why: blood.drive.Why) -> bool {
+    why is blood.drive.Why.Rejected { diags } && diags.len() > 0 && diags[0].code is blood.Code.TypedHole
+}
+pub fn hole_message(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
+    if d.args.len() == 0 { return "$ : ?" }
+    let out = "$"
+    out.push(hole_arg_text(d.args[0], names))
+    let ty = if d.args.len() >= 2 { hole_arg_text(d.args[1], names) } else { "?" }
+    out.push(" : $ty")
+    for l in hole_locals(d, names) { out.push("\n  ${l.convention} ${l.name} : ${l.ty}") }
+    out
+}
+pub fn hole_render_why(why: blood.drive.Why, names: blood.drive_core.SlotNames) -> blood.drive.Why {
+    if why is blood.drive.Why.Rejected { diags } && diags.len() > 0 && diags[0].code is blood.Code.TypedHole && diags[0].args.len() >= 2 {
+        return blood.drive.Why.Rejected { diags: [blood.Diag { code: diags[0].code, site: diags[0].site, args: [blood.DiagArg.Word { text: hole_message(diags[0], names) }] }] }
+    }
+    why.clone()
+}
+
+pub fn hole_named(d: blood.Diag, snippet: str) -> blood.Diag {
+    let out = d.clone()
+    if out.args.len() > 0 && snippet.starts_with("$$") {
+        let colon = std.text.find_byte_in(snippet, 1u64, snippet.len, ':')
+        out.args[0] = blood.DiagArg.Word { text: snippet[1u64..colon].trim() }
+    }
+    out
+}
+pub fn hole_located_in(why: blood.drive.Why, ctx: DiagSpanContext) -> blood.drive.Why {
+    if why is blood.drive.Why.Rejected { diags } && diags.len() > 0 && diags[0].code is blood.Code.TypedHole {
+        if resolve_site_ctx(ctx, diags[0].site) is .Some(r) {
+            return blood.drive.Why.Rejected { diags: [hole_named(diags[0], span_text(r.source, r.span.start, r.span.end))] }
+        }
+    }
+    why.clone()
+}

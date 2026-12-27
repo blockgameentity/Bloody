@@ -1,0 +1,589 @@
+/// Zstandard encoder. One-shot and streaming frames use the same block writer.
+namespace std.compress.zstd
+
+priv fn encode_block(
+    input: [u8], start: u64, window: u64,
+    dict_len: u64, frame_before: u64, origin: u64, save_entropy: bool, mut sc: CompScratch,
+) -> bool fails { Error } {
+    let size: u64 = input.len - start
+    let nr0: u64 = sc.r0; let nr1: u64 = sc.r1; let nr2: u64 = sc.r2
+    let (lits_len, count): (u64, u64) = if dict_len > 0u64 {
+        find_sequences_dict(
+            input, mut sc.heads, mut sc.heads_phase, mut sc.chain,
+            mut sc.lits, mut sc.seq_buf, mut nr0, mut nr1, mut nr2,
+            start, window, dict_len, frame_before,
+        )
+    } else if sc.hash_log == 17u64 && window >= 8u64 && nr0 > 0u64 && nr0 <= window && nr1 > 0u64 && nr1 <= window && nr2 > 0u64 && nr2 <= window {
+        find_sequences_nodict_17(
+            input, mut sc.heads, mut sc.heads_phase,
+            mut sc.lits, mut sc.seq_buf, mut nr0, mut nr1, mut nr2, start, window, origin,
+        )
+    } else {
+        find_sequences_nodict_fast(
+            input, mut sc.heads, sc.hash_log, mut sc.heads_phase, mut sc.chain,
+            mut sc.lits, mut sc.seq_buf, mut nr0, mut nr1, mut nr2, start, window, origin,
+        )
+    }
+    if count == 0u64 || lits_len + count + 3u64 >= size { return false }
+    sc.blk.truncate(0)
+    let lits: [u8] = sc.lits.slice_u8(0, lits_len)
+    let new_hlens: [u8; 256] = [0u8; 256]
+    let new_hcodes: [u32; 256] = [0u32; 256]
+    let wrote_huff: bool = false
+    if lits_len < 64u64 && !sc.prev_huff_valid {
+        let (rh, rn): (u64, u64) = lit_header(0u64, lits_len)
+        let (hh, hn): (u64, u64) = lit_header(1u64, lits_len)
+        if lits_len > 0u64 && is_all_same(lits) && hn + 1u64 < rn + lits_len {
+            put(mut sc.blk, hh, hn)
+            sc.blk.push(lits[0])
+        } else {
+            put(mut sc.blk, rh, rn)
+            append_bytes(mut sc.blk, lits, 0, lits_len)
+        }
+    } else {
+        let empty_u8: [u8] = []
+        let empty_u32: [u32] = []
+        let prev_hl: [u8] = if sc.prev_huff_valid && sc.prev_huff_lens.len() >= 256u64 { sc.prev_huff_lens.slice_u8(0u64, 256u64) } else { empty_u8 }
+        let prev_hc: [u32] = if sc.prev_huff_valid && sc.prev_huff_codes.len() >= 256u64 { sc.prev_huff_codes.slice(0u64, 256u64) } else { empty_u32 }
+        wrote_huff = emit_literal_section_fast(
+            mut sc.blk, lits, lits_len, mut sc.sbuf, mut sc.huff_pw, mut sc.huff_pkgs,
+            sc.prev_huff_valid, prev_hl, prev_hc, mut new_hlens, mut new_hcodes,
+        )
+    }
+    // Without repeat tables, 1 sequence needs >= 1 B count + 1 B mode + ceil((6+5+6+1)/8) = 5 B.
+    let min_seq: u64 = if count == 1u64 && sc.prev_fse_mask == 0u64 { 5u64 }
+        else if count < 128u64 { 3u64 }
+        else if count < 0x7f00u64 { 4u64 }
+        else { 5u64 }
+    if sc.blk.len() + min_seq >= size { return false }
+    let ft: FseTriple = FseTriple { ll: fse_table_new(), of: fse_table_new(), ml: fse_table_new() }
+    let empty_u64: [u64] = []
+    let empty_u16: [u16] = []
+    let pd: [u64] = if sc.prev_fse_mask != 0u64 && sc.prev_fse_delta.len() >= 192u64 { sc.prev_fse_delta.slice(0u64, 192u64) } else { empty_u64 }
+    let po: [u16] = if sc.prev_fse_mask != 0u64 && sc.prev_fse_occ.len() >= 1728u64 { sc.prev_fse_occ.slice(0u64, 1728u64) } else { empty_u16 }
+    let pc: [u16] = if sc.prev_fse_mask != 0u64 && sc.prev_fse_cost.len() >= 192u64 { sc.prev_fse_cost.slice(0u64, 192u64) } else { empty_u16 }
+    let qslice: [SeqCode] = sc.seq_buf.slice_mut(0u64, count)
+    let fse_res: u64 = emit_sequences_quad(
+        mut sc.blk, mut qslice, count, sc.prev_fse_mask, sc.prev_fse_log, sc.prev_fse_size,
+        pd, po, pc, mut ft, mut sc.tmp,
+    )?
+    if fse_res == 0u64 || sc.blk.len() == 0u64 || sc.blk.len() >= size { return false }
+    sc.r0 = nr0; sc.r1 = nr1; sc.r2 = nr2
+    if !save_entropy { return true }
+    if wrote_huff {
+        if sc.prev_huff_lens.len() < 256u64 { sc.prev_huff_lens = std.buf.filled<u8>(256u64, 0u8) }
+        if sc.prev_huff_codes.len() < 256u64 { sc.prev_huff_codes = std.buf.filled<u32>(256u64, 0u32) }
+        let dl: [u8] = sc.prev_huff_lens.slice_u8_mut(0u64, 256u64)
+        let dc: [u32] = sc.prev_huff_codes.slice_mut(0u64, 256u64)
+        for s: u64 in 0..256u64 { dl[s] = new_hlens[s]; dc[s] = new_hcodes[s] }
+        sc.prev_huff_valid = true
+    }
+    let m_ll: u64 = fse_res & 3u64
+    let m_of: u64 = (fse_res >> 4u64) & 3u64
+    let m_ml: u64 = (fse_res >> 8u64) & 3u64
+    if m_ll == 1u64 || m_ll == 2u64 { fse_save_prev(0u64, mut ft.ll, mut sc) } else if m_ll == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~1u64 }
+    if m_of == 1u64 || m_of == 2u64 { fse_save_prev(1u64, mut ft.of, mut sc) } else if m_of == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~2u64 }
+    if m_ml == 1u64 || m_ml == 2u64 { fse_save_prev(2u64, mut ft.ml, mut sc) } else if m_ml == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~4u64 }
+    true
+}
+
+/// Which block-header Last_Block bit to emit.
+@derive(Copy)
+priv enum BlockLast { More, Last }
+
+@inline
+priv fn block_last_bit(last: BlockLast) -> u64 {
+    match last {
+        BlockLast.More => 0u64,
+        BlockLast.Last => 1u64,
+    }
+}
+
+/// Emits one non-RLE RFC 8878 block for `win[hist_len..]` — compressed if strictly smaller,
+/// otherwise raw. Callers must already have ruled out RLE.
+priv fn emit_non_rle_block(
+    win: [u8], hist_len: u64, last: BlockLast, window: u64,
+    dict_len: u64, frame_before: u64, origin: u64,
+    mut sc: CompScratch, mut out: Vec<u8>,
+) {
+    let size: u64 = win.len - hist_len
+    let lb: u64 = block_last_bit(last)
+    let ok: bool = if size >= 4u64 { encode_block(win, hist_len, window, dict_len, frame_before, origin, lb == 0u64, mut sc) ?? false } else { false }
+    if ok && sc.blk.len() > 0u64 && sc.blk.len() < size {
+        put(mut out, (sc.blk.len() << 3) | 4 | lb, 3)
+        append_bytes(mut out, sc.blk.view_of(), 0, sc.blk.len())
+    } else {
+        put(mut out, (size << 3) | lb, 3)
+        append_bytes(mut out, win, hist_len, size)
+    }
+}
+
+/// Emits one RFC 8878 block for `win[hist_len..]` — RLE, compressed (LZ77 + Huffman literals +
+/// FSE sequences) with cross-block history, or raw — so the one-shot and streaming encoders share
+/// every framing rule.
+priv fn emit_block(
+    win: [u8], hist_len: u64, last: BlockLast, window: u64,
+    dict_len: u64, frame_before: u64, origin: u64,
+    mut sc: CompScratch, mut out: Vec<u8>,
+) {
+    let size: u64 = win.len - hist_len
+    let block: [u8] = win[hist_len..win.len]
+    if size > 1u64 && is_all_same(block) {
+        if dict_len == 0u64 && sc.heads_phase is HeadsPhase.Zeroed {
+            sc.heads_phase = HeadsPhase.Warm
+        }
+        put(mut out, (size << 3) | 2 | block_last_bit(last), 3)
+        out.push(block[0])
+        return
+    }
+    emit_non_rle_block(win, hist_len, last, window, dict_len, frame_before, origin, mut sc, mut out)
+}
+
+/// Prepares `sc` for a new one-shot frame of `input_len` bytes without shrinking or needlessly
+/// zeroing hash tables: monotonic `sc.origin` invalidates prior frames' 24-bit tags until
+/// `ORIGIN_REBASE_LIMIT` is reached, at which point `0..dirty_len` is cleared and `origin` resets.
+priv fn prepare_compress_scratch(mut sc: CompScratch, input_len: u64, hlog: u64, max_blk: u64) -> u64 {
+    let need_h: u64 = if hlog == 17u64 { DUAL_17_LEN } else { 1u64 << hlog }
+    // Keep 64K chain for hlog=17 on reusable CompressScratch so a subsequent hlog<=16 call allocates nothing.
+    let need_c: u64 = if hlog == 17u64 { 65_536u64 } else { 1u64 << hlog }
+    let span_cap: u64 = min_u64(input_len, ORIGIN_REBASE_LIMIT)
+    if sc.heads.len() < need_h || sc.chain.len() < need_c {
+        if sc.heads.len() < need_h { sc.heads = std.buf.filled<u32>(need_h, 0u32) } else {
+            let hn: u64 = min_u64(max_u64(sc.dirty_len, need_h), sc.heads.len())
+            let hs: [u32] = sc.heads.slice_mut(0u64, hn)
+            for i: u64 in 0..hn { hs[i] = 0u32 }
+        }
+        if sc.chain.len() < need_c { sc.chain = std.buf.filled<u32>(need_c, 0u32) } else {
+            let cn: u64 = min_u64(max_u64(sc.dirty_len, need_c), sc.chain.len())
+            let ch: [u32] = sc.chain.slice_mut(0u64, cn)
+            for i: u64 in 0..cn { ch[i] = 0u32 }
+        }
+        sc.origin = 0u64
+        sc.dirty_len = need_h
+        sc.heads_phase = HeadsPhase.Zeroed
+    } else if (sc.heads_phase is HeadsPhase.Dirty) || sc.origin + span_cap >= ORIGIN_REBASE_LIMIT {
+        let hn: u64 = min_u64(max_u64(sc.dirty_len, need_h), sc.heads.len())
+        let hs: [u32] = sc.heads.slice_mut(0u64, hn)
+        for i: u64 in 0..hn { hs[i] = 0u32 }
+        let cn: u64 = min_u64(max_u64(sc.dirty_len, need_c), sc.chain.len())
+        let ch: [u32] = sc.chain.slice_mut(0u64, cn)
+        for i: u64 in 0..cn { ch[i] = 0u32 }
+        sc.origin = 0u64
+        sc.dirty_len = need_h
+        sc.heads_phase = HeadsPhase.Zeroed
+    } else if need_h > sc.dirty_len {
+        sc.dirty_len = need_h
+    }
+    sc.hash_log = hlog
+    if sc.lits.len() < max_blk { zstd_grow_u8(mut sc.lits, 0, max_blk) }
+    if hlog != 17u64 { sc.seq_buf.clear() }
+    sc.blk.truncate(0u64)
+    sc.blk.reserve(max_blk + 64u64)
+    sc.tmp.truncate(0u64)
+    sc.r0 = 1u64; sc.r1 = 4u64; sc.r2 = 8u64
+    comp_reset_entropy(mut sc)
+    sc.origin
+}
+
+/// Maximum one-shot back-reference window exponent (4 MiB). Frames larger than
+/// `1 << ONESHOT_WINDOW_LOG` declare this window descriptor instead of single-segment mode so
+/// decoders with bounded windows (such as browsers at 8 MiB or `zstd` at 128 MiB) do not refuse them.
+pub const ONESHOT_WINDOW_LOG: u64 = 22
+
+/// Emits checksummed RFC 8878 frames (compact single-segment up to `1 << ONESHOT_WINDOW_LOG`,
+/// otherwise a 4 MiB `Window_Descriptor`) with LZ77, canonical Huffman literals, per-block FSE
+/// sequences (predefined, RLE, custom or repeat), RLE, or raw blocks, whichever is smallest.
+priv fn compress_append(input: [u8], mut sc: CompScratch, mut out: Vec<u8>) {
+    write_frame_header(
+        EncodeOptions { window_log: ONESHOT_WINDOW_LOG, checksum: true, content_size: .Some(input.len) },
+        0u32,
+        true,
+        mut out,
+    )
+    if input.len <= BLOCK_MAX {
+        let uniform: bool = input.len > 1u64 && is_all_same(input)
+        if uniform || input.len < 8u64 {
+            if uniform {
+                put(mut out, (input.len << 3) | 2 | 1, 3)
+                out.push(input[0])
+            } else {
+                put(mut out, (input.len << 3) | 1, 3)
+                append_bytes(mut out, input, 0, input.len)
+            }
+            put(mut out, std.hash.xxh64(input, 0) & 0xffffffff, 4)
+            return
+        }
+    }
+    let max_blk: u64 = min_u64(input.len, BLOCK_MAX)
+    let win_cap: u64 = min_u64(input.len, 1u64 << ONESHOT_WINDOW_LOG)
+    let hlog: u64 = pick_hash_log(win_cap)
+    let frame_origin: u64 = prepare_compress_scratch(mut sc, input.len, hlog, max_blk)
+    if input.len <= BLOCK_MAX {
+        emit_non_rle_block(input, 0u64, BlockLast.Last, win_cap, 0u64, 0u64, frame_origin, mut sc, mut out)
+        sc.origin = frame_origin + input.len
+        put(mut out, std.hash.xxh64(input, 0) & 0xffffffff, 4)
+    } else {
+        let xh: std.hash.Xxh64 = std.hash.Xxh64.new(0)
+        let slice_base: u64 = 0u64
+        let at: u64 = 0u64
+        loop {
+            let size: u64 = min_u64(input.len - at, BLOCK_MAX)
+            let end: u64 = at + size
+            xh.update(input[at..end])
+            if frame_origin + (end - slice_base) >= ORIGIN_REBASE_LIMIT {
+                slice_base = if at > win_cap { at - win_cap } else { 0u64 }
+                frame_origin = 0u64
+                sc.heads_phase = HeadsPhase.Dirty
+            }
+            let last: BlockLast = if end == input.len { BlockLast.Last } else { BlockLast.More }
+            emit_block(input[slice_base..end], at - slice_base, last, win_cap, 0u64, 0u64, frame_origin, mut sc, mut out)
+            at = end
+            if last is BlockLast.Last { break }
+        }
+        sc.origin = frame_origin + (input.len - slice_base)
+        put(mut out, xh.finish() & 0xffffffff, 4)
+    }
+}
+
+/// Appends the compressed frame for `input` to `out` using reusable `scratch` buffers and returns
+/// the bytes appended. Warm calls perform zero heap allocations once `scratch` and `out` fit.
+pub fn compress_with_scratch_into(input: [u8], mut scratch: CompressScratch, mut out: Vec<u8>) -> u64 {
+    let base: u64 = out.len()
+    compress_append(input, mut scratch.sc, mut out)
+    out.len() - base
+}
+
+/// Compresses `input` into a newly allocated `Vec<u8>` using reusable `scratch` buffers.
+pub fn compress_with_scratch(input: [u8], mut scratch: CompressScratch) -> Vec<u8> {
+    let cap: u64 = input.len + (input.len >> 7u64) + 64u64
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    compress_append(input, mut scratch.sc, mut out)
+    out
+}
+
+pub fn compress(input: [u8]) -> Vec<u8> {
+    let scratch: CompressScratch = CompressScratch.new()
+    compress_with_scratch(input, mut scratch)
+}
+
+/// Appends the compressed frame for `input` to `out` and returns the bytes appended.
+pub fn compress_into(input: [u8], mut out: Vec<u8>) -> u64 {
+    let scratch: CompressScratch = CompressScratch.new()
+    compress_with_scratch_into(input, mut scratch, mut out)
+}
+
+/// Streaming RFC 8878 frame encoder with constant bounded memory (`window + max(window, 2 * block_max)` bytes
+/// of history plus scratch), LZ77 matches across retained history, and an optional content checksum.
+/// `push` emits each full block eagerly, `flush` closes the current block early, and `finish`
+/// writes the last block and checksum.
+pub struct Encoder {
+    priv opts: EncodeOptions
+    priv window_log: u64
+    priv win: buf<u8>
+    priv base: u64
+    priv hist: u64
+    priv fill: u64
+    priv origin: u64
+    priv sc: CompScratch
+    priv xh: std.hash.Xxh64
+    priv total: u64
+    priv started: bool
+    priv dict_id: u32
+    priv dict_len: u64
+    priv dict_r0: u64
+    priv dict_r1: u64
+    priv dict_r2: u64
+}
+
+/// A streaming encoder with `EncodeOptions.standard()`.
+pub fn Encoder.new() -> Encoder {
+    Encoder.with_options(EncodeOptions {})
+}
+
+/// A streaming encoder whose window is clamped to `10..=23` so every declared window is valid.
+pub fn Encoder.with_options(opts: EncodeOptions) -> Encoder {
+    let empty: [u8] = []
+    encoder_new_core(opts, 0u32, empty, 1u64, 4u64, 8u64, std.u64.MAX)
+}
+
+/// A streaming encoder that seeds its LZ77 history with `dict` content, emits the dictionary's
+/// Dictionary_ID when nonzero, and starts repeat offsets at the dictionary's values.
+pub fn Encoder.with_dict(opts: EncodeOptions, dict: Dict) -> Encoder {
+    encoder_new_core(opts, dict.id, dict_content(dict), dict.r0, dict.r1, dict.r2, std.u64.MAX)
+}
+
+priv fn encoder_new_core(
+    opts: EncodeOptions, dict_id: u32, dict_content: [u8],
+    r0: u64, r1: u64, r2: u64, max_total: u64,
+) -> Encoder {
+    let wl = min_u64(max_u64(opts.window_log, MIN_WINDOW_LOG), MAX_ENCODE_WINDOW_LOG)
+    let window: u64 = 1u64 << wl
+    let block_max: u64 = min_u64(BLOCK_MAX, window)
+    let dict_len: u64 = dict_content.len
+    let ring_span: u64 = if dict_len > 0u64 {
+        window + 2u64 * block_max
+    } else {
+        min_u64(window + max_u64(2u64 * block_max, window), ORIGIN_MAX_TAG - 2u64)
+    }
+    let cap: u64 = if max_total < ring_span { dict_len + max_total } else { dict_len + ring_span }
+    let blk_cap: u64 = min_u64(block_max, max_total)
+    let use_lz: bool = max_total >= 4u64
+    let hlog: u64 = if dict_len > 0u64 { 15u64 } else { pick_hash_log(min_u64(window, max_total)) }
+    let hsize: u64 = if !use_lz { 0u64 } else if dict_len == 0u64 && hlog == 17u64 { DUAL_17_LEN } else { 1u64 << hlog }
+    let chain_cap: u64 = if !use_lz {
+        0u64
+    } else if dict_len > 0u64 {
+        max_u64(cap, 1u64 << hlog)
+    } else if hlog == 17u64 {
+        0u64
+    } else {
+        1u64 << hlog
+    }
+    let win: buf<u8> = std.buf.new<u8>()
+    if cap > 0u64 { zstd_grow_u8(mut win, 0, cap) }
+    if dict_len > 0u64 { win.copy_from_slice(0u64, dict_content, 0u64, dict_len) }
+    let lits: buf<u8> = std.buf.new<u8>()
+    if use_lz && blk_cap > 0u64 { zstd_grow_u8(mut lits, 0, blk_cap) }
+    Encoder {
+        opts: opts,
+        window_log: wl,
+        win: win,
+        base: dict_len,
+        hist: 0,
+        fill: 0,
+        origin: 0,
+        sc: CompScratch {
+            heads: std.buf.filled<u32>(hsize, 0u32),
+            hash_log: hlog,
+            heads_phase: HeadsPhase.Zeroed,
+            chain: std.buf.filled<u32>(chain_cap, 0u32),
+            lits: lits,
+            blk: Vec.with_capacity(if use_lz { blk_cap + 64u64 } else { 0u64 }),
+            sbuf: std.buf.new<u8>(),
+            tmp: Vec.with_capacity(if use_lz && blk_cap < 32768u64 { 2048u64 } else { 0u64 }),
+            r0: r0, r1: r1, r2: r2,
+        },
+        xh: std.hash.Xxh64.new(0),
+        total: 0,
+        started: false,
+        dict_id: dict_id,
+        dict_len: dict_len,
+        dict_r0: r0,
+        dict_r1: r1,
+        dict_r2: r2,
+    }
+}
+
+/// Appends an RFC 8878 standard frame header (4-byte magic, descriptor, optional window
+/// descriptor, shortest `Dictionary_ID`, and optional `Frame_Content_Size`) to `out`.
+/// `window_log` is clamped to `MIN_WINDOW_LOG..=MAX_DECODE_WINDOW_LOG`.
+/// When `compact` is true, sets `Single_Segment_Flag` whenever `content_size <= 1 << window_log`
+/// (callers must then keep back-references bounded by `content_size`) and picks the shortest legal
+/// `Frame_Content_Size` width (1, 2 with `+256` bias, 4, or 8 bytes). When `compact` is false,
+/// always emits a `Window_Descriptor` and uses a 4- or 8-byte `Frame_Content_Size` when declared.
+pub fn write_frame_header(opts: EncodeOptions, dict_id: u32, compact: bool, mut out: Vec<u8>) {
+    let wl: u64 = min_u64(max_u64(opts.window_log, MIN_WINDOW_LOG), MAX_DECODE_WINDOW_LOG)
+    let window: u64 = 1u64 << wl
+    put(mut out, FRAME_MAGIC, 4u64)
+    let has_size: bool = opts.content_size is .Some(_)
+    let n: u64 = opts.content_size ?? 0u64
+    let single: bool = compact && has_size && n <= window
+    let size_flag: u64 = if !has_size {
+        0u64
+    } else if compact && single && n < 256u64 {
+        0u64
+    } else if compact && n >= 256u64 && n < 65_792u64 {
+        1u64
+    } else if n <= 0xffff_ffffu64 {
+        2u64
+    } else {
+        3u64
+    }
+    let dict_flag: u64 = if dict_id == 0u32 { 0u64 } else if dict_id <= 255u32 { 1u64 } else if dict_id <= 65_535u32 { 2u64 } else { 3u64 }
+    let descriptor: u64 = (size_flag << 6u64)
+        | (if single { 32u64 } else { 0u64 })
+        | (if opts.checksum { 4u64 } else { 0u64 })
+        | dict_flag
+    out.push(descriptor.to_u8())
+    if !single {
+        out.push(((wl - MIN_WINDOW_LOG) << 3u64).to_u8())
+    }
+    if dict_flag != 0u64 {
+        let dbytes: u64 = if dict_flag == 3u64 { 4u64 } else { dict_flag }
+        put(mut out, dict_id.to_u64(), dbytes)
+    }
+    if has_size {
+        put(mut out, if size_flag == 1u64 { n - 256u64 } else { n }, 1u64 << size_flag)
+    }
+}
+
+priv fn encoder_write_header(e: Encoder, mut out: Vec<u8>) {
+    write_frame_header(
+        EncodeOptions { window_log: e.window_log, checksum: e.opts.checksum, content_size: e.opts.content_size },
+        e.dict_id,
+        false,
+        mut out,
+    )
+}
+
+/// Emits `e.fill` pending bytes as one block, folds them into the checksum, then slides the window
+/// (keeping at most `window` history bytes) and compacts it when the live span would pass `cap`.
+priv fn encoder_emit(mut e: Encoder, last: BlockLast, mut out: Vec<u8>, window: u64, block_max: u64) {
+    let start: u64 = e.base + e.hist
+    let live: u64 = start + e.fill
+    let frame_before: u64 = e.total - e.fill
+    if e.dict_len > 0u64 {
+        if frame_before >= window {
+            e.sc.heads_phase = HeadsPhase.Dirty
+            emit_block(e.win.slice_u8(e.dict_len, live), start - e.dict_len, last, window, 0u64, frame_before, 0u64, mut e.sc, mut out)
+        } else {
+            emit_block(e.win.slice_u8(0u64, live), start, last, window, e.dict_len, frame_before, 0u64, mut e.sc, mut out)
+        }
+        if e.opts.checksum && e.fill > 0u64 {
+            e.xh.update(e.win.slice_u8(start, start + e.fill))
+        }
+        let keep: u64 = min_u64(window, e.hist + e.fill)
+        let src: u64 = start + e.fill - keep
+        if keep > 0u64 && src != e.dict_len {
+            e.win.copy_within(e.dict_len, src, keep)
+            e.sc.heads_phase = HeadsPhase.Dirty
+        }
+        e.base = e.dict_len
+        e.hist = keep
+        e.fill = 0
+        return
+    }
+    emit_block(e.win.slice_u8(0u64, live), start, last, window, 0u64, 0u64, e.origin, mut e.sc, mut out)
+    if e.opts.checksum && e.fill > 0u64 {
+        e.xh.update(e.win.slice_u8(start, start + e.fill))
+    }
+    let keep: u64 = min_u64(window, e.hist + e.fill)
+    e.base = start + e.fill - keep
+    e.hist = keep
+    e.fill = 0
+    let cap: u64 = e.win.len()
+    if e.base > 0u64 && e.base + e.hist + block_max > cap {
+        if e.hist > 0u64 { e.win.copy_within(0, e.base, e.hist) }
+        e.origin = e.origin + e.base
+        e.base = 0
+        if e.origin + cap + 1u64 >= ORIGIN_MAX_TAG {
+            e.origin = 0u64
+            e.sc.heads_phase = HeadsPhase.Dirty
+        }
+    }
+}
+
+/// Absorbs `chunk`, emitting a non-last block each time `block_max` pending bytes accumulate. The
+/// retained history is at most one window, capped at `ORIGIN_MAX_TAG - 2` bytes for dictionary-free encoders (and `window + 2 * block_max` with a dictionary).
+pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
+    let window: u64 = 1u64 << e.window_log
+    let block_max: u64 = min_u64(BLOCK_MAX, window)
+    if !e.started {
+        encoder_write_header(e, mut out)
+        e.started = true
+    }
+    let at: u64 = 0
+    while at < chunk.len {
+        let room: u64 = block_max - e.fill
+        let n: u64 = min_u64(room, chunk.len - at)
+        if n > 0u64 {
+            let dst: u64 = e.base + e.hist + e.fill
+            e.win.copy_from_slice(dst, chunk, at, n)
+            e.fill = e.fill + n
+            e.total = e.total + n
+            at = at + n
+        }
+        if e.fill == block_max {
+            encoder_emit(mut e, BlockLast.More, mut out, window, block_max)
+        }
+    }
+}
+
+/// Closes the current block early (as `.More`, never `.Last`) so its bytes leave the encoder now.
+pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
+    let window: u64 = 1u64 << e.window_log
+    let block_max: u64 = min_u64(BLOCK_MAX, window)
+    if !e.started {
+        encoder_write_header(e, mut out)
+        e.started = true
+    }
+    if e.fill > 0u64 {
+        encoder_emit(mut e, BlockLast.More, mut out, window, block_max)
+    }
+}
+
+/// Writes the frame header if needed, the remaining bytes as the last block (a valid empty raw
+/// block when nothing is pending), and the 4-byte content checksum when enabled, without consuming
+/// `e`. Call [[Encoder.reset]] before starting the next frame to reuse the encoder's window and
+/// scratch buffers without reallocating. A declared `content_size` must equal the bytes `push`
+/// delivered.
+pub fn Encoder.finish_reuse(mut e: Encoder, mut out: Vec<u8>) fails { EncodeError } {
+    let window: u64 = 1u64 << e.window_log
+    let block_max: u64 = min_u64(BLOCK_MAX, window)
+    if e.opts.content_size is .Some(declared) && e.total != declared {
+        fail EncodeError.ContentSizeMismatch
+    }
+    if !e.started {
+        encoder_write_header(e, mut out)
+        e.started = true
+    }
+    encoder_emit(mut e, BlockLast.Last, mut out, window, block_max)
+    if e.opts.checksum {
+        put(mut out, e.xh.finish() & 0xffff_ffffu64, 4)
+    }
+}
+
+/// Writes the final block and optional checksum, consuming `e`. See [[Encoder.finish_reuse]].
+pub fn Encoder.finish(move e: Encoder, mut out: Vec<u8>) fails { EncodeError } {
+    Encoder.finish_reuse(mut e, mut out)?
+}
+
+/// Total bytes accepted by `push` since construction.
+pub fn Encoder.bytes_in(e: Encoder) -> u64 {
+    e.total
+}
+
+/// Clears stream state for a fresh frame while reusing the allocated window, chain and scratch
+/// buffers, keeping options and any dictionary prefix in place with zero reallocation.
+pub fn Encoder.reset(mut e: Encoder) {
+    e.base = e.dict_len
+    e.hist = 0u64
+    e.fill = 0u64
+    e.origin = 0u64
+    e.total = 0u64
+    e.started = false
+    e.xh = std.hash.Xxh64.new(0)
+    e.sc.r0 = e.dict_r0
+    e.sc.r1 = e.dict_r1
+    e.sc.r2 = e.dict_r2
+    e.sc.seq_buf.clear()
+    e.sc.blk.truncate(0u64)
+    e.sc.tmp.truncate(0u64)
+    e.sc.heads_phase = HeadsPhase.Dirty
+    e.sc.origin = 0u64
+    comp_reset_entropy(mut e.sc)
+}
+
+/// Compresses `input` as one frame with `dict` history and explicit options. The frame carries
+/// the dictionary's Dictionary_ID when nonzero and is decodable by `zstd -d -D` and
+/// [[decompress_with_dict]].
+pub fn compress_with_dict_options(input: [u8], dict: Dict, opts: EncodeOptions) -> Vec<u8> {
+    let use_opts: EncodeOptions = opts
+    if opts.content_size is .Some(n) {
+        if n != input.len {
+            use_opts = EncodeOptions { window_log: opts.window_log, checksum: opts.checksum, content_size: Option.Some(input.len) }
+        }
+    }
+    let enc: Encoder = encoder_new_core(use_opts, dict.id, dict_content(dict), dict.r0, dict.r1, dict.r2, input.len)
+    let out: Vec<u8> = Vec.with_capacity(input.len + 64u64)
+    enc.push(input, mut out)
+    let done: bool = try { let _ = enc.finish(mut out)?; true } catch { EncodeError.ContentSizeMismatch => false }
+    let _ = done
+    out
+}
+
+/// Compresses `input` as one checksummed frame using `dict` as past history and preloaded-state
+/// seed, recording the input length as Frame_Content_Size.
+pub fn compress_with_dict(input: [u8], dict: Dict) -> Vec<u8> {
+    compress_with_dict_options(input, dict, EncodeOptions { content_size: Option.Some(input.len) })
+}

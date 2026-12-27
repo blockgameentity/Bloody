@@ -1,0 +1,3567 @@
+/// Offline deterministic unit and mock-transport tests for `HttpStream` and `stream_request_*`.
+/// Zero real sockets, DNS calls, or wall-clock sleeps.
+namespace http;
+
+priv fn sc_bytes_to_str(b: [u8]) -> str {
+    try {
+        std.bytes.to_str(b)?
+    } catch {
+        std.Malformed { .. } => "<bad-utf8>",
+    }
+}
+
+priv enum ScReadStep {
+    Data { bytes: Vec<u8> },
+    Eof,
+    Timeout,
+    TimeoutErr { phase: TimeoutPhase },
+    TlsErr { kind: TlsErrorKind, detail: str },
+}
+
+priv struct ScTlsState {
+    next_slot: u32,
+    connect_count: u64,
+    last_token: u64,
+    last_sni: str,
+    last_alpn_h2: bool,
+    last_timeout_ms: u64,
+    connect_alpn: TlsAlpn,
+    connect_fail_kind: Option<TlsErrorKind>,
+    connect_fail_detail: str,
+    open_count: u64,
+    close_count: u64,
+    read_count: u64,
+    write_count: u64,
+    last_read_max: u64,
+    last_read_timeout: Option<u64>,
+    sent: Vec<u8>,
+    max_write_step: u64,
+    write_timeouts_left: u64,
+    flush_timeouts_left: u64,
+    write_zero: bool,
+    pending: std.bytes.Bytes,
+    reads: Vec<ScReadStep>,
+    read_cursor: u64,
+    eof_when_empty: bool,
+    hs_pending_left: u64,
+    hs_fail_kind: Option<TlsErrorKind>,
+    hs_fail_detail: str,
+    hs_calls: u64,
+    hs_max_timeout: u64,
+    hs_saw_none_timeout: bool,
+    peer_server_name: str,
+    peer_alpn: TlsAlpn,
+    cap: TlsMintCap,
+}
+
+priv fn sc_tls_state_with(cap: TlsMintCap) -> ScTlsState {
+    ScTlsState {
+        next_slot: 1u32,
+        connect_count: 0u64,
+        last_token: 0u64,
+        last_sni: "",
+        last_alpn_h2: false,
+        last_timeout_ms: 0u64,
+        connect_alpn: TlsAlpn.Http11,
+        connect_fail_kind: Option.None,
+        connect_fail_detail: "",
+        open_count: 0u64,
+        close_count: 0u64,
+        read_count: 0u64,
+        write_count: 0u64,
+        last_read_max: 0u64,
+        last_read_timeout: Option.None,
+        sent: [],
+        max_write_step: 0u64,
+        write_timeouts_left: 0u64,
+        flush_timeouts_left: 0u64,
+        write_zero: false,
+        pending: std.bytes.Bytes.new(),
+        reads: [],
+        read_cursor: 0u64,
+        eof_when_empty: false,
+        hs_pending_left: 0u64,
+        hs_fail_kind: Option.None,
+        hs_fail_detail: "",
+        hs_calls: 0u64,
+        hs_max_timeout: 0u64,
+        hs_saw_none_timeout: false,
+        peer_server_name: "api.example.test",
+        peer_alpn: TlsAlpn.Http11,
+        cap,
+    }
+}
+
+priv fn sc_tls_state_new() -> ScTlsState { sc_tls_state_with(TlsIssuer.next()) }
+
+priv service ScTlsCtrl {
+    fn reset();
+    fn mint_open() -> TlsStream from {};
+    fn push_str(s: str);
+    fn push_bytes(b: [u8]);
+    fn push_eof();
+    fn push_timeout();
+    fn push_timeout_err(phase: TimeoutPhase);
+    fn push_err(kind: TlsErrorKind, detail: str);
+    fn set_eof_when_empty(v: bool);
+    fn set_connect_alpn(alpn: TlsAlpn);
+    fn set_connect_fail(kind: TlsErrorKind, detail: str);
+    fn set_handshake(pending: u64, fail_kind: Option<TlsErrorKind>, detail: str);
+    fn set_write_behavior(max_step: u64, write_timeouts: u64, flush_timeouts: u64, write_zero: bool);
+    fn on_connect(token: u64, cfg: TlsConnectConfig) -> TlsOpened from {} fails { ClientError };
+    fn on_connect_start(token: u64, cfg: TlsConnectConfig) -> TlsStream from {} fails { ClientError };
+    fn on_handshake(timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError };
+    fn on_read(max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> from {} fails { ClientError };
+    fn on_write(data: [u8]) -> Option<u64> fails { ClientError };
+    fn set_peer(server_name: str, alpn: TlsAlpn);
+    fn on_peer_info() -> TlsPeerInfo;
+    fn cap() -> TlsMintCap;
+    fn on_close(matched: bool);
+    fn stats() -> (u64, u64, u64, u64);
+    fn connect_info() -> (u64, u64, str, bool, u64);
+    fn hs_info() -> (u64, u64, bool);
+    fn last_read_info() -> (u64, Option<u64>);
+    fn sent_str() -> str;
+}
+
+priv fn stream_tls_error(url: str, kind: TlsErrorKind, detail: str) -> ClientError {
+    ClientError.Request {
+        method: Method.Get,
+        url: url.clone(),
+        kind: RequestError.Tls { kind, detail: detail.clone() },
+    }
+}
+
+priv fn stream_tls_connect(
+    state: std.sync.Shared<std.sync.Mutex<ScTlsState>>,
+    token: u64,
+    cfg: TlsConnectConfig,
+) -> (TlsMintCap, u32, TlsAlpn) fails { ClientError } {
+    let outcome: Result<(TlsMintCap, u32, TlsAlpn), ClientError> =
+        std.sync.Shared.with_mutex<ScTlsState, Result<(TlsMintCap, u32, TlsAlpn), ClientError>>(
+            state,
+            { mut st: ScTlsState =>
+                st.connect_count += 1u64
+                st.last_token = token
+                st.last_sni = cfg.server_name.clone()
+                st.last_alpn_h2 = cfg.alpn_h2
+                st.last_timeout_ms = cfg.timeout_ms
+                match st.connect_fail_kind {
+                    .Some(k) => .Err(stream_tls_error(cfg.server_name, k, st.connect_fail_detail)),
+                    .None => {
+                        let s: u32 = st.next_slot
+                        st.next_slot += 1u32
+                        st.open_count += 1u64
+                        .Ok((st.cap, s, st.connect_alpn))
+                    },
+                }
+            },
+        )
+    match outcome {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn stream_tls_push(state: std.sync.Shared<std.sync.Mutex<ScTlsState>>, step: ScReadStep) {
+    std.sync.Shared.with_mutex<ScTlsState, ()>(state, { mut st: ScTlsState =>
+        st.reads.push(step.clone())
+    })
+}
+
+priv fn stream_tls_push_bytes(state: std.sync.Shared<std.sync.Mutex<ScTlsState>>, b: [u8]) {
+    std.sync.Shared.with_mutex<ScTlsState, ()>(state, { mut st: ScTlsState =>
+        let v: Vec<u8> = Vec.with_capacity_u8(b.len)
+        v.push_bytes(b)
+        st.reads.push(ScReadStep.Data { bytes: move v })
+    })
+}
+
+priv layer ScTlsCtrlMem: ScTlsCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<ScTlsState>> =
+        std.sync.Shared.new_mutex<ScTlsState>(sc_tls_state_new())
+
+    fn reset() {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            let cap: TlsMintCap = st.cap
+            st = sc_tls_state_with(cap)
+        })
+    }
+
+    fn mint_open() -> TlsStream {
+        let (cap, slot): (TlsMintCap, u32) = std.sync.Shared.with_mutex<ScTlsState, (TlsMintCap, u32)>(state, |mut st: ScTlsState| -> (TlsMintCap, u32) {
+            let s: u32 = st.next_slot
+            st.next_slot += 1u32
+            st.open_count += 1u64
+            (st.cap, s)
+        })
+        TlsStream.mint(cap, slot, 1u32)
+    }
+
+    fn push_str(s: str) { stream_tls_push_bytes(state, s) }
+    fn push_bytes(b: [u8]) { stream_tls_push_bytes(state, b) }
+    fn push_eof() { stream_tls_push(state, .Eof) }
+    fn push_timeout() { stream_tls_push(state, .Timeout) }
+    fn push_timeout_err(phase: TimeoutPhase) { stream_tls_push(state, .TimeoutErr { phase }) }
+    fn push_err(kind: TlsErrorKind, detail: str) {
+        stream_tls_push(state, .TlsErr { kind, detail: detail.clone() })
+    }
+
+    fn set_eof_when_empty(v: bool) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| { st.eof_when_empty = v })
+    }
+
+    fn set_connect_alpn(alpn: TlsAlpn) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| { st.connect_alpn = alpn })
+    }
+
+    fn set_connect_fail(kind: TlsErrorKind, detail: str) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            st.connect_fail_kind = Option.Some(kind)
+            st.connect_fail_detail = detail.clone()
+        })
+    }
+
+    fn set_handshake(pending: u64, fail_kind: Option<TlsErrorKind>, detail: str) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            st.hs_pending_left = pending
+            st.hs_fail_kind = fail_kind
+            st.hs_fail_detail = detail.clone()
+        })
+    }
+
+    fn set_write_behavior(max_step: u64, write_timeouts: u64, flush_timeouts: u64, write_zero: bool) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            st.max_write_step = max_step
+            st.write_timeouts_left = write_timeouts
+            st.flush_timeouts_left = flush_timeouts
+            st.write_zero = write_zero
+        })
+    }
+
+    fn on_connect(token: u64, cfg: TlsConnectConfig) -> TlsOpened fails { ClientError } {
+        let (cap, slot, alpn) = stream_tls_connect(state, token, cfg)?
+        TlsOpened { stream: TlsStream.mint(cap, slot, 1u32), alpn }
+    }
+
+    fn on_connect_start(token: u64, cfg: TlsConnectConfig) -> TlsStream fails { ClientError } {
+        let (cap, slot, _) = stream_tls_connect(state, token, cfg)?
+        TlsStream.mint(cap, slot, 1u32)
+    }
+
+    fn on_handshake(timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError } {
+        let outcome: Result<Option<TlsAlpn>, ClientError> =
+            std.sync.Shared.with_mutex<ScTlsState, Result<Option<TlsAlpn>, ClientError>>(
+                state,
+                |mut st: ScTlsState| -> Result<Option<TlsAlpn>, ClientError> {
+                    st.hs_calls += 1u64
+                    match timeout_ns {
+                        Option.Some { value } => if value > st.hs_max_timeout { st.hs_max_timeout = value },
+                        Option.None => st.hs_saw_none_timeout = true,
+                    }
+                    if st.hs_pending_left > 0u64 {
+                        st.hs_pending_left -= 1u64
+                        return Result<Option<TlsAlpn>, ClientError>.Ok { value: Option.None }
+                    }
+                    match st.hs_fail_kind {
+                        .Some(k) => .Err(stream_tls_error(st.last_sni, k, st.hs_fail_detail)),
+                        Option.None => Result<Option<TlsAlpn>, ClientError>.Ok {
+                            value: Option.Some(st.connect_alpn),
+                        },
+                    }
+                },
+            )
+        match outcome {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail error,
+        }
+    }
+
+    fn on_read(max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { ClientError } {
+        let outcome: Result<Option<Vec<u8>>, ClientError> =
+            std.sync.Shared.with_mutex<ScTlsState, Result<Option<Vec<u8>>, ClientError>>(
+                state,
+                |mut st: ScTlsState| -> Result<Option<Vec<u8>>, ClientError> {
+                    st.read_count += 1u64
+                    st.last_read_max = max_bytes
+                    st.last_read_timeout = timeout_ns
+                    if max_bytes == 0u64 {
+                        return Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some([]) }
+                    }
+                    if st.pending.len() > 0u64 {
+                        let take: u64 = std.num.min<u64>(max_bytes, st.pending.len())
+                        let out: Vec<u8> = Vec.with_capacity_u8(take)
+                        out.push_bytes(st.pending.view_range(0u64, take))
+                        st.pending.consume(take)
+                        return Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some(move out) }
+                    }
+                    if st.read_cursor >= st.reads.len() {
+                        if st.eof_when_empty || timeout_ns is Option.None {
+                            return Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some([]) }
+                        }
+                        return Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.None }
+                    }
+                    let idx: u64 = st.read_cursor
+                    st.read_cursor += 1u64
+                    match st.reads[idx] {
+                        ScReadStep.Eof => Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some([]) },
+                        ScReadStep.Timeout => Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.None },
+                        ScReadStep.TimeoutErr { phase } => .Err(ClientError.Request {
+                            method: .Get, url: "", kind: .Timeout { phase },
+                        }),
+                        ScReadStep.TlsErr { kind, detail } => .Err(stream_tls_error("", kind, detail)),
+                        ScReadStep.Data { bytes } => {
+                            let take: u64 = std.num.min<u64>(max_bytes, bytes.len())
+                            let out: Vec<u8> = Vec.with_capacity_u8(take)
+                            if take > 0u64 { out.push_bytes(bytes.view_of()[0u64..take]) }
+                            if take < bytes.len() { st.pending.push_bytes(bytes.view_of()[take..bytes.len()]) }
+                            Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some(move out) }
+                        },
+                    }
+                },
+            )
+        match outcome {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail error,
+        }
+    }
+
+    fn on_write(data: [u8]) -> Option<u64> fails { ClientError } {
+        std.sync.Shared.with_mutex<ScTlsState, Option<u64>>(state, |mut st: ScTlsState| -> Option<u64> {
+            st.write_count += 1u64
+            if data.len == 0u64 {
+                if st.flush_timeouts_left > 0u64 {
+                    st.flush_timeouts_left -= 1u64
+                    return Option.None
+                }
+                return Option.Some(0u64)
+            }
+            if st.write_timeouts_left > 0u64 {
+                st.write_timeouts_left -= 1u64
+                return Option.None
+            }
+            if st.write_zero {
+                return Option.Some(0u64)
+            }
+            let take: u64 = if st.max_write_step > 0u64 {
+                std.num.min<u64>(st.max_write_step, data.len)
+            } else {
+                data.len
+            }
+            st.sent.push_bytes(data[0u64..take])
+            Option.Some(take)
+        })
+    }
+
+    fn set_peer(server_name: str, alpn: TlsAlpn) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            st.peer_server_name = server_name.clone()
+            st.peer_alpn = alpn
+        })
+    }
+
+    fn on_peer_info() -> TlsPeerInfo {
+        std.sync.Shared.with_mutex<ScTlsState, TlsPeerInfo>(state, |mut st: ScTlsState| -> TlsPeerInfo {
+            TlsPeerInfo { server_name: st.peer_server_name.clone(), alpn: st.peer_alpn }
+        })
+    }
+
+    fn cap() -> TlsMintCap {
+        std.sync.Shared.with_mutex<ScTlsState, TlsMintCap>(state, |mut st: ScTlsState| -> TlsMintCap { st.cap })
+    }
+
+    fn on_close(matched: bool) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
+            if matched { st.close_count += 1u64 }
+        })
+    }
+
+    fn stats() -> (u64, u64, u64, u64) {
+        std.sync.Shared.with_mutex<ScTlsState, (u64, u64, u64, u64)>(state, |mut st: ScTlsState| -> (u64, u64, u64, u64) {
+            (st.open_count, st.close_count, st.read_count, st.write_count)
+        })
+    }
+
+    fn connect_info() -> (u64, u64, str, bool, u64) {
+        std.sync.Shared.with_mutex<ScTlsState, (u64, u64, str, bool, u64)>(state, |mut st: ScTlsState| -> (u64, u64, str, bool, u64) {
+            (st.connect_count, st.last_token, st.last_sni.clone(), st.last_alpn_h2, st.last_timeout_ms)
+        })
+    }
+
+    fn hs_info() -> (u64, u64, bool) {
+        std.sync.Shared.with_mutex<ScTlsState, (u64, u64, bool)>(state, |mut st: ScTlsState| -> (u64, u64, bool) {
+            (st.hs_calls, st.hs_max_timeout, st.hs_saw_none_timeout)
+        })
+    }
+
+    fn last_read_info() -> (u64, Option<u64>) {
+        std.sync.Shared.with_mutex<ScTlsState, (u64, Option<u64>)>(state, |mut st: ScTlsState| -> (u64, Option<u64>) {
+            (st.last_read_max, st.last_read_timeout)
+        })
+    }
+
+    fn sent_str() -> str {
+        std.sync.Shared.with_mutex<ScTlsState, str>(state, |mut st: ScTlsState| -> str {
+            sc_bytes_to_str(st.sent.view_of())
+        })
+    }
+}
+
+priv fn stream_check_tls_issuer(s: TlsStream) needs { ScTlsCtrl } fails { ClientError } {
+    if TlsStream.parts(ScTlsCtrl.cap(), s) is .None {
+        fail stream_tls_error("", TlsErrorKind.Protocol, "foreign issuer")
+    }
+}
+
+priv fn sc_mock_peer_info(s: TlsStream) -> TlsPeerInfo needs { ScTlsCtrl } fails { ClientError } {
+    stream_check_tls_issuer(s)?
+    ScTlsCtrl.on_peer_info()
+}
+
+priv layer ScMockTls: http.Tls needs { ScTlsCtrl } {
+    fn connect(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsOpened fails { ClientError } {
+        ScTlsCtrl.on_connect(fd_raw_or_token, cfg)?
+    }
+
+    fn connect_start(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsStream fails { ClientError } {
+        ScTlsCtrl.on_connect_start(fd_raw_or_token, cfg)?
+    }
+
+    fn handshake_within(s: TlsStream, timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError } {
+        stream_check_tls_issuer(s)?
+        ScTlsCtrl.on_handshake(timeout_ns)?
+    }
+
+    fn read_within(s: TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { ClientError } {
+        stream_check_tls_issuer(s)?
+        ScTlsCtrl.on_read(max_bytes, timeout_ns)?
+    }
+
+    fn write_some_within(s: TlsStream, data: [u8], _timeout_ns: Option<u64>) -> Option<u64> fails { ClientError } {
+        stream_check_tls_issuer(s)?
+        ScTlsCtrl.on_write(data)?
+    }
+
+    fn peer_info(s: TlsStream) -> TlsPeerInfo fails { ClientError } {
+        sc_mock_peer_info(s)?
+    }
+
+    fn close(move s: TlsStream) {
+        ScTlsCtrl.on_close(TlsStream.unpack(ScTlsCtrl.cap(), move s) is Option.Some { .. })
+    }
+}
+
+priv enum ScNetStep {
+    Data { text: str },
+    Eagain,
+    Eintr,
+    TimedOut,
+    Errno { code: i32 },
+    Eof,
+}
+
+priv struct ScNetState {
+    next_fd: i32,
+    connect_count: u64,
+    close_count: u64,
+    connect_outcomes: Vec<u8>,
+    connect_cursor: u64,
+    send_eagain: u64,
+    send_eintr: u64,
+    send_errno: i32,
+    poll_errno: i32,
+    sent: Vec<u8>,
+    pending: std.bytes.Bytes,
+    recvs: Vec<ScNetStep>,
+    recv_cursor: u64,
+    recv_avails: Vec<u64>,
+    poll_waits: u64,
+    poll_eintr: u64,
+    connect_advance: bool,
+    connect_timeouts_ns: Vec<u64>,
+}
+
+priv fn sc_net_state_new() -> ScNetState {
+    ScNetState {
+        next_fd: 100i32,
+        connect_count: 0u64,
+        close_count: 0u64,
+        connect_outcomes: [],
+        connect_cursor: 0u64,
+        send_eagain: 0u64,
+        send_eintr: 0u64,
+        send_errno: 0i32,
+        poll_errno: 0i32,
+        sent: [],
+        pending: std.bytes.Bytes.new(),
+        recvs: [],
+        recv_cursor: 0u64,
+        recv_avails: [],
+        poll_waits: 0u64,
+        poll_eintr: 0u64,
+        connect_advance: false,
+        connect_timeouts_ns: [],
+    }
+}
+
+priv shareable service ScNetCtrl {
+    fn reset();
+    fn set_send_faults(eagain: u64, eintr: u64);
+    fn set_poll_eintr(n: u64);
+    fn set_io_errno(send_errno: i32, poll_errno: i32);
+    fn push_connect_outcome(code: u8);
+    fn set_connect_advance(on: bool);
+    fn connect_advance_enabled() -> bool;
+    fn connect_timeouts_ns() -> Vec<u64>;
+    fn push_recv(step: ScNetStep);
+    fn on_connect(timeout_ns: u64, has_timeout: bool) -> i32 fails { std.sys.IoError };
+    fn on_send(data: [u8]) -> u64 fails { std.sys.IoError };
+    fn on_recv(avail: u64) -> ScNetStep;
+    fn on_poll_wait() -> u64 fails { std.sys.IoError };
+    fn on_close();
+    fn counts() -> (u64, u64, u64);
+    fn recv_avails() -> Vec<u64>;
+    fn clear_recv_avails();
+    fn sent_str() -> str;
+}
+
+priv layer ScNetCtrlMem: ScNetCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<ScNetState>> =
+        std.sync.Shared.new_mutex<ScNetState>(sc_net_state_new())
+
+    fn reset() {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st = sc_net_state_new() })
+    }
+
+    fn set_send_faults(eagain: u64, eintr: u64) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| {
+            st.send_eagain = eagain
+            st.send_eintr = eintr
+        })
+    }
+
+    fn set_poll_eintr(n: u64) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.poll_eintr = n })
+    }
+
+    fn set_io_errno(send_errno: i32, poll_errno: i32) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, { mut st: ScNetState =>
+            st.send_errno = send_errno; st.poll_errno = poll_errno
+        })
+    }
+
+    fn push_connect_outcome(code: u8) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.connect_outcomes.push(code) })
+    }
+
+    fn set_connect_advance(on: bool) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.connect_advance = on })
+    }
+
+    fn connect_advance_enabled() -> bool {
+        std.sync.Shared.with_mutex<ScNetState, bool>(state, |mut st: ScNetState| -> bool { st.connect_advance })
+    }
+
+    fn connect_timeouts_ns() -> Vec<u64> {
+        std.sync.Shared.with_mutex<ScNetState, Vec<u64>>(state, |mut st: ScNetState| -> Vec<u64> {
+            st.connect_timeouts_ns.clone()
+        })
+    }
+
+    fn push_recv(step: ScNetStep) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.recvs.push(step.clone()) })
+    }
+
+    fn on_connect(timeout_ns: u64, has_timeout: bool) -> i32 fails { std.sys.IoError } {
+        let _ = has_timeout
+        let (code, fd): (u8, i32) = std.sync.Shared.with_mutex<ScNetState, (u8, i32)>(state, |mut st: ScNetState| -> (u8, i32) {
+            st.connect_count += 1u64
+            st.connect_timeouts_ns.push(timeout_ns)
+            let c: u8 = if st.connect_cursor < st.connect_outcomes.len() {
+                let idx: u64 = st.connect_cursor
+                st.connect_cursor += 1u64
+                st.connect_outcomes[idx]
+            } else {
+                0u8
+            }
+            if c != 0u8 {
+                (c, -1i32)
+            } else {
+                let next: i32 = st.next_fd
+                st.next_fd += 1i32
+                (0u8, next)
+            }
+        })
+        if code == 1u8 { fail std.sys.io_of(std.os.ETIMEDOUT, "mock connect timed out") }
+        if code == 2u8 { fail std.sys.io_of(std.os.ECONNREFUSED, "mock connect refused") }
+        fd
+    }
+
+    fn on_send(data: [u8]) -> u64 fails { std.sys.IoError } {
+        let code: (i32, u64) = std.sync.Shared.with_mutex<ScNetState, (i32, u64)>(state, |mut st: ScNetState| -> (i32, u64) {
+            if st.send_eintr > 0u64 {
+                st.send_eintr -= 1u64
+                return (std.os.EINTR, 0u64)
+            }
+            if st.send_eagain > 0u64 {
+                st.send_eagain -= 1u64
+                return (std.os.EAGAIN, 0u64)
+            }
+            if st.send_errno != 0i32 && st.sent.len() > 0u64 {
+                return (st.send_errno, 0u64)
+            }
+            let take: u64 = std.num.min<u64>(16u64, data.len)
+            st.sent.push_bytes(data[0u64..take])
+            (0i32, take)
+        })
+        if code.0 == std.os.EINTR { fail std.sys.io_of(std.os.EINTR, "mock send eintr") }
+        if code.0 == std.os.EAGAIN { fail std.sys.io_of(std.os.EAGAIN, "mock send eagain") }
+        if code.0 != 0i32 { fail std.sys.io_of(code.0, "mock send errno") }
+        code.1
+    }
+
+    fn on_recv(avail: u64) -> ScNetStep {
+        std.sync.Shared.with_mutex<ScNetState, ScNetStep>(state, |mut st: ScNetState| -> ScNetStep {
+            st.recv_avails.push(avail)
+            if st.pending.len() > 0u64 {
+                let take: u64 = std.num.min<u64>(avail, st.pending.len())
+                let chunk: str = sc_bytes_to_str(st.pending.view_range(0u64, take))
+                st.pending.consume(take)
+                return ScNetStep.Data { text: chunk }
+            }
+            if st.recv_cursor >= st.recvs.len() { return ScNetStep.Eof }
+            let idx: u64 = st.recv_cursor
+            st.recv_cursor += 1u64
+            match st.recvs[idx].clone() {
+                ScNetStep.Data { text } => {
+                    if text.len <= avail {
+                        ScNetStep.Data { text }
+                    } else {
+                        let head: str = text[0u64..avail].clone()
+                        st.pending.push_str(text[avail..text.len])
+                        ScNetStep.Data { text: head }
+                    }
+                },
+                other => other,
+            }
+        })
+    }
+
+    fn on_poll_wait() -> u64 fails { std.sys.IoError } {
+        let code: i32 = std.sync.Shared.with_mutex<ScNetState, i32>(state, |mut st: ScNetState| -> i32 {
+            st.poll_waits += 1u64
+            if st.poll_eintr > 0u64 {
+                st.poll_eintr -= 1u64
+                std.os.EINTR
+            } else {
+                st.poll_errno
+            }
+        })
+        if code == std.os.EINTR { fail std.sys.io_of(std.os.EINTR, "mock poll eintr") }
+        if code != 0i32 { fail std.sys.io_of(code, "mock poll errno") }
+        1u64
+    }
+
+    fn on_close() {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.close_count += 1u64 })
+    }
+
+    fn counts() -> (u64, u64, u64) {
+        std.sync.Shared.with_mutex<ScNetState, (u64, u64, u64)>(state, |mut st: ScNetState| -> (u64, u64, u64) {
+            (st.connect_count, st.close_count, st.poll_waits)
+        })
+    }
+
+    fn recv_avails() -> Vec<u64> {
+        std.sync.Shared.with_mutex<ScNetState, Vec<u64>>(state, |mut st: ScNetState| -> Vec<u64> {
+            st.recv_avails.clone()
+        })
+    }
+
+    fn clear_recv_avails() {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| {
+            st.recv_avails = []
+        })
+    }
+
+    fn sent_str() -> str {
+        std.sync.Shared.with_mutex<ScNetState, str>(state, |mut st: ScNetState| -> str {
+            sc_bytes_to_str(st.sent.view_of())
+        })
+    }
+}
+
+priv fn sc_timeout_parts(timeout: Option<std.os.Timespec>) -> (u64, bool) {
+    match timeout {
+        .Some(ts) => ((ts.sec * 1000000000i64 + ts.nsec).to_u64(), true),
+        .None => (0u64, false),
+    }
+}
+
+priv fn stream_mock_recv_upto(mut into: std.bytes.Bytes, spare: u64) -> u64
+    needs { ScNetCtrl } fails { std.sys.IoError } {
+    // Mirror `Net.Live.recv_upto`: reserve a minimum spare and allow filling up to `into.cap()`.
+    into.reserve(spare)
+    let avail: u64 = into.cap() - into.len()
+    match ScNetCtrl.on_recv(avail) {
+        ScNetStep.Eof => 0u64,
+        ScNetStep.Eagain => fail std.sys.io_of(std.os.EAGAIN, "mock recv eagain"),
+        ScNetStep.Eintr => fail std.sys.io_of(std.os.EINTR, "mock recv eintr"),
+        ScNetStep.TimedOut => fail std.sys.io_of(std.os.ETIMEDOUT, "mock recv etimedout"),
+        ScNetStep.Errno { code } => fail std.sys.io_of(code, "mock recv errno"),
+        ScNetStep.Data { text } => {
+            into.push_str(text)
+            text.len
+        },
+    }
+}
+
+priv layer ScMockNet: std.sys.Net needs { ScNetCtrl, std.sys.Clock } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let (ns, has): (u64, bool) = sc_timeout_parts(timeout)
+        let raw: i32 = try {
+            ScNetCtrl.on_connect(ns, has)?
+        } catch {
+            err => {
+                if err.kind is std.sys.IoKind.TimedOut && has && ScNetCtrl.connect_advance_enabled() {
+                    std.sys.Clock.sleep(std.time.nanos(ns))
+                }
+                fail err
+            },
+        }
+        std.os.from_raw(raw)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from >= tx.len() { 0u64 } else { ScNetCtrl.on_send(tx.view_range(from, tx.len()))? }
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        stream_mock_recv_upto(mut into, spare)?
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        ScNetCtrl.on_close()
+    }
+}
+
+priv layer ScMockPoll: std.sys.Poll needs { ScNetCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { () }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { () }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        ScNetCtrl.on_poll_wait()?
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+priv layer ScMockLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "api.example.test" {
+            ["93.184.216.34"]
+        } else if host == "multi.example.test" {
+            ["93.184.216.34", "93.184.216.35"]
+        } else if host == "priv.example.test" {
+            ["10.0.0.5"]
+        } else {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
+}
+
+priv fn stream_seed_tls(wire: str) needs { ScTlsCtrl } {
+    ScTlsCtrl.reset()
+    ScTlsCtrl.push_str(wire)
+}
+
+priv fn stream_seed_both(wire: str) needs { ScTlsCtrl, ScNetCtrl } {
+    ScTlsCtrl.reset()
+    ScNetCtrl.reset()
+    ScTlsCtrl.push_str(wire)
+}
+
+priv fn stream_seed_all(wire: str) needs { ScTlsCtrl, ScNetCtrl, std.sys.Clock.TestControl } {
+    ScTlsCtrl.reset()
+    ScNetCtrl.reset()
+    std.sys.Clock.Test.reset()
+    ScTlsCtrl.push_str(wire)
+}
+
+priv fn sc_chunk_str(c: Option<Vec<u8>>) -> str {
+    match c {
+        Option.None => "<EOF>",
+        Option.Some { value } => {
+            sc_bytes_to_str(value.view_of())
+        },
+    }
+}
+
+test "stream client delivers chunked Content-Length and UntilClose incrementally over TLS before EOF" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            // 1. Chunked response: split across TLS records; chunk 1 arrives before chunk 2 is even queued.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Req: 1\r\n\r\n5;ext=1\r\nhe")
+            let req1: ClientRequest = ClientRequest.get("https://api.example.test/stream")
+            {
+                let s1 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req1, StreamConfig.default())?
+                defer HttpStream.close(move s1)
+                assert s1.status() == 200u16 && s1.is_ok() && !s1.is_redirect() && s1.is_tls()
+                assert s1.header("x-req") == Option.Some("1")
+                assert s1.framing() is BodyFraming.Chunked
+                assert sc_chunk_str(s1.next_chunk()?) == "he"
+                assert !s1.is_closed() && !s1.is_done() && s1.bytes_read() == 2u64
+                // Only now enqueue the rest of chunk 1 + a second chunk + terminator + trailer + trailing junk.
+                ScTlsCtrl.push_str("llo\r\n6\r\n world\r\n0\r\nX-Trail: ok\r\n\r\nTRAILING")
+                assert sc_chunk_str(s1.next_chunk()?) == "llo world"
+                assert s1.is_closed() && s1.is_done() && s1.bytes_read() == 11u64
+                assert s1.next_chunk()? is Option.None
+            }
+            let st1 = ScTlsCtrl.stats()
+            assert st1.0 == 1u64 && st1.1 == 1u64
+
+            // 2. Content-Length response: arrives incrementally and stops at declared length without reading past it.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd")
+            {
+                let s2 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req1, StreamConfig.default())?
+                defer HttpStream.close(move s2)
+                assert sc_chunk_str(s2.next_chunk()?) == "abcd"
+                assert !s2.is_done() && s2.bytes_read() == 4u64
+                let reads_before: u64 = ScTlsCtrl.stats().2
+                ScTlsCtrl.push_str("efghijEXTRA")
+                assert sc_chunk_str(s2.next_chunk()?) == "efghij"
+                assert s2.is_done() && s2.is_closed() && s2.bytes_read() == 10u64
+                assert s2.next_chunk()? is Option.None
+                assert ScTlsCtrl.stats().2 == reads_before + 1u64
+            }
+
+            // 3. UntilClose response: incremental chunks before clean close_notify.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npart1-")
+            {
+                let s3 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req1, StreamConfig.default())?
+                defer HttpStream.close(move s3)
+                assert s3.framing() is BodyFraming.UntilClose
+                assert sc_chunk_str(s3.next_chunk()?) == "part1-"
+                ScTlsCtrl.push_str("part2")
+                assert sc_chunk_str(s3.next_chunk()?) == "part2"
+                ScTlsCtrl.push_eof()
+                assert s3.next_chunk()? is Option.None
+                assert s3.is_closed() && s3.is_done()
+            }
+
+            // 4. UntilClose over TLS with unauthenticated TCP truncation (no close_notify) fails Tls Closed.
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\npartial")
+            ScTlsCtrl.push_err(TlsErrorKind.Closed, "truncated")
+            {
+                let s4 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req1, StreamConfig.default())?
+                defer HttpStream.close(move s4)
+                assert sc_chunk_str(s4.next_chunk()?) == "partial"
+                assert stream_next_chunk_fails(mut s4, { err => sc_is_tls_kind(err, .Closed) })
+                assert s4.is_closed()
+            }
+            assert ScTlsCtrl.stats().1 == 1u64
+        }
+    }
+}
+
+test "stream client streams SSE events across split TLS records CRLF LF retry id comments and UTF-8" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            // Split header and first SSE event across multiple TLS records, including a 4-byte UTF-8 emoji (F0 9F 94 A5).
+            ScTlsCtrl.reset()
+            let r1: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: keep-alive\r\nevent: delta\r\nid: 7\nretry: 1500\ndata: line1\r\ndata: hi "
+            ScTlsCtrl.push_str(r1)
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/events")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                // Split 4-byte UTF-8 fire emoji (F0 9F 94 A5) across two TLS records.
+                ScTlsCtrl.push_bytes([0xf0u8, 0x9fu8])
+                ScTlsCtrl.push_bytes([0x94u8, 0xa5u8, 0x0du8, 0x0au8])
+                ScTlsCtrl.push_bytes([0x0du8, 0x0au8])
+                let parser: SseParser = SseParser.new()
+                let ev1_opt: Option<SseEvent> = s.next_sse(mut parser)?
+                let Option.Some(ev1) = ev1_opt else { assert false; return }
+                assert ev1.event == "delta"
+                assert ev1.id == "7"
+                assert ev1.retry == Option.Some(1500u64)
+                assert ev1.data == "line1\nhi \u{1F525}"
+                // Second event wasn't even queued yet; enqueue two events in one record, check id persistence on `parser`,
+                // then stop via `for_each_sse` before the third event.
+                ScTlsCtrl.push_str("data: second\n\ndata: third\n\ndata: fourth\n\n")
+                let Option.Some(ev2) = s.next_sse(mut parser)? else { assert false; return }
+                assert ev2 == SseEvent { event: "message", data: "second", id: "7", retry: Option.None }
+                let seen: Vec<SseEvent> = []
+                s.for_each_sse(|ev: SseEvent| -> bool {
+                    seen.push(ev.clone())
+                    false
+                })?
+                assert seen.len() == 1u64
+                assert seen[0] == SseEvent { event: "message", data: "third", id: "", retry: Option.None }
+                assert s.is_closed()
+            }
+
+            // stream_request_sse dials via HostLookup + Net + Tls and injects Accept: text/event-stream once.
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ping\n\n")
+            ScTlsCtrl.push_eof()
+            let got: Vec<str> = []
+            let head: ReplyHead = http.stream_request_sse(req, StreamConfig.default(), |ev: SseEvent| -> bool {
+                got.push(ev.data.clone())
+                true
+            })?
+            assert head.status == 200u16 && got.len() == 1u64 && got[0] == "ping"
+            let sent: str = ScTlsCtrl.sent_str()
+            assert sent.contains("Accept: text/event-stream\r\n")
+            let cinfo = ScTlsCtrl.connect_info()
+            assert cinfo.0 == 1u64 && cinfo.2 == "api.example.test" && !cinfo.3
+            // Raw fd ownership transferred to http.Tls, so ScMockNet.close must NOT have been called.
+            assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 0u64
+            assert ScTlsCtrl.stats().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64
+        }
+    }
+}
+
+test "stream client honors CancelToken before open mid-stream and between buffered SSE events" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/stream")
+
+            // 1. Pre-cancelled token aborts open_tls before any write/read and closes stream.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                ScTlsCtrl.reset()
+                let raw: TlsStream = ScTlsCtrl.mint_open()
+                let canceled: bool = try {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(move raw, req, StreamConfig.default(), tok)?
+                    HttpStream.close(move s)
+                    false
+                } catch {
+                    err => sc_is_canceled(err),
+                }
+                assert canceled
+                let st = ScTlsCtrl.stats()
+                assert st.1 == 1u64 && st.2 == 0u64 && st.3 == 0u64
+            }
+
+            // 2. Pre-cancelled token aborts open before dialing.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                ScTlsCtrl.reset()
+                ScNetCtrl.reset()
+                let canceled: bool = try {
+                    let s: HttpStream = HttpStream.open_with_cancel(req, StreamConfig.default(), tok)?
+                    HttpStream.close(move s)
+                    false
+                } catch {
+                    err => sc_is_canceled(err),
+                }
+                assert canceled && ScNetCtrl.counts().0 == 0u64 && ScTlsCtrl.connect_info().0 == 0u64
+            }
+
+            // 3. Cancel after chunk 1 aborts next_chunk without reading chunk 2, and uses bounded slice when waiting.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                ScTlsCtrl.push_timeout()
+                ScTlsCtrl.push_str("2\r\nok\r\n")
+                ScTlsCtrl.push_str("3\r\nbad\r\n0\r\n\r\n")
+                let raw: TlsStream = ScTlsCtrl.mint_open()
+                {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(move raw, req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s)
+                    assert sc_chunk_str(s.next_chunk_with_cancel(tok)?) == "ok"
+                    let rinfo = ScTlsCtrl.last_read_info()
+                    assert match rinfo.1 { Option.Some { value } => value <= STREAM_CANCEL_SLICE_NS, Option.None => false }
+                    let reads_after_1: u64 = ScTlsCtrl.stats().2
+                    tok.cancel()
+                    let canceled: bool = try {
+                        let _ = s.next_chunk_with_cancel(tok)?
+                        false
+                    } catch {
+                        err => sc_is_canceled(err),
+                    }
+                    assert canceled && s.is_closed() && ScTlsCtrl.stats().2 == reads_after_1 && ScTlsCtrl.stats().1 == 1u64
+                }
+            }
+
+            // 3b. Pre-cancelled token aborts open_fd_with_cancel and closes the supplied fd.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                tok.cancel()
+                ScNetCtrl.reset()
+                let canceled_fd: bool = try {
+                    let s: HttpStream = HttpStream.open_fd_with_cancel(std.os.from_raw(303i32), ClientRequest.get("http://api.example.test/"), StreamConfig.default(), tok)?
+                    HttpStream.close(move s)
+                    false
+                } catch {
+                    err => sc_is_canceled(err),
+                }
+                assert canceled_fd && ScNetCtrl.counts().1 == 1u64
+            }
+
+            // 4. Cancel inside SSE callback while a second event is already buffered in the same chunk.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                ScTlsCtrl.reset()
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\ndata: second\n\n")
+                let raw: TlsStream = ScTlsCtrl.mint_open()
+                {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(move raw, req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s)
+                    let seen: Vec<str> = []
+                    let canceled: bool = try {
+                        s.for_each_sse_with_cancel(tok, |ev: SseEvent| -> bool {
+                            seen.push(ev.data.clone())
+                            tok.cancel()
+                            true
+                        })?
+                        false
+                    } catch {
+                        err => sc_is_canceled(err),
+                    }
+                    assert canceled && seen.len() == 1u64 && seen[0] == "first" && s.is_closed()
+                }
+            }
+        }
+    }
+}
+
+priv fn sc_is_canceled(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Cancelled, .. }
+}
+priv fn sc_is_malformed(err: ClientError) -> bool {
+    err is ClientError.Response { kind: ResponseError.Malformed { .. }, .. }
+}
+priv fn sc_is_malformed_status(err: ClientError, want: u16) -> bool {
+    match err { ClientError.Response { status, kind: ResponseError.Malformed { .. }, .. } => status == want, _ => false }
+}
+priv fn sc_is_body_read(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.BodyRead { .. }, .. }
+}
+priv fn sc_is_tls_kind(err: ClientError, want: TlsErrorKind) -> bool {
+    match err { ClientError.Request { kind: RequestError.Tls { kind, .. }, .. } => kind == want, _ => false }
+}
+priv fn sc_is_too_large(err: ClientError, want_seen: u64, want_max: u64) -> bool {
+    match err { ClientError.Response { status: 200u16, kind: ResponseError.BodyTooLarge { seen, max }, .. } => seen == want_seen && max == want_max, _ => false }
+}
+priv fn sc_is_transport(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Transport { .. }, .. }
+}
+priv fn sc_is_insecure(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Insecure, .. }
+}
+priv fn sc_is_timeout(err: ClientError, want: TimeoutPhase) -> bool {
+    match err {
+        ClientError.Request { kind: RequestError.Timeout { phase }, .. } => phase == want,
+        _ => false,
+    }
+}
+
+priv fn stream_next_chunk_fails(
+    mut s: HttpStream,
+    check: (ClientError) -> bool,
+) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let _ = s.next_chunk()?
+        false
+    } catch {
+        err => check(err),
+    }
+}
+
+priv fn stream_open_tls_fails(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    check: (ClientError) -> bool,
+) -> bool needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ok: bool = try {
+        let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+        HttpStream.close(move s)
+        false
+    } catch {
+        err => check(err),
+    }
+    ok && ScTlsCtrl.stats().1 == 1u64
+}
+
+priv fn stream_open_fails(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    check: (ClientError) -> bool,
+) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    try {
+        let s: HttpStream = HttpStream.open(req, cfg)?
+        HttpStream.close(move s)
+        false
+    } catch {
+        err => check(err),
+    }
+}
+
+priv fn stream_open_fd_fails(
+    raw_fd: i32,
+    req: ClientRequest,
+    cfg: StreamConfig,
+    check: (ClientError) -> bool,
+) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let s: HttpStream = HttpStream.open_fd(std.os.from_raw(raw_fd), req, cfg)?
+        HttpStream.close(move s)
+        false
+    } catch {
+        err => check(err),
+    }
+}
+
+test "stream client enforces connect header idle and total deadlines and closes transport" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            // 1. TLS handshake timeout maps to TimeoutPhase.Connect and closes retained raw fd.
+            ScTlsCtrl.reset()
+            ScNetCtrl.reset()
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(1_000_000u64))
+            ScTlsCtrl.set_connect_fail(TlsErrorKind.Handshake, "TLS handshake timed out")
+            let r_conn: ClientRequest = ClientRequest.get("https://api.example.test/")
+                .with_timeout(ClientTimeout { connect_ms: 50u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+            assert stream_open_fails(r_conn, StreamConfig.default(), { err => sc_is_timeout(err, .Connect) })
+            assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 1u64
+            assert ScTlsCtrl.connect_info().4 > 0u64 && ScTlsCtrl.connect_info().4 <= 50u64
+
+            // 2. Header read timeout maps to TimeoutPhase.Header and closes TLS stream.
+            ScTlsCtrl.reset()
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.Test.set_step(std.time.nanos(20_000_000u64))
+            let r_hdr: ClientRequest = ClientRequest.get("https://api.example.test/")
+                .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 30u64, total_ms: 0u64, idle_ms: 0u64 })
+            assert stream_open_tls_fails(r_hdr, StreamConfig.default(), { e => sc_is_timeout(e, .Header) })
+
+            // 3. Idle body read timeout maps to TimeoutPhase.Idle and leaves TLS stream open until close.
+            stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            std.sys.Clock.Test.set_step(std.time.nanos(15_000_000u64))
+            let r_idle: ClientRequest = ClientRequest.get("https://api.example.test/")
+                .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 500u64, total_ms: 0u64, idle_ms: 20u64 })
+            {
+                let si = HttpStream.open_tls(ScTlsCtrl.mint_open(), r_idle, StreamConfig.default())?
+                defer HttpStream.close(move si)
+                assert stream_next_chunk_fails(mut si, { err => sc_is_timeout(err, .Idle) })
+                assert !si.is_closed() && !si.is_done() && ScTlsCtrl.stats().1 == 0u64
+            }
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            // 4. Total deadline tighter than idle maps to TimeoutPhase.Total.
+            stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            std.sys.Clock.Test.set_step(std.time.nanos(10_000_000u64))
+            let r_tot: ClientRequest = ClientRequest.get("https://api.example.test/")
+                .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 55u64, idle_ms: 5000u64 })
+            {
+                let st = HttpStream.open_tls(ScTlsCtrl.mint_open(), r_tot, StreamConfig.default())?
+                defer HttpStream.close(move st)
+                assert stream_next_chunk_fails(mut st, { err => sc_is_timeout(err, .Total) })
+                assert st.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+        }
+    }
+}
+
+test "stream client rejects smuggling malformed chunks oversized headers truncation and exposes non-2xx" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/x")
+
+            // 0. Header bytes that are not UTF-8 reach `headers` as sent.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_bytes(b"HTTP/1.1 999 Denied\r\nX-Name: caf\xe9\r\nContent-Length: 2\r\n\r\nno")
+            {
+                let s0 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s0)
+                assert s0.reply_head().status == 999 && s0.headers().get_bytes("X-Name") == .Some(b"caf\xe9")
+                assert s0.raw_headers().starts_with("X-Name: caf\u{fffd}\r\n")
+                assert sc_chunk_str(s0.next_chunk()?) == "no"
+            }
+
+            // 1. Transfer-Encoding + Content-Length smuggling rejected.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+            assert stream_open_tls_fails(req, StreamConfig.default(), { err => sc_is_malformed(err) })
+
+            // 2. Oversized header rejected against StreamConfig.max_head_bytes.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nX-Big: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            let cfg_small: StreamConfig = StreamConfig { max_head_bytes: 32u64 }
+            assert stream_open_tls_fails(req, cfg_small, { err => sc_is_malformed(err) })
+
+            // 3. Malformed chunk size preserves status and closes stream.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nab\r\n")
+            {
+                let sm: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move sm)
+                assert stream_next_chunk_fails(mut sm, { err => sc_is_malformed_status(err, 200u16) })
+                assert sm.is_closed()
+            }
+
+            // 4. Truncated Content-Length and truncated chunked return RequestError.BodyRead.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+            ScTlsCtrl.push_eof()
+            {
+                let st1: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move st1)
+                assert sc_chunk_str(st1.next_chunk()?) == "abc"
+                assert stream_next_chunk_fails(mut st1, { err => sc_is_body_read(err) })
+                assert st1.is_closed()
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi")
+            ScTlsCtrl.push_eof()
+            {
+                let st2: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move st2)
+                assert sc_chunk_str(st2.next_chunk()?) == "hi"
+                assert stream_next_chunk_fails(mut st2, { err => sc_is_body_read(err) })
+                assert st2.is_closed()
+            }
+
+            // 5. Redirect (302) and non-2xx (404) are returned for caller inspection.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 302 Found\r\nLocation: https://api.example.test/next\r\nContent-Length: 0\r\n\r\n")
+            {
+                let sr: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move sr)
+                assert sr.status() == 302u16 && sr.is_redirect() && !sr.is_ok()
+                assert sr.header("location") == Option.Some("https://api.example.test/next")
+                assert sr.next_chunk()? is Option.None
+            }
+
+            stream_seed_tls("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope")
+            {
+                let s404: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s404)
+                assert s404.status() == 404u16 && !s404.is_ok() && !s404.is_redirect()
+                assert sc_chunk_str(s404.next_chunk()?) == "nope"
+            }
+
+            // 6. max_body_bytes enforced eagerly on Content-Length.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n")
+            let cap10 = StreamConfig { max_body_bytes: .Some(10u64) }
+            assert stream_open_tls_fails(req, cap10, { err => sc_is_too_large(err, 50u64, 10u64) })
+
+            // 7. HEAD / 204 bodiless responses close immediately.
+            stream_seed_tls("HTTP/1.1 204 No Content\r\n\r\n")
+            {
+                let s204: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s204)
+                assert s204.is_done() && s204.is_closed() && s204.next_chunk()? is Option.None
+            }
+
+            // 8. Bounded read_chunk_bytes + short TLS writes + deferred flush.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.set_write_behavior(7u64, 1u64, 2u64, false)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabcdefghi")
+            {
+                let sb: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 4u64 })?
+                defer HttpStream.close(move sb)
+                let p1: str = sc_chunk_str(sb.next_chunk()?)
+                let p2: str = sc_chunk_str(sb.next_chunk()?)
+                let p3: str = sc_chunk_str(sb.next_chunk()?)
+                assert p1 == "ab" && p2 == "cdef" && p3 == "ghi"
+                assert sb.next_chunk()? is Option.None
+            }
+            assert ScTlsCtrl.sent_str().starts_with("GET /x HTTP/1.1\r\nHost: api.example.test\r\n")
+
+            // 9. Unexpected ALPN h2 rejected and TLS stream closed.
+            ScTlsCtrl.reset()
+            ScNetCtrl.reset()
+            ScTlsCtrl.set_connect_alpn(TlsAlpn.H2)
+            assert stream_open_fails(req, StreamConfig.default(), { err => sc_is_tls_kind(err, .Protocol) })
+            assert ScTlsCtrl.stats().1 == 1u64 && ScNetCtrl.counts().1 == 0u64
+
+            // 10. sse_request_tls accepts https:// and sets Accept: text/event-stream once.
+            let sse_req: str = http.sse_request_tls(Method.Get, "https://api.example.test/ev", "", "")?
+            assert sse_req.contains("GET /ev HTTP/1.1\r\n") && sse_req.contains("Accept: text/event-stream\r\n")
+            // 11. 404/non-2xx, EOF before headers, duplicate Content-Length, 103 Early Hints, HEAD, 205 with body, write_zero, POST JSON.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_eof()
+            assert stream_open_tls_fails(req, StreamConfig.default(), { err => sc_is_body_read(err) })
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd")
+            assert stream_open_tls_fails(req, StreamConfig.default(), { err => sc_is_malformed(err) })
+
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+            {
+                let s103: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s103)
+                assert s103.status() == 200u16 && sc_chunk_str(s103.next_chunk()?) == "hi"
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n")
+            {
+                let s_head: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), ClientRequest.head("https://api.example.test/h"), StreamConfig.default())?
+                defer HttpStream.close(move s_head)
+                assert s_head.is_done() && s_head.is_closed() && s_head.next_chunk()? is Option.None
+            }
+
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n")
+            {
+                let s205: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s205)
+                assert stream_next_chunk_fails(mut s205, { err => sc_is_malformed_status(err, 205u16) })
+                assert s205.is_closed()
+            }
+
+            ScTlsCtrl.reset()
+            ScTlsCtrl.set_write_behavior(0u64, 0u64, 0u64, true)
+            assert stream_open_tls_fails(req, StreamConfig.default(), { err => sc_is_transport(err) })
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            let post_req: ClientRequest = ClientRequest.post("https://api.example.test/chat")
+                .with_json_body("{\"stream\":true}")
+            {
+                let sp: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), post_req, StreamConfig.default())?
+                defer HttpStream.close(move sp)
+                assert sc_chunk_str(sp.next_chunk()?) == "ok"
+            }
+            let psent: str = ScTlsCtrl.sent_str()
+            assert psent.starts_with("POST /chat HTTP/1.1\r\n")
+            assert psent.contains("Content-Type: application/json\r\n")
+            assert psent.contains("Content-Length: 15\r\n")
+            assert psent.ends_with("{\"stream\":true}")
+
+            // 12. stream_request_body collects chunks and closes TLS stream cleanly.
+            stream_seed_both("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n")
+            ScTlsCtrl.push_str("3\r\nbar\r\n0\r\n\r\n")
+            let parts: Vec<str> = []
+            let bh: ReplyHead = http.stream_request_body(req, StreamConfig.default(), |chunk: [u8]| -> bool {
+                parts.push(sc_bytes_to_str(chunk))
+                true
+            })?
+            assert bh.status == 200u16 && parts.len() == 2u64 && parts[0] == "foo" && parts[1] == "bar"
+            assert ScTlsCtrl.stats().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64
+        }
+    }
+}
+
+test "stream client streams over plain TCP fd with EAGAIN EINTR and enforces cleartext and SSRF defaults" {
+    provide { ScNetCtrlMem } {
+        provide { TlsNone, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            // Cleartext refused by default.
+            let http_req: ClientRequest = ClientRequest.get("http://api.example.test/clear")
+            assert stream_open_fails(http_req, StreamConfig.default(), { err => sc_is_insecure(err) })
+
+            // Private IP refused by default.
+            let priv_req: ClientRequest = ClientRequest.get("https://priv.example.test/secret")
+            assert stream_open_fails(priv_req, StreamConfig.default(), { err =>
+                err is .Request { kind: .PrivateAddress, .. }
+            })
+
+            // Cleartext with allow_http: true survives EINTR and EAGAIN on send, poll, and recv.
+            ScNetCtrl.reset()
+            ScNetCtrl.set_send_faults(2u64, 2u64)
+            ScNetCtrl.set_poll_eintr(2u64)
+            ScNetCtrl.push_recv(ScNetStep.Eintr)
+            ScNetCtrl.push_recv(ScNetStep.Eagain)
+            ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" })
+            ScNetCtrl.push_recv(ScNetStep.Eagain)
+            ScNetCtrl.push_recv(ScNetStep.Eintr)
+            ScNetCtrl.push_recv(ScNetStep.Data { text: "5\r\nhello\r\n" })
+            ScNetCtrl.push_recv(ScNetStep.Data { text: "0\r\n\r\n" })
+            {
+                let s: HttpStream = HttpStream.open(http_req, StreamConfig { allow_http: true })?
+                defer HttpStream.close(move s)
+                assert !s.is_tls() && s.status() == 200u16
+                assert sc_chunk_str(s.next_chunk()?) == "hello"
+                assert s.next_chunk()? is Option.None
+            }
+            let cnt = ScNetCtrl.counts()
+            assert cnt.0 == 1u64 && cnt.1 == 1u64 && cnt.2 >= 3u64
+            assert ScNetCtrl.sent_str().starts_with("GET /clear HTTP/1.1\r\nHost: api.example.test\r\n")
+
+            // Direct open_fd takes ownership of an already-connected fd and closes it on completion/cancel.
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong" })
+            {
+                let sfd: HttpStream = HttpStream.open_fd(std.os.from_raw(201i32), http_req, StreamConfig.default())?
+                defer HttpStream.close(move sfd)
+                assert sc_chunk_str(sfd.next_chunk()?) == "pong" && sfd.is_closed()
+            }
+            assert ScNetCtrl.counts().1 == 1u64
+        }
+    }
+}
+
+priv fn sc_all_le(xs: Vec<u64>, limit: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] > limit { return false }
+    }
+    true
+}
+
+priv struct ScSetupHookState {
+    cancel_dns: bool,
+    cancel_connect: bool,
+    cancel_connect_start: bool,
+    cancel_hs_call: u64,
+    hs_seen: u64,
+    cancel_read_call: u64,
+    read_seen: u64,
+    cancel_close: bool,
+    advance_dns_ns: u64,
+    advance_connect_ns: u64,
+    advance_hs_ns: u64,
+    advance_read_ns: u64,
+    dns_fail: bool,
+    dns_calls: u64,
+    gate: u8,
+}
+
+priv fn sc_hook_state_new() -> ScSetupHookState {
+    ScSetupHookState {
+        cancel_dns: false,
+        cancel_connect: false,
+        cancel_connect_start: false,
+        cancel_hs_call: 0u64,
+        hs_seen: 0u64,
+        cancel_read_call: 0u64,
+        read_seen: 0u64,
+        cancel_close: false,
+        advance_dns_ns: 0u64,
+        advance_connect_ns: 0u64,
+        advance_hs_ns: 0u64,
+        advance_read_ns: 0u64,
+        dns_fail: false,
+        dns_calls: 0u64,
+        gate: 0u8,
+    }
+}
+
+priv fn sc_hook_get_gate(state: std.sync.Shared<std.sync.Mutex<ScSetupHookState>>) -> u8 {
+    std.sync.Shared.with_mutex<ScSetupHookState, u8>(state, |mut st: ScSetupHookState| -> u8 { st.gate })
+}
+
+priv fn sc_hook_set_gate(state: std.sync.Shared<std.sync.Mutex<ScSetupHookState>>, v: u8) {
+    std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| { st.gate = v })
+}
+
+priv shareable service ScHookCtrl {
+    fn reset()
+    fn set_dns(fail_flag: bool, cancel_it: bool, advance_ns: u64);
+    fn set_connect(cancel_it: bool, advance_ns: u64);
+    fn set_tls(cancel_start: bool, cancel_hs_call: u64, advance_hs_ns: u64);
+    fn set_read(cancel_read_call: u64, advance_read_ns: u64);
+    fn set_close(cancel_it: bool);
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<ScSetupHookState>> from {};
+    fn fire_dns() -> bool;
+    fn fire_connect();
+    fn fire_connect_start();
+    fn fire_hs();
+    fn fire_read();
+    fn fire_close();
+}
+
+@derive(Copy)
+priv enum StreamHookKind { Dns, Connect, ConnectStart, Handshake, Read, Close }
+
+priv fn stream_hook_fire(
+    state: std.sync.Shared<std.sync.Mutex<ScSetupHookState>>,
+    kind: StreamHookKind,
+) -> bool needs { std.sys.Clock.TestControl } {
+    let (fail_flag, should_cancel, adv): (bool, bool, u64) =
+        std.sync.Shared.with_mutex<ScSetupHookState, (bool, bool, u64)>(
+            state,
+            { mut st: ScSetupHookState =>
+                let (ff, fire, ns): (bool, bool, u64) = match kind {
+                    .Dns => {
+                        st.dns_calls += 1u64
+                        (st.dns_fail, st.cancel_dns, st.advance_dns_ns)
+                    },
+                    .Connect => (false, st.cancel_connect, st.advance_connect_ns),
+                    .ConnectStart => (false, st.cancel_connect_start, 0u64),
+                    .Handshake => {
+                        st.hs_seen += 1u64
+                        let hit = st.cancel_hs_call != 0u64 && st.hs_seen == st.cancel_hs_call
+                        (false, hit, st.advance_hs_ns)
+                    },
+                    .Read => {
+                        st.read_seen += 1u64
+                        let hit = st.cancel_read_call != 0u64 && st.read_seen == st.cancel_read_call
+                        (false, hit, st.advance_read_ns)
+                    },
+                    .Close => {
+                        let hit = st.cancel_close
+                        if hit { st.cancel_close = false }
+                        (false, hit, 0u64)
+                    },
+                }
+                if fire { st.gate = 1u8 }
+                (ff, fire, ns)
+            },
+        )
+    if adv > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(adv)) }
+    if should_cancel { while sc_hook_get_gate(state) == 1u8 { () } }
+    fail_flag
+}
+
+priv layer ScHookCtrlMem: ScHookCtrl needs { std.sys.Clock.TestControl } {
+    let state: std.sync.Shared<std.sync.Mutex<ScSetupHookState>> =
+        std.sync.Shared.new_mutex<ScSetupHookState>(sc_hook_state_new())
+
+    fn reset() {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, { mut st: ScSetupHookState =>
+            st = sc_hook_state_new()
+        })
+    }
+
+    fn set_dns(fail_flag: bool, cancel_it: bool, advance_ns: u64) {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| {
+            st.dns_fail = fail_flag
+            st.cancel_dns = cancel_it
+            st.advance_dns_ns = advance_ns
+        })
+    }
+
+    fn set_connect(cancel_it: bool, advance_ns: u64) {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| {
+            st.cancel_connect = cancel_it
+            st.advance_connect_ns = advance_ns
+        })
+    }
+
+    fn set_tls(cancel_start: bool, cancel_hs_call: u64, advance_hs_ns: u64) {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| {
+            st.cancel_connect_start = cancel_start
+            st.cancel_hs_call = cancel_hs_call
+            st.advance_hs_ns = advance_hs_ns
+        })
+    }
+
+    fn set_read(cancel_read_call: u64, advance_read_ns: u64) {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| {
+            st.cancel_read_call = cancel_read_call
+            st.read_seen = 0u64
+            st.advance_read_ns = advance_read_ns
+            st.gate = 0u8
+        })
+    }
+
+    fn set_close(cancel_it: bool) {
+        std.sync.Shared.with_mutex<ScSetupHookState, ()>(state, |mut st: ScSetupHookState| {
+            st.cancel_close = cancel_it
+            st.gate = 0u8
+        })
+    }
+
+    fn share_state() -> std.sync.Shared<std.sync.Mutex<ScSetupHookState>> {
+        std.sync.Shared.share<std.sync.Mutex<ScSetupHookState>>(state)
+    }
+
+    fn fire_dns() -> bool { stream_hook_fire(state, .Dns) }
+    fn fire_connect() { let _ = stream_hook_fire(state, .Connect) }
+    fn fire_connect_start() { let _ = stream_hook_fire(state, .ConnectStart) }
+    fn fire_hs() { let _ = stream_hook_fire(state, .Handshake) }
+    fn fire_read() { let _ = stream_hook_fire(state, .Read) }
+    fn fire_close() { let _ = stream_hook_fire(state, .Close) }
+}
+
+priv fn stream_reset_hooked()
+    needs { ScTlsCtrl, ScNetCtrl, ScHookCtrl, std.sys.Clock.TestControl } {
+    ScTlsCtrl.reset()
+    ScNetCtrl.reset()
+    ScHookCtrl.reset()
+    std.sys.Clock.Test.reset()
+}
+
+priv fn sc_run_setup_case(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    use_canceler: bool,
+    want_canceled: bool,
+    want_timeout_phase: TimeoutPhase,
+) needs { ScHookCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let st: std.sync.Shared<std.sync.Mutex<ScSetupHookState>> = ScHookCtrl.share_state()
+    let ok: bool = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        if use_canceler {
+            let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while sc_hook_get_gate(st) == 0u8 { () }
+                if sc_hook_get_gate(st) == 1u8 {
+                    tok.cancel()
+                    sc_hook_set_gate(st, 2u8)
+                }
+            }
+            let got: bool = try {
+                let s: HttpStream = HttpStream.open_with_cancel(req, cfg, tok)?
+                HttpStream.close(move s); false
+            } catch { err => if want_canceled { sc_is_canceled(err) } else { sc_is_timeout(err, want_timeout_phase) } }
+            sc_hook_set_gate(st, 3u8)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+            got
+        } else {
+            try {
+                let s: HttpStream = HttpStream.open_with_cancel(req, cfg, tok)?
+                HttpStream.close(move s); false
+            } catch { err => if want_canceled { sc_is_canceled(err) } else { sc_is_timeout(err, want_timeout_phase) } }
+        }
+    }
+    std.sync.Shared.release_mutex<ScSetupHookState>(move st)
+    assert ok
+}
+
+priv layer ScHookLookup: http.HostLookup needs { ScHookCtrl } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let should_fail: bool = ScHookCtrl.fire_dns()
+        if should_fail {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        if host == "multi.example.test" {
+            ["93.184.216.34", "93.184.216.35"]
+        } else {
+            ["93.184.216.34"]
+        }
+    }
+}
+
+priv layer ScHookNet: std.sys.Net needs { ScNetCtrl, ScHookCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        ScHookCtrl.fire_connect()
+        let (ns, has): (u64, bool) = sc_timeout_parts(timeout)
+        std.os.from_raw(ScNetCtrl.on_connect(ns, has)?)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 0u16 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { () }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from >= tx.len() { 0u64 } else { ScNetCtrl.on_send(tx.view_range(from, tx.len()))? }
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { Option.None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { Option.None }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, spare: u64) -> u64 fails { std.sys.IoError } {
+        stream_mock_recv_upto(mut into, spare)?
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { () }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.unspecified(0u16), len: 0u64 }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        ScNetCtrl.on_close()
+    }
+}
+
+priv layer ScHookTls: http.Tls needs { ScTlsCtrl, ScHookCtrl } {
+    fn connect(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsOpened fails { ClientError } {
+        ScTlsCtrl.on_connect(fd_raw_or_token, cfg)?
+    }
+    fn connect_start(fd_raw_or_token: u64, cfg: TlsConnectConfig) -> TlsStream fails { ClientError } {
+        ScHookCtrl.fire_connect_start()
+        ScTlsCtrl.on_connect_start(fd_raw_or_token, cfg)?
+    }
+    fn handshake_within(_s: TlsStream, timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError } {
+        ScHookCtrl.fire_hs()
+        ScTlsCtrl.on_handshake(timeout_ns)?
+    }
+    fn read_within(_s: TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { ClientError } {
+        ScHookCtrl.fire_read()
+        ScTlsCtrl.on_read(max_bytes, timeout_ns)?
+    }
+    fn write_some_within(_s: TlsStream, data: [u8], _timeout_ns: Option<u64>) -> Option<u64> fails { ClientError } {
+        ScTlsCtrl.on_write(data)?
+    }
+    fn peer_info(s: TlsStream) -> TlsPeerInfo fails { ClientError } {
+        sc_mock_peer_info(s)?
+    }
+
+    fn close(move s: TlsStream) {
+        ScHookCtrl.fire_close()
+        ScTlsCtrl.on_close(TlsStream.unpack(ScTlsCtrl.cap(), move s) is Option.Some { .. })
+    }
+}
+
+test "stream client bounds plain TCP recv_upto to exact capacity and enforces max_head_bytes on 1xx" {
+    provide { ScNetCtrlMem } {
+        provide { TlsNone, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("http://api.example.test/bounded")
+
+            // 1. Small read_chunk_bytes (< 64-byte Bytes.grow min) is never exceeded by recv_upto spare/cap.
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(ScNetStep.Data { text: "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789" })
+            {
+                let s: HttpStream = HttpStream.open_fd(std.os.from_raw(401i32), req, StreamConfig { read_chunk_bytes: 4u64 })?
+                defer HttpStream.close(move s)
+                let body: str = ""
+                while s.next_chunk()? is Option.Some(c) {
+                    assert c.len() <= 4u64
+                    body.push(sc_bytes_to_str(c.view_of()))
+                }
+                assert body == "0123456789"
+            }
+            let av1: Vec<u64> = ScNetCtrl.recv_avails()
+            assert av1.len() > 0u64 && sc_all_le(av1, 4u64)
+
+            // 2. Large header followed by small read_chunk_bytes never retains oversized rx capacity for body reads.
+            let pad: str = std.text.repeat("a", 180u64)
+            let big_head: str = "HTTP/1.1 200 OK\r\nX-Pad: $pad\r\nContent-Length: 48\r\n\r\n"
+            let body48: str = std.text.repeat("z", 48u64)
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(ScNetStep.Data { text: big_head })
+            ScNetCtrl.push_recv(ScNetStep.Data { text: body48 })
+            {
+                let s2: HttpStream = HttpStream.open_fd(
+                    std.os.from_raw(402i32),
+                    req,
+                    StreamConfig { read_chunk_bytes: 16u64, max_head_bytes: 512u64 },
+                )?
+                defer HttpStream.close(move s2)
+                assert s2.rx.cap() <= 16u64
+                ScNetCtrl.clear_recv_avails()
+                let total: u64 = 0u64
+                while s2.next_chunk()? is Option.Some(c) {
+                    assert c.len() <= 16u64
+                    total += c.len()
+                }
+                assert total == 48u64 && s2.rx.cap() == 0u64
+            }
+            let av2: Vec<u64> = ScNetCtrl.recv_avails()
+            assert av2.len() == 3u64 && sc_all_le(av2, 16u64)
+
+            // 3. Oversized 103 Early Hints (250 bytes) + 200 OK cannot bypass max_head_bytes = 200 via doubling.
+            let hint_pad: str = std.text.repeat("h", 216u64)
+            let wire_103: str = "HTTP/1.1 103 Early Hints\r\nX: $hint_pad\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(ScNetStep.Data { text: wire_103.clone() })
+            let cfg_103 = StreamConfig { read_chunk_bytes: 100u64, max_head_bytes: 200u64 }
+            assert stream_open_fd_fails(403i32, req, cfg_103, { err => sc_is_malformed(err) })
+            let av3: Vec<u64> = ScNetCtrl.recv_avails()
+            assert av3.len() == 3u64 && av3[0] == 100u64 && av3[1] == 100u64 && av3[2] == 2u64
+
+            // 4. take_final_head itself enforces max_head on an already-buffered 103 interim head.
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            buf.push_str(wire_103)
+            let scan: u64 = 0u64
+            let interim: u8 = 0u8
+            let continued: bool = false
+            let tfh_rejected: bool = try {
+                let _ = take_final_head(mut buf, mut scan, mut interim, mut continued, false, 200u64)?
+                false
+            } catch {
+                http.BadReply { at } => at == 200u64,
+            }
+            assert tfh_rejected
+
+            // 5. stream_append_capped clamps growth at head_limit + 2 (202) instead of doubling 200 -> 400.
+            let capped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+            capped.push_str(std.text.repeat("x", 200u64))
+            assert capped.cap() == 200u64
+            stream_append_capped(mut capped, "\r\n", 202u64, false)
+            assert capped.len() == 202u64 && capped.cap() == 202u64
+
+            // 6. stream_append_capped with zeroize_old=true preserves bytes and clamp across both
+            //    the empty-buffer replacement path and the non-empty growth path.
+            let empty_old: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+            empty_old.push_str("abcd")
+            empty_old.consume(4u64)
+            stream_append_capped(mut empty_old, "0123456789", 10u64, true)
+            assert std.bytes.eq(empty_old.view_of(), b"0123456789") && empty_old.cap() == 10u64
+            let grow_old: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+            grow_old.push_str("secret!!")
+            stream_append_capped(mut grow_old, "\r\n", 10u64, true)
+            assert std.bytes.eq(grow_old.view_of(), b"secret!!\r\n") && grow_old.cap() == 10u64
+            stream_append_capped(mut grow_old, "tail", std.u64.MAX, true)
+            assert std.bytes.eq(grow_old.view_of(), b"secret!!\r\ntail") && grow_old.cap() == 20u64
+        }
+    }
+}
+
+test "stream client cancels and enforces deadlines across DNS TCP connect and sliced TLS handshake" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let https_req: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+            .with_timeout(ClientTimeout { connect_ms: 500u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+        let http_req: ClientRequest = ClientRequest.get("http://multi.example.test/s")
+            .with_timeout(ClientTimeout { connect_ms: 500u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+
+        // 1. Cancel during DNS (both Ok and Err) returns Cancelled without calling Net.connect.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScHookCtrl.set_dns(false, true, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 0u64 && ScTlsCtrl.connect_info().0 == 0u64
+
+                stream_reset_hooked()
+                ScHookCtrl.set_dns(true, true, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 0u64
+
+                // 2. Deadline expiring during DNS (both Ok and Err) returns TimeoutPhase.Connect.
+                stream_reset_hooked()
+                ScHookCtrl.set_dns(false, false, 600_000_000u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), false, false, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 0u64
+
+                stream_reset_hooked()
+                ScHookCtrl.set_dns(true, false, 600_000_000u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), false, false, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 0u64
+            }
+        }
+
+        // 3. Cancel during TCP connect on Ok closes fd once; on ETIMEDOUT / ECONNREFUSED returns Cancelled without dialing addr 2.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScHookCtrl.set_connect(true, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 1u64
+
+                stream_reset_hooked()
+                ScNetCtrl.push_connect_outcome(1u8)
+                ScHookCtrl.set_connect(true, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 1u64
+
+                stream_reset_hooked()
+                ScNetCtrl.push_connect_outcome(2u8)
+                ScHookCtrl.set_connect(true, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 1u64
+            }
+        }
+
+        // 4. Deadline expiring during TCP connect on ECONNREFUSED skips addr 2; on cleartext Ok closes fd once.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScNetCtrl.push_connect_outcome(2u8)
+                ScHookCtrl.set_connect(false, 600_000_000u64)
+                sc_run_setup_case(http_req, StreamConfig { allow_http: true }, false, false, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 1u64
+
+                stream_reset_hooked()
+                ScHookCtrl.set_connect(false, 600_000_000u64)
+                sc_run_setup_case(http_req, StreamConfig { allow_http: true }, false, false, TimeoutPhase.Connect)
+                assert ScNetCtrl.counts().0 == 1u64 && ScNetCtrl.counts().1 == 1u64
+            }
+        }
+
+        // 5. Stalled TLS handshake with 60 s connect_ms cancels in <= 50 ms slices on 1 preserved connection.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScTlsCtrl.set_handshake(10u64, Option.None, "")
+                ScHookCtrl.set_tls(false, 2u64, 10_000_000u64)
+                let long_req: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 60_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 })
+                sc_run_setup_case(long_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                let (calls, max_to, saw_none): (u64, u64, bool) = ScTlsCtrl.hs_info()
+                assert calls == 2u64 && !saw_none && max_to <= STREAM_CANCEL_SLICE_NS
+                assert ScTlsCtrl.connect_info().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64 && ScNetCtrl.counts().1 == 0u64
+
+                // 6. Stalled TLS handshake with connect_ms == 0 && total_ms == 0 still uses <= 50 ms slices.
+                stream_reset_hooked()
+                ScTlsCtrl.set_handshake(10u64, Option.None, "")
+                ScHookCtrl.set_tls(false, 1u64, 0u64)
+                let zero_req: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 })
+                sc_run_setup_case(zero_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                let (z_calls, z_max_to, z_saw_none): (u64, u64, bool) = ScTlsCtrl.hs_info()
+                assert z_calls == 1u64 && !z_saw_none && z_max_to <= STREAM_CANCEL_SLICE_NS
+                assert ScTlsCtrl.stats().1 == 1u64 && ScNetCtrl.counts().1 == 0u64
+            }
+        }
+
+        // 7. Cancel wins on handshake_within error and on connect_start error (closing fd exactly once).
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScTlsCtrl.set_handshake(0u64, Option.Some(TlsErrorKind.Handshake), "TLS handshake timed out")
+                ScHookCtrl.set_tls(false, 1u64, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScTlsCtrl.stats().1 == 1u64 && ScNetCtrl.counts().1 == 0u64
+
+                stream_reset_hooked()
+                ScTlsCtrl.set_connect_fail(TlsErrorKind.Handshake, "TLS handshake timed out")
+                ScHookCtrl.set_tls(true, 0u64, 0u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), true, true, TimeoutPhase.Connect)
+                assert ScTlsCtrl.stats().1 == 0u64 && ScNetCtrl.counts().1 == 1u64
+            }
+        }
+
+        // 8. TLS handshake expiring across multiple pending slices maps to TimeoutPhase.Connect (and closes once).
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScTlsCtrl.set_handshake(100u64, Option.None, "")
+                ScHookCtrl.set_tls(false, 0u64, 200_000_000u64)
+                sc_run_setup_case(https_req, StreamConfig.default(), false, false, TimeoutPhase.Connect)
+                let (calls, _, _): (u64, u64, bool) = ScTlsCtrl.hs_info()
+                assert calls >= 2u64 && ScTlsCtrl.connect_info().0 == 1u64 && ScTlsCtrl.stats().1 == 1u64
+            }
+        }
+    }
+}
+
+test "stream client rejects TLS handshake completing at or past connect deadline" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let reply_200: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+        // 1. Final handshake step landing exactly at connect_ms (while total_ms is later) fails
+        //    TimeoutPhase.Connect, closes TLS once, and writes zero request bytes.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScTlsCtrl.push_str(reply_200)
+                ScHookCtrl.set_tls(false, 0u64, 50_000_000u64)
+                let req: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 50u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+                sc_run_setup_case(req, StreamConfig.default(), false, false, TimeoutPhase.Connect)
+                let (calls, _, _): (u64, u64, bool) = ScTlsCtrl.hs_info()
+                let (_, closes, reads, writes): (u64, u64, u64, u64) = ScTlsCtrl.stats()
+                assert calls == 1u64 && closes == 1u64 && reads == 0u64 && writes == 0u64
+                assert ScTlsCtrl.sent_str() == "" && ScNetCtrl.counts().1 == 0u64
+
+                // 2. Final handshake step 1 ns before connect_ms still succeeds and sends the request.
+                stream_reset_hooked()
+                ScTlsCtrl.push_str(reply_200)
+                ScHookCtrl.set_tls(false, 0u64, 49_999_999u64)
+                let req2: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 50u64, headers_ms: 500u64, total_ms: 1000u64, idle_ms: 500u64 })
+                {
+                    let s: HttpStream = HttpStream.open(req2, StreamConfig.default())?
+                    defer HttpStream.close(move s)
+                    assert s.status() == 200u16 && ScTlsCtrl.stats().3 >= 1u64
+                }
+                assert ScTlsCtrl.stats().1 == 1u64
+
+                // 3. Earlier total_ms subsumed by connect_deadline reports TimeoutPhase.Total with no writes.
+                stream_reset_hooked()
+                ScTlsCtrl.push_str(reply_200)
+                ScHookCtrl.set_tls(false, 0u64, 50_000_000u64)
+                let req3: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 1000u64, headers_ms: 500u64, total_ms: 50u64, idle_ms: 500u64 })
+                sc_run_setup_case(req3, StreamConfig.default(), false, false, TimeoutPhase.Total)
+                let (_, closes3, reads3, writes3): (u64, u64, u64, u64) = ScTlsCtrl.stats()
+                assert closes3 == 1u64 && reads3 == 0u64 && writes3 == 0u64 && ScTlsCtrl.sent_str() == ""
+            }
+        }
+
+        // 4. Disabled connect_ms and total_ms (both 0) stay unbounded when handshake advances the clock.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                stream_reset_hooked()
+                ScTlsCtrl.push_str(reply_200)
+                ScHookCtrl.set_tls(false, 0u64, 50_000_000u64)
+                let req: ClientRequest = ClientRequest.get("https://multi.example.test/s")
+                    .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 })
+                {
+                    let s: HttpStream = HttpStream.open(req, StreamConfig.default())?
+                    defer HttpStream.close(move s)
+                    assert s.status() == 200u16 && ScTlsCtrl.stats().3 >= 1u64
+                }
+                assert ScTlsCtrl.stats().1 == 1u64 && ScTlsCtrl.connect_info().4 == CLIENT_FETCH_NO_TIMEOUT_MS
+            }
+        }
+    }
+}
+test "stream client stops on cancelled SseParser without spinning" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/events")
+
+            // 1. Parser already marked cancelled (directly) with buffered body returns None immediately without reading.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: a\n\ndata: b\n\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                let p: SseParser = SseParser.new()
+                let first: Option<SseEvent> = s.next_sse(mut p)?
+                assert first is Option.Some { .. }
+                let reads_before: u64 = ScTlsCtrl.stats().2
+                p.cancelled = true
+                assert s.next_sse(mut p)? is Option.None
+                assert s.is_closed() && s.is_done() && ScTlsCtrl.stats().2 == reads_before
+            }
+
+            // 2. Parser cancelled via SseParser.feed returning false on a fresh stream with unread buffered rx.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: pending\n\n")
+            {
+                let s2: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s2)
+                let p2: SseParser = SseParser.new()
+                let seed: std.bytes.Bytes = std.bytes.Bytes.new()
+                seed.push_str("data: stop\n\n")
+                let kept: bool = p2.feed(seed, 0u64, seed.len(), |_ev: SseEvent| -> bool { false })?
+                assert !kept && p2.cancelled
+                let reads_before: u64 = ScTlsCtrl.stats().2
+                assert s2.next_sse(mut p2)? is Option.None
+                assert s2.is_closed() && s2.is_done() && ScTlsCtrl.stats().2 == reads_before
+            }
+        }
+    }
+}
+
+test "stream client honors finished over buffered data after abort cancel and decode errors" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/events")
+
+            // 1. Stopping for_each_sse after the first of two coalesced events discards the second on subsequent pulls.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\ndata: second\n\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                let seen: Vec<str> = []
+                s.for_each_sse(|ev: SseEvent| -> bool {
+                    seen.push(ev.data.clone())
+                    false
+                })?
+                assert seen.len() == 1u64 && seen[0] == "first" && s.is_done() && s.is_closed()
+                let p: SseParser = SseParser.new()
+                assert s.next_sse(mut p)? is Option.None
+                assert s.next_chunk()? is Option.None
+            }
+
+            // 2. Direct abort() after reading event 1 discards coalesced event 2.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\ndata: two\n\n")
+            {
+                let s2: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s2)
+                let p: SseParser = SseParser.new()
+                assert s2.next_sse(mut p)? is Option.Some { .. }
+                s2.abort()
+                assert s2.is_done() && s2.is_closed()
+                assert s2.next_sse(mut p)? is Option.None
+                assert s2.next_chunk()? is Option.None
+            }
+
+            // 3. Cancellation between coalesced SSE events discards remaining bytes for later non-cancelled pulls.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                ScTlsCtrl.reset()
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\ndata: second\n\n")
+                {
+                    let s3: HttpStream = HttpStream.open_tls_with_cancel(ScTlsCtrl.mint_open(), req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s3)
+                    let p: SseParser = SseParser.new()
+                    assert s3.next_sse_with_cancel(mut p, tok)? is Option.Some { .. }
+                    tok.cancel()
+                    let canceled: bool = try {
+                        let _ = s3.next_sse_with_cancel(mut p, tok)?
+                        false
+                    } catch { err => sc_is_canceled(err) }
+                    assert canceled && s3.is_done() && s3.is_closed()
+                    assert s3.next_sse(mut p)? is Option.None
+                    assert s3.next_chunk()? is Option.None
+                }
+            }
+
+            // 4. Chunked BodyTooLarge after partial buffered bytes discards them on subsequent pulls.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n")
+            {
+                let s4: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: Option.Some(6u64) })?
+                defer HttpStream.close(move s4)
+                let failed: bool = try {
+                    while s4.next_chunk()? is Option.Some { .. } {}
+                    false
+                } catch { err => sc_is_too_large(err, 8u64, 6u64) }
+                assert failed && s4.is_done() && s4.is_closed()
+                assert s4.next_chunk()? is Option.None
+            }
+
+            // 5. Malformed SSE (invalid UTF-8) followed by a valid coalesced event discards the tail.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_bytes(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: \xff\n\ndata: after\n\n",
+            )
+            {
+                let s5: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s5)
+                let p: SseParser = SseParser.new()
+                let bad: bool = try {
+                    let _ = s5.next_sse(mut p)?
+                    false
+                } catch { err => sc_is_malformed_status(err, 200u16) }
+                assert bad && s5.is_done() && s5.is_closed()
+                assert s5.next_sse(mut p)? is Option.None
+                assert s5.next_chunk()? is Option.None
+            }
+        }
+    }
+}
+
+test "stream client enforces total_ms deadline before delivering buffered SSE events and chunks" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/events")
+                .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 50u64, idle_ms: 5000u64 })
+
+            // 1. Two coalesced SSE events: callback 1 runs past total_ms; event 2 fails TimeoutPhase.Total and is discarded.
+            ScTlsCtrl.reset()
+            std.sys.Clock.Test.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\ndata: second\n\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                let seen: Vec<str> = []
+                let timed_out: bool = try {
+                    s.for_each_sse(|ev: SseEvent| -> bool {
+                        seen.push(ev.data.clone())
+                        std.sys.Clock.Test.advance(std.time.nanos(50_000_000u64))
+                        true
+                    })?
+                    false
+                } catch { err => sc_is_timeout(err, TimeoutPhase.Total) }
+                assert timed_out && seen.len() == 1u64 && seen[0] == "first" && s.is_closed() && s.is_done()
+                let p: SseParser = SseParser.new()
+                assert s.next_sse(mut p)? is Option.None
+            }
+
+            // 2. Fully buffered sized body in rx: clock passes total_ms before first next_chunk -> TimeoutPhase.Total.
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            {
+                let s2: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s2)
+                std.sys.Clock.Test.advance(std.time.nanos(50_000_000u64))
+                assert stream_next_chunk_fails(mut s2, { err => sc_is_timeout(err, .Total) })
+                assert s2.is_closed() && s2.is_done()
+                assert s2.next_chunk()? is Option.None
+            }
+
+            // 3. Multi-chunk buffered sized body in body: clock passes total_ms between chunk 1 and chunk 2.
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcdefghij")
+            {
+                let s3: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 64u64 })?
+                defer HttpStream.close(move s3)
+                s3.read_chunk_bytes = 5u64
+                assert sc_chunk_str(s3.next_chunk()?) == "abcde"
+                std.sys.Clock.Test.advance(std.time.nanos(50_000_000u64))
+                assert stream_next_chunk_fails(mut s3, { err => sc_is_timeout(err, .Total) })
+                assert s3.is_closed() && s3.is_done()
+                assert s3.next_chunk()? is Option.None
+            }
+        }
+    }
+}
+
+test "stream client enforces scheme, TLS peer host/ALPN binding, chunk cap, and ms ceiling" {
+    assert stream_effective_chunk(StreamConfig { read_chunk_bytes: 99_999_999u64 }) == STREAM_MAX_READ_CHUNK_BYTES
+    assert stream_effective_chunk(StreamConfig.default()) == STREAM_READ_CHUNK_BYTES
+    let max_ms: u64 = std.u64.MAX / 1_000_000u64
+
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let huge = StreamDeadline { at_ns: std.u64.MAX, phase: TimeoutPhase.Connect }
+            assert stream_remaining_ms(.Some(huge), Method.Get, "https://api.example.test/")? == max_ms
+            ScNetCtrl.reset()
+            let https_root = ClientRequest.get("https://api.example.test/")
+            let http_root = ClientRequest.get("http://api.example.test/")
+            let def_cfg = StreamConfig.default()
+            assert stream_open_fd_fails(501i32, https_root, def_cfg, { err => sc_is_insecure(err) })
+            assert ScNetCtrl.counts().1 == 1u64
+
+            ScTlsCtrl.reset()
+            assert stream_open_tls_fails(http_root, def_cfg, { err => sc_is_insecure(err) })
+            assert ScTlsCtrl.stats().3 == 0u64
+
+            ScTlsCtrl.reset()
+            ScTlsCtrl.set_peer("other.example.test", TlsAlpn.Http11)
+            assert stream_open_tls_fails(https_root, def_cfg, { e => sc_is_tls_kind(e, .HostnameMismatch) })
+            assert ScTlsCtrl.stats().3 == 0u64
+
+            ScTlsCtrl.reset()
+            ScTlsCtrl.set_peer("api.example.test", TlsAlpn.H2)
+            assert stream_open_tls_fails(https_root, def_cfg, { e => sc_is_tls_kind(e, .Protocol) })
+            assert ScTlsCtrl.stats().3 == 0u64
+
+            // peer_info failure preserves request method (POST) and URL and closes stream.
+            ScTlsCtrl.reset()
+            let foreign_s: TlsStream = TlsStream.mint(TlsIssuer.next(), 1u32, 1u32)
+            let post_err: bool = try {
+                let s: HttpStream = HttpStream.open_tls(move foreign_s, ClientRequest.post("https://api.example.test/submit"), StreamConfig.default())?
+                HttpStream.close(move s)
+                false
+            } catch {
+                ClientError.Request { method, url, kind: RequestError.Tls { kind: TlsErrorKind.Protocol, .. } } =>
+                    method == Method.Post && url == "https://api.example.test/submit",
+                ClientError.Request { .. } | ClientError.Response { .. } => false,
+            }
+            assert post_err
+        }
+    }
+}
+
+@derive(Copy)
+priv enum StreamDrainKind { Bytes, Text }
+
+priv fn stream_read_all_fails(
+    mut s: HttpStream,
+    kind: StreamDrainKind,
+    check: (ClientError) -> bool,
+) -> bool needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let matched: bool = try {
+        match kind {
+            .Bytes => { let _ = s.read_all_bytes()? },
+            .Text => { let _ = s.read_all_text()? },
+        }
+        false
+    } catch {
+        err => check(err),
+    }
+    matched && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1u64
+}
+
+priv fn stream_open_read_all_fails(
+    req: ClientRequest,
+    kind: StreamDrainKind,
+    advance_ns: u64,
+    check: (ClientError) -> bool,
+) -> bool
+    needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { ClientError } {
+    let ok: bool = {
+        let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+        defer HttpStream.close(move s)
+        if advance_ns > 0u64 { std.sys.Clock.Test.advance(std.time.nanos(advance_ns)) }
+        stream_read_all_fails(mut s, kind, { err => check(err) })
+    }
+    ok && ScTlsCtrl.stats().1 == 1u64
+}
+
+priv fn stream_read_all_canceled(
+    mut s: HttpStream,
+    tok: std.tasks.CancelToken,
+    kind: StreamDrainKind,
+) -> bool needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let canceled: bool = try {
+        match kind {
+            .Bytes => { let _ = s.read_all_bytes_with_cancel(tok)? },
+            .Text => { let _ = s.read_all_text_with_cancel(tok)? },
+        }
+        false
+    } catch {
+        err => sc_is_canceled(err),
+    }
+    canceled && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1u64
+}
+
+priv fn stream_read_all_text_ok(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    prior_read: u64,
+    want_bytes_read: u64,
+) -> str
+    needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    fails { ClientError } {
+    let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+    defer HttpStream.close(move s)
+    if prior_read > 0u64 { s.total_read = prior_read }
+    let text: str = s.read_all_text()?
+    let got_read: u64 = s.bytes_read()
+    std.test.assert_msg(got_read == want_bytes_read, "bytes_read: got $got_read, want $want_bytes_read")
+    assert s.is_done() && s.is_closed()
+    let closes: u64 = ScTlsCtrl.stats().1
+    std.test.assert_msg(closes == 1u64, "tls closes before defer: got $closes, want 1")
+    text
+}
+
+test "HttpStream.read_all_bytes and read_all_text handle framing, split UTF-8, caps, and cancel" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/item")
+
+            // 1. Single-read Content-Length fast path, bytes_read, close state, and idempotent second call.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                let raw: Vec<u8> = s.read_all_bytes()?
+                assert sc_bytes_to_str(raw.view_of()) == "hello"
+                assert s.bytes_read() == 5 && s.is_done() && s.is_closed()
+                assert s.read_all_bytes()?.len() == 0
+                assert s.read_all_text()? == ""
+            }
+            assert ScTlsCtrl.stats().1 == 1
+
+            // 2. Partial next_chunk pull followed by multi-read read_all_bytes (Content-Length).
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcdef")
+            ScTlsCtrl.push_str("ghij")
+            {
+                let cfg: StreamConfig = StreamConfig { read_chunk_bytes: 4 }
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+                defer HttpStream.close(move s)
+                let first: str = sc_chunk_str(s.next_chunk()?)
+                assert first.len() <= 4
+                let rest: Vec<u8> = s.read_all_bytes()?
+                let combined: str = first
+                combined.push(sc_bytes_to_str(rest.view_of()))
+                assert combined == "abcdefghij" && s.bytes_read() == 10 && s.is_done() && s.is_closed()
+            }
+
+            // 3. Chunked response with 2-byte UTF-8 sequence split across chunks.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ncaf")
+            ScTlsCtrl.push_bytes([0xc3u8])
+            ScTlsCtrl.push_str("\r\n1\r\n")
+            ScTlsCtrl.push_bytes([0xa9u8])
+            ScTlsCtrl.push_str("\r\n0\r\n\r\n")
+            assert stream_read_all_text_ok(req, StreamConfig.default(), 0, 5)? == "caf\u{e9}"
+
+            // 4. UntilClose framing drains until EOF, and 204 returns empty.
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\npart1-")
+            ScTlsCtrl.push_str("part2")
+            ScTlsCtrl.push_eof()
+            assert stream_read_all_text_ok(req, StreamConfig.default(), 0, 11)? == "part1-part2"
+
+            stream_seed_tls("HTTP/1.1 204 No Content\r\n\r\n")
+            assert stream_read_all_text_ok(req, StreamConfig.default(), 0, 0)? == ""
+
+            // 5. read_all_text does not reject non-2xx so callers can inspect status and headers.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nContent-Length: 4\r\n\r\nbusy")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                assert s.read_all_text()? == "busy"
+                assert s.status() == 503 && s.header("Retry-After") == .Some("7")
+            }
+
+            // 6. Invalid UTF-8 fails ResponseError.Decode preserving status, headers, and raw body.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nX-Tag: bad\r\nContent-Length: 3\r\n\r\n")
+            ScTlsCtrl.push_bytes([0x68u8, 0x69u8, 0xffu8])
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                let bad_utf8: bool = try {
+                    let _ = s.read_all_text()?
+                    false
+                } catch {
+                    ClientError.Response { status, headers, body, kind: ResponseError.Decode { detail }, .. } =>
+                        status == 200
+                            && headers.get("X-Tag") == .Some("bad")
+                            && body.len() == 3
+                            && body[2] == 0xffu8
+                            && detail == "invalid UTF-8 at byte 2",
+                    ClientError.Request { .. } | ClientError.Response { .. } => false,
+                }
+                assert bad_utf8 && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            // 7. max_body_bytes enforced on chunked (after partial pull) and UntilClose; default cap
+            //    rejects oversized Content-Length eagerly when cfg.max_body_bytes is None.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+            stream_after_pull_too_large(req, StreamConfig { max_body_bytes: .Some(6) }, "abcd", 8, 6)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\nhello")
+            ScTlsCtrl.push_str("world")
+            ScTlsCtrl.push_eof()
+            stream_open_too_large(req, StreamConfig { max_body_bytes: .Some(8) }, 0, 10, 8, .AnyReads)?
+
+            let too_big: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $too_big\r\n\r\n")
+            stream_open_too_large(
+                req, StreamConfig.default(), 0, too_big, CLIENT_DEFAULT_MAX_RESPONSE_BYTES, .NoExtraRead,
+            )?
+
+            // 8. Pre-cancelled token wins over buffered bytes and over eager default-cap rejection.
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(ScTlsCtrl.mint_open(), req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s)
+                    tok.cancel()
+                    assert stream_read_all_canceled(mut s, tok, .Text)
+                }
+            }
+
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $too_big\r\n\r\n")
+                {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(ScTlsCtrl.mint_open(), req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s)
+                    tok.cancel()
+                    assert stream_read_all_canceled(mut s, tok, .Bytes)
+                }
+            }
+        }
+    }
+}
+
+priv fn stream_get_text_fails(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    check: (ClientError) -> bool,
+) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    try {
+        let _ = http.get_text(req, cfg)?
+        false
+    } catch {
+        err => check(err),
+    }
+}
+
+priv fn stream_get_text_too_large(
+    wire: str,
+    req: ClientRequest,
+    cfg: StreamConfig,
+    want_seen: u64,
+    want_max: u64,
+) -> bool
+    needs { ScTlsCtrl, ScNetCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    stream_seed_both(wire)
+    let ok = stream_get_text_fails(req, cfg, { err => sc_is_too_large(err, want_seen, want_max) })
+    ok && ScTlsCtrl.stats().1 == 1u64
+}
+
+test "http.get_text and get_text_with_cancel enforce status, UTF-8, body caps, and cancellation" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/data")
+
+            // 1. Happy path chunked 200 and 204, plus POST with JSON body.
+            stream_seed_both("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nfoo\r\n")
+            ScTlsCtrl.push_str("3\r\nbar\r\n0\r\n\r\n")
+            assert http.get_text(req, StreamConfig.default())? == "foobar"
+            assert ScTlsCtrl.stats().0 == 1 && ScTlsCtrl.stats().1 == 1
+
+            stream_seed_both("HTTP/1.1 204 No Content\r\n\r\n")
+            assert http.get_text(req, StreamConfig.default())? == ""
+            assert ScTlsCtrl.stats().1 == 1
+
+            stream_seed_both("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
+            let post_req: ClientRequest = ClientRequest.post("https://api.example.test/new").with_json_body("{\"a\":1}")
+            assert http.get_text(post_req, StreamConfig.default())? == "ok"
+            assert ScTlsCtrl.sent_str().starts_with("POST /new HTTP/1.1\r\n")
+            assert ScTlsCtrl.sent_str().ends_with("{\"a\":1}")
+
+            // 2. Fail-closed on cleartext http:// by default.
+            let http_req = ClientRequest.get("http://api.example.test/")
+            assert stream_get_text_fails(http_req, StreamConfig.default(), { err => sc_is_insecure(err) })
+
+            // 3. Non-2xx fails ResponseError.Status preserving method, url, status, headers, and body.
+            ScTlsCtrl.reset()
+            ScNetCtrl.reset()
+            ScTlsCtrl.push_str("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3\r\nContent-Length: 5\r\n\r\nretry")
+            let status_err: bool = try {
+                let _ = http.get_text(req, StreamConfig.default())?
+                false
+            } catch {
+                ClientError.Response { method, url, status, headers, body, kind: ResponseError.Status } =>
+                    method == Method.Get
+                        && url == "https://api.example.test/data"
+                        && status == 503
+                        && headers.get("Retry-After") == .Some("3")
+                        && sc_bytes_to_str(body.view_of()) == "retry",
+                ClientError.Request { .. } | ClientError.Response { .. } => false,
+            }
+            assert status_err && ScTlsCtrl.stats().1 == 1
+
+            // 4. Non-2xx with invalid UTF-8 fails ResponseError.Status (not Decode), preserving raw bytes.
+            stream_seed_both("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n")
+            ScTlsCtrl.push_bytes([0xffu8, 0xfeu8])
+            let status_over_decode: bool = try {
+                let _ = http.get_text(req, StreamConfig.default())?
+                false
+            } catch {
+                ClientError.Response { status: 500, body, kind: ResponseError.Status, .. } =>
+                    body.len() == 2 && body[0] == 0xffu8 && body[1] == 0xfeu8,
+                ClientError.Request { .. } | ClientError.Response { .. } => false,
+            }
+            assert status_over_decode && ScTlsCtrl.stats().1 == 1
+
+            // 5. 200 with invalid UTF-8 fails ResponseError.Decode preserving raw bytes.
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            ScTlsCtrl.push_bytes([0x61u8, 0x80u8])
+            let decode_err: bool = try {
+                let _ = http.get_text(req, StreamConfig.default())?
+                false
+            } catch {
+                ClientError.Response { status: 200, body, kind: ResponseError.Decode { detail }, .. } =>
+                    body.len() == 2 && body[1] == 0x80u8 && detail == "invalid UTF-8 at byte 1",
+                ClientError.Request { .. } | ClientError.Response { .. } => false,
+            }
+            assert decode_err && ScTlsCtrl.stats().1 == 1
+
+            // 6. Body caps: cfg.max_body_bytes, req.max_response_bytes, tighter of both, default, raised, and 0.
+            let cl50 = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n"
+            assert stream_get_text_too_large(cl50, req, StreamConfig { max_body_bytes: .Some(10) }, 50, 10)
+
+            let chunked8 =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n"
+            let url = "https://api.example.test/data"
+            let req6 = ClientRequest.get(url).with_max_response_bytes(6)
+            let req20 = ClientRequest.get(url).with_max_response_bytes(20)
+            assert stream_get_text_too_large(chunked8, req6, StreamConfig.default(), 8, 6)
+            assert stream_get_text_too_large(chunked8, req6, StreamConfig { max_body_bytes: .Some(20) }, 8, 6)
+            assert stream_get_text_too_large(chunked8, req20, StreamConfig { max_body_bytes: .Some(6) }, 8, 6)
+
+            let def_cap: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+            let over_default_len: u64 = def_cap + 1
+            let cl_def = "HTTP/1.1 200 OK\r\nContent-Length: $over_default_len\r\n\r\n"
+            assert stream_get_text_too_large(cl_def, req, StreamConfig.default(), over_default_len, def_cap)
+
+            let raised_cap: u64 = def_cap + 100
+            let raised_over: u64 = raised_cap + 1
+            let cl_raised = "HTTP/1.1 200 OK\r\nContent-Length: $raised_over\r\n\r\n"
+            let req_raised = ClientRequest.get(url).with_max_response_bytes(raised_cap)
+            assert stream_get_text_too_large(
+                cl_raised, req_raised, StreamConfig.default(), raised_over, raised_cap,
+            )
+
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            assert http.get_text(req, StreamConfig { max_body_bytes: .Some(0) })? == ""
+
+            let cl1 = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"
+            assert stream_get_text_too_large(cl1, req, StreamConfig { max_body_bytes: .Some(0) }, 1, 0)
+
+            // 7. Truncated body fails RequestError.BodyRead and closes transport.
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+            ScTlsCtrl.push_eof()
+            assert stream_get_text_fails(req, StreamConfig.default(), { err => sc_is_body_read(err) })
+            assert ScTlsCtrl.stats().1 == 1
+
+            // 8. get_text_with_cancel honors pre-cancelled token without dialing; get_text also
+            //    honors ambient native scope cancellation (while VM fibers report scope_cancelled() == false).
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlive")
+                assert http.get_text_with_cancel(req, StreamConfig.default(), tok)? == "live"
+                assert ScTlsCtrl.stats().1 == 1
+
+                tok.cancel()
+                ScTlsCtrl.reset()
+                ScNetCtrl.reset()
+                let canceled: bool = try {
+                    let _ = http.get_text_with_cancel(req, StreamConfig.default(), tok)?
+                    false
+                } catch {
+                    err => sc_is_canceled(err),
+                }
+                assert canceled && ScNetCtrl.counts().0 == 0 && ScTlsCtrl.connect_info().0 == 0
+
+                stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreleased")
+                if std.tasks.scope_cancelled() {
+                    assert stream_get_text_fails(req, StreamConfig.default(), { err => sc_is_canceled(err) })
+                    assert ScNetCtrl.counts().0 == 0 && ScTlsCtrl.connect_info().0 == 0
+                } else {
+                    assert http.get_text(req, StreamConfig.default())? == "released"
+                    assert ScTlsCtrl.stats().1 == 1
+                }
+            }
+        }
+    }
+}
+
+test "HttpStream.read_all_* and http.get_text work without std.tasks.Tasks" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/notasks")
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                assert s.read_all_text()? == "hi"
+            }
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            assert http.get_text(req, StreamConfig.default())? == "ok"
+        }
+    }
+}
+
+priv fn sc_push_mib_chunks(chunk: str, count: u64, chunked: bool) needs { ScTlsCtrl } {
+    for _i: u64 in 0u64..count {
+        if chunked { ScTlsCtrl.push_str("100000\r\n") }
+        ScTlsCtrl.push_str(chunk)
+        if chunked { ScTlsCtrl.push_str("\r\n") }
+    }
+}
+
+priv fn sc_exec_drain_cancel(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    mode: u8,
+    check_slice: bool,
+    prebuf_cap: u64,
+    prebuf: str,
+) -> (bool, bool)
+    needs { ScTlsCtrl, ScHookCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let st: std.sync.Shared<std.sync.Mutex<ScSetupHookState>> = ScHookCtrl.share_state()
+    let ok: bool = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while sc_hook_get_gate(st) == 0u8 { () }
+            if sc_hook_get_gate(st) == 1u8 {
+                tok.cancel()
+                sc_hook_set_gate(st, 2u8)
+            }
+        }
+        let got: bool = if mode == 2u8 {
+            try {
+                let _ = http.get_text_with_cancel(req, cfg, tok)?
+                false
+            } catch {
+                err => sc_is_canceled(err),
+            }
+        } else {
+            try {
+                let s: HttpStream = HttpStream.open_tls_with_cancel(ScTlsCtrl.mint_open(), req, cfg, tok)?
+                defer HttpStream.close(move s)
+                if prebuf.len > 0u64 {
+                    s.max_body_bytes = .Some(prebuf_cap)
+                    s.body.push_str(prebuf)
+                }
+                let kind: StreamDrainKind = if mode == 0u8 { .Bytes } else { .Text }
+                let canceled: bool = stream_read_all_canceled(mut s, tok, kind)
+                let after_empty: bool = if prebuf.len > 0u64 {
+                    true
+                } else {
+                    s.read_all_bytes()?.len() == 0u64 && s.next_chunk()? is Option.None
+                }
+                canceled && after_empty
+            } catch {
+                ClientError.Request { .. } | ClientError.Response { .. } => false,
+            }
+        }
+        let hook_fired: bool = sc_hook_get_gate(st) == 2u8
+        sc_hook_set_gate(st, 3u8)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move canceler)
+        got && hook_fired
+    }
+    std.sync.Shared.release_mutex<ScSetupHookState>(move st)
+    let s_ok: bool = if check_slice {
+        match ScTlsCtrl.last_read_info().1 {
+            .Some(to) => to > 0u64 && to <= STREAM_CANCEL_SLICE_NS,
+            .None => false,
+        }
+    } else {
+        true
+    }
+    (ok, s_ok)
+}
+
+priv fn sc_run_drain_cancel_case(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    mode: u8,
+    cancel_read_call: u64,
+    advance_read_ns: u64,
+    want_reads: u64,
+    check_slice: bool,
+) needs { ScTlsCtrl, ScNetCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    let (ok, slice_ok): (bool, bool) = provide { ScHookCtrlMem } {
+        provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+            ScHookCtrl.set_read(cancel_read_call, advance_read_ns)
+            sc_exec_drain_cancel(req, cfg, mode, check_slice, 0u64, "")
+        }
+    }
+    assert ok
+    assert ScTlsCtrl.stats().1 == 1u64
+    assert ScTlsCtrl.stats().2 == want_reads
+    assert slice_ok
+}
+
+priv fn check_sc_close_cancel_case(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    mode: u8,
+    want_reads: u64,
+) needs {
+    ScTlsCtrl, ScNetCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks, std.test.Asserts,
+} {
+    let (ok, _): (bool, bool) = provide { ScHookCtrlMem } {
+        provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+            ScHookCtrl.set_close(true)
+            sc_exec_drain_cancel(req, cfg, mode, false, 0u64, "")
+        }
+    }
+    let (_, closes, reads, _) = ScTlsCtrl.stats()
+    std.test.assert_msg(ok, "close-cancel mode $mode: got ok=$ok, want true")
+    std.test.assert_msg(closes == 1u64, "close-cancel mode $mode closes: got $closes, want 1")
+    std.test.assert_msg(reads == want_reads, "close-cancel mode $mode reads: got $reads, want $want_reads")
+}
+
+test "stream client read_all enforces exact caps partial pulls and u64::MAX counter boundaries" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/cap")
+            let def_cap: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+            let max_u64: u64 = std.u64.MAX
+            let max_cfg: StreamConfig = StreamConfig { max_body_bytes: .Some(max_u64) }
+
+            // 1. Exact max_body_bytes on Content-Length succeeds and closes before defer.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(5u64) })?
+                defer HttpStream.close(move s)
+                let raw: Vec<u8> = s.read_all_bytes()?
+                assert sc_bytes_to_str(raw.view_of()) == "hello"
+                assert s.bytes_read() == 5u64 && s.is_done() && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            // 2. Exact max_body_bytes on chunked after partial next_chunk pull (separate terminator read).
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("4\r\nefgh\r\n")
+            ScTlsCtrl.push_str("0\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(8u64) })?
+                defer HttpStream.close(move s)
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                let raw: Vec<u8> = s.read_all_bytes()?
+                assert sc_bytes_to_str(raw.view_of()) == "efgh"
+                assert s.bytes_read() == 8u64 && s.is_done() && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            // 3. Exact max_body_bytes on Content-Length after partial pull with leftover bytes in s.body.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcdefghij")
+            {
+                let s: HttpStream = HttpStream.open_tls(
+                    ScTlsCtrl.mint_open(),
+                    req,
+                    StreamConfig { read_chunk_bytes: 64u64, max_body_bytes: .Some(10u64) },
+                )?
+                defer HttpStream.close(move s)
+                s.read_chunk_bytes = 4u64
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                assert s.body.len() == 6u64
+                assert s.read_all_text()? == "efghij"
+                assert s.bytes_read() == 10u64 && s.is_done() && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            // 4. Exact max_body_bytes on UntilClose across multiple reads plus EOF.
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\nhello")
+            ScTlsCtrl.push_str("world")
+            ScTlsCtrl.push_eof()
+            let cap10 = StreamConfig { max_body_bytes: .Some(10u64) }
+            assert stream_read_all_text_ok(req, cap10, 0, 10)? == "helloworld"
+
+            // 5. Exact max_body_bytes: Some(0) across Content-Length, chunked, and UntilClose; 1 byte rejected.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(0u64) })?
+                defer HttpStream.close(move s)
+                assert s.read_all_bytes()?.len() == 0u64 && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(0u64) })?
+                defer HttpStream.close(move s)
+                assert s.read_all_bytes()?.len() == 0u64 && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\n")
+            ScTlsCtrl.push_eof()
+            assert stream_read_all_text_ok(req, StreamConfig { max_body_bytes: .Some(0u64) }, 0, 0)? == ""
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n")
+            stream_open_too_large(req, StreamConfig { max_body_bytes: .Some(0u64) }, 0, 1, 0, .AnyReads)?
+
+            // 6. Exact default additional-byte cap (8 MiB) after partial pull succeeds; +1 byte fails.
+            let one_mib: str = std.text.repeat("a", STREAM_MAX_READ_CHUNK_BYTES)
+            assert CLIENT_DEFAULT_MAX_RESPONSE_BYTES == 8u64 * STREAM_MAX_READ_CHUNK_BYTES
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            sc_push_mib_chunks(one_mib, 8u64, true)
+            ScTlsCtrl.push_str("0\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(
+                    ScTlsCtrl.mint_open(),
+                    req,
+                    StreamConfig { read_chunk_bytes: STREAM_MAX_READ_CHUNK_BYTES },
+                )?
+                defer HttpStream.close(move s)
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                let rest: Vec<u8> = s.read_all_bytes()?
+                assert rest.len() == CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+                assert rest[0u64] == 'a' && rest[CLIENT_DEFAULT_MAX_RESPONSE_BYTES - 1u64] == 'a'
+                assert s.bytes_read() == CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 4u64
+                assert s.is_done() && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("800001\r\n")
+            stream_after_pull_too_large(req, StreamConfig.default(), "abcd", def_cap + 5u64, def_cap)?
+
+            // 7. Counter-boundary behavior when max_body_bytes is None and total_read is near/at u64::MAX.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+            ScTlsCtrl.push_str("5\r\nworld\r\n0\r\n\r\n")
+            assert stream_read_all_text_ok(req, StreamConfig.default(), max_u64, max_u64)? == "helloworld"
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\nabcde")
+            ScTlsCtrl.push_eof()
+            assert stream_read_all_text_ok(req, StreamConfig.default(), max_u64 - 3u64, max_u64)? == "abcde"
+
+            // Remaining per-call default budget still decrements across chunks when total_read == u64::MAX.
+            // 4 + 0x7ffffd (8_388_605) == 8_388_609 == CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("7ffffd\r\n")
+            stream_open_too_large(req, StreamConfig.default(), max_u64, max_u64, def_cap, .AnyReads)?
+
+            // Sized stream with total_read == u64::MAX rejects s.rem > 8 MiB eagerly and accepts s.rem <= 8 MiB.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+            stream_open_too_large(req, StreamConfig.default(), max_u64, max_u64, def_cap, .NoExtraRead)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nhello")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                s.total_read = std.u64.MAX
+                s.rem = 5u64
+                assert s.read_all_text()? == "hello"
+                assert s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            // 8. Counter-boundary behavior when max_body_bytes is Some(u64::MAX): exact fit vs +1 overflow.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+            assert stream_read_all_text_ok(req, max_cfg, max_u64 - 3u64, max_u64)? == "abc"
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n")
+            stream_open_too_large(req, max_cfg, max_u64 - 3u64, max_u64, max_u64, .AnyReads)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(std.u64.MAX) })?
+                defer HttpStream.close(move s)
+                s.total_read = std.u64.MAX
+                assert s.read_all_bytes()?.len() == 0u64 && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n")
+            stream_open_too_large(req, max_cfg, max_u64, max_u64, max_u64, .AnyReads)?
+
+            // Pre-buffered decoded bytes crossing u64::MAX must be rejected without extra reads.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(std.u64.MAX) })?
+                defer HttpStream.close(move s)
+                s.total_read = std.u64.MAX - 2u64
+                s.body.push_str("abc")
+                s.rem = 0u64
+                check_sc_read_all_too_large(mut s, max_u64, max_u64, .NoExtraRead)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(std.u64.MAX) })?
+                defer HttpStream.close(move s)
+                s.total_read = std.u64.MAX - 2u64
+                s.body.push_str("ab")
+                s.rem = 1u64
+                check_sc_read_all_too_large(mut s, max_u64, max_u64, .AnyReads)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(std.u64.MAX) })?
+                defer HttpStream.close(move s)
+                s.total_read = std.u64.MAX - 2u64
+                s.body.push_str("ab")
+                s.rem = 0u64
+                assert s.read_all_text()? == "ab"
+                assert s.bytes_read() == std.u64.MAX && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            stream_open_too_large(req, StreamConfig { max_body_bytes: .Some(5u64) }, 6, 6, 5, .AnyReads)?
+
+            // 9. Exact default, clamped, zero, and raised caps on http.get_text (plus explicit raised cap on read_all_bytes).
+            let exact_chunked: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"
+            stream_seed_both(exact_chunked)
+            assert http.get_text(req, StreamConfig { max_body_bytes: .Some(6u64) })? == "abcdef"
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            stream_seed_both(exact_chunked)
+            assert http.get_text(ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(6u64), StreamConfig.default())? == "abcdef"
+
+            stream_seed_both(exact_chunked)
+            assert http.get_text(ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(6u64), StreamConfig { max_body_bytes: .Some(20u64) })? == "abcdef"
+
+            stream_seed_both(exact_chunked)
+            assert http.get_text(ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(20u64), StreamConfig { max_body_bytes: .Some(6u64) })? == "abcdef"
+
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            assert http.get_text(ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(0u64), StreamConfig.default())? == ""
+
+            let big_cfg: StreamConfig = StreamConfig { read_chunk_bytes: STREAM_MAX_READ_CHUNK_BYTES }
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: $def_cap\r\n\r\n")
+            sc_push_mib_chunks(one_mib, 8u64, false)
+            let got_def: str = http.get_text(req, big_cfg)?
+            assert got_def.len == CLIENT_DEFAULT_MAX_RESPONSE_BYTES && ScTlsCtrl.stats().1 == 1u64
+
+            let raised_cap: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 100u64
+            let tail100: str = std.text.repeat("z", 100u64)
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: $raised_cap\r\n\r\n")
+            sc_push_mib_chunks(one_mib, 8u64, false)
+            ScTlsCtrl.push_str(tail100)
+            let got_raised: str = http.get_text(
+                ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(raised_cap),
+                big_cfg,
+            )?
+            assert got_raised.len == raised_cap && got_raised.byte(0u64) == 'a' && got_raised.byte(raised_cap - 1u64) == 'z'
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            stream_seed_both("HTTP/1.1 200 OK\r\nContent-Length: $raised_cap\r\n\r\n")
+            sc_push_mib_chunks(one_mib, 8u64, false)
+            ScTlsCtrl.push_str(tail100)
+            let got_raised_clamped: str = http.get_text(
+                ClientRequest.get("https://api.example.test/cap").with_max_response_bytes(raised_cap + 10u64),
+                StreamConfig { read_chunk_bytes: STREAM_MAX_READ_CHUNK_BYTES, max_body_bytes: .Some(raised_cap) },
+            )?
+            assert got_raised_clamped.len == raised_cap && ScTlsCtrl.stats().1 == 1u64
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $raised_cap\r\n\r\n")
+            sc_push_mib_chunks(one_mib, 8u64, false)
+            ScTlsCtrl.push_str(tail100)
+            {
+                let s: HttpStream = HttpStream.open_tls(
+                    ScTlsCtrl.mint_open(),
+                    req,
+                    StreamConfig { read_chunk_bytes: STREAM_MAX_READ_CHUNK_BYTES, max_body_bytes: .Some(raised_cap) },
+                )?
+                defer HttpStream.close(move s)
+                let raw_raised: Vec<u8> = s.read_all_bytes()?
+                assert raw_raised.len() == raised_cap && raw_raised[raised_cap - 1u64] == 'z'
+                assert s.bytes_read() == raised_cap && s.is_closed() && ScTlsCtrl.stats().1 == 1u64
+            }
+        }
+    }
+}
+
+test "stream client read_all and get_text handle truncation deadline precedence and mid-drain cancellation" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let base_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+        let too_big: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1u64
+
+        // 1. Direct read_all_bytes and read_all_text truncation close transport before defer.
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+            ScTlsCtrl.push_eof()
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), base_req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                assert stream_read_all_fails(mut s, .Bytes, { err => sc_is_body_read(err) })
+                assert s.read_all_bytes()?.len() == 0u64
+            }
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("3\r\nef")
+            ScTlsCtrl.push_eof()
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), base_req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                assert stream_read_all_fails(mut s, .Text, { err => sc_is_body_read(err) })
+                assert s.read_all_text()? == ""
+            }
+            assert ScTlsCtrl.stats().1 == 1u64
+
+            stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_eof()
+            assert stream_open_read_all_fails(base_req, .Bytes, 0, { err => sc_is_body_read(err) })?
+
+            stream_seed_all("HTTP/1.1 200 OK\r\n\r\npartial")
+            ScTlsCtrl.push_err(TlsErrorKind.Closed, "reset")
+            assert stream_open_read_all_fails(base_req, .Bytes, 0, { err => sc_is_tls_kind(err, .Closed) })?
+
+            // 2. Expired total_ms precedence: beats eager BodyTooLarge and buffered bytes; cancel beats both.
+            let tot_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+                .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 50u64, idle_ms: 5000u64 })
+
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: $too_big\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), tot_req, StreamConfig.default())?
+                defer HttpStream.close(move s)
+                std.sys.Clock.Test.advance(std.time.nanos(50_000_000u64))
+                let reads_before: u64 = ScTlsCtrl.stats().2
+                assert stream_read_all_fails(mut s, .Bytes, { err => sc_is_timeout(err, .Total) })
+                assert ScTlsCtrl.stats().2 == reads_before
+            }
+
+            scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: $too_big\r\n\r\n")
+                {
+                    let s: HttpStream = HttpStream.open_tls_with_cancel(ScTlsCtrl.mint_open(), tot_req, StreamConfig.default(), tok)?
+                    defer HttpStream.close(move s)
+                    std.sys.Clock.Test.advance(std.time.nanos(50_000_000u64))
+                    tok.cancel()
+                    let reads_before: u64 = ScTlsCtrl.stats().2
+                    assert stream_read_all_canceled(mut s, tok, .Bytes) && ScTlsCtrl.stats().2 == reads_before
+                }
+            }
+
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            assert stream_open_read_all_fails(
+                tot_req, .Text, 50_000_000u64, { err => sc_is_timeout(err, .Total) },
+            )?
+        }
+
+        // 3. Mid-drain total_ms and idle_ms expiry close transport before defer and stop reading.
+        provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                let tot_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+                    .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 50u64, idle_ms: 5000u64 })
+                stream_reset_hooked()
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                ScTlsCtrl.push_str("2\r\nok\r\n")
+                ScTlsCtrl.push_str("3\r\nbad\r\n0\r\n\r\n")
+                ScHookCtrl.set_read(0u64, 30_000_000u64)
+                {
+                    let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), tot_req, StreamConfig.default())?
+                    defer HttpStream.close(move s)
+                    assert stream_read_all_fails(mut s, .Bytes, { err => sc_is_timeout(err, .Total) })
+                    assert ScTlsCtrl.stats().2 == 2u64
+                }
+                assert ScTlsCtrl.stats().1 == 1u64 && ScTlsCtrl.stats().2 == 2u64
+
+                let idle_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+                    .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 500u64, total_ms: 5000u64, idle_ms: 20u64 })
+                stream_reset_hooked()
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                ScTlsCtrl.push_str("2\r\nok\r\n")
+                ScTlsCtrl.push_timeout()
+                ScTlsCtrl.push_timeout()
+                ScTlsCtrl.push_str("3\r\nbad\r\n0\r\n\r\n")
+                ScHookCtrl.set_read(0u64, 15_000_000u64)
+                {
+                    let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), idle_req, StreamConfig.default())?
+                    defer HttpStream.close(move s)
+                    assert stream_read_all_fails(mut s, .Text, { err => sc_is_timeout(err, .Idle) })
+                    assert ScTlsCtrl.stats().2 == 4u64
+                }
+                assert ScTlsCtrl.stats().1 == 1u64 && ScTlsCtrl.stats().2 == 4u64
+            }
+        }
+
+        // 4. Deterministic mid-drain cancellation on read_all_bytes_with_cancel, read_all_text_with_cancel,
+        //    and http.get_text_with_cancel (stalled slice, data read, and cancel beating deadline + TlsErr).
+        let long_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+            .with_timeout(ClientTimeout { connect_ms: 60_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 })
+
+        stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("4\r\nabcd\r\n")
+        ScTlsCtrl.push_timeout()
+        ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+        sc_run_drain_cancel_case(long_req, StreamConfig.default(), 0u8, 3u64, 0u64, 3u64, true)
+
+        stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("4\r\nabcd\r\n")
+        ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+        sc_run_drain_cancel_case(long_req, StreamConfig.default(), 1u8, 2u64, 0u64, 2u64, false)
+
+        let short_req: ClientRequest = ClientRequest.get("https://api.example.test/drain")
+            .with_timeout(ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 150u64, idle_ms: 5000u64 })
+        stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_err(TlsErrorKind.Closed, "reset")
+        ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+        sc_run_drain_cancel_case(short_req, StreamConfig.default(), 0u8, 2u64, 100_000_000u64, 2u64, false)
+
+        stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_timeout()
+        ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+        sc_run_drain_cancel_case(short_req, StreamConfig.default(), 1u8, 2u64, 100_000_000u64, 2u64, true)
+
+        stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        ScTlsCtrl.push_str("4\r\nabcd\r\n")
+        ScTlsCtrl.push_timeout()
+        ScTlsCtrl.push_str("4\r\nefgh\r\n0\r\n\r\n")
+        sc_run_drain_cancel_case(long_req, StreamConfig.default(), 2u8, 3u64, 0u64, 3u64, true)
+    }
+}
+
+test "stream client reports Cancelled and closes once when cancelled during final TLS close" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let req: ClientRequest = ClientRequest.get("https://api.example.test/close-cancel")
+            .with_timeout(ClientTimeout { connect_ms: 60_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 })
+        let bad_utf8: [u8; 1] = [0xffu8]
+
+        // Single-chunk drain exit (one-byte Content-Length: 1): Cancelled beats body handoff, Decode, and Status.
+        let single_cases = [
+            ("200 OK", false, 0u8),
+            ("200 OK", true, 1u8),
+            ("500 Internal Server Error", false, 2u8),
+            ("200 OK", true, 2u8),
+        ]
+        for (status, invalid, mode) in single_cases {
+            stream_seed_all("HTTP/1.1 $status\r\nContent-Length: 1\r\n\r\n")
+            if invalid { ScTlsCtrl.push_bytes(bad_utf8) } else { ScTlsCtrl.push_str("x") }
+            check_sc_close_cancel_case(req, StreamConfig.default(), mode, 2u64)
+        }
+
+        // Multi-chunk drain exit (Content-Length: 2 across two 1-byte reads).
+        let multi_cases = [
+            ("200 OK", false, 0u8),
+            ("200 OK", true, 1u8),
+            ("500 Internal Server Error", false, 2u8),
+        ]
+        for (status, invalid, mode) in multi_cases {
+            stream_seed_all("HTTP/1.1 $status\r\nContent-Length: 2\r\n\r\n")
+            ScTlsCtrl.push_str("a")
+            if invalid { ScTlsCtrl.push_bytes(bad_utf8) } else { ScTlsCtrl.push_str("b") }
+            check_sc_close_cancel_case(req, StreamConfig.default(), mode, 3u64)
+        }
+
+        // EOF drain exit (one-byte UntilClose followed by EOF) and Empty-body 204/304 in get_text_with_cancel.
+        stream_seed_all("HTTP/1.1 200 OK\r\n\r\n")
+        ScTlsCtrl.push_bytes(bad_utf8)
+        ScTlsCtrl.push_eof()
+        check_sc_close_cancel_case(req, StreamConfig.default(), 1u8, 3u64)
+
+        for status in ["204 No Content", "304 Not Modified"] {
+            stream_seed_all("HTTP/1.1 $status\r\n\r\n")
+            check_sc_close_cancel_case(req, StreamConfig.default(), 2u8, 1u64)
+        }
+    }
+}
+
+test "stream client reports Cancelled and closes once when cancelled during size-limit TLS close" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let req: ClientRequest = ClientRequest.get("https://api.example.test/size-limit-close-cancel")
+            .with_timeout(ClientTimeout { connect_ms: 60_000u64, headers_ms: 60_000u64, total_ms: 60_000u64, idle_ms: 60_000u64 })
+        let too_big: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES + 1u64
+        let cap4: StreamConfig = StreamConfig { max_body_bytes: .Some(4u64) }
+
+        // 1. Eager default-cap exit on Content-Length: 8388609 (no body read).
+        for mode in [0u8, 1u8] {
+            stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: $too_big\r\n\r\n")
+            check_sc_close_cancel_case(req, StreamConfig.default(), mode, 1u64)
+        }
+
+        // 2. Eager pre-loop exit when buffered decoded bytes already exceed max_body_bytes.
+        stream_seed_all("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+        let (ok_buf, _): (bool, bool) = provide { ScHookCtrlMem } {
+            provide { ScHookTls, ScHookNet, ScMockPoll, ScHookLookup } {
+                ScHookCtrl.set_close(true)
+                sc_exec_drain_cancel(req, StreamConfig.default(), 0u8, false, 4u64, "12345")
+            }
+        }
+        assert ok_buf
+        assert ScTlsCtrl.stats().1 == 1u64
+        assert ScTlsCtrl.stats().2 == 1u64
+
+        // 3. In-loop size-limit exit (chunked and UntilClose rejected by bounded decode in stream_fill_body_inner;
+        //    the defensive avail > rem branch in stream_read_all_bytes_inner is also guarded after close).
+        for mode in [0u8, 1u8, 2u8] {
+            stream_seed_all("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            ScTlsCtrl.push_str("5\r\nhello\r\n")
+            check_sc_close_cancel_case(req, cap4, mode, 2u64)
+        }
+
+        stream_seed_all("HTTP/1.1 200 OK\r\n\r\n")
+        ScTlsCtrl.push_str("12345")
+        check_sc_close_cancel_case(req, cap4, 0u8, 2u64)
+    }
+}
+
+priv fn check_sc_read_all_too_large(
+    mut s: HttpStream,
+    want_seen: u64,
+    want_max: u64,
+    reads: StreamReadCheck,
+) needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } {
+    let reads_before: u64 = ScTlsCtrl.stats().2
+    let matched: bool = try {
+        let _ = s.read_all_bytes()?
+        false
+    } catch {
+        ClientError.Response { status: 200u16, kind: ResponseError.BodyTooLarge { seen, max }, .. } => {
+            assert seen == want_seen
+            assert max == want_max
+            true
+        },
+        ClientError.Request { .. } | ClientError.Response { .. } => false,
+    }
+    assert matched
+    assert s.is_closed()
+    assert s.is_done()
+    assert ScTlsCtrl.stats().1 == 1u64
+    if reads is .NoExtraRead {
+        assert ScTlsCtrl.stats().2 == reads_before
+    }
+}
+
+@derive(Copy)
+priv enum StreamReadCheck { AnyReads, NoExtraRead }
+
+priv fn stream_open_too_large(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    prior_read: u64,
+    want_seen: u64,
+    want_max: u64,
+    reads: StreamReadCheck,
+) needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    fails { ClientError } {
+    let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+    defer HttpStream.close(move s)
+    if prior_read > 0u64 { s.total_read = prior_read }
+    check_sc_read_all_too_large(mut s, want_seen, want_max, reads)
+}
+
+priv fn stream_after_pull_too_large(
+    req: ClientRequest,
+    cfg: StreamConfig,
+    want_first: str,
+    want_seen: u64,
+    want_max: u64,
+) needs { ScTlsCtrl, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    fails { ClientError } {
+    let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+    defer HttpStream.close(move s)
+    std.test.assert_eq_str("first chunk", sc_chunk_str(s.next_chunk()?), want_first)
+    check_sc_read_all_too_large(mut s, want_seen, want_max, .AnyReads)
+}
+
+test "stream client read_all_bytes unifies BodyTooLarge seen at total_read after partial reads" {
+    assert stream_budget_sub(2u64, 4u64, 2u64, 6u64)? == 0u64
+    let sub_cases = [
+        (4u64, 4u64, 6u64, 8u64),
+        (std.u64.MAX - 1u64, 3u64, std.u64.MAX, std.u64.MAX),
+    ]
+    for (seen, add, cap, want_len) in sub_cases {
+        let failed: bool = try {
+            let _ = stream_budget_sub(2u64, seen, add, cap)?
+            false
+        } catch {
+            http.BodyTooLarge { len, max } => {
+                std.test.assert_msg(len == want_len, "budget_sub len: got $len, want $want_len")
+                std.test.assert_msg(max == cap, "budget_sub max: got $max, want $cap")
+                true
+            },
+        }
+        std.test.assert_msg(failed, "budget_sub($seen, $add, $cap): got failed=$failed, want true")
+    }
+
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.tasks.Tasks.Deterministic } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.get("https://api.example.test/budget-seen")
+            let def_cap: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+            let def_want_seen: u64 = def_cap + 5u64
+            let def_add_over: u64 = def_cap + 1u64
+            let max_u64: u64 = std.u64.MAX
+
+            // 1. Default cap (None) after reading 4 bytes ("abcd"): eager Content-Length,
+            //    buffered + Content-Length, and multi-chunk in-loop all report def_cap + 5.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $def_want_seen\r\n\r\nabcd")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 128u64 })?
+                defer HttpStream.close(move s)
+                s.read_chunk_bytes = 4u64
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                assert s.bytes_read() == 4u64
+                assert s.body.len() == 0u64
+                check_sc_read_all_too_large(mut s, def_want_seen, def_cap, .NoExtraRead)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $def_want_seen\r\n\r\nabcdef")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 128u64 })?
+                defer HttpStream.close(move s)
+                s.read_chunk_bytes = 4u64
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                assert s.body.len() == 2u64
+                assert s.rem == def_cap - 1u64
+                check_sc_read_all_too_large(mut s, def_want_seen, def_cap, .NoExtraRead)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("2\r\nef\r\n")
+            ScTlsCtrl.push_str("7fffff\r\n")
+            stream_after_pull_too_large(req, StreamConfig.default(), "abcd", def_want_seen, def_cap)?
+
+            // 2. Explicit cap Some(6) after reading 4 bytes ("abcd"): eager Content-Length,
+            //    pre-buffered body, chunked in-loop, multi-chunk in-loop, UntilClose in-loop,
+            //    and prior-read overflow all report seen == 8, max == 6.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabcd")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 128u64 })?
+                defer HttpStream.close(move s)
+                s.read_chunk_bytes = 4u64
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                assert s.body.len() == 0u64
+                s.max_body_bytes = .Some(6u64)
+                check_sc_read_all_too_large(mut s, 8u64, 6u64, .NoExtraRead)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabcdefgh")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { read_chunk_bytes: 128u64 })?
+                defer HttpStream.close(move s)
+                s.read_chunk_bytes = 4u64
+                assert sc_chunk_str(s.next_chunk()?) == "abcd"
+                assert s.body.len() == 4u64
+                s.max_body_bytes = .Some(6u64)
+                check_sc_read_all_too_large(mut s, 8u64, 6u64, .NoExtraRead)
+            }
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n")
+            ScTlsCtrl.push_str("2\r\nef\r\n")
+            ScTlsCtrl.push_str("2\r\ngh\r\n0\r\n\r\n")
+            stream_after_pull_too_large(req, StreamConfig { max_body_bytes: .Some(6u64) }, "abcd", 8, 6)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\n\r\nabcd")
+            ScTlsCtrl.push_str("efgh")
+            ScTlsCtrl.push_eof()
+            stream_after_pull_too_large(req, StreamConfig { max_body_bytes: .Some(6u64) }, "abcd", 8, 6)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            stream_open_too_large(req, StreamConfig { max_body_bytes: .Some(6u64) }, 8, 8, 6, .NoExtraRead)?
+
+            // 3. u64::MAX saturation and buffered + rem wrap boundaries stay exact without wrap.
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: $def_add_over\r\n\r\n")
+            stream_open_too_large(req, StreamConfig.default(), max_u64 - 2, max_u64, def_cap, .NoExtraRead)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n800001\r\n")
+            stream_open_too_large(req, StreamConfig.default(), max_u64 - 2u64, max_u64, def_cap, .AnyReads)?
+
+            stream_seed_tls("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n")
+            {
+                let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig { max_body_bytes: .Some(max_u64) })?
+                defer HttpStream.close(move s)
+                s.body.push_str("x")
+                s.rem = max_u64
+                check_sc_read_all_too_large(mut s, max_u64, max_u64, .NoExtraRead)
+            }
+        }
+    }
+}
+
+test "stream client TLS split-header reads and header formatting preserve payload while wiping temps" {
+    provide { ScTlsCtrlMem, ScNetCtrlMem } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
+            let req: ClientRequest = ClientRequest.post("https://api.example.test/tok")
+                .with_header("authorization", "Bearer top-secret-token")?
+                .with_header("cookie", "sid=abc123")?
+                .with_text_body("hello")
+            let parsed: Url = client_fetch_parse_url(req.method, req.url)?
+            let wire: std.bytes.Bytes = stream_format_request(req, parsed, "*/*")?
+            defer wire.zeroize()
+            let wire_s: str = std.text.from_utf8_slice(wire.view_of())?
+            assert wire_s.contains("authorization: Bearer top-secret-token\r\n")
+            assert wire_s.contains("cookie: sid=abc123\r\n")
+            assert wire_s.ends_with("\r\n\r\nhello")
+
+            // Force multiple small TLS reads so stream_read_head appends step_buf into rx via
+            // stream_append_capped(..., true) across growth, and a body read also grows s.rx via
+            // stream_read_tls after an initial small partial-chunk line.
+            stream_seed_tls("HTTP/1.1 200 OK\r\n")
+            ScTlsCtrl.push_str("Set-Cookie: sess=xyz789; HttpOnly\r\n")
+            ScTlsCtrl.push_str("Transfer-Encoding: chunked\r\n\r\n")
+            ScTlsCtrl.push_str("5;ext=12345678901234567890\r\nworld\r\n0\r\n\r\n")
+            let cfg: StreamConfig = StreamConfig { read_chunk_bytes: 20u64 }
+            let s: HttpStream = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, cfg)?
+            defer HttpStream.close(move s)
+            assert s.status() == 200u16 && s.is_tls()
+            assert s.header("set-cookie") == Option.Some("sess=xyz789; HttpOnly")
+            let body: Vec<u8> = s.read_all_bytes()?
+            assert std.bytes.eq(body.view_of(), b"world")
+        }
+    }
+}
+
+priv fn stream_dial_split_case(
+    addrs: Vec<str>,
+    second_outcome: u8,
+    phase: TimeoutPhase,
+    want_timeout: Option<TimeoutPhase>,
+) -> bool
+    needs { ScNetCtrl, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, std.tasks.Tasks } {
+    let ms: u64 = 1_000_000u64
+    ScNetCtrl.reset()
+    std.sys.Clock.Test.reset()
+    ScNetCtrl.set_connect_advance(true)
+    ScNetCtrl.push_connect_outcome(1u8)
+    ScNetCtrl.push_connect_outcome(second_outcome)
+    let dl: Option<StreamDeadline> = .Some(StreamDeadline { at_ns: 100u64 * ms, phase })
+    let matched: bool = try {
+        let fd: std.os.Fd = stream_dial_addrs(addrs, 80u16, "h", dl, .None, Method.Get, "/")?
+        std.sys.Net.close(move fd) ?? ()
+        want_timeout is .None
+    } catch {
+        err => match want_timeout {
+            .Some(want) => sc_is_timeout(err, want),
+            .None => false,
+        },
+    }
+    matched && ScNetCtrl.connect_timeouts_ns() == [50u64 * ms, 50u64 * ms] && ScNetCtrl.counts().0 == 2u64
+}
+
+test "stream client splits remaining connect deadline across IPv4 addresses" {
+    provide { ScNetCtrlMem, std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        provide { ScMockNet, ScMockPoll } {
+            let addrs: Vec<str> = ["127.0.0.1", "127.0.0.2"]
+
+            // 1. First address times out after half the connect budget; second succeeds.
+            assert stream_dial_split_case(addrs, 0u8, .Connect, .None)
+
+            // 2. Both addresses time out: connect phase preserved and both were dialed.
+            assert stream_dial_split_case(addrs, 1u8, .Connect, .Some(.Connect))
+
+            // 3. A Total deadline keeps TimeoutPhase.Total when both addresses time out.
+            assert stream_dial_split_case(addrs, 1u8, .Total, .Some(.Total))
+        }
+    }
+}
+
+test "stream client resumes next_chunk and next_sse after idle timeout and closes on for_each_sse or ETIMEDOUT" {
+    let idle_to = ClientTimeout { connect_ms: 0, headers_ms: 500, total_ms: 0, idle_ms: 20 }
+    let https_req = ClientRequest.get("https://api.example.test/events").with_timeout(idle_to)
+    let http_req = ClientRequest.get("http://api.example.test/events").with_timeout(idle_to)
+    let (step_15ms, step_0) = (std.time.nanos(15_000_000), std.time.nanos(0))
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            // 1. TLS next_chunk resumes across a split chunk-size line after TimeoutPhase.Idle.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert stream_next_chunk_fails(mut s, { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("\nhello\r\n0\r\n\r\n")
+                assert sc_chunk_str(s.next_chunk()?) == "hello" && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+            // 2. Plain-TCP next_chunk stays open across EAGAIN + idle timeout, then resumes and closes once.
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" }); ScNetCtrl.push_recv(.Eagain)
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(205i32), http_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert stream_next_chunk_fails(mut s, { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScNetCtrl.counts().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScNetCtrl.push_recv(.Data { text: "2\r\nok\r\n0\r\n\r\n" })
+                assert sc_chunk_str(s.next_chunk()?) == "ok" && s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 3. Fatal non-blocking recv ETIMEDOUT maps to Transport and closes (even with idle_ms == 0).
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" }); ScNetCtrl.push_recv(.TimedOut)
+            let no_idle = ClientRequest.get("http://api.example.test/events").with_timeout(ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(206i32), no_idle, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert stream_next_chunk_fails(mut s, { err => sc_is_transport(err) })
+                assert s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 3b. http.Tls.read_within returning Err(RequestError.Timeout) is fatal (Transport) and closes the TLS stream.
+            for (idle_ms, phase) in [(20u64, TimeoutPhase.Idle), (20u64, TimeoutPhase.Total), (0u64, TimeoutPhase.Idle), (0u64, TimeoutPhase.Header)] {
+                ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"); ScTlsCtrl.push_timeout_err(phase)
+                let req = ClientRequest.get("https://api.example.test/events").with_timeout(ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms })
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert stream_next_chunk_fails(mut s, { err => sc_is_transport(err) })
+                assert s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+            // 4. next_sse preserves caller-owned SseParser state across a mid-event idle timeout.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 9\ndata: hel")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                let parser = SseParser.new(); std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_sse(mut parser)?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("lo\n\n")
+                let .Some(ev) = s.next_sse(mut parser)? else { assert false; return }
+                assert ev.id == "9" && ev.data == "hello"
+            }
+            assert ScTlsCtrl.stats().1 == 1
+            // 5. for_each_sse and for_each_sse_with_cancel close on idle timeout (local SseParser is dropped).
+            for with_cancel in [false, true] {
+                ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hel")
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                let timed_out = if with_cancel {
+                    provide { std.tasks.Tasks.Deterministic } { scope {
+                        let tok = std.tasks.scope_token()
+                        try { s.for_each_sse_with_cancel(tok, { _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                    } }
+                } else {
+                    try { s.for_each_sse({ _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                }
+                assert timed_out && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+        }
+    }
+}
+
+test "stream client maps post-connect socket and poll errors to Transport, not Connect" {
+    let post_req = ClientRequest.post("http://api.example.test/submit")
+    let get_req = ClientRequest.get("http://api.example.test/submit")
+    let codes = [std.os.ECONNREFUSED, std.os.EHOSTUNREACH, std.os.ENETUNREACH, std.os.EADDRNOTAVAIL]
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(std.time.nanos(0))
+            // 1. Post-connect recv_upto and mid-request send_from errors stay non-retryable Transport for POST.
+            for code in codes {
+                ScNetCtrl.reset()
+                ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" })
+                ScNetCtrl.push_recv(.Errno { code })
+                {
+                    let s = HttpStream.open_fd(std.os.from_raw(210i32), post_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                    assert stream_next_chunk_fails(mut s, { e => sc_is_transport(e) && !e.is_retryable() })
+                    assert s.is_closed() && ScNetCtrl.counts().1 == 1
+                }
+                ScNetCtrl.reset(); ScNetCtrl.set_io_errno(code, 0i32)
+                assert stream_open_fd_fails(211i32, post_req, StreamConfig.default(), { err =>
+                    sc_is_transport(err) && !err.is_retryable()
+                })
+                assert ScNetCtrl.sent_str().len() == 16 && ScNetCtrl.counts().1 == 1
+            }
+            // 2. Post-connect Poll.wait error after EAGAIN also maps to non-retryable Transport for POST.
+            ScNetCtrl.reset(); ScNetCtrl.push_recv(.Eagain); ScNetCtrl.set_io_errno(0i32, std.os.ENETUNREACH)
+            assert stream_open_fd_fails(212i32, post_req, StreamConfig.default(), { err =>
+                sc_is_transport(err) && !err.is_retryable()
+            })
+            assert ScNetCtrl.counts().1 == 1
+            // 3. Idempotent GET still maps post-connect EHOSTUNREACH to retryable Transport.
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" })
+            ScNetCtrl.push_recv(.Errno { code: std.os.EHOSTUNREACH })
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(213i32), get_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert stream_next_chunk_fails(mut s, { e => sc_is_transport(e) && e.is_retryable() })
+                assert s.is_closed() && ScNetCtrl.counts().1 == 1
+            }
+            // 4. Pre-wire TCP connect ECONNREFUSED remains retryable RequestError.Connect even for POST.
+            ScNetCtrl.reset(); ScNetCtrl.push_connect_outcome(2u8)
+            assert stream_open_fails(post_req, StreamConfig { allow_http: true }, { err =>
+                (err is .Request { kind: .Connect { .. }, .. }) && err.is_retryable()
+            })
+            assert ScNetCtrl.sent_str().len() == 0
+        }
+    }
+}

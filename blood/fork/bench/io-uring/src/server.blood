@@ -1,0 +1,592 @@
+/// Server implementations for the four benchmark workloads and the `io_uring`
+/// probe. `Backend.Poll` hides `Net.native_fd` via a delegating `std.sys.Net`
+/// layer so both `pkg/http` and `pkg/grpc` take their `std.sys.Poll` path with
+/// zero `std/` or `pkg/` edits.
+namespace bench.io_uring
+
+priv const ROUTE_OK: u32 = 1u32
+priv const ROUTE_ITEM: u32 = 2u32
+priv const LISTEN_BACKLOG: i32 = 1024
+
+/// `std.sys.Net` wrapper returning `.None` from `native_fd` to force the `Poll`
+/// reactor in both `pkg/http` and `pkg/grpc` (matching their own cancel tests).
+priv layer Net.PollOnly: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+/// Emits the atomic `READY port=<p>` file once `expected_listens` sockets have
+/// bound inside `grpc.serve_unary_reactor`, avoiding any port-probe race.
+priv layer Net.Ready(ready_file: Option<std.path.OsPath>, expected_listens: u64): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Net.listen(addr, options)?
+        let count: u64 = seen.fetch_add(1u64, .AcqRel) + 1u64
+        if count == expected_listens {
+            let port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+            let port: u16 = match port_res {
+                .Ok(p) => p
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail err
+                }
+            }
+            if (try write_ready(ready_file, port)) is .Err(err) {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
+        }
+        fd
+    }
+    ..
+}
+
+priv fn write_ready(path: Option<std.path.OsPath>, port: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path is .Some(p) {
+        std.sys.Fs.write_atomic_os(p, "READY port=${port}\n")?
+    }
+}
+
+priv layer App.Ok: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_OK)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == ROUTE_OK {
+            http.Response.text(200u16, "ok")
+        } else {
+            http.unmatched_response(req) ?? http.Response.status(404u16)
+        }
+    }
+}
+
+priv layer Exchange.Ok: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_OK)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_OK {
+            .Reply(http.Response.text(200u16, "ok"))
+        } else {
+            .Reply(http.unmatched_response(req) ?? http.Response.status(404u16))
+        }
+    }
+}
+
+priv layer Exchange.Items: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/item", ROUTE_ITEM, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(404u16))
+    }
+}
+
+priv linear struct DbReader {
+    priv db: bsqlite.Database
+    priv stmt: bsqlite.Statement
+}
+
+priv fn finish_statement(move stmt: bsqlite.Statement, mut db: bsqlite.Database) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move stmt, mut db) {
+        .Closed => .None
+        .Failed(err) => .Some(err)
+        .WrongOwner(orphan) => {
+            bsqlite.internal.release_statement(move orphan)
+            .Some(.Usage)
+        }
+    }
+}
+
+priv fn close_db_reader(move reader: DbReader) needs { std.sys.Fs } {
+    let DbReader { db, stmt } = move reader
+    let _ = finish_statement(move stmt, mut db)
+    bsqlite.Database.close(move db)
+}
+
+priv fn open_db_reader() -> DbReader needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_memory_rw()?
+    let setup: Result<bsqlite.Statement, bsqlite.Error> = try {
+        let _ = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, tag TEXT NOT NULL)")?
+        let _ = db.exec("BEGIN")?
+        let ins: bsqlite.Statement = db.prepare("INSERT INTO items(id, v, tag) VALUES(?1, ?2, ?3)")?
+        let fill: Result<(), bsqlite.Error> = try {
+            for id in 1u64..=SEED_ROWS {
+                ins.bind(1u32, .Int(id.to_i64()))?
+                ins.bind(2u32, .Int(item_value(id)))?
+                ins.bind(3u32, bsqlite.OwnedVal.text("tag-${item_group(id)}"))?
+                if ins.step(mut db)? != .Done { fail bsqlite.Error.Corrupt }
+                ins.reset(mut db)?
+            }
+        }
+        let fin: Option<bsqlite.Error> = finish_statement(move ins, mut db)
+        if fill is .Err(err) { fail err }
+        if fin is .Some(err) { fail err }
+        let _ = db.exec("COMMIT")?
+        db.prepare("SELECT v, tag FROM items WHERE id = ?1")?
+    }
+    match move setup {
+        .Ok(stmt) => DbReader { db, stmt }
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        }
+    }
+}
+
+priv fn query_db_reader(mut reader: DbReader, id: u64) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<Option<str>, bsqlite.Error> = try {
+        reader.stmt.bind(1u32, .Int(id.to_i64()))?
+        let found: Option<str> = match reader.stmt.step(mut reader.db)? {
+            .Row => {
+                let val_opt: Option<i64> = match reader.stmt.column(0u32)? {
+                    .Int(n) => .Some(n)
+                    .Null | .Real | .Text | .Blob => .None
+                }
+                let tag_opt: Option<str> = match reader.stmt.column(1u32)? {
+                    .Text(bytes) => match (try std.bytes.to_str(bytes.view_of())) {
+                        .Ok(s) => .Some(s)
+                        .Err(_) => .None
+                    }
+                    .Null | .Int | .Real | .Blob => .None
+                }
+                if val_opt is .Some(v) && tag_opt is .Some(tag) {
+                    .Some("${id}:${v}:${tag}")
+                } else {
+                    .None
+                }
+            }
+            .Done => .None
+        }
+        reader.stmt.reset(mut reader.db)?
+        found
+    }
+    match res {
+        .Ok(row) => row
+        .Err(_) => {
+            reader.stmt.reset(mut reader.db) ?? ()
+            .None
+        }
+    }
+}
+
+priv fn open_db_pool(count: u64) -> std.sync.Channel<DbReader> needs { std.sys.Fs } fails { RunError } {
+    let ch: std.sync.Channel<DbReader> = std.sync.Channel.new<DbReader>(count)
+    for _ in 0u64..count {
+        let reader: DbReader = match (try open_db_reader()) {
+            .Ok(r) => r
+            .Err(_) => {
+                close_db_pool(move ch)
+                fail RunError { message: "failed to seed in-memory bsqlite reader" }
+            }
+        }
+        match ch.send(move reader) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => {
+                close_db_reader(move item)
+                close_db_pool(move ch)
+                fail RunError { message: "bsqlite reader pool unexpectedly full" }
+            }
+            .Err(.Closed { item }) => {
+                close_db_reader(move item)
+                close_db_pool(move ch)
+                fail RunError { message: "bsqlite reader pool unexpectedly closed" }
+            }
+        }
+    }
+    ch
+}
+
+priv fn close_db_pool(move ch: std.sync.Channel<DbReader>) needs { std.sys.Fs } {
+    let items: Vec<DbReader> = std.sync.Channel.into_vec<DbReader>(move ch)
+    for reader in move items {
+        close_db_reader(move reader)
+    }
+}
+
+priv layer WorkerHandler.Sqlite(readers: std.sync.Channel<DbReader>): http.WorkerHandler needs { std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != ROUTE_ITEM {
+            return .Reply(http.Response.status(404u16))
+        }
+        let .Some(id) = parse_item_query(req.query()) else {
+            return .Reply(http.Response.status(400u16))
+        }
+        let .Ok(reader) = (try readers.recv()) else {
+            return .Reply(http.Response.status(503u16))
+        }
+        let row: Option<str> = query_db_reader(mut reader, id)
+        match readers.send(move reader) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => close_db_reader(move item)
+            .Err(.Closed { item }) => close_db_reader(move item)
+        }
+        match row {
+            .Some(text) => .Reply(http.Response.text(200u16, text))
+            .None => .Reply(http.Response.status(500u16))
+        }
+    }
+}
+
+priv fn join_first_fault(
+    move jobs: Vec<std.tasks.Task<Option<RunError>, std.tasks.NoError>>,
+    move initial: Option<RunError>,
+) -> Option<RunError> needs { std.tasks.Tasks } {
+    let fault: Option<RunError> = move initial
+    for job in move jobs {
+        let next: Option<RunError> = job.join_ok()
+        if fault is .None {
+            fault = move next
+        }
+    }
+    fault
+}
+
+priv fn serve_http_fd(move listener: std.os.Fd, workload: Workload, max_conns: u64) -> Option<RunError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = http.ServeOptions { addr: http.LOOPBACK, max_conns }
+    let label: str = if workload is .HttpApp { "serve_on" } else { "serve_exchange_on" }
+    try {
+        if workload is .HttpApp {
+            provide { App.Ok } {
+                http.serve_on(listener, opts) { _ => .Continue }?
+            }
+        } else {
+            provide { Exchange.Ok, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                http.serve_exchange_on(listener, opts)?
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(run_error_from_io(label, kind))
+        http.RouteConflict.Duplicate
+            | http.RouteConflict.AmbiguousParam
+            | http.RouteConflict.AmbiguousAffix
+            | http.RouteConflict.DuplicateRouteId
+            | http.RouteConflict.InvalidPattern
+            | http.RouteConflict.BacktrackLimitExceeded => .Some(RunError { message: "${label} route conflict" })
+    }
+}
+
+priv fn close_listeners(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move fds {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_first_listener(port: u16, shards: u64) -> std.os.Fd needs { std.sys.Net } fails { RunError } {
+    let res: Result<std.os.Fd, std.sys.IoError> = if shards == 1u64 {
+        try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: LISTEN_BACKLOG })
+    } else {
+        try http.listen_reuseport_on(http.LOOPBACK, port)
+    }
+    match move res {
+        .Ok(fd) => fd
+        .Err(err) => fail run_error_from_io("listen", err.kind)
+    }
+}
+
+priv fn run_http_shards(cfg: ServeConfig, workload: Workload)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { RunError }
+{
+    let carriers: u64 = std.tasks.Tasks.carrier_limit()
+    if cfg.shards > carriers {
+        fail RunError { message: "shards (${cfg.shards}) exceeds carrier_limit (${carriers})" }
+    }
+    let first: std.os.Fd = bind_first_listener(cfg.port, cfg.shards)?
+    let port: u16 = match (try std.sys.Net.local_port(first)) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Net.close_quiet(move first)
+            fail run_error_from_io("local_port", err.kind)
+        }
+    }
+    let extras: Vec<std.os.Fd> = Vec.new()
+    for _ in 1u64..cfg.shards {
+        match (try http.listen_reuseport_on(http.LOOPBACK, port)) {
+            .Ok(fd) => extras.push(move fd)
+            .Err(err) => {
+                std.sys.Net.close_quiet(move first)
+                close_listeners(move extras)
+                fail run_error_from_io("listen_reuseport_on", err.kind)
+            }
+        }
+    }
+    if (try write_ready(cfg.ready_file, port)) is .Err(err) {
+        std.sys.Net.close_quiet(move first)
+        close_listeners(move extras)
+        fail run_error_from_io("write ready file", err.kind)
+    }
+    let max_conns: u64 = cfg.max_conns
+    if cfg.shards == 1u64 {
+        close_listeners(move extras)
+        if move serve_http_fd(move first, workload, max_conns) is .Some(err) { fail err }
+        return
+    }
+    let extra_count: u64 = cfg.shards - 1u64
+    let inbox: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(extra_count)
+    for fd in move extras {
+        match inbox.send(move fd) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+        }
+    }
+    inbox.close()
+    let first_fault: Option<RunError> = scope {
+        let jobs: Vec<std.tasks.Task<Option<RunError>, std.tasks.NoError>> = Vec.new()
+        for _ in 0u64..extra_count {
+            let job: std.tasks.Task<Option<RunError>, std.tasks.NoError> = fork {
+                let res: Option<RunError> = match (try inbox.recv()) {
+                    .Ok(fd) => serve_http_fd(move fd, workload, max_conns)
+                    .Err(_) => .Some(RunError { message: "missing shard listener" })
+                }
+                res
+            }
+            jobs.push(move job)
+        }
+        let fault: Option<RunError> = serve_http_fd(move first, workload, max_conns)
+        join_first_fault(move jobs, move fault)
+    }
+    close_listeners(std.sync.Channel.into_vec<std.os.Fd>(move inbox))
+    if move first_fault is .Some(err) { fail err }
+}
+
+priv linear struct WorkerShard {
+    priv srv: http.BoundServer
+    priv readers: std.sync.Channel<DbReader>
+}
+
+priv fn close_worker_shard(move shard: WorkerShard) needs { std.sys.Net, std.sys.Fs } {
+    let WorkerShard { srv, readers } = move shard
+    srv.close()
+    close_db_pool(move readers)
+}
+
+priv fn close_worker_shards(move shards: Vec<WorkerShard>) needs { std.sys.Net, std.sys.Fs } {
+    for shard in move shards {
+        close_worker_shard(move shard)
+    }
+}
+
+priv fn open_worker_shard(move scfg: http.ServerConfig, workers: u64) -> (WorkerShard, u16)
+    needs { std.sys.Net, std.sys.Fs }
+    fails { RunError }
+{
+    let (srv, handle) = http.BoundServer.bind(move scfg) catch {
+        std.sys.IoError { kind, .. } => fail run_error_from_io("BoundServer.bind", kind)
+    }
+    let bound_port: u16 = handle.port()
+    handle.release()
+    let readers: std.sync.Channel<DbReader> = match (try open_db_pool(workers)) {
+        .Ok(ch) => ch
+        .Err(err) => {
+            srv.close()
+            fail err
+        }
+    }
+    (WorkerShard { srv, readers }, bound_port)
+}
+
+priv fn serve_worker_shard(move shard: WorkerShard, workers: u64, max_conns: u64) -> Option<RunError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let WorkerShard { srv, readers } = move shard
+    let wcfg = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: max_conns },
+        workers,
+    }
+    let pool: http.WorkerPool = match (try http.WorkerPool.new(wcfg)) {
+        .Ok(p) => p
+        .Err(http.WorkerLimitExceeded { requested, limit }) => {
+            srv.close()
+            close_db_pool(move readers)
+            return .Some(RunError { message: "requested ${requested} workers exceeds host limit ${limit}" })
+        }
+    }
+    let fault: Option<RunError> = provide { http.SseHub.None, WorkerHandler.Sqlite(readers) } {
+        scope {
+            let runner = fork { pool.run() }
+            defer pool.close()
+            let ended: Option<RunError> = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Items, http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        srv.run()?
+                        .None
+                    } catch {
+                        std.sys.IoError { kind, .. } => .Some(run_error_from_io("BoundServer.run", kind))
+                        http.RouteConflict.Duplicate
+                            | http.RouteConflict.AmbiguousParam
+                            | http.RouteConflict.AmbiguousAffix
+                            | http.RouteConflict.DuplicateRouteId
+                            | http.RouteConflict.InvalidPattern
+                            | http.RouteConflict.BacktrackLimitExceeded => .Some(RunError { message: "BoundServer.run route conflict" })
+                    }
+                }
+            }
+            pool.close()
+            runner.join_ok()
+            ended
+        }
+    }
+    pool.release()
+    close_db_pool(move readers)
+    fault
+}
+
+priv fn run_http_worker(cfg: ServeConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { RunError }
+{
+    let limit: u64 = http.WorkerPool.max_workers()
+    let carriers: u64 = std.tasks.Tasks.carrier_limit()
+    let total_workers: u64 = cfg.shards * cfg.workers
+    if total_workers > limit {
+        fail RunError { message: "shards * workers (${total_workers}) exceeds WorkerPool.max_workers (${limit})" }
+    }
+    if cfg.shards + total_workers > carriers {
+        fail RunError { message: "shards + workers (${cfg.shards + total_workers}) exceeds carrier_limit (${carriers})" }
+    }
+    let first_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: cfg.port,
+        reuseport: cfg.shards > 1u64,
+        max_conns: cfg.max_conns,
+    }
+    let (first, port) = open_worker_shard(move first_cfg, cfg.workers)?
+    let extras: Vec<WorkerShard> = Vec.new()
+    for _ in 1u64..cfg.shards {
+        let shard_cfg = http.ServerConfig {
+            addr: http.LOOPBACK,
+            port,
+            reuseport: true,
+            max_conns: cfg.max_conns,
+        }
+        match (try open_worker_shard(move shard_cfg, cfg.workers)) {
+            .Ok((shard, _)) => extras.push(move shard)
+            .Err(err) => {
+                close_worker_shard(move first)
+                close_worker_shards(move extras)
+                fail err
+            }
+        }
+    }
+    if (try write_ready(cfg.ready_file, port)) is .Err(err) {
+        close_worker_shard(move first)
+        close_worker_shards(move extras)
+        fail run_error_from_io("write ready file", err.kind)
+    }
+    let workers: u64 = cfg.workers
+    let max_conns: u64 = cfg.max_conns
+    if cfg.shards == 1u64 {
+        close_worker_shards(move extras)
+        if move serve_worker_shard(move first, workers, max_conns) is .Some(err) { fail err }
+        return
+    }
+    let extra_count: u64 = cfg.shards - 1u64
+    let inbox: std.sync.Channel<WorkerShard> = std.sync.Channel.new<WorkerShard>(extra_count)
+    for shard in move extras {
+        match inbox.send(move shard) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => close_worker_shard(move item)
+            .Err(.Closed { item }) => close_worker_shard(move item)
+        }
+    }
+    inbox.close()
+    let first_fault: Option<RunError> = scope {
+        let jobs: Vec<std.tasks.Task<Option<RunError>, std.tasks.NoError>> = Vec.new()
+        for _ in 0u64..extra_count {
+            let job: std.tasks.Task<Option<RunError>, std.tasks.NoError> = fork {
+                let res: Option<RunError> = match (try inbox.recv()) {
+                    .Ok(shard) => serve_worker_shard(move shard, workers, max_conns)
+                    .Err(_) => .Some(RunError { message: "missing worker shard" })
+                }
+                res
+            }
+            jobs.push(move job)
+        }
+        let fault: Option<RunError> = serve_worker_shard(move first, workers, max_conns)
+        join_first_fault(move jobs, move fault)
+    }
+    close_worker_shards(std.sync.Channel.into_vec<WorkerShard>(move inbox))
+    if move first_fault is .Some(err) { fail err }
+}
+
+@derive(Copy)
+priv struct EchoHandler {}
+
+impl grpc.FastUnaryHandler for EchoHandler {
+    fn handle_unary_into(mut _h: Self, path: str, payload: [u8], mut out: std.bytes.Bytes) -> Option<grpc.Status> {
+        if path != GRPC_ECHO_PATH {
+            return .Some(grpc.Status.unimplemented(path))
+        }
+        out.push_bytes(payload)
+        .None
+    }
+}
+
+priv fn run_grpc_unary(cfg: ServeConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { RunError }
+{
+    let carriers: u64 = std.tasks.Tasks.carrier_limit()
+    if cfg.shards > carriers {
+        fail RunError { message: "shards (${cfg.shards}) exceeds carrier_limit (${carriers})" }
+    }
+    let ready_file: Option<std.path.OsPath> = cfg.ready_file.clone()
+    let res: Result<(), std.sys.IoError> = provide { Net.Ready(ready_file, cfg.shards) } {
+        try grpc.serve_unary_reactor<EchoHandler>(http.LOOPBACK, cfg.port, cfg.shards) { _id => EchoHandler {} }
+    }
+    if res is .Err(err) {
+        fail run_error_from_io("serve_unary_reactor", err.kind)
+    }
+}
+
+priv fn run_serve_inner(cfg: ServeConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { RunError }
+{
+    match cfg.workload {
+        .HttpApp => run_http_shards(cfg, .HttpApp)?
+        .HttpExchange => run_http_shards(cfg, .HttpExchange)?
+        .HttpWorker => run_http_worker(cfg)?
+        .GrpcUnary => run_grpc_unary(cfg)?
+    }
+}
+
+priv fn run_serve(cfg: ServeConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { RunError }
+{
+    if !std.os.linux() {
+        fail RunError { message: "serve requires Linux" }
+    }
+    match cfg.backend {
+        .Uring => run_serve_inner(cfg)?
+        .Poll => provide { Net.PollOnly } { run_serve_inner(cfg)? }
+    }
+}
+
+priv fn run_probe() -> ProbeReport needs { std.sys.Net } {
+    if !std.os.linux() {
+        return ProbeReport { linux: false, uring_available: false }
+    }
+    let .Ok(listener) = (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1 })) else {
+        return ProbeReport { linux: true, uring_available: false }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let available: bool = match std.sys.Net.native_fd(listener) {
+        .Some(nat) => match std.sys.Uring.open(nat) {
+            .Some(ring) => {
+                std.sys.Uring.close(move ring)
+                true
+            }
+            .None => false
+        }
+        .None => false
+    }
+    ProbeReport { linux: true, uring_available: available }
+}

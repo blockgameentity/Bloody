@@ -1,0 +1,179 @@
+/// The supervisor alone writes this arena, and only between batches.
+/// One reservation (< 2 GiB), disjoint mappings, no page permission flips.
+/// The second view is never executable; it is absent in forked children.
+namespace blood.dev_x64;
+
+const ENTRY_BYTES: u64 = 8
+const MAX_SLOTS: u64 = 262144
+const RODATA: u64 = 384 * 1024 * 1024
+const ENTRIES: u64 = 506 * 1024 * 1024
+const SLOTS: u64 = 508 * 1024 * 1024
+const GOT: u64 = 510 * 1024 * 1024
+const DATA: u64 = 512 * 1024 * 1024
+const LIMIT: u64 = 576 * 1024 * 1024
+const CAGE: u64 = LIMIT + DATA
+
+@target(os: "linux")
+priv extern service JitSys {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn unmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn protect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
+    fn advise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
+    fn backing(name: str, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    fn resize(fd: i32, len: i64) -> i32 = "ftruncate";
+    fn close(fd: i32) -> i32 = "close";
+    fn dup3(oldfd: i32, newfd: i32, flags: i32) -> i32 fails { std.os.Errno } = "dup3";
+    fn install(dst: u64, bytes: [u8]) -> u64 = "memmove";
+    fn dlopen(path: str, flags: i32) -> u64 = "dlopen";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+    fn symbol(handle: u64, name: str) -> u64 = "dlsym";
+}
+
+pub fn supported() -> bool {
+    std.os.linux() && (provide { std.sys.SystemEnv } { std.os.host_arch() == .Some(.X86_64) })
+}
+
+fn decline(move reason: str) -> blood.dev.Fallback { blood.dev.Fallback { reason } }
+
+@derive(Copy)
+struct Span { start: u64 = 0, size: u64 = 0 }
+
+@derive(Copy)
+struct Body {
+    entry: blood.dev.Entry
+    prefix: u64 = 0
+    code: Span = Span {}
+    rodata: Span = Span {}
+    data: Span = Span {}
+}
+
+struct Layout {
+    slots: Vec<Body> = []
+    text_end: u64
+    ro_end: u64
+    data_end: u64
+}
+
+@derive(Copy)
+struct Binding { address: u64, cell: u64 }
+
+struct Arena {
+    base: u64
+    runtime: u64
+    layout: Layout
+    imports: Map<str, Binding> = Map.new()
+}
+
+priv struct StagedImports {
+    priv by_key: Map<str, Binding> = Map.new()
+    priv order: Vec<(str, Binding)> = []
+}
+
+fn memfd() -> i32 needs { JitSys } fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("memfd requires Linux") }
+    // MFD_CLOEXEC | MFD_EXEC. Older kernels reject the second flag.
+    match (try JitSys.backing("blood-dev", MFD_CLOEXEC | MFD_EXEC)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            if e.code != std.os.EINVAL { fail decline("memfd_create: ${e.code}") }
+            try { JitSys.backing("blood-dev", MFD_CLOEXEC)? }
+            catch { std.os.Errno { code } => fail decline("memfd_create: $code") }
+        }
+    }
+}
+
+fn open_arena(runtime: u64) -> Arena fails { blood.dev.Fallback } {
+    if !std.os.linux() || !supported() { fail decline("requires Linux x86-64") }
+    provide { JitSys } {
+        let fd = memfd()?
+        defer { let _ = JitSys.close(fd) }
+        if JitSys.resize(fd, DATA.to_i64()) != 0 { fail decline("ftruncate JIT backing") }
+        let base = JitSys.map(0, CAGE, PROT_NONE, std.rt.MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        if base == std.u64.MAX { fail decline("reserve JIT cage") }
+        // MAP_SHARED | MAP_FIXED replaces only our own reservation. Data
+        // stays private: even writes to globals are isolated per test.
+        if JitSys.map(base, RODATA, std.rt.PROT_READ | PROT_EXEC, MAP_SHARED | std.rt.MAP_FIXED, fd, 0) != base
+            || JitSys.map(base + RODATA, DATA - RODATA, std.rt.PROT_READ, MAP_SHARED | std.rt.MAP_FIXED, fd, RODATA.to_i64()) != base + RODATA
+            || JitSys.map(base + LIMIT, DATA, std.rt.PROT_READ | std.rt.PROT_WRITE, MAP_SHARED | std.rt.MAP_FIXED, fd, 0) != base + LIMIT
+            || JitSys.advise(base + LIMIT, DATA, MADV_DONTFORK) != 0
+            || JitSys.protect(base + DATA, LIMIT - DATA, std.rt.PROT_READ | std.rt.PROT_WRITE) != 0 {
+            let _ = JitSys.unmap(base, CAGE)
+            fail decline("map JIT RX/R and supervisor RW")
+        }
+        // The first private word points to this child's entry witness.
+        // Outside a test window use a private sink, never a stale mapping.
+        std.rt.cell_store_at<u64>(base + DATA, base + DATA + 8)
+        Arena { base, runtime, layout: Layout { text_end: MAX_SLOTS * ENTRY_BYTES, ro_end: RODATA, data_end: DATA + 16 } }
+    }
+}
+
+fn close_arena(arena: Arena) {
+    if std.os.linux() { provide { JitSys } { let _ = JitSys.unmap(arena.base, CAGE) } }
+}
+
+fn entry_offset(slot: u32) -> u64 { slot.to_u64() * ENTRY_BYTES }
+
+/// Byte offset of GOT slot `imports`, or `CapacityKind.Got` once the GOT segment is full.
+fn got_cell(imports: u64) -> u64 fails { CapacityKind } {
+    if imports >= (DATA - GOT) / 8 { fail CapacityKind.Got }
+    GOT + imports * 8
+}
+
+/// The GOT lives for exactly one provider's lifetime. Resolve each name
+/// once, never search the process implicitly for a missing provider symbol.
+fn binding(arena: Arena, provider: blood.dev.Provider, name: str, mut staged: StagedImports) -> Binding fails { CapacityKind, blood.dev.Fallback } {
+    if !std.os.linux() || name.len == 0 || name.contains("\0") { fail decline("invalid JIT import") }
+    let key = if provider is .System { "C:$name" } else { "B:$name" }
+    if arena.imports.lookup(key) is .Some(found) { return found }
+    if staged.by_key.lookup(key) is .Some(found) { return found }
+    if provider is .Runtime && arena.runtime == 0 { fail decline("no provider for $name") }
+    let cell = got_cell(arena.imports.len() + staged.order.len())?
+    // On glibc the null handle is RTLD_DEFAULT.
+    let handle = if provider is .System { 0u64 } else { arena.runtime }
+    let address = provide { JitSys } {
+        let alias = if provider is .Runtime { JitSys.symbol(handle, exposure(name)) } else { 0u64 }
+        if alias != 0 { std.rt.atomic_load_at<u64>(alias, .Acquire) } else { JitSys.symbol(handle, name) }
+    }
+    if address == 0 { fail decline("unresolved JIT import $name") }
+    let b = Binding { address, cell }
+    staged.by_key.insert(key.clone(), b)
+    staged.order.push((key, b))
+    b
+}
+
+struct Write { offset: u64, bytes: std.bytes.Bytes }
+
+/// Commit point. Only private, already-validated edits reach here. Publish
+/// each redirected body with a single aligned release store, last. x86 has
+/// coherent I/D caches. No reader can see an edit halfway through a batch.
+fn publish(mut arena: Arena, move layout: Layout, writes: Vec<Write>, move staged: StagedImports, units: Vec<blood.dev.DevUnit>) fails { blood.dev.Fallback } {
+    if !std.os.linux() { fail decline("requires Linux") }
+    let rw = arena.base + LIMIT
+    for (_, b) in staged.order {
+        std.rt.atomic_store_at<u64>(rw + b.cell, b.address, .Release)
+    }
+    provide { JitSys } {
+        for w in writes {
+            let base = if w.offset >= DATA { arena.base } else { rw }
+            let _ = JitSys.install(base + w.offset, w.bytes.view_of())
+        }
+    }
+    for u in units {
+        let i = u.entry.slot.to_u64()
+        if i >= arena.layout.slots.len() {
+            let entry = entry_offset(u.entry.slot)
+            std.rt.atomic_store_at<u64>(rw + ENTRIES + entry, arena.base + entry, .Release)
+        }
+    }
+    for u in units {
+        let i = u.entry.slot.to_u64()
+        let offset = layout.slots[i].code.start
+        if i >= arena.layout.slots.len() || arena.layout.slots[i].code.start != offset {
+            std.rt.atomic_store_at<u64>(rw + SLOTS + entry_offset(u.entry.slot), arena.base + offset, .Release)
+        }
+    }
+    for entry in staged.order {
+        arena.imports.insert(entry.0.clone(), entry.1)
+    }
+    arena.layout = layout
+}

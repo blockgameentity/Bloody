@@ -1,0 +1,575 @@
+/// Cold-path YAML 1.2.2 grammar helpers: directives, anchors, tags, aliases, retroactive implicit
+/// mapping wrapping, multiline plain scalars, block scalars, quoted escape decoding, implicit key
+/// length checks, and duplicate-key detection.
+namespace yaml
+
+priv const MAX_TAG_HANDLES: u64 = 256u64
+
+@inline(always)
+priv fn is_anchor_char(c: u8) -> bool {
+    !is_ws_or_break(c) && !is_flow_ind(c)
+}
+
+@inline(always)
+priv fn is_word_char(c: u8) -> bool {
+    (c.wrapping_sub('0') <= 9u8)
+        || (c.wrapping_sub('A') <= 25u8)
+        || (c.wrapping_sub('a') <= 25u8)
+        || c == '-'
+}
+
+@inline(always)
+priv fn is_uri_char(c: u8) -> bool {
+    if is_word_char(c) || c == '%' || c == '#' || c == ';' || c == '/' || c == '?' || c == ':' {
+        return true
+    }
+    c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '_'
+        || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        || c == '[' || c == ']'
+}
+
+@inline(always)
+priv fn is_tag_char(c: u8) -> bool {
+    is_uri_char(c) && c != '!' && !is_flow_ind(c)
+}
+
+@cold
+priv fn reset_directives(mut p: Parser) {
+    p.tag_handles.clear()
+    p.seen_yaml_dir = false
+    p.has_directives = false
+}
+
+priv fn handle_bytes_of(src: [u8], th: TagHandle) -> [u8] from { src } {
+    if (th.flags & TH_DEFAULT_PRIMARY) != 0u8 { "!" }
+    else if (th.flags & TH_DEFAULT_SECONDARY) != 0u8 { "!!" }
+    else { src[th.handle_start.to_u64()..th.handle_start.to_u64() + th.handle_len.to_u64()] }
+}
+
+priv fn prefix_bytes_of(src: [u8], th: TagHandle) -> [u8] from { src } {
+    if (th.flags & TH_DEFAULT_PRIMARY) != 0u8 { "!" }
+    else if (th.flags & TH_DEFAULT_SECONDARY) != 0u8 { "tag:yaml.org,2002:" }
+    else { src[th.prefix_start.to_u64()..th.prefix_start.to_u64() + th.prefix_len.to_u64()] }
+}
+
+@cold
+priv fn validate_uri_escapes(src: [u8], start: u64, end: u64, kind: ErrorKind) fails { Error } {
+    let i: u64 = start
+    while i < end {
+        if src[i] == '%' {
+            if i + 2u64 >= end || hex_val(src[i + 1u64]) > 15u8 || hex_val(src[i + 2u64]) > 15u8 {
+                fail make_err(src, kind, i, "invalid URI percent-escape in tag")
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Parses a `%YAML`, `%TAG`, or reserved directive line starting at `p.pos` (`%`).
+/// Leaves `p.pos` right after the directive's line break (or at EOF).
+@cold
+priv fn parse_directive(src: [u8], mut p: Parser) fails { Error } {
+    let n: u64 = src.len
+    let start: u64 = p.pos
+    let i: u64 = start + 1u64
+    let name_start: u64 = i
+    while i < n && !is_ws_or_break(src[i]) {
+        i += 1u64
+    }
+    if i == name_start {
+        fail make_err(src, .InvalidDirective, start, "empty directive name")
+    }
+    let name: [u8] = src[name_start..i]
+    let yaml_lit: [u8] = "YAML"
+    let tag_lit: [u8] = "TAG"
+    if std.bytes.eq(name, yaml_lit) {
+        if p.seen_yaml_dir {
+            fail make_err(src, .InvalidDirective, start, "duplicate %YAML directive")
+        }
+        if i >= n || !is_ws(src[i]) {
+            fail make_err(src, .InvalidDirective, i, "expected space after %YAML")
+        }
+        i = skip_hws(src, i)
+        let maj_start: u64 = i
+        let maj: u64 = 0u64
+        while i < n && src[i].wrapping_sub('0') <= 9u8 {
+            if maj < 100u64 { maj = maj * 10u64 + src[i].wrapping_sub('0').to_u64() }
+            i += 1u64
+        }
+        if i == maj_start || i >= n || src[i] != '.' {
+            fail make_err(src, .InvalidDirective, i, "invalid %YAML version number")
+        }
+        i += 1u64
+        let min_start: u64 = i
+        while i < n && src[i].wrapping_sub('0') <= 9u8 {
+            i += 1u64
+        }
+        if i == min_start {
+            fail make_err(src, .InvalidDirective, i, "invalid %YAML minor version")
+        }
+        if maj != 1u64 {
+            fail make_err(src, .InvalidDirective, maj_start, "unsupported YAML major version")
+        }
+        let after_ver: u64 = i
+        i = skip_hws(src, i)
+        if i < n && !is_break(src[i]) {
+            if src[i] == '#' && i > after_ver {
+                i = skip_to_eol(src, i)
+            } else {
+                fail make_err(src, .InvalidDirective, i, "unexpected trailing content in %YAML directive")
+            }
+        }
+        p.seen_yaml_dir = true
+        p.has_directives = true
+        p.pos = consume_break(src, i)
+        p.line_start = p.pos
+        return
+    }
+    if std.bytes.eq(name, tag_lit) {
+        if i >= n || !is_ws(src[i]) {
+            fail make_err(src, .InvalidDirective, i, "expected space after %TAG")
+        }
+        i = skip_hws(src, i)
+        let h_start: u64 = i
+        if i >= n || src[i] != '!' {
+            fail make_err(src, .InvalidDirective, i, "tag handle must start with '!'")
+        }
+        i += 1u64
+        if i < n && src[i] == '!' {
+            i += 1u64
+        } else {
+            let w_start: u64 = i
+            while i < n && is_word_char(src[i]) {
+                i += 1u64
+            }
+            if i > w_start {
+                if i >= n || src[i] != '!' {
+                    fail make_err(src, .InvalidDirective, i, "named tag handle must end with '!'")
+                }
+                i += 1u64
+            }
+        }
+        let h_end: u64 = i
+        let h_bytes: [u8] = src[h_start..h_end]
+        if i >= n || !is_ws(src[i]) {
+            fail make_err(src, .InvalidDirective, i, "expected space after %TAG handle")
+        }
+        i = skip_hws(src, i)
+        let p_start: u64 = i
+        if i >= n || is_ws_or_break(src[i]) {
+            fail make_err(src, .InvalidDirective, i, "missing %TAG prefix")
+        }
+        if src[i] == '!' {
+            i += 1u64
+            while i < n && is_uri_char(src[i]) { i += 1u64 }
+        } else {
+            if !is_tag_char(src[i]) {
+                fail make_err(src, .InvalidDirective, i, "invalid %TAG prefix")
+            }
+            i += 1u64
+            while i < n && is_uri_char(src[i]) { i += 1u64 }
+        }
+        let p_end: u64 = i
+        validate_uri_escapes(src, p_start, p_end, .InvalidDirective)?
+        let after_pre: u64 = i
+        i = skip_hws(src, i)
+        if i < n && !is_break(src[i]) {
+            if src[i] == '#' && i > after_pre {
+                i = skip_to_eol(src, i)
+            } else {
+                fail make_err(src, .InvalidDirective, i, "unexpected trailing content in %TAG directive")
+            }
+        }
+        let k: u64 = 0u64
+        while k < p.tag_handles.len() {
+            let ex: TagHandle = p.tag_handles.get(k)
+            if (ex.flags & TH_USER) != 0u8 && std.bytes.eq(handle_bytes_of(src, ex), h_bytes) {
+                fail make_err(src, .InvalidDirective, h_start, "duplicate %TAG handle")
+            }
+            k += 1u64
+        }
+        if p.tag_handles.len() >= MAX_TAG_HANDLES {
+            fail make_err(src, .InvalidDirective, start, "too many %TAG directives in document")
+        }
+        p.tag_handles.push(TagHandle {
+            handle_start: h_start.to_u32(),
+            handle_len: (h_end - h_start).to_u32(),
+            prefix_start: p_start.to_u32(),
+            prefix_len: (p_end - p_start).to_u32(),
+            flags: TH_USER,
+        })
+        p.has_directives = true
+        p.pos = consume_break(src, i)
+        p.line_start = p.pos
+        return
+    }
+    // Reserved directives are ignored per YAML 1.2.2 section 6.8.
+    let eol: u64 = skip_to_eol(src, i)
+    p.has_directives = true
+    p.pos = consume_break(src, eol)
+    p.line_start = p.pos
+}
+
+@cold
+priv fn push_uri_decoded(src: [u8], mut p: Parser, start: u64, end: u64) fails { Error } {
+    let i: u64 = start
+    while i < end {
+        if src[i] == '%' {
+            if i + 2u64 >= end {
+                fail make_err(src, .Syntax, i, "truncated URI escape in tag")
+            }
+            let hi: u8 = hex_val(src[i + 1u64])
+            let lo: u8 = hex_val(src[i + 2u64])
+            if hi > 15u8 || lo > 15u8 {
+                fail make_err(src, .Syntax, i, "invalid URI escape in tag")
+            }
+            arena_push_byte(src, mut p, (hi << 4u8) | lo, i)?
+            i += 3u64
+        } else {
+            let run_start: u64 = i
+            while i < end && src[i] != '%' { i += 1u64 }
+            arena_push_bytes(src, mut p, src[run_start..i], run_start)?
+        }
+    }
+}
+
+priv fn has_percent(src: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if src[i] == '%' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses one YAML tag starting at `p.pos` (`'!'`) and returns `(tag_start, tag_len_with_flag)`.
+@cold
+priv fn parse_single_tag(src: [u8], mut p: Parser) -> (u32, u32) fails { Error } {
+    let n: u64 = src.len
+    let start: u64 = p.pos
+    let i: u64 = start + 1u64
+    // Verbatim tag `!<...>`.
+    if i < n && src[i] == '<' {
+        let body_start: u64 = i + 1u64
+        i = body_start
+        while i < n && src[i] != '>' {
+            if !is_uri_char(src[i]) {
+                fail make_err(src, .Syntax, i, "invalid character in verbatim tag")
+            }
+            i += 1u64
+        }
+        if i >= n {
+            fail make_err(src, .UnexpectedEof, start, "unterminated verbatim tag")
+        }
+        if i == body_start {
+            fail make_err(src, .Syntax, start, "empty verbatim tag")
+        }
+        let body_end: u64 = i
+        p.pos = body_end + 1u64
+        if p.pos < n && !is_ws_or_break(src[p.pos]) && !is_flow_ind(src[p.pos]) {
+            fail make_err(src, .Syntax, p.pos, "expected whitespace after verbatim tag")
+        }
+        if !has_percent(src, body_start, body_end) {
+            return (body_start.to_u32(), (body_end - body_start).to_u32())
+        }
+        let a_start: u64 = p.arena.len()
+        push_uri_decoded(src, mut p, body_start, body_end)?
+        let a_len: u64 = p.arena.len() - a_start
+        return (a_start.to_u32(), a_len.to_u32() | TAG_IN_ARENA)
+    }
+    // Check non-specific `!`.
+    if i >= n || is_ws_or_break(src[i]) || is_flow_ind(src[i]) {
+        p.pos = i
+        return (start.to_u32(), 1u32)
+    }
+    // Determine handle: `!!`, `!word!`, or `!`.
+    let h_end: u64 = start + 1u64
+    let is_named: bool = false
+    let is_secondary: bool = false
+    if src[i] == '!' {
+        h_end = i + 1u64
+        is_secondary = true
+    } else {
+        let j: u64 = i
+        while j < n && is_word_char(src[j]) { j += 1u64 }
+        if j < n && src[j] == '!' {
+            h_end = j + 1u64
+            is_named = true
+        }
+    }
+    let suf_start: u64 = h_end
+    let suf_end: u64 = suf_start
+    while suf_end < n && is_tag_char(src[suf_end]) {
+        suf_end += 1u64
+    }
+    if suf_end == suf_start {
+        fail make_err(src, .Syntax, start, "empty tag suffix")
+    }
+    if suf_end < n && !is_ws_or_break(src[suf_end]) && !is_flow_ind(src[suf_end]) {
+        fail make_err(src, .Syntax, suf_end, "invalid character in tag")
+    }
+    p.pos = suf_end
+    let h_bytes: [u8] = src[start..h_end]
+    // Look up user-defined handle first.
+    let k: u64 = 0u64
+    while k < p.tag_handles.len() {
+        let th: TagHandle = p.tag_handles.get(k)
+        if std.bytes.eq(handle_bytes_of(src, th), h_bytes) {
+            let pref: [u8] = prefix_bytes_of(src, th)
+            let a_start: u64 = p.arena.len()
+            arena_push_bytes(src, mut p, pref, start)?
+            push_uri_decoded(src, mut p, suf_start, suf_end)?
+            let a_len: u64 = p.arena.len() - a_start
+            return (a_start.to_u32(), a_len.to_u32() | TAG_IN_ARENA)
+        }
+        k += 1u64
+    }
+    if is_named {
+        fail make_err(src, .InvalidDirective, start, "undefined tag handle")
+    }
+    if is_secondary {
+        let cp: [u8] = CORE_PREFIX
+        let a_start: u64 = p.arena.len()
+        arena_push_bytes(src, mut p, cp, start)?
+        push_uri_decoded(src, mut p, suf_start, suf_end)?
+        let a_len: u64 = p.arena.len() - a_start
+        return (a_start.to_u32(), a_len.to_u32() | TAG_IN_ARENA)
+    }
+    // Default primary handle `!` -> `!`.
+    if !has_percent(src, suf_start, suf_end) {
+        return (start.to_u32(), (suf_end - start).to_u32())
+    }
+    let a_start: u64 = p.arena.len()
+    arena_push_byte(src, mut p, '!', start)?
+    push_uri_decoded(src, mut p, suf_start, suf_end)?
+    let a_len: u64 = p.arena.len() - a_start
+    (a_start.to_u32(), a_len.to_u32() | TAG_IN_ARENA)
+}
+
+@cold
+priv fn parse_props(src: [u8], mut p: Parser, flow_indent: Option<i32>) -> PendingProp fails { Error } {
+    let n: u64 = src.len
+    let pp: PendingProp = prop_empty()
+    pp.line_start = p.line_start
+    while p.pos < n {
+        let c: u8 = src[p.pos]
+        if c == '&' {
+            if pp.has_anchor {
+                fail make_err(src, .Syntax, p.pos, "duplicate anchor on node")
+            }
+            let a_start: u64 = p.pos + 1u64
+            let a_end: u64 = a_start
+            while a_end < n && is_anchor_char(src[a_end]) { a_end += 1u64 }
+            if a_end == a_start {
+                fail make_err(src, .Syntax, p.pos, "empty anchor name")
+            }
+            pp.has_anchor = true
+            pp.anchor_start = a_start.to_u32()
+            pp.anchor_len = (a_end - a_start).to_u32()
+            p.pos = a_end
+        } else if c == '!' {
+            if pp.has_tag {
+                fail make_err(src, .Syntax, p.pos, "duplicate tag on node")
+            }
+            let (ts, tl): (u32, u32) = parse_single_tag(src, mut p)?
+            pp.has_tag = true
+            pp.tag_start = ts
+            pp.tag_len = tl
+        } else {
+            break
+        }
+        match flow_indent {
+            .Some(block_indent) => {
+                if p.pos < n {
+                    let next = src[p.pos]
+                    if !is_ws_or_break(next) && next != ',' && next != ']' && next != '}' {
+                        fail make_err(src, .Syntax, p.pos, "expected whitespace after property")
+                    }
+                }
+                skip_flow_ws(src, mut p, block_indent)?
+            },
+            .None => {
+                if p.pos < n && !is_ws_or_break(src[p.pos]) {
+                    fail make_err(src, .Syntax, p.pos, "expected whitespace after property")
+                }
+                p.pos = skip_hws(src, p.pos)
+            },
+        }
+    }
+    pp
+}
+
+/// Parses zero or more `&anchor` / `!tag` properties on the same line starting at `p.pos`.
+@cold
+priv fn parse_inline_props(src: [u8], mut p: Parser) -> PendingProp fails { Error } {
+    parse_props(src, mut p, .None)?
+}
+
+/// Parses an anchor/tag sequence allowing line breaks between `&anchor` and `!tag` (for flow mode).
+@cold
+priv fn parse_flow_props(src: [u8], mut p: Parser, block_indent: i32) -> PendingProp fails { Error } {
+    parse_props(src, mut p, .Some(block_indent))?
+}
+
+/// Shifts `p.nodes[at_node..]` right by 1, inserts a new `KIND_MAP` at `at_node`, and updates
+/// shifted subtree end indices, alias targets, properties, and anchors.
+@cold
+priv fn insert_map_wrapper(src: [u8], mut p: Parser, at_node: u32, start_off: u32, is_flow: bool) fails { Error } {
+    let old_len: u64 = p.nodes.len()
+    if old_len >= p.opts.max_nodes {
+        fail make_err(src, .NodeLimit, start_off.to_u64(), "node limit exceeded")
+    }
+    let at: u64 = at_node.to_u64()
+    let map_hdr: u32 = if is_flow { KIND_MAP | FLAG_FLOW } else { KIND_MAP }
+    let map_nd: RawNode = RawNode { hdr: map_hdr, aux: 0u32, start: start_off, len: 1u32 }
+    forget_classes_from(mut p, at_node)
+    p.nodes.push(map_nd)
+    if old_len > at {
+        p.nodes.copy_within(at + 1u64, at, old_len - at)
+    }
+    p.nodes.set(at, map_nd)
+    let i: u64 = at + 1u64
+    let new_len: u64 = old_len + 1u64
+    while i < new_len {
+        let nd: RawNode = p.nodes.get(i)
+        let k: u32 = nd.hdr & KIND_MASK
+        if k == KIND_DOC || k == KIND_MAP || k == KIND_SEQ {
+            nd.aux += 1u32
+            p.nodes.set(i, nd)
+        } else if k == KIND_ALIAS && nd.aux != ALIAS_UNRESOLVED && nd.aux >= at_node {
+            nd.aux += 1u32
+            p.nodes.set(i, nd)
+        }
+        i += 1u64
+    }
+    let pi: u64 = p.props.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        let pr: NodeProps = p.props.get(pi)
+        if pr.node_idx < at_node { break }
+        pr.node_idx += 1u32
+        p.props.set(pi, pr)
+    }
+    let ai: u64 = p.anchors.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let ae: AnchorEntry = p.anchors.get(ai)
+        if ae.node_idx < at_node { break }
+        ae.node_idx += 1u32
+        p.anchors.set(ai, ae)
+    }
+}
+
+/// Transfers a tentatively pre-attached outer anchor from `map_idx + 1` (the flow collection key
+/// just shifted by [[insert_map_wrapper]]) onto the newly inserted implicit wrapper map `map_idx`,
+/// retargeting any self-referencing aliases inside that flow collection from `map_idx + 1` to
+/// `map_idx`. Preserves ascending `node_idx` ordering in both `p.anchors` and `p.props` without
+/// changing any index in `p.anchors`.
+@cold
+priv fn transfer_anchor_to_wrapper(mut p: Parser, map_idx: u32) {
+    let child_idx: u32 = map_idx + 1u32
+    let cn: RawNode = p.nodes.get(child_idx.to_u64())
+    let child_end: u64 = cn.aux.to_u64()
+    cn.hdr &= (FLAG_HAS_ANCHOR ^ 0xFFFF_FFFFu32)
+    p.nodes.set(child_idx.to_u64(), cn)
+    let mn: RawNode = p.nodes.get(map_idx.to_u64())
+    mn.hdr |= FLAG_HAS_ANCHOR
+    p.nodes.set(map_idx.to_u64(), mn)
+    let i: u64 = child_idx.to_u64() + 1u64
+    while i < child_end {
+        let nd: RawNode = p.nodes.get(i)
+        if (nd.hdr & KIND_MASK) == KIND_ALIAS && nd.aux == child_idx {
+            nd.aux = map_idx
+            p.nodes.set(i, nd)
+        }
+        i += 1u64
+    }
+    let ai: u64 = p.anchors.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let ae: AnchorEntry = p.anchors.get(ai)
+        if ae.node_idx == child_idx {
+            ae.node_idx = map_idx
+            p.anchors.set(ai, ae)
+            break
+        }
+        if ae.node_idx < child_idx { break }
+    }
+    let pi: u64 = p.props.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        let pr: NodeProps = p.props.get(pi)
+        if pr.node_idx == child_idx {
+            if (pr.tag_len & TAG_LEN_MASK) == 0u32 {
+                pr.node_idx = map_idx
+                p.props.set(pi, pr)
+            } else {
+                let map_pr: NodeProps = NodeProps {
+                    node_idx: map_idx,
+                    anchor_start: pr.anchor_start,
+                    anchor_len: pr.anchor_len,
+                    tag_start: 0u32,
+                    tag_len: 0u32,
+                }
+                pr.anchor_start = 0u32
+                pr.anchor_len = 0u32
+                p.props.set(pi, pr)
+                let plen: u64 = p.props.len()
+                p.props.push(map_pr)
+                p.props.copy_within(pi + 1u64, pi, plen - pi)
+                p.props.set(pi, map_pr)
+            }
+            break
+        }
+        if pr.node_idx < child_idx { break }
+    }
+}
+
+@cold
+priv fn wrap_implicit_map(
+    src: [u8], mut p: Parser, at_node: u32, start_off: u32, start_col: i32,
+    outer: PendingProp, transfer_anchor: bool,
+) fails { Error } {
+    insert_map_wrapper(src, mut p, at_node, start_off, false)?
+    if transfer_anchor {
+        transfer_anchor_to_wrapper(mut p, at_node)
+    }
+    if !prop_is_empty(outer) {
+        attach_prop(src, mut p, at_node, outer)?
+    }
+    push_frame(src, mut p, Frame {
+        node_idx: at_node,
+        count: 1u32,
+        indent: start_col,
+        kind_flags: FK_BMAP_VAL,
+    }, start_off.to_u64())?
+}
+
+@cold
+priv fn wrap_flow_pair_map(src: [u8], mut p: Parser, at_node: u32, start_off: u32) fails { Error } {
+    insert_map_wrapper(src, mut p, at_node, start_off, true)?
+}
+
+/// Checks that an implicit key does not exceed 1024 Unicode scalar values (YAML 1.2.2).
+@inline
+priv fn check_implicit_key_len(src: [u8], start: u64, end: u64) fails { Error } {
+    if end <= start || end - start <= MAX_IMPLICIT_KEY_CHARS { return }
+    check_implicit_key_len_cold(src, start, end)?
+}
+
+@cold
+priv fn check_implicit_key_len_cold(src: [u8], start: u64, end: u64) fails { Error } {
+    let chars: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        if (src[i] & 0xC0u8) != 0x80u8 {
+            chars += 1u64
+            if chars > MAX_IMPLICIT_KEY_CHARS {
+                fail make_err(src, .ImplicitKeyTooLong, start, "implicit key exceeds 1024 characters")
+            }
+        }
+        i += 1u64
+    }
+}

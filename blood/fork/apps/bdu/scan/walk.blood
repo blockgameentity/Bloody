@@ -1,0 +1,609 @@
+/// Parallel flat-directory stat farm, `walk_dir_into`, root-chain peeling, and walk workers.
+namespace bdu
+
+/// Bytes one farm read asks the kernel for. A directory listing larger than this arrives in
+/// several chunks; each chunk is split at record boundaries across [[FARM_MAX_WORKERS]] stat
+/// helpers, so the one syscall per entry is what parallelizes, not the read.
+pub const FARM_BYTES: u64 = 262144u64
+pub const FARM_MAX_WORKERS: u64 = 8u64
+/// Smallest slice worth a helper: below this the fork costs more than the stats it saves.
+pub const FARM_SLICE_BYTES: u64 = 32768u64
+
+@derive(Copy)
+priv struct FarmEntry {
+    priv noff: u32, priv raw_len: u32, priv take_len: u32, priv dtype: u8, priv e: RawEntry,
+}
+
+/// What a stat helper needs to know: the directory's device and whether the sink prints mtimes.
+@derive(Copy)
+priv struct FarmCfg { priv want_mtime: bool, priv cur_dev: u64 }
+
+/// Record-start offsets that cut `buf[0..filled]` into at most `want` nearly equal ranges: a
+/// boundary always lands on a record start, so no helper ever sees half a dirent. `false` when
+/// the chunk does not decode (the caller then reads it serially, which reports the error once).
+priv fn farm_slices(buf: std.bytes.Bytes, filled: u64, want: u64, mut bounds: Vec<u64>) -> bool {
+    bounds.clear()
+    bounds.push(0u64)
+    if want <= 1u64 || filled == 0u64 { bounds.push(filled); return true }
+    let slice: u64 = if filled / want > FARM_SLICE_BYTES { filled / want } else { FARM_SLICE_BYTES }
+    let target: u64 = slice
+    if filled > buf.len() { return false }
+    let v: [u8] = buf.view_range(0u64, filled)
+    let at: u64 = 0u64
+    while at < filled {
+        if filled - at < 19u64 { return false }
+        let reclen: u64 = v[at + 16u64].to_u64() | (v[at + 17u64].to_u64() << 8u64)
+        if reclen < 19u64 || reclen > filled - at { return false }
+        let nxt: u64 = at + reclen
+        at = nxt
+        if nxt >= target && nxt < filled && bounds.len() < want {
+            bounds.push(nxt)
+            target += slice
+        }
+    }
+    if bounds[bounds.len() - 1u64] != filled { bounds.push(filled) }
+    true
+}
+
+/// Decodes the records of one already-filled chunk in `[from, to)` — `from` and `to` are record
+/// starts — and stats each one through `dir`. Nothing is counted or emitted here: the reader
+/// keeps one ordered sink stream for the whole directory.
+priv struct FarmReq { priv seq: u64, priv seg: std.bytes.Bytes }
+priv struct FarmDone { priv seq: u64, priv seg: std.bytes.Bytes, priv entries: Option<Vec<FarmEntry>> }
+
+/// Shared mutex-guarded cursor so every stat worker pulls its own segment instead of waiting on a
+/// producer that might run the fork inline or sit queued under a tight thread budget.
+priv struct FarmPullState {
+    priv cur: std.os.DirCursor,
+    priv rbuf: std.bytes.Bytes,
+    priv bounds: Vec<u64>,
+    priv bidx: u64,
+    priv issue_seq: u64,
+    priv want: u64,
+    priv req_cap: u64,
+    priv done: bool,
+    priv err_code: i32,
+}
+
+priv fn farm_pull_next(
+    state: std.sync.Mutex<FarmPullState>, dir: std.os.DirFd,
+) -> Option<FarmReq> needs { std.os.Libc } {
+    state.with(|mut st: FarmPullState| -> Option<FarmReq> {
+        while !st.done && st.bidx + 1u64 >= st.bounds.len() {
+            let more: Result<bool, i32> = try { .Ok(st.cur.read_chunk(dir, mut st.rbuf, st.req_cap)?) } catch { std.os.Errno { code } => .Err(code) }
+            match more {
+                .Err(code) => { st.err_code = code; st.done = true; break },
+                .Ok(false) => { st.done = true; break },
+                .Ok(true) => {
+                    if !farm_slices(st.rbuf, st.cur.chunk_bytes(), st.want, mut st.bounds) {
+                        st.err_code = std.os.EINVAL
+                        st.done = true
+                        break
+                    }
+                    st.bidx = 0u64
+                    if st.req_cap < FARM_BYTES { st.req_cap = FARM_BYTES }
+                },
+            }
+        }
+        if st.bidx + 1u64 < st.bounds.len() {
+            let seq: u64 = st.issue_seq
+            st.issue_seq += 1u64
+            let seg: std.bytes.Bytes = farm_slice_range(st.rbuf, st.bounds[st.bidx], st.bounds[st.bidx + 1u64])
+            st.bidx += 1u64
+            .Some(FarmReq { seq, seg })
+        } else {
+            .None
+        }
+    })
+}
+
+priv fn scan_chunk_range(
+    dir: std.os.DirFd, buf: std.bytes.Bytes, filled: u64, from: u64, to: u64, cfg: FarmCfg,
+    has_fx: bool, fx: [FastExcl], mut out: Vec<FarmEntry>,
+) -> Option<()> needs { std.os.Libc } {
+    if filled > buf.len() || to > filled { return .None }
+    let v: [u8] = buf.view_range(0u64, filled)
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let mask: u32 = if cfg.want_mtime { std.os.STATX_LITE_MTIME } else { std.os.STATX_LITE }
+    let bdir: std.os.BorrowedDirFd = dir.borrow_dir()
+    let at: u64 = from
+    while at < to {
+        let de: LinuxDirent = match decode_linux_dirent(v, at) { .Some(d) => d, .None => return .None }
+        at = de.next_at
+        if is_dot_name(v, de.name_off, de.name_len) { continue }
+        let dt: u8 = de.dtype
+        let take_len: u64 = clamp_leaf_len(v, de.name_off, de.name_len)
+        if has_fx && dt != 0u8 && fast_excl_matches(fx, v[de.name_off..(de.name_off + take_len)], dt == 4u8) {
+            out.push(FarmEntry { noff: de.name_off.to_u32(), raw_len: de.name_len.to_u32(), take_len: take_len.to_u32(), dtype: dt, e: stub_raw_entry(dtype_to_kind(dt), ExcludeKind.Pattern, cfg.cur_dev, false, 0) })
+            continue
+        }
+        let code: i32 = try { bdir.statx_in(buf, de.name_off, de.name_len, STATX_FLAGS, mask, mut stx)?; 0 } catch { std.os.Errno { code } => code }
+        let we: RawEntry = if code != 0 {
+            stub_raw_entry(dtype_to_kind(dt), ExcludeKind.None, cfg.cur_dev, true, code)
+        } else {
+            let k: EntryKind = mode_to_kind(stx.mode)
+            let is_dir: bool = k is EntryKind.Dir
+            if has_fx && dt == 0u8 && fast_excl_matches(fx, v[de.name_off..(de.name_off + take_len)], is_dir) {
+                stub_raw_entry(k, ExcludeKind.Pattern, stx.dev(), false, 0)
+            } else {
+                RawEntry {
+                    name_off: 0u32, name_len: 0u16, kind: k, exclude: ExcludeKind.None,
+                    dsize: u64_blocks_to_disk_bytes(stx.blocks), asize: if is_dir { 0u64 } else { stx.size },
+                    dev: stx_dev(stx), ino: stx.ino, nlink: if is_dir || stx.nlink == 0u32 { 1u32 } else { stx.nlink },
+                    mtime: if cfg.want_mtime { stx.mtime_sec } else { 0i64 }, read_err: false, flags_extra: 0u16,
+                }
+            }
+        }
+        out.push(FarmEntry { noff: de.name_off.to_u32(), raw_len: de.name_len.to_u32(), take_len: take_len.to_u32(), dtype: dt, e: we })
+    }
+    Option.Some(())
+}
+
+priv fn farm_slice_range(buf: std.bytes.Bytes, from: u64, to: u64) -> std.bytes.Bytes {
+    let seg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to - from)
+    seg.push_bytes(buf.view_range(from, to))
+    seg
+}
+
+priv fn farm_scan_req(
+    dir: std.os.DirFd, cfg: FarmCfg, has_fx: bool, fx: [FastExcl], move req: FarmReq,
+) -> FarmDone needs { std.os.Libc } {
+    let FarmReq { seq, seg } = move req
+    let slen: u64 = seg.len()
+    let v: Vec<FarmEntry> = Vec.with_capacity(slen / 28u64 + 8u64)
+    let ok: bool = scan_chunk_range(dir, seg, slen, 0u64, slen, cfg, has_fx, fx, mut v) is .Some(_)
+    FarmDone { seq, seg: move seg, entries: if ok { .Some(v) } else { .None } }
+}
+
+priv fn farm_pipe_worker(
+    producer_tid: u64, raw_fd: i32, cfg: FarmCfg, has_fx: bool, fx: [FastExcl],
+    state: std.sync.Mutex<FarmPullState>,
+    permits: std.sync.Channel<u8>, res_ch: std.sync.Channel<Option<FarmDone>>,
+) needs { std.os.Libc } {
+    // Inline fork fallback runs before `farm_pipe_run` starts draining; exit immediately so the
+    // producer runs the loop itself (never blocking on `permits` before draining `pending`).
+    if std.perf.thread_id() == producer_tid { return }
+    let d: std.os.DirFd = std.os.DirFd.from_raw(raw_fd)
+    defer { let _: i32 = std.os.DirFd.into_raw(move d) }
+    loop {
+        let got: bool = try { let _ = permits.recv()?; true } catch { std.sync.ChannelClosed {} => false }
+        if !got { break }
+        match farm_pull_next(state, d) {
+            .None => {
+                permits.close()
+                let _ = res_ch.send(.None)
+                break
+            },
+            .Some(req) => { let _ = res_ch.send(.Some(farm_scan_req(d, cfg, has_fx, fx, move req))) },
+        }
+    }
+}
+
+priv fn farm_drain_ready<S: WalkSink>(
+    opts: ScanOpts, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64, cfg: FarmCfg,
+    has_fx: bool, fx: [FastExcl], mut pending: Vec<FarmDone>, mut next_seq: u64,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) -> u64 needs { std.os.Libc } {
+    let fast_sink: bool = !opts.exclude_caches && !opts.exclude_kernfs
+    let one_fs: bool = opts.one_file_system
+    let drained: u64 = 0u64
+    loop {
+        let found: u64 = pending.len()
+        for i in 0..pending.len() { if pending[i].seq == next_seq { found = i; break } }
+        if found == pending.len() { break }
+        let item: FarmDone = try { pending.swap_remove(found)? } catch { NotFound {} => break }
+        let FarmDone { seg, entries, .. } = move item
+        let mine: Vec<FarmEntry> = match entries {
+            .Some(v) => v,
+            .None => {
+                let v: Vec<FarmEntry> = []
+                let _ = scan_chunk_range(dir, seg, seg.len(), 0u64, seg.len(), cfg, has_fx, fx, mut v)
+                v
+            },
+        }
+        if fast_sink {
+            let sv: [u8] = seg.view_of()
+            for k in 0..mine.len() {
+                let fe: FarmEntry = mine[k]
+                let cur_ord: u32 = entry_ord; entry_ord += 1u32
+                let noff: u64 = fe.noff.to_u64()
+                let leaf: [u8] = sv[noff..(noff + fe.take_len.to_u64())]
+                let we: RawEntry = fe.e
+                if !(we.exclude is ExcludeKind.None) || we.read_err {
+                    let _ = sink.on_entry(job, cur_ord, leaf, true, we); continue
+                }
+                let is_dir: bool = we.kind is EntryKind.Dir
+                if one_fs && we.dev != root_dev {
+                    let _ = sink.on_entry(job, cur_ord, leaf, true, stub_raw_entry(we.kind, ExcludeKind.OtherFs, we.dev, false, 0)); continue
+                }
+                if is_dir && we.ino != 0u64 && job.ancestor_has(we.dev, we.ino) {
+                    let _ = sink.on_entry(job, cur_ord, leaf, true, stub_raw_entry(we.kind, ExcludeKind.Cycle, we.dev, false, 0)); continue
+                }
+                if we.kind is EntryKind.File { dir_reg_files += 1u64 }
+                dir_bytes = add_sat(dir_bytes, we.dsize)
+                let sink_idx: u64 = sink.on_entry(job, cur_ord, leaf, true, we)
+                if is_dir {
+                    let soff: u32 = ws.subdir_names.len().to_u32()
+                    ws.subdir_names.push_bytes(leaf)
+                    ws.subdirs.push(DiscoveredSubdir { entry_ord: cur_ord, sink_idx, dev: we.dev, pre_own_dsize: we.dsize, need_own_stat: false, name_off: soff, name_len: fe.take_len.to_u16(), follow_self: false, ino: we.ino })
+                }
+            }
+        } else {
+            ws.dent_buf = move seg
+            for k in 0..mine.len() {
+                let fe: FarmEntry = mine[k]
+                let cur_ord: u32 = entry_ord; entry_ord += 1u32
+                let known_type: bool = fe.dtype != 0u8
+                finish_scanned_entry<S>(
+                    opts, dir, job, root_dev, cur_dev, false, job.rel_off.to_u64(), job.full_len(), ChunkSlot.Primary,
+                    fe.noff.to_u64(), fe.raw_len.to_u64(), fe.take_len.to_u64(), cur_ord,
+                    known_type, 0u32, known_type && fe.dtype == 10u8,
+                    mut fe.e, mut dir_reg_files, mut dir_bytes, mut ws, mut sink,
+                )
+            }
+        }
+        next_seq += 1u64
+        drained += 1u64
+    }
+    drained
+}
+
+pub fn walk_dir_into<S: WalkSink>(
+    opts: ScanOpts, dir: std.os.DirFd, mut job: walk.DirJob, root_dev: u64, own_meta: RawDirMeta,
+    mut ws: WorkerScratch, mut sink: S,
+) -> (u64, u64) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    ws.subdir_names.clear(); ws.subdirs.clear()
+    sink.begin_dir(job, own_meta)
+    let cur_dev: u64 = if own_meta.dev != 0u64 { own_meta.dev } else { root_dev }
+    // A directory whose identity is one of its own ancestors is a cycle. The job carries the whole
+    // root-to-parent chain, so the check is the same whether this worker walked those ancestors or
+    // stole the job from one that did; the parent detects a mount repeat from the entry's stat
+    // before the entry is counted, and this second check covers a volume that stated no inode.
+    if own_meta.ino != 0u64 && job.ancestor_has(cur_dev, own_meta.ino) {
+        sink.end_dir(job, 0u32, 0u32)
+        return (0u64, 0u64)
+    }
+    // This directory joins the chain before its entries are read, so the entry guard below sees the
+    // same root-to-here lineage the old worker-local stack held — and every child job cloned from
+    // this one carries it, which is what makes the guard work for a stolen job too.
+    if own_meta.ino != 0u64 { walk.DirJob.push_ancestor(mut job, cur_dev, own_meta.ino) }
+    if opts.deref && !opts.count_links && job.ticket == 0u32 && own_meta.ino != 0u64 { let _ = ws.deref_seen.take(cur_dev, own_meta.ino) }
+    let want_mtime: bool = sink.want_mtime()
+    // A bulk record must carry the mtime when the sink prints one: the TUI, the tree and
+    // `--export` all read it straight from the record, so an `Identity` request would leave every
+    // entry at epoch zero.
+    let bulk_want: walk.BulkWant = if want_mtime { walk.BulkWant.Metadata } else { walk.BulkWant.Identity }
+    let entry_ord: u32 = 0u32; let dir_reg_files: u64 = 0u64; let dir_bytes: u64 = 0u64
+    let walk_res: Result<(), i32> = try {
+        let use_cursor: bool = std.os.target_os() != 1u8 || opts.force_dt_unknown || opts.deref
+        if std.os.target_os() == 1u8 && !use_cursor {
+            match walk.bulk_try_first_chunk(dir, bulk_want, mut ws.dent_buf, DENT_BUF_BYTES)? {
+                walk.BulkFirst.Unsupported => { use_cursor = true },
+                walk.BulkFirst.Count(c0) => if c0 > 0 {
+                    process_darwin_bulk_chunk<S>(opts, dir, job, root_dev, cur_dev, want_mtime, ChunkSlot.Primary, c0, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)?
+                    loop {
+                        let cn: i32 = walk.bulk_read_dir_chunk(dir, bulk_want, mut ws.dent_buf, DENT_BUF_BYTES)?
+                        if cn <= 0 { break }
+                        process_darwin_bulk_chunk<S>(opts, dir, job, root_dev, cur_dev, want_mtime, ChunkSlot.Primary, cn, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)?
+                    }
+                },
+            }
+        }
+        if use_cursor {
+            let cur: std.os.DirCursor = std.os.DirCursor.new()
+            let has_excludes: bool = opts.excludes.len() > 0u64
+            let use_fx: bool = has_excludes && ensure_fast_excl(opts, mut ws)
+            let farm: u64 = if std.os.target_os() == 0u8 && !opts.deref && !opts.force_dt_unknown && (!has_excludes || use_fx) && opts.stat_workers > 1u64 {
+                let tw: u64 = std.tasks.Tasks.width()
+                let cap_w: u64 = if FARM_MAX_WORKERS < tw { FARM_MAX_WORKERS } else { tw }
+                if cap_w <= 1u64 { 1u64 } else if opts.stat_workers > cap_w { cap_w } else { opts.stat_workers }
+            } else { 1u64 }
+            let bounds: Vec<u64> = []
+            let req_cap: u64 = if farm > 1u64 { FARM_BYTES } else { DENT_BUF_BYTES }
+            while cur.read_chunk(dir, mut ws.dent_buf, req_cap)? {
+                let filled: u64 = cur.chunk_bytes()
+                if farm > 1u64 && farm_slices(ws.dent_buf, filled, farm, mut bounds) && bounds.len() > 2u64 {
+                    farm_pipe_dir<S>(opts, use_fx, dir, job, root_dev, cur_dev, want_mtime, farm, mut cur, mut bounds, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)?
+                    break
+                }
+                process_dirent_chunk<S>(opts, dir, job, root_dev, cur_dev, want_mtime, ChunkSlot.Primary, mut cur, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)?
+                if farm == 1u64 && std.os.target_os() == 0u8 && filled + 1024u64 >= req_cap && req_cap < FARM_BYTES { req_cap *= 2u64 }
+            }
+        }
+        .Ok(())
+    } catch { std.os.Errno { code } => .Err(code) }
+    if walk_res is .Err(code) { sink.on_dirent_err(job, code) }
+    (dir_reg_files, dir_bytes)
+}
+
+/// Drains completed segments in strict `seq` order while pulling and statting segments itself
+/// whenever `permits` has headroom. A permit is only returned once `farm_drain_ready` advances
+/// `next_seq`, so `issue_seq - next_seq <= max_flight` and `pending.len() < max_flight` even when
+/// a single segment stalls. Every worker permit emits exactly one item on unbounded `res_ch`
+/// (`Some(done)` or `None` at EOF), and only actively executing threads take permits, so the
+/// producer completes inline when every fork runs inline or stays queued behind a saturated pool.
+priv fn farm_pipe_run<S: WalkSink>(
+    opts: ScanOpts, use_fx: bool, fx: [FastExcl], dir: std.os.DirFd, job: walk.DirJob,
+    root_dev: u64, cur_dev: u64, cfg: FarmCfg, max_flight: u64,
+    state: std.sync.Mutex<FarmPullState>,
+    permits: std.sync.Channel<u8>, res_ch: std.sync.Channel<Option<FarmDone>>,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.os.Libc } {
+    defer permits.close()
+    let pending: Vec<FarmDone> = Vec.with_capacity(max_flight)
+    let next_seq: u64 = 0u64
+    let eof: bool = false
+    let have_total: bool = false
+    let total_issued: u64 = 0u64
+    loop {
+        loop {
+            match res_ch.try_recv() {
+                .Ok(opt) => match move opt {
+                    .Some(d) => pending.push(move d),
+                    .None => { eof = true; permits.close() },
+                },
+                .Err(_) => break,
+            }
+        }
+        let drained: u64 = farm_drain_ready<S>(opts, dir, job, root_dev, cur_dev, cfg, use_fx, fx, mut pending, mut next_seq, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)
+        if !eof {
+            for _k in 0..drained { let _ = permits.try_send(0u8) }
+        }
+        if !eof && permits.try_recv() is .Ok(_) {
+            match farm_pull_next(state, dir) {
+                .None => { eof = true; permits.close() },
+                .Some(req) => pending.push(farm_scan_req(dir, cfg, use_fx, fx, move req)),
+            }
+            continue
+        }
+        if !have_total {
+            let (is_done, issued): (bool, u64) = state.with(|mut st: FarmPullState| -> (bool, u64) { (st.done, st.issue_seq) })
+            if is_done {
+                eof = true
+                total_issued = issued
+                have_total = true
+                permits.close()
+            }
+        }
+        if eof && next_seq >= total_issued { break }
+        let got: Result<Option<FarmDone>, ()> = try { .Ok(res_ch.recv()?) } catch { std.sync.ChannelClosed {} => .Err(()) }
+        match move got {
+            .Ok(opt) => match move opt {
+                .Some(d) => pending.push(move d),
+                .None => { eof = true; permits.close() },
+            },
+            // Nobody closes `res_ch`: the task was cancelled with segments still open.
+            .Err(()) => {
+                state.with(|mut st: FarmPullState| { if st.err_code == 0 { st.err_code = std.os.EINTR } })
+                break
+            },
+        }
+    }
+}
+
+priv fn farm_pipe_fork<S: WalkSink>(
+    wi: u64, producer_tid: u64, opts: ScanOpts, use_fx: bool, fx: [FastExcl], raw_fd: i32, dir: std.os.DirFd,
+    job: walk.DirJob, root_dev: u64, cur_dev: u64, cfg: FarmCfg, max_flight: u64,
+    state: std.sync.Mutex<FarmPullState>,
+    permits: std.sync.Channel<u8>, res_ch: std.sync.Channel<Option<FarmDone>>,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.tasks.Tasks, std.os.Libc } {
+    if wi == 0u64 {
+        farm_pipe_run<S>(opts, use_fx, fx, dir, job, root_dev, cur_dev, cfg, max_flight, state, permits, res_ch, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)
+        return
+    }
+    let wfx: Vec<FastExcl> = if use_fx { clone_fast_excludes(fx) } else { [] }
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+            farm_pipe_worker(producer_tid, raw_fd, cfg, use_fx, wfx.view_of(), state, permits, res_ch)
+        }
+        defer permits.close()
+        farm_pipe_fork<S>(wi - 1u64, producer_tid, opts, use_fx, fx, raw_fd, dir, job, root_dev, cur_dev, cfg, max_flight, state, permits, res_ch, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+    }
+}
+
+priv fn farm_pipe_dir<S: WalkSink>(
+    opts: ScanOpts, use_fx: bool, dir: std.os.DirFd, job: walk.DirJob, root_dev: u64, cur_dev: u64,
+    want_mtime: bool, farm: u64, mut cur: std.os.DirCursor, mut bounds: Vec<u64>,
+    mut entry_ord: u32, mut dir_reg_files: u64, mut dir_bytes: u64,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.tasks.Tasks, std.os.Libc } fails { std.os.Errno } {
+    let f: u64 = if farm < 1u64 { 1u64 } else { farm }
+    let max_flight: u64 = f * 2u64
+    let permits: std.sync.Channel<u8> = std.sync.Channel.new<u8>(max_flight)
+    for _k in 0..max_flight { let _ = permits.send(0u8) }
+    let res_ch: std.sync.Channel<Option<FarmDone>> = std.sync.Channel.unbounded<Option<FarmDone>>()
+    let rbuf: std.bytes.Bytes = move ws.dent_buf; ws.dent_buf = std.bytes.Bytes.new()
+    let b0: Vec<u64> = move bounds; bounds = []
+    let state: std.sync.Mutex<FarmPullState> = std.sync.Mutex.new(FarmPullState {
+        cur, rbuf: move rbuf, bounds: move b0, bidx: 0u64, issue_seq: 0u64,
+        want: f, req_cap: FARM_BYTES, done: false, err_code: 0,
+    })
+    let fx: Vec<FastExcl> = if use_fx { clone_fast_excludes(ws.fast_excl.view_of()) } else { [] }
+    let cfg: FarmCfg = FarmCfg { want_mtime, cur_dev }
+    farm_pipe_fork<S>(f - 1u64, std.perf.thread_id(), opts, use_fx, fx.view_of(), dir.raw_fd(), dir, job, root_dev, cur_dev, cfg, max_flight, state, permits, res_ch, mut entry_ord, mut dir_reg_files, mut dir_bytes, mut ws, mut sink)
+    let _ = std.sync.Channel.into_vec<u8>(move permits)
+    let _ = std.sync.Channel.into_vec<Option<FarmDone>>(move res_ch)
+    let st: FarmPullState = std.sync.Mutex.into_inner<FarmPullState>(move state)
+    let FarmPullState { cur: end_cur, rbuf: end_buf, bounds: end_bounds, err_code, .. } = move st
+    cur = end_cur
+    bounds = move end_bounds
+    ws.dent_buf = move end_buf
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
+/// Peels a single-seed root (and any single-child wrapper chain) inline on Worker 0 before
+/// allocating `StealShared` or waking sibling worker threads. If `seeds` finishes empty (`0`
+/// branching subdirectories), the entire tree scan completed in one thread with zero `Channel` or
+/// `fork` overhead; otherwise `seeds` holds all `>= 2` branching child `DirJob`s ready to pre-seed
+/// `StealShared.new` before any worker thread parks.
+pub fn peel_root_chain_into<S: WalkSink, H: OpenHook + ?Discard>(
+    opts: ScanOpts, root_dev: u64, deadline_ns: u64,
+    prog: SlowProgress, hook: H,
+    mut seeds: Vec<walk.DirJob>, mut next_ticket: u32,
+    mut ws: WorkerScratch, mut sink: S,
+) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    if seeds.len() != 1u64 { return }
+    let first_job: walk.DirJob = try { seeds.pop()? } catch { NotFound {} => return }
+    let pins: std.os.DirPinPool = std.os.DirPinPool.new(0u32)
+    let want_mtime: bool = sink.want_mtime()
+    let slot_dirty: bool = false
+    loop (cur: walk.ActiveDirJob = walk.ActiveDirJob { job: first_job, parent_dir: .None }) {
+        if SlowProgress.is_cancelled(prog) || (deadline_ns != 0u64 && std.perf.now_ns() >= deadline_ns) {
+            let walk.ActiveDirJob { job, parent_dir } = move cur
+            if move parent_dir is .Some(pd) { std.os.DirFd.close_quiet(move pd) }
+            seeds.push(move job)
+            break
+        }
+        let fl: u64 = cur.job.full_len()
+        if prog.cfg.enabled {
+            SlowProgress.set_active(prog, 0u64, cur.job.path_cstr.view_range(0u64, fl), std.perf.now_ns())
+            slot_dirty = true
+        }
+        hook.before_open(cur.job.path_cstr.view_range(0u64, fl))
+        let (job, open_res) = open_active_job(opts, move cur, root_dev, pins, mut ws.st)
+        ws.child_jobs.clear()
+        match open_res {
+            .Err(own_err) => {
+                sink.on_open_err(job, own_err)
+                break
+            },
+            .Ok(dir) => {
+                let own_meta: RawDirMeta = if job.need_own_stat {
+                    try { stat_open_dir(dir, mut ws.stx, want_mtime)? }
+                    catch { std.os.Errno { code } => RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: false, ino: job.known_ino } }
+                let (dir_files, dir_bytes) = walk_dir_into<S>(opts, dir, mut job, root_dev, own_meta, mut ws, mut sink)
+                let sub_count: u64 = ws.subdirs.len()
+                let first_tk: u32 = 0u32
+                if sub_count > 0u64 {
+                    let base_tk: u32 = next_ticket
+                    next_ticket += sub_count.to_u32()
+                    first_tk = base_tk
+                    ws.child_jobs.reserve(sub_count)
+                    for k in 0..sub_count {
+                        let sd: DiscoveredSubdir = ws.subdirs[k]
+                        let tk: u32 = base_tk + k.to_u32()
+                        sink.on_child_ticket(sd.sink_idx, tk)
+                        let soff: u64 = sd.name_off.to_u64()
+                        let cj: walk.DirJob = walk.DirJob.child(job, tk, sd.entry_ord, ws.subdir_names.view_range(soff, soff + sd.name_len.to_u64()), sd.dev, sd.pre_own_dsize, sd.need_own_stat)
+                        cj.follow_self = sd.follow_self
+                        cj.known_ino = sd.ino
+                        ws.child_jobs.push(move cj)
+                    }
+                }
+                sink.end_dir(job, sub_count.to_u32(), first_tk)
+                SlowProgress.add_dir(prog, dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
+                if sub_count == 0u64 {
+                    std.os.DirFd.close_quiet(move dir)
+                    break
+                }
+                if sub_count == 1u64 {
+                    let only: walk.DirJob = try { ws.child_jobs.pop()? } catch {
+                        NotFound {} => { std.os.DirFd.close_quiet(move dir); break },
+                    }
+                    continue(walk.ActiveDirJob { job: only, parent_dir: .Some(dir) })
+                }
+                std.os.DirFd.close_quiet(move dir)
+                while ws.child_jobs.len() > 0u64 {
+                    let cj: walk.DirJob = try { ws.child_jobs.pop()? } catch { NotFound {} => break }
+                    seeds.push(move cj)
+                }
+                break
+            },
+        }
+    }
+    if slot_dirty { SlowProgress.clear_active(prog, 0u64) }
+    std.os.DirPinPool.close(move pins)
+}
+
+pub fn run_walk_worker_with_scratch<S: WalkSink, H: OpenHook + ?Discard>(
+    worker_idx: u64, opts: ScanOpts, root_dev: u64, pin_budget: u32,
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    prog: SlowProgress,
+    hook: H,
+    move sink_in: S,
+    move ws_in: WorkerScratch,
+) -> (S, Vec<walk.DirJob>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let sink: S = move sink_in
+    let w: walk.StealWorker = walk.StealWorker.new(pin_budget)
+    let ws: WorkerScratch = move ws_in
+    let want_mtime: bool = sink.want_mtime()
+    let slot_dirty: bool = false
+    let final_active: Option<walk.ActiveDirJob> = loop (cur_active: Option<walk.ActiveDirJob> = .None) {
+        if SlowProgress.is_cancelled(prog) { sh.0.close(); break move cur_active }
+        let next_opt: Option<walk.ActiveDirJob> = w.next_job(sh, move cur_active, || {
+            if slot_dirty { SlowProgress.clear_active(prog, worker_idx); slot_dirty = false }
+        })
+        let active: walk.ActiveDirJob = match next_opt { .Some(a) => a, .None => break .None }
+        let fl: u64 = active.job.full_len()
+        if prog.cfg.enabled {
+            SlowProgress.set_active(prog, worker_idx, active.job.path_cstr.view_range(0u64, fl), std.perf.now_ns())
+            slot_dirty = true
+        }
+        hook.before_open(active.job.path_cstr.view_range(0u64, fl))
+        let (job, open_res) = open_active_job(opts, move active, root_dev, w.pins, mut ws.st)
+        ws.child_jobs.clear()
+        match open_res {
+            .Err(own_err) => {
+                sink.on_open_err(job, own_err)
+                if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                continue(.None)
+            },
+            .Ok(dir) => {
+                let own_meta: RawDirMeta = if job.need_own_stat {
+                    try { stat_open_dir(dir, mut ws.stx, want_mtime)? }
+                    catch { std.os.Errno { code } => RawDirMeta { own_dsize: 0u64, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: true, errno_code: code } }
+                } else { RawDirMeta { own_dsize: job.pre_own_dsize, own_asize: 0u64, dev: job.known_dev, mtime: 0i64, read_err: false, ino: job.known_ino } }
+                let (dir_files, dir_bytes) = walk_dir_into<S>(opts, dir, mut job, root_dev, own_meta, mut ws, mut sink)
+                let sub_count: u64 = ws.subdirs.len()
+                let first_tk: u32 = 0u32
+                if sub_count > 0u64 {
+                    let base_tk: u32 = walk.StealShared.alloc_tickets(sh, sub_count.to_u32())
+                    first_tk = base_tk
+                    ws.child_jobs.reserve(sub_count)
+                    for k in 0..sub_count {
+                        let sd: DiscoveredSubdir = ws.subdirs[k]
+                        let tk: u32 = base_tk + k.to_u32()
+                        sink.on_child_ticket(sd.sink_idx, tk)
+                        let soff: u64 = sd.name_off.to_u64()
+                        let cj: walk.DirJob = walk.DirJob.child(job, tk, sd.entry_ord, ws.subdir_names.view_range(soff, soff + sd.name_len.to_u64()), sd.dev, sd.pre_own_dsize, sd.need_own_stat)
+                        cj.follow_self = sd.follow_self
+                        cj.known_ino = sd.ino
+                        ws.child_jobs.push(move cj)
+                    }
+                }
+                sink.end_dir(job, sub_count.to_u32(), first_tk)
+                SlowProgress.add_dir(prog, dir_files, if job.need_own_stat { add_sat(dir_bytes, own_meta.own_dsize) } else { dir_bytes })
+                let (stop_now, next_act) = w.dispatch_children(sh, job.depth, move dir, mut ws.child_jobs)
+                if stop_now { break move next_act }
+                continue(move next_act)
+            },
+        }
+    }
+    if slot_dirty { SlowProgress.clear_active(prog, worker_idx) }
+    (sink, w.close(move final_active))
+}
+
+pub fn run_walk_worker_with_hook<S: WalkSink, H: OpenHook + ?Discard>(
+    worker_idx: u64, opts: ScanOpts, root_dev: u64, pin_budget: u32,
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    prog: SlowProgress,
+    hook: H,
+    move sink_in: S,
+) -> (S, Vec<walk.DirJob>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    run_walk_worker_with_scratch<S, H>(worker_idx, opts, root_dev, pin_budget, sh, prog, hook, move sink_in, move WorkerScratch.new())
+}
+
+pub fn run_walk_worker<S: WalkSink>(
+    worker_idx: u64, opts: ScanOpts, root_dev: u64, pin_budget: u32,
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    prog: SlowProgress,
+    move sink_in: S,
+) -> (S, Vec<walk.DirJob>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    run_walk_worker_with_hook<S, NoOpenHook>(worker_idx, opts, root_dev, pin_budget, sh, prog, NoOpenHook {}, move sink_in)
+}
